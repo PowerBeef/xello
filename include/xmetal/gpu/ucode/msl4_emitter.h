@@ -1,0 +1,133 @@
+// Copyright (c) 2026 X-Metal Contributors
+// SPDX-License-Identifier: BSD-3-Clause
+
+#pragma once
+
+#include "xmetal/gpu/ucode/ucode_analyzer.h"
+#include "xmetal/gpu/ucode/ucode_decoder.h"
+#include "xmetal/gpu/ucode/ucode_ir.h"
+
+#include <array>
+#include <cstdint>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace xmetal::gpu::ucode {
+
+// =============================================================================
+// Canonical Metal 4.1 Bindless Argument-Table Contract (Shared with metal4!)
+// =============================================================================
+//
+// Buffer bindings in MTL4ArgumentTable (vertex & fragment stages):
+//   [[buffer(0)]] constant XMetalSystemConstants& sys
+//   [[buffer(1)]] constant float4* float_consts        (256 x float4 per stage)
+//   [[buffer(2)]] constant XMetalFetchConstants& fetch_consts
+//   [[buffer(3)]] device [const] uint32_t* guest_ram   (zero-copy 512 MiB UMA buffer)
+//
+// Texture & Sampler bindings in MTL4ArgumentTable / MTLTextureViewPool:
+//   [[texture(0..31)]]   texture1d / texture2d / texture3d / texturecube
+//                        (only declared for texture slots actually used by the shader)
+//   [[texture(32..127)]] Optional Phase 5 read-only texture_buffer<float, access::read>
+//                        views for packed 3-component Metal 4.1 RGB8/16/32* vfetch streams
+//                        (slot = vfetch_texture_buffer_base + vfetch_slot)
+//   [[sampler(0..15)]]   sampler (slot = texture_fetch_slot & 15, only used slots declared)
+//
+inline constexpr std::uint32_t system_constants_buffer_index = 0U;
+inline constexpr std::uint32_t float_constants_buffer_index = 1U;
+inline constexpr std::uint32_t fetch_constants_buffer_index = 2U;
+inline constexpr std::uint32_t guest_ram_buffer_index = 3U;
+
+inline constexpr std::uint32_t texture_binding_base = 0U;
+inline constexpr std::uint32_t max_texture_bindings = 32U;
+inline constexpr std::uint32_t vfetch_texture_buffer_base = 32U;
+inline constexpr std::uint32_t sampler_binding_base = 0U;
+inline constexpr std::uint32_t max_sampler_bindings = 16U;
+
+// Host/GPU shared layout for [[buffer(0)]] XMetalSystemConstants (16-byte aligned).
+struct alignas(16) XMetalSystemConstantsLayout {
+  std::array<float, 4U> viewport_scale = {1.0F, 1.0F, 1.0F, 1.0F};
+  std::array<float, 4U> viewport_offset = {0.0F, 0.0F, 0.0F, 0.0F};
+  float ndc_z_scale = 1.0F;
+  float ndc_z_offset = 0.0F;
+  std::int32_t vfetch_base_vertex = 0;
+  float alpha_test_ref = 0.0F;
+  std::array<float, 2U> pixel_pos_offset = {0.0F, 0.0F};
+  std::uint32_t edram_format_flags = 0U;
+  std::uint32_t padding_0 = 0U;
+  // 256 bool constants packed into 8 x uint32_t (bit i => bool constant i).
+  std::array<std::uint32_t, 8U> bool_constants = {};
+  // 32 loop constants (bits[7:0]=count, bits[15:8]=start, bits[23:16]=step [signed]).
+  std::array<std::uint32_t, 32U> loop_constants = {};
+};
+
+static_assert(sizeof(XMetalSystemConstantsLayout) == 224U,
+              "XMetalSystemConstantsLayout size must match MSL struct layout.");
+
+// Host/GPU shared layout for [[buffer(2)]] XMetalFetchConstants (16-byte aligned).
+// Each vertex fetch entry is a uint2:
+//   x: base_address (physical byte offset into guest_ram, 4-byte aligned)
+//   y: bits[29:0] = size_in_dwords, bits[31:30] = Endian mode (0=none, 1=8in16, 2=8in32, 3=16in32)
+// Each texture fetch entry is a uint4:
+//   x: width | (height << 16)
+//   y: depth | (mip_levels << 16)
+//   z: format_flags | (endian << 8)
+//   w: swizzle_and_lod_bias
+struct alignas(16) XMetalFetchConstantsLayout {
+  std::array<std::array<std::uint32_t, 2U>, max_vertex_fetch_slots> vertex_fetch = {};
+  std::array<std::array<std::uint32_t, 4U>, max_texture_fetch_slots> texture_fetch = {};
+};
+
+static_assert(sizeof(XMetalFetchConstantsLayout) == 1280U,
+              "XMetalFetchConstantsLayout size must match MSL struct layout.");
+
+struct EmitOptions {
+  // Entry point function name. When empty, defaults to "xenos_vs_main" / "xenos_ps_main".
+  std::string entry_point_name;
+
+  // Phase 5 hook: when true, emit Metal 4.1 read-only texture_buffer<float, access::read>
+  // bindings (MTLPixelFormatRGB8/16/32*) for packed 3-component vfetch streams.
+  bool use_rgb_texture_buffers_vfetch = false;
+
+  // Emit [[invariant]] on StageInOut::position for multi-pass Z-prepass depth invariance
+  // (paired with MTLCompileOptions.preserveInvariance = YES).
+  bool enable_invariant_position = true;
+
+  // Include concise Xenos slot comments in generated MSL 4.1 for debugging / golden inspection.
+  bool emit_debug_comments = true;
+
+  // When true, declare all 16 interpolators in StageInOut so arbitrary VS/PS pairs link
+  // directly even if the PS consumes a strict subset of VS outputs.
+  bool emit_all_interpolators = false;
+};
+
+struct EmitResult {
+  bool ok = false;
+  std::string msl_source;
+  std::string entry_point_name;
+  std::vector<std::string> warnings;
+  std::string error;
+};
+
+struct CompiledShader {
+  bool ok = false;
+  DecodedShader decoded{};
+  ShaderModule ir_module{};
+  std::string msl_source;
+  std::string entry_point_name;
+  std::vector<std::string> warnings;
+  std::string error;
+};
+
+// Emits clean, warning-free Metal Shading Language 4.1 (MTLLanguageVersion4_1) directly from
+// a structured ShaderModule.
+[[nodiscard]] EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options = {});
+
+// End-to-end compilation helper: UCODE dwords -> DecodedShader -> SSA IR -> Optimize -> MSL 4.1.
+[[nodiscard]] CompiledShader CompileUcodeToMsl4(std::span<const std::uint32_t> dwords,
+                                                ShaderType type,
+                                                const EmitOptions& emit_options = {},
+                                                DecodeOptions decode_options = {},
+                                                AnalyzeOptions analyze_options = {});
+
+}  // namespace xmetal::gpu::ucode

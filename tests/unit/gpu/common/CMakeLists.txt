@@ -3,3 +3,7 @@
 #
 # Per-module unit tests for xmetal-gpu-common.
 # Register new test translation units via target_sources(xmetal-tests PRIVATE ...).
+
+target_sources(xmetal-tests PRIVATE
+  pm4_test.cc
+)

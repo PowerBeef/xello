@@ -3,3 +3,7 @@
 #
 # Per-module unit tests for xmetal-gpu-ucode.
 # Register new test translation units via target_sources(xmetal-tests PRIVATE ...).
+
+target_sources(xmetal-tests PRIVATE
+  ucode_test.cc
+)

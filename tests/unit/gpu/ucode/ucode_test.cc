@@ -1,0 +1,2141 @@
+// Copyright (c) 2026 X-Metal Contributors
+// SPDX-License-Identifier: BSD-3-Clause
+
+#include "xmetal/gpu/ucode/ucode.h"
+
+#include "xmetal/base/endian.h"
+#include "xmetal/gpu/ucode/module_info.h"
+#include "xmetal/gpu/ucode/msl4_emitter.h"
+#include "xmetal/gpu/ucode/ucode_analyzer.h"
+#include "xmetal/gpu/ucode/ucode_decoder.h"
+#include "xmetal/gpu/ucode/ucode_ir.h"
+#include "xmetal/kernel/xex_module.h"
+#include "xmetal/memory/memory.h"
+#include "xmetal/vfs/disc_image_device.h"
+#include "xmetal/vfs/virtual_file_system.h"
+
+#include <array>
+#include <catch2/catch_test_macros.hpp>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <filesystem>
+#include <memory>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace xmetal::gpu::ucode {
+namespace {
+
+// Helper builder assembling bit-exact Xenos microcode dwords from CF + clause instructions.
+class UcodeProgramBuilder {
+ public:
+  std::uint32_t AddCf(const ControlFlowInstruction& cf) {
+    const auto idx = static_cast<std::uint32_t>(cfs_.size());
+    cfs_.push_back(cf);
+    return idx;
+  }
+
+  std::uint32_t AddAluSlot(const AluInstruction& alu) {
+    const auto idx = static_cast<std::uint32_t>(body_slots_.size());
+    body_slots_.push_back(EncodeAlu(alu));
+    return idx;
+  }
+
+  std::uint32_t AddVFetchSlot(const VertexFetchInstruction& vf) {
+    const auto idx = static_cast<std::uint32_t>(body_slots_.size());
+    body_slots_.push_back(EncodeVertexFetch(vf));
+    return idx;
+  }
+
+  std::uint32_t AddTFetchSlot(const TextureFetchInstruction& tf) {
+    const auto idx = static_cast<std::uint32_t>(body_slots_.size());
+    body_slots_.push_back(EncodeTextureFetch(tf));
+    return idx;
+  }
+
+  // Finalizes CF stream (padding odd CF count with NOP) and relocates Exec clause addresses
+  // relative to the start of the body section.
+  [[nodiscard]] std::vector<std::uint32_t> Build() const {
+    std::vector<ControlFlowInstruction> padded = cfs_;
+    if ((padded.size() % 2U) != 0U) {
+      padded.push_back(ControlFlowInstruction{.opcode = ControlFlowOpcode::kNop});
+    }
+    const auto cf_slot_count = static_cast<std::uint32_t>(padded.size() / 2U);
+
+    // Relocate Exec addresses by cf_slot_count so body_slot 0 lands at slot cf_slot_count.
+    for (auto& cf : padded) {
+      if (IsControlFlowExec(cf.opcode)) {
+        cf.address += cf_slot_count;
+      }
+    }
+
+    std::vector<std::uint32_t> dwords;
+    dwords.reserve((cf_slot_count + body_slots_.size()) * 3U);
+
+    for (std::size_t i = 0U; i < padded.size(); i += 2U) {
+      const RawInstructionSlot pair =
+          PackControlFlowPair(EncodeControlFlow(padded[i]), EncodeControlFlow(padded[i + 1U]));
+      dwords.push_back(pair.dword_0);
+      dwords.push_back(pair.dword_1);
+      dwords.push_back(pair.dword_2);
+    }
+    for (const auto& slot : body_slots_) {
+      dwords.push_back(slot.dword_0);
+      dwords.push_back(slot.dword_1);
+      dwords.push_back(slot.dword_2);
+    }
+    return dwords;
+  }
+
+ private:
+  std::vector<ControlFlowInstruction> cfs_;
+  std::vector<RawInstructionSlot> body_slots_;
+};
+
+std::uint16_t MakeFetchSequence(std::uint32_t count, bool all_fetch) noexcept {
+  std::uint16_t seq = 0U;
+  for (std::uint32_t i = 0U; i < count; ++i) {
+    if (all_fetch) {
+      seq = static_cast<std::uint16_t>(seq | (1U << (i * 2U)));
+    }
+  }
+  return seq;
+}
+
+std::vector<std::uint8_t> BuildD3d9ShaderContainer(ShaderType type,
+                                                   std::span<const std::uint32_t> ucode_dwords,
+                                                   std::string_view debug_path = {},
+                                                   bool add_literal_prefix = false,
+                                                   bool big_endian_ucode = true) {
+  const std::uint32_t magic =
+      (type == ShaderType::kVertex) ? shader_container_magic_vertex : shader_container_magic_pixel;
+
+  std::vector<std::uint8_t> virt(shader_container_header_size, 0U);
+
+  std::uint32_t debug_offset = 0U;
+  if (!debug_path.empty()) {
+    debug_offset = static_cast<std::uint32_t>(virt.size());
+    for (const char ch : debug_path) {
+      virt.push_back(static_cast<std::uint8_t>(ch));
+    }
+    virt.push_back(0U);
+    while ((virt.size() % 4U) != 0U) {
+      virt.push_back(0U);
+    }
+  }
+
+  std::uint32_t shader_desc_offset = 0U;
+  const std::uint32_t literal_prefix_bytes = add_literal_prefix ? 32U : 0U;
+  const std::uint32_t ucode_bytes = static_cast<std::uint32_t>(ucode_dwords.size() * 4U);
+  const std::uint32_t physical_size = literal_prefix_bytes + ucode_bytes;
+
+  if (add_literal_prefix) {
+    shader_desc_offset = static_cast<std::uint32_t>(virt.size());
+    virt.resize(virt.size() + 8U, 0U);
+    xmetal::base::StoreBigEndian<std::uint32_t>(virt.data() + shader_desc_offset,
+                                                literal_prefix_bytes);
+    xmetal::base::StoreBigEndian<std::uint32_t>(virt.data() + shader_desc_offset + 4U, ucode_bytes);
+  }
+
+  const auto virtual_size = static_cast<std::uint32_t>(virt.size());
+  xmetal::base::StoreBigEndian<std::uint32_t>(virt.data() + 0x00U, magic);
+  xmetal::base::StoreBigEndian<std::uint32_t>(virt.data() + 0x04U, virtual_size);
+  xmetal::base::StoreBigEndian<std::uint32_t>(virt.data() + 0x08U, physical_size);
+  xmetal::base::StoreBigEndian<std::uint32_t>(virt.data() + 0x0CU, debug_offset);
+  xmetal::base::StoreBigEndian<std::uint32_t>(virt.data() + 0x18U, shader_desc_offset);
+
+  std::vector<std::uint8_t> blob = std::move(virt);
+  blob.resize(static_cast<std::size_t>(virtual_size) + static_cast<std::size_t>(physical_size), 0U);
+  std::uint8_t* ucode_dst = blob.data() + virtual_size + literal_prefix_bytes;
+  for (std::size_t i = 0U; i < ucode_dwords.size(); ++i) {
+    if (big_endian_ucode) {
+      xmetal::base::StoreBigEndian<std::uint32_t>(ucode_dst + i * 4U, ucode_dwords[i]);
+    } else {
+      xmetal::base::StoreLittleEndian<std::uint32_t>(ucode_dst + i * 4U, ucode_dwords[i]);
+    }
+  }
+  return blob;
+}
+
+}  // namespace
+
+TEST_CASE("ModuleName reports xmetal-gpu-ucode", "[gpu][ucode]") {
+  CHECK(ModuleName() == "xmetal-gpu-ucode");
+}
+
+TEST_CASE("Xenos ISA bit-exact encode/decode round-trips across CF, ALU, VFetch, TFetch",
+          "[gpu][ucode]") {
+  SECTION("Control Flow pair packing and all 16 CF opcodes") {
+    const std::vector<ControlFlowInstruction> samples = {
+        ControlFlowInstruction{.opcode = ControlFlowOpcode::kNop},
+        ControlFlowInstruction{
+            .opcode = ControlFlowOpcode::kExec,
+            .addressing_mode = AddressingMode::kAbsolute,
+            .address = 0x123U,
+            .count = 5U,
+            .serialize = 0xAB5U,
+            .vc = 0x2DU,
+            .is_yield = true,
+            .is_predicate_clean = true,
+        },
+        ControlFlowInstruction{
+            .opcode = ControlFlowOpcode::kExecEnd,
+            .address = 42U,
+            .count = 3U,
+            .serialize = 0x015U,
+        },
+        ControlFlowInstruction{
+            .opcode = ControlFlowOpcode::kCondExec,
+            .address = 10U,
+            .count = 2U,
+            .bool_addr = 17U,
+            .condition = true,
+        },
+        ControlFlowInstruction{
+            .opcode = ControlFlowOpcode::kCondExecEnd,
+            .address = 14U,
+            .count = 1U,
+            .bool_addr = 17U,
+            .condition = false,
+        },
+        ControlFlowInstruction{
+            .opcode = ControlFlowOpcode::kCondExecPred,
+            .address = 20U,
+            .count = 4U,
+            .condition = true,
+            .is_predicated = true,
+        },
+        ControlFlowInstruction{
+            .opcode = ControlFlowOpcode::kCondExecPredEnd,
+            .address = 24U,
+            .count = 1U,
+            .condition = false,
+            .is_predicated = true,
+        },
+        ControlFlowInstruction{
+            .opcode = ControlFlowOpcode::kCondExecPredClean,
+            .address = 30U,
+            .count = 2U,
+            .is_predicate_clean = true,
+            .condition = true,
+            .is_predicated = true,
+        },
+        ControlFlowInstruction{
+            .opcode = ControlFlowOpcode::kCondExecPredCleanEnd,
+            .address = 32U,
+            .count = 1U,
+            .is_predicate_clean = true,
+            .condition = false,
+            .is_predicated = true,
+        },
+        ControlFlowInstruction{
+            .opcode = ControlFlowOpcode::kLoopStart,
+            .addressing_mode = AddressingMode::kAbsolute,
+            .address = 18U,
+            .loop_id = 7U,
+            .is_repeat = true,
+        },
+        ControlFlowInstruction{
+            .opcode = ControlFlowOpcode::kLoopEnd,
+            .addressing_mode = AddressingMode::kAbsolute,
+            .address = 4U,
+            .condition = true,
+            .loop_id = 7U,
+            .is_predicated_break = true,
+        },
+        ControlFlowInstruction{
+            .opcode = ControlFlowOpcode::kCondCall,
+            .addressing_mode = AddressingMode::kAbsolute,
+            .address = 40U,
+            .bool_addr = 9U,
+            .condition = true,
+            .is_predicated = false,
+            .is_unconditional = false,
+        },
+        ControlFlowInstruction{.opcode = ControlFlowOpcode::kReturn},
+        ControlFlowInstruction{
+            .opcode = ControlFlowOpcode::kCondJmp,
+            .address = 12U,
+            .condition = true,
+            .is_predicated = true,
+            .is_unconditional = false,
+            .direction = true,
+        },
+        ControlFlowInstruction{
+            .opcode = ControlFlowOpcode::kAlloc,
+            .alloc_type = AllocType::kInterpolators,
+            .alloc_size = 3U,
+            .is_unserialized = true,
+            .alloc_mode = true,
+        },
+        ControlFlowInstruction{.opcode = ControlFlowOpcode::kMarkVsFetchDone},
+    };
+
+    for (std::size_t i = 0U; i + 1U < samples.size(); i += 2U) {
+      const RawControlFlowWord raw_a = EncodeControlFlow(samples[i]);
+      const RawControlFlowWord raw_b = EncodeControlFlow(samples[i + 1U]);
+      const RawInstructionSlot packed = PackControlFlowPair(raw_a, raw_b);
+      const auto unpacked = UnpackControlFlowPair(packed);
+      CHECK(unpacked[0] == raw_a);
+      CHECK(unpacked[1] == raw_b);
+      CHECK(DecodeControlFlow(unpacked[0]) == samples[i]);
+      CHECK(DecodeControlFlow(unpacked[1]) == samples[i + 1U]);
+      CHECK_FALSE(DisassembleControlFlow(samples[i], static_cast<std::uint32_t>(i)).empty());
+      CHECK_FALSE(
+          DisassembleControlFlow(samples[i + 1U], static_cast<std::uint32_t>(i + 1U)).empty());
+    }
+  }
+
+  SECTION("ALU additive swizzle and full dual-issue ALU round-trip") {
+    const std::array<SwizzleChannel, 4U> ident = {
+        SwizzleChannel::kX,
+        SwizzleChannel::kY,
+        SwizzleChannel::kZ,
+        SwizzleChannel::kW,
+    };
+    CHECK(EncodeAluSwizzle(ident) == 0x00U);
+    CHECK(DecodeAluSwizzle(0x00U) == ident);
+
+    const std::array<SwizzleChannel, 4U> rev = {
+        SwizzleChannel::kW,
+        SwizzleChannel::kZ,
+        SwizzleChannel::kY,
+        SwizzleChannel::kX,
+    };
+    const std::uint8_t raw_rev = EncodeAluSwizzle(rev);
+    CHECK(DecodeAluSwizzle(raw_rev) == rev);
+
+    AluInstruction alu{};
+    alu.vector_opc = AluVectorOpcode::kMulAdd;
+    alu.scalar_opc = AluScalarOpcode::kRecipSqIeee;
+    alu.vector_dest = 12U;
+    alu.vector_dest_rel = true;
+    alu.vector_write_mask = 0x7U;
+    alu.vector_clamp = true;
+    alu.scalar_dest = 5U;
+    alu.scalar_write_mask = 0x8U;
+    alu.scalar_clamp = true;
+    alu.export_data = false;
+    alu.abs_constants = true;
+    alu.src_reg = {3U, 199U, 7U};
+    alu.src_is_const = {false, true, false};
+    alu.src_rel_addr = {true, true, false};
+    alu.src_abs = {true, true, false};
+    alu.src_swiz = {raw_rev, 0x00U,
+                    EncodeAluSwizzle({SwizzleChannel::kZ, SwizzleChannel::kZ, SwizzleChannel::kZ,
+                                      SwizzleChannel::kZ})};
+    alu.src_negate = {true, false, true};
+    alu.pred_select = AluPredicateSelect::kEqual;
+    alu.pred_condition = true;
+    alu.relative_addressing = RelativeRegister::kLoopAL;
+    alu.const_0_rel_abs = true;
+
+    const RawInstructionSlot encoded = EncodeAlu(alu);
+    const AluInstruction decoded = DecodeAlu(encoded);
+    CHECK(decoded == alu);
+    CHECK(DisassembleAlu(decoded, ShaderType::kVertex).find("mad_sat") != std::string::npos);
+    CHECK(DisassembleAlu(decoded, ShaderType::kVertex).find("rsq_sat") != std::string::npos);
+  }
+
+  SECTION("VFetch full/mini and TFetch bit-exact round-trip") {
+    VertexFetchInstruction vf{};
+    vf.opcode = FetchOpcode::kVertexFetch;
+    vf.src_reg = 0U;
+    vf.src_swiz = 1U;
+    vf.dst_reg = 4U;
+    vf.dst_swiz = EncodeFetchDstSwizzle(
+        {SwizzleChannel::kX, SwizzleChannel::kY, SwizzleChannel::kZ, SwizzleChannel::kOne});
+    vf.const_index = 10U;
+    vf.const_index_sel = 2U;
+    vf.prefetch_count = 3U;
+    vf.format = VertexFormat::k32_32_32Float;
+    vf.is_signed = true;
+    vf.is_normalized = false;
+    vf.is_index_rounded = true;
+    vf.exp_adjust = -4;
+    vf.is_mini_fetch = false;
+    vf.stride = 8U;
+    vf.offset = -128;
+    vf.pred_select = true;
+    vf.pred_condition = true;
+
+    const VertexFetchInstruction vf_dec = DecodeVertexFetch(EncodeVertexFetch(vf));
+    CHECK(vf_dec == vf);
+    CHECK(vf_dec.fetch_slot() == 32U);
+
+    TextureFetchInstruction tf{};
+    tf.opcode = FetchOpcode::kTextureFetch;
+    tf.src_reg = 2U;
+    tf.dst_reg = 9U;
+    tf.const_index = 13U;
+    tf.dimension = TextureDimension::kCube;
+    tf.fetch_valid_only = true;
+    tf.unnormalized_coords = false;
+    tf.src_swiz =
+        EncodeTextureSrcSwizzle({SwizzleChannel::kX, SwizzleChannel::kY, SwizzleChannel::kZ});
+    tf.dst_swiz = EncodeFetchDstSwizzle(
+        {SwizzleChannel::kX, SwizzleChannel::kY, SwizzleChannel::kZ, SwizzleChannel::kW});
+    tf.mag_filter = TextureFilter::kLinear;
+    tf.min_filter = TextureFilter::kLinear;
+    tf.mip_filter = TextureFilter::kPoint;
+    tf.aniso_filter = AnisoFilter::kMax8to1;
+    tf.use_computed_lod = true;
+    tf.use_register_lod = false;
+    tf.use_register_gradients = false;
+    tf.lod_bias = -16;
+    tf.offset_x = 4;
+    tf.offset_y = -6;
+    tf.offset_z = 2;
+    tf.pred_select = true;
+    tf.pred_condition = false;
+
+    const TextureFetchInstruction tf_dec = DecodeTextureFetch(EncodeTextureFetch(tf));
+    CHECK(tf_dec == tf);
+  }
+
+  SECTION("Error paths and helper metadata checks") {
+    const std::vector<std::uint32_t> empty;
+    CHECK_FALSE(DecodeShader(empty, ShaderType::kVertex).ok);
+
+    const std::vector<std::uint32_t> bad_len = {1U, 2U};
+    CHECK_FALSE(DecodeShader(bad_len, ShaderType::kVertex).ok);
+
+    const std::vector<std::uint8_t> bad_bytes = {1U, 2U, 3U};
+    CHECK_FALSE(DecodeShaderBytes(bad_bytes, ShaderType::kPixel).ok);
+
+    // Out-of-bounds clause reference.
+    const ControlFlowInstruction bad_exec{
+        .opcode = ControlFlowOpcode::kExecEnd,
+        .address = 50U,
+        .count = 2U,
+    };
+    const RawInstructionSlot pair = PackControlFlowPair(
+        EncodeControlFlow(bad_exec),
+        EncodeControlFlow(ControlFlowInstruction{.opcode = ControlFlowOpcode::kNop}));
+    const std::array<std::uint32_t, 3U> oob_dwords = {pair.dword_0, pair.dword_1, pair.dword_2};
+    CHECK_FALSE(DecodeShader(oob_dwords, ShaderType::kVertex).ok);
+
+    // Verify all format component counts, byte sizes, and mnemonic names.
+    CHECK(VertexFormatComponentCount(VertexFormat::k32_32_32Float) == 3U);
+    CHECK(VertexFormatByteSize(VertexFormat::k32_32_32Float) == 12U);
+    CHECK(VertexFormatIsPacked3Component(VertexFormat::k32_32_32Float));
+    CHECK(VertexFormatComponentCount(VertexFormat::k8) == 1U);
+    CHECK(VertexFormatComponentCount(VertexFormat::k8_8) == 2U);
+    CHECK(VertexFormatComponentCount(VertexFormat::k8_8_8_8) == 4U);
+    CHECK(VertexFormatComponentCount(VertexFormat::kUndefined) == 0U);
+    CHECK(VertexFormatByteSize(VertexFormat::k8) == 1U);
+    CHECK(VertexFormatByteSize(VertexFormat::k8_8) == 2U);
+    CHECK(VertexFormatByteSize(VertexFormat::k8_8_8_8) == 4U);
+    CHECK(VertexFormatByteSize(VertexFormat::k16_16_16_16Float) == 8U);
+    CHECK(VertexFormatByteSize(VertexFormat::k32_32_32_32Float) == 16U);
+    CHECK(VertexFormatByteSize(VertexFormat::kUndefined) == 0U);
+    CHECK(TextureFilterName(TextureFilter::kPoint) == "point");
+    CHECK(TextureFilterName(TextureFilter::kLinear) == "linear");
+    CHECK(TextureFilterName(TextureFilter::kBaseMap) == "basemap");
+    CHECK(TextureFilterName(TextureFilter::kUseFetchConst) == "const");
+    CHECK(AllocTypeName(AllocType::kNone) == "none");
+    CHECK(AllocTypeName(AllocType::kPosition) == "position");
+    CHECK(AllocTypeName(AllocType::kInterpolators) == "interpolators");
+    CHECK(AllocTypeName(AllocType::kMemory) == "export");
+    CHECK(FetchOpcodeName(FetchOpcode::kVertexFetch) == "vfetch");
+    CHECK(VertexFormatName(VertexFormat::kUndefined) == "FMT_UNDEFINED");
+    CHECK(SwizzleChannelChar(SwizzleChannel::kUnused) == '?');
+    CHECK(SwizzleChannelChar(SwizzleChannel::kKeep) == '_');
+
+    // Verify EncodeFetch / DecodeFetch for both vertex and texture fetches.
+    FetchInstruction f_vtx{};
+    f_vtx.is_vertex_fetch = true;
+    f_vtx.opcode = FetchOpcode::kVertexFetch;
+    f_vtx.vfetch.dst_reg = 3U;
+    f_vtx.vfetch.format = VertexFormat::k32_32_32Float;
+    f_vtx.vfetch.pred_select = true;
+    f_vtx.vfetch.pred_condition = true;
+    f_vtx.vfetch.exp_adjust = 3;
+    const FetchInstruction f_vtx_dec = DecodeFetch(EncodeFetch(f_vtx));
+    CHECK(f_vtx_dec == f_vtx);
+    CHECK(DisassembleFetch(f_vtx_dec).find("(p0) vfetch_full") != std::string::npos);
+    CHECK(DisassembleFetch(f_vtx_dec).find("exp=3") != std::string::npos);
+
+    FetchInstruction f_tex{};
+    f_tex.is_vertex_fetch = false;
+    f_tex.opcode = FetchOpcode::kTextureFetch;
+    f_tex.tfetch.opcode = FetchOpcode::kTextureFetch;
+    f_tex.tfetch.dst_reg = 4U;
+    f_tex.tfetch.dimension = TextureDimension::k3D;
+    f_tex.tfetch.unnormalized_coords = true;
+    f_tex.tfetch.use_register_lod = true;
+    f_tex.tfetch.use_register_gradients = true;
+    f_tex.tfetch.offset_x = 2;
+    f_tex.tfetch.pred_select = true;
+    f_tex.tfetch.pred_condition = false;
+    const FetchInstruction f_tex_dec = DecodeFetch(EncodeFetch(f_tex));
+    CHECK(f_tex_dec == f_tex);
+    const std::string tf_dis = DisassembleFetch(f_tex_dec);
+    CHECK(tf_dis.find("(!p0) tfetch3D") != std::string::npos);
+    CHECK(tf_dis.find("unnorm") != std::string::npos);
+    CHECK(tf_dis.find("reg_lod") != std::string::npos);
+    CHECK(tf_dis.find("reg_grad") != std::string::npos);
+    CHECK(tf_dis.find("offset=") != std::string::npos);
+
+    // Excess microcode slots error path.
+    const std::vector<std::uint32_t> huge((max_microcode_slots + 1U) * 3U, 0U);
+    CHECK_FALSE(DecodeShader(huge, ShaderType::kPixel).ok);
+
+    // Empty DecodedShader passed to AnalyzeAndLiftShader.
+    const DecodedShader empty_decoded{};
+    CHECK_FALSE(AnalyzeAndLiftShader(empty_decoded).ok);
+
+    // DecodeShader with swap_big_endian = true & DecodeShaderBytes (BE and LE).
+    UcodeProgramBuilder tiny_b;
+    const std::uint32_t s0 = tiny_b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMax,
+        .vector_dest = 0U,
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {0U, 0U, 0U},
+    });
+    tiny_b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExecEnd,
+        .address = s0,
+        .count = 1U,
+    });
+    const std::vector<std::uint32_t> host_dwords = tiny_b.Build();
+    std::vector<std::uint32_t> be_dwords(host_dwords.size());
+    std::vector<std::uint8_t> be_bytes(host_dwords.size() * 4U);
+    std::vector<std::uint8_t> le_bytes(host_dwords.size() * 4U);
+    for (std::size_t i = 0U; i < host_dwords.size(); ++i) {
+      be_dwords[i] = xmetal::base::ByteSwap(host_dwords[i]);
+      xmetal::base::StoreBigEndian<std::uint32_t>(be_bytes.data() + i * 4U, host_dwords[i]);
+      xmetal::base::StoreLittleEndian<std::uint32_t>(le_bytes.data() + i * 4U, host_dwords[i]);
+    }
+    const DecodeResult swapped =
+        DecodeShader(be_dwords, ShaderType::kPixel, DecodeOptions{.swap_big_endian = true});
+    REQUIRE(swapped.ok);
+    const DecodeResult from_be = DecodeShaderBytes(be_bytes, ShaderType::kPixel, true);
+    const DecodeResult from_le = DecodeShaderBytes(le_bytes, ShaderType::kPixel, false);
+    REQUIRE(from_be.ok);
+    REQUIRE(from_le.ok);
+    CHECK(swapped.shader.ucode_hash == from_be.shader.ucode_hash);
+    CHECK(from_be.shader.ucode_hash == from_le.shader.ucode_hash);
+  }
+}
+
+TEST_CASE("Golden Test 1: Passthrough textured/colored 3D vertex shader (vfetch_full/mini + MVP)",
+          "[gpu][ucode]") {
+  UcodeProgramBuilder b;
+
+  // Body slots 0..2: vfetch_full (pos -> r1.xyz1), vfetch_mini (uv -> r2.xy01), vfetch_mini (col ->
+  // r3).
+  VertexFetchInstruction vf_pos{};
+  vf_pos.src_reg = 0U;
+  vf_pos.src_swiz = 0U;
+  vf_pos.dst_reg = 1U;
+  vf_pos.dst_swiz = EncodeFetchDstSwizzle(
+      {SwizzleChannel::kX, SwizzleChannel::kY, SwizzleChannel::kZ, SwizzleChannel::kOne});
+  vf_pos.const_index = 0U;
+  vf_pos.const_index_sel = 0U;
+  vf_pos.format = VertexFormat::k32_32_32Float;
+  vf_pos.stride = 6U;
+  vf_pos.offset = 0;
+  const std::uint32_t s_vfetch = b.AddVFetchSlot(vf_pos);
+
+  VertexFetchInstruction vf_uv{};
+  vf_uv.is_mini_fetch = true;
+  vf_uv.dst_reg = 2U;
+  vf_uv.dst_swiz = EncodeFetchDstSwizzle(
+      {SwizzleChannel::kX, SwizzleChannel::kY, SwizzleChannel::kZero, SwizzleChannel::kOne});
+  vf_uv.format = VertexFormat::k32_32Float;
+  vf_uv.offset = 3;
+  b.AddVFetchSlot(vf_uv);
+
+  VertexFetchInstruction vf_col{};
+  vf_col.is_mini_fetch = true;
+  vf_col.dst_reg = 3U;
+  vf_col.dst_swiz = EncodeFetchDstSwizzle({SwizzleChannel::kZ, SwizzleChannel::kY,
+                                           SwizzleChannel::kX, SwizzleChannel::kW});  // D3DCOLOR
+  vf_col.format = VertexFormat::k8_8_8_8;
+  vf_col.is_signed = false;
+  vf_col.is_normalized = true;
+  vf_col.offset = 5;
+  b.AddVFetchSlot(vf_col);
+
+  // Body slots 3..6: MVP 4x DOT4v -> oPos.x/y/z/w.
+  const std::uint32_t s_mvp = b.AddAluSlot(AluInstruction{
+      .vector_opc = AluVectorOpcode::kDot4,
+      .vector_dest = static_cast<std::uint8_t>(export_position),
+      .vector_write_mask = 0x1U,
+      .export_data = true,
+      .src_reg = {1U, 0U, 0U},
+      .src_is_const = {false, true, false},
+  });
+  b.AddAluSlot(AluInstruction{
+      .vector_opc = AluVectorOpcode::kDot4,
+      .vector_dest = static_cast<std::uint8_t>(export_position),
+      .vector_write_mask = 0x2U,
+      .export_data = true,
+      .src_reg = {1U, 1U, 0U},
+      .src_is_const = {false, true, false},
+  });
+  b.AddAluSlot(AluInstruction{
+      .vector_opc = AluVectorOpcode::kDot4,
+      .vector_dest = static_cast<std::uint8_t>(export_position),
+      .vector_write_mask = 0x4U,
+      .export_data = true,
+      .src_reg = {1U, 2U, 0U},
+      .src_is_const = {false, true, false},
+  });
+  b.AddAluSlot(AluInstruction{
+      .vector_opc = AluVectorOpcode::kDot4,
+      .vector_dest = static_cast<std::uint8_t>(export_position),
+      .vector_write_mask = 0x8U,
+      .export_data = true,
+      .src_reg = {1U, 3U, 0U},
+      .src_is_const = {false, true, false},
+  });
+
+  // Body slots 7..8: export oInterp0 = r2 (UV), oInterp1 = r3 (color).
+  const std::uint32_t s_interp = b.AddAluSlot(AluInstruction{
+      .vector_opc = AluVectorOpcode::kMax,
+      .vector_dest = 0U,
+      .vector_write_mask = 0xFU,
+      .export_data = true,
+      .src_reg = {2U, 2U, 0U},
+      .src_is_const = {false, false, false},
+  });
+  b.AddAluSlot(AluInstruction{
+      .vector_opc = AluVectorOpcode::kMax,
+      .vector_dest = 1U,
+      .vector_write_mask = 0xFU,
+      .export_data = true,
+      .src_reg = {3U, 3U, 0U},
+      .src_is_const = {false, false, false},
+  });
+
+  // CF stream.
+  b.AddCf(ControlFlowInstruction{
+      .opcode = ControlFlowOpcode::kExec,
+      .address = s_vfetch,
+      .count = 3U,
+      .serialize = MakeFetchSequence(3U, true),
+  });
+  b.AddCf(ControlFlowInstruction{.opcode = ControlFlowOpcode::kMarkVsFetchDone});
+  b.AddCf(ControlFlowInstruction{
+      .opcode = ControlFlowOpcode::kAlloc,
+      .alloc_type = AllocType::kPosition,
+      .alloc_size = 0U,
+  });
+  b.AddCf(ControlFlowInstruction{
+      .opcode = ControlFlowOpcode::kExec,
+      .address = s_mvp,
+      .count = 4U,
+  });
+  b.AddCf(ControlFlowInstruction{
+      .opcode = ControlFlowOpcode::kAlloc,
+      .alloc_type = AllocType::kInterpolators,
+      .alloc_size = 1U,
+  });
+  b.AddCf(ControlFlowInstruction{
+      .opcode = ControlFlowOpcode::kExecEnd,
+      .address = s_interp,
+      .count = 2U,
+  });
+
+  const std::vector<std::uint32_t> dwords = b.Build();
+  const CompiledShader compiled = CompileUcodeToMsl4(dwords, ShaderType::kVertex);
+  REQUIRE(compiled.ok);
+
+  const std::string disasm = DisassembleShader(compiled.decoded);
+  CHECK(disasm.find("vfetch_full") != std::string::npos);
+  CHECK(disasm.find("vfetch_mini") != std::string::npos);
+  CHECK(disasm.find("dp4 oPos.x") != std::string::npos);
+
+  const std::string ir_dump = DumpShaderIr(compiled.ir_module);
+  CHECK(ir_dump.find("vfetch") != std::string::npos);
+  CHECK(ir_dump.find("export") != std::string::npos);
+
+  const auto& meta = compiled.ir_module.metadata;
+  CHECK(meta.shader_type == ShaderType::kVertex);
+  CHECK(meta.writes_position);
+  CHECK(meta.interpolator_mask == 0x3U);
+  REQUIRE(meta.vertex_bindings.size() == 3U);
+  CHECK(meta.vertex_bindings[0].fetch_slot == 0U);
+  CHECK(meta.vertex_bindings[1].fetch_slot == 0U);
+  CHECK(meta.vertex_bindings[1].stride == 6U);  // Inherited from vfetch_full!
+  CHECK(meta.vertex_bindings[1].offset == 3);
+  CHECK(meta.vertex_bindings[2].offset == 5);
+  CHECK(meta.FloatConstantIndices() == std::vector<std::uint32_t>{0U, 1U, 2U, 3U});
+
+  // Verify canonical Metal 4.1 bindless layout & invariant position.
+  CHECK(compiled.entry_point_name == "xenos_vs_main");
+  CHECK(compiled.msl_source.find("constant XMetalSystemConstants& sys [[buffer(0)]]") !=
+        std::string::npos);
+  CHECK(compiled.msl_source.find("constant float4* float_consts [[buffer(1)]]") !=
+        std::string::npos);
+  CHECK(compiled.msl_source.find("constant XMetalFetchConstants& fetch_consts [[buffer(2)]]") !=
+        std::string::npos);
+  CHECK(compiled.msl_source.find("device const uint* guest_ram [[buffer(3)]]") !=
+        std::string::npos);
+  CHECK(compiled.msl_source.find("float4 position [[position, invariant]];") != std::string::npos);
+  CHECK(compiled.msl_source.find("xenos_vfetch_32_32_32_float") != std::string::npos);
+  CHECK(compiled.msl_source.find("xenos_vfetch_32_32_float") != std::string::npos);
+  CHECK(compiled.msl_source.find("xenos_vfetch_8_8_8_8") != std::string::npos);
+  CHECK(compiled.msl_source.find("xenos_mul(") != std::string::npos);
+  CHECK(compiled.msl_source.find("out.interp0") != std::string::npos);
+  CHECK(compiled.msl_source.find("out.interp1") != std::string::npos);
+
+  // Verify Phase 5 Metal 4.1 RGB texture-buffer hook.
+  EmitOptions rgb_opts{};
+  rgb_opts.entry_point_name = "vs_rgb_hook";
+  rgb_opts.use_rgb_texture_buffers_vfetch = true;
+  rgb_opts.enable_invariant_position = false;
+  const EmitResult rgb_msl = EmitMsl4(compiled.ir_module, rgb_opts);
+  REQUIRE(rgb_msl.ok);
+  CHECK(rgb_msl.entry_point_name == "vs_rgb_hook");
+  CHECK(
+      rgb_msl.msl_source.find("texture_buffer<float, access::read> vfetch_rgb_0 [[texture(32)]]") !=
+      std::string::npos);
+  CHECK(rgb_msl.msl_source.find("vfetch_rgb_0.read(") != std::string::npos);
+  CHECK(rgb_msl.msl_source.find("invariant") == std::string::npos);
+}
+
+TEST_CASE("Golden Test 2: Textured + lit pixel shader with tfetch 2D, MULADDv, RECIPSQ, KILLGTv",
+          "[gpu][ucode]") {
+  UcodeProgramBuilder b;
+
+  // Slot 0: tfetch2D r2, r0.xy, tf0
+  TextureFetchInstruction tf{};
+  tf.opcode = FetchOpcode::kTextureFetch;
+  tf.src_reg = 0U;
+  tf.dst_reg = 2U;
+  tf.const_index = 0U;
+  tf.dimension = TextureDimension::k2D;
+  tf.src_swiz =
+      EncodeTextureSrcSwizzle({SwizzleChannel::kX, SwizzleChannel::kY, SwizzleChannel::kZ});
+  tf.dst_swiz = EncodeFetchDstSwizzle(
+      {SwizzleChannel::kX, SwizzleChannel::kY, SwizzleChannel::kZ, SwizzleChannel::kW});
+  const std::uint32_t s_tf = b.AddTFetchSlot(tf);
+
+  // Slot 1: dp3 r3.x, r1, r1 (length squared of interpolated normal r1)
+  const std::uint32_t s_lit = b.AddAluSlot(AluInstruction{
+      .vector_opc = AluVectorOpcode::kDot3,
+      .vector_dest = 3U,
+      .vector_write_mask = 0x1U,
+      .src_reg = {1U, 1U, 0U},
+      .src_is_const = {false, false, false},
+  });
+  // Slot 2: rsq r3.y, r3.x (inverse length)
+  b.AddAluSlot(AluInstruction{
+      .scalar_opc = AluScalarOpcode::kRecipSqIeee,
+      .scalar_dest = 3U,
+      .scalar_write_mask = 0x2U,
+      .src_reg = {0U, 0U, 3U},
+      .src_is_const = {false, false, false},
+  });
+  // Slot 3: mad r4.xyzw, r2, c0, c1 (texture * diffuse + ambient)
+  b.AddAluSlot(AluInstruction{
+      .vector_opc = AluVectorOpcode::kMulAdd,
+      .vector_dest = 4U,
+      .vector_write_mask = 0xFU,
+      .vector_clamp = true,
+      .src_reg = {2U, 0U, 1U},
+      .src_is_const = {false, true, true},
+  });
+  // Slot 4: kill_gt r0, c2, r2.wwww (alpha test discard when threshold c2 > alpha)
+  b.AddAluSlot(AluInstruction{
+      .vector_opc = AluVectorOpcode::kKillGt,
+      .vector_dest = 0U,
+      .vector_write_mask = 0x0U,
+      .src_reg = {2U, 2U, 0U},
+      .src_is_const = {true, false, false},
+      .src_swiz = {0x00U,
+                   EncodeAluSwizzle({SwizzleChannel::kW, SwizzleChannel::kW, SwizzleChannel::kW,
+                                     SwizzleChannel::kW}),
+                   0x00U},
+  });
+  // Slot 5: export oColor0 = r4 * r3.yyyy
+  const std::uint32_t s_exp = b.AddAluSlot(AluInstruction{
+      .vector_opc = AluVectorOpcode::kMul,
+      .vector_dest = 0U,
+      .vector_write_mask = 0xFU,
+      .export_data = true,
+      .src_reg = {4U, 3U, 0U},
+      .src_is_const = {false, false, false},
+      .src_swiz = {0x00U,
+                   EncodeAluSwizzle({SwizzleChannel::kY, SwizzleChannel::kY, SwizzleChannel::kY,
+                                     SwizzleChannel::kY}),
+                   0x00U},
+  });
+
+  b.AddCf(ControlFlowInstruction{
+      .opcode = ControlFlowOpcode::kExec,
+      .address = s_tf,
+      .count = 1U,
+      .serialize = MakeFetchSequence(1U, true),
+  });
+  b.AddCf(ControlFlowInstruction{
+      .opcode = ControlFlowOpcode::kExec,
+      .address = s_lit,
+      .count = 4U,
+  });
+  b.AddCf(ControlFlowInstruction{
+      .opcode = ControlFlowOpcode::kAlloc,
+      .alloc_type = AllocType::kInterpolators,
+      .alloc_size = 0U,
+  });
+  b.AddCf(ControlFlowInstruction{
+      .opcode = ControlFlowOpcode::kExecEnd,
+      .address = s_exp,
+      .count = 1U,
+  });
+
+  const CompiledShader compiled = CompileUcodeToMsl4(b.Build(), ShaderType::kPixel);
+  REQUIRE(compiled.ok);
+  CHECK(DisassembleShader(compiled.decoded).find("tfetch2D") != std::string::npos);
+  CHECK(DumpShaderIr(compiled.ir_module).find("kill") != std::string::npos);
+
+  const auto& meta = compiled.ir_module.metadata;
+  CHECK(meta.shader_type == ShaderType::kPixel);
+  CHECK(meta.interpolator_mask == 0x3U);  // r0 (UV) and r1 (normal) read before write!
+  CHECK(meta.color_target_mask == 0x1U);
+  CHECK(meta.uses_kill);
+  REQUIRE(meta.texture_bindings.size() == 1U);
+  CHECK(meta.texture_bindings[0].fetch_slot == 0U);
+  CHECK(meta.texture_bindings[0].dimension == TextureDimension::k2D);
+
+  CHECK(compiled.msl_source.find("fragment PixelOut xenos_ps_main") != std::string::npos);
+  CHECK(compiled.msl_source.find("texture2d<float, access::sample> tex_0 [[texture(0)]]") !=
+        std::string::npos);
+  CHECK(compiled.msl_source.find("sampler smp_0 [[sampler(0)]]") != std::string::npos);
+  CHECK(compiled.msl_source.find("tex_0.sample(smp_0,") != std::string::npos);
+  CHECK(compiled.msl_source.find("xenos_rsq(") != std::string::npos);
+  CHECK(compiled.msl_source.find("saturate(") != std::string::npos);
+  CHECK(compiled.msl_source.find("discard_fragment();") != std::string::npos);
+  CHECK(compiled.msl_source.find("out.color0") != std::string::npos);
+}
+
+TEST_CASE("Golden Test 3: Dual-issue Vector+Scalar ALU, pv/ps reuse, modifiers & predication",
+          "[gpu][ucode]") {
+  UcodeProgramBuilder b;
+
+  // Slot 0: Dual-issue ADDv r2.xy, r0.yxzw, -|c0| || MULs r3.x, r0.z, r0.w
+  const std::uint32_t s_dual = b.AddAluSlot(AluInstruction{
+      .vector_opc = AluVectorOpcode::kAdd,
+      .scalar_opc = AluScalarOpcode::kMuls,
+      .vector_dest = 2U,
+      .vector_write_mask = 0x3U,
+      .vector_clamp = true,
+      .scalar_dest = 3U,
+      .scalar_write_mask = 0x1U,
+      .abs_constants = true,
+      .src_reg = {0U, 0U, 0U},
+      .src_is_const = {false, true, false},
+      .src_abs = {false, true, false},
+      .src_swiz = {EncodeAluSwizzle({SwizzleChannel::kY, SwizzleChannel::kX, SwizzleChannel::kZ,
+                                     SwizzleChannel::kW}),
+                   0x00U,
+                   EncodeAluSwizzle({SwizzleChannel::kZ, SwizzleChannel::kW, SwizzleChannel::kX,
+                                     SwizzleChannel::kY})},
+      .src_negate = {false, true, false},
+  });
+
+  // Slot 1: PRED_SETE_PUSHv r4.x, r2, c1 || ADD_PREVs r3.y, r2.x (reuses ps!)
+  b.AddAluSlot(AluInstruction{
+      .vector_opc = AluVectorOpcode::kPredSetEqPush,
+      .scalar_opc = AluScalarOpcode::kAddPrev,
+      .vector_dest = 4U,
+      .vector_write_mask = 0x1U,
+      .scalar_dest = 3U,
+      .scalar_write_mask = 0x2U,
+      .src_reg = {2U, 1U, 2U},
+      .src_is_const = {false, true, false},
+  });
+
+  // Slot 2: Predicated (!p0) MUL_PREVs + RETAIN_PREV export path
+  b.AddAluSlot(AluInstruction{
+      .vector_opc = AluVectorOpcode::kMul,
+      .scalar_opc = AluScalarOpcode::kMulPrev,
+      .vector_dest = 2U,
+      .vector_write_mask = 0xFU,
+      .scalar_dest = 3U,
+      .scalar_write_mask = 0x4U,
+      .src_reg = {2U, 3U, 0U},
+      .src_is_const = {false, false, false},
+      .pred_select = AluPredicateSelect::kNotEqual,
+      .pred_condition = false,
+  });
+
+  // Slot 3 (then branch for kCondExecPred p0): export oColor0 = r2
+  const std::uint32_t s_then = b.AddAluSlot(AluInstruction{
+      .vector_opc = AluVectorOpcode::kMax,
+      .scalar_opc = AluScalarOpcode::kRetainPrev,
+      .vector_dest = 0U,
+      .vector_write_mask = 0x7U,
+      .scalar_dest = 0U,
+      .scalar_write_mask = 0x8U,
+      .export_data = true,
+      .src_reg = {2U, 2U, 0U},
+      .src_is_const = {false, false, false},
+  });
+
+  // Slot 4 (else branch for kCondExecPredEnd !p0): export oColor0 = r3
+  const std::uint32_t s_else = b.AddAluSlot(AluInstruction{
+      .vector_opc = AluVectorOpcode::kMax,
+      .vector_dest = 0U,
+      .vector_write_mask = 0xFU,
+      .export_data = true,
+      .src_reg = {3U, 3U, 0U},
+      .src_is_const = {false, false, false},
+  });
+
+  b.AddCf(ControlFlowInstruction{
+      .opcode = ControlFlowOpcode::kExec,
+      .address = s_dual,
+      .count = 3U,
+  });
+  b.AddCf(ControlFlowInstruction{
+      .opcode = ControlFlowOpcode::kAlloc,
+      .alloc_type = AllocType::kInterpolators,
+      .alloc_size = 0U,
+  });
+  b.AddCf(ControlFlowInstruction{
+      .opcode = ControlFlowOpcode::kCondExecPred,
+      .address = s_then,
+      .count = 1U,
+      .condition = true,
+      .is_predicated = true,
+  });
+  b.AddCf(ControlFlowInstruction{
+      .opcode = ControlFlowOpcode::kCondExecPredEnd,
+      .address = s_else,
+      .count = 1U,
+      .condition = false,
+      .is_predicated = true,
+  });
+
+  const CompiledShader compiled = CompileUcodeToMsl4(b.Build(), ShaderType::kPixel);
+  REQUIRE(compiled.ok);
+  CHECK(DisassembleShader(compiled.decoded).find("cexecpred") != std::string::npos);
+  CHECK(DumpShaderIr(compiled.ir_module).find("if (p0)") != std::string::npos);
+
+  CHECK(compiled.ir_module.metadata.uses_predication);
+  CHECK(compiled.msl_source.find("p0 = (") != std::string::npos);
+  CHECK(compiled.msl_source.find("if (!p0) {") != std::string::npos);
+  CHECK(compiled.msl_source.find("if (p0) {") != std::string::npos);
+  CHECK(compiled.msl_source.find("} else {") != std::string::npos);
+  CHECK(compiled.msl_source.find("+ ps)") != std::string::npos);
+  CHECK(compiled.msl_source.find("xenos_mul(") != std::string::npos);
+  CHECK(compiled.msl_source.find("(-fabs(float_consts[0]))") != std::string::npos);
+}
+
+TEST_CASE(
+    "Golden Test 4: Structured CondExec if/else, LoopStart/End with aL, CondJmp & Subroutines",
+    "[gpu][ucode]") {
+  UcodeProgramBuilder b;
+
+  // Slot 0: loop body ADDv r1, r1, c[4 + aL]
+  const std::uint32_t s_loop_body = b.AddAluSlot(AluInstruction{
+      .vector_opc = AluVectorOpcode::kAdd,
+      .vector_dest = 1U,
+      .vector_write_mask = 0xFU,
+      .src_reg = {1U, 4U, 0U},
+      .src_is_const = {false, true, false},
+      .src_rel_addr = {false, true, false},
+      .relative_addressing = RelativeRegister::kLoopAL,
+      .const_0_rel_abs = true,
+  });
+
+  // Slot 1: then branch MULv r1, r1, c2
+  const std::uint32_t s_cond_then = b.AddAluSlot(AluInstruction{
+      .vector_opc = AluVectorOpcode::kMul,
+      .vector_dest = 1U,
+      .vector_write_mask = 0xFU,
+      .src_reg = {1U, 2U, 0U},
+      .src_is_const = {false, true, false},
+  });
+
+  // Slot 2: else branch ADDv r1, r1, c3
+  const std::uint32_t s_cond_else = b.AddAluSlot(AluInstruction{
+      .vector_opc = AluVectorOpcode::kAdd,
+      .vector_dest = 1U,
+      .vector_write_mask = 0xFU,
+      .src_reg = {1U, 3U, 0U},
+      .src_is_const = {false, true, false},
+  });
+
+  // Slot 3: subroutine body ADDv r1, r1, c10
+  const std::uint32_t s_sub = b.AddAluSlot(AluInstruction{
+      .vector_opc = AluVectorOpcode::kAdd,
+      .vector_dest = 1U,
+      .vector_write_mask = 0xFU,
+      .src_reg = {1U, 10U, 0U},
+      .src_is_const = {false, true, false},
+  });
+
+  // Slot 4: final export oColor0 = r1
+  const std::uint32_t s_export = b.AddAluSlot(AluInstruction{
+      .vector_opc = AluVectorOpcode::kMax,
+      .vector_dest = 0U,
+      .vector_write_mask = 0xFU,
+      .export_data = true,
+      .src_reg = {1U, 1U, 0U},
+      .src_is_const = {false, false, false},
+  });
+
+  // CF[0]: LoopStart aL3 (jumps to CF[3] if 0 iterations)
+  b.AddCf(ControlFlowInstruction{
+      .opcode = ControlFlowOpcode::kLoopStart,
+      .address = 3U,
+      .loop_id = 3U,
+  });
+  // CF[1]: Exec loop body
+  b.AddCf(ControlFlowInstruction{
+      .opcode = ControlFlowOpcode::kExec,
+      .address = s_loop_body,
+      .count = 1U,
+  });
+  // CF[2]: LoopEnd aL3 with predicated break
+  b.AddCf(ControlFlowInstruction{
+      .opcode = ControlFlowOpcode::kLoopEnd,
+      .address = 1U,
+      .condition = true,
+      .loop_id = 3U,
+      .is_predicated_break = true,
+  });
+  // CF[3]: CondExec b5 == 1
+  b.AddCf(ControlFlowInstruction{
+      .opcode = ControlFlowOpcode::kCondExec,
+      .address = s_cond_then,
+      .count = 1U,
+      .bool_addr = 5U,
+      .condition = true,
+  });
+  // CF[4]: CondExec b5 == 0 (merges into else!)
+  b.AddCf(ControlFlowInstruction{
+      .opcode = ControlFlowOpcode::kCondExec,
+      .address = s_cond_else,
+      .count = 1U,
+      .bool_addr = 5U,
+      .condition = false,
+  });
+  // CF[5]: CondJmp if b6 == 0 skip to CF[8] (diamond if/else)
+  b.AddCf(ControlFlowInstruction{
+      .opcode = ControlFlowOpcode::kCondJmp,
+      .address = 8U,
+      .bool_addr = 6U,
+      .condition = false,
+  });
+  // CF[6]: CondCall subroutine at CF[11]
+  b.AddCf(ControlFlowInstruction{
+      .opcode = ControlFlowOpcode::kCondCall,
+      .address = 11U,
+      .is_unconditional = true,
+  });
+  // CF[7]: Unconditional jump over else branch to CF[9]
+  b.AddCf(ControlFlowInstruction{
+      .opcode = ControlFlowOpcode::kCondJmp,
+      .address = 9U,
+      .is_unconditional = true,
+  });
+  // CF[8]: Else branch of CondJmp diamond
+  b.AddCf(ControlFlowInstruction{
+      .opcode = ControlFlowOpcode::kExec,
+      .address = s_cond_else,
+      .count = 1U,
+  });
+  // CF[9]: Alloc colors
+  b.AddCf(ControlFlowInstruction{
+      .opcode = ControlFlowOpcode::kAlloc,
+      .alloc_type = AllocType::kInterpolators,
+      .alloc_size = 0U,
+  });
+  // CF[10]: ExecEnd export
+  b.AddCf(ControlFlowInstruction{
+      .opcode = ControlFlowOpcode::kExecEnd,
+      .address = s_export,
+      .count = 1U,
+  });
+  // CF[11]: Subroutine entry
+  b.AddCf(ControlFlowInstruction{
+      .opcode = ControlFlowOpcode::kExec,
+      .address = s_sub,
+      .count = 1U,
+  });
+  // CF[12]: Subroutine return
+  b.AddCf(ControlFlowInstruction{.opcode = ControlFlowOpcode::kReturn});
+
+  const CompiledShader compiled = CompileUcodeToMsl4(b.Build(), ShaderType::kPixel);
+  REQUIRE(compiled.ok);
+  CHECK(DisassembleShader(compiled.decoded).find("endloop") != std::string::npos);
+  const std::string ir_dump = DumpShaderIr(compiled.ir_module);
+  CHECK(ir_dump.find("subroutine xenos_sub_11") != std::string::npos);
+  CHECK(ir_dump.find("loop (aL3)") != std::string::npos);
+  CHECK(ir_dump.find("call xenos_sub_11()") != std::string::npos);
+  CHECK(ir_dump.find("return") != std::string::npos);
+
+  const auto& meta = compiled.ir_module.metadata;
+  CHECK(meta.uses_loops);
+  CHECK(meta.uses_dynamic_indexing);
+  CHECK(meta.uses_subroutines);
+  CHECK(meta.IsLoopConstantUsed(3U));
+  CHECK(meta.IsBoolConstantUsed(5U));
+  CHECK(meta.IsBoolConstantUsed(6U));
+  CHECK(meta.LoopConstantIndices() == std::vector<std::uint32_t>{3U});
+  CHECK(meta.BoolConstantIndices() == std::vector<std::uint32_t>{5U, 6U});
+
+  CHECK(compiled.msl_source.find("sys.loop_constants[3u]") != std::string::npos);
+  CHECK(compiled.msl_source.find(
+            "for (uint loop_iter = 0u; loop_iter < loop_count; ++loop_iter)") != std::string::npos);
+  CHECK(compiled.msl_source.find("float_consts[clamp(int(4) + aL, 0, 255)]") != std::string::npos);
+  CHECK(compiled.msl_source.find("if (p0) { break; }") != std::string::npos);
+  CHECK(compiled.msl_source.find("xenos_bool_const(sys, 5u)") != std::string::npos);
+  CHECK(compiled.msl_source.find("xenos_bool_const(sys, 6u)") != std::string::npos);
+  CHECK(compiled.msl_source.find("static void xenos_sub_11(") != std::string::npos);
+  CHECK(compiled.msl_source.find(
+            "xenos_sub_11(r, pv, ps, a0, aL, p0, out, sys, float_consts, fetch_consts, "
+            "guest_ram);") != std::string::npos);
+}
+
+TEST_CASE("Golden Test 5: Cube/3D/1D tfetch, getCompTexLOD, getGradients, oDepth & memexport",
+          "[gpu][ucode]") {
+  UcodeProgramBuilder b;
+
+  // Slot 0: CUBEv r2, r0, r0
+  const std::uint32_t s_start = b.AddAluSlot(AluInstruction{
+      .vector_opc = AluVectorOpcode::kCube,
+      .vector_dest = 2U,
+      .vector_write_mask = 0xFU,
+      .src_reg = {0U, 0U, 0U},
+      .src_is_const = {false, false, false},
+  });
+
+  // Slot 1: setTexLOD r0.x
+  TextureFetchInstruction set_lod{};
+  set_lod.opcode = FetchOpcode::kSetTextureLod;
+  set_lod.src_reg = 0U;
+  b.AddTFetchSlot(set_lod);
+
+  // Slot 2: setGradientH r0.xyz
+  TextureFetchInstruction set_gh{};
+  set_gh.opcode = FetchOpcode::kSetTextureGradientsH;
+  set_gh.src_reg = 0U;
+  b.AddTFetchSlot(set_gh);
+
+  // Slot 3: setGradientV r1.xyz
+  TextureFetchInstruction set_gv{};
+  set_gv.opcode = FetchOpcode::kSetTextureGradientsV;
+  set_gv.src_reg = 1U;
+  b.AddTFetchSlot(set_gv);
+
+  // Slot 4: tfetchCube r3, r2.xyz, tf1 (reg gradients)
+  TextureFetchInstruction tf_cube{};
+  tf_cube.opcode = FetchOpcode::kTextureFetch;
+  tf_cube.src_reg = 2U;
+  tf_cube.dst_reg = 3U;
+  tf_cube.const_index = 1U;
+  tf_cube.dimension = TextureDimension::kCube;
+  tf_cube.use_register_gradients = true;
+  b.AddTFetchSlot(tf_cube);
+
+  // Slot 5: tfetch3D r4, r0.xyz, tf2 (unnormalized + offset + reg lod)
+  TextureFetchInstruction tf_3d{};
+  tf_3d.opcode = FetchOpcode::kTextureFetch;
+  tf_3d.src_reg = 0U;
+  tf_3d.dst_reg = 4U;
+  tf_3d.const_index = 2U;
+  tf_3d.dimension = TextureDimension::k3D;
+  tf_3d.unnormalized_coords = true;
+  tf_3d.use_register_lod = true;
+  tf_3d.offset_x = 2;
+  tf_3d.offset_y = -2;
+  tf_3d.offset_z = 4;
+  b.AddTFetchSlot(tf_3d);
+
+  // Slot 6: tfetch1D r5, r0.x, tf3 (lod bias)
+  TextureFetchInstruction tf_1d{};
+  tf_1d.opcode = FetchOpcode::kTextureFetch;
+  tf_1d.src_reg = 0U;
+  tf_1d.dst_reg = 5U;
+  tf_1d.const_index = 3U;
+  tf_1d.dimension = TextureDimension::k1D;
+  tf_1d.lod_bias = 16;
+  const std::uint32_t s_queries = b.AddTFetchSlot(tf_1d);
+
+  // Slot 7: getCompTexLOD r6, r0.xy, tf4 (2D)
+  TextureFetchInstruction tf_lod{};
+  tf_lod.opcode = FetchOpcode::kGetTextureComputedLod;
+  tf_lod.src_reg = 0U;
+  tf_lod.dst_reg = 6U;
+  tf_lod.const_index = 4U;
+  tf_lod.dimension = TextureDimension::k2D;
+  b.AddTFetchSlot(tf_lod);
+
+  // Slot 8: getGradients r7, r0.xy, tf4
+  TextureFetchInstruction tf_grad{};
+  tf_grad.opcode = FetchOpcode::kGetTextureGradients;
+  tf_grad.src_reg = 0U;
+  tf_grad.dst_reg = 7U;
+  tf_grad.const_index = 4U;
+  tf_grad.dimension = TextureDimension::k2D;
+  b.AddTFetchSlot(tf_grad);
+
+  // Slot 9: getWeights r8, r0.xy, tf4
+  TextureFetchInstruction tf_w{};
+  tf_w.opcode = FetchOpcode::kGetTextureWeights;
+  tf_w.src_reg = 0U;
+  tf_w.dst_reg = 8U;
+  tf_w.const_index = 4U;
+  tf_w.dimension = TextureDimension::k2D;
+  b.AddTFetchSlot(tf_w);
+
+  // Slot 10: getBCF r9, r0.xy, tf4
+  TextureFetchInstruction tf_bcf{};
+  tf_bcf.opcode = FetchOpcode::kGetTextureBorderColorFrac;
+  tf_bcf.src_reg = 0U;
+  tf_bcf.dst_reg = 9U;
+  tf_bcf.const_index = 4U;
+  tf_bcf.dimension = TextureDimension::k2D;
+  b.AddTFetchSlot(tf_bcf);
+
+  // Slot 11: combine & export oColor0 + oDepth (scalar export!)
+  const std::uint32_t s_exp = b.AddAluSlot(AluInstruction{
+      .vector_opc = AluVectorOpcode::kAdd,
+      .scalar_opc = AluScalarOpcode::kAdds,
+      .vector_dest = 0U,
+      .vector_write_mask = 0xFU,
+      .scalar_dest = static_cast<std::uint8_t>(export_depth),
+      .scalar_write_mask = 0x1U,
+      .export_data = true,
+      .src_reg = {3U, 4U, 6U},
+      .src_is_const = {false, false, false},
+  });
+  // Slot 12: also consume r5, r7, r8, r9 via memexport eA & eM0
+  const std::uint32_t s_mem = b.AddAluSlot(AluInstruction{
+      .vector_opc = AluVectorOpcode::kAdd,
+      .vector_dest = static_cast<std::uint8_t>(export_mem_addr),
+      .vector_write_mask = 0xFU,
+      .export_data = true,
+      .src_reg = {5U, 7U, 0U},
+      .src_is_const = {false, false, false},
+  });
+  b.AddAluSlot(AluInstruction{
+      .vector_opc = AluVectorOpcode::kAdd,
+      .vector_dest = static_cast<std::uint8_t>(export_mem_data_first),
+      .vector_write_mask = 0xFU,
+      .export_data = true,
+      .src_reg = {8U, 9U, 0U},
+      .src_is_const = {false, false, false},
+  });
+
+  // Clause 0: slot 0 ALU + slots 1..5 Fetch
+  std::uint16_t seq0 = 0U;
+  for (std::uint32_t k = 1U; k < 6U; ++k) {
+    seq0 = static_cast<std::uint16_t>(seq0 | (1U << (k * 2U)));
+  }
+  b.AddCf(ControlFlowInstruction{
+      .opcode = ControlFlowOpcode::kExec,
+      .address = s_start,
+      .count = 6U,
+      .serialize = seq0,
+  });
+  b.AddCf(ControlFlowInstruction{
+      .opcode = ControlFlowOpcode::kExec,
+      .address = s_queries,
+      .count = 5U,
+      .serialize = MakeFetchSequence(5U, true),
+  });
+  b.AddCf(ControlFlowInstruction{
+      .opcode = ControlFlowOpcode::kAlloc,
+      .alloc_type = AllocType::kInterpolators,
+      .alloc_size = 0U,
+  });
+  b.AddCf(ControlFlowInstruction{
+      .opcode = ControlFlowOpcode::kExec,
+      .address = s_exp,
+      .count = 1U,
+  });
+  b.AddCf(ControlFlowInstruction{
+      .opcode = ControlFlowOpcode::kAlloc,
+      .alloc_type = AllocType::kMemory,
+      .alloc_size = 1U,
+  });
+  b.AddCf(ControlFlowInstruction{
+      .opcode = ControlFlowOpcode::kExecEnd,
+      .address = s_mem,
+      .count = 2U,
+  });
+
+  const CompiledShader compiled = CompileUcodeToMsl4(b.Build(), ShaderType::kPixel);
+  REQUIRE(compiled.ok);
+  const std::string disasm = DisassembleShader(compiled.decoded);
+  CHECK(disasm.find("oDepth") != std::string::npos);
+  CHECK(disasm.find("eA") != std::string::npos);
+  CHECK(disasm.find("eM0") != std::string::npos);
+  CHECK(disasm.find("oC0") != std::string::npos);
+  CHECK(DumpShaderIr(compiled.ir_module).find("tfetch") != std::string::npos);
+
+  const auto& meta = compiled.ir_module.metadata;
+  CHECK(meta.writes_depth);
+  CHECK(meta.uses_memexport);
+  CHECK(meta.texture_bindings.size() == 4U);  // slots 1, 2, 3, 4
+
+  CHECK(compiled.msl_source.find("xenos_cube(") != std::string::npos);
+  CHECK(compiled.msl_source.find("texturecube<float, access::sample> tex_1 [[texture(1)]]") !=
+        std::string::npos);
+  CHECK(compiled.msl_source.find("texture3d<float, access::sample> tex_2 [[texture(2)]]") !=
+        std::string::npos);
+  CHECK(compiled.msl_source.find("texture1d<float, access::sample> tex_3 [[texture(3)]]") !=
+        std::string::npos);
+  CHECK(compiled.msl_source.find("texture2d<float, access::sample> tex_4 [[texture(4)]]") !=
+        std::string::npos);
+  CHECK(compiled.msl_source.find("gradientcube(tex_grad_h, tex_grad_v)") != std::string::npos);
+  CHECK(compiled.msl_source.find("int3(1, -1, 2)") != std::string::npos);
+  CHECK(compiled.msl_source.find("calculate_clamped_lod(") != std::string::npos);
+  CHECK(compiled.msl_source.find("dfdx(") != std::string::npos);
+  CHECK(compiled.msl_source.find("float depth [[depth(any)]];") != std::string::npos);
+  CHECK(compiled.msl_source.find("device uint* guest_ram [[buffer(3)]]") != std::string::npos);
+  CHECK(compiled.msl_source.find("memexport_addr =") != std::string::npos);
+}
+
+TEST_CASE("IR Optimizer: constant folding and dead-channel elimination", "[gpu][ucode]") {
+  UcodeProgramBuilder b;
+
+  // Slot 0: vfetch setting r1.xyzw = (x, y, 0.0, 1.0)
+  VertexFetchInstruction vf{};
+  vf.src_reg = 0U;
+  vf.dst_reg = 1U;
+  vf.dst_swiz = EncodeFetchDstSwizzle(
+      {SwizzleChannel::kX, SwizzleChannel::kY, SwizzleChannel::kZero, SwizzleChannel::kOne});
+  vf.format = VertexFormat::k32_32Float;
+  vf.stride = 2U;
+  const std::uint32_t s_vf = b.AddVFetchSlot(vf);
+
+  // Slot 1: ADDv r2.xyzw, r1.zzzz, r1.wwww -> all-constant (0 + 1 = 1) -> folds to immediate!
+  const std::uint32_t s_alu = b.AddAluSlot(AluInstruction{
+      .vector_opc = AluVectorOpcode::kAdd,
+      .vector_dest = 2U,
+      .vector_write_mask = 0xFU,
+      .src_reg = {1U, 1U, 0U},
+      .src_swiz = {EncodeAluSwizzle({SwizzleChannel::kZ, SwizzleChannel::kZ, SwizzleChannel::kZ,
+                                     SwizzleChannel::kZ}),
+                   EncodeAluSwizzle({SwizzleChannel::kW, SwizzleChannel::kW, SwizzleChannel::kW,
+                                     SwizzleChannel::kW}),
+                   0x00U},
+  });
+
+  // Slot 2: Completely dead ALU write to r9 (never read!) -> eliminated!
+  b.AddAluSlot(AluInstruction{
+      .vector_opc = AluVectorOpcode::kMul,
+      .vector_dest = 9U,
+      .vector_write_mask = 0xFU,
+      .src_reg = {1U, 2U, 0U},
+  });
+
+  // Slot 3: Partially live ALU write to r3.xyzw where ONLY r3.x is exported -> trims yzw!
+  b.AddAluSlot(AluInstruction{
+      .vector_opc = AluVectorOpcode::kAdd,
+      .vector_dest = 3U,
+      .vector_write_mask = 0xFU,
+      .src_reg = {1U, 2U, 0U},
+  });
+
+  // Slot 4: Export oPos.x = r3.x
+  b.AddAluSlot(AluInstruction{
+      .vector_opc = AluVectorOpcode::kMax,
+      .vector_dest = static_cast<std::uint8_t>(export_position),
+      .vector_write_mask = 0x1U,
+      .export_data = true,
+      .src_reg = {3U, 3U, 0U},
+      .src_swiz = {EncodeAluSwizzle({SwizzleChannel::kX, SwizzleChannel::kX, SwizzleChannel::kX,
+                                     SwizzleChannel::kX}),
+                   EncodeAluSwizzle({SwizzleChannel::kX, SwizzleChannel::kX, SwizzleChannel::kX,
+                                     SwizzleChannel::kX}),
+                   0x00U},
+  });
+
+  b.AddCf(ControlFlowInstruction{
+      .opcode = ControlFlowOpcode::kExec,
+      .address = s_vf,
+      .count = 1U,
+      .serialize = MakeFetchSequence(1U, true),
+  });
+  b.AddCf(ControlFlowInstruction{
+      .opcode = ControlFlowOpcode::kAlloc,
+      .alloc_type = AllocType::kPosition,
+      .alloc_size = 0U,
+  });
+  b.AddCf(ControlFlowInstruction{
+      .opcode = ControlFlowOpcode::kExecEnd,
+      .address = s_alu,
+      .count = 4U,
+  });
+
+  const CompiledShader compiled = CompileUcodeToMsl4(b.Build(), ShaderType::kVertex);
+  REQUIRE(compiled.ok);
+  CHECK(compiled.ir_module.opt_stats.folded_constants >= 1U);
+  CHECK(compiled.ir_module.opt_stats.eliminated_dead_channels >= 3U);
+  CHECK(compiled.ir_module.opt_stats.removed_nops >= 1U);
+  // Dead r[9] should not appear in emitted MSL!
+  CHECK(compiled.msl_source.find("r[9]") == std::string::npos);
+
+  SECTION("Direct IR constant folding across all folded opcodes, modifiers, and DCE paths") {
+    ShaderModule mod{};
+    mod.shader_type = ShaderType::kPixel;
+    mod.ucode_hash = 0x12345678ULL;
+
+    auto make_const_alu = [&](AluVectorOpcode opc, std::uint8_t dst,
+                              const std::array<IrOperand, 3U>& ops, std::uint8_t op_cnt,
+                              bool clamp = false) {
+      ShaderStmt s{};
+      s.kind = ShaderStmtKind::kAlu;
+      s.alu.has_vector = true;
+      s.alu.vector_ssa_id = mod.AllocateSsaId();
+      s.alu.vector_opc = opc;
+      s.alu.vector_operand_count = op_cnt;
+      s.alu.vector_operands = ops;
+      s.alu.vector_writes_gpr = true;
+      s.alu.vector_dst_gpr = dst;
+      s.alu.vector_write_mask = 0xFU;
+      s.alu.vector_clamp = clamp;
+      return s;
+    };
+
+    IrOperand imm_a = IrOperand::MakeImmediate(-2.25F, 0.5F, 1.75F, 3.0F);
+    imm_a.swizzle.channels = {SwizzleChannel::kW, SwizzleChannel::kZ, SwizzleChannel::kY,
+                              SwizzleChannel::kX};
+    imm_a.abs = true;
+    imm_a.negate = true;
+
+    IrOperand imm_b = IrOperand::MakeImmediate(0.0F, 2.0F, 4.0F, -1.0F);
+    imm_b.swizzle.channels = {SwizzleChannel::kZero, SwizzleChannel::kOne, SwizzleChannel::kZ,
+                              SwizzleChannel::kW};
+
+    IrOperand imm_zero = IrOperand::MakeScalarImmediate(0.0F);
+    IrOperand gpr_r0{};
+    gpr_r0.kind = IrOperandKind::kGpr;
+    gpr_r0.index = 0U;
+
+    // Exercise FoldImmediateModifiers + MUL/MAX/MIN/MULADD/FLOOR/TRUNC/FRAC/DOT4/DOT3 + clamp.
+    mod.main_block.stmts.push_back(
+        make_const_alu(AluVectorOpcode::kMul, 1U, {imm_a, imm_b, imm_zero}, 2U, true));
+    mod.main_block.stmts.push_back(
+        make_const_alu(AluVectorOpcode::kMax, 2U, {imm_a, imm_b, imm_zero}, 2U));
+    mod.main_block.stmts.push_back(
+        make_const_alu(AluVectorOpcode::kMin, 3U, {imm_a, imm_b, imm_zero}, 2U));
+    mod.main_block.stmts.push_back(
+        make_const_alu(AluVectorOpcode::kMulAdd, 4U, {imm_a, imm_b, imm_a}, 3U));
+    mod.main_block.stmts.push_back(
+        make_const_alu(AluVectorOpcode::kFloor, 5U, {imm_a, imm_zero, imm_zero}, 1U));
+    mod.main_block.stmts.push_back(
+        make_const_alu(AluVectorOpcode::kTrunc, 6U, {imm_a, imm_zero, imm_zero}, 1U));
+    mod.main_block.stmts.push_back(
+        make_const_alu(AluVectorOpcode::kFrac, 7U, {imm_a, imm_zero, imm_zero}, 1U));
+    mod.main_block.stmts.push_back(
+        make_const_alu(AluVectorOpcode::kDot4, 8U, {imm_a, imm_b, imm_zero}, 2U));
+    mod.main_block.stmts.push_back(
+        make_const_alu(AluVectorOpcode::kDot3, 9U, {imm_a, imm_b, imm_zero}, 2U));
+
+    // Algebraic identities: MULADD(r0, c0, 0) -> MUL(r0, c0), and MUL(r0, 0) -> 0.
+    IrOperand c0{};
+    c0.kind = IrOperandKind::kFloatConst;
+    c0.index = 0U;
+    mod.main_block.stmts.push_back(
+        make_const_alu(AluVectorOpcode::kMulAdd, 10U, {gpr_r0, c0, imm_zero}, 3U));
+    mod.main_block.stmts.push_back(
+        make_const_alu(AluVectorOpcode::kMul, 11U, {gpr_r0, imm_zero, imm_zero}, 2U));
+
+    // Dead vfetch + dead tfetch + dead empty if + dead scalar ALU to exercise all DCE paths.
+    ShaderStmt dead_vf{};
+    dead_vf.kind = ShaderStmtKind::kVFetch;
+    dead_vf.vfetch.ssa_id = mod.AllocateSsaId();
+    dead_vf.vfetch.dst_reg = 12U;
+    dead_vf.vfetch.dst_write_mask = 0xFU;
+    mod.main_block.stmts.push_back(dead_vf);
+
+    ShaderStmt dead_tf{};
+    dead_tf.kind = ShaderStmtKind::kTFetch;
+    dead_tf.tfetch.ssa_id = mod.AllocateSsaId();
+    dead_tf.tfetch.dst_reg = 13U;
+    dead_tf.tfetch.dst_write_mask = 0xFU;
+    dead_tf.tfetch.dst_swizzle.channels = {SwizzleChannel::kX, SwizzleChannel::kY,
+                                           SwizzleChannel::kZero, SwizzleChannel::kOne};
+    mod.main_block.stmts.push_back(dead_tf);
+
+    ShaderStmt dead_sca{};
+    dead_sca.kind = ShaderStmtKind::kAlu;
+    dead_sca.alu.has_scalar = true;
+    dead_sca.alu.scalar_ssa_id = mod.AllocateSsaId();
+    dead_sca.alu.scalar_opc = AluScalarOpcode::kAdds;
+    dead_sca.alu.scalar_operand_count = 2U;
+    dead_sca.alu.scalar_operands = {imm_a, imm_b};
+    dead_sca.alu.scalar_writes_gpr = true;
+    dead_sca.alu.scalar_dst_gpr = 14U;
+    dead_sca.alu.scalar_write_mask = 0xFU;
+    mod.main_block.stmts.push_back(dead_sca);
+
+    ShaderStmt empty_if{};
+    empty_if.kind = ShaderStmtKind::kIf;
+    empty_if.if_stmt.bool_addr = 0U;
+    mod.main_block.stmts.push_back(empty_if);
+
+    // Export r10 so r10 stays live while r1..r9, r11..r14 are folded & eliminated!
+    ShaderStmt exp_alu{};
+    exp_alu.kind = ShaderStmtKind::kAlu;
+    exp_alu.alu.has_vector = true;
+    exp_alu.alu.vector_ssa_id = mod.AllocateSsaId();
+    exp_alu.alu.vector_opc = AluVectorOpcode::kMax;
+    exp_alu.alu.vector_operand_count = 2U;
+    IrOperand r10{};
+    r10.kind = IrOperandKind::kGpr;
+    r10.index = 10U;
+    exp_alu.alu.vector_operands = {r10, r10, imm_zero};
+    exp_alu.alu.vector_write_mask = 0xFU;
+    mod.main_block.stmts.push_back(exp_alu);
+
+    ShaderStmt exp{};
+    exp.kind = ShaderStmtKind::kExport;
+    exp.export_stmt.target = IrExportTarget::kColor;
+    exp.export_stmt.target_index = 0U;
+    exp.export_stmt.write_mask = 0xFU;
+    exp.export_stmt.source_ssa_id = exp_alu.alu.vector_ssa_id;
+    mod.main_block.stmts.push_back(exp);
+
+    const OptimizationStats stats = OptimizeShaderModule(mod);
+    CHECK(stats.folded_constants >= 10U);
+    CHECK(stats.eliminated_dead_channels >= 40U);
+    CHECK(stats.removed_nops >= 10U);
+    CHECK_FALSE(DumpShaderIr(mod).empty());
+  }
+
+  SECTION("Edge-case control flow & analyzer warning paths") {
+    UcodeProgramBuilder eb;
+
+    // Standalone vfetch_mini without vfetch_full triggers a clean warning.
+    VertexFetchInstruction orphan_mini{};
+    orphan_mini.is_mini_fetch = true;
+    orphan_mini.dst_reg = 2U;
+    orphan_mini.dst_reg_am = true;
+    orphan_mini.src_reg_am = true;
+    orphan_mini.pred_select = true;
+    orphan_mini.pred_condition = true;
+    orphan_mini.format = VertexFormat::k32Float;
+    const std::uint32_t s_mini = eb.AddVFetchSlot(orphan_mini);
+
+    // Predicated tfetch, predicated export, predicated kill, and scalar const op with const src0.
+    TextureFetchInstruction pred_tf{};
+    pred_tf.opcode = FetchOpcode::kTextureFetch;
+    pred_tf.src_reg = 0U;
+    pred_tf.dst_reg = 3U;
+    pred_tf.pred_select = true;
+    pred_tf.pred_condition = true;
+    const std::uint32_t s_tf = eb.AddTFetchSlot(pred_tf);
+
+    const std::uint32_t s_pred_exp = eb.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kKillEq,
+        .scalar_opc = AluScalarOpcode::kMulConst0,
+        .vector_dest = 0U,
+        .vector_write_mask = 0xFU,
+        .scalar_dest = 0U,
+        .scalar_write_mask = 0x1U,
+        .export_data = true,
+        .src_reg = {0U, 2U, 3U},
+        .src_is_const = {true, false, true},
+        .pred_select = AluPredicateSelect::kEqual,
+        .pred_condition = true,
+    });
+
+    // CF[0]: NOP
+    eb.AddCf(ControlFlowInstruction{.opcode = ControlFlowOpcode::kNop});
+    // CF[1]: Unconditional forward jump over CF[2] -> CF[3]
+    eb.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kCondJmp,
+        .address = 3U,
+        .is_unconditional = true,
+    });
+    // CF[2]: Skipped NOP
+    eb.AddCf(ControlFlowInstruction{.opcode = ControlFlowOpcode::kNop});
+    // CF[3]: Simple conditional jump (non-diamond if) over CF[4] -> CF[5]
+    eb.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kCondJmp,
+        .address = 5U,
+        .bool_addr = 1U,
+        .condition = true,
+    });
+    // CF[4]: Exec orphan mini vfetch + pred tfetch
+    eb.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExec,
+        .address = s_mini,
+        .count = 2U,
+        .serialize = MakeFetchSequence(2U, true),
+    });
+    // CF[5]: LoopStart using lexical LoopEnd scan (address=0)
+    eb.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kLoopStart,
+        .address = 0U,
+        .loop_id = 1U,
+    });
+    // CF[6]: Conditional predicated call to out-of-range CF + conditional bool call
+    eb.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kCondCall,
+        .address = 999U,
+        .is_predicated = true,
+        .is_unconditional = false,
+    });
+    // CF[7]: LoopEnd
+    eb.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kLoopEnd,
+        .address = 6U,
+        .loop_id = 1U,
+    });
+    // CF[8]: Unstructured backward CondJmp warning
+    eb.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kCondJmp,
+        .address = 1U,
+        .bool_addr = 2U,
+        .condition = true,
+    });
+    // CF[9]: ExecEnd predicated export + kill
+    eb.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExecEnd,
+        .address = s_pred_exp,
+        .count = 1U,
+    });
+    (void)s_tf;
+
+    const CompiledShader edge_res =
+        CompileUcodeToMsl4(eb.Build(), ShaderType::kPixel, EmitOptions{}, DecodeOptions{},
+                           AnalyzeOptions{.run_optimizations = false});
+    REQUIRE(edge_res.ok);
+    CHECK(edge_res.warnings.size() >= 3U);
+    CHECK(edge_res.ir_module.metadata.uses_dynamic_indexing);
+    CHECK(edge_res.ir_module.metadata.uses_predication);
+    CHECK(edge_res.ir_module.metadata.uses_kill);
+  }
+}
+
+TEST_CASE("Comprehensive ALU opcode & VertexFormat MSL 4.1 emission sweep", "[gpu][ucode]") {
+  // Exercise every vector ALU opcode, every scalar ALU opcode, and every vertex format.
+  SECTION("All vector and scalar ALU opcodes emit valid MSL 4.1") {
+    UcodeProgramBuilder b;
+    const std::array<AluVectorOpcode, 30U> all_vec = {
+        AluVectorOpcode::kAdd,           AluVectorOpcode::kMul,
+        AluVectorOpcode::kMax,           AluVectorOpcode::kMin,
+        AluVectorOpcode::kSeq,           AluVectorOpcode::kSgt,
+        AluVectorOpcode::kSge,           AluVectorOpcode::kSne,
+        AluVectorOpcode::kFrac,          AluVectorOpcode::kTrunc,
+        AluVectorOpcode::kFloor,         AluVectorOpcode::kMulAdd,
+        AluVectorOpcode::kCndEq,         AluVectorOpcode::kCndGe,
+        AluVectorOpcode::kCndGt,         AluVectorOpcode::kDot4,
+        AluVectorOpcode::kDot3,          AluVectorOpcode::kDot2Add,
+        AluVectorOpcode::kCube,          AluVectorOpcode::kMax4,
+        AluVectorOpcode::kPredSetEqPush, AluVectorOpcode::kPredSetNePush,
+        AluVectorOpcode::kPredSetGtPush, AluVectorOpcode::kPredSetGePush,
+        AluVectorOpcode::kKillEq,        AluVectorOpcode::kKillGt,
+        AluVectorOpcode::kKillGe,        AluVectorOpcode::kKillNe,
+        AluVectorOpcode::kDst,           AluVectorOpcode::kMovA,
+    };
+
+    const std::array<AluScalarOpcode, 51U> all_sca = {
+        AluScalarOpcode::kAdds,
+        AluScalarOpcode::kAddPrev,
+        AluScalarOpcode::kMuls,
+        AluScalarOpcode::kMulPrev,
+        AluScalarOpcode::kMulPrev2,
+        AluScalarOpcode::kMaxs,
+        AluScalarOpcode::kMins,
+        AluScalarOpcode::kSeqs,
+        AluScalarOpcode::kSgts,
+        AluScalarOpcode::kSges,
+        AluScalarOpcode::kSnes,
+        AluScalarOpcode::kFracs,
+        AluScalarOpcode::kTruncs,
+        AluScalarOpcode::kFloors,
+        AluScalarOpcode::kExpIeee,
+        AluScalarOpcode::kLogClamp,
+        AluScalarOpcode::kLogIeee,
+        AluScalarOpcode::kRecipClamp,
+        AluScalarOpcode::kRecipFf,
+        AluScalarOpcode::kRecipIeee,
+        AluScalarOpcode::kRecipSqClamp,
+        AluScalarOpcode::kRecipSqFf,
+        AluScalarOpcode::kRecipSqIeee,
+        AluScalarOpcode::kMovAs,
+        AluScalarOpcode::kMovAFloor,
+        AluScalarOpcode::kSubs,
+        AluScalarOpcode::kSubPrev,
+        AluScalarOpcode::kPredSetEq,
+        AluScalarOpcode::kPredSetNe,
+        AluScalarOpcode::kPredSetGt,
+        AluScalarOpcode::kPredSetGe,
+        AluScalarOpcode::kPredSetInv,
+        AluScalarOpcode::kPredSetPop,
+        AluScalarOpcode::kPredSetClr,
+        AluScalarOpcode::kPredSetRestore,
+        AluScalarOpcode::kKillEq,
+        AluScalarOpcode::kKillGt,
+        AluScalarOpcode::kKillGe,
+        AluScalarOpcode::kKillNe,
+        AluScalarOpcode::kKillOne,
+        AluScalarOpcode::kSqrtIeee,
+        AluScalarOpcode::kReserved41,
+        AluScalarOpcode::kMulConst0,
+        AluScalarOpcode::kMulConst1,
+        AluScalarOpcode::kAddConst0,
+        AluScalarOpcode::kAddConst1,
+        AluScalarOpcode::kSubConst0,
+        AluScalarOpcode::kSubConst1,
+        AluScalarOpcode::kSin,
+        AluScalarOpcode::kCos,
+        AluScalarOpcode::kRetainPrev,
+    };
+
+    std::uint32_t clause_start = 0U;
+    std::uint8_t clause_len = 0U;
+    for (std::size_t i = 0U; i < all_sca.size(); ++i) {
+      AluInstruction alu{};
+      alu.vector_opc = all_vec[i % all_vec.size()];
+      alu.scalar_opc = all_sca[i];
+      alu.vector_dest = 2U;
+      alu.vector_write_mask = 0xFU;
+      alu.scalar_dest = 3U;
+      alu.scalar_write_mask = 0x1U;
+      alu.src_reg = {0U, 1U, 2U};
+      alu.src_is_const = {false, true, IsAluScalarConstOp(all_sca[i])};
+      const std::uint32_t slot = b.AddAluSlot(alu);
+      if (clause_len == 0U) {
+        clause_start = slot;
+      }
+      ++clause_len;
+      if (clause_len == 6U) {
+        b.AddCf(ControlFlowInstruction{
+            .opcode = ControlFlowOpcode::kExec,
+            .address = clause_start,
+            .count = clause_len,
+        });
+        clause_len = 0U;
+      }
+    }
+    if (clause_len > 0U) {
+      b.AddCf(ControlFlowInstruction{
+          .opcode = ControlFlowOpcode::kExec,
+          .address = clause_start,
+          .count = clause_len,
+      });
+    }
+
+    const std::uint32_t exp_slot = b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kAdd,
+        .vector_dest = 0U,
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {2U, 3U, 0U},
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kAlloc,
+        .alloc_type = AllocType::kInterpolators,
+        .alloc_size = 0U,
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExecEnd,
+        .address = exp_slot,
+        .count = 1U,
+    });
+
+    // Run without DCE so all 51 scalar + 30 vector opcodes emit into MSL!
+    const CompiledShader compiled =
+        CompileUcodeToMsl4(b.Build(), ShaderType::kPixel, EmitOptions{}, DecodeOptions{},
+                           AnalyzeOptions{.run_optimizations = false});
+    REQUIRE(compiled.ok);
+    CHECK_FALSE(DisassembleShader(compiled.decoded).empty());
+    CHECK(compiled.msl_source.find("xenos_rcpc(") != std::string::npos);
+    CHECK(compiled.msl_source.find("xenos_rcpf(") != std::string::npos);
+    CHECK(compiled.msl_source.find("xenos_log2c(") != std::string::npos);
+    CHECK(compiled.msl_source.find("xenos_exp2(") != std::string::npos);
+    CHECK(compiled.msl_source.find("sin(") != std::string::npos);
+    CHECK(compiled.msl_source.find("cos(") != std::string::npos);
+    CHECK(compiled.msl_source.find("sqrt(") != std::string::npos);
+    CHECK(compiled.msl_source.find("a0 = clamp(") != std::string::npos);
+  }
+
+  SECTION("All VertexFormats emit exact vfetch helpers and point size export") {
+    UcodeProgramBuilder b;
+    const std::array<VertexFormat, 18U> fmts = {
+        VertexFormat::k8,          VertexFormat::k8_8,        VertexFormat::k8_8_8_8,
+        VertexFormat::k2_10_10_10, VertexFormat::k10_11_11,   VertexFormat::k11_11_10,
+        VertexFormat::k16,         VertexFormat::k16_16,      VertexFormat::k16_16_16_16,
+        VertexFormat::k16Float,    VertexFormat::k16_16Float, VertexFormat::k16_16_16_16Float,
+        VertexFormat::k32,         VertexFormat::k32_32,      VertexFormat::k32_32_32_32,
+        VertexFormat::k32Float,    VertexFormat::k32_32Float, VertexFormat::k32_32_32_32Float,
+    };
+
+    std::uint32_t clause_start = 0U;
+    std::uint8_t clause_len = 0U;
+    for (std::size_t i = 0U; i < fmts.size(); ++i) {
+      VertexFetchInstruction vf{};
+      vf.src_reg = 0U;
+      vf.dst_reg = 1U;
+      vf.const_index = static_cast<std::uint8_t>(i % 16U);
+      vf.format = fmts[i];
+      vf.is_signed = (i % 2U) == 1U;
+      vf.is_normalized = (i % 3U) != 0U;
+      vf.exp_adjust = (i == 0U) ? 2 : 0;
+      vf.stride = 4U;
+      const std::uint32_t slot = b.AddVFetchSlot(vf);
+      if (clause_len == 0U) {
+        clause_start = slot;
+      }
+      ++clause_len;
+      if (clause_len == 6U) {
+        b.AddCf(ControlFlowInstruction{
+            .opcode = ControlFlowOpcode::kExec,
+            .address = clause_start,
+            .count = clause_len,
+            .serialize = MakeFetchSequence(clause_len, true),
+        });
+        clause_len = 0U;
+      }
+    }
+
+    const std::uint32_t exp_slot = b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMax,
+        .scalar_opc = AluScalarOpcode::kAdds,
+        .vector_dest = static_cast<std::uint8_t>(export_position),
+        .vector_write_mask = 0xFU,
+        .scalar_dest = static_cast<std::uint8_t>(export_point_size),
+        .scalar_write_mask = 0x1U,
+        .export_data = true,
+        .src_reg = {1U, 1U, 1U},
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kAlloc,
+        .alloc_type = AllocType::kPosition,
+        .alloc_size = 0U,
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExecEnd,
+        .address = exp_slot,
+        .count = 1U,
+    });
+
+    const CompiledShader compiled =
+        CompileUcodeToMsl4(b.Build(), ShaderType::kVertex, EmitOptions{}, DecodeOptions{},
+                           AnalyzeOptions{.run_optimizations = false});
+    REQUIRE(compiled.ok);
+    CHECK(DisassembleShader(compiled.decoded).find("oPts") != std::string::npos);
+    CHECK(compiled.ir_module.metadata.writes_point_size);
+    CHECK(compiled.msl_source.find("float point_size [[point_size]];") != std::string::npos);
+    CHECK(compiled.msl_source.find("xenos_vfetch_2_10_10_10(") != std::string::npos);
+    CHECK(compiled.msl_source.find("xenos_vfetch_10_11_11(") != std::string::npos);
+    CHECK(compiled.msl_source.find("xenos_vfetch_11_11_10(") != std::string::npos);
+    CHECK(compiled.msl_source.find("xenos_vfetch_16_16_16_16_float(") != std::string::npos);
+    CHECK(compiled.msl_source.find("xenos_vfetch_32_int(") != std::string::npos);
+    CHECK(compiled.msl_source.find("ldexp(") != std::string::npos);
+  }
+}
+
+TEST_CASE("D3D9 Xbox 360 shader container parser (0x102A1100 / 0x102A1101) & guest scanner",
+          "[gpu][ucode]") {
+  // Build one minimal VS and one minimal PS.
+  UcodeProgramBuilder vs_b;
+  const std::uint32_t vs_s = vs_b.AddAluSlot(AluInstruction{
+      .vector_opc = AluVectorOpcode::kMax,
+      .vector_dest = static_cast<std::uint8_t>(export_position),
+      .vector_write_mask = 0xFU,
+      .export_data = true,
+      .src_reg = {0U, 0U, 0U},
+  });
+  vs_b.AddCf(ControlFlowInstruction{
+      .opcode = ControlFlowOpcode::kAlloc,
+      .alloc_type = AllocType::kPosition,
+      .alloc_size = 0U,
+  });
+  vs_b.AddCf(ControlFlowInstruction{
+      .opcode = ControlFlowOpcode::kExecEnd,
+      .address = vs_s,
+      .count = 1U,
+  });
+  const std::vector<std::uint32_t> vs_dwords = vs_b.Build();
+
+  UcodeProgramBuilder ps_b;
+  const std::uint32_t ps_s = ps_b.AddAluSlot(AluInstruction{
+      .vector_opc = AluVectorOpcode::kMax,
+      .vector_dest = 0U,
+      .vector_write_mask = 0xFU,
+      .export_data = true,
+      .src_reg = {0U, 0U, 0U},
+      .src_is_const = {true, true, false},
+  });
+  ps_b.AddCf(ControlFlowInstruction{
+      .opcode = ControlFlowOpcode::kAlloc,
+      .alloc_type = AllocType::kInterpolators,
+      .alloc_size = 0U,
+  });
+  ps_b.AddCf(ControlFlowInstruction{
+      .opcode = ControlFlowOpcode::kExecEnd,
+      .address = ps_s,
+      .count = 1U,
+  });
+  const std::vector<std::uint32_t> ps_dwords = ps_b.Build();
+
+  const std::vector<std::uint8_t> vs_blob = BuildD3d9ShaderContainer(
+      ShaderType::kVertex, vs_dwords, "c:\\Temp\\UPDB\\test_vs.updb", true, true);
+  const std::vector<std::uint8_t> ps_blob = BuildD3d9ShaderContainer(
+      ShaderType::kPixel, ps_dwords, "c:\\Temp\\UPDB\\test_ps.updb", false, false);
+
+  // Embed both containers inside a simulated guest memory buffer surrounded by noise + fake magic.
+  std::vector<std::uint8_t> guest_mem(64U, 0xAAU);
+  // Insert a bogus magic header with absurd sizes to confirm false positives are rejected.
+  xmetal::base::StoreBigEndian<std::uint32_t>(guest_mem.data() + 16U, shader_container_magic_pixel);
+  xmetal::base::StoreBigEndian<std::uint32_t>(guest_mem.data() + 20U, 0xFFFFFFFFU);
+
+  const std::uint32_t vs_offset = static_cast<std::uint32_t>(guest_mem.size());
+  guest_mem.insert(guest_mem.end(), vs_blob.begin(), vs_blob.end());
+  guest_mem.resize((guest_mem.size() + 31U) & ~std::size_t{3U}, 0x55U);
+
+  const std::uint32_t ps_offset = static_cast<std::uint32_t>(guest_mem.size());
+  guest_mem.insert(guest_mem.end(), ps_blob.begin(), ps_blob.end());
+
+  const std::vector<ExtractedShader> found =
+      ExtractXenosShadersFromGuestMemory(guest_mem, 0x82000000U);
+  REQUIRE(found.size() == 2U);
+
+  CHECK(found[0].shader_type == ShaderType::kVertex);
+  CHECK(found[0].guest_address == 0x82000000U + vs_offset);
+  CHECK(found[0].debug_name == "c:\\Temp\\UPDB\\test_vs.updb");
+  const CompiledShader vs_compiled =
+      CompileUcodeToMsl4(found[0].ucode_dwords, found[0].shader_type);
+  REQUIRE(vs_compiled.ok);
+  CHECK(vs_compiled.ir_module.metadata.writes_position);
+
+  CHECK(found[1].shader_type == ShaderType::kPixel);
+  CHECK(found[1].guest_address == 0x82000000U + ps_offset);
+  CHECK(found[1].debug_name == "c:\\Temp\\UPDB\\test_ps.updb");
+  const CompiledShader ps_compiled =
+      CompileUcodeToMsl4(found[1].ucode_dwords, found[1].shader_type);
+  REQUIRE(ps_compiled.ok);
+  CHECK(ps_compiled.ir_module.metadata.color_target_mask == 0x1U);
+}
+
+TEST_CASE("Texture fetch dword_2 hardware bitfields & slot dimension resolution", "[gpu][ucode]") {
+  // Verify exact hardware bit positions of TextureFetchInstruction dword_2 observed in retail
+  // Xbox 360 shaders (e.g., Halo 4 0x83577840: 0x00004000 = 2D, 0x00008000 = 3D, 0x0000C000 = Cube,
+  // 0x03FF4000 = 2D with (-0.5, -0.5) texel offsets).
+  {
+    const RawInstructionSlot s2d{
+        .dword_0 = 0xB8080041U, .dword_1 = 0x1F1FF688U, .dword_2 = 0x4000U};
+    const TextureFetchInstruction tf2d = DecodeTextureFetch(s2d);
+    CHECK(tf2d.opcode == FetchOpcode::kTextureFetch);
+    CHECK(tf2d.dimension == TextureDimension::k2D);
+    CHECK(tf2d.offset_x == 0);
+    CHECK(tf2d.offset_y == 0);
+    CHECK(tf2d.offset_z == 0);
+    CHECK(tf2d.use_computed_lod);
+    CHECK_FALSE(tf2d.use_register_gradients);
+
+    const RawInstructionSlot s3d{
+        .dword_0 = 0x10080041U, .dword_1 = 0x1F1FF688U, .dword_2 = 0x8000U};
+    CHECK(DecodeTextureFetch(s3d).dimension == TextureDimension::k3D);
+
+    const RawInstructionSlot scube{
+        .dword_0 = 0x10080041U, .dword_1 = 0x1F1FF688U, .dword_2 = 0xC000U};
+    CHECK(DecodeTextureFetch(scube).dimension == TextureDimension::kCube);
+
+    const RawInstructionSlot spcf{
+        .dword_0 = 0x10080041U, .dword_1 = 0x1F1FF688U, .dword_2 = 0x03FF4000U};
+    const TextureFetchInstruction tfpcf = DecodeTextureFetch(spcf);
+    CHECK(tfpcf.dimension == TextureDimension::k2D);
+    CHECK(tfpcf.offset_x == -1);
+    CHECK(tfpcf.offset_y == -1);
+    CHECK(tfpcf.offset_z == 0);
+
+    // Verify use_reg_gradients (d2[0]), sample_location (d2[1]), lod_bias (d2[8:2]).
+    const RawInstructionSlot sgrad{
+        .dword_0 = 0x10080041U, .dword_1 = 0x00000688U, .dword_2 = 0x00004013U};
+    const TextureFetchInstruction tfgrad = DecodeTextureFetch(sgrad);
+    CHECK(tfgrad.use_register_gradients);
+    CHECK(tfgrad.sample_location);
+    CHECK(tfgrad.lod_bias == 4);
+    CHECK(tfgrad.dimension == TextureDimension::k2D);
+  }
+
+  // Halo 4 0x83577840 regression: getGradients (dim=k1D on tf0) preceding tfetch2D (tf0),
+  // plus conflicting dimensions on tf1 (getCompTexLOD k1D + tfetch1D + tfetch3D) must resolve
+  // consistently between entry-point parameter declarations and emitted .sample() calls.
+  UcodeProgramBuilder b;
+
+  TextureFetchInstruction grad0{};
+  grad0.opcode = FetchOpcode::kGetTextureGradients;
+  grad0.src_reg = 0U;
+  grad0.dst_reg = 1U;
+  grad0.const_index = 0U;
+  grad0.dimension = TextureDimension::k1D;
+  const std::uint32_t s_start = b.AddTFetchSlot(grad0);
+
+  TextureFetchInstruction tf0_2d{};
+  tf0_2d.opcode = FetchOpcode::kTextureFetch;
+  tf0_2d.src_reg = 0U;
+  tf0_2d.dst_reg = 2U;
+  tf0_2d.const_index = 0U;
+  tf0_2d.dimension = TextureDimension::k2D;
+  tf0_2d.use_computed_lod = true;
+  b.AddTFetchSlot(tf0_2d);
+
+  TextureFetchInstruction lod1_1d{};
+  lod1_1d.opcode = FetchOpcode::kGetTextureComputedLod;
+  lod1_1d.src_reg = 0U;
+  lod1_1d.dst_reg = 3U;
+  lod1_1d.const_index = 1U;
+  lod1_1d.dimension = TextureDimension::k1D;
+  b.AddTFetchSlot(lod1_1d);
+
+  TextureFetchInstruction tf1_1d{};
+  tf1_1d.opcode = FetchOpcode::kTextureFetch;
+  tf1_1d.src_reg = 0U;
+  tf1_1d.dst_reg = 4U;
+  tf1_1d.const_index = 1U;
+  tf1_1d.dimension = TextureDimension::k1D;
+  b.AddTFetchSlot(tf1_1d);
+
+  TextureFetchInstruction tf1_3d{};
+  tf1_3d.opcode = FetchOpcode::kTextureFetch;
+  tf1_3d.src_reg = 0U;
+  tf1_3d.dst_reg = 5U;
+  tf1_3d.const_index = 1U;
+  tf1_3d.dimension = TextureDimension::k3D;
+  tf1_3d.use_computed_lod = true;
+  b.AddTFetchSlot(tf1_3d);
+
+  const std::uint32_t s_alu0 = b.AddAluSlot(AluInstruction{
+      .vector_opc = AluVectorOpcode::kAdd,
+      .vector_dest = 2U,
+      .vector_write_mask = 0xFU,
+      .src_reg = {2U, 3U, 0U},
+      .src_is_const = {false, false, false},
+  });
+  b.AddAluSlot(AluInstruction{
+      .vector_opc = AluVectorOpcode::kAdd,
+      .vector_dest = 5U,
+      .vector_write_mask = 0xFU,
+      .src_reg = {5U, 4U, 0U},
+      .src_is_const = {false, false, false},
+  });
+  b.AddAluSlot(AluInstruction{
+      .vector_opc = AluVectorOpcode::kAdd,
+      .vector_dest = 0U,
+      .vector_write_mask = 0xFU,
+      .export_data = true,
+      .src_reg = {2U, 5U, 0U},
+      .src_is_const = {false, false, false},
+  });
+
+  b.AddCf(ControlFlowInstruction{
+      .opcode = ControlFlowOpcode::kExec,
+      .address = s_start,
+      .count = 5U,
+      .serialize = MakeFetchSequence(5U, true),
+  });
+  b.AddCf(ControlFlowInstruction{
+      .opcode = ControlFlowOpcode::kAlloc,
+      .alloc_type = AllocType::kInterpolators,
+      .alloc_size = 0U,
+  });
+  b.AddCf(ControlFlowInstruction{
+      .opcode = ControlFlowOpcode::kExecEnd,
+      .address = s_alu0,
+      .count = 3U,
+  });
+
+  const CompiledShader compiled = CompileUcodeToMsl4(b.Build(), ShaderType::kPixel);
+  REQUIRE(compiled.ok);
+  REQUIRE(compiled.ir_module.metadata.texture_bindings.size() == 2U);
+  CHECK(compiled.ir_module.metadata.texture_bindings[0].fetch_slot == 0U);
+  CHECK(compiled.ir_module.metadata.texture_bindings[0].dimension == TextureDimension::k2D);
+  CHECK(compiled.ir_module.metadata.texture_bindings[1].fetch_slot == 1U);
+  CHECK(compiled.ir_module.metadata.texture_bindings[1].dimension == TextureDimension::k3D);
+
+  CHECK(compiled.msl_source.find("texture2d<float, access::sample> tex_0 [[texture(0)]]") !=
+        std::string::npos);
+  CHECK(compiled.msl_source.find("texture3d<float, access::sample> tex_1 [[texture(1)]]") !=
+        std::string::npos);
+  CHECK(compiled.msl_source.find("tex_0.sample(smp_0, float2(") != std::string::npos);
+  CHECK(compiled.msl_source.find("tex_1.sample(smp_1, float3(") != std::string::npos);
+  CHECK(compiled.msl_source.find("tex_1.calculate_clamped_lod(smp_1, float3(") !=
+        std::string::npos);
+}
+
+TEST_CASE("Optional live games/ retail Xenos shader extraction & MSL 4.1 sweep",
+          "[gpu][ucode][live]") {
+  const char* games_dir_env = std::getenv("XMETAL_LIVE_GAMES_DIR");
+  if (games_dir_env == nullptr || games_dir_env[0] == '\0') {
+    SUCCEED("XMETAL_LIVE_GAMES_DIR not set; skipping optional live retail shader sweep.");
+    return;
+  }
+
+  const std::filesystem::path games_dir(games_dir_env);
+  if (!std::filesystem::exists(games_dir)) {
+    SUCCEED("XMETAL_LIVE_GAMES_DIR does not exist; skipping optional live retail shader sweep.");
+    return;
+  }
+
+  std::size_t total_isos_probed = 0U;
+  std::size_t total_shaders_extracted = 0U;
+  std::size_t total_shaders_compiled = 0U;
+
+  for (const auto& entry : std::filesystem::directory_iterator(games_dir)) {
+    if (!entry.is_regular_file() || entry.path().extension() != ".iso") {
+      continue;
+    }
+    ++total_isos_probed;
+
+    auto disc = std::make_unique<xmetal::vfs::DiscImageDevice>("/Device/Cdrom0", entry.path());
+    if (disc->Mount() != xmetal::vfs::VfsStatus::kSuccess) {
+      continue;
+    }
+
+    xmetal::vfs::VfsEntry* xex_entry = disc->ResolvePath("default.xex");
+    if (xex_entry == nullptr) {
+      continue;
+    }
+    std::vector<std::byte> xex_bytes;
+    if (xex_entry->ReadAll(&xex_bytes) != xmetal::vfs::VfsStatus::kSuccess) {
+      continue;
+    }
+
+    xmetal::memory::Memory mem;
+    if (!mem.Initialize()) {
+      continue;
+    }
+    xmetal::kernel::XexModule xex;
+    const auto load_res = xex.LoadFromBuffer("default.xex", xex_bytes, &mem);
+    if (!load_res.ok()) {
+      continue;
+    }
+
+    const std::uint32_t base_addr = xex.base_address();
+    const std::uint32_t image_size = xex.image_size();
+    const auto* host_ptr = mem.TranslateVirtual(base_addr);
+    if (host_ptr == nullptr || image_size == 0U) {
+      continue;
+    }
+
+    const auto extracted = ExtractXenosShadersFromGuestMemory(
+        std::span<const std::uint8_t>(host_ptr, image_size), base_addr, 256U);
+    total_shaders_extracted += extracted.size();
+
+    for (const auto& sh : extracted) {
+      const CompiledShader compiled = CompileUcodeToMsl4(sh.ucode_dwords, sh.shader_type);
+      CHECK(compiled.ok);
+      if (compiled.ok) {
+        CHECK_FALSE(compiled.msl_source.empty());
+        ++total_shaders_compiled;
+      }
+    }
+    xex.Unload(mem);
+  }
+
+  CHECK(total_isos_probed > 0U);
+  CHECK(total_shaders_compiled == total_shaders_extracted);
+}
+
+}  // namespace xmetal::gpu::ucode

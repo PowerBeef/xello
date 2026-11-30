@@ -11,7 +11,11 @@
 #include "xmetal/cpu/hir/hir_builder.h"
 #include "xmetal/cpu/ppc/ppc_context.h"
 #include "xmetal/cpu/ppc/ppc_frontend.h"
+#include "xmetal/gpu/metal4/metal4_context.h"
 #include "xmetal/gpu/metal4/metal4_graphics_system.h"
+#include "xmetal/gpu/metal4/pipeline_cache.h"
+#include "xmetal/gpu/ucode/msl4_emitter.h"
+#include "xmetal/gpu/ucode/ucode_decoder.h"
 #include "xmetal/kernel/export_resolver.h"
 #include "xmetal/kernel/xex_headers.h"
 #include "xmetal/kernel/xex_module.h"
@@ -237,20 +241,24 @@ void PrintUsage() {
       << "Usage:\n"
       << "  xmetal-cli --version | --host-info | --help\n"
       << "  xmetal-cli vfs-dump <path>\n"
-      << "  xmetal-cli run [--gpu=null] [--audio=null] [--timeout-ms N]\n"
+      << "  xmetal-cli run [--gpu=null|metal4] [--audio=null] [--timeout-ms N]\n"
+      << "             [--capture-frame=<N>] [--capture-output=<path>]\n"
       << "             [--dlc-dir <dir>] [--system-update-dir <dir>] [--report-json <path>]\n"
       << "             <path>\n"
       << "  xmetal-cli run-ppc [--bench matrix|sha256|lockfree|all] [--threads 6]\n"
       << "             [--duration-ms 1500]\n"
-      << "  xmetal-cli --games-dir <dir> --stage=<vfs-xex|ppc-scan|kernel-boot> [--smoke|--full]\n"
-      << "             [--gpu=null] [--audio=null] [--timeout-ms 1500]\n"
-      << "             [--report-json <path>] [--baseline-dir <dir>]\n"
-      << "  xmetal-cli --system-update-dir <dir> --stage=<vfs-xex|ppc-scan|kernel-boot>\n"
+      << "  xmetal-cli --games-dir <dir> --stage=<vfs-xex|ppc-scan|kernel-boot|shader-sweep>\n"
+      << "             [--smoke|--full] [--gpu=null|metal4] [--audio=null] [--timeout-ms 1500]\n"
+      << "             [--capture-frame=<N>] [--report-json <path>] [--baseline-dir <dir>]\n"
+      << "  xmetal-cli --system-update-dir <dir> "
+         "--stage=<vfs-xex|ppc-scan|kernel-boot|shader-sweep>\n"
       << "             [--smoke|--full] [--report-json <path>] [--baseline-dir <dir>]\n"
       << "\nCVar overrides (CLI > Env XMETAL_* > TOML > Default):\n"
       << "  --general.log_level=<trace|debug|info|warn|error|off>\n"
       << "  --memory.protect_zero=<true|false>\n"
       << "  --memory.scribble_heap=<true|false>\n"
+      << "  --gpu.capture_frame=<int64>\n"
+      << "  --gpu.capture_output=<path>\n"
       << "  --xex.retail_key=<32-hex-chars>\n";
 }
 
@@ -2791,6 +2799,479 @@ int RunGamesDirKernelBoot(const fs::path& games_dir, bool full_mode,
   return any_failure ? 1 : 0;
 }
 
+[[nodiscard]] double ComputePercentileSorted(std::vector<double> samples, double pct) noexcept {
+  if (samples.empty()) {
+    return 0.0;
+  }
+  std::ranges::sort(samples);
+  if (samples.size() == 1U) {
+    return samples.front();
+  }
+  const double pos = pct * static_cast<double>(samples.size() - 1U);
+  const auto lo = static_cast<std::size_t>(std::floor(pos));
+  const auto hi = static_cast<std::size_t>(std::ceil(pos));
+  const double frac = pos - static_cast<double>(lo);
+  return samples[lo] * (1.0 - frac) + samples[hi] * frac;
+}
+
+struct ShaderSweepTitleRecord {
+  std::string filename;
+  std::string package_format;
+  std::uint32_t title_id = 0U;
+  std::uint32_t media_id = 0U;
+  bool ok = false;
+  std::string error;
+  std::size_t shaders_extracted = 0U;
+  std::size_t vertex_shaders = 0U;
+  std::size_t pixel_shaders = 0U;
+  std::size_t unique_shaders = 0U;
+  std::size_t msl_translated = 0U;
+  std::size_t mtl4_compiled = 0U;
+  std::size_t mtl4_failed = 0U;
+  std::size_t cold_psos_compiled = 0U;
+  double median_library_ms = 0.0;
+  double p95_library_ms = 0.0;
+  double median_cold_pso_ms = 0.0;
+  double p95_cold_pso_ms = 0.0;
+  double total_ms = 0.0;
+  std::vector<std::string> failure_samples;
+};
+
+[[nodiscard]] std::string SerializeShaderSweepTitleJson(const ShaderSweepTitleRecord& rec,
+                                                        int indent_spaces) {
+  const std::string pad(static_cast<std::size_t>(indent_spaces), ' ');
+  const std::string pad2(static_cast<std::size_t>(indent_spaces + 2), ' ');
+  const double coverage = (rec.shaders_extracted > 0U)
+                              ? (100.0 * static_cast<double>(rec.mtl4_compiled) /
+                                 static_cast<double>(rec.shaders_extracted))
+                              : 100.0;
+
+  std::ostringstream os;
+  os << std::fixed << std::setprecision(3);
+  os << "{\n"
+     << pad2 << R"("filename": ")" << JsonEscape(rec.filename) << "\",\n"
+     << pad2 << R"("format": ")" << JsonEscape(rec.package_format) << "\",\n"
+     << pad2 << R"("title_id": ")" << Hex32Plain(rec.title_id) << "\",\n"
+     << pad2 << R"("media_id": ")" << Hex32Plain(rec.media_id) << "\",\n"
+     << pad2 << R"("ok": )" << (rec.ok ? "true" : "false") << ",\n"
+     << pad2 << R"("shaders_extracted": )" << rec.shaders_extracted << ",\n"
+     << pad2 << R"("vertex_shaders": )" << rec.vertex_shaders << ",\n"
+     << pad2 << R"("pixel_shaders": )" << rec.pixel_shaders << ",\n"
+     << pad2 << R"("unique_shaders": )" << rec.unique_shaders << ",\n"
+     << pad2 << R"("msl_translated": )" << rec.msl_translated << ",\n"
+     << pad2 << R"("mtl4_compiled": )" << rec.mtl4_compiled << ",\n"
+     << pad2 << R"("mtl4_failed": )" << rec.mtl4_failed << ",\n"
+     << pad2 << R"("live_compile_coverage_pct": )" << coverage << ",\n"
+     << pad2 << R"("cold_psos_compiled": )" << rec.cold_psos_compiled << ",\n"
+     << pad2 << R"("median_library_ms": )" << rec.median_library_ms << ",\n"
+     << pad2 << R"("p95_library_ms": )" << rec.p95_library_ms << ",\n"
+     << pad2 << R"("median_cold_pso_ms": )" << rec.median_cold_pso_ms << ",\n"
+     << pad2 << R"("p95_cold_pso_ms": )" << rec.p95_cold_pso_ms << ",\n"
+     << pad2 << R"("total_ms": )" << rec.total_ms;
+  if (!rec.error.empty()) {
+    os << ",\n" << pad2 << R"("error": ")" << JsonEscape(rec.error) << "\"";
+  }
+  if (!rec.failure_samples.empty()) {
+    os << ",\n" << pad2 << "\"failure_samples\": [";
+    for (std::size_t i = 0U; i < rec.failure_samples.size(); ++i) {
+      if (i > 0U) {
+        os << ", ";
+      }
+      os << "\"" << JsonEscape(rec.failure_samples[i]) << "\"";
+    }
+    os << "]";
+  }
+  os << "\n" << pad << "}";
+  return os.str();
+}
+
+int RunGamesDirShaderSweep(const fs::path& games_dir, bool full_mode,
+                           const std::optional<fs::path>& report_json,
+                           const std::optional<fs::path>& baseline_dir,
+                           const xmetal::memory::MemoryConfig& mem_config,
+                           const xmetal::kernel::XexKeyRing& key_ring) {
+  XMETAL_SIGNPOST_SCOPE(xmetal::base::LogCategory::kGpu, "cli_games_shader_sweep");
+
+  std::error_code ec;
+  if (!fs::is_directory(games_dir, ec)) {
+    std::cerr << "games-dir: directory not found: " << games_dir.string() << "\n";
+    return 1;
+  }
+
+  std::vector<fs::path> candidates;
+  for (const auto& entry : fs::directory_iterator(games_dir, ec)) {
+    if (ec) {
+      break;
+    }
+    const fs::path& p = entry.path();
+    const std::string fname = p.filename().string();
+    if (!fname.empty() && fname[0] == '.') {
+      continue;
+    }
+    if (entry.is_regular_file(ec)) {
+      if (xmetal::vfs::DetectPackageFormat(p) != xmetal::vfs::PackageFormat::kUnknown) {
+        candidates.push_back(p);
+      }
+    } else if (entry.is_directory(ec)) {
+      if (!EqualsIgnoreCaseAscii(fname, "dlc") && IsSupportedGameDirectory(p)) {
+        candidates.push_back(p);
+      }
+    }
+  }
+  std::ranges::sort(candidates, [](const fs::path& a, const fs::path& b) {
+    return a.filename().string() < b.filename().string();
+  });
+
+  if (candidates.empty()) {
+    std::cout << "[shader-sweep] No supported titles discovered in '" << games_dir.string()
+              << "'.\n";
+    return 0;
+  }
+
+  std::vector<fs::path> selected;
+  if (full_mode) {
+    selected = candidates;
+  } else {
+    for (const fs::path& p : candidates) {
+      const std::string lower = ToLowerAscii(p.filename().string());
+      if (lower.find("halo 4") != std::string::npos && lower.find("disc 1") != std::string::npos) {
+        selected.push_back(p);
+        break;
+      }
+    }
+    if (selected.empty()) {
+      selected.push_back(candidates.front());
+    }
+  }
+
+  xmetal::memory::Memory memory;
+  if (!memory.Initialize(mem_config)) {
+    std::cerr << "shader-sweep: failed to initialize 512 MiB UMA guest memory\n";
+    return 1;
+  }
+
+  xmetal::gpu::metal4::Metal4Context metal_ctx;
+  if (!metal_ctx.Initialize(&memory)) {
+    std::cerr
+        << "shader-sweep: failed to initialize Metal 4.1 context (Apple9 + Metal4 required)\n";
+    return 1;
+  }
+
+  xmetal::gpu::metal4::PipelineCacheConfig cache_cfg{};
+  cache_cfg.enable_async_specialization = false;
+  cache_cfg.enable_pipeline_serializer = false;
+  xmetal::gpu::metal4::PipelineCache pipeline_cache;
+  if (!pipeline_cache.Initialize(&metal_ctx, cache_cfg)) {
+    std::cerr << "shader-sweep: failed to initialize Metal 4.1 PipelineCache\n";
+    return 1;
+  }
+
+  const auto& gpu_caps = metal_ctx.Capabilities();
+  std::cout << "X-Metal Phase 4 Live Metal 4.1 Shader Sweep (stage=shader-sweep, mode="
+            << (full_mode ? "full" : "smoke") << ", titles=" << selected.size() << "/"
+            << candidates.size() << ", device=" << gpu_caps.device_name << ")\n";
+
+  std::vector<ShaderSweepTitleRecord> records;
+  records.reserve(selected.size());
+  std::vector<double> all_lib_ms;
+  std::vector<double> all_cold_pso_ms;
+  std::size_t agg_extracted = 0U;
+  std::size_t agg_vs = 0U;
+  std::size_t agg_ps = 0U;
+  std::size_t agg_translated = 0U;
+  std::size_t agg_compiled = 0U;
+  std::size_t agg_failed = 0U;
+  std::size_t agg_cold_psos = 0U;
+  double agg_elapsed_ms = 0.0;
+  bool any_failure = false;
+
+  for (const fs::path& item : selected) {
+    const auto t0 = std::chrono::steady_clock::now();
+    ShaderSweepTitleRecord rec{};
+    rec.filename = item.filename().string();
+
+    xmetal::vfs::VirtualFileSystem vfs;
+    const xmetal::vfs::AutoMountResult mount =
+        vfs.AutoMountPackage(item, xmetal::vfs::kCdromDevicePath, /*host_dir_read_only=*/true);
+    if (mount.status != xmetal::vfs::VfsStatus::kSuccess || mount.device == nullptr) {
+      rec.ok = false;
+      rec.error = "mount_failed:" + std::string(xmetal::vfs::ToString(mount.status));
+      rec.total_ms =
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      any_failure = true;
+      records.push_back(std::move(rec));
+      continue;
+    }
+    rec.package_format = mount.format_name;
+
+    const std::string xex_vfs_path = FindPrimaryXexVfsPath(vfs, mount.device);
+    if (xex_vfs_path.empty()) {
+      rec.ok = false;
+      rec.error = "no_primary_xex_found";
+      rec.total_ms =
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      any_failure = true;
+      records.push_back(std::move(rec));
+      continue;
+    }
+
+    xmetal::kernel::ExportResolver resolver;
+    resolver.RegisterDefaultPhase1Metadata();
+    xmetal::kernel::ModuleManager mod_mgr(&memory, &resolver);
+    xmetal::kernel::XexLoadResult load_res{};
+    xmetal::kernel::XexModule* mod =
+        mod_mgr.LoadModuleFromVfs(xex_vfs_path, vfs, key_ring, &load_res);
+    if (mod == nullptr || !load_res.ok() || !mod->is_loaded()) {
+      rec.ok = false;
+      rec.error = "xex_load_failed:" + std::string(xmetal::kernel::ToString(load_res.status));
+      rec.total_ms =
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      any_failure = true;
+      mod_mgr.UnloadAll();
+      records.push_back(std::move(rec));
+      continue;
+    }
+
+    rec.title_id = mod->title_id();
+    rec.media_id = mod->media_id();
+
+    const std::uint32_t base_addr = mod->base_address();
+    const std::uint32_t image_size = mod->image_size();
+    const std::uint8_t* host_ptr = memory.TranslateVirtual(base_addr);
+
+    std::vector<double> title_lib_ms;
+    std::vector<double> title_pso_ms;
+    std::unordered_set<std::uint64_t> title_unique_hashes;
+    struct SweepShaderCandidate {
+      std::uint64_t hash = 0U;
+      std::uint16_t interp_mask = 0U;
+      std::uint32_t dwords = 0U;
+    };
+    std::vector<SweepShaderCandidate> sample_vs;
+    std::vector<SweepShaderCandidate> sample_ps;
+
+    if (host_ptr != nullptr && image_size > 0U) {
+      const auto extracted = xmetal::gpu::ucode::ExtractXenosShadersFromGuestMemory(
+          std::span<const std::uint8_t>(host_ptr, image_size), base_addr, 4096U);
+      rec.shaders_extracted = extracted.size();
+
+      for (std::size_t idx = 0U; idx < extracted.size(); ++idx) {
+        const auto& sh = extracted[idx];
+        const bool is_vs = (sh.shader_type == xmetal::gpu::ucode::ShaderType::kVertex);
+        if (is_vs) {
+          ++rec.vertex_shaders;
+        } else {
+          ++rec.pixel_shaders;
+        }
+        title_unique_hashes.insert(sh.ucode_hash);
+
+        const xmetal::gpu::ucode::CompiledShader translated =
+            xmetal::gpu::ucode::CompileUcodeToMsl4(sh.ucode_dwords, sh.shader_type);
+        if (!translated.ok || translated.msl_source.empty()) {
+          ++rec.mtl4_failed;
+          if (rec.failure_samples.size() < 5U) {
+            rec.failure_samples.push_back("ucode_translate[" + Hex32(sh.guest_address) +
+                                          "]: " + translated.error);
+          }
+          continue;
+        }
+        ++rec.msl_translated;
+
+        const std::string label =
+            Hex32Plain(rec.title_id) + "_" + (is_vs ? "VS_" : "PS_") + std::to_string(idx);
+        const xmetal::gpu::metal4::Msl4CompileReport mtl4_res =
+            pipeline_cache.CompileMsl4Source(translated.msl_source, label);
+        title_lib_ms.push_back(mtl4_res.compile_ms);
+        all_lib_ms.push_back(mtl4_res.compile_ms);
+
+        if (mtl4_res.ok) {
+          ++rec.mtl4_compiled;
+          // Collect compact representative VS/PS candidates to benchmark real retail cold
+          // unspecialized render PSO latency (< 8 ms KPI) using naturally matching interpolators.
+          const xmetal::gpu::ShaderType gpu_type =
+              is_vs ? xmetal::gpu::ShaderType::kVertex : xmetal::gpu::ShaderType::kPixel;
+          if (is_vs && sample_vs.size() < 12U) {
+            const auto cached = pipeline_cache.GetOrCompileShader(sh.ucode_dwords, gpu_type);
+            if (cached.ok) {
+              sample_vs.push_back(SweepShaderCandidate{
+                  .hash = cached.ucode_hash,
+                  .interp_mask = cached.metadata.interpolator_mask,
+                  .dwords = static_cast<std::uint32_t>(sh.ucode_dwords.size()),
+              });
+            }
+          } else if (!is_vs && sample_ps.size() < 12U &&
+                     !translated.ir_module.metadata.writes_depth) {
+            const auto cached = pipeline_cache.GetOrCompileShader(sh.ucode_dwords, gpu_type);
+            if (cached.ok) {
+              sample_ps.push_back(SweepShaderCandidate{
+                  .hash = cached.ucode_hash,
+                  .interp_mask = cached.metadata.interpolator_mask,
+                  .dwords = static_cast<std::uint32_t>(sh.ucode_dwords.size()),
+              });
+            }
+          }
+        } else {
+          ++rec.mtl4_failed;
+          if (rec.failure_samples.size() < 5U) {
+            rec.failure_samples.push_back("mtl4_compile[" + Hex32(sh.guest_address) + " " +
+                                          sh.debug_name + "]: " + mtl4_res.error_message);
+          }
+        }
+      }
+
+      // Pair representative VS + PS shaders with matching interpolator masks to measure real
+      // retail cold unspecialized PSO latency without synthetic 16-varying bloat.
+      std::size_t paired = 0U;
+      for (const auto& ps_cand : sample_ps) {
+        if (paired >= 4U) {
+          break;
+        }
+        const SweepShaderCandidate* best_vs = nullptr;
+        for (const auto& vs_cand : sample_vs) {
+          const auto ps_mask = static_cast<std::uint32_t>(ps_cand.interp_mask);
+          const auto vs_mask = static_cast<std::uint32_t>(vs_cand.interp_mask);
+          if ((ps_mask & ~vs_mask) == 0U) {
+            best_vs = &vs_cand;
+            break;
+          }
+        }
+        if (best_vs == nullptr && !sample_vs.empty()) {
+          best_vs = &sample_vs[paired % sample_vs.size()];
+        }
+        if (best_vs == nullptr) {
+          break;
+        }
+        xmetal::gpu::metal4::RenderPipelineKey pso_key{};
+        pso_key.vs_hash = best_vs->hash;
+        pso_key.ps_hash = ps_cand.hash;
+        pso_key.color_target_mask = 0x1U;
+        pso_key.sample_count = 1U;
+        pso_key.rasterization_enabled = true;
+        const auto pso_res = pipeline_cache.GetOrCreateRenderPipeline(pso_key);
+        if (pso_res.ok && !pso_res.cache_hit) {
+          ++rec.cold_psos_compiled;
+          ++paired;
+          title_pso_ms.push_back(pso_res.cold_compile_ms);
+          all_cold_pso_ms.push_back(pso_res.cold_compile_ms);
+        }
+      }
+    }
+
+    mod_mgr.UnloadAll();
+
+    rec.unique_shaders = title_unique_hashes.size();
+    rec.median_library_ms = ComputePercentileSorted(title_lib_ms, 0.50);
+    rec.p95_library_ms = ComputePercentileSorted(title_lib_ms, 0.95);
+    rec.median_cold_pso_ms = ComputePercentileSorted(title_pso_ms, 0.50);
+    rec.p95_cold_pso_ms = ComputePercentileSorted(title_pso_ms, 0.95);
+    rec.total_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    rec.ok = (rec.mtl4_failed == 0U);
+    if (!rec.ok) {
+      any_failure = true;
+    }
+
+    agg_extracted += rec.shaders_extracted;
+    agg_vs += rec.vertex_shaders;
+    agg_ps += rec.pixel_shaders;
+    agg_translated += rec.msl_translated;
+    agg_compiled += rec.mtl4_compiled;
+    agg_failed += rec.mtl4_failed;
+    agg_cold_psos += rec.cold_psos_compiled;
+    agg_elapsed_ms += rec.total_ms;
+
+    std::cout << "  - " << rec.filename << " (TitleID=" << Hex32Plain(rec.title_id) << ")\n"
+              << "      Shaders:  " << rec.mtl4_compiled << "/" << rec.shaders_extracted
+              << " live MTL4Compiler OK (VS=" << rec.vertex_shaders << ", PS=" << rec.pixel_shaders
+              << ", unique=" << rec.unique_shaders << ", failed=" << rec.mtl4_failed << ")\n"
+              << "      Latency:  lib median=" << std::fixed << std::setprecision(2)
+              << rec.median_library_ms << " ms (p95=" << rec.p95_library_ms << " ms)"
+              << " | cold PSOs=" << rec.cold_psos_compiled << " (median=" << rec.median_cold_pso_ms
+              << " ms)"
+              << " | total=" << std::setprecision(1) << rec.total_ms << " ms\n";
+
+    for (const auto& fail : rec.failure_samples) {
+      std::cout << "      [FAIL] " << fail << "\n";
+    }
+
+    if (baseline_dir.has_value()) {
+      const std::string title_folder =
+          (rec.title_id != 0U) ? Hex32Plain(rec.title_id) : item.stem().string();
+      const std::string baseline_file = (rec.media_id != 0U)
+                                            ? (Hex32Plain(rec.media_id) + "_shader_sweep.json")
+                                            : "shader_sweep.json";
+      const fs::path baseline_path = *baseline_dir / title_folder / baseline_file;
+      if (!WriteTextFile(baseline_path, SerializeShaderSweepTitleJson(rec, 0) + "\n")) {
+        std::cerr << "  [warn] failed to write baseline JSON: " << baseline_path.string() << "\n";
+      }
+    }
+
+    records.push_back(std::move(rec));
+  }
+
+  const double agg_coverage =
+      (agg_extracted > 0U)
+          ? (100.0 * static_cast<double>(agg_compiled) / static_cast<double>(agg_extracted))
+          : 100.0;
+  const double agg_lib_median = ComputePercentileSorted(all_lib_ms, 0.50);
+  const double agg_lib_p95 = ComputePercentileSorted(all_lib_ms, 0.95);
+  const double agg_pso_median = ComputePercentileSorted(all_cold_pso_ms, 0.50);
+  const double agg_pso_p95 = ComputePercentileSorted(all_cold_pso_ms, 0.95);
+
+  std::cout << "  TOTAL: " << records.size() << " titles | Extracted=" << agg_extracted
+            << " (VS=" << agg_vs << ", PS=" << agg_ps << ") | Live MTL4Compiler=" << agg_compiled
+            << "/" << agg_extracted << " (" << std::fixed << std::setprecision(2) << agg_coverage
+            << "%) | LibMedian=" << agg_lib_median << " ms (p95=" << agg_lib_p95 << " ms)"
+            << " | ColdPSOs=" << agg_cold_psos << " (median=" << agg_pso_median
+            << " ms, p95=" << agg_pso_p95 << " ms) | Elapsed=" << std::setprecision(1)
+            << agg_elapsed_ms << " ms\n";
+
+  if (report_json.has_value()) {
+    std::ostringstream os;
+    os << std::fixed << std::setprecision(3);
+    os << "{\n"
+       << "  \"stage\": \"shader-sweep\",\n"
+       << R"(  "mode": ")" << (full_mode ? "full" : "smoke") << "\",\n"
+       << R"(  "metal_device": ")" << JsonEscape(gpu_caps.device_name) << "\",\n"
+       << R"(  "metal_language_version": "4.1",)" << "\n"
+       << R"(  "metal_math_mode": "safe",)" << "\n"
+       << R"(  "title_count": )" << records.size() << ",\n"
+       << R"(  "passed": )" << ((!any_failure && agg_failed == 0U) ? "true" : "false") << ",\n"
+       << R"(  "total_shaders_extracted": )" << agg_extracted << ",\n"
+       << R"(  "total_vertex_shaders": )" << agg_vs << ",\n"
+       << R"(  "total_pixel_shaders": )" << agg_ps << ",\n"
+       << R"(  "total_msl_translated": )" << agg_translated << ",\n"
+       << R"(  "total_mtl4_compiled": )" << agg_compiled << ",\n"
+       << R"(  "total_mtl4_failed": )" << agg_failed << ",\n"
+       << R"(  "live_compile_coverage_pct": )" << agg_coverage << ",\n"
+       << R"(  "median_library_ms": )" << agg_lib_median << ",\n"
+       << R"(  "p95_library_ms": )" << agg_lib_p95 << ",\n"
+       << R"(  "cold_psos_compiled": )" << agg_cold_psos << ",\n"
+       << R"(  "median_cold_pso_ms": )" << agg_pso_median << ",\n"
+       << R"(  "p95_cold_pso_ms": )" << agg_pso_p95 << ",\n"
+       << R"(  "total_elapsed_ms": )" << agg_elapsed_ms << ",\n"
+       << "  \"titles\": [\n";
+    for (std::size_t i = 0U; i < records.size(); ++i) {
+      os << "    " << SerializeShaderSweepTitleJson(records[i], 4);
+      if (i + 1U < records.size()) {
+        os << ",";
+      }
+      os << "\n";
+    }
+    os << "  ]\n}\n";
+
+    if (!WriteTextFile(*report_json, os.str())) {
+      std::cerr << "shader-sweep: failed to write JSON report: " << report_json->string() << "\n";
+      return 1;
+    }
+  }
+
+  pipeline_cache.Shutdown();
+  metal_ctx.Shutdown();
+  memory.Shutdown();
+  return (any_failure || agg_failed > 0U) ? 1 : 0;
+}
+
 int RunCli(int argc, char* argv[]) {
   if (argc <= 1) {
     PrintVersion();
@@ -2811,6 +3292,10 @@ int RunCli(int argc, char* argv[]) {
                                                  "Fill new guest allocations with 0xCD");
   auto cvar_retail_key = cvars.Register<std::string>(
       "xex", "retail_key", "", "Optional 32-hex AES-128 XEX2 retail master key override");
+  auto cvar_capture_frame = cvars.Register<std::int64_t>(
+      "gpu", "capture_frame", -1, "Optional frame index to capture into a .gputrace document");
+  auto cvar_capture_output = cvars.Register<std::string>(
+      "gpu", "capture_output", "", "Optional output path for .gputrace frame capture");
 
   // Load config/default.config.toml (if present), then environment variables (XMETAL_*).
   std::optional<fs::path> config_override;
@@ -2826,6 +3311,8 @@ int RunCli(int argc, char* argv[]) {
   std::string gpu_backend_arg = "null";
   std::string audio_backend_arg = "null";
   std::string input_backend_arg = "null";
+  std::optional<std::int64_t> capture_frame_opt;
+  std::optional<fs::path> capture_output_opt;
   std::optional<std::uint32_t> timeout_ms_opt;
   std::optional<fs::path> run_target_path;
   std::optional<fs::path> dlc_dir;
@@ -2899,6 +3386,15 @@ int RunCli(int argc, char* argv[]) {
       audio_backend_arg = val;
     } else if (take_value(i, arg, "--input", &val)) {
       input_backend_arg = val;
+    } else if (take_value(i, arg, "--capture-frame", &val)) {
+      try {
+        capture_frame_opt = std::stoll(val);
+      } catch (...) {
+        std::cerr << "Invalid --capture-frame value: " << val << "\n";
+        return 1;
+      }
+    } else if (take_value(i, arg, "--capture-output", &val)) {
+      capture_output_opt = fs::path(val);
     } else if (take_value(i, arg, "--timeout-ms", &val)) {
       try {
         timeout_ms_opt = static_cast<std::uint32_t>(std::stoul(val));
@@ -2977,6 +3473,12 @@ int RunCli(int argc, char* argv[]) {
       return 1;
     }
   }
+  if (capture_frame_opt.has_value()) {
+    (void)cvar_capture_frame.Set(*capture_frame_opt, xmetal::base::CVarSource::kCli);
+  }
+  if (capture_output_opt.has_value()) {
+    (void)cvar_capture_output.Set(capture_output_opt->string(), xmetal::base::CVarSource::kCli);
+  }
 
   // Initialize Unified Logging (com.xmetal.emulator) + spdlog.
   // Keep CLI stdout clean by routing logs at info+ to os_log while keeping console logs at warn+
@@ -3045,10 +3547,26 @@ int RunCli(int argc, char* argv[]) {
     const bool is_vfs_xex = EqualsIgnoreCaseAscii(stage, "vfs-xex");
     const bool is_ppc_scan = EqualsIgnoreCaseAscii(stage, "ppc-scan");
     const bool is_kernel_boot = EqualsIgnoreCaseAscii(stage, "kernel-boot");
-    if (!is_vfs_xex && !is_ppc_scan && !is_kernel_boot) {
+    const bool is_shader_sweep = EqualsIgnoreCaseAscii(stage, "shader-sweep");
+    if (!is_vfs_xex && !is_ppc_scan && !is_kernel_boot && !is_shader_sweep) {
       std::cerr << "Unsupported stage '" << stage
-                << "' (supported: vfs-xex, ppc-scan, kernel-boot)\n";
+                << "' (supported: vfs-xex, ppc-scan, kernel-boot, shader-sweep)\n";
       exit_code = 1;
+    } else if (is_shader_sweep) {
+      xmetal::memory::MemoryConfig mem_cfg{};
+      mem_cfg.protect_zero = cvar_protect_zero.Get();
+      mem_cfg.scribble_heap = cvar_scribble_heap.Get();
+
+      xmetal::kernel::XexKeyRing key_ring;
+      (void)key_ring.LoadFromDefaultLocations(cvar_retail_key.Get());
+
+      if (games_dir.has_value()) {
+        exit_code = RunGamesDirShaderSweep(*games_dir, full_mode, report_json, baseline_dir,
+                                           mem_cfg, key_ring);
+      } else if (system_update_dir.has_value()) {
+        exit_code = RunGamesDirShaderSweep(*system_update_dir, full_mode, report_json, baseline_dir,
+                                           mem_cfg, key_ring);
+      }
     } else if (is_kernel_boot) {
       const xmetal::runtime::EmulatorConfig emu_cfg = build_emulator_config();
       const std::uint32_t effective_timeout = timeout_ms_opt.value_or(full_mode ? 1500U : 500U);

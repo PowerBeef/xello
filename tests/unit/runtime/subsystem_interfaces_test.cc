@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 #include "xmetal/apu/audio_system.h"
+#include "xmetal/base/clock.h"
 #include "xmetal/base/endian.h"
 #include "xmetal/gpu/common/graphics_system.h"
 #include "xmetal/gpu/metal4/metal4_graphics_system.h"
@@ -34,28 +35,37 @@ bool WaitUntil(Predicate&& predicate, std::chrono::milliseconds timeout) {
 
 }  // namespace
 
-TEST_CASE("IGraphicsSystem defaults compile cleanly on Metal4GraphicsSystem stub",
-          "[runtime][gpu]") {
-  xmetal::gpu::metal4::Metal4GraphicsSystem metal4_stub;
-  xmetal::gpu::IGraphicsSystem& gfx = metal4_stub;
+TEST_CASE("IGraphicsSystem lifecycle works cleanly on Metal4GraphicsSystem", "[runtime][gpu]") {
+  xmetal::gpu::metal4::Metal4GraphicsConfig cfg{};
+  cfg.enable_vblank_thread = false;
+  cfg.start_command_processor_thread = false;
+  cfg.enable_mmio_hooks = false;
+  xmetal::gpu::metal4::Metal4GraphicsSystem metal4(cfg);
+  xmetal::gpu::IGraphicsSystem& gfx = metal4;
 
   CHECK(gfx.BackendName() == "metal4");
   CHECK(gfx.backend_name() == "metal4");
-  CHECK(gfx.Initialize(nullptr));
+  if (!xmetal::gpu::metal4::ProbeMetal4Capabilities().has_device) {
+    SKIP("Metal GPU device unavailable in sandboxed environment.");
+  }
+
+  REQUIRE(gfx.Initialize(nullptr));
   CHECK(gfx.InitializeEngines(0x80000000U, 0xA0100000U, 10U));
   CHECK(gfx.InitializeRingBuffer(0xA0100000U, 10U));
   gfx.EnableReadPointerWriteBack(0xA0104000U, 3U);
   gfx.UpdateWritePointer(64U);
   CHECK(gfx.GetReadPointer() == 0U);
   const auto swap_info = gfx.Swap(0xA0200000U, 1280U, 720U);
-  CHECK(swap_info.swap_count == 0U);
-  CHECK(gfx.LastSwapInfo() == xmetal::gpu::SwapEventInfo{});
+  CHECK(swap_info.swap_count == 1U);
+  CHECK(swap_info.frontbuffer_width == 1280U);
+  CHECK(swap_info.frontbuffer_height == 720U);
+  CHECK(gfx.LastSwapInfo().swap_count == 1U);
   const auto mode = gfx.GetCurrentDisplayMode();
   CHECK(mode.width == 1280U);
   CHECK(mode.height == 720U);
   gfx.SetDisplayMode(mode);
   gfx.SetInterruptCallback({});
-  CHECK(gfx.swap_count() == 0U);
+  CHECK(gfx.swap_count() == 1U);
   CHECK(gfx.vblank_count() == 0U);
   gfx.Shutdown();
 }
@@ -163,6 +173,11 @@ TEST_CASE("NullGraphicsSystem ring-buffer writeback, Swap, and DisplayMode", "[r
   hd_mode.video_standard = 2U;
   gfx.SetDisplayMode(hd_mode);
   CHECK(gfx.GetCurrentDisplayMode() == hd_mode);
+
+  // Warm GuestClock::Global() and advance past at least one 24 MHz CNTVCT_EL0 tick (~41.67 ns)
+  // so swap1.timestamp_ns is guaranteed non-zero even under -O3 -flto=thin.
+  static_cast<void>(xmetal::base::QueryHostUptimeNs());
+  std::this_thread::sleep_for(std::chrono::microseconds(1));
 
   // Swap records frontbuffer metadata and increments swap_count.
   const auto swap1 = gfx.Swap(0xA1000000U, 1280U, 720U);

@@ -139,13 +139,33 @@ bool Emulator::Initialize(const EmulatorConfig& config) {
 
   // 4. Initialize GPU, Audio, and Input backends (pure abstract interfaces).
   if (config_.gpu_backend == GpuBackendKind::kMetal4) {
-    XMETAL_LOG_WARN(
-        base::LogCategory::kRuntime,
-        "Metal 4.1 command processor is scheduled for Phase 4; using NullGraphicsSystem");
+    const auto caps = gpu::metal4::ProbeMetal4Capabilities();
+    if (!caps.has_device) {
+      XMETAL_LOG_WARN(base::LogCategory::kRuntime,
+                      "No Metal GPU device available in current environment; falling back to "
+                      "NullGraphicsSystem");
+      gpu::NullGraphicsConfig gpu_cfg{};
+      gpu_cfg.enable_vblank_thread = config_.enable_vblank_thread;
+      graphics_system_ = std::make_unique<gpu::NullGraphicsSystem>(gpu_cfg);
+    } else {
+      gpu::metal4::Metal4GraphicsConfig metal4_cfg{};
+      metal4_cfg.enable_vblank_thread = config_.enable_vblank_thread;
+      auto& cvars = base::CVarRegistry::Instance();
+      if (const auto cap_frame = cvars.Get<std::int64_t>("gpu.capture_frame");
+          cap_frame.has_value() && *cap_frame >= 0) {
+        metal4_cfg.capture_frame = static_cast<std::uint64_t>(*cap_frame);
+      }
+      if (const auto cap_out = cvars.Get<std::string>("gpu.capture_output");
+          cap_out.has_value() && !cap_out->empty()) {
+        metal4_cfg.capture_output_path = *cap_out;
+      }
+      graphics_system_ = std::make_unique<gpu::metal4::Metal4GraphicsSystem>(metal4_cfg);
+    }
+  } else {
+    gpu::NullGraphicsConfig gpu_cfg{};
+    gpu_cfg.enable_vblank_thread = config_.enable_vblank_thread;
+    graphics_system_ = std::make_unique<gpu::NullGraphicsSystem>(gpu_cfg);
   }
-  gpu::NullGraphicsConfig gpu_cfg{};
-  gpu_cfg.enable_vblank_thread = config_.enable_vblank_thread;
-  graphics_system_ = std::make_unique<gpu::NullGraphicsSystem>(gpu_cfg);
   if (!graphics_system_->Initialize(memory_.get())) {
     XMETAL_LOG_ERROR(base::LogCategory::kRuntime, "Emulator failed to initialize IGraphicsSystem");
     Shutdown();

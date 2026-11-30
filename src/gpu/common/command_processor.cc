@@ -1,0 +1,1188 @@
+// Copyright (c) 2026 X-Metal Contributors
+// SPDX-License-Identifier: BSD-3-Clause
+
+#include "xmetal/gpu/common/command_processor.h"
+
+#include "xmetal/base/logging.h"
+#include "xmetal/base/threading.h"
+#include "xmetal/memory/dirty_tracker.h"
+#include "xmetal/memory/heap.h"
+#include "xmetal/memory/memory.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstring>
+#include <system_error>
+
+namespace xmetal::gpu {
+
+namespace {
+
+constexpr std::uint32_t wait_poll_sleep_us = 100U;
+constexpr std::uint32_t wait_spin_iterations = 32U;
+
+bool ResolveWriteBackAddress(const xmetal::memory::Memory& memory, std::uint32_t guest_addr,
+                             std::uint32_t* out_virtual_addr, bool* out_is_raw_physical) noexcept {
+  if (!memory.IsInitialized() || guest_addr == 0U || guest_addr > 0xFFFFFFFCU) {
+    return false;
+  }
+
+  if (xmetal::memory::Memory::IsPhysicalMirrorAddress(guest_addr)) {
+    *out_virtual_addr = guest_addr;
+    *out_is_raw_physical = false;
+    return true;
+  }
+
+  const auto& shadow = memory.shadow_page_table();
+  const auto first_entry = shadow.LoadAddress(guest_addr);
+  const auto last_entry = shadow.LoadAddress(guest_addr + 3U);
+  if (first_entry.IsAllocated() && first_entry.IsWritable() && !first_entry.IsGuard() &&
+      last_entry.IsAllocated() && last_entry.IsWritable() && !last_entry.IsGuard()) {
+    *out_virtual_addr = guest_addr;
+    *out_is_raw_physical = false;
+    return true;
+  }
+
+  if (guest_addr <= (static_cast<std::uint32_t>(xmetal::memory::physical_ram_size) - 4U)) {
+    *out_virtual_addr = guest_addr;
+    *out_is_raw_physical = true;
+    return true;
+  }
+
+  return false;
+}
+
+}  // namespace
+
+CommandProcessor::CommandProcessor(xmetal::memory::Memory* memory, ICommandBackend* backend)
+    : memory_(memory), backend_(backend) {
+  packet_scratch_.reserve(256U);
+  shader_scratch_.reserve(512U);
+}
+
+CommandProcessor::~CommandProcessor() {
+  StopWorkerThread();
+}
+
+void CommandProcessor::SetBackend(ICommandBackend* backend) noexcept {
+  backend_.store(backend, std::memory_order_release);
+}
+
+bool CommandProcessor::NormalizePhysicalAddress(std::uint32_t guest_or_phys_addr,
+                                                std::uint32_t* out_phys_addr) noexcept {
+  if (out_phys_addr == nullptr) {
+    return false;
+  }
+  if (xmetal::memory::Memory::IsPhysicalMirrorAddress(guest_or_phys_addr)) {
+    *out_phys_addr = xmetal::memory::Memory::PhysicalMirrorToPhysical(guest_or_phys_addr);
+    return true;
+  }
+  if (guest_or_phys_addr < static_cast<std::uint32_t>(xmetal::memory::physical_ram_size)) {
+    *out_phys_addr = guest_or_phys_addr;
+    return true;
+  }
+  return false;
+}
+
+bool CommandProcessor::InitializeRingBuffer(std::uint32_t rb_base, std::uint32_t rb_log2_size) {
+  if (rb_log2_size > max_ring_buffer_log2_size) {
+    XMETAL_LOG_ERROR(xmetal::base::LogCategory::kGpu,
+                     "CommandProcessor: invalid ring buffer log2 size {} (max {})", rb_log2_size,
+                     max_ring_buffer_log2_size);
+    return false;
+  }
+
+  std::uint32_t phys_base = 0U;
+  if (!NormalizePhysicalAddress(rb_base, &phys_base)) {
+    XMETAL_LOG_ERROR(xmetal::base::LogCategory::kGpu,
+                     "CommandProcessor: non-physical ring buffer base 0x{:08X}", rb_base);
+    return false;
+  }
+
+  const std::uint64_t size_bytes = 1ULL << (rb_log2_size + 3U);
+  if (static_cast<std::uint64_t>(phys_base) + size_bytes > xmetal::memory::physical_ram_size) {
+    XMETAL_LOG_ERROR(xmetal::base::LogCategory::kGpu,
+                     "CommandProcessor: ring buffer [0x{:08X}, +{} B) exceeds 512 MiB physical RAM",
+                     phys_base, size_bytes);
+    return false;
+  }
+
+  const std::uint32_t size_dwords = 1U << (rb_log2_size + 1U);
+  {
+    std::scoped_lock lock(ring_mutex_);
+    rb_base_raw_ = rb_base;
+    rb_base_phys_ = phys_base;
+    rb_log2_size_ = rb_log2_size;
+    rb_size_dwords_ = size_dwords;
+    rb_initialized_ = true;
+    read_pointer_.store(0U, std::memory_order_release);
+    write_pointer_.store(0U, std::memory_order_release);
+  }
+
+  register_file_.Write(Register::kCpRbBase, phys_base);
+  register_file_.Write(Register::kCpRbCntl, rb_log2_size);
+  register_file_.Write(Register::kCpRbRptr, 0U);
+  register_file_.Write(Register::kCpRbWptr, 0U);
+  WriteBackReadPointer(0U);
+  idle_cv_.notify_all();
+  return true;
+}
+
+void CommandProcessor::EnableReadPointerWriteBack(std::uint32_t ptr,
+                                                  std::uint32_t block_size_log2) {
+  {
+    std::scoped_lock lock(ring_mutex_);
+    rptr_writeback_ptr_ = ptr;
+    rptr_writeback_block_log2_ = block_size_log2;
+  }
+  WriteBackReadPointer(read_pointer_.load(std::memory_order_acquire));
+}
+
+void CommandProcessor::UpdateWritePointer(std::uint32_t wptr) {
+  {
+    std::scoped_lock lock(ring_mutex_);
+    const std::uint32_t masked_wptr =
+        (rb_size_dwords_ > 0U) ? (wptr & (rb_size_dwords_ - 1U)) : wptr;
+    write_pointer_.store(masked_wptr, std::memory_order_release);
+  }
+  ring_cv_.notify_all();
+}
+
+void CommandProcessor::StartWorkerThread() {
+  std::scoped_lock lock(worker_mutex_);
+  if (worker_running_) {
+    return;
+  }
+  stop_requested_.store(false, std::memory_order_release);
+  worker_running_ = true;
+  worker_thread_ = xmetal::base::SpawnThread(xmetal::base::ThreadRole::kGpuCommand, "xmetal-gpu-cp",
+                                             [this]() { WorkerThreadMain(); });
+}
+
+void CommandProcessor::StopWorkerThread() noexcept {
+  std::thread thread_to_join;
+  {
+    std::scoped_lock lock(worker_mutex_);
+    stop_requested_.store(true, std::memory_order_release);
+    if (!worker_running_ && !worker_thread_.joinable()) {
+      ring_cv_.notify_all();
+      idle_cv_.notify_all();
+      return;
+    }
+    thread_to_join = std::move(worker_thread_);
+    worker_running_ = false;
+  }
+  ring_cv_.notify_all();
+  idle_cv_.notify_all();
+
+  if (thread_to_join.joinable()) {
+    try {
+      thread_to_join.join();
+    } catch (const std::system_error& err) {
+      XMETAL_LOG_ERROR(xmetal::base::LogCategory::kGpu,
+                       "CommandProcessor: failed to join worker thread: {}", err.what());
+    }
+  }
+}
+
+void CommandProcessor::RequestStop() noexcept {
+  stop_requested_.store(true, std::memory_order_release);
+  ring_cv_.notify_all();
+  idle_cv_.notify_all();
+}
+
+void CommandProcessor::ClearStopRequest() noexcept {
+  stop_requested_.store(false, std::memory_order_release);
+}
+
+bool CommandProcessor::IsWorkerRunning() const noexcept {
+  std::scoped_lock lock(worker_mutex_);
+  return worker_running_;
+}
+
+bool CommandProcessor::WaitUntilIdle(std::uint64_t timeout_ms) {
+  std::unique_lock lock(ring_mutex_);
+  return idle_cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms), [this]() {
+    return stop_requested_.load(std::memory_order_acquire) ||
+           (read_pointer_.load(std::memory_order_acquire) ==
+            write_pointer_.load(std::memory_order_acquire));
+  });
+}
+
+std::uint32_t CommandProcessor::ring_buffer_base() const noexcept {
+  std::scoped_lock lock(ring_mutex_);
+  return rb_base_raw_;
+}
+
+std::uint32_t CommandProcessor::ring_buffer_log2_size() const noexcept {
+  std::scoped_lock lock(ring_mutex_);
+  return rb_log2_size_;
+}
+
+std::uint32_t CommandProcessor::ring_buffer_size_dwords() const noexcept {
+  std::scoped_lock lock(ring_mutex_);
+  return rb_size_dwords_;
+}
+
+std::uint32_t CommandProcessor::read_pointer_writeback_ptr() const noexcept {
+  std::scoped_lock lock(ring_mutex_);
+  return rptr_writeback_ptr_;
+}
+
+CommandProcessorStats CommandProcessor::Stats() const noexcept {
+  std::scoped_lock lock(stats_mutex_);
+  return stats_;
+}
+
+void CommandProcessor::ResetStats() noexcept {
+  std::scoped_lock lock(stats_mutex_);
+  stats_ = CommandProcessorStats{};
+}
+
+void CommandProcessor::WorkerThreadMain() {
+  for (;;) {
+    {
+      std::unique_lock lock(ring_mutex_);
+      ring_cv_.wait(lock, [this]() {
+        if (stop_requested_.load(std::memory_order_acquire)) {
+          return true;
+        }
+        return rb_initialized_ && (read_pointer_.load(std::memory_order_acquire) !=
+                                   write_pointer_.load(std::memory_order_acquire));
+      });
+    }
+
+    if (stop_requested_.load(std::memory_order_acquire)) {
+      return;
+    }
+
+    const std::size_t executed = ProcessRingBufferOnce();
+    if (executed == 0U && !stop_requested_.load(std::memory_order_acquire)) {
+      // Partial packet waiting for guest to finish advancing wptr: avoid tight spin.
+      std::unique_lock lock(ring_mutex_);
+      const std::uint32_t observed_wptr = write_pointer_.load(std::memory_order_acquire);
+      ring_cv_.wait_for(lock, std::chrono::microseconds(wait_poll_sleep_us),
+                        [this, observed_wptr]() {
+                          return stop_requested_.load(std::memory_order_acquire) ||
+                                 write_pointer_.load(std::memory_order_acquire) != observed_wptr;
+                        });
+    }
+  }
+}
+
+bool CommandProcessor::ReadPhysicalWord(std::uint32_t phys_addr, Endian endian,
+                                        std::uint32_t* out_value) const noexcept {
+  if (memory_ == nullptr || !memory_->IsInitialized() || out_value == nullptr ||
+      phys_addr > (static_cast<std::uint32_t>(xmetal::memory::physical_ram_size) - 4U)) {
+    return false;
+  }
+
+  std::uint8_t* ptr = memory_->TranslatePhysical(phys_addr);
+  std::uint32_t raw = 0U;
+  if ((phys_addr & 3U) == 0U) {
+    // Atomic acquire load for 4-byte-aligned words avoids C++ data races with concurrent guest
+    // stores (e.g., PM4_WAIT_REG_MEM polling a guest fence word).
+    auto* aligned_ptr = reinterpret_cast<std::uint32_t*>(ptr);
+    raw = std::atomic_ref<std::uint32_t>(*aligned_ptr).load(std::memory_order_acquire);
+  } else {
+    std::memcpy(&raw, ptr, sizeof(raw));
+  }
+  *out_value = GpuEndianSwap32(raw, endian);
+  return true;
+}
+
+bool CommandProcessor::WritePhysicalWord(std::uint32_t phys_addr, std::uint32_t value,
+                                         Endian endian) noexcept {
+  if (memory_ == nullptr || !memory_->IsInitialized() ||
+      phys_addr > (static_cast<std::uint32_t>(xmetal::memory::physical_ram_size) - 4U)) {
+    return false;
+  }
+
+  const std::uint32_t encoded = GpuEndianSwap32(value, endian);
+  std::uint8_t* ptr = memory_->TranslatePhysical(phys_addr);
+  if ((phys_addr & 3U) == 0U) {
+    auto* aligned_ptr = reinterpret_cast<std::uint32_t*>(ptr);
+    std::atomic_ref<std::uint32_t>(*aligned_ptr).store(encoded, std::memory_order_release);
+  } else {
+    std::memcpy(ptr, &encoded, sizeof(encoded));
+  }
+  memory_->dirty_tracker().MarkRangeDirty(phys_addr, sizeof(encoded));
+  return true;
+}
+
+void CommandProcessor::WriteBackReadPointer(std::uint32_t rptr) noexcept {
+  std::uint32_t wb_ptr = 0U;
+  {
+    std::scoped_lock lock(ring_mutex_);
+    wb_ptr = rptr_writeback_ptr_;
+  }
+  if (memory_ == nullptr || wb_ptr == 0U) {
+    return;
+  }
+
+  std::uint32_t resolved_addr = 0U;
+  bool is_raw_physical = false;
+  if (!ResolveWriteBackAddress(*memory_, wb_ptr, &resolved_addr, &is_raw_physical)) {
+    return;
+  }
+
+  if (is_raw_physical) {
+    (void)WritePhysicalWord(resolved_addr, rptr, Endian::k8in32);
+  } else {
+    memory_->Write<std::uint32_t>(resolved_addr, rptr);
+  }
+}
+
+std::size_t CommandProcessor::ProcessRingBufferOnce() {
+  std::uint32_t rb_base_phys = 0U;
+  std::uint32_t rb_size_dwords = 0U;
+  bool rb_ready = false;
+  {
+    std::scoped_lock lock(ring_mutex_);
+    rb_base_phys = rb_base_phys_;
+    rb_size_dwords = rb_size_dwords_;
+    rb_ready = rb_initialized_;
+  }
+
+  if (!rb_ready || rb_size_dwords == 0U || memory_ == nullptr || !memory_->IsInitialized()) {
+    return 0U;
+  }
+
+  const std::uint32_t mask = rb_size_dwords - 1U;
+  std::size_t packets_in_batch = 0U;
+
+  while (!stop_requested_.load(std::memory_order_acquire)) {
+    const std::uint32_t rptr = read_pointer_.load(std::memory_order_acquire) & mask;
+    const std::uint32_t wptr = write_pointer_.load(std::memory_order_acquire) & mask;
+    if (rptr == wptr) {
+      break;
+    }
+
+    const std::uint32_t available = (wptr - rptr) & mask;
+    std::uint32_t header = 0U;
+    if (!ReadPhysicalWord(rb_base_phys + (rptr * 4U), Endian::k8in32, &header)) {
+      break;
+    }
+
+    const Pm4PacketType packet_type = Pm4GetPacketType(header);
+    std::uint32_t payload_words = 0U;
+    if (packet_type == Pm4PacketType::kType2) {
+      payload_words = 0U;
+    } else if (packet_type == Pm4PacketType::kType0) {
+      payload_words = Pm4GetType0Count(header);
+    } else if (packet_type == Pm4PacketType::kType3) {
+      payload_words = Pm4GetType3Count(header);
+    } else {
+      XMETAL_LOG_WARN(xmetal::base::LogCategory::kGpu,
+                      "CommandProcessor: unexpected PM4 Type-1 word 0x{:08X} at rptr {}", header,
+                      rptr);
+      {
+        std::scoped_lock lock(stats_mutex_);
+        ++stats_.unknown_packets;
+      }
+      const std::uint32_t next_rptr = (rptr + 1U) & mask;
+      read_pointer_.store(next_rptr, std::memory_order_release);
+      register_file_.Write(Register::kCpRbRptr, next_rptr);
+      WriteBackReadPointer(next_rptr);
+      continue;
+    }
+
+    const std::uint32_t total_words = 1U + payload_words;
+    if (total_words >= rb_size_dwords) {
+      XMETAL_LOG_WARN(xmetal::base::LogCategory::kGpu,
+                      "CommandProcessor: packet header 0x{:08X} length {} exceeds ring size {}",
+                      header, total_words, rb_size_dwords);
+      {
+        std::scoped_lock lock(stats_mutex_);
+        ++stats_.unknown_packets;
+      }
+      const std::uint32_t next_rptr = (rptr + 1U) & mask;
+      read_pointer_.store(next_rptr, std::memory_order_release);
+      register_file_.Write(Register::kCpRbRptr, next_rptr);
+      WriteBackReadPointer(next_rptr);
+      continue;
+    }
+
+    if (available < total_words) {
+      // Wait for guest CPU to finish advancing wptr across the complete packet.
+      break;
+    }
+
+    packet_scratch_.resize(payload_words);
+    for (std::uint32_t i = 0U; i < payload_words; ++i) {
+      const std::uint32_t word_idx = (rptr + 1U + i) & mask;
+      std::uint32_t word = 0U;
+      (void)ReadPhysicalWord(rb_base_phys + (word_idx * 4U), Endian::k8in32, &word);
+      packet_scratch_[i] = word;
+    }
+
+    ExecutePacket(header, std::span<const std::uint32_t>(packet_scratch_.data(), payload_words),
+                  0U);
+
+    const std::uint32_t next_rptr = (rptr + total_words) & mask;
+    read_pointer_.store(next_rptr, std::memory_order_release);
+    register_file_.Write(Register::kCpRbRptr, next_rptr);
+    WriteBackReadPointer(next_rptr);
+    ++packets_in_batch;
+  }
+
+  if (read_pointer_.load(std::memory_order_acquire) ==
+      write_pointer_.load(std::memory_order_acquire)) {
+    idle_cv_.notify_all();
+  }
+  return packets_in_batch;
+}
+
+bool CommandProcessor::ExecuteIndirectBuffer(std::uint32_t ib_addr, std::uint32_t ib_size_words) {
+  return ExecuteIndirectBufferInternal(ib_addr, ib_size_words, 0U);
+}
+
+bool CommandProcessor::ExecuteIndirectBufferInternal(std::uint32_t ib_addr,
+                                                     std::uint32_t ib_size_words,
+                                                     std::uint32_t depth) {
+  if (ib_size_words == 0U) {
+    return true;
+  }
+  if (depth >= max_indirect_buffer_depth) {
+    XMETAL_LOG_ERROR(xmetal::base::LogCategory::kGpu,
+                     "CommandProcessor: PM4_INDIRECT_BUFFER exceeded max nesting depth {} at "
+                     "0x{:08X}",
+                     max_indirect_buffer_depth, ib_addr);
+    return false;
+  }
+  if (memory_ == nullptr || !memory_->IsInitialized()) {
+    return false;
+  }
+
+  std::uint32_t phys_base = 0U;
+  if (!NormalizePhysicalAddress(ib_addr & ~0x3U, &phys_base)) {
+    XMETAL_LOG_ERROR(xmetal::base::LogCategory::kGpu,
+                     "CommandProcessor: invalid PM4_INDIRECT_BUFFER address 0x{:08X}", ib_addr);
+    return false;
+  }
+
+  const std::uint64_t byte_size = static_cast<std::uint64_t>(ib_size_words) * 4ULL;
+  if (static_cast<std::uint64_t>(phys_base) + byte_size > xmetal::memory::physical_ram_size) {
+    XMETAL_LOG_ERROR(xmetal::base::LogCategory::kGpu,
+                     "CommandProcessor: PM4_INDIRECT_BUFFER [0x{:08X}, +{} B) exceeds 512 MiB RAM",
+                     phys_base, byte_size);
+    return false;
+  }
+
+  {
+    std::scoped_lock lock(stats_mutex_);
+    ++stats_.indirect_buffers_executed;
+  }
+
+  std::vector<std::uint32_t> words(ib_size_words);
+  for (std::uint32_t i = 0U; i < ib_size_words; ++i) {
+    (void)ReadPhysicalWord(phys_base + (i * 4U), Endian::k8in32, &words[i]);
+  }
+
+  std::uint32_t cursor = 0U;
+  while (cursor < ib_size_words && !stop_requested_.load(std::memory_order_acquire)) {
+    const std::uint32_t header = words[cursor];
+    const Pm4PacketType packet_type = Pm4GetPacketType(header);
+    std::uint32_t payload_words = 0U;
+    if (packet_type == Pm4PacketType::kType2) {
+      payload_words = 0U;
+    } else if (packet_type == Pm4PacketType::kType0) {
+      payload_words = Pm4GetType0Count(header);
+    } else if (packet_type == Pm4PacketType::kType3) {
+      payload_words = Pm4GetType3Count(header);
+    } else {
+      {
+        std::scoped_lock lock(stats_mutex_);
+        ++stats_.unknown_packets;
+      }
+      ++cursor;
+      continue;
+    }
+
+    const std::uint32_t total_words = 1U + payload_words;
+    if (cursor + total_words > ib_size_words) {
+      XMETAL_LOG_WARN(xmetal::base::LogCategory::kGpu,
+                      "CommandProcessor: truncated packet 0x{:08X} in IB 0x{:08X} (need {}, left "
+                      "{})",
+                      header, ib_addr, total_words, ib_size_words - cursor);
+      {
+        std::scoped_lock lock(stats_mutex_);
+        ++stats_.unknown_packets;
+      }
+      break;
+    }
+
+    const auto payload = std::span<const std::uint32_t>(words.data() + cursor + 1U, payload_words);
+    ExecutePacket(header, payload, depth + 1U);
+    cursor += total_words;
+  }
+  return true;
+}
+
+void CommandProcessor::ExecutePacket(std::uint32_t header, std::span<const std::uint32_t> payload,
+                                     std::uint32_t depth) {
+  {
+    std::scoped_lock lock(stats_mutex_);
+    ++stats_.packets_processed;
+  }
+
+  switch (Pm4GetPacketType(header)) {
+    case Pm4PacketType::kType0:
+      ExecutePacketType0(header, payload);
+      break;
+    case Pm4PacketType::kType2:
+      break;
+    case Pm4PacketType::kType3:
+      ExecutePacketType3(header, payload, depth);
+      break;
+    case Pm4PacketType::kType1:
+      break;
+  }
+}
+
+void CommandProcessor::ExecutePacketType0(std::uint32_t header,
+                                          std::span<const std::uint32_t> payload) {
+  const std::uint32_t base_index = Pm4GetType0BaseIndex(header);
+  const bool one_reg_write = Pm4GetType0OneRegWrite(header);
+  register_file_.WriteRange(base_index, payload, one_reg_write);
+}
+
+void CommandProcessor::ExecutePacketType3(std::uint32_t header,
+                                          std::span<const std::uint32_t> payload,
+                                          std::uint32_t depth) {
+  const bool predicate = Pm4GetType3Predicate(header);
+  if (predicate && !IsPredicatePassing()) {
+    std::scoped_lock lock(stats_mutex_);
+    ++stats_.predicated_packets_skipped;
+    return;
+  }
+
+  const Pm4Opcode opcode = Pm4GetType3Opcode(header);
+  switch (opcode) {
+    case Pm4Opcode::kNop:
+    case Pm4Opcode::kMeInit:
+    case Pm4Opcode::kContextUpdate:
+    case Pm4Opcode::kSetProtectedMode:
+    case Pm4Opcode::kVizQuery:
+    case Pm4Opcode::kEventWriteZpd:
+      break;
+
+    case Pm4Opcode::kWaitForIdle: {
+      if (ICommandBackend* backend = backend_.load(std::memory_order_acquire); backend != nullptr) {
+        backend->OnFlushPendingWork();
+      }
+      break;
+    }
+
+    case Pm4Opcode::kInterrupt: {
+      if (!payload.empty()) {
+        if (ICommandBackend* backend = backend_.load(std::memory_order_acquire);
+            backend != nullptr) {
+          backend->OnInterrupt(payload[0]);
+        }
+      }
+      break;
+    }
+
+    case Pm4Opcode::kInvalidateState: {
+      if (!payload.empty()) {
+        register_file_.MarkAllDirty();
+        if (ICommandBackend* backend = backend_.load(std::memory_order_acquire);
+            backend != nullptr) {
+          backend->OnInvalidateState(payload[0]);
+        }
+      }
+      break;
+    }
+
+    case Pm4Opcode::kIndirectBuffer:
+    case Pm4Opcode::kIndirectBufferPfd: {
+      if (payload.size() >= 2U) {
+        const std::uint32_t ib_addr = payload[0];
+        const std::uint32_t ib_size = payload[1] & 0x000FFFFFU;
+        (void)ExecuteIndirectBufferInternal(ib_addr, ib_size, depth);
+      }
+      break;
+    }
+
+    case Pm4Opcode::kSetConstant:
+      ExecuteSetConstant(payload);
+      break;
+
+    case Pm4Opcode::kSetConstant2:
+    case Pm4Opcode::kSetShaderConstants:
+      ExecuteSetConstant2(payload);
+      break;
+
+    case Pm4Opcode::kLoadAluConstant:
+      ExecuteLoadAluConstant(payload);
+      break;
+
+    case Pm4Opcode::kRegRmw:
+      ExecuteRegRmw(payload);
+      break;
+
+    case Pm4Opcode::kCondWrite:
+      ExecuteCondWrite(payload);
+      break;
+
+    case Pm4Opcode::kWaitRegMem:
+      ExecuteWaitRegMem(payload);
+      break;
+
+    case Pm4Opcode::kMemWrite:
+      ExecuteMemWrite(payload);
+      break;
+
+    case Pm4Opcode::kRegToMem: {
+      if (payload.size() >= 2U) {
+        const std::uint32_t reg_index = payload[0] & 0xFFFFU;
+        const auto endian = static_cast<Endian>(payload[1] & 0x3U);
+        std::uint32_t phys_addr = 0U;
+        if (NormalizePhysicalAddress(payload[1] & ~0x3U, &phys_addr)) {
+          const std::uint32_t val = register_file_.Read(reg_index);
+          if (ICommandBackend* backend = backend_.load(std::memory_order_acquire);
+              backend != nullptr) {
+            backend->OnMemoryWrite(phys_addr, val, false, endian);
+          }
+          (void)WritePhysicalWord(phys_addr, val, endian);
+        }
+      }
+      break;
+    }
+
+    case Pm4Opcode::kEventWrite:
+      ExecuteEventWrite(payload);
+      break;
+
+    case Pm4Opcode::kEventWriteShd:
+      ExecuteEventWriteShd(payload);
+      break;
+
+    case Pm4Opcode::kEventWriteExt:
+      ExecuteEventWriteExt(payload);
+      break;
+
+    case Pm4Opcode::kImLoad:
+      ExecuteImLoad(payload);
+      break;
+
+    case Pm4Opcode::kImLoadImmediate:
+      ExecuteImLoadImmediate(payload);
+      break;
+
+    case Pm4Opcode::kDrawIndx:
+      ExecuteDrawIndx(payload);
+      break;
+
+    case Pm4Opcode::kDrawIndx2:
+      ExecuteDrawIndx2(payload);
+      break;
+
+    case Pm4Opcode::kSetBinMaskLo:
+      if (!payload.empty()) {
+        bin_mask_ = (bin_mask_ & 0xFFFFFFFF00000000ULL) | static_cast<std::uint64_t>(payload[0]);
+      }
+      break;
+
+    case Pm4Opcode::kSetBinMaskHi:
+      if (!payload.empty()) {
+        bin_mask_ =
+            (bin_mask_ & 0x00000000FFFFFFFFULL) | (static_cast<std::uint64_t>(payload[0]) << 32U);
+      }
+      break;
+
+    case Pm4Opcode::kSetBinSelectLo:
+      if (!payload.empty()) {
+        bin_select_ =
+            (bin_select_ & 0xFFFFFFFF00000000ULL) | static_cast<std::uint64_t>(payload[0]);
+      }
+      break;
+
+    case Pm4Opcode::kSetBinSelectHi:
+      if (!payload.empty()) {
+        bin_select_ =
+            (bin_select_ & 0x00000000FFFFFFFFULL) | (static_cast<std::uint64_t>(payload[0]) << 32U);
+      }
+      break;
+
+    case Pm4Opcode::kXeSwap:
+      ExecuteXeSwap(payload);
+      break;
+
+    default:
+      XMETAL_LOG_WARN(xmetal::base::LogCategory::kGpu,
+                      "CommandProcessor: unhandled PM4 Type-3 opcode 0x{:02X} (count={})",
+                      static_cast<std::uint32_t>(opcode), payload.size());
+      {
+        std::scoped_lock lock(stats_mutex_);
+        ++stats_.unknown_packets;
+      }
+      break;
+  }
+}
+
+void CommandProcessor::ExecuteSetConstant(std::span<const std::uint32_t> payload) {
+  if (payload.size() < 2U) {
+    return;
+  }
+  const std::uint32_t offset_type = payload[0];
+  const std::uint32_t offset = offset_type & 0x7FFU;
+  const auto target = static_cast<Pm4SetConstantType>((offset_type >> 16U) & 0xFFU);
+
+  std::uint32_t base_reg = 0U;
+  switch (target) {
+    case Pm4SetConstantType::kAlu:
+      base_reg = alu_const_base + offset;
+      break;
+    case Pm4SetConstantType::kFetch:
+      base_reg = fetch_const_base + offset;
+      break;
+    case Pm4SetConstantType::kBool:
+      base_reg = bool_const_base + offset;
+      break;
+    case Pm4SetConstantType::kLoop:
+      base_reg = loop_const_base + offset;
+      break;
+    case Pm4SetConstantType::kRegister:
+      base_reg = 0x2000U + offset;
+      break;
+    default:
+      XMETAL_LOG_WARN(xmetal::base::LogCategory::kGpu,
+                      "CommandProcessor: unknown PM4_SET_CONSTANT type {}",
+                      static_cast<std::uint32_t>(target));
+      return;
+  }
+
+  register_file_.WriteRange(base_reg, payload.subspan(1U), false);
+}
+
+void CommandProcessor::ExecuteSetConstant2(std::span<const std::uint32_t> payload) {
+  if (payload.size() < 2U) {
+    return;
+  }
+  const std::uint32_t base_reg = payload[0] & 0xFFFFU;
+  register_file_.WriteRange(base_reg, payload.subspan(1U), false);
+}
+
+void CommandProcessor::ExecuteLoadAluConstant(std::span<const std::uint32_t> payload) {
+  if (payload.size() < 3U) {
+    return;
+  }
+  std::uint32_t phys_addr = 0U;
+  if (!NormalizePhysicalAddress(payload[0] & ~0x3U, &phys_addr)) {
+    return;
+  }
+  const std::uint32_t offset = payload[1] & 0x7FFU;
+  const std::uint32_t count = payload[2] & 0xFFFU;
+  const std::uint32_t base_reg = alu_const_base + offset;
+
+  for (std::uint32_t i = 0U; i < count; ++i) {
+    if (base_reg + i >= alu_const_base + alu_const_dword_count) {
+      break;
+    }
+    std::uint32_t word = 0U;
+    if (!ReadPhysicalWord(phys_addr + (i * 4U), Endian::k8in32, &word)) {
+      break;
+    }
+    register_file_.Write(base_reg + i, word);
+  }
+}
+
+void CommandProcessor::ExecuteRegRmw(std::span<const std::uint32_t> payload) {
+  if (payload.size() < 3U) {
+    return;
+  }
+  const std::uint32_t rmw_info = payload[0];
+  const std::uint32_t reg_index = rmw_info & 0xFFFFU;
+  const bool add_enable = ((rmw_info >> 29U) & 0x1U) != 0U;
+  const bool or_is_reg = ((rmw_info >> 30U) & 0x1U) != 0U;
+  const bool and_is_reg = ((rmw_info >> 31U) & 0x1U) != 0U;
+
+  const std::uint32_t old_val = register_file_.Read(reg_index);
+  const std::uint32_t and_val = and_is_reg ? register_file_.Read(payload[1] & 0xFFFFU) : payload[1];
+  const std::uint32_t or_val = or_is_reg ? register_file_.Read(payload[2] & 0xFFFFU) : payload[2];
+
+  std::uint32_t new_val = old_val & and_val;
+  if (add_enable) {
+    new_val += or_val;
+  } else {
+    new_val |= or_val;
+  }
+  register_file_.Write(reg_index, new_val);
+}
+
+void CommandProcessor::ExecuteCondWrite(std::span<const std::uint32_t> payload) {
+  if (payload.size() < 6U) {
+    return;
+  }
+  const std::uint32_t cond_info = payload[0];
+  const auto func = static_cast<Pm4WaitCompareFunc>(cond_info & 0x7U);
+  const bool poll_memory = ((cond_info >> 4U) & 0x1U) != 0U;
+  const bool write_memory = ((cond_info >> 8U) & 0x1U) != 0U;
+
+  std::uint32_t polled_val = 0U;
+  if (poll_memory) {
+    const auto endian = static_cast<Endian>(payload[1] & 0x3U);
+    std::uint32_t phys_addr = 0U;
+    if (!NormalizePhysicalAddress(payload[1] & ~0x3U, &phys_addr) ||
+        !ReadPhysicalWord(phys_addr, endian, &polled_val)) {
+      return;
+    }
+  } else {
+    polled_val = register_file_.Read(payload[1] & 0xFFFFU);
+  }
+
+  const std::uint32_t reference = payload[2];
+  const std::uint32_t mask = payload[3];
+  if (!Pm4EvaluateCompare(func, polled_val & mask, reference)) {
+    return;
+  }
+
+  const std::uint32_t write_data = payload[5];
+  if (write_memory) {
+    const auto endian = static_cast<Endian>(payload[4] & 0x3U);
+    std::uint32_t phys_addr = 0U;
+    if (NormalizePhysicalAddress(payload[4] & ~0x3U, &phys_addr)) {
+      if (ICommandBackend* backend = backend_.load(std::memory_order_acquire); backend != nullptr) {
+        backend->OnMemoryWrite(phys_addr, write_data, false, endian);
+      }
+      (void)WritePhysicalWord(phys_addr, write_data, endian);
+    }
+  } else {
+    register_file_.Write(payload[4] & 0xFFFFU, write_data);
+  }
+}
+
+void CommandProcessor::ExecuteWaitRegMem(std::span<const std::uint32_t> payload) {
+  if (payload.size() < 5U) {
+    return;
+  }
+  const std::uint32_t wait_info = payload[0];
+  const auto func = static_cast<Pm4WaitCompareFunc>(wait_info & 0x7U);
+  const bool poll_memory = ((wait_info >> 4U) & 0x1U) != 0U;
+  const std::uint32_t reference = payload[2];
+  const std::uint32_t mask = payload[3];
+
+  std::uint32_t poll_phys_addr = 0U;
+  Endian poll_endian = Endian::kNone;
+  const std::uint32_t poll_reg = payload[1] & 0xFFFFU;
+  if (poll_memory) {
+    poll_endian = static_cast<Endian>(payload[1] & 0x3U);
+    if (!NormalizePhysicalAddress(payload[1] & ~0x3U, &poll_phys_addr)) {
+      XMETAL_LOG_WARN(xmetal::base::LogCategory::kGpu,
+                      "CommandProcessor: PM4_WAIT_REG_MEM invalid memory address 0x{:08X}",
+                      payload[1]);
+      return;
+    }
+  }
+
+  std::uint32_t spin_count = 0U;
+  while (!stop_requested_.load(std::memory_order_acquire)) {
+    std::uint32_t value = 0U;
+    if (poll_memory) {
+      if (!ReadPhysicalWord(poll_phys_addr, poll_endian, &value)) {
+        return;
+      }
+    } else {
+      value = register_file_.Read(poll_reg);
+    }
+
+    if (Pm4EvaluateCompare(func, value & mask, reference)) {
+      return;
+    }
+
+    if (spin_count < wait_spin_iterations) {
+      ++spin_count;
+      std::this_thread::yield();
+    } else {
+      std::unique_lock lock(ring_mutex_);
+      ring_cv_.wait_for(lock, std::chrono::microseconds(wait_poll_sleep_us),
+                        [this]() { return stop_requested_.load(std::memory_order_acquire); });
+    }
+  }
+}
+
+void CommandProcessor::ExecuteMemWrite(std::span<const std::uint32_t> payload) {
+  if (payload.size() < 2U) {
+    return;
+  }
+  const auto endian = static_cast<Endian>(payload[0] & 0x3U);
+  std::uint32_t phys_addr = 0U;
+  if (!NormalizePhysicalAddress(payload[0] & ~0x3U, &phys_addr)) {
+    return;
+  }
+
+  const bool is_64bit = payload.size() >= 3U;
+  const std::uint64_t value = is_64bit ? (static_cast<std::uint64_t>(payload[1]) |
+                                          (static_cast<std::uint64_t>(payload[2]) << 32U))
+                                       : static_cast<std::uint64_t>(payload[1]);
+
+  if (ICommandBackend* backend = backend_.load(std::memory_order_acquire); backend != nullptr) {
+    backend->OnMemoryWrite(phys_addr, value, is_64bit, endian);
+  }
+
+  for (std::size_t i = 1U; i < payload.size(); ++i) {
+    const std::uint32_t word_addr = phys_addr + static_cast<std::uint32_t>((i - 1U) * 4U);
+    if (!WritePhysicalWord(word_addr, payload[i], endian)) {
+      break;
+    }
+  }
+}
+
+void CommandProcessor::ExecuteEventWrite(std::span<const std::uint32_t> payload) {
+  if (payload.empty()) {
+    return;
+  }
+  const std::uint32_t event_type = payload[0] & 0x3FU;
+  if (ICommandBackend* backend = backend_.load(std::memory_order_acquire); backend != nullptr) {
+    backend->OnEventWrite(event_type);
+  }
+}
+
+void CommandProcessor::ExecuteEventWriteShd(std::span<const std::uint32_t> payload) {
+  if (payload.size() < 3U) {
+    return;
+  }
+  const std::uint32_t event_type = payload[0] & 0x3FU;
+  const auto endian = static_cast<Endian>(payload[1] & 0x3U);
+  const std::uint32_t value = payload[2];
+
+  ICommandBackend* backend = backend_.load(std::memory_order_acquire);
+  if (backend != nullptr) {
+    backend->OnEventWrite(event_type);
+  }
+
+  std::uint32_t phys_addr = 0U;
+  if (NormalizePhysicalAddress(payload[1] & ~0x3U, &phys_addr)) {
+    if (backend != nullptr) {
+      backend->OnMemoryWrite(phys_addr, value, false, endian);
+    }
+    (void)WritePhysicalWord(phys_addr, value, endian);
+  }
+}
+
+void CommandProcessor::ExecuteEventWriteExt(std::span<const std::uint32_t> payload) {
+  if (payload.size() < 3U) {
+    return;
+  }
+  const std::uint32_t event_type = payload[0] & 0x3FU;
+  const auto endian = static_cast<Endian>(payload[1] & 0x3U);
+  const bool is_64bit = payload.size() >= 4U;
+  const std::uint64_t value = is_64bit ? (static_cast<std::uint64_t>(payload[2]) |
+                                          (static_cast<std::uint64_t>(payload[3]) << 32U))
+                                       : static_cast<std::uint64_t>(payload[2]);
+
+  ICommandBackend* backend = backend_.load(std::memory_order_acquire);
+  if (backend != nullptr) {
+    backend->OnEventWrite(event_type);
+  }
+
+  std::uint32_t phys_addr = 0U;
+  if (NormalizePhysicalAddress(payload[1] & ~0x3U, &phys_addr)) {
+    if (backend != nullptr) {
+      backend->OnMemoryWrite(phys_addr, value, is_64bit, endian);
+    }
+    (void)WritePhysicalWord(phys_addr, payload[2], endian);
+    if (is_64bit) {
+      (void)WritePhysicalWord(phys_addr + 4U, payload[3], endian);
+    }
+  }
+}
+
+void CommandProcessor::ExecuteImLoad(std::span<const std::uint32_t> payload) {
+  if (payload.size() < 2U) {
+    return;
+  }
+  const auto shader_type = static_cast<ShaderType>(payload[0] & 0x3U);
+  const std::uint32_t guest_addr = payload[0] & ~0x3U;
+  const std::uint32_t size_dwords = payload[1] & 0xFFFFU;
+
+  std::uint32_t phys_addr = 0U;
+  if (!NormalizePhysicalAddress(guest_addr, &phys_addr)) {
+    XMETAL_LOG_WARN(xmetal::base::LogCategory::kGpu,
+                    "CommandProcessor: PM4_IM_LOAD invalid address 0x{:08X}", guest_addr);
+    return;
+  }
+
+  const std::uint64_t byte_size = static_cast<std::uint64_t>(size_dwords) * 4ULL;
+  if (static_cast<std::uint64_t>(phys_addr) + byte_size > xmetal::memory::physical_ram_size) {
+    XMETAL_LOG_WARN(xmetal::base::LogCategory::kGpu,
+                    "CommandProcessor: PM4_IM_LOAD [0x{:08X}, +{} B) out of bounds", phys_addr,
+                    byte_size);
+    return;
+  }
+
+  shader_scratch_.resize(size_dwords);
+  for (std::uint32_t i = 0U; i < size_dwords; ++i) {
+    (void)ReadPhysicalWord(phys_addr + (i * 4U), Endian::k8in32, &shader_scratch_[i]);
+  }
+
+  {
+    std::scoped_lock lock(stats_mutex_);
+    ++stats_.shaders_loaded;
+  }
+  if (ICommandBackend* backend = backend_.load(std::memory_order_acquire); backend != nullptr) {
+    backend->OnShaderLoad(shader_type, guest_addr,
+                          std::span<const std::uint32_t>(shader_scratch_.data(), size_dwords));
+  }
+}
+
+void CommandProcessor::ExecuteImLoadImmediate(std::span<const std::uint32_t> payload) {
+  if (payload.size() < 2U) {
+    return;
+  }
+  const auto shader_type = static_cast<ShaderType>(payload[0] & 0x3U);
+  const std::uint32_t declared_words = payload[1] & 0xFFFFU;
+  const std::size_t available_words = payload.size() - 2U;
+  const std::size_t word_count =
+      (declared_words > 0U && declared_words <= available_words) ? declared_words : available_words;
+
+  {
+    std::scoped_lock lock(stats_mutex_);
+    ++stats_.shaders_loaded;
+  }
+  if (ICommandBackend* backend = backend_.load(std::memory_order_acquire); backend != nullptr) {
+    backend->OnShaderLoad(shader_type, 0U, payload.subspan(2U, word_count));
+  }
+}
+
+void CommandProcessor::ExecuteDrawIndx(std::span<const std::uint32_t> payload) {
+  if (payload.size() < 3U) {
+    return;
+  }
+  const std::uint32_t viz_query_info = payload[0];
+  const std::uint32_t initiator_raw = payload[1];
+  const std::uint32_t index_count = payload[2];
+
+  register_file_.Write(Register::kVgtDrawInitiator, initiator_raw);
+  const VgtDrawInitiator initiator{.raw = initiator_raw};
+
+  DrawCallInfo info{};
+  info.primitive_type = initiator.prim_type();
+  info.major_mode = initiator.major_mode();
+  info.index_source = initiator.source_select();
+  info.index_format = initiator.index_size();
+  info.index_count = index_count;
+  info.base_vertex = register_file_.vgt_indx_offset();
+  info.min_vertex_index = register_file_.vgt_min_vtx_indx();
+  info.max_vertex_index = register_file_.vgt_max_vtx_indx();
+  info.viz_query_info = viz_query_info;
+
+  if (initiator.source_select() == IndexSource::kDma && payload.size() >= 5U) {
+    std::uint32_t phys_addr = 0U;
+    (void)NormalizePhysicalAddress(payload[3], &phys_addr);
+    info.index_buffer_phys_addr = phys_addr;
+    info.index_buffer_size_words = payload[4] & 0x00FFFFFFU;
+    info.index_endian = static_cast<Endian>((payload[4] >> 30U) & 0x3U);
+  }
+
+  DispatchDrawOrResolve(info);
+}
+
+void CommandProcessor::ExecuteDrawIndx2(std::span<const std::uint32_t> payload) {
+  if (payload.size() < 2U) {
+    return;
+  }
+  const std::uint32_t initiator_raw = payload[0];
+  const std::uint32_t index_count = payload[1];
+
+  register_file_.Write(Register::kVgtDrawInitiator, initiator_raw);
+  const VgtDrawInitiator initiator{.raw = initiator_raw};
+
+  DrawCallInfo info{};
+  info.primitive_type = initiator.prim_type();
+  info.major_mode = initiator.major_mode();
+  info.index_source = initiator.source_select();
+  info.index_format = initiator.index_size();
+  info.index_count = index_count;
+  info.base_vertex = register_file_.vgt_indx_offset();
+  info.min_vertex_index = register_file_.vgt_min_vtx_indx();
+  info.max_vertex_index = register_file_.vgt_max_vtx_indx();
+
+  if (payload.size() > 2U) {
+    info.inline_indices = payload.subspan(2U);
+  }
+
+  DispatchDrawOrResolve(info);
+}
+
+void CommandProcessor::ExecuteXeSwap(std::span<const std::uint32_t> payload) {
+  std::uint32_t frontbuffer_ptr = 0U;
+  std::uint32_t width = 0U;
+  std::uint32_t height = 0U;
+
+  if (payload.size() >= 4U && payload[0] == pm4_xe_swap_magic) {
+    frontbuffer_ptr = payload[1];
+    width = payload[2];
+    height = payload[3];
+  } else if (payload.size() >= 3U) {
+    frontbuffer_ptr = payload[0];
+    width = payload[1];
+    height = payload[2];
+  } else if (!payload.empty()) {
+    frontbuffer_ptr = payload[0];
+  }
+
+  {
+    std::scoped_lock lock(stats_mutex_);
+    ++stats_.swaps_executed;
+  }
+  if (ICommandBackend* backend = backend_.load(std::memory_order_acquire); backend != nullptr) {
+    backend->OnSwap(frontbuffer_ptr, width, height);
+  }
+}
+
+void CommandProcessor::DispatchDrawOrResolve(const DrawCallInfo& draw_info) {
+  const EdramMode mode = register_file_.rb_mode_control().edram_mode();
+  ICommandBackend* backend = backend_.load(std::memory_order_acquire);
+
+  if (mode == EdramMode::kCopy) {
+    {
+      std::scoped_lock lock(stats_mutex_);
+      ++stats_.resolves_dispatched;
+    }
+    if (backend != nullptr) {
+      const ResolveInfo resolve = BuildResolveInfo();
+      backend->OnResolve(resolve);
+    }
+    return;
+  }
+
+  {
+    std::scoped_lock lock(stats_mutex_);
+    ++stats_.draws_dispatched;
+  }
+  if (backend != nullptr) {
+    backend->OnDraw(draw_info);
+  }
+}
+
+ResolveInfo CommandProcessor::BuildResolveInfo() const noexcept {
+  ResolveInfo info{};
+  info.copy_control = register_file_.rb_copy_control();
+  std::uint32_t dest_phys = 0U;
+  if (NormalizePhysicalAddress(register_file_.rb_copy_dest_base(), &dest_phys)) {
+    info.copy_dest_base_phys = dest_phys;
+  } else {
+    info.copy_dest_base_phys = register_file_.rb_copy_dest_base();
+  }
+  info.copy_dest_pitch = register_file_.rb_copy_dest_pitch();
+  info.copy_dest_info = register_file_.rb_copy_dest_info();
+  info.copy_dest_pixel_offset = register_file_.Read(Register::kRbCopyDestPixelOffset);
+  info.surface_info = register_file_.rb_surface_info();
+  const std::uint32_t src_select = info.copy_control.copy_src_select();
+  if (src_select < 4U) {
+    info.source_color_info = register_file_.rb_color_info(src_select);
+  }
+  info.source_depth_info = register_file_.rb_depth_info();
+  info.clear_color = register_file_.rb_clear_color();
+  info.clear_color_hi = register_file_.Read(Register::kRbColorClearHi);
+  info.depth_clear_value = register_file_.rb_depth_clear_value();
+  info.window_scissor = register_file_.GetWindowScissor();
+  info.window_offset = register_file_.pa_sc_window_offset();
+  return info;
+}
+
+}  // namespace xmetal::gpu

@@ -1,0 +1,1513 @@
+// Copyright (c) 2026 X-Metal Contributors
+// SPDX-License-Identifier: BSD-3-Clause
+
+#include "xmetal/gpu/common/pm4.h"
+
+#include "xmetal/gpu/common/command_processor.h"
+#include "xmetal/gpu/common/registers.h"
+#include "xmetal/gpu/common/xenos.h"
+#include "xmetal/memory/memory.h"
+
+#include <atomic>
+#include <bit>
+#include <catch2/catch_approx.hpp>
+#include <catch2/catch_test_macros.hpp>
+#include <chrono>
+#include <cstdint>
+#include <mutex>
+#include <span>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace xmetal::gpu {
+namespace {
+
+struct RecordedShaderLoad {
+  ShaderType type = ShaderType::kVertex;
+  std::uint32_t guest_addr = 0U;
+  std::vector<std::uint32_t> words;
+};
+
+struct RecordedDraw {
+  PrimitiveType primitive_type = PrimitiveType::kNone;
+  MajorMode major_mode = MajorMode::kExplicit;
+  IndexSource index_source = IndexSource::kAutoIndex;
+  IndexFormat index_format = IndexFormat::kInt16;
+  Endian index_endian = Endian::kNone;
+  std::uint32_t index_count = 0U;
+  std::uint32_t index_buffer_phys_addr = 0U;
+  std::uint32_t index_buffer_size_words = 0U;
+  std::vector<std::uint32_t> inline_indices;
+  std::int32_t base_vertex = 0;
+  std::uint32_t min_vertex_index = 0U;
+  std::uint32_t max_vertex_index = 0U;
+  std::uint32_t viz_query_info = 0U;
+  bool is_indexed = false;
+};
+
+struct RecordedMemWrite {
+  std::uint32_t physical_addr = 0U;
+  std::uint64_t value = 0U;
+  bool is_64bit = false;
+  Endian endian = Endian::kNone;
+};
+
+struct RecordedSwap {
+  std::uint32_t frontbuffer_ptr = 0U;
+  std::uint32_t width = 0U;
+  std::uint32_t height = 0U;
+};
+
+class RecordingCommandBackend final : public ICommandBackend {
+ public:
+  void OnShaderLoad(ShaderType type, std::uint32_t guest_addr,
+                    std::span<const std::uint32_t> ucode_words) override {
+    std::scoped_lock lock(mutex_);
+    shaders_.push_back(RecordedShaderLoad{
+        .type = type,
+        .guest_addr = guest_addr,
+        .words = std::vector<std::uint32_t>(ucode_words.begin(), ucode_words.end()),
+    });
+  }
+
+  void OnDraw(const DrawCallInfo& info) override {
+    std::scoped_lock lock(mutex_);
+    draws_.push_back(RecordedDraw{
+        .primitive_type = info.primitive_type,
+        .major_mode = info.major_mode,
+        .index_source = info.index_source,
+        .index_format = info.index_format,
+        .index_endian = info.index_endian,
+        .index_count = info.index_count,
+        .index_buffer_phys_addr = info.index_buffer_phys_addr,
+        .index_buffer_size_words = info.index_buffer_size_words,
+        .inline_indices =
+            std::vector<std::uint32_t>(info.inline_indices.begin(), info.inline_indices.end()),
+        .base_vertex = info.base_vertex,
+        .min_vertex_index = info.min_vertex_index,
+        .max_vertex_index = info.max_vertex_index,
+        .viz_query_info = info.viz_query_info,
+        .is_indexed = info.is_indexed(),
+    });
+  }
+
+  void OnResolve(const ResolveInfo& info) override {
+    std::scoped_lock lock(mutex_);
+    resolves_.push_back(info);
+  }
+
+  void OnMemoryWrite(std::uint32_t physical_addr, std::uint64_t value, bool is_64bit,
+                     Endian endian) override {
+    std::scoped_lock lock(mutex_);
+    mem_writes_.push_back(RecordedMemWrite{
+        .physical_addr = physical_addr,
+        .value = value,
+        .is_64bit = is_64bit,
+        .endian = endian,
+    });
+  }
+
+  void OnEventWrite(std::uint32_t event_type) override {
+    std::scoped_lock lock(mutex_);
+    events_.push_back(event_type);
+  }
+
+  void OnSwap(std::uint32_t frontbuffer_ptr, std::uint32_t width, std::uint32_t height) override {
+    std::scoped_lock lock(mutex_);
+    swaps_.push_back(RecordedSwap{
+        .frontbuffer_ptr = frontbuffer_ptr,
+        .width = width,
+        .height = height,
+    });
+  }
+
+  void OnFlushPendingWork() override { flush_count_.fetch_add(1U, std::memory_order_acq_rel); }
+
+  void OnInterrupt(std::uint32_t cpu_mask) override {
+    std::scoped_lock lock(mutex_);
+    interrupts_.push_back(cpu_mask);
+  }
+
+  void OnInvalidateState(std::uint32_t state_mask) override {
+    std::scoped_lock lock(mutex_);
+    invalidates_.push_back(state_mask);
+  }
+
+  std::vector<RecordedShaderLoad> Shaders() const {
+    std::scoped_lock lock(mutex_);
+    return shaders_;
+  }
+  std::vector<RecordedDraw> Draws() const {
+    std::scoped_lock lock(mutex_);
+    return draws_;
+  }
+  std::vector<ResolveInfo> Resolves() const {
+    std::scoped_lock lock(mutex_);
+    return resolves_;
+  }
+  std::vector<RecordedMemWrite> MemWrites() const {
+    std::scoped_lock lock(mutex_);
+    return mem_writes_;
+  }
+  std::vector<std::uint32_t> Events() const {
+    std::scoped_lock lock(mutex_);
+    return events_;
+  }
+  std::vector<RecordedSwap> Swaps() const {
+    std::scoped_lock lock(mutex_);
+    return swaps_;
+  }
+  std::vector<std::uint32_t> Interrupts() const {
+    std::scoped_lock lock(mutex_);
+    return interrupts_;
+  }
+  std::vector<std::uint32_t> Invalidates() const {
+    std::scoped_lock lock(mutex_);
+    return invalidates_;
+  }
+  std::uint32_t FlushCount() const noexcept { return flush_count_.load(std::memory_order_acquire); }
+
+ private:
+  mutable std::mutex mutex_;
+  std::vector<RecordedShaderLoad> shaders_;
+  std::vector<RecordedDraw> draws_;
+  std::vector<ResolveInfo> resolves_;
+  std::vector<RecordedMemWrite> mem_writes_;
+  std::vector<std::uint32_t> events_;
+  std::vector<RecordedSwap> swaps_;
+  std::vector<std::uint32_t> interrupts_;
+  std::vector<std::uint32_t> invalidates_;
+  std::atomic<std::uint32_t> flush_count_{0U};
+};
+
+// Writes a big-endian stream of 32-bit words into a circular ring buffer starting at wptr,
+// returning the wrapped next write pointer.
+std::uint32_t WriteRingWords(xmetal::memory::Memory& mem, std::uint32_t rb_base,
+                             std::uint32_t rb_size_dwords, std::uint32_t wptr,
+                             std::span<const std::uint32_t> words) {
+  const std::uint32_t mask = rb_size_dwords - 1U;
+  for (std::uint32_t word : words) {
+    mem.Write<std::uint32_t>(rb_base + ((wptr & mask) * 4U), word);
+    wptr = (wptr + 1U) & mask;
+  }
+  return wptr;
+}
+
+void WriteBufferWords(xmetal::memory::Memory& mem, std::uint32_t base_addr,
+                      std::span<const std::uint32_t> words) {
+  for (std::size_t i = 0U; i < words.size(); ++i) {
+    mem.Write<std::uint32_t>(base_addr + static_cast<std::uint32_t>(i * 4U), words[i]);
+  }
+}
+
+}  // namespace
+
+TEST_CASE("Xenos hardware constants, enums, and endian swap helpers", "[gpu][pm4]") {
+  CHECK(edram_size_bytes == 10U * 1024U * 1024U);
+  CHECK(edram_tile_count == 2048U);
+  CHECK(edram_tile_bytes == 5120U);
+  CHECK(edram_tile_width_samples == 80U);
+  CHECK(edram_tile_height_samples == 16U);
+  CHECK(edram_depth_column_swap_width == 40U);
+
+  constexpr std::uint32_t sample = 0x12345678U;
+  CHECK(GpuEndianSwap32(sample, Endian::kNone) == 0x12345678U);
+  CHECK(GpuEndianSwap32(sample, Endian::k8in16) == 0x34127856U);
+  CHECK(GpuEndianSwap32(sample, Endian::k8in32) == 0x78563412U);
+  CHECK(GpuEndianSwap32(sample, Endian::k16in32) == 0x56781234U);
+
+  for (Endian mode : {Endian::kNone, Endian::k8in16, Endian::k8in32, Endian::k16in32}) {
+    CHECK(GpuEndianSwap32(GpuEndianSwap32(sample, mode), mode) == sample);
+  }
+
+  CHECK(GpuEndianSwap16(0x1234U, Endian::kNone) == 0x1234U);
+  CHECK(GpuEndianSwap16(0x1234U, Endian::k8in16) == 0x3412U);
+  CHECK(GpuEndianSwap16(0x1234U, Endian::k8in32) == 0x3412U);
+  CHECK(GpuEndianSwap16(0x1234U, Endian::k16in32) == 0x1234U);
+
+  CHECK(ColorRenderTargetFormatToColorFormat(ColorRenderTargetFormat::k_8_8_8_8) ==
+        ColorFormat::k_8_8_8_8);
+  CHECK(ColorRenderTargetFormatToColorFormat(ColorRenderTargetFormat::k_2_10_10_10_FLOAT) ==
+        ColorFormat::k_2_10_10_10_FLOAT);
+  CHECK(ColorRenderTargetFormatToColorFormat(ColorRenderTargetFormat::k_16_16_16_16_FLOAT) ==
+        ColorFormat::k_16_16_16_16_FLOAT);
+  CHECK(ColorRenderTargetFormatToColorFormat(ColorRenderTargetFormat::k_32_FLOAT) ==
+        ColorFormat::k_32_FLOAT);
+  CHECK_FALSE(IsColorRenderTargetFormat64Bpp(ColorRenderTargetFormat::k_8_8_8_8));
+  CHECK(IsColorRenderTargetFormat64Bpp(ColorRenderTargetFormat::k_16_16_16_16_FLOAT));
+  CHECK(IsColorRenderTargetFormat64Bpp(ColorRenderTargetFormat::k_32_32_FLOAT));
+
+  CHECK(MsaaSampleCount(MsaaSamples::k1X) == 1U);
+  CHECK(MsaaSampleCount(MsaaSamples::k2X) == 2U);
+  CHECK(MsaaSampleCount(MsaaSamples::k4X) == 4U);
+
+  CHECK(IsPatchPrimitiveType(PrimitiveType::kTrianglePatch));
+  CHECK(IsPatchPrimitiveType(PrimitiveType::kQuadPatch));
+  CHECK(IsPatchPrimitiveType(PrimitiveType::kLinePatch));
+  CHECK_FALSE(IsPatchPrimitiveType(PrimitiveType::kTriangleList));
+  CHECK(PrimitiveTypeName(PrimitiveType::kRectangleList) == "RectangleList");
+  CHECK(PrimitiveTypeName(PrimitiveType::kTriangleList) == "TriangleList");
+
+  // PM4 header encode/decode and comparison helpers.
+  const std::uint32_t t0 = Pm4MakeType0Header(0x210FU, 6U, false);
+  CHECK(Pm4GetPacketType(t0) == Pm4PacketType::kType0);
+  CHECK(Pm4GetType0BaseIndex(t0) == 0x210FU);
+  CHECK(Pm4GetType0Count(t0) == 6U);
+  CHECK_FALSE(Pm4GetType0OneRegWrite(t0));
+
+  const std::uint32_t t0_one = Pm4MakeType0Header(0x2000U, 4U, true);
+  CHECK(Pm4GetType0OneRegWrite(t0_one));
+
+  CHECK(Pm4GetPacketType(Pm4MakeType2Nop()) == Pm4PacketType::kType2);
+
+  const std::uint32_t t3 = Pm4MakeType3Header(Pm4Opcode::kDrawIndx, 5U, true);
+  CHECK(Pm4GetPacketType(t3) == Pm4PacketType::kType3);
+  CHECK(Pm4GetType3Opcode(t3) == Pm4Opcode::kDrawIndx);
+  CHECK(Pm4GetType3Count(t3) == 5U);
+  CHECK(Pm4GetType3Predicate(t3));
+  CHECK(Pm4OpcodeName(Pm4Opcode::kDrawIndx) == "PM4_DRAW_INDX");
+  CHECK(Pm4OpcodeName(Pm4Opcode::kXeSwap) == "PM4_XE_SWAP");
+  CHECK(Pm4OpcodeName(static_cast<Pm4Opcode>(0xFEU)) == "PM4_UNKNOWN");
+
+  CHECK_FALSE(Pm4EvaluateCompare(Pm4WaitCompareFunc::kAlwaysFail, 5U, 5U));
+  CHECK(Pm4EvaluateCompare(Pm4WaitCompareFunc::kLessThan, 4U, 5U));
+  CHECK_FALSE(Pm4EvaluateCompare(Pm4WaitCompareFunc::kLessThan, 5U, 5U));
+  CHECK(Pm4EvaluateCompare(Pm4WaitCompareFunc::kLessThanEqual, 5U, 5U));
+  CHECK(Pm4EvaluateCompare(Pm4WaitCompareFunc::kEqual, 5U, 5U));
+  CHECK(Pm4EvaluateCompare(Pm4WaitCompareFunc::kNotEqual, 4U, 5U));
+  CHECK(Pm4EvaluateCompare(Pm4WaitCompareFunc::kGreaterThanEqual, 5U, 5U));
+  CHECK(Pm4EvaluateCompare(Pm4WaitCompareFunc::kGreaterThan, 6U, 5U));
+  CHECK(Pm4EvaluateCompare(Pm4WaitCompareFunc::kAlwaysPass, 0U, 99U));
+}
+
+TEST_CASE("RegisterFile covers 0x0000..0x4FFF, constants, typed accessors, dirty flags, and hooks",
+          "[gpu][pm4]") {
+  RegisterFile regs;
+  CHECK(regs.dirty_flags() == static_cast<std::uint32_t>(RegisterDirtyFlag::kAll));
+  CHECK(regs.ConsumeDirtyFlags() == static_cast<std::uint32_t>(RegisterDirtyFlag::kAll));
+  CHECK(regs.dirty_flags() == 0U);
+  CHECK(regs.raw_values().size() == register_file_size);
+
+  // Core MMIO 0x0000..0x0FFF + out-of-range safety.
+  regs.Write(Register::kScratchReg0, 0x11223344U);
+  CHECK(regs.Read(Register::kScratchReg0) == 0x11223344U);
+  CHECK(regs.HasDirty(RegisterDirtyFlag::kGeneral));
+  CHECK(regs.IsRegisterDirty(Register::kScratchReg0));
+  regs.ClearRegisterDirty(RegIndex(Register::kScratchReg0));
+  CHECK_FALSE(regs.IsRegisterDirty(Register::kScratchReg0));
+  regs.Write(register_file_size + 10U, 0xDEADBEEFU);
+  CHECK(regs.Read(register_file_size + 10U) == 0U);
+  CHECK_FALSE(regs.IsRegisterDirty(register_file_size + 10U));
+  regs.ClearRegisterDirty(register_file_size + 10U);
+
+  // 512 x float4 ALU constants (VS 0..255 at 0x4000..0x43FF, PS 0..255 at 0x4400..0x47FF).
+  regs.ClearDirtyFlags();
+  const Float4 vs_c7{.x = 1.5F, .y = -2.25F, .z = 3.0F, .w = 4.75F};
+  const Float4 ps_c255{.x = 0.25F, .y = 0.5F, .z = 0.75F, .w = 1.0F};
+  regs.SetFloat4Constant(7U, vs_c7);
+  regs.SetFloat4Constant(256U + 255U, ps_c255);
+  regs.SetFloat4Constant(512U, vs_c7);  // OOB ignored
+  CHECK(regs.GetFloat4Constant(7U) == vs_c7);
+  CHECK(regs.GetVsFloat4Constant(7U) == vs_c7);
+  CHECK(regs.GetPsFloat4Constant(255U) == ps_c255);
+  CHECK(regs.GetFloat4Constant(512U) == Float4{});
+  CHECK(regs.GetVsFloat4Constant(256U) == Float4{});
+  CHECK(regs.GetPsFloat4Constant(256U) == Float4{});
+  CHECK(regs.ReadFloat(vs_const_base + (7U * 4U) + 1U) == Catch::Approx(-2.25F));
+  CHECK(regs.AluConstantsRaw().size() == alu_const_dword_count);
+  CHECK(regs.VsConstantsRaw().size() == 1024U);
+  CHECK(regs.PsConstantsRaw().size() == 1024U);
+  CHECK(regs.HasDirty(RegisterDirtyFlag::kAluConstants));
+
+  // 8 bool constant words = 256 booleans (0x4900..0x4907).
+  regs.ClearDirtyFlags();
+  regs.SetBoolWord(0U, 0x00000005U);
+  regs.SetBoolConstant(255U, true);
+  regs.SetBoolConstant(0U, false);
+  regs.SetBoolWord(8U, 0xFFFFFFFFU);  // OOB ignored
+  regs.SetBoolConstant(256U, true);   // OOB ignored
+  CHECK(regs.GetBoolWord(0U) == 0x00000004U);
+  CHECK(regs.GetBoolWord(8U) == 0U);
+  CHECK_FALSE(regs.GetBoolConstant(0U));
+  CHECK(regs.GetBoolConstant(2U));
+  CHECK(regs.GetBoolConstant(255U));
+  CHECK_FALSE(regs.GetBoolConstant(256U));
+  CHECK(regs.BoolWordsRaw()[7] == (1U << 31U));
+  CHECK(regs.HasDirty(RegisterDirtyFlag::kBoolConstants));
+
+  // 32 loop constants (0x4908..0x4927) with signed negative step.
+  regs.ClearDirtyFlags();
+  // count = 16, start = 4, step = -2 (0xFE)
+  regs.SetLoopConstant(31U, (0xFEU << 16U) | (4U << 8U) | 16U);
+  regs.SetLoopConstant(32U, 0xFFFFFFFFU);  // OOB ignored
+  const LoopConstant loop = regs.GetLoopConstant(31U);
+  CHECK(loop.count() == 16U);
+  CHECK(loop.start() == 4U);
+  CHECK(loop.step() == -2);
+  CHECK(regs.GetLoopConstant(32U).raw == 0U);
+  CHECK(regs.LoopConstantsRaw().size() == 32U);
+  CHECK(regs.HasDirty(RegisterDirtyFlag::kLoopConstants));
+
+  // Fetch constants: 32 texture (6 words) & 96 vertex (2 words) aliasing 0x4800..0x48BF.
+  regs.ClearDirtyFlags();
+  TextureFetchConstant tex{};
+  tex.words[0] = (1U << 31U) | (40U << 22U) | 2U;  // tiled, pitch=40, type=2
+  tex.words[1] = (0x12345U << 12U) | (static_cast<std::uint32_t>(Endian::k8in32) << 6U) |
+                 static_cast<std::uint32_t>(TextureFormat::k_DXT5A);
+  tex.words[2] = (719U << 13U) | 1279U;  // 1280 x 720
+  tex.words[3] = 0x688U;                 // swizzle
+  tex.words[4] = (5U << 7U) | (2U << 3U);
+  tex.words[5] = (0x12350U << 12U) | (static_cast<std::uint32_t>(TextureDimension::k2D) << 9U);
+  regs.SetTextureFetchConstant(0U, tex);
+  regs.SetTextureFetchConstant(32U, tex);  // OOB ignored
+
+  const TextureFetchConstant tex_out = regs.GetTextureFetchConstant(0U);
+  CHECK(tex_out == tex);
+  CHECK(tex_out.type() == 2U);
+  CHECK(tex_out.tiled());
+  CHECK(tex_out.pitch_tiles() == 40U);
+  CHECK(tex_out.format() == TextureFormat::k_DXT5A);
+  CHECK(tex_out.endian() == Endian::k8in32);
+  CHECK(tex_out.base_address() == 0x12345000U);
+  CHECK(tex_out.width_2d() == 1280U);
+  CHECK(tex_out.height_2d() == 720U);
+  CHECK(tex_out.swizzle() == 0x688U);
+  CHECK(tex_out.mip_min_level() == 2U);
+  CHECK(tex_out.mip_max_level() == 5U);
+  CHECK(tex_out.dimension() == TextureDimension::k2D);
+  CHECK(tex_out.mip_address() == 0x12350000U);
+  CHECK(regs.GetTextureFetchConstant(32U) == TextureFetchConstant{});
+
+  // Verify aliasing: slot 0 texture (6 dwords) overlays vertex slots 0, 1, 2 (2 dwords each).
+  const VertexFetchConstant vf0_aliased = regs.GetVertexFetchConstant(0U);
+  CHECK(vf0_aliased.words[0] == tex.words[0]);
+  CHECK(vf0_aliased.words[1] == tex.words[1]);
+
+  VertexFetchConstant vf{};
+  vf.words[0] = 0x00400000U | 3U;  // addr 0x00400000, type=3
+  vf.words[1] =
+      (1U << 28U) | (2U << 26U) | (1024U << 2U) | static_cast<std::uint32_t>(Endian::k8in32);
+  regs.SetVertexFetchConstant(95U, vf);
+  regs.SetVertexFetchConstant(96U, vf);  // OOB ignored
+  const VertexFetchConstant vf_out = regs.GetVertexFetchConstant(95U);
+  CHECK(vf_out == vf);
+  CHECK(vf_out.type() == 3U);
+  CHECK(vf_out.address() == 0x00400000U);
+  CHECK(vf_out.endian() == Endian::k8in32);
+  CHECK(vf_out.size_dwords() == 1024U);
+  CHECK(vf_out.request_size() == 2U);
+  CHECK(vf_out.clamp_mode() == 1U);
+  CHECK(regs.GetVertexFetchConstant(96U) == VertexFetchConstant{});
+  CHECK(regs.FetchConstantsRaw().size() == fetch_const_dword_count);
+  CHECK(regs.HasDirty(RegisterDirtyFlag::kFetchConstants));
+
+  // Typed hardware register structs round-trip.
+  SqProgramCntl prog{};
+  prog.set_vs_regs(12U);
+  prog.set_ps_regs(16U);
+  prog.set_vs_resource(true);
+  prog.set_ps_resource(true);
+  prog.set_param_gen(true);
+  prog.set_gen_index_pix(false);
+  prog.set_vs_export_count(4U);
+  prog.set_vs_export_mode(2U);
+  prog.set_ps_export_mode(5U);
+  prog.set_ps_export_z(true);
+  prog.set_gen_index_vtx(true);
+  regs.Write(Register::kSqProgramCntl, prog.raw);
+  CHECK(regs.sq_program_cntl().vs_regs() == 12U);
+  CHECK(regs.sq_program_cntl().ps_regs() == 16U);
+  CHECK(regs.sq_program_cntl().vs_resource());
+  CHECK(regs.sq_program_cntl().ps_resource());
+  CHECK(regs.sq_program_cntl().param_gen());
+  CHECK_FALSE(regs.sq_program_cntl().gen_index_pix());
+  CHECK(regs.sq_program_cntl().vs_export_count() == 4U);
+  CHECK(regs.sq_program_cntl().vs_export_mode() == 2U);
+  CHECK(regs.sq_program_cntl().ps_export_z());
+  CHECK(regs.sq_program_cntl().ps_export_mode() == 5U);
+  CHECK(regs.sq_program_cntl().gen_index_vtx());
+  CHECK(regs.HasDirty(RegisterDirtyFlag::kShaderConfig));
+
+  SqContextMisc ctx_misc{};
+  ctx_misc.set_inst_pred_optimize(true);
+  ctx_misc.set_sc_output_screen_xy(true);
+  ctx_misc.set_sc_sample_cntl(2U);
+  ctx_misc.set_param_gen_pos(7U);
+  ctx_misc.set_perf_counter_ref(true);
+  ctx_misc.set_yield_optimize(true);
+  ctx_misc.set_tx_cache_sel(true);
+  regs.Write(Register::kSqContextMisc, ctx_misc.raw);
+  CHECK(regs.sq_context_misc().inst_pred_optimize());
+  CHECK(regs.sq_context_misc().sc_output_screen_xy());
+  CHECK(regs.sq_context_misc().sc_sample_cntl() == 2U);
+  CHECK(regs.sq_context_misc().param_gen_pos() == 7U);
+  CHECK(regs.sq_context_misc().perf_counter_ref());
+  CHECK(regs.sq_context_misc().yield_optimize());
+  CHECK(regs.sq_context_misc().tx_cache_sel());
+
+  // Viewport & Scissor & Rasterizer.
+  regs.ClearDirtyFlags();
+  regs.WriteFloat(Register::kPaClVportXScale, 640.0F);
+  regs.WriteFloat(Register::kPaClVportXOffset, 640.0F);
+  regs.WriteFloat(Register::kPaClVportYScale, -360.0F);
+  regs.WriteFloat(Register::kPaClVportYOffset, 360.0F);
+  regs.WriteFloat(Register::kPaClVportZScale, 1.0F);
+  regs.WriteFloat(Register::kPaClVportZOffset, 0.0F);
+  const ViewportState vp = regs.GetViewport();
+  CHECK(vp.x_scale == Catch::Approx(640.0F));
+  CHECK(vp.y_scale == Catch::Approx(-360.0F));
+  CHECK(vp.z_scale == Catch::Approx(1.0F));
+  CHECK(regs.HasDirty(RegisterDirtyFlag::kViewport));
+
+  PaScWindowOffset win_off{};
+  win_off.set_window_x_offset(-16);
+  win_off.set_window_y_offset(32);
+  regs.Write(Register::kPaScWindowOffset, win_off.raw);
+  CHECK(regs.pa_sc_window_offset().window_x_offset() == -16);
+  CHECK(regs.pa_sc_window_offset().window_y_offset() == 32);
+
+  PaScScissorCoord tl{};
+  tl.set_x(10U);
+  tl.set_y(20U);
+  tl.set_window_offset_disable(true);
+  PaScScissorCoord br{};
+  br.set_x(1280U);
+  br.set_y(720U);
+  regs.Write(Register::kPaScWindowScissorTl, tl.raw);
+  regs.Write(Register::kPaScWindowScissorBr, br.raw);
+  regs.Write(Register::kPaScScreenScissorTl, tl.raw);
+  regs.Write(Register::kPaScScreenScissorBr, br.raw);
+  CHECK(
+      regs.GetWindowScissor() ==
+      ScissorRect{
+          .left = 10U, .top = 20U, .right = 1280U, .bottom = 720U, .window_offset_disable = true});
+  CHECK(regs.GetScreenScissor() == regs.GetWindowScissor());
+  CHECK(regs.HasDirty(RegisterDirtyFlag::kScissor));
+
+  PaSuScModeCntl su{};
+  su.set_cull_mode(CullMode::kBack);
+  su.set_face_cw(true);
+  su.set_poly_mode(1U);
+  su.set_polymode_front_ptype(FillMode::kLine);
+  su.set_polymode_back_ptype(FillMode::kSolid);
+  su.set_poly_offset_front_enable(true);
+  su.set_poly_offset_back_enable(false);
+  su.set_msaa_enable(true);
+  su.set_vtx_window_offset_enable(true);
+  su.set_provoking_vtx_last(true);
+  su.set_multi_prim_ib_ena(true);
+  regs.Write(Register::kPaSuScModeCntl, su.raw);
+  CHECK(regs.pa_su_sc_mode_cntl().cull_mode() == CullMode::kBack);
+  CHECK_FALSE(regs.pa_su_sc_mode_cntl().cull_front());
+  CHECK(regs.pa_su_sc_mode_cntl().cull_back());
+  CHECK(regs.pa_su_sc_mode_cntl().face_cw());
+  CHECK(regs.pa_su_sc_mode_cntl().polymode_front_ptype() == FillMode::kLine);
+  CHECK(regs.pa_su_sc_mode_cntl().polymode_back_ptype() == FillMode::kSolid);
+  CHECK(regs.pa_su_sc_mode_cntl().msaa_enable());
+  CHECK(regs.HasDirty(RegisterDirtyFlag::kRasterizer));
+
+  PaClClipCntl clip{};
+  clip.set_ucp_ena(0x3FU);
+  clip.set_ps_ucp_mode(2U);
+  clip.set_clip_disable(false);
+  clip.set_dx_clip_space_def(true);
+  clip.set_vtx_kill_or(true);
+  clip.set_xy_nan_retain(true);
+  clip.set_z_nan_retain(true);
+  clip.set_w_nan_retain(true);
+  regs.Write(Register::kPaClClipCntl, clip.raw);
+  CHECK(regs.pa_cl_clip_cntl().ucp_ena() == 0x3FU);
+  CHECK(regs.pa_cl_clip_cntl().dx_clip_space_def());
+  CHECK(regs.pa_cl_clip_cntl().w_nan_retain());
+
+  PaClVteCntl vte{};
+  vte.set_vport_x_scale_ena(true);
+  vte.set_vport_x_offset_ena(true);
+  vte.set_vport_y_scale_ena(true);
+  vte.set_vport_y_offset_ena(true);
+  vte.set_vport_z_scale_ena(true);
+  vte.set_vport_z_offset_ena(true);
+  vte.set_vtx_xy_fmt(false);
+  vte.set_vtx_z_fmt(false);
+  vte.set_vtx_w0_fmt(true);
+  regs.Write(Register::kPaClVteCntl, vte.raw);
+  CHECK(regs.pa_cl_vte_cntl().vport_x_scale_ena());
+  CHECK(regs.pa_cl_vte_cntl().vtx_w0_fmt());
+
+  // Render Targets, Depth/Stencil, Blend, Resolve.
+  RbSurfaceInfo surf{};
+  surf.set_surface_pitch(1280U);
+  surf.set_msaa_samples(MsaaSamples::k4X);
+  surf.set_hiz_pitch(640U);
+  regs.Write(Register::kRbSurfaceInfo, surf.raw);
+  CHECK(regs.rb_surface_info().surface_pitch() == 1280U);
+  CHECK(regs.rb_surface_info().msaa_samples() == MsaaSamples::k4X);
+  CHECK(regs.rb_surface_info().hiz_pitch() == 640U);
+
+  RbColorInfo rt0{};
+  rt0.set_color_base(64U);
+  rt0.set_color_format(ColorRenderTargetFormat::k_2_10_10_10_FLOAT);
+  rt0.set_color_exp_bias(-4);
+  regs.Write(Register::kRbColorInfo, rt0.raw);
+  regs.Write(Register::kRbColor1Info, rt0.raw);
+  regs.Write(Register::kRbColor2Info, rt0.raw);
+  regs.Write(Register::kRbColor3Info, rt0.raw);
+  for (std::uint32_t rt = 0U; rt < 4U; ++rt) {
+    CHECK(regs.rb_color_info(rt).color_base() == 64U);
+    CHECK(regs.rb_color_info(rt).color_format() == ColorRenderTargetFormat::k_2_10_10_10_FLOAT);
+    CHECK(regs.rb_color_info(rt).color_exp_bias() == -4);
+  }
+  CHECK(regs.rb_color_info(4U).raw == 0U);
+
+  RbDepthInfo depth_info{};
+  depth_info.set_depth_base(1024U);
+  depth_info.set_depth_format(DepthRenderTargetFormat::kD24FS8);
+  regs.Write(Register::kRbDepthInfo, depth_info.raw);
+  CHECK(regs.rb_depth_info().depth_base() == 1024U);
+  CHECK(regs.rb_depth_info().depth_format() == DepthRenderTargetFormat::kD24FS8);
+
+  RbDepthControl depth_ctrl{};
+  depth_ctrl.set_stencil_enable(true);
+  depth_ctrl.set_z_enable(true);
+  depth_ctrl.set_z_write_enable(true);
+  depth_ctrl.set_early_z_enable(true);
+  depth_ctrl.set_z_func(CompareFunction::kGreaterEqual);
+  depth_ctrl.set_backface_enable(true);
+  depth_ctrl.set_stencil_func(CompareFunction::kAlways);
+  depth_ctrl.set_stencil_fail(StencilOp::kKeep);
+  depth_ctrl.set_stencil_zpass(StencilOp::kReplace);
+  depth_ctrl.set_stencil_zfail(StencilOp::kDecrClamp);
+  depth_ctrl.set_stencil_func_bf(CompareFunction::kNotEqual);
+  depth_ctrl.set_stencil_fail_bf(StencilOp::kZero);
+  depth_ctrl.set_stencil_zpass_bf(StencilOp::kIncrWrap);
+  depth_ctrl.set_stencil_zfail_bf(StencilOp::kInvert);
+  regs.Write(Register::kRbDepthControl, depth_ctrl.raw);
+  CHECK(regs.rb_depth_control().z_enable());
+  CHECK(regs.rb_depth_control().z_func() == CompareFunction::kGreaterEqual);
+  CHECK(regs.rb_depth_control().stencil_zpass() == StencilOp::kReplace);
+  CHECK(regs.rb_depth_control().stencil_zfail_bf() == StencilOp::kInvert);
+
+  RbStencilRefMask sref{};
+  sref.set_stencil_ref(0x5AU);
+  sref.set_stencil_mask(0xFFU);
+  sref.set_stencil_write_mask(0x0FU);
+  regs.Write(Register::kRbStencilRefMask, sref.raw);
+  regs.Write(Register::kRbStencilRefMaskBf, sref.raw);
+  CHECK(regs.rb_stencil_ref_mask().stencil_ref() == 0x5AU);
+  CHECK(regs.rb_stencil_ref_mask().stencil_mask() == 0xFFU);
+  CHECK(regs.rb_stencil_ref_mask().stencil_write_mask() == 0x0FU);
+  CHECK(regs.rb_stencil_ref_mask_bf().stencil_ref() == 0x5AU);
+
+  RbBlendControl blend{};
+  blend.set_color_src_blend(BlendFactor::kOne);
+  blend.set_color_comb_fcn(BlendOp::kAdd);
+  blend.set_color_dest_blend(BlendFactor::kZero);
+  blend.set_alpha_src_blend(BlendFactor::kOne);
+  blend.set_alpha_comb_fcn(BlendOp::kAdd);
+  blend.set_alpha_dest_blend(BlendFactor::kZero);
+  CHECK_FALSE(blend.IsBlendEnabled());
+
+  blend.set_color_src_blend(BlendFactor::kSrcAlpha);
+  blend.set_color_dest_blend(BlendFactor::kOneMinusSrcAlpha);
+  CHECK(blend.IsBlendEnabled());
+  regs.Write(Register::kRbBlendControl0, blend.raw);
+  regs.Write(Register::kRbBlendControl1, blend.raw);
+  regs.Write(Register::kRbBlendControl2, blend.raw);
+  regs.Write(Register::kRbBlendControl3, blend.raw);
+  for (std::uint32_t rt = 0U; rt < 4U; ++rt) {
+    CHECK(regs.rb_blend_control(rt).color_src_blend() == BlendFactor::kSrcAlpha);
+    CHECK(regs.rb_blend_control(rt).color_dest_blend() == BlendFactor::kOneMinusSrcAlpha);
+  }
+  CHECK(regs.rb_blend_control(4U).raw == 0U);
+
+  regs.WriteFloat(Register::kRbBlendRed, 0.1F);
+  regs.WriteFloat(Register::kRbBlendGreen, 0.2F);
+  regs.WriteFloat(Register::kRbBlendBlue, 0.3F);
+  regs.WriteFloat(Register::kRbBlendAlpha, 0.4F);
+  const BlendColor bc = regs.GetBlendColor();
+  CHECK(bc.red == Catch::Approx(0.1F));
+  CHECK(bc.alpha == Catch::Approx(0.4F));
+
+  RbColorControl color_ctrl{};
+  color_ctrl.set_alpha_func(CompareFunction::kGreater);
+  color_ctrl.set_alpha_test_enable(true);
+  color_ctrl.set_alpha_to_mask_enable(true);
+  color_ctrl.set_rop_code(12U);
+  color_ctrl.set_dither_mode(1U);
+  color_ctrl.set_dither_type(2U);
+  regs.Write(Register::kRbColorControl, color_ctrl.raw);
+  regs.WriteFloat(Register::kRbAlphaRef, 0.5F);
+  CHECK(regs.rb_color_control().alpha_test_enable());
+  CHECK(regs.rb_color_control().alpha_func() == CompareFunction::kGreater);
+  CHECK(regs.rb_color_control().rop_code() == 12U);
+  CHECK(regs.rb_alpha_ref() == Catch::Approx(0.5F));
+
+  RbColorMask cmask{};
+  cmask.set_write_mask(0U, 0xFU);
+  cmask.set_write_mask(1U, 0x7U);
+  cmask.set_write_mask(2U, 0x3U);
+  cmask.set_write_mask(3U, 0x1U);
+  cmask.set_write_mask(4U, 0xFU);
+  regs.Write(Register::kRbColorMask, cmask.raw);
+  CHECK(regs.rb_color_mask().write_mask(0U) == 0xFU);
+  CHECK(regs.rb_color_mask().write_mask(1U) == 0x7U);
+  CHECK(regs.rb_color_mask().write_mask(2U) == 0x3U);
+  CHECK(regs.rb_color_mask().write_mask(3U) == 0x1U);
+  CHECK(regs.rb_color_mask().write_mask(4U) == 0U);
+
+  // RegisterName checks across ranges.
+  CHECK(RegisterName(RegIndex(Register::kCpRbBase)) == "CP_RB_BASE");
+  CHECK(RegisterName(RegIndex(Register::kRbSurfaceInfo)) == "RB_SURFACE_INFO");
+  CHECK(RegisterName(RegIndex(Register::kVgtDrawInitiator)) == "VGT_DRAW_INITIATOR");
+  CHECK(RegisterName(RegIndex(Register::kRbCopyControl)) == "RB_COPY_CONTROL");
+  CHECK(RegisterName(vs_const_base + 4U) == "SQ_VS_CONST");
+  CHECK(RegisterName(ps_const_base + 4U) == "SQ_PS_CONST");
+  CHECK(RegisterName(fetch_const_base + 2U) == "SQ_FETCH_CONST");
+  CHECK(RegisterName(bool_const_base + 1U) == "SQ_CF_BOOLEANS");
+  CHECK(RegisterName(loop_const_base + 1U) == "SQ_CF_LOOP");
+  CHECK(RegisterName(0x3999U) == "UNKNOWN");
+
+  // Write hooks & global observer.
+  std::uint32_t hook_hits = 0U;
+  std::uint32_t hook_old = 0U;
+  std::uint32_t hook_new = 0U;
+  regs.SetWriteHook(Register::kScratchReg1,
+                    [&](std::uint32_t /*reg*/, std::uint32_t old_v, std::uint32_t new_v) {
+                      ++hook_hits;
+                      hook_old = old_v;
+                      hook_new = new_v;
+                    });
+  std::uint32_t global_hits = 0U;
+  regs.SetGlobalWriteObserver([&](std::uint32_t /*reg*/, std::uint32_t /*old_v*/,
+                                  std::uint32_t /*new_v*/) { ++global_hits; });
+  regs.Write(Register::kScratchReg1, 0xAAAAU);
+  regs.Write(Register::kScratchReg1, 0xBBBBU);
+  CHECK(hook_hits == 2U);
+  CHECK(hook_old == 0xAAAAU);
+  CHECK(hook_new == 0xBBBBU);
+  CHECK(global_hits == 2U);
+
+  // WriteRange single_register vs sequential.
+  const std::array<std::uint32_t, 3> burst{0x10U, 0x20U, 0x30U};
+  regs.WriteRange(RegIndex(Register::kScratchReg2), burst, false);
+  CHECK(regs.Read(Register::kScratchReg2) == 0x10U);
+  CHECK(regs.Read(Register::kScratchReg3) == 0x20U);
+  CHECK(regs.Read(Register::kScratchReg4) == 0x30U);
+  regs.WriteRange(RegIndex(Register::kScratchReg5), burst, true);
+  CHECK(regs.Read(Register::kScratchReg5) == 0x30U);
+  CHECK(regs.Read(Register::kScratchReg6) == 0U);
+
+  regs.ClearWriteHook(RegIndex(Register::kScratchReg1));
+  regs.SetWriteHook(RegIndex(Register::kScratchReg2), {});
+  regs.ClearAllWriteHooks();
+  regs.ClearAllRegisterDirty();
+  CHECK_FALSE(regs.IsRegisterDirty(Register::kScratchReg1));
+}
+
+TEST_CASE("CommandProcessor handles ring-buffer wrap-around, Type 0/2, partial packets, and errors",
+          "[gpu][pm4]") {
+  xmetal::memory::Memory mem;
+  REQUIRE(mem.Initialize());
+  RecordingCommandBackend backend;
+  CommandProcessor cp(&mem, &backend);
+
+  // Validate NormalizePhysicalAddress and InitializeRingBuffer bounds.
+  std::uint32_t phys_out = 0U;
+  CHECK_FALSE(CommandProcessor::NormalizePhysicalAddress(0xA0001000U, nullptr));
+  CHECK(CommandProcessor::NormalizePhysicalAddress(0xA0001000U, &phys_out));
+  CHECK(phys_out == 0x00001000U);
+  CHECK(CommandProcessor::NormalizePhysicalAddress(0x00002000U, &phys_out));
+  CHECK(phys_out == 0x00002000U);
+  CHECK_FALSE(CommandProcessor::NormalizePhysicalAddress(0x50000000U, &phys_out));
+
+  CHECK_FALSE(
+      cp.InitializeRingBuffer(0xA0100000U, CommandProcessor::max_ring_buffer_log2_size + 1U));
+  CHECK_FALSE(cp.InitializeRingBuffer(0x50000000U, 4U));
+  CHECK_FALSE(cp.InitializeRingBuffer(0xBFFFE000U, 11U));  // 16 KiB at -8 KiB exceeds 512 MiB
+
+  // Allocate tiny 16-dword (64-byte) ring buffer (log2_size = 3 -> 2^(3+3)=64B = 16 dwords)
+  // to force immediate wrap-around!
+  const std::uint32_t rb_base =
+      mem.AllocatePhysical(0x1000U, 0x1000U, xmetal::memory::PageAccess::kReadWrite);
+  const std::uint32_t wb_phys_mirror =
+      mem.AllocatePhysical(0x1000U, 0x1000U, xmetal::memory::PageAccess::kReadWrite);
+  REQUIRE(rb_base != 0U);
+  REQUIRE(wb_phys_mirror != 0U);
+
+  REQUIRE(cp.InitializeRingBuffer(rb_base, 3U));
+  CHECK(cp.ring_buffer_base() == rb_base);
+  CHECK(cp.ring_buffer_log2_size() == 3U);
+  CHECK(cp.ring_buffer_size_dwords() == 16U);
+
+  cp.EnableReadPointerWriteBack(wb_phys_mirror, 0U);
+  CHECK(cp.read_pointer_writeback_ptr() == wb_phys_mirror);
+  CHECK(mem.Read<std::uint32_t>(wb_phys_mirror) == 0U);
+
+  // Advance cursor to dword 14 with 14 Type-2 NOPs.
+  std::vector<std::uint32_t> nops(14U, Pm4MakeType2Nop());
+  std::uint32_t wptr = WriteRingWords(mem, rb_base, 16U, 0U, nops);
+  cp.UpdateWritePointer(wptr);
+  CHECK(cp.ProcessRingBufferOnce() == 14U);
+  CHECK(cp.read_pointer() == 14U);
+  CHECK(mem.Read<std::uint32_t>(wb_phys_mirror) == 14U);
+
+  // Write a 4-word Type-0 packet (header + 3 words) straddling 14 -> 15 -> 0 -> 1!
+  const std::array<std::uint32_t, 4> wrapped_t0{
+      Pm4MakeType0Header(RegIndex(Register::kScratchReg0), 3U),
+      0x11111111U,
+      0x22222222U,
+      0x33333333U,
+  };
+  // First publish only 2 of the 4 words (partial packet) -> must NOT advance rptr!
+  (void)WriteRingWords(mem, rb_base, 16U, 14U, wrapped_t0);
+  cp.UpdateWritePointer(0U);  // Only 2 dwords visible (14, 15)
+  CHECK(cp.ProcessRingBufferOnce() == 0U);
+  CHECK(cp.read_pointer() == 14U);
+
+  // Now publish full packet (wptr = 2).
+  cp.UpdateWritePointer(2U);
+  CHECK(cp.ProcessRingBufferOnce() == 1U);
+  CHECK(cp.read_pointer() == 2U);
+  CHECK(mem.Read<std::uint32_t>(wb_phys_mirror) == 2U);
+  CHECK(cp.register_file().Read(Register::kScratchReg0) == 0x11111111U);
+  CHECK(cp.register_file().Read(Register::kScratchReg1) == 0x22222222U);
+  CHECK(cp.register_file().Read(Register::kScratchReg2) == 0x33333333U);
+
+  // Test Type-1 word and oversized packet recovery.
+  const std::array<std::uint32_t, 2> bad_packets{
+      0x40000000U,                       // Type 1 (invalid on Xenos)
+      Pm4MakeType0Header(0x2000U, 20U),  // Exceeds 16-dword ring size
+  };
+  wptr = WriteRingWords(mem, rb_base, 16U, 2U, bad_packets);
+  cp.UpdateWritePointer(wptr);
+  CHECK(cp.ProcessRingBufferOnce() == 0U);
+  CHECK(cp.read_pointer() == 4U);
+  CHECK(cp.Stats().unknown_packets == 2U);
+
+  // Verify raw physical and virtual heap rptr writeback addresses work cleanly too.
+  const std::uint32_t raw_phys_wb =
+      xmetal::memory::Memory::PhysicalMirrorToPhysical(wb_phys_mirror) + 16U;
+  cp.EnableReadPointerWriteBack(raw_phys_wb, 0U);
+  CHECK(mem.Read<std::uint32_t>(wb_phys_mirror + 16U) == 4U);
+
+  const std::uint32_t virt_wb =
+      mem.AllocateVirtual(0x1000U, 0x1000U, xmetal::memory::PageAccess::kReadWrite);
+  REQUIRE(virt_wb != 0U);
+  cp.EnableReadPointerWriteBack(virt_wb, 0U);
+  CHECK(mem.Read<std::uint32_t>(virt_wb) == 4U);
+}
+
+TEST_CASE("CommandProcessor executes nested PM4_INDIRECT_BUFFER with recursion depth guard",
+          "[gpu][pm4]") {
+  xmetal::memory::Memory mem;
+  REQUIRE(mem.Initialize());
+  RecordingCommandBackend backend;
+  CommandProcessor cp(&mem, &backend);
+
+  const std::uint32_t rb_base =
+      mem.AllocatePhysical(0x4000U, 0x1000U, xmetal::memory::PageAccess::kReadWrite);
+  const std::uint32_t ib1_addr =
+      mem.AllocatePhysical(0x1000U, 0x1000U, xmetal::memory::PageAccess::kReadWrite);
+  const std::uint32_t ib2_addr =
+      mem.AllocatePhysical(0x1000U, 0x1000U, xmetal::memory::PageAccess::kReadWrite);
+  const std::uint32_t cyclic_ib =
+      mem.AllocatePhysical(0x1000U, 0x1000U, xmetal::memory::PageAccess::kReadWrite);
+  REQUIRE(cp.InitializeRingBuffer(rb_base, 8U));  // 512 dwords
+
+  // IB2 writes SCRATCH_REG1 = 0x2222 and a Type-2 NOP.
+  const std::array<std::uint32_t, 3> ib2_words{
+      Pm4MakeType0Header(RegIndex(Register::kScratchReg1), 1U),
+      0x2222U,
+      Pm4MakeType2Nop(),
+  };
+  WriteBufferWords(mem, ib2_addr, ib2_words);
+
+  // IB1 writes SCRATCH_REG0 = 0x1111, calls IB2 via PM4_INDIRECT_BUFFER_PFD, then writes
+  // SCRATCH_REG2 = 0x3333.
+  const std::array<std::uint32_t, 7> ib1_words{
+      Pm4MakeType0Header(RegIndex(Register::kScratchReg0), 1U),
+      0x1111U,
+      Pm4MakeType3Header(Pm4Opcode::kIndirectBufferPfd, 2U),
+      xmetal::memory::Memory::PhysicalMirrorToPhysical(ib2_addr),
+      static_cast<std::uint32_t>(ib2_words.size()),
+      Pm4MakeType0Header(RegIndex(Register::kScratchReg2), 1U),
+      0x3333U,
+  };
+  WriteBufferWords(mem, ib1_addr, ib1_words);
+
+  const std::array<std::uint32_t, 3> ring_call{
+      Pm4MakeType3Header(Pm4Opcode::kIndirectBuffer, 2U),
+      ib1_addr,
+      static_cast<std::uint32_t>(ib1_words.size()),
+  };
+  const std::uint32_t wptr =
+      WriteRingWords(mem, rb_base, cp.ring_buffer_size_dwords(), 0U, ring_call);
+  cp.UpdateWritePointer(wptr);
+  CHECK(cp.ProcessRingBufferOnce() == 1U);
+  CHECK(cp.register_file().Read(Register::kScratchReg0) == 0x1111U);
+  CHECK(cp.register_file().Read(Register::kScratchReg1) == 0x2222U);
+  CHECK(cp.register_file().Read(Register::kScratchReg2) == 0x3333U);
+  CHECK(cp.Stats().indirect_buffers_executed == 2U);
+
+  // Cyclic self-referencing indirect buffer must terminate cleanly at max_indirect_buffer_depth.
+  const std::array<std::uint32_t, 3> cyclic_words{
+      Pm4MakeType3Header(Pm4Opcode::kIndirectBuffer, 2U),
+      cyclic_ib,
+      3U,
+  };
+  WriteBufferWords(mem, cyclic_ib, cyclic_words);
+  cp.ResetStats();
+  CHECK(cp.ExecuteIndirectBuffer(cyclic_ib, 3U));
+  CHECK(cp.Stats().indirect_buffers_executed == CommandProcessor::max_indirect_buffer_depth);
+
+  // Zero-size, non-physical, out-of-bounds, and truncated IB edge cases.
+  CHECK(cp.ExecuteIndirectBuffer(ib1_addr, 0U));
+  CHECK_FALSE(cp.ExecuteIndirectBuffer(0x50000000U, 4U));
+  CHECK_FALSE(cp.ExecuteIndirectBuffer(0xBFFFFFFCU, 8U));
+  const std::array<std::uint32_t, 2> truncated_ib{
+      Pm4MakeType0Header(RegIndex(Register::kScratchReg0), 5U),
+      0x1234U,
+  };
+  WriteBufferWords(mem, ib2_addr, truncated_ib);
+  cp.ResetStats();
+  CHECK(cp.ExecuteIndirectBuffer(ib2_addr, 2U));
+  CHECK(cp.Stats().unknown_packets == 1U);
+}
+
+TEST_CASE("CommandProcessor executes constant loads, REG_RMW, COND_WRITE, and REG_TO_MEM",
+          "[gpu][pm4]") {
+  xmetal::memory::Memory mem;
+  REQUIRE(mem.Initialize());
+  RecordingCommandBackend backend;
+  CommandProcessor cp(&mem, &backend);
+
+  const std::uint32_t ib_addr =
+      mem.AllocatePhysical(0x4000U, 0x1000U, xmetal::memory::PageAccess::kReadWrite);
+  const std::uint32_t alu_src =
+      mem.AllocatePhysical(0x1000U, 0x1000U, xmetal::memory::PageAccess::kReadWrite);
+  const std::uint32_t scratch_mem =
+      mem.AllocatePhysical(0x1000U, 0x1000U, xmetal::memory::PageAccess::kReadWrite);
+  const std::uint32_t scratch_mem_phys =
+      xmetal::memory::Memory::PhysicalMirrorToPhysical(scratch_mem);
+
+  // Stage 4 floats in guest physical RAM for PM4_LOAD_ALU_CONSTANT.
+  const std::array<std::uint32_t, 4> staged_floats{
+      std::bit_cast<std::uint32_t>(10.0F),
+      std::bit_cast<std::uint32_t>(20.0F),
+      std::bit_cast<std::uint32_t>(30.0F),
+      std::bit_cast<std::uint32_t>(40.0F),
+  };
+  WriteBufferWords(mem, alu_src, staged_floats);
+  mem.Write<std::uint32_t>(scratch_mem, 0x000000A5U);
+
+  std::vector<std::uint32_t> cmds;
+  auto push = [&](std::initializer_list<std::uint32_t> words) {
+    cmds.insert(cmds.end(), words.begin(), words.end());
+  };
+
+  // 1. PM4_SET_CONSTANT -> ALU (VS float4 #2)
+  push({Pm4MakeType3Header(Pm4Opcode::kSetConstant, 5U),
+        (static_cast<std::uint32_t>(Pm4SetConstantType::kAlu) << 16U) | (2U * 4U),
+        std::bit_cast<std::uint32_t>(1.0F), std::bit_cast<std::uint32_t>(2.0F),
+        std::bit_cast<std::uint32_t>(3.0F), std::bit_cast<std::uint32_t>(4.0F)});
+
+  // 2. PM4_SET_CONSTANT -> Fetch (vertex slot #3 -> dword offset 6)
+  push({Pm4MakeType3Header(Pm4Opcode::kSetConstant, 3U),
+        (static_cast<std::uint32_t>(Pm4SetConstantType::kFetch) << 16U) | 6U, 0x00200003U,
+        (128U << 2U) | static_cast<std::uint32_t>(Endian::k8in32)});
+
+  // 3. PM4_SET_CONSTANT -> Bool word #1
+  push({Pm4MakeType3Header(Pm4Opcode::kSetConstant, 2U),
+        (static_cast<std::uint32_t>(Pm4SetConstantType::kBool) << 16U) | 1U, 0x80000001U});
+
+  // 4. PM4_SET_CONSTANT -> Loop #5
+  push({Pm4MakeType3Header(Pm4Opcode::kSetConstant, 2U),
+        (static_cast<std::uint32_t>(Pm4SetConstantType::kLoop) << 16U) | 5U,
+        (2U << 16U) | (1U << 8U) | 8U});
+
+  // 5. PM4_SET_CONSTANT -> Register (RB_SURFACE_INFO = 0x2000 + 0)
+  push({Pm4MakeType3Header(Pm4Opcode::kSetConstant, 2U),
+        (static_cast<std::uint32_t>(Pm4SetConstantType::kRegister) << 16U) | 0U,
+        (static_cast<std::uint32_t>(MsaaSamples::k2X) << 16U) | 1280U});
+
+  // 6. PM4_SET_CONSTANT2 direct register write (VGT_INDX_OFFSET = 0x2102)
+  push({Pm4MakeType3Header(Pm4Opcode::kSetConstant2, 2U), RegIndex(Register::kVgtIndxOffset),
+        static_cast<std::uint32_t>(-12)});
+
+  // 7. PM4_LOAD_ALU_CONSTANT -> PS float4 #1 (offset = 257 * 4 = 1028)
+  push({Pm4MakeType3Header(Pm4Opcode::kLoadAluConstant, 3U),
+        xmetal::memory::Memory::PhysicalMirrorToPhysical(alu_src), 257U * 4U, 4U});
+
+  // 8. PM4_REG_RMW: immediate AND+OR, then register-sourced AND+ADD
+  push({Pm4MakeType0Header(RegIndex(Register::kScratchReg0), 3U), 0x00FF00FFU, 0x0000FFFFU, 0x10U});
+  push({Pm4MakeType3Header(Pm4Opcode::kRegRmw, 3U), RegIndex(Register::kScratchReg0), 0x000F00FFU,
+        0x12000000U});  // -> 0x120F00FF
+  push({Pm4MakeType3Header(Pm4Opcode::kRegRmw, 3U),
+        (1U << 31U) | (1U << 30U) | (1U << 29U) | RegIndex(Register::kScratchReg0),
+        RegIndex(Register::kScratchReg1),
+        RegIndex(Register::kScratchReg2)});  // (0x120F00FF & 0xFFFF) + 0x10 = 0x10F
+
+  // 9. PM4_COND_WRITE: memory poll (true -> reg write), then reg poll (false -> skipped),
+  //    then reg poll (true -> memory write)
+  push({Pm4MakeType3Header(Pm4Opcode::kCondWrite, 6U),
+        (1U << 4U) | static_cast<std::uint32_t>(Pm4WaitCompareFunc::kEqual),
+        scratch_mem_phys | static_cast<std::uint32_t>(Endian::k8in32), 0xA5U, 0xFFU,
+        RegIndex(Register::kScratchReg3), 0xC0FFEE01U});
+  push({Pm4MakeType3Header(Pm4Opcode::kCondWrite, 6U),
+        static_cast<std::uint32_t>(Pm4WaitCompareFunc::kEqual), RegIndex(Register::kScratchReg3),
+        0x0U, 0xFFFFFFFFU, RegIndex(Register::kScratchReg4), 0xBAD00000U});
+  push({Pm4MakeType3Header(Pm4Opcode::kCondWrite, 6U),
+        (1U << 8U) | static_cast<std::uint32_t>(Pm4WaitCompareFunc::kEqual),
+        RegIndex(Register::kScratchReg3), 0xC0FFEE01U, 0xFFFFFFFFU,
+        (scratch_mem_phys + 4U) | static_cast<std::uint32_t>(Endian::k8in32), 0xFACEB00CU});
+
+  // 10. PM4_REG_TO_MEM
+  push({Pm4MakeType3Header(Pm4Opcode::kRegToMem, 2U), RegIndex(Register::kScratchReg3),
+        (scratch_mem_phys + 8U) | static_cast<std::uint32_t>(Endian::k8in32)});
+
+  WriteBufferWords(mem, ib_addr, cmds);
+  REQUIRE(cp.ExecuteIndirectBuffer(ib_addr, static_cast<std::uint32_t>(cmds.size())));
+
+  CHECK(cp.register_file().GetVsFloat4Constant(2U) == Float4{1.0F, 2.0F, 3.0F, 4.0F});
+  CHECK(cp.register_file().GetPsFloat4Constant(1U) == Float4{10.0F, 20.0F, 30.0F, 40.0F});
+  CHECK(cp.register_file().GetVertexFetchConstant(3U).address() == 0x00200000U);
+  CHECK(cp.register_file().GetVertexFetchConstant(3U).size_dwords() == 128U);
+  CHECK(cp.register_file().GetBoolWord(1U) == 0x80000001U);
+  CHECK(cp.register_file().GetLoopConstant(5U).count() == 8U);
+  CHECK(cp.register_file().GetLoopConstant(5U).start() == 1U);
+  CHECK(cp.register_file().GetLoopConstant(5U).step() == 2);
+  CHECK(cp.register_file().rb_surface_info().surface_pitch() == 1280U);
+  CHECK(cp.register_file().rb_surface_info().msaa_samples() == MsaaSamples::k2X);
+  CHECK(cp.register_file().vgt_indx_offset() == -12);
+  CHECK(cp.register_file().Read(Register::kScratchReg0) == 0x0000010FU);
+  CHECK(cp.register_file().Read(Register::kScratchReg3) == 0xC0FFEE01U);
+  CHECK(cp.register_file().Read(Register::kScratchReg4) == 0U);
+  CHECK(mem.Read<std::uint32_t>(scratch_mem + 4U) == 0xFACEB00CU);
+  CHECK(mem.Read<std::uint32_t>(scratch_mem + 8U) == 0xC0FFEE01U);
+  CHECK(backend.MemWrites().size() == 2U);
+}
+
+TEST_CASE("CommandProcessor executes shader loads, draws, resolves, fences, predication, and swaps",
+          "[gpu][pm4]") {
+  xmetal::memory::Memory mem;
+  REQUIRE(mem.Initialize());
+  RecordingCommandBackend backend;
+  CommandProcessor cp(&mem, &backend);
+
+  const std::uint32_t ib_addr =
+      mem.AllocatePhysical(0x4000U, 0x1000U, xmetal::memory::PageAccess::kReadWrite);
+  const std::uint32_t vs_ucode_addr =
+      mem.AllocatePhysical(0x1000U, 0x1000U, xmetal::memory::PageAccess::kReadWrite);
+  const std::uint32_t fence_addr =
+      mem.AllocatePhysical(0x1000U, 0x1000U, xmetal::memory::PageAccess::kReadWrite);
+  const std::uint32_t fence_phys = xmetal::memory::Memory::PhysicalMirrorToPhysical(fence_addr);
+
+  const std::array<std::uint32_t, 6> vs_ucode{0x01020304U, 0x05060708U, 0x090A0B0CU,
+                                              0x0D0E0F10U, 0x11121314U, 0x15161718U};
+  WriteBufferWords(mem, vs_ucode_addr, vs_ucode);
+
+  std::vector<std::uint32_t> cmds;
+  auto push = [&](std::initializer_list<std::uint32_t> words) {
+    cmds.insert(cmds.end(), words.begin(), words.end());
+  };
+
+  // Misc lifecycle & control packets.
+  push({Pm4MakeType3Header(Pm4Opcode::kMeInit, 2U), 0x1U, 0x2U});
+  push({Pm4MakeType3Header(Pm4Opcode::kNop, 1U), 0xDEADBEEFU});
+  push({Pm4MakeType3Header(Pm4Opcode::kWaitForIdle, 1U), 0U});
+  push({Pm4MakeType3Header(Pm4Opcode::kInterrupt, 1U), 0x00000001U});
+  push({Pm4MakeType3Header(Pm4Opcode::kInvalidateState, 1U), 0x000000FFU});
+  push({Pm4MakeType3Header(Pm4Opcode::kVizQuery, 1U), 0x1U});
+
+  // 1. PM4_IM_LOAD (vertex shader from guest RAM)
+  push({Pm4MakeType3Header(Pm4Opcode::kImLoad, 2U),
+        xmetal::memory::Memory::PhysicalMirrorToPhysical(vs_ucode_addr) |
+            static_cast<std::uint32_t>(ShaderType::kVertex),
+        static_cast<std::uint32_t>(vs_ucode.size())});
+
+  // 2. PM4_IM_LOAD_IMMEDIATE (inline pixel shader)
+  push({Pm4MakeType3Header(Pm4Opcode::kImLoadImmediate, 5U),
+        static_cast<std::uint32_t>(ShaderType::kPixel), 3U, 0xAABBCCDDU, 0x11223344U, 0x55667788U});
+
+  // 3. Configure draw bounds & EDRAM_MODE = kColorDepth, then PM4_DRAW_INDX (DMA 16-bit indexed)
+  RbModeControl draw_mode{};
+  draw_mode.set_edram_mode(EdramMode::kColorDepth);
+  push({Pm4MakeType0Header(RegIndex(Register::kRbModeControl), 1U), draw_mode.raw});
+  push({Pm4MakeType0Header(RegIndex(Register::kVgtMaxVtxIndx), 3U), 1000U, 10U, 5U});
+
+  VgtDrawInitiator dma_init{};
+  dma_init.set_prim_type(PrimitiveType::kTriangleList);
+  dma_init.set_source_select(IndexSource::kDma);
+  dma_init.set_index_size(IndexFormat::kInt16);
+  push({Pm4MakeType3Header(Pm4Opcode::kDrawIndx, 5U), 0x00000007U, dma_init.raw, 36U, 0xA0300000U,
+        (static_cast<std::uint32_t>(Endian::k8in16) << 30U) | 18U});
+
+  // 4. PM4_DRAW_INDX_2 with inline indices (kImmediate)
+  VgtDrawInitiator imm_init{};
+  imm_init.set_prim_type(PrimitiveType::kRectangleList);
+  imm_init.set_source_select(IndexSource::kImmediate);
+  imm_init.set_index_size(IndexFormat::kInt32);
+  push({Pm4MakeType3Header(Pm4Opcode::kDrawIndx2, 5U), imm_init.raw, 3U, 0U, 1U, 2U});
+
+  // 5. Predicated binning: mask out draw -> skipped, then re-enable -> dispatched!
+  push({Pm4MakeType3Header(Pm4Opcode::kSetBinMaskLo, 1U), 0x00000001U});
+  push({Pm4MakeType3Header(Pm4Opcode::kSetBinMaskHi, 1U), 0x00000000U});
+  push({Pm4MakeType3Header(Pm4Opcode::kSetBinSelectLo, 1U), 0x00000002U});
+  push({Pm4MakeType3Header(Pm4Opcode::kSetBinSelectHi, 1U), 0x00000000U});
+  VgtDrawInitiator auto_init{};
+  auto_init.set_prim_type(PrimitiveType::kQuadList);
+  auto_init.set_source_select(IndexSource::kAutoIndex);
+  push({Pm4MakeType3Header(Pm4Opcode::kDrawIndx2, 2U, /*predicate=*/true), auto_init.raw, 4U});
+  push({Pm4MakeType3Header(Pm4Opcode::kSetBinSelectLo, 1U), 0x00000001U});
+  push({Pm4MakeType3Header(Pm4Opcode::kDrawIndx2, 2U, /*predicate=*/true), auto_init.raw, 4U});
+
+  // 6. eDRAM Resolve (RB_MODECONTROL = kCopy + RB_COPY_CONTROL + PM4_DRAW_INDX_2)
+  RbModeControl copy_mode{};
+  copy_mode.set_edram_mode(EdramMode::kCopy);
+  RbCopyControl copy_ctrl{};
+  copy_ctrl.set_copy_src_select(0U);
+  copy_ctrl.set_copy_sample_select(CopySampleSelect::kAverage4Samples);
+  copy_ctrl.set_color_clear_enable(true);
+  copy_ctrl.set_depth_clear_enable(true);
+  copy_ctrl.set_clear_mask(0xFU);
+  copy_ctrl.set_copy_command(CopyCommand::kConvert);
+  RbCopyDestPitch copy_pitch{};
+  copy_pitch.set_copy_dest_pitch(1280U);
+  copy_pitch.set_copy_dest_height(720U);
+  RbCopyDestInfo copy_info{};
+  copy_info.set_copy_dest_endian(Endian::k8in32);
+  copy_info.set_copy_dest_format(ColorFormat::k_8_8_8_8);
+  copy_info.set_copy_dest_swap(true);
+  RbDepthClearValue dclear{};
+  dclear.set_stencil_clear(0x11U);
+  dclear.set_depth_clear(0xFFFFFFU);
+
+  push({Pm4MakeType0Header(RegIndex(Register::kRbModeControl), 1U), copy_mode.raw});
+  push({Pm4MakeType0Header(RegIndex(Register::kRbCopyControl), 7U), copy_ctrl.raw, 0xA0400000U,
+        copy_pitch.raw, copy_info.raw, 0U, dclear.raw, 0xFF00AA55U});
+  push({Pm4MakeType3Header(Pm4Opcode::kDrawIndx2, 2U), auto_init.raw, 3U});
+
+  // Depth resolve variant (copy_src_select == 4)
+  copy_ctrl.set_copy_src_select(4U);
+  push({Pm4MakeType0Header(RegIndex(Register::kRbCopyControl), 1U), copy_ctrl.raw});
+  push({Pm4MakeType3Header(Pm4Opcode::kDrawIndx, 3U), 0U, auto_init.raw, 3U});
+
+  // 7. PM4_MEM_WRITE (32-bit BE & 64-bit BE), PM4_EVENT_WRITE, PM4_EVENT_WRITE_SHD,
+  //    PM4_EVENT_WRITE_EXT (64-bit fence)
+  push({Pm4MakeType3Header(Pm4Opcode::kMemWrite, 2U),
+        fence_phys | static_cast<std::uint32_t>(Endian::k8in32), 0x12345678U});
+  push({Pm4MakeType3Header(Pm4Opcode::kMemWrite, 3U),
+        (fence_phys + 8U) | static_cast<std::uint32_t>(Endian::k8in32), 0xAAAABBBBU, 0xCCCCDDDDU});
+  push({Pm4MakeType3Header(Pm4Opcode::kEventWrite, 1U), 0x14U});
+  push({Pm4MakeType3Header(Pm4Opcode::kEventWriteShd, 3U), 0x15U,
+        (fence_phys + 16U) | static_cast<std::uint32_t>(Endian::k8in32), 0x77778888U});
+  push({Pm4MakeType3Header(Pm4Opcode::kEventWriteExt, 4U), 0x16U,
+        (fence_phys + 24U) | static_cast<std::uint32_t>(Endian::k8in32), 0xCAFE0001U, 0xBABE0002U});
+
+  // 8. PM4_XE_SWAP (both 4-word magic form and 3-word direct form) + unknown opcode
+  push({Pm4MakeType3Header(Pm4Opcode::kXeSwap, 4U), pm4_xe_swap_magic, 0xA0400000U, 1280U, 720U});
+  push({Pm4MakeType3Header(Pm4Opcode::kXeSwap, 3U), 0xA0500000U, 1920U, 1080U});
+  push({Pm4MakeType3Header(static_cast<Pm4Opcode>(0x77U), 1U), 0U});
+
+  WriteBufferWords(mem, ib_addr, cmds);
+  REQUIRE(cp.ExecuteIndirectBuffer(ib_addr, static_cast<std::uint32_t>(cmds.size())));
+
+  // Verify shaders.
+  const auto shaders = backend.Shaders();
+  REQUIRE(shaders.size() == 2U);
+  CHECK(shaders[0].type == ShaderType::kVertex);
+  CHECK(shaders[0].words == std::vector<std::uint32_t>(vs_ucode.begin(), vs_ucode.end()));
+  CHECK(shaders[1].type == ShaderType::kPixel);
+  CHECK(shaders[1].guest_addr == 0U);
+  CHECK(shaders[1].words == std::vector<std::uint32_t>{0xAABBCCDDU, 0x11223344U, 0x55667788U});
+
+  // Verify draws (3 executed, 1 predicated out).
+  const auto draws = backend.Draws();
+  REQUIRE(draws.size() == 3U);
+  CHECK(draws[0].primitive_type == PrimitiveType::kTriangleList);
+  CHECK(draws[0].is_indexed);
+  CHECK(draws[0].index_format == IndexFormat::kInt16);
+  CHECK(draws[0].index_endian == Endian::k8in16);
+  CHECK(draws[0].index_count == 36U);
+  CHECK(draws[0].index_buffer_phys_addr == 0x00300000U);
+  CHECK(draws[0].index_buffer_size_words == 18U);
+  CHECK(draws[0].base_vertex == 5);
+  CHECK(draws[0].min_vertex_index == 10U);
+  CHECK(draws[0].max_vertex_index == 1000U);
+  CHECK(draws[0].viz_query_info == 7U);
+
+  CHECK(draws[1].primitive_type == PrimitiveType::kRectangleList);
+  CHECK(draws[1].index_source == IndexSource::kImmediate);
+  CHECK(draws[1].inline_indices == std::vector<std::uint32_t>{0U, 1U, 2U});
+
+  CHECK(draws[2].primitive_type == PrimitiveType::kQuadList);
+  CHECK_FALSE(draws[2].is_indexed);
+
+  // Verify resolves (color + depth).
+  const auto resolves = backend.Resolves();
+  REQUIRE(resolves.size() == 2U);
+  CHECK_FALSE(resolves[0].is_depth_source());
+  CHECK(resolves[0].copy_dest_base_phys == 0x00400000U);
+  CHECK(resolves[0].copy_dest_pitch.copy_dest_pitch() == 1280U);
+  CHECK(resolves[0].copy_dest_pitch.copy_dest_height() == 720U);
+  CHECK(resolves[0].copy_dest_info.copy_dest_format() == ColorFormat::k_8_8_8_8);
+  CHECK(resolves[0].copy_dest_info.copy_dest_swap());
+  CHECK(resolves[0].copy_control.copy_command() == CopyCommand::kConvert);
+  CHECK(resolves[0].copy_control.color_clear_enable());
+  CHECK(resolves[0].copy_control.depth_clear_enable());
+  CHECK(resolves[0].clear_color == 0xFF00AA55U);
+  CHECK(resolves[0].depth_clear_value.stencil_clear() == 0x11U);
+  CHECK(resolves[0].depth_clear_value.depth_clear() == 0xFFFFFFU);
+  CHECK(resolves[1].is_depth_source());
+
+  // Verify GPU->CPU memory writes & events.
+  CHECK(mem.Read<std::uint32_t>(fence_addr) == 0x12345678U);
+  CHECK(mem.Read<std::uint32_t>(fence_addr + 8U) == 0xAAAABBBBU);
+  CHECK(mem.Read<std::uint32_t>(fence_addr + 12U) == 0xCCCCDDDDU);
+  CHECK(mem.Read<std::uint32_t>(fence_addr + 16U) == 0x77778888U);
+  CHECK(mem.Read<std::uint32_t>(fence_addr + 24U) == 0xCAFE0001U);
+  CHECK(mem.Read<std::uint32_t>(fence_addr + 28U) == 0xBABE0002U);
+
+  const auto mem_writes = backend.MemWrites();
+  REQUIRE(mem_writes.size() == 4U);
+  CHECK_FALSE(mem_writes[0].is_64bit);
+  CHECK(mem_writes[1].is_64bit);
+  CHECK(mem_writes[1].value == ((0xCCCCDDDDULL << 32U) | 0xAAAABBBBULL));
+  CHECK(mem_writes[3].is_64bit);
+  CHECK(mem_writes[3].value == ((0xBABE0002ULL << 32U) | 0xCAFE0001ULL));
+
+  CHECK(backend.Events() == std::vector<std::uint32_t>{0x14U, 0x15U, 0x16U});
+  CHECK(backend.Interrupts() == std::vector<std::uint32_t>{1U});
+  CHECK(backend.Invalidates() == std::vector<std::uint32_t>{0xFFU});
+  CHECK(backend.FlushCount() == 1U);
+
+  const auto swaps = backend.Swaps();
+  REQUIRE(swaps.size() == 2U);
+  CHECK(swaps[0].frontbuffer_ptr == 0xA0400000U);
+  CHECK(swaps[0].width == 1280U);
+  CHECK(swaps[0].height == 720U);
+  CHECK(swaps[1].frontbuffer_ptr == 0xA0500000U);
+  CHECK(swaps[1].width == 1920U);
+  CHECK(swaps[1].height == 1080U);
+
+  const CommandProcessorStats stats = cp.Stats();
+  CHECK(stats.draws_dispatched == 3U);
+  CHECK(stats.resolves_dispatched == 2U);
+  CHECK(stats.shaders_loaded == 2U);
+  CHECK(stats.swaps_executed == 2U);
+  CHECK(stats.predicated_packets_skipped == 1U);
+  CHECK(stats.unknown_packets == 1U);
+}
+
+TEST_CASE(
+    "CommandProcessor async worker, WAIT_REG_MEM unblock, shutdown cancellation, and writeback",
+    "[gpu][pm4]") {
+  xmetal::memory::Memory mem;
+  REQUIRE(mem.Initialize());
+  RecordingCommandBackend backend;
+  CommandProcessor cp(&mem, &backend);
+
+  const std::uint32_t rb_base =
+      mem.AllocatePhysical(0x1000U, 0x1000U, xmetal::memory::PageAccess::kReadWrite);
+  const std::uint32_t wb_addr =
+      mem.AllocatePhysical(0x1000U, 0x1000U, xmetal::memory::PageAccess::kReadWrite);
+  const std::uint32_t gate_addr =
+      mem.AllocatePhysical(0x1000U, 0x1000U, xmetal::memory::PageAccess::kReadWrite);
+  const std::uint32_t gate_phys = xmetal::memory::Memory::PhysicalMirrorToPhysical(gate_addr);
+  const std::uint32_t done_phys = gate_phys + 4U;
+
+  // 32-dword ring buffer (log2 = 4 -> 128 bytes = 32 dwords) to exercise wrap-around on worker.
+  REQUIRE(cp.InitializeRingBuffer(rb_base, 4U));
+  cp.EnableReadPointerWriteBack(wb_addr, 0U);
+  mem.Write<std::uint32_t>(gate_addr, 0U);
+  mem.Write<std::uint32_t>(gate_addr + 4U, 0U);
+
+  cp.StartWorkerThread();
+  CHECK(cp.IsWorkerRunning());
+  cp.StartWorkerThread();  // Idempotent
+
+  // Batch 1: WAIT_REG_MEM on memory (waiting until *gate_addr == 0xCAFEBABE), followed by
+  // PM4_MEM_WRITE signaling *done_addr = 0x55AA1234 and PM4_XE_SWAP.
+  std::vector<std::uint32_t> batch1{
+      Pm4MakeType3Header(Pm4Opcode::kWaitRegMem, 5U),
+      (1U << 4U) | static_cast<std::uint32_t>(Pm4WaitCompareFunc::kEqual),
+      gate_phys | static_cast<std::uint32_t>(Endian::k8in32),
+      0xCAFEBABEU,
+      0xFFFFFFFFU,
+      0x10U,
+      Pm4MakeType3Header(Pm4Opcode::kMemWrite, 2U),
+      done_phys | static_cast<std::uint32_t>(Endian::k8in32),
+      0x55AA1234U,
+      Pm4MakeType3Header(Pm4Opcode::kXeSwap, 4U),
+      pm4_xe_swap_magic,
+      0xA0400000U,
+      1280U,
+      720U,
+  };
+  std::uint32_t wptr = WriteRingWords(mem, rb_base, 32U, 0U, batch1);
+  cp.UpdateWritePointer(wptr);
+
+  // Confirm worker is still blocked on PM4_WAIT_REG_MEM before gate is signaled.
+  std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  CHECK(mem.Read<std::uint32_t>(gate_addr + 4U) == 0U);
+  CHECK(backend.Swaps().empty());
+
+  // Unblock PM4_WAIT_REG_MEM from another thread!
+  mem.Write<std::uint32_t>(gate_addr, 0xCAFEBABEU);
+  REQUIRE(cp.WaitUntilIdle(2000U));
+  CHECK(mem.Read<std::uint32_t>(gate_addr + 4U) == 0x55AA1234U);
+  CHECK(backend.Swaps().size() == 1U);
+  CHECK(cp.read_pointer() == wptr);
+  CHECK(mem.Read<std::uint32_t>(wb_addr) == wptr);
+
+  // Batch 2: Wrap around end of 32-dword ring buffer + register-mode WAIT_REG_MEM (already
+  // satisfied)
+  // + unsatisfiable WAIT_REG_MEM canceled cleanly by StopWorkerThread().
+  std::vector<std::uint32_t> batch2(16U, Pm4MakeType2Nop());
+  // Set SCRATCH_REG7 = 0x42, immediately pass reg-mode WAIT_REG_MEM on SCRATCH_REG7 == 0x42.
+  batch2.push_back(Pm4MakeType0Header(RegIndex(Register::kScratchReg7), 1U));
+  batch2.push_back(0x42U);
+  batch2.push_back(Pm4MakeType3Header(Pm4Opcode::kWaitRegMem, 5U));
+  batch2.push_back(static_cast<std::uint32_t>(Pm4WaitCompareFunc::kEqual));
+  batch2.push_back(RegIndex(Register::kScratchReg7));
+  batch2.push_back(0x42U);
+  batch2.push_back(0xFFU);
+  batch2.push_back(0x10U);
+  wptr = WriteRingWords(mem, rb_base, 32U, wptr, batch2);
+  cp.UpdateWritePointer(wptr);
+  REQUIRE(cp.WaitUntilIdle(2000U));
+  CHECK(cp.register_file().Read(Register::kScratchReg7) == 0x42U);
+  CHECK(mem.Read<std::uint32_t>(wb_addr) == wptr);
+
+  // Now submit an unsatisfiable WAIT_REG_MEM and verify StopWorkerThread() aborts it promptly.
+  const std::array<std::uint32_t, 6> hanging_wait{
+      Pm4MakeType3Header(Pm4Opcode::kWaitRegMem, 5U),
+      (1U << 4U) | static_cast<std::uint32_t>(Pm4WaitCompareFunc::kEqual),
+      gate_phys | static_cast<std::uint32_t>(Endian::k8in32),
+      0xDEADC0DEU,
+      0xFFFFFFFFU,
+      0x10U,
+  };
+  wptr = WriteRingWords(mem, rb_base, 32U, wptr, hanging_wait);
+  cp.UpdateWritePointer(wptr);
+  std::this_thread::sleep_for(std::chrono::milliseconds(10));
+
+  const auto stop_start = std::chrono::steady_clock::now();
+  cp.StopWorkerThread();
+  const auto stop_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - stop_start)
+                           .count();
+  CHECK_FALSE(cp.IsWorkerRunning());
+  CHECK(stop_ms < 500);
+
+  // Verify ClearStopRequest & SetBackend(nullptr) work cleanly.
+  cp.ClearStopRequest();
+  cp.SetBackend(nullptr);
+  CHECK(cp.ExecuteIndirectBuffer(0U, 0U));
+}
+
+TEST_CASE("RegisterName exhaustive coverage and CommandProcessor defensive error paths",
+          "[gpu][pm4]") {
+  // Exercise every named Xenos register in RegisterName() and ClassifyRegisterDirtyFlag().
+  constexpr std::array<Register, 80> all_named_registers{
+      Register::kCpRbBase,
+      Register::kCpRbCntl,
+      Register::kCpRbRptrAddr,
+      Register::kCpRbRptr,
+      Register::kCpRbWptr,
+      Register::kCpRbWptrDelay,
+      Register::kCpRbRptrWr,
+      Register::kScratchUmsk,
+      Register::kScratchAddr,
+      Register::kScratchReg0,
+      Register::kScratchReg1,
+      Register::kScratchReg2,
+      Register::kScratchReg3,
+      Register::kScratchReg4,
+      Register::kScratchReg5,
+      Register::kScratchReg6,
+      Register::kScratchReg7,
+      Register::kRbSurfaceInfo,
+      Register::kRbColorInfo,
+      Register::kRbDepthInfo,
+      Register::kRbColor1Info,
+      Register::kRbColor2Info,
+      Register::kRbColor3Info,
+      Register::kPaScScreenScissorTl,
+      Register::kPaScScreenScissorBr,
+      Register::kPaScWindowOffset,
+      Register::kPaScWindowScissorTl,
+      Register::kPaScWindowScissorBr,
+      Register::kVgtMaxVtxIndx,
+      Register::kVgtMinVtxIndx,
+      Register::kVgtIndxOffset,
+      Register::kVgtMultiPrimIbResetIndx,
+      Register::kRbColorMask,
+      Register::kRbBlendRed,
+      Register::kRbBlendGreen,
+      Register::kRbBlendBlue,
+      Register::kRbBlendAlpha,
+      Register::kRbFogColor,
+      Register::kRbStencilRefMaskBf,
+      Register::kRbStencilRefMask,
+      Register::kRbAlphaRef,
+      Register::kPaClVportXScale,
+      Register::kPaClVportXOffset,
+      Register::kPaClVportYScale,
+      Register::kPaClVportYOffset,
+      Register::kPaClVportZScale,
+      Register::kPaClVportZOffset,
+      Register::kSqProgramCntl,
+      Register::kSqContextMisc,
+      Register::kSqInterpolatorCntl,
+      Register::kSqWrapping0,
+      Register::kSqWrapping1,
+      Register::kSqPsProgram,
+      Register::kSqVsProgram,
+      Register::kVgtHosCntl,
+      Register::kVgtHosMaxTessLevel,
+      Register::kVgtHosMinTessLevel,
+      Register::kVgtHosReuseDepth,
+      Register::kVgtDrawInitiator,
+      Register::kRbDepthControl,
+      Register::kRbBlendControl0,
+      Register::kRbColorControl,
+      Register::kPaClClipCntl,
+      Register::kPaSuScModeCntl,
+      Register::kPaClVteCntl,
+      Register::kRbModeControl,
+      Register::kRbSampleCountCtl,
+      Register::kRbColorDestMask,
+      Register::kRbBlendControl1,
+      Register::kRbBlendControl2,
+      Register::kRbBlendControl3,
+      Register::kPaSuPointSize,
+      Register::kPaSuPointMinMax,
+      Register::kPaSuLineCntl,
+      Register::kPaSuVtxCntl,
+      Register::kRbCopyControl,
+      Register::kRbCopyDestBase,
+      Register::kRbCopyDestPitch,
+      Register::kRbCopyDestInfo,
+      Register::kRbCopyDestPixelOffset,
+  };
+  for (Register reg : all_named_registers) {
+    CHECK(RegisterName(RegIndex(reg)) != "UNKNOWN");
+    CHECK(ClassifyRegisterDirtyFlag(RegIndex(reg)) != RegisterDirtyFlag::kNone);
+  }
+  CHECK(RegisterName(RegIndex(Register::kRbDepthClearValue)) == "RB_DEPTHCLEARVALUE");
+  CHECK(RegisterName(RegIndex(Register::kRbClearColor)) == "RB_CLEAR_COLOR");
+  CHECK(RegisterName(RegIndex(Register::kRbColorClearHi)) == "RB_COLORCLEARHI");
+
+  // WriteRange OOB break guard.
+  RegisterFile regs;
+  const std::array<std::uint32_t, 3> oob_vals{1U, 2U, 3U};
+  regs.WriteRange(register_file_size - 1U, oob_vals, false);
+  CHECK(regs.Read(register_file_size - 1U) == 1U);
+
+  // Uninitialized / null memory CommandProcessor safety.
+  CommandProcessor null_cp(nullptr, nullptr);
+  CHECK(null_cp.ProcessRingBufferOnce() == 0U);
+  CHECK_FALSE(null_cp.ExecuteIndirectBuffer(0xA0001000U, 4U));
+  null_cp.EnableReadPointerWriteBack(0xA0001000U, 0U);
+
+  xmetal::memory::Memory mem;
+  REQUIRE(mem.Initialize());
+  RecordingCommandBackend backend;
+  CommandProcessor cp(&mem, &backend);
+
+  // Invalid writeback targets (0x50000000 unallocated, 0xFFFFFFFE misaligned/OOB).
+  cp.EnableReadPointerWriteBack(0x50000000U, 0U);
+  cp.EnableReadPointerWriteBack(0xFFFFFFFEU, 0U);
+
+  const std::uint32_t ib_addr =
+      mem.AllocatePhysical(0x4000U, 0x1000U, xmetal::memory::PageAccess::kReadWrite);
+  const std::uint32_t rb_base =
+      mem.AllocatePhysical(0x1000U, 0x1000U, xmetal::memory::PageAccess::kReadWrite);
+  REQUIRE(cp.InitializeRingBuffer(rb_base, 4U));  // 32 dwords
+
+  // Malformed / short payload guards + unknown target types + OOB guards in one IB.
+  std::vector<std::uint32_t> edge_cmds;
+  auto push = [&](std::initializer_list<std::uint32_t> words) {
+    edge_cmds.insert(edge_cmds.end(), words.begin(), words.end());
+  };
+
+  push({0x40000000U});  // Type-1 word inside IB -> unknown_packets++
+  push({Pm4MakeType3Header(Pm4Opcode::kSetConstant, 1U), 0U});
+  push({Pm4MakeType3Header(Pm4Opcode::kSetConstant, 2U), (99U << 16U), 0x1U});
+  push({Pm4MakeType3Header(Pm4Opcode::kSetConstant2, 1U), 0x2000U});
+  push({Pm4MakeType3Header(Pm4Opcode::kLoadAluConstant, 2U), 0U, 0U});
+  push({Pm4MakeType3Header(Pm4Opcode::kLoadAluConstant, 3U), 0x50000000U, 0U, 4U});
+  // LOAD_ALU_CONSTANT hitting end of ALU bank (offset 2046, count 8 -> stops cleanly at 2048).
+  push({Pm4MakeType3Header(Pm4Opcode::kLoadAluConstant, 3U), 0x00000000U, 2046U, 8U});
+  // LOAD_ALU_CONSTANT hitting end of 512 MiB physical RAM.
+  push({Pm4MakeType3Header(Pm4Opcode::kLoadAluConstant, 3U), 0x1FFFFFFCU, 0U, 4U});
+  push({Pm4MakeType3Header(Pm4Opcode::kRegRmw, 2U), 0U, 0U});
+  push({Pm4MakeType3Header(Pm4Opcode::kCondWrite, 2U), 0U, 0U});
+  push({Pm4MakeType3Header(Pm4Opcode::kCondWrite, 6U), (1U << 4U) | 3U, 0x50000000U, 0U, 0U, 0U,
+        0U});
+  push({Pm4MakeType3Header(Pm4Opcode::kWaitRegMem, 2U), 0U, 0U});
+  push({Pm4MakeType3Header(Pm4Opcode::kWaitRegMem, 5U), (1U << 4U) | 3U, 0x50000000U, 0U, 0U, 0U});
+  push({Pm4MakeType3Header(Pm4Opcode::kMemWrite, 1U), 0U});
+  push({Pm4MakeType3Header(Pm4Opcode::kMemWrite, 2U), 0x50000000U, 0U});
+  push({Pm4MakeType3Header(Pm4Opcode::kMemWrite, 3U), 0x1FFFFFFCU, 1U, 2U});
+  push({Pm4MakeType3Header(Pm4Opcode::kEventWriteShd, 1U), 0U});
+  push({Pm4MakeType3Header(Pm4Opcode::kEventWriteExt, 1U), 0U});
+  push({Pm4MakeType3Header(Pm4Opcode::kImLoad, 1U), 0U});
+  push({Pm4MakeType3Header(Pm4Opcode::kImLoad, 2U), 0x50000000U, 4U});
+  push({Pm4MakeType3Header(Pm4Opcode::kImLoad, 2U), 0x1FFFFFFCU, 16U});
+  push({Pm4MakeType3Header(Pm4Opcode::kImLoadImmediate, 1U), 0U});
+  push({Pm4MakeType3Header(Pm4Opcode::kDrawIndx, 2U), 0U, 0U});
+  push({Pm4MakeType3Header(Pm4Opcode::kDrawIndx2, 1U), 0U});
+  push({Pm4MakeType3Header(Pm4Opcode::kXeSwap, 1U), 0xA0600000U});
+  // Resolve with non-physical copy_dest_base fallback.
+  RbModeControl copy_mode{};
+  copy_mode.set_edram_mode(EdramMode::kCopy);
+  push({Pm4MakeType0Header(RegIndex(Register::kRbModeControl), 1U), copy_mode.raw});
+  push({Pm4MakeType0Header(RegIndex(Register::kRbCopyDestBase), 1U), 0x50001234U});
+  push({Pm4MakeType3Header(Pm4Opcode::kDrawIndx2, 2U), 0U, 3U});
+
+  WriteBufferWords(mem, ib_addr, edge_cmds);
+  REQUIRE(cp.ExecuteIndirectBuffer(ib_addr, static_cast<std::uint32_t>(edge_cmds.size())));
+  CHECK(cp.Stats().unknown_packets == 1U);
+  REQUIRE(backend.Swaps().size() == 1U);
+  CHECK(backend.Swaps()[0].frontbuffer_ptr == 0xA0600000U);
+  CHECK(backend.Swaps()[0].width == 0U);
+  REQUIRE(backend.Resolves().size() == 1U);
+  CHECK(backend.Resolves()[0].copy_dest_base_phys == 0x50001234U);
+
+  // Exercise synchronous RequestStop() aborting a WAIT_REG_MEM from a helper thread.
+  const std::array<std::uint32_t, 6> sync_wait{
+      Pm4MakeType3Header(Pm4Opcode::kWaitRegMem, 5U),
+      static_cast<std::uint32_t>(Pm4WaitCompareFunc::kAlwaysFail),
+      RegIndex(Register::kScratchReg0),
+      0U,
+      0xFFFFFFFFU,
+      0x10U,
+  };
+  WriteBufferWords(mem, ib_addr, sync_wait);
+  std::thread canceller([&]() {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    cp.RequestStop();
+  });
+  CHECK(cp.ExecuteIndirectBuffer(ib_addr, static_cast<std::uint32_t>(sync_wait.size())));
+  canceller.join();
+  cp.ClearStopRequest();
+
+  // Exercise worker thread partial-packet wait-and-resume path.
+  cp.StartWorkerThread();
+  const std::array<std::uint32_t, 2> split_pkt{
+      Pm4MakeType0Header(RegIndex(Register::kScratchReg6), 1U),
+      0x99887766U,
+  };
+  (void)WriteRingWords(mem, rb_base, 32U, 0U, split_pkt);
+  cp.UpdateWritePointer(1U);  // Only header visible -> worker sleeps on partial packet
+  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  cp.UpdateWritePointer(2U);  // Complete packet -> worker finishes immediately
+  REQUIRE(cp.WaitUntilIdle(2000U));
+  CHECK(cp.register_file().Read(Register::kScratchReg6) == 0x99887766U);
+  cp.StopWorkerThread();
+}
+
+}  // namespace xmetal::gpu
