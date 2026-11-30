@@ -17,3 +17,7 @@ xmetal_add_library(xmetal-gpu-metal4
     QuartzCore
     Foundation
 )
+
+target_compile_options(xmetal-gpu-metal4 PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC,OBJCXX>:-fobjc-arc>
+)

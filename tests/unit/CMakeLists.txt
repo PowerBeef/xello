@@ -10,6 +10,10 @@ xmetal_add_executable(xmetal-tests
     Catch2::Catch2WithMain
 )
 
+target_compile_options(xmetal-tests PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC,OBJCXX>:-fobjc-arc>
+)
+
 # Per-module unit test registration (disjoint ownership for parallel Phase 1+ workers).
 add_subdirectory(base)
 add_subdirectory(memory)
@@ -19,5 +23,8 @@ add_subdirectory(cpu/hir)
 add_subdirectory(cpu/ppc)
 add_subdirectory(cpu/a64)
 add_subdirectory(runtime)
+add_subdirectory(gpu/common)
+add_subdirectory(gpu/ucode)
+add_subdirectory(gpu/metal4)
 
 catch_discover_tests(xmetal-tests)
