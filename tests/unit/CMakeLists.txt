@@ -15,5 +15,8 @@ add_subdirectory(base)
 add_subdirectory(memory)
 add_subdirectory(vfs)
 add_subdirectory(kernel)
+add_subdirectory(cpu/hir)
+add_subdirectory(cpu/ppc)
+add_subdirectory(cpu/a64)
 
 catch_discover_tests(xmetal-tests)
