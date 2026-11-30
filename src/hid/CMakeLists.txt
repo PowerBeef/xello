@@ -4,8 +4,10 @@
 xmetal_add_library(xmetal-hid
   SOURCES
     input_system.mm
+    null_input_system.cc
   HEADERS
     ${PROJECT_SOURCE_DIR}/include/xmetal/hid/input_system.h
+    ${PROJECT_SOURCE_DIR}/include/xmetal/hid/xinput_state.h
   PUBLIC_DEPS
     xmetal::base
   FRAMEWORKS

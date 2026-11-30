@@ -7,10 +7,6 @@
 
 namespace xmetal::gpu {
 
-std::string_view NullGraphicsSystem::BackendName() const noexcept {
-  return "null";
-}
-
 std::string_view ModuleName() noexcept {
   (void)xmetal::memory::ModuleName();
   return "xmetal-gpu-common";

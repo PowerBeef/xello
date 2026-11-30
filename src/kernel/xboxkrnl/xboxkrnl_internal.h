@@ -1,0 +1,188 @@
+// Copyright (c) 2026 X-Metal Contributors
+// SPDX-License-Identifier: BSD-3-Clause
+
+#pragma once
+
+#include "xmetal/kernel/xboxkrnl.h"
+#include "xmetal/kernel/xobject.h"
+
+#include <array>
+#include <atomic>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <shared_mutex>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+namespace xmetal::kernel::xboxkrnl {
+
+inline constexpr std::size_t xma_context_count = 320U;
+inline constexpr std::size_t xaudio_voice_category_count = 8U;
+
+// Synthetic module handles returned by XexGetModuleHandle for built-in HLE OS modules.
+inline constexpr std::uint32_t hle_module_handle_xboxkrnl = 0x80000100U;
+inline constexpr std::uint32_t hle_module_handle_xam = 0x80000200U;
+inline constexpr std::uint32_t hle_module_handle_xbdm = 0x80000300U;
+
+struct PoolAllocationRecord {
+  std::uint32_t size = 0U;
+  std::uint32_t tag = 0U;
+  bool from_virtual_heap = false;
+};
+
+struct CriticalSectionHostState {
+  std::mutex mutex;
+  std::condition_variable cv;
+  std::uint32_t owner_thread_id = 0U;
+  std::int32_t recursion_count = 0;
+  std::int32_t waiter_count = 0;
+};
+
+struct XmaContextRecord {
+  bool allocated = false;
+  bool enabled = false;
+  std::uint32_t guest_context_ptr = 0U;
+  std::uint32_t input_buf0_ptr = 0U;
+  std::uint32_t input_buf0_size = 0U;
+  std::uint32_t input_buf1_ptr = 0U;
+  std::uint32_t input_buf1_size = 0U;
+  std::uint32_t input_read_offset = 0U;
+  std::uint32_t output_read_offset = 0U;
+  std::uint32_t output_write_offset = 0U;
+  bool input_buf0_valid = false;
+  bool input_buf1_valid = false;
+  bool output_buf_valid = false;
+  std::uint32_t loop_start = 0U;
+  std::uint32_t loop_end = 0U;
+  std::uint8_t loop_count = 0U;
+  std::uint8_t loop_subframe_end = 0U;
+  std::uint8_t loop_subframe_skip = 0U;
+};
+
+// Exported kernel variable guest addresses allocated inside KernelState's TLSF heap.
+struct ExportedKernelVariables {
+  std::uint32_t xbox_krnl_version = 0U;
+  std::uint32_t xbox_krnl_base_version = 0U;
+  std::uint32_t xbox_hardware_info = 0U;
+  std::uint32_t ex_console_game_region = 0U;
+  std::uint32_t ex_loaded_command_line = 0U;
+  std::uint32_t ex_loaded_image_name = 0U;
+  std::uint32_t ke_timestamp_bundle = 0U;
+  std::uint32_t ke_cert_monitor_data = 0U;
+  std::uint32_t ke_debug_monitor_data = 0U;
+  std::uint32_t xex_executable_module_handle = 0U;
+  std::uint32_t ex_thread_object_type = 0U;
+  std::uint32_t ex_event_object_type = 0U;
+  std::uint32_t ex_mutant_object_type = 0U;
+  std::uint32_t ex_semaphore_object_type = 0U;
+  std::uint32_t ex_timer_object_type = 0U;
+  std::uint32_t io_file_object_type = 0U;
+  std::uint32_t ob_directory_object_type = 0U;
+  std::uint32_t ob_symbolic_link_object_type = 0U;
+  std::uint32_t vd_global_device = 0U;
+  std::uint32_t vd_global_xam_device = 0U;
+  std::uint32_t vd_gpu_clock_in_mhz = 0U;
+  std::uint32_t vd_hsio_calibration_lock = 0U;
+};
+
+// Per-KernelState xboxkrnl HLE runtime state. Holds strictly lightweight plain-data records
+// (never retains ObjectRef<XObject> or owns threads) so repeated Initialize/Shutdown cycles leak
+// zero objects and zero handles.
+struct XboxkrnlState {
+  XboxkrnlState();
+
+  ExportedKernelVariables vars{};
+
+  // Memory pool & encrypted memory bookkeeping.
+  std::mutex memory_mutex;
+  std::unordered_map<std::uint32_t, PoolAllocationRecord> pool_allocs;
+  std::unordered_map<std::uint32_t, std::uint32_t> encrypted_allocs;  // guest_addr -> size
+
+  // Threading, critical sections, RW locks, host-thread TLS/IRQL fallback.
+  std::mutex sync_mutex;
+  std::unordered_map<std::uint32_t, std::shared_ptr<CriticalSectionHostState>> critical_sections;
+  std::unordered_map<std::uint32_t, std::shared_ptr<std::shared_mutex>> rw_locks;
+  std::unordered_map<std::uint32_t, std::int32_t> thread_priority_class;
+  std::unordered_map<std::uint32_t, bool> thread_disable_boost;
+  std::unordered_map<std::uint32_t, std::uint32_t> thread_critical_region_depth;
+  std::unordered_map<std::uint32_t, std::uint32_t> host_thread_irql;
+  std::unordered_map<std::uint64_t, std::uint32_t> host_fallback_tls;  // (tid<<32)|slot -> value
+  std::atomic<std::uint32_t> last_bugcheck_code{0U};
+
+  // Video state.
+  std::mutex video_mutex;
+  std::uint32_t ring_buffer_base = 0U;
+  std::uint32_t ring_buffer_log2_size = 0U;
+  std::uint32_t system_cmd_buffer_ptr = 0U;
+  std::uint32_t system_cmd_buffer_gpu_id_addr = 0U;
+  std::uint32_t vblank_callback_routine = 0U;
+  std::uint32_t vblank_callback_user_data = 0U;
+  std::vector<std::uint32_t> graphics_notifications;
+
+  // Audio & XMA state.
+  std::mutex audio_mutex;
+  std::array<float, xaudio_voice_category_count> voice_category_volumes{};
+  bool audio_ducker_enabled = false;
+  float audio_ducker_level = 0.0F;
+  float audio_ducker_threshold = 0.0F;
+  std::uint16_t audio_ducker_attack_time_ms = 50U;
+  std::uint16_t audio_ducker_release_time_ms = 200U;
+  std::uint16_t audio_ducker_hold_time_ms = 100U;
+  std::array<XmaContextRecord, xma_context_count> xma_contexts{};
+  std::unordered_map<std::uint32_t, std::uint32_t> xma_ptr_to_index;
+
+  // IO completion packet queues keyed by event handle (pure POD, no ObjectRef retained).
+  struct IoCompletionPacket {
+    std::uint32_t key_context = 0U;
+    std::uint32_t apc_context = 0U;
+    std::uint32_t io_status = 0U;
+    std::uint32_t io_information = 0U;
+  };
+  std::mutex io_completion_mutex;
+  std::unordered_map<std::uint32_t, std::deque<IoCompletionPacket>> io_completions;
+  std::uint32_t fsc_cache_element_count = 16U;
+
+  // XConfig, module handles, notifications, cached XEX header fields.
+  std::mutex misc_mutex;
+  std::unordered_map<std::uint32_t, std::vector<std::uint8_t>> xconfig_settings;
+  std::vector<std::uint32_t> title_terminate_notifs;
+  std::vector<std::uint32_t> thread_notifs;
+  std::unordered_map<std::uint32_t, std::string> module_handle_to_name;
+  std::unordered_map<std::string, std::uint32_t> module_name_to_handle;
+  std::uint32_t next_module_handle = 0x80000400U;
+  std::uint32_t cached_xex_exec_info_guest_ptr = 0U;
+  std::uint32_t cached_xex_tls_info_guest_ptr = 0U;
+};
+
+// Returns (or creates) the XboxkrnlState associated with `ks`.
+[[nodiscard]] std::shared_ptr<XboxkrnlState> GetXboxkrnlState(KernelState& ks);
+
+// Resets and replaces the XboxkrnlState for `ks` (called by RegisterXboxkrnlExports).
+[[nodiscard]] std::shared_ptr<XboxkrnlState> ResetXboxkrnlState(KernelState& ks);
+
+// Shared helpers used across translation units.
+[[nodiscard]] std::optional<std::uint64_t> ReadNtTimeoutNs(const memory::Memory& mem,
+                                                           std::uint32_t timeout_ptr) noexcept;
+[[nodiscard]] ObjectRef<XObject> ResolveKernelDispatcherObject(KernelState& ks,
+                                                               std::uint32_t guest_ptr);
+[[nodiscard]] std::string ResolveObjectAttributesName(const memory::Memory& mem,
+                                                      std::uint32_t obj_attr_ptr);
+[[nodiscard]] std::uint32_t ObjectTypeToGuestTypePtr(const XboxkrnlState& state,
+                                                     ObjectType type) noexcept;
+[[nodiscard]] std::optional<ObjectType> GuestTypePtrToObjectType(const XboxkrnlState& state,
+                                                                 std::uint32_t type_ptr) noexcept;
+[[nodiscard]] std::string FormatGuestPrintf(const memory::Memory& mem,
+                                            const cpu::ppc::PPCContext& ctx,
+                                            std::uint32_t fmt_guest_ptr,
+                                            std::uint32_t first_vararg_index);
+void WriteGuestIoStatus(memory::Memory& mem, std::uint32_t io_status_ptr, std::uint32_t status,
+                        std::uint32_t information);
+
+}  // namespace xmetal::kernel::xboxkrnl

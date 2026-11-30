@@ -1,6 +1,7 @@
 // Copyright (c) 2026 X-Metal Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
+#include "xmetal/base/clock.h"
 #include "xmetal/cpu/a64/a64_backend.h"
 #include "xmetal/cpu/a64/a64_code_cache.h"
 #include "xmetal/cpu/a64/a64_cpu_features.h"
@@ -530,6 +531,11 @@ TEST_CASE("A64 memory big-endian fusion, 0xE0000000 +0x1000, store-before-dirty,
                  b.ZeroExtend(mmio_old, TypeName::kInt64));
   b.Return();
 
+  // Prime GuestClock::Global() past tick 0 so fast -O3 Release runs never read CNTVCT_EL0 within
+  // the first 41.67 ns tick after lazy initialization.
+  while (xmetal::base::QueryGuestTickCount() == 0ULL) {
+  }
+
   fx.RunBuilder(b, ctx, 0x82005000U);
 
   CHECK(ctx.r[10] == 0xDEADBEEFULL);
@@ -695,4 +701,113 @@ TEST_CASE("A64 control flow loops, direct/indirect calls, kCallExtern FPCR re-en
     // Sum_{i=1..36} (1 + i) = 36 + 666 = 702
     CHECK(sctx.v[9].f32[0] == Catch::Approx(702.0F));
   }
+}
+
+TEST_CASE("A64 tail/noreturn kCall, kCallIndirect, and kCallExtern exit via epilogue",
+          "[a64][ctrl][tailcall]") {
+  A64TestFixture fx;
+
+  std::uint64_t extern_hits = 0U;
+  fx.backend.SetExternCallHandler([&](PPCContext* ctx, std::uint64_t sym_id) {
+    ++extern_hits;
+    ctx->r[3] = sym_id;
+  });
+
+  // Helper callee at 0x82008000: sets r3 = r3 + 0x1000 and returns.
+  {
+    HIRBuilder helper;
+    auto* cur = helper.LoadContext(static_cast<std::uint32_t>(OffsetOfGpr(3U)), TypeName::kInt64);
+    helper.StoreContext(static_cast<std::uint32_t>(OffsetOfGpr(3U)),
+                        helper.Add(cur, helper.LoadConstantUint64(0x1000ULL)));
+    helper.Return();
+    helper.Finalize();
+    REQUIRE(fx.backend.CompileHIR(helper.Module(), 0x82008000U, "tail_helper.xex").ok);
+  }
+
+  // 1. Direct kCall with kTail | kNoReturn in a non-final basic block (must NOT fall into poison).
+  {
+    HIRBuilder b;
+    auto* poison_lbl = b.NewLabel("poison_after_tail_call");
+    auto* take_poison =
+        b.CompareNe(b.LoadContext(static_cast<std::uint32_t>(OffsetOfGpr(4U)), TypeName::kInt64),
+                    b.LoadConstantUint64(0ULL));
+    b.BranchTrue(take_poison, poison_lbl);
+    b.Call(0x82008000U, CallFlags::kTail | CallFlags::kNoReturn);
+
+    b.MarkLabel(poison_lbl);
+    b.StoreContext(static_cast<std::uint32_t>(OffsetOfGpr(10U)),
+                   b.LoadConstantUint64(0xDEAD1111ULL));
+    b.Return();
+    b.Finalize();
+    REQUIRE(fx.backend.CompileHIR(b.Module(), 0x82008100U, "tail_direct.xex").ok);
+
+    PPCContext ctx{};
+    ctx.r[3] = 0x111ULL;
+    ctx.r[4] = 0ULL;
+    ctx.r[10] = 0ULL;
+    REQUIRE(fx.backend.Execute(&ctx, 0x82008100U));
+    CHECK(ctx.r[3] == 0x1111ULL);
+    CHECK(ctx.r[10] == 0ULL);
+
+    // Sanity: alternate path still reaches the second block when branch is taken.
+    ctx.r[4] = 1ULL;
+    REQUIRE(fx.backend.Execute(&ctx, 0x82008100U));
+    CHECK(ctx.r[10] == 0xDEAD1111ULL);
+  }
+
+  // 2. Indirect kCallIndirect with kTail | kNoReturn in a non-final basic block (tail bctr).
+  {
+    HIRBuilder b;
+    auto* poison_lbl = b.NewLabel("poison_after_tail_indirect");
+    auto* take_poison =
+        b.CompareNe(b.LoadContext(static_cast<std::uint32_t>(OffsetOfGpr(4U)), TypeName::kInt64),
+                    b.LoadConstantUint64(0ULL));
+    b.BranchTrue(take_poison, poison_lbl);
+    auto* target = b.LoadContext(static_cast<std::uint32_t>(OffsetOfGpr(6U)), TypeName::kInt32);
+    b.CallIndirect(target, CallFlags::kTail | CallFlags::kNoReturn);
+
+    b.MarkLabel(poison_lbl);
+    b.StoreContext(static_cast<std::uint32_t>(OffsetOfGpr(10U)),
+                   b.LoadConstantUint64(0xDEAD2222ULL));
+    b.Return();
+    b.Finalize();
+    REQUIRE(fx.backend.CompileHIR(b.Module(), 0x82008200U, "tail_indirect.xex").ok);
+
+    PPCContext ctx{};
+    ctx.r[3] = 0x222ULL;
+    ctx.r[4] = 0ULL;
+    ctx.r[6] = 0x82008000U;
+    ctx.r[10] = 0ULL;
+    REQUIRE(fx.backend.Execute(&ctx, 0x82008200U));
+    CHECK(ctx.r[3] == 0x1222ULL);
+    CHECK(ctx.r[10] == 0ULL);
+  }
+
+  // 3. External kCallExtern with kTail | kNoReturn in a non-final basic block.
+  {
+    HIRBuilder b;
+    auto* poison_lbl = b.NewLabel("poison_after_tail_extern");
+    auto* take_poison =
+        b.CompareNe(b.LoadContext(static_cast<std::uint32_t>(OffsetOfGpr(4U)), TypeName::kInt64),
+                    b.LoadConstantUint64(0ULL));
+    b.BranchTrue(take_poison, poison_lbl);
+    b.CallExtern(0x53433333ULL, CallFlags::kTail | CallFlags::kNoReturn);
+
+    b.MarkLabel(poison_lbl);
+    b.StoreContext(static_cast<std::uint32_t>(OffsetOfGpr(10U)),
+                   b.LoadConstantUint64(0xDEAD3333ULL));
+    b.Return();
+    b.Finalize();
+    REQUIRE(fx.backend.CompileHIR(b.Module(), 0x82008300U, "tail_extern.xex").ok);
+
+    PPCContext ctx{};
+    ctx.r[4] = 0ULL;
+    ctx.r[10] = 0ULL;
+    REQUIRE(fx.backend.Execute(&ctx, 0x82008300U));
+    CHECK(extern_hits == 1U);
+    CHECK(ctx.r[3] == 0x53433333ULL);
+    CHECK(ctx.r[10] == 0ULL);
+  }
+
+  CHECK(fx.backend.code_cache().AuditAllCommittedCode().IsClean());
 }

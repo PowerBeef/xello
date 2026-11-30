@@ -237,12 +237,16 @@ void PrintUsage() {
       << "Usage:\n"
       << "  xmetal-cli --version | --host-info | --help\n"
       << "  xmetal-cli vfs-dump <path>\n"
+      << "  xmetal-cli run [--gpu=null] [--audio=null] [--timeout-ms N]\n"
+      << "             [--dlc-dir <dir>] [--system-update-dir <dir>] [--report-json <path>]\n"
+      << "             <path>\n"
       << "  xmetal-cli run-ppc [--bench matrix|sha256|lockfree|all] [--threads 6]\n"
       << "             [--duration-ms 1500]\n"
-      << "  xmetal-cli --games-dir <dir> --stage=<vfs-xex|ppc-scan> [--smoke|--full]\n"
+      << "  xmetal-cli --games-dir <dir> --stage=<vfs-xex|ppc-scan|kernel-boot> [--smoke|--full]\n"
+      << "             [--gpu=null] [--audio=null] [--timeout-ms 1500]\n"
       << "             [--report-json <path>] [--baseline-dir <dir>]\n"
-      << "  xmetal-cli --system-update-dir <dir> --stage=<vfs-xex|ppc-scan> [--smoke|--full]\n"
-      << "             [--report-json <path>] [--baseline-dir <dir>]\n"
+      << "  xmetal-cli --system-update-dir <dir> --stage=<vfs-xex|ppc-scan|kernel-boot>\n"
+      << "             [--smoke|--full] [--report-json <path>] [--baseline-dir <dir>]\n"
       << "\nCVar overrides (CLI > Env XMETAL_* > TOML > Default):\n"
       << "  --general.log_level=<trace|debug|info|warn|error|off>\n"
       << "  --memory.protect_zero=<true|false>\n"
@@ -1902,12 +1906,16 @@ void AccumulateAudit(xmetal::cpu::a64::CodeAuditReport* dst,
     }
   };
 
-  const std::size_t limit =
-      (max_functions == 0U) ? funcs.size() : std::min(funcs.size(), max_functions);
+  // Only downsample when the title has at least 2x `max_functions` entries; for small modules
+  // (< 2 * max_functions), scanning every entry avoids <2x stride aliasing that overweights
+  // individual large functions while keeping --full strictly linear.
+  const bool downsample = (max_functions != 0U) && (funcs.size() >= (max_functions * 2U));
+  const std::size_t limit = downsample ? max_functions : funcs.size();
   const auto t0 = std::chrono::steady_clock::now();
 
   for (std::size_t i = 0U; i < limit; ++i) {
-    const auto& fn = funcs[i];
+    const std::size_t idx = downsample ? ((i * funcs.size()) / limit) : i;
+    const auto& fn = funcs[idx];
     if (fn.begin_address == 0U || fn.end_address <= fn.begin_address ||
         (fn.begin_address & 3U) != 0U) {
       ++stats.functions_skipped_invalid;
@@ -2403,6 +2411,386 @@ int RunSystemUpdatePpcScan(const fs::path& update_dir, bool full_mode,
   return any_failure ? 1 : 0;
 }
 
+[[nodiscard]] std::string SerializeBootReportJson(const xmetal::runtime::BootReport& report,
+                                                  int indent_spaces) {
+  const std::string pad(static_cast<std::size_t>(indent_spaces), ' ');
+  const std::string pad2(static_cast<std::size_t>(indent_spaces + 2), ' ');
+  const std::string pad4(static_cast<std::size_t>(indent_spaces + 4), ' ');
+
+  std::uint64_t total_unimpl_hits = 0ULL;
+  for (const auto& stat : report.unimplemented_ordinals) {
+    total_unimpl_hits += stat.hit_count;
+  }
+
+  std::ostringstream os;
+  os << std::fixed << std::setprecision(2);
+  os << "{\n"
+     << pad2 << R"("ok": )" << (report.ok ? "true" : "false") << ",\n"
+     << pad2 << R"("crashed": )" << (report.crashed ? "true" : "false") << ",\n"
+     << pad2 << R"("title_path": ")" << JsonEscape(report.title_path) << "\",\n"
+     << pad2 << R"("format": ")" << JsonEscape(report.package_format) << "\",\n"
+     << pad2 << R"("title_id": ")" << Hex32Plain(report.title_id) << "\",\n"
+     << pad2 << R"("media_id": ")" << Hex32Plain(report.media_id) << "\",\n"
+     << pad2 << R"("entry_point": ")" << Hex32(report.entry_point) << "\",\n"
+     << pad2 << R"("threads_created": )" << report.threads_created << ",\n"
+     << pad2 << R"("max_concurrent_threads": )" << report.max_concurrent_threads << ",\n"
+     << pad2 << R"("compiled_functions": )" << report.compiled_functions << ",\n"
+     << pad2 << R"("hle_calls_total": )" << report.hle_calls_total << ",\n"
+     << pad2 << R"("swaps": )" << report.swaps << ",\n"
+     << pad2 << R"("vblanks": )" << report.vblanks << ",\n"
+     << pad2 << R"("audio_frames": )" << report.audio_frames << ",\n"
+     << pad2 << R"("applied_patches": )" << report.applied_patches << ",\n"
+     << pad2 << R"("dlc_packages_found": )" << report.dlc_packages_found << ",\n"
+     << pad2 << R"("resolved_hle_imports": )" << report.resolved_hle_imports << ",\n"
+     << pad2 << R"("unresolved_imports": )" << report.unresolved_imports << ",\n"
+     << pad2 << R"("exit_code": )" << report.exit_code << ",\n"
+     << pad2 << R"("elapsed_ms": )" << report.elapsed_ms << ",\n"
+     << pad2 << R"("stop_reason": ")" << JsonEscape(report.stop_reason) << "\",\n"
+     << pad2 << R"("unimplemented_unique_count": )" << report.unimplemented_ordinals.size() << ",\n"
+     << pad2 << R"("unimplemented_hits_total": )" << total_unimpl_hits << ",\n"
+     << pad2 << R"("unimplemented_ordinals": [)";
+
+  if (!report.unimplemented_ordinals.empty()) {
+    os << "\n";
+    for (std::size_t i = 0U; i < report.unimplemented_ordinals.size(); ++i) {
+      const auto& stat = report.unimplemented_ordinals[i];
+      os << pad4 << R"({"library": ")" << JsonEscape(stat.library) << R"(", "ordinal": )"
+         << stat.ordinal << R"(, "name": ")" << JsonEscape(stat.name) << R"(", "hit_count": )"
+         << stat.hit_count << "}";
+      if (i + 1U < report.unimplemented_ordinals.size()) {
+        os << ",";
+      }
+      os << "\n";
+    }
+    os << pad2;
+  }
+  os << "]\n" << pad << "}";
+  return os.str();
+}
+
+void PrintBootReportSummary(std::string_view label, const xmetal::runtime::BootReport& report) {
+  std::uint64_t total_unimpl_hits = 0ULL;
+  for (const auto& stat : report.unimplemented_ordinals) {
+    total_unimpl_hits += stat.hit_count;
+  }
+
+  std::cout << "  [" << (report.ok ? "PASS" : "FAIL") << "] " << label << " ("
+            << Hex32Plain(report.title_id) << " / " << Hex32Plain(report.media_id) << ")\n"
+            << "      Format:  " << report.package_format
+            << " | Entry: " << Hex32(report.entry_point) << " | Elapsed: " << std::fixed
+            << std::setprecision(1) << report.elapsed_ms << " ms | Stop: " << report.stop_reason
+            << (report.crashed ? " [guarded-guest-fault]" : "") << "\n"
+            << "      Runtime: JIT=" << report.compiled_functions
+            << " funcs | Threads=" << report.threads_created
+            << " (peak=" << report.max_concurrent_threads << ") | HLE=" << report.hle_calls_total
+            << " calls | Swaps=" << report.swaps << " | VBlanks=" << report.vblanks
+            << " | Audio=" << report.audio_frames << " | Patches=" << report.applied_patches
+            << " | DLC=" << report.dlc_packages_found << "\n"
+            << "      Imports: " << report.resolved_hle_imports << " HLE, "
+            << report.unresolved_imports
+            << " unimpl | Unimpl hit: " << report.unimplemented_ordinals.size() << " unique ("
+            << total_unimpl_hits << " hits)";
+
+  if (!report.unimplemented_ordinals.empty()) {
+    std::cout << " [top:";
+    const std::size_t show = std::min<std::size_t>(report.unimplemented_ordinals.size(), 5U);
+    for (std::size_t i = 0U; i < show; ++i) {
+      const auto& stat = report.unimplemented_ordinals[i];
+      std::cout << (i == 0U ? " " : ", ") << stat.library << "!@" << stat.ordinal << "("
+                << stat.name << ")x" << stat.hit_count;
+    }
+    std::cout << "]";
+  }
+  std::cout << "\n";
+}
+
+[[nodiscard]] xmetal::runtime::GpuBackendKind ParseGpuBackend(std::string_view value) noexcept {
+  if (EqualsIgnoreCaseAscii(value, "metal4") || EqualsIgnoreCaseAscii(value, "metal")) {
+    return xmetal::runtime::GpuBackendKind::kMetal4;
+  }
+  return xmetal::runtime::GpuBackendKind::kNull;
+}
+
+[[nodiscard]] xmetal::runtime::AudioBackendKind ParseAudioBackend(std::string_view value) noexcept {
+  if (EqualsIgnoreCaseAscii(value, "auhal") || EqualsIgnoreCaseAscii(value, "coreaudio")) {
+    return xmetal::runtime::AudioBackendKind::kAuhal;
+  }
+  return xmetal::runtime::AudioBackendKind::kNull;
+}
+
+[[nodiscard]] xmetal::runtime::InputBackendKind ParseInputBackend(std::string_view value) noexcept {
+  if (EqualsIgnoreCaseAscii(value, "gamecontroller") || EqualsIgnoreCaseAscii(value, "hid")) {
+    return xmetal::runtime::InputBackendKind::kGameController;
+  }
+  return xmetal::runtime::InputBackendKind::kNull;
+}
+
+int RunSingleTitle(const fs::path& target_path, const xmetal::runtime::EmulatorConfig& emu_config,
+                   std::uint32_t timeout_ms, const std::optional<fs::path>& report_json) {
+  XMETAL_SIGNPOST_SCOPE(xmetal::base::LogCategory::kRuntime, "cli_run_title");
+
+  xmetal::runtime::Emulator emulator;
+  if (!emulator.Initialize(emu_config)) {
+    std::cerr << "run: failed to initialize X-Metal Emulator\n";
+    return 1;
+  }
+
+  const xmetal::runtime::BootReport report = emulator.LaunchTitle(target_path, timeout_ms);
+  emulator.Shutdown();
+
+  std::cout << "X-Metal Headless Title Run (timeout=" << timeout_ms << " ms)\n";
+  PrintBootReportSummary(target_path.filename().string(), report);
+
+  if (report_json.has_value()) {
+    if (!WriteTextFile(*report_json, SerializeBootReportJson(report, 0) + "\n")) {
+      std::cerr << "run: failed to write JSON report: " << report_json->string() << "\n";
+      return 1;
+    }
+  }
+
+  return report.ok ? 0 : 1;
+}
+
+int RunGamesDirKernelBoot(const fs::path& games_dir, bool full_mode,
+                          const xmetal::runtime::EmulatorConfig& base_config,
+                          std::uint32_t timeout_ms, const std::optional<fs::path>& report_json,
+                          const std::optional<fs::path>& baseline_dir) {
+  XMETAL_SIGNPOST_SCOPE(xmetal::base::LogCategory::kRuntime, "cli_games_kernel_boot");
+
+  std::error_code ec;
+  if (!fs::is_directory(games_dir, ec)) {
+    std::cerr << "games-dir: directory not found: " << games_dir.string() << "\n";
+    return 1;
+  }
+
+  std::vector<fs::path> candidates;
+  std::optional<fs::path> discovered_dlc_dir;
+  for (const auto& entry : fs::directory_iterator(games_dir, ec)) {
+    if (ec) {
+      break;
+    }
+    const fs::path& p = entry.path();
+    const std::string fname = p.filename().string();
+    if (!fname.empty() && fname[0] == '.') {
+      continue;
+    }
+    if (entry.is_regular_file(ec)) {
+      if (xmetal::vfs::DetectPackageFormat(p) != xmetal::vfs::PackageFormat::kUnknown) {
+        candidates.push_back(p);
+      }
+    } else if (entry.is_directory(ec)) {
+      if (EqualsIgnoreCaseAscii(fname, "dlc")) {
+        discovered_dlc_dir = p;
+      } else if (IsSupportedGameDirectory(p)) {
+        candidates.push_back(p);
+      }
+    }
+  }
+  std::ranges::sort(candidates, [](const fs::path& a, const fs::path& b) {
+    return a.filename().string() < b.filename().string();
+  });
+
+  if (candidates.empty()) {
+    std::cout << "[kernel-boot] No supported titles discovered in '" << games_dir.string()
+              << "'.\n";
+    return 0;
+  }
+
+  // On --smoke, select the primary anchor title (Halo 4 Disc 1 if present, else first title) for
+  // fast per-task regression; on --full, boot EVERY discovered title in games/.
+  std::vector<fs::path> selected;
+  if (full_mode) {
+    selected = candidates;
+  } else {
+    for (const fs::path& p : candidates) {
+      const std::string lower = ToLowerAscii(p.filename().string());
+      if (lower.find("halo 4") != std::string::npos && lower.find("disc 1") != std::string::npos) {
+        selected.push_back(p);
+        break;
+      }
+    }
+    if (selected.empty()) {
+      selected.push_back(candidates.front());
+    }
+  }
+
+  xmetal::runtime::EmulatorConfig effective_cfg = base_config;
+  if (effective_cfg.dlc_dir.empty() && discovered_dlc_dir.has_value()) {
+    effective_cfg.dlc_dir = *discovered_dlc_dir;
+  }
+
+  std::cout << "X-Metal Phase 3 Headless Bring-Up Harness (stage=kernel-boot, mode="
+            << (full_mode ? "full" : "smoke") << ", titles=" << selected.size() << "/"
+            << candidates.size() << ", timeout=" << timeout_ms << " ms)\n";
+
+  struct GameBootRecord {
+    std::string filename;
+    xmetal::runtime::BootReport report{};
+  };
+
+  std::vector<GameBootRecord> records;
+  records.reserve(selected.size());
+  bool any_failure = false;
+
+  std::uint64_t agg_compiled = 0ULL;
+  std::uint64_t agg_hle_calls = 0ULL;
+  std::uint64_t agg_threads = 0ULL;
+  std::uint64_t agg_swaps = 0ULL;
+  std::uint64_t agg_vblanks = 0ULL;
+  std::uint64_t agg_audio = 0ULL;
+  std::uint32_t agg_guest_faults = 0U;
+  double agg_elapsed_ms = 0.0;
+  std::map<std::pair<std::string, std::uint16_t>, xmetal::runtime::UnimplementedOrdinalStat>
+      agg_unimpl_map;
+
+  for (const fs::path& item : selected) {
+    GameBootRecord rec{};
+    rec.filename = item.filename().string();
+
+    xmetal::runtime::Emulator emulator;
+    if (!emulator.Initialize(effective_cfg)) {
+      rec.report.ok = false;
+      rec.report.title_path = item.string();
+      rec.report.stop_reason = "emulator_init_failed";
+      any_failure = true;
+      records.push_back(std::move(rec));
+      continue;
+    }
+
+    rec.report = emulator.LaunchTitle(item, timeout_ms);
+    emulator.Shutdown();
+
+    if (!rec.report.ok) {
+      any_failure = true;
+    }
+    if (rec.report.crashed) {
+      ++agg_guest_faults;
+    }
+
+    agg_compiled += rec.report.compiled_functions;
+    agg_hle_calls += rec.report.hle_calls_total;
+    agg_threads += rec.report.threads_created;
+    agg_swaps += rec.report.swaps;
+    agg_vblanks += rec.report.vblanks;
+    agg_audio += rec.report.audio_frames;
+    agg_elapsed_ms += rec.report.elapsed_ms;
+
+    for (const auto& stat : rec.report.unimplemented_ordinals) {
+      const auto key = std::make_pair(stat.library, stat.ordinal);
+      auto& acc = agg_unimpl_map[key];
+      if (acc.library.empty()) {
+        acc.library = stat.library;
+        acc.ordinal = stat.ordinal;
+        acc.name = stat.name;
+      }
+      acc.hit_count += stat.hit_count;
+    }
+
+    PrintBootReportSummary(rec.filename, rec.report);
+
+    XMETAL_LOG_INFO(xmetal::base::LogCategory::kRuntime,
+                    "kernel-boot title='{}' title_id={:08X} ok={} crashed={} jit={} threads={} "
+                    "hle={} unimpl={} stop='{}' elapsed_ms={:.1f}",
+                    rec.filename, rec.report.title_id, rec.report.ok, rec.report.crashed,
+                    rec.report.compiled_functions, rec.report.threads_created,
+                    rec.report.hle_calls_total, rec.report.unimplemented_ordinals.size(),
+                    rec.report.stop_reason, rec.report.elapsed_ms);
+
+    if (baseline_dir.has_value()) {
+      const std::string title_folder =
+          (rec.report.title_id != 0U) ? Hex32Plain(rec.report.title_id) : item.stem().string();
+      const std::string baseline_file =
+          (rec.report.media_id != 0U) ? (Hex32Plain(rec.report.media_id) + "_kernel_boot.json")
+                                      : "kernel_boot.json";
+      const fs::path baseline_path = *baseline_dir / title_folder / baseline_file;
+      if (!WriteTextFile(baseline_path, SerializeBootReportJson(rec.report, 0) + "\n")) {
+        std::cerr << "  [warn] failed to write baseline JSON: " << baseline_path.string() << "\n";
+      }
+    }
+
+    records.push_back(std::move(rec));
+  }
+
+  std::vector<xmetal::runtime::UnimplementedOrdinalStat> agg_unimpl;
+  agg_unimpl.reserve(agg_unimpl_map.size());
+  for (const auto& [key, stat] : agg_unimpl_map) {
+    (void)key;
+    agg_unimpl.push_back(stat);
+  }
+  std::ranges::sort(agg_unimpl, [](const xmetal::runtime::UnimplementedOrdinalStat& a,
+                                   const xmetal::runtime::UnimplementedOrdinalStat& b) {
+    if (a.hit_count != b.hit_count) {
+      return a.hit_count > b.hit_count;
+    }
+    if (a.library != b.library) {
+      return a.library < b.library;
+    }
+    return a.ordinal < b.ordinal;
+  });
+
+  std::cout << "  TOTAL: " << records.size() << " titles | JIT=" << agg_compiled
+            << " funcs | Threads=" << agg_threads << " | HLE=" << agg_hle_calls
+            << " calls | Swaps=" << agg_swaps << " | VBlanks=" << agg_vblanks
+            << " | Audio=" << agg_audio << " | GuardedFaults=" << agg_guest_faults
+            << " | UniqueUnimpl=" << agg_unimpl.size() << " | Elapsed=" << std::fixed
+            << std::setprecision(1) << agg_elapsed_ms << " ms\n";
+
+  if (report_json.has_value()) {
+    std::ostringstream os;
+    os << std::fixed << std::setprecision(2);
+    os << "{\n"
+       << "  \"stage\": \"kernel-boot\",\n"
+       << R"(  "mode": ")" << (full_mode ? "full" : "smoke") << "\",\n"
+       << R"(  "timeout_ms": )" << timeout_ms << ",\n"
+       << R"(  "title_count": )" << records.size() << ",\n"
+       << R"(  "passed": )" << (!any_failure ? "true" : "false") << ",\n"
+       << R"(  "host_crashes": 0,)" << "\n"
+       << R"(  "guarded_guest_faults": )" << agg_guest_faults << ",\n"
+       << R"(  "total_compiled_functions": )" << agg_compiled << ",\n"
+       << R"(  "total_threads_created": )" << agg_threads << ",\n"
+       << R"(  "total_hle_calls": )" << agg_hle_calls << ",\n"
+       << R"(  "total_swaps": )" << agg_swaps << ",\n"
+       << R"(  "total_vblanks": )" << agg_vblanks << ",\n"
+       << R"(  "total_audio_frames": )" << agg_audio << ",\n"
+       << R"(  "total_elapsed_ms": )" << agg_elapsed_ms << ",\n"
+       << "  \"top_unimplemented_ordinals\": [";
+    if (!agg_unimpl.empty()) {
+      os << "\n";
+      for (std::size_t i = 0U; i < agg_unimpl.size(); ++i) {
+        const auto& stat = agg_unimpl[i];
+        os << R"(    {"library": ")" << JsonEscape(stat.library) << R"(", "ordinal": )"
+           << stat.ordinal << R"(, "name": ")" << JsonEscape(stat.name) << R"(", "hit_count": )"
+           << stat.hit_count << "}";
+        if (i + 1U < agg_unimpl.size()) {
+          os << ",";
+        }
+        os << "\n";
+      }
+      os << "  ";
+    }
+    os << "],\n"
+       << "  \"titles\": [\n";
+    for (std::size_t i = 0U; i < records.size(); ++i) {
+      os << "    {\n"
+         << R"(      "filename": ")" << JsonEscape(records[i].filename) << "\",\n"
+         << R"(      "boot": )" << SerializeBootReportJson(records[i].report, 6) << "\n"
+         << "    }";
+      if (i + 1U < records.size()) {
+        os << ",";
+      }
+      os << "\n";
+    }
+    os << "  ]\n}\n";
+
+    if (!WriteTextFile(*report_json, os.str())) {
+      std::cerr << "games-dir: failed to write JSON report: " << report_json->string() << "\n";
+      return 1;
+    }
+  }
+
+  return any_failure ? 1 : 0;
+}
+
 int RunCli(int argc, char* argv[]) {
   if (argc <= 1) {
     PrintVersion();
@@ -2430,10 +2818,19 @@ int RunCli(int argc, char* argv[]) {
   bool show_host_info = false;
   bool show_help = false;
   bool full_mode = false;
+  bool run_cmd = false;
   bool run_ppc_cmd = false;
   std::string bench_name = "all";
   std::uint32_t bench_threads = 6U;
   std::uint32_t bench_duration_ms = 1500U;
+  std::string gpu_backend_arg = "null";
+  std::string audio_backend_arg = "null";
+  std::string input_backend_arg = "null";
+  std::optional<std::uint32_t> timeout_ms_opt;
+  std::optional<fs::path> run_target_path;
+  std::optional<fs::path> dlc_dir;
+  std::optional<fs::path> profiles_dir;
+  std::optional<fs::path> patches_dir;
   std::optional<fs::path> vfs_dump_path;
   std::optional<fs::path> games_dir;
   std::optional<fs::path> system_update_dir;
@@ -2476,6 +2873,8 @@ int RunCli(int argc, char* argv[]) {
       full_mode = false;
     } else if (arg == "--full") {
       full_mode = true;
+    } else if (arg == "run") {
+      run_cmd = true;
     } else if (arg == "run-ppc") {
       run_ppc_cmd = true;
     } else if (take_value(i, arg, "--bench", &val)) {
@@ -2494,6 +2893,25 @@ int RunCli(int argc, char* argv[]) {
         std::cerr << "Invalid --duration-ms value: " << val << "\n";
         return 1;
       }
+    } else if (take_value(i, arg, "--gpu", &val)) {
+      gpu_backend_arg = val;
+    } else if (take_value(i, arg, "--audio", &val)) {
+      audio_backend_arg = val;
+    } else if (take_value(i, arg, "--input", &val)) {
+      input_backend_arg = val;
+    } else if (take_value(i, arg, "--timeout-ms", &val)) {
+      try {
+        timeout_ms_opt = static_cast<std::uint32_t>(std::stoul(val));
+      } catch (...) {
+        std::cerr << "Invalid --timeout-ms value: " << val << "\n";
+        return 1;
+      }
+    } else if (take_value(i, arg, "--dlc-dir", &val)) {
+      dlc_dir = fs::path(val);
+    } else if (take_value(i, arg, "--profiles-dir", &val)) {
+      profiles_dir = fs::path(val);
+    } else if (take_value(i, arg, "--patches-dir", &val)) {
+      patches_dir = fs::path(val);
     } else if (arg == "vfs-dump") {
       if (i + 1 >= argc) {
         std::cerr << "vfs-dump requires a <path> argument\n";
@@ -2518,6 +2936,8 @@ int RunCli(int argc, char* argv[]) {
           !std::string_view(argv[i + 1]).starts_with("--")) {
         cvar_cli_args.emplace_back(argv[++i]);
       }
+    } else if (run_cmd && !arg.starts_with('-') && !run_target_path.has_value()) {
+      run_target_path = fs::path(arg);
     } else {
       std::cerr << "Unknown option: " << arg << "\n";
       PrintUsage();
@@ -2572,9 +2992,46 @@ int RunCli(int argc, char* argv[]) {
   xmetal::base::InitLogging(log_cfg);
   xmetal::base::SetSignpostsEnabled(cvar_enable_signposts.Get());
 
+  const auto build_emulator_config = [&]() -> xmetal::runtime::EmulatorConfig {
+    xmetal::runtime::EmulatorConfig cfg{};
+    cfg.gpu_backend = ParseGpuBackend(gpu_backend_arg);
+    cfg.audio_backend = ParseAudioBackend(audio_backend_arg);
+    cfg.input_backend = ParseInputBackend(input_backend_arg);
+    cfg.memory_config.protect_zero = cvar_protect_zero.Get();
+    cfg.memory_config.scribble_heap = cvar_scribble_heap.Get();
+    cfg.retail_key_hex = cvar_retail_key.Get();
+    if (dlc_dir.has_value()) {
+      cfg.dlc_dir = *dlc_dir;
+    }
+    if (system_update_dir.has_value()) {
+      cfg.system_update_dir = *system_update_dir;
+    }
+    if (profiles_dir.has_value()) {
+      cfg.profiles_dir = *profiles_dir;
+    } else if (fs::is_directory("profiles", ec)) {
+      cfg.profiles_dir = "profiles";
+    }
+    if (patches_dir.has_value()) {
+      cfg.patches_dir = *patches_dir;
+    } else if (fs::is_directory("patches", ec)) {
+      cfg.patches_dir = "patches";
+    }
+    return cfg;
+  };
+
   int exit_code = 0;
 
-  if (run_ppc_cmd) {
+  if (run_cmd) {
+    if (!run_target_path.has_value()) {
+      std::cerr << "run: requires a <path> argument\n";
+      PrintUsage();
+      exit_code = 1;
+    } else {
+      const xmetal::runtime::EmulatorConfig emu_cfg = build_emulator_config();
+      exit_code =
+          RunSingleTitle(*run_target_path, emu_cfg, timeout_ms_opt.value_or(0U), report_json);
+    }
+  } else if (run_ppc_cmd) {
     xmetal::memory::MemoryConfig mem_cfg{};
     mem_cfg.protect_zero = cvar_protect_zero.Get();
     mem_cfg.scribble_heap = cvar_scribble_heap.Get();
@@ -2587,9 +3044,27 @@ int RunCli(int argc, char* argv[]) {
     }
     const bool is_vfs_xex = EqualsIgnoreCaseAscii(stage, "vfs-xex");
     const bool is_ppc_scan = EqualsIgnoreCaseAscii(stage, "ppc-scan");
-    if (!is_vfs_xex && !is_ppc_scan) {
-      std::cerr << "Unsupported stage '" << stage << "' (supported: vfs-xex, ppc-scan)\n";
+    const bool is_kernel_boot = EqualsIgnoreCaseAscii(stage, "kernel-boot");
+    if (!is_vfs_xex && !is_ppc_scan && !is_kernel_boot) {
+      std::cerr << "Unsupported stage '" << stage
+                << "' (supported: vfs-xex, ppc-scan, kernel-boot)\n";
       exit_code = 1;
+    } else if (is_kernel_boot) {
+      const xmetal::runtime::EmulatorConfig emu_cfg = build_emulator_config();
+      const std::uint32_t effective_timeout = timeout_ms_opt.value_or(full_mode ? 1500U : 500U);
+      if (games_dir.has_value()) {
+        exit_code = RunGamesDirKernelBoot(*games_dir, full_mode, emu_cfg, effective_timeout,
+                                          report_json, baseline_dir);
+      } else if (system_update_dir.has_value()) {
+        const fs::path dash_xex = *system_update_dir / "dash.xex";
+        if (fs::is_regular_file(dash_xex, ec)) {
+          exit_code = RunSingleTitle(dash_xex, emu_cfg, effective_timeout, report_json);
+        } else {
+          std::cerr << "system-update-dir: dash.xex not found in " << system_update_dir->string()
+                    << "\n";
+          exit_code = 1;
+        }
+      }
     } else {
       xmetal::memory::MemoryConfig mem_cfg{};
       mem_cfg.protect_zero = cvar_protect_zero.Get();

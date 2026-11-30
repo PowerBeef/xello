@@ -77,7 +77,10 @@ bool A64Emitter::EmitCtrlInstr(const hir::HIRInstr* instr) {
 
     case hir::Opcode::kCall:
     case hir::Opcode::kCallIndirect: {
-      const LiveSaveState live = ComputeLiveAcross(instr);
+      const bool is_tail_or_noreturn =
+          hir::HasCallFlag(static_cast<hir::CallFlags>(instr->flags), hir::CallFlags::kTail) ||
+          hir::HasCallFlag(static_cast<hir::CallFlags>(instr->flags), hir::CallFlags::kNoReturn);
+      const LiveSaveState live = is_tail_or_noreturn ? LiveSaveState{} : ComputeLiveAcross(instr);
 
       // Load 32-bit guest target address into w16 (ResolveFunctionThunk input convention!).
       if (op == hir::Opcode::kCall) {
@@ -89,7 +92,9 @@ bool A64Emitter::EmitCtrlInstr(const hir::HIRInstr* instr) {
         }
       }
 
-      EmitSaveLiveRegs(live);
+      if (!is_tail_or_noreturn) {
+        EmitSaveLiveRegs(live);
+      }
 
       // Fast indirection-table dispatch via pinned x23:
       //   if (guest_addr in [base, base + size) && (guest_addr & 3) == 0):
@@ -112,7 +117,7 @@ bool A64Emitter::EmitCtrlInstr(const hir::HIRInstr* instr) {
         cg.sub(cg.w17, cg.w16, cg.w17);
 
         // Bounds check offset < code_size (unsigned compare)
-        EmitLoadImm32(cg.w0, code_size);  // x0 was saved in live regs above
+        EmitLoadImm32(cg.w0, code_size);  // x0 was saved in live regs above (or dead on tail)
         cg.cmp(cg.w17, cg.w0);
         cg.b(HS, slow_resolve);
 
@@ -128,17 +133,36 @@ bool A64Emitter::EmitCtrlInstr(const hir::HIRInstr* instr) {
       cg.L(call_target);
       cg.blr(cg.x17);
 
-      EmitRestoreLiveRegs(live);
+      if (is_tail_or_noreturn) {
+        if (CurrentBlock() == nullptr || CurrentBlock()->next != nullptr ||
+            instr->next != nullptr) {
+          cg.b(EpilogueLabel());
+        }
+      } else {
+        EmitRestoreLiveRegs(live);
+      }
       return true;
     }
 
     case hir::Opcode::kCallExtern: {
-      const LiveSaveState live = ComputeLiveAcross(instr);
-      EmitSaveLiveRegs(live);
+      const bool is_tail_or_noreturn =
+          hir::HasCallFlag(static_cast<hir::CallFlags>(instr->flags), hir::CallFlags::kTail) ||
+          hir::HasCallFlag(static_cast<hir::CallFlags>(instr->flags), hir::CallFlags::kNoReturn);
+      const LiveSaveState live = is_tail_or_noreturn ? LiveSaveState{} : ComputeLiveAcross(instr);
+      if (!is_tail_or_noreturn) {
+        EmitSaveLiveRegs(live);
+      }
       EmitLoadImm64(cg.x0, instr->src1.offset);
       EmitLoadImm64(cg.x16, reinterpret_cast<std::uintptr_t>(env_.guest_to_host_thunk));
       cg.blr(cg.x16);
-      EmitRestoreLiveRegs(live);
+      if (is_tail_or_noreturn) {
+        if (CurrentBlock() == nullptr || CurrentBlock()->next != nullptr ||
+            instr->next != nullptr) {
+          cg.b(EpilogueLabel());
+        }
+      } else {
+        EmitRestoreLiveRegs(live);
+      }
       return true;
     }
 

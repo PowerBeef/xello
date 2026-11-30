@@ -1,0 +1,619 @@
+// Copyright (c) 2026 X-Metal Contributors
+// SPDX-License-Identifier: BSD-3-Clause
+
+#include "xmetal/kernel/hle_abi.h"
+
+#include "xmetal/base/logging.h"
+#include "xmetal/cpu/a64/a64_backend.h"
+#include "xmetal/cpu/a64/a64_exception_handler.h"
+#include "xmetal/cpu/a64/a64_reservation.h"
+#include "xmetal/cpu/hir/hir_builder.h"
+#include "xmetal/kernel/kernel_state.h"
+#include "xmetal/kernel/xthread.h"
+
+#include <algorithm>
+#include <csetjmp>
+#include <cstring>
+#include <utility>
+
+namespace xmetal::kernel {
+
+namespace {
+
+[[nodiscard]] std::string MakeOrdinalKey(std::string_view norm_lib, std::uint16_t ordinal) {
+  std::string key;
+  key.reserve(norm_lib.size() + 8U);
+  key.append(norm_lib);
+  key.push_back('#');
+  key.append(std::to_string(ordinal));
+  return key;
+}
+
+}  // namespace
+
+// ============================================================================
+// Guest String Helpers
+// ============================================================================
+
+std::string ReadGuestString(const memory::Memory& memory, std::uint32_t guest_addr,
+                            std::size_t max_len) {
+  if (guest_addr == 0U || !memory.IsInitialized() || max_len == 0U) {
+    return {};
+  }
+  std::string out;
+  for (std::size_t i = 0U; i < max_len; ++i) {
+    const auto ch =
+        static_cast<char>(memory.Read<std::uint8_t>(guest_addr + static_cast<std::uint32_t>(i)));
+    if (ch == '\0') {
+      break;
+    }
+    out.push_back(ch);
+  }
+  return out;
+}
+
+std::string ReadGuestAnsiString(const memory::Memory& memory, std::uint32_t ansi_string_guest_ptr) {
+  if (ansi_string_guest_ptr == 0U || !memory.IsInitialized()) {
+    return {};
+  }
+  // X_ANSI_STRING: be<uint16_t> length, be<uint16_t> maximum_length, be<uint32_t> buffer
+  const auto length = memory.Read<std::uint16_t>(ansi_string_guest_ptr + 0U);
+  const auto buffer_ptr = memory.Read<std::uint32_t>(ansi_string_guest_ptr + 4U);
+  if (length == 0U || buffer_ptr == 0U) {
+    return {};
+  }
+  std::string out(length, '\0');
+  memory.CopyFromGuest(out.data(), buffer_ptr, length);
+  return out;
+}
+
+std::string ReadGuestUnicodeString(const memory::Memory& memory,
+                                   std::uint32_t unicode_string_guest_ptr) {
+  if (unicode_string_guest_ptr == 0U || !memory.IsInitialized()) {
+    return {};
+  }
+  // X_UNICODE_STRING: be<uint16_t> length_bytes, be<uint16_t> max_bytes, be<uint32_t> buffer
+  const auto length_bytes = memory.Read<std::uint16_t>(unicode_string_guest_ptr + 0U);
+  const auto buffer_ptr = memory.Read<std::uint32_t>(unicode_string_guest_ptr + 4U);
+  if (length_bytes < 2U || buffer_ptr == 0U) {
+    return {};
+  }
+
+  const std::size_t code_units = length_bytes / 2U;
+  std::string out;
+  out.reserve(code_units);
+  for (std::size_t i = 0U; i < code_units; ++i) {
+    const auto cu = static_cast<std::uint32_t>(
+        memory.Read<std::uint16_t>(buffer_ptr + static_cast<std::uint32_t>(i * 2U)));
+    if (cu == 0U) {
+      break;
+    }
+    if (cu < 0x80U) {
+      out.push_back(static_cast<char>(cu));
+    } else if (cu < 0x800U) {
+      out.push_back(static_cast<char>(0xC0U | (cu >> 6U)));
+      out.push_back(static_cast<char>(0x80U | (cu & 0x3FU)));
+    } else {
+      out.push_back(static_cast<char>(0xE0U | (cu >> 12U)));
+      out.push_back(static_cast<char>(0x80U | ((cu >> 6U) & 0x3FU)));
+      out.push_back(static_cast<char>(0x80U | (cu & 0x3FU)));
+    }
+  }
+  return out;
+}
+
+std::size_t WriteGuestString(memory::Memory& memory, std::uint32_t guest_addr,
+                             std::string_view text, std::size_t max_bytes) {
+  if (guest_addr == 0U || !memory.IsInitialized() || max_bytes == 0U) {
+    return 0U;
+  }
+  const std::size_t copy_len = std::min(text.size(), max_bytes - 1U);
+  if (copy_len > 0U) {
+    memory.CopyToGuest(guest_addr, text.data(), copy_len);
+  }
+  memory.Write<std::uint8_t>(guest_addr + static_cast<std::uint32_t>(copy_len), 0U);
+  return copy_len;
+}
+
+// ============================================================================
+// HleThunkDispatcher
+// ============================================================================
+
+HleThunkDispatcher::~HleThunkDispatcher() {
+  Shutdown();
+}
+
+bool HleThunkDispatcher::Initialize(KernelState* kernel_state, memory::Memory* memory,
+                                    ExportResolver* resolver, cpu::a64::A64Backend* backend) {
+  if (initialized_) {
+    Shutdown();
+  }
+
+  kernel_state_ = kernel_state;
+  memory_ = memory;
+  resolver_ = resolver;
+  backend_ = nullptr;
+  next_thunk_slot_ = 0U;
+
+  {
+    std::unique_lock lock(dispatch_mutex_);
+    records_by_hle_id_.clear();
+    records_by_hle_id_.emplace_back();  // slot 0 sentinel
+    thunk_addr_to_hle_id_.clear();
+  }
+  {
+    std::scoped_lock lock(unimpl_mutex_);
+    unimplemented_hits_.clear();
+  }
+  total_unimplemented_hits_.store(0U, std::memory_order_release);
+  total_dispatched_calls_.store(0U, std::memory_order_release);
+
+  if (memory_ != nullptr && memory_->IsInitialized()) {
+    if (!memory_->AllocateAt(thunk_region_base, thunk_region_size,
+                             memory::PageAccess::kExecuteReadWrite)) {
+      XMETAL_LOG_ERROR(base::LogCategory::kKernel,
+                       "HleThunkDispatcher failed to allocate kernel thunk region 0x{:08X}",
+                       thunk_region_base);
+      return false;
+    }
+    thunk_region_allocated_ = true;
+  }
+
+  initialized_ = true;
+  SeedMetadataFromResolver();
+
+  if (backend != nullptr) {
+    AttachBackend(backend);
+  }
+  return true;
+}
+
+void HleThunkDispatcher::Shutdown() {
+  if (!initialized_ && !thunk_region_allocated_) {
+    return;
+  }
+
+  if (backend_ != nullptr && backend_->IsInitialized()) {
+    backend_->SetExternCallHandler({});
+    (void)backend_->InvalidateGuestRange(thunk_region_base, thunk_region_size);
+  }
+  backend_ = nullptr;
+
+  if (thunk_region_allocated_ && memory_ != nullptr && memory_->IsInitialized()) {
+    (void)memory_->Deallocate(thunk_region_base);
+  }
+  thunk_region_allocated_ = false;
+
+  {
+    std::unique_lock lock(dispatch_mutex_);
+    records_by_hle_id_.clear();
+    thunk_addr_to_hle_id_.clear();
+    next_thunk_slot_ = 0U;
+  }
+  {
+    std::scoped_lock lock(unimpl_mutex_);
+    unimplemented_hits_.clear();
+  }
+
+  kernel_state_ = nullptr;
+  memory_ = nullptr;
+  resolver_ = nullptr;
+  initialized_ = false;
+}
+
+void HleThunkDispatcher::SeedMetadataFromResolver() {
+  if (resolver_ == nullptr) {
+    return;
+  }
+
+  constexpr std::uint16_t max_builtin_ordinal = 1024U;
+  for (const std::string& lib : resolver_->KnownLibraries()) {
+    if (!ExportResolver::IsBuiltinHleLibrary(lib)) {
+      continue;
+    }
+    for (std::uint16_t ord = 1U; ord <= max_builtin_ordinal; ++ord) {
+      const ExportEntry* existing = resolver_->FindExport(lib, ord);
+      if (existing == nullptr || existing->type != ExportType::kFunction ||
+          existing->origin == ExportOrigin::kGuestDll) {
+        continue;
+      }
+
+      const std::uint32_t hle_id = existing->hle_id;
+      if (hle_id == 0U) {
+        continue;
+      }
+
+      std::uint32_t thunk_addr = existing->guest_address;
+      {
+        std::unique_lock lock(dispatch_mutex_);
+        if (thunk_addr == 0U && next_thunk_slot_ < max_thunks) {
+          thunk_addr = thunk_region_base + (next_thunk_slot_ * thunk_stride);
+          ++next_thunk_slot_;
+        }
+        if (records_by_hle_id_.size() <= hle_id) {
+          records_by_hle_id_.resize(static_cast<std::size_t>(hle_id) + 1U);
+        }
+        HandlerRecord& rec = records_by_hle_id_[hle_id];
+        rec.hle_id = hle_id;
+        rec.library = existing->library_name;
+        rec.ordinal = existing->ordinal;
+        rec.name = existing->name;
+        rec.thunk_guest_addr = thunk_addr;
+        if (thunk_addr != 0U) {
+          thunk_addr_to_hle_id_[thunk_addr] = hle_id;
+        }
+      }
+
+      if (thunk_addr != 0U) {
+        WriteGuestThunkStub(thunk_addr, hle_id);
+        ExportEntry updated = *existing;
+        updated.guest_address = thunk_addr;
+        (void)resolver_->RegisterExport(std::move(updated));
+      }
+    }
+  }
+}
+
+void HleThunkDispatcher::WriteGuestThunkStub(std::uint32_t thunk_guest_addr, std::uint32_t hle_id) {
+  if (!thunk_region_allocated_ || memory_ == nullptr || !memory_->IsInitialized()) {
+    return;
+  }
+  // Standard 16-byte PPC64 HLE syscall stub:
+  //   li   r0, (hle_id & 0xFFFF)  (0x38000000 | id16)
+  //   sc                          (0x44000002)
+  //   blr                         (0x4E800020)
+  //   nop                         (0x60000000)
+  memory_->Write<std::uint32_t>(thunk_guest_addr + 0U, 0x38000000U | (hle_id & 0xFFFFU));
+  memory_->Write<std::uint32_t>(thunk_guest_addr + 4U, 0x44000002U);
+  memory_->Write<std::uint32_t>(thunk_guest_addr + 8U, 0x4E800020U);
+  memory_->Write<std::uint32_t>(thunk_guest_addr + 12U, 0x60000000U);
+}
+
+void* HleThunkDispatcher::CompileThunkIntoBackendLocked(const HandlerRecord& record) {
+  if (backend_ == nullptr || !backend_->IsInitialized() || record.thunk_guest_addr == 0U ||
+      record.hle_id == 0U) {
+    return nullptr;
+  }
+
+  cpu::hir::HIRBuilder builder;
+  builder.SetFunctionName(record.name.empty() ? ("hle_" + std::to_string(record.hle_id))
+                                              : record.name);
+  builder.SetGuestRange(record.thunk_guest_addr, record.thunk_guest_addr + thunk_stride);
+  builder.SetGuestPc(record.thunk_guest_addr);
+  builder.CallExtern(hle_extern_id_base | static_cast<std::uint64_t>(record.hle_id),
+                     cpu::hir::CallFlags::kNone);
+  builder.Return();
+  builder.Finalize();
+
+  const cpu::a64::A64CompileResult compiled =
+      backend_->CompileHIR(builder.Module(), record.thunk_guest_addr, record.library);
+  if (!compiled.ok) {
+    XMETAL_LOG_ERROR(base::LogCategory::kKernel,
+                     "Failed to compile HLE thunk {}!@{} (0x{:08X}): {}", record.library,
+                     record.ordinal, record.thunk_guest_addr, compiled.error);
+    return nullptr;
+  }
+  return compiled.host_code;
+}
+
+void HleThunkDispatcher::AttachBackend(cpu::a64::A64Backend* backend) {
+  std::unique_lock lock(dispatch_mutex_);
+  backend_ = backend;
+  if (backend_ == nullptr || !backend_->IsInitialized()) {
+    return;
+  }
+
+  backend_->SetExternCallHandler([this](cpu::ppc::PPCContext* ctx, std::uint64_t extern_symbol_id) {
+    DispatchExternCall(ctx, extern_symbol_id);
+  });
+
+  // Pre-compile all implemented HLE handlers into MAP_JIT so guest calls hit x23 in O(1).
+  for (const HandlerRecord& rec : records_by_hle_id_) {
+    if (rec.hle_id != 0U && rec.handler != nullptr && rec.thunk_guest_addr != 0U) {
+      (void)CompileThunkIntoBackendLocked(rec);
+    }
+  }
+}
+
+std::uint32_t HleThunkDispatcher::RegisterHandler(std::string_view library, std::uint16_t ordinal,
+                                                  std::string_view name, HleHandler handler) {
+  const std::string norm_lib = ExportResolver::NormalizeLibraryName(library);
+  std::string resolved_name(name);
+
+  std::uint32_t hle_id = 0U;
+  std::uint32_t thunk_addr = 0U;
+
+  if (resolver_ != nullptr) {
+    if (const ExportEntry* existing = resolver_->FindExport(norm_lib, ordinal);
+        existing != nullptr) {
+      hle_id = existing->hle_id;
+      thunk_addr = existing->guest_address;
+      if (resolved_name.empty()) {
+        resolved_name = existing->name;
+      }
+    }
+  }
+  if (resolved_name.empty()) {
+    resolved_name = "ord_" + std::to_string(ordinal);
+  }
+
+  {
+    std::unique_lock lock(dispatch_mutex_);
+    if (thunk_addr == 0U) {
+      if (next_thunk_slot_ >= max_thunks) {
+        XMETAL_LOG_ERROR(base::LogCategory::kKernel,
+                         "HleThunkDispatcher exhausted {} kernel thunk slots", max_thunks);
+        return 0U;
+      }
+      thunk_addr = thunk_region_base + (next_thunk_slot_ * thunk_stride);
+      ++next_thunk_slot_;
+    }
+
+    if (resolver_ != nullptr) {
+      hle_id = resolver_->RegisterExport(ExportEntry{
+          .library_name = norm_lib,
+          .ordinal = ordinal,
+          .name = resolved_name,
+          .type = ExportType::kFunction,
+          .origin = (handler != nullptr) ? ExportOrigin::kHleImplemented : ExportOrigin::kHleStub,
+          .guest_address = thunk_addr,
+          .hle_id = hle_id,
+          .implemented = (handler != nullptr),
+      });
+    } else if (hle_id == 0U) {
+      hle_id = static_cast<std::uint32_t>(records_by_hle_id_.size());
+    }
+
+    if (records_by_hle_id_.size() <= hle_id) {
+      records_by_hle_id_.resize(static_cast<std::size_t>(hle_id) + 1U);
+    }
+
+    HandlerRecord& rec = records_by_hle_id_[hle_id];
+    rec.hle_id = hle_id;
+    rec.library = norm_lib;
+    rec.ordinal = ordinal;
+    rec.name = resolved_name;
+    rec.thunk_guest_addr = thunk_addr;
+    rec.handler = handler;
+    thunk_addr_to_hle_id_[thunk_addr] = hle_id;
+
+    WriteGuestThunkStub(thunk_addr, hle_id);
+    if (backend_ != nullptr && backend_->IsInitialized()) {
+      (void)CompileThunkIntoBackendLocked(rec);
+    }
+  }
+
+  return thunk_addr;
+}
+
+std::uint32_t HleThunkDispatcher::RegisterVariable(std::string_view library, std::uint16_t ordinal,
+                                                   std::string_view name,
+                                                   std::uint32_t guest_address) {
+  if (resolver_ == nullptr) {
+    return guest_address;
+  }
+  const std::string norm_lib = ExportResolver::NormalizeLibraryName(library);
+  std::uint32_t existing_hle_id = 0U;
+  std::string resolved_name(name);
+  if (const ExportEntry* existing = resolver_->FindExport(norm_lib, ordinal); existing != nullptr) {
+    existing_hle_id = existing->hle_id;
+    if (resolved_name.empty()) {
+      resolved_name = existing->name;
+    }
+  }
+  (void)resolver_->RegisterExport(ExportEntry{
+      .library_name = norm_lib,
+      .ordinal = ordinal,
+      .name = resolved_name,
+      .type = ExportType::kVariable,
+      .origin = ExportOrigin::kHleImplemented,
+      .guest_address = guest_address,
+      .hle_id = existing_hle_id,
+      .implemented = true,
+  });
+  return guest_address;
+}
+
+std::uint32_t HleThunkDispatcher::FindThunkAddress(std::string_view library,
+                                                   std::uint16_t ordinal) const {
+  if (resolver_ != nullptr) {
+    if (const ExportEntry* entry = resolver_->FindExport(library, ordinal); entry != nullptr) {
+      return entry->guest_address;
+    }
+  }
+  const std::string norm_lib = ExportResolver::NormalizeLibraryName(library);
+  std::shared_lock lock(dispatch_mutex_);
+  for (const HandlerRecord& rec : records_by_hle_id_) {
+    if (rec.hle_id != 0U && rec.ordinal == ordinal && rec.library == norm_lib) {
+      return rec.thunk_guest_addr;
+    }
+  }
+  return 0U;
+}
+
+std::uint32_t HleThunkDispatcher::FindThunkAddressByName(std::string_view library,
+                                                         std::string_view name) const {
+  if (resolver_ != nullptr) {
+    if (const ExportEntry* entry = resolver_->FindExportByName(library, name); entry != nullptr) {
+      return entry->guest_address;
+    }
+  }
+  return 0U;
+}
+
+void* HleThunkDispatcher::EnsureThunkCompiled(std::uint32_t thunk_guest_addr) {
+  std::unique_lock lock(dispatch_mutex_);
+  if (backend_ == nullptr || !backend_->IsInitialized()) {
+    return nullptr;
+  }
+  if (void* existing = backend_->code_cache().LookupCompiledEntry(thunk_guest_addr);
+      existing != nullptr) {
+    return existing;
+  }
+  const auto it = thunk_addr_to_hle_id_.find(thunk_guest_addr);
+  if (it == thunk_addr_to_hle_id_.end()) {
+    return nullptr;
+  }
+  const std::uint32_t hle_id = it->second;
+  if (hle_id == 0U || hle_id >= records_by_hle_id_.size()) {
+    return nullptr;
+  }
+  return CompileThunkIntoBackendLocked(records_by_hle_id_[hle_id]);
+}
+
+void HleThunkDispatcher::DispatchExternCallImpl(cpu::ppc::PPCContext* ctx,
+                                                std::uint64_t extern_symbol_id) {
+  std::uint32_t hle_id = 0U;
+  if ((extern_symbol_id & hle_extern_id_mask) == hle_extern_id_base) {
+    hle_id = static_cast<std::uint32_t>(extern_symbol_id & 0xFFFFFFFFULL);
+  } else if ((extern_symbol_id & ppc_syscall_extern_mask) == ppc_syscall_extern_base) {
+    hle_id = static_cast<std::uint32_t>(ctx->r[0] & 0xFFFFU);
+  } else {
+    RecordUnimplementedOrdinal("extern", static_cast<std::uint16_t>(extern_symbol_id & 0xFFFFU),
+                               "unknown_extern");
+    ReturnStatus(*ctx, unimplemented_default_status_.load(std::memory_order_acquire));
+    return;
+  }
+
+  HleHandler handler = nullptr;
+  std::string lib;
+  std::uint16_t ordinal = 0U;
+  std::string name;
+  bool found = false;
+
+  {
+    std::shared_lock lock(dispatch_mutex_);
+    if (hle_id > 0U && hle_id < records_by_hle_id_.size() &&
+        records_by_hle_id_[hle_id].hle_id == hle_id) {
+      const HandlerRecord& rec = records_by_hle_id_[hle_id];
+      found = true;
+      handler = rec.handler;
+      if (handler == nullptr) {
+        lib = rec.library;
+        ordinal = rec.ordinal;
+        name = rec.name;
+      }
+    }
+  }
+
+  if (found && handler != nullptr && kernel_state_ != nullptr) {
+    total_dispatched_calls_.fetch_add(1U, std::memory_order_relaxed);
+    handler(*kernel_state_, *ctx);
+    return;
+  }
+
+  if (found) {
+    RecordUnimplementedOrdinal(lib, ordinal, name);
+  } else {
+    RecordUnimplementedOrdinal("unknown", static_cast<std::uint16_t>(hle_id & 0xFFFFU),
+                               "unresolved_hle_" + std::to_string(hle_id));
+  }
+  ReturnStatus(*ctx, unimplemented_default_status_.load(std::memory_order_acquire));
+}
+
+void HleThunkDispatcher::DispatchExternCall(cpu::ppc::PPCContext* ctx,
+                                            std::uint64_t extern_symbol_id) {
+  if (ctx == nullptr) {
+    return;
+  }
+
+  DispatchExternCallImpl(ctx, extern_symbol_id);
+
+  // All local std::strings and locks in DispatchExternCallImpl are now destroyed.
+  // If the current guest thread or title was terminated (ExTerminateThread,
+  // ExTerminateTitleProcess, XamLoaderTerminateTitle, or bounded timeout), unwind cleanly
+  // out of ExecuteGuarded so terminated guest PPC code never resumes.
+  const XThread* current_thread = XThread::GetCurrentThread();
+  const bool thread_terminating =
+      (current_thread != nullptr && current_thread->IsTerminationRequested());
+  const bool title_terminating =
+      (kernel_state_ != nullptr &&
+       (kernel_state_->IsTitleTerminationRequested() || kernel_state_->IsShuttingDown()));
+  if (!thread_terminating && !title_terminating) {
+    return;
+  }
+
+  cpu::a64::ActiveGuestThreadState* state = cpu::a64::A64ExceptionHandler::CurrentThreadState();
+  if (state != nullptr && state->has_recovery_jmp && state->recovery_jmp != nullptr) {
+    (void)cpu::a64::ReleaseActiveReservation(ctx);
+    state->last_fault = cpu::a64::GuestFaultRecord{};
+    ::siglongjmp(*state->recovery_jmp, 1);
+  }
+}
+
+void HleThunkDispatcher::RecordUnimplementedOrdinal(std::string_view library, std::uint16_t ordinal,
+                                                    std::string_view name) {
+  const std::string norm_lib =
+      library.empty() ? std::string("unknown") : ExportResolver::NormalizeLibraryName(library);
+  const std::string key = MakeOrdinalKey(norm_lib, ordinal);
+
+  bool first_hit = false;
+  std::string logged_name;
+  {
+    std::scoped_lock lock(unimpl_mutex_);
+    auto it = unimplemented_hits_.find(key);
+    if (it == unimplemented_hits_.end()) {
+      logged_name = name.empty() ? ("ord_" + std::to_string(ordinal)) : std::string(name);
+      unimplemented_hits_.emplace(key, UnimplementedOrdinalHit{
+                                           .library = norm_lib,
+                                           .ordinal = ordinal,
+                                           .name = logged_name,
+                                           .hit_count = 1U,
+                                       });
+      first_hit = true;
+    } else {
+      ++it->second.hit_count;
+      if (it->second.name.empty() && !name.empty()) {
+        it->second.name = std::string(name);
+      }
+    }
+  }
+
+  total_unimplemented_hits_.fetch_add(1U, std::memory_order_relaxed);
+  if (first_hit) {
+    XMETAL_LOG_WARN(base::LogCategory::kKernel, "Unimplemented HLE ordinal: {}!@{} ({})", norm_lib,
+                    ordinal, logged_name);
+  }
+}
+
+std::vector<UnimplementedOrdinalHit> HleThunkDispatcher::UnimplementedOrdinals() const {
+  std::vector<UnimplementedOrdinalHit> result;
+  {
+    std::scoped_lock lock(unimpl_mutex_);
+    result.reserve(unimplemented_hits_.size());
+    for (const auto& [key, hit] : unimplemented_hits_) {
+      (void)key;
+      result.push_back(hit);
+    }
+  }
+  std::ranges::sort(result, [](const UnimplementedOrdinalHit& a, const UnimplementedOrdinalHit& b) {
+    if (a.library != b.library) {
+      return a.library < b.library;
+    }
+    return a.ordinal < b.ordinal;
+  });
+  return result;
+}
+
+std::size_t HleThunkDispatcher::UniqueUnimplementedCount() const noexcept {
+  std::scoped_lock lock(unimpl_mutex_);
+  return unimplemented_hits_.size();
+}
+
+std::size_t HleThunkDispatcher::RegisteredHandlerCount() const noexcept {
+  std::shared_lock lock(dispatch_mutex_);
+  std::size_t count = 0U;
+  for (const HandlerRecord& rec : records_by_hle_id_) {
+    if (rec.hle_id != 0U && rec.handler != nullptr) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+std::size_t HleThunkDispatcher::AllocatedThunkCount() const noexcept {
+  std::shared_lock lock(dispatch_mutex_);
+  return next_thunk_slot_;
+}
+
+}  // namespace xmetal::kernel

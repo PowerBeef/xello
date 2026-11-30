@@ -11,8 +11,6 @@
 
 namespace xmetal::hid {
 
-std::string_view NullInputSystem::BackendName() const noexcept { return "null"; }
-
 std::string_view ModuleName() noexcept {
   (void)xmetal::base::ModuleName();
   return "xmetal-hid";

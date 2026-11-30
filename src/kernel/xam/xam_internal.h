@@ -1,0 +1,243 @@
+// Copyright (c) 2026 X-Metal Contributors
+// SPDX-License-Identifier: BSD-3-Clause
+
+#pragma once
+
+#include "xmetal/base/endian.h"
+#include "xmetal/kernel/hle_abi.h"
+#include "xmetal/kernel/kernel_state.h"
+#include "xmetal/kernel/xam.h"
+#include "xmetal/kernel/xobject.h"
+#include "xmetal/memory/memory.h"
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace xmetal::kernel::xam::detail {
+
+// Registers an authentic HLE ordinal handler while cleaning up any stale unimplemented Phase-1
+// seed entry with the same name at a different ordinal so name lookups resolve unambiguously.
+inline void RegisterHleOrdinal(KernelState& ks, std::string_view library, std::uint16_t ordinal,
+                               std::string_view name, HleHandler handler) {
+  ExportResolver& resolver = ks.export_resolver();
+  if (const ExportEntry* existing = resolver.FindExportByName(library, name);
+      existing != nullptr && existing->ordinal != ordinal && !existing->implemented) {
+    ExportEntry renamed = *existing;
+    renamed.name = "ord_" + std::to_string(existing->ordinal);
+    (void)resolver.RegisterExport(std::move(renamed));
+  }
+  (void)ks.hle_dispatcher().RegisterHandler(library, ordinal, name, handler);
+}
+
+// Reads a NUL-terminated UTF-16BE string from guest RAM into UTF-8.
+[[nodiscard]] inline std::string ReadGuestUtf16BeString(const memory::Memory& memory,
+                                                        std::uint32_t guest_addr,
+                                                        std::size_t max_chars = 1024U) {
+  if (guest_addr == 0U || !memory.IsInitialized() || max_chars == 0U) {
+    return {};
+  }
+  std::string out;
+  for (std::size_t i = 0U; i < max_chars; ++i) {
+    const auto cu = static_cast<std::uint32_t>(
+        memory.Read<std::uint16_t>(guest_addr + static_cast<std::uint32_t>(i * 2U)));
+    if (cu == 0U) {
+      break;
+    }
+    if (cu < 0x80U) {
+      out.push_back(static_cast<char>(cu));
+    } else if (cu < 0x800U) {
+      out.push_back(static_cast<char>(0xC0U | (cu >> 6U)));
+      out.push_back(static_cast<char>(0x80U | (cu & 0x3FU)));
+    } else {
+      out.push_back(static_cast<char>(0xE0U | (cu >> 12U)));
+      out.push_back(static_cast<char>(0x80U | ((cu >> 6U) & 0x3FU)));
+      out.push_back(static_cast<char>(0x80U | (cu & 0x3FU)));
+    }
+  }
+  return out;
+}
+
+// Decodes a fixed-capacity big-endian UTF-16 array into UTF-8.
+[[nodiscard]] inline std::string DecodeUtf16BeBuffer(const base::be<std::uint16_t>* units,
+                                                     std::size_t max_units) {
+  if (units == nullptr || max_units == 0U) {
+    return {};
+  }
+  std::string out;
+  for (std::size_t i = 0U; i < max_units; ++i) {
+    const std::uint32_t cu = units[i].Value();
+    if (cu == 0U) {
+      break;
+    }
+    if (cu < 0x80U) {
+      out.push_back(static_cast<char>(cu));
+    } else if (cu < 0x800U) {
+      out.push_back(static_cast<char>(0xC0U | (cu >> 6U)));
+      out.push_back(static_cast<char>(0x80U | (cu & 0x3FU)));
+    } else {
+      out.push_back(static_cast<char>(0xE0U | (cu >> 12U)));
+      out.push_back(static_cast<char>(0x80U | ((cu >> 6U) & 0x3FU)));
+      out.push_back(static_cast<char>(0x80U | (cu & 0x3FU)));
+    }
+  }
+  return out;
+}
+
+// Encodes UTF-8 text into UTF-16BE code units (BMP) with NUL terminator.
+// Returns the number of non-NUL code units written.
+inline std::size_t EncodeUtf16BeBuffer(base::be<std::uint16_t>* dst, std::size_t max_units,
+                                       std::string_view text) noexcept {
+  if (dst == nullptr || max_units == 0U) {
+    return 0U;
+  }
+  for (std::size_t i = 0U; i < max_units; ++i) {
+    dst[i] = 0U;
+  }
+  if (max_units == 1U) {
+    return 0U;
+  }
+  std::size_t written = 0U;
+  std::size_t i = 0U;
+  while (i < text.size() && (written + 1U) < max_units) {
+    const auto b0 = static_cast<std::uint8_t>(text[i]);
+    std::uint32_t cp = 0U;
+    if ((b0 & 0x80U) == 0U) {
+      cp = b0;
+      i += 1U;
+    } else if ((b0 & 0xE0U) == 0xC0U && (i + 1U) < text.size()) {
+      const auto b1 = static_cast<std::uint8_t>(text[i + 1U]);
+      cp = (static_cast<std::uint32_t>(b0 & 0x1FU) << 6U) | static_cast<std::uint32_t>(b1 & 0x3FU);
+      i += 2U;
+    } else if ((b0 & 0xF0U) == 0xE0U && (i + 2U) < text.size()) {
+      const auto b1 = static_cast<std::uint8_t>(text[i + 1U]);
+      const auto b2 = static_cast<std::uint8_t>(text[i + 2U]);
+      cp = (static_cast<std::uint32_t>(b0 & 0x0FU) << 12U) |
+           (static_cast<std::uint32_t>(b1 & 0x3FU) << 6U) | static_cast<std::uint32_t>(b2 & 0x3FU);
+      i += 3U;
+    } else {
+      cp = '?';
+      i += 1U;
+    }
+    dst[written++] = static_cast<std::uint16_t>(cp & 0xFFFFU);
+  }
+  dst[written] = 0U;
+  return written;
+}
+
+// Writes UTF-8 text as NUL-terminated UTF-16BE into guest RAM.
+inline std::size_t WriteGuestUtf16BeString(memory::Memory& memory, std::uint32_t guest_addr,
+                                           std::string_view text, std::size_t max_chars) {
+  if (guest_addr == 0U || !memory.IsInitialized() || max_chars == 0U) {
+    return 0U;
+  }
+  std::vector<base::be<std::uint16_t>> buf(max_chars, base::be<std::uint16_t>{0U});
+  const std::size_t count = EncodeUtf16BeBuffer(buf.data(), buf.size(), text);
+  memory.CopyToGuest(guest_addr, buf.data(), (count + 1U) * sizeof(std::uint16_t));
+  return count;
+}
+
+// Base kernel object for XAM handle-based enumerators (stored inside ObjectTable so NtClose and
+// KernelState::Shutdown() manage ownership cleanly with zero leaks).
+class XEnumerator : public XObject {
+ public:
+  static constexpr ObjectType object_type = ObjectType::kEventQueue;
+
+  enum class Kind : std::uint8_t {
+    kGeneric = 0U,
+    kContent = 1U,
+    kDevice = 2U,
+    kAchievement = 3U,
+    kStats = 4U,
+  };
+
+  XEnumerator(KernelState* ks, Kind kind, std::uint32_t items_per_enumerate,
+              std::uint32_t item_size, std::uint32_t extra_size = 0U)
+      : XObject(ks, ObjectType::kEventQueue),
+        kind_(kind),
+        items_per_enumerate_(items_per_enumerate),
+        item_size_(item_size),
+        extra_size_(extra_size) {}
+
+  ~XEnumerator() override { ReleasePrivateBuffer(); }
+
+  [[nodiscard]] bool IsWaitable() const noexcept override { return false; }
+  [[nodiscard]] Kind kind() const noexcept { return kind_; }
+  [[nodiscard]] std::uint32_t items_per_enumerate() const noexcept { return items_per_enumerate_; }
+  [[nodiscard]] std::uint32_t item_size() const noexcept { return item_size_; }
+
+  [[nodiscard]] std::uint32_t EnsurePrivateBuffer() {
+    std::scoped_lock lock(enum_mutex_);
+    if (private_guest_ptr_ != 0U) {
+      return private_guest_ptr_;
+    }
+    if (kernel_state_ != nullptr && extra_size_ > 0U) {
+      private_guest_ptr_ = kernel_state_->AllocateKernelMemory(extra_size_, 16U);
+    }
+    return private_guest_ptr_;
+  }
+
+  // Writes up to items_per_enumerate_ items into guest RAM at `buffer_ptr`.
+  // Returns x_error_success (with *out_count > 0) or x_error_no_more_files when exhausted.
+  virtual std::uint32_t WriteNextBatch(memory::Memory& memory, std::uint32_t buffer_ptr,
+                                       std::uint32_t buffer_size, std::uint32_t* out_count) {
+    (void)memory;
+    (void)buffer_ptr;
+    (void)buffer_size;
+    if (out_count != nullptr) {
+      *out_count = 0U;
+    }
+    return x_error_no_more_files;
+  }
+
+ protected:
+  void OnAllHandlesClosed() override { ReleasePrivateBuffer(); }
+
+  void ReleasePrivateBuffer() {
+    std::scoped_lock lock(enum_mutex_);
+    if (private_guest_ptr_ != 0U && kernel_state_ != nullptr) {
+      kernel_state_->FreeKernelMemory(private_guest_ptr_);
+      private_guest_ptr_ = 0U;
+    }
+  }
+
+  mutable std::mutex enum_mutex_;
+  Kind kind_ = Kind::kGeneric;
+  std::uint32_t items_per_enumerate_ = 1U;
+  std::uint32_t item_size_ = 0U;
+  std::uint32_t extra_size_ = 0U;
+  std::uint32_t private_guest_ptr_ = 0U;
+  std::size_t cursor_ = 0U;
+};
+
+// Concrete kernel object backing XamTaskSchedule / XamTaskShouldExit / XamTaskCloseHandle.
+class XamTaskObject final : public XObject {
+ public:
+  static constexpr ObjectType object_type = ObjectType::kEventQueue;
+
+  XamTaskObject(KernelState* ks, std::uint32_t callback_addr, std::uint32_t param_addr) noexcept
+      : XObject(ks, ObjectType::kEventQueue),
+        callback_addr_(callback_addr),
+        param_addr_(param_addr) {}
+
+  ~XamTaskObject() override = default;
+
+  [[nodiscard]] bool IsWaitable() const noexcept override { return false; }
+  void RequestCancel() noexcept { cancelled_.store(true, std::memory_order_release); }
+  [[nodiscard]] bool IsCancelled() const noexcept {
+    return cancelled_.load(std::memory_order_acquire);
+  }
+  [[nodiscard]] std::uint32_t callback_addr() const noexcept { return callback_addr_; }
+  [[nodiscard]] std::uint32_t param_addr() const noexcept { return param_addr_; }
+
+ private:
+  std::uint32_t callback_addr_ = 0U;
+  std::uint32_t param_addr_ = 0U;
+  std::atomic<bool> cancelled_{false};
+};
+
+}  // namespace xmetal::kernel::xam::detail

@@ -1,5 +1,10 @@
 # Copyright (c) 2026 X-Metal Contributors
 # SPDX-License-Identifier: BSD-3-Clause
 #
-# Per-module unit tests for xmetal-runtime.
-# Register new test translation units via target_sources(xmetal-tests PRIVATE ...).
+# Per-module unit tests for xmetal-runtime and Wave 3A subsystem interfaces.
+
+target_sources(xmetal-tests PRIVATE
+  emulator_e2e_test.cc
+  profile_patcher_telemetry_test.cc
+  subsystem_interfaces_test.cc
+)

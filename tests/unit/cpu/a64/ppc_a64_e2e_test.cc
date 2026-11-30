@@ -2589,3 +2589,109 @@ TEST_CASE("PPC64->A64 E2E: Exhaustive opcode matrix (updates, FPU, VMX128, branc
 
   CHECK(fx.backend.code_cache().AuditAllCommittedCode().IsClean());
 }
+
+TEST_CASE("PPC b __restgprlr_N and tail bctr return cleanly without falling into next basic block",
+          "[ppc][a64][tailcall]") {
+  PpcE2eHarness fx;
+
+  // Allocate guest stack in low VA so __savegprlr / __restgprlr stack ops execute authentically.
+  constexpr std::uint32_t stack_base = 0x10020000U;
+  REQUIRE(fx.mem.AllocateAt(0x10010000U, 0x00010000U, PageAccess::kReadWrite));
+
+  // Synthetic Xbox 360 MSVC __restgprlr_30 at 0x82010000:
+  //   ld    r30, -24(r1)
+  //   ld    r31, -16(r1)
+  //   lwz   r12, -8(r1)
+  //   mtlr  r12
+  //   blr
+  constexpr std::uint32_t restgprlr_30_pc = 0x82010000U;
+  const std::vector<std::uint32_t> restgprlr_30 = {
+      EncDs(58U, 30U, 1U, -24, 0U),  // ld r30, -24(r1)
+      EncDs(58U, 31U, 1U, -16, 0U),  // ld r31, -16(r1)
+      EncD(32U, 12U, 1U, -8),        // lwz r12, -8(r1)
+      EncX(31U, 12U, 8U, 0U, 467U),  // mtlr r12
+      k_blr,
+  };
+  REQUIRE(fx.CompilePpc(restgprlr_30, restgprlr_30_pc) == restgprlr_30_pc);
+
+  // Caller at 0x82010100 matching exact Xbox 360 MSVC non-final epilogue tail-call pattern:
+  //   0x82010100: std   r30, -24(r1)
+  //   0x82010104: std   r31, -16(r1)
+  //   0x82010108: stwu  r1, -128(r1)
+  //   0x8201010C: li    r30, 0x55
+  //   0x82010110: cmpwi cr0, r3, 0
+  //   0x82010114: bne   cr0, +16  (-> 0x82010124 alt block!)
+  //   0x82010118: li    r3, 42
+  //   0x8201011C: addi  r1, r1, 128
+  //   0x82010120: b     restgprlr_30_pc  (rel = -0x120; LK=0 tail call in non-final block!)
+  //   0x82010124: li    r10, 0xBAD       (NEXT BASIC BLOCK - must NOT execute after b __restgprlr!)
+  //   0x82010128: addi  r1, r1, 128
+  //   0x8201012C: blr
+  constexpr std::uint32_t caller_pc = 0x82010100U;
+  const std::vector<std::uint32_t> caller = {
+      EncDs(62U, 30U, 1U, -24, 0U),                                            // std r30, -24(r1)
+      EncDs(62U, 31U, 1U, -16, 0U),                                            // std r31, -16(r1)
+      EncD(37U, 1U, 1U, -128),                                                 // stwu r1, -128(r1)
+      EncD(14U, 30U, 0U, 0x55),                                                // li r30, 0x55
+      EncD(11U, 0U, 3U, 0),                                                    // cmpwi cr0, r3, 0
+      EncBc(4U, 2U, 16),                                                       // bne +16
+      EncD(14U, 3U, 0U, 42),                                                   // li r3, 42
+      EncD(14U, 1U, 1U, 128),                                                  // addi r1, r1, 128
+      EncB(static_cast<std::int32_t>(restgprlr_30_pc - (caller_pc + 0x20U))),  // b __restgprlr_30
+      EncD(14U, 10U, 0U, 0x0BAD),                                              // li r10, 0x0BAD
+      EncD(14U, 1U, 1U, 128),                                                  // addi r1, r1, 128
+      k_blr,
+  };
+  REQUIRE(fx.CompilePpc(caller, caller_pc) == caller_pc);
+
+  // Also test tail bctr in a non-final basic block -> calls restgprlr_30_pc via CTR.
+  constexpr std::uint32_t bctr_caller_pc = 0x82010200U;
+  const std::vector<std::uint32_t> bctr_caller = {
+      EncDs(62U, 30U, 1U, -24, 0U),  // std r30, -24(r1)
+      EncDs(62U, 31U, 1U, -16, 0U),  // std r31, -16(r1)
+      EncD(37U, 1U, 1U, -128),       // stwu r1, -128(r1)
+      EncD(11U, 0U, 3U, 0),          // cmpwi cr0, r3, 0
+      EncBc(4U, 2U, 20),             // bne +20
+      EncD(14U, 3U, 0U, 77),         // li r3, 77
+      EncD(14U, 1U, 1U, 128),        // addi r1, r1, 128
+      EncX(31U, 7U, 9U, 0U, 467U),   // mtctr r7
+      k_bctr,                        // tail bctr in non-final block!
+      EncD(14U, 10U, 0U, 0x0BEE),    // li r10, 0x0BEE (poison block)
+      EncD(14U, 1U, 1U, 128),        // addi r1, r1, 128
+      k_blr,
+  };
+  REQUIRE(fx.CompilePpc(bctr_caller, bctr_caller_pc) == bctr_caller_pc);
+
+  {
+    PPCContext ctx{};
+    ctx.r[1] = stack_base - 0x80U;
+    ctx.r[3] = 0ULL;
+    ctx.r[10] = 0ULL;
+    ctx.r[30] = 0xCAFEBABEULL;
+    ctx.r[31] = 0x12345678ULL;
+    REQUIRE(fx.backend.Execute(&ctx, caller_pc));
+    CHECK(ctx.r[3] == 42ULL);
+    CHECK(ctx.r[10] == 0ULL);  // MUST NOT have fallen through to 0x82010124!
+    CHECK(ctx.r[1] == stack_base - 0x80U);
+    CHECK(ctx.r[30] == 0xCAFEBABEULL);
+    CHECK(ctx.r[31] == 0x12345678ULL);
+  }
+
+  {
+    PPCContext ctx{};
+    ctx.r[1] = stack_base - 0x80U;
+    ctx.r[3] = 0ULL;
+    ctx.r[7] = restgprlr_30_pc;
+    ctx.r[10] = 0ULL;
+    ctx.r[30] = 0xABCDEF01ULL;
+    ctx.r[31] = 0x23456789ULL;
+    REQUIRE(fx.backend.Execute(&ctx, bctr_caller_pc));
+    CHECK(ctx.r[3] == 77ULL);
+    CHECK(ctx.r[10] == 0ULL);  // MUST NOT have fallen through after tail bctr!
+    CHECK(ctx.r[1] == stack_base - 0x80U);
+    CHECK(ctx.r[30] == 0xABCDEF01ULL);
+    CHECK(ctx.r[31] == 0x23456789ULL);
+  }
+
+  CHECK(fx.backend.code_cache().AuditAllCommittedCode().IsClean());
+}

@@ -4,7 +4,11 @@
 #include "xmetal/runtime/emulator.h"
 
 #include "xmetal/apu/audio_system.h"
+#include "xmetal/base/cvar.h"
+#include "xmetal/base/logging.h"
+#include "xmetal/base/profiling.h"
 #include "xmetal/base/version.h"
+#include "xmetal/cpu/a64/a64_backend.h"
 #include "xmetal/cpu/a64/module_info.h"
 #include "xmetal/cpu/aot/module_info.h"
 #include "xmetal/cpu/hir/module_info.h"
@@ -13,25 +17,675 @@
 #include "xmetal/gpu/metal4/metal4_graphics_system.h"
 #include "xmetal/gpu/ucode/module_info.h"
 #include "xmetal/hid/input_system.h"
+#include "xmetal/kernel/export_resolver.h"
+#include "xmetal/kernel/hle_abi.h"
+#include "xmetal/kernel/kernel_state.h"
 #include "xmetal/kernel/module_info.h"
+#include "xmetal/kernel/xam.h"
+#include "xmetal/kernel/xbdm.h"
+#include "xmetal/kernel/xboxkrnl.h"
+#include "xmetal/kernel/xex_headers.h"
+#include "xmetal/kernel/xex_module.h"
+#include "xmetal/kernel/xthread.h"
 #include "xmetal/memory/module_info.h"
 #include "xmetal/vfs/module_info.h"
+#include "xmetal/vfs/virtual_file_system.h"
 
+#include <algorithm>
 #include <array>
+#include <cctype>
+#include <chrono>
+#include <cstdio>
+#include <filesystem>
+#include <string>
+#include <utility>
+#include <vector>
 
 namespace xmetal::runtime {
 
-Emulator::Emulator() noexcept : host_telemetry_(xmetal::base::QueryHostTelemetry()) {}
+namespace {
+
+namespace fs = std::filesystem;
+
+[[nodiscard]] std::string ToLowerAscii(std::string_view input) {
+  std::string out;
+  out.reserve(input.size());
+  for (const unsigned char ch : input) {
+    out.push_back(static_cast<char>(std::tolower(ch)));
+  }
+  return out;
+}
+
+[[nodiscard]] std::string FormatHex32(std::uint32_t value) {
+  char buf[16];
+  std::snprintf(buf, sizeof(buf), "0x%08X", value);
+  return {buf};
+}
+
+[[nodiscard]] std::string FindPrimaryXexVfsPath(const vfs::VirtualFileSystem& vfs,
+                                                const vfs::VfsDevice* device) {
+  if (vfs.ResolvePath(R"(game:\default.xex)") != nullptr) {
+    return R"(game:\default.xex)";
+  }
+  if (device == nullptr || device->root_entry() == nullptr) {
+    return {};
+  }
+  for (const auto& child : device->root_entry()->children()) {
+    if (!child->is_directory()) {
+      const std::string lower = ToLowerAscii(child->name());
+      if (lower.ends_with(".xex")) {
+        return "game:\\" + child->name();
+      }
+    }
+  }
+  return {};
+}
+
+}  // namespace
+
+Emulator::Emulator() noexcept : host_telemetry_(base::QueryHostTelemetry()) {}
+
+Emulator::~Emulator() {
+  try {
+    Shutdown();
+  } catch (...) {
+    std::fputs("Emulator::~Emulator caught unexpected exception during Shutdown()\n", stderr);
+  }
+}
+
+bool Emulator::Initialize(const EmulatorConfig& config) {
+  XMETAL_SIGNPOST_SCOPE(base::LogCategory::kRuntime, "emulator_initialize");
+
+  if (initialized_.load(std::memory_order_acquire)) {
+    Shutdown();
+  }
+
+  config_ = config;
+  title_launched_ = false;
+  dlc_packages_found_ = 0U;
+  patcher_.Clear();
+  telemetry_.Reset();
+
+  // 1. Initialize 512 MiB UMA guest memory + 4 GiB VA layout.
+  memory_ = std::make_unique<memory::Memory>();
+  if (!memory_->Initialize(config_.memory_config)) {
+    XMETAL_LOG_ERROR(base::LogCategory::kRuntime, "Emulator failed to initialize Memory");
+    Shutdown();
+    return false;
+  }
+
+  // 2. Initialize VirtualFileSystem.
+  vfs_ = std::make_unique<vfs::VirtualFileSystem>();
+
+  // 3. Initialize Tier-1 ARM64 Dynamic JIT backend with active A64ExceptionHandler.
+  a64_backend_ = std::make_unique<cpu::a64::A64Backend>();
+  cpu::a64::A64BackendConfig a64_cfg{};
+  a64_cfg.install_exception_handler = true;
+  a64_cfg.run_hir_passes_if_needed = true;
+  a64_cfg.use_hardware_trap_instruction = false;
+  if (!a64_backend_->Initialize(memory_.get(), a64_cfg)) {
+    XMETAL_LOG_ERROR(base::LogCategory::kRuntime, "Emulator failed to initialize A64Backend");
+    Shutdown();
+    return false;
+  }
+
+  a64_backend_->SetTrapHandler([](cpu::ppc::PPCContext* /*ctx*/, std::uint32_t trap_code) {
+    XMETAL_LOG_WARN(base::LogCategory::kKernel,
+                    "Guest PPC trap instruction executed (word=0x{:08X})", trap_code);
+    if (kernel::XThread* cur = kernel::XThread::GetCurrentThread(); cur != nullptr) {
+      cur->Terminate(kernel::x_status_unsuccessful);
+    }
+  });
+
+  // 4. Initialize GPU, Audio, and Input backends (pure abstract interfaces).
+  if (config_.gpu_backend == GpuBackendKind::kMetal4) {
+    XMETAL_LOG_WARN(
+        base::LogCategory::kRuntime,
+        "Metal 4.1 command processor is scheduled for Phase 4; using NullGraphicsSystem");
+  }
+  gpu::NullGraphicsConfig gpu_cfg{};
+  gpu_cfg.enable_vblank_thread = config_.enable_vblank_thread;
+  graphics_system_ = std::make_unique<gpu::NullGraphicsSystem>(gpu_cfg);
+  if (!graphics_system_->Initialize(memory_.get())) {
+    XMETAL_LOG_ERROR(base::LogCategory::kRuntime, "Emulator failed to initialize IGraphicsSystem");
+    Shutdown();
+    return false;
+  }
+
+  if (config_.audio_backend == AudioBackendKind::kAuhal) {
+    XMETAL_LOG_WARN(base::LogCategory::kRuntime,
+                    "AUHAL audio engine is scheduled for Phase 6; using NullAudioSystem");
+  }
+  apu::NullAudioConfig audio_cfg{};
+  audio_cfg.enable_pump_thread = config_.enable_audio_pump;
+  audio_system_ = std::make_unique<apu::NullAudioSystem>(audio_cfg);
+  if (!audio_system_->Initialize(memory_.get())) {
+    XMETAL_LOG_ERROR(base::LogCategory::kRuntime, "Emulator failed to initialize IAudioSystem");
+    Shutdown();
+    return false;
+  }
+
+  if (config_.input_backend == InputBackendKind::kGameController) {
+    XMETAL_LOG_WARN(base::LogCategory::kRuntime,
+                    "GameController HID backend is scheduled for Phase 7; using NullInputSystem");
+  }
+  input_system_ = std::make_unique<hid::NullInputSystem>();
+  if (!input_system_->Initialize()) {
+    XMETAL_LOG_ERROR(base::LogCategory::kRuntime, "Emulator failed to initialize IInputSystem");
+    Shutdown();
+    return false;
+  }
+
+  // 5. Initialize KernelState (attaches HleThunkDispatcher + lazy ResolveAndCompileGuestFunction).
+  kernel_state_ = std::make_unique<kernel::KernelState>();
+  kernel::KernelConfig kcfg{};
+  kcfg.memory = memory_.get();
+  kcfg.vfs = vfs_.get();
+  kcfg.a64_backend = a64_backend_.get();
+  kcfg.graphics_system = graphics_system_.get();
+  kcfg.audio_system = audio_system_.get();
+  kcfg.input_system = input_system_.get();
+  kcfg.register_default_metadata = true;
+  kcfg.install_default_resolve_callback = true;
+  if (!kernel_state_->Initialize(kcfg)) {
+    XMETAL_LOG_ERROR(base::LogCategory::kRuntime, "Emulator failed to initialize KernelState");
+    Shutdown();
+    return false;
+  }
+
+  // 6. Register complete HLE export suites (xboxkrnl.exe, xam.xex, xbdm.xex).
+  kernel::xboxkrnl::RegisterXboxkrnlExports(*kernel_state_);
+
+  kernel::xam::XamConfig xam_cfg{};
+  xam_cfg.content_root = config_.content_root;
+  if (!config_.dlc_dir.empty()) {
+    std::error_code ec;
+    if (fs::is_directory(config_.dlc_dir, ec)) {
+      xam_cfg.dlc_search_dirs.push_back(config_.dlc_dir);
+    }
+  }
+  if (!config_.system_update_dir.empty()) {
+    std::error_code ec;
+    if (fs::is_directory(config_.system_update_dir, ec)) {
+      xam_cfg.optional_system_update_dir = config_.system_update_dir;
+    }
+  }
+  (void)kernel::xam::RegisterXamExports(*kernel_state_, xam_cfg);
+  (void)kernel::xbdm::RegisterXbdmExports(*kernel_state_);
+
+  if (const kernel::xam::XamState* xam_state = kernel::xam::FindXamState(*kernel_state_);
+      xam_state != nullptr) {
+    dlc_packages_found_ =
+        static_cast<std::uint32_t>(xam_state->content_manager().DiscoveredDlcCount());
+  }
+
+  // 7. Load optional load-time binary patches directory (*.patch.toml).
+  if (!config_.patches_dir.empty()) {
+    std::error_code ec;
+    if (fs::is_directory(config_.patches_dir, ec)) {
+      const PatchDirectoryLoadResult patch_load = patcher_.LoadDirectory(config_.patches_dir);
+      XMETAL_LOG_INFO(base::LogCategory::kRuntime, "Loaded {} patch(es) from {} file(s) in '{}'",
+                      patch_load.patches_loaded, patch_load.files_loaded,
+                      config_.patches_dir.string());
+    }
+  }
+
+  initialized_.store(true, std::memory_order_release);
+  return true;
+}
+
+void Emulator::Shutdown() {
+  XMETAL_SIGNPOST_SCOPE(base::LogCategory::kRuntime, "emulator_shutdown");
+
+  const bool has_any_subsystem = initialized_.load(std::memory_order_acquire) ||
+                                 kernel_state_ != nullptr || audio_system_ != nullptr ||
+                                 graphics_system_ != nullptr || input_system_ != nullptr ||
+                                 a64_backend_ != nullptr || vfs_ != nullptr || memory_ != nullptr;
+  if (!has_any_subsystem) {
+    return;
+  }
+
+  // Deterministic strict reverse-order teardown guaranteeing 0 leaked threads/handles/objects:
+  // KernelState (joins all guest/timer/DPC threads & resets ObjectTable/XamState)
+  // -> xboxkrnl host state cleanup -> Audio -> Graphics -> Input -> A64Backend -> VFS -> Memory.
+  if (kernel_state_ != nullptr) {
+    kernel::xam::ShutdownXam(*kernel_state_);
+    kernel_state_->Shutdown();
+    kernel::xboxkrnl::ShutdownXboxkrnlExports(*kernel_state_);
+    kernel_state_.reset();
+  }
+
+  if (audio_system_ != nullptr) {
+    audio_system_->Shutdown();
+    audio_system_.reset();
+  }
+
+  if (graphics_system_ != nullptr) {
+    graphics_system_->Shutdown();
+    graphics_system_.reset();
+  }
+
+  if (input_system_ != nullptr) {
+    input_system_->Shutdown();
+    input_system_.reset();
+  }
+
+  if (a64_backend_ != nullptr) {
+    a64_backend_->Shutdown();
+    a64_backend_.reset();
+  }
+
+  vfs_.reset();
+
+  if (memory_ != nullptr) {
+    memory_->Shutdown();
+    memory_.reset();
+  }
+
+  patcher_.Clear();
+  dlc_packages_found_ = 0U;
+  title_launched_ = false;
+  initialized_.store(false, std::memory_order_release);
+}
+
+void Emulator::RegisterUnresolvedImportStubs() {
+  if (kernel_state_ == nullptr) {
+    return;
+  }
+
+  bool added_stub = false;
+  kernel::ModuleManager& mod_mgr = kernel_state_->module_manager();
+  kernel::HleThunkDispatcher& disp = kernel_state_->hle_dispatcher();
+
+  for (const auto& mod : mod_mgr.modules()) {
+    for (const kernel::XexImportEntry& imp : mod->imports()) {
+      if (imp.resolved && (!imp.is_variable || imp.resolved_target_addr != 0U)) {
+        continue;
+      }
+      if (!imp.is_variable) {
+        (void)disp.RegisterHandler(imp.library_name, imp.ordinal, {}, nullptr);
+        added_stub = true;
+      } else {
+        const std::uint32_t dummy_addr = kernel_state_->AllocateKernelMemory(64U, 16U);
+        if (dummy_addr != 0U) {
+          (void)disp.RegisterVariable(imp.library_name, imp.ordinal,
+                                      "unimpl_var_" + std::to_string(imp.ordinal), dummy_addr);
+          added_stub = true;
+        }
+      }
+    }
+  }
+
+  if (added_stub) {
+    kernel::XexKeyRing key_ring;
+    (void)key_ring.LoadFromDefaultLocations(config_.retail_key_hex);
+    for (const auto& mod : mod_mgr.modules()) {
+      (void)mod_mgr.ResolveImports(*mod, vfs_.get(), &key_ring);
+    }
+  }
+}
+
+void Emulator::UpdateLoadedImageKernelVariables(const kernel::XexModule& mod) {
+  if (kernel_state_ == nullptr || memory_ == nullptr || !memory_->IsInitialized()) {
+    return;
+  }
+
+  const kernel::ExportResolver& resolver = kernel_state_->export_resolver();
+  const std::string image_name = mod.name().empty() ? std::string("default.xex") : mod.name();
+  const std::string full_device_path = std::string(vfs::kCdromDevicePath) + "\\" + image_name;
+
+  if (const kernel::ExportEntry* entry = resolver.FindExport("xboxkrnl.exe", 0x01AFU);
+      entry != nullptr && entry->guest_address != 0U) {
+    (void)kernel::WriteGuestString(*memory_, entry->guest_address, full_device_path, 256U);
+  }
+  if (const kernel::ExportEntry* entry = resolver.FindExport("xboxkrnl.exe", 0x01AEU);
+      entry != nullptr && entry->guest_address != 0U) {
+    (void)kernel::WriteGuestString(*memory_, entry->guest_address, image_name, 512U);
+  }
+}
+
+BootReport Emulator::LaunchTitle(const std::filesystem::path& path, std::uint32_t run_timeout_ms) {
+  XMETAL_SIGNPOST_SCOPE(base::LogCategory::kRuntime, "emulator_launch_title");
+
+  BootReport report{};
+  report.title_path = path.string();
+  report.dlc_packages_found = dlc_packages_found_;
+
+  if (!IsInitialized()) {
+    report.stop_reason = "emulator_not_initialized";
+    return report;
+  }
+
+  // If a prior title ran on this Emulator instance, cleanly reset all guest state first.
+  if (title_launched_) {
+    const EmulatorConfig saved_cfg = config_;
+    if (!Initialize(saved_cfg)) {
+      report.stop_reason = "reinitialize_failed";
+      return report;
+    }
+    report.dlc_packages_found = dlc_packages_found_;
+  }
+
+  std::error_code ec;
+  if (!fs::exists(path, ec)) {
+    report.stop_reason = "path_not_found";
+    return report;
+  }
+
+  kernel::XexKeyRing key_ring;
+  (void)key_ring.LoadFromDefaultLocations(config_.retail_key_hex);
+
+  kernel::XexLoadResult load_res{};
+  kernel::XexModule* primary_mod = nullptr;
+  std::string package_format;
+
+  const bool is_direct_xex =
+      fs::is_regular_file(path, ec) && ToLowerAscii(path.extension().string()) == ".xex";
+
+  if (is_direct_xex) {
+    package_format = "xex2";
+    if (path.has_parent_path() && vfs_->ResolvePath(R"(game:\)") == nullptr) {
+      (void)vfs_->AutoMountPackage(path.parent_path(), vfs::kCdromDevicePath,
+                                   /*host_dir_read_only=*/true);
+    }
+    primary_mod = kernel_state_->module_manager().LoadModuleFromHostFile(path, key_ring, &load_res);
+  } else {
+    const vfs::AutoMountResult mount =
+        vfs_->AutoMountPackage(path, vfs::kCdromDevicePath, /*host_dir_read_only=*/true);
+    if (mount.status != vfs::VfsStatus::kSuccess || mount.device == nullptr) {
+      report.stop_reason = "mount_failed:" + std::string(vfs::ToString(mount.status));
+      return report;
+    }
+    package_format = mount.format_name;
+    const std::string xex_vfs_path = FindPrimaryXexVfsPath(*vfs_, mount.device);
+    if (xex_vfs_path.empty()) {
+      report.package_format = package_format;
+      report.stop_reason = "no_primary_xex_found";
+      return report;
+    }
+    primary_mod =
+        kernel_state_->module_manager().LoadModuleFromVfs(xex_vfs_path, *vfs_, key_ring, &load_res);
+  }
+
+  if (primary_mod == nullptr || !load_res.ok() || !primary_mod->is_loaded()) {
+    report.package_format = package_format;
+    report.stop_reason = "xex_load_failed:" + std::string(kernel::ToString(load_res.status));
+    if (!load_res.error_detail.empty()) {
+      report.stop_reason += " (" + load_res.error_detail + ")";
+    }
+    return report;
+  }
+
+  return ExecuteLoadedTitle(primary_mod, path.string(), std::move(package_format), run_timeout_ms);
+}
+
+BootReport Emulator::LaunchXexBuffer(std::string_view module_name,
+                                     std::span<const std::byte> xex_bytes,
+                                     std::uint32_t run_timeout_ms) {
+  XMETAL_SIGNPOST_SCOPE(base::LogCategory::kRuntime, "emulator_launch_xex_buffer");
+
+  BootReport report{};
+  report.title_path = std::string(module_name);
+  report.package_format = "xex2-memory";
+  report.dlc_packages_found = dlc_packages_found_;
+
+  if (!IsInitialized()) {
+    report.stop_reason = "emulator_not_initialized";
+    return report;
+  }
+
+  kernel::XexKeyRing key_ring;
+  (void)key_ring.LoadFromDefaultLocations(config_.retail_key_hex);
+
+  kernel::XexLoadResult load_res{};
+  kernel::XexModule* primary_mod = kernel_state_->module_manager().LoadModuleFromBuffer(
+      module_name, xex_bytes, key_ring, &load_res);
+  if (primary_mod == nullptr || !load_res.ok() || !primary_mod->is_loaded()) {
+    report.stop_reason = "xex_load_failed:" + std::string(kernel::ToString(load_res.status));
+    if (!load_res.error_detail.empty()) {
+      report.stop_reason += " (" + load_res.error_detail + ")";
+    }
+    return report;
+  }
+
+  return ExecuteLoadedTitle(primary_mod, std::string(module_name), "xex2-memory", run_timeout_ms);
+}
+
+BootReport Emulator::ExecuteLoadedTitle(kernel::XexModule* primary_module, std::string title_path,
+                                        std::string package_format, std::uint32_t run_timeout_ms) {
+  const auto t_start = std::chrono::steady_clock::now();
+  title_launched_ = true;
+
+  BootReport report{};
+  report.title_path = std::move(title_path);
+  report.package_format = std::move(package_format);
+  report.title_id = primary_module->title_id();
+  report.media_id = primary_module->media_id();
+  report.entry_point = primary_module->entry_point();
+  report.dlc_packages_found = dlc_packages_found_;
+
+  kernel_state_->set_executable_module(primary_module);
+  kernel_state_->set_title_id(primary_module->title_id());
+  kernel_state_->set_media_id(primary_module->media_id());
+  UpdateLoadedImageKernelVariables(*primary_module);
+
+  // 1. Resolve all imports (including dependent guest DLLs) & patch thunks/variables cleanly.
+  kernel::XexKeyRing key_ring;
+  (void)key_ring.LoadFromDefaultLocations(config_.retail_key_hex);
+  (void)kernel_state_->module_manager().ResolveImports(*primary_module, vfs_.get(), &key_ring);
+
+  // Count authentic implemented HLE imports vs unimplemented/unresolved before installing safe
+  // unimplemented tracking thunks for any remaining unresolved imports.
+  for (const auto& mod : kernel_state_->module_manager().modules()) {
+    for (const kernel::XexImportEntry& imp : mod->imports()) {
+      const kernel::ExportEntry* entry =
+          kernel_state_->export_resolver().FindExport(imp.library_name, imp.ordinal);
+      if (entry != nullptr && entry->implemented) {
+        ++report.resolved_hle_imports;
+      } else {
+        ++report.unresolved_imports;
+      }
+    }
+  }
+  RegisterUnresolvedImportStubs();
+
+  // 2. Load optional per-TitleID profile (profiles/<TITLE_ID>.toml) and apply matching binary
+  //    patches (*.patch.toml) before entering guest code.
+  if (!config_.profiles_dir.empty() && primary_module->title_id() != 0U) {
+    const TitleProfileLoadResult prof =
+        TitleProfile::LoadForTitle(config_.profiles_dir, primary_module->title_id());
+    if (prof.ok) {
+      (void)prof.profile.ApplyTo(base::CVarRegistry::Instance());
+      XMETAL_LOG_INFO(base::LogCategory::kRuntime, "Applied TitleProfile '{}' ({:08X})",
+                      prof.profile.title_name, primary_module->title_id());
+    }
+  }
+
+  const PatchApplyResult patch_res = patcher_.ApplyPatchesForTitle(
+      *memory_, primary_module->title_id(), primary_module->headers().sha256_hex);
+  report.applied_patches = static_cast<std::uint32_t>(patch_res.patches_applied);
+
+  telemetry_.Reset(primary_module->title_id(), primary_module->media_id());
+  telemetry_.SetAppliedPatches(patch_res.patches_applied, patch_res.bytes_written);
+
+  if (primary_module->entry_point() == 0U) {
+    report.elapsed_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start)
+            .count();
+    report.stop_reason = "no_entry_point";
+    return report;
+  }
+
+  // Snapshot pre-launch compiled function count (excludes pre-compiled HLE stubs).
+  const std::uint64_t pre_launch_compiled = a64_backend_->stats().functions_compiled;
+
+  // 3. Spawn primary guest XThread at entry_point on Xenon hardware thread 0.
+  kernel::XThreadCreateParams main_params{};
+  main_params.stack_size = (primary_module->headers().default_stack_size != 0U)
+                               ? primary_module->headers().default_stack_size
+                               : kernel::default_thread_stack_size;
+  main_params.creation_flags = 0U;
+  main_params.start_address = primary_module->entry_point();
+  main_params.start_param = 0U;
+  main_params.hardware_thread = 0U;
+  main_params.name = "xmetal-main";
+
+  auto main_thread =
+      kernel::MakeObject<kernel::XThread>(kernel_state_.get(), std::move(main_params));
+  if (!main_thread->Create(/*register_in_kernel=*/true)) {
+    report.elapsed_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start)
+            .count();
+    report.stop_reason = "main_thread_create_failed";
+    return report;
+  }
+
+  // 4. Wait until clean title termination, main+worker exit, guarded guest fault, or timeout.
+  const auto run_start = std::chrono::steady_clock::now();
+  const bool has_timeout = (run_timeout_ms > 0U);
+  const auto deadline = run_start + std::chrono::milliseconds(run_timeout_ms);
+  std::uint32_t observed_peak_threads = 1U;
+
+  while (true) {
+    const auto active = static_cast<std::uint32_t>(kernel_state_->ActiveThreadCount());
+    observed_peak_threads = std::max(observed_peak_threads, active);
+    telemetry_.SetGuestThreadsActive(active);
+
+    if (kernel_state_->IsTitleTerminationRequested()) {
+      report.stop_reason = "title_terminated";
+      break;
+    }
+
+    if (main_thread->is_terminated()) {
+      if (kernel_state_->has_guest_fault()) {
+        report.stop_reason = "guest_fault";
+        break;
+      }
+      if (active == 0U) {
+        report.stop_reason = "main_thread_exit";
+        break;
+      }
+    }
+
+    if (has_timeout && std::chrono::steady_clock::now() >= deadline) {
+      report.stop_reason = "timeout";
+      kernel_state_->RequestTitleTermination(0U);
+      break;
+    }
+
+    std::chrono::nanoseconds slice = std::chrono::milliseconds(5);
+    if (has_timeout) {
+      const auto remaining = deadline - std::chrono::steady_clock::now();
+      if (remaining <= std::chrono::nanoseconds::zero()) {
+        continue;
+      }
+      slice = std::min<std::chrono::nanoseconds>(slice, remaining);
+    }
+    (void)main_thread->Wait(static_cast<std::uint64_t>(slice.count()), /*alertable=*/false);
+  }
+
+  // 5. Deterministically stop & join all guest threads before snapshotting final telemetry.
+  const std::uint32_t final_exit_code = kernel_state_->IsTitleTerminationRequested()
+                                            ? kernel_state_->title_exit_code()
+                                            : main_thread->exit_code();
+
+  if (kernel_state_->ActiveThreadCount() > 0U) {
+    kernel_state_->RequestTitleTermination(final_exit_code);
+  }
+
+  const std::vector<kernel::ObjectRef<kernel::XThread>> all_threads =
+      kernel_state_->GetAllThreads();
+  for (const auto& thread : all_threads) {
+    if (thread && !thread->is_terminated()) {
+      thread->Terminate(final_exit_code);
+    }
+  }
+  for (const auto& thread : all_threads) {
+    if (thread) {
+      thread->Join();
+    }
+  }
+  main_thread->Join();
+  main_thread.Reset();
+
+  // 6. Populate BootReport & TelemetryCollector.
+  const auto t_end = std::chrono::steady_clock::now();
+  report.elapsed_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
+  report.exit_code = final_exit_code;
+
+  const std::uint64_t post_launch_compiled = a64_backend_->stats().functions_compiled;
+  report.compiled_functions = (post_launch_compiled >= pre_launch_compiled)
+                                  ? (post_launch_compiled - pre_launch_compiled)
+                                  : post_launch_compiled;
+  report.hle_calls_total = kernel_state_->hle_dispatcher().TotalDispatchedCalls();
+  report.swaps = graphics_system_->swap_count();
+  report.vblanks = graphics_system_->vblank_count();
+  report.audio_frames = audio_system_->frames_submitted();
+
+  report.threads_created =
+      std::max<std::uint32_t>(kernel_state_->total_threads_created(),
+                              static_cast<std::uint32_t>(kernel_state_->RegisteredThreadCount()));
+  report.max_concurrent_threads =
+      std::max<std::uint32_t>(observed_peak_threads, kernel_state_->max_concurrent_threads());
+
+  const std::vector<kernel::UnimplementedOrdinalHit> raw_unimpl =
+      kernel_state_->hle_dispatcher().UnimplementedOrdinals();
+  report.unimplemented_ordinals.reserve(raw_unimpl.size());
+  for (const kernel::UnimplementedOrdinalHit& hit : raw_unimpl) {
+    report.unimplemented_ordinals.push_back(UnimplementedOrdinalStat{
+        .library = hit.library,
+        .ordinal = hit.ordinal,
+        .name = hit.name,
+        .hit_count = hit.hit_count,
+    });
+  }
+  // Sort unimplemented ordinals by frequency descending (tie-break by library, then ordinal).
+  std::ranges::sort(report.unimplemented_ordinals,
+                    [](const UnimplementedOrdinalStat& a, const UnimplementedOrdinalStat& b) {
+                      if (a.hit_count != b.hit_count) {
+                        return a.hit_count > b.hit_count;
+                      }
+                      if (a.library != b.library) {
+                        return a.library < b.library;
+                      }
+                      return a.ordinal < b.ordinal;
+                    });
+
+  if (kernel_state_->has_guest_fault()) {
+    const kernel::GuestFaultSummary fault = kernel_state_->guest_fault();
+    report.crashed = true;
+    const auto sym = a64_backend_->symbol_table().LookupHostPc(fault.host_pc);
+    report.stop_reason = "guest_fault(sig=" + std::to_string(fault.signal_number) +
+                         ",guest=" + FormatHex32(fault.guest_addr) +
+                         ",tid=" + std::to_string(fault.thread_id);
+    if (sym.has_value()) {
+      report.stop_reason += ",fn=" + FormatHex32(sym->guest_addr);
+    }
+    report.stop_reason.push_back(')');
+  }
+
+  telemetry_.SetGuestThreadsActive(0U);
+  telemetry_.SetCompiledFunctions(report.compiled_functions);
+  telemetry_.SetSwapCount(report.swaps);
+  telemetry_.SetVBlankCount(report.vblanks);
+  telemetry_.SetAudioFrames(report.audio_frames);
+  telemetry_.SetUnimplementedOrdinals(report.unimplemented_ordinals.size());
+
+  report.ok = true;
+  return report;
+}
+
+TelemetrySnapshot Emulator::CaptureTelemetry() const noexcept {
+  return telemetry_.Capture(graphics_system_.get(), audio_system_.get());
+}
 
 std::span<const std::string_view> Emulator::LinkedModules() noexcept {
   static const std::array<std::string_view, 14> modules = {
-      xmetal::base::ModuleName(),       xmetal::memory::ModuleName(),
-      xmetal::cpu::hir::ModuleName(),   xmetal::cpu::ppc::ModuleName(),
-      xmetal::cpu::a64::ModuleName(),   xmetal::cpu::aot::ModuleName(),
-      xmetal::vfs::ModuleName(),        xmetal::gpu::ModuleName(),
-      xmetal::gpu::ucode::ModuleName(), xmetal::gpu::metal4::ModuleName(),
-      xmetal::apu::ModuleName(),        xmetal::hid::ModuleName(),
-      xmetal::kernel::ModuleName(),     ModuleName(),
+      base::ModuleName(),        memory::ModuleName(),   cpu::hir::ModuleName(),
+      cpu::ppc::ModuleName(),    cpu::a64::ModuleName(), cpu::aot::ModuleName(),
+      vfs::ModuleName(),         gpu::ModuleName(),      gpu::ucode::ModuleName(),
+      gpu::metal4::ModuleName(), apu::ModuleName(),      hid::ModuleName(),
+      kernel::ModuleName(),      ModuleName(),
   };
   return modules;
 }

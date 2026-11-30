@@ -1,0 +1,314 @@
+// Copyright (c) 2026 X-Metal Contributors
+// SPDX-License-Identifier: BSD-3-Clause
+
+#include "xmetal/base/clock.h"
+#include "xmetal/base/logging.h"
+#include "xmetal/base/threading.h"
+#include "xmetal/gpu/common/graphics_system.h"
+#include "xmetal/memory/dirty_tracker.h"
+#include "xmetal/memory/memory.h"
+
+#include <algorithm>
+#include <chrono>
+#include <system_error>
+#include <utility>
+
+namespace xmetal::gpu {
+
+namespace {
+
+constexpr std::uint32_t max_ring_buffer_log2_size = 27U;
+constexpr std::uint32_t min_vblank_interval_us = 100U;
+
+bool CanWriteGuestWord(const xmetal::memory::Memory& memory, std::uint32_t guest_addr,
+                       std::uint32_t* out_resolved_addr) noexcept {
+  if (!memory.IsInitialized() || guest_addr == 0U || guest_addr > 0xFFFFFFFCU) {
+    return false;
+  }
+
+  if (xmetal::memory::Memory::IsPhysicalMirrorAddress(guest_addr)) {
+    *out_resolved_addr = guest_addr;
+    return true;
+  }
+
+  // Check if guest_addr points to an allocated writable virtual page (both start and end bytes).
+  const auto& shadow = memory.shadow_page_table();
+  const auto first_entry = shadow.LoadAddress(guest_addr);
+  const auto last_entry = shadow.LoadAddress(guest_addr + 3U);
+  if (first_entry.IsAllocated() && first_entry.IsWritable() && !first_entry.IsGuard() &&
+      last_entry.IsAllocated() && last_entry.IsWritable() && !last_entry.IsGuard()) {
+    *out_resolved_addr = guest_addr;
+    return true;
+  }
+
+  // Xbox 360 VdEnableRingBufferRPtrWriteBack typically passes a raw 29-bit physical address
+  // (< 512 MiB) obtained from MmGetPhysicalAddress(). Route to the 0xA0000000 physical mirror so
+  // both physical-backing readers and guest mirror reads observe the BE writeback safely.
+  if (guest_addr <= (static_cast<std::uint32_t>(xmetal::memory::physical_ram_size) - 4U)) {
+    *out_resolved_addr = xmetal::memory::Memory::PhysicalToVirtualMirror(
+        guest_addr, xmetal::memory::PhysicalMirror::kMirror64K);
+    return true;
+  }
+
+  return false;
+}
+
+}  // namespace
+
+NullGraphicsSystem::NullGraphicsSystem(NullGraphicsConfig config) noexcept : config_(config) {
+  if (config_.vblank_interval_us < min_vblank_interval_us) {
+    config_.vblank_interval_us = min_vblank_interval_us;
+  }
+}
+
+NullGraphicsSystem::~NullGraphicsSystem() {
+  Shutdown();
+}
+
+bool NullGraphicsSystem::Initialize(xmetal::memory::Memory* memory) {
+  if (initialized_.load(std::memory_order_acquire)) {
+    Shutdown();
+  }
+
+  {
+    std::scoped_lock lock(state_mutex_);
+    memory_ = memory;
+    gpu_write_back_ptr_ = 0U;
+    rb_base_ = 0U;
+    rb_log2_size_ = 0U;
+    rptr_writeback_ptr_ = 0U;
+    rptr_writeback_block_log2_ = 0U;
+    write_pointer_.store(0U, std::memory_order_relaxed);
+    read_pointer_.store(0U, std::memory_order_relaxed);
+    last_swap_info_ = SwapEventInfo{};
+    swap_count_.store(0U, std::memory_order_relaxed);
+    vblank_count_.store(0U, std::memory_order_relaxed);
+  }
+
+  initialized_.store(true, std::memory_order_release);
+
+  if (config_.enable_vblank_thread) {
+    StartVBlankThread();
+  }
+  return true;
+}
+
+void NullGraphicsSystem::Shutdown() {
+  StopVBlankThread();
+  initialized_.store(false, std::memory_order_release);
+
+  {
+    VBlankCallback cleared_cb;
+    std::scoped_lock cb_lock(callback_mutex_);
+    cleared_cb = std::move(interrupt_callback_);
+  }
+
+  std::scoped_lock state_lock(state_mutex_);
+  memory_ = nullptr;
+  rptr_writeback_ptr_ = 0U;
+  rptr_writeback_block_log2_ = 0U;
+}
+
+bool NullGraphicsSystem::InitializeEngines(std::uint32_t gpu_write_back_ptr, std::uint32_t rb_base,
+                                           std::uint32_t rb_log2_size) {
+  if (!InitializeRingBuffer(rb_base, rb_log2_size)) {
+    return false;
+  }
+
+  std::scoped_lock lock(state_mutex_);
+  gpu_write_back_ptr_ = gpu_write_back_ptr;
+  return true;
+}
+
+bool NullGraphicsSystem::InitializeRingBuffer(std::uint32_t rb_base, std::uint32_t rb_log2_size) {
+  if (rb_log2_size > max_ring_buffer_log2_size) {
+    return false;
+  }
+
+  std::scoped_lock lock(state_mutex_);
+  rb_base_ = rb_base;
+  rb_log2_size_ = rb_log2_size;
+  write_pointer_.store(0U, std::memory_order_release);
+  read_pointer_.store(0U, std::memory_order_release);
+  WriteBackReadPointerLocked(0U);
+  return true;
+}
+
+void NullGraphicsSystem::EnableReadPointerWriteBack(std::uint32_t ptr,
+                                                    std::uint32_t block_size_log2) {
+  std::scoped_lock lock(state_mutex_);
+  rptr_writeback_ptr_ = ptr;
+  rptr_writeback_block_log2_ = block_size_log2;
+  WriteBackReadPointerLocked(read_pointer_.load(std::memory_order_acquire));
+}
+
+void NullGraphicsSystem::UpdateWritePointer(std::uint32_t wptr) {
+  std::scoped_lock lock(state_mutex_);
+  write_pointer_.store(wptr, std::memory_order_release);
+  // Immediately consume all ring-buffer packets so guest spin-waits on rptr never hang.
+  read_pointer_.store(wptr, std::memory_order_release);
+  WriteBackReadPointerLocked(wptr);
+}
+
+std::uint32_t NullGraphicsSystem::GetReadPointer() const noexcept {
+  return read_pointer_.load(std::memory_order_acquire);
+}
+
+SwapEventInfo NullGraphicsSystem::Swap(std::uint32_t frontbuffer_ptr, std::uint32_t width,
+                                       std::uint32_t height) {
+  const std::uint64_t next_count = swap_count_.fetch_add(1U, std::memory_order_acq_rel) + 1U;
+  const SwapEventInfo info{
+      .frontbuffer_ptr = frontbuffer_ptr,
+      .frontbuffer_width = width,
+      .frontbuffer_height = height,
+      .swap_count = next_count,
+      .timestamp_ns = xmetal::base::QueryHostUptimeNs(),
+  };
+
+  {
+    std::scoped_lock lock(state_mutex_);
+    last_swap_info_ = info;
+  }
+  return info;
+}
+
+SwapEventInfo NullGraphicsSystem::LastSwapInfo() const noexcept {
+  std::scoped_lock lock(state_mutex_);
+  return last_swap_info_;
+}
+
+DisplayMode NullGraphicsSystem::GetCurrentDisplayMode() const noexcept {
+  std::scoped_lock lock(state_mutex_);
+  return display_mode_;
+}
+
+void NullGraphicsSystem::SetDisplayMode(const DisplayMode& mode) {
+  std::scoped_lock lock(state_mutex_);
+  display_mode_ = mode;
+}
+
+void NullGraphicsSystem::SetInterruptCallback(VBlankCallback cb) {
+  std::scoped_lock lock(callback_mutex_);
+  interrupt_callback_ = std::move(cb);
+}
+
+std::uint64_t NullGraphicsSystem::swap_count() const noexcept {
+  return swap_count_.load(std::memory_order_acquire);
+}
+
+std::uint64_t NullGraphicsSystem::vblank_count() const noexcept {
+  return vblank_count_.load(std::memory_order_acquire);
+}
+
+std::string_view NullGraphicsSystem::BackendName() const noexcept {
+  return "null";
+}
+
+void NullGraphicsSystem::StartVBlankThread() {
+  std::scoped_lock lock(vblank_mutex_);
+  if (vblank_running_) {
+    return;
+  }
+  vblank_stop_requested_ = false;
+  vblank_running_ = true;
+  vblank_thread_ =
+      xmetal::base::SpawnThread(xmetal::base::ThreadRole::kBackgroundIo, "xmetal-null-vblank",
+                                [this]() { VBlankThreadMain(); });
+}
+
+void NullGraphicsSystem::StopVBlankThread() noexcept {
+  std::thread thread_to_join;
+  {
+    std::scoped_lock lock(vblank_mutex_);
+    if (!vblank_running_ && !vblank_thread_.joinable()) {
+      return;
+    }
+    vblank_stop_requested_ = true;
+    thread_to_join = std::move(vblank_thread_);
+    vblank_running_ = false;
+  }
+  vblank_cv_.notify_all();
+
+  if (thread_to_join.joinable()) {
+    try {
+      thread_to_join.join();
+    } catch (const std::system_error& err) {
+      XMETAL_LOG_ERROR(xmetal::base::LogCategory::kGpu,
+                       "NullGraphicsSystem: failed to join VBlank thread: {}", err.what());
+    }
+  }
+}
+
+void NullGraphicsSystem::TriggerVBlank() {
+  vblank_count_.fetch_add(1U, std::memory_order_acq_rel);
+
+  VBlankCallback cb;
+  {
+    std::scoped_lock lock(callback_mutex_);
+    cb = interrupt_callback_;
+  }
+  if (cb) {
+    cb(config_.vblank_source, config_.vblank_cpu);
+  }
+}
+
+bool NullGraphicsSystem::IsVBlankThreadRunning() const noexcept {
+  std::scoped_lock lock(vblank_mutex_);
+  return vblank_running_;
+}
+
+std::uint32_t NullGraphicsSystem::gpu_write_back_ptr() const noexcept {
+  std::scoped_lock lock(state_mutex_);
+  return gpu_write_back_ptr_;
+}
+
+std::uint32_t NullGraphicsSystem::ring_buffer_base() const noexcept {
+  std::scoped_lock lock(state_mutex_);
+  return rb_base_;
+}
+
+std::uint32_t NullGraphicsSystem::ring_buffer_log2_size() const noexcept {
+  std::scoped_lock lock(state_mutex_);
+  return rb_log2_size_;
+}
+
+std::uint32_t NullGraphicsSystem::read_pointer_writeback_ptr() const noexcept {
+  std::scoped_lock lock(state_mutex_);
+  return rptr_writeback_ptr_;
+}
+
+void NullGraphicsSystem::WriteBackReadPointerLocked(std::uint32_t rptr) noexcept {
+  if (memory_ == nullptr || rptr_writeback_ptr_ == 0U) {
+    return;
+  }
+
+  std::uint32_t resolved_addr = 0U;
+  if (!CanWriteGuestWord(*memory_, rptr_writeback_ptr_, &resolved_addr)) {
+    return;
+  }
+  memory_->Write<std::uint32_t>(resolved_addr, rptr);
+}
+
+void NullGraphicsSystem::VBlankThreadMain() {
+  const auto interval = std::chrono::microseconds(config_.vblank_interval_us);
+  auto next_tick = std::chrono::steady_clock::now() + interval;
+
+  for (;;) {
+    {
+      std::unique_lock lock(vblank_mutex_);
+      if (vblank_cv_.wait_until(lock, next_tick, [this]() { return vblank_stop_requested_; })) {
+        return;
+      }
+    }
+
+    TriggerVBlank();
+
+    const auto now = std::chrono::steady_clock::now();
+    next_tick += interval;
+    if (next_tick < now) {
+      next_tick = now + interval;
+    }
+  }
+}
+
+}  // namespace xmetal::gpu

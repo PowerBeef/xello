@@ -7,10 +7,6 @@
 
 namespace xmetal::apu {
 
-std::string_view NullAudioSystem::BackendName() const noexcept {
-  return "null";
-}
-
 std::string_view ModuleName() noexcept {
   (void)xmetal::memory::ModuleName();
   return "xmetal-apu";

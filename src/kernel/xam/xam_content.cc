@@ -1,0 +1,581 @@
+// Copyright (c) 2026 X-Metal Contributors
+// SPDX-License-Identifier: BSD-3-Clause
+
+#include "xmetal/kernel/content_manager.h"
+#include "xmetal/kernel/hle_abi.h"
+#include "xmetal/kernel/kernel_state.h"
+#include "xmetal/kernel/xam.h"
+
+#include "xam_internal.h"
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace xmetal::kernel::xam {
+
+namespace {
+
+[[nodiscard]] ContentPackageInfo ReadGuestContentData(const memory::Memory& memory,
+                                                      std::uint32_t content_data_ptr) {
+  GuestXContentData raw{};
+  memory.CopyFromGuest(&raw, content_data_ptr, sizeof(raw));
+
+  ContentPackageInfo info{};
+  info.device_id = raw.device_id.Value();
+  info.content_type = raw.content_type.Value();
+  info.display_name = detail::DecodeUtf16BeBuffer(raw.display_name, content_max_display_name_chars);
+  const std::size_t fname_len = ::strnlen(raw.file_name, content_max_file_name_chars);
+  info.file_name.assign(raw.file_name, fname_len);
+  return info;
+}
+
+void WriteGuestContentData(memory::Memory& memory, std::uint32_t dst_addr,
+                           const ContentPackageInfo& info) {
+  GuestXContentData raw{};
+  raw.device_id = info.device_id;
+  raw.content_type = info.content_type;
+  (void)detail::EncodeUtf16BeBuffer(raw.display_name, content_max_display_name_chars,
+                                    info.display_name);
+  const std::size_t copy_len = std::min(info.file_name.size(), content_max_file_name_chars);
+  if (copy_len > 0U) {
+    std::memcpy(raw.file_name, info.file_name.data(), copy_len);
+  }
+  memory.CopyToGuest(dst_addr, &raw, sizeof(raw));
+}
+
+void WriteGuestDeviceData(memory::Memory& memory, std::uint32_t dst_addr,
+                          const StorageDeviceInfo& info) {
+  GuestXDeviceData raw{};
+  raw.device_id = info.device_id;
+  raw.device_type = info.device_type;
+  raw.total_bytes = info.total_bytes;
+  raw.free_bytes = info.free_bytes;
+  (void)detail::EncodeUtf16BeBuffer(raw.friendly_name, content_max_display_name_chars,
+                                    info.friendly_name);
+  memory.CopyToGuest(dst_addr, &raw, sizeof(raw));
+}
+
+[[nodiscard]] std::uint64_t ResolveUserXuid(KernelState& ks, std::uint32_t user_index) {
+  const ProfileManager& pm = GetXamState(ks).profile_manager();
+  if (user_index == user_index_any) {
+    for (std::uint32_t i = 0U; i < max_user_slots; ++i) {
+      if (const auto prof = pm.GetProfile(i); prof.has_value()) {
+        return prof->xuid;
+      }
+    }
+    return default_offline_xuid_base;
+  }
+  if (const auto prof = pm.GetProfile(user_index); prof.has_value()) {
+    return prof->xuid;
+  }
+  return 0ULL;
+}
+
+class XContentEnumerator final : public detail::XEnumerator {
+ public:
+  XContentEnumerator(KernelState* ks, std::vector<ContentPackageInfo> items,
+                     std::uint32_t max_items)
+      : XEnumerator(ks, Kind::kContent, std::max(1U, max_items),
+                    static_cast<std::uint32_t>(sizeof(GuestXContentData))),
+        items_(std::move(items)) {}
+
+  std::uint32_t WriteNextBatch(memory::Memory& memory, std::uint32_t buffer_ptr,
+                               std::uint32_t buffer_size, std::uint32_t* out_count) override {
+    std::scoped_lock lock(enum_mutex_);
+    if (out_count != nullptr) {
+      *out_count = 0U;
+    }
+    if (cursor_ >= items_.size()) {
+      return x_error_no_more_files;
+    }
+    if (buffer_ptr == 0U || buffer_size < sizeof(GuestXContentData)) {
+      return x_error_insufficient_buffer;
+    }
+
+    const std::size_t remaining = items_.size() - cursor_;
+    const std::size_t max_by_buf = buffer_size / sizeof(GuestXContentData);
+    const std::size_t count =
+        std::min({remaining, static_cast<std::size_t>(items_per_enumerate_), max_by_buf});
+    if (count == 0U) {
+      return x_error_insufficient_buffer;
+    }
+
+    for (std::size_t i = 0U; i < count; ++i) {
+      const std::uint32_t dst =
+          buffer_ptr + static_cast<std::uint32_t>(i * sizeof(GuestXContentData));
+      WriteGuestContentData(memory, dst, items_[cursor_ + i]);
+    }
+    cursor_ += count;
+    if (out_count != nullptr) {
+      *out_count = static_cast<std::uint32_t>(count);
+    }
+    return x_error_success;
+  }
+
+ private:
+  std::vector<ContentPackageInfo> items_;
+};
+
+class XDeviceEnumerator final : public detail::XEnumerator {
+ public:
+  XDeviceEnumerator(KernelState* ks, std::vector<StorageDeviceInfo> devices,
+                    std::uint32_t max_items)
+      : XEnumerator(ks, Kind::kDevice, std::max(1U, max_items),
+                    static_cast<std::uint32_t>(sizeof(GuestXDeviceData))),
+        devices_(std::move(devices)) {}
+
+  std::uint32_t WriteNextBatch(memory::Memory& memory, std::uint32_t buffer_ptr,
+                               std::uint32_t buffer_size, std::uint32_t* out_count) override {
+    std::scoped_lock lock(enum_mutex_);
+    if (out_count != nullptr) {
+      *out_count = 0U;
+    }
+    if (cursor_ >= devices_.size()) {
+      return x_error_no_more_files;
+    }
+    if (buffer_ptr == 0U || buffer_size < sizeof(GuestXDeviceData)) {
+      return x_error_insufficient_buffer;
+    }
+    const std::size_t remaining = devices_.size() - cursor_;
+    const std::size_t max_by_buf = buffer_size / sizeof(GuestXDeviceData);
+    const std::size_t count =
+        std::min({remaining, static_cast<std::size_t>(items_per_enumerate_), max_by_buf});
+    for (std::size_t i = 0U; i < count; ++i) {
+      const std::uint32_t dst =
+          buffer_ptr + static_cast<std::uint32_t>(i * sizeof(GuestXDeviceData));
+      WriteGuestDeviceData(memory, dst, devices_[cursor_ + i]);
+    }
+    cursor_ += count;
+    if (out_count != nullptr) {
+      *out_count = static_cast<std::uint32_t>(count);
+    }
+    return x_error_success;
+  }
+
+ private:
+  std::vector<StorageDeviceInfo> devices_;
+};
+
+void HandleContentCreateCommon(KernelState& ks, cpu::ppc::PPCContext& ctx, std::uint32_t user_index,
+                               std::uint32_t root_name_ptr, std::uint32_t content_data_ptr,
+                               std::uint32_t flags, std::uint32_t disposition_ptr,
+                               std::uint32_t license_mask_ptr, std::uint32_t overlapped_ptr) {
+  const auto finish = [&](std::uint32_t err) {
+    if (overlapped_ptr != 0U) {
+      CompleteOverlapped(ks, overlapped_ptr, err, err, 0U);
+      ReturnU32(ctx, x_error_io_pending);
+    } else {
+      ReturnU32(ctx, err);
+    }
+  };
+
+  if (root_name_ptr == 0U || content_data_ptr == 0U || ks.memory() == nullptr ||
+      !ks.memory()->IsInitialized()) {
+    finish(x_error_invalid_parameter);
+    return;
+  }
+
+  const std::string root_name = ReadGuestString(*ks.memory(), root_name_ptr, 128U);
+  const ContentPackageInfo info = ReadGuestContentData(*ks.memory(), content_data_ptr);
+  const std::uint64_t user_xuid = ResolveUserXuid(ks, user_index);
+
+  XamState& xam = GetXamState(ks);
+  std::uint32_t disposition = content_disposition_existing;
+  const std::uint32_t err = xam.content_manager().CreateContent(
+      user_index, user_xuid, ks.title_id(), root_name, info, flags, &disposition);
+
+  if (err == x_error_success) {
+    if (disposition_ptr != 0U) {
+      ks.memory()->Write<std::uint32_t>(disposition_ptr, disposition);
+    }
+    if (license_mask_ptr != 0U) {
+      ks.memory()->Write<std::uint32_t>(license_mask_ptr, xam.content_manager().license_mask());
+    }
+  }
+  finish(err);
+}
+
+// Ordinal 0x024E (590): XamCreateEnumeratorHandle(user_index, app_id, open_msg, close_msg,
+//                                                 extra_size, item_count, flags, out_handle_ptr)
+void XamCreateEnumeratorHandle_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t extra_size = ArgU32(ctx, 4U);
+  const std::uint32_t item_count = std::max(1U, ArgU32(ctx, 5U));
+  const std::uint32_t out_handle_ptr = ArgGuestAddr(ctx, 7U);
+
+  if (out_handle_ptr == 0U || ks.memory() == nullptr || !ks.memory()->IsInitialized()) {
+    ReturnU32(ctx, x_error_invalid_parameter);
+    return;
+  }
+
+  auto enumerator = MakeObject<detail::XEnumerator>(&ks, detail::XEnumerator::Kind::kGeneric,
+                                                    item_count, 0U, extra_size);
+  if (extra_size > 0U && enumerator->EnsurePrivateBuffer() == 0U) {
+    ReturnU32(ctx, x_error_not_enough_memory);
+    return;
+  }
+
+  std::uint32_t handle = x_invalid_handle_value;
+  if (ks.object_table().AddHandle(enumerator, &handle) != x_status_success) {
+    ReturnU32(ctx, x_error_not_enough_memory);
+    return;
+  }
+
+  ks.memory()->Write<std::uint32_t>(out_handle_ptr, handle);
+  ReturnU32(ctx, x_error_success);
+}
+
+// Ordinal 0x024F (591): XamGetPrivateEnumStructureFromHandle(handle, out_ptr)
+void XamGetPrivateEnumStructureFromHandle_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t handle = ArgU32(ctx, 0U);
+  const std::uint32_t out_ptr = ArgGuestAddr(ctx, 1U);
+
+  if (out_ptr == 0U || ks.memory() == nullptr || !ks.memory()->IsInitialized()) {
+    ReturnU32(ctx, x_error_invalid_parameter);
+    return;
+  }
+
+  ObjectRef<XObject> obj = ks.object_table().LookupObject(handle);
+  auto* enumerator = dynamic_cast<detail::XEnumerator*>(obj.Get());
+  if (enumerator == nullptr) {
+    ReturnU32(ctx, x_error_invalid_handle);
+    return;
+  }
+
+  ks.memory()->Write<std::uint32_t>(out_ptr, enumerator->EnsurePrivateBuffer());
+  ReturnU32(ctx, x_error_success);
+}
+
+// Ordinal 0x0250 (592): XamEnumerate(handle, flags, buffer_ptr, buffer_size, items_returned_ptr,
+//                                    overlapped_ptr)
+void XamEnumerate_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t handle = ArgU32(ctx, 0U);
+  const std::uint32_t flags = ArgU32(ctx, 1U);
+  (void)flags;
+  const std::uint32_t buffer_ptr = ArgGuestAddr(ctx, 2U);
+  const std::uint32_t buffer_size = ArgU32(ctx, 3U);
+  const std::uint32_t items_returned_ptr = ArgGuestAddr(ctx, 4U);
+  const std::uint32_t overlapped_ptr = ArgGuestAddr(ctx, 5U);
+
+  const auto finish = [&](std::uint32_t err, std::uint32_t items_written) {
+    if (overlapped_ptr != 0U) {
+      CompleteOverlapped(ks, overlapped_ptr, err, err, items_written);
+      ReturnU32(ctx, x_error_io_pending);
+    } else {
+      if (items_returned_ptr != 0U && ks.memory() != nullptr && ks.memory()->IsInitialized()) {
+        ks.memory()->Write<std::uint32_t>(items_returned_ptr, items_written);
+      }
+      ReturnU32(ctx, err);
+    }
+  };
+
+  if (ks.memory() == nullptr || !ks.memory()->IsInitialized()) {
+    finish(x_error_invalid_parameter, 0U);
+    return;
+  }
+
+  ObjectRef<XObject> obj = ks.object_table().LookupObject(handle);
+  auto* enumerator = dynamic_cast<detail::XEnumerator*>(obj.Get());
+  if (enumerator == nullptr) {
+    finish(x_error_invalid_handle, 0U);
+    return;
+  }
+
+  std::uint32_t count = 0U;
+  const std::uint32_t err =
+      enumerator->WriteNextBatch(*ks.memory(), buffer_ptr, buffer_size, &count);
+  finish(err, count);
+}
+
+// Ordinal 0x0258 (600): XamContentCreate
+void XamContentCreate_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  HandleContentCreateCommon(ks, ctx, ArgU32(ctx, 0U), ArgGuestAddr(ctx, 1U), ArgGuestAddr(ctx, 2U),
+                            ArgU32(ctx, 3U), ArgGuestAddr(ctx, 4U), ArgGuestAddr(ctx, 5U),
+                            ArgGuestAddr(ctx, 6U));
+}
+
+// Ordinal 0x0259 (601): XamContentCreateEx (adds cache_size at 6, content_size at 7, overlapped at
+// 8)
+void XamContentCreateEx_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  HandleContentCreateCommon(ks, ctx, ArgU32(ctx, 0U), ArgGuestAddr(ctx, 1U), ArgGuestAddr(ctx, 2U),
+                            ArgU32(ctx, 3U), ArgGuestAddr(ctx, 4U), ArgGuestAddr(ctx, 5U),
+                            ArgGuestAddr(ctx, 8U));
+}
+
+// Ordinal 0x025A (602): XamContentClose(root_name_ptr, overlapped_ptr)
+void XamContentClose_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t root_name_ptr = ArgGuestAddr(ctx, 0U);
+  const std::uint32_t overlapped_ptr = ArgGuestAddr(ctx, 1U);
+
+  std::uint32_t err = x_error_invalid_parameter;
+  if (root_name_ptr != 0U && ks.memory() != nullptr && ks.memory()->IsInitialized()) {
+    const std::string root_name = ReadGuestString(*ks.memory(), root_name_ptr, 128U);
+    err = GetXamState(ks).content_manager().CloseContent(root_name);
+  }
+  if (overlapped_ptr != 0U) {
+    CompleteOverlapped(ks, overlapped_ptr, err, err, 0U);
+    ReturnU32(ctx, x_error_io_pending);
+    return;
+  }
+  ReturnU32(ctx, err);
+}
+
+// Ordinal 0x025B (603): XamContentDelete(user_index, content_data_ptr, overlapped_ptr)
+void XamContentDelete_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t user_index = ArgU32(ctx, 0U);
+  const std::uint32_t content_data_ptr = ArgGuestAddr(ctx, 1U);
+  const std::uint32_t overlapped_ptr = ArgGuestAddr(ctx, 2U);
+
+  std::uint32_t err = x_error_invalid_parameter;
+  if (content_data_ptr != 0U && ks.memory() != nullptr && ks.memory()->IsInitialized()) {
+    const ContentPackageInfo info = ReadGuestContentData(*ks.memory(), content_data_ptr);
+    const std::uint64_t xuid = ResolveUserXuid(ks, user_index);
+    err = GetXamState(ks).content_manager().DeleteContent(xuid, ks.title_id(), info);
+  }
+  if (overlapped_ptr != 0U) {
+    CompleteOverlapped(ks, overlapped_ptr, err, err, 0U);
+    ReturnU32(ctx, x_error_io_pending);
+    return;
+  }
+  ReturnU32(ctx, err);
+}
+
+// Ordinal 0x025C (604): XamContentCreateEnumerator(user_index, device_id, content_type,
+//                                                  content_flags, max_items, out_buf_size_ptr,
+//                                                  out_handle_ptr)
+void XamContentCreateEnumerator_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t user_index = ArgU32(ctx, 0U);
+  const std::uint32_t device_id = ArgU32(ctx, 1U);
+  const std::uint32_t content_type = ArgU32(ctx, 2U);
+  const std::uint32_t content_flags = ArgU32(ctx, 3U);
+  (void)content_flags;
+  const std::uint32_t max_items = std::max(1U, ArgU32(ctx, 4U));
+  const std::uint32_t out_buf_size_ptr = ArgGuestAddr(ctx, 5U);
+  const std::uint32_t out_handle_ptr = ArgGuestAddr(ctx, 6U);
+
+  if (out_handle_ptr == 0U || ks.memory() == nullptr || !ks.memory()->IsInitialized()) {
+    ReturnU32(ctx, x_error_invalid_parameter);
+    return;
+  }
+
+  const std::uint64_t xuid = ResolveUserXuid(ks, user_index);
+  std::vector<ContentPackageInfo> items =
+      GetXamState(ks).content_manager().ListContent(xuid, ks.title_id(), content_type, device_id);
+
+  auto enumerator = MakeObject<XContentEnumerator>(&ks, std::move(items), max_items);
+  std::uint32_t handle = x_invalid_handle_value;
+  if (ks.object_table().AddHandle(enumerator, &handle) != x_status_success) {
+    ReturnU32(ctx, x_error_not_enough_memory);
+    return;
+  }
+
+  if (out_buf_size_ptr != 0U) {
+    ks.memory()->Write<std::uint32_t>(
+        out_buf_size_ptr, max_items * static_cast<std::uint32_t>(sizeof(GuestXContentData)));
+  }
+  ks.memory()->Write<std::uint32_t>(out_handle_ptr, handle);
+  ReturnU32(ctx, x_error_success);
+}
+
+// Ordinal 0x025D (605): XamContentCreateDeviceEnumerator(content_type, content_flags, max_items,
+//                                                        out_buf_size_ptr, out_handle_ptr)
+void XamContentCreateDeviceEnumerator_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t max_items = std::max(1U, ArgU32(ctx, 2U));
+  const std::uint32_t out_buf_size_ptr = ArgGuestAddr(ctx, 3U);
+  const std::uint32_t out_handle_ptr = ArgGuestAddr(ctx, 4U);
+
+  if (out_handle_ptr == 0U || ks.memory() == nullptr || !ks.memory()->IsInitialized()) {
+    ReturnU32(ctx, x_error_invalid_parameter);
+    return;
+  }
+
+  std::vector<StorageDeviceInfo> devices;
+  if (const auto hdd = GetXamState(ks).content_manager().GetDeviceInfo(storage_device_id_hdd);
+      hdd.has_value()) {
+    devices.push_back(*hdd);
+  }
+
+  auto enumerator = MakeObject<XDeviceEnumerator>(&ks, std::move(devices), max_items);
+  std::uint32_t handle = x_invalid_handle_value;
+  if (ks.object_table().AddHandle(enumerator, &handle) != x_status_success) {
+    ReturnU32(ctx, x_error_not_enough_memory);
+    return;
+  }
+
+  if (out_buf_size_ptr != 0U) {
+    ks.memory()->Write<std::uint32_t>(
+        out_buf_size_ptr, max_items * static_cast<std::uint32_t>(sizeof(GuestXDeviceData)));
+  }
+  ks.memory()->Write<std::uint32_t>(out_handle_ptr, handle);
+  ReturnU32(ctx, x_error_success);
+}
+
+// Ordinal 0x025E (606): XamContentGetDeviceData(device_id, out_device_data_ptr)
+void XamContentGetDeviceData_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t device_id = ArgU32(ctx, 0U);
+  const std::uint32_t out_ptr = ArgGuestAddr(ctx, 1U);
+
+  if (out_ptr == 0U || ks.memory() == nullptr || !ks.memory()->IsInitialized()) {
+    ReturnU32(ctx, x_error_invalid_parameter);
+    return;
+  }
+  const auto info = GetXamState(ks).content_manager().GetDeviceInfo(device_id);
+  if (!info.has_value()) {
+    ReturnU32(ctx, x_error_device_not_connected);
+    return;
+  }
+  WriteGuestDeviceData(*ks.memory(), out_ptr, *info);
+  ReturnU32(ctx, x_error_success);
+}
+
+// Ordinal 0x025F (607): XamContentGetDeviceName(device_id, out_name_ptr, name_chars)
+void XamContentGetDeviceName_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t device_id = ArgU32(ctx, 0U);
+  const std::uint32_t out_name_ptr = ArgGuestAddr(ctx, 1U);
+  const std::uint32_t name_chars = ArgU32(ctx, 2U);
+
+  if (out_name_ptr == 0U || name_chars == 0U || ks.memory() == nullptr ||
+      !ks.memory()->IsInitialized()) {
+    ReturnU32(ctx, x_error_invalid_parameter);
+    return;
+  }
+  const auto info = GetXamState(ks).content_manager().GetDeviceInfo(device_id);
+  if (!info.has_value()) {
+    ReturnU32(ctx, x_error_device_not_connected);
+    return;
+  }
+  if (name_chars < info->friendly_name.size() + 1U) {
+    ReturnU32(ctx, x_error_insufficient_buffer);
+    return;
+  }
+  (void)detail::WriteGuestUtf16BeString(*ks.memory(), out_name_ptr, info->friendly_name,
+                                        name_chars);
+  ReturnU32(ctx, x_error_success);
+}
+
+// Ordinal 0x0262 (610): XamContentGetCreator(user_index, content_data_ptr, out_is_creator_ptr,
+//                                            out_creator_xuid_ptr, overlapped_ptr)
+void XamContentGetCreator_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t user_index = ArgU32(ctx, 0U);
+  const std::uint32_t content_data_ptr = ArgGuestAddr(ctx, 1U);
+  const std::uint32_t out_is_creator_ptr = ArgGuestAddr(ctx, 2U);
+  const std::uint32_t out_creator_xuid_ptr = ArgGuestAddr(ctx, 3U);
+  const std::uint32_t overlapped_ptr = ArgGuestAddr(ctx, 4U);
+
+  std::uint32_t err = x_error_invalid_parameter;
+  if (content_data_ptr != 0U && ks.memory() != nullptr && ks.memory()->IsInitialized()) {
+    const ContentPackageInfo info = ReadGuestContentData(*ks.memory(), content_data_ptr);
+    const std::uint64_t xuid = ResolveUserXuid(ks, user_index);
+    bool is_creator = false;
+    std::uint64_t creator_xuid = 0ULL;
+    err = GetXamState(ks).content_manager().GetCreator(xuid, ks.title_id(), info, &is_creator,
+                                                       &creator_xuid);
+    if (err == x_error_success) {
+      if (out_is_creator_ptr != 0U) {
+        ks.memory()->Write<std::uint32_t>(out_is_creator_ptr, is_creator ? 1U : 0U);
+      }
+      if (out_creator_xuid_ptr != 0U) {
+        ks.memory()->Write<std::uint64_t>(out_creator_xuid_ptr, creator_xuid);
+      }
+    }
+  }
+  if (overlapped_ptr != 0U) {
+    CompleteOverlapped(ks, overlapped_ptr, err, err, 0U);
+    ReturnU32(ctx, x_error_io_pending);
+    return;
+  }
+  ReturnU32(ctx, err);
+}
+
+// Ordinal 0x0265 (613): XamContentGetDeviceState(device_id, overlapped_ptr)
+void XamContentGetDeviceState_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t device_id = ArgU32(ctx, 0U);
+  const std::uint32_t overlapped_ptr = ArgGuestAddr(ctx, 1U);
+
+  const bool connected = GetXamState(ks).content_manager().GetDeviceInfo(device_id).has_value();
+  const std::uint32_t err = connected ? x_error_success : x_error_device_not_connected;
+  if (overlapped_ptr != 0U) {
+    CompleteOverlapped(ks, overlapped_ptr, err, err, 0U);
+    ReturnU32(ctx, x_error_io_pending);
+    return;
+  }
+  ReturnU32(ctx, err);
+}
+
+// Ordinal 0x0266 (614): XamContentGetLicenseMask(out_mask_ptr, overlapped_ptr)
+void XamContentGetLicenseMask_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t out_mask_ptr = ArgGuestAddr(ctx, 0U);
+  const std::uint32_t overlapped_ptr = ArgGuestAddr(ctx, 1U);
+
+  if (out_mask_ptr == 0U || ks.memory() == nullptr || !ks.memory()->IsInitialized()) {
+    if (overlapped_ptr != 0U) {
+      CompleteOverlapped(ks, overlapped_ptr, x_error_invalid_parameter, x_error_invalid_parameter);
+      ReturnU32(ctx, x_error_io_pending);
+    } else {
+      ReturnU32(ctx, x_error_invalid_parameter);
+    }
+    return;
+  }
+
+  ks.memory()->Write<std::uint32_t>(out_mask_ptr, GetXamState(ks).content_manager().license_mask());
+  if (overlapped_ptr != 0U) {
+    CompleteOverlapped(ks, overlapped_ptr, x_error_success, x_error_success, 0U);
+    ReturnU32(ctx, x_error_io_pending);
+    return;
+  }
+  ReturnU32(ctx, x_error_success);
+}
+
+// Ordinal 0x0267 (615): XamContentFlush(root_name_ptr, overlapped_ptr)
+void XamContentFlush_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t root_name_ptr = ArgGuestAddr(ctx, 0U);
+  const std::uint32_t overlapped_ptr = ArgGuestAddr(ctx, 1U);
+
+  std::uint32_t err = x_error_invalid_parameter;
+  if (root_name_ptr != 0U && ks.memory() != nullptr && ks.memory()->IsInitialized()) {
+    const std::string root_name = ReadGuestString(*ks.memory(), root_name_ptr, 128U);
+    err = GetXamState(ks).content_manager().FlushContent(root_name);
+  }
+  if (overlapped_ptr != 0U) {
+    CompleteOverlapped(ks, overlapped_ptr, err, err, 0U);
+    ReturnU32(ctx, x_error_io_pending);
+    return;
+  }
+  ReturnU32(ctx, err);
+}
+
+}  // namespace
+
+std::size_t RegisterXamContentExports(KernelState& ks) {
+  constexpr std::string_view lib = "xam.xex";
+  detail::RegisterHleOrdinal(ks, lib, 0x024EU, "XamCreateEnumeratorHandle",
+                             &XamCreateEnumeratorHandle_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x024FU, "XamGetPrivateEnumStructureFromHandle",
+                             &XamGetPrivateEnumStructureFromHandle_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x0250U, "XamEnumerate", &XamEnumerate_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x0258U, "XamContentCreate", &XamContentCreate_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x0259U, "XamContentCreateEx", &XamContentCreateEx_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x025AU, "XamContentClose", &XamContentClose_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x025BU, "XamContentDelete", &XamContentDelete_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x025CU, "XamContentCreateEnumerator",
+                             &XamContentCreateEnumerator_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x025DU, "XamContentCreateDeviceEnumerator",
+                             &XamContentCreateDeviceEnumerator_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x025EU, "XamContentGetDeviceData",
+                             &XamContentGetDeviceData_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x025FU, "XamContentGetDeviceName",
+                             &XamContentGetDeviceName_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x0262U, "XamContentGetCreator", &XamContentGetCreator_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x0265U, "XamContentGetDeviceState",
+                             &XamContentGetDeviceState_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x0266U, "XamContentGetLicenseMask",
+                             &XamContentGetLicenseMask_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x0267U, "XamContentFlush", &XamContentFlush_Shim);
+  return 15U;
+}
+
+}  // namespace xmetal::kernel::xam

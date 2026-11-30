@@ -1,0 +1,1262 @@
+// Copyright (c) 2026 X-Metal Contributors
+// SPDX-License-Identifier: BSD-3-Clause
+
+#include "xmetal/base/bit_ops.h"
+#include "xmetal/base/clock.h"
+#include "xmetal/base/endian.h"
+#include "xmetal/cpu/a64/a64_backend.h"
+#include "xmetal/hid/input_system.h"
+#include "xmetal/hid/xinput_state.h"
+#include "xmetal/kernel/hle_abi.h"
+#include "xmetal/kernel/kernel_state.h"
+#include "xmetal/kernel/xboxkrnl.h"
+#include "xmetal/kernel/xex_headers.h"
+#include "xmetal/memory/memory.h"
+#include "xmetal/runtime/emulator.h"
+
+#include <array>
+#include <catch2/catch_test_macros.hpp>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+namespace {
+
+namespace fs = std::filesystem;
+using xmetal::base::AlignUp;
+using xmetal::base::StoreBigEndian;
+using xmetal::base::StoreLittleEndian;
+using namespace xmetal::kernel;
+using namespace xmetal::runtime;
+
+// ============================================================================
+// Minimal Big-Endian PPC64 Instruction Encoders for Synthetic Homebrew XEX2s
+// ============================================================================
+
+[[nodiscard]] constexpr std::uint32_t PpcAddi(std::uint32_t rd, std::uint32_t ra,
+                                              std::int16_t simm) noexcept {
+  return (14U << 26U) | ((rd & 31U) << 21U) | ((ra & 31U) << 16U) |
+         (static_cast<std::uint32_t>(static_cast<std::uint16_t>(simm)));
+}
+
+[[nodiscard]] constexpr std::uint32_t PpcAddis(std::uint32_t rd, std::uint32_t ra,
+                                               std::int16_t simm) noexcept {
+  return (15U << 26U) | ((rd & 31U) << 21U) | ((ra & 31U) << 16U) |
+         (static_cast<std::uint32_t>(static_cast<std::uint16_t>(simm)));
+}
+
+[[nodiscard]] constexpr std::uint32_t PpcOri(std::uint32_t ra, std::uint32_t rs,
+                                             std::uint16_t uimm) noexcept {
+  return (24U << 26U) | ((rs & 31U) << 21U) | ((ra & 31U) << 16U) | uimm;
+}
+
+[[nodiscard]] constexpr std::uint32_t PpcOr(std::uint32_t ra, std::uint32_t rs,
+                                            std::uint32_t rb) noexcept {
+  return (31U << 26U) | ((rs & 31U) << 21U) | ((ra & 31U) << 16U) | ((rb & 31U) << 11U) |
+         (444U << 1U);
+}
+
+[[nodiscard]] constexpr std::uint32_t PpcMr(std::uint32_t rd, std::uint32_t rs) noexcept {
+  return PpcOr(rd, rs, rs);
+}
+
+[[nodiscard]] constexpr std::uint32_t PpcLwz(std::uint32_t rd, std::uint32_t ra,
+                                             std::int16_t disp) noexcept {
+  return (32U << 26U) | ((rd & 31U) << 21U) | ((ra & 31U) << 16U) |
+         (static_cast<std::uint32_t>(static_cast<std::uint16_t>(disp)));
+}
+
+[[nodiscard]] constexpr std::uint32_t PpcStw(std::uint32_t rs, std::uint32_t ra,
+                                             std::int16_t disp) noexcept {
+  return (36U << 26U) | ((rs & 31U) << 21U) | ((ra & 31U) << 16U) |
+         (static_cast<std::uint32_t>(static_cast<std::uint16_t>(disp)));
+}
+
+[[nodiscard]] constexpr std::uint32_t PpcStd(std::uint32_t rs, std::uint32_t ra,
+                                             std::int16_t disp) noexcept {
+  return (62U << 26U) | ((rs & 31U) << 21U) | ((ra & 31U) << 16U) |
+         (static_cast<std::uint32_t>(static_cast<std::uint16_t>(disp)) & 0xFFFCU);
+}
+
+[[nodiscard]] constexpr std::uint32_t PpcStdu(std::uint32_t rs, std::uint32_t ra,
+                                              std::int16_t disp) noexcept {
+  return PpcStd(rs, ra, disp) | 1U;
+}
+
+[[nodiscard]] constexpr std::uint32_t PpcLd(std::uint32_t rd, std::uint32_t ra,
+                                            std::int16_t disp) noexcept {
+  return (58U << 26U) | ((rd & 31U) << 21U) | ((ra & 31U) << 16U) |
+         (static_cast<std::uint32_t>(static_cast<std::uint16_t>(disp)) & 0xFFFCU);
+}
+
+[[nodiscard]] constexpr std::uint32_t PpcMflr(std::uint32_t rd) noexcept {
+  return (31U << 26U) | ((rd & 31U) << 21U) | (8U << 16U) | (339U << 1U);
+}
+
+[[nodiscard]] constexpr std::uint32_t PpcMtlr(std::uint32_t rs) noexcept {
+  return (31U << 26U) | ((rs & 31U) << 21U) | (8U << 16U) | (467U << 1U);
+}
+
+[[nodiscard]] constexpr std::uint32_t PpcBl(std::uint32_t pc, std::uint32_t target) noexcept {
+  const std::uint32_t delta = target - pc;
+  return (18U << 26U) | (delta & 0x03FFFFFCU) | 1U;
+}
+
+[[nodiscard]] constexpr std::uint32_t PpcB(std::uint32_t pc, std::uint32_t target) noexcept {
+  const std::uint32_t delta = target - pc;
+  return (18U << 26U) | (delta & 0x03FFFFFCU);
+}
+
+[[nodiscard]] constexpr std::uint32_t PpcCmpwi(std::uint32_t ra, std::int16_t simm) noexcept {
+  return (11U << 26U) | ((ra & 31U) << 16U) |
+         (static_cast<std::uint32_t>(static_cast<std::uint16_t>(simm)));
+}
+
+[[nodiscard]] constexpr std::uint32_t PpcBne(std::uint32_t pc, std::uint32_t target) noexcept {
+  const std::uint32_t delta = target - pc;
+  return (16U << 26U) | (4U << 21U) | (2U << 16U) | (delta & 0xFFFCU);
+}
+
+constexpr std::uint32_t ppc_blr = 0x4E800020U;
+
+struct PpcCodeWriter {
+  std::uint32_t base_va = 0U;
+  std::vector<std::uint32_t> words;
+
+  [[nodiscard]] std::uint32_t CurrentPc() const noexcept {
+    return base_va + static_cast<std::uint32_t>(words.size() * 4U);
+  }
+
+  void Emit(std::uint32_t word) { words.push_back(word); }
+
+  void LoadU32(std::uint32_t rd, std::uint32_t val) {
+    const auto hi = static_cast<std::int16_t>((val >> 16U) & 0xFFFFU);
+    const auto lo = static_cast<std::uint16_t>(val & 0xFFFFU);
+    Emit(PpcAddis(rd, 0U, hi));
+    if (lo != 0U) {
+      Emit(PpcOri(rd, rd, lo));
+    }
+  }
+
+  void Call(std::uint32_t target_va) { Emit(PpcBl(CurrentPc(), target_va)); }
+};
+
+struct SyntheticImport {
+  std::string library;
+  std::uint16_t ordinal = 0U;
+  std::uint32_t thunk_va = 0U;
+  bool is_variable = false;
+};
+
+struct PdataSpec {
+  std::uint32_t begin_rva = 0U;
+  std::uint32_t insn_count = 0U;
+};
+
+constexpr std::uint32_t k_img_base = 0x82000000U;
+constexpr std::uint32_t k_img_size = 0x6000U;
+constexpr std::uint32_t k_main_rva = 0x1000U;
+constexpr std::uint32_t k_worker_rva = 0x1800U;
+constexpr std::uint32_t k_main_va = k_img_base + k_main_rva;
+constexpr std::uint32_t k_worker_va = k_img_base + k_worker_rva;
+constexpr std::uint32_t k_data_va = k_img_base + 0x4000U;
+constexpr std::uint32_t k_rdata_va = k_img_base + 0x3000U;
+constexpr std::uint32_t k_homebrew_title_id = 0x584D0001U;
+constexpr std::uint32_t k_homebrew_media_id = 0xCAFE1234U;
+
+// Guest RAM addresses inside .data (0x82004000..0x82004FFF) inspected after homebrew execution.
+constexpr std::uint32_t k_alloc_base_va = k_data_va + 0x000U;
+constexpr std::uint32_t k_alloc_size_va = k_data_va + 0x004U;
+constexpr std::uint32_t k_file_handle_va = k_data_va + 0x008U;
+constexpr std::uint32_t k_create_iosb_va = k_data_va + 0x010U;
+constexpr std::uint32_t k_read_iosb_va = k_data_va + 0x018U;
+constexpr std::uint32_t k_read_buf_va = k_data_va + 0x020U;
+constexpr std::uint32_t k_worker1_handle_va = k_data_va + 0x060U;
+constexpr std::uint32_t k_worker1_tid_va = k_data_va + 0x064U;
+constexpr std::uint32_t k_worker1_kthread_va = k_data_va + 0x068U;
+constexpr std::uint32_t k_worker2_handle_va = k_data_va + 0x070U;
+constexpr std::uint32_t k_worker2_tid_va = k_data_va + 0x074U;
+constexpr std::uint32_t k_worker2_kthread_va = k_data_va + 0x078U;
+constexpr std::uint32_t k_qpc_t0_va = k_data_va + 0x080U;
+constexpr std::uint32_t k_qpc_t1_va = k_data_va + 0x088U;
+constexpr std::uint32_t k_signin_state_va = k_data_va + 0x090U;
+constexpr std::uint32_t k_input_status_va = k_data_va + 0x094U;
+constexpr std::uint32_t k_input_state_va = k_data_va + 0x0A0U;
+constexpr std::uint32_t k_nt_alloc_status_va = k_data_va + 0x0C0U;
+constexpr std::uint32_t k_nt_create_status_va = k_data_va + 0x0C4U;
+constexpr std::uint32_t k_nt_read_status_va = k_data_va + 0x0C8U;
+constexpr std::uint32_t k_wait1_status_va = k_data_va + 0x0CCU;
+constexpr std::uint32_t k_wait2_status_va = k_data_va + 0x0D0U;
+constexpr std::uint32_t k_worker1_out_va = k_data_va + 0x100U;
+constexpr std::uint32_t k_worker2_out_va = k_data_va + 0x120U;
+constexpr std::uint32_t k_completion_sentinel_va = k_data_va + 0x140U;
+constexpr std::uint32_t k_patch_sentinel_va = k_data_va + 0x144U;
+constexpr std::uint32_t k_ring_buf_va = k_data_va + 0x400U;
+constexpr std::uint32_t k_gpu_wb_va = k_data_va + 0x800U;
+
+// Guest RAM addresses inside .rdata (0x82003400+).
+constexpr std::uint32_t k_ansi_str_va = k_rdata_va + 0x400U;
+constexpr std::uint32_t k_file_path_va = k_rdata_va + 0x420U;
+constexpr std::uint32_t k_obj_attr_va = k_rdata_va + 0x480U;
+constexpr std::uint32_t k_dbg_main_fmt_va = k_rdata_va + 0x500U;
+constexpr std::uint32_t k_dbg_worker_fmt_va = k_rdata_va + 0x560U;
+
+constexpr std::uint32_t k_worker_magic = 0x574F524BU;  // "WORK"
+constexpr std::uint32_t k_done_sentinel = 0x00C0FFEEU;
+constexpr std::uint32_t k_patch_orig = 0x11111111U;
+constexpr std::uint32_t k_patch_new = 0x42424242U;
+constexpr std::string_view k_hello_text = "Hello from X-Metal VFS!\n";
+
+// Wraps a 24 KiB PE32 image with XEX2 headers and import records into a valid unencrypted XEX2.
+std::vector<std::byte> WrapPeIntoXex2(std::vector<std::byte> pe,
+                                      std::vector<SyntheticImport>& imports,
+                                      const std::vector<PdataSpec>& pdatas,
+                                      std::uint32_t title_id = k_homebrew_title_id,
+                                      std::uint32_t media_id = k_homebrew_media_id) {
+  auto* pe_u8 = reinterpret_cast<std::uint8_t*>(pe.data());
+
+  // DOS + PE32 headers
+  StoreLittleEndian<std::uint16_t>(pe_u8 + 0x00U, 0x5A4DU);  // "MZ"
+  constexpr std::uint32_t k_pe_off = 0x80U;
+  StoreLittleEndian<std::uint32_t>(pe_u8 + 0x3CU, k_pe_off);
+  StoreLittleEndian<std::uint32_t>(pe_u8 + k_pe_off, 0x00004550U);    // "PE\0\0"
+  StoreLittleEndian<std::uint16_t>(pe_u8 + k_pe_off + 4U, 0x01F2U);   // PowerPC BE
+  StoreLittleEndian<std::uint16_t>(pe_u8 + k_pe_off + 6U, 4U);        // 4 sections
+  StoreLittleEndian<std::uint16_t>(pe_u8 + k_pe_off + 20U, 0xE0U);    // OptionalHeader size
+  StoreLittleEndian<std::uint16_t>(pe_u8 + k_pe_off + 22U, 0x0102U);  // Executable
+
+  const std::size_t opt_off = k_pe_off + 24U;
+  StoreLittleEndian<std::uint16_t>(pe_u8 + opt_off + 0U, 0x010BU);  // PE32
+  StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 16U, k_main_rva);
+  StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 28U, k_img_base);
+  StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 56U, k_img_size);
+  StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 92U, 16U);
+
+  // DataDirectory[3] = .pdata at RVA 0x5000
+  StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 96U + (3U * 8U) + 0U, 0x5000U);
+  StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 96U + (3U * 8U) + 4U,
+                                   static_cast<std::uint32_t>(pdatas.size() * 8U));
+
+  const auto write_sec = [&](std::size_t idx, std::string_view name, std::uint32_t va,
+                             std::uint32_t sz, std::uint32_t chars) {
+    std::uint8_t* s = pe_u8 + opt_off + 0xE0U + (idx * 40U);
+    const std::size_t copy_len = std::min<std::size_t>(name.size(), 8U);
+    std::copy_n(reinterpret_cast<const std::uint8_t*>(name.data()), copy_len, s);
+    StoreLittleEndian<std::uint32_t>(s + 8U, sz);
+    StoreLittleEndian<std::uint32_t>(s + 12U, va);
+    StoreLittleEndian<std::uint32_t>(s + 16U, sz);
+    StoreLittleEndian<std::uint32_t>(s + 20U, va);
+    StoreLittleEndian<std::uint32_t>(s + 36U, chars);
+  };
+  write_sec(0U, ".text", 0x1000U, 0x2000U, 0x60000020U);   // R | X
+  write_sec(1U, ".rdata", 0x3000U, 0x1000U, 0x40000040U);  // R
+  write_sec(2U, ".data", 0x4000U, 0x1000U, 0xC0000040U);   // R | W
+  write_sec(3U, ".pdata", 0x5000U, 0x1000U, 0x40000040U);  // R
+
+  for (std::size_t i = 0U; i < pdatas.size(); ++i) {
+    std::uint8_t* p = pe_u8 + 0x5000U + (i * 8U);
+    StoreBigEndian<std::uint32_t>(p + 0U, k_img_base + pdatas[i].begin_rva);
+    const std::uint32_t packed = 1U | ((pdatas[i].insn_count & 0x3FFFFFU) << 8U) | (1U << 30U);
+    StoreBigEndian<std::uint32_t>(p + 4U, packed);
+  }
+
+  // Place import IAT slots in .rdata (0x3000+) and PPC thunks in .text (0x2000+).
+  std::vector<std::string> unique_libs;
+  const auto get_lib_idx = [&](const std::string& lib) -> std::uint16_t {
+    for (std::size_t i = 0U; i < unique_libs.size(); ++i) {
+      if (unique_libs[i] == lib) {
+        return static_cast<std::uint16_t>(i);
+      }
+    }
+    unique_libs.push_back(lib);
+    return static_cast<std::uint16_t>(unique_libs.size() - 1U);
+  };
+
+  std::vector<std::vector<std::uint32_t>> records_by_lib;
+  std::uint32_t next_iat_rva = 0x3000U;
+  std::uint32_t next_thunk_rva = 0x2000U;
+  for (SyntheticImport& imp : imports) {
+    const std::uint16_t lib_idx = get_lib_idx(imp.library);
+    if (records_by_lib.size() <= lib_idx) {
+      records_by_lib.resize(static_cast<std::size_t>(lib_idx) + 1U);
+    }
+    const std::uint32_t iat_va = k_img_base + next_iat_rva;
+    if (imp.is_variable) {
+      imp.thunk_va = iat_va;
+      StoreBigEndian<std::uint32_t>(
+          pe_u8 + next_iat_rva,
+          (0x00U << 24U) | (static_cast<std::uint32_t>(lib_idx) << 16U) | imp.ordinal);
+      records_by_lib[lib_idx].push_back(iat_va);
+      next_iat_rva += 4U;
+    } else {
+      const std::uint32_t thunk_va = k_img_base + next_thunk_rva;
+      imp.thunk_va = thunk_va;
+      StoreBigEndian<std::uint32_t>(
+          pe_u8 + next_iat_rva,
+          (0x00U << 24U) | (static_cast<std::uint32_t>(lib_idx) << 16U) | imp.ordinal);
+      StoreBigEndian<std::uint32_t>(
+          pe_u8 + next_thunk_rva,
+          (0x01U << 24U) | (static_cast<std::uint32_t>(lib_idx) << 16U) | imp.ordinal);
+      records_by_lib[lib_idx].push_back(iat_va);
+      records_by_lib[lib_idx].push_back(thunk_va);
+      next_iat_rva += 4U;
+      next_thunk_rva += 16U;
+    }
+  }
+
+  // Assemble XEX2 headers.
+  std::vector<std::byte> hdr;
+  const auto append_zeros = [&](std::size_t n) -> std::size_t {
+    const std::size_t off = hdr.size();
+    hdr.resize(off + n, std::byte{0});
+    return off;
+  };
+  const auto align_hdr = [&](std::size_t align) {
+    hdr.resize(AlignUp<std::size_t>(hdr.size(), align), std::byte{0});
+  };
+
+  constexpr std::uint32_t k_opt_count = 7U;
+  (void)append_zeros(sizeof(Xex2RawHeader) + (k_opt_count * sizeof(Xex2RawOptHeader)));
+  std::vector<Xex2OptHeader> opts;
+  const auto add_opt = [&](Xex2OptHeaderKey key, std::uint32_t val) {
+    opts.push_back(Xex2OptHeader{.key = static_cast<std::uint32_t>(key), .value = val});
+  };
+
+  // Opt 1: kBaseFileFormat (raw unencrypted)
+  align_hdr(4U);
+  const auto fmt_off = static_cast<std::uint32_t>(hdr.size());
+  (void)append_zeros(8U);
+  StoreBigEndian<std::uint32_t>(hdr.data() + fmt_off + 0U, 8U);
+  StoreBigEndian<std::uint16_t>(hdr.data() + fmt_off + 4U,
+                                static_cast<std::uint16_t>(Xex2EncryptionType::kNotEncrypted));
+  StoreBigEndian<std::uint16_t>(hdr.data() + fmt_off + 6U,
+                                static_cast<std::uint16_t>(Xex2CompressionType::kNone));
+  add_opt(Xex2OptHeaderKey::kBaseFileFormat, fmt_off);
+
+  // Opt 2..5: scalars
+  add_opt(Xex2OptHeaderKey::kEntryPoint, k_main_va);
+  add_opt(Xex2OptHeaderKey::kImageBaseAddress, k_img_base);
+  add_opt(Xex2OptHeaderKey::kDefaultStackSize, 0x20000U);
+
+  // Opt 6: kExecutionInfo
+  align_hdr(4U);
+  const auto exec_off = static_cast<std::uint32_t>(hdr.size());
+  (void)append_zeros(sizeof(Xex2RawExecutionInfo));
+  const std::uint32_t ver_raw = (2U << 28U) | (17559U << 8U);
+  StoreBigEndian<std::uint32_t>(hdr.data() + exec_off + 0x00U, media_id);
+  StoreBigEndian<std::uint32_t>(hdr.data() + exec_off + 0x04U, ver_raw);
+  StoreBigEndian<std::uint32_t>(hdr.data() + exec_off + 0x08U, ver_raw);
+  StoreBigEndian<std::uint32_t>(hdr.data() + exec_off + 0x0CU, title_id);
+  StoreBigEndian<std::uint32_t>(hdr.data() + exec_off + 0x14U, title_id);
+  add_opt(Xex2OptHeaderKey::kExecutionInfo, exec_off);
+
+  // Opt 7: kImportLibraries + OriginalPeName
+  align_hdr(4U);
+  const auto pe_name_off = static_cast<std::uint32_t>(hdr.size());
+  constexpr std::string_view pe_name = "xmetal_homebrew.exe";
+  const auto pe_name_sz =
+      AlignUp<std::uint32_t>(static_cast<std::uint32_t>(4U + pe_name.size() + 1U), 4U);
+  (void)append_zeros(pe_name_sz);
+  StoreBigEndian<std::uint32_t>(hdr.data() + pe_name_off, pe_name_sz);
+  std::memcpy(hdr.data() + pe_name_off + 4U, pe_name.data(), pe_name.size());
+  add_opt(Xex2OptHeaderKey::kOriginalPeName, pe_name_off);
+
+  align_hdr(4U);
+  const auto imp_off = static_cast<std::uint32_t>(hdr.size());
+  std::vector<std::byte> str_tbl;
+  for (const std::string& lib : unique_libs) {
+    const std::size_t off = str_tbl.size();
+    const auto padded = AlignUp<std::size_t>(lib.size() + 1U, 4U);
+    str_tbl.resize(off + padded, std::byte{0});
+    std::memcpy(str_tbl.data() + off, lib.c_str(), lib.size() + 1U);
+  }
+  std::vector<std::byte> lib_entries;
+  for (std::size_t li = 0U; li < unique_libs.size(); ++li) {
+    const auto& recs = records_by_lib[li];
+    const auto entry_sz = static_cast<std::uint32_t>(0x28U + (recs.size() * 4U));
+    const std::size_t off = lib_entries.size();
+    lib_entries.resize(off + entry_sz, std::byte{0});
+    StoreBigEndian<std::uint32_t>(lib_entries.data() + off + 0x00U, entry_sz);
+    StoreBigEndian<std::uint32_t>(lib_entries.data() + off + 0x18U, static_cast<std::uint32_t>(li));
+    StoreBigEndian<std::uint32_t>(lib_entries.data() + off + 0x1CU, ver_raw);
+    StoreBigEndian<std::uint32_t>(lib_entries.data() + off + 0x20U, ver_raw);
+    StoreBigEndian<std::uint16_t>(lib_entries.data() + off + 0x24U, static_cast<std::uint16_t>(li));
+    StoreBigEndian<std::uint16_t>(lib_entries.data() + off + 0x26U,
+                                  static_cast<std::uint16_t>(recs.size()));
+    for (std::size_t r = 0U; r < recs.size(); ++r) {
+      StoreBigEndian<std::uint32_t>(lib_entries.data() + off + 0x28U + (r * 4U), recs[r]);
+    }
+  }
+  const auto imp_total = static_cast<std::uint32_t>(12U + str_tbl.size() + lib_entries.size());
+  (void)append_zeros(imp_total);
+  StoreBigEndian<std::uint32_t>(hdr.data() + imp_off + 0U, imp_total);
+  StoreBigEndian<std::uint32_t>(hdr.data() + imp_off + 4U,
+                                static_cast<std::uint32_t>(str_tbl.size()));
+  StoreBigEndian<std::uint32_t>(hdr.data() + imp_off + 8U,
+                                static_cast<std::uint32_t>(unique_libs.size()));
+  if (!str_tbl.empty()) {
+    std::memcpy(hdr.data() + imp_off + 12U, str_tbl.data(), str_tbl.size());
+  }
+  if (!lib_entries.empty()) {
+    std::memcpy(hdr.data() + imp_off + 12U + str_tbl.size(), lib_entries.data(),
+                lib_entries.size());
+  }
+  add_opt(Xex2OptHeaderKey::kImportLibraries, imp_off);
+  REQUIRE(opts.size() == k_opt_count);
+
+  // SecurityInfo
+  align_hdr(16U);
+  const auto sec_off = static_cast<std::uint32_t>(hdr.size());
+  (void)append_zeros(sizeof(Xex2RawSecurityInfo));
+  StoreBigEndian<std::uint32_t>(hdr.data() + sec_off + 0x000U, sizeof(Xex2RawSecurityInfo));
+  StoreBigEndian<std::uint32_t>(hdr.data() + sec_off + 0x004U, k_img_size);
+  StoreBigEndian<std::uint32_t>(hdr.data() + sec_off + 0x10CU,
+                                static_cast<std::uint32_t>(Xex2ImageFlags::kPageSize4KB));
+  StoreBigEndian<std::uint32_t>(hdr.data() + sec_off + 0x110U, k_img_base);
+  StoreBigEndian<std::uint32_t>(hdr.data() + sec_off + 0x128U,
+                                static_cast<std::uint32_t>(unique_libs.size()));
+  StoreBigEndian<std::uint32_t>(hdr.data() + sec_off + 0x178U, 0xFFFFFFFFU);
+  StoreBigEndian<std::uint32_t>(hdr.data() + sec_off + 0x17CU, 0x000000FFU);
+
+  align_hdr(0x100U);
+  const auto pe_data_offset = static_cast<std::uint32_t>(hdr.size());
+
+  StoreBigEndian<std::uint32_t>(hdr.data() + 0x00U, kXex2Magic);
+  StoreBigEndian<std::uint32_t>(
+      hdr.data() + 0x04U,
+      static_cast<std::uint32_t>(Xex2ModuleFlags::kTitle | Xex2ModuleFlags::kUserMode));
+  StoreBigEndian<std::uint32_t>(hdr.data() + 0x08U, pe_data_offset);
+  StoreBigEndian<std::uint32_t>(hdr.data() + 0x10U, sec_off);
+  StoreBigEndian<std::uint32_t>(hdr.data() + 0x14U, k_opt_count);
+  for (std::size_t i = 0U; i < opts.size(); ++i) {
+    const std::size_t off = sizeof(Xex2RawHeader) + (i * sizeof(Xex2RawOptHeader));
+    StoreBigEndian<std::uint32_t>(hdr.data() + off + 0U, opts[i].key);
+    StoreBigEndian<std::uint32_t>(hdr.data() + off + 4U, opts[i].value);
+  }
+
+  hdr.insert(hdr.end(), pe.begin(), pe.end());
+  return hdr;
+}
+
+// Builds a realistic multi-threaded synthetic Xbox 360 homebrew XEX2 exercising xboxkrnl + xam.
+std::vector<std::byte> BuildFullHomebrewXex2() {
+  std::vector<SyntheticImport> imports = {
+      {.library = "xboxkrnl.exe", .ordinal = 0x00CCU, .thunk_va = 0U, .is_variable = false},  // 0
+      {.library = "xboxkrnl.exe", .ordinal = 0x00D2U, .thunk_va = 0U, .is_variable = false},  // 1
+      {.library = "xboxkrnl.exe", .ordinal = 0x00F0U, .thunk_va = 0U, .is_variable = false},  // 2
+      {.library = "xboxkrnl.exe", .ordinal = 0x00CFU, .thunk_va = 0U, .is_variable = false},  // 3
+      {.library = "xboxkrnl.exe", .ordinal = 0x000DU, .thunk_va = 0U, .is_variable = false},  // 4
+      {.library = "xboxkrnl.exe", .ordinal = 0x0110U, .thunk_va = 0U, .is_variable = false},  // 5
+      {.library = "xboxkrnl.exe", .ordinal = 0x00B0U, .thunk_va = 0U, .is_variable = false},  // 6
+      {.library = "xboxkrnl.exe", .ordinal = 0x0105U, .thunk_va = 0U, .is_variable = false},  // 7
+      {.library = "xboxkrnl.exe", .ordinal = 0x03F0U, .thunk_va = 0U, .is_variable = false},  // 8
+      {.library = "xboxkrnl.exe", .ordinal = 0x0003U, .thunk_va = 0U, .is_variable = false},  // 9
+      {.library = "xboxkrnl.exe", .ordinal = 0x01C2U, .thunk_va = 0U, .is_variable = false},  // 10
+      {.library = "xboxkrnl.exe", .ordinal = 0x01C3U, .thunk_va = 0U, .is_variable = false},  // 11
+      {.library = "xboxkrnl.exe", .ordinal = 0x025BU, .thunk_va = 0U, .is_variable = false},  // 12
+      {.library = "xam.xex", .ordinal = 0x0210U, .thunk_va = 0U, .is_variable = false},       // 13
+      {.library = "xam.xex", .ordinal = 0x0191U, .thunk_va = 0U, .is_variable = false},       // 14
+      {.library = "xboxkrnl.exe", .ordinal = 0x001AU, .thunk_va = 0U, .is_variable = false},  // 15
+      {.library = "xboxkrnl.exe", .ordinal = 0x00DCU, .thunk_va = 0U, .is_variable = false},  // 16
+  };
+
+  // Pre-assign deterministic thunk VAs matching WrapPeIntoXex2's 0x82002000 + i*16 layout.
+  const auto thunk = [&](std::size_t idx) -> std::uint32_t {
+    return k_img_base + 0x2000U + static_cast<std::uint32_t>(idx * 16U);
+  };
+
+  // --- WorkerThread(r3 = out_struct_va) at 0x82001800 ---
+  PpcCodeWriter worker{.base_va = k_worker_va, .words = {}};
+  worker.Emit(PpcMflr(0U));
+  worker.Emit(PpcStdu(1U, 1U, -0x80));
+  worker.Emit(PpcStd(0U, 1U, 0x70));
+  worker.Emit(PpcStd(31U, 1U, 0x68));
+  worker.Emit(PpcMr(31U, 3U));  // r31 = out_struct_va
+
+  // Store magic "WORK" at [r31+0], KPCR r13 at [r31+4].
+  worker.LoadU32(4U, k_worker_magic);
+  worker.Emit(PpcStw(4U, 31U, 0));
+  worker.Emit(PpcStw(13U, 31U, 4));
+
+  // KeQueryPerformanceCounter(0) -> store low32 at [r31+8].
+  worker.Emit(PpcAddi(3U, 0U, 0));
+  worker.Call(thunk(8U));
+  worker.Emit(PpcStw(3U, 31U, 8));
+
+  // DbgPrint(k_dbg_worker_fmt_va, r13)
+  worker.LoadU32(3U, k_dbg_worker_fmt_va);
+  worker.Emit(PpcMr(4U, 13U));
+  worker.Call(thunk(9U));
+
+  worker.Emit(PpcAddi(3U, 0U, 0));
+  worker.Emit(PpcLd(31U, 1U, 0x68));
+  worker.Emit(PpcLd(0U, 1U, 0x70));
+  worker.Emit(PpcAddi(1U, 1U, 0x80));
+  worker.Emit(PpcMtlr(0U));
+  worker.Emit(ppc_blr);
+
+  // --- MainThread() at 0x82001000 ---
+  PpcCodeWriter main{.base_va = k_main_va, .words = {}};
+  main.Emit(PpcMflr(0U));
+  main.Emit(PpcStdu(1U, 1U, -0xA0));
+  main.Emit(PpcStd(0U, 1U, 0x90));
+  main.Emit(PpcStd(28U, 1U, 0x80));
+  main.Emit(PpcStd(29U, 1U, 0x88));
+
+  // 1. KeQueryPerformanceCounter(0) -> store 64-bit t0 at k_qpc_t0_va.
+  main.Emit(PpcAddi(3U, 0U, 0));
+  main.Call(thunk(8U));
+  main.LoadU32(29U, k_qpc_t0_va);
+  main.Emit(PpcStd(3U, 29U, 0));
+
+  // 2. NtAllocateVirtualMemory(&alloc_base, &alloc_size, MEM_COMMIT|MEM_RESERVE, PAGE_READWRITE)
+  main.LoadU32(3U, k_alloc_base_va);
+  main.LoadU32(4U, k_alloc_size_va);
+  main.LoadU32(5U, xboxkrnl::x_mem_commit | xboxkrnl::x_mem_reserve);
+  main.LoadU32(6U, xboxkrnl::x_page_readwrite);
+  main.Call(thunk(0U));
+  main.LoadU32(29U, k_nt_alloc_status_va);
+  main.Emit(PpcStw(3U, 29U, 0));
+
+  // 3. NtCreateFile(&file_handle, GENERIC_READ, &obj_attr, &create_iosb, 0, 0, 1, FILE_OPEN,
+  //                 FILE_SYNCHRONOUS_IO_NONALERT)
+  main.LoadU32(3U, k_file_handle_va);
+  main.LoadU32(4U, xboxkrnl::x_generic_read);
+  main.LoadU32(5U, k_obj_attr_va);
+  main.LoadU32(6U, k_create_iosb_va);
+  main.Emit(PpcAddi(7U, 0U, 0));                       // alloc_size = nullptr
+  main.Emit(PpcAddi(8U, 0U, 0));                       // file_attributes = 0
+  main.Emit(PpcAddi(9U, 0U, 1));                       // share_access = FILE_SHARE_READ
+  main.Emit(PpcAddi(10U, 0U, xboxkrnl::x_file_open));  // create_disposition = FILE_OPEN
+  main.LoadU32(0U, xboxkrnl::x_file_synchronous_io_nonalert);
+  main.Emit(PpcStw(0U, 1U, 0x54));  // stack arg8 (32-bit at r1 + 0x54)
+  main.Call(thunk(1U));
+  main.LoadU32(29U, k_nt_create_status_va);
+  main.Emit(PpcStw(3U, 29U, 0));
+
+  // 4. NtReadFile(file_handle, 0, 0, 0, &read_iosb, read_buf, 64, 0)
+  main.LoadU32(29U, k_file_handle_va);
+  main.Emit(PpcLwz(3U, 29U, 0));
+  main.Emit(PpcAddi(4U, 0U, 0));
+  main.Emit(PpcAddi(5U, 0U, 0));
+  main.Emit(PpcAddi(6U, 0U, 0));
+  main.LoadU32(7U, k_read_iosb_va);
+  main.LoadU32(8U, k_read_buf_va);
+  main.Emit(PpcAddi(9U, 0U, 64));
+  main.Emit(PpcAddi(10U, 0U, 0));
+  main.Call(thunk(2U));
+  main.LoadU32(29U, k_nt_read_status_va);
+  main.Emit(PpcStw(3U, 29U, 0));
+
+  // NtClose(file_handle)
+  main.LoadU32(29U, k_file_handle_va);
+  main.Emit(PpcLwz(3U, 29U, 0));
+  main.Call(thunk(3U));
+
+  // 5. ExCreateThread x2 (worker 1 on HW cpu 1, worker 2 on HW cpu 2)
+  main.LoadU32(3U, k_worker1_handle_va);
+  main.LoadU32(4U, 0x10000U);
+  main.LoadU32(5U, k_worker1_tid_va);
+  main.Emit(PpcAddi(6U, 0U, 0));
+  main.LoadU32(7U, k_worker_va);
+  main.LoadU32(8U, k_worker1_out_va);
+  main.LoadU32(9U, 1U << 25U);  // HW thread 1
+  main.Call(thunk(4U));
+
+  main.LoadU32(3U, k_worker2_handle_va);
+  main.LoadU32(4U, 0x10000U);
+  main.LoadU32(5U, k_worker2_tid_va);
+  main.Emit(PpcAddi(6U, 0U, 0));
+  main.LoadU32(7U, k_worker_va);
+  main.LoadU32(8U, k_worker2_out_va);
+  main.LoadU32(9U, 1U << 26U);  // HW thread 2
+  main.Call(thunk(4U));
+
+  // 6. ObReferenceObjectByHandle -> KeWaitForSingleObject -> ObDereferenceObject -> NtClose (x2)
+  const auto emit_join_worker = [&](std::uint32_t handle_va, std::uint32_t kthread_va,
+                                    std::uint32_t wait_status_va) {
+    main.LoadU32(29U, handle_va);
+    main.Emit(PpcLwz(3U, 29U, 0));
+    main.Emit(PpcAddi(4U, 0U, 0));
+    main.LoadU32(5U, kthread_va);
+    main.Call(thunk(5U));
+
+    main.LoadU32(29U, kthread_va);
+    main.Emit(PpcLwz(3U, 29U, 0));
+    main.Emit(PpcAddi(4U, 0U, 0));
+    main.Emit(PpcAddi(5U, 0U, 0));
+    main.Emit(PpcAddi(6U, 0U, 0));
+    main.Emit(PpcAddi(7U, 0U, 0));
+    main.Call(thunk(6U));
+    main.LoadU32(29U, wait_status_va);
+    main.Emit(PpcStw(3U, 29U, 0));
+
+    main.LoadU32(29U, kthread_va);
+    main.Emit(PpcLwz(3U, 29U, 0));
+    main.Call(thunk(7U));
+
+    main.LoadU32(29U, handle_va);
+    main.Emit(PpcLwz(3U, 29U, 0));
+    main.Call(thunk(3U));
+  };
+  emit_join_worker(k_worker1_handle_va, k_worker1_kthread_va, k_wait1_status_va);
+  emit_join_worker(k_worker2_handle_va, k_worker2_kthread_va, k_wait2_status_va);
+
+  // 7. VdInitializeEngines + VdInitializeRingBuffer + 5x VdSwap loop!
+  main.LoadU32(3U, k_gpu_wb_va);
+  main.Call(thunk(10U));
+
+  main.LoadU32(3U, k_ring_buf_va);
+  main.Emit(PpcAddi(4U, 0U, 15));
+  main.Call(thunk(11U));
+
+  main.Emit(PpcAddi(28U, 0U, 5));
+  const std::uint32_t swap_loop_pc = main.CurrentPc();
+  main.LoadU32(3U, 0xA0010000U);
+  main.Emit(PpcAddi(4U, 0U, 0));
+  main.Emit(PpcAddi(5U, 0U, 0));
+  main.Emit(PpcAddi(6U, 0U, 0));
+  main.Emit(PpcAddi(7U, 0U, 0));
+  main.Emit(PpcAddi(8U, 0U, 0));
+  main.Call(thunk(12U));
+  main.Emit(PpcAddi(28U, 28U, -1));
+  main.Emit(PpcCmpwi(28U, 0));
+  main.Emit(PpcBne(main.CurrentPc(), swap_loop_pc));
+
+  // 8. XamUserGetSigninState(0) + XamInputGetState(0, 0, &input_state)
+  main.Emit(PpcAddi(3U, 0U, 0));
+  main.Call(thunk(13U));
+  main.LoadU32(29U, k_signin_state_va);
+  main.Emit(PpcStw(3U, 29U, 0));
+
+  main.Emit(PpcAddi(3U, 0U, 0));
+  main.Emit(PpcAddi(4U, 0U, 0));
+  main.LoadU32(5U, k_input_state_va);
+  main.Call(thunk(14U));
+  main.LoadU32(29U, k_input_status_va);
+  main.Emit(PpcStw(3U, 29U, 0));
+
+  // 9. DbgPrint summary + final KeQueryPerformanceCounter(0)
+  main.LoadU32(3U, k_dbg_main_fmt_va);
+  main.Emit(PpcAddi(4U, 0U, 5));
+  main.LoadU32(29U, k_signin_state_va);
+  main.Emit(PpcLwz(5U, 29U, 0));
+  main.Call(thunk(9U));
+
+  main.Emit(PpcAddi(3U, 0U, 0));
+  main.Call(thunk(8U));
+  main.LoadU32(29U, k_qpc_t1_va);
+  main.Emit(PpcStd(3U, 29U, 0));
+
+  // Release virtual memory cleanly so zero guest heap blocks remain.
+  main.LoadU32(3U, k_alloc_base_va);
+  main.LoadU32(4U, k_alloc_size_va);
+  main.LoadU32(5U, xboxkrnl::x_mem_release);
+  main.Call(thunk(16U));
+
+  // Mark completion sentinel and cleanly terminate title process with exit code 0!
+  main.LoadU32(4U, k_done_sentinel);
+  main.LoadU32(29U, k_completion_sentinel_va);
+  main.Emit(PpcStw(4U, 29U, 0));
+
+  main.Emit(PpcAddi(3U, 0U, 0));
+  main.Call(thunk(15U));
+
+  // Epilogue fallback if ExTerminateTitleProcess returned.
+  main.Emit(PpcAddi(3U, 0U, 0));
+  main.Emit(PpcLd(29U, 1U, 0x88));
+  main.Emit(PpcLd(28U, 1U, 0x80));
+  main.Emit(PpcLd(0U, 1U, 0x90));
+  main.Emit(PpcAddi(1U, 1U, 0xA0));
+  main.Emit(PpcMtlr(0U));
+  main.Emit(ppc_blr);
+
+  // Assemble PE32 image sections.
+  std::vector<std::byte> pe(k_img_size, std::byte{0});
+  auto* pe_u8 = reinterpret_cast<std::uint8_t*>(pe.data());
+
+  for (std::size_t i = 0U; i < main.words.size(); ++i) {
+    StoreBigEndian<std::uint32_t>(pe_u8 + k_main_rva + (i * 4U), main.words[i]);
+  }
+  for (std::size_t i = 0U; i < worker.words.size(); ++i) {
+    StoreBigEndian<std::uint32_t>(pe_u8 + k_worker_rva + (i * 4U), worker.words[i]);
+  }
+
+  // .rdata strings & OBJECT_ATTRIBUTES
+  constexpr std::string_view file_path = R"(game:\hello.txt)";
+  std::memcpy(pe_u8 + (k_file_path_va - k_img_base), file_path.data(), file_path.size());
+  StoreBigEndian<std::uint16_t>(pe_u8 + (k_ansi_str_va - k_img_base) + 0U,
+                                static_cast<std::uint16_t>(file_path.size()));
+  StoreBigEndian<std::uint16_t>(pe_u8 + (k_ansi_str_va - k_img_base) + 2U,
+                                static_cast<std::uint16_t>(file_path.size() + 1U));
+  StoreBigEndian<std::uint32_t>(pe_u8 + (k_ansi_str_va - k_img_base) + 4U, k_file_path_va);
+
+  StoreBigEndian<std::uint32_t>(pe_u8 + (k_obj_attr_va - k_img_base) + 0U, 0U);
+  StoreBigEndian<std::uint32_t>(pe_u8 + (k_obj_attr_va - k_img_base) + 4U, k_ansi_str_va);
+  StoreBigEndian<std::uint32_t>(pe_u8 + (k_obj_attr_va - k_img_base) + 8U, 0U);
+
+  constexpr std::string_view dbg_main = "X-Metal homebrew boot: swaps=%u signin=%u\n";
+  std::memcpy(pe_u8 + (k_dbg_main_fmt_va - k_img_base), dbg_main.data(), dbg_main.size());
+  constexpr std::string_view dbg_worker = "X-Metal worker done (kpcr=0x%08X)\n";
+  std::memcpy(pe_u8 + (k_dbg_worker_fmt_va - k_img_base), dbg_worker.data(), dbg_worker.size());
+
+  // .data initial values
+  StoreBigEndian<std::uint32_t>(pe_u8 + (k_alloc_base_va - k_img_base), 0U);
+  StoreBigEndian<std::uint32_t>(pe_u8 + (k_alloc_size_va - k_img_base), 0x4000U);
+  StoreBigEndian<std::uint32_t>(pe_u8 + (k_patch_sentinel_va - k_img_base), k_patch_orig);
+
+  const std::vector<PdataSpec> pdatas = {
+      {.begin_rva = k_main_rva, .insn_count = static_cast<std::uint32_t>(main.words.size())},
+      {.begin_rva = k_worker_rva, .insn_count = static_cast<std::uint32_t>(worker.words.size())},
+  };
+  return WrapPeIntoXex2(std::move(pe), imports, pdatas);
+}
+
+// Builds a minimal synthetic XEX2 containing raw PPC words at entry_point (0x82001000).
+std::vector<std::byte> BuildMinimalPpcXex2(std::span<const std::uint32_t> entry_words,
+                                           std::vector<SyntheticImport> imports = {}) {
+  std::vector<std::byte> pe(k_img_size, std::byte{0});
+  auto* pe_u8 = reinterpret_cast<std::uint8_t*>(pe.data());
+  for (std::size_t i = 0U; i < entry_words.size(); ++i) {
+    StoreBigEndian<std::uint32_t>(pe_u8 + k_main_rva + (i * 4U), entry_words[i]);
+  }
+  const std::vector<PdataSpec> pdatas = {
+      {.begin_rva = k_main_rva, .insn_count = static_cast<std::uint32_t>(entry_words.size())},
+  };
+  return WrapPeIntoXex2(std::move(pe), imports, pdatas);
+}
+
+[[nodiscard]] std::uint64_t ReadMonotonicRawNs() noexcept {
+  struct timespec ts{};
+  (void)clock_gettime(CLOCK_MONOTONIC_RAW, &ts);
+  return (static_cast<std::uint64_t>(ts.tv_sec) * 1'000'000'000ULL) +
+         static_cast<std::uint64_t>(ts.tv_nsec);
+}
+
+struct ScopedTempDir {
+  fs::path path;
+
+  explicit ScopedTempDir(std::string_view suffix)
+      : path(fs::temp_directory_path() / ("xmetal_e2e_" + std::string(suffix))) {
+    std::error_code ec;
+    fs::remove_all(path, ec);
+    fs::create_directories(path, ec);
+  }
+
+  ~ScopedTempDir() {
+    std::error_code ec;
+    fs::remove_all(path, ec);
+  }
+
+  ScopedTempDir(const ScopedTempDir&) = delete;
+  ScopedTempDir& operator=(const ScopedTempDir&) = delete;
+};
+
+void WriteBinaryFile(const fs::path& file_path, std::span<const std::byte> bytes) {
+  std::ofstream out(file_path, std::ios::out | std::ios::binary | std::ios::trunc);
+  out.write(reinterpret_cast<const char*>(bytes.data()),
+            static_cast<std::streamsize>(bytes.size()));
+  REQUIRE(out.good());
+}
+
+void WriteTextFile(const fs::path& file_path, std::string_view text) {
+  std::ofstream out(file_path, std::ios::out | std::ios::binary | std::ios::trunc);
+  out.write(text.data(), static_cast<std::streamsize>(text.size()));
+  REQUIRE(out.good());
+}
+
+}  // namespace
+
+TEST_CASE("Emulator boots multi-threaded synthetic homebrew XEX2 end-to-end",
+          "[emulator][homebrew]") {
+  ScopedTempDir tmp("homebrew");
+  const fs::path game_dir = tmp.path / "game";
+  const fs::path profiles_dir = tmp.path / "profiles";
+  const fs::path patches_dir = tmp.path / "patches";
+  fs::create_directories(game_dir);
+  fs::create_directories(profiles_dir);
+  fs::create_directories(patches_dir);
+
+  const std::vector<std::byte> xex_bytes = BuildFullHomebrewXex2();
+  WriteBinaryFile(game_dir / "default.xex", xex_bytes);
+  WriteTextFile(game_dir / "hello.txt", k_hello_text);
+
+  // Per-TitleID profile + load-time binary patch verifying profile/patcher integration.
+  WriteTextFile(profiles_dir / "584D0001.toml",
+                "title_name = \"X-Metal Synthetic Homebrew\"\n"
+                "title_id = \"584D0001\"\n"
+                "[cvars]\n"
+                "\"homebrew.test_profile_loaded\" = true\n");
+  WriteTextFile(patches_dir / "584D0001 - Homebrew.patch.toml",
+                "title_name = \"X-Metal Synthetic Homebrew\"\n"
+                "title_id = \"584D0001\"\n"
+                "[[patch]]\n"
+                "name = \"Set Patch Sentinel\"\n"
+                "is_enabled = true\n"
+                "[[patch.be32]]\n"
+                "address = 0x82004144\n"
+                "value = 0x42424242\n");
+
+  EmulatorConfig cfg{};
+  cfg.gpu_backend = GpuBackendKind::kNull;
+  cfg.audio_backend = AudioBackendKind::kNull;
+  cfg.input_backend = InputBackendKind::kNull;
+  cfg.profiles_dir = profiles_dir;
+  cfg.patches_dir = patches_dir;
+  cfg.enable_vblank_thread = true;
+  cfg.enable_audio_pump = true;
+
+  Emulator emu;
+  REQUIRE(emu.Initialize(cfg));
+  REQUIRE(emu.IsInitialized());
+
+  // Inject virtual controller buttons for XamInputGetState verification.
+  xmetal::hid::XInputGamepad pad{};
+  pad.buttons = xmetal::hid::xinput_button_a | xmetal::hid::xinput_button_start;
+  pad.left_trigger = 200U;
+  emu.input_system()->SetVirtualState(0U, pad);
+
+  const BootReport report = emu.LaunchTitle(game_dir, /*run_timeout_ms=*/5000U);
+
+  REQUIRE(report.ok);
+  CHECK_FALSE(report.crashed);
+  CHECK(report.title_id == k_homebrew_title_id);
+  CHECK(report.media_id == k_homebrew_media_id);
+  CHECK(report.entry_point == k_main_va);
+  CHECK(report.threads_created >= 3U);
+  CHECK(report.max_concurrent_threads >= 1U);
+  CHECK(report.compiled_functions >= 2U);
+  CHECK(report.hle_calls_total >= 20U);
+  CHECK(report.swaps == 5U);
+  CHECK(report.applied_patches == 1U);
+  CHECK(report.unimplemented_ordinals.empty());
+  CHECK(report.exit_code == 0U);
+  CHECK((report.stop_reason == "title_terminated" || report.stop_reason == "main_thread_exit"));
+
+  // Inspect guest RAM outputs written by JIT-compiled PPC64 code!
+  const xmetal::memory::Memory* mem = emu.memory();
+  REQUIRE(mem != nullptr);
+  CHECK(mem->Read<std::uint32_t>(k_nt_alloc_status_va) == x_status_success);
+  CHECK(mem->Read<std::uint32_t>(k_alloc_base_va) != 0U);
+  CHECK(mem->Read<std::uint32_t>(k_alloc_size_va) >= 0x4000U);
+
+  CHECK(mem->Read<std::uint32_t>(k_nt_create_status_va) == x_status_success);
+  CHECK(mem->Read<std::uint32_t>(k_nt_read_status_va) == x_status_success);
+  CHECK(mem->Read<std::uint32_t>(k_read_iosb_va + 4U) == k_hello_text.size());
+
+  std::string read_back(k_hello_text.size(), '\0');
+  mem->CopyFromGuest(read_back.data(), k_read_buf_va, read_back.size());
+  CHECK(read_back == k_hello_text);
+
+  // Verify both worker threads ran with distinct r13 KPCR addresses and joined cleanly.
+  CHECK(mem->Read<std::uint32_t>(k_wait1_status_va) == x_status_wait_0);
+  CHECK(mem->Read<std::uint32_t>(k_wait2_status_va) == x_status_wait_0);
+  CHECK(mem->Read<std::uint32_t>(k_worker1_out_va + 0U) == k_worker_magic);
+  CHECK(mem->Read<std::uint32_t>(k_worker2_out_va + 0U) == k_worker_magic);
+  const auto kpcr1 = mem->Read<std::uint32_t>(k_worker1_out_va + 4U);
+  const auto kpcr2 = mem->Read<std::uint32_t>(k_worker2_out_va + 4U);
+  CHECK(kpcr1 != 0U);
+  CHECK(kpcr2 != 0U);
+  CHECK(kpcr1 != kpcr2);
+  CHECK(mem->Read<std::uint32_t>(k_worker1_out_va + 8U) != 0U);
+  CHECK(mem->Read<std::uint32_t>(k_worker2_out_va + 8U) != 0U);
+
+  // Verify KeQueryPerformanceCounter, XAM sign-in & XAM input state.
+  const auto qpc0 = mem->Read<std::uint64_t>(k_qpc_t0_va);
+  const auto qpc1 = mem->Read<std::uint64_t>(k_qpc_t1_va);
+  CHECK(qpc0 > 0ULL);
+  CHECK(qpc1 >= qpc0);
+
+  CHECK(mem->Read<std::uint32_t>(k_signin_state_va) == 1U);
+  CHECK(mem->Read<std::uint32_t>(k_input_status_va) == 0U);
+  CHECK(mem->Read<std::uint16_t>(k_input_state_va + 4U) ==
+        (xmetal::hid::xinput_button_a | xmetal::hid::xinput_button_start));
+  CHECK(mem->Read<std::uint8_t>(k_input_state_va + 6U) == 200U);
+
+  // Verify completion sentinel and load-time binary patch.
+  CHECK(mem->Read<std::uint32_t>(k_completion_sentinel_va) == k_done_sentinel);
+  CHECK(mem->Read<std::uint32_t>(k_patch_sentinel_va) == k_patch_new);
+
+  const TelemetrySnapshot snap = emu.CaptureTelemetry();
+  CHECK(snap.title_id == k_homebrew_title_id);
+  CHECK(snap.swap_count == 5U);
+  CHECK(snap.applied_patches == 1U);
+
+  emu.Shutdown();
+  CHECK_FALSE(emu.IsInitialized());
+}
+
+TEST_CASE("Emulator runs 10 consecutive boot/shutdown cycles with zero leaked resources",
+          "[emulator][lifecycle]") {
+  ScopedTempDir tmp("lifecycle10");
+  const fs::path game_dir = tmp.path / "game";
+  fs::create_directories(game_dir);
+
+  const std::vector<std::byte> xex_bytes = BuildFullHomebrewXex2();
+  const fs::path xex_path = game_dir / "default.xex";
+  WriteBinaryFile(xex_path, xex_bytes);
+  WriteTextFile(game_dir / "hello.txt", k_hello_text);
+
+  EmulatorConfig cfg{};
+  cfg.enable_vblank_thread = true;
+  cfg.enable_audio_pump = true;
+
+  for (int cycle = 0; cycle < 10; ++cycle) {
+    Emulator emu;
+    REQUIRE(emu.Initialize(cfg));
+
+    // Alternate directory package mount and direct .xex launch across the 10 cycles!
+    const fs::path target = ((cycle % 2) == 0) ? game_dir : xex_path;
+    const BootReport report = emu.LaunchTitle(target, /*run_timeout_ms=*/5000U);
+
+    REQUIRE(report.ok);
+    CHECK_FALSE(report.crashed);
+    CHECK(report.swaps == 5U);
+    CHECK(report.threads_created >= 3U);
+    CHECK(report.unimplemented_ordinals.empty());
+
+    // After guest execution ends, all guest threads are stopped and guest handles were closed.
+    KernelState* ks = emu.kernel_state();
+    REQUIRE(ks != nullptr);
+    CHECK(ks->ActiveThreadCount() == 0U);
+    CHECK(ks->object_table().ActiveHandleCount() == 0U);
+
+    // Explicit KernelState teardown verification: 0 handles, 0 objects, 0 threads, 0 heap bytes.
+    ks->Shutdown();
+    CHECK(ks->ActiveThreadCount() == 0U);
+    CHECK(ks->RegisteredThreadCount() == 0U);
+    CHECK(ks->object_table().ActiveHandleCount() == 0U);
+    CHECK(ks->object_table().ActiveObjectCount() == 0U);
+    CHECK(ks->kernel_heap().UsedBytes() == 0U);
+    CHECK(ks->kernel_heap().AllocationCount() == 0U);
+
+    emu.Shutdown();
+    CHECK_FALSE(emu.IsInitialized());
+  }
+}
+
+TEST_CASE("KeQueryPerformanceCounter wall-clock drift stays strictly below 0.1%",
+          "[emulator][clock]") {
+  const char* long_env = std::getenv("XMETAL_LONG_CLOCK_TEST");
+  const bool run_full_60s = (long_env != nullptr && std::string_view(long_env) == "1");
+  const double measure_seconds = run_full_60s ? 60.0 : 2.5;
+
+  // Build a tiny XEX2 whose entry point calls KeQueryPerformanceCounter(0) and returns it in r3.
+  std::vector<SyntheticImport> imports = {
+      {.library = "xboxkrnl.exe",
+       .ordinal = 0x03F0U,
+       .thunk_va = 0U,
+       .is_variable = false},  // KeQueryPerformanceCounter
+  };
+  const std::uint32_t qpc_thunk = k_img_base + 0x2000U;
+
+  PpcCodeWriter code{.base_va = k_main_va, .words = {}};
+  code.Emit(PpcMflr(0U));
+  code.Emit(PpcStdu(1U, 1U, -0x40));
+  code.Emit(PpcStd(0U, 1U, 0x30));
+  code.Emit(PpcAddi(3U, 0U, 0));
+  code.Call(qpc_thunk);
+  code.LoadU32(4U, k_qpc_t0_va);
+  code.Emit(PpcStd(3U, 4U, 0));
+  code.Emit(PpcLd(0U, 1U, 0x30));
+  code.Emit(PpcAddi(1U, 1U, 0x40));
+  code.Emit(PpcMtlr(0U));
+  code.Emit(ppc_blr);
+
+  const std::vector<std::byte> xex = BuildMinimalPpcXex2(code.words, imports);
+
+  EmulatorConfig cfg{};
+  cfg.enable_vblank_thread = false;
+  cfg.enable_audio_pump = false;
+
+  Emulator emu;
+  REQUIRE(emu.Initialize(cfg));
+
+  // First boot measures guest QPC inside MAP_JIT and leaves the module mapped for direct re-query.
+  const BootReport boot = emu.LaunchXexBuffer("clock_probe.xex", xex, /*run_timeout_ms=*/2000U);
+  REQUIRE(boot.ok);
+  CHECK_FALSE(boot.crashed);
+
+  const std::uint64_t freq = xmetal::base::QueryGuestTickFrequency();
+  REQUIRE(freq == 49'875'000ULL);
+
+  // Sample t0 from guest MAP_JIT execution of KeQueryPerformanceCounter alongside
+  // CLOCK_MONOTONIC_RAW.
+  xmetal::cpu::ppc::PPCContext ctx{};
+  ctx.virtual_membase = emu.memory()->virtual_membase();
+  ctx.physical_membase = emu.memory()->physical_ram_backing_rw();
+  ctx.dirty_table_base = emu.memory()->dirty_table_base();
+  const std::uint32_t probe_stack = emu.memory()->AllocateVirtual(
+      0x10000U, xmetal::memory::host_page_size_16k, xmetal::memory::PageAccess::kReadWrite);
+  REQUIRE(probe_stack != 0U);
+  ctx.r[1] = static_cast<std::uint64_t>(probe_stack) + 0xF000ULL;
+
+  const std::uint64_t host_t0_ns = ReadMonotonicRawNs();
+  REQUIRE(emu.a64_backend()->Execute(&ctx, k_main_va));
+  const std::uint64_t guest_t0 = ctx.r[3];
+
+  std::this_thread::sleep_for(
+      std::chrono::milliseconds(static_cast<std::int64_t>(measure_seconds * 1000.0)));
+
+  const std::uint64_t host_t1_ns = ReadMonotonicRawNs();
+  REQUIRE(emu.a64_backend()->Execute(&ctx, k_main_va));
+  const std::uint64_t guest_t1 = ctx.r[3];
+
+  const double host_sec = static_cast<double>(host_t1_ns - host_t0_ns) / 1e9;
+  const double guest_sec = static_cast<double>(guest_t1 - guest_t0) / static_cast<double>(freq);
+  const double drift_pct = std::abs(guest_sec - host_sec) / host_sec * 100.0;
+
+  INFO("Measured " << host_sec << "s host vs " << guest_sec << "s guest (drift=" << drift_pct
+                   << "%)");
+  CHECK(guest_t1 > guest_t0);
+  CHECK(drift_pct < 0.1);
+
+  (void)emu.memory()->Deallocate(probe_stack);
+  emu.Shutdown();
+}
+
+TEST_CASE("Emulator handles tight PPC spin-loop timeout, guarded guest fault, and error paths",
+          "[emulator][safety]") {
+  // 1. Uninitialized LaunchTitle fails gracefully.
+  {
+    Emulator uninit;
+    const BootReport r = uninit.LaunchTitle("/nonexistent/path.xex", 100U);
+    CHECK_FALSE(r.ok);
+    CHECK(r.stop_reason == "emulator_not_initialized");
+  }
+
+  // 2. Missing path fails gracefully.
+  {
+    Emulator emu;
+    REQUIRE(emu.Initialize());
+    const BootReport r = emu.LaunchTitle("/nonexistent/xmetal_missing_title.iso", 100U);
+    CHECK_FALSE(r.ok);
+    CHECK(r.stop_reason == "path_not_found");
+    emu.Shutdown();
+  }
+
+  // 3. Tight pure-JIT PPC spin-loop (`b .`, 0 HLE calls) cancels cleanly on timeout without
+  // hanging!
+  {
+    const std::array<std::uint32_t, 1> spin_words = {
+        PpcB(k_main_va, k_main_va),  // infinite self-branch
+    };
+    const std::vector<std::byte> spin_xex = BuildMinimalPpcXex2(spin_words);
+
+    EmulatorConfig cfg{};
+    cfg.enable_vblank_thread = false;
+    cfg.enable_audio_pump = false;
+
+    Emulator emu;
+    REQUIRE(emu.Initialize(cfg));
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const BootReport r = emu.LaunchXexBuffer("spin_loop.xex", spin_xex, /*run_timeout_ms=*/120U);
+    const double wall_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+
+    CHECK(r.ok);
+    CHECK_FALSE(r.crashed);
+    CHECK(r.stop_reason == "timeout");
+    CHECK(r.compiled_functions >= 1U);
+    CHECK(wall_ms < 2000.0);
+
+    emu.Shutdown();
+  }
+
+  // 4. Guest null-page dereference is caught cleanly by A64ExceptionHandler without host crash!
+  {
+    const std::array<std::uint32_t, 3> fault_words = {
+        PpcAddi(4U, 0U, 0),  // li r4, 0 (unmapped guest page 0x00000000)
+        PpcLwz(3U, 4U, 0),   // lwz r3, 0(r4) -> guarded SIGSEGV
+        ppc_blr,
+    };
+    const std::vector<std::byte> fault_xex = BuildMinimalPpcXex2(fault_words);
+
+    EmulatorConfig cfg{};
+    cfg.enable_vblank_thread = false;
+    cfg.enable_audio_pump = false;
+
+    Emulator emu;
+    REQUIRE(emu.Initialize(cfg));
+
+    const BootReport r =
+        emu.LaunchXexBuffer("guest_fault.xex", fault_xex, /*run_timeout_ms=*/1000U);
+    CHECK(r.ok);
+    CHECK(r.crashed);
+    CHECK(r.stop_reason.starts_with("guest_fault"));
+
+    emu.Shutdown();
+  }
+}
+
+TEST_CASE("Emulator handles unimplemented imports, traps, backend fallbacks, and launch edge cases",
+          "[emulator][coverage]") {
+  CHECK(xmetal::runtime::ModuleName() == "xmetal-runtime");
+  CHECK(Emulator::LinkedModuleCount() == 14U);
+  CHECK(Emulator::LinkedModules().size() == 14U);
+
+  // 1. Unimplemented function + variable imports are stubbed safely and sorted by frequency.
+  {
+    // First 4 function thunks reside at 0x82002000, +0x10, +0x20, +0x30.
+    constexpr std::uint32_t thunk0 = k_img_base + 0x2000U;  // xam.xex @991 (called 2x)
+    constexpr std::uint32_t thunk1 = k_img_base + 0x2010U;  // xboxkrnl.exe @992 (called 1x)
+    constexpr std::uint32_t thunk2 = k_img_base + 0x2020U;  // xam.xex @990 (called 1x)
+    constexpr std::uint32_t thunk3 = k_img_base + 0x2030U;  // xam.xex @993 (called 1x)
+    std::vector<SyntheticImport> imports = {
+        {.library = "xam.xex", .ordinal = 991U, .thunk_va = 0U, .is_variable = false},
+        {.library = "xboxkrnl.exe", .ordinal = 992U, .thunk_va = 0U, .is_variable = false},
+        {.library = "xam.xex", .ordinal = 990U, .thunk_va = 0U, .is_variable = false},
+        {.library = "xam.xex", .ordinal = 993U, .thunk_va = 0U, .is_variable = false},
+        {.library = "xboxkrnl.exe", .ordinal = 994U, .thunk_va = 0U, .is_variable = true},
+    };
+
+    PpcCodeWriter w{.base_va = k_main_va, .words = {}};
+    w.Emit(PpcMflr(0U));
+    w.Emit(PpcStw(0U, 1U, 8));
+    w.Emit(PpcAddi(1U, 1U, -64));
+    w.Call(thunk0);
+    w.Call(thunk0);
+    w.Call(thunk1);
+    w.Call(thunk2);
+    w.Call(thunk3);
+    w.Emit(PpcAddi(3U, 0U, 0));
+    w.Emit(PpcAddi(1U, 1U, 64));
+    w.Emit(PpcLwz(0U, 1U, 8));
+    w.Emit(PpcMtlr(0U));
+    w.Emit(ppc_blr);
+
+    const std::vector<std::byte> xex = BuildMinimalPpcXex2(w.words, std::move(imports));
+
+    EmulatorConfig cfg{};
+    cfg.enable_vblank_thread = false;
+    cfg.enable_audio_pump = false;
+
+    Emulator emu;
+    REQUIRE(emu.Initialize(cfg));
+    const BootReport r = emu.LaunchXexBuffer("unimpl_test.xex", xex, /*run_timeout_ms=*/1000U);
+    CHECK(r.ok);
+    CHECK_FALSE(r.crashed);
+    CHECK(r.unresolved_imports == 5U);
+    REQUIRE(r.unimplemented_ordinals.size() == 4U);
+    // Highest frequency first (xam.xex @991 x2), then tie-break by library then ordinal.
+    CHECK(r.unimplemented_ordinals[0].library == "xam.xex");
+    CHECK(r.unimplemented_ordinals[0].ordinal == 991U);
+    CHECK(r.unimplemented_ordinals[0].hit_count == 2U);
+    CHECK(r.unimplemented_ordinals[1].library == "xam.xex");
+    CHECK(r.unimplemented_ordinals[1].ordinal == 990U);
+    CHECK(r.unimplemented_ordinals[2].library == "xam.xex");
+    CHECK(r.unimplemented_ordinals[2].ordinal == 993U);
+    CHECK(r.unimplemented_ordinals[3].library == "xboxkrnl.exe");
+    CHECK(r.unimplemented_ordinals[3].ordinal == 992U);
+    emu.Shutdown();
+  }
+
+  // 2. Guest PPC unconditional trap (twi 31, 0, 0) terminates thread cleanly via TrapHandler.
+  {
+    const std::array<std::uint32_t, 2> trap_words = {
+        0x0FE00000U,  // twi 31, r0, 0 (unconditional PPC trap)
+        ppc_blr,
+    };
+    const std::vector<std::byte> trap_xex = BuildMinimalPpcXex2(trap_words);
+
+    EmulatorConfig cfg{};
+    cfg.enable_vblank_thread = false;
+    cfg.enable_audio_pump = false;
+
+    Emulator emu;
+    REQUIRE(emu.Initialize(cfg));
+    const BootReport r = emu.LaunchXexBuffer("trap_test.xex", trap_xex, /*run_timeout_ms=*/1000U);
+    CHECK(r.ok);
+    CHECK_FALSE(r.crashed);
+    CHECK(r.stop_reason == "main_thread_exit");
+    emu.Shutdown();
+  }
+
+  // 3. Backend fallbacks, dlc_dir/system_update_dir config, double-Initialize, and LaunchTitle
+  //    edge cases (custom .xex name, re-launch, empty dir, corrupt XEX, uninitialized buffer).
+  {
+    ScopedTempDir tmp("edge_cases");
+    const fs::path custom_dir = tmp.path / "custom_game";
+    const fs::path empty_dir = tmp.path / "empty_game";
+    const fs::path dlc_dir = tmp.path / "dlc";
+    const fs::path sysupd_dir = tmp.path / "sysupd";
+    fs::create_directories(custom_dir);
+    fs::create_directories(empty_dir);
+    fs::create_directories(dlc_dir);
+    fs::create_directories(sysupd_dir);
+
+    const std::array<std::uint32_t, 2> trivial_words = {
+        PpcAddi(3U, 0U, 0),
+        ppc_blr,
+    };
+    const std::vector<std::byte> trivial_xex = BuildMinimalPpcXex2(trivial_words);
+    const fs::path custom_xex_path = custom_dir / "MyGame.XEX";
+    WriteBinaryFile(custom_xex_path, trivial_xex);
+
+    const fs::path corrupt_xex_path = tmp.path / "corrupt.xex";
+    WriteTextFile(corrupt_xex_path, "NOT_A_VALID_XEX2_HEADER");
+
+    // Uninitialized LaunchXexBuffer returns error cleanly.
+    {
+      Emulator uninit;
+      const BootReport r = uninit.LaunchXexBuffer("uninit.xex", trivial_xex, 100U);
+      CHECK_FALSE(r.ok);
+      CHECK(r.stop_reason == "emulator_not_initialized");
+    }
+
+    EmulatorConfig cfg{};
+    cfg.gpu_backend = GpuBackendKind::kMetal4;
+    cfg.audio_backend = AudioBackendKind::kAuhal;
+    cfg.input_backend = InputBackendKind::kGameController;
+    cfg.dlc_dir = dlc_dir;
+    cfg.system_update_dir = sysupd_dir;
+    cfg.enable_vblank_thread = false;
+    cfg.enable_audio_pump = false;
+
+    Emulator emu;
+    REQUIRE(emu.Initialize(cfg));
+    // Re-initialize while already initialized cleanly tears down and rebuilds.
+    REQUIRE(emu.Initialize(cfg));
+
+    // Corrupt buffer via LaunchXexBuffer.
+    const std::array<std::byte, 8> bad_bytes = {std::byte{'B'}, std::byte{'A'}, std::byte{'D'}};
+    const BootReport bad_buf = emu.LaunchXexBuffer("bad.xex", bad_bytes, 100U);
+    CHECK_FALSE(bad_buf.ok);
+    CHECK(bad_buf.stop_reason.starts_with("xex_load_failed"));
+
+    // Empty directory without any .xex fails with no_primary_xex_found.
+    const BootReport no_xex = emu.LaunchTitle(empty_dir, 100U);
+    CHECK_FALSE(no_xex.ok);
+    CHECK(no_xex.stop_reason == "no_primary_xex_found");
+
+    // Corrupt direct .xex file fails with xex_load_failed.
+    const BootReport bad_file = emu.LaunchTitle(corrupt_xex_path, 100U);
+    CHECK_FALSE(bad_file.ok);
+    CHECK(bad_file.stop_reason.starts_with("xex_load_failed"));
+
+    // Directory with non-default .XEX (case-insensitive discovery).
+    const BootReport custom_ok = emu.LaunchTitle(custom_dir, 1000U);
+    CHECK(custom_ok.ok);
+    CHECK_FALSE(custom_ok.crashed);
+    CHECK(custom_ok.stop_reason == "main_thread_exit");
+
+    // Re-launching a second title on the same Emulator automatically re-initializes cleanly.
+    const BootReport relaunch_ok = emu.LaunchTitle(custom_xex_path, 1000U);
+    CHECK(relaunch_ok.ok);
+    CHECK_FALSE(relaunch_ok.crashed);
+    CHECK(relaunch_ok.stop_reason == "main_thread_exit");
+
+    emu.Shutdown();
+  }
+}

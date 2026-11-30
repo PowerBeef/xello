@@ -4,6 +4,7 @@
 xmetal_add_library(xmetal-apu
   SOURCES
     audio_system.cc
+    null_audio_system.cc
   HEADERS
     ${PROJECT_SOURCE_DIR}/include/xmetal/apu/audio_system.h
   PUBLIC_DEPS

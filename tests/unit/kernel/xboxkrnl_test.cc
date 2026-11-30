@@ -1,0 +1,3317 @@
+// Copyright (c) 2026 X-Metal Contributors
+// SPDX-License-Identifier: BSD-3-Clause
+
+#include "xmetal/kernel/xboxkrnl.h"
+
+#include "xmetal/apu/audio_system.h"
+#include "xmetal/base/bit_ops.h"
+#include "xmetal/base/clock.h"
+#include "xmetal/base/endian.h"
+#include "xmetal/base/logging.h"
+#include "xmetal/cpu/a64/a64_backend.h"
+#include "xmetal/gpu/common/graphics_system.h"
+#include "xmetal/kernel/hle_abi.h"
+#include "xmetal/kernel/kernel_state.h"
+#include "xmetal/kernel/xevent.h"
+#include "xmetal/kernel/xex_headers.h"
+#include "xmetal/kernel/xex_module.h"
+#include "xmetal/kernel/xfile.h"
+#include "xmetal/kernel/xmutant.h"
+#include "xmetal/kernel/xsemaphore.h"
+#include "xmetal/kernel/xthread.h"
+#include "xmetal/kernel/xtimer.h"
+#include "xmetal/memory/memory.h"
+#include "xmetal/vfs/host_path_device.h"
+#include "xmetal/vfs/virtual_file_system.h"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <bit>
+#include <catch2/catch_test_macros.hpp>
+#include <chrono>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <span>
+#include <spdlog/sinks/base_sink.h>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+namespace {
+
+using namespace xmetal::kernel;
+using namespace xmetal::kernel::xboxkrnl;
+
+// Minimal PPC64 encoders for live MAP_JIT callback / thread verification.
+constexpr std::uint32_t PpcAddi(std::uint32_t rd, std::uint32_t ra, std::int16_t simm) noexcept {
+  return (14U << 26U) | (rd << 21U) | (ra << 16U) | static_cast<std::uint16_t>(simm);
+}
+constexpr std::uint32_t PpcAddis(std::uint32_t rd, std::uint32_t ra, std::int16_t simm) noexcept {
+  return (15U << 26U) | (rd << 21U) | (ra << 16U) | static_cast<std::uint16_t>(simm);
+}
+constexpr std::uint32_t PpcOri(std::uint32_t ra, std::uint32_t rs, std::uint16_t uimm) noexcept {
+  return (24U << 26U) | (rs << 21U) | (ra << 16U) | uimm;
+}
+constexpr std::uint32_t PpcStw(std::uint32_t rs, std::uint32_t ra, std::int16_t d) noexcept {
+  return (36U << 26U) | (rs << 21U) | (ra << 16U) | static_cast<std::uint16_t>(d);
+}
+constexpr std::uint32_t ppc_blr = 0x4E800020U;
+
+void WriteGuestWords(xmetal::memory::Memory& mem, std::uint32_t base_addr,
+                     std::span<const std::uint32_t> words) {
+  for (std::size_t i = 0U; i < words.size(); ++i) {
+    mem.Write<std::uint32_t>(base_addr + static_cast<std::uint32_t>(i * 4U), words[i]);
+  }
+}
+
+struct XboxkrnlFixture {
+  xmetal::memory::Memory mem;
+  xmetal::vfs::VirtualFileSystem vfs;
+  xmetal::cpu::a64::A64Backend backend;
+  xmetal::gpu::NullGraphicsSystem gpu{
+      xmetal::gpu::NullGraphicsConfig{.enable_vblank_thread = false}};
+  xmetal::apu::NullAudioSystem apu{xmetal::apu::NullAudioConfig{.enable_pump_thread = false}};
+  KernelState ks;
+  std::uint32_t scratch = 0U;
+  std::uint32_t stack_top = 0U;
+
+  explicit XboxkrnlFixture(bool init_backend = false) {
+    REQUIRE(mem.Initialize());
+    REQUIRE(gpu.Initialize(&mem));
+    REQUIRE(apu.Initialize(&mem));
+    if (init_backend) {
+      xmetal::cpu::a64::A64BackendConfig bcfg{};
+      bcfg.code_cache_size = 8U * 1024U * 1024U;
+      REQUIRE(backend.Initialize(&mem, bcfg));
+    }
+
+    KernelConfig kcfg{};
+    kcfg.memory = &mem;
+    kcfg.vfs = &vfs;
+    kcfg.a64_backend = init_backend ? &backend : nullptr;
+    kcfg.graphics_system = &gpu;
+    kcfg.audio_system = &apu;
+    REQUIRE(ks.Initialize(kcfg));
+    RegisterXboxkrnlExports(ks);
+
+    scratch = ks.AllocateKernelMemory(64U * 1024U, 4096U);
+    REQUIRE(scratch != 0U);
+    stack_top = ks.AllocateKernelMemory(4096U, 16U) + 3840U;
+  }
+
+  ~XboxkrnlFixture() {
+    ShutdownXboxkrnlExports(ks);
+    ks.Shutdown();
+    apu.Shutdown();
+    gpu.Shutdown();
+    if (backend.IsInitialized()) {
+      backend.Shutdown();
+    }
+    mem.Shutdown();
+  }
+
+  [[nodiscard]] xmetal::cpu::ppc::PPCContext MakeCtx(
+      std::initializer_list<std::uint64_t> args = {}) {
+    xmetal::cpu::ppc::PPCContext ctx{};
+    ctx.virtual_membase = mem.virtual_membase();
+    ctx.physical_membase = mem.physical_ram_backing_rw();
+    ctx.dirty_table_base = mem.dirty_table_base();
+    ctx.kernel_state = &ks;
+    ctx.r[1] = stack_top;
+
+    std::uint32_t idx = 0U;
+    for (const std::uint64_t val : args) {
+      if (idx < 8U) {
+        ctx.r[3U + idx] = val;
+      } else {
+        const std::uint32_t slot = stack_top + ppc_stack_arg64_offset + ((idx - 8U) * 8U);
+        mem.Write<std::uint64_t>(slot, val);
+      }
+      ++idx;
+    }
+    return ctx;
+  }
+
+  std::uint32_t WriteAnsiString(std::uint32_t struct_addr, std::uint32_t buf_addr,
+                                std::string_view text) {
+    (void)WriteGuestString(mem, buf_addr, text, text.size() + 1U);
+    GuestAnsiString s{};
+    s.length = static_cast<std::uint16_t>(text.size());
+    s.maximum_length = static_cast<std::uint16_t>(text.size() + 1U);
+    s.buffer = buf_addr;
+    mem.CopyToGuest(struct_addr, &s, sizeof(s));
+    return struct_addr;
+  }
+
+  std::uint32_t WriteObjectAttr(std::uint32_t attr_addr, std::uint32_t ansi_addr,
+                                std::uint32_t root_dir = 0U) {
+    GuestObjectAttributes attr{};
+    attr.root_directory = root_dir;
+    attr.object_name_ptr = ansi_addr;
+    attr.attributes = 0x40U;
+    mem.CopyToGuest(attr_addr, &attr, sizeof(attr));
+    return attr_addr;
+  }
+};
+
+class CaptureLogSink final : public spdlog::sinks::base_sink<std::mutex> {
+ public:
+  [[nodiscard]] std::vector<std::string> Messages() const {
+    std::scoped_lock lock(msgs_mutex_);
+    return messages_;
+  }
+
+ protected:
+  void sink_it_(const spdlog::details::log_msg& msg) override {
+    std::scoped_lock lock(msgs_mutex_);
+    messages_.emplace_back(msg.payload.data(), msg.payload.size());
+  }
+  void flush_() override {}
+
+ private:
+  mutable std::mutex msgs_mutex_;
+  std::vector<std::string> messages_;
+};
+
+std::string BytesToHex(std::span<const std::uint8_t> bytes) {
+  static constexpr char hex[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(bytes.size() * 2U);
+  for (const std::uint8_t b : bytes) {
+    const auto u = static_cast<unsigned int>(b);
+    out.push_back(hex[(u >> 4U) & 0xFU]);
+    out.push_back(hex[u & 0xFU]);
+  }
+  return out;
+}
+
+}  // namespace
+
+// ============================================================================
+// 1. Authentic Retail Ordinal Registration, Kernel Variables & Zero-Leak Cycles
+// ============================================================================
+
+TEST_CASE("xboxkrnl authentic retail NT ordinals, kernel variables, and 10x clean lifecycle",
+          "[kernel][xboxkrnl][ordinals]") {
+  CHECK(RegisteredXboxkrnlExportCount() >= 190U);
+
+  XboxkrnlFixture fx;
+  const ExportResolver& res = fx.ks.export_resolver();
+
+  // Verify authentic Xbox 360 retail NT ordinals across all subsystems.
+  const std::pair<std::uint16_t, std::string_view> expected_funcs[] = {
+      {0x0001U, "DbgBreakPoint"},
+      {0x0003U, "DbgPrint"},
+      {0x0009U, "ExAllocatePool"},
+      {0x000BU, "ExAllocatePoolTypeWithTag"},
+      {0x000DU, "ExCreateThread"},
+      {0x000FU, "ExFreePool"},
+      {0x0010U, "ExGetXConfigSetting"},
+      {0x0018U, "ExSetXConfigSetting"},
+      {0x0019U, "ExTerminateThread"},
+      {0x0028U, "HalReturnToFirmware"},
+      {0x005AU, "KeDelayExecutionThread"},
+      {0x006DU, "KeInitializeApc"},
+      {0x006FU, "KeInitializeDpc"},
+      {0x0070U, "KeInitializeEvent"},
+      {0x0072U, "KeInitializeMutant"},
+      {0x0074U, "KeInitializeSemaphore"},
+      {0x0075U, "KeInitializeTimerEx"},
+      {0x007AU, "KeInsertQueueApc"},
+      {0x007BU, "KeInsertQueueDpc"},
+      {0x0083U, "KeQueryPerformanceFrequency"},
+      {0x0084U, "KeQuerySystemTime"},
+      {0x0097U, "KeSetAffinityThread"},
+      {0x009DU, "KeSetEvent"},
+      {0x00AFU, "KeWaitForMultipleObjects"},
+      {0x00B0U, "KeWaitForSingleObject"},
+      {0x00B1U, "KfAcquireSpinLock"},
+      {0x00B4U, "KfReleaseSpinLock"},
+      {0x00BAU, "MmAllocatePhysicalMemoryEx"},
+      {0x00BEU, "MmGetPhysicalAddress"},
+      {0x00C6U, "MmQueryStatistics"},
+      {0x00CCU, "NtAllocateVirtualMemory"},
+      {0x00CFU, "NtClose"},
+      {0x00D2U, "NtCreateFile"},
+      {0x00DCU, "NtFreeVirtualMemory"},
+      {0x00F0U, "NtReadFile"},
+      {0x00FFU, "NtWriteFile"},
+      {0x0103U, "ObCreateSymbolicLink"},
+      {0x0110U, "ObReferenceObjectByHandle"},
+      {0x012EU, "RtlInitializeCriticalSection"},
+      {0x0152U, "KeTlsAlloc"},
+      {0x0159U, "XeCryptAesKey"},
+      {0x0182U, "XeCryptHmacSha"},
+      {0x018FU, "XeCryptShaInit"},
+      {0x0195U, "XexGetModuleHandle"},
+      {0x01C2U, "VdInitializeEngines"},
+      {0x01C3U, "VdInitializeRingBuffer"},
+      {0x01D5U, "VdSetGraphicsInterruptCallback"},
+      {0x01F3U, "XAudioRegisterRenderDriverClient"},
+      {0x0224U, "XMACreateContext"},
+      {0x025BU, "VdSwap"},
+      {0x028AU, "NtAllocateEncryptedMemory"},
+      {0x02F0U, "KeRemoveQueueApc"},
+  };
+
+  for (const auto& [ord, name] : expected_funcs) {
+    const ExportEntry* exp = res.FindExport("xboxkrnl.exe", ord);
+    REQUIRE(exp != nullptr);
+    CHECK(exp->name == name);
+    CHECK(exp->implemented);
+    CHECK(exp->type == ExportType::kFunction);
+    CHECK(exp->guest_address != 0U);
+  }
+
+  // Verify exported kernel variables in guest RAM.
+  const ExportEntry* ver_exp = res.FindExport("xboxkrnl.exe", 0x0158U);
+  REQUIRE(ver_exp != nullptr);
+  CHECK(ver_exp->type == ExportType::kVariable);
+  GuestXboxKrnlVersion ver{};
+  fx.mem.CopyFromGuest(&ver, ver_exp->guest_address, sizeof(ver));
+  CHECK(ver.major.Value() == 2U);
+  CHECK(ver.minor.Value() == 0U);
+  CHECK(ver.build.Value() == 17559U);
+  CHECK(ver.qfe.Value() == 0U);
+
+  const ExportEntry* hw_exp = res.FindExport("xboxkrnl.exe", 0x0156U);
+  REQUIRE(hw_exp != nullptr);
+  GuestXboxHardwareInfo hw{};
+  fx.mem.CopyFromGuest(&hw, hw_exp->guest_address, sizeof(hw));
+  CHECK(hw.number_of_processors == 6U);
+
+  const ExportEntry* gpu_clk = res.FindExport("xboxkrnl.exe", 0x01C0U);
+  REQUIRE(gpu_clk != nullptr);
+  CHECK(fx.mem.Read<std::uint32_t>(gpu_clk->guest_address) == 500U);
+
+  const ExportEntry* cmd_line = res.FindExport("xboxkrnl.exe", 0x01AEU);
+  REQUIRE(cmd_line != nullptr);
+  CHECK(ReadGuestString(fx.mem, cmd_line->guest_address) == "default.xex");
+
+  const ExportEntry* img_name = res.FindExport("xboxkrnl.exe", 0x01AFU);
+  REQUIRE(img_name != nullptr);
+  CHECK(ReadGuestString(fx.mem, img_name->guest_address) == R"(\Device\Cdrom0\default.xex)");
+
+  // Repeat 10 consecutive boot/register/shutdown cycles to verify zero leaked objects/handles.
+  xmetal::memory::Memory cycle_mem;
+  REQUIRE(cycle_mem.Initialize());
+  KernelState cycle_ks;
+  for (int i = 0; i < 10; ++i) {
+    KernelConfig cfg{};
+    cfg.memory = &cycle_mem;
+    REQUIRE(cycle_ks.Initialize(cfg));
+    RegisterXboxkrnlExports(cycle_ks);
+    CHECK(cycle_ks.object_table().ActiveHandleCount() == 0U);
+    CHECK(cycle_ks.object_table().ActiveObjectCount() == 0U);
+    ShutdownXboxkrnlExports(cycle_ks);
+    cycle_ks.Shutdown();
+  }
+  cycle_mem.Shutdown();
+}
+
+// ============================================================================
+// 2. Memory Manager (Virtual, Physical, Statistics, Encrypted, Pool, IO)
+// ============================================================================
+
+TEST_CASE("xboxkrnl virtual, physical, encrypted, pool, and statistics memory ordinals",
+          "[kernel][xboxkrnl][memory]") {
+  XboxkrnlFixture fx;
+  const std::uint32_t base_ptr = fx.scratch + 0x000U;
+  const std::uint32_t size_ptr = fx.scratch + 0x004U;
+  const std::uint32_t old_prot_ptr = fx.scratch + 0x008U;
+  const std::uint32_t mbi_ptr = fx.scratch + 0x040U;
+  const std::uint32_t stats_ptr = fx.scratch + 0x100U;
+
+  // Dynamic 4 KiB virtual allocation -> protect -> query -> decommit -> release.
+  fx.mem.Write<std::uint32_t>(base_ptr, 0U);
+  fx.mem.Write<std::uint32_t>(size_ptr, 0x4000U);
+  auto ctx = fx.MakeCtx({base_ptr, size_ptr, x_mem_commit | x_mem_reserve, x_page_readwrite});
+  NtAllocateVirtualMemory(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  const auto vaddr = fx.mem.Read<std::uint32_t>(base_ptr);
+  CHECK(vaddr != 0U);
+  CHECK(fx.mem.Read<std::uint32_t>(size_ptr) >= 0x4000U);
+
+  // Write, protect to read-only, verify old_protect & NtQueryVirtualMemory.
+  fx.mem.Write<std::uint32_t>(vaddr, 0xCAFEBABEU);
+  ctx = fx.MakeCtx({base_ptr, size_ptr, x_page_readonly, old_prot_ptr});
+  NtProtectVirtualMemory(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  CHECK(fx.mem.Read<std::uint32_t>(old_prot_ptr) == x_page_readwrite);
+
+  ctx = fx.MakeCtx({vaddr, mbi_ptr});
+  NtQueryVirtualMemory(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  GuestMemoryBasicInfo mbi{};
+  fx.mem.CopyFromGuest(&mbi, mbi_ptr, sizeof(mbi));
+  CHECK(mbi.state.Value() == x_mem_commit);
+  CHECK(mbi.protect.Value() == x_page_readonly);
+  CHECK(mbi.region_size.Value() >= 0x4000U);
+
+  ctx = fx.MakeCtx({vaddr});
+  MmIsAddressValid(fx.ks, ctx);
+  CHECK(ctx.r[3] == 1ULL);
+
+  // Decommit then release.
+  ctx = fx.MakeCtx({base_ptr, size_ptr, x_mem_decommit});
+  NtFreeVirtualMemory(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+
+  ctx = fx.MakeCtx({base_ptr, size_ptr, x_mem_release});
+  NtFreeVirtualMemory(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+
+  // Large 64 KiB top-down allocation + fixed-address commit.
+  fx.mem.Write<std::uint32_t>(base_ptr, 0U);
+  fx.mem.Write<std::uint32_t>(size_ptr, 0x20000U);
+  ctx = fx.MakeCtx(
+      {base_ptr, size_ptr, x_mem_commit | x_mem_large_pages | x_mem_top_down, x_page_readwrite});
+  NtAllocateVirtualMemory(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  const auto v64 = fx.mem.Read<std::uint32_t>(base_ptr);
+  CHECK(v64 >= 0x40000000U);
+  ctx = fx.MakeCtx({base_ptr, size_ptr, x_mem_commit, x_page_execute_readwrite});
+  NtAllocateVirtualMemory(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  ctx = fx.MakeCtx({base_ptr, size_ptr, x_mem_release});
+  NtFreeVirtualMemory(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+
+  // Physical allocations across 4K (0xE0000000), 64K (0xA0000000), and 16M (0xC0000000) mirrors.
+  ctx = fx.MakeCtx({0U, 0x4000U, x_page_readwrite});
+  MmAllocatePhysicalMemory(fx.ks, ctx);
+  const auto p4k = static_cast<std::uint32_t>(ctx.r[3]);
+  REQUIRE(p4k >= 0xE0000000U);
+  ctx = fx.MakeCtx({p4k});
+  MmGetPhysicalAddress(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == ((p4k + 0x1000U) & 0x1FFFFFFFU));
+  ctx = fx.MakeCtx({p4k});
+  MmQueryAllocationSize(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) >= 0x4000U);
+  ctx = fx.MakeCtx({p4k, 0x4000U, x_page_readonly});
+  MmSetAddressProtect(fx.ks, ctx);
+  ctx = fx.MakeCtx({p4k});
+  MmQueryAddressProtect(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_page_readonly);
+
+  ctx = fx.MakeCtx({0U, 0x10000U, x_page_readwrite | x_mem_large_pages, 0U, 0xFFFFFFFFU, 0x10000U});
+  MmAllocatePhysicalMemoryEx(fx.ks, ctx);
+  const auto p64k = static_cast<std::uint32_t>(ctx.r[3]);
+  REQUIRE(p64k >= 0xA0000000U);
+  REQUIRE(p64k < 0xC0000000U);
+  ctx = fx.MakeCtx({p64k});
+  MmGetPhysicalAddress(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == (p64k & 0x1FFFFFFFU));
+
+  // MmQueryStatistics validation (mismatch vs exact 0x68).
+  fx.mem.Write<std::uint32_t>(stats_ptr, 16U);
+  ctx = fx.MakeCtx({stats_ptr});
+  MmQueryStatistics(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_info_length_mismatch);
+
+  fx.mem.Write<std::uint32_t>(stats_ptr, static_cast<std::uint32_t>(sizeof(GuestMmStatistics)));
+  ctx = fx.MakeCtx({stats_ptr});
+  MmQueryStatistics(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  GuestMmStatistics stats{};
+  fx.mem.CopyFromGuest(&stats, stats_ptr, sizeof(stats));
+  CHECK(stats.total_physical_pages.Value() == 131072U);
+  CHECK(stats.highest_physical_page.Value() == 131071U);
+  CHECK(stats.title_physical_pages.Value() >= 20U);
+
+  ctx = fx.MakeCtx({0U, p4k});
+  MmFreePhysicalMemory(fx.ks, ctx);
+  ctx = fx.MakeCtx({0U, p64k});
+  MmFreePhysicalMemory(fx.ks, ctx);
+
+  // Encrypted memory round-trip.
+  const std::uint32_t enc_ptr = fx.scratch + 0x200U;
+  ctx = fx.MakeCtx({0U, 0x10000U, enc_ptr});
+  NtAllocateEncryptedMemory(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  CHECK(fx.mem.Read<std::uint32_t>(enc_ptr) != 0U);
+  ctx = fx.MakeCtx({0U, enc_ptr});
+  NtFreeEncryptedMemory(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  CHECK(fx.mem.Read<std::uint32_t>(enc_ptr) == 0U);
+
+  // Kernel pool allocation (small TLSF + large virtual fallback) & IO space mapping.
+  ctx = fx.MakeCtx({256U, 0x54455354U, 0U});
+  ExAllocatePoolTypeWithTag(fx.ks, ctx);
+  const auto pool1 = static_cast<std::uint32_t>(ctx.r[3]);
+  REQUIRE(pool1 != 0U);
+  ctx = fx.MakeCtx({pool1});
+  ExQueryPoolBlockSize(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == 256U);
+  ctx = fx.MakeCtx({pool1});
+  ExFreePool(fx.ks, ctx);
+
+  ctx = fx.MakeCtx({2U * 1024U * 1024U});
+  ExAllocatePool(fx.ks, ctx);
+  const auto pool_big = static_cast<std::uint32_t>(ctx.r[3]);
+  REQUIRE(pool_big != 0U);
+  ctx = fx.MakeCtx({pool_big});
+  ExFreePool(fx.ks, ctx);
+
+  ctx = fx.MakeCtx({0x7FEA0000U, 0x1000U, x_page_readwrite});
+  MmMapIoSpace(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == 0x7FEA0000U);
+  ctx = fx.MakeCtx({0x00100000U, 0x1000U, x_page_readwrite});
+  MmMapIoSpace(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == 0xA0100000U);
+  ctx = fx.MakeCtx({0xA0100000U, 0x1000U});
+  MmUnmapIoSpace(fx.ks, ctx);
+}
+
+// ============================================================================
+// 3. Threading, Sync, Critical Sections, Spinlocks, Timers, APC/DPC & Clock Drift
+// ============================================================================
+
+TEST_CASE("xboxkrnl threading, sync primitives, critical sections, spinlocks, timers, APC/DPC",
+          "[kernel][xboxkrnl][threading]") {
+  XboxkrnlFixture fx(/*init_backend=*/true);
+
+  // 3A. Events, Mutants, Semaphores & WaitMultiple (both Ke* guest ptrs and Nt* handles).
+  const std::uint32_t ke_ev = fx.scratch + 0x000U;
+  const std::uint32_t ke_mut = fx.scratch + 0x040U;
+  const std::uint32_t ke_sem = fx.scratch + 0x080U;
+  const std::uint32_t ke_tmr = fx.scratch + 0x0C0U;
+  const std::uint32_t timeout_ptr = fx.scratch + 0x100U;
+  const std::uint32_t wait_arr = fx.scratch + 0x120U;
+
+  auto ctx = fx.MakeCtx({ke_ev, 0U, 0U});  // NotificationEvent, unsignaled
+  KeInitializeEvent(fx.ks, ctx);
+  fx.mem.Write<std::uint64_t>(timeout_ptr, 0ULL);  // non-blocking poll
+  ctx = fx.MakeCtx({ke_ev, 0U, 0U, 0U, timeout_ptr});
+  KeWaitForSingleObject(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_timeout);
+
+  ctx = fx.MakeCtx({ke_ev, 0U, 0U});
+  KeSetEvent(fx.ks, ctx);
+  CHECK(static_cast<std::int32_t>(ctx.r[3]) == 0);
+  ctx = fx.MakeCtx({ke_ev, 0U, 0U, 0U, timeout_ptr});
+  KeWaitForSingleObject(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_wait_0);
+  ctx = fx.MakeCtx({ke_ev});
+  KeResetEvent(fx.ks, ctx);
+  CHECK(static_cast<std::int32_t>(ctx.r[3]) == 1);
+  ctx = fx.MakeCtx({ke_ev, 0U, 0U});
+  KePulseEvent(fx.ks, ctx);
+  CHECK(static_cast<std::int32_t>(ctx.r[3]) == 0);
+
+  // Mutant & Semaphore Ke* + WaitAll.
+  ctx = fx.MakeCtx({ke_mut, 1U});
+  KeInitializeMutant(fx.ks, ctx);
+  ctx = fx.MakeCtx({ke_mut, 0U, 0U, 0U});
+  KeReleaseMutant(fx.ks, ctx);
+  CHECK(static_cast<std::int32_t>(ctx.r[3]) == 0);
+
+  ctx = fx.MakeCtx({ke_sem, 0U, 3U});
+  KeInitializeSemaphore(fx.ks, ctx);
+  ctx = fx.MakeCtx({ke_sem, 0U, 2U, 0U});
+  KeReleaseSemaphore(fx.ks, ctx);
+  CHECK(static_cast<std::int32_t>(ctx.r[3]) == 0);
+
+  fx.mem.Write<std::uint32_t>(wait_arr + 0U, ke_mut);
+  fx.mem.Write<std::uint32_t>(wait_arr + 4U, ke_sem);
+  ctx = fx.MakeCtx({2U, wait_arr, 0U, 0U, 0U, 0U, timeout_ptr, 0U});  // WaitAll
+  KeWaitForMultipleObjects(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_wait_0);
+  ctx = fx.MakeCtx({ke_mut, 0U, 0U, 0U});
+  KeReleaseMutant(fx.ks, ctx);
+
+  // Named NtCreateEvent + collision + NtSetEvent/NtClearEvent/NtPulseEvent/NtQueryEvent +
+  // NtSignalAndWaitForSingleObjectEx.
+  const std::uint32_t h1_ptr = fx.scratch + 0x160U;
+  const std::uint32_t h2_ptr = fx.scratch + 0x164U;
+  const std::uint32_t prev_ptr = fx.scratch + 0x168U;
+  const std::uint32_t qinfo_ptr = fx.scratch + 0x170U;
+  const std::uint32_t ansi_ev =
+      fx.WriteAnsiString(fx.scratch + 0x190U, fx.scratch + 0x1A0U, "TestNamedEvent");
+  const std::uint32_t attr_ev = fx.WriteObjectAttr(fx.scratch + 0x1C0U, ansi_ev);
+
+  ctx = fx.MakeCtx({h1_ptr, attr_ev, 0U, 0U});
+  NtCreateEvent(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  const auto h_ev1 = fx.mem.Read<std::uint32_t>(h1_ptr);
+
+  ctx = fx.MakeCtx({h2_ptr, attr_ev, 0U, 0U});
+  NtCreateEvent(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_object_name_exists);
+  const auto h_ev2 = fx.mem.Read<std::uint32_t>(h2_ptr);
+
+  ctx = fx.MakeCtx({h_ev1, prev_ptr});
+  NtSetEvent(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  ctx = fx.MakeCtx({h_ev1, qinfo_ptr});
+  NtQueryEvent(fx.ks, ctx);
+  CHECK(fx.mem.Read<std::uint32_t>(qinfo_ptr + 4U) == 1U);
+  ctx = fx.MakeCtx({h_ev1, h_ev2, 0U, 0U, timeout_ptr});
+  NtSignalAndWaitForSingleObjectEx(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_wait_0);
+  ctx = fx.MakeCtx({h_ev1});
+  NtClearEvent(fx.ks, ctx);
+  ctx = fx.MakeCtx({h_ev1, prev_ptr});
+  NtPulseEvent(fx.ks, ctx);
+  ctx = fx.MakeCtx({h_ev1});
+  NtClose(fx.ks, ctx);
+  ctx = fx.MakeCtx({h_ev2});
+  NtClose(fx.ks, ctx);
+
+  // NtCreateMutant / NtReleaseMutant / NtQueryMutant & NtCreateSemaphore / NtReleaseSemaphore /
+  // NtQuerySemaphore + NtWaitForMultipleObjectsEx.
+  ctx = fx.MakeCtx({h1_ptr, 0U, 1U});
+  NtCreateMutant(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  const auto h_mut = fx.mem.Read<std::uint32_t>(h1_ptr);
+  ctx = fx.MakeCtx({h_mut, qinfo_ptr});
+  NtQueryMutant(fx.ks, ctx);
+  CHECK(fx.mem.Read<std::uint8_t>(qinfo_ptr + 4U) == 1U);  // owned_by_caller
+  ctx = fx.MakeCtx({h_mut, prev_ptr});
+  NtReleaseMutant(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+
+  ctx = fx.MakeCtx({h2_ptr, 0U, 1U, 4U});
+  NtCreateSemaphore(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  const auto h_sem = fx.mem.Read<std::uint32_t>(h2_ptr);
+  ctx = fx.MakeCtx({h_sem, 2U, prev_ptr});
+  NtReleaseSemaphore(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  ctx = fx.MakeCtx({h_sem, qinfo_ptr});
+  NtQuerySemaphore(fx.ks, ctx);
+  CHECK(fx.mem.Read<std::uint32_t>(qinfo_ptr) == 3U);
+
+  fx.mem.Write<std::uint32_t>(wait_arr + 0U, h_mut);
+  fx.mem.Write<std::uint32_t>(wait_arr + 4U, h_sem);
+  ctx = fx.MakeCtx({2U, wait_arr, 1U, 0U, 0U, timeout_ptr});  // WaitAny
+  NtWaitForMultipleObjectsEx(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_wait_0);
+  ctx = fx.MakeCtx({h_mut, 0U});
+  NtReleaseMutant(fx.ks, ctx);
+  ctx = fx.MakeCtx({h_mut});
+  NtClose(fx.ks, ctx);
+  ctx = fx.MakeCtx({h_sem});
+  NtClose(fx.ks, ctx);
+
+  // 3B. Critical Sections (recursive + multi-thread contention) & Spinlocks & RW Locks & TLS.
+  const std::uint32_t cs_ptr = fx.scratch + 0x200U;
+  ctx = fx.MakeCtx({cs_ptr, 4000U});
+  RtlInitializeCriticalSectionAndSpinCount(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  ctx = fx.MakeCtx({cs_ptr});
+  RtlEnterCriticalSection(fx.ks, ctx);
+  ctx = fx.MakeCtx({cs_ptr});
+  RtlTryEnterCriticalSection(fx.ks, ctx);
+  CHECK(ctx.r[3] == 1ULL);
+  CHECK(fx.mem.Read<std::uint32_t>(cs_ptr + offsetof(GuestRtlCriticalSection, recursion_count)) ==
+        2U);
+  ctx = fx.MakeCtx({cs_ptr});
+  RtlLeaveCriticalSection(fx.ks, ctx);
+  ctx = fx.MakeCtx({cs_ptr});
+  RtlLeaveCriticalSection(fx.ks, ctx);
+
+  std::atomic<int> shared_counter{0};
+  std::thread cs_worker([&]() {
+    for (int i = 0; i < 200; ++i) {
+      auto wctx = fx.MakeCtx({cs_ptr});
+      RtlEnterCriticalSection(fx.ks, wctx);
+      shared_counter.fetch_add(1, std::memory_order_relaxed);
+      wctx = fx.MakeCtx({cs_ptr});
+      RtlLeaveCriticalSection(fx.ks, wctx);
+    }
+  });
+  for (int i = 0; i < 200; ++i) {
+    ctx = fx.MakeCtx({cs_ptr});
+    RtlEnterCriticalSection(fx.ks, ctx);
+    shared_counter.fetch_add(1, std::memory_order_relaxed);
+    ctx = fx.MakeCtx({cs_ptr});
+    RtlLeaveCriticalSection(fx.ks, ctx);
+  }
+  cs_worker.join();
+  CHECK(shared_counter.load() == 400);
+
+  // Spinlocks, IRQL, RW Locks, Critical Region, L2 lock.
+  const std::uint32_t spin_ptr = fx.scratch + 0x240U;
+  fx.mem.Write<std::uint32_t>(spin_ptr, 0U);
+  ctx = fx.MakeCtx({spin_ptr});
+  KfAcquireSpinLock(fx.ks, ctx);
+  const auto saved_irql = static_cast<std::uint32_t>(ctx.r[3]);
+  ctx = fx.MakeCtx({spin_ptr});
+  KeTryToAcquireSpinLockAtRaisedIrql(fx.ks, ctx);
+  CHECK(ctx.r[3] == 0ULL);
+  ctx = fx.MakeCtx({spin_ptr, saved_irql});
+  KfReleaseSpinLock(fx.ks, ctx);
+
+  ctx = fx.MakeCtx({spin_ptr});
+  KeAcquireSpinLockAtRaisedIrql(fx.ks, ctx);
+  ctx = fx.MakeCtx({spin_ptr});
+  KeReleaseSpinLockFromRaisedIrql(fx.ks, ctx);
+
+  ctx = fx.MakeCtx({});
+  KeRaiseIrqlToDpcLevel(fx.ks, ctx);
+  CHECK(ctx.r[3] == 0ULL);
+  ctx = fx.MakeCtx({0U});
+  KfLowerIrql(fx.ks, ctx);
+
+  const std::uint32_t rw_ptr = fx.scratch + 0x260U;
+  ctx = fx.MakeCtx({rw_ptr});
+  ExInitializeReadWriteLock(fx.ks, ctx);
+  ctx = fx.MakeCtx({rw_ptr});
+  ExAcquireReadWriteLockShared(fx.ks, ctx);
+  ctx = fx.MakeCtx({rw_ptr});
+  ExReleaseReadWriteLock(fx.ks, ctx);
+  ctx = fx.MakeCtx({rw_ptr});
+  ExAcquireReadWriteLockExclusive(fx.ks, ctx);
+  ctx = fx.MakeCtx({rw_ptr});
+  ExReleaseReadWriteLock(fx.ks, ctx);
+
+  ctx = fx.MakeCtx({});
+  KeEnterCriticalRegion(fx.ks, ctx);
+  KeLeaveCriticalRegion(fx.ks, ctx);
+  KeLockL2(fx.ks, ctx);
+  KeUnlockL2(fx.ks, ctx);
+
+  // TLS round-trip.
+  ctx = fx.MakeCtx({});
+  KeTlsAlloc(fx.ks, ctx);
+  const auto tls_slot = static_cast<std::uint32_t>(ctx.r[3]);
+  REQUIRE(tls_slot != invalid_tls_slot);
+  ctx = fx.MakeCtx({tls_slot, 0xDEADBEEFU});
+  KeTlsSetValue(fx.ks, ctx);
+  CHECK(ctx.r[3] == 1ULL);
+  ctx = fx.MakeCtx({tls_slot});
+  KeTlsGetValue(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == 0xDEADBEEFU);
+  ctx = fx.MakeCtx({tls_slot});
+  KeTlsFree(fx.ks, ctx);
+  CHECK(ctx.r[3] == 1ULL);
+
+  // 3C. Live JIT PPC64 ExCreateThread + Timer + DPC + APC!
+  const std::uint32_t code_va =
+      fx.mem.AllocateVirtual(0x4000U, 0x4000U, xmetal::memory::PageAccess::kExecuteReadWrite);
+  REQUIRE(code_va != 0U);
+  const std::uint32_t out_marker_va = fx.scratch + 0x300U;
+  fx.mem.Write<std::uint32_t>(out_marker_va, 0U);
+
+  // Guest thread function: writes r3 (start_context) to out_marker_va and returns 0x42.
+  const std::uint32_t hi = (out_marker_va >> 16U) & 0xFFFFU;
+  const std::uint32_t lo = out_marker_va & 0xFFFFU;
+  const std::array<std::uint32_t, 5> thread_prog = {
+      PpcAddis(4U, 0U, static_cast<std::int16_t>(hi)),
+      PpcOri(4U, 4U, static_cast<std::uint16_t>(lo)),
+      PpcStw(3U, 4U, 0),
+      PpcAddi(3U, 0U, 0x42),
+      ppc_blr,
+  };
+  WriteGuestWords(fx.mem, code_va, thread_prog);
+
+  const std::uint32_t th_handle_ptr = fx.scratch + 0x310U;
+  const std::uint32_t th_id_ptr = fx.scratch + 0x314U;
+  ctx = fx.MakeCtx({th_handle_ptr, 0x10000U, th_id_ptr, 0U, code_va, 0x13579BDFU,
+                    x_create_suspended | (1U << 26U)});  // CPU 2, suspended
+  ExCreateThread(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  const auto h_thread = fx.mem.Read<std::uint32_t>(th_handle_ptr);
+  const auto tid = fx.mem.Read<std::uint32_t>(th_id_ptr);
+  REQUIRE(h_thread != x_invalid_handle_value);
+  REQUIRE(tid != 0U);
+
+  ObjectRef<XThread> created_thread = fx.ks.GetThreadById(tid);
+  REQUIRE(created_thread != nullptr);
+  CHECK(created_thread->processor_number() == 2U);
+
+  // Exercise affinity, priority, priority class, disable boost, APC init/insert/remove.
+  const std::uint32_t prev_aff_ptr = fx.scratch + 0x318U;
+  ctx = fx.MakeCtx({created_thread->kthread_guest_addr(), 0x08U, prev_aff_ptr});
+  KeSetAffinityThread(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  CHECK(created_thread->processor_number() == 3U);
+
+  ctx = fx.MakeCtx({created_thread->kthread_guest_addr(), 5U});
+  KeSetBasePriorityThread(fx.ks, ctx);
+  ctx = fx.MakeCtx({created_thread->kthread_guest_addr()});
+  KeQueryBasePriorityThread(fx.ks, ctx);
+  CHECK(static_cast<std::int32_t>(ctx.r[3]) == 5);
+  ctx = fx.MakeCtx({created_thread->kthread_guest_addr(), 2U});
+  KeSetPriorityClassThread(fx.ks, ctx);
+  ctx = fx.MakeCtx({created_thread->kthread_guest_addr(), 1U});
+  KeSetDisableBoostThread(fx.ks, ctx);
+
+  const std::uint32_t apc_ptr = fx.scratch + 0x340U;
+  ctx = fx.MakeCtx({apc_ptr, created_thread->kthread_guest_addr(), 0U, 0U, 0U, 1U, 0U});
+  KeInitializeApc(fx.ks, ctx);
+  ctx = fx.MakeCtx({apc_ptr, 11U, 22U, 0U});
+  KeInsertQueueApc(fx.ks, ctx);
+  CHECK(ctx.r[3] == 1ULL);
+  ctx = fx.MakeCtx({apc_ptr});
+  KeRemoveQueueApc(fx.ks, ctx);
+  CHECK(ctx.r[3] == 1ULL);
+
+  // Resume suspended thread and wait for completion via NtWaitForSingleObjectEx.
+  ctx = fx.MakeCtx({h_thread, prev_ptr});
+  NtResumeThread(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  CHECK(fx.mem.Read<std::uint32_t>(prev_ptr) == 1U);
+
+  fx.mem.Write<std::uint64_t>(timeout_ptr, static_cast<std::uint64_t>(-20'000'000LL));  // 2s
+  ctx = fx.MakeCtx({h_thread, 0U, 0U, timeout_ptr});
+  NtWaitForSingleObjectEx(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_wait_0);
+  CHECK(fx.mem.Read<std::uint32_t>(out_marker_va) == 0x13579BDFU);
+  ctx = fx.MakeCtx({h_thread});
+  NtClose(fx.ks, ctx);
+
+  // Timer + DPC firing (live JIT DPC routine stores r4=deferred_context to dpc_marker_va).
+  const std::uint32_t dpc_marker_va = fx.scratch + 0x380U;
+  fx.mem.Write<std::uint32_t>(dpc_marker_va, 0U);
+  const std::uint32_t dpc_code_va = code_va + 0x100U;
+  const std::uint32_t dhi = (dpc_marker_va >> 16U) & 0xFFFFU;
+  const std::uint32_t dlo = dpc_marker_va & 0xFFFFU;
+  const std::array<std::uint32_t, 4> dpc_prog = {
+      PpcAddis(7U, 0U, static_cast<std::int16_t>(dhi)),
+      PpcOri(7U, 7U, static_cast<std::uint16_t>(dlo)),
+      PpcStw(4U, 7U, 0),
+      ppc_blr,
+  };
+  WriteGuestWords(fx.mem, dpc_code_va, dpc_prog);
+
+  const std::uint32_t dpc_ptr = fx.scratch + 0x390U;
+  ctx = fx.MakeCtx({dpc_ptr, dpc_code_va, 0xABCD1234U});
+  KeInitializeDpc(fx.ks, ctx);
+
+  ctx = fx.MakeCtx({ke_tmr, 0U});
+  KeInitializeTimerEx(fx.ks, ctx);
+  ctx = fx.MakeCtx({ke_tmr, static_cast<std::uint64_t>(-50'000LL), 0U, dpc_ptr});  // 5 ms
+  KeSetTimerEx(fx.ks, ctx);
+  fx.mem.Write<std::uint64_t>(timeout_ptr, static_cast<std::uint64_t>(-10'000'000LL));  // 1s
+  ctx = fx.MakeCtx({ke_tmr, 0U, 0U, 0U, timeout_ptr});
+  KeWaitForSingleObject(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_wait_0);
+
+  // Allow DPC worker a few ms to write dpc_marker_va.
+  for (int retry = 0; retry < 100 && fx.mem.Read<std::uint32_t>(dpc_marker_va) == 0U; ++retry) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  CHECK(fx.mem.Read<std::uint32_t>(dpc_marker_va) == 0xABCD1234U);
+
+  // Direct KeInsertQueueDpc + NtCreateTimer / NtSetTimerEx / NtCancelTimer / NtQueryTimer.
+  fx.mem.Write<std::uint32_t>(dpc_marker_va, 0U);
+  ctx = fx.MakeCtx({dpc_ptr, 1U, 2U});
+  KeInsertQueueDpc(fx.ks, ctx);
+  CHECK(ctx.r[3] == 1ULL);
+  for (int retry = 0; retry < 100 && fx.mem.Read<std::uint32_t>(dpc_marker_va) == 0U; ++retry) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  CHECK(fx.mem.Read<std::uint32_t>(dpc_marker_va) == 0xABCD1234U);
+
+  ctx = fx.MakeCtx({h1_ptr, 0U, 0U});
+  NtCreateTimer(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  const auto h_tmr = fx.mem.Read<std::uint32_t>(h1_ptr);
+  fx.mem.Write<std::uint64_t>(timeout_ptr, static_cast<std::uint64_t>(-10'000'000LL));
+  ctx = fx.MakeCtx({h_tmr, timeout_ptr, 0U, 0U, 0U, 0U, 0U, prev_ptr});
+  NtSetTimerEx(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  ctx = fx.MakeCtx({h_tmr, qinfo_ptr});
+  NtQueryTimer(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  ctx = fx.MakeCtx({h_tmr, prev_ptr});
+  NtCancelTimer(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  CHECK(fx.mem.Read<std::uint32_t>(prev_ptr) == 1U);
+  ctx = fx.MakeCtx({h_tmr});
+  NtClose(fx.ks, ctx);
+
+  // KeDelayExecutionThread (2 ms) & KeBugCheckEx clean title termination flag.
+  fx.mem.Write<std::uint64_t>(timeout_ptr, static_cast<std::uint64_t>(-20'000LL));
+  ctx = fx.MakeCtx({0U, 0U, timeout_ptr});
+  KeDelayExecutionThread(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+
+  ctx = fx.MakeCtx({0x100U, 1U, 2U, 3U, 4U});
+  KeBugCheckEx(fx.ks, ctx);
+  CHECK(fx.ks.IsTitleTerminationRequested());
+  CHECK(fx.ks.title_exit_code() == 0x100U);
+
+  (void)fx.mem.Deallocate(code_va);
+}
+
+TEST_CASE("xboxkrnl KeQueryPerformanceFrequency and KeQueryPerformanceCounter drift < 0.1%",
+          "[kernel][xboxkrnl][clock]") {
+  XboxkrnlFixture fx;
+  const std::uint32_t freq_ptr = fx.scratch + 0x000U;
+  const std::uint32_t sys_time_ptr = fx.scratch + 0x008U;
+
+  auto ctx = fx.MakeCtx({});
+  KeQueryPerformanceFrequency(fx.ks, ctx);
+  const std::uint64_t freq_hz = ctx.r[3];
+  CHECK(freq_hz == 49'875'000ULL);
+
+  // Measure guest counter vs host steady_clock over 250 ms; assert drift < 0.1% (1000 ppm).
+  const auto host_start = std::chrono::steady_clock::now();
+  ctx = fx.MakeCtx({freq_ptr});
+  KeQueryPerformanceCounter(fx.ks, ctx);
+  const std::uint64_t guest_start = ctx.r[3];
+  CHECK(fx.mem.Read<std::uint64_t>(freq_ptr) == 49'875'000ULL);
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(250));
+
+  ctx = fx.MakeCtx({0U});
+  KeQueryPerformanceCounter(fx.ks, ctx);
+  const std::uint64_t guest_end = ctx.r[3];
+  const auto host_end = std::chrono::steady_clock::now();
+
+  REQUIRE(guest_end > guest_start);
+  const double host_sec = std::chrono::duration<double>(host_end - host_start).count();
+  const double guest_sec =
+      static_cast<double>(guest_end - guest_start) / static_cast<double>(freq_hz);
+  const double rel_drift = std::abs(guest_sec - host_sec) / host_sec;
+  CHECK(rel_drift < 0.001);  // Strictly < 0.1% drift!
+
+  ctx = fx.MakeCtx({sys_time_ptr});
+  KeQuerySystemTime(fx.ks, ctx);
+  CHECK(fx.mem.Read<std::uint64_t>(sys_time_ptr) > xmetal::base::unix_to_filetime_epoch_offset);
+  ctx = fx.MakeCtx({});
+  KeQueryInterruptTime(fx.ks, ctx);
+}
+
+// ============================================================================
+// 4. VFS File I/O & Object Manager
+// ============================================================================
+
+TEST_CASE("xboxkrnl VFS file I/O, directory enumeration, and object manager ordinals",
+          "[kernel][xboxkrnl][io]") {
+  XboxkrnlFixture fx;
+
+  const std::filesystem::path tmp_root =
+      std::filesystem::temp_directory_path() / "xmetal_xboxkrnl_io_test";
+  std::error_code ec;
+  std::filesystem::remove_all(tmp_root, ec);
+  REQUIRE(std::filesystem::create_directories(tmp_root, ec));
+
+  auto dev = std::make_unique<xmetal::vfs::HostPathDevice>(xmetal::vfs::kHarddiskPartition1Path,
+                                                           tmp_root, /*read_only=*/false);
+  REQUIRE(fx.vfs.MountDevice(std::move(dev)) == xmetal::vfs::VfsStatus::kSuccess);
+
+  // ObCreateSymbolicLink / ObTranslateSymbolicLink / ObDeleteSymbolicLink.
+  const std::uint32_t link_s =
+      fx.WriteAnsiString(fx.scratch + 0x000U, fx.scratch + 0x020U, "work:");
+  const std::uint32_t targ_s = fx.WriteAnsiString(fx.scratch + 0x010U, fx.scratch + 0x040U,
+                                                  R"(\Device\Harddisk0\Partition1)");
+  auto ctx = fx.MakeCtx({link_s, targ_s});
+  ObCreateSymbolicLink(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+
+  const std::uint32_t out_link_buf = fx.scratch + 0x080U;
+  GuestAnsiString out_ansi{};
+  out_ansi.length = 0U;
+  out_ansi.maximum_length = 128U;
+  out_ansi.buffer = out_link_buf;
+  fx.mem.CopyToGuest(fx.scratch + 0x070U, &out_ansi, sizeof(out_ansi));
+  ctx = fx.MakeCtx({link_s, fx.scratch + 0x070U});
+  ObTranslateSymbolicLink(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  CHECK(ReadGuestAnsiString(fx.mem, fx.scratch + 0x070U) == R"(\Device\Harddisk0\Partition1)");
+
+  // Create file via NtCreateFile, write payload, read back, verify scatter & query/set info.
+  const std::uint32_t f_ansi =
+      fx.WriteAnsiString(fx.scratch + 0x100U, fx.scratch + 0x110U, R"(work:\alpha.bin)");
+  const std::uint32_t f_attr = fx.WriteObjectAttr(fx.scratch + 0x140U, f_ansi);
+  const std::uint32_t h_ptr = fx.scratch + 0x160U;
+  const std::uint32_t iosb_ptr = fx.scratch + 0x168U;
+
+  ctx = fx.MakeCtx({h_ptr, x_generic_read | x_generic_write, f_attr, iosb_ptr, 0U, 0x80U, 3U,
+                    x_file_create, x_file_synchronous_io_nonalert | x_file_non_directory_file});
+  NtCreateFile(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  const auto fh = fx.mem.Read<std::uint32_t>(h_ptr);
+  CHECK(fx.mem.Read<std::uint32_t>(iosb_ptr + 4U) == x_file_created);
+
+  const std::string payload = "X-Metal Xbox 360 VFS round-trip payload 0123456789!";
+  const std::uint32_t wbuf = fx.scratch + 0x200U;
+  const std::uint32_t rbuf = fx.scratch + 0x300U;
+  fx.mem.CopyToGuest(wbuf, payload.data(), payload.size());
+
+  ctx =
+      fx.MakeCtx({fh, 0U, 0U, 0U, iosb_ptr, wbuf, static_cast<std::uint32_t>(payload.size()), 0U});
+  NtWriteFile(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  CHECK(fx.mem.Read<std::uint32_t>(iosb_ptr + 4U) == payload.size());
+
+  // Flush, set position back to 0 via NtSetInformationFile, read with async XEvent signal.
+  ctx = fx.MakeCtx({fh, iosb_ptr});
+  NtFlushBuffersFile(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+
+  const std::uint32_t info_buf = fx.scratch + 0x400U;
+  fx.mem.Write<std::uint64_t>(info_buf, 0ULL);
+  ctx = fx.MakeCtx({fh, iosb_ptr, info_buf, 8U, x_file_position_information});
+  NtSetInformationFile(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+
+  const std::uint32_t ev_h_ptr = fx.scratch + 0x170U;
+  ctx = fx.MakeCtx({ev_h_ptr, 0U, 0U, 0U});
+  NtCreateEvent(fx.ks, ctx);
+  const auto ev_h = fx.mem.Read<std::uint32_t>(ev_h_ptr);
+
+  ctx = fx.MakeCtx(
+      {fh, ev_h, 0U, 0U, iosb_ptr, rbuf, static_cast<std::uint32_t>(payload.size()), 0U});
+  NtReadFile(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  std::string read_back(payload.size(), '\0');
+  fx.mem.CopyFromGuest(read_back.data(), rbuf, payload.size());
+  CHECK(read_back == payload);
+  CHECK(fx.ks.object_table().LookupObject<XEvent>(ev_h)->IsSignaled());
+  ctx = fx.MakeCtx({ev_h});
+  NtClose(fx.ks, ctx);
+
+  // NtReadFileScatter into guest segment page.
+  const std::uint32_t seg_arr = fx.scratch + 0x480U;
+  const std::uint32_t seg_page = fx.scratch + 0x1000U;
+  const std::uint32_t off_zero = fx.scratch + 0x490U;
+  fx.mem.Write<std::uint32_t>(seg_arr, seg_page);
+  fx.mem.Write<std::uint32_t>(seg_arr + 4U, 0U);
+  fx.mem.Write<std::uint64_t>(off_zero, 0ULL);
+  ctx = fx.MakeCtx(
+      {fh, 0U, 0U, 0U, iosb_ptr, seg_arr, static_cast<std::uint32_t>(payload.size()), off_zero});
+  NtReadFileScatter(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  std::string scatter_back(payload.size(), '\0');
+  fx.mem.CopyFromGuest(scatter_back.data(), seg_page, payload.size());
+  CHECK(scatter_back == payload);
+
+  // NtQueryInformationFile (Standard, Basic, Position, NetworkOpen, Name, All) &
+  // NtQueryVolumeInformationFile (Volume, Size, Device, Attribute) & NtQueryFullAttributesFile.
+  ctx = fx.MakeCtx({fh, iosb_ptr, info_buf, 24U, x_file_standard_information});
+  NtQueryInformationFile(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  CHECK(fx.mem.Read<std::uint64_t>(info_buf + 8U) == payload.size());
+
+  ctx = fx.MakeCtx({fh, iosb_ptr, info_buf, 40U, x_file_basic_information});
+  NtQueryInformationFile(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+
+  ctx = fx.MakeCtx({fh, iosb_ptr, info_buf, 56U, x_file_network_open_information});
+  NtQueryInformationFile(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+
+  ctx = fx.MakeCtx({fh, iosb_ptr, info_buf, 256U, x_file_all_information});
+  NtQueryInformationFile(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+
+  ctx = fx.MakeCtx({fh, iosb_ptr, info_buf, 24U, x_file_fs_size_information});
+  NtQueryVolumeInformationFile(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+
+  ctx = fx.MakeCtx({fh, iosb_ptr, info_buf, 64U, x_file_fs_attribute_information});
+  NtQueryVolumeInformationFile(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+
+  ctx = fx.MakeCtx({f_attr, info_buf});
+  NtQueryFullAttributesFile(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  GuestFileNetworkOpenInfo full_info{};
+  fx.mem.CopyFromGuest(&full_info, info_buf, sizeof(full_info));
+  CHECK(full_info.end_of_file.Value() == payload.size());
+
+  // Object reference / duplicate / type validation.
+  const std::uint32_t dup_h_ptr = fx.scratch + 0x500U;
+  const std::uint32_t obj_out_ptr = fx.scratch + 0x504U;
+  ctx = fx.MakeCtx({fh, dup_h_ptr, 0U});
+  NtDuplicateObject(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  const auto dup_fh = fx.mem.Read<std::uint32_t>(dup_h_ptr);
+
+  const ExportEntry* file_type = fx.ks.export_resolver().FindExport("xboxkrnl.exe", 0x003EU);
+  const ExportEntry* ev_type = fx.ks.export_resolver().FindExport("xboxkrnl.exe", 0x000EU);
+  REQUIRE(file_type != nullptr);
+  REQUIRE(ev_type != nullptr);
+
+  ctx = fx.MakeCtx({fh, ev_type->guest_address, obj_out_ptr});
+  ObReferenceObjectByHandle(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_object_type_mismatch);
+
+  ctx = fx.MakeCtx({fh, file_type->guest_address, obj_out_ptr});
+  ObReferenceObjectByHandle(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  const auto file_obj_ptr = fx.mem.Read<std::uint32_t>(obj_out_ptr);
+  CHECK(file_obj_ptr != 0U);
+  ctx = fx.MakeCtx({file_obj_ptr});
+  ObIsTitleObject(fx.ks, ctx);
+  CHECK(ctx.r[3] == 1ULL);
+  ctx = fx.MakeCtx({file_obj_ptr});
+  ObDereferenceObject(fx.ks, ctx);
+
+  ctx = fx.MakeCtx({dup_fh});
+  NtClose(fx.ks, ctx);
+  ctx = fx.MakeCtx({fh});
+  NtClose(fx.ks, ctx);
+
+  // Create a second file and enumerate directory via NtQueryDirectoryFile with wildcard *.bin.
+  const std::uint32_t f2_ansi =
+      fx.WriteAnsiString(fx.scratch + 0x520U, fx.scratch + 0x530U, R"(work:\beta.txt)");
+  const std::uint32_t f2_attr = fx.WriteObjectAttr(fx.scratch + 0x560U, f2_ansi);
+  ctx = fx.MakeCtx({h_ptr, x_generic_write, f2_attr, iosb_ptr, 0U, 0x80U, 3U, x_file_create, 0U});
+  NtCreateFile(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  ctx = fx.MakeCtx({fx.mem.Read<std::uint32_t>(h_ptr)});
+  NtClose(fx.ks, ctx);
+
+  const std::uint32_t d_ansi =
+      fx.WriteAnsiString(fx.scratch + 0x580U, fx.scratch + 0x590U, R"(work:\)");
+  const std::uint32_t d_attr = fx.WriteObjectAttr(fx.scratch + 0x5B0U, d_ansi);
+  ctx = fx.MakeCtx({h_ptr, x_generic_read, d_attr, iosb_ptr, 3U, x_file_directory_file});
+  NtOpenFile(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  const auto dir_h = fx.mem.Read<std::uint32_t>(h_ptr);
+
+  const std::uint32_t pat_ansi =
+      fx.WriteAnsiString(fx.scratch + 0x5D0U, fx.scratch + 0x5E0U, "*.bin");
+  ctx = fx.MakeCtx({dir_h, 0U, 0U, 0U, iosb_ptr, info_buf, 256U, pat_ansi, 1U});
+  NtQueryDirectoryFile(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  GuestFileDirectoryInfo dir_entry{};
+  fx.mem.CopyFromGuest(&dir_entry, info_buf, sizeof(dir_entry));
+  std::string entry_name(dir_entry.file_name_length.Value(), '\0');
+  fx.mem.CopyFromGuest(entry_name.data(),
+                       info_buf + static_cast<std::uint32_t>(sizeof(GuestFileDirectoryInfo)),
+                       entry_name.size());
+  CHECK(entry_name == "alpha.bin");
+
+  // Next scan returns x_status_no_more_files.
+  ctx = fx.MakeCtx({dir_h, 0U, 0U, 0U, iosb_ptr, info_buf, 256U, pat_ansi, 0U});
+  NtQueryDirectoryFile(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_no_more_files);
+
+  ctx = fx.MakeCtx({dir_h});
+  NtClose(fx.ks, ctx);
+  ctx = fx.MakeCtx({link_s});
+  ObDeleteSymbolicLink(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+
+  std::filesystem::remove_all(tmp_root, ec);
+}
+
+// ============================================================================
+// 5. Video Bridge (IGraphicsSystem / NullGraphicsSystem + Live VBlank DPC)
+// ============================================================================
+
+TEST_CASE("xboxkrnl video ordinals route cleanly through IGraphicsSystem and VBlank DPC",
+          "[kernel][xboxkrnl][video]") {
+  XboxkrnlFixture fx(/*init_backend=*/true);
+
+  const std::uint32_t rb_base = 0xA0200000U;
+  const std::uint32_t rptr_wb = fx.scratch + 0x000U;
+  auto ctx = fx.MakeCtx({rb_base, 14U});
+  VdInitializeRingBuffer(fx.ks, ctx);
+  CHECK(fx.gpu.ring_buffer_base() == rb_base);
+  CHECK(fx.gpu.ring_buffer_log2_size() == 14U);
+
+  ctx = fx.MakeCtx({fx.scratch + 0x020U, 0U, 0U, 0U, 0U});
+  VdInitializeEngines(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+
+  ctx = fx.MakeCtx({rptr_wb, 4U});
+  VdEnableRingBufferRPtrWriteBack(fx.ks, ctx);
+  CHECK(fx.gpu.read_pointer_writeback_ptr() == rptr_wb);
+
+  const std::uint32_t cmd0_ptr = fx.scratch + 0x040U;
+  const std::uint32_t cmd1_ptr = fx.scratch + 0x044U;
+  ctx = fx.MakeCtx({cmd0_ptr, cmd1_ptr});
+  VdGetSystemCommandBuffer(fx.ks, ctx);
+  CHECK(fx.mem.Read<std::uint32_t>(cmd0_ptr) != 0U);
+
+  // Query & override display mode.
+  const std::uint32_t vmode_ptr = fx.scratch + 0x100U;
+  const std::uint32_t dinfo_ptr = fx.scratch + 0x180U;
+  ctx = fx.MakeCtx({vmode_ptr});
+  VdGetCurrentDisplayMode(fx.ks, ctx);
+  GuestVideoMode vm{};
+  fx.mem.CopyFromGuest(&vm, vmode_ptr, sizeof(vm));
+  CHECK(vm.display_width.Value() == 1280U);
+  CHECK(vm.display_height.Value() == 720U);
+  CHECK(vm.is_widescreen.Value() == 1U);
+  CHECK(vm.is_hi_def.Value() == 1U);
+
+  ctx = fx.MakeCtx({dinfo_ptr});
+  VdGetCurrentDisplayInformation(fx.ks, ctx);
+  CHECK(fx.mem.Read<std::uint16_t>(dinfo_ptr) == 1280U);
+  CHECK(fx.mem.Read<std::uint16_t>(dinfo_ptr + 2U) == 720U);
+
+  ctx = fx.MakeCtx({});
+  VdQueryVideoFlags(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == 0x3U);
+
+  ctx = fx.MakeCtx({1920U, 1080U, std::bit_cast<std::uint32_t>(60.0F)});
+  VdSetDisplayModeOverride(fx.ks, ctx);
+  CHECK(fx.gpu.GetCurrentDisplayMode().width == 1920U);
+  CHECK(fx.gpu.GetCurrentDisplayMode().height == 1080U);
+
+  // VdSwap updates NullGraphicsSystem swap count & frontbuffer info.
+  const std::uint32_t fb_ptr_slot = fx.scratch + 0x200U;
+  fx.mem.Write<std::uint32_t>(fb_ptr_slot, 0xA0500000U);
+  ctx = fx.MakeCtx({0U, 0U, 0U, 0U, 0U, fb_ptr_slot, 0U, 0U});
+  VdSwap(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  CHECK(fx.gpu.swap_count() == 1U);
+  CHECK(fx.gpu.LastSwapInfo().frontbuffer_ptr == 0xA0500000U);
+
+  // VdSetGraphicsInterruptCallback -> TriggerVBlank() -> DpcDispatcher -> live PPC64 guest cb!
+  const std::uint32_t cb_code_va =
+      fx.mem.AllocateVirtual(0x4000U, 0x4000U, xmetal::memory::PageAccess::kExecuteReadWrite);
+  REQUIRE(cb_code_va != 0U);
+  const std::uint32_t vblank_out_va = fx.scratch + 0x240U;
+  fx.mem.Write<std::uint32_t>(vblank_out_va, 0U);
+  const std::array<std::uint32_t, 4> vblank_prog = {
+      PpcAddis(6U, 0U, static_cast<std::int16_t>((vblank_out_va >> 16U) & 0xFFFFU)),
+      PpcOri(6U, 6U, static_cast<std::uint16_t>(vblank_out_va & 0xFFFFU)),
+      PpcStw(4U, 6U, 0),  // stores r4 = user_data
+      ppc_blr,
+  };
+  WriteGuestWords(fx.mem, cb_code_va, vblank_prog);
+
+  ctx = fx.MakeCtx({cb_code_va, 0x56424C4BU});
+  VdSetGraphicsInterruptCallback(fx.ks, ctx);
+  fx.gpu.TriggerVBlank();
+  for (int i = 0; i < 100 && fx.mem.Read<std::uint32_t>(vblank_out_va) == 0U; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  CHECK(fx.mem.Read<std::uint32_t>(vblank_out_va) == 0x56424C4BU);
+
+  ctx = fx.MakeCtx({});
+  VdIsHSIOTrainingSucceeded(fx.ks, ctx);
+  CHECK(ctx.r[3] == 1ULL);
+  VdGetGraphicsAsicID(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) != 0U);
+  VdEnableDisableClockGating(fx.ks, ctx);
+  VdPersistDisplay(fx.ks, ctx);
+  CHECK(ctx.r[3] == 1ULL);
+  VdShutdownEngines(fx.ks, ctx);
+  (void)fx.mem.Deallocate(cb_code_va);
+}
+
+// ============================================================================
+// 6. Audio & XMA Bridge (IAudioSystem / NullAudioSystem)
+// ============================================================================
+
+TEST_CASE("xboxkrnl XAudio and XMA ordinals route cleanly through IAudioSystem",
+          "[kernel][xboxkrnl][audio]") {
+  XboxkrnlFixture fx(/*init_backend=*/true);
+
+  const std::uint32_t out_u32 = fx.scratch + 0x000U;
+  auto ctx = fx.MakeCtx({out_u32});
+  XAudioGetSpeakerConfig(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  CHECK(fx.mem.Read<std::uint32_t>(out_u32) == xmetal::apu::default_speaker_config);
+
+  ctx = fx.MakeCtx({0U, out_u32});
+  XAudioGetVoiceCategoryVolumeChangeMask(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  CHECK(fx.mem.Read<std::uint32_t>(out_u32) == 0U);
+
+  ctx = fx.MakeCtx({2U});
+  ctx.f[1] = 0.75;
+  XAudioSetVoiceCategoryVolume(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  ctx = fx.MakeCtx({2U, out_u32});
+  XAudioGetVoiceCategoryVolume(fx.ks, ctx);
+  CHECK(fx.mem.Read<float>(out_u32) == 0.75F);
+
+  // Register render driver client -> PumpOnce() -> live PPC64 audio DPC -> SubmitFrame ->
+  // Unregister.
+  const std::uint32_t audio_code_va =
+      fx.mem.AllocateVirtual(0x4000U, 0x4000U, xmetal::memory::PageAccess::kExecuteReadWrite);
+  REQUIRE(audio_code_va != 0U);
+  const std::uint32_t audio_marker_va = fx.scratch + 0x040U;
+  fx.mem.Write<std::uint32_t>(audio_marker_va, 0U);
+  const std::array<std::uint32_t, 4> audio_prog = {
+      PpcAddis(6U, 0U, static_cast<std::int16_t>((audio_marker_va >> 16U) & 0xFFFFU)),
+      PpcOri(6U, 6U, static_cast<std::uint16_t>(audio_marker_va & 0xFFFFU)),
+      PpcStw(3U, 6U, 0),  // stores r3 = callback_arg
+      ppc_blr,
+  };
+  WriteGuestWords(fx.mem, audio_code_va, audio_prog);
+
+  const std::uint32_t cb_struct = fx.scratch + 0x080U;
+  const std::uint32_t client_idx_ptr = fx.scratch + 0x090U;
+  fx.mem.Write<std::uint32_t>(cb_struct + 0U, audio_code_va);
+  fx.mem.Write<std::uint32_t>(cb_struct + 4U, 0x41554430U);
+
+  ctx = fx.MakeCtx({cb_struct, client_idx_ptr});
+  XAudioRegisterRenderDriverClient(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  const auto client_idx = fx.mem.Read<std::uint32_t>(client_idx_ptr);
+
+  fx.apu.PumpOnce();
+  for (int i = 0; i < 100 && fx.mem.Read<std::uint32_t>(audio_marker_va) == 0U; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  CHECK(fx.mem.Read<std::uint32_t>(audio_marker_va) == 0x41554430U);
+
+  ctx = fx.MakeCtx({client_idx, 0xA0600000U});
+  XAudioSubmitRenderDriverFrame(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  CHECK(fx.apu.frames_submitted() == 1U);
+
+  ctx = fx.MakeCtx({client_idx});
+  XAudioUnregisterRenderDriverClient(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+
+  // XMA 320-context lifecycle.
+  const std::uint32_t xma_ctx_out = fx.scratch + 0x100U;
+  ctx = fx.MakeCtx({xma_ctx_out});
+  XMACreateContext(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  const auto xma_ctx = fx.mem.Read<std::uint32_t>(xma_ctx_out);
+  REQUIRE(xma_ctx != 0U);
+
+  ctx = fx.MakeCtx({xma_ctx, 0U});
+  XMAInitializeContext(fx.ks, ctx);
+  ctx = fx.MakeCtx({xma_ctx, 0xA0700000U, 2048U});
+  XMASetInputBuffer0(fx.ks, ctx);
+  ctx = fx.MakeCtx({xma_ctx});
+  XMAIsInputBuffer0Valid(fx.ks, ctx);
+  CHECK(ctx.r[3] == 1ULL);
+  ctx = fx.MakeCtx({xma_ctx});
+  XMAEnableContext(fx.ks, ctx);
+  ctx = fx.MakeCtx({xma_ctx});
+  XMAIsInputBuffer0Valid(fx.ks, ctx);
+  CHECK(ctx.r[3] == 0ULL);  // consumed cleanly so headless polling never spins
+  ctx = fx.MakeCtx({xma_ctx});
+  XMASetOutputBufferValid(fx.ks, ctx);
+  ctx = fx.MakeCtx({xma_ctx});
+  XMAIsOutputBufferValid(fx.ks, ctx);
+  CHECK(ctx.r[3] == 1ULL);
+  ctx = fx.MakeCtx({xma_ctx, 128U});
+  XMASetOutputBufferReadOffset(fx.ks, ctx);
+  ctx = fx.MakeCtx({xma_ctx});
+  XMAGetOutputBufferReadOffset(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == 128U);
+  ctx = fx.MakeCtx({xma_ctx});
+  XMABlockWhileInUse(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  ctx = fx.MakeCtx({xma_ctx});
+  XMADisableContext(fx.ks, ctx);
+  ctx = fx.MakeCtx({xma_ctx});
+  XMAReleaseContext(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+
+  (void)fx.mem.Deallocate(audio_code_va);
+}
+
+// ============================================================================
+// 7. Crypto (NIST/RFC Test Vectors), XConfig, DbgPrint, RTL & Modules
+// ============================================================================
+
+TEST_CASE("xboxkrnl XeCrypt SHA-1, HMAC-SHA1, AES-128, RC4, and Random standard vectors",
+          "[kernel][xboxkrnl][crypto]") {
+  XboxkrnlFixture fx;
+
+  // 7A. SHA-1 FIPS 180-4 test vector ("abc" -> a9993e364706816aba3e25717850c26c9cd0d89d).
+  const std::uint32_t sha_state = fx.scratch + 0x000U;
+  const std::uint32_t inp_va = fx.scratch + 0x100U;
+  const std::uint32_t out_va = fx.scratch + 0x200U;
+  fx.mem.CopyToGuest(inp_va, "abc", 3U);
+
+  auto ctx = fx.MakeCtx({sha_state});
+  XeCryptShaInit(fx.ks, ctx);
+  ctx = fx.MakeCtx({sha_state, inp_va, 1U});
+  XeCryptShaUpdate(fx.ks, ctx);
+  ctx = fx.MakeCtx({sha_state, inp_va + 1U, 2U});
+  XeCryptShaUpdate(fx.ks, ctx);
+  ctx = fx.MakeCtx({sha_state, out_va, 20U});
+  XeCryptShaFinal(fx.ks, ctx);
+
+  std::array<std::uint8_t, 20> sha_out{};
+  fx.mem.CopyFromGuest(sha_out.data(), out_va, sha_out.size());
+  CHECK(BytesToHex(sha_out) == "a9993e364706816aba3e25717850c26c9cd0d89d");
+
+  // Multi-chunk XeCryptSha ("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq").
+  constexpr std::string_view p1 = "abcdbcdecdefdefgefgh";
+  constexpr std::string_view p2 = "fghighijhijkijkljklm";
+  constexpr std::string_view p3 = "klmnlmnomnopnopq";
+  fx.mem.CopyToGuest(inp_va + 0x00U, p1.data(), p1.size());
+  fx.mem.CopyToGuest(inp_va + 0x40U, p2.data(), p2.size());
+  fx.mem.CopyToGuest(inp_va + 0x80U, p3.data(), p3.size());
+  ctx = fx.MakeCtx(
+      {inp_va, p1.size(), inp_va + 0x40U, p2.size(), inp_va + 0x80U, p3.size(), out_va, 20U});
+  XeCryptSha(fx.ks, ctx);
+  fx.mem.CopyFromGuest(sha_out.data(), out_va, sha_out.size());
+  CHECK(BytesToHex(sha_out) == "84983e441c3bd26ebaae4aa1f95129e5e54670f1");
+
+  // 7B. HMAC-SHA1 RFC 2202 vector #2 ("Jefe" / "what do ya want for nothing?").
+  const std::uint32_t hmac_key = fx.scratch + 0x300U;
+  const std::uint32_t hmac_msg = fx.scratch + 0x320U;
+  fx.mem.CopyToGuest(hmac_key, "Jefe", 4U);
+  fx.mem.CopyToGuest(hmac_msg, "what do ya want for nothing?", 28U);
+  ctx = fx.MakeCtx({hmac_key, 4U, hmac_msg, 28U, 0U, 0U, 0U, 0U, out_va, 20U});
+  XeCryptHmacSha(fx.ks, ctx);
+  fx.mem.CopyFromGuest(sha_out.data(), out_va, sha_out.size());
+  CHECK(BytesToHex(sha_out) == "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79");
+
+  // 7C. AES-128 ECB (NIST FIPS 197 Appendix B) & CBC round-trip with IV chaining.
+  const std::uint32_t aes_state = fx.scratch + 0x400U;
+  const std::uint32_t aes_key = fx.scratch + 0x500U;
+  const std::uint32_t aes_pt = fx.scratch + 0x520U;
+  const std::uint32_t aes_ct = fx.scratch + 0x540U;
+  const std::uint32_t aes_dec = fx.scratch + 0x560U;
+  const std::uint32_t aes_iv = fx.scratch + 0x580U;
+
+  const std::array<std::uint8_t, 16> fips_key = {0x2B, 0x7E, 0x15, 0x16, 0x28, 0xAE, 0xD2, 0xA6,
+                                                 0xAB, 0xF7, 0x15, 0x88, 0x09, 0xCF, 0x4F, 0x3C};
+  const std::array<std::uint8_t, 16> fips_pt = {0x32, 0x43, 0xF6, 0xA8, 0x88, 0x5A, 0x30, 0x8D,
+                                                0x31, 0x31, 0x98, 0xA2, 0xE0, 0x37, 0x07, 0x34};
+  fx.mem.CopyToGuest(aes_key, fips_key.data(), 16U);
+  fx.mem.CopyToGuest(aes_pt, fips_pt.data(), 16U);
+
+  ctx = fx.MakeCtx({aes_state, aes_key});
+  XeCryptAesKey(fx.ks, ctx);
+  ctx = fx.MakeCtx({aes_state, aes_pt, aes_ct, 1U});
+  XeCryptAesEcb(fx.ks, ctx);
+  std::array<std::uint8_t, 16> aes_out{};
+  fx.mem.CopyFromGuest(aes_out.data(), aes_ct, 16U);
+  CHECK(BytesToHex(aes_out) == "3925841d02dc09fbdc118597196a0b32");
+
+  ctx = fx.MakeCtx({aes_state, aes_ct, aes_dec, 0U});
+  XeCryptAesEcb(fx.ks, ctx);
+  fx.mem.CopyFromGuest(aes_out.data(), aes_dec, 16U);
+  CHECK(aes_out == fips_pt);
+
+  // CBC 32-byte round-trip.
+  const std::array<std::uint8_t, 16> init_iv = {0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+                                                0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F};
+  fx.mem.CopyToGuest(aes_iv, init_iv.data(), 16U);
+  ctx = fx.MakeCtx({aes_state, aes_pt, 16U, aes_ct, aes_iv, 1U});
+  XeCryptAesCbc(fx.ks, ctx);
+  fx.mem.CopyToGuest(aes_iv, init_iv.data(), 16U);
+  ctx = fx.MakeCtx({aes_state, aes_ct, 16U, aes_dec, aes_iv, 0U});
+  XeCryptAesCbc(fx.ks, ctx);
+  fx.mem.CopyFromGuest(aes_out.data(), aes_dec, 16U);
+  CHECK(aes_out == fips_pt);
+
+  // 7D. RC4 standard vector ("Key" / "Plaintext" -> bbf316e8d940af0ad3).
+  const std::uint32_t rc4_state = fx.scratch + 0x600U;
+  const std::uint32_t rc4_key = fx.scratch + 0x720U;
+  const std::uint32_t rc4_buf = fx.scratch + 0x740U;
+  fx.mem.CopyToGuest(rc4_key, "Key", 3U);
+  fx.mem.CopyToGuest(rc4_buf, "Plaintext", 9U);
+
+  ctx = fx.MakeCtx({rc4_state, rc4_key, 3U});
+  XeCryptRc4Key(fx.ks, ctx);
+  ctx = fx.MakeCtx({rc4_state, rc4_buf, 9U});
+  XeCryptRc4Ecb(fx.ks, ctx);
+  std::array<std::uint8_t, 9> rc4_out{};
+  fx.mem.CopyFromGuest(rc4_out.data(), rc4_buf, 9U);
+  CHECK(BytesToHex(rc4_out) == "bbf316e8d940af0ad3");
+
+  // One-shot XeCryptRc4 decrypts back to "Plaintext".
+  ctx = fx.MakeCtx({rc4_key, 3U, rc4_buf, 9U});
+  XeCryptRc4(fx.ks, ctx);
+  std::string rc4_plain(9U, '\0');
+  fx.mem.CopyFromGuest(rc4_plain.data(), rc4_buf, 9U);
+  CHECK(rc4_plain == "Plaintext");
+
+  // 7E. XeCryptRandom entropy check.
+  const std::uint32_t rnd1 = fx.scratch + 0x800U;
+  const std::uint32_t rnd2 = fx.scratch + 0x840U;
+  ctx = fx.MakeCtx({rnd1, 32U});
+  XeCryptRandom(fx.ks, ctx);
+  ctx = fx.MakeCtx({rnd2, 32U});
+  XeCryptRandom(fx.ks, ctx);
+  std::array<std::uint8_t, 32> b1{};
+  std::array<std::uint8_t, 32> b2{};
+  fx.mem.CopyFromGuest(b1.data(), rnd1, 32U);
+  fx.mem.CopyFromGuest(b2.data(), rnd2, 32U);
+  CHECK(b1 != b2);
+}
+
+TEST_CASE("xboxkrnl XConfig, DbgPrint, RTL strings/formatting/time, and module resolution",
+          "[kernel][xboxkrnl][rtl]") {
+  XboxkrnlFixture fx;
+
+  // XConfig default query + buffer-too-small + Set/Get round-trip.
+  const std::uint32_t cfg_buf = fx.scratch + 0x000U;
+  const std::uint32_t req_sz = fx.scratch + 0x020U;
+  auto ctx = fx.MakeCtx({0x0002U, 0x0003U, cfg_buf, 2U, req_sz});  // Language (4 bytes)
+  ExGetXConfigSetting(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_buffer_too_small);
+  CHECK(fx.mem.Read<std::uint16_t>(req_sz) == 4U);
+
+  ctx = fx.MakeCtx({0x0002U, 0x0003U, cfg_buf, 4U, req_sz});
+  ExGetXConfigSetting(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  CHECK(fx.mem.Read<std::uint32_t>(cfg_buf) == 1U);  // English
+
+  fx.mem.Write<std::uint32_t>(cfg_buf, 2U);  // Japanese
+  ctx = fx.MakeCtx({0x0002U, 0x0003U, cfg_buf, 4U});
+  ExSetXConfigSetting(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  fx.mem.Write<std::uint32_t>(cfg_buf, 0U);
+  ctx = fx.MakeCtx({0x0002U, 0x0003U, cfg_buf, 4U, req_sz});
+  ExGetXConfigSetting(fx.ks, ctx);
+  CHECK(fx.mem.Read<std::uint32_t>(cfg_buf) == 2U);
+
+  // DbgPrint captured via custom spdlog sink -> verifies kKernel Unified Logging routing.
+  auto sink = std::make_shared<CaptureLogSink>();
+  xmetal::base::AddLogSink(sink);
+  const std::uint32_t fmt_va = fx.scratch + 0x100U;
+  const std::uint32_t str_arg = fx.scratch + 0x140U;
+  (void)WriteGuestString(fx.mem, fmt_va, "Hello %s #%d 0x%04X\n", 64U);
+  (void)WriteGuestString(fx.mem, str_arg, "X-Metal", 32U);
+  ctx = fx.MakeCtx({fmt_va, str_arg, 360U, 0xBEEFU});
+  DbgPrint(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  xmetal::base::ClearExtraLogSinks();
+
+  const std::vector<std::string> logs = sink->Messages();
+  bool found_dbg = false;
+  for (const std::string& line : logs) {
+    if (line.find("Hello X-Metal #360 0xBEEF") != std::string::npos) {
+      found_dbg = true;
+      break;
+    }
+  }
+  CHECK(found_dbg);
+
+  // RtlInitAnsiString / RtlAnsiStringToUnicodeString / RtlUnicodeStringToAnsiString / RtlFree*.
+  const std::uint32_t cstr_va = fx.scratch + 0x200U;
+  const std::uint32_t ansi_va = fx.scratch + 0x240U;
+  const std::uint32_t uni_va = fx.scratch + 0x250U;
+  const std::uint32_t ansi2_va = fx.scratch + 0x260U;
+  (void)WriteGuestString(fx.mem, cstr_va, "Xenon360", 32U);
+  ctx = fx.MakeCtx({ansi_va, cstr_va});
+  RtlInitAnsiString(fx.ks, ctx);
+  CHECK(ReadGuestAnsiString(fx.mem, ansi_va) == "Xenon360");
+
+  ctx = fx.MakeCtx({uni_va, ansi_va, 1U});
+  RtlAnsiStringToUnicodeString(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  CHECK(ReadGuestUnicodeString(fx.mem, uni_va) == "Xenon360");
+
+  ctx = fx.MakeCtx({ansi2_va, uni_va, 1U});
+  RtlUnicodeStringToAnsiString(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  CHECK(ReadGuestAnsiString(fx.mem, ansi2_va) == "Xenon360");
+
+  ctx = fx.MakeCtx({ansi_va, ansi2_va, 1U});
+  RtlCompareString(fx.ks, ctx);
+  CHECK(static_cast<std::int32_t>(ctx.r[3]) == 0);
+
+  ctx = fx.MakeCtx({uni_va});
+  RtlFreeUnicodeString(fx.ks, ctx);
+  ctx = fx.MakeCtx({ansi2_va});
+  RtlFreeAnsiString(fx.ks, ctx);
+
+  // RtlFillMemoryUlong / RtlCompareMemoryUlong / RtlCompareMemory / RtlMultiByteToUnicodeN /
+  // RtlUnicodeToMultiByteN.
+  const std::uint32_t m1 = fx.scratch + 0x300U;
+  const std::uint32_t m2 = fx.scratch + 0x340U;
+  ctx = fx.MakeCtx({m1, 16U, 0x11223344U});
+  RtlFillMemoryUlong(fx.ks, ctx);
+  ctx = fx.MakeCtx({m2, 16U, 0x11223344U});
+  RtlFillMemoryUlong(fx.ks, ctx);
+  ctx = fx.MakeCtx({m1, 16U, 0x11223344U});
+  RtlCompareMemoryUlong(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == 16U);
+  fx.mem.Write<std::uint8_t>(m2 + 10U, 0xFFU);
+  ctx = fx.MakeCtx({m1, m2, 16U});
+  RtlCompareMemory(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == 10U);
+
+  const std::uint32_t mb_out = fx.scratch + 0x380U;
+  const std::uint32_t uni_out = fx.scratch + 0x3A0U;
+  const std::uint32_t res_len = fx.scratch + 0x3E0U;
+  ctx = fx.MakeCtx({uni_out, 32U, res_len, cstr_va, 8U});
+  RtlMultiByteToUnicodeN(fx.ks, ctx);
+  CHECK(fx.mem.Read<std::uint32_t>(res_len) == 16U);
+  ctx = fx.MakeCtx({mb_out, 32U, res_len, uni_out, 16U});
+  RtlUnicodeToMultiByteN(fx.ks, ctx);
+  CHECK(fx.mem.Read<std::uint32_t>(res_len) == 8U);
+
+  // RtlSnprintf / RtlSprintf / RtlVsnprintf / RtlNtStatusToDosError.
+  const std::uint32_t out_str = fx.scratch + 0x400U;
+  const std::uint32_t sn_fmt = fx.scratch + 0x460U;
+  (void)WriteGuestString(fx.mem, sn_fmt, "v=%d,%x", 32U);
+  ctx = fx.MakeCtx({out_str, 32U, sn_fmt, 42U, 0xABU});
+  RtlSnprintf(fx.ks, ctx);
+  CHECK(static_cast<std::int32_t>(ctx.r[3]) == 7);
+  CHECK(ReadGuestString(fx.mem, out_str) == "v=42,ab");
+
+  const std::uint32_t va_buf = fx.scratch + 0x490U;
+  fx.mem.Write<std::uint64_t>(va_buf + 0U, 99ULL);
+  fx.mem.Write<std::uint64_t>(va_buf + 8U, 0x10ULL);
+  ctx = fx.MakeCtx({out_str, 32U, sn_fmt, va_buf});
+  RtlVsnprintf(fx.ks, ctx);
+  CHECK(ReadGuestString(fx.mem, out_str) == "v=99,10");
+
+  ctx = fx.MakeCtx({x_status_invalid_handle});
+  RtlNtStatusToDosError(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == 6U);
+  ctx = fx.MakeCtx({x_status_no_such_file});
+  RtlNtStatusToDosError(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == 2U);
+
+  // RtlTimeFieldsToTime / RtlTimeToTimeFields exact leap-year & Unix-epoch round-trip.
+  const std::uint32_t tf_va = fx.scratch + 0x500U;
+  const std::uint32_t ft_va = fx.scratch + 0x520U;
+  const std::uint32_t tf2_va = fx.scratch + 0x530U;
+
+  GuestTimeFields unix_epoch{};
+  unix_epoch.year = 1970;
+  unix_epoch.month = 1;
+  unix_epoch.day = 1;
+  unix_epoch.hour = 0;
+  unix_epoch.minute = 0;
+  unix_epoch.second = 0;
+  unix_epoch.millisecond = 0;
+  fx.mem.CopyToGuest(tf_va, &unix_epoch, sizeof(unix_epoch));
+  ctx = fx.MakeCtx({tf_va, ft_va});
+  RtlTimeFieldsToTime(fx.ks, ctx);
+  REQUIRE(ctx.r[3] == 1ULL);
+  CHECK(fx.mem.Read<std::uint64_t>(ft_va) == xmetal::base::unix_to_filetime_epoch_offset);
+
+  GuestTimeFields leap_day{};
+  leap_day.year = 2000;
+  leap_day.month = 2;
+  leap_day.day = 29;
+  leap_day.hour = 13;
+  leap_day.minute = 45;
+  leap_day.second = 59;
+  leap_day.millisecond = 250;
+  fx.mem.CopyToGuest(tf_va, &leap_day, sizeof(leap_day));
+  ctx = fx.MakeCtx({tf_va, ft_va});
+  RtlTimeFieldsToTime(fx.ks, ctx);
+  REQUIRE(ctx.r[3] == 1ULL);
+  ctx = fx.MakeCtx({ft_va, tf2_va});
+  RtlTimeToTimeFields(fx.ks, ctx);
+  GuestTimeFields rt{};
+  fx.mem.CopyFromGuest(&rt, tf2_va, sizeof(rt));
+  CHECK(rt.year.Value() == 2000);
+  CHECK(rt.month.Value() == 2);
+  CHECK(rt.day.Value() == 29);
+  CHECK(rt.hour.Value() == 13);
+  CHECK(rt.minute.Value() == 45);
+  CHECK(rt.second.Value() == 59);
+  CHECK(rt.millisecond.Value() == 250);
+  CHECK(rt.weekday.Value() == 2);  // 2000-02-29 was Tuesday
+
+  // XexGetModuleHandle & XexGetProcedureAddress for xboxkrnl.exe!@0x0083.
+  const std::uint32_t mod_name = fx.scratch + 0x560U;
+  const std::uint32_t mod_h_out = fx.scratch + 0x580U;
+  const std::uint32_t proc_out = fx.scratch + 0x584U;
+  (void)WriteGuestString(fx.mem, mod_name, "xboxkrnl.exe", 32U);
+  ctx = fx.MakeCtx({mod_name, mod_h_out});
+  XexGetModuleHandle(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  const auto krnl_h = fx.mem.Read<std::uint32_t>(mod_h_out);
+  ctx = fx.MakeCtx({krnl_h, 0x0083U, proc_out});
+  XexGetProcedureAddress(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  CHECK(fx.mem.Read<std::uint32_t>(proc_out) ==
+        fx.ks.hle_dispatcher().FindThunkAddress("xboxkrnl.exe", 0x0083U));
+
+  // Notifications, SMC & HalReturnToFirmware.
+  ctx = fx.MakeCtx({fx.scratch + 0x600U, 1U});
+  ExRegisterTitleTerminateNotification(fx.ks, ctx);
+  ExRegisterThreadNotification(fx.ks, ctx);
+  const std::uint32_t smc_in = fx.scratch + 0x620U;
+  const std::uint32_t smc_out = fx.scratch + 0x640U;
+  fx.mem.Write<std::uint8_t>(smc_in, 0x0AU);
+  ctx = fx.MakeCtx({smc_in, smc_out});
+  HalSendSMCMessage(fx.ks, ctx);
+  CHECK(fx.mem.Read<std::uint8_t>(smc_out + 1U) == 0x60U);
+
+  ctx = fx.MakeCtx({5U});
+  HalReturnToFirmware(fx.ks, ctx);
+  CHECK(fx.ks.IsTitleTerminationRequested());
+  CHECK(fx.ks.title_exit_code() == 5U);
+}
+
+namespace {
+
+// Builds a minimal valid unencrypted uncompressed XEX2 binary for testing XexLoadImage,
+// XexGetModuleSection, XexPcToFileHeader, XexCheckExecutablePrivilege, and RtlImageXexHeaderField.
+std::vector<std::byte> BuildMinimalTestXex2(std::uint32_t base_addr, std::uint32_t title_id,
+                                            bool with_export = false) {
+  using xmetal::base::AlignUp;
+  using xmetal::base::StoreBigEndian;
+  using xmetal::base::StoreLittleEndian;
+
+  constexpr std::uint32_t image_size = 0x4000U;
+  std::vector<std::byte> pe(image_size, std::byte{0});
+  auto* pe_u8 = reinterpret_cast<std::uint8_t*>(pe.data());
+
+  StoreLittleEndian<std::uint16_t>(pe_u8 + 0x00U, 0x5A4DU);
+  constexpr std::uint32_t pe_off = 0x80U;
+  StoreLittleEndian<std::uint32_t>(pe_u8 + 0x3CU, pe_off);
+  StoreLittleEndian<std::uint32_t>(pe_u8 + pe_off, 0x00004550U);
+  StoreLittleEndian<std::uint16_t>(pe_u8 + pe_off + 4U, 0x01F2U);
+  StoreLittleEndian<std::uint16_t>(pe_u8 + pe_off + 6U, 3U);
+  StoreLittleEndian<std::uint16_t>(pe_u8 + pe_off + 20U, 0xE0U);
+  StoreLittleEndian<std::uint16_t>(pe_u8 + pe_off + 22U, 0x0102U);
+
+  const std::size_t opt_off = pe_off + 24U;
+  StoreLittleEndian<std::uint16_t>(pe_u8 + opt_off + 0U, 0x010BU);
+  StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 16U, 0x1000U);
+  StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 28U, base_addr);
+  StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 56U, image_size);
+  StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 92U, 16U);
+
+  const auto write_sec = [&](std::size_t idx, std::string_view name, std::uint32_t rva,
+                             std::uint32_t vsize, std::uint32_t chars) {
+    std::uint8_t* s = pe_u8 + opt_off + 0xE0U + (idx * 40U);
+    const std::size_t n = std::min<std::size_t>(name.size(), 8U);
+    for (std::size_t i = 0U; i < n; ++i) {
+      s[i] = static_cast<std::uint8_t>(name[i]);
+    }
+    StoreLittleEndian<std::uint32_t>(s + 8U, vsize);
+    StoreLittleEndian<std::uint32_t>(s + 12U, rva);
+    StoreLittleEndian<std::uint32_t>(s + 16U, vsize);
+    StoreLittleEndian<std::uint32_t>(s + 20U, rva);
+    StoreLittleEndian<std::uint32_t>(s + 36U, chars);
+  };
+  write_sec(0U, ".text", 0x1000U, 0x1000U, 0x60000020U);
+  write_sec(1U, ".rdata", 0x2000U, 0x1000U, 0x40000040U);
+  write_sec(2U, ".data", 0x3000U, 0x1000U, 0xC0000040U);
+  StoreBigEndian<std::uint32_t>(pe_u8 + 0x1000U, 0x4E800020U);
+
+  std::uint32_t xex_export_table_va = 0U;
+  if (with_export) {
+    // Xex2ExportTable at RVA 0x2400 exporting ordinal 1 -> base_addr + 0x1000.
+    constexpr std::uint32_t exp_rva = 0x2400U;
+    xex_export_table_va = base_addr + exp_rva;
+    StoreBigEndian<std::uint32_t>(pe_u8 + exp_rva + 0x20U, base_addr >> 16U);  // imagebaseaddr>>16
+    StoreBigEndian<std::uint32_t>(pe_u8 + exp_rva + 0x24U, 1U);                // count
+    StoreBigEndian<std::uint32_t>(pe_u8 + exp_rva + 0x28U, 1U);                // base ordinal
+    StoreBigEndian<std::uint32_t>(pe_u8 + exp_rva + 0x2CU, 0x1000U);           // ord 1 RVA
+  }
+
+  std::vector<std::byte> hdr;
+  const auto append_zeros = [&](std::size_t n) -> std::size_t {
+    const std::size_t off = hdr.size();
+    hdr.resize(off + n, std::byte{0});
+    return off;
+  };
+  const auto align_hdr = [&](std::size_t align) {
+    hdr.resize(AlignUp<std::size_t>(hdr.size(), align), std::byte{0});
+  };
+
+  constexpr std::uint32_t opt_count = 8U;
+  (void)append_zeros(sizeof(Xex2RawHeader) + (opt_count * sizeof(Xex2RawOptHeader)));
+  std::vector<Xex2OptHeader> opts;
+  const auto add_opt = [&](Xex2OptHeaderKey k, std::uint32_t v) {
+    opts.push_back(Xex2OptHeader{.key = static_cast<std::uint32_t>(k), .value = v});
+  };
+
+  align_hdr(4U);
+  const auto fmt_off = static_cast<std::uint32_t>(hdr.size());
+  (void)append_zeros(8U);
+  StoreBigEndian<std::uint32_t>(hdr.data() + fmt_off + 0U, 8U);
+  StoreBigEndian<std::uint16_t>(hdr.data() + fmt_off + 4U,
+                                static_cast<std::uint16_t>(Xex2EncryptionType::kNotEncrypted));
+  StoreBigEndian<std::uint16_t>(hdr.data() + fmt_off + 6U,
+                                static_cast<std::uint16_t>(Xex2CompressionType::kNone));
+  add_opt(Xex2OptHeaderKey::kBaseFileFormat, fmt_off);
+
+  add_opt(Xex2OptHeaderKey::kEntryPoint, base_addr + 0x1000U);
+  add_opt(Xex2OptHeaderKey::kImageBaseAddress, base_addr);
+  add_opt(Xex2OptHeaderKey::kDefaultStackSize, 0x10000U);
+  add_opt(Xex2OptHeaderKey::kDefaultHeapSize, 0x20000U);
+  add_opt(Xex2OptHeaderKey::kSystemFlags, 0x00000005U);
+
+  align_hdr(4U);
+  const auto exec_off = static_cast<std::uint32_t>(hdr.size());
+  (void)append_zeros(sizeof(Xex2RawExecutionInfo));
+  StoreBigEndian<std::uint32_t>(hdr.data() + exec_off + 0x00U, 0x11223344U);
+  StoreBigEndian<std::uint32_t>(hdr.data() + exec_off + 0x04U, 0x20044970U);
+  StoreBigEndian<std::uint32_t>(hdr.data() + exec_off + 0x08U, 0x20044970U);
+  StoreBigEndian<std::uint32_t>(hdr.data() + exec_off + 0x0CU, title_id);
+  StoreBigEndian<std::uint32_t>(hdr.data() + exec_off + 0x14U, title_id);
+  add_opt(Xex2OptHeaderKey::kExecutionInfo, exec_off);
+
+  align_hdr(4U);
+  const auto tls_off = static_cast<std::uint32_t>(hdr.size());
+  (void)append_zeros(sizeof(Xex2RawTlsInfo));
+  StoreBigEndian<std::uint32_t>(hdr.data() + tls_off + 0x00U, 8U);
+  StoreBigEndian<std::uint32_t>(hdr.data() + tls_off + 0x04U, base_addr + 0x3000U);
+  StoreBigEndian<std::uint32_t>(hdr.data() + tls_off + 0x08U, 0x40U);
+  StoreBigEndian<std::uint32_t>(hdr.data() + tls_off + 0x0CU, 0x10U);
+  add_opt(Xex2OptHeaderKey::kTlsInfo, tls_off);
+
+  align_hdr(16U);
+  const auto sec_off = static_cast<std::uint32_t>(hdr.size());
+  (void)append_zeros(sizeof(Xex2RawSecurityInfo));
+  StoreBigEndian<std::uint32_t>(hdr.data() + sec_off + 0x000U, sizeof(Xex2RawSecurityInfo));
+  StoreBigEndian<std::uint32_t>(hdr.data() + sec_off + 0x004U, image_size);
+  StoreBigEndian<std::uint32_t>(hdr.data() + sec_off + 0x10CU,
+                                static_cast<std::uint32_t>(Xex2ImageFlags::kPageSize4KB));
+  StoreBigEndian<std::uint32_t>(hdr.data() + sec_off + 0x110U, base_addr);
+  StoreBigEndian<std::uint32_t>(hdr.data() + sec_off + 0x160U, xex_export_table_va);
+  StoreBigEndian<std::uint32_t>(hdr.data() + sec_off + 0x178U, 0xFFFFFFFFU);
+  StoreBigEndian<std::uint32_t>(hdr.data() + sec_off + 0x17CU, 0x000000FFU);
+
+  align_hdr(0x100U);
+  const auto pe_data_offset = static_cast<std::uint32_t>(hdr.size());
+  StoreBigEndian<std::uint32_t>(hdr.data() + 0x00U, kXex2Magic);
+  StoreBigEndian<std::uint32_t>(hdr.data() + 0x04U,
+                                static_cast<std::uint32_t>(with_export ? Xex2ModuleFlags::kDllModule
+                                                                       : Xex2ModuleFlags::kTitle));
+  StoreBigEndian<std::uint32_t>(hdr.data() + 0x08U, pe_data_offset);
+  StoreBigEndian<std::uint32_t>(hdr.data() + 0x10U, sec_off);
+  StoreBigEndian<std::uint32_t>(hdr.data() + 0x14U, opt_count);
+  for (std::size_t i = 0U; i < opts.size(); ++i) {
+    const std::size_t off = sizeof(Xex2RawHeader) + (i * sizeof(Xex2RawOptHeader));
+    StoreBigEndian<std::uint32_t>(hdr.data() + off + 0U, opts[i].key);
+    StoreBigEndian<std::uint32_t>(hdr.data() + off + 4U, opts[i].value);
+  }
+  hdr.insert(hdr.end(), pe.begin(), pe.end());
+  return hdr;
+}
+
+}  // namespace
+
+TEST_CASE("xboxkrnl memory edge cases, protections, large pools, and kernel stacks",
+          "[kernel][xboxkrnl][memory]") {
+  XboxkrnlFixture fx;
+  const std::uint32_t base_ptr = fx.scratch + 0x000U;
+  const std::uint32_t size_ptr = fx.scratch + 0x004U;
+  const std::uint32_t old_prot_ptr = fx.scratch + 0x008U;
+  const std::uint32_t mbi_ptr = fx.scratch + 0x020U;
+
+  // Invalid parameter paths.
+  auto ctx = fx.MakeCtx({0U, 0U, 0U, x_mem_commit, x_page_readwrite});
+  NtAllocateVirtualMemory(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_invalid_parameter);
+
+  fx.mem.Write<std::uint32_t>(base_ptr, 0U);
+  fx.mem.Write<std::uint32_t>(size_ptr, 0U);
+  ctx = fx.MakeCtx({base_ptr, size_ptr, x_mem_commit, x_page_readwrite, 0U});
+  NtAllocateVirtualMemory(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_invalid_parameter);
+
+  // 64 KiB heap reserve + commit + all PageAccess mappings + decommit + release.
+  fx.mem.Write<std::uint32_t>(base_ptr, 0U);
+  fx.mem.Write<std::uint32_t>(size_ptr, 0x10000U);
+  ctx = fx.MakeCtx({base_ptr, size_ptr, x_mem_reserve | x_mem_large_pages, x_page_readwrite});
+  NtAllocateVirtualMemory(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  const auto va64 = fx.mem.Read<std::uint32_t>(base_ptr);
+  REQUIRE(va64 != 0U);
+
+  // Commit on already-reserved address.
+  ctx = fx.MakeCtx({base_ptr, size_ptr, x_mem_commit, x_page_execute_readwrite});
+  NtAllocateVirtualMemory(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+
+  // Cycle through all NT page protections to exercise both translation tables.
+  constexpr std::array<std::uint32_t, 6> prots = {
+      x_page_noaccess, x_page_readonly,     x_page_readwrite,
+      x_page_execute,  x_page_execute_read, x_page_execute_readwrite,
+  };
+  for (const std::uint32_t p : prots) {
+    ctx = fx.MakeCtx({base_ptr, size_ptr, p, old_prot_ptr});
+    NtProtectVirtualMemory(fx.ks, ctx);
+    CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+
+    ctx = fx.MakeCtx({va64});
+    MmQueryAddressProtect(fx.ks, ctx);
+    CHECK(static_cast<std::uint32_t>(ctx.r[3]) == p);
+  }
+
+  // Decommit then release.
+  ctx = fx.MakeCtx({base_ptr, size_ptr, x_mem_decommit});
+  NtFreeVirtualMemory(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+
+  ctx = fx.MakeCtx({base_ptr, size_ptr, x_mem_release});
+  NtFreeVirtualMemory(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+
+  // NtQueryVirtualMemory on unmapped/free VA + invalid params.
+  ctx = fx.MakeCtx({0x12340000U, mbi_ptr});
+  NtQueryVirtualMemory(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  ctx = fx.MakeCtx({0U, 0U});
+  NtQueryVirtualMemory(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_invalid_parameter);
+
+  // Fixed-address virtual allocation (non-zero requested base).
+  fx.mem.Write<std::uint32_t>(base_ptr, 0x35000000U);
+  fx.mem.Write<std::uint32_t>(size_ptr, 0x2000U);
+  ctx = fx.MakeCtx({base_ptr, size_ptr, x_mem_commit | x_mem_reserve, x_page_readwrite});
+  NtAllocateVirtualMemory(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  ctx = fx.MakeCtx({base_ptr, size_ptr, x_mem_release});
+  NtFreeVirtualMemory(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+
+  // Physical memory edge cases (zero size, unmapped queries, invalid stats size).
+  ctx = fx.MakeCtx({0U, 0U, x_page_readwrite, 0U, 0U, 0U});
+  MmAllocatePhysicalMemoryEx(fx.ks, ctx);
+  CHECK(ctx.r[3] == 0ULL);
+  ctx = fx.MakeCtx({0U, 0U});
+  MmFreePhysicalMemory(fx.ks, ctx);
+  ctx = fx.MakeCtx({0U});
+  MmGetPhysicalAddress(fx.ks, ctx);
+  CHECK(ctx.r[3] == 0ULL);
+  ctx = fx.MakeCtx({0x00000000U});
+  MmIsAddressValid(fx.ks, ctx);
+  CHECK(ctx.r[3] == 0ULL);
+  ctx = fx.MakeCtx({0U});
+  MmQueryAllocationSize(fx.ks, ctx);
+  CHECK(ctx.r[3] == 0ULL);
+  fx.mem.Write<std::uint32_t>(mbi_ptr, 16U);  // too small
+  ctx = fx.MakeCtx({mbi_ptr});
+  MmQueryStatistics(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_info_length_mismatch);
+
+  // ExAllocatePoolWithTag (small & large virtual-heap pool) + ExFreePool(0) + unknown size.
+  ctx = fx.MakeCtx({128U, 0x54414731U});
+  ExAllocatePoolWithTag(fx.ks, ctx);
+  const auto small_pool = static_cast<std::uint32_t>(ctx.r[3]);
+  REQUIRE(small_pool != 0U);
+  ctx = fx.MakeCtx({small_pool});
+  ExFreePool(fx.ks, ctx);
+
+  ctx = fx.MakeCtx({0x80000U, 0x42494731U});  // 512 KiB -> virtual heap fallback
+  ExAllocatePoolWithTag(fx.ks, ctx);
+  const auto big_pool = static_cast<std::uint32_t>(ctx.r[3]);
+  REQUIRE(big_pool != 0U);
+  ctx = fx.MakeCtx({big_pool});
+  ExQueryPoolBlockSize(fx.ks, ctx);
+  CHECK(ctx.r[3] == 0x80000ULL);
+  ctx = fx.MakeCtx({big_pool});
+  ExFreePool(fx.ks, ctx);
+  ctx = fx.MakeCtx({0U});
+  ExFreePool(fx.ks, ctx);
+  ctx = fx.MakeCtx({0x12345678U});
+  ExQueryPoolBlockSize(fx.ks, ctx);
+  CHECK(ctx.r[3] == 0ULL);
+
+  // Encrypted memory error paths.
+  ctx = fx.MakeCtx({0U, 0U});
+  NtAllocateEncryptedMemory(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_invalid_parameter);
+  ctx = fx.MakeCtx({0U, 0U});
+  NtFreeEncryptedMemory(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_invalid_parameter);
+
+  // MmMapIoSpace (null, MMIO range, RAM mirror) + MmCreateKernelStack / MmDeleteKernelStack.
+  ctx = fx.MakeCtx({0U, 0x1000U, 0U});
+  MmMapIoSpace(fx.ks, ctx);
+  CHECK(ctx.r[3] == 0ULL);
+  ctx = fx.MakeCtx({0x7FC80000U, 0x1000U, 0U});
+  MmMapIoSpace(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == 0x7FC80000U);
+  ctx = fx.MakeCtx({0x00100000U, 0x1000U, 0U});
+  MmMapIoSpace(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == 0xA0100000U);
+
+  ctx = fx.MakeCtx({0x8000U, 0U});
+  MmCreateKernelStack(fx.ks, ctx);
+  const auto kstack_top = static_cast<std::uint32_t>(ctx.r[3]);
+  REQUIRE(kstack_top != 0U);
+  ctx = fx.MakeCtx({kstack_top, kstack_top - 0x8000U});
+  MmDeleteKernelStack(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+
+  ctx = fx.MakeCtx({0U, 0U});  // default 64 KiB stack
+  MmCreateKernelStack(fx.ks, ctx);
+  const auto kstack2_top = static_cast<std::uint32_t>(ctx.r[3]);
+  REQUIRE(kstack2_top != 0U);
+  ctx = fx.MakeCtx({kstack2_top - 0x10000U, 0U});
+  MmDeleteKernelStack(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+}
+
+TEST_CASE("xboxkrnl threading lazy dispatchers, queries, SList, alerts, and caches",
+          "[kernel][xboxkrnl][threading]") {
+  XboxkrnlFixture fx(/*init_backend=*/true);
+
+  // Lazy-created kernel dispatcher objects (written directly into guest RAM without KeInitialize*).
+  const std::uint32_t raw_notif_ev = fx.scratch + 0x000U;
+  const std::uint32_t raw_sync_ev = fx.scratch + 0x040U;
+  const std::uint32_t raw_mutant = fx.scratch + 0x080U;
+  const std::uint32_t raw_sem = fx.scratch + 0x0C0U;
+  const std::uint32_t raw_ntimer = fx.scratch + 0x100U;
+  const std::uint32_t raw_stimer = fx.scratch + 0x140U;
+
+  auto write_hdr = [&](std::uint32_t va, std::uint8_t type, std::int32_t signal_state) {
+    GuestDispatcherHeader hdr{};
+    hdr.type = type;
+    hdr.signal_state = signal_state;
+    fx.mem.CopyToGuest(va, &hdr, sizeof(hdr));
+  };
+  write_hdr(raw_notif_ev, 0U, 1);
+  write_hdr(raw_sync_ev, 1U, 1);
+  write_hdr(raw_mutant, 2U, 1);
+  write_hdr(raw_sem, 5U, 2);
+  fx.mem.Write<std::int32_t>(raw_sem + 16U, 4);  // semaphore limit
+  write_hdr(raw_ntimer, 8U, 0);
+  write_hdr(raw_stimer, 9U, 0);
+
+  const std::uint32_t timeout_ptr = fx.scratch + 0x180U;
+  fx.mem.Write<std::uint64_t>(timeout_ptr, 0ULL);  // immediate poll
+  auto ctx = fx.MakeCtx({raw_notif_ev, 0U, 0U, 0U, timeout_ptr});
+  KeWaitForSingleObject(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+
+  ctx = fx.MakeCtx({raw_sync_ev, 0U, 0U, 0U, timeout_ptr});
+  KeWaitForSingleObject(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+
+  ctx = fx.MakeCtx({raw_mutant, 0U, 0U, 0U, timeout_ptr});
+  KeWaitForSingleObject(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  ctx = fx.MakeCtx({raw_mutant, 0U, 0U, 0U});
+  KeReleaseMutant(fx.ks, ctx);
+
+  ctx = fx.MakeCtx({raw_sem, 0U, 0U, 0U, timeout_ptr});
+  KeWaitForSingleObject(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+
+  ctx = fx.MakeCtx({raw_ntimer, static_cast<std::uint64_t>(-10000LL), 0U});
+  KeSetTimer(fx.ks, ctx);
+  ctx = fx.MakeCtx({raw_ntimer});
+  KeCancelTimer(fx.ks, ctx);
+  ctx = fx.MakeCtx({raw_stimer});
+  KeCancelTimer(fx.ks, ctx);
+
+  // Absolute future timeout in ReadNtTimeoutNs (positive FILETIME).
+  const std::uint64_t abs_ft = xmetal::base::QueryGuestSystemTime() + 10'000ULL;  // +1ms
+  fx.mem.Write<std::uint64_t>(timeout_ptr, abs_ft);
+  ctx = fx.MakeCtx({raw_ntimer, 0U, 0U, 0U, timeout_ptr});
+  KeWaitForSingleObject(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_timeout);
+
+  // Named event/mutant/semaphore/timer + NtQuery* + duplicate-name reuse.
+  const std::uint32_t out_h = fx.scratch + 0x1A0U;
+  const std::uint32_t q_buf = fx.scratch + 0x1C0U;
+  const std::uint32_t name_ansi =
+      fx.WriteAnsiString(fx.scratch + 0x200U, fx.scratch + 0x210U, "TestNamedSync");
+  const std::uint32_t name_attr = fx.WriteObjectAttr(fx.scratch + 0x240U, name_ansi);
+
+  ctx = fx.MakeCtx({out_h, name_attr, 0U, 1U});
+  NtCreateEvent(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  const auto ev_h1 = fx.mem.Read<std::uint32_t>(out_h);
+  ctx = fx.MakeCtx({out_h, name_attr, 0U, 0U});
+  NtCreateEvent(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_object_name_exists);
+  const auto ev_h2 = fx.mem.Read<std::uint32_t>(out_h);
+  ctx = fx.MakeCtx({ev_h1, q_buf});
+  NtQueryEvent(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  ctx = fx.MakeCtx({raw_notif_ev, 0U, 0U});
+  KeSetEventBoostPriority(fx.ks, ctx);
+
+  ctx = fx.MakeCtx({out_h, 0U, 0U});
+  NtCreateMutant(fx.ks, ctx);
+  const auto mut_h = fx.mem.Read<std::uint32_t>(out_h);
+  ctx = fx.MakeCtx({mut_h, q_buf});
+  NtQueryMutant(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+
+  ctx = fx.MakeCtx({out_h, 0U, 1U, 3U});
+  NtCreateSemaphore(fx.ks, ctx);
+  const auto sem_h = fx.mem.Read<std::uint32_t>(out_h);
+  ctx = fx.MakeCtx({sem_h, q_buf});
+  NtQuerySemaphore(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+
+  ctx = fx.MakeCtx({out_h, 0U, 0U});
+  NtCreateTimer(fx.ks, ctx);
+  const auto tim_h = fx.mem.Read<std::uint32_t>(out_h);
+  ctx = fx.MakeCtx({tim_h, q_buf});
+  NtQueryTimer(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+
+  // Thread lifecycle: suspended thread ->
+  // NtSuspendThread/KeSuspendThread/KeResumeThread/alerts/APC.
+  const std::uint32_t code_va =
+      fx.mem.AllocateVirtual(0x1000U, 0x1000U, xmetal::memory::PageAccess::kExecuteReadWrite);
+  REQUIRE(code_va != 0U);
+  const std::array<std::uint32_t, 2> ret_zero = {PpcAddi(3U, 0U, 0), ppc_blr};
+  WriteGuestWords(fx.mem, code_va, ret_zero);
+  const std::uint32_t th_out = fx.scratch + 0x280U;
+  const std::uint32_t tid_out = fx.scratch + 0x284U;
+  const std::uint32_t prev_cnt = fx.scratch + 0x288U;
+
+  ctx = fx.MakeCtx({th_out, 0x10000U, tid_out, 0U, code_va, 0U, 1U});  // suspended
+  ExCreateThread(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  const auto th = fx.mem.Read<std::uint32_t>(th_out);
+  const auto tid = fx.mem.Read<std::uint32_t>(tid_out);
+  const auto thr_ref = fx.ks.GetThreadById(tid);
+  REQUIRE(thr_ref);
+  const std::uint32_t kthread_va = thr_ref->kthread_guest_addr();
+
+  ctx = fx.MakeCtx({th, prev_cnt});
+  NtSuspendThread(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  ctx = fx.MakeCtx({kthread_va});
+  KeSuspendThread(fx.ks, ctx);
+  ctx = fx.MakeCtx({kthread_va, 2U});
+  KeSetPriorityThread(fx.ks, ctx);
+  ctx = fx.MakeCtx({kthread_va, 0U});
+  KeAlertThread(fx.ks, ctx);
+  ctx = fx.MakeCtx({kthread_va});
+  KeAlertResumeThread(fx.ks, ctx);
+  ctx = fx.MakeCtx({0U});
+  KeTestAlertThread(fx.ks, ctx);
+  ctx = fx.MakeCtx({th, code_va, 0U, 0U, 0U});
+  NtQueueApcThread(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  KiApcNormalRoutineNop(fx.ks, ctx);
+
+  // Resume until running & complete.
+  for (int i = 0; i < 4; ++i) {
+    ctx = fx.MakeCtx({kthread_va});
+    KeResumeThread(fx.ks, ctx);
+  }
+  fx.mem.Write<std::uint64_t>(timeout_ptr, static_cast<std::uint64_t>(-5'000'000LL));
+  ctx = fx.MakeCtx({th, 0U, 0U, timeout_ptr});
+  NtWaitForSingleObjectEx(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+
+  // Spinlock try-acquire, IRQL, cache/FPU/VMX save-restore, stall, process type, stack ptrs, SList.
+  const std::uint32_t sl_va = fx.scratch + 0x2C0U;
+  fx.mem.Write<std::uint32_t>(sl_va, 0U);
+  ctx = fx.MakeCtx({sl_va});
+  KeTryToAcquireSpinLockAtRaisedIrql(fx.ks, ctx);
+  CHECK(ctx.r[3] == 1ULL);
+  ctx = fx.MakeCtx({sl_va});
+  KeTryToAcquireSpinLockAtRaisedIrql(fx.ks, ctx);
+  CHECK(ctx.r[3] == 0ULL);
+  ctx = fx.MakeCtx({sl_va});
+  KeReleaseSpinLockFromRaisedIrql(fx.ks, ctx);
+
+  ctx = fx.MakeCtx({2U});
+  KfRaiseIrql(fx.ks, ctx);
+  ctx = fx.MakeCtx({0U});
+  KfLowerIrql(fx.ks, ctx);
+  ctx = fx.MakeCtx({1U});
+  KeSetCurrentProcessType(fx.ks, ctx);
+  KeStallExecutionProcessor(fx.ks, ctx);
+  KeEnableFpuExceptions(fx.ks, ctx);
+  KeFlushCacheRange(fx.ks, ctx);
+  KeSweepDcacheRange(fx.ks, ctx);
+  KeSweepIcacheRange(fx.ks, ctx);
+  const std::uint32_t save_va = fx.scratch + 0x300U;
+  ctx = fx.MakeCtx({save_va});
+  KeSaveFloatingPointState(fx.ks, ctx);
+  KeRestoreFloatingPointState(fx.ks, ctx);
+  KeSaveVectorUnitState(fx.ks, ctx);
+  KeRestoreVectorUnitState(fx.ks, ctx);
+
+  ctx = fx.MakeCtx({fx.stack_top - 0x40U, kthread_va, fx.stack_top - 0x2000U, fx.stack_top,
+                    fx.stack_top - 0x2000U});
+  KeSetCurrentStackPointers(fx.ks, ctx);
+  CHECK(ctx.r[3] == 1ULL);
+
+  // InterlockedPopEntrySList + InterlockedFlushSList.
+  const std::uint32_t slist_hdr = fx.scratch + 0x340U;
+  const std::uint32_t node1 = fx.scratch + 0x360U;
+  const std::uint32_t node2 = fx.scratch + 0x370U;
+  fx.mem.Write<std::uint32_t>(node1, node2);
+  fx.mem.Write<std::uint32_t>(node2, 0U);
+  fx.mem.Write<std::uint32_t>(slist_hdr + 0U, node1);
+  fx.mem.Write<std::uint16_t>(slist_hdr + 4U, 2U);
+  fx.mem.Write<std::uint16_t>(slist_hdr + 6U, 0U);
+
+  ctx = fx.MakeCtx({slist_hdr});
+  InterlockedPopEntrySList(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == node1);
+  ctx = fx.MakeCtx({slist_hdr});
+  InterlockedFlushSList(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == node2);
+  ctx = fx.MakeCtx({slist_hdr});
+  InterlockedPopEntrySList(fx.ks, ctx);
+  CHECK(ctx.r[3] == 0ULL);
+
+  // Contended RtlEnterCriticalSection + RtlTryEnterCriticalSection from second thread.
+  const std::uint32_t cs_va = fx.scratch + 0x3A0U;
+  ctx = fx.MakeCtx({cs_va});
+  RtlInitializeCriticalSection(fx.ks, ctx);
+  ctx = fx.MakeCtx({cs_va});
+  RtlEnterCriticalSection(fx.ks, ctx);
+  std::atomic<bool> try_failed{false};
+  std::atomic<bool> acquired_after_release{false};
+  std::thread contender([&]() {
+    auto tctx = fx.MakeCtx({cs_va});
+    RtlTryEnterCriticalSection(fx.ks, tctx);
+    try_failed.store(tctx.r[3] == 0ULL);
+    tctx = fx.MakeCtx({cs_va});
+    RtlEnterCriticalSection(fx.ks, tctx);
+    acquired_after_release.store(true);
+    tctx = fx.MakeCtx({cs_va});
+    RtlLeaveCriticalSection(fx.ks, tctx);
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  ctx = fx.MakeCtx({cs_va});
+  RtlLeaveCriticalSection(fx.ks, ctx);
+  contender.join();
+  CHECK(try_failed.load());
+  CHECK(acquired_after_release.load());
+
+  // Clocks: KeQueryInterruptTime, NtSetSystemTime, KeBugCheck, ExTerminateTitleProcess.
+  ctx = fx.MakeCtx({});
+  KeQueryInterruptTime(fx.ks, ctx);
+  const std::uint32_t new_t_ptr = fx.scratch + 0x3E0U;
+  const std::uint32_t old_t_ptr = fx.scratch + 0x3E8U;
+  fx.mem.Write<std::uint64_t>(new_t_ptr, xmetal::base::QueryGuestSystemTime());
+  ctx = fx.MakeCtx({new_t_ptr, old_t_ptr});
+  NtSetSystemTime(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+
+  // Close handles cleanly before requesting termination.
+  for (const std::uint32_t h : {ev_h1, ev_h2, mut_h, sem_h, tim_h, th}) {
+    ctx = fx.MakeCtx({h});
+    NtClose(fx.ks, ctx);
+  }
+  ctx = fx.MakeCtx({0x00000042U});
+  KeBugCheck(fx.ks, ctx);
+  CHECK(fx.ks.IsTitleTerminationRequested());
+  ctx = fx.MakeCtx({7U});
+  ExTerminateTitleProcess(fx.ks, ctx);
+  CHECK(fx.ks.title_exit_code() == 7U);
+  (void)fx.mem.Deallocate(code_va);
+}
+
+TEST_CASE("xboxkrnl comprehensive I/O classes, gather write, IOCP, devices, and Ob* manager",
+          "[kernel][xboxkrnl][io]") {
+  XboxkrnlFixture fx;
+  const std::filesystem::path temp_dir =
+      std::filesystem::temp_directory_path() / "xmetal_xboxkrnl_io_full_test";
+  std::error_code ec;
+  std::filesystem::remove_all(temp_dir, ec);
+  std::filesystem::create_directories(temp_dir, ec);
+  auto dev = std::make_unique<xmetal::vfs::HostPathDevice>("\\Device\\FullIo", temp_dir, false);
+  REQUIRE(fx.vfs.MountDevice(std::move(dev)) == xmetal::vfs::VfsStatus::kSuccess);
+  REQUIRE(fx.vfs.RegisterSymbolicLink("fio:", "\\Device\\FullIo"));
+
+  const std::uint32_t h_ptr = fx.scratch + 0x000U;
+  const std::uint32_t iosb_ptr = fx.scratch + 0x010U;
+  const std::uint32_t info_buf = fx.scratch + 0x040U;
+  const std::uint32_t offset_ptr = fx.scratch + 0x300U;
+
+  // Create subdirectory + file opened relative to RootDirectory.
+  const std::uint32_t sub_ansi =
+      fx.WriteAnsiString(fx.scratch + 0x320U, fx.scratch + 0x330U, R"(fio:\sub)");
+  const std::uint32_t sub_attr = fx.WriteObjectAttr(fx.scratch + 0x360U, sub_ansi);
+  auto ctx = fx.MakeCtx({h_ptr, x_generic_read | x_generic_write, sub_attr, iosb_ptr, 0U, 0x10U, 3U,
+                         x_file_create, x_file_directory_file});
+  NtCreateFile(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  const auto sub_h = fx.mem.Read<std::uint32_t>(h_ptr);
+
+  // Directory mismatch error: open directory with x_file_non_directory_file.
+  ctx = fx.MakeCtx({h_ptr, x_generic_read, sub_attr, iosb_ptr, 0U, 0U, 3U, x_file_open,
+                    x_file_non_directory_file});
+  NtCreateFile(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_file_is_a_directory);
+
+  // Relative file under sub_h with x_file_create, collision check, supersede, overwrite,
+  // overwrite_if.
+  const std::uint32_t rel_ansi =
+      fx.WriteAnsiString(fx.scratch + 0x380U, fx.scratch + 0x390U, "data.dat");
+  const std::uint32_t rel_attr = fx.WriteObjectAttr(fx.scratch + 0x3B0U, rel_ansi, sub_h);
+  ctx = fx.MakeCtx({h_ptr, x_generic_read | x_generic_write, rel_attr, iosb_ptr, 0U, 0x80U, 3U,
+                    x_file_create, x_file_synchronous_io_nonalert});
+  NtCreateFile(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  const auto fh = fx.mem.Read<std::uint32_t>(h_ptr);
+
+  // Create collision + directory-on-file mismatch.
+  ctx = fx.MakeCtx({h_ptr, x_generic_read, rel_attr, iosb_ptr, 0U, 0x80U, 3U, x_file_create, 0U});
+  NtCreateFile(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_object_name_collision);
+  ctx = fx.MakeCtx({h_ptr, x_generic_read, rel_attr, iosb_ptr, 0U, 0x80U, 3U, x_file_open,
+                    x_file_directory_file});
+  NtCreateFile(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_not_a_directory);
+
+  // NtWriteFileGather across two 4 KiB pages + explicit offset read + async completion event.
+  const std::uint32_t gbuf =
+      fx.mem.AllocateVirtual(0x2000U, 0x1000U, xmetal::memory::PageAccess::kReadWrite);
+  REQUIRE(gbuf != 0U);
+  fx.mem.FillGuest(gbuf, 0x5AU, 0x1000U);
+  fx.mem.FillGuest(gbuf + 0x1000U, 0xA5U, 0x1000U);
+  const std::uint32_t seg_arr = fx.scratch + 0x400U;
+  fx.mem.Write<std::uint32_t>(seg_arr + 0U, gbuf);
+  fx.mem.Write<std::uint32_t>(seg_arr + 4U, 0U);
+  fx.mem.Write<std::uint32_t>(seg_arr + 8U, gbuf + 0x1000U);
+  fx.mem.Write<std::uint32_t>(seg_arr + 12U, 0U);
+  fx.mem.Write<std::uint64_t>(offset_ptr, 0ULL);
+
+  const std::uint32_t ev_h_out = fx.scratch + 0x420U;
+  ctx = fx.MakeCtx({ev_h_out, 0U, 0U, 0U});
+  NtCreateEvent(fx.ks, ctx);
+  const auto async_ev = fx.mem.Read<std::uint32_t>(ev_h_out);
+
+  ctx = fx.MakeCtx({fh, async_ev, 0U, 0U, iosb_ptr, seg_arr, 0x2000U, offset_ptr});
+  NtWriteFileGather(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  CHECK(fx.mem.Read<std::uint32_t>(iosb_ptr + 4U) == 0x2000U);
+
+  // Query ALL NtQueryInformationFile classes + invalid class + short buffer.
+  constexpr std::array<std::uint32_t, 10> q_classes = {
+      x_file_basic_information,        x_file_standard_information,
+      x_file_internal_information,     x_file_name_information,
+      x_file_position_information,     x_file_mode_information,
+      x_file_alignment_information,    x_file_all_information,
+      x_file_network_open_information, x_file_attribute_tag_information,
+  };
+  for (const std::uint32_t cls : q_classes) {
+    ctx = fx.MakeCtx({fh, iosb_ptr, info_buf, 0x200U, cls});
+    NtQueryInformationFile(fx.ks, ctx);
+    CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+    // Short buffer check.
+    ctx = fx.MakeCtx({fh, iosb_ptr, info_buf, 1U, cls});
+    NtQueryInformationFile(fx.ks, ctx);
+    CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_info_length_mismatch);
+  }
+  ctx = fx.MakeCtx({fh, iosb_ptr, info_buf, 0x200U, 999U});
+  NtQueryInformationFile(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_invalid_info_class);
+
+  // Query ALL NtQueryVolumeInformationFile classes + short buffer + invalid class.
+  constexpr std::array<std::uint32_t, 4> vol_classes = {
+      x_file_fs_volume_information,
+      x_file_fs_size_information,
+      x_file_fs_device_information,
+      x_file_fs_attribute_information,
+  };
+  for (const std::uint32_t cls : vol_classes) {
+    ctx = fx.MakeCtx({fh, iosb_ptr, info_buf, 0x100U, cls});
+    NtQueryVolumeInformationFile(fx.ks, ctx);
+    CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+    ctx = fx.MakeCtx({fh, iosb_ptr, info_buf, 2U, cls});
+    NtQueryVolumeInformationFile(fx.ks, ctx);
+    CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_info_length_mismatch);
+  }
+  ctx = fx.MakeCtx({fh, iosb_ptr, info_buf, 0x100U, 999U});
+  NtQueryVolumeInformationFile(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_invalid_info_class);
+
+  // NtSetInformationFile (Basic, Position, Allocation, EndOfFile, invalid) + NtDeviceIoControlFile.
+  ctx = fx.MakeCtx({fh, iosb_ptr, info_buf, 40U, x_file_basic_information});
+  NtSetInformationFile(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  fx.mem.Write<std::uint64_t>(info_buf, 0x1000ULL);
+  ctx = fx.MakeCtx({fh, iosb_ptr, info_buf, 8U, x_file_allocation_information});
+  NtSetInformationFile(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  ctx = fx.MakeCtx({fh, iosb_ptr, info_buf, 8U, x_file_end_of_file_information});
+  NtSetInformationFile(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  ctx = fx.MakeCtx({fh, iosb_ptr, info_buf, 8U, 999U});
+  NtSetInformationFile(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_invalid_info_class);
+  ctx = fx.MakeCtx({fh, 0U, 0U, 0U, iosb_ptr, 0x00070000U, 0U, 0U, 0U, 0U});
+  NtDeviceIoControlFile(fx.ks, ctx);
+
+  // Supersede / overwrite_if + disposition delete + NtDeleteFile.
+  ctx =
+      fx.MakeCtx({h_ptr, x_generic_write, rel_attr, iosb_ptr, 0U, 0x80U, 3U, x_file_supersede, 0U});
+  NtCreateFile(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  const auto sup_h = fx.mem.Read<std::uint32_t>(h_ptr);
+  ctx = fx.MakeCtx({sup_h});
+  NtClose(fx.ks, ctx);
+
+  fx.mem.Write<std::uint8_t>(info_buf, 1U);
+  ctx = fx.MakeCtx({fh, iosb_ptr, info_buf, 1U, x_file_disposition_information});
+  NtSetInformationFile(fx.ks, ctx);
+  ctx = fx.MakeCtx({fh});
+  NtClose(fx.ks, ctx);
+
+  // Create & delete via NtDeleteFile.
+  ctx = fx.MakeCtx(
+      {h_ptr, x_generic_write, rel_attr, iosb_ptr, 0U, 0x80U, 3U, x_file_overwrite_if, 0U});
+  NtCreateFile(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  ctx = fx.MakeCtx({fx.mem.Read<std::uint32_t>(h_ptr)});
+  NtClose(fx.ks, ctx);
+  ctx = fx.MakeCtx({rel_attr});
+  NtDeleteFile(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+
+  // Ob* Object Manager: TranslateSymbolicLink, ReferenceByName, OpenByName, OpenByPointer,
+  // LookupThreadByThreadId, GetWaitableObject, ReferenceObject, ReferenceByHandle type check.
+  const std::uint32_t link_in =
+      fx.WriteAnsiString(fx.scratch + 0x450U, fx.scratch + 0x460U, "fio:");
+  const std::uint32_t link_out = fx.scratch + 0x480U;
+  const std::uint32_t link_out_buf = fx.scratch + 0x490U;
+  GuestAnsiString dst_ansi{};
+  dst_ansi.length = 0U;
+  dst_ansi.maximum_length = 64U;
+  dst_ansi.buffer = link_out_buf;
+  fx.mem.CopyToGuest(link_out, &dst_ansi, sizeof(dst_ansi));
+  ctx = fx.MakeCtx({link_in, link_out});
+  ObTranslateSymbolicLink(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+
+  const std::uint32_t named_ev_s =
+      fx.WriteAnsiString(fx.scratch + 0x4E0U, fx.scratch + 0x4F0U, "ObLookupEvent");
+  const std::uint32_t named_ev_attr = fx.WriteObjectAttr(fx.scratch + 0x510U, named_ev_s);
+  ctx = fx.MakeCtx({h_ptr, named_ev_attr, 0U, 1U});
+  NtCreateEvent(fx.ks, ctx);
+  const auto ob_ev_h = fx.mem.Read<std::uint32_t>(h_ptr);
+
+  const std::uint32_t ev_type_va =
+      fx.ks.export_resolver().FindExport("xboxkrnl.exe", 0x000EU)->guest_address;
+  const std::uint32_t obj_ptr_out = fx.scratch + 0x530U;
+  ctx = fx.MakeCtx({named_ev_s, 0U, ev_type_va, 0U, obj_ptr_out});
+  ObReferenceObjectByName(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  const auto ob_ev_ptr = fx.mem.Read<std::uint32_t>(obj_ptr_out);
+  REQUIRE(ob_ev_ptr != 0U);
+
+  ctx = fx.MakeCtx({ob_ev_ptr});
+  ObReferenceObject(fx.ks, ctx);
+  ctx = fx.MakeCtx({ob_ev_ptr});
+  ObDereferenceObject(fx.ks, ctx);
+
+  const std::uint32_t waitable_out = fx.scratch + 0x534U;
+  ctx = fx.MakeCtx({ob_ev_ptr, waitable_out});
+  ObGetWaitableObject(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+
+  ctx = fx.MakeCtx({named_ev_attr, ev_type_va, 0U, h_ptr});
+  ObOpenObjectByName(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  const auto ob_h_by_name = fx.mem.Read<std::uint32_t>(h_ptr);
+
+  ctx = fx.MakeCtx({ob_ev_ptr, h_ptr});
+  ObOpenObjectByPointer(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  const auto ob_h_by_ptr = fx.mem.Read<std::uint32_t>(h_ptr);
+
+  ctx = fx.MakeCtx({0x9999U, obj_ptr_out});
+  ObLookupThreadByThreadId(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_not_found);
+  ctx = fx.MakeCtx({0x9999U, obj_ptr_out});
+  ObLookupAnyThreadByThreadId(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_not_found);
+
+  // NtCreateIoCompletion / NtSetIoCompletion / NtRemoveIoCompletion + Io* / Fsc* / Stfs*.
+  const std::uint32_t iocp_h_out = fx.scratch + 0x540U;
+  const std::uint32_t key_out = fx.scratch + 0x544U;
+  const std::uint32_t apc_out = fx.scratch + 0x548U;
+  ctx = fx.MakeCtx({iocp_h_out, 0U, 0U, 1U});
+  NtCreateIoCompletion(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  const auto iocp_h = fx.mem.Read<std::uint32_t>(iocp_h_out);
+
+  ctx = fx.MakeCtx({iocp_h, 0x1111U, 0x2222U, x_status_success, 64U});
+  NtSetIoCompletion(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+
+  fx.mem.Write<std::uint64_t>(offset_ptr, 0ULL);
+  ctx = fx.MakeCtx({iocp_h, key_out, apc_out, iosb_ptr, offset_ptr});
+  NtRemoveIoCompletion(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  CHECK(fx.mem.Read<std::uint32_t>(key_out) == 0x1111U);
+  CHECK(fx.mem.Read<std::uint32_t>(apc_out) == 0x2222U);
+
+  // Empty IOCP times out immediately with zero timeout.
+  ctx = fx.MakeCtx({iocp_h, key_out, apc_out, iosb_ptr, offset_ptr});
+  NtRemoveIoCompletion(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_timeout);
+
+  // Fsc / Io* / Stfs* helpers.
+  ctx = fx.MakeCtx({32U});
+  FscSetCacheElementCount(fx.ks, ctx);
+  IoCheckShareAccess(fx.ks, ctx);
+  IoCompleteRequest(fx.ks, ctx);
+  const std::uint32_t dev_out = fx.scratch + 0x550U;
+  ctx = fx.MakeCtx({0U, 0U, 0U, 0U, 0U, 0U, dev_out});
+  IoCreateDevice(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  const auto dev_va = fx.mem.Read<std::uint32_t>(dev_out);
+  REQUIRE(dev_va != 0U);
+  ctx = fx.MakeCtx({dev_va});
+  IoDeleteDevice(fx.ks, ctx);
+  IoDismountVolume(fx.ks, ctx);
+  IoDismountVolumeByFileHandle(fx.ks, ctx);
+  IoInvalidDeviceRequest(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == 0xC0000010U);
+  IoRemoveShareAccess(fx.ks, ctx);
+  IoSetShareAccess(fx.ks, ctx);
+  StfsCreateDevice(fx.ks, ctx);
+  StfsControlDevice(fx.ks, ctx);
+
+  for (const std::uint32_t h : {sub_h, async_ev, ob_ev_h, ob_h_by_name, ob_h_by_ptr, iocp_h}) {
+    ctx = fx.MakeCtx({h});
+    NtClose(fx.ks, ctx);
+  }
+  (void)fx.mem.Deallocate(gbuf);
+  std::filesystem::remove_all(temp_dir, ec);
+}
+
+TEST_CASE("xboxkrnl video and audio extended ordinals and ducker APIs",
+          "[kernel][xboxkrnl][video][audio]") {
+  XboxkrnlFixture fx;
+
+  // Extended Vd* ordinals.
+  const std::uint32_t gamma_type = fx.scratch + 0x000U;
+  const std::uint32_t gamma_val = fx.scratch + 0x004U;
+  const std::uint32_t ov_w = fx.scratch + 0x008U;
+  const std::uint32_t ov_h = fx.scratch + 0x00CU;
+  const std::uint32_t ov_r = fx.scratch + 0x010U;
+  const std::uint32_t scaler_buf = fx.scratch + 0x020U;
+
+  auto ctx = fx.MakeCtx({0xA0500000U, 0x1000U});
+  VdSetSystemCommandBuffer(fx.ks, ctx);
+  ctx = fx.MakeCtx({0xA0500FFCULL});
+  VdSetSystemCommandBufferGpuIdentifierAddress(fx.ks, ctx);
+  ctx = fx.MakeCtx({});
+  VdQuerySystemCommandBuffer(fx.ks, ctx);
+  CHECK(ctx.r[3] == 0xA0500000ULL);
+
+  ctx = fx.MakeCtx({gamma_type, gamma_val});
+  VdGetCurrentDisplayGamma(fx.ks, ctx);
+  CHECK(fx.mem.Read<std::uint32_t>(gamma_type) == 2U);
+
+  ctx = fx.MakeCtx({0x40000000U});
+  VdSetDisplayMode(fx.ks, ctx);
+  CHECK(fx.gpu.GetCurrentDisplayMode().width == 1920U);
+  ctx = fx.MakeCtx({1920U, 1080U, std::bit_cast<std::uint32_t>(60.0F)});
+  VdSetDisplayModeOverride(fx.ks, ctx);
+
+  ctx = fx.MakeCtx({ov_w, ov_h, 0U, ov_r});
+  VdGetDisplayModeOverride(fx.ks, ctx);
+  CHECK(fx.mem.Read<std::uint32_t>(ov_w) == 1920U);
+  CHECK(fx.mem.Read<std::uint32_t>(ov_h) == 1080U);
+
+  VdInitializeScaler(fx.ks, ctx);
+  ctx = fx.MakeCtx({0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, scaler_buf});
+  VdInitializeScalerCommandBuffer(fx.ks, ctx);
+  ctx = fx.MakeCtx({0x82001234U, 1U});
+  VdRegisterGraphicsNotification(fx.ks, ctx);
+  ctx = fx.MakeCtx({0x82001234U, 0U});
+  VdRegisterGraphicsNotification(fx.ks, ctx);
+  VdCallGraphicsNotificationRoutines(fx.ks, ctx);
+  VdBlockUntilGUIIdle(fx.ks, ctx);
+  VdRetrainEDRAM(fx.ks, ctx);
+  VdRetrainEDRAMWorker(fx.ks, ctx);
+  VdShutdownEngines(fx.ks, ctx);
+
+  // Extended XMA + XAudio Ducker ordinals.
+  const std::uint32_t xma_out = fx.scratch + 0x100U;
+  ctx = fx.MakeCtx({xma_out});
+  XMACreateContext(fx.ks, ctx);
+  const auto xma_ctx = fx.mem.Read<std::uint32_t>(xma_out);
+  REQUIRE(xma_ctx != 0U);
+
+  ctx = fx.MakeCtx({xma_ctx});
+  XMASetInputBuffer0Valid(fx.ks, ctx);
+  ctx = fx.MakeCtx({xma_ctx, 0xA0710000U, 1024U});
+  XMASetInputBuffer1(fx.ks, ctx);
+  ctx = fx.MakeCtx({xma_ctx});
+  XMAIsInputBuffer1Valid(fx.ks, ctx);
+  CHECK(ctx.r[3] == 1ULL);
+  ctx = fx.MakeCtx({xma_ctx});
+  XMASetInputBuffer1Valid(fx.ks, ctx);
+  ctx = fx.MakeCtx({xma_ctx});
+  XMAGetOutputBufferWriteOffset(fx.ks, ctx);
+  ctx = fx.MakeCtx({xma_ctx});
+  XMAGetPacketMetadata(fx.ks, ctx);
+  const std::uint32_t loop_va = fx.scratch + 0x120U;
+  fx.mem.Write<std::uint32_t>(loop_va + 0U, 10U);
+  fx.mem.Write<std::uint32_t>(loop_va + 4U, 100U);
+  fx.mem.Write<std::uint8_t>(loop_va + 8U, 2U);
+  ctx = fx.MakeCtx({xma_ctx, loop_va});
+  XMASetLoopData(fx.ks, ctx);
+  ctx = fx.MakeCtx({xma_ctx, 48U});
+  XMASetInputBufferReadOffset(fx.ks, ctx);
+  ctx = fx.MakeCtx({xma_ctx});
+  XMAGetInputBufferReadOffset(fx.ks, ctx);
+  CHECK(ctx.r[3] == 48ULL);
+  ctx = fx.MakeCtx({xma_ctx});
+  XMAReleaseContext(fx.ks, ctx);
+
+  // Ducker getters/setter.
+  const std::uint32_t duck_out = fx.scratch + 0x160U;
+  ctx = fx.MakeCtx({1U});
+  XAudioEnableDucker(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  for (const auto fn : {XAudioGetDuckerLevel, XAudioGetDuckerThreshold, XAudioGetDuckerAttackTime,
+                        XAudioGetDuckerReleaseTime, XAudioGetDuckerHoldTime}) {
+    ctx = fx.MakeCtx({duck_out});
+    fn(fx.ks, ctx);
+    CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+    ctx = fx.MakeCtx({0U});
+    fn(fx.ks, ctx);
+    CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_invalid_parameter);
+  }
+}
+
+TEST_CASE("xboxkrnl XEX module loader, RtlImageXexHeaderField, wide/va printf, SEH, and XeKeys",
+          "[kernel][xboxkrnl][rtl][xex]") {
+  XboxkrnlFixture fx;
+
+  // Mount temp host dir containing synthetic game:\default.xex and game:\helper.xex.
+  const std::filesystem::path temp_dir =
+      std::filesystem::temp_directory_path() / "xmetal_xboxkrnl_xex_full_test";
+  std::error_code ec;
+  std::filesystem::remove_all(temp_dir, ec);
+  std::filesystem::create_directories(temp_dir, ec);
+
+  const std::vector<std::byte> title_xex = BuildMinimalTestXex2(0x82000000U, 0x4D530919U, false);
+  const std::vector<std::byte> dll_xex = BuildMinimalTestXex2(0x82100000U, 0x4D530919U, true);
+  {
+    std::ofstream f1(temp_dir / "default.xex", std::ios::binary);
+    f1.write(reinterpret_cast<const char*>(title_xex.data()),
+             static_cast<std::streamsize>(title_xex.size()));
+    std::ofstream f2(temp_dir / "helper.xex", std::ios::binary);
+    f2.write(reinterpret_cast<const char*>(dll_xex.data()),
+             static_cast<std::streamsize>(dll_xex.size()));
+  }
+  auto dev = std::make_unique<xmetal::vfs::HostPathDevice>("\\Device\\Cdrom0", temp_dir, true);
+  REQUIRE(fx.vfs.MountDevice(std::move(dev)) == xmetal::vfs::VfsStatus::kSuccess);
+  REQUIRE(fx.vfs.RegisterSymbolicLink("game:", "\\Device\\Cdrom0"));
+
+  // Load main executable into KernelState.
+  XexKeyRing keys;
+  XexLoadResult load_res{};
+  XexModule* main_mod =
+      fx.ks.module_manager().LoadModuleFromVfs(R"(game:\default.xex)", fx.vfs, keys, &load_res);
+  REQUIRE(main_mod != nullptr);
+  REQUIRE(load_res.ok());
+  fx.ks.set_executable_module(main_mod);
+
+  // XexLoadImage (builtin modules + real VFS DLL + missing module).
+  const std::uint32_t name_va = fx.scratch + 0x000U;
+  const std::uint32_t h_out = fx.scratch + 0x080U;
+  const std::uint32_t proc_out = fx.scratch + 0x084U;
+
+  for (const char* builtin : {"xboxkrnl.exe", "xam.xex", "xbdm.xex"}) {
+    (void)WriteGuestString(fx.mem, name_va, builtin, 64U);
+    auto ctx = fx.MakeCtx({name_va, 0U, 0U, h_out});
+    XexLoadImage(fx.ks, ctx);
+    CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+    ctx = fx.MakeCtx({name_va, h_out});
+    XexGetModuleHandle(fx.ks, ctx);
+    CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  }
+
+  (void)WriteGuestString(fx.mem, name_va, "helper.xex", 64U);
+  auto ctx = fx.MakeCtx({name_va, 0U, 0U, h_out});
+  XexLoadImage(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  const auto dll_h = fx.mem.Read<std::uint32_t>(h_out);
+  REQUIRE(dll_h != 0U);
+
+  // XexGetProcedureAddress on loaded guest DLL ordinal 1.
+  ctx = fx.MakeCtx({dll_h, 1U, proc_out});
+  XexGetProcedureAddress(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  CHECK(fx.mem.Read<std::uint32_t>(proc_out) == 0x82101000U);
+
+  // Missing DLL & XexGetModuleHandle(nullptr -> main exe).
+  (void)WriteGuestString(fx.mem, name_va, "does_not_exist.xex", 64U);
+  ctx = fx.MakeCtx({name_va, 0U, 0U, h_out});
+  XexLoadImage(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_no_such_file);
+  ctx = fx.MakeCtx({0U, h_out});
+  XexGetModuleHandle(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+
+  // XexGetModuleSection, XexPcToFileHeader, XexCheckExecutablePrivilege, XexLoadImageHeaders,
+  // XexUnloadImage.
+  const std::uint32_t sec_name_va = fx.scratch + 0x0A0U;
+  const std::uint32_t sec_addr_out = fx.scratch + 0x0C0U;
+  const std::uint32_t sec_size_out = fx.scratch + 0x0C4U;
+  (void)WriteGuestString(fx.mem, sec_name_va, ".text", 16U);
+  ctx = fx.MakeCtx({0U, sec_name_va, sec_addr_out, sec_size_out});
+  XexGetModuleSection(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  CHECK(fx.mem.Read<std::uint32_t>(sec_addr_out) == 0x82001000U);
+
+  const std::uint32_t pc_out = fx.scratch + 0x0C8U;
+  ctx = fx.MakeCtx({0x82001000U, pc_out});
+  XexPcToFileHeader(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == 0x82000000U);
+
+  ctx = fx.MakeCtx({0U});
+  XexCheckExecutablePrivilege(fx.ks, ctx);
+  CHECK(ctx.r[3] == 1ULL);
+  ctx = fx.MakeCtx({1U});
+  XexCheckExecutablePrivilege(fx.ks, ctx);
+  CHECK(ctx.r[3] == 0ULL);
+
+  const std::uint32_t hdr_buf = fx.scratch + 0x100U;
+  (void)WriteGuestString(fx.mem, name_va, R"(game:\default.xex)", 64U);
+  ctx = fx.MakeCtx({name_va, hdr_buf, 64U});
+  XexLoadImageHeaders(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  CHECK(fx.mem.Read<std::uint32_t>(hdr_buf) == kXex2Magic);
+  ctx = fx.MakeCtx({dll_h});
+  XexUnloadImage(fx.ks, ctx);
+
+  // RtlImageXexHeaderField across every supported XEX2 key.
+  for (const Xex2OptHeaderKey key :
+       {Xex2OptHeaderKey::kExecutionInfo, Xex2OptHeaderKey::kTlsInfo, Xex2OptHeaderKey::kEntryPoint,
+        Xex2OptHeaderKey::kImageBaseAddress, Xex2OptHeaderKey::kDefaultStackSize,
+        Xex2OptHeaderKey::kDefaultHeapSize, Xex2OptHeaderKey::kSystemFlags}) {
+    ctx = fx.MakeCtx({0U, static_cast<std::uint32_t>(key)});
+    RtlImageXexHeaderField(fx.ks, ctx);
+    CHECK(ctx.r[3] != 0ULL);
+  }
+
+  // RtlNtStatusToDosError sweep across all mapped NTSTATUS values + default.
+  constexpr std::array<std::uint32_t, 22> nt_codes = {
+      x_status_success,
+      x_status_pending,
+      x_status_timeout,
+      x_status_unsuccessful,
+      x_status_not_implemented,
+      x_status_invalid_handle,
+      x_status_invalid_parameter,
+      x_status_no_such_file,
+      x_status_end_of_file,
+      x_status_no_memory,
+      x_status_access_denied,
+      x_status_buffer_too_small,
+      x_status_object_name_not_found,
+      x_status_object_name_collision,
+      x_status_object_path_not_found,
+      x_status_access_violation,
+      x_status_file_is_a_directory,
+      x_status_not_a_directory,
+      x_status_no_more_files,
+      x_status_not_found,
+      x_status_entrypoint_not_found,
+      0xC0009999U,
+  };
+  for (const std::uint32_t code : nt_codes) {
+    ctx = fx.MakeCtx({code});
+    RtlNtStatusToDosError(fx.ks, ctx);
+    if (code == x_status_success) {
+      CHECK(ctx.r[3] == 0ULL);
+    } else {
+      CHECK(ctx.r[3] != 0ULL);
+    }
+  }
+
+  // FormatGuestPrintf full specifier sweep via RtlSprintf, RtlVsnprintf, RtlVsprintf, RtlSnwprintf,
+  // RtlVswprintf.
+  const std::uint32_t out_s = fx.scratch + 0x200U;
+  const std::uint32_t fmt_s = fx.scratch + 0x280U;
+  const std::uint32_t arg_s = fx.scratch + 0x2E0U;
+  (void)WriteGuestString(fx.mem, arg_s, "hi", 16U);
+  (void)WriteGuestString(fx.mem, fmt_s, "%+d %-4s %04x %o %c %% %p", 64U);
+  ctx =
+      fx.MakeCtx({out_s, fmt_s, 7U, arg_s, 0x2AU, 010U, static_cast<std::uint64_t>('Z'), 0x8000U});
+  RtlSprintf(fx.ks, ctx);
+  CHECK(ReadGuestString(fx.mem, out_s, 128U).find("+7 hi") != std::string::npos);
+
+  // va_list formatting (64-bit, float, string).
+  const std::uint32_t va_buf = fx.scratch + 0x320U;
+  fx.mem.Write<std::uint64_t>(va_buf + 0U, 0x112233445566ULL);
+  fx.mem.Write<std::uint64_t>(va_buf + 8U, std::bit_cast<std::uint64_t>(3.25));
+  (void)WriteGuestString(fx.mem, fmt_s, "%llx %.2f", 32U);
+  ctx = fx.MakeCtx({out_s, 64U, fmt_s, va_buf});
+  RtlVsnprintf(fx.ks, ctx);
+  CHECK(ReadGuestString(fx.mem, out_s, 64U) == "112233445566 3.25");
+
+  ctx = fx.MakeCtx({out_s, fmt_s, va_buf});
+  RtlVsprintf(fx.ks, ctx);
+  CHECK(ReadGuestString(fx.mem, out_s, 64U) == "112233445566 3.25");
+
+  // Wide formatting: RtlSnwprintf & RtlVswprintf.
+  const std::uint32_t wfmt = fx.scratch + 0x360U;
+  const std::uint32_t wout = fx.scratch + 0x3A0U;
+  constexpr std::string_view wsrc = "X=%u";
+  for (std::size_t i = 0U; i < wsrc.size(); ++i) {
+    fx.mem.Write<std::uint16_t>(wfmt + static_cast<std::uint32_t>(i * 2U),
+                                static_cast<std::uint16_t>(wsrc[i]));
+  }
+  fx.mem.Write<std::uint16_t>(wfmt + static_cast<std::uint32_t>(wsrc.size() * 2U), 0U);
+  ctx = fx.MakeCtx({wout, 32U, wfmt, 42U});
+  RtlSnwprintf(fx.ks, ctx);
+  CHECK(ctx.r[3] == 4ULL);
+  CHECK(fx.mem.Read<std::uint16_t>(wout) == static_cast<std::uint16_t>('X'));
+
+  ctx = fx.MakeCtx({wout, wfmt, 0U});
+  RtlVswprintf(fx.ks, ctx);
+  CHECK(ctx.r[3] == 4ULL);
+
+  // RtlInitUnicodeString, RtlFreeUnicodeString, RtlCompareString, RtlCompareStringN,
+  // RtlCompareUnicodeString, RtlUpcaseUnicodeChar.
+  const std::uint32_t u1_va = fx.scratch + 0x400U;
+  const std::uint32_t u2_va = fx.scratch + 0x410U;
+  ctx = fx.MakeCtx({u1_va, wfmt});
+  RtlInitUnicodeString(fx.ks, ctx);
+  ctx = fx.MakeCtx({u2_va, wout});
+  RtlInitUnicodeString(fx.ks, ctx);
+  ctx = fx.MakeCtx({u1_va, u2_va, 1U});
+  RtlCompareUnicodeString(fx.ks, ctx);
+  CHECK(ctx.r[3] == 0ULL);
+
+  const std::uint32_t a1_va = fx.WriteAnsiString(fx.scratch + 0x420U, fx.scratch + 0x430U, "Alpha");
+  const std::uint32_t a2_va = fx.WriteAnsiString(fx.scratch + 0x440U, fx.scratch + 0x450U, "alpha");
+  ctx = fx.MakeCtx({a1_va, a2_va, 1U});
+  RtlCompareString(fx.ks, ctx);
+  CHECK(ctx.r[3] == 0ULL);
+  ctx = fx.MakeCtx(
+      {fx.scratch + 0x430U, static_cast<std::uint64_t>(-1), fx.scratch + 0x450U, 5U, 1U});
+  RtlCompareStringN(fx.ks, ctx);
+  CHECK(ctx.r[3] == 0ULL);
+  ctx = fx.MakeCtx({fx.scratch + 0x430U, 5U, fx.scratch + 0x450U, 5U, 0U});
+  RtlCompareStringN(fx.ks, ctx);
+  CHECK(ctx.r[3] != 0ULL);
+
+  ctx = fx.MakeCtx({'a'});
+  RtlUpcaseUnicodeChar(fx.ks, ctx);
+  CHECK(ctx.r[3] == static_cast<std::uint64_t>('A'));
+  ctx = fx.MakeCtx({0x00E9U});
+  RtlUpcaseUnicodeChar(fx.ks, ctx);
+  CHECK(ctx.r[3] == 0x00C9ULL);
+
+  // RtlFreeUnicodeString on allocated buffer.
+  const std::uint32_t dyn_u = fx.scratch + 0x470U;
+  ctx = fx.MakeCtx({dyn_u, a1_va, 1U});
+  RtlAnsiStringToUnicodeString(fx.ks, ctx);
+  ctx = fx.MakeCtx({dyn_u});
+  RtlFreeUnicodeString(fx.ks, ctx);
+
+  // SEH + Debug + XeKeys + Notifications removal.
+  const std::uint32_t cap_va = fx.scratch + 0x500U;
+  ctx = fx.MakeCtx({cap_va});
+  ctx.r[5] = 0xCAFEBABEULL;
+  RtlCaptureContext(fx.ks, ctx);
+  CHECK(fx.mem.Read<std::uint64_t>(cap_va + 0x20U + (5U * 8U)) == 0xCAFEBABEULL);
+
+  fx.mem.Write<std::uint32_t>(cap_va, 0xC0000005U);
+  ctx = fx.MakeCtx({cap_va});
+  RtlRaiseException(fx.ks, ctx);
+  RtlUnwind(fx.ks, ctx);
+  CSpecificHandler(fx.ks, ctx);
+  CHECK(ctx.r[3] == 1ULL);
+  DbgBreakPoint(fx.ks, ctx);
+  DbgBreakPointWithStatus(fx.ks, ctx);
+
+  const std::uint32_t cid_raw = fx.scratch + 0x620U;
+  const std::uint32_t cid_hex = fx.scratch + 0x630U;
+  ctx = fx.MakeCtx({cid_raw, cid_hex});
+  XeKeysGetConsoleID(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  CHECK(ReadGuestString(fx.mem, cid_hex, 16U) == "0011223344");
+  ctx = fx.MakeCtx({0U, fx.scratch + 0x640U});
+  XeKeysConsolePrivateKeySign(fx.ks, ctx);
+  CHECK(ctx.r[3] == 1ULL);
+  XeKeysConsoleSignatureVerification(fx.ks, ctx);
+  CHECK(ctx.r[3] == 1ULL);
+
+  // Unregister notifications.
+  ctx = fx.MakeCtx({fx.scratch + 0x600U, 0U});
+  ExRegisterTitleTerminateNotification(fx.ks, ctx);
+  ExRegisterThreadNotification(fx.ks, ctx);
+
+  std::filesystem::remove_all(temp_dir, ec);
+}
+
+TEST_CASE(
+    "xboxkrnl thorough error paths, named sync collisions, live KPCR TLS/IRQL, and multi-block SHA",
+    "[kernel][xboxkrnl][coverage]") {
+  XboxkrnlFixture fx(/*init_backend=*/true);
+
+  const std::uint32_t out_h = fx.scratch + 0x000U;
+  const std::uint32_t iosb = fx.scratch + 0x010U;
+  const std::uint32_t buf = fx.scratch + 0x040U;
+  const std::uint32_t timeout_ptr = fx.scratch + 0x080U;
+
+  // --- Threading & Sync: named collisions + error paths + live KPCR + NtYield/ExTerminate ---
+  const std::uint32_t nm_m = fx.WriteAnsiString(fx.scratch + 0x100U, fx.scratch + 0x110U, "M_Dup");
+  const std::uint32_t at_m = fx.WriteObjectAttr(fx.scratch + 0x130U, nm_m);
+  auto ctx = fx.MakeCtx({out_h, at_m, 1U});
+  NtCreateMutant(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  const auto m1 = fx.mem.Read<std::uint32_t>(out_h);
+  ctx = fx.MakeCtx({out_h, at_m, 0U});
+  NtCreateMutant(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_object_name_exists);
+  const auto m2 = fx.mem.Read<std::uint32_t>(out_h);
+  ctx = fx.MakeCtx({0U, 0U, 0U});
+  NtCreateMutant(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_invalid_parameter);
+
+  const std::uint32_t nm_s = fx.WriteAnsiString(fx.scratch + 0x150U, fx.scratch + 0x160U, "S_Dup");
+  const std::uint32_t at_s = fx.WriteObjectAttr(fx.scratch + 0x180U, nm_s);
+  ctx = fx.MakeCtx({out_h, at_s, 1U, 4U});
+  NtCreateSemaphore(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  const auto s1 = fx.mem.Read<std::uint32_t>(out_h);
+  ctx = fx.MakeCtx({out_h, at_s, 1U, 4U});
+  NtCreateSemaphore(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_object_name_exists);
+  const auto s2 = fx.mem.Read<std::uint32_t>(out_h);
+  ctx = fx.MakeCtx({out_h, 0U, 5U, 2U});  // initial > max
+  NtCreateSemaphore(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_invalid_parameter);
+  ctx = fx.MakeCtx({0U, 0U, 0U, 1U});
+  NtCreateSemaphore(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_invalid_parameter);
+
+  const std::uint32_t nm_t = fx.WriteAnsiString(fx.scratch + 0x1A0U, fx.scratch + 0x1B0U, "T_Dup");
+  const std::uint32_t at_t = fx.WriteObjectAttr(fx.scratch + 0x1D0U, nm_t);
+  ctx = fx.MakeCtx({out_h, at_t, 0U});
+  NtCreateTimer(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  const auto t1 = fx.mem.Read<std::uint32_t>(out_h);
+  ctx = fx.MakeCtx({out_h, at_t, 0U});
+  NtCreateTimer(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_object_name_exists);
+  const auto t2 = fx.mem.Read<std::uint32_t>(out_h);
+  ctx = fx.MakeCtx({0U, 0U, 0U});
+  NtCreateTimer(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_invalid_parameter);
+
+  // NtSignalAndWaitForSingleObjectEx error & timeout paths.
+  fx.mem.Write<std::uint64_t>(timeout_ptr, 0ULL);
+  ctx = fx.MakeCtx({0xBAD00001U, t1, 0U, 0U, timeout_ptr});
+  NtSignalAndWaitForSingleObjectEx(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_invalid_handle);
+  ctx = fx.MakeCtx({s1, 0xBAD00002U, 0U, 0U, timeout_ptr});
+  NtSignalAndWaitForSingleObjectEx(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_invalid_handle);
+  ctx = fx.MakeCtx({t1, s1, 0U, 0U, timeout_ptr});  // timer not signalable by SignalAndWait
+  NtSignalAndWaitForSingleObjectEx(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_object_type_mismatch);
+  ctx = fx.MakeCtx({s1, t1, 0U, 0U, timeout_ptr});  // signals sem, timer times out
+  NtSignalAndWaitForSingleObjectEx(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_timeout);
+
+  // KeSetTimer with a guest KDPC + invalid ptr.
+  const std::uint32_t ktim_va = fx.scratch + 0x200U;
+  const std::uint32_t kdpc_va = fx.scratch + 0x240U;
+  ctx = fx.MakeCtx({ktim_va, 0U});
+  KeInitializeTimerEx(fx.ks, ctx);
+  ctx = fx.MakeCtx({kdpc_va, 0x82001000U, 0x1234U});
+  KeInitializeDpc(fx.ks, ctx);
+  ctx = fx.MakeCtx({ktim_va, static_cast<std::uint64_t>(-50000LL), kdpc_va});
+  KeSetTimer(fx.ks, ctx);
+  ctx = fx.MakeCtx({ktim_va});
+  KeCancelTimer(fx.ks, ctx);
+  ctx = fx.MakeCtx({0U, 0U, 0U});
+  KeSetTimer(fx.ks, ctx);
+
+  // KeInsertQueueApc error paths + KeDelayExecutionThread edge cases + NtYieldExecution.
+  ctx = fx.MakeCtx({0U, 0U, 0U, 0U});
+  KeInsertQueueApc(fx.ks, ctx);
+  CHECK(ctx.r[3] == 0ULL);
+  ctx = fx.MakeCtx({0U, 0U, 0U});
+  KeDelayExecutionThread(fx.ks, ctx);
+  fx.mem.Write<std::uint64_t>(timeout_ptr, 0ULL);
+  ctx = fx.MakeCtx({0U, 1U, timeout_ptr});
+  KeDelayExecutionThread(fx.ks, ctx);
+  NtYieldExecution(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+
+  // RtlEnterCriticalSection / RtlTryEnterCriticalSection invalid ptr + recursive TryEnter.
+  ctx = fx.MakeCtx({0U});
+  RtlEnterCriticalSection(fx.ks, ctx);
+  ctx = fx.MakeCtx({0U});
+  RtlTryEnterCriticalSection(fx.ks, ctx);
+  CHECK(ctx.r[3] == 0ULL);
+  const std::uint32_t cs_va = fx.scratch + 0x280U;
+  ctx = fx.MakeCtx({cs_va});
+  RtlInitializeCriticalSection(fx.ks, ctx);
+  ctx = fx.MakeCtx({cs_va});
+  RtlTryEnterCriticalSection(fx.ks, ctx);
+  CHECK(ctx.r[3] == 1ULL);
+  ctx = fx.MakeCtx({cs_va});
+  RtlTryEnterCriticalSection(fx.ks, ctx);  // recursive re-entry
+  CHECK(ctx.r[3] == 1ULL);
+  ctx = fx.MakeCtx({cs_va});
+  RtlLeaveCriticalSection(fx.ks, ctx);
+  ctx = fx.MakeCtx({cs_va});
+  RtlLeaveCriticalSection(fx.ks, ctx);
+
+  // ExCreateThread + live KPCR TLS/IRQL + ObLookupThreadByThreadId success.
+  const std::uint32_t code_va =
+      fx.mem.AllocateVirtual(0x1000U, 0x1000U, xmetal::memory::PageAccess::kExecuteReadWrite);
+  REQUIRE(code_va != 0U);
+  const std::array<std::uint32_t, 2> ret_zero = {PpcAddi(3U, 0U, 0), ppc_blr};
+  WriteGuestWords(fx.mem, code_va, ret_zero);
+  const std::uint32_t th_out = fx.scratch + 0x2C0U;
+  const std::uint32_t tid_out = fx.scratch + 0x2C4U;
+  ctx = fx.MakeCtx({th_out, 0x10000U, tid_out, 0U, code_va, 0U, 1U});
+  ExCreateThread(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  const auto th = fx.mem.Read<std::uint32_t>(th_out);
+  const auto tid = fx.mem.Read<std::uint32_t>(tid_out);
+  const auto thr_ref = fx.ks.GetThreadById(tid);
+  REQUIRE(thr_ref);
+
+  // ObLookupThreadByThreadId SUCCESS path + ObReferenceObjectByHandle type mismatch.
+  ctx = fx.MakeCtx({tid, buf});
+  ObLookupThreadByThreadId(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  CHECK(fx.mem.Read<std::uint32_t>(buf) == thr_ref->kthread_guest_addr());
+  ctx = fx.MakeCtx({thr_ref->kthread_guest_addr()});
+  ObDereferenceObject(fx.ks, ctx);
+
+  // Exercise KPCR-backed KeTlsSetValue / KeTlsGetValue / KfRaiseIrql / KfLowerIrql using r[13].
+  ctx = fx.MakeCtx({});
+  KeTlsAlloc(fx.ks, ctx);
+  const auto tls_slot = static_cast<std::uint32_t>(ctx.r[3]);
+  ctx = fx.MakeCtx({tls_slot, 0xDEADBEEFU});
+  ctx.r[13] = thr_ref->kpcr_guest_addr();
+  KeTlsSetValue(fx.ks, ctx);
+  CHECK(ctx.r[3] == 1ULL);
+  ctx = fx.MakeCtx({tls_slot});
+  ctx.r[13] = thr_ref->kpcr_guest_addr();
+  KeTlsGetValue(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == 0xDEADBEEFU);
+  ctx = fx.MakeCtx({2U});
+  ctx.r[13] = thr_ref->kpcr_guest_addr();
+  KfRaiseIrql(fx.ks, ctx);
+  ctx = fx.MakeCtx({0U});
+  ctx.r[13] = thr_ref->kpcr_guest_addr();
+  KfLowerIrql(fx.ks, ctx);
+  ctx = fx.MakeCtx({tls_slot});
+  KeTlsFree(fx.ks, ctx);
+  ctx = fx.MakeCtx({9999U});
+  KeTlsGetValue(fx.ks, ctx);
+  CHECK(ctx.r[3] == 0ULL);
+  ctx = fx.MakeCtx({9999U, 1U});
+  KeTlsSetValue(fx.ks, ctx);
+  CHECK(ctx.r[3] == 0ULL);
+  ctx = fx.MakeCtx({0U});
+  ExTerminateThread(fx.ks, ctx);  // outside XThread -> returns success safely
+
+  // Resume suspended thread so it exits cleanly before NtClose.
+  ctx = fx.MakeCtx({th, 0U});
+  NtResumeThread(fx.ks, ctx);
+  fx.mem.Write<std::uint64_t>(timeout_ptr, static_cast<std::uint64_t>(-5'000'000LL));
+  ctx = fx.MakeCtx({th, 0U, 0U, timeout_ptr});
+  NtWaitForSingleObjectEx(fx.ks, ctx);
+
+  // --- File I/O & Object Manager error paths, wildcard backtracking, RO device ---
+  const std::filesystem::path ro_dir =
+      std::filesystem::temp_directory_path() / "xmetal_xboxkrnl_cov_ro";
+  std::error_code ec;
+  std::filesystem::remove_all(ro_dir, ec);
+  std::filesystem::create_directories(ro_dir, ec);
+  {
+    std::ofstream f(ro_dir / "sample_abc.txt");
+    f << "hello world";
+  }
+  auto ro_dev = std::make_unique<xmetal::vfs::HostPathDevice>("\\Device\\RoCov", ro_dir, true);
+  REQUIRE(fx.vfs.MountDevice(std::move(ro_dev)) == xmetal::vfs::VfsStatus::kSuccess);
+  REQUIRE(fx.vfs.RegisterSymbolicLink("rocov:", "\\Device\\RoCov"));
+
+  // CreateOrOpenFileImpl error paths: null handle, empty path, missing file, RO write denied.
+  ctx = fx.MakeCtx({0U, x_generic_read, 0U, iosb, 0U, 0U, 3U, x_file_open, 0U});
+  NtCreateFile(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_invalid_parameter);
+
+  const std::uint32_t empty_s = fx.WriteAnsiString(fx.scratch + 0x300U, fx.scratch + 0x310U, "");
+  const std::uint32_t empty_a = fx.WriteObjectAttr(fx.scratch + 0x320U, empty_s);
+  ctx = fx.MakeCtx({out_h, x_generic_read, empty_a, iosb, 0U, 0U, 3U, x_file_open, 0U});
+  NtCreateFile(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_object_name_not_found);
+
+  const std::uint32_t miss_s =
+      fx.WriteAnsiString(fx.scratch + 0x330U, fx.scratch + 0x340U, R"(rocov:\nope.txt)");
+  const std::uint32_t miss_a = fx.WriteObjectAttr(fx.scratch + 0x360U, miss_s);
+  ctx = fx.MakeCtx({out_h, x_generic_read, miss_a, iosb, 0U, 0U, 3U, x_file_open, 0U});
+  NtCreateFile(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_no_such_file);
+  ctx = fx.MakeCtx({out_h, x_generic_write, miss_a, iosb, 0U, 1U, 3U, x_file_create, 0U});
+  NtCreateFile(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_access_denied);
+
+  // Open directory on RO device -> DirectoryVfsFile::ReadSync + wildcard ?/* backtracking.
+  const std::uint32_t dir_s =
+      fx.WriteAnsiString(fx.scratch + 0x380U, fx.scratch + 0x390U, R"(rocov:\)");
+  const std::uint32_t dir_a = fx.WriteObjectAttr(fx.scratch + 0x3B0U, dir_s);
+  ctx = fx.MakeCtx({out_h, x_generic_read, dir_a, iosb, 3U, x_file_directory_file});
+  NtOpenFile(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  const auto ro_dir_h = fx.mem.Read<std::uint32_t>(out_h);
+
+  // Reading a directory handle exercises DirectoryVfsFile::ReadSync!
+  ctx = fx.MakeCtx({ro_dir_h, 0U, 0U, 0U, iosb, buf, 16U, 0U});
+  NtReadFile(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_unsuccessful);
+
+  const std::uint32_t pat_s =
+      fx.WriteAnsiString(fx.scratch + 0x3D0U, fx.scratch + 0x3E0U, "sam*?_ab?.txt");
+  ctx = fx.MakeCtx({ro_dir_h, 0U, 0U, 0U, iosb, buf, 256U, pat_s, 1U});
+  NtQueryDirectoryFile(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+
+  // Invalid handles & short buffers across Read/Write/Scatter/Gather/SetInfo/QueryDir/Dup/Ob*.
+  ctx = fx.MakeCtx({0xBAD00009U, 0U, 0U, 0U, iosb, buf, 16U, 0U});
+  NtReadFile(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_invalid_handle);
+  NtWriteFile(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_invalid_handle);
+  NtReadFileScatter(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_invalid_handle);
+  NtWriteFileGather(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_invalid_handle);
+  ctx = fx.MakeCtx({0xBAD00009U, 0U, 0U, 0U, iosb, buf, 64U, 0U, 1U});
+  NtQueryDirectoryFile(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_invalid_handle);
+  ctx = fx.MakeCtx({0U, 0U, 0U, 0U, iosb, 0U, 16U, 0U});
+  NtReadFile(fx.ks, ctx);
+  NtWriteFile(fx.ks, ctx);
+  NtReadFileScatter(fx.ks, ctx);
+  NtWriteFileGather(fx.ks, ctx);
+
+  for (const std::uint32_t scls : {x_file_basic_information, x_file_disposition_information,
+                                   x_file_position_information, x_file_end_of_file_information}) {
+    ctx = fx.MakeCtx({ro_dir_h, iosb, buf, 0U, scls});
+    NtSetInformationFile(fx.ks, ctx);
+    CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_info_length_mismatch);
+  }
+  ctx = fx.MakeCtx({0xBAD00009U, iosb, buf, 8U, x_file_position_information});
+  NtSetInformationFile(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_invalid_handle);
+
+  ctx = fx.MakeCtx({0xBAD00009U, out_h, 0U});
+  NtDuplicateObject(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_invalid_handle);
+  ctx = fx.MakeCtx({0xBAD00009U, buf, buf + 4U, iosb, timeout_ptr});
+  NtRemoveIoCompletion(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_invalid_handle);
+
+  // Ob* type-mismatch & not-found error paths.
+  const std::uint32_t mut_type_va =
+      fx.ks.export_resolver().FindExport("xboxkrnl.exe", 0x0012U)->guest_address;
+  ctx = fx.MakeCtx({s1, mut_type_va, buf});
+  ObReferenceObjectByHandle(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_object_type_mismatch);
+  ctx = fx.MakeCtx({0xBAD00009U, 0U, buf});
+  ObReferenceObjectByHandle(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_invalid_handle);
+  ctx = fx.MakeCtx({nm_s, 0U, mut_type_va, 0U, buf});
+  ObReferenceObjectByName(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_object_type_mismatch);
+  ctx = fx.MakeCtx({miss_s, 0U, 0U, 0U, buf});
+  ObReferenceObjectByName(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_object_name_not_found);
+  ctx = fx.MakeCtx({miss_a, 0U, 0U, out_h});
+  ObOpenObjectByName(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_object_name_not_found);
+  ctx = fx.MakeCtx({0x12345678U, out_h});
+  ObOpenObjectByPointer(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_invalid_parameter);
+
+  // --- RTL, XConfig, Formatting, Multi-block SHA-1 & XEX error/lookup paths ---
+  // XConfig buffer-too-small + unknown setting + ExSetXConfigSetting invalid.
+  const std::uint32_t xcfg_sz = fx.scratch + 0x400U;
+  ctx = fx.MakeCtx({0x0002U, 0x0003U, buf, 1U, xcfg_sz});
+  ExGetXConfigSetting(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_buffer_too_small);
+  ctx = fx.MakeCtx({0x00FFU, 0x00FFU, buf, 16U, xcfg_sz});
+  ExGetXConfigSetting(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_invalid_parameter);
+  ctx = fx.MakeCtx({0x0003U, 0x000AU, 0U, 4U});
+  ExSetXConfigSetting(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_invalid_parameter);
+
+  // RtlAnsiStringToUnicodeString & RtlUnicodeStringToAnsiString non-allocating + overflow.
+  const std::uint32_t src_a =
+      fx.WriteAnsiString(fx.scratch + 0x420U, fx.scratch + 0x430U, "LongEnough");
+  const std::uint32_t dst_u = fx.scratch + 0x450U;
+  GuestUnicodeString small_u{};
+  small_u.length = 0U;
+  small_u.maximum_length = 4U;
+  small_u.buffer = fx.scratch + 0x460U;
+  fx.mem.CopyToGuest(dst_u, &small_u, sizeof(small_u));
+  ctx = fx.MakeCtx({dst_u, src_a, 0U});
+  RtlAnsiStringToUnicodeString(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_buffer_overflow);
+
+  small_u.maximum_length = 64U;
+  fx.mem.CopyToGuest(dst_u, &small_u, sizeof(small_u));
+  ctx = fx.MakeCtx({dst_u, src_a, 0U});
+  RtlAnsiStringToUnicodeString(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+
+  const std::uint32_t dst_a = fx.scratch + 0x4C0U;
+  GuestAnsiString small_a{};
+  small_a.length = 0U;
+  small_a.maximum_length = 3U;
+  small_a.buffer = fx.scratch + 0x4D0U;
+  fx.mem.CopyToGuest(dst_a, &small_a, sizeof(small_a));
+  ctx = fx.MakeCtx({dst_a, dst_u, 0U});
+  RtlUnicodeStringToAnsiString(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_buffer_overflow);
+
+  small_a.maximum_length = 32U;
+  fx.mem.CopyToGuest(dst_a, &small_a, sizeof(small_a));
+  ctx = fx.MakeCtx({dst_a, dst_u, 0U});
+  RtlUnicodeStringToAnsiString(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+
+  // RtlTimeFieldsToTime invalid date check.
+  GuestTimeFields bad_tf{};
+  bad_tf.year = 1500;
+  bad_tf.month = 13;
+  bad_tf.day = 40;
+  fx.mem.CopyToGuest(buf, &bad_tf, sizeof(bad_tf));
+  ctx = fx.MakeCtx({buf, buf + 0x20U});
+  RtlTimeFieldsToTime(fx.ks, ctx);
+  CHECK(ctx.r[3] == 0ULL);
+
+  // FormatGuestPrintf remaining specifiers (%llu, %lld, %u, %i, %X, null %s, %*d, unknown %q).
+  const std::uint32_t fmt_va = fx.scratch + 0x500U;
+  const std::uint32_t out_va = fx.scratch + 0x560U;
+  (void)WriteGuestString(fx.mem, fmt_va, "%llu %lld %u %i %X %s %*d %q", 64U);
+  ctx = fx.MakeCtx({out_va, 128U, fmt_va, 100ULL, static_cast<std::uint64_t>(-5LL), 9U,
+                    static_cast<std::uint64_t>(-3), 0xABU, 0U, 4U, 7U});
+  RtlSnprintf(fx.ks, ctx);
+  CHECK(ReadGuestString(fx.mem, out_va, 128U).find("(null)") != std::string::npos);
+
+  // Multi-block streaming SHA-1 (150 bytes split 10 + 130 + 10) vs one-shot XeCryptSha.
+  const std::uint32_t sha_state = fx.scratch + 0x600U;
+  const std::uint32_t sha_in = fx.scratch + 0x680U;
+  const std::uint32_t sha_out1 = fx.scratch + 0x740U;
+  const std::uint32_t sha_out2 = fx.scratch + 0x760U;
+  fx.mem.FillGuest(sha_in, 0x61U, 150U);
+  ctx = fx.MakeCtx({sha_state});
+  XeCryptShaInit(fx.ks, ctx);
+  ctx = fx.MakeCtx({sha_state, sha_in, 10U});
+  XeCryptShaUpdate(fx.ks, ctx);
+  ctx = fx.MakeCtx({sha_state, sha_in + 10U, 130U});
+  XeCryptShaUpdate(fx.ks, ctx);
+  ctx = fx.MakeCtx({sha_state, sha_in + 140U, 10U});
+  XeCryptShaUpdate(fx.ks, ctx);
+  ctx = fx.MakeCtx({sha_state, sha_out1, 20U});
+  XeCryptShaFinal(fx.ks, ctx);
+  ctx = fx.MakeCtx({sha_in, 150U, 0U, 0U, 0U, 0U, sha_out2, 20U});
+  XeCryptSha(fx.ks, ctx);
+  std::array<std::uint8_t, 20> d1{};
+  std::array<std::uint8_t, 20> d2{};
+  fx.mem.CopyFromGuest(d1.data(), sha_out1, 20U);
+  fx.mem.CopyFromGuest(d2.data(), sha_out2, 20U);
+  CHECK(d1 == d2);
+
+  // XEX error paths + ExRegisterThreadNotification duplicate/remove.
+  ctx = fx.MakeCtx({fx.scratch + 0x7A0U, 1U});
+  ExRegisterThreadNotification(fx.ks, ctx);
+  ExRegisterThreadNotification(fx.ks, ctx);  // duplicate no-op
+  ctx = fx.MakeCtx({fx.scratch + 0x7A0U, 0U});
+  ExRegisterThreadNotification(fx.ks, ctx);
+
+  (void)WriteGuestString(fx.mem, buf, "missing_mod.xex", 32U);
+  ctx = fx.MakeCtx({buf, out_h});
+  XexGetModuleHandle(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_not_found);
+  ctx = fx.MakeCtx({0x80000100U, 0xFFFEU, out_h});
+  XexGetProcedureAddress(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_entrypoint_not_found);
+  ctx = fx.MakeCtx({0U, 0x10000U, out_h});
+  XexGetProcedureAddress(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_invalid_parameter);
+  ctx = fx.MakeCtx({buf, buf + 0x40U, 64U});
+  XexLoadImageHeaders(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_no_such_file);
+  ctx = fx.MakeCtx({0U, buf, out_h, out_h + 4U});
+  XexGetModuleSection(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_not_found);
+
+  for (const std::uint32_t h : {m1, m2, s1, s2, t1, t2, th, ro_dir_h}) {
+    ctx = fx.MakeCtx({h});
+    NtClose(fx.ks, ctx);
+  }
+  (void)fx.mem.Deallocate(code_va);
+  std::filesystem::remove_all(ro_dir, ec);
+}
+
+TEST_CASE("xboxkrnl retail corpus import coverage audit (env-gated)",
+          "[kernel][xboxkrnl][live-corpus]") {
+  const char* games_dir_env = std::getenv("XMETAL_LIVE_GAMES_DIR");
+  if (games_dir_env == nullptr || games_dir_env[0] == '\0') {
+    SKIP("Set XMETAL_LIVE_GAMES_DIR to run read-only retail xboxkrnl ordinal audit");
+  }
+  const std::filesystem::path games_dir(games_dir_env);
+  REQUIRE(std::filesystem::exists(games_dir));
+
+  XboxkrnlFixture fx;
+  std::vector<std::filesystem::path> isos;
+  for (const auto& entry : std::filesystem::directory_iterator(games_dir)) {
+    if (entry.is_regular_file() && entry.path().extension() == ".iso") {
+      isos.push_back(entry.path());
+    }
+  }
+  std::ranges::sort(isos);
+  REQUIRE_FALSE(isos.empty());
+
+  std::map<std::uint16_t, std::size_t> missing_counts;
+  std::map<std::uint16_t, bool> missing_is_var;
+  std::size_t total_krnl_imports = 0U;
+  std::size_t covered_krnl_imports = 0U;
+
+  for (const auto& iso_path : isos) {
+    xmetal::vfs::VirtualFileSystem disc_vfs;
+    const xmetal::vfs::AutoMountResult mount = disc_vfs.AutoMountPackage(
+        iso_path, xmetal::vfs::kCdromDevicePath, /*host_dir_read_only=*/true);
+    REQUIRE(mount.status == xmetal::vfs::VfsStatus::kSuccess);
+
+    xmetal::memory::Memory disc_mem;
+    REQUIRE(disc_mem.Initialize());
+    XexModule mod;
+    const XexLoadResult res = mod.LoadFromVfs(R"(game:\default.xex)", disc_vfs, &disc_mem);
+    REQUIRE(res.ok());
+
+    std::size_t title_total = 0U;
+    std::size_t title_covered = 0U;
+    for (const XexImportEntry& imp : mod.imports()) {
+      if (imp.library_name != "xboxkrnl.exe") {
+        continue;
+      }
+      ++title_total;
+      ++total_krnl_imports;
+      const ExportEntry* exp = fx.ks.export_resolver().FindExport("xboxkrnl.exe", imp.ordinal);
+      const bool covered = (exp != nullptr && exp->implemented);
+      if (covered) {
+        ++title_covered;
+        ++covered_krnl_imports;
+        const bool exp_is_var = (exp->type == ExportType::kVariable);
+        if (exp_is_var != imp.is_variable) {
+          std::cout << "  TYPE MISMATCH xboxkrnl.exe!@0x" << std::hex << imp.ordinal << std::dec
+                    << " (" << exp->name << "): xex_var=" << imp.is_variable
+                    << " reg_var=" << exp_is_var << "\n";
+        }
+      } else {
+        ++missing_counts[imp.ordinal];
+        missing_is_var[imp.ordinal] = imp.is_variable;
+      }
+    }
+    std::cout << "[xboxkrnl-audit] " << iso_path.filename().string() << ": " << title_covered << "/"
+              << title_total << " xboxkrnl.exe imports covered\n";
+  }
+
+  std::cout << "[xboxkrnl-audit] TOTAL: " << covered_krnl_imports << "/" << total_krnl_imports
+            << " ("
+            << (total_krnl_imports > 0U ? (100.0 * static_cast<double>(covered_krnl_imports) /
+                                           static_cast<double>(total_krnl_imports))
+                                        : 0.0)
+            << "%), unique missing=" << missing_counts.size() << "\n";
+  for (const auto& [ord, count] : missing_counts) {
+    std::cout << "  MISSING xboxkrnl.exe!@0x" << std::hex << ord << std::dec << " (" << ord
+              << ") var=" << missing_is_var[ord] << " titles=" << count << "\n";
+  }
+  CHECK(covered_krnl_imports > 0U);
+}

@@ -1,0 +1,504 @@
+// Copyright (c) 2026 X-Metal Contributors
+// SPDX-License-Identifier: BSD-3-Clause
+
+#include "xmetal/kernel/kernel_state.h"
+
+#include "xmetal/base/bit_ops.h"
+#include "xmetal/base/logging.h"
+#include "xmetal/cpu/a64/a64_backend.h"
+#include "xmetal/cpu/hir/hir_builder.h"
+#include "xmetal/cpu/ppc/ppc_frontend.h"
+#include "xmetal/kernel/xmutant.h"
+#include "xmetal/kernel/xnotify_listener.h"
+#include "xmetal/memory/dirty_tracker.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <utility>
+
+namespace xmetal::kernel {
+
+KernelState::KernelState() = default;
+
+KernelState::~KernelState() {
+  try {
+    Shutdown();
+  } catch (...) {
+    std::fputs("KernelState::~KernelState caught unexpected exception during Shutdown()\n", stderr);
+  }
+}
+
+bool KernelState::Initialize(const KernelConfig& config) {
+  if (initialized_.load(std::memory_order_acquire)) {
+    Shutdown();
+  }
+
+  shutting_down_.store(false, std::memory_order_release);
+  title_termination_requested_.store(false, std::memory_order_release);
+  title_exit_code_.store(0U, std::memory_order_release);
+  next_thread_id_.store(first_guest_thread_id, std::memory_order_release);
+  next_hw_thread_.store(0U, std::memory_order_release);
+  total_threads_created_.store(0U, std::memory_order_release);
+  max_concurrent_threads_.store(0U, std::memory_order_release);
+  has_guest_fault_.store(false, std::memory_order_release);
+  {
+    std::scoped_lock fault_lock(fault_mutex_);
+    guest_fault_ = GuestFaultSummary{};
+  }
+
+  memory_ = config.memory;
+  vfs_ = config.vfs;
+  a64_backend_ = config.a64_backend;
+  graphics_system_ = config.graphics_system;
+  audio_system_ = config.audio_system;
+  input_system_ = config.input_system;
+  executable_module_ = nullptr;
+  title_id_ = 0U;
+  media_id_ = 0U;
+  process_type_.store(1U, std::memory_order_release);
+  installed_resolve_callback_ = false;
+
+  // 1. Allocate O(1) TLSF guest kernel heap (below 0x82000000 inside < 0xA0000000 VA).
+  if (memory_ != nullptr && memory_->IsInitialized() && config.kernel_heap_size > 0U) {
+    const auto aligned_heap_size =
+        base::AlignUp<std::uint32_t>(config.kernel_heap_size, memory::host_page_size_16k);
+    std::uint32_t heap_base = 0U;
+    if (memory_->AllocateAt(preferred_kernel_heap_base, aligned_heap_size,
+                            memory::PageAccess::kReadWrite)) {
+      heap_base = preferred_kernel_heap_base;
+    } else {
+      heap_base = memory_->AllocateVirtual(aligned_heap_size, memory::host_page_size_16k,
+                                           memory::PageAccess::kReadWrite);
+    }
+
+    if (heap_base == 0U || !kernel_heap_.Initialize(*memory_, heap_base, aligned_heap_size)) {
+      XMETAL_LOG_ERROR(base::LogCategory::kKernel,
+                       "KernelState failed to initialize {} byte TLSF guest kernel heap",
+                       aligned_heap_size);
+      if (heap_base != 0U) {
+        (void)memory_->Deallocate(heap_base);
+      }
+      Shutdown();
+      return false;
+    }
+    kernel_heap_base_ = heap_base;
+    kernel_heap_size_ = aligned_heap_size;
+  }
+
+  // 2. Initialize ExportResolver, ModuleManager, and HleThunkDispatcher.
+  export_resolver_ = ExportResolver{};
+  if (config.register_default_metadata) {
+    export_resolver_.RegisterDefaultPhase1Metadata();
+  }
+  module_manager_ = std::make_unique<ModuleManager>(memory_, &export_resolver_);
+
+  if (!hle_dispatcher_.Initialize(this, memory_, &export_resolver_, a64_backend_)) {
+    Shutdown();
+    return false;
+  }
+
+  if (a64_backend_ != nullptr && a64_backend_->IsInitialized() &&
+      config.install_default_resolve_callback) {
+    InstallResolveCallbackLocked();
+  }
+
+  initialized_.store(true, std::memory_order_release);
+
+  // 3. Start TimerWheel and DpcDispatcher (cleanly joined on Shutdown()).
+  timer_wheel_.Start();
+  if (!dpc_dispatcher_.Start(this)) {
+    Shutdown();
+    return false;
+  }
+
+  return true;
+}
+
+void KernelState::Shutdown() {
+  if (!initialized_.load(std::memory_order_acquire) && kernel_heap_base_ == 0U &&
+      !timer_wheel_.IsRunning() && !dpc_dispatcher_.IsRunning()) {
+    return;
+  }
+
+  shutting_down_.store(true, std::memory_order_release);
+
+  // 1. Stop timer wheel first so no new timer DPCs are queued during teardown.
+  timer_wheel_.Shutdown();
+
+  // 2. Terminate and join every registered guest XThread cleanly.
+  std::vector<ObjectRef<XThread>> threads_to_stop;
+  {
+    std::scoped_lock lock(threads_mutex_);
+    threads_to_stop.reserve(threads_by_id_.size());
+    for (const auto& [tid, thread_ref] : threads_by_id_) {
+      (void)tid;
+      if (thread_ref) {
+        threads_to_stop.push_back(thread_ref);
+      }
+    }
+  }
+  for (auto& thread : threads_to_stop) {
+    thread->Terminate(0U);
+  }
+  wait_coordinator_.NotifyAll();
+  for (auto& thread : threads_to_stop) {
+    thread->Join();
+  }
+
+  // 3. Stop and join DPC worker thread cleanly before releasing kernel heap / object table.
+  dpc_dispatcher_.Shutdown();
+
+  // 4. Clean up guest allocations held by threads while kernel_heap_ and memory_ are still live.
+  for (auto& thread : threads_to_stop) {
+    thread->CleanupGuestResources();
+  }
+  {
+    std::scoped_lock lock(threads_mutex_);
+    threads_by_id_.clear();
+  }
+  threads_to_stop.clear();
+
+  // 5. Reset ObjectTable (closes every handle, releases every object -> ActiveObjectCount == 0).
+  object_table_.Reset();
+
+  // 6. Unload loaded XEX2 modules & clear listener/TLS tables.
+  if (module_manager_ != nullptr) {
+    module_manager_->UnloadAll();
+    module_manager_.reset();
+  }
+  executable_module_ = nullptr;
+  {
+    std::scoped_lock lock(listeners_mutex_);
+    notify_listeners_.clear();
+  }
+  tls_allocator_.Reset();
+
+  // 7. Detach A64Backend callbacks and tear down HleThunkDispatcher.
+  if (installed_resolve_callback_ && a64_backend_ != nullptr && a64_backend_->IsInitialized()) {
+    a64_backend_->SetResolveCallback({});
+  }
+  installed_resolve_callback_ = false;
+  hle_dispatcher_.Shutdown();
+
+  // 8. Tear down TLSF kernel heap and return its virtual region to Memory.
+  kernel_heap_.Shutdown();
+  if (kernel_heap_base_ != 0U && memory_ != nullptr && memory_->IsInitialized()) {
+    (void)memory_->Deallocate(kernel_heap_base_);
+  }
+  kernel_heap_base_ = 0U;
+  kernel_heap_size_ = 0U;
+
+  memory_ = nullptr;
+  vfs_ = nullptr;
+  a64_backend_ = nullptr;
+  graphics_system_ = nullptr;
+  audio_system_ = nullptr;
+  input_system_ = nullptr;
+
+  initialized_.store(false, std::memory_order_release);
+  shutting_down_.store(false, std::memory_order_release);
+}
+
+void KernelState::AttachA64Backend(cpu::a64::A64Backend* backend, bool install_resolve_callback) {
+  if (installed_resolve_callback_ && a64_backend_ != nullptr && a64_backend_->IsInitialized()) {
+    a64_backend_->SetResolveCallback({});
+    installed_resolve_callback_ = false;
+  }
+  a64_backend_ = backend;
+  hle_dispatcher_.AttachBackend(backend);
+  if (a64_backend_ != nullptr && a64_backend_->IsInitialized() && install_resolve_callback) {
+    InstallResolveCallbackLocked();
+  }
+}
+
+void KernelState::InstallResolveCallbackLocked() {
+  if (a64_backend_ == nullptr || !a64_backend_->IsInitialized()) {
+    return;
+  }
+  a64_backend_->SetResolveCallback([this](std::uint32_t guest_addr) -> void* {
+    return ResolveAndCompileGuestFunction(guest_addr);
+  });
+  installed_resolve_callback_ = true;
+}
+
+void* KernelState::ResolveAndCompileGuestFunction(std::uint32_t guest_addr) {
+  if (a64_backend_ == nullptr || !a64_backend_->IsInitialized() || (guest_addr & 3U) != 0U) {
+    return nullptr;
+  }
+  if (IsTitleTerminationRequested() || IsShuttingDown()) {
+    return nullptr;
+  }
+  if (const XThread* cur = XThread::GetCurrentThread();
+      cur != nullptr && cur->IsTerminationRequested()) {
+    return nullptr;
+  }
+
+  // 1. Dedicated kernel HLE thunk address -> compile 2-op HIR extern call stub immediately.
+  if (hle_dispatcher_.IsThunkAddress(guest_addr)) {
+    return hle_dispatcher_.EnsureThunkCompiled(guest_addr);
+  }
+
+  if (memory_ == nullptr || !memory_->IsInitialized()) {
+    return nullptr;
+  }
+
+  // 2. Check loaded XEX2 module .pdata table for exact or enclosing function bounds if available.
+  std::uint32_t end_addr = 0U;
+  std::string module_name = "guest";
+  if (module_manager_ != nullptr) {
+    for (const auto& mod : module_manager_->modules()) {
+      if (!mod->ContainsGuestAddress(guest_addr)) {
+        continue;
+      }
+      module_name = mod->name();
+      std::uint32_t enclosing_end = 0U;
+      for (const PdataFunction& fn : mod->pdata_functions()) {
+        if (fn.begin_address == guest_addr && fn.end_address > guest_addr) {
+          end_addr = fn.end_address;
+          break;
+        }
+        if (enclosing_end == 0U && fn.begin_address <= guest_addr && guest_addr < fn.end_address) {
+          enclosing_end = fn.end_address;
+        }
+      }
+      if (end_addr == 0U) {
+        end_addr = enclosing_end;
+      }
+      if (end_addr == 0U) {
+        const std::uint32_t mod_end = mod->base_address() + mod->mapped_size();
+        end_addr = std::min<std::uint32_t>(mod_end, guest_addr + 0x10000U);
+      }
+      break;
+    }
+  }
+
+  if (end_addr == 0U) {
+    const memory::ShadowPageEntry page = memory_->shadow_page_table().LoadAddress(guest_addr);
+    if (!page.IsAllocated()) {
+      return nullptr;
+    }
+    // Scan within the allocated guest memory region around guest_addr.
+    const std::uint32_t alloc_size = memory_->QuerySize(guest_addr);
+    const std::uint32_t scan_span =
+        (alloc_size > 0U) ? std::min<std::uint32_t>(alloc_size, 0x10000U) : 0x1000U;
+    end_addr = guest_addr + scan_span;
+  }
+
+  cpu::hir::HIRBuilder builder;
+  cpu::ppc::PpcFrontendOptions opts{};
+  opts.optimize = true;
+  opts.validate_hir = false;
+  const cpu::ppc::PpcTranslateResult trans =
+      cpu::ppc::PpcFrontend::TranslateFunction(*memory_, guest_addr, end_addr, builder, opts);
+  if (!trans.ok) {
+    XMETAL_LOG_WARN(base::LogCategory::kKernel, "Lazy PPC translate failed at 0x{:08X}: {}",
+                    guest_addr, trans.error);
+    return nullptr;
+  }
+
+  const cpu::a64::A64CompileResult compiled =
+      a64_backend_->CompileHIR(builder.Module(), guest_addr, module_name);
+  if (!compiled.ok) {
+    XMETAL_LOG_WARN(base::LogCategory::kKernel, "Lazy A64 compile failed at 0x{:08X}: {}",
+                    guest_addr, compiled.error);
+    return nullptr;
+  }
+  return compiled.host_code;
+}
+
+std::uint32_t KernelState::AllocateKernelMemory(std::size_t size, std::size_t alignment) {
+  if (!kernel_heap_.IsInitialized() || size == 0U) {
+    return 0U;
+  }
+  const std::uint32_t addr = kernel_heap_.Allocate(size, alignment);
+  if (addr != 0U && memory_ != nullptr && memory_->IsInitialized()) {
+    memory_->ZeroGuest(addr, size);
+  }
+  return addr;
+}
+
+void KernelState::FreeKernelMemory(std::uint32_t guest_addr) {
+  if (guest_addr == 0U || !kernel_heap_.IsInitialized()) {
+    return;
+  }
+  kernel_heap_.Free(guest_addr);
+}
+
+void KernelState::RegisterThread(XThread* thread) {
+  if (thread == nullptr) {
+    return;
+  }
+  std::scoped_lock lock(threads_mutex_);
+  const bool newly_inserted = !threads_by_id_.contains(thread->thread_id());
+  threads_by_id_.insert_or_assign(thread->thread_id(), RetainObject(thread));
+  if (newly_inserted) {
+    total_threads_created_.fetch_add(1U, std::memory_order_relaxed);
+  }
+
+  std::uint32_t concurrent = 0U;
+  for (const auto& [tid, thread_ref] : threads_by_id_) {
+    (void)tid;
+    if (thread_ref && !thread_ref->is_terminated()) {
+      ++concurrent;
+    }
+  }
+  std::uint32_t observed = max_concurrent_threads_.load(std::memory_order_relaxed);
+  while (concurrent > observed &&
+         !max_concurrent_threads_.compare_exchange_weak(
+             observed, concurrent, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+  }
+}
+
+void KernelState::UnregisterThread(std::uint32_t thread_id) {
+  ObjectRef<XThread> removed;
+  {
+    std::scoped_lock lock(threads_mutex_);
+    if (const auto it = threads_by_id_.find(thread_id); it != threads_by_id_.end()) {
+      removed = std::move(it->second);
+      threads_by_id_.erase(it);
+    }
+  }
+  removed.Reset();
+}
+
+ObjectRef<XThread> KernelState::GetThreadById(std::uint32_t thread_id) const {
+  std::scoped_lock lock(threads_mutex_);
+  const auto it = threads_by_id_.find(thread_id);
+  if (it == threads_by_id_.end()) {
+    return {};
+  }
+  return it->second;
+}
+
+std::vector<ObjectRef<XThread>> KernelState::GetAllThreads() const {
+  std::vector<ObjectRef<XThread>> out;
+  std::scoped_lock lock(threads_mutex_);
+  out.reserve(threads_by_id_.size());
+  for (const auto& [tid, thread_ref] : threads_by_id_) {
+    (void)tid;
+    if (thread_ref) {
+      out.push_back(thread_ref);
+    }
+  }
+  return out;
+}
+
+std::size_t KernelState::ActiveThreadCount() const noexcept {
+  std::scoped_lock lock(threads_mutex_);
+  std::size_t count = 0U;
+  for (const auto& [tid, thread_ref] : threads_by_id_) {
+    (void)tid;
+    if (thread_ref && !thread_ref->is_terminated()) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+std::size_t KernelState::RegisteredThreadCount() const noexcept {
+  std::scoped_lock lock(threads_mutex_);
+  return threads_by_id_.size();
+}
+
+void KernelState::AbandonMutantsOwnedBy(std::uint32_t thread_id) {
+  if (thread_id == 0U) {
+    return;
+  }
+  const std::vector<ObjectRef<XMutant>> mutants = object_table_.GetObjectsByType<XMutant>();
+  for (const auto& mutant : mutants) {
+    if (mutant) {
+      mutant->AbandonByThread(thread_id);
+    }
+  }
+}
+
+void KernelState::QueueDpc(std::uint32_t routine, std::uint32_t context, std::uint32_t arg1,
+                           std::uint32_t arg2, std::uint32_t arg3) {
+  dpc_dispatcher_.QueueDpc(routine, context, arg1, arg2, arg3);
+}
+
+void KernelState::QueueHostDpc(std::function<void()> callback) {
+  dpc_dispatcher_.QueueHostDpc(std::move(callback));
+}
+
+void KernelState::RegisterNotifyListener(XNotifyListener* listener) {
+  if (listener == nullptr) {
+    return;
+  }
+  std::scoped_lock lock(listeners_mutex_);
+  if (std::ranges::find(notify_listeners_, listener) == notify_listeners_.end()) {
+    notify_listeners_.push_back(listener);
+  }
+}
+
+void KernelState::UnregisterNotifyListener(const XNotifyListener* listener) {
+  if (listener == nullptr) {
+    return;
+  }
+  std::scoped_lock lock(listeners_mutex_);
+  std::erase(notify_listeners_, listener);
+}
+
+std::size_t KernelState::BroadcastNotification(std::uint32_t id, std::uint32_t data) {
+  std::vector<ObjectRef<XNotifyListener>> snapshot;
+  {
+    std::scoped_lock lock(listeners_mutex_);
+    snapshot.reserve(notify_listeners_.size());
+    for (XNotifyListener* listener : notify_listeners_) {
+      if (listener != nullptr && listener->TryRetain()) {
+        snapshot.emplace_back(listener, ObjectRef<XNotifyListener>::AdoptTag{});
+      }
+    }
+  }
+
+  std::size_t delivered = 0U;
+  for (auto& listener : snapshot) {
+    if (listener->EnqueueNotification(id, data)) {
+      ++delivered;
+    }
+  }
+  return delivered;
+}
+
+void KernelState::RecordGuestFault(const GuestFaultSummary& summary) noexcept {
+  std::scoped_lock lock(fault_mutex_);
+  if (!guest_fault_.occurred) {
+    guest_fault_ = summary;
+    guest_fault_.occurred = true;
+    has_guest_fault_.store(true, std::memory_order_release);
+  }
+}
+
+void KernelState::RecordGuestFault(std::uint32_t thread_id, int signal_number, std::uint8_t kind,
+                                   std::uint32_t guest_addr, std::uintptr_t host_pc) noexcept {
+  RecordGuestFault(GuestFaultSummary{
+      .occurred = true,
+      .thread_id = thread_id,
+      .signal_number = signal_number,
+      .kind = kind,
+      .guest_addr = guest_addr,
+      .host_pc = host_pc,
+  });
+}
+
+GuestFaultSummary KernelState::guest_fault() const noexcept {
+  std::scoped_lock lock(fault_mutex_);
+  return guest_fault_;
+}
+
+void KernelState::RequestTitleTermination(std::uint32_t exit_code) {
+  title_exit_code_.store(exit_code, std::memory_order_release);
+  title_termination_requested_.store(true, std::memory_order_release);
+
+  // Snapshot registered threads under threads_mutex_, then release before calling Terminate()
+  // to preserve lock order (XThread::Create locks lifecycle_mutex_ -> threads_mutex_).
+  std::vector<ObjectRef<XThread>> threads = GetAllThreads();
+  for (auto& thread : threads) {
+    if (thread) {
+      thread->Terminate(exit_code);
+    }
+  }
+  wait_coordinator_.NotifyAll();
+}
+
+}  // namespace xmetal::kernel
