@@ -1,0 +1,60 @@
+# ==============================================================================
+# X-Metal — Root .gitignore
+# CRITICAL: games/, SystemUpdate/, and .local-baselines/ MUST NEVER be tracked.
+# ==============================================================================
+
+# Local read-only Xbox 360 game & retail system update corpora (NEVER commit)
+games/
+SystemUpdate/
+.local-baselines/
+
+# Xbox 360 disc images, executables, packages, fonts, and proprietary binaries
+*.iso
+*.xex
+*.lex
+*.xzp
+*.xtt
+*.zar
+*.god
+
+# Build outputs & generated IDE projects
+build/
+.build/
+X-Metal.xcodeproj/
+DerivedData/
+xcuserdata/
+*.xcuserdata/
+*.xcodeproj/project.xcworkspace/
+*.xcodeproj/xcuserdata/
+.asc/artifacts/
+CMakeUserPresets.json
+compile_commands.json
+.cache/
+
+# Compiled binaries, libraries, Metal shader libraries & debug symbols
+*.a
+*.dylib
+*.o
+*.air
+*.metallib
+*.metallibsym
+*.dSYM/
+
+# Profiling, GPU capture & test result artifacts
+*.gputrace
+*.trace
+*.memgraph
+*.xcresult
+*.ips
+*.crash
+
+# macOS & editor clutter
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+*.swp
+*.swo
+*~
+.vscode/
+.idea/

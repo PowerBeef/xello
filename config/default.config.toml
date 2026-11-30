@@ -1,0 +1,74 @@
+# X-Metal Default Configuration (Typed CVar Defaults)
+# Precedence: CLI flags > Environment variables > Per-TitleID profile > Global TOML > Built-in defaults
+
+[general]
+# Log verbosity: "trace", "debug", "info", "warn", "error", "off"
+log_level = "info"
+enable_os_log = true
+enable_signposts = true
+
+[cpu]
+# Enable Tier-2 Efficiency-core background AOT cache (.xmaot)
+tier2_aot = true
+# Maximum MAP_JIT block pool size in MiB (<= 128 MiB avoids ARM64 branch veneers)
+jit_code_cache_mb = 128
+# Debug flag: disable ContextPromotionPass and spill all PPCContext slots
+store_all_context_values = false
+# Guest Xenon 49.875 MHz timebase scaling multiplier
+clock_scale = 1.0
+
+[memory]
+# Guard guest zero-page (0x00000000..0x00003FFF) with 4 KiB ShadowPageEntry inspection
+protect_zero = true
+# Fill newly allocated guest heap pages with 0xCD for debugging uninitialized memory
+scribble_heap = false
+# Clear tracked dirty-page metadata aggressively for edge-case titles
+clear_memory_page_state = false
+
+[gpu]
+# Graphics backend: "metal4" or "null"
+backend = "metal4"
+# Two-Tier 10 MiB eDRAM mode: "auto" (Tier-A TBDR + per-pass Tier-B ROV), "tier_a", "tier_b"
+edram_mode = "auto"
+# GPU-to-CPU memory readback policy: "auto", "none", "fast", "exact"
+readback_mode = "auto"
+# Internal resolution multiplier (1 = native 720p, 2 = 1440p, 3 = 2160p)
+resolution_scale = 1
+# MetalFX 4.1 upscaling/interpolation: "auto", "off", "spatial", "temporal", "frame_interp"
+metalfx_mode = "auto"
+# Synchronize presentation via CAMetalDisplayLink (120 Hz VRR aware)
+vsync = true
+# Target presentation framerate cap (0 = uncapped)
+max_fps = 120
+# Extended Dynamic Range (EDR/HDR) presentation on XDR displays
+edr_enabled = true
+# Enable persistent MTL4Archive / MTL4PipelineDataSetSerializer shader cache
+shader_cache = true
+
+[apu]
+# Audio backend: "auhal" or "null"
+backend = "auhal"
+# Downmix 5.1 surround to stereo via Accelerate vDSP
+force_stereo = false
+# Lock-free SPSC audio ring buffer depth cap (frames)
+max_queued_frames = 8
+# Mute all audio output
+mute = false
+
+[hid]
+# Input backend: "gamecontroller", "keyboard", or "null"
+backend = "gamecontroller"
+# Enable CoreHaptics / GCDeviceHaptics rumble output
+rumble = true
+# Enable macOS 27 GCControllerHomeButtonSettingsManager Guide button integration
+guide_button_enabled = true
+
+[vfs]
+# Enable persistent cache: partition backing
+mount_cache = true
+
+[telemetry]
+# Show Operate/Overlay performance telemetry HUD when paused
+hud_enabled = false
+# Capture a Metal .gputrace document on the given frame index (-1 = disabled)
+capture_frame = -1

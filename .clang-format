@@ -1,0 +1,37 @@
+---
+Language: Cpp
+BasedOnStyle: Google
+Standard: c++23
+ColumnLimit: 100
+IndentWidth: 2
+TabWidth: 2
+UseTab: Never
+DerivePointerAlignment: false
+PointerAlignment: Left
+ReferenceAlignment: Left
+NamespaceIndentation: None
+AccessModifierOffset: -1
+BreakBeforeBraces: Attach
+AllowShortFunctionsOnASingleLine: Inline
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLoopsOnASingleLine: false
+SortIncludes: CaseSensitive
+IncludeBlocks: Regroup
+IncludeCategories:
+  - Regex: '^"xmetal/'
+    Priority: 1
+  - Regex: '^<xmetal/'
+    Priority: 2
+  - Regex: '^"'
+    Priority: 3
+  - Regex: '^<.*>'
+    Priority: 4
+---
+Language: ObjC
+BasedOnStyle: Google
+ColumnLimit: 100
+IndentWidth: 2
+PointerAlignment: Left
+ObjCSpaceAfterProperty: false
+ObjCSpaceBeforeProtocolList: true
+...
