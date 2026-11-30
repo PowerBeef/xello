@@ -1,0 +1,423 @@
+// Copyright (c) 2026 X-Metal Contributors
+// SPDX-License-Identifier: BSD-3-Clause
+
+#include "xmetal/cpu/a64/a64_backend.h"
+
+#include "xmetal/base/logging.h"
+#include "xmetal/cpu/a64/a64_emitter.h"
+#include "xmetal/cpu/ppc/ppc_fpscr.h"
+#include "xmetal/memory/dirty_tracker.h"
+
+#include <chrono>
+#include <cinttypes>
+#include <cstdio>
+
+namespace xmetal::cpu::a64 {
+
+namespace {
+
+[[nodiscard]] std::uint64_t ComputeBlockHash(std::uint32_t guest_addr,
+                                             std::span<const std::uint32_t> host_words) noexcept {
+  const std::uint32_t h1 = memory::DirtyTracker::HashBytes(
+      host_words.data(), host_words.size() * sizeof(std::uint32_t), guest_addr);
+  const std::uint32_t h2 = memory::DirtyTracker::HashBytes(
+      host_words.data(), host_words.size() * sizeof(std::uint32_t), guest_addr ^ 0x9E3779B9U);
+  return (static_cast<std::uint64_t>(h1) << 32U) | static_cast<std::uint64_t>(h2);
+}
+
+}  // namespace
+
+A64Backend::A64Backend() = default;
+
+A64Backend::~A64Backend() {
+  Shutdown();
+}
+
+bool A64Backend::Initialize(memory::Memory* memory, const A64BackendConfig& config) {
+  if (initialized_) {
+    return true;
+  }
+  if (memory == nullptr || !memory->IsInitialized()) {
+    XMETAL_LOG_ERROR(base::LogCategory::kJit,
+                     "A64Backend::Initialize requires an initialized Memory instance");
+    return false;
+  }
+
+  config_ = config;
+  memory_ = memory;
+  features_ = config.feature_overrides.value_or(A64CpuFeatures::DetectHost());
+
+  const A64CodeCacheConfig cache_cfg{
+      .pool_size_bytes = config.code_cache_size,
+      .guest_code_base = config.guest_code_base,
+      .guest_code_size = config.guest_code_size,
+  };
+  if (!code_cache_.Initialize(cache_cfg)) {
+    return false;
+  }
+
+  reservation_table_.Reset();
+  symbol_table_.Clear();
+
+  emitter_ = std::make_unique<A64Emitter>(features_);
+
+  A64RuntimeEnv env{};
+  env.backend_ptr = this;
+  env.reservation_table = &reservation_table_;
+  env.code_cache = &code_cache_;
+  env.memory = memory_;
+  env.init_host_fpcr_fn = &A64Backend::InitHostFpcrTrampoline;
+  env.dispatch_extern_fn = &A64Backend::DispatchExternTrampoline;
+  env.resolve_function_fn = &A64Backend::ResolveFunctionTrampoline;
+  env.mmio_read32_fn = &A64Backend::MmioRead32Trampoline;
+  env.mmio_write32_fn = &A64Backend::MmioWrite32Trampoline;
+  env.trap_dispatch_fn = &A64Backend::TrapDispatchTrampoline;
+  env.use_hardware_trap_instruction = config.use_hardware_trap_instruction;
+  emitter_->SetRuntimeEnv(env);
+
+  // Emit canonical calling thunks into MAP_JIT pool.
+  host_to_guest_thunk_ = emitter_->EmitHostToGuestThunk(code_cache_);
+  guest_to_host_thunk_ = emitter_->EmitGuestToHostThunk(code_cache_);
+  resolve_function_thunk_ = emitter_->EmitResolveFunctionThunk(code_cache_);
+
+  if (host_to_guest_thunk_ == nullptr || guest_to_host_thunk_ == nullptr ||
+      resolve_function_thunk_ == nullptr) {
+    XMETAL_LOG_ERROR(base::LogCategory::kJit, "Failed to emit A64Backend calling thunks");
+    Shutdown();
+    return false;
+  }
+
+  env.host_to_guest_thunk = host_to_guest_thunk_;
+  env.guest_to_host_thunk = guest_to_host_thunk_;
+  env.resolve_function_thunk = resolve_function_thunk_;
+  emitter_->SetRuntimeEnv(env);
+  code_cache_.SetResolveThunk(resolve_function_thunk_);
+
+  if (config.install_exception_handler) {
+    if (!exception_handler_.Install()) {
+      XMETAL_LOG_WARN(base::LogCategory::kJit, "Failed to install A64ExceptionHandler");
+    }
+  }
+
+  initialized_ = true;
+  XMETAL_LOG_INFO(base::LogCategory::kJit,
+                  "Initialized A64Backend (LSE={} FRINTTS={} CSSC={} AFP={} BTI={})",
+                  features_.feat_lse, features_.feat_frintts, features_.feat_cssc,
+                  features_.feat_afp, features_.feat_bti);
+  return true;
+}
+
+void A64Backend::Shutdown() {
+  if (!initialized_ && !code_cache_.IsInitialized()) {
+    return;
+  }
+  exception_handler_.Uninstall();
+  code_cache_.Shutdown();
+  symbol_table_.Clear();
+  emitter_.reset();
+  host_to_guest_thunk_ = nullptr;
+  guest_to_host_thunk_ = nullptr;
+  resolve_function_thunk_ = nullptr;
+  memory_ = nullptr;
+  initialized_ = false;
+}
+
+A64CompileResult A64Backend::CompileHIR(hir::HIRModule& module, std::uint32_t guest_addr,
+                                        std::string_view module_name) {
+  A64CompileResult result{};
+  result.guest_addr = guest_addr;
+
+  if (!initialized_) {
+    result.error = "A64Backend is not initialized";
+    return result;
+  }
+  if (module.EntryBlock() == nullptr) {
+    result.error = "HIRModule has no entry block";
+    return result;
+  }
+
+  const auto t_start = std::chrono::steady_clock::now();
+
+  if (config_.run_hir_passes_if_needed && !module.HasRegisterAllocation()) {
+    hir::CompilerOptions opts{};
+    // Register canonical PPCContext virtual-low base offsets (r1 SP, r2 TOC, r13 KPCR/TLS).
+    opts.AddKnownVirtualLowContextOffset(static_cast<std::uint32_t>(ppc::OffsetOfGpr(1U)));
+    opts.AddKnownVirtualLowContextOffset(static_cast<std::uint32_t>(ppc::OffsetOfGpr(2U)));
+    opts.AddKnownVirtualLowContextOffset(static_cast<std::uint32_t>(ppc::OffsetOfGpr(13U)));
+    const hir::PassRunResult pass_res = hir::PassManager::RunDefaultPipeline(module, opts);
+    if (!pass_res.ok) {
+      result.error = "HIR pass pipeline failed";
+      return result;
+    }
+  }
+
+  void* host_code = nullptr;
+  std::size_t code_bytes = 0U;
+  std::uint64_t block_hash = 0U;
+
+  {
+    std::unique_lock lock(compile_mutex_);
+    const A64EmitOutput emitted = emitter_->EmitModule(module);
+    if (!emitted.ok || emitted.words.empty()) {
+      result.error = "A64Emitter failed to lower HIRModule";
+      return result;
+    }
+    block_hash = ComputeBlockHash(guest_addr, emitted.words);
+    host_code = code_cache_.CommitCode(emitted.words);
+    if (host_code == nullptr) {
+      result.error = "A64CodeCache exhausted";
+      return result;
+    }
+    code_bytes = emitted.words.size() * sizeof(std::uint32_t);
+  }
+
+  const std::uint32_t guest_start =
+      module.GuestStartPc() != 0U ? module.GuestStartPc() : guest_addr;
+  const std::uint32_t guest_size =
+      (module.GuestEndPc() > guest_start) ? (module.GuestEndPc() - guest_start) : 4U;
+
+  code_cache_.RegisterGuestEntry(guest_addr, guest_size, host_code, &memory_->shadow_page_table());
+
+  symbol_table_.Register(JitSymbolEntry{
+      .host_pc_start = reinterpret_cast<std::uintptr_t>(host_code),
+      .host_pc_end = reinterpret_cast<std::uintptr_t>(host_code) + code_bytes,
+      .guest_addr = guest_addr,
+      .guest_size = guest_size,
+      .block_hash = block_hash,
+      .module_name = std::string(module_name),
+  });
+
+  const auto t_end = std::chrono::steady_clock::now();
+  const auto elapsed_ns = static_cast<std::uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(t_end - t_start).count());
+
+  stat_functions_compiled_.fetch_add(1U, std::memory_order_relaxed);
+  stat_total_host_bytes_.fetch_add(code_bytes, std::memory_order_relaxed);
+  stat_total_compile_time_ns_.fetch_add(elapsed_ns, std::memory_order_relaxed);
+
+  result.ok = true;
+  result.host_code = host_code;
+  result.host_code_bytes = code_bytes;
+  result.compile_time_us = static_cast<double>(elapsed_ns) / 1000.0;
+  return result;
+}
+
+void* A64Backend::LookupOrCompile(std::uint32_t guest_addr) {
+  if (!initialized_) {
+    return nullptr;
+  }
+  if (void* existing = code_cache_.LookupCompiledEntry(guest_addr); existing != nullptr) {
+    return existing;
+  }
+  ResolveCallback cb;
+  {
+    std::unique_lock lock(callback_mutex_);
+    cb = resolve_callback_;
+  }
+  if (!cb) {
+    return nullptr;
+  }
+  stat_lazy_resolutions_.fetch_add(1U, std::memory_order_relaxed);
+  return cb(guest_addr);
+}
+
+void A64Backend::PopulateContextRuntimePointers(ppc::PPCContext* ctx) const noexcept {
+  if (ctx == nullptr || memory_ == nullptr) {
+    return;
+  }
+  if (ctx->virtual_membase == nullptr) {
+    ctx->virtual_membase = memory_->virtual_membase();
+  }
+  if (ctx->physical_membase == nullptr) {
+    ctx->physical_membase = memory_->physical_ram_backing_rw();
+  }
+  if (ctx->dirty_table_base == nullptr) {
+    ctx->dirty_table_base = memory_->dirty_table_base();
+  }
+}
+
+bool A64Backend::Execute(ppc::PPCContext* ctx, std::uint32_t guest_addr) {
+  if (!initialized_ || ctx == nullptr) {
+    return false;
+  }
+  void* host_code = LookupOrCompile(guest_addr);
+  if (host_code == nullptr) {
+    return false;
+  }
+  return ExecuteHostCode(ctx, host_code);
+}
+
+bool A64Backend::ExecuteHostCode(ppc::PPCContext* ctx, void* host_code) {
+  if (!initialized_ || ctx == nullptr || host_code == nullptr || host_to_guest_thunk_ == nullptr) {
+    return false;
+  }
+  PopulateContextRuntimePointers(ctx);
+  ScopedActiveGuestContext guard(ctx, memory_, &code_cache_, nullptr);
+  auto entry = reinterpret_cast<HostToGuestFn>(host_to_guest_thunk_);
+  entry(ctx, host_code);
+  return true;
+}
+
+bool A64Backend::ExecuteGuarded(ppc::PPCContext* ctx, std::uint32_t guest_addr,
+                                GuestFaultRecord* out_fault) {
+  if (!initialized_ || ctx == nullptr) {
+    return false;
+  }
+  void* host_code = LookupOrCompile(guest_addr);
+  if (host_code == nullptr) {
+    return false;
+  }
+
+  PopulateContextRuntimePointers(ctx);
+  sigjmp_buf recovery_env{};
+  ScopedActiveGuestContext guard(ctx, memory_, &code_cache_, &recovery_env);
+
+  if (::sigsetjmp(recovery_env, 1) == 0) {
+    auto entry = reinterpret_cast<HostToGuestFn>(host_to_guest_thunk_);
+    entry(ctx, host_code);
+    if (out_fault != nullptr) {
+      *out_fault = guard.LastFault();
+    }
+    return true;
+  }
+
+  if (out_fault != nullptr) {
+    *out_fault = guard.LastFault();
+  }
+  return false;
+}
+
+std::size_t A64Backend::InvalidateGuestRange(std::uint32_t guest_addr, std::uint32_t size) {
+  if (!initialized_ || size == 0U) {
+    return 0U;
+  }
+  const std::size_t invalidated =
+      code_cache_.InvalidateGuestRange(guest_addr, size, &memory_->shadow_page_table());
+  (void)symbol_table_.InvalidateGuestRange(guest_addr, size);
+  stat_smc_invalidations_.fetch_add(1U, std::memory_order_relaxed);
+  return invalidated;
+}
+
+void A64Backend::SetResolveCallback(ResolveCallback callback) {
+  std::unique_lock lock(callback_mutex_);
+  resolve_callback_ = std::move(callback);
+}
+
+void A64Backend::SetExternCallHandler(ExternCallHandler handler) {
+  std::unique_lock lock(callback_mutex_);
+  extern_call_handler_ = std::move(handler);
+}
+
+void A64Backend::SetTrapHandler(TrapHandler handler) {
+  std::unique_lock lock(callback_mutex_);
+  trap_handler_ = std::move(handler);
+}
+
+A64BackendStats A64Backend::stats() const noexcept {
+  return A64BackendStats{
+      .functions_compiled = stat_functions_compiled_.load(std::memory_order_relaxed),
+      .total_host_bytes = stat_total_host_bytes_.load(std::memory_order_relaxed),
+      .total_compile_time_ns = stat_total_compile_time_ns_.load(std::memory_order_relaxed),
+      .smc_invalidations = stat_smc_invalidations_.load(std::memory_order_relaxed),
+      .extern_calls = stat_extern_calls_.load(std::memory_order_relaxed),
+      .lazy_resolutions = stat_lazy_resolutions_.load(std::memory_order_relaxed),
+      .mmio_reads = stat_mmio_reads_.load(std::memory_order_relaxed),
+      .mmio_writes = stat_mmio_writes_.load(std::memory_order_relaxed),
+  };
+}
+
+// ============================================================================
+// Static C-Callable Thunk Trampolines
+// ============================================================================
+
+void A64Backend::InitHostFpcrTrampoline(std::uint32_t ppc_fpscr) noexcept {
+  ppc::PPCFPSCR::InitHost(ppc_fpscr);
+}
+
+void A64Backend::DispatchExternTrampoline(void* backend_ptr, ppc::PPCContext* ctx,
+                                          std::uint64_t extern_symbol_id) noexcept {
+  auto* backend = static_cast<A64Backend*>(backend_ptr);
+  if (backend == nullptr) {
+    return;
+  }
+  backend->stat_extern_calls_.fetch_add(1U, std::memory_order_relaxed);
+  try {
+    ExternCallHandler handler;
+    {
+      std::unique_lock lock(backend->callback_mutex_);
+      handler = backend->extern_call_handler_;
+    }
+    if (handler) {
+      handler(ctx, extern_symbol_id);
+    }
+  } catch (...) {
+    (void)std::fprintf(stderr, "[xmetal-a64] Unhandled exception in extern call 0x%" PRIx64 "\n",
+                       extern_symbol_id);
+  }
+}
+
+void* A64Backend::ResolveFunctionTrampoline(void* backend_ptr, ppc::PPCContext* /*ctx*/,
+                                            std::uint32_t guest_addr) noexcept {
+  auto* backend = static_cast<A64Backend*>(backend_ptr);
+  if (backend == nullptr) {
+    return nullptr;
+  }
+  try {
+    return backend->LookupOrCompile(guest_addr);
+  } catch (...) {
+    (void)std::fprintf(stderr, "[xmetal-a64] Unhandled exception resolving guest 0x%08" PRIx32 "\n",
+                       guest_addr);
+    return nullptr;
+  }
+}
+
+std::uint32_t A64Backend::MmioRead32Trampoline(void* backend_ptr,
+                                               std::uint32_t guest_addr) noexcept {
+  auto* backend = static_cast<A64Backend*>(backend_ptr);
+  if (backend == nullptr || backend->memory_ == nullptr) {
+    return 0U;
+  }
+  std::uint32_t value = 0U;
+  if (backend->memory_->mmio_registry().Read32(guest_addr, &value)) {
+    backend->stat_mmio_reads_.fetch_add(1U, std::memory_order_relaxed);
+    return value;
+  }
+  // Address in 0x7Fxxxxxx without a registered MMIO device: fall back to normal guest RAM read.
+  return backend->memory_->Read<std::uint32_t>(guest_addr);
+}
+
+void A64Backend::MmioWrite32Trampoline(void* backend_ptr, std::uint32_t guest_addr,
+                                       std::uint32_t host_value) noexcept {
+  auto* backend = static_cast<A64Backend*>(backend_ptr);
+  if (backend == nullptr || backend->memory_ == nullptr) {
+    return;
+  }
+  if (backend->memory_->mmio_registry().Write32(guest_addr, host_value)) {
+    backend->stat_mmio_writes_.fetch_add(1U, std::memory_order_relaxed);
+    return;
+  }
+  backend->memory_->Write<std::uint32_t>(guest_addr, host_value);
+}
+
+void A64Backend::TrapDispatchTrampoline(void* backend_ptr, ppc::PPCContext* ctx,
+                                        std::uint32_t trap_code) noexcept {
+  auto* backend = static_cast<A64Backend*>(backend_ptr);
+  if (backend == nullptr) {
+    return;
+  }
+  try {
+    TrapHandler handler;
+    {
+      std::unique_lock lock(backend->callback_mutex_);
+      handler = backend->trap_handler_;
+    }
+    if (handler) {
+      handler(ctx, trap_code);
+    }
+  } catch (...) {
+    (void)std::fprintf(stderr, "[xmetal-a64] Unhandled exception in trap handler 0x%" PRIx32 "\n",
+                       trap_code);
+  }
+}
+
+}  // namespace xmetal::cpu::a64

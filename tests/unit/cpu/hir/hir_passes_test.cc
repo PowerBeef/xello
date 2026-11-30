@@ -1,0 +1,759 @@
+// Copyright (c) 2026 X-Metal Contributors
+// SPDX-License-Identifier: BSD-3-Clause
+
+#include "xmetal/base/cvar.h"
+#include "xmetal/cpu/hir/hir_builder.h"
+#include "xmetal/cpu/hir/hir_pass.h"
+
+#include <catch2/catch_approx.hpp>
+#include <catch2/catch_test_macros.hpp>
+#include <chrono>
+#include <cstdint>
+#include <limits>
+#include <unordered_map>
+#include <vector>
+
+using namespace xmetal::cpu::hir;
+
+namespace {
+
+std::size_t CountOpcode(const HIRModule& mod, Opcode op) {
+  std::size_t n = 0U;
+  for (const HIRBlock* b = mod.EntryBlock(); b != nullptr; b = b->next) {
+    for (const HIRInstr* i = b->instr_head; i != nullptr; i = i->next) {
+      if (i->opcode == op) {
+        ++n;
+      }
+    }
+  }
+  return n;
+}
+
+const HIRInstr* FindFirstOpcode(const HIRModule& mod, Opcode op) {
+  for (const HIRBlock* b = mod.EntryBlock(); b != nullptr; b = b->next) {
+    for (const HIRInstr* i = b->instr_head; i != nullptr; i = i->next) {
+      if (i->opcode == op) {
+        return i;
+      }
+    }
+  }
+  return nullptr;
+}
+
+}  // namespace
+
+TEST_CASE("ControlFlowAnalysisPass computes RPO, dominance, and loop headers", "[hir]") {
+  HIRBuilder b;
+  HIRLabel* header = b.NewLabel("loop_header");
+  HIRLabel* exit_lbl = b.NewLabel("exit");
+
+  HIRValue* init = b.LoadContext(0U, TypeName::kInt32);
+  b.StoreContext(4U, init);
+
+  b.MarkLabel(header);
+  HIRValue* cur = b.LoadContext(4U, TypeName::kInt32);
+  HIRValue* next_val = b.Sub(cur, b.LoadConstantInt32(1));
+  b.StoreContext(4U, next_val);
+  HIRValue* keep_going = b.CompareSgt(next_val, b.LoadConstantInt32(0));
+  b.BranchTrue(keep_going, header);
+
+  b.MarkLabel(exit_lbl);
+  b.Return();
+  b.Finalize();
+
+  ControlFlowAnalysisPass cfa;
+  CompilerOptions opts;
+  cfa.Run(b.Module(), opts);
+
+  REQUIRE(b.Module().BlockCount() == 3U);
+  const HIRBlock* entry_blk = b.Module().EntryBlock();
+  const HIRBlock* loop_blk = header->block;
+  const HIRBlock* exit_blk = exit_lbl->block;
+
+  CHECK(entry_blk->reachable);
+  CHECK(loop_blk->reachable);
+  CHECK(exit_blk->reachable);
+  CHECK(loop_blk->is_loop_header);
+  CHECK(!entry_blk->is_loop_header);
+  CHECK(entry_blk->Dominates(loop_blk));
+  CHECK(entry_blk->Dominates(exit_blk));
+  CHECK(loop_blk->Dominates(exit_blk));
+  CHECK(!exit_blk->Dominates(loop_blk));
+  CHECK(HIRValidator::Validate(b.Module()).valid);
+}
+
+TEST_CASE("ControlFlowSimplificationPass folds constant branches, trampolines, and dead blocks",
+          "[hir]") {
+  HIRBuilder b;
+  HIRLabel* dead_blk = b.NewLabel("dead");
+  HIRLabel* tramp = b.NewLabel("trampoline");
+  HIRLabel* target = b.NewLabel("target");
+
+  // Always-taken constant branch bypasses dead_blk and trampoline.
+  b.BranchTrue(b.LoadConstantUint8(1U), tramp);
+
+  b.MarkLabel(dead_blk);
+  b.StoreContext(0U, b.LoadConstantInt32(999));
+  b.Branch(target);
+
+  b.MarkLabel(tramp);
+  b.Branch(target);
+
+  b.MarkLabel(target);
+  b.StoreContext(8U, b.LoadConstantInt32(42));
+  b.Return();
+  b.Finalize();
+
+  ControlFlowSimplificationPass cfs;
+  CompilerOptions opts;
+  CHECK(cfs.Run(b.Module(), opts));
+  CHECK(HIRValidator::Validate(b.Module()).valid);
+  // Dead block and trampoline eliminated; remaining blocks merged into 1 single block!
+  CHECK(b.Module().BlockCount() == 1U);
+  CHECK(CountOpcode(b.Module(), Opcode::kBranch) == 0U);
+  CHECK(CountOpcode(b.Module(), Opcode::kBranchTrue) == 0U);
+  CHECK(CountOpcode(b.Module(), Opcode::kStoreContext) == 1U);
+}
+
+TEST_CASE("ContextPromotionPass promotes slots, eliminates dead stores, and honors debug bypass",
+          "[hir]") {
+  auto build_sample = [](HIRBuilder& b) {
+    HIRValue* v0 = b.LoadContext(24U, TypeName::kInt64);
+    HIRValue* v0_dup = b.LoadContext(24U, TypeName::kInt64);  // Redundant load -> reuse v0
+    HIRValue* sum = b.Add(v0, v0_dup);
+    b.StoreContext(24U, sum);                             // Dead store (overwritten below)
+    HIRValue* v1 = b.LoadContext(24U, TypeName::kInt64);  // Forwarded from `sum`
+    HIRValue* sum2 = b.Add(v1, b.LoadConstantInt64(10));
+    b.StoreContext(24U, sum2);  // Final live store
+    // Same-width type reinterpretation (i64 -> f64) converts load into kCast.
+    HIRValue* fval = b.LoadContext(24U, TypeName::kFloat64);
+    b.StoreContext(32U, fval);
+    // Call clobbers tracked context state so prior stores stay live and subsequent loads stay.
+    b.Call(0x82003000U);
+    HIRValue* after_call = b.LoadContext(24U, TypeName::kInt64);
+    b.StoreContext(40U, after_call);
+    b.Return();
+    b.Finalize();
+  };
+
+  SECTION("Enabled promotion collapses redundant loads and dead stores") {
+    HIRBuilder b;
+    build_sample(b);
+
+    CompilerOptions opts;
+    opts.store_all_context_values = false;
+    ContextPromotionPass pass;
+    CHECK(pass.Run(b.Module(), opts));
+    CHECK(HIRValidator::Validate(b.Module()).valid);
+
+    // Only initial load (before call) and post-call load remain.
+    CHECK(CountOpcode(b.Module(), Opcode::kLoadContext) == 2U);
+    // Dead intermediate store at +24 eliminated; 3 live stores (+24, +32, +40) remain.
+    CHECK(CountOpcode(b.Module(), Opcode::kStoreContext) == 3U);
+    CHECK(CountOpcode(b.Module(), Opcode::kCast) == 1U);
+  }
+
+  SECTION("store_all_context_values == true skips promotion completely") {
+    HIRBuilder b;
+    build_sample(b);
+
+    CompilerOptions opts;
+    opts.store_all_context_values = true;
+    ContextPromotionPass pass;
+    CHECK(!pass.Run(b.Module(), opts));
+    CHECK(CountOpcode(b.Module(), Opcode::kLoadContext) == 5U);
+    CHECK(CountOpcode(b.Module(), Opcode::kStoreContext) == 4U);
+  }
+
+  SECTION("CVar cpu.store_all_context_values configures CompilerOptions::FromCVars") {
+    RegisterHirCVars();
+    auto& reg = xmetal::base::CVarRegistry::Instance();
+    CHECK(reg.Set<bool>("cpu.store_all_context_values", true));
+    const CompilerOptions opts = CompilerOptions::FromCVars();
+    CHECK(opts.store_all_context_values);
+    CHECK(reg.Set<bool>("cpu.store_all_context_values", false));
+  }
+}
+
+TEST_CASE("ConstantPropagationPass folds integer, float, bitop, saturate, carry, and vector ops",
+          "[hir]") {
+  HIRBuilder b;
+
+  // Integer arithmetic + DidCarry
+  HIRValue* wrap_add = b.Add(b.LoadConstantUint32(0xFFFFFFFFU), b.LoadConstantUint32(1U));
+  HIRValue* did_c1 = b.DidCarry(wrap_add);
+  HIRValue* adc = b.AddWithCarry(b.LoadConstantUint32(10U), b.LoadConstantUint32(20U), did_c1);
+  HIRValue* mulhi_u =
+      b.MulHi(b.LoadConstantUint64(0x100000000ULL), b.LoadConstantUint64(0x200000000ULL), true);
+  HIRValue* bswap = b.ByteSwap(b.LoadConstantUint32(0x12345678U));
+  HIRValue* rot = b.RotateLeft(b.LoadConstantUint32(0x80000001U), b.LoadConstantUint8(1U));
+  HIRValue* clz = b.CountLeadingZeros(b.LoadConstantUint32(0x00010000U));
+  HIRValue* pop = b.PopCount(b.LoadConstantUint32(0xF0F00F0FU));
+  HIRValue* sel =
+      b.Select(b.LoadConstantUint8(1U), b.LoadConstantInt32(77), b.LoadConstantInt32(88));
+  HIRValue* bit_e = b.ExtractBit(b.LoadConstantUint32(0x00000010U), b.LoadConstantUint8(4U));
+  HIRValue* bit_s = b.SetBit(b.LoadConstantUint32(0U), b.LoadConstantUint8(3U), bit_e);
+
+  // Saturating float-to-int + DidSaturate (PPC FEAT_FRINTTS semantics)
+  HIRValue* nan_f = b.LoadConstantFloat64(std::numeric_limits<double>::quiet_NaN());
+  HIRValue* sat_i32 =
+      b.Convert(nan_f, TypeName::kInt32, RoundingMode::kToZero, ConvertFlags::kSaturate);
+  HIRValue* did_sat = b.DidSaturate(sat_i32);
+
+  // Scalar FP + PPC fsel (NaN selects false_val!)
+  HIRValue* fp_fma = b.FpMulAdd(b.LoadConstantFloat64(2.0), b.LoadConstantFloat64(3.0),
+                                b.LoadConstantFloat64(4.0));
+  HIRValue* fp_sel_nan = b.FpSelect(nan_f, b.LoadConstantFloat64(1.0), b.LoadConstantFloat64(-9.0));
+  HIRValue* fp_is_nan = b.FpIsNan(nan_f);
+
+  // Vector permute + swizzle constant folding
+  const Vec128 va = Vec128::FromU32(0x01020304U, 0x05060708U, 0x090A0B0CU, 0x0D0E0F10U);
+  const Vec128 vb = Vec128::FromU32(0x11121314U, 0x15161718U, 0x191A1B1CU, 0x1D1E1F20U);
+  const Vec128 vswiz_src = b.VecLoadConst(va)->def->src1.value->ConstantVec128();
+  (void)vswiz_src;
+  HIRValue* vswiz = b.VecSwizzle(b.LoadConstantVec128(va), 0x1BU);  // Reverse 4 words: 3,2,1,0
+  HIRValue* vxor = b.VecXor(b.LoadConstantVec128(va), b.LoadConstantVec128(vb));
+
+  b.StoreContext(0U, adc);
+  b.StoreContext(8U, mulhi_u);
+  b.StoreContext(16U, bswap);
+  b.StoreContext(20U, rot);
+  b.StoreContext(24U, clz);
+  b.StoreContext(28U, pop);
+  b.StoreContext(32U, sel);
+  b.StoreContext(36U, bit_s);
+  b.StoreContext(40U, sat_i32);
+  b.StoreContext(44U, did_sat);
+  b.StoreContext(48U, fp_fma);
+  b.StoreContext(56U, fp_sel_nan);
+  b.StoreContext(64U, fp_is_nan);
+  b.StoreContext(80U, vswiz);
+  b.StoreContext(96U, vxor);
+  b.Return();
+  b.Finalize();
+
+  ConstantPropagationPass cp;
+  DeadCodeEliminationPass dce;
+  CompilerOptions opts;
+  CHECK(cp.Run(b.Module(), opts));
+  dce.Run(b.Module(), opts);
+  CHECK(HIRValidator::Validate(b.Module()).valid);
+
+  // Read back every folded constant stored into context slots.
+  std::unordered_map<std::uint64_t, const HIRValue*> stored;
+  for (const HIRInstr* i = b.Module().EntryBlock()->instr_head; i != nullptr; i = i->next) {
+    if (i->opcode == Opcode::kStoreContext) {
+      stored[i->src1.offset] = i->src2.value;
+    }
+  }
+
+  REQUIRE(stored[0U]->IsConstant());
+  CHECK(stored[0U]->ConstantUint32() == 31U);  // 10 + 20 + carry(1)
+  CHECK(stored[8U]->ConstantUint64() == 2ULL);
+  CHECK(stored[16U]->ConstantUint32() == 0x78563412U);
+  CHECK(stored[20U]->ConstantUint32() == 0x00000003U);
+  CHECK(stored[24U]->ConstantUint32() == 15U);
+  CHECK(stored[28U]->ConstantUint32() == 16U);
+  CHECK(stored[32U]->ConstantInt32() == 77);
+  CHECK(stored[36U]->ConstantUint32() == 8U);
+  CHECK(stored[40U]->ConstantInt32() == std::numeric_limits<std::int32_t>::min());
+  CHECK(stored[44U]->ConstantUint8() == 1U);
+  CHECK(stored[48U]->ConstantFloat64() == Catch::Approx(10.0));
+  CHECK(stored[56U]->ConstantFloat64() == Catch::Approx(-9.0));
+  CHECK(stored[64U]->ConstantUint8() == 1U);
+  CHECK(stored[80U]->ConstantVec128().AsU32()[0] == 0x0D0E0F10U);
+  CHECK(stored[80U]->ConstantVec128().AsU32()[3] == 0x01020304U);
+  CHECK(stored[96U]->ConstantVec128().AsU32()[0] == (0x01020304U ^ 0x11121314U));
+}
+
+TEST_CASE("SimplificationPass, ValueReductionPass, and DCE collapse algebraic chains", "[hir]") {
+  HIRBuilder b;
+  HIRValue* x = b.LoadContext(0U, TypeName::kInt32);
+  HIRValue* x8 = b.LoadContext(4U, TypeName::kInt8);
+
+  // Algebraic identities
+  HIRValue* t1 = b.Add(x, b.LoadConstantInt32(0));
+  HIRValue* t2 = b.Mul(t1, b.LoadConstantInt32(1));
+  HIRValue* t3 = b.ByteSwap(b.ByteSwap(t2));
+  HIRValue* t4 = b.Xor(t3, t3);  // -> 0
+  HIRValue* t5 = b.Or(t3, t4);   // -> x
+
+  // Redundant masks & extensions
+  HIRValue* zext = b.ZeroExtend(x8, TypeName::kInt32);
+  HIRValue* masked = b.And(zext, b.LoadConstantUint32(0xFFU));
+  HIRValue* trunc_back = b.Truncate(masked, TypeName::kInt8);
+  HIRValue* impossible_cmp = b.CompareEq(zext, b.LoadConstantUint32(300U));  // -> 0
+
+  // Dead instruction chain + volatile load preservation
+  HIRValue* dead_calc = b.Mul(x, b.LoadConstantInt32(12345));
+  (void)dead_calc;
+  HIRValue* dead_vol = b.Load(x, TypeName::kInt32, MemFlags::kVolatile);
+  (void)dead_vol;
+
+  b.StoreContext(8U, t5);
+  b.StoreContext(12U, trunc_back);
+  b.StoreContext(16U, impossible_cmp);
+  b.Return();
+  b.Finalize();
+
+  CompilerOptions opts;
+  SimplificationPass simp;
+  ValueReductionPass vr;
+  DeadCodeEliminationPass dce;
+  CHECK(simp.Run(b.Module(), opts));
+  CHECK(vr.Run(b.Module(), opts));
+  (void)simp.Run(b.Module(), opts);
+  CHECK(dce.Run(b.Module(), opts));
+  CHECK(HIRValidator::Validate(b.Module()).valid);
+
+  CHECK(CountOpcode(b.Module(), Opcode::kByteSwap) == 0U);
+  CHECK(CountOpcode(b.Module(), Opcode::kMul) == 0U);
+  CHECK(CountOpcode(b.Module(), Opcode::kXor) == 0U);
+  CHECK(CountOpcode(b.Module(), Opcode::kAnd) == 0U);
+  CHECK(CountOpcode(b.Module(), Opcode::kCompareEq) == 0U);
+  // Volatile load MUST NOT be eliminated by DCE!
+  CHECK(CountOpcode(b.Module(), Opcode::kLoad) == 1U);
+}
+
+TEST_CASE("MemorySequenceCombinationPass fuses endian swaps, annotates vlow, and lowers FEAT_LSE",
+          "[hir]") {
+  SECTION("ByteSwap fusion, double-swap elision, and kKnownVirtualLow annotation") {
+    HIRBuilder b;
+    // Context offset 8 simulates guest stack pointer r1 (< 0xA0000000).
+    HIRValue* sp = b.LoadContext(8U, TypeName::kInt64);
+    HIRValue* ea_stack = b.Add(sp, b.LoadConstantInt64(0x20));
+    HIRValue* ea_phys = b.LoadConstantUint32(0xA0100000U);
+    HIRValue* ea_e000 = b.LoadConstantUint32(0xE0002000U);
+
+    // Load + ByteSwap -> Load(kBigEndian | kKnownVirtualLow)
+    HIRValue* raw = b.Load(ea_stack, TypeName::kInt32);
+    HIRValue* val = b.ByteSwap(raw);
+
+    // Double-swap elision: ByteSwap(Load(kBigEndian)) -> Load(kNone)
+    HIRValue* raw_be = b.Load(ea_phys, TypeName::kInt32, MemFlags::kBigEndian);
+    HIRValue* dbl_elided = b.ByteSwap(raw_be);
+
+    // ByteSwap + Store -> Store(kBigEndian | kKnownVirtualLow)
+    HIRValue* sum = b.Add(val, dbl_elided);
+    HIRValue* to_be = b.ByteSwap(sum);
+    b.Store(ea_stack, to_be);
+
+    // 0xE0000000 store must NOT receive kKnownVirtualLow or kKnownPhysicalDirect
+    b.Store(ea_e000, sum);
+    b.Return();
+    b.Finalize();
+
+    CompilerOptions opts;
+    opts.AddKnownVirtualLowContextOffset(8U);
+
+    MemorySequenceCombinationPass msc;
+    CHECK(msc.Run(b.Module(), opts));
+    CHECK(HIRValidator::Validate(b.Module()).valid);
+    CHECK(CountOpcode(b.Module(), Opcode::kByteSwap) == 0U);
+
+    std::vector<const HIRInstr*> loads;
+    std::vector<const HIRInstr*> stores;
+    for (const HIRInstr* i = b.Module().EntryBlock()->instr_head; i != nullptr; i = i->next) {
+      if (i->opcode == Opcode::kLoad) {
+        loads.push_back(i);
+      } else if (i->opcode == Opcode::kStore) {
+        stores.push_back(i);
+      }
+    }
+    REQUIRE(loads.size() == 2U);
+    REQUIRE(stores.size() == 2U);
+
+    const auto l0 = static_cast<MemFlags>(loads[0]->flags);
+    CHECK(HasMemFlag(l0, MemFlags::kBigEndian));
+    CHECK(HasMemFlag(l0, MemFlags::kKnownVirtualLow));
+
+    const auto l1 = static_cast<MemFlags>(loads[1]->flags);
+    CHECK(!HasMemFlag(l1, MemFlags::kBigEndian));  // Double-swap elided!
+    CHECK(HasMemFlag(l1, MemFlags::kKnownPhysicalDirect));
+    CHECK(!HasMemFlag(l1, MemFlags::kKnownVirtualLow));
+
+    const auto s0 = static_cast<MemFlags>(stores[0]->flags);
+    CHECK(HasMemFlag(s0, MemFlags::kBigEndian));
+    CHECK(HasMemFlag(s0, MemFlags::kKnownVirtualLow));
+
+    const auto s1 = static_cast<MemFlags>(stores[1]->flags);
+    CHECK(!HasMemFlag(s1, MemFlags::kKnownVirtualLow));
+    CHECK(!HasMemFlag(s1, MemFlags::kKnownPhysicalDirect));
+  }
+
+  SECTION("Canonical LE lwarx+add+stwcx. loop lowers to kAtomicAdd (FEAT_LSE LDADDAL)") {
+    HIRBuilder b;
+    HIRLabel* loop = b.NewLabel("atomic_add_loop");
+    HIRLabel* done = b.NewLabel("done");
+
+    HIRValue* addr = b.LoadContext(24U, TypeName::kInt32);
+    HIRValue* delta = b.LoadContext(32U, TypeName::kInt32);
+
+    b.MarkLabel(loop);
+    HIRValue* old_val = b.LoadAcquireReserve(addr, TypeName::kInt32);
+    HIRValue* new_val = b.Add(old_val, delta);
+    HIRValue* ok = b.StoreReleaseConditional(addr, new_val);
+    b.BranchFalse(ok, loop);
+
+    b.MarkLabel(done);
+    b.StoreContext(40U, old_val);
+    b.Return();
+    b.Finalize();
+
+    CompilerOptions opts;
+    MemorySequenceCombinationPass msc;
+    DeadCodeEliminationPass dce;
+    CHECK(msc.Run(b.Module(), opts));
+    dce.Run(b.Module(), opts);
+    CHECK(HIRValidator::Validate(b.Module()).valid);
+
+    CHECK(CountOpcode(b.Module(), Opcode::kAtomicAdd) == 1U);
+    CHECK(CountOpcode(b.Module(), Opcode::kLoadAcquireReserve) == 0U);
+    CHECK(CountOpcode(b.Module(), Opcode::kStoreReleaseConditional) == 0U);
+    CHECK(CountOpcode(b.Module(), Opcode::kBranchFalse) == 0U);
+  }
+
+  SECTION(
+      "Big-endian lwarx+bswap+add+bswap+stwcx. fuses endian but does NOT mis-lower to LE LDADDAL") {
+    HIRBuilder b;
+    HIRLabel* loop = b.NewLabel("be_add_loop");
+    HIRLabel* done = b.NewLabel("done");
+
+    HIRValue* addr = b.LoadContext(24U, TypeName::kInt32);
+    HIRValue* delta = b.LoadConstantInt32(1);
+
+    b.MarkLabel(loop);
+    HIRValue* old_be = b.LoadAcquireReserve(addr, TypeName::kInt32);
+    HIRValue* old_val = b.ByteSwap(old_be);
+    HIRValue* new_val = b.Add(old_val, delta);
+    HIRValue* new_be = b.ByteSwap(new_val);
+    HIRValue* ok = b.StoreReleaseConditional(addr, new_be);
+    b.BranchFalse(ok, loop);
+
+    b.MarkLabel(done);
+    b.StoreContext(40U, old_val);
+    b.Return();
+    b.Finalize();
+
+    CompilerOptions opts;
+    MemorySequenceCombinationPass msc;
+    CHECK(msc.Run(b.Module(), opts));
+    CHECK(HIRValidator::Validate(b.Module()).valid);
+
+    CHECK(CountOpcode(b.Module(), Opcode::kByteSwap) == 0U);
+    CHECK(CountOpcode(b.Module(), Opcode::kAtomicAdd) == 0U);
+    const HIRInstr* ll = FindFirstOpcode(b.Module(), Opcode::kLoadAcquireReserve);
+    const HIRInstr* sc = FindFirstOpcode(b.Module(), Opcode::kStoreReleaseConditional);
+    REQUIRE(ll != nullptr);
+    REQUIRE(sc != nullptr);
+    CHECK(HasMemFlag(static_cast<MemFlags>(ll->flags), MemFlags::kBigEndian));
+    CHECK(HasMemFlag(static_cast<MemFlags>(sc->flags), MemFlags::kBigEndian));
+  }
+
+  SECTION("Canonical 2-block CAS loop lowers to kAtomicCompareExchange (FEAT_LSE CASAL)") {
+    HIRBuilder b;
+    HIRLabel* loop = b.NewLabel("cas_loop");
+    HIRLabel* exit_lbl = b.NewLabel("cas_exit");
+
+    HIRValue* addr = b.LoadContext(24U, TypeName::kInt32);
+    HIRValue* expected = b.LoadContext(32U, TypeName::kInt32);
+    HIRValue* desired = b.LoadContext(40U, TypeName::kInt32);
+
+    b.MarkLabel(loop);
+    HIRValue* old_be = b.LoadAcquireReserve(addr, TypeName::kInt32);
+    HIRValue* old_val = b.ByteSwap(old_be);
+    HIRValue* ne = b.CompareNe(old_val, expected);
+    b.BranchTrue(ne, exit_lbl);
+
+    // Fallthrough store block
+    HIRValue* des_be = b.ByteSwap(desired);
+    HIRValue* ok = b.StoreReleaseConditional(addr, des_be);
+    b.BranchFalse(ok, loop);
+
+    b.MarkLabel(exit_lbl);
+    b.StoreContext(48U, old_val);
+    b.Return();
+    b.Finalize();
+
+    CompilerOptions opts;
+    MemorySequenceCombinationPass msc;
+    DeadCodeEliminationPass dce;
+    CHECK(msc.Run(b.Module(), opts));
+    dce.Run(b.Module(), opts);
+    CHECK(HIRValidator::Validate(b.Module()).valid);
+
+    const HIRInstr* cas = FindFirstOpcode(b.Module(), Opcode::kAtomicCompareExchange);
+    REQUIRE(cas != nullptr);
+    CHECK(HasMemFlag(static_cast<MemFlags>(cas->flags), MemFlags::kBigEndian));
+    CHECK(CountOpcode(b.Module(), Opcode::kLoadAcquireReserve) == 0U);
+    CHECK(CountOpcode(b.Module(), Opcode::kStoreReleaseConditional) == 0U);
+  }
+
+  SECTION("Canonical 1-block exchange loop lowers to kAtomicExchange (FEAT_LSE SWPAL)") {
+    HIRBuilder b;
+    HIRLabel* loop = b.NewLabel("xchg_loop");
+    HIRLabel* done = b.NewLabel("done");
+
+    HIRValue* addr = b.LoadContext(24U, TypeName::kInt32);
+    HIRValue* desired = b.LoadContext(32U, TypeName::kInt32);
+
+    b.MarkLabel(loop);
+    HIRValue* old_val = b.LoadAcquireReserve(addr, TypeName::kInt32, MemFlags::kBigEndian);
+    HIRValue* ok = b.StoreReleaseConditional(addr, desired, MemFlags::kBigEndian);
+    b.BranchFalse(ok, loop);
+
+    b.MarkLabel(done);
+    b.StoreContext(40U, old_val);
+    b.Return();
+    b.Finalize();
+
+    CompilerOptions opts;
+    MemorySequenceCombinationPass msc;
+    CHECK(msc.Run(b.Module(), opts));
+    CHECK(HIRValidator::Validate(b.Module()).valid);
+
+    const HIRInstr* xchg = FindFirstOpcode(b.Module(), Opcode::kAtomicExchange);
+    REQUIRE(xchg != nullptr);
+    CHECK(HasMemFlag(static_cast<MemFlags>(xchg->flags), MemFlags::kBigEndian));
+    CHECK(CountOpcode(b.Module(), Opcode::kLoadAcquireReserve) == 0U);
+  }
+}
+
+TEST_CASE("RegisterAllocationPass respects ARM64 pools, 32 NEON regs, spilling, calls, and vperm",
+          "[hir]") {
+  SECTION(
+      "High pressure (>32 live GPRs and >40 live NEON vectors) spills cleanly with zero overlap") {
+    HIRBuilder b;
+    std::vector<HIRValue*> gprs;
+    std::vector<HIRValue*> vecs;
+    gprs.reserve(32U);
+    vecs.reserve(40U);
+
+    // Create 32 simultaneously live GPR values (exceeds 21 allocatable ARM64 GPRs).
+    for (std::uint32_t i = 0U; i < 32U; ++i) {
+      gprs.push_back(b.LoadContext(i * 8U, TypeName::kInt64));
+    }
+    // Create 40 simultaneously live Vec128 values (exceeds all 32 ARM64 NEON v0..v31).
+    for (std::uint32_t i = 0U; i < 40U; ++i) {
+      vecs.push_back(b.LoadContext(512U + i * 16U, TypeName::kVec128));
+    }
+
+    // Consume all 32 GPRs and all 40 vectors so all intervals overlap simultaneously.
+    HIRValue* g_acc = gprs[0];
+    for (std::size_t i = 1U; i < gprs.size(); ++i) {
+      g_acc = b.Add(g_acc, gprs[i]);
+    }
+    HIRValue* v_acc = vecs[0];
+    for (std::size_t i = 1U; i < vecs.size(); ++i) {
+      v_acc = b.VecAdd(v_acc, vecs[i], VecLaneType::kFloat32);
+    }
+    b.StoreContext(2048U, g_acc);
+    b.StoreContext(2064U, v_acc);
+    b.Return();
+    b.Finalize();
+
+    CompilerOptions opts;
+    RegisterAllocationPass ra;
+    CHECK(ra.Run(b.Module(), opts));
+    CHECK(HIRValidator::Validate(b.Module()).valid);
+    CHECK(b.Module().HasRegisterAllocation());
+
+    // Must never touch pinned registers x16..x23 (incl. x18!), x29, x30, x31.
+    CHECK((b.Module().UsedGprMask() & ~opts.allocatable_gpr_mask) == 0U);
+    CHECK((b.Module().UsedGprMask() & (1U << 18U)) == 0U);
+    // Must exploit all 21 allocatable GPRs and all 32 NEON registers before spilling!
+    CHECK(std::popcount(b.Module().UsedGprMask()) == 21);
+    CHECK(std::popcount(b.Module().UsedVecMask()) == 32);
+    CHECK(b.Module().SpillSlotCount() > 0U);
+
+    // Verify ZERO pairwise interference across ALL assigned values (regs AND spill slots!).
+    std::vector<const HIRValue*> vals;
+    for (const HIRInstr* i = b.Module().EntryBlock()->instr_head; i != nullptr; i = i->next) {
+      if (i->dest != nullptr) {
+        CHECK(i->dest->assigned_reg.IsValid());
+        vals.push_back(i->dest);
+      }
+    }
+    for (std::size_t i = 0U; i < vals.size(); ++i) {
+      for (std::size_t j = i + 1U; j < vals.size(); ++j) {
+        const HIRValue* a = vals[i];
+        const HIRValue* c = vals[j];
+        const bool overlaps = (a->live_start <= c->live_end) && (c->live_start <= a->live_end);
+        if (!overlaps) {
+          continue;
+        }
+        if (a->assigned_reg.IsAllocated() && c->assigned_reg.IsAllocated() &&
+            a->assigned_reg.reg_class == c->assigned_reg.reg_class) {
+          CHECK(a->assigned_reg.reg_index != c->assigned_reg.reg_index);
+        }
+        if (a->assigned_reg.IsSpilled() && c->assigned_reg.IsSpilled()) {
+          CHECK(a->assigned_reg.spill_slot != c->assigned_reg.spill_slot);
+        }
+      }
+    }
+
+    // Verify regalloc annotations appear in Dump().
+    const std::string dump = b.Module().Dump();
+    CHECK(dump.find("[x") != std::string::npos);
+    CHECK(dump.find("[v") != std::string::npos);
+    CHECK(dump.find("[spill#") != std::string::npos);
+  }
+
+  SECTION(
+      "Call-crossing values prefer callee-saved registers and vperm prefers adjacent NEON pair") {
+    HIRBuilder b;
+    HIRValue* across_call = b.LoadContext(0U, TypeName::kInt64);
+    HIRValue* short_lived = b.LoadContext(8U, TypeName::kInt64);
+    b.StoreContext(16U, short_lived);
+    b.Call(0x82004000U);
+    b.StoreContext(24U, across_call);
+
+    // Adjacent pair preference for vperm (NEON TBL {vN, vN+1})
+    HIRValue* va = b.LoadContext(512U, TypeName::kVec128);
+    HIRValue* vb = b.LoadContext(528U, TypeName::kVec128);
+    HIRValue* vc = b.LoadContext(544U, TypeName::kVec128);
+    HIRValue* vp = b.VecPermute(va, vb, vc);
+    b.StoreContext(560U, vp);
+    b.Return();
+    b.Finalize();
+
+    CompilerOptions opts;
+    RegisterAllocationPass ra;
+    CHECK(ra.Run(b.Module(), opts));
+
+    // `across_call` crosses kCall -> assigned in callee-saved x24..x28.
+    CHECK(across_call->assigned_reg.IsAllocated());
+    CHECK(((1U << across_call->assigned_reg.reg_index) & opts.callee_saved_gpr_mask) != 0U);
+    // `short_lived` does not cross kCall -> assigned in caller-saved x0..x15.
+    CHECK(short_lived->assigned_reg.IsAllocated());
+    CHECK(((1U << short_lived->assigned_reg.reg_index) & opts.callee_saved_gpr_mask) == 0U);
+    // `va` and `vb` should be placed in adjacent NEON registers!
+    REQUIRE(va->assigned_reg.IsAllocated());
+    REQUIRE(vb->assigned_reg.IsAllocated());
+    const int diff =
+        static_cast<int>(vb->assigned_reg.reg_index) - static_cast<int>(va->assigned_reg.reg_index);
+    CHECK((diff == 1 || diff == -1));
+  }
+
+  SECTION("Loop back-edge extends live intervals across loop body") {
+    HIRBuilder b;
+    HIRLabel* loop = b.NewLabel("loop");
+    HIRLabel* exit_lbl = b.NewLabel("exit");
+
+    HIRValue* invariant = b.LoadContext(0U, TypeName::kInt32);
+    HIRValue* limit = b.LoadContext(4U, TypeName::kInt32);
+
+    b.MarkLabel(loop);
+    HIRValue* cur = b.LoadContext(8U, TypeName::kInt32);
+    HIRValue* sum = b.Add(cur, invariant);
+    b.StoreContext(8U, sum);
+    HIRValue* cond = b.CompareSlt(sum, limit);
+    b.BranchTrue(cond, loop);
+
+    b.MarkLabel(exit_lbl);
+    b.Return();
+    b.Finalize();
+
+    CompilerOptions opts;
+    RegisterAllocationPass ra;
+    CHECK(ra.Run(b.Module(), opts));
+    // `invariant` and `limit` must remain live through the loop's branch instruction!
+    const HIRInstr* br = loop->block->instr_tail;
+    REQUIRE(br != nullptr);
+    CHECK(invariant->live_end >= br->ordinal);
+    CHECK(limit->live_end >= br->ordinal);
+    CHECK(invariant->assigned_reg.reg_index != sum->assigned_reg.reg_index);
+  }
+}
+
+TEST_CASE("Full PassManager default pipeline validates after every pass and meets < 5 us/block KPI",
+          "[hir]") {
+  CompilerOptions opts;
+  opts.AddKnownVirtualLowContextOffset(8U);  // r1 stack pointer
+  opts.validate_after_each_pass = true;
+
+  PassManager pm;
+  pm.AddDefaultPipeline(opts);
+
+  HIRBuilder b;
+  auto emit_realistic_function = [&]() {
+    b.Reset();
+    b.SetGuestRange(0x82010000U, 0x82010080U);
+    HIRLabel* loop = b.NewLabel("loop");
+    HIRLabel* done = b.NewLabel("done");
+
+    // Block 0: prologue + stack setup + redundant context ops
+    HIRValue* sp = b.LoadContext(8U, TypeName::kInt64);
+    HIRValue* sp2 = b.LoadContext(8U, TypeName::kInt64);
+    HIRValue* arg = b.LoadContext(24U, TypeName::kInt32);
+    HIRValue* count = b.Add(arg, b.LoadConstantInt32(0));
+    HIRValue* slot_addr = b.Add(sp2, b.LoadConstantInt64(0x10));
+    b.StoreContext(32U, b.LoadConstantInt32(0));
+    b.StoreContext(32U, count);  // Dead-store overwrites previous store
+    HIRValue* raw_init = b.Load(slot_addr, TypeName::kInt32);
+    HIRValue* init_val = b.ByteSwap(raw_init);
+    b.StoreContext(40U, init_val);
+
+    // Block 1: loop body with endian load/store + vector math
+    b.MarkLabel(loop);
+    HIRValue* idx = b.LoadContext(32U, TypeName::kInt32);
+    HIRValue* elem_off = b.ZeroExtend(b.Shl(idx, b.LoadConstantUint8(2U)), TypeName::kInt64);
+    HIRValue* elem_ea = b.Add(sp, elem_off);
+    HIRValue* elem_be = b.Load(elem_ea, TypeName::kInt32);
+    HIRValue* elem = b.ByteSwap(elem_be);
+    HIRValue* acc = b.LoadContext(40U, TypeName::kInt32);
+    HIRValue* next_acc = b.Add(acc, elem);
+    b.StoreContext(40U, next_acc);
+    HIRValue* next_idx = b.Sub(idx, b.LoadConstantInt32(1));
+    b.StoreContext(32U, next_idx);
+    HIRValue* more = b.CompareSgt(next_idx, b.LoadConstantInt32(0));
+    b.BranchTrue(more, loop);
+
+    // Block 2: epilogue with big-endian store back to stack
+    b.MarkLabel(done);
+    HIRValue* final_val = b.LoadContext(40U, TypeName::kInt32);
+    b.Store(slot_addr, b.ByteSwap(final_val));
+    b.Return();
+    b.Finalize();
+  };
+
+  // Correctness check with validation after every single pass.
+  emit_realistic_function();
+  const PassRunResult run_res = pm.Run(b.Module(), opts);
+  INFO("Failed pass: " << run_res.failed_pass);
+  CHECK(run_res.ok);
+  CHECK(run_res.passes_run >= 8U);
+  CHECK(CountOpcode(b.Module(), Opcode::kByteSwap) == 0U);
+  CHECK(b.Module().HasRegisterAllocation());
+
+  // Compile-speed benchmark (build + full 9-pass optimize + regalloc).
+  // Disable per-pass full validator during timing (production Tier-1 JIT path).
+  CompilerOptions fast_opts = opts;
+  fast_opts.validate_after_each_pass = false;
+  PassManager fast_pm;
+  fast_pm.AddDefaultPipeline(fast_opts);
+
+  // Warm up arena slabs once.
+  emit_realistic_function();
+  (void)fast_pm.Run(b.Module(), fast_opts);
+
+  constexpr std::uint32_t iterations = 2000U;
+  constexpr std::uint32_t blocks_per_fn = 3U;
+  const auto t0 = std::chrono::steady_clock::now();
+  for (std::uint32_t it = 0U; it < iterations; ++it) {
+    emit_realistic_function();
+    const auto r = fast_pm.Run(b.Module(), fast_opts);
+    REQUIRE(r.ok);
+  }
+  const auto t1 = std::chrono::steady_clock::now();
+  const double total_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
+  const double us_per_block = total_us / static_cast<double>(iterations * blocks_per_fn);
+
+  INFO("HIR build+optimize+regalloc latency: " << us_per_block << " us/basic-block");
+#if defined(XMETAL_PROFILE) || defined(NDEBUG)
+  CHECK(us_per_block < 5.0);
+#else
+  // Unoptimized Debug (-O0) build budget
+  CHECK(us_per_block < 100.0);
+#endif
+}

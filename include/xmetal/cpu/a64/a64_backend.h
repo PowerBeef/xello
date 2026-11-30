@@ -1,0 +1,193 @@
+// Copyright (c) 2026 X-Metal Contributors
+// SPDX-License-Identifier: BSD-3-Clause
+
+#pragma once
+
+#include "xmetal/cpu/a64/a64_code_cache.h"
+#include "xmetal/cpu/a64/a64_cpu_features.h"
+#include "xmetal/cpu/a64/a64_exception_handler.h"
+#include "xmetal/cpu/a64/a64_reservation.h"
+#include "xmetal/cpu/a64/jit_symbol_table.h"
+#include "xmetal/cpu/hir/hir_module.h"
+#include "xmetal/cpu/hir/hir_pass.h"
+#include "xmetal/cpu/ppc/ppc_context.h"
+#include "xmetal/memory/memory.h"
+
+#include <atomic>
+#include <csetjmp>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <string_view>
+
+namespace xmetal::cpu::a64 {
+
+class A64Emitter;
+
+struct A64BackendConfig {
+  std::size_t code_cache_size = default_jit_pool_bytes;
+  std::uint32_t guest_code_base = default_guest_code_base;
+  std::uint32_t guest_code_size = default_guest_code_size;
+  bool install_exception_handler = true;
+  bool run_hir_passes_if_needed = true;
+  bool use_hardware_trap_instruction = false;
+  std::optional<A64CpuFeatures> feature_overrides{};
+};
+
+struct A64CompileResult {
+  bool ok = false;
+  std::uint32_t guest_addr = 0U;
+  void* host_code = nullptr;
+  std::size_t host_code_bytes = 0U;
+  double compile_time_us = 0.0;
+  std::string error;
+};
+
+struct A64BackendStats {
+  std::uint64_t functions_compiled = 0U;
+  std::uint64_t total_host_bytes = 0U;
+  std::uint64_t total_compile_time_ns = 0U;
+  std::uint64_t smc_invalidations = 0U;
+  std::uint64_t extern_calls = 0U;
+  std::uint64_t lazy_resolutions = 0U;
+  std::uint64_t mmio_reads = 0U;
+  std::uint64_t mmio_writes = 0U;
+
+  [[nodiscard]] double AverageCompileTimeUs() const noexcept {
+    if (functions_compiled == 0U) {
+      return 0.0;
+    }
+    return (static_cast<double>(total_compile_time_ns) / static_cast<double>(functions_compiled)) /
+           1000.0;
+  }
+};
+
+// Top-level Apple Silicon Tier-1 ARM64 Dynamic JIT Backend facade.
+// Owns the MAP_JIT code cache, flat guest-address indirection table, 128-byte reservation
+// granule table, JIT PC symbol table, POSIX/Mach exception handler, and canonical calling thunks.
+class A64Backend {
+ public:
+  using ResolveCallback = std::function<void*(std::uint32_t guest_addr)>;
+  using ExternCallHandler =
+      std::function<void(ppc::PPCContext* ctx, std::uint64_t extern_symbol_id)>;
+  using TrapHandler = std::function<void(ppc::PPCContext* ctx, std::uint32_t trap_code)>;
+
+  A64Backend();
+  ~A64Backend();
+
+  A64Backend(const A64Backend&) = delete;
+  A64Backend& operator=(const A64Backend&) = delete;
+  A64Backend(A64Backend&&) = delete;
+  A64Backend& operator=(A64Backend&&) = delete;
+
+  [[nodiscard]] bool Initialize(memory::Memory* memory, const A64BackendConfig& config = {});
+  void Shutdown();
+
+  [[nodiscard]] bool IsInitialized() const noexcept { return initialized_; }
+
+  // Compiles an HIRModule into MAP_JIT, registers it in the indirection table + JIT symbol
+  // table + ShadowPageTable, and returns the host entry pointer and compile timing.
+  [[nodiscard]] A64CompileResult CompileHIR(hir::HIRModule& module, std::uint32_t guest_addr,
+                                            std::string_view module_name = "guest");
+
+  // Looks up an existing compiled entry for guest_addr, or invokes the registered
+  // ResolveCallback to lazily compile it.
+  [[nodiscard]] void* LookupOrCompile(std::uint32_t guest_addr);
+
+  // Executes guest_addr on `ctx` via HostToGuestThunk (populating cached base pointers on `ctx`
+  // automatically if unset). Returns false if guest_addr could not be resolved.
+  [[nodiscard]] bool Execute(ppc::PPCContext* ctx, std::uint32_t guest_addr);
+
+  // Executes an already-compiled host code pointer on `ctx` via HostToGuestThunk.
+  [[nodiscard]] bool ExecuteHostCode(ppc::PPCContext* ctx, void* host_code);
+
+  // Executes guest_addr with an active fault-recovery trampoline (for fault/trap testing and
+  // controlled guest exception capture). Returns true if execution completed normally without
+  // faulting; populates `out_fault` if a guest fault occurred.
+  [[nodiscard]] bool ExecuteGuarded(ppc::PPCContext* ctx, std::uint32_t guest_addr,
+                                    GuestFaultRecord* out_fault = nullptr);
+
+  // SMC invalidation: resets affected indirection slots back to ResolveFunctionThunk, clears
+  // ShadowPageTable translated-code bits across intersecting 4 KiB pages, and prunes stale
+  // JIT symbol entries.
+  std::size_t InvalidateGuestRange(std::uint32_t guest_addr, std::uint32_t size);
+
+  void SetResolveCallback(ResolveCallback callback);
+  void SetExternCallHandler(ExternCallHandler handler);
+  void SetTrapHandler(TrapHandler handler);
+
+  // Accessors
+  [[nodiscard]] JitSymbolTable& symbol_table() noexcept { return symbol_table_; }
+  [[nodiscard]] const JitSymbolTable& symbol_table() const noexcept { return symbol_table_; }
+
+  [[nodiscard]] A64CodeCache& code_cache() noexcept { return code_cache_; }
+  [[nodiscard]] const A64CodeCache& code_cache() const noexcept { return code_cache_; }
+
+  [[nodiscard]] ReservationTable& reservation_table() noexcept { return reservation_table_; }
+  [[nodiscard]] const ReservationTable& reservation_table() const noexcept {
+    return reservation_table_;
+  }
+
+  [[nodiscard]] A64ExceptionHandler& exception_handler() noexcept { return exception_handler_; }
+  [[nodiscard]] const A64ExceptionHandler& exception_handler() const noexcept {
+    return exception_handler_;
+  }
+
+  [[nodiscard]] const A64CpuFeatures& features() const noexcept { return features_; }
+  [[nodiscard]] memory::Memory* memory() const noexcept { return memory_; }
+  [[nodiscard]] A64BackendStats stats() const noexcept;
+
+  [[nodiscard]] void* host_to_guest_thunk() const noexcept { return host_to_guest_thunk_; }
+  [[nodiscard]] void* guest_to_host_thunk() const noexcept { return guest_to_host_thunk_; }
+  [[nodiscard]] void* resolve_function_thunk() const noexcept { return resolve_function_thunk_; }
+
+ private:
+  static void InitHostFpcrTrampoline(std::uint32_t ppc_fpscr) noexcept;
+  static void DispatchExternTrampoline(void* backend_ptr, ppc::PPCContext* ctx,
+                                       std::uint64_t extern_symbol_id) noexcept;
+  static void* ResolveFunctionTrampoline(void* backend_ptr, ppc::PPCContext* ctx,
+                                         std::uint32_t guest_addr) noexcept;
+  static std::uint32_t MmioRead32Trampoline(void* backend_ptr, std::uint32_t guest_addr) noexcept;
+  static void MmioWrite32Trampoline(void* backend_ptr, std::uint32_t guest_addr,
+                                    std::uint32_t host_value) noexcept;
+  static void TrapDispatchTrampoline(void* backend_ptr, ppc::PPCContext* ctx,
+                                     std::uint32_t trap_code) noexcept;
+
+  void PopulateContextRuntimePointers(ppc::PPCContext* ctx) const noexcept;
+
+  bool initialized_ = false;
+  A64BackendConfig config_{};
+  A64CpuFeatures features_{};
+  memory::Memory* memory_ = nullptr;
+
+  A64CodeCache code_cache_;
+  ReservationTable reservation_table_;
+  JitSymbolTable symbol_table_;
+  A64ExceptionHandler exception_handler_;
+  std::unique_ptr<A64Emitter> emitter_;
+  std::mutex compile_mutex_;
+
+  void* host_to_guest_thunk_ = nullptr;
+  void* guest_to_host_thunk_ = nullptr;
+  void* resolve_function_thunk_ = nullptr;
+
+  mutable std::mutex callback_mutex_;
+  ResolveCallback resolve_callback_;
+  ExternCallHandler extern_call_handler_;
+  TrapHandler trap_handler_;
+
+  std::atomic<std::uint64_t> stat_functions_compiled_{0U};
+  std::atomic<std::uint64_t> stat_total_host_bytes_{0U};
+  std::atomic<std::uint64_t> stat_total_compile_time_ns_{0U};
+  std::atomic<std::uint64_t> stat_smc_invalidations_{0U};
+  std::atomic<std::uint64_t> stat_extern_calls_{0U};
+  std::atomic<std::uint64_t> stat_lazy_resolutions_{0U};
+  std::atomic<std::uint64_t> stat_mmio_reads_{0U};
+  std::atomic<std::uint64_t> stat_mmio_writes_{0U};
+};
+
+}  // namespace xmetal::cpu::a64

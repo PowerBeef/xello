@@ -6,6 +6,11 @@
 #include "xmetal/base/logging.h"
 #include "xmetal/base/profiling.h"
 #include "xmetal/base/version.h"
+#include "xmetal/cpu/a64/a64_backend.h"
+#include "xmetal/cpu/a64/a64_code_cache.h"
+#include "xmetal/cpu/hir/hir_builder.h"
+#include "xmetal/cpu/ppc/ppc_context.h"
+#include "xmetal/cpu/ppc/ppc_frontend.h"
 #include "xmetal/gpu/metal4/metal4_graphics_system.h"
 #include "xmetal/kernel/export_resolver.h"
 #include "xmetal/kernel/xex_headers.h"
@@ -18,9 +23,14 @@
 #include "xmetal/vfs/xcontent_device.h"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <bit>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -29,9 +39,11 @@
 #include <map>
 #include <optional>
 #include <ranges>
+#include <span>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_set>
 #include <vector>
 
@@ -221,18 +233,21 @@ void PrintHostInfo() {
 }
 
 void PrintUsage() {
-  std::cout << "Usage:\n"
-            << "  xmetal-cli --version | --host-info | --help\n"
-            << "  xmetal-cli vfs-dump <path>\n"
-            << "  xmetal-cli --games-dir <dir> --stage=vfs-xex [--smoke|--full]\n"
-            << "             [--report-json <path>] [--baseline-dir <dir>]\n"
-            << "  xmetal-cli --system-update-dir <dir> --stage=vfs-xex [--smoke|--full]\n"
-            << "             [--report-json <path>] [--baseline-dir <dir>]\n"
-            << "\nCVar overrides (CLI > Env XMETAL_* > TOML > Default):\n"
-            << "  --general.log_level=<trace|debug|info|warn|error|off>\n"
-            << "  --memory.protect_zero=<true|false>\n"
-            << "  --memory.scribble_heap=<true|false>\n"
-            << "  --xex.retail_key=<32-hex-chars>\n";
+  std::cout
+      << "Usage:\n"
+      << "  xmetal-cli --version | --host-info | --help\n"
+      << "  xmetal-cli vfs-dump <path>\n"
+      << "  xmetal-cli run-ppc [--bench matrix|sha256|lockfree|all] [--threads 6]\n"
+      << "             [--duration-ms 1500]\n"
+      << "  xmetal-cli --games-dir <dir> --stage=<vfs-xex|ppc-scan> [--smoke|--full]\n"
+      << "             [--report-json <path>] [--baseline-dir <dir>]\n"
+      << "  xmetal-cli --system-update-dir <dir> --stage=<vfs-xex|ppc-scan> [--smoke|--full]\n"
+      << "             [--report-json <path>] [--baseline-dir <dir>]\n"
+      << "\nCVar overrides (CLI > Env XMETAL_* > TOML > Default):\n"
+      << "  --general.log_level=<trace|debug|info|warn|error|off>\n"
+      << "  --memory.protect_zero=<true|false>\n"
+      << "  --memory.scribble_heap=<true|false>\n"
+      << "  --xex.retail_key=<32-hex-chars>\n";
 }
 
 int RunVfsDump(const fs::path& target_path) {
@@ -1138,6 +1153,1256 @@ int RunSystemUpdateHarness(const fs::path& update_dir, bool full_mode,
   return any_failure ? 1 : 0;
 }
 
+// ============================================================================
+// Phase 2: PPC64 + VMX128 Native MAP_JIT Benchmarks (`run-ppc`)
+// ============================================================================
+
+namespace ppc_asm {
+
+constexpr std::uint32_t k_blr = 0x4E800020U;
+
+constexpr std::uint32_t EncD(std::uint32_t op, std::uint32_t rt, std::uint32_t ra,
+                             std::int32_t imm) noexcept {
+  return (op << 26U) | ((rt & 0x1FU) << 21U) | ((ra & 0x1FU) << 16U) |
+         (static_cast<std::uint32_t>(imm) & 0xFFFFU);
+}
+
+constexpr std::uint32_t EncX(std::uint32_t op, std::uint32_t rt, std::uint32_t ra, std::uint32_t rb,
+                             std::uint32_t xo, bool rc = false) noexcept {
+  return (op << 26U) | ((rt & 0x1FU) << 21U) | ((ra & 0x1FU) << 16U) | ((rb & 0x1FU) << 11U) |
+         ((xo & 0x3FFU) << 1U) | (rc ? 1U : 0U);
+}
+
+constexpr std::uint32_t EncXo(std::uint32_t rt, std::uint32_t ra, std::uint32_t rb,
+                              std::uint32_t xo, bool oe = false, bool rc = false) noexcept {
+  return EncX(31U, rt, ra, rb, xo | (oe ? 512U : 0U), rc);
+}
+
+constexpr std::uint32_t EncBc(std::uint32_t bo, std::uint32_t bi, std::int32_t rel_bytes) noexcept {
+  return (16U << 26U) | ((bo & 0x1FU) << 21U) | ((bi & 0x1FU) << 16U) |
+         (static_cast<std::uint32_t>(rel_bytes) & 0xFFFCU);
+}
+
+constexpr std::uint32_t EncM(std::uint32_t op, std::uint32_t rs, std::uint32_t ra, std::uint32_t sh,
+                             std::uint32_t mb, std::uint32_t me, bool rc = false) noexcept {
+  return (op << 26U) | ((rs & 0x1FU) << 21U) | ((ra & 0x1FU) << 16U) | ((sh & 0x1FU) << 11U) |
+         ((mb & 0x1FU) << 6U) | ((me & 0x1FU) << 1U) | (rc ? 1U : 0U);
+}
+
+constexpr std::uint32_t EncVd128(std::uint32_t vd) noexcept {
+  return ((vd & 0x1FU) << 21U) | (((vd >> 5U) & 0x3U) << 2U);
+}
+
+constexpr std::uint32_t EncVa128(std::uint32_t va) noexcept {
+  return ((va & 0x1FU) << 16U) | (((va >> 5U) & 0x1U) << 5U) | (((va >> 6U) & 0x1U) << 10U);
+}
+
+constexpr std::uint32_t EncVb128(std::uint32_t vb) noexcept {
+  return ((vb & 0x1FU) << 11U) | (((vb >> 5U) & 0x3U) << 0U);
+}
+
+constexpr std::uint32_t EncVx128Ls(std::uint32_t vd, std::uint32_t ra, std::uint32_t rb,
+                                   std::uint32_t slot) noexcept {
+  return (4U << 26U) | EncVd128(vd) | ((ra & 0x1FU) << 16U) | ((rb & 0x1FU) << 11U) |
+         ((slot & 0x1FU) << 6U) | 3U;
+}
+
+constexpr std::uint32_t EncVx128P5(std::uint32_t vd, std::uint32_t va, std::uint32_t vb,
+                                   std::uint32_t xo) noexcept {
+  return (5U << 26U) | EncVd128(vd) | EncVa128(va) | EncVb128(vb) | xo;
+}
+
+constexpr std::uint32_t EncVx128P6Unary(std::uint32_t vd, std::uint32_t uimm5, std::uint32_t vb,
+                                        std::uint32_t slot) noexcept {
+  return (6U << 26U) | EncVd128(vd) | ((uimm5 & 0x1FU) << 16U) | EncVb128(vb) |
+         ((slot & 0x1FU) << 6U) | 0x30U;
+}
+
+}  // namespace ppc_asm
+
+[[nodiscard]] bool CompilePpcKernel(xmetal::memory::Memory& memory,
+                                    xmetal::cpu::a64::A64Backend& backend, std::uint32_t start_pc,
+                                    std::span<const std::uint32_t> insns, std::string_view name,
+                                    double* compile_us_out, std::string* error_out) {
+  const auto byte_len = static_cast<std::uint32_t>(insns.size() * 4U);
+  for (std::size_t i = 0U; i < insns.size(); ++i) {
+    memory.Write<std::uint32_t>(start_pc + static_cast<std::uint32_t>(i * 4U), insns[i]);
+  }
+
+  const auto t0 = std::chrono::steady_clock::now();
+  xmetal::cpu::hir::HIRBuilder builder;
+  xmetal::cpu::ppc::PpcFrontendOptions fopts{};
+  fopts.optimize = true;
+  fopts.validate_hir = true;
+  const auto tr = xmetal::cpu::ppc::PpcFrontend::TranslateFunction(
+      memory, start_pc, start_pc + byte_len, builder, fopts);
+  if (!tr.ok || !tr.unimplemented_opcodes.empty()) {
+    if (error_out != nullptr) {
+      *error_out = tr.error.empty() ? "unimplemented PPC opcode encountered" : tr.error;
+    }
+    return false;
+  }
+
+  const auto cr = backend.CompileHIR(builder.Module(), start_pc, name);
+  const auto t1 = std::chrono::steady_clock::now();
+  if (compile_us_out != nullptr) {
+    *compile_us_out = std::chrono::duration<double, std::micro>(t1 - t0).count();
+  }
+  if (!cr.ok || cr.host_code == nullptr) {
+    if (error_out != nullptr) {
+      *error_out = cr.error.empty() ? "A64Backend::CompileHIR failed" : cr.error;
+    }
+    return false;
+  }
+  return true;
+}
+
+int RunPpcBenchmarks(const std::string& bench_name, std::uint32_t thread_count,
+                     std::uint32_t duration_ms, const xmetal::memory::MemoryConfig& mem_config) {
+  XMETAL_SIGNPOST_SCOPE(xmetal::base::LogCategory::kJit, "cli_run_ppc");
+
+  const std::string bench = ToLowerAscii(bench_name);
+  const bool run_matrix = (bench == "all" || bench == "matrix");
+  const bool run_sha256 = (bench == "all" || bench == "sha256");
+  const bool run_lockfree = (bench == "all" || bench == "lockfree");
+  if (!run_matrix && !run_sha256 && !run_lockfree) {
+    std::cerr << "run-ppc: unknown --bench '" << bench_name
+              << "' (expected: matrix|sha256|lockfree|all)\n";
+    return 1;
+  }
+  if (thread_count == 0U || thread_count > 64U) {
+    std::cerr << "run-ppc: --threads must be in [1, 64]\n";
+    return 1;
+  }
+
+  const std::uint32_t active_benches =
+      (run_matrix ? 1U : 0U) + (run_sha256 ? 1U : 0U) + (run_lockfree ? 1U : 0U);
+  const double target_ms_per_bench =
+      static_cast<double>(duration_ms) / static_cast<double>(active_benches);
+
+  xmetal::memory::Memory memory;
+  if (!memory.Initialize(mem_config)) {
+    std::cerr << "run-ppc: failed to initialize 512 MiB UMA guest memory\n";
+    return 1;
+  }
+  if (!memory.AllocateAt(0x82000000U, 0x00100000U, xmetal::memory::PageAccess::kExecuteReadWrite)) {
+    std::cerr << "run-ppc: failed to allocate guest code region 0x82000000\n";
+    return 1;
+  }
+
+  xmetal::cpu::a64::A64Backend backend;
+  xmetal::cpu::a64::A64BackendConfig bcfg{};
+  bcfg.code_cache_size = 16ULL * 1024ULL * 1024ULL;
+  bcfg.run_hir_passes_if_needed = false;
+  if (!backend.Initialize(&memory, bcfg)) {
+    std::cerr << "run-ppc: failed to initialize A64Backend\n";
+    return 1;
+  }
+
+  const auto& feats = backend.features();
+  std::cout << "X-Metal Phase 2 PPC64/VMX128 Native MAP_JIT Benchmark Suite\n"
+            << "  Bench:    " << bench << " | Threads: " << thread_count
+            << " | Target: " << duration_ms << " ms\n"
+            << "  Host ISA: LSE=" << (feats.feat_lse ? 1 : 0)
+            << " FRINTTS=" << (feats.feat_frintts ? 1 : 0) << " CSSC=" << (feats.feat_cssc ? 1 : 0)
+            << " AFP=" << (feats.feat_afp ? 1 : 0) << " BTI=" << (feats.feat_bti ? 1 : 0) << "\n";
+
+  bool all_passed = true;
+
+  // --------------------------------------------------------------------------
+  // Benchmark 1: VMX128 2-Bone 4x4 Matrix-Vector Vertex Skinning
+  // --------------------------------------------------------------------------
+  if (run_matrix) {
+    using namespace ppc_asm;
+    constexpr std::uint32_t k_skin_pc = 0x82010000U;
+    constexpr std::uint32_t k_verts_per_thread = 1024U;
+    const std::uint32_t total_verts = k_verts_per_thread * thread_count;
+
+    const std::vector<std::uint32_t> skin_code = {
+        EncD(14U, 8U, 0U, 0),
+        EncVx128Ls(64U, 3U, 8U, 3U),  // lvx128 v64 = M0.row0
+        EncD(14U, 8U, 0U, 16),
+        EncVx128Ls(65U, 3U, 8U, 3U),  // lvx128 v65 = M0.row1
+        EncD(14U, 8U, 0U, 32),
+        EncVx128Ls(66U, 3U, 8U, 3U),  // lvx128 v66 = M0.row2
+        EncD(14U, 8U, 0U, 48),
+        EncVx128Ls(67U, 3U, 8U, 3U),  // lvx128 v67 = M0.row3
+        EncD(14U, 8U, 0U, 0),
+        EncVx128Ls(68U, 4U, 8U, 3U),  // lvx128 v68 = M1.row0
+        EncD(14U, 8U, 0U, 16),
+        EncVx128Ls(69U, 4U, 8U, 3U),  // lvx128 v69 = M1.row1
+        EncD(14U, 8U, 0U, 32),
+        EncVx128Ls(70U, 4U, 8U, 3U),  // lvx128 v70 = M1.row2
+        EncD(14U, 8U, 0U, 48),
+        EncVx128Ls(71U, 4U, 8U, 3U),  // lvx128 v71 = M1.row3
+        EncX(31U, 7U, 9U, 0U, 467U),  // mtctr r7
+        EncD(14U, 8U, 0U, 0),         // li r8, 0
+        // Loop body (16 instructions):
+        EncVx128Ls(80U, 5U, 8U, 3U),  // lvx128 v80 = pos_in[i]
+        EncVx128P6Unary(81U, 0U, 80U, 28U),
+        EncVx128P6Unary(82U, 1U, 80U, 28U),
+        EncVx128P6Unary(83U, 2U, 80U, 28U),
+        EncVx128P6Unary(84U, 3U, 80U, 28U),
+        EncVx128P5(85U, 81U, 64U, 144U),  // vmulfp128   v85 = x * M0.r0
+        EncVx128P5(85U, 82U, 65U, 208U),  // vmaddfp128  v85 += y * M0.r1
+        EncVx128P5(85U, 83U, 66U, 208U),  // vmaddfp128  v85 += z * M0.r2
+        EncVx128P5(85U, 84U, 67U, 208U),  // vmaddfp128  v85 += w * M0.r3
+        EncVx128P5(86U, 81U, 68U, 144U),  // vmulfp128   v86 = x * M1.r0
+        EncVx128P5(86U, 82U, 69U, 208U),  // vmaddfp128  v86 += y * M1.r1
+        EncVx128P5(86U, 83U, 70U, 208U),  // vmaddfp128  v86 += z * M1.r2
+        EncVx128P5(86U, 84U, 71U, 208U),  // vmaddfp128  v86 += w * M1.r3
+        EncVx128P5(87U, 85U, 90U, 144U),  // vmulfp128   v87 = v85 * w0
+        EncVx128P5(87U, 86U, 91U, 208U),  // vmaddfp128  v87 += v86 * w1
+        EncVx128Ls(87U, 6U, 8U, 7U),      // stvx128     pos_out[i] = v87
+        EncD(14U, 8U, 8U, 16),            // addi r8, r8, 16
+        EncBc(16U, 0U, -17 * 4),          // bdnz loop
+        k_blr,
+    };
+
+    double compile_us = 0.0;
+    std::string err;
+    if (!CompilePpcKernel(memory, backend, k_skin_pc, skin_code, "bench_skin.xex", &compile_us,
+                          &err)) {
+      std::cerr << "  [FAIL] matrix: compile error: " << err << "\n";
+      all_passed = false;
+    } else {
+      const std::uint32_t buf_bytes = ((0x200U + total_verts * 32U) + 0xFFFFU) & ~0xFFFFU;
+      const std::uint32_t data =
+          memory.AllocatePhysical(buf_bytes, 0x10000U, xmetal::memory::PageAccess::kReadWrite,
+                                  xmetal::memory::PhysicalMirror::kMirror64K);
+      const std::uint32_t m0_addr = data;
+      const std::uint32_t m1_addr = data + 0x40U;
+      const std::uint32_t in_addr = data + 0x100U;
+      const std::uint32_t out_addr = in_addr + total_verts * 16U;
+
+      constexpr std::array<float, 16> m0 = {
+          1.5F, 0.25F, 0.0F, 0.0F, -0.25F, 1.5F,  0.5F, 0.0F,
+          0.0F, -0.5F, 2.0F, 0.0F, 10.0F,  -5.0F, 3.0F, 1.0F,
+      };
+      constexpr std::array<float, 16> m1 = {
+          0.5F,  -0.5F, 0.25F, 0.0F, 0.5F,  0.75F, -0.25F, 0.0F,
+          0.25F, 0.25F, 1.25F, 0.0F, -4.0F, 8.0F,  2.0F,   1.0F,
+      };
+      for (std::uint32_t i = 0U; i < 16U; ++i) {
+        memory.Write<std::uint32_t>(m0_addr + i * 4U, std::bit_cast<std::uint32_t>(m0[i]));
+        memory.Write<std::uint32_t>(m1_addr + i * 4U, std::bit_cast<std::uint32_t>(m1[i]));
+      }
+      for (std::uint32_t v = 0U; v < total_verts; ++v) {
+        const float px = static_cast<float>(v % 257U) * 0.25F - 32.0F;
+        const float py = static_cast<float>((v * 7U) % 193U) * 0.5F - 48.0F;
+        const float pz = static_cast<float>((v * 13U) % 127U) * 0.125F - 8.0F;
+        memory.Write<std::uint32_t>(in_addr + v * 16U + 0U, std::bit_cast<std::uint32_t>(px));
+        memory.Write<std::uint32_t>(in_addr + v * 16U + 4U, std::bit_cast<std::uint32_t>(py));
+        memory.Write<std::uint32_t>(in_addr + v * 16U + 8U, std::bit_cast<std::uint32_t>(pz));
+        memory.Write<std::uint32_t>(in_addr + v * 16U + 12U, std::bit_cast<std::uint32_t>(1.0F));
+      }
+
+      std::atomic<std::uint64_t> total_skinned{0ULL};
+      std::atomic<bool> exec_ok{true};
+      const auto t_start = std::chrono::steady_clock::now();
+      const auto t_deadline =
+          t_start + std::chrono::milliseconds(static_cast<std::int64_t>(target_ms_per_bench));
+
+      std::vector<std::thread> workers;
+      workers.reserve(thread_count);
+      for (std::uint32_t tid = 0U; tid < thread_count; ++tid) {
+        workers.emplace_back([&, tid]() {
+          alignas(128) xmetal::cpu::ppc::PPCContext ctx{};
+          for (std::size_t lane = 0U; lane < 4U; ++lane) {
+            ctx.v[90].f32[lane] = 0.75F;
+            ctx.v[91].f32[lane] = 0.25F;
+          }
+          const std::uint32_t v_off = tid * k_verts_per_thread * 16U;
+          std::uint64_t local_verts = 0ULL;
+          do {
+            ctx.r[3] = m0_addr;
+            ctx.r[4] = m1_addr;
+            ctx.r[5] = in_addr + v_off;
+            ctx.r[6] = out_addr + v_off;
+            ctx.r[7] = k_verts_per_thread;
+            if (!backend.Execute(&ctx, k_skin_pc)) {
+              exec_ok.store(false, std::memory_order_relaxed);
+              break;
+            }
+            local_verts += k_verts_per_thread;
+          } while (std::chrono::steady_clock::now() < t_deadline);
+          total_skinned.fetch_add(local_verts, std::memory_order_relaxed);
+        });
+      }
+      for (auto& w : workers) {
+        w.join();
+      }
+      const double elapsed_ms =
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start)
+              .count();
+
+      bool verified = exec_ok.load(std::memory_order_relaxed);
+      for (std::uint32_t v = 0U; v < total_verts && verified; ++v) {
+        const float px = static_cast<float>(v % 257U) * 0.25F - 32.0F;
+        const float py = static_cast<float>((v * 7U) % 193U) * 0.5F - 48.0F;
+        const float pz = static_cast<float>((v * 13U) % 127U) * 0.125F - 8.0F;
+        for (std::uint32_t c = 0U; c < 4U; ++c) {
+          const float r0 = px * m0[c] + py * m0[4U + c] + pz * m0[8U + c] + m0[12U + c];
+          const float r1 = px * m1[c] + py * m1[4U + c] + pz * m1[8U + c] + m1[12U + c];
+          const float exp = 0.75F * r0 + 0.25F * r1;
+          const auto got =
+              std::bit_cast<float>(memory.Read<std::uint32_t>(out_addr + v * 16U + c * 4U));
+          if (std::fabs(got - exp) > 1e-4F) {
+            verified = false;
+            break;
+          }
+        }
+      }
+
+      const double mverts_s =
+          (static_cast<double>(total_skinned.load()) / 1e6) / (elapsed_ms / 1000.0);
+      std::cout << "  [" << (verified ? "PASS" : "FAIL") << "] matrix (VMX128 2-bone 4x4 skinning)"
+                << " | compile=" << std::fixed << std::setprecision(1) << compile_us << " us"
+                << " | run=" << elapsed_ms << " ms"
+                << " | verts=" << total_skinned.load() << " (" << std::setprecision(2) << mverts_s
+                << " Mverts/s)\n";
+      if (!verified) {
+        all_passed = false;
+      }
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // Benchmark 2: PPC64 FIPS 180-4 SHA-256 Compression (NIST "abc" Verified)
+  // --------------------------------------------------------------------------
+  if (run_sha256) {
+    using namespace ppc_asm;
+    constexpr std::uint32_t k_sha_pc = 0x82020000U;
+    const auto rotr32 = [](std::uint32_t dst, std::uint32_t src, std::uint32_t n) constexpr {
+      return EncM(21U, src, dst, (32U - n) & 31U, 0U, 31U);
+    };
+    const auto shr32 = [](std::uint32_t dst, std::uint32_t src, std::uint32_t n) constexpr {
+      return EncM(21U, src, dst, (32U - n) & 31U, n, 31U);
+    };
+
+    const std::vector<std::uint32_t> sha_code = {
+        EncD(14U, 10U, 0U, 48),
+        EncX(31U, 10U, 9U, 0U, 467U),  // mtctr 48
+        EncD(14U, 11U, 0U, 64),        // li r11, 64
+        EncD(14U, 12U, 11U, -60),
+        EncX(31U, 13U, 4U, 12U, 23U),
+        rotr32(14U, 13U, 7U),
+        rotr32(15U, 13U, 18U),
+        shr32(16U, 13U, 3U),
+        EncX(31U, 14U, 14U, 15U, 316U),
+        EncX(31U, 14U, 14U, 16U, 316U),
+        EncD(14U, 12U, 11U, -8),
+        EncX(31U, 13U, 4U, 12U, 23U),
+        rotr32(15U, 13U, 17U),
+        rotr32(16U, 13U, 19U),
+        shr32(17U, 13U, 10U),
+        EncX(31U, 15U, 15U, 16U, 316U),
+        EncX(31U, 15U, 15U, 17U, 316U),
+        EncD(14U, 12U, 11U, -64),
+        EncX(31U, 16U, 4U, 12U, 23U),
+        EncD(14U, 12U, 11U, -28),
+        EncX(31U, 17U, 4U, 12U, 23U),
+        EncXo(16U, 16U, 14U, 266U),
+        EncXo(16U, 16U, 17U, 266U),
+        EncXo(16U, 16U, 15U, 266U),
+        EncX(31U, 16U, 4U, 11U, 151U),
+        EncD(14U, 11U, 11U, 4),
+        EncBc(16U, 0U, -23 * 4),
+        EncD(32U, 20U, 3U, 0),
+        EncD(32U, 21U, 3U, 4),
+        EncD(32U, 22U, 3U, 8),
+        EncD(32U, 23U, 3U, 12),
+        EncD(32U, 24U, 3U, 16),
+        EncD(32U, 25U, 3U, 20),
+        EncD(32U, 26U, 3U, 24),
+        EncD(32U, 27U, 3U, 28),
+        EncD(14U, 10U, 0U, 64),
+        EncX(31U, 10U, 9U, 0U, 467U),
+        EncD(14U, 11U, 0U, 0),
+        rotr32(12U, 24U, 6U),
+        rotr32(13U, 24U, 11U),
+        rotr32(14U, 24U, 25U),
+        EncX(31U, 12U, 12U, 13U, 316U),
+        EncX(31U, 12U, 12U, 14U, 316U),
+        EncX(31U, 24U, 13U, 25U, 28U),
+        EncX(31U, 26U, 14U, 24U, 60U),
+        EncX(31U, 13U, 13U, 14U, 316U),
+        EncX(31U, 14U, 5U, 11U, 23U),
+        EncX(31U, 15U, 4U, 11U, 23U),
+        EncXo(28U, 27U, 12U, 266U),
+        EncXo(28U, 28U, 13U, 266U),
+        EncXo(28U, 28U, 14U, 266U),
+        EncXo(28U, 28U, 15U, 266U),
+        rotr32(12U, 20U, 2U),
+        rotr32(13U, 20U, 13U),
+        rotr32(14U, 20U, 22U),
+        EncX(31U, 12U, 12U, 13U, 316U),
+        EncX(31U, 12U, 12U, 14U, 316U),
+        EncX(31U, 20U, 13U, 21U, 28U),
+        EncX(31U, 20U, 14U, 22U, 28U),
+        EncX(31U, 21U, 15U, 22U, 28U),
+        EncX(31U, 13U, 13U, 14U, 316U),
+        EncX(31U, 13U, 13U, 15U, 316U),
+        EncXo(29U, 12U, 13U, 266U),
+        EncX(31U, 26U, 27U, 26U, 444U),
+        EncX(31U, 25U, 26U, 25U, 444U),
+        EncX(31U, 24U, 25U, 24U, 444U),
+        EncXo(24U, 23U, 28U, 266U),
+        EncX(31U, 22U, 23U, 22U, 444U),
+        EncX(31U, 21U, 22U, 21U, 444U),
+        EncX(31U, 20U, 21U, 20U, 444U),
+        EncXo(20U, 28U, 29U, 266U),
+        EncD(14U, 11U, 11U, 4),
+        EncBc(16U, 0U, -34 * 4),
+        EncD(32U, 12U, 3U, 0),
+        EncXo(20U, 20U, 12U, 266U),
+        EncD(36U, 20U, 3U, 0),
+        EncD(32U, 12U, 3U, 4),
+        EncXo(21U, 21U, 12U, 266U),
+        EncD(36U, 21U, 3U, 4),
+        EncD(32U, 12U, 3U, 8),
+        EncXo(22U, 22U, 12U, 266U),
+        EncD(36U, 22U, 3U, 8),
+        EncD(32U, 12U, 3U, 12),
+        EncXo(23U, 23U, 12U, 266U),
+        EncD(36U, 23U, 3U, 12),
+        EncD(32U, 12U, 3U, 16),
+        EncXo(24U, 24U, 12U, 266U),
+        EncD(36U, 24U, 3U, 16),
+        EncD(32U, 12U, 3U, 20),
+        EncXo(25U, 25U, 12U, 266U),
+        EncD(36U, 25U, 3U, 20),
+        EncD(32U, 12U, 3U, 24),
+        EncXo(26U, 26U, 12U, 266U),
+        EncD(36U, 26U, 3U, 24),
+        EncD(32U, 12U, 3U, 28),
+        EncXo(27U, 27U, 12U, 266U),
+        EncD(36U, 27U, 3U, 28),
+        k_blr,
+    };
+
+    double compile_us = 0.0;
+    std::string err;
+    if (!CompilePpcKernel(memory, backend, k_sha_pc, sha_code, "bench_sha256.xex", &compile_us,
+                          &err)) {
+      std::cerr << "  [FAIL] sha256: compile error: " << err << "\n";
+      all_passed = false;
+    } else {
+      constexpr std::array<std::uint32_t, 8> iv = {
+          0x6A09E667U, 0xBB67AE85U, 0x3C6EF372U, 0xA54FF53AU,
+          0x510E527FU, 0x9B05688CU, 0x1F83D9ABU, 0x5BE0CD19U,
+      };
+      constexpr std::array<std::uint32_t, 64> k_tbl = {
+          0x428A2F98U, 0x71374491U, 0xB5C0FBCFU, 0xE9B5DBA5U, 0x3956C25BU, 0x59F111F1U, 0x923F82A4U,
+          0xAB1C5ED5U, 0xD807AA98U, 0x12835B01U, 0x243185BEU, 0x550C7DC3U, 0x72BE5D74U, 0x80DEB1FEU,
+          0x9BDC06A7U, 0xC19BF174U, 0xE49B69C1U, 0xEFBE4786U, 0x0FC19DC6U, 0x240CA1CCU, 0x2DE92C6FU,
+          0x4A7484AAU, 0x5CB0A9DCU, 0x76F988DAU, 0x983E5152U, 0xA831C66DU, 0xB00327C8U, 0xBF597FC7U,
+          0xC6E00BF3U, 0xD5A79147U, 0x06CA6351U, 0x14292967U, 0x27B70A85U, 0x2E1B2138U, 0x4D2C6DFCU,
+          0x53380D13U, 0x650A7354U, 0x766A0ABBU, 0x81C2C92EU, 0x92722C85U, 0xA2BFE8A1U, 0xA81A664BU,
+          0xC24B8B70U, 0xC76C51A3U, 0xD192E819U, 0xD6990624U, 0xF40E3585U, 0x106AA070U, 0x19A4C116U,
+          0x1E376C08U, 0x2748774CU, 0x34B0BCB5U, 0x391C0CB3U, 0x4ED8AA4AU, 0x5B9CCA4FU, 0x682E6FF3U,
+          0x748F82EEU, 0x78A5636FU, 0x84C87814U, 0x8CC70208U, 0x90BEFFFAU, 0xA4506CEBU, 0xBEF9A3F7U,
+          0xC67178F2U,
+      };
+      constexpr std::array<std::uint32_t, 8> expected_abc = {
+          0xBA7816BFU, 0x8F01CFEAU, 0x414140DEU, 0x5DAE2223U,
+          0xB00361A3U, 0x96177A9CU, 0xB410FF61U, 0xF20015ADU,
+      };
+
+      const std::uint32_t stride = 0x200U;
+      const std::uint32_t alloc_sz = ((0x200U + thread_count * stride) + 0xFFFFU) & ~0xFFFFU;
+      const std::uint32_t buf =
+          memory.AllocatePhysical(alloc_sz, 0x10000U, xmetal::memory::PageAccess::kReadWrite,
+                                  xmetal::memory::PhysicalMirror::kMirror64K);
+      const std::uint32_t k_addr = buf;
+      for (std::uint32_t i = 0U; i < 64U; ++i) {
+        memory.Write<std::uint32_t>(k_addr + i * 4U, k_tbl[i]);
+      }
+
+      std::atomic<std::uint64_t> total_blocks{0ULL};
+      std::atomic<bool> verified{true};
+      const auto t_start = std::chrono::steady_clock::now();
+      const auto t_deadline =
+          t_start + std::chrono::milliseconds(static_cast<std::int64_t>(target_ms_per_bench));
+
+      std::vector<std::thread> workers;
+      workers.reserve(thread_count);
+      for (std::uint32_t tid = 0U; tid < thread_count; ++tid) {
+        workers.emplace_back([&, tid]() {
+          const std::uint32_t base = buf + 0x200U + tid * stride;
+          const std::uint32_t h_addr = base;
+          const std::uint32_t w_addr = base + 0x40U;
+          for (std::uint32_t i = 0U; i < 16U; ++i) {
+            memory.Write<std::uint32_t>(w_addr + i * 4U, 0U);
+          }
+          memory.Write<std::uint32_t>(w_addr + 0U, 0x61626380U);  // "abc" + 0x80
+          memory.Write<std::uint32_t>(w_addr + 60U, 24U);         // 24 bits
+
+          alignas(128) xmetal::cpu::ppc::PPCContext ctx{};
+          std::uint64_t local_blocks = 0ULL;
+          do {
+            for (std::uint32_t i = 0U; i < 8U; ++i) {
+              memory.Write<std::uint32_t>(h_addr + i * 4U, iv[i]);
+            }
+            ctx.r[3] = h_addr;
+            ctx.r[4] = w_addr;
+            ctx.r[5] = k_addr;
+            if (!backend.Execute(&ctx, k_sha_pc)) {
+              verified.store(false, std::memory_order_relaxed);
+              break;
+            }
+            ++local_blocks;
+          } while (std::chrono::steady_clock::now() < t_deadline);
+
+          for (std::uint32_t i = 0U; i < 8U; ++i) {
+            if (memory.Read<std::uint32_t>(h_addr + i * 4U) != expected_abc[i]) {
+              verified.store(false, std::memory_order_relaxed);
+            }
+          }
+          total_blocks.fetch_add(local_blocks, std::memory_order_relaxed);
+        });
+      }
+      for (auto& w : workers) {
+        w.join();
+      }
+      const double elapsed_ms =
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start)
+              .count();
+
+      const bool ok = verified.load(std::memory_order_relaxed);
+      const double kblocks_s =
+          (static_cast<double>(total_blocks.load()) / 1e3) / (elapsed_ms / 1000.0);
+      std::cout << "  [" << (ok ? "PASS" : "FAIL") << "] sha256 (PPC64 FIPS 180-4 NIST \"abc\")"
+                << " | compile=" << std::fixed << std::setprecision(1) << compile_us << " us"
+                << " | run=" << elapsed_ms << " ms"
+                << " | blocks=" << total_blocks.load() << " (" << std::setprecision(2) << kblocks_s
+                << " Kblocks/s)\n";
+      if (!ok) {
+        all_passed = false;
+      }
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // Benchmark 3: Multi-Thread PPC64 lwarx/stwcx. Lock-Free MPSC Ticket Queue
+  // --------------------------------------------------------------------------
+  if (run_lockfree) {
+    using namespace ppc_asm;
+    constexpr std::uint32_t k_lf_pc = 0x82030000U;
+    constexpr std::uint32_t k_ops_per_thread_round = 4096U;
+    const std::uint32_t round_ops = thread_count * k_ops_per_thread_round;
+
+    const std::vector<std::uint32_t> lf_code = {
+        EncX(31U, 6U, 9U, 0U, 467U),         // mtctr r6
+        EncD(14U, 8U, 0U, 0),                // li r8, 0
+        EncX(31U, 10U, 0U, 3U, 20U),         // lwarx  r10, 0, r3
+        EncD(14U, 11U, 10U, 1),              // addi   r11, r10, 1
+        EncX(31U, 11U, 0U, 3U, 150U, true),  // stwcx. r11, 0, r3
+        EncBc(4U, 2U, -12),                  // bne    retry
+        EncM(21U, 10U, 12U, 2U, 0U, 29U),    // slwi   r12, r10, 2
+        EncM(21U, 5U, 13U, 16U, 0U, 15U),    // slwi   r13, r5, 16
+        EncX(31U, 13U, 13U, 8U, 444U),       // or     r13, r13, r8
+        EncX(31U, 13U, 4U, 12U, 151U),       // stwx   r13, r4, r12
+        EncX(31U, 0U, 1U, 0U, 598U),         // lwsync
+        EncD(14U, 8U, 8U, 1),                // addi   r8, r8, 1
+        EncBc(16U, 0U, -10 * 4),             // bdnz   loop
+        EncX(31U, 0U, 0U, 0U, 598U),         // sync
+        k_blr,
+    };
+
+    double compile_us = 0.0;
+    std::string err;
+    if (!CompilePpcKernel(memory, backend, k_lf_pc, lf_code, "bench_lockfree.xex", &compile_us,
+                          &err)) {
+      std::cerr << "  [FAIL] lockfree: compile error: " << err << "\n";
+      all_passed = false;
+    } else {
+      const std::uint32_t alloc_sz = ((0x200U + round_ops * 4U) + 0xFFFFU) & ~0xFFFFU;
+      const std::uint32_t buf =
+          memory.AllocatePhysical(alloc_sz, 0x10000U, xmetal::memory::PageAccess::kReadWrite,
+                                  xmetal::memory::PhysicalMirror::kMirror64K);
+      const std::uint32_t head_addr = buf;
+      const std::uint32_t slots_addr = buf + 0x100U;
+
+      std::uint64_t total_enqueues = 0ULL;
+      std::uint32_t rounds = 0U;
+      bool verified = true;
+      const auto t_start = std::chrono::steady_clock::now();
+      const auto t_deadline =
+          t_start + std::chrono::milliseconds(static_cast<std::int64_t>(target_ms_per_bench));
+      std::vector<std::uint8_t> seen(round_ops, 0U);
+
+      do {
+        memory.Write<std::uint32_t>(head_addr, 0U);
+        std::atomic<bool> round_ok{true};
+        std::vector<std::thread> workers;
+        workers.reserve(thread_count);
+        for (std::uint32_t tid = 0U; tid < thread_count; ++tid) {
+          workers.emplace_back([&, tid]() {
+            alignas(128) xmetal::cpu::ppc::PPCContext ctx{};
+            ctx.r[3] = head_addr;
+            ctx.r[4] = slots_addr;
+            ctx.r[5] = tid;
+            ctx.r[6] = k_ops_per_thread_round;
+            if (!backend.Execute(&ctx, k_lf_pc)) {
+              round_ok.store(false, std::memory_order_relaxed);
+            }
+          });
+        }
+        for (auto& w : workers) {
+          w.join();
+        }
+
+        if (!round_ok.load() || memory.Read<std::uint32_t>(head_addr) != round_ops) {
+          verified = false;
+          break;
+        }
+        std::ranges::fill(seen, 0U);
+        for (std::uint32_t i = 0U; i < round_ops; ++i) {
+          const auto val = memory.Read<std::uint32_t>(slots_addr + i * 4U);
+          const std::uint32_t tid = val >> 16U;
+          const std::uint32_t seq = val & 0xFFFFU;
+          if (tid >= thread_count || seq >= k_ops_per_thread_round) {
+            verified = false;
+            break;
+          }
+          const std::uint32_t flat = tid * k_ops_per_thread_round + seq;
+          if (seen[flat] != 0U) {
+            verified = false;
+            break;
+          }
+          seen[flat] = 1U;
+        }
+        if (!verified) {
+          break;
+        }
+        total_enqueues += round_ops;
+        ++rounds;
+      } while (std::chrono::steady_clock::now() < t_deadline);
+
+      const double elapsed_ms =
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start)
+              .count();
+      const double mops_s = (static_cast<double>(total_enqueues) / 1e6) / (elapsed_ms / 1000.0);
+      std::cout << "  [" << (verified ? "PASS" : "FAIL") << "] lockfree (" << thread_count
+                << "-thread PPC64 lwarx/stwcx. MPSC queue)"
+                << " | compile=" << std::fixed << std::setprecision(1) << compile_us << " us"
+                << " | run=" << elapsed_ms << " ms"
+                << " | ops=" << total_enqueues << " (" << rounds << " rounds, "
+                << std::setprecision(2) << mops_s << " Mops/s)\n";
+      if (!verified) {
+        all_passed = false;
+      }
+    }
+  }
+
+  const auto audit = backend.code_cache().AuditAllCommittedCode();
+  const bool audit_clean = audit.IsClean();
+  std::cout << "  Audit: insns=" << audit.total_instructions
+            << " SME=" << audit.sme_instruction_count << " x18=" << audit.x18_access_count
+            << " BTI=" << audit.bti_count << " FRINTTS=" << audit.frintts_count
+            << " CSSC=" << audit.cssc_count << " DC_ZVA=" << audit.dc_zva_count
+            << " LSE=" << audit.lse_atomic_count << " [" << (audit_clean ? "CLEAN" : "VIOLATION")
+            << "]\n";
+
+  return (all_passed && audit_clean) ? 0 : 1;
+}
+
+// ============================================================================
+// Phase 2: Full Retail `.pdata` -> HIR -> Tier-1 ARM64 Scan (`--stage=ppc-scan`)
+// ============================================================================
+
+struct PpcScanStats {
+  std::size_t pdata_total = 0U;
+  std::size_t functions_attempted = 0U;
+  std::size_t functions_compiled = 0U;
+  std::size_t functions_skipped_invalid = 0U;
+  std::uint64_t ppc_instructions = 0ULL;
+  std::uint64_t hir_blocks = 0ULL;
+  std::uint64_t host_code_bytes = 0ULL;
+  std::size_t pool_resets = 0U;
+  std::size_t unimplemented_opcode_count = 0U;
+  std::size_t translate_errors = 0U;
+  std::size_t compile_errors = 0U;
+  double scan_ms = 0.0;
+  double avg_ms_per_func = 0.0;
+  xmetal::cpu::a64::CodeAuditReport audit{};
+  std::vector<std::string> sample_errors;
+};
+
+void AccumulateAudit(xmetal::cpu::a64::CodeAuditReport* dst,
+                     const xmetal::cpu::a64::CodeAuditReport& src) noexcept {
+  dst->total_instructions += src.total_instructions;
+  dst->sme_instruction_count += src.sme_instruction_count;
+  dst->x18_access_count += src.x18_access_count;
+  dst->bti_count += src.bti_count;
+  dst->frintts_count += src.frintts_count;
+  dst->cssc_count += src.cssc_count;
+  dst->dc_zva_count += src.dc_zva_count;
+  dst->lse_atomic_count += src.lse_atomic_count;
+  if (dst->first_bad_instruction == 0U && src.first_bad_instruction != 0U) {
+    dst->first_bad_instruction = src.first_bad_instruction;
+    dst->first_bad_offset = src.first_bad_offset;
+  }
+}
+
+[[nodiscard]] PpcScanStats ScanModulePpcToA64(xmetal::memory::Memory& memory,
+                                              const xmetal::kernel::XexModule& mod,
+                                              std::string_view module_label,
+                                              std::size_t max_functions) {
+  XMETAL_SIGNPOST_SCOPE(xmetal::base::LogCategory::kJit, "cli_ppc_scan_module");
+  PpcScanStats stats{};
+  const auto& funcs = mod.pdata_functions();
+  stats.pdata_total = funcs.size();
+  if (funcs.empty()) {
+    return stats;
+  }
+
+  // Determine indirection table bounds covering this module's guest code range.
+  std::uint32_t code_base = xmetal::cpu::a64::default_guest_code_base;
+  std::uint32_t code_size = xmetal::cpu::a64::default_guest_code_size;
+  std::uint32_t min_addr = 0xFFFFFFFFU;
+  std::uint32_t max_end = 0U;
+  for (const auto& fn : funcs) {
+    if (fn.begin_address != 0U && fn.end_address > fn.begin_address) {
+      min_addr = std::min(min_addr, fn.begin_address);
+      max_end = std::max(max_end, fn.end_address);
+    }
+  }
+  if (min_addr < code_base || max_end > code_base + code_size) {
+    code_base = min_addr & ~0xFFFFU;
+    const std::uint64_t span =
+        (static_cast<std::uint64_t>(max_end) - static_cast<std::uint64_t>(code_base) + 0xFFFFULL) &
+        ~0xFFFFULL;
+    code_size = static_cast<std::uint32_t>(std::max<std::uint64_t>(span, 0x00100000ULL));
+  }
+
+  xmetal::cpu::a64::A64BackendConfig bcfg{};
+  bcfg.code_cache_size = xmetal::cpu::a64::max_jit_pool_bytes;  // Full 128 MiB pool per title!
+  bcfg.guest_code_base = code_base;
+  bcfg.guest_code_size = code_size;
+  bcfg.install_exception_handler = false;
+  bcfg.run_hir_passes_if_needed = false;
+
+  xmetal::cpu::a64::A64Backend backend;
+  if (!backend.Initialize(&memory, bcfg)) {
+    ++stats.compile_errors;
+    stats.sample_errors.emplace_back("Failed to initialize 128 MiB A64Backend pool");
+    return stats;
+  }
+
+  xmetal::cpu::hir::HIRBuilder builder;
+  xmetal::cpu::ppc::PpcFrontendOptions fopts{};
+  fopts.optimize = true;
+  fopts.validate_hir = true;
+
+  const auto record_err = [&](std::string msg) {
+    if (stats.sample_errors.size() < 8U) {
+      stats.sample_errors.push_back(std::move(msg));
+    }
+  };
+
+  const std::size_t limit =
+      (max_functions == 0U) ? funcs.size() : std::min(funcs.size(), max_functions);
+  const auto t0 = std::chrono::steady_clock::now();
+
+  for (std::size_t i = 0U; i < limit; ++i) {
+    const auto& fn = funcs[i];
+    if (fn.begin_address == 0U || fn.end_address <= fn.begin_address ||
+        (fn.begin_address & 3U) != 0U) {
+      ++stats.functions_skipped_invalid;
+      continue;
+    }
+
+    ++stats.functions_attempted;
+    const auto tr = xmetal::cpu::ppc::PpcFrontend::TranslateFunction(
+        memory, fn.begin_address, fn.end_address, builder, fopts);
+    stats.ppc_instructions += tr.instruction_count;
+    stats.hir_blocks += tr.block_count;
+    stats.unimplemented_opcode_count += tr.unimplemented_opcodes.size();
+
+    if (!tr.ok || !tr.unimplemented_opcodes.empty()) {
+      ++stats.translate_errors;
+      record_err("translate " + Hex32(fn.begin_address) + ": " +
+                 (tr.error.empty() ? "unimplemented opcode" : tr.error));
+      continue;
+    }
+
+    auto cr = backend.CompileHIR(builder.Module(), fn.begin_address, module_label);
+    if (!cr.ok && cr.error.find("exhausted") != std::string::npos) {
+      // Pool reached 128 MiB ceiling: audit committed code, reset fresh 128 MiB pool, retry!
+      AccumulateAudit(&stats.audit, backend.code_cache().AuditAllCommittedCode());
+      backend.Shutdown();
+      if (!backend.Initialize(&memory, bcfg)) {
+        ++stats.compile_errors;
+        record_err("pool reset failed at " + Hex32(fn.begin_address));
+        break;
+      }
+      ++stats.pool_resets;
+      cr = backend.CompileHIR(builder.Module(), fn.begin_address, module_label);
+    }
+
+    if (!cr.ok || cr.host_code == nullptr) {
+      ++stats.compile_errors;
+      record_err("compile " + Hex32(fn.begin_address) + ": " + cr.error);
+      continue;
+    }
+
+    ++stats.functions_compiled;
+    stats.host_code_bytes += cr.host_code_bytes;
+  }
+
+  const auto t1 = std::chrono::steady_clock::now();
+  stats.scan_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+  if (stats.functions_compiled > 0U) {
+    stats.avg_ms_per_func = stats.scan_ms / static_cast<double>(stats.functions_compiled);
+  }
+  AccumulateAudit(&stats.audit, backend.code_cache().AuditAllCommittedCode());
+  backend.Shutdown();
+  return stats;
+}
+
+[[nodiscard]] std::string SerializePpcScanStatsJson(const PpcScanStats& s, int indent_spaces) {
+  const std::string pad(static_cast<std::size_t>(indent_spaces), ' ');
+  const std::string pad2(static_cast<std::size_t>(indent_spaces + 2), ' ');
+  std::ostringstream os;
+  os << std::fixed << std::setprecision(4);
+  os << "{\n"
+     << pad2 << R"("pdata_total": )" << s.pdata_total << ",\n"
+     << pad2 << R"("functions_attempted": )" << s.functions_attempted << ",\n"
+     << pad2 << R"("functions_compiled": )" << s.functions_compiled << ",\n"
+     << pad2 << R"("functions_skipped_invalid": )" << s.functions_skipped_invalid << ",\n"
+     << pad2 << R"("ppc_instructions": )" << s.ppc_instructions << ",\n"
+     << pad2 << R"("hir_blocks": )" << s.hir_blocks << ",\n"
+     << pad2 << R"("arm64_instructions": )" << s.audit.total_instructions << ",\n"
+     << pad2 << R"("host_code_bytes": )" << s.host_code_bytes << ",\n"
+     << pad2 << R"("pool_resets": )" << s.pool_resets << ",\n"
+     << pad2 << R"("unimplemented_opcodes": )" << s.unimplemented_opcode_count << ",\n"
+     << pad2 << R"("translate_errors": )" << s.translate_errors << ",\n"
+     << pad2 << R"("compile_errors": )" << s.compile_errors << ",\n"
+     << pad2 << R"("scan_ms": )" << std::setprecision(2) << s.scan_ms << ",\n"
+     << pad2 << R"("avg_ms_per_func": )" << std::setprecision(4) << s.avg_ms_per_func << ",\n"
+     << pad2 << R"("audit_clean": )" << (s.audit.IsClean() ? "true" : "false") << ",\n"
+     << pad2 << R"("sme_instructions": )" << s.audit.sme_instruction_count << ",\n"
+     << pad2 << R"("x18_accesses": )" << s.audit.x18_access_count << ",\n"
+     << pad2 << R"("bti_count": )" << s.audit.bti_count << ",\n"
+     << pad2 << R"("frintts_count": )" << s.audit.frintts_count << ",\n"
+     << pad2 << R"("cssc_count": )" << s.audit.cssc_count << ",\n"
+     << pad2 << R"("dc_zva_count": )" << s.audit.dc_zva_count << ",\n"
+     << pad2 << R"("lse_atomic_count": )" << s.audit.lse_atomic_count << "\n"
+     << pad << "}";
+  return os.str();
+}
+
+struct GamePpcScanRecord {
+  std::string filename;
+  std::string package_format;
+  std::uint32_t title_id = 0U;
+  std::uint32_t media_id = 0U;
+  bool passed = false;
+  std::string error;
+  PpcScanStats stats{};
+};
+
+[[nodiscard]] std::string SerializeGamePpcScanJson(const GamePpcScanRecord& rec,
+                                                   int indent_spaces) {
+  const std::string pad(static_cast<std::size_t>(indent_spaces), ' ');
+  const std::string pad2(static_cast<std::size_t>(indent_spaces + 2), ' ');
+  std::ostringstream os;
+  os << "{\n"
+     << pad2 << R"("filename": ")" << JsonEscape(rec.filename) << "\",\n"
+     << pad2 << R"("format": ")" << JsonEscape(rec.package_format) << "\",\n"
+     << pad2 << R"("title_id": ")" << Hex32Plain(rec.title_id) << "\",\n"
+     << pad2 << R"("media_id": ")" << Hex32Plain(rec.media_id) << "\",\n"
+     << pad2 << R"("passed": )" << (rec.passed ? "true" : "false") << ",\n"
+     << pad2 << R"("ppc_scan": )" << SerializePpcScanStatsJson(rec.stats, indent_spaces + 2);
+  if (!rec.error.empty()) {
+    os << ",\n" << pad2 << R"("error": ")" << JsonEscape(rec.error) << "\"";
+  }
+  os << "\n" << pad << "}";
+  return os.str();
+}
+
+int RunGamesDirPpcScan(const fs::path& games_dir, bool full_mode,
+                       const std::optional<fs::path>& report_json,
+                       const std::optional<fs::path>& baseline_dir,
+                       const xmetal::memory::MemoryConfig& mem_config,
+                       const xmetal::kernel::XexKeyRing& key_ring) {
+  XMETAL_SIGNPOST_SCOPE(xmetal::base::LogCategory::kJit, "cli_games_ppc_scan");
+
+  constexpr double k_max_avg_ms_per_func = 0.5;
+  constexpr std::size_t k_smoke_max_funcs = 2000U;
+
+  std::error_code ec;
+  if (!fs::is_directory(games_dir, ec)) {
+    std::cerr << "games-dir: directory not found: " << games_dir.string() << "\n";
+    return 1;
+  }
+
+  std::vector<fs::path> candidates;
+  for (const auto& entry : fs::directory_iterator(games_dir, ec)) {
+    if (ec) {
+      break;
+    }
+    const fs::path& p = entry.path();
+    const std::string fname = p.filename().string();
+    if (!fname.empty() && fname[0] == '.') {
+      continue;
+    }
+    if (entry.is_regular_file(ec)) {
+      if (xmetal::vfs::DetectPackageFormat(p) != xmetal::vfs::PackageFormat::kUnknown) {
+        candidates.push_back(p);
+      }
+    } else if (entry.is_directory(ec) && !EqualsIgnoreCaseAscii(fname, "dlc") &&
+               IsSupportedGameDirectory(p)) {
+      candidates.push_back(p);
+    }
+  }
+  std::ranges::sort(candidates, [](const fs::path& a, const fs::path& b) {
+    return a.filename().string() < b.filename().string();
+  });
+
+  if (candidates.empty()) {
+    std::cout << "[ppc-scan] No supported titles discovered in '" << games_dir.string() << "'.\n";
+    return 0;
+  }
+
+  xmetal::memory::Memory memory;
+  if (!memory.Initialize(mem_config)) {
+    std::cerr << "games-dir: failed to initialize 512 MiB UMA guest memory\n";
+    return 1;
+  }
+
+  std::cout << "X-Metal Phase 2 PPC64->ARM64 JIT Sweep (stage=ppc-scan, mode="
+            << (full_mode ? "full" : "smoke") << ", titles=" << candidates.size() << ")\n";
+
+  std::vector<GamePpcScanRecord> records;
+  records.reserve(candidates.size());
+  bool any_failure = false;
+
+  std::uint64_t agg_funcs = 0ULL;
+  std::uint64_t agg_ppc = 0ULL;
+  std::uint64_t agg_bytes = 0ULL;
+  double agg_ms = 0.0;
+  xmetal::cpu::a64::CodeAuditReport agg_audit{};
+
+  for (const fs::path& item : candidates) {
+    GamePpcScanRecord rec{};
+    rec.filename = item.filename().string();
+
+    xmetal::vfs::VirtualFileSystem vfs;
+    const auto mount =
+        vfs.AutoMountPackage(item, xmetal::vfs::kCdromDevicePath, /*host_dir_read_only=*/true);
+    if (mount.status != xmetal::vfs::VfsStatus::kSuccess || mount.device == nullptr) {
+      rec.error = "mount failed: " + std::string(xmetal::vfs::ToString(mount.status));
+      any_failure = true;
+      records.push_back(std::move(rec));
+      continue;
+    }
+
+    rec.package_format = mount.format_name;
+    const std::string xex_path = FindPrimaryXexVfsPath(vfs, mount.device);
+    if (xex_path.empty()) {
+      rec.error = "no default.xex found";
+      any_failure = true;
+      records.push_back(std::move(rec));
+      continue;
+    }
+
+    xmetal::kernel::ExportResolver resolver;
+    resolver.RegisterDefaultPhase1Metadata();
+    xmetal::kernel::ModuleManager mod_mgr(&memory, &resolver);
+    xmetal::kernel::XexLoadResult load_res{};
+    xmetal::kernel::XexModule* mod = mod_mgr.LoadModuleFromVfs(xex_path, vfs, key_ring, &load_res);
+    if (mod == nullptr || !mod->is_loaded()) {
+      rec.error = "XEX2 load failed: " + std::string(xmetal::kernel::ToString(load_res.status));
+      any_failure = true;
+      mod_mgr.UnloadAll();
+      records.push_back(std::move(rec));
+      continue;
+    }
+
+    rec.title_id = mod->title_id();
+    rec.media_id = mod->media_id();
+    rec.stats = ScanModulePpcToA64(memory, *mod, rec.filename, full_mode ? 0U : k_smoke_max_funcs);
+    mod_mgr.UnloadAll();
+
+    const bool kpi_ok = rec.stats.avg_ms_per_func < k_max_avg_ms_per_func;
+    rec.passed = (rec.stats.unimplemented_opcode_count == 0U && rec.stats.translate_errors == 0U &&
+                  rec.stats.compile_errors == 0U && rec.stats.audit.IsClean() &&
+                  rec.stats.functions_compiled == rec.stats.functions_attempted && kpi_ok);
+    if (!rec.passed) {
+      any_failure = true;
+      if (!rec.stats.sample_errors.empty()) {
+        rec.error = rec.stats.sample_errors.front();
+      } else if (!kpi_ok) {
+        rec.error = "avg compile latency exceeded 0.5 ms/func KPI";
+      } else if (!rec.stats.audit.IsClean()) {
+        rec.error = "ARM64 binary audit violation (SME or x18)";
+      }
+    }
+
+    agg_funcs += rec.stats.functions_compiled;
+    agg_ppc += rec.stats.ppc_instructions;
+    agg_bytes += rec.stats.host_code_bytes;
+    agg_ms += rec.stats.scan_ms;
+    AccumulateAudit(&agg_audit, rec.stats.audit);
+
+    std::cout << "  [" << (rec.passed ? "PASS" : "FAIL") << "] " << rec.filename << " ("
+              << Hex32Plain(rec.title_id) << ")\n"
+              << "      Compiled: " << rec.stats.functions_compiled << "/"
+              << rec.stats.functions_attempted << " (.pdata=" << rec.stats.pdata_total
+              << ") | PPC=" << rec.stats.ppc_instructions
+              << " | ARM64=" << rec.stats.audit.total_instructions << " (" << std::fixed
+              << std::setprecision(1)
+              << (static_cast<double>(rec.stats.host_code_bytes) / (1024.0 * 1024.0))
+              << " MiB, resets=" << rec.stats.pool_resets << ")\n"
+              << "      Latency:  " << std::setprecision(1) << rec.stats.scan_ms << " ms total, "
+              << std::setprecision(4) << rec.stats.avg_ms_per_func << " ms/func"
+              << " | Unimpl=" << rec.stats.unimplemented_opcode_count
+              << " | Err=" << (rec.stats.translate_errors + rec.stats.compile_errors)
+              << " | SME=" << rec.stats.audit.sme_instruction_count
+              << " x18=" << rec.stats.audit.x18_access_count << "\n";
+
+    if (baseline_dir.has_value()) {
+      const std::string title_folder =
+          (rec.title_id != 0U) ? Hex32Plain(rec.title_id) : item.stem().string();
+      const std::string baseline_file =
+          (rec.media_id != 0U) ? (Hex32Plain(rec.media_id) + "_ppc_scan.json") : "ppc_scan.json";
+      const fs::path baseline_path = *baseline_dir / title_folder / baseline_file;
+      if (!WriteTextFile(baseline_path, SerializeGamePpcScanJson(rec, 0) + "\n")) {
+        std::cerr << "  [warn] failed to write baseline JSON: " << baseline_path.string() << "\n";
+      }
+    }
+
+    records.push_back(std::move(rec));
+  }
+
+  const double agg_avg_ms = (agg_funcs > 0ULL) ? (agg_ms / static_cast<double>(agg_funcs)) : 0.0;
+  std::cout << "  TOTAL: " << records.size() << " titles | " << agg_funcs
+            << " funcs compiled | PPC=" << agg_ppc << " | ARM64=" << agg_audit.total_instructions
+            << " (" << std::fixed << std::setprecision(1)
+            << (static_cast<double>(agg_bytes) / (1024.0 * 1024.0)) << " MiB) | " << agg_ms
+            << " ms (" << std::setprecision(4) << agg_avg_ms
+            << " ms/func) | SME=" << agg_audit.sme_instruction_count
+            << " x18=" << agg_audit.x18_access_count << "\n";
+
+  if (report_json.has_value()) {
+    std::ostringstream os;
+    os << std::fixed << std::setprecision(4);
+    os << "{\n"
+       << "  \"stage\": \"ppc-scan\",\n"
+       << R"(  "mode": ")" << (full_mode ? "full" : "smoke") << "\",\n"
+       << R"(  "title_count": )" << records.size() << ",\n"
+       << R"(  "total_functions_compiled": )" << agg_funcs << ",\n"
+       << R"(  "total_ppc_instructions": )" << agg_ppc << ",\n"
+       << R"(  "total_arm64_instructions": )" << agg_audit.total_instructions << ",\n"
+       << R"(  "total_host_code_bytes": )" << agg_bytes << ",\n"
+       << R"(  "total_scan_ms": )" << std::setprecision(2) << agg_ms << ",\n"
+       << R"(  "avg_ms_per_func": )" << std::setprecision(4) << agg_avg_ms << ",\n"
+       << R"(  "sme_instructions": )" << agg_audit.sme_instruction_count << ",\n"
+       << R"(  "x18_accesses": )" << agg_audit.x18_access_count << ",\n"
+       << R"(  "passed": )" << (!any_failure ? "true" : "false") << ",\n"
+       << "  \"titles\": [\n";
+    for (std::size_t i = 0U; i < records.size(); ++i) {
+      os << "    " << SerializeGamePpcScanJson(records[i], 4);
+      if (i + 1U < records.size()) {
+        os << ",";
+      }
+      os << "\n";
+    }
+    os << "  ]\n}\n";
+    if (!WriteTextFile(*report_json, os.str())) {
+      std::cerr << "games-dir: failed to write JSON report: " << report_json->string() << "\n";
+      return 1;
+    }
+  }
+
+  return any_failure ? 1 : 0;
+}
+
+int RunSystemUpdatePpcScan(const fs::path& update_dir, bool full_mode,
+                           const std::optional<fs::path>& report_json,
+                           const std::optional<fs::path>& baseline_dir,
+                           const xmetal::memory::MemoryConfig& mem_config,
+                           const xmetal::kernel::XexKeyRing& key_ring) {
+  XMETAL_SIGNPOST_SCOPE(xmetal::base::LogCategory::kJit, "cli_sysupdate_ppc_scan");
+
+  constexpr double k_max_avg_ms_per_func = 0.5;
+
+  std::error_code ec;
+  if (!fs::is_directory(update_dir, ec)) {
+    std::cerr << "system-update-dir: directory not found: " << update_dir.string() << "\n";
+    return 1;
+  }
+
+  std::vector<fs::path> xex_files;
+  for (const auto& entry : fs::directory_iterator(update_dir, ec)) {
+    if (ec) {
+      break;
+    }
+    if (!entry.is_regular_file(ec)) {
+      continue;
+    }
+    const fs::path& p = entry.path();
+    const std::string fname = p.filename().string();
+    if (!fname.empty() && fname[0] == '.') {
+      continue;
+    }
+    const std::string lower = ToLowerAscii(fname);
+    if (lower.ends_with(".xex") || lower.ends_with(".lex")) {
+      xex_files.push_back(p);
+    }
+  }
+  std::ranges::sort(xex_files, [](const fs::path& a, const fs::path& b) {
+    return a.filename().string() < b.filename().string();
+  });
+
+  std::vector<fs::path> selected;
+  if (full_mode) {
+    selected = xex_files;
+  } else {
+    for (const fs::path& p : xex_files) {
+      if (EqualsIgnoreCaseAscii(p.filename().string(), "dash.xex")) {
+        selected.push_back(p);
+      }
+    }
+    if (selected.empty() && !xex_files.empty()) {
+      selected.push_back(xex_files.front());
+    }
+  }
+
+  xmetal::memory::Memory memory;
+  if (!memory.Initialize(mem_config)) {
+    std::cerr << "system-update-dir: failed to initialize 512 MiB UMA guest memory\n";
+    return 1;
+  }
+
+  std::cout << "X-Metal SystemUpdate PPC64->ARM64 JIT Sweep (stage=ppc-scan, mode="
+            << (full_mode ? "full" : "smoke") << ", executables=" << selected.size() << "/"
+            << xex_files.size() << ")\n";
+
+  struct SysXexPpcRecord {
+    std::string name;
+    bool passed = false;
+    std::string error;
+    PpcScanStats stats{};
+  };
+
+  std::vector<SysXexPpcRecord> records;
+  records.reserve(selected.size());
+  bool any_failure = false;
+  xmetal::kernel::ExportResolver resolver;
+  resolver.RegisterDefaultPhase1Metadata();
+
+  std::uint64_t agg_funcs = 0ULL;
+  std::uint64_t agg_ppc = 0ULL;
+  double agg_ms = 0.0;
+  xmetal::cpu::a64::CodeAuditReport agg_audit{};
+
+  for (const fs::path& p : selected) {
+    SysXexPpcRecord rec{};
+    rec.name = p.filename().string();
+
+    xmetal::kernel::ModuleManager mod_mgr(&memory, &resolver);
+    xmetal::kernel::XexLoadResult res{};
+    xmetal::kernel::XexModule* mod = mod_mgr.LoadModuleFromHostFile(p, key_ring, &res);
+    if (mod == nullptr || !mod->is_loaded()) {
+      rec.error = "XEX2 load failed: " + std::string(xmetal::kernel::ToString(res.status));
+      any_failure = true;
+      mod_mgr.UnloadAll();
+      records.push_back(std::move(rec));
+      continue;
+    }
+
+    rec.stats = ScanModulePpcToA64(memory, *mod, rec.name, /*max_functions=*/0U);
+    mod_mgr.UnloadAll();
+
+    const bool kpi_ok =
+        (rec.stats.functions_compiled == 0U) || (rec.stats.avg_ms_per_func < k_max_avg_ms_per_func);
+    rec.passed = (rec.stats.unimplemented_opcode_count == 0U && rec.stats.translate_errors == 0U &&
+                  rec.stats.compile_errors == 0U && rec.stats.audit.IsClean() &&
+                  rec.stats.functions_compiled == rec.stats.functions_attempted && kpi_ok);
+    if (!rec.passed) {
+      any_failure = true;
+      if (!rec.stats.sample_errors.empty()) {
+        rec.error = rec.stats.sample_errors.front();
+      }
+    }
+
+    agg_funcs += rec.stats.functions_compiled;
+    agg_ppc += rec.stats.ppc_instructions;
+    agg_ms += rec.stats.scan_ms;
+    AccumulateAudit(&agg_audit, rec.stats.audit);
+
+    if (rec.stats.pdata_total > 0U || !rec.passed) {
+      std::cout << "  [" << (rec.passed ? "PASS" : "FAIL") << "] " << rec.name
+                << " | compiled=" << rec.stats.functions_compiled << "/"
+                << rec.stats.functions_attempted << " | PPC=" << rec.stats.ppc_instructions
+                << " | ARM64=" << rec.stats.audit.total_instructions << " | " << std::fixed
+                << std::setprecision(1) << rec.stats.scan_ms << " ms (" << std::setprecision(4)
+                << rec.stats.avg_ms_per_func
+                << " ms/func) | SME=" << rec.stats.audit.sme_instruction_count
+                << " x18=" << rec.stats.audit.x18_access_count << "\n";
+    }
+    records.push_back(std::move(rec));
+  }
+
+  const double agg_avg_ms = (agg_funcs > 0ULL) ? (agg_ms / static_cast<double>(agg_funcs)) : 0.0;
+  std::cout << "  TOTAL: " << records.size() << " binaries | " << agg_funcs
+            << " funcs compiled | PPC=" << agg_ppc << " | ARM64=" << agg_audit.total_instructions
+            << " | " << std::fixed << std::setprecision(1) << agg_ms << " ms ("
+            << std::setprecision(4) << agg_avg_ms
+            << " ms/func) | SME=" << agg_audit.sme_instruction_count
+            << " x18=" << agg_audit.x18_access_count << "\n";
+
+  std::ostringstream os;
+  os << std::fixed << std::setprecision(4);
+  os << "{\n"
+     << "  \"stage\": \"ppc-scan\",\n"
+     << "  \"corpus\": \"system-update\",\n"
+     << R"(  "mode": ")" << (full_mode ? "full" : "smoke") << "\",\n"
+     << R"(  "total_functions_compiled": )" << agg_funcs << ",\n"
+     << R"(  "avg_ms_per_func": )" << agg_avg_ms << ",\n"
+     << R"(  "sme_instructions": )" << agg_audit.sme_instruction_count << ",\n"
+     << R"(  "x18_accesses": )" << agg_audit.x18_access_count << ",\n"
+     << R"(  "passed": )" << (!any_failure ? "true" : "false") << ",\n"
+     << "  \"executables\": [\n";
+  for (std::size_t i = 0U; i < records.size(); ++i) {
+    const auto& r = records[i];
+    os << "    {\n"
+       << R"(      "name": ")" << JsonEscape(r.name) << "\",\n"
+       << R"(      "passed": )" << (r.passed ? "true" : "false") << ",\n"
+       << R"(      "ppc_scan": )" << SerializePpcScanStatsJson(r.stats, 6);
+    if (!r.error.empty()) {
+      os << ",\n" << R"(      "error": ")" << JsonEscape(r.error) << "\"";
+    }
+    os << "\n    }";
+    if (i + 1U < records.size()) {
+      os << ",";
+    }
+    os << "\n";
+  }
+  os << "  ]\n}\n";
+
+  const std::string json_text = os.str();
+  if (baseline_dir.has_value()) {
+    const fs::path baseline_path = *baseline_dir / "SystemUpdate" / "ppc_scan.json";
+    if (!WriteTextFile(baseline_path, json_text)) {
+      std::cerr << "  [warn] failed to write baseline JSON: " << baseline_path.string() << "\n";
+    }
+  }
+  if (report_json.has_value()) {
+    if (!WriteTextFile(*report_json, json_text)) {
+      std::cerr << "system-update-dir: failed to write JSON report: " << report_json->string()
+                << "\n";
+      return 1;
+    }
+  }
+
+  return any_failure ? 1 : 0;
+}
+
 int RunCli(int argc, char* argv[]) {
   if (argc <= 1) {
     PrintVersion();
@@ -1165,6 +2430,10 @@ int RunCli(int argc, char* argv[]) {
   bool show_host_info = false;
   bool show_help = false;
   bool full_mode = false;
+  bool run_ppc_cmd = false;
+  std::string bench_name = "all";
+  std::uint32_t bench_threads = 6U;
+  std::uint32_t bench_duration_ms = 1500U;
   std::optional<fs::path> vfs_dump_path;
   std::optional<fs::path> games_dir;
   std::optional<fs::path> system_update_dir;
@@ -1207,6 +2476,24 @@ int RunCli(int argc, char* argv[]) {
       full_mode = false;
     } else if (arg == "--full") {
       full_mode = true;
+    } else if (arg == "run-ppc") {
+      run_ppc_cmd = true;
+    } else if (take_value(i, arg, "--bench", &val)) {
+      bench_name = val;
+    } else if (take_value(i, arg, "--threads", &val)) {
+      try {
+        bench_threads = static_cast<std::uint32_t>(std::stoul(val));
+      } catch (...) {
+        std::cerr << "Invalid --threads value: " << val << "\n";
+        return 1;
+      }
+    } else if (take_value(i, arg, "--duration-ms", &val)) {
+      try {
+        bench_duration_ms = static_cast<std::uint32_t>(std::stoul(val));
+      } catch (...) {
+        std::cerr << "Invalid --duration-ms value: " << val << "\n";
+        return 1;
+      }
     } else if (arg == "vfs-dump") {
       if (i + 1 >= argc) {
         std::cerr << "vfs-dump requires a <path> argument\n";
@@ -1287,14 +2574,21 @@ int RunCli(int argc, char* argv[]) {
 
   int exit_code = 0;
 
-  if (vfs_dump_path.has_value()) {
+  if (run_ppc_cmd) {
+    xmetal::memory::MemoryConfig mem_cfg{};
+    mem_cfg.protect_zero = cvar_protect_zero.Get();
+    mem_cfg.scribble_heap = cvar_scribble_heap.Get();
+    exit_code = RunPpcBenchmarks(bench_name, bench_threads, bench_duration_ms, mem_cfg);
+  } else if (vfs_dump_path.has_value()) {
     exit_code = RunVfsDump(*vfs_dump_path);
   } else if (games_dir.has_value() || system_update_dir.has_value()) {
     if (stage.empty()) {
       stage = "vfs-xex";
     }
-    if (!EqualsIgnoreCaseAscii(stage, "vfs-xex")) {
-      std::cerr << "Unsupported Phase 1 stage '" << stage << "' (supported: vfs-xex)\n";
+    const bool is_vfs_xex = EqualsIgnoreCaseAscii(stage, "vfs-xex");
+    const bool is_ppc_scan = EqualsIgnoreCaseAscii(stage, "ppc-scan");
+    if (!is_vfs_xex && !is_ppc_scan) {
+      std::cerr << "Unsupported stage '" << stage << "' (supported: vfs-xex, ppc-scan)\n";
       exit_code = 1;
     } else {
       xmetal::memory::MemoryConfig mem_cfg{};
@@ -1305,15 +2599,20 @@ int RunCli(int argc, char* argv[]) {
       (void)key_ring.LoadFromDefaultLocations(cvar_retail_key.Get());
 
       if (games_dir.has_value()) {
-        const int rc =
-            RunGamesDirHarness(*games_dir, full_mode, report_json, baseline_dir, mem_cfg, key_ring);
+        const int rc = is_ppc_scan ? RunGamesDirPpcScan(*games_dir, full_mode, report_json,
+                                                        baseline_dir, mem_cfg, key_ring)
+                                   : RunGamesDirHarness(*games_dir, full_mode, report_json,
+                                                        baseline_dir, mem_cfg, key_ring);
         if (rc != 0) {
           exit_code = rc;
         }
       }
       if (system_update_dir.has_value()) {
-        const int rc = RunSystemUpdateHarness(*system_update_dir, full_mode, report_json,
-                                              baseline_dir, mem_cfg, key_ring);
+        const int rc = is_ppc_scan
+                           ? RunSystemUpdatePpcScan(*system_update_dir, full_mode, report_json,
+                                                    baseline_dir, mem_cfg, key_ring)
+                           : RunSystemUpdateHarness(*system_update_dir, full_mode, report_json,
+                                                    baseline_dir, mem_cfg, key_ring);
         if (rc != 0) {
           exit_code = rc;
         }

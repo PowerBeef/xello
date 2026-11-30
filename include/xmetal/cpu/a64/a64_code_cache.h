@@ -1,0 +1,192 @@
+// Copyright (c) 2026 X-Metal Contributors
+// SPDX-License-Identifier: BSD-3-Clause
+
+#pragma once
+
+#include "xmetal/memory/dirty_tracker.h"
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <mutex>
+#include <shared_mutex>
+#include <span>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace xmetal::cpu::a64 {
+
+// Maximum single MAP_JIT pool size: 128 MiB guarantees ARM64 +/-128 MiB B/BL reach without veneers.
+inline constexpr std::size_t max_jit_pool_bytes = 128ULL * 1024ULL * 1024ULL;
+inline constexpr std::size_t default_jit_pool_bytes = 64ULL * 1024ULL * 1024ULL;
+inline constexpr std::uint32_t default_guest_code_base = 0x80000000U;
+inline constexpr std::uint32_t default_guest_code_size = 0x20000000U;  // 512 MiB title region
+
+struct A64CodeCacheConfig {
+  std::size_t pool_size_bytes = default_jit_pool_bytes;
+  std::uint32_t guest_code_base = default_guest_code_base;
+  std::uint32_t guest_code_size = default_guest_code_size;
+};
+
+// Re-entrant RAII guard for Apple Silicon MAP_JIT W^X write-enable / icache-flush / execute-enable.
+// Ensures pthread_jit_write_protect_np(0) -> emit -> sys_icache_invalidate -> (1) with zero
+// W^X EXC_BAD_ACCESS faults.
+class ScopedJitWriteLock {
+ public:
+  ScopedJitWriteLock() noexcept;
+  ~ScopedJitWriteLock() noexcept;
+
+  ScopedJitWriteLock(const ScopedJitWriteLock&) = delete;
+  ScopedJitWriteLock& operator=(const ScopedJitWriteLock&) = delete;
+  ScopedJitWriteLock(ScopedJitWriteLock&&) = delete;
+  ScopedJitWriteLock& operator=(ScopedJitWriteLock&&) = delete;
+
+  // Registers a range to invalidate via sys_icache_invalidate before switching back to execute.
+  void RegisterFlushRange(void* start, std::size_t bytes) noexcept;
+
+  // Immediately flushes a specific code range.
+  static void FlushICache(void* start, std::size_t bytes) noexcept;
+
+ private:
+  void* flush_start_ = nullptr;
+  std::size_t flush_bytes_ = 0U;
+  bool active_ = false;
+};
+
+// Summary produced by the binary code-cache instruction auditor.
+struct CodeAuditReport {
+  std::size_t total_instructions = 0U;
+  std::size_t sme_instruction_count = 0U;
+  std::size_t x18_access_count = 0U;
+  std::size_t bti_count = 0U;
+  std::size_t frintts_count = 0U;
+  std::size_t cssc_count = 0U;
+  std::size_t dc_zva_count = 0U;
+  std::size_t lse_atomic_count = 0U;
+  std::uint32_t first_bad_instruction = 0U;
+  std::size_t first_bad_offset = 0U;
+
+  [[nodiscard]] constexpr bool IsClean() const noexcept {
+    return sme_instruction_count == 0U && x18_access_count == 0U;
+  }
+};
+
+// Audits raw ARM64 32-bit machine words for prohibited instructions (SME SMSTART/SMSTOP and any
+// read/write of Apple Darwin's reserved platform register x18) and counts key Apple Silicon ISA
+// accelerators.
+[[nodiscard]] CodeAuditReport AuditArm64Instructions(
+    std::span<const std::uint32_t> instructions) noexcept;
+
+// Owns the 16 KiB-aligned MAP_JIT executable code pool (<= 128 MiB) and flat guest-address
+// indirection table (4-byte guest instruction slots -> 64-bit host code pointer) with 4 KiB
+// code-page SMC invalidation.
+class A64CodeCache {
+ public:
+  A64CodeCache() = default;
+  ~A64CodeCache();
+
+  A64CodeCache(const A64CodeCache&) = delete;
+  A64CodeCache& operator=(const A64CodeCache&) = delete;
+  A64CodeCache(A64CodeCache&&) = delete;
+  A64CodeCache& operator=(A64CodeCache&&) = delete;
+
+  [[nodiscard]] bool Initialize(const A64CodeCacheConfig& config = {});
+  void Shutdown();
+
+  [[nodiscard]] bool IsInitialized() const noexcept { return initialized_; }
+
+  // Copies finalized ARM64 machine code into the 16-byte aligned MAP_JIT arena under a single
+  // batched ScopedJitWriteLock (W^X toggle -> memcpy -> sys_icache_invalidate -> execute mode).
+  // Returns host entry pointer or nullptr if pool capacity is exhausted.
+  [[nodiscard]] void* CommitCode(std::span<const std::uint32_t> code_words);
+
+  // Sets the default ResolveFunctionThunk returned by uncompiled or SMC-invalidated slots.
+  void SetResolveThunk(void* thunk_ptr) noexcept;
+  [[nodiscard]] void* resolve_thunk() const noexcept { return resolve_thunk_; }
+
+  // Publishes a compiled host entry point for guest_addr in the flat indirection table (or
+  // fallback map for addresses outside [guest_code_base, guest_code_base + guest_code_size)).
+  // Optionally marks the owning 4 KiB guest page(s) in ShadowPageTable.
+  void RegisterGuestEntry(std::uint32_t guest_addr, std::uint32_t guest_size, void* host_code,
+                          memory::ShadowPageTable* shadow_table = nullptr);
+
+  // Looks up the host code pointer for guest_addr. Returns nullptr if uncompiled or invalidated
+  // (i.e. raw slot is null or equals resolve_thunk_).
+  [[nodiscard]] void* LookupCompiledEntry(std::uint32_t guest_addr) const noexcept;
+
+  // Returns the dispatch target for guest_addr (compiled host entry or resolve_thunk_).
+  [[nodiscard]] void* GetIndirectionEntry(std::uint32_t guest_addr) const noexcept;
+
+  // SMC invalidation: resets all compiled indirection slots intersecting [guest_addr, +size)
+  // (expanded to 4 KiB code-page granularity) back to resolve_thunk_ and clears
+  // has_translated_code in ShadowPageTable. Returns the number of slots invalidated.
+  std::size_t InvalidateGuestRange(std::uint32_t guest_addr, std::uint32_t size,
+                                   memory::ShadowPageTable* shadow_table = nullptr);
+
+  // Raw base pointers & metadata (pinned into ARM64 register x23).
+  [[nodiscard]] void* const* indirection_table_raw() const noexcept {
+    return reinterpret_cast<void* const*>(indirection_table_);
+  }
+  [[nodiscard]] std::uint32_t guest_code_base() const noexcept { return guest_code_base_; }
+  [[nodiscard]] std::uint32_t guest_code_size() const noexcept { return guest_code_size_; }
+
+  [[nodiscard]] std::uintptr_t pool_start() const noexcept {
+    return reinterpret_cast<std::uintptr_t>(pool_base_);
+  }
+  [[nodiscard]] std::uintptr_t pool_end() const noexcept {
+    return reinterpret_cast<std::uintptr_t>(pool_base_) + pool_size_;
+  }
+  [[nodiscard]] std::size_t pool_capacity_bytes() const noexcept { return pool_size_; }
+  [[nodiscard]] std::size_t used_bytes() const noexcept {
+    return write_offset_.load(std::memory_order_acquire);
+  }
+  [[nodiscard]] std::size_t committed_block_count() const noexcept {
+    return committed_blocks_.load(std::memory_order_acquire);
+  }
+
+  [[nodiscard]] bool ContainsHostPc(std::uintptr_t host_pc) const noexcept {
+    return initialized_ && host_pc >= pool_start() && host_pc < pool_end();
+  }
+
+  // Audits all committed instruction words currently residing in the MAP_JIT pool.
+  [[nodiscard]] CodeAuditReport AuditAllCommittedCode() const;
+
+ private:
+  struct CommittedSpan {
+    std::size_t byte_offset = 0U;
+    std::size_t word_count = 0U;
+  };
+
+  [[nodiscard]] bool IsInIndirectionRange(std::uint32_t guest_addr) const noexcept {
+    return guest_addr >= guest_code_base_ && (guest_addr - guest_code_base_) < guest_code_size_ &&
+           ((guest_addr & 3U) == 0U);
+  }
+
+  [[nodiscard]] std::size_t IndirectionSlotIndex(std::uint32_t guest_addr) const noexcept {
+    return static_cast<std::size_t>((guest_addr - guest_code_base_) >> 2U);
+  }
+
+  bool initialized_ = false;
+  std::uint8_t* pool_base_ = nullptr;
+  std::size_t pool_size_ = 0U;
+  std::atomic<std::size_t> write_offset_{0U};
+  std::atomic<std::size_t> committed_blocks_{0U};
+
+  std::uint32_t guest_code_base_ = default_guest_code_base;
+  std::uint32_t guest_code_size_ = default_guest_code_size;
+  std::atomic<void*>* indirection_table_ = nullptr;
+  std::size_t indirection_table_bytes_ = 0U;
+  void* resolve_thunk_ = nullptr;
+
+  mutable std::mutex emit_mutex_;
+  std::vector<CommittedSpan> committed_spans_;
+
+  // Tracks which 4 KiB guest code pages currently hold compiled entries (so SMC invalidation
+  // touches only populated pages and never faults untouched demand-paged indirection memory).
+  mutable std::shared_mutex page_map_mutex_;
+  std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> page_to_guest_entries_;
+  std::unordered_map<std::uint32_t, void*> fallback_entries_;
+};
+
+}  // namespace xmetal::cpu::a64

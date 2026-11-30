@@ -1,0 +1,240 @@
+// Copyright (c) 2026 X-Metal Contributors
+// SPDX-License-Identifier: BSD-3-Clause
+
+#include "xmetal/cpu/hir/hir_pass.h"
+
+namespace xmetal::cpu::hir {
+
+namespace {
+
+[[nodiscard]] bool HasFlagConsumer(const HIRValue* val) noexcept {
+  for (const Use* u = val->use_head; u != nullptr; u = u->next) {
+    if (u->instr != nullptr &&
+        (u->instr->opcode == Opcode::kDidCarry || u->instr->opcode == Opcode::kDidSaturate)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
+bool SimplificationPass::Run(HIRModule& module, const CompilerOptions& /*options*/) {
+  bool changed = false;
+
+  for (HIRBlock* b = module.EntryBlock(); b != nullptr; b = b->next) {
+    for (HIRInstr* instr = b->instr_head; instr != nullptr;) {
+      HIRInstr* next = instr->next;
+      const auto& info = instr->Info();
+      if (!info.HasDest() || info.HasSideEffects()) {
+        instr = next;
+        continue;
+      }
+
+      // Canonicalize commutative binary ops so any constant sits in src2.
+      if (info.IsCommutative() && info.src1 == OperandKind::kValue &&
+          info.src2 == OperandKind::kValue && instr->src1.value->IsConstant() &&
+          !instr->src2.value->IsConstant()) {
+        HIRValue* lhs = instr->src1.value;
+        HIRValue* rhs = instr->src2.value;
+        instr->SetSrc1(rhs);
+        instr->SetSrc2(lhs);
+        changed = true;
+      }
+
+      HIRValue* s1 = info.src1 == OperandKind::kValue ? instr->src1.value : nullptr;
+      HIRValue* s2 = info.src2 == OperandKind::kValue ? instr->src2.value : nullptr;
+      HIRValue* s3 = info.src3 == OperandKind::kValue ? instr->src3.value : nullptr;
+      HIRValue* replacement = nullptr;
+
+      // Do not erase ops whose carry/saturation flag is explicitly queried.
+      if (HasFlagConsumer(instr->dest)) {
+        instr = next;
+        continue;
+      }
+
+      switch (instr->opcode) {
+        case Opcode::kAdd:
+          if (s2->IsConstantZero()) {
+            replacement = s1;
+          }
+          break;
+        case Opcode::kSub:
+          if (s2->IsConstantZero()) {
+            replacement = s1;
+          } else if (s1 == s2) {
+            replacement = module.CreateConstantZero(instr->dest->type);
+          }
+          break;
+        case Opcode::kMul:
+          if (s2->IsConstantZero()) {
+            replacement = module.CreateConstantZero(instr->dest->type);
+          } else if (s2->IsConstantOne()) {
+            replacement = s1;
+          } else if (s2->IsConstantAllOnes()) {
+            instr->ReplaceOpcode(Opcode::kNeg);
+            instr->SetSrc1(s1);
+            changed = true;
+          }
+          break;
+        case Opcode::kDiv:
+          if (s2->IsConstantOne()) {
+            replacement = s1;
+          }
+          break;
+        case Opcode::kAnd:
+          if (s2->IsConstantZero()) {
+            replacement = module.CreateConstantZero(instr->dest->type);
+          } else if (s2->IsConstantAllOnes() || s1 == s2) {
+            replacement = s1;
+          }
+          break;
+        case Opcode::kOr:
+          if (s2->IsConstantZero() || s1 == s2) {
+            replacement = s1;
+          } else if (s2->IsConstantAllOnes()) {
+            replacement = s2;
+          }
+          break;
+        case Opcode::kXor:
+          if (s2->IsConstantZero()) {
+            replacement = s1;
+          } else if (s1 == s2) {
+            replacement = module.CreateConstantZero(instr->dest->type);
+          } else if (s2->IsConstantAllOnes()) {
+            instr->ReplaceOpcode(Opcode::kNot);
+            instr->SetSrc1(s1);
+            changed = true;
+          }
+          break;
+        case Opcode::kShl:
+        case Opcode::kShr:
+        case Opcode::kSha:
+        case Opcode::kRotateLeft:
+          if (s2->IsConstantZero()) {
+            replacement = s1;
+          }
+          break;
+        case Opcode::kNeg:
+          if (s1->def != nullptr && s1->def->opcode == Opcode::kNeg) {
+            replacement = s1->def->src1.value;
+          }
+          break;
+        case Opcode::kNot:
+          if (s1->def != nullptr && s1->def->opcode == Opcode::kNot) {
+            replacement = s1->def->src1.value;
+          }
+          break;
+        case Opcode::kFpNeg:
+          if (s1->def != nullptr && s1->def->opcode == Opcode::kFpNeg) {
+            replacement = s1->def->src1.value;
+          }
+          break;
+        case Opcode::kFpAbs:
+          if (s1->def != nullptr && s1->def->opcode == Opcode::kFpAbs) {
+            replacement = s1;
+          }
+          break;
+        case Opcode::kByteSwap:
+          if (instr->dest->type == TypeName::kInt8) {
+            replacement = s1;
+          } else if (s1->def != nullptr && s1->def->opcode == Opcode::kByteSwap) {
+            replacement = s1->def->src1.value;
+          }
+          break;
+        case Opcode::kCast:
+          if (s1->type == instr->dest->type) {
+            replacement = s1;
+          } else if (s1->def != nullptr && s1->def->opcode == Opcode::kCast &&
+                     s1->def->src1.value->type == instr->dest->type) {
+            replacement = s1->def->src1.value;
+          }
+          break;
+        case Opcode::kZeroExtend:
+        case Opcode::kSignExtend:
+          if (s1->type == instr->dest->type) {
+            replacement = s1;
+          }
+          break;
+        case Opcode::kTruncate:
+          if (s1->type == instr->dest->type) {
+            replacement = s1;
+          } else if (s1->def != nullptr &&
+                     (s1->def->opcode == Opcode::kZeroExtend ||
+                      s1->def->opcode == Opcode::kSignExtend) &&
+                     s1->def->src1.value->type == instr->dest->type) {
+            replacement = s1->def->src1.value;
+          }
+          break;
+        case Opcode::kSelect:
+          if (s2 == s3) {
+            replacement = s2;
+          }
+          break;
+        case Opcode::kCompareEq:
+        case Opcode::kCompareSle:
+        case Opcode::kCompareSge:
+        case Opcode::kCompareUle:
+        case Opcode::kCompareUge:
+          if (s1 == s2) {
+            replacement = module.CreateConstantUint8(1U);
+          }
+          break;
+        case Opcode::kCompareNe:
+        case Opcode::kCompareSlt:
+        case Opcode::kCompareSgt:
+        case Opcode::kCompareUlt:
+        case Opcode::kCompareUgt:
+          if (s1 == s2) {
+            replacement = module.CreateConstantUint8(0U);
+          }
+          break;
+        case Opcode::kVecAnd:
+          if (s1 == s2 || s2->IsConstantAllOnes()) {
+            replacement = s1;
+          } else if (s2->IsConstantZero()) {
+            replacement = module.CreateConstantVec128(Vec128::Zero());
+          }
+          break;
+        case Opcode::kVecOr:
+          if (s1 == s2 || s2->IsConstantZero()) {
+            replacement = s1;
+          } else if (s2->IsConstantAllOnes()) {
+            replacement = s2;
+          }
+          break;
+        case Opcode::kVecXor:
+          if (s2->IsConstantZero()) {
+            replacement = s1;
+          } else if (s1 == s2) {
+            replacement = module.CreateConstantVec128(Vec128::Zero());
+          }
+          break;
+        case Opcode::kVecNot:
+          if (s1->def != nullptr && s1->def->opcode == Opcode::kVecNot) {
+            replacement = s1->def->src1.value;
+          }
+          break;
+        case Opcode::kVecSelect:
+          if (s2 == s3) {
+            replacement = s2;
+          }
+          break;
+        default:
+          break;
+      }
+
+      if (replacement != nullptr) {
+        HIRInstr::ReplaceAllUsesWith(instr->dest, replacement);
+        instr->Remove();
+        changed = true;
+      }
+
+      instr = next;
+    }
+  }
+
+  return changed;
+}
+
+}  // namespace xmetal::cpu::hir
