@@ -1,0 +1,16 @@
+schemaVersion: 1
+enabledWorkflows:
+  - macos
+  - swift-package
+  - coverage
+  - project-discovery
+  - utilities
+sessionDefaults:
+  projectPath: X-Metal.xcodeproj
+  scheme: XMetalApp
+  configuration: Debug
+  arch: arm64
+  bundleId: com.xmetal.emulator
+setupPreferences:
+  platforms:
+    - macOS

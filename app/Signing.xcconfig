@@ -1,0 +1,13 @@
+// Copyright (c) 2026 X-Metal Contributors
+// SPDX-License-Identifier: BSD-3-Clause
+//
+// Default local signing ("Sign to Run Locally") so clean checkouts build
+// without requiring a personal Apple Team ID in version control.
+// Developers with a local Apple Development certificate can override
+// DEVELOPMENT_TEAM and CODE_SIGN_IDENTITY in the gitignored
+// build/LocalSigning.xcconfig (matching ADR-4 Hardened Runtime signing).
+
+CODE_SIGN_STYLE = Automatic
+CODE_SIGN_IDENTITY = -
+
+#include? "../build/LocalSigning.xcconfig"

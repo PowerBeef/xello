@@ -1,0 +1,166 @@
+# Copyright (c) 2026 X-Metal Contributors
+# SPDX-License-Identifier: BSD-3-Clause
+
+name: X-Metal
+options:
+  bundleIdPrefix: com.xmetal
+  deploymentTarget:
+    macOS: "27.0"
+  xcodeVersion: "27.2"
+  createIntermediateGroups: true
+
+configs:
+  Debug: debug
+  Profile: release
+  Release: release
+
+configFiles:
+  Debug: app/Signing.xcconfig
+  Profile: app/Signing.xcconfig
+  Release: app/Signing.xcconfig
+
+settings:
+  base:
+    ARCHS: arm64
+    MACOSX_DEPLOYMENT_TARGET: "27.0"
+    SWIFT_VERSION: "6.0"
+    SWIFT_APPROACHABLE_CONCURRENCY: YES
+    SWIFT_DEFAULT_ACTOR_ISOLATION: MainActor
+    SWIFT_OBJC_INTEROP_MODE: objcxx
+    CLANG_CXX_LANGUAGE_STANDARD: c++23
+    CLANG_CXX_LIBRARY: libc++
+    MTL_LANGUAGE_REVISION: Metal41
+    MTL_MATH_MODE: SAFE
+    MTL_FAST_MATH: NO
+    ENABLE_HARDENED_RUNTIME: YES
+  configs:
+    Debug:
+      XMETAL_CMAKE_PRESET: macos-arm64-debug
+      DEBUG_INFORMATION_FORMAT: dwarf
+      GCC_OPTIMIZATION_LEVEL: 0
+      SWIFT_OPTIMIZATION_LEVEL: -Onone
+      ENABLE_TESTABILITY: YES
+    Profile:
+      XMETAL_CMAKE_PRESET: macos-arm64-profile
+      DEBUG_INFORMATION_FORMAT: dwarf-with-dsym
+      GCC_OPTIMIZATION_LEVEL: 2
+      SWIFT_OPTIMIZATION_LEVEL: -O
+      OTHER_CFLAGS:
+        - "$(inherited)"
+        - "-fno-omit-frame-pointer"
+      OTHER_CPLUSPLUSFLAGS:
+        - "$(inherited)"
+        - "-fno-omit-frame-pointer"
+    Release:
+      XMETAL_CMAKE_PRESET: macos-arm64-release
+      DEBUG_INFORMATION_FORMAT: dwarf-with-dsym
+      GCC_OPTIMIZATION_LEVEL: 3
+      SWIFT_OPTIMIZATION_LEVEL: -O
+      LLVM_LTO: YES_THIN
+
+targets:
+  XMetalApp:
+    type: application
+    platform: macOS
+    sources:
+      - path: app
+        excludes:
+          - "Info.plist"
+          - "XMetal.entitlements"
+          - "Signing.xcconfig"
+      - path: shaders
+        includes:
+          - "**/*.metal"
+    preBuildScripts:
+      - name: "Build X-Metal C++23 Core (CMake/Ninja + libtool merge + LGPL dylib staging)"
+        script: "\"${SRCROOT}/scripts/build_core_for_xcode.sh\" \"${CONFIGURATION}\""
+        inputFileLists:
+          - "$(SRCROOT)/build/xmetal_core_inputs.xcfilelist"
+        outputFileLists:
+          - "$(SRCROOT)/build/xmetal_core_outputs.xcfilelist"
+        basedOnDependencyAnalysis: true
+    settings:
+      base:
+        INFOPLIST_FILE: app/Info.plist
+        CODE_SIGN_ENTITLEMENTS: app/XMetal.entitlements
+        PRODUCT_BUNDLE_IDENTIFIER: com.xmetal.emulator
+        PRODUCT_NAME: X-Metal
+        PRODUCT_MODULE_NAME: XMetalApp
+        ASSETCATALOG_COMPILER_APPICON_NAME: ""
+        METAL_LIBRARY_FILE_BASE: XMetalShaders
+        MTL_ENABLE_DEBUG_INFO: INCLUDE_SOURCE
+        SWIFT_INCLUDE_PATHS:
+          - "$(inherited)"
+          - "$(SRCROOT)/include/xmetal/bridge"
+        HEADER_SEARCH_PATHS:
+          - "$(inherited)"
+          - "$(SRCROOT)/include"
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/../Frameworks"
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "-lxmetal_core"
+          - "-lc++"
+      configs:
+        Debug:
+          LIBRARY_SEARCH_PATHS:
+            - "$(inherited)"
+            - "$(SRCROOT)/build/macos-arm64-debug/lib"
+        Profile:
+          LIBRARY_SEARCH_PATHS:
+            - "$(inherited)"
+            - "$(SRCROOT)/build/macos-arm64-profile/lib"
+        Release:
+          LIBRARY_SEARCH_PATHS:
+            - "$(inherited)"
+            - "$(SRCROOT)/build/macos-arm64-release/lib"
+    dependencies:
+      - sdk: Metal.framework
+      - sdk: MetalFX.framework
+      - sdk: QuartzCore.framework
+      - sdk: AudioToolbox.framework
+      - sdk: CoreAudio.framework
+      - sdk: Accelerate.framework
+      - sdk: GameController.framework
+      - sdk: CoreHaptics.framework
+      - sdk: UniformTypeIdentifiers.framework
+
+  XMetalAppTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: tests/integration
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.xmetal.emulator.tests
+        GENERATE_INFOPLIST_FILE: YES
+        CODE_SIGN_ENTITLEMENTS: ""
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/X-Metal.app/Contents/MacOS/X-Metal"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+        SWIFT_INCLUDE_PATHS:
+          - "$(inherited)"
+          - "$(SRCROOT)/include/xmetal/bridge"
+        HEADER_SEARCH_PATHS:
+          - "$(inherited)"
+          - "$(SRCROOT)/include"
+    dependencies:
+      - target: XMetalApp
+
+schemes:
+  XMetalApp:
+    build:
+      targets:
+        XMetalApp: all
+        XMetalAppTests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      gatherCoverageData: true
+      targets:
+        - XMetalAppTests
+    profile:
+      config: Profile
+    archive:
+      config: Release
