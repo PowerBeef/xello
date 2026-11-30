@@ -1,0 +1,15 @@
+[submodule "third_party/catch2"]
+	path = third_party/catch2
+	url = https://github.com/catchorg/Catch2.git
+[submodule "third_party/spdlog"]
+	path = third_party/spdlog
+	url = https://github.com/gabime/spdlog.git
+[submodule "third_party/tomlplusplus"]
+	path = third_party/tomlplusplus
+	url = https://github.com/marzer/tomlplusplus.git
+[submodule "third_party/tlsf"]
+	path = third_party/tlsf
+	url = https://github.com/mattconte/tlsf.git
+[submodule "third_party/xbyak_aarch64"]
+	path = third_party/xbyak_aarch64
+	url = https://github.com/fujitsu/xbyak_aarch64.git
