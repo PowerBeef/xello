@@ -39,7 +39,7 @@ struct Metal4ContextConfig {
   // Total size of the shared constant/index staging ring buffer (divided across frames-in-flight).
   std::size_t constant_ring_bytes = 16ULL * 1024ULL * 1024ULL;
   // Number of lightweight texture descriptor slots in MTLTextureViewPool.
-  std::uint32_t texture_view_pool_capacity = 256U;
+  std::uint32_t texture_view_pool_capacity = 4096U;
   // Maximum buffer/texture/sampler binding counts in MTL4ArgumentTable.
   std::uint32_t max_buffer_bindings = 31U;
   std::uint32_t max_texture_bindings = 128U;

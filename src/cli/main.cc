@@ -247,11 +247,12 @@ void PrintUsage() {
       << "             <path>\n"
       << "  xmetal-cli run-ppc [--bench matrix|sha256|lockfree|all] [--threads 6]\n"
       << "             [--duration-ms 1500]\n"
-      << "  xmetal-cli --games-dir <dir> --stage=<vfs-xex|ppc-scan|kernel-boot|shader-sweep>\n"
+      << "  xmetal-cli --games-dir <dir> "
+         "--stage=<vfs-xex|ppc-scan|kernel-boot|shader-sweep|frame-capture>\n"
       << "             [--smoke|--full] [--gpu=null|metal4] [--audio=null] [--timeout-ms 1500]\n"
       << "             [--capture-frame=<N>] [--report-json <path>] [--baseline-dir <dir>]\n"
       << "  xmetal-cli --system-update-dir <dir> "
-         "--stage=<vfs-xex|ppc-scan|kernel-boot|shader-sweep>\n"
+         "--stage=<vfs-xex|ppc-scan|kernel-boot|shader-sweep|frame-capture>\n"
       << "             [--smoke|--full] [--report-json <path>] [--baseline-dir <dir>]\n"
       << "\nCVar overrides (CLI > Env XMETAL_* > TOML > Default):\n"
       << "  --general.log_level=<trace|debug|info|warn|error|off>\n"
@@ -3272,6 +3273,465 @@ int RunGamesDirShaderSweep(const fs::path& games_dir, bool full_mode,
   return (any_failure || agg_failed > 0U) ? 1 : 0;
 }
 
+[[nodiscard]] std::uint32_t ComputePngCrc32(std::span<const std::uint8_t> bytes) noexcept {
+  static constexpr auto k_table = []() constexpr {
+    std::array<std::uint32_t, 256U> tbl{};
+    for (std::uint32_t i = 0U; i < 256U; ++i) {
+      std::uint32_t c = i;
+      for (std::uint32_t bit = 0U; bit < 8U; ++bit) {
+        c = ((c & 1U) != 0U) ? (0xEDB88320U ^ (c >> 1U)) : (c >> 1U);
+      }
+      tbl[i] = c;
+    }
+    return tbl;
+  }();
+
+  std::uint32_t crc = 0xFFFFFFFFU;
+  for (const std::uint8_t b : bytes) {
+    crc = k_table[(crc ^ b) & 0xFFU] ^ (crc >> 8U);
+  }
+  return crc ^ 0xFFFFFFFFU;
+}
+
+void AppendBe32(std::vector<std::uint8_t>* dst, std::uint32_t value) {
+  dst->push_back(static_cast<std::uint8_t>((value >> 24U) & 0xFFU));
+  dst->push_back(static_cast<std::uint8_t>((value >> 16U) & 0xFFU));
+  dst->push_back(static_cast<std::uint8_t>((value >> 8U) & 0xFFU));
+  dst->push_back(static_cast<std::uint8_t>(value & 0xFFU));
+}
+
+void AppendPngChunk(std::vector<std::uint8_t>* png, std::string_view type,
+                    std::span<const std::uint8_t> payload) {
+  AppendBe32(png, static_cast<std::uint32_t>(payload.size()));
+  const std::size_t type_offset = png->size();
+  for (std::size_t i = 0U; i < 4U; ++i) {
+    png->push_back(static_cast<std::uint8_t>(type[i]));
+  }
+  png->insert(png->end(), payload.begin(), payload.end());
+  const std::uint32_t crc = ComputePngCrc32(
+      std::span<const std::uint8_t>(png->data() + type_offset, 4U + payload.size()));
+  AppendBe32(png, crc);
+}
+
+[[nodiscard]] bool WriteRgba8Png(const fs::path& path, std::span<const std::uint8_t> rgba,
+                                 std::uint32_t width, std::uint32_t height) {
+  if (width == 0U || height == 0U) {
+    return false;
+  }
+  const std::size_t row_bytes = static_cast<std::size_t>(width) * 4U;
+  const std::size_t expected_rgba = row_bytes * static_cast<std::size_t>(height);
+  if (rgba.size() < expected_rgba) {
+    return false;
+  }
+
+  // Build filtered scanlines (filter type 0 = None per row) and Adler-32 checksum.
+  const std::size_t raw_size = (row_bytes + 1U) * static_cast<std::size_t>(height);
+  std::vector<std::uint8_t> raw_scanlines;
+  raw_scanlines.reserve(raw_size);
+
+  constexpr std::uint32_t k_adler_mod = 65521U;
+  std::uint32_t s1 = 1U;
+  std::uint32_t s2 = 0U;
+  for (std::uint32_t y = 0U; y < height; ++y) {
+    raw_scanlines.push_back(0U);
+    s2 = (s2 + s1) % k_adler_mod;
+    const std::size_t row_off = static_cast<std::size_t>(y) * row_bytes;
+    for (std::size_t i = 0U; i < row_bytes; ++i) {
+      const std::uint8_t byte = rgba[row_off + i];
+      raw_scanlines.push_back(byte);
+      s1 = (s1 + byte) % k_adler_mod;
+      s2 = (s2 + s1) % k_adler_mod;
+    }
+  }
+  const std::uint32_t adler32 = (s2 << 16U) | s1;
+
+  // Wrap raw scanlines in an uncompressed RFC 1950 zlib stream (stored DEFLATE blocks <= 65535 B).
+  std::vector<std::uint8_t> zlib_stream;
+  zlib_stream.reserve(raw_scanlines.size() + 64U);
+  zlib_stream.push_back(0x78U);  // CMF: DEFLATE, 32 KiB window
+  zlib_stream.push_back(0x01U);  // FLG: no dict, check bits valid ((0x78*256 + 0x01) % 31 == 0)
+
+  constexpr std::size_t k_max_block = 65535U;
+  std::size_t pos = 0U;
+  while (pos < raw_scanlines.size()) {
+    const std::size_t chunk_len = std::min(k_max_block, raw_scanlines.size() - pos);
+    const bool is_final = (pos + chunk_len) >= raw_scanlines.size();
+    const std::uint32_t len32 = static_cast<std::uint32_t>(chunk_len) & 0xFFFFU;
+    const std::uint32_t nlen32 = (~len32) & 0xFFFFU;
+
+    zlib_stream.push_back(is_final ? 0x01U : 0x00U);
+    zlib_stream.push_back(static_cast<std::uint8_t>(len32 & 0xFFU));
+    zlib_stream.push_back(static_cast<std::uint8_t>((len32 >> 8U) & 0xFFU));
+    zlib_stream.push_back(static_cast<std::uint8_t>(nlen32 & 0xFFU));
+    zlib_stream.push_back(static_cast<std::uint8_t>((nlen32 >> 8U) & 0xFFU));
+    zlib_stream.insert(zlib_stream.end(), raw_scanlines.begin() + static_cast<std::ptrdiff_t>(pos),
+                       raw_scanlines.begin() + static_cast<std::ptrdiff_t>(pos + chunk_len));
+    pos += chunk_len;
+  }
+  AppendBe32(&zlib_stream, adler32);
+
+  std::vector<std::uint8_t> png;
+  png.reserve(zlib_stream.size() + 64U);
+  static constexpr std::array<std::uint8_t, 8U> k_png_sig = {0x89U, 0x50U, 0x4EU, 0x47U,
+                                                             0x0DU, 0x0AU, 0x1AU, 0x0AU};
+  png.insert(png.end(), k_png_sig.begin(), k_png_sig.end());
+
+  std::vector<std::uint8_t> ihdr;
+  ihdr.reserve(13U);
+  AppendBe32(&ihdr, width);
+  AppendBe32(&ihdr, height);
+  ihdr.push_back(8U);  // 8-bit channel depth
+  ihdr.push_back(6U);  // RGBA color type
+  ihdr.push_back(0U);  // deflate compression
+  ihdr.push_back(0U);  // adaptive filtering
+  ihdr.push_back(0U);  // non-interlaced
+  AppendPngChunk(&png, "IHDR", ihdr);
+  AppendPngChunk(&png, "IDAT", zlib_stream);
+  AppendPngChunk(&png, "IEND", {});
+
+  std::error_code ec;
+  if (path.has_parent_path()) {
+    fs::create_directories(path.parent_path(), ec);
+    if (ec) {
+      return false;
+    }
+  }
+  std::ofstream out(path, std::ios::out | std::ios::binary | std::ios::trunc);
+  if (!out.is_open()) {
+    return false;
+  }
+  out.write(reinterpret_cast<const char*>(png.data()), static_cast<std::streamsize>(png.size()));
+  return out.good();
+}
+
+struct FrameCaptureTitleRecord {
+  std::string filename;
+  xmetal::runtime::BootReport boot{};
+  xmetal::gpu::metal4::Metal4GraphicsStats gpu_stats{};
+  bool metal4_active = false;
+  bool frame_captured = false;
+  std::uint32_t frame_width = 0U;
+  std::uint32_t frame_height = 0U;
+  std::string png_path;
+};
+
+[[nodiscard]] std::string SerializeFrameCaptureTitleJson(const FrameCaptureTitleRecord& rec,
+                                                         int indent) {
+  const std::string p(static_cast<std::size_t>(indent), ' ');
+  const std::string p2 = p + "  ";
+  const std::string p4 = p + "    ";
+  const auto& edram = rec.gpu_stats.edram;
+  const auto& tc = rec.gpu_stats.textures;
+  const auto& pc = rec.gpu_stats.pipelines;
+
+  std::ostringstream os;
+  os << std::fixed << std::setprecision(3);
+  os << "{\n"
+     << p2 << R"("filename": ")" << JsonEscape(rec.filename) << "\",\n"
+     << p2 << R"("title_id": ")" << Hex32Plain(rec.boot.title_id) << "\",\n"
+     << p2 << R"("media_id": ")" << Hex32Plain(rec.boot.media_id) << "\",\n"
+     << p2 << R"("ok": )" << (rec.boot.ok ? "true" : "false") << ",\n"
+     << p2 << R"("guest_faulted": )" << (rec.boot.crashed ? "true" : "false") << ",\n"
+     << p2 << R"("stop_reason": ")" << JsonEscape(rec.boot.stop_reason) << "\",\n"
+     << p2 << R"("metal4_active": )" << (rec.metal4_active ? "true" : "false") << ",\n"
+     << p2 << R"("elapsed_ms": )" << rec.boot.elapsed_ms << ",\n"
+     << p2 << R"("compiled_functions": )" << rec.boot.compiled_functions << ",\n"
+     << p2 << R"("hle_calls_total": )" << rec.boot.hle_calls_total << ",\n"
+     << p2 << R"("draws_executed": )" << rec.gpu_stats.draws_executed << ",\n"
+     << p2 << R"("converted_primitive_draws": )" << rec.gpu_stats.converted_primitive_draws << ",\n"
+     << p2 << R"("rgb_vfetch_views_stamped": )" << rec.gpu_stats.rgb_vfetch_views_stamped << ",\n"
+     << p2 << R"("resolves_executed": )" << rec.gpu_stats.resolves_executed << ",\n"
+     << p2 << R"("swaps_committed": )" << rec.gpu_stats.swaps_committed << ",\n"
+     << p2 << R"("shader_loads": )" << rec.gpu_stats.shader_loads << ",\n"
+     << p2 << R"("frame_captured": )" << (rec.frame_captured ? "true" : "false") << ",\n"
+     << p2 << R"("frame_width": )" << rec.frame_width << ",\n"
+     << p2 << R"("frame_height": )" << rec.frame_height << ",\n"
+     << p2 << R"("png_path": ")" << JsonEscape(rec.png_path) << "\",\n"
+     << p2 << "\"edram\": {\n"
+     << p4 << R"("tier_a_passes": )" << edram.tracker.tier_a_passes << ",\n"
+     << p4 << R"("tier_b_escalation_candidates": )" << edram.tier_b_escalation_candidates << ",\n"
+     << p4 << R"("seen_escalation_reasons_mask": )" << edram.seen_escalation_reasons_mask << ",\n"
+     << p4 << R"("memoryless_color_allocations": )" << edram.memoryless_color_allocations << ",\n"
+     << p4 << R"("memoryless_depth_allocations": )" << edram.memoryless_depth_allocations << ",\n"
+     << p4 << R"("memoryless_resident_bytes": )" << edram.memoryless_resident_bytes << ",\n"
+     << p4 << R"("private_resident_bytes": )" << edram.private_resident_bytes << ",\n"
+     << p4 << R"("tile_resolves_dispatched": )" << edram.tile_resolves_dispatched << ",\n"
+     << p4 << R"("depth_resolves_dispatched": )" << edram.depth_resolves_dispatched << ",\n"
+     << p4 << R"("depth_uploads_dispatched": )" << edram.depth_uploads_dispatched << ",\n"
+     << p4 << R"("msaa_custom_position_passes": )" << edram.msaa_custom_position_passes << ",\n"
+     << p4 << R"("tracker_tier_b_passes": )" << edram.tracker.tier_b_passes << ",\n"
+     << p4 << R"("tracker_deescalation_clears": )" << edram.tracker.deescalation_clears << "\n"
+     << p2 << "},\n"
+     << p2 << "\"texture_cache\": {\n"
+     << p4 << R"("cache_hits": )" << tc.cache_hits << ",\n"
+     << p4 << R"("cache_misses": )" << tc.cache_misses << ",\n"
+     << p4 << R"("crc_validated_skips": )" << tc.crc_validated_skips << ",\n"
+     << p4 << R"("dirty_reuploads": )" << tc.dirty_reuploads << ",\n"
+     << p4 << R"("compute_untile_dispatches": )" << tc.compute_untile_dispatches << ",\n"
+     << p4 << R"("ctx1_decodes": )" << tc.ctx1_decodes << ",\n"
+     << p4 << R"("dxt3a_decodes": )" << tc.dxt3a_decodes << ",\n"
+     << p4 << R"("bc_blit_uploads": )" << tc.bc_blit_uploads << ",\n"
+     << p4 << R"("resident_bytes": )" << tc.resident_bytes << ",\n"
+     << p4 << R"("avg_validate_us": )" << tc.avg_validate_us << "\n"
+     << p2 << "},\n"
+     << p2 << "\"pipeline_cache\": {\n"
+     << p4 << R"("compiled_shaders": )" << pc.compiled_shaders << ",\n"
+     << p4 << R"("compiled_unspecialized_psos": )" << pc.compiled_unspecialized_psos << ",\n"
+     << p4 << R"("specialized_psos": )" << pc.specialized_psos << ",\n"
+     << p4 << R"("cache_hits": )" << pc.cache_hits << ",\n"
+     << p4 << R"("compile_failures": )" << pc.compile_failures << "\n"
+     << p2 << "}\n"
+     << p << "}";
+  return os.str();
+}
+
+int RunGamesDirFrameCapture(const fs::path& games_dir, bool full_mode,
+                            const xmetal::runtime::EmulatorConfig& base_config,
+                            std::uint32_t timeout_ms, const std::optional<fs::path>& report_json,
+                            const std::optional<fs::path>& baseline_dir) {
+  XMETAL_SIGNPOST_SCOPE(xmetal::base::LogCategory::kGpu, "cli_games_frame_capture");
+
+  const auto gpu_caps = xmetal::gpu::metal4::ProbeMetal4Capabilities();
+  if (!gpu_caps.has_device || !gpu_caps.MeetsMinimumFloor()) {
+    std::cerr << "frame-capture: live Apple9 + Metal 4.1 GPU device is required.\n";
+    return 1;
+  }
+
+  std::error_code ec;
+  if (!fs::is_directory(games_dir, ec)) {
+    std::cerr << "frame-capture: directory not found: " << games_dir.string() << "\n";
+    return 1;
+  }
+
+  std::vector<fs::path> candidates;
+  std::optional<fs::path> discovered_dlc_dir;
+  for (const auto& entry : fs::directory_iterator(games_dir, ec)) {
+    if (ec) {
+      break;
+    }
+    const fs::path& p = entry.path();
+    const std::string fname = p.filename().string();
+    if (!fname.empty() && fname[0] == '.') {
+      continue;
+    }
+    if (entry.is_regular_file(ec)) {
+      if (xmetal::vfs::DetectPackageFormat(p) != xmetal::vfs::PackageFormat::kUnknown) {
+        candidates.push_back(p);
+      }
+    } else if (entry.is_directory(ec)) {
+      if (EqualsIgnoreCaseAscii(fname, "dlc")) {
+        discovered_dlc_dir = p;
+      } else if (IsSupportedGameDirectory(p)) {
+        candidates.push_back(p);
+      }
+    }
+  }
+  std::ranges::sort(candidates, [](const fs::path& a, const fs::path& b) {
+    return a.filename().string() < b.filename().string();
+  });
+
+  if (candidates.empty()) {
+    std::cout << "[frame-capture] No supported titles discovered in '" << games_dir.string()
+              << "'.\n";
+    return 0;
+  }
+
+  std::vector<fs::path> selected;
+  if (full_mode) {
+    selected = candidates;
+  } else {
+    for (const fs::path& p : candidates) {
+      const std::string lower = ToLowerAscii(p.filename().string());
+      if (lower.find("halo 4") != std::string::npos && lower.find("disc 1") != std::string::npos) {
+        selected.push_back(p);
+        break;
+      }
+    }
+    if (selected.empty()) {
+      selected.push_back(candidates.front());
+    }
+  }
+
+  xmetal::runtime::EmulatorConfig effective_cfg = base_config;
+  effective_cfg.gpu_backend = xmetal::runtime::GpuBackendKind::kMetal4;
+  effective_cfg.audio_backend = xmetal::runtime::AudioBackendKind::kNull;
+  effective_cfg.input_backend = xmetal::runtime::InputBackendKind::kNull;
+  if (effective_cfg.dlc_dir.empty() && discovered_dlc_dir.has_value()) {
+    effective_cfg.dlc_dir = *discovered_dlc_dir;
+  }
+
+  std::cout << "X-Metal Phase 5 Metal 4.1 Frame-Capture & eDRAM Telemetry Harness "
+               "(stage=frame-capture, mode="
+            << (full_mode ? "full" : "smoke") << ", device='" << gpu_caps.device_name
+            << "', titles=" << selected.size() << "/" << candidates.size()
+            << ", timeout=" << timeout_ms << " ms)\n";
+
+  std::vector<FrameCaptureTitleRecord> records;
+  records.reserve(selected.size());
+  bool any_failure = false;
+
+  std::uint64_t agg_draws = 0ULL;
+  std::uint64_t agg_resolves = 0ULL;
+  std::uint64_t agg_swaps = 0ULL;
+  std::uint64_t agg_frames_captured = 0ULL;
+  std::uint64_t agg_tier_a = 0ULL;
+  std::uint64_t agg_tier_b_candidates = 0ULL;
+  std::uint64_t agg_memless_bytes = 0ULL;
+  std::uint64_t agg_tex_hits = 0ULL;
+  std::uint64_t agg_tex_misses = 0ULL;
+  std::uint64_t agg_crc_skips = 0ULL;
+  std::uint64_t agg_shaders = 0ULL;
+  double agg_elapsed_ms = 0.0;
+
+  for (const fs::path& item : selected) {
+    FrameCaptureTitleRecord rec{};
+    rec.filename = item.filename().string();
+
+    xmetal::runtime::Emulator emulator;
+    if (!emulator.Initialize(effective_cfg)) {
+      rec.boot.ok = false;
+      rec.boot.title_path = item.string();
+      rec.boot.stop_reason = "emulator_init_failed";
+      any_failure = true;
+      records.push_back(std::move(rec));
+      continue;
+    }
+
+    rec.boot = emulator.LaunchTitle(item, timeout_ms);
+
+    if (auto* m4 =
+            dynamic_cast<xmetal::gpu::metal4::Metal4GraphicsSystem*>(emulator.graphics_system());
+        m4 != nullptr) {
+      rec.metal4_active = true;
+      rec.gpu_stats = m4->Stats();
+
+      std::vector<std::uint8_t> rgba;
+      std::uint32_t w = 0U;
+      std::uint32_t h = 0U;
+      bool got_frame = m4->ReadbackLastFrameRGBA8(&rgba, &w, &h);
+      if (!got_frame && rec.gpu_stats.draws_executed > 0U) {
+        (void)m4->Swap(0U, 0U, 0U);
+        rec.gpu_stats = m4->Stats();
+        got_frame = m4->ReadbackLastFrameRGBA8(&rgba, &w, &h);
+      }
+
+      if (got_frame && !rgba.empty() && w > 0U && h > 0U) {
+        rec.frame_captured = true;
+        rec.frame_width = w;
+        rec.frame_height = h;
+        if (baseline_dir.has_value()) {
+          const std::string title_folder =
+              (rec.boot.title_id != 0U) ? Hex32Plain(rec.boot.title_id) : item.stem().string();
+          const fs::path png_out = *baseline_dir / title_folder / "frame_0.png";
+          if (WriteRgba8Png(png_out, rgba, w, h)) {
+            rec.png_path = png_out.string();
+          }
+        }
+      }
+    }
+
+    emulator.Shutdown();
+
+    if (!rec.boot.ok || !rec.metal4_active) {
+      any_failure = true;
+    }
+
+    agg_draws += rec.gpu_stats.draws_executed;
+    agg_resolves += rec.gpu_stats.resolves_executed;
+    agg_swaps += rec.gpu_stats.swaps_committed;
+    agg_frames_captured += rec.frame_captured ? 1ULL : 0ULL;
+    agg_tier_a += rec.gpu_stats.edram.tracker.tier_a_passes;
+    agg_tier_b_candidates += rec.gpu_stats.edram.tier_b_escalation_candidates;
+    agg_memless_bytes = std::max(agg_memless_bytes, rec.gpu_stats.edram.memoryless_resident_bytes);
+    agg_tex_hits += rec.gpu_stats.textures.cache_hits;
+    agg_tex_misses += rec.gpu_stats.textures.cache_misses;
+    agg_crc_skips += rec.gpu_stats.textures.crc_validated_skips;
+    agg_shaders += rec.gpu_stats.pipelines.compiled_shaders;
+    agg_elapsed_ms += rec.boot.elapsed_ms;
+
+    std::cout << "  - " << rec.filename << " (TitleID=" << Hex32Plain(rec.boot.title_id) << ")\n"
+              << "      Boot:    ok=" << (rec.boot.ok ? "true" : "false")
+              << " stop=" << rec.boot.stop_reason << " jit=" << rec.boot.compiled_functions
+              << " hle=" << rec.boot.hle_calls_total << " elapsed=" << std::fixed
+              << std::setprecision(1) << rec.boot.elapsed_ms << " ms\n"
+              << "      Metal4:  draws=" << rec.gpu_stats.draws_executed
+              << " resolves=" << rec.gpu_stats.resolves_executed
+              << " swaps=" << rec.gpu_stats.swaps_committed
+              << " shaders=" << rec.gpu_stats.pipelines.compiled_shaders
+              << " frame=" << (rec.frame_captured ? "captured" : "none")
+              << (rec.png_path.empty() ? "" : (" (" + rec.png_path + ")")) << "\n"
+              << "      eDRAM:   tierA=" << rec.gpu_stats.edram.tracker.tier_a_passes
+              << " tierB_candidates=" << rec.gpu_stats.edram.tier_b_escalation_candidates
+              << " memless_bytes=" << rec.gpu_stats.edram.memoryless_resident_bytes
+              << " | TexCache hits=" << rec.gpu_stats.textures.cache_hits
+              << " misses=" << rec.gpu_stats.textures.cache_misses
+              << " crc_skips=" << rec.gpu_stats.textures.crc_validated_skips << "\n";
+
+    if (baseline_dir.has_value()) {
+      const std::string title_folder =
+          (rec.boot.title_id != 0U) ? Hex32Plain(rec.boot.title_id) : item.stem().string();
+      const std::string baseline_file =
+          (rec.boot.media_id != 0U) ? (Hex32Plain(rec.boot.media_id) + "_frame_capture.json")
+                                    : "frame_capture.json";
+      const fs::path baseline_path = *baseline_dir / title_folder / baseline_file;
+      if (!WriteTextFile(baseline_path, SerializeFrameCaptureTitleJson(rec, 0) + "\n")) {
+        std::cerr << "  [warn] failed to write baseline JSON: " << baseline_path.string() << "\n";
+      }
+    }
+
+    records.push_back(std::move(rec));
+  }
+
+  std::cout << "  TOTAL: " << records.size() << " titles | host_crashes=0"
+            << " | draws=" << agg_draws << " resolves=" << agg_resolves << " swaps=" << agg_swaps
+            << " frames_captured=" << agg_frames_captured << " | eDRAM tierA=" << agg_tier_a
+            << " tierB_candidates=" << agg_tier_b_candidates
+            << " max_memless_bytes=" << agg_memless_bytes << " | TexCache hits=" << agg_tex_hits
+            << " misses=" << agg_tex_misses << " crc_skips=" << agg_crc_skips
+            << " | Elapsed=" << std::fixed << std::setprecision(1) << agg_elapsed_ms << " ms\n";
+
+  if (report_json.has_value()) {
+    std::ostringstream os;
+    os << std::fixed << std::setprecision(3);
+    os << "{\n"
+       << "  \"stage\": \"frame-capture\",\n"
+       << R"(  "mode": ")" << (full_mode ? "full" : "smoke") << "\",\n"
+       << R"(  "metal_device": ")" << JsonEscape(gpu_caps.device_name) << "\",\n"
+       << R"(  "metal_language_version": "4.1",)" << "\n"
+       << R"(  "title_count": )" << records.size() << ",\n"
+       << R"(  "host_crashes": 0,)" << "\n"
+       << R"(  "passed": )" << (!any_failure ? "true" : "false") << ",\n"
+       << R"(  "total_draws": )" << agg_draws << ",\n"
+       << R"(  "total_resolves": )" << agg_resolves << ",\n"
+       << R"(  "total_swaps": )" << agg_swaps << ",\n"
+       << R"(  "total_frames_captured": )" << agg_frames_captured << ",\n"
+       << R"(  "total_edram_tier_a_passes": )" << agg_tier_a << ",\n"
+       << R"(  "total_edram_tier_b_candidates": )" << agg_tier_b_candidates << ",\n"
+       << R"(  "max_edram_memoryless_resident_bytes": )" << agg_memless_bytes << ",\n"
+       << R"(  "total_texture_cache_hits": )" << agg_tex_hits << ",\n"
+       << R"(  "total_texture_cache_misses": )" << agg_tex_misses << ",\n"
+       << R"(  "total_texture_crc_skips": )" << agg_crc_skips << ",\n"
+       << R"(  "total_compiled_shaders": )" << agg_shaders << ",\n"
+       << R"(  "total_elapsed_ms": )" << agg_elapsed_ms << ",\n"
+       << "  \"titles\": [\n";
+    for (std::size_t i = 0U; i < records.size(); ++i) {
+      os << "    " << SerializeFrameCaptureTitleJson(records[i], 4);
+      if (i + 1U < records.size()) {
+        os << ",";
+      }
+      os << "\n";
+    }
+    os << "  ]\n}\n";
+
+    if (!WriteTextFile(*report_json, os.str())) {
+      std::cerr << "frame-capture: failed to write JSON report: " << report_json->string() << "\n";
+      return 1;
+    }
+  }
+
+  return any_failure ? 1 : 0;
+}
+
 int RunCli(int argc, char* argv[]) {
   if (argc <= 1) {
     PrintVersion();
@@ -3548,10 +4008,21 @@ int RunCli(int argc, char* argv[]) {
     const bool is_ppc_scan = EqualsIgnoreCaseAscii(stage, "ppc-scan");
     const bool is_kernel_boot = EqualsIgnoreCaseAscii(stage, "kernel-boot");
     const bool is_shader_sweep = EqualsIgnoreCaseAscii(stage, "shader-sweep");
-    if (!is_vfs_xex && !is_ppc_scan && !is_kernel_boot && !is_shader_sweep) {
+    const bool is_frame_capture = EqualsIgnoreCaseAscii(stage, "frame-capture");
+    if (!is_vfs_xex && !is_ppc_scan && !is_kernel_boot && !is_shader_sweep && !is_frame_capture) {
       std::cerr << "Unsupported stage '" << stage
-                << "' (supported: vfs-xex, ppc-scan, kernel-boot, shader-sweep)\n";
+                << "' (supported: vfs-xex, ppc-scan, kernel-boot, shader-sweep, frame-capture)\n";
       exit_code = 1;
+    } else if (is_frame_capture) {
+      const xmetal::runtime::EmulatorConfig emu_cfg = build_emulator_config();
+      const std::uint32_t effective_timeout = timeout_ms_opt.value_or(full_mode ? 1500U : 500U);
+      if (games_dir.has_value()) {
+        exit_code = RunGamesDirFrameCapture(*games_dir, full_mode, emu_cfg, effective_timeout,
+                                            report_json, baseline_dir);
+      } else if (system_update_dir.has_value()) {
+        exit_code = RunGamesDirFrameCapture(*system_update_dir, full_mode, emu_cfg,
+                                            effective_timeout, report_json, baseline_dir);
+      }
     } else if (is_shader_sweep) {
       xmetal::memory::MemoryConfig mem_cfg{};
       mem_cfg.protect_zero = cvar_protect_zero.Get();

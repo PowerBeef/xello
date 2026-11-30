@@ -2064,6 +2064,314 @@ TEST_CASE("Texture fetch dword_2 hardware bitfields & slot dimension resolution"
         std::string::npos);
 }
 
+TEST_CASE("Phase 5: Metal 4.1 read-only RGB texture_buffer vfetch & alignment fallback",
+          "[gpu][ucode]") {
+  // Build a vertex shader combining:
+  //   - slot 0: tightly packed 3-component FMT_32_32_32_FLOAT (stride=3, offset=0, exp_adjust=-2,
+  //             rounded index, swizzle zyx1) -> MUST use read-only texture_buffer [[texture(32)]]
+  //   - slot 1: interleaved 3-component FMT_32_32_32_FLOAT (stride=6, offset=3)
+  //             -> MUST use read-only texture_buffer [[texture(33)]] with elem = vidx * 2 + (1)
+  //   - slot 2: 4-component FMT_32_32_32_32_FLOAT (stride=4, offset=0)
+  //             -> MUST stay on raw guest_ram pull-model
+  //   - slot 3: unaligned 3-component FMT_32_32_32_FLOAT (stride=5, offset=1)
+  //             -> MUST cleanly fall back to raw guest_ram pull-model
+  UcodeProgramBuilder b;
+
+  VertexFetchInstruction vf0{};
+  vf0.src_reg = 0U;
+  vf0.dst_reg = 1U;
+  vf0.const_index = 0U;
+  vf0.const_index_sel = 0U;  // slot 0
+  vf0.format = VertexFormat::k32_32_32Float;
+  vf0.stride = 3U;
+  vf0.offset = 0;
+  vf0.is_index_rounded = true;
+  vf0.exp_adjust = -2;
+  vf0.dst_swiz = EncodeFetchDstSwizzle(
+      {SwizzleChannel::kZ, SwizzleChannel::kY, SwizzleChannel::kX, SwizzleChannel::kOne});
+  const std::uint32_t s_vf = b.AddVFetchSlot(vf0);
+
+  VertexFetchInstruction vf1{};
+  vf1.src_reg = 0U;
+  vf1.dst_reg = 2U;
+  vf1.const_index = 0U;
+  vf1.const_index_sel = 1U;  // slot 1
+  vf1.format = VertexFormat::k32_32_32Float;
+  vf1.stride = 6U;
+  vf1.offset = 3;
+  b.AddVFetchSlot(vf1);
+
+  VertexFetchInstruction vf2{};
+  vf2.src_reg = 0U;
+  vf2.dst_reg = 3U;
+  vf2.const_index = 0U;
+  vf2.const_index_sel = 2U;  // slot 2
+  vf2.format = VertexFormat::k32_32_32_32Float;
+  vf2.stride = 4U;
+  vf2.offset = 0;
+  b.AddVFetchSlot(vf2);
+
+  VertexFetchInstruction vf3{};
+  vf3.src_reg = 0U;
+  vf3.dst_reg = 4U;
+  vf3.const_index = 1U;
+  vf3.const_index_sel = 0U;  // slot 3
+  vf3.format = VertexFormat::k32_32_32Float;
+  vf3.stride = 5U;
+  vf3.offset = 1;
+  b.AddVFetchSlot(vf3);
+
+  const std::uint32_t s_alu = b.AddAluSlot(AluInstruction{
+      .vector_opc = AluVectorOpcode::kAdd,
+      .vector_dest = 1U,
+      .vector_write_mask = 0xFU,
+      .src_reg = {1U, 2U, 0U},
+  });
+  b.AddAluSlot(AluInstruction{
+      .vector_opc = AluVectorOpcode::kAdd,
+      .vector_dest = 3U,
+      .vector_write_mask = 0xFU,
+      .src_reg = {3U, 4U, 0U},
+  });
+  b.AddAluSlot(AluInstruction{
+      .vector_opc = AluVectorOpcode::kAdd,
+      .vector_dest = static_cast<std::uint8_t>(export_position),
+      .vector_write_mask = 0xFU,
+      .export_data = true,
+      .src_reg = {1U, 3U, 0U},
+  });
+
+  b.AddCf(ControlFlowInstruction{
+      .opcode = ControlFlowOpcode::kExec,
+      .address = s_vf,
+      .count = 4U,
+      .serialize = MakeFetchSequence(4U, true),
+  });
+  b.AddCf(ControlFlowInstruction{.opcode = ControlFlowOpcode::kMarkVsFetchDone});
+  b.AddCf(ControlFlowInstruction{
+      .opcode = ControlFlowOpcode::kAlloc,
+      .alloc_type = AllocType::kPosition,
+      .alloc_size = 0U,
+  });
+  b.AddCf(ControlFlowInstruction{
+      .opcode = ControlFlowOpcode::kExecEnd,
+      .address = s_alu,
+      .count = 3U,
+  });
+
+  const std::vector<std::uint32_t> dwords = b.Build();
+
+  // Mode A: use_rgb_texture_buffers_vfetch = true.
+  EmitOptions rgb_opts{};
+  rgb_opts.use_rgb_texture_buffers_vfetch = true;
+  const CompiledShader rgb = CompileUcodeToMsl4(dwords, ShaderType::kVertex, rgb_opts);
+  REQUIRE(rgb.ok);
+  REQUIRE(rgb.rgb_vfetch_bindings.size() == 2U);
+  CHECK(rgb.rgb_vfetch_bindings[0].fetch_slot == 0U);
+  CHECK(rgb.rgb_vfetch_bindings[0].texture_index == 32U);
+  CHECK(rgb.rgb_vfetch_bindings[0].stride_dwords == 3U);
+  CHECK(rgb.rgb_vfetch_bindings[1].fetch_slot == 1U);
+  CHECK(rgb.rgb_vfetch_bindings[1].texture_index == 33U);
+  CHECK(rgb.rgb_vfetch_bindings[1].stride_dwords == 6U);
+  CHECK(rgb.rgb_vfetch_bindings[1].offset_dwords == 3);
+
+  CHECK(rgb.msl_source.find("texture_buffer<float, access::read> vfetch_rgb_0 [[texture(32)]]") !=
+        std::string::npos);
+  CHECK(rgb.msl_source.find("texture_buffer<float, access::read> vfetch_rgb_1 [[texture(33)]]") !=
+        std::string::npos);
+  CHECK(rgb.msl_source.find("vfetch_rgb_2") == std::string::npos);
+  CHECK(rgb.msl_source.find("vfetch_rgb_3") == std::string::npos);
+  CHECK(rgb.msl_source.find("access::write") == std::string::npos);
+  CHECK(rgb.msl_source.find("vfetch_rgb_0.read(") != std::string::npos);
+  CHECK(rgb.msl_source.find("vfetch_rgb_1.read(") != std::string::npos);
+  CHECK(rgb.msl_source.find("* 2 + (1)") != std::string::npos);
+  CHECK(rgb.msl_source.find("round(") != std::string::npos);
+  CHECK(rgb.msl_source.find("ldexp(") != std::string::npos);
+  CHECK(rgb.msl_source.find("xenos_vfetch_32_32_32_32_float(guest_ram") != std::string::npos);
+  CHECK(rgb.msl_source.find("xenos_vfetch_32_32_32_float(guest_ram") != std::string::npos);
+
+  // Mode B: use_rgb_texture_buffers_vfetch = false preserves 100% raw guest_ram fallback.
+  const CompiledShader raw = CompileUcodeToMsl4(dwords, ShaderType::kVertex, EmitOptions{});
+  REQUIRE(raw.ok);
+  CHECK(raw.rgb_vfetch_bindings.empty());
+  CHECK(raw.msl_source.find("texture_buffer") == std::string::npos);
+  CHECK(raw.msl_source.find("xenos_vfetch_32_32_32_float(guest_ram") != std::string::npos);
+
+  // Mode C: Pure packed 3-component stream omits raw vfetch helper boilerplate.
+  UcodeProgramBuilder pure_rgb_b;
+  VertexFetchInstruction pure_vf{};
+  pure_vf.src_reg = 0U;
+  pure_vf.dst_reg = 1U;
+  pure_vf.const_index = 0U;
+  pure_vf.format = VertexFormat::k32_32_32Float;
+  pure_vf.stride = 3U;
+  pure_vf.offset = 0;
+  const std::uint32_t p_vf = pure_rgb_b.AddVFetchSlot(pure_vf);
+  const std::uint32_t p_exp = pure_rgb_b.AddAluSlot(AluInstruction{
+      .vector_opc = AluVectorOpcode::kMax,
+      .vector_dest = static_cast<std::uint8_t>(export_position),
+      .vector_write_mask = 0xFU,
+      .export_data = true,
+      .src_reg = {1U, 1U, 0U},
+  });
+  pure_rgb_b.AddCf(ControlFlowInstruction{
+      .opcode = ControlFlowOpcode::kExec,
+      .address = p_vf,
+      .count = 1U,
+      .serialize = MakeFetchSequence(1U, true),
+  });
+  pure_rgb_b.AddCf(ControlFlowInstruction{.opcode = ControlFlowOpcode::kMarkVsFetchDone});
+  pure_rgb_b.AddCf(ControlFlowInstruction{
+      .opcode = ControlFlowOpcode::kAlloc,
+      .alloc_type = AllocType::kPosition,
+      .alloc_size = 0U,
+  });
+  pure_rgb_b.AddCf(ControlFlowInstruction{
+      .opcode = ControlFlowOpcode::kExecEnd,
+      .address = p_exp,
+      .count = 1U,
+  });
+  const CompiledShader pure_res =
+      CompileUcodeToMsl4(pure_rgb_b.Build(), ShaderType::kVertex, rgb_opts);
+  REQUIRE(pure_res.ok);
+  REQUIRE(pure_res.rgb_vfetch_bindings.size() == 1U);
+  CHECK(pure_res.msl_source.find("xenos_vfetch_32_32_32_float") == std::string::npos);
+  CHECK(pure_res.msl_source.find("vfetch_rgb_0.read(") != std::string::npos);
+}
+
+TEST_CASE("Phase 5: Apple Silicon Programmable Blending ([[color(n)]]) for 7e3, PWL & 16_EXPAND",
+          "[gpu][ucode]") {
+  // Build an MRT pixel shader writing oColor0, oColor1, oColor2, oColor3.
+  UcodeProgramBuilder ps_b;
+  const std::uint32_t s_exp = ps_b.AddAluSlot(AluInstruction{
+      .vector_opc = AluVectorOpcode::kAdd,
+      .vector_dest = 0U,
+      .vector_write_mask = 0xFU,
+      .export_data = true,
+      .src_reg = {0U, 0U, 0U},
+      .src_is_const = {false, true, false},
+  });
+  ps_b.AddAluSlot(AluInstruction{
+      .vector_opc = AluVectorOpcode::kMul,
+      .vector_dest = 1U,
+      .vector_write_mask = 0xFU,
+      .export_data = true,
+      .src_reg = {0U, 1U, 0U},
+      .src_is_const = {false, true, false},
+  });
+  ps_b.AddAluSlot(AluInstruction{
+      .vector_opc = AluVectorOpcode::kAdd,
+      .vector_dest = 2U,
+      .vector_write_mask = 0xFU,
+      .export_data = true,
+      .src_reg = {0U, 2U, 0U},
+      .src_is_const = {false, true, false},
+  });
+  ps_b.AddAluSlot(AluInstruction{
+      .vector_opc = AluVectorOpcode::kMax,
+      .vector_dest = 3U,
+      .vector_write_mask = 0xFU,
+      .export_data = true,
+      .src_reg = {0U, 0U, 0U},
+  });
+  ps_b.AddCf(ControlFlowInstruction{
+      .opcode = ControlFlowOpcode::kAlloc,
+      .alloc_type = AllocType::kInterpolators,
+      .alloc_size = 0U,
+  });
+  ps_b.AddCf(ControlFlowInstruction{
+      .opcode = ControlFlowOpcode::kExecEnd,
+      .address = s_exp,
+      .count = 4U,
+  });
+
+  const std::vector<std::uint32_t> ps_dwords = ps_b.Build();
+
+  // Verify PackEdramBlendControl helper & EffectiveEdramBlendMode bounds check.
+  const std::uint32_t packed_ctrl = PackEdramBlendControl(true, 6U, 0U, 7U, 1U, 0U, 0U);
+  CHECK((packed_ctrl & edram_blend_control_enable_bit) != 0U);
+  CHECK((packed_ctrl & 0x1FU) == 6U);
+  CHECK(((packed_ctrl >> 8U) & 0x1FU) == 7U);
+  CHECK(EmitOptions{}.EffectiveEdramBlendMode(4U) == EdramBlendMode::kNone);
+
+  SECTION("7e3 clamp/quantize with programmable [[color(0)]] Tile Memory read") {
+    EmitOptions opts{};
+    opts.edram_blend_mode = EdramBlendMode::k7e3ClampQuantize;
+    opts.edram_blend_rt_mask = 0x1U;  // RT0 only
+    opts.enable_programmable_blend_read = true;
+    const CompiledShader res = CompileUcodeToMsl4(ps_dwords, ShaderType::kPixel, opts);
+    REQUIRE(res.ok);
+    CHECK(res.programmable_blend_rt_mask == 0x1U);
+    CHECK(res.msl_source.find("float4 dst_color0 [[color(0)]]") != std::string::npos);
+    CHECK(res.msl_source.find("dst_color1") == std::string::npos);
+    CHECK(res.msl_source.find("xenos_float32_to_7e3(") != std::string::npos);
+    CHECK(res.msl_source.find("xenos_7e3_to_float32(") != std::string::npos);
+    CHECK(res.msl_source.find("xenos_quantize_7e3(") != std::string::npos);
+    CHECK(res.msl_source.find("xenos_programmable_blend(") != std::string::npos);
+    CHECK(res.msl_source.find("out.color0 = xenos_quantize_7e3(xenos_programmable_blend(") !=
+          std::string::npos);
+  }
+
+  SECTION("PWL gamma with programmable [[color(0)]] linear blend & re-encode") {
+    EmitOptions opts{};
+    opts.edram_blend_mode = EdramBlendMode::kPwlGamma;
+    opts.edram_blend_rt_mask = 0x1U;
+    opts.enable_programmable_blend_read = true;
+    const CompiledShader res = CompileUcodeToMsl4(ps_dwords, ShaderType::kPixel, opts);
+    REQUIRE(res.ok);
+    CHECK(res.programmable_blend_rt_mask == 0x1U);
+    CHECK(res.msl_source.find("float4 dst_color0 [[color(0)]]") != std::string::npos);
+    CHECK(res.msl_source.find("xenos_pwl_encode(") != std::string::npos);
+    CHECK(res.msl_source.find("xenos_pwl_decode(dst_color0)") != std::string::npos);
+    CHECK(res.msl_source.find("xenos_programmable_blend(") != std::string::npos);
+  }
+
+  SECTION("16_EXPAND signed [-32, 32] with programmable [[color(0)]] read") {
+    EmitOptions opts{};
+    opts.edram_blend_mode = EdramBlendMode::k16Expand;
+    opts.edram_blend_rt_mask = 0x1U;
+    opts.enable_programmable_blend_read = true;
+    const CompiledShader res = CompileUcodeToMsl4(ps_dwords, ShaderType::kPixel, opts);
+    REQUIRE(res.ok);
+    CHECK(res.programmable_blend_rt_mask == 0x1U);
+    CHECK(res.msl_source.find("float4 dst_color0 [[color(0)]]") != std::string::npos);
+    CHECK(res.msl_source.find("xenos_clamp_16expand(") != std::string::npos);
+  }
+
+  SECTION(
+      "Mixed per-RT MRT modes (RT0=7e3, RT1=PWL, RT2=16Expand, RT3=None) with and without read") {
+    EmitOptions opts{};
+    opts.rt_blend_modes = {
+        EdramBlendMode::k7e3ClampQuantize,
+        EdramBlendMode::kPwlGamma,
+        EdramBlendMode::k16Expand,
+        EdramBlendMode::kNone,
+    };
+    opts.enable_programmable_blend_read = true;
+    const CompiledShader mrt_read = CompileUcodeToMsl4(ps_dwords, ShaderType::kPixel, opts);
+    REQUIRE(mrt_read.ok);
+    CHECK(mrt_read.programmable_blend_rt_mask == 0x7U);
+    CHECK(mrt_read.msl_source.find("float4 dst_color0 [[color(0)]]") != std::string::npos);
+    CHECK(mrt_read.msl_source.find("float4 dst_color1 [[color(1)]]") != std::string::npos);
+    CHECK(mrt_read.msl_source.find("float4 dst_color2 [[color(2)]]") != std::string::npos);
+    CHECK(mrt_read.msl_source.find("dst_color3") == std::string::npos);
+
+    // Output-only quantization mode (enable_programmable_blend_read = false).
+    opts.enable_programmable_blend_read = false;
+    const CompiledShader mrt_quant_only = CompileUcodeToMsl4(ps_dwords, ShaderType::kPixel, opts);
+    REQUIRE(mrt_quant_only.ok);
+    CHECK(mrt_quant_only.programmable_blend_rt_mask == 0U);
+    CHECK(mrt_quant_only.msl_source.find("dst_color0") == std::string::npos);
+    CHECK(mrt_quant_only.msl_source.find("xenos_programmable_blend") == std::string::npos);
+    CHECK(mrt_quant_only.msl_source.find("out.color0 = xenos_quantize_7e3(out.color0);") !=
+          std::string::npos);
+    CHECK(mrt_quant_only.msl_source.find("out.color1 = xenos_pwl_encode(out.color1);") !=
+          std::string::npos);
+    CHECK(mrt_quant_only.msl_source.find("out.color2 = xenos_clamp_16expand(out.color2);") !=
+          std::string::npos);
+  }
+}
+
 TEST_CASE("Optional live games/ retail Xenos shader extraction & MSL 4.1 sweep",
           "[gpu][ucode][live]") {
   const char* games_dir_env = std::getenv("XMETAL_LIVE_GAMES_DIR");

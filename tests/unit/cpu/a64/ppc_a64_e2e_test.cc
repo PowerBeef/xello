@@ -1,6 +1,7 @@
 // Copyright (c) 2026 X-Metal Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
+#include "xmetal/base/clock.h"
 #include "xmetal/cpu/a64/a64_backend.h"
 #include "xmetal/cpu/a64/a64_code_cache.h"
 #include "xmetal/cpu/a64/a64_cpu_features.h"
@@ -16,6 +17,7 @@
 #include <bit>
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -712,6 +714,13 @@ TEST_CASE("PPC64->A64 E2E: Integer ALU, carry/overflow, Rc CR0, mul/div, bitops,
     ctx.r[5] = 0x12345678ULL;
     ctx.r[6] = 0x000A0000ULL;
     ctx.r[7] = xer_so_bit | xer_ca_bit | 0x2AU;
+    // Prime GuestClock::Global() past tick 0 (bounded up to 1 ms) so fast -O3 Release runs
+    // deterministically observe CNTVCT_EL0 advancing at least 1 tick before `mftb r17`.
+    const auto prime_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1);
+    while (xmetal::base::QueryGuestTickCount() == 0ULL &&
+           std::chrono::steady_clock::now() < prime_deadline) {
+      std::this_thread::yield();
+    }
     fx.RunPpc(code, ctx);
     CHECK(ctx.r[10] == 0x8442848EULL);  // exact packed CR0..CR7 before mtcrf!
     CHECK(ctx.r[11] == 0x0000000EULL);  // mfocrf CR7

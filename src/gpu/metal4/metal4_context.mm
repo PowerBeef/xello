@@ -12,6 +12,9 @@
 #include <algorithm>
 #include <cassert>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <system_error>
 
 namespace xmetal::gpu::metal4 {
@@ -21,7 +24,225 @@ namespace {
 constexpr std::size_t k_min_constant_ring_bytes = 3ULL * 256ULL * 1024ULL;
 constexpr std::size_t k_constant_ring_alignment = 256U;
 
+[[nodiscard]] bool LibraryContainsAllFunctions(id<MTLLibrary> lib,
+                                               NSArray<NSString*>* required_functions) {
+  if (lib == nil) {
+    return false;
+  }
+  if (required_functions == nil || required_functions.count == 0) {
+    return true;
+  }
+  NSSet<NSString*>* available = [NSSet setWithArray:lib.functionNames];
+  for (NSString* name in required_functions) {
+    if (![available containsObject:name]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+[[nodiscard]] std::filesystem::path LocateBuiltinMetalShaderPath(
+    std::string_view relative_metal_path) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  const fs::path rel(relative_metal_path);
+
+  const fs::path direct = fs::path("shaders") / rel;
+  if (fs::is_regular_file(direct, ec)) {
+    return direct;
+  }
+
+#if defined(XMETAL_SHADERS_DIR)
+  const fs::path build_dir = fs::path(XMETAL_SHADERS_DIR) / rel;
+  if (fs::is_regular_file(build_dir, ec)) {
+    return build_dir;
+  }
+#endif
+
+  fs::path cursor = fs::current_path(ec);
+  for (int depth = 0; !ec && depth < 6 && !cursor.empty(); ++depth) {
+    const fs::path candidate = cursor / "shaders" / rel;
+    if (fs::is_regular_file(candidate, ec)) {
+      return candidate;
+    }
+    const fs::path parent = cursor.parent_path();
+    if (parent == cursor) {
+      break;
+    }
+    cursor = parent;
+  }
+  return {};
+}
+
 }  // namespace
+
+MTLCompileOptions* MakeMsl41CompileOptions() {
+  MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
+  opts.languageVersion = MTLLanguageVersion4_1;
+  opts.mathMode = MTLMathModeSafe;
+  opts.floatingPointConversionRoundingMode = MTLFloatingPointConversionRoundingModeToNearestEven;
+  opts.preserveInvariance = YES;
+  return opts;
+}
+
+MTLPixelFormat MapXenosColorRenderTargetFormat(ColorRenderTargetFormat fmt) noexcept {
+  switch (fmt) {
+    case ColorRenderTargetFormat::k_8_8_8_8:
+      return MTLPixelFormatRGBA8Unorm;
+    case ColorRenderTargetFormat::k_8_8_8_8_GAMMA:
+      return MTLPixelFormatRGBA16Float;
+    case ColorRenderTargetFormat::k_2_10_10_10:
+      return MTLPixelFormatRGB10A2Unorm;
+    case ColorRenderTargetFormat::k_2_10_10_10_FLOAT:
+    case ColorRenderTargetFormat::k_16_16_16_16:
+    case ColorRenderTargetFormat::k_16_16_16_16_FLOAT:
+    case ColorRenderTargetFormat::k_2_10_10_10_AS_16_16_16_16:
+    case ColorRenderTargetFormat::k_2_10_10_10_FLOAT_AS_16_16_16_16:
+      return MTLPixelFormatRGBA16Float;
+    case ColorRenderTargetFormat::k_16_16:
+    case ColorRenderTargetFormat::k_16_16_FLOAT:
+      return MTLPixelFormatRG16Float;
+    case ColorRenderTargetFormat::k_32_FLOAT:
+      return MTLPixelFormatR32Float;
+    case ColorRenderTargetFormat::k_32_32_FLOAT:
+      return MTLPixelFormatRG32Float;
+  }
+  return MTLPixelFormatRGBA8Unorm;
+}
+
+ucode::EdramBlendMode MapXenosColorFormatToEdramBlendMode(ColorRenderTargetFormat fmt) noexcept {
+  switch (fmt) {
+    case ColorRenderTargetFormat::k_2_10_10_10_FLOAT:
+    case ColorRenderTargetFormat::k_2_10_10_10_FLOAT_AS_16_16_16_16:
+      return ucode::EdramBlendMode::k7e3ClampQuantize;
+    case ColorRenderTargetFormat::k_8_8_8_8_GAMMA:
+      return ucode::EdramBlendMode::kPwlGamma;
+    case ColorRenderTargetFormat::k_16_16:
+    case ColorRenderTargetFormat::k_16_16_16_16:
+      return ucode::EdramBlendMode::k16Expand;
+    default:
+      return ucode::EdramBlendMode::kNone;
+  }
+}
+
+id<MTLLibrary> LoadBuiltinMetalLibrary(id<MTLDevice> device, id<MTL4Compiler> compiler,
+                                       std::string_view relative_metal_path,
+                                       NSArray<NSString*>* required_functions,
+                                       std::string* error_out) {
+  if (device == nil) {
+    if (error_out != nullptr) {
+      *error_out = "MTLDevice is nil";
+    }
+    return nil;
+  }
+
+  @autoreleasepool {
+    // 1. Prefer precompiled XMetalShaders.metallib when bundled in X-Metal.app / XMetalAppTests.
+    NSBundle* main_bundle = [NSBundle mainBundle];
+    if (main_bundle != nil) {
+      NSURL* metallib_url = [main_bundle URLForResource:@"XMetalShaders" withExtension:@"metallib"];
+      if (metallib_url != nil) {
+        NSError* lib_err = nil;
+        id<MTLLibrary> bundled = [device newLibraryWithURL:metallib_url error:&lib_err];
+        if (LibraryContainsAllFunctions(bundled, required_functions)) {
+          return bundled;
+        }
+      }
+    }
+
+    id<MTLLibrary> default_lib = [device newDefaultLibrary];
+    if (LibraryContainsAllFunctions(default_lib, required_functions)) {
+      return default_lib;
+    }
+
+    // 2. Runtime MTL4Compiler fallback for headless xmetal-cli / xmetal-tests.
+    if (compiler == nil) {
+      if (error_out != nullptr) {
+        *error_out = "MTL4Compiler is nil and XMetalShaders.metallib was not found";
+      }
+      return nil;
+    }
+
+    const std::filesystem::path shader_path = LocateBuiltinMetalShaderPath(relative_metal_path);
+    if (shader_path.empty()) {
+      if (error_out != nullptr) {
+        *error_out = "Could not locate built-in shader source: " + std::string(relative_metal_path);
+      }
+      return nil;
+    }
+
+    std::ifstream in(shader_path, std::ios::in | std::ios::binary);
+    if (!in.is_open()) {
+      if (error_out != nullptr) {
+        *error_out = "Failed to open shader source: " + shader_path.string();
+      }
+      return nil;
+    }
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    const std::string source = ss.str();
+
+    MTL4LibraryDescriptor* lib_desc = [[MTL4LibraryDescriptor alloc] init];
+    lib_desc.source = [[NSString alloc] initWithBytes:source.data()
+                                               length:source.size()
+                                             encoding:NSUTF8StringEncoding];
+    lib_desc.options = MakeMsl41CompileOptions();
+    lib_desc.name = [[NSString alloc] initWithBytes:relative_metal_path.data()
+                                             length:relative_metal_path.size()
+                                           encoding:NSUTF8StringEncoding];
+    NSError* compile_err = nil;
+    id<MTLLibrary> compiled = [compiler newLibraryWithDescriptor:lib_desc error:&compile_err];
+    if (compiled == nil) {
+      if (error_out != nullptr) {
+        *error_out = (compile_err != nil && compile_err.localizedDescription != nil)
+                         ? std::string([compile_err.localizedDescription UTF8String])
+                         : ("MTL4Compiler failed for " + shader_path.string());
+      }
+      return nil;
+    }
+
+    if (!LibraryContainsAllFunctions(compiled, required_functions)) {
+      if (error_out != nullptr) {
+        *error_out = "Compiled library is missing required entry points: " + shader_path.string();
+      }
+      return nil;
+    }
+    return compiled;
+  }
+}
+
+std::uint32_t Metal4Context::Impl::AllocatePersistentViewSlot() {
+  std::scoped_lock lock(view_pool_mutex);
+  if (!persistent_view_free_list.empty()) {
+    const std::uint32_t slot = persistent_view_free_list.back();
+    persistent_view_free_list.pop_back();
+    return slot;
+  }
+  if (persistent_view_next < persistent_view_limit) {
+    return persistent_view_next++;
+  }
+  return 0U;
+}
+
+void Metal4Context::Impl::FreePersistentViewSlot(std::uint32_t slot) {
+  if (slot < persistent_view_base || slot >= persistent_view_limit) {
+    return;
+  }
+  std::scoped_lock lock(view_pool_mutex);
+  persistent_view_free_list.push_back(slot);
+}
+
+std::uint32_t Metal4Context::Impl::AllocateTransientViewSlot() noexcept {
+  if (transient_view_slot_capacity == 0U ||
+      transient_view_slot_offset >= transient_view_slot_capacity) {
+    return 0U;
+  }
+  const std::uint32_t slot = transient_view_base +
+                             (current_frame_slot * transient_view_slot_capacity) +
+                             transient_view_slot_offset;
+  ++transient_view_slot_offset;
+  return slot;
+}
 
 bool Metal4Context::Impl::AddResidentAllocation(id<MTLAllocation> allocation) {
   if (residency_set == nil || allocation == nil) {
@@ -198,7 +419,7 @@ bool Metal4Context::Initialize(xmetal::memory::Memory* memory, const Metal4Conte
 
     // 6. Create MTLTextureViewPool + fallback 1x1 white texture + argument-buffer sampler.
     const std::uint32_t pool_capacity =
-        std::max<std::uint32_t>(config.texture_view_pool_capacity, 128U);
+        std::max<std::uint32_t>(config.texture_view_pool_capacity, 256U);
     MTLResourceViewPoolDescriptor* pool_desc = [[MTLResourceViewPoolDescriptor alloc] init];
     pool_desc.resourceViewCount = pool_capacity;
     pool_desc.label = @"XMetal-TextureViewPool";
@@ -209,6 +430,20 @@ bool Metal4Context::Initialize(xmetal::memory::Memory* memory, const Metal4Conte
     }
     impl_->texture_view_pool_capacity = pool_capacity;
     impl_->texture_view_pool_base_id = impl_->texture_view_pool.baseResourceID;
+
+    // Partition view pool: slot 0 = fallback, half = persistent cache, half = 3x transient frames.
+    const std::uint32_t usable_slots = pool_capacity - 1U;
+    const std::uint32_t persistent_count = std::max<std::uint32_t>(usable_slots / 2U, 64U);
+    impl_->persistent_view_base = 1U;
+    impl_->persistent_view_limit = std::min(pool_capacity, 1U + persistent_count);
+    impl_->persistent_view_next = impl_->persistent_view_base;
+    impl_->persistent_view_free_list.clear();
+    impl_->transient_view_base = impl_->persistent_view_limit;
+    const std::uint32_t transient_total = (pool_capacity > impl_->transient_view_base)
+                                              ? (pool_capacity - impl_->transient_view_base)
+                                              : 0U;
+    impl_->transient_view_slot_capacity = transient_total / max_frames_in_flight;
+    impl_->transient_view_slot_offset = 0U;
 
     MTLTextureDescriptor* fb_tex_desc =
         [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
@@ -249,7 +484,7 @@ bool Metal4Context::Initialize(xmetal::memory::Memory* memory, const Metal4Conte
     // 7. Create persistent MTLResidencySet and attach ONCE to MTL4CommandQueue.
     MTLResidencySetDescriptor* rs_desc = [[MTLResidencySetDescriptor alloc] init];
     rs_desc.label = @"XMetal-PersistentResidencySet";
-    rs_desc.initialCapacity = 64;
+    rs_desc.initialCapacity = 256;
     error = nil;
     impl_->residency_set = [device newResidencySetWithDescriptor:rs_desc error:&error];
     if (impl_->residency_set == nil) {
@@ -296,9 +531,22 @@ bool Metal4Context::Initialize(xmetal::memory::Memory* memory, const Metal4Conte
     impl_->vertex_argument_table = make_arg_table(@"XMetal-VertexArgTable");
     impl_->fragment_argument_table = make_arg_table(@"XMetal-FragmentArgTable");
     impl_->compute_argument_table = make_arg_table(@"XMetal-ComputeArgTable");
+
+    MTL4ArgumentTableDescriptor* tile_td = [[MTL4ArgumentTableDescriptor alloc] init];
+    tile_td.maxBufferBindCount = 8U;
+    tile_td.maxTextureBindCount = 0U;
+    tile_td.maxSamplerStateBindCount = 0U;
+    tile_td.initializeBindings = YES;
+    tile_td.label = @"XMetal-TileArgTable";
+    error = nil;
+    impl_->tile_argument_table = [device newArgumentTableWithDescriptor:tile_td error:&error];
+    if (impl_->tile_argument_table != nil && impl_->guest_ram_gpu_address != 0U) {
+      [impl_->tile_argument_table setAddress:impl_->guest_ram_gpu_address atIndex:1];
+    }
+
     if (impl_->vertex_argument_table == nil || impl_->fragment_argument_table == nil ||
-        impl_->compute_argument_table == nil) {
-      return fail_init("newArgumentTableWithDescriptor", nil);
+        impl_->compute_argument_table == nil || impl_->tile_argument_table == nil) {
+      return fail_init("newArgumentTableWithDescriptor", error);
     }
 
     // 9. Create optional MTLCaptureScope label for Xcode GPU Frame Capture discovery.
@@ -361,9 +609,17 @@ void Metal4Context::Shutdown() {
     impl_->vertex_argument_table = nil;
     impl_->fragment_argument_table = nil;
     impl_->compute_argument_table = nil;
+    impl_->tile_argument_table = nil;
     impl_->default_sampler = nil;
     impl_->fallback_texture = nil;
     impl_->texture_view_pool = nil;
+    impl_->persistent_view_free_list.clear();
+    impl_->persistent_view_base = 1U;
+    impl_->persistent_view_limit = 1U;
+    impl_->persistent_view_next = 1U;
+    impl_->transient_view_base = 1U;
+    impl_->transient_view_slot_capacity = 0U;
+    impl_->transient_view_slot_offset = 0U;
     impl_->constant_ring_buffer = nil;
     impl_->constant_ring_cpu_base = nullptr;
     impl_->constant_ring_gpu_base = 0U;
@@ -441,6 +697,7 @@ bool Metal4Context::BeginFrame(std::uint64_t wait_timeout_ms) {
   }
 
   impl_->constant_ring_slot_offset = 0U;
+  impl_->transient_view_slot_offset = 0U;
   [impl_->command_buffers[slot] beginCommandBufferWithAllocator:impl_->allocators[slot]];
   impl_->frame_active = true;
   ++impl_->stats.frames_begun;

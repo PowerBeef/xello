@@ -6,9 +6,12 @@
 
 #pragma once
 
+#include "xmetal/gpu/common/registers.h"
+#include "xmetal/gpu/common/xenos.h"
 #include "xmetal/gpu/metal4/metal4_barrier_tracker.h"
 #include "xmetal/gpu/metal4/metal4_context.h"
 #include "xmetal/gpu/metal4/pipeline_cache.h"
+#include "xmetal/gpu/ucode/msl4_emitter.h"
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -19,10 +22,15 @@
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
 namespace xmetal::gpu::metal4 {
+
+class EdramManager;
+class TextureCache;
+struct EdramColorResolveRequest;
 
 struct Metal4Context::Impl {
   bool initialized = false;
@@ -56,13 +64,28 @@ struct Metal4Context::Impl {
   id<MTLResidencySet> residency_set = nil;
   std::mutex residency_mutex;
 
-  // Reusable MTL4ArgumentTables (vertex, fragment, compute) + MTLTextureViewPool.
+  // Reusable MTL4ArgumentTables (vertex, fragment, compute, tile) + MTLTextureViewPool.
   id<MTL4ArgumentTable> vertex_argument_table = nil;
   id<MTL4ArgumentTable> fragment_argument_table = nil;
   id<MTL4ArgumentTable> compute_argument_table = nil;
+  id<MTL4ArgumentTable> tile_argument_table = nil;
   id<MTLTextureViewPool> texture_view_pool = nil;
   std::uint32_t texture_view_pool_capacity = 0U;
   MTLResourceID texture_view_pool_base_id{};
+
+  // Partitioned MTLTextureViewPool allocation (zero CPU-GPU races across triple-buffered frames):
+  //   Slot 0                                      : immutable fallback 1x1 texture
+  //   [persistent_view_base .. transient_view_base): persistent TextureCache/EdramManager views
+  //   [transient_view_base .. capacity)           : 3x per-frame transient view slices (RGB vfetch,
+  //                                                 dynamic minLOD/swizzle overrides)
+  std::mutex view_pool_mutex;
+  std::uint32_t persistent_view_base = 1U;
+  std::uint32_t persistent_view_limit = 1U;
+  std::uint32_t persistent_view_next = 1U;
+  std::vector<std::uint32_t> persistent_view_free_list;
+  std::uint32_t transient_view_base = 1U;
+  std::uint32_t transient_view_slot_capacity = 0U;
+  std::uint32_t transient_view_slot_offset = 0U;
 
   // Pre-allocated fallback 1x1 texture & argument-buffer-capable sampler (zero draw-time alloc).
   id<MTLTexture> fallback_texture = nil;
@@ -86,16 +109,64 @@ struct Metal4Context::Impl {
   void RemoveResidentAllocation(id<MTLAllocation> allocation);
   [[nodiscard]] id<MTL4CommandBuffer> ActiveCommandBuffer() const noexcept;
   [[nodiscard]] id<MTL4CommandAllocator> ActiveAllocator() const noexcept;
+
+  // Persistent view pool slot allocator (must only be freed after GPU fence retirement).
+  [[nodiscard]] std::uint32_t AllocatePersistentViewSlot();
+  void FreePersistentViewSlot(std::uint32_t slot);
+
+  // Per-frame transient view pool bump allocator (auto-reset after frame slot fence retires).
+  [[nodiscard]] std::uint32_t AllocateTransientViewSlot() noexcept;
 };
 
-// Helper conversions & direct Metal 4.1 encoder barrier emission (implemented in
-// metal4_barrier_tracker.mm).
+// Shared Metal 4.1 compile options (MTLLanguageVersion4_1, MTLMathModeSafe, preserveInvariance).
+[[nodiscard]] MTLCompileOptions* MakeMsl41CompileOptions();
+
+// Loads a built-in X-Metal shader library from XMetalShaders.metallib (when bundled) or compiles
+// the corresponding .metal source file live via MTL4Compiler (for headless CLI / unit tests).
+[[nodiscard]] id<MTLLibrary> LoadBuiltinMetalLibrary(id<MTLDevice> device,
+                                                     id<MTL4Compiler> compiler,
+                                                     std::string_view relative_metal_path,
+                                                     NSArray<NSString*>* required_functions,
+                                                     std::string* error_out = nullptr);
+
+// Canonical Xenos eDRAM color format -> Metal pixel format & Apple Silicon Programmable Blending.
+[[nodiscard]] MTLPixelFormat MapXenosColorRenderTargetFormat(ColorRenderTargetFormat fmt) noexcept;
+[[nodiscard]] ucode::EdramBlendMode MapXenosColorFormatToEdramBlendMode(
+    ColorRenderTargetFormat fmt) noexcept;
+
+// Helper conversions & direct Metal 4.1 encoder barrier emission (metal4_barrier_tracker.mm).
 [[nodiscard]] MTLStages ToMtlStages(GpuStage stages) noexcept;
 [[nodiscard]] MTL4VisibilityOptions ToMtl4Visibility(BarrierVisibility visibility) noexcept;
 void EmitBarrierOnEncoder(id<MTL4CommandEncoder> encoder, const BarrierRecord& record) noexcept;
 
-// Internal Obj-C++23 lookup for PipelineCache (implemented in pipeline_cache.mm).
+// Internal Obj-C++23 lookup for PipelineCache (pipeline_cache.mm).
 [[nodiscard]] id<MTLRenderPipelineState> LookupPipelineStateObject(
     const PipelineCache& cache, std::uint64_t pipeline_handle) noexcept;
+
+// Internal Obj-C++23 helpers for EdramManager (edram_manager.mm).
+[[nodiscard]] MTL4RenderPassDescriptor* GetEdramRenderPassDescriptor(
+    const EdramManager& mgr) noexcept;
+[[nodiscard]] id<MTLTexture> GetEdramActiveColorTexture(const EdramManager& mgr,
+                                                        std::uint32_t rt_index) noexcept;
+[[nodiscard]] id<MTLTexture> GetEdramActiveDepthTexture(const EdramManager& mgr) noexcept;
+[[nodiscard]] bool DispatchEdramTileColorResolve(EdramManager& mgr,
+                                                 id<MTL4RenderCommandEncoder> render_enc,
+                                                 const EdramColorResolveRequest& request,
+                                                 Metal4BarrierTracker* barrier_tracker);
+void ApplyEdramDepthBounds(EdramManager& mgr, id<MTL4RenderCommandEncoder> render_enc,
+                           float min_bound, float max_bound) noexcept;
+
+// Internal Obj-C++23 helpers for TextureCache (texture_cache.mm).
+struct BoundTextureHandle {
+  MTLResourceID texture_id{};
+  MTLResourceID sampler_id{};
+  bool valid = false;
+  bool was_uploaded = false;
+};
+
+[[nodiscard]] BoundTextureHandle ResolveTextureBindingInternal(
+    TextureCache& cache, const TextureFetchConstant& tfc,
+    id<MTL4ComputeCommandEncoder> compute_encoder, Metal4BarrierTracker* barrier_tracker,
+    std::uint64_t current_fence, bool* out_needs_compute_encoder = nullptr);
 
 }  // namespace xmetal::gpu::metal4

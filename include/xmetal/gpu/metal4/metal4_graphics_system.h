@@ -5,9 +5,11 @@
 
 #include "xmetal/gpu/common/command_processor.h"
 #include "xmetal/gpu/common/graphics_system.h"
+#include "xmetal/gpu/metal4/edram_manager.h"
 #include "xmetal/gpu/metal4/metal4_barrier_tracker.h"
 #include "xmetal/gpu/metal4/metal4_context.h"
 #include "xmetal/gpu/metal4/pipeline_cache.h"
+#include "xmetal/gpu/metal4/texture_cache.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -31,6 +33,9 @@ struct Metal4GraphicsConfig {
   bool enable_mmio_hooks = true;
   bool enable_async_specialization = true;
   bool enable_readback_capture = true;
+  bool enable_rgb_vfetch_texture_buffers = true;
+  EdramManagerConfig edram_config{};
+  TextureCacheConfig texture_cache_config{};
   std::optional<std::uint64_t> capture_frame;
   std::filesystem::path capture_output_path;
 };
@@ -44,6 +49,8 @@ struct Metal4GraphicsStats {
   std::uint64_t indexed_draws_zero_copy = 0U;
   std::uint64_t indexed_draws_staged = 0U;
   std::uint64_t non_indexed_draws = 0U;
+  std::uint64_t converted_primitive_draws = 0U;
+  std::uint64_t rgb_vfetch_views_stamped = 0U;
   std::uint64_t resolves_executed = 0U;
   std::uint64_t swaps_committed = 0U;
   std::uint64_t memory_writes = 0U;
@@ -52,10 +59,13 @@ struct Metal4GraphicsStats {
   Metal4ContextStats context{};
   BarrierTrackerStats barriers{};
   PipelineCacheStats pipelines{};
+  EdramManagerStats edram{};
+  TextureCacheStats textures{};
 };
 
 // Native Apple Silicon Metal 4.1 graphics backend implementing BOTH IGraphicsSystem and
-// ICommandBackend. Owns CommandProcessor, Metal4Context, Metal4BarrierTracker, and PipelineCache.
+// ICommandBackend. Owns CommandProcessor, Metal4Context, Metal4BarrierTracker, PipelineCache,
+// EdramManager, and TextureCache.
 // Pure C++23 PIMPL header: zero Metal/Obj-C types leak into xmetal-runtime or xmetal-cli.
 class Metal4GraphicsSystem final : public xmetal::gpu::IGraphicsSystem,
                                    public xmetal::gpu::ICommandBackend {
@@ -117,11 +127,19 @@ class Metal4GraphicsSystem final : public xmetal::gpu::IGraphicsSystem,
   [[nodiscard]] const Metal4BarrierTracker* barrier_tracker() const noexcept;
   [[nodiscard]] PipelineCache* pipeline_cache() noexcept;
   [[nodiscard]] const PipelineCache* pipeline_cache() const noexcept;
+  [[nodiscard]] EdramManager* edram_manager() noexcept;
+  [[nodiscard]] const EdramManager* edram_manager() const noexcept;
+  [[nodiscard]] TextureCache* texture_cache() noexcept;
+  [[nodiscard]] const TextureCache* texture_cache() const noexcept;
 
-  // Resizes the offscreen RGBA8Unorm color + Depth32Float_Stencil8 render target cleanly.
+  // Resizes the offscreen color + Depth32Float_Stencil8 render target cleanly.
   [[nodiscard]] bool ResizeRenderTarget(std::uint32_t width, std::uint32_t height);
   [[nodiscard]] std::uint32_t RenderTargetWidth() const noexcept;
   [[nodiscard]] std::uint32_t RenderTargetHeight() const noexcept;
+
+  // Configures hardware depth bounds testing (MTL4RenderCommandEncoder/setDepthTestMinBound:).
+  // Setting (0.0, 1.0) disables depth bounds testing cleanly.
+  void SetDepthBounds(float min_bound, float max_bound) noexcept;
 
   // Copies the last committed offscreen RGBA8Unorm frame (row-major, 4 bytes/pixel) into out_rgba.
   [[nodiscard]] bool ReadbackLastFrameRGBA8(std::vector<std::uint8_t>* out_rgba,

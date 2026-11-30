@@ -44,6 +44,48 @@ inline constexpr std::uint32_t vfetch_texture_buffer_base = 32U;
 inline constexpr std::uint32_t sampler_binding_base = 0U;
 inline constexpr std::uint32_t max_sampler_bindings = 16U;
 
+// Bit 15 in XMetalSystemConstantsLayout::edram_format_flags enables programmable Tile Memory
+// blending in pixel shaders emitted with a non-kNone EdramBlendMode and
+// enable_programmable_blend_read == true. Bits [4:0]/[7:5]/[12:8] encode color src/op/dst and
+// bits [20:16]/[23:21]/[28:24] encode alpha src/op/dst (matching Xenos RB_BLENDCONTROL).
+inline constexpr std::uint32_t edram_blend_control_enable_bit = 1U << 15U;
+
+// Packs Xenos RB_BLENDCONTROL fields into XMetalSystemConstantsLayout::edram_format_flags.
+[[nodiscard]] constexpr std::uint32_t PackEdramBlendControl(
+    bool blend_enabled, std::uint8_t color_src_blend, std::uint8_t color_comb_fcn,
+    std::uint8_t color_dest_blend, std::uint8_t alpha_src_blend, std::uint8_t alpha_comb_fcn,
+    std::uint8_t alpha_dest_blend) noexcept {
+  return (static_cast<std::uint32_t>(color_src_blend & 0x1FU) << 0U) |
+         (static_cast<std::uint32_t>(color_comb_fcn & 0x7U) << 5U) |
+         (static_cast<std::uint32_t>(color_dest_blend & 0x1FU) << 8U) |
+         (blend_enabled ? edram_blend_control_enable_bit : 0U) |
+         (static_cast<std::uint32_t>(alpha_src_blend & 0x1FU) << 16U) |
+         (static_cast<std::uint32_t>(alpha_comb_fcn & 0x7U) << 21U) |
+         (static_cast<std::uint32_t>(alpha_dest_blend & 0x1FU) << 24U);
+}
+
+// Per-render-target Apple Silicon Programmable Blending & Xenos eDRAM quantization mode.
+enum class EdramBlendMode : std::uint8_t {
+  kNone = 0U,              // Standard fixed-function hardware blending
+  k7e3ClampQuantize = 1U,  // Xenos 7e3 FP10: clamp [0, 31.875], 7-bit mantissa + 2-bit alpha
+  kPwlGamma = 2U,          // Xenos 4-segment PWL linear <-> gamma curve blending & encode
+  k16Expand = 3U,          // Xenos EDRAM 16_16 / 16_16_16_16_EXPAND signed [-32, 32] quantize
+};
+
+// Describes a packed 3-component vertex stream bound as a Metal 4.1 read-only
+// texture_buffer<float, access::read> at [[texture(vfetch_texture_buffer_base + fetch_slot)]].
+struct RgbVFetchBinding {
+  std::uint32_t fetch_slot = 0U;
+  std::uint32_t texture_index = 0U;
+  VertexFormat format = VertexFormat::kUndefined;
+  std::uint8_t stride_dwords = 0U;
+  std::int32_t offset_dwords = 0;
+  bool is_signed = false;
+  bool is_normalized = true;
+
+  [[nodiscard]] constexpr bool operator==(const RgbVFetchBinding&) const noexcept = default;
+};
+
 // Host/GPU shared layout for [[buffer(0)]] XMetalSystemConstants (16-byte aligned).
 struct alignas(16) XMetalSystemConstantsLayout {
   std::array<float, 4U> viewport_scale = {1.0F, 1.0F, 1.0F, 1.0F};
@@ -99,12 +141,51 @@ struct EmitOptions {
   // When true, declare all 16 interpolators in StageInOut so arbitrary VS/PS pairs link
   // directly even if the PS consumes a strict subset of VS outputs.
   bool emit_all_interpolators = false;
+
+  // Phase 5 Apple Silicon Programmable Blending ([[color(n)]]) for pixel shaders:
+  // Default eDRAM quantization/blend mode applied to every active RT whose bit is set in
+  // edram_blend_rt_mask and whose per-RT entry in rt_blend_modes is kNone.
+  EdramBlendMode edram_blend_mode = EdramBlendMode::kNone;
+
+  // 4-bit mask (bit N => RT N) selecting which color targets inherit edram_blend_mode.
+  std::uint8_t edram_blend_rt_mask = 0xFU;
+
+  // Per-RT eDRAM format quantization/blending overrides (takes precedence over edram_blend_mode).
+  std::array<EdramBlendMode, max_color_targets> rt_blend_modes = {
+      EdramBlendMode::kNone,
+      EdramBlendMode::kNone,
+      EdramBlendMode::kNone,
+      EdramBlendMode::kNone,
+  };
+
+  // When true (default), pixel shaders with a non-kNone EdramBlendMode declare programmable
+  // destination color reads (`float4 dst_colorN [[color(N)]]`) so RGBA16Float attachments execute
+  // exact Xenos 7e3 / PWL / 16_EXPAND blending directly inside Apple Silicon's on-chip Tile Memory.
+  // When false, only output clamping/quantization/PWL encoding is emitted.
+  bool enable_programmable_blend_read = true;
+
+  [[nodiscard]] constexpr EdramBlendMode EffectiveEdramBlendMode(
+      std::uint32_t rt_index) const noexcept {
+    if (rt_index >= max_color_targets) {
+      return EdramBlendMode::kNone;
+    }
+    if (rt_blend_modes[rt_index] != EdramBlendMode::kNone) {
+      return rt_blend_modes[rt_index];
+    }
+    if (((edram_blend_rt_mask & (1U << rt_index)) != 0U) &&
+        edram_blend_mode != EdramBlendMode::kNone) {
+      return edram_blend_mode;
+    }
+    return EdramBlendMode::kNone;
+  }
 };
 
 struct EmitResult {
   bool ok = false;
   std::string msl_source;
   std::string entry_point_name;
+  std::vector<RgbVFetchBinding> rgb_vfetch_bindings;
+  std::uint8_t programmable_blend_rt_mask = 0U;
   std::vector<std::string> warnings;
   std::string error;
 };
@@ -115,6 +196,8 @@ struct CompiledShader {
   ShaderModule ir_module{};
   std::string msl_source;
   std::string entry_point_name;
+  std::vector<RgbVFetchBinding> rgb_vfetch_bindings;
+  std::uint8_t programmable_blend_rt_mask = 0U;
   std::vector<std::string> warnings;
   std::string error;
 };

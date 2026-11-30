@@ -1,0 +1,591 @@
+// Copyright (c) 2026 X-Metal Contributors
+// SPDX-License-Identifier: BSD-3-Clause
+//
+// Metal 4.1 (MTLLanguageVersion4_1, MTLMathModeSafe) GPU Compute Texture Untiling
+// & Uncompressed Format Conversion directly from zero-copy UMA guestRAMBuffer.
+//
+// Self-contained (only #include <metal_stdlib>) for both offline XMetalShaders.metallib
+// and online MTL4Compiler compilation. Host structs: shaders/texture/texture_compute_types.h.
+
+#include <metal_stdlib>
+using namespace metal;
+
+// =============================================================================
+// Shared Constants & Parameter Layout
+// =============================================================================
+
+constant uint kGuestRamByteMask = 0x1FFFFFFFu;
+constant uint kGuestRamDwordMask = 0x07FFFFFFu;
+
+constant uint kTexUntileFlagTiled = 1u << 0u;
+constant uint kTexUntileFlagIs3D = 1u << 1u;
+constant uint kTexUntileFlagSigned = 1u << 2u;
+constant uint kTexUntileFlagDecodePwl = 1u << 3u;
+constant uint kTexUntileFlagExpand32 = 1u << 4u;
+constant uint kTexUntileFlagSwapRB = 1u << 5u;
+
+// Xenos TextureFormat 6-bit codes (matching xmetal::gpu::TextureFormat).
+constant uint kTexFmt8 = 0x02u;
+constant uint kTexFmt1_5_5_5 = 0x03u;
+constant uint kTexFmt5_6_5 = 0x04u;
+constant uint kTexFmt6_5_5 = 0x05u;
+constant uint kTexFmt8_8_8_8 = 0x06u;
+constant uint kTexFmt2_10_10_10 = 0x07u;
+constant uint kTexFmt8_A = 0x08u;
+constant uint kTexFmt8_B = 0x09u;
+constant uint kTexFmt8_8 = 0x0Au;
+constant uint kTexFmt8_8_8_8_A = 0x0Eu;
+constant uint kTexFmt4_4_4_4 = 0x0Fu;
+constant uint kTexFmt10_11_11 = 0x10u;
+constant uint kTexFmt11_11_10 = 0x11u;
+constant uint kTexFmt24_8 = 0x16u;
+constant uint kTexFmt24_8_Float = 0x17u;
+constant uint kTexFmt16 = 0x18u;
+constant uint kTexFmt16_16 = 0x19u;
+constant uint kTexFmt16_16_16_16 = 0x1Au;
+constant uint kTexFmt16_Expand = 0x1Bu;
+constant uint kTexFmt16_16_Expand = 0x1Cu;
+constant uint kTexFmt16_16_16_16_Expand = 0x1Du;
+constant uint kTexFmt16_Float = 0x1Eu;
+constant uint kTexFmt16_16_Float = 0x1Fu;
+constant uint kTexFmt16_16_16_16_Float = 0x20u;
+constant uint kTexFmt32_Float = 0x24u;
+constant uint kTexFmt32_32_Float = 0x25u;
+constant uint kTexFmt32_32_32_32_Float = 0x26u;
+constant uint kTexFmt8_8_8_8_As16 = 0x32u;
+constant uint kTexFmt2_10_10_10_As16 = 0x36u;
+constant uint kTexFmt8_8_8_8_GammaEdram = 0x3Eu;
+constant uint kTexFmt2_10_10_10_FloatEdram = 0x3Fu;
+
+struct TexUntileParams {
+  uint guest_base_bytes;
+  uint guest_pitch_blocks;
+  uint guest_height_blocks;
+  uint width_blocks;
+
+  uint height_blocks;
+  uint depth_slices;
+  uint bytes_per_block;
+  uint log2_bpb;
+
+  uint xenos_format;
+  uint endian;
+  uint dst_row_bytes;
+  uint dst_slice_bytes;
+
+  uint flags;
+  uint packed_mip_offset_x;
+  uint packed_mip_offset_y;
+  uint packed_mip_offset_z;
+};
+
+// =============================================================================
+// Endian Swap & Exact Xenos 2D (32x32) / 3D (32x16x4) Tiling Helpers
+// =============================================================================
+
+inline uint xenos_swap_u32(uint v, uint endian) {
+  switch (endian & 3u) {
+    case 1u:  // k8in16
+      return ((v & 0x00FF00FFu) << 8u) | ((v >> 8u) & 0x00FF00FFu);
+    case 2u:  // k8in32
+      return ((v & 0x000000FFu) << 24u) | ((v & 0x0000FF00u) << 8u) |
+             ((v >> 8u) & 0x0000FF00u) | ((v >> 24u) & 0x000000FFu);
+    case 3u:  // k16in32
+      return (v << 16u) | (v >> 16u);
+    default:  // kNone
+      return v;
+  }
+}
+
+inline ushort xenos_swap_u16(ushort v, uint endian) {
+  const uint e = endian & 3u;
+  if (e == 1u || e == 2u) {
+    return ushort((uint(v) << 8u) | (uint(v) >> 8u));
+  }
+  return v;
+}
+
+// Exact Xenos 2D 32x32 macro-tile block offset (XGAddress2DTiledOffset).
+inline uint xenos_tiled_offset_2d_outer(uint y, uint width_blocks_aligned, uint log2_bpb) {
+  const uint macro = ((y >> 5u) * (width_blocks_aligned >> 5u)) << (log2_bpb + 7u);
+  const uint micro_y = ((y & 6u) << 2u) << log2_bpb;
+  return macro + ((micro_y & ~15u) << 1u) + (micro_y & 15u) +
+         ((y & 8u) << (3u + log2_bpb)) + ((y & 1u) << 4u);
+}
+
+inline uint xenos_tiled_offset_2d_inner(uint x, uint y, uint log2_bpb, uint outer) {
+  const uint macro_x = (x >> 5u) << (log2_bpb + 7u);
+  const uint micro_x = (x & 7u) << log2_bpb;
+  const uint offset = outer + macro_x + ((micro_x & ~15u) << 1u) + (micro_x & 15u);
+  const uint bank = ((((y & 8u) >> 2u) + (x >> 3u)) & 3u) << 6u;
+  const uint byte_off = ((offset & ~511u) << 3u) + ((offset & 448u) << 2u) +
+                        (offset & 63u) + ((y & 16u) << 7u) + bank;
+  return byte_off >> log2_bpb;
+}
+
+// Exact Xenos 3D 32x16x4 volume macro-tile block offset (matches xmetal::gpu::TiledOffset3D).
+inline uint xenos_tiled_offset_3d(uint x, uint y, uint z, uint width_blocks_aligned,
+                                  uint height_blocks_aligned, uint log2_bpb) {
+  const uint macro_outer =
+      ((z >> 2u) * (height_blocks_aligned >> 4u) + (y >> 4u)) * (width_blocks_aligned >> 5u);
+  const uint macro = ((x >> 5u) + macro_outer) << (log2_bpb + 8u);
+  const uint micro = (((x & 7u) + ((y & 6u) << 2u)) << log2_bpb);
+  const uint offset = macro + ((micro & ~15u) << 1u) + (micro & 15u) +
+                      ((y & 8u) << (3u + log2_bpb)) + ((y & 1u) << 4u) +
+                      ((z & 1u) << (7u + log2_bpb));
+  const uint bank = ((((y & 8u) >> 2u) + (x >> 3u) + ((z & 1u) << 1u)) & 3u) << 6u;
+  const uint byte_off = ((offset & ~511u) << 3u) + ((offset & 448u) << 2u) +
+                        (offset & 63u) + ((z & 2u) << 10u) + bank;
+  return byte_off >> log2_bpb;
+}
+
+inline uint xenos_compute_guest_byte_offset(uint x, uint y, uint z,
+                                            constant TexUntileParams& params) {
+  const uint gx = x + params.packed_mip_offset_x;
+  const uint gy = y + params.packed_mip_offset_y;
+  const uint gz = z + params.packed_mip_offset_z;
+  const uint log2_bpb = params.log2_bpb & 7u;
+  const bool tiled = (params.flags & kTexUntileFlagTiled) != 0u;
+  const bool is_3d = (params.flags & kTexUntileFlagIs3D) != 0u;
+
+  if (tiled) {
+    const uint aligned_w = (params.guest_pitch_blocks + 31u) & ~31u;
+    if (is_3d) {
+      const uint aligned_h = (params.guest_height_blocks + 15u) & ~15u;
+      const uint blk = xenos_tiled_offset_3d(gx, gy, gz, aligned_w, aligned_h, log2_bpb);
+      return params.guest_base_bytes + (blk << log2_bpb);
+    }
+    // 2D / 2D-Array / Cube: each slice is aligned to 32-row 2D macro-tiles (min 4 KiB page).
+    const uint aligned_h = (params.guest_height_blocks + 31u) & ~31u;
+    const uint slice_bytes = max(4096u, (aligned_w * aligned_h) << log2_bpb);
+    const uint outer = xenos_tiled_offset_2d_outer(gy, aligned_w, log2_bpb);
+    const uint blk = xenos_tiled_offset_2d_inner(gx, gy, log2_bpb, outer);
+    return params.guest_base_bytes + gz * slice_bytes + (blk << log2_bpb);
+  }
+
+  // Linear guest layout.
+  const uint slice_stride = params.guest_pitch_blocks * params.guest_height_blocks;
+  const uint blk = gz * slice_stride + gy * params.guest_pitch_blocks + gx;
+  return params.guest_base_bytes + (blk << log2_bpb);
+}
+
+// Endian-aware guest UMA reads.
+inline uchar xenos_load_u8(device const uint* guest_ram, uint byte_offset, uint endian) {
+  uint xor_mask = 0u;
+  switch (endian & 3u) {
+    case 1u:
+      xor_mask = 1u;
+      break;
+    case 2u:
+      xor_mask = 3u;
+      break;
+    case 3u:
+      xor_mask = 2u;
+      break;
+    default:
+      xor_mask = 0u;
+      break;
+  }
+  device const uchar* ram8 = reinterpret_cast<device const uchar*>(guest_ram);
+  return ram8[(byte_offset ^ xor_mask) & kGuestRamByteMask];
+}
+
+inline ushort xenos_load_u16(device const uint* guest_ram, uint byte_offset, uint endian) {
+  const uint half_idx = (byte_offset & kGuestRamByteMask) >> 1u;
+  const uint e = endian & 3u;
+  const uint src_idx = (e == 2u || e == 3u) ? (half_idx ^ 1u) : half_idx;
+  device const ushort* ram16 = reinterpret_cast<device const ushort*>(guest_ram);
+  return xenos_swap_u16(ram16[src_idx], e);
+}
+
+inline uint xenos_load_u32(device const uint* guest_ram, uint byte_offset, uint endian) {
+  const uint word_idx = (byte_offset >> 2u) & kGuestRamDwordMask;
+  return xenos_swap_u32(guest_ram[word_idx], endian);
+}
+
+inline uint2 xenos_load_u64(device const uint* guest_ram, uint byte_offset, uint endian) {
+  const uint word_idx = (byte_offset >> 2u) & kGuestRamDwordMask;
+  return uint2(xenos_swap_u32(guest_ram[word_idx], endian),
+               xenos_swap_u32(guest_ram[(word_idx + 1u) & kGuestRamDwordMask], endian));
+}
+
+inline uint4 xenos_load_u128(device const uint* guest_ram, uint byte_offset, uint endian) {
+  const uint word_idx = (byte_offset >> 2u) & kGuestRamDwordMask;
+  return uint4(xenos_swap_u32(guest_ram[word_idx], endian),
+               xenos_swap_u32(guest_ram[(word_idx + 1u) & kGuestRamDwordMask], endian),
+               xenos_swap_u32(guest_ram[(word_idx + 2u) & kGuestRamDwordMask], endian),
+               xenos_swap_u32(guest_ram[(word_idx + 3u) & kGuestRamDwordMask], endian));
+}
+
+// =============================================================================
+// Exact Uncompressed Texel Unpacking Helpers (7e3, 20e4, PWL, Expand16)
+// =============================================================================
+
+inline float xenos_7e3_to_float32(uint v) {
+  const uint clamped = v & 0x3FFu;
+  const uint e = clamped >> 7u;
+  const uint m = clamped & 0x7Fu;
+  if (e == 0u) {
+    return float(m) * (1.0f / 512.0f);
+  }
+  return as_type<float>(((e + 124u) << 23u) | (m << 16u));
+}
+
+inline float xenos_20e4_to_float32(uint v) {
+  const uint d24 = v & 0xFFFFFFu;
+  if (d24 < 0x100000u) {
+    return float(d24) * as_type<float>(0x2E800000u);
+  }
+  return as_type<float>((d24 + 0x07000000u) << 3u);
+}
+
+inline float xenos_pwl_gamma_to_linear_scalar(float y) {
+  const float c = saturate(y);
+  if (c < 0.25f) {
+    return c * 0.25f;
+  }
+  if (c < 0.375f) {
+    return c * 0.5f - 0.0625f;
+  }
+  if (c < 0.75f) {
+    return c - 0.25f;
+  }
+  return c * 2.0f - 1.0f;
+}
+
+inline float xenos_unpack_snorm(uint raw, uint bits, float inv_max) {
+  const uint shift = 32u - bits;
+  const int s = int(raw << shift) >> int(shift);
+  return max(float(s) * inv_max, -1.0f);
+}
+
+inline float xenos_unpack_expand16(ushort raw) {
+  const short s = short(raw);
+  return max(float(s), -32767.0f) * (32.0f / 32767.0f);
+}
+
+inline float4 xenos_unpack_texel(device const uint* guest_ram, uint byte_off,
+                                 constant TexUntileParams& params) {
+  const bool is_signed = (params.flags & kTexUntileFlagSigned) != 0u;
+  const bool is_expand32 = (params.flags & kTexUntileFlagExpand32) != 0u;
+  const bool decode_pwl = (params.flags & kTexUntileFlagDecodePwl) != 0u;
+  const bool swap_rb = (params.flags & kTexUntileFlagSwapRB) != 0u;
+
+  float4 c = float4(0.0f, 0.0f, 0.0f, 1.0f);
+  switch (params.xenos_format) {
+    case kTexFmt8:
+    case kTexFmt8_A:
+    case kTexFmt8_B: {
+      const uint b = uint(xenos_load_u8(guest_ram, byte_off, params.endian));
+      const float v = is_signed ? xenos_unpack_snorm(b, 8u, 1.0f / 127.0f) : (float(b) / 255.0f);
+      c = float4(v, v, v, v);
+      break;
+    }
+
+    case kTexFmt8_8: {
+      const uint w = uint(xenos_load_u16(guest_ram, byte_off, params.endian));
+      const float r = is_signed ? xenos_unpack_snorm(w & 0xFFu, 8u, 1.0f / 127.0f)
+                                : (float(w & 0xFFu) / 255.0f);
+      const float g = is_signed ? xenos_unpack_snorm(w >> 8u, 8u, 1.0f / 127.0f)
+                                : (float(w >> 8u) / 255.0f);
+      c = float4(r, g, 0.0f, 1.0f);
+      break;
+    }
+
+    case kTexFmt5_6_5: {
+      const uint w = uint(xenos_load_u16(guest_ram, byte_off, params.endian));
+      c = float4(float(w & 0x1Fu) / 31.0f, float((w >> 5u) & 0x3Fu) / 63.0f,
+                 float((w >> 11u) & 0x1Fu) / 31.0f, 1.0f);
+      break;
+    }
+
+    case kTexFmt6_5_5: {
+      const uint w = uint(xenos_load_u16(guest_ram, byte_off, params.endian));
+      c = float4(float(w & 0x3Fu) / 63.0f, float((w >> 6u) & 0x1Fu) / 31.0f,
+                 float((w >> 11u) & 0x1Fu) / 31.0f, 1.0f);
+      break;
+    }
+
+    case kTexFmt1_5_5_5: {
+      const uint w = uint(xenos_load_u16(guest_ram, byte_off, params.endian));
+      c = float4(float(w & 0x1Fu) / 31.0f, float((w >> 5u) & 0x1Fu) / 31.0f,
+                 float((w >> 10u) & 0x1Fu) / 31.0f, float((w >> 15u) & 1u));
+      break;
+    }
+
+    case kTexFmt4_4_4_4: {
+      const uint w = uint(xenos_load_u16(guest_ram, byte_off, params.endian));
+      c = float4(float(w & 0xFu) / 15.0f, float((w >> 4u) & 0xFu) / 15.0f,
+                 float((w >> 8u) & 0xFu) / 15.0f, float((w >> 12u) & 0xFu) / 15.0f);
+      break;
+    }
+
+    case kTexFmt16:
+    case kTexFmt16_Expand: {
+      const ushort h = xenos_load_u16(guest_ram, byte_off, params.endian);
+      const float v = (params.xenos_format == kTexFmt16_Expand || is_expand32)
+                          ? xenos_unpack_expand16(h)
+                          : (is_signed ? xenos_unpack_snorm(uint(h), 16u, 1.0f / 32767.0f)
+                                       : (float(h) / 65535.0f));
+      c = float4(v, 0.0f, 0.0f, 1.0f);
+      break;
+    }
+
+    case kTexFmt16_Float: {
+      const ushort h = xenos_load_u16(guest_ram, byte_off, params.endian);
+      c = float4(float(as_type<half>(h)), 0.0f, 0.0f, 1.0f);
+      break;
+    }
+
+    case kTexFmt2_10_10_10_FloatEdram: {
+      const uint w = xenos_load_u32(guest_ram, byte_off, params.endian);
+      c = float4(xenos_7e3_to_float32(w & 0x3FFu), xenos_7e3_to_float32((w >> 10u) & 0x3FFu),
+                 xenos_7e3_to_float32((w >> 20u) & 0x3FFu), float(w >> 30u) / 3.0f);
+      break;
+    }
+
+    case kTexFmt2_10_10_10:
+    case kTexFmt2_10_10_10_As16: {
+      const uint w = xenos_load_u32(guest_ram, byte_off, params.endian);
+      if (is_signed) {
+        c = float4(xenos_unpack_snorm(w & 0x3FFu, 10u, 1.0f / 511.0f),
+                   xenos_unpack_snorm((w >> 10u) & 0x3FFu, 10u, 1.0f / 511.0f),
+                   xenos_unpack_snorm((w >> 20u) & 0x3FFu, 10u, 1.0f / 511.0f),
+                   xenos_unpack_snorm(w >> 30u, 2u, 1.0f));
+      } else {
+        c = float4(float(w & 0x3FFu) / 1023.0f, float((w >> 10u) & 0x3FFu) / 1023.0f,
+                   float((w >> 20u) & 0x3FFu) / 1023.0f, float(w >> 30u) / 3.0f);
+      }
+      break;
+    }
+
+    case kTexFmt10_11_11: {
+      const uint w = xenos_load_u32(guest_ram, byte_off, params.endian);
+      if (is_signed) {
+        c = float4(xenos_unpack_snorm(w & 0x7FFu, 11u, 1.0f / 1023.0f),
+                   xenos_unpack_snorm((w >> 11u) & 0x7FFu, 11u, 1.0f / 1023.0f),
+                   xenos_unpack_snorm(w >> 22u, 10u, 1.0f / 511.0f), 1.0f);
+      } else {
+        c = float4(float(w & 0x7FFu) / 2047.0f, float((w >> 11u) & 0x7FFu) / 2047.0f,
+                   float(w >> 22u) / 1023.0f, 1.0f);
+      }
+      break;
+    }
+
+    case kTexFmt11_11_10: {
+      const uint w = xenos_load_u32(guest_ram, byte_off, params.endian);
+      if (is_signed) {
+        c = float4(xenos_unpack_snorm(w & 0x3FFu, 10u, 1.0f / 511.0f),
+                   xenos_unpack_snorm((w >> 10u) & 0x7FFu, 11u, 1.0f / 1023.0f),
+                   xenos_unpack_snorm(w >> 21u, 11u, 1.0f / 1023.0f), 1.0f);
+      } else {
+        c = float4(float(w & 0x3FFu) / 1023.0f, float((w >> 10u) & 0x7FFu) / 2047.0f,
+                   float(w >> 21u) / 2047.0f, 1.0f);
+      }
+      break;
+    }
+
+    case kTexFmt24_8: {
+      const uint w = xenos_load_u32(guest_ram, byte_off, params.endian);
+      const float d = float(w >> 8u) * (1.0f / 16777215.0f);
+      const float s = float(w & 0xFFu) / 255.0f;
+      c = float4(d, s, 0.0f, 1.0f);
+      break;
+    }
+
+    case kTexFmt24_8_Float: {
+      const uint w = xenos_load_u32(guest_ram, byte_off, params.endian);
+      const float d = xenos_20e4_to_float32(w >> 8u);
+      const float s = float(w & 0xFFu) / 255.0f;
+      c = float4(d, s, 0.0f, 1.0f);
+      break;
+    }
+
+    case kTexFmt16_16:
+    case kTexFmt16_16_Expand: {
+      const uint w = xenos_load_u32(guest_ram, byte_off, params.endian);
+      const bool exp32 = (params.xenos_format == kTexFmt16_16_Expand || is_expand32);
+      const float r = exp32 ? xenos_unpack_expand16(ushort(w & 0xFFFFu))
+                            : (is_signed ? xenos_unpack_snorm(w & 0xFFFFu, 16u, 1.0f / 32767.0f)
+                                         : (float(w & 0xFFFFu) / 65535.0f));
+      const float g = exp32 ? xenos_unpack_expand16(ushort(w >> 16u))
+                            : (is_signed ? xenos_unpack_snorm(w >> 16u, 16u, 1.0f / 32767.0f)
+                                         : (float(w >> 16u) / 65535.0f));
+      c = float4(r, g, 0.0f, 1.0f);
+      break;
+    }
+
+    case kTexFmt16_16_Float: {
+      const uint w = xenos_load_u32(guest_ram, byte_off, params.endian);
+      const half2 h = as_type<half2>(w);
+      c = float4(float(h.x), float(h.y), 0.0f, 1.0f);
+      break;
+    }
+
+    case kTexFmt16_16_16_16:
+    case kTexFmt16_16_16_16_Expand: {
+      const uint2 w = xenos_load_u64(guest_ram, byte_off, params.endian);
+      const bool exp32 = (params.xenos_format == kTexFmt16_16_16_16_Expand || is_expand32);
+      if (exp32) {
+        c = float4(xenos_unpack_expand16(ushort(w.x & 0xFFFFu)),
+                   xenos_unpack_expand16(ushort(w.x >> 16u)),
+                   xenos_unpack_expand16(ushort(w.y & 0xFFFFu)),
+                   xenos_unpack_expand16(ushort(w.y >> 16u)));
+      } else if (is_signed) {
+        c = float4(xenos_unpack_snorm(w.x & 0xFFFFu, 16u, 1.0f / 32767.0f),
+                   xenos_unpack_snorm(w.x >> 16u, 16u, 1.0f / 32767.0f),
+                   xenos_unpack_snorm(w.y & 0xFFFFu, 16u, 1.0f / 32767.0f),
+                   xenos_unpack_snorm(w.y >> 16u, 16u, 1.0f / 32767.0f));
+      } else {
+        c = float4(float(w.x & 0xFFFFu) / 65535.0f, float(w.x >> 16u) / 65535.0f,
+                   float(w.y & 0xFFFFu) / 65535.0f, float(w.y >> 16u) / 65535.0f);
+      }
+      break;
+    }
+
+    case kTexFmt16_16_16_16_Float: {
+      const uint2 w = xenos_load_u64(guest_ram, byte_off, params.endian);
+      const half2 lo = as_type<half2>(w.x);
+      const half2 hi = as_type<half2>(w.y);
+      c = float4(float(lo.x), float(lo.y), float(hi.x), float(hi.y));
+      break;
+    }
+
+    case kTexFmt32_Float: {
+      const uint w = xenos_load_u32(guest_ram, byte_off, params.endian);
+      c = float4(as_type<float>(w), 0.0f, 0.0f, 1.0f);
+      break;
+    }
+
+    case kTexFmt32_32_Float: {
+      const uint2 w = xenos_load_u64(guest_ram, byte_off, params.endian);
+      c = float4(as_type<float>(w.x), as_type<float>(w.y), 0.0f, 1.0f);
+      break;
+    }
+
+    case kTexFmt32_32_32_32_Float: {
+      const uint4 w = xenos_load_u128(guest_ram, byte_off, params.endian);
+      c = float4(as_type<float>(w.x), as_type<float>(w.y), as_type<float>(w.z),
+                 as_type<float>(w.w));
+      break;
+    }
+
+    case kTexFmt8_8_8_8:
+    case kTexFmt8_8_8_8_A:
+    case kTexFmt8_8_8_8_As16:
+    case kTexFmt8_8_8_8_GammaEdram:
+    default: {
+      const uint w = xenos_load_u32(guest_ram, byte_off, params.endian);
+      if (is_signed) {
+        c = float4(xenos_unpack_snorm(w & 0xFFu, 8u, 1.0f / 127.0f),
+                   xenos_unpack_snorm((w >> 8u) & 0xFFu, 8u, 1.0f / 127.0f),
+                   xenos_unpack_snorm((w >> 16u) & 0xFFu, 8u, 1.0f / 127.0f),
+                   xenos_unpack_snorm(w >> 24u, 8u, 1.0f / 127.0f));
+      } else {
+        c = float4(float(w & 0xFFu) / 255.0f, float((w >> 8u) & 0xFFu) / 255.0f,
+                   float((w >> 16u) & 0xFFu) / 255.0f, float(w >> 24u) / 255.0f);
+      }
+      break;
+    }
+  }
+
+  if (decode_pwl || params.xenos_format == kTexFmt8_8_8_8_GammaEdram ||
+      params.xenos_format == kTexFmt8_8_8_8_As16 || params.xenos_format == kTexFmt2_10_10_10_As16) {
+    c.r = xenos_pwl_gamma_to_linear_scalar(c.r);
+    c.g = xenos_pwl_gamma_to_linear_scalar(c.g);
+    c.b = xenos_pwl_gamma_to_linear_scalar(c.b);
+  }
+  if (swap_rb) {
+    c = float4(c.b, c.g, c.r, c.a);
+  }
+  return c;
+}
+
+// =============================================================================
+// Metal 4.1 Compute Entry Points (MTL4ComputeCommandEncoder)
+// =============================================================================
+
+// Untiles & endian-swaps raw 1/2/4/8/16-byte blocks (including BC1-BC5, DXT5A->BC4, DXN->BC5)
+// directly from zero-copy guest_ram into a linear staging buffer for zero-CPU-copy
+// copyFromBuffer:toTexture: into MTLStorageModePrivate + MTLTextureCompressionTypeLossless.
+kernel void tex_untile_blocks_to_buffer(
+    uint3 gid [[thread_position_in_grid]],
+    constant TexUntileParams& params [[buffer(0)]],
+    device const uint* guest_ram [[buffer(1)]],
+    device uint* dst_linear_buf [[buffer(2)]]) {
+  if (gid.x >= params.width_blocks || gid.y >= params.height_blocks ||
+      gid.z >= params.depth_slices) {
+    return;
+  }
+
+  const uint src_byte_off = xenos_compute_guest_byte_offset(gid.x, gid.y, gid.z, params);
+  const uint bpb = params.bytes_per_block;
+  const uint row_bytes = (params.dst_row_bytes != 0u) ? params.dst_row_bytes
+                                                      : (params.width_blocks * bpb);
+  const uint slice_bytes = (params.dst_slice_bytes != 0u) ? params.dst_slice_bytes
+                                                          : (row_bytes * params.height_blocks);
+  const uint dst_byte_off = gid.z * slice_bytes + gid.y * row_bytes + gid.x * bpb;
+
+  switch (bpb) {
+    case 1u: {
+      device uchar* dst8 = reinterpret_cast<device uchar*>(dst_linear_buf);
+      dst8[dst_byte_off] = xenos_load_u8(guest_ram, src_byte_off, params.endian);
+      break;
+    }
+    case 2u: {
+      device ushort* dst16 = reinterpret_cast<device ushort*>(dst_linear_buf);
+      dst16[dst_byte_off >> 1u] = xenos_load_u16(guest_ram, src_byte_off, params.endian);
+      break;
+    }
+    case 4u: {
+      dst_linear_buf[dst_byte_off >> 2u] = xenos_load_u32(guest_ram, src_byte_off, params.endian);
+      break;
+    }
+    case 8u: {
+      const uint2 blk = xenos_load_u64(guest_ram, src_byte_off, params.endian);
+      const uint dst_w = dst_byte_off >> 2u;
+      dst_linear_buf[dst_w] = blk.x;
+      dst_linear_buf[dst_w + 1u] = blk.y;
+      break;
+    }
+    case 16u:
+    default: {
+      const uint4 blk = xenos_load_u128(guest_ram, src_byte_off, params.endian);
+      const uint dst_w = dst_byte_off >> 2u;
+      dst_linear_buf[dst_w] = blk.x;
+      dst_linear_buf[dst_w + 1u] = blk.y;
+      dst_linear_buf[dst_w + 2u] = blk.z;
+      dst_linear_buf[dst_w + 3u] = blk.w;
+      break;
+    }
+  }
+}
+
+// Directly untiles & converts uncompressed Xenos 2D textures straight into texture2d<float, write>.
+kernel void tex_untile_uncompressed_2d(
+    uint2 gid [[thread_position_in_grid]],
+    constant TexUntileParams& params [[buffer(0)]],
+    device const uint* guest_ram [[buffer(1)]],
+    texture2d<float, access::write> dst_tex [[texture(0)]]) {
+  if (gid.x >= params.width_blocks || gid.y >= params.height_blocks) {
+    return;
+  }
+  const uint byte_off = xenos_compute_guest_byte_offset(gid.x, gid.y, 0u, params);
+  const float4 color = xenos_unpack_texel(guest_ram, byte_off, params);
+  dst_tex.write(color, gid);
+}
+
+// Directly untiles & converts uncompressed Xenos 3D textures straight into texture3d<float, write>.
+kernel void tex_untile_uncompressed_3d(
+    uint3 gid [[thread_position_in_grid]],
+    constant TexUntileParams& params [[buffer(0)]],
+    device const uint* guest_ram [[buffer(1)]],
+    texture3d<float, access::write> dst_tex [[texture(0)]]) {
+  if (gid.x >= params.width_blocks || gid.y >= params.height_blocks ||
+      gid.z >= params.depth_slices) {
+    return;
+  }
+  const uint byte_off = xenos_compute_guest_byte_offset(gid.x, gid.y, gid.z, params);
+  const float4 color = xenos_unpack_texel(guest_ram, byte_off, params);
+  dst_tex.write(color, gid);
+}

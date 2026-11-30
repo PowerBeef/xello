@@ -186,6 +186,150 @@ std::string_view TextureTypeMsl(TextureDimension dim) noexcept {
   return "texture2d<float, access::sample>";
 }
 
+[[nodiscard]] constexpr bool IsRgbTextureBufferEligible(VertexFormat format, std::uint8_t stride,
+                                                        std::int32_t offset,
+                                                        std::uint32_t fetch_slot) noexcept {
+  return VertexFormatIsPacked3Component(format) && ((stride % 3U) == 0U) && offset >= 0 &&
+         ((offset % 3) == 0) && (vfetch_texture_buffer_base + fetch_slot) < 128U;
+}
+
+void EmitEdramBlendHelpers(std::ostringstream& out, bool uses_7e3, bool uses_pwl,
+                           bool uses_16expand, bool uses_prog_blend_read) {
+  if (uses_7e3) {
+    out << "// Exact Xenos 7e3 (FP10: 3-bit exp bias 3, 7-bit mantissa, range [0, 31.875] + 2b "
+           "A)\n";
+    out << "inline uint xenos_float32_to_7e3(float x) {\n";
+    out << "  if (!(x > 0.0f)) { return 0u; }\n";
+    out << "  if (x >= 31.875f) { return 0x3FFu; }\n";
+    out << "  uint bits = as_type<uint>(x);\n";
+    out << "  if (bits < 0x3E800000u) { return uint(rint(x * 512.0f)); }\n";
+    out << "  uint shifted = bits - 0x3E000000u;\n";
+    out << "  uint round_bias = 0x7FFFu + ((shifted >> 16u) & 1u);\n";
+    out << "  return min((shifted + round_bias) >> 16u, 0x3FFu);\n";
+    out << "}\n\n";
+
+    out << "inline float xenos_7e3_to_float32(uint v) {\n";
+    out << "  uint c = v & 0x3FFu;\n";
+    out << "  uint e = c >> 7u;\n";
+    out << "  uint m = c & 0x7Fu;\n";
+    out << "  if (e == 0u) { return float(m) * (1.0f / 512.0f); }\n";
+    out << "  return as_type<float>(((e + 124u) << 23u) | (m << 16u));\n";
+    out << "}\n\n";
+
+    out << "inline float4 xenos_quantize_7e3(float4 c) {\n";
+    out << "  return float4(xenos_7e3_to_float32(xenos_float32_to_7e3(c.r)),\n";
+    out << "                xenos_7e3_to_float32(xenos_float32_to_7e3(c.g)),\n";
+    out << "                xenos_7e3_to_float32(xenos_float32_to_7e3(c.b)),\n";
+    out << "                rint(saturate(c.a) * 3.0f) * (1.0f / 3.0f));\n";
+    out << "}\n\n";
+  }
+
+  if (uses_pwl) {
+    out << "// Exact Xbox 360 4-segment Piecewise-Linear (PWL) Gamma curve helpers.\n";
+    out << "inline float xenos_pwl_encode_scalar(float x) {\n";
+    out << "  float c = saturate(x);\n";
+    out << "  if (c < 0.0625f) { return c * 4.0f; }\n";
+    out << "  if (c < 0.125f) { return c * 2.0f + 0.125f; }\n";
+    out << "  if (c < 0.5f) { return c + 0.25f; }\n";
+    out << "  return c * 0.5f + 0.5f;\n";
+    out << "}\n\n";
+
+    out << "inline float xenos_pwl_decode_scalar(float y) {\n";
+    out << "  float c = saturate(y);\n";
+    out << "  if (c < 0.25f) { return c * 0.25f; }\n";
+    out << "  if (c < 0.375f) { return c * 0.5f - 0.0625f; }\n";
+    out << "  if (c < 0.75f) { return c - 0.25f; }\n";
+    out << "  return c * 2.0f - 1.0f;\n";
+    out << "}\n\n";
+
+    out << "inline float4 xenos_pwl_encode(float4 c) {\n";
+    out << "  return float4(xenos_pwl_encode_scalar(c.r), xenos_pwl_encode_scalar(c.g),\n";
+    out << "                xenos_pwl_encode_scalar(c.b), saturate(c.a));\n";
+    out << "}\n\n";
+
+    out << "inline float4 xenos_pwl_decode(float4 c) {\n";
+    out << "  return float4(xenos_pwl_decode_scalar(c.r), xenos_pwl_decode_scalar(c.g),\n";
+    out << "                xenos_pwl_decode_scalar(c.b), saturate(c.a));\n";
+    out << "}\n\n";
+  }
+
+  if (uses_16expand) {
+    out << "// Exact Xenos EDRAM 16_16 / 16_16_16_16_EXPAND signed [-32, 32] clamp & quantize.\n";
+    out << "inline float4 xenos_clamp_16expand(float4 c) {\n";
+    out << "  float4 cl = clamp(c, float4(-32.0f), float4(32.0f));\n";
+    out << "  return rint(cl * (32767.0f / 32.0f)) * (32.0f / 32767.0f);\n";
+    out << "}\n\n";
+  }
+
+  if (uses_prog_blend_read) {
+    out << "// Apple Silicon Tile Memory Programmable Blending (Xenos RB_BLENDCONTROL).\n";
+    out << "inline float4 xenos_blend_factor(uint factor, float4 src, float4 dst, float4 bc) {\n";
+    out << "  switch (factor & 0x1Fu) {\n";
+    out << "    case 0u:  return float4(0.0f);\n";
+    out << "    case 1u:  return float4(1.0f);\n";
+    out << "    case 4u:  return src;\n";
+    out << "    case 5u:  return float4(1.0f) - src;\n";
+    out << "    case 6u:  return float4(src.a);\n";
+    out << "    case 7u:  return float4(1.0f - src.a);\n";
+    out << "    case 8u:  return dst;\n";
+    out << "    case 9u:  return float4(1.0f) - dst;\n";
+    out << "    case 10u: return float4(dst.a);\n";
+    out << "    case 11u: return float4(1.0f - dst.a);\n";
+    out << "    case 12u: return bc;\n";
+    out << "    case 13u: return float4(1.0f) - bc;\n";
+    out << "    case 14u: return float4(bc.a);\n";
+    out << "    case 15u: return float4(1.0f - bc.a);\n";
+    out << "    case 16u: return float4(float3(min(src.a, 1.0f - dst.a)), 1.0f);\n";
+    out << "    default:  return float4(1.0f);\n";
+    out << "  }\n";
+    out << "}\n\n";
+
+    out << "inline float3 xenos_blend_op3(uint op, float3 s, float3 d) {\n";
+    out << "  switch (op & 7u) {\n";
+    out << "    case 1u: return s - d;\n";
+    out << "    case 2u: return min(s, d);\n";
+    out << "    case 3u: return max(s, d);\n";
+    out << "    case 4u: return d - s;\n";
+    out << "    default: return s + d;\n";
+    out << "  }\n";
+    out << "}\n\n";
+
+    out << "inline float xenos_blend_op1(uint op, float s, float d) {\n";
+    out << "  switch (op & 7u) {\n";
+    out << "    case 1u: return s - d;\n";
+    out << "    case 2u: return min(s, d);\n";
+    out << "    case 3u: return max(s, d);\n";
+    out << "    case 4u: return d - s;\n";
+    out << "    default: return s + d;\n";
+    out << "  }\n";
+    out << "}\n\n";
+
+    out << "inline float4 xenos_programmable_blend(float4 src, float4 dst, uint ctrl,\n";
+    out << "                                       uint blend_const_rgba8) {\n";
+    out << "  if ((ctrl & 0x8000u) == 0u) { return src; }\n";
+    out << "  float4 bc = float4(float(blend_const_rgba8 & 0xFFu),\n";
+    out << "                     float((blend_const_rgba8 >> 8u) & 0xFFu),\n";
+    out << "                     float((blend_const_rgba8 >> 16u) & 0xFFu),\n";
+    out << "                     float(blend_const_rgba8 >> 24u)) * (1.0f / 255.0f);\n";
+    out << "  float3 sf_rgb = xenos_blend_factor(ctrl & 0x1Fu, src, dst, bc).rgb;\n";
+    out << "  float3 df_rgb = xenos_blend_factor((ctrl >> 8u) & 0x1Fu, src, dst, bc).rgb;\n";
+    out << "  uint rgb_op = (ctrl >> 5u) & 7u;\n";
+    out << "  float3 out_rgb = (rgb_op == 2u || rgb_op == 3u)\n";
+    out << "      ? xenos_blend_op3(rgb_op, src.rgb, dst.rgb)\n";
+    out << "      : xenos_blend_op3(rgb_op, xenos_mul(float4(src.rgb, 0.0f), float4(sf_rgb, "
+           "0.0f)).rgb,\n";
+    out << "                        xenos_mul(float4(dst.rgb, 0.0f), float4(df_rgb, 0.0f)).rgb);\n";
+    out << "  float sf_a = xenos_blend_factor((ctrl >> 16u) & 0x1Fu, src, dst, bc).a;\n";
+    out << "  float df_a = xenos_blend_factor((ctrl >> 24u) & 0x1Fu, src, dst, bc).a;\n";
+    out << "  uint a_op = (ctrl >> 21u) & 7u;\n";
+    out << "  float out_a = (a_op == 2u || a_op == 3u)\n";
+    out << "      ? xenos_blend_op1(a_op, src.a, dst.a)\n";
+    out << "      : xenos_blend_op1(a_op, xenos_mul(src.a, sf_a), xenos_mul(dst.a, df_a));\n";
+    out << "  return float4(out_rgb, out_a);\n";
+    out << "}\n\n";
+  }
+}
+
 void EmitCommonPreamble(std::ostringstream& out, bool needs_vfetch_helpers, bool uses_memexport,
                         bool uses_cube, bool uses_transcendentals) {
   out << "// Auto-generated by X-Metal Direct UCODE -> SSA IR -> MSL 4.1 Compiler\n";
@@ -997,13 +1141,23 @@ void EmitVFetchStmt(const IrVFetchStmt& vf, EmitterContext& ctx, std::ostringstr
       FormatGprIndex(vf.src_reg, vf.src_reg_am, RelativeRegister::kAddressA0, ctx.gpr_array_size),
       FormatMslChannel(vf.src_channel));
 
-  if (ctx.options.use_rgb_texture_buffers_vfetch && VertexFormatIsPacked3Component(vf.format)) {
+  if (ctx.options.use_rgb_texture_buffers_vfetch &&
+      IsRgbTextureBufferEligible(vf.format, vf.stride, vf.offset, vf.fetch_slot)) {
+    const std::uint32_t stride_elems = static_cast<std::uint32_t>(vf.stride) / 3U;
+    const std::int32_t offset_elems = vf.offset / 3;
     out << ip
-        << std::format("uint {}_vidx = uint(max(0, int({}) + sys.vfetch_base_vertex));\n", var,
+        << std::format("int {0}_vidx = int({1}) + sys.vfetch_base_vertex;\n", var,
                        vf.is_index_rounded ? std::format("round({})", src_expr) : src_expr);
+    if (stride_elems == 1U && offset_elems == 0) {
+      out << ip << std::format("uint {0}_elem = uint(max(0, {0}_vidx));\n", var);
+    } else {
+      out << ip
+          << std::format("uint {0}_elem = uint(max(0, {0}_vidx * {1} + ({2})));\n", var,
+                         static_cast<std::int32_t>(stride_elems), offset_elems);
+    }
     out << ip
-        << std::format("float4 {} = float4(vfetch_rgb_{}.read({}_vidx).xyz, 1.0f);\n", var,
-                       vf.fetch_slot, var);
+        << std::format("float4 {0} = float4(vfetch_rgb_{1}.read({0}_elem).xyz, 1.0f);\n", var,
+                       vf.fetch_slot);
   } else {
     out << ip
         << std::format("uint2 {0}_fc = fetch_consts.vertex_fetch[{1}u];\n", var,
@@ -1608,12 +1762,27 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
       .warnings = {},
   };
 
+  bool needs_raw_vfetch_helpers = false;
   if (options.use_rgb_texture_buffers_vfetch) {
     for (const auto& vb : meta.vertex_bindings) {
-      if (VertexFormatIsPacked3Component(vb.format)) {
-        ctx.used_rgb_vfetch_slots.insert(vb.fetch_slot);
+      if (IsRgbTextureBufferEligible(vb.format, vb.stride, vb.offset, vb.fetch_slot)) {
+        if (ctx.used_rgb_vfetch_slots.insert(vb.fetch_slot).second) {
+          result.rgb_vfetch_bindings.push_back(RgbVFetchBinding{
+              .fetch_slot = vb.fetch_slot,
+              .texture_index = vfetch_texture_buffer_base + vb.fetch_slot,
+              .format = vb.format,
+              .stride_dwords = vb.stride,
+              .offset_dwords = vb.offset,
+              .is_signed = vb.is_signed,
+              .is_normalized = vb.is_normalized,
+          });
+        }
+      } else {
+        needs_raw_vfetch_helpers = true;
       }
     }
+  } else {
+    needs_raw_vfetch_helpers = !meta.vertex_bindings.empty();
   }
   for (const auto& tb : meta.texture_bindings) {
     if (tb.fetch_slot < max_texture_bindings) {
@@ -1623,6 +1792,42 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
     ctx.used_samplers.insert(tb.fetch_slot & (max_sampler_bindings - 1U));
   }
 
+  // Evaluate Phase 5 Apple Silicon Programmable Blending requirements on pixel shaders.
+  const std::uint8_t active_color_mask =
+      (module.shader_type == ShaderType::kPixel)
+          ? ((meta.color_target_mask != 0U) ? meta.color_target_mask : 0x1U)
+          : 0U;
+  std::array<EdramBlendMode, max_color_targets> active_rt_blend_modes = {
+      EdramBlendMode::kNone,
+      EdramBlendMode::kNone,
+      EdramBlendMode::kNone,
+      EdramBlendMode::kNone,
+  };
+  bool uses_7e3 = false;
+  bool uses_pwl = false;
+  bool uses_16expand = false;
+  std::uint8_t prog_blend_read_mask = 0U;
+  if (module.shader_type == ShaderType::kPixel) {
+    for (std::uint32_t i = 0U; i < max_color_targets; ++i) {
+      if ((active_color_mask & (1U << i)) == 0U) {
+        continue;
+      }
+      const EdramBlendMode mode = options.EffectiveEdramBlendMode(i);
+      active_rt_blend_modes[i] = mode;
+      if (mode == EdramBlendMode::k7e3ClampQuantize) {
+        uses_7e3 = true;
+      } else if (mode == EdramBlendMode::kPwlGamma) {
+        uses_pwl = true;
+      } else if (mode == EdramBlendMode::k16Expand) {
+        uses_16expand = true;
+      }
+      if (mode != EdramBlendMode::kNone && options.enable_programmable_blend_read) {
+        prog_blend_read_mask = static_cast<std::uint8_t>(prog_blend_read_mask | (1U << i));
+      }
+    }
+  }
+  result.programmable_blend_rt_mask = prog_blend_read_mask;
+
   bool uses_cube = false;
   bool uses_transcendentals = false;
   CheckModuleFeatures(module.main_block, uses_cube, uses_transcendentals, ctx.uses_tex_state);
@@ -1631,8 +1836,9 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
   }
 
   std::ostringstream out;
-  EmitCommonPreamble(out, !meta.vertex_bindings.empty(), meta.uses_memexport, uses_cube,
+  EmitCommonPreamble(out, needs_raw_vfetch_helpers, meta.uses_memexport, uses_cube,
                      uses_transcendentals);
+  EmitEdramBlendHelpers(out, uses_7e3, uses_pwl, uses_16expand, prog_blend_read_mask != 0U);
   EmitStageStructs(module, options, out);
 
   // Forward-declare and emit subroutines (called via kCondCall).
@@ -1676,7 +1882,7 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
                      fetch_constants_buffer_index);
 
   const bool has_extra_bindings = !meta.texture_bindings.empty() || !ctx.used_samplers.empty() ||
-                                  !ctx.used_rgb_vfetch_slots.empty();
+                                  !ctx.used_rgb_vfetch_slots.empty() || prog_blend_read_mask != 0U;
 
   out << std::format("    device {}uint* guest_ram [[buffer({})]]{}\n",
                      meta.uses_memexport ? "" : "const ", guest_ram_buffer_index,
@@ -1684,7 +1890,7 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
 
   std::vector<std::string> extra_decls;
   extra_decls.reserve(meta.texture_bindings.size() + ctx.used_rgb_vfetch_slots.size() +
-                      ctx.used_samplers.size());
+                      ctx.used_samplers.size() + max_color_targets);
   for (const auto& tb : meta.texture_bindings) {
     extra_decls.push_back(std::format("    {} tex_{} [[texture({})]]", TextureTypeMsl(tb.dimension),
                                       tb.fetch_slot, texture_binding_base + tb.fetch_slot));
@@ -1697,6 +1903,11 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
   for (const std::uint32_t smp_slot : ctx.used_samplers) {
     extra_decls.push_back(std::format("    sampler smp_{} [[sampler({})]]", smp_slot,
                                       sampler_binding_base + smp_slot));
+  }
+  for (std::uint32_t i = 0U; i < max_color_targets; ++i) {
+    if ((prog_blend_read_mask & (1U << i)) != 0U) {
+      extra_decls.push_back(std::format("    float4 dst_color{0} [[color({0})]]", i));
+    }
   }
   for (std::size_t i = 0U; i < extra_decls.size(); ++i) {
     out << extra_decls[i] << ((i + 1U < extra_decls.size()) ? ",\n" : ") {\n");
@@ -1758,6 +1969,45 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
     out << "  // Xenos clip-space Z -> Metal [0, 1] NDC adjustment.\n";
     out << "  out.position.z = out.position.z * sys.ndc_z_scale + out.position.w * "
            "sys.ndc_z_offset;\n";
+  } else {
+    for (std::uint32_t i = 0U; i < max_color_targets; ++i) {
+      const EdramBlendMode mode = active_rt_blend_modes[i];
+      if (mode == EdramBlendMode::kNone) {
+        continue;
+      }
+      const bool read_dst = (prog_blend_read_mask & (1U << i)) != 0U;
+      if (mode == EdramBlendMode::k7e3ClampQuantize) {
+        if (read_dst) {
+          out << std::format(
+              "  out.color{0} = xenos_quantize_7e3(xenos_programmable_blend("
+              "xenos_quantize_7e3(out.color{0}), xenos_quantize_7e3(dst_color{0}), "
+              "sys.edram_format_flags, sys.padding_0));\n",
+              i);
+        } else {
+          out << std::format("  out.color{0} = xenos_quantize_7e3(out.color{0});\n", i);
+        }
+      } else if (mode == EdramBlendMode::kPwlGamma) {
+        if (read_dst) {
+          out << std::format(
+              "  out.color{0} = xenos_pwl_encode(xenos_programmable_blend("
+              "saturate(out.color{0}), xenos_pwl_decode(dst_color{0}), "
+              "sys.edram_format_flags, sys.padding_0));\n",
+              i);
+        } else {
+          out << std::format("  out.color{0} = xenos_pwl_encode(out.color{0});\n", i);
+        }
+      } else if (mode == EdramBlendMode::k16Expand) {
+        if (read_dst) {
+          out << std::format(
+              "  out.color{0} = xenos_clamp_16expand(xenos_programmable_blend("
+              "xenos_clamp_16expand(out.color{0}), xenos_clamp_16expand(dst_color{0}), "
+              "sys.edram_format_flags, sys.padding_0));\n",
+              i);
+        } else {
+          out << std::format("  out.color{0} = xenos_clamp_16expand(out.color{0});\n", i);
+        }
+      }
+    }
   }
   out << "  return out;\n";
   out << "}\n";
@@ -1795,6 +2045,8 @@ CompiledShader CompileUcodeToMsl4(std::span<const std::uint32_t> dwords, ShaderT
   }
   compiled.msl_source = std::move(emitted.msl_source);
   compiled.entry_point_name = std::move(emitted.entry_point_name);
+  compiled.rgb_vfetch_bindings = std::move(emitted.rgb_vfetch_bindings);
+  compiled.programmable_blend_rt_mask = emitted.programmable_blend_rt_mask;
   compiled.warnings.insert(compiled.warnings.end(), emitted.warnings.begin(),
                            emitted.warnings.end());
   compiled.ok = true;

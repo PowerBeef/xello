@@ -38,12 +38,15 @@ struct ShaderCompileResult {
   double mtl4_compile_ms = 0.0;
   std::string entry_point_name;
   ucode::ShaderMetadata metadata{};
+  std::vector<ucode::RgbVFetchBinding> rgb_vfetch_bindings;
+  std::uint8_t programmable_blend_rt_mask = 0U;
   std::string error_message;
 };
 
 // Concrete per-color-attachment specialization descriptor (pure C++23).
 struct ColorAttachmentBlendKey {
   ColorRenderTargetFormat format = ColorRenderTargetFormat::k_8_8_8_8;
+  ucode::EdramBlendMode edram_blend_mode = ucode::EdramBlendMode::kNone;
   bool blend_enabled = false;
   BlendFactor src_rgb = BlendFactor::kOne;
   BlendFactor dst_rgb = BlendFactor::kZero;
@@ -82,6 +85,7 @@ struct RenderPipelineLookupResult {
 struct PipelineCacheConfig {
   bool enable_async_specialization = true;
   bool enable_pipeline_serializer = true;
+  bool enable_rgb_vfetch_texture_buffers = true;
   std::filesystem::path archive_lookup_path;
 };
 
@@ -139,6 +143,8 @@ class PipelineCache {
   [[nodiscard]] bool HasShader(std::uint64_t shader_hash) const noexcept;
   [[nodiscard]] const ucode::ShaderMetadata* FindShaderMetadata(
       std::uint64_t shader_hash) const noexcept;
+  [[nodiscard]] std::vector<ucode::RgbVFetchBinding> FindRgbVFetchBindings(
+      std::uint64_t shader_hash) const;
 
   // Retrieves a specialized PSO if ready, otherwise synchronously builds/returns the unspecialized
   // flexible PSO (MTLPixelFormatUnspecialized, MTL4BlendStateUnspecialized, Inherited mapping)

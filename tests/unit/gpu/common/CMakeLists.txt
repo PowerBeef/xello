@@ -5,5 +5,6 @@
 # Register new test translation units via target_sources(xmetal-tests PRIVATE ...).
 
 target_sources(xmetal-tests PRIVATE
+  edram_tiling_prim_test.cc
   pm4_test.cc
 )
