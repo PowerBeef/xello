@@ -1,0 +1,125 @@
+// Copyright (c) 2026 X-Metal Contributors
+// SPDX-License-Identifier: BSD-3-Clause
+
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <string_view>
+
+namespace xmetal::vfs {
+
+class VfsEntry;
+
+enum class VfsStatus : std::uint32_t {
+  kSuccess = 0,
+  kNotFound,
+  kInvalidPath,
+  kAccessDenied,
+  kReadOnly,
+  kAlreadyExists,
+  kNotADirectory,
+  kIsADirectory,
+  kInvalidFormat,
+  kIoError,
+  kOutOfRange,
+  kNotSupported,
+  kNotMounted,
+  kClosed,
+};
+
+[[nodiscard]] constexpr std::string_view ToString(VfsStatus status) noexcept {
+  switch (status) {
+    case VfsStatus::kSuccess:
+      return "Success";
+    case VfsStatus::kNotFound:
+      return "NotFound";
+    case VfsStatus::kInvalidPath:
+      return "InvalidPath";
+    case VfsStatus::kAccessDenied:
+      return "AccessDenied";
+    case VfsStatus::kReadOnly:
+      return "ReadOnly";
+    case VfsStatus::kAlreadyExists:
+      return "AlreadyExists";
+    case VfsStatus::kNotADirectory:
+      return "NotADirectory";
+    case VfsStatus::kIsADirectory:
+      return "IsADirectory";
+    case VfsStatus::kInvalidFormat:
+      return "InvalidFormat";
+    case VfsStatus::kIoError:
+      return "IoError";
+    case VfsStatus::kOutOfRange:
+      return "OutOfRange";
+    case VfsStatus::kNotSupported:
+      return "NotSupported";
+    case VfsStatus::kNotMounted:
+      return "NotMounted";
+    case VfsStatus::kClosed:
+      return "Closed";
+  }
+  return "Unknown";
+}
+
+enum class VfsFileAccess : std::uint32_t {
+  kReadOnly = 1U << 0,
+  kWriteOnly = 1U << 1,
+  kReadWrite = kReadOnly | kWriteOnly,
+};
+
+[[nodiscard]] constexpr bool HasReadAccess(VfsFileAccess access) noexcept {
+  return (static_cast<std::uint32_t>(access) &
+          static_cast<std::uint32_t>(VfsFileAccess::kReadOnly)) != 0U;
+}
+
+[[nodiscard]] constexpr bool HasWriteAccess(VfsFileAccess access) noexcept {
+  return (static_cast<std::uint32_t>(access) &
+          static_cast<std::uint32_t>(VfsFileAccess::kWriteOnly)) != 0U;
+}
+
+class VfsFile {
+ public:
+  VfsFile(VfsEntry* entry, VfsFileAccess access) noexcept : entry_(entry), access_(access) {}
+  virtual ~VfsFile() = default;
+
+  VfsFile(const VfsFile&) = delete;
+  VfsFile& operator=(const VfsFile&) = delete;
+  VfsFile(VfsFile&&) = delete;
+  VfsFile& operator=(VfsFile&&) = delete;
+
+  [[nodiscard]] VfsEntry* entry() const noexcept { return entry_; }
+  [[nodiscard]] VfsFileAccess access() const noexcept { return access_; }
+  [[nodiscard]] bool is_open() const noexcept { return is_open_; }
+
+  virtual VfsStatus ReadSync(std::span<std::byte> buffer, std::uint64_t byte_offset,
+                             std::size_t* out_bytes_read) = 0;
+
+  virtual VfsStatus WriteSync(std::span<const std::byte> buffer, std::uint64_t byte_offset,
+                              std::size_t* out_bytes_written) {
+    (void)buffer;
+    (void)byte_offset;
+    if (out_bytes_written != nullptr) {
+      *out_bytes_written = 0U;
+    }
+    return VfsStatus::kReadOnly;
+  }
+
+  virtual VfsStatus SetLength(std::uint64_t new_length) {
+    (void)new_length;
+    return VfsStatus::kReadOnly;
+  }
+
+  virtual void Close() noexcept { is_open_ = false; }
+
+ protected:
+  void MarkClosed() noexcept { is_open_ = false; }
+
+ private:
+  VfsEntry* entry_ = nullptr;
+  VfsFileAccess access_ = VfsFileAccess::kReadOnly;
+  bool is_open_ = true;
+};
+
+}  // namespace xmetal::vfs

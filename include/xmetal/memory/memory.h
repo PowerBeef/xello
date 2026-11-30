@@ -1,0 +1,219 @@
+// Copyright (c) 2026 X-Metal Contributors
+// SPDX-License-Identifier: BSD-3-Clause
+
+#pragma once
+
+#include "xmetal/memory/dirty_tracker.h"
+#include "xmetal/memory/heap.h"
+#include "xmetal/memory/mmio.h"
+
+#include <bit>
+#include <concepts>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+
+namespace xmetal::memory {
+
+// Configuration passed to Memory::Initialize (decoupled from CVar storage).
+struct MemoryConfig {
+  bool protect_zero = true;
+  bool scribble_heap = false;
+};
+
+namespace detail {
+
+template <typename T>
+  requires(std::integral<T> || std::floating_point<T>)
+[[nodiscard]] inline T ByteSwapBigEndian(T value) noexcept {
+  if constexpr (sizeof(T) == 1U) {
+    return value;
+  } else if constexpr (std::integral<T>) {
+    return std::byteswap(value);
+  } else if constexpr (sizeof(T) == 4U) {
+    return std::bit_cast<T>(std::byteswap(std::bit_cast<std::uint32_t>(value)));
+  } else if constexpr (sizeof(T) == 8U) {
+    return std::bit_cast<T>(std::byteswap(std::bit_cast<std::uint64_t>(value)));
+  }
+}
+
+}  // namespace detail
+
+// Complete Xbox 360 4 GiB guest virtual address space backed by one dedicated permanently-RW,
+// 16 KiB-aligned 512 MiB physical RAM arena for zero-copy Apple Silicon UMA Metal 4.1 access.
+class Memory {
+ public:
+  Memory() = default;
+  ~Memory();
+
+  Memory(const Memory&) = delete;
+  Memory& operator=(const Memory&) = delete;
+  Memory(Memory&&) = delete;
+  Memory& operator=(Memory&&) = delete;
+
+  [[nodiscard]] bool Initialize(const MemoryConfig& config = {});
+  void Shutdown();
+
+  [[nodiscard]] bool IsInitialized() const noexcept { return initialized_; }
+  [[nodiscard]] const MemoryConfig& Config() const noexcept { return config_; }
+
+  // Contiguous 4 GiB + 16 KiB guest virtual reservation base (ARM64 JIT pinned x20).
+  [[nodiscard]] std::uint8_t* virtual_membase() const noexcept { return virtual_membase_; }
+
+  // Dedicated permanently PROT_READ|PROT_WRITE 16 KiB-aligned 512 MiB physical RAM backing
+  // (ARM64 JIT pinned x21 & Metal 4.1 zero-copy newBufferWithBytesNoCopy: backing).
+  // NON-NEGOTIABLE INVARIANT: mprotect / mach_vm_protect is NEVER called on this region.
+  [[nodiscard]] std::uint8_t* physical_ram_backing_rw() const noexcept {
+    return physical_ram_backing_rw_;
+  }
+
+  // 128-byte aligned 128 KiB byte-per-page dirty table (ARM64 JIT pinned x22).
+  [[nodiscard]] std::uint8_t* dirty_table_base() noexcept {
+    return dirty_tracker_ ? dirty_tracker_->RawTableData() : nullptr;
+  }
+
+  [[nodiscard]] const std::uint8_t* dirty_table_base() const noexcept {
+    return dirty_tracker_ ? dirty_tracker_->RawTableData() : nullptr;
+  }
+
+  // Exact branchless 64-bit translation offset matching the ARM64 JIT sequence:
+  //   0x00000000..0xDFFFFFFF -> ea
+  //   0xE0000000..0xFFFFFFFF -> ea + 0x1000 (0xFFFFF000 wraps cleanly into the 16 KiB remapped
+  //   tail)
+  [[nodiscard]] static constexpr std::uint64_t TranslateVirtualOffset(
+      std::uint32_t guest_addr) noexcept {
+    const std::uint64_t ea = guest_addr;
+    return (guest_addr >= physical_mirror_4k_base) ? (ea + physical_mirror_4k_offset) : ea;
+  }
+
+  [[nodiscard]] inline std::uint8_t* TranslateVirtual(std::uint32_t guest_addr) const noexcept {
+    return virtual_membase_ + TranslateVirtualOffset(guest_addr);
+  }
+
+  [[nodiscard]] inline std::uint8_t* TranslatePhysical(std::uint32_t phys_addr) const noexcept {
+    return physical_ram_backing_rw_ + (phys_addr & physical_address_mask);
+  }
+
+  [[nodiscard]] static constexpr bool IsPhysicalMirrorAddress(std::uint32_t guest_addr) noexcept {
+    return guest_addr >= physical_mirror_64k_base;
+  }
+
+  [[nodiscard]] static constexpr std::uint32_t PhysicalMirrorToPhysical(
+      std::uint32_t guest_addr) noexcept {
+    return PhysicalHeap::MirrorAddressToPhysical(guest_addr);
+  }
+
+  [[nodiscard]] static constexpr std::uint32_t PhysicalToVirtualMirror(
+      std::uint32_t phys_addr, PhysicalMirror mirror) noexcept {
+    return PhysicalHeap::PhysicalToMirrorAddress(phys_addr, mirror);
+  }
+
+  // Typed big-endian guest memory loads and stores.
+  // 32-bit reads/writes hitting a registered MMIO range dispatch directly to MmioRegistry.
+  // Physical-mirror writes enforce strict store-before-dirty ordering in DirtyTracker.
+  template <typename T>
+    requires(std::integral<T> || std::floating_point<T>)
+  [[nodiscard]] T Read(std::uint32_t guest_addr) const {
+    if constexpr (sizeof(T) == 4U) {
+      if (mmio_registry_.MaybeMmioAddress(guest_addr)) {
+        std::uint32_t mmio_value = 0U;
+        if (mmio_registry_.Read32(guest_addr, &mmio_value)) {
+          return std::bit_cast<T>(mmio_value);
+        }
+      }
+    }
+    T raw{};
+    std::memcpy(&raw, TranslateVirtual(guest_addr), sizeof(T));
+    return detail::ByteSwapBigEndian(raw);
+  }
+
+  template <typename T>
+    requires(std::integral<T> || std::floating_point<T>)
+  void Write(std::uint32_t guest_addr, T value) {
+    if constexpr (sizeof(T) == 4U) {
+      if (mmio_registry_.MaybeMmioAddress(guest_addr)) {
+        if (mmio_registry_.Write32(guest_addr, std::bit_cast<std::uint32_t>(value))) {
+          return;
+        }
+      }
+    }
+    const T encoded = detail::ByteSwapBigEndian(value);
+    std::memcpy(TranslateVirtual(guest_addr), &encoded, sizeof(T));
+    if (IsPhysicalMirrorAddress(guest_addr) && dirty_tracker_) {
+      const std::uint32_t phys = PhysicalMirrorToPhysical(guest_addr);
+      dirty_tracker_->MarkRangeDirty(phys, static_cast<std::uint32_t>(sizeof(T)));
+    }
+  }
+
+  void CopyToGuest(std::uint32_t guest_addr, const void* src, std::size_t size);
+  void CopyFromGuest(void* dst, std::uint32_t guest_addr, std::size_t size) const;
+  void FillGuest(std::uint32_t guest_addr, std::uint8_t value, std::size_t size);
+  void ZeroGuest(std::uint32_t guest_addr, std::size_t size);
+
+  // Heap region accessors.
+  [[nodiscard]] VirtualHeap& virtual_heap_4k() noexcept { return *virtual_heap_4k_; }
+  [[nodiscard]] const VirtualHeap& virtual_heap_4k() const noexcept { return *virtual_heap_4k_; }
+
+  [[nodiscard]] VirtualHeap& virtual_heap_64k() noexcept { return *virtual_heap_64k_; }
+  [[nodiscard]] const VirtualHeap& virtual_heap_64k() const noexcept { return *virtual_heap_64k_; }
+
+  [[nodiscard]] VirtualHeap& title_heap() noexcept { return *title_heap_; }
+  [[nodiscard]] const VirtualHeap& title_heap() const noexcept { return *title_heap_; }
+
+  [[nodiscard]] PhysicalHeap& physical_heap() noexcept { return *physical_heap_; }
+  [[nodiscard]] const PhysicalHeap& physical_heap() const noexcept { return *physical_heap_; }
+
+  [[nodiscard]] Heap* LookupHeap(std::uint32_t guest_addr) noexcept;
+  [[nodiscard]] const Heap* LookupHeap(std::uint32_t guest_addr) const noexcept;
+
+  // High-level convenience heap dispatchers.
+  [[nodiscard]] std::uint32_t AllocateVirtual(std::uint32_t size, std::uint32_t alignment,
+                                              PageAccess access, bool use_64k_heap = false,
+                                              AllocationFlags flags = {});
+  [[nodiscard]] std::uint32_t AllocatePhysical(std::uint32_t size, std::uint32_t alignment,
+                                               PageAccess access,
+                                               PhysicalMirror mirror = PhysicalMirror::kMirror64K,
+                                               AllocationFlags flags = {});
+  [[nodiscard]] bool AllocateAt(std::uint32_t guest_addr, std::uint32_t size, PageAccess access);
+  bool Deallocate(std::uint32_t guest_addr, std::uint32_t* out_size = nullptr);
+  bool Protect(std::uint32_t guest_addr, std::uint32_t size, PageAccess new_access,
+               PageAccess* out_old_access = nullptr);
+  [[nodiscard]] std::uint32_t QuerySize(std::uint32_t guest_addr) const;
+  [[nodiscard]] PageAccess QueryProtect(std::uint32_t guest_addr) const;
+
+  // Subsystem accessors.
+  [[nodiscard]] ShadowPageTable& shadow_page_table() noexcept { return shadow_page_table_; }
+  [[nodiscard]] const ShadowPageTable& shadow_page_table() const noexcept {
+    return shadow_page_table_;
+  }
+
+  [[nodiscard]] DirtyTracker& dirty_tracker() noexcept { return *dirty_tracker_; }
+  [[nodiscard]] const DirtyTracker& dirty_tracker() const noexcept { return *dirty_tracker_; }
+
+  [[nodiscard]] MmioRegistry& mmio_registry() noexcept { return mmio_registry_; }
+  [[nodiscard]] const MmioRegistry& mmio_registry() const noexcept { return mmio_registry_; }
+
+  // Total metadata footprint outside the 512 MiB physical backing (KPI: <= 8 MiB).
+  [[nodiscard]] std::size_t TotalMetadataBytes() const noexcept;
+
+ private:
+  bool MapPhysicalMirror(std::uint64_t virtual_offset, std::uint64_t physical_offset,
+                         std::uint64_t size);
+
+  bool initialized_ = false;
+  MemoryConfig config_{};
+  std::uint8_t* physical_ram_backing_rw_ = nullptr;
+  std::uint8_t* virtual_membase_ = nullptr;
+
+  ShadowPageTable shadow_page_table_;
+  std::unique_ptr<DirtyTracker> dirty_tracker_;
+  MmioRegistry mmio_registry_;
+
+  std::unique_ptr<VirtualHeap> virtual_heap_4k_;
+  std::unique_ptr<VirtualHeap> virtual_heap_64k_;
+  std::unique_ptr<VirtualHeap> title_heap_;
+  std::unique_ptr<PhysicalHeap> physical_heap_;
+};
+
+}  // namespace xmetal::memory

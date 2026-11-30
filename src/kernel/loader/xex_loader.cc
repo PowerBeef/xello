@@ -1,0 +1,1098 @@
+// Copyright (c) 2026 X-Metal Contributors
+// SPDX-License-Identifier: BSD-3-Clause
+
+#include "xmetal/base/bit_ops.h"
+#include "xmetal/base/endian.h"
+#include "xmetal/base/logging.h"
+#include "xmetal/kernel/xex_module.h"
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cctype>
+#include <chrono>
+#include <cstdarg>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <mspack/lzx.h>
+#include <mspack/mspack.h>
+#include <unordered_map>
+
+namespace xmetal::kernel {
+
+namespace {
+
+constexpr std::uint16_t pe_dos_magic = 0x5A4DU;         // "MZ"
+constexpr std::uint32_t pe_nt_signature = 0x00004550U;  // "PE\0\0"
+constexpr std::uint16_t pe_opt_magic32 = 0x010BU;
+
+constexpr std::uint32_t image_scn_mem_execute = 0x20000000U;
+constexpr std::uint32_t image_scn_mem_read = 0x40000000U;
+constexpr std::uint32_t image_scn_mem_write = 0x80000000U;
+
+constexpr std::uint32_t max_image_size_bytes = 512U * 1024U * 1024U;
+
+// ============================================================================
+// libmspack Custom Memory-Stream Callbacks
+// ============================================================================
+
+struct MspackMemoryFile {
+  std::uint8_t* data = nullptr;
+  std::size_t size = 0U;
+  std::size_t pos = 0U;
+  bool writable = false;
+};
+
+int MspackMemoryRead(struct mspack_file* file, void* buffer, int bytes) {
+  auto* mf = reinterpret_cast<MspackMemoryFile*>(file);
+  if (mf == nullptr || buffer == nullptr || bytes < 0) {
+    return -1;
+  }
+  if (bytes == 0 || mf->pos >= mf->size) {
+    return 0;
+  }
+  const std::size_t avail = mf->size - mf->pos;
+  const std::size_t count = std::min<std::size_t>(avail, static_cast<std::size_t>(bytes));
+  std::memcpy(buffer, mf->data + mf->pos, count);
+  mf->pos += count;
+  return static_cast<int>(count);
+}
+
+int MspackMemoryWrite(struct mspack_file* file, void* buffer, int bytes) {
+  auto* mf = reinterpret_cast<MspackMemoryFile*>(file);
+  if (mf == nullptr || !mf->writable || buffer == nullptr || bytes < 0) {
+    return -1;
+  }
+  if (bytes == 0) {
+    return 0;
+  }
+  const auto count = static_cast<std::size_t>(bytes);
+  if (mf->pos > mf->size || count > (mf->size - mf->pos)) {
+    return -1;
+  }
+  std::memcpy(mf->data + mf->pos, buffer, count);
+  mf->pos += count;
+  return bytes;
+}
+
+void* MspackAlloc(struct mspack_system* self, std::size_t bytes) {
+  (void)self;
+  return std::calloc(1U, bytes == 0U ? 1U : bytes);
+}
+
+void MspackFree(void* ptr) {
+  std::free(ptr);
+}
+
+// Note: libmspack's copy signature puts src BEFORE dest (see mspack.h).
+void MspackCopy(void* src, void* dest, std::size_t bytes) {
+  if (bytes > 0U) {
+    std::memcpy(dest, src, bytes);
+  }
+}
+
+// NOLINTNEXTLINE(modernize-avoid-variadic-functions)
+void MspackMessage(struct mspack_file* file, const char* format, ...) {
+  (void)file;
+  (void)format;
+}
+
+[[nodiscard]] bool EqualsIgnoreCaseAscii(std::string_view lhs, std::string_view rhs) noexcept {
+  if (lhs.size() != rhs.size()) {
+    return false;
+  }
+  for (std::size_t i = 0U; i < lhs.size(); ++i) {
+    if (std::tolower(static_cast<unsigned char>(lhs[i])) !=
+        std::tolower(static_cast<unsigned char>(rhs[i]))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+[[nodiscard]] bool HasValidPeMagic(std::span<const std::byte> image) noexcept {
+  if (image.size() < 0x40U) {
+    return false;
+  }
+  if (xmetal::base::LoadLittleEndian<std::uint16_t>(image.data()) != pe_dos_magic) {
+    return false;
+  }
+  const auto pe_offset = xmetal::base::LoadLittleEndian<std::uint32_t>(image.data() + 0x3CU);
+  if (pe_offset < 0x40U || static_cast<std::uint64_t>(pe_offset) + 24ULL > image.size()) {
+    return false;
+  }
+  return xmetal::base::LoadLittleEndian<std::uint32_t>(image.data() + pe_offset) == pe_nt_signature;
+}
+
+[[nodiscard]] xmetal::memory::PageAccess SectionCharacteristicsToAccess(
+    std::uint32_t characteristics) noexcept {
+  const bool r = (characteristics & image_scn_mem_read) != 0U;
+  const bool w = (characteristics & image_scn_mem_write) != 0U;
+  const bool x = (characteristics & image_scn_mem_execute) != 0U;
+  if (x && w) {
+    return xmetal::memory::PageAccess::kExecuteReadWrite;
+  }
+  if (x) {
+    return xmetal::memory::PageAccess::kExecuteRead;
+  }
+  if (w) {
+    return xmetal::memory::PageAccess::kReadWrite;
+  }
+  if (r) {
+    return xmetal::memory::PageAccess::kReadOnly;
+  }
+  return xmetal::memory::PageAccess::kReadOnly;
+}
+
+// Decrypts (if encrypted) and unframes the XEX2 normal-compression block chain into a contiguous
+// raw LZX bitstream. Performs strict structural validation on next_block_size and chunk framing
+// so a wrong AES session key is rejected immediately before invoking libmspack.
+[[nodiscard]] XexLoadStatus UnframeNormalCompressionBlocks(
+    std::span<const std::byte> xex_bytes, const Xex2ParsedHeaders& headers, bool encrypted,
+    std::span<const std::uint8_t, 16> session_key, std::vector<std::byte>* out_lzx_stream,
+    std::string* out_error) {
+  out_lzx_stream->clear();
+
+  const std::uint32_t first_block_size = headers.file_format.normal_info.first_block_size;
+  if (first_block_size < 24U) {
+    if (out_error != nullptr) {
+      *out_error = "Invalid NormalCompression first_block_size (< 24)";
+    }
+    return XexLoadStatus::kDecompressionFailed;
+  }
+
+  std::size_t src_offset = headers.header.pe_data_offset;
+  if (src_offset >= xex_bytes.size()) {
+    if (out_error != nullptr) {
+      *out_error = "PE data offset at or past EOF";
+    }
+    return XexLoadStatus::kTruncatedHeader;
+  }
+
+  out_lzx_stream->reserve(xex_bytes.size() - src_offset);
+
+  Aes128Key iv{};
+  std::vector<std::uint8_t> decrypted_buf;
+  std::uint32_t block_size = first_block_size;
+  std::size_t block_index = 0U;
+
+  while (block_size > 0U) {
+    if (block_size < 24U ||
+        static_cast<std::uint64_t>(src_offset) + block_size > xex_bytes.size()) {
+      if (out_error != nullptr) {
+        *out_error = "Compressed LZX block exceeds XEX2 file bounds";
+      }
+      return XexLoadStatus::kDecompressionFailed;
+    }
+
+    const std::uint8_t* block_ptr = nullptr;
+    if (encrypted) {
+      if ((block_size % 16U) != 0U) {
+        if (out_error != nullptr) {
+          *out_error = "Encrypted LZX block size is not a 16-byte AES multiple";
+        }
+        return XexLoadStatus::kDecryptionFailed;
+      }
+      decrypted_buf.resize(block_size);
+      const auto cipher_span = std::span<const std::uint8_t>(
+          reinterpret_cast<const std::uint8_t*>(xex_bytes.data() + src_offset), block_size);
+      if (!Aes128CbcDecrypt(session_key, iv, cipher_span, decrypted_buf)) {
+        if (out_error != nullptr) {
+          *out_error = "AES-128-CBC decryption failed on LZX block";
+        }
+        return XexLoadStatus::kDecryptionFailed;
+      }
+      block_ptr = decrypted_buf.data();
+    } else {
+      block_ptr = reinterpret_cast<const std::uint8_t*>(xex_bytes.data() + src_offset);
+    }
+
+    const auto next_block_size = xmetal::base::LoadBigEndian<std::uint32_t>(block_ptr);
+    const std::size_t next_offset = src_offset + block_size;
+    if (next_block_size != 0U) {
+      if (next_block_size < 24U ||
+          static_cast<std::uint64_t>(next_offset) + next_block_size > xex_bytes.size()) {
+        if (out_error != nullptr) {
+          *out_error = "Next LZX block size out of bounds (likely wrong key or corrupt stream)";
+        }
+        return XexLoadStatus::kDecompressionFailed;
+      }
+      if (encrypted && (next_block_size % 16U) != 0U) {
+        if (out_error != nullptr) {
+          *out_error = "Next encrypted LZX block size misaligned (likely wrong key)";
+        }
+        return XexLoadStatus::kDecompressionFailed;
+      }
+    }
+
+    // Parse [be16 chunk_size][chunk_bytes] sequence starting at byte 24 (after next_size + SHA-1).
+    std::size_t pos = 24U;
+    bool saw_zero_terminator = false;
+    std::size_t chunks_in_block = 0U;
+    while (pos + 2U <= block_size) {
+      const auto chunk_size = xmetal::base::LoadBigEndian<std::uint16_t>(block_ptr + pos);
+      pos += 2U;
+      if (chunk_size == 0U) {
+        saw_zero_terminator = true;
+        break;
+      }
+      if (pos + chunk_size > block_size) {
+        if (out_error != nullptr) {
+          *out_error = "LZX chunk size exceeds compressed block bounds";
+        }
+        return XexLoadStatus::kDecompressionFailed;
+      }
+      const auto* bytes = reinterpret_cast<const std::byte*>(block_ptr + pos);
+      out_lzx_stream->insert(out_lzx_stream->end(), bytes, bytes + chunk_size);
+      pos += chunk_size;
+      ++chunks_in_block;
+    }
+
+    if (chunks_in_block == 0U && !saw_zero_terminator) {
+      if (out_error != nullptr) {
+        *out_error = "Empty LZX block without chunk terminator";
+      }
+      return XexLoadStatus::kDecompressionFailed;
+    }
+
+    src_offset = next_offset;
+    block_size = next_block_size;
+    ++block_index;
+    if (block_index > 1'000'000U) {
+      if (out_error != nullptr) {
+        *out_error = "LZX block chain exceeded safety bound";
+      }
+      return XexLoadStatus::kDecompressionFailed;
+    }
+  }
+
+  return XexLoadStatus::kSuccess;
+}
+
+[[nodiscard]] XexLoadStatus DecodePayloadWithKey(std::span<const std::byte> xex_bytes,
+                                                 const Xex2ParsedHeaders& headers, bool encrypted,
+                                                 std::span<const std::uint8_t, 16> session_key,
+                                                 std::vector<std::byte>* out_pe_image,
+                                                 std::string* out_error) {
+  out_pe_image->clear();
+
+  const std::size_t pe_offset = headers.header.pe_data_offset;
+  if (pe_offset > xex_bytes.size()) {
+    if (out_error != nullptr) {
+      *out_error = "PE data offset exceeds XEX2 size";
+    }
+    return XexLoadStatus::kTruncatedHeader;
+  }
+
+  const std::uint32_t declared_image_size = headers.security_info.image_size;
+  if (declared_image_size > max_image_size_bytes) {
+    if (out_error != nullptr) {
+      *out_error = "Declared XEX2 image_size exceeds 512 MiB Xbox 360 RAM limit";
+    }
+    return XexLoadStatus::kInvalidPeImage;
+  }
+
+  switch (headers.file_format.compression_type) {
+    case Xex2CompressionType::kNone: {
+      const std::size_t payload_avail = xex_bytes.size() - pe_offset;
+      const std::size_t target_size = (declared_image_size != 0U)
+                                          ? static_cast<std::size_t>(declared_image_size)
+                                          : payload_avail;
+      if (target_size == 0U || target_size > max_image_size_bytes) {
+        if (out_error != nullptr) {
+          *out_error = "Empty or oversized uncompressed XEX2 payload";
+        }
+        return XexLoadStatus::kInvalidPeImage;
+      }
+
+      out_pe_image->assign(target_size, std::byte{0});
+      const std::size_t copy_len = std::min(payload_avail, target_size);
+      if (encrypted) {
+        const std::size_t aligned_len = std::min(payload_avail & ~static_cast<std::size_t>(15U),
+                                                 xmetal::base::AlignUp<std::size_t>(copy_len, 16U));
+        if (aligned_len == 0U) {
+          if (out_error != nullptr) {
+            *out_error = "Encrypted raw XEX2 payload smaller than 16 bytes";
+          }
+          return XexLoadStatus::kDecryptionFailed;
+        }
+        std::vector<std::uint8_t> decrypted(aligned_len);
+        Aes128Key iv{};
+        const auto cipher_span = std::span<const std::uint8_t>(
+            reinterpret_cast<const std::uint8_t*>(xex_bytes.data() + pe_offset), aligned_len);
+        if (!Aes128CbcDecrypt(session_key, iv, cipher_span, decrypted)) {
+          if (out_error != nullptr) {
+            *out_error = "AES-128-CBC decryption failed on raw payload";
+          }
+          return XexLoadStatus::kDecryptionFailed;
+        }
+        std::memcpy(out_pe_image->data(), decrypted.data(), std::min(copy_len, aligned_len));
+      } else if (copy_len > 0U) {
+        std::memcpy(out_pe_image->data(), xex_bytes.data() + pe_offset, copy_len);
+      }
+      return XexLoadStatus::kSuccess;
+    }
+
+    case Xex2CompressionType::kBasicCompression: {
+      std::uint64_t total_out = 0ULL;
+      std::uint64_t total_in = 0ULL;
+      for (const auto& blk : headers.file_format.basic_blocks) {
+        total_out += static_cast<std::uint64_t>(blk.data_size) + blk.zero_size;
+        total_in += blk.data_size;
+      }
+      const std::uint64_t target_size = std::max<std::uint64_t>(declared_image_size, total_out);
+      if (target_size == 0ULL || target_size > max_image_size_bytes) {
+        if (out_error != nullptr) {
+          *out_error = "BasicCompression output size invalid or exceeds 512 MiB";
+        }
+        return XexLoadStatus::kDecompressionFailed;
+      }
+      if (static_cast<std::uint64_t>(pe_offset) + total_in > xex_bytes.size()) {
+        if (out_error != nullptr) {
+          *out_error = "BasicCompression input blocks exceed XEX2 file bounds";
+        }
+        return XexLoadStatus::kDecompressionFailed;
+      }
+
+      out_pe_image->assign(static_cast<std::size_t>(target_size), std::byte{0});
+
+      Aes128Key iv{};
+      std::size_t src_pos = pe_offset;
+      std::size_t dst_pos = 0U;
+      for (const auto& blk : headers.file_format.basic_blocks) {
+        if (blk.data_size > 0U) {
+          if (encrypted) {
+            if ((blk.data_size % 16U) != 0U) {
+              if (out_error != nullptr) {
+                *out_error = "Encrypted BasicCompression data_size is not a 16-byte multiple";
+              }
+              return XexLoadStatus::kDecryptionFailed;
+            }
+            const auto cipher_span = std::span<const std::uint8_t>(
+                reinterpret_cast<const std::uint8_t*>(xex_bytes.data() + src_pos), blk.data_size);
+            const auto plain_span = std::span<std::uint8_t>(
+                reinterpret_cast<std::uint8_t*>(out_pe_image->data() + dst_pos), blk.data_size);
+            if (!Aes128CbcDecrypt(session_key, iv, cipher_span, plain_span)) {
+              if (out_error != nullptr) {
+                *out_error = "AES-128-CBC decryption failed on BasicCompression block";
+              }
+              return XexLoadStatus::kDecryptionFailed;
+            }
+          } else {
+            std::memcpy(out_pe_image->data() + dst_pos, xex_bytes.data() + src_pos, blk.data_size);
+          }
+          src_pos += blk.data_size;
+          dst_pos += blk.data_size;
+        }
+        dst_pos += blk.zero_size;
+      }
+      return XexLoadStatus::kSuccess;
+    }
+
+    case Xex2CompressionType::kNormalCompression: {
+      if (declared_image_size == 0U) {
+        if (out_error != nullptr) {
+          *out_error = "NormalCompression requires non-zero security_info.image_size";
+        }
+        return XexLoadStatus::kDecompressionFailed;
+      }
+      std::vector<std::byte> lzx_stream;
+      const XexLoadStatus unframe_status = UnframeNormalCompressionBlocks(
+          xex_bytes, headers, encrypted, session_key, &lzx_stream, out_error);
+      if (unframe_status != XexLoadStatus::kSuccess) {
+        return unframe_status;
+      }
+      return DecompressXexLzx(lzx_stream, headers.file_format.normal_info.window_size,
+                              declared_image_size, out_pe_image, out_error);
+    }
+
+    case Xex2CompressionType::kDeltaCompression:
+      if (out_error != nullptr) {
+        *out_error = "Delta-compressed patch XEX2 requires base image";
+      }
+      return XexLoadStatus::kUnsupportedCompression;
+  }
+
+  return XexLoadStatus::kUnsupportedCompression;
+}
+
+[[nodiscard]] bool ParsePeImageMetadata(
+    std::span<const std::byte> pe_image, std::uint32_t* io_base_address,
+    std::uint32_t* io_entry_point, const Xex2ParsedHeaders& headers,
+    std::vector<PeSectionInfo>* out_sections, std::vector<PdataFunction>* out_pdata,
+    std::vector<XexExportEntry>* out_exports, std::string* out_error) {
+  out_sections->clear();
+  out_pdata->clear();
+  out_exports->clear();
+
+  if (!HasValidPeMagic(pe_image)) {
+    if (out_error != nullptr) {
+      *out_error = "Decompressed image lacks valid PE32 MZ/PE signature";
+    }
+    return false;
+  }
+
+  const auto pe_offset = xmetal::base::LoadLittleEndian<std::uint32_t>(pe_image.data() + 0x3CU);
+  const std::size_t coff_offset = static_cast<std::size_t>(pe_offset) + 4U;
+  if (coff_offset + 20U > pe_image.size()) {
+    if (out_error != nullptr) {
+      *out_error = "Truncated COFF file header";
+    }
+    return false;
+  }
+
+  const auto num_sections =
+      xmetal::base::LoadLittleEndian<std::uint16_t>(pe_image.data() + coff_offset + 2U);
+  const auto opt_header_size =
+      xmetal::base::LoadLittleEndian<std::uint16_t>(pe_image.data() + coff_offset + 16U);
+
+  const std::size_t opt_offset = coff_offset + 20U;
+  if (opt_header_size < 96U || opt_offset + opt_header_size > pe_image.size()) {
+    if (out_error != nullptr) {
+      *out_error = "Truncated PE32 optional header";
+    }
+    return false;
+  }
+
+  const auto opt_magic =
+      xmetal::base::LoadLittleEndian<std::uint16_t>(pe_image.data() + opt_offset);
+  if (opt_magic != pe_opt_magic32) {
+    if (out_error != nullptr) {
+      *out_error = "Unsupported PE optional header magic (expected PE32 0x010B)";
+    }
+    return false;
+  }
+
+  const auto pe_entry_rva =
+      xmetal::base::LoadLittleEndian<std::uint32_t>(pe_image.data() + opt_offset + 16U);
+  const auto pe_image_base =
+      xmetal::base::LoadLittleEndian<std::uint32_t>(pe_image.data() + opt_offset + 28U);
+  const auto num_data_dirs =
+      xmetal::base::LoadLittleEndian<std::uint32_t>(pe_image.data() + opt_offset + 92U);
+
+  if (*io_base_address == 0U) {
+    *io_base_address = pe_image_base;
+  }
+  if (*io_entry_point == 0U && pe_entry_rva != 0U) {
+    *io_entry_point = *io_base_address + pe_entry_rva;
+  }
+  const std::uint32_t base_addr = *io_base_address;
+
+  const auto read_data_dir = [&](std::uint32_t index, std::uint32_t* out_rva,
+                                 std::uint32_t* out_size) -> bool {
+    const std::size_t dir_off = opt_offset + 96U + (static_cast<std::size_t>(index) * 8U);
+    if (index >= num_data_dirs || dir_off + 8U > opt_offset + opt_header_size) {
+      *out_rva = 0U;
+      *out_size = 0U;
+      return false;
+    }
+    *out_rva = xmetal::base::LoadLittleEndian<std::uint32_t>(pe_image.data() + dir_off);
+    *out_size = xmetal::base::LoadLittleEndian<std::uint32_t>(pe_image.data() + dir_off + 4U);
+    return *out_rva != 0U && *out_size != 0U;
+  };
+
+  // Parse PE section headers.
+  const std::size_t sec_table_offset = opt_offset + opt_header_size;
+  if (sec_table_offset + (static_cast<std::size_t>(num_sections) * 40U) > pe_image.size()) {
+    if (out_error != nullptr) {
+      *out_error = "PE section header table exceeds image size";
+    }
+    return false;
+  }
+
+  std::uint32_t pdata_section_rva = 0U;
+  std::uint32_t pdata_section_size = 0U;
+
+  out_sections->reserve(num_sections);
+  for (std::uint16_t i = 0U; i < num_sections; ++i) {
+    const std::byte* sec_ptr =
+        pe_image.data() + sec_table_offset + (static_cast<std::size_t>(i) * 40U);
+    const auto* name_chars = reinterpret_cast<const char*>(sec_ptr);
+    std::size_t name_len = 0U;
+    while (name_len < 8U && name_chars[name_len] != '\0') {
+      ++name_len;
+    }
+    PeSectionInfo sec{};
+    sec.name = std::string(name_chars, name_len);
+    sec.virtual_size = xmetal::base::LoadLittleEndian<std::uint32_t>(sec_ptr + 8U);
+    sec.virtual_address = xmetal::base::LoadLittleEndian<std::uint32_t>(sec_ptr + 12U);
+    sec.raw_data_size = xmetal::base::LoadLittleEndian<std::uint32_t>(sec_ptr + 16U);
+    sec.raw_data_offset = xmetal::base::LoadLittleEndian<std::uint32_t>(sec_ptr + 20U);
+    sec.characteristics = xmetal::base::LoadLittleEndian<std::uint32_t>(sec_ptr + 36U);
+    sec.guest_address = base_addr + sec.virtual_address;
+    sec.page_access = SectionCharacteristicsToAccess(sec.characteristics);
+
+    if (EqualsIgnoreCaseAscii(sec.name, ".pdata")) {
+      pdata_section_rva = sec.virtual_address;
+      pdata_section_size = sec.virtual_size != 0U ? sec.virtual_size : sec.raw_data_size;
+    }
+
+    out_sections->push_back(std::move(sec));
+  }
+
+  // Parse Xbox 360 .pdata (Exception Directory, DataDirectory[3], big-endian 8-byte entries).
+  std::uint32_t pdata_rva = 0U;
+  std::uint32_t pdata_size = 0U;
+  if (!read_data_dir(3U, &pdata_rva, &pdata_size)) {
+    pdata_rva = pdata_section_rva;
+    pdata_size = pdata_section_size;
+  }
+
+  if (pdata_rva != 0U && pdata_size >= 8U && pdata_rva < pe_image.size()) {
+    const std::size_t clamped_size = std::min<std::size_t>(pdata_size, pe_image.size() - pdata_rva);
+    const std::size_t entry_count = clamped_size / 8U;
+    out_pdata->reserve(entry_count);
+    for (std::size_t i = 0U; i < entry_count; ++i) {
+      const std::byte* e = pe_image.data() + pdata_rva + (i * 8U);
+      const auto begin_addr = xmetal::base::LoadBigEndian<std::uint32_t>(e);
+      const auto info = xmetal::base::LoadBigEndian<std::uint32_t>(e + 4U);
+      if (begin_addr == 0U) {
+        continue;
+      }
+      if (begin_addr < base_addr ||
+          static_cast<std::uint64_t>(begin_addr - base_addr) >= pe_image.size()) {
+        continue;
+      }
+      const auto prolog_insns = static_cast<std::uint8_t>(info & 0xFFU);
+      const std::uint32_t func_insns = (info >> 8U) & 0x3FFFFFU;
+      out_pdata->push_back(PdataFunction{
+          .begin_address = begin_addr,
+          .end_address = begin_addr + (func_insns * 4U),
+          .prolog_length_insns = prolog_insns,
+          .function_length_insns = func_insns,
+          .is_32bit = ((info >> 30U) & 1U) != 0U,
+          .has_exception_handler = ((info >> 31U) & 1U) != 0U,
+      });
+    }
+  }
+
+  // Parse exports: 1) XEX2 SecurityInfo.export_table (big-endian ordinal table)
+  std::unordered_map<std::uint16_t, std::size_t> export_by_ordinal;
+  const std::uint32_t xex_exp_va = headers.security_info.export_table;
+  if (xex_exp_va >= base_addr) {
+    const auto exp_rva = static_cast<std::size_t>(xex_exp_va - base_addr);
+    if (exp_rva + 0x2CU <= pe_image.size()) {
+      const std::byte* tbl = pe_image.data() + exp_rva;
+      const auto raw_img_base = xmetal::base::LoadBigEndian<std::uint32_t>(tbl + 0x20U);
+      const auto exp_count = xmetal::base::LoadBigEndian<std::uint32_t>(tbl + 0x24U);
+      const auto exp_base = xmetal::base::LoadBigEndian<std::uint32_t>(tbl + 0x28U);
+      const std::uint32_t addr_base =
+          (raw_img_base == 0U) ? base_addr
+                               : ((raw_img_base <= 0xFFFFU) ? (raw_img_base << 16U) : raw_img_base);
+
+      if (exp_count <= 65535U &&
+          exp_rva + 0x2CU + (static_cast<std::size_t>(exp_count) * 4U) <= pe_image.size()) {
+        out_exports->reserve(exp_count);
+        for (std::uint32_t i = 0U; i < exp_count; ++i) {
+          const auto ord_offset = xmetal::base::LoadBigEndian<std::uint32_t>(
+              tbl + 0x2CU + (static_cast<std::size_t>(i) * 4U));
+          if (ord_offset == 0U) {
+            continue;
+          }
+          const auto ordinal = static_cast<std::uint16_t>(exp_base + i);
+          export_by_ordinal[ordinal] = out_exports->size();
+          out_exports->push_back(XexExportEntry{
+              .ordinal = ordinal,
+              .name = {},
+              .guest_address = addr_base + ord_offset,
+              .is_variable = false,
+          });
+        }
+      }
+    }
+  }
+
+  // Parse exports: 2) PE32 IMAGE_EXPORT_DIRECTORY (DataDirectory[0] or kExportsByName)
+  std::uint32_t pe_exp_rva = 0U;
+  std::uint32_t pe_exp_size = 0U;
+  if (!read_data_dir(0U, &pe_exp_rva, &pe_exp_size) && headers.pe_export_table.has_value()) {
+    const std::uint32_t opt_addr = headers.pe_export_table->address;
+    if (opt_addr >= base_addr) {
+      pe_exp_rva = opt_addr - base_addr;
+    } else {
+      pe_exp_rva = opt_addr;
+    }
+    pe_exp_size = headers.pe_export_table->size;
+  }
+
+  if (pe_exp_rva != 0U && static_cast<std::size_t>(pe_exp_rva) + 40U <= pe_image.size()) {
+    const std::byte* dir = pe_image.data() + pe_exp_rva;
+    const auto ord_base = xmetal::base::LoadLittleEndian<std::uint32_t>(dir + 16U);
+    const auto num_funcs = xmetal::base::LoadLittleEndian<std::uint32_t>(dir + 20U);
+    const auto num_names = xmetal::base::LoadLittleEndian<std::uint32_t>(dir + 24U);
+    const auto funcs_rva = xmetal::base::LoadLittleEndian<std::uint32_t>(dir + 28U);
+    const auto names_rva = xmetal::base::LoadLittleEndian<std::uint32_t>(dir + 32U);
+    const auto name_ords_rva = xmetal::base::LoadLittleEndian<std::uint32_t>(dir + 36U);
+
+    if (num_funcs <= 65535U && funcs_rva != 0U &&
+        static_cast<std::uint64_t>(funcs_rva) + (static_cast<std::uint64_t>(num_funcs) * 4ULL) <=
+            pe_image.size()) {
+      for (std::uint32_t i = 0U; i < num_funcs; ++i) {
+        const auto fn_rva = xmetal::base::LoadLittleEndian<std::uint32_t>(
+            pe_image.data() + funcs_rva + (static_cast<std::size_t>(i) * 4U));
+        if (fn_rva == 0U) {
+          continue;
+        }
+        const auto ordinal = static_cast<std::uint16_t>(ord_base + i);
+        if (!export_by_ordinal.contains(ordinal)) {
+          export_by_ordinal[ordinal] = out_exports->size();
+          out_exports->push_back(XexExportEntry{
+              .ordinal = ordinal,
+              .name = {},
+              .guest_address = base_addr + fn_rva,
+              .is_variable = false,
+          });
+        }
+      }
+    }
+
+    if (num_names <= 65535U && names_rva != 0U && name_ords_rva != 0U &&
+        static_cast<std::uint64_t>(names_rva) + (static_cast<std::uint64_t>(num_names) * 4ULL) <=
+            pe_image.size() &&
+        static_cast<std::uint64_t>(name_ords_rva) +
+                (static_cast<std::uint64_t>(num_names) * 2ULL) <=
+            pe_image.size()) {
+      for (std::uint32_t i = 0U; i < num_names; ++i) {
+        const auto name_rva = xmetal::base::LoadLittleEndian<std::uint32_t>(
+            pe_image.data() + names_rva + (static_cast<std::size_t>(i) * 4U));
+        const auto ord_idx = xmetal::base::LoadLittleEndian<std::uint16_t>(
+            pe_image.data() + name_ords_rva + (static_cast<std::size_t>(i) * 2U));
+        const auto ordinal = static_cast<std::uint16_t>(ord_base + ord_idx);
+        if (name_rva < pe_image.size()) {
+          const auto* chars = reinterpret_cast<const char*>(pe_image.data() + name_rva);
+          const std::size_t max_len = std::min<std::size_t>(256U, pe_image.size() - name_rva);
+          std::size_t len = 0U;
+          while (len < max_len && chars[len] != '\0') {
+            ++len;
+          }
+          if (const auto it = export_by_ordinal.find(ordinal); it != export_by_ordinal.end()) {
+            (*out_exports)[it->second].name.assign(chars, len);
+          }
+        }
+      }
+    }
+  }
+
+  return true;
+}
+
+void ExtractXexImports(std::span<const std::byte> pe_image, std::uint32_t base_address,
+                       const Xex2ImportLibraries& import_libs,
+                       std::vector<XexImportEntry>* out_imports) {
+  out_imports->clear();
+
+  const auto read_image_be32 = [&](std::uint32_t guest_va, std::uint32_t* out_val) -> bool {
+    if (guest_va < base_address) {
+      return false;
+    }
+    const auto rva = static_cast<std::size_t>(guest_va - base_address);
+    if (rva + 4U > pe_image.size()) {
+      return false;
+    }
+    *out_val = xmetal::base::LoadBigEndian<std::uint32_t>(pe_image.data() + rva);
+    return true;
+  };
+
+  for (const auto& lib : import_libs.libraries) {
+    const auto& recs = lib.records;
+    for (std::size_t i = 0U; i < recs.size(); ++i) {
+      const std::uint32_t va = recs[i];
+      std::uint32_t val = 0U;
+      if (!read_image_be32(va, &val)) {
+        continue;
+      }
+
+      const auto type = static_cast<std::uint8_t>((val >> 24U) & 0xFFU);
+      const auto ordinal = static_cast<std::uint16_t>(val & 0xFFFFU);
+
+      if (type == 0x00U) {
+        // Check if immediately paired with a type 0x01 PPC thunk record for the same ordinal.
+        std::uint32_t thunk_va = 0U;
+        if ((i + 1U) < recs.size()) {
+          std::uint32_t next_val = 0U;
+          if (read_image_be32(recs[i + 1U], &next_val)) {
+            const auto next_type = static_cast<std::uint8_t>((next_val >> 24U) & 0xFFU);
+            const auto next_ord = static_cast<std::uint16_t>(next_val & 0xFFFFU);
+            if (next_type == 0x01U && next_ord == ordinal) {
+              thunk_va = recs[i + 1U];
+              ++i;
+            }
+          }
+        }
+        out_imports->push_back(XexImportEntry{
+            .library_name = lib.name,
+            .ordinal = ordinal,
+            .thunk_guest_addr = thunk_va,
+            .table_guest_addr = va,
+            .is_variable = (thunk_va == 0U),
+            .resolved = false,
+            .resolved_name = {},
+            .resolved_target_addr = 0U,
+        });
+      } else if (type == 0x01U) {
+        out_imports->push_back(XexImportEntry{
+            .library_name = lib.name,
+            .ordinal = ordinal,
+            .thunk_guest_addr = va,
+            .table_guest_addr = 0U,
+            .is_variable = false,
+            .resolved = false,
+            .resolved_name = {},
+            .resolved_target_addr = 0U,
+        });
+      }
+    }
+  }
+}
+
+void ApplySectionProtections(xmetal::memory::Memory& memory, std::uint32_t base_address,
+                             std::uint32_t mapped_size,
+                             const std::vector<PeSectionInfo>& sections) {
+  const std::uint32_t page_count = mapped_size / xmetal::memory::guest_page_size_4k;
+  if (page_count == 0U) {
+    return;
+  }
+
+  // Default header pages to ReadOnly; union per-4 KiB page permissions across all sections so
+  // sections sharing a 4 KiB boundary never lose write or execute permissions.
+  std::vector<xmetal::memory::PageAccess> page_access(page_count,
+                                                      xmetal::memory::PageAccess::kReadOnly);
+  std::vector<bool> page_touched(page_count, false);
+
+  for (const auto& sec : sections) {
+    const std::uint32_t sec_size = std::max(sec.virtual_size, sec.raw_data_size);
+    if (sec_size == 0U || sec.guest_address < base_address) {
+      continue;
+    }
+    const auto rel_start = static_cast<std::uint64_t>(sec.guest_address - base_address);
+    if (rel_start >= mapped_size) {
+      continue;
+    }
+    const std::uint64_t rel_end =
+        std::min<std::uint64_t>(rel_start + sec_size, static_cast<std::uint64_t>(mapped_size));
+    const auto first_page =
+        static_cast<std::uint32_t>(rel_start / xmetal::memory::guest_page_size_4k);
+    const auto last_page =
+        static_cast<std::uint32_t>((rel_end - 1ULL) / xmetal::memory::guest_page_size_4k);
+
+    for (std::uint32_t p = first_page; p <= last_page && p < page_count; ++p) {
+      if (!page_touched[p]) {
+        page_access[p] = sec.page_access;
+        page_touched[p] = true;
+      } else {
+        page_access[p] = xmetal::memory::CombinePageAccess(page_access[p], sec.page_access);
+      }
+    }
+  }
+
+  // Apply contiguous permission runs cleanly via Memory::Protect.
+  std::uint32_t run_start = 0U;
+  while (run_start < page_count) {
+    const xmetal::memory::PageAccess access = page_access[run_start];
+    std::uint32_t run_end = run_start + 1U;
+    while (run_end < page_count && page_access[run_end] == access) {
+      ++run_end;
+    }
+    const std::uint32_t addr = base_address + (run_start * xmetal::memory::guest_page_size_4k);
+    const std::uint32_t size = (run_end - run_start) * xmetal::memory::guest_page_size_4k;
+    (void)memory.Protect(addr, size, access);
+    run_start = run_end;
+  }
+}
+
+}  // namespace
+
+XexLoadStatus DecompressXexLzx(std::span<const std::byte> lzx_stream, std::uint32_t window_size,
+                               std::uint32_t uncompressed_size, std::vector<std::byte>* out_image,
+                               std::string* out_error) {
+  if (out_image == nullptr || uncompressed_size == 0U || uncompressed_size > max_image_size_bytes) {
+    if (out_error != nullptr) {
+      *out_error = "Invalid LZX decompression parameters";
+    }
+    return XexLoadStatus::kDecompressionFailed;
+  }
+
+  int window_bits = 15;
+  if (window_size != 0U) {
+    window_bits = std::clamp<int>(static_cast<int>(std::countr_zero(window_size)), 15, 21);
+  }
+
+  out_image->assign(uncompressed_size, std::byte{0});
+
+  struct mspack_system sys{};
+  sys.open = nullptr;
+  sys.close = nullptr;
+  sys.read = &MspackMemoryRead;
+  sys.write = &MspackMemoryWrite;
+  sys.seek = nullptr;
+  sys.tell = nullptr;
+  sys.message = &MspackMessage;
+  sys.alloc = &MspackAlloc;
+  sys.free = &MspackFree;
+  sys.copy = &MspackCopy;
+  sys.null_ptr = nullptr;
+
+  MspackMemoryFile in_file{
+      .data = const_cast<std::uint8_t*>(reinterpret_cast<const std::uint8_t*>(lzx_stream.data())),
+      .size = lzx_stream.size(),
+      .pos = 0U,
+      .writable = false,
+  };
+  MspackMemoryFile out_file{
+      .data = reinterpret_cast<std::uint8_t*>(out_image->data()),
+      .size = out_image->size(),
+      .pos = 0U,
+      .writable = true,
+  };
+
+  struct lzxd_stream* lzx = lzxd_init(
+      &sys, reinterpret_cast<struct mspack_file*>(&in_file),
+      reinterpret_cast<struct mspack_file*>(&out_file), window_bits, /*reset_interval=*/0,
+      /*input_buffer_size=*/0x8000, static_cast<off_t>(uncompressed_size), /*is_delta=*/0);
+  if (lzx == nullptr) {
+    if (out_error != nullptr) {
+      *out_error = "libmspack lzxd_init failed";
+    }
+    return XexLoadStatus::kDecompressionFailed;
+  }
+
+  const int err = lzxd_decompress(lzx, static_cast<off_t>(uncompressed_size));
+  lzxd_free(lzx);
+
+  if (err != MSPACK_ERR_OK) {
+    if (out_error != nullptr) {
+      *out_error = "libmspack lzxd_decompress failed with code " + std::to_string(err);
+    }
+    return XexLoadStatus::kDecompressionFailed;
+  }
+  return XexLoadStatus::kSuccess;
+}
+
+XexLoadResult XexModule::LoadFromBuffer(std::string_view module_name,
+                                        std::span<const std::byte> xex_bytes,
+                                        xmetal::memory::Memory* memory,
+                                        const XexKeyRing& key_ring) {
+  const auto t_start = std::chrono::steady_clock::now();
+
+  name_ = std::string(module_name);
+  headers_ = Xex2ParsedHeaders{};
+  load_result_ = XexLoadResult{};
+  base_address_ = 0U;
+  image_size_ = 0U;
+  mapped_size_ = 0U;
+  mapped_in_memory_ = false;
+  resource_only_ = false;
+  sections_.clear();
+  pdata_functions_.clear();
+  imports_.clear();
+  exports_.clear();
+
+  const auto finish = [&](XexLoadStatus status, std::string detail = {}) -> XexLoadResult {
+    const auto t_end = std::chrono::steady_clock::now();
+    load_result_.status = status;
+    load_result_.parse_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
+    load_result_.error_detail = std::move(detail);
+    return load_result_;
+  };
+
+  // Step 1: Parse all unencrypted XEX2 headers & optional header metadata.
+  std::string parse_err;
+  const XexLoadStatus header_status = ParseXex2Headers(xex_bytes, &headers_, &parse_err);
+  if (header_status != XexLoadStatus::kSuccess) {
+    return finish(header_status, std::move(parse_err));
+  }
+  load_result_.headers_parsed = true;
+  base_address_ = headers_.EffectiveBaseAddress();
+  image_size_ = headers_.security_info.image_size;
+
+  // Step 2 & 3: Decrypt (if encrypted) and decompress into a virtual-layout PE32 image.
+  std::vector<std::byte> pe_image;
+  const bool encrypted =
+      headers_.file_format.encryption_type == Xex2EncryptionType::kNormalEncrypted;
+
+  const bool is_data_only_xex = !encrypted && headers_.entry_point == 0U &&
+                                headers_.import_libraries.libraries.empty() &&
+                                !headers_.resources.empty();
+
+  if (!encrypted) {
+    load_result_.key_used = XexKeyKind::kNone;
+    std::string decode_err;
+    const Aes128Key dummy_key{};
+    const XexLoadStatus status =
+        DecodePayloadWithKey(xex_bytes, headers_, false, dummy_key, &pe_image, &decode_err);
+    if (status != XexLoadStatus::kSuccess) {
+      return finish(status, std::move(decode_err));
+    }
+    if (!HasValidPeMagic(pe_image)) {
+      if (is_data_only_xex && headers_.EffectiveBaseAddress() != 0U && !pe_image.empty()) {
+        resource_only_ = true;
+      } else {
+        return finish(XexLoadStatus::kInvalidPeImage,
+                      "Unencrypted XEX2 payload lacks valid PE32 MZ/PE header");
+      }
+    }
+  } else {
+    struct CandidateKey {
+      XexKeyKind kind;
+      Aes128Key key;
+    };
+    std::vector<CandidateKey> candidates;
+    if (const auto& retail = key_ring.retail_key(); retail.has_value()) {
+      candidates.push_back(CandidateKey{.kind = XexKeyKind::kRetail, .key = *retail});
+    }
+    for (const auto& custom : key_ring.custom_keys()) {
+      candidates.push_back(CandidateKey{.kind = XexKeyKind::kCustom, .key = custom.key});
+    }
+    candidates.push_back(CandidateKey{.kind = XexKeyKind::kDevkit, .key = XexKeyRing::kDevkitKey});
+
+    bool decrypted_ok = false;
+    XexLoadStatus last_status = XexLoadStatus::kInvalidKey;
+    std::string last_err;
+
+    for (const auto& cand : candidates) {
+      Aes128Key session_key{};
+      if (!DecryptXexSessionKey(cand.key, headers_.security_info.aes_key, &session_key)) {
+        last_status = XexLoadStatus::kDecryptionFailed;
+        last_err = "Failed to decrypt AES-128-CBC session key";
+        continue;
+      }
+
+      std::vector<std::byte> candidate_image;
+      std::string decode_err;
+      const XexLoadStatus status = DecodePayloadWithKey(xex_bytes, headers_, true, session_key,
+                                                        &candidate_image, &decode_err);
+      if (status == XexLoadStatus::kSuccess && HasValidPeMagic(candidate_image)) {
+        pe_image = std::move(candidate_image);
+        load_result_.key_used = cand.kind;
+        decrypted_ok = true;
+        break;
+      }
+      last_status = status;
+      last_err = std::move(decode_err);
+    }
+
+    if (!decrypted_ok) {
+      if (!key_ring.HasRetailKey()) {
+        return finish(
+            XexLoadStatus::kMissingRetailKey,
+            "Retail-encrypted XEX2: no retail key configured (devkit key did not match). "
+            "Provide via --xex.retail_key, XMETAL_XEX_RETAIL_KEY, or config/keys.local.toml.");
+      }
+      return finish(last_status == XexLoadStatus::kUnsupportedCompression
+                        ? XexLoadStatus::kUnsupportedCompression
+                        : XexLoadStatus::kInvalidKey,
+                    last_err.empty() ? "Configured keys failed PE32 decryption verification"
+                                     : std::move(last_err));
+    }
+  }
+
+  // Step 4: Parse PE32 sections, .pdata unwind table, exports, and XEX2 import thunks/IATs
+  // (skipped for data/resource-only XEX2 modules such as IME dictionary DLLs that omit PE headers).
+  std::uint32_t resolved_base = headers_.EffectiveBaseAddress();
+  std::uint32_t resolved_entry = headers_.entry_point;
+  if (!resource_only_) {
+    std::string pe_err;
+    if (!ParsePeImageMetadata(pe_image, &resolved_base, &resolved_entry, headers_, &sections_,
+                              &pdata_functions_, &exports_, &pe_err)) {
+      return finish(XexLoadStatus::kInvalidPeImage, std::move(pe_err));
+    }
+  }
+
+  base_address_ = resolved_base;
+  headers_.entry_point = resolved_entry;
+  image_size_ = static_cast<std::uint32_t>(pe_image.size());
+
+  if (!resource_only_) {
+    ExtractXexImports(pe_image, base_address_, headers_.import_libraries, &imports_);
+  }
+
+  // Step 5: Map into guest RAM via xmetal::memory::Memory when provided.
+  if (memory != nullptr && memory->IsInitialized()) {
+    mapped_size_ =
+        xmetal::base::AlignUp<std::uint32_t>(image_size_, xmetal::memory::guest_page_size_4k);
+    if (!memory->AllocateAt(base_address_, mapped_size_, xmetal::memory::PageAccess::kReadWrite)) {
+      return finish(XexLoadStatus::kMemoryAllocationFailed,
+                    "Failed to allocate guest address range for XEX2 image");
+    }
+    memory->ZeroGuest(base_address_, mapped_size_);
+    memory->CopyToGuest(base_address_, pe_image.data(), pe_image.size());
+    ApplySectionProtections(*memory, base_address_, mapped_size_, sections_);
+    mapped_in_memory_ = true;
+  }
+
+  load_result_.image_loaded = true;
+  return finish(XexLoadStatus::kSuccess);
+}
+
+XexLoadResult XexModule::LoadFromVfs(std::string_view vfs_path,
+                                     const xmetal::vfs::VirtualFileSystem& vfs,
+                                     xmetal::memory::Memory* memory, const XexKeyRing& key_ring) {
+  std::vector<std::byte> raw_bytes;
+  const xmetal::vfs::VfsStatus status = vfs.ReadFileAll(vfs_path, &raw_bytes);
+  if (status != xmetal::vfs::VfsStatus::kSuccess) {
+    load_result_ = XexLoadResult{};
+    load_result_.status = XexLoadStatus::kIoError;
+    load_result_.error_detail = "Failed to read '" + std::string(vfs_path) + "' from VFS (" +
+                                std::string(xmetal::vfs::ToString(status)) + ")";
+    return load_result_;
+  }
+  return LoadFromBuffer(vfs_path, raw_bytes, memory, key_ring);
+}
+
+XexLoadResult XexModule::LoadFromHostFile(const std::filesystem::path& host_path,
+                                          xmetal::memory::Memory* memory,
+                                          const XexKeyRing& key_ring) {
+  std::ifstream file(host_path, std::ios::in | std::ios::binary | std::ios::ate);
+  if (!file.is_open()) {
+    load_result_ = XexLoadResult{};
+    load_result_.status = XexLoadStatus::kIoError;
+    load_result_.error_detail = "Failed to open host XEX2 file: " + host_path.string();
+    return load_result_;
+  }
+  const std::streampos end_pos = file.tellg();
+  if (end_pos <= 0) {
+    load_result_ = XexLoadResult{};
+    load_result_.status = XexLoadStatus::kTruncatedHeader;
+    load_result_.error_detail = "Host XEX2 file is empty: " + host_path.string();
+    return load_result_;
+  }
+  file.seekg(0, std::ios::beg);
+  std::vector<std::byte> raw_bytes(static_cast<std::size_t>(end_pos));
+  if (!file.read(reinterpret_cast<char*>(raw_bytes.data()),
+                 static_cast<std::streamsize>(raw_bytes.size()))) {
+    load_result_ = XexLoadResult{};
+    load_result_.status = XexLoadStatus::kIoError;
+    load_result_.error_detail = "Failed reading host XEX2 file: " + host_path.string();
+    return load_result_;
+  }
+  return LoadFromBuffer(host_path.filename().string(), raw_bytes, memory, key_ring);
+}
+
+void XexModule::Unload(xmetal::memory::Memory& memory) {
+  if (mapped_in_memory_ && base_address_ != 0U && memory.IsInitialized()) {
+    (void)memory.Deallocate(base_address_);
+  }
+  mapped_in_memory_ = false;
+  mapped_size_ = 0U;
+}
+
+const XexExportEntry* XexModule::FindExportByOrdinal(std::uint16_t ordinal) const noexcept {
+  for (const auto& exp : exports_) {
+    if (exp.ordinal == ordinal) {
+      return &exp;
+    }
+  }
+  return nullptr;
+}
+
+const XexExportEntry* XexModule::FindExportByName(std::string_view name) const noexcept {
+  for (const auto& exp : exports_) {
+    if (!exp.name.empty() && EqualsIgnoreCaseAscii(exp.name, name)) {
+      return &exp;
+    }
+  }
+  return nullptr;
+}
+
+}  // namespace xmetal::kernel

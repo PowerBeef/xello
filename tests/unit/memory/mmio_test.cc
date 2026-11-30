@@ -1,0 +1,112 @@
+// Copyright (c) 2026 X-Metal Contributors
+// SPDX-License-Identifier: BSD-3-Clause
+
+#include "xmetal/memory/mmio.h"
+
+#include "xmetal/memory/memory.h"
+
+#include <catch2/catch_test_macros.hpp>
+#include <cstdint>
+#include <unordered_map>
+
+TEST_CASE("MmioRegistry routes Xenos GPU (0x7FC80000) and XMA (0x7FEA0000) MMIO ranges",
+          "[memory][mmio]") {
+  xmetal::memory::Memory mem;
+  REQUIRE(mem.Initialize());
+
+  // MMIO window [0x7F000000, 0x7FFFFFFF] is excluded from VirtualHeap allocations.
+  CHECK(mem.LookupHeap(xmetal::memory::xenos_gpu_mmio_base) == nullptr);
+  CHECK(mem.LookupHeap(xmetal::memory::xma_mmio_base) == nullptr);
+  CHECK(!mem.AllocateAt(xmetal::memory::xenos_gpu_mmio_base, 0x1000U,
+                        xmetal::memory::PageAccess::kReadWrite));
+  CHECK(!mem.AllocateAt(xmetal::memory::xma_mmio_base, 0x1000U,
+                        xmetal::memory::PageAccess::kReadWrite));
+
+  auto& mmio = mem.mmio_registry();
+  CHECK(mmio.RangeCount() == 0U);
+  CHECK(!mmio.MaybeMmioAddress(xmetal::memory::xenos_gpu_mmio_base));
+
+  std::unordered_map<std::uint32_t, std::uint32_t> gpu_regs;
+  std::unordered_map<std::uint32_t, std::uint32_t> xma_regs;
+
+  REQUIRE(mmio.RegisterRange(
+      xmetal::memory::xenos_gpu_mmio_base, xmetal::memory::xenos_gpu_mmio_size,
+      [&gpu_regs](std::uint32_t addr) -> std::uint32_t {
+        const auto it = gpu_regs.find(addr);
+        return it != gpu_regs.end() ? it->second : 0xBAD00000U;
+      },
+      [&gpu_regs](std::uint32_t addr, std::uint32_t value) { gpu_regs[addr] = value; },
+      "xenos_gpu"));
+
+  REQUIRE(mmio.RegisterRange(
+      xmetal::memory::xma_mmio_base, xmetal::memory::xma_mmio_size,
+      [&xma_regs](std::uint32_t addr) -> std::uint32_t {
+        const auto it = xma_regs.find(addr);
+        return it != xma_regs.end() ? it->second : 0U;
+      },
+      [&xma_regs](std::uint32_t addr, std::uint32_t value) { xma_regs[addr] = value; },
+      "xma_audio"));
+
+  CHECK(mmio.RangeCount() == 2U);
+  CHECK(mmio.IsMmioAddress(xmetal::memory::xenos_gpu_mmio_base));
+  CHECK(mmio.IsMmioAddress(xmetal::memory::xma_mmio_base + 0x100U));
+  CHECK(!mmio.IsMmioAddress(0x7F000000U));
+  CHECK(!mmio.IsMmioAddress(0xA0000000U));
+
+  // Reject invalid / overlapping registrations.
+  CHECK(!mmio.RegisterRange(0x7FC80000U, 0U, {}, {}));
+  CHECK(!mmio.RegisterRange(0xFFFF0000U, 0x20000U, {}, {}));
+  CHECK(!mmio.RegisterRange(0x7FC81000U, 0x1000U, {}, {}));  // Overlaps Xenos GPU
+  CHECK(!mmio.RegisterRange(0x7FE9F000U, 0x2000U, {}, {}));  // Partial overlap with XMA
+
+  // End-to-end Memory::Write<uint32_t> / Memory::Read<uint32_t> dispatch into MMIO callbacks.
+  constexpr std::uint32_t kCpRbWptr = xmetal::memory::xenos_gpu_mmio_base + 0x0714U;
+  constexpr std::uint32_t kXmaKick = xmetal::memory::xma_mmio_base + 0x1800U;
+
+  CHECK(mem.Read<std::uint32_t>(kCpRbWptr) == 0xBAD00000U);
+  mem.Write<std::uint32_t>(kCpRbWptr, 0x00000040U);
+  CHECK(mem.Read<std::uint32_t>(kCpRbWptr) == 0x00000040U);
+
+  mem.Write<std::uint32_t>(kXmaKick, 0x00000001U);
+  CHECK(mem.Read<std::uint32_t>(kXmaKick) == 0x00000001U);
+
+  // Re-entrant callback safety: writing to a third MMIO range reads Xenos GPU & writes guest RAM.
+  constexpr std::uint32_t kCustomMmio = 0x7FF00000U;
+  REQUIRE(mmio.RegisterRange(
+      kCustomMmio, 0x1000U,
+      [&mem](std::uint32_t) -> std::uint32_t { return mem.Read<std::uint32_t>(kCpRbWptr); },
+      [&mem](std::uint32_t, std::uint32_t val) { mem.Write<std::uint32_t>(0xA0002000U, val); },
+      "reentrant_test"));
+
+  CHECK(mem.Read<std::uint32_t>(kCustomMmio) == 0x00000040U);
+  mem.Write<std::uint32_t>(kCustomMmio, 0x778899AAU);
+  CHECK(mem.Read<std::uint32_t>(0xC0002000U) == 0x778899AAU);
+
+  // Unregistering cleans up ranges cleanly.
+  REQUIRE(mmio.UnregisterRange(kCustomMmio));
+  CHECK(!mmio.UnregisterRange(kCustomMmio));
+  CHECK(!mmio.IsMmioAddress(kCustomMmio));
+  CHECK(mmio.RangeCount() == 2U);
+
+  // Gap between Xenos GPU (0x7FC80000..0x7FC9FFFF) and XMA (0x7FEA0000..0x7FEAFFFF).
+  constexpr std::uint32_t kGapAddr = 0x7FD50000U;
+  std::uint32_t dummy = 0x12345678U;
+  CHECK(!mmio.IsMmioAddress(kGapAddr));
+  CHECK(!mmio.Read32(kGapAddr, &dummy));
+  CHECK(!mmio.Write32(kGapAddr, 0x9999U));
+  CHECK(!mmio.Read32(0x7F000000U, &dummy));
+  CHECK(!mmio.Write32(0x7F000000U, 0x9999U));
+
+  // Range with null callbacks returns 0 on Read32, no-ops on Write32, and handles null out_value.
+  constexpr std::uint32_t kNullCbAddr = 0x7FF20000U;
+  REQUIRE(mmio.RegisterRange(kNullCbAddr, 0x1000U, {}, {}, "null_callbacks"));
+  CHECK(mmio.Read32(kNullCbAddr, &dummy));
+  CHECK(dummy == 0U);
+  CHECK(mmio.Read32(kNullCbAddr, nullptr));
+  CHECK(mmio.Write32(kNullCbAddr, 0xDEADBEEFU));
+  CHECK(mmio.MetadataBytes() >= sizeof(xmetal::memory::MmioRegistry));
+
+  mmio.Clear();
+  CHECK(mmio.RangeCount() == 0U);
+  CHECK(!mmio.MaybeMmioAddress(kCpRbWptr));
+}

@@ -3,3 +3,7 @@
 #
 # Per-module unit tests for xmetal-vfs.
 # Register new test translation units via target_sources(xmetal-tests PRIVATE ...).
+
+target_sources(xmetal-tests PRIVATE
+  vfs_test.cc
+)
