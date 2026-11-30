@@ -1,0 +1,454 @@
+// Copyright (c) 2026 X-Metal Contributors
+// SPDX-License-Identifier: BSD-3-Clause
+
+#include "xmetal/apu/vdsp_mixer.h"
+
+#include "xmetal/base/endian.h"
+
+#include <Accelerate/Accelerate.h>
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+namespace xmetal::apu {
+
+namespace {
+
+// ITU-R BS.775-3 center/surround downmix weight: 1 / sqrt(2) (-3.01 dB).
+constexpr float itu_inv_sqrt2 = 0.70710678118654752440F;
+constexpr float pcm16_to_float_scale = 1.0F / 32768.0F;
+constexpr float clip_min_sample = -1.0F;
+constexpr float clip_max_sample = 1.0F;
+
+// 7-tap linear-phase low-pass FIR kernel (normalized sum = 1.0) for vDSP_desamp decimation.
+constexpr std::array<float, 7> decimation_fir_taps = {
+    0.03125F, 0.109375F, 0.21875F, 0.28125F, 0.21875F, 0.109375F, 0.03125F,
+};
+
+[[nodiscard]] inline float SanitizeSample(float s) noexcept {
+  return std::isfinite(s) ? s : 0.0F;
+}
+
+[[nodiscard]] inline float CubicHermite(float y0, float y1, float y2, float y3, float t) noexcept {
+  const float c0 = y1;
+  const float c1 = 0.5F * (y2 - y0);
+  const float c2 = y0 - (2.5F * y1) + (2.0F * y2) - (0.5F * y3);
+  const float c3 = (0.5F * (y3 - y0)) + (1.5F * (y1 - y2));
+  return (((((c3 * t) + c2) * t) + c1) * t) + c0;
+}
+
+}  // namespace
+
+VdspMixer::VdspMixer() noexcept {
+  const_inv_sqrt2_.fill(itu_inv_sqrt2);
+  const_lfe_gain_.fill(0.0F);
+  Reset();
+}
+
+void VdspMixer::Reset() noexcept {
+  for (auto& ch : single_frame_history_) {
+    ch.fill(0.0F);
+  }
+  single_frame_phase_ = 1.0;
+  single_frame_primed_ = false;
+
+  for (auto& ch : reservoir_) {
+    ch.fill(0.0F);
+  }
+  reservoir_count_ = 0U;
+  reservoir_phase_ = 1.0;
+  current_ratio_ = 1.0;
+}
+
+void VdspMixer::ConvertGuestBigEndianFloatPlanar(std::span<const std::uint8_t> guest_bytes,
+                                                 AudioFrame* out_frame) noexcept {
+  if (out_frame == nullptr) {
+    return;
+  }
+  if (guest_bytes.size() < xaudio_frame_bytes) {
+    out_frame->Clear();
+    return;
+  }
+
+  for (std::uint32_t i = 0U; i < xaudio_frame_floats; ++i) {
+    const auto sample = xmetal::base::LoadBigEndian<float>(
+        guest_bytes.data() + (static_cast<std::size_t>(i) * sizeof(float)));
+    out_frame->samples[i] = SanitizeSample(sample);
+  }
+}
+
+void VdspMixer::ConvertGuestBigEndianFloatInterleaved(std::span<const std::uint8_t> guest_bytes,
+                                                      AudioFrame* out_frame) noexcept {
+  if (out_frame == nullptr) {
+    return;
+  }
+  if (guest_bytes.size() < xaudio_frame_bytes) {
+    out_frame->Clear();
+    return;
+  }
+
+  for (std::uint32_t s = 0U; s < xaudio_frame_samples; ++s) {
+    for (std::uint32_t ch = 0U; ch < xaudio_channels; ++ch) {
+      const std::size_t byte_offset =
+          (static_cast<std::size_t>(s) * xaudio_channels + ch) * sizeof(float);
+      const auto sample = xmetal::base::LoadBigEndian<float>(guest_bytes.data() + byte_offset);
+      out_frame->ChannelData(ch)[s] = SanitizeSample(sample);
+    }
+  }
+}
+
+void VdspMixer::ConvertGuestBigEndianPcm16(std::span<const std::uint8_t> guest_bytes,
+                                           std::uint32_t samples_per_channel,
+                                           std::uint32_t channels, AudioFrame* out_frame) noexcept {
+  if (out_frame == nullptr) {
+    return;
+  }
+  out_frame->Clear();
+
+  if (samples_per_channel == 0U || channels == 0U) {
+    return;
+  }
+  const std::uint32_t clamped_samples = std::min(samples_per_channel, xaudio_frame_samples);
+  const std::uint32_t clamped_channels = std::min(channels, xaudio_channels);
+  const std::size_t required_bytes =
+      static_cast<std::size_t>(clamped_samples) * channels * sizeof(std::int16_t);
+  if (guest_bytes.size() < required_bytes) {
+    return;
+  }
+
+  // Deinterleave & byte-swap into contiguous per-channel scratch, then vDSP_vflt16 + vDSP_vsmul.
+  const float scale = pcm16_to_float_scale;
+  for (std::uint32_t ch = 0U; ch < clamped_channels; ++ch) {
+    std::int16_t* pcm_dst = scratch_pcm16_.data();
+    for (std::uint32_t s = 0U; s < clamped_samples; ++s) {
+      const std::size_t byte_offset =
+          (static_cast<std::size_t>(s) * channels + ch) * sizeof(std::int16_t);
+      pcm_dst[s] = xmetal::base::LoadBigEndian<std::int16_t>(guest_bytes.data() + byte_offset);
+    }
+    float* float_dst = out_frame->ChannelData(ch);
+    vDSP_vflt16(pcm_dst, 1, float_dst, 1, static_cast<vDSP_Length>(clamped_samples));
+    vDSP_vsmul(float_dst, 1, &scale, float_dst, 1, static_cast<vDSP_Length>(clamped_samples));
+  }
+
+  // Duplicate mono into front-right so mono sources stay centered when played in 5.1/stereo.
+  if (clamped_channels == 1U) {
+    std::memcpy(out_frame->ChannelData(1U), out_frame->ChannelData(0U),
+                static_cast<std::size_t>(clamped_samples) * sizeof(float));
+  }
+}
+
+void VdspMixer::AccumulateFrame(const AudioFrame& src, AudioFrame* dst) noexcept {
+  if (dst == nullptr) {
+    return;
+  }
+  const float clip_min = clip_min_sample;
+  const float clip_max = clip_max_sample;
+  vDSP_vadd(src.samples.data(), 1, dst->samples.data(), 1, dst->samples.data(), 1,
+            static_cast<vDSP_Length>(xaudio_frame_floats));
+  vDSP_vclip(dst->samples.data(), 1, &clip_min, &clip_max, dst->samples.data(), 1,
+             static_cast<vDSP_Length>(xaudio_frame_floats));
+}
+
+double VdspMixer::UpdateDriftRatio(std::uint32_t queued_frames,
+                                   std::uint32_t max_queued_frames) noexcept {
+  const std::uint32_t cap = std::max(1U, max_queued_frames);
+  // Target steady-state queue depth of 1.0 queued frame (5.33 ms) so total output buffer latency
+  // stays <= 10.67 ms (2.67 ms @ 128-frame HW buffer = 8.00 ms; 5.33 ms @ 256-frame = 10.67 ms).
+  constexpr double target_depth = 1.0;
+  const double error = static_cast<double>(queued_frames) - target_depth;
+  const double normalized = error / std::max(1.0, static_cast<double>(cap) * 0.5);
+  const double desired =
+      std::clamp(1.0 + (0.004 * normalized), min_drift_resample_ratio, max_drift_resample_ratio);
+
+  // Smooth exponential slew prevents any audible pitch stepping.
+  constexpr double slew_alpha = 0.08;
+  current_ratio_ += slew_alpha * (desired - current_ratio_);
+  current_ratio_ = std::clamp(current_ratio_, min_drift_resample_ratio, max_drift_resample_ratio);
+  return current_ratio_;
+}
+
+void VdspMixer::SetRatioForTesting(double ratio) noexcept {
+  current_ratio_ = std::clamp(ratio, min_drift_resample_ratio, max_drift_resample_ratio);
+}
+
+void VdspMixer::DownmixPlanarBlock(const std::array<const float*, xaudio_channels>& in_ch,
+                                   std::uint32_t frame_count, const MixerConfig& config,
+                                   std::uint32_t out_channels) noexcept {
+  const auto n = static_cast<vDSP_Length>(frame_count);
+  const float clip_min = clip_min_sample;
+  const float clip_max = clip_max_sample;
+  const float gain = config.mute ? 0.0F : std::clamp(config.master_gain, 0.0F, 4.0F);
+
+  if (out_channels == 2U) {
+    // ITU-R BS.775-3 5.1 -> Stereo downmix via Accelerate vDSP:
+    //   L = FL + 0.70710678 * C + 0.70710678 * BL (+ lfe_gain * LFE)
+    //   R = FR + 0.70710678 * C + 0.70710678 * BR (+ lfe_gain * LFE)
+    const float inv_sqrt2 = itu_inv_sqrt2;
+    vDSP_vsmul(in_ch[static_cast<std::size_t>(ChannelIndex::kCenter)], 1, &inv_sqrt2,
+               scratch_center_.data(), 1, n);
+
+    float* out_l = scratch_mixed_[0U].data();
+    float* out_r = scratch_mixed_[1U].data();
+
+    vDSP_vadd(in_ch[static_cast<std::size_t>(ChannelIndex::kFrontLeft)], 1, scratch_center_.data(),
+              1, out_l, 1, n);
+    vDSP_vma(in_ch[static_cast<std::size_t>(ChannelIndex::kBackLeft)], 1, const_inv_sqrt2_.data(),
+             1, out_l, 1, out_l, 1, n);
+
+    vDSP_vadd(in_ch[static_cast<std::size_t>(ChannelIndex::kFrontRight)], 1, scratch_center_.data(),
+              1, out_r, 1, n);
+    vDSP_vma(in_ch[static_cast<std::size_t>(ChannelIndex::kBackRight)], 1, const_inv_sqrt2_.data(),
+             1, out_r, 1, out_r, 1, n);
+
+    if (config.lfe_downmix_gain > 0.0F) {
+      const float lfe_gain = config.lfe_downmix_gain;
+      if (const_lfe_gain_[0U] != lfe_gain) {
+        const_lfe_gain_.fill(lfe_gain);
+      }
+      vDSP_vma(in_ch[static_cast<std::size_t>(ChannelIndex::kLfe)], 1, const_lfe_gain_.data(), 1,
+               out_l, 1, out_l, 1, n);
+      vDSP_vma(in_ch[static_cast<std::size_t>(ChannelIndex::kLfe)], 1, const_lfe_gain_.data(), 1,
+               out_r, 1, out_r, 1, n);
+    }
+
+    if (gain != 1.0F) {
+      vDSP_vsmul(out_l, 1, &gain, out_l, 1, n);
+      vDSP_vsmul(out_r, 1, &gain, out_r, 1, n);
+    }
+    vDSP_vclip(out_l, 1, &clip_min, &clip_max, out_l, 1, n);
+    vDSP_vclip(out_r, 1, &clip_min, &clip_max, out_r, 1, n);
+    return;
+  }
+
+  // Native 5.1 (6-channel) passthrough with vDSP master gain + safety clipping.
+  for (std::uint32_t ch = 0U; ch < xaudio_channels; ++ch) {
+    float* dst = scratch_mixed_[ch].data();
+    if (gain == 1.0F) {
+      std::memcpy(dst, in_ch[ch], static_cast<std::size_t>(frame_count) * sizeof(float));
+    } else {
+      vDSP_vsmul(in_ch[ch], 1, &gain, dst, 1, n);
+    }
+    vDSP_vclip(dst, 1, &clip_min, &clip_max, dst, 1, n);
+  }
+}
+
+std::uint32_t VdspMixer::ProcessFrame(const AudioFrame& input, float* interleaved_out,
+                                      std::uint32_t max_out_frames, const MixerConfig& config,
+                                      double ratio) noexcept {
+  if (interleaved_out == nullptr || max_out_frames == 0U) {
+    return 0U;
+  }
+
+  const std::uint32_t out_channels =
+      (config.force_stereo || config.output_channels <= 2U) ? 2U : xaudio_channels;
+  const double clamped_ratio =
+      std::clamp(ratio, min_drift_resample_ratio, max_drift_resample_ratio);
+
+  std::array<const float*, xaudio_channels> in_ptrs{};
+  for (std::uint32_t ch = 0U; ch < xaudio_channels; ++ch) {
+    in_ptrs[ch] = input.ChannelData(ch);
+  }
+  DownmixPlanarBlock(in_ptrs, xaudio_frame_samples, config, out_channels);
+
+  // Exact unity ratio bypass: avoids initial 2-sample priming group delay when ratio == 1.0
+  // and keeps single-frame tests bit-exact with zero phase lag.
+  if (clamped_ratio == 1.0 && !single_frame_primed_) {
+    const std::uint32_t count = std::min(max_out_frames, xaudio_frame_samples);
+    for (std::uint32_t i = 0U; i < count; ++i) {
+      for (std::uint32_t ch = 0U; ch < out_channels; ++ch) {
+        interleaved_out[(static_cast<std::size_t>(i) * out_channels) + ch] = scratch_mixed_[ch][i];
+      }
+    }
+    for (std::uint32_t ch = 0U; ch < out_channels; ++ch) {
+      single_frame_history_[ch][0U] = scratch_mixed_[ch][xaudio_frame_samples - 3U];
+      single_frame_history_[ch][1U] = scratch_mixed_[ch][xaudio_frame_samples - 2U];
+      single_frame_history_[ch][2U] = scratch_mixed_[ch][xaudio_frame_samples - 1U];
+    }
+    return count;
+  }
+
+  // Cubic-Hermite fractional resampler with 3-sample continuous block-boundary history.
+  for (std::uint32_t ch = 0U; ch < out_channels; ++ch) {
+    float* buf = scratch_resample_in_[ch].data();
+    if (!single_frame_primed_) {
+      // Seed initial history linearly from the leading samples to eliminate startup transient.
+      const float s0 = scratch_mixed_[ch][0U];
+      const float s1 = scratch_mixed_[ch][1U];
+      const float slope = s1 - s0;
+      buf[0U] = s0 - (3.0F * slope);
+      buf[1U] = s0 - (2.0F * slope);
+      buf[2U] = s0 - slope;
+    } else {
+      buf[0U] = single_frame_history_[ch][0U];
+      buf[1U] = single_frame_history_[ch][1U];
+      buf[2U] = single_frame_history_[ch][2U];
+    }
+    std::memcpy(buf + mixer_history_samples, scratch_mixed_[ch].data(),
+                static_cast<std::size_t>(xaudio_frame_samples) * sizeof(float));
+  }
+  single_frame_primed_ = true;
+
+  const double limit = 1.0 + static_cast<double>(xaudio_frame_samples);
+  double p = single_frame_phase_;
+  std::uint32_t produced = 0U;
+
+  while (p < limit && produced < max_out_frames) {
+    const auto idx = static_cast<std::uint32_t>(p);
+    const auto frac = static_cast<float>(p - static_cast<double>(idx));
+    for (std::uint32_t ch = 0U; ch < out_channels; ++ch) {
+      const float* buf = scratch_resample_in_[ch].data();
+      const float sample =
+          CubicHermite(buf[idx - 1U], buf[idx], buf[idx + 1U], buf[idx + 2U], frac);
+      interleaved_out[(static_cast<std::size_t>(produced) * out_channels) + ch] =
+          std::clamp(sample, clip_min_sample, clip_max_sample);
+    }
+    ++produced;
+    p += clamped_ratio;
+  }
+
+  single_frame_phase_ = p - static_cast<double>(xaudio_frame_samples);
+  if (single_frame_phase_ < 1.0) {
+    single_frame_phase_ = 1.0;
+  }
+
+  for (std::uint32_t ch = 0U; ch < out_channels; ++ch) {
+    const float* buf = scratch_resample_in_[ch].data();
+    single_frame_history_[ch][0U] = buf[xaudio_frame_samples];
+    single_frame_history_[ch][1U] = buf[xaudio_frame_samples + 1U];
+    single_frame_history_[ch][2U] = buf[xaudio_frame_samples + 2U];
+  }
+
+  return produced;
+}
+
+void VdspMixer::PushReservoirFrame(const AudioFrame& input) noexcept {
+  if (reservoir_count_ + xaudio_frame_samples > mixer_reservoir_capacity) {
+    // Drop oldest unread frames cleanly if reservoir is saturated (should not happen in normal
+    // flow).
+    const std::uint32_t excess =
+        (reservoir_count_ + xaudio_frame_samples) - mixer_reservoir_capacity;
+    const std::uint32_t keep = (reservoir_count_ > excess) ? (reservoir_count_ - excess) : 0U;
+    for (std::uint32_t ch = 0U; ch < xaudio_channels; ++ch) {
+      std::memmove(reservoir_[ch].data(), reservoir_[ch].data() + excess,
+                   static_cast<std::size_t>(keep + mixer_history_samples) * sizeof(float));
+    }
+    reservoir_count_ = keep;
+    reservoir_phase_ = std::max(1.0, reservoir_phase_ - static_cast<double>(excess));
+  }
+
+  const std::size_t write_pos = static_cast<std::size_t>(mixer_history_samples) + reservoir_count_;
+  for (std::uint32_t ch = 0U; ch < xaudio_channels; ++ch) {
+    std::memcpy(reservoir_[ch].data() + write_pos, input.ChannelData(ch),
+                static_cast<std::size_t>(xaudio_frame_samples) * sizeof(float));
+  }
+  reservoir_count_ += xaudio_frame_samples;
+}
+
+std::uint32_t VdspMixer::RequiredInputFramesFor(std::uint32_t out_frames,
+                                                double ratio) const noexcept {
+  if (out_frames == 0U) {
+    return 0U;
+  }
+  const double clamped_ratio =
+      std::clamp(ratio, min_drift_resample_ratio, max_drift_resample_ratio);
+  const double max_pos = reservoir_phase_ + (static_cast<double>(out_frames - 1U) * clamped_ratio);
+  // Cubic Hermite reads up to floor(max_pos) + 2, which requires reservoir_count_ >= floor(max_pos)
+  // (because total array size is reservoir_count_ + 3, max valid index is reservoir_count_ + 2).
+  return static_cast<std::uint32_t>(std::floor(max_pos)) + 1U;
+}
+
+void VdspMixer::RenderFromReservoir(float* interleaved_out, std::uint32_t out_frames,
+                                    const MixerConfig& config, double ratio) noexcept {
+  if (interleaved_out == nullptr || out_frames == 0U) {
+    return;
+  }
+
+  const std::uint32_t out_channels =
+      (config.force_stereo || config.output_channels <= 2U) ? 2U : xaudio_channels;
+  const double clamped_ratio =
+      std::clamp(ratio, min_drift_resample_ratio, max_drift_resample_ratio);
+
+  // Process in bounded chunks <= mixer_max_block_frames to keep scratch arrays fixed-size.
+  std::uint32_t frames_remaining = out_frames;
+  float* out_cursor = interleaved_out;
+
+  while (frames_remaining > 0U) {
+    const std::uint32_t chunk_out = std::min(frames_remaining, mixer_max_block_frames);
+    // Determine how many reservoir samples will be consumed by this chunk.
+    const double end_phase = reservoir_phase_ + (static_cast<double>(chunk_out) * clamped_ratio);
+    const auto needed_span =
+        std::min<std::uint32_t>(static_cast<std::uint32_t>(std::ceil(end_phase)) + 2U,
+                                reservoir_count_ + mixer_history_samples);
+
+    // Resample each of the 6 planar channels into scratch_resample_in_ (using only the first
+    // chunk_out slots), then run vDSP downmix / gain / clip in bulk!
+    double p = reservoir_phase_;
+    const double max_valid_p =
+        (reservoir_count_ > 0U) ? (1.0 + static_cast<double>(reservoir_count_) - 1e-9) : 0.0;
+    for (std::uint32_t i = 0U; i < chunk_out; ++i) {
+      if (p < max_valid_p) {
+        const auto idx = static_cast<std::uint32_t>(p);
+        const auto frac = static_cast<float>(p - static_cast<double>(idx));
+        for (std::uint32_t ch = 0U; ch < xaudio_channels; ++ch) {
+          const float* src = reservoir_[ch].data();
+          scratch_resample_in_[ch][i] =
+              CubicHermite(src[idx - 1U], src[idx], src[idx + 1U], src[idx + 2U], frac);
+        }
+      } else {
+        for (std::uint32_t ch = 0U; ch < xaudio_channels; ++ch) {
+          scratch_resample_in_[ch][i] = 0.0F;
+        }
+      }
+      p += clamped_ratio;
+    }
+
+    std::array<const float*, xaudio_channels> resampled_ptrs{};
+    for (std::uint32_t ch = 0U; ch < xaudio_channels; ++ch) {
+      resampled_ptrs[ch] = scratch_resample_in_[ch].data();
+    }
+    DownmixPlanarBlock(resampled_ptrs, chunk_out, config, out_channels);
+
+    for (std::uint32_t i = 0U; i < chunk_out; ++i) {
+      for (std::uint32_t ch = 0U; ch < out_channels; ++ch) {
+        out_cursor[(static_cast<std::size_t>(i) * out_channels) + ch] = scratch_mixed_[ch][i];
+      }
+    }
+
+    // Advance reservoir by integer frames consumed beyond the 1.0 history anchor.
+    (void)needed_span;
+    const auto consumed =
+        (p > 1.0) ? std::min<std::uint32_t>(static_cast<std::uint32_t>(std::floor(p - 1.0)),
+                                            reservoir_count_)
+                  : 0U;
+    if (consumed > 0U) {
+      const std::uint32_t remaining = reservoir_count_ - consumed;
+      for (std::uint32_t ch = 0U; ch < xaudio_channels; ++ch) {
+        std::memmove(reservoir_[ch].data(), reservoir_[ch].data() + consumed,
+                     static_cast<std::size_t>(remaining + mixer_history_samples) * sizeof(float));
+      }
+      reservoir_count_ = remaining;
+      p -= static_cast<double>(consumed);
+    }
+    reservoir_phase_ = std::max(1.0, p);
+
+    out_cursor += static_cast<std::size_t>(chunk_out) * out_channels;
+    frames_remaining -= chunk_out;
+  }
+}
+
+std::uint32_t VdspMixer::DecimateWithFilter(std::span<const float> input,
+                                            std::uint32_t decimation_factor,
+                                            std::span<float> output) const noexcept {
+  if (decimation_factor == 0U || input.size() < decimation_fir_taps.size() || output.empty()) {
+    return 0U;
+  }
+  const std::size_t max_out =
+      ((input.size() - decimation_fir_taps.size()) / decimation_factor) + 1U;
+  const std::size_t count = std::min(max_out, output.size());
+  vDSP_desamp(input.data(), static_cast<vDSP_Stride>(decimation_factor), decimation_fir_taps.data(),
+              output.data(), static_cast<vDSP_Length>(count),
+              static_cast<vDSP_Length>(decimation_fir_taps.size()));
+  return static_cast<std::uint32_t>(count);
+}
+
+}  // namespace xmetal::apu

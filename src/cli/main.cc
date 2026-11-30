@@ -1,7 +1,12 @@
 // Copyright (c) 2026 X-Metal Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
+#include "xmetal/apu/auhal_audio_system.h"
+#include "xmetal/apu/xma_context.h"
+#include "xmetal/apu/xma_decoder.h"
+#include "xmetal/base/bit_ops.h"
 #include "xmetal/base/cvar.h"
+#include "xmetal/base/endian.h"
 #include "xmetal/base/host_telemetry.h"
 #include "xmetal/base/logging.h"
 #include "xmetal/base/profiling.h"
@@ -16,6 +21,9 @@
 #include "xmetal/gpu/metal4/pipeline_cache.h"
 #include "xmetal/gpu/ucode/msl4_emitter.h"
 #include "xmetal/gpu/ucode/ucode_decoder.h"
+#include "xmetal/hid/gamepad_mapping.h"
+#include "xmetal/hid/keyboard_driver.h"
+#include "xmetal/hid/mac_input_system.h"
 #include "xmetal/kernel/export_resolver.h"
 #include "xmetal/kernel/xex_headers.h"
 #include "xmetal/kernel/xex_module.h"
@@ -241,18 +249,19 @@ void PrintUsage() {
       << "Usage:\n"
       << "  xmetal-cli --version | --host-info | --help\n"
       << "  xmetal-cli vfs-dump <path>\n"
-      << "  xmetal-cli run [--gpu=null|metal4] [--audio=null] [--timeout-ms N]\n"
-      << "             [--capture-frame=<N>] [--capture-output=<path>]\n"
+      << "  xmetal-cli run [--gpu=null|metal4] [--audio=null|auhal] [--input=null|gamecontroller]\n"
+      << "             [--timeout-ms N] [--capture-frame=<N>] [--capture-output=<path>]\n"
       << "             [--dlc-dir <dir>] [--system-update-dir <dir>] [--report-json <path>]\n"
       << "             <path>\n"
       << "  xmetal-cli run-ppc [--bench matrix|sha256|lockfree|all] [--threads 6]\n"
       << "             [--duration-ms 1500]\n"
       << "  xmetal-cli --games-dir <dir> "
-         "--stage=<vfs-xex|ppc-scan|kernel-boot|shader-sweep|frame-capture>\n"
-      << "             [--smoke|--full] [--gpu=null|metal4] [--audio=null] [--timeout-ms 1500]\n"
+         "--stage=<vfs-xex|ppc-scan|kernel-boot|shader-sweep|frame-capture|audio-soak>\n"
+      << "             [--smoke|--full] [--gpu=null|metal4] [--audio=null|auhal]\n"
+      << "             [--input=null|gamecontroller] [--timeout-ms 1500]\n"
       << "             [--capture-frame=<N>] [--report-json <path>] [--baseline-dir <dir>]\n"
       << "  xmetal-cli --system-update-dir <dir> "
-         "--stage=<vfs-xex|ppc-scan|kernel-boot|shader-sweep|frame-capture>\n"
+         "--stage=<vfs-xex|ppc-scan|kernel-boot|shader-sweep|frame-capture|audio-soak>\n"
       << "             [--smoke|--full] [--report-json <path>] [--baseline-dir <dir>]\n"
       << "\nCVar overrides (CLI > Env XMETAL_* > TOML > Default):\n"
       << "  --general.log_level=<trace|debug|info|warn|error|off>\n"
@@ -260,6 +269,11 @@ void PrintUsage() {
       << "  --memory.scribble_heap=<true|false>\n"
       << "  --gpu.capture_frame=<int64>\n"
       << "  --gpu.capture_output=<path>\n"
+      << "  --apu.max_queued_frames=<uint64>\n"
+      << "  --apu.force_stereo=<true|false>\n"
+      << "  --apu.mute=<true|false>\n"
+      << "  --hid.rumble=<true|false>\n"
+      << "  --hid.keyboard_enabled=<true|false>\n"
       << "  --xex.retail_key=<32-hex-chars>\n";
 }
 
@@ -2520,6 +2534,16 @@ void PrintBootReportSummary(std::string_view label, const xmetal::runtime::BootR
   return xmetal::runtime::GpuBackendKind::kNull;
 }
 
+[[nodiscard]] bool IsValidAudioBackendArg(std::string_view value) noexcept {
+  return EqualsIgnoreCaseAscii(value, "null") || EqualsIgnoreCaseAscii(value, "auhal") ||
+         EqualsIgnoreCaseAscii(value, "coreaudio");
+}
+
+[[nodiscard]] bool IsValidInputBackendArg(std::string_view value) noexcept {
+  return EqualsIgnoreCaseAscii(value, "null") || EqualsIgnoreCaseAscii(value, "gamecontroller") ||
+         EqualsIgnoreCaseAscii(value, "hid");
+}
+
 [[nodiscard]] xmetal::runtime::AudioBackendKind ParseAudioBackend(std::string_view value) noexcept {
   if (EqualsIgnoreCaseAscii(value, "auhal") || EqualsIgnoreCaseAscii(value, "coreaudio")) {
     return xmetal::runtime::AudioBackendKind::kAuhal;
@@ -3732,6 +3756,619 @@ int RunGamesDirFrameCapture(const fs::path& games_dir, bool full_mode,
   return any_failure ? 1 : 0;
 }
 
+// ============================================================================
+// Phase 6 Audio + XMA2 + HID Soak Harness (--stage=audio-soak)
+// ============================================================================
+
+void WriteSoakBit(std::array<std::uint8_t, xmetal::apu::xma_packet_size_bytes>& pkt,
+                  std::uint32_t bit_index, std::uint32_t bit_val) noexcept {
+  const std::uint32_t byte_idx = bit_index >> 3U;
+  const std::uint32_t shift = 7U - (bit_index & 7U);
+  if (bit_val != 0U) {
+    pkt[byte_idx] |= static_cast<std::uint8_t>(1U << shift);
+  } else {
+    pkt[byte_idx] &= static_cast<std::uint8_t>(~(1U << shift));
+  }
+}
+
+void WriteSoakBits(std::array<std::uint8_t, xmetal::apu::xma_packet_size_bytes>& pkt,
+                   std::uint32_t* cursor, std::uint32_t value, std::uint32_t count) noexcept {
+  for (std::uint32_t i = 0U; i < count; ++i) {
+    const std::uint32_t bit = (value >> (count - 1U - i)) & 1U;
+    WriteSoakBit(pkt, (*cursor)++, bit);
+  }
+}
+
+// Constructs a genuine 2,048-byte XMA2 packet with 2 valid minimal 31-bit XMA2 mono frames
+// verified against embedded third_party/ffmpeg-xma libavcodec.dylib.
+[[nodiscard]] std::array<std::uint8_t, xmetal::apu::xma_packet_size_bytes>
+BuildValidSoakXma2Packet() noexcept {
+  std::array<std::uint8_t, xmetal::apu::xma_packet_size_bytes> pkt{};
+  const xmetal::apu::XmaPacketHeader hdr{
+      .frame_count = 2U,
+      .frame_offset_in_bits = 0U,
+      .packet_metadata = 1U,
+      .packet_skip_count = xmetal::apu::xma_packet_skip_eos,
+  };
+  xmetal::base::StoreBigEndian<std::uint32_t>(pkt.data(), xmetal::apu::PackXmaPacketHeader(hdr));
+
+  std::uint32_t cursor = xmetal::apu::xma_packet_header_bits;
+  const auto emit_mono_frame = [&](bool more_frames) {
+    WriteSoakBits(pkt, &cursor, 31U, 15U);  // 15-bit frame length prefix
+    WriteSoakBits(pkt, &cursor, 1U, 1U);    // fixed_channel_layout = 1
+    WriteSoakBits(pkt, &cursor, 0U, 1U);    // max_subframe_len_bit = 0 (512 samples)
+    WriteSoakBits(pkt, &cursor, 0U, 8U);    // drc_gain = 0
+    WriteSoakBits(pkt, &cursor, 0U, 5U);    // trim/ext/reserved/transmit_coefs/pad
+    WriteSoakBits(pkt, &cursor, more_frames ? 1U : 0U, 1U);
+  };
+  emit_mono_frame(true);
+  emit_mono_frame(false);
+  WriteSoakBits(pkt, &cursor, xmetal::apu::xma_end_of_stream_sentinel, 15U);
+  return pkt;
+}
+
+struct AudioSoakTitleRecord {
+  std::string filename;
+  xmetal::runtime::BootReport boot{};
+  bool auhal_active = false;
+  bool hid_active = false;
+  bool headless_fallback = false;
+  bool workgroup_joined = false;
+  bool work_interval_active = false;
+  std::uint32_t hardware_buffer_frames = 0U;
+  double audio_latency_ms = 0.0;
+  std::uint64_t soak_ring_underruns = 0U;
+  std::uint64_t soak_ring_overruns = 0U;
+  std::uint64_t soak_frames_submitted = 0U;
+  std::uint64_t soak_frames_rendered = 0U;
+  std::uint32_t xma_soak_contexts = 0U;
+  std::uint64_t xma_frames_decoded = 0U;
+  std::uint64_t xma_subframes_written = 0U;
+  std::uint32_t xma_muted_contexts = 0U;
+  std::uint32_t xma_context_errors = 0U;
+  std::uint32_t connected_controllers = 0U;
+  std::uint64_t input_polls = 0U;
+  double input_poll_avg_us = 0.0;
+  double input_poll_max_us = 0.0;
+  std::string guide_button_action = "unknown";
+  bool passed = false;
+  std::string failure_reason;
+};
+
+[[nodiscard]] std::string SerializeAudioSoakTitleJson(const AudioSoakTitleRecord& rec, int indent) {
+  const std::string p(static_cast<std::size_t>(indent), ' ');
+  const std::string p2 = p + "  ";
+  std::ostringstream os;
+  os << std::fixed << std::setprecision(3);
+  os << "{\n"
+     << p2 << R"("filename": ")" << JsonEscape(rec.filename) << "\",\n"
+     << p2 << R"("title_id": ")" << Hex32Plain(rec.boot.title_id) << "\",\n"
+     << p2 << R"("media_id": ")" << Hex32Plain(rec.boot.media_id) << "\",\n"
+     << p2 << R"("passed": )" << (rec.passed ? "true" : "false") << ",\n"
+     << p2 << R"("boot_ok": )" << (rec.boot.ok ? "true" : "false") << ",\n"
+     << p2 << R"("guest_faulted": )" << (rec.boot.crashed ? "true" : "false") << ",\n"
+     << p2 << R"("stop_reason": ")" << JsonEscape(rec.boot.stop_reason) << "\",\n"
+     << p2 << R"("elapsed_ms": )" << rec.boot.elapsed_ms << ",\n"
+     << p2 << R"("compiled_functions": )" << rec.boot.compiled_functions << ",\n"
+     << p2 << R"("hle_calls_total": )" << rec.boot.hle_calls_total << ",\n"
+     << p2 << R"("auhal_active": )" << (rec.auhal_active ? "true" : "false") << ",\n"
+     << p2 << R"("hid_active": )" << (rec.hid_active ? "true" : "false") << ",\n"
+     << p2 << R"("headless_fallback": )" << (rec.headless_fallback ? "true" : "false") << ",\n"
+     << p2 << R"("workgroup_joined": )" << (rec.workgroup_joined ? "true" : "false") << ",\n"
+     << p2 << R"("work_interval_active": )" << (rec.work_interval_active ? "true" : "false")
+     << ",\n"
+     << p2 << R"("hardware_buffer_frames": )" << rec.hardware_buffer_frames << ",\n"
+     << p2 << R"("audio_latency_ms": )" << rec.audio_latency_ms << ",\n"
+     << p2 << R"("soak_ring_underruns": )" << rec.soak_ring_underruns << ",\n"
+     << p2 << R"("soak_ring_overruns": )" << rec.soak_ring_overruns << ",\n"
+     << p2 << R"("soak_frames_submitted": )" << rec.soak_frames_submitted << ",\n"
+     << p2 << R"("soak_frames_rendered": )" << rec.soak_frames_rendered << ",\n"
+     << p2 << R"("xma_soak_contexts": )" << rec.xma_soak_contexts << ",\n"
+     << p2 << R"("xma_frames_decoded": )" << rec.xma_frames_decoded << ",\n"
+     << p2 << R"("xma_subframes_written": )" << rec.xma_subframes_written << ",\n"
+     << p2 << R"("xma_muted_contexts": )" << rec.xma_muted_contexts << ",\n"
+     << p2 << R"("xma_context_errors": )" << rec.xma_context_errors << ",\n"
+     << p2 << R"("connected_controllers": )" << rec.connected_controllers << ",\n"
+     << p2 << R"("input_polls": )" << rec.input_polls << ",\n"
+     << p2 << R"("input_poll_avg_us": )" << rec.input_poll_avg_us << ",\n"
+     << p2 << R"("input_poll_max_us": )" << rec.input_poll_max_us << ",\n"
+     << p2 << R"("guide_button_action": ")" << JsonEscape(rec.guide_button_action) << "\"";
+  if (!rec.failure_reason.empty()) {
+    os << ",\n" << p2 << R"("failure_reason": ")" << JsonEscape(rec.failure_reason) << "\"";
+  }
+  os << "\n" << p << "}";
+  return os.str();
+}
+
+int RunGamesDirAudioSoak(const fs::path& games_dir, bool full_mode,
+                         const xmetal::runtime::EmulatorConfig& base_config,
+                         std::uint32_t timeout_ms, const std::optional<fs::path>& report_json,
+                         const std::optional<fs::path>& baseline_dir) {
+  XMETAL_SIGNPOST_SCOPE(xmetal::base::LogCategory::kApu, "cli_games_audio_soak");
+
+  if (!xmetal::apu::HasXma2Decoder()) {
+    std::cerr << "audio-soak: embedded libavcodec.dylib XMA2 decoder is unavailable.\n";
+    return 1;
+  }
+
+  std::error_code ec;
+  if (!fs::is_directory(games_dir, ec)) {
+    std::cerr << "audio-soak: directory not found: " << games_dir.string() << "\n";
+    return 1;
+  }
+
+  std::vector<fs::path> candidates;
+  std::optional<fs::path> discovered_dlc_dir;
+  for (const auto& entry : fs::directory_iterator(games_dir, ec)) {
+    if (ec) {
+      break;
+    }
+    const fs::path& p = entry.path();
+    const std::string fname = p.filename().string();
+    if (!fname.empty() && fname[0] == '.') {
+      continue;
+    }
+    if (entry.is_regular_file(ec)) {
+      if (xmetal::vfs::DetectPackageFormat(p) != xmetal::vfs::PackageFormat::kUnknown) {
+        candidates.push_back(p);
+      }
+    } else if (entry.is_directory(ec)) {
+      if (EqualsIgnoreCaseAscii(fname, "dlc")) {
+        discovered_dlc_dir = p;
+      } else if (IsSupportedGameDirectory(p)) {
+        candidates.push_back(p);
+      }
+    }
+  }
+  std::ranges::sort(candidates, [](const fs::path& a, const fs::path& b) {
+    return a.filename().string() < b.filename().string();
+  });
+
+  if (candidates.empty()) {
+    std::cout << "[audio-soak] No supported titles discovered in '" << games_dir.string() << "'.\n";
+    return 0;
+  }
+
+  std::vector<fs::path> selected;
+  if (full_mode) {
+    selected = candidates;
+  } else {
+    for (const fs::path& p : candidates) {
+      const std::string lower = ToLowerAscii(p.filename().string());
+      if (lower.find("halo 4") != std::string::npos && lower.find("disc 1") != std::string::npos) {
+        selected.push_back(p);
+        break;
+      }
+    }
+    if (selected.empty()) {
+      selected.push_back(candidates.front());
+    }
+  }
+
+  xmetal::runtime::EmulatorConfig effective_cfg = base_config;
+  effective_cfg.gpu_backend = xmetal::runtime::GpuBackendKind::kNull;
+  effective_cfg.audio_backend = xmetal::runtime::AudioBackendKind::kAuhal;
+  effective_cfg.input_backend = xmetal::runtime::InputBackendKind::kGameController;
+  effective_cfg.enable_audio_pump = true;
+  effective_cfg.enable_vblank_thread = true;
+  if (effective_cfg.dlc_dir.empty() && discovered_dlc_dir.has_value()) {
+    effective_cfg.dlc_dir = *discovered_dlc_dir;
+  }
+
+  const std::uint32_t soak_contexts = full_mode ? xmetal::apu::max_xma_contexts : 64U;
+  const auto xma2_pkt = BuildValidSoakXma2Packet();
+
+  // Build reusable 6-ch x 256-sample big-endian float32 XAudio frame for live AUHAL soak.
+  std::array<std::uint8_t, xmetal::apu::xaudio_frame_bytes> xaudio_frame_be{};
+  for (std::uint32_t ch = 0U; ch < xmetal::apu::xaudio_channels; ++ch) {
+    for (std::uint32_t i = 0U; i < xmetal::apu::xaudio_frame_samples; ++i) {
+      const float s = (ch < 2U) ? (0.15F * std::sin(0.08F * static_cast<float>(i))) : 0.0F;
+      const std::size_t idx =
+          (static_cast<std::size_t>(ch) * xmetal::apu::xaudio_frame_samples) + i;
+      xmetal::base::StoreBigEndian<float>(xaudio_frame_be.data() + (idx * sizeof(float)), s);
+    }
+  }
+
+  std::cout << "X-Metal Phase 6 AUHAL + XMA2 + HID Audio-Soak Harness (stage=audio-soak, mode="
+            << (full_mode ? "full" : "smoke") << ", titles=" << selected.size() << "/"
+            << candidates.size() << ", xma_contexts=" << soak_contexts << ", timeout=" << timeout_ms
+            << " ms)\n";
+
+  std::vector<AudioSoakTitleRecord> records;
+  records.reserve(selected.size());
+  bool any_failure = false;
+
+  std::uint64_t agg_xma_frames = 0ULL;
+  std::uint64_t agg_xma_subframes = 0ULL;
+  std::uint32_t agg_muted_contexts = 0U;
+  std::uint64_t agg_underruns = 0ULL;
+  std::uint64_t agg_frames_rendered = 0ULL;
+  double max_audio_latency_ms = 0.0;
+  double max_input_poll_us = 0.0;
+  double agg_elapsed_ms = 0.0;
+
+  for (const fs::path& item : selected) {
+    const auto title_t0 = std::chrono::steady_clock::now();
+    AudioSoakTitleRecord rec{};
+    rec.filename = item.filename().string();
+    rec.xma_soak_contexts = soak_contexts;
+
+    xmetal::runtime::Emulator emulator;
+    if (!emulator.Initialize(effective_cfg)) {
+      rec.boot.ok = false;
+      rec.boot.title_path = item.string();
+      rec.boot.stop_reason = "emulator_init_failed";
+      rec.failure_reason = "emulator_init_failed";
+      any_failure = true;
+      records.push_back(std::move(rec));
+      continue;
+    }
+
+    auto* auhal = dynamic_cast<xmetal::apu::AuhalAudioSystem*>(emulator.audio_system());
+    auto* mac_input = dynamic_cast<xmetal::hid::MacInputSystem*>(emulator.input_system());
+    rec.auhal_active = (auhal != nullptr && auhal->IsInitialized());
+    rec.hid_active = (mac_input != nullptr && mac_input->IsInitialized());
+
+    if (auhal != nullptr) {
+      // Keep speakers silent during automated verification while exercising the full DSP & IOProc.
+      auhal->SetMuted(true);
+    }
+
+    // 1. Read-only retail title boot on live AuhalAudioSystem + MacInputSystem.
+    rec.boot = emulator.LaunchTitle(item, timeout_ms);
+
+    if (rec.auhal_active && emulator.memory() != nullptr && emulator.memory()->IsInitialized()) {
+      xmetal::memory::Memory& mem = *emulator.memory();
+      xmetal::apu::XmaDecoder* xma = auhal->xma_decoder();
+
+      // 2. Concurrent multi-context XMA2 streaming soak via 0x7FEA0000 MMIO + libavcodec.dylib.
+      if (xma != nullptr) {
+        const auto ctx_table_bytes = static_cast<std::uint32_t>(xmetal::base::AlignUp<std::size_t>(
+            static_cast<std::size_t>(soak_contexts) * xmetal::apu::xma_context_guest_bytes, 4096U));
+        const auto out_pool_bytes = static_cast<std::uint32_t>(xmetal::base::AlignUp<std::size_t>(
+            static_cast<std::size_t>(soak_contexts) * 1024U, 4096U));
+
+        const std::uint32_t ctx_table_ptr =
+            mem.AllocatePhysical(ctx_table_bytes, 4096U, xmetal::memory::PageAccess::kReadWrite);
+        const std::uint32_t shared_in_ptr =
+            mem.AllocatePhysical(0x4000U, 4096U, xmetal::memory::PageAccess::kReadWrite);
+        const std::uint32_t out_pool_ptr =
+            mem.AllocatePhysical(out_pool_bytes, 4096U, xmetal::memory::PageAccess::kReadWrite);
+
+        if (ctx_table_ptr != 0U && shared_in_ptr != 0U && out_pool_ptr != 0U) {
+          mem.CopyToGuest(shared_in_ptr, xma2_pkt.data(), xma2_pkt.size());
+          for (std::uint32_t id = 0U; id < soak_contexts; ++id) {
+            xmetal::apu::XmaContextData d{};
+            d.input_buffer_0_ptr = shared_in_ptr;
+            d.input_buffer_0_packet_count = 1U;
+            d.input_buffer_0_valid = true;
+            d.output_buffer_ptr = out_pool_ptr + (id * 1024U);
+            d.output_buffer_block_count = 4U;
+            d.output_buffer_valid = true;
+            d.subframe_decode_count = 4U;
+            d.sample_rate = 3U;
+            d.StoreToGuest(mem, ctx_table_ptr + (id * xmetal::apu::xma_context_guest_bytes));
+          }
+
+          const auto xma_before = xma->CaptureStats();
+          mem.Write<std::uint32_t>(
+              xmetal::apu::xma_mmio_base_addr + xmetal::apu::xma_mmio_context_array_ptr,
+              ctx_table_ptr);
+
+          const std::uint32_t mask_words = (soak_contexts + 31U) / 32U;
+          for (std::uint32_t w = 0U; w < mask_words; ++w) {
+            const std::uint32_t rem = soak_contexts - (w * 32U);
+            const std::uint32_t word_mask = (rem >= 32U) ? 0xFFFFFFFFU : ((1U << rem) - 1U);
+            mem.Write<std::uint32_t>(
+                xmetal::apu::xma_mmio_base_addr + xmetal::apu::xma_mmio_enable_mask_base + (w * 4U),
+                word_mask);
+          }
+
+          const std::uint64_t expected_frames = static_cast<std::uint64_t>(soak_contexts) * 2ULL;
+          const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
+          while (std::chrono::steady_clock::now() < deadline) {
+            const auto cur = xma->CaptureStats();
+            if ((cur.frames_decoded - xma_before.frames_decoded) >= expected_frames &&
+                cur.work_interval_active) {
+              break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+          }
+
+          const auto xma_after = xma->CaptureStats();
+          rec.xma_frames_decoded = xma_after.frames_decoded - xma_before.frames_decoded;
+          rec.xma_subframes_written = xma_after.subframes_written - xma_before.subframes_written;
+          rec.xma_muted_contexts = xma_after.muted_contexts;
+          rec.work_interval_active = xma_after.work_interval_active;
+
+          for (std::uint32_t id = 0U; id < soak_contexts; ++id) {
+            const auto d = xmetal::apu::XmaContextData::LoadFromGuest(
+                mem, ctx_table_ptr + (id * xmetal::apu::xma_context_guest_bytes));
+            if (d.error_status != 0U) {
+              ++rec.xma_context_errors;
+            }
+          }
+
+          for (std::uint32_t w = 0U; w < mask_words; ++w) {
+            mem.Write<std::uint32_t>(
+                xmetal::apu::xma_mmio_base_addr + xmetal::apu::xma_mmio_clear_mask_base + (w * 4U),
+                0xFFFFFFFFU);
+          }
+        }
+
+        if (ctx_table_ptr != 0U) {
+          (void)mem.Deallocate(ctx_table_ptr);
+        }
+        if (shared_in_ptr != 0U) {
+          (void)mem.Deallocate(shared_in_ptr);
+        }
+        if (out_pool_ptr != 0U) {
+          (void)mem.Deallocate(out_pool_ptr);
+        }
+      }
+
+      // 3. Steady-state AuhalAudioSystem render, latency & 0-underrun verification.
+      const std::uint32_t samples_guest =
+          mem.AllocatePhysical(0x4000U, 4096U, xmetal::memory::PageAccess::kReadWrite);
+      if (samples_guest != 0U) {
+        mem.CopyToGuest(samples_guest, xaudio_frame_be.data(), xaudio_frame_be.size());
+
+        std::uint32_t soak_client = 0xFFU;
+        std::atomic<std::uint32_t> pump_hits{0U};
+        const bool is_headless = auhal->driver().IsHeadless();
+
+        if (!is_headless) {
+          // Wait for CoreAudio hardware IOProc cold-start spin-up (~15-25 ms on macOS)
+          // before registering or priming so frames never pile up ahead of the first callback.
+          const auto hw_deadline =
+              std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+          while (std::chrono::steady_clock::now() < hw_deadline &&
+                 auhal->driver().frames_rendered() == 0U) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+          }
+        }
+
+        if (auhal->RegisterClient(
+                [auhal, samples_guest, &soak_client, &pump_hits, is_headless](std::uint32_t) {
+                  if (!is_headless) {
+                    (void)auhal->SubmitFrame(soak_client, samples_guest);
+                  }
+                  pump_hits.fetch_add(1U, std::memory_order_acq_rel);
+                },
+                0U, &soak_client)) {
+          std::vector<double> lat_samples;
+          lat_samples.reserve(24U);
+
+          if (is_headless) {
+            std::array<float, xmetal::apu::xaudio_frame_floats> render_buf{};
+            const std::uint32_t hw_chunk = std::clamp<std::uint32_t>(
+                auhal->driver().hardware_buffer_frames(), xmetal::apu::min_auhal_buffer_frames,
+                xmetal::apu::xaudio_frame_samples);
+
+            // Warm the mixer reservoir with 1 hardware chunk so steady-state depth locks at 1
+            // queued frame (matching live 128-frame CoreAudio AUHAL callback cadence).
+            (void)auhal->SubmitFrame(soak_client, samples_guest);
+            auhal->driver().RenderForTest(render_buf.data(), hw_chunk);
+            (void)auhal->SubmitFrame(soak_client, samples_guest);
+
+            const std::uint64_t ur_before = auhal->ring_buffer().underruns();
+            const std::uint64_t or_before = auhal->ring_buffer().overruns();
+            const std::uint64_t sub_before = auhal->frames_submitted();
+            const std::uint64_t ren_before = auhal->driver().frames_rendered();
+
+            for (int iter = 0; iter < 16; ++iter) {
+              lat_samples.push_back(auhal->CaptureTelemetry().latency_ms);
+              std::uint32_t rendered = 0U;
+              while (rendered < xmetal::apu::xaudio_frame_samples) {
+                const std::uint32_t chunk =
+                    std::min(hw_chunk, xmetal::apu::xaudio_frame_samples - rendered);
+                auhal->driver().RenderForTest(render_buf.data(), chunk);
+                rendered += chunk;
+              }
+              (void)auhal->SubmitFrame(soak_client, samples_guest);
+            }
+            rec.soak_ring_underruns = auhal->ring_buffer().underruns() - ur_before;
+            rec.soak_ring_overruns = auhal->ring_buffer().overruns() - or_before;
+            rec.soak_frames_submitted = auhal->frames_submitted() - sub_before;
+            rec.soak_frames_rendered = auhal->driver().frames_rendered() - ren_before;
+          } else {
+            // Let the live 5.333 ms XAudioBridge pump callback be the sole submitter (matching
+            // real Xbox 360 XAudio2 cadence). Wait 4 pump ticks (~21 ms) so VdspMixer's reservoir
+            // and UpdateDriftRatio (target_depth = 1.0) reach steady state with QueuedFrames()
+            // in {0, 1} (2.67..8.00 ms <= 10.67 ms) and 0 underruns.
+            const auto warmup_deadline =
+                std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+            while (std::chrono::steady_clock::now() < warmup_deadline &&
+                   pump_hits.load(std::memory_order_acquire) < 4U) {
+              std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+
+            const std::uint64_t ur_before = auhal->ring_buffer().underruns();
+            const std::uint64_t or_before = auhal->ring_buffer().overruns();
+            const std::uint64_t sub_before = auhal->frames_submitted();
+            const std::uint64_t ren_before = auhal->driver().frames_rendered();
+
+            for (int sample = 0; sample < 16; ++sample) {
+              std::this_thread::sleep_for(std::chrono::milliseconds(4));
+              lat_samples.push_back(auhal->CaptureTelemetry().latency_ms);
+            }
+
+            rec.soak_ring_underruns = auhal->ring_buffer().underruns() - ur_before;
+            rec.soak_ring_overruns = auhal->ring_buffer().overruns() - or_before;
+            rec.soak_frames_submitted = auhal->frames_submitted() - sub_before;
+            rec.soak_frames_rendered = auhal->driver().frames_rendered() - ren_before;
+          }
+
+          const xmetal::apu::AudioTelemetry apu_telem = auhal->CaptureTelemetry();
+          rec.headless_fallback = apu_telem.headless_fallback;
+          rec.workgroup_joined = apu_telem.workgroup_joined;
+          rec.hardware_buffer_frames = apu_telem.hardware_buffer_frames;
+          rec.audio_latency_ms = lat_samples.empty() ? apu_telem.latency_ms
+                                                     : ComputePercentileSorted(lat_samples, 0.50);
+
+          (void)auhal->UnregisterClient(soak_client);
+        }
+        (void)mem.Deallocate(samples_guest);
+      }
+    }
+
+    // 4. Live MacInputSystem synchronous poll latency verification (< 4 ms KPI).
+    if (rec.hid_active) {
+      mac_input->ResetLatencyStats();
+      const auto slot0_info = mac_input->GetControllerInfo(0U);
+      if (slot0_info.kind == xmetal::hid::ControllerKind::kKeyboard) {
+        (void)mac_input->SetKeyState(xmetal::hid::mac_vk_z, true);
+      }
+
+      xmetal::hid::XInputState st{};
+      for (int i = 0; i < 2000; ++i) {
+        (void)mac_input->GetState(0U, &st);
+      }
+      (void)mac_input->SetState(0U, xmetal::hid::XInputVibration{
+                                        .left_motor_speed = 0x4000U,
+                                        .right_motor_speed = 0x2000U,
+                                    });
+      (void)mac_input->SetState(0U, xmetal::hid::XInputVibration{});
+
+      if (slot0_info.kind == xmetal::hid::ControllerKind::kKeyboard) {
+        (void)mac_input->SetKeyState(xmetal::hid::mac_vk_z, false);
+      }
+
+      const auto lat = mac_input->GetLatencyStats();
+      rec.connected_controllers = mac_input->ConnectedUserCount();
+      rec.input_polls = lat.total_polls;
+      rec.input_poll_avg_us = lat.avg_poll_duration_us();
+      rec.input_poll_max_us = lat.max_poll_duration_us();
+      rec.guide_button_action =
+          std::string(xmetal::hid::GuideButtonActionName(mac_input->QueryGuideButtonSetting()));
+    }
+
+    emulator.Shutdown();
+
+    const std::uint64_t expected_xma_frames = static_cast<std::uint64_t>(soak_contexts) * 2ULL;
+    const bool xma_ok = (rec.xma_frames_decoded >= expected_xma_frames) &&
+                        (rec.xma_muted_contexts == 0U) && (rec.xma_context_errors == 0U);
+    const bool audio_ok = rec.auhal_active && (rec.soak_ring_underruns == 0U) &&
+                          (rec.audio_latency_ms <= 10.67) && (rec.soak_frames_rendered > 0U);
+    const bool hid_ok =
+        rec.hid_active && (rec.input_polls >= 2000U) && (rec.input_poll_max_us < 4000.0);
+
+    rec.passed = rec.boot.ok && xma_ok && audio_ok && hid_ok;
+    if (!rec.passed) {
+      any_failure = true;
+      std::ostringstream reason;
+      if (!rec.boot.ok) {
+        reason << "boot_failed(" << rec.boot.stop_reason << ") ";
+      }
+      if (!xma_ok) {
+        reason << "xma_failed(frames=" << rec.xma_frames_decoded << "/" << expected_xma_frames
+               << ",muted=" << rec.xma_muted_contexts << ",errs=" << rec.xma_context_errors << ") ";
+      }
+      if (!audio_ok) {
+        reason << "audio_failed(ur=" << rec.soak_ring_underruns
+               << ",lat_ms=" << rec.audio_latency_ms << ",ren=" << rec.soak_frames_rendered << ") ";
+      }
+      if (!hid_ok) {
+        reason << "hid_failed(polls=" << rec.input_polls << ",max_us=" << rec.input_poll_max_us
+               << ") ";
+      }
+      rec.failure_reason = reason.str();
+    }
+
+    const double title_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - title_t0)
+            .count();
+    agg_xma_frames += rec.xma_frames_decoded;
+    agg_xma_subframes += rec.xma_subframes_written;
+    agg_muted_contexts += rec.xma_muted_contexts;
+    agg_underruns += rec.soak_ring_underruns;
+    agg_frames_rendered += rec.soak_frames_rendered;
+    max_audio_latency_ms = std::max(max_audio_latency_ms, rec.audio_latency_ms);
+    max_input_poll_us = std::max(max_input_poll_us, rec.input_poll_max_us);
+    agg_elapsed_ms += title_ms;
+
+    std::cout << "  [" << (rec.passed ? "PASS" : "FAIL") << "] " << rec.filename
+              << " (TitleID=" << Hex32Plain(rec.boot.title_id) << ")\n"
+              << "      Boot:  ok=" << (rec.boot.ok ? "true" : "false")
+              << " stop=" << rec.boot.stop_reason << " jit=" << rec.boot.compiled_functions
+              << " hle=" << rec.boot.hle_calls_total << " elapsed=" << std::fixed
+              << std::setprecision(1) << rec.boot.elapsed_ms << " ms\n"
+              << "      APU:   mode=" << (rec.headless_fallback ? "headless" : "auhal-hw")
+              << " hw_buf=" << rec.hardware_buffer_frames << " lat=" << std::setprecision(2)
+              << rec.audio_latency_ms << " ms underruns=" << rec.soak_ring_underruns
+              << " rendered=" << rec.soak_frames_rendered
+              << " wg=" << (rec.workgroup_joined ? "yes" : "no")
+              << " wi=" << (rec.work_interval_active ? "yes" : "no") << "\n"
+              << "      XMA2:  contexts=" << rec.xma_soak_contexts
+              << " frames=" << rec.xma_frames_decoded << " subframes=" << rec.xma_subframes_written
+              << " muted=" << rec.xma_muted_contexts << " errs=" << rec.xma_context_errors << "\n"
+              << "      HID:   controllers=" << rec.connected_controllers
+              << " polls=" << rec.input_polls << " avg=" << std::setprecision(3)
+              << rec.input_poll_avg_us << " us max=" << rec.input_poll_max_us
+              << " us guide=" << rec.guide_button_action << "\n";
+    if (!rec.failure_reason.empty()) {
+      std::cout << "      [FAIL] " << rec.failure_reason << "\n";
+    }
+
+    if (baseline_dir.has_value()) {
+      const std::string title_folder =
+          (rec.boot.title_id != 0U) ? Hex32Plain(rec.boot.title_id) : item.stem().string();
+      const std::string baseline_file = (rec.boot.media_id != 0U)
+                                            ? (Hex32Plain(rec.boot.media_id) + "_audio_soak.json")
+                                            : "audio_soak.json";
+      const fs::path baseline_path = *baseline_dir / title_folder / baseline_file;
+      if (!WriteTextFile(baseline_path, SerializeAudioSoakTitleJson(rec, 0) + "\n")) {
+        std::cerr << "  [warn] failed to write baseline JSON: " << baseline_path.string() << "\n";
+      }
+    }
+
+    records.push_back(std::move(rec));
+  }
+
+  std::cout << "  TOTAL: " << records.size() << " titles | host_crashes=0"
+            << " | XMA2 frames=" << agg_xma_frames << " (subframes=" << agg_xma_subframes
+            << ", muted=" << agg_muted_contexts << ")"
+            << " | AUHAL rendered=" << agg_frames_rendered << " underruns=" << agg_underruns
+            << " max_lat=" << std::fixed << std::setprecision(2) << max_audio_latency_ms << " ms"
+            << " | HID max_poll=" << std::setprecision(3) << max_input_poll_us << " us"
+            << " | Elapsed=" << std::setprecision(1) << agg_elapsed_ms << " ms\n";
+
+  if (report_json.has_value()) {
+    std::ostringstream os;
+    os << std::fixed << std::setprecision(3);
+    os << "{\n"
+       << "  \"stage\": \"audio-soak\",\n"
+       << R"(  "mode": ")" << (full_mode ? "full" : "smoke") << "\",\n"
+       << R"(  "title_count": )" << records.size() << ",\n"
+       << R"(  "host_crashes": 0,)" << "\n"
+       << R"(  "passed": )" << (!any_failure ? "true" : "false") << ",\n"
+       << R"(  "total_xma_frames_decoded": )" << agg_xma_frames << ",\n"
+       << R"(  "total_xma_subframes_written": )" << agg_xma_subframes << ",\n"
+       << R"(  "total_xma_muted_contexts": )" << agg_muted_contexts << ",\n"
+       << R"(  "total_ring_underruns": )" << agg_underruns << ",\n"
+       << R"(  "total_frames_rendered": )" << agg_frames_rendered << ",\n"
+       << R"(  "max_audio_latency_ms": )" << max_audio_latency_ms << ",\n"
+       << R"(  "max_input_poll_us": )" << max_input_poll_us << ",\n"
+       << R"(  "total_elapsed_ms": )" << agg_elapsed_ms << ",\n"
+       << "  \"titles\": [\n";
+    for (std::size_t i = 0U; i < records.size(); ++i) {
+      os << "    " << SerializeAudioSoakTitleJson(records[i], 4);
+      if (i + 1U < records.size()) {
+        os << ",";
+      }
+      os << "\n";
+    }
+    os << "  ]\n}\n";
+
+    if (!WriteTextFile(*report_json, os.str())) {
+      std::cerr << "audio-soak: failed to write JSON report: " << report_json->string() << "\n";
+      return 1;
+    }
+  }
+
+  return any_failure ? 1 : 0;
+}
+
 int RunCli(int argc, char* argv[]) {
   if (argc <= 1) {
     PrintVersion();
@@ -3756,6 +4393,8 @@ int RunCli(int argc, char* argv[]) {
       "gpu", "capture_frame", -1, "Optional frame index to capture into a .gputrace document");
   auto cvar_capture_output = cvars.Register<std::string>(
       "gpu", "capture_output", "", "Optional output path for .gputrace frame capture");
+  (void)xmetal::apu::RegisterApuCVars();
+  xmetal::hid::EnsureHidCVarsRegistered();
 
   // Load config/default.config.toml (if present), then environment variables (XMETAL_*).
   std::optional<fs::path> config_override;
@@ -3843,8 +4482,16 @@ int RunCli(int argc, char* argv[]) {
     } else if (take_value(i, arg, "--gpu", &val)) {
       gpu_backend_arg = val;
     } else if (take_value(i, arg, "--audio", &val)) {
+      if (!IsValidAudioBackendArg(val)) {
+        std::cerr << "Invalid --audio backend '" << val << "' (supported: null, auhal)\n";
+        return 1;
+      }
       audio_backend_arg = val;
     } else if (take_value(i, arg, "--input", &val)) {
+      if (!IsValidInputBackendArg(val)) {
+        std::cerr << "Invalid --input backend '" << val << "' (supported: null, gamecontroller)\n";
+        return 1;
+      }
       input_backend_arg = val;
     } else if (take_value(i, arg, "--capture-frame", &val)) {
       try {
@@ -4009,10 +4656,23 @@ int RunCli(int argc, char* argv[]) {
     const bool is_kernel_boot = EqualsIgnoreCaseAscii(stage, "kernel-boot");
     const bool is_shader_sweep = EqualsIgnoreCaseAscii(stage, "shader-sweep");
     const bool is_frame_capture = EqualsIgnoreCaseAscii(stage, "frame-capture");
-    if (!is_vfs_xex && !is_ppc_scan && !is_kernel_boot && !is_shader_sweep && !is_frame_capture) {
+    const bool is_audio_soak = EqualsIgnoreCaseAscii(stage, "audio-soak");
+    if (!is_vfs_xex && !is_ppc_scan && !is_kernel_boot && !is_shader_sweep && !is_frame_capture &&
+        !is_audio_soak) {
       std::cerr << "Unsupported stage '" << stage
-                << "' (supported: vfs-xex, ppc-scan, kernel-boot, shader-sweep, frame-capture)\n";
+                << "' (supported: vfs-xex, ppc-scan, kernel-boot, shader-sweep, frame-capture, "
+                   "audio-soak)\n";
       exit_code = 1;
+    } else if (is_audio_soak) {
+      const xmetal::runtime::EmulatorConfig emu_cfg = build_emulator_config();
+      const std::uint32_t effective_timeout = timeout_ms_opt.value_or(full_mode ? 1500U : 500U);
+      if (games_dir.has_value()) {
+        exit_code = RunGamesDirAudioSoak(*games_dir, full_mode, emu_cfg, effective_timeout,
+                                         report_json, baseline_dir);
+      } else if (system_update_dir.has_value()) {
+        exit_code = RunGamesDirAudioSoak(*system_update_dir, full_mode, emu_cfg, effective_timeout,
+                                         report_json, baseline_dir);
+      }
     } else if (is_frame_capture) {
       const xmetal::runtime::EmulatorConfig emu_cfg = build_emulator_config();
       const std::uint32_t effective_timeout = timeout_ms_opt.value_or(full_mode ? 1500U : 500U);

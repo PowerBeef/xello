@@ -6,8 +6,11 @@
 #include "xmetal/apu/audio_system.h"
 #include "xmetal/base/clock.h"
 #include "xmetal/gpu/common/graphics_system.h"
+#include "xmetal/hid/input_system.h"
+#include "xmetal/hid/mac_input_system.h"
 #include "xmetal/runtime/title_profile.h"
 
+#include <iomanip>
 #include <sstream>
 
 namespace xmetal::runtime {
@@ -106,8 +109,8 @@ void TelemetryCollector::IncrementUnimplementedOrdinals(std::uint64_t delta) noe
 }
 
 TelemetrySnapshot TelemetryCollector::Capture(
-    const xmetal::gpu::IGraphicsSystem* graphics,
-    const xmetal::apu::IAudioSystem* audio) const noexcept {
+    const xmetal::gpu::IGraphicsSystem* graphics, const xmetal::apu::IAudioSystem* audio,
+    const xmetal::hid::IInputSystem* input) const noexcept {
   const std::uint64_t now_ns = xmetal::base::QueryHostUptimeNs();
   const std::uint64_t start_ns = start_uptime_ns_.load(std::memory_order_acquire);
   const std::uint64_t elapsed_ns = (now_ns >= start_ns) ? (now_ns - start_ns) : 0ULL;
@@ -121,8 +124,47 @@ TelemetrySnapshot TelemetryCollector::Capture(
       (graphics != nullptr) ? graphics->swap_count() : swap_count_.load(std::memory_order_relaxed);
   snap.vblank_count = (graphics != nullptr) ? graphics->vblank_count()
                                             : vblank_count_.load(std::memory_order_relaxed);
-  snap.audio_frames = (audio != nullptr) ? audio->frames_submitted()
-                                         : audio_frames_.load(std::memory_order_relaxed);
+  if (audio != nullptr) {
+    const xmetal::apu::AudioTelemetry apu_telem = audio->CaptureTelemetry();
+    snap.audio_frames = apu_telem.frames_submitted;
+    snap.audio_latency_ms = apu_telem.latency_ms;
+    snap.audio_underruns = apu_telem.underruns;
+    snap.audio_overruns = apu_telem.overruns;
+    snap.audio_frames_rendered = apu_telem.frames_rendered;
+    snap.xma_contexts_active = apu_telem.xma_contexts_active;
+    snap.xma_packets_decoded = apu_telem.xma_packets_decoded;
+    snap.xma_frames_decoded = apu_telem.xma_frames_decoded;
+    snap.xma_muted_contexts = apu_telem.xma_muted_contexts;
+    snap.audio_workgroup_joined = apu_telem.workgroup_joined;
+    snap.audio_work_interval_active = apu_telem.work_interval_active;
+  } else {
+    snap.audio_frames = audio_frames_.load(std::memory_order_relaxed);
+  }
+
+  if (input != nullptr) {
+    if (const auto* mac_input = dynamic_cast<const xmetal::hid::MacInputSystem*>(input);
+        mac_input != nullptr) {
+      snap.connected_controllers = mac_input->ConnectedUserCount();
+      const xmetal::hid::InputLatencyStats lat = mac_input->GetLatencyStats();
+      snap.input_poll_avg_us = lat.avg_poll_duration_us();
+      snap.input_poll_max_us = lat.max_poll_duration_us();
+      try {
+        snap.guide_button_action = mac_input->QueryGuideButtonSetting();
+      } catch (...) {
+        snap.guide_button_action = xmetal::hid::GuideButtonAction::kUnknown;
+      }
+    } else if (const auto* null_input = dynamic_cast<const xmetal::hid::NullInputSystem*>(input);
+               null_input != nullptr) {
+      std::uint32_t connected = 0U;
+      for (std::uint32_t i = 0U; i < xmetal::hid::max_input_users; ++i) {
+        if (null_input->IsUserConnected(i)) {
+          ++connected;
+        }
+      }
+      snap.connected_controllers = connected;
+    }
+  }
+
   snap.applied_patches = applied_patches_.load(std::memory_order_relaxed);
   snap.applied_patch_bytes = applied_patch_bytes_.load(std::memory_order_relaxed);
   snap.unimplemented_ordinals = unimplemented_ordinals_.load(std::memory_order_relaxed);
@@ -132,6 +174,7 @@ TelemetrySnapshot TelemetryCollector::Capture(
 
 std::string FormatTelemetryJson(const TelemetrySnapshot& snapshot) {
   std::ostringstream out;
+  out << std::fixed << std::setprecision(3);
   out << '{' << R"("title_id":")" << TitleProfile::FormatTitleId(snapshot.title_id) << "\","
       << R"("media_id":")" << TitleProfile::FormatTitleId(snapshot.media_id) << "\","
       << "\"guest_threads_active\":" << snapshot.guest_threads_active << ','
@@ -139,6 +182,22 @@ std::string FormatTelemetryJson(const TelemetrySnapshot& snapshot) {
       << "\"swap_count\":" << snapshot.swap_count << ','
       << "\"vblank_count\":" << snapshot.vblank_count << ','
       << "\"audio_frames\":" << snapshot.audio_frames << ','
+      << "\"audio_latency_ms\":" << snapshot.audio_latency_ms << ','
+      << "\"audio_underruns\":" << snapshot.audio_underruns << ','
+      << "\"audio_overruns\":" << snapshot.audio_overruns << ','
+      << "\"audio_frames_rendered\":" << snapshot.audio_frames_rendered << ','
+      << "\"xma_contexts_active\":" << snapshot.xma_contexts_active << ','
+      << "\"xma_packets_decoded\":" << snapshot.xma_packets_decoded << ','
+      << "\"xma_frames_decoded\":" << snapshot.xma_frames_decoded << ','
+      << "\"xma_muted_contexts\":" << snapshot.xma_muted_contexts << ','
+      << "\"audio_workgroup_joined\":" << (snapshot.audio_workgroup_joined ? "true" : "false")
+      << ',' << "\"audio_work_interval_active\":"
+      << (snapshot.audio_work_interval_active ? "true" : "false") << ','
+      << "\"connected_controllers\":" << snapshot.connected_controllers << ','
+      << "\"input_poll_avg_us\":" << snapshot.input_poll_avg_us << ','
+      << "\"input_poll_max_us\":" << snapshot.input_poll_max_us << ','
+      << R"("guide_button_action":")"
+      << xmetal::hid::GuideButtonActionName(snapshot.guide_button_action) << "\","
       << "\"applied_patches\":" << snapshot.applied_patches << ','
       << "\"applied_patch_bytes\":" << snapshot.applied_patch_bytes << ','
       << "\"unimplemented_ordinals\":" << snapshot.unimplemented_ordinals << ','
@@ -148,12 +207,17 @@ std::string FormatTelemetryJson(const TelemetrySnapshot& snapshot) {
 
 std::string FormatTelemetrySummary(const TelemetrySnapshot& snapshot) {
   std::ostringstream out;
+  out << std::fixed << std::setprecision(2);
   out << "title=" << TitleProfile::FormatTitleId(snapshot.title_id)
       << " media=" << TitleProfile::FormatTitleId(snapshot.media_id)
       << " threads=" << snapshot.guest_threads_active << " funcs=" << snapshot.compiled_functions
       << " swaps=" << snapshot.swap_count << " vblanks=" << snapshot.vblank_count
-      << " audio_frames=" << snapshot.audio_frames << " patches=" << snapshot.applied_patches
-      << " (" << snapshot.applied_patch_bytes << " B)"
+      << " audio_frames=" << snapshot.audio_frames << " audio_ms=" << snapshot.audio_latency_ms
+      << " xma_frames=" << snapshot.xma_frames_decoded
+      << " controllers=" << snapshot.connected_controllers
+      << " input_avg_us=" << snapshot.input_poll_avg_us
+      << " guide=" << xmetal::hid::GuideButtonActionName(snapshot.guide_button_action)
+      << " patches=" << snapshot.applied_patches << " (" << snapshot.applied_patch_bytes << " B)"
       << " unimpl_ordinals=" << snapshot.unimplemented_ordinals
       << " uptime_ms=" << snapshot.uptime_ms;
   return out.str();

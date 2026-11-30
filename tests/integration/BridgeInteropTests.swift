@@ -5,6 +5,7 @@ import Foundation
 import Metal
 import XCTest
 import XMetalBridge
+
 @testable import XMetalApp
 
 nonisolated final class BridgeInteropTests: XCTestCase {
@@ -77,5 +78,113 @@ nonisolated final class BridgeInteropTests: XCTestCase {
       + "| afp=\(capabilities.telemetry.hasFeatAFP) cssc=\(capabilities.telemetry.hasFeatCSSC) "
       + "| topology=\(capabilities.telemetry.coreTopologyDescription)"
     XCTAssertFalse(summary.isEmpty)
+  }
+
+  func testPhase6AudioBridgeAPIs() throws {
+    let engine = try XCTUnwrap(xmetal_engine_create())
+    defer { xmetal_engine_destroy(engine) }
+
+    var audioTelem = XMetalAudioTelemetry()
+    XCTAssertEqual(xmetal_engine_get_audio_telemetry(engine, &audioTelem), 0)
+    XCTAssertEqual(audioTelem.xma_muted_contexts, 0)
+    XCTAssertLessThanOrEqual(audioTelem.latency_ms, 10.67)
+    XCTAssertGreaterThan(audioTelem.hardware_buffer_frames, 0)
+
+    XCTAssertEqual(xmetal_engine_set_audio_muted(engine, 1), 0)
+    XCTAssertEqual(xmetal_engine_get_audio_telemetry(engine, &audioTelem), 0)
+    XCTAssertEqual(audioTelem.muted, 1)
+
+    XCTAssertEqual(xmetal_engine_set_audio_muted(engine, 0), 0)
+    XCTAssertEqual(xmetal_engine_set_audio_force_stereo(engine, 1), 0)
+    XCTAssertEqual(xmetal_engine_get_audio_telemetry(engine, &audioTelem), 0)
+    XCTAssertEqual(audioTelem.muted, 0)
+    XCTAssertEqual(audioTelem.force_stereo, 1)
+    XCTAssertEqual(xmetal_engine_set_audio_force_stereo(engine, 0), 0)
+
+    XCTAssertNotEqual(xmetal_engine_get_audio_telemetry(nil, &audioTelem), 0)
+    XCTAssertNotEqual(xmetal_engine_set_audio_muted(nil, 1), 0)
+    XCTAssertNotEqual(xmetal_engine_set_audio_force_stereo(nil, 1), 0)
+  }
+
+  func testPhase6InputAndGuideButtonBridgeAPIs() throws {
+    let engine = try XCTUnwrap(xmetal_engine_create())
+    defer { xmetal_engine_destroy(engine) }
+
+    var inputTelem = XMetalInputTelemetry()
+    XCTAssertEqual(xmetal_engine_get_input_telemetry(engine, &inputTelem), 0)
+    XCTAssertGreaterThanOrEqual(inputTelem.connected_controllers, 1)
+    XCTAssertEqual(inputTelem.keyboard_fallback_enabled, 1)
+    XCTAssertLessThan(inputTelem.poll_max_us, 4_000.0)
+
+    var ctrlInfo = XMetalControllerInfo()
+    XCTAssertEqual(xmetal_engine_get_controller_info(engine, 0, &ctrlInfo), 0)
+    XCTAssertEqual(ctrlInfo.user_index, 0)
+    XCTAssertEqual(ctrlInfo.connected, 1)
+    let vendorName = withUnsafeBytes(of: ctrlInfo.vendor_name) { buffer -> String in
+      let bytes = buffer.prefix { $0 != 0 }
+      return String(bytes: bytes, encoding: .utf8) ?? ""
+    }
+    XCTAssertFalse(vendorName.isEmpty)
+    XCTAssertNotEqual(xmetal_engine_get_controller_info(engine, 99, &ctrlInfo), 0)
+
+    let guideAction = xmetal_engine_query_guide_button_action(engine)
+    let validActions: [UInt32] = [
+      XMETAL_GUIDE_BUTTON_ACTION_UNKNOWN.rawValue,
+      XMETAL_GUIDE_BUTTON_ACTION_SYSTEM_DEFAULT.rawValue,
+      XMETAL_GUIDE_BUTTON_ACTION_DEFER_TO_APP.rawValue,
+      XMETAL_GUIDE_BUTTON_ACTION_DISABLED.rawValue,
+    ]
+    XCTAssertTrue(validActions.contains(guideAction.rawValue))
+    XCTAssertNotEqual(xmetal_engine_get_input_telemetry(nil, &inputTelem), 0)
+    XCTAssertEqual(
+      xmetal_engine_query_guide_button_action(nil).rawValue,
+      XMETAL_GUIDE_BUTTON_ACTION_UNKNOWN.rawValue
+    )
+  }
+
+  func testPhase6GuideButtonCallbackAndNullGuards() throws {
+    let engine = try XCTUnwrap(xmetal_engine_create())
+    defer { xmetal_engine_destroy(engine) }
+
+    var ctrlInfo = XMetalControllerInfo()
+    XCTAssertEqual(xmetal_engine_get_controller_info(engine, 0, &ctrlInfo), 0)
+
+    final class GuideEventTracker: @unchecked Sendable {
+      var pressCount: Int32 = 0
+      var releaseCount: Int32 = 0
+      var lastUserIndex: UInt32 = 99
+    }
+    let tracker = GuideEventTracker()
+    let rawContext = Unmanaged.passUnretained(tracker).toOpaque()
+    let guideCallback: XMetalGuideButtonCallback = { userIndex, pressed, userData in
+      guard let ptr = userData else { return }
+      let box = Unmanaged<GuideEventTracker>.fromOpaque(ptr).takeUnretainedValue()
+      box.lastUserIndex = userIndex
+      if pressed != 0 {
+        box.pressCount += 1
+      } else {
+        box.releaseCount += 1
+      }
+    }
+
+    XCTAssertEqual(xmetal_engine_set_guide_button_callback(engine, guideCallback, rawContext), 0)
+    XCTAssertEqual(xmetal_engine_set_keyboard_key(engine, 0x06, 1), 0)
+    XCTAssertEqual(xmetal_engine_set_keyboard_key(engine, 0x06, 0), 0)
+    XCTAssertEqual(xmetal_engine_set_keyboard_key(engine, 0x35, 1), 0)
+    XCTAssertEqual(xmetal_engine_set_keyboard_key(engine, 0x35, 0), 0)
+    if ctrlInfo.controller_kind == 6 {
+      XCTAssertEqual(tracker.lastUserIndex, 0)
+      XCTAssertEqual(tracker.pressCount, 1)
+      XCTAssertEqual(tracker.releaseCount, 1)
+    }
+
+    XCTAssertEqual(xmetal_engine_set_guide_button_callback(engine, nil, nil), 0)
+    var errBuf = [CChar](repeating: 0, count: 128)
+    XCTAssertNotEqual(
+      xmetal_engine_open_guide_button_settings(nil, &errBuf, UInt32(errBuf.count)),
+      0
+    )
+    XCTAssertNotEqual(xmetal_engine_set_keyboard_key(nil, 0x06, 1), 0)
+    XCTAssertNotEqual(xmetal_engine_set_guide_button_callback(nil, nil, nil), 0)
   }
 }

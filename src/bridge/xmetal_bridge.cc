@@ -3,17 +3,62 @@
 
 #include "xmetal/bridge/xmetal_bridge.h"
 
+#include "xmetal/apu/audio_system.h"
 #include "xmetal/base/host_telemetry.h"
 #include "xmetal/base/version.h"
+#include "xmetal/hid/mac_input_system.h"
 #include "xmetal/runtime/emulator.h"
 
+#include <algorithm>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <new>
+#include <string>
 
 struct XMetalEngine {
   std::unique_ptr<xmetal::runtime::Emulator> emulator;
+  std::mutex callback_mutex;
+  XMetalGuideButtonCallback guide_callback = nullptr;
+  void* guide_user_data = nullptr;
 };
+
+namespace {
+
+[[nodiscard]] XMetalGuideButtonAction ToBridgeGuideAction(
+    xmetal::hid::GuideButtonAction action) noexcept {
+  switch (action) {
+    case xmetal::hid::GuideButtonAction::kSystemDefault:
+      return XMETAL_GUIDE_BUTTON_ACTION_SYSTEM_DEFAULT;
+    case xmetal::hid::GuideButtonAction::kDeferToApp:
+      return XMETAL_GUIDE_BUTTON_ACTION_DEFER_TO_APP;
+    case xmetal::hid::GuideButtonAction::kDisabled:
+      return XMETAL_GUIDE_BUTTON_ACTION_DISABLED;
+    case xmetal::hid::GuideButtonAction::kUnknown:
+      return XMETAL_GUIDE_BUTTON_ACTION_UNKNOWN;
+  }
+  return XMETAL_GUIDE_BUTTON_ACTION_UNKNOWN;
+}
+
+void CopyCStringBounded(char* dst, std::size_t dst_size, const std::string& src) noexcept {
+  if (dst == nullptr || dst_size == 0U) {
+    return;
+  }
+  const std::size_t copy_len = std::min(src.size(), dst_size - 1U);
+  if (copy_len > 0U) {
+    std::memcpy(dst, src.data(), copy_len);
+  }
+  dst[copy_len] = '\0';
+}
+
+[[nodiscard]] xmetal::hid::MacInputSystem* GetMacInputSystem(const XMetalEngine* engine) noexcept {
+  if (engine == nullptr || engine->emulator == nullptr || !engine->emulator->IsInitialized()) {
+    return nullptr;
+  }
+  return dynamic_cast<xmetal::hid::MacInputSystem*>(engine->emulator->input_system());
+}
+
+}  // namespace
 
 extern "C" {
 
@@ -58,12 +103,222 @@ int32_t xmetal_query_host_telemetry(XMetalHostTelemetry* out_telemetry) {
 
 XMetalEngine* xmetal_engine_create(void) {
   auto emulator = std::make_unique<xmetal::runtime::Emulator>();
-  auto* engine = new (std::nothrow) XMetalEngine{std::move(emulator)};
+  xmetal::runtime::EmulatorConfig cfg{};
+  cfg.gpu_backend = xmetal::runtime::GpuBackendKind::kNull;
+  cfg.audio_backend = xmetal::runtime::AudioBackendKind::kAuhal;
+  cfg.input_backend = xmetal::runtime::InputBackendKind::kGameController;
+  cfg.enable_vblank_thread = false;
+  cfg.enable_audio_pump = false;
+  if (!emulator->Initialize(cfg)) {
+    return nullptr;
+  }
+
+  auto* engine = new (std::nothrow) XMetalEngine{};
+  if (engine == nullptr) {
+    emulator->Shutdown();
+    return nullptr;
+  }
+  engine->emulator = std::move(emulator);
   return engine;
 }
 
 void xmetal_engine_destroy(XMetalEngine* engine) {
+  if (engine == nullptr) {
+    return;
+  }
+  if (auto* mac_input = GetMacInputSystem(engine); mac_input != nullptr) {
+    mac_input->SetGuideButtonCallback(nullptr);
+  }
+  {
+    std::scoped_lock lock(engine->callback_mutex);
+    engine->guide_callback = nullptr;
+    engine->guide_user_data = nullptr;
+  }
+  if (engine->emulator != nullptr) {
+    engine->emulator->Shutdown();
+  }
   delete engine;
+}
+
+int32_t xmetal_engine_get_audio_telemetry(const XMetalEngine* engine,
+                                          XMetalAudioTelemetry* out_telemetry) {
+  if (engine == nullptr || engine->emulator == nullptr || !engine->emulator->IsInitialized() ||
+      out_telemetry == nullptr) {
+    return -1;
+  }
+  const xmetal::apu::IAudioSystem* apu = engine->emulator->audio_system();
+  if (apu == nullptr) {
+    return -1;
+  }
+
+  const xmetal::apu::AudioTelemetry t = apu->CaptureTelemetry();
+  std::memset(out_telemetry, 0, sizeof(*out_telemetry));
+  out_telemetry->latency_ms = t.latency_ms;
+  out_telemetry->resample_ratio = t.resample_ratio;
+  out_telemetry->underruns = t.underruns;
+  out_telemetry->overruns = t.overruns;
+  out_telemetry->frames_rendered = t.frames_rendered;
+  out_telemetry->frames_submitted = t.frames_submitted;
+  out_telemetry->xma_packets_decoded = t.xma_packets_decoded;
+  out_telemetry->xma_frames_decoded = t.xma_frames_decoded;
+  out_telemetry->xma_contexts_active = t.xma_contexts_active;
+  out_telemetry->xma_muted_contexts = t.xma_muted_contexts;
+  out_telemetry->hardware_buffer_frames = t.hardware_buffer_frames;
+  out_telemetry->queued_frames = t.queued_frames;
+  out_telemetry->workgroup_joined = t.workgroup_joined ? 1U : 0U;
+  out_telemetry->work_interval_active = t.work_interval_active ? 1U : 0U;
+  out_telemetry->headless_fallback = t.headless_fallback ? 1U : 0U;
+  out_telemetry->muted = apu->IsMuted() ? 1U : 0U;
+  out_telemetry->force_stereo = apu->IsForceStereo() ? 1U : 0U;
+  return 0;
+}
+
+int32_t xmetal_engine_get_input_telemetry(const XMetalEngine* engine,
+                                          XMetalInputTelemetry* out_telemetry) {
+  if (out_telemetry == nullptr) {
+    return -1;
+  }
+  const auto* mac_input = GetMacInputSystem(engine);
+  if (mac_input == nullptr) {
+    return -1;
+  }
+
+  const xmetal::hid::InputLatencyStats lat = mac_input->GetLatencyStats();
+  std::memset(out_telemetry, 0, sizeof(*out_telemetry));
+  out_telemetry->poll_avg_us = lat.avg_poll_duration_us();
+  out_telemetry->poll_max_us = lat.max_poll_duration_us();
+  out_telemetry->total_polls = lat.total_polls;
+  out_telemetry->last_event_to_poll_latency_ns = lat.last_event_to_poll_latency_ns;
+  out_telemetry->connected_controllers = mac_input->ConnectedUserCount();
+  out_telemetry->guide_button_action =
+      static_cast<uint32_t>(ToBridgeGuideAction(mac_input->QueryGuideButtonSetting()));
+  out_telemetry->keyboard_fallback_enabled = mac_input->IsKeyboardFallbackEnabled() ? 1U : 0U;
+  out_telemetry->rumble_enabled = mac_input->IsRumbleEnabled() ? 1U : 0U;
+  return 0;
+}
+
+int32_t xmetal_engine_get_controller_info(const XMetalEngine* engine, uint32_t user_index,
+                                          XMetalControllerInfo* out_info) {
+  if (out_info == nullptr || user_index >= xmetal::hid::max_input_users) {
+    return -1;
+  }
+  const auto* mac_input = GetMacInputSystem(engine);
+  if (mac_input == nullptr) {
+    return -1;
+  }
+
+  const xmetal::hid::ConnectedControllerInfo info = mac_input->GetControllerInfo(user_index);
+  std::memset(out_info, 0, sizeof(*out_info));
+  out_info->user_index = info.user_index;
+  out_info->connected = info.connected ? 1U : 0U;
+  out_info->controller_kind = static_cast<uint8_t>(info.kind);
+  out_info->has_haptics = info.has_haptics ? 1U : 0U;
+  out_info->has_dual_handle_haptics = info.has_dual_handle_haptics ? 1U : 0U;
+  out_info->has_impulse_triggers = info.has_impulse_triggers ? 1U : 0U;
+  out_info->has_adaptive_triggers = info.has_adaptive_triggers ? 1U : 0U;
+  out_info->has_home_button = info.has_home_button ? 1U : 0U;
+  out_info->has_elite_paddles = info.has_elite_paddles ? 1U : 0U;
+  out_info->battery_level = info.battery_level;
+  out_info->battery_state = static_cast<uint8_t>(info.battery_state);
+  CopyCStringBounded(out_info->vendor_name, sizeof(out_info->vendor_name), info.vendor_name);
+  CopyCStringBounded(out_info->product_category, sizeof(out_info->product_category),
+                     info.product_category);
+  return 0;
+}
+
+int32_t xmetal_engine_set_audio_muted(XMetalEngine* engine, uint8_t muted) {
+  if (engine == nullptr || engine->emulator == nullptr || !engine->emulator->IsInitialized()) {
+    return -1;
+  }
+  xmetal::apu::IAudioSystem* apu = engine->emulator->audio_system();
+  if (apu == nullptr) {
+    return -1;
+  }
+  apu->SetMuted(muted != 0U);
+  return 0;
+}
+
+int32_t xmetal_engine_set_audio_force_stereo(XMetalEngine* engine, uint8_t force_stereo) {
+  if (engine == nullptr || engine->emulator == nullptr || !engine->emulator->IsInitialized()) {
+    return -1;
+  }
+  xmetal::apu::IAudioSystem* apu = engine->emulator->audio_system();
+  if (apu == nullptr) {
+    return -1;
+  }
+  apu->SetForceStereo(force_stereo != 0U);
+  return 0;
+}
+
+XMetalGuideButtonAction xmetal_engine_query_guide_button_action(const XMetalEngine* engine) {
+  const auto* mac_input = GetMacInputSystem(engine);
+  if (mac_input == nullptr) {
+    return XMETAL_GUIDE_BUTTON_ACTION_UNKNOWN;
+  }
+  return ToBridgeGuideAction(mac_input->QueryGuideButtonSetting());
+}
+
+int32_t xmetal_engine_open_guide_button_settings(const XMetalEngine* engine, char* error_buffer,
+                                                 uint32_t error_buffer_size) {
+  if (error_buffer != nullptr && error_buffer_size > 0U) {
+    error_buffer[0] = '\0';
+  }
+  const auto* mac_input = GetMacInputSystem(engine);
+  if (mac_input == nullptr) {
+    CopyCStringBounded(error_buffer, error_buffer_size, "XMetalEngine is not initialized");
+    return -1;
+  }
+
+  std::string err;
+  const bool ok = mac_input->OpenGuideButtonSettings(&err);
+  if (!ok && !err.empty()) {
+    CopyCStringBounded(error_buffer, error_buffer_size, err);
+  }
+  return ok ? 0 : -1;
+}
+
+int32_t xmetal_engine_set_keyboard_key(XMetalEngine* engine, uint16_t mac_key_code,
+                                       uint8_t pressed) {
+  auto* mac_input = GetMacInputSystem(engine);
+  if (mac_input == nullptr) {
+    return -1;
+  }
+  (void)mac_input->SetKeyState(mac_key_code, pressed != 0U);
+  return 0;
+}
+
+int32_t xmetal_engine_set_guide_button_callback(XMetalEngine* engine,
+                                                XMetalGuideButtonCallback callback,
+                                                void* user_data) {
+  auto* mac_input = GetMacInputSystem(engine);
+  if (mac_input == nullptr) {
+    return -1;
+  }
+
+  {
+    std::scoped_lock lock(engine->callback_mutex);
+    engine->guide_callback = callback;
+    engine->guide_user_data = user_data;
+  }
+
+  if (callback == nullptr) {
+    mac_input->SetGuideButtonCallback(nullptr);
+    return 0;
+  }
+
+  mac_input->SetGuideButtonCallback([engine](std::uint32_t user_index, bool pressed) {
+    XMetalGuideButtonCallback cb = nullptr;
+    void* ud = nullptr;
+    {
+      std::scoped_lock lock(engine->callback_mutex);
+      cb = engine->guide_callback;
+      ud = engine->guide_user_data;
+    }
+    if (cb != nullptr) {
+      cb(user_index, pressed ? 1U : 0U, ud);
+    }
+  });
+  return 0;
 }
 
 }  // extern "C"

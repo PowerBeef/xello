@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 #include "xmetal/apu/audio_system.h"
+#include "xmetal/apu/xma_context.h"
+#include "xmetal/apu/xma_decoder.h"
 #include "xmetal/base/logging.h"
 #include "xmetal/kernel/hle_abi.h"
 #include "xmetal/kernel/xboxkrnl.h"
@@ -10,18 +12,25 @@
 #include "xboxkrnl_internal.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 
 namespace xmetal::kernel::xboxkrnl {
 
 namespace {
 
-// Strict subsystem boundary: xboxkrnl_audio.cc interacts with the APU exclusively via
-// xmetal::apu::IAudioSystem (zero CoreAudio / AudioToolbox / Obj-C headers).
+// Strict subsystem boundary: xboxkrnl_audio.cc interacts with the APU exclusively via pure C++23
+// headers (IAudioSystem / XmaDecoder / XmaContextData — zero CoreAudio / AudioToolbox / Obj-C).
 
 inline constexpr std::uint32_t xma_guest_context_bytes = 64U;
+
+[[nodiscard]] apu::XmaDecoder* GetLiveXmaDecoder(KernelState& ks) noexcept {
+  apu::IAudioSystem* apu = ks.audio_system();
+  return (apu != nullptr) ? apu->xma_decoder() : nullptr;
+}
 
 [[nodiscard]] XmaContextRecord* FindXmaContextLocked(XboxkrnlState& state,
                                                      std::uint32_t context_ptr) noexcept {
@@ -31,6 +40,64 @@ inline constexpr std::uint32_t xma_guest_context_bytes = 64U;
   }
   XmaContextRecord& rec = state.xma_contexts[it->second];
   return rec.allocated ? &rec : nullptr;
+}
+
+[[nodiscard]] std::optional<std::uint32_t> FindLiveXmaContextIndexLocked(
+    const XboxkrnlState& state, const apu::XmaDecoder& decoder,
+    std::uint32_t context_ptr) noexcept {
+  if (context_ptr == 0U) {
+    return std::nullopt;
+  }
+  const auto it = state.xma_ptr_to_index.find(context_ptr);
+  if (it != state.xma_ptr_to_index.end() && it->second < xma_context_count &&
+      state.xma_contexts[it->second].allocated) {
+    return it->second;
+  }
+  const std::uint32_t table_base = decoder.context_array_ptr();
+  if (table_base != 0U && context_ptr >= table_base) {
+    const std::uint32_t delta = context_ptr - table_base;
+    if ((delta % xma_guest_context_bytes) == 0U) {
+      const std::uint32_t idx = delta / xma_guest_context_bytes;
+      if (idx < xma_context_count) {
+        return idx;
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+[[nodiscard]] std::uint8_t NormalizeXmaSampleRateCode(std::uint32_t raw_rate) noexcept {
+  if (raw_rate <= 3U) {
+    return static_cast<std::uint8_t>(raw_rate);
+  }
+  if (raw_rate <= 28000U) {
+    return 0U;  // 24 kHz
+  }
+  if (raw_rate <= 38000U) {
+    return 1U;  // 32 kHz
+  }
+  if (raw_rate <= 46000U) {
+    return 2U;  // 44.1 kHz
+  }
+  return 3U;  // 48 kHz
+}
+
+template <typename MutateFn>
+void MutateLiveXmaContextDataLocked(memory::Memory& mem, apu::XmaDecoder& decoder,
+                                    std::uint32_t idx, std::uint32_t context_ptr,
+                                    MutateFn&& mutate) {
+  apu::XmaContext* xma_ctx = decoder.context(idx);
+  const bool was_enabled = (xma_ctx != nullptr) && xma_ctx->is_enabled();
+  if (was_enabled) {
+    // Synchronize with any in-flight XmaContext::Work() pass before mutating guest RAM.
+    (void)decoder.DisableContext(idx);
+  }
+  apu::XmaContextData data = apu::XmaContextData::LoadFromGuest(mem, context_ptr);
+  mutate(data);
+  data.StoreToGuest(mem, context_ptr);
+  if (was_enabled) {
+    (void)decoder.EnableContext(idx);
+  }
 }
 
 }  // namespace
@@ -162,7 +229,7 @@ void XAudioGetSpeakerConfig(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 }
 
 // ============================================================================
-// XMA Hardware Context Stubs (320-Context Clean-Room State Machine for Phase 3)
+// XMA Hardware Context Ordinals (Live XmaDecoder + Phase 3 NullAudioSystem Fallback)
 // ============================================================================
 
 void XMACreateContext(KernelState& ks, cpu::ppc::PPCContext& ctx) {
@@ -173,6 +240,7 @@ void XMACreateContext(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     return;
   }
 
+  apu::XmaDecoder* decoder = GetLiveXmaDecoder(ks);
   const auto state = GetXboxkrnlState(ks);
   std::scoped_lock lock(state->audio_mutex);
   for (std::uint32_t idx = 0U; idx < xma_context_count; ++idx) {
@@ -192,6 +260,10 @@ void XMACreateContext(KernelState& ks, cpu::ppc::PPCContext& ctx) {
       rec.allocated = true;
       rec.guest_context_ptr = guest_ptr;
       state->xma_ptr_to_index[guest_ptr] = idx;
+      if (decoder != nullptr) {
+        (void)decoder->BindContextGuestPtr(idx, guest_ptr);
+        (void)decoder->ClearContext(idx);
+      }
       mem->Write<std::uint32_t>(out_context_ptr, guest_ptr);
       ReturnStatus(ctx, x_status_success);
       return;
@@ -202,9 +274,55 @@ void XMACreateContext(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 }
 
 void XMAInitializeContext(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  memory::Memory* mem = ks.memory();
   const std::uint32_t context_ptr = ArgGuestAddr(ctx, 0U);
+  const std::uint32_t init_ptr = ArgGuestAddr(ctx, 1U);
   const auto state = GetXboxkrnlState(ks);
   std::scoped_lock lock(state->audio_mutex);
+
+  if (apu::XmaDecoder* decoder = GetLiveXmaDecoder(ks); decoder != nullptr) {
+    if (mem == nullptr || !mem->IsInitialized()) {
+      ReturnStatus(ctx, x_status_invalid_parameter);
+      return;
+    }
+    const auto idx = FindLiveXmaContextIndexLocked(*state, *decoder, context_ptr);
+    if (!idx.has_value()) {
+      ReturnStatus(ctx, x_status_invalid_parameter);
+      return;
+    }
+    (void)decoder->ClearContext(*idx);
+    apu::XmaContextData data{};
+    if (init_ptr != 0U && mem->QueryProtect(init_ptr) != memory::PageAccess::kNoAccess &&
+        mem->QueryProtect(init_ptr + 0x28U) != memory::PageAccess::kNoAccess) {
+      data.input_buffer_0_ptr = mem->Read<std::uint32_t>(init_ptr + 0x00U);
+      data.input_buffer_0_packet_count =
+          static_cast<std::uint16_t>(mem->Read<std::uint32_t>(init_ptr + 0x04U) & 0x0FFFU);
+      data.input_buffer_1_ptr = mem->Read<std::uint32_t>(init_ptr + 0x08U);
+      data.input_buffer_1_packet_count =
+          static_cast<std::uint16_t>(mem->Read<std::uint32_t>(init_ptr + 0x0CU) & 0x0FFFU);
+      data.input_buffer_read_offset = mem->Read<std::uint32_t>(init_ptr + 0x10U) & 0x03FFFFFFU;
+      data.output_buffer_ptr = mem->Read<std::uint32_t>(init_ptr + 0x14U);
+      data.output_buffer_block_count =
+          static_cast<std::uint8_t>(mem->Read<std::uint32_t>(init_ptr + 0x18U) & 0x1FU);
+      data.subframe_decode_count =
+          static_cast<std::uint8_t>(mem->Read<std::uint32_t>(init_ptr + 0x20U) & 0x0FU);
+      data.is_stereo = (mem->Read<std::uint32_t>(init_ptr + 0x24U) >= 2U);
+      data.sample_rate = NormalizeXmaSampleRateCode(mem->Read<std::uint32_t>(init_ptr + 0x28U));
+      data.StoreToGuest(*mem, context_ptr);
+    }
+    if (XmaContextRecord* rec = FindXmaContextLocked(*state, context_ptr); rec != nullptr) {
+      rec->enabled = false;
+      rec->input_buf0_valid = false;
+      rec->input_buf1_valid = false;
+      rec->output_buf_valid = false;
+      rec->input_read_offset = data.input_buffer_read_offset;
+      rec->output_read_offset = 0U;
+      rec->output_write_offset = 0U;
+    }
+    ReturnStatus(ctx, x_status_success);
+    return;
+  }
+
   XmaContextRecord* rec = FindXmaContextLocked(*state, context_ptr);
   if (rec == nullptr) {
     ReturnStatus(ctx, x_status_invalid_parameter);
@@ -224,6 +342,26 @@ void XMAReleaseContext(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t context_ptr = ArgGuestAddr(ctx, 0U);
   const auto state = GetXboxkrnlState(ks);
   std::scoped_lock lock(state->audio_mutex);
+
+  if (apu::XmaDecoder* decoder = GetLiveXmaDecoder(ks); decoder != nullptr) {
+    const auto idx = FindLiveXmaContextIndexLocked(*state, *decoder, context_ptr);
+    if (!idx.has_value()) {
+      ReturnStatus(ctx, x_status_invalid_parameter);
+      return;
+    }
+    (void)decoder->ClearContext(*idx);
+    (void)decoder->BindContextGuestPtr(*idx, 0U);
+    if (XmaContextRecord* rec = FindXmaContextLocked(*state, context_ptr); rec != nullptr) {
+      rec->allocated = false;
+      rec->enabled = false;
+      rec->input_buf0_valid = false;
+      rec->input_buf1_valid = false;
+      rec->output_buf_valid = false;
+    }
+    ReturnStatus(ctx, x_status_success);
+    return;
+  }
+
   XmaContextRecord* rec = FindXmaContextLocked(*state, context_ptr);
   if (rec == nullptr) {
     ReturnStatus(ctx, x_status_invalid_parameter);
@@ -241,6 +379,21 @@ void XMAEnableContext(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t context_ptr = ArgGuestAddr(ctx, 0U);
   const auto state = GetXboxkrnlState(ks);
   std::scoped_lock lock(state->audio_mutex);
+
+  if (apu::XmaDecoder* decoder = GetLiveXmaDecoder(ks); decoder != nullptr) {
+    const auto idx = FindLiveXmaContextIndexLocked(*state, *decoder, context_ptr);
+    if (!idx.has_value()) {
+      ReturnStatus(ctx, x_status_invalid_parameter);
+      return;
+    }
+    (void)decoder->EnableContext(*idx);
+    if (XmaContextRecord* rec = FindXmaContextLocked(*state, context_ptr); rec != nullptr) {
+      rec->enabled = true;
+    }
+    ReturnStatus(ctx, x_status_success);
+    return;
+  }
+
   XmaContextRecord* rec = FindXmaContextLocked(*state, context_ptr);
   if (rec == nullptr) {
     ReturnStatus(ctx, x_status_invalid_parameter);
@@ -248,7 +401,7 @@ void XMAEnableContext(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   }
   rec->enabled = true;
   // Headless Phase 3 stub marks pending input buffers consumed immediately so polling titles
-  // never hang waiting on hardware XMA decoding (Phase 6 wires ffmpeg-xma).
+  // never hang waiting on hardware XMA decoding (NullAudioSystem fallback).
   rec->input_buf0_valid = false;
   rec->input_buf1_valid = false;
   ReturnStatus(ctx, x_status_success);
@@ -258,6 +411,21 @@ void XMADisableContext(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t context_ptr = ArgGuestAddr(ctx, 0U);
   const auto state = GetXboxkrnlState(ks);
   std::scoped_lock lock(state->audio_mutex);
+
+  if (apu::XmaDecoder* decoder = GetLiveXmaDecoder(ks); decoder != nullptr) {
+    const auto idx = FindLiveXmaContextIndexLocked(*state, *decoder, context_ptr);
+    if (!idx.has_value()) {
+      ReturnStatus(ctx, x_status_invalid_parameter);
+      return;
+    }
+    (void)decoder->DisableContext(*idx);
+    if (XmaContextRecord* rec = FindXmaContextLocked(*state, context_ptr); rec != nullptr) {
+      rec->enabled = false;
+    }
+    ReturnStatus(ctx, x_status_success);
+    return;
+  }
+
   XmaContextRecord* rec = FindXmaContextLocked(*state, context_ptr);
   if (rec == nullptr) {
     ReturnStatus(ctx, x_status_invalid_parameter);
@@ -268,103 +436,320 @@ void XMADisableContext(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 }
 
 void XMAGetOutputBufferWriteOffset(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t context_ptr = ArgGuestAddr(ctx, 0U);
   const auto state = GetXboxkrnlState(ks);
   std::scoped_lock lock(state->audio_mutex);
-  const XmaContextRecord* rec = FindXmaContextLocked(*state, ArgGuestAddr(ctx, 0U));
+
+  if (apu::XmaDecoder* decoder = GetLiveXmaDecoder(ks); decoder != nullptr) {
+    memory::Memory* mem = ks.memory();
+    if (mem != nullptr && mem->IsInitialized() &&
+        FindLiveXmaContextIndexLocked(*state, *decoder, context_ptr).has_value()) {
+      const apu::XmaContextData data = apu::XmaContextData::LoadFromGuest(*mem, context_ptr);
+      ReturnU32(ctx, data.output_buffer_write_offset);
+      return;
+    }
+    ReturnU32(ctx, 0U);
+    return;
+  }
+
+  const XmaContextRecord* rec = FindXmaContextLocked(*state, context_ptr);
   ReturnU32(ctx, (rec != nullptr) ? rec->output_write_offset : 0U);
 }
 
 void XMASetOutputBufferReadOffset(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t context_ptr = ArgGuestAddr(ctx, 0U);
+  const std::uint32_t offset = ArgU32(ctx, 1U);
   const auto state = GetXboxkrnlState(ks);
   std::scoped_lock lock(state->audio_mutex);
-  if (XmaContextRecord* rec = FindXmaContextLocked(*state, ArgGuestAddr(ctx, 0U)); rec != nullptr) {
-    rec->output_read_offset = ArgU32(ctx, 1U);
+
+  if (apu::XmaDecoder* decoder = GetLiveXmaDecoder(ks); decoder != nullptr) {
+    memory::Memory* mem = ks.memory();
+    if (mem != nullptr && mem->IsInitialized()) {
+      if (const auto idx = FindLiveXmaContextIndexLocked(*state, *decoder, context_ptr);
+          idx.has_value()) {
+        MutateLiveXmaContextDataLocked(
+            *mem, *decoder, *idx, context_ptr, [offset](apu::XmaContextData& data) {
+              data.output_buffer_read_offset = static_cast<std::uint8_t>(offset & 0x1FU);
+            });
+      }
+    }
+    ReturnStatus(ctx, x_status_success);
+    return;
+  }
+
+  if (XmaContextRecord* rec = FindXmaContextLocked(*state, context_ptr); rec != nullptr) {
+    rec->output_read_offset = offset;
   }
   ReturnStatus(ctx, x_status_success);
 }
 
 void XMAGetOutputBufferReadOffset(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t context_ptr = ArgGuestAddr(ctx, 0U);
   const auto state = GetXboxkrnlState(ks);
   std::scoped_lock lock(state->audio_mutex);
-  const XmaContextRecord* rec = FindXmaContextLocked(*state, ArgGuestAddr(ctx, 0U));
+
+  if (apu::XmaDecoder* decoder = GetLiveXmaDecoder(ks); decoder != nullptr) {
+    memory::Memory* mem = ks.memory();
+    if (mem != nullptr && mem->IsInitialized() &&
+        FindLiveXmaContextIndexLocked(*state, *decoder, context_ptr).has_value()) {
+      const apu::XmaContextData data = apu::XmaContextData::LoadFromGuest(*mem, context_ptr);
+      ReturnU32(ctx, data.output_buffer_read_offset);
+      return;
+    }
+    ReturnU32(ctx, 0U);
+    return;
+  }
+
+  const XmaContextRecord* rec = FindXmaContextLocked(*state, context_ptr);
   ReturnU32(ctx, (rec != nullptr) ? rec->output_read_offset : 0U);
 }
 
 void XMASetOutputBufferValid(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t context_ptr = ArgGuestAddr(ctx, 0U);
   const auto state = GetXboxkrnlState(ks);
   std::scoped_lock lock(state->audio_mutex);
-  if (XmaContextRecord* rec = FindXmaContextLocked(*state, ArgGuestAddr(ctx, 0U)); rec != nullptr) {
+
+  if (apu::XmaDecoder* decoder = GetLiveXmaDecoder(ks); decoder != nullptr) {
+    memory::Memory* mem = ks.memory();
+    if (mem != nullptr && mem->IsInitialized()) {
+      if (const auto idx = FindLiveXmaContextIndexLocked(*state, *decoder, context_ptr);
+          idx.has_value()) {
+        MutateLiveXmaContextDataLocked(
+            *mem, *decoder, *idx, context_ptr,
+            [](apu::XmaContextData& data) { data.output_buffer_valid = true; });
+      }
+    }
+    ReturnStatus(ctx, x_status_success);
+    return;
+  }
+
+  if (XmaContextRecord* rec = FindXmaContextLocked(*state, context_ptr); rec != nullptr) {
     rec->output_buf_valid = true;
   }
   ReturnStatus(ctx, x_status_success);
 }
 
 void XMAIsOutputBufferValid(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t context_ptr = ArgGuestAddr(ctx, 0U);
   const auto state = GetXboxkrnlState(ks);
   std::scoped_lock lock(state->audio_mutex);
-  const XmaContextRecord* rec = FindXmaContextLocked(*state, ArgGuestAddr(ctx, 0U));
+
+  if (apu::XmaDecoder* decoder = GetLiveXmaDecoder(ks); decoder != nullptr) {
+    memory::Memory* mem = ks.memory();
+    if (mem != nullptr && mem->IsInitialized() &&
+        FindLiveXmaContextIndexLocked(*state, *decoder, context_ptr).has_value()) {
+      const apu::XmaContextData data = apu::XmaContextData::LoadFromGuest(*mem, context_ptr);
+      ReturnBool(ctx, data.output_buffer_valid);
+      return;
+    }
+    ReturnBool(ctx, false);
+    return;
+  }
+
+  const XmaContextRecord* rec = FindXmaContextLocked(*state, context_ptr);
   ReturnBool(ctx, (rec != nullptr) && rec->output_buf_valid);
 }
 
 void XMASetInputBuffer0Valid(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t context_ptr = ArgGuestAddr(ctx, 0U);
   const auto state = GetXboxkrnlState(ks);
   std::scoped_lock lock(state->audio_mutex);
-  if (XmaContextRecord* rec = FindXmaContextLocked(*state, ArgGuestAddr(ctx, 0U)); rec != nullptr) {
+
+  if (apu::XmaDecoder* decoder = GetLiveXmaDecoder(ks); decoder != nullptr) {
+    memory::Memory* mem = ks.memory();
+    if (mem != nullptr && mem->IsInitialized()) {
+      if (const auto idx = FindLiveXmaContextIndexLocked(*state, *decoder, context_ptr);
+          idx.has_value()) {
+        MutateLiveXmaContextDataLocked(
+            *mem, *decoder, *idx, context_ptr,
+            [](apu::XmaContextData& data) { data.input_buffer_0_valid = true; });
+      }
+    }
+    ReturnStatus(ctx, x_status_success);
+    return;
+  }
+
+  if (XmaContextRecord* rec = FindXmaContextLocked(*state, context_ptr); rec != nullptr) {
     rec->input_buf0_valid = !rec->enabled;
   }
   ReturnStatus(ctx, x_status_success);
 }
 
 void XMAIsInputBuffer0Valid(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t context_ptr = ArgGuestAddr(ctx, 0U);
   const auto state = GetXboxkrnlState(ks);
   std::scoped_lock lock(state->audio_mutex);
-  const XmaContextRecord* rec = FindXmaContextLocked(*state, ArgGuestAddr(ctx, 0U));
+
+  if (apu::XmaDecoder* decoder = GetLiveXmaDecoder(ks); decoder != nullptr) {
+    memory::Memory* mem = ks.memory();
+    if (mem != nullptr && mem->IsInitialized() &&
+        FindLiveXmaContextIndexLocked(*state, *decoder, context_ptr).has_value()) {
+      const apu::XmaContextData data = apu::XmaContextData::LoadFromGuest(*mem, context_ptr);
+      ReturnBool(ctx, data.input_buffer_0_valid);
+      return;
+    }
+    ReturnBool(ctx, false);
+    return;
+  }
+
+  const XmaContextRecord* rec = FindXmaContextLocked(*state, context_ptr);
   ReturnBool(ctx, (rec != nullptr) && rec->input_buf0_valid);
 }
 
 void XMASetInputBuffer1Valid(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t context_ptr = ArgGuestAddr(ctx, 0U);
   const auto state = GetXboxkrnlState(ks);
   std::scoped_lock lock(state->audio_mutex);
-  if (XmaContextRecord* rec = FindXmaContextLocked(*state, ArgGuestAddr(ctx, 0U)); rec != nullptr) {
+
+  if (apu::XmaDecoder* decoder = GetLiveXmaDecoder(ks); decoder != nullptr) {
+    memory::Memory* mem = ks.memory();
+    if (mem != nullptr && mem->IsInitialized()) {
+      if (const auto idx = FindLiveXmaContextIndexLocked(*state, *decoder, context_ptr);
+          idx.has_value()) {
+        MutateLiveXmaContextDataLocked(
+            *mem, *decoder, *idx, context_ptr,
+            [](apu::XmaContextData& data) { data.input_buffer_1_valid = true; });
+      }
+    }
+    ReturnStatus(ctx, x_status_success);
+    return;
+  }
+
+  if (XmaContextRecord* rec = FindXmaContextLocked(*state, context_ptr); rec != nullptr) {
     rec->input_buf1_valid = !rec->enabled;
   }
   ReturnStatus(ctx, x_status_success);
 }
 
 void XMAIsInputBuffer1Valid(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t context_ptr = ArgGuestAddr(ctx, 0U);
   const auto state = GetXboxkrnlState(ks);
   std::scoped_lock lock(state->audio_mutex);
-  const XmaContextRecord* rec = FindXmaContextLocked(*state, ArgGuestAddr(ctx, 0U));
+
+  if (apu::XmaDecoder* decoder = GetLiveXmaDecoder(ks); decoder != nullptr) {
+    memory::Memory* mem = ks.memory();
+    if (mem != nullptr && mem->IsInitialized() &&
+        FindLiveXmaContextIndexLocked(*state, *decoder, context_ptr).has_value()) {
+      const apu::XmaContextData data = apu::XmaContextData::LoadFromGuest(*mem, context_ptr);
+      ReturnBool(ctx, data.input_buffer_1_valid);
+      return;
+    }
+    ReturnBool(ctx, false);
+    return;
+  }
+
+  const XmaContextRecord* rec = FindXmaContextLocked(*state, context_ptr);
   ReturnBool(ctx, (rec != nullptr) && rec->input_buf1_valid);
 }
 
 void XMASetInputBuffer0(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t context_ptr = ArgGuestAddr(ctx, 0U);
+  const std::uint32_t buffer_ptr = ArgGuestAddr(ctx, 1U);
+  const std::uint32_t packet_count = ArgU32(ctx, 2U);
   const auto state = GetXboxkrnlState(ks);
   std::scoped_lock lock(state->audio_mutex);
-  if (XmaContextRecord* rec = FindXmaContextLocked(*state, ArgGuestAddr(ctx, 0U)); rec != nullptr) {
-    rec->input_buf0_ptr = ArgGuestAddr(ctx, 1U);
-    rec->input_buf0_size = ArgU32(ctx, 2U);
+
+  if (apu::XmaDecoder* decoder = GetLiveXmaDecoder(ks); decoder != nullptr) {
+    memory::Memory* mem = ks.memory();
+    if (mem != nullptr && mem->IsInitialized()) {
+      if (const auto idx = FindLiveXmaContextIndexLocked(*state, *decoder, context_ptr);
+          idx.has_value()) {
+        MutateLiveXmaContextDataLocked(
+            *mem, *decoder, *idx, context_ptr, [buffer_ptr, packet_count](apu::XmaContextData& d) {
+              d.input_buffer_0_ptr = buffer_ptr;
+              d.input_buffer_0_packet_count = static_cast<std::uint16_t>(packet_count & 0x0FFFU);
+              d.input_buffer_0_valid = true;
+            });
+      }
+    }
+    ReturnStatus(ctx, x_status_success);
+    return;
+  }
+
+  if (XmaContextRecord* rec = FindXmaContextLocked(*state, context_ptr); rec != nullptr) {
+    rec->input_buf0_ptr = buffer_ptr;
+    rec->input_buf0_size = packet_count;
     rec->input_buf0_valid = !rec->enabled;
   }
   ReturnStatus(ctx, x_status_success);
 }
 
 void XMASetInputBuffer1(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t context_ptr = ArgGuestAddr(ctx, 0U);
+  const std::uint32_t buffer_ptr = ArgGuestAddr(ctx, 1U);
+  const std::uint32_t packet_count = ArgU32(ctx, 2U);
   const auto state = GetXboxkrnlState(ks);
   std::scoped_lock lock(state->audio_mutex);
-  if (XmaContextRecord* rec = FindXmaContextLocked(*state, ArgGuestAddr(ctx, 0U)); rec != nullptr) {
-    rec->input_buf1_ptr = ArgGuestAddr(ctx, 1U);
-    rec->input_buf1_size = ArgU32(ctx, 2U);
+
+  if (apu::XmaDecoder* decoder = GetLiveXmaDecoder(ks); decoder != nullptr) {
+    memory::Memory* mem = ks.memory();
+    if (mem != nullptr && mem->IsInitialized()) {
+      if (const auto idx = FindLiveXmaContextIndexLocked(*state, *decoder, context_ptr);
+          idx.has_value()) {
+        MutateLiveXmaContextDataLocked(
+            *mem, *decoder, *idx, context_ptr, [buffer_ptr, packet_count](apu::XmaContextData& d) {
+              d.input_buffer_1_ptr = buffer_ptr;
+              d.input_buffer_1_packet_count = static_cast<std::uint16_t>(packet_count & 0x0FFFU);
+              d.input_buffer_1_valid = true;
+            });
+      }
+    }
+    ReturnStatus(ctx, x_status_success);
+    return;
+  }
+
+  if (XmaContextRecord* rec = FindXmaContextLocked(*state, context_ptr); rec != nullptr) {
+    rec->input_buf1_ptr = buffer_ptr;
+    rec->input_buf1_size = packet_count;
     rec->input_buf1_valid = !rec->enabled;
   }
   ReturnStatus(ctx, x_status_success);
 }
 
-void XMAGetPacketMetadata(KernelState& /*ks*/, cpu::ppc::PPCContext& ctx) {
+void XMAGetPacketMetadata(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t context_ptr = ArgGuestAddr(ctx, 0U);
+  if (apu::XmaDecoder* decoder = GetLiveXmaDecoder(ks); decoder != nullptr) {
+    memory::Memory* mem = ks.memory();
+    const auto state = GetXboxkrnlState(ks);
+    std::scoped_lock lock(state->audio_mutex);
+    if (mem != nullptr && mem->IsInitialized() &&
+        FindLiveXmaContextIndexLocked(*state, *decoder, context_ptr).has_value()) {
+      const apu::XmaContextData data = apu::XmaContextData::LoadFromGuest(*mem, context_ptr);
+      const std::uint32_t buf_ptr =
+          (data.current_buffer == 0U) ? data.input_buffer_0_ptr : data.input_buffer_1_ptr;
+      const std::uint32_t pkt_cnt = (data.current_buffer == 0U) ? data.input_buffer_0_packet_count
+                                                                : data.input_buffer_1_packet_count;
+      const std::uint32_t pkt_idx = data.input_buffer_read_offset / apu::xma_packet_size_bits;
+      if (buf_ptr != 0U && pkt_idx < pkt_cnt) {
+        const std::uint32_t pkt_addr = buf_ptr + (pkt_idx * apu::xma_packet_size_bytes);
+        if (mem->QueryProtect(pkt_addr) != memory::PageAccess::kNoAccess) {
+          const apu::XmaPacketHeader hdr =
+              apu::ParseXmaPacketHeader(mem->Read<std::uint32_t>(pkt_addr));
+          ReturnU32(ctx, hdr.packet_metadata);
+          return;
+        }
+      }
+    }
+  }
   ReturnU32(ctx, 0U);
 }
 
-void XMABlockWhileInUse(KernelState& /*ks*/, cpu::ppc::PPCContext& ctx) {
+void XMABlockWhileInUse(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  if (apu::XmaDecoder* decoder = GetLiveXmaDecoder(ks); decoder != nullptr) {
+    const std::uint32_t context_ptr = ArgGuestAddr(ctx, 0U);
+    const auto state = GetXboxkrnlState(ks);
+    std::optional<std::uint32_t> idx;
+    {
+      std::scoped_lock lock(state->audio_mutex);
+      idx = FindLiveXmaContextIndexLocked(*state, *decoder, context_ptr);
+    }
+    if (idx.has_value()) {
+      if (const apu::XmaContext* xma_ctx = decoder->context(*idx); xma_ctx != nullptr) {
+        // Acquiring and releasing the context mutex synchronizes with any in-flight Work() pass.
+        (void)xma_ctx->is_enabled();
+      }
+    }
+  }
   ReturnStatus(ctx, x_status_success);
 }
 
@@ -374,6 +759,31 @@ void XMASetLoopData(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t loop_data_ptr = ArgGuestAddr(ctx, 1U);
   const auto state = GetXboxkrnlState(ks);
   std::scoped_lock lock(state->audio_mutex);
+
+  if (apu::XmaDecoder* decoder = GetLiveXmaDecoder(ks); decoder != nullptr) {
+    if (mem != nullptr && mem->IsInitialized() && loop_data_ptr != 0U &&
+        mem->QueryProtect(loop_data_ptr) != memory::PageAccess::kNoAccess) {
+      if (const auto idx = FindLiveXmaContextIndexLocked(*state, *decoder, context_ptr);
+          idx.has_value()) {
+        const auto loop_start = mem->Read<std::uint32_t>(loop_data_ptr + 0U);
+        const auto loop_end = mem->Read<std::uint32_t>(loop_data_ptr + 4U);
+        const auto loop_count = mem->Read<std::uint8_t>(loop_data_ptr + 8U);
+        const auto loop_subframe_end = mem->Read<std::uint8_t>(loop_data_ptr + 9U);
+        const auto loop_subframe_skip = mem->Read<std::uint8_t>(loop_data_ptr + 10U);
+        MutateLiveXmaContextDataLocked(
+            *mem, *decoder, *idx, context_ptr, [&](apu::XmaContextData& data) {
+              data.loop_start = loop_start & 0x03FFFFFFU;
+              data.loop_end = loop_end & 0x03FFFFFFU;
+              data.loop_count = loop_count;
+              data.loop_subframe_end = static_cast<std::uint8_t>(loop_subframe_end & 0x03U);
+              data.loop_subframe_start = static_cast<std::uint8_t>(loop_subframe_skip & 0x07U);
+            });
+      }
+    }
+    ReturnStatus(ctx, x_status_success);
+    return;
+  }
+
   if (XmaContextRecord* rec = FindXmaContextLocked(*state, context_ptr);
       rec != nullptr && loop_data_ptr != 0U && mem != nullptr && mem->IsInitialized()) {
     rec->loop_start = mem->Read<std::uint32_t>(loop_data_ptr + 0U);
@@ -386,18 +796,50 @@ void XMASetLoopData(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 }
 
 void XMASetInputBufferReadOffset(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t context_ptr = ArgGuestAddr(ctx, 0U);
+  const std::uint32_t bit_offset = ArgU32(ctx, 1U);
   const auto state = GetXboxkrnlState(ks);
   std::scoped_lock lock(state->audio_mutex);
-  if (XmaContextRecord* rec = FindXmaContextLocked(*state, ArgGuestAddr(ctx, 0U)); rec != nullptr) {
-    rec->input_read_offset = ArgU32(ctx, 1U);
+
+  if (apu::XmaDecoder* decoder = GetLiveXmaDecoder(ks); decoder != nullptr) {
+    memory::Memory* mem = ks.memory();
+    if (mem != nullptr && mem->IsInitialized()) {
+      if (const auto idx = FindLiveXmaContextIndexLocked(*state, *decoder, context_ptr);
+          idx.has_value()) {
+        MutateLiveXmaContextDataLocked(*mem, *decoder, *idx, context_ptr,
+                                       [bit_offset](apu::XmaContextData& data) {
+                                         data.input_buffer_read_offset = bit_offset & 0x03FFFFFFU;
+                                       });
+      }
+    }
+    ReturnStatus(ctx, x_status_success);
+    return;
+  }
+
+  if (XmaContextRecord* rec = FindXmaContextLocked(*state, context_ptr); rec != nullptr) {
+    rec->input_read_offset = bit_offset;
   }
   ReturnStatus(ctx, x_status_success);
 }
 
 void XMAGetInputBufferReadOffset(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t context_ptr = ArgGuestAddr(ctx, 0U);
   const auto state = GetXboxkrnlState(ks);
   std::scoped_lock lock(state->audio_mutex);
-  const XmaContextRecord* rec = FindXmaContextLocked(*state, ArgGuestAddr(ctx, 0U));
+
+  if (apu::XmaDecoder* decoder = GetLiveXmaDecoder(ks); decoder != nullptr) {
+    memory::Memory* mem = ks.memory();
+    if (mem != nullptr && mem->IsInitialized() &&
+        FindLiveXmaContextIndexLocked(*state, *decoder, context_ptr).has_value()) {
+      const apu::XmaContextData data = apu::XmaContextData::LoadFromGuest(*mem, context_ptr);
+      ReturnU32(ctx, data.input_buffer_read_offset);
+      return;
+    }
+    ReturnU32(ctx, 0U);
+    return;
+  }
+
+  const XmaContextRecord* rec = FindXmaContextLocked(*state, context_ptr);
   ReturnU32(ctx, (rec != nullptr) ? rec->input_read_offset : 0U);
 }
 

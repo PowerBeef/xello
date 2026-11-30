@@ -4,6 +4,7 @@
 #include "xmetal/runtime/emulator.h"
 
 #include "xmetal/apu/audio_system.h"
+#include "xmetal/apu/auhal_audio_system.h"
 #include "xmetal/base/cvar.h"
 #include "xmetal/base/logging.h"
 #include "xmetal/base/profiling.h"
@@ -16,7 +17,9 @@
 #include "xmetal/gpu/common/graphics_system.h"
 #include "xmetal/gpu/metal4/metal4_graphics_system.h"
 #include "xmetal/gpu/ucode/module_info.h"
+#include "xmetal/hid/gamepad_mapping.h"
 #include "xmetal/hid/input_system.h"
+#include "xmetal/hid/mac_input_system.h"
 #include "xmetal/kernel/export_resolver.h"
 #include "xmetal/kernel/hle_abi.h"
 #include "xmetal/kernel/kernel_state.h"
@@ -173,12 +176,15 @@ bool Emulator::Initialize(const EmulatorConfig& config) {
   }
 
   if (config_.audio_backend == AudioBackendKind::kAuhal) {
-    XMETAL_LOG_WARN(base::LogCategory::kRuntime,
-                    "AUHAL audio engine is scheduled for Phase 6; using NullAudioSystem");
+    (void)apu::RegisterApuCVars();
+    apu::AuhalAudioConfig auhal_cfg{};
+    auhal_cfg.enable_pump_thread = config_.enable_audio_pump;
+    audio_system_ = std::make_unique<apu::AuhalAudioSystem>(auhal_cfg);
+  } else {
+    apu::NullAudioConfig audio_cfg{};
+    audio_cfg.enable_pump_thread = config_.enable_audio_pump;
+    audio_system_ = std::make_unique<apu::NullAudioSystem>(audio_cfg);
   }
-  apu::NullAudioConfig audio_cfg{};
-  audio_cfg.enable_pump_thread = config_.enable_audio_pump;
-  audio_system_ = std::make_unique<apu::NullAudioSystem>(audio_cfg);
   if (!audio_system_->Initialize(memory_.get())) {
     XMETAL_LOG_ERROR(base::LogCategory::kRuntime, "Emulator failed to initialize IAudioSystem");
     Shutdown();
@@ -186,10 +192,12 @@ bool Emulator::Initialize(const EmulatorConfig& config) {
   }
 
   if (config_.input_backend == InputBackendKind::kGameController) {
-    XMETAL_LOG_WARN(base::LogCategory::kRuntime,
-                    "GameController HID backend is scheduled for Phase 7; using NullInputSystem");
+    hid::EnsureHidCVarsRegistered();
+    hid::MacInputConfig mac_input_cfg{};
+    input_system_ = std::make_unique<hid::MacInputSystem>(mac_input_cfg);
+  } else {
+    input_system_ = std::make_unique<hid::NullInputSystem>();
   }
-  input_system_ = std::make_unique<hid::NullInputSystem>();
   if (!input_system_->Initialize()) {
     XMETAL_LOG_ERROR(base::LogCategory::kRuntime, "Emulator failed to initialize IInputSystem");
     Shutdown();
@@ -696,7 +704,7 @@ BootReport Emulator::ExecuteLoadedTitle(kernel::XexModule* primary_module, std::
 }
 
 TelemetrySnapshot Emulator::CaptureTelemetry() const noexcept {
-  return telemetry_.Capture(graphics_system_.get(), audio_system_.get());
+  return telemetry_.Capture(graphics_system_.get(), audio_system_.get(), input_system_.get());
 }
 
 std::span<const std::string_view> Emulator::LinkedModules() noexcept {

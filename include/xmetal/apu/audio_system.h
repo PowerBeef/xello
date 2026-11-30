@@ -18,12 +18,37 @@ class Memory;
 
 namespace xmetal::apu {
 
+class XmaDecoder;
+
 inline constexpr std::uint32_t max_audio_clients = 8U;
 inline constexpr std::uint32_t xaudio_sample_rate_hz = 48000U;
 inline constexpr std::uint32_t xaudio_frame_samples = 256U;
+inline constexpr std::uint32_t xaudio_channels = 6U;
+inline constexpr std::uint32_t xaudio_frame_floats = xaudio_frame_samples * xaudio_channels;
+inline constexpr std::uint32_t xaudio_frame_bytes =
+    xaudio_frame_floats * static_cast<std::uint32_t>(sizeof(float));
 inline constexpr std::uint32_t default_audio_frame_interval_us =
     5333U;                                                            // 256 / 48000 s (~5.333 ms)
 inline constexpr std::uint32_t default_speaker_config = 0x00010001U;  // Standard Xbox 360 config
+
+// Snapshot of real-time APU performance, latency, and XMA2 hardware decode telemetry.
+struct AudioTelemetry {
+  double latency_ms = 0.0;
+  std::uint64_t underruns = 0U;
+  std::uint64_t overruns = 0U;
+  std::uint64_t frames_rendered = 0U;
+  std::uint64_t frames_submitted = 0U;
+  std::uint32_t xma_contexts_active = 0U;
+  std::uint64_t xma_packets_decoded = 0U;
+  std::uint64_t xma_frames_decoded = 0U;
+  std::uint32_t xma_muted_contexts = 0U;
+  bool workgroup_joined = false;
+  bool work_interval_active = false;
+  bool headless_fallback = false;
+  std::uint32_t hardware_buffer_frames = 0U;
+  std::uint32_t queued_frames = 0U;
+  double resample_ratio = 1.0;
+};
 
 // Callback invoked when the audio backend is ready for the next 256-sample render frame.
 using AudioClientCallback = std::function<void(std::uint32_t context_ptr)>;
@@ -66,6 +91,19 @@ class IAudioSystem {
     return default_speaker_config;
   }
   [[nodiscard]] virtual std::uint64_t frames_submitted() const noexcept { return 0U; }
+
+  [[nodiscard]] virtual XmaDecoder* xma_decoder() noexcept { return nullptr; }
+  [[nodiscard]] virtual const XmaDecoder* xma_decoder() const noexcept { return nullptr; }
+
+  [[nodiscard]] virtual AudioTelemetry CaptureTelemetry() const noexcept {
+    return AudioTelemetry{.frames_submitted = frames_submitted()};
+  }
+
+  virtual void SetMuted(bool muted) noexcept { (void)muted; }
+  [[nodiscard]] virtual bool IsMuted() const noexcept { return false; }
+
+  virtual void SetForceStereo(bool force_stereo) noexcept { (void)force_stereo; }
+  [[nodiscard]] virtual bool IsForceStereo() const noexcept { return false; }
 
   [[nodiscard]] virtual std::string_view BackendName() const noexcept = 0;
   [[nodiscard]] std::string_view backend_name() const noexcept { return BackendName(); }

@@ -1,0 +1,865 @@
+// Copyright (c) 2026 X-Metal Contributors
+// SPDX-License-Identifier: BSD-3-Clause
+
+#include "xmetal/apu/xma_decoder.h"
+
+#include "xmetal/apu/audio_system.h"
+#include "xmetal/apu/xma_context.h"
+#include "xmetal/base/endian.h"
+#include "xmetal/memory/memory.h"
+
+#include <array>
+#include <catch2/catch_test_macros.hpp>
+#include <chrono>
+#include <cstdint>
+#include <thread>
+#include <vector>
+
+namespace {
+
+using xmetal::apu::XmaContext;
+using xmetal::apu::XmaContextData;
+using xmetal::apu::XmaDecoder;
+using xmetal::apu::XmaDecoderConfig;
+using xmetal::apu::XmaPacketHeader;
+using xmetal::memory::Memory;
+using xmetal::memory::MemoryConfig;
+using xmetal::memory::PageAccess;
+
+// MSB-first bit writer for constructing exact, authentic XMA2 packets and frames.
+class BitWriter {
+ public:
+  void WriteBits(std::uint32_t value, std::uint32_t count) {
+    for (std::uint32_t i = 0U; i < count; ++i) {
+      const std::uint32_t shift = count - 1U - i;
+      WriteBit((value >> shift) & 1U);
+    }
+  }
+
+  void WriteBit(std::uint32_t bit) {
+    const std::size_t byte_idx = bit_pos_ >> 3U;
+    const std::uint32_t bit_shift = 7U - (bit_pos_ & 7U);
+    if (byte_idx >= bytes_.size()) {
+      bytes_.resize(byte_idx + 1U, 0U);
+    }
+    if ((bit & 1U) != 0U) {
+      bytes_[byte_idx] |= static_cast<std::uint8_t>(1U << bit_shift);
+    }
+    ++bit_pos_;
+  }
+
+  [[nodiscard]] std::uint32_t bit_count() const noexcept { return bit_pos_; }
+  [[nodiscard]] std::uint32_t ReadBit(std::uint32_t idx) const noexcept {
+    return (static_cast<std::uint32_t>(bytes_[idx >> 3U]) >> (7U - (idx & 7U))) & 1U;
+  }
+
+ private:
+  std::vector<std::uint8_t> bytes_;
+  std::uint32_t bit_pos_ = 0U;
+};
+
+// Constructs a genuine, valid minimal XMA2 mono frame (31 bits, verified against
+// third_party/ffmpeg-xma/libavcodec/wmaprodec.c decode_frame/decode_tilehdr/decode_subframe).
+BitWriter MakeValidXma2MonoFrame(bool more_frames) {
+  BitWriter bw;
+  bw.WriteBits(31U, 15U);  // 15-bit frame length prefix
+  bw.WriteBit(1U);         // fixed_channel_layout = 1
+  bw.WriteBit(0U);         // max_subframe_len_bit = 0 -> 1 subframe of 512 samples
+  bw.WriteBits(0U, 8U);    // drc_gain = 0
+  bw.WriteBit(0U);         // has_trim = 0
+  bw.WriteBit(0U);         // ext_header = 0
+  bw.WriteBit(0U);         // reserved = 0
+  bw.WriteBit(0U);         // transmit_coefs[0] = 0
+  bw.WriteBit(0U);         // 1-bit frame pad (len == consumed + 2)
+  bw.WriteBit(more_frames ? 1U : 0U);
+  REQUIRE(bw.bit_count() == 31U);
+  return bw;
+}
+
+// Constructs a genuine, valid minimal XMA2 stereo frame (36 bits).
+BitWriter MakeValidXma2StereoFrame(bool more_frames) {
+  BitWriter bw;
+  bw.WriteBits(36U, 15U);  // 15-bit frame length prefix
+  bw.WriteBit(1U);         // fixed_channel_layout = 1
+  bw.WriteBit(0U);         // subframe_len = 512
+  bw.WriteBit(0U);         // postproc = 0
+  bw.WriteBits(0U, 8U);    // drc_gain = 0
+  bw.WriteBit(0U);         // has_trim = 0
+  bw.WriteBit(0U);         // ext_header = 0
+  bw.WriteBit(0U);         // reserved = 0
+  bw.WriteBit(0U);         // channel_transform reserved = 0
+  bw.WriteBit(1U);         // transform_type bit 0 = 1
+  bw.WriteBit(0U);         // transform_type bit 1 = 0 (identity)
+  bw.WriteBit(0U);         // transmit_coefs[0] = 0
+  bw.WriteBit(0U);         // transmit_coefs[1] = 0
+  bw.WriteBit(0U);         // 1-bit pad
+  bw.WriteBit(more_frames ? 1U : 0U);
+  REQUIRE(bw.bit_count() == 36U);
+  return bw;
+}
+
+// Constructs a deliberately malformed XMA2 frame (reserved bit = 1 -> FFmpeg AVERROR_PATCHWELCOME).
+BitWriter MakeCorruptXma2MonoFrame() {
+  BitWriter bw;
+  bw.WriteBits(31U, 15U);
+  bw.WriteBit(1U);
+  bw.WriteBit(0U);
+  bw.WriteBits(0U, 8U);
+  bw.WriteBit(0U);
+  bw.WriteBit(0U);
+  bw.WriteBit(1U);  // Invalid reserved bit triggers FFmpeg error cleanly.
+  bw.WriteBit(0U);
+  bw.WriteBit(0U);
+  bw.WriteBit(0U);
+  return bw;
+}
+
+void WriteBitToPacket(std::array<std::uint8_t, xmetal::apu::xma_packet_size_bytes>& pkt,
+                      std::uint32_t bit_index, std::uint32_t bit_val) {
+  const std::uint32_t byte_idx = bit_index >> 3U;
+  const std::uint32_t shift = 7U - (bit_index & 7U);
+  if (bit_val != 0U) {
+    pkt[byte_idx] |= static_cast<std::uint8_t>(1U << shift);
+  } else {
+    pkt[byte_idx] &= static_cast<std::uint8_t>(~(1U << shift));
+  }
+}
+
+void WriteBitsToPacket(std::array<std::uint8_t, xmetal::apu::xma_packet_size_bytes>& pkt,
+                       std::uint32_t start_bit, std::uint32_t value, std::uint32_t count) {
+  for (std::uint32_t i = 0U; i < count; ++i) {
+    const std::uint32_t bit = (value >> (count - 1U - i)) & 1U;
+    WriteBitToPacket(pkt, start_bit + i, bit);
+  }
+}
+
+template <typename Pred>
+bool WaitUntil(Pred&& pred, std::chrono::milliseconds timeout) {
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  while (std::chrono::steady_clock::now() < deadline) {
+    if (pred()) {
+      return true;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  return pred();
+}
+
+}  // namespace
+
+TEST_CASE("XmaContextData 64-byte pack/unpack and XmaPacketHeader round-trip exactly",
+          "[apu][xma]") {
+  REQUIRE(xmetal::apu::HasXma2Decoder());
+
+  const XmaPacketHeader hdr{
+      .frame_count = 12U,
+      .frame_offset_in_bits = 1234U,
+      .packet_metadata = 5U,
+      .packet_skip_count = 3U,
+  };
+  const std::uint32_t packed_hdr = xmetal::apu::PackXmaPacketHeader(hdr);
+  const XmaPacketHeader unpacked_hdr = xmetal::apu::ParseXmaPacketHeader(packed_hdr);
+  CHECK(unpacked_hdr.frame_count == 12U);
+  CHECK(unpacked_hdr.frame_offset_in_bits == 1234U);
+  CHECK(unpacked_hdr.packet_metadata == 5U);
+  CHECK(unpacked_hdr.packet_skip_count == 3U);
+
+  CHECK(xmetal::apu::XmaSampleRateHzFromCode(0U) == 24000U);
+  CHECK(xmetal::apu::XmaSampleRateHzFromCode(1U) == 32000U);
+  CHECK(xmetal::apu::XmaSampleRateHzFromCode(2U) == 44100U);
+  CHECK(xmetal::apu::XmaSampleRateHzFromCode(3U) == 48000U);
+
+  XmaContextData orig{};
+  orig.input_buffer_0_packet_count = 17U;
+  orig.input_buffer_1_packet_count = 9U;
+  orig.input_buffer_0_valid = true;
+  orig.input_buffer_1_valid = true;
+  orig.input_buffer_0_ptr = 0xA0100000U;
+  orig.input_buffer_1_ptr = 0xA0200000U;
+  orig.input_buffer_read_offset = 16370U;
+  orig.output_buffer_ptr = 0xA0300000U;
+  orig.output_buffer_block_count = 16U;
+  orig.output_buffer_read_offset = 3U;
+  orig.output_buffer_write_offset = 11U;
+  orig.output_buffer_valid = true;
+  orig.loop_count = 42U;
+  orig.loop_start = 64U;
+  orig.loop_end = 12000U;
+  orig.loop_subframe_start = 2U;
+  orig.loop_subframe_end = 3U;
+  orig.subframe_decode_count = 8U;
+  orig.subframe_skip_count = 1U;
+  orig.sample_rate = 3U;
+  orig.is_stereo = true;
+  orig.is_xma1 = false;
+  orig.current_buffer = 1U;
+  orig.error_status = 3U;
+  orig.error_set = 7U;
+
+  std::array<std::uint32_t, xmetal::apu::xma_context_word_count> words{};
+  orig.PackWords(&words);
+  const XmaContextData rt = XmaContextData::UnpackWords(words);
+
+  CHECK(rt.input_buffer_0_packet_count == orig.input_buffer_0_packet_count);
+  CHECK(rt.input_buffer_1_packet_count == orig.input_buffer_1_packet_count);
+  CHECK(rt.input_buffer_0_valid == orig.input_buffer_0_valid);
+  CHECK(rt.input_buffer_1_valid == orig.input_buffer_1_valid);
+  CHECK(rt.input_buffer_0_ptr == orig.input_buffer_0_ptr);
+  CHECK(rt.input_buffer_1_ptr == orig.input_buffer_1_ptr);
+  CHECK(rt.input_buffer_read_offset == orig.input_buffer_read_offset);
+  CHECK(rt.output_buffer_ptr == orig.output_buffer_ptr);
+  CHECK(rt.output_buffer_block_count == orig.output_buffer_block_count);
+  CHECK(rt.output_buffer_read_offset == orig.output_buffer_read_offset);
+  CHECK(rt.output_buffer_write_offset == orig.output_buffer_write_offset);
+  CHECK(rt.output_buffer_valid == orig.output_buffer_valid);
+  CHECK(rt.loop_count == orig.loop_count);
+  CHECK(rt.loop_start == orig.loop_start);
+  CHECK(rt.loop_end == orig.loop_end);
+  CHECK(rt.loop_subframe_start == orig.loop_subframe_start);
+  CHECK(rt.loop_subframe_end == orig.loop_subframe_end);
+  CHECK(rt.subframe_decode_count == orig.subframe_decode_count);
+  CHECK(rt.subframe_skip_count == orig.subframe_skip_count);
+  CHECK(rt.sample_rate == orig.sample_rate);
+  CHECK(rt.is_stereo == orig.is_stereo);
+  CHECK(rt.current_buffer == orig.current_buffer);
+  CHECK(rt.error_status == orig.error_status);
+  CHECK(rt.error_set == orig.error_set);
+}
+
+TEST_CASE("XmaDecoder decodes 2,048-byte packet-straddling 15-bit XMA2 frames via libavcodec",
+          "[apu][xma]") {
+  Memory mem;
+  REQUIRE(mem.Initialize(MemoryConfig{.protect_zero = true}));
+
+  const std::uint32_t ctx_guest = mem.AllocatePhysical(0x10000U, 4096U, PageAccess::kReadWrite);
+  const std::uint32_t in_buf0 = mem.AllocatePhysical(0x10000U, 4096U, PageAccess::kReadWrite);
+  const std::uint32_t out_buf = mem.AllocatePhysical(0x10000U, 4096U, PageAccess::kReadWrite);
+  REQUIRE(ctx_guest != 0U);
+  REQUIRE(in_buf0 != 0U);
+  REQUIRE(out_buf != 0U);
+
+  // Build 2 contiguous 2,048-byte packets where Frame 0 starts at bit 16,368 of Packet 0
+  // (16 bits in Packet 0 + 15 continuation bits at bit 32 of Packet 1 -> straddling!).
+  std::array<std::uint8_t, xmetal::apu::xma_packet_size_bytes> pkt0{};
+  std::array<std::uint8_t, xmetal::apu::xma_packet_size_bytes> pkt1{};
+
+  constexpr std::uint32_t straddle_start_bit = xmetal::apu::xma_packet_size_bits - 16U;  // 16368
+  constexpr std::uint32_t pkt0_offset_from_payload =
+      straddle_start_bit - xmetal::apu::xma_packet_header_bits;  // 16336
+  constexpr std::uint32_t tail_bits_in_pkt1 = 31U - 16U;         // 15 bits
+
+  const XmaPacketHeader hdr0{
+      .frame_count = 1U,
+      .frame_offset_in_bits = static_cast<std::uint16_t>(pkt0_offset_from_payload),
+      .packet_metadata = 1U,
+      .packet_skip_count = 0U,
+  };
+  const XmaPacketHeader hdr1{
+      .frame_count = 1U,
+      .frame_offset_in_bits = static_cast<std::uint16_t>(tail_bits_in_pkt1),
+      .packet_metadata = 1U,
+      .packet_skip_count = xmetal::apu::xma_packet_skip_eos,
+  };
+  xmetal::base::StoreBigEndian<std::uint32_t>(pkt0.data(), xmetal::apu::PackXmaPacketHeader(hdr0));
+  xmetal::base::StoreBigEndian<std::uint32_t>(pkt1.data(), xmetal::apu::PackXmaPacketHeader(hdr1));
+
+  const BitWriter frame0 = MakeValidXma2MonoFrame(/*more_frames=*/false);
+  for (std::uint32_t b = 0U; b < 16U; ++b) {
+    WriteBitToPacket(pkt0, straddle_start_bit + b, frame0.ReadBit(b));
+  }
+  for (std::uint32_t b = 16U; b < 31U; ++b) {
+    WriteBitToPacket(pkt1, xmetal::apu::xma_packet_header_bits + (b - 16U), frame0.ReadBit(b));
+  }
+
+  // Place Frame 1 right after the continuation tail in Packet 1, followed by 0x7FFF terminator.
+  const BitWriter frame1 = MakeValidXma2MonoFrame(/*more_frames=*/false);
+  const std::uint32_t frame1_start = xmetal::apu::xma_packet_header_bits + tail_bits_in_pkt1;
+  for (std::uint32_t b = 0U; b < frame1.bit_count(); ++b) {
+    WriteBitToPacket(pkt1, frame1_start + b, frame1.ReadBit(b));
+  }
+  WriteBitsToPacket(pkt1, frame1_start + frame1.bit_count(), 0x7FFFU, 15U);
+
+  mem.CopyToGuest(in_buf0, pkt0.data(), pkt0.size());
+  mem.CopyToGuest(in_buf0 + xmetal::apu::xma_packet_size_bytes, pkt1.data(), pkt1.size());
+
+  // 1. Verify raw bit-level extraction detects packet straddling cleanly.
+  XmaContextData probe_data{};
+  probe_data.input_buffer_0_ptr = in_buf0;
+  probe_data.input_buffer_0_packet_count = 2U;
+  probe_data.input_buffer_0_valid = true;
+  probe_data.input_buffer_read_offset = 0U;
+
+  XmaContext::ExtractedFrame extracted0{};
+  REQUIRE(XmaContext::ExtractNextFrameFromGuest(mem, &probe_data, &extracted0));
+  CHECK(extracted0.bit_length == 31U);
+  CHECK(extracted0.straddled_packet_boundary);
+  CHECK(extracted0.packets_crossed == 1U);
+  CHECK(probe_data.input_buffer_read_offset == (xmetal::apu::xma_packet_size_bits + frame1_start));
+
+  XmaContext::ExtractedFrame extracted1{};
+  REQUIRE(XmaContext::ExtractNextFrameFromGuest(mem, &probe_data, &extracted1));
+  CHECK(extracted1.bit_length == 31U);
+  CHECK_FALSE(extracted1.straddled_packet_boundary);
+
+  // 2. Now decode end-to-end through XmaDecoder + real libavcodec.dylib AV_CODEC_ID_XMA2!
+  XmaContextData ctx_data{};
+  ctx_data.input_buffer_0_ptr = in_buf0;
+  ctx_data.input_buffer_0_packet_count = 2U;
+  ctx_data.input_buffer_0_valid = true;
+  ctx_data.input_buffer_read_offset = 0U;
+  ctx_data.output_buffer_ptr = out_buf;
+  ctx_data.output_buffer_block_count = 16U;
+  ctx_data.output_buffer_valid = true;
+  ctx_data.subframe_decode_count = 16U;
+  ctx_data.sample_rate = 3U;  // 48 kHz
+  ctx_data.is_stereo = false;
+  ctx_data.StoreToGuest(mem, ctx_guest);
+
+  XmaDecoder decoder;
+  REQUIRE(decoder.Initialize(&mem, XmaDecoderConfig{.enable_worker_thread = false}));
+  REQUIRE(decoder.IsMmioRegistered());
+  REQUIRE(decoder.BindContextGuestPtr(0U, ctx_guest));
+  REQUIRE(decoder.EnableContext(0U));
+
+  const auto res = decoder.ProcessContext(0U);
+  CHECK(res.did_work);
+  CHECK(res.frames_decoded == 2U);
+  CHECK(res.subframes_written > 0U);
+  CHECK_FALSE(res.recovered_with_silence);
+
+  const XmaContextData after = XmaContextData::LoadFromGuest(mem, ctx_guest);
+  CHECK(after.error_status == 0U);
+  CHECK_FALSE(after.input_buffer_0_valid);
+  CHECK(after.output_buffer_write_offset > 0U);
+
+  const auto stats = decoder.CaptureStats();
+  CHECK(stats.frames_decoded == 2U);
+  CHECK(stats.muted_contexts == 0U);
+
+  decoder.Shutdown();
+}
+
+TEST_CASE("XmaDecoder bit-offset looping, silence/reset recovery, and XMA1 stereo decode",
+          "[apu][xma]") {
+  Memory mem;
+  REQUIRE(mem.Initialize(MemoryConfig{.protect_zero = true}));
+
+  const std::uint32_t ctx_guest = mem.AllocatePhysical(0x10000U, 4096U, PageAccess::kReadWrite);
+  const std::uint32_t in_buf = mem.AllocatePhysical(0x10000U, 4096U, PageAccess::kReadWrite);
+  const std::uint32_t out_buf = mem.AllocatePhysical(0x10000U, 4096U, PageAccess::kReadWrite);
+
+  // Build 1 packet containing 3 valid XMA2 mono frames starting at bit 32.
+  std::array<std::uint8_t, xmetal::apu::xma_packet_size_bytes> pkt{};
+  const XmaPacketHeader hdr{
+      .frame_count = 3U,
+      .frame_offset_in_bits = 0U,
+      .packet_metadata = 1U,
+      .packet_skip_count = xmetal::apu::xma_packet_skip_eos,
+  };
+  xmetal::base::StoreBigEndian<std::uint32_t>(pkt.data(), xmetal::apu::PackXmaPacketHeader(hdr));
+
+  std::uint32_t cursor = xmetal::apu::xma_packet_header_bits;
+  const std::uint32_t f0_bit = cursor;
+  const BitWriter f0 = MakeValidXma2MonoFrame(true);
+  for (std::uint32_t b = 0U; b < f0.bit_count(); ++b) {
+    WriteBitToPacket(pkt, cursor++, f0.ReadBit(b));
+  }
+  const std::uint32_t f1_bit = cursor;
+  const BitWriter f1 = MakeValidXma2MonoFrame(true);
+  for (std::uint32_t b = 0U; b < f1.bit_count(); ++b) {
+    WriteBitToPacket(pkt, cursor++, f1.ReadBit(b));
+  }
+  const BitWriter f2 = MakeValidXma2MonoFrame(false);
+  for (std::uint32_t b = 0U; b < f2.bit_count(); ++b) {
+    WriteBitToPacket(pkt, cursor++, f2.ReadBit(b));
+  }
+  WriteBitsToPacket(pkt, cursor, 0x7FFFU, 15U);
+  mem.CopyToGuest(in_buf, pkt.data(), pkt.size());
+
+  // Configure bit-offset loop from f0_bit .. f1_bit with loop_count = 2.
+  XmaContextData ctx_data{};
+  ctx_data.input_buffer_0_ptr = in_buf;
+  ctx_data.input_buffer_0_packet_count = 1U;
+  ctx_data.input_buffer_0_valid = true;
+  ctx_data.output_buffer_ptr = out_buf;
+  ctx_data.output_buffer_block_count = 31U;
+  ctx_data.output_buffer_valid = true;
+  ctx_data.subframe_decode_count = 15U;
+  ctx_data.loop_start = f0_bit;
+  ctx_data.loop_end = f1_bit;
+  ctx_data.loop_count = 2U;
+  ctx_data.loop_subframe_start = 1U;
+  ctx_data.loop_subframe_end = 2U;
+  ctx_data.sample_rate = 3U;
+  ctx_data.StoreToGuest(mem, ctx_guest);
+
+  XmaDecoder decoder;
+  REQUIRE(decoder.Initialize(&mem, XmaDecoderConfig{.enable_worker_thread = false}));
+  REQUIRE(decoder.BindContextGuestPtr(1U, ctx_guest));
+  REQUIRE(decoder.EnableContext(1U));
+
+  std::uint32_t total_loops = 0U;
+  std::uint32_t total_frames = 0U;
+  for (int tick = 0; tick < 4; ++tick) {
+    // Advance output read offset so ring always has room.
+    XmaContextData cur = XmaContextData::LoadFromGuest(mem, ctx_guest);
+    cur.output_buffer_read_offset = cur.output_buffer_write_offset;
+    cur.output_buffer_valid = true;
+    cur.StoreToGuest(mem, ctx_guest);
+
+    const auto r = decoder.ProcessContext(1U);
+    total_loops += r.loops_taken;
+    total_frames += r.frames_decoded;
+  }
+
+  CHECK(total_loops == 2U);
+  CHECK(total_frames == 7U);  // 2 loops x (f0,f1) + final pass (f0,f1,f2) = 7 frames!
+  CHECK(decoder.context(1U)->total_loops_taken() == 2U);
+  CHECK(XmaContextData::LoadFromGuest(mem, ctx_guest).loop_count == 0U);
+
+  // Silence & Reset recovery on malformed XMA2 packet.
+  std::array<std::uint8_t, xmetal::apu::xma_packet_size_bytes> bad_pkt{};
+  xmetal::base::StoreBigEndian<std::uint32_t>(bad_pkt.data(),
+                                              xmetal::apu::PackXmaPacketHeader(hdr));
+  const BitWriter bad_frame = MakeCorruptXma2MonoFrame();
+  for (std::uint32_t b = 0U; b < bad_frame.bit_count(); ++b) {
+    WriteBitToPacket(bad_pkt, xmetal::apu::xma_packet_header_bits + b, bad_frame.ReadBit(b));
+  }
+  WriteBitsToPacket(bad_pkt, xmetal::apu::xma_packet_header_bits + bad_frame.bit_count(), 0x7FFFU,
+                    15U);
+  mem.CopyToGuest(in_buf, bad_pkt.data(), bad_pkt.size());
+
+  XmaContextData bad_ctx{};
+  bad_ctx.input_buffer_0_ptr = in_buf;
+  bad_ctx.input_buffer_0_packet_count = 1U;
+  bad_ctx.input_buffer_0_valid = true;
+  bad_ctx.output_buffer_ptr = out_buf;
+  bad_ctx.output_buffer_block_count = 16U;
+  bad_ctx.output_buffer_valid = true;
+  bad_ctx.subframe_decode_count = 8U;
+  bad_ctx.sample_rate = 3U;
+  bad_ctx.StoreToGuest(mem, ctx_guest);
+
+  const auto bad_res = decoder.ProcessContext(1U);
+  CHECK(bad_res.did_work);
+  CHECK(bad_res.recovered_with_silence);
+  CHECK(bad_res.subframes_written > 0U);
+  CHECK(XmaContextData::LoadFromGuest(mem, ctx_guest).error_status != 0U);
+  CHECK(decoder.CaptureStats().muted_contexts == 0U);
+
+  // Reset clears error_status cleanly and allows stereo XMA1 decoding afterwards.
+  REQUIRE(decoder.ResetContext(1U));
+  CHECK(XmaContextData::LoadFromGuest(mem, ctx_guest).error_status == 0U);
+
+  std::array<std::uint8_t, xmetal::apu::xma_packet_size_bytes> stereo_pkt{};
+  const XmaPacketHeader stereo_hdr{
+      .frame_count = 2U,
+      .frame_offset_in_bits = 0U,
+      .packet_metadata = 0U,
+      .packet_skip_count = xmetal::apu::xma_packet_skip_eos,
+  };
+  xmetal::base::StoreBigEndian<std::uint32_t>(stereo_pkt.data(),
+                                              xmetal::apu::PackXmaPacketHeader(stereo_hdr));
+  std::uint32_t s_cur = xmetal::apu::xma_packet_header_bits;
+  const BitWriter sf0 = MakeValidXma2StereoFrame(true);
+  for (std::uint32_t b = 0U; b < sf0.bit_count(); ++b) {
+    WriteBitToPacket(stereo_pkt, s_cur++, sf0.ReadBit(b));
+  }
+  const BitWriter sf1 = MakeValidXma2StereoFrame(false);
+  for (std::uint32_t b = 0U; b < sf1.bit_count(); ++b) {
+    WriteBitToPacket(stereo_pkt, s_cur++, sf1.ReadBit(b));
+  }
+  WriteBitsToPacket(stereo_pkt, s_cur, 0x7FFFU, 15U);
+  mem.CopyToGuest(in_buf, stereo_pkt.data(), stereo_pkt.size());
+
+  XmaContextData xma1_ctx{};
+  xma1_ctx.input_buffer_0_ptr = in_buf;
+  xma1_ctx.input_buffer_0_packet_count = 1U;
+  xma1_ctx.input_buffer_0_valid = true;
+  xma1_ctx.output_buffer_ptr = out_buf;
+  xma1_ctx.output_buffer_block_count = 16U;
+  xma1_ctx.output_buffer_valid = true;
+  xma1_ctx.subframe_decode_count = 8U;
+  xma1_ctx.sample_rate = 2U;  // 44.1 kHz
+  xma1_ctx.is_stereo = true;
+  xma1_ctx.is_xma1 = true;
+  xma1_ctx.StoreToGuest(mem, ctx_guest);
+
+  const auto xma1_res = decoder.ProcessContext(1U);
+  CHECK(xma1_res.did_work);
+  CHECK(xma1_res.frames_decoded == 2U);
+  CHECK(xma1_res.subframes_written > 0U);
+  CHECK(XmaContextData::LoadFromGuest(mem, ctx_guest).error_status == 0U);
+
+  REQUIRE(decoder.DisableContext(1U));
+  CHECK_FALSE(decoder.context(1U)->is_enabled());
+  REQUIRE(decoder.ClearContext(1U));
+  CHECK(XmaContextData::LoadFromGuest(mem, ctx_guest).output_buffer_ptr == 0U);
+
+  decoder.Shutdown();
+}
+
+TEST_CASE("XmaDecoder schedules all 320 contexts via 0x7FEA0000 MMIO and AudioWorkIntervalCreate",
+          "[apu][xma]") {
+  Memory mem;
+  REQUIRE(mem.Initialize(MemoryConfig{.protect_zero = true}));
+
+  // Allocate 320 x 64 B context table + shared valid XMA2 input packet + per-context output rings.
+  const std::uint32_t ctx_table_ptr = mem.AllocatePhysical(0x10000U, 4096U, PageAccess::kReadWrite);
+  const std::uint32_t shared_in_ptr = mem.AllocatePhysical(0x10000U, 4096U, PageAccess::kReadWrite);
+  const std::uint32_t out_pool_ptr = mem.AllocatePhysical(0x80000U, 4096U, PageAccess::kReadWrite);
+  REQUIRE(ctx_table_ptr != 0U);
+  REQUIRE(shared_in_ptr != 0U);
+  REQUIRE(out_pool_ptr != 0U);
+
+  // Build 1 valid XMA2 packet with 2 mono frames.
+  std::array<std::uint8_t, xmetal::apu::xma_packet_size_bytes> pkt{};
+  const XmaPacketHeader hdr{
+      .frame_count = 2U,
+      .frame_offset_in_bits = 0U,
+      .packet_metadata = 1U,
+      .packet_skip_count = xmetal::apu::xma_packet_skip_eos,
+  };
+  xmetal::base::StoreBigEndian<std::uint32_t>(pkt.data(), xmetal::apu::PackXmaPacketHeader(hdr));
+  std::uint32_t cur = xmetal::apu::xma_packet_header_bits;
+  const BitWriter f0 = MakeValidXma2MonoFrame(true);
+  for (std::uint32_t b = 0U; b < f0.bit_count(); ++b) {
+    WriteBitToPacket(pkt, cur++, f0.ReadBit(b));
+  }
+  const BitWriter f1 = MakeValidXma2MonoFrame(false);
+  for (std::uint32_t b = 0U; b < f1.bit_count(); ++b) {
+    WriteBitToPacket(pkt, cur++, f1.ReadBit(b));
+  }
+  WriteBitsToPacket(pkt, cur, 0x7FFFU, 15U);
+  mem.CopyToGuest(shared_in_ptr, pkt.data(), pkt.size());
+
+  // Populate all 320 context blocks in guest RAM.
+  for (std::uint32_t id = 0U; id < xmetal::apu::max_xma_contexts; ++id) {
+    XmaContextData d{};
+    d.input_buffer_0_ptr = shared_in_ptr;
+    d.input_buffer_0_packet_count = 1U;
+    d.input_buffer_0_valid = true;
+    d.output_buffer_ptr = out_pool_ptr + (id * 1024U);
+    d.output_buffer_block_count = 4U;
+    d.output_buffer_valid = true;
+    d.subframe_decode_count = 4U;
+    d.sample_rate = 3U;
+    d.StoreToGuest(mem, ctx_table_ptr + (id * xmetal::apu::xma_context_guest_bytes));
+  }
+
+  XmaDecoder decoder;
+  XmaDecoderConfig cfg{};
+  cfg.enable_worker_thread = true;
+  cfg.worker_cadence_us = 2000U;
+  REQUIRE(decoder.Initialize(&mem, cfg));
+  REQUIRE(decoder.IsWorkerRunning());
+  REQUIRE(decoder.IsMmioRegistered());
+
+  // Verify macOS AudioWorkIntervalCreate + os_workgroup_join is active on the worker thread!
+  REQUIRE(
+      WaitUntil([&]() { return decoder.IsWorkIntervalActive(); }, std::chrono::milliseconds(500)));
+  CHECK(decoder.IsWorkIntervalActive());
+
+  // Configure context table base pointer via guest MMIO write to 0x7FEA1940.
+  mem.Write<std::uint32_t>(
+      xmetal::apu::xma_mmio_base_addr + xmetal::apu::xma_mmio_context_array_ptr, ctx_table_ptr);
+  CHECK(mem.Read<std::uint32_t>(xmetal::apu::xma_mmio_base_addr +
+                                xmetal::apu::xma_mmio_context_array_ptr) == ctx_table_ptr);
+
+  // Enable and kick ALL 320 contexts concurrently through the 10-word 320-bit MMIO mask bank!
+  for (std::uint32_t w = 0U; w < xmetal::apu::xma_mmio_mask_word_count; ++w) {
+    mem.Write<std::uint32_t>(
+        xmetal::apu::xma_mmio_base_addr + xmetal::apu::xma_mmio_enable_mask_base + (w * 4U),
+        0xFFFFFFFFU);
+  }
+  CHECK(mem.Read<std::uint32_t>(xmetal::apu::xma_mmio_base_addr +
+                                xmetal::apu::xma_mmio_status_mask_base) == 0xFFFFFFFFU);
+
+  // Wait for dedicated AudioWorkInterval worker thread to decode all 320 contexts!
+  REQUIRE(WaitUntil(
+      [&]() {
+        return decoder.CaptureStats().frames_decoded >= (xmetal::apu::max_xma_contexts * 2U);
+      },
+      std::chrono::milliseconds(5000)));
+
+  const auto stats = decoder.CaptureStats();
+  CHECK(stats.contexts_allocated == xmetal::apu::max_xma_contexts);
+  CHECK(stats.contexts_active == xmetal::apu::max_xma_contexts);
+  CHECK(stats.frames_decoded == xmetal::apu::max_xma_contexts * 2U);
+  CHECK(stats.subframes_written >= xmetal::apu::max_xma_contexts);
+  CHECK(stats.muted_contexts == 0U);
+  CHECK(stats.work_interval_active);
+
+  // Exercise single-context MMIO kick/disable/clear + bitmask disable/clear banks.
+  mem.Write<std::uint32_t>(xmetal::apu::xma_mmio_base_addr + xmetal::apu::xma_mmio_kick_context,
+                           0U);
+  mem.Write<std::uint32_t>(xmetal::apu::xma_mmio_base_addr + xmetal::apu::xma_mmio_disable_context,
+                           0U);
+  CHECK_FALSE(decoder.context(0U)->is_enabled());
+  mem.Write<std::uint32_t>(xmetal::apu::xma_mmio_base_addr + xmetal::apu::xma_mmio_clear_context,
+                           0U);
+
+  for (std::uint32_t w = 0U; w < xmetal::apu::xma_mmio_mask_word_count; ++w) {
+    mem.Write<std::uint32_t>(
+        xmetal::apu::xma_mmio_base_addr + xmetal::apu::xma_mmio_clear_mask_base + (w * 4U),
+        0xFFFFFFFFU);
+  }
+  CHECK(decoder.CaptureStats().contexts_active == 0U);
+
+  decoder.Shutdown();
+  CHECK_FALSE(decoder.IsWorkerRunning());
+  CHECK_FALSE(decoder.IsWorkIntervalActive());
+  CHECK_FALSE(decoder.IsMmioRegistered());
+}
+
+TEST_CASE("XmaDecoder handles buffer-0->1 straddling, packet skip, streaming FIFO, and edge guards",
+          "[apu][xma]") {
+  Memory mem;
+  REQUIRE(mem.Initialize(MemoryConfig{.protect_zero = true}));
+
+  const std::uint32_t ctx_guest = mem.AllocatePhysical(0x10000U, 4096U, PageAccess::kReadWrite);
+  const std::uint32_t in_buf0 = mem.AllocatePhysical(0x10000U, 4096U, PageAccess::kReadWrite);
+  const std::uint32_t in_buf1 = mem.AllocatePhysical(0x10000U, 4096U, PageAccess::kReadWrite);
+  const std::uint32_t out_buf = mem.AllocatePhysical(0x10000U, 4096U, PageAccess::kReadWrite);
+
+  // 1. Frame straddling from input_buffer_0 -> input_buffer_1!
+  std::array<std::uint8_t, xmetal::apu::xma_packet_size_bytes> b0_pkt{};
+  std::array<std::uint8_t, xmetal::apu::xma_packet_size_bytes> b1_pkt{};
+  constexpr std::uint32_t b0_start = xmetal::apu::xma_packet_size_bits - 10U;  // 10 bits in buf0
+  const XmaPacketHeader b0_hdr{
+      .frame_count = 1U,
+      .frame_offset_in_bits =
+          static_cast<std::uint16_t>(b0_start - xmetal::apu::xma_packet_header_bits),
+      .packet_metadata = 1U,
+      .packet_skip_count = 0U,
+  };
+  const XmaPacketHeader b1_hdr{
+      .frame_count = 1U,
+      .frame_offset_in_bits = 21U,  // 31 - 10 = 21 continuation bits
+      .packet_metadata = 1U,
+      .packet_skip_count = xmetal::apu::xma_packet_skip_eos,
+  };
+  xmetal::base::StoreBigEndian<std::uint32_t>(b0_pkt.data(),
+                                              xmetal::apu::PackXmaPacketHeader(b0_hdr));
+  xmetal::base::StoreBigEndian<std::uint32_t>(b1_pkt.data(),
+                                              xmetal::apu::PackXmaPacketHeader(b1_hdr));
+
+  const BitWriter strad_f = MakeValidXma2MonoFrame(false);
+  for (std::uint32_t b = 0U; b < 10U; ++b) {
+    WriteBitToPacket(b0_pkt, b0_start + b, strad_f.ReadBit(b));
+  }
+  for (std::uint32_t b = 10U; b < 31U; ++b) {
+    WriteBitToPacket(b1_pkt, xmetal::apu::xma_packet_header_bits + (b - 10U), strad_f.ReadBit(b));
+  }
+  // Place 12 continuous valid frames in buf1 after the continuation tail (exercises steady-state
+  // FFmpeg FIFO drain without EOF AND output ring full/resume pending_subframes_ drain!).
+  std::uint32_t cur = xmetal::apu::xma_packet_header_bits + 21U;
+  for (int i = 0; i < 12; ++i) {
+    const BitWriter f = MakeValidXma2MonoFrame(i < 11);
+    for (std::uint32_t b = 0U; b < f.bit_count(); ++b) {
+      WriteBitToPacket(b1_pkt, cur++, f.ReadBit(b));
+    }
+  }
+  WriteBitsToPacket(b1_pkt, cur, 0x7FFFU, 15U);
+
+  mem.CopyToGuest(in_buf0, b0_pkt.data(), b0_pkt.size());
+  mem.CopyToGuest(in_buf1, b1_pkt.data(), b1_pkt.size());
+
+  // First try when input_buffer_1 is NOT valid yet -> straddling frame pauses cleanly without
+  // corrupting read_offset!
+  XmaContextData d{};
+  d.input_buffer_0_ptr = in_buf0;
+  d.input_buffer_0_packet_count = 1U;
+  d.input_buffer_0_valid = true;
+  d.input_buffer_1_ptr = in_buf1;
+  d.input_buffer_1_packet_count = 1U;
+  d.input_buffer_1_valid = false;
+  d.output_buffer_ptr = out_buf;
+  d.output_buffer_block_count = 4U;  // Small 4-subframe output ring forces pending_subframes_!
+  d.output_buffer_valid = true;
+  d.subframe_decode_count = 4U;
+  d.subframe_skip_count = 1U;
+  d.sample_rate = 3U;
+  d.StoreToGuest(mem, ctx_guest);
+
+  XmaDecoder decoder;
+  REQUIRE(decoder.Initialize(&mem, XmaDecoderConfig{
+                                       .enable_worker_thread = false,
+                                       .worker_cadence_us = 10U,  // Clamped internally to 250 us
+                                   }));
+  // Re-initialize idempotency.
+  REQUIRE(decoder.Initialize(&mem, XmaDecoderConfig{.enable_worker_thread = false}));
+  REQUIRE(decoder.BindContextGuestPtr(2U, ctx_guest));
+  REQUIRE(decoder.EnableContext(2U));
+
+  const auto paused_res = decoder.ProcessContext(2U);
+  CHECK_FALSE(paused_res.did_work);
+
+  // Now guest marks input_buffer_1 valid -> straddling frame + 12 streaming frames decode cleanly!
+  d = XmaContextData::LoadFromGuest(mem, ctx_guest);
+  d.input_buffer_1_valid = true;
+  d.StoreToGuest(mem, ctx_guest);
+
+  std::uint32_t total_frames = 0U;
+  std::uint32_t total_subframes = 0U;
+  for (int tick = 0; tick < 20; ++tick) {
+    XmaContextData cur_d = XmaContextData::LoadFromGuest(mem, ctx_guest);
+    cur_d.output_buffer_read_offset = cur_d.output_buffer_write_offset;
+    cur_d.output_buffer_valid = true;
+    cur_d.StoreToGuest(mem, ctx_guest);
+
+    const auto r = decoder.ProcessContext(2U);
+    total_frames += r.frames_decoded;
+    total_subframes += r.subframes_written;
+  }
+  CHECK(total_frames == 13U);  // 1 buffer-straddling frame + 12 frames in buf1!
+  CHECK(total_subframes >= 40U);
+  CHECK(decoder.context(2U)->guest_ptr() == ctx_guest);
+  CHECK(decoder.context(2U)->total_packets_decoded() >= 1U);
+  CHECK(decoder.context(2U)->total_frames_decoded() == 13U);
+  CHECK(decoder.context(2U)->total_subframes_written() == total_subframes);
+
+  const XmaContextData done_d = XmaContextData::LoadFromGuest(mem, ctx_guest);
+  CHECK_FALSE(done_d.input_buffer_0_valid);
+  CHECK_FALSE(done_d.input_buffer_1_valid);
+
+  // Also test 0x7FFF terminator advancing from packet 0 -> packet 1 and switching buf0 -> buf1,
+  // plus frame ending exactly at packet boundary.
+  std::array<std::uint8_t, xmetal::apu::xma_packet_size_bytes> term_pkt0{};
+  std::array<std::uint8_t, xmetal::apu::xma_packet_size_bytes> exact_pkt1{};
+  xmetal::base::StoreBigEndian<std::uint32_t>(term_pkt0.data(),
+                                              xmetal::apu::PackXmaPacketHeader(XmaPacketHeader{
+                                                  .frame_count = 0U,
+                                                  .frame_offset_in_bits = 0U,
+                                                  .packet_metadata = 1U,
+                                                  .packet_skip_count = 0U,
+                                              }));
+  WriteBitsToPacket(term_pkt0, xmetal::apu::xma_packet_header_bits, 0x7FFFU, 15U);
+
+  constexpr std::uint32_t exact_end_start = xmetal::apu::xma_packet_size_bits - 31U;
+  xmetal::base::StoreBigEndian<std::uint32_t>(
+      exact_pkt1.data(), xmetal::apu::PackXmaPacketHeader(XmaPacketHeader{
+                             .frame_count = 1U,
+                             .frame_offset_in_bits = static_cast<std::uint16_t>(
+                                 exact_end_start - xmetal::apu::xma_packet_header_bits),
+                             .packet_metadata = 1U,
+                             .packet_skip_count = 0U,
+                         }));
+  const BitWriter exact_f = MakeValidXma2MonoFrame(false);
+  for (std::uint32_t b = 0U; b < 31U; ++b) {
+    WriteBitToPacket(exact_pkt1, exact_end_start + b, exact_f.ReadBit(b));
+  }
+  mem.CopyToGuest(in_buf0, term_pkt0.data(), term_pkt0.size());
+  mem.CopyToGuest(in_buf0 + xmetal::apu::xma_packet_size_bytes, exact_pkt1.data(),
+                  exact_pkt1.size());
+  XmaContextData term_d{};
+  term_d.input_buffer_0_ptr = in_buf0;
+  term_d.input_buffer_0_packet_count = 2U;
+  term_d.input_buffer_0_valid = true;
+  term_d.input_buffer_1_ptr = in_buf1;
+  term_d.input_buffer_1_packet_count = 1U;
+  term_d.input_buffer_1_valid = true;
+  XmaContext::ExtractedFrame term_ext{};
+  REQUIRE(XmaContext::ExtractNextFrameFromGuest(mem, &term_d, &term_ext));
+  CHECK(term_ext.bit_length == 31U);
+  CHECK_FALSE(term_d.input_buffer_0_valid);
+  CHECK(term_d.current_buffer == 1U);
+
+  // Test zero-packet / out-of-bounds read_offset buffer fallback cleanly.
+  XmaContextData bad_buf_d{};
+  bad_buf_d.input_buffer_0_ptr = 0U;
+  bad_buf_d.input_buffer_0_packet_count = 0U;
+  bad_buf_d.input_buffer_0_valid = true;
+  bad_buf_d.input_buffer_1_ptr = in_buf0;
+  bad_buf_d.input_buffer_1_packet_count = 1U;
+  bad_buf_d.input_buffer_1_valid = true;
+  CHECK_FALSE(XmaContext::ExtractNextFrameFromGuest(mem, &bad_buf_d, &term_ext));
+  CHECK_FALSE(bad_buf_d.input_buffer_0_valid);
+  CHECK_FALSE(bad_buf_d.input_buffer_1_valid);
+
+  // 2. Skip-only packet (frame_offset_in_bits = 0x7FFF) + packet_skip_count = 1 -> skips pkt 1!
+  std::array<std::uint8_t, xmetal::apu::xma_packet_size_bytes> skip_pkt0{};
+  std::array<std::uint8_t, xmetal::apu::xma_packet_size_bytes> dummy_pkt1{};
+  std::array<std::uint8_t, xmetal::apu::xma_packet_size_bytes> target_pkt2{};
+  xmetal::base::StoreBigEndian<std::uint32_t>(
+      skip_pkt0.data(), xmetal::apu::PackXmaPacketHeader(XmaPacketHeader{
+                            .frame_count = 0U,
+                            .frame_offset_in_bits = 0x7FFFU,
+                            .packet_metadata = 1U,
+                            .packet_skip_count = 1U,  // Skip dummy_pkt1, land on target_pkt2!
+                        }));
+  xmetal::base::StoreBigEndian<std::uint32_t>(
+      target_pkt2.data(), xmetal::apu::PackXmaPacketHeader(XmaPacketHeader{
+                              .frame_count = 1U,
+                              .frame_offset_in_bits = 0U,
+                              .packet_metadata = 1U,
+                              .packet_skip_count = xmetal::apu::xma_packet_skip_eos,
+                          }));
+  const BitWriter tf = MakeValidXma2MonoFrame(false);
+  for (std::uint32_t b = 0U; b < tf.bit_count(); ++b) {
+    WriteBitToPacket(target_pkt2, xmetal::apu::xma_packet_header_bits + b, tf.ReadBit(b));
+  }
+  WriteBitsToPacket(target_pkt2, xmetal::apu::xma_packet_header_bits + tf.bit_count(), 0x7FFFU,
+                    15U);
+
+  mem.CopyToGuest(in_buf0, skip_pkt0.data(), skip_pkt0.size());
+  mem.CopyToGuest(in_buf0 + xmetal::apu::xma_packet_size_bytes, dummy_pkt1.data(),
+                  dummy_pkt1.size());
+  mem.CopyToGuest(in_buf0 + (2U * xmetal::apu::xma_packet_size_bytes), target_pkt2.data(),
+                  target_pkt2.size());
+
+  XmaContextData skip_d{};
+  skip_d.input_buffer_0_ptr = in_buf0;
+  skip_d.input_buffer_0_packet_count = 3U;
+  skip_d.input_buffer_0_valid = true;
+  XmaContext::ExtractedFrame skip_ext{};
+  REQUIRE(XmaContext::ExtractNextFrameFromGuest(mem, &skip_d, &skip_ext));
+  CHECK(skip_ext.bit_length == 31U);
+  CHECK(skip_ext.packets_crossed >= 1U);
+
+  // Also test switch from invalid buf0 -> valid buf1 & EOS skip-only packet.
+  XmaContextData eos_d{};
+  eos_d.input_buffer_0_valid = false;
+  eos_d.input_buffer_1_ptr = in_buf0;
+  eos_d.input_buffer_1_packet_count = 1U;
+  eos_d.input_buffer_1_valid = true;
+  xmetal::base::StoreBigEndian<std::uint32_t>(
+      skip_pkt0.data(), xmetal::apu::PackXmaPacketHeader(XmaPacketHeader{
+                            .frame_count = 0U,
+                            .frame_offset_in_bits = 0x7FFFU,
+                            .packet_metadata = 1U,
+                            .packet_skip_count = xmetal::apu::xma_packet_skip_eos,
+                        }));
+  mem.CopyToGuest(in_buf0, skip_pkt0.data(), skip_pkt0.size());
+  CHECK_FALSE(XmaContext::ExtractNextFrameFromGuest(mem, &eos_d, &skip_ext));
+  CHECK(skip_ext.hit_end_of_stream);
+  CHECK_FALSE(XmaContext::ExtractNextFrameFromGuest(mem, nullptr, &skip_ext));
+  CHECK_FALSE(XmaContext::ExtractNextFrameFromGuest(mem, &eos_d, nullptr));
+
+  // 3. Out-of-range context IDs & MMIO register coverage.
+  CHECK_FALSE(decoder.BindContextGuestPtr(999U, ctx_guest));
+  CHECK_FALSE(decoder.EnableContext(999U));
+  CHECK_FALSE(decoder.DisableContext(999U));
+  CHECK_FALSE(decoder.ClearContext(999U));
+  CHECK_FALSE(decoder.ResetContext(999U));
+  CHECK_FALSE(decoder.KickContext(999U));
+  CHECK(decoder.context(999U) == nullptr);
+  CHECK(static_cast<const XmaDecoder&>(decoder).context(999U) == nullptr);
+  CHECK_FALSE(decoder.ProcessContext(999U).did_work);
+
+  CHECK(decoder.HandleMmioRead32(0x1000U) == 0U);
+  CHECK(decoder.HandleMmioRead32(xmetal::apu::xma_mmio_base_addr + 0x0100U) == 0U);
+  decoder.HandleMmioWrite32(0x1000U, 1U);
+  decoder.HandleMmioWrite32(xmetal::apu::xma_mmio_base_addr + xmetal::apu::xma_mmio_enable_context,
+                            2U);
+  decoder.HandleMmioWrite32(xmetal::apu::xma_mmio_base_addr + xmetal::apu::xma_mmio_lock_context,
+                            0x80000002U);
+  decoder.HandleMmioWrite32(xmetal::apu::xma_mmio_base_addr + xmetal::apu::xma_mmio_kick_mask_base,
+                            0x04U);
+  decoder.HandleMmioWrite32(
+      xmetal::apu::xma_mmio_base_addr + xmetal::apu::xma_mmio_disable_mask_base, 0x04U);
+  CHECK_FALSE(decoder.context(2U)->is_enabled());
+  CHECK(decoder.TickOnce() == 0U);
+
+  decoder.Shutdown();
+}
