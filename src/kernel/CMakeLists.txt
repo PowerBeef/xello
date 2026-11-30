@@ -15,4 +15,6 @@ xmetal_add_library(xmetal-kernel
     xmetal::gpu-common
     xmetal::apu
     xmetal::hid
+  PRIVATE_DEPS
+    mspack::mspack
 )

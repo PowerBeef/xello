@@ -10,4 +10,10 @@ xmetal_add_executable(xmetal-tests
     Catch2::Catch2WithMain
 )
 
+# Per-module unit test registration (disjoint ownership for parallel Phase 1+ workers).
+add_subdirectory(base)
+add_subdirectory(memory)
+add_subdirectory(vfs)
+add_subdirectory(kernel)
+
 catch_discover_tests(xmetal-tests)

@@ -6,10 +6,12 @@
 # Normalizes Xcode ${CONFIGURATION} (Debug|Profile|Release) -> lowercase preset,
 # builds all 15 static libraries + permissive static third_party deps, merges
 # them via libtool -static into build/macos-arm64-<cfg>/lib/libxmetal_core.a,
-# and stages any embedded LGPL-2.1 .dylibs (Phase 1+) cleanly.
+# and stages embedded LGPL-2.1 .dylibs (libmspack Phase 1+, ffmpeg-xma Phase 6+)
+# into build/xcode_staged/ for Xcode's native Embed Frameworks (CodeSignOnCopy)
+# phase. LGPL .dylibs are NEVER merged into libxmetal_core.a.
 #
-# Fast no-op path: exits in milliseconds when Ninja reports no work to do and
-# libxmetal_core.a is up to date, preserving incremental Xcode build times.
+# Fast no-op path: exits in milliseconds when Ninja reports no work to do,
+# libxmetal_core.a is up to date, and staged LGPL .dylibs match the active config.
 
 set -euo pipefail
 
@@ -35,15 +37,17 @@ PRESET="macos-arm64-${CFG_LOWER}"
 BUILD_DIR="${REPO_ROOT}/build/${PRESET}"
 LIB_DIR="${BUILD_DIR}/lib"
 OUT_LIB="${LIB_DIR}/libxmetal_core.a"
+STAGE_DIR="${REPO_ROOT}/build/xcode_staged"
 
 export CLANG_MODULE_CACHE_PATH="${CLANG_MODULE_CACHE_PATH:-/tmp/clang-module-cache}"
-mkdir -p "${CLANG_MODULE_CACHE_PATH}" "${LIB_DIR}"
+mkdir -p "${CLANG_MODULE_CACHE_PATH}" "${LIB_DIR}" "${STAGE_DIR}"
 
 collect_input_archives() {
   find "${LIB_DIR}" -maxdepth 1 -type f -name '*.a' \
     ! -name 'libxmetal_core.a' \
     ! -name '*Catch2*' \
     ! -name '*catch2*' \
+    ! -name '*mspack*' \
     | LC_ALL=C sort
 }
 
@@ -60,10 +64,31 @@ archives_need_merge() {
   return 1
 }
 
+stage_lgpl_dylibs() {
+  local dylib="${LIB_DIR}/libmspack.dylib"
+  if [[ ! -f "${dylib}" ]]; then
+    echo "[build_core_for_xcode] Error: Expected LGPL-2.1 dynamic library '${dylib}' not found." >&2
+    exit 1
+  fi
+
+  local install_name
+  install_name="$(/usr/bin/otool -D "${dylib}" | tail -n 1 | tr -d '[:space:]')"
+  if [[ "${install_name}" != "@rpath/libmspack.dylib" ]]; then
+    echo "[build_core_for_xcode] Error: Expected install name '@rpath/libmspack.dylib' for '${dylib}', got '${install_name}'." >&2
+    exit 1
+  fi
+
+  local staged="${STAGE_DIR}/libmspack.dylib"
+  if [[ ! -f "${staged}" ]] || ! cmp -s "${dylib}" "${staged}"; then
+    echo "[build_core_for_xcode] Staging ${dylib} -> ${staged} (${install_name})"
+    cp -f "${dylib}" "${staged}"
+  fi
+}
+
 # Fast no-op path when CMake is already configured and Ninja has zero pending work.
-if [[ -f "${BUILD_DIR}/build.ninja" && -f "${OUT_LIB}" ]]; then
+if [[ -f "${BUILD_DIR}/build.ninja" && -f "${OUT_LIB}" && -f "${LIB_DIR}/libmspack.dylib" ]]; then
   if command -v ninja >/dev/null 2>&1; then
-    NINJA_DRY="$(ninja -C "${BUILD_DIR}" -n xmetal-bridge 2>/dev/null || true)"
+    NINJA_DRY="$(ninja -C "${BUILD_DIR}" -n xmetal-bridge mspack 2>/dev/null || true)"
     if [[ "${NINJA_DRY}" == *"ninja: no work to do."* ]]; then
       INPUT_ARCHIVES=()
       while IFS= read -r a; do
@@ -71,6 +96,7 @@ if [[ -f "${BUILD_DIR}/build.ninja" && -f "${OUT_LIB}" ]]; then
       done < <(collect_input_archives)
 
       if [[ ${#INPUT_ARCHIVES[@]} -gt 0 ]] && ! archives_need_merge "${INPUT_ARCHIVES[@]}"; then
+        stage_lgpl_dylibs
         exit 0
       fi
     fi
@@ -82,8 +108,8 @@ if [[ ! -f "${BUILD_DIR}/build.ninja" ]]; then
   cmake --preset "${PRESET}"
 fi
 
-echo "[build_core_for_xcode] Building xmetal-bridge (${PRESET})..."
-cmake --build --preset "${PRESET}" --target xmetal-bridge
+echo "[build_core_for_xcode] Building xmetal-bridge and mspack (${PRESET})..."
+cmake --build --preset "${PRESET}" --target xmetal-bridge mspack
 
 INPUT_ARCHIVES=()
 while IFS= read -r a; do
@@ -123,25 +149,10 @@ if archives_need_merge "${INPUT_ARCHIVES[@]}"; then
     exit 1
   fi
 
-  /usr/bin/libtool -static -o "${TMP_OUT}" "${MERGED_OBJS[@]}"
+  /usr/bin/libtool -static -no_warning_for_no_symbols -o "${TMP_OUT}" "${MERGED_OBJS[@]}"
   mv "${TMP_OUT}" "${OUT_LIB}"
   rm -rf "${TMP_DIR}"
   trap - EXIT
 fi
 
-# Stage any embedded LGPL-2.1 .dylibs (libmspack in Phase 1+, ffmpeg-xma in Phase 6+)
-# when invoked inside an Xcode build with TARGET_BUILD_DIR/FRAMEWORKS_FOLDER_PATH.
-if [[ -n "${TARGET_BUILD_DIR:-}" && -n "${FRAMEWORKS_FOLDER_PATH:-}" ]]; then
-  DYLIBS=()
-  while IFS= read -r dylib; do
-    [[ -n "${dylib}" ]] && DYLIBS+=("${dylib}")
-  done < <(find "${BUILD_DIR}" -maxdepth 3 -type f -name '*.dylib' ! -path '*/CMakeFiles/*' | LC_ALL=C sort)
-
-  if [[ ${#DYLIBS[@]} -gt 0 ]]; then
-    DEST_FW_DIR="${TARGET_BUILD_DIR}/${FRAMEWORKS_FOLDER_PATH}"
-    mkdir -p "${DEST_FW_DIR}"
-    for dylib in "${DYLIBS[@]}"; do
-      cp -f "${dylib}" "${DEST_FW_DIR}/$(basename "${dylib}")"
-    done
-  fi
-fi
+stage_lgpl_dylibs

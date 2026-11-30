@@ -8,4 +8,6 @@ xmetal_add_library(xmetal-vfs
     ${PROJECT_SOURCE_DIR}/include/xmetal/vfs/module_info.h
   PUBLIC_DEPS
     xmetal::base
+    ZArchive::zarchive
+    zstd::libzstd_static
 )

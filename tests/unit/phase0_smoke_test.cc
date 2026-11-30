@@ -6,8 +6,10 @@
 #include "xmetal/bridge/xmetal_bridge.h"
 #include "xmetal/cpu/a64/module_info.h"
 #include "xmetal/gpu/metal4/metal4_graphics_system.h"
+#include "xmetal/kernel/module_info.h"
 #include "xmetal/memory/module_info.h"
 #include "xmetal/runtime/emulator.h"
+#include "xmetal/vfs/module_info.h"
 
 #include <array>
 #include <catch2/catch_test_macros.hpp>
@@ -15,10 +17,15 @@
 #include <memory>
 #include <spdlog/sinks/null_sink.h>
 #include <spdlog/spdlog.h>
+#include <sstream>
+#include <string>
 #include <string_view>
 #include <tlsf.h>
 #include <toml++/toml.hpp>
 #include <xbyak_aarch64.h>
+#include <zarchive/zarchivereader.h>
+#include <zarchive/zarchivewriter.h>
+#include <zstd.h>
 
 TEST_CASE("VersionInfo and module count match Phase 0 architecture", "[phase0][base]") {
   const auto& info = xmetal::base::VersionInfo();
@@ -119,4 +126,36 @@ TEST_CASE("Pinned third_party libraries compile and execute cleanly", "[phase0][
   CHECK(config["project"].value_or(std::string_view{}) == "X-Metal");
   CHECK(config["platform"]["macos_min"].value_or(0) == 27);
   CHECK(config["platform"]["metal_minor"].value_or(0) == 1);
+
+  // 5. zstd (BSD-3-Clause, static)
+  CHECK(xmetal::vfs::ZstdVersionNumber() >= 10507U);
+  CHECK(ZSTD_versionNumber() == xmetal::vfs::ZstdVersionNumber());
+
+  // 6. ZArchive (MIT, static, backed by pinned zstd)
+  std::string archive_bytes;
+  const auto new_file_cb = [](const std::int32_t /*part_index*/, void* /*ctx*/) {};
+  const auto write_data_cb = [](const void* data, std::size_t length, void* ctx) {
+    auto* out = static_cast<std::string*>(ctx);
+    out->append(static_cast<const char*>(data), length);
+  };
+  constexpr std::string_view kPayload = "X-Metal Phase 1 ZArchive + Zstd smoke payload";
+  {
+    ZArchiveWriter writer(new_file_cb, write_data_cb, &archive_bytes);
+    REQUIRE(writer.StartNewFile("hello.txt"));
+    writer.AppendData(kPayload.data(), kPayload.size());
+    writer.Finalize();
+  }
+  REQUIRE(!archive_bytes.empty());
+  auto stream = std::make_unique<std::istringstream>(archive_bytes);
+  std::unique_ptr<ZArchiveReader> reader(ZArchiveReader::OpenFromStream(std::move(stream)));
+  REQUIRE(reader != nullptr);
+  const ZArchiveNodeHandle node = reader->LookUp("hello.txt");
+  REQUIRE(node != ZARCHIVE_INVALID_NODE);
+  REQUIRE(reader->GetFileSize(node) == kPayload.size());
+  std::string round_trip(kPayload.size(), '\0');
+  REQUIRE(reader->ReadFromFile(node, 0U, round_trip.size(), round_trip.data()) == kPayload.size());
+  CHECK(round_trip == kPayload);
+
+  // 7. libmspack (LGPL-2.1, embedded @rpath/libmspack.dylib)
+  CHECK(xmetal::kernel::MspackLibraryVersion() >= 1);
 }

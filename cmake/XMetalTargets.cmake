@@ -117,6 +117,10 @@ function(xmetal_add_executable target_name)
 
   set_target_properties(${target_name} PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+    MACOSX_RPATH ON
+    BUILD_RPATH "@executable_path/../lib;@loader_path/../lib"
+    INSTALL_RPATH "@executable_path/../lib;@loader_path/../lib"
+    BUILD_WITH_INSTALL_RPATH ON
     CXX_STANDARD 23
     CXX_STANDARD_REQUIRED ON
     CXX_EXTENSIONS OFF

@@ -13,3 +13,12 @@
 [submodule "third_party/xbyak_aarch64"]
 	path = third_party/xbyak_aarch64
 	url = https://github.com/fujitsu/xbyak_aarch64.git
+[submodule "third_party/zstd"]
+	path = third_party/zstd
+	url = https://github.com/facebook/zstd.git
+[submodule "third_party/zarchive"]
+	path = third_party/zarchive
+	url = https://github.com/Exzap/ZArchive.git
+[submodule "third_party/libmspack"]
+	path = third_party/libmspack
+	url = https://github.com/kyz/libmspack.git

@@ -101,6 +101,7 @@ targets:
         OTHER_LDFLAGS:
           - "$(inherited)"
           - "-lxmetal_core"
+          - "-lmspack"
           - "-lc++"
       configs:
         Debug:
@@ -116,6 +117,10 @@ targets:
             - "$(inherited)"
             - "$(SRCROOT)/build/macos-arm64-release/lib"
     dependencies:
+      - framework: build/xcode_staged/libmspack.dylib
+        embed: true
+        codeSign: true
+        link: false
       - sdk: Metal.framework
       - sdk: MetalFX.framework
       - sdk: QuartzCore.framework

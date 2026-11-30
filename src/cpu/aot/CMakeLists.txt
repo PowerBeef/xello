@@ -11,4 +11,6 @@ xmetal_add_library(xmetal-cpu-aot
     xmetal::cpu-hir
     xmetal::cpu-ppc
     xmetal::cpu-a64
+  PRIVATE_DEPS
+    zstd::libzstd_static
 )

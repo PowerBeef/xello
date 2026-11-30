@@ -8,5 +8,6 @@
 namespace xmetal::kernel {
 
 std::string_view ModuleName() noexcept;
+int MspackLibraryVersion() noexcept;
 
 }  // namespace xmetal::kernel

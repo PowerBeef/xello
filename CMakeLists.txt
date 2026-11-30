@@ -112,7 +112,101 @@ set_target_properties(xbyak_aarch64 PROPERTIES
   ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib"
 )
 
-# 5. Catch2 v3 (BSL-1.0, test-only -> build/<preset>/test_lib/ so it never enters libxmetal_core.a)
+# 5. zstd (BSD-3-Clause, static -> build/<preset>/lib/libzstd.a)
+set(ZSTD_BUILD_STATIC ON CACHE BOOL "" FORCE)
+set(ZSTD_BUILD_SHARED OFF CACHE BOOL "" FORCE)
+set(ZSTD_BUILD_PROGRAMS OFF CACHE BOOL "" FORCE)
+set(ZSTD_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(ZSTD_BUILD_CONTRIB OFF CACHE BOOL "" FORCE)
+set(ZSTD_BUILD_DEPRECATED OFF CACHE BOOL "" FORCE)
+set(ZSTD_LEGACY_SUPPORT OFF CACHE BOOL "" FORCE)
+set(ZSTD_FRAMEWORK OFF CACHE BOOL "" FORCE)
+add_subdirectory(third_party/zstd/build/cmake SYSTEM EXCLUDE_FROM_ALL)
+add_library(zstd::libzstd_static ALIAS libzstd_static)
+set_target_properties(libzstd_static PROPERTIES
+  POSITION_INDEPENDENT_CODE ON
+  ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib"
+)
+
+# 6. ZArchive (MIT, static -> build/<preset>/lib/libzarchive.a)
+# Wrapped directly so ZArchive links strictly against our pinned offline libzstd_static
+# submodule (never a host Homebrew/vcpkg zstd) and omits the standalone CLI tool.
+add_library(zarchive STATIC
+  third_party/zarchive/src/zarchivewriter.cpp
+  third_party/zarchive/src/zarchivereader.cpp
+  third_party/zarchive/src/sha_256.c
+)
+add_library(ZArchive::zarchive ALIAS zarchive)
+target_include_directories(zarchive SYSTEM PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/third_party/zarchive/include>
+)
+target_link_libraries(zarchive PRIVATE zstd::libzstd_static)
+set_target_properties(zarchive PROPERTIES
+  C_STANDARD 11
+  C_STANDARD_REQUIRED ON
+  C_EXTENSIONS OFF
+  CXX_STANDARD 20
+  CXX_STANDARD_REQUIRED ON
+  CXX_EXTENSIONS OFF
+  POSITION_INDEPENDENT_CODE ON
+  ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib"
+)
+
+# 7. libmspack (LGPL-2.1, SHARED -> build/<preset>/lib/libmspack.dylib)
+# Per ADR-1 & ADR-4, libmspack MUST be built strictly as a dynamic library with
+# @rpath/libmspack.dylib install name and embedded/signed in X-Metal.app/Contents/Frameworks/
+# (NEVER merged into libxmetal_core.a). Wrapped cleanly with zero upstream modifications.
+add_library(mspack SHARED
+  third_party/libmspack/libmspack/mspack/system.c
+  third_party/libmspack/libmspack/mspack/cabc.c
+  third_party/libmspack/libmspack/mspack/cabd.c
+  third_party/libmspack/libmspack/mspack/chmc.c
+  third_party/libmspack/libmspack/mspack/chmd.c
+  third_party/libmspack/libmspack/mspack/hlpc.c
+  third_party/libmspack/libmspack/mspack/hlpd.c
+  third_party/libmspack/libmspack/mspack/litc.c
+  third_party/libmspack/libmspack/mspack/litd.c
+  third_party/libmspack/libmspack/mspack/kwajc.c
+  third_party/libmspack/libmspack/mspack/kwajd.c
+  third_party/libmspack/libmspack/mspack/szddc.c
+  third_party/libmspack/libmspack/mspack/szddd.c
+  third_party/libmspack/libmspack/mspack/oabc.c
+  third_party/libmspack/libmspack/mspack/oabd.c
+  third_party/libmspack/libmspack/mspack/lzxc.c
+  third_party/libmspack/libmspack/mspack/lzxd.c
+  third_party/libmspack/libmspack/mspack/mszipc.c
+  third_party/libmspack/libmspack/mspack/mszipd.c
+  third_party/libmspack/libmspack/mspack/qtmc.c
+  third_party/libmspack/libmspack/mspack/qtmd.c
+  third_party/libmspack/libmspack/mspack/lzssd.c
+  third_party/libmspack/libmspack/mspack/crc32.c
+)
+add_library(mspack::mspack ALIAS mspack)
+target_include_directories(mspack SYSTEM PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/third_party/libmspack/libmspack>
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/third_party/libmspack/libmspack/mspack>
+)
+target_compile_definitions(mspack PRIVATE
+  HAVE_INTTYPES_H=1
+  HAVE_LIMITS_H=1
+  HAVE_FSEEKO=1
+  HAVE_TOWLOWER=1
+  SIZEOF_OFF_T=8
+)
+set_target_properties(mspack PROPERTIES
+  OUTPUT_NAME "mspack"
+  C_STANDARD 11
+  C_STANDARD_REQUIRED ON
+  C_EXTENSIONS ON
+  POSITION_INDEPENDENT_CODE ON
+  MACOSX_RPATH ON
+  INSTALL_NAME_DIR "@rpath"
+  BUILD_WITH_INSTALL_RPATH ON
+  BUILD_WITH_INSTALL_NAME_DIR ON
+  LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib"
+)
+
+# 8. Catch2 v3 (BSL-1.0, test-only -> build/<preset>/test_lib/ so it never enters libxmetal_core.a)
 if(XMETAL_BUILD_TESTS)
   set(CATCH_INSTALL_DOCS OFF CACHE BOOL "" FORCE)
   set(CATCH_INSTALL_EXTRAS OFF CACHE BOOL "" FORCE)

@@ -49,6 +49,8 @@ trap 'rm -f "${TMP_INPUTS}" "${TMP_OUTPUTS}"' EXIT
 
 cat > "${TMP_OUTPUTS}" <<'EOF'
 $(SRCROOT)/build/$(XMETAL_CMAKE_PRESET)/lib/libxmetal_core.a
+$(SRCROOT)/build/$(XMETAL_CMAKE_PRESET)/lib/libmspack.dylib
+$(SRCROOT)/build/xcode_staged/libmspack.dylib
 EOF
 
 if [[ ! -f "${INPUTS_FILE}" ]] || ! cmp -s "${TMP_INPUTS}" "${INPUTS_FILE}"; then
