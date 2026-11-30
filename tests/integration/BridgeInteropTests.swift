@@ -187,4 +187,29 @@ nonisolated final class BridgeInteropTests: XCTestCase {
     XCTAssertNotEqual(xmetal_engine_set_keyboard_key(nil, 0x06, 1), 0)
     XCTAssertNotEqual(xmetal_engine_set_guide_button_callback(nil, nil, nil), 0)
   }
+
+  func testPhase8PerformanceBridgeAPIs() throws {
+    let engine = try XCTUnwrap(xmetal_engine_create())
+    defer { xmetal_engine_destroy(engine) }
+
+    var perf = XMetalPerformanceTelemetry()
+    XCTAssertEqual(xmetal_engine_get_performance_telemetry(engine, &perf), 0)
+    XCTAssertEqual(perf.aot_enabled, 1)
+    XCTAssertEqual(perf.aot_gameplay_wx_toggles, 0)
+
+    XCTAssertEqual(xmetal_engine_set_upscaler_mode(engine, XMETAL_UPSCALER_MODE_NONE), 0)
+    XCTAssertEqual(xmetal_engine_set_frame_interpolation(engine, 1), 0)
+    XCTAssertEqual(xmetal_engine_set_hdr_edr(engine, 0), 0)
+    XCTAssertEqual(xmetal_engine_set_target_fps(engine, 60), 0)
+    XCTAssertEqual(xmetal_engine_get_performance_telemetry(engine, &perf), 0)
+    XCTAssertEqual(perf.upscaler_mode, UInt8(XMETAL_UPSCALER_MODE_NONE.rawValue))
+    XCTAssertEqual(perf.frame_interpolation_enabled, 1)
+    XCTAssertEqual(perf.hdr_edr_enabled, 0)
+    XCTAssertEqual(perf.target_fps, 60)
+
+    XCTAssertNotEqual(xmetal_engine_get_performance_telemetry(nil, &perf), 0)
+    XCTAssertNotEqual(xmetal_engine_set_target_fps(engine, 999), 0)
+    XCTAssertNotEqual(xmetal_engine_attach_metal_layer(nil, nil), 0)
+    XCTAssertNotEqual(xmetal_engine_detach_metal_layer(nil), 0)
+  }
 }

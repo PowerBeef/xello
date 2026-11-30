@@ -5,11 +5,13 @@
 
 #include "xmetal/gpu/common/command_processor.h"
 #include "xmetal/gpu/common/graphics_system.h"
+#include "xmetal/gpu/metal4/display_link.h"
 #include "xmetal/gpu/metal4/edram_manager.h"
 #include "xmetal/gpu/metal4/edram_rov.h"
 #include "xmetal/gpu/metal4/mesh_pipeline.h"
 #include "xmetal/gpu/metal4/metal4_barrier_tracker.h"
 #include "xmetal/gpu/metal4/metal4_context.h"
+#include "xmetal/gpu/metal4/metalfx_presenter.h"
 #include "xmetal/gpu/metal4/pipeline_cache.h"
 #include "xmetal/gpu/metal4/texture_cache.h"
 
@@ -53,6 +55,11 @@ struct Metal4GraphicsConfig {
   EdramRovConfig edram_rov_config{};
   MeshPipelineManagerConfig mesh_pipeline_config{};
   TextureCacheConfig texture_cache_config{};
+  MetalFxPresenterConfig metalfx_config{};
+  DisplayLinkConfig display_link_config{};
+  DisplayLayerConfig display_layer_config{};
+  std::uint32_t title_id = 0U;
+  std::filesystem::path shader_cache_dir;
   std::optional<std::uint64_t> capture_frame;
   std::filesystem::path capture_output_path;
 };
@@ -91,6 +98,17 @@ struct Metal4GraphicsStats {
   EdramTierPolicyStats edram_tier_policy{};
   MeshPipelineStats mesh_pipeline{};
   TextureCacheStats textures{};
+  // Phase 8 MetalFX 4.1, 120 Hz ProMotion VRR & Native EDR/HDR telemetry
+  MetalFxPresenterStats metalfx{};
+  DisplayLinkStats display_link{};
+  UpscalerMode upscaler_mode = UpscalerMode::kSpatial;
+  bool frame_interpolation_enabled = false;
+  bool hdr_edr_enabled = true;
+  bool hdr_edr_active = false;
+  bool supports_neural_accelerators = false;
+  bool layer_attached = false;
+  std::uint32_t target_fps = 120U;
+  float max_edr_headroom = 1.0F;
 };
 
 // Native Apple Silicon Metal 4.1 graphics backend implementing BOTH IGraphicsSystem and
@@ -167,6 +185,30 @@ class Metal4GraphicsSystem final : public xmetal::gpu::IGraphicsSystem,
   [[nodiscard]] const MeshPipelineManager* mesh_pipeline_manager() const noexcept;
   [[nodiscard]] TextureCache* texture_cache() noexcept;
   [[nodiscard]] const TextureCache* texture_cache() const noexcept;
+  [[nodiscard]] MetalFxPresenter* metalfx_presenter() noexcept;
+  [[nodiscard]] const MetalFxPresenter* metalfx_presenter() const noexcept;
+  [[nodiscard]] Metal4DisplayLink* display_link() noexcept;
+  [[nodiscard]] const Metal4DisplayLink* display_link() const noexcept;
+
+  // Phase 8 Persistent MTL4Archive Shader Cache controls:
+  [[nodiscard]] bool OpenTitleShaderArchive(std::uint32_t title_id,
+                                            const std::filesystem::path& cache_dir = {});
+  [[nodiscard]] bool FlushTitleShaderArchiveAsync();
+  [[nodiscard]] bool FlushTitleShaderArchiveSync(std::string* error_out = nullptr);
+
+  // Phase 8 MetalFX 4.1, 120 Hz ProMotion VRR & Native EDR/HDR presentation controls:
+  [[nodiscard]] bool AttachPresentationLayer(void* ca_metal_layer);
+  void DetachPresentationLayer();
+  [[nodiscard]] bool HasAttachedPresentationLayer() const noexcept;
+
+  void SetUpscalerMode(UpscalerMode mode);
+  [[nodiscard]] UpscalerMode GetUpscalerMode() const noexcept;
+  void SetFrameInterpolationEnabled(bool enabled);
+  [[nodiscard]] bool IsFrameInterpolationEnabled() const noexcept;
+  void SetHdrEdrEnabled(bool enabled);
+  [[nodiscard]] bool IsHdrEdrEnabled() const noexcept;
+  void SetTargetFps(std::uint32_t target_fps);
+  [[nodiscard]] std::uint32_t GetTargetFps() const noexcept;
 
   // Phase 7 Two-Tier eDRAM & zero-copy UMA memexport controls:
   // Evaluates/commits render-pass tier selection through EdramTierPolicy and records

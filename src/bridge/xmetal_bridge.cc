@@ -6,8 +6,10 @@
 #include "xmetal/apu/audio_system.h"
 #include "xmetal/base/host_telemetry.h"
 #include "xmetal/base/version.h"
+#include "xmetal/gpu/metal4/metalfx_presenter.h"
 #include "xmetal/hid/mac_input_system.h"
 #include "xmetal/runtime/emulator.h"
+#include "xmetal/runtime/telemetry.h"
 
 #include <algorithm>
 #include <cstring>
@@ -104,13 +106,16 @@ int32_t xmetal_query_host_telemetry(XMetalHostTelemetry* out_telemetry) {
 XMetalEngine* xmetal_engine_create(void) {
   auto emulator = std::make_unique<xmetal::runtime::Emulator>();
   xmetal::runtime::EmulatorConfig cfg{};
-  cfg.gpu_backend = xmetal::runtime::GpuBackendKind::kNull;
+  cfg.gpu_backend = xmetal::runtime::GpuBackendKind::kMetal4;
   cfg.audio_backend = xmetal::runtime::AudioBackendKind::kAuhal;
   cfg.input_backend = xmetal::runtime::InputBackendKind::kGameController;
   cfg.enable_vblank_thread = false;
   cfg.enable_audio_pump = false;
   if (!emulator->Initialize(cfg)) {
-    return nullptr;
+    cfg.gpu_backend = xmetal::runtime::GpuBackendKind::kNull;
+    if (!emulator->Initialize(cfg)) {
+      return nullptr;
+    }
   }
 
   auto* engine = new (std::nothrow) XMetalEngine{};
@@ -318,6 +323,115 @@ int32_t xmetal_engine_set_guide_button_callback(XMetalEngine* engine,
       cb(user_index, pressed ? 1U : 0U, ud);
     }
   });
+  return 0;
+}
+
+int32_t xmetal_engine_get_performance_telemetry(const XMetalEngine* engine,
+                                                XMetalPerformanceTelemetry* out_telemetry) {
+  if (engine == nullptr || engine->emulator == nullptr || !engine->emulator->IsInitialized() ||
+      out_telemetry == nullptr) {
+    return -1;
+  }
+
+  const xmetal::runtime::TelemetrySnapshot snap = engine->emulator->CaptureTelemetry();
+  std::memset(out_telemetry, 0, sizeof(*out_telemetry));
+  out_telemetry->aot_warm_load_ms = snap.aot_warm_load_ms;
+  out_telemetry->shader_archive_load_ms = snap.shader_archive_load_ms;
+  out_telemetry->metalfx_last_spatial_gpu_ms = snap.metalfx_last_spatial_gpu_ms;
+  out_telemetry->metalfx_last_temporal_gpu_ms = snap.metalfx_last_temporal_gpu_ms;
+  out_telemetry->metalfx_last_interpolation_gpu_ms = snap.metalfx_last_interpolation_gpu_ms;
+  out_telemetry->display_link_frame_interval_ms = snap.display_link_frame_interval_ms;
+  out_telemetry->aot_warm_loaded_functions = snap.aot_warm_loaded_functions;
+  out_telemetry->aot_active_functions = snap.aot_active_functions;
+  out_telemetry->aot_background_compiled_functions = snap.aot_background_compiled_functions;
+  out_telemetry->aot_warm_boot_wx_toggles = snap.aot_warm_boot_wx_toggles;
+  out_telemetry->aot_gameplay_wx_toggles = snap.aot_gameplay_wx_toggles;
+  out_telemetry->aot_smc_invalidations = snap.aot_smc_invalidations;
+  out_telemetry->shader_archive_lookup_compiles = snap.shader_archive_lookup_compiles;
+  out_telemetry->shader_archive_flush_count = snap.shader_archive_flush_count;
+  out_telemetry->shader_archive_bytes_on_disk = snap.shader_archive_bytes_on_disk;
+  out_telemetry->shader_archive_corrupt_recoveries = snap.shader_archive_corrupt_recoveries;
+  out_telemetry->metalfx_spatial_passes = snap.metalfx_spatial_passes;
+  out_telemetry->metalfx_temporal_passes = snap.metalfx_temporal_passes;
+  out_telemetry->metalfx_interpolation_passes = snap.metalfx_interpolation_passes;
+  out_telemetry->display_link_callbacks = snap.display_link_callbacks;
+  out_telemetry->display_link_frames_presented = snap.display_link_frames_presented;
+  out_telemetry->target_fps = snap.target_fps;
+  out_telemetry->max_edr_headroom = snap.max_edr_headroom;
+  out_telemetry->aot_enabled = snap.aot_enabled ? 1U : 0U;
+  out_telemetry->aot_warm_cache_loaded = snap.aot_warm_cache_loaded ? 1U : 0U;
+  out_telemetry->shader_archive_enabled = snap.shader_archive_enabled ? 1U : 0U;
+  out_telemetry->shader_archive_loaded = snap.shader_archive_loaded ? 1U : 0U;
+  out_telemetry->upscaler_mode = snap.upscaler_mode;
+  out_telemetry->frame_interpolation_enabled = snap.frame_interpolation_enabled ? 1U : 0U;
+  out_telemetry->hdr_edr_enabled = snap.hdr_edr_enabled ? 1U : 0U;
+  out_telemetry->hdr_edr_active = snap.hdr_edr_active ? 1U : 0U;
+  out_telemetry->supports_neural_accelerators = snap.supports_neural_accelerators ? 1U : 0U;
+  out_telemetry->layer_attached = snap.layer_attached ? 1U : 0U;
+  return 0;
+}
+
+int32_t xmetal_engine_set_upscaler_mode(XMetalEngine* engine, XMetalUpscalerMode mode) {
+  if (engine == nullptr || engine->emulator == nullptr || !engine->emulator->IsInitialized()) {
+    return -1;
+  }
+  xmetal::gpu::metal4::UpscalerMode cpp_mode = xmetal::gpu::metal4::UpscalerMode::kSpatial;
+  switch (mode) {
+    case XMETAL_UPSCALER_MODE_NONE:
+      cpp_mode = xmetal::gpu::metal4::UpscalerMode::kNone;
+      break;
+    case XMETAL_UPSCALER_MODE_SPATIAL:
+      cpp_mode = xmetal::gpu::metal4::UpscalerMode::kSpatial;
+      break;
+    case XMETAL_UPSCALER_MODE_TEMPORAL:
+      cpp_mode = xmetal::gpu::metal4::UpscalerMode::kTemporal;
+      break;
+    default:
+      return -1;
+  }
+  engine->emulator->SetUpscalerMode(cpp_mode);
+  return 0;
+}
+
+int32_t xmetal_engine_set_frame_interpolation(XMetalEngine* engine, uint8_t enabled) {
+  if (engine == nullptr || engine->emulator == nullptr || !engine->emulator->IsInitialized()) {
+    return -1;
+  }
+  engine->emulator->SetFrameInterpolationEnabled(enabled != 0U);
+  return 0;
+}
+
+int32_t xmetal_engine_set_hdr_edr(XMetalEngine* engine, uint8_t enabled) {
+  if (engine == nullptr || engine->emulator == nullptr || !engine->emulator->IsInitialized()) {
+    return -1;
+  }
+  engine->emulator->SetHdrEdrEnabled(enabled != 0U);
+  return 0;
+}
+
+int32_t xmetal_engine_set_target_fps(XMetalEngine* engine, uint32_t target_fps) {
+  if (engine == nullptr || engine->emulator == nullptr || !engine->emulator->IsInitialized()) {
+    return -1;
+  }
+  if (target_fps > 240U) {
+    return -1;
+  }
+  engine->emulator->SetTargetFps(target_fps);
+  return 0;
+}
+
+int32_t xmetal_engine_attach_metal_layer(XMetalEngine* engine, void* ca_metal_layer) {
+  if (engine == nullptr || engine->emulator == nullptr || !engine->emulator->IsInitialized()) {
+    return -1;
+  }
+  return engine->emulator->AttachPresentationLayer(ca_metal_layer) ? 0 : -1;
+}
+
+int32_t xmetal_engine_detach_metal_layer(XMetalEngine* engine) {
+  if (engine == nullptr || engine->emulator == nullptr || !engine->emulator->IsInitialized()) {
+    return -1;
+  }
+  engine->emulator->DetachPresentationLayer();
   return 0;
 }
 

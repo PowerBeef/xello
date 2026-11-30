@@ -36,6 +36,15 @@ int32_t xmetal_engine_set_guide_button_callback(XMetalEngine* engine,
                                                 XMetalGuideButtonCallback callback,
                                                 void* user_data);
 
+int32_t xmetal_engine_get_performance_telemetry(const XMetalEngine* engine,
+                                                XMetalPerformanceTelemetry* out_telemetry);
+int32_t xmetal_engine_set_upscaler_mode(XMetalEngine* engine, XMetalUpscalerMode mode);
+int32_t xmetal_engine_set_frame_interpolation(XMetalEngine* engine, uint8_t enabled);
+int32_t xmetal_engine_set_hdr_edr(XMetalEngine* engine, uint8_t enabled);
+int32_t xmetal_engine_set_target_fps(XMetalEngine* engine, uint32_t target_fps);
+int32_t xmetal_engine_attach_metal_layer(XMetalEngine* engine, void* ca_metal_layer);
+int32_t xmetal_engine_detach_metal_layer(XMetalEngine* engine);
+
 #ifdef __cplusplus
 }
 #endif

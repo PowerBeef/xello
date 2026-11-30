@@ -328,7 +328,16 @@ struct Metal4GraphicsSystem::Impl {
   EdramRovEngine edram_rov_engine;
   MeshPipelineManager mesh_pipeline_manager;
   TextureCache texture_cache;
+  MetalFxPresenter metalfx_presenter;
+  Metal4DisplayLink display_link;
   std::unique_ptr<CommandProcessor> command_processor;
+
+  // Phase 8 presentation state (guarded by state_mutex).
+  UpscalerMode upscaler_mode = UpscalerMode::kSpatial;
+  bool frame_interpolation_enabled = false;
+  bool hdr_edr_enabled = true;
+  std::uint32_t target_fps = 120U;
+  DisplayLayerConfig active_layer_config{};
 
   // Protected render-thread / backend command execution mutex (guards OnDraw/OnSwap/Resize).
   mutable std::mutex render_mutex;
@@ -1608,7 +1617,19 @@ struct Metal4GraphicsSystem::Impl {
 Metal4GraphicsSystem::Metal4GraphicsSystem(Metal4GraphicsConfig config)
     : impl_(std::make_unique<Impl>()) {
   RegisterEdramModeCVar();
+  RegisterShaderCacheCVars();
+  RegisterMetalFxCVars();
   impl_->config = std::move(config);
+
+  const MetalFxCVarSettings cvar_fx = GetMetalFxCVarSettings();
+  impl_->upscaler_mode = ParseUpscalerMode(cvar_fx.upscaler);
+  impl_->frame_interpolation_enabled = cvar_fx.frame_interpolation;
+  impl_->hdr_edr_enabled = cvar_fx.hdr_edr;
+  impl_->target_fps =
+      (cvar_fx.target_fps <= 0) ? 0U : static_cast<std::uint32_t>(cvar_fx.target_fps);
+  impl_->active_layer_config = impl_->config.display_layer_config;
+  impl_->active_layer_config.request_hdr_edr = impl_->hdr_edr_enabled;
+
   impl_->rt_width = std::clamp(impl_->config.default_width, k_min_rt_dim, k_max_rt_dim);
   impl_->rt_height = std::clamp(impl_->config.default_height, k_min_rt_dim, k_max_rt_dim);
   impl_->display_mode.width = impl_->rt_width;
@@ -1621,6 +1642,8 @@ bool Metal4GraphicsSystem::Initialize(xmetal::memory::Memory* memory) {
   XMETAL_SIGNPOST_SCOPE(xmetal::base::LogCategory::kGpu, "metal4_graphics_initialize");
 
   RegisterEdramModeCVar();
+  RegisterShaderCacheCVars();
+  RegisterMetalFxCVars();
 
   if (impl_->initialized.load(std::memory_order_acquire)) {
     Shutdown();
@@ -1642,12 +1665,28 @@ bool Metal4GraphicsSystem::Initialize(xmetal::memory::Memory* memory) {
   cache_cfg.enable_async_specialization =
       impl_->config.enable_async_specialization && !gpu_capture_enabled;
   cache_cfg.enable_rgb_vfetch_texture_buffers = impl_->config.enable_rgb_vfetch_texture_buffers;
+  cache_cfg.title_id = impl_->config.title_id;
+  cache_cfg.shader_cache_dir = impl_->config.shader_cache_dir;
   if (!impl_->pipeline_cache.Initialize(&impl_->context, cache_cfg)) {
     impl_->context.Shutdown();
     return false;
   }
 
+  MetalFxPresenterConfig fx_cfg = impl_->config.metalfx_config;
+  {
+    std::scoped_lock lock(impl_->state_mutex);
+    fx_cfg.upscaler_mode = impl_->upscaler_mode;
+    fx_cfg.enable_frame_interpolation = impl_->frame_interpolation_enabled;
+    fx_cfg.enable_hdr_edr = impl_->hdr_edr_enabled;
+  }
+  if (!impl_->metalfx_presenter.Initialize(&impl_->context, fx_cfg)) {
+    XMETAL_LOG_WARN(xmetal::base::LogCategory::kGpu,
+                    "Metal4GraphicsSystem: MetalFxPresenter init failed; continuing without "
+                    "MetalFX acceleration");
+  }
+
   if (!impl_->edram_manager.Initialize(&impl_->context, memory, impl_->config.edram_config)) {
+    impl_->metalfx_presenter.Shutdown();
     impl_->pipeline_cache.Shutdown();
     impl_->context.Shutdown();
     return false;
@@ -1677,6 +1716,7 @@ bool Metal4GraphicsSystem::Initialize(xmetal::memory::Memory* memory) {
     impl_->mesh_pipeline_manager.Shutdown();
     impl_->edram_rov_engine.Shutdown();
     impl_->edram_manager.Shutdown();
+    impl_->metalfx_presenter.Shutdown();
     impl_->pipeline_cache.Shutdown();
     impl_->context.Shutdown();
     return false;
@@ -1799,7 +1839,9 @@ void Metal4GraphicsSystem::Shutdown() {
     }
   }
 
+  impl_->display_link.Detach();
   impl_->command_processor.reset();
+  impl_->metalfx_presenter.Shutdown();
   impl_->mesh_pipeline_manager.Shutdown();
   impl_->edram_rov_engine.Shutdown();
   impl_->texture_cache.Shutdown();
@@ -2583,6 +2625,135 @@ const TextureCache* Metal4GraphicsSystem::texture_cache() const noexcept {
   return &impl_->texture_cache;
 }
 
+MetalFxPresenter* Metal4GraphicsSystem::metalfx_presenter() noexcept {
+  return &impl_->metalfx_presenter;
+}
+
+const MetalFxPresenter* Metal4GraphicsSystem::metalfx_presenter() const noexcept {
+  return &impl_->metalfx_presenter;
+}
+
+Metal4DisplayLink* Metal4GraphicsSystem::display_link() noexcept { return &impl_->display_link; }
+
+const Metal4DisplayLink* Metal4GraphicsSystem::display_link() const noexcept {
+  return &impl_->display_link;
+}
+
+bool Metal4GraphicsSystem::OpenTitleShaderArchive(std::uint32_t title_id,
+                                                  const std::filesystem::path& cache_dir) {
+  if (!impl_->initialized.load(std::memory_order_acquire) ||
+      !impl_->pipeline_cache.IsInitialized()) {
+    return false;
+  }
+  return impl_->pipeline_cache.OpenTitleArchive(title_id, cache_dir);
+}
+
+bool Metal4GraphicsSystem::FlushTitleShaderArchiveAsync() {
+  if (!impl_->initialized.load(std::memory_order_acquire) ||
+      !impl_->pipeline_cache.IsInitialized()) {
+    return false;
+  }
+  return impl_->pipeline_cache.FlushTitleArchiveAsync();
+}
+
+bool Metal4GraphicsSystem::FlushTitleShaderArchiveSync(std::string* error_out) {
+  if (!impl_->initialized.load(std::memory_order_acquire) ||
+      !impl_->pipeline_cache.IsInitialized()) {
+    if (error_out != nullptr) {
+      *error_out = "Metal4GraphicsSystem is not initialized";
+    }
+    return false;
+  }
+  return impl_->pipeline_cache.FlushTitleArchiveSync(error_out);
+}
+
+bool Metal4GraphicsSystem::AttachPresentationLayer(void* ca_metal_layer) {
+  DisplayLinkConfig link_cfg{};
+  DisplayLayerConfig layer_cfg{};
+  {
+    std::scoped_lock lock(impl_->state_mutex);
+    link_cfg = impl_->config.display_link_config;
+    link_cfg.frame_rate_range = FrameRateRangeConfig::ClampedForTargetFps(impl_->target_fps);
+    layer_cfg = impl_->active_layer_config;
+    layer_cfg.request_hdr_edr = impl_->hdr_edr_enabled;
+    layer_cfg.display_max_edr_headroom = QuerySystemMaxEdrHeadroom();
+    impl_->active_layer_config = layer_cfg;
+  }
+  Metal4Context* ctx = impl_->context.IsInitialized() ? &impl_->context : nullptr;
+  return impl_->display_link.AttachToMetalLayer(ca_metal_layer, ctx, link_cfg, layer_cfg);
+}
+
+void Metal4GraphicsSystem::DetachPresentationLayer() { impl_->display_link.Detach(); }
+
+bool Metal4GraphicsSystem::HasAttachedPresentationLayer() const noexcept {
+  return impl_->display_link.HasAttachedLayer();
+}
+
+void Metal4GraphicsSystem::SetUpscalerMode(UpscalerMode mode) {
+  {
+    std::scoped_lock lock(impl_->state_mutex);
+    impl_->upscaler_mode = mode;
+  }
+  MetalFxPresenterConfig fx_cfg = impl_->metalfx_presenter.Config();
+  fx_cfg.upscaler_mode = mode;
+  impl_->metalfx_presenter.SetConfig(fx_cfg);
+}
+
+UpscalerMode Metal4GraphicsSystem::GetUpscalerMode() const noexcept {
+  std::scoped_lock lock(impl_->state_mutex);
+  return impl_->upscaler_mode;
+}
+
+void Metal4GraphicsSystem::SetFrameInterpolationEnabled(bool enabled) {
+  {
+    std::scoped_lock lock(impl_->state_mutex);
+    impl_->frame_interpolation_enabled = enabled;
+  }
+  MetalFxPresenterConfig fx_cfg = impl_->metalfx_presenter.Config();
+  fx_cfg.enable_frame_interpolation = enabled;
+  impl_->metalfx_presenter.SetConfig(fx_cfg);
+}
+
+bool Metal4GraphicsSystem::IsFrameInterpolationEnabled() const noexcept {
+  std::scoped_lock lock(impl_->state_mutex);
+  return impl_->frame_interpolation_enabled;
+}
+
+void Metal4GraphicsSystem::SetHdrEdrEnabled(bool enabled) {
+  DisplayLayerConfig layer_cfg{};
+  {
+    std::scoped_lock lock(impl_->state_mutex);
+    impl_->hdr_edr_enabled = enabled;
+    impl_->active_layer_config.request_hdr_edr = enabled;
+    impl_->active_layer_config.display_max_edr_headroom = QuerySystemMaxEdrHeadroom();
+    layer_cfg = impl_->active_layer_config;
+  }
+  MetalFxPresenterConfig fx_cfg = impl_->metalfx_presenter.Config();
+  fx_cfg.enable_hdr_edr = enabled;
+  impl_->metalfx_presenter.SetConfig(fx_cfg);
+  if (impl_->display_link.HasAttachedLayer()) {
+    (void)impl_->display_link.ReconfigureLayer(layer_cfg);
+  }
+}
+
+bool Metal4GraphicsSystem::IsHdrEdrEnabled() const noexcept {
+  std::scoped_lock lock(impl_->state_mutex);
+  return impl_->hdr_edr_enabled;
+}
+
+void Metal4GraphicsSystem::SetTargetFps(std::uint32_t target_fps) {
+  {
+    std::scoped_lock lock(impl_->state_mutex);
+    impl_->target_fps = target_fps;
+  }
+  impl_->display_link.SetTargetFps(target_fps);
+}
+
+std::uint32_t Metal4GraphicsSystem::GetTargetFps() const noexcept {
+  std::scoped_lock lock(impl_->state_mutex);
+  return impl_->target_fps;
+}
+
 EdramTierDecision Metal4GraphicsSystem::BeginEdramPassTier(
     const EdramPassDesc& pass_desc) noexcept {
   std::scoped_lock lock(impl_->render_mutex);
@@ -2870,6 +3041,20 @@ Metal4GraphicsStats Metal4GraphicsSystem::Stats() const noexcept {
   stats.edram_tier_policy = impl_->edram_rov_engine.tier_policy().Stats();
   stats.mesh_pipeline = impl_->mesh_pipeline_manager.Stats();
   stats.textures = impl_->texture_cache.Stats();
+  stats.metalfx = impl_->metalfx_presenter.Stats();
+  stats.display_link = impl_->display_link.Stats();
+  const ResolvedDisplayLayerConfig resolved_layer = impl_->display_link.LayerConfig();
+  {
+    std::scoped_lock lock(impl_->state_mutex);
+    stats.upscaler_mode = impl_->upscaler_mode;
+    stats.frame_interpolation_enabled = impl_->frame_interpolation_enabled;
+    stats.hdr_edr_enabled = impl_->hdr_edr_enabled;
+    stats.target_fps = impl_->target_fps;
+  }
+  stats.hdr_edr_active = resolved_layer.edr_active;
+  stats.max_edr_headroom = resolved_layer.effective_max_edr_headroom;
+  stats.supports_neural_accelerators = impl_->metalfx_presenter.supports_neural_accelerators();
+  stats.layer_attached = impl_->display_link.HasAttachedLayer();
   return stats;
 }
 

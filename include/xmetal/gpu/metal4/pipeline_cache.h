@@ -19,6 +19,70 @@
 namespace xmetal::gpu::metal4 {
 
 class Metal4Context;
+struct Metal4HardwareCapabilities;
+
+// =============================================================================
+// Phase 8 Wave 8A: Persistent Metal 4.1 Shader Archive Helpers & CVars (Pure C++23)
+// =============================================================================
+
+// Registers persistent shader cache CVars in CVarRegistry::Instance() (idempotent):
+//   - gpu.shader_cache_enabled (bool, default true)
+//   - gpu.shader_cache_dir     (string, default "" -> ~/Library/Caches/com.xmetal.emulator/shaders)
+void RegisterShaderCacheCVars();
+
+// Returns true when `gpu.shader_cache_enabled` is enabled (defaults to true if unregistered).
+[[nodiscard]] bool IsShaderCacheEnabled() noexcept;
+
+// Returns the default macOS per-user shader cache directory:
+//   ~/Library/Caches/com.xmetal.emulator/shaders
+[[nodiscard]] std::filesystem::path DefaultShaderCacheDirectory();
+
+// Resolves the effective shader cache directory with precedence:
+//   explicit_override_dir > CVar `gpu.shader_cache_dir` > DefaultShaderCacheDirectory().
+// Expands a leading "~/" segment when present.
+[[nodiscard]] std::filesystem::path ResolveShaderCacheDirectory(
+    const std::filesystem::path& explicit_override_dir = {});
+
+// Maps probed Apple Silicon capabilities to a deterministic GPU-generation tag
+// ("apple11" M6 / "apple10" M5 / "apple9" M3-M4 / "unknown") so persisted MTL4Archive binaries
+// never collide across Apple Silicon GPU generations.
+[[nodiscard]] std::string_view DetectGpuFamilyTag(const Metal4HardwareCapabilities& caps) noexcept;
+
+// Probes the live default Metal device (when available) and returns its GPU family tag.
+[[nodiscard]] std::string_view DetectRuntimeGpuFamilyTag() noexcept;
+
+// Builds the deterministic per-TitleID shader archive path:
+//   <cache_dir>/<TITLE_ID_HEX8>_<gpu_family_tag>.mtl4archive
+[[nodiscard]] std::filesystem::path BuildShaderArchivePath(const std::filesystem::path& cache_dir,
+                                                           std::uint32_t title_id,
+                                                           std::string_view gpu_family_tag);
+
+// Pre-flight inspection status for an on-disk `.mtl4archive` file.
+enum class ShaderArchiveFileStatus : std::uint8_t {
+  kNotFound = 0,
+  kValidCandidate = 1,
+  kNotRegularFile = 2,
+  kTooSmall = 3,
+  kInvalidHeader = 4,
+  kIoError = 5,
+};
+
+struct ShaderArchiveInspection {
+  ShaderArchiveFileStatus status = ShaderArchiveFileStatus::kNotFound;
+  std::uint64_t file_size_bytes = 0U;
+  std::string detail;
+};
+
+// Pure C++23 pre-flight validator for an on-disk `.mtl4archive` file.
+// Catches missing files, directories, truncated (< 64 B) files, all-zero/all-0xFF headers, and
+// non-Metal plain-text garbage before handing the file to MTLDevice::newArchiveWithURL:error:.
+[[nodiscard]] ShaderArchiveInspection InspectShaderArchiveFile(
+    const std::filesystem::path& archive_path) noexcept;
+
+// Removes a corrupt/truncated/incompatible `.mtl4archive` regular file cleanly on disk (never
+// deletes directories). Returns true if the corrupt file was removed.
+[[nodiscard]] bool RemoveCorruptShaderArchiveFile(const std::filesystem::path& archive_path,
+                                                  std::string_view reason = {}) noexcept;
 
 // Result of compiling a single MSL 4.1 source string live via MTL4Compiler.
 struct Msl4CompileReport {
@@ -102,6 +166,10 @@ struct PipelineCacheConfig {
   bool enable_pipeline_serializer = true;
   bool enable_rgb_vfetch_texture_buffers = true;
   std::filesystem::path archive_lookup_path;
+  // Optional per-TitleID persistent archive auto-open during Initialize() when
+  // archive_lookup_path is empty and title_id != 0.
+  std::uint32_t title_id = 0U;
+  std::filesystem::path shader_cache_dir;
 };
 
 struct PipelineCacheStats {
@@ -117,6 +185,16 @@ struct PipelineCacheStats {
   double p95_library_ms = 0.0;
   double median_cold_pso_ms = 0.0;
   double p95_cold_pso_ms = 0.0;
+
+  // Phase 8 Wave 8A: Persistent MTL4Archive / MTL4PipelineDataSetSerializer telemetry.
+  bool archive_enabled = false;
+  bool archive_loaded = false;
+  double archive_load_ms = 0.0;
+  std::uint64_t archive_lookup_enabled_compiles = 0U;
+  std::uint64_t archive_flush_count = 0U;
+  std::uint64_t archive_bytes_on_disk = 0U;
+  std::uint64_t archive_corrupt_recoveries = 0U;
+  std::string archive_path;
 };
 
 // Asynchronous MTL4Compiler pipeline cache implementing Metal 4.1's unspecialized-first
@@ -184,7 +262,39 @@ class PipelineCache {
   // hot-path polling in Metal4GraphicsSystem::OnDraw).
   [[nodiscard]] std::uint64_t SpecializationGeneration() const noexcept;
 
-  // Flushes captured pipeline binaries to an on-disk MTL4Archive (when serializer is enabled).
+  // Opens (or prepares) the persistent per-TitleID MTL4Archive session:
+  //   <resolved_cache_dir>/<TITLE_ID_HEX8>_<gpu_family_tag>.mtl4archive
+  // Attaches MTL4PipelineDataSetSerializer (CaptureBinaries | CaptureDescriptors) to MTL4Compiler,
+  // loads any existing archive via MTLDevice::newArchiveWithURL:error: into
+  // MTL4CompilerTaskOptions.lookupArchives, and automatically logs + removes corrupt/incompatible
+  // files before proceeding cleanly with cold compilation.
+  [[nodiscard]] bool OpenTitleArchive(std::uint32_t title_id,
+                                      const std::filesystem::path& optional_cache_dir = {});
+
+  // Joins any pending background specializations/flushes, optionally flushes newly harvested
+  // binaries atomically to disk, and releases the active title's MTL4Archive lookup state.
+  void CloseTitleArchive(bool flush_before_close = true);
+
+  // Synchronously flushes harvested binaries to the active title `.mtl4archive` via temp-file +
+  // atomic POSIX rename(). Joins pending background specializations first so specialized PSOs are
+  // included in the flushed archive.
+  [[nodiscard]] bool FlushTitleArchiveSync(std::string* error_out = nullptr);
+
+  // Dispatches an asynchronous atomic flush of harvested binaries onto a serial QOS_CLASS_UTILITY
+  // Efficiency-core queue. Joined cleanly during CloseTitleArchive() and Shutdown().
+  [[nodiscard]] bool FlushTitleArchiveAsync();
+
+  // Blocks until all queued FlushTitleArchiveAsync() tasks complete.
+  void WaitForPendingArchiveFlushes();
+
+  // Active per-TitleID shader archive state accessors.
+  [[nodiscard]] std::uint32_t ActiveTitleId() const noexcept;
+  [[nodiscard]] std::filesystem::path ActiveArchivePath() const;
+  [[nodiscard]] std::string_view ActiveGpuFamilyTag() const noexcept;
+  [[nodiscard]] bool HasLoadedArchive() const noexcept;
+
+  // Flushes captured pipeline binaries to an explicit on-disk MTL4Archive via atomic temp-file +
+  // POSIX rename() (when serializer is enabled).
   [[nodiscard]] bool FlushArchiveToPath(const std::filesystem::path& output_path,
                                         std::string* error_out = nullptr) const;
 

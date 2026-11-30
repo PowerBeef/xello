@@ -131,6 +131,7 @@ targets:
         embed: true
         codeSign: true
         link: false
+      - sdk: CoreGraphics.framework
       - sdk: Metal.framework
       - sdk: MetalFX.framework
       - sdk: QuartzCore.framework

@@ -9,6 +9,10 @@
 #include <cstdint>
 #include <string>
 
+namespace xmetal::cpu::aot {
+class AotCacheManager;
+}  // namespace xmetal::cpu::aot
+
 namespace xmetal::gpu {
 class IGraphicsSystem;
 }  // namespace xmetal::gpu
@@ -55,6 +59,45 @@ struct TelemetrySnapshot {
   double input_poll_max_us = 0.0;
   xmetal::hid::GuideButtonAction guide_button_action = xmetal::hid::GuideButtonAction::kUnknown;
 
+  // Live Phase 8 Tier-2 AOT cache telemetry (populated when AotCacheManager is attached).
+  bool aot_enabled = false;
+  bool aot_warm_cache_loaded = false;
+  std::uint64_t aot_warm_loaded_functions = 0U;
+  std::uint64_t aot_active_functions = 0U;
+  std::uint64_t aot_background_compiled_functions = 0U;
+  std::uint64_t aot_warm_boot_wx_toggles = 0U;
+  std::uint64_t aot_gameplay_wx_toggles = 0U;
+  std::uint64_t aot_smc_invalidations = 0U;
+  double aot_warm_load_ms = 0.0;
+
+  // Live Phase 8 Persistent MTL4Archive shader cache telemetry.
+  bool shader_archive_enabled = false;
+  bool shader_archive_loaded = false;
+  double shader_archive_load_ms = 0.0;
+  std::uint64_t shader_archive_lookup_compiles = 0U;
+  std::uint64_t shader_archive_flush_count = 0U;
+  std::uint64_t shader_archive_bytes_on_disk = 0U;
+  std::uint64_t shader_archive_corrupt_recoveries = 0U;
+
+  // Live Phase 8 MetalFX 4.1, 120 Hz ProMotion VRR & Native EDR/HDR telemetry.
+  std::uint8_t upscaler_mode = 1U;  // 0=none, 1=spatial, 2=temporal
+  bool frame_interpolation_enabled = false;
+  bool hdr_edr_enabled = true;
+  bool hdr_edr_active = false;
+  bool supports_neural_accelerators = false;
+  bool layer_attached = false;
+  std::uint32_t target_fps = 120U;
+  float max_edr_headroom = 1.0F;
+  std::uint64_t metalfx_spatial_passes = 0U;
+  std::uint64_t metalfx_temporal_passes = 0U;
+  std::uint64_t metalfx_interpolation_passes = 0U;
+  double metalfx_last_spatial_gpu_ms = 0.0;
+  double metalfx_last_temporal_gpu_ms = 0.0;
+  double metalfx_last_interpolation_gpu_ms = 0.0;
+  std::uint64_t display_link_callbacks = 0U;
+  std::uint64_t display_link_frames_presented = 0U;
+  double display_link_frame_interval_ms = 0.0;
+
   [[nodiscard]] constexpr bool operator==(const TelemetrySnapshot&) const noexcept = default;
 };
 
@@ -88,12 +131,14 @@ class TelemetryCollector {
   void SetUnimplementedOrdinals(std::uint64_t count) noexcept;
   void IncrementUnimplementedOrdinals(std::uint64_t delta = 1U) noexcept;
 
-  // Captures an atomic TelemetrySnapshot; when graphics, audio, or input pointers are supplied,
-  // pulls live swap_count / vblank_count / APU / HID metrics directly from those subsystems.
+  // Captures an atomic TelemetrySnapshot; when graphics, audio, input, or aot_cache pointers are
+  // supplied, pulls live swap_count / vblank_count / APU / HID / Phase 8 metrics directly from
+  // those subsystems.
   [[nodiscard]] TelemetrySnapshot Capture(
       const xmetal::gpu::IGraphicsSystem* graphics = nullptr,
       const xmetal::apu::IAudioSystem* audio = nullptr,
-      const xmetal::hid::IInputSystem* input = nullptr) const noexcept;
+      const xmetal::hid::IInputSystem* input = nullptr,
+      const xmetal::cpu::aot::AotCacheManager* aot_cache = nullptr) const noexcept;
 
  private:
   std::atomic<std::uint32_t> title_id_{0U};

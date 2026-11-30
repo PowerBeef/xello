@@ -11,11 +11,16 @@
 #include "xmetal/base/version.h"
 #include "xmetal/cpu/a64/a64_backend.h"
 #include "xmetal/cpu/a64/module_info.h"
+#include "xmetal/cpu/aot/aot_cache_manager.h"
+#include "xmetal/cpu/aot/aot_format.h"
 #include "xmetal/cpu/aot/module_info.h"
 #include "xmetal/cpu/hir/module_info.h"
 #include "xmetal/cpu/ppc/module_info.h"
 #include "xmetal/gpu/common/graphics_system.h"
+#include "xmetal/gpu/metal4/display_link.h"
 #include "xmetal/gpu/metal4/metal4_graphics_system.h"
+#include "xmetal/gpu/metal4/metalfx_presenter.h"
+#include "xmetal/gpu/metal4/pipeline_cache.h"
 #include "xmetal/gpu/ucode/module_info.h"
 #include "xmetal/hid/gamepad_mapping.h"
 #include "xmetal/hid/input_system.h"
@@ -65,6 +70,49 @@ namespace fs = std::filesystem;
   return {buf};
 }
 
+[[nodiscard]] bool ParseSha256Hex(std::string_view hex,
+                                  std::array<std::uint8_t, 32>* out) noexcept {
+  if (out == nullptr || hex.size() != 64U) {
+    return false;
+  }
+  const auto hex_nibble = [](char ch) noexcept -> int {
+    if (ch >= '0' && ch <= '9') {
+      return ch - '0';
+    }
+    if (ch >= 'a' && ch <= 'f') {
+      return 10 + (ch - 'a');
+    }
+    if (ch >= 'A' && ch <= 'F') {
+      return 10 + (ch - 'A');
+    }
+    return -1;
+  };
+  for (std::size_t i = 0U; i < 32U; ++i) {
+    const int hi = hex_nibble(hex[i * 2U]);
+    const int lo = hex_nibble(hex[(i * 2U) + 1U]);
+    if (hi < 0 || lo < 0) {
+      return false;
+    }
+    const auto hi_u = static_cast<unsigned int>(hi);
+    const auto lo_u = static_cast<unsigned int>(lo);
+    (*out)[i] = static_cast<std::uint8_t>((hi_u << 4U) | lo_u);
+  }
+  return true;
+}
+
+[[nodiscard]] std::array<std::uint8_t, 32> DeriveModuleSha256(
+    const kernel::XexModule& mod) noexcept {
+  std::array<std::uint8_t, 32> digest{};
+  if (ParseSha256Hex(mod.headers().sha256_hex, &digest)) {
+    return digest;
+  }
+  const std::array<std::uint32_t, 5U> fallback_words = {
+      mod.title_id(), mod.media_id(), mod.entry_point(), mod.base_address(), mod.mapped_size(),
+  };
+  return cpu::aot::ComputeSha256(std::span<const std::uint8_t>(
+      reinterpret_cast<const std::uint8_t*>(fallback_words.data()), sizeof(fallback_words)));
+}
+
 [[nodiscard]] std::string FindPrimaryXexVfsPath(const vfs::VirtualFileSystem& vfs,
                                                 const vfs::VfsDevice* device) {
   if (vfs.ResolvePath(R"(game:\default.xex)") != nullptr) {
@@ -106,8 +154,27 @@ bool Emulator::Initialize(const EmulatorConfig& config) {
   config_ = config;
   title_launched_ = false;
   dlc_packages_found_ = 0U;
+  resolve_calls_since_enqueue_.store(0U, std::memory_order_relaxed);
   patcher_.Clear();
   telemetry_.Reset();
+
+  // Register Phase 8 Tier-2 AOT, Persistent Shader Archive, and MetalFX/VRR/EDR CVars.
+  cpu::aot::RegisterAotCVars();
+  gpu::metal4::RegisterShaderCacheCVars();
+  gpu::metal4::RegisterMetalFxCVars();
+
+  {
+    const gpu::metal4::MetalFxCVarSettings fx_cvars = gpu::metal4::GetMetalFxCVarSettings();
+    std::scoped_lock lock(presentation_mutex_);
+    upscaler_mode_ = gpu::metal4::ParseUpscalerMode(fx_cvars.upscaler);
+    frame_interpolation_enabled_ = fx_cvars.frame_interpolation;
+    hdr_edr_enabled_ = fx_cvars.hdr_edr;
+    target_fps_ = (fx_cvars.target_fps <= 0) ? 0U : static_cast<std::uint32_t>(fx_cvars.target_fps);
+    hdr_edr_active_ = false;
+    layer_attached_ = false;
+    max_edr_headroom_ = gpu::metal4::QuerySystemMaxEdrHeadroom();
+    attached_metal_layer_ = nullptr;
+  }
 
   // 1. Initialize 512 MiB UMA guest memory + 4 GiB VA layout.
   memory_ = std::make_unique<memory::Memory>();
@@ -132,6 +199,19 @@ bool Emulator::Initialize(const EmulatorConfig& config) {
     return false;
   }
 
+  // 3b. Initialize Tier-2 Persistent Background AOT Cache (QOS_CLASS_UTILITY Efficiency cores).
+  cpu::aot::AotCacheConfig aot_cfg = cpu::aot::AotCacheConfig::FromCVars();
+  if (!config_.enable_aot_cache) {
+    aot_cfg.enabled = false;
+  }
+  if (!config_.aot_cache_dir.empty()) {
+    aot_cfg.cache_dir = config_.aot_cache_dir;
+  }
+  if (!aot_cache_.Initialize(a64_backend_.get(), aot_cfg)) {
+    XMETAL_LOG_WARN(base::LogCategory::kRuntime,
+                    "Emulator failed to initialize AotCacheManager; continuing with Tier-1 JIT");
+  }
+
   a64_backend_->SetTrapHandler([](cpu::ppc::PPCContext* /*ctx*/, std::uint32_t trap_code) {
     XMETAL_LOG_WARN(base::LogCategory::kKernel,
                     "Guest PPC trap instruction executed (word=0x{:08X})", trap_code);
@@ -153,6 +233,7 @@ bool Emulator::Initialize(const EmulatorConfig& config) {
     } else {
       gpu::metal4::Metal4GraphicsConfig metal4_cfg{};
       metal4_cfg.enable_vblank_thread = config_.enable_vblank_thread;
+      metal4_cfg.shader_cache_dir = config_.shader_cache_dir;
       auto& cvars = base::CVarRegistry::Instance();
       if (const auto cap_frame = cvars.Get<std::int64_t>("gpu.capture_frame");
           cap_frame.has_value() && *cap_frame >= 0) {
@@ -221,6 +302,23 @@ bool Emulator::Initialize(const EmulatorConfig& config) {
     return false;
   }
 
+  // Wrap lazy JIT resolution to feed Tier-2 AOT CFG profiling (zero lock contention on hot path).
+  if (aot_cache_.IsInitialized()) {
+    a64_backend_->SetResolveCallback([this](std::uint32_t guest_addr) -> void* {
+      if (kernel_state_ == nullptr) {
+        return nullptr;
+      }
+      void* host_code = kernel_state_->ResolveAndCompileGuestFunction(guest_addr);
+      if (host_code != nullptr && !kernel_state_->hle_dispatcher().IsThunkAddress(guest_addr)) {
+        (void)aot_cache_.RecordFunctionEntry(guest_addr);
+        if ((resolve_calls_since_enqueue_.fetch_add(1U, std::memory_order_relaxed) & 15U) == 15U) {
+          (void)aot_cache_.EnqueueHotFunctions(16U);
+        }
+      }
+      return host_code;
+    });
+  }
+
   // 6. Register complete HLE export suites (xboxkrnl.exe, xam.xex, xbdm.xex).
   kernel::xboxkrnl::RegisterXboxkrnlExports(*kernel_state_);
 
@@ -268,19 +366,26 @@ void Emulator::Shutdown() {
   const bool has_any_subsystem = initialized_.load(std::memory_order_acquire) ||
                                  kernel_state_ != nullptr || audio_system_ != nullptr ||
                                  graphics_system_ != nullptr || input_system_ != nullptr ||
-                                 a64_backend_ != nullptr || vfs_ != nullptr || memory_ != nullptr;
+                                 aot_cache_.IsInitialized() || a64_backend_ != nullptr ||
+                                 vfs_ != nullptr || memory_ != nullptr;
   if (!has_any_subsystem) {
     return;
   }
 
   // Deterministic strict reverse-order teardown guaranteeing 0 leaked threads/handles/objects:
   // KernelState (joins all guest/timer/DPC threads & resets ObjectTable/XamState)
-  // -> xboxkrnl host state cleanup -> Audio -> Graphics -> Input -> A64Backend -> VFS -> Memory.
+  // -> xboxkrnl host state cleanup -> Audio -> Graphics (flushes MTL4Archive & detaches
+  // DisplayLink) -> Input -> AotCacheManager (joins Efficiency-core worker & flushes .xmaot)
+  // -> A64Backend -> VFS -> Memory.
   if (kernel_state_ != nullptr) {
     kernel::xam::ShutdownXam(*kernel_state_);
     kernel_state_->Shutdown();
     kernel::xboxkrnl::ShutdownXboxkrnlExports(*kernel_state_);
     kernel_state_.reset();
+  }
+
+  if (a64_backend_ != nullptr && a64_backend_->IsInitialized()) {
+    a64_backend_->SetResolveCallback({});
   }
 
   if (audio_system_ != nullptr) {
@@ -298,6 +403,10 @@ void Emulator::Shutdown() {
     input_system_.reset();
   }
 
+  if (aot_cache_.IsInitialized()) {
+    aot_cache_.Shutdown();
+  }
+
   if (a64_backend_ != nullptr) {
     a64_backend_->Shutdown();
     a64_backend_.reset();
@@ -308,6 +417,13 @@ void Emulator::Shutdown() {
   if (memory_ != nullptr) {
     memory_->Shutdown();
     memory_.reset();
+  }
+
+  {
+    std::scoped_lock lock(presentation_mutex_);
+    layer_attached_ = false;
+    hdr_edr_active_ = false;
+    attached_metal_layer_ = nullptr;
   }
 
   patcher_.Clear();
@@ -536,12 +652,53 @@ BootReport Emulator::ExecuteLoadedTitle(kernel::XexModule* primary_module, std::
   telemetry_.Reset(primary_module->title_id(), primary_module->media_id());
   telemetry_.SetAppliedPatches(patch_res.patches_applied, patch_res.bytes_written);
 
+  // 2b. Phase 8 Tier-2 AOT Cache (.pdata registration + single-shot MAP_JIT warm-boot load) &
+  //     Persistent Metal 4.1 Shader Archive open.
+  if (aot_cache_.IsInitialized()) {
+    std::vector<cpu::aot::PdataFunctionRange> pdata_ranges;
+    for (const auto& mod : kernel_state_->module_manager().modules()) {
+      pdata_ranges.reserve(pdata_ranges.size() + mod->pdata_functions().size());
+      for (const kernel::PdataFunction& fn : mod->pdata_functions()) {
+        if (fn.begin_address != 0U && fn.end_address > fn.begin_address) {
+          pdata_ranges.push_back(cpu::aot::PdataFunctionRange{
+              .start_addr = fn.begin_address,
+              .end_addr = fn.end_address,
+          });
+        }
+      }
+    }
+    if (!pdata_ranges.empty()) {
+      aot_cache_.RegisterPdataFunctions(pdata_ranges);
+    }
+
+    const std::array<std::uint8_t, 32> xex_sha256 = DeriveModuleSha256(*primary_module);
+    const cpu::aot::AotLoadResult warm_res = aot_cache_.TryLoadWarmCache(xex_sha256);
+    report.aot_warm_cache_loaded = warm_res.ok;
+    report.aot_warm_loaded_functions = warm_res.loaded_function_count;
+    report.aot_warm_load_ms = warm_res.warm_load_ms;
+  }
+
+  auto* metal4_gfx = dynamic_cast<gpu::metal4::Metal4GraphicsSystem*>(graphics_system_.get());
+  if (metal4_gfx != nullptr && primary_module->title_id() != 0U) {
+    (void)metal4_gfx->OpenTitleShaderArchive(primary_module->title_id(), config_.shader_cache_dir);
+    if (const gpu::metal4::PipelineCache* pcache = metal4_gfx->pipeline_cache();
+        pcache != nullptr) {
+      const gpu::metal4::PipelineCacheStats pstats = pcache->Stats();
+      report.shader_archive_loaded = pstats.archive_loaded;
+      report.shader_archive_load_ms = pstats.archive_load_ms;
+    }
+  }
+
   if (primary_module->entry_point() == 0U) {
     report.elapsed_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start)
             .count();
     report.stop_reason = "no_entry_point";
     return report;
+  }
+
+  if (aot_cache_.IsInitialized()) {
+    (void)aot_cache_.RecordFunctionEntry(primary_module->entry_point());
   }
 
   // Snapshot pre-launch compiled function count (excludes pre-compiled HLE stubs).
@@ -636,6 +793,13 @@ BootReport Emulator::ExecuteLoadedTitle(kernel::XexModule* primary_module, std::
   main_thread->Join();
   main_thread.Reset();
 
+  if (aot_cache_.IsInitialized()) {
+    (void)aot_cache_.EnqueueHotFunctions(32U);
+  }
+  if (metal4_gfx != nullptr) {
+    (void)metal4_gfx->FlushTitleShaderArchiveAsync();
+  }
+
   // 6. Populate BootReport & TelemetryCollector.
   const auto t_end = std::chrono::steady_clock::now();
   report.elapsed_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
@@ -703,8 +867,182 @@ BootReport Emulator::ExecuteLoadedTitle(kernel::XexModule* primary_module, std::
   return report;
 }
 
+std::size_t Emulator::InvalidateGuestCodeRange(std::uint32_t guest_addr, std::uint32_t size) {
+  if (size == 0U) {
+    return 0U;
+  }
+  std::size_t invalidated = 0U;
+  if (aot_cache_.IsInitialized()) {
+    invalidated += aot_cache_.InvalidateGuestRange(guest_addr, size);
+  }
+  if (a64_backend_ != nullptr && a64_backend_->IsInitialized()) {
+    invalidated += a64_backend_->InvalidateGuestRange(guest_addr, size);
+  }
+  return invalidated;
+}
+
+void Emulator::SetUpscalerMode(gpu::metal4::UpscalerMode mode) {
+  {
+    std::scoped_lock lock(presentation_mutex_);
+    upscaler_mode_ = mode;
+  }
+  if (auto* metal4 = dynamic_cast<gpu::metal4::Metal4GraphicsSystem*>(graphics_system_.get());
+      metal4 != nullptr) {
+    metal4->SetUpscalerMode(mode);
+  }
+}
+
+gpu::metal4::UpscalerMode Emulator::GetUpscalerMode() const noexcept {
+  if (const auto* metal4 =
+          dynamic_cast<const gpu::metal4::Metal4GraphicsSystem*>(graphics_system_.get());
+      metal4 != nullptr) {
+    return metal4->GetUpscalerMode();
+  }
+  std::scoped_lock lock(presentation_mutex_);
+  return upscaler_mode_;
+}
+
+void Emulator::SetFrameInterpolationEnabled(bool enabled) {
+  {
+    std::scoped_lock lock(presentation_mutex_);
+    frame_interpolation_enabled_ = enabled;
+  }
+  if (auto* metal4 = dynamic_cast<gpu::metal4::Metal4GraphicsSystem*>(graphics_system_.get());
+      metal4 != nullptr) {
+    metal4->SetFrameInterpolationEnabled(enabled);
+  }
+}
+
+bool Emulator::IsFrameInterpolationEnabled() const noexcept {
+  if (const auto* metal4 =
+          dynamic_cast<const gpu::metal4::Metal4GraphicsSystem*>(graphics_system_.get());
+      metal4 != nullptr) {
+    return metal4->IsFrameInterpolationEnabled();
+  }
+  std::scoped_lock lock(presentation_mutex_);
+  return frame_interpolation_enabled_;
+}
+
+void Emulator::SetHdrEdrEnabled(bool enabled) {
+  void* attached_layer = nullptr;
+  {
+    std::scoped_lock lock(presentation_mutex_);
+    hdr_edr_enabled_ = enabled;
+    attached_layer = attached_metal_layer_;
+  }
+  if (auto* metal4 = dynamic_cast<gpu::metal4::Metal4GraphicsSystem*>(graphics_system_.get());
+      metal4 != nullptr) {
+    metal4->SetHdrEdrEnabled(enabled);
+    return;
+  }
+  gpu::metal4::DisplayLayerConfig cfg{};
+  cfg.request_hdr_edr = enabled;
+  cfg.display_max_edr_headroom = gpu::metal4::QuerySystemMaxEdrHeadroom();
+  const gpu::metal4::ResolvedDisplayLayerConfig resolved =
+      (attached_layer != nullptr)
+          ? gpu::metal4::ConfigureMetalLayerForPresentation(attached_layer, nullptr, cfg)
+          : gpu::metal4::ResolveDisplayLayerConfig(cfg);
+  std::scoped_lock lock(presentation_mutex_);
+  hdr_edr_active_ = resolved.edr_active;
+  max_edr_headroom_ = resolved.effective_max_edr_headroom;
+}
+
+bool Emulator::IsHdrEdrEnabled() const noexcept {
+  if (const auto* metal4 =
+          dynamic_cast<const gpu::metal4::Metal4GraphicsSystem*>(graphics_system_.get());
+      metal4 != nullptr) {
+    return metal4->IsHdrEdrEnabled();
+  }
+  std::scoped_lock lock(presentation_mutex_);
+  return hdr_edr_enabled_;
+}
+
+void Emulator::SetTargetFps(std::uint32_t target_fps) {
+  {
+    std::scoped_lock lock(presentation_mutex_);
+    target_fps_ = target_fps;
+  }
+  if (auto* metal4 = dynamic_cast<gpu::metal4::Metal4GraphicsSystem*>(graphics_system_.get());
+      metal4 != nullptr) {
+    metal4->SetTargetFps(target_fps);
+  }
+}
+
+std::uint32_t Emulator::GetTargetFps() const noexcept {
+  if (const auto* metal4 =
+          dynamic_cast<const gpu::metal4::Metal4GraphicsSystem*>(graphics_system_.get());
+      metal4 != nullptr) {
+    return metal4->GetTargetFps();
+  }
+  std::scoped_lock lock(presentation_mutex_);
+  return target_fps_;
+}
+
+bool Emulator::AttachPresentationLayer(void* ca_metal_layer) {
+  if (auto* metal4 = dynamic_cast<gpu::metal4::Metal4GraphicsSystem*>(graphics_system_.get());
+      metal4 != nullptr) {
+    const bool ok = metal4->AttachPresentationLayer(ca_metal_layer);
+    std::scoped_lock lock(presentation_mutex_);
+    attached_metal_layer_ = (ok && ca_metal_layer != nullptr) ? ca_metal_layer : nullptr;
+    layer_attached_ = metal4->HasAttachedPresentationLayer();
+    return ok;
+  }
+
+  gpu::metal4::DisplayLayerConfig cfg{};
+  {
+    std::scoped_lock lock(presentation_mutex_);
+    cfg.request_hdr_edr = hdr_edr_enabled_;
+  }
+  cfg.display_max_edr_headroom = gpu::metal4::QuerySystemMaxEdrHeadroom();
+  const gpu::metal4::ResolvedDisplayLayerConfig resolved =
+      gpu::metal4::ConfigureMetalLayerForPresentation(ca_metal_layer, nullptr, cfg);
+  {
+    std::scoped_lock lock(presentation_mutex_);
+    attached_metal_layer_ = ca_metal_layer;
+    layer_attached_ = (ca_metal_layer != nullptr);
+    hdr_edr_active_ = resolved.edr_active;
+    max_edr_headroom_ = resolved.effective_max_edr_headroom;
+  }
+  return true;
+}
+
+void Emulator::DetachPresentationLayer() {
+  if (auto* metal4 = dynamic_cast<gpu::metal4::Metal4GraphicsSystem*>(graphics_system_.get());
+      metal4 != nullptr) {
+    metal4->DetachPresentationLayer();
+  }
+  std::scoped_lock lock(presentation_mutex_);
+  attached_metal_layer_ = nullptr;
+  layer_attached_ = false;
+  hdr_edr_active_ = false;
+}
+
+bool Emulator::HasAttachedPresentationLayer() const noexcept {
+  if (const auto* metal4 =
+          dynamic_cast<const gpu::metal4::Metal4GraphicsSystem*>(graphics_system_.get());
+      metal4 != nullptr) {
+    return metal4->HasAttachedPresentationLayer();
+  }
+  std::scoped_lock lock(presentation_mutex_);
+  return layer_attached_;
+}
+
 TelemetrySnapshot Emulator::CaptureTelemetry() const noexcept {
-  return telemetry_.Capture(graphics_system_.get(), audio_system_.get(), input_system_.get());
+  TelemetrySnapshot snap =
+      telemetry_.Capture(graphics_system_.get(), audio_system_.get(), input_system_.get(),
+                         aot_cache_.IsInitialized() ? &aot_cache_ : nullptr);
+  if (dynamic_cast<const gpu::metal4::Metal4GraphicsSystem*>(graphics_system_.get()) == nullptr) {
+    std::scoped_lock lock(presentation_mutex_);
+    snap.upscaler_mode = static_cast<std::uint8_t>(upscaler_mode_);
+    snap.frame_interpolation_enabled = frame_interpolation_enabled_;
+    snap.hdr_edr_enabled = hdr_edr_enabled_;
+    snap.hdr_edr_active = hdr_edr_active_;
+    snap.layer_attached = layer_attached_;
+    snap.target_fps = target_fps_;
+    snap.max_edr_headroom = max_edr_headroom_;
+    snap.shader_archive_enabled = gpu::metal4::IsShaderCacheEnabled();
+  }
+  return snap;
 }
 
 std::span<const std::string_view> Emulator::LinkedModules() noexcept {

@@ -4,18 +4,26 @@
 #include "xmetal/gpu/metal4/pipeline_cache.h"
 
 #include "metal4_internal.h"
+#include "xmetal/base/cvar.h"
 #include "xmetal/base/logging.h"
 #include "xmetal/base/profiling.h"
 #include "xmetal/gpu/metal4/metal4_context.h"
 
 #include <dispatch/dispatch.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
+#include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <mutex>
+#include <system_error>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -116,25 +124,264 @@ namespace {
   return out;
 }
 
-[[nodiscard]] bool LooksLikeValidMetalArchive(const std::filesystem::path& path) noexcept {
+constexpr std::string_view k_shader_cache_enabled_cvar = "gpu.shader_cache_enabled";
+constexpr std::string_view k_shader_cache_dir_cvar = "gpu.shader_cache_dir";
+constexpr std::uint64_t k_min_shader_archive_bytes = 64U;
+
+[[nodiscard]] std::filesystem::path ResolveUserHomeDirectory() {
+  if (const char* env_home = std::getenv("HOME"); env_home != nullptr && env_home[0] != '\0') {
+    return std::filesystem::path(env_home);
+  }
+  @autoreleasepool {
+    NSString* ns_home = NSHomeDirectory();
+    if (ns_home != nil && ns_home.length > 0) {
+      const char* utf8 = [ns_home UTF8String];
+      if (utf8 != nullptr && utf8[0] != '\0') {
+        return std::filesystem::path(utf8);
+      }
+    }
+  }
   std::error_code ec;
-  if (!std::filesystem::is_regular_file(path, ec)) {
+  return std::filesystem::temp_directory_path(ec);
+}
+
+[[nodiscard]] std::filesystem::path ExpandHomePrefix(const std::filesystem::path& path) {
+  const std::string raw = path.string();
+  if (raw == "~") {
+    return ResolveUserHomeDirectory();
+  }
+  if (raw.size() >= 2U && raw[0] == '~' && raw[1] == '/') {
+    return ResolveUserHomeDirectory() / raw.substr(2U);
+  }
+  return path;
+}
+
+[[nodiscard]] std::string_view DetectDeviceGpuFamilyTag(id<MTLDevice> device) noexcept {
+  if (device == nil) {
+    return "unknown";
+  }
+  if ([device supportsFamily:MTLGPUFamilyApple11] == YES) {
+    return "apple11";
+  }
+  if ([device supportsFamily:MTLGPUFamilyApple10] == YES) {
+    return "apple10";
+  }
+  if ([device supportsFamily:MTLGPUFamilyApple9] == YES) {
+    return "apple9";
+  }
+  return "unknown";
+}
+
+[[nodiscard]] std::string FormatNsError(NSError* error, std::string_view fallback) {
+  if (error == nil) {
+    return std::string(fallback);
+  }
+  NSString* desc = [NSString stringWithFormat:@"%@ (%ld): %@", error.domain ?: @"NSError",
+                                              static_cast<long>(error.code),
+                                              error.localizedDescription ?: @"(no description)"];
+  const char* utf8 = [desc UTF8String];
+  return (utf8 != nullptr) ? std::string(utf8) : std::string(fallback);
+}
+
+[[nodiscard]] constexpr std::uint64_t Fnv1aMix(std::uint64_t h, std::uint64_t value) noexcept {
+  for (std::uint32_t i = 0U; i < 8U; ++i) {
+    h ^= (value >> (i * 8U)) & 0xFFU;
+    h *= 0x100000001B3ULL;
+  }
+  return h;
+}
+
+[[nodiscard]] constexpr std::uint64_t ComputeDeterministicPipelineStateHash(
+    const RenderPipelineKey& key, bool unspecialized) noexcept {
+  std::uint64_t h = 0xCBF29CE484222325ULL;
+  const std::uint64_t top = static_cast<std::uint64_t>(key.color_target_mask) |
+                            (static_cast<std::uint64_t>(key.sample_count) << 8U) |
+                            (key.rasterization_enabled ? (1ULL << 16U) : 0ULL) |
+                            (key.rov_edram_mode ? (1ULL << 17U) : 0ULL) |
+                            (unspecialized ? (1ULL << 18U) : 0ULL);
+  h = Fnv1aMix(h, top);
+  const std::uint8_t mask = key.rasterization_enabled
+                                ? ((key.color_target_mask != 0U) ? key.color_target_mask : 0x1U)
+                                : 0U;
+  for (std::uint32_t i = 0U; i < 4U; ++i) {
+    if ((mask & (1U << i)) == 0U) {
+      continue;
+    }
+    const ColorAttachmentBlendKey& att = key.attachments[i];
+    std::uint64_t bits = static_cast<std::uint64_t>(att.format) |
+                         (static_cast<std::uint64_t>(att.edram_blend_mode) << 8U);
+    if (!unspecialized) {
+      bits |= (att.blend_enabled ? (1ULL << 16U) : 0ULL) |
+              (static_cast<std::uint64_t>(att.src_rgb) << 17U) |
+              (static_cast<std::uint64_t>(att.dst_rgb) << 23U) |
+              (static_cast<std::uint64_t>(att.rgb_op) << 29U) |
+              (static_cast<std::uint64_t>(att.src_alpha) << 33U) |
+              (static_cast<std::uint64_t>(att.dst_alpha) << 39U) |
+              (static_cast<std::uint64_t>(att.alpha_op) << 45U) |
+              (static_cast<std::uint64_t>(att.write_mask) << 49U);
+    }
+    h = Fnv1aMix(h, bits);
+  }
+  return h;
+}
+
+[[nodiscard]] bool FlushSerializerToPathAtomic(id<MTL4PipelineDataSetSerializer> serializer,
+                                               const std::filesystem::path& output_path,
+                                               std::atomic<std::uint64_t>& tmp_seq,
+                                               std::uint64_t* out_bytes_written,
+                                               std::string* error_out) {
+  if (serializer == nil || output_path.empty()) {
+    if (error_out != nullptr) {
+      *error_out = "Serializer is nil or archive output path is empty";
+    }
     return false;
   }
-  const std::uintmax_t sz = std::filesystem::file_size(path, ec);
-  if (ec || sz < 64U) {
-    return false;
+
+  @autoreleasepool {
+    std::error_code dir_ec;
+    if (output_path.has_parent_path()) {
+      std::filesystem::create_directories(output_path.parent_path(), dir_ec);
+      if (dir_ec) {
+        const std::string msg = "Failed to create shader cache directory '" +
+                                output_path.parent_path().string() + "': " + dir_ec.message();
+        if (error_out != nullptr) {
+          *error_out = msg;
+        }
+        XMETAL_LOG_WARN(xmetal::base::LogCategory::kGpu, "PipelineCache: {}", msg);
+        return false;
+      }
+    }
+
+    const std::uint64_t seq = tmp_seq.fetch_add(1U, std::memory_order_relaxed);
+    const std::string tmp_filename = output_path.filename().string() + ".tmp." +
+                                     std::to_string(static_cast<long long>(::getpid())) + "." +
+                                     std::to_string(seq);
+    const std::filesystem::path tmp_path = output_path.has_parent_path()
+                                               ? (output_path.parent_path() / tmp_filename)
+                                               : std::filesystem::path(tmp_filename);
+
+    NSString* ns_tmp_path = [NSString stringWithUTF8String:tmp_path.string().c_str()];
+    NSURL* tmp_url = [NSURL fileURLWithPath:ns_tmp_path];
+    NSError* error = nil;
+    const BOOL serialized = [serializer serializeAsArchiveAndFlushToURL:tmp_url error:&error];
+    if (serialized == NO) {
+      std::error_code rm_ec;
+      std::filesystem::remove(tmp_path, rm_ec);
+      const std::string err_str = FormatNsError(error, "serializeAsArchiveAndFlushToURL failed");
+      if (error_out != nullptr) {
+        *error_out = err_str;
+      }
+      XMETAL_LOG_WARN(xmetal::base::LogCategory::kGpu,
+                      "PipelineCache: serializeAsArchiveAndFlushToURL('{}') failed: {}",
+                      tmp_path.string(), err_str);
+      return false;
+    }
+
+    std::error_code sz_ec;
+    const bool is_reg = std::filesystem::is_regular_file(tmp_path, sz_ec);
+    const std::uintmax_t file_sz =
+        (!sz_ec && is_reg) ? std::filesystem::file_size(tmp_path, sz_ec) : 0U;
+    if (sz_ec || !is_reg || file_sz == 0U) {
+      std::error_code rm_ec;
+      std::filesystem::remove(tmp_path, rm_ec);
+      const std::string msg =
+          "serializeAsArchiveAndFlushToURL produced an empty or missing archive file";
+      if (error_out != nullptr) {
+        *error_out = msg;
+      }
+      XMETAL_LOG_WARN(xmetal::base::LogCategory::kGpu, "PipelineCache: {} ('{}')", msg,
+                      output_path.string());
+      return false;
+    }
+
+    // Atomic POSIX rename() inside the same parent directory guarantees crash-safe updates and
+    // preserves any existing open mmap/inode held by a loaded MTL4Archive until release.
+    if (::rename(tmp_path.c_str(), output_path.c_str()) != 0) {
+      const int saved_errno = errno;
+      std::error_code rm_ec;
+      std::filesystem::remove(tmp_path, rm_ec);
+      const std::string msg = "Atomic rename('" + tmp_path.string() + "' -> '" +
+                              output_path.string() + "') failed: " + std::strerror(saved_errno);
+      if (error_out != nullptr) {
+        *error_out = msg;
+      }
+      XMETAL_LOG_WARN(xmetal::base::LogCategory::kGpu, "PipelineCache: {}", msg);
+      return false;
+    }
+
+    if (out_bytes_written != nullptr) {
+      *out_bytes_written = static_cast<std::uint64_t>(file_sz);
+    }
+    return true;
   }
-  std::ifstream in(path, std::ios::binary);
-  std::array<std::uint8_t, 4U> magic{};
-  if (!in.read(reinterpret_cast<char*>(magic.data()), static_cast<std::streamsize>(magic.size()))) {
-    return false;
+}
+
+struct LoadedArchiveOutcome {
+  id<MTL4Archive> archive = nil;
+  MTL4CompilerTaskOptions* task_options = nil;
+  bool loaded = false;
+  bool recovered_corrupt = false;
+  double load_ms = 0.0;
+  std::uint64_t bytes_on_disk = 0U;
+};
+
+[[nodiscard]] LoadedArchiveOutcome LoadLookupArchiveFromDisk(
+    id<MTLDevice> device, const std::filesystem::path& archive_path) {
+  LoadedArchiveOutcome out{};
+  if (device == nil || archive_path.empty()) {
+    return out;
   }
-  const bool is_mtlb = (magic[0] == 'M' && magic[1] == 'T' && magic[2] == 'L' && magic[3] == 'B');
-  const bool is_fat_metal =
-      (magic[0] == 0xCBU && magic[1] == 0xFEU && magic[2] == 0xBAU && magic[3] == 0xBEU) ||
-      (magic[0] == 0xCAU && magic[1] == 0xFEU && magic[2] == 0xBAU && magic[3] == 0xBEU);
-  return is_mtlb || is_fat_metal;
+
+  const ShaderArchiveInspection inspection = InspectShaderArchiveFile(archive_path);
+  if (inspection.status == ShaderArchiveFileStatus::kNotFound) {
+    return out;
+  }
+
+  if (inspection.status != ShaderArchiveFileStatus::kValidCandidate) {
+    XMETAL_LOG_WARN(xmetal::base::LogCategory::kGpu,
+                    "PipelineCache: corrupt/invalid MTL4Archive '{}' ({}); removing and falling "
+                    "back to cold compile",
+                    archive_path.string(), inspection.detail);
+    if (inspection.status != ShaderArchiveFileStatus::kNotRegularFile) {
+      (void)RemoveCorruptShaderArchiveFile(archive_path, inspection.detail);
+    }
+    out.recovered_corrupt = true;
+    return out;
+  }
+
+  @autoreleasepool {
+    const auto t0 = std::chrono::steady_clock::now();
+    NSString* ns_path = [NSString stringWithUTF8String:archive_path.string().c_str()];
+    NSURL* url = [NSURL fileURLWithPath:ns_path];
+    NSError* arch_err = nil;
+    id<MTL4Archive> loaded = [device newArchiveWithURL:url error:&arch_err];
+    const auto t1 = std::chrono::steady_clock::now();
+    out.load_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+    if (loaded == nil) {
+      const std::string err_str = FormatNsError(arch_err, "MTLDevice newArchiveWithURL failed");
+      XMETAL_LOG_WARN(xmetal::base::LogCategory::kGpu,
+                      "PipelineCache: could not load MTL4Archive '{}' ({}); removing corrupt/"
+                      "incompatible archive and falling back to cold compile",
+                      archive_path.string(), err_str);
+      (void)RemoveCorruptShaderArchiveFile(archive_path, err_str);
+      out.recovered_corrupt = true;
+      return out;
+    }
+
+    loaded.label = [NSString stringWithUTF8String:archive_path.filename().string().c_str()];
+    MTL4CompilerTaskOptions* opts = [[MTL4CompilerTaskOptions alloc] init];
+    opts.lookupArchives = @[ loaded ];
+    out.archive = loaded;
+    out.task_options = opts;
+    out.loaded = true;
+    out.bytes_on_disk = inspection.file_size_bytes;
+
+    XMETAL_LOG_INFO(xmetal::base::LogCategory::kGpu,
+                    "PipelineCache: loaded persistent MTL4Archive '{}' ({} bytes in {:.2f} ms)",
+                    archive_path.string(), out.bytes_on_disk, out.load_ms);
+    return out;
+  }
 }
 
 [[nodiscard]] double ComputePercentile(std::vector<double> samples, double pct) noexcept {
@@ -276,6 +523,207 @@ struct CachedComputePipelineEntry {
 
 }  // namespace
 
+// =============================================================================
+// Phase 8 Wave 8A: Persistent Metal 4.1 Shader Archive Helpers & CVars
+// =============================================================================
+
+void RegisterShaderCacheCVars() {
+  auto& reg = xmetal::base::CVarRegistry::Instance();
+  (void)reg.Register<bool>("gpu", "shader_cache_enabled", true,
+                           "Enable persistent per-TitleID Metal 4.1 MTL4Archive shader cache");
+  (void)reg.Register<std::string>("gpu", "shader_cache_dir", std::string{},
+                                  "Override directory for per-TitleID .mtl4archive caches "
+                                  "(empty => ~/Library/Caches/com.xmetal.emulator/shaders)");
+}
+
+bool IsShaderCacheEnabled() noexcept {
+  const auto val = xmetal::base::CVarRegistry::Instance().Get<bool>(k_shader_cache_enabled_cvar);
+  return val.value_or(true);
+}
+
+std::filesystem::path DefaultShaderCacheDirectory() {
+  return ResolveUserHomeDirectory() / "Library" / "Caches" / "com.xmetal.emulator" / "shaders";
+}
+
+std::filesystem::path ResolveShaderCacheDirectory(
+    const std::filesystem::path& explicit_override_dir) {
+  if (!explicit_override_dir.empty()) {
+    return ExpandHomePrefix(explicit_override_dir);
+  }
+  const auto cvar_dir =
+      xmetal::base::CVarRegistry::Instance().Get<std::string>(k_shader_cache_dir_cvar);
+  if (cvar_dir.has_value() && !cvar_dir->empty()) {
+    return ExpandHomePrefix(std::filesystem::path(*cvar_dir));
+  }
+  return DefaultShaderCacheDirectory();
+}
+
+std::string_view DetectGpuFamilyTag(const Metal4HardwareCapabilities& caps) noexcept {
+  if (caps.supports_apple11) {
+    return "apple11";
+  }
+  if (caps.supports_apple10) {
+    return "apple10";
+  }
+  if (caps.supports_apple9) {
+    return "apple9";
+  }
+  return "unknown";
+}
+
+std::string_view DetectRuntimeGpuFamilyTag() noexcept {
+  return DetectGpuFamilyTag(ProbeMetal4Capabilities());
+}
+
+std::filesystem::path BuildShaderArchivePath(const std::filesystem::path& cache_dir,
+                                             std::uint32_t title_id,
+                                             std::string_view gpu_family_tag) {
+  std::array<char, 16U> hex_buf{};
+  (void)std::snprintf(hex_buf.data(), hex_buf.size(), "%08X", title_id);
+
+  std::string sanitized_tag;
+  sanitized_tag.reserve(gpu_family_tag.size());
+  for (const char ch : gpu_family_tag) {
+    const unsigned char uch = static_cast<unsigned char>(ch);
+    if (std::isalnum(uch) != 0 || ch == '-' || ch == '_') {
+      sanitized_tag.push_back(static_cast<char>(std::tolower(uch)));
+    }
+  }
+  if (sanitized_tag.empty()) {
+    sanitized_tag = "unknown";
+  }
+
+  const std::string filename = std::string(hex_buf.data()) + "_" + sanitized_tag + ".mtl4archive";
+  if (cache_dir.empty()) {
+    return std::filesystem::path(filename);
+  }
+  return cache_dir / filename;
+}
+
+ShaderArchiveInspection InspectShaderArchiveFile(
+    const std::filesystem::path& archive_path) noexcept {
+  ShaderArchiveInspection out{};
+  if (archive_path.empty()) {
+    out.status = ShaderArchiveFileStatus::kNotFound;
+    out.detail = "empty path";
+    return out;
+  }
+
+  std::error_code ec;
+  const bool exists = std::filesystem::exists(archive_path, ec);
+  if (ec) {
+    out.status = ShaderArchiveFileStatus::kIoError;
+    out.detail = "filesystem exists check failed: " + ec.message();
+    return out;
+  }
+  if (!exists) {
+    out.status = ShaderArchiveFileStatus::kNotFound;
+    return out;
+  }
+
+  const bool is_reg = std::filesystem::is_regular_file(archive_path, ec);
+  if (ec) {
+    out.status = ShaderArchiveFileStatus::kIoError;
+    out.detail = "filesystem regular-file check failed: " + ec.message();
+    return out;
+  }
+  if (!is_reg) {
+    out.status = ShaderArchiveFileStatus::kNotRegularFile;
+    out.detail = "path is not a regular file";
+    return out;
+  }
+
+  const std::uintmax_t sz = std::filesystem::file_size(archive_path, ec);
+  if (ec) {
+    out.status = ShaderArchiveFileStatus::kIoError;
+    out.detail = "filesystem file_size failed: " + ec.message();
+    return out;
+  }
+  out.file_size_bytes = static_cast<std::uint64_t>(sz);
+  if (out.file_size_bytes < k_min_shader_archive_bytes) {
+    out.status = ShaderArchiveFileStatus::kTooSmall;
+    out.detail = "file truncated (< 64 bytes)";
+    return out;
+  }
+
+  std::ifstream in(archive_path, std::ios::binary);
+  if (!in.is_open()) {
+    out.status = ShaderArchiveFileStatus::kIoError;
+    out.detail = "unable to open archive for reading";
+    return out;
+  }
+
+  std::array<std::uint8_t, 16U> header{};
+  if (!in.read(reinterpret_cast<char*>(header.data()),
+               static_cast<std::streamsize>(header.size()))) {
+    out.status = ShaderArchiveFileStatus::kIoError;
+    out.detail = "unable to read archive header bytes";
+    return out;
+  }
+
+  const bool all_zero_magic =
+      (header[0] == 0x00U && header[1] == 0x00U && header[2] == 0x00U && header[3] == 0x00U);
+  const bool all_ff_magic =
+      (header[0] == 0xFFU && header[1] == 0xFFU && header[2] == 0xFFU && header[3] == 0xFFU);
+  if (all_zero_magic || all_ff_magic) {
+    out.status = ShaderArchiveFileStatus::kInvalidHeader;
+    out.detail = "archive header is all-zero or all-0xFF";
+    return out;
+  }
+
+  const bool is_mtl_prefix = (header[0] == 'M' && header[1] == 'T' && header[2] == 'L');
+  const bool is_known_binary_magic =
+      (header[0] == 0xCBU && header[1] == 0xFEU && header[2] == 0xBAU && header[3] == 0xBEU) ||
+      (header[0] == 0xBEU && header[1] == 0xBAU && header[2] == 0xFEU && header[3] == 0xCBU) ||
+      (header[0] == 0xCAU && header[1] == 0xFEU && header[2] == 0xBAU && header[3] == 0xBEU) ||
+      (header[0] == 0xBEU && header[1] == 0xBAU && header[2] == 0xFEU && header[3] == 0xCAU) ||
+      (header[0] == 0xCFU && header[1] == 0xFAU && header[2] == 0xEDU && header[3] == 0xFEU) ||
+      (header[0] == 0xFEU && header[1] == 0xEDU && header[2] == 0xFAU && header[3] == 0xCFU);
+  if (is_mtl_prefix || is_known_binary_magic) {
+    out.status = ShaderArchiveFileStatus::kValidCandidate;
+    return out;
+  }
+
+  bool all_printable_ascii = true;
+  for (const std::uint8_t b : header) {
+    const bool is_ascii_text = (b == '\t' || b == '\n' || b == '\r' || (b >= 0x20U && b <= 0x7EU));
+    if (!is_ascii_text) {
+      all_printable_ascii = false;
+      break;
+    }
+  }
+  if (all_printable_ascii) {
+    out.status = ShaderArchiveFileStatus::kInvalidHeader;
+    out.detail = "plain-text file is not a binary MTL4Archive";
+    return out;
+  }
+
+  out.status = ShaderArchiveFileStatus::kValidCandidate;
+  return out;
+}
+
+bool RemoveCorruptShaderArchiveFile(const std::filesystem::path& archive_path,
+                                    std::string_view reason) noexcept {
+  if (archive_path.empty()) {
+    return false;
+  }
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(archive_path, ec) || ec) {
+    return false;
+  }
+  const bool removed = std::filesystem::remove(archive_path, ec);
+  if (ec || !removed) {
+    XMETAL_LOG_WARN(xmetal::base::LogCategory::kGpu,
+                    "PipelineCache: failed to remove corrupt MTL4Archive '{}' ({}): {}",
+                    archive_path.string(), reason.empty() ? "corrupt" : reason, ec.message());
+    return false;
+  }
+  XMETAL_LOG_WARN(xmetal::base::LogCategory::kGpu,
+                  "PipelineCache: removed corrupt MTL4Archive '{}' ({})", archive_path.string(),
+                  reason.empty() ? "corrupt" : reason);
+  return true;
+}
+
 struct PipelineCache::Impl {
   bool initialized = false;
   PipelineCacheConfig config{};
@@ -286,13 +734,18 @@ struct PipelineCache::Impl {
   id<MTL4Archive> lookup_archive = nil;
   MTL4CompilerTaskOptions* task_options = nil;
 
-  // Efficiency-core QOS_CLASS_UTILITY queue + dispatch group for deterministic shutdown.
+  // Efficiency-core QOS_CLASS_UTILITY queues + dispatch groups for deterministic shutdown.
   dispatch_queue_t utility_queue = nil;
   dispatch_group_t spec_group = nil;
+  dispatch_queue_t flush_queue = nil;
+  dispatch_group_t flush_group = nil;
   std::atomic<bool> shutting_down{false};
   std::atomic<std::uint64_t> specialization_generation{0U};
   std::atomic<std::uint64_t> pending_specializations{0U};
+  mutable std::atomic<std::uint64_t> flush_tmp_seq{0U};
 
+  // Lock ordering invariant: if both are acquired, ALWAYS acquire flush_mutex before mutex.
+  mutable std::mutex flush_mutex;
   mutable std::mutex mutex;
   std::unordered_map<std::uint64_t, CompiledShaderEntry> shaders;
   std::unordered_map<ShaderVariantKey, CompiledShaderEntry, ShaderVariantKeyHash> shader_variants;
@@ -307,6 +760,21 @@ struct PipelineCache::Impl {
   std::vector<id<MTLRenderPipelineState>> handle_table;
   std::vector<id<MTLComputePipelineState>> compute_handle_table;
 
+  // Persistent per-TitleID shader archive state & telemetry.
+  std::string_view gpu_family_tag = "unknown";
+  std::uint32_t active_title_id = 0U;
+  std::filesystem::path active_archive_path;
+  bool archive_enabled = false;
+  bool archive_loaded = false;
+  double archive_load_ms = 0.0;
+  mutable std::uint64_t archive_lookup_enabled_compiles = 0U;
+  mutable std::uint64_t archive_flush_count = 0U;
+  mutable std::uint64_t archive_bytes_on_disk = 0U;
+  std::uint64_t archive_corrupt_recoveries = 0U;
+  std::string archive_path_str;
+  std::uint64_t pipelines_harvested_in_serializer = 0U;
+  mutable std::uint64_t pipelines_harvested_at_last_flush = 0U;
+
   // Compile telemetry.
   std::uint64_t compiled_shaders = 0U;
   std::uint64_t compiled_unspecialized_psos = 0U;
@@ -317,6 +785,45 @@ struct PipelineCache::Impl {
   std::uint64_t compile_failures = 0U;
   std::vector<double> library_compile_ms;
   std::vector<double> cold_pso_compile_ms;
+
+  struct CompilerBundle {
+    id<MTL4Compiler> compiler = nil;
+    id<MTL4PipelineDataSetSerializer> serializer = nil;
+  };
+
+  static CompilerBundle CreateCompilerBundle(id<MTLDevice> device, bool attach_serializer) {
+    CompilerBundle bundle{};
+    if (device == nil) {
+      return bundle;
+    }
+
+    MTL4CompilerDescriptor* comp_desc = [[MTL4CompilerDescriptor alloc] init];
+    comp_desc.label = @"XMetal-MTL4Compiler";
+
+    if (attach_serializer) {
+      MTL4PipelineDataSetSerializerDescriptor* ser_desc =
+          [[MTL4PipelineDataSetSerializerDescriptor alloc] init];
+      // macOS 27.2.1 quirk: serializeAsArchiveAndFlushToURL: fails when CaptureDescriptors is
+      // OR'd with CaptureBinaries; use CaptureBinaries only for binary MTL4Archive persistence.
+      ser_desc.configuration = MTL4PipelineDataSetSerializerConfigurationCaptureBinaries;
+      bundle.serializer = [device newPipelineDataSetSerializerWithDescriptor:ser_desc];
+      if (bundle.serializer == nil) {
+        XMETAL_LOG_WARN(xmetal::base::LogCategory::kGpu,
+                        "PipelineCache: newPipelineDataSetSerializerWithDescriptor returned nil");
+      }
+      comp_desc.pipelineDataSetSerializer = bundle.serializer;
+    }
+
+    NSError* error = nil;
+    bundle.compiler = [device newCompilerWithDescriptor:comp_desc error:&error];
+    if (bundle.compiler == nil) {
+      XMETAL_LOG_ERROR(xmetal::base::LogCategory::kGpu,
+                       "PipelineCache: newCompilerWithDescriptor failed: {}",
+                       FormatNsError(error, "unknown"));
+      bundle.serializer = nil;
+    }
+    return bundle;
+  }
 
   std::uint64_t RegisterPipelineHandleLocked(id<MTLRenderPipelineState> pso) {
     handle_table.push_back(pso);
@@ -393,9 +900,11 @@ struct PipelineCache::Impl {
     }
 
     const char* tag = key.rov_edram_mode ? "RovPSO" : (unspecialized ? "UnspecPSO" : "SpecPSO");
-    desc.label = [NSString stringWithFormat:@"XMetal-%s-VS%016llX-PS%016llX", tag,
+    const std::uint64_t state_hash = ComputeDeterministicPipelineStateHash(key, unspecialized);
+    desc.label = [NSString stringWithFormat:@"XMetal-%s-VS%016llX-PS%016llX-S%016llX", tag,
                                             static_cast<unsigned long long>(key.vs_hash),
-                                            static_cast<unsigned long long>(key.ps_hash)];
+                                            static_cast<unsigned long long>(key.ps_hash),
+                                            static_cast<unsigned long long>(state_hash)];
     return desc;
   }
 };
@@ -406,6 +915,8 @@ PipelineCache::~PipelineCache() { Shutdown(); }
 
 bool PipelineCache::Initialize(Metal4Context* context, const PipelineCacheConfig& config) {
   XMETAL_SIGNPOST_SCOPE(xmetal::base::LogCategory::kGpu, "metal4_pipeline_cache_init");
+
+  RegisterShaderCacheCVars();
 
   if (impl_->initialized) {
     Shutdown();
@@ -425,60 +936,57 @@ bool PipelineCache::Initialize(Metal4Context* context, const PipelineCacheConfig
     impl_->shutting_down.store(false, std::memory_order_release);
     impl_->specialization_generation.store(0U, std::memory_order_relaxed);
     impl_->pending_specializations.store(0U, std::memory_order_relaxed);
+    impl_->gpu_family_tag = DetectDeviceGpuFamilyTag(device);
 
-    MTL4CompilerDescriptor* comp_desc = [[MTL4CompilerDescriptor alloc] init];
-    comp_desc.label = @"XMetal-MTL4Compiler";
+    const bool enable_serializer = config.enable_pipeline_serializer && IsShaderCacheEnabled();
+    impl_->archive_enabled = enable_serializer;
+    impl_->archive_loaded = false;
+    impl_->archive_load_ms = 0.0;
+    impl_->archive_bytes_on_disk = 0U;
+    impl_->archive_path_str.clear();
+    impl_->active_title_id = 0U;
+    impl_->active_archive_path.clear();
+    impl_->pipelines_harvested_in_serializer = 0U;
+    impl_->pipelines_harvested_at_last_flush = 0U;
 
-    if (config.enable_pipeline_serializer) {
-      MTL4PipelineDataSetSerializerDescriptor* ser_desc =
-          [[MTL4PipelineDataSetSerializerDescriptor alloc] init];
-      ser_desc.configuration = MTL4PipelineDataSetSerializerConfigurationCaptureBinaries;
-      impl_->serializer = [device newPipelineDataSetSerializerWithDescriptor:ser_desc];
-      comp_desc.pipelineDataSetSerializer = impl_->serializer;
-    }
-
-    NSError* error = nil;
-    impl_->compiler = [device newCompilerWithDescriptor:comp_desc error:&error];
-    if (impl_->compiler == nil) {
-      XMETAL_LOG_ERROR(xmetal::base::LogCategory::kGpu,
-                       "PipelineCache: newCompilerWithDescriptor failed: {}",
-                       error != nil ? [[error localizedDescription] UTF8String] : "unknown");
+    Impl::CompilerBundle bundle = Impl::CreateCompilerBundle(device, enable_serializer);
+    if (bundle.compiler == nil) {
       Shutdown();
       return false;
     }
+    impl_->compiler = bundle.compiler;
+    impl_->serializer = bundle.serializer;
 
-    if (!config.archive_lookup_path.empty() &&
-        std::filesystem::exists(config.archive_lookup_path)) {
-      if (!LooksLikeValidMetalArchive(config.archive_lookup_path)) {
-        XMETAL_LOG_WARN(xmetal::base::LogCategory::kGpu,
-                        "PipelineCache: ignoring invalid/corrupt MTL4Archive '{}'",
-                        config.archive_lookup_path.string());
-      } else {
-        NSString* ns_path =
-            [NSString stringWithUTF8String:config.archive_lookup_path.string().c_str()];
-        NSURL* url = [NSURL fileURLWithPath:ns_path];
-        NSError* arch_err = nil;
-        impl_->lookup_archive = [device newArchiveWithURL:url error:&arch_err];
-        if (impl_->lookup_archive != nil) {
-          impl_->task_options = [[MTL4CompilerTaskOptions alloc] init];
-          impl_->task_options.lookupArchives = @[ impl_->lookup_archive ];
-        } else {
-          XMETAL_LOG_WARN(
-              xmetal::base::LogCategory::kGpu, "PipelineCache: could not load MTL4Archive '{}': {}",
-              config.archive_lookup_path.string(),
-              arch_err != nil ? [[arch_err localizedDescription] UTF8String] : "unknown");
-        }
-      }
-    }
-
-    // Serial QOS_CLASS_UTILITY queue so background specializations execute politely on Efficiency
-    // cores without starving foreground synchronous cold unspecialized PSO builds.
+    // Serial QOS_CLASS_UTILITY queues so background specializations and async archive flushes
+    // execute politely on Efficiency cores without starving foreground cold PSO builds.
     dispatch_queue_attr_t attr =
         dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
     impl_->utility_queue = dispatch_queue_create("com.xmetal.pipeline.specialize", attr);
     impl_->spec_group = dispatch_group_create();
+    impl_->flush_queue = dispatch_queue_create("com.xmetal.pipeline.archive_flush", attr);
+    impl_->flush_group = dispatch_group_create();
+
+    if (!config.archive_lookup_path.empty()) {
+      impl_->active_archive_path = config.archive_lookup_path;
+      impl_->archive_path_str = config.archive_lookup_path.string();
+      const LoadedArchiveOutcome loaded =
+          LoadLookupArchiveFromDisk(device, config.archive_lookup_path);
+      impl_->lookup_archive = loaded.archive;
+      impl_->task_options = loaded.task_options;
+      impl_->archive_loaded = loaded.loaded;
+      impl_->archive_load_ms = loaded.load_ms;
+      impl_->archive_bytes_on_disk = loaded.bytes_on_disk;
+      if (loaded.recovered_corrupt) {
+        ++impl_->archive_corrupt_recoveries;
+      }
+    }
 
     impl_->initialized = true;
+
+    if (config.archive_lookup_path.empty() && config.title_id != 0U && enable_serializer) {
+      (void)OpenTitleArchive(config.title_id, config.shader_cache_dir);
+    }
+
     return true;
   }
 }
@@ -489,8 +997,10 @@ void PipelineCache::Shutdown() {
   }
   impl_->shutting_down.store(true, std::memory_order_release);
   WaitForPendingSpecializations();
+  WaitForPendingArchiveFlushes();
 
   @autoreleasepool {
+    std::scoped_lock flush_lock(impl_->flush_mutex);
     std::scoped_lock lock(impl_->mutex);
     impl_->shaders.clear();
     impl_->shader_variants.clear();
@@ -507,6 +1017,17 @@ void PipelineCache::Shutdown() {
     impl_->compiler = nil;
     impl_->utility_queue = nil;
     impl_->spec_group = nil;
+    impl_->flush_queue = nil;
+    impl_->flush_group = nil;
+    impl_->active_title_id = 0U;
+    impl_->active_archive_path.clear();
+    impl_->archive_path_str.clear();
+    impl_->archive_enabled = false;
+    impl_->archive_loaded = false;
+    impl_->archive_load_ms = 0.0;
+    impl_->archive_bytes_on_disk = 0U;
+    impl_->pipelines_harvested_in_serializer = 0U;
+    impl_->pipelines_harvested_at_last_flush = 0U;
     impl_->context = nullptr;
     impl_->initialized = false;
   }
@@ -517,9 +1038,14 @@ bool PipelineCache::IsInitialized() const noexcept { return impl_->initialized; 
 Msl4CompileReport PipelineCache::CompileMsl4Source(std::string_view msl_source,
                                                    std::string_view label) const {
   Msl4CompileReport report{};
-  if (!impl_->initialized || impl_->compiler == nil) {
-    report.error_message = "PipelineCache is not initialized";
-    return report;
+  id<MTL4Compiler> compiler = nil;
+  {
+    std::scoped_lock lock(impl_->mutex);
+    if (!impl_->initialized || impl_->compiler == nil) {
+      report.error_message = "PipelineCache is not initialized";
+      return report;
+    }
+    compiler = impl_->compiler;
   }
 
   @autoreleasepool {
@@ -537,7 +1063,7 @@ Msl4CompileReport PipelineCache::CompileMsl4Source(std::string_view msl_source,
     }
 
     NSError* error = nil;
-    id<MTLLibrary> lib = [impl_->compiler newLibraryWithDescriptor:lib_desc error:&error];
+    id<MTLLibrary> lib = [compiler newLibraryWithDescriptor:lib_desc error:&error];
     const auto t1 = std::chrono::steady_clock::now();
     report.compile_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
@@ -564,10 +1090,6 @@ ShaderCompileResult PipelineCache::GetOrCompileShader(std::span<const std::uint3
                                                       const ucode::EmitOptions& emit_options) {
   ShaderCompileResult res{};
   res.shader_type = type;
-  if (!impl_->initialized || impl_->compiler == nil) {
-    res.error_message = "PipelineCache is not initialized";
-    return res;
-  }
 
   const ucode::ShaderType ucode_type = ToUcodeShaderType(type);
   const std::uint64_t hash = ucode::ComputeUcodeHash(ucode_words, ucode_type);
@@ -584,8 +1106,15 @@ ShaderCompileResult PipelineCache::GetOrCompileShader(std::span<const std::uint3
       .rasterization_disabled_memexport = emit_options.rasterization_disabled_memexport,
   };
 
+  id<MTL4Compiler> compiler = nil;
   {
     std::scoped_lock lock(impl_->mutex);
+    if (!impl_->initialized || impl_->compiler == nil) {
+      res.error_message = "PipelineCache is not initialized";
+      return res;
+    }
+    compiler = impl_->compiler;
+
     const CompiledShaderEntry* cached_entry = nullptr;
     if (is_variant_mode) {
       if (const auto vit = impl_->shader_variants.find(variant_key);
@@ -646,7 +1175,7 @@ ShaderCompileResult PipelineCache::GetOrCompileShader(std::span<const std::uint3
     lib_desc.name = [NSString
         stringWithFormat:@"XMetal-%s-%016llX", stage_tag, static_cast<unsigned long long>(hash)];
     NSError* error = nil;
-    id<MTLLibrary> lib = [impl_->compiler newLibraryWithDescriptor:lib_desc error:&error];
+    id<MTLLibrary> lib = [compiler newLibraryWithDescriptor:lib_desc error:&error];
     const auto t_mtl_1 = std::chrono::steady_clock::now();
     res.mtl4_compile_ms = std::chrono::duration<double, std::milli>(t_mtl_1 - t_mtl_0).count();
 
@@ -708,13 +1237,15 @@ ShaderCompileResult PipelineCache::RegisterMsl4Shader(std::uint64_t shader_hash,
   ShaderCompileResult res{};
   res.ucode_hash = shader_hash;
   res.shader_type = type;
-  if (!impl_->initialized || impl_->compiler == nil) {
-    res.error_message = "PipelineCache is not initialized";
-    return res;
-  }
 
+  id<MTL4Compiler> compiler = nil;
   {
     std::scoped_lock lock(impl_->mutex);
+    if (!impl_->initialized || impl_->compiler == nil) {
+      res.error_message = "PipelineCache is not initialized";
+      return res;
+    }
+    compiler = impl_->compiler;
     if (const auto it = impl_->shaders.find(shader_hash); it != impl_->shaders.end()) {
       ++impl_->cache_hits;
       res.ok = true;
@@ -735,7 +1266,7 @@ ShaderCompileResult PipelineCache::RegisterMsl4Shader(std::uint64_t shader_hash,
     lib_desc.name = [NSString
         stringWithFormat:@"XMetal-Custom-%016llX", static_cast<unsigned long long>(shader_hash)];
     NSError* error = nil;
-    id<MTLLibrary> lib = [impl_->compiler newLibraryWithDescriptor:lib_desc error:&error];
+    id<MTLLibrary> lib = [compiler newLibraryWithDescriptor:lib_desc error:&error];
     const auto t1 = std::chrono::steady_clock::now();
     res.mtl4_compile_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
@@ -851,8 +1382,17 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
   bool need_schedule_spec = false;
   bool has_any_hw_blend_rt = false;
 
+  id<MTL4Compiler> active_compiler = nil;
+  MTL4CompilerTaskOptions* active_task_options = nil;
+
   {
     std::scoped_lock lock(impl_->mutex);
+    if (!impl_->initialized || impl_->compiler == nil) {
+      result.error_message = "PipelineCache is not initialized";
+      return result;
+    }
+    active_compiler = impl_->compiler;
+    active_task_options = impl_->task_options;
 
     // Fast path 1: specialized PSO already compiled and ready.
     if (const auto spec_it = impl_->specialized_psos.find(key);
@@ -987,7 +1527,7 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
       lib_desc.name = [NSString stringWithFormat:@"XMetal-VSMemExpVoid-%016llX",
                                                  static_cast<unsigned long long>(key.vs_hash)];
       NSError* err = nil;
-      id<MTLLibrary> void_lib = [impl_->compiler newLibraryWithDescriptor:lib_desc error:&err];
+      id<MTLLibrary> void_lib = [active_compiler newLibraryWithDescriptor:lib_desc error:&err];
       if (void_lib == nil) {
         std::scoped_lock lock(impl_->mutex);
         ++impl_->compile_failures;
@@ -1033,7 +1573,7 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
       lib_desc.name = [NSString
           stringWithFormat:@"XMetal-PSRov-%016llX", static_cast<unsigned long long>(key.ps_hash)];
       NSError* err = nil;
-      id<MTLLibrary> rov_lib = [impl_->compiler newLibraryWithDescriptor:lib_desc error:&err];
+      id<MTLLibrary> rov_lib = [active_compiler newLibraryWithDescriptor:lib_desc error:&err];
       if (rov_lib == nil) {
         std::scoped_lock lock(impl_->mutex);
         ++impl_->compile_failures;
@@ -1077,7 +1617,7 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
             [NSString stringWithFormat:@"XMetal-PSProgBlend-%016llX-%04X",
                                        static_cast<unsigned long long>(key.ps_hash), packed_modes];
         NSError* err = nil;
-        id<MTLLibrary> prog_lib = [impl_->compiler newLibraryWithDescriptor:lib_desc error:&err];
+        id<MTLLibrary> prog_lib = [active_compiler newLibraryWithDescriptor:lib_desc error:&err];
         if (prog_lib != nil) {
           ps_copy.library = prog_lib;
           ps_copy.entry_point_name = rebuilt_ps.entry_point_name;
@@ -1112,8 +1652,10 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
         MTL4LibraryDescriptor* lib_desc = [[MTL4LibraryDescriptor alloc] init];
         lib_desc.source = [NSString stringWithUTF8String:rebuilt.msl_source.c_str()];
         lib_desc.options = MakeMsl41CompileOptions();
+        lib_desc.name = [NSString stringWithFormat:@"XMetal-VSCompat-%016llX",
+                                                   static_cast<unsigned long long>(key.vs_hash)];
         NSError* err = nil;
-        id<MTLLibrary> compat_lib = [impl_->compiler newLibraryWithDescriptor:lib_desc error:&err];
+        id<MTLLibrary> compat_lib = [active_compiler newLibraryWithDescriptor:lib_desc error:&err];
         if (compat_lib != nil) {
           vs_copy.library = compat_lib;
           vs_copy.entry_point_name = rebuilt.entry_point_name;
@@ -1130,15 +1672,19 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
       MTL4RenderPipelineDescriptor* desc =
           impl_->BuildPipelineDescriptor(vs_copy, has_ps ? &ps_copy : nullptr, key,
                                          /*unspecialized=*/has_any_hw_blend_rt);
+      const bool used_lookup_archive = (active_task_options != nil);
       NSError* error = nil;
-      base_pso = [impl_->compiler newRenderPipelineStateWithDescriptor:desc
-                                                   compilerTaskOptions:impl_->task_options
+      base_pso = [active_compiler newRenderPipelineStateWithDescriptor:desc
+                                                   compilerTaskOptions:active_task_options
                                                                  error:&error];
       const auto t1 = std::chrono::steady_clock::now();
       result.cold_compile_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
       if (base_pso == nil) {
         std::scoped_lock lock(impl_->mutex);
+        if (used_lookup_archive) {
+          ++impl_->archive_lookup_enabled_compiles;
+        }
         ++impl_->compile_failures;
         result.error_message =
             (error != nil && error.localizedDescription != nil)
@@ -1151,6 +1697,12 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
       }
 
       std::scoped_lock lock(impl_->mutex);
+      if (used_lookup_archive) {
+        ++impl_->archive_lookup_enabled_compiles;
+      }
+      if (active_compiler == impl_->compiler) {
+        ++impl_->pipelines_harvested_in_serializer;
+      }
       const auto [it, inserted] = impl_->unspecialized_psos.try_emplace(base_key);
       if (inserted) {
         base_handle = impl_->RegisterPipelineHandleLocked(base_pso);
@@ -1182,7 +1734,8 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
 
     Impl* raw_impl = impl_.get();
     id<MTLRenderPipelineState> captured_base = base_pso;
-    id<MTL4Compiler> captured_compiler = impl_->compiler;
+    id<MTL4Compiler> captured_compiler = active_compiler;
+    MTL4CompilerTaskOptions* captured_task_options = active_task_options;
     RenderPipelineKey captured_key = key;
     CompiledShaderEntry captured_vs = vs_copy;
     CompiledShaderEntry captured_ps = ps_copy;
@@ -1195,13 +1748,32 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
               captured_vs, captured_has_ps ? &captured_ps : nullptr, captured_key,
               /*unspecialized=*/false);
           NSError* spec_err = nil;
-          id<MTLRenderPipelineState> spec_pso =
-              [captured_compiler newRenderPipelineStateBySpecializationWithDescriptor:spec_desc
-                                                                             pipeline:captured_base
-                                                                                error:&spec_err];
+          id<MTLRenderPipelineState> spec_pso = nil;
+          const bool used_archive_lookup = (captured_task_options != nil);
+          if (used_archive_lookup) {
+            // When a warm MTL4Archive is loaded, resolve the specialized PSO through
+            // lookupArchives first (preserving serializer capture) and fall back to
+            // specialization from captured_base if needed.
+            spec_pso = [captured_compiler newRenderPipelineStateWithDescriptor:spec_desc
+                                                           compilerTaskOptions:captured_task_options
+                                                                         error:&spec_err];
+          }
+          if (spec_pso == nil) {
+            spec_err = nil;
+            spec_pso = [captured_compiler
+                newRenderPipelineStateBySpecializationWithDescriptor:spec_desc
+                                                            pipeline:captured_base
+                                                               error:&spec_err];
+          }
           std::scoped_lock lock(raw_impl->mutex);
+          if (used_archive_lookup) {
+            ++raw_impl->archive_lookup_enabled_compiles;
+          }
           raw_impl->in_flight_specializations.erase(captured_key);
           if (spec_pso != nil) {
+            if (captured_compiler == raw_impl->compiler) {
+              ++raw_impl->pipelines_harvested_in_serializer;
+            }
             const std::uint64_t handle = raw_impl->RegisterPipelineHandleLocked(spec_pso);
             raw_impl->specialized_psos.emplace(
                 captured_key, CachedPipelineEntry{.handle = handle, .pso = spec_pso});
@@ -1235,10 +1807,6 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
 ComputePipelineLookupResult PipelineCache::GetOrCreateComputeMemExportPipeline(
     std::uint64_t vs_hash) {
   ComputePipelineLookupResult result{};
-  if (!impl_->initialized || impl_->compiler == nil) {
-    result.error_message = "PipelineCache is not initialized";
-    return result;
-  }
 
   CompiledShaderEntry cs_entry{};
   bool have_cs_library = false;
@@ -1251,8 +1819,17 @@ ComputePipelineLookupResult PipelineCache::GetOrCreateComputeMemExportPipeline(
       .rasterization_disabled_memexport = false,
   };
 
+  id<MTL4Compiler> active_compiler = nil;
+  MTL4CompilerTaskOptions* active_task_options = nil;
   {
     std::scoped_lock lock(impl_->mutex);
+    if (!impl_->initialized || impl_->compiler == nil) {
+      result.error_message = "PipelineCache is not initialized";
+      return result;
+    }
+    active_compiler = impl_->compiler;
+    active_task_options = impl_->task_options;
+
     if (const auto pit = impl_->compute_memexport_psos.find(vs_hash);
         pit != impl_->compute_memexport_psos.end()) {
       ++impl_->cache_hits;
@@ -1297,7 +1874,7 @@ ComputePipelineLookupResult PipelineCache::GetOrCreateComputeMemExportPipeline(
       lib_desc.name = [NSString
           stringWithFormat:@"XMetal-CSMemExp-%016llX", static_cast<unsigned long long>(vs_hash)];
       NSError* lib_err = nil;
-      id<MTLLibrary> lib = [impl_->compiler newLibraryWithDescriptor:lib_desc error:&lib_err];
+      id<MTLLibrary> lib = [active_compiler newLibraryWithDescriptor:lib_desc error:&lib_err];
       if (lib == nil) {
         std::scoped_lock lock(impl_->mutex);
         ++impl_->compile_failures;
@@ -1332,16 +1909,20 @@ ComputePipelineLookupResult PipelineCache::GetOrCreateComputeMemExportPipeline(
     comp_desc.label = [NSString
         stringWithFormat:@"XMetal-CSMemExpPSO-%016llX", static_cast<unsigned long long>(vs_hash)];
 
+    const bool used_lookup_archive = (active_task_options != nil);
     NSError* pso_err = nil;
     id<MTLComputePipelineState> pso =
-        [impl_->compiler newComputePipelineStateWithDescriptor:comp_desc
-                                           compilerTaskOptions:impl_->task_options
+        [active_compiler newComputePipelineStateWithDescriptor:comp_desc
+                                           compilerTaskOptions:active_task_options
                                                          error:&pso_err];
     const auto t1 = std::chrono::steady_clock::now();
     result.compile_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
     if (pso == nil) {
       std::scoped_lock lock(impl_->mutex);
+      if (used_lookup_archive) {
+        ++impl_->archive_lookup_enabled_compiles;
+      }
       ++impl_->compile_failures;
       result.error_message =
           (pso_err != nil && pso_err.localizedDescription != nil)
@@ -1351,6 +1932,12 @@ ComputePipelineLookupResult PipelineCache::GetOrCreateComputeMemExportPipeline(
     }
 
     std::scoped_lock lock(impl_->mutex);
+    if (used_lookup_archive) {
+      ++impl_->archive_lookup_enabled_compiles;
+    }
+    if (active_compiler == impl_->compiler) {
+      ++impl_->pipelines_harvested_in_serializer;
+    }
     const auto [it, inserted] = impl_->compute_memexport_psos.try_emplace(vs_hash);
     if (inserted) {
       const std::uint64_t handle = impl_->RegisterComputePipelineHandleLocked(pso);
@@ -1378,40 +1965,298 @@ std::uint64_t PipelineCache::SpecializationGeneration() const noexcept {
   return impl_->specialization_generation.load(std::memory_order_acquire);
 }
 
+bool PipelineCache::OpenTitleArchive(std::uint32_t title_id,
+                                     const std::filesystem::path& optional_cache_dir) {
+  XMETAL_SIGNPOST_SCOPE(xmetal::base::LogCategory::kGpu,
+                        "metal4_pipeline_cache_open_title_archive");
+
+  RegisterShaderCacheCVars();
+
+  id<MTLDevice> device = nil;
+  std::uint32_t prev_title_id = 0U;
+  bool config_serializer_enabled = false;
+  std::string_view family_tag = "unknown";
+  {
+    std::scoped_lock lock(impl_->mutex);
+    if (!impl_->initialized || impl_->context == nullptr || impl_->context->impl() == nullptr ||
+        impl_->context->impl()->device == nil) {
+      return false;
+    }
+    device = impl_->context->impl()->device;
+    prev_title_id = impl_->active_title_id;
+    config_serializer_enabled = impl_->config.enable_pipeline_serializer;
+    family_tag = impl_->gpu_family_tag;
+  }
+
+  WaitForPendingSpecializations();
+  WaitForPendingArchiveFlushes();
+
+  const bool effective_enabled = config_serializer_enabled && IsShaderCacheEnabled();
+  if (!effective_enabled) {
+    CloseTitleArchive(/*flush_before_close=*/false);
+    std::scoped_lock lock(impl_->mutex);
+    impl_->archive_enabled = false;
+    return false;
+  }
+
+  if (prev_title_id != 0U && prev_title_id != title_id) {
+    CloseTitleArchive(/*flush_before_close=*/true);
+  }
+
+  const std::filesystem::path cache_dir = ResolveShaderCacheDirectory(optional_cache_dir);
+  const std::filesystem::path target_path = BuildShaderArchivePath(cache_dir, title_id, family_tag);
+
+  @autoreleasepool {
+    bool need_fresh_compiler = false;
+    {
+      std::scoped_lock lock(impl_->mutex);
+      need_fresh_compiler =
+          (impl_->serializer == nil) || (impl_->pipelines_harvested_in_serializer > 0U);
+    }
+
+    Impl::CompilerBundle fresh_bundle{};
+    if (need_fresh_compiler) {
+      fresh_bundle = Impl::CreateCompilerBundle(device, /*attach_serializer=*/true);
+      if (fresh_bundle.compiler == nil) {
+        return false;
+      }
+    }
+
+    const LoadedArchiveOutcome loaded = LoadLookupArchiveFromDisk(device, target_path);
+
+    std::scoped_lock lock(impl_->mutex);
+    if (need_fresh_compiler) {
+      impl_->compiler = fresh_bundle.compiler;
+      impl_->serializer = fresh_bundle.serializer;
+      impl_->pipelines_harvested_in_serializer = 0U;
+      impl_->pipelines_harvested_at_last_flush = 0U;
+    }
+    impl_->active_title_id = title_id;
+    impl_->active_archive_path = target_path;
+    impl_->archive_path_str = target_path.string();
+    impl_->archive_enabled = (impl_->serializer != nil);
+    impl_->lookup_archive = loaded.archive;
+    impl_->task_options = loaded.task_options;
+    impl_->archive_loaded = loaded.loaded;
+    impl_->archive_load_ms = loaded.load_ms;
+    impl_->archive_bytes_on_disk = loaded.bytes_on_disk;
+    if (loaded.recovered_corrupt) {
+      ++impl_->archive_corrupt_recoveries;
+    }
+    return true;
+  }
+}
+
+void PipelineCache::CloseTitleArchive(bool flush_before_close) {
+  if (!impl_ || !impl_->initialized) {
+    return;
+  }
+
+  WaitForPendingSpecializations();
+  WaitForPendingArchiveFlushes();
+
+  if (flush_before_close) {
+    bool should_flush = false;
+    {
+      std::scoped_lock lock(impl_->mutex);
+      should_flush =
+          impl_->archive_enabled && !impl_->active_archive_path.empty() &&
+          impl_->serializer != nil &&
+          impl_->pipelines_harvested_in_serializer > impl_->pipelines_harvested_at_last_flush;
+    }
+    if (should_flush) {
+      (void)FlushTitleArchiveSync();
+    }
+  }
+
+  @autoreleasepool {
+    std::scoped_lock flush_lock(impl_->flush_mutex);
+    std::scoped_lock lock(impl_->mutex);
+    impl_->active_title_id = 0U;
+    impl_->active_archive_path.clear();
+    impl_->archive_path_str.clear();
+    impl_->lookup_archive = nil;
+    impl_->task_options = nil;
+    impl_->archive_loaded = false;
+    impl_->archive_load_ms = 0.0;
+    impl_->archive_bytes_on_disk = 0U;
+  }
+}
+
+bool PipelineCache::FlushTitleArchiveSync(std::string* error_out) {
+  if (!impl_) {
+    if (error_out != nullptr) {
+      *error_out = "PipelineCache is not initialized";
+    }
+    return false;
+  }
+
+  WaitForPendingSpecializations();
+
+  std::scoped_lock flush_lock(impl_->flush_mutex);
+
+  id<MTL4PipelineDataSetSerializer> ser = nil;
+  std::filesystem::path target_path;
+  std::uint64_t harvested_count = 0U;
+  bool already_loaded = false;
+  {
+    std::scoped_lock lock(impl_->mutex);
+    if (!impl_->initialized || !impl_->archive_enabled || impl_->serializer == nil ||
+        impl_->active_archive_path.empty()) {
+      if (error_out != nullptr) {
+        *error_out = "Title shader archive is not open or serializer is disabled";
+      }
+      return false;
+    }
+    ser = impl_->serializer;
+    target_path = impl_->active_archive_path;
+    harvested_count = impl_->pipelines_harvested_in_serializer;
+    already_loaded = impl_->archive_loaded;
+  }
+
+  if (harvested_count == 0U) {
+    std::error_code ec;
+    if (already_loaded && std::filesystem::is_regular_file(target_path, ec) && !ec) {
+      return true;
+    }
+    if (error_out != nullptr) {
+      *error_out = "No pipelines harvested to serialize into MTL4Archive";
+    }
+    return false;
+  }
+
+  std::uint64_t bytes_written = 0U;
+  if (!FlushSerializerToPathAtomic(ser, target_path, impl_->flush_tmp_seq, &bytes_written,
+                                   error_out)) {
+    return false;
+  }
+
+  {
+    std::scoped_lock lock(impl_->mutex);
+    ++impl_->archive_flush_count;
+    if (impl_->active_archive_path == target_path) {
+      impl_->archive_bytes_on_disk = bytes_written;
+      impl_->pipelines_harvested_at_last_flush =
+          std::max(impl_->pipelines_harvested_at_last_flush, harvested_count);
+    }
+  }
+  return true;
+}
+
+bool PipelineCache::FlushTitleArchiveAsync() {
+  if (!impl_ || impl_->shutting_down.load(std::memory_order_acquire)) {
+    return false;
+  }
+
+  id<MTL4PipelineDataSetSerializer> captured_ser = nil;
+  std::filesystem::path captured_path;
+  std::uint64_t captured_harvested = 0U;
+  dispatch_queue_t q = nil;
+  dispatch_group_t g = nil;
+  {
+    std::scoped_lock lock(impl_->mutex);
+    if (!impl_->initialized || !impl_->archive_enabled || impl_->serializer == nil ||
+        impl_->active_archive_path.empty() || impl_->flush_queue == nil ||
+        impl_->flush_group == nil || impl_->pipelines_harvested_in_serializer == 0U) {
+      return false;
+    }
+    captured_ser = impl_->serializer;
+    captured_path = impl_->active_archive_path;
+    captured_harvested = impl_->pipelines_harvested_in_serializer;
+    q = impl_->flush_queue;
+    g = impl_->flush_group;
+  }
+
+  Impl* raw_impl = impl_.get();
+  dispatch_group_async(g, q, ^{
+    @autoreleasepool {
+      XMETAL_SIGNPOST_SCOPE(xmetal::base::LogCategory::kGpu,
+                            "metal4_pipeline_cache_async_archive_flush");
+      std::scoped_lock flush_lock(raw_impl->flush_mutex);
+      std::uint64_t bytes_written = 0U;
+      std::string err;
+      if (FlushSerializerToPathAtomic(captured_ser, captured_path, raw_impl->flush_tmp_seq,
+                                      &bytes_written, &err)) {
+        std::scoped_lock lock(raw_impl->mutex);
+        ++raw_impl->archive_flush_count;
+        if (raw_impl->active_archive_path == captured_path) {
+          raw_impl->archive_bytes_on_disk = bytes_written;
+          raw_impl->pipelines_harvested_at_last_flush =
+              std::max(raw_impl->pipelines_harvested_at_last_flush, captured_harvested);
+        }
+      }
+    }
+  });
+  return true;
+}
+
+void PipelineCache::WaitForPendingArchiveFlushes() {
+  if (impl_ && impl_->flush_group != nil) {
+    dispatch_group_wait(impl_->flush_group, DISPATCH_TIME_FOREVER);
+  }
+}
+
+std::uint32_t PipelineCache::ActiveTitleId() const noexcept {
+  std::scoped_lock lock(impl_->mutex);
+  return impl_->active_title_id;
+}
+
+std::filesystem::path PipelineCache::ActiveArchivePath() const {
+  std::scoped_lock lock(impl_->mutex);
+  return impl_->active_archive_path;
+}
+
+std::string_view PipelineCache::ActiveGpuFamilyTag() const noexcept {
+  std::scoped_lock lock(impl_->mutex);
+  return impl_->gpu_family_tag;
+}
+
+bool PipelineCache::HasLoadedArchive() const noexcept {
+  std::scoped_lock lock(impl_->mutex);
+  return impl_->archive_loaded;
+}
+
 bool PipelineCache::FlushArchiveToPath(const std::filesystem::path& output_path,
                                        std::string* error_out) const {
-  if (!impl_->initialized || impl_->serializer == nil || output_path.empty()) {
+  if (!impl_) {
     if (error_out != nullptr) {
       *error_out = "PipelineCache not initialized or serializer disabled";
     }
     return false;
   }
-  @autoreleasepool {
-    std::error_code ec;
-    if (output_path.has_parent_path()) {
-      std::filesystem::create_directories(output_path.parent_path(), ec);
-    }
-    NSString* ns_path = [NSString stringWithUTF8String:output_path.string().c_str()];
-    NSURL* url = [NSURL fileURLWithPath:ns_path];
-    NSError* error = nil;
-    if ([impl_->serializer serializeAsArchiveAndFlushToURL:url error:&error] == NO) {
-      std::string err_str = "unknown";
-      if (error != nil) {
-        NSString* desc =
-            [NSString stringWithFormat:@"%@ (%ld): %@", error.domain, static_cast<long>(error.code),
-                                       error.localizedDescription ?: @"(no description)"];
-        err_str = std::string([desc UTF8String]);
-      }
+
+  std::scoped_lock flush_lock(impl_->flush_mutex);
+
+  id<MTL4PipelineDataSetSerializer> ser = nil;
+  std::uint64_t harvested_count = 0U;
+  {
+    std::scoped_lock lock(impl_->mutex);
+    if (!impl_->initialized || impl_->serializer == nil || output_path.empty()) {
       if (error_out != nullptr) {
-        *error_out = err_str;
+        *error_out = "PipelineCache not initialized or serializer disabled";
       }
-      XMETAL_LOG_WARN(xmetal::base::LogCategory::kGpu,
-                      "PipelineCache: serializeAsArchiveAndFlushToURL('{}') failed: {}",
-                      output_path.string(), err_str);
       return false;
     }
-    return true;
+    ser = impl_->serializer;
+    harvested_count = impl_->pipelines_harvested_in_serializer;
   }
+
+  std::uint64_t bytes_written = 0U;
+  if (!FlushSerializerToPathAtomic(ser, output_path, impl_->flush_tmp_seq, &bytes_written,
+                                   error_out)) {
+    return false;
+  }
+
+  {
+    std::scoped_lock lock(impl_->mutex);
+    ++impl_->archive_flush_count;
+    impl_->archive_bytes_on_disk = bytes_written;
+    if (impl_->active_archive_path == output_path) {
+      impl_->pipelines_harvested_at_last_flush =
+          std::max(impl_->pipelines_harvested_at_last_flush, harvested_count);
+    }
+  }
+  return true;
 }
 
 PipelineCacheStats PipelineCache::Stats() const noexcept {
@@ -1429,6 +2274,14 @@ PipelineCacheStats PipelineCache::Stats() const noexcept {
   stats.p95_library_ms = ComputePercentile(impl_->library_compile_ms, 0.95);
   stats.median_cold_pso_ms = ComputePercentile(impl_->cold_pso_compile_ms, 0.50);
   stats.p95_cold_pso_ms = ComputePercentile(impl_->cold_pso_compile_ms, 0.95);
+  stats.archive_enabled = impl_->archive_enabled;
+  stats.archive_loaded = impl_->archive_loaded;
+  stats.archive_load_ms = impl_->archive_load_ms;
+  stats.archive_lookup_enabled_compiles = impl_->archive_lookup_enabled_compiles;
+  stats.archive_flush_count = impl_->archive_flush_count;
+  stats.archive_bytes_on_disk = impl_->archive_bytes_on_disk;
+  stats.archive_corrupt_recoveries = impl_->archive_corrupt_recoveries;
+  stats.archive_path = impl_->archive_path_str;
   return stats;
 }
 
@@ -1443,6 +2296,9 @@ void PipelineCache::ResetStats() noexcept {
   impl_->compile_failures = 0U;
   impl_->library_compile_ms.clear();
   impl_->cold_pso_compile_ms.clear();
+  impl_->archive_lookup_enabled_compiles = 0U;
+  impl_->archive_flush_count = 0U;
+  impl_->archive_corrupt_recoveries = 0U;
 }
 
 id<MTLRenderPipelineState> LookupPipelineStateObject(const PipelineCache& cache,

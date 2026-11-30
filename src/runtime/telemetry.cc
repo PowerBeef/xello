@@ -5,7 +5,9 @@
 
 #include "xmetal/apu/audio_system.h"
 #include "xmetal/base/clock.h"
+#include "xmetal/cpu/aot/aot_cache_manager.h"
 #include "xmetal/gpu/common/graphics_system.h"
+#include "xmetal/gpu/metal4/metal4_graphics_system.h"
 #include "xmetal/hid/input_system.h"
 #include "xmetal/hid/mac_input_system.h"
 #include "xmetal/runtime/title_profile.h"
@@ -110,7 +112,8 @@ void TelemetryCollector::IncrementUnimplementedOrdinals(std::uint64_t delta) noe
 
 TelemetrySnapshot TelemetryCollector::Capture(
     const xmetal::gpu::IGraphicsSystem* graphics, const xmetal::apu::IAudioSystem* audio,
-    const xmetal::hid::IInputSystem* input) const noexcept {
+    const xmetal::hid::IInputSystem* input,
+    const xmetal::cpu::aot::AotCacheManager* aot_cache) const noexcept {
   const std::uint64_t now_ns = xmetal::base::QueryHostUptimeNs();
   const std::uint64_t start_ns = start_uptime_ns_.load(std::memory_order_acquire);
   const std::uint64_t elapsed_ns = (now_ns >= start_ns) ? (now_ns - start_ns) : 0ULL;
@@ -124,6 +127,54 @@ TelemetrySnapshot TelemetryCollector::Capture(
       (graphics != nullptr) ? graphics->swap_count() : swap_count_.load(std::memory_order_relaxed);
   snap.vblank_count = (graphics != nullptr) ? graphics->vblank_count()
                                             : vblank_count_.load(std::memory_order_relaxed);
+  if (graphics != nullptr) {
+    if (const auto* metal4 =
+            dynamic_cast<const xmetal::gpu::metal4::Metal4GraphicsSystem*>(graphics);
+        metal4 != nullptr) {
+      const xmetal::gpu::metal4::Metal4GraphicsStats gs = metal4->Stats();
+      snap.shader_archive_enabled = gs.pipelines.archive_enabled;
+      snap.shader_archive_loaded = gs.pipelines.archive_loaded;
+      snap.shader_archive_load_ms = gs.pipelines.archive_load_ms;
+      snap.shader_archive_lookup_compiles = gs.pipelines.archive_lookup_enabled_compiles;
+      snap.shader_archive_flush_count = gs.pipelines.archive_flush_count;
+      snap.shader_archive_bytes_on_disk = gs.pipelines.archive_bytes_on_disk;
+      snap.shader_archive_corrupt_recoveries = gs.pipelines.archive_corrupt_recoveries;
+
+      snap.upscaler_mode = static_cast<std::uint8_t>(gs.upscaler_mode);
+      snap.frame_interpolation_enabled = gs.frame_interpolation_enabled;
+      snap.hdr_edr_enabled = gs.hdr_edr_enabled;
+      snap.hdr_edr_active = gs.hdr_edr_active;
+      snap.supports_neural_accelerators = gs.supports_neural_accelerators;
+      snap.layer_attached = gs.layer_attached;
+      snap.target_fps = gs.target_fps;
+      snap.max_edr_headroom = gs.max_edr_headroom;
+      snap.metalfx_spatial_passes = gs.metalfx.spatial_passes_encoded;
+      snap.metalfx_temporal_passes = gs.metalfx.temporal_passes_encoded;
+      snap.metalfx_interpolation_passes = gs.metalfx.interpolation_passes_encoded;
+      snap.metalfx_last_spatial_gpu_ms = gs.metalfx.last_spatial_gpu_ms;
+      snap.metalfx_last_temporal_gpu_ms = gs.metalfx.last_temporal_gpu_ms;
+      snap.metalfx_last_interpolation_gpu_ms = gs.metalfx.last_interpolation_gpu_ms;
+      snap.display_link_callbacks = gs.display_link.callbacks_delivered;
+      snap.display_link_frames_presented = gs.display_link.frames_presented;
+      snap.display_link_frame_interval_ms = gs.display_link.last_frame_interval_ms;
+    }
+  }
+  if (aot_cache != nullptr) {
+    try {
+      const xmetal::cpu::aot::AotCacheStats as = aot_cache->Stats();
+      snap.aot_enabled = as.enabled;
+      snap.aot_warm_cache_loaded = as.warm_cache_loaded;
+      snap.aot_warm_loaded_functions = as.warm_loaded_functions;
+      snap.aot_active_functions = as.active_aot_functions;
+      snap.aot_background_compiled_functions = as.background_compiled_functions;
+      snap.aot_warm_boot_wx_toggles = as.warm_boot_wx_toggles;
+      snap.aot_gameplay_wx_toggles = as.gameplay_wx_toggles;
+      snap.aot_smc_invalidations = as.smc_invalidations;
+      snap.aot_warm_load_ms = as.warm_load_ms;
+    } catch (...) {
+      snap.aot_enabled = false;
+    }
+  }
   if (audio != nullptr) {
     const xmetal::apu::AudioTelemetry apu_telem = audio->CaptureTelemetry();
     snap.audio_frames = apu_telem.frames_submitted;
@@ -198,6 +249,44 @@ std::string FormatTelemetryJson(const TelemetrySnapshot& snapshot) {
       << "\"input_poll_max_us\":" << snapshot.input_poll_max_us << ','
       << R"("guide_button_action":")"
       << xmetal::hid::GuideButtonActionName(snapshot.guide_button_action) << "\","
+      << "\"aot_enabled\":" << (snapshot.aot_enabled ? "true" : "false") << ','
+      << "\"aot_warm_cache_loaded\":" << (snapshot.aot_warm_cache_loaded ? "true" : "false") << ','
+      << "\"aot_warm_loaded_functions\":" << snapshot.aot_warm_loaded_functions << ','
+      << "\"aot_active_functions\":" << snapshot.aot_active_functions << ','
+      << "\"aot_background_compiled_functions\":" << snapshot.aot_background_compiled_functions
+      << ',' << "\"aot_warm_boot_wx_toggles\":" << snapshot.aot_warm_boot_wx_toggles << ','
+      << "\"aot_gameplay_wx_toggles\":" << snapshot.aot_gameplay_wx_toggles << ','
+      << "\"aot_smc_invalidations\":" << snapshot.aot_smc_invalidations << ','
+      << "\"aot_warm_load_ms\":" << snapshot.aot_warm_load_ms << ','
+      << "\"shader_archive_enabled\":" << (snapshot.shader_archive_enabled ? "true" : "false")
+      << ',' << "\"shader_archive_loaded\":" << (snapshot.shader_archive_loaded ? "true" : "false")
+      << ',' << "\"shader_archive_load_ms\":" << snapshot.shader_archive_load_ms << ','
+      << "\"shader_archive_lookup_compiles\":" << snapshot.shader_archive_lookup_compiles << ','
+      << "\"shader_archive_flush_count\":" << snapshot.shader_archive_flush_count << ','
+      << "\"shader_archive_bytes_on_disk\":" << snapshot.shader_archive_bytes_on_disk << ','
+      << "\"shader_archive_corrupt_recoveries\":" << snapshot.shader_archive_corrupt_recoveries
+      << ',' << R"("upscaler_mode":")"
+      << xmetal::gpu::metal4::UpscalerModeName(
+             static_cast<xmetal::gpu::metal4::UpscalerMode>(snapshot.upscaler_mode))
+      << "\","
+      << "\"frame_interpolation_enabled\":"
+      << (snapshot.frame_interpolation_enabled ? "true" : "false") << ','
+      << "\"hdr_edr_enabled\":" << (snapshot.hdr_edr_enabled ? "true" : "false") << ','
+      << "\"hdr_edr_active\":" << (snapshot.hdr_edr_active ? "true" : "false") << ','
+      << "\"supports_neural_accelerators\":"
+      << (snapshot.supports_neural_accelerators ? "true" : "false") << ','
+      << "\"layer_attached\":" << (snapshot.layer_attached ? "true" : "false") << ','
+      << "\"target_fps\":" << snapshot.target_fps << ','
+      << "\"max_edr_headroom\":" << snapshot.max_edr_headroom << ','
+      << "\"metalfx_spatial_passes\":" << snapshot.metalfx_spatial_passes << ','
+      << "\"metalfx_temporal_passes\":" << snapshot.metalfx_temporal_passes << ','
+      << "\"metalfx_interpolation_passes\":" << snapshot.metalfx_interpolation_passes << ','
+      << "\"metalfx_last_spatial_gpu_ms\":" << snapshot.metalfx_last_spatial_gpu_ms << ','
+      << "\"metalfx_last_temporal_gpu_ms\":" << snapshot.metalfx_last_temporal_gpu_ms << ','
+      << "\"metalfx_last_interpolation_gpu_ms\":" << snapshot.metalfx_last_interpolation_gpu_ms
+      << ',' << "\"display_link_callbacks\":" << snapshot.display_link_callbacks << ','
+      << "\"display_link_frames_presented\":" << snapshot.display_link_frames_presented << ','
+      << "\"display_link_frame_interval_ms\":" << snapshot.display_link_frame_interval_ms << ','
       << "\"applied_patches\":" << snapshot.applied_patches << ','
       << "\"applied_patch_bytes\":" << snapshot.applied_patch_bytes << ','
       << "\"unimplemented_ordinals\":" << snapshot.unimplemented_ordinals << ','
@@ -217,6 +306,13 @@ std::string FormatTelemetrySummary(const TelemetrySnapshot& snapshot) {
       << " controllers=" << snapshot.connected_controllers
       << " input_avg_us=" << snapshot.input_poll_avg_us
       << " guide=" << xmetal::hid::GuideButtonActionName(snapshot.guide_button_action)
+      << " aot_warm=" << (snapshot.aot_warm_cache_loaded ? 1 : 0)
+      << " aot_funcs=" << snapshot.aot_active_functions
+      << " shader_cache=" << (snapshot.shader_archive_loaded ? 1 : 0) << " upscaler="
+      << xmetal::gpu::metal4::UpscalerModeName(
+             static_cast<xmetal::gpu::metal4::UpscalerMode>(snapshot.upscaler_mode))
+      << " fi=" << (snapshot.frame_interpolation_enabled ? 1 : 0)
+      << " edr=" << (snapshot.hdr_edr_active ? 1 : 0) << " fps_cap=" << snapshot.target_fps
       << " patches=" << snapshot.applied_patches << " (" << snapshot.applied_patch_bytes << " B)"
       << " unimpl_ordinals=" << snapshot.unimplemented_ordinals
       << " uptime_ms=" << snapshot.uptime_ms;

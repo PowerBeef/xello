@@ -4,6 +4,8 @@
 #pragma once
 
 #include "xmetal/base/host_telemetry.h"
+#include "xmetal/cpu/aot/aot_cache_manager.h"
+#include "xmetal/gpu/metal4/metalfx_presenter.h"
 #include "xmetal/memory/memory.h"
 #include "xmetal/runtime/patcher.h"
 #include "xmetal/runtime/telemetry.h"
@@ -14,6 +16,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string>
 #include <string_view>
@@ -70,6 +73,9 @@ struct EmulatorConfig {
   std::filesystem::path dlc_dir;
   std::filesystem::path system_update_dir;
   std::filesystem::path content_root;
+  std::filesystem::path aot_cache_dir;
+  std::filesystem::path shader_cache_dir;
+  bool enable_aot_cache = true;
   bool enable_vblank_thread = true;
   bool enable_audio_pump = true;
   xmetal::memory::MemoryConfig memory_config{};
@@ -104,6 +110,11 @@ struct BootReport {
   std::uint32_t unresolved_imports = 0U;
   std::uint32_t exit_code = 0U;
   double elapsed_ms = 0.0;
+  bool aot_warm_cache_loaded = false;
+  std::uint64_t aot_warm_loaded_functions = 0U;
+  double aot_warm_load_ms = 0.0;
+  bool shader_archive_loaded = false;
+  double shader_archive_load_ms = 0.0;
   std::vector<UnimplementedOrdinalStat> unimplemented_ordinals;
   std::string stop_reason;
 };
@@ -146,6 +157,10 @@ class Emulator {
   [[nodiscard]] xmetal::cpu::a64::A64Backend* a64_backend() const noexcept {
     return a64_backend_.get();
   }
+  [[nodiscard]] xmetal::cpu::aot::AotCacheManager* aot_cache() noexcept { return &aot_cache_; }
+  [[nodiscard]] const xmetal::cpu::aot::AotCacheManager* aot_cache() const noexcept {
+    return &aot_cache_;
+  }
   [[nodiscard]] xmetal::kernel::KernelState* kernel_state() const noexcept {
     return kernel_state_.get();
   }
@@ -164,6 +179,22 @@ class Emulator {
   [[nodiscard]] const TelemetryCollector& telemetry() const noexcept { return telemetry_; }
   [[nodiscard]] std::uint32_t dlc_packages_found() const noexcept { return dlc_packages_found_; }
   [[nodiscard]] const EmulatorConfig& config() const noexcept { return config_; }
+
+  // Phase 8 SMC invalidation across both Tier-2 AOT cache and Tier-1 A64Backend.
+  std::size_t InvalidateGuestCodeRange(std::uint32_t guest_addr, std::uint32_t size);
+
+  // Phase 8 MetalFX 4.1, 120 Hz ProMotion VRR & Native EDR/HDR presentation controls.
+  void SetUpscalerMode(xmetal::gpu::metal4::UpscalerMode mode);
+  [[nodiscard]] xmetal::gpu::metal4::UpscalerMode GetUpscalerMode() const noexcept;
+  void SetFrameInterpolationEnabled(bool enabled);
+  [[nodiscard]] bool IsFrameInterpolationEnabled() const noexcept;
+  void SetHdrEdrEnabled(bool enabled);
+  [[nodiscard]] bool IsHdrEdrEnabled() const noexcept;
+  void SetTargetFps(std::uint32_t target_fps);
+  [[nodiscard]] std::uint32_t GetTargetFps() const noexcept;
+  [[nodiscard]] bool AttachPresentationLayer(void* ca_metal_layer);
+  void DetachPresentationLayer();
+  [[nodiscard]] bool HasAttachedPresentationLayer() const noexcept;
 
   [[nodiscard]] const xmetal::base::HostTelemetry& HostTelemetry() const noexcept {
     return host_telemetry_;
@@ -188,10 +219,23 @@ class Emulator {
   std::unique_ptr<xmetal::memory::Memory> memory_;
   std::unique_ptr<xmetal::vfs::VirtualFileSystem> vfs_;
   std::unique_ptr<xmetal::cpu::a64::A64Backend> a64_backend_;
+  xmetal::cpu::aot::AotCacheManager aot_cache_;
   std::unique_ptr<xmetal::gpu::IGraphicsSystem> graphics_system_;
   std::unique_ptr<xmetal::apu::IAudioSystem> audio_system_;
   std::unique_ptr<xmetal::hid::IInputSystem> input_system_;
   std::unique_ptr<xmetal::kernel::KernelState> kernel_state_;
+
+  std::atomic<std::uint64_t> resolve_calls_since_enqueue_{0U};
+
+  mutable std::mutex presentation_mutex_;
+  xmetal::gpu::metal4::UpscalerMode upscaler_mode_ = xmetal::gpu::metal4::UpscalerMode::kSpatial;
+  bool frame_interpolation_enabled_ = false;
+  bool hdr_edr_enabled_ = true;
+  bool hdr_edr_active_ = false;
+  bool layer_attached_ = false;
+  std::uint32_t target_fps_ = 120U;
+  float max_edr_headroom_ = 1.0F;
+  void* attached_metal_layer_ = nullptr;
 
   Patcher patcher_;
   TelemetryCollector telemetry_;

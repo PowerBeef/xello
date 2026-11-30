@@ -1020,20 +1020,20 @@ bool A64Emitter::EmitAluInstr(const hir::HIRInstr* instr) {
         } else {
           const XReg s2 = LoadGpr64(sh_val, cg.x17);
           if (op == hir::Opcode::kSha) {
-            cg.mov(cg.x16, 63U);
+            ScopedTempGpr tg(*this, RegBit(s1) | RegBit(s2) | RegBit(d), 0U);
+            cg.mov(tg.X(), 63U);
             cg.cmp(s2, 64U);
-            cg.csel(cg.x16, cg.x16, s2, HS);
-            cg.asrv(d, s1, cg.x16);
+            cg.csel(tg.X(), tg.X(), s2, HS);
+            cg.asrv(d, s1, tg.X());
           } else {
-            // Note: s1 might alias d; compute shifted result into d (or x16 if d==s2).
-            const XReg tmp = (d.getIdx() == s2.getIdx()) ? cg.x16 : d;
+            ScopedTempGpr tg(*this, RegBit(s1) | RegBit(s2) | RegBit(d), 0U);
             if (op == hir::Opcode::kShl) {
-              cg.lslv(tmp, s1, s2);
+              cg.lslv(tg.X(), s1, s2);
             } else {
-              cg.lsrv(tmp, s1, s2);
+              cg.lsrv(tg.X(), s1, s2);
             }
             cg.cmp(s2, 64U);
-            cg.csel(d, cg.xzr, tmp, HS);
+            cg.csel(d, cg.xzr, tg.X(), HS);
           }
         }
         CommitGpr(dst, d);

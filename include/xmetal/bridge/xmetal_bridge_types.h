@@ -88,6 +88,49 @@ typedef struct XMetalControllerInfo {
 
 typedef void (*XMetalGuideButtonCallback)(uint32_t user_index, uint8_t pressed, void* user_data);
 
+typedef enum XMetalUpscalerMode {
+  XMETAL_UPSCALER_MODE_NONE = 0,
+  XMETAL_UPSCALER_MODE_SPATIAL = 1,
+  XMETAL_UPSCALER_MODE_TEMPORAL = 2,
+} XMetalUpscalerMode;
+
+typedef struct XMetalPerformanceTelemetry {
+  double aot_warm_load_ms;
+  double shader_archive_load_ms;
+  double metalfx_last_spatial_gpu_ms;
+  double metalfx_last_temporal_gpu_ms;
+  double metalfx_last_interpolation_gpu_ms;
+  double display_link_frame_interval_ms;
+  uint64_t aot_warm_loaded_functions;
+  uint64_t aot_active_functions;
+  uint64_t aot_background_compiled_functions;
+  uint64_t aot_warm_boot_wx_toggles;
+  uint64_t aot_gameplay_wx_toggles;
+  uint64_t aot_smc_invalidations;
+  uint64_t shader_archive_lookup_compiles;
+  uint64_t shader_archive_flush_count;
+  uint64_t shader_archive_bytes_on_disk;
+  uint64_t shader_archive_corrupt_recoveries;
+  uint64_t metalfx_spatial_passes;
+  uint64_t metalfx_temporal_passes;
+  uint64_t metalfx_interpolation_passes;
+  uint64_t display_link_callbacks;
+  uint64_t display_link_frames_presented;
+  uint32_t target_fps;
+  float max_edr_headroom;
+  uint8_t aot_enabled;
+  uint8_t aot_warm_cache_loaded;
+  uint8_t shader_archive_enabled;
+  uint8_t shader_archive_loaded;
+  uint8_t upscaler_mode;
+  uint8_t frame_interpolation_enabled;
+  uint8_t hdr_edr_enabled;
+  uint8_t hdr_edr_active;
+  uint8_t supports_neural_accelerators;
+  uint8_t layer_attached;
+  uint8_t reserved[6];
+} XMetalPerformanceTelemetry;
+
 #ifdef __cplusplus
 }
 #endif

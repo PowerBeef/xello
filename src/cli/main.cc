@@ -13,14 +13,20 @@
 #include "xmetal/base/version.h"
 #include "xmetal/cpu/a64/a64_backend.h"
 #include "xmetal/cpu/a64/a64_code_cache.h"
+#include "xmetal/cpu/aot/aot_cache_manager.h"
+#include "xmetal/cpu/aot/aot_compiler.h"
+#include "xmetal/cpu/aot/aot_format.h"
+#include "xmetal/cpu/aot/aot_loader.h"
 #include "xmetal/cpu/hir/hir_builder.h"
 #include "xmetal/cpu/ppc/ppc_context.h"
 #include "xmetal/cpu/ppc/ppc_frontend.h"
+#include "xmetal/gpu/metal4/display_link.h"
 #include "xmetal/gpu/metal4/edram_manager.h"
 #include "xmetal/gpu/metal4/edram_rov.h"
 #include "xmetal/gpu/metal4/mesh_pipeline.h"
 #include "xmetal/gpu/metal4/metal4_context.h"
 #include "xmetal/gpu/metal4/metal4_graphics_system.h"
+#include "xmetal/gpu/metal4/metalfx_presenter.h"
 #include "xmetal/gpu/metal4/pipeline_cache.h"
 #include "xmetal/gpu/ucode/msl4_emitter.h"
 #include "xmetal/gpu/ucode/ucode.h"
@@ -55,6 +61,7 @@
 #include <iostream>
 #include <mach-o/dyld.h>
 #include <map>
+#include <numbers>
 #include <optional>
 #include <ranges>
 #include <span>
@@ -261,21 +268,31 @@ void PrintUsage() {
       << "             <path>\n"
       << "  xmetal-cli run-ppc [--bench matrix|sha256|lockfree|all] [--threads 6]\n"
       << "             [--duration-ms 1500]\n"
+      << "  xmetal-cli --benchmark-aot=<tier1|tier2> [--bench-batches 7000]\n"
       << "  xmetal-cli --games-dir <dir> "
          "--stage=<vfs-xex|ppc-scan|kernel-boot|shader-sweep|frame-capture|audio-soak|"
-         "gpu-accuracy>\n"
+         "gpu-accuracy|full-soak>\n"
       << "             [--smoke|--full] [--gpu=null|metal4] [--audio=null|auhal]\n"
       << "             [--input=null|gamecontroller] [--timeout-ms 1500]\n"
       << "             [--capture-frame=<N>] [--report-json <path>] [--baseline-dir <dir>]\n"
       << "  xmetal-cli --system-update-dir <dir> "
          "--stage=<vfs-xex|ppc-scan|kernel-boot|shader-sweep|frame-capture|audio-soak|"
-         "gpu-accuracy>\n"
+         "gpu-accuracy|full-soak>\n"
       << "             [--smoke|--full] [--report-json <path>] [--baseline-dir <dir>]\n"
       << "\nCVar overrides (CLI > Env XMETAL_* > TOML > Default):\n"
       << "  --general.log_level=<trace|debug|info|warn|error|off>\n"
       << "  --memory.protect_zero=<true|false>\n"
       << "  --memory.scribble_heap=<true|false>\n"
+      << "  --cpu.aot_enabled=<true|false>\n"
+      << "  --cpu.aot_hot_threshold=<uint64>\n"
+      << "  --cpu.aot_cache_dir=<path>\n"
       << "  --gpu.edram_mode=<auto|tier_a|tier_b>\n"
+      << "  --gpu.shader_cache_enabled=<true|false>\n"
+      << "  --gpu.shader_cache_dir=<path>\n"
+      << "  --gpu.upscaler=<spatial|temporal|none>\n"
+      << "  --gpu.frame_interpolation=<true|false>\n"
+      << "  --gpu.hdr_edr=<true|false>\n"
+      << "  --gpu.target_fps=<int64>\n"
       << "  --gpu.capture_frame=<int64>\n"
       << "  --gpu.capture_output=<path>\n"
       << "  --apu.max_queued_frames=<uint64>\n"
@@ -5712,6 +5729,1072 @@ int RunGamesDirGpuAccuracy(const fs::path& games_dir, bool full_mode, const fs::
   return any_failure ? 1 : 0;
 }
 
+// =============================================================================
+// Phase 8: Tier-1 JIT vs Tier-2 AOT Benchmark & Full-Soak Compatibility Stage
+// =============================================================================
+
+namespace phase8_cli {
+
+constexpr std::uint32_t k_aot_bench_addr = 0x82050000U;
+constexpr std::uint64_t k_aot_bench_inner_iters = 100000ULL;
+constexpr std::uint32_t k_aot_bench_default_batches = 7000U;
+
+constexpr std::uint32_t EncD(std::uint32_t op, std::uint32_t rt, std::uint32_t ra,
+                             std::int32_t imm) noexcept {
+  return (op << 26U) | ((rt & 0x1FU) << 21U) | ((ra & 0x1FU) << 16U) |
+         (static_cast<std::uint32_t>(imm) & 0xFFFFU);
+}
+
+constexpr std::uint32_t EncX(std::uint32_t op, std::uint32_t rt, std::uint32_t ra, std::uint32_t rb,
+                             std::uint32_t xo, bool rc = false) noexcept {
+  return (op << 26U) | ((rt & 0x1FU) << 21U) | ((ra & 0x1FU) << 16U) | ((rb & 0x1FU) << 11U) |
+         ((xo & 0x3FFU) << 1U) | (rc ? 1U : 0U);
+}
+
+constexpr std::uint32_t EncXo(std::uint32_t rt, std::uint32_t ra, std::uint32_t rb,
+                              std::uint32_t xo, bool rc = false) noexcept {
+  return EncX(31U, rt, ra, rb, xo, rc);
+}
+
+constexpr std::uint32_t EncBc(std::uint32_t bo, std::uint32_t bi, std::int32_t rel_bytes) noexcept {
+  return (16U << 26U) | ((bo & 0x1FU) << 21U) | ((bi & 0x1FU) << 16U) |
+         (static_cast<std::uint32_t>(rel_bytes) & 0xFFFCU);
+}
+
+constexpr std::uint32_t EncVx(std::uint32_t vd, std::uint32_t va, std::uint32_t vb,
+                              std::uint32_t xo) noexcept {
+  return (4U << 26U) | ((vd & 0x1FU) << 21U) | ((va & 0x1FU) << 16U) | ((vb & 0x1FU) << 11U) |
+         (xo & 0x7FFU);
+}
+
+constexpr std::uint32_t EncVa(std::uint32_t vd, std::uint32_t va, std::uint32_t vb,
+                              std::uint32_t vc, std::uint32_t xo) noexcept {
+  return (4U << 26U) | ((vd & 0x1FU) << 21U) | ((va & 0x1FU) << 16U) | ((vb & 0x1FU) << 11U) |
+         ((vc & 0x1FU) << 6U) | (xo & 0x3FU);
+}
+
+constexpr std::uint32_t EncVd128(std::uint32_t vd) noexcept {
+  return ((vd & 0x1FU) << 21U) | ((vd & 0x60U) >> 3U);
+}
+
+constexpr std::uint32_t EncVa128(std::uint32_t va) noexcept {
+  return ((va & 0x1FU) << 16U) | (va & 0x20U) | ((va & 0x40U) << 4U);
+}
+
+constexpr std::uint32_t EncVb128(std::uint32_t vb) noexcept {
+  return ((vb & 0x1FU) << 11U) | ((vb & 0x60U) >> 5U);
+}
+
+constexpr std::uint32_t EncVx128P5(std::uint32_t vd, std::uint32_t va, std::uint32_t vb,
+                                   std::uint32_t xop) noexcept {
+  return (5U << 26U) | EncVd128(vd) | EncVa128(va) | EncVb128(vb) | (xop & 0x3D0U);
+}
+
+constexpr std::uint32_t EncVpermwi128(std::uint32_t vd, std::uint32_t vb,
+                                      std::uint8_t perm) noexcept {
+  return (6U << 26U) | EncVd128(vd) | EncVb128(vb) |
+         ((static_cast<std::uint32_t>(perm) & 0xF8U) << 13U) |
+         ((static_cast<std::uint32_t>(perm) & 0x07U) << 6U) | 0x210U;
+}
+
+[[nodiscard]] constexpr std::array<std::uint32_t, 15U> BuildAotBenchmarkKernelWords() noexcept {
+  return {
+      EncD(14U, 9U, 7U, 3),               // addi r9, r7, 3
+      EncXo(3U, 3U, 7U, 266U, true),      // add. r3, r3, r7
+      EncX(31U, 4U, 4U, 3U, 316U, true),  // xor. r4, r4, r3
+      EncXo(5U, 5U, 8U, 266U, true),      // add. r5, r5, r8
+      EncXo(3U, 9U, 3U, 40U, true),       // subf. r3, r9, r3
+      EncXo(3U, 3U, 4U, 266U, true),      // add. r3, r3, r4
+      EncVa(0U, 0U, 4U, 3U, 46U),         // vmaddfp v0, v0, v3, v4
+      EncVx128P5(2U, 0U, 1U, 0x110U),     // vdot4fp128 v2, v0, v1
+      EncVpermwi128(2U, 2U, 0x00U),       // vpermwi128 v2, v2, 0x00
+      EncVx(1U, 1U, 2U, 10U),             // vaddfp v1, v1, v2
+      EncVx(0U, 0U, 4U, 10U),             // vaddfp v0, v0, v4
+      EncD(14U, 6U, 6U, -1),              // addi r6, r6, -1
+      EncD(11U, 0U, 6U, 0),               // cmpwi cr0, r6, 0
+      EncBc(4U, 2U, -48),                 // bne cr0, loop
+      0x4E800020U,                        // blr
+  };
+}
+
+[[nodiscard]] xmetal::cpu::ppc::PPCContext MakeAotBenchContext(std::uint64_t iterations) noexcept {
+  xmetal::cpu::ppc::PPCContext ctx{};
+  ctx.r[3] = 0x12345ULL;
+  ctx.r[4] = 0x9E3779B9ULL;
+  ctx.r[5] = 17ULL;
+  ctx.r[6] = iterations;
+  ctx.r[7] = 13ULL;
+  ctx.r[8] = 29ULL;
+  ctx.v[0] = {.f32 = {0.25F, 0.5F, 0.75F, 1.0F}};
+  ctx.v[1] = {.f32 = {0.125F, -0.25F, 0.375F, 0.5F}};
+  ctx.v[3] = {.f32 = {0.999F, 0.998F, 0.997F, 0.996F}};
+  ctx.v[4] = {.f32 = {0.001F, 0.002F, -0.001F, 0.0005F}};
+  return ctx;
+}
+
+[[nodiscard]] bool ParseSha256HexBytes(std::string_view hex,
+                                       std::array<std::uint8_t, 32U>* out) noexcept {
+  if (out == nullptr || hex.size() != 64U) {
+    return false;
+  }
+  const auto nibble = [](char ch) noexcept -> int {
+    if (ch >= '0' && ch <= '9') {
+      return ch - '0';
+    }
+    if (ch >= 'a' && ch <= 'f') {
+      return 10 + (ch - 'a');
+    }
+    if (ch >= 'A' && ch <= 'F') {
+      return 10 + (ch - 'A');
+    }
+    return -1;
+  };
+  for (std::size_t i = 0U; i < 32U; ++i) {
+    const int hi = nibble(hex[i * 2U]);
+    const int lo = nibble(hex[(i * 2U) + 1U]);
+    if (hi < 0 || lo < 0) {
+      return false;
+    }
+    const auto hi_u = static_cast<unsigned int>(hi);
+    const auto lo_u = static_cast<unsigned int>(lo);
+    (*out)[i] = static_cast<std::uint8_t>((hi_u << 4U) | lo_u);
+  }
+  return true;
+}
+
+struct AotSpeedupReport {
+  bool ok = false;
+  bool bit_exact = false;
+  double tier1_median_us = 0.0;
+  double tier2_median_us = 0.0;
+  double speedup = 0.0;
+  double cpu_reduction_pct = 0.0;
+  std::uint64_t warm_boot_wx_toggles = 0U;
+  std::uint64_t gameplay_wx_toggles = 0U;
+  double warm_load_ms = 0.0;
+};
+
+[[nodiscard]] AotSpeedupReport MeasureAotSpeedup(const fs::path& aot_cache_dir,
+                                                 const xmetal::memory::MemoryConfig& mem_cfg) {
+  AotSpeedupReport rep{};
+  xmetal::memory::Memory mem_t1;
+  xmetal::memory::Memory mem_t2;
+  if (!mem_t1.Initialize(mem_cfg) || !mem_t2.Initialize(mem_cfg)) {
+    return rep;
+  }
+  if (!mem_t1.AllocateAt(0x82000000U, 0x00100000U, xmetal::memory::PageAccess::kExecuteReadWrite) ||
+      !mem_t2.AllocateAt(0x82000000U, 0x00100000U, xmetal::memory::PageAccess::kExecuteReadWrite)) {
+    return rep;
+  }
+
+  const auto words = BuildAotBenchmarkKernelWords();
+  for (std::size_t i = 0U; i < words.size(); ++i) {
+    const auto addr = k_aot_bench_addr + static_cast<std::uint32_t>(i * 4U);
+    mem_t1.Write<std::uint32_t>(addr, words[i]);
+    mem_t2.Write<std::uint32_t>(addr, words[i]);
+  }
+  const std::uint32_t end_addr = k_aot_bench_addr + static_cast<std::uint32_t>(words.size() * 4U);
+
+  xmetal::cpu::a64::A64BackendConfig cfg{};
+  cfg.code_cache_size = 16ULL * 1024ULL * 1024ULL;
+  cfg.install_exception_handler = false;
+
+  xmetal::cpu::a64::A64Backend t1_backend;
+  xmetal::cpu::a64::A64Backend t2_backend;
+  if (!t1_backend.Initialize(&mem_t1, cfg) || !t2_backend.Initialize(&mem_t2, cfg)) {
+    return rep;
+  }
+
+  xmetal::cpu::hir::HIRBuilder t1_builder;
+  if (!xmetal::cpu::ppc::PpcFrontend::TranslateFunction(mem_t1, k_aot_bench_addr, end_addr,
+                                                        t1_builder)
+           .ok) {
+    return rep;
+  }
+  const auto t1_comp = t1_backend.CompileHIR(t1_builder.Module(), k_aot_bench_addr, "soak_tier1");
+  if (!t1_comp.ok) {
+    return rep;
+  }
+
+  xmetal::cpu::aot::AotCompileOptions aot_opts{};
+  aot_opts.validate_hir = true;
+  xmetal::cpu::aot::AotCompiler compiler(t2_backend.features(), aot_opts);
+  auto t2_comp = compiler.CompileGuestFunction(mem_t2, k_aot_bench_addr, end_addr);
+  if (!t2_comp.ok || !t2_comp.audit_report.IsClean()) {
+    return rep;
+  }
+
+  const std::array<std::uint8_t, 8U> seed = {'X', 'M', 'A', 'O', 'T', 'K', 'P', 'I'};
+  const auto xex_hash = xmetal::cpu::aot::ComputeSha256(seed);
+  const std::uint64_t cpu_mask = xmetal::cpu::aot::ComputeCpuFeatureMask(t2_backend.features());
+  xmetal::cpu::aot::AotArchive archive{};
+  archive.xex_sha256 = xex_hash;
+  archive.cpu_feature_mask = cpu_mask;
+  archive.functions.push_back(std::move(t2_comp.function));
+
+  const fs::path cache_file = xmetal::cpu::aot::BuildCacheFilePath(
+      aot_cache_dir, xex_hash, xmetal::cpu::aot::aot_abi_version, cpu_mask);
+  if (xmetal::cpu::aot::WriteArchiveToFile(cache_file, archive) !=
+      xmetal::cpu::aot::AotFormatStatus::kOk) {
+    return rep;
+  }
+
+  xmetal::cpu::aot::AotLoader loader;
+  const auto load_res = loader.LoadWarmCache(
+      cache_file, xex_hash, cpu_mask, xmetal::cpu::aot::AotRuntimeSymbols::FromBackend(t2_backend),
+      t2_backend.code_cache());
+  if (!load_res.ok) {
+    return rep;
+  }
+  void* const aot_code = t2_backend.code_cache().LookupCompiledEntry(k_aot_bench_addr);
+  if (aot_code == nullptr) {
+    return rep;
+  }
+
+  // Warmup + bit-exact check.
+  auto v1 = MakeAotBenchContext(4096ULL);
+  auto v2 = MakeAotBenchContext(4096ULL);
+  if (!t1_backend.ExecuteHostCode(&v1, t1_comp.host_code) ||
+      !t2_backend.ExecuteHostCode(&v2, aot_code)) {
+    return rep;
+  }
+  bool exact = (v1.r[3] == v2.r[3] && v1.r[4] == v2.r[4] && v1.r[5] == v2.r[5]);
+  for (std::uint32_t vr = 0U; vr < 4U; ++vr) {
+    if (v1.v[vr].u64[0] != v2.v[vr].u64[0] || v1.v[vr].u64[1] != v2.v[vr].u64[1]) {
+      exact = false;
+    }
+  }
+  rep.bit_exact = exact;
+
+  constexpr int k_trials = 7;
+  std::vector<double> t1_us;
+  std::vector<double> t2_us;
+  t1_us.reserve(k_trials);
+  t2_us.reserve(k_trials);
+
+  for (int t = 0; t < k_trials; ++t) {
+    auto c1 = MakeAotBenchContext(k_aot_bench_inner_iters);
+    const auto s1 = std::chrono::steady_clock::now();
+    (void)t1_backend.ExecuteHostCode(&c1, t1_comp.host_code);
+    const auto e1 = std::chrono::steady_clock::now();
+    t1_us.push_back(std::chrono::duration<double, std::micro>(e1 - s1).count());
+
+    auto c2 = MakeAotBenchContext(k_aot_bench_inner_iters);
+    const auto s2 = std::chrono::steady_clock::now();
+    (void)t2_backend.ExecuteHostCode(&c2, aot_code);
+    const auto e2 = std::chrono::steady_clock::now();
+    t2_us.push_back(std::chrono::duration<double, std::micro>(e2 - s2).count());
+  }
+
+  std::ranges::sort(t1_us);
+  std::ranges::sort(t2_us);
+  rep.tier1_median_us = t1_us[k_trials / 2];
+  rep.tier2_median_us = t2_us[k_trials / 2];
+  rep.speedup = (rep.tier2_median_us > 0.0) ? (rep.tier1_median_us / rep.tier2_median_us) : 0.0;
+  rep.cpu_reduction_pct = (rep.tier1_median_us > 0.0)
+                              ? ((1.0 - (rep.tier2_median_us / rep.tier1_median_us)) * 100.0)
+                              : 0.0;
+  rep.warm_boot_wx_toggles = load_res.warm_boot_wx_toggles;
+  rep.gameplay_wx_toggles = loader.gameplay_wx_toggles();
+  rep.warm_load_ms = load_res.warm_load_ms;
+  rep.ok = rep.bit_exact && (rep.speedup >= 1.25) && (rep.warm_boot_wx_toggles == 1ULL) &&
+           (rep.gameplay_wx_toggles == 0ULL) && (rep.warm_load_ms < 500.0);
+  return rep;
+}
+
+int RunBenchmarkAot(std::string_view mode, std::uint32_t batches,
+                    const xmetal::memory::MemoryConfig& mem_cfg) {
+  const bool is_tier1 = EqualsIgnoreCaseAscii(mode, "tier1");
+  const bool is_tier2 = EqualsIgnoreCaseAscii(mode, "tier2");
+  if (!is_tier1 && !is_tier2) {
+    std::cerr << "--benchmark-aot expects 'tier1' or 'tier2' (got '" << mode << "')\n";
+    return 1;
+  }
+  const std::uint32_t eff_batches = std::max<std::uint32_t>(batches, 1U);
+
+  xmetal::memory::Memory memory;
+  if (!memory.Initialize(mem_cfg) ||
+      !memory.AllocateAt(0x82000000U, 0x00100000U, xmetal::memory::PageAccess::kExecuteReadWrite)) {
+    std::cerr << "benchmark-aot: failed to initialize guest memory\n";
+    return 1;
+  }
+
+  const auto words = BuildAotBenchmarkKernelWords();
+  for (std::size_t i = 0U; i < words.size(); ++i) {
+    memory.Write<std::uint32_t>(k_aot_bench_addr + static_cast<std::uint32_t>(i * 4U), words[i]);
+  }
+  const std::uint32_t end_addr = k_aot_bench_addr + static_cast<std::uint32_t>(words.size() * 4U);
+
+  xmetal::cpu::a64::A64BackendConfig cfg{};
+  cfg.code_cache_size = 16ULL * 1024ULL * 1024ULL;
+  cfg.install_exception_handler = false;
+
+  xmetal::cpu::a64::A64Backend backend;
+  if (!backend.Initialize(&memory, cfg)) {
+    std::cerr << "benchmark-aot: failed to initialize A64Backend\n";
+    return 1;
+  }
+
+  void* entry_code = nullptr;
+  std::uint64_t warm_wx_toggles = 0U;
+  std::uint64_t gameplay_wx_toggles = 0U;
+  double warm_load_ms = 0.0;
+  std::size_t code_bytes = 0U;
+  xmetal::cpu::aot::AotLoader aot_loader;
+
+  if (is_tier1) {
+    xmetal::cpu::hir::HIRBuilder builder;
+    if (!xmetal::cpu::ppc::PpcFrontend::TranslateFunction(memory, k_aot_bench_addr, end_addr,
+                                                          builder)
+             .ok) {
+      std::cerr << "benchmark-aot: Tier-1 translation failed\n";
+      return 1;
+    }
+    const auto comp = backend.CompileHIR(builder.Module(), k_aot_bench_addr, "bench_tier1");
+    if (!comp.ok) {
+      std::cerr << "benchmark-aot: Tier-1 compilation failed: " << comp.error << "\n";
+      return 1;
+    }
+    entry_code = comp.host_code;
+    code_bytes = comp.host_code_bytes;
+  } else {
+    xmetal::cpu::aot::AotCompileOptions aot_opts{};
+    aot_opts.validate_hir = true;
+    xmetal::cpu::aot::AotCompiler compiler(backend.features(), aot_opts);
+    auto comp = compiler.CompileGuestFunction(memory, k_aot_bench_addr, end_addr);
+    if (!comp.ok || !comp.audit_report.IsClean()) {
+      std::cerr << "benchmark-aot: Tier-2 AOT compile failed: " << comp.error << "\n";
+      return 1;
+    }
+    const std::array<std::uint8_t, 8U> seed = {'X', 'M', 'A', 'O', 'T', 'B', 'E', 'N'};
+    const auto xex_hash = xmetal::cpu::aot::ComputeSha256(seed);
+    const std::uint64_t cpu_mask = xmetal::cpu::aot::ComputeCpuFeatureMask(backend.features());
+    xmetal::cpu::aot::AotArchive archive{};
+    archive.xex_sha256 = xex_hash;
+    archive.cpu_feature_mask = cpu_mask;
+    archive.functions.push_back(std::move(comp.function));
+
+    const fs::path tmp_dir =
+        fs::temp_directory_path() /
+        ("xmetal_aot_bench_" + std::to_string(static_cast<std::uint64_t>(
+                                   std::chrono::steady_clock::now().time_since_epoch().count())));
+    const fs::path cache_file = xmetal::cpu::aot::BuildCacheFilePath(
+        tmp_dir, xex_hash, xmetal::cpu::aot::aot_abi_version, cpu_mask);
+    const auto write_st = xmetal::cpu::aot::WriteArchiveToFile(cache_file, archive);
+    if (write_st != xmetal::cpu::aot::AotFormatStatus::kOk) {
+      std::cerr << "benchmark-aot: failed to write .xmaot cache file\n";
+      return 1;
+    }
+    const auto load_res = aot_loader.LoadWarmCache(
+        cache_file, xex_hash, cpu_mask, xmetal::cpu::aot::AotRuntimeSymbols::FromBackend(backend),
+        backend.code_cache());
+    std::error_code rm_ec;
+    fs::remove_all(tmp_dir, rm_ec);
+    if (!load_res.ok) {
+      std::cerr << "benchmark-aot: Tier-2 AOT warm load failed: " << load_res.error << "\n";
+      return 1;
+    }
+    entry_code = backend.code_cache().LookupCompiledEntry(k_aot_bench_addr);
+    warm_wx_toggles = load_res.warm_boot_wx_toggles;
+    gameplay_wx_toggles = aot_loader.gameplay_wx_toggles();
+    warm_load_ms = load_res.warm_load_ms;
+    code_bytes = load_res.total_code_bytes;
+  }
+
+  if (entry_code == nullptr) {
+    std::cerr << "benchmark-aot: missing compiled entry code\n";
+    return 1;
+  }
+
+  // Brief warmup before timed loop.
+  for (int w = 0; w < 2; ++w) {
+    auto warm_ctx = MakeAotBenchContext(10000ULL);
+    (void)backend.ExecuteHostCode(&warm_ctx, entry_code);
+  }
+
+  std::uint64_t checksum_r3 = 0ULL;
+  std::uint32_t checksum_v0 = 0U;
+  const auto t0 = std::chrono::steady_clock::now();
+  for (std::uint32_t b = 0U; b < eff_batches; ++b) {
+    auto ctx = MakeAotBenchContext(k_aot_bench_inner_iters);
+    if (!backend.ExecuteHostCode(&ctx, entry_code)) {
+      std::cerr << "benchmark-aot: execution failed at batch " << b << "\n";
+      return 1;
+    }
+    checksum_r3 = (checksum_r3 * 1315423911ULL) ^ (ctx.r[3] + b);
+    checksum_v0 = (checksum_v0 * 2654435761U) ^ ctx.v[0].u32[0];
+  }
+  const auto t1 = std::chrono::steady_clock::now();
+  const double elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+  const std::uint64_t total_guest_iters =
+      static_cast<std::uint64_t>(eff_batches) * k_aot_bench_inner_iters;
+
+  if (is_tier2) {
+    gameplay_wx_toggles = aot_loader.gameplay_wx_toggles();
+  }
+
+  std::cout << "X-Metal AOT Benchmark (mode=" << (is_tier2 ? "tier2" : "tier1")
+            << ", batches=" << eff_batches << ", guest_iters=" << total_guest_iters
+            << ", code_bytes=" << code_bytes << ")\n"
+            << "  elapsed_ms=" << std::fixed << std::setprecision(3) << elapsed_ms
+            << " ms | per_batch_us=" << std::setprecision(2)
+            << ((elapsed_ms * 1000.0) / static_cast<double>(eff_batches))
+            << " us | warm_load_ms=" << std::setprecision(3) << warm_load_ms
+            << " ms | warm_wx=" << warm_wx_toggles << " | gameplay_wx=" << gameplay_wx_toggles
+            << " | checksum_r3=" << Hex64(checksum_r3) << " | checksum_v0=" << Hex32(checksum_v0)
+            << "\n";
+
+  aot_loader.Unload();
+  backend.Shutdown();
+  memory.Shutdown();
+  return 0;
+}
+
+struct FullSoakTitleRecord {
+  std::string filename;
+  std::string package_format;
+  std::uint32_t title_id = 0U;
+  std::uint32_t media_id = 0U;
+  bool ok = false;
+  std::string error;
+
+  // Tier-2 AOT cold -> warm metrics
+  std::size_t pdata_functions_total = 0U;
+  std::size_t aot_cold_compiled_functions = 0U;
+  std::size_t aot_warm_loaded_functions = 0U;
+  std::uint64_t aot_warm_boot_wx_toggles = 0U;
+  std::uint64_t aot_gameplay_wx_toggles = 0U;
+  double aot_cold_compile_ms = 0.0;
+  double aot_warm_load_ms = 0.0;
+  std::uint64_t aot_file_bytes = 0U;
+  bool aot_warm_ok = false;
+
+  // Persistent MTL4Archive cold -> warm metrics
+  bool shader_gpu_tested = false;
+  std::size_t shaders_extracted = 0U;
+  std::size_t shaders_cold_compiled = 0U;
+  std::uint64_t shader_archive_bytes = 0U;
+  double shader_warm_load_ms = 0.0;
+  std::uint64_t shader_warm_lookup_compiles = 0U;
+  bool shader_warm_ok = false;
+
+  double total_ms = 0.0;
+};
+
+struct FullSoakLiveGpuReport {
+  bool gpu_available = false;
+  std::string device_name = "none (sandbox)";
+  bool supports_neural_accelerators = false;
+  bool spatial_720p_to_4k_ok = false;
+  double spatial_720p_to_4k_median_ms = 0.0;
+  bool spatial_720p_to_4k_kpi_ok = false;
+  bool temporal_subrect_ok = false;
+  bool frame_interp_ok = false;
+  bool edr_linear_ok = false;
+  float edr_linear_peak = 0.0F;
+  bool edr_7e3_ok = false;
+  float edr_7e3_peak = 0.0F;
+  bool display_contracts_ok = false;
+};
+
+[[nodiscard]] std::string SerializeFullSoakTitleJson(const FullSoakTitleRecord& rec,
+                                                     int indent_spaces) {
+  const std::string pad(static_cast<std::size_t>(indent_spaces), ' ');
+  const std::string pad2(static_cast<std::size_t>(indent_spaces + 2), ' ');
+  std::ostringstream os;
+  os << std::fixed << std::setprecision(3);
+  os << "{\n"
+     << pad2 << R"("filename": ")" << JsonEscape(rec.filename) << "\",\n"
+     << pad2 << R"("format": ")" << JsonEscape(rec.package_format) << "\",\n"
+     << pad2 << R"("title_id": ")" << Hex32Plain(rec.title_id) << "\",\n"
+     << pad2 << R"("media_id": ")" << Hex32Plain(rec.media_id) << "\",\n"
+     << pad2 << R"("ok": )" << (rec.ok ? "true" : "false") << ",\n"
+     << pad2 << R"("pdata_functions_total": )" << rec.pdata_functions_total << ",\n"
+     << pad2 << R"("aot_cold_compiled_functions": )" << rec.aot_cold_compiled_functions << ",\n"
+     << pad2 << R"("aot_warm_loaded_functions": )" << rec.aot_warm_loaded_functions << ",\n"
+     << pad2 << R"("aot_warm_boot_wx_toggles": )" << rec.aot_warm_boot_wx_toggles << ",\n"
+     << pad2 << R"("aot_gameplay_wx_toggles": )" << rec.aot_gameplay_wx_toggles << ",\n"
+     << pad2 << R"("aot_cold_compile_ms": )" << rec.aot_cold_compile_ms << ",\n"
+     << pad2 << R"("aot_warm_load_ms": )" << rec.aot_warm_load_ms << ",\n"
+     << pad2 << R"("aot_file_bytes": )" << rec.aot_file_bytes << ",\n"
+     << pad2 << R"("aot_warm_ok": )" << (rec.aot_warm_ok ? "true" : "false") << ",\n"
+     << pad2 << R"("shader_gpu_tested": )" << (rec.shader_gpu_tested ? "true" : "false") << ",\n"
+     << pad2 << R"("shaders_extracted": )" << rec.shaders_extracted << ",\n"
+     << pad2 << R"("shaders_cold_compiled": )" << rec.shaders_cold_compiled << ",\n"
+     << pad2 << R"("shader_archive_bytes": )" << rec.shader_archive_bytes << ",\n"
+     << pad2 << R"("shader_warm_load_ms": )" << rec.shader_warm_load_ms << ",\n"
+     << pad2 << R"("shader_warm_lookup_compiles": )" << rec.shader_warm_lookup_compiles << ",\n"
+     << pad2 << R"("shader_warm_ok": )" << (rec.shader_warm_ok ? "true" : "false") << ",\n"
+     << pad2 << R"("total_ms": )" << rec.total_ms;
+  if (!rec.error.empty()) {
+    os << ",\n" << pad2 << R"("error": ")" << JsonEscape(rec.error) << "\"";
+  }
+  os << "\n" << pad << "}";
+  return os.str();
+}
+
+int RunGamesDirFullSoak(const fs::path& games_dir, bool full_mode,
+                        const std::optional<fs::path>& report_json,
+                        const std::optional<fs::path>& baseline_dir,
+                        const xmetal::memory::MemoryConfig& mem_config,
+                        const xmetal::kernel::XexKeyRing& key_ring) {
+  XMETAL_SIGNPOST_SCOPE(xmetal::base::LogCategory::kRuntime, "cli_games_full_soak");
+
+  std::error_code ec;
+  if (!fs::is_directory(games_dir, ec)) {
+    std::cerr << "games-dir: directory not found: " << games_dir.string() << "\n";
+    return 1;
+  }
+
+  std::vector<fs::path> candidates;
+  for (const auto& entry : fs::directory_iterator(games_dir, ec)) {
+    if (ec) {
+      break;
+    }
+    const fs::path& p = entry.path();
+    const std::string fname = p.filename().string();
+    if (!fname.empty() && fname[0] == '.') {
+      continue;
+    }
+    if (entry.is_regular_file(ec)) {
+      if (xmetal::vfs::DetectPackageFormat(p) != xmetal::vfs::PackageFormat::kUnknown) {
+        candidates.push_back(p);
+      }
+    } else if (entry.is_directory(ec)) {
+      if (!EqualsIgnoreCaseAscii(fname, "dlc") && IsSupportedGameDirectory(p)) {
+        candidates.push_back(p);
+      }
+    }
+  }
+  std::ranges::sort(candidates, [](const fs::path& a, const fs::path& b) {
+    return a.filename().string() < b.filename().string();
+  });
+
+  std::vector<fs::path> selected;
+  if (full_mode) {
+    selected = candidates;
+  } else if (!candidates.empty()) {
+    for (const fs::path& p : candidates) {
+      const std::string lower = ToLowerAscii(p.filename().string());
+      if (lower.find("halo 4") != std::string::npos && lower.find("disc 1") != std::string::npos) {
+        selected.push_back(p);
+        break;
+      }
+    }
+    if (selected.empty()) {
+      selected.push_back(candidates.front());
+    }
+  }
+
+  const bool cleanup_cache_dir = !baseline_dir.has_value();
+  const fs::path cache_root =
+      baseline_dir.has_value()
+          ? (*baseline_dir / "phase8-cache")
+          : (fs::temp_directory_path() /
+             ("xmetal_phase8_soak_" +
+              std::to_string(static_cast<std::uint64_t>(
+                  std::chrono::steady_clock::now().time_since_epoch().count()))));
+  const fs::path aot_cache_dir = cache_root / "aot";
+  const fs::path shader_cache_dir = cache_root / "shaders";
+  fs::create_directories(aot_cache_dir, ec);
+  fs::create_directories(shader_cache_dir, ec);
+
+  // 1. Measure Tier-2 AOT vs Tier-1 JIT speedup KPI (>= 1.25x / >= 25% CPU reduction).
+  const AotSpeedupReport aot_kpi = MeasureAotSpeedup(aot_cache_dir, mem_config);
+
+  // 2. Probe Metal 4.1 GPU & verify MetalFX 4.1 + EDR + DisplayLink contracts.
+  FullSoakLiveGpuReport gpu_rep{};
+  {
+    const auto r120 = xmetal::gpu::metal4::FrameRateRangeConfig::ClampedForTargetFps(120U);
+    xmetal::gpu::metal4::DisplayLayerConfig edr_cfg{};
+    edr_cfg.request_hdr_edr = true;
+    edr_cfg.display_max_edr_headroom = 4.0F;
+    const auto edr_resolved = xmetal::gpu::metal4::ResolveDisplayLayerConfig(edr_cfg);
+    xmetal::gpu::metal4::SpatialScalerDesc sp_desc{};
+    gpu_rep.display_contracts_ok = r120.IsValid() && edr_resolved.edr_active && sp_desc.Validate();
+  }
+
+  xmetal::memory::Memory memory;
+  if (!memory.Initialize(mem_config)) {
+    std::cerr << "full-soak: failed to initialize 512 MiB UMA guest memory\n";
+    return 1;
+  }
+
+  const auto probed_caps = xmetal::gpu::metal4::ProbeMetal4Capabilities();
+  xmetal::gpu::metal4::Metal4Context metal_ctx;
+  bool has_live_gpu = false;
+  if (probed_caps.has_device && metal_ctx.Initialize(&memory)) {
+    has_live_gpu = true;
+    gpu_rep.gpu_available = true;
+    gpu_rep.device_name = probed_caps.device_name;
+
+    xmetal::gpu::metal4::MetalFxPresenter presenter;
+    if (presenter.Initialize(&metal_ctx)) {
+      gpu_rep.supports_neural_accelerators = presenter.supports_neural_accelerators();
+      const auto bench = presenter.BenchmarkSpatial720pTo4KMs(
+          3U, 15U, xmetal::gpu::metal4::SpatialColorProcessingMode::kHdr);
+      gpu_rep.spatial_720p_to_4k_ok = bench.ok;
+      gpu_rep.spatial_720p_to_4k_median_ms = bench.median_gpu_ms;
+      gpu_rep.spatial_720p_to_4k_kpi_ok = bench.ok && bench.meets_kpi;
+
+      xmetal::gpu::metal4::TemporalScalerDesc tdesc{};
+      tdesc.input_width = 640U;
+      tdesc.input_height = 360U;
+      tdesc.output_width = 1280U;
+      tdesc.output_height = 720U;
+      tdesc.output_resolution_motion_vectors_enabled = true;
+      tdesc.jittered_motion_vectors_enabled = true;
+      tdesc.reactive_mask_enabled = true;
+      xmetal::gpu::metal4::TemporalFrameParams tparams{};
+      tparams.input_content_width = 576U;
+      tparams.input_content_height = 320U;
+      tparams.color_offset = {.x = 32U, .y = 16U};
+      tparams.depth_offset = {.x = 32U, .y = 16U};
+      tparams.motion_offset = {.x = 64U, .y = 32U};
+      tparams.reactive_mask_offset = {.x = 32U, .y = 16U};
+      tparams.output_offset = {.x = 64U, .y = 32U};
+      tparams.motion_texture_width = 1344U;
+      tparams.motion_texture_height = 752U;
+      tparams.output_texture_width = 1344U;
+      tparams.output_texture_height = 752U;
+      tparams.jitter_offset_x = 0.25F;
+      tparams.jitter_offset_y = -0.25F;
+      tparams.reset = true;
+      gpu_rep.temporal_subrect_ok = presenter.VerifyTemporalUpscale(tdesc, tparams).ok;
+
+      xmetal::gpu::metal4::FrameInterpolatorDesc fdesc{};
+      fdesc.input_width = 640U;
+      fdesc.input_height = 360U;
+      fdesc.output_width = 640U;
+      fdesc.output_height = 360U;
+      fdesc.enable_ui_texture = true;
+      fdesc.requires_prev_color_texture = false;
+      xmetal::gpu::metal4::FrameInterpolatorParams fparams{};
+      fparams.content_width = 576U;
+      fparams.content_height = 320U;
+      fparams.depth_offset = {.x = 32U, .y = 16U};
+      fparams.motion_offset = {.x = 32U, .y = 16U};
+      fparams.output_offset = {.x = 32U, .y = 16U};
+      fparams.output_texture_width = 672U;
+      fparams.output_texture_height = 376U;
+      fparams.world_to_view_matrix = {
+          1.0F, 0.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F,  0.0F,
+          0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, -5.0F, 1.0F,
+      };
+      fparams.view_to_clip_matrix = {
+          1.299F, 0.0F, 0.0F, 0.0F, 0.0F,   std::numbers::sqrt3_v<float>,
+          0.0F,   0.0F, 0.0F, 0.0F, 0.001F, -1.0F,
+          0.0F,   0.0F, 0.1F, 0.0F,
+      };
+      fparams.should_reset_history = true;
+      gpu_rep.frame_interp_ok = presenter.VerifyFrameInterpolation(fdesc, fparams).ok;
+
+      const auto edr_lin = presenter.VerifyEdrPresentBlit(3.5F, 4.0F, false);
+      gpu_rep.edr_linear_ok = edr_lin.ok && (edr_lin.peak_luminance > 1.0F);
+      gpu_rep.edr_linear_peak = edr_lin.peak_luminance;
+
+      const auto edr_7e3 = presenter.VerifyEdrPresentBlit(3.5F, 4.0F, true);
+      gpu_rep.edr_7e3_ok = edr_7e3.ok && (edr_7e3.peak_luminance > 1.0F);
+      gpu_rep.edr_7e3_peak = edr_7e3.peak_luminance;
+
+      presenter.Shutdown();
+    }
+  }
+
+  std::cout << "X-Metal Phase 8 Full-Soak Harness (stage=full-soak, mode="
+            << (full_mode ? "full" : "smoke") << ", titles=" << selected.size() << "/"
+            << candidates.size() << ", device=" << gpu_rep.device_name << ")\n"
+            << "  AOT KPI:     Tier-1=" << std::fixed << std::setprecision(1)
+            << aot_kpi.tier1_median_us << " us vs Tier-2=" << aot_kpi.tier2_median_us << " us -> "
+            << std::setprecision(2) << aot_kpi.speedup << "x (" << std::setprecision(1)
+            << aot_kpi.cpu_reduction_pct
+            << "% CPU reduction, bit_exact=" << (aot_kpi.bit_exact ? "PASS" : "FAIL")
+            << ", warm_wx=" << aot_kpi.warm_boot_wx_toggles
+            << ", gameplay_wx=" << aot_kpi.gameplay_wx_toggles << ")\n";
+  if (has_live_gpu) {
+    std::cout << "  MetalFX 4.1: Spatial720p->4K=" << std::fixed << std::setprecision(3)
+              << gpu_rep.spatial_720p_to_4k_median_ms << " ms ("
+              << (gpu_rep.spatial_720p_to_4k_kpi_ok ? "PASS < 1.2ms" : "FAIL")
+              << ") | TemporalSubrect=" << (gpu_rep.temporal_subrect_ok ? "PASS" : "FAIL")
+              << " | FrameInterp=" << (gpu_rep.frame_interp_ok ? "PASS" : "FAIL")
+              << " | EDR[lin=" << (gpu_rep.edr_linear_ok ? "PASS" : "FAIL")
+              << ", 7e3=" << (gpu_rep.edr_7e3_ok ? "PASS" : "FAIL")
+              << "] | NeuralAccel=" << (gpu_rep.supports_neural_accelerators ? "YES" : "NO")
+              << "\n";
+  } else {
+    std::cout << "  MetalFX 4.1: sandbox-skipped (display/descriptor contracts="
+              << (gpu_rep.display_contracts_ok ? "PASS" : "FAIL") << ")\n";
+  }
+
+  bool any_failure = !aot_kpi.ok || !gpu_rep.display_contracts_ok;
+  if (has_live_gpu) {
+    if (!gpu_rep.spatial_720p_to_4k_kpi_ok || !gpu_rep.temporal_subrect_ok ||
+        !gpu_rep.frame_interp_ok || !gpu_rep.edr_linear_ok || !gpu_rep.edr_7e3_ok) {
+      any_failure = true;
+    }
+  }
+
+  std::vector<FullSoakTitleRecord> records;
+  records.reserve(selected.size());
+
+  for (const fs::path& item : selected) {
+    const auto t0 = std::chrono::steady_clock::now();
+    FullSoakTitleRecord rec{};
+    rec.filename = item.filename().string();
+
+    xmetal::vfs::VirtualFileSystem vfs;
+    const xmetal::vfs::AutoMountResult mount =
+        vfs.AutoMountPackage(item, xmetal::vfs::kCdromDevicePath, /*host_dir_read_only=*/true);
+    if (mount.status != xmetal::vfs::VfsStatus::kSuccess || mount.device == nullptr) {
+      rec.ok = false;
+      rec.error = "mount_failed:" + std::string(xmetal::vfs::ToString(mount.status));
+      rec.total_ms =
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      any_failure = true;
+      records.push_back(std::move(rec));
+      continue;
+    }
+    rec.package_format = mount.format_name;
+
+    const std::string xex_vfs_path = FindPrimaryXexVfsPath(vfs, mount.device);
+    if (xex_vfs_path.empty()) {
+      rec.ok = false;
+      rec.error = "no_primary_xex_found";
+      rec.total_ms =
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      any_failure = true;
+      records.push_back(std::move(rec));
+      continue;
+    }
+
+    xmetal::kernel::ExportResolver resolver;
+    resolver.RegisterDefaultPhase1Metadata();
+    xmetal::kernel::ModuleManager mod_mgr(&memory, &resolver);
+    xmetal::kernel::XexLoadResult load_res{};
+    xmetal::kernel::XexModule* mod =
+        mod_mgr.LoadModuleFromVfs(xex_vfs_path, vfs, key_ring, &load_res);
+    if (mod == nullptr || !load_res.ok() || !mod->is_loaded()) {
+      rec.ok = false;
+      rec.error = "xex_load_failed:" + std::string(xmetal::kernel::ToString(load_res.status));
+      rec.total_ms =
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      any_failure = true;
+      mod_mgr.UnloadAll();
+      records.push_back(std::move(rec));
+      continue;
+    }
+
+    rec.title_id = mod->title_id();
+    rec.media_id = mod->media_id();
+    rec.pdata_functions_total = mod->pdata_functions().size();
+
+    std::array<std::uint8_t, 32U> xex_sha256{};
+    if (!ParseSha256HexBytes(mod->headers().sha256_hex, &xex_sha256)) {
+      const std::array<std::uint32_t, 3U> fallback = {rec.title_id, rec.media_id,
+                                                      mod->entry_point()};
+      xex_sha256 = xmetal::cpu::aot::ComputeSha256(std::span<const std::uint8_t>(
+          reinterpret_cast<const std::uint8_t*>(fallback.data()), sizeof(fallback)));
+    }
+
+    // --- Part A: Cold -> Warm Tier-2 AOT Cache Pass ---
+    {
+      xmetal::cpu::a64::A64BackendConfig a64_cfg{};
+      a64_cfg.code_cache_size = 32ULL * 1024ULL * 1024ULL;
+      a64_cfg.install_exception_handler = false;
+
+      // Remove prior cache file for this title so cold pass truly exercises cold -> flush -> warm.
+      const std::uint64_t cpu_mask =
+          xmetal::cpu::aot::ComputeCpuFeatureMask(xmetal::cpu::a64::A64CpuFeatures::DetectHost());
+      const fs::path expected_xmaot = xmetal::cpu::aot::BuildCacheFilePath(
+          aot_cache_dir, xex_sha256, xmetal::cpu::aot::aot_abi_version, cpu_mask);
+      fs::remove(expected_xmaot, ec);
+
+      // Cold pass on QOS_CLASS_UTILITY Efficiency cores
+      const auto cold_t0 = std::chrono::steady_clock::now();
+      {
+        xmetal::cpu::a64::A64Backend cold_backend;
+        xmetal::cpu::aot::AotCacheManager cold_aot;
+        if (cold_backend.Initialize(&memory, a64_cfg)) {
+          xmetal::cpu::aot::AotCacheConfig aot_cfg{};
+          aot_cfg.enabled = true;
+          aot_cfg.enable_background_worker = true;
+          aot_cfg.auto_save_on_shutdown = false;
+          aot_cfg.cache_dir = aot_cache_dir;
+          if (cold_aot.Initialize(&cold_backend, aot_cfg)) {
+            std::vector<xmetal::cpu::aot::PdataFunctionRange> ranges;
+            ranges.reserve(mod->pdata_functions().size());
+            for (const auto& fn : mod->pdata_functions()) {
+              if (fn.begin_address != 0U && fn.end_address > fn.begin_address) {
+                ranges.push_back({.start_addr = fn.begin_address, .end_addr = fn.end_address});
+              }
+            }
+            cold_aot.RegisterPdataFunctions(ranges);
+            (void)cold_aot.TryLoadWarmCache(xex_sha256);
+
+            // Enqueue up to 64 bounded retail .pdata functions onto Efficiency-core worker.
+            constexpr std::size_t k_max_soak_funcs = 64U;
+            std::size_t queued = 0U;
+            for (const auto& fn : mod->pdata_functions()) {
+              if (queued >= k_max_soak_funcs) {
+                break;
+              }
+              if (fn.begin_address == 0U || fn.end_address <= fn.begin_address) {
+                continue;
+              }
+              const std::uint32_t span_bytes = fn.end_address - fn.begin_address;
+              if (span_bytes < 8U || span_bytes > 4096U) {
+                continue;
+              }
+              xmetal::cpu::aot::HotFunctionCandidate cand{};
+              cand.guest_addr = fn.begin_address;
+              cand.guest_end_addr = fn.end_address;
+              cand.execution_count = 100U;
+              if (cold_aot.EnqueueCandidate(std::move(cand))) {
+                ++queued;
+              }
+            }
+            cold_aot.WaitForBackgroundIdle();
+            rec.aot_cold_compiled_functions = cold_aot.Stats().background_compiled_functions;
+            (void)cold_aot.FlushCacheToDisk();
+            cold_aot.Shutdown();
+          }
+          cold_backend.Shutdown();
+        }
+      }
+      rec.aot_cold_compile_ms =
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cold_t0)
+              .count();
+      if (fs::is_regular_file(expected_xmaot, ec)) {
+        rec.aot_file_bytes = fs::file_size(expected_xmaot, ec);
+      }
+
+      // Warm pass: fresh A64Backend + AotCacheManager -> single-shot MAP_JIT load
+      {
+        xmetal::cpu::a64::A64Backend warm_backend;
+        xmetal::cpu::aot::AotCacheManager warm_aot;
+        if (warm_backend.Initialize(&memory, a64_cfg)) {
+          xmetal::cpu::aot::AotCacheConfig aot_cfg{};
+          aot_cfg.enabled = true;
+          aot_cfg.enable_background_worker = false;
+          aot_cfg.auto_save_on_shutdown = false;
+          aot_cfg.cache_dir = aot_cache_dir;
+          if (warm_aot.Initialize(&warm_backend, aot_cfg)) {
+            const auto warm_res = warm_aot.TryLoadWarmCache(xex_sha256);
+            rec.aot_warm_loaded_functions = warm_res.loaded_function_count;
+            rec.aot_warm_boot_wx_toggles = warm_res.warm_boot_wx_toggles;
+            rec.aot_gameplay_wx_toggles = warm_aot.Stats().gameplay_wx_toggles;
+            rec.aot_warm_load_ms = warm_res.warm_load_ms;
+            rec.aot_warm_ok = warm_res.ok && (rec.aot_warm_loaded_functions > 0U) &&
+                              (rec.aot_warm_boot_wx_toggles == 1ULL) &&
+                              (rec.aot_gameplay_wx_toggles == 0ULL) &&
+                              (rec.aot_warm_load_ms < 500.0);
+            warm_aot.Shutdown();
+          }
+          warm_backend.Shutdown();
+        }
+      }
+    }
+
+    // --- Part B: Persistent MTL4Archive Cold Harvest -> Warm Reload ---
+    const std::uint8_t* host_ptr = memory.TranslateVirtual(mod->base_address());
+    auto extracted =
+        (host_ptr != nullptr && mod->image_size() > 0U)
+            ? xmetal::gpu::ucode::ExtractXenosShadersFromGuestMemory(
+                  std::span<const std::uint8_t>(host_ptr, mod->image_size()), mod->base_address(),
+                  256U)
+            : decltype(xmetal::gpu::ucode::ExtractXenosShadersFromGuestMemory({}, 0U, 0U)){};
+    rec.shaders_extracted = extracted.size();
+
+    if (has_live_gpu) {
+      rec.shader_gpu_tested = true;
+      const std::uint32_t eff_title_id = (rec.title_id != 0U) ? rec.title_id : 0x584D0008U;
+      const fs::path expected_archive = xmetal::gpu::metal4::BuildShaderArchivePath(
+          shader_cache_dir, eff_title_id,
+          xmetal::gpu::metal4::DetectGpuFamilyTag(metal_ctx.Capabilities()));
+      fs::remove(expected_archive, ec);
+
+      // Build one canonical VS/PS PSO pair + extracted retail shaders to harvest into MTL4Archive.
+      constexpr std::string_view k_soak_vs_msl = R"(
+        #include <metal_stdlib>
+        using namespace metal;
+        struct VOut { float4 pos [[position]]; float4 col; };
+        vertex VOut soak_vs(uint vid [[vertex_id]]) {
+          VOut o;
+          o.pos = float4(vid == 1 ? 1.0f : -1.0f, vid == 2 ? 1.0f : -1.0f, 0.0f, 1.0f);
+          o.col = float4(0.25f, 0.5f, 0.75f, 1.0f);
+          return o;
+        }
+      )";
+      constexpr std::string_view k_soak_ps_msl = R"(
+        #include <metal_stdlib>
+        using namespace metal;
+        struct VOut { float4 pos [[position]]; float4 col; };
+        fragment float4 soak_ps(VOut in [[stage_in]]) { return in.col; }
+      )";
+      const std::uint64_t vs_hash =
+          (static_cast<std::uint64_t>(eff_title_id) << 32U) | 0xA0000001ULL;
+      const std::uint64_t ps_hash =
+          (static_cast<std::uint64_t>(eff_title_id) << 32U) | 0xB0000002ULL;
+      xmetal::gpu::metal4::RenderPipelineKey pso_key{};
+      pso_key.vs_hash = vs_hash;
+      pso_key.ps_hash = ps_hash;
+      pso_key.color_target_mask = 0x1U;
+      pso_key.sample_count = 1U;
+      pso_key.rasterization_enabled = true;
+
+      // Cold pass: harvest PSO + extracted shaders -> FlushTitleArchiveSync()
+      {
+        xmetal::gpu::metal4::PipelineCache cold_cache;
+        xmetal::gpu::metal4::PipelineCacheConfig ccfg{};
+        ccfg.enable_async_specialization = true;
+        ccfg.enable_pipeline_serializer = true;
+        if (cold_cache.Initialize(&metal_ctx, ccfg) &&
+            cold_cache.OpenTitleArchive(eff_title_id, shader_cache_dir)) {
+          (void)cold_cache.RegisterMsl4Shader(vs_hash, xmetal::gpu::ShaderType::kVertex,
+                                              k_soak_vs_msl, "soak_vs");
+          (void)cold_cache.RegisterMsl4Shader(ps_hash, xmetal::gpu::ShaderType::kPixel,
+                                              k_soak_ps_msl, "soak_ps");
+          (void)cold_cache.GetOrCreateRenderPipeline(pso_key);
+          constexpr std::size_t k_max_soak_shaders = 16U;
+          for (std::size_t si = 0U; si < std::min(extracted.size(), k_max_soak_shaders); ++si) {
+            const auto& sh = extracted[si];
+            const xmetal::gpu::ShaderType gpu_type =
+                (sh.shader_type == xmetal::gpu::ucode::ShaderType::kVertex)
+                    ? xmetal::gpu::ShaderType::kVertex
+                    : xmetal::gpu::ShaderType::kPixel;
+            const auto res = cold_cache.GetOrCompileShader(sh.ucode_dwords, gpu_type);
+            if (res.ok) {
+              ++rec.shaders_cold_compiled;
+            }
+          }
+          cold_cache.WaitForPendingSpecializations();
+          (void)cold_cache.FlushTitleArchiveSync();
+          rec.shader_archive_bytes = cold_cache.Stats().archive_bytes_on_disk;
+          cold_cache.Shutdown();
+        }
+      }
+
+      // Warm pass: fresh PipelineCache -> OpenTitleArchive() loads .mtl4archive (< 500 ms)
+      {
+        xmetal::gpu::metal4::PipelineCache warm_cache;
+        xmetal::gpu::metal4::PipelineCacheConfig wcfg{};
+        wcfg.enable_async_specialization = false;
+        wcfg.enable_pipeline_serializer = true;
+        if (warm_cache.Initialize(&metal_ctx, wcfg) &&
+            warm_cache.OpenTitleArchive(eff_title_id, shader_cache_dir)) {
+          (void)warm_cache.RegisterMsl4Shader(vs_hash, xmetal::gpu::ShaderType::kVertex,
+                                              k_soak_vs_msl, "soak_vs");
+          (void)warm_cache.RegisterMsl4Shader(ps_hash, xmetal::gpu::ShaderType::kPixel,
+                                              k_soak_ps_msl, "soak_ps");
+          const auto pso_res = warm_cache.GetOrCreateRenderPipeline(pso_key);
+          const auto wst = warm_cache.Stats();
+          rec.shader_warm_load_ms = wst.archive_load_ms;
+          rec.shader_warm_lookup_compiles = wst.archive_lookup_enabled_compiles;
+          rec.shader_warm_ok = pso_res.ok && wst.archive_loaded && (wst.archive_load_ms < 500.0) &&
+                               (wst.archive_lookup_enabled_compiles > 0U);
+          warm_cache.CloseTitleArchive(/*flush_before_close=*/false);
+          warm_cache.Shutdown();
+        }
+      }
+    } else {
+      rec.shader_warm_ok = true;
+    }
+
+    mod_mgr.UnloadAll();
+    rec.total_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    rec.ok = rec.aot_warm_ok && rec.shader_warm_ok;
+    if (!rec.ok) {
+      any_failure = true;
+    }
+
+    std::cout << "  - " << rec.filename << " (TitleID=" << Hex32Plain(rec.title_id)
+              << ", .pdata=" << rec.pdata_functions_total
+              << ") AOT[cold=" << rec.aot_cold_compiled_functions
+              << ", warm=" << rec.aot_warm_loaded_functions << ", load=" << std::fixed
+              << std::setprecision(2) << rec.aot_warm_load_ms
+              << "ms, wx=" << rec.aot_warm_boot_wx_toggles << "/" << rec.aot_gameplay_wx_toggles
+              << ", bytes=" << rec.aot_file_bytes << "]";
+    if (has_live_gpu) {
+      std::cout << " MTL4Archive[load=" << rec.shader_warm_load_ms
+                << "ms, lookups=" << rec.shader_warm_lookup_compiles
+                << ", bytes=" << rec.shader_archive_bytes << "]";
+    }
+    std::cout << " -> " << (rec.ok ? "PASS" : "FAIL") << "\n";
+
+    if (baseline_dir.has_value()) {
+      const std::string title_folder =
+          (rec.title_id != 0U) ? Hex32Plain(rec.title_id) : item.stem().string();
+      const std::string baseline_file =
+          (rec.media_id != 0U) ? (Hex32Plain(rec.media_id) + "_full_soak.json") : "full_soak.json";
+      const fs::path baseline_path = *baseline_dir / title_folder / baseline_file;
+      (void)WriteTextFile(baseline_path, SerializeFullSoakTitleJson(rec, 0) + "\n");
+    }
+
+    records.push_back(std::move(rec));
+  }
+
+  std::ostringstream os;
+  os << std::fixed << std::setprecision(3);
+  os << "{\n"
+     << "  \"stage\": \"full-soak\",\n"
+     << R"(  "mode": ")" << (full_mode ? "full" : "smoke") << "\",\n"
+     << R"(  "gpu_available": )" << (gpu_rep.gpu_available ? "true" : "false") << ",\n"
+     << R"(  "metal_device": ")" << JsonEscape(gpu_rep.device_name) << "\",\n"
+     << R"(  "passed": )" << (!any_failure ? "true" : "false") << ",\n"
+     << R"(  "title_count": )" << records.size() << ",\n"
+     << R"(  "aot_tier1_median_us": )" << aot_kpi.tier1_median_us << ",\n"
+     << R"(  "aot_tier2_median_us": )" << aot_kpi.tier2_median_us << ",\n"
+     << R"(  "aot_speedup": )" << aot_kpi.speedup << ",\n"
+     << R"(  "aot_cpu_reduction_pct": )" << aot_kpi.cpu_reduction_pct << ",\n"
+     << R"(  "aot_bit_exact": )" << (aot_kpi.bit_exact ? "true" : "false") << ",\n"
+     << R"(  "aot_warm_boot_wx_toggles": )" << aot_kpi.warm_boot_wx_toggles << ",\n"
+     << R"(  "aot_gameplay_wx_toggles": )" << aot_kpi.gameplay_wx_toggles << ",\n"
+     << R"(  "metalfx_spatial_720p_to_4k_ms": )" << gpu_rep.spatial_720p_to_4k_median_ms << ",\n"
+     << R"(  "metalfx_spatial_kpi_ok": )" << (gpu_rep.spatial_720p_to_4k_kpi_ok ? "true" : "false")
+     << ",\n"
+     << R"(  "metalfx_temporal_subrect_ok": )" << (gpu_rep.temporal_subrect_ok ? "true" : "false")
+     << ",\n"
+     << R"(  "metalfx_frame_interp_ok": )" << (gpu_rep.frame_interp_ok ? "true" : "false") << ",\n"
+     << R"(  "edr_linear_ok": )" << (gpu_rep.edr_linear_ok ? "true" : "false") << ",\n"
+     << R"(  "edr_linear_peak": )" << gpu_rep.edr_linear_peak << ",\n"
+     << R"(  "edr_7e3_ok": )" << (gpu_rep.edr_7e3_ok ? "true" : "false") << ",\n"
+     << R"(  "edr_7e3_peak": )" << gpu_rep.edr_7e3_peak << ",\n"
+     << R"(  "supports_neural_accelerators": )"
+     << (gpu_rep.supports_neural_accelerators ? "true" : "false") << ",\n"
+     << "  \"titles\": [\n";
+  for (std::size_t i = 0U; i < records.size(); ++i) {
+    os << "    " << SerializeFullSoakTitleJson(records[i], 4);
+    if (i + 1U < records.size()) {
+      os << ",";
+    }
+    os << "\n";
+  }
+  os << "  ]\n}\n";
+
+  const std::string summary_json = os.str();
+  if (baseline_dir.has_value()) {
+    (void)WriteTextFile(*baseline_dir / "full_soak_summary.json", summary_json);
+  }
+  if (report_json.has_value()) {
+    if (!WriteTextFile(*report_json, summary_json)) {
+      std::cerr << "full-soak: failed to write JSON report: " << report_json->string() << "\n";
+      return 1;
+    }
+  }
+
+  if (has_live_gpu) {
+    metal_ctx.Shutdown();
+  }
+  memory.Shutdown();
+  if (cleanup_cache_dir) {
+    fs::remove_all(cache_root, ec);
+  }
+  return any_failure ? 1 : 0;
+}
+
+}  // namespace phase8_cli
+
 int RunCli(int argc, char* argv[]) {
   if (argc <= 1) {
     PrintVersion();
@@ -5737,6 +6820,9 @@ int RunCli(int argc, char* argv[]) {
   auto cvar_capture_output = cvars.Register<std::string>(
       "gpu", "capture_output", "", "Optional output path for .gputrace frame capture");
   xmetal::gpu::metal4::RegisterEdramModeCVar();
+  xmetal::cpu::aot::RegisterAotCVars();
+  xmetal::gpu::metal4::RegisterShaderCacheCVars();
+  xmetal::gpu::metal4::RegisterMetalFxCVars();
   (void)xmetal::apu::RegisterApuCVars();
   xmetal::hid::EnsureHidCVarsRegistered();
 
@@ -5751,6 +6837,8 @@ int RunCli(int argc, char* argv[]) {
   std::string bench_name = "all";
   std::uint32_t bench_threads = 6U;
   std::uint32_t bench_duration_ms = 1500U;
+  std::optional<std::string> benchmark_aot_mode;
+  std::uint32_t benchmark_aot_batches = phase8_cli::k_aot_bench_default_batches;
   std::string gpu_backend_arg = "null";
   std::string audio_backend_arg = "null";
   std::string input_backend_arg = "null";
@@ -5809,6 +6897,15 @@ int RunCli(int argc, char* argv[]) {
       run_ppc_cmd = true;
     } else if (take_value(i, arg, "--bench", &val)) {
       bench_name = val;
+    } else if (take_value(i, arg, "--benchmark-aot", &val)) {
+      benchmark_aot_mode = val;
+    } else if (take_value(i, arg, "--bench-batches", &val)) {
+      try {
+        benchmark_aot_batches = static_cast<std::uint32_t>(std::stoul(val));
+      } catch (...) {
+        std::cerr << "Invalid --bench-batches value: " << val << "\n";
+        return 1;
+      }
     } else if (take_value(i, arg, "--threads", &val)) {
       try {
         bench_threads = static_cast<std::uint32_t>(std::stoul(val));
@@ -5974,7 +7071,12 @@ int RunCli(int argc, char* argv[]) {
 
   int exit_code = 0;
 
-  if (run_cmd) {
+  if (benchmark_aot_mode.has_value()) {
+    xmetal::memory::MemoryConfig mem_cfg{};
+    mem_cfg.protect_zero = cvar_protect_zero.Get();
+    mem_cfg.scribble_heap = cvar_scribble_heap.Get();
+    exit_code = phase8_cli::RunBenchmarkAot(*benchmark_aot_mode, benchmark_aot_batches, mem_cfg);
+  } else if (run_cmd) {
     if (!run_target_path.has_value()) {
       std::cerr << "run: requires a <path> argument\n";
       PrintUsage();
@@ -6002,12 +7104,28 @@ int RunCli(int argc, char* argv[]) {
     const bool is_frame_capture = EqualsIgnoreCaseAscii(stage, "frame-capture");
     const bool is_audio_soak = EqualsIgnoreCaseAscii(stage, "audio-soak");
     const bool is_gpu_accuracy = EqualsIgnoreCaseAscii(stage, "gpu-accuracy");
+    const bool is_full_soak = EqualsIgnoreCaseAscii(stage, "full-soak");
     if (!is_vfs_xex && !is_ppc_scan && !is_kernel_boot && !is_shader_sweep && !is_frame_capture &&
-        !is_audio_soak && !is_gpu_accuracy) {
+        !is_audio_soak && !is_gpu_accuracy && !is_full_soak) {
       std::cerr << "Unsupported stage '" << stage
                 << "' (supported: vfs-xex, ppc-scan, kernel-boot, shader-sweep, frame-capture, "
-                   "audio-soak, gpu-accuracy)\n";
+                   "audio-soak, gpu-accuracy, full-soak)\n";
       exit_code = 1;
+    } else if (is_full_soak) {
+      xmetal::memory::MemoryConfig mem_cfg{};
+      mem_cfg.protect_zero = cvar_protect_zero.Get();
+      mem_cfg.scribble_heap = cvar_scribble_heap.Get();
+
+      xmetal::kernel::XexKeyRing key_ring;
+      (void)key_ring.LoadFromDefaultLocations(cvar_retail_key.Get());
+
+      if (games_dir.has_value()) {
+        exit_code = phase8_cli::RunGamesDirFullSoak(*games_dir, full_mode, report_json,
+                                                    baseline_dir, mem_cfg, key_ring);
+      } else if (system_update_dir.has_value()) {
+        exit_code = phase8_cli::RunGamesDirFullSoak(*system_update_dir, full_mode, report_json,
+                                                    baseline_dir, mem_cfg, key_ring);
+      }
     } else if (is_gpu_accuracy) {
       xmetal::memory::MemoryConfig mem_cfg{};
       mem_cfg.protect_zero = cvar_protect_zero.Get();
