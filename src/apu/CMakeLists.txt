@@ -10,8 +10,12 @@ xmetal_add_library(xmetal-apu
   PUBLIC_DEPS
     xmetal::base
     xmetal::memory
+  PRIVATE_DEPS
+    ffmpeg_xma::avcodec
+    ffmpeg_xma::avutil
   FRAMEWORKS
     AudioToolbox
     CoreAudio
     Accelerate
+    CoreFoundation
 )

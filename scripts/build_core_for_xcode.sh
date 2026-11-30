@@ -48,6 +48,9 @@ collect_input_archives() {
     ! -name '*Catch2*' \
     ! -name '*catch2*' \
     ! -name '*mspack*' \
+    ! -name '*avcodec*' \
+    ! -name '*avutil*' \
+    ! -name '*ffmpeg*' \
     | LC_ALL=C sort
 }
 
@@ -65,30 +68,36 @@ archives_need_merge() {
 }
 
 stage_lgpl_dylibs() {
-  local dylib="${LIB_DIR}/libmspack.dylib"
-  if [[ ! -f "${dylib}" ]]; then
-    echo "[build_core_for_xcode] Error: Expected LGPL-2.1 dynamic library '${dylib}' not found." >&2
-    exit 1
-  fi
+  local name dylib install_name staged
+  for name in libmspack.dylib libavutil.dylib libavcodec.dylib; do
+    dylib="${LIB_DIR}/${name}"
+    if [[ ! -f "${dylib}" ]]; then
+      echo "[build_core_for_xcode] Error: Expected LGPL-2.1 dynamic library '${dylib}' not found." >&2
+      exit 1
+    fi
 
-  local install_name
-  install_name="$(/usr/bin/otool -D "${dylib}" | tail -n 1 | tr -d '[:space:]')"
-  if [[ "${install_name}" != "@rpath/libmspack.dylib" ]]; then
-    echo "[build_core_for_xcode] Error: Expected install name '@rpath/libmspack.dylib' for '${dylib}', got '${install_name}'." >&2
-    exit 1
-  fi
+    install_name="$(/usr/bin/otool -D "${dylib}" | tail -n 1 | tr -d '[:space:]')"
+    if [[ "${install_name}" != "@rpath/${name}" ]]; then
+      echo "[build_core_for_xcode] Error: Expected install name '@rpath/${name}' for '${dylib}', got '${install_name}'." >&2
+      exit 1
+    fi
 
-  local staged="${STAGE_DIR}/libmspack.dylib"
-  if [[ ! -f "${staged}" ]] || ! cmp -s "${dylib}" "${staged}"; then
-    echo "[build_core_for_xcode] Staging ${dylib} -> ${staged} (${install_name})"
-    cp -f "${dylib}" "${staged}"
-  fi
+    staged="${STAGE_DIR}/${name}"
+    if [[ ! -f "${staged}" ]] || ! cmp -s "${dylib}" "${staged}"; then
+      echo "[build_core_for_xcode] Staging ${dylib} -> ${staged} (${install_name})"
+      cp -f "${dylib}" "${staged}"
+    fi
+  done
 }
 
 # Fast no-op path when CMake is already configured and Ninja has zero pending work.
-if [[ -f "${BUILD_DIR}/build.ninja" && -f "${OUT_LIB}" && -f "${LIB_DIR}/libmspack.dylib" ]]; then
+if [[ -f "${BUILD_DIR}/build.ninja" \
+   && -f "${OUT_LIB}" \
+   && -f "${LIB_DIR}/libmspack.dylib" \
+   && -f "${LIB_DIR}/libavutil.dylib" \
+   && -f "${LIB_DIR}/libavcodec.dylib" ]]; then
   if command -v ninja >/dev/null 2>&1; then
-    NINJA_DRY="$(ninja -C "${BUILD_DIR}" -n xmetal-bridge mspack 2>/dev/null || true)"
+    NINJA_DRY="$(ninja -C "${BUILD_DIR}" -n xmetal-bridge mspack ffmpeg_xma_build 2>/dev/null || true)"
     if [[ "${NINJA_DRY}" == *"ninja: no work to do."* ]]; then
       INPUT_ARCHIVES=()
       while IFS= read -r a; do
@@ -108,8 +117,8 @@ if [[ ! -f "${BUILD_DIR}/build.ninja" ]]; then
   cmake --preset "${PRESET}"
 fi
 
-echo "[build_core_for_xcode] Building xmetal-bridge and mspack (${PRESET})..."
-cmake --build --preset "${PRESET}" --target xmetal-bridge mspack
+echo "[build_core_for_xcode] Building xmetal-bridge, mspack, and ffmpeg_xma_build (${PRESET})..."
+cmake --build --preset "${PRESET}" --target xmetal-bridge mspack ffmpeg_xma_build
 
 INPUT_ARCHIVES=()
 while IFS= read -r a; do

@@ -102,6 +102,8 @@ targets:
           - "$(inherited)"
           - "-lxmetal_core"
           - "-lmspack"
+          - "-lavcodec"
+          - "-lavutil"
           - "-lc++"
       configs:
         Debug:
@@ -118,6 +120,14 @@ targets:
             - "$(SRCROOT)/build/macos-arm64-release/lib"
     dependencies:
       - framework: build/xcode_staged/libmspack.dylib
+        embed: true
+        codeSign: true
+        link: false
+      - framework: build/xcode_staged/libavutil.dylib
+        embed: true
+        codeSign: true
+        link: false
+      - framework: build/xcode_staged/libavcodec.dylib
         embed: true
         codeSign: true
         link: false

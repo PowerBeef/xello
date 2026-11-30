@@ -14,4 +14,9 @@ xmetal_add_library(xmetal-hid
     GameController
     CoreHaptics
     Foundation
+    AppKit
+)
+
+target_compile_options(xmetal-hid PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC,OBJCXX>:-fobjc-arc>
 )

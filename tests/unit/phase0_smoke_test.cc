@@ -1,6 +1,7 @@
 // Copyright (c) 2026 X-Metal Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
+#include "xmetal/apu/audio_system.h"
 #include "xmetal/base/host_telemetry.h"
 #include "xmetal/base/version.h"
 #include "xmetal/bridge/xmetal_bridge.h"
@@ -158,4 +159,9 @@ TEST_CASE("Pinned third_party libraries compile and execute cleanly", "[phase0][
 
   // 7. libmspack (LGPL-2.1, embedded @rpath/libmspack.dylib)
   CHECK(xmetal::kernel::MspackLibraryVersion() >= 1);
+
+  // 8. ffmpeg-xma (LGPL-2.1, embedded @rpath/libavcodec.dylib + @rpath/libavutil.dylib)
+  CHECK(xmetal::apu::AvcodecLibraryVersion() > 0U);
+  CHECK(xmetal::apu::AvutilLibraryVersion() > 0U);
+  CHECK(xmetal::apu::HasXma2Decoder());
 }

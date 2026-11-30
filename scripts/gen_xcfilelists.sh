@@ -22,7 +22,7 @@ TMP_OUTPUTS="$(mktemp "${REPO_ROOT}/build/.xmetal_core_outputs.XXXXXX")"
 trap 'rm -f "${TMP_INPUTS}" "${TMP_OUTPUTS}"' EXIT
 
 {
-  for f in CMakeLists.txt CMakePresets.json scripts/build_core_for_xcode.sh; do
+  for f in CMakeLists.txt CMakePresets.json scripts/build_core_for_xcode.sh scripts/build_ffmpeg_xma.sh; do
     if [[ -f "${REPO_ROOT}/${f}" ]]; then
       printf '$(SRCROOT)/%s\n' "${f}"
     fi
@@ -50,7 +50,11 @@ trap 'rm -f "${TMP_INPUTS}" "${TMP_OUTPUTS}"' EXIT
 cat > "${TMP_OUTPUTS}" <<'EOF'
 $(SRCROOT)/build/$(XMETAL_CMAKE_PRESET)/lib/libxmetal_core.a
 $(SRCROOT)/build/$(XMETAL_CMAKE_PRESET)/lib/libmspack.dylib
+$(SRCROOT)/build/$(XMETAL_CMAKE_PRESET)/lib/libavutil.dylib
+$(SRCROOT)/build/$(XMETAL_CMAKE_PRESET)/lib/libavcodec.dylib
 $(SRCROOT)/build/xcode_staged/libmspack.dylib
+$(SRCROOT)/build/xcode_staged/libavutil.dylib
+$(SRCROOT)/build/xcode_staged/libavcodec.dylib
 EOF
 
 if [[ ! -f "${INPUTS_FILE}" ]] || ! cmp -s "${TMP_INPUTS}" "${INPUTS_FILE}"; then

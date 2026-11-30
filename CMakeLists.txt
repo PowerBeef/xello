@@ -206,7 +206,66 @@ set_target_properties(mspack PROPERTIES
   LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib"
 )
 
-# 8. Catch2 v3 (BSL-1.0, test-only -> build/<preset>/test_lib/ so it never enters libxmetal_core.a)
+# 8. ffmpeg-xma (LGPL-2.1, SHARED -> build/<preset>/lib/libavutil.dylib + libavcodec.dylib)
+# Per ADR-1 & ADR-4, minimal XMA1/XMA2/WMAPro FFmpeg MUST be built strictly as dynamic
+# libraries with @rpath/libavutil.dylib and @rpath/libavcodec.dylib install names, built
+# out-of-tree into build/ffmpeg-xma/<preset>/ (zero writes inside third_party/ffmpeg-xma/),
+# and embedded/signed in X-Metal.app/Contents/Frameworks/ (NEVER merged into libxmetal_core.a).
+string(TOLOWER "${XMETAL_BUILD_CONFIG}" _xmetal_cfg_lower)
+set(XMETAL_FFMPEG_PRESET "macos-arm64-${_xmetal_cfg_lower}")
+set(XMETAL_FFMPEG_BUILD_DIR "${CMAKE_CURRENT_SOURCE_DIR}/build/ffmpeg-xma/${XMETAL_FFMPEG_PRESET}")
+set(XMETAL_FFMPEG_INCLUDE_DIR "${XMETAL_FFMPEG_BUILD_DIR}/include")
+set(XMETAL_FFMPEG_AVUTIL_DYLIB "${CMAKE_BINARY_DIR}/lib/libavutil.dylib")
+set(XMETAL_FFMPEG_AVCODEC_DYLIB "${CMAKE_BINARY_DIR}/lib/libavcodec.dylib")
+
+file(MAKE_DIRECTORY "${XMETAL_FFMPEG_INCLUDE_DIR}")
+
+add_custom_command(
+  OUTPUT
+    "${XMETAL_FFMPEG_AVUTIL_DYLIB}"
+    "${XMETAL_FFMPEG_AVCODEC_DYLIB}"
+    "${XMETAL_FFMPEG_INCLUDE_DIR}/libavcodec/avcodec.h"
+    "${XMETAL_FFMPEG_INCLUDE_DIR}/libavutil/avutil.h"
+    "${XMETAL_FFMPEG_INCLUDE_DIR}/libavutil/avconfig.h"
+  COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/scripts/build_ffmpeg_xma.sh"
+          "${XMETAL_FFMPEG_PRESET}"
+          "${CMAKE_BINARY_DIR}/lib"
+  DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/scripts/build_ffmpeg_xma.sh"
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ffmpeg-xma/configure"
+  COMMENT "Building minimal LGPL-2.1 ffmpeg-xma shared libraries (${XMETAL_FFMPEG_PRESET})"
+  VERBATIM
+)
+
+add_custom_target(ffmpeg_xma_build
+  DEPENDS
+    "${XMETAL_FFMPEG_AVUTIL_DYLIB}"
+    "${XMETAL_FFMPEG_AVCODEC_DYLIB}"
+    "${XMETAL_FFMPEG_INCLUDE_DIR}/libavcodec/avcodec.h"
+    "${XMETAL_FFMPEG_INCLUDE_DIR}/libavutil/avutil.h"
+    "${XMETAL_FFMPEG_INCLUDE_DIR}/libavutil/avconfig.h"
+)
+
+add_library(ffmpeg_xma::avutil SHARED IMPORTED GLOBAL)
+set_target_properties(ffmpeg_xma::avutil PROPERTIES
+  IMPORTED_LOCATION "${XMETAL_FFMPEG_AVUTIL_DYLIB}"
+  IMPORTED_SONAME "@rpath/libavutil.dylib"
+  INTERFACE_INCLUDE_DIRECTORIES "${XMETAL_FFMPEG_INCLUDE_DIR}"
+  INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${XMETAL_FFMPEG_INCLUDE_DIR}"
+)
+add_dependencies(ffmpeg_xma::avutil ffmpeg_xma_build)
+
+add_library(ffmpeg_xma::avcodec SHARED IMPORTED GLOBAL)
+set_target_properties(ffmpeg_xma::avcodec PROPERTIES
+  IMPORTED_LOCATION "${XMETAL_FFMPEG_AVCODEC_DYLIB}"
+  IMPORTED_SONAME "@rpath/libavcodec.dylib"
+  INTERFACE_INCLUDE_DIRECTORIES "${XMETAL_FFMPEG_INCLUDE_DIR}"
+  INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${XMETAL_FFMPEG_INCLUDE_DIR}"
+  INTERFACE_LINK_LIBRARIES "ffmpeg_xma::avutil"
+)
+add_dependencies(ffmpeg_xma::avcodec ffmpeg_xma_build)
+
+# 9. Catch2 v3 (BSL-1.0, test-only -> build/<preset>/test_lib/ so it never enters libxmetal_core.a)
 if(XMETAL_BUILD_TESTS)
   set(CATCH_INSTALL_DOCS OFF CACHE BOOL "" FORCE)
   set(CATCH_INSTALL_EXTRAS OFF CACHE BOOL "" FORCE)

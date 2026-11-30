@@ -26,5 +26,7 @@ add_subdirectory(runtime)
 add_subdirectory(gpu/common)
 add_subdirectory(gpu/ucode)
 add_subdirectory(gpu/metal4)
+add_subdirectory(apu)
+add_subdirectory(hid)
 
 catch_discover_tests(xmetal-tests)

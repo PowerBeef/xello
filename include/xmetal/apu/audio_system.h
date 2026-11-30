@@ -141,5 +141,8 @@ class NullAudioSystem final : public IAudioSystem {
 };
 
 std::string_view ModuleName() noexcept;
+[[nodiscard]] unsigned AvcodecLibraryVersion() noexcept;
+[[nodiscard]] unsigned AvutilLibraryVersion() noexcept;
+[[nodiscard]] bool HasXma2Decoder() noexcept;
 
 }  // namespace xmetal::apu
