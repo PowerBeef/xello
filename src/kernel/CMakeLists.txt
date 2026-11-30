@@ -25,3 +25,8 @@ xmetal_add_library(xmetal-kernel
   PRIVATE_DEPS
     mspack::mspack
 )
+
+# Per-subsystem kernel HLE sources (disjoint ownership for parallel Phase 3 workers).
+include(xboxkrnl/CMakeLists.txt)
+include(xam/CMakeLists.txt)
+include(xbdm/CMakeLists.txt)
