@@ -1,0 +1,30 @@
+# Copyright (c) 2026 X-Metal Contributors
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Declarative per-TitleID compatibility profile for Red Dead Redemption (RAGE reference template).
+
+title_name = "Red Dead Redemption"
+title_id = "5454082B"
+notes = """Rockstar Advanced Game Engine Reference Profile (RAGE - Rockstar San Diego):
+- Heavy eDRAM tile aliasing, color/depth format reinterpretation, and predicated partial clears (auto-escalates aliasing passes to Tier-B ROV).
+- 1152x640 framebuffer benefits from MetalFX 4.1 spatial upscaling; gpu.readback_mode = "fast" keeps GPU occlusion/readback latency low."""
+
+[engine]
+family = "RAGE"
+developer = "Rockstar San Diego"
+uses_memexport = true
+uses_edram_aliasing = true
+uses_7e3_hdr = true
+
+[cvars.gpu]
+edram_mode = "auto"
+readback_mode = "fast"
+metalfx_mode = "spatial"
+
+[cvars.memory]
+protect_zero = true
+scribble_heap = false
+clear_memory_page_state = false
+
+[cvars.apu]
+force_stereo = false

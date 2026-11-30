@@ -142,6 +142,8 @@ void EmitBarrierOnEncoder(id<MTL4CommandEncoder> encoder, const BarrierRecord& r
 // Internal Obj-C++23 lookup for PipelineCache (pipeline_cache.mm).
 [[nodiscard]] id<MTLRenderPipelineState> LookupPipelineStateObject(
     const PipelineCache& cache, std::uint64_t pipeline_handle) noexcept;
+[[nodiscard]] id<MTLComputePipelineState> LookupComputePipelineStateObject(
+    const PipelineCache& cache, std::uint64_t compute_handle) noexcept;
 
 // Internal Obj-C++23 helpers for EdramManager (edram_manager.mm).
 [[nodiscard]] MTL4RenderPassDescriptor* GetEdramRenderPassDescriptor(

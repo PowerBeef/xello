@@ -487,7 +487,9 @@ void EliminateDeadChannelsInBlock(ShaderBlock& block, LivenessState& live,
     auto& stmt = block.stmts[idx - 1U];
     switch (stmt.kind) {
       case ShaderStmtKind::kExport: {
-        live.live_ssa_ids.insert(stmt.export_stmt.source_ssa_id);
+        if (stmt.export_stmt.source_ssa_id != 0U) {
+          live.live_ssa_ids.insert(stmt.export_stmt.source_ssa_id);
+        }
         break;
       }
 
@@ -829,10 +831,26 @@ void DumpBlock(const ShaderBlock& block, std::ostringstream& oss, std::uint32_t 
 
       case ShaderStmtKind::kExport: {
         const auto& ex = stmt.export_stmt;
-        oss << pad
-            << std::format("export target={} idx={} mask=0x{:X} <- %{}{}\n",
-                           static_cast<std::uint32_t>(ex.target), ex.target_index, ex.write_mask,
-                           ex.is_scalar_source ? "s" : "v", ex.source_ssa_id);
+        if (ex.target == IrExportTarget::kMemExportCommit) {
+          oss << pad
+              << std::format("memexport_commit stream={} alloc_size={}\n",
+                             ex.memexport_stream_index, ex.memexport_alloc_size);
+        } else if (ex.target == IrExportTarget::kMemExportAddr) {
+          oss << pad
+              << std::format("export eA[stream={}, c={}] mask=0x{:X} <- %{}{}\n",
+                             ex.memexport_stream_index, ex.memexport_const_index, ex.write_mask,
+                             ex.is_scalar_source ? "s" : "v", ex.source_ssa_id);
+        } else if (ex.target == IrExportTarget::kMemExportData) {
+          oss << pad
+              << std::format("export eM{}[stream={}] mask=0x{:X} <- %{}{}\n", ex.target_index,
+                             ex.memexport_stream_index, ex.write_mask,
+                             ex.is_scalar_source ? "s" : "v", ex.source_ssa_id);
+        } else {
+          oss << pad
+              << std::format("export target={} idx={} mask=0x{:X} <- %{}{}\n",
+                             static_cast<std::uint32_t>(ex.target), ex.target_index, ex.write_mask,
+                             ex.is_scalar_source ? "s" : "v", ex.source_ssa_id);
+        }
         break;
       }
 

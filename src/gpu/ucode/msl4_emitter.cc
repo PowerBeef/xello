@@ -330,6 +330,509 @@ void EmitEdramBlendHelpers(std::ostringstream& out, bool uses_7e3, bool uses_pwl
   }
 }
 
+void EmitMemExportHelpers(std::ostringstream& out) {
+  out << "// Zero-copy UMA memexport scatter-write helpers (device uint* guest_ram "
+         "[[buffer(3)]]).\n";
+  out << "inline uint xenos_memexport_decode_index(uint4 ea_bits) {\n";
+  out << "  // Xenos GPU_MEMEXPORT_STREAM_CONSTANT adds integer element index to 0x4B000000 "
+         "(2^23).\n";
+  out << "  if ((ea_bits.x & 0xFF800000u) == 0x4B000000u) {\n";
+  out << "    return ea_bits.x & 0x007FFFFFu;\n";
+  out << "  }\n";
+  out << "  if ((ea_bits.x & 0xFF800000u) == 0u) {\n";
+  out << "    return ea_bits.x & 0x007FFFFFu;\n";
+  out << "  }\n";
+  out << "  float f = as_type<float>(ea_bits.x);\n";
+  out << "  if (!isfinite(f) || f < 0.0f) {\n";
+  out << "    return 0xFFFFFFFFu;\n";
+  out << "  }\n";
+  out << "  return uint(f);\n";
+  out << "}\n\n";
+
+  out << "inline uint xenos_memexport_format_dwords(uint fmt) {\n";
+  out << "  switch (fmt & 0x3Fu) {\n";
+  out << "    case 0x06u:\n";
+  out << "    case 0x07u:\n";
+  out << "    case 0x10u:\n";
+  out << "    case 0x11u:\n";
+  out << "    case 0x19u:\n";
+  out << "    case 0x1Fu:\n";
+  out << "    case 0x24u:\n";
+  out << "      return 1u;\n";
+  out << "    case 0x1Au:\n";
+  out << "    case 0x20u:\n";
+  out << "    case 0x25u:\n";
+  out << "      return 2u;\n";
+  out << "    case 0x39u:\n";
+  out << "      return 3u;\n";
+  out << "    default:\n";
+  out << "      return 4u;\n";
+  out << "  }\n";
+  out << "}\n\n";
+
+  out << "inline void xenos_memexport_write(device uint* guest_ram, uint4 stream_const,\n";
+  out << "                                  uint4 ea_bits, uint em_index, float4 val) {\n";
+  out << "  uint base_dwords = stream_const.x & 0x07FFFFFFu;\n";
+  out << "  uint max_elements = stream_const.y;\n";
+  out << "  if (max_elements == 0u) { return; }\n";
+  out << "  uint elem_base = xenos_memexport_decode_index(ea_bits);\n";
+  out << "  if (elem_base == 0xFFFFFFFFu) { return; }\n";
+  out << "  uint elem_idx = elem_base + em_index;\n";
+  out << "  if (elem_idx < elem_base || elem_idx >= max_elements) { return; }\n";
+  out << "  uint fmt = stream_const.z & 0x3Fu;\n";
+  out << "  uint endian = (stream_const.z >> 6u) & 3u;\n";
+  out << "  bool is_signed = ((stream_const.z >> 8u) & 1u) != 0u;\n";
+  out << "  bool is_norm = ((stream_const.z >> 9u) & 1u) != 0u;\n";
+  out << "  bool swap_rb = ((stream_const.z >> 10u) & 1u) != 0u;\n";
+  out << "  uint dwords = xenos_memexport_format_dwords(fmt);\n";
+  out << "  uint explicit_stride = (stream_const.z >> 16u) & 0xFFu;\n";
+  out << "  uint stride = (explicit_stride != 0u) ? explicit_stride : dwords;\n";
+  out << "  uint word_offset = base_dwords + elem_idx * stride;\n";
+  out << "  if (word_offset < base_dwords || word_offset + dwords > 0x08000000u) { return; }\n";
+  out << "  int exp_adj = int(char(stream_const.w & 0xFFu));\n";
+  out << "  if (exp_adj != 0) { val = ldexp(val, int4(exp_adj)); }\n";
+  out << "  switch (fmt) {\n";
+  out << "    case 0x24u: { // k_32_FLOAT\n";
+  out << "      guest_ram[word_offset] = xenos_swap_u32(as_type<uint>(val.x), endian);\n";
+  out << "      break;\n";
+  out << "    }\n";
+  out << "    case 0x25u: { // k_32_32_FLOAT\n";
+  out << "      guest_ram[word_offset + 0u] = xenos_swap_u32(as_type<uint>(val.x), endian);\n";
+  out << "      guest_ram[word_offset + 1u] = xenos_swap_u32(as_type<uint>(val.y), endian);\n";
+  out << "      break;\n";
+  out << "    }\n";
+  out << "    case 0x39u: { // k_32_32_32_FLOAT\n";
+  out << "      guest_ram[word_offset + 0u] = xenos_swap_u32(as_type<uint>(val.x), endian);\n";
+  out << "      guest_ram[word_offset + 1u] = xenos_swap_u32(as_type<uint>(val.y), endian);\n";
+  out << "      guest_ram[word_offset + 2u] = xenos_swap_u32(as_type<uint>(val.z), endian);\n";
+  out << "      break;\n";
+  out << "    }\n";
+  out << "    case 0x1Fu: { // k_16_16_FLOAT\n";
+  out << "      uint lo = as_type<uint>(half2(half(val.x), half(val.y)));\n";
+  out << "      guest_ram[word_offset] = xenos_swap_u32(lo, endian);\n";
+  out << "      break;\n";
+  out << "    }\n";
+  out << "    case 0x20u: { // k_16_16_16_16_FLOAT\n";
+  out << "      uint lo = as_type<uint>(half2(half(val.x), half(val.y)));\n";
+  out << "      uint hi = as_type<uint>(half2(half(val.z), half(val.w)));\n";
+  out << "      guest_ram[word_offset + 0u] = xenos_swap_u32(lo, endian);\n";
+  out << "      guest_ram[word_offset + 1u] = xenos_swap_u32(hi, endian);\n";
+  out << "      break;\n";
+  out << "    }\n";
+  out << "    case 0x19u: { // k_16_16\n";
+  out << "      uint packed = 0u;\n";
+  out << "      if (is_signed) {\n";
+  out << "        float2 sv = is_norm ? clamp(val.xy, -1.0f, 1.0f) * 32767.0f : val.xy;\n";
+  out << "        int2 si = int2(clamp(rint(sv), -32768.0f, 32767.0f));\n";
+  out << "        packed = (uint(si.x) & 0xFFFFu) | ((uint(si.y) & 0xFFFFu) << 16u);\n";
+  out << "      } else {\n";
+  out << "        float2 uv = is_norm ? saturate(val.xy) * 65535.0f : val.xy;\n";
+  out << "        uint2 ui = uint2(clamp(rint(uv), 0.0f, 65535.0f));\n";
+  out << "        packed = (ui.x & 0xFFFFu) | ((ui.y & 0xFFFFu) << 16u);\n";
+  out << "      }\n";
+  out << "      guest_ram[word_offset] = xenos_swap_u32(packed, endian);\n";
+  out << "      break;\n";
+  out << "    }\n";
+  out << "    case 0x1Au: { // k_16_16_16_16\n";
+  out << "      uint lo = 0u;\n";
+  out << "      uint hi = 0u;\n";
+  out << "      if (is_signed) {\n";
+  out << "        float4 sv = is_norm ? clamp(val, -1.0f, 1.0f) * 32767.0f : val;\n";
+  out << "        int4 si = int4(clamp(rint(sv), -32768.0f, 32767.0f));\n";
+  out << "        lo = (uint(si.x) & 0xFFFFu) | ((uint(si.y) & 0xFFFFu) << 16u);\n";
+  out << "        hi = (uint(si.z) & 0xFFFFu) | ((uint(si.w) & 0xFFFFu) << 16u);\n";
+  out << "      } else {\n";
+  out << "        float4 uv = is_norm ? saturate(val) * 65535.0f : val;\n";
+  out << "        uint4 ui = uint4(clamp(rint(uv), 0.0f, 65535.0f));\n";
+  out << "        lo = (ui.x & 0xFFFFu) | ((ui.y & 0xFFFFu) << 16u);\n";
+  out << "        hi = (ui.z & 0xFFFFu) | ((ui.w & 0xFFFFu) << 16u);\n";
+  out << "      }\n";
+  out << "      guest_ram[word_offset + 0u] = xenos_swap_u32(lo, endian);\n";
+  out << "      guest_ram[word_offset + 1u] = xenos_swap_u32(hi, endian);\n";
+  out << "      break;\n";
+  out << "    }\n";
+  out << "    case 0x06u: { // k_8_8_8_8\n";
+  out << "      float4 c = swap_rb ? val.zyxw : val;\n";
+  out << "      uint packed = 0u;\n";
+  out << "      if (is_signed) {\n";
+  out << "        float4 sv = is_norm ? clamp(c, -1.0f, 1.0f) * 127.0f : c;\n";
+  out << "        int4 si = int4(clamp(rint(sv), -128.0f, 127.0f));\n";
+  out << "        packed = (uint(si.x) & 0xFFu) | ((uint(si.y) & 0xFFu) << 8u) |\n";
+  out << "                 ((uint(si.z) & 0xFFu) << 16u) | ((uint(si.w) & 0xFFu) << 24u);\n";
+  out << "      } else {\n";
+  out << "        float4 uv = is_norm ? saturate(c) * 255.0f : c;\n";
+  out << "        uint4 ui = uint4(clamp(rint(uv), 0.0f, 255.0f));\n";
+  out << "        packed = (ui.x & 0xFFu) | ((ui.y & 0xFFu) << 8u) |\n";
+  out << "                 ((ui.z & 0xFFu) << 16u) | ((ui.w & 0xFFu) << 24u);\n";
+  out << "      }\n";
+  out << "      guest_ram[word_offset] = xenos_swap_u32(packed, endian);\n";
+  out << "      break;\n";
+  out << "    }\n";
+  out << "    case 0x07u: { // k_2_10_10_10\n";
+  out << "      float4 c = swap_rb ? val.zyxw : val;\n";
+  out << "      uint packed = 0u;\n";
+  out << "      if (is_signed) {\n";
+  out << "        float3 sxyz = is_norm ? clamp(c.xyz, -1.0f, 1.0f) * 511.0f : c.xyz;\n";
+  out << "        float sw = is_norm ? clamp(c.w, -1.0f, 1.0f) : c.w;\n";
+  out << "        int3 ixyz = int3(clamp(rint(sxyz), -512.0f, 511.0f));\n";
+  out << "        int iw = int(clamp(rint(sw), -2.0f, 1.0f));\n";
+  out << "        packed = (uint(ixyz.x) & 0x3FFu) | ((uint(ixyz.y) & 0x3FFu) << 10u) |\n";
+  out << "                 ((uint(ixyz.z) & 0x3FFu) << 20u) | ((uint(iw) & 0x3u) << 30u);\n";
+  out << "      } else {\n";
+  out << "        float3 uxyz = is_norm ? saturate(c.xyz) * 1023.0f : c.xyz;\n";
+  out << "        float uw = is_norm ? saturate(c.w) * 3.0f : c.w;\n";
+  out << "        uint3 ixyz = uint3(clamp(rint(uxyz), 0.0f, 1023.0f));\n";
+  out << "        uint iw = uint(clamp(rint(uw), 0.0f, 3.0f));\n";
+  out << "        packed = (ixyz.x & 0x3FFu) | ((ixyz.y & 0x3FFu) << 10u) |\n";
+  out << "                 ((ixyz.z & 0x3FFu) << 20u) | ((iw & 0x3u) << 30u);\n";
+  out << "      }\n";
+  out << "      guest_ram[word_offset] = xenos_swap_u32(packed, endian);\n";
+  out << "      break;\n";
+  out << "    }\n";
+  out << "    case 0x10u: { // k_10_11_11\n";
+  out << "      uint packed = 0u;\n";
+  out << "      if (is_signed) {\n";
+  out << "        float2 sxy = is_norm ? clamp(val.xy, -1.0f, 1.0f) * 1023.0f : val.xy;\n";
+  out << "        float sz = is_norm ? clamp(val.z, -1.0f, 1.0f) * 511.0f : val.z;\n";
+  out << "        int2 ixy = int2(clamp(rint(sxy), -1024.0f, 1023.0f));\n";
+  out << "        int iz = int(clamp(rint(sz), -512.0f, 511.0f));\n";
+  out << "        packed = (uint(ixy.x) & 0x7FFu) | ((uint(ixy.y) & 0x7FFu) << 11u) |\n";
+  out << "                 ((uint(iz) & 0x3FFu) << 22u);\n";
+  out << "      } else {\n";
+  out << "        float2 uxy = is_norm ? saturate(val.xy) * 2047.0f : val.xy;\n";
+  out << "        float uz = is_norm ? saturate(val.z) * 1023.0f : val.z;\n";
+  out << "        uint2 ixy = uint2(clamp(rint(uxy), 0.0f, 2047.0f));\n";
+  out << "        uint iz = uint(clamp(rint(uz), 0.0f, 1023.0f));\n";
+  out << "        packed = (ixy.x & 0x7FFu) | ((ixy.y & 0x7FFu) << 11u) | ((iz & 0x3FFu) << "
+         "22u);\n";
+  out << "      }\n";
+  out << "      guest_ram[word_offset] = xenos_swap_u32(packed, endian);\n";
+  out << "      break;\n";
+  out << "    }\n";
+  out << "    case 0x11u: { // k_11_11_10\n";
+  out << "      uint packed = 0u;\n";
+  out << "      if (is_signed) {\n";
+  out << "        float sx = is_norm ? clamp(val.x, -1.0f, 1.0f) * 511.0f : val.x;\n";
+  out << "        float2 syz = is_norm ? clamp(val.yz, -1.0f, 1.0f) * 1023.0f : val.yz;\n";
+  out << "        int ix = int(clamp(rint(sx), -512.0f, 511.0f));\n";
+  out << "        int2 iyz = int2(clamp(rint(syz), -1024.0f, 1023.0f));\n";
+  out << "        packed = (uint(ix) & 0x3FFu) | ((uint(iyz.x) & 0x7FFu) << 10u) |\n";
+  out << "                 ((uint(iyz.y) & 0x7FFu) << 21u);\n";
+  out << "      } else {\n";
+  out << "        float ux = is_norm ? saturate(val.x) * 1023.0f : val.x;\n";
+  out << "        float2 uyz = is_norm ? saturate(val.yz) * 2047.0f : val.yz;\n";
+  out << "        uint ix = uint(clamp(rint(ux), 0.0f, 1023.0f));\n";
+  out << "        uint2 iyz = uint2(clamp(rint(uyz), 0.0f, 2047.0f));\n";
+  out << "        packed = (ix & 0x3FFu) | ((iyz.x & 0x7FFu) << 10u) | ((iyz.y & 0x7FFu) << "
+         "21u);\n";
+  out << "      }\n";
+  out << "      guest_ram[word_offset] = xenos_swap_u32(packed, endian);\n";
+  out << "      break;\n";
+  out << "    }\n";
+  out << "    default: { // k_32_32_32_32_FLOAT\n";
+  out << "      uint4 bits = as_type<uint4>(val);\n";
+  out << "      guest_ram[word_offset + 0u] = xenos_swap_u32(bits.x, endian);\n";
+  out << "      guest_ram[word_offset + 1u] = xenos_swap_u32(bits.y, endian);\n";
+  out << "      guest_ram[word_offset + 2u] = xenos_swap_u32(bits.z, endian);\n";
+  out << "      guest_ram[word_offset + 3u] = xenos_swap_u32(bits.w, endian);\n";
+  out << "      break;\n";
+  out << "    }\n";
+  out << "  }\n";
+  out << "}\n\n";
+
+  out << "inline void xenos_memexport_flush(\n";
+  out << "    device uint* guest_ram,\n";
+  out << "    constant XMetalFetchConstants& fetch_consts,\n";
+  out << "    thread uint4& memexport_addr,\n";
+  out << "    thread bool& memexport_addr_valid,\n";
+  out << "    thread uint& memexport_stream_idx,\n";
+  out << "    thread float4* memexport_data,\n";
+  out << "    thread uint& memexport_written_mask) {\n";
+  out << "  if (memexport_addr_valid && memexport_written_mask != 0u) {\n";
+  out << "    uint4 sc = fetch_consts.memexport_streams[memexport_stream_idx & 3u];\n";
+  out << "    for (uint em = 0u; em < 5u; ++em) {\n";
+  out << "      if ((memexport_written_mask & (1u << em)) != 0u) {\n";
+  out << "        xenos_memexport_write(guest_ram, sc, memexport_addr, em, memexport_data[em]);\n";
+  out << "        memexport_data[em] = float4(0.0f);\n";
+  out << "      }\n";
+  out << "    }\n";
+  out << "    memexport_written_mask = 0u;\n";
+  out << "  }\n";
+  out << "  memexport_addr_valid = false;\n";
+  out << "}\n\n";
+}
+
+void EmitRovEdramHelpers(std::ostringstream& out) {
+  out << "// Tier-B Bit-Exact ROV Output-Merger helper (10 MiB raw eDRAM buffer, 80x16 tiles).\n";
+  out << "#ifndef XMETAL_ROV_OM_HELPER_DEFINED\n";
+  out << "#define XMETAL_ROV_OM_HELPER_DEFINED\n\n";
+
+  out << "struct XMetalRovOmParams {\n";
+  out << "  uint edram_pitch_tiles;\n";
+  out << "  uint msaa_samples;\n";
+  out << "  uint color_rt_mask;\n";
+  out << "  uint depth_control;\n";
+  out << "  uint depth_edram_base;\n";
+  out << "  uint color_edram_base[4];\n";
+  out << "  uint color_formats[4];\n";
+  out << "  uint color_write_masks[4];\n";
+  out << "  uint blend_controls[4];\n";
+  out << "  uint blend_constant_rgba8;\n";
+  out << "  uint flags;\n";
+  out << "  uint reserved[5];\n";
+  out << "};\n\n";
+
+  out << "struct XMetalRovPixelOut {\n";
+  out << "  float4 color0;\n";
+  out << "  float4 color1;\n";
+  out << "  float4 color2;\n";
+  out << "  float4 color3;\n";
+  out << "  float depth;\n";
+  out << "  uint color_written_mask;\n";
+  out << "  bool writes_depth;\n";
+  out << "  bool killed;\n";
+  out << "};\n\n";
+
+  out << "inline uint xenos_rov_float32_to_20e4(float d) {\n";
+  out << "  float c = clamp(d, 0.0f, 1.99999905f);\n";
+  out << "  uint bits = as_type<uint>(c);\n";
+  out << "  if (bits < 0x38000000u) { return uint(rint(c * 16777216.0f)) & 0xFFFFFu; }\n";
+  out << "  uint exp_val = ((bits >> 23u) & 0xFFu) - 112u;\n";
+  out << "  uint mant = (bits >> 3u) & 0xFFFFFu;\n";
+  out << "  return min((exp_val << 20u) | mant, 0xFFFFFFu);\n";
+  out << "}\n\n";
+
+  out << "inline float xenos_rov_20e4_to_float32(uint v) {\n";
+  out << "  uint raw = v & 0xFFFFFFu;\n";
+  out << "  uint e = raw >> 20u;\n";
+  out << "  uint m = raw & 0xFFFFFu;\n";
+  out << "  if (e == 0u) { return float(m) * (1.0f / 16777216.0f); }\n";
+  out << "  return as_type<float>(((e + 112u) << 23u) | (m << 3u));\n";
+  out << "}\n\n";
+
+  out << "inline uint xenos_rov_sample_word_offset(uint2 px, uint sample_idx, uint edram_base,\n";
+  out << "                                         uint pitch_tiles, uint msaa_samples,\n";
+  out << "                                         bool is_64bpp, bool swap_depth_columns) {\n";
+  out << "  uint sx = px.x;\n";
+  out << "  uint sy = px.y;\n";
+  out << "  if (msaa_samples == 1u) {\n";
+  out << "    sy = px.y * 2u + (sample_idx & 1u);\n";
+  out << "  } else if (msaa_samples >= 2u) {\n";
+  out << "    sx = px.x * 2u + (sample_idx & 1u);\n";
+  out << "    sy = px.y * 2u + ((sample_idx >> 1u) & 1u);\n";
+  out << "  }\n";
+  out << "  uint sx_words = is_64bpp ? (sx * 2u) : sx;\n";
+  out << "  uint tx = sx_words / 80u;\n";
+  out << "  uint ty = sy / 16u;\n";
+  out << "  uint lx = sx_words % 80u;\n";
+  out << "  uint ly = sy % 16u;\n";
+  out << "  if (swap_depth_columns) { lx = (lx + 40u) % 80u; }\n";
+  out << "  uint tile = (edram_base + ty * pitch_tiles + tx) & 0x7FFu;\n";
+  out << "  return tile * 1280u + ly * 80u + lx;\n";
+  out << "}\n\n";
+
+  out << "inline bool xenos_rov_depth_compare(uint func, float s, float d) {\n";
+  out << "  switch (func & 7u) {\n";
+  out << "    case 0u: return false;\n";
+  out << "    case 1u: return s < d;\n";
+  out << "    case 2u: return s == d;\n";
+  out << "    case 3u: return s <= d;\n";
+  out << "    case 4u: return s > d;\n";
+  out << "    case 5u: return s != d;\n";
+  out << "    case 6u: return s >= d;\n";
+  out << "    default: return true;\n";
+  out << "  }\n";
+  out << "}\n\n";
+
+  out << "inline bool xenos_rov_is_64bpp(uint fmt) {\n";
+  out << "  return fmt == 5u || fmt == 7u || fmt == 10u || fmt == 12u || fmt == 15u;\n";
+  out << "}\n\n";
+
+  out << "inline float4 xenos_rov_read_color(device const uint* edram, uint w, uint fmt) {\n";
+  out << "  uint lo = edram[w];\n";
+  out << "  switch (fmt & 0xFu) {\n";
+  out << "    case 1u: { // k_8_8_8_8_GAMMA (PWL)\n";
+  out << "      float4 enc = float4(float(lo & 0xFFu), float((lo >> 8u) & 0xFFu),\n";
+  out << "                          float((lo >> 16u) & 0xFFu), float(lo >> 24u)) * (1.0f / "
+         "255.0f);\n";
+  out << "      return xenos_pwl_decode(enc);\n";
+  out << "    }\n";
+  out << "    case 2u: { // k_2_10_10_10\n";
+  out << "      return float4(float(lo & 0x3FFu) / 1023.0f, float((lo >> 10u) & 0x3FFu) / "
+         "1023.0f,\n";
+  out << "                    float((lo >> 20u) & 0x3FFu) / 1023.0f, float(lo >> 30u) / 3.0f);\n";
+  out << "    }\n";
+  out << "    case 3u: { // k_2_10_10_10_FLOAT (7e3)\n";
+  out << "      return float4(xenos_7e3_to_float32(lo & 0x3FFu),\n";
+  out << "                    xenos_7e3_to_float32((lo >> 10u) & 0x3FFu),\n";
+  out << "                    xenos_7e3_to_float32((lo >> 20u) & 0x3FFu),\n";
+  out << "                    float(lo >> 30u) * (1.0f / 3.0f));\n";
+  out << "    }\n";
+  out << "    case 4u: { // k_16_16 (signed 16_EXPAND [-32, 32])\n";
+  out << "      int2 s = int2(int(lo << 16u) >> 16, int(lo) >> 16);\n";
+  out << "      return float4(float2(s) * (32.0f / 32767.0f), 0.0f, 1.0f);\n";
+  out << "    }\n";
+  out << "    case 5u: { // k_16_16_16_16 (signed 16_EXPAND [-32, 32])\n";
+  out << "      uint hi = edram[w + 1u];\n";
+  out << "      int4 s = int4(int(lo << 16u) >> 16, int(lo) >> 16,\n";
+  out << "                    int(hi << 16u) >> 16, int(hi) >> 16);\n";
+  out << "      return float4(s) * (32.0f / 32767.0f);\n";
+  out << "    }\n";
+  out << "    case 6u: { // k_16_16_FLOAT\n";
+  out << "      half2 h = as_type<half2>(lo);\n";
+  out << "      return float4(float(h.x), float(h.y), 0.0f, 1.0f);\n";
+  out << "    }\n";
+  out << "    case 7u: { // k_16_16_16_16_FLOAT\n";
+  out << "      half2 h0 = as_type<half2>(lo);\n";
+  out << "      half2 h1 = as_type<half2>(edram[w + 1u]);\n";
+  out << "      return float4(float(h0.x), float(h0.y), float(h1.x), float(h1.y));\n";
+  out << "    }\n";
+  out << "    case 14u: { // k_32_FLOAT\n";
+  out << "      return float4(as_type<float>(lo), 0.0f, 0.0f, 1.0f);\n";
+  out << "    }\n";
+  out << "    case 15u: { // k_32_32_FLOAT\n";
+  out << "      return float4(as_type<float>(lo), as_type<float>(edram[w + 1u]), 0.0f, 1.0f);\n";
+  out << "    }\n";
+  out << "    default: { // k_8_8_8_8\n";
+  out << "      return float4(float(lo & 0xFFu), float((lo >> 8u) & 0xFFu),\n";
+  out << "                    float((lo >> 16u) & 0xFFu), float(lo >> 24u)) * (1.0f / 255.0f);\n";
+  out << "    }\n";
+  out << "  }\n";
+  out << "}\n\n";
+
+  out << "inline void xenos_rov_write_color(device uint* edram, uint w, uint fmt, float4 c) {\n";
+  out << "  switch (fmt & 0xFu) {\n";
+  out << "    case 1u: { // k_8_8_8_8_GAMMA (PWL)\n";
+  out << "      float4 enc = xenos_pwl_encode(c);\n";
+  out << "      uint4 u = uint4(rint(saturate(enc) * 255.0f));\n";
+  out << "      edram[w] = (u.r & 0xFFu) | ((u.g & 0xFFu) << 8u) |\n";
+  out << "                 ((u.b & 0xFFu) << 16u) | ((u.a & 0xFFu) << 24u);\n";
+  out << "      break;\n";
+  out << "    }\n";
+  out << "    case 2u: { // k_2_10_10_10\n";
+  out << "      uint3 rgb = uint3(rint(saturate(c.rgb) * 1023.0f));\n";
+  out << "      uint a = uint(rint(saturate(c.a) * 3.0f));\n";
+  out << "      edram[w] = (rgb.r & 0x3FFu) | ((rgb.g & 0x3FFu) << 10u) |\n";
+  out << "                 ((rgb.b & 0x3FFu) << 20u) | ((a & 0x3u) << 30u);\n";
+  out << "      break;\n";
+  out << "    }\n";
+  out << "    case 3u: { // k_2_10_10_10_FLOAT (7e3)\n";
+  out << "      uint r = xenos_float32_to_7e3(c.r);\n";
+  out << "      uint g = xenos_float32_to_7e3(c.g);\n";
+  out << "      uint b = xenos_float32_to_7e3(c.b);\n";
+  out << "      uint a = uint(rint(saturate(c.a) * 3.0f));\n";
+  out << "      edram[w] = (r & 0x3FFu) | ((g & 0x3FFu) << 10u) |\n";
+  out << "                 ((b & 0x3FFu) << 20u) | ((a & 0x3u) << 30u);\n";
+  out << "      break;\n";
+  out << "    }\n";
+  out << "    case 4u: { // k_16_16 (signed 16_EXPAND [-32, 32])\n";
+  out << "      float4 q = xenos_clamp_16expand(c);\n";
+  out << "      int2 s = int2(clamp(rint(q.xy * (32767.0f / 32.0f)), -32768.0f, 32767.0f));\n";
+  out << "      edram[w] = (uint(s.x) & 0xFFFFu) | ((uint(s.y) & 0xFFFFu) << 16u);\n";
+  out << "      break;\n";
+  out << "    }\n";
+  out << "    case 5u: { // k_16_16_16_16 (signed 16_EXPAND [-32, 32])\n";
+  out << "      float4 q = xenos_clamp_16expand(c);\n";
+  out << "      int4 s = int4(clamp(rint(q * (32767.0f / 32.0f)), -32768.0f, 32767.0f));\n";
+  out << "      edram[w] = (uint(s.x) & 0xFFFFu) | ((uint(s.y) & 0xFFFFu) << 16u);\n";
+  out << "      edram[w + 1u] = (uint(s.z) & 0xFFFFu) | ((uint(s.w) & 0xFFFFu) << 16u);\n";
+  out << "      break;\n";
+  out << "    }\n";
+  out << "    case 6u: { // k_16_16_FLOAT\n";
+  out << "      edram[w] = as_type<uint>(half2(half(c.x), half(c.y)));\n";
+  out << "      break;\n";
+  out << "    }\n";
+  out << "    case 7u: { // k_16_16_16_16_FLOAT\n";
+  out << "      edram[w] = as_type<uint>(half2(half(c.x), half(c.y)));\n";
+  out << "      edram[w + 1u] = as_type<uint>(half2(half(c.z), half(c.w)));\n";
+  out << "      break;\n";
+  out << "    }\n";
+  out << "    case 14u: { // k_32_FLOAT\n";
+  out << "      edram[w] = as_type<uint>(c.x);\n";
+  out << "      break;\n";
+  out << "    }\n";
+  out << "    case 15u: { // k_32_32_FLOAT\n";
+  out << "      edram[w] = as_type<uint>(c.x);\n";
+  out << "      edram[w + 1u] = as_type<uint>(c.y);\n";
+  out << "      break;\n";
+  out << "    }\n";
+  out << "    default: { // k_8_8_8_8\n";
+  out << "      uint4 u = uint4(rint(saturate(c) * 255.0f));\n";
+  out << "      edram[w] = (u.r & 0xFFu) | ((u.g & 0xFFu) << 8u) |\n";
+  out << "                 ((u.b & 0xFFu) << 16u) | ((u.a & 0xFFu) << 24u);\n";
+  out << "      break;\n";
+  out << "    }\n";
+  out << "  }\n";
+  out << "}\n\n";
+
+  out << "inline void xenos_rov_edram_om_commit(\n";
+  out << "    device uint* edram_rov_buffer,\n";
+  out << "    constant XMetalRovOmParams& rov_params,\n";
+  out << "    uint2 pixel_coord,\n";
+  out << "    uint sample_mask_in,\n";
+  out << "    bool is_front_facing,\n";
+  out << "    float frag_depth,\n";
+  out << "    XMetalRovPixelOut out) {\n";
+  out << "  (void)is_front_facing;\n";
+  out << "  uint sample_count = (rov_params.msaa_samples >= 2u) ? 4u\n";
+  out << "                    : ((rov_params.msaa_samples == 1u) ? 2u : 1u);\n";
+  out << "  bool depth_test_en = (rov_params.depth_control & 1u) != 0u;\n";
+  out << "  bool depth_write_en = (rov_params.depth_control & 2u) != 0u;\n";
+  out << "  uint depth_func = (rov_params.depth_control >> 2u) & 7u;\n";
+  out << "  bool is_d24fs8 = (rov_params.depth_control & 32u) != 0u;\n";
+  out << "  bool swap_depth_cols = (rov_params.flags & 1u) != 0u;\n";
+  out << "  float4 rt_colors[4] = { out.color0, out.color1, out.color2, out.color3 };\n";
+  out << "  for (uint s = 0u; s < sample_count; ++s) {\n";
+  out << "    if ((sample_mask_in & (1u << s)) == 0u) { continue; }\n";
+  out << "    if (depth_test_en || depth_write_en) {\n";
+  out << "      uint dw = xenos_rov_sample_word_offset(pixel_coord, s, "
+         "rov_params.depth_edram_base,\n";
+  out << "                                             rov_params.edram_pitch_tiles,\n";
+  out << "                                             rov_params.msaa_samples, false,\n";
+  out << "                                             swap_depth_cols);\n";
+  out << "      uint old_ds = edram_rov_buffer[dw];\n";
+  out << "      uint old_d24 = old_ds >> 8u;\n";
+  out << "      uint old_s8 = old_ds & 0xFFu;\n";
+  out << "      float dst_z = is_d24fs8 ? xenos_rov_20e4_to_float32(old_d24)\n";
+  out << "                              : (float(old_d24) * (1.0f / 16777215.0f));\n";
+  out << "      uint new_d24 = is_d24fs8 ? xenos_rov_float32_to_20e4(frag_depth)\n";
+  out << "                               : uint(rint(saturate(frag_depth) * 16777215.0f));\n";
+  out << "      float src_z = is_d24fs8 ? xenos_rov_20e4_to_float32(new_d24)\n";
+  out << "                              : (float(new_d24) * (1.0f / 16777215.0f));\n";
+  out << "      if (depth_test_en && !xenos_rov_depth_compare(depth_func, src_z, dst_z)) {\n";
+  out << "        continue;\n";
+  out << "      }\n";
+  out << "      if (depth_write_en) {\n";
+  out << "        edram_rov_buffer[dw] = (new_d24 << 8u) | old_s8;\n";
+  out << "      }\n";
+  out << "    }\n";
+  out << "    for (uint rt = 0u; rt < 4u; ++rt) {\n";
+  out << "      if ((rov_params.color_rt_mask & (1u << rt)) == 0u) { continue; }\n";
+  out << "      if ((out.color_written_mask & (1u << rt)) == 0u) { continue; }\n";
+  out << "      uint wmask = rov_params.color_write_masks[rt] & 0xFu;\n";
+  out << "      if (wmask == 0u) { continue; }\n";
+  out << "      uint fmt = rov_params.color_formats[rt];\n";
+  out << "      uint cw = xenos_rov_sample_word_offset(pixel_coord, s,\n";
+  out << "                                             rov_params.color_edram_base[rt],\n";
+  out << "                                             rov_params.edram_pitch_tiles,\n";
+  out << "                                             rov_params.msaa_samples,\n";
+  out << "                                             xenos_rov_is_64bpp(fmt), false);\n";
+  out << "      float4 dst_c = xenos_rov_read_color(edram_rov_buffer, cw, fmt);\n";
+  out << "      float4 blended = xenos_programmable_blend(rt_colors[rt], dst_c,\n";
+  out << "                                                rov_params.blend_controls[rt],\n";
+  out << "                                                rov_params.blend_constant_rgba8);\n";
+  out << "      float4 final_c = float4((wmask & 1u) != 0u ? blended.r : dst_c.r,\n";
+  out << "                              (wmask & 2u) != 0u ? blended.g : dst_c.g,\n";
+  out << "                              (wmask & 4u) != 0u ? blended.b : dst_c.b,\n";
+  out << "                              (wmask & 8u) != 0u ? blended.a : dst_c.a);\n";
+  out << "      xenos_rov_write_color(edram_rov_buffer, cw, fmt, final_c);\n";
+  out << "    }\n";
+  out << "  }\n";
+  out << "}\n\n";
+
+  out << "#endif  // XMETAL_ROV_OM_HELPER_DEFINED\n\n";
+}
+
 void EmitCommonPreamble(std::ostringstream& out, bool needs_vfetch_helpers, bool uses_memexport,
                         bool uses_cube, bool uses_transcendentals) {
   out << "// Auto-generated by X-Metal Direct UCODE -> SSA IR -> MSL 4.1 Compiler\n";
@@ -356,6 +859,7 @@ void EmitCommonPreamble(std::ostringstream& out, bool needs_vfetch_helpers, bool
   out << "struct XMetalFetchConstants {\n";
   out << "  uint2 vertex_fetch[96];\n";
   out << "  uint4 texture_fetch[32];\n";
+  out << "  uint4 memexport_streams[4];\n";
   out << "};\n\n";
 
   // Exact Xenos safe math helpers (0 * Inf == 0 under MTLMathModeSafe).
@@ -635,12 +1139,19 @@ void EmitCommonPreamble(std::ostringstream& out, bool needs_vfetch_helpers, bool
     out << "  return res;\n";
     out << "}\n\n";
   }
+  if (uses_memexport) {
+    EmitMemExportHelpers(out);
+  }
 }
 
 struct EmitterContext {
   const ShaderModule& module;
   const EmitOptions& options;
   std::uint32_t gpr_array_size = 16U;
+  bool memexport_active = false;
+  bool rov_mode = false;
+  bool domain_mode = false;
+  bool compute_mode = false;
   bool uses_tex_state = false;
   std::array<TextureDimension, max_texture_bindings> declared_texture_dims{};
   std::array<bool, max_texture_bindings> has_declared_texture{};
@@ -649,10 +1160,19 @@ struct EmitterContext {
   std::vector<std::string> warnings;
 };
 
+const char* OutputStructTypeName(const EmitterContext& ctx) noexcept {
+  if (ctx.domain_mode) {
+    return "XMetalDomainVertexOut";
+  }
+  if (ctx.rov_mode) {
+    return "XMetalRovPixelOut";
+  }
+  return (ctx.module.shader_type == ShaderType::kVertex) ? "StageInOut" : "PixelOut";
+}
+
 std::string FormatSubroutineParams(const EmitterContext& ctx) {
   const auto& meta = ctx.module.metadata;
-  const char* out_type =
-      (ctx.module.shader_type == ShaderType::kVertex) ? "StageInOut" : "PixelOut";
+  const char* out_type = OutputStructTypeName(ctx);
   std::string params = std::format(
       "thread float4* r, thread float4& pv, thread float& ps,\n"
       "    thread int& a0, thread int& aL, thread bool& p0,\n"
@@ -661,15 +1181,18 @@ std::string FormatSubroutineParams(const EmitterContext& ctx) {
       "    constant float4* float_consts,\n"
       "    constant XMetalFetchConstants& fetch_consts,\n"
       "    device {}uint* guest_ram",
-      out_type, meta.uses_memexport ? "" : "const ");
+      out_type, ctx.memexport_active ? "" : "const ");
 
   if (ctx.uses_tex_state || !meta.texture_bindings.empty()) {
     params +=
         ",\n    thread float& tex_reg_lod, thread float3& tex_grad_h, thread float3& "
         "tex_grad_v";
   }
-  if (meta.uses_memexport) {
-    params += ",\n    thread uint4& memexport_addr";
+  if (ctx.memexport_active) {
+    params +=
+        ",\n    thread uint4& memexport_addr, thread bool& memexport_addr_valid,\n"
+        "    thread uint& memexport_stream_idx, thread float4* memexport_data,\n"
+        "    thread uint& memexport_written_mask";
   }
   for (const auto& tb : meta.texture_bindings) {
     params += std::format(",\n    {} tex_{}", TextureTypeMsl(tb.dimension), tb.fetch_slot);
@@ -689,8 +1212,10 @@ std::string FormatSubroutineCallArgs(const EmitterContext& ctx) {
   if (ctx.uses_tex_state || !meta.texture_bindings.empty()) {
     args += ", tex_reg_lod, tex_grad_h, tex_grad_v";
   }
-  if (meta.uses_memexport) {
-    args += ", memexport_addr";
+  if (ctx.memexport_active) {
+    args +=
+        ", memexport_addr, memexport_addr_valid, memexport_stream_idx, memexport_data, "
+        "memexport_written_mask";
   }
   for (const auto& tb : meta.texture_bindings) {
     args += std::format(", tex_{}", tb.fetch_slot);
@@ -1562,40 +2087,67 @@ void EmitBlock(const ShaderBlock& block, EmitterContext& ctx, std::ostringstream
               } else {
                 EmitMaskedAssignVector(dst, src, ex.write_mask, out, inner);
               }
+              if (ctx.rov_mode && ex.target_index < max_color_targets) {
+                out << ip
+                    << std::format("out.color_written_mask |= {}u;\n", (1U << ex.target_index));
+              }
             }
             break;
           case IrExportTarget::kDepth:
             if (ctx.module.shader_type == ShaderType::kPixel) {
               out << ip
                   << std::format("out.depth = {};\n", ex.is_scalar_source ? src : (src + ".x"));
+              if (ctx.rov_mode) {
+                out << ip << "out.writes_depth = true;\n";
+              }
             }
             break;
           case IrExportTarget::kMemExportAddr:
-            out << ip
-                << std::format("memexport_addr = as_type<uint4>({});\n",
-                               ex.is_scalar_source ? std::format("float4({})", src) : src);
+            if (ctx.memexport_active) {
+              out << ip << "if (memexport_addr_valid && memexport_written_mask != 0u) {\n";
+              out << ip
+                  << "  xenos_memexport_flush(guest_ram, fetch_consts, memexport_addr, "
+                     "memexport_addr_valid,\n";
+              out << ip
+                  << "                        memexport_stream_idx, memexport_data, "
+                     "memexport_written_mask);\n";
+              out << ip << "}\n";
+              out << ip
+                  << std::format("memexport_addr = as_type<uint4>({});\n",
+                                 ex.is_scalar_source ? std::format("float4({})", src) : src);
+              out << ip << "memexport_addr_valid = true;\n";
+              out << ip
+                  << std::format("memexport_stream_idx = {}u;\n",
+                                 ex.memexport_stream_index & (max_memexport_streams - 1U));
+            } else if (ctx.options.emit_debug_comments) {
+              out << ip << "// memexport eA suppressed (enable_memexport == false)\n";
+            }
             break;
           case IrExportTarget::kMemExportData: {
-            const std::string vec_src = ex.is_scalar_source ? std::format("float4({})", src) : src;
-            out << ip
-                << std::format(
-                       "uint mem_base_{0} = ((memexport_addr.x >> 2u) + {1}u) & 0x07FFFFFFu;\n",
-                       ex.source_ssa_id, static_cast<std::uint32_t>(ex.target_index) * 4U);
-            out << ip
-                << std::format("uint4 mem_bits_{0} = as_type<uint4>({1});\n", ex.source_ssa_id,
-                               vec_src);
-            out << ip
-                << std::format("guest_ram[mem_base_{0} + 0u] = xenos_swap_8in32(mem_bits_{0}.x);\n",
-                               ex.source_ssa_id);
-            out << ip
-                << std::format("guest_ram[mem_base_{0} + 1u] = xenos_swap_8in32(mem_bits_{0}.y);\n",
-                               ex.source_ssa_id);
-            out << ip
-                << std::format("guest_ram[mem_base_{0} + 2u] = xenos_swap_8in32(mem_bits_{0}.z);\n",
-                               ex.source_ssa_id);
-            out << ip
-                << std::format("guest_ram[mem_base_{0} + 3u] = xenos_swap_8in32(mem_bits_{0}.w);\n",
-                               ex.source_ssa_id);
+            if (ctx.memexport_active) {
+              const std::uint32_t em_idx =
+                  std::min<std::uint32_t>(ex.target_index, max_memexport_data_regs - 1U);
+              const std::string dst = std::format("memexport_data[{}u]", em_idx);
+              if (ex.is_scalar_source) {
+                EmitMaskedAssignScalar(dst, src, ex.write_mask, out, inner);
+              } else {
+                EmitMaskedAssignVector(dst, src, ex.write_mask, out, inner);
+              }
+              out << ip << std::format("memexport_written_mask |= {}u;\n", (1U << em_idx));
+            } else if (ctx.options.emit_debug_comments) {
+              out << ip << "// memexport eM suppressed (enable_memexport == false)\n";
+            }
+            break;
+          }
+          case IrExportTarget::kMemExportCommit: {
+            if (ctx.memexport_active) {
+              out << ip
+                  << "xenos_memexport_flush(guest_ram, fetch_consts, memexport_addr, "
+                     "memexport_addr_valid,\n";
+              out << ip
+                  << "                      memexport_stream_idx, memexport_data, "
+                     "memexport_written_mask);\n";
+            }
             break;
           }
           case IrExportTarget::kNone:
@@ -1620,12 +2172,14 @@ void EmitBlock(const ShaderBlock& block, EmitterContext& ctx, std::ostringstream
                                 k.pred_select == AluPredicateSelect::kNotEqual;
         const std::string cond = k.is_scalar ? std::format("(s_{} != 0.0f)", k.source_ssa_id)
                                              : std::format("any(v_{} != 0.0f)", k.source_ssa_id);
+        const char* kill_action =
+            ctx.rov_mode ? "out.killed = true; discard_fragment(); return;" : "discard_fragment();";
         if (predicated) {
           out << pad
-              << std::format("if ({}p0 && {}) {{ discard_fragment(); }}\n",
-                             k.pred_condition ? "" : "!", cond);
+              << std::format("if ({}p0 && {}) {{ {} }}\n", k.pred_condition ? "" : "!", cond,
+                             kill_action);
         } else {
-          out << pad << std::format("if ({}) {{ discard_fragment(); }}\n", cond);
+          out << pad << std::format("if ({}) {{ {} }}\n", cond, kill_action);
         }
         break;
       }
@@ -1687,6 +2241,9 @@ void EmitBlock(const ShaderBlock& block, EmitterContext& ctx, std::ostringstream
               << std::format("if ({}{}) {{ {} }}\n", c.expected_condition ? "" : "!", bc,
                              call_expr);
         }
+        if (ctx.rov_mode) {
+          out << pad << "if (out.killed) { return; }\n";
+        }
         break;
       }
 
@@ -1704,24 +2261,59 @@ void EmitStageStructs(const ShaderModule& module, const EmitOptions& options,
   const auto& meta = module.metadata;
   const std::uint16_t interp_mask =
       options.emit_all_interpolators ? 0xFFFFU : meta.interpolator_mask;
+  const bool domain_mode =
+      options.tessellation_domain_mode && module.shader_type == ShaderType::kVertex;
+  const bool compute_only =
+      options.compute_memexport_mode && !domain_mode && module.shader_type == ShaderType::kVertex;
+  const bool void_vs_mode = options.rasterization_disabled_memexport && !domain_mode &&
+                            !options.compute_memexport_mode &&
+                            module.shader_type == ShaderType::kVertex;
+  const bool rov_mode = options.rov_edram_mode && module.shader_type == ShaderType::kPixel;
+
+  if (domain_mode) {
+    out << "struct XMetalDomainVertexOut {\n";
+    out << "  float4 position;\n";
+    if (meta.writes_point_size) {
+      out << "  float point_size;\n";
+    }
+    for (std::uint32_t i = 0U; i < max_interpolators; ++i) {
+      if ((interp_mask & (1U << i)) != 0U) {
+        out << std::format("  float4 interp{};\n", i);
+      }
+    }
+    out << "};\n\n";
+    return;
+  }
 
   out << "struct StageInOut {\n";
-  if (module.shader_type == ShaderType::kVertex && options.enable_invariant_position) {
-    out << "  float4 position [[position, invariant]];\n";
+  if (compute_only || void_vs_mode) {
+    out << "  float4 position;\n";
+    if (meta.writes_point_size) {
+      out << "  float point_size;\n";
+    }
+    for (std::uint32_t i = 0U; i < max_interpolators; ++i) {
+      if ((interp_mask & (1U << i)) != 0U) {
+        out << std::format("  float4 interp{};\n", i);
+      }
+    }
   } else {
-    out << "  float4 position [[position]];\n";
-  }
-  if (module.shader_type == ShaderType::kVertex && meta.writes_point_size) {
-    out << "  float point_size [[point_size]];\n";
-  }
-  for (std::uint32_t i = 0U; i < max_interpolators; ++i) {
-    if ((interp_mask & (1U << i)) != 0U) {
-      out << std::format("  float4 interp{0} [[user(interp{0})]];\n", i);
+    if (module.shader_type == ShaderType::kVertex && options.enable_invariant_position) {
+      out << "  float4 position [[position, invariant]];\n";
+    } else {
+      out << "  float4 position [[position]];\n";
+    }
+    if (module.shader_type == ShaderType::kVertex && meta.writes_point_size) {
+      out << "  float point_size [[point_size]];\n";
+    }
+    for (std::uint32_t i = 0U; i < max_interpolators; ++i) {
+      if ((interp_mask & (1U << i)) != 0U) {
+        out << std::format("  float4 interp{0} [[user(interp{0})]];\n", i);
+      }
     }
   }
   out << "};\n\n";
 
-  if (module.shader_type == ShaderType::kPixel) {
+  if (module.shader_type == ShaderType::kPixel && !rov_mode) {
     out << "struct PixelOut {\n";
     const std::uint8_t color_mask = (meta.color_target_mask != 0U) ? meta.color_target_mask : 0x1U;
     for (std::uint32_t i = 0U; i < max_color_targets; ++i) {
@@ -1742,11 +2334,60 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
   EmitResult result{};
   const ShaderMetadata& meta = module.metadata;
 
+  if (options.tessellation_domain_mode && module.shader_type != ShaderType::kVertex) {
+    result.error = "tessellation_domain_mode is only valid for vertex shaders.";
+    return result;
+  }
+  if (options.compute_memexport_mode && module.shader_type != ShaderType::kVertex) {
+    result.error = "compute_memexport_mode is only valid for vertex shaders.";
+    return result;
+  }
+  if (options.rasterization_disabled_memexport && module.shader_type != ShaderType::kVertex) {
+    result.error = "rasterization_disabled_memexport is only valid for vertex shaders.";
+    return result;
+  }
+  if (options.rov_edram_mode && module.shader_type != ShaderType::kPixel) {
+    result.error = "rov_edram_mode is only valid for pixel shaders.";
+    return result;
+  }
+
+  const bool domain_mode =
+      options.tessellation_domain_mode && module.shader_type == ShaderType::kVertex;
+  const bool compute_mode =
+      options.compute_memexport_mode && module.shader_type == ShaderType::kVertex;
+  const bool void_vs_mode = options.rasterization_disabled_memexport && !domain_mode &&
+                            !compute_mode && module.shader_type == ShaderType::kVertex;
+  const bool rov_mode = options.rov_edram_mode && module.shader_type == ShaderType::kPixel;
+  const bool memexport_active = meta.uses_memexport && options.enable_memexport;
+
+  std::string default_entry;
+  if (domain_mode && !compute_mode) {
+    default_entry = "xenos_domain_eval";
+  } else if (compute_mode) {
+    default_entry = "xenos_cs_memexport_main";
+  } else if (void_vs_mode) {
+    default_entry = "xenos_vs_memexport_main";
+  } else if (rov_mode) {
+    default_entry = "xenos_ps_rov_main";
+  } else {
+    default_entry = (module.shader_type == ShaderType::kVertex) ? "xenos_vs_main" : "xenos_ps_main";
+  }
   const std::string entry =
-      !options.entry_point_name.empty()
-          ? options.entry_point_name
-          : (module.shader_type == ShaderType::kVertex ? "xenos_vs_main" : "xenos_ps_main");
+      !options.entry_point_name.empty() ? options.entry_point_name : default_entry;
   result.entry_point_name = entry;
+  result.uses_rov_edram = rov_mode;
+  result.is_tessellation_domain = domain_mode;
+  result.is_compute_memexport = compute_mode;
+  result.is_rasterization_disabled_memexport = void_vs_mode;
+  if (memexport_active) {
+    result.memexport_info.active = true;
+    result.memexport_info.requires_device_alias_barrier = true;
+    result.memexport_info.requires_shared_event_signal = true;
+    result.memexport_info.stream_mask =
+        (meta.memexport_stream_mask != 0U) ? meta.memexport_stream_mask : 0x1U;
+    result.memexport_info.data_register_mask = meta.memexport_data_mask;
+    result.memexport_info.stream_const_indices = meta.memexport_stream_const_indices;
+  }
 
   EmitterContext ctx{
       .module = module,
@@ -1754,6 +2395,10 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
       .gpr_array_size = std::clamp<std::uint32_t>(
           meta.uses_dynamic_indexing ? max_gpr_count : std::max(meta.max_gpr_used, 16U), 16U,
           max_gpr_count),
+      .memexport_active = memexport_active,
+      .rov_mode = rov_mode,
+      .domain_mode = domain_mode,
+      .compute_mode = compute_mode,
       .uses_tex_state = false,
       .declared_texture_dims = {},
       .has_declared_texture = {},
@@ -1803,11 +2448,11 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
       EdramBlendMode::kNone,
       EdramBlendMode::kNone,
   };
-  bool uses_7e3 = false;
-  bool uses_pwl = false;
-  bool uses_16expand = false;
+  bool uses_7e3 = rov_mode;
+  bool uses_pwl = rov_mode;
+  bool uses_16expand = rov_mode;
   std::uint8_t prog_blend_read_mask = 0U;
-  if (module.shader_type == ShaderType::kPixel) {
+  if (module.shader_type == ShaderType::kPixel && !rov_mode) {
     for (std::uint32_t i = 0U; i < max_color_targets; ++i) {
       if ((active_color_mask & (1U << i)) == 0U) {
         continue;
@@ -1836,9 +2481,13 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
   }
 
   std::ostringstream out;
-  EmitCommonPreamble(out, needs_raw_vfetch_helpers, meta.uses_memexport, uses_cube,
+  EmitCommonPreamble(out, needs_raw_vfetch_helpers, memexport_active, uses_cube,
                      uses_transcendentals);
-  EmitEdramBlendHelpers(out, uses_7e3, uses_pwl, uses_16expand, prog_blend_read_mask != 0U);
+  EmitEdramBlendHelpers(out, uses_7e3, uses_pwl, uses_16expand,
+                        rov_mode || prog_blend_read_mask != 0U);
+  if (rov_mode) {
+    EmitRovEdramHelpers(out);
+  }
   EmitStageStructs(module, options, out);
 
   // Forward-declare and emit subroutines (called via kCondCall).
@@ -1855,8 +2504,10 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
       if (ctx.uses_tex_state || !meta.texture_bindings.empty()) {
         out << "  (void)tex_reg_lod; (void)tex_grad_h; (void)tex_grad_v;\n";
       }
-      if (meta.uses_memexport) {
-        out << "  (void)memexport_addr;\n";
+      if (memexport_active) {
+        out << "  (void)memexport_addr; (void)memexport_addr_valid;\n";
+        out << "  (void)memexport_stream_idx; (void)memexport_data; "
+               "(void)memexport_written_mask;\n";
       }
       EmitBlock(sub.body, ctx, out, 1U, true);
       out << "}\n\n";
@@ -1864,50 +2515,118 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
   }
 
   // Entry point signature with canonical Metal 4.1 bindless argument-table bindings.
-  if (module.shader_type == ShaderType::kVertex) {
+  const std::string domain_fn_name =
+      (domain_mode && compute_mode) ? std::string("xenos_domain_eval") : entry;
+  if (domain_mode) {
+    out << std::format("inline XMetalDomainVertexOut {}(\n", domain_fn_name);
+    out << "    uint patch_index,\n";
+    out << "    float3 domain_uvw,\n";
+    out << "    constant XMetalSystemConstants& sys,\n";
+    out << "    constant float4* float_consts,\n";
+    out << "    constant XMetalFetchConstants& fetch_consts,\n";
+  } else if (compute_mode) {
+    out << std::format("kernel void {}(\n", entry);
+    out << "    uint vertex_id [[thread_position_in_grid]],\n";
+    out << std::format("    constant XMetalSystemConstants& sys [[buffer({})]],\n",
+                       system_constants_buffer_index);
+    out << std::format("    constant float4* float_consts [[buffer({})]],\n",
+                       float_constants_buffer_index);
+    out << std::format("    constant XMetalFetchConstants& fetch_consts [[buffer({})]],\n",
+                       fetch_constants_buffer_index);
+  } else if (void_vs_mode) {
+    out << std::format("vertex void {}(\n", entry);
+    out << "    uint vertex_id [[vertex_id]],\n";
+    out << "    uint instance_id [[instance_id]],\n";
+    out << std::format("    constant XMetalSystemConstants& sys [[buffer({})]],\n",
+                       system_constants_buffer_index);
+    out << std::format("    constant float4* float_consts [[buffer({})]],\n",
+                       float_constants_buffer_index);
+    out << std::format("    constant XMetalFetchConstants& fetch_consts [[buffer({})]],\n",
+                       fetch_constants_buffer_index);
+  } else if (module.shader_type == ShaderType::kVertex) {
     out << std::format("vertex StageInOut {}(\n", entry);
     out << "    uint vertex_id [[vertex_id]],\n";
     out << "    uint instance_id [[instance_id]],\n";
+    out << std::format("    constant XMetalSystemConstants& sys [[buffer({})]],\n",
+                       system_constants_buffer_index);
+    out << std::format("    constant float4* float_consts [[buffer({})]],\n",
+                       float_constants_buffer_index);
+    out << std::format("    constant XMetalFetchConstants& fetch_consts [[buffer({})]],\n",
+                       fetch_constants_buffer_index);
+  } else if (rov_mode) {
+    out << std::format("fragment void {}(\n", entry);
+    out << "    StageInOut stage_in [[stage_in]],\n";
+    out << "    bool is_front_facing [[front_facing]],\n";
+    out << "    uint sample_mask_in [[sample_mask]],\n";
+    out << std::format("    constant XMetalSystemConstants& sys [[buffer({})]],\n",
+                       system_constants_buffer_index);
+    out << std::format("    constant float4* float_consts [[buffer({})]],\n",
+                       float_constants_buffer_index);
+    out << std::format("    constant XMetalFetchConstants& fetch_consts [[buffer({})]],\n",
+                       fetch_constants_buffer_index);
   } else {
     out << std::format("fragment PixelOut {}(\n", entry);
     out << "    StageInOut stage_in [[stage_in]],\n";
     out << "    bool is_front_facing [[front_facing]],\n";
+    out << std::format("    constant XMetalSystemConstants& sys [[buffer({})]],\n",
+                       system_constants_buffer_index);
+    out << std::format("    constant float4* float_consts [[buffer({})]],\n",
+                       float_constants_buffer_index);
+    out << std::format("    constant XMetalFetchConstants& fetch_consts [[buffer({})]],\n",
+                       fetch_constants_buffer_index);
   }
-
-  out << std::format("    constant XMetalSystemConstants& sys [[buffer({})]],\n",
-                     system_constants_buffer_index);
-  out << std::format("    constant float4* float_consts [[buffer({})]],\n",
-                     float_constants_buffer_index);
-  out << std::format("    constant XMetalFetchConstants& fetch_consts [[buffer({})]],\n",
-                     fetch_constants_buffer_index);
-
-  const bool has_extra_bindings = !meta.texture_bindings.empty() || !ctx.used_samplers.empty() ||
-                                  !ctx.used_rgb_vfetch_slots.empty() || prog_blend_read_mask != 0U;
-
-  out << std::format("    device {}uint* guest_ram [[buffer({})]]{}\n",
-                     meta.uses_memexport ? "" : "const ", guest_ram_buffer_index,
-                     has_extra_bindings ? "," : ") {");
 
   std::vector<std::string> extra_decls;
   extra_decls.reserve(meta.texture_bindings.size() + ctx.used_rgb_vfetch_slots.size() +
-                      ctx.used_samplers.size() + max_color_targets);
+                      ctx.used_samplers.size() + max_color_targets + 2U);
+  if (rov_mode) {
+    extra_decls.push_back(std::format("    constant XMetalRovOmParams& rov_params [[buffer({})]]",
+                                      rov_om_params_buffer_index));
+    extra_decls.push_back(
+        std::format("    device uint* edram_rov_buffer [[buffer({}), raster_order_group(0)]]",
+                    rov_edram_buffer_index));
+  }
   for (const auto& tb : meta.texture_bindings) {
-    extra_decls.push_back(std::format("    {} tex_{} [[texture({})]]", TextureTypeMsl(tb.dimension),
-                                      tb.fetch_slot, texture_binding_base + tb.fetch_slot));
+    if (domain_mode) {
+      extra_decls.push_back(
+          std::format("    {} tex_{}", TextureTypeMsl(tb.dimension), tb.fetch_slot));
+    } else {
+      extra_decls.push_back(std::format("    {} tex_{} [[texture({})]]",
+                                        TextureTypeMsl(tb.dimension), tb.fetch_slot,
+                                        texture_binding_base + tb.fetch_slot));
+    }
   }
   for (const std::uint32_t vf_slot : ctx.used_rgb_vfetch_slots) {
-    extra_decls.push_back(
-        std::format("    texture_buffer<float, access::read> vfetch_rgb_{} [[texture({})]]",
-                    vf_slot, vfetch_texture_buffer_base + vf_slot));
+    if (domain_mode) {
+      extra_decls.push_back(
+          std::format("    texture_buffer<float, access::read> vfetch_rgb_{}", vf_slot));
+    } else {
+      extra_decls.push_back(
+          std::format("    texture_buffer<float, access::read> vfetch_rgb_{} [[texture({})]]",
+                      vf_slot, vfetch_texture_buffer_base + vf_slot));
+    }
   }
   for (const std::uint32_t smp_slot : ctx.used_samplers) {
-    extra_decls.push_back(std::format("    sampler smp_{} [[sampler({})]]", smp_slot,
-                                      sampler_binding_base + smp_slot));
+    if (domain_mode) {
+      extra_decls.push_back(std::format("    sampler smp_{}", smp_slot));
+    } else {
+      extra_decls.push_back(std::format("    sampler smp_{} [[sampler({})]]", smp_slot,
+                                        sampler_binding_base + smp_slot));
+    }
   }
   for (std::uint32_t i = 0U; i < max_color_targets; ++i) {
     if ((prog_blend_read_mask & (1U << i)) != 0U) {
       extra_decls.push_back(std::format("    float4 dst_color{0} [[color({0})]]", i));
     }
+  }
+
+  if (domain_mode) {
+    out << std::format("    device {}uint* guest_ram{}\n", memexport_active ? "" : "const ",
+                       !extra_decls.empty() ? "," : ") {");
+  } else {
+    out << std::format("    device {}uint* guest_ram [[buffer({})]]{}\n",
+                       memexport_active ? "" : "const ", guest_ram_buffer_index,
+                       !extra_decls.empty() ? "," : ") {");
   }
   for (std::size_t i = 0U; i < extra_decls.size(); ++i) {
     out << extra_decls[i] << ((i + 1U < extra_decls.size()) ? ",\n" : ") {\n");
@@ -1937,12 +2656,35 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
     out << "  (void)tex_reg_lod; (void)tex_grad_h; (void)tex_grad_v;\n";
   }
 
-  if (meta.uses_memexport) {
+  if (memexport_active) {
     out << "  uint4 memexport_addr = uint4(0u);\n";
-    out << "  (void)memexport_addr;\n";
+    out << "  bool memexport_addr_valid = false;\n";
+    out << "  uint memexport_stream_idx = 0u;\n";
+    out << "  float4 memexport_data[5] = { float4(0.0f), float4(0.0f), float4(0.0f),\n";
+    out << "                               float4(0.0f), float4(0.0f) };\n";
+    out << "  uint memexport_written_mask = 0u;\n";
+    out << "  (void)memexport_addr; (void)memexport_addr_valid;\n";
+    out << "  (void)memexport_stream_idx; (void)memexport_data; (void)memexport_written_mask;\n";
   }
 
-  if (module.shader_type == ShaderType::kVertex) {
+  if (domain_mode) {
+    out << "  r[0] = float4(float(patch_index), domain_uvw.x, domain_uvw.y, domain_uvw.z);\n";
+    out << "  XMetalDomainVertexOut out = {};\n";
+    out << "  out.position = float4(0.0f, 0.0f, 0.0f, 1.0f);\n";
+  } else if (compute_mode) {
+    out << "  r[0].x = float(vertex_id);\n";
+    out << "  r[0].y = 0.0f;\n";
+    out << "  StageInOut out = {};\n";
+    out << "  out.position = float4(0.0f, 0.0f, 0.0f, 1.0f);\n";
+    out << "  (void)out;\n";
+  } else if (void_vs_mode) {
+    out << "  (void)instance_id;\n";
+    out << "  r[0].x = float(vertex_id);\n";
+    out << "  r[0].y = float(instance_id);\n";
+    out << "  StageInOut out = {};\n";
+    out << "  out.position = float4(0.0f, 0.0f, 0.0f, 1.0f);\n";
+    out << "  (void)out;\n";
+  } else if (module.shader_type == ShaderType::kVertex) {
     out << "  (void)instance_id;\n";
     out << "  r[0].x = float(vertex_id);\n";
     out << "  r[0].y = float(instance_id);\n";
@@ -1958,17 +2700,84 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
         out << std::format("  r[{0}] = stage_in.interp{0};\n", i);
       }
     }
-    out << "  PixelOut out = {};\n";
+    if (rov_mode) {
+      out << "  XMetalRovPixelOut out = {};\n";
+    } else {
+      out << "  PixelOut out = {};\n";
+    }
   }
 
   out << '\n';
   EmitBlock(module.main_block, ctx, out, 1U, false);
   out << '\n';
 
-  if (module.shader_type == ShaderType::kVertex) {
+  if (memexport_active) {
+    out << "  xenos_memexport_flush(guest_ram, fetch_consts, memexport_addr, "
+           "memexport_addr_valid,\n";
+    out << "                        memexport_stream_idx, memexport_data, "
+           "memexport_written_mask);\n";
+  }
+
+  if (domain_mode) {
     out << "  // Xenos clip-space Z -> Metal [0, 1] NDC adjustment.\n";
     out << "  out.position.z = out.position.z * sys.ndc_z_scale + out.position.w * "
            "sys.ndc_z_offset;\n";
+    out << "  return out;\n";
+    out << "}\n";
+    if (compute_mode) {
+      out << '\n';
+      out << std::format("kernel void {}(\n", entry);
+      out << "    uint patch_index [[thread_position_in_grid]],\n";
+      out << std::format("    constant XMetalSystemConstants& sys [[buffer({})]],\n",
+                         system_constants_buffer_index);
+      out << std::format("    constant float4* float_consts [[buffer({})]],\n",
+                         float_constants_buffer_index);
+      out << std::format("    constant XMetalFetchConstants& fetch_consts [[buffer({})]],\n",
+                         fetch_constants_buffer_index);
+      std::vector<std::string> k_decls;
+      std::string k_args =
+          "patch_index, float3(0.0f, 0.0f, 1.0f), sys, float_consts, fetch_consts, guest_ram";
+      for (const auto& tb : meta.texture_bindings) {
+        k_decls.push_back(std::format("    {} tex_{} [[texture({})]]", TextureTypeMsl(tb.dimension),
+                                      tb.fetch_slot, texture_binding_base + tb.fetch_slot));
+        k_args += std::format(", tex_{}", tb.fetch_slot);
+      }
+      for (const std::uint32_t vf_slot : ctx.used_rgb_vfetch_slots) {
+        k_decls.push_back(
+            std::format("    texture_buffer<float, access::read> vfetch_rgb_{} [[texture({})]]",
+                        vf_slot, vfetch_texture_buffer_base + vf_slot));
+        k_args += std::format(", vfetch_rgb_{}", vf_slot);
+      }
+      for (const std::uint32_t smp_slot : ctx.used_samplers) {
+        k_decls.push_back(std::format("    sampler smp_{} [[sampler({})]]", smp_slot,
+                                      sampler_binding_base + smp_slot));
+        k_args += std::format(", smp_{}", smp_slot);
+      }
+      out << std::format("    device {}uint* guest_ram [[buffer({})]]{}\n",
+                         memexport_active ? "" : "const ", guest_ram_buffer_index,
+                         !k_decls.empty() ? "," : ") {");
+      for (std::size_t i = 0U; i < k_decls.size(); ++i) {
+        out << k_decls[i] << ((i + 1U < k_decls.size()) ? ",\n" : ") {\n");
+      }
+      out << std::format("  (void){}({});\n", domain_fn_name, k_args);
+      out << "}\n";
+    }
+  } else if (compute_mode || void_vs_mode) {
+    out << "}\n";
+  } else if (module.shader_type == ShaderType::kVertex) {
+    out << "  // Xenos clip-space Z -> Metal [0, 1] NDC adjustment.\n";
+    out << "  out.position.z = out.position.z * sys.ndc_z_scale + out.position.w * "
+           "sys.ndc_z_offset;\n";
+    out << "  return out;\n";
+    out << "}\n";
+  } else if (rov_mode) {
+    out << "  if (!out.killed) {\n";
+    out << "    uint2 pixel_coord = uint2(stage_in.position.xy);\n";
+    out << "    float frag_depth = out.writes_depth ? out.depth : stage_in.position.z;\n";
+    out << "    xenos_rov_edram_om_commit(edram_rov_buffer, rov_params, pixel_coord,\n";
+    out << "                              sample_mask_in, is_front_facing, frag_depth, out);\n";
+    out << "  }\n";
+    out << "}\n";
   } else {
     for (std::uint32_t i = 0U; i < max_color_targets; ++i) {
       const EdramBlendMode mode = active_rt_blend_modes[i];
@@ -2008,9 +2817,9 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
         }
       }
     }
+    out << "  return out;\n";
+    out << "}\n";
   }
-  out << "  return out;\n";
-  out << "}\n";
 
   result.msl_source = out.str();
   result.warnings = std::move(ctx.warnings);
@@ -2047,6 +2856,11 @@ CompiledShader CompileUcodeToMsl4(std::span<const std::uint32_t> dwords, ShaderT
   compiled.entry_point_name = std::move(emitted.entry_point_name);
   compiled.rgb_vfetch_bindings = std::move(emitted.rgb_vfetch_bindings);
   compiled.programmable_blend_rt_mask = emitted.programmable_blend_rt_mask;
+  compiled.memexport_info = emitted.memexport_info;
+  compiled.uses_rov_edram = emitted.uses_rov_edram;
+  compiled.is_tessellation_domain = emitted.is_tessellation_domain;
+  compiled.is_compute_memexport = emitted.is_compute_memexport;
+  compiled.is_rasterization_disabled_memexport = emitted.is_rasterization_disabled_memexport;
   compiled.warnings.insert(compiled.warnings.end(), emitted.warnings.begin(),
                            emitted.warnings.end());
   compiled.ok = true;

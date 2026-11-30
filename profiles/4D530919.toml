@@ -1,0 +1,38 @@
+# Copyright (c) 2026 X-Metal Contributors
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Declarative per-TitleID compatibility profile for Halo 4 (Blam! Engine).
+# Loaded at CVarSource::kProfileToml precedence (above Global TOML/Defaults, below Env/CLI).
+
+title_name = "Halo 4"
+title_id = "4D530919"
+notes = """Blam! Engine (343 Industries / Microsoft Studios):
+- 6-thread Xenon VMX128 job scheduler; requires 128 B LL/SC reservation granules.
+- Dual-HDR 7e3 FP10 color targets and depth-as-color eDRAM tile aliasing (automatic Tier-A -> Tier-B ROV escalation via gpu.edram_mode = "auto").
+- GPU memexport skinning and particle vertex streams (zero-copy UMA guestRAMBuffer).
+- 2-disc release: Disc 1 (Campaign / Play Disc) + Disc 2 (War Games Multiplayer / Spartan Ops Content Install)."""
+
+[engine]
+family = "Blam!"
+developer = "343 Industries"
+uses_memexport = true
+uses_edram_aliasing = true
+uses_7e3_hdr = true
+
+[multi_disc]
+disc_count = 2
+pairing_mode = "install_content_disc"
+disc_labels = ["Disc 1 (Campaign / Play Disc)", "Disc 2 (Multiplayer / Content Install)"]
+
+[cvars.gpu]
+edram_mode = "auto"
+readback_mode = "auto"
+edr_enabled = true
+
+[cvars.memory]
+protect_zero = true
+scribble_heap = false
+clear_memory_page_state = false
+
+[cvars.apu]
+force_stereo = false

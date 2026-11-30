@@ -1,0 +1,30 @@
+# Copyright (c) 2026 X-Metal Contributors
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Declarative per-TitleID compatibility profile for Viva Pinata (Rare Tessellation reference template).
+
+title_name = "Viva Pinata"
+title_id = "4D5307F2"
+notes = """Rare Engine Reference Profile (Rare / Microsoft Game Studios):
+- Extensive Xenos hardware tessellation (continuous/adaptive triangle & quad patches for fur, terrain, and foliage lowered via Metal 4 Object+Mesh shaders) and memexport streams.
+- memory.scribble_heap = true fills newly allocated heap pages with 0xCD to guard against uninitialized heap reads observed in Rare's allocator."""
+
+[engine]
+family = "Rare Engine"
+developer = "Rare"
+uses_memexport = true
+uses_tessellation = true
+uses_edram_aliasing = false
+uses_7e3_hdr = true
+
+[cvars.gpu]
+edram_mode = "auto"
+readback_mode = "auto"
+
+[cvars.memory]
+protect_zero = true
+scribble_heap = true
+clear_memory_page_state = false
+
+[cvars.apu]
+force_stereo = false

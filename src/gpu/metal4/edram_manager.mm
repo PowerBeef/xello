@@ -8,6 +8,7 @@
 #include "xmetal/base/bit_ops.h"
 #include "xmetal/base/logging.h"
 #include "xmetal/base/profiling.h"
+#include "xmetal/gpu/metal4/edram_rov.h"
 #include "xmetal/gpu/metal4/metal4_context.h"
 #include "xmetal/memory/memory.h"
 
@@ -452,6 +453,8 @@ EdramManager::~EdramManager() { Shutdown(); }
 bool EdramManager::Initialize(Metal4Context* context, xmetal::memory::Memory* memory,
                               const EdramManagerConfig& config) {
   XMETAL_SIGNPOST_SCOPE(xmetal::base::LogCategory::kGpu, "metal4_edram_manager_init");
+
+  RegisterEdramModeCVar();
 
   if (impl_->initialized) {
     Shutdown();

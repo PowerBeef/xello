@@ -1,0 +1,30 @@
+# Copyright (c) 2026 X-Metal Contributors
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Clean-room self-test & schema reference patch file for a synthetic homebrew TitleID (584D0001).
+# Contains zero copyrighted bytes and is disabled by default (is_enabled = false).
+
+title_name = "X-Metal Clean-Room Homebrew Self-Test"
+title_id = "584D0001"
+media_id = "00000000"
+hash = ["0000000000000000"]
+
+[[patch]]
+name = "Synthetic NOP & Tunable Constant Example"
+desc = "Demonstrates be32 (PPC nop = 0x60000000), be16, be8, and f32 entries for schema verification."
+author = "X-Metal Contributors"
+is_enabled = false
+
+be32 = [
+  # Standard PowerPC architectural NOP instruction (ori r0, r0, 0 == 0x60000000)
+  { address = 0x82001000, value = 0x60000000 },
+]
+be16 = [
+  { address = 0x82001004, value = 0x003C },
+]
+be8 = [
+  { address = 0x82001006, value = 0x01 },
+]
+f32 = [
+  { address = 0x82001008, value = 60.0 },
+]

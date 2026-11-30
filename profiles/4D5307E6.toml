@@ -1,0 +1,32 @@
+# Copyright (c) 2026 X-Metal Contributors
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Declarative per-TitleID compatibility profile for Halo 3 (Blam! Engine reference template).
+
+title_name = "Halo 3"
+title_id = "4D5307E6"
+notes = """Blam! Engine Reference Profile (Bungie / Microsoft Game Studios):
+- 1152x640 dual-HDR 7e3 FP10 lighting & bloom pipeline with depth-as-color tile aliasing (automatic Tier-A -> Tier-B ROV escalation).
+- MetalFX 4.1 spatial upscaling recommended for crisp sub-720p Retina presentation.
+- GPU memexport skinning and particle simulation streams."""
+
+[engine]
+family = "Blam!"
+developer = "Bungie"
+uses_memexport = true
+uses_edram_aliasing = true
+uses_7e3_hdr = true
+
+[cvars.gpu]
+edram_mode = "auto"
+readback_mode = "auto"
+metalfx_mode = "spatial"
+edr_enabled = true
+
+[cvars.memory]
+protect_zero = true
+scribble_heap = false
+clear_memory_page_state = false
+
+[cvars.apu]
+force_stereo = false

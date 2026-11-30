@@ -1,0 +1,29 @@
+# Copyright (c) 2026 X-Metal Contributors
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Declarative per-TitleID compatibility profile for Gears of War (Unreal Engine 3 reference template).
+
+title_name = "Gears of War"
+title_id = "4D5307D5"
+notes = """Unreal Engine 3 Reference Profile (Epic Games / Microsoft Game Studios):
+- Extensive kRectangleList UI, shadow-map, and deferred post-processing passes (Metal 4 Object+Mesh shaders).
+- Relies on programmable Xenos MSAA sample positions to prevent shadow-grid artifacts, 7e3 FP10 HDR tone-mapping, and 20e4 reversed-Z depth."""
+
+[engine]
+family = "Unreal Engine 3"
+developer = "Epic Games"
+uses_memexport = false
+uses_edram_aliasing = true
+uses_7e3_hdr = true
+
+[cvars.gpu]
+edram_mode = "auto"
+readback_mode = "auto"
+
+[cvars.memory]
+protect_zero = true
+scribble_heap = false
+clear_memory_page_state = false
+
+[cvars.apu]
+force_stereo = false

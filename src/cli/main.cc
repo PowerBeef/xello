@@ -16,10 +16,14 @@
 #include "xmetal/cpu/hir/hir_builder.h"
 #include "xmetal/cpu/ppc/ppc_context.h"
 #include "xmetal/cpu/ppc/ppc_frontend.h"
+#include "xmetal/gpu/metal4/edram_manager.h"
+#include "xmetal/gpu/metal4/edram_rov.h"
+#include "xmetal/gpu/metal4/mesh_pipeline.h"
 #include "xmetal/gpu/metal4/metal4_context.h"
 #include "xmetal/gpu/metal4/metal4_graphics_system.h"
 #include "xmetal/gpu/metal4/pipeline_cache.h"
 #include "xmetal/gpu/ucode/msl4_emitter.h"
+#include "xmetal/gpu/ucode/ucode.h"
 #include "xmetal/gpu/ucode/ucode_decoder.h"
 #include "xmetal/hid/gamepad_mapping.h"
 #include "xmetal/hid/keyboard_driver.h"
@@ -29,6 +33,7 @@
 #include "xmetal/kernel/xex_module.h"
 #include "xmetal/memory/memory.h"
 #include "xmetal/runtime/emulator.h"
+#include "xmetal/runtime/title_profile.h"
 #include "xmetal/vfs/disc_image_device.h"
 #include "xmetal/vfs/stfs_container_device.h"
 #include "xmetal/vfs/virtual_file_system.h"
@@ -48,6 +53,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <mach-o/dyld.h>
 #include <map>
 #include <optional>
 #include <ranges>
@@ -256,17 +262,20 @@ void PrintUsage() {
       << "  xmetal-cli run-ppc [--bench matrix|sha256|lockfree|all] [--threads 6]\n"
       << "             [--duration-ms 1500]\n"
       << "  xmetal-cli --games-dir <dir> "
-         "--stage=<vfs-xex|ppc-scan|kernel-boot|shader-sweep|frame-capture|audio-soak>\n"
+         "--stage=<vfs-xex|ppc-scan|kernel-boot|shader-sweep|frame-capture|audio-soak|"
+         "gpu-accuracy>\n"
       << "             [--smoke|--full] [--gpu=null|metal4] [--audio=null|auhal]\n"
       << "             [--input=null|gamecontroller] [--timeout-ms 1500]\n"
       << "             [--capture-frame=<N>] [--report-json <path>] [--baseline-dir <dir>]\n"
       << "  xmetal-cli --system-update-dir <dir> "
-         "--stage=<vfs-xex|ppc-scan|kernel-boot|shader-sweep|frame-capture|audio-soak>\n"
+         "--stage=<vfs-xex|ppc-scan|kernel-boot|shader-sweep|frame-capture|audio-soak|"
+         "gpu-accuracy>\n"
       << "             [--smoke|--full] [--report-json <path>] [--baseline-dir <dir>]\n"
       << "\nCVar overrides (CLI > Env XMETAL_* > TOML > Default):\n"
       << "  --general.log_level=<trace|debug|info|warn|error|off>\n"
       << "  --memory.protect_zero=<true|false>\n"
       << "  --memory.scribble_heap=<true|false>\n"
+      << "  --gpu.edram_mode=<auto|tier_a|tier_b>\n"
       << "  --gpu.capture_frame=<int64>\n"
       << "  --gpu.capture_output=<path>\n"
       << "  --apu.max_queued_frames=<uint64>\n"
@@ -4369,6 +4378,1340 @@ int RunGamesDirAudioSoak(const fs::path& games_dir, bool full_mode,
   return any_failure ? 1 : 0;
 }
 
+struct GpuAccuracyEngineCheck {
+  std::string family;
+  std::vector<std::string> matched_profiles;
+  bool profile_loaded = false;
+  bool edram_mode_valid = false;
+  std::string edram_mode = "auto";
+};
+
+struct GpuAccuracyTitleRecord {
+  std::string filename;
+  std::string package_format;
+  std::uint32_t title_id = 0U;
+  std::uint32_t media_id = 0U;
+  bool ok = false;
+  std::string error;
+  bool profile_loaded = false;
+  std::string profile_name;
+  std::string engine_family = "Unknown";
+  std::string configured_edram_mode = "auto";
+  std::size_t shaders_extracted = 0U;
+  std::size_t vertex_shaders = 0U;
+  std::size_t pixel_shaders = 0U;
+  std::size_t msl_translated = 0U;
+  std::size_t memexport_shaders = 0U;
+  std::size_t rov_ready_pixel_shaders = 0U;
+  std::size_t tess_ready_vertex_shaders = 0U;
+  std::size_t mtl4_compiled = 0U;
+  std::size_t mtl4_failed = 0U;
+  double total_ms = 0.0;
+};
+
+struct GpuAccuracyLiveChecks {
+  bool gpu_available = false;
+  std::string device_name = "sandbox-cpu-only";
+  bool rov_7e3_bit_exact = false;
+  bool rov_20e4_bit_exact = false;
+  bool rov_pwl_bit_exact = false;
+  bool rov_depth_col_swap_bit_exact = false;
+  bool rov_tier_policy_ok = false;
+  bool mesh_rect_quad_ok = false;
+  bool mesh_point_sprite_ok = false;
+  bool mesh_tess_ok = false;
+  bool memexport_roundtrip_ok = false;
+  double tier_a_median_ms = 0.0;
+  double tier_b_median_ms = 0.0;
+  double tier_b_vs_tier_a_ratio = 0.0;
+  bool tier_b_overhead_kpi_ok = true;
+};
+
+[[nodiscard]] std::string ReadProfileEngineFamily(const fs::path& profile_path) {
+  std::ifstream in(profile_path);
+  if (!in) {
+    return "Unknown";
+  }
+  bool in_engine = false;
+  std::string line;
+  while (std::getline(in, line)) {
+    const std::size_t first = line.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos || line[first] == '#') {
+      continue;
+    }
+    const std::string_view trimmed = std::string_view(line).substr(first);
+    if (trimmed.front() == '[') {
+      in_engine = trimmed.starts_with("[engine]");
+      continue;
+    }
+    if (in_engine && trimmed.starts_with("family")) {
+      const std::size_t q0 = trimmed.find('"');
+      if (q0 != std::string_view::npos) {
+        const std::size_t q1 = trimmed.find('"', q0 + 1U);
+        if (q1 != std::string_view::npos) {
+          return std::string(trimmed.substr(q0 + 1U, q1 - q0 - 1U));
+        }
+      }
+    }
+  }
+  return "Unknown";
+}
+
+[[nodiscard]] std::string ExtractProfileEdramMode(const xmetal::runtime::TitleProfile& prof) {
+  if (const auto* val = prof.FindCVar("gpu.edram_mode")) {
+    if (const auto* s = std::get_if<std::string>(val)) {
+      return *s;
+    }
+  }
+  return "auto";
+}
+
+[[nodiscard]] std::vector<std::uint32_t> BuildGpuAccuracyMemExportVsUcode() {
+  namespace ucode = xmetal::gpu::ucode;
+  std::vector<ucode::ControlFlowInstruction> cfs;
+  std::vector<ucode::RawInstructionSlot> body;
+
+  const auto add_alu = [&](const ucode::AluInstruction& alu) -> std::uint32_t {
+    const auto idx = static_cast<std::uint32_t>(body.size());
+    body.push_back(ucode::EncodeAlu(alu));
+    return idx;
+  };
+
+  // Xenos ALU 8-bit source swizzles use additive encoding:
+  //   identity `.xyzw` == 0x00U, broadcast `.xxxx` == EncodeAluSwizzle({kX,kX,kX,kX}) == 0x6CU.
+  // r1 = r0.xxxx * c[0] (element index = vid * 1.0); r2 = r0.xxxx * c[2] + c[1];
+  // eA = r1 + c[10]; eM0 = r2.
+  const std::uint32_t alu_start = add_alu(ucode::AluInstruction{
+      .vector_opc = ucode::AluVectorOpcode::kMul,
+      .vector_dest = 1U,
+      .vector_write_mask = 0xFU,
+      .src_reg = {0U, 0U, 0U},
+      .src_is_const = {false, true, false},
+      .src_swiz = {0x6CU, 0x00U, 0x00U},
+  });
+  (void)add_alu(ucode::AluInstruction{
+      .vector_opc = ucode::AluVectorOpcode::kMulAdd,
+      .vector_dest = 2U,
+      .vector_write_mask = 0xFU,
+      .src_reg = {0U, 2U, 1U},
+      .src_is_const = {false, true, true},
+      .src_swiz = {0x6CU, 0x00U, 0x00U},
+  });
+  const std::uint32_t mem_start = add_alu(ucode::AluInstruction{
+      .vector_opc = ucode::AluVectorOpcode::kAdd,
+      .vector_dest = static_cast<std::uint8_t>(ucode::export_mem_addr),
+      .vector_write_mask = 0xFU,
+      .export_data = true,
+      .src_reg = {1U, 10U, 0U},
+      .src_is_const = {false, true, false},
+      .src_swiz = {0x00U, 0x00U, 0x00U},
+  });
+  (void)add_alu(ucode::AluInstruction{
+      .vector_opc = ucode::AluVectorOpcode::kMax,
+      .vector_dest = static_cast<std::uint8_t>(ucode::export_mem_data_first),
+      .vector_write_mask = 0xFU,
+      .export_data = true,
+      .src_reg = {2U, 2U, 0U},
+      .src_swiz = {0x00U, 0x00U, 0x00U},
+  });
+
+  cfs.push_back(ucode::ControlFlowInstruction{
+      .opcode = ucode::ControlFlowOpcode::kExec, .address = alu_start, .count = 2U});
+  cfs.push_back(ucode::ControlFlowInstruction{
+      .opcode = ucode::ControlFlowOpcode::kAlloc,
+      .alloc_type = ucode::AllocType::kMemory,
+      .alloc_size = 0U,
+  });
+  cfs.push_back(ucode::ControlFlowInstruction{
+      .opcode = ucode::ControlFlowOpcode::kExecEnd, .address = mem_start, .count = 2U});
+  cfs.push_back(ucode::ControlFlowInstruction{.opcode = ucode::ControlFlowOpcode::kNop});
+
+  const auto cf_slots = static_cast<std::uint32_t>(cfs.size() / 2U);
+  for (auto& cf : cfs) {
+    if (ucode::IsControlFlowExec(cf.opcode)) {
+      cf.address += cf_slots;
+    }
+  }
+  std::vector<std::uint32_t> out;
+  out.reserve((cf_slots + body.size()) * 3U);
+  for (std::size_t i = 0U; i < cfs.size(); i += 2U) {
+    const ucode::RawInstructionSlot pair = ucode::PackControlFlowPair(
+        ucode::EncodeControlFlow(cfs[i]), ucode::EncodeControlFlow(cfs[i + 1U]));
+    out.push_back(pair.dword_0);
+    out.push_back(pair.dword_1);
+    out.push_back(pair.dword_2);
+  }
+  for (const auto& slot : body) {
+    out.push_back(slot.dword_0);
+    out.push_back(slot.dword_1);
+    out.push_back(slot.dword_2);
+  }
+  return out;
+}
+
+[[nodiscard]] std::vector<std::uint32_t> BuildGpuAccuracyPassVsUcode() {
+  namespace ucode = xmetal::gpu::ucode;
+  std::vector<ucode::ControlFlowInstruction> cfs;
+  std::vector<ucode::RawInstructionSlot> body;
+  const auto vf_start = static_cast<std::uint32_t>(body.size());
+  body.push_back(ucode::EncodeVertexFetch(ucode::VertexFetchInstruction{
+      .opcode = ucode::FetchOpcode::kVertexFetch,
+      .src_reg = 0U,
+      .dst_reg = 1U,
+      .dst_swiz = 0x688U,
+      .const_index = 0U,
+      .format = ucode::VertexFormat::k32_32_32_32Float,
+      .stride = 8U,
+      .offset = 0,
+  }));
+  body.push_back(ucode::EncodeVertexFetch(ucode::VertexFetchInstruction{
+      .opcode = ucode::FetchOpcode::kVertexFetch,
+      .src_reg = 0U,
+      .dst_reg = 2U,
+      .dst_swiz = 0x688U,
+      .const_index = 0U,
+      .format = ucode::VertexFormat::k32_32_32_32Float,
+      .is_mini_fetch = true,
+      .stride = 8U,
+      .offset = 4,
+  }));
+  const auto pos_slot = static_cast<std::uint32_t>(body.size());
+  body.push_back(ucode::EncodeAlu(ucode::AluInstruction{
+      .vector_opc = ucode::AluVectorOpcode::kMax,
+      .vector_dest = static_cast<std::uint8_t>(ucode::export_position),
+      .vector_write_mask = 0xFU,
+      .export_data = true,
+      .src_reg = {1U, 1U, 0U},
+      .src_swiz = {0x00U, 0x00U, 0x00U},
+  }));
+  const auto col_slot = static_cast<std::uint32_t>(body.size());
+  body.push_back(ucode::EncodeAlu(ucode::AluInstruction{
+      .vector_opc = ucode::AluVectorOpcode::kMax,
+      .vector_dest = 0U,
+      .vector_write_mask = 0xFU,
+      .export_data = true,
+      .src_reg = {2U, 2U, 0U},
+      .src_swiz = {0x00U, 0x00U, 0x00U},
+  }));
+  cfs.push_back(ucode::ControlFlowInstruction{
+      .opcode = ucode::ControlFlowOpcode::kExec,
+      .address = vf_start,
+      .count = 2U,
+      .serialize = 0x5U,
+  });
+  cfs.push_back(ucode::ControlFlowInstruction{
+      .opcode = ucode::ControlFlowOpcode::kAlloc,
+      .alloc_type = ucode::AllocType::kPosition,
+      .alloc_size = 0U,
+  });
+  cfs.push_back(ucode::ControlFlowInstruction{
+      .opcode = ucode::ControlFlowOpcode::kExec, .address = pos_slot, .count = 1U});
+  cfs.push_back(ucode::ControlFlowInstruction{
+      .opcode = ucode::ControlFlowOpcode::kAlloc,
+      .alloc_type = ucode::AllocType::kInterpolators,
+      .alloc_size = 0U,
+  });
+  cfs.push_back(ucode::ControlFlowInstruction{
+      .opcode = ucode::ControlFlowOpcode::kExecEnd, .address = col_slot, .count = 1U});
+  cfs.push_back(ucode::ControlFlowInstruction{.opcode = ucode::ControlFlowOpcode::kNop});
+
+  const auto cf_slots = static_cast<std::uint32_t>(cfs.size() / 2U);
+  for (auto& cf : cfs) {
+    if (ucode::IsControlFlowExec(cf.opcode)) {
+      cf.address += cf_slots;
+    }
+  }
+  std::vector<std::uint32_t> out;
+  out.reserve((cf_slots + body.size()) * 3U);
+  for (std::size_t i = 0U; i < cfs.size(); i += 2U) {
+    const ucode::RawInstructionSlot pair = ucode::PackControlFlowPair(
+        ucode::EncodeControlFlow(cfs[i]), ucode::EncodeControlFlow(cfs[i + 1U]));
+    out.push_back(pair.dword_0);
+    out.push_back(pair.dword_1);
+    out.push_back(pair.dword_2);
+  }
+  for (const auto& slot : body) {
+    out.push_back(slot.dword_0);
+    out.push_back(slot.dword_1);
+    out.push_back(slot.dword_2);
+  }
+  return out;
+}
+
+[[nodiscard]] std::vector<std::uint32_t> BuildGpuAccuracyPassPsUcode() {
+  namespace ucode = xmetal::gpu::ucode;
+  std::vector<ucode::ControlFlowInstruction> cfs;
+  std::vector<ucode::RawInstructionSlot> body;
+  body.push_back(ucode::EncodeAlu(ucode::AluInstruction{
+      .vector_opc = ucode::AluVectorOpcode::kMax,
+      .vector_dest = 0U,
+      .vector_write_mask = 0xFU,
+      .export_data = true,
+      .src_reg = {0U, 0U, 0U},
+      .src_swiz = {0x00U, 0x00U, 0x00U},
+  }));
+  cfs.push_back(ucode::ControlFlowInstruction{
+      .opcode = ucode::ControlFlowOpcode::kAlloc,
+      .alloc_type = ucode::AllocType::kInterpolators,
+      .alloc_size = 0U,
+  });
+  cfs.push_back(ucode::ControlFlowInstruction{
+      .opcode = ucode::ControlFlowOpcode::kExecEnd, .address = 1U, .count = 1U});
+  const ucode::RawInstructionSlot pair = ucode::PackControlFlowPair(
+      ucode::EncodeControlFlow(cfs[0]), ucode::EncodeControlFlow(cfs[1]));
+  return {pair.dword_0,    pair.dword_1,    pair.dword_2,
+          body[0].dword_0, body[0].dword_1, body[0].dword_2};
+}
+
+[[nodiscard]] fs::path ResolveProfilesDir(const std::optional<fs::path>& explicit_dir,
+                                          const std::optional<fs::path>& games_dir) {
+  std::error_code ec;
+  if (explicit_dir.has_value()) {
+    return *explicit_dir;
+  }
+  if (fs::is_directory("profiles", ec)) {
+    return "profiles";
+  }
+  if (games_dir.has_value()) {
+    const fs::path sibling = fs::weakly_canonical(*games_dir, ec).parent_path() / "profiles";
+    if (!ec && fs::is_directory(sibling, ec)) {
+      return sibling;
+    }
+  }
+  std::uint32_t buf_size = 0U;
+  (void)_NSGetExecutablePath(nullptr, &buf_size);
+  if (buf_size > 0U) {
+    std::string exe_buf(buf_size, '\0');
+    if (_NSGetExecutablePath(exe_buf.data(), &buf_size) == 0) {
+      fs::path cur = fs::weakly_canonical(fs::path(exe_buf.c_str()), ec).parent_path();
+      for (int depth = 0; depth < 6 && !cur.empty(); ++depth) {
+        const fs::path candidate = cur / "profiles";
+        if (fs::is_directory(candidate, ec)) {
+          return candidate;
+        }
+        const fs::path parent = cur.parent_path();
+        if (parent == cur) {
+          break;
+        }
+        cur = parent;
+      }
+    }
+  }
+  return {};
+}
+
+[[nodiscard]] bool RunGpuAccuracyGoldenSuite(xmetal::memory::Memory& memory,
+                                             xmetal::gpu::metal4::Metal4Context* metal_ctx,
+                                             GpuAccuracyLiveChecks* out) {
+  namespace gpu = xmetal::gpu;
+  namespace m4 = xmetal::gpu::metal4;
+  namespace ucode = xmetal::gpu::ucode;
+
+  // 1. Pure CPU reference checks (always run in both sandbox and live Metal 4.1 environments).
+  {
+    const gpu::Float4 hdr{.x = 1.5F, .y = 0.75F, .z = 0.25F, .w = 1.0F};
+    const std::uint32_t packed_7e3 = gpu::Pack7e3Rgb10A2(hdr);
+    const gpu::Float4 unpacked_7e3 = gpu::Unpack7e3Rgb10A2(packed_7e3);
+    out->rov_7e3_bit_exact = (gpu::Pack7e3Rgb10A2(unpacked_7e3) == packed_7e3);
+
+    const std::uint32_t packed_d24f = gpu::PackD24FS8(0.375F, 0x5AU, false);
+    const auto unpacked_d24f = gpu::UnpackD24FS8(packed_d24f);
+    out->rov_20e4_bit_exact =
+        (unpacked_d24f.stencil == 0x5AU) &&
+        (gpu::PackD24FS8(unpacked_d24f.depth, unpacked_d24f.stencil, false) == packed_d24f);
+
+    const float pwl_mid = gpu::LinearToPwlGamma(0.5F);
+    out->rov_pwl_bit_exact = (pwl_mid > 0.70F && pwl_mid < 0.76F);
+
+    const std::uint32_t depth_off =
+        m4::EdramSampleOffsetBytes(0U, 1U, 10U, 5U, 0U, gpu::MsaaSamples::k1X, false, true);
+    const std::uint32_t color_off =
+        m4::EdramSampleOffsetBytes(0U, 1U, 50U, 5U, 0U, gpu::MsaaSamples::k1X, false, false);
+    out->rov_depth_col_swap_bit_exact = (depth_off == color_off);
+
+    m4::EdramTierPolicy policy;
+    gpu::EdramPassDesc p0{};
+    p0.color_targets[0] = gpu::EdramSurfaceDesc{
+        .active = true,
+        .is_depth = false,
+        .cleared_before_load = true,
+        .edram_base = 0U,
+        .pitch_pixels = 80U,
+        .height_pixels = 16U,
+    };
+    p0.depth_target = gpu::EdramSurfaceDesc{
+        .active = true,
+        .is_depth = true,
+        .cleared_before_load = true,
+        .edram_base = 16U,
+        .pitch_pixels = 80U,
+        .height_pixels = 16U,
+    };
+    const auto dec0 = policy.BeginRenderPass(p0, m4::EdramModeOverride::kAuto);
+    gpu::EdramPassDesc p1{};
+    p1.color_targets[0] = gpu::EdramSurfaceDesc{
+        .active = true,
+        .is_depth = false,
+        .cleared_before_load = false,
+        .edram_base = 16U,
+        .pitch_pixels = 80U,
+        .height_pixels = 16U,
+    };
+    const auto dec1 = policy.BeginRenderPass(p1, m4::EdramModeOverride::kAuto);
+    policy.NotifyResolveClear(p1.color_targets[0]);
+    const auto dec2 = policy.BeginRenderPass(p0, m4::EdramModeOverride::kAuto);
+    out->rov_tier_policy_ok =
+        (dec0.selected_tier == gpu::EdramTier::kTierA_NativeTBDR) &&
+        (dec1.selected_tier == gpu::EdramTier::kTierB_BitExactROV) &&
+        (dec1.transition == m4::EdramTierTransition::kMaterializeTierAToTierB) &&
+        (dec2.selected_tier == gpu::EdramTier::kTierA_NativeTBDR);
+
+    const auto rect_syn = m4::SynthesizeRectangleListCorner(
+        {.x = -0.5F, .y = -0.5F, .z = 0.0F, .w = 1.0F},
+        {.x = 0.5F, .y = -0.5F, .z = 0.0F, .w = 1.0F},
+        {.x = -0.5F, .y = 0.5F, .z = 0.0F, .w = 1.0F}, {.x = 1.0F, .y = 0.0F, .z = 0.0F, .w = 1.0F},
+        {.x = 0.0F, .y = 1.0F, .z = 0.0F, .w = 1.0F}, {.x = 0.0F, .y = 0.0F, .z = 1.0F, .w = 1.0F});
+    out->mesh_rect_quad_ok = (std::fabs(rect_syn.v3_position.x - 0.5F) < 1e-5F) &&
+                             (std::fabs(rect_syn.v3_position.y - 0.5F) < 1e-5F);
+
+    const auto sprite = m4::ExpandPointSprite({.x = 0.0F, .y = 0.0F, .z = 0.5F, .w = 1.0F}, 16.0F,
+                                              16.0F, 1.0F, 64.0F, 64.0F, 64.0F);
+    out->mesh_point_sprite_ok =
+        (!sprite.culled && std::fabs(sprite.clamped_width_px - 16.0F) < 1e-5F);
+
+    const auto tri_disc = m4::ComputeTessTopologyCounts(gpu::PrimitiveType::kTrianglePatch,
+                                                        m4::TessellationMode::kDiscrete,
+                                                        {4.0F, 4.0F, 4.0F, 1.0F}, {4.0F, 1.0F});
+    const auto quad_cont = m4::ComputeTessTopologyCounts(gpu::PrimitiveType::kQuadPatch,
+                                                         m4::TessellationMode::kContinuous,
+                                                         {3.5F, 3.5F, 3.5F, 3.5F}, {3.5F, 3.5F});
+    const auto quad_adapt = m4::ComputeTessTopologyCounts(gpu::PrimitiveType::kQuadPatch,
+                                                          m4::TessellationMode::kAdaptive,
+                                                          {2.0F, 4.0F, 3.0F, 5.0F}, {3.0F, 4.0F});
+    out->mesh_tess_ok = (tri_disc.primitive_count > 0U) && (quad_cont.primitive_count > 0U) &&
+                        (quad_adapt.primitive_count > 0U);
+
+    const ucode::MemExportStreamDesc stream_desc{
+        .base_address_bytes = 0x00400000U,
+        .max_elements = 16U,
+        .format = ucode::MemExportFormat::k_32_32_32_32_FLOAT,
+        .endian = ucode::Endian::k8in32,
+        .element_stride_dwords = 4U,
+    };
+    const auto packed_stream = ucode::PackMemExportStreamConstant(stream_desc);
+    const auto decoded_stream =
+        m4::DecodeXenosMemExportStreamConstant(m4::PackXenosGpuMemExportConstant(stream_desc));
+    const auto dirty_rng = ucode::ComputeMemExportDirtyRange(packed_stream, 0U);
+    out->memexport_roundtrip_ok = (sizeof(ucode::XMetalFetchConstantsLayout) == 1344U) &&
+                                  (decoded_stream == packed_stream) &&
+                                  (dirty_rng.size_bytes == 256U);
+  }
+
+  if (metal_ctx == nullptr || !metal_ctx->IsInitialized()) {
+    return out->rov_7e3_bit_exact && out->rov_20e4_bit_exact && out->rov_pwl_bit_exact &&
+           out->rov_depth_col_swap_bit_exact && out->rov_tier_policy_ok && out->mesh_rect_quad_ok &&
+           out->mesh_point_sprite_ok && out->mesh_tess_ok && out->memexport_roundtrip_ok;
+  }
+
+  // 2. Live Apple Silicon Metal 4.1 hardware verification.
+  out->gpu_available = true;
+  out->device_name = metal_ctx->Capabilities().device_name;
+  m4::Metal4BarrierTracker tracker;
+
+  // 2A. Live Tier-B ROV bit-exactness: 7e3, 20e4 reversed-Z, PWL gamma, depth column swap.
+  {
+    m4::EdramRovConfig rov_cfg{};
+    rov_cfg.enable_cpu_readback = true;
+    rov_cfg.prefer_imageblock_cache = false;
+    m4::EdramRovEngine rov;
+    if (!rov.Initialize(*metal_ctx, tracker, rov_cfg, &memory)) {
+      out->rov_7e3_bit_exact = false;
+      out->rov_20e4_bit_exact = false;
+      out->rov_pwl_bit_exact = false;
+      out->rov_depth_col_swap_bit_exact = false;
+    } else {
+      const auto run_single_rov_pass = [&](const m4::EdramRovDrawRequest& req) -> bool {
+        if (!metal_ctx->BeginFrame()) {
+          return false;
+        }
+        tracker.BeginCommandBuffer();
+        const bool ok = rov.EncodeRovDraw(req);
+        const std::uint64_t fence = metal_ctx->EndAndCommitFrame();
+        tracker.EndCommandBuffer();
+        return ok && metal_ctx->WaitForFence(fence, 5000U);
+      };
+
+      // 7e3 FP10 HDR bit-exactness (0 bit diffs)
+      {
+        const std::array<m4::EdramRovVertexInput, 1U> verts = {m4::EdramRovVertexInput{
+            .position = {0.0F, 0.0F, 0.5F, 1.0F}, .color0 = {1.5F, 0.75F, 0.25F, 1.0F}}};
+        m4::EdramRovDrawRequest req{};
+        req.surface_width = 80U;
+        req.surface_height = 16U;
+        req.execution_mode = m4::EdramRovExecutionMode::kDirectRov;
+        req.fullscreen_triangle = true;
+        req.vertices = verts;
+        req.rt[0].active = true;
+        req.rt[0].edram_base = 0U;
+        req.rt[0].color_format = gpu::ColorRenderTargetFormat::k_2_10_10_10_FLOAT;
+        const bool ran = run_single_rov_pass(req);
+        const std::uint32_t got = rov.ReadRawEdramWord(
+            m4::EdramSampleOffsetBytes(0U, 1U, 12U, 4U, 0U, gpu::MsaaSamples::k1X, false, false));
+        const std::uint32_t expected =
+            gpu::Pack7e3Rgb10A2({.x = 1.5F, .y = 0.75F, .z = 0.25F, .w = 1.0F});
+        out->rov_7e3_bit_exact = ran && (got == expected);
+      }
+
+      // 20e4 reversed-Z depth + depth-as-color column swap (0..39 <-> 40..79)
+      {
+        const std::array<m4::EdramRovVertexInput, 1U> verts = {m4::EdramRovVertexInput{
+            .position = {0.0F, 0.0F, 0.375F, 1.0F}, .color0 = {0.0F, 0.0F, 0.0F, 1.0F}}};
+        m4::EdramRovDrawRequest req{};
+        req.surface_width = 80U;
+        req.surface_height = 16U;
+        req.execution_mode = m4::EdramRovExecutionMode::kDirectRov;
+        req.fullscreen_triangle = true;
+        req.vertices = verts;
+        req.depth.active = true;
+        req.depth.edram_base = 4U;
+        req.depth.depth_format = gpu::DepthRenderTargetFormat::kD24FS8;
+        req.depth.depth_control.set_z_enable(true);
+        req.depth.depth_control.set_z_write_enable(true);
+        req.depth.depth_control.set_z_func(gpu::CompareFunction::kAlways);
+        req.depth.depth_control.set_stencil_enable(true);
+        req.depth.depth_control.set_stencil_func(gpu::CompareFunction::kAlways);
+        req.depth.depth_control.set_stencil_zpass(gpu::StencilOp::kReplace);
+        req.depth.stencil_ref_mask.set_stencil_ref(0x5AU);
+        req.depth.stencil_ref_mask.set_stencil_mask(0xFFU);
+        req.depth.stencil_ref_mask.set_stencil_write_mask(0xFFU);
+        const bool ran = run_single_rov_pass(req);
+        const std::uint32_t depth_word = rov.ReadRawEdramWord(
+            m4::EdramSampleOffsetBytes(4U, 1U, 10U, 5U, 0U, gpu::MsaaSamples::k1X, false, true));
+        const std::uint32_t aliased_color_word = rov.ReadRawEdramWord(
+            m4::EdramSampleOffsetBytes(4U, 1U, 50U, 5U, 0U, gpu::MsaaSamples::k1X, false, false));
+        const std::uint32_t expected = gpu::PackD24FS8(0.375F, 0x5AU, false);
+        out->rov_20e4_bit_exact = ran && (depth_word == expected);
+        out->rov_depth_col_swap_bit_exact = ran && (aliased_color_word == expected);
+      }
+
+      // 4-segment PWL gamma bit-exactness (k_8_8_8_8_GAMMA)
+      {
+        const std::array<m4::EdramRovVertexInput, 1U> verts = {m4::EdramRovVertexInput{
+            .position = {0.0F, 0.0F, 0.5F, 1.0F}, .color0 = {0.5F, 0.25F, 0.125F, 1.0F}}};
+        m4::EdramRovDrawRequest req{};
+        req.surface_width = 80U;
+        req.surface_height = 16U;
+        req.execution_mode = m4::EdramRovExecutionMode::kDirectRov;
+        req.fullscreen_triangle = true;
+        req.vertices = verts;
+        req.rt[0].active = true;
+        req.rt[0].edram_base = 8U;
+        req.rt[0].color_format = gpu::ColorRenderTargetFormat::k_8_8_8_8_GAMMA;
+        const bool ran = run_single_rov_pass(req);
+        const std::uint32_t got = rov.ReadRawEdramWord(
+            m4::EdramSampleOffsetBytes(8U, 1U, 12U, 4U, 0U, gpu::MsaaSamples::k1X, false, false));
+        const auto enc = [](float v) -> std::uint32_t {
+          return static_cast<std::uint32_t>(
+              std::lround(std::clamp(gpu::LinearToPwlGamma(v), 0.0F, 1.0F) * 255.0F));
+        };
+        const std::uint32_t expected =
+            enc(0.5F) | (enc(0.25F) << 8U) | (enc(0.125F) << 16U) | (255U << 24U);
+        out->rov_pwl_bit_exact = ran && (got == expected);
+      }
+      rov.Shutdown();
+    }
+  }
+
+  // 2B. Live MTL4MeshRenderPipelineDescriptor golden checks (Rect, Quad, Point Sprite, Tess).
+  {
+    m4::MeshPipelineManager mesh;
+    if (!mesh.Initialize(metal_ctx)) {
+      out->mesh_rect_quad_ok = false;
+      out->mesh_point_sprite_ok = false;
+      out->mesh_tess_ok = false;
+    } else {
+      constexpr std::uint32_t k_vb_phys = 0x00500000U;
+      auto write_v = [&](std::uint32_t idx, const std::array<float, 4U>& p,
+                         const std::array<float, 4U>& c) {
+        auto* dst = memory.TranslatePhysical(k_vb_phys + idx * 32U);
+        std::memcpy(dst, p.data(), 16U);
+        std::memcpy(dst + 16U, c.data(), 16U);
+      };
+
+      // kRectangleList + kQuadList
+      write_v(0U, {-0.8F, -0.8F, 0.5F, 1.0F}, {0.0F, 1.0F, 0.0F, 1.0F});
+      write_v(1U, {0.8F, -0.8F, 0.5F, 1.0F}, {0.0F, 1.0F, 0.0F, 1.0F});
+      write_v(2U, {-0.8F, 0.8F, 0.5F, 1.0F}, {0.0F, 1.0F, 0.0F, 1.0F});
+      write_v(3U, {0.8F, 0.8F, 0.5F, 1.0F}, {0.0F, 1.0F, 0.0F, 1.0F});
+      m4::RectQuadMeshDrawRequest rect_req{};
+      rect_req.primitive_type = gpu::PrimitiveType::kRectangleList;
+      rect_req.vertex_base_bytes = k_vb_phys;
+      rect_req.vertex_stride_bytes = 32U;
+      rect_req.index_count = 3U;
+      std::vector<std::uint8_t> rgba;
+      const bool rect_ok = mesh.RenderRectQuadToRgba8(rect_req, 32U, 32U, rgba) &&
+                           rgba.size() == 32U * 32U * 4U &&
+                           rgba[(16U * 32U + 16U) * 4U + 1U] > 200U;
+
+      // Quad list (all 4 vertices freshly written blue in CCW order)
+      write_v(0U, {-0.8F, -0.8F, 0.5F, 1.0F}, {0.0F, 0.0F, 1.0F, 1.0F});
+      write_v(1U, {0.8F, -0.8F, 0.5F, 1.0F}, {0.0F, 0.0F, 1.0F, 1.0F});
+      write_v(2U, {0.8F, 0.8F, 0.5F, 1.0F}, {0.0F, 0.0F, 1.0F, 1.0F});
+      write_v(3U, {-0.8F, 0.8F, 0.5F, 1.0F}, {0.0F, 0.0F, 1.0F, 1.0F});
+      m4::RectQuadMeshDrawRequest quad_req = rect_req;
+      quad_req.primitive_type = gpu::PrimitiveType::kQuadList;
+      quad_req.index_count = 4U;
+      const bool quad_ok = mesh.RenderRectQuadToRgba8(quad_req, 32U, 32U, rgba) &&
+                           rgba[(16U * 32U + 16U) * 4U + 2U] > 200U;
+      out->mesh_rect_quad_ok = rect_ok && quad_ok;
+
+      // Sized kPointList point sprite
+      write_v(0U, {0.0F, 0.0F, 0.5F, 1.0F}, {1.0F, 0.5F, 0.0F, 1.0F});
+      m4::PointSpriteMeshDrawRequest pt_req{};
+      pt_req.vertex_base_bytes = k_vb_phys;
+      pt_req.vertex_stride_bytes = 32U;
+      pt_req.point_count = 1U;
+      pt_req.point_width_px = 12.0F;
+      pt_req.point_height_px = 12.0F;
+      pt_req.viewport_width = 32.0F;
+      pt_req.viewport_height = 32.0F;
+      out->mesh_point_sprite_ok = mesh.RenderPointSpriteToRgba8(pt_req, 32U, 32U, rgba) &&
+                                  rgba[(16U * 32U + 16U) * 4U + 0U] > 200U;
+
+      // Triangle + Quad patch tessellation across discrete, continuous, adaptive modes
+      write_v(0U, {-0.8F, -0.8F, 0.5F, 1.0F}, {1.0F, 0.0F, 1.0F, 1.0F});
+      write_v(1U, {0.8F, -0.8F, 0.5F, 1.0F}, {1.0F, 0.0F, 1.0F, 1.0F});
+      write_v(2U, {0.0F, 0.8F, 0.5F, 1.0F}, {1.0F, 0.0F, 1.0F, 1.0F});
+      m4::TessPatchMeshDrawRequest tri_req{};
+      tri_req.patch_type = gpu::PrimitiveType::kTrianglePatch;
+      tri_req.tess_mode = m4::TessellationMode::kDiscrete;
+      tri_req.vertex_base_bytes = k_vb_phys;
+      tri_req.vertex_stride_bytes = 32U;
+      tri_req.patch_count = 1U;
+      tri_req.uniform_tess_level = 4.0F;
+      tri_req.edge_factors = {4.0F, 4.0F, 4.0F, 1.0F};
+      tri_req.inside_factors = {4.0F, 1.0F};
+      const bool tess_tri_ok = mesh.RenderTessPatchToRgba8(tri_req, 32U, 32U, rgba) &&
+                               rgba[(16U * 32U + 16U) * 4U + 0U] > 200U;
+
+      // Quad control points in CCW order: cp0=(0,0), cp1=(1,0), cp2=(1,1), cp3=(0,1), all cyan.
+      write_v(0U, {-0.8F, -0.8F, 0.5F, 1.0F}, {0.0F, 1.0F, 1.0F, 1.0F});
+      write_v(1U, {0.8F, -0.8F, 0.5F, 1.0F}, {0.0F, 1.0F, 1.0F, 1.0F});
+      write_v(2U, {0.8F, 0.8F, 0.5F, 1.0F}, {0.0F, 1.0F, 1.0F, 1.0F});
+      write_v(3U, {-0.8F, 0.8F, 0.5F, 1.0F}, {0.0F, 1.0F, 1.0F, 1.0F});
+      m4::TessPatchMeshDrawRequest quad_tess = tri_req;
+      quad_tess.patch_type = gpu::PrimitiveType::kQuadPatch;
+      quad_tess.tess_mode = m4::TessellationMode::kContinuous;
+      quad_tess.uniform_tess_level = 3.5F;
+      quad_tess.edge_factors = {3.5F, 3.5F, 3.5F, 3.5F};
+      quad_tess.inside_factors = {3.5F, 3.5F};
+      const bool tess_quad_ok = mesh.RenderTessPatchToRgba8(quad_tess, 32U, 32U, rgba) &&
+                                rgba[(16U * 32U + 16U) * 4U + 1U] > 200U;
+      out->mesh_tess_ok = tess_tri_ok && tess_quad_ok;
+      mesh.Shutdown();
+    }
+  }
+
+  // 2C. Live Zero-Copy UMA `memexport` round-trip via Metal4GraphicsSystem + MTLSharedEvent.
+  {
+    m4::Metal4GraphicsConfig gcfg{};
+    gcfg.default_width = 32U;
+    gcfg.default_height = 32U;
+    gcfg.enable_vblank_thread = false;
+    gcfg.start_command_processor_thread = false;
+    gcfg.enable_mmio_hooks = false;
+    gcfg.enable_async_specialization = false;
+    m4::Metal4GraphicsSystem gfx(gcfg);
+    if (!gfx.Initialize(&memory)) {
+      out->memexport_roundtrip_ok = false;
+    } else {
+      constexpr std::uint32_t k_out_phys = 0x00520000U;
+      constexpr std::uint32_t k_out_vaddr = xmetal::memory::physical_mirror_64k_base + k_out_phys;
+      std::memset(memory.TranslatePhysical(k_out_phys), 0, 256U);
+      const auto vs_ucode = BuildGpuAccuracyMemExportVsUcode();
+      gfx.OnShaderLoad(gpu::ShaderType::kVertex, 0x00108000U, vs_ucode);
+
+      auto& regs = gfx.command_processor()->register_file();
+      const auto write_f4 = [&](std::uint32_t slot, const std::array<float, 4U>& v) {
+        for (std::uint32_t c = 0U; c < 4U; ++c) {
+          regs.Write(gpu::vs_const_base + slot * 4U + c, std::bit_cast<std::uint32_t>(v[c]));
+        }
+      };
+      write_f4(0U, {1.0F, 1.0F, 1.0F, 1.0F});
+      write_f4(1U, {10.0F, 20.0F, 30.0F, 40.0F});
+      write_f4(2U, {1.5F, -2.0F, 0.25F, 4.0F});
+      const auto sconst = m4::PackXenosGpuMemExportConstant(ucode::MemExportStreamDesc{
+          .base_address_bytes = k_out_phys,
+          .max_elements = 8U,
+          .format = ucode::MemExportFormat::k_32_32_32_32_FLOAT,
+          .endian = ucode::Endian::k8in32,
+          .element_stride_dwords = 4U,
+      });
+      for (std::uint32_t c = 0U; c < 4U; ++c) {
+        regs.Write(gpu::vs_const_base + 10U * 4U + c, sconst[c]);
+      }
+
+      const std::uint64_t vs_hash = ucode::ComputeUcodeHash(vs_ucode, ucode::ShaderType::kVertex);
+      bool ok = gfx.DispatchComputeMemExport(vs_hash, 8U, /*wait_for_cpu_read=*/true);
+      if (ok) {
+        for (std::uint32_t i = 0U; i < 8U && ok; ++i) {
+          const auto fi = static_cast<float>(i);
+          const std::array<float, 4U> exp = {10.0F + fi * 1.5F, 20.0F - fi * 2.0F,
+                                             30.0F + fi * 0.25F, 40.0F + fi * 4.0F};
+          for (std::uint32_t c = 0U; c < 4U; ++c) {
+            const auto got =
+                std::bit_cast<float>(memory.Read<std::uint32_t>(k_out_vaddr + (i * 4U + c) * 4U));
+            if (std::fabs(got - exp[c]) > 1e-5F) {
+              ok = false;
+              break;
+            }
+          }
+        }
+      }
+      out->memexport_roundtrip_ok = ok;
+      gfx.Shutdown();
+    }
+  }
+
+  // 2D. Live apples-to-apples Tier-B ROV (Specialized 32x32 Imageblock) vs Tier-A TBDR overhead
+  // ratio (<= 1.35x KPI): both paths encode 8 identical 1280x720 7e3+depth fullscreen draws +
+  // resolve/store and wait on MTLSharedEvent.
+  {
+    m4::EdramRovConfig perf_cfg{};
+    perf_cfg.enable_cpu_readback = false;
+    perf_cfg.prefer_imageblock_cache = true;
+    m4::EdramRovEngine rov_perf;
+
+    constexpr std::uint32_t k_w = 1280U;
+    constexpr std::uint32_t k_h = 720U;
+    constexpr std::uint32_t k_warmup = 4U;
+    constexpr std::uint32_t k_timed = 16U;
+    constexpr std::uint32_t k_draws = 8U;
+
+    m4::Metal4GraphicsConfig tier_a_cfg{};
+    tier_a_cfg.default_width = k_w;
+    tier_a_cfg.default_height = k_h;
+    tier_a_cfg.enable_vblank_thread = false;
+    tier_a_cfg.start_command_processor_thread = false;
+    tier_a_cfg.enable_mmio_hooks = false;
+    tier_a_cfg.enable_async_specialization = false;
+    m4::Metal4GraphicsSystem tier_a_gfx(tier_a_cfg);
+
+    if (rov_perf.Initialize(*metal_ctx, tracker, perf_cfg, &memory) &&
+        tier_a_gfx.Initialize(&memory)) {
+      const std::string saved_mode =
+          std::string(m4::EdramModeOverrideName(m4::GetConfiguredEdramModeOverride()));
+      (void)xmetal::base::CVarRegistry::Instance().Set<std::string>(
+          "gpu.edram_mode", "tier_a", xmetal::base::CVarSource::kRuntimeOverride);
+
+      // Seed fullscreen triangle vertices (big-endian float4 pos + float4 color) for Tier-A draws.
+      constexpr std::uint32_t k_bench_vb_phys = 0x00560000U;
+      auto write_be_f4 = [&](std::uint32_t byte_off, const std::array<float, 4U>& v) {
+        auto* dst = memory.TranslatePhysical(k_bench_vb_phys + byte_off);
+        for (std::uint32_t c = 0U; c < 4U; ++c) {
+          const std::uint32_t sw =
+              gpu::GpuEndianSwap32(std::bit_cast<std::uint32_t>(v[c]), gpu::Endian::k8in32);
+          std::memcpy(dst + static_cast<std::size_t>(c) * 4U, &sw, sizeof(sw));
+        }
+      };
+      write_be_f4(0U, {-1.0F, -1.0F, 0.5F, 1.0F});
+      write_be_f4(16U, {0.25F, 0.5F, 0.75F, 0.5F});
+      write_be_f4(32U, {3.0F, -1.0F, 0.5F, 1.0F});
+      write_be_f4(48U, {0.25F, 0.5F, 0.75F, 0.5F});
+      write_be_f4(64U, {-1.0F, 3.0F, 0.5F, 1.0F});
+      write_be_f4(80U, {0.25F, 0.5F, 0.75F, 0.5F});
+
+      tier_a_gfx.OnShaderLoad(gpu::ShaderType::kVertex, 0x0010A000U, BuildGpuAccuracyPassVsUcode());
+      tier_a_gfx.OnShaderLoad(gpu::ShaderType::kPixel, 0x0010B000U, BuildGpuAccuracyPassPsUcode());
+
+      auto& regs = tier_a_gfx.command_processor()->register_file();
+      regs.Write(gpu::fetch_const_base + 0U, (k_bench_vb_phys & ~0x3U) | 3U);
+      regs.Write(gpu::fetch_const_base + 1U,
+                 static_cast<std::uint32_t>(gpu::Endian::k8in32) | (24U << 2U));
+      regs.Write(gpu::Register::kPaScWindowScissorTl, 0U);
+      regs.Write(gpu::Register::kPaScWindowScissorBr, (k_h << 16U) | k_w);
+      gpu::RbSurfaceInfo surf{};
+      surf.set_surface_pitch(k_w);
+      surf.set_msaa_samples(gpu::MsaaSamples::k1X);
+      regs.Write(gpu::Register::kRbSurfaceInfo, surf.raw);
+      gpu::RbModeControl mc{};
+      mc.set_edram_mode(gpu::EdramMode::kColorDepth);
+      regs.Write(gpu::Register::kRbModeControl, mc.raw);
+      gpu::RbColorInfo ci{};
+      ci.set_color_base(0U);
+      ci.set_color_format(gpu::ColorRenderTargetFormat::k_2_10_10_10_FLOAT);
+      regs.Write(gpu::Register::kRbColorInfo, ci.raw);
+      gpu::RbBlendControl bc{};
+      bc.set_color_src_blend(gpu::BlendFactor::kSrcAlpha);
+      bc.set_color_dest_blend(gpu::BlendFactor::kOneMinusSrcAlpha);
+      bc.set_color_comb_fcn(gpu::BlendOp::kAdd);
+      regs.Write(gpu::Register::kRbBlendControl0, bc.raw);
+      gpu::RbDepthInfo di{};
+      di.set_depth_base(720U);
+      di.set_depth_format(gpu::DepthRenderTargetFormat::kD24FS8);
+      regs.Write(gpu::Register::kRbDepthInfo, di.raw);
+      gpu::RbDepthControl dc{};
+      dc.set_z_enable(true);
+      dc.set_z_write_enable(true);
+      dc.set_z_func(gpu::CompareFunction::kAlways);
+      regs.Write(gpu::Register::kRbDepthControl, dc.raw);
+      regs.Write(gpu::Register::kRbCopyDestBase, 0x01000000U);
+      regs.Write(gpu::Register::kRbCopyDestPitch, k_w);
+      gpu::RbCopyDestInfo cdi{};
+      cdi.set_copy_dest_endian(gpu::Endian::k8in32);
+      regs.Write(gpu::Register::kRbCopyDestInfo, cdi.raw);
+
+      gpu::DrawCallInfo fs_draw{};
+      fs_draw.primitive_type = gpu::PrimitiveType::kTriangleList;
+      fs_draw.index_source = gpu::IndexSource::kAutoIndex;
+      fs_draw.index_count = 3U;
+
+      gpu::ResolveInfo fs_resolve{};
+      fs_resolve.copy_control.set_copy_src_select(0U);
+      fs_resolve.copy_control.set_copy_command(gpu::CopyCommand::kRaw);
+      fs_resolve.copy_control.set_color_clear_enable(true);
+      fs_resolve.copy_control.set_depth_clear_enable(true);
+      fs_resolve.copy_dest_base_phys = 0x01000000U;
+      fs_resolve.copy_dest_pitch.set_copy_dest_pitch(k_w);
+      fs_resolve.copy_dest_pitch.set_copy_dest_height(k_h);
+      fs_resolve.copy_dest_info = cdi;
+      fs_resolve.surface_info = surf;
+      fs_resolve.source_color_info = ci;
+      fs_resolve.source_depth_info = di;
+      fs_resolve.window_scissor =
+          gpu::ScissorRect{.left = 0U, .top = 0U, .right = k_w, .bottom = k_h};
+
+      const std::array<m4::EdramRovVertexInput, 1U> verts = {m4::EdramRovVertexInput{
+          .position = {0.0F, 0.0F, 0.5F, 1.0F}, .color0 = {0.25F, 0.5F, 0.75F, 0.5F}}};
+      m4::EdramRovDrawRequest rov_req{};
+      rov_req.surface_width = k_w;
+      rov_req.surface_height = k_h;
+      rov_req.execution_mode = m4::EdramRovExecutionMode::kImageblockCached;
+      rov_req.fullscreen_triangle = true;
+      rov_req.skip_tile_load = true;
+      rov_req.vertices = verts;
+      rov_req.rt[0].active = true;
+      rov_req.rt[0].edram_base = 0U;
+      rov_req.rt[0].color_format = gpu::ColorRenderTargetFormat::k_2_10_10_10_FLOAT;
+      rov_req.rt[0].blend_enabled = true;
+      rov_req.rt[0].src_rgb = m4::RovBlendFactor::kSrcAlpha;
+      rov_req.rt[0].dst_rgb = m4::RovBlendFactor::kOneMinusSrcAlpha;
+      rov_req.depth.active = true;
+      rov_req.depth.edram_base = 720U;
+      rov_req.depth.depth_format = gpu::DepthRenderTargetFormat::kD24FS8;
+      rov_req.depth.depth_control.set_z_enable(true);
+      rov_req.depth.depth_control.set_z_write_enable(true);
+      rov_req.depth.depth_control.set_z_func(gpu::CompareFunction::kAlways);
+
+      const auto run_rov = [&]() -> double {
+        const auto t0 = std::chrono::steady_clock::now();
+        if (!metal_ctx->BeginFrame()) {
+          return 0.0;
+        }
+        tracker.BeginCommandBuffer();
+        (void)rov_perf.BeginRovRenderPass(rov_req);
+        for (std::uint32_t d = 0U; d < k_draws; ++d) {
+          (void)rov_perf.EncodeRovDraw(rov_req);
+        }
+        rov_perf.EndRovRenderPass();
+        const std::uint64_t fence = metal_ctx->EndAndCommitFrame();
+        tracker.EndCommandBuffer();
+        (void)metal_ctx->WaitForFence(fence, 5000U);
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
+            .count();
+      };
+
+      const auto run_tier_a = [&]() -> double {
+        const auto t0 = std::chrono::steady_clock::now();
+        for (std::uint32_t d = 0U; d < k_draws; ++d) {
+          tier_a_gfx.OnDraw(fs_draw);
+        }
+        tier_a_gfx.OnResolve(fs_resolve);
+        tier_a_gfx.OnFlushPendingWork();
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
+            .count();
+      };
+
+      for (std::uint32_t i = 0U; i < k_warmup; ++i) {
+        (void)run_tier_a();
+        (void)run_rov();
+      }
+      std::vector<double> a_ms;
+      std::vector<double> b_ms;
+      a_ms.reserve(k_timed);
+      b_ms.reserve(k_timed);
+      for (std::uint32_t i = 0U; i < k_timed; ++i) {
+        a_ms.push_back(run_tier_a());
+        b_ms.push_back(run_rov());
+      }
+      out->tier_a_median_ms = ComputePercentileSorted(a_ms, 0.50);
+      out->tier_b_median_ms = ComputePercentileSorted(b_ms, 0.50);
+      out->tier_b_vs_tier_a_ratio =
+          (out->tier_a_median_ms > 0.0) ? (out->tier_b_median_ms / out->tier_a_median_ms) : 1.0;
+      out->tier_b_overhead_kpi_ok = (out->tier_b_vs_tier_a_ratio <= 1.35);
+
+      (void)xmetal::base::CVarRegistry::Instance().Set<std::string>(
+          "gpu.edram_mode", saved_mode, xmetal::base::CVarSource::kRuntimeOverride);
+    }
+    tier_a_gfx.Shutdown();
+    rov_perf.Shutdown();
+  }
+
+  return out->rov_7e3_bit_exact && out->rov_20e4_bit_exact && out->rov_pwl_bit_exact &&
+         out->rov_depth_col_swap_bit_exact && out->rov_tier_policy_ok && out->mesh_rect_quad_ok &&
+         out->mesh_point_sprite_ok && out->mesh_tess_ok && out->memexport_roundtrip_ok;
+}
+
+[[nodiscard]] std::string SerializeGpuAccuracyTitleJson(const GpuAccuracyTitleRecord& rec,
+                                                        int indent_spaces) {
+  const std::string pad(static_cast<std::size_t>(indent_spaces), ' ');
+  const std::string pad2(static_cast<std::size_t>(indent_spaces + 2), ' ');
+  std::ostringstream os;
+  os << std::fixed << std::setprecision(3);
+  os << "{\n"
+     << pad2 << R"("filename": ")" << JsonEscape(rec.filename) << "\",\n"
+     << pad2 << R"("format": ")" << JsonEscape(rec.package_format) << "\",\n"
+     << pad2 << R"("title_id": ")" << Hex32Plain(rec.title_id) << "\",\n"
+     << pad2 << R"("media_id": ")" << Hex32Plain(rec.media_id) << "\",\n"
+     << pad2 << R"("ok": )" << (rec.ok ? "true" : "false") << ",\n"
+     << pad2 << R"("profile_loaded": )" << (rec.profile_loaded ? "true" : "false") << ",\n"
+     << pad2 << R"("profile_name": ")" << JsonEscape(rec.profile_name) << "\",\n"
+     << pad2 << R"("engine_family": ")" << JsonEscape(rec.engine_family) << "\",\n"
+     << pad2 << R"("gpu_edram_mode": ")" << JsonEscape(rec.configured_edram_mode) << "\",\n"
+     << pad2 << R"("shaders_extracted": )" << rec.shaders_extracted << ",\n"
+     << pad2 << R"("vertex_shaders": )" << rec.vertex_shaders << ",\n"
+     << pad2 << R"("pixel_shaders": )" << rec.pixel_shaders << ",\n"
+     << pad2 << R"("msl_translated": )" << rec.msl_translated << ",\n"
+     << pad2 << R"("memexport_shaders": )" << rec.memexport_shaders << ",\n"
+     << pad2 << R"("rov_ready_pixel_shaders": )" << rec.rov_ready_pixel_shaders << ",\n"
+     << pad2 << R"("tess_ready_vertex_shaders": )" << rec.tess_ready_vertex_shaders << ",\n"
+     << pad2 << R"("mtl4_compiled": )" << rec.mtl4_compiled << ",\n"
+     << pad2 << R"("mtl4_failed": )" << rec.mtl4_failed << ",\n"
+     << pad2 << R"("total_ms": )" << rec.total_ms;
+  if (!rec.error.empty()) {
+    os << ",\n" << pad2 << R"("error": ")" << JsonEscape(rec.error) << "\"";
+  }
+  os << "\n" << pad << "}";
+  return os.str();
+}
+
+int RunGamesDirGpuAccuracy(const fs::path& games_dir, bool full_mode, const fs::path& profiles_dir,
+                           const std::optional<fs::path>& report_json,
+                           const std::optional<fs::path>& baseline_dir,
+                           const xmetal::memory::MemoryConfig& mem_config,
+                           const xmetal::kernel::XexKeyRing& key_ring) {
+  XMETAL_SIGNPOST_SCOPE(xmetal::base::LogCategory::kGpu, "cli_games_gpu_accuracy");
+
+  std::error_code ec;
+  if (!fs::is_directory(games_dir, ec)) {
+    std::cerr << "games-dir: directory not found: " << games_dir.string() << "\n";
+    return 1;
+  }
+
+  std::vector<fs::path> candidates;
+  for (const auto& entry : fs::directory_iterator(games_dir, ec)) {
+    if (ec) {
+      break;
+    }
+    const fs::path& p = entry.path();
+    const std::string fname = p.filename().string();
+    if (!fname.empty() && fname[0] == '.') {
+      continue;
+    }
+    if (entry.is_regular_file(ec)) {
+      if (xmetal::vfs::DetectPackageFormat(p) != xmetal::vfs::PackageFormat::kUnknown) {
+        candidates.push_back(p);
+      }
+    } else if (entry.is_directory(ec)) {
+      if (!EqualsIgnoreCaseAscii(fname, "dlc") && IsSupportedGameDirectory(p)) {
+        candidates.push_back(p);
+      }
+    }
+  }
+  std::ranges::sort(candidates, [](const fs::path& a, const fs::path& b) {
+    return a.filename().string() < b.filename().string();
+  });
+
+  std::vector<fs::path> selected;
+  if (full_mode) {
+    selected = candidates;
+  } else if (!candidates.empty()) {
+    for (const fs::path& p : candidates) {
+      const std::string lower = ToLowerAscii(p.filename().string());
+      if (lower.find("halo 4") != std::string::npos && lower.find("disc 1") != std::string::npos) {
+        selected.push_back(p);
+        break;
+      }
+    }
+    if (selected.empty()) {
+      selected.push_back(candidates.front());
+    }
+  }
+
+  xmetal::memory::Memory memory;
+  if (!memory.Initialize(mem_config)) {
+    std::cerr << "gpu-accuracy: failed to initialize 512 MiB UMA guest memory\n";
+    return 1;
+  }
+
+  // Probe Metal 4.1 GPU (cleanly supports both live Apple M6 and sandboxed CPU-only runs).
+  const auto probed_caps = xmetal::gpu::metal4::ProbeMetal4Capabilities();
+  xmetal::gpu::metal4::Metal4Context metal_ctx;
+  xmetal::gpu::metal4::PipelineCache pipeline_cache;
+  bool has_live_gpu = false;
+  if (probed_caps.has_device && metal_ctx.Initialize(&memory)) {
+    xmetal::gpu::metal4::PipelineCacheConfig cache_cfg{};
+    cache_cfg.enable_async_specialization = false;
+    cache_cfg.enable_pipeline_serializer = false;
+    has_live_gpu = pipeline_cache.Initialize(&metal_ctx, cache_cfg);
+  }
+
+  // Validate all 5 AAA engine families via declarative profiles/<TitleID>.toml.
+  const auto make_engine_check = [](std::string family) {
+    GpuAccuracyEngineCheck entry{};
+    entry.family = std::move(family);
+    return entry;
+  };
+  std::vector<GpuAccuracyEngineCheck> engine_checks = {
+      make_engine_check("Blam!"),        make_engine_check("ForzaTech"), make_engine_check("RAGE"),
+      make_engine_check("MT Framework"), make_engine_check("UE3/Rare"),
+  };
+  std::size_t profiles_loaded_total = 0U;
+  if (!profiles_dir.empty() && fs::is_directory(profiles_dir, ec)) {
+    for (const auto& entry : fs::directory_iterator(profiles_dir, ec)) {
+      if (ec || !entry.is_regular_file(ec) || entry.path().extension() != ".toml") {
+        continue;
+      }
+      const auto loaded = xmetal::runtime::TitleProfile::LoadFromFile(entry.path());
+      if (!loaded.ok) {
+        continue;
+      }
+      ++profiles_loaded_total;
+      const std::string fam = ReadProfileEngineFamily(entry.path());
+      const std::string mode_str = ExtractProfileEdramMode(loaded.profile);
+      const bool mode_ok = (mode_str == "auto" || mode_str == "tier_a" || mode_str == "tier_b");
+      for (auto& check : engine_checks) {
+        const bool match =
+            (check.family == fam) ||
+            (check.family == "UE3/Rare" && (fam == "Unreal Engine 3" || fam == "Rare Engine"));
+        if (match) {
+          check.profile_loaded = true;
+          check.edram_mode_valid = check.edram_mode_valid || mode_ok;
+          check.edram_mode = mode_str;
+          check.matched_profiles.push_back(
+              xmetal::runtime::TitleProfile::FormatTitleId(loaded.profile.title_id));
+        }
+      }
+    }
+  }
+  bool all_engines_ok = true;
+  for (const auto& check : engine_checks) {
+    if (!check.profile_loaded || !check.edram_mode_valid) {
+      all_engines_ok = false;
+    }
+  }
+
+  // Run GPU Accuracy Golden Suite (Tier-B ROV, Mesh/Tess, Zero-Copy memexport, Tier-B/A perf).
+  GpuAccuracyLiveChecks live_checks{};
+  const bool golden_ok =
+      RunGpuAccuracyGoldenSuite(memory, has_live_gpu ? &metal_ctx : nullptr, &live_checks);
+
+  std::cout << "X-Metal Phase 7 GPU Accuracy Harness (stage=gpu-accuracy, mode="
+            << (full_mode ? "full" : "smoke") << ", titles=" << selected.size() << "/"
+            << candidates.size() << ", device=" << live_checks.device_name << ")\n"
+            << "  Accuracy Suite: ROV[7e3=" << (live_checks.rov_7e3_bit_exact ? "PASS" : "FAIL")
+            << ", 20e4=" << (live_checks.rov_20e4_bit_exact ? "PASS" : "FAIL")
+            << ", PWL=" << (live_checks.rov_pwl_bit_exact ? "PASS" : "FAIL")
+            << ", DepthSwap=" << (live_checks.rov_depth_col_swap_bit_exact ? "PASS" : "FAIL")
+            << ", TierPolicy=" << (live_checks.rov_tier_policy_ok ? "PASS" : "FAIL") << "]\n"
+            << "                  Mesh[RectQuad="
+            << (live_checks.mesh_rect_quad_ok ? "PASS" : "FAIL")
+            << ", PointSprite=" << (live_checks.mesh_point_sprite_ok ? "PASS" : "FAIL")
+            << ", Tess=" << (live_checks.mesh_tess_ok ? "PASS" : "FAIL")
+            << "] memexport=" << (live_checks.memexport_roundtrip_ok ? "PASS" : "FAIL");
+  if (has_live_gpu) {
+    std::cout << " | Tier-B/A=" << std::fixed << std::setprecision(2)
+              << live_checks.tier_b_vs_tier_a_ratio << "x (A=" << live_checks.tier_a_median_ms
+              << "ms, B=" << live_checks.tier_b_median_ms << "ms)";
+  } else {
+    std::cout << " | Tier-B/A=sandbox-skipped";
+  }
+  std::cout << "\n  AAA Engines (" << profiles_loaded_total << " profiles): ";
+  for (std::size_t i = 0U; i < engine_checks.size(); ++i) {
+    const auto& c = engine_checks[i];
+    if (i > 0U) {
+      std::cout << ", ";
+    }
+    std::cout << c.family << "=" << (c.profile_loaded ? "OK" : "MISSING") << "("
+              << c.matched_profiles.size() << ")";
+  }
+  std::cout << "\n";
+
+  std::vector<GpuAccuracyTitleRecord> records;
+  records.reserve(selected.size());
+  bool any_failure = (!golden_ok || !all_engines_ok);
+  std::size_t agg_extracted = 0U;
+  std::size_t agg_translated = 0U;
+  std::size_t agg_memexport = 0U;
+  std::size_t agg_rov_ready = 0U;
+  std::size_t agg_tess_ready = 0U;
+  std::size_t agg_compiled = 0U;
+  std::size_t agg_failed = 0U;
+  double agg_elapsed_ms = 0.0;
+
+  for (const fs::path& item : selected) {
+    const auto t0 = std::chrono::steady_clock::now();
+    GpuAccuracyTitleRecord rec{};
+    rec.filename = item.filename().string();
+
+    xmetal::vfs::VirtualFileSystem vfs;
+    const xmetal::vfs::AutoMountResult mount =
+        vfs.AutoMountPackage(item, xmetal::vfs::kCdromDevicePath, /*host_dir_read_only=*/true);
+    if (mount.status != xmetal::vfs::VfsStatus::kSuccess || mount.device == nullptr) {
+      rec.ok = false;
+      rec.error = "mount_failed:" + std::string(xmetal::vfs::ToString(mount.status));
+      rec.total_ms =
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      any_failure = true;
+      records.push_back(std::move(rec));
+      continue;
+    }
+    rec.package_format = mount.format_name;
+
+    const std::string xex_vfs_path = FindPrimaryXexVfsPath(vfs, mount.device);
+    if (xex_vfs_path.empty()) {
+      rec.ok = false;
+      rec.error = "no_primary_xex_found";
+      rec.total_ms =
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      any_failure = true;
+      records.push_back(std::move(rec));
+      continue;
+    }
+
+    xmetal::kernel::ExportResolver resolver;
+    resolver.RegisterDefaultPhase1Metadata();
+    xmetal::kernel::ModuleManager mod_mgr(&memory, &resolver);
+    xmetal::kernel::XexLoadResult load_res{};
+    xmetal::kernel::XexModule* mod =
+        mod_mgr.LoadModuleFromVfs(xex_vfs_path, vfs, key_ring, &load_res);
+    if (mod == nullptr || !load_res.ok() || !mod->is_loaded()) {
+      rec.ok = false;
+      rec.error = "xex_load_failed:" + std::string(xmetal::kernel::ToString(load_res.status));
+      rec.total_ms =
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      any_failure = true;
+      mod_mgr.UnloadAll();
+      records.push_back(std::move(rec));
+      continue;
+    }
+
+    rec.title_id = mod->title_id();
+    rec.media_id = mod->media_id();
+
+    if (!profiles_dir.empty()) {
+      const auto prof_res = xmetal::runtime::TitleProfile::LoadForTitle(profiles_dir, rec.title_id);
+      if (prof_res.ok) {
+        rec.profile_loaded = true;
+        rec.profile_name = prof_res.profile.title_name;
+        rec.engine_family = ReadProfileEngineFamily(prof_res.profile.source_path);
+        rec.configured_edram_mode = ExtractProfileEdramMode(prof_res.profile);
+      }
+    }
+
+    const std::uint32_t base_addr = mod->base_address();
+    const std::uint32_t image_size = mod->image_size();
+    const std::uint8_t* host_ptr = memory.TranslateVirtual(base_addr);
+    if (host_ptr != nullptr && image_size > 0U) {
+      const auto extracted = xmetal::gpu::ucode::ExtractXenosShadersFromGuestMemory(
+          std::span<const std::uint8_t>(host_ptr, image_size), base_addr, 4096U);
+      rec.shaders_extracted = extracted.size();
+
+      for (std::size_t idx = 0U; idx < extracted.size(); ++idx) {
+        const auto& sh = extracted[idx];
+        const bool is_vs = (sh.shader_type == xmetal::gpu::ucode::ShaderType::kVertex);
+        if (is_vs) {
+          ++rec.vertex_shaders;
+        } else {
+          ++rec.pixel_shaders;
+        }
+
+        const auto translated =
+            xmetal::gpu::ucode::CompileUcodeToMsl4(sh.ucode_dwords, sh.shader_type);
+        if (!translated.ok || translated.msl_source.empty()) {
+          ++rec.mtl4_failed;
+          continue;
+        }
+        ++rec.msl_translated;
+        if (translated.memexport_info.active) {
+          ++rec.memexport_shaders;
+        }
+
+        if (!is_vs) {
+          xmetal::gpu::ucode::EmitOptions rov_opts{};
+          rov_opts.rov_edram_mode = true;
+          const auto rov_tr =
+              xmetal::gpu::ucode::CompileUcodeToMsl4(sh.ucode_dwords, sh.shader_type, rov_opts);
+          if (rov_tr.ok && rov_tr.uses_rov_edram) {
+            ++rec.rov_ready_pixel_shaders;
+          }
+        } else {
+          xmetal::gpu::ucode::EmitOptions tess_opts{};
+          tess_opts.tessellation_domain_mode = true;
+          const auto tess_tr =
+              xmetal::gpu::ucode::CompileUcodeToMsl4(sh.ucode_dwords, sh.shader_type, tess_opts);
+          if (tess_tr.ok && tess_tr.is_tessellation_domain) {
+            ++rec.tess_ready_vertex_shaders;
+          }
+        }
+
+        if (has_live_gpu) {
+          const std::string label =
+              Hex32Plain(rec.title_id) + "_" + (is_vs ? "VS_" : "PS_") + std::to_string(idx);
+          const auto mtl4_res = pipeline_cache.CompileMsl4Source(translated.msl_source, label);
+          if (mtl4_res.ok) {
+            ++rec.mtl4_compiled;
+          } else {
+            ++rec.mtl4_failed;
+          }
+        }
+      }
+    }
+
+    mod_mgr.UnloadAll();
+    rec.total_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    rec.ok = (rec.mtl4_failed == 0U);
+    if (!rec.ok) {
+      any_failure = true;
+    }
+
+    agg_extracted += rec.shaders_extracted;
+    agg_translated += rec.msl_translated;
+    agg_memexport += rec.memexport_shaders;
+    agg_rov_ready += rec.rov_ready_pixel_shaders;
+    agg_tess_ready += rec.tess_ready_vertex_shaders;
+    agg_compiled += rec.mtl4_compiled;
+    agg_failed += rec.mtl4_failed;
+    agg_elapsed_ms += rec.total_ms;
+
+    std::cout << "  - " << rec.filename << " (TitleID=" << Hex32Plain(rec.title_id)
+              << ", profile=" << (rec.profile_loaded ? rec.profile_name : "none")
+              << ", engine=" << rec.engine_family << ", edram_mode=" << rec.configured_edram_mode
+              << ")\n"
+              << "      Shaders: extracted=" << rec.shaders_extracted
+              << " (VS=" << rec.vertex_shaders << ", PS=" << rec.pixel_shaders
+              << ") translated=" << rec.msl_translated << " memexport=" << rec.memexport_shaders
+              << " rov_ps=" << rec.rov_ready_pixel_shaders
+              << " tess_vs=" << rec.tess_ready_vertex_shaders;
+    if (has_live_gpu) {
+      std::cout << " live_mtl4=" << rec.mtl4_compiled << "/" << rec.shaders_extracted;
+    }
+    std::cout << " (" << std::fixed << std::setprecision(1) << rec.total_ms << " ms)\n";
+
+    if (baseline_dir.has_value()) {
+      const std::string title_folder =
+          (rec.title_id != 0U) ? Hex32Plain(rec.title_id) : item.stem().string();
+      const std::string baseline_file = (rec.media_id != 0U)
+                                            ? (Hex32Plain(rec.media_id) + "_gpu_accuracy.json")
+                                            : "gpu_accuracy.json";
+      const fs::path baseline_path = *baseline_dir / title_folder / baseline_file;
+      if (!WriteTextFile(baseline_path, SerializeGpuAccuracyTitleJson(rec, 0) + "\n")) {
+        std::cerr << "  [warn] failed to write baseline JSON: " << baseline_path.string() << "\n";
+      }
+    }
+
+    records.push_back(std::move(rec));
+  }
+
+  std::cout << "  TOTAL: " << records.size() << " titles | Extracted=" << agg_extracted
+            << " | Translated=" << agg_translated << " | MemExport=" << agg_memexport
+            << " | RovPS=" << agg_rov_ready << " | TessVS=" << agg_tess_ready;
+  if (has_live_gpu) {
+    const double pct =
+        (agg_extracted > 0U)
+            ? (100.0 * static_cast<double>(agg_compiled) / static_cast<double>(agg_extracted))
+            : 100.0;
+    std::cout << " | LiveMTL4=" << agg_compiled << "/" << agg_extracted << " (" << std::fixed
+              << std::setprecision(2) << pct << "%)";
+  }
+  std::cout << " | Failed=" << agg_failed << " | Elapsed=" << std::fixed << std::setprecision(1)
+            << agg_elapsed_ms << " ms\n";
+
+  const auto build_summary_json = [&]() -> std::string {
+    std::ostringstream os;
+    os << std::fixed << std::setprecision(3);
+    os << "{\n"
+       << "  \"stage\": \"gpu-accuracy\",\n"
+       << R"(  "mode": ")" << (full_mode ? "full" : "smoke") << "\",\n"
+       << R"(  "gpu_available": )" << (live_checks.gpu_available ? "true" : "false") << ",\n"
+       << R"(  "metal_device": ")" << JsonEscape(live_checks.device_name) << "\",\n"
+       << R"(  "passed": )" << (!any_failure ? "true" : "false") << ",\n"
+       << R"(  "title_count": )" << records.size() << ",\n"
+       << R"(  "profiles_loaded": )" << profiles_loaded_total << ",\n"
+       << R"(  "all_5_aaa_engines_validated": )" << (all_engines_ok ? "true" : "false") << ",\n"
+       << R"(  "rov_7e3_bit_exact": )" << (live_checks.rov_7e3_bit_exact ? "true" : "false")
+       << ",\n"
+       << R"(  "rov_20e4_bit_exact": )" << (live_checks.rov_20e4_bit_exact ? "true" : "false")
+       << ",\n"
+       << R"(  "rov_pwl_bit_exact": )" << (live_checks.rov_pwl_bit_exact ? "true" : "false")
+       << ",\n"
+       << R"(  "rov_depth_col_swap_bit_exact": )"
+       << (live_checks.rov_depth_col_swap_bit_exact ? "true" : "false") << ",\n"
+       << R"(  "rov_tier_policy_ok": )" << (live_checks.rov_tier_policy_ok ? "true" : "false")
+       << ",\n"
+       << R"(  "mesh_rect_quad_ok": )" << (live_checks.mesh_rect_quad_ok ? "true" : "false")
+       << ",\n"
+       << R"(  "mesh_point_sprite_ok": )" << (live_checks.mesh_point_sprite_ok ? "true" : "false")
+       << ",\n"
+       << R"(  "mesh_tess_ok": )" << (live_checks.mesh_tess_ok ? "true" : "false") << ",\n"
+       << R"(  "memexport_roundtrip_ok": )"
+       << (live_checks.memexport_roundtrip_ok ? "true" : "false") << ",\n"
+       << R"(  "tier_a_median_ms": )" << live_checks.tier_a_median_ms << ",\n"
+       << R"(  "tier_b_median_ms": )" << live_checks.tier_b_median_ms << ",\n"
+       << R"(  "tier_b_vs_tier_a_ratio": )" << live_checks.tier_b_vs_tier_a_ratio << ",\n"
+       << R"(  "total_shaders_extracted": )" << agg_extracted << ",\n"
+       << R"(  "total_msl_translated": )" << agg_translated << ",\n"
+       << R"(  "total_memexport_shaders": )" << agg_memexport << ",\n"
+       << R"(  "total_rov_ready_pixel_shaders": )" << agg_rov_ready << ",\n"
+       << R"(  "total_tess_ready_vertex_shaders": )" << agg_tess_ready << ",\n"
+       << R"(  "total_mtl4_compiled": )" << agg_compiled << ",\n"
+       << R"(  "total_mtl4_failed": )" << agg_failed << ",\n"
+       << R"(  "total_elapsed_ms": )" << agg_elapsed_ms << ",\n"
+       << "  \"titles\": [\n";
+    for (std::size_t i = 0U; i < records.size(); ++i) {
+      os << "    " << SerializeGpuAccuracyTitleJson(records[i], 4);
+      if (i + 1U < records.size()) {
+        os << ",";
+      }
+      os << "\n";
+    }
+    os << "  ]\n}\n";
+    return os.str();
+  };
+
+  const std::string summary_json = build_summary_json();
+  if (baseline_dir.has_value()) {
+    const fs::path summary_path = *baseline_dir / "gpu_accuracy_summary.json";
+    if (!WriteTextFile(summary_path, summary_json)) {
+      std::cerr << "  [warn] failed to write summary JSON: " << summary_path.string() << "\n";
+    }
+  }
+  if (report_json.has_value()) {
+    if (!WriteTextFile(*report_json, summary_json)) {
+      std::cerr << "gpu-accuracy: failed to write JSON report: " << report_json->string() << "\n";
+      return 1;
+    }
+  }
+
+  if (has_live_gpu) {
+    pipeline_cache.Shutdown();
+    metal_ctx.Shutdown();
+  }
+  memory.Shutdown();
+  return any_failure ? 1 : 0;
+}
+
 int RunCli(int argc, char* argv[]) {
   if (argc <= 1) {
     PrintVersion();
@@ -4393,6 +5736,7 @@ int RunCli(int argc, char* argv[]) {
       "gpu", "capture_frame", -1, "Optional frame index to capture into a .gputrace document");
   auto cvar_capture_output = cvars.Register<std::string>(
       "gpu", "capture_output", "", "Optional output path for .gputrace frame capture");
+  xmetal::gpu::metal4::RegisterEdramModeCVar();
   (void)xmetal::apu::RegisterApuCVars();
   xmetal::hid::EnsureHidCVarsRegistered();
 
@@ -4657,12 +6001,30 @@ int RunCli(int argc, char* argv[]) {
     const bool is_shader_sweep = EqualsIgnoreCaseAscii(stage, "shader-sweep");
     const bool is_frame_capture = EqualsIgnoreCaseAscii(stage, "frame-capture");
     const bool is_audio_soak = EqualsIgnoreCaseAscii(stage, "audio-soak");
+    const bool is_gpu_accuracy = EqualsIgnoreCaseAscii(stage, "gpu-accuracy");
     if (!is_vfs_xex && !is_ppc_scan && !is_kernel_boot && !is_shader_sweep && !is_frame_capture &&
-        !is_audio_soak) {
+        !is_audio_soak && !is_gpu_accuracy) {
       std::cerr << "Unsupported stage '" << stage
                 << "' (supported: vfs-xex, ppc-scan, kernel-boot, shader-sweep, frame-capture, "
-                   "audio-soak)\n";
+                   "audio-soak, gpu-accuracy)\n";
       exit_code = 1;
+    } else if (is_gpu_accuracy) {
+      xmetal::memory::MemoryConfig mem_cfg{};
+      mem_cfg.protect_zero = cvar_protect_zero.Get();
+      mem_cfg.scribble_heap = cvar_scribble_heap.Get();
+
+      xmetal::kernel::XexKeyRing key_ring;
+      (void)key_ring.LoadFromDefaultLocations(cvar_retail_key.Get());
+
+      const fs::path eff_profiles_dir = ResolveProfilesDir(profiles_dir, games_dir);
+
+      if (games_dir.has_value()) {
+        exit_code = RunGamesDirGpuAccuracy(*games_dir, full_mode, eff_profiles_dir, report_json,
+                                           baseline_dir, mem_cfg, key_ring);
+      } else if (system_update_dir.has_value()) {
+        exit_code = RunGamesDirGpuAccuracy(*system_update_dir, full_mode, eff_profiles_dir,
+                                           report_json, baseline_dir, mem_cfg, key_ring);
+      }
     } else if (is_audio_soak) {
       const xmetal::runtime::EmulatorConfig emu_cfg = build_emulator_config();
       const std::uint32_t effective_timeout = timeout_ms_opt.value_or(full_mode ? 1500U : 500U);

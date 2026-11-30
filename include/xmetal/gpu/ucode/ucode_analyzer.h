@@ -22,6 +22,9 @@ struct AnalyzeResult {
   std::string error;
 };
 
+// Alias for static shader analysis metadata computed by AnalyzeAndLiftShader.
+using ShaderAnalysis = ShaderMetadata;
+
 // Recomputes ShaderMetadata from an existing structured ShaderModule.
 [[nodiscard]] ShaderMetadata AnalyzeShaderMetadata(const ShaderModule& module);
 

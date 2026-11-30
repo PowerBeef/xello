@@ -1,0 +1,29 @@
+# Copyright (c) 2026 X-Metal Contributors
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Declarative per-TitleID compatibility profile for Resident Evil: Revelations 2 (MT Framework).
+
+title_name = "Resident Evil: Revelations 2"
+title_id = "43430840"
+notes = """MT Framework 2.x (Capcom):
+- Deferred lighting MRT G-buffer passes with 20e4 reversed-Z floating-point depth resolves.
+- Uses kRectangleList full-screen lighting quads and automatic Tier-A/Tier-B eDRAM tiering."""
+
+[engine]
+family = "MT Framework"
+developer = "Capcom"
+uses_memexport = false
+uses_edram_aliasing = true
+uses_7e3_hdr = true
+
+[cvars.gpu]
+edram_mode = "auto"
+readback_mode = "auto"
+
+[cvars.memory]
+protect_zero = true
+scribble_heap = false
+clear_memory_page_state = false
+
+[cvars.apu]
+force_stereo = false

@@ -1,0 +1,29 @@
+# Copyright (c) 2026 X-Metal Contributors
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Declarative per-TitleID compatibility profile for Resident Evil 5 (MT Framework).
+
+title_name = "Resident Evil 5"
+title_id = "434307D4"
+notes = """MT Framework 1.4 (Capcom):
+- Multi-threaded Xenon job scheduler with 7e3 FP10 HDR bloom, tone-mapping, and depth-of-field resolves.
+- Uses kRectangleList post-processing quads and depth-aliasing passes handled automatically by gpu.edram_mode = "auto"."""
+
+[engine]
+family = "MT Framework"
+developer = "Capcom"
+uses_memexport = false
+uses_edram_aliasing = true
+uses_7e3_hdr = true
+
+[cvars.gpu]
+edram_mode = "auto"
+readback_mode = "auto"
+
+[cvars.memory]
+protect_zero = true
+scribble_heap = false
+clear_memory_page_state = false
+
+[cvars.apu]
+force_stereo = false

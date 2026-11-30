@@ -1,0 +1,36 @@
+# Copyright (c) 2026 X-Metal Contributors
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Declarative per-TitleID compatibility profile for Forza Motorsport 4 (ForzaTech Engine).
+
+title_name = "Forza Motorsport 4"
+title_id = "4D530910"
+notes = """ForzaTech Engine (Turn 10 Studios / Microsoft Studios):
+- 60 Hz locked racing simulation loop with dynamic car/environment cube-map reflections.
+- Uses GPU-to-CPU resolved thumbnail/reflection readbacks (gpu.readback_mode = "auto") and 7e3 HDR eDRAM resolves (gpu.edram_mode = "auto").
+- 2-disc release: Disc 1 (Play Disc) + Disc 2 (Car & Track Content Install Disc)."""
+
+[engine]
+family = "ForzaTech"
+developer = "Turn 10 Studios"
+uses_memexport = true
+uses_edram_aliasing = true
+uses_7e3_hdr = true
+
+[multi_disc]
+disc_count = 2
+pairing_mode = "install_content_disc"
+disc_labels = ["Disc 1 (Play Disc)", "Disc 2 (Car & Track Content Install)"]
+
+[cvars.gpu]
+edram_mode = "auto"
+readback_mode = "auto"
+edr_enabled = true
+
+[cvars.memory]
+protect_zero = true
+scribble_heap = false
+clear_memory_page_state = false
+
+[cvars.apu]
+force_stereo = false

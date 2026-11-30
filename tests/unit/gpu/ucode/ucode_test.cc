@@ -3,6 +3,7 @@
 
 #include "xmetal/gpu/ucode/ucode.h"
 
+#include "xmetal/base/cvar.h"
 #include "xmetal/base/endian.h"
 #include "xmetal/gpu/ucode/module_info.h"
 #include "xmetal/gpu/ucode/msl4_emitter.h"
@@ -11,6 +12,8 @@
 #include "xmetal/gpu/ucode/ucode_ir.h"
 #include "xmetal/kernel/xex_module.h"
 #include "xmetal/memory/memory.h"
+#include "xmetal/runtime/patcher.h"
+#include "xmetal/runtime/title_profile.h"
 #include "xmetal/vfs/disc_image_device.h"
 #include "xmetal/vfs/virtual_file_system.h"
 
@@ -2444,6 +2447,861 @@ TEST_CASE("Optional live games/ retail Xenos shader extraction & MSL 4.1 sweep",
 
   CHECK(total_isos_probed > 0U);
   CHECK(total_shaders_compiled == total_shaders_extracted);
+}
+
+TEST_CASE("Phase 7: Zero-copy UMA memexport analysis, stream descriptors & MSL 4.1 lowering",
+          "[gpu][ucode]") {
+  SECTION("MemExportFormatDwordCount, PackMemExportStreamConstant & ComputeMemExportDirtyRange") {
+    CHECK(MemExportFormatDwordCount(MemExportFormat::k_8_8_8_8) == 1U);
+    CHECK(MemExportFormatDwordCount(MemExportFormat::k_2_10_10_10) == 1U);
+    CHECK(MemExportFormatDwordCount(MemExportFormat::k_10_11_11) == 1U);
+    CHECK(MemExportFormatDwordCount(MemExportFormat::k_11_11_10) == 1U);
+    CHECK(MemExportFormatDwordCount(MemExportFormat::k_16_16) == 1U);
+    CHECK(MemExportFormatDwordCount(MemExportFormat::k_16_16_FLOAT) == 1U);
+    CHECK(MemExportFormatDwordCount(MemExportFormat::k_32_FLOAT) == 1U);
+    CHECK(MemExportFormatDwordCount(MemExportFormat::k_16_16_16_16) == 2U);
+    CHECK(MemExportFormatDwordCount(MemExportFormat::k_16_16_16_16_FLOAT) == 2U);
+    CHECK(MemExportFormatDwordCount(MemExportFormat::k_32_32_FLOAT) == 2U);
+    CHECK(MemExportFormatDwordCount(MemExportFormat::k_32_32_32_FLOAT) == 3U);
+    CHECK(MemExportFormatDwordCount(MemExportFormat::k_32_32_32_32_FLOAT) == 4U);
+    CHECK(MemExportFormatDwordCount(MemExportFormat::kUndefined) == 4U);
+
+    const std::array<MemExportFormat, 7U> formats = {
+        MemExportFormat::k_32_32_32_32_FLOAT, MemExportFormat::k_32_32_FLOAT,
+        MemExportFormat::k_32_FLOAT,          MemExportFormat::k_16_16_16_16_FLOAT,
+        MemExportFormat::k_8_8_8_8,           MemExportFormat::k_2_10_10_10,
+        MemExportFormat::k_10_11_11,
+    };
+    const std::array<Endian, 4U> endians = {
+        Endian::kNone,
+        Endian::k8in16,
+        Endian::k8in32,
+        Endian::k16in32,
+    };
+
+    for (std::size_t i = 0U; i < formats.size(); ++i) {
+      MemExportStreamDesc desc{};
+      desc.base_address_bytes = 0x00100000U + static_cast<std::uint32_t>(i) * 0x4000U;
+      desc.max_elements = 256U;
+      desc.format = formats[i];
+      desc.endian = endians[i % endians.size()];
+      desc.is_signed = (i % 2U) == 1U;
+      desc.is_normalized = (i % 3U) != 0U;
+      desc.swap_rb = (formats[i] == MemExportFormat::k_8_8_8_8);
+      desc.exp_adjust = -2;
+
+      const auto packed = PackMemExportStreamConstant(desc);
+      CHECK(packed[0] == (desc.base_address_bytes >> 2U));
+      CHECK(packed[1] == 256U);
+      CHECK((packed[2] & 0x3FU) == static_cast<std::uint32_t>(desc.format));
+      CHECK(((packed[2] >> 6U) & 0x3U) == static_cast<std::uint32_t>(desc.endian));
+      CHECK((((packed[2] >> 8U) & 0x1U) != 0U) == desc.is_signed);
+      CHECK((((packed[2] >> 9U) & 0x1U) != 0U) == desc.is_normalized);
+      CHECK((((packed[2] >> 10U) & 0x1U) != 0U) == desc.swap_rb);
+      CHECK(static_cast<std::int8_t>(packed[3] & 0xFFU) == -2);
+
+      const auto dirty = ComputeMemExportDirtyRange(packed, static_cast<std::uint8_t>(i & 3U));
+      CHECK(dirty.physical_base_bytes == desc.base_address_bytes);
+      CHECK(dirty.size_bytes == 256U * MemExportFormatDwordCount(formats[i]) * 4U);
+    }
+
+    // Zero max_elements disables range cleanly; near-512 MiB base clamps size to UMA limit.
+    const auto disabled = PackMemExportStreamConstant(
+        MemExportStreamDesc{.base_address_bytes = 0x00020000U, .max_elements = 0U});
+    CHECK(ComputeMemExportDirtyRange(disabled, 0U).size_bytes == 0U);
+
+    const auto near_end = PackMemExportStreamConstant(MemExportStreamDesc{
+        .base_address_bytes = (512U * 1024U * 1024U) - 64U,
+        .max_elements = 1024U,
+        .format = MemExportFormat::k_32_32_32_32_FLOAT,
+        .element_stride_dwords = 8U,
+    });
+    const auto clamped = ComputeMemExportDirtyRange(near_end, 2U);
+    CHECK(clamped.stream_index == 2U);
+    CHECK(clamped.size_bytes == 64U);
+  }
+
+  SECTION("Multi-stream VS memexport (eA + eM0..eM4, reversed eM-before-eA, reuse & loop commit)") {
+    UcodeProgramBuilder b;
+
+    // Stream 0 (c10): eA then eM0..eM4 (including scalar eM4).
+    const std::uint32_t s0 = b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kAdd,
+        .vector_dest = static_cast<std::uint8_t>(export_mem_addr),
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {0U, 10U, 0U},
+        .src_is_const = {false, true, false},
+    });
+    b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMax,
+        .vector_dest = static_cast<std::uint8_t>(export_mem_data_first + 0U),
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {1U, 1U, 0U},
+        .src_is_const = {true, true, false},
+    });
+    b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMax,
+        .vector_dest = static_cast<std::uint8_t>(export_mem_data_first + 1U),
+        .vector_write_mask = 0x3U,
+        .export_data = true,
+        .src_reg = {2U, 2U, 0U},
+        .src_is_const = {true, true, false},
+    });
+    b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMax,
+        .vector_dest = static_cast<std::uint8_t>(export_mem_data_first + 2U),
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {3U, 3U, 0U},
+        .src_is_const = {true, true, false},
+    });
+    b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMax,
+        .scalar_opc = AluScalarOpcode::kAdds,
+        .vector_dest = static_cast<std::uint8_t>(export_mem_data_first + 3U),
+        .vector_write_mask = 0xFU,
+        .scalar_dest = static_cast<std::uint8_t>(export_mem_data_last),
+        .scalar_write_mask = 0x1U,
+        .export_data = true,
+        .src_reg = {4U, 4U, 5U},
+        .src_is_const = {true, true, true},
+    });
+
+    // Stream 1 (c11): eM0 written BEFORE eA (tests backpatching + buffered flush).
+    const std::uint32_t s1 = b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMax,
+        .vector_dest = static_cast<std::uint8_t>(export_mem_data_first),
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {6U, 6U, 0U},
+        .src_is_const = {true, true, false},
+    });
+    b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kAdd,
+        .vector_dest = static_cast<std::uint8_t>(export_mem_addr),
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {0U, 11U, 0U},
+        .src_is_const = {false, true, false},
+    });
+
+    // Stream 0 reused (c10 again -> must deduplicate to stream 0).
+    const std::uint32_t s0_reuse = b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kAdd,
+        .vector_dest = static_cast<std::uint8_t>(export_mem_addr),
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {0U, 10U, 0U},
+        .src_is_const = {false, true, false},
+    });
+    b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMax,
+        .vector_dest = static_cast<std::uint8_t>(export_mem_data_first),
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {7U, 7U, 0U},
+        .src_is_const = {true, true, false},
+    });
+
+    // Stream 2 (pure GPR eA, no float const) and Stream 3 inside loop (c13).
+    const std::uint32_t s2 = b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kAdd,
+        .vector_dest = static_cast<std::uint8_t>(export_mem_addr),
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {0U, 0U, 0U},
+    });
+    b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMax,
+        .vector_dest = static_cast<std::uint8_t>(export_mem_data_first + 1U),
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {8U, 8U, 0U},
+        .src_is_const = {true, true, false},
+    });
+
+    const std::uint32_t s3 = b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kAdd,
+        .scalar_opc = AluScalarOpcode::kAdds,
+        .vector_dest = static_cast<std::uint8_t>(export_mem_data_first),
+        .vector_write_mask = 0xFU,
+        .scalar_dest = static_cast<std::uint8_t>(export_mem_addr),
+        .scalar_write_mask = 0x1U,
+        .export_data = true,
+        .src_reg = {0U, 9U, 13U},
+        .src_is_const = {false, true, true},
+    });
+
+    // Final position export.
+    const std::uint32_t s_pos = b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMax,
+        .vector_dest = static_cast<std::uint8_t>(export_position),
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {0U, 0U, 0U},
+    });
+
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kAlloc,
+        .alloc_type = AllocType::kMemory,
+        .alloc_size = 4U,
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExec,
+        .address = s0,
+        .count = 5U,
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kAlloc,
+        .alloc_type = AllocType::kMemory,
+        .alloc_size = 0U,
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExec,
+        .address = s1,
+        .count = 2U,
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kAlloc,
+        .alloc_type = AllocType::kMemory,
+        .alloc_size = 0U,
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExec,
+        .address = s0_reuse,
+        .count = 2U,
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kAlloc,
+        .alloc_type = AllocType::kMemory,
+        .alloc_size = 1U,
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExec,
+        .address = s2,
+        .count = 2U,
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kAlloc,
+        .alloc_type = AllocType::kMemory,
+        .alloc_size = 0U,
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kLoopStart,
+        .address = 12U,
+        .loop_id = 0U,
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExec,
+        .address = s3,
+        .count = 1U,
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kLoopEnd,
+        .address = 10U,
+        .loop_id = 0U,
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kAlloc,
+        .alloc_type = AllocType::kPosition,
+        .alloc_size = 0U,
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExecEnd,
+        .address = s_pos,
+        .count = 1U,
+    });
+
+    const std::vector<std::uint32_t> dwords = b.Build();
+    const CompiledShader res = CompileUcodeToMsl4(dwords, ShaderType::kVertex);
+    REQUIRE(res.ok);
+
+    const ShaderAnalysis& meta = res.ir_module.metadata;
+    CHECK(meta.uses_memexport);
+    CHECK(meta.writes_memexport_addr);
+    CHECK(meta.memexport_stream_mask == 0x0FU);
+    CHECK(meta.memexport_data_mask == 0x1FU);
+    CHECK(meta.memexport_alloc_count == 5U);
+    CHECK(meta.UsesMemExportStream(0U));
+    CHECK(meta.UsesMemExportStream(1U));
+    CHECK(meta.UsesMemExportStream(2U));
+    CHECK(meta.UsesMemExportStream(3U));
+    CHECK_FALSE(meta.UsesMemExportStream(4U));
+    for (std::uint32_t m = 0U; m < 5U; ++m) {
+      CHECK(meta.WritesMemExportDataReg(m));
+    }
+    CHECK_FALSE(meta.WritesMemExportDataReg(5U));
+    CHECK(meta.memexport_stream_data_masks[0] == 0x1FU);
+    CHECK(meta.memexport_stream_data_masks[1] == 0x01U);
+    CHECK(meta.memexport_stream_data_masks[2] == 0x02U);
+    CHECK(meta.memexport_stream_data_masks[3] == 0x01U);
+    CHECK(meta.memexport_stream_const_indices[0] == 10);
+    CHECK(meta.memexport_stream_const_indices[1] == 11);
+    CHECK(meta.memexport_stream_const_indices[2] == -1);
+    CHECK(meta.memexport_stream_const_indices[3] == 13);
+
+    const std::string ir_dump = DumpShaderIr(res.ir_module);
+    CHECK(ir_dump.find("export eA[stream=0, c=10]") != std::string::npos);
+    CHECK(ir_dump.find("export eM4[stream=0]") != std::string::npos);
+    CHECK(ir_dump.find("export eA[stream=1, c=11]") != std::string::npos);
+    CHECK(ir_dump.find("memexport_commit stream=0") != std::string::npos);
+
+    CHECK(res.memexport_info.active);
+    CHECK(res.memexport_info.requires_device_alias_barrier);
+    CHECK(res.memexport_info.requires_shared_event_signal);
+    CHECK(res.memexport_info.stream_mask == 0x0FU);
+    CHECK(res.memexport_info.data_register_mask == 0x1FU);
+    CHECK(res.memexport_info.stream_const_indices[0] == 10);
+    CHECK(res.memexport_info.stream_const_indices[1] == 11);
+
+    CHECK(res.msl_source.find("uint4 memexport_streams[4];") != std::string::npos);
+    CHECK(res.msl_source.find("device uint* guest_ram [[buffer(3)]]") != std::string::npos);
+    CHECK(res.msl_source.find("xenos_memexport_decode_index(") != std::string::npos);
+    CHECK(res.msl_source.find("xenos_memexport_write(") != std::string::npos);
+    CHECK(res.msl_source.find("xenos_memexport_flush(") != std::string::npos);
+    CHECK(res.msl_source.find("if (elem_idx < elem_base || elem_idx >= max_elements)") !=
+          std::string::npos);
+    CHECK(res.msl_source.find("word_offset + dwords > 0x08000000u") != std::string::npos);
+    CHECK(res.msl_source.find("case 0x24u:") != std::string::npos);
+    CHECK(res.msl_source.find("case 0x25u:") != std::string::npos);
+    CHECK(res.msl_source.find("case 0x20u:") != std::string::npos);
+    CHECK(res.msl_source.find("case 0x06u:") != std::string::npos);
+    CHECK(res.msl_source.find("case 0x07u:") != std::string::npos);
+    CHECK(res.msl_source.find("case 0x10u:") != std::string::npos);
+
+    // Explicitly disabling memexport keeps guest_ram read-only and suppresses scatter-writes.
+    MslEmitOptions disabled_opts{};
+    disabled_opts.enable_memexport = false;
+    const CompiledShader suppressed =
+        CompileUcodeToMsl4(dwords, ShaderType::kVertex, disabled_opts);
+    REQUIRE(suppressed.ok);
+    CHECK_FALSE(suppressed.memexport_info.active);
+    CHECK_FALSE(suppressed.memexport_info.requires_device_alias_barrier);
+    CHECK(suppressed.msl_source.find("device const uint* guest_ram [[buffer(3)]]") !=
+          std::string::npos);
+    CHECK(suppressed.msl_source.find("xenos_memexport_write(") == std::string::npos);
+
+    // Compute memexport mode (rasterization-disabled vertex memexport via
+    // MTL4ComputeCommandEncoder).
+    MslEmitOptions cs_opts{};
+    cs_opts.compute_memexport_mode = true;
+    const CompiledShader cs_res = CompileUcodeToMsl4(dwords, ShaderType::kVertex, cs_opts);
+    REQUIRE(cs_res.ok);
+    CHECK(cs_res.is_compute_memexport);
+    CHECK_FALSE(cs_res.is_rasterization_disabled_memexport);
+    CHECK(cs_res.entry_point_name == "xenos_cs_memexport_main");
+    CHECK(cs_res.memexport_info.active);
+    CHECK(cs_res.msl_source.find("kernel void xenos_cs_memexport_main(") != std::string::npos);
+    CHECK(cs_res.msl_source.find("uint vertex_id [[thread_position_in_grid]]") !=
+          std::string::npos);
+    CHECK(cs_res.msl_source.find("device uint* guest_ram [[buffer(3)]]") != std::string::npos);
+    CHECK(cs_res.msl_source.find("[[position") == std::string::npos);
+
+    // Rasterization-disabled render-pass VS memexport mode (Apple M6 AGXMetalG18G requires
+    // `vertex void` whenever rasterizationEnabled == NO, with zero writable-resource warnings).
+    MslEmitOptions void_vs_opts{};
+    void_vs_opts.rasterization_disabled_memexport = true;
+    const CompiledShader void_vs = CompileUcodeToMsl4(dwords, ShaderType::kVertex, void_vs_opts);
+    REQUIRE(void_vs.ok);
+    CHECK(void_vs.is_rasterization_disabled_memexport);
+    CHECK_FALSE(void_vs.is_compute_memexport);
+    CHECK(void_vs.entry_point_name == "xenos_vs_memexport_main");
+    CHECK(void_vs.memexport_info.active);
+    CHECK(void_vs.msl_source.find("vertex void xenos_vs_memexport_main(") != std::string::npos);
+    CHECK(void_vs.msl_source.find("uint vertex_id [[vertex_id]],") != std::string::npos);
+    CHECK(void_vs.msl_source.find("uint instance_id [[instance_id]],") != std::string::npos);
+    CHECK(void_vs.msl_source.find("device uint* guest_ram [[buffer(3)]]") != std::string::npos);
+    CHECK(void_vs.msl_source.find("[[position") == std::string::npos);
+    CHECK(void_vs.msl_source.find("return out;") == std::string::npos);
+  }
+
+  SECTION("Multi-constant eA detection (mad eA, r0, cStride, cStream & add eA, cOff, cStream)") {
+    UcodeProgramBuilder b;
+    // Slot 0: mad eA, r0.xxxx, c[0], c[12] -> must identify trailing c[12] as stream 0 constant!
+    const std::uint8_t swiz_xxxx = EncodeAluSwizzle(
+        {SwizzleChannel::kX, SwizzleChannel::kX, SwizzleChannel::kX, SwizzleChannel::kX});
+    CHECK(swiz_xxxx == 0x6CU);
+    const std::uint32_t s_mad = b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMulAdd,
+        .vector_dest = static_cast<std::uint8_t>(export_mem_addr),
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {0U, 0U, 12U},
+        .src_is_const = {false, true, true},
+        .src_swiz = {swiz_xxxx, 0x00U, 0x00U},
+    });
+    b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMax,
+        .vector_dest = static_cast<std::uint8_t>(export_mem_data_first),
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {1U, 1U, 0U},
+        .src_is_const = {true, true, false},
+    });
+    // Slot 2: add eA, c[0], c[15] (two float constants) -> must identify c[15] as stream 1!
+    const std::uint32_t s_add2c = b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kAdd,
+        .vector_dest = static_cast<std::uint8_t>(export_mem_addr),
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {0U, 15U, 0U},
+        .src_is_const = {true, true, false},
+    });
+    b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMax,
+        .vector_dest = static_cast<std::uint8_t>(export_mem_data_first),
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {2U, 2U, 0U},
+        .src_is_const = {true, true, false},
+    });
+
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kAlloc,
+        .alloc_type = AllocType::kMemory,
+        .alloc_size = 0U,
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExec,
+        .address = s_mad,
+        .count = 2U,
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kAlloc,
+        .alloc_type = AllocType::kMemory,
+        .alloc_size = 0U,
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExecEnd,
+        .address = s_add2c,
+        .count = 2U,
+    });
+
+    const CompiledShader res = CompileUcodeToMsl4(b.Build(), ShaderType::kVertex);
+    REQUIRE(res.ok);
+    CHECK(res.memexport_info.active);
+    CHECK(res.memexport_info.stream_mask == 0x03U);
+    CHECK(res.memexport_info.stream_const_indices[0] == 12);
+    CHECK(res.memexport_info.stream_const_indices[1] == 15);
+    CHECK(res.msl_source.find("r[0].xxxx") != std::string::npos);
+  }
+
+  SECTION("Pixel shader memexport with subroutine call and invalid compute_memexport_mode guard") {
+    UcodeProgramBuilder ps_b;
+    const std::uint32_t s_color = ps_b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMax,
+        .vector_dest = 0U,
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {0U, 0U, 0U},
+    });
+    const std::uint32_t s_sub = ps_b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kAdd,
+        .vector_dest = static_cast<std::uint8_t>(export_mem_addr),
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {0U, 4U, 0U},
+        .src_is_const = {false, true, false},
+    });
+    ps_b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMax,
+        .vector_dest = static_cast<std::uint8_t>(export_mem_data_first),
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {0U, 0U, 0U},
+    });
+
+    ps_b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kCondCall,
+        .address = 3U,
+        .is_unconditional = true,
+    });
+    ps_b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kAlloc,
+        .alloc_type = AllocType::kInterpolators,
+        .alloc_size = 0U,
+    });
+    ps_b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExecEnd,
+        .address = s_color,
+        .count = 1U,
+    });
+    ps_b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kAlloc,
+        .alloc_type = AllocType::kMemory,
+        .alloc_size = 0U,
+    });
+    ps_b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExec,
+        .address = s_sub,
+        .count = 2U,
+    });
+    ps_b.AddCf(ControlFlowInstruction{.opcode = ControlFlowOpcode::kReturn});
+
+    const std::vector<std::uint32_t> ps_dwords = ps_b.Build();
+    const CompiledShader ps_res = CompileUcodeToMsl4(ps_dwords, ShaderType::kPixel);
+    REQUIRE(ps_res.ok);
+    CHECK(ps_res.ir_module.metadata.uses_memexport);
+    CHECK(ps_res.ir_module.metadata.uses_subroutines);
+    CHECK(ps_res.memexport_info.active);
+    CHECK(ps_res.msl_source.find("device uint* guest_ram [[buffer(3)]]") != std::string::npos);
+    CHECK(ps_res.msl_source.find("thread float4* memexport_data") != std::string::npos);
+    CHECK(ps_res.msl_source.find("xenos_memexport_flush(") != std::string::npos);
+
+    MslEmitOptions invalid_cs{};
+    invalid_cs.compute_memexport_mode = true;
+    const CompiledShader bad_cs = CompileUcodeToMsl4(ps_dwords, ShaderType::kPixel, invalid_cs);
+    CHECK_FALSE(bad_cs.ok);
+    CHECK_FALSE(bad_cs.error.empty());
+
+    MslEmitOptions invalid_void_vs{};
+    invalid_void_vs.rasterization_disabled_memexport = true;
+    const CompiledShader bad_void_vs =
+        CompileUcodeToMsl4(ps_dwords, ShaderType::kPixel, invalid_void_vs);
+    CHECK_FALSE(bad_void_vs.ok);
+    CHECK_FALSE(bad_void_vs.error.empty());
+  }
+}
+
+TEST_CASE("Phase 7: Tessellation domain-evaluation mode & Tier-B ROV fragment mode",
+          "[gpu][ucode]") {
+  SECTION("Vertex shader lowered to tessellation domain helper (mesh & compute tess+memexport)") {
+    UcodeProgramBuilder vs_b;
+
+    VertexFetchInstruction vf{};
+    vf.src_reg = 0U;
+    vf.dst_reg = 1U;
+    vf.const_index = 0U;
+    vf.format = VertexFormat::k32_32_32Float;
+    vf.stride = 3U;
+    vf.offset = 0;
+    const std::uint32_t s_vf = vs_b.AddVFetchSlot(vf);
+
+    TextureFetchInstruction tf{};
+    tf.opcode = FetchOpcode::kTextureFetch;
+    tf.src_reg = 0U;
+    tf.dst_reg = 2U;
+    tf.const_index = 0U;
+    tf.dimension = TextureDimension::k2D;
+    vs_b.AddTFetchSlot(tf);
+
+    const std::uint32_t s_alu = vs_b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kAdd,
+        .scalar_opc = AluScalarOpcode::kAdds,
+        .vector_dest = static_cast<std::uint8_t>(export_position),
+        .vector_write_mask = 0xFU,
+        .scalar_dest = static_cast<std::uint8_t>(export_point_size),
+        .scalar_write_mask = 0x1U,
+        .export_data = true,
+        .src_reg = {1U, 2U, 0U},
+    });
+    vs_b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMax,
+        .vector_dest = 0U,  // oInterp0
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {0U, 0U, 0U},
+    });
+    const std::uint32_t s_mem = vs_b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kAdd,
+        .vector_dest = static_cast<std::uint8_t>(export_mem_addr),
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {0U, 2U, 0U},
+        .src_is_const = {false, true, false},
+    });
+    vs_b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMax,
+        .vector_dest = static_cast<std::uint8_t>(export_mem_data_first),
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {1U, 1U, 0U},
+    });
+
+    vs_b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExec,
+        .address = s_vf,
+        .count = 2U,
+        .serialize = MakeFetchSequence(2U, true),
+    });
+    vs_b.AddCf(ControlFlowInstruction{.opcode = ControlFlowOpcode::kMarkVsFetchDone});
+    vs_b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kAlloc,
+        .alloc_type = AllocType::kPosition,
+        .alloc_size = 0U,
+    });
+    vs_b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExec,
+        .address = s_alu,
+        .count = 1U,
+    });
+    vs_b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kAlloc,
+        .alloc_type = AllocType::kInterpolators,
+        .alloc_size = 0U,
+    });
+    vs_b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExec,
+        .address = s_alu + 1U,
+        .count = 1U,
+    });
+    vs_b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kAlloc,
+        .alloc_type = AllocType::kMemory,
+        .alloc_size = 0U,
+    });
+    vs_b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExecEnd,
+        .address = s_mem,
+        .count = 2U,
+    });
+
+    const std::vector<std::uint32_t> vs_dwords = vs_b.Build();
+
+    MslEmitOptions dom_opts{};
+    dom_opts.tessellation_domain_mode = true;
+    dom_opts.use_rgb_texture_buffers_vfetch = true;
+    const CompiledShader dom = CompileUcodeToMsl4(vs_dwords, ShaderType::kVertex, dom_opts);
+    REQUIRE(dom.ok);
+    CHECK(dom.is_tessellation_domain);
+    CHECK_FALSE(dom.is_compute_memexport);
+    CHECK(dom.entry_point_name == "xenos_domain_eval");
+    CHECK(dom.memexport_info.active);
+    CHECK(dom.msl_source.find("struct XMetalDomainVertexOut {") != std::string::npos);
+    CHECK(dom.msl_source.find("inline XMetalDomainVertexOut xenos_domain_eval(") !=
+          std::string::npos);
+    CHECK(dom.msl_source.find("uint patch_index,") != std::string::npos);
+    CHECK(dom.msl_source.find("float3 domain_uvw,") != std::string::npos);
+    CHECK(dom.msl_source.find(
+              "r[0] = float4(float(patch_index), domain_uvw.x, domain_uvw.y, domain_uvw.z);") !=
+          std::string::npos);
+    CHECK(dom.msl_source.find("device uint* guest_ram,") != std::string::npos);
+    CHECK(dom.msl_source.find("texture_buffer<float, access::read> vfetch_rgb_0") !=
+          std::string::npos);
+    CHECK(dom.msl_source.find("[[position") == std::string::npos);
+
+    // Combined tessellation domain + compute memexport wrapper.
+    MslEmitOptions dom_cs_opts = dom_opts;
+    dom_cs_opts.compute_memexport_mode = true;
+    dom_cs_opts.entry_point_name = "tess_memexport_kernel";
+    const CompiledShader dom_cs = CompileUcodeToMsl4(vs_dwords, ShaderType::kVertex, dom_cs_opts);
+    REQUIRE(dom_cs.ok);
+    CHECK(dom_cs.is_tessellation_domain);
+    CHECK(dom_cs.is_compute_memexport);
+    CHECK(dom_cs.msl_source.find("inline XMetalDomainVertexOut xenos_domain_eval(") !=
+          std::string::npos);
+    CHECK(dom_cs.msl_source.find("kernel void tess_memexport_kernel(") != std::string::npos);
+    CHECK(dom_cs.msl_source.find("(void)xenos_domain_eval(patch_index,") != std::string::npos);
+
+    // Invalid: rov_edram_mode on vertex shader fails cleanly.
+    MslEmitOptions bad_rov{};
+    bad_rov.rov_edram_mode = true;
+    const CompiledShader bad_rov_res = CompileUcodeToMsl4(vs_dwords, ShaderType::kVertex, bad_rov);
+    CHECK_FALSE(bad_rov_res.ok);
+    CHECK_FALSE(bad_rov_res.error.empty());
+  }
+
+  SECTION("Pixel shader lowered to Tier-B Bit-Exact ROV Output-Merger (MRT + depth + kill + sub)") {
+    UcodeProgramBuilder ps_b;
+
+    const std::uint32_t s_body = ps_b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kAdd,
+        .scalar_opc = AluScalarOpcode::kAdds,
+        .vector_dest = 0U,
+        .vector_write_mask = 0xFU,
+        .scalar_dest = static_cast<std::uint8_t>(export_depth),
+        .scalar_write_mask = 0x1U,
+        .export_data = true,
+        .src_reg = {0U, 1U, 0U},
+        .src_is_const = {false, true, false},
+    });
+    ps_b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMul,
+        .vector_dest = 1U,
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {0U, 2U, 0U},
+        .src_is_const = {false, true, false},
+    });
+    ps_b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMax,
+        .vector_dest = 2U,
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {0U, 0U, 0U},
+    });
+    ps_b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMax,
+        .vector_dest = 3U,
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {0U, 0U, 0U},
+    });
+
+    const std::uint32_t s_kill_sub = ps_b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kKillGt,
+        .src_reg = {0U, 3U, 0U},
+        .src_is_const = {false, true, false},
+    });
+
+    ps_b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kCondCall,
+        .address = 3U,
+        .is_unconditional = true,
+    });
+    ps_b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kAlloc,
+        .alloc_type = AllocType::kInterpolators,
+        .alloc_size = 3U,
+    });
+    ps_b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExecEnd,
+        .address = s_body,
+        .count = 4U,
+    });
+    ps_b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExec,
+        .address = s_kill_sub,
+        .count = 1U,
+    });
+    ps_b.AddCf(ControlFlowInstruction{.opcode = ControlFlowOpcode::kReturn});
+
+    const std::vector<std::uint32_t> ps_dwords = ps_b.Build();
+
+    MslEmitOptions rov_opts{};
+    rov_opts.rov_edram_mode = true;
+    const CompiledShader rov = CompileUcodeToMsl4(ps_dwords, ShaderType::kPixel, rov_opts);
+    REQUIRE(rov.ok);
+    CHECK(rov.uses_rov_edram);
+    CHECK(rov.entry_point_name == "xenos_ps_rov_main");
+    CHECK(rov.programmable_blend_rt_mask == 0U);
+    CHECK(rov.msl_source.find("fragment void xenos_ps_rov_main(") != std::string::npos);
+    CHECK(rov.msl_source.find("uint sample_mask_in [[sample_mask]],") != std::string::npos);
+    CHECK(rov.msl_source.find("constant XMetalRovOmParams& rov_params [[buffer(4)]],") !=
+          std::string::npos);
+    CHECK(
+        rov.msl_source.find("device uint* edram_rov_buffer [[buffer(5), raster_order_group(0)]]") !=
+        std::string::npos);
+    CHECK(rov.msl_source.find("XMETAL_ROV_OM_HELPER_DEFINED") != std::string::npos);
+    CHECK(rov.msl_source.find("xenos_rov_edram_om_commit(") != std::string::npos);
+    CHECK(rov.msl_source.find("out.color_written_mask |= 1u;") != std::string::npos);
+    CHECK(rov.msl_source.find("out.color_written_mask |= 8u;") != std::string::npos);
+    CHECK(rov.msl_source.find("out.writes_depth = true;") != std::string::npos);
+    CHECK(rov.msl_source.find("out.killed = true; discard_fragment(); return;") !=
+          std::string::npos);
+    CHECK(rov.msl_source.find("if (out.killed) { return; }") != std::string::npos);
+    CHECK(rov.msl_source.find("[[color(0)]]") == std::string::npos);
+    CHECK(rov.msl_source.find("[[depth(any)]]") == std::string::npos);
+
+    // Invalid: tessellation_domain_mode on pixel shader fails cleanly.
+    MslEmitOptions bad_dom{};
+    bad_dom.tessellation_domain_mode = true;
+    const CompiledShader bad_dom_res = CompileUcodeToMsl4(ps_dwords, ShaderType::kPixel, bad_dom);
+    CHECK_FALSE(bad_dom_res.ok);
+    CHECK_FALSE(bad_dom_res.error.empty());
+  }
+}
+
+TEST_CASE("Phase 7: AAA TitleID profiles/ & patches/ database validation",
+          "[gpu][ucode][runtime]") {
+  const std::filesystem::path repo_root = std::filesystem::path(__FILE__)
+                                              .parent_path()
+                                              .parent_path()
+                                              .parent_path()
+                                              .parent_path()
+                                              .parent_path();
+  const std::filesystem::path profiles_dir = repo_root / "profiles";
+  const std::filesystem::path patches_dir = repo_root / "patches";
+
+  REQUIRE(std::filesystem::exists(profiles_dir));
+  REQUIRE(std::filesystem::is_directory(profiles_dir));
+
+  const std::array<std::uint32_t, 10U> expected_title_ids = {
+      0x4D530919U,  // Halo 4
+      0x4D530910U,  // Forza Motorsport 4
+      0x394F07D4U,  // Diablo III: Reaper of Souls
+      0x434307D4U,  // Resident Evil 5
+      0x43430840U,  // Resident Evil: Revelations 2
+      0x545407F8U,  // Midnight Club: Los Angeles
+      0x4D5307E6U,  // Halo 3
+      0x4D5307D5U,  // Gears of War
+      0x5454082BU,  // Red Dead Redemption
+      0x4D5307F2U,  // Viva Pinata
+  };
+
+  for (const std::uint32_t tid : expected_title_ids) {
+    const auto loaded = xmetal::runtime::TitleProfile::LoadForTitle(profiles_dir, tid);
+    INFO("Profile TitleID: " << xmetal::runtime::TitleProfile::FormatTitleId(tid)
+                             << " error: " << loaded.error_message);
+    REQUIRE(loaded.ok);
+    CHECK(loaded.profile.title_id == tid);
+    CHECK_FALSE(loaded.profile.title_name.empty());
+    CHECK_FALSE(loaded.profile.notes.empty());
+  }
+
+  std::size_t toml_count = 0U;
+  for (const auto& entry : std::filesystem::directory_iterator(profiles_dir)) {
+    if (!entry.is_regular_file() || entry.path().extension() != ".toml") {
+      continue;
+    }
+    ++toml_count;
+
+    const auto loaded = xmetal::runtime::TitleProfile::LoadFromFile(entry.path());
+    INFO("Validating profile file: " << entry.path().string()
+                                     << " error: " << loaded.error_message);
+    REQUIRE(loaded.ok);
+    CHECK(loaded.profile.title_id != 0U);
+    CHECK_FALSE(loaded.profile.title_name.empty());
+
+    const auto stem_tid = xmetal::runtime::TitleProfile::ParseTitleId(entry.path().stem().string());
+    REQUIRE(stem_tid.has_value());
+    CHECK(*stem_tid == loaded.profile.title_id);
+
+    // Apply every profile against a CVarRegistry seeded with all canonical X-Metal CVars and
+    // verify zero unknown/pending CVars and valid CVar types.
+    xmetal::base::CVarRegistry reg;
+    auto edram_mode = reg.Register<std::string>("gpu", "edram_mode", std::string("auto"));
+    (void)reg.Register<std::string>("gpu", "readback_mode", std::string("auto"));
+    (void)reg.Register<std::string>("gpu", "metalfx_mode", std::string("auto"));
+    (void)reg.Register<bool>("gpu", "edr_enabled", true);
+    (void)reg.Register<bool>("gpu", "vsync", true);
+    (void)reg.Register<bool>("gpu", "shader_cache", true);
+    (void)reg.Register<std::int64_t>("gpu", "resolution_scale", 1);
+    (void)reg.Register<std::int64_t>("gpu", "max_fps", 120);
+    (void)reg.Register<bool>("memory", "protect_zero", true);
+    (void)reg.Register<bool>("memory", "scribble_heap", false);
+    (void)reg.Register<bool>("memory", "clear_memory_page_state", false);
+    (void)reg.Register<bool>("apu", "force_stereo", false);
+    (void)reg.Register<bool>("apu", "mute", false);
+    (void)reg.Register<std::uint64_t>("apu", "max_queued_frames", 8ULL);
+    (void)reg.Register<bool>("cpu", "tier2_aot", true);
+    (void)reg.Register<double>("cpu", "clock_scale", 1.0);
+    (void)reg.Register<bool>("vfs", "mount_cache", true);
+
+    const auto apply_res = loaded.profile.ApplyTo(reg);
+    REQUIRE(apply_res.ok);
+    CHECK(apply_res.pending_count == 0U);
+    CHECK(apply_res.applied_count == loaded.profile.cvars.size());
+    const std::string mode = edram_mode.Get();
+    CHECK((mode == "auto" || mode == "tier_a" || mode == "tier_b"));
+  }
+  CHECK(toml_count >= expected_title_ids.size());
+
+  // Validate patches/ directory (README.md + declarative example_homebrew.patch.toml).
+  REQUIRE(std::filesystem::exists(patches_dir / "README.md"));
+  xmetal::runtime::Patcher patcher;
+  const auto patch_dir_res = patcher.LoadDirectory(patches_dir);
+  REQUIRE(patch_dir_res.ok);
+  CHECK(patch_dir_res.files_failed == 0U);
+  CHECK(patch_dir_res.files_loaded >= 1U);
+  CHECK(patch_dir_res.patches_loaded >= 1U);
+  for (const auto& pf : patcher.patch_files()) {
+    for (const auto& p : pf.patches) {
+      CHECK_FALSE(p.is_enabled);
+    }
+  }
 }
 
 }  // namespace xmetal::gpu::ucode

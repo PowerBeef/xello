@@ -1,0 +1,29 @@
+# Copyright (c) 2026 X-Metal Contributors
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Declarative per-TitleID compatibility profile for Diablo III: Reaper of Souls.
+
+title_name = "Diablo III: Reaper of Souls - Ultimate Evil Edition"
+title_id = "394F07D4"
+notes = """Blizzard Isometric Action-RPG Engine (Blizzard Entertainment):
+- Heavy kPointList sized point-sprite particles and kRectangleList UI/post-process quads (Metal 4 Object+Mesh shaders).
+- Multi-voice XMA2 streaming audio and clean automatic Tier-A/Tier-B eDRAM management."""
+
+[engine]
+family = "Blizzard"
+developer = "Blizzard Entertainment"
+uses_memexport = false
+uses_edram_aliasing = false
+uses_7e3_hdr = true
+
+[cvars.gpu]
+edram_mode = "auto"
+readback_mode = "auto"
+
+[cvars.memory]
+protect_zero = true
+scribble_heap = false
+clear_memory_page_state = false
+
+[cvars.apu]
+force_stereo = false

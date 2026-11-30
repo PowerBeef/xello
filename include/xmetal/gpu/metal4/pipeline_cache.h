@@ -40,6 +40,10 @@ struct ShaderCompileResult {
   ucode::ShaderMetadata metadata{};
   std::vector<ucode::RgbVFetchBinding> rgb_vfetch_bindings;
   std::uint8_t programmable_blend_rt_mask = 0U;
+  ucode::MemExportEmitInfo memexport_info{};
+  bool uses_rov_edram = false;
+  bool is_compute_memexport = false;
+  bool is_tessellation_domain = false;
   std::string error_message;
 };
 
@@ -66,6 +70,7 @@ struct RenderPipelineKey {
   std::uint8_t color_target_mask = 0x1U;
   std::uint8_t sample_count = 1U;
   bool rasterization_enabled = true;
+  bool rov_edram_mode = false;
   std::array<ColorAttachmentBlendKey, 4U> attachments{};
 
   [[nodiscard]] constexpr bool operator==(const RenderPipelineKey&) const noexcept = default;
@@ -82,6 +87,16 @@ struct RenderPipelineLookupResult {
   std::string error_message;
 };
 
+// Result returned for a compute memexport pipeline lookup/build.
+struct ComputePipelineLookupResult {
+  bool ok = false;
+  bool cache_hit = false;
+  double compile_ms = 0.0;
+  std::uint64_t pipeline_handle = 0U;  // Opaque non-zero key identifying cached compute PSO
+  ucode::MemExportEmitInfo memexport_info{};
+  std::string error_message;
+};
+
 struct PipelineCacheConfig {
   bool enable_async_specialization = true;
   bool enable_pipeline_serializer = true;
@@ -93,6 +108,8 @@ struct PipelineCacheStats {
   std::uint64_t compiled_shaders = 0U;
   std::uint64_t compiled_unspecialized_psos = 0U;
   std::uint64_t specialized_psos = 0U;
+  std::uint64_t compiled_rov_psos = 0U;
+  std::uint64_t compiled_compute_memexport_psos = 0U;
   std::uint64_t pending_specializations = 0U;
   std::uint64_t cache_hits = 0U;
   std::uint64_t compile_failures = 0U;
@@ -143,13 +160,22 @@ class PipelineCache {
   [[nodiscard]] bool HasShader(std::uint64_t shader_hash) const noexcept;
   [[nodiscard]] const ucode::ShaderMetadata* FindShaderMetadata(
       std::uint64_t shader_hash) const noexcept;
+  [[nodiscard]] ucode::MemExportEmitInfo FindShaderMemExportInfo(
+      std::uint64_t shader_hash) const noexcept;
   [[nodiscard]] std::vector<ucode::RgbVFetchBinding> FindRgbVFetchBindings(
       std::uint64_t shader_hash) const;
 
   // Retrieves a specialized PSO if ready, otherwise synchronously builds/returns the unspecialized
   // flexible PSO (MTLPixelFormatUnspecialized, MTL4BlendStateUnspecialized, Inherited mapping)
   // and triggers asynchronous background specialization on QOS_CLASS_UTILITY Efficiency cores.
+  // Supports Tier-B Bit-Exact ROV render pipelines when key.rov_edram_mode == true.
   [[nodiscard]] RenderPipelineLookupResult GetOrCreateRenderPipeline(const RenderPipelineKey& key);
+
+  // Builds and caches an MTLComputePipelineState for a vertex shader lowered with
+  // compute_memexport_mode = true (rasterization-disabled vertex memexport via
+  // MTL4ComputeCommandEncoder).
+  [[nodiscard]] ComputePipelineLookupResult GetOrCreateComputeMemExportPipeline(
+      std::uint64_t vs_hash);
 
   // Blocks until all queued background specialization tasks complete.
   void WaitForPendingSpecializations();

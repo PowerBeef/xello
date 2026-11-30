@@ -6,11 +6,14 @@
 #include "xmetal/gpu/common/command_processor.h"
 #include "xmetal/gpu/common/graphics_system.h"
 #include "xmetal/gpu/metal4/edram_manager.h"
+#include "xmetal/gpu/metal4/edram_rov.h"
+#include "xmetal/gpu/metal4/mesh_pipeline.h"
 #include "xmetal/gpu/metal4/metal4_barrier_tracker.h"
 #include "xmetal/gpu/metal4/metal4_context.h"
 #include "xmetal/gpu/metal4/pipeline_cache.h"
 #include "xmetal/gpu/metal4/texture_cache.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -23,6 +26,16 @@
 
 namespace xmetal::gpu::metal4 {
 
+// Encodes a MemExportStreamDesc into a 4-dword Xenos GPU_MEMEXPORT_STREAM_CONSTANT suitable for
+// guest float4 shader constant slots c[k] (0x4B000000 index base in word 0, tag 1 in word 1).
+[[nodiscard]] std::array<std::uint32_t, 4U> PackXenosGpuMemExportConstant(
+    const ucode::MemExportStreamDesc& desc, std::uint32_t base_elem_index = 0U) noexcept;
+
+// Decodes either a Xenos GPU_MEMEXPORT_STREAM_CONSTANT (0x4B000000 + tag 1) or a pre-packed
+// XMetalFetchConstantsLayout::memexport_streams entry into the canonical 4-dword shader layout.
+[[nodiscard]] std::array<std::uint32_t, 4U> DecodeXenosMemExportStreamConstant(
+    const std::array<std::uint32_t, 4U>& raw_const) noexcept;
+
 // Configuration for Metal4GraphicsSystem.
 struct Metal4GraphicsConfig {
   std::uint32_t default_width = 1280U;
@@ -34,7 +47,11 @@ struct Metal4GraphicsConfig {
   bool enable_async_specialization = true;
   bool enable_readback_capture = true;
   bool enable_rgb_vfetch_texture_buffers = true;
+  bool enable_tier_b_rov = true;
+  bool enable_mesh_pipelines = true;
   EdramManagerConfig edram_config{};
+  EdramRovConfig edram_rov_config{};
+  MeshPipelineManagerConfig mesh_pipeline_config{};
   TextureCacheConfig texture_cache_config{};
   std::optional<std::uint64_t> capture_frame;
   std::filesystem::path capture_output_path;
@@ -56,10 +73,23 @@ struct Metal4GraphicsStats {
   std::uint64_t memory_writes = 0U;
   std::uint64_t event_writes = 0U;
   std::uint64_t shader_loads = 0U;
+  // Phase 7 Two-Tier eDRAM, Metal 4.1 Mesh Shader, Tessellation & Zero-Copy UMA memexport telemetry
+  std::uint64_t tier_a_passes = 0U;
+  std::uint64_t tier_b_passes = 0U;
+  std::uint64_t tier_escalations = 0U;
+  std::uint64_t tier_deescalations = 0U;
+  std::uint64_t mesh_shader_draws = 0U;
+  std::uint64_t tess_draws = 0U;
+  std::uint64_t memexport_draws = 0U;
+  std::uint64_t memexport_barriers = 0U;
+  std::uint64_t memexport_shared_events = 0U;
   Metal4ContextStats context{};
   BarrierTrackerStats barriers{};
   PipelineCacheStats pipelines{};
   EdramManagerStats edram{};
+  EdramRovStats edram_rov{};
+  EdramTierPolicyStats edram_tier_policy{};
+  MeshPipelineStats mesh_pipeline{};
   TextureCacheStats textures{};
 };
 
@@ -129,8 +159,32 @@ class Metal4GraphicsSystem final : public xmetal::gpu::IGraphicsSystem,
   [[nodiscard]] const PipelineCache* pipeline_cache() const noexcept;
   [[nodiscard]] EdramManager* edram_manager() noexcept;
   [[nodiscard]] const EdramManager* edram_manager() const noexcept;
+  [[nodiscard]] EdramRovEngine* edram_rov_engine() noexcept;
+  [[nodiscard]] const EdramRovEngine* edram_rov_engine() const noexcept;
+  [[nodiscard]] EdramTierPolicy* edram_tier_policy() noexcept;
+  [[nodiscard]] const EdramTierPolicy* edram_tier_policy() const noexcept;
+  [[nodiscard]] MeshPipelineManager* mesh_pipeline_manager() noexcept;
+  [[nodiscard]] const MeshPipelineManager* mesh_pipeline_manager() const noexcept;
   [[nodiscard]] TextureCache* texture_cache() noexcept;
   [[nodiscard]] const TextureCache* texture_cache() const noexcept;
+
+  // Phase 7 Two-Tier eDRAM & zero-copy UMA memexport controls:
+  // Evaluates/commits render-pass tier selection through EdramTierPolicy and records
+  // MTL4VisibilityOptionDevice | ResourceAlias transition barriers via EdramRovEngine.
+  [[nodiscard]] EdramTierDecision BeginEdramPassTier(const EdramPassDesc& pass_desc) noexcept;
+  void NotifyEdramResolveClear(const EdramSurfaceDesc& surface) noexcept;
+  void NotifyEdramFullClear() noexcept;
+
+  // Configures explicit memexport stream descriptors (stream_index 0..3) overriding float
+  // constants when desired, dispatches compute_memexport_mode kernels via
+  // MTL4ComputeCommandEncoder, and flushes/signals MTLSharedEvent for zero-copy CPU consumption of
+  // memexport guest RAM output.
+  void SetMemExportStreamOverride(std::uint32_t stream_index,
+                                  const ucode::MemExportStreamDesc& desc) noexcept;
+  void ClearMemExportStreamOverrides() noexcept;
+  [[nodiscard]] bool DispatchComputeMemExport(std::uint64_t vs_hash, std::uint32_t thread_count,
+                                              bool wait_for_cpu_read = true);
+  [[nodiscard]] std::uint64_t FlushMemExportForCpuRead(bool wait_for_gpu = true);
 
   // Resizes the offscreen color + Depth32Float_Stencil8 render target cleanly.
   [[nodiscard]] bool ResizeRenderTarget(std::uint32_t width, std::uint32_t height);

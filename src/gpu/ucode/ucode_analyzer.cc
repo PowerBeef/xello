@@ -33,10 +33,110 @@ struct LiftContext {
   ShaderModule& module;
   std::vector<std::string>& warnings;
   AllocType active_alloc = AllocType::kNone;
+  bool in_memexport_alloc = false;
+  std::uint8_t active_memexport_stream = 0U;
+  std::uint8_t active_memexport_alloc_size = 0U;
+  std::uint8_t used_memexport_streams = 0U;
+  bool active_memexport_has_writes = false;
+  std::array<std::int16_t, max_memexport_streams> memexport_stream_consts = {-1, -1, -1, -1};
   VFetchStickyState vfetch_state{};
   std::vector<std::uint32_t> pending_subroutines;
   std::set<std::uint32_t> seen_subroutines;
 };
+
+std::uint8_t AllocateNextFreeMemExportStream(const LiftContext& ctx) noexcept {
+  for (std::uint8_t s = 0U; s < max_memexport_streams; ++s) {
+    if ((ctx.used_memexport_streams & (1U << s)) == 0U) {
+      return s;
+    }
+  }
+  return static_cast<std::uint8_t>(max_memexport_streams - 1U);
+}
+
+std::int16_t FindMemExportStreamConstIndex(const AluInstruction& alu, bool is_scalar) noexcept {
+  if (!is_scalar) {
+    // Scan backwards so the trailing stream constant is chosen in standard Xenos idioms:
+    //   mad eA, rIdx, cStride, cStream  -> picks cStream (operand 2)
+    //   add eA, cOffset, cStream        -> picks cStream (operand 1)
+    //   add eA, rIdx, cStream           -> picks cStream (operand 1)
+    //   add eA, cStream, rIdx           -> picks cStream (operand 0)
+    const std::uint32_t count = AluVectorOperandCount(alu.vector_opc);
+    for (std::uint32_t i = count; i > 0U; --i) {
+      if (alu.src_is_const[i - 1U]) {
+        return static_cast<std::int16_t>(alu.src_reg[i - 1U]);
+      }
+    }
+    return -1;
+  }
+  if (IsAluScalarConstOp(alu.scalar_opc) || alu.src_is_const[2]) {
+    return static_cast<std::int16_t>(alu.src_reg[2]);
+  }
+  return -1;
+}
+
+std::uint8_t ResolveMemExportStream(LiftContext& ctx, std::int16_t const_idx) noexcept {
+  if (const_idx >= 0) {
+    for (std::uint8_t s = 0U; s < max_memexport_streams; ++s) {
+      if (ctx.memexport_stream_consts[s] == const_idx) {
+        ctx.used_memexport_streams =
+            static_cast<std::uint8_t>(ctx.used_memexport_streams | (1U << s));
+        return s;
+      }
+    }
+    if (ctx.active_memexport_stream < max_memexport_streams &&
+        ctx.memexport_stream_consts[ctx.active_memexport_stream] < 0) {
+      ctx.memexport_stream_consts[ctx.active_memexport_stream] = const_idx;
+      ctx.used_memexport_streams = static_cast<std::uint8_t>(ctx.used_memexport_streams |
+                                                             (1U << ctx.active_memexport_stream));
+      return ctx.active_memexport_stream;
+    }
+    for (std::uint8_t s = 0U; s < max_memexport_streams; ++s) {
+      if (ctx.memexport_stream_consts[s] < 0) {
+        ctx.memexport_stream_consts[s] = const_idx;
+        ctx.used_memexport_streams =
+            static_cast<std::uint8_t>(ctx.used_memexport_streams | (1U << s));
+        return s;
+      }
+    }
+  }
+  const std::uint8_t s = std::min<std::uint8_t>(
+      ctx.active_memexport_stream, static_cast<std::uint8_t>(max_memexport_streams - 1U));
+  ctx.used_memexport_streams = static_cast<std::uint8_t>(ctx.used_memexport_streams | (1U << s));
+  return s;
+}
+
+void BackpatchUncommittedMemExportStream(ShaderBlock& block, std::uint8_t stream_idx) noexcept {
+  for (std::size_t idx = block.stmts.size(); idx > 0U; --idx) {
+    auto& stmt = block.stmts[idx - 1U];
+    if (stmt.kind != ShaderStmtKind::kExport) {
+      continue;
+    }
+    if (stmt.export_stmt.target == IrExportTarget::kMemExportCommit ||
+        stmt.export_stmt.target == IrExportTarget::kMemExportAddr) {
+      break;
+    }
+    if (stmt.export_stmt.target == IrExportTarget::kMemExportData) {
+      stmt.export_stmt.memexport_stream_index = stream_idx;
+    }
+  }
+}
+
+void EmitMemExportCommit(LiftContext& ctx, ShaderBlock& out_block, std::uint32_t slot_index) {
+  if (!ctx.active_memexport_has_writes) {
+    return;
+  }
+  ShaderStmt commit{};
+  commit.kind = ShaderStmtKind::kExport;
+  commit.export_stmt.slot_index = slot_index;
+  commit.export_stmt.target = IrExportTarget::kMemExportCommit;
+  commit.export_stmt.target_index = 0U;
+  commit.export_stmt.write_mask = 0xFU;
+  commit.export_stmt.source_ssa_id = 0U;
+  commit.export_stmt.memexport_stream_index = ctx.active_memexport_stream;
+  commit.export_stmt.memexport_alloc_size = ctx.active_memexport_alloc_size;
+  out_block.stmts.push_back(std::move(commit));
+  ctx.active_memexport_has_writes = false;
+}
 
 std::pair<IrExportTarget, std::uint8_t> ClassifyExportTarget(std::uint8_t dst, ShaderType type,
                                                              AllocType active_alloc) noexcept {
@@ -150,6 +250,22 @@ void LiftAluInstruction(const ClauseInstruction& ci, LiftContext& ctx, ShaderBlo
           exp.export_stmt.source_ssa_id = ir.vector_ssa_id;
           exp.export_stmt.pred_select = alu.pred_select;
           exp.export_stmt.pred_condition = alu.pred_condition;
+          if (target == IrExportTarget::kMemExportAddr) {
+            const std::int16_t const_idx = FindMemExportStreamConstIndex(alu, false);
+            const std::uint8_t stream_idx = ResolveMemExportStream(ctx, const_idx);
+            ctx.active_memexport_stream = stream_idx;
+            ctx.active_memexport_has_writes = true;
+            exp.export_stmt.memexport_stream_index = stream_idx;
+            exp.export_stmt.memexport_alloc_size = ctx.active_memexport_alloc_size;
+            exp.export_stmt.memexport_const_index = const_idx;
+            BackpatchUncommittedMemExportStream(out_block, stream_idx);
+          } else if (target == IrExportTarget::kMemExportData) {
+            ctx.used_memexport_streams = static_cast<std::uint8_t>(
+                ctx.used_memexport_streams | (1U << ctx.active_memexport_stream));
+            ctx.active_memexport_has_writes = true;
+            exp.export_stmt.memexport_stream_index = ctx.active_memexport_stream;
+            exp.export_stmt.memexport_alloc_size = ctx.active_memexport_alloc_size;
+          }
           follow_up.push_back(std::move(exp));
         }
       }
@@ -252,6 +368,28 @@ void LiftAluInstruction(const ClauseInstruction& ci, LiftContext& ctx, ShaderBlo
           exp.export_stmt.source_ssa_id = ir.scalar_ssa_id;
           exp.export_stmt.pred_select = alu.pred_select;
           exp.export_stmt.pred_condition = alu.pred_condition;
+          if (target == IrExportTarget::kMemExportAddr) {
+            const std::int16_t const_idx = FindMemExportStreamConstIndex(alu, true);
+            const std::uint8_t stream_idx = ResolveMemExportStream(ctx, const_idx);
+            ctx.active_memexport_stream = stream_idx;
+            ctx.active_memexport_has_writes = true;
+            exp.export_stmt.memexport_stream_index = stream_idx;
+            exp.export_stmt.memexport_alloc_size = ctx.active_memexport_alloc_size;
+            exp.export_stmt.memexport_const_index = const_idx;
+            BackpatchUncommittedMemExportStream(out_block, stream_idx);
+            for (auto& pending : follow_up) {
+              if (pending.kind == ShaderStmtKind::kExport &&
+                  pending.export_stmt.target == IrExportTarget::kMemExportData) {
+                pending.export_stmt.memexport_stream_index = stream_idx;
+              }
+            }
+          } else if (target == IrExportTarget::kMemExportData) {
+            ctx.used_memexport_streams = static_cast<std::uint8_t>(
+                ctx.used_memexport_streams | (1U << ctx.active_memexport_stream));
+            ctx.active_memexport_has_writes = true;
+            exp.export_stmt.memexport_stream_index = ctx.active_memexport_stream;
+            exp.export_stmt.memexport_alloc_size = ctx.active_memexport_alloc_size;
+          }
           follow_up.push_back(std::move(exp));
         }
       }
@@ -431,7 +569,19 @@ void LiftCfRange(LiftContext& ctx, std::uint32_t start_cf, std::uint32_t end_cf,
         break;
 
       case ControlFlowOpcode::kAlloc:
+        if (ctx.active_memexport_has_writes) {
+          EmitMemExportCommit(ctx, out_block, i);
+        }
         ctx.active_alloc = cf.alloc_type;
+        if (cf.alloc_type == AllocType::kMemory) {
+          ctx.in_memexport_alloc = true;
+          ctx.active_memexport_stream = AllocateNextFreeMemExportStream(ctx);
+          ctx.active_memexport_alloc_size =
+              static_cast<std::uint8_t>(std::min<std::uint8_t>(cf.alloc_size, 4U));
+          ctx.active_memexport_has_writes = false;
+        } else {
+          ctx.in_memexport_alloc = false;
+        }
         ++i;
         break;
 
@@ -439,6 +589,9 @@ void LiftCfRange(LiftContext& ctx, std::uint32_t start_cf, std::uint32_t end_cf,
       case ControlFlowOpcode::kExecEnd: {
         LiftClause(i, ctx, out_block);
         if (IsControlFlowEnd(cf.opcode)) {
+          if (ctx.active_memexport_has_writes) {
+            EmitMemExportCommit(ctx, out_block, i);
+          }
           return;
         }
         ++i;
@@ -465,6 +618,9 @@ void LiftCfRange(LiftContext& ctx, std::uint32_t start_cf, std::uint32_t end_cf,
 
         out_block.stmts.push_back(std::move(if_stmt));
         if (ended) {
+          if (ctx.active_memexport_has_writes) {
+            EmitMemExportCommit(ctx, out_block, i);
+          }
           return;
         }
         ++i;
@@ -491,6 +647,9 @@ void LiftCfRange(LiftContext& ctx, std::uint32_t start_cf, std::uint32_t end_cf,
 
         out_block.stmts.push_back(std::move(if_stmt));
         if (ended) {
+          if (ctx.active_memexport_has_writes) {
+            EmitMemExportCommit(ctx, out_block, i);
+          }
           return;
         }
         ++i;
@@ -509,11 +668,17 @@ void LiftCfRange(LiftContext& ctx, std::uint32_t start_cf, std::uint32_t end_cf,
           loop_stmt.loop_stmt.has_predicated_break = end_inst.is_predicated_break;
           loop_stmt.loop_stmt.break_condition = end_inst.condition;
           LiftCfRange(ctx, i + 1U, loop_end_idx, loop_stmt.loop_stmt.body, stop_on_return);
+          if (ctx.active_memexport_has_writes) {
+            EmitMemExportCommit(ctx, loop_stmt.loop_stmt.body, loop_end_idx);
+          }
           out_block.stmts.push_back(std::move(loop_stmt));
           i = loop_end_idx + 1U;
         } else {
           ctx.warnings.push_back(std::format("CF[{}]: kLoopStart without matching kLoopEnd.", i));
           LiftCfRange(ctx, i + 1U, end_cf, loop_stmt.loop_stmt.body, stop_on_return);
+          if (ctx.active_memexport_has_writes) {
+            EmitMemExportCommit(ctx, loop_stmt.loop_stmt.body, end_cf);
+          }
           out_block.stmts.push_back(std::move(loop_stmt));
           return;
         }
@@ -594,6 +759,9 @@ void LiftCfRange(LiftContext& ctx, std::uint32_t start_cf, std::uint32_t end_cf,
       }
 
       case ControlFlowOpcode::kReturn: {
+        if (ctx.active_memexport_has_writes) {
+          EmitMemExportCommit(ctx, out_block, i);
+        }
         ShaderStmt ret{};
         ret.kind = ShaderStmtKind::kReturn;
         ret.return_stmt.cf_index = i;
@@ -798,8 +966,40 @@ struct MetadataCollector {
               meta.writes_depth = true;
               break;
             case IrExportTarget::kMemExportAddr:
+              meta.uses_memexport = true;
+              meta.writes_memexport_addr = true;
+              if (ex.memexport_stream_index < max_memexport_streams) {
+                meta.memexport_stream_mask = static_cast<std::uint8_t>(
+                    meta.memexport_stream_mask | (1U << ex.memexport_stream_index));
+                if (ex.memexport_const_index >= 0 &&
+                    meta.memexport_stream_const_indices[ex.memexport_stream_index] < 0) {
+                  meta.memexport_stream_const_indices[ex.memexport_stream_index] =
+                      ex.memexport_const_index;
+                }
+              }
+              break;
             case IrExportTarget::kMemExportData:
               meta.uses_memexport = true;
+              if (ex.target_index < max_memexport_data_regs) {
+                const auto reg_bit = static_cast<std::uint8_t>(1U << ex.target_index);
+                meta.memexport_data_mask =
+                    static_cast<std::uint8_t>(meta.memexport_data_mask | reg_bit);
+                if (ex.memexport_stream_index < max_memexport_streams) {
+                  meta.memexport_stream_mask = static_cast<std::uint8_t>(
+                      meta.memexport_stream_mask | (1U << ex.memexport_stream_index));
+                  meta.memexport_stream_data_masks[ex.memexport_stream_index] =
+                      static_cast<std::uint8_t>(
+                          meta.memexport_stream_data_masks[ex.memexport_stream_index] | reg_bit);
+                }
+              }
+              break;
+            case IrExportTarget::kMemExportCommit:
+              meta.uses_memexport = true;
+              ++meta.memexport_alloc_count;
+              if (ex.memexport_stream_index < max_memexport_streams) {
+                meta.memexport_stream_mask = static_cast<std::uint8_t>(
+                    meta.memexport_stream_mask | (1U << ex.memexport_stream_index));
+              }
               break;
             case IrExportTarget::kNone:
               break;
@@ -914,6 +1114,12 @@ AnalyzeResult AnalyzeAndLiftShader(const DecodedShader& decoded, AnalyzeOptions 
       .module = result.module,
       .warnings = result.warnings,
       .active_alloc = AllocType::kNone,
+      .in_memexport_alloc = false,
+      .active_memexport_stream = 0U,
+      .active_memexport_alloc_size = 0U,
+      .used_memexport_streams = 0U,
+      .active_memexport_has_writes = false,
+      .memexport_stream_consts = {-1, -1, -1, -1},
       .vfetch_state = VFetchStickyState{},
       .pending_subroutines = {},
       .seen_subroutines = {},
@@ -922,6 +1128,10 @@ AnalyzeResult AnalyzeAndLiftShader(const DecodedShader& decoded, AnalyzeOptions 
   // Lift main shader entry starting at CF[0].
   LiftCfRange(ctx, 0U, static_cast<std::uint32_t>(decoded.cf_instructions.size()),
               result.module.main_block, false);
+  if (ctx.active_memexport_has_writes) {
+    EmitMemExportCommit(ctx, result.module.main_block,
+                        static_cast<std::uint32_t>(decoded.cf_instructions.size()));
+  }
 
   // Lift any discovered subroutines (preserving discovery order).
   for (std::size_t idx = 0U; idx < ctx.pending_subroutines.size(); ++idx) {
@@ -930,8 +1140,13 @@ AnalyzeResult AnalyzeAndLiftShader(const DecodedShader& decoded, AnalyzeOptions 
     sub.entry_cf_index = entry_cf;
     sub.name = std::format("xenos_sub_{}", entry_cf);
     ctx.vfetch_state = VFetchStickyState{};
+    ctx.active_memexport_has_writes = false;
     LiftCfRange(ctx, entry_cf, static_cast<std::uint32_t>(decoded.cf_instructions.size()), sub.body,
                 true);
+    if (ctx.active_memexport_has_writes) {
+      EmitMemExportCommit(ctx, sub.body,
+                          static_cast<std::uint32_t>(decoded.cf_instructions.size()));
+    }
     result.module.subroutines.push_back(std::move(sub));
   }
 

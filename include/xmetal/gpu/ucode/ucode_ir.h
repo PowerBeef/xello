@@ -63,6 +63,9 @@ struct IrOperand {
   [[nodiscard]] constexpr bool operator==(const IrOperand&) const noexcept = default;
 };
 
+inline constexpr std::uint32_t max_memexport_streams = 4U;
+inline constexpr std::uint32_t max_memexport_data_regs = 5U;
+
 enum class IrExportTarget : std::uint8_t {
   kNone = 0U,
   kPosition = 1U,
@@ -72,6 +75,7 @@ enum class IrExportTarget : std::uint8_t {
   kDepth = 5U,
   kMemExportAddr = 6U,
   kMemExportData = 7U,
+  kMemExportCommit = 8U,
 };
 
 enum class ShaderStmtKind : std::uint8_t {
@@ -198,6 +202,9 @@ struct IrExportStmt {
   std::uint32_t source_ssa_id = 0U;
   AluPredicateSelect pred_select = AluPredicateSelect::kNone;
   bool pred_condition = false;
+  std::uint8_t memexport_stream_index = 0U;  // 0..3 for kMemExportAddr/Data/Commit
+  std::uint8_t memexport_alloc_size = 0U;    // Encoded kAlloc alloc_size (0..4 => 1..5 vectors)
+  std::int16_t memexport_const_index = -1;   // Float const c[k] referenced by eA, or -1 if none
 };
 
 struct IrKillStmt {
@@ -304,10 +311,24 @@ struct ShaderMetadata {
   bool writes_point_size = false;
   bool uses_kill = false;
   bool uses_memexport = false;
+  bool writes_memexport_addr = false;
+  std::uint8_t memexport_stream_mask = 0U;  // Bit N (0..3) => memexport stream N active
+  std::uint8_t memexport_data_mask = 0U;    // Bit M (0..4) => eM<M> written
+  std::uint32_t memexport_alloc_count = 0U;
+  std::array<std::uint8_t, max_memexport_streams> memexport_stream_data_masks = {0U, 0U, 0U, 0U};
+  std::array<std::int16_t, max_memexport_streams> memexport_stream_const_indices = {-1, -1, -1, -1};
   bool uses_dynamic_indexing = false;
   bool uses_predication = false;
   bool uses_loops = false;
   bool uses_subroutines = false;
+
+  [[nodiscard]] constexpr bool UsesMemExportStream(std::uint32_t stream_idx) const noexcept {
+    return stream_idx < max_memexport_streams && (memexport_stream_mask & (1U << stream_idx)) != 0U;
+  }
+
+  [[nodiscard]] constexpr bool WritesMemExportDataReg(std::uint32_t reg_idx) const noexcept {
+    return reg_idx < max_memexport_data_regs && (memexport_data_mask & (1U << reg_idx)) != 0U;
+  }
 
   void MarkFloatConstant(std::uint32_t index) noexcept {
     if (index < max_float_constants) {

@@ -1,0 +1,29 @@
+# Copyright (c) 2026 X-Metal Contributors
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Declarative per-TitleID compatibility profile for Midnight Club: Los Angeles (RAGE Engine).
+
+title_name = "Midnight Club: Los Angeles"
+title_id = "545407F8"
+notes = """Rockstar Advanced Game Engine (RAGE - Rockstar San Diego):
+- Open-world streaming city with 7e3 HDR night-time bloom and depth-as-color post-processing (automatic Tier-B ROV escalation).
+- Uses GPU memexport particle/decal streams and multi-stream XMA2 radio/engine audio."""
+
+[engine]
+family = "RAGE"
+developer = "Rockstar San Diego"
+uses_memexport = true
+uses_edram_aliasing = true
+uses_7e3_hdr = true
+
+[cvars.gpu]
+edram_mode = "auto"
+readback_mode = "auto"
+
+[cvars.memory]
+protect_zero = true
+scribble_heap = false
+clear_memory_page_state = false
+
+[cvars.apu]
+force_stereo = false
