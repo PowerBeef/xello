@@ -11,6 +11,8 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
+#include <shared_mutex>
 #include <span>
 #include <string>
 #include <string_view>
@@ -59,10 +61,17 @@ class ExportResolver {
   // Registers all ordinal exports exposed by a loaded guest DLL XEX2 module.
   std::size_t RegisterModuleExports(const XexModule& module);
 
+  // Clears all registered exports and resets the HLE ID counter.
+  void Reset();
+
   [[nodiscard]] const ExportEntry* FindExport(std::string_view library_name,
                                               std::uint16_t ordinal) const;
   [[nodiscard]] const ExportEntry* FindExportByName(std::string_view library_name,
                                                     std::string_view name) const;
+  [[nodiscard]] std::optional<ExportEntry> FindExportCopy(std::string_view library_name,
+                                                          std::uint16_t ordinal) const;
+  [[nodiscard]] std::optional<ExportEntry> FindExportByNameCopy(std::string_view library_name,
+                                                                std::string_view name) const;
 
   [[nodiscard]] std::size_t ExportCount(std::string_view library_name = {}) const;
   [[nodiscard]] std::vector<std::string> KnownLibraries() const;
@@ -75,6 +84,7 @@ class ExportResolver {
     std::unordered_map<std::uint16_t, ExportEntry> by_ordinal;
   };
 
+  mutable std::shared_mutex mutex_;
   std::unordered_map<std::string, LibraryTable> libraries_;
   std::uint32_t next_hle_id_ = 1U;
 };
@@ -105,6 +115,8 @@ class ModuleManager {
                                     XexLoadResult* out_result = nullptr);
 
   [[nodiscard]] XexModule* FindModule(std::string_view name) const;
+  [[nodiscard]] XexModule* FindModuleContainingAddress(std::uint32_t guest_addr) const;
+  [[nodiscard]] std::vector<XexModule*> SnapshotModules() const;
   [[nodiscard]] const std::vector<std::unique_ptr<XexModule>>& modules() const noexcept {
     return modules_;
   }
@@ -128,6 +140,7 @@ class ModuleManager {
 
   xello::memory::Memory* memory_ = nullptr;
   ExportResolver* resolver_ = nullptr;
+  mutable std::shared_mutex mutex_;
   std::vector<std::unique_ptr<XexModule>> modules_;
 };
 

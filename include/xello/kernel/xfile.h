@@ -78,6 +78,8 @@ class XFile final : public XObject {
 
   [[nodiscard]] std::size_t directory_enum_index() const noexcept;
   void set_directory_enum_index(std::size_t index) noexcept;
+  [[nodiscard]] std::string directory_enum_pattern() const;
+  void set_directory_enum_pattern(std::string pattern);
 
  protected:
   void OnAllHandlesClosed() override;
@@ -90,6 +92,7 @@ class XFile final : public XObject {
   std::uint32_t share_access_ = 0U;
   bool is_sync_ = true;
   std::size_t directory_enum_index_ = 0U;
+  std::string directory_enum_pattern_;
 };
 
 }  // namespace xello::kernel

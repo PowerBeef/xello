@@ -222,7 +222,8 @@ void XAudioRegisterRenderDriverClient(KernelState& ks, cpu::ppc::PPCContext& ctx
   if (callback_routine != 0U) {
     host_cb = [ks_ptr, weak_state = std::move(weak_state),
                callback_routine](std::uint32_t context_ptr) {
-      if (weak_state.expired() || !ks_ptr->IsInitialized() || ks_ptr->IsShuttingDown()) {
+      const auto strong_state = weak_state.lock();
+      if (!strong_state || !ks_ptr->IsInitialized() || ks_ptr->IsShuttingDown()) {
         return;
       }
       ks_ptr->QueueDpc(callback_routine, context_ptr);
@@ -363,6 +364,15 @@ void XMAInitializeContext(KernelState& ks, cpu::ppc::PPCContext& ctx) {
           static_cast<std::uint8_t>(mem->Read<std::uint32_t>(init_ptr + 0x20U) & 0x0FU);
       data.is_stereo = (mem->Read<std::uint32_t>(init_ptr + 0x24U) >= 2U);
       data.sample_rate = NormalizeXmaSampleRateCode(mem->Read<std::uint32_t>(init_ptr + 0x28U));
+      if (mem->QueryProtect(init_ptr + 0x37U) != memory::PageAccess::kNoAccess) {
+        data.loop_start = mem->Read<std::uint32_t>(init_ptr + 0x2CU) & 0x03FFFFFFU;
+        data.loop_end = mem->Read<std::uint32_t>(init_ptr + 0x30U) & 0x03FFFFFFU;
+        data.loop_count = mem->Read<std::uint8_t>(init_ptr + 0x34U);
+        data.loop_subframe_end =
+            static_cast<std::uint8_t>(mem->Read<std::uint8_t>(init_ptr + 0x35U) & 0x03U);
+        data.loop_subframe_start =
+            static_cast<std::uint8_t>(mem->Read<std::uint8_t>(init_ptr + 0x36U) & 0x07U);
+      }
       data.StoreToGuest(*mem, context_ptr);
     }
     if (XmaContextRecord* rec = FindXmaContextLocked(*state, context_ptr); rec != nullptr) {
@@ -373,6 +383,11 @@ void XMAInitializeContext(KernelState& ks, cpu::ppc::PPCContext& ctx) {
       rec->input_read_offset = data.input_buffer_read_offset;
       rec->output_read_offset = 0U;
       rec->output_write_offset = 0U;
+      rec->loop_start = data.loop_start;
+      rec->loop_end = data.loop_end;
+      rec->loop_count = data.loop_count;
+      rec->loop_subframe_end = data.loop_subframe_end;
+      rec->loop_subframe_skip = data.loop_subframe_start;
     }
     ReturnStatus(ctx, x_status_success);
     return;

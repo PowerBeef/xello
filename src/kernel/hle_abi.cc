@@ -497,6 +497,7 @@ void HleThunkDispatcher::DispatchExternCallImpl(cpu::ppc::PPCContext* ctx,
 
   if (found && handler != nullptr && kernel_state_ != nullptr) {
     total_dispatched_calls_.fetch_add(1U, std::memory_order_relaxed);
+    kernel_state_->RefreshKeTimeStampBundle();
     handler(*kernel_state_, *ctx);
     return;
   }

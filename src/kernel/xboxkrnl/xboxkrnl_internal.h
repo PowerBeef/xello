@@ -38,11 +38,22 @@ struct PoolAllocationRecord {
 };
 
 struct CriticalSectionHostState {
-  std::mutex mutex;
-  std::condition_variable cv;
+  // All fields guarded by KernelState::wait_coordinator().mutex() so Shutdown() and
+  // RequestTitleTermination() wake blocked waiters cleanly.
   std::uint32_t owner_thread_id = 0U;
   std::int32_t recursion_count = 0;
   std::int32_t waiter_count = 0;
+};
+
+struct RwLockHostState {
+  // All fields guarded by KernelState::wait_coordinator().mutex() so Shutdown() and
+  // RequestTitleTermination() wake blocked waiters cleanly and exclusive vs shared ownership is
+  // tracked strictly host-side (never trusting mutable guest RAM).
+  std::uint32_t exclusive_owner_thread_id = 0U;
+  std::uint32_t exclusive_recursion = 0U;
+  std::uint32_t total_shared_count = 0U;
+  std::uint32_t exclusive_waiters = 0U;
+  std::unordered_map<std::uint32_t, std::uint32_t> shared_owners;  // thread_id -> recursion
 };
 
 struct XmaContextRecord {
@@ -116,7 +127,7 @@ struct XboxkrnlState {
   // Threading, critical sections, RW locks, host-thread TLS/IRQL fallback.
   std::mutex sync_mutex;
   std::unordered_map<std::uint32_t, std::shared_ptr<CriticalSectionHostState>> critical_sections;
-  std::unordered_map<std::uint32_t, std::shared_ptr<std::shared_mutex>> rw_locks;
+  std::unordered_map<std::uint32_t, std::shared_ptr<RwLockHostState>> rw_locks;
   std::unordered_map<std::uint32_t, std::int32_t> thread_priority_class;
   std::unordered_map<std::uint32_t, bool> thread_disable_boost;
   std::unordered_map<std::uint32_t, std::uint32_t> thread_critical_region_depth;

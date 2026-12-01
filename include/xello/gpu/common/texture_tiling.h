@@ -254,7 +254,7 @@ struct TextureMipLayout {
   std::array<TextureMipLevelLayout, texture_max_mip_levels> levels{};
 
   [[nodiscard]] constexpr std::span<const TextureMipLevelLayout> active_levels() const noexcept {
-    return std::span<const TextureMipLevelLayout>(levels.data(), mip_count);
+    return {levels.data(), mip_count};
   }
 };
 

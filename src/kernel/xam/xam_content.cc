@@ -301,9 +301,11 @@ void XamContentCreate_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 // Ordinal 0x0259 (601): XamContentCreateEx (adds cache_size at 6, content_size at 7, overlapped at
 // 8)
 void XamContentCreateEx_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t overlapped_ptr =
+      (ks.memory() != nullptr) ? ArgU32(*ks.memory(), ctx, 8U) : ArgGuestAddr(ctx, 8U);
   HandleContentCreateCommon(ks, ctx, ArgU32(ctx, 0U), ArgGuestAddr(ctx, 1U), ArgGuestAddr(ctx, 2U),
                             ArgU32(ctx, 3U), ArgGuestAddr(ctx, 4U), ArgGuestAddr(ctx, 5U),
-                            ArgGuestAddr(ctx, 8U));
+                            overlapped_ptr);
 }
 
 // Ordinal 0x025A (602): XamContentClose(root_name_ptr, overlapped_ptr)

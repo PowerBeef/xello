@@ -139,6 +139,7 @@ class AotLoader {
 
   std::uint8_t* arena_base_ = nullptr;
   std::size_t arena_size_ = 0U;
+  a64::A64CodeCache* bound_code_cache_ = nullptr;
   double last_warm_load_ms_ = 0.0;
 
   std::atomic<std::uint64_t> warm_boot_wx_toggles_{0U};

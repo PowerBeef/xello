@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -56,6 +57,11 @@ void RegisterShaderCacheCVars();
 [[nodiscard]] std::filesystem::path BuildShaderArchivePath(const std::filesystem::path& cache_dir,
                                                            std::uint32_t title_id,
                                                            std::string_view gpu_family_tag);
+
+// Builds the companion integrity/environment sidecar manifest path:
+//   <archive_path>.xmeta
+[[nodiscard]] std::filesystem::path BuildShaderArchiveMetaPath(
+    const std::filesystem::path& archive_path);
 
 // Pre-flight inspection status for an on-disk `.mtl4archive` file.
 enum class ShaderArchiveFileStatus : std::uint8_t {
@@ -255,8 +261,8 @@ class PipelineCache {
                                                        const ucode::ShaderMetadata& metadata = {});
 
   [[nodiscard]] bool HasShader(std::uint64_t shader_hash) const noexcept;
-  [[nodiscard]] const ucode::ShaderMetadata* FindShaderMetadata(
-      std::uint64_t shader_hash) const noexcept;
+  [[nodiscard]] std::optional<ucode::ShaderMetadata> FindShaderMetadata(
+      std::uint64_t shader_hash) const;
   [[nodiscard]] ucode::MemExportEmitInfo FindShaderMemExportInfo(
       std::uint64_t shader_hash) const noexcept;
   [[nodiscard]] std::vector<ucode::RgbVFetchBinding> FindRgbVFetchBindings(

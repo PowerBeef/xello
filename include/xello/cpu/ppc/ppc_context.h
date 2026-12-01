@@ -58,6 +58,11 @@ static_assert(alignof(Vec128) == 16U);
 static_assert(std::is_standard_layout_v<Vec128>);
 static_assert(std::is_trivially_copyable_v<Vec128>);
 
+// Internal runtime extern-call IDs intercepted directly by A64Backend::DispatchExternTrampoline
+// (never forwarded to title HLE callbacks or counted in extern_calls stats).
+inline constexpr std::uint64_t ppc_internal_sync_fpcr_extern_id = 0xFFFF'FFFE'0000'0001ULL;
+inline constexpr std::uint64_t ppc_internal_icbi_extern_id = 0xFFFF'FFFE'0000'0002ULL;
+
 // Xenon PowerPC 64-bit + VMX128 per-hardware-thread architectural context.
 // Aligned to Apple Silicon & Xenon's exact 128-byte cache line size to eliminate
 // false sharing across all 6 concurrent guest hardware threads.
@@ -103,6 +108,14 @@ struct alignas(128) PPCContext {
   std::uint32_t reserve_size = 0U;    // 4 (lwarx) or 8 (ldarx)
   std::uint32_t reserve_active = 0U;  // 0 = inactive, 1 = active
   void* reserve_granule_ptr = nullptr;
+  // ABA epoch snapshot of the reserved granule taken by lwarx/ldarx. Lives in the guest context
+  // (never host TLS) so it survives guest fiber migration across host threads.
+  std::uint64_t reserve_epoch = 0U;
+  // Nonzero while a fault-safe C++ runtime helper (e.g. stwcx./lwarx helpers that hold no host
+  // locks other than the published reservation granule) touches guest memory on behalf of JIT
+  // code. Lets the signal handler siglongjmp out of such helpers without leaking host locks.
+  std::uint32_t host_fault_guard = 0U;
+  std::uint32_t reserve_pad = 0U;
 
   // ---- Cache Lines 4..5: Scalar IEEE-754 FPU registers (256 bytes) ----
   alignas(128) double f[num_fprs]{};
@@ -287,6 +300,17 @@ static_assert(sizeof(PPCContext::v) == 2048U);
 [[nodiscard]] constexpr std::size_t OffsetOfReserveGranulePtr() noexcept {
   return offsetof(PPCContext, reserve_granule_ptr);
 }
+
+[[nodiscard]] constexpr std::size_t OffsetOfReserveEpoch() noexcept {
+  return offsetof(PPCContext, reserve_epoch);
+}
+
+[[nodiscard]] constexpr std::size_t OffsetOfHostFaultGuard() noexcept {
+  return offsetof(PPCContext, host_fault_guard);
+}
+
+static_assert(OffsetOfHostFaultGuard() < offsetof(PPCContext, f),
+              "Reservation state must stay inside cache line 3");
 
 // Sanity check ARM64 single-instruction unsigned scaled immediate offset bounds.
 static_assert(OffsetOfVr(num_vrs - 1U) < 65520U);

@@ -33,9 +33,13 @@ constexpr std::array<CandidateOffset, 5> k_candidate_offsets = {{
 
 class DiscImageFile final : public VfsFile {
  public:
-  DiscImageFile(const DiscImageDevice* device, VfsEntry* entry, std::uint64_t data_offset,
+  DiscImageFile(std::shared_ptr<VfsDevice> device_owner, const DiscImageDevice* device,
+                std::shared_ptr<VfsEntry> entry_owner, VfsEntry* entry, std::uint64_t data_offset,
                 std::uint64_t file_size, VfsFileAccess access) noexcept
-      : VfsFile(entry, access), device_(device), data_offset_(data_offset), file_size_(file_size) {}
+      : VfsFile(entry, std::move(entry_owner), std::move(device_owner), access),
+        device_(device),
+        data_offset_(data_offset),
+        file_size_(file_size) {}
 
   VfsStatus ReadSync(std::span<std::byte> buffer, std::uint64_t byte_offset,
                      std::size_t* out_bytes_read) override {
@@ -93,7 +97,10 @@ class DiscImageEntry final : public VfsEntry {
       return VfsStatus::kReadOnly;
     }
     if (out_file != nullptr) {
-      *out_file = std::make_unique<DiscImageFile>(disc_device_, this, data_offset_, size(), access);
+      std::shared_ptr<VfsDevice> dev_owner =
+          (disc_device_ != nullptr) ? disc_device_->shared_self() : std::shared_ptr<VfsDevice>{};
+      *out_file = std::make_unique<DiscImageFile>(std::move(dev_owner), disc_device_, shared_self(),
+                                                  this, data_offset_, size(), access);
     }
     return VfsStatus::kSuccess;
   }
@@ -101,7 +108,7 @@ class DiscImageEntry final : public VfsEntry {
   void PopulateFromNode(const detail::GdfxNode& node) {
     for (const auto& child_node : node.children) {
       std::string child_path = detail::JoinRelativePath(path(), child_node->name);
-      auto child_entry = std::make_unique<DiscImageEntry>(
+      auto child_entry = std::make_shared<DiscImageEntry>(
           disc_device_, this, std::move(child_path), child_node->data_offset, child_node->size,
           child_node->attributes, child_node->timestamp);
       DiscImageEntry* child_raw = child_entry.get();
@@ -141,7 +148,7 @@ VfsStatus DiscImageDevice::Mount() {
   image_size_ = 0U;
   volume_timestamp_ = 0U;
 
-  detail::UniqueFd fd(::open(host_path_.c_str(), O_RDONLY));
+  detail::UniqueFd fd(::open(host_path_.c_str(), O_RDONLY | O_CLOEXEC));
   if (!fd) {
     return VfsStatus::kNotFound;
   }
@@ -205,7 +212,7 @@ VfsStatus DiscImageDevice::Mount() {
   volume_timestamp_ = descriptor.creation_timestamp;
   detected_format_ = matched_format;
 
-  auto root_entry = std::make_unique<DiscImageEntry>(
+  auto root_entry = std::make_shared<DiscImageEntry>(
       this, nullptr, "", matched_offset, 0ULL, VfsAttributes::kDirectory | VfsAttributes::kReadOnly,
       volume_timestamp_);
   root_entry->PopulateFromNode(*root_node);

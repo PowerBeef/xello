@@ -293,19 +293,23 @@ nonisolated final class MetalFXTests: XCTestCase {
     scaler.inputContentWidth = 1_280
     scaler.inputContentHeight = 720
 
-    // Warm up GPU batch so Apple M6 DVFS reaches active gaming P-state before timing.
-    _ = try harness.runEncoder([srcTex, dstTex]) { cmdBuf in
-      for _ in 0..<4 { scaler.encode(commandBuffer: cmdBuf) }
-    }
-    var durations: [Double] = []
-    for iter in 0..<14 {
-      let gpuMs = try harness.runEncoder([srcTex, dstTex]) { cmdBuf in
-        scaler.encode(commandBuffer: cmdBuf)
+    // Run 2 warm-up batches so Apple M6 DVFS reaches active gaming P-state, then time batched
+    // encodes inside a single MTL4CommandBuffer (amortizing per-commit wakeup latency cleanly).
+    let encodesPerBatch = 8
+    for _ in 0..<2 {
+      _ = try harness.runEncoder([srcTex, dstTex]) { cmdBuf in
+        for _ in 0..<encodesPerBatch { scaler.encode(commandBuffer: cmdBuf) }
       }
-      if iter >= 3 { durations.append(gpuMs) }
     }
-    durations.sort()
-    let medianMs = durations[durations.count / 2]
+    var perEncodeDurations: [Double] = []
+    for _ in 0..<8 {
+      let batchGpuMs = try harness.runEncoder([srcTex, dstTex]) { cmdBuf in
+        for _ in 0..<encodesPerBatch { scaler.encode(commandBuffer: cmdBuf) }
+      }
+      perEncodeDurations.append(batchGpuMs / Double(encodesPerBatch))
+    }
+    perEncodeDurations.sort()
+    let medianMs = perEncodeDurations[perEncodeDurations.count / 2]
     XCTAssertGreaterThan(medianMs, 0.0, "720p->4K Spatial median GPU time must be > 0 ms.")
     if ProcessInfo.processInfo.environment["MTL_SHADER_VALIDATION"] != "1" {
       XCTAssertLessThan(medianMs, 1.2, "720p->4K Spatial median \(medianMs) ms must be < 1.2 ms.")

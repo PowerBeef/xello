@@ -22,9 +22,8 @@ bool XNotifyListener::Initialize(std::uint64_t mask, std::uint32_t max_version) 
     max_version_ = max_version;
     notifications_.clear();
   }
-  if (kernel_state_ != nullptr && !registered_) {
+  if (kernel_state_ != nullptr && !registered_.exchange(true, std::memory_order_acq_rel)) {
     kernel_state_->RegisterNotifyListener(this);
-    registered_ = true;
   }
   return true;
 }
@@ -89,9 +88,8 @@ void XNotifyListener::OnAllHandlesClosed() {
 }
 
 void XNotifyListener::UnregisterFromKernel() {
-  if (registered_ && kernel_state_ != nullptr) {
+  if (registered_.exchange(false, std::memory_order_acq_rel) && kernel_state_ != nullptr) {
     kernel_state_->UnregisterNotifyListener(this);
-    registered_ = false;
   }
 }
 

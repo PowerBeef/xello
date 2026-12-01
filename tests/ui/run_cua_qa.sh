@@ -938,6 +938,7 @@ def find_identifier_in_snapshot(state: dict, identifier: str):
     """Locate an accessibilityIdentifier in elements, observations, or tree_markdown.
 
     Returns (found: bool, element_token: Optional[str]).
+    Prioritizes exact AXIdentifier matches across all rows before any fallback checks.
     """
     snapshot_id = state.get("snapshot_id")
 
@@ -955,10 +956,18 @@ def find_identifier_in_snapshot(state: dict, identifier: str):
                     if not tok and snapshot_id and row.get("element_index") is not None:
                         tok = f"{snapshot_id}:{row['element_index']}"
                     return True, tok
-            # Secondary match if the driver surfaces AXIdentifier inside label/description/help
+
+    pattern = re.compile(r"(?<![A-Za-z0-9_.-])" + re.escape(identifier) + r"(?![A-Za-z0-9_.-])")
+    for bucket in ("elements", "observations"):
+        rows = state.get(bucket) or []
+        if not isinstance(rows, list):
+            continue
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
             for key in ("label", "title", "description", "help", "value"):
                 val = row.get(key)
-                if isinstance(val, str) and identifier in val:
+                if isinstance(val, str) and pattern.search(val):
                     tok = row.get("element_token")
                     if not tok and snapshot_id and row.get("element_index") is not None:
                         tok = f"{snapshot_id}:{row['element_index']}"
@@ -966,7 +975,6 @@ def find_identifier_in_snapshot(state: dict, identifier: str):
 
     md = state.get("tree_markdown") or ""
     if isinstance(md, str) and md:
-        pattern = re.compile(r"(?<![A-Za-z0-9_.-])" + re.escape(identifier) + r"(?![A-Za-z0-9_.-])")
         for line in md.splitlines():
             if pattern.search(line):
                 m = re.search(r"\[(\d+)\]", line)
@@ -1195,7 +1203,7 @@ def scenario_03(rec):
     swid = int(settings_win["window_id"])
     move_window_to_agent_display(pid, swid, 620, 520)
 
-    # Graphics tab
+    # Graphics tab (assert inner controls including Sprint #1 readbackModePicker & resolutionScalePicker)
     click_by_identifier(pid, swid, "settings.tab.graphics", "03_tab_graphics")
     _, shot_g = wait_for_assertions(
         pid,
@@ -1205,16 +1213,25 @@ def scenario_03(rec):
             "settings.tab.graphics",
             "settings.upscalerPicker",
             "settings.edramModePicker",
+            "settings.readbackModePicker",
+            "settings.resolutionScalePicker",
             "settings.hdrToggle",
         ],
     )
     rec["screenshots"].append(shot_g)
     rec["checks"].append({"check": "settings.tab.graphics", "status": "passed"})
 
-    # Audio tab
+    # Audio tab (assert tab-specific inner controls, not just the tab bar label)
     click_by_identifier(pid, swid, "settings.tab.audio", "03_tab_audio")
     _, shot_a = wait_for_assertions(
-        pid, swid, "03_settings_audio", present_all=["settings.tab.audio"]
+        pid,
+        swid,
+        "03_settings_audio",
+        present_all=[
+            "settings.tab.audio",
+            "settings.audioForceStereoToggle",
+            "settings.audioMuteToggle",
+        ],
     )
     rec["screenshots"].append(shot_a)
     rec["checks"].append({"check": "settings.tab.audio", "status": "passed"})
@@ -1225,15 +1242,28 @@ def scenario_03(rec):
         pid,
         swid,
         "03_settings_input",
-        present_all=["settings.tab.input", "settings.guideButtonSettings"],
+        present_all=[
+            "settings.tab.input",
+            "settings.rumbleToggle",
+            "settings.guideButtonSettings",
+        ],
     )
     rec["screenshots"].append(shot_i)
     rec["checks"].append({"check": "settings.tab.input", "status": "passed"})
 
-    # System tab
+    # System tab (assert Sprint #1 licenseMaskPicker + AOT/shader cache controls)
     click_by_identifier(pid, swid, "settings.tab.system", "03_tab_system")
     _, shot_s = wait_for_assertions(
-        pid, swid, "03_settings_system", present_all=["settings.tab.system"]
+        pid,
+        swid,
+        "03_settings_system",
+        present_all=[
+            "settings.tab.system",
+            "settings.aotCacheToggle",
+            "settings.shaderCacheToggle",
+            "settings.licenseMaskPicker",
+            "settings.clearAotCacheButton",
+        ],
     )
     rec["screenshots"].append(shot_s)
     rec["checks"].append({"check": "settings.tab.system", "status": "passed"})
@@ -1364,13 +1394,21 @@ def scenario_06(rec):
         {"target": {"kind": "window", "pid": pid, "window_id": wid}, "keys": ["cmd", "q"]},
     )
     deadline = time.monotonic() + 8.0
+    process_exited = False
     while time.monotonic() < deadline:
-        if not list_app_windows(pid):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            process_exited = True
             break
+        except PermissionError:
+            pass
         time.sleep(0.25)
     remaining = list_app_windows(pid)
     if remaining:
         raise AssertionError(f"Expected 0 remaining windows after Cmd+Q, found {len(remaining)}")
+    if not process_exited:
+        raise AssertionError(f"Expected process pid={pid} to exit cleanly after Cmd+Q")
     persist_live_state(None, None)
     rec["checks"].append({"check": "clean_app_quit", "status": "passed"})
 

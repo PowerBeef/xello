@@ -250,6 +250,7 @@ bool EmitFpuInstruction(PpcEmitContext& ctx, const DecodedInstr& instr) {
       hir::HIRValue* updated = b.Or(b.And(ctx.LoadFpscr(), b.LoadConstantUint32(clear_mask)),
                                     b.LoadConstantUint32(imm_bits));
       ctx.StoreFpscr(updated);
+      b.CallExtern(ppc_internal_sync_fpcr_extern_id, hir::CallFlags::kNone);
       if (instr.rc_bit) {
         ctx.UpdateCr1FromFpscr();
       }
@@ -269,6 +270,7 @@ bool EmitFpuInstruction(PpcEmitContext& ctx, const DecodedInstr& instr) {
       hir::HIRValue* updated = b.Or(b.And(cur, b.LoadConstantUint32(~bit_mask)),
                                     b.And(src32, b.LoadConstantUint32(bit_mask)));
       ctx.StoreFpscr(updated);
+      b.CallExtern(ppc_internal_sync_fpcr_extern_id, hir::CallFlags::kNone);
       if (instr.rc_bit) {
         ctx.UpdateCr1FromFpscr();
       }
@@ -278,6 +280,7 @@ bool EmitFpuInstruction(PpcEmitContext& ctx, const DecodedInstr& instr) {
       const std::uint32_t host_bit = 31U - (instr.rd & 31U);
       const std::uint32_t mask = ~(1U << host_bit);
       ctx.StoreFpscr(b.And(ctx.LoadFpscr(), b.LoadConstantUint32(mask)));
+      b.CallExtern(ppc_internal_sync_fpcr_extern_id, hir::CallFlags::kNone);
       if (instr.rc_bit) {
         ctx.UpdateCr1FromFpscr();
       }
@@ -287,6 +290,7 @@ bool EmitFpuInstruction(PpcEmitContext& ctx, const DecodedInstr& instr) {
       const std::uint32_t host_bit = 31U - (instr.rd & 31U);
       const std::uint32_t mask = 1U << host_bit;
       ctx.StoreFpscr(b.Or(ctx.LoadFpscr(), b.LoadConstantUint32(mask)));
+      b.CallExtern(ppc_internal_sync_fpcr_extern_id, hir::CallFlags::kNone);
       if (instr.rc_bit) {
         ctx.UpdateCr1FromFpscr();
       }

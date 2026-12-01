@@ -105,6 +105,9 @@ struct CachedTextureEntry {
   std::uint32_t mip_crc32 = 0U;
   std::uint64_t base_epoch_sum = 0U;
   std::uint64_t mip_epoch_sum = 0U;
+  std::uint64_t base_gpu_epoch_sum = 0U;
+  std::uint64_t mip_gpu_epoch_sum = 0U;
+  bool crc_valid = true;
   bool pending_gpu_upload = false;
   std::uint64_t last_used_seq = 0U;
   std::uint64_t last_used_fence = 0U;
@@ -346,11 +349,18 @@ struct TextureCache::Impl {
   // Reusable staging buffer for BC1-BC5 & 1D untile -> copyFromBuffer:toTexture:.
   id<MTLBuffer> linear_staging_buf = nil;
   std::size_t linear_staging_bytes = 0U;
+  std::uint64_t linear_staging_last_used_fence = 0U;
 
   // Per-4 KiB physical page monotonic dirty epoch table (512 KiB).
   // Preserves exact invalidation across multiple textures sharing the same 4 KiB physical page
   // even after DirtyTracker::ConsumeDirtyPagesInRange() atomically clears 0 -> 1 via SWPALB.
   std::array<std::uint32_t, xello::memory::physical_page_count_4k> page_write_epochs{};
+
+  // Per-4 KiB physical page monotonic GPU write epoch table (512 KiB).
+  // Bumped whenever an async GPU operation (eDRAM resolve, ROV resolve, MEMEXPORT) writes into
+  // guest physical RAM so ValidateEntryNeedsUpload bypasses CPU FEAT_CRC32 skip (avoiding stale
+  // CPU reads / CPU-GPU races before GPU fence completion).
+  std::array<std::uint32_t, xello::memory::physical_page_count_4k> gpu_write_epochs{};
 
   std::unordered_map<TextureCacheKey, CachedTextureEntry, TextureCacheKeyHash> textures;
   std::unordered_map<SamplerKey, id<MTLSamplerState>, SamplerKeyHash> samplers;
@@ -402,8 +412,9 @@ struct TextureCache::Impl {
     @autoreleasepool {
       id<MTLDevice> device = context->impl()->device;
       if (linear_staging_buf != nil) {
-        context->impl()->RemoveResidentAllocation(linear_staging_buf);
+        context->impl()->RetireAllocation(linear_staging_buf, linear_staging_last_used_fence);
         linear_staging_buf = nil;
+        linear_staging_last_used_fence = 0U;
       }
       const std::size_t alloc_bytes = xello::base::AlignUp(
           std::max(needed_bytes, k_min_staging_bytes), static_cast<std::size_t>(4096U));
@@ -421,14 +432,35 @@ struct TextureCache::Impl {
     }
   }
 
+  [[nodiscard]] std::uint64_t SumGpuWriteEpochs(std::uint32_t phys_addr,
+                                                std::uint32_t byte_len) const noexcept {
+    if (byte_len == 0U) {
+      return 0U;
+    }
+    const auto start = static_cast<std::uint64_t>(phys_addr & xello::memory::physical_address_mask);
+    const std::uint64_t end =
+        std::min<std::uint64_t>(start + byte_len, xello::memory::physical_ram_size);
+    if (start >= end) {
+      return 0U;
+    }
+    const auto first_page =
+        static_cast<std::uint32_t>(start >> xello::memory::guest_page_shift_4k);
+    const auto last_page =
+        static_cast<std::uint32_t>((end - 1ULL) >> xello::memory::guest_page_shift_4k);
+    std::uint64_t sum = 0U;
+    for (std::uint32_t p = first_page; p <= last_page; ++p) {
+      sum += gpu_write_epochs[p];
+    }
+    return sum;
+  }
+
   // Consumes dirty pages in [phys_addr, phys_addr + byte_len) via SWPALB (0 -> 1), increments
   // per-page monotonic write epochs, and returns the range's current epoch sum.
   std::uint64_t SyncAndSumEpochs(std::uint32_t phys_addr, std::uint32_t byte_len) noexcept {
     if (byte_len == 0U || memory == nullptr || !memory->IsInitialized()) {
       return 0U;
     }
-    const std::uint64_t start =
-        static_cast<std::uint64_t>(phys_addr & xello::memory::physical_address_mask);
+    const auto start = static_cast<std::uint64_t>(phys_addr & xello::memory::physical_address_mask);
     const std::uint64_t end =
         std::min<std::uint64_t>(start + byte_len, xello::memory::physical_ram_size);
     if (start >= end) {
@@ -441,9 +473,9 @@ struct TextureCache::Impl {
         [&](std::uint32_t page_idx) noexcept { ++page_write_epochs[page_idx]; });
     stats.dirty_pages_consumed += consumed;
 
-    const std::uint32_t first_page =
+    const auto first_page =
         static_cast<std::uint32_t>(start >> xello::memory::guest_page_shift_4k);
-    const std::uint32_t last_page =
+    const auto last_page =
         static_cast<std::uint32_t>((end - 1ULL) >> xello::memory::guest_page_shift_4k);
     std::uint64_t sum = 0U;
     for (std::uint32_t p = first_page; p <= last_page; ++p) {
@@ -457,8 +489,7 @@ struct TextureCache::Impl {
     if (byte_len == 0U || memory == nullptr || !memory->IsInitialized()) {
       return 0U;
     }
-    const std::uint64_t start =
-        static_cast<std::uint64_t>(phys_addr & xello::memory::physical_address_mask);
+    const auto start = static_cast<std::uint64_t>(phys_addr & xello::memory::physical_address_mask);
     const std::uint64_t clamped =
         std::min<std::uint64_t>(byte_len, xello::memory::physical_ram_size - start);
     if (clamped == 0U) {
@@ -478,15 +509,24 @@ struct TextureCache::Impl {
     return (key.base_address + layout.base_level_bytes) & xello::memory::physical_address_mask;
   }
 
-  // Validates a cached entry against the 4 KiB dirty table + FEAT_CRC32.
+  // Validates a cached entry against async GPU write epochs + 4 KiB dirty table + FEAT_CRC32.
   // Returns true if the GPU texture MUST be re-untiled; false if clean or CRC-unchanged.
   bool ValidateEntryNeedsUpload(CachedTextureEntry& entry, bool* out_crc_skipped) noexcept {
     const std::uint64_t t0 = xello::base::QueryHostUptimeNs();
     *out_crc_skipped = false;
 
+    const std::uint32_t mip_base = EffectiveMipChainBase(entry.key, entry.layout);
+    const std::uint64_t base_gpu_epoch =
+        SumGpuWriteEpochs(entry.key.base_address, entry.layout.base_level_bytes);
+    const std::uint64_t mip_gpu_epoch =
+        (entry.layout.mip_chain_bytes > 0U)
+            ? SumGpuWriteEpochs(mip_base, entry.layout.mip_chain_bytes)
+            : 0U;
+    const bool gpu_epoch_changed =
+        (base_gpu_epoch != entry.base_gpu_epoch_sum) || (mip_gpu_epoch != entry.mip_gpu_epoch_sum);
+
     const std::uint64_t base_epoch =
         SyncAndSumEpochs(entry.key.base_address, entry.layout.base_level_bytes);
-    const std::uint32_t mip_base = EffectiveMipChainBase(entry.key, entry.layout);
     const std::uint64_t mip_epoch = (entry.layout.mip_chain_bytes > 0U)
                                         ? SyncAndSumEpochs(mip_base, entry.layout.mip_chain_bytes)
                                         : 0U;
@@ -495,7 +535,19 @@ struct TextureCache::Impl {
         (base_epoch != entry.base_epoch_sum) || (mip_epoch != entry.mip_epoch_sum);
     bool needs_upload = entry.pending_gpu_upload;
 
-    if (epoch_changed) {
+    if (gpu_epoch_changed) {
+      // Async GPU write (eDRAM resolve / ROV resolve / MEMEXPORT) touched guest RAM pages for
+      // this texture. Bypass CPU FEAT_CRC32 completely so we neither read stale pre-resolve RAM
+      // nor race the GPU timeline, and mark the cached CPU digest invalid until a later CPU write.
+      entry.base_gpu_epoch_sum = base_gpu_epoch;
+      entry.mip_gpu_epoch_sum = mip_gpu_epoch;
+      entry.base_epoch_sum = base_epoch;
+      entry.mip_epoch_sum = mip_epoch;
+      entry.crc_valid = false;
+      entry.pending_gpu_upload = true;
+      needs_upload = true;
+      ++stats.gpu_write_invalidations;
+    } else if (epoch_changed) {
       const std::uint32_t new_base_crc =
           ComputeGuestRangeCrc32(entry.key.base_address, entry.layout.base_level_bytes);
       const std::uint32_t new_mip_crc =
@@ -505,11 +557,12 @@ struct TextureCache::Impl {
       entry.base_epoch_sum = base_epoch;
       entry.mip_epoch_sum = mip_epoch;
 
-      const bool content_changed =
-          (new_base_crc != entry.base_crc32) || (new_mip_crc != entry.mip_crc32);
+      const bool content_changed = !entry.crc_valid || (new_base_crc != entry.base_crc32) ||
+                                   (new_mip_crc != entry.mip_crc32);
       if (content_changed || EffectiveClearMemoryPageState()) {
         entry.base_crc32 = new_base_crc;
         entry.mip_crc32 = new_mip_crc;
+        entry.crc_valid = true;
         entry.pending_gpu_upload = true;
         needs_upload = true;
       } else if (!needs_upload) {
@@ -574,10 +627,11 @@ struct TextureCache::Impl {
                                     const TextureCacheKey* protect_key) {
     std::size_t evicted = 0U;
     const std::uint64_t completed = context->CompletedFenceValue();
+    const std::uint64_t submitted = context->LastSubmittedFenceValue();
 
     while (resident_bytes > target_bytes || textures.size() >= config.max_cached_textures) {
       auto candidate = textures.end();
-      // Prefer evicting entries already retired on the GPU timeline.
+      // Pass 1: prefer evicting entries already retired on the GPU timeline.
       for (auto it = textures.begin(); it != textures.end(); ++it) {
         if (protect_key != nullptr && it->first == *protect_key) {
           continue;
@@ -590,7 +644,27 @@ struct TextureCache::Impl {
         }
       }
 
-      // If all non-protected entries are still in-flight, wait for the oldest one to retire.
+      // Pass 2: evict already-submitted (previous-frame) entries via the fence-tagged deferred
+      // retirement queue with ZERO CPU stall.
+      if (candidate == textures.end()) {
+        for (auto it = textures.begin(); it != textures.end(); ++it) {
+          if (protect_key != nullptr && it->first == *protect_key) {
+            continue;
+          }
+          if (it->second.last_used_fence <= submitted) {
+            if (candidate == textures.end() ||
+                it->second.last_used_seq < candidate->second.last_used_seq) {
+              candidate = it;
+            }
+          }
+        }
+      }
+
+      // Pass 3: if cache capacity / byte budget is still exceeded by entries referenced in the
+      // current uncommitted frame, evict the oldest non-protected entry WITHOUT blocking or calling
+      // WaitForFence (eliminating the 2,000 ms uncommitted-fence self-deadlock!). Its MTLTexture
+      // residency and MTLTextureViewPool slot remain alive inside Metal4Context's fence-tagged
+      // DeferredRetirementQueue until `completed_fence >= retire_fence`.
       if (candidate == textures.end()) {
         for (auto it = textures.begin(); it != textures.end(); ++it) {
           if (protect_key != nullptr && it->first == *protect_key) {
@@ -604,15 +678,14 @@ struct TextureCache::Impl {
         if (candidate == textures.end()) {
           break;
         }
-        if (candidate->second.last_used_fence > completed) {
-          (void)context->WaitForFence(candidate->second.last_used_fence, 2000U);
-        }
       }
 
+      const std::uint64_t retire_fence = candidate->second.last_used_fence;
       if (candidate->second.texture != nil) {
-        context->impl()->RemoveResidentAllocation(candidate->second.texture);
+        context->impl()->RetireAllocation(candidate->second.texture, retire_fence);
       }
-      context->impl()->FreePersistentViewSlot(candidate->second.persistent_view_slot);
+      context->impl()->RetirePersistentViewSlot(candidate->second.persistent_view_slot,
+                                                retire_fence);
       resident_bytes = (resident_bytes >= candidate->second.resident_bytes)
                            ? (resident_bytes - candidate->second.resident_bytes)
                            : 0U;
@@ -645,6 +718,15 @@ struct TextureCache::Impl {
     id<MTL4ArgumentTable> comp_tbl = context->impl()->compute_argument_table;
     id<MTLTextureViewPool> pool = context->impl()->texture_view_pool;
     const std::uint64_t guest_ram_addr = context->GuestRamGpuAddress();
+
+    if (barrier_tracker != nullptr) {
+      std::array<BarrierRecord, 2U> ram_barriers{};
+      const std::size_t ram_count = barrier_tracker->PlanReadBarriers(
+          ResourceDomain::kGuestRam, GpuStage::kDispatch, /*aliased_read=*/false, ram_barriers);
+      for (std::size_t bi = 0U; bi < ram_count; ++bi) {
+        EmitBarrierOnEncoder(comp_enc, ram_barriers[bi]);
+      }
+    }
 
     bool used_blit = false;
 
@@ -726,14 +808,15 @@ struct TextureCache::Impl {
                   destinationLevel:level
                  destinationOrigin:MTLOriginMake(0, 0, 0)];
           used_blit = true;
+          linear_staging_last_used_fence =
+              std::max(linear_staging_last_used_fence, context->LastSubmittedFenceValue() + 1U);
           ++stats.bc_blit_uploads;
 
-          // Prevent WAW on linear_staging_buf across subsequent mip/slice iterations.
-          if ((level + 1U < entry.layout.mip_count) || (slice + 1U < slice_count)) {
-            [comp_enc barrierAfterEncoderStages:MTLStageBlit
-                            beforeEncoderStages:MTLStageDispatch
-                              visibilityOptions:MTL4VisibilityOptionNone];
-          }
+          // Unconditional WAR barrier on linear_staging_buf: another mip/slice OR a subsequent
+          // BC texture uploaded inside the same compute encoder will immediately reuse offset 0.
+          [comp_enc barrierAfterEncoderStages:MTLStageBlit
+                          beforeEncoderStages:MTLStageDispatch
+                            visibilityOptions:MTL4VisibilityOptionNone];
         } else if (fmt_info.decode_mode == DecodeMode::kComputeCtx1 ||
                    fmt_info.decode_mode == DecodeMode::kComputeDxt3A ||
                    fmt_info.decode_mode == DecodeMode::kComputeDxt3AAs1111) {
@@ -902,16 +985,28 @@ struct TextureCache::Impl {
     // Ensure space within the <= 1.5 GiB LRU budget before allocating.
     EvictToBudgetInternal(config.max_cache_bytes, nullptr);
 
-    const std::uint32_t view_slot = context->impl()->AllocatePersistentViewSlot();
+    std::uint32_t view_slot = context->impl()->AllocatePersistentViewSlot();
     if (view_slot == 0U) {
-      // Pool full: evict oldest entry and retry once.
+      // Reclaim any already-completed deferred retirements first, then evict submitted entries.
+      (void)context->DrainCompletedRetirements();
+      view_slot = context->impl()->AllocatePersistentViewSlot();
+    }
+    if (view_slot == 0U) {
       EvictToBudgetInternal(resident_bytes > 0U ? (resident_bytes - 1U) : 0U, nullptr);
-      const std::uint32_t retry_slot = context->impl()->AllocatePersistentViewSlot();
-      if (retry_slot == 0U) {
-        return nullptr;
+      (void)context->DrainCompletedRetirements();
+      view_slot = context->impl()->AllocatePersistentViewSlot();
+    }
+    if (view_slot == 0U) {
+      // Wait ONLY for already-submitted work (never an uncommitted current-frame fence).
+      const std::uint64_t submitted = context->LastSubmittedFenceValue();
+      if (submitted > context->CompletedFenceValue()) {
+        (void)context->WaitForFence(submitted, 2000U);
+        (void)context->DrainCompletedRetirements();
+        view_slot = context->impl()->AllocatePersistentViewSlot();
       }
-      return CreateCachedEntryWithSlot(key, layout, fmt_info, host_fmt, host_type, is_bc || is_1d,
-                                       retry_slot, swizzle_word, min_lod);
+    }
+    if (view_slot == 0U) {
+      return nullptr;
     }
 
     return CreateCachedEntryWithSlot(key, layout, fmt_info, host_fmt, host_type, is_bc || is_1d,
@@ -980,16 +1075,29 @@ struct TextureCache::Impl {
       entry.default_swizzle_word = swizzle_word;
       entry.default_min_lod = clamped_lod;
       entry.resident_bytes = alloc_bytes;
-      entry.base_epoch_sum = SyncAndSumEpochs(key.base_address, layout.base_level_bytes);
       const std::uint32_t mip_base = EffectiveMipChainBase(key, layout);
+      entry.base_gpu_epoch_sum = SumGpuWriteEpochs(key.base_address, layout.base_level_bytes);
+      entry.mip_gpu_epoch_sum =
+          (layout.mip_chain_bytes > 0U) ? SumGpuWriteEpochs(mip_base, layout.mip_chain_bytes) : 0U;
+      entry.base_epoch_sum = SyncAndSumEpochs(key.base_address, layout.base_level_bytes);
       entry.mip_epoch_sum =
           (layout.mip_chain_bytes > 0U) ? SyncAndSumEpochs(mip_base, layout.mip_chain_bytes) : 0U;
-      entry.base_crc32 = ComputeGuestRangeCrc32(key.base_address, layout.base_level_bytes);
-      entry.mip_crc32 = (layout.mip_chain_bytes > 0U)
-                            ? ComputeGuestRangeCrc32(mip_base, layout.mip_chain_bytes)
-                            : 0U;
+      if (entry.base_gpu_epoch_sum != 0U || entry.mip_gpu_epoch_sum != 0U) {
+        // Pages were written by an async GPU resolve/MEMEXPORT; skip CPU CRC read to avoid
+        // racing in-flight GPU writes until a subsequent CPU write dirties the pages.
+        entry.base_crc32 = 0U;
+        entry.mip_crc32 = 0U;
+        entry.crc_valid = false;
+      } else {
+        entry.base_crc32 = ComputeGuestRangeCrc32(key.base_address, layout.base_level_bytes);
+        entry.mip_crc32 = (layout.mip_chain_bytes > 0U)
+                              ? ComputeGuestRangeCrc32(mip_base, layout.mip_chain_bytes)
+                              : 0U;
+        entry.crc_valid = true;
+      }
       entry.pending_gpu_upload = true;
       entry.last_used_seq = ++lru_seq;
+      entry.last_used_fence = context->LastSubmittedFenceValue() + 1U;
 
       resident_bytes += alloc_bytes;
       const auto [it, inserted] = textures.emplace(key, std::move(entry));
@@ -1028,7 +1136,9 @@ bool TextureCache::Initialize(Metal4Context* context, xello::memory::Memory* mem
     impl_->stats = TextureCacheStats{};
     impl_->resident_bytes = 0U;
     impl_->lru_seq = 0U;
+    impl_->linear_staging_last_used_fence = 0U;
     impl_->page_write_epochs.fill(0U);
+    impl_->gpu_write_epochs.fill(0U);
 
     // Expose typed CVar `gpu.clear_memory_page_state` (Phase 5 spec).
     impl_->cvar_clear_page_state = xello::base::CVarRegistry::Instance().Register<bool>(
@@ -1124,18 +1234,22 @@ void TextureCache::Shutdown() {
       for (auto& [key, entry] : impl_->textures) {
         (void)key;
         if (entry.texture != nil) {
-          impl_->context->impl()->RemoveResidentAllocation(entry.texture);
+          impl_->context->impl()->RetireAllocation(entry.texture, entry.last_used_fence);
         }
-        impl_->context->impl()->FreePersistentViewSlot(entry.persistent_view_slot);
+        impl_->context->impl()->RetirePersistentViewSlot(entry.persistent_view_slot,
+                                                         entry.last_used_fence);
       }
       if (impl_->linear_staging_buf != nil) {
-        impl_->context->impl()->RemoveResidentAllocation(impl_->linear_staging_buf);
+        impl_->context->impl()->RetireAllocation(impl_->linear_staging_buf,
+                                                 impl_->linear_staging_last_used_fence);
       }
+      (void)impl_->context->DrainCompletedRetirements();
     }
     impl_->textures.clear();
     impl_->samplers.clear();
     impl_->linear_staging_buf = nil;
     impl_->linear_staging_bytes = 0U;
+    impl_->linear_staging_last_used_fence = 0U;
     impl_->resident_bytes = 0U;
     impl_->untile_blocks_pso = nil;
     impl_->untile_2d_pso = nil;
@@ -1169,6 +1283,24 @@ bool TextureCache::NeedsComputeUpload(const TextureFetchConstant& tfc) {
   return impl_->ValidateEntryNeedsUpload(it->second, &crc_skipped);
 }
 
+void TextureCache::MarkGpuWrittenRange(std::uint32_t phys_addr, std::uint32_t byte_len) noexcept {
+  if (!impl_ || byte_len == 0U) {
+    return;
+  }
+  const auto start = static_cast<std::uint64_t>(phys_addr & xello::memory::physical_address_mask);
+  const std::uint64_t end =
+      std::min<std::uint64_t>(start + byte_len, xello::memory::physical_ram_size);
+  if (start >= end) {
+    return;
+  }
+  const auto first_page = static_cast<std::uint32_t>(start >> xello::memory::guest_page_shift_4k);
+  const auto last_page =
+      static_cast<std::uint32_t>((end - 1ULL) >> xello::memory::guest_page_shift_4k);
+  for (std::uint32_t p = first_page; p <= last_page; ++p) {
+    ++impl_->gpu_write_epochs[p];
+  }
+}
+
 TextureResolveResult TextureCache::ResolveTexture(const TextureFetchConstant& tfc,
                                                   Metal4BarrierTracker* barrier_tracker,
                                                   std::uint64_t current_fence) {
@@ -1179,7 +1311,7 @@ TextureResolveResult TextureCache::ResolveTexture(const TextureFetchConstant& tf
 
   const TextureCacheKey key = BuildCacheKey(tfc);
   const std::uint32_t swizzle_word = tfc.swizzle();
-  const float min_lod = static_cast<float>(tfc.mip_min_level());
+  const auto min_lod = static_cast<float>(tfc.mip_min_level());
 
   auto it = impl_->textures.find(key);
   bool need_upload = false;
@@ -1211,9 +1343,6 @@ TextureResolveResult TextureCache::ResolveTexture(const TextureFetchConstant& tf
     }
     if (barrier_tracker != nullptr) {
       barrier_tracker->BeginEncoder(EncoderDomain::kCompute);
-      const BarrierRecord ram_barrier =
-          barrier_tracker->PlanReadBarrier(ResourceDomain::kGuestRam, GpuStage::kDispatch);
-      EmitBarrierOnEncoder(comp_enc, ram_barrier);
     }
     const bool ok = impl_->EncodeUploadEntry(*entry, comp_enc, barrier_tracker);
     [comp_enc endEncoding];
@@ -1262,10 +1391,12 @@ void TextureCache::ClearAll() {
   for (auto& [key, entry] : impl_->textures) {
     (void)key;
     if (entry.texture != nil) {
-      impl_->context->impl()->RemoveResidentAllocation(entry.texture);
+      impl_->context->impl()->RetireAllocation(entry.texture, entry.last_used_fence);
     }
-    impl_->context->impl()->FreePersistentViewSlot(entry.persistent_view_slot);
+    impl_->context->impl()->RetirePersistentViewSlot(entry.persistent_view_slot,
+                                                     entry.last_used_fence);
   }
+  (void)impl_->context->DrainCompletedRetirements();
   impl_->textures.clear();
   impl_->resident_bytes = 0U;
   impl_->stats.cached_texture_count = 0U;
@@ -1314,7 +1445,7 @@ BoundTextureHandle ResolveTextureBindingInternal(TextureCache& cache,
 
   const TextureCacheKey key = BuildCacheKey(tfc);
   const std::uint32_t swizzle_word = tfc.swizzle();
-  const float min_lod = static_cast<float>(tfc.mip_min_level());
+  const auto min_lod = static_cast<float>(tfc.mip_min_level());
 
   auto it = impl->textures.find(key);
   bool need_upload = false;

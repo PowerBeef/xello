@@ -21,6 +21,7 @@
 #include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 // Strict subsystem boundary: xello-kernel NEVER includes Metal, CoreAudio, or GameController
@@ -147,7 +148,7 @@ class KernelState {
     return next_hw_thread_.fetch_add(1U, std::memory_order_relaxed) % max_hardware_threads;
   }
 
-  void RegisterThread(XThread* thread);
+  bool RegisterThread(XThread* thread);
   void UnregisterThread(std::uint32_t thread_id);
   [[nodiscard]] ObjectRef<XThread> GetThreadById(std::uint32_t thread_id) const;
   [[nodiscard]] std::vector<ObjectRef<XThread>> GetAllThreads() const;
@@ -184,7 +185,16 @@ class KernelState {
 
   // Title/process metadata & clean termination request.
   [[nodiscard]] XexModule* executable_module() const noexcept { return executable_module_; }
-  void set_executable_module(XexModule* module) noexcept { executable_module_ = module; }
+  void set_executable_module(XexModule* module) noexcept;
+
+  // Registered KeTimeStampBundle guest VA (updated dynamically from GuestClock).
+  [[nodiscard]] std::uint32_t ke_timestamp_bundle_guest_addr() const noexcept {
+    return ke_timestamp_bundle_guest_addr_.load(std::memory_order_acquire);
+  }
+  void set_ke_timestamp_bundle_guest_addr(std::uint32_t guest_addr) noexcept {
+    ke_timestamp_bundle_guest_addr_.store(guest_addr, std::memory_order_release);
+  }
+  void RefreshKeTimeStampBundle() noexcept;
 
   [[nodiscard]] std::uint32_t title_id() const noexcept {
     return (executable_module_ != nullptr) ? executable_module_->title_id() : title_id_;
@@ -235,7 +245,9 @@ class KernelState {
   HleThunkDispatcher hle_dispatcher_;
   TlsAllocator tls_allocator_;
 
+  mutable std::mutex kernel_heap_mutex_;
   memory::GuestAllocator kernel_heap_;
+  std::unordered_set<std::uint32_t> live_kernel_allocs_;
   std::uint32_t kernel_heap_base_ = 0U;
   std::uint32_t kernel_heap_size_ = 0U;
 
@@ -257,6 +269,7 @@ class KernelState {
   std::vector<XNotifyListener*> notify_listeners_;
 
   XexModule* executable_module_ = nullptr;
+  std::atomic<std::uint32_t> ke_timestamp_bundle_guest_addr_{0U};
   std::uint32_t title_id_ = 0U;
   std::uint32_t media_id_ = 0U;
   std::atomic<std::uint32_t> process_type_{1U};  // 1 = User/Title process

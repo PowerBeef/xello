@@ -104,10 +104,13 @@ void XamInputGetCapabilitiesEx_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) 
 void XamInputGetState_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t user_index = ArgU32(ctx, 0U);
   const std::uint32_t flags = ArgU32(ctx, 1U);
-  (void)flags;
   const std::uint32_t state_ptr = ArgGuestAddr(ctx, 2U);
   if (state_ptr == 0U || ks.memory() == nullptr || !ks.memory()->IsInitialized()) {
     ReturnU32(ctx, x_error_invalid_parameter);
+    return;
+  }
+  if ((flags & 0x00000003U) != 0U && (flags & input_flag_gamepad) == 0U) {
+    ReturnU32(ctx, x_error_device_not_connected);
     return;
   }
 
@@ -232,7 +235,8 @@ void XamInputRawState_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     return;
   }
   hid::XInputState host_state{};
-  const hid::InputResult res = hid->GetState(user_index, &host_state);
+  const std::uint32_t resolved_user = ResolveInputUserIndex(*hid, user_index);
+  const hid::InputResult res = hid->GetState(resolved_user, &host_state);
   if (res != hid::InputResult::kSuccess) {
     ReturnU32(ctx, static_cast<std::uint32_t>(res));
     return;

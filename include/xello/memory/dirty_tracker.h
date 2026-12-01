@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <memory>
 #include <type_traits>
+#include <utility>
 
 namespace xello::memory {
 
@@ -170,6 +171,43 @@ class ShadowPageTable {
   void StoreAddress(std::uint32_t guest_address, ShadowPageEntry entry) noexcept;
   void SetRange(std::uint32_t first_page, std::uint32_t page_count, ShadowPageEntry entry) noexcept;
 
+  // Atomically applies `transform(ShadowPageEntry&)` to the 4 KiB shadow entry at `page_index`
+  // via a lock-free compare_exchange_weak (acq_rel) CAS loop so concurrent protection updates,
+  // mixed-page flag maintenance, and JIT/AOT SMC marks never drop bits.
+  // If `transform` returns `bool` and returns `false`, the update is aborted without writing.
+  // Returns the prior ShadowPageEntry observed before the update.
+  template <typename Fn>
+  ShadowPageEntry UpdateEntry(std::uint32_t page_index, Fn&& transform) noexcept {
+    if (!entries_ || page_index >= virtual_page_count_4k) {
+      return ShadowPageEntry{};
+    }
+    auto& slot = entries_[page_index];
+    std::uint32_t expected = slot.load(std::memory_order_acquire);
+    for (;;) {
+      ShadowPageEntry current{expected};
+      ShadowPageEntry updated{expected};
+      if constexpr (std::is_same_v<std::invoke_result_t<Fn&, ShadowPageEntry&>, bool>) {
+        if (!transform(updated)) {
+          return current;
+        }
+      } else {
+        transform(updated);
+      }
+      if (updated.raw == expected) {
+        return current;
+      }
+      if (slot.compare_exchange_weak(expected, updated.raw, std::memory_order_acq_rel,
+                                     std::memory_order_acquire)) {
+        return current;
+      }
+    }
+  }
+
+  template <typename Fn>
+  ShadowPageEntry UpdateAddress(std::uint32_t guest_address, Fn&& transform) noexcept {
+    return UpdateEntry(guest_address >> guest_page_shift_4k, std::forward<Fn>(transform));
+  }
+
   // Computes the host-level R/W union across the 4 constituent 4 KiB guest pages inside the
   // 16 KiB host page containing guest_address, and updates their mixed-host-page flags.
   [[nodiscard]] PageAccess ComputeHostPage16KUnion(std::uint32_t guest_address) const noexcept;
@@ -270,13 +308,13 @@ class alignas(cache_line_bytes) DirtyTracker {
     if (length == 0U) {
       return 0U;
     }
-    const std::uint64_t start = static_cast<std::uint64_t>(phys_addr & physical_address_mask);
+    const auto start = static_cast<std::uint64_t>(phys_addr & physical_address_mask);
     const std::uint64_t end = std::min<std::uint64_t>(start + length, physical_ram_size);
     if (start >= end) {
       return 0U;
     }
-    const std::uint32_t first_page = static_cast<std::uint32_t>(start >> page_shift);
-    const std::uint32_t last_page = static_cast<std::uint32_t>((end - 1ULL) >> page_shift);
+    const auto first_page = static_cast<std::uint32_t>(start >> page_shift);
+    const auto last_page = static_cast<std::uint32_t>((end - 1ULL) >> page_shift);
 
     std::uint32_t consumed = 0U;
     for (std::uint32_t page = first_page; page <= last_page; ++page) {

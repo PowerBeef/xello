@@ -8,6 +8,11 @@ nonisolated struct LibraryScanResult: Equatable, Sendable {
   let errors: [LibraryScanError]
 }
 
+nonisolated struct CacheFootprintSnapshot: Equatable, Sendable {
+  let aotBytes: UInt64
+  let shaderBytes: UInt64
+}
+
 nonisolated enum XelloStoragePaths {
   static var applicationSupportDirectory: URL {
     let base =
@@ -59,6 +64,13 @@ nonisolated enum XelloStoragePaths {
     )
   }
 
+  @concurrent
+  static func computeCacheFootprints() async -> CacheFootprintSnapshot {
+    let aot = directorySizeBytes(at: aotCacheDirectory)
+    let shaders = directorySizeBytes(at: shaderCacheDirectory)
+    return CacheFootprintSnapshot(aotBytes: aot, shaderBytes: shaders)
+  }
+
   static func directorySizeBytes(at url: URL) -> UInt64 {
     let fm = FileManager.default
     var isDir: ObjCBool = false
@@ -91,11 +103,17 @@ nonisolated enum XelloStoragePaths {
     environment: [String: String]
   ) -> String? {
     let fm = FileManager.default
+    // Dev fallback relative to source tree when launched from Xcode DerivedData.
+    let devRepoRoot = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
     let candidates: [String] = [
       environment[envKey] ?? "",
       bundle.resourceURL?.appendingPathComponent(folderName, isDirectory: true).path ?? "",
       URL(fileURLWithPath: fm.currentDirectoryPath)
         .appendingPathComponent(folderName, isDirectory: true).path,
+      devRepoRoot.appendingPathComponent(folderName, isDirectory: true).path,
     ]
     for path in candidates where !path.isEmpty {
       var isDir: ObjCBool = false
@@ -131,17 +149,15 @@ nonisolated struct GameLibraryScanner: Sendable {
     userProfilesDir: String,
     lastPlayedDates: [String: Date]
   ) async -> LibraryScanResult {
-    var candidates: [CandidateFile] = []
-    var errors: [LibraryScanError] = []
-
+    // Share a single WalkState across all configured folders so overlapping paths or symlinks
+    // never emit duplicate candidates or fake multi-disc entries (HIGH-6).
+    var walkState = WalkState()
     for folderPath in folderPaths {
-      let collected = Self.collectCandidatesReadOnly(in: folderPath)
-      candidates.append(contentsOf: collected.candidates)
-      errors.append(contentsOf: collected.errors)
+      Self.collectCandidatesReadOnly(in: folderPath, state: &walkState)
     }
 
     let inspected = Self.inspectCandidates(
-      candidates,
+      walkState.candidates,
       bundledProfilesDir: bundledProfilesDir,
       userProfilesDir: userProfilesDir
     )
@@ -149,15 +165,16 @@ nonisolated struct GameLibraryScanner: Sendable {
       return LibraryScanResult(games: [], errors: [])
     }
 
-    errors.append(contentsOf: inspected.errors)
+    var allErrors = walkState.errors
+    allErrors.append(contentsOf: inspected.errors)
     let games = Self.buildGroupedGames(
       from: inspected.grouped,
       lastPlayedDates: lastPlayedDates
     )
-    errors.sort {
+    allErrors.sort {
       $0.fileName.localizedStandardCompare($1.fileName) == .orderedAscending
     }
-    return LibraryScanResult(games: games, errors: errors)
+    return LibraryScanResult(games: games, errors: allErrors)
   }
 
   @concurrent
@@ -166,8 +183,11 @@ nonisolated struct GameLibraryScanner: Sendable {
     bundledProfilesDir: String?,
     userProfilesDir: String
   ) async -> GamePackageMetadata? {
-    XelloEngineHandle.inspectGamePackage(path: path, profilesDir: userProfilesDir)
-      ?? XelloEngineHandle.inspectGamePackage(path: path, profilesDir: bundledProfilesDir)
+    XelloEngineHandle.inspectGamePackage(
+      path: path,
+      userProfilesDir: userProfilesDir,
+      bundledProfilesDir: bundledProfilesDir
+    )
   }
 
   private static func inspectCandidates(
@@ -180,12 +200,12 @@ nonisolated struct GameLibraryScanner: Sendable {
 
     for candidate in candidates {
       if Task.isCancelled { return ([:], []) }
-      let meta =
-        XelloEngineHandle.inspectGamePackage(path: candidate.path, profilesDir: userProfilesDir)
-        ?? XelloEngineHandle.inspectGamePackage(
-          path: candidate.path,
-          profilesDir: bundledProfilesDir
-        )
+      // CRIT-4: Single mount with deterministic user -> bundled profile fallback.
+      let meta = XelloEngineHandle.inspectGamePackage(
+        path: candidate.path,
+        userProfilesDir: userProfilesDir,
+        bundledProfilesDir: bundledProfilesDir
+      )
 
       guard let meta else {
         let fileURL = URL(fileURLWithPath: candidate.path)
@@ -278,13 +298,21 @@ nonisolated struct GameLibraryScanner: Sendable {
 
   private struct WalkState {
     var visitedDirs: Set<String> = []
+    var visitedCandidateKeys: Set<String> = []
     var candidates: [CandidateFile] = []
     var errors: [LibraryScanError] = []
   }
 
-  private static func collectCandidatesReadOnly(
-    in folderPath: String
-  ) -> (candidates: [CandidateFile], errors: [LibraryScanError]) {
+  private static func canonicalIdentityKey(for url: URL) -> String {
+    let resolved = url.resolvingSymlinksInPath().standardizedFileURL
+    let values = try? resolved.resourceValues(forKeys: [.fileResourceIdentifierKey])
+    if let identifier = values?.fileResourceIdentifier {
+      return "inode:\(String(describing: identifier))"
+    }
+    return "path:\(resolved.path)"
+  }
+
+  private static func collectCandidatesReadOnly(in folderPath: String, state: inout WalkState) {
     let fm = FileManager.default
     var isDir: ObjCBool = false
     guard fm.fileExists(atPath: folderPath, isDirectory: &isDir), isDir.boolValue else {
@@ -292,23 +320,23 @@ nonisolated struct GameLibraryScanner: Sendable {
       let detail =
         "Folder '\(folderName)' could not be read — "
         + "verify the drive is mounted or remove it from Library."
-      let scanErr = LibraryScanError(
-        id: folderPath,
-        fileName: folderName,
-        filePath: folderPath,
-        detail: detail
+      state.errors.append(
+        LibraryScanError(
+          id: folderPath,
+          fileName: folderName,
+          filePath: folderPath,
+          detail: detail
+        )
       )
-      return ([], [scanErr])
+      return
     }
 
-    var state = WalkState()
     Self.walkDirectory(
       URL(fileURLWithPath: folderPath),
       rootFolderPath: folderPath,
       depth: 0,
       state: &state
     )
-    return (state.candidates, state.errors)
   }
 
   private static func walkDirectory(
@@ -318,54 +346,79 @@ nonisolated struct GameLibraryScanner: Sendable {
     state: inout WalkState
   ) {
     guard depth <= Self.maxScanDepth else { return }
-    let canonicalPath = directoryURL.standardizedFileURL.path
-    guard state.visitedDirs.insert(canonicalPath).inserted else { return }
+    let resolvedDir = directoryURL.resolvingSymlinksInPath().standardizedFileURL
+    let dirKey = Self.canonicalIdentityKey(for: resolvedDir)
+    guard state.visitedDirs.insert(dirKey).inserted else { return }
 
     let fm = FileManager.default
-    if depth > 0 {
-      let defaultXex = directoryURL.appendingPathComponent("default.xex").path
-      if fm.fileExists(atPath: defaultXex) {
-        state.candidates.append(CandidateFile(path: canonicalPath, folderPath: rootFolderPath))
-        return
+    let defaultXex = resolvedDir.appendingPathComponent("default.xex").path
+    if fm.fileExists(atPath: defaultXex) {
+      let candidateKey = Self.canonicalIdentityKey(for: resolvedDir)
+      if state.visitedCandidateKeys.insert(candidateKey).inserted {
+        state.candidates.append(
+          CandidateFile(path: resolvedDir.path, folderPath: rootFolderPath)
+        )
       }
+      return
     }
 
     let entries: [URL]
     do {
       entries = try fm.contentsOfDirectory(
-        at: directoryURL,
-        includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey],
+        at: resolvedDir,
+        includingPropertiesForKeys: [
+          .isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .fileResourceIdentifierKey,
+        ],
         options: [.skipsHiddenFiles]
       )
     } catch {
-      let name = directoryURL.lastPathComponent
+      let name = resolvedDir.lastPathComponent
       state.errors.append(
         LibraryScanError(
-          id: canonicalPath,
+          id: resolvedDir.path,
           fileName: name,
-          filePath: canonicalPath,
+          filePath: resolvedDir.path,
           detail: "Unable to list '\(name)': \(error.localizedDescription)"
         )
       )
       return
     }
 
+    Self.processDirectoryEntries(
+      entries,
+      rootFolderPath: rootFolderPath,
+      depth: depth,
+      state: &state
+    )
+  }
+
+  private static func processDirectoryEntries(
+    _ entries: [URL],
+    rootFolderPath: String,
+    depth: Int,
+    state: inout WalkState
+  ) {
     for entry in entries {
-      let values = try? entry.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey])
-      let entryPath = entry.standardizedFileURL.path
+      let resolvedEntry = entry.resolvingSymlinksInPath().standardizedFileURL
+      let values = try? resolvedEntry.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey])
       if values?.isDirectory == true {
         Self.walkDirectory(
-          entry,
+          resolvedEntry,
           rootFolderPath: rootFolderPath,
           depth: depth + 1,
           state: &state
         )
       } else if values?.isRegularFile == true {
-        let ext = entry.pathExtension.lowercased()
+        let ext = resolvedEntry.pathExtension.lowercased()
         let isSupported = Self.supportedFileExtensions.contains(ext)
-        let isXContent = ext.isEmpty && Self.hasXContentMagicReadOnly(at: entry)
+        let isXContent = ext.isEmpty && Self.hasXContentMagicReadOnly(at: resolvedEntry)
         if isSupported || isXContent {
-          state.candidates.append(CandidateFile(path: entryPath, folderPath: rootFolderPath))
+          let candidateKey = Self.canonicalIdentityKey(for: resolvedEntry)
+          if state.visitedCandidateKeys.insert(candidateKey).inserted {
+            state.candidates.append(
+              CandidateFile(path: resolvedEntry.path, folderPath: rootFolderPath)
+            )
+          }
         }
       }
     }

@@ -333,7 +333,7 @@ class MetalFxPresenter {
 
   [[nodiscard]] bool IsInitialized() const noexcept;
   [[nodiscard]] const MetalFxCapabilities& Capabilities() const noexcept;
-  [[nodiscard]] const MetalFxPresenterConfig& Config() const noexcept;
+  [[nodiscard]] MetalFxPresenterConfig Config() const noexcept;
   void SetConfig(const MetalFxPresenterConfig& config);
   [[nodiscard]] MetalFxPresenterStats Stats() const noexcept;
   void ResetStats() noexcept;

@@ -814,7 +814,14 @@ XexLoadStatus DecompressXexLzx(std::span<const std::byte> lzx_stream, std::uint3
 
   int window_bits = 15;
   if (window_size != 0U) {
-    window_bits = std::clamp<int>(static_cast<int>(std::countr_zero(window_size)), 15, 21);
+    if (!std::has_single_bit(window_size) || window_size < (1U << 15U) ||
+        window_size > (1U << 21U)) {
+      if (out_error != nullptr) {
+        *out_error = "Invalid LZX window_size (must be power of two in [32 KiB, 2 MiB])";
+      }
+      return XexLoadStatus::kDecompressionFailed;
+    }
+    window_bits = static_cast<int>(std::countr_zero(window_size));
   }
 
   out_image->assign(uncompressed_size, std::byte{0});
@@ -859,9 +866,11 @@ XexLoadStatus DecompressXexLzx(std::span<const std::byte> lzx_stream, std::uint3
   const int err = lzxd_decompress(lzx, static_cast<off_t>(uncompressed_size));
   lzxd_free(lzx);
 
-  if (err != MSPACK_ERR_OK) {
+  if (err != MSPACK_ERR_OK || out_file.pos != uncompressed_size) {
     if (out_error != nullptr) {
-      *out_error = "libmspack lzxd_decompress failed with code " + std::to_string(err);
+      *out_error = (err != MSPACK_ERR_OK)
+                       ? ("libmspack lzxd_decompress failed with code " + std::to_string(err))
+                       : "libmspack lzxd_decompress produced truncated output";
     }
     return XexLoadStatus::kDecompressionFailed;
   }
@@ -879,8 +888,12 @@ XexLoadResult XexModule::LoadFromBuffer(std::string_view module_name,
   base_address_ = 0U;
   image_size_ = 0U;
   mapped_size_ = 0U;
+  xex_header_guest_addr_ = 0U;
+  xex_header_guest_size_ = 0U;
+  ldr_entry_guest_addr_ = 0U;
   mapped_in_memory_ = false;
   resource_only_ = false;
+  raw_xex_header_.clear();
   sections_.clear();
   pdata_functions_.clear();
   imports_.clear();
@@ -903,6 +916,17 @@ XexLoadResult XexModule::LoadFromBuffer(std::string_view module_name,
   load_result_.headers_parsed = true;
   base_address_ = headers_.EffectiveBaseAddress();
   image_size_ = headers_.security_info.image_size;
+
+  // Retain raw XEX2 header blob [0 .. pe_data_offset) so RtlImageXexHeaderField can map and
+  // return genuine guest RAM pointers to optional header structures (NEVER raw file offsets).
+  constexpr std::size_t max_retained_xex_header_bytes = 16U * 1024U * 1024U;
+  const auto header_copy_bytes =
+      std::min<std::size_t>({static_cast<std::size_t>(headers_.header.pe_data_offset),
+                             xex_bytes.size(), max_retained_xex_header_bytes});
+  if (header_copy_bytes >= sizeof(Xex2RawHeader)) {
+    raw_xex_header_.assign(xex_bytes.begin(),
+                           xex_bytes.begin() + static_cast<std::ptrdiff_t>(header_copy_bytes));
+  }
 
   // Step 2 & 3: Decrypt (if encrypted) and decompress into a virtual-layout PE32 image.
   std::vector<std::byte> pe_image;
@@ -1017,6 +1041,21 @@ XexLoadResult XexModule::LoadFromBuffer(std::string_view module_name,
     memory->CopyToGuest(base_address_, pe_image.data(), pe_image.size());
     ApplySectionProtections(*memory, base_address_, mapped_size_, sections_);
     mapped_in_memory_ = true;
+
+    // Map raw XEX2 header blob into guest virtual memory for X_LDR_DATA_TABLE_ENTRY::XexHeaderBase
+    // and RtlImageXexHeaderField().
+    if (!raw_xex_header_.empty()) {
+      const auto hdr_alloc_size = xello::base::AlignUp<std::uint32_t>(
+          static_cast<std::uint32_t>(raw_xex_header_.size()), xello::memory::host_page_size_16k);
+      const std::uint32_t hdr_guest_va = memory->AllocateVirtual(
+          hdr_alloc_size, xello::memory::host_page_size_16k, xello::memory::PageAccess::kReadWrite);
+      if (hdr_guest_va != 0U) {
+        memory->ZeroGuest(hdr_guest_va, hdr_alloc_size);
+        memory->CopyToGuest(hdr_guest_va, raw_xex_header_.data(), raw_xex_header_.size());
+        xex_header_guest_addr_ = hdr_guest_va;
+        xex_header_guest_size_ = static_cast<std::uint32_t>(raw_xex_header_.size());
+      }
+    }
   }
 
   load_result_.image_loaded = true;
@@ -1049,10 +1088,14 @@ XexLoadResult XexModule::LoadFromHostFile(const std::filesystem::path& host_path
     return load_result_;
   }
   const std::streampos end_pos = file.tellg();
-  if (end_pos <= 0) {
+  constexpr std::streamoff max_host_xex_bytes = 256LL * 1024LL * 1024LL;
+  if (end_pos <= 0 || static_cast<std::streamoff>(end_pos) > max_host_xex_bytes) {
     load_result_ = XexLoadResult{};
-    load_result_.status = XexLoadStatus::kTruncatedHeader;
-    load_result_.error_detail = "Host XEX2 file is empty: " + host_path.string();
+    load_result_.status =
+        (end_pos <= 0) ? XexLoadStatus::kTruncatedHeader : XexLoadStatus::kIoError;
+    load_result_.error_detail = (end_pos <= 0)
+                                    ? ("Host XEX2 file is empty: " + host_path.string())
+                                    : ("Host XEX2 file exceeds 256 MiB cap: " + host_path.string());
     return load_result_;
   }
   file.seekg(0, std::ios::beg);
@@ -1068,11 +1111,19 @@ XexLoadResult XexModule::LoadFromHostFile(const std::filesystem::path& host_path
 }
 
 void XexModule::Unload(xello::memory::Memory& memory) {
-  if (mapped_in_memory_ && base_address_ != 0U && memory.IsInitialized()) {
-    (void)memory.Deallocate(base_address_);
+  if (memory.IsInitialized()) {
+    if (mapped_in_memory_ && base_address_ != 0U) {
+      (void)memory.Deallocate(base_address_);
+    }
+    if (xex_header_guest_addr_ != 0U) {
+      (void)memory.Deallocate(xex_header_guest_addr_);
+    }
   }
   mapped_in_memory_ = false;
   mapped_size_ = 0U;
+  xex_header_guest_addr_ = 0U;
+  xex_header_guest_size_ = 0U;
+  ldr_entry_guest_addr_ = 0U;
 }
 
 const XexExportEntry* XexModule::FindExportByOrdinal(std::uint16_t ordinal) const noexcept {

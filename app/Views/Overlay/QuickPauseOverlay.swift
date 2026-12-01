@@ -25,6 +25,16 @@ struct QuickPauseOverlay: View {
       Color.black.opacity(reduceTransparency ? 0.58 : 0.34)
         .ignoresSafeArea()
 
+      // HIGH-1: Hidden cancel-action bridge guarantees Esc always dismisses Quick Pause Overlay
+      // regardless of SwiftUI focus state, without adding a duplicate AX element.
+      Button("") {
+        session.resume()
+      }
+      .keyboardShortcut(.cancelAction)
+      .opacity(0)
+      .frame(width: 0, height: 0)
+      .accessibilityHidden(true)
+
       GlassEffectContainer(spacing: 16) {
         VStack(spacing: DesignTokens.Spacing.lg) {
           headerAndTelemetryPanel
@@ -41,6 +51,9 @@ struct QuickPauseOverlay: View {
         .frame(maxWidth: 480)
       }
       .padding(DesignTokens.Spacing.xl)
+    }
+    .onExitCommand {
+      session.resume()
     }
     .accessibilityElement(children: .contain)
     .accessibilityIdentifier(AccessibilityID.viewportPauseHud)
@@ -112,7 +125,16 @@ struct QuickPauseOverlay: View {
     }
   }
 
+  @ViewBuilder
   private var actionButtonCluster: some View {
+    if reduceTransparency {
+      opaqueActionButtons
+    } else {
+      glassActionButtons
+    }
+  }
+
+  private var glassActionButtons: some View {
     HStack(spacing: DesignTokens.Spacing.md) {
       Button {
         session.resume()
@@ -161,19 +183,60 @@ struct QuickPauseOverlay: View {
       .glassEffectUnion(id: "hudPrimaryActions", namespace: pauseHudNamespace)
       .accessibilityIdentifier(AccessibilityID.hudStopButton)
     }
-    .padding(reduceTransparency ? 8 : 0)
-    .background {
-      if reduceTransparency {
-        Capsule()
-          .fill(DesignTokens.opaqueOverlaySurface(for: colorScheme))
-          .overlay(
-            Capsule()
-              .strokeBorder(
-                DesignTokens.borderSubtle(for: colorScheme, contrast: colorSchemeContrast),
-                lineWidth: 1.0
-              )
-          )
+  }
+
+  private var opaqueActionButtons: some View {
+    HStack(spacing: DesignTokens.Spacing.md) {
+      Button {
+        session.resume()
+      } label: {
+        Label("Resume", systemImage: "play.fill")
+          .padding(.horizontal, 6)
       }
+      .buttonStyle(.borderedProminent)
+      .tint(DesignTokens.accentTintGlass)
+      .controlSize(.large)
+      .keyboardShortcut(.defaultAction)
+      .accessibilityIdentifier(AccessibilityID.hudResumeButton)
+
+      Button {
+        session.reset()
+      } label: {
+        Label("Reset", systemImage: "arrow.counterclockwise")
+      }
+      .buttonStyle(.bordered)
+      .controlSize(.large)
+      .accessibilityIdentifier(AccessibilityID.hudResetButton)
+
+      Button {
+        openSettings()
+      } label: {
+        Label("Settings…", systemImage: "gearshape")
+      }
+      .buttonStyle(.bordered)
+      .controlSize(.large)
+      .accessibilityIdentifier(AccessibilityID.hudSettingsButton)
+
+      Button(role: .destructive) {
+        session.stop()
+      } label: {
+        Label("Stop", systemImage: "stop.fill")
+      }
+      .buttonStyle(.bordered)
+      .controlSize(.large)
+      .accessibilityIdentifier(AccessibilityID.hudStopButton)
+    }
+    .padding(8)
+    .background {
+      Capsule()
+        .fill(DesignTokens.opaqueOverlaySurface(for: colorScheme))
+        .overlay(
+          Capsule()
+            .strokeBorder(
+              DesignTokens.borderSubtle(for: colorScheme, contrast: colorSchemeContrast),
+              lineWidth: 1.0
+            )
+        )
     }
   }
 

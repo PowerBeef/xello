@@ -20,7 +20,7 @@ struct SystemSettingsView: View {
           "Enable Background Efficiency-Core AOT Cache",
           isOn: Binding(
             get: { session.preferences.aotCacheEnabled },
-            set: { session.preferences.aotCacheEnabled = $0 }
+            set: { session.updateAotCacheEnabled($0) }
           )
         )
         .accessibilityIdentifier(AccessibilityID.settingsAotCacheToggle)
@@ -65,7 +65,7 @@ struct SystemSettingsView: View {
           "Enable Persistent Metal 4.1 Shader Cache",
           isOn: Binding(
             get: { session.preferences.shaderCacheEnabled },
-            set: { session.preferences.shaderCacheEnabled = $0 }
+            set: { session.updateShaderCacheEnabled($0) }
           )
         )
         .accessibilityIdentifier(AccessibilityID.settingsShaderCacheToggle)
@@ -156,7 +156,10 @@ struct SystemSettingsView: View {
       }
     }
     .formStyle(.grouped)
-    .accessibilityIdentifier(AccessibilityID.settingsTabSystem)
+    .accessibilityIdentifier(AccessibilityID.settingsPaneSystem)
+    .onAppear {
+      session.refreshCacheFootprintAsync()
+    }
     .confirmationDialog(
       "Clear Tier-2 AOT Cache?",
       isPresented: $confirmClearAot,

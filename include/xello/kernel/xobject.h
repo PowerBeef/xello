@@ -217,6 +217,12 @@ class XObject {
       std::span<XObject* const> objects, bool wait_all,
       std::optional<std::uint64_t> timeout_ns = std::nullopt, bool alertable = false);
 
+  // Atomically signals `signal_object` and waits on `wait_object` under a single
+  // WaitCoordinator::mutex() hold so no pulse or state transition is lost between signal and wait.
+  [[nodiscard]] static std::uint32_t SignalAndWait(
+      XObject* signal_object, XObject* wait_object,
+      std::optional<std::uint64_t> timeout_ns = std::nullopt, bool alertable = false);
+
   [[nodiscard]] bool IsSignaled() const noexcept;
   [[nodiscard]] virtual bool IsWaitable() const noexcept { return true; }
 
@@ -231,7 +237,11 @@ class XObject {
   // Wait protocol hooks invoked while holding wait_coordinator().mutex().
   [[nodiscard]] virtual std::uint64_t PulseEpochLocked() const noexcept { return 0U; }
   virtual void OnWaitBeginLocked() noexcept {}
+  virtual void OnWaitPulseMissedLocked(std::uint64_t /*wait_start_pulse_epoch*/) noexcept {}
   virtual void OnWaitEndLocked() noexcept {}
+  [[nodiscard]] virtual std::uint32_t SignalForWaitLocked() noexcept {
+    return x_status_object_type_mismatch;
+  }
 
   [[nodiscard]] virtual bool IsSignaledLocked(std::uint32_t waiter_thread_id, bool entered_wait,
                                               std::uint64_t wait_start_pulse_epoch) const noexcept;
@@ -246,6 +256,10 @@ class XObject {
   ObjectType type_ = ObjectType::kUndefined;
 
  private:
+  [[nodiscard]] static std::uint32_t WaitMultipleLocked(
+      std::unique_lock<std::mutex>& lock, WaitCoordinator& coord, std::span<XObject* const> objects,
+      bool wait_all, std::optional<std::uint64_t> timeout_ns, bool alertable);
+
   mutable std::mutex name_mutex_;
   std::string name_;
   std::atomic<std::int32_t> pointer_ref_count_{1};

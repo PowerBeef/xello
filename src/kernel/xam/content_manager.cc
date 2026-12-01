@@ -107,6 +107,9 @@ constexpr int dlc_max_scan_depth = 6;
 }
 
 [[nodiscard]] std::string SanitizeFilenameComponent(std::string_view raw) {
+  if (raw.empty() || raw == "." || raw == "..") {
+    return {};
+  }
   std::string out;
   out.reserve(std::min(raw.size(), content_max_file_name_chars));
   for (const char ch : raw) {
@@ -117,6 +120,9 @@ constexpr int dlc_max_scan_depth = 6;
       continue;
     }
     out.push_back(ch);
+  }
+  if (out.empty() || out == "." || out == "..") {
+    return {};
   }
   return out;
 }
@@ -228,6 +234,9 @@ void ContentManager::Shutdown() {
   if (vfs_ != nullptr) {
     for (const auto& [key, pkg] : to_close) {
       (void)key;
+      if (pkg.mounting) {
+        continue;
+      }
       (void)vfs_->UnregisterSymbolicLink(pkg.symlink_name);
       (void)vfs_->UnmountDevice(pkg.device_mount_path);
     }
@@ -251,10 +260,19 @@ std::string ContentManager::NormalizeRootName(std::string_view root_name) {
          (root_name.back() == ':' || root_name.back() == '\\' || root_name.back() == '/')) {
     root_name.remove_suffix(1U);
   }
+  if (root_name.empty() || root_name == "." || root_name == "..") {
+    return {};
+  }
   std::string out;
   out.reserve(root_name.size());
   for (const unsigned char ch : root_name) {
+    if (ch == '/' || ch == '\\' || ch == ':' || ch == '\0') {
+      return {};
+    }
     out.push_back(static_cast<char>(std::tolower(ch)));
+  }
+  if (out.empty() || out == "." || out == "..") {
+    return {};
   }
   return out;
 }
@@ -379,6 +397,9 @@ std::optional<ContentPackageInfo> ContentManager::ProbeStfsPackageHeader(
   info.content_type = base::LoadBigEndian<std::uint32_t>(buf.data() + stfs_content_type_offset);
   info.title_id = base::LoadBigEndian<std::uint32_t>(buf.data() + stfs_title_id_offset);
   info.file_name = SanitizeFilenameComponent(file_path.filename().string());
+  if (info.file_name.empty()) {
+    return std::nullopt;
+  }
   info.host_path = file_path;
   info.is_stfs_package = true;
 
@@ -477,8 +498,12 @@ std::size_t ContentManager::RegisterDlcSearchDirectory(const std::filesystem::pa
 }
 
 std::size_t ContentManager::DiscoveredDlcCount() const noexcept {
-  std::scoped_lock lock(mutex_);
-  return dlc_packages_.size();
+  try {
+    std::scoped_lock lock(mutex_);
+    return dlc_packages_.size();
+  } catch (...) {
+    return 0U;
+  }
 }
 
 std::vector<ContentPackageInfo> ContentManager::GetDiscoveredDlcPackages(
@@ -498,18 +523,47 @@ void ContentManager::AttachDiscSwapNotifications(vfs::VirtualFileSystem* vfs) {
   if (vfs == nullptr) {
     return;
   }
+  auto state = std::make_shared<DiscCallbackState>();
+  state->owner = this;
+  std::weak_ptr<DiscCallbackState> weak_state = state;
+  const std::uint64_t token = vfs->RegisterDiscChangeCallback(
+      [weak_state = std::move(weak_state)](std::string_view /*mount_path*/,
+                                           vfs::VfsDevice* /*new_device*/,
+                                           std::uint64_t generation) {
+        if (const std::shared_ptr<DiscCallbackState> locked = weak_state.lock()) {
+          std::scoped_lock cb_lock(locked->mutex);
+          if (locked->owner != nullptr) {
+            locked->owner->NotifyDiscSwapped(generation);
+          }
+        }
+      });
+
+  std::scoped_lock attach_lock(disc_callback_attach_mutex_);
   disc_callback_vfs_ = vfs;
-  disc_callback_token_ = vfs->RegisterDiscChangeCallback(
-      [this](std::string_view /*mount_path*/, vfs::VfsDevice* /*new_device*/,
-             std::uint64_t generation) { NotifyDiscSwapped(generation); });
+  disc_callback_token_ = token;
+  disc_callback_state_ = std::move(state);
 }
 
 void ContentManager::DetachDiscSwapNotifications() {
-  if (disc_callback_vfs_ != nullptr && disc_callback_token_ != 0U) {
-    (void)disc_callback_vfs_->UnregisterDiscChangeCallback(disc_callback_token_);
+  vfs::VirtualFileSystem* old_vfs = nullptr;
+  std::uint64_t old_token = 0U;
+  std::shared_ptr<DiscCallbackState> old_state;
+  {
+    std::scoped_lock attach_lock(disc_callback_attach_mutex_);
+    old_vfs = disc_callback_vfs_;
+    old_token = disc_callback_token_;
+    old_state = std::move(disc_callback_state_);
+    disc_callback_vfs_ = nullptr;
+    disc_callback_token_ = 0U;
   }
-  disc_callback_vfs_ = nullptr;
-  disc_callback_token_ = 0U;
+
+  if (old_state != nullptr) {
+    std::scoped_lock cb_lock(old_state->mutex);
+    old_state->owner = nullptr;
+  }
+  if (old_vfs != nullptr && old_token != 0U) {
+    (void)old_vfs->UnregisterDiscChangeCallback(old_token);
+  }
 }
 
 void ContentManager::NotifyDiscSwapped(std::uint64_t generation) {
@@ -526,17 +580,24 @@ std::filesystem::path ContentManager::SavePackagePathLocked(std::uint64_t xuid,
                                                             std::uint32_t title_id,
                                                             std::uint32_t content_type,
                                                             std::string_view file_name) const {
+  const std::string clean_name = SanitizeFilenameComponent(file_name);
+  if (clean_name.empty()) {
+    return {};
+  }
   return content_root_ / FormatHex64(xuid) / FormatHex32(title_id) / FormatHex32(content_type) /
-         SanitizeFilenameComponent(file_name);
+         clean_name;
 }
 
 std::filesystem::path ContentManager::MetadataSidecarPathLocked(std::uint64_t xuid,
                                                                 std::uint32_t title_id,
                                                                 std::uint32_t content_type,
                                                                 std::string_view file_name) const {
+  const std::string clean_name = SanitizeFilenameComponent(file_name);
+  if (clean_name.empty()) {
+    return {};
+  }
   const std::string meta_name = FormatHex64(xuid) + "_" + FormatHex32(title_id) + "_" +
-                                FormatHex32(content_type) + "_" +
-                                SanitizeFilenameComponent(file_name) + ".meta";
+                                FormatHex32(content_type) + "_" + clean_name + ".meta";
   return content_root_ / ".meta" / meta_name;
 }
 
@@ -547,6 +608,9 @@ void ContentManager::WriteMetadataSidecarLocked(std::uint64_t xuid, std::uint32_
   }
   const std::filesystem::path meta_path =
       MetadataSidecarPathLocked(xuid, title_id, info.content_type, info.file_name);
+  if (meta_path.empty()) {
+    return;
+  }
   std::error_code ec;
   std::filesystem::create_directories(meta_path.parent_path(), ec);
   if (ec) {
@@ -571,6 +635,9 @@ bool ContentManager::ReadMetadataSidecarLocked(std::uint64_t xuid, std::uint32_t
   }
   const std::filesystem::path meta_path =
       MetadataSidecarPathLocked(xuid, title_id, content_type, file_name);
+  if (meta_path.empty()) {
+    return false;
+  }
   std::ifstream is(meta_path);
   if (!is) {
     return false;
@@ -654,9 +721,17 @@ std::uint32_t ContentManager::CreateContent(std::uint32_t user_index, std::uint6
           (info.content_type != 0U) ? info.content_type : content_type_saved_game;
       const std::filesystem::path pkg_dir =
           SavePackagePathLocked(user_xuid, title_id, effective_type, clean_file);
+      if (pkg_dir.empty() || pkg_dir.filename().string() != clean_file) {
+        return x_error_invalid_parameter;
+      }
 
       std::error_code ec;
-      const bool exists = std::filesystem::exists(pkg_dir, ec);
+      const std::filesystem::file_status sym_st = std::filesystem::symlink_status(pkg_dir, ec);
+      if (sym_st.type() == std::filesystem::file_type::symlink) {
+        return x_error_access_denied;
+      }
+      const bool exists = std::filesystem::exists(sym_st);
+      ec.clear();
 
       if (action == content_flag_create_new) {
         if (exists) {
@@ -731,11 +806,19 @@ std::uint32_t ContentManager::CreateContent(std::uint32_t user_index, std::uint6
       open_record.user_index = user_index;
       open_record.read_only = false;
     }
+
+    // Reserve the slot before dropping mutex_ to eliminate concurrent double-mount / delete races.
+    open_record.mounting = true;
+    open_packages_.emplace(norm_root, std::move(open_record));
   }
 
   if (vfs_ != nullptr && device_to_mount != nullptr) {
     const vfs::VfsStatus status = vfs_->MountDevice(mount_path, std::move(device_to_mount));
     if (status != vfs::VfsStatus::kSuccess) {
+      {
+        std::scoped_lock lock(mutex_);
+        open_packages_.erase(norm_root);
+      }
       XELLO_LOG_ERROR(base::LogCategory::kKernel, "Failed to mount content package '{}' -> {}: {}",
                       norm_root, mount_path, vfs::ToString(status));
       return x_error_function_failed;
@@ -743,9 +826,21 @@ std::uint32_t ContentManager::CreateContent(std::uint32_t user_index, std::uint6
     (void)vfs_->RegisterSymbolicLink(symlink_name, mount_path);
   }
 
+  bool finalized = false;
   {
     std::scoped_lock lock(mutex_);
-    open_packages_.insert_or_assign(norm_root, std::move(open_record));
+    if (const auto it = open_packages_.find(norm_root); it != open_packages_.end()) {
+      it->second.mounting = false;
+      finalized = true;
+    }
+  }
+  if (!finalized) {
+    // Shutdown() raced while mounting; undo the VFS mount cleanly.
+    if (vfs_ != nullptr) {
+      (void)vfs_->UnregisterSymbolicLink(symlink_name);
+      (void)vfs_->UnmountDevice(mount_path);
+    }
+    return x_error_function_failed;
   }
 
   if (out_disposition != nullptr) {
@@ -764,7 +859,7 @@ std::uint32_t ContentManager::CloseContent(std::string_view root_name) {
   {
     std::scoped_lock lock(mutex_);
     const auto it = open_packages_.find(norm_root);
-    if (it == open_packages_.end()) {
+    if (it == open_packages_.end() || it->second.mounting) {
       return x_error_invalid_handle;
     }
     closed = std::move(it->second);
@@ -790,7 +885,7 @@ std::uint32_t ContentManager::FlushContent(std::string_view root_name) {
   {
     std::scoped_lock lock(mutex_);
     const auto it = open_packages_.find(norm_root);
-    if (it == open_packages_.end()) {
+    if (it == open_packages_.end() || it->second.mounting) {
       return x_error_invalid_handle;
     }
     device_mount_path = it->second.device_mount_path;
@@ -804,12 +899,13 @@ std::uint32_t ContentManager::FlushContent(std::string_view root_name) {
 
   // Atomically commit every open writable XFile belonging to this content package's device.
   if (kernel_state_ != nullptr && vfs_ != nullptr) {
-    const vfs::VfsDevice* pkg_dev = vfs_->FindDevice(device_mount_path);
+    const std::shared_ptr<vfs::VfsDevice> pkg_dev = vfs_->FindDeviceShared(device_mount_path);
     if (pkg_dev != nullptr) {
       const std::vector<ObjectRef<XFile>> open_files =
           kernel_state_->object_table().GetObjectsByType<XFile>();
       for (const ObjectRef<XFile>& xf : open_files) {
-        if (xf && xf->is_open() && xf->entry() != nullptr && xf->entry()->device() == pkg_dev) {
+        if (xf && xf->is_open() && xf->entry() != nullptr &&
+            xf->entry()->device() == pkg_dev.get()) {
           if (xf->CommitAtomic() != x_status_success) {
             return x_error_function_failed;
           }
@@ -844,8 +940,11 @@ std::uint32_t ContentManager::DeleteContent(std::uint64_t user_xuid, std::uint32
       (info.content_type != 0U) ? info.content_type : content_type_saved_game;
   const std::filesystem::path pkg_dir =
       SavePackagePathLocked(user_xuid, title_id, effective_type, clean_file);
+  if (pkg_dir.empty() || pkg_dir.filename().string() != clean_file) {
+    return x_error_invalid_parameter;
+  }
 
-  // Refuse deleting a package that is currently mounted/open.
+  // Refuse deleting a package that is currently mounted/open (or mounting).
   for (const auto& [root, open_pkg] : open_packages_) {
     (void)root;
     if (open_pkg.info.host_path == pkg_dir) {
@@ -854,16 +953,23 @@ std::uint32_t ContentManager::DeleteContent(std::uint64_t user_xuid, std::uint32
   }
 
   std::error_code ec;
-  if (!std::filesystem::exists(pkg_dir, ec)) {
+  const std::filesystem::file_status sym_st = std::filesystem::symlink_status(pkg_dir, ec);
+  if (sym_st.type() == std::filesystem::file_type::symlink) {
+    return x_error_access_denied;
+  }
+  if (!std::filesystem::exists(sym_st)) {
     return x_error_file_not_found;
   }
+  ec.clear();
   std::filesystem::remove_all(pkg_dir, ec);
   if (ec) {
     return x_error_function_failed;
   }
   const std::filesystem::path meta_path =
       MetadataSidecarPathLocked(user_xuid, title_id, effective_type, clean_file);
-  std::filesystem::remove(meta_path, ec);
+  if (!meta_path.empty()) {
+    std::filesystem::remove(meta_path, ec);
+  }
   return x_error_success;
 }
 
@@ -964,12 +1070,24 @@ std::vector<ContentPackageInfo> ContentManager::ListContent(std::uint64_t user_x
 bool ContentManager::IsPackageOpen(std::string_view root_name) const {
   const std::string norm_root = NormalizeRootName(root_name);
   std::scoped_lock lock(mutex_);
-  return open_packages_.contains(norm_root);
+  const auto it = open_packages_.find(norm_root);
+  return it != open_packages_.end() && !it->second.mounting;
 }
 
 std::size_t ContentManager::OpenPackageCount() const noexcept {
-  std::scoped_lock lock(mutex_);
-  return open_packages_.size();
+  try {
+    std::scoped_lock lock(mutex_);
+    std::size_t count = 0U;
+    for (const auto& [key, pkg] : open_packages_) {
+      (void)key;
+      if (!pkg.mounting) {
+        ++count;
+      }
+    }
+    return count;
+  } catch (...) {
+    return 0U;
+  }
 }
 
 std::optional<StorageDeviceInfo> ContentManager::GetDeviceInfo(std::uint32_t device_id) const {

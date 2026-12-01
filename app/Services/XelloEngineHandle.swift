@@ -4,65 +4,6 @@
 import Foundation
 import QuartzCore
 import XelloBridge
-import os
-
-/// Thread-safe weak trampoline bridging C99 callbacks back into @MainActor without retain cycles.
-nonisolated final class EngineCallbackBridge: @unchecked Sendable {
-  private struct Handlers {
-    var onGuideButton: (@Sendable (UInt32, Bool) -> Void)?
-    var onStateChange: (@Sendable (SessionState) -> Void)?
-  }
-
-  private let lock = OSAllocatedUnfairLock(initialState: Handlers())
-
-  func setHandlers(
-    onGuideButton: (@Sendable (UInt32, Bool) -> Void)?,
-    onStateChange: (@Sendable (SessionState) -> Void)?
-  ) {
-    lock.withLock { state in
-      state.onGuideButton = onGuideButton
-      state.onStateChange = onStateChange
-    }
-  }
-
-  func clearHandlers() {
-    lock.withLock { state in
-      state.onGuideButton = nil
-      state.onStateChange = nil
-    }
-  }
-
-  func dispatchGuideButton(userIndex: UInt32, pressed: Bool) {
-    let handler = lock.withLock { $0.onGuideButton }
-    handler?(userIndex, pressed)
-  }
-
-  func dispatchStateChange(_ newState: SessionState) {
-    let handler = lock.withLock { $0.onStateChange }
-    handler?(newState)
-  }
-}
-
-@c
-nonisolated func xelloBridgeGuideButtonTrampoline(
-  _ userIndex: UInt32,
-  _ pressed: UInt8,
-  _ userData: UnsafeMutableRawPointer?
-) {
-  guard let userData else { return }
-  let bridge = Unmanaged<EngineCallbackBridge>.fromOpaque(userData).takeUnretainedValue()
-  bridge.dispatchGuideButton(userIndex: userIndex, pressed: pressed != 0)
-}
-
-@c
-nonisolated func xelloBridgeStateChangeTrampoline(
-  _ newState: XelloSessionState,
-  _ userData: UnsafeMutableRawPointer?
-) {
-  guard let userData else { return }
-  let bridge = Unmanaged<EngineCallbackBridge>.fromOpaque(userData).takeUnretainedValue()
-  bridge.dispatchStateChange(SessionState(rawState: newState))
-}
 
 /// Non-copyable Swift 6.4.2 RAII owner of `XelloEngine*` wrapping all Phase 0-9 C99 bridge APIs.
 nonisolated struct XelloEngineHandle: ~Copyable {
@@ -84,14 +25,21 @@ nonisolated struct XelloEngineHandle: ~Copyable {
   // MARK: - Static Inspection & Profile TOML APIs
 
   static func inspectGamePackage(path: String, profilesDir: String?) -> GamePackageMetadata? {
+    inspectGamePackage(path: path, userProfilesDir: profilesDir, bundledProfilesDir: nil)
+  }
+
+  static func inspectGamePackage(
+    path: String,
+    userProfilesDir: String?,
+    bundledProfilesDir: String?
+  ) -> GamePackageMetadata? {
     var raw = XelloGameMetadata()
     let status: Int32 = path.withCString { pathPtr in
-      if let profilesDir, !profilesDir.isEmpty {
-        return profilesDir.withCString { profPtr in
-          xello_inspect_game_package(pathPtr, profPtr, &raw)
+      Self.withOptionalCString(userProfilesDir) { userPtr in
+        Self.withOptionalCString(bundledProfilesDir) { bundledPtr in
+          xello_inspect_game_package_with_fallback(pathPtr, userPtr, bundledPtr, &raw)
         }
       }
-      return xello_inspect_game_package(pathPtr, nil, &raw)
     }
     guard status == 0, raw.valid != 0 else {
       return nil
@@ -122,8 +70,10 @@ nonisolated struct XelloEngineHandle: ~Copyable {
       }
     }
     guard status == 0 else { return nil }
-    let bytes = buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
-    return String(bytes: bytes, encoding: .utf8)
+    return buffer.withUnsafeBufferPointer { ptr in
+      guard let base = ptr.baseAddress else { return nil }
+      return String(cString: base)
+    }
   }
 
   static func writeProfileToml(profilesDir: String, titleID: UInt32, toml: String) -> Bool {
@@ -339,7 +289,7 @@ nonisolated struct XelloEngineHandle: ~Copyable {
     return min(Int(written), ring.count)
   }
 
-  /// Computes frame-time summary directly over a non-escapable Span<Double>.
+  /// Computes frame-time summary directly over a non-escapable Span<Double> with true p99.
   static func summarizeFrameTimes(
     from ring: borrowing InlineArray<120, Double>,
     validCount: Int
@@ -350,19 +300,20 @@ nonisolated struct XelloEngineHandle: ~Copyable {
     }
     let roSpan: Span<Double> = ring.span
     var sum = 0.0
-    var maxSample = 0.0
+    var samples: [Double] = []
+    samples.reserveCapacity(clamped)
     for idx in 0..<clamped {
       let sample = roSpan[idx]
       sum += sample
-      if sample > maxSample {
-        maxSample = sample
-      }
+      samples.append(sample)
     }
+    samples.sort()
+    let p99Index = min(clamped - 1, max(0, Int(ceil(0.99 * Double(clamped))) - 1))
     return FrameTimingSummary(
       sampleCount: clamped,
       latestMs: roSpan[clamped - 1],
       averageMs: sum / Double(clamped),
-      p99Ms: maxSample
+      p99Ms: samples[p99Index]
     )
   }
 
@@ -373,8 +324,9 @@ nonisolated struct XelloEngineHandle: ~Copyable {
   }
 
   @discardableResult
-  func setEdramMode(_ mode: EdramMode) -> Bool {
-    xello_engine_set_edram_mode(rawPointer, mode.bridgeValue) == 0
+  func setEdramMode(_ mode: EdramMode, isRuntimeOverride: Bool = false) -> Bool {
+    let src = isRuntimeOverride ? XELLO_CVAR_SOURCE_RUNTIME_OVERRIDE : XELLO_CVAR_SOURCE_GLOBAL_CONFIG
+    return xello_engine_set_edram_mode_with_source(rawPointer, mode.bridgeValue, src) == 0
   }
 
   @discardableResult
@@ -420,14 +372,22 @@ nonisolated struct XelloEngineHandle: ~Copyable {
     if status == 0 {
       return .success(())
     }
-    let bytes = errorBuffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
-    let message = String(bytes: bytes, encoding: .utf8) ?? "Unable to open Controller Settings."
+    let decoded = errorBuffer.withUnsafeBufferPointer { ptr -> String in
+      guard let base = ptr.baseAddress else { return "" }
+      return String(cString: base)
+    }
+    let message = decoded.isEmpty ? "Unable to open Controller Settings." : decoded
     return .failure(.bridgeCallFailed(operation: "Open Controller Settings", message: message))
   }
 
   @discardableResult
   func setKeyboardKey(macKeyCode: UInt16, pressed: Bool) -> Bool {
     xello_engine_set_keyboard_key(rawPointer, macKeyCode, pressed ? 1 : 0) == 0
+  }
+
+  @discardableResult
+  func resetKeyboardState() -> Bool {
+    xello_engine_reset_keyboard_state(rawPointer) == 0
   }
 
   @discardableResult
@@ -439,6 +399,11 @@ nonisolated struct XelloEngineHandle: ~Copyable {
   @discardableResult
   func detachMetalLayer() -> Bool {
     xello_engine_detach_metal_layer(rawPointer) == 0
+  }
+
+  @discardableResult
+  func reconfigureMetalLayer(maxEdrHeadroom: Float) -> Bool {
+    xello_engine_reconfigure_metal_layer(rawPointer, maxEdrHeadroom) == 0
   }
 
   @discardableResult
@@ -475,8 +440,15 @@ nonisolated struct XelloEngineHandle: ~Copyable {
 
   private static func extractCString<T>(from tuple: T) -> String {
     withUnsafeBytes(of: tuple) { buffer in
-      let bytes = buffer.prefix { $0 != 0 }
-      return String(bytes: bytes, encoding: .utf8) ?? ""
+      if buffer.contains(0), let base = buffer.baseAddress {
+        return String(cString: base.assumingMemoryBound(to: CChar.self))
+      }
+      var terminated = Array(buffer)
+      terminated.append(0)
+      return terminated.withUnsafeBufferPointer { ptr in
+        guard let base = ptr.baseAddress else { return "" }
+        return String(cString: base)
+      }
     }
   }
 
@@ -544,8 +516,9 @@ nonisolated extension XelloEngineHandle {
   }
 
   @discardableResult
-  func setReadbackMode(_ mode: ReadbackMode) -> Bool {
-    xello_engine_set_readback_mode(rawPointer, mode.bridgeValue) == 0
+  func setReadbackMode(_ mode: ReadbackMode, isRuntimeOverride: Bool = false) -> Bool {
+    let src = isRuntimeOverride ? XELLO_CVAR_SOURCE_RUNTIME_OVERRIDE : XELLO_CVAR_SOURCE_GLOBAL_CONFIG
+    return xello_engine_set_readback_mode_with_source(rawPointer, mode.bridgeValue, src) == 0
   }
 
   var licenseMask: UInt32 {
@@ -553,7 +526,67 @@ nonisolated extension XelloEngineHandle {
   }
 
   @discardableResult
-  func setLicenseMask(_ mask: UInt32) -> Bool {
-    xello_engine_set_license_mask(rawPointer, mask) == 0
+  func setLicenseMask(_ mask: UInt32, isRuntimeOverride: Bool = false) -> Bool {
+    let src = isRuntimeOverride ? XELLO_CVAR_SOURCE_RUNTIME_OVERRIDE : XELLO_CVAR_SOURCE_GLOBAL_CONFIG
+    return xello_engine_set_license_mask_with_source(rawPointer, mask, src) == 0
+  }
+
+  var resolutionScale: ResolutionScaleOption {
+    ResolutionScaleOption(rawValue: Int(xello_engine_get_resolution_scale(rawPointer))) ?? .scale1x
+  }
+
+  @discardableResult
+  func setResolutionScale(_ scale: ResolutionScaleOption) -> Bool {
+    xello_engine_set_resolution_scale(rawPointer, UInt32(scale.rawValue)) == 0
+  }
+
+  var rumbleEnabled: Bool {
+    xello_engine_get_rumble_enabled(rawPointer) != 0
+  }
+
+  @discardableResult
+  func setRumbleEnabled(_ enabled: Bool) -> Bool {
+    xello_engine_set_rumble_enabled(rawPointer, enabled ? 1 : 0) == 0
+  }
+
+  var aotCacheEnabled: Bool {
+    xello_engine_get_aot_cache_enabled(rawPointer) != 0
+  }
+
+  @discardableResult
+  func setAotCacheEnabled(_ enabled: Bool) -> Bool {
+    xello_engine_set_aot_cache_enabled(rawPointer, enabled ? 1 : 0) == 0
+  }
+
+  var shaderCacheEnabled: Bool {
+    xello_engine_get_shader_cache_enabled(rawPointer) != 0
+  }
+
+  @discardableResult
+  func setShaderCacheEnabled(_ enabled: Bool) -> Bool {
+    xello_engine_set_shader_cache_enabled(rawPointer, enabled ? 1 : 0) == 0
+  }
+
+  @discardableResult
+  func setVirtualGamepad(userIndex: UInt32, gamepad: XelloVirtualGamepad) -> Bool {
+    var localPad = gamepad
+    return xello_engine_set_virtual_gamepad(rawPointer, userIndex, &localPad) == 0
+  }
+
+  @discardableResult
+  func clearVirtualGamepad(userIndex: UInt32) -> Bool {
+    xello_engine_clear_virtual_gamepad(rawPointer, userIndex) == 0
+  }
+
+  @discardableResult
+  func captureFramePng(to path: String) -> Bool {
+    guard !path.isEmpty else { return false }
+    return path.withCString { xello_engine_capture_frame_png(rawPointer, $0) == 0 }
+  }
+
+  @discardableResult
+  func requestGpuTrace(to path: String) -> Bool {
+    guard !path.isEmpty else { return false }
+    return path.withCString { xello_engine_request_gpu_trace(rawPointer, $0) == 0 }
   }
 }

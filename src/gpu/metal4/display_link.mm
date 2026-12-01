@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <memory>
 #include <mutex>
 
 // Forward-declare Obj-C delegate bridge in global scope before namespace xello::gpu::metal4.
@@ -27,36 +28,38 @@ struct DisplayLinkDelegateBridge {
 }  // namespace xello::gpu::metal4
 
 @interface XelloDisplayLinkDelegateProxy : NSObject <CAMetalDisplayLinkDelegate>
-- (instancetype)initWithOwner:(xello::gpu::metal4::DisplayLinkDelegateBridge*)owner;
+- (instancetype)initWithOwner:
+    (std::weak_ptr<xello::gpu::metal4::DisplayLinkDelegateBridge>)owner;
 - (void)clearOwner;
 @end
 
 @implementation XelloDisplayLinkDelegateProxy {
   std::mutex _owner_mutex;
-  xello::gpu::metal4::DisplayLinkDelegateBridge* _owner;
+  std::weak_ptr<xello::gpu::metal4::DisplayLinkDelegateBridge> _owner;
 }
 
-- (instancetype)initWithOwner:(xello::gpu::metal4::DisplayLinkDelegateBridge*)owner {
+- (instancetype)initWithOwner:
+    (std::weak_ptr<xello::gpu::metal4::DisplayLinkDelegateBridge>)owner {
   self = [super init];
   if (self != nil) {
-    _owner = owner;
+    _owner = std::move(owner);
   }
   return self;
 }
 
 - (void)clearOwner {
   std::scoped_lock lock(_owner_mutex);
-  _owner = nullptr;
+  _owner.reset();
 }
 
 - (void)metalDisplayLink:(CAMetalDisplayLink*)link needsUpdate:(CAMetalDisplayLinkUpdate*)update {
   (void)link;
-  xello::gpu::metal4::DisplayLinkDelegateBridge* target = nullptr;
+  std::shared_ptr<xello::gpu::metal4::DisplayLinkDelegateBridge> target;
   {
     std::scoped_lock lock(_owner_mutex);
-    target = _owner;
+    target = _owner.lock();
   }
-  if (target != nullptr) {
+  if (target) {
     target->HandleDisplayLinkUpdate(update);
   }
 }
@@ -103,6 +106,37 @@ constexpr float k_max_frame_latency = 3.0F;
   return val;
 }
 
+// Executes AppKit/CoreAnimation mutations on the main thread when a main AppKit RunLoop is live,
+// without deadlocking headless CLI/unit-test threads that do not pump dispatch_get_main_queue().
+void RunOnMainThreadIfAppKitActive(dispatch_block_t block) {
+  if ([NSThread isMainThread]) {
+    block();
+    return;
+  }
+  bool app_running = false;
+  Class ns_app_cls = NSClassFromString(@"NSApplication");
+  if (ns_app_cls != Nil) {
+    SEL shared_sel = NSSelectorFromString(@"sharedApplication");
+    if ([ns_app_cls respondsToSelector:shared_sel]) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+      id shared_app = [ns_app_cls performSelector:shared_sel];
+#pragma clang diagnostic pop
+      if (shared_app != nil) {
+        id running_obj = [shared_app valueForKey:@"running"];
+        if ([running_obj isKindOfClass:[NSNumber class]]) {
+          app_running = [static_cast<NSNumber*>(running_obj) boolValue] == YES;
+        }
+      }
+    }
+  }
+  if (app_running) {
+    dispatch_sync(dispatch_get_main_queue(), block);
+  } else {
+    block();
+  }
+}
+
 }  // namespace
 
 // =============================================================================
@@ -145,7 +179,7 @@ FrameRateRangeConfig FrameRateRangeConfig::ClampedForTargetFps(std::uint32_t tar
         .preferred_hz = hi,
     };
   }
-  const float desired = static_cast<float>(target_fps);
+  const auto desired = static_cast<float>(target_fps);
   // If target FPS is below the nominal VRR floor (e.g., 24 Hz), lower the floor cleanly so
   // minimum <= preferred <= maximum always holds.
   const float eff_lo = std::clamp(std::min(lo, desired), k_min_supported_hz, hi);
@@ -244,36 +278,38 @@ ResolvedDisplayLayerConfig ConfigureMetalLayerForPresentation(void* ca_metal_lay
   }
 
   @autoreleasepool {
-    CAMetalLayer* layer = (__bridge CAMetalLayer*)ca_metal_layer;
-    if (context != nullptr && context->IsInitialized() && context->impl() != nullptr &&
-        context->impl()->device != nil) {
-      layer.device = context->impl()->device;
-    }
-
-    layer.maximumDrawableCount = resolved.max_drawable_count;
-    layer.displaySyncEnabled = resolved.display_sync_enabled ? YES : NO;
-    layer.framebufferOnly = resolved.framebuffer_only ? YES : NO;
-    layer.wantsExtendedDynamicRangeContent = resolved.edr_active ? YES : NO;
-    layer.pixelFormat = ToMtlLayerPixelFormat(resolved.pixel_format);
-
-    CGColorSpaceRef cs = CGColorSpaceCreateWithName(ToCgColorSpaceName(resolved.color_space));
-    if (cs != nullptr) {
-      layer.colorspace = cs;
-      CGColorSpaceRelease(cs);
-    }
-
-    if (resolved.edr_active && [CAEDRMetadata isAvailable]) {
-      if (resolved.metadata_kind == EdrMetadataKind::kHlg) {
-        layer.EDRMetadata = [CAEDRMetadata HLGMetadata];
-      } else {
-        layer.EDRMetadata =
-            [CAEDRMetadata HDR10MetadataWithMinLuminance:resolved.hdr10_min_luminance_nits
-                                            maxLuminance:resolved.hdr10_max_luminance_nits
-                                      opticalOutputScale:resolved.hdr10_optical_output_scale];
+    auto* layer = (__bridge CAMetalLayer*)ca_metal_layer;
+    RunOnMainThreadIfAppKitActive(^{
+      if (context != nullptr && context->IsInitialized() && context->impl() != nullptr &&
+          context->impl()->device != nil) {
+        layer.device = context->impl()->device;
       }
-    } else {
-      layer.EDRMetadata = nil;
-    }
+
+      layer.maximumDrawableCount = resolved.max_drawable_count;
+      layer.displaySyncEnabled = resolved.display_sync_enabled ? YES : NO;
+      layer.framebufferOnly = resolved.framebuffer_only ? YES : NO;
+      layer.wantsExtendedDynamicRangeContent = resolved.edr_active ? YES : NO;
+      layer.pixelFormat = ToMtlLayerPixelFormat(resolved.pixel_format);
+
+      CGColorSpaceRef cs = CGColorSpaceCreateWithName(ToCgColorSpaceName(resolved.color_space));
+      if (cs != nullptr) {
+        layer.colorspace = cs;
+        CGColorSpaceRelease(cs);
+      }
+
+      if (resolved.edr_active && [CAEDRMetadata isAvailable]) {
+        if (resolved.metadata_kind == EdrMetadataKind::kHlg) {
+          layer.EDRMetadata = [CAEDRMetadata HLGMetadata];
+        } else {
+          layer.EDRMetadata =
+              [CAEDRMetadata HDR10MetadataWithMinLuminance:resolved.hdr10_min_luminance_nits
+                                              maxLuminance:resolved.hdr10_max_luminance_nits
+                                        opticalOutputScale:resolved.hdr10_optical_output_scale];
+        }
+      } else {
+        layer.EDRMetadata = nil;
+      }
+    });
 
     XELLO_LOG_INFO(xello::base::LogCategory::kGpu,
                    "Configured CAMetalLayer (edr={}, format={}, colorspace={}, headroom={:.2f})",
@@ -307,9 +343,12 @@ PresentResult PresentDrawable(Metal4Context* context, void* mtl4_command_buffer,
   }
 
   @autoreleasepool {
-    id<MTL4CommandQueue> queue = context->impl()->command_queue;
-    id<MTL4CommandBuffer> cmd_buf = (__bridge id<MTL4CommandBuffer>)mtl4_command_buffer;
-    id<CAMetalDrawable> drawable = (__bridge id<CAMetalDrawable>)ca_metal_drawable;
+    auto* ctx_impl = context->impl();
+    ctx_impl->FlushResidencySetIfDirty();
+
+    id<MTL4CommandQueue> queue = ctx_impl->command_queue;
+    auto cmd_buf = (__bridge id<MTL4CommandBuffer>)mtl4_command_buffer;
+    auto drawable = (__bridge id<CAMetalDrawable>)ca_metal_drawable;
 
     MTL4CommitOptions* opts = [[MTL4CommitOptions alloc] init];
     [opts addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
@@ -330,9 +369,25 @@ PresentResult PresentDrawable(Metal4Context* context, void* mtl4_command_buffer,
     id<MTL4CommandBuffer> cbs[1] = {cmd_buf};
     [queue commit:cbs count:1 options:opts];
     result.executed_steps[1] = PresentationStep::kCommitCommandBuffer;
+    ctx_impl->stat_command_buffers_committed.fetch_add(1U, std::memory_order_relaxed);
 
     [queue signalDrawable:drawable];
     result.executed_steps[2] = PresentationStep::kSignalDrawable;
+
+    // Synchronize the presented commit through Metal4Context's MTLSharedEvent & slot fence state
+    // machine so BeginFrame never resets an in-flight command allocator.
+    const std::uint64_t fence = context->SignalFence();
+    if (ctx_impl->frame_active && cmd_buf == ctx_impl->command_buffers[ctx_impl->current_frame_slot]) {
+      const std::uint32_t slot = ctx_impl->current_frame_slot;
+      ctx_impl->slot_fences[slot] = fence;
+      ctx_impl->frame_active = false;
+      if (ctx_impl->capture_triggered_for_current_frame) {
+        context->EndGpuTraceCapture();
+        ctx_impl->capture_triggered_for_current_frame = false;
+      }
+      ctx_impl->current_frame_slot = (slot + 1U) % Metal4Context::max_frames_in_flight;
+      ++ctx_impl->frame_counter;
+    }
 
     if (std::isfinite(target_presentation_timestamp_s) && target_presentation_timestamp_s > 0.0) {
       [drawable presentAtTime:target_presentation_timestamp_s];
@@ -362,6 +417,7 @@ struct Metal4DisplayLink::Impl final : public DisplayLinkDelegateBridge {
 
   DisplayLinkConfig link_config{};
   ResolvedDisplayLayerConfig resolved_layer_config{};
+  std::atomic<float> effective_edr_headroom{1.0F};
   bool attached = false;
   bool paused = false;
 
@@ -413,7 +469,7 @@ struct Metal4DisplayLink::Impl final : public DisplayLinkDelegateBridge {
       payload.target_presentation_timestamp_s = update.targetPresentationTimestamp;
       payload.drawable_width = (tex != nil) ? static_cast<std::uint32_t>(tex.width) : 0U;
       payload.drawable_height = (tex != nil) ? static_cast<std::uint32_t>(tex.height) : 0U;
-      payload.max_edr_headroom = resolved_layer_config.effective_max_edr_headroom;
+      payload.max_edr_headroom = effective_edr_headroom.load(std::memory_order_acquire);
       DeliverUpdate(payload);
     }
   }
@@ -423,7 +479,7 @@ struct Metal4DisplayLink::Impl final : public DisplayLinkDelegateBridge {
 // Metal4DisplayLink Public Interface
 // =============================================================================
 
-Metal4DisplayLink::Metal4DisplayLink() : impl_(std::make_unique<Impl>()) {}
+Metal4DisplayLink::Metal4DisplayLink() : impl_(std::make_shared<Impl>()) {}
 
 Metal4DisplayLink::~Metal4DisplayLink() { Detach(); }
 
@@ -444,6 +500,8 @@ bool Metal4DisplayLink::AttachToMetalLayer(void* ca_metal_layer, Metal4Context* 
 
   impl_->resolved_layer_config =
       ConfigureMetalLayerForPresentation(ca_metal_layer, context, layer_config);
+  impl_->effective_edr_headroom.store(impl_->resolved_layer_config.effective_max_edr_headroom,
+                                      std::memory_order_release);
 
   // Headless/offscreen safe: gracefully skip CAMetalDisplayLink creation when no layer is provided.
   if (ca_metal_layer == nullptr) {
@@ -452,7 +510,7 @@ bool Metal4DisplayLink::AttachToMetalLayer(void* ca_metal_layer, Metal4Context* 
   }
 
   @autoreleasepool {
-    CAMetalLayer* layer = (__bridge CAMetalLayer*)ca_metal_layer;
+    auto* layer = (__bridge CAMetalLayer*)ca_metal_layer;
     impl_->layer = layer;
 
     // Attach CAMetalLayer's Metal 4 residency set so presented drawables are always resident.
@@ -465,27 +523,37 @@ bool Metal4DisplayLink::AttachToMetalLayer(void* ca_metal_layer, Metal4Context* 
       }
     }
 
-    CAMetalDisplayLink* link = [[CAMetalDisplayLink alloc] initWithMetalLayer:layer];
+    __block CAMetalDisplayLink* link = nil;
+    __block XelloDisplayLinkDelegateProxy* proxy = nil;
+    std::weak_ptr<DisplayLinkDelegateBridge> weak_owner = impl_;
+    const FrameRateRangeConfig rate_range = impl_->link_config.frame_rate_range;
+    const float pref_latency = impl_->link_config.preferred_frame_latency;
+    const bool start_paused = impl_->paused;
+    const bool use_common_modes = impl_->link_config.use_common_run_loop_modes;
+
+    RunOnMainThreadIfAppKitActive(^{
+      link = [[CAMetalDisplayLink alloc] initWithMetalLayer:layer];
+      if (link == nil) {
+        return;
+      }
+      proxy = [[XelloDisplayLinkDelegateProxy alloc] initWithOwner:weak_owner];
+      link.delegate = proxy;
+      link.preferredFrameRateRange =
+          CAFrameRateRangeMake(rate_range.minimum_hz, rate_range.maximum_hz,
+                               rate_range.preferred_hz);
+      link.preferredFrameLatency = pref_latency;
+      link.paused = start_paused ? YES : NO;
+
+      NSRunLoopMode mode = use_common_modes ? NSRunLoopCommonModes : NSDefaultRunLoopMode;
+      [link addToRunLoop:[NSRunLoop mainRunLoop] forMode:mode];
+    });
+
     if (link == nil) {
       XELLO_LOG_ERROR(xello::base::LogCategory::kGpu,
                       "CAMetalDisplayLink initWithMetalLayer returned nil");
       Detach();
       return false;
     }
-
-    XelloDisplayLinkDelegateProxy* proxy =
-        [[XelloDisplayLinkDelegateProxy alloc] initWithOwner:impl_.get()];
-    link.delegate = proxy;
-    link.preferredFrameRateRange =
-        CAFrameRateRangeMake(impl_->link_config.frame_rate_range.minimum_hz,
-                             impl_->link_config.frame_rate_range.maximum_hz,
-                             impl_->link_config.frame_rate_range.preferred_hz);
-    link.preferredFrameLatency = impl_->link_config.preferred_frame_latency;
-    link.paused = impl_->paused ? YES : NO;
-
-    NSRunLoopMode mode =
-        impl_->link_config.use_common_run_loop_modes ? NSRunLoopCommonModes : NSDefaultRunLoopMode;
-    [link addToRunLoop:[NSRunLoop mainRunLoop] forMode:mode];
 
     impl_->proxy = proxy;
     impl_->display_link = link;
@@ -504,20 +572,28 @@ bool Metal4DisplayLink::AttachToMetalLayer(void* ca_metal_layer, Metal4Context* 
 
 void Metal4DisplayLink::Detach() {
   @autoreleasepool {
-    if (impl_->proxy != nil) {
-      [impl_->proxy clearOwner];
-    }
-    if (impl_->display_link != nil) {
-      impl_->display_link.paused = YES;
-      impl_->display_link.delegate = nil;
-      [impl_->display_link invalidate];
-      impl_->display_link = nil;
-    }
+    XelloDisplayLinkDelegateProxy* proxy_to_clear = impl_->proxy;
+    CAMetalDisplayLink* link_to_invalidate = impl_->display_link;
     impl_->proxy = nil;
+    impl_->display_link = nil;
+
+    if (proxy_to_clear != nil) {
+      [proxy_to_clear clearOwner];
+    }
+    if (link_to_invalidate != nil) {
+      RunOnMainThreadIfAppKitActive(^{
+        link_to_invalidate.paused = YES;
+        link_to_invalidate.delegate = nil;
+        [link_to_invalidate invalidate];
+      });
+    }
 
     if (impl_->attached_layer_residency_set != nil && impl_->context != nullptr &&
         impl_->context->IsInitialized() && impl_->context->impl() != nullptr &&
         impl_->context->impl()->command_queue != nil) {
+      // Wait for GPU idle before removing the layer's residency set from the queue so in-flight
+      // presentation commands never lose drawable residency.
+      impl_->context->WaitForIdle(2000U);
       [impl_->context->impl()->command_queue
           removeResidencySet:impl_->attached_layer_residency_set];
     }
@@ -579,6 +655,8 @@ ResolvedDisplayLayerConfig Metal4DisplayLink::ReconfigureLayer(
     const DisplayLayerConfig& layer_config) {
   impl_->resolved_layer_config = ConfigureMetalLayerForPresentation((__bridge void*)impl_->layer,
                                                                     impl_->context, layer_config);
+  impl_->effective_edr_headroom.store(impl_->resolved_layer_config.effective_max_edr_headroom,
+                                      std::memory_order_release);
   return impl_->resolved_layer_config;
 }
 

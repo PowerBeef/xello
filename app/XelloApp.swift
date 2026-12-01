@@ -1,10 +1,21 @@
 // Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
+import AppKit
 import SwiftUI
+
+/// AppKit lifecycle delegate ensuring cooperative C++23 engine shutdown on `⌘Q` (HIGH-3).
+final class XelloAppDelegate: NSObject, NSApplicationDelegate {
+  var onWillTerminate: (() -> Void)?
+
+  func applicationWillTerminate(_ notification: Notification) {
+    onWillTerminate?()
+  }
+}
 
 @main
 struct XelloApp: App {
+  @NSApplicationDelegateAdaptor(XelloAppDelegate.self) private var appDelegate
   @State private var session: EmulatorSession
 
   init() {
@@ -23,6 +34,12 @@ struct XelloApp: App {
     WindowGroup("Xello") {
       XelloRootSceneView(session: session)
         .frame(minWidth: 760, minHeight: 520)
+        .onAppear {
+          let targetSession = session
+          appDelegate.onWillTerminate = { [weak targetSession] in
+            targetSession?.shutdownSynchronously()
+          }
+        }
         .onOpenURL { url in
           session.handleOpenURL(url)
         }

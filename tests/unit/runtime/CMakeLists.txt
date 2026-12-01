@@ -4,6 +4,7 @@
 # Per-module unit tests for xello-runtime and Wave 3A subsystem interfaces.
 
 target_sources(xello-tests PRIVATE
+  hardening_runtime_test.cc
   emulator_e2e_test.cc
   phase6_e2e_test.cc
   phase8_e2e_test.cc

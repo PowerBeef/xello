@@ -81,6 +81,6 @@ struct AudioSettingsView: View {
       }
     }
     .formStyle(.grouped)
-    .accessibilityIdentifier(AccessibilityID.settingsTabAudio)
+    .accessibilityIdentifier(AccessibilityID.settingsPaneAudio)
   }
 }

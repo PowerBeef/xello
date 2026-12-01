@@ -93,6 +93,7 @@ class IGraphicsSystem {
 
   [[nodiscard]] virtual DisplayMode GetCurrentDisplayMode() const noexcept { return DisplayMode{}; }
   virtual void SetDisplayMode(const DisplayMode& mode) { (void)mode; }
+  // NOLINTNEXTLINE(performance-unnecessary-value-param)
   virtual void SetInterruptCallback(VBlankCallback cb) { (void)cb; }
 
   [[nodiscard]] virtual std::uint64_t swap_count() const noexcept { return 0U; }

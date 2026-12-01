@@ -172,7 +172,8 @@ vertex PresentBlitVertexOut present_blit_vertex(uint vertex_id [[vertex_id]]) {
 }
 
 fragment float4 present_blit_fragment(PresentBlitVertexOut in [[stage_in]],
-                                      texture2d<float, access::sample> source_texture [[texture(0)]],
+                                      texture2d<float, access::sample> source_texture
+                                      [[texture(0)]],
                                       sampler source_sampler [[sampler(0)]]) {
   return source_texture.sample(source_sampler, in.texcoord);
 }
@@ -181,8 +182,8 @@ fragment float4 present_blit_fragment(PresentBlitVertexOut in [[stage_in]],
 // 2. Native EDR/HDR & SDR Tone-Mapped Presentation Blit
 // =============================================================================
 
-vertex PresentBlitVertexOut present_edr_vertex(
-    uint vertex_id [[vertex_id]], constant PresentBlitParams& params [[buffer(0)]]) {
+vertex PresentBlitVertexOut present_edr_vertex(uint vertex_id [[vertex_id]],
+                                               constant PresentBlitParams& params [[buffer(0)]]) {
   const float2 uv = float2(float((vertex_id << 1u) & 2u), float(vertex_id & 2u));
 
   PresentBlitVertexOut out;

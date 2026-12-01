@@ -31,9 +31,28 @@ namespace {
 
 thread_local XThread* g_current_xthread = nullptr;
 
-std::mutex g_cancel_sig_mutex;
-std::uint32_t g_cancel_sig_refcount = 0U;
-struct sigaction g_prev_sigusr1{};
+std::once_flag g_cancel_sig_once;
+
+[[nodiscard]] bool IsGuestRangeReadable(const memory::Memory& mem, std::uint32_t guest_addr,
+                                        std::uint32_t size) noexcept {
+  if (size == 0U) {
+    return true;
+  }
+  const std::uint64_t end =
+      static_cast<std::uint64_t>(guest_addr) + static_cast<std::uint64_t>(size);
+  if (end > 0x100000000ULL) {
+    return false;
+  }
+  std::uint64_t page = static_cast<std::uint64_t>(guest_addr) & ~0xFFFULL;
+  while (page < end) {
+    const auto entry = mem.shadow_page_table().LoadAddress(static_cast<std::uint32_t>(page));
+    if (entry.Access() == memory::PageAccess::kNoAccess) {
+      return false;
+    }
+    page += memory::guest_page_size_4k;
+  }
+  return true;
+}
 
 [[nodiscard]] std::uintptr_t ExtractCancelSignalHostPc(void* ucontext_ptr) noexcept {
   if (ucontext_ptr == nullptr) {
@@ -50,9 +69,9 @@ struct sigaction g_prev_sigusr1{};
 #endif
 }
 
-// Async-signal-safe SIGUSR1 handler for breaking a terminating XThread out of a pure-JIT PPC
-// spin loop. Strictly a no-op whenever host_pc is outside MAP_JIT, recovery_jmp is unset, or
-// termination has not been requested.
+// SIGUSR1 handler installed ONCE for process lifetime (never restored to SIG_DFL so queued
+// SIGUSR1 signals can never kill the host process). Strictly a no-op whenever host_pc is outside
+// MAP_JIT, recovery_jmp is unset, or termination has not been requested.
 void CancelSignalHandler(int /*sig*/, siginfo_t* /*info*/, void* ucontext_ptr) noexcept {
   const std::uintptr_t host_pc = ExtractCancelSignalHostPc(ucontext_ptr);
   if (host_pc == 0U) {
@@ -61,11 +80,12 @@ void CancelSignalHandler(int /*sig*/, siginfo_t* /*info*/, void* ucontext_ptr) n
 
   cpu::a64::ActiveGuestThreadState* state = cpu::a64::A64ExceptionHandler::CurrentThreadState();
   if (state == nullptr || !state->has_recovery_jmp || state->recovery_jmp == nullptr ||
-      state->code_cache == nullptr || !state->code_cache->ContainsHostPc(host_pc)) {
+      state->code_cache == nullptr || !state->code_cache->ContainsHostPc(host_pc) ||
+      state->ctx == nullptr) {
     return;
   }
 
-  XThread* cur = XThread::GetCurrentThread();
+  auto* cur = static_cast<XThread*>(state->ctx->thread_state);
   if (cur == nullptr) {
     return;
   }
@@ -77,51 +97,20 @@ void CancelSignalHandler(int /*sig*/, siginfo_t* /*info*/, void* ucontext_ptr) n
     return;
   }
 
-  if (state->ctx != nullptr) {
-    (void)cpu::a64::ReleaseActiveReservation(state->ctx);
-  }
+  (void)cpu::a64::ReleaseActiveReservation(state->ctx);
   state->last_fault = cpu::a64::GuestFaultRecord{};
   ::siglongjmp(*state->recovery_jmp, 1);
 }
 
-class ScopedCancelSignalHandler {
- public:
-  ScopedCancelSignalHandler() noexcept {
-    std::scoped_lock lock(g_cancel_sig_mutex);
-    if (g_cancel_sig_refcount == 0U) {
-      struct sigaction sa{};
-      sa.sa_sigaction = &CancelSignalHandler;
-      sigemptyset(&sa.sa_mask);
-      sa.sa_flags = SA_SIGINFO | SA_RESTART;
-      if (::sigaction(SIGUSR1, &sa, &g_prev_sigusr1) == 0) {
-        ++g_cancel_sig_refcount;
-        installed_ = true;
-      }
-    } else {
-      ++g_cancel_sig_refcount;
-      installed_ = true;
-    }
-  }
-
-  ~ScopedCancelSignalHandler() noexcept {
-    if (!installed_) {
-      return;
-    }
-    std::scoped_lock lock(g_cancel_sig_mutex);
-    if (g_cancel_sig_refcount > 0U) {
-      --g_cancel_sig_refcount;
-      if (g_cancel_sig_refcount == 0U) {
-        (void)::sigaction(SIGUSR1, &g_prev_sigusr1, nullptr);
-      }
-    }
-  }
-
-  ScopedCancelSignalHandler(const ScopedCancelSignalHandler&) = delete;
-  ScopedCancelSignalHandler& operator=(const ScopedCancelSignalHandler&) = delete;
-
- private:
-  bool installed_ = false;
-};
+void EnsureCancelSignalHandlerInstalled() noexcept {
+  std::call_once(g_cancel_sig_once, []() noexcept {
+    struct sigaction sa{};
+    sa.sa_sigaction = &CancelSignalHandler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    (void)::sigaction(SIGUSR1, &sa, nullptr);
+  });
+}
 
 struct ScopedCurrentXThread {
   XThread* previous = nullptr;
@@ -217,7 +206,20 @@ XThread::XThread(KernelState* kernel_state, XThreadCreateParams params)
 
 XThread::~XThread() {
   Terminate(exit_code_.load(std::memory_order_acquire));
-  Join();
+  bool self_destruct = false;
+  {
+    std::scoped_lock lock(lifecycle_mutex_);
+    if (host_thread_.joinable() && host_thread_.get_id() == std::this_thread::get_id()) {
+      host_thread_.detach();
+      joined_ = true;
+      self_destruct = true;
+    }
+  }
+  if (self_destruct) {
+    join_cv_.notify_all();
+  } else {
+    Join();
+  }
   CleanupGuestResources();
 }
 
@@ -252,7 +254,10 @@ bool XThread::AllocateGuestResources() {
     return false;
   }
 
-  // 2. Allocate guest TLS block (optional static XEX TLS prefix + 256 dynamic 32-bit slots).
+  // 2. Allocate guest TLS block: [static XEX `.tls` image (data_size)] [dynamic KeTlsAlloc slots].
+  //    KPCR::tls_ptr (r13[0]) points at the STATIC block, where compiler-generated
+  //    __declspec(thread) accesses index positive offsets; the dynamic slot array lives in a
+  //    separate, non-overlapping region right after it.
   std::uint32_t static_tls_size = 0U;
   std::uint32_t static_tls_raw_addr = 0U;
   std::uint32_t static_tls_raw_size = 0U;
@@ -276,9 +281,17 @@ bool XThread::AllocateGuestResources() {
   }
   mem.ZeroGuest(tls_alloc_base_, total_tls_bytes);
   if (static_tls_raw_addr != 0U && static_tls_raw_size > 0U) {
-    std::memcpy(mem.TranslateVirtual(tls_alloc_base_), mem.TranslateVirtual(static_tls_raw_addr),
-                static_tls_raw_size);
+    if (IsGuestRangeReadable(mem, static_tls_raw_addr, static_tls_raw_size)) {
+      std::memcpy(mem.TranslateVirtual(tls_alloc_base_), mem.TranslateVirtual(static_tls_raw_addr),
+                  static_tls_raw_size);
+    } else {
+      XELLO_LOG_WARN(base::LogCategory::kKernel,
+                     "XThread: static TLS template 0x{:08X}+0x{:X} is not mapped; zero-filled",
+                     static_tls_raw_addr, static_tls_raw_size);
+    }
   }
+  tls_static_addr_ = tls_alloc_base_;
+  tls_static_size_ = static_tls_size;
   tls_guest_addr_ = tls_alloc_base_ + static_tls_size;
 
   // 3. Allocate guest stack in 4 KiB VirtualHeap (< 0x40000000 -> kKnownVirtualLow for r1).
@@ -325,6 +338,7 @@ bool XThread::AllocateGuestResources() {
 }
 
 void XThread::SyncGuestControlBlocks() noexcept {
+  std::scoped_lock res_lock(guest_resources_mutex_);
   if (!guest_resources_allocated_ || kernel_state_ == nullptr ||
       kernel_state_->memory() == nullptr || !kernel_state_->memory()->IsInitialized()) {
     return;
@@ -336,7 +350,9 @@ void XThread::SyncGuestControlBlocks() noexcept {
 
   const auto cpu_idx = static_cast<std::uint8_t>(processor_number_.load(std::memory_order_acquire));
 
-  kpcr->tls_ptr = tls_guest_addr_;
+  // KPCR::tls_ptr (r13[0]) points to static TLS (tls_alloc_base_), while KTHREAD::tls_address
+  // points to the separate non-overlapping dynamic KeTlsAlloc slot array.
+  kpcr->tls_ptr = (tls_static_addr_ != 0U) ? tls_static_addr_ : tls_guest_addr_;
   kpcr->pcr_ptr = kpcr_guest_addr_;
   kpcr->stack_base_ptr = stack_base_;
   kpcr->stack_end_ptr = stack_limit_;
@@ -363,36 +379,45 @@ void XThread::SyncGuestControlBlocks() noexcept {
 }
 
 void XThread::CleanupGuestResources() {
-  if (!guest_resources_allocated_) {
-    return;
+  std::uint32_t kthread_addr = 0U;
+  std::uint32_t kpcr_addr = 0U;
+  std::uint32_t tls_base = 0U;
+  std::uint32_t stack_lim = 0U;
+  {
+    std::scoped_lock res_lock(guest_resources_mutex_);
+    if (!guest_resources_allocated_) {
+      return;
+    }
+    guest_resources_allocated_ = false;
+    kthread_addr = std::exchange(kthread_guest_addr_, 0U);
+    kpcr_addr = std::exchange(kpcr_guest_addr_, 0U);
+    tls_base = std::exchange(tls_alloc_base_, 0U);
+    tls_static_addr_ = 0U;
+    tls_static_size_ = 0U;
+    tls_guest_addr_ = 0U;
+    stack_lim = std::exchange(stack_limit_, 0U);
+    stack_base_ = 0U;
+    stack_alloc_size_ = 0U;
   }
-  guest_resources_allocated_ = false;
 
   if (kernel_state_ != nullptr && kernel_state_->IsInitialized()) {
-    if (kthread_guest_addr_ != 0U) {
-      kernel_state_->object_table().UnregisterGuestObject(kthread_guest_addr_, this);
-      kernel_state_->FreeKernelMemory(kthread_guest_addr_);
+    if (kthread_addr != 0U) {
+      kernel_state_->object_table().UnregisterGuestObject(kthread_addr, this);
+      kernel_state_->FreeKernelMemory(kthread_addr);
     }
-    if (kpcr_guest_addr_ != 0U) {
-      kernel_state_->FreeKernelMemory(kpcr_guest_addr_);
+    if (kpcr_addr != 0U) {
+      kernel_state_->FreeKernelMemory(kpcr_addr);
     }
-    if (tls_alloc_base_ != 0U && kernel_state_->memory() != nullptr &&
+    if (tls_base != 0U && kernel_state_->memory() != nullptr &&
         kernel_state_->memory()->IsInitialized()) {
-      (void)kernel_state_->memory()->Deallocate(tls_alloc_base_);
+      (void)kernel_state_->memory()->Deallocate(tls_base);
     }
-    if (stack_limit_ != 0U && kernel_state_->memory() != nullptr &&
+    if (stack_lim != 0U && kernel_state_->memory() != nullptr &&
         kernel_state_->memory()->IsInitialized()) {
-      (void)kernel_state_->memory()->Deallocate(stack_limit_);
+      (void)kernel_state_->memory()->Deallocate(stack_lim);
     }
   }
 
-  kpcr_guest_addr_ = 0U;
-  kthread_guest_addr_ = 0U;
-  tls_alloc_base_ = 0U;
-  tls_guest_addr_ = 0U;
-  stack_limit_ = 0U;
-  stack_base_ = 0U;
-  stack_alloc_size_ = 0U;
   set_guest_object_ptr(0U);
 }
 
@@ -435,37 +460,61 @@ bool XThread::Create(bool register_in_kernel) {
     suspend_count_ = 0U;
   }
 
-  if (guest_resources_allocated_ && kernel_state_ != nullptr &&
-      kernel_state_->memory() != nullptr && kernel_state_->memory()->IsInitialized()) {
-    auto* kthread = reinterpret_cast<GuestKthread*>(
-        kernel_state_->memory()->TranslateVirtual(kthread_guest_addr_));
-    kthread->suspend_count = suspend_count_;
+  {
+    std::scoped_lock res_lock(guest_resources_mutex_);
+    if (guest_resources_allocated_ && kernel_state_ != nullptr &&
+        kernel_state_->memory() != nullptr && kernel_state_->memory()->IsInitialized()) {
+      auto* kthread = reinterpret_cast<GuestKthread*>(
+          kernel_state_->memory()->TranslateVirtual(kthread_guest_addr_));
+      kthread->suspend_count = suspend_count_;
+    }
   }
 
-  created_ = true;
-  terminated_.store(false, std::memory_order_release);
-  {
-    std::scoped_lock exit_lock(exit_mutex_);
-    host_thread_exited_ = false;
-  }
   const bool already_terminating =
       (kernel_state_ != nullptr &&
        (kernel_state_->IsTitleTerminationRequested() || kernel_state_->IsShuttingDown()));
-  termination_requested_.store(already_terminating, std::memory_order_release);
 
   registered_in_kernel_ = register_in_kernel && (kernel_state_ != nullptr);
   if (registered_in_kernel_) {
-    kernel_state_->RegisterThread(this);
+    if (!kernel_state_->RegisterThread(this)) {
+      registered_in_kernel_ = false;
+      CleanupGuestResources();
+      return false;
+    }
     if (kthread_guest_addr_ != 0U) {
       kernel_state_->object_table().RegisterGuestObject(kthread_guest_addr_, this);
     }
   }
 
+  created_ = true;
+  join_in_progress_ = false;
+  joined_ = false;
+  terminated_.store(false, std::memory_order_release);
+  {
+    std::scoped_lock exit_lock(exit_mutex_);
+    host_thread_exited_ = false;
+  }
+  termination_requested_.store(already_terminating, std::memory_order_release);
+
   std::string host_name =
       params_.name.empty() ? ("xthread-" + std::to_string(thread_id_)) : params_.name;
 
-  host_thread_ = base::SpawnThread(base::ThreadRole::kGuestCpu, std::move(host_name),
-                                   [this]() { ThreadMain(); });
+  // Retain a self-reference for the lifetime of ThreadMain() so dropping all external refs
+  // while the thread is still executing never destroys `this` mid-flight.
+  Retain();
+  try {
+    host_thread_ = base::SpawnThread(base::ThreadRole::kGuestCpu, std::move(host_name),
+                                     [this]() { ThreadMain(); });
+  } catch (...) {
+    Release();
+    if (registered_in_kernel_) {
+      kernel_state_->UnregisterThread(thread_id_);
+      registered_in_kernel_ = false;
+    }
+    created_ = false;
+    CleanupGuestResources();
+    throw;
+  }
   return true;
 }
 
@@ -481,6 +530,8 @@ void XThread::WaitIfSuspended() {
 }
 
 void XThread::ThreadMain() {
+  // Adopt the self-reference retained in Create() so `this` remains valid until ThreadMain exits.
+  ObjectRef<XThread> self_guard(this, ObjectRef<XThread>::AdoptTag{});
   (void)base::SetCurrentThreadRole(base::ThreadRole::kGuestCpu);
   ScopedCurrentXThread current_guard(this);
 
@@ -510,13 +561,16 @@ void XThread::ThreadMain() {
     WaitCoordinator& coord = wait_coordinator();
     std::scoped_lock lock(coord.mutex());
     terminated_.store(true, std::memory_order_release);
-    if (guest_resources_allocated_ && kernel_state_ != nullptr &&
-        kernel_state_->memory() != nullptr && kernel_state_->memory()->IsInitialized()) {
-      auto* kthread = reinterpret_cast<GuestKthread*>(
-          kernel_state_->memory()->TranslateVirtual(kthread_guest_addr_));
-      kthread->signal_state = 1;
-      kthread->exit_status = result_code;
-      kthread->exit_time = base::QueryGuestSystemTime();
+    {
+      std::scoped_lock res_lock(guest_resources_mutex_);
+      if (guest_resources_allocated_ && kernel_state_ != nullptr &&
+          kernel_state_->memory() != nullptr && kernel_state_->memory()->IsInitialized()) {
+        auto* kthread = reinterpret_cast<GuestKthread*>(
+            kernel_state_->memory()->TranslateVirtual(kthread_guest_addr_));
+        kthread->signal_state = 1;
+        kthread->exit_status = result_code;
+        kthread->exit_time = base::QueryGuestSystemTime();
+      }
     }
     coord.NotifyAllLocked();
   }
@@ -577,8 +631,9 @@ std::uint64_t XThread::ExecuteGuestCallback(std::uint32_t guest_routine, std::ui
     return 0ULL;
   }
 
-  // Save caller's volatile GPRs, LR, CTR, CR, XER, and stack pointer so nested guest callbacks
-  // (APCs, DPCs, VBlank/Audio callbacks) never corrupt an interrupted guest frame.
+  // Save caller's volatile GPRs, LR, CTR, CR, XER, FPRs, VMX128 vectors, FPSCR, VSCR, and stack
+  // pointer so nested guest callbacks (APCs, DPCs, VBlank/Audio callbacks, unwind handlers) never
+  // corrupt an interrupted guest frame.
   const std::uint64_t saved_r0 = context_->r[0];
   const std::uint64_t saved_r1 = context_->r[1];
   std::array<std::uint64_t, 10> saved_r3_to_r12{};
@@ -590,10 +645,32 @@ std::uint64_t XThread::ExecuteGuestCallback(std::uint32_t guest_routine, std::ui
   std::array<std::uint32_t, cpu::ppc::num_cr_fields> saved_cr{};
   std::memcpy(saved_cr.data(), context_->cr_fields, sizeof(saved_cr));
   const std::uint32_t saved_xer = context_->GetXer();
+  const std::uint32_t saved_fpscr = context_->fpscr;
+  const std::uint32_t saved_vscr = context_->vscr;
+  std::array<double, cpu::ppc::num_fprs> saved_fprs{};
+  std::memcpy(saved_fprs.data(), context_->f, sizeof(saved_fprs));
+  std::array<cpu::ppc::Vec128, cpu::ppc::num_vrs> saved_vrs{};
+  std::memcpy(saved_vrs.data(), context_->v, sizeof(saved_vrs));
 
-  // Carve a fresh 16-byte aligned 128-byte linkage frame on the guest stack.
-  if (context_->r[1] > 0x100U) {
-    context_->r[1] = (context_->r[1] - 0x80U) & ~0xFULL;
+  // Carve a fresh 16-byte aligned 128-byte linkage frame on the guest stack with bounds check.
+  std::uint32_t cur_stack_limit = 0U;
+  std::uint32_t cur_stack_base = 0U;
+  {
+    std::scoped_lock res_lock(guest_resources_mutex_);
+    cur_stack_limit = stack_limit_;
+    cur_stack_base = stack_base_;
+  }
+  if (cur_stack_limit != 0U && cur_stack_base > cur_stack_limit) {
+    if (context_->r[1] < static_cast<std::uint64_t>(cur_stack_limit) + 0x80ULL ||
+        context_->r[1] > static_cast<std::uint64_t>(cur_stack_base)) {
+      XELLO_LOG_WARN(base::LogCategory::kKernel,
+                     "XThread {} callback stack 0x{:X} outside [0x{:08X}, 0x{:08X}] at 0x{:08X}",
+                     thread_id_, context_->r[1], cur_stack_limit, cur_stack_base, guest_routine);
+      return 0ULL;
+    }
+    context_->r[1] = (context_->r[1] - 0x80ULL) & ~0xFULL;
+  } else if (context_->r[1] > 0x100ULL) {
+    context_->r[1] = (context_->r[1] - 0x80ULL) & ~0xFULL;
   }
   context_->r[3] = arg1;
   context_->r[4] = arg2;
@@ -617,7 +694,7 @@ std::uint64_t XThread::ExecuteGuestCallback(std::uint32_t guest_routine, std::ui
                    fault.guest_addr, fault.host_pc, guest_routine);
   }
 
-  // Restore caller registers and enforce host FPCR state on return.
+  // Restore caller registers (including FPRs/VMX128/FPSCR/VSCR) and enforce host FPCR state.
   context_->r[0] = saved_r0;
   context_->r[1] = saved_r1;
   for (std::size_t i = 0U; i < saved_r3_to_r12.size(); ++i) {
@@ -627,6 +704,10 @@ std::uint64_t XThread::ExecuteGuestCallback(std::uint32_t guest_routine, std::ui
   context_->ctr = saved_ctr;
   std::memcpy(context_->cr_fields, saved_cr.data(), sizeof(saved_cr));
   context_->SetXer(saved_xer);
+  std::memcpy(context_->f, saved_fprs.data(), sizeof(saved_fprs));
+  std::memcpy(context_->v, saved_vrs.data(), sizeof(saved_vrs));
+  context_->fpscr = saved_fpscr;
+  context_->vscr = saved_vscr;
   cpu::ppc::PPCFPSCR::InitHost(context_->fpscr);
 
   return return_value;
@@ -640,11 +721,14 @@ std::uint32_t XThread::Resume(std::uint32_t* out_prev_suspend_count) {
     if (suspend_count_ > 0U) {
       --suspend_count_;
     }
-    if (guest_resources_allocated_ && kernel_state_ != nullptr &&
-        kernel_state_->memory() != nullptr && kernel_state_->memory()->IsInitialized()) {
-      auto* kthread = reinterpret_cast<GuestKthread*>(
-          kernel_state_->memory()->TranslateVirtual(kthread_guest_addr_));
-      kthread->suspend_count = suspend_count_;
+    {
+      std::scoped_lock res_lock(guest_resources_mutex_);
+      if (guest_resources_allocated_ && kernel_state_ != nullptr &&
+          kernel_state_->memory() != nullptr && kernel_state_->memory()->IsInitialized()) {
+        auto* kthread = reinterpret_cast<GuestKthread*>(
+            kernel_state_->memory()->TranslateVirtual(kthread_guest_addr_));
+        kthread->suspend_count = suspend_count_;
+      }
     }
   }
   if (out_prev_suspend_count != nullptr) {
@@ -662,11 +746,14 @@ std::uint32_t XThread::Suspend(std::uint32_t* out_prev_suspend_count) {
     std::scoped_lock lock(lifecycle_mutex_);
     prev = suspend_count_;
     ++suspend_count_;
-    if (guest_resources_allocated_ && kernel_state_ != nullptr &&
-        kernel_state_->memory() != nullptr && kernel_state_->memory()->IsInitialized()) {
-      auto* kthread = reinterpret_cast<GuestKthread*>(
-          kernel_state_->memory()->TranslateVirtual(kthread_guest_addr_));
-      kthread->suspend_count = suspend_count_;
+    {
+      std::scoped_lock res_lock(guest_resources_mutex_);
+      if (guest_resources_allocated_ && kernel_state_ != nullptr &&
+          kernel_state_->memory() != nullptr && kernel_state_->memory()->IsInitialized()) {
+        auto* kthread = reinterpret_cast<GuestKthread*>(
+            kernel_state_->memory()->TranslateVirtual(kthread_guest_addr_));
+        kthread->suspend_count = suspend_count_;
+      }
     }
   }
   if (out_prev_suspend_count != nullptr) {
@@ -694,17 +781,35 @@ void XThread::Terminate(std::uint32_t exit_code) {
 void XThread::Join() {
   std::thread to_join;
   {
-    std::scoped_lock lock(lifecycle_mutex_);
-    if (!host_thread_.joinable()) {
+    std::unique_lock lock(lifecycle_mutex_);
+    if (host_thread_.joinable() && host_thread_.get_id() == std::this_thread::get_id()) {
       return;
     }
-    if (host_thread_.get_id() == std::this_thread::get_id()) {
+    // Serialize concurrent Join() callers so nobody can proceed to CleanupGuestResources()
+    // while another caller is still waiting for host_thread_.join() to complete.
+    if (join_in_progress_) {
+      join_cv_.wait(lock, [this]() noexcept { return joined_ || !join_in_progress_; });
       return;
     }
+    if (joined_ || !host_thread_.joinable()) {
+      joined_ = true;
+      return;
+    }
+    join_in_progress_ = true;
     to_join = std::move(host_thread_);
   }
 
+  const auto finish_join = [this]() noexcept {
+    {
+      std::scoped_lock lock(lifecycle_mutex_);
+      join_in_progress_ = false;
+      joined_ = true;
+    }
+    join_cv_.notify_all();
+  };
+
   if (!to_join.joinable()) {
+    finish_join();
     return;
   }
 
@@ -725,21 +830,29 @@ void XThread::Join() {
 
       if (!host_thread_exited_ && should_nudge()) {
         exit_lock.unlock();
-        ScopedCancelSignalHandler cancel_signal_guard;
+        // Install SIGUSR1 handler once for process lifetime (never restore SIG_DFL).
+        EnsureCancelSignalHandlerInstalled();
         exit_lock.lock();
         while (!host_thread_exited_) {
           (void)::pthread_kill(to_join.native_handle(), SIGUSR1);
           (void)exit_cv_.wait_for(exit_lock, std::chrono::milliseconds(10),
                                   [this]() noexcept { return host_thread_exited_; });
         }
-        exit_lock.unlock();
-        to_join.join();
-        return;
       }
     }
   }
 
   to_join.join();
+  finish_join();
+}
+
+void XThread::SetStackPointers(std::uint32_t stack_base, std::uint32_t stack_limit) noexcept {
+  {
+    std::scoped_lock res_lock(guest_resources_mutex_);
+    stack_base_ = stack_base;
+    stack_limit_ = stack_limit;
+  }
+  SyncGuestControlBlocks();
 }
 
 std::uint32_t XThread::SetAffinity(std::uint32_t affinity_mask) {
@@ -780,14 +893,20 @@ std::uint32_t XThread::DelayExecution(bool alertable, std::int64_t interval_100n
   }
 
   // Compute target deadline from NT interval (<0 relative, >0 absolute FILETIME, 0 yield).
+  // Use unsigned magnitude arithmetic and clamp to 1 year to avoid INT64_MIN negation UB and
+  // std::chrono::steady_clock::time_point overflow.
+  constexpr std::uint64_t max_delay_100ns = 315'360'000'000'000ULL;  // 1 year in 100ns ticks
   std::chrono::nanoseconds delay_ns{0};
   if (interval_100ns < 0) {
-    delay_ns = std::chrono::nanoseconds(static_cast<std::uint64_t>(-interval_100ns) * 100ULL);
+    const std::uint64_t mag_100ns = 0ULL - static_cast<std::uint64_t>(interval_100ns);
+    const std::uint64_t clamped_100ns = std::min(mag_100ns, max_delay_100ns);
+    delay_ns = std::chrono::nanoseconds(static_cast<std::int64_t>(clamped_100ns * 100ULL));
   } else if (interval_100ns > 0) {
     const std::uint64_t now_ft = base::QueryGuestSystemTime();
     const auto target_ft = static_cast<std::uint64_t>(interval_100ns);
     if (target_ft > now_ft) {
-      delay_ns = std::chrono::nanoseconds((target_ft - now_ft) * 100ULL);
+      const std::uint64_t clamped_100ns = std::min(target_ft - now_ft, max_delay_100ns);
+      delay_ns = std::chrono::nanoseconds(static_cast<std::int64_t>(clamped_100ns * 100ULL));
     }
   }
 
@@ -913,7 +1032,8 @@ void XThread::SwitchToFiber(const FiberState& target, FiberState* out_previous) 
 }
 
 void XThread::EnqueueApc(std::uint32_t routine, std::uint32_t arg1, std::uint32_t arg2,
-                         std::uint32_t arg3, std::uint32_t kernel_routine) {
+                         std::uint32_t arg3, std::uint32_t kernel_routine,
+                         std::uint32_t guest_apc_ptr) {
   WaitCoordinator& coord = wait_coordinator();
   std::scoped_lock lock(coord.mutex());
   apc_queue_.push_back(ApcEntry{
@@ -922,6 +1042,7 @@ void XThread::EnqueueApc(std::uint32_t routine, std::uint32_t arg1, std::uint32_
       .arg2 = arg2,
       .arg3 = arg3,
       .kernel_routine = kernel_routine,
+      .guest_apc_ptr = guest_apc_ptr,
       .host_callback = {},
   });
   coord.NotifyAllLocked();
@@ -939,9 +1060,25 @@ void XThread::EnqueueHostApc(std::function<void()> callback) {
       .arg2 = 0U,
       .arg3 = 0U,
       .kernel_routine = 0U,
+      .guest_apc_ptr = 0U,
       .host_callback = std::move(callback),
   });
   coord.NotifyAllLocked();
+}
+
+bool XThread::RemoveQueuedApc(std::uint32_t guest_apc_ptr) {
+  if (guest_apc_ptr == 0U) {
+    return false;
+  }
+  WaitCoordinator& coord = wait_coordinator();
+  std::scoped_lock lock(coord.mutex());
+  for (auto it = apc_queue_.begin(); it != apc_queue_.end(); ++it) {
+    if (it->guest_apc_ptr == guest_apc_ptr) {
+      apc_queue_.erase(it);
+      return true;
+    }
+  }
+  return false;
 }
 
 std::size_t XThread::DeliverPendingApcs() {
@@ -954,6 +1091,13 @@ std::size_t XThread::DeliverPendingApcs() {
 
   std::size_t delivered = 0U;
   for (auto& apc : pending) {
+    if (apc.guest_apc_ptr != 0U && kernel_state_ != nullptr && kernel_state_->memory() != nullptr &&
+        kernel_state_->memory()->IsInitialized()) {
+      memory::Memory& mem = *kernel_state_->memory();
+      if (IsGuestRangeReadable(mem, apc.guest_apc_ptr + 1U, 1U)) {
+        mem.Write<std::uint8_t>(apc.guest_apc_ptr + 1U, 0U);
+      }
+    }
     if (apc.host_callback) {
       cpu::ppc::PPCFPSCR::InitHost(context_->fpscr);
       apc.host_callback();

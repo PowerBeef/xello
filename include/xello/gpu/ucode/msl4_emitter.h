@@ -148,7 +148,6 @@ enum class MemExportFormat : std::uint8_t {
     case MemExportFormat::k_32_32_32_FLOAT:
       return 3U;
     case MemExportFormat::k_32_32_32_32_FLOAT:
-      return 4U;
     default:
       return 4U;
   }
@@ -180,8 +179,7 @@ struct MemExportStreamDesc {
                                (desc.is_normalized ? (1U << 9U) : 0U) |
                                (desc.swap_rb ? (1U << 10U) : 0U) |
                                (static_cast<std::uint32_t>(desc.element_stride_dwords) << 16U);
-  const std::uint32_t word_w =
-      static_cast<std::uint32_t>(static_cast<std::uint8_t>(desc.exp_adjust));
+  const auto word_w = static_cast<std::uint32_t>(static_cast<std::uint8_t>(desc.exp_adjust));
   return {base_dwords, desc.max_elements, word_z, word_w};
 }
 
@@ -400,7 +398,7 @@ struct EmitOptions {
 
   // Phase 7: Emit a rasterization-disabled `vertex void` entry point (`xenos_vs_memexport_main`)
   // for Xenos `EdramMode::kNop` render-pass memexport draws (`rasterizationEnabled = NO`),
-  // satisfying Apple Silicon PROTECT_AGXELLO_UG18G (no return struct, zero writable-resource
+  // satisfying Apple Silicon AGX G18G (no return struct, zero writable-resource
   // warnings).
   bool rasterization_disabled_memexport = false;
 

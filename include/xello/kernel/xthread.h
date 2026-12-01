@@ -72,22 +72,27 @@ static_assert(offsetof(GuestKpcr, current_cpu) == 0x10CU);
 static_assert(offsetof(GuestKpcr, dpc_active) == 0x150U);
 static_assert(offsetof(GuestKpcr, current_irql) == 0x154U);
 
-// Xbox 360 Kernel Thread Control Block (KTHREAD), pointed to by KPCR+0x100.
+// Xbox 360 Kernel Thread Control Block (X_KTHREAD), pointed to by KPCR+0x100.
+//
+// Field offsets follow the retail Xbox 360 X_KTHREAD layout that XDK titles inline:
+//   GetCurrentThreadId(): lwz r11, 0x100(r13); lwz r3, 0x14C(r11)
+//   GetLastError():       lwz r11, 0x100(r13); lwz r3, 0x160(r11)
+//   KeSetCurrentStackPointers writes stack_base/stack_limit at +0x5C/+0x60.
 struct GuestKthread {
   std::uint8_t type;                       // +0x000: 6 = ThreadObject
   std::uint8_t pad_001[3];                 // +0x001
   base::be<std::int32_t> signal_state;     // +0x004: 0=running, 1=terminated
-  std::uint8_t pad_008[0x50];              // +0x008
-  base::be<std::uint32_t> stack_base;      // +0x058: high end (top) of stack
-  base::be<std::uint32_t> stack_limit;     // +0x05C: low end (limit) of stack
-  base::be<std::uint32_t> stack_kernel;    // +0x060: kernel stack pointer
-  base::be<std::uint32_t> tls_address;     // +0x064: TLS block address
-  std::uint8_t thread_state;               // +0x068
-  std::uint8_t alerted[2];                 // +0x069
-  std::uint8_t alertable;                  // +0x06B
-  base::be<std::int32_t> priority;         // +0x06C
+  std::uint8_t pad_008[0x54];              // +0x008
+  base::be<std::uint32_t> stack_base;      // +0x05C: high end (top) of stack
+  base::be<std::uint32_t> stack_limit;     // +0x060: low end (limit) of stack
+  base::be<std::uint32_t> stack_kernel;    // +0x064: kernel stack pointer
+  base::be<std::uint32_t> tls_address;     // +0x068: dynamic TLS slot array address
+  std::uint8_t thread_state;               // +0x06C
+  std::uint8_t alerted[2];                 // +0x06D
+  std::uint8_t alertable;                  // +0x06F
   base::be<std::uint32_t> fiber_ptr;       // +0x070
-  std::uint8_t pad_074[0x0C];              // +0x074
+  base::be<std::int32_t> priority;         // +0x074
+  std::uint8_t pad_078[0x08];              // +0x078
   base::be<std::uint64_t> create_time;     // +0x080: FILETIME creation timestamp
   base::be<std::uint64_t> exit_time;       // +0x088: FILETIME exit timestamp
   base::be<std::uint32_t> exit_status;     // +0x090
@@ -95,36 +100,37 @@ struct GuestKthread {
   std::uint8_t current_cpu;                // +0x09C: hardware thread index (0..5)
   std::uint8_t pad_09d[0x03];              // +0x09D
   base::be<std::uint32_t> affinity_mask;   // +0x0A0: 6-bit mask (0x01..0x3F)
-  std::uint8_t pad_0a4[0x58];              // +0x0A4
-  base::be<std::uint32_t> thread_id;       // +0x0FC: guest thread ID
-  base::be<std::uint32_t> start_address;   // +0x100: guest entry point
-  std::uint8_t pad_104[0x2C];              // +0x104
-  base::be<std::uint32_t> last_error;      // +0x130: Win32/Xbox last error
-  base::be<std::uint32_t> creation_flags;  // +0x134
-  std::uint8_t pad_138[0x10];              // +0x138
+  std::uint8_t pad_0a4[0xA4];              // +0x0A4
   base::be<std::uint32_t> suspend_count;   // +0x148
-  std::uint8_t pad_14c[0x04];              // +0x14C
-  base::be<std::uint32_t> process_type;    // +0x150: 0=idle, 1=user, 2=system
-  std::uint8_t pad_154[0xAC];              // +0x154..0x1FF
+  base::be<std::uint32_t> thread_id;       // +0x14C: guest thread ID (GetCurrentThreadId)
+  base::be<std::uint32_t> start_address;   // +0x150: guest entry point
+  std::uint8_t pad_154[0x0C];              // +0x154
+  base::be<std::uint32_t> last_error;      // +0x160: Win32/Xbox last error (GetLastError)
+  std::uint8_t pad_164[0x08];              // +0x164
+  base::be<std::uint32_t> creation_flags;  // +0x16C
+  base::be<std::uint32_t> process_type;    // +0x170: 0=idle, 1=user, 2=system
+  std::uint8_t pad_174[0x8C];              // +0x174..0x1FF
 };
 
 static_assert(sizeof(GuestKthread) == 0x200U);
 static_assert(std::is_standard_layout_v<GuestKthread>);
 static_assert(std::is_trivially_copyable_v<GuestKthread>);
 static_assert(offsetof(GuestKthread, signal_state) == 0x004U);
-static_assert(offsetof(GuestKthread, stack_base) == 0x058U);
-static_assert(offsetof(GuestKthread, stack_limit) == 0x05CU);
-static_assert(offsetof(GuestKthread, tls_address) == 0x064U);
-static_assert(offsetof(GuestKthread, priority) == 0x06CU);
+static_assert(offsetof(GuestKthread, stack_base) == 0x05CU);
+static_assert(offsetof(GuestKthread, stack_limit) == 0x060U);
+static_assert(offsetof(GuestKthread, stack_kernel) == 0x064U);
+static_assert(offsetof(GuestKthread, tls_address) == 0x068U);
 static_assert(offsetof(GuestKthread, fiber_ptr) == 0x070U);
+static_assert(offsetof(GuestKthread, priority) == 0x074U);
 static_assert(offsetof(GuestKthread, create_time) == 0x080U);
 static_assert(offsetof(GuestKthread, current_cpu) == 0x09CU);
 static_assert(offsetof(GuestKthread, affinity_mask) == 0x0A0U);
-static_assert(offsetof(GuestKthread, thread_id) == 0x0FCU);
-static_assert(offsetof(GuestKthread, start_address) == 0x100U);
-static_assert(offsetof(GuestKthread, last_error) == 0x130U);
 static_assert(offsetof(GuestKthread, suspend_count) == 0x148U);
-static_assert(offsetof(GuestKthread, process_type) == 0x150U);
+static_assert(offsetof(GuestKthread, thread_id) == 0x14CU);
+static_assert(offsetof(GuestKthread, start_address) == 0x150U);
+static_assert(offsetof(GuestKthread, last_error) == 0x160U);
+static_assert(offsetof(GuestKthread, creation_flags) == 0x16CU);
+static_assert(offsetof(GuestKthread, process_type) == 0x170U);
 
 // ============================================================================
 // Guest TLS Slot Bitmap Allocator
@@ -172,6 +178,7 @@ struct ApcEntry {
   std::uint32_t arg2 = 0U;
   std::uint32_t arg3 = 0U;
   std::uint32_t kernel_routine = 0U;
+  std::uint32_t guest_apc_ptr = 0U;
   std::function<void()> host_callback;
 };
 
@@ -252,11 +259,16 @@ class XThread : public XObject {
 
   // APC queue & alert management.
   void EnqueueApc(std::uint32_t routine, std::uint32_t arg1 = 0U, std::uint32_t arg2 = 0U,
-                  std::uint32_t arg3 = 0U, std::uint32_t kernel_routine = 0U);
+                  std::uint32_t arg3 = 0U, std::uint32_t kernel_routine = 0U,
+                  std::uint32_t guest_apc_ptr = 0U);
   void EnqueueHostApc(std::function<void()> callback);
+  bool RemoveQueuedApc(std::uint32_t guest_apc_ptr);
   std::size_t DeliverPendingApcs();
   void Alert();
   [[nodiscard]] bool TestAlert();
+
+  // Updates guest stack bounds (stack_base/stack_limit) in both host state and guest KPCR/KTHREAD.
+  void SetStackPointers(std::uint32_t stack_base, std::uint32_t stack_limit) noexcept;
 
   // Thread-local current XThread lookup for fast HLE ordinal handlers.
   [[nodiscard]] static XThread* GetCurrentThread() noexcept;
@@ -280,9 +292,17 @@ class XThread : public XObject {
     return last_error_.load(std::memory_order_acquire);
   }
   void set_last_error(std::uint32_t error) noexcept;
+  [[nodiscard]] std::int32_t wsa_last_error() const noexcept {
+    return wsa_last_error_.load(std::memory_order_acquire);
+  }
+  void set_wsa_last_error(std::int32_t error) noexcept {
+    wsa_last_error_.store(error, std::memory_order_release);
+  }
 
   [[nodiscard]] std::uint32_t kpcr_guest_addr() const noexcept { return kpcr_guest_addr_; }
   [[nodiscard]] std::uint32_t kthread_guest_addr() const noexcept { return kthread_guest_addr_; }
+  [[nodiscard]] std::uint32_t tls_static_addr() const noexcept { return tls_static_addr_; }
+  [[nodiscard]] std::uint32_t tls_static_size() const noexcept { return tls_static_size_; }
   [[nodiscard]] std::uint32_t tls_guest_addr() const noexcept { return tls_guest_addr_; }
   [[nodiscard]] std::uint32_t stack_base() const noexcept { return stack_base_; }
   [[nodiscard]] std::uint32_t stack_limit() const noexcept { return stack_limit_; }
@@ -337,11 +357,15 @@ class XThread : public XObject {
   std::atomic<std::uint32_t> affinity_mask_{all_hardware_threads_mask};
   std::atomic<std::int32_t> priority_{0};
   std::atomic<std::uint32_t> last_error_{0U};
+  std::atomic<std::int32_t> wsa_last_error_{0};
   std::atomic<std::uint32_t> exit_code_{0U};
 
+  mutable std::mutex guest_resources_mutex_;
   std::uint32_t kpcr_guest_addr_ = 0U;
   std::uint32_t kthread_guest_addr_ = 0U;
   std::uint32_t tls_alloc_base_ = 0U;
+  std::uint32_t tls_static_addr_ = 0U;
+  std::uint32_t tls_static_size_ = 0U;
   std::uint32_t tls_guest_addr_ = 0U;
   std::uint32_t tls_slot_count_ = max_tls_slots;
   std::uint32_t stack_limit_ = 0U;
@@ -355,8 +379,11 @@ class XThread : public XObject {
   std::thread host_thread_;
   mutable std::mutex lifecycle_mutex_;
   std::condition_variable suspend_cv_;
+  std::condition_variable join_cv_;
   std::uint32_t suspend_count_ = 0U;
   bool created_ = false;
+  bool join_in_progress_ = false;
+  bool joined_ = false;
 
   std::mutex exit_mutex_;
   std::condition_variable exit_cv_;

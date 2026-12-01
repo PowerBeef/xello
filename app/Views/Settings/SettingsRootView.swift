@@ -48,6 +48,12 @@ struct SettingsRootView: View {
     .frame(width: 560, height: 480)
     .onAppear {
       session.refreshTelemetry()
+      session.refreshCacheFootprintAsync()
+    }
+    .onDisappear {
+      if session.isInExperienceMode && !session.isPausedOverlayMounted {
+        session.requestViewportFocus()
+      }
     }
   }
 }

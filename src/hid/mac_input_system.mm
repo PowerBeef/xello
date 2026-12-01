@@ -47,6 +47,7 @@ struct MacInputSystem::Impl {
   std::array<std::atomic<std::uint16_t>, max_input_users> virtual_last_buttons{};
 
   mutable std::mutex state_mutex;
+  std::array<XInputVibration, max_input_users> virtual_last_vibration{};
   std::array<XInputVibration, max_input_users> fallback_last_vibration{};
   GuideButtonCallback guide_callback;
   std::deque<XInputKeystroke> keystroke_queue;
@@ -97,7 +98,7 @@ struct MacInputSystem::Impl {
 };
 
 MacInputSystem::MacInputSystem(MacInputConfig config)
-    : impl_(std::make_unique<Impl>(std::move(config))) {}
+    : impl_(std::make_shared<Impl>(std::move(config))) {}
 
 MacInputSystem::~MacInputSystem() { Shutdown(); }
 
@@ -135,28 +136,40 @@ bool MacInputSystem::Initialize() {
     }
   }
 
-  Impl* raw_impl = impl_.get();
-  impl_->gc_driver.SetGuideButtonCallback([raw_impl](std::uint32_t user_index, bool pressed) {
-    raw_impl->DispatchGuideButton(user_index, pressed);
-  });
-  impl_->keyboard_driver.SetGuideButtonCallback([raw_impl](std::uint32_t user_index, bool pressed) {
-    if (!raw_impl->gc_driver.IsControllerConnected(0U) &&
-        raw_impl->keyboard_fallback_enabled.load(std::memory_order_acquire)) {
-      raw_impl->DispatchGuideButton(user_index, pressed);
+  std::weak_ptr<Impl> weak_impl = impl_;
+  impl_->gc_driver.SetGuideButtonCallback([weak_impl](std::uint32_t user_index, bool pressed) {
+    if (auto self = weak_impl.lock();
+        self != nullptr && self->initialized.load(std::memory_order_acquire)) {
+      self->DispatchGuideButton(user_index, pressed);
     }
   });
-  impl_->keyboard_driver.SetKeystrokeCallback([raw_impl](const XInputKeystroke& ks) {
-    if (!raw_impl->gc_driver.IsControllerConnected(0U) &&
-        raw_impl->keyboard_fallback_enabled.load(std::memory_order_acquire)) {
-      raw_impl->EnqueueKeystroke(ks);
+  impl_->keyboard_driver.SetGuideButtonCallback(
+      [weak_impl](std::uint32_t user_index, bool pressed) {
+        if (auto self = weak_impl.lock(); self != nullptr &&
+                                          self->initialized.load(std::memory_order_acquire) &&
+                                          self->IsSlotServedByKeyboard(0U)) {
+          self->DispatchGuideButton(user_index, pressed);
+        }
+      });
+  impl_->keyboard_driver.SetKeystrokeCallback([weak_impl](const XInputKeystroke& ks) {
+    if (auto self = weak_impl.lock(); self != nullptr &&
+                                      self->initialized.load(std::memory_order_acquire) &&
+                                      self->IsSlotServedByKeyboard(0U)) {
+      self->EnqueueKeystroke(ks);
     }
   });
 
   if (!impl_->gc_driver.Initialize()) {
+    impl_->keyboard_driver.SetGuideButtonCallback(nullptr);
+    impl_->keyboard_driver.SetKeystrokeCallback(nullptr);
+    impl_->gc_driver.SetGuideButtonCallback(nullptr);
     impl_->initialized.store(false, std::memory_order_release);
     return false;
   }
   if (!impl_->keyboard_driver.Initialize()) {
+    impl_->keyboard_driver.SetGuideButtonCallback(nullptr);
+    impl_->keyboard_driver.SetKeystrokeCallback(nullptr);
+    impl_->gc_driver.SetGuideButtonCallback(nullptr);
     impl_->gc_driver.Shutdown();
     impl_->initialized.store(false, std::memory_order_release);
     return false;
@@ -188,6 +201,7 @@ void MacInputSystem::Shutdown() {
 
   {
     std::scoped_lock lock(impl_->state_mutex);
+    impl_->virtual_last_vibration.fill(XInputVibration{});
     impl_->fallback_last_vibration.fill(XInputVibration{});
     impl_->keystroke_queue.clear();
   }
@@ -240,12 +254,17 @@ InputResult MacInputSystem::SetState(std::uint32_t user_index, const XInputVibra
     return InputResult::kDeviceNotConnected;
   }
 
+  if (impl_->virtual_override_active[user_index].load(std::memory_order_acquire)) {
+    std::scoped_lock lock(impl_->state_mutex);
+    impl_->virtual_last_vibration[user_index] = vibration;
+    return InputResult::kSuccess;
+  }
+
   if (impl_->gc_driver.IsControllerConnected(user_index)) {
     return impl_->gc_driver.SetVibration(user_index, vibration);
   }
 
-  if (impl_->virtual_override_active[user_index].load(std::memory_order_acquire) ||
-      impl_->IsSlotServedByKeyboard(user_index)) {
+  if (impl_->IsSlotServedByKeyboard(user_index)) {
     std::scoped_lock lock(impl_->state_mutex);
     impl_->fallback_last_vibration[user_index] = vibration;
     return InputResult::kSuccess;
@@ -266,13 +285,13 @@ InputResult MacInputSystem::GetCapabilities(std::uint32_t user_index, std::uint3
     return InputResult::kDeviceNotConnected;
   }
 
-  if (impl_->gc_driver.IsControllerConnected(user_index)) {
+  const bool is_virtual =
+      impl_->virtual_override_active[user_index].load(std::memory_order_acquire);
+  if (!is_virtual && impl_->gc_driver.IsControllerConnected(user_index)) {
     return impl_->gc_driver.GetCapabilities(user_index, flags, out_caps);
   }
 
-  const bool is_virtual =
-      impl_->virtual_override_active[user_index].load(std::memory_order_acquire);
-  const bool is_keyboard = impl_->IsSlotServedByKeyboard(user_index);
+  const bool is_keyboard = !is_virtual && impl_->IsSlotServedByKeyboard(user_index);
   if (!is_virtual && !is_keyboard) {
     return InputResult::kDeviceNotConnected;
   }
@@ -363,6 +382,10 @@ void MacInputSystem::ClearVirtualState(std::uint32_t user_index) {
   impl_->virtual_override_active[user_index].store(false, std::memory_order_release);
   impl_->virtual_last_buttons[user_index].store(0U, std::memory_order_release);
   impl_->virtual_slots[user_index].Reset();
+  {
+    std::scoped_lock lock(impl_->state_mutex);
+    impl_->virtual_last_vibration[user_index] = XInputVibration{};
+  }
 }
 
 std::string_view MacInputSystem::BackendName() const noexcept { return "gamecontroller"; }
@@ -401,10 +424,6 @@ ConnectedControllerInfo MacInputSystem::GetControllerInfo(std::uint32_t user_ind
     return empty;
   }
 
-  if (impl_->gc_driver.IsControllerConnected(user_index)) {
-    return impl_->gc_driver.GetControllerInfo(user_index);
-  }
-
   if (impl_->virtual_override_active[user_index].load(std::memory_order_acquire)) {
     ConnectedControllerInfo info{};
     info.user_index = user_index;
@@ -413,6 +432,10 @@ ConnectedControllerInfo MacInputSystem::GetControllerInfo(std::uint32_t user_ind
     info.vendor_name = "Virtual Controller";
     info.product_category = "Virtual";
     return info;
+  }
+
+  if (impl_->gc_driver.IsControllerConnected(user_index)) {
+    return impl_->gc_driver.GetControllerInfo(user_index);
   }
 
   if (impl_->IsSlotServedByKeyboard(user_index)) {
@@ -473,11 +496,18 @@ XInputVibration MacInputSystem::GetLastVibration(std::uint32_t user_index) const
   if (user_index >= max_input_users) {
     return XInputVibration{};
   }
+  if (impl_->virtual_override_active[user_index].load(std::memory_order_acquire)) {
+    std::scoped_lock lock(impl_->state_mutex);
+    return impl_->virtual_last_vibration[user_index];
+  }
   if (impl_->gc_driver.IsControllerConnected(user_index)) {
     return impl_->gc_driver.GetLastVibration(user_index);
   }
-  std::scoped_lock lock(impl_->state_mutex);
-  return impl_->fallback_last_vibration[user_index];
+  if (impl_->IsSlotServedByKeyboard(user_index)) {
+    std::scoped_lock lock(impl_->state_mutex);
+    return impl_->fallback_last_vibration[user_index];
+  }
+  return XInputVibration{};
 }
 
 InputResult MacInputSystem::SetImpulseTriggerVibration(std::uint32_t user_index,

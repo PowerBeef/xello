@@ -579,19 +579,14 @@ void AllocateAndRegisterKernelVariables(KernelState& ks, XboxkrnlState& state) {
 
   // 5. KeTimeStampBundle
   state.vars.ke_timestamp_bundle = alloc_var(sizeof(GuestTimestampBundle));
-  if (mem != nullptr && mem->IsInitialized() && state.vars.ke_timestamp_bundle != 0U) {
-    GuestTimestampBundle bundle{};
-    bundle.system_time = base::QueryGuestSystemTime();
-    bundle.interrupt_time = static_cast<std::uint32_t>(base::QueryHostUptimeNs() / 1'000'000ULL);
-    bundle.padding = 0U;
-    mem->CopyToGuest(state.vars.ke_timestamp_bundle, &bundle, sizeof(bundle));
-  }
+  ks.set_ke_timestamp_bundle_guest_addr(state.vars.ke_timestamp_bundle);
+  ks.RefreshKeTimeStampBundle();
 
-  // 6. Monitor pointers & XexExecutableModuleHandle
+  // 6. Monitor pointers & XexExecutableModuleHandle (backed by full GuestLdrDataTableEntry)
   state.vars.ke_cert_monitor_data = alloc_var(4U);
   state.vars.ke_debug_monitor_data = alloc_var(4U);
   state.vars.xex_executable_module_handle = alloc_var(4U);
-  const std::uint32_t exe_handle_target = alloc_var(64U);
+  const std::uint32_t exe_handle_target = alloc_var(sizeof(GuestLdrDataTableEntry));
   if (mem != nullptr && mem->IsInitialized() && state.vars.xex_executable_module_handle != 0U) {
     mem->Write<std::uint32_t>(state.vars.xex_executable_module_handle, exe_handle_target);
   }
@@ -731,6 +726,9 @@ std::optional<ObjectType> GuestTypePtrToObjectType(const XboxkrnlState& state,
 void RegisterXboxkrnlExports(KernelState& ks) {
   const std::shared_ptr<XboxkrnlState> state = ResetXboxkrnlState(ks);
   AllocateAndRegisterKernelVariables(ks, *state);
+  if (ks.executable_module() != nullptr) {
+    SyncExecutableModuleHandle(ks);
+  }
 
   HleThunkDispatcher& disp = ks.hle_dispatcher();
   for (const FunctionOrdinalEntry& entry : k_function_table) {
@@ -741,6 +739,116 @@ void RegisterXboxkrnlExports(KernelState& ks) {
                  "Registered {} xboxkrnl.exe HLE exports ({} functions + {} kernel variables)",
                  RegisteredXboxkrnlExportCount(), std::size(k_function_table),
                  k_exported_variable_count);
+}
+
+std::uint32_t EnsureModuleLdrEntry(KernelState& ks, XexModule* mod) {
+  memory::Memory* mem = ks.memory();
+  if (mod == nullptr || mem == nullptr || !mem->IsInitialized()) {
+    return 0U;
+  }
+
+  const std::shared_ptr<XboxkrnlState> state = GetXboxkrnlState(ks);
+  std::scoped_lock lock(state->misc_mutex);
+
+  std::uint32_t ldr_va = mod->ldr_entry_guest_addr();
+  if (ldr_va == 0U && mod == ks.executable_module() &&
+      state->vars.xex_executable_module_handle != 0U) {
+    ldr_va = mem->Read<std::uint32_t>(state->vars.xex_executable_module_handle);
+  }
+  if (ldr_va == 0U) {
+    ldr_va = ks.AllocateKernelMemory(sizeof(GuestLdrDataTableEntry), 16U);
+    if (ldr_va == 0U) {
+      return 0U;
+    }
+  }
+
+  // Allocate and write UTF-16BE FullDllName and BaseDllName if not yet initialized.
+  GuestLdrDataTableEntry existing{};
+  mem->CopyFromGuest(&existing, ldr_va, sizeof(existing));
+
+  const std::string raw_name = mod->name().empty() ? std::string("default.xex") : mod->name();
+  const std::size_t slash_pos = raw_name.find_last_of("\\/");
+  const std::string base_name =
+      (slash_pos == std::string::npos) ? raw_name : raw_name.substr(slash_pos + 1U);
+  const std::string full_name =
+      (slash_pos == std::string::npos) ? ("game:\\" + base_name) : raw_name;
+
+  const auto write_utf16_string = [&](const std::string& text,
+                                      std::uint32_t existing_buf) -> GuestUnicodeString {
+    const std::size_t char_count = std::min<std::size_t>(text.size(), 255U);
+    const auto buf_bytes = static_cast<std::uint32_t>((char_count + 1U) * 2U);
+    std::uint32_t buf_va = existing_buf;
+    if (buf_va == 0U) {
+      buf_va = ks.AllocateKernelMemory(std::max<std::uint32_t>(buf_bytes, 512U), 4U);
+    }
+    GuestUnicodeString ustr{};
+    if (buf_va != 0U) {
+      for (std::size_t i = 0U; i < char_count; ++i) {
+        mem->Write<std::uint16_t>(buf_va + static_cast<std::uint32_t>(i * 2U),
+                                  static_cast<std::uint16_t>(static_cast<unsigned char>(text[i])));
+      }
+      mem->Write<std::uint16_t>(buf_va + static_cast<std::uint32_t>(char_count * 2U), 0U);
+      ustr.length = static_cast<std::uint16_t>(char_count * 2U);
+      ustr.maximum_length = static_cast<std::uint16_t>((char_count + 1U) * 2U);
+      ustr.buffer = buf_va;
+    }
+    return ustr;
+  };
+
+  GuestLdrDataTableEntry ldr{};
+  ldr.in_load_order_flink = ldr_va;
+  ldr.in_load_order_blink = ldr_va;
+  ldr.in_closure_order_flink = ldr_va + 0x08U;
+  ldr.in_closure_order_blink = ldr_va + 0x08U;
+  ldr.in_init_order_flink = ldr_va + 0x10U;
+  ldr.in_init_order_blink = ldr_va + 0x10U;
+  ldr.image_base = mod->base_address();
+  ldr.entry_point = mod->entry_point();
+  ldr.size_of_full_image = mod->image_size();
+  ldr.full_dll_name = write_utf16_string(full_name, existing.full_dll_name.buffer);
+  ldr.base_dll_name = write_utf16_string(base_name, existing.base_dll_name.buffer);
+  ldr.flags = 0x00004000U;
+  ldr.size_of_nt_image = (mod->mapped_size() != 0U) ? mod->mapped_size() : mod->image_size();
+  ldr.load_count = 1U;
+  ldr.tls_index = 0U;
+  ldr.checksum = mod->headers().checksum;
+  ldr.time_date_stamp = mod->headers().timestamp;
+  ldr.xex_header_base = mod->xex_header_guest_addr();
+  mem->CopyToGuest(ldr_va, &ldr, sizeof(ldr));
+
+  mod->set_ldr_entry_guest_addr(ldr_va);
+  const std::string key = ExportResolver::NormalizeLibraryName(mod->name());
+  state->module_name_to_handle[key] = ldr_va;
+  state->module_handle_to_name[ldr_va] = mod->name();
+  return ldr_va;
+}
+
+void SyncExecutableModuleHandle(KernelState& ks) {
+  XexModule* exe = ks.executable_module();
+  memory::Memory* mem = ks.memory();
+  if (exe == nullptr || mem == nullptr || !mem->IsInitialized()) {
+    return;
+  }
+  const std::uint32_t ldr_va = EnsureModuleLdrEntry(ks, exe);
+  const std::shared_ptr<XboxkrnlState> state = GetXboxkrnlState(ks);
+  if (ldr_va != 0U && state->vars.xex_executable_module_handle != 0U) {
+    mem->Write<std::uint32_t>(state->vars.xex_executable_module_handle, ldr_va);
+  }
+  if (!exe->name().empty()) {
+    if (state->vars.ex_loaded_image_name != 0U) {
+      const std::string img = (exe->name().find('\\') != std::string::npos)
+                                  ? exe->name()
+                                  : (R"(\Device\Cdrom0\)" + exe->name());
+      (void)WriteGuestString(*mem, state->vars.ex_loaded_image_name, img, 256U);
+    }
+    if (state->vars.ex_loaded_command_line != 0U) {
+      (void)WriteGuestString(*mem, state->vars.ex_loaded_command_line, exe->name(), 512U);
+    }
+  }
+}
+
+void RefreshKeTimeStampBundle(KernelState& ks) noexcept {
+  ks.RefreshKeTimeStampBundle();
 }
 
 void ShutdownXboxkrnlExports(KernelState& ks) {

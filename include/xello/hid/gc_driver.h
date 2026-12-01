@@ -198,6 +198,7 @@ class GCInputDriver {
   bool UpdateSyntheticSnapshotForTesting(std::uint32_t user_index, const RawGamepadSample& sample);
   bool DetachSyntheticSnapshotControllerForTesting(std::uint32_t user_index);
   void TriggerGuideButtonForTesting(std::uint32_t user_index, bool pressed);
+  bool DispatchGuideButtonOnHandlerQueueForTesting(std::uint32_t user_index, bool pressed);
   bool ExerciseNotificationLifecycleForTesting();
   bool AttachSyntheticHapticsForTesting(std::uint32_t user_index, bool dual_handle,
                                         bool impulse_triggers);
@@ -209,7 +210,7 @@ class GCInputDriver {
                                                                  float dynamic_sharpness);
 
  private:
-  std::unique_ptr<Impl> impl_;
+  std::shared_ptr<Impl> impl_;
 };
 
 }  // namespace xello::hid

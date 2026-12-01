@@ -5,9 +5,11 @@
 
 #include "xello/vfs/vfs_file.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <ostream>
 #include <string>
 #include <string_view>
@@ -52,7 +54,7 @@ struct VfsTimestamps {
   std::uint64_t write_timestamp = 0U;
 };
 
-class VfsEntry {
+class VfsEntry : public std::enable_shared_from_this<VfsEntry> {
  public:
   VfsEntry(VfsDevice* device, VfsEntry* parent, std::string path);
   virtual ~VfsEntry() = default;
@@ -62,33 +64,54 @@ class VfsEntry {
   VfsEntry(VfsEntry&&) = delete;
   VfsEntry& operator=(VfsEntry&&) = delete;
 
+  [[nodiscard]] std::shared_ptr<VfsEntry> shared_self() noexcept { return weak_from_this().lock(); }
+  [[nodiscard]] std::shared_ptr<const VfsEntry> shared_self() const noexcept {
+    return weak_from_this().lock();
+  }
+
   [[nodiscard]] VfsDevice* device() const noexcept { return device_; }
   [[nodiscard]] VfsEntry* parent() const noexcept { return parent_; }
   [[nodiscard]] const std::string& path() const noexcept { return path_; }
   [[nodiscard]] const std::string& name() const noexcept { return name_; }
   [[nodiscard]] std::string absolute_path() const;
 
-  [[nodiscard]] VfsAttributes attributes() const noexcept { return attributes_; }
+  [[nodiscard]] VfsAttributes attributes() const noexcept {
+    return attributes_.load(std::memory_order_acquire);
+  }
   [[nodiscard]] bool is_directory() const noexcept {
-    return HasAttribute(attributes_, VfsAttributes::kDirectory);
+    return HasAttribute(attributes(), VfsAttributes::kDirectory);
   }
   [[nodiscard]] bool is_read_only() const noexcept {
-    return HasAttribute(attributes_, VfsAttributes::kReadOnly);
+    return HasAttribute(attributes(), VfsAttributes::kReadOnly);
   }
 
-  [[nodiscard]] std::uint64_t size() const noexcept { return size_; }
-  [[nodiscard]] std::uint64_t allocation_size() const noexcept { return allocation_size_; }
-  [[nodiscard]] const VfsTimestamps& timestamps() const noexcept { return timestamps_; }
-
-  [[nodiscard]] const std::vector<std::unique_ptr<VfsEntry>>& children() const noexcept {
-    return children_;
+  [[nodiscard]] std::uint64_t size() const noexcept {
+    return size_.load(std::memory_order_acquire);
   }
+  [[nodiscard]] std::uint64_t allocation_size() const noexcept {
+    return allocation_size_.load(std::memory_order_acquire);
+  }
+  [[nodiscard]] VfsTimestamps timestamps() const noexcept {
+    return VfsTimestamps{
+        .create_timestamp = create_timestamp_.load(std::memory_order_acquire),
+        .access_timestamp = access_timestamp_.load(std::memory_order_acquire),
+        .write_timestamp = write_timestamp_.load(std::memory_order_acquire),
+    };
+  }
+
+  // Returns a thread-safe snapshot of child entries.
+  [[nodiscard]] std::vector<std::shared_ptr<VfsEntry>> children() const;
 
   // Case-insensitive direct child lookup.
+  [[nodiscard]] virtual std::shared_ptr<VfsEntry> GetChildShared(std::string_view name);
+  [[nodiscard]] virtual std::shared_ptr<const VfsEntry> GetChildShared(std::string_view name) const;
   [[nodiscard]] virtual VfsEntry* GetChild(std::string_view name);
   [[nodiscard]] virtual const VfsEntry* GetChild(std::string_view name) const;
 
   // Case-insensitive relative path resolution from this entry ('\' or '/').
+  [[nodiscard]] std::shared_ptr<VfsEntry> ResolvePathShared(std::string_view relative_path);
+  [[nodiscard]] std::shared_ptr<const VfsEntry> ResolvePathShared(
+      std::string_view relative_path) const;
   [[nodiscard]] VfsEntry* ResolvePath(std::string_view relative_path);
   [[nodiscard]] const VfsEntry* ResolvePath(std::string_view relative_path) const;
 
@@ -104,25 +127,37 @@ class VfsEntry {
   void DumpTree(std::ostream& out, std::size_t indent = 0U) const;
 
  protected:
-  VfsEntry* AddChild(std::unique_ptr<VfsEntry> child);
+  VfsEntry* AddChild(std::shared_ptr<VfsEntry> child);
+  // Inserts `child` if no case-insensitive match exists; returns existing or newly inserted entry.
+  std::shared_ptr<VfsEntry> AddChildIfMissing(std::shared_ptr<VfsEntry> child,
+                                              bool* out_inserted = nullptr);
   bool RemoveChild(const VfsEntry* child);
 
-  void set_attributes(VfsAttributes attributes) noexcept { attributes_ = attributes; }
-  void set_size(std::uint64_t size) noexcept { size_ = size; }
-  void set_allocation_size(std::uint64_t allocation_size) noexcept {
-    allocation_size_ = allocation_size;
+  void set_attributes(VfsAttributes attributes) noexcept {
+    attributes_.store(attributes, std::memory_order_release);
   }
-  void set_timestamps(const VfsTimestamps& timestamps) noexcept { timestamps_ = timestamps; }
+  void set_size(std::uint64_t size) noexcept { size_.store(size, std::memory_order_release); }
+  void set_allocation_size(std::uint64_t allocation_size) noexcept {
+    allocation_size_.store(allocation_size, std::memory_order_release);
+  }
+  void set_timestamps(const VfsTimestamps& timestamps) noexcept {
+    create_timestamp_.store(timestamps.create_timestamp, std::memory_order_release);
+    access_timestamp_.store(timestamps.access_timestamp, std::memory_order_release);
+    write_timestamp_.store(timestamps.write_timestamp, std::memory_order_release);
+  }
 
   VfsDevice* device_ = nullptr;
   VfsEntry* parent_ = nullptr;
   std::string path_;
   std::string name_;
-  VfsAttributes attributes_ = VfsAttributes::kNormal;
-  std::uint64_t size_ = 0U;
-  std::uint64_t allocation_size_ = 0U;
-  VfsTimestamps timestamps_{};
-  std::vector<std::unique_ptr<VfsEntry>> children_;
+  std::atomic<VfsAttributes> attributes_{VfsAttributes::kNormal};
+  std::atomic<std::uint64_t> size_{0U};
+  std::atomic<std::uint64_t> allocation_size_{0U};
+  std::atomic<std::uint64_t> create_timestamp_{0U};
+  std::atomic<std::uint64_t> access_timestamp_{0U};
+  std::atomic<std::uint64_t> write_timestamp_{0U};
+  mutable std::mutex children_mutex_;
+  std::vector<std::shared_ptr<VfsEntry>> children_;
 };
 
 }  // namespace xello::vfs

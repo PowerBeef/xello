@@ -203,7 +203,9 @@ void HandleReadProfileSettingsCommon(KernelState& ks, cpu::ppc::PPCContext& ctx,
   ks.memory()->Write<std::uint32_t>(buffer_size_ptr, required_size);
 
   if (buffer_ptr == 0U || provided_size < required_size) {
-    finish(x_error_insufficient_buffer);
+    // Size-query / insufficient-buffer must return ERROR_INSUFFICIENT_BUFFER synchronously
+    // even when an overlapped pointer is provided.
+    ReturnU32(ctx, x_error_insufficient_buffer);
     return;
   }
 
@@ -285,7 +287,7 @@ void XamUserGetXUID_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t out_xuid_ptr = ArgGuestAddr(ctx, 2U);
 
   if (out_xuid_ptr == 0U || ks.memory() == nullptr || !ks.memory()->IsInitialized()) {
-    ReturnU32(ctx, x_e_invalid_arg);
+    ReturnHResult(ctx, x_e_invalid_arg);
     return;
   }
 
@@ -293,7 +295,7 @@ void XamUserGetXUID_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const auto profile = pm.GetProfile(user_index);
   if (!profile.has_value()) {
     ks.memory()->Write<std::uint64_t>(out_xuid_ptr, 0ULL);
-    ReturnU32(ctx, x_e_no_such_user);
+    ReturnHResult(ctx, x_e_no_such_user);
     return;
   }
 
@@ -424,18 +426,22 @@ void XamUserGetMembershipTier_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 
 // Ordinal 0x0219 (537): XamUserReadProfileSettings
 void XamUserReadProfileSettings_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t overlapped_ptr =
+      (ks.memory() != nullptr) ? ArgU32(*ks.memory(), ctx, 8U) : ArgGuestAddr(ctx, 8U);
   HandleReadProfileSettingsCommon(ks, ctx, ArgU32(ctx, 0U), ArgU32(ctx, 1U), ArgU32(ctx, 2U),
                                   ArgGuestAddr(ctx, 3U), ArgU32(ctx, 4U), ArgGuestAddr(ctx, 5U),
-                                  ArgGuestAddr(ctx, 6U), ArgGuestAddr(ctx, 7U),
-                                  ArgGuestAddr(ctx, 8U));
+                                  ArgGuestAddr(ctx, 6U), ArgGuestAddr(ctx, 7U), overlapped_ptr);
 }
 
 // Ordinal 0x022A (554): XamUserReadProfileSettingsEx (extra unk arg at index 7)
 void XamUserReadProfileSettingsEx_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t buffer_ptr =
+      (ks.memory() != nullptr) ? ArgU32(*ks.memory(), ctx, 8U) : ArgGuestAddr(ctx, 8U);
+  const std::uint32_t overlapped_ptr =
+      (ks.memory() != nullptr) ? ArgU32(*ks.memory(), ctx, 9U) : ArgGuestAddr(ctx, 9U);
   HandleReadProfileSettingsCommon(ks, ctx, ArgU32(ctx, 0U), ArgU32(ctx, 1U), ArgU32(ctx, 2U),
                                   ArgGuestAddr(ctx, 3U), ArgU32(ctx, 4U), ArgGuestAddr(ctx, 5U),
-                                  ArgGuestAddr(ctx, 6U), ArgGuestAddr(ctx, 8U),
-                                  ArgGuestAddr(ctx, 9U));
+                                  ArgGuestAddr(ctx, 6U), buffer_ptr, overlapped_ptr);
 }
 
 // Ordinal 0x021A (538): XamUserWriteProfileSettings(title_id, user_index, count, settings_ptr,
@@ -535,7 +541,7 @@ void XamUserGetSigninInfo_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t out_info_ptr = ArgGuestAddr(ctx, 2U);
 
   if (out_info_ptr == 0U || ks.memory() == nullptr || !ks.memory()->IsInitialized()) {
-    ReturnU32(ctx, x_e_invalid_arg);
+    ReturnHResult(ctx, x_e_invalid_arg);
     return;
   }
 
@@ -543,7 +549,7 @@ void XamUserGetSigninInfo_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const auto profile = GetXamState(ks).profile_manager().GetProfile(user_index);
   if (!profile.has_value()) {
     ks.memory()->CopyToGuest(out_info_ptr, &info, sizeof(info));
-    ReturnU32(ctx, x_e_no_such_user);
+    ReturnHResult(ctx, x_e_no_such_user);
     return;
   }
 

@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+# Copyright (c) 2026 Xello Contributors
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Single repeatable Definition-of-Done (DoD) verifier for Xello tasks and
+# sprint/phase milestones.
+#
+# Usage:
+#   ./scripts/verify_milestone.sh --quick
+#   ./scripts/verify_milestone.sh --full [--skip-games] [--baseline <dir|json>]
+#   ./scripts/verify_milestone.sh --host-gpu
+
+set -euo pipefail
+
+export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:${PATH:-}"
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+cd "${REPO_ROOT}"
+
+MODE="quick"
+SKIP_GAMES=0
+BASELINE_PATH=""
+
+usage() {
+  cat <<'EOF'
+Xello Definition-of-Done & Milestone Verification Orchestrator
+
+Usage:
+  ./scripts/verify_milestone.sh [--quick | --full | --host-gpu] [OPTIONS]
+
+Modes:
+  --quick            Fast per-task gate (sandbox-safe):
+                     check_hygiene.sh -> Debug build -> ctest -> lint.sh --changed
+                     -> package_dmg.sh --dry-run -> run_cua_qa.sh --dry-run.
+  --full             Full milestone/phase boundary gate (alias: --milestone):
+                     check_hygiene.sh -> Debug + Profile builds -> full ctest
+                     -> full parallel lint.sh -> package_dmg.sh --dry-run
+                     -> run_cua_qa.sh --dry-run -> optional read-only games/ smoke.
+  --host-gpu         Live host Metal 4.1 GPU unit test suite (run outside sandbox):
+                     XELLO_REQUIRE_GPU=1 xello-tests "[gpu][metal4]".
+
+Options:
+  --skip-games       Skip optional read-only games/ playtest smoke during --full.
+  --baseline PATH    Compare playtest output against baseline dir/JSON via diff_playtest.py.
+  -h, --help         Show this help message and exit.
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --quick)
+      MODE="quick"
+      shift
+      ;;
+    --full|--milestone)
+      MODE="full"
+      shift
+      ;;
+    --host-gpu)
+      MODE="host-gpu"
+      shift
+      ;;
+    --skip-games)
+      SKIP_GAMES=1
+      shift
+      ;;
+    --baseline)
+      [[ $# -ge 2 ]] || { echo "[verify] Error: --baseline requires a path." >&2; exit 2; }
+      BASELINE_PATH="$2"
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "[verify] Error: Unknown option '$1'." >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+export CLANG_MODULE_CACHE_PATH="${CLANG_MODULE_CACHE_PATH:-/tmp/clang-module-cache}"
+mkdir -p "${CLANG_MODULE_CACHE_PATH}"
+
+step() {
+  printf '\n[verify] === %s ===\n' "$1"
+}
+
+if [[ "${MODE}" == "host-gpu" ]]; then
+  step "Host Metal 4.1 Live GPU Unit Tests (XELLO_REQUIRE_GPU=1)"
+  TEST_BIN="${REPO_ROOT}/build/macos-arm64-debug/bin/xello-tests"
+  if [[ ! -x "${TEST_BIN}" ]]; then
+    cmake --preset macos-arm64-debug
+    cmake --build --preset macos-arm64-debug --target xello-tests
+  fi
+  XELLO_REQUIRE_GPU=1 "${TEST_BIN}" "[gpu][metal4]"
+  echo "[verify] HOST-GPU SUITE PASSED."
+  exit 0
+fi
+
+step "1. Deterministic Repo Hygiene Gate"
+./scripts/check_hygiene.sh
+
+step "2. C++23 Core Build (macos-arm64-debug)"
+if [[ ! -f "${REPO_ROOT}/build/macos-arm64-debug/build.ninja" ]]; then
+  cmake --preset macos-arm64-debug
+fi
+cmake --build --preset macos-arm64-debug
+
+step "3. Automated CTest Unit Suite (macos-arm64-debug)"
+ctest --preset macos-arm64-debug --output-on-failure
+
+if [[ "${MODE}" == "full" ]]; then
+  step "4. C++23 Profile Build & CTest (macos-arm64-profile)"
+  if [[ ! -f "${REPO_ROOT}/build/macos-arm64-profile/build.ninja" ]]; then
+    cmake --preset macos-arm64-profile
+  fi
+  cmake --build --preset macos-arm64-profile
+  ctest --preset macos-arm64-profile --output-on-failure
+
+  step "5. Full Parallel Strict Lint"
+  ./scripts/lint.sh
+else
+  step "4. Changed-File Strict Lint (--changed)"
+  ./scripts/lint.sh --changed
+fi
+
+step "Release Packaging Dry-Run (package_dmg.sh --dry-run)"
+./scripts/package_dmg.sh --dry-run
+
+step "Native macOS GUI QA Dry-Run (run_cua_qa.sh --dry-run)"
+./tests/ui/run_cua_qa.sh --dry-run
+
+if [[ "${MODE}" == "full" && ${SKIP_GAMES} -eq 0 && -d "${REPO_ROOT}/games" ]]; then
+  CLI_BIN="${REPO_ROOT}/build/macos-arm64-debug/bin/xello-cli"
+  if [[ -x "${CLI_BIN}" ]]; then
+    step "Read-Only games/ Smoke Harness (--stage=vfs-xex --smoke)"
+    "${CLI_BIN}" --games-dir ./games --stage vfs-xex --smoke --baseline-dir ./.local-baselines
+    if [[ -n "${BASELINE_PATH}" && -d "${REPO_ROOT}/.local-baselines/playtest" ]]; then
+      step "Playtest Regression Diff (diff_playtest.py)"
+      ./scripts/diff_playtest.py "${BASELINE_PATH}" "${REPO_ROOT}/.local-baselines/playtest" --fail-on-regression
+    fi
+  fi
+fi
+
+echo ""
+echo "[verify] MILESTONE VERIFICATION (${MODE}) PASSED."

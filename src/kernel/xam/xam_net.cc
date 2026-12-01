@@ -147,12 +147,20 @@ void NetDll_send_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 
 // Ordinal 0x001B (27): NetDll_WSAGetLastError()
 void NetDll_WSAGetLastError_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  if (const XThread* cur = XThread::GetCurrentThread(); cur != nullptr) {
+    ReturnS32(ctx, cur->wsa_last_error());
+    return;
+  }
   ReturnS32(ctx, GetXamState(ks).wsa_last_error());
 }
 
 // Ordinal 0x001C (28): NetDll_WSASetLastError(error_code)
 void NetDll_WSASetLastError_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
-  GetXamState(ks).set_wsa_last_error(ArgS32(ctx, 0U));
+  const std::int32_t err = ArgS32(ctx, 0U);
+  if (XThread* cur = XThread::GetCurrentThread(); cur != nullptr) {
+    cur->set_wsa_last_error(err);
+  }
+  GetXamState(ks).set_wsa_last_error(err);
   ReturnU32(ctx, x_error_success);
 }
 
@@ -233,8 +241,10 @@ void NetDll_XNetQosListen_Shim(KernelState& /*ks*/, cpu::ppc::PPCContext& ctx) {
 // Ordinal 0x0046 (70): NetDll_XNetQosLookup(caller, cXa, apxna, apxnkid, apxnkey, cIna, aina,
 //                                           adwServiceId, dwBitsPerSec, dwFlags, hEvent, pxnqos)
 void NetDll_XNetQosLookup_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
-  const std::uint32_t event_handle = ArgU32(ctx, 10U);
-  const std::uint32_t out_qos_ptr = ArgGuestAddr(ctx, 11U);
+  const std::uint32_t event_handle =
+      (ks.memory() != nullptr) ? ArgU32(*ks.memory(), ctx, 10U) : ArgU32(ctx, 10U);
+  const std::uint32_t out_qos_ptr =
+      (ks.memory() != nullptr) ? ArgU32(*ks.memory(), ctx, 11U) : ArgGuestAddr(ctx, 11U);
 
   if (out_qos_ptr != 0U && ks.memory() != nullptr && ks.memory()->IsInitialized()) {
     const std::uint32_t qos_guest_addr = ks.AllocateKernelMemory(sizeof(GuestXnQosHeader), 16U);

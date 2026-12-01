@@ -6,6 +6,7 @@
 #include "xello/base/bit_ops.h"
 #include "xello/base/clock.h"
 #include "xello/base/logging.h"
+#include "xello/cpu/a64/a64_exception_handler.h"
 #include "xello/cpu/a64/a64_reservation.h"
 #include "xello/cpu/hir/hir_types.h"
 #include "xello/cpu/ppc/ppc_fpscr.h"
@@ -18,7 +19,6 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <libkern/OSCacheControl.h>
 #include <pthread.h>
 #include <queue>
 #include <sys/mman.h>
@@ -276,6 +276,7 @@ AotLoadResult AotLoader::LoadArchive(const AotArchive& archive, const AotRuntime
   std::unordered_map<std::uint32_t, std::size_t> func_word_offsets;
   func_word_offsets.reserve(archive.functions.size());
 
+  constexpr std::size_t k_max_arena_words = a64::max_jit_pool_bytes / sizeof(std::uint32_t);
   std::size_t total_words = 0U;
   for (const auto& fn : archive.functions) {
     if (fn.guest_addr == 0U || fn.code_words.empty()) {
@@ -288,7 +289,16 @@ AotLoadResult AotLoader::LoadArchive(const AotArchive& archive, const AotRuntime
       result.error = "Duplicate guest function entry in AOT archive";
       return result;
     }
-    total_words += base::AlignUp(fn.code_words.size(), std::size_t{4});
+    if (fn.code_words.size() > k_max_arena_words) {
+      result.error = "AOT archive exceeds 128 MiB single MAP_JIT arena limit";
+      return result;
+    }
+    const std::size_t aligned_words = base::AlignUp(fn.code_words.size(), std::size_t{4});
+    if (aligned_words > k_max_arena_words - total_words) {
+      result.error = "AOT archive exceeds 128 MiB single MAP_JIT arena limit";
+      return result;
+    }
+    total_words += aligned_words;
   }
 
   // Discover any direct AOT branch targets absent from this archive -> allocate 8-word veneers.
@@ -299,6 +309,10 @@ AotLoadResult AotLoader::LoadArchive(const AotArchive& archive, const AotRuntime
         const auto target_addr = static_cast<std::uint32_t>(reloc.target);
         if (!func_word_offsets.contains(target_addr) &&
             !veneer_word_offsets.contains(target_addr)) {
+          if (k_veneer_words > k_max_arena_words - total_words) {
+            result.error = "AOT archive exceeds 128 MiB single MAP_JIT arena limit";
+            return result;
+          }
           veneer_word_offsets.emplace(target_addr, total_words);
           total_words += k_veneer_words;
         }
@@ -351,8 +365,8 @@ AotLoadResult AotLoader::LoadArchive(const AotArchive& archive, const AotRuntime
         staged_words[site_word] = opcode | (static_cast<std::uint32_t>(delta) & 0x03FFFFFFU);
         ++relocations_applied;
       } else {
-        if (reloc.code_word_offset + 4U > fn.code_words.size() || reloc.reg_index >= 31U ||
-            reloc.reg_index == 18U) {
+        if (fn.code_words.size() < 4U || reloc.code_word_offset > fn.code_words.size() - 4U ||
+            reloc.reg_index >= 31U || reloc.reg_index == 18U) {
           result.format_status = AotFormatStatus::kCorruptPayload;
           result.error = "Invalid MOV64 relocation offset or register";
           return result;
@@ -404,17 +418,19 @@ AotLoadResult AotLoader::LoadArchive(const AotArchive& archive, const AotRuntime
     return result;
   }
 
-  // 5. SINGLE-SHOT W^X WINDOW:
-  //    pthread_jit_write_protect_np(0) ONCE -> memcpy -> sys_icache_invalidate -> (1) PERMANENTLY!
-  ::pthread_jit_write_protect_np(0);
-  std::memcpy(new_arena, staged_words.data(), total_code_bytes);
-  ::sys_icache_invalidate(new_arena, total_code_bytes);
-  ::pthread_jit_write_protect_np(1);
+  // 5. SINGLE-SHOT W^X WINDOW via ScopedJitWriteLock (maintains TLS depth + icache flush):
+  {
+    a64::ScopedJitWriteLock wx_lock;
+    std::memcpy(new_arena, staged_words.data(), total_code_bytes);
+    wx_lock.RegisterFlushRange(new_arena, total_code_bytes);
+  }
 
-  // Swap out any previous arena cleanly.
+  // Swap out any previous arena cleanly (resets indirection slots + unregisters old arena first).
   Unload();
   arena_base_ = static_cast<std::uint8_t*>(new_arena);
   arena_size_ = aligned_arena_bytes;
+  bound_code_cache_ = &code_cache;
+  (void)a64::A64ExceptionHandler::RegisterGuestCodeArena(arena_base_, arena_size_);
   warm_boot_wx_toggles_.store(1ULL, std::memory_order_release);
   gameplay_wx_toggles_.store(0ULL, std::memory_order_release);
 
@@ -431,11 +447,14 @@ AotLoadResult AotLoader::LoadArchive(const AotArchive& archive, const AotRuntime
       const std::size_t code_bytes = fn.code_words.size() * sizeof(std::uint32_t);
       const std::uint32_t eff_guest_size = fn.guest_size > 0U ? fn.guest_size : 4U;
 
-      // Build complete sorted unique 4 KiB page set covering this function.
+      // Build complete sorted unique 4 KiB page set covering this function (uint64_t end math).
       std::vector<std::uint32_t> pages = fn.covered_guest_pages;
       const std::uint32_t first_page = fn.guest_addr >> memory::guest_page_shift_4k;
-      const std::uint32_t last_page =
-          (fn.guest_addr + eff_guest_size - 1U) >> memory::guest_page_shift_4k;
+      const std::uint64_t end_addr = std::min<std::uint64_t>(
+          static_cast<std::uint64_t>(fn.guest_addr) + static_cast<std::uint64_t>(eff_guest_size),
+          0x1'0000'0000ULL);
+      const auto last_page =
+          static_cast<std::uint32_t>((end_addr - 1ULL) >> memory::guest_page_shift_4k);
       for (std::uint32_t p = first_page; p <= last_page; ++p) {
         pages.push_back(p);
       }
@@ -497,16 +516,29 @@ AotLoadResult AotLoader::LoadArchive(const AotArchive& archive, const AotRuntime
 }
 
 void AotLoader::Unload() {
+  std::uint8_t* old_base = nullptr;
+  std::size_t old_size = 0U;
+  a64::A64CodeCache* old_cache = nullptr;
   {
     std::unique_lock lock(state_mutex_);
     loaded_functions_.clear();
     page_to_functions_.clear();
     direct_callers_of_.clear();
-  }
-  if (arena_base_ != nullptr && arena_size_ > 0U) {
-    ::munmap(arena_base_, arena_size_);
+    old_base = arena_base_;
+    old_size = arena_size_;
+    old_cache = bound_code_cache_;
     arena_base_ = nullptr;
     arena_size_ = 0U;
+    bound_code_cache_ = nullptr;
+  }
+  if (old_base != nullptr && old_size > 0U) {
+    const auto host_begin = reinterpret_cast<std::uintptr_t>(old_base);
+    const auto host_end = host_begin + old_size;
+    if (old_cache != nullptr && old_cache->IsInitialized()) {
+      (void)old_cache->ResetHostRangeToResolve(host_begin, host_end);
+    }
+    a64::A64ExceptionHandler::UnregisterGuestCodeArena(old_base);
+    ::munmap(old_base, old_size);
   }
 }
 
@@ -560,7 +592,6 @@ std::size_t AotLoader::InvalidateGuestRange(std::uint32_t guest_addr, std::uint3
     }
 
     std::size_t invalidated_count = 0U;
-    void* const resolve_thunk = code_cache.resolve_thunk();
 
     for (const std::uint32_t fn_addr : affected_addrs) {
       const auto fit = loaded_functions_.find(fn_addr);
@@ -571,10 +602,12 @@ std::size_t AotLoader::InvalidateGuestRange(std::uint32_t guest_addr, std::uint3
       ++invalidated_count;
 
       // Atomically redirect ONLY this function's indirection slot back to Tier-1 resolve_thunk_
-      // (leaves untouched AOT functions on any other page—or even same page if caller—accelerated
-      // and performs ZERO MAP_JIT writes!).
-      if (resolve_thunk != nullptr) {
-        code_cache.RegisterGuestEntry(fn_addr, 4U, resolve_thunk, nullptr);
+      // without calling RegisterGuestEntry(resolve_thunk) (H-9.3) and without touching sibling
+      // AOT functions or performing MAP_JIT writes.
+      if (fit->second.host_code != nullptr && fit->second.host_code_bytes > 0U) {
+        const auto fn_host_begin = reinterpret_cast<std::uintptr_t>(fit->second.host_code);
+        const auto fn_host_end = fn_host_begin + fit->second.host_code_bytes;
+        (void)code_cache.ResetHostRangeToResolve(fn_host_begin, fn_host_end);
       }
 
       if (symbol_table != nullptr) {

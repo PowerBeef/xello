@@ -8,8 +8,12 @@
 #include "xello/memory/memory.h"
 
 #include <algorithm>
+#include <atomic>
+#include <bit>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
+#include <new>
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -25,24 +29,108 @@ namespace {
 
 constexpr std::uint32_t max_valid_xma_frame_bits = xma_packet_payload_bits;
 constexpr std::uint32_t min_valid_xma_frame_bits = 16U;
+constexpr std::uint32_t xma_context_packed_word_count = 10U;  // Words 0..9; words 10..15 preserved.
 
-[[nodiscard]] inline std::uint8_t ReadGuestByte(const xello::memory::Memory& memory,
-                                                std::uint32_t guest_addr) noexcept {
+void EnsureAvLogQuiet() noexcept {
+  static std::once_flag av_log_once;
+  std::call_once(av_log_once, []() { av_log_set_level(AV_LOG_QUIET); });
+}
+
+[[nodiscard]] bool IsGuestRangeValid(const xello::memory::Memory& memory, std::uint32_t guest_addr,
+                                     std::uint32_t byte_size, bool require_write) noexcept {
+  if (!memory.IsInitialized() || memory.virtual_membase() == nullptr || guest_addr == 0U ||
+      byte_size == 0U) {
+    return false;
+  }
+  const std::uint64_t end_addr = static_cast<std::uint64_t>(guest_addr) + byte_size;
+  if (end_addr > xello::memory::virtual_address_space_size) {
+    return false;
+  }
+  const auto& spt = memory.shadow_page_table();
+  const std::uint32_t first_page = guest_addr >> xello::memory::guest_page_shift_4k;
+  const auto last_page =
+      static_cast<std::uint32_t>((end_addr - 1ULL) >> xello::memory::guest_page_shift_4k);
+  for (std::uint32_t page = first_page; page <= last_page; ++page) {
+    const auto entry = spt.Load(page);
+    if (!entry.IsAllocated() || !entry.IsReadable() || (require_write && !entry.IsWritable())) {
+      return false;
+    }
+  }
+  return true;
+}
+
+[[nodiscard]] bool ValidatePacketGuestAddr(const xello::memory::Memory& memory,
+                                           std::uint32_t buf_ptr, std::uint32_t pkt_idx,
+                                           std::uint32_t* out_pkt_addr) noexcept {
+  if (buf_ptr == 0U) {
+    return false;
+  }
+  const std::uint64_t addr64 = static_cast<std::uint64_t>(buf_ptr) +
+                               (static_cast<std::uint64_t>(pkt_idx) * xma_packet_size_bytes);
+  if ((addr64 + xma_packet_size_bytes) > xello::memory::virtual_address_space_size) {
+    return false;
+  }
+  const auto addr32 = static_cast<std::uint32_t>(addr64);
+  if (!IsGuestRangeValid(memory, addr32, xma_packet_size_bytes, /*require_write=*/false)) {
+    return false;
+  }
+  if (out_pkt_addr != nullptr) {
+    *out_pkt_addr = addr32;
+  }
+  return true;
+}
+
+template <typename TransformFn>
+void AtomicUpdateGuestWord(xello::memory::Memory& memory, std::uint32_t word_guest_addr,
+                           TransformFn&& transform_host_word) noexcept {
+  std::uint8_t* raw_ptr = memory.TranslateVirtual(word_guest_addr);
+  if ((reinterpret_cast<std::uintptr_t>(raw_ptr) & 3U) == 0U) {
+    std::atomic_ref<std::uint32_t> atomic_word(*reinterpret_cast<std::uint32_t*>(raw_ptr));
+    std::uint32_t expected_be = atomic_word.load(std::memory_order_acquire);
+    for (;;) {
+      const std::uint32_t cur_host = std::byteswap(expected_be);
+      const std::uint32_t next_host = transform_host_word(cur_host);
+      if (next_host == cur_host) {
+        return;
+      }
+      const std::uint32_t desired_be = std::byteswap(next_host);
+      if (atomic_word.compare_exchange_weak(expected_be, desired_be, std::memory_order_acq_rel,
+                                            std::memory_order_acquire)) {
+        break;
+      }
+    }
+    if (xello::memory::Memory::IsPhysicalMirrorAddress(word_guest_addr)) {
+      const std::uint32_t phys = xello::memory::Memory::PhysicalMirrorToPhysical(word_guest_addr);
+      memory.dirty_tracker().MarkRangeDirty(phys,
+                                            static_cast<std::uint32_t>(sizeof(std::uint32_t)));
+    }
+    return;
+  }
+
+  const auto cur_host = memory.Read<std::uint32_t>(word_guest_addr);
+  const std::uint32_t next_host = transform_host_word(cur_host);
+  if (next_host != cur_host) {
+    memory.Write<std::uint32_t>(word_guest_addr, next_host);
+  }
+}
+
+[[nodiscard]] inline std::uint8_t ReadValidatedGuestByte(const xello::memory::Memory& memory,
+                                                         std::uint32_t guest_addr) noexcept {
   const std::uint8_t* ptr = memory.TranslateVirtual(guest_addr);
   return *ptr;
 }
 
-[[nodiscard]] inline std::uint32_t ReadGuestBe32(const xello::memory::Memory& memory,
-                                                 std::uint32_t guest_addr) noexcept {
+[[nodiscard]] inline std::uint32_t ReadValidatedGuestBe32(const xello::memory::Memory& memory,
+                                                          std::uint32_t guest_addr) noexcept {
   return xello::base::LoadBigEndian<std::uint32_t>(memory.TranslateVirtual(guest_addr));
 }
 
-[[nodiscard]] inline std::uint32_t ReadBitFromGuestPacket(const xello::memory::Memory& memory,
-                                                          std::uint32_t packet_guest_addr,
-                                                          std::uint32_t bit_in_packet) noexcept {
+[[nodiscard]] inline std::uint32_t ReadBitFromValidatedPacket(
+    const xello::memory::Memory& memory, std::uint32_t packet_guest_addr,
+    std::uint32_t bit_in_packet) noexcept {
   const std::uint32_t byte_idx = bit_in_packet >> 3U;
   const std::uint32_t bit_shift = 7U - (bit_in_packet & 7U);
-  const std::uint8_t byte_val = ReadGuestByte(memory, packet_guest_addr + byte_idx);
+  const std::uint8_t byte_val = ReadValidatedGuestByte(memory, packet_guest_addr + byte_idx);
   return (static_cast<std::uint32_t>(byte_val) >> bit_shift) & 1U;
 }
 
@@ -96,15 +184,63 @@ inline void SetActiveBufferValid(XmaContextData* d, std::uint8_t buf_idx, bool v
   }
 }
 
-[[nodiscard]] inline bool SwitchToOtherValidBuffer(XmaContextData* data,
-                                                   std::uint8_t exhausted_buf) noexcept {
-  SetActiveBufferValid(data, exhausted_buf, false);
-  data->input_buffer_read_offset = 0U;
+[[nodiscard]] inline bool BufferContainsBitOffset(const XmaContextData& d, std::uint8_t buf_idx,
+                                                  std::uint32_t bit_offset) noexcept {
+  const std::uint32_t ptr = ActiveBufferPtr(d, buf_idx);
+  const std::uint32_t pkts = ActiveBufferPacketCount(d, buf_idx);
+  if (ptr == 0U || pkts == 0U) {
+    return false;
+  }
+  const std::uint64_t total_bits = static_cast<std::uint64_t>(pkts) * xma_packet_size_bits;
+  return static_cast<std::uint64_t>(bit_offset) < total_bits;
+}
+
+[[nodiscard]] inline std::uint8_t ResolveLoopStartBuffer(
+    const XmaContextData& d, std::uint8_t current_buf,
+    std::optional<std::uint8_t> tracked_loop_buf) noexcept {
+  if (tracked_loop_buf.has_value() && BufferContainsBitOffset(d, *tracked_loop_buf, d.loop_start)) {
+    return *tracked_loop_buf;
+  }
+  const auto other_buf = static_cast<std::uint8_t>(current_buf ^ 1U);
+  if (!BufferContainsBitOffset(d, current_buf, d.loop_start) &&
+      BufferContainsBitOffset(d, other_buf, d.loop_start)) {
+    return other_buf;
+  }
+  return current_buf;
+}
+
+[[nodiscard]] inline bool SwitchToOtherValidBuffer(
+    XmaContextData* data, std::uint8_t exhausted_buf, bool loop_active,
+    std::optional<std::uint8_t>* active_loop_buffer) noexcept {
   const auto other = static_cast<std::uint8_t>(exhausted_buf ^ 1U);
+  const bool preserve_loop_buf = loop_active && active_loop_buffer != nullptr &&
+                                 active_loop_buffer->has_value() &&
+                                 (*(*active_loop_buffer) == exhausted_buf);
+  const bool other_is_preserved_loop_buf = loop_active && active_loop_buffer != nullptr &&
+                                           active_loop_buffer->has_value() &&
+                                           (*(*active_loop_buffer) == other);
+  if (other_is_preserved_loop_buf) {
+    // Reached end of the non-loop-start buffer without encountering loop_end: avoid infinite
+    // ping-pong back to the preserved loop-start buffer.
+    SetActiveBufferValid(data, exhausted_buf, false);
+    SetActiveBufferValid(data, other, false);
+    active_loop_buffer->reset();
+    data->input_buffer_read_offset = 0U;
+    return false;
+  }
   if (ActiveBufferValid(*data, other)) {
+    if (!preserve_loop_buf) {
+      SetActiveBufferValid(data, exhausted_buf, false);
+    }
+    data->input_buffer_read_offset = 0U;
     data->current_buffer = other;
     return true;
   }
+  SetActiveBufferValid(data, exhausted_buf, false);
+  if (preserve_loop_buf) {
+    active_loop_buffer->reset();
+  }
+  data->input_buffer_read_offset = 0U;
   return false;
 }
 
@@ -116,15 +252,17 @@ struct BitCursor {
   std::uint8_t exhausted_buf_idx = 0U;
   std::uint32_t packets_crossed = 0U;
   bool hit_eos = false;
+  bool invalid_buffer = false;
 };
 
-// Reads `num_bits` MSB-first bits starting at `cursor`, automatically traversing 2,048-byte XMA2
-// packet boundaries (skipping 32-bit headers and honoring packet_skip_count) and transitioning
-// seamlessly from input_buffer_0 <-> input_buffer_1 when a frame straddles a buffer boundary.
+// Reads `num_bits` MSB-first bits starting at `cursor`, validating every 2,048-byte packet against
+// Memory::shadow_page_table() before dereferencing, traversing packet boundaries (skipping 32-bit
+// headers and honoring packet_skip_count), and transitioning across input_buffer_0 <-> 1 when a
+// frame straddles a buffer boundary.
 [[nodiscard]] bool ReadBitsAcrossPackets(const xello::memory::Memory& memory,
                                          const XmaContextData& data, BitCursor* cursor,
                                          std::uint32_t num_bits, std::uint8_t* out_bits,
-                                         std::uint32_t out_bit_offset) {
+                                         std::uint32_t out_bit_offset) noexcept {
   std::uint32_t remaining = num_bits;
   std::uint32_t dst_bit = out_bit_offset;
 
@@ -140,12 +278,18 @@ struct BitCursor {
       cursor->bit_in_pkt = xma_packet_header_bits;
     }
 
-    const std::uint32_t pkt_addr = buf_ptr + (cursor->pkt_idx * xma_packet_size_bytes);
+    std::uint32_t pkt_addr = 0U;
+    if (!ValidatePacketGuestAddr(memory, buf_ptr, cursor->pkt_idx, &pkt_addr)) {
+      cursor->invalid_buffer = true;
+      return false;
+    }
+
     const std::uint32_t avail = xma_packet_size_bits - cursor->bit_in_pkt;
     const std::uint32_t take = std::min(remaining, avail);
 
     for (std::uint32_t i = 0U; i < take; ++i) {
-      const std::uint32_t bit = ReadBitFromGuestPacket(memory, pkt_addr, cursor->bit_in_pkt + i);
+      const std::uint32_t bit =
+          ReadBitFromValidatedPacket(memory, pkt_addr, cursor->bit_in_pkt + i);
       WriteBitMsb(out_bits, dst_bit + i, bit);
     }
 
@@ -154,7 +298,7 @@ struct BitCursor {
     remaining -= take;
 
     if (cursor->bit_in_pkt >= xma_packet_size_bits) {
-      const XmaPacketHeader hdr = ParseXmaPacketHeader(ReadGuestBe32(memory, pkt_addr));
+      const XmaPacketHeader hdr = ParseXmaPacketHeader(ReadValidatedGuestBe32(memory, pkt_addr));
       ++cursor->packets_crossed;
 
       if (hdr.packet_skip_count == xma_packet_skip_eos) {
@@ -275,31 +419,55 @@ XmaContextData XmaContextData::UnpackWords(
 
 XmaContextData XmaContextData::LoadFromGuest(const xello::memory::Memory& memory,
                                              std::uint32_t guest_ptr) {
+  if (!IsGuestRangeValid(memory, guest_ptr, xma_context_guest_bytes, /*require_write=*/false)) {
+    return {};
+  }
   std::array<std::uint32_t, xma_context_word_count> words{};
-  for (std::uint32_t i = 0U; i < xma_context_word_count; ++i) {
+  for (std::uint32_t i = 0U; i < xma_context_packed_word_count; ++i) {
     words[i] = memory.Read<std::uint32_t>(guest_ptr + (i * 4U));
   }
   return UnpackWords(words);
 }
 
 void XmaContextData::StoreToGuest(xello::memory::Memory& memory, std::uint32_t guest_ptr) const {
+  if (!IsGuestRangeValid(memory, guest_ptr, xma_context_guest_bytes, /*require_write=*/true)) {
+    return;
+  }
   std::array<std::uint32_t, xma_context_word_count> words{};
   PackWords(&words);
-  for (std::uint32_t i = 0U; i < xma_context_word_count; ++i) {
+  // Write only words 0..9; preserve words 10..15 in guest RAM untouched.
+  for (std::uint32_t i = 0U; i < xma_context_packed_word_count; ++i) {
     memory.Write<std::uint32_t>(guest_ptr + (i * 4U), words[i]);
   }
 }
 
 // ============================================================================
-// XmaContext Frame Extraction (Packet-Straddling + Bit-Offset Looping)
+// XmaContext Frame Extraction (Packet-Straddling + Cross-Buffer Bit-Offset Looping)
 // ============================================================================
 
 bool XmaContext::ExtractNextFrameFromGuest(const xello::memory::Memory& memory,
-                                           XmaContextData* data, ExtractedFrame* out_frame) {
+                                           XmaContextData* data, ExtractedFrame* out_frame,
+                                           std::optional<std::uint8_t>* active_loop_buffer) {
   if (data == nullptr || out_frame == nullptr) {
     return false;
   }
-  *out_frame = ExtractedFrame{};
+  out_frame->bit_length = 0U;
+  out_frame->start_bit_offset = 0U;
+  out_frame->end_bit_offset = 0U;
+  out_frame->straddled_packet_boundary = false;
+  out_frame->crossed_loop_end = false;
+  out_frame->hit_end_of_stream = false;
+  out_frame->invalid_buffer = false;
+  out_frame->packets_crossed = 0U;
+
+  std::optional<std::uint8_t> local_loop_buf;
+  std::optional<std::uint8_t>* loop_buf_ptr =
+      (active_loop_buffer != nullptr) ? active_loop_buffer : &local_loop_buf;
+
+  const bool loop_active = (data->loop_count > 0U) && (data->loop_end > 0U);
+  if (!loop_active) {
+    loop_buf_ptr->reset();
+  }
 
   // Select active buffer; if current buffer is invalid, automatically switch if the other is valid.
   if (!ActiveBufferValid(*data, data->current_buffer)) {
@@ -311,13 +479,23 @@ bool XmaContext::ExtractNextFrameFromGuest(const xello::memory::Memory& memory,
     data->input_buffer_read_offset = 0U;
   }
 
+  if (loop_active && !loop_buf_ptr->has_value()) {
+    const std::uint8_t cur = data->current_buffer;
+    const auto other = static_cast<std::uint8_t>(cur ^ 1U);
+    if (BufferContainsBitOffset(*data, cur, data->loop_start)) {
+      *loop_buf_ptr = cur;
+    } else if (BufferContainsBitOffset(*data, other, data->loop_start)) {
+      *loop_buf_ptr = other;
+    }
+  }
+
   for (std::uint32_t step_guard = 0U; step_guard < 4096U; ++step_guard) {
     const std::uint8_t buf_idx = data->current_buffer;
     const std::uint32_t buf_ptr = ActiveBufferPtr(*data, buf_idx);
     const std::uint32_t pkt_count = ActiveBufferPacketCount(*data, buf_idx);
 
     if (!ActiveBufferValid(*data, buf_idx) || buf_ptr == 0U || pkt_count == 0U) {
-      if (SwitchToOtherValidBuffer(data, buf_idx)) {
+      if (SwitchToOtherValidBuffer(data, buf_idx, loop_active, loop_buf_ptr)) {
         continue;
       }
       return false;
@@ -327,7 +505,7 @@ bool XmaContext::ExtractNextFrameFromGuest(const xello::memory::Memory& memory,
     std::uint32_t bit_in_pkt = data->input_buffer_read_offset % xma_packet_size_bits;
 
     if (pkt_idx >= pkt_count) {
-      if (SwitchToOtherValidBuffer(data, buf_idx)) {
+      if (SwitchToOtherValidBuffer(data, buf_idx, loop_active, loop_buf_ptr)) {
         continue;
       }
       return false;
@@ -336,12 +514,21 @@ bool XmaContext::ExtractNextFrameFromGuest(const xello::memory::Memory& memory,
     // If positioned at packet header (bits 0..31), parse XMA2 packet header and seek to
     // first frame starting in this packet (32 + frame_offset_in_bits).
     if (bit_in_pkt < xma_packet_header_bits) {
-      const std::uint32_t pkt_addr = buf_ptr + (pkt_idx * xma_packet_size_bytes);
-      const XmaPacketHeader hdr = ParseXmaPacketHeader(ReadGuestBe32(memory, pkt_addr));
+      std::uint32_t pkt_addr = 0U;
+      if (!ValidatePacketGuestAddr(memory, buf_ptr, pkt_idx, &pkt_addr)) {
+        out_frame->invalid_buffer = true;
+        data->error_status = static_cast<std::uint8_t>(XmaErrorStatus::kInvalidBuffer);
+        data->error_set |= data->error_status;
+        SetActiveBufferValid(data, buf_idx, false);
+        data->input_buffer_read_offset = 0U;
+        return false;
+      }
+      const XmaPacketHeader hdr = ParseXmaPacketHeader(ReadValidatedGuestBe32(memory, pkt_addr));
       if (hdr.frame_offset_in_bits >= xma_packet_payload_bits) {
         // No new frame starts in this packet; advance by 1 + packet_skip_count packets.
         ++out_frame->packets_crossed;
         if (hdr.packet_skip_count == xma_packet_skip_eos) {
+          loop_buf_ptr->reset();
           SetActiveBufferValid(data, buf_idx, false);
           data->input_buffer_read_offset = 0U;
           out_frame->hit_end_of_stream = true;
@@ -349,7 +536,7 @@ bool XmaContext::ExtractNextFrameFromGuest(const xello::memory::Memory& memory,
         }
         const std::uint32_t next_pkt = pkt_idx + 1U + hdr.packet_skip_count;
         if (next_pkt >= pkt_count) {
-          if (SwitchToOtherValidBuffer(data, buf_idx)) {
+          if (SwitchToOtherValidBuffer(data, buf_idx, loop_active, loop_buf_ptr)) {
             continue;
           }
           return false;
@@ -371,6 +558,12 @@ bool XmaContext::ExtractNextFrameFromGuest(const xello::memory::Memory& memory,
     std::array<std::uint8_t, 2> len_bytes{};
     if (!ReadBitsAcrossPackets(memory, *data, &peek_cursor, xma_frame_length_prefix_bits,
                                len_bytes.data(), 0U)) {
+      if (peek_cursor.invalid_buffer) {
+        out_frame->invalid_buffer = true;
+        data->error_status = static_cast<std::uint8_t>(XmaErrorStatus::kInvalidBuffer);
+        data->error_set |= data->error_status;
+        SetActiveBufferValid(data, peek_cursor.buf_idx, false);
+      }
       return false;
     }
 
@@ -381,11 +574,20 @@ bool XmaContext::ExtractNextFrameFromGuest(const xello::memory::Memory& memory,
     // Terminator (0x7FFF) or padding -> advance to next packet in stream.
     if (frame_len_bits == xma_end_of_stream_sentinel || frame_len_bits < min_valid_xma_frame_bits ||
         frame_len_bits > max_valid_xma_frame_bits) {
-      const std::uint32_t pkt_addr = buf_ptr + (pkt_idx * xma_packet_size_bytes);
-      const XmaPacketHeader hdr = ParseXmaPacketHeader(ReadGuestBe32(memory, pkt_addr));
+      std::uint32_t pkt_addr = 0U;
+      if (!ValidatePacketGuestAddr(memory, buf_ptr, pkt_idx, &pkt_addr)) {
+        out_frame->invalid_buffer = true;
+        data->error_status = static_cast<std::uint8_t>(XmaErrorStatus::kInvalidBuffer);
+        data->error_set |= data->error_status;
+        SetActiveBufferValid(data, buf_idx, false);
+        data->input_buffer_read_offset = 0U;
+        return false;
+      }
+      const XmaPacketHeader hdr = ParseXmaPacketHeader(ReadValidatedGuestBe32(memory, pkt_addr));
       ++out_frame->packets_crossed;
 
       if (hdr.packet_skip_count == xma_packet_skip_eos) {
+        loop_buf_ptr->reset();
         SetActiveBufferValid(data, buf_idx, false);
         data->input_buffer_read_offset = 0U;
         out_frame->hit_end_of_stream = true;
@@ -393,7 +595,7 @@ bool XmaContext::ExtractNextFrameFromGuest(const xello::memory::Memory& memory,
       }
       const std::uint32_t next_pkt = pkt_idx + 1U + hdr.packet_skip_count;
       if (next_pkt >= pkt_count) {
-        if (SwitchToOtherValidBuffer(data, buf_idx)) {
+        if (SwitchToOtherValidBuffer(data, buf_idx, loop_active, loop_buf_ptr)) {
           continue;
         }
         return false;
@@ -402,58 +604,86 @@ bool XmaContext::ExtractNextFrameFromGuest(const xello::memory::Memory& memory,
       continue;
     }
 
-    // Extract the complete frame_len_bits across packet/buffer boundaries.
+    // Extract the complete frame_len_bits across packet/buffer boundaries (0 heap allocations).
     BitCursor read_cursor{};
     read_cursor.buf_idx = buf_idx;
     read_cursor.pkt_idx = pkt_idx;
     read_cursor.bit_in_pkt = bit_in_pkt;
 
     const std::size_t frame_bytes = (frame_len_bits + 7U) / 8U;
-    out_frame->bits.assign(frame_bytes, 0U);
+    std::memset(out_frame->bits.data(), 0, frame_bytes);
     if (!ReadBitsAcrossPackets(memory, *data, &read_cursor, frame_len_bits, out_frame->bits.data(),
                                0U)) {
+      if (read_cursor.invalid_buffer) {
+        out_frame->invalid_buffer = true;
+        data->error_status = static_cast<std::uint8_t>(XmaErrorStatus::kInvalidBuffer);
+        data->error_set |= data->error_status;
+        SetActiveBufferValid(data, read_cursor.buf_idx, false);
+      }
       // Straddling frame waiting on next guest buffer — preserve context cursor cleanly.
-      out_frame->bits.clear();
       return false;
     }
 
+    const std::uint32_t end_in_cursor_buf =
+        (read_cursor.pkt_idx * xma_packet_size_bits) + read_cursor.bit_in_pkt;
+
     out_frame->bit_length = frame_len_bits;
     out_frame->start_bit_offset = start_bit_offset;
-    out_frame->end_bit_offset =
-        (read_cursor.pkt_idx * xma_packet_size_bits) + read_cursor.bit_in_pkt;
+    out_frame->end_bit_offset = end_in_cursor_buf;
     out_frame->straddled_packet_boundary = (read_cursor.packets_crossed > 0U);
     out_frame->packets_crossed += read_cursor.packets_crossed;
     out_frame->hit_end_of_stream = read_cursor.hit_eos;
 
-    // Check bit-offset loop boundary before finalizing next read offset.
-    // Note: end_bit_offset is exclusive (the start bit of the next frame), so strict `>` avoids
-    // triggering on the frame immediately preceding `loop_end`.
-    const bool loop_active = (data->loop_count > 0U) && (data->loop_end > 0U);
-    const bool reached_loop_end =
-        loop_active && !read_cursor.switched_buffer &&
-        (start_bit_offset == data->loop_end ||
-         (start_bit_offset < data->loop_end && out_frame->end_bit_offset > data->loop_end));
+    // Evaluate bit-offset loop boundary BEFORE finalizing next read offset, including frames that
+    // straddle input_buffer_0 <-> input_buffer_1.
+    // Note: end_bit_offset is exclusive (start bit of the next frame), so strict `>` / `<` avoids
+    // triggering early on the frame immediately preceding `loop_end`.
+    bool reached_loop_end = false;
+    if (loop_active) {
+      if (!read_cursor.switched_buffer) {
+        reached_loop_end =
+            (start_bit_offset == data->loop_end) ||
+            (start_bit_offset < data->loop_end && end_in_cursor_buf > data->loop_end);
+      } else {
+        const std::uint64_t start_buf_total_bits =
+            static_cast<std::uint64_t>(pkt_count) * xma_packet_size_bits;
+        const bool crossed_in_start_buf =
+            (start_bit_offset == data->loop_end) ||
+            (start_bit_offset < data->loop_end &&
+             static_cast<std::uint64_t>(data->loop_end) < start_buf_total_bits);
+        const bool crossed_in_next_buf = (end_in_cursor_buf > xma_packet_header_bits) &&
+                                         (data->loop_end >= xma_packet_header_bits) &&
+                                         (data->loop_end < end_in_cursor_buf);
+        reached_loop_end = crossed_in_start_buf || crossed_in_next_buf;
+      }
+    }
 
     if (reached_loop_end) {
       out_frame->crossed_loop_end = true;
       if (data->loop_count != xma_infinite_loop_count) {
         --data->loop_count;
       }
+      const std::uint8_t restart_buf = ResolveLoopStartBuffer(*data, buf_idx, *loop_buf_ptr);
       data->input_buffer_read_offset = data->loop_start;
-      // Keep active buffer valid for the loop restart.
-      SetActiveBufferValid(data, buf_idx, true);
-      data->current_buffer = buf_idx;
+      SetActiveBufferValid(data, restart_buf, true);
+      data->current_buffer = restart_buf;
+      if (data->loop_count == 0U) {
+        loop_buf_ptr->reset();
+      }
     } else if (read_cursor.hit_eos) {
+      loop_buf_ptr->reset();
       SetActiveBufferValid(data, buf_idx, false);
       data->input_buffer_read_offset = 0U;
     } else if (read_cursor.switched_buffer) {
-      SetActiveBufferValid(data, read_cursor.exhausted_buf_idx, false);
+      const bool preserve_loop_buf = loop_active && loop_buf_ptr->has_value() &&
+                                     (*(*loop_buf_ptr) == read_cursor.exhausted_buf_idx);
+      if (!preserve_loop_buf) {
+        SetActiveBufferValid(data, read_cursor.exhausted_buf_idx, false);
+      }
       data->current_buffer = read_cursor.buf_idx;
-      data->input_buffer_read_offset =
-          (read_cursor.pkt_idx * xma_packet_size_bits) + read_cursor.bit_in_pkt;
+      data->input_buffer_read_offset = end_in_cursor_buf;
     } else {
-      data->input_buffer_read_offset =
-          (read_cursor.pkt_idx * xma_packet_size_bits) + read_cursor.bit_in_pkt;
+      data->input_buffer_read_offset = end_in_cursor_buf;
     }
     return true;
   }
@@ -467,73 +697,131 @@ bool XmaContext::ExtractNextFrameFromGuest(const xello::memory::Memory& memory,
 
 XmaContext::~XmaContext() {
   std::scoped_lock lock(mutex_);
-  DestroyCodecLocked();
+  DestroyAllAvHandlesLocked();
+  scratch_.reset();
 }
 
 void XmaContext::Initialize(std::uint32_t context_id, xello::memory::Memory* memory,
                             std::uint32_t guest_ptr) noexcept {
+  EnsureAvLogQuiet();
+
   std::scoped_lock lock(mutex_);
   id_ = context_id;
   memory_ = memory;
   guest_ptr_ = guest_ptr;
-  allocated_ = (guest_ptr != 0U);
-  enabled_ = false;
-  muted_error_ = false;
-  pending_subframes_.clear();
-  partial_pcm_accum_.clear();
+  allocated_.store(guest_ptr != 0U, std::memory_order_release);
+  enabled_.store(false, std::memory_order_release);
+  muted_error_.store(false, std::memory_order_release);
+  guest_locked_.store(false, std::memory_order_release);
   subframe_skip_remaining_ = 0U;
   frames_sent_since_flush_ = 0U;
   xma1_seq_num_ = 0U;
-  DestroyCodecLocked();
+  loop_start_buffer_.reset();
+
+  if (memory_ == nullptr) {
+    DestroyAllAvHandlesLocked();
+    scratch_.reset();
+    return;
+  }
+
+  DestroyCodecContextLocked();
+  // Pre-allocate fixed scratch storage and reusable AVFrame/AVPacket off the RT interval thread.
+  (void)EnsureScratchAllocatedLocked();
+  if (scratch_ != nullptr) {
+    scratch_->ResetBuffers();
+  }
+  if (av_frame_ == nullptr) {
+    av_frame_ = av_frame_alloc();
+  }
+  if (av_packet_ == nullptr) {
+    av_packet_ = av_packet_alloc();
+  }
 }
 
 void XmaContext::SetGuestPtr(std::uint32_t guest_ptr) noexcept {
   std::scoped_lock lock(mutex_);
   guest_ptr_ = guest_ptr;
-  allocated_ = (guest_ptr != 0U);
+  allocated_.store(guest_ptr != 0U, std::memory_order_release);
 }
 
 void XmaContext::Enable() noexcept {
   std::scoped_lock lock(mutex_);
-  enabled_ = true;
+  enabled_.store(true, std::memory_order_release);
 }
 
 void XmaContext::Disable() noexcept {
   std::scoped_lock lock(mutex_);
-  enabled_ = false;
+  enabled_.store(false, std::memory_order_release);
+}
+
+void XmaContext::Lock() noexcept {
+  std::scoped_lock lock(mutex_);
+  guest_locked_.store(true, std::memory_order_release);
+}
+
+bool XmaContext::TryLock() noexcept {
+  std::unique_lock lock(mutex_, std::try_to_lock);
+  if (!lock.owns_lock()) {
+    return false;
+  }
+  bool expected = false;
+  return guest_locked_.compare_exchange_strong(expected, true, std::memory_order_acq_rel);
+}
+
+void XmaContext::Unlock() noexcept {
+  guest_locked_.store(false, std::memory_order_release);
+}
+
+void XmaContext::PrepareCodec() noexcept {
+  std::scoped_lock lock(mutex_);
+  if (memory_ == nullptr || !memory_->IsInitialized() || guest_ptr_ == 0U ||
+      !IsGuestRangeValid(*memory_, guest_ptr_, xma_context_guest_bytes, /*require_write=*/false)) {
+    return;
+  }
+  const XmaContextData data = XmaContextData::LoadFromGuest(*memory_, guest_ptr_);
+  (void)EnsureScratchAllocatedLocked();
+  (void)EnsureCodecInitializedLocked(data);
 }
 
 void XmaContext::Clear() noexcept {
   std::scoped_lock lock(mutex_);
-  enabled_ = false;
-  muted_error_ = false;
-  pending_subframes_.clear();
-  partial_pcm_accum_.clear();
+  enabled_.store(false, std::memory_order_release);
+  muted_error_.store(false, std::memory_order_release);
+  guest_locked_.store(false, std::memory_order_release);
+  if (scratch_ != nullptr) {
+    scratch_->ResetBuffers();
+  }
   subframe_skip_remaining_ = 0U;
   frames_sent_since_flush_ = 0U;
   xma1_seq_num_ = 0U;
-  DestroyCodecLocked();
-  if (memory_ != nullptr && memory_->IsInitialized() && guest_ptr_ != 0U) {
+  loop_start_buffer_.reset();
+  DestroyCodecContextLocked();
+  if (memory_ != nullptr && memory_->IsInitialized() && guest_ptr_ != 0U &&
+      IsGuestRangeValid(*memory_, guest_ptr_, xma_context_guest_bytes, /*require_write=*/true)) {
     memory_->ZeroGuest(guest_ptr_, xma_context_guest_bytes);
   }
 }
 
 void XmaContext::Reset() noexcept {
   std::scoped_lock lock(mutex_);
-  muted_error_ = false;
-  pending_subframes_.clear();
-  partial_pcm_accum_.clear();
+  muted_error_.store(false, std::memory_order_release);
+  if (scratch_ != nullptr) {
+    scratch_->ResetBuffers();
+  }
   subframe_skip_remaining_ = 0U;
   frames_sent_since_flush_ = 0U;
   xma1_seq_num_ = 0U;
+  loop_start_buffer_.reset();
   if (av_ctx_ != nullptr) {
     avcodec_flush_buffers(av_ctx_);
   }
-  if (memory_ != nullptr && memory_->IsInitialized() && guest_ptr_ != 0U) {
-    XmaContextData data = XmaContextData::LoadFromGuest(*memory_, guest_ptr_);
-    data.error_status = 0U;
-    data.error_set = 0U;
-    data.StoreToGuest(*memory_, guest_ptr_);
+  if (memory_ != nullptr && memory_->IsInitialized() && guest_ptr_ != 0U &&
+      IsGuestRangeValid(*memory_, guest_ptr_, xma_context_guest_bytes, /*require_write=*/true)) {
+    // Clear only error_status [9:5] and error_set [14:10] in Word 9 via atomic CAS.
+    AtomicUpdateGuestWord(*memory_, guest_ptr_ + (9U * 4U), [](std::uint32_t cur_host) noexcept {
+      constexpr std::uint32_t error_fields_mask = (0x1FU << 5U) | (0x1FU << 10U);
+      return cur_host & ~error_fields_mask;
+    });
   }
 }
 
@@ -543,18 +831,9 @@ std::uint32_t XmaContext::guest_ptr() const noexcept {
 }
 
 bool XmaContext::is_enabled() const noexcept {
+  // Retains mutex_ acquisition so kernel XMABlockWhileInUse synchronizes with in-flight Work().
   std::scoped_lock lock(mutex_);
-  return enabled_;
-}
-
-bool XmaContext::is_allocated() const noexcept {
-  std::scoped_lock lock(mutex_);
-  return allocated_;
-}
-
-bool XmaContext::is_muted_error() const noexcept {
-  std::scoped_lock lock(mutex_);
-  return muted_error_;
+  return enabled_.load(std::memory_order_acquire);
 }
 
 std::uint64_t XmaContext::total_packets_decoded() const noexcept {
@@ -577,15 +856,23 @@ std::uint64_t XmaContext::total_loops_taken() const noexcept {
   return total_loops_taken_;
 }
 
-void XmaContext::DestroyCodecLocked() noexcept {
-  if (av_packet_ != nullptr) {
-    av_packet_free(&av_packet_);
+bool XmaContext::EnsureScratchAllocatedLocked() noexcept {
+  if (scratch_ != nullptr) {
+    return true;
   }
-  if (av_frame_ != nullptr) {
-    av_frame_free(&av_frame_);
-  }
+  scratch_.reset(new (std::nothrow) ScratchStorage{});
+  return scratch_ != nullptr;
+}
+
+void XmaContext::DestroyCodecContextLocked() noexcept {
   if (av_ctx_ != nullptr) {
     avcodec_free_context(&av_ctx_);
+  }
+  if (av_packet_ != nullptr) {
+    av_packet_unref(av_packet_);
+  }
+  if (av_frame_ != nullptr) {
+    av_frame_unref(av_frame_);
   }
   codec_sample_rate_ = 0U;
   codec_is_stereo_ = false;
@@ -593,17 +880,27 @@ void XmaContext::DestroyCodecLocked() noexcept {
   frames_sent_since_flush_ = 0U;
 }
 
-bool XmaContext::EnsureCodecInitializedLocked(const XmaContextData& data) {
-  static std::once_flag av_log_once;
-  std::call_once(av_log_once, []() { av_log_set_level(AV_LOG_QUIET); });
+void XmaContext::DestroyAllAvHandlesLocked() noexcept {
+  DestroyCodecContextLocked();
+  if (av_packet_ != nullptr) {
+    av_packet_free(&av_packet_);
+  }
+  if (av_frame_ != nullptr) {
+    av_frame_free(&av_frame_);
+  }
+}
+
+bool XmaContext::EnsureCodecInitializedLocked(const XmaContextData& data) noexcept {
+  EnsureAvLogQuiet();
 
   const std::uint32_t rate = data.SampleRateHz();
-  if (av_ctx_ != nullptr && codec_sample_rate_ == rate && codec_is_stereo_ == data.is_stereo &&
+  if (av_ctx_ != nullptr && av_frame_ != nullptr && av_packet_ != nullptr &&
+      codec_sample_rate_ == rate && codec_is_stereo_ == data.is_stereo &&
       codec_is_xma1_ == data.is_xma1) {
     return true;
   }
 
-  DestroyCodecLocked();
+  DestroyCodecContextLocked();
 
   const AVCodecID codec_id = data.is_xma1 ? AV_CODEC_ID_XMA1 : AV_CODEC_ID_XMA2;
   const AVCodec* codec = avcodec_find_decoder(codec_id);
@@ -612,10 +909,14 @@ bool XmaContext::EnsureCodecInitializedLocked(const XmaContextData& data) {
   }
 
   av_ctx_ = avcodec_alloc_context3(codec);
-  av_frame_ = av_frame_alloc();
-  av_packet_ = av_packet_alloc();
+  if (av_frame_ == nullptr) {
+    av_frame_ = av_frame_alloc();
+  }
+  if (av_packet_ == nullptr) {
+    av_packet_ = av_packet_alloc();
+  }
   if (av_ctx_ == nullptr || av_frame_ == nullptr || av_packet_ == nullptr) {
-    DestroyCodecLocked();
+    DestroyCodecContextLocked();
     return false;
   }
 
@@ -635,7 +936,7 @@ bool XmaContext::EnsureCodecInitializedLocked(const XmaContextData& data) {
     auto* extra = static_cast<std::uint8_t*>(
         av_mallocz(xma2_extradata_size + static_cast<std::size_t>(AV_INPUT_BUFFER_PADDING_SIZE)));
     if (extra == nullptr) {
-      DestroyCodecLocked();
+      DestroyCodecContextLocked();
       return false;
     }
     extra[0U] = 1U;  // num_streams = 1 (LE uint16)
@@ -653,7 +954,7 @@ bool XmaContext::EnsureCodecInitializedLocked(const XmaContextData& data) {
     auto* extra = static_cast<std::uint8_t*>(
         av_mallocz(xma1_extradata_size + static_cast<std::size_t>(AV_INPUT_BUFFER_PADDING_SIZE)));
     if (extra == nullptr) {
-      DestroyCodecLocked();
+      DestroyCodecContextLocked();
       return false;
     }
     extra[4U] = 1U;  // num_streams = 1
@@ -663,7 +964,7 @@ bool XmaContext::EnsureCodecInitializedLocked(const XmaContextData& data) {
   }
 
   if (avcodec_open2(av_ctx_, codec, nullptr) < 0) {
-    DestroyCodecLocked();
+    DestroyCodecContextLocked();
     return false;
   }
 
@@ -676,8 +977,8 @@ bool XmaContext::EnsureCodecInitializedLocked(const XmaContextData& data) {
 }
 
 void XmaContext::AppendDecodedAvFrameLocked(const AVFrame* av_frame, bool is_stereo,
-                                            std::uint32_t max_subframes) {
-  if (av_frame == nullptr || av_frame->nb_samples <= 0) {
+                                            std::uint32_t max_subframes) noexcept {
+  if (av_frame == nullptr || av_frame->nb_samples <= 0 || scratch_ == nullptr) {
     return;
   }
   const std::uint32_t channels = is_stereo ? 2U : 1U;
@@ -696,44 +997,51 @@ void XmaContext::AppendDecodedAvFrameLocked(const AVFrame* av_frame, bool is_ste
           : nb_samples;
 
   for (std::uint32_t i = 0U; i < sample_cap; ++i) {
-    partial_pcm_accum_.push_back(FloatToPcm16(ch0[i]));
+    if ((scratch_->partial_pcm_count + channels) > max_partial_pcm_samples) {
+      break;
+    }
+    scratch_->partial_pcm_accum[scratch_->partial_pcm_count++] = FloatToPcm16(ch0[i]);
     if (is_stereo) {
-      partial_pcm_accum_.push_back(FloatToPcm16(ch1[i]));
+      scratch_->partial_pcm_accum[scratch_->partial_pcm_count++] = FloatToPcm16(ch1[i]);
     }
   }
 
   const std::size_t samples_per_sf = static_cast<std::size_t>(xma_samples_per_subframe) * channels;
   std::size_t consumed = 0U;
-  while ((partial_pcm_accum_.size() - consumed) >= samples_per_sf) {
+  while ((scratch_->partial_pcm_count - consumed) >= samples_per_sf) {
     if (subframe_skip_remaining_ > 0U) {
       --subframe_skip_remaining_;
     } else {
       DecodedSubframe sf{};
       sf.is_stereo = is_stereo;
-      std::memcpy(sf.samples.data(), partial_pcm_accum_.data() + consumed,
+      std::memcpy(sf.samples.data(), scratch_->partial_pcm_accum.data() + consumed,
                   samples_per_sf * sizeof(std::int16_t));
-      pending_subframes_.push_back(sf);
+      scratch_->PushPendingSubframe(sf);
     }
     consumed += samples_per_sf;
   }
   if (consumed > 0U) {
-    partial_pcm_accum_.erase(partial_pcm_accum_.begin(),
-                             partial_pcm_accum_.begin() + static_cast<std::ptrdiff_t>(consumed));
+    const std::size_t remaining = scratch_->partial_pcm_count - consumed;
+    if (remaining > 0U) {
+      std::memmove(scratch_->partial_pcm_accum.data(),
+                   scratch_->partial_pcm_accum.data() + consumed, remaining * sizeof(std::int16_t));
+    }
+    scratch_->partial_pcm_count = remaining;
   }
 }
 
 bool XmaContext::DecodeExtractedFrameLocked(const ExtractedFrame& frame, const XmaContextData& data,
                                             std::uint32_t max_subframes_for_frame,
-                                            bool* out_recovered_silence) {
+                                            bool* out_recovered_silence) noexcept {
   if (out_recovered_silence != nullptr) {
     *out_recovered_silence = false;
   }
-  if (!EnsureCodecInitializedLocked(data)) {
+  if (scratch_ == nullptr || !EnsureCodecInitializedLocked(data)) {
     return false;
   }
 
   // Build a clean 2,048-byte single-frame XMA packet for libavcodec.
-  av_packet_scratch_.fill(0U);
+  scratch_->av_packet_scratch.fill(0U);
   if (!data.is_xma1) {
     const XmaPacketHeader hdr{
         .frame_count = 1U,
@@ -741,11 +1049,12 @@ bool XmaContext::DecodeExtractedFrameLocked(const ExtractedFrame& frame, const X
         .packet_metadata = 1U,
         .packet_skip_count = 0U,
     };
-    xello::base::StoreBigEndian<std::uint32_t>(av_packet_scratch_.data(), PackXmaPacketHeader(hdr));
+    xello::base::StoreBigEndian<std::uint32_t>(scratch_->av_packet_scratch.data(),
+                                               PackXmaPacketHeader(hdr));
   } else {
     const std::uint32_t hdr_word = (static_cast<std::uint32_t>(xma1_seq_num_ & 0x0FU) << 28U);
     xma1_seq_num_ = static_cast<std::uint8_t>((xma1_seq_num_ + 1U) & 0x0FU);
-    xello::base::StoreBigEndian<std::uint32_t>(av_packet_scratch_.data(), hdr_word);
+    xello::base::StoreBigEndian<std::uint32_t>(scratch_->av_packet_scratch.data(), hdr_word);
   }
 
   // Copy frame bits starting right after the 32-bit packet header, clearing the final
@@ -753,11 +1062,11 @@ bool XmaContext::DecodeExtractedFrameLocked(const ExtractedFrame& frame, const X
   const std::uint32_t bit_len = std::min(frame.bit_length, xma_packet_payload_bits);
   for (std::uint32_t b = 0U; b < bit_len; ++b) {
     const std::uint32_t bit_val = (b + 1U == bit_len) ? 0U : ReadBitMsb(frame.bits.data(), b);
-    WriteBitMsb(av_packet_scratch_.data(), xma_packet_header_bits + b, bit_val);
+    WriteBitMsb(scratch_->av_packet_scratch.data(), xma_packet_header_bits + b, bit_val);
   }
 
   av_packet_unref(av_packet_);
-  av_packet_->data = av_packet_scratch_.data();
+  av_packet_->data = scratch_->av_packet_scratch.data();
   av_packet_->size = static_cast<int>(xma_packet_size_bytes);
 
   const int send_ret = avcodec_send_packet(av_ctx_, av_packet_);
@@ -770,7 +1079,7 @@ bool XmaContext::DecodeExtractedFrameLocked(const ExtractedFrame& frame, const X
     for (std::uint32_t i = 0U; i < sf_count; ++i) {
       DecodedSubframe silent_sf{};
       silent_sf.is_stereo = data.is_stereo;
-      pending_subframes_.push_back(silent_sf);
+      scratch_->PushPendingSubframe(silent_sf);
     }
     if (out_recovered_silence != nullptr) {
       *out_recovered_silence = true;
@@ -797,7 +1106,7 @@ bool XmaContext::DecodeExtractedFrameLocked(const ExtractedFrame& frame, const X
     for (std::uint32_t i = 0U; i < sf_count; ++i) {
       DecodedSubframe silent_sf{};
       silent_sf.is_stereo = data.is_stereo;
-      pending_subframes_.push_back(silent_sf);
+      scratch_->PushPendingSubframe(silent_sf);
     }
     if (out_recovered_silence != nullptr) {
       *out_recovered_silence = true;
@@ -808,8 +1117,8 @@ bool XmaContext::DecodeExtractedFrameLocked(const ExtractedFrame& frame, const X
   return true;
 }
 
-void XmaContext::FlushCodecLocked(const XmaContextData& data) {
-  if (av_ctx_ == nullptr || frames_sent_since_flush_ == 0U) {
+void XmaContext::FlushCodecLocked(const XmaContextData& data) noexcept {
+  if (av_ctx_ == nullptr || frames_sent_since_flush_ == 0U || scratch_ == nullptr) {
     return;
   }
 
@@ -826,7 +1135,7 @@ void XmaContext::FlushCodecLocked(const XmaContextData& data) {
   }
 
   // Emit any trailing partial subframe padded with zero silence so short streams flush completely.
-  if (!partial_pcm_accum_.empty()) {
+  if (scratch_->partial_pcm_count > 0U) {
     const std::uint32_t channels = data.is_stereo ? 2U : 1U;
     const std::size_t samples_per_sf =
         static_cast<std::size_t>(xma_samples_per_subframe) * channels;
@@ -835,23 +1144,23 @@ void XmaContext::FlushCodecLocked(const XmaContextData& data) {
     } else {
       DecodedSubframe tail{};
       tail.is_stereo = data.is_stereo;
-      const std::size_t copy_count = std::min(partial_pcm_accum_.size(), samples_per_sf);
-      std::memcpy(tail.samples.data(), partial_pcm_accum_.data(),
+      const std::size_t copy_count = std::min(scratch_->partial_pcm_count, samples_per_sf);
+      std::memcpy(tail.samples.data(), scratch_->partial_pcm_accum.data(),
                   copy_count * sizeof(std::int16_t));
-      pending_subframes_.push_back(tail);
+      scratch_->PushPendingSubframe(tail);
     }
-    partial_pcm_accum_.clear();
+    scratch_->partial_pcm_count = 0U;
   }
 
   avcodec_flush_buffers(av_ctx_);
   frames_sent_since_flush_ = 0U;
 }
 
-std::uint32_t XmaContext::DrainPendingSubframesToGuestLocked(XmaContextData* data,
-                                                             std::uint32_t max_subframes_to_write) {
-  if (memory_ == nullptr || data == nullptr || !data->output_buffer_valid ||
+std::uint32_t XmaContext::DrainPendingSubframesToGuestLocked(
+    XmaContextData* data, std::uint32_t max_subframes_to_write) noexcept {
+  if (memory_ == nullptr || data == nullptr || scratch_ == nullptr || !data->output_buffer_valid ||
       data->output_buffer_ptr == 0U || data->output_buffer_block_count == 0U ||
-      pending_subframes_.empty()) {
+      scratch_->PendingEmpty()) {
     return 0U;
   }
 
@@ -859,23 +1168,34 @@ std::uint32_t XmaContext::DrainPendingSubframesToGuestLocked(XmaContextData* dat
   const std::uint32_t channels = data->ChannelCount();
   const std::uint32_t sf_bytes = data->SubframeBytes();
   std::uint32_t written = 0U;
+  std::array<std::uint8_t, xma_samples_per_subframe * 2U * sizeof(std::int16_t)> be_subframe{};
 
-  while (!pending_subframes_.empty() && data->output_buffer_valid &&
+  while (!scratch_->PendingEmpty() && data->output_buffer_valid &&
          written < max_subframes_to_write) {
     const auto w = static_cast<std::uint8_t>(data->output_buffer_write_offset % cap);
     const auto r = static_cast<std::uint8_t>(data->output_buffer_read_offset % cap);
 
-    const DecodedSubframe& sf = pending_subframes_.front();
-    const std::uint32_t dst_guest =
-        data->output_buffer_ptr + (static_cast<std::uint32_t>(w) * sf_bytes);
-    std::uint8_t* host_dst = memory_->TranslateVirtual(dst_guest);
+    const std::uint64_t dst_guest64 =
+        static_cast<std::uint64_t>(data->output_buffer_ptr) +
+        (static_cast<std::uint64_t>(w) * static_cast<std::uint64_t>(sf_bytes));
+    if ((dst_guest64 + sf_bytes) > xello::memory::virtual_address_space_size ||
+        !IsGuestRangeValid(*memory_, static_cast<std::uint32_t>(dst_guest64), sf_bytes,
+                           /*require_write=*/true)) {
+      data->error_status = static_cast<std::uint8_t>(XmaErrorStatus::kInvalidBuffer);
+      data->error_set |= data->error_status;
+      data->output_buffer_valid = false;
+      break;
+    }
+
+    const DecodedSubframe& sf = scratch_->FrontPendingSubframe();
     const std::uint32_t sample_count = xma_samples_per_subframe * channels;
     for (std::uint32_t i = 0U; i < sample_count; ++i) {
       xello::base::StoreBigEndian<std::int16_t>(
-          host_dst + (static_cast<std::size_t>(i) * sizeof(std::int16_t)), sf.samples[i]);
+          be_subframe.data() + (static_cast<std::size_t>(i) * sizeof(std::int16_t)), sf.samples[i]);
     }
+    memory_->CopyToGuest(static_cast<std::uint32_t>(dst_guest64), be_subframe.data(), sf_bytes);
 
-    pending_subframes_.pop_front();
+    scratch_->PopPendingSubframe();
     const auto next_w = static_cast<std::uint8_t>((w + 1U) % cap);
     data->output_buffer_write_offset = next_w;
     ++written;
@@ -889,16 +1209,138 @@ std::uint32_t XmaContext::DrainPendingSubframesToGuestLocked(XmaContextData* dat
   return written;
 }
 
-XmaWorkResult XmaContext::Work() {
-  XmaWorkResult result{};
-  std::scoped_lock lock(mutex_);
+void XmaContext::CommitDecoderStateToGuestLocked(const XmaContextData& snapshot,
+                                                 const XmaContextData& updated) noexcept {
+  if (memory_ == nullptr || !memory_->IsInitialized() || guest_ptr_ == 0U ||
+      !IsGuestRangeValid(*memory_, guest_ptr_, xma_context_guest_bytes, /*require_write=*/true)) {
+    return;
+  }
 
-  if (!enabled_ || !allocated_ || memory_ == nullptr || !memory_->IsInitialized() ||
-      guest_ptr_ == 0U) {
+  // Word 0: update ONLY decoder-owned fields (loop_count [19:12], valid bit clears/loop-rearms
+  // [20..21], output_buffer_write_offset [31:27]). Never overwrite concurrent guest 0->1 valid
+  // transitions or guest-owned packet/block counts.
+  const bool loop_count_changed = (updated.loop_count != snapshot.loop_count);
+  const bool clear_buf0_valid = snapshot.input_buffer_0_valid && !updated.input_buffer_0_valid;
+  const bool set_buf0_valid = !snapshot.input_buffer_0_valid && updated.input_buffer_0_valid;
+  const bool clear_buf1_valid = snapshot.input_buffer_1_valid && !updated.input_buffer_1_valid;
+  const bool set_buf1_valid = !snapshot.input_buffer_1_valid && updated.input_buffer_1_valid;
+  const bool write_off_changed =
+      (updated.output_buffer_write_offset != snapshot.output_buffer_write_offset);
+
+  if (loop_count_changed || clear_buf0_valid || set_buf0_valid || clear_buf1_valid ||
+      set_buf1_valid || write_off_changed) {
+    AtomicUpdateGuestWord(*memory_, guest_ptr_ + 0U, [&](std::uint32_t cur) noexcept {
+      std::uint32_t next = cur;
+      if (loop_count_changed) {
+        next = (next & ~(0xFFU << 12U)) | (static_cast<std::uint32_t>(updated.loop_count) << 12U);
+      }
+      if (clear_buf0_valid) {
+        next &= ~(1U << 20U);
+      } else if (set_buf0_valid) {
+        next |= (1U << 20U);
+      }
+      if (clear_buf1_valid) {
+        next &= ~(1U << 21U);
+      } else if (set_buf1_valid) {
+        next |= (1U << 21U);
+      }
+      if (write_off_changed) {
+        next = (next & ~(0x1FU << 27U)) |
+               (static_cast<std::uint32_t>(updated.output_buffer_write_offset & 0x1FU) << 27U);
+      }
+      return next;
+    });
+  }
+
+  // Word 1: update ONLY decoder-consumed subframe_skip_count [23:21] and output_buffer_valid [28].
+  // Re-check live guest Word 8 output_buffer_read_offset before clearing output_buffer_valid so a
+  // concurrent guest read advancing the ring is never lost.
+  const bool consumed_skip =
+      (snapshot.subframe_skip_count != 0U && updated.subframe_skip_count == 0U);
+  bool clear_out_valid = snapshot.output_buffer_valid && !updated.output_buffer_valid;
+  if (clear_out_valid &&
+      updated.error_status != static_cast<std::uint8_t>(XmaErrorStatus::kInvalidBuffer) &&
+      updated.output_buffer_block_count > 0U) {
+    const auto live_w8 = memory_->Read<std::uint32_t>(guest_ptr_ + (8U * 4U));
+    const auto live_read_offset = static_cast<std::uint8_t>(live_w8 & 0x1FU);
+    const std::uint8_t cap = updated.output_buffer_block_count;
+    if ((live_read_offset % cap) != (updated.output_buffer_write_offset % cap)) {
+      clear_out_valid = false;
+    }
+  }
+  if (consumed_skip || clear_out_valid) {
+    AtomicUpdateGuestWord(*memory_, guest_ptr_ + (1U * 4U), [&](std::uint32_t cur) noexcept {
+      std::uint32_t next = cur;
+      if (consumed_skip && (((cur >> 21U) & 0x07U) == snapshot.subframe_skip_count)) {
+        next &= ~(0x07U << 21U);
+      }
+      if (clear_out_valid) {
+        next &= ~(1U << 28U);
+      }
+      return next;
+    });
+  }
+
+  // Word 6: update ONLY input_buffer_read_offset [25:0] when changed, preserving upper bits.
+  if (updated.input_buffer_read_offset != snapshot.input_buffer_read_offset) {
+    AtomicUpdateGuestWord(*memory_, guest_ptr_ + (6U * 4U), [&](std::uint32_t cur) noexcept {
+      return (cur & ~0x03FFFFFFU) | (updated.input_buffer_read_offset & 0x03FFFFFFU);
+    });
+  }
+
+  // Word 9: update ONLY current_buffer [0], error_status [9:5], and OR-in error_set [14:10].
+  const bool cur_buf_changed = (updated.current_buffer != snapshot.current_buffer);
+  const bool err_status_changed = (updated.error_status != snapshot.error_status);
+  const auto new_err_bits =
+      static_cast<std::uint8_t>((static_cast<std::uint32_t>(updated.error_set) &
+                                 ~static_cast<std::uint32_t>(snapshot.error_set)) &
+                                0x1FU);
+  if (cur_buf_changed || err_status_changed || new_err_bits != 0U) {
+    AtomicUpdateGuestWord(*memory_, guest_ptr_ + (9U * 4U), [&](std::uint32_t cur) noexcept {
+      std::uint32_t next = cur;
+      if (cur_buf_changed) {
+        next = (next & ~0x01U) | static_cast<std::uint32_t>(updated.current_buffer & 0x01U);
+      }
+      if (err_status_changed) {
+        next = (next & ~(0x1FU << 5U)) |
+               (static_cast<std::uint32_t>(updated.error_status & 0x1FU) << 5U);
+      }
+      if (new_err_bits != 0U) {
+        next |= (static_cast<std::uint32_t>(new_err_bits) << 10U);
+      }
+      return next;
+    });
+  }
+  // Words 2, 3, 4, 5, 7, 8 (output_buffer_read_offset), and 10..15 are guest-owned and NEVER
+  // written by Work().
+}
+
+XmaWorkResult XmaContext::Work(bool non_blocking) {
+  XmaWorkResult result{};
+  if (guest_locked_.load(std::memory_order_acquire)) {
     return result;
   }
 
-  XmaContextData data = XmaContextData::LoadFromGuest(*memory_, guest_ptr_);
+  std::unique_lock<std::mutex> lock(mutex_, std::defer_lock);
+  if (non_blocking) {
+    if (!lock.try_lock()) {
+      result.lock_contended = true;
+      return result;
+    }
+  } else {
+    lock.lock();
+  }
+
+  if (guest_locked_.load(std::memory_order_acquire) || !enabled_.load(std::memory_order_acquire) ||
+      !allocated_.load(std::memory_order_acquire) || memory_ == nullptr ||
+      !memory_->IsInitialized() || guest_ptr_ == 0U ||
+      !IsGuestRangeValid(*memory_, guest_ptr_, xma_context_guest_bytes, /*require_write=*/true) ||
+      !EnsureScratchAllocatedLocked()) {
+    return result;
+  }
+
+  const XmaContextData snapshot = XmaContextData::LoadFromGuest(*memory_, guest_ptr_);
+  XmaContextData data = snapshot;
   if (!data.output_buffer_valid || data.output_buffer_ptr == 0U ||
       data.output_buffer_block_count == 0U) {
     return result;
@@ -941,8 +1383,9 @@ XmaWorkResult XmaContext::Work() {
       break;
     }
 
-    ExtractedFrame extracted{};
-    const bool got_frame = ExtractNextFrameFromGuest(*memory_, &data, &extracted);
+    ExtractedFrame& extracted = scratch_->extracted_scratch;
+    const bool got_frame =
+        ExtractNextFrameFromGuest(*memory_, &data, &extracted, &loop_start_buffer_);
     if (extracted.packets_crossed > 0U) {
       result.packets_consumed += extracted.packets_crossed;
       total_packets_decoded_ += extracted.packets_crossed;
@@ -983,12 +1426,12 @@ XmaWorkResult XmaContext::Work() {
       if (recovered_silence) {
         // Silence recovery keeps the voice alive cleanly (never stuck permanently muted).
         result.recovered_with_silence = true;
-        muted_error_ = false;
+        muted_error_.store(false, std::memory_order_release);
       } else {
-        muted_error_ = true;
+        muted_error_.store(true, std::memory_order_release);
       }
     } else {
-      muted_error_ = false;
+      muted_error_.store(false, std::memory_order_release);
     }
 
     if (extracted.crossed_loop_end) {
@@ -1007,7 +1450,7 @@ XmaWorkResult XmaContext::Work() {
     result.subframes_written += drained;
   }
 
-  data.StoreToGuest(*memory_, guest_ptr_);
+  CommitDecoderStateToGuestLocked(snapshot, data);
   return result;
 }
 

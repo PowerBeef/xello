@@ -123,7 +123,7 @@ class MacInputSystem final : public IInputSystem {
   [[nodiscard]] const KeyboardDriver& keyboard_driver() const noexcept;
 
  private:
-  std::unique_ptr<Impl> impl_;
+  std::shared_ptr<Impl> impl_;
 };
 
 }  // namespace xello::hid

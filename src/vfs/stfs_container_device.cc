@@ -164,10 +164,14 @@ class StfsEntry;
 
 class StfsFile final : public VfsFile {
  public:
-  StfsFile(const StfsContainerDevice* device, VfsEntry* entry,
+  StfsFile(std::shared_ptr<VfsDevice> device_owner, const StfsContainerDevice* device,
+           std::shared_ptr<VfsEntry> entry_owner, VfsEntry* entry,
            const std::vector<std::uint32_t>* block_list, std::uint64_t file_size,
            VfsFileAccess access) noexcept
-      : VfsFile(entry, access), device_(device), block_list_(block_list), file_size_(file_size) {}
+      : VfsFile(entry, std::move(entry_owner), std::move(device_owner), access),
+        device_(device),
+        block_list_(block_list),
+        file_size_(file_size) {}
 
   VfsStatus ReadSync(std::span<std::byte> buffer, std::uint64_t byte_offset,
                      std::size_t* out_bytes_read) override {
@@ -260,12 +264,15 @@ class StfsEntry final : public VfsEntry {
       return VfsStatus::kReadOnly;
     }
     if (out_file != nullptr) {
-      *out_file = std::make_unique<StfsFile>(stfs_device_, this, &block_list_, size(), access);
+      std::shared_ptr<VfsDevice> dev_owner =
+          (stfs_device_ != nullptr) ? stfs_device_->shared_self() : std::shared_ptr<VfsDevice>{};
+      *out_file = std::make_unique<StfsFile>(std::move(dev_owner), stfs_device_, shared_self(),
+                                             this, &block_list_, size(), access);
     }
     return VfsStatus::kSuccess;
   }
 
-  VfsEntry* AttachChild(std::unique_ptr<StfsEntry> child) { return AddChild(std::move(child)); }
+  VfsEntry* AttachChild(std::shared_ptr<StfsEntry> child) { return AddChild(std::move(child)); }
 
  private:
   StfsContainerDevice* stfs_device_ = nullptr;
@@ -353,7 +360,7 @@ VfsStatus StfsContainerDevice::Mount() {
   package_size_ = 0U;
   table_size_shift_ = 0U;
 
-  detail::UniqueFd fd(::open(host_path_.c_str(), O_RDONLY));
+  detail::UniqueFd fd(::open(host_path_.c_str(), O_RDONLY | O_CLOEXEC));
   if (!fd) {
     return VfsStatus::kNotFound;
   }
@@ -439,8 +446,8 @@ VfsStatus StfsContainerDevice::Mount() {
     total_blocks =
         static_cast<std::uint32_t>((file_size - header_info_.aligned_header_size) / kBlockSize);
   }
-  const std::uint32_t max_possible_blocks =
-      static_cast<std::uint32_t>((file_size - header_info_.aligned_header_size) / kBlockSize) + 1U;
+  const std::uint64_t max_data_blocks = (file_size - header_info_.aligned_header_size) / kBlockSize;
+  const std::uint32_t max_possible_blocks = static_cast<std::uint32_t>(max_data_blocks) + 1U;
 
   StfsHashTableCache hash_cache(fd.get(), file_size, header_info_.aligned_header_size,
                                 table_size_shift_, header_info_.root_active_index, total_blocks);
@@ -448,6 +455,9 @@ VfsStatus StfsContainerDevice::Mount() {
   // Read file table blocks (following L0 next_block chain with cycle guard).
   std::vector<std::byte> file_table_bytes;
   if (header_info_.file_table_block_count > 0U) {
+    if (static_cast<std::uint64_t>(header_info_.file_table_block_count) > max_data_blocks) {
+      return VfsStatus::kInvalidFormat;
+    }
     file_table_bytes.reserve(static_cast<std::size_t>(header_info_.file_table_block_count) *
                              kBlockSize);
     std::uint32_t cur_block = header_info_.file_table_block_number;
@@ -526,6 +536,9 @@ VfsStatus StfsContainerDevice::Mount() {
           (static_cast<std::uint64_t>(rec.file_size) + kBlockSize - 1ULL) / kBlockSize);
       const std::uint32_t block_count =
           (rec.allocated_blocks > 0U) ? rec.allocated_blocks : blocks_needed;
+      if (static_cast<std::uint64_t>(block_count) > max_data_blocks) {
+        return VfsStatus::kInvalidFormat;
+      }
       rec.block_list.reserve(block_count);
 
       if (rec.contiguous) {
@@ -598,7 +611,7 @@ VfsStatus StfsContainerDevice::Mount() {
     children_by_slot[parent_ind].push_back(slot);
   }
 
-  auto root = std::make_unique<StfsEntry>(this, nullptr, "", 0ULL,
+  auto root = std::make_shared<StfsEntry>(this, nullptr, "", 0ULL,
                                           VfsAttributes::kDirectory | VfsAttributes::kReadOnly,
                                           VfsTimestamps{}, std::vector<std::uint32_t>{});
 
@@ -610,7 +623,7 @@ VfsStatus StfsContainerDevice::Mount() {
                                       ? (VfsAttributes::kDirectory | VfsAttributes::kReadOnly)
                                       : (VfsAttributes::kNormal | VfsAttributes::kReadOnly);
       std::string child_path = detail::JoinRelativePath(parent_entry->path(), rec.name);
-      auto child = std::make_unique<StfsEntry>(this, parent_entry, std::move(child_path),
+      auto child = std::make_shared<StfsEntry>(this, parent_entry, std::move(child_path),
                                                rec.is_directory ? 0ULL : rec.file_size, attrs,
                                                rec.timestamps, std::move(rec.block_list));
       StfsEntry* child_raw = child.get();

@@ -343,9 +343,18 @@ class A64Emitter {
   void EmitTranslateEaToX17(const Xbyak_aarch64::WReg& ea_w, hir::MemFlags flags);
 
   // Emits strict store-before-dirty 4 KiB physical page dirty mark (polarity 0 = dirty) AFTER
-  // a guest store has executed. Uses x17 (translated 64-bit guest offset) and optionally w16.
+  // a guest store has executed using STLRB store-release ordering (C-6). Uses x17 (translated
+  // 64-bit guest offset) and w16/x16.
   void EmitDirtyMarkAfterStore(const Xbyak_aarch64::WReg& ea_w, hir::MemFlags flags,
                                std::uint32_t access_bytes);
+
+  // Atomically increments the 128-byte ReservationGranule::epoch for the translated guest offset
+  // currently held in x17 using FEAT_LSE STADDL (preserves x17, clobbers scratch_ptr & x16; C-12).
+  void EmitBumpReservationEpochAfterLse(const Xbyak_aarch64::XReg& scratch_ptr);
+
+  // Restores callee-saved x24..x28, x29/x30, and pops frame_size_ from sp WITHOUT touching
+  // x16, x17, or x0 (used by both EmitEpilogue and true tail-call BR teardown; C-2).
+  void EmitFrameTeardownNoScratch();
 
  private:
   void ResetScratchBuffer(std::size_t min_bytes);

@@ -1877,13 +1877,14 @@ TEST_CASE("xam.xex extended ordinals, async overlapped paths, UTF-16BE, and erro
     ctx.r[3] = 2U;  // unsigned-in
     ctx.r[4] = 0U;
     ctx.r[5] = aux_addr;
-    CHECK(h.CallByName("xam.xex", "XamUserGetXUID", ctx) == (0x80070000U | x_error_no_such_user));
+    CHECK(h.CallByName("xam.xex", "XamUserGetXUID", ctx) ==
+          SignExtendStatus(0x80070000U | x_error_no_such_user));
     ctx = h.MakeContext();
     ctx.r[3] = 0U;
     ctx.r[4] = 0U;
     ctx.r[5] = 0U;
     CHECK(h.CallByName("xam.xex", "XamUserGetXUID", ctx) ==
-          (0x80070000U | x_error_invalid_parameter));
+          SignExtendStatus(0x80070000U | x_error_invalid_parameter));
 
     ctx = h.MakeContext();
     ctx.r[3] = 2U;
@@ -1901,13 +1902,13 @@ TEST_CASE("xam.xex extended ordinals, async overlapped paths, UTF-16BE, and erro
     ctx.r[4] = 0U;
     ctx.r[5] = buf_addr;
     CHECK(h.CallByName("xam.xex", "XamUserGetSigninInfo", ctx) ==
-          (0x80070000U | x_error_no_such_user));
+          SignExtendStatus(0x80070000U | x_error_no_such_user));
     ctx = h.MakeContext();
     ctx.r[3] = 0U;
     ctx.r[4] = 0U;
     ctx.r[5] = 0U;
     CHECK(h.CallByName("xam.xex", "XamUserGetSigninInfo", ctx) ==
-          (0x80070000U | x_error_invalid_parameter));
+          SignExtendStatus(0x80070000U | x_error_invalid_parameter));
 
     ctx = h.MakeContext();
     ctx.r[3] = 0x12345ULL;  // unknown XUID

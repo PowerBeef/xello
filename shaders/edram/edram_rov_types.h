@@ -95,6 +95,9 @@ XELLO_ROV_CONST XELLO_ROV_UINT32 k_edram_rov_blend_factor_one_minus_src1_alpha =
 XELLO_ROV_CONST XELLO_ROV_UINT32 k_edram_rov_depth_flag_bounds_enable = 1U << 0U;
 XELLO_ROV_CONST XELLO_ROV_UINT32 k_edram_rov_depth_flag_round_nearest_even = 1U << 1U;
 XELLO_ROV_CONST XELLO_ROV_UINT32 k_edram_rov_depth_flag_ps_export_z = 1U << 2U;
+XELLO_ROV_CONST XELLO_ROV_UINT32 k_edram_rov_depth_flag_poly_offset_front_enable = 1U << 3U;
+XELLO_ROV_CONST XELLO_ROV_UINT32 k_edram_rov_depth_flag_poly_offset_back_enable = 1U << 4U;
+XELLO_ROV_CONST XELLO_ROV_UINT32 k_edram_rov_depth_flag_poly_offset_separate_back = 1U << 5U;
 
 // EdramRovDrawParams::draw_flags bits.
 XELLO_ROV_CONST XELLO_ROV_UINT32 k_edram_rov_draw_flag_depth_active = 1U << 0U;
@@ -186,7 +189,7 @@ struct XELLO_ROV_ALIGN16 EdramRovDepthParams {
   float depth_bounds_min;
   float depth_bounds_max;
   XELLO_ROV_UINT32 flags;
-  XELLO_ROV_UINT32 reserved;
+  XELLO_ROV_UINT32 poly_offset_back_packed;  // Optional half2(back_scale, back_offset)
 };
 
 struct XELLO_ROV_ALIGN16 EdramRovDrawParams {
@@ -213,8 +216,8 @@ struct XELLO_ROV_ALIGN16 EdramRovDrawParams {
 
   XELLO_ROV_UINT32 scissor_right;
   XELLO_ROV_UINT32 scissor_bottom;
-  XELLO_ROV_UINT32 reserved_0;
-  XELLO_ROV_UINT32 reserved_1;
+  float poly_offset_scale;   // PA_SU_POLY_OFFSET_{FRONT,BACK}_SCALE
+  float poly_offset_offset;  // PA_SU_POLY_OFFSET_{FRONT,BACK}_OFFSET
 
 #if defined(__METAL_VERSION__)
   EdramRovRenderTargetParams rt[4];

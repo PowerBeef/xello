@@ -25,6 +25,8 @@ static_assert(alignof(os_workgroup_join_token_s) <= alignof(WorkgroupJoinToken),
 struct AuhalDriver::CoreAudioHandles {
   AudioComponentInstance audio_unit = nullptr;
   AudioDeviceID device_id = kAudioObjectUnknown;
+  UInt32 saved_buffer_frame_size = 0U;
+  bool buffer_frame_size_modified = false;
   bool unit_initialized = false;
   bool unit_started = false;
 };
@@ -40,7 +42,7 @@ struct AuhalRenderTrampoline {
       return noErr;
     }
 
-    const std::uint32_t out_channels = driver->output_channels_;
+    const std::uint32_t out_channels = driver->output_channels_.load(std::memory_order_relaxed);
     if (io_data->mNumberBuffers == 1U) {
       AudioBuffer& buf = io_data->mBuffers[0];
       if (buf.mData == nullptr) {
@@ -49,33 +51,91 @@ struct AuhalRenderTrampoline {
       const std::uint32_t buf_channels = (buf.mNumberChannels != 0U)
                                              ? static_cast<std::uint32_t>(buf.mNumberChannels)
                                              : out_channels;
-      driver->RenderInternal(static_cast<float*>(buf.mData),
-                             static_cast<std::uint32_t>(in_number_frames), buf_channels);
+      if (buf_channels == 0U) {
+        return noErr;
+      }
+
+      auto total_frames = static_cast<std::uint32_t>(in_number_frames);
+      if (buf.mDataByteSize > 0U) {
+        const std::size_t frame_bytes = static_cast<std::size_t>(buf_channels) * sizeof(float);
+        const auto max_frames =
+            static_cast<std::uint32_t>(static_cast<std::size_t>(buf.mDataByteSize) / frame_bytes);
+        total_frames = std::min(total_frames, max_frames);
+      }
+
+      auto* base_dst = static_cast<float*>(buf.mData);
+      std::uint32_t offset = 0U;
+      while (offset < total_frames) {
+        const std::uint32_t chunk =
+            std::min<std::uint32_t>(total_frames - offset, mixer_max_block_frames);
+        driver->RenderChunkInternal(base_dst + (static_cast<std::size_t>(offset) * buf_channels),
+                                    chunk, buf_channels);
+        offset += chunk;
+      }
     } else {
       // Non-interleaved AudioBufferList path (deinterleave from pre-allocated scratch, 0 allocs).
-      const std::uint32_t num_buffers = std::min<std::uint32_t>(
-          static_cast<std::uint32_t>(io_data->mNumberBuffers), xaudio_channels);
+      const auto total_buffers = static_cast<std::uint32_t>(io_data->mNumberBuffers);
+      const std::uint32_t num_buffers =
+          std::min<std::uint32_t>(total_buffers, max_mixer_output_channels);
+      const auto total_frames = static_cast<std::uint32_t>(in_number_frames);
+
       std::uint32_t offset = 0U;
-      while (offset < static_cast<std::uint32_t>(in_number_frames)) {
-        const std::uint32_t chunk = std::min<std::uint32_t>(
-            static_cast<std::uint32_t>(in_number_frames) - offset, mixer_max_block_frames);
-        driver->RenderInternal(driver->rt_scratch_interleaved_.data(), chunk, num_buffers);
+      while (offset < total_frames) {
+        const std::uint32_t chunk =
+            std::min<std::uint32_t>(total_frames - offset, mixer_max_block_frames);
+        driver->RenderChunkInternal(driver->rt_scratch_interleaved_.data(), chunk, num_buffers);
         for (std::uint32_t ch = 0U; ch < num_buffers; ++ch) {
-          auto* dst = static_cast<float*>(io_data->mBuffers[ch].mData);
+          AudioBuffer& ch_buf = io_data->mBuffers[ch];
+          auto* dst = static_cast<float*>(ch_buf.mData);
           if (dst == nullptr) {
             continue;
           }
-          for (std::uint32_t i = 0U; i < chunk; ++i) {
+          std::uint32_t write_count = chunk;
+          if (ch_buf.mDataByteSize > 0U) {
+            const auto cap_frames = static_cast<std::uint32_t>(
+                static_cast<std::size_t>(ch_buf.mDataByteSize) / sizeof(float));
+            if (offset >= cap_frames) {
+              continue;
+            }
+            write_count = std::min<std::uint32_t>(write_count, cap_frames - offset);
+          }
+          for (std::uint32_t i = 0U; i < write_count; ++i) {
             dst[offset + i] =
                 driver->rt_scratch_interleaved_[(static_cast<std::size_t>(i) * num_buffers) + ch];
           }
         }
         offset += chunk;
       }
+
+      // Zero any excess planar output channels beyond max_mixer_output_channels.
+      for (std::uint32_t ch = num_buffers; ch < total_buffers; ++ch) {
+        AudioBuffer& ch_buf = io_data->mBuffers[ch];
+        if (ch_buf.mData != nullptr) {
+          const std::size_t requested_bytes =
+              static_cast<std::size_t>(total_frames) * sizeof(float);
+          const std::size_t zero_bytes =
+              (ch_buf.mDataByteSize > 0U)
+                  ? std::min<std::size_t>(requested_bytes, ch_buf.mDataByteSize)
+                  : requested_bytes;
+          std::memset(ch_buf.mData, 0, zero_bytes);
+        }
+      }
     }
 
+    driver->render_callbacks_.fetch_add(1U, std::memory_order_relaxed);
     if (io_action_flags != nullptr && driver->IsMuted()) {
       *io_action_flags |= kAudioUnitRenderAction_OutputIsSilence;
+    }
+    return noErr;
+  }
+
+  static OSStatus DefaultDeviceListener(AudioObjectID /*in_object_id*/,
+                                        UInt32 /*in_number_addresses*/,
+                                        const AudioObjectPropertyAddress* /*in_addresses*/,
+                                        void* in_client_data) noexcept {
+    auto* driver = static_cast<AuhalDriver*>(in_client_data);
+    if (driver != nullptr) {
+      driver->HandleDefaultDeviceChanged();
     }
     return noErr;
   }
@@ -126,7 +186,19 @@ namespace {
 }
 
 [[nodiscard]] std::uint32_t ConfigureBufferFrameSize(AudioDeviceID device_id,
-                                                     std::uint32_t requested_frames) noexcept {
+                                                     std::uint32_t requested_frames,
+                                                     UInt32* out_previous_size,
+                                                     bool* out_modified) noexcept {
+  if (out_previous_size != nullptr) {
+    *out_previous_size = 0U;
+  }
+  if (out_modified != nullptr) {
+    *out_modified = false;
+  }
+
+  const std::uint32_t previous = QueryDeviceUInt32Property(
+      device_id, kAudioDevicePropertyBufferFrameSize, kAudioDevicePropertyScopeOutput, 0U);
+
   std::uint32_t target =
       std::clamp(requested_frames, min_auhal_buffer_frames, max_auhal_buffer_frames);
 
@@ -145,17 +217,41 @@ namespace {
     target = std::clamp(target, min_hw, max_hw);
   }
 
+  if (previous == 0U || previous != target) {
+    AudioObjectPropertyAddress size_addr{
+        .mSelector = kAudioDevicePropertyBufferFrameSize,
+        .mScope = kAudioDevicePropertyScopeOutput,
+        .mElement = kAudioObjectPropertyElementMain,
+    };
+    UInt32 set_val = target;
+    if (AudioObjectSetPropertyData(device_id, &size_addr, 0U, nullptr, sizeof(set_val), &set_val) ==
+            noErr &&
+        previous > 0U && previous != target) {
+      if (out_previous_size != nullptr) {
+        *out_previous_size = static_cast<UInt32>(previous);
+      }
+      if (out_modified != nullptr) {
+        *out_modified = true;
+      }
+    }
+  }
+
+  const std::uint32_t actual = QueryDeviceUInt32Property(
+      device_id, kAudioDevicePropertyBufferFrameSize, kAudioDevicePropertyScopeOutput, target);
+  return (actual > 0U) ? actual : target;
+}
+
+void RestoreBufferFrameSize(AudioDeviceID device_id, UInt32 saved_size) noexcept {
+  if (device_id == kAudioObjectUnknown || saved_size == 0U) {
+    return;
+  }
   AudioObjectPropertyAddress size_addr{
       .mSelector = kAudioDevicePropertyBufferFrameSize,
       .mScope = kAudioDevicePropertyScopeOutput,
       .mElement = kAudioObjectPropertyElementMain,
   };
-  UInt32 set_val = target;
-  (void)AudioObjectSetPropertyData(device_id, &size_addr, 0U, nullptr, sizeof(set_val), &set_val);
-
-  const std::uint32_t actual = QueryDeviceUInt32Property(
-      device_id, kAudioDevicePropertyBufferFrameSize, kAudioDevicePropertyScopeOutput, target);
-  return (actual > 0U) ? actual : target;
+  (void)AudioObjectSetPropertyData(device_id, &size_addr, 0U, nullptr, sizeof(saved_size),
+                                   &saved_size);
 }
 
 [[nodiscard]] os_workgroup_t QueryAudioWorkgroup(AudioComponentInstance audio_unit,
@@ -200,7 +296,9 @@ bool AuhalDriver::Start(const AuhalDriverConfig& config) {
     Stop();
   }
 
-  sample_rate_hz_ = (config.sample_rate_hz > 0U) ? config.sample_rate_hz : xaudio_sample_rate_hz;
+  sample_rate_hz_.store(
+      (config.sample_rate_hz > 0U) ? config.sample_rate_hz : xaudio_sample_rate_hz,
+      std::memory_order_release);
   muted_.store(config.mute, std::memory_order_release);
   force_stereo_.store(config.force_stereo, std::memory_order_release);
   master_gain_.store(config.master_gain, std::memory_order_release);
@@ -213,15 +311,33 @@ bool AuhalDriver::Start(const AuhalDriverConfig& config) {
     return StartHeadless(config);
   }
 
-  if (TryStartHardware(config)) {
+  hotplug_stopping_.store(false, std::memory_order_release);
+  bool hw_started = false;
+  {
+    std::scoped_lock lock(hw_lifecycle_mutex_);
+    last_config_ = config;
+    hw_started = TryStartHardwareLocked(config);
+  }
+
+  if (hw_started) {
     headless_.store(false, std::memory_order_release);
     running_.store(true, std::memory_order_release);
+    InstallDefaultDeviceListener();
     return true;
   }
 
   XELLO_LOG_WARN(xello::base::LogCategory::kApu,
                  "AuhalDriver: CoreAudio hardware unavailable; falling back to headless mode");
-  return StartHeadless(config);
+  const bool headless_ok = StartHeadless(config);
+  if (headless_ok) {
+    hotplug_stopping_.store(false, std::memory_order_release);
+    {
+      std::scoped_lock lock(hw_lifecycle_mutex_);
+      last_config_ = config;
+    }
+    InstallDefaultDeviceListener();
+  }
+  return headless_ok;
 }
 
 bool AuhalDriver::StartHeadless(const AuhalDriverConfig& config) {
@@ -229,12 +345,15 @@ bool AuhalDriver::StartHeadless(const AuhalDriverConfig& config) {
     Stop();
   }
 
-  sample_rate_hz_ = (config.sample_rate_hz > 0U) ? config.sample_rate_hz : xaudio_sample_rate_hz;
-  hardware_buffer_frames_ =
-      std::clamp(config.requested_buffer_frames, min_auhal_buffer_frames, max_auhal_buffer_frames);
-  output_channels_ = config.force_stereo ? 2U : xaudio_channels;
-  device_latency_frames_ = 0U;
-  device_safety_offset_frames_ = 0U;
+  sample_rate_hz_.store(
+      (config.sample_rate_hz > 0U) ? config.sample_rate_hz : xaudio_sample_rate_hz,
+      std::memory_order_release);
+  hardware_buffer_frames_.store(
+      std::clamp(config.requested_buffer_frames, min_auhal_buffer_frames, max_auhal_buffer_frames),
+      std::memory_order_release);
+  output_channels_.store(config.force_stereo ? 2U : xaudio_channels, std::memory_order_release);
+  device_latency_frames_.store(0U, std::memory_order_release);
+  device_safety_offset_frames_.store(0U, std::memory_order_release);
 
   muted_.store(config.mute, std::memory_order_release);
   force_stereo_.store(config.force_stereo, std::memory_order_release);
@@ -250,12 +369,119 @@ bool AuhalDriver::StartHeadless(const AuhalDriverConfig& config) {
 }
 
 void AuhalDriver::Stop() noexcept {
+  hotplug_stopping_.store(true, std::memory_order_release);
   running_.store(false, std::memory_order_release);
-  TeardownHardware();
+  RemoveDefaultDeviceListener();
+  {
+    std::scoped_lock lock(hw_lifecycle_mutex_);
+    TeardownHardwareLocked();
+  }
   headless_.store(false, std::memory_order_release);
 }
 
-bool AuhalDriver::TryStartHardware(const AuhalDriverConfig& config) {
+void AuhalDriver::InstallDefaultDeviceListener() noexcept {
+  if (hotplug_listener_installed_.exchange(true, std::memory_order_acq_rel)) {
+    return;
+  }
+  AudioObjectPropertyAddress default_dev_addr{
+      .mSelector = kAudioHardwarePropertyDefaultOutputDevice,
+      .mScope = kAudioObjectPropertyScopeGlobal,
+      .mElement = kAudioObjectPropertyElementMain,
+  };
+  if (AudioObjectAddPropertyListener(kAudioObjectSystemObject, &default_dev_addr,
+                                     &AuhalRenderTrampoline::DefaultDeviceListener,
+                                     this) != noErr) {
+    hotplug_listener_installed_.store(false, std::memory_order_release);
+  }
+}
+
+void AuhalDriver::RemoveDefaultDeviceListener() noexcept {
+  if (hotplug_listener_installed_.exchange(false, std::memory_order_acq_rel)) {
+    AudioObjectPropertyAddress default_dev_addr{
+        .mSelector = kAudioHardwarePropertyDefaultOutputDevice,
+        .mScope = kAudioObjectPropertyScopeGlobal,
+        .mElement = kAudioObjectPropertyElementMain,
+    };
+    (void)AudioObjectRemovePropertyListener(kAudioObjectSystemObject, &default_dev_addr,
+                                            &AuhalRenderTrampoline::DefaultDeviceListener, this);
+  }
+  // Wait for any in-flight CoreAudio property listener callback to drain before tearing down.
+  std::unique_lock lock(hotplug_inflight_mutex_);
+  hotplug_inflight_cv_.wait(lock, [this]() { return hotplug_callbacks_in_flight_ == 0U; });
+}
+
+void AuhalDriver::HandleDefaultDeviceChanged() noexcept {
+  struct InFlightGuard {
+    AuhalDriver* self = nullptr;
+    explicit InFlightGuard(AuhalDriver* driver) noexcept : self(driver) {
+      std::scoped_lock lock(self->hotplug_inflight_mutex_);
+      ++self->hotplug_callbacks_in_flight_;
+    }
+    ~InFlightGuard() noexcept {
+      {
+        std::scoped_lock lock(self->hotplug_inflight_mutex_);
+        --self->hotplug_callbacks_in_flight_;
+      }
+      self->hotplug_inflight_cv_.notify_all();
+    }
+    InFlightGuard(const InFlightGuard&) = delete;
+    InFlightGuard& operator=(const InFlightGuard&) = delete;
+  };
+
+  InFlightGuard guard(this);
+  if (hotplug_stopping_.load(std::memory_order_acquire) ||
+      !running_.load(std::memory_order_acquire)) {
+    return;
+  }
+
+  try {
+    AudioObjectPropertyAddress default_dev_addr{
+        .mSelector = kAudioHardwarePropertyDefaultOutputDevice,
+        .mScope = kAudioObjectPropertyScopeGlobal,
+        .mElement = kAudioObjectPropertyElementMain,
+    };
+    AudioDeviceID new_device_id = kAudioObjectUnknown;
+    UInt32 dev_size = sizeof(new_device_id);
+    const bool has_new_device =
+        AudioObjectGetPropertyData(kAudioObjectSystemObject, &default_dev_addr, 0U, nullptr,
+                                   &dev_size, &new_device_id) == noErr &&
+        new_device_id != kAudioObjectUnknown;
+
+    std::scoped_lock lock(hw_lifecycle_mutex_);
+    if (hotplug_stopping_.load(std::memory_order_acquire) ||
+        !running_.load(std::memory_order_acquire)) {
+      return;
+    }
+    if (has_new_device && hw_ != nullptr && hw_->device_id == new_device_id && hw_->unit_started) {
+      return;
+    }
+
+    TeardownHardwareLocked();
+    mixer_.Reset();
+
+    AuhalDriverConfig reconfig = last_config_;
+    reconfig.mute = muted_.load(std::memory_order_acquire);
+    reconfig.force_stereo = force_stereo_.load(std::memory_order_acquire);
+    reconfig.master_gain = master_gain_.load(std::memory_order_acquire);
+    reconfig.headless_only = false;
+
+    if (has_new_device && TryStartHardwareLocked(reconfig)) {
+      headless_.store(false, std::memory_order_release);
+      XELLO_LOG_INFO(xello::base::LogCategory::kApu,
+                     "AuhalDriver: reconfigured for new default output device id={}",
+                     static_cast<std::uint32_t>(new_device_id));
+    } else {
+      headless_.store(true, std::memory_order_release);
+      XELLO_LOG_WARN(xello::base::LogCategory::kApu,
+                     "AuhalDriver: default output device unavailable after hotplug; falling back "
+                     "to headless mode");
+    }
+  } catch (...) {
+    headless_.store(true, std::memory_order_release);
+  }
+}
+
+bool AuhalDriver::TryStartHardwareLocked(const AuhalDriverConfig& config) {
   // 1. Locate default system audio output device.
   AudioObjectPropertyAddress default_dev_addr{
       .mSelector = kAudioHardwarePropertyDefaultOutputDevice,
@@ -290,7 +516,7 @@ bool AuhalDriver::TryStartHardware(const AuhalDriverConfig& config) {
 
   if (AudioComponentInstanceNew(component, &handles->audio_unit) != noErr ||
       handles->audio_unit == nullptr) {
-    TeardownHardware();
+    TeardownHardwareLocked();
     return false;
   }
 
@@ -303,59 +529,78 @@ bool AuhalDriver::TryStartHardware(const AuhalDriverConfig& config) {
       AudioUnitSetProperty(handles->audio_unit, kAudioOutputUnitProperty_EnableIO,
                            kAudioUnitScope_Input, 1U, &disable_input,
                            sizeof(disable_input)) != noErr) {
-    TeardownHardware();
+    TeardownHardwareLocked();
     return false;
   }
 
   // 4. Bind default output device.
   if (AudioUnitSetProperty(handles->audio_unit, kAudioOutputUnitProperty_CurrentDevice,
                            kAudioUnitScope_Global, 0U, &device_id, sizeof(device_id)) != noErr) {
-    TeardownHardware();
+    TeardownHardwareLocked();
     return false;
   }
 
-  // 5. Request 128-256 frame hardware buffer (2.67-5.33 ms @ 48 kHz) and query latencies.
-  hardware_buffer_frames_ = ConfigureBufferFrameSize(device_id, config.requested_buffer_frames);
-  device_latency_frames_ = QueryDeviceUInt32Property(device_id, kAudioDevicePropertyLatency,
-                                                     kAudioDevicePropertyScopeOutput, 0U);
-  device_safety_offset_frames_ = QueryDeviceUInt32Property(
-      device_id, kAudioDevicePropertySafetyOffset, kAudioDevicePropertyScopeOutput, 0U);
+  // 5. Request 128-256 frame hardware buffer (2.67-5.33 ms @ 48 kHz), saving prior size for
+  //    clean restoration on shutdown, and query latencies.
+  const std::uint32_t hw_buf_frames = ConfigureBufferFrameSize(
+      device_id, config.requested_buffer_frames, &handles->saved_buffer_frame_size,
+      &handles->buffer_frame_size_modified);
+  hardware_buffer_frames_.store(hw_buf_frames, std::memory_order_release);
+  device_latency_frames_.store(QueryDeviceUInt32Property(device_id, kAudioDevicePropertyLatency,
+                                                         kAudioDevicePropertyScopeOutput, 0U),
+                               std::memory_order_release);
+  device_safety_offset_frames_.store(
+      QueryDeviceUInt32Property(device_id, kAudioDevicePropertySafetyOffset,
+                                kAudioDevicePropertyScopeOutput, 0U),
+      std::memory_order_release);
 
   // 6. Select 5.1 only when hardware supports >= 6 channels and force_stereo is false.
   const std::uint32_t hw_channels = QueryDeviceOutputChannelCount(device_id);
-  output_channels_ =
+  const std::uint32_t selected_channels =
       (!config.force_stereo && hw_channels >= xaudio_channels) ? xaudio_channels : 2U;
+  output_channels_.store(selected_channels, std::memory_order_release);
 
   // 7. Configure 48 kHz interleaved float32 stream format on input scope of bus 0.
+  const std::uint32_t rate_hz = sample_rate_hz_.load(std::memory_order_acquire);
   AudioStreamBasicDescription asbd{};
-  asbd.mSampleRate = static_cast<Float64>(sample_rate_hz_);
+  asbd.mSampleRate = static_cast<Float64>(rate_hz);
   asbd.mFormatID = kAudioFormatLinearPCM;
   asbd.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked;
   asbd.mFramesPerPacket = 1U;
-  asbd.mChannelsPerFrame = output_channels_;
+  asbd.mChannelsPerFrame = selected_channels;
   asbd.mBitsPerChannel = 32U;
-  asbd.mBytesPerFrame = output_channels_ * static_cast<UInt32>(sizeof(float));
+  asbd.mBytesPerFrame = selected_channels * static_cast<UInt32>(sizeof(float));
   asbd.mBytesPerPacket = asbd.mBytesPerFrame;
 
   if (AudioUnitSetProperty(handles->audio_unit, kAudioUnitProperty_StreamFormat,
                            kAudioUnitScope_Input, 0U, &asbd, sizeof(asbd)) != noErr) {
-    TeardownHardware();
+    TeardownHardwareLocked();
     return false;
   }
 
-  // 8. Install pure C static render callback.
+  // 8. Explicitly set MaximumFramesPerSlice so CoreAudio never drops large BT/AirPlay slices.
+  UInt32 max_frames_per_slice = std::max<UInt32>(mixer_max_block_frames, hw_buf_frames);
+  if (AudioUnitSetProperty(handles->audio_unit, kAudioUnitProperty_MaximumFramesPerSlice,
+                           kAudioUnitScope_Global, 0U, &max_frames_per_slice,
+                           sizeof(max_frames_per_slice)) != noErr) {
+    XELLO_LOG_WARN(xello::base::LogCategory::kApu,
+                   "AuhalDriver: could not set MaximumFramesPerSlice={}; RT chunking stays active",
+                   static_cast<std::uint32_t>(max_frames_per_slice));
+  }
+
+  // 9. Install pure C static render callback.
   AURenderCallbackStruct cb{};
   cb.inputProc = &AuhalRenderTrampoline::Callback;
   cb.inputProcRefCon = this;
   if (AudioUnitSetProperty(handles->audio_unit, kAudioUnitProperty_SetRenderCallback,
                            kAudioUnitScope_Input, 0U, &cb, sizeof(cb)) != noErr) {
-    TeardownHardware();
+    TeardownHardwareLocked();
     return false;
   }
 
-  // 9. Initialize AudioUnit, query hardware os_workgroup_t, and start real-time IO!
+  // 10. Initialize AudioUnit, query hardware os_workgroup_t, and start real-time IO!
   if (AudioUnitInitialize(handles->audio_unit) != noErr) {
-    TeardownHardware();
+    TeardownHardwareLocked();
     return false;
   }
   handles->unit_initialized = true;
@@ -366,20 +611,24 @@ bool AuhalDriver::TryStartHardware(const AuhalDriverConfig& config) {
   }
 
   if (AudioOutputUnitStart(handles->audio_unit) != noErr) {
-    TeardownHardware();
+    TeardownHardwareLocked();
     return false;
   }
   handles->unit_started = true;
 
   XELLO_LOG_INFO(xello::base::LogCategory::kApu,
                  "AuhalDriver started: {} Hz, {} ch, hw_buf={} frames ({:.2f} ms), workgroup={}",
-                 sample_rate_hz_, output_channels_, hardware_buffer_frames_,
-                 hardware_buffer_latency_ms(), (device_workgroup_ != nullptr) ? "yes" : "no");
+                 rate_hz, selected_channels, hw_buf_frames, hardware_buffer_latency_ms(),
+                 (device_workgroup_ != nullptr) ? "yes" : "no");
   return true;
 }
 
-void AuhalDriver::TeardownHardware() noexcept {
+void AuhalDriver::TeardownHardwareLocked() noexcept {
   if (hw_ != nullptr) {
+    const AudioDeviceID dev_id = hw_->device_id;
+    const UInt32 saved_buf_frames = hw_->saved_buffer_frame_size;
+    const bool restore_buf = hw_->buffer_frame_size_modified;
+
     if (hw_->unit_started && hw_->audio_unit != nullptr) {
       (void)AudioOutputUnitStop(hw_->audio_unit);
       hw_->unit_started = false;
@@ -392,6 +641,9 @@ void AuhalDriver::TeardownHardware() noexcept {
       (void)AudioComponentInstanceDispose(hw_->audio_unit);
       hw_->audio_unit = nullptr;
     }
+    if (restore_buf) {
+      RestoreBufferFrameSize(dev_id, saved_buf_frames);
+    }
     delete hw_;
     hw_ = nullptr;
   }
@@ -402,17 +654,16 @@ void AuhalDriver::TeardownHardware() noexcept {
   }
 }
 
-void AuhalDriver::RenderInternal(float* out_interleaved, std::uint32_t frame_count,
-                                 std::uint32_t out_channels) noexcept {
-  if (out_interleaved == nullptr || frame_count == 0U || out_channels == 0U) {
+void AuhalDriver::RenderChunkInternal(float* out_interleaved, std::uint32_t chunk_frames,
+                                      std::uint32_t out_channels) noexcept {
+  if (out_interleaved == nullptr || chunk_frames == 0U || out_channels == 0U) {
     return;
   }
 
   if (ring_buffer_ == nullptr) {
     std::memset(out_interleaved, 0,
-                static_cast<std::size_t>(frame_count) * out_channels * sizeof(float));
-    frames_rendered_.fetch_add(frame_count, std::memory_order_relaxed);
-    render_callbacks_.fetch_add(1U, std::memory_order_relaxed);
+                static_cast<std::size_t>(chunk_frames) * out_channels * sizeof(float));
+    frames_rendered_.fetch_add(chunk_frames, std::memory_order_relaxed);
     return;
   }
 
@@ -421,36 +672,57 @@ void AuhalDriver::RenderInternal(float* out_interleaved, std::uint32_t frame_cou
   const double ratio = mixer_.UpdateDriftRatio(queued, max_q);
   last_resample_ratio_.store(ratio, std::memory_order_relaxed);
 
-  const std::uint32_t needed = mixer_.RequiredInputFramesFor(frame_count, ratio);
-  while (mixer_.ReservoirAvailableFrames() < needed) {
+  // Defense-in-depth hard bound: reservoir capacity is 2048 frames (8 x 256-sample frames), so
+  // clamping `needed` and bounding refill iterations makes an RT infinite loop impossible.
+  const std::uint32_t needed = std::min<std::uint32_t>(
+      mixer_.RequiredInputFramesFor(chunk_frames, ratio), mixer_reservoir_capacity);
+  constexpr std::uint32_t max_refill_iters = (mixer_reservoir_capacity / xaudio_frame_samples) + 2U;
+  for (std::uint32_t iter = 0U;
+       iter < max_refill_iters && mixer_.ReservoirAvailableFrames() < needed; ++iter) {
     (void)ring_buffer_->PopOrFadeOut(&rt_pop_frame_);
     mixer_.PushReservoirFrame(rt_pop_frame_);
   }
 
   MixerConfig cfg{};
-  cfg.force_stereo = force_stereo_.load(std::memory_order_relaxed) || (out_channels <= 2U);
+  cfg.force_stereo = force_stereo_.load(std::memory_order_relaxed);
   cfg.mute = muted_.load(std::memory_order_relaxed);
   cfg.master_gain = master_gain_.load(std::memory_order_relaxed);
   cfg.output_channels = out_channels;
 
-  mixer_.RenderFromReservoir(out_interleaved, frame_count, cfg, ratio);
+  mixer_.RenderFromReservoir(out_interleaved, chunk_frames, cfg, ratio);
+  frames_rendered_.fetch_add(chunk_frames, std::memory_order_relaxed);
+}
 
-  frames_rendered_.fetch_add(frame_count, std::memory_order_relaxed);
+void AuhalDriver::RenderInternal(float* out_interleaved, std::uint32_t frame_count,
+                                 std::uint32_t out_channels) noexcept {
+  if (out_interleaved == nullptr || frame_count == 0U || out_channels == 0U) {
+    return;
+  }
+
+  std::uint32_t offset = 0U;
+  while (offset < frame_count) {
+    const std::uint32_t chunk =
+        std::min<std::uint32_t>(frame_count - offset, mixer_max_block_frames);
+    RenderChunkInternal(out_interleaved + (static_cast<std::size_t>(offset) * out_channels), chunk,
+                        out_channels);
+    offset += chunk;
+  }
   render_callbacks_.fetch_add(1U, std::memory_order_relaxed);
 }
 
 void AuhalDriver::RenderForTest(float* out_interleaved, std::uint32_t frame_count) noexcept {
-  RenderInternal(out_interleaved, frame_count, output_channels_);
+  RenderInternal(out_interleaved, frame_count, output_channels_.load(std::memory_order_relaxed));
 }
 
 bool AuhalDriver::InvokeRenderCallbackForTest(float* const* buffer_ptrs, std::uint32_t buffer_count,
                                               std::uint32_t channels_per_buffer,
                                               std::uint32_t frame_count) noexcept {
-  if (buffer_ptrs == nullptr || buffer_count == 0U || buffer_count > xaudio_channels) {
+  if (buffer_ptrs == nullptr || buffer_count == 0U || buffer_count > max_mixer_output_channels) {
     return false;
   }
   alignas(AudioBufferList)
-      std::array<std::byte, sizeof(AudioBufferList) + (sizeof(AudioBuffer) * xaudio_channels)>
+      std::array<std::byte,
+                 sizeof(AudioBufferList) + (sizeof(AudioBuffer) * max_mixer_output_channels)>
           abl_storage{};
   auto* abl = reinterpret_cast<AudioBufferList*>(abl_storage.data());
   abl->mNumberBuffers = buffer_count;
@@ -466,11 +738,17 @@ bool AuhalDriver::InvokeRenderCallbackForTest(float* const* buffer_ptrs, std::ui
   return (flags & kAudioUnitRenderAction_OutputIsSilence) != 0U;
 }
 
+bool AuhalDriver::HasDeviceWorkgroup() const noexcept {
+  std::scoped_lock lock(hw_lifecycle_mutex_);
+  return device_workgroup_ != nullptr;
+}
+
 bool AuhalDriver::JoinDeviceWorkgroup(WorkgroupJoinToken* out_token) const noexcept {
   if (out_token == nullptr) {
     return false;
   }
   out_token->joined = false;
+  std::scoped_lock lock(hw_lifecycle_mutex_);
   if (device_workgroup_ == nullptr) {
     return false;
   }
@@ -485,7 +763,12 @@ bool AuhalDriver::JoinDeviceWorkgroup(WorkgroupJoinToken* out_token) const noexc
 }
 
 void AuhalDriver::LeaveDeviceWorkgroup(WorkgroupJoinToken* token) const noexcept {
-  if (token == nullptr || !token->joined || device_workgroup_ == nullptr) {
+  if (token == nullptr || !token->joined) {
+    return;
+  }
+  std::scoped_lock lock(hw_lifecycle_mutex_);
+  if (device_workgroup_ == nullptr) {
+    token->joined = false;
     return;
   }
   auto* token_ptr = reinterpret_cast<os_workgroup_join_token_t>(token->storage.data());
@@ -494,18 +777,19 @@ void AuhalDriver::LeaveDeviceWorkgroup(WorkgroupJoinToken* token) const noexcept
 }
 
 double AuhalDriver::hardware_buffer_latency_ms() const noexcept {
-  const auto rate =
-      static_cast<double>((sample_rate_hz_ > 0U) ? sample_rate_hz_ : xaudio_sample_rate_hz);
-  return (static_cast<double>(hardware_buffer_frames_) * 1000.0) / rate;
+  const std::uint32_t sr = sample_rate_hz_.load(std::memory_order_acquire);
+  const auto rate = static_cast<double>((sr > 0U) ? sr : xaudio_sample_rate_hz);
+  return (static_cast<double>(hardware_buffer_frames_.load(std::memory_order_acquire)) * 1000.0) /
+         rate;
 }
 
 double AuhalDriver::effective_latency_ms() const noexcept {
-  const auto rate =
-      static_cast<double>((sample_rate_hz_ > 0U) ? sample_rate_hz_ : xaudio_sample_rate_hz);
+  const std::uint32_t sr = sample_rate_hz_.load(std::memory_order_acquire);
+  const auto rate = static_cast<double>((sr > 0U) ? sr : xaudio_sample_rate_hz);
   const std::uint32_t queued_frames = (ring_buffer_ != nullptr) ? ring_buffer_->QueuedFrames() : 0U;
   // Cap effective queued frames reported during transient burst check to actual queued samples.
   const double total_samples =
-      static_cast<double>(hardware_buffer_frames_) +
+      static_cast<double>(hardware_buffer_frames_.load(std::memory_order_acquire)) +
       (static_cast<double>(queued_frames) * static_cast<double>(xaudio_frame_samples));
   return (total_samples * 1000.0) / rate;
 }

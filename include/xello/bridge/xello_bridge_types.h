@@ -153,6 +153,21 @@ typedef enum XelloReadbackMode {
   XELLO_READBACK_MODE_FULL = 3,
 } XelloReadbackMode;
 
+typedef enum XelloCVarSource {
+  XELLO_CVAR_SOURCE_GLOBAL_CONFIG = 1,
+  XELLO_CVAR_SOURCE_RUNTIME_OVERRIDE = 5,
+} XelloCVarSource;
+
+typedef struct XelloVirtualGamepad {
+  uint16_t buttons;
+  uint8_t left_trigger;
+  uint8_t right_trigger;
+  int16_t thumb_lx;
+  int16_t thumb_ly;
+  int16_t thumb_rx;
+  int16_t thumb_ry;
+} XelloVirtualGamepad;
+
 typedef struct XelloExecutableEntry {
   char relative_path[256];
   uint32_t title_id;

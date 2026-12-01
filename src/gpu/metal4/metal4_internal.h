@@ -64,6 +64,19 @@ struct Metal4Context::Impl {
   // Persistent residency set attached once to MTL4CommandQueue.
   id<MTLResidencySet> residency_set = nil;
   std::mutex residency_mutex;
+  std::atomic<bool> residency_dirty{false};
+
+  // Fence-tagged deferred retirement queue: guarantees GPU allocations, persistent
+  // MTLTextureViewPool slots, and Obj-C GPU objects (MTL4FX scalers, PSOs) are never
+  // removed from residency, recycled, or destroyed while referenced by in-flight GPU work.
+  struct DeferredRetirementEntry {
+    std::uint64_t retire_fence = 0U;
+    id<MTLAllocation> allocation = nil;
+    id object = nil;
+    std::uint32_t persistent_view_slot = 0U;
+  };
+  mutable std::mutex retirement_mutex;
+  std::vector<DeferredRetirementEntry> deferred_retirements;
 
   // Reusable MTL4ArgumentTables (vertex, fragment, compute, tile) + MTLTextureViewPool.
   id<MTL4ArgumentTable> vertex_argument_table = nil;
@@ -104,19 +117,41 @@ struct Metal4Context::Impl {
   bool capture_active = false;
   bool capture_triggered_for_current_frame = false;
 
-  Metal4ContextStats stats{};
+  // Thread-safe atomic counters (safe to read concurrently from UI telemetry / const methods).
+  std::atomic<std::uint64_t> stat_frames_begun{0U};
+  std::atomic<std::uint64_t> stat_command_buffers_committed{0U};
+  std::atomic<std::uint64_t> stat_allocator_resets{0U};
+  std::atomic<std::uint64_t> stat_fence_signals{0U};
+  mutable std::atomic<std::uint64_t> stat_fence_waits{0U};
+  std::atomic<std::uint64_t> stat_constant_ring_allocations{0U};
+  std::atomic<std::uint64_t> stat_constant_ring_bytes_written{0U};
+  std::atomic<std::uint64_t> stat_resident_allocations{0U};
+  std::atomic<std::uint64_t> stat_gputrace_captures_completed{0U};
+  std::atomic<std::uint64_t> stat_deferred_retirements_queued{0U};
+  std::atomic<std::uint64_t> stat_deferred_retirements_completed{0U};
+
+  [[nodiscard]] std::uint64_t CompletedFenceValueFast() const noexcept;
+  [[nodiscard]] std::uint64_t EffectiveRetirementFence(
+      std::uint64_t last_used_fence = 0U) const noexcept;
 
   bool AddResidentAllocation(id<MTLAllocation> allocation);
   void RemoveResidentAllocation(id<MTLAllocation> allocation);
+  void RetireAllocation(id<MTLAllocation> allocation, std::uint64_t last_used_fence = 0U);
+  void RetirePersistentViewSlot(std::uint32_t slot, std::uint64_t last_used_fence = 0U);
+  void RetireObject(id object, std::uint64_t last_used_fence = 0U);
+  void FlushResidencySetIfDirty();
+  std::size_t DrainDeferredRetirements(std::uint64_t completed_fence, bool force_all = false);
+
   [[nodiscard]] id<MTL4CommandBuffer> ActiveCommandBuffer() const noexcept;
   [[nodiscard]] id<MTL4CommandAllocator> ActiveAllocator() const noexcept;
 
-  // Persistent view pool slot allocator (must only be freed after GPU fence retirement).
+  // Persistent view pool slot allocator (must only be freed via fence-tagged retirement).
   [[nodiscard]] std::uint32_t AllocatePersistentViewSlot();
   void FreePersistentViewSlot(std::uint32_t slot);
 
   // Per-frame transient view pool bump allocator (auto-reset after frame slot fence retires).
   [[nodiscard]] std::uint32_t AllocateTransientViewSlot() noexcept;
+  [[nodiscard]] std::uint32_t TransientViewSlotsRemaining() const noexcept;
 };
 
 // Shared Metal 4.1 compile options (MTLLanguageVersion4_1, MTLMathModeSafe, preserveInvariance).

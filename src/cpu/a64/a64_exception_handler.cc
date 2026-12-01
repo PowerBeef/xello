@@ -7,17 +7,51 @@
 #include "xello/memory/dirty_tracker.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cstring>
 #include <mutex>
+#include <pthread.h>
 #include <sys/ucontext.h>
 
 namespace xello::cpu::a64 {
 
 namespace {
 
+// Backing storage for each guest thread's state. Only ever touched from normal (non-signal)
+// context; signal handlers locate it exclusively through the POSIX key below.
 thread_local ActiveGuestThreadState tls_active_guest{};
+
+// Async-signal-safe per-thread lookup: pthread_getspecific on Darwin reads the TSD slot directly
+// (no lazy TLV allocation / dyld locks like C++ thread_local's _tlv_get_addr).
+pthread_key_t g_state_key{};
+constinit std::atomic<bool> g_state_key_ready{false};
+constinit std::once_flag g_state_key_once{};
+
+void EnsureStateKey() noexcept {
+  std::call_once(g_state_key_once, []() noexcept {
+    if (::pthread_key_create(&g_state_key, nullptr) == 0) {
+      g_state_key_ready.store(true, std::memory_order_release);
+    }
+  });
+}
+
+[[nodiscard]] ActiveGuestThreadState* SignalSafeThreadState() noexcept {
+  if (!g_state_key_ready.load(std::memory_order_acquire)) {
+    return nullptr;
+  }
+  return static_cast<ActiveGuestThreadState*>(::pthread_getspecific(g_state_key));
+}
+
+// Fixed-slot lock-free registry of extra MAP_JIT guest code arenas (Tier-2 AOT).
+inline constexpr std::size_t k_max_guest_code_arenas = 8U;
+struct GuestCodeArenaSlot {
+  std::atomic<std::uintptr_t> begin{0U};
+  std::atomic<std::uintptr_t> end{0U};
+};
+constinit std::array<GuestCodeArenaSlot, k_max_guest_code_arenas> g_guest_code_arenas{};
+constinit std::mutex g_arena_mutex;
 
 constinit std::mutex g_handler_mutex;
 constinit std::uint32_t g_install_refcount = 0U;
@@ -106,6 +140,11 @@ ScopedActiveGuestContext::ScopedActiveGuestContext(ppc::PPCContext* ctx, memory:
                                                    A64CodeCache* code_cache,
                                                    sigjmp_buf* recovery_jmp) noexcept
     : prev_state_(tls_active_guest), active_slot_(&tls_active_guest) {
+  EnsureStateKey();
+  if (g_state_key_ready.load(std::memory_order_acquire) &&
+      ::pthread_getspecific(g_state_key) != &tls_active_guest) {
+    (void)::pthread_setspecific(g_state_key, &tls_active_guest);
+  }
   tls_active_guest.ctx = ctx;
   tls_active_guest.memory = memory;
   tls_active_guest.code_cache = code_cache;
@@ -118,8 +157,11 @@ ScopedActiveGuestContext::ScopedActiveGuestContext(ppc::PPCContext* ctx, memory:
 ScopedActiveGuestContext::~ScopedActiveGuestContext() noexcept {
   if (active_slot_ != nullptr) {
     // Defensive release in case guest execution exited abnormally while holding a reservation.
-    if (active_slot_->ctx != nullptr && active_slot_->ctx->reserve_granule_ptr != nullptr) {
-      (void)ReleaseActiveReservation(active_slot_->ctx);
+    if (active_slot_->ctx != nullptr) {
+      active_slot_->ctx->host_fault_guard = 0U;
+      if (active_slot_->ctx->reserve_granule_ptr != nullptr) {
+        (void)ReleaseActiveReservation(active_slot_->ctx);
+      }
     }
     *active_slot_ = prev_state_;
     std::atomic_signal_fence(std::memory_order_release);
@@ -139,6 +181,7 @@ bool A64ExceptionHandler::Install() {
     return true;
   }
 
+  EnsureStateKey();
   std::unique_lock lock(g_handler_mutex);
   if (g_install_refcount == 0U) {
     struct sigaction sa{};
@@ -188,11 +231,85 @@ void A64ExceptionHandler::SetSmcFaultHandler(SmcFaultHandler handler, void* user
 }
 
 ActiveGuestThreadState* A64ExceptionHandler::CurrentThreadState() noexcept {
-  return &tls_active_guest;
+  return SignalSafeThreadState();
+}
+
+bool A64ExceptionHandler::RegisterGuestCodeArena(const void* base, std::size_t size) noexcept {
+  if (base == nullptr || size == 0U) {
+    return false;
+  }
+  const auto begin = reinterpret_cast<std::uintptr_t>(base);
+  const std::uintptr_t end = begin + size;
+  if (end < begin) {
+    return false;
+  }
+  std::scoped_lock lock(g_arena_mutex);
+  for (GuestCodeArenaSlot& slot : g_guest_code_arenas) {
+    if (slot.begin.load(std::memory_order_relaxed) == begin) {
+      slot.end.store(end, std::memory_order_release);
+      return true;
+    }
+  }
+  for (GuestCodeArenaSlot& slot : g_guest_code_arenas) {
+    if (slot.begin.load(std::memory_order_relaxed) == 0U) {
+      // Publish end before begin so a concurrent signal-context reader never sees a slot with a
+      // valid begin and a stale end.
+      slot.end.store(end, std::memory_order_release);
+      slot.begin.store(begin, std::memory_order_release);
+      return true;
+    }
+  }
+  return false;
+}
+
+void A64ExceptionHandler::UnregisterGuestCodeArena(const void* base) noexcept {
+  if (base == nullptr) {
+    return;
+  }
+  const auto begin = reinterpret_cast<std::uintptr_t>(base);
+  std::scoped_lock lock(g_arena_mutex);
+  for (GuestCodeArenaSlot& slot : g_guest_code_arenas) {
+    if (slot.begin.load(std::memory_order_relaxed) == begin) {
+      slot.begin.store(0U, std::memory_order_release);
+      slot.end.store(0U, std::memory_order_release);
+    }
+  }
+}
+
+bool A64ExceptionHandler::IsRegisteredGuestCodePc(std::uintptr_t host_pc) noexcept {
+  if (host_pc == 0U) {
+    return false;
+  }
+  for (const GuestCodeArenaSlot& slot : g_guest_code_arenas) {
+    const std::uintptr_t begin = slot.begin.load(std::memory_order_acquire);
+    if (begin == 0U) {
+      continue;
+    }
+    const std::uintptr_t end = slot.end.load(std::memory_order_acquire);
+    if (host_pc >= begin && host_pc < end) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool A64ExceptionHandler::IsGuestCodePc(const A64CodeCache* code_cache,
+                                        std::uintptr_t host_pc) noexcept {
+  if (code_cache != nullptr && code_cache->ContainsHostPc(host_pc)) {
+    return true;
+  }
+  return IsRegisteredGuestCodePc(host_pc);
 }
 
 void A64ExceptionHandler::SignalHandler(int sig, siginfo_t* info, void* ucontext_ptr) noexcept {
-  ActiveGuestThreadState& state = tls_active_guest;
+  // Async-signal-safe lookup only (never a C++ thread_local access in signal context).
+  ActiveGuestThreadState* const state_ptr = SignalSafeThreadState();
+  if (state_ptr == nullptr) {
+    // Thread has never executed guest code (Metal / audio / GCD / UI thread): not ours.
+    ChainPreviousHandler(sig, info, ucontext_ptr);
+    return;
+  }
+  ActiveGuestThreadState& state = *state_ptr;
   const std::uintptr_t host_pc = ExtractHostPc(ucontext_ptr);
   const std::uintptr_t host_fp = ExtractHostFp(ucontext_ptr);
   const auto fault_addr = (info != nullptr) ? reinterpret_cast<std::uintptr_t>(info->si_addr) : 0U;
@@ -201,7 +318,12 @@ void A64ExceptionHandler::SignalHandler(int sig, siginfo_t* info, void* ucontext
   //    immediately before any further handling or chaining!
   const bool released = (state.ctx != nullptr) ? ReleaseActiveReservation(state.ctx) : false;
 
-  const bool pc_in_jit = (state.code_cache != nullptr) && state.code_cache->ContainsHostPc(host_pc);
+  // Guest code = Tier-1 A64CodeCache pool OR any registered Tier-2 AOT MAP_JIT arena.
+  const bool pc_in_jit = IsGuestCodePc(state.code_cache, host_pc);
+  // Fault-safe C++ runtime helper (holds no host locks / W^X write scopes) explicitly opted in.
+  const bool pc_in_safe_helper = (state.ctx != nullptr) && (state.ctx->host_fault_guard != 0U);
+  const bool can_recover =
+      state.has_recovery_jmp && state.recovery_jmp != nullptr && (pc_in_jit || pc_in_safe_helper);
 
   std::uint32_t guest_addr = 0U;
   const bool addr_in_guest_mem = (sig == SIGSEGV || sig == SIGBUS) &&
@@ -215,17 +337,20 @@ void A64ExceptionHandler::SignalHandler(int sig, siginfo_t* info, void* ucontext
         .fault_addr = fault_addr,
         .guest_addr = 0U,
         .reservation_released = released,
-        .handled = state.has_recovery_jmp,
+        .handled = can_recover,
         .host_fp = host_fp,
     };
-    if (state.has_recovery_jmp && state.recovery_jmp != nullptr) {
+    if (can_recover) {
+      if (state.ctx != nullptr) {
+        state.ctx->host_fault_guard = 0U;
+      }
       ::siglongjmp(*state.recovery_jmp, sig);
     }
     ChainPreviousHandler(sig, info, ucontext_ptr);
     return;
   }
 
-  if (addr_in_guest_mem) {
+  if (addr_in_guest_mem && (pc_in_jit || pc_in_safe_helper)) {
     GuestFaultKind kind = GuestFaultKind::kGuestMemoryFault;
     if (state.memory != nullptr) {
       const memory::ShadowPageEntry entry =
@@ -257,14 +382,17 @@ void A64ExceptionHandler::SignalHandler(int sig, siginfo_t* info, void* ucontext
         .fault_addr = fault_addr,
         .guest_addr = guest_addr,
         .reservation_released = released,
-        .handled = state.has_recovery_jmp,
+        .handled = can_recover,
         .host_fp = host_fp,
     };
 
-    if (state.has_recovery_jmp && state.recovery_jmp != nullptr) {
+    if (can_recover) {
+      if (state.ctx != nullptr) {
+        state.ctx->host_fault_guard = 0U;
+      }
       ::siglongjmp(*state.recovery_jmp, sig);
     }
-  } else if (pc_in_jit && state.has_recovery_jmp && state.recovery_jmp != nullptr) {
+  } else if (pc_in_jit && can_recover) {
     state.last_fault = GuestFaultRecord{
         .signal_number = sig,
         .kind = GuestFaultKind::kUnknownHostFault,
@@ -278,7 +406,9 @@ void A64ExceptionHandler::SignalHandler(int sig, siginfo_t* info, void* ucontext
     ::siglongjmp(*state.recovery_jmp, sig);
   }
 
-  // Not a handled guest fault: chain cleanly to Catch2 / LLDB / default OS handler.
+  // Not a recoverable guest fault (including guest-address faults raised from arbitrary host C++
+  // code that may hold mutexes / ScopedJitWriteLock): never siglongjmp over live RAII state;
+  // chain cleanly to Catch2 / LLDB / default OS handler instead.
   ChainPreviousHandler(sig, info, ucontext_ptr);
 }
 
@@ -293,24 +423,41 @@ void A64ExceptionHandler::ChainPreviousHandler(int sig, siginfo_t* info,
     prev = &g_prev_sigtrap;
   }
 
-  if (prev == nullptr) {
-    ::signal(sig, SIG_DFL);
-    ::raise(sig);
-    return;
+  if (prev != nullptr) {
+    if ((static_cast<std::uint32_t>(prev->sa_flags) & static_cast<std::uint32_t>(SA_SIGINFO)) !=
+            0U &&
+        prev->sa_sigaction != nullptr &&
+        prev->sa_sigaction != &A64ExceptionHandler::SignalHandler) {
+      prev->sa_sigaction(sig, info, ucontext_ptr);
+      return;
+    }
+    if ((static_cast<std::uint32_t>(prev->sa_flags) & static_cast<std::uint32_t>(SA_SIGINFO)) ==
+            0U &&
+        prev->sa_handler == SIG_IGN) {
+      // Previous disposition ignored this signal: keep Xello's handler installed process-wide.
+      return;
+    }
+    if ((static_cast<std::uint32_t>(prev->sa_flags) & static_cast<std::uint32_t>(SA_SIGINFO)) ==
+            0U &&
+        prev->sa_handler != nullptr && prev->sa_handler != SIG_DFL) {
+      prev->sa_handler(sig);
+      return;
+    }
   }
 
-  if ((static_cast<std::uint32_t>(prev->sa_flags) & static_cast<std::uint32_t>(SA_SIGINFO)) != 0U &&
-      prev->sa_sigaction != nullptr) {
-    prev->sa_sigaction(sig, info, ucontext_ptr);
-    return;
-  }
-  if (prev->sa_handler != nullptr && prev->sa_handler != SIG_DFL && prev->sa_handler != SIG_IGN) {
-    prev->sa_handler(sig);
-    return;
-  }
-
-  // Restore default action and re-raise so OS/debugger receives the exact signal.
-  (void)::sigaction(sig, prev, nullptr);
+  // Previous disposition is SIG_DFL: the default action for SIGSEGV/SIGBUS/SIGTRAP terminates the
+  // whole process (core dump), so this is a process-fatal path rather than an uninstall that
+  // other live guest threads could observe. Restore the default disposition only for this
+  // terminating delivery, unblock it, and re-raise so the OS / debugger receives the exact signal
+  // (synchronous hardware faults also re-fault on return with SIG_DFL in place).
+  struct sigaction dfl{};
+  dfl.sa_handler = SIG_DFL;
+  sigemptyset(&dfl.sa_mask);
+  (void)::sigaction(sig, &dfl, nullptr);
+  sigset_t unblock{};
+  sigemptyset(&unblock);
+  sigaddset(&unblock, sig);
+  (void)::pthread_sigmask(SIG_UNBLOCK, &unblock, nullptr);
   ::raise(sig);
 }
 
@@ -358,7 +505,7 @@ A64GuestFrameUnwindResult ComputeGuestUnwindState(const A64GuestUnwindRequest& r
     A64GuestUnwindFrame frame{};
     frame.host_pc = pc;
     frame.host_fp = fp;
-    if (request.code_cache != nullptr && request.code_cache->ContainsHostPc(pc)) {
+    if (A64ExceptionHandler::IsGuestCodePc(request.code_cache, pc)) {
       frame.in_jit_code = true;
     }
     if (request.symbol_table != nullptr) {
@@ -382,8 +529,18 @@ A64GuestFrameUnwindResult ComputeGuestUnwindState(const A64GuestUnwindRequest& r
   }
 
   constexpr std::uintptr_t k_max_host_stack_span = 8ULL * 1024ULL * 1024ULL;
+  // Only dereference frame pointers that lie inside the calling thread's own stack mapping, so a
+  // corrupt x29 chain can never make the walker read arbitrary host memory.
+  const auto stack_high =
+      reinterpret_cast<std::uintptr_t>(::pthread_get_stackaddr_np(::pthread_self()));
+  const std::uintptr_t stack_size = ::pthread_get_stacksize_np(::pthread_self());
+  const std::uintptr_t stack_low = (stack_high > stack_size) ? (stack_high - stack_size) : 0U;
+  auto fp_in_stack = [&](std::uintptr_t fp) noexcept {
+    return stack_high != 0U && fp >= stack_low && fp <= stack_high - (2U * sizeof(std::uintptr_t));
+  };
   std::uintptr_t cur_fp = host_fp;
-  while (cur_fp != 0U && (cur_fp & 0xFU) == 0U && result.frames.size() < frame_limit) {
+  while (cur_fp != 0U && (cur_fp & 0xFU) == 0U && fp_in_stack(cur_fp) &&
+         result.frames.size() < frame_limit) {
     std::uintptr_t saved_pair[2]{0U, 0U};
     // Darwin ARM64 frame-pointer walk from OS ucontext x29 (validated 16-byte aligned and bounded).
     std::memcpy(saved_pair, std::bit_cast<const void*>(cur_fp), sizeof(saved_pair));

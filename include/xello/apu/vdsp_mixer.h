@@ -18,6 +18,7 @@ inline constexpr double max_drift_resample_ratio = 1.005;
 inline constexpr std::uint32_t mixer_max_block_frames = 1024U;
 inline constexpr std::uint32_t mixer_reservoir_capacity = 2048U;
 inline constexpr std::uint32_t mixer_history_samples = 3U;
+inline constexpr std::uint32_t max_mixer_output_channels = 8U;
 
 // Standard Xbox 360 5.1 channel indices (SMPTE / ITU-R BS.775).
 enum class ChannelIndex : std::uint32_t {
@@ -34,7 +35,7 @@ struct MixerConfig {
   bool mute = false;
   float master_gain = 1.0F;
   float lfe_downmix_gain = 0.0F;  // Strict ITU-R BS.775-3 default is 0.0; optional LFE fold-in.
-  std::uint32_t output_channels = 2U;  // 2 (stereo) or 6 (5.1).
+  std::uint32_t output_channels = 2U;  // Exact interleaved output channel stride (1..8+).
 };
 
 // 100% pure C++23 Accelerate vDSP mixer, ITU-R BS.775 5.1 -> stereo downmixer,

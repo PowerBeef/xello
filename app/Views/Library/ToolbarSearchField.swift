@@ -5,10 +5,11 @@ import AppKit
 import SwiftUI
 
 /// Native AppKit NSSearchField wrapper guaranteeing exact `library.search` AXIdentifier
-/// and macOS 27 toolbar glass styling, Esc-to-clear, and Cmd+F focus support.
+/// and macOS 27 toolbar glass styling, Esc-to-clear, and Cmd+F focus support (HIGH-8).
 struct ToolbarSearchField: NSViewRepresentable {
   @Binding var text: String
   var placeholder = "Search titles or TitleID"
+  var focusRequestNonce: UInt64 = 0
 
   func makeCoordinator() -> Coordinator {
     Coordinator(text: $text)
@@ -25,6 +26,7 @@ struct ToolbarSearchField: NSViewRepresentable {
     field.setAccessibilityLabel("Search Library")
     field.setAccessibilityHelp("Filter games by title name, TitleID hex, or disc format")
     field.controlSize = .regular
+    context.coordinator.lastHandledFocusNonce = focusRequestNonce
     return field
   }
 
@@ -34,10 +36,18 @@ struct ToolbarSearchField: NSViewRepresentable {
     }
     nsView.placeholderString = placeholder
     nsView.setAccessibilityIdentifier(AccessibilityID.librarySearch)
+    if focusRequestNonce != context.coordinator.lastHandledFocusNonce {
+      context.coordinator.lastHandledFocusNonce = focusRequestNonce
+      DispatchQueue.main.async {
+        nsView.window?.makeFirstResponder(nsView)
+        nsView.selectText(nil)
+      }
+    }
   }
 
   final class Coordinator: NSObject, NSSearchFieldDelegate {
     private var text: Binding<String>
+    var lastHandledFocusNonce: UInt64 = 0
 
     init(text: Binding<String>) {
       self.text = text

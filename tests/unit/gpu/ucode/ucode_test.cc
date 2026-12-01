@@ -911,14 +911,14 @@ TEST_CASE("Golden Test 3: Dual-issue Vector+Scalar ALU, pv/ps reuse, modifiers &
       .alloc_size = 0U,
   });
   b.AddCf(ControlFlowInstruction{
-      .opcode = ControlFlowOpcode::kCondExecPred,
+      .opcode = ControlFlowOpcode::kCondExecPredClean,
       .address = s_then,
       .count = 1U,
       .condition = true,
       .is_predicated = true,
   });
   b.AddCf(ControlFlowInstruction{
-      .opcode = ControlFlowOpcode::kCondExecPredEnd,
+      .opcode = ControlFlowOpcode::kCondExecPredCleanEnd,
       .address = s_else,
       .count = 1U,
       .condition = false,
@@ -1599,7 +1599,7 @@ TEST_CASE("IR Optimizer: constant folding and dead-channel elimination", "[gpu][
         .address = 6U,
         .loop_id = 1U,
     });
-    // CF[8]: Unstructured backward CondJmp warning
+    // CF[8]: Backward CondJmp (lowered cleanly via structured CF state machine instead of dropped!)
     eb.AddCf(ControlFlowInstruction{
         .opcode = ControlFlowOpcode::kCondJmp,
         .address = 1U,
@@ -1618,7 +1618,8 @@ TEST_CASE("IR Optimizer: constant folding and dead-channel elimination", "[gpu][
         CompileUcodeToMsl4(eb.Build(), ShaderType::kPixel, EmitOptions{}, DecodeOptions{},
                            AnalyzeOptions{.run_optimizations = false});
     REQUIRE(edge_res.ok);
-    CHECK(edge_res.warnings.size() >= 3U);
+    CHECK(edge_res.warnings.size() >= 2U);
+    CHECK(edge_res.msl_source.find("cf_pc") != std::string::npos);
     CHECK(edge_res.ir_module.metadata.uses_dynamic_indexing);
     CHECK(edge_res.ir_module.metadata.uses_predication);
     CHECK(edge_res.ir_module.metadata.uses_kill);
@@ -2771,7 +2772,7 @@ TEST_CASE("Phase 7: Zero-copy UMA memexport analysis, stream descriptors & MSL 4
     CHECK(res.msl_source.find("xenos_memexport_flush(") != std::string::npos);
     CHECK(res.msl_source.find("if (elem_idx < elem_base || elem_idx >= max_elements)") !=
           std::string::npos);
-    CHECK(res.msl_source.find("word_offset + dwords > 0x08000000u") != std::string::npos);
+    CHECK(res.msl_source.find("word_offset64 + ulong(dwords) > 0x08000000ul") != std::string::npos);
     CHECK(res.msl_source.find("case 0x24u:") != std::string::npos);
     CHECK(res.msl_source.find("case 0x25u:") != std::string::npos);
     CHECK(res.msl_source.find("case 0x20u:") != std::string::npos);
@@ -2807,7 +2808,7 @@ TEST_CASE("Phase 7: Zero-copy UMA memexport analysis, stream descriptors & MSL 4
     CHECK(cs_res.msl_source.find("device uint* guest_ram [[buffer(3)]]") != std::string::npos);
     CHECK(cs_res.msl_source.find("[[position") == std::string::npos);
 
-    // Rasterization-disabled render-pass VS memexport mode (Apple M6 PROTECT_AGXELLO_UG18G
+    // Rasterization-disabled render-pass VS memexport mode (Apple M6 AGX G18G
     // requires `vertex void` whenever rasterizationEnabled == NO, with zero writable-resource
     // warnings).
     MslEmitOptions void_vs_opts{};

@@ -12,28 +12,51 @@ import SwiftUI
 /// `addSubview(_:)` ONLY while paused and is completely removed via `removeFromSuperview()`
 /// (`activeGlassOverlayCount == 0`) during idle and active unpaused gameplay.
 final class MetalViewportNSView: NSView {
+  private enum ModifierKeyCode {
+    static let leftShift: UInt16 = 0x38
+    static let rightShift: UInt16 = 0x3C
+    static let leftControl: UInt16 = 0x3B
+    static let rightControl: UInt16 = 0x3E
+    static let leftOption: UInt16 = 0x3A
+    static let rightOption: UInt16 = 0x3D
+  }
+
   var onAttachLayer: ((CAMetalLayer) -> Void)?
   var onDetachLayer: (() -> Void)?
   var onKeyEvent: ((UInt16, Bool) -> Void)?
+  var onResetKeyboard: (() -> Void)?
+  var onBackingPropertiesChanged: ((Float) -> Void)?
 
   private var isLayerAttached = false
+  private var isPausedOverlayActive = false
+  private var lastPauseTitle = ""
+  private var lastHandledFocusNonce: UInt64 = 0
+  private var shiftDown = false
+  private var controlDown = false
+  private var optionDown = false
   private var glassOverlayContainer: NSGlassEffectContainerView?
   private var pauseBadgeGlassView: NSGlassEffectView?
+  private var windowObservers: [any NSObjectProtocol] = []
+  private var accessibilityObserver: (any NSObjectProtocol)?
 
   override init(frame frameRect: NSRect) {
     super.init(frame: frameRect)
     configureMetalBacking()
+    installAccessibilityObserver()
   }
 
   required init?(coder: NSCoder) {
     super.init(coder: coder)
     configureMetalBacking()
+    installAccessibilityObserver()
   }
 
-  deinit {
-    MainActor.assumeIsolated {
-      tearDown()
+  isolated deinit {
+    removeWindowObservers()
+    if let accessibilityObserver {
+      NSWorkspace.shared.notificationCenter.removeObserver(accessibilityObserver)
     }
+    tearDown()
   }
 
   override var acceptsFirstResponder: Bool {
@@ -43,7 +66,7 @@ final class MetalViewportNSView: NSView {
   override func makeBackingLayer() -> CALayer {
     let metalLayer = CAMetalLayer()
     metalLayer.framebufferOnly = false
-    metalLayer.wantsExtendedDynamicRangeContent = true
+    metalLayer.wantsExtendedDynamicRangeContent = false
     metalLayer.backgroundColor = NSColor.black.cgColor
     let defaultScale = NSScreen.main?.backingScaleFactor ?? 2.0
     metalLayer.contentsScale = window?.backingScaleFactor ?? defaultScale
@@ -68,19 +91,48 @@ final class MetalViewportNSView: NSView {
     Self.countGlassViews(in: self)
   }
 
-  override func viewDidMoveToWindow() {
-    super.viewDidMoveToWindow()
-    if let window {
-      metalLayer?.contentsScale = window.backingScaleFactor
-      attachLayerIfNeeded()
-      window.makeFirstResponder(self)
-    } else {
+  override func viewWillMove(toWindow newWindow: NSWindow?) {
+    super.viewWillMove(toWindow: newWindow)
+    if newWindow == nil {
+      removeWindowObservers()
+      resetModifierState()
+      onResetKeyboard?()
       detachLayerIfNeeded()
     }
   }
 
+  override func viewDidMoveToWindow() {
+    super.viewDidMoveToWindow()
+    if let window {
+      installWindowObservers(for: window)
+      updateMetalLayerGeometry()
+      attachLayerIfNeeded()
+      notifyBackingPropertiesChanged()
+      requestFirstResponderDeferred()
+    } else {
+      removeWindowObservers()
+      detachLayerIfNeeded()
+    }
+  }
+
+  override func viewDidChangeBackingProperties() {
+    super.viewDidChangeBackingProperties()
+    updateMetalLayerGeometry()
+    notifyBackingPropertiesChanged()
+  }
+
   override func layout() {
     super.layout()
+    updateMetalLayerGeometry()
+  }
+
+  override func resignFirstResponder() -> Bool {
+    resetModifierState()
+    onResetKeyboard?()
+    return super.resignFirstResponder()
+  }
+
+  func updateMetalLayerGeometry() {
     guard let metalLayer else { return }
     let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
     metalLayer.contentsScale = scale
@@ -88,6 +140,22 @@ final class MetalViewportNSView: NSView {
       width: max(bounds.width * scale, 1.0),
       height: max(bounds.height * scale, 1.0)
     )
+  }
+
+  func requestFirstResponderDeferred() {
+    guard !isPausedOverlayActive else { return }
+    DispatchQueue.main.async { [weak self] in
+      guard let self, !self.isPausedOverlayActive, let window = self.window else { return }
+      if window.firstResponder !== self {
+        window.makeFirstResponder(self)
+      }
+    }
+  }
+
+  func syncFocusIfNeeded(focusNonce: UInt64) {
+    guard focusNonce != lastHandledFocusNonce else { return }
+    lastHandledFocusNonce = focusNonce
+    requestFirstResponderDeferred()
   }
 
   func attachLayerIfNeeded() {
@@ -103,6 +171,8 @@ final class MetalViewportNSView: NSView {
   }
 
   func tearDown() {
+    removeWindowObservers()
+    resetModifierState()
     removeAppKitGlassOverlay()
     detachLayerIfNeeded()
   }
@@ -110,10 +180,18 @@ final class MetalViewportNSView: NSView {
   /// Mounts or completely removes the AppKit `NSGlassEffectContainerView` + `NSGlassEffectView`.
   /// Positioned top-leading so it never overlaps or nests with the centered SwiftUI Quick Pause HUD.
   func setPausedOverlayMounted(_ mounted: Bool, title: String) {
+    let wasPaused = isPausedOverlayActive
+    isPausedOverlayActive = mounted
+    lastPauseTitle = title
+
     guard mounted else {
       removeAppKitGlassOverlay()
+      if wasPaused {
+        requestFirstResponderDeferred()
+      }
       return
     }
+    resetModifierState()
     if NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency {
       removeAppKitGlassOverlay()
       return
@@ -123,6 +201,74 @@ final class MetalViewportNSView: NSView {
     } else if let label = pauseBadgeGlassView?.contentView as? NSTextField {
       label.stringValue = Self.badgeText(for: title)
     }
+  }
+
+  private func installWindowObservers(for window: NSWindow) {
+    removeWindowObservers()
+    let center = NotificationCenter.default
+    let becameKey = center.addObserver(
+      forName: NSWindow.didBecomeKeyNotification,
+      object: window,
+      queue: .main
+    ) { [weak self] _ in
+      MainActor.assumeIsolated {
+        self?.requestFirstResponderDeferred()
+      }
+    }
+    let resignedKey = center.addObserver(
+      forName: NSWindow.didResignKeyNotification,
+      object: window,
+      queue: .main
+    ) { [weak self] _ in
+      MainActor.assumeIsolated {
+        self?.resetModifierState()
+        self?.onResetKeyboard?()
+      }
+    }
+    let changedScreen = center.addObserver(
+      forName: NSWindow.didChangeScreenNotification,
+      object: window,
+      queue: .main
+    ) { [weak self] _ in
+      MainActor.assumeIsolated {
+        self?.updateMetalLayerGeometry()
+        self?.notifyBackingPropertiesChanged()
+      }
+    }
+    windowObservers = [becameKey, resignedKey, changedScreen]
+  }
+
+  private func removeWindowObservers() {
+    let center = NotificationCenter.default
+    for observer in windowObservers {
+      center.removeObserver(observer)
+    }
+    windowObservers.removeAll()
+  }
+
+  private func installAccessibilityObserver() {
+    accessibilityObserver = NSWorkspace.shared.notificationCenter.addObserver(
+      forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+      object: nil,
+      queue: .main
+    ) { [weak self] _ in
+      MainActor.assumeIsolated {
+        guard let self else { return }
+        self.setPausedOverlayMounted(self.isPausedOverlayActive, title: self.lastPauseTitle)
+      }
+    }
+  }
+
+  private func notifyBackingPropertiesChanged() {
+    let screen = window?.screen ?? NSScreen.main
+    let headroom = Float(screen?.maximumExtendedDynamicRangeColorComponentValue ?? 1.0)
+    onBackingPropertiesChanged?(max(headroom, 1.0))
+  }
+
+  private func resetModifierState() {
+    shiftDown = false
+    controlDown = false
+    optionDown = false
   }
 
   private func mountAppKitGlassOverlay(title: String) {
@@ -139,7 +285,7 @@ final class MetalViewportNSView: NSView {
     glassView.cornerRadius = 12.0
     glassView.style = .regular
     glassView.tintColor = DesignTokens.accentTintNSColor
-    glassView.effectIsInteractive = true
+    glassView.effectIsInteractive = false
 
     // AppKit Liquid Glass invariant: place content strictly inside `glassView.contentView`.
     let label = NSTextField(labelWithString: Self.badgeText(for: title))
@@ -195,14 +341,56 @@ final class MetalViewportNSView: NSView {
     return total
   }
 
-  // MARK: - Keyboard Event Forwarding
+  // MARK: - Keyboard & Modifier Event Forwarding (HIGH-1)
 
   override func keyDown(with event: NSEvent) {
+    if event.modifierFlags.contains(.command) {
+      super.keyDown(with: event)
+      return
+    }
+    guard !event.isARepeat else { return }
     onKeyEvent?(event.keyCode, true)
   }
 
   override func keyUp(with event: NSEvent) {
+    if event.modifierFlags.contains(.command) {
+      super.keyUp(with: event)
+      return
+    }
     onKeyEvent?(event.keyCode, false)
+  }
+
+  override func flagsChanged(with event: NSEvent) {
+    let flags = event.modifierFlags
+    let keyCode = event.keyCode
+    let nextShift = flags.contains(.shift)
+    let nextControl = flags.contains(.control)
+    let nextOption = flags.contains(.option)
+
+    if nextShift != shiftDown {
+      shiftDown = nextShift
+      let mapped =
+        (keyCode == ModifierKeyCode.rightShift)
+        ? ModifierKeyCode.leftShift
+        : ModifierKeyCode.leftShift
+      onKeyEvent?(mapped, nextShift)
+    }
+    if nextControl != controlDown {
+      controlDown = nextControl
+      let mapped =
+        (keyCode == ModifierKeyCode.rightControl)
+        ? ModifierKeyCode.leftControl
+        : ModifierKeyCode.leftControl
+      onKeyEvent?(mapped, nextControl)
+    }
+    if nextOption != optionDown {
+      optionDown = nextOption
+      let mapped =
+        (keyCode == ModifierKeyCode.rightOption)
+        ? ModifierKeyCode.leftOption
+        : ModifierKeyCode.leftOption
+      onKeyEvent?(mapped, nextOption)
+    }
   }
 }
 
@@ -221,18 +409,24 @@ struct MetalViewportRepresentable: NSViewRepresentable {
     view.onKeyEvent = { [weak session] keyCode, pressed in
       session?.forwardKeyEvent(macKeyCode: keyCode, pressed: pressed)
     }
-    view.setPausedOverlayMounted(
-      session.isPausedOverlayMounted,
-      title: session.activeGameTitle
-    )
+    view.onResetKeyboard = { [weak session] in
+      session?.resetKeyboardState()
+    }
+    view.onBackingPropertiesChanged = { [weak session] headroom in
+      session?.reconfigureMetalLayer(maxEdrHeadroom: headroom)
+    }
+    view.setPausedOverlayMounted(false, title: session.activeGameTitle)
+    view.syncFocusIfNeeded(focusNonce: session.viewportFocusRequestNonce)
     return view
   }
 
   func updateNSView(_ nsView: MetalViewportNSView, context: Context) {
-    nsView.setPausedOverlayMounted(
-      session.isPausedOverlayMounted,
-      title: session.activeGameTitle
-    )
+    // Keep single Liquid Glass container during Pause (SwiftUI QuickPauseOverlay owns the glass
+    // container; AppKit badge stays unmounted in SwiftUI Experience mode per MED-1).
+    nsView.setPausedOverlayMounted(false, title: session.activeGameTitle)
+    if !session.isPausedOverlayMounted {
+      nsView.syncFocusIfNeeded(focusNonce: session.viewportFocusRequestNonce)
+    }
   }
 
   static func dismantleNSView(_ nsView: MetalViewportNSView, coordinator: ()) {
@@ -250,9 +444,9 @@ struct EmulationViewportContainer: View {
       DesignTokens.surfaceViewport
         .ignoresSafeArea()
 
+      // HIGH-7: AX identifier lives solely on MetalViewportNSView (zero duplicate AX nodes).
       MetalViewportRepresentable(session: session)
         .ignoresSafeArea()
-        .accessibilityIdentifier(AccessibilityID.viewportMetalHost)
 
       if session.isPerfHudMounted {
         PerformanceHudOverlay(session: session)

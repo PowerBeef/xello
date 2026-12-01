@@ -369,10 +369,10 @@ PpcTranslateResult TranslateCfgImpl(const PpcFunctionCfg& cfg, ReadWordFn&& read
 hir::CompilerOptions PpcFrontend::MakeCompilerOptions(const PpcFrontendOptions& options) noexcept {
   hir::CompilerOptions comp_opts{};
   comp_opts.store_all_context_values = options.store_all_context_values;
-  // Register Xenon PPC64 stack pointer (r1), TOC pointer (r2), and KPCR/TLS pointer (r13)
-  // so MemorySequenceCombinationPass automatically tags stack/TOC/TLS accesses kKnownVirtualLow.
+  // Register Xenon PPC64 stack pointer (r1) and KPCR/TLS pointer (r13) as ABI-guaranteed
+  // virtual-low bases. Do NOT unconditionally tag r2 (TOC/SDA), as leaf/custom code may reuse r2
+  // as scratch or hold physical-mirror pointers (C-5).
   comp_opts.AddKnownVirtualLowContextOffset(static_cast<std::uint32_t>(OffsetOfGpr(1U)));
-  comp_opts.AddKnownVirtualLowContextOffset(static_cast<std::uint32_t>(OffsetOfGpr(2U)));
   comp_opts.AddKnownVirtualLowContextOffset(static_cast<std::uint32_t>(OffsetOfGpr(13U)));
   return comp_opts;
 }

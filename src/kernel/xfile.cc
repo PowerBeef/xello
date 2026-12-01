@@ -211,6 +211,16 @@ void XFile::set_directory_enum_index(std::size_t index) noexcept {
   directory_enum_index_ = index;
 }
 
+std::string XFile::directory_enum_pattern() const {
+  std::scoped_lock lock(io_mutex_);
+  return directory_enum_pattern_;
+}
+
+void XFile::set_directory_enum_pattern(std::string pattern) {
+  std::scoped_lock lock(io_mutex_);
+  directory_enum_pattern_ = std::move(pattern);
+}
+
 void XFile::OnAllHandlesClosed() {
   Close();
 }

@@ -74,9 +74,10 @@ class SvodEntry;
 
 class SvodFile final : public VfsFile {
  public:
-  SvodFile(const XContentContainerDevice* device, VfsEntry* entry, std::uint64_t logical_offset,
+  SvodFile(std::shared_ptr<VfsDevice> device_owner, const XContentContainerDevice* device,
+           std::shared_ptr<VfsEntry> entry_owner, VfsEntry* entry, std::uint64_t logical_offset,
            std::uint64_t file_size, VfsFileAccess access) noexcept
-      : VfsFile(entry, access),
+      : VfsFile(entry, std::move(entry_owner), std::move(device_owner), access),
         device_(device),
         logical_offset_(logical_offset),
         file_size_(file_size) {}
@@ -140,7 +141,10 @@ class SvodEntry final : public VfsEntry {
       return VfsStatus::kReadOnly;
     }
     if (out_file != nullptr) {
-      *out_file = std::make_unique<SvodFile>(svod_device_, this, logical_offset_, size(), access);
+      std::shared_ptr<VfsDevice> dev_owner =
+          (svod_device_ != nullptr) ? svod_device_->shared_self() : std::shared_ptr<VfsDevice>{};
+      *out_file = std::make_unique<SvodFile>(std::move(dev_owner), svod_device_, shared_self(),
+                                             this, logical_offset_, size(), access);
     }
     return VfsStatus::kSuccess;
   }
@@ -148,7 +152,7 @@ class SvodEntry final : public VfsEntry {
   void PopulateFromNode(const detail::GdfxNode& node) {
     for (const auto& child_node : node.children) {
       std::string child_path = detail::JoinRelativePath(path(), child_node->name);
-      auto child_entry = std::make_unique<SvodEntry>(svod_device_, this, std::move(child_path),
+      auto child_entry = std::make_shared<SvodEntry>(svod_device_, this, std::move(child_path),
                                                      child_node->data_offset, child_node->size,
                                                      child_node->attributes, child_node->timestamp);
       SvodEntry* child_raw = child_entry.get();
@@ -220,7 +224,7 @@ VfsStatus XContentContainerDevice::Mount() {
   header_info_ = {};
   data_dir_path_.clear();
 
-  detail::UniqueFd hdr_fd(::open(header_path_.c_str(), O_RDONLY));
+  detail::UniqueFd hdr_fd(::open(header_path_.c_str(), O_RDONLY | O_CLOEXEC));
   if (!hdr_fd) {
     return VfsStatus::kNotFound;
   }
@@ -306,7 +310,7 @@ VfsStatus XContentContainerDevice::Mount() {
       return VfsStatus::kNotFound;
     }
 
-    const int dfd = ::open(data_path.c_str(), O_RDONLY);
+    const int dfd = ::open(data_path.c_str(), O_RDONLY | O_CLOEXEC);
     if (dfd < 0) {
       CloseAllDataFiles();
       return VfsStatus::kIoError;
@@ -408,7 +412,7 @@ VfsStatus XContentContainerDevice::Mount() {
     return parse_status;
   }
 
-  auto root_entry = std::make_unique<SvodEntry>(
+  auto root_entry = std::make_shared<SvodEntry>(
       this, nullptr, "", 0ULL, 0ULL, VfsAttributes::kDirectory | VfsAttributes::kReadOnly,
       descriptor.creation_timestamp);
   root_entry->PopulateFromNode(*root_node);

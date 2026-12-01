@@ -22,6 +22,7 @@ class Memory;
 namespace xello::gpu::metal4 {
 
 class Metal4Context;
+class TextureCache;
 
 // Exact Xenos R500 / Adreno a2xx Primitive Assembly Polygon-Offset register indices (IEEE float32).
 inline constexpr std::uint32_t k_reg_pa_su_poly_offset_front_scale = 0x2380U;
@@ -211,6 +212,7 @@ class EdramManager {
   // MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias barriers.
   void AttachRovEngine(EdramRovEngine* rov_engine,
                        Metal4BarrierTracker* barrier_tracker = nullptr) noexcept;
+  void AttachTextureCache(TextureCache* texture_cache) noexcept;
   [[nodiscard]] EdramRovEngine* rov_engine() noexcept;
   [[nodiscard]] const EdramRovEngine* rov_engine() const noexcept;
   [[nodiscard]] EdramTierPolicy& tier_policy() noexcept;

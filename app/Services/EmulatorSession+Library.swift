@@ -6,47 +6,47 @@ import Foundation
 import UniformTypeIdentifiers
 
 extension EmulatorSession {
-  // MARK: - Live Settings Mutators
+  // MARK: - Live Settings Mutators (HIGH-2: All Settings Wired to XelloBridge)
 
   func updateUpscalerMode(_ mode: UpscalerMode) {
     preferences.upscalerMode = mode
-    _ = engine?.setUpscalerMode(mode)
+    _ = engineBox?.withHandle { $0.setUpscalerMode(mode) }
     refreshTelemetry()
   }
 
   func updateFrameInterpolation(_ enabled: Bool) {
     preferences.frameInterpolationEnabled = enabled
-    _ = engine?.setFrameInterpolation(enabled)
+    _ = engineBox?.withHandle { $0.setFrameInterpolation(enabled) }
     refreshTelemetry()
   }
 
   func updateHdrEdr(_ enabled: Bool) {
     preferences.hdrEdrEnabled = enabled
-    _ = engine?.setHdrEdr(enabled)
+    _ = engineBox?.withHandle { $0.setHdrEdr(enabled) }
     refreshTelemetry()
   }
 
   func updateTargetFps(_ option: TargetFpsOption) {
     preferences.targetFps = option
-    _ = engine?.setTargetFps(option.rawValue)
+    _ = engineBox?.withHandle { $0.setTargetFps(option.rawValue) }
     refreshTelemetry()
   }
 
   func updateEdramMode(_ mode: EdramMode) {
     preferences.edramMode = mode
-    _ = engine?.setEdramMode(mode)
+    _ = engineBox?.withHandle { $0.setEdramMode(mode) }
     refreshTelemetry()
   }
 
   func updateReadbackMode(_ mode: ReadbackMode) {
     preferences.readbackMode = mode
-    _ = engine?.setReadbackMode(mode)
+    _ = engineBox?.withHandle { $0.setReadbackMode(mode) }
     refreshTelemetry()
   }
 
   func updateLicenseMask(_ option: LicenseMaskOption) {
     preferences.licenseMask = option
-    _ = engine?.setLicenseMask(option.rawValue)
+    _ = engineBox?.withHandle { $0.setLicenseMask(option.rawValue) }
     refreshTelemetry()
   }
 
@@ -59,27 +59,43 @@ extension EmulatorSession {
 
   func updateResolutionScale(_ scale: ResolutionScaleOption) {
     preferences.resolutionScale = scale
+    _ = engineBox?.withHandle { $0.setResolutionScale(scale) }
+    refreshTelemetry()
   }
 
   func updateAudioForceStereo(_ forceStereo: Bool) {
     preferences.audioForceStereo = forceStereo
-    _ = engine?.setAudioForceStereo(forceStereo)
+    _ = engineBox?.withHandle { $0.setAudioForceStereo(forceStereo) }
     refreshTelemetry()
   }
 
   func updateAudioMuted(_ muted: Bool) {
     preferences.audioMuted = muted
-    _ = engine?.setAudioMuted(muted)
+    _ = engineBox?.withHandle { $0.setAudioMuted(muted) }
     refreshTelemetry()
   }
 
   func updateRumbleEnabled(_ enabled: Bool) {
     preferences.rumbleEnabled = enabled
+    _ = engineBox?.withHandle { $0.setRumbleEnabled(enabled) }
+    refreshTelemetry()
+  }
+
+  func updateAotCacheEnabled(_ enabled: Bool) {
+    preferences.aotCacheEnabled = enabled
+    _ = engineBox?.withHandle { $0.setAotCacheEnabled(enabled) }
+    refreshTelemetry()
+  }
+
+  func updateShaderCacheEnabled(_ enabled: Bool) {
+    preferences.shaderCacheEnabled = enabled
+    _ = engineBox?.withHandle { $0.setShaderCacheEnabled(enabled) }
+    refreshTelemetry()
   }
 
   func openGuideButtonSettings() {
     guideSettingsFeedback = nil
-    guard let result = engine?.openGuideButtonSettings() else {
+    guard let result = engineBox?.withHandle({ $0.openGuideButtonSettings() }) else {
       guideSettingsFeedback = "Xello engine is not ready. Try again after launch."
       return
     }
@@ -92,20 +108,33 @@ extension EmulatorSession {
     refreshTelemetry()
   }
 
+  /// Offloads AOT/shader cache draining & disk deletion off @MainActor (CRIT-1).
   func clearCaches(aot: Bool, shaders: Bool) {
-    let cleared = engine?.clearCaches(aot: aot, shaders: shaders) ?? false
-    if cleared {
-      if aot && shaders {
-        cacheStatusMessage = "Cleared Tier-2 AOT and Metal 4.1 shader caches."
-      } else if aot {
-        cacheStatusMessage = "Cleared Tier-2 AOT (.xlaot) cache."
-      } else if shaders {
-        cacheStatusMessage = "Cleared Metal 4.1 shader archive cache."
-      }
-    } else {
-      cacheStatusMessage = "Unable to clear selected caches while engine is busy."
+    guard let box = engineBox else {
+      cacheStatusMessage = "Unable to clear selected caches while engine is unavailable."
+      return
     }
-    refreshTelemetry()
+    if !aot && !shaders {
+      return
+    }
+    cacheStatusMessage = "Clearing selected caches…"
+    Task { [weak self] in
+      let cleared = await box.runLifecycle { $0.clearCaches(aot: aot, shaders: shaders) } ?? false
+      guard let self else { return }
+      if cleared {
+        if aot && shaders {
+          self.cacheStatusMessage = "Cleared Tier-2 AOT and Metal 4.1 shader caches."
+        } else if aot {
+          self.cacheStatusMessage = "Cleared Tier-2 AOT (.xlaot) cache."
+        } else if shaders {
+          self.cacheStatusMessage = "Cleared Metal 4.1 shader archive cache."
+        }
+      } else {
+        self.cacheStatusMessage = "Unable to clear selected caches while engine is busy."
+      }
+      self.refreshTelemetry()
+      self.refreshCacheFootprintAsync()
+    }
   }
 
   // MARK: - Library Management & Read-Only File Panels

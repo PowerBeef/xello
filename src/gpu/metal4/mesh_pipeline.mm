@@ -110,7 +110,7 @@ struct MeshPsoKeyHash {
 // XelloShaders.metallib nor on-disk shaders/primitives/*.metal is discoverable from CWD.
 // Mirrors shaders/primitives/{prim_rect_quad_mesh,prim_point_sprite_mesh,tess_patch_mesh}.metal.
 // clang-format off
-constexpr std::string_view kEmbeddedRectQuadMsl = R"XELLO_MSL(
+constexpr std::string_view k_embedded_rect_quad_msl = R"XELLO_MSL(
 // Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 //
@@ -507,7 +507,7 @@ fragment float4 prim_rect_quad_fragment(PrimMeshVertexOut in [[stage_in]],
 }
 )XELLO_MSL";
 
-constexpr std::string_view kEmbeddedPointSpriteMsl = R"XELLO_MSL(
+constexpr std::string_view k_embedded_point_sprite_msl = R"XELLO_MSL(
 // Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 //
@@ -832,7 +832,7 @@ fragment float4 prim_point_sprite_fragment(PrimMeshVertexOut in [[stage_in]],
 }
 )XELLO_MSL";
 
-constexpr std::string_view kEmbeddedTessPatchMslPart1 = R"XELLO_MSL(
+constexpr std::string_view k_embedded_tess_patch_msl_part1 = R"XELLO_MSL(
 // Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 //
@@ -1457,7 +1457,7 @@ inline PrimMeshVertexOut evaluate_domain_vertex(constant TessPatchParams& params
     payload.tiles_v = tiles_v;
 )XELLO_MSL";
 
-constexpr std::string_view kEmbeddedTessPatchMslPart2 = R"XELLO_MSL(
+constexpr std::string_view k_embedded_tess_patch_msl_part2 = R"XELLO_MSL(
     payload.clamped_edge_factors = ce;
     payload.clamped_inside_u = ci_u;
     payload.clamped_inside_v = ci_v;
@@ -2086,9 +2086,9 @@ kernel void tess_memexport_kernel(constant TessPatchParams& params [[buffer(0)]]
 
 [[nodiscard]] std::string MakeEmbeddedTessPatchMsl() {
   std::string out;
-  out.reserve(kEmbeddedTessPatchMslPart1.size() + kEmbeddedTessPatchMslPart2.size());
-  out.append(kEmbeddedTessPatchMslPart1);
-  out.append(kEmbeddedTessPatchMslPart2);
+  out.reserve(k_embedded_tess_patch_msl_part1.size() + k_embedded_tess_patch_msl_part2.size());
+  out.append(k_embedded_tess_patch_msl_part1);
+  out.append(k_embedded_tess_patch_msl_part2);
   return out;
 }
 
@@ -2383,14 +2383,30 @@ PointSpriteExpansionResult ExpandPointSprite(const Float4& center_clip, float ra
   const float half_clip_y = (res.clamped_height_px / vp_h) * center.w;
   const float y_sign = flip_y ? -1.0F : 1.0F;
 
-  res.clip_positions[0] =
-      Float4{center.x - half_clip_x, center.y + half_clip_y * y_sign, center.z, center.w};
-  res.clip_positions[1] =
-      Float4{center.x + half_clip_x, center.y + half_clip_y * y_sign, center.z, center.w};
-  res.clip_positions[2] =
-      Float4{center.x - half_clip_x, center.y - half_clip_y * y_sign, center.z, center.w};
-  res.clip_positions[3] =
-      Float4{center.x + half_clip_x, center.y - half_clip_y * y_sign, center.z, center.w};
+  res.clip_positions[0] = Float4{
+      .x = center.x - half_clip_x,
+      .y = center.y + half_clip_y * y_sign,
+      .z = center.z,
+      .w = center.w,
+  };
+  res.clip_positions[1] = Float4{
+      .x = center.x + half_clip_x,
+      .y = center.y + half_clip_y * y_sign,
+      .z = center.z,
+      .w = center.w,
+  };
+  res.clip_positions[2] = Float4{
+      .x = center.x - half_clip_x,
+      .y = center.y - half_clip_y * y_sign,
+      .z = center.z,
+      .w = center.w,
+  };
+  res.clip_positions[3] = Float4{
+      .x = center.x + half_clip_x,
+      .y = center.y - half_clip_y * y_sign,
+      .z = center.z,
+      .w = center.w,
+  };
   return res;
 }
 
@@ -2701,7 +2717,7 @@ bool MeshPipelineManager::Initialize(Metal4Context* context,
     impl_->rect_quad_library = impl_->LoadOrCompilePrimitiveLibrary(
         "primitives/prim_rect_quad_mesh.metal",
         @[ @"prim_rect_quad_object", @"prim_rect_quad_mesh", @"prim_rect_quad_fragment" ],
-        kEmbeddedRectQuadMsl, @"Xello-PrimRectQuadMesh");
+        k_embedded_rect_quad_msl, @"Xello-PrimRectQuadMesh");
     if (impl_->rect_quad_library == nil) {
       Shutdown();
       return false;
@@ -2710,7 +2726,7 @@ bool MeshPipelineManager::Initialize(Metal4Context* context,
     impl_->point_sprite_library = impl_->LoadOrCompilePrimitiveLibrary(
         "primitives/prim_point_sprite_mesh.metal",
         @[ @"prim_point_sprite_object", @"prim_point_sprite_mesh", @"prim_point_sprite_fragment" ],
-        kEmbeddedPointSpriteMsl, @"Xello-PrimPointSpriteMesh");
+        k_embedded_point_sprite_msl, @"Xello-PrimPointSpriteMesh");
     if (impl_->point_sprite_library == nil) {
       Shutdown();
       return false;
@@ -2874,8 +2890,7 @@ bool MeshPipelineManager::EncodeRectQuadMeshDraw(void* mtl4_render_encoder,
   params.default_color = request.default_color;
   std::memcpy(params_slice.cpu_ptr, &params, sizeof(params));
 
-  id<MTL4RenderCommandEncoder> render_enc =
-      (__bridge id<MTL4RenderCommandEncoder>)mtl4_render_encoder;
+  auto render_enc = (__bridge id<MTL4RenderCommandEncoder>)mtl4_render_encoder;
 
   if (barrier_tracker != nullptr) {
     const BarrierRecord read_barrier = barrier_tracker->PlanReadBarrier(
@@ -2973,8 +2988,7 @@ bool MeshPipelineManager::EncodePointSpriteMeshDraw(void* mtl4_render_encoder,
   params.default_color = request.default_color;
   std::memcpy(params_slice.cpu_ptr, &params, sizeof(params));
 
-  id<MTL4RenderCommandEncoder> render_enc =
-      (__bridge id<MTL4RenderCommandEncoder>)mtl4_render_encoder;
+  auto render_enc = (__bridge id<MTL4RenderCommandEncoder>)mtl4_render_encoder;
 
   if (barrier_tracker != nullptr) {
     const BarrierRecord read_barrier = barrier_tracker->PlanReadBarrier(
@@ -3090,8 +3104,7 @@ bool MeshPipelineManager::EncodeTessPatchMeshDraw(void* mtl4_render_encoder,
   const MTLGPUAddress float_consts_addr =
       impl_->ResolveDomainFloatConstantsGpuAddress(request.domain_float_constants);
 
-  id<MTL4RenderCommandEncoder> render_enc =
-      (__bridge id<MTL4RenderCommandEncoder>)mtl4_render_encoder;
+  auto render_enc = (__bridge id<MTL4RenderCommandEncoder>)mtl4_render_encoder;
 
   if (barrier_tracker != nullptr) {
     const BarrierRecord read_barrier = barrier_tracker->PlanReadBarrier(
@@ -3387,9 +3400,15 @@ bool RenderMeshOffscreenRgba8(Metal4Context* context, std::uint32_t width, std::
     [render_enc setColorAttachmentMap:attach_map];
 
     tracker.BeginEncoder(EncoderDomain::kRender);
-    [render_enc setViewport:MTLViewport{0.0, 0.0, static_cast<double>(width),
-                                        static_cast<double>(height), 0.0, 1.0}];
-    [render_enc setScissorRect:MTLScissorRect{0, 0, width, height}];
+    [render_enc setViewport:MTLViewport{
+                                .originX = 0.0,
+                                .originY = 0.0,
+                                .width = static_cast<double>(width),
+                                .height = static_cast<double>(height),
+                                .znear = 0.0,
+                                .zfar = 1.0,
+                            }];
+    [render_enc setScissorRect:MTLScissorRect{.x = 0U, .y = 0U, .width = width, .height = height}];
     [render_enc setCullMode:MTLCullModeNone];
 
     const bool encoded = encode_fn((__bridge void*)render_enc, &tracker);

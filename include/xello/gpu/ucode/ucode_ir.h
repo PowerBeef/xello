@@ -88,6 +88,10 @@ enum class ShaderStmtKind : std::uint8_t {
   kLoop = 6U,
   kCall = 7U,
   kReturn = 8U,
+  kBreak = 9U,
+  kContinue = 10U,
+  kEndShader = 11U,
+  kCfStateMachine = 12U,
 };
 
 struct IrAluStmt {
@@ -252,6 +256,37 @@ struct IrReturnStmt {
   std::uint32_t cf_index = 0U;
 };
 
+struct IrCfJumpEdge {
+  bool is_unconditional = true;
+  bool is_predicated = false;
+  std::uint8_t bool_addr = 0U;
+  bool expected_condition = true;
+  std::uint32_t target_cf_index = 0U;
+};
+
+struct IrCfStateCase {
+  std::uint32_t cf_index = 0U;
+  std::uint32_t next_cf_index = 0U;
+  bool ends_shader = false;
+  bool returns_subroutine = false;
+  bool has_jump = false;
+  IrCfJumpEdge jump{};
+  bool is_loop_start = false;
+  bool is_loop_end = false;
+  std::uint8_t loop_const_index = 0U;
+  bool loop_is_repeat = false;
+  bool loop_has_predicated_break = false;
+  bool loop_break_condition = true;
+  std::uint32_t loop_pair_cf_index = 0U;
+  ShaderBlock body;
+};
+
+struct IrCfStateMachineStmt {
+  std::uint32_t entry_cf_index = 0U;
+  std::uint32_t exit_cf_index = 0U;
+  std::vector<IrCfStateCase> cases;
+};
+
 struct ShaderStmt {
   ShaderStmtKind kind = ShaderStmtKind::kAlu;
   IrAluStmt alu{};
@@ -263,6 +298,7 @@ struct ShaderStmt {
   IrLoopStmt loop_stmt{};
   IrCallStmt call_stmt{};
   IrReturnStmt return_stmt{};
+  IrCfStateMachineStmt cf_state_machine{};
 };
 
 struct IrSubroutine {

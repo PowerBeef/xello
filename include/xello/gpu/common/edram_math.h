@@ -185,7 +185,7 @@ enum class EdramTier : std::uint8_t {
 };
 
 // Bitmask of deterministic reasons triggering automatic Tier-A -> Tier-B ROV escalation.
-enum class EdramEscalationReason : std::uint32_t {
+enum class EdramEscalationReason : std::uint16_t {
   kNone = 0U,
   kColorDepthTileOverlap = 1U << 0U,
   kFormatReinterpretation = 1U << 1U,

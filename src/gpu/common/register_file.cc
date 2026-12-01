@@ -296,16 +296,21 @@ RegisterFile::RegisterFile() {
 }
 
 void RegisterFile::Reset() noexcept {
-  values_.fill(0U);
-  reg_dirty_bits_.fill(0ULL);
-  dirty_flags_ = static_cast<std::uint32_t>(RegisterDirtyFlag::kAll);
+  for (auto& value : values_) {
+    value.store(0U, std::memory_order_release);
+  }
+  for (auto& word : reg_dirty_bits_) {
+    word.store(0ULL, std::memory_order_release);
+  }
+  dirty_flags_.store(static_cast<std::uint32_t>(RegisterDirtyFlag::kAll),
+                     std::memory_order_release);
 }
 
 std::uint32_t RegisterFile::Read(std::uint32_t reg_index) const noexcept {
   if (reg_index >= register_file_size) {
     return 0U;
   }
-  return values_[reg_index];
+  return values_[reg_index].load(std::memory_order_acquire);
 }
 
 void RegisterFile::Write(std::uint32_t reg_index, std::uint32_t value) {
@@ -313,19 +318,30 @@ void RegisterFile::Write(std::uint32_t reg_index, std::uint32_t value) {
     return;
   }
 
-  const std::uint32_t old_value = values_[reg_index];
-  values_[reg_index] = value;
+  const std::uint32_t old_value = values_[reg_index].exchange(value, std::memory_order_acq_rel);
 
   const std::size_t word_idx = reg_index / 64U;
   const std::uint32_t bit_idx = reg_index % 64U;
-  reg_dirty_bits_[word_idx] |= (1ULL << bit_idx);
-  dirty_flags_ |= static_cast<std::uint32_t>(ClassifyRegisterDirtyFlag(reg_index));
+  reg_dirty_bits_[word_idx].fetch_or(1ULL << bit_idx, std::memory_order_release);
+  dirty_flags_.fetch_or(static_cast<std::uint32_t>(ClassifyRegisterDirtyFlag(reg_index)),
+                        std::memory_order_release);
 
-  if (const auto it = write_hooks_.find(reg_index); it != write_hooks_.end() && it->second) {
-    it->second(reg_index, old_value, value);
-  }
-  if (global_observer_) {
-    global_observer_(reg_index, old_value, value);
+  if (has_hooks_.load(std::memory_order_acquire)) {
+    WriteHook reg_hook;
+    WriteHook observer;
+    {
+      std::scoped_lock lock(hooks_mutex_);
+      if (const auto it = write_hooks_.find(reg_index); it != write_hooks_.end()) {
+        reg_hook = it->second;
+      }
+      observer = global_observer_;
+    }
+    if (reg_hook) {
+      reg_hook(reg_index, old_value, value);
+    }
+    if (observer) {
+      observer(reg_index, old_value, value);
+    }
   }
 }
 
@@ -347,10 +363,10 @@ Float4 RegisterFile::GetFloat4Constant(std::uint32_t index) const noexcept {
   }
   const std::uint32_t base = alu_const_base + (index * 4U);
   return Float4{
-      .x = std::bit_cast<float>(values_[base + 0U]),
-      .y = std::bit_cast<float>(values_[base + 1U]),
-      .z = std::bit_cast<float>(values_[base + 2U]),
-      .w = std::bit_cast<float>(values_[base + 3U]),
+      .x = std::bit_cast<float>(values_[base + 0U].load(std::memory_order_acquire)),
+      .y = std::bit_cast<float>(values_[base + 1U].load(std::memory_order_acquire)),
+      .z = std::bit_cast<float>(values_[base + 2U].load(std::memory_order_acquire)),
+      .w = std::bit_cast<float>(values_[base + 3U].load(std::memory_order_acquire)),
   };
 }
 
@@ -369,7 +385,7 @@ std::uint32_t RegisterFile::GetBoolWord(std::uint32_t word_index) const noexcept
   if (word_index >= bool_const_word_count) {
     return 0U;
   }
-  return values_[bool_const_base + word_index];
+  return values_[bool_const_base + word_index].load(std::memory_order_acquire);
 }
 
 void RegisterFile::SetBoolWord(std::uint32_t word_index, std::uint32_t value) {
@@ -383,7 +399,8 @@ bool RegisterFile::GetBoolConstant(std::uint32_t bit_index) const noexcept {
   if (bit_index >= bool_const_bit_count) {
     return false;
   }
-  const std::uint32_t word = values_[bool_const_base + (bit_index / 32U)];
+  const std::uint32_t word =
+      values_[bool_const_base + (bit_index / 32U)].load(std::memory_order_acquire);
   return ((word >> (bit_index % 32U)) & 1U) != 0U;
 }
 
@@ -393,7 +410,7 @@ void RegisterFile::SetBoolConstant(std::uint32_t bit_index, bool value) {
   }
   const std::uint32_t word_idx = bit_index / 32U;
   const std::uint32_t mask = 1U << (bit_index % 32U);
-  const std::uint32_t current = values_[bool_const_base + word_idx];
+  const std::uint32_t current = values_[bool_const_base + word_idx].load(std::memory_order_acquire);
   const std::uint32_t updated = value ? (current | mask) : (current & ~mask);
   Write(bool_const_base + word_idx, updated);
 }
@@ -402,7 +419,7 @@ LoopConstant RegisterFile::GetLoopConstant(std::uint32_t index) const noexcept {
   if (index >= loop_const_count) {
     return LoopConstant{};
   }
-  return LoopConstant{.raw = values_[loop_const_base + index]};
+  return LoopConstant{.raw = values_[loop_const_base + index].load(std::memory_order_acquire)};
 }
 
 void RegisterFile::SetLoopConstant(std::uint32_t index, std::uint32_t value) {
@@ -419,7 +436,7 @@ TextureFetchConstant RegisterFile::GetTextureFetchConstant(std::uint32_t slot) c
   }
   const std::uint32_t base = fetch_const_base + (slot * texture_fetch_const_words);
   for (std::uint32_t i = 0U; i < texture_fetch_const_words; ++i) {
-    constant.words[i] = values_[base + i];
+    constant.words[i] = values_[base + i].load(std::memory_order_acquire);
   }
   return constant;
 }
@@ -439,8 +456,8 @@ VertexFetchConstant RegisterFile::GetVertexFetchConstant(std::uint32_t slot) con
     return constant;
   }
   const std::uint32_t base = fetch_const_base + (slot * vertex_fetch_const_words);
-  constant.words[0] = values_[base + 0U];
-  constant.words[1] = values_[base + 1U];
+  constant.words[0] = values_[base + 0U].load(std::memory_order_acquire);
+  constant.words[1] = values_[base + 1U].load(std::memory_order_acquire);
   return constant;
 }
 
@@ -532,7 +549,7 @@ bool RegisterFile::IsRegisterDirty(std::uint32_t reg_index) const noexcept {
   }
   const std::size_t word_idx = reg_index / 64U;
   const std::uint32_t bit_idx = reg_index % 64U;
-  return (reg_dirty_bits_[word_idx] & (1ULL << bit_idx)) != 0ULL;
+  return (reg_dirty_bits_[word_idx].load(std::memory_order_acquire) & (1ULL << bit_idx)) != 0ULL;
 }
 
 void RegisterFile::ClearRegisterDirty(std::uint32_t reg_index) noexcept {
@@ -541,34 +558,47 @@ void RegisterFile::ClearRegisterDirty(std::uint32_t reg_index) noexcept {
   }
   const std::size_t word_idx = reg_index / 64U;
   const std::uint32_t bit_idx = reg_index % 64U;
-  reg_dirty_bits_[word_idx] &= ~(1ULL << bit_idx);
+  reg_dirty_bits_[word_idx].fetch_and(~(1ULL << bit_idx), std::memory_order_acq_rel);
 }
 
 void RegisterFile::ClearAllRegisterDirty() noexcept {
-  reg_dirty_bits_.fill(0ULL);
+  for (auto& word : reg_dirty_bits_) {
+    word.store(0ULL, std::memory_order_release);
+  }
 }
 
 void RegisterFile::SetWriteHook(std::uint32_t reg_index, WriteHook hook) {
   if (reg_index >= register_file_size) {
     return;
   }
+  std::scoped_lock lock(hooks_mutex_);
   if (!hook) {
     write_hooks_.erase(reg_index);
-    return;
+  } else {
+    write_hooks_[reg_index] = std::move(hook);
   }
-  write_hooks_[reg_index] = std::move(hook);
+  has_hooks_.store(!write_hooks_.empty() || static_cast<bool>(global_observer_),
+                   std::memory_order_release);
 }
 
 void RegisterFile::ClearWriteHook(std::uint32_t reg_index) {
+  std::scoped_lock lock(hooks_mutex_);
   write_hooks_.erase(reg_index);
+  has_hooks_.store(!write_hooks_.empty() || static_cast<bool>(global_observer_),
+                   std::memory_order_release);
 }
 
 void RegisterFile::ClearAllWriteHooks() {
+  std::scoped_lock lock(hooks_mutex_);
   write_hooks_.clear();
+  has_hooks_.store(static_cast<bool>(global_observer_), std::memory_order_release);
 }
 
 void RegisterFile::SetGlobalWriteObserver(WriteHook observer) {
+  std::scoped_lock lock(hooks_mutex_);
   global_observer_ = std::move(observer);
+  has_hooks_.store(!write_hooks_.empty() || static_cast<bool>(global_observer_),
+                   std::memory_order_release);
 }
 
 }  // namespace xello::gpu

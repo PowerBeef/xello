@@ -23,6 +23,7 @@ inline constexpr std::array<std::uint8_t, 8> aot_file_magic = {
 inline constexpr std::uint32_t aot_abi_version = 1U;
 inline constexpr std::size_t aot_file_header_bytes = 112U;
 inline constexpr std::size_t aot_max_uncompressed_bytes = 256ULL * 1024ULL * 1024ULL;
+inline constexpr std::size_t aot_max_file_bytes = 256ULL * 1024ULL * 1024ULL;
 inline constexpr int aot_default_zstd_level = 3;
 
 // Apple Silicon CPU feature bitmask encoded in .xlaot headers and cache filenames.

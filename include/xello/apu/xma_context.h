@@ -4,12 +4,13 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
-#include <vector>
 
 struct AVCodecContext;
 struct AVFrame;
@@ -158,6 +159,7 @@ struct XmaWorkResult {
   std::uint32_t subframes_written = 0U;
   std::uint32_t loops_taken = 0U;
   bool recovered_with_silence = false;
+  bool lock_contended = false;
 };
 
 // Rewritten hardware XMA/XMA2 context state machine (Xenia Canary `use_new_decoder` design):
@@ -187,15 +189,32 @@ class XmaContext {
   void Disable() noexcept;
   void Clear() noexcept;
   void Reset() noexcept;
+  void Lock() noexcept;
+  [[nodiscard]] bool TryLock() noexcept;
+  void Unlock() noexcept;
 
-  // Execute one decode step on this context (reads/writes 64-byte guest RAM block).
-  [[nodiscard]] XmaWorkResult Work();
+  // Pre-opens libavcodec context off the AudioWorkInterval worker thread when format is known.
+  void PrepareCodec() noexcept;
+
+  // Execute one decode step on this context (atomically writes back only decoder-owned fields).
+  // When `non_blocking` is true (RT worker thread), skips if the context mutex is contended.
+  [[nodiscard]] XmaWorkResult Work(bool non_blocking = false);
 
   [[nodiscard]] std::uint32_t id() const noexcept { return id_; }
   [[nodiscard]] std::uint32_t guest_ptr() const noexcept;
   [[nodiscard]] bool is_enabled() const noexcept;
-  [[nodiscard]] bool is_allocated() const noexcept;
-  [[nodiscard]] bool is_muted_error() const noexcept;
+  [[nodiscard]] bool is_enabled_atomic() const noexcept {
+    return enabled_.load(std::memory_order_acquire);
+  }
+  [[nodiscard]] bool is_allocated() const noexcept {
+    return allocated_.load(std::memory_order_acquire);
+  }
+  [[nodiscard]] bool is_muted_error() const noexcept {
+    return muted_error_.load(std::memory_order_acquire);
+  }
+  [[nodiscard]] bool is_locked() const noexcept {
+    return guest_locked_.load(std::memory_order_acquire);
+  }
   [[nodiscard]] std::uint64_t total_packets_decoded() const noexcept;
   [[nodiscard]] std::uint64_t total_frames_decoded() const noexcept;
   [[nodiscard]] std::uint64_t total_subframes_written() const noexcept;
@@ -203,42 +222,97 @@ class XmaContext {
 
   // Exposed bit-extraction helper for deterministic unit verification of packet-straddling frames.
   struct ExtractedFrame {
-    std::vector<std::uint8_t> bits;  // MSB-first packed frame bits (starting with 15-bit length).
+    std::array<std::uint8_t, xma_packet_size_bytes> bits{};  // MSB-first packed frame bits.
     std::uint32_t bit_length = 0U;
     std::uint32_t start_bit_offset = 0U;
     std::uint32_t end_bit_offset = 0U;
     bool straddled_packet_boundary = false;
     bool crossed_loop_end = false;
     bool hit_end_of_stream = false;
+    bool invalid_buffer = false;
     std::uint32_t packets_crossed = 0U;
   };
 
-  [[nodiscard]] static bool ExtractNextFrameFromGuest(const xello::memory::Memory& memory,
-                                                      XmaContextData* data,
-                                                      ExtractedFrame* out_frame);
+  [[nodiscard]] static bool ExtractNextFrameFromGuest(
+      const xello::memory::Memory& memory, XmaContextData* data, ExtractedFrame* out_frame,
+      std::optional<std::uint8_t>* active_loop_buffer = nullptr);
 
  private:
-  bool EnsureCodecInitializedLocked(const XmaContextData& data);
-  void DestroyCodecLocked() noexcept;
+  struct DecodedSubframe {
+    std::array<std::int16_t, xma_samples_per_subframe * 2U> samples{};
+    bool is_stereo = false;
+  };
+
+  static constexpr std::size_t max_pending_subframes = 64U;
+  static constexpr std::size_t max_partial_pcm_samples = 4096U;
+
+  struct ScratchStorage {
+    std::array<DecodedSubframe, max_pending_subframes> pending_subframes{};
+    std::size_t pending_head = 0U;
+    std::size_t pending_count = 0U;
+    std::array<std::int16_t, max_partial_pcm_samples> partial_pcm_accum{};
+    std::size_t partial_pcm_count = 0U;
+    std::array<std::uint8_t, xma_packet_size_bytes> av_packet_scratch{};
+    ExtractedFrame extracted_scratch{};
+
+    void ResetBuffers() noexcept {
+      pending_head = 0U;
+      pending_count = 0U;
+      partial_pcm_count = 0U;
+    }
+
+    [[nodiscard]] bool PendingEmpty() const noexcept { return pending_count == 0U; }
+
+    void PushPendingSubframe(const DecodedSubframe& sf) noexcept {
+      if (pending_count >= max_pending_subframes) {
+        // Drop oldest unread subframe if ring saturates (never allocates).
+        pending_head = (pending_head + 1U) % max_pending_subframes;
+        --pending_count;
+      }
+      const std::size_t tail = (pending_head + pending_count) % max_pending_subframes;
+      pending_subframes[tail] = sf;
+      ++pending_count;
+    }
+
+    [[nodiscard]] const DecodedSubframe& FrontPendingSubframe() const noexcept {
+      return pending_subframes[pending_head];
+    }
+
+    void PopPendingSubframe() noexcept {
+      if (pending_count > 0U) {
+        pending_head = (pending_head + 1U) % max_pending_subframes;
+        --pending_count;
+      }
+    }
+  };
+
+  bool EnsureScratchAllocatedLocked() noexcept;
+  bool EnsureCodecInitializedLocked(const XmaContextData& data) noexcept;
+  void DestroyCodecContextLocked() noexcept;
+  void DestroyAllAvHandlesLocked() noexcept;
   bool DecodeExtractedFrameLocked(const ExtractedFrame& frame, const XmaContextData& data,
                                   std::uint32_t max_subframes_for_frame,
-                                  bool* out_recovered_silence);
-  void FlushCodecLocked(const XmaContextData& data);
+                                  bool* out_recovered_silence) noexcept;
+  void FlushCodecLocked(const XmaContextData& data) noexcept;
   void AppendDecodedAvFrameLocked(const AVFrame* av_frame, bool is_stereo,
-                                  std::uint32_t max_subframes);
+                                  std::uint32_t max_subframes) noexcept;
   std::uint32_t DrainPendingSubframesToGuestLocked(XmaContextData* data,
-                                                   std::uint32_t max_subframes_to_write);
+                                                   std::uint32_t max_subframes_to_write) noexcept;
+  void CommitDecoderStateToGuestLocked(const XmaContextData& snapshot,
+                                       const XmaContextData& updated) noexcept;
 
   std::uint32_t id_ = 0U;
   xello::memory::Memory* memory_ = nullptr;
 
   mutable std::mutex mutex_;
   std::uint32_t guest_ptr_ = 0U;
-  bool allocated_ = false;
-  bool enabled_ = false;
-  bool muted_error_ = false;
+  std::atomic<bool> allocated_{false};
+  std::atomic<bool> enabled_{false};
+  std::atomic<bool> muted_error_{false};
+  std::atomic<bool> guest_locked_{false};
 
-  // Lazy-allocated FFmpeg XMA1/XMA2 decoder handles (freed on Clear/Reset/dtor).
+  // Pre-allocated FFmpeg XMA1/XMA2 decoder handles (av_frame_/av_packet_ allocated at Initialize,
+  // av_ctx_ pre-opened off the RT worker thread on EnableContext/PrepareCodec).
   AVCodecContext* av_ctx_ = nullptr;
   AVFrame* av_frame_ = nullptr;
   AVPacket* av_packet_ = nullptr;
@@ -248,17 +322,10 @@ class XmaContext {
   std::uint32_t frames_sent_since_flush_ = 0U;
   std::uint8_t xma1_seq_num_ = 0U;
 
-  // Pending decoded PCM16 samples buffered in 128-sample subframe units (host-endian).
-  struct DecodedSubframe {
-    std::array<std::int16_t, xma_samples_per_subframe * 2U> samples{};
-    bool is_stereo = false;
-  };
-  std::deque<DecodedSubframe> pending_subframes_;
-  std::vector<std::int16_t> partial_pcm_accum_;
+  // Fixed-capacity pre-allocated scratch buffers (allocated once in Initialize off the RT thread).
+  std::unique_ptr<ScratchStorage> scratch_;
   std::uint32_t subframe_skip_remaining_ = 0U;
-
-  // Reusable 2,048-byte packet scratch for feeding extracted frames into libavcodec.
-  std::array<std::uint8_t, xma_packet_size_bytes> av_packet_scratch_{};
+  std::optional<std::uint8_t> loop_start_buffer_;
 
   std::uint64_t total_packets_decoded_ = 0U;
   std::uint64_t total_frames_decoded_ = 0U;

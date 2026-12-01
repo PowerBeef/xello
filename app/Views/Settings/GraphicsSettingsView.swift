@@ -141,6 +141,6 @@ struct GraphicsSettingsView: View {
       }
     }
     .formStyle(.grouped)
-    .accessibilityIdentifier(AccessibilityID.settingsTabGraphics)
+    .accessibilityIdentifier(AccessibilityID.settingsPaneGraphics)
   }
 }

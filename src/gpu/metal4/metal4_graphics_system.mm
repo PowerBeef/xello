@@ -81,7 +81,6 @@ constexpr std::uint32_t k_title_id_halo4 = 0x4D530919U;
     case CullMode::kFront:
       return MTLCullModeFront;
     case CullMode::kBack:
-      return MTLCullModeBack;
     case CullMode::kFrontAndBack:
       return MTLCullModeBack;
   }
@@ -142,8 +141,6 @@ constexpr std::uint32_t k_title_id_halo4 = 0x4D530919U;
                                                      std::uint32_t* out_elem_bytes) noexcept {
   switch (binding.format) {
     case ucode::VertexFormat::k32_32_32Float:
-      *out_elem_bytes = 12U;
-      return MTLPixelFormatRGB32Float;
     default:
       *out_elem_bytes = 12U;
       return MTLPixelFormatRGB32Float;
@@ -245,6 +242,16 @@ void PopulateSystemConstants(const RegisterFile& regs, std::int32_t base_vertex,
   return static_cast<std::int8_t>(((masked & 0x20U) != 0U) ? (masked | 0xC0U) : masked);
 }
 
+[[nodiscard]] bool IsDepthStencilActive(const RegisterFile& regs) noexcept {
+  const EdramMode mode = regs.rb_mode_control().edram_mode();
+  if (mode == EdramMode::kNop) {
+    return false;
+  }
+  const RbDepthControl dc = regs.rb_depth_control();
+  return dc.z_enable() || dc.z_write_enable() || dc.stencil_enable() ||
+         (mode == EdramMode::kDepthOnly);
+}
+
 [[nodiscard]] ucode::XelloRovOmParamsLayout BuildRovOmParams(const RegisterFile& regs,
                                                              std::uint32_t rt_width,
                                                              std::uint8_t color_mask,
@@ -263,7 +270,7 @@ void PopulateSystemConstants(const RegisterFile& regs, std::int32_t base_vertex,
   const RbDepthInfo di = regs.rb_depth_info();
   const bool is_d24fs8 = (di.depth_format() == DepthRenderTargetFormat::kD24FS8);
   rov.depth_control = dc.raw;
-  rov.depth_edram_base = (di.depth_base() != 0U) ? di.depth_base() : 1024U;
+  rov.depth_edram_base = di.depth_base();
   rov.flags = ucode::rov_om_flag_depth_column_swap | ucode::rov_om_flag_raw_depth_control;
   if (is_d24fs8) {
     rov.flags |= ucode::rov_om_flag_depth_format_20e4;
@@ -323,47 +330,28 @@ void PopulateSystemConstants(const RegisterFile& regs, std::int32_t base_vertex,
   return rov;
 }
 
+std::mutex g_readback_cvar_mutex;
 std::atomic<bool> g_readback_cvar_registered{false};
 std::atomic<std::uint8_t> g_cached_readback_mode{static_cast<std::uint8_t>(ReadbackMode::kAuto)};
-std::atomic<bool> g_edram_mode_cache_registered{false};
-std::atomic<std::uint8_t> g_cached_edram_mode{static_cast<std::uint8_t>(EdramModeOverride::kAuto)};
-std::once_flag g_readback_cvar_once;
-std::once_flag g_edram_mode_cache_once;
 
-void EnsureEdramModeCacheRegistered() {
-  RegisterEdramModeCVar();
-  std::call_once(g_edram_mode_cache_once, []() {
-    auto cvar = xello::base::CVarRegistry::Instance().Register<std::string>(
-        "gpu", "edram_mode", std::string("auto"),
-        "Two-Tier 10 MiB eDRAM execution mode: auto | tier_a | tier_b");
-    g_cached_edram_mode.store(static_cast<std::uint8_t>(ParseEdramModeOverride(cvar.Get())),
-                              std::memory_order_relaxed);
-    cvar.AddChangeCallback([](const xello::base::CVarSnapshot& snap) {
-      if (const auto* s = std::get_if<std::string>(&snap.value)) {
-        g_cached_edram_mode.store(static_cast<std::uint8_t>(ParseEdramModeOverride(*s)),
-                                  std::memory_order_relaxed);
-      }
-    });
-    g_edram_mode_cache_registered.store(true, std::memory_order_release);
-  });
-}
+void EnsureEdramModeCacheRegistered() { RegisterEdramModeCVar(); }
 
 [[nodiscard]] EdramModeOverride GetFastEdramModeOverride() noexcept {
-  if (g_edram_mode_cache_registered.load(std::memory_order_acquire)) {
-    return static_cast<EdramModeOverride>(g_cached_edram_mode.load(std::memory_order_relaxed));
-  }
   return GetConfiguredEdramModeOverride();
 }
 
 }  // namespace
 
 void RegisterReadbackModeCVar() {
-  std::call_once(g_readback_cvar_once, []() {
-    auto cvar = xello::base::CVarRegistry::Instance().Register<std::string>(
-        "gpu", "readback_mode", std::string("auto"),
-        "Zero-copy UMA GPU-to-CPU readback mode: auto | none | fast | full");
-    g_cached_readback_mode.store(static_cast<std::uint8_t>(ParseReadbackMode(cvar.Get())),
-                                 std::memory_order_relaxed);
+  std::scoped_lock lock(g_readback_cvar_mutex);
+  auto& reg = xello::base::CVarRegistry::Instance();
+  const bool already_present = reg.Find(k_readback_mode_cvar_name).has_value();
+  auto cvar = reg.Register<std::string>(
+      "gpu", "readback_mode", std::string("auto"),
+      "Zero-copy UMA GPU-to-CPU readback mode: auto | none | fast | full");
+  g_cached_readback_mode.store(static_cast<std::uint8_t>(ParseReadbackMode(cvar.Get())),
+                               std::memory_order_relaxed);
+  if (!already_present || !g_readback_cvar_registered.load(std::memory_order_acquire)) {
     cvar.AddChangeCallback([](const xello::base::CVarSnapshot& snap) {
       if (const auto* s = std::get_if<std::string>(&snap.value)) {
         g_cached_readback_mode.store(static_cast<std::uint8_t>(ParseReadbackMode(*s)),
@@ -371,7 +359,7 @@ void RegisterReadbackModeCVar() {
       }
     });
     g_readback_cvar_registered.store(true, std::memory_order_release);
-  });
+  }
 }
 
 ReadbackMode ParseReadbackMode(std::string_view value) noexcept {
@@ -418,12 +406,16 @@ ReadbackMode GetConfiguredReadbackMode() noexcept {
   if (g_readback_cvar_registered.load(std::memory_order_acquire)) {
     return static_cast<ReadbackMode>(g_cached_readback_mode.load(std::memory_order_relaxed));
   }
-  const auto val =
-      xello::base::CVarRegistry::Instance().Get<std::string>(k_readback_mode_cvar_name);
-  if (!val.has_value()) {
+  try {
+    const auto val =
+        xello::base::CVarRegistry::Instance().Get<std::string>(k_readback_mode_cvar_name);
+    if (!val.has_value()) {
+      return ReadbackMode::kAuto;
+    }
+    return ParseReadbackMode(*val);
+  } catch (...) {
     return ReadbackMode::kAuto;
   }
-  return ParseReadbackMode(*val);
 }
 
 ReadbackMode ResolveEffectiveReadbackMode(ReadbackMode configured,
@@ -510,7 +502,8 @@ struct Metal4GraphicsSystem::Impl {
   id<MTLTexture> color_texture = nil;
   EdramActivePassInfo active_edram_pass{};
   std::array<std::uint32_t, 4U> active_pass_color_bases{};
-  std::uint32_t active_pass_depth_base = 1024U;
+  std::uint32_t active_pass_depth_base = 0U;
+  bool active_pass_depth_active = false;
   bool active_pass_is_rov = false;
 
   // Triple-buffered shared readback buffers (zero stall on OnSwap; coherent on ReadbackLastFrame).
@@ -794,11 +787,12 @@ struct Metal4GraphicsSystem::Impl {
     }
 
     const RbDepthInfo di = regs.rb_depth_info();
+    const bool depth_active = IsDepthStencilActive(regs);
     desc.depth_target = EdramSurfaceDesc{
-        .active = true,
+        .active = depth_active,
         .is_depth = true,
         .cleared_before_load = clear_depth,
-        .edram_base = (di.depth_base() != 0U) ? di.depth_base() : 1024U,
+        .edram_base = di.depth_base(),
         .pitch_pixels = pitch_px,
         .height_pixels = rt_height,
         .msaa_samples = msaa,
@@ -859,14 +853,16 @@ struct Metal4GraphicsSystem::Impl {
   }
 
   void MarkMemExportDirtyPagesLocked() noexcept {
-    if (memory == nullptr || !memory->IsInitialized()) {
-      return;
-    }
     for (std::uint32_t s = 0U; s < ucode::max_memexport_streams; ++s) {
       const ucode::MemExportDirtyRange range = ucode::ComputeMemExportDirtyRange(
           cached_fetch_layout.memexport_streams[s], static_cast<std::uint8_t>(s));
       if (range.size_bytes > 0U) {
-        memory->dirty_tracker().MarkRangeDirty(range.physical_base_bytes, range.size_bytes);
+        if (memory != nullptr && memory->IsInitialized()) {
+          memory->dirty_tracker().MarkRangeDirty(range.physical_base_bytes, range.size_bytes);
+        }
+        if (texture_cache.IsInitialized()) {
+          texture_cache.MarkGpuWrittenRange(range.physical_base_bytes, range.size_bytes);
+        }
       }
     }
   }
@@ -913,6 +909,18 @@ struct Metal4GraphicsSystem::Impl {
       return;
     }
 
+    // CRIT-04: Guarantee frame slot is active BEFORE allocating any transient view slots so
+    // BeginFrame() can never reset transient_view_slot_offset after Draw 1 binds textures!
+    if (!EnsureFrameActiveLocked()) {
+      return;
+    }
+    if (context.impl()->TransientViewSlotsRemaining() < 64U) {
+      (void)FlushFrameLocked(/*perform_readback=*/false, /*wait_for_gpu=*/false);
+      if (!EnsureFrameActiveLocked()) {
+        return;
+      }
+    }
+
     // Fast path probe: check whether any bound texture slot requires compute untiling.
     bool any_needs_compute = false;
     std::array<BoundTextureHandle, ucode::max_texture_bindings> bound{};
@@ -946,9 +954,12 @@ struct Metal4GraphicsSystem::Impl {
       id<MTL4ComputeCommandEncoder> comp_enc = [cmd_buf computeCommandEncoder];
       if (comp_enc != nil) {
         barrier_tracker.BeginEncoder(EncoderDomain::kCompute);
-        const BarrierRecord ram_barrier =
-            barrier_tracker.PlanReadBarrier(ResourceDomain::kGuestRam, GpuStage::kDispatch);
-        EmitBarrierOnEncoder(comp_enc, ram_barrier);
+        std::array<BarrierRecord, 2U> ram_barriers{};
+        const std::size_t ram_count = barrier_tracker.PlanReadBarriers(
+            ResourceDomain::kGuestRam, GpuStage::kDispatch, /*aliased_read=*/false, ram_barriers);
+        for (std::size_t bi = 0U; bi < ram_count; ++bi) {
+          EmitBarrierOnEncoder(comp_enc, ram_barriers[bi]);
+        }
 
         for (std::uint32_t slot = 0U; slot < ucode::max_texture_bindings; ++slot) {
           if (!slot_needs_compute[slot]) {
@@ -1068,7 +1079,8 @@ struct Metal4GraphicsSystem::Impl {
       return false;
     }
     const std::uint8_t mask = (active_ps_color_mask != 0U) ? active_ps_color_mask : 0x1U;
-    if ((mask & ~active_edram_pass.color_target_mask) != 0U) {
+    if ((static_cast<std::uint32_t>(mask) &
+         ~static_cast<std::uint32_t>(active_edram_pass.color_target_mask)) != 0U) {
       return false;
     }
     for (std::uint32_t i = 0U; i < 4U; ++i) {
@@ -1081,9 +1093,10 @@ struct Metal4GraphicsSystem::Impl {
       }
     }
     const RbDepthInfo di = regs.rb_depth_info();
-    const std::uint32_t eff_depth_base = (di.depth_base() != 0U) ? di.depth_base() : 1024U;
-    if (eff_depth_base != active_pass_depth_base ||
-        di.depth_format() != active_edram_pass.depth_format) {
+    const bool depth_active = IsDepthStencilActive(regs);
+    if (depth_active != active_pass_depth_active ||
+        (depth_active && (di.depth_base() != active_pass_depth_base ||
+                          di.depth_format() != active_edram_pass.depth_format))) {
       return false;
     }
     if (config.enable_tier_b_rov && edram_rov_engine.IsInitialized()) {
@@ -1116,20 +1129,32 @@ struct Metal4GraphicsSystem::Impl {
     const std::uint32_t pitch_px =
         (surf_info.surface_pitch() != 0U) ? surf_info.surface_pitch() : rt_width;
     const std::uint8_t color_mask = (active_ps_color_mask != 0U) ? active_ps_color_mask : 0x1U;
+    const RbDepthInfo di = regs.rb_depth_info();
+    const RbDepthControl dc = regs.rb_depth_control();
+    const bool depth_active = IsDepthStencilActive(regs);
+
+    // CRIT-06: Default Tier-A eDRAM backing textures to persistent MTLStorageModePrivate so
+    // mid-frame pass breaks (texture uploads, constant ring flushes, depth resolves, Tier-A <->
+    // Tier-B transitions) never destroy framebuffer or Z-buffer contents. Opt into zero-RAM
+    // MTLStorageModeMemoryless only when readback capture is explicitly disabled AND this is a
+    // fresh untextured single-pass clear with no persistent depth surface.
+    const bool allow_transient_memoryless = !config.enable_readback_capture &&
+                                            config.edram_config.prefer_memoryless_transient &&
+                                            !frame_cleared_color && !frame_cleared_depth &&
+                                            ((active_vs_texture_mask | active_ps_texture_mask) == 0U) &&
+                                            !depth_active;
 
     EdramRenderPassRequest pass_req{};
     pass_req.width = rt_width;
     pass_req.height = rt_height;
     pass_req.msaa_samples = msaa;
-    pass_req.transient_color = (msaa != MsaaSamples::k1X) || !config.enable_readback_capture;
-    pass_req.transient_depth = (msaa != MsaaSamples::k1X) || !config.enable_readback_capture;
+    pass_req.transient_color = allow_transient_memoryless;
+    pass_req.transient_depth = allow_transient_memoryless;
     pass_req.enable_depth_stencil = true;
     pass_req.clear_depth = !frame_cleared_depth;
     pass_req.clear_stencil = !frame_cleared_depth;
     pass_req.force_tier_a = force_tier_a || !config.enable_tier_b_rov;
 
-    const RbDepthInfo di = regs.rb_depth_info();
-    const RbDepthControl dc = regs.rb_depth_control();
     const RbDepthClearValue dcv = regs.rb_depth_clear_value();
     if (dcv.raw != 0U) {
       pass_req.clear_depth_value = (di.depth_format() == DepthRenderTargetFormat::kD24FS8)
@@ -1167,10 +1192,11 @@ struct Metal4GraphicsSystem::Impl {
       };
     }
 
-    const std::uint32_t eff_depth_base = (di.depth_base() != 0U) ? di.depth_base() : 1024U;
+    const std::uint32_t eff_depth_base = di.depth_base();
     active_pass_depth_base = eff_depth_base;
+    active_pass_depth_active = depth_active;
     pass_req.pass_desc.depth_target = EdramSurfaceDesc{
-        .active = true,
+        .active = depth_active,
         .is_depth = true,
         .cleared_before_load = pass_req.clear_depth,
         .edram_base = eff_depth_base,
@@ -1213,14 +1239,24 @@ struct Metal4GraphicsSystem::Impl {
       EmitBarrierOnEncoder(active_render_encoder, rt_barrier);
     }
 
-    // Emit any pending consumer barrier if prior compute/blit wrote to guest RAM or textures.
-    const BarrierRecord ram_barrier = barrier_tracker.PlanReadBarrier(
-        ResourceDomain::kGuestRam, GpuStage::kVertex | GpuStage::kFragment);
-    EmitBarrierOnEncoder(active_render_encoder, ram_barrier);
+    // Emit any pending consumer barriers if prior compute/blit wrote to guest RAM or textures.
+    std::array<BarrierRecord, 2U> ram_barriers{};
+    const std::size_t ram_count = barrier_tracker.PlanReadBarriers(
+        ResourceDomain::kGuestRam,
+        GpuStage::kVertex | GpuStage::kFragment | GpuStage::kObject | GpuStage::kMesh,
+        /*aliased_read=*/false, ram_barriers);
+    for (std::size_t bi = 0U; bi < ram_count; ++bi) {
+      EmitBarrierOnEncoder(active_render_encoder, ram_barriers[bi]);
+    }
 
-    const BarrierRecord tex_barrier = barrier_tracker.PlanReadBarrier(
-        ResourceDomain::kTextureCache, GpuStage::kVertex | GpuStage::kFragment);
-    EmitBarrierOnEncoder(active_render_encoder, tex_barrier);
+    std::array<BarrierRecord, 2U> tex_barriers{};
+    const std::size_t tex_count = barrier_tracker.PlanReadBarriers(
+        ResourceDomain::kTextureCache,
+        GpuStage::kVertex | GpuStage::kFragment | GpuStage::kObject | GpuStage::kMesh,
+        /*aliased_read=*/false, tex_barriers);
+    for (std::size_t bi = 0U; bi < tex_count; ++bi) {
+      EmitBarrierOnEncoder(active_render_encoder, tex_barriers[bi]);
+    }
 
     // Bind reusable argument tables & identity color attachment map once per render pass.
     [active_render_encoder setArgumentTable:context.impl()->vertex_argument_table
@@ -1242,6 +1278,79 @@ struct Metal4GraphicsSystem::Impl {
     state_force_rebind = true;
     argument_tables_dirty = false;
     depth_bounds_dirty = false;
+    return true;
+  }
+
+  // Reopens a persistent Tier-A render pass with MTLLoadActionLoad so an on-chip Tile Shader color
+  // resolve can execute even if active_render_encoder was previously closed (e.g. by a depth
+  // resolve, mid-frame texture upload, or constant-ring flush).
+  bool ReopenTierARenderEncoderForResolveLocked(const ResolveInfo& info) {
+    if (active_render_encoder != nil) {
+      return true;
+    }
+    if (!EnsureFrameActiveLocked()) {
+      return false;
+    }
+
+    const std::uint32_t rt_idx = info.copy_control.copy_src_select() & 3U;
+    const MsaaSamples msaa = info.surface_info.msaa_samples();
+    const std::uint32_t pitch_px =
+        (info.surface_info.surface_pitch() != 0U) ? info.surface_info.surface_pitch() : rt_width;
+
+    EdramRenderPassRequest pass_req{};
+    pass_req.width = rt_width;
+    pass_req.height = rt_height;
+    pass_req.msaa_samples = msaa;
+    pass_req.transient_color = false;
+    pass_req.transient_depth = false;
+    pass_req.enable_depth_stencil = false;
+    pass_req.clear_color.fill(false);
+    pass_req.clear_depth = false;
+    pass_req.clear_stencil = false;
+    pass_req.force_tier_a = true;
+
+    active_pass_color_bases.fill(0U);
+    active_pass_color_bases[rt_idx] = info.source_color_info.color_base();
+    pass_req.pass_desc.color_targets[rt_idx] = EdramSurfaceDesc{
+        .active = true,
+        .is_depth = false,
+        .cleared_before_load = false,
+        .edram_base = info.source_color_info.color_base(),
+        .pitch_pixels = pitch_px,
+        .height_pixels = rt_height,
+        .msaa_samples = msaa,
+        .color_format = info.source_color_info.color_format(),
+    };
+    pass_req.pass_desc.depth_target.active = false;
+
+    if (!edram_manager.PrepareRenderPass(pass_req, &active_edram_pass)) {
+      return false;
+    }
+    SyncTierPolicyStatsLocked();
+
+    id<MTL4CommandBuffer> cmd_buf = context.impl()->ActiveCommandBuffer();
+    MTL4RenderPassDescriptor* rp_desc = GetEdramRenderPassDescriptor(edram_manager);
+    active_render_encoder = [cmd_buf renderCommandEncoderWithDescriptor:rp_desc];
+    if (active_render_encoder == nil) {
+      return false;
+    }
+
+    active_pass_is_rov = false;
+    color_texture = GetEdramActiveColorTexture(edram_manager, 0U);
+    barrier_tracker.BeginEncoder(EncoderDomain::kRender);
+    std::array<BarrierRecord, 2U> rt_barriers{};
+    const std::size_t rt_count = barrier_tracker.PlanReadBarriers(
+        ResourceDomain::kRenderTarget, GpuStage::kTile | GpuStage::kFragment,
+        /*aliased_read=*/true, rt_barriers);
+    for (std::size_t bi = 0U; bi < rt_count; ++bi) {
+      EmitBarrierOnEncoder(active_render_encoder, rt_barriers[bi]);
+    }
+    [active_render_encoder setColorAttachmentMap:color_attachment_map];
+    last_bound_pso = nil;
+    last_bound_dss = nil;
+    last_dss_key = 0xFFFFFFFFU;
+    state_force_rebind = true;
+    argument_tables_dirty = true;
     return true;
   }
 
@@ -1530,8 +1639,8 @@ struct Metal4GraphicsSystem::Impl {
 
     if (is_tess) {
       const std::uint32_t hos_cntl = regs.Read(Register::kVgtHosCntl);
-      const float min_lvl = std::bit_cast<float>(regs.Read(Register::kVgtHosMinTessLevel));
-      const float max_lvl = std::bit_cast<float>(regs.Read(Register::kVgtHosMaxTessLevel));
+      const auto min_lvl = std::bit_cast<float>(regs.Read(Register::kVgtHosMinTessLevel));
+      const auto max_lvl = std::bit_cast<float>(regs.Read(Register::kVgtHosMaxTessLevel));
       const float eff_min = (std::isfinite(min_lvl) && min_lvl >= 1.0F) ? min_lvl : 1.0F;
       const float eff_max = (std::isfinite(max_lvl) && max_lvl >= eff_min) ? max_lvl : 16.0F;
 
@@ -1899,6 +2008,8 @@ bool Metal4GraphicsSystem::Initialize(xello::memory::Memory* memory) {
     impl_->context.Shutdown();
     return false;
   }
+  impl_->edram_manager.AttachTextureCache(&impl_->texture_cache);
+  impl_->edram_rov_engine.AttachTextureCache(&impl_->texture_cache);
 
   @autoreleasepool {
     impl_->color_attachment_map = [[MTLLogicalToPhysicalColorAttachmentMap alloc] init];
@@ -2079,6 +2190,8 @@ SwapEventInfo Metal4GraphicsSystem::Swap(std::uint32_t frontbuffer_ptr, std::uin
   }
 
   // If PM4_XE_SWAP did not already flush the pending draws, flush them now.
+  std::uint32_t eff_w = width;
+  std::uint32_t eff_h = height;
   {
     std::scoped_lock lock(impl_->render_mutex);
     if (impl_->context.IsFrameActive() || impl_->color_dirty_for_readback ||
@@ -2088,11 +2201,15 @@ SwapEventInfo Metal4GraphicsSystem::Swap(std::uint32_t frontbuffer_ptr, std::uin
       impl_->frame_cleared_depth = false;
       impl_->swapped_since_last_draw = true;
     }
+    if (eff_w == 0U) {
+      eff_w = impl_->rt_width;
+    }
+    if (eff_h == 0U) {
+      eff_h = impl_->rt_height;
+    }
   }
 
   const std::uint64_t next_count = impl_->swap_count.fetch_add(1U, std::memory_order_acq_rel) + 1U;
-  const std::uint32_t eff_w = (width > 0U) ? width : impl_->rt_width;
-  const std::uint32_t eff_h = (height > 0U) ? height : impl_->rt_height;
   const SwapEventInfo info{
       .frontbuffer_ptr = frontbuffer_ptr,
       .frontbuffer_width = eff_w,
@@ -2207,6 +2324,11 @@ void Metal4GraphicsSystem::OnDraw(const DrawCallInfo& info) {
   }
 
   std::scoped_lock lock(impl_->render_mutex);
+  // CRIT-04: Guarantee frame slot is active before any texture/mesh/constant transient view
+  // allocation so BeginFrame() can never reset transient_view_slot_offset after Draw 1 binds!
+  if (!impl_->EnsureFrameActiveLocked()) {
+    return;
+  }
   RegisterFile& regs = impl_->command_processor->register_file();
 
   // Route kRectangleList, kQuadList, sized kPointList, and kTrianglePatch/kQuadPatch/kLinePatch
@@ -2325,6 +2447,12 @@ void Metal4GraphicsSystem::OnDraw(const DrawCallInfo& info) {
   if (!impl_->UploadDirtyConstantsLocked(regs, dirty_flags, info.base_vertex)) {
     // Ring slice exhausted mid-frame: flush and retry in the next frame slot cleanly.
     (void)impl_->FlushFrameLocked(/*perform_readback=*/false, /*wait_for_gpu=*/false);
+    if (!impl_->EnsureFrameActiveLocked()) {
+      return;
+    }
+    if ((impl_->active_vs_texture_mask | impl_->active_ps_texture_mask) != 0U) {
+      impl_->BindTexturesBeforeRenderPassLocked(regs);
+    }
     if (!impl_->EnsureRenderEncoderLocked(regs)) {
       return;
     }
@@ -2425,7 +2553,7 @@ void Metal4GraphicsSystem::OnDraw(const DrawCallInfo& info) {
     const std::size_t total_idx_bytes = static_cast<std::size_t>(info.index_count) * elem_bytes;
 
     MTLGPUAddress index_gpu_addr = 0U;
-    NSUInteger index_buf_len = static_cast<NSUInteger>(total_idx_bytes);
+    auto index_buf_len = static_cast<NSUInteger>(total_idx_bytes);
 
     if (info.index_source == IndexSource::kDma && info.index_endian == Endian::kNone &&
         impl_->context.HasGuestRamBuffer() &&
@@ -2510,11 +2638,21 @@ void Metal4GraphicsSystem::OnDraw(const DrawCallInfo& info) {
         (impl_->active_ps_uses_memexport ? GpuStage::kFragment : GpuStage::kNone);
     impl_->barrier_tracker.RecordWrite(ResourceDomain::kGuestRam, prod_stages,
                                        /*resource_aliased=*/true);
+    // CRIT-03: Emit an intra-encoder barrier so subsequent draws inside the SAME render pass see
+    // MEMEXPORT writes to guestRAMBuffer, plus a queue-level producer barrier for subsequent
+    // render/compute/blit encoders.
+    [impl_->active_render_encoder
+        barrierAfterEncoderStages:ToMtlStages(prod_stages)
+              beforeEncoderStages:(MTLStageVertex | MTLStageFragment | MTLStageObject |
+                                   MTLStageMesh)
+                visibilityOptions:(MTL4VisibilityOptionDevice |
+                                   MTL4VisibilityOptionResourceAlias)];
     if (impl_->active_vs_memexport_info.requires_device_alias_barrier ||
         impl_->active_ps_memexport_info.requires_device_alias_barrier) {
       const BarrierRecord prod = impl_->barrier_tracker.PlanProducerBarrier(
           ResourceDomain::kGuestRam, prod_stages,
-          GpuStage::kVertex | GpuStage::kFragment | GpuStage::kDispatch | GpuStage::kBlit,
+          GpuStage::kVertex | GpuStage::kFragment | GpuStage::kDispatch | GpuStage::kBlit |
+              GpuStage::kObject | GpuStage::kMesh,
           BarrierVisibility::kDeviceAndAlias);
       EmitBarrierOnEncoder(impl_->active_render_encoder, prod);
       if (!prod.IsNoOp()) {
@@ -2575,9 +2713,7 @@ void Metal4GraphicsSystem::OnResolve(const ResolveInfo& info) {
         if (do_depth_clear) {
           clr.clear_depth = true;
           clr.clear_stencil = true;
-          clr.depth_edram_base = (info.source_depth_info.depth_base() != 0U)
-                                     ? info.source_depth_info.depth_base()
-                                     : 1024U;
+          clr.depth_edram_base = info.source_depth_info.depth_base();
           clr.depth_format = info.source_depth_info.depth_format();
           clr.clear_depth_value =
               (clr.depth_format == DepthRenderTargetFormat::kD24FS8)
@@ -2607,8 +2743,7 @@ void Metal4GraphicsSystem::OnResolve(const ResolveInfo& info) {
       EdramSurfaceDesc surf{};
       surf.active = true;
       surf.is_depth = true;
-      surf.edram_base =
-          (info.source_depth_info.depth_base() != 0U) ? info.source_depth_info.depth_base() : 1024U;
+      surf.edram_base = info.source_depth_info.depth_base();
       surf.pitch_pixels = impl_->rt_width;
       surf.height_pixels = impl_->rt_height;
       surf.msaa_samples = info.surface_info.msaa_samples();
@@ -2745,21 +2880,45 @@ void Metal4GraphicsSystem::OnResolve(const ResolveInfo& info) {
         impl_->frame_cleared_depth = false;
       }
     }
+    if (info.copy_control.color_clear_enable()) {
+      EdramSurfaceDesc surf{};
+      surf.active = true;
+      surf.is_depth = false;
+      surf.edram_base = info.source_color_info.color_base();
+      surf.pitch_pixels = impl_->rt_width;
+      surf.height_pixels = impl_->rt_height;
+      surf.msaa_samples = info.surface_info.msaa_samples();
+      surf.color_format = info.source_color_info.color_format();
+      notify_clear_surface(surf);
+      impl_->frame_cleared_color = false;
+    }
     finalize_readback_sync(dispatched);
     return;
   }
 
-  // On-chip Tile Shader color resolve straight from Apple Silicon Tile Memory into guestRAMBuffer.
+  // CRIT-06: On-chip Tile Shader color resolve straight from Apple Silicon Tile Memory into
+  // guestRAMBuffer. If active_render_encoder was previously closed (e.g., by a preceding depth
+  // resolve or mid-frame texture upload), reopen a persistent MTLLoadActionLoad Tier-A render pass
+  // instead of silently dropping the color resolve!
   bool resolved_in_tile = false;
-  if (impl_->active_render_encoder != nil && impl_->context.HasGuestRamBuffer() && has_copy) {
-    const EdramColorResolveRequest creq =
-        EdramManager::BuildColorResolveRequest(info, impl_->rt_width, impl_->rt_height);
-    if (DispatchEdramTileColorResolve(impl_->edram_manager, impl_->active_render_encoder, creq,
-                                      &impl_->barrier_tracker)) {
-      resolved_in_tile = true;
-      // Tile shader replaced the bound render pipeline on the active encoder.
-      impl_->last_bound_pso = nil;
-      impl_->argument_tables_dirty = true;
+  if (impl_->context.HasGuestRamBuffer() && has_copy) {
+    const bool reopened_for_resolve = (impl_->active_render_encoder == nil);
+    if (reopened_for_resolve) {
+      (void)impl_->ReopenTierARenderEncoderForResolveLocked(info);
+    }
+    if (impl_->active_render_encoder != nil) {
+      const EdramColorResolveRequest creq =
+          EdramManager::BuildColorResolveRequest(info, impl_->rt_width, impl_->rt_height);
+      if (DispatchEdramTileColorResolve(impl_->edram_manager, impl_->active_render_encoder, creq,
+                                        &impl_->barrier_tracker)) {
+        resolved_in_tile = true;
+        // Tile shader replaced the bound render pipeline on the active encoder.
+        impl_->last_bound_pso = nil;
+        impl_->argument_tables_dirty = true;
+      }
+      if (reopened_for_resolve) {
+        impl_->EndRenderEncoderLocked();
+      }
     }
   }
 
@@ -2777,6 +2936,18 @@ void Metal4GraphicsSystem::OnResolve(const ResolveInfo& info) {
       impl_->EndRenderEncoderLocked();
       impl_->frame_cleared_color = false;
     }
+  }
+  if (info.copy_control.depth_clear_enable()) {
+    EdramSurfaceDesc surf{};
+    surf.active = true;
+    surf.is_depth = true;
+    surf.edram_base = info.source_depth_info.depth_base();
+    surf.pitch_pixels = impl_->rt_width;
+    surf.height_pixels = impl_->rt_height;
+    surf.msaa_samples = info.surface_info.msaa_samples();
+    surf.depth_format = info.source_depth_info.depth_format();
+    notify_clear_surface(surf);
+    impl_->frame_cleared_depth = false;
   }
   finalize_readback_sync(resolved_in_tile);
 }
@@ -3312,46 +3483,50 @@ bool Metal4GraphicsSystem::WaitUntilIdle(std::uint64_t timeout_ms) {
 
 Metal4GraphicsStats Metal4GraphicsSystem::Stats() const noexcept {
   Metal4GraphicsStats stats{};
-  stats.draws_executed = impl_->draws_executed.load(std::memory_order_relaxed);
-  stats.indexed_draws_zero_copy = impl_->indexed_draws_zero_copy.load(std::memory_order_relaxed);
-  stats.indexed_draws_staged = impl_->indexed_draws_staged.load(std::memory_order_relaxed);
-  stats.non_indexed_draws = impl_->non_indexed_draws.load(std::memory_order_relaxed);
-  stats.converted_primitive_draws =
-      impl_->converted_primitive_draws.load(std::memory_order_relaxed);
-  stats.rgb_vfetch_views_stamped = impl_->rgb_vfetch_views_stamped.load(std::memory_order_relaxed);
-  stats.resolves_executed = impl_->resolves_executed.load(std::memory_order_relaxed);
-  stats.swaps_committed = impl_->swaps_committed.load(std::memory_order_relaxed);
-  stats.memory_writes = impl_->memory_writes.load(std::memory_order_relaxed);
-  stats.event_writes = impl_->event_writes.load(std::memory_order_relaxed);
-  stats.shader_loads = impl_->shader_loads.load(std::memory_order_relaxed);
-  stats.tier_a_passes = impl_->tier_a_passes.load(std::memory_order_relaxed);
-  stats.tier_b_passes = impl_->tier_b_passes.load(std::memory_order_relaxed);
-  stats.tier_escalations = impl_->tier_escalations.load(std::memory_order_relaxed);
-  stats.tier_deescalations = impl_->tier_deescalations.load(std::memory_order_relaxed);
-  stats.mesh_shader_draws = impl_->mesh_shader_draws.load(std::memory_order_relaxed);
-  stats.tess_draws = impl_->tess_draws.load(std::memory_order_relaxed);
-  stats.memexport_draws = impl_->memexport_draws.load(std::memory_order_relaxed);
-  stats.memexport_barriers = impl_->memexport_barriers.load(std::memory_order_relaxed);
-  stats.memexport_shared_events = impl_->memexport_shared_events.load(std::memory_order_relaxed);
-  stats.context = impl_->context.Stats();
-  stats.barriers = impl_->barrier_tracker.Stats();
-  stats.pipelines = impl_->pipeline_cache.Stats();
-  stats.edram = impl_->edram_manager.Stats();
-  stats.edram_rov = impl_->edram_rov_engine.Stats();
-  stats.edram_tier_policy = impl_->edram_manager.tier_policy().Stats();
-  stats.tier_a_passes = stats.edram_tier_policy.tier_a_passes;
-  stats.tier_b_passes = stats.edram_tier_policy.tier_b_passes;
-  stats.tier_escalations = stats.edram_tier_policy.escalations_to_tier_b;
-  stats.tier_deescalations = stats.edram_tier_policy.deescalations_to_tier_a;
-  stats.readback_fast_resolves = impl_->readback_fast_resolves.load(std::memory_order_relaxed);
-  stats.readback_full_resolves = impl_->readback_full_resolves.load(std::memory_order_relaxed);
-  stats.readback_skipped_resolves =
-      impl_->readback_skipped_resolves.load(std::memory_order_relaxed);
-  stats.effective_readback_mode = impl_->EffectiveReadbackMode();
-  stats.mesh_pipeline = impl_->mesh_pipeline_manager.Stats();
-  stats.textures = impl_->texture_cache.Stats();
-  stats.metalfx = impl_->metalfx_presenter.Stats();
-  stats.display_link = impl_->display_link.Stats();
+  {
+    std::scoped_lock render_lock(impl_->render_mutex);
+    stats.draws_executed = impl_->draws_executed.load(std::memory_order_relaxed);
+    stats.indexed_draws_zero_copy = impl_->indexed_draws_zero_copy.load(std::memory_order_relaxed);
+    stats.indexed_draws_staged = impl_->indexed_draws_staged.load(std::memory_order_relaxed);
+    stats.non_indexed_draws = impl_->non_indexed_draws.load(std::memory_order_relaxed);
+    stats.converted_primitive_draws =
+        impl_->converted_primitive_draws.load(std::memory_order_relaxed);
+    stats.rgb_vfetch_views_stamped =
+        impl_->rgb_vfetch_views_stamped.load(std::memory_order_relaxed);
+    stats.resolves_executed = impl_->resolves_executed.load(std::memory_order_relaxed);
+    stats.swaps_committed = impl_->swaps_committed.load(std::memory_order_relaxed);
+    stats.memory_writes = impl_->memory_writes.load(std::memory_order_relaxed);
+    stats.event_writes = impl_->event_writes.load(std::memory_order_relaxed);
+    stats.shader_loads = impl_->shader_loads.load(std::memory_order_relaxed);
+    stats.tier_a_passes = impl_->tier_a_passes.load(std::memory_order_relaxed);
+    stats.tier_b_passes = impl_->tier_b_passes.load(std::memory_order_relaxed);
+    stats.tier_escalations = impl_->tier_escalations.load(std::memory_order_relaxed);
+    stats.tier_deescalations = impl_->tier_deescalations.load(std::memory_order_relaxed);
+    stats.mesh_shader_draws = impl_->mesh_shader_draws.load(std::memory_order_relaxed);
+    stats.tess_draws = impl_->tess_draws.load(std::memory_order_relaxed);
+    stats.memexport_draws = impl_->memexport_draws.load(std::memory_order_relaxed);
+    stats.memexport_barriers = impl_->memexport_barriers.load(std::memory_order_relaxed);
+    stats.memexport_shared_events = impl_->memexport_shared_events.load(std::memory_order_relaxed);
+    stats.context = impl_->context.Stats();
+    stats.barriers = impl_->barrier_tracker.Stats();
+    stats.pipelines = impl_->pipeline_cache.Stats();
+    stats.edram = impl_->edram_manager.Stats();
+    stats.edram_rov = impl_->edram_rov_engine.Stats();
+    stats.edram_tier_policy = impl_->edram_manager.tier_policy().Stats();
+    stats.tier_a_passes = stats.edram_tier_policy.tier_a_passes;
+    stats.tier_b_passes = stats.edram_tier_policy.tier_b_passes;
+    stats.tier_escalations = stats.edram_tier_policy.escalations_to_tier_b;
+    stats.tier_deescalations = stats.edram_tier_policy.deescalations_to_tier_a;
+    stats.readback_fast_resolves = impl_->readback_fast_resolves.load(std::memory_order_relaxed);
+    stats.readback_full_resolves = impl_->readback_full_resolves.load(std::memory_order_relaxed);
+    stats.readback_skipped_resolves =
+        impl_->readback_skipped_resolves.load(std::memory_order_relaxed);
+    stats.effective_readback_mode = impl_->EffectiveReadbackMode();
+    stats.mesh_pipeline = impl_->mesh_pipeline_manager.Stats();
+    stats.textures = impl_->texture_cache.Stats();
+    stats.metalfx = impl_->metalfx_presenter.Stats();
+    stats.display_link = impl_->display_link.Stats();
+  }
   const ResolvedDisplayLayerConfig resolved_layer = impl_->display_link.LayerConfig();
   {
     std::scoped_lock lock(impl_->state_mutex);

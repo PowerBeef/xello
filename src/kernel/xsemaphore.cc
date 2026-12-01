@@ -46,6 +46,16 @@ std::int32_t XSemaphore::current_count() const noexcept {
   return count_;
 }
 
+std::uint32_t XSemaphore::SignalForWaitLocked() noexcept {
+  const std::int64_t next = static_cast<std::int64_t>(count_) + 1;
+  if (next > maximum_count_) {
+    return x_status_semaphore_limit_exceeded;
+  }
+  count_ = static_cast<std::int32_t>(next);
+  wait_coordinator().NotifyAllLocked();
+  return x_status_success;
+}
+
 bool XSemaphore::IsSignaledLocked(std::uint32_t /*waiter_thread_id*/, bool /*entered_wait*/,
                                   std::uint64_t /*wait_start_pulse_epoch*/) const noexcept {
   return count_ > 0;

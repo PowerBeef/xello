@@ -7,6 +7,7 @@
 #include <array>
 #include <cstdint>
 #include <format>
+#include <optional>
 #include <set>
 #include <string>
 #include <tuple>
@@ -555,9 +556,357 @@ std::uint32_t FindMatchingLoopEnd(const std::vector<ControlFlowInstruction>& cfs
   return end_cf;
 }
 
-void LiftCfRange(LiftContext& ctx, std::uint32_t start_cf, std::uint32_t end_cf,
-                 ShaderBlock& out_block, bool stop_on_return) {
+bool RangeNeedsStateMachine(const std::vector<ControlFlowInstruction>& cfs, std::uint32_t start_cf,
+                            std::uint32_t end_cf, bool stop_on_return, std::uint32_t nesting_depth,
+                            std::optional<std::uint32_t> active_loop_end_cf) {
+  std::uint32_t i = start_cf;
+  while (i < end_cf && i < cfs.size()) {
+    const ControlFlowInstruction& cf = cfs[i];
+    switch (cf.opcode) {
+      case ControlFlowOpcode::kNop:
+      case ControlFlowOpcode::kMarkVsFetchDone:
+      case ControlFlowOpcode::kAlloc:
+      case ControlFlowOpcode::kCondCall:
+      case ControlFlowOpcode::kLoopEnd:
+        ++i;
+        break;
+
+      case ControlFlowOpcode::kExec:
+      case ControlFlowOpcode::kExecEnd:
+        if (IsControlFlowEnd(cf.opcode)) {
+          return false;
+        }
+        ++i;
+        break;
+
+      case ControlFlowOpcode::kCondExec:
+      case ControlFlowOpcode::kCondExecEnd: {
+        bool ended = IsControlFlowEnd(cf.opcode);
+        if (!ended && i + 1U < end_cf && IsControlFlowCondExec(cfs[i + 1U].opcode) &&
+            cfs[i + 1U].bool_addr == cf.bool_addr && cfs[i + 1U].condition != cf.condition) {
+          ++i;
+          ended = IsControlFlowEnd(cfs[i].opcode);
+        }
+        if (ended) {
+          return false;
+        }
+        ++i;
+        break;
+      }
+
+      case ControlFlowOpcode::kCondExecPred:
+      case ControlFlowOpcode::kCondExecPredEnd:
+      case ControlFlowOpcode::kCondExecPredClean:
+      case ControlFlowOpcode::kCondExecPredCleanEnd: {
+        bool ended = IsControlFlowEnd(cf.opcode);
+        if (cf.opcode == ControlFlowOpcode::kCondExecPredClean && !ended && i + 1U < end_cf &&
+            IsControlFlowPredicatedExec(cfs[i + 1U].opcode) &&
+            cfs[i + 1U].condition != cf.condition) {
+          ++i;
+          ended = IsControlFlowEnd(cfs[i].opcode);
+        }
+        if (ended) {
+          return false;
+        }
+        ++i;
+        break;
+      }
+
+      case ControlFlowOpcode::kLoopStart: {
+        const std::uint32_t loop_end_idx = FindMatchingLoopEnd(cfs, i, end_cf);
+        if (loop_end_idx < end_cf) {
+          if (RangeNeedsStateMachine(cfs, i + 1U, loop_end_idx, stop_on_return, nesting_depth + 1U,
+                                     loop_end_idx)) {
+            return true;
+          }
+          i = loop_end_idx + 1U;
+        } else {
+          return RangeNeedsStateMachine(cfs, i + 1U, end_cf, stop_on_return, nesting_depth + 1U,
+                                        std::nullopt);
+        }
+        break;
+      }
+
+      case ControlFlowOpcode::kCondJmp: {
+        const std::uint32_t target = cf.address;
+        if (active_loop_end_cf.has_value() &&
+            (target == *active_loop_end_cf || target == *active_loop_end_cf + 1U)) {
+          ++i;
+          break;
+        }
+        if (cf.is_unconditional) {
+          if (target > i && target <= end_cf) {
+            i = target;
+            continue;
+          }
+          return true;
+        }
+        if (target > i + 1U && target <= end_cf) {
+          const std::uint32_t pre_target = target - 1U;
+          if (pre_target > i && cfs[pre_target].opcode == ControlFlowOpcode::kCondJmp &&
+              cfs[pre_target].is_unconditional && cfs[pre_target].address > target &&
+              cfs[pre_target].address <= end_cf) {
+            const std::uint32_t merge_cf = cfs[pre_target].address;
+            if (RangeNeedsStateMachine(cfs, i + 1U, pre_target, stop_on_return, nesting_depth + 1U,
+                                       active_loop_end_cf) ||
+                RangeNeedsStateMachine(cfs, target, merge_cf, stop_on_return, nesting_depth + 1U,
+                                       active_loop_end_cf)) {
+              return true;
+            }
+            i = merge_cf;
+          } else {
+            if (RangeNeedsStateMachine(cfs, i + 1U, target, stop_on_return, nesting_depth + 1U,
+                                       active_loop_end_cf)) {
+              return true;
+            }
+            i = target;
+          }
+          continue;
+        }
+        return true;
+      }
+
+      case ControlFlowOpcode::kReturn:
+        if (stop_on_return && nesting_depth == 0U) {
+          return false;
+        }
+        ++i;
+        break;
+    }
+  }
+  return false;
+}
+
+void LiftCfStateMachine(LiftContext& ctx, std::uint32_t start_cf, std::uint32_t end_cf,
+                        ShaderBlock& out_block, bool stop_on_return) {
   const auto& cfs = ctx.decoded.cf_instructions;
+  const std::uint32_t limit = std::min<std::uint32_t>(end_cf, static_cast<std::uint32_t>(cfs.size()));
+  if (start_cf >= limit) {
+    return;
+  }
+
+  // Pair kLoopStart <-> kLoopEnd within [0, limit).
+  std::unordered_map<std::uint32_t, std::uint32_t> loop_pairs;
+  for (std::uint32_t idx = 0U; idx < limit; ++idx) {
+    if (cfs[idx].opcode == ControlFlowOpcode::kLoopStart) {
+      const std::uint32_t end_idx = FindMatchingLoopEnd(cfs, idx, limit);
+      if (end_idx < limit) {
+        loop_pairs[idx] = end_idx;
+        loop_pairs[end_idx] = idx;
+      }
+    }
+  }
+
+  // Collect all reachable CF indices starting from start_cf so unrelated subroutines are excluded.
+  std::set<std::uint32_t> reachable;
+  std::vector<std::uint32_t> worklist;
+  worklist.push_back(start_cf);
+  reachable.insert(start_cf);
+  auto enqueue = [&](std::uint32_t next) {
+    if (next < limit && reachable.insert(next).second) {
+      worklist.push_back(next);
+    }
+  };
+
+  while (!worklist.empty()) {
+    const std::uint32_t pc = worklist.back();
+    worklist.pop_back();
+    const ControlFlowInstruction& cf = cfs[pc];
+    switch (cf.opcode) {
+      case ControlFlowOpcode::kExecEnd:
+      case ControlFlowOpcode::kCondExecEnd:
+      case ControlFlowOpcode::kCondExecPredEnd:
+      case ControlFlowOpcode::kCondExecPredCleanEnd:
+        break;
+      case ControlFlowOpcode::kReturn:
+        if (!stop_on_return) {
+          enqueue(pc + 1U);
+        }
+        break;
+      case ControlFlowOpcode::kCondJmp:
+        enqueue(cf.address);
+        if (!cf.is_unconditional) {
+          enqueue(pc + 1U);
+        }
+        break;
+      case ControlFlowOpcode::kLoopStart:
+        enqueue(pc + 1U);
+        if (const auto it = loop_pairs.find(pc); it != loop_pairs.end()) {
+          enqueue(it->second + 1U);
+        }
+        break;
+      case ControlFlowOpcode::kLoopEnd:
+        enqueue(pc + 1U);
+        if (const auto it = loop_pairs.find(pc); it != loop_pairs.end()) {
+          enqueue(it->second + 1U);
+        }
+        break;
+      default:
+        enqueue(pc + 1U);
+        break;
+    }
+  }
+
+  ShaderStmt sm_stmt{};
+  sm_stmt.kind = ShaderStmtKind::kCfStateMachine;
+  sm_stmt.cf_state_machine.entry_cf_index = start_cf;
+  sm_stmt.cf_state_machine.exit_cf_index = limit;
+  sm_stmt.cf_state_machine.cases.reserve(reachable.size());
+
+  for (const std::uint32_t pc : reachable) {
+    const ControlFlowInstruction& cf = cfs[pc];
+    IrCfStateCase cf_case{};
+    cf_case.cf_index = pc;
+    cf_case.next_cf_index = pc + 1U;
+
+    switch (cf.opcode) {
+      case ControlFlowOpcode::kNop:
+      case ControlFlowOpcode::kMarkVsFetchDone:
+        break;
+
+      case ControlFlowOpcode::kAlloc:
+        if (ctx.active_memexport_has_writes) {
+          EmitMemExportCommit(ctx, cf_case.body, pc);
+        }
+        ctx.active_alloc = cf.alloc_type;
+        if (cf.alloc_type == AllocType::kMemory) {
+          ctx.in_memexport_alloc = true;
+          ctx.active_memexport_stream = AllocateNextFreeMemExportStream(ctx);
+          ctx.active_memexport_alloc_size =
+              static_cast<std::uint8_t>(std::min<std::uint8_t>(cf.alloc_size, 4U));
+          ctx.active_memexport_has_writes = false;
+        } else {
+          ctx.in_memexport_alloc = false;
+        }
+        break;
+
+      case ControlFlowOpcode::kExec:
+      case ControlFlowOpcode::kExecEnd:
+        LiftClause(pc, ctx, cf_case.body);
+        if (IsControlFlowEnd(cf.opcode)) {
+          if (ctx.active_memexport_has_writes) {
+            EmitMemExportCommit(ctx, cf_case.body, pc);
+          }
+          cf_case.ends_shader = true;
+        }
+        break;
+
+      case ControlFlowOpcode::kCondExec:
+      case ControlFlowOpcode::kCondExecEnd: {
+        ShaderStmt if_stmt{};
+        if_stmt.kind = ShaderStmtKind::kIf;
+        if_stmt.if_stmt.is_predicated = false;
+        if_stmt.if_stmt.bool_addr = cf.bool_addr;
+        if_stmt.if_stmt.expected_condition = cf.condition;
+        LiftClause(pc, ctx, if_stmt.if_stmt.then_stmts);
+        cf_case.body.stmts.push_back(std::move(if_stmt));
+        if (IsControlFlowEnd(cf.opcode)) {
+          if (ctx.active_memexport_has_writes) {
+            EmitMemExportCommit(ctx, cf_case.body, pc);
+          }
+          cf_case.ends_shader = true;
+        }
+        break;
+      }
+
+      case ControlFlowOpcode::kCondExecPred:
+      case ControlFlowOpcode::kCondExecPredEnd:
+      case ControlFlowOpcode::kCondExecPredClean:
+      case ControlFlowOpcode::kCondExecPredCleanEnd: {
+        ShaderStmt if_stmt{};
+        if_stmt.kind = ShaderStmtKind::kIf;
+        if_stmt.if_stmt.is_predicated = true;
+        if_stmt.if_stmt.expected_condition = cf.condition;
+        LiftClause(pc, ctx, if_stmt.if_stmt.then_stmts);
+        cf_case.body.stmts.push_back(std::move(if_stmt));
+        if (IsControlFlowEnd(cf.opcode)) {
+          if (ctx.active_memexport_has_writes) {
+            EmitMemExportCommit(ctx, cf_case.body, pc);
+          }
+          cf_case.ends_shader = true;
+        }
+        break;
+      }
+
+      case ControlFlowOpcode::kLoopStart:
+        cf_case.is_loop_start = true;
+        cf_case.loop_const_index = cf.loop_id;
+        cf_case.loop_is_repeat = cf.is_repeat;
+        if (const auto it = loop_pairs.find(pc); it != loop_pairs.end()) {
+          cf_case.loop_pair_cf_index = it->second;
+        } else {
+          cf_case.loop_pair_cf_index = limit;
+        }
+        break;
+
+      case ControlFlowOpcode::kLoopEnd:
+        cf_case.is_loop_end = true;
+        cf_case.loop_has_predicated_break = cf.is_predicated_break;
+        cf_case.loop_break_condition = cf.condition;
+        if (const auto it = loop_pairs.find(pc); it != loop_pairs.end()) {
+          cf_case.loop_pair_cf_index = it->second;
+        } else {
+          cf_case.loop_pair_cf_index = pc;
+        }
+        break;
+
+      case ControlFlowOpcode::kCondJmp:
+        cf_case.has_jump = true;
+        cf_case.jump = IrCfJumpEdge{
+            .is_unconditional = cf.is_unconditional,
+            .is_predicated = cf.is_predicated,
+            .bool_addr = cf.bool_addr,
+            .expected_condition = cf.condition,
+            .target_cf_index = (cf.address < limit) ? cf.address : limit,
+        };
+        break;
+
+      case ControlFlowOpcode::kCondCall: {
+        const std::uint32_t target = cf.address;
+        if (target < cfs.size()) {
+          if (ctx.seen_subroutines.insert(target).second) {
+            ctx.pending_subroutines.push_back(target);
+          }
+          ShaderStmt call{};
+          call.kind = ShaderStmtKind::kCall;
+          call.call_stmt.target_cf_index = target;
+          call.call_stmt.target_name = std::format("xenos_sub_{}", target);
+          call.call_stmt.is_unconditional = cf.is_unconditional;
+          call.call_stmt.is_predicated = cf.is_predicated;
+          call.call_stmt.bool_addr = cf.bool_addr;
+          call.call_stmt.expected_condition = cf.condition;
+          cf_case.body.stmts.push_back(std::move(call));
+        } else {
+          ctx.warnings.push_back(
+              std::format("CF[{}]: kCondCall target {} out of range.", pc, target));
+        }
+        break;
+      }
+
+      case ControlFlowOpcode::kReturn:
+        if (ctx.active_memexport_has_writes) {
+          EmitMemExportCommit(ctx, cf_case.body, pc);
+        }
+        cf_case.returns_subroutine = true;
+        break;
+    }
+
+    sm_stmt.cf_state_machine.cases.push_back(std::move(cf_case));
+  }
+
+  out_block.stmts.push_back(std::move(sm_stmt));
+}
+
+void LiftCfRange(LiftContext& ctx, std::uint32_t start_cf, std::uint32_t end_cf,
+                 ShaderBlock& out_block, bool stop_on_return, std::uint32_t nesting_depth = 0U,
+                 std::optional<std::uint32_t> active_loop_end_cf = std::nullopt) {
+  const auto& cfs = ctx.decoded.cf_instructions;
+  if (nesting_depth == 0U &&
+      RangeNeedsStateMachine(cfs, start_cf, end_cf, stop_on_return, 0U, std::nullopt)) {
+    LiftCfStateMachine(ctx, start_cf, end_cf, out_block, stop_on_return);
+    return;
+  }
+
   std::uint32_t i = start_cf;
 
   while (i < end_cf && i < cfs.size()) {
@@ -592,6 +941,11 @@ void LiftCfRange(LiftContext& ctx, std::uint32_t start_cf, std::uint32_t end_cf,
           if (ctx.active_memexport_has_writes) {
             EmitMemExportCommit(ctx, out_block, i);
           }
+          if (nesting_depth > 0U) {
+            ShaderStmt end_stmt{};
+            end_stmt.kind = ShaderStmtKind::kEndShader;
+            out_block.stmts.push_back(std::move(end_stmt));
+          }
           return;
         }
         ++i;
@@ -621,6 +975,11 @@ void LiftCfRange(LiftContext& ctx, std::uint32_t start_cf, std::uint32_t end_cf,
           if (ctx.active_memexport_has_writes) {
             EmitMemExportCommit(ctx, out_block, i);
           }
+          if (nesting_depth > 0U) {
+            ShaderStmt end_stmt{};
+            end_stmt.kind = ShaderStmtKind::kEndShader;
+            out_block.stmts.push_back(std::move(end_stmt));
+          }
           return;
         }
         ++i;
@@ -638,7 +997,10 @@ void LiftCfRange(LiftContext& ctx, std::uint32_t start_cf, std::uint32_t end_cf,
         LiftClause(i, ctx, if_stmt.if_stmt.then_stmts);
 
         bool ended = IsControlFlowEnd(cf.opcode);
-        if (!ended && i + 1U < end_cf && IsControlFlowPredicatedExec(cfs[i + 1U].opcode) &&
+        // Only fuse into if/else when the first clause is kCondExecPredClean (guaranteed not to
+        // modify p0). Non-clean kCondExecPred may mutate p0 via setp_*/setp_pop/setp_inv.
+        if (cf.opcode == ControlFlowOpcode::kCondExecPredClean && !ended && i + 1U < end_cf &&
+            IsControlFlowPredicatedExec(cfs[i + 1U].opcode) &&
             cfs[i + 1U].condition != cf.condition) {
           ++i;
           LiftClause(i, ctx, if_stmt.if_stmt.else_stmts);
@@ -649,6 +1011,11 @@ void LiftCfRange(LiftContext& ctx, std::uint32_t start_cf, std::uint32_t end_cf,
         if (ended) {
           if (ctx.active_memexport_has_writes) {
             EmitMemExportCommit(ctx, out_block, i);
+          }
+          if (nesting_depth > 0U) {
+            ShaderStmt end_stmt{};
+            end_stmt.kind = ShaderStmtKind::kEndShader;
+            out_block.stmts.push_back(std::move(end_stmt));
           }
           return;
         }
@@ -667,7 +1034,8 @@ void LiftCfRange(LiftContext& ctx, std::uint32_t start_cf, std::uint32_t end_cf,
           const auto& end_inst = cfs[loop_end_idx];
           loop_stmt.loop_stmt.has_predicated_break = end_inst.is_predicated_break;
           loop_stmt.loop_stmt.break_condition = end_inst.condition;
-          LiftCfRange(ctx, i + 1U, loop_end_idx, loop_stmt.loop_stmt.body, stop_on_return);
+          LiftCfRange(ctx, i + 1U, loop_end_idx, loop_stmt.loop_stmt.body, stop_on_return,
+                      nesting_depth + 1U, loop_end_idx);
           if (ctx.active_memexport_has_writes) {
             EmitMemExportCommit(ctx, loop_stmt.loop_stmt.body, loop_end_idx);
           }
@@ -675,7 +1043,8 @@ void LiftCfRange(LiftContext& ctx, std::uint32_t start_cf, std::uint32_t end_cf,
           i = loop_end_idx + 1U;
         } else {
           ctx.warnings.push_back(std::format("CF[{}]: kLoopStart without matching kLoopEnd.", i));
-          LiftCfRange(ctx, i + 1U, end_cf, loop_stmt.loop_stmt.body, stop_on_return);
+          LiftCfRange(ctx, i + 1U, end_cf, loop_stmt.loop_stmt.body, stop_on_return,
+                      nesting_depth + 1U, std::nullopt);
           if (ctx.active_memexport_has_writes) {
             EmitMemExportCommit(ctx, loop_stmt.loop_stmt.body, end_cf);
           }
@@ -693,6 +1062,27 @@ void LiftCfRange(LiftContext& ctx, std::uint32_t start_cf, std::uint32_t end_cf,
 
       case ControlFlowOpcode::kCondJmp: {
         const std::uint32_t target = cf.address;
+        // Structured loop continue (target == loop_end) or break (target == loop_end + 1).
+        if (active_loop_end_cf.has_value() &&
+            (target == *active_loop_end_cf || target == *active_loop_end_cf + 1U)) {
+          ShaderStmt flow_stmt{};
+          flow_stmt.kind =
+              (target == *active_loop_end_cf) ? ShaderStmtKind::kContinue : ShaderStmtKind::kBreak;
+          if (cf.is_unconditional) {
+            out_block.stmts.push_back(std::move(flow_stmt));
+          } else {
+            ShaderStmt if_stmt{};
+            if_stmt.kind = ShaderStmtKind::kIf;
+            if_stmt.if_stmt.is_predicated = cf.is_predicated;
+            if_stmt.if_stmt.bool_addr = cf.bool_addr;
+            if_stmt.if_stmt.expected_condition = cf.condition;
+            if_stmt.if_stmt.then_stmts.stmts.push_back(std::move(flow_stmt));
+            out_block.stmts.push_back(std::move(if_stmt));
+          }
+          ++i;
+          break;
+        }
+
         if (cf.is_unconditional) {
           if (target > i && target <= end_cf) {
             i = target;
@@ -717,12 +1107,15 @@ void LiftCfRange(LiftContext& ctx, std::uint32_t start_cf, std::uint32_t end_cf,
               cfs[pre_target].is_unconditional && cfs[pre_target].address > target &&
               cfs[pre_target].address <= end_cf) {
             const std::uint32_t merge_cf = cfs[pre_target].address;
-            LiftCfRange(ctx, i + 1U, pre_target, if_stmt.if_stmt.then_stmts, stop_on_return);
-            LiftCfRange(ctx, target, merge_cf, if_stmt.if_stmt.else_stmts, stop_on_return);
+            LiftCfRange(ctx, i + 1U, pre_target, if_stmt.if_stmt.then_stmts, stop_on_return,
+                        nesting_depth + 1U, active_loop_end_cf);
+            LiftCfRange(ctx, target, merge_cf, if_stmt.if_stmt.else_stmts, stop_on_return,
+                        nesting_depth + 1U, active_loop_end_cf);
             out_block.stmts.push_back(std::move(if_stmt));
             i = merge_cf;
           } else {
-            LiftCfRange(ctx, i + 1U, target, if_stmt.if_stmt.then_stmts, stop_on_return);
+            LiftCfRange(ctx, i + 1U, target, if_stmt.if_stmt.then_stmts, stop_on_return,
+                        nesting_depth + 1U, active_loop_end_cf);
             out_block.stmts.push_back(std::move(if_stmt));
             i = target;
           }
@@ -783,41 +1176,70 @@ struct TextureBindingRecord {
 
 struct MetadataCollector {
   ShaderMetadata meta{};
-  std::uint64_t written_gprs = 0ULL;  // Tracks GPRs written before read (detects PS inputs r0..r15)
+  // Tracks per-channel writes before read (detects PS interpolator inputs r0..r15 accurately even
+  // after partial-lane writes like `mov r0.w, c0.x`).
+  std::array<std::uint8_t, max_gpr_count> written_gpr_masks{};
   std::set<std::tuple<std::uint32_t, std::uint8_t, std::int32_t, std::uint8_t, bool, bool>>
       seen_vfetch;
   std::unordered_map<std::uint8_t, TextureBindingRecord> seen_tfetch;
 
-  void RecordGprRead(std::uint32_t reg, bool is_relative) noexcept {
+  [[nodiscard]] static std::uint8_t OperandReadMask(const IrOperand& op,
+                                                    std::uint8_t active_mask) noexcept {
+    std::uint8_t read_mask = 0U;
+    for (std::uint32_t i = 0U; i < 4U; ++i) {
+      if ((active_mask & (1U << i)) == 0U) {
+        continue;
+      }
+      const auto ch = static_cast<std::uint32_t>(op.swizzle.channels[i]);
+      if (ch < 4U) {
+        read_mask = static_cast<std::uint8_t>(read_mask | (1U << ch));
+      }
+    }
+    return read_mask;
+  }
+
+  void RecordGprRead(std::uint32_t reg, bool is_relative, std::uint8_t read_mask = 0xFU) noexcept {
     if (is_relative) {
       meta.uses_dynamic_indexing = true;
+      if (meta.shader_type == ShaderType::kPixel) {
+        for (std::uint32_t r = 0U; r < max_interpolators; ++r) {
+          if (written_gpr_masks[r] != 0xFU) {
+            meta.interpolator_mask =
+                static_cast<std::uint16_t>(meta.interpolator_mask | (1U << r));
+          }
+        }
+      }
     }
     if (reg < max_gpr_count) {
       meta.max_gpr_used = std::max(meta.max_gpr_used, reg + 1U);
       // In Xenos pixel shaders, interpolators arrive directly in r0..r15 at shader entry.
       if (meta.shader_type == ShaderType::kPixel && reg < max_interpolators &&
-          (written_gprs & (1ULL << reg)) == 0ULL) {
+          (static_cast<std::uint32_t>(read_mask) &
+           (~static_cast<std::uint32_t>(written_gpr_masks[reg]) & 0xFU)) != 0U) {
         meta.interpolator_mask = static_cast<std::uint16_t>(meta.interpolator_mask | (1U << reg));
       }
     }
   }
 
-  void RecordGprWrite(std::uint32_t reg, bool is_relative) noexcept {
+  void RecordGprWrite(std::uint32_t reg, bool is_relative,
+                      std::uint8_t write_mask = 0xFU) noexcept {
     if (is_relative) {
       meta.uses_dynamic_indexing = true;
+      return;
     }
     if (reg < max_gpr_count) {
       meta.max_gpr_used = std::max(meta.max_gpr_used, reg + 1U);
-      written_gprs |= (1ULL << reg);
+      written_gpr_masks[reg] =
+          static_cast<std::uint8_t>(written_gpr_masks[reg] | (write_mask & 0xFU));
     }
   }
 
-  void RecordOperand(const IrOperand& op) noexcept {
+  void RecordOperand(const IrOperand& op, std::uint8_t active_mask = 0xFU) noexcept {
     if (op.is_relative) {
       meta.uses_dynamic_indexing = true;
     }
     if (op.kind == IrOperandKind::kGpr) {
-      RecordGprRead(op.index, op.is_relative);
+      RecordGprRead(op.index, op.is_relative, OperandReadMask(op, active_mask));
     } else if (op.kind == IrOperandKind::kFloatConst) {
       meta.MarkFloatConstant(op.index);
     }
@@ -828,13 +1250,15 @@ struct MetadataCollector {
       switch (stmt.kind) {
         case ShaderStmtKind::kAlu: {
           const auto& alu = stmt.alu;
-          if (alu.pred_select == AluPredicateSelect::kEqual ||
-              alu.pred_select == AluPredicateSelect::kNotEqual) {
+          const bool predicated = alu.pred_select == AluPredicateSelect::kEqual ||
+                                  alu.pred_select == AluPredicateSelect::kNotEqual;
+          if (predicated) {
             meta.uses_predication = true;
           }
+          // Record reads for BOTH vector and scalar before writes (dual-issue semantics).
           if (alu.has_vector) {
             for (std::uint32_t i = 0U; i < alu.vector_operand_count; ++i) {
-              RecordOperand(alu.vector_operands[i]);
+              RecordOperand(alu.vector_operands[i], 0xFU);
             }
             if (IsAluVectorPredPush(alu.vector_opc)) {
               meta.uses_predication = true;
@@ -842,13 +1266,10 @@ struct MetadataCollector {
             if (alu.vector_opc == AluVectorOpcode::kMovA) {
               meta.uses_dynamic_indexing = true;
             }
-            if (alu.vector_writes_gpr) {
-              RecordGprWrite(alu.vector_dst_gpr, alu.vector_dst_rel);
-            }
           }
           if (alu.has_scalar) {
             for (std::uint32_t i = 0U; i < alu.scalar_operand_count; ++i) {
-              RecordOperand(alu.scalar_operands[i]);
+              RecordOperand(alu.scalar_operands[i], 0x1U);
             }
             if (IsAluScalarPredOp(alu.scalar_opc)) {
               meta.uses_predication = true;
@@ -857,8 +1278,19 @@ struct MetadataCollector {
                 alu.scalar_opc == AluScalarOpcode::kMovAFloor) {
               meta.uses_dynamic_indexing = true;
             }
-            if (alu.scalar_writes_gpr) {
-              RecordGprWrite(alu.scalar_dst_gpr, alu.scalar_dst_rel);
+          }
+          if (alu.has_vector && alu.vector_writes_gpr) {
+            if (!predicated) {
+              RecordGprWrite(alu.vector_dst_gpr, alu.vector_dst_rel, alu.vector_write_mask);
+            } else if (alu.vector_dst_gpr < max_gpr_count) {
+              meta.max_gpr_used = std::max(meta.max_gpr_used, alu.vector_dst_gpr + 1U);
+            }
+          }
+          if (alu.has_scalar && alu.scalar_writes_gpr) {
+            if (!predicated) {
+              RecordGprWrite(alu.scalar_dst_gpr, alu.scalar_dst_rel, alu.scalar_write_mask);
+            } else if (alu.scalar_dst_gpr < max_gpr_count) {
+              meta.max_gpr_used = std::max(meta.max_gpr_used, alu.scalar_dst_gpr + 1U);
             }
           }
           break;
@@ -869,8 +1301,15 @@ struct MetadataCollector {
           if (vf.pred_select) {
             meta.uses_predication = true;
           }
-          RecordGprRead(vf.src_reg, vf.src_reg_am);
-          RecordGprWrite(vf.dst_reg, vf.dst_reg_am);
+          const auto src_ch = static_cast<std::uint32_t>(vf.src_channel);
+          const std::uint8_t src_mask =
+              (src_ch < 4U) ? static_cast<std::uint8_t>(1U << src_ch) : 0xFU;
+          RecordGprRead(vf.src_reg, vf.src_reg_am, src_mask);
+          if (!vf.pred_select) {
+            RecordGprWrite(vf.dst_reg, vf.dst_reg_am, vf.dst_write_mask);
+          } else if (vf.dst_reg < max_gpr_count) {
+            meta.max_gpr_used = std::max(meta.max_gpr_used, vf.dst_reg + 1U);
+          }
           const auto key =
               std::make_tuple(vf.fetch_slot, vf.stride, vf.offset,
                               static_cast<std::uint8_t>(vf.format), vf.is_signed, vf.is_normalized);
@@ -892,12 +1331,29 @@ struct MetadataCollector {
           if (tf.pred_select) {
             meta.uses_predication = true;
           }
-          RecordGprRead(tf.src_reg, tf.src_reg_am);
+          std::uint8_t src_mask = 0U;
+          const std::uint32_t dims = (tf.dimension == TextureDimension::k1D)
+                                         ? 1U
+                                         : ((tf.dimension == TextureDimension::k2D) ? 2U : 3U);
+          for (std::uint32_t d = 0U; d < dims; ++d) {
+            const auto ch = static_cast<std::uint32_t>(tf.src_swizzle[d]);
+            if (ch < 4U) {
+              src_mask = static_cast<std::uint8_t>(src_mask | (1U << ch));
+            }
+          }
+          if (src_mask == 0U) {
+            src_mask = 0xFU;
+          }
+          RecordGprRead(tf.src_reg, tf.src_reg_am, src_mask);
           const bool is_setter = tf.opcode == FetchOpcode::kSetTextureLod ||
                                  tf.opcode == FetchOpcode::kSetTextureGradientsH ||
                                  tf.opcode == FetchOpcode::kSetTextureGradientsV;
           if (!is_setter) {
-            RecordGprWrite(tf.dst_reg, tf.dst_reg_am);
+            if (!tf.pred_select) {
+              RecordGprWrite(tf.dst_reg, tf.dst_reg_am, tf.dst_write_mask);
+            } else if (tf.dst_reg < max_gpr_count) {
+              meta.max_gpr_used = std::max(meta.max_gpr_used, tf.dst_reg + 1U);
+            }
           }
           // Only opcodes that reference tex_<slot> in MSL need a texture binding.
           // kGetTextureGradients (dfdx/dfdy) and kGetTextureBorderColorFrac do not sample tex_N
@@ -1022,12 +1478,17 @@ struct MetadataCollector {
           } else {
             meta.MarkBoolConstant(i.bool_addr);
           }
-          const std::uint64_t saved_written = written_gprs;
+          const auto saved_written = written_gpr_masks;
           VisitBlock(i.then_stmts);
-          const std::uint64_t then_written = written_gprs;
-          written_gprs = saved_written;
+          const auto then_written = written_gpr_masks;
+          written_gpr_masks = saved_written;
           VisitBlock(i.else_stmts);
-          written_gprs = saved_written | (then_written & written_gprs);
+          for (std::uint32_t r = 0U; r < max_gpr_count; ++r) {
+            written_gpr_masks[r] = static_cast<std::uint8_t>(
+                static_cast<std::uint32_t>(saved_written[r]) |
+                (static_cast<std::uint32_t>(then_written[r]) &
+                 static_cast<std::uint32_t>(written_gpr_masks[r])));
+          }
           break;
         }
 
@@ -1037,9 +1498,9 @@ struct MetadataCollector {
           if (stmt.loop_stmt.has_predicated_break) {
             meta.uses_predication = true;
           }
-          const std::uint64_t saved_written = written_gprs;
+          const auto saved_written = written_gpr_masks;
           VisitBlock(stmt.loop_stmt.body);
-          written_gprs = saved_written;
+          written_gpr_masks = saved_written;
           break;
         }
 
@@ -1056,7 +1517,35 @@ struct MetadataCollector {
         }
 
         case ShaderStmtKind::kReturn:
+        case ShaderStmtKind::kBreak:
+        case ShaderStmtKind::kContinue:
+        case ShaderStmtKind::kEndShader:
           break;
+
+        case ShaderStmtKind::kCfStateMachine: {
+          const auto saved_written = written_gpr_masks;
+          for (const auto& cf_case : stmt.cf_state_machine.cases) {
+            if (cf_case.has_jump && !cf_case.jump.is_unconditional) {
+              if (cf_case.jump.is_predicated) {
+                meta.uses_predication = true;
+              } else {
+                meta.MarkBoolConstant(cf_case.jump.bool_addr);
+              }
+            }
+            if (cf_case.is_loop_start) {
+              meta.uses_loops = true;
+              meta.MarkLoopConstant(cf_case.loop_const_index);
+            }
+            if (cf_case.is_loop_end && cf_case.loop_has_predicated_break) {
+              meta.uses_predication = true;
+            }
+            // Conservatively assume arbitrary jump order may reach any case before overwrites.
+            written_gpr_masks = saved_written;
+            VisitBlock(cf_case.body);
+          }
+          written_gpr_masks = saved_written;
+          break;
+        }
       }
     }
   }
@@ -1071,13 +1560,19 @@ ShaderMetadata AnalyzeShaderMetadata(const ShaderModule& module) {
 
   // Vertex shader receives vertex index in r0.x at entry; mark r0 as pre-initialized.
   if (module.shader_type == ShaderType::kVertex) {
-    collector.written_gprs |= 1ULL;
+    collector.written_gpr_masks[0] = 0xFU;
     collector.meta.max_gpr_used = 1U;
   }
 
   collector.VisitBlock(module.main_block);
   for (const auto& sub : module.subroutines) {
     collector.meta.uses_subroutines = true;
+    // Reset written_gpr_masks per subroutine so interpolator reads inside subroutines are never
+    // masked by later writes in main_block or another subroutine.
+    collector.written_gpr_masks.fill(0U);
+    if (module.shader_type == ShaderType::kVertex) {
+      collector.written_gpr_masks[0] = 0xFU;
+    }
     collector.VisitBlock(sub.body);
   }
 

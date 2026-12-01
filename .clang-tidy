@@ -13,7 +13,7 @@ Checks: >
   readability-const-return-type,
   readability-redundant-control-flow,
   readability-simplify-boolean-expr
-WarningsAsErrors: ''
+WarningsAsErrors: '*'
 HeaderFilterRegex: '^(include|src)/'
 ExcludeHeaderFilterRegex: 'third_party/'
 CheckOptions:

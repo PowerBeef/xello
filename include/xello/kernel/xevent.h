@@ -50,11 +50,9 @@ class XEvent final : public XObject {
  protected:
   [[nodiscard]] std::uint64_t PulseEpochLocked() const noexcept override { return pulse_epoch_; }
   void OnWaitBeginLocked() noexcept override { ++active_waiters_; }
-  void OnWaitEndLocked() noexcept override {
-    if (active_waiters_ > 0U) {
-      --active_waiters_;
-    }
-  }
+  void OnWaitPulseMissedLocked(std::uint64_t wait_start_pulse_epoch) noexcept override;
+  void OnWaitEndLocked() noexcept override;
+  [[nodiscard]] std::uint32_t SignalForWaitLocked() noexcept override;
   [[nodiscard]] bool IsSignaledLocked(std::uint32_t waiter_thread_id, bool entered_wait,
                                       std::uint64_t wait_start_pulse_epoch) const noexcept override;
   [[nodiscard]] WaitAcquireResult TryAcquireLocked(
@@ -67,6 +65,7 @@ class XEvent final : public XObject {
   std::uint32_t active_waiters_ = 0U;
   std::uint64_t pulse_epoch_ = 0U;
   std::uint32_t pulse_tickets_ = 0U;
+  std::uint32_t pulse_waiters_remaining_ = 0U;
 };
 
 }  // namespace xello::kernel

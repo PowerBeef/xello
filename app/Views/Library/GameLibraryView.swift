@@ -73,8 +73,11 @@ struct GameLibraryView: View {
       ToolbarSpacer(.flexible)
 
       ToolbarItem(placement: .automatic) {
-        ToolbarSearchField(text: $session.searchQuery)
-          .frame(width: 220)
+        ToolbarSearchField(
+          text: $session.searchQuery,
+          focusRequestNonce: session.searchFocusRequestNonce
+        )
+        .frame(width: 220)
       }
 
       ToolbarSpacer(.fixed)
@@ -278,7 +281,28 @@ struct GameLibraryView: View {
       .padding(20)
     }
     .scrollEdgeEffectStyle(.soft, for: .top)
+    .onKeyPress(.leftArrow) {
+      moveGameSelection(by: -1)
+      return .handled
+    }
+    .onKeyPress(.rightArrow) {
+      moveGameSelection(by: 1)
+      return .handled
+    }
     .accessibilityIdentifier(AccessibilityID.libraryGrid)
+  }
+
+  private func moveGameSelection(by delta: Int) {
+    let list = session.filteredGames
+    guard !list.isEmpty else { return }
+    guard let currentID = session.selectedGameID,
+      let currentIdx = list.firstIndex(where: { $0.id == currentID })
+    else {
+      session.selectedGameID = list.first?.id
+      return
+    }
+    let nextIdx = min(max(currentIdx + delta, 0), list.count - 1)
+    session.selectedGameID = list[nextIdx].id
   }
 
   private var scanningSkeletonView: some View {

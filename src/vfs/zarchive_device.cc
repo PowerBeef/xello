@@ -18,9 +18,14 @@ constexpr std::size_t k_max_zarchive_depth = 64U;
 
 class ZArchiveFile final : public VfsFile {
  public:
-  ZArchiveFile(const DiscZArchiveDevice* device, VfsEntry* entry, ZArchiveNodeHandle node_handle,
-               std::uint64_t file_size, VfsFileAccess access) noexcept
-      : VfsFile(entry, access), device_(device), node_handle_(node_handle), file_size_(file_size) {}
+  ZArchiveFile(std::shared_ptr<VfsDevice> device_owner, const DiscZArchiveDevice* device,
+               std::shared_ptr<VfsEntry> entry_owner, VfsEntry* entry,
+               ZArchiveNodeHandle node_handle, std::uint64_t file_size,
+               VfsFileAccess access) noexcept
+      : VfsFile(entry, std::move(entry_owner), std::move(device_owner), access),
+        device_(device),
+        node_handle_(node_handle),
+        file_size_(file_size) {}
 
   VfsStatus ReadSync(std::span<std::byte> buffer, std::uint64_t byte_offset,
                      std::size_t* out_bytes_read) override {
@@ -70,7 +75,10 @@ class ZArchiveEntry final : public VfsEntry {
       return VfsStatus::kReadOnly;
     }
     if (out_file != nullptr) {
-      *out_file = std::make_unique<ZArchiveFile>(zar_device_, this, node_handle_, size(), access);
+      std::shared_ptr<VfsDevice> dev_owner =
+          (zar_device_ != nullptr) ? zar_device_->shared_self() : std::shared_ptr<VfsDevice>{};
+      *out_file = std::make_unique<ZArchiveFile>(std::move(dev_owner), zar_device_, shared_self(),
+                                                 this, node_handle_, size(), access);
     }
     return VfsStatus::kSuccess;
   }
@@ -109,7 +117,7 @@ class ZArchiveEntry final : public VfsEntry {
       const std::uint64_t child_size = dir_entry.isFile ? reader->GetFileSize(child_handle) : 0ULL;
       std::string child_vfs_path = detail::JoinRelativePath(path(), dir_entry.name);
 
-      auto child = std::make_unique<ZArchiveEntry>(zar_device_, this, std::move(child_vfs_path),
+      auto child = std::make_shared<ZArchiveEntry>(zar_device_, this, std::move(child_vfs_path),
                                                    child_handle, child_size, attrs);
       ZArchiveEntry* child_raw = child.get();
       AddChild(std::move(child));
@@ -161,7 +169,7 @@ VfsStatus DiscZArchiveDevice::Mount() {
     return VfsStatus::kInvalidFormat;
   }
 
-  auto root = std::make_unique<ZArchiveEntry>(this, nullptr, "", root_handle, 0ULL,
+  auto root = std::make_shared<ZArchiveEntry>(this, nullptr, "", root_handle, 0ULL,
                                               VfsAttributes::kDirectory | VfsAttributes::kReadOnly);
   const VfsStatus populate_status = root->PopulateTree(reader.get(), "", 0U);
   if (populate_status != VfsStatus::kSuccess) {

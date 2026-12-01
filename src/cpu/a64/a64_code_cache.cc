@@ -295,7 +295,9 @@ bool A64CodeCache::Initialize(const A64CodeCacheConfig& config) {
   resolve_thunk_ = nullptr;
   committed_spans_.clear();
   page_to_guest_entries_.clear();
+  entry_page_ranges_.clear();
   fallback_entries_.clear();
+  smc_generation_.store(0U, std::memory_order_relaxed);
   initialized_ = true;
 
   XELLO_LOG_INFO(base::LogCategory::kJit,
@@ -318,6 +320,7 @@ void A64CodeCache::Shutdown() {
   {
     std::unique_lock lock(page_map_mutex_);
     page_to_guest_entries_.clear();
+    entry_page_ranges_.clear();
     fallback_entries_.clear();
   }
 
@@ -383,28 +386,56 @@ void A64CodeCache::RegisterGuestEntry(std::uint32_t guest_addr, std::uint32_t gu
 
   const std::uint32_t effective_size = guest_size > 0U ? guest_size : 4U;
   const std::uint32_t first_page = guest_addr >> memory::guest_page_shift_4k;
-  const std::uint32_t last_page = (guest_addr + effective_size - 1U) >> memory::guest_page_shift_4k;
-
-  if (IsInIndirectionRange(guest_addr)) {
-    indirection_table_[IndirectionSlotIndex(guest_addr)].store(host_code,
-                                                               std::memory_order_release);
-  }
+  const std::uint64_t end_addr = std::min<std::uint64_t>(
+      static_cast<std::uint64_t>(guest_addr) + effective_size, 0x1'0000'0000ULL);
+  const auto last_page =
+      static_cast<std::uint32_t>((end_addr - 1ULL) >> memory::guest_page_shift_4k);
 
   {
+    // Hold page_map_mutex_ across BOTH page tracking and indirection-table publication so a
+    // concurrent InvalidateGuestRange cannot miss the new function or have its resolve_thunk_
+    // store overwritten by a racing host_code store (C-14).
     std::unique_lock lock(page_map_mutex_);
-    if (!IsInIndirectionRange(guest_addr)) {
-      fallback_entries_[guest_addr] = host_code;
+
+    // If guest_addr was previously registered with a different page span, clean old sibling pages.
+    if (const auto prev_it = entry_page_ranges_.find(guest_addr);
+        prev_it != entry_page_ranges_.end()) {
+      const GuestPageRange prev = prev_it->second;
+      if (prev.first_page != first_page || prev.last_page != last_page) {
+        for (std::uint32_t page = prev.first_page; page <= prev.last_page; ++page) {
+          if (page >= first_page && page <= last_page) {
+            continue;
+          }
+          if (const auto pit = page_to_guest_entries_.find(page);
+              pit != page_to_guest_entries_.end()) {
+            std::erase(pit->second, guest_addr);
+            if (pit->second.empty()) {
+              page_to_guest_entries_.erase(pit);
+            }
+          }
+        }
+      }
     }
+
+    entry_page_ranges_[guest_addr] =
+        GuestPageRange{.first_page = first_page, .last_page = last_page};
     for (std::uint32_t page = first_page; page <= last_page; ++page) {
       auto& entries = page_to_guest_entries_[page];
       if (std::ranges::find(entries, guest_addr) == entries.end()) {
         entries.push_back(guest_addr);
       }
     }
-  }
 
-  if (shadow_table != nullptr) {
-    shadow_table->MarkTranslatedCode(guest_addr, effective_size);
+    if (IsInIndirectionRange(guest_addr)) {
+      indirection_table_[IndirectionSlotIndex(guest_addr)].store(host_code,
+                                                                 std::memory_order_release);
+    } else {
+      fallback_entries_[guest_addr] = host_code;
+    }
+
+    if (shadow_table != nullptr) {
+      shadow_table->MarkTranslatedCode(guest_addr, effective_size);
+    }
   }
 }
 
@@ -446,8 +477,10 @@ std::size_t A64CodeCache::InvalidateGuestRange(std::uint32_t guest_addr, std::ui
       static_cast<std::uint32_t>((end_addr - 1ULL) >> memory::guest_page_shift_4k);
 
   std::unordered_set<std::uint32_t> affected_entries;
+  std::vector<std::uint32_t> emptied_sibling_pages;
   {
     std::unique_lock lock(page_map_mutex_);
+    smc_generation_.fetch_add(1U, std::memory_order_acq_rel);
     for (std::uint32_t page = first_page; page <= last_page; ++page) {
       const auto it = page_to_guest_entries_.find(page);
       if (it == page_to_guest_entries_.end()) {
@@ -460,6 +493,26 @@ std::size_t A64CodeCache::InvalidateGuestRange(std::uint32_t guest_addr, std::ui
     }
 
     for (const std::uint32_t entry_addr : affected_entries) {
+      // Remove multi-page function from any sibling pages outside [first_page, last_page].
+      if (const auto range_it = entry_page_ranges_.find(entry_addr);
+          range_it != entry_page_ranges_.end()) {
+        const GuestPageRange range = range_it->second;
+        for (std::uint32_t page = range.first_page; page <= range.last_page; ++page) {
+          if (page >= first_page && page <= last_page) {
+            continue;
+          }
+          if (const auto pit = page_to_guest_entries_.find(page);
+              pit != page_to_guest_entries_.end()) {
+            std::erase(pit->second, entry_addr);
+            if (pit->second.empty()) {
+              page_to_guest_entries_.erase(pit);
+              emptied_sibling_pages.push_back(page);
+            }
+          }
+        }
+        entry_page_ranges_.erase(range_it);
+      }
+
       if (IsInIndirectionRange(entry_addr)) {
         indirection_table_[IndirectionSlotIndex(entry_addr)].store(resolve_thunk_,
                                                                    std::memory_order_release);
@@ -467,15 +520,71 @@ std::size_t A64CodeCache::InvalidateGuestRange(std::uint32_t guest_addr, std::ui
         fallback_entries_.erase(entry_addr);
       }
     }
-  }
 
-  if (shadow_table != nullptr) {
-    const std::uint32_t aligned_base = first_page << memory::guest_page_shift_4k;
-    const std::uint32_t aligned_size = (last_page - first_page + 1U) << memory::guest_page_shift_4k;
-    shadow_table->ClearTranslatedCode(aligned_base, aligned_size);
+    if (shadow_table != nullptr) {
+      const std::uint32_t aligned_base = first_page << memory::guest_page_shift_4k;
+      const std::uint32_t aligned_size = (last_page - first_page + 1U)
+                                         << memory::guest_page_shift_4k;
+      shadow_table->ClearTranslatedCode(aligned_base, aligned_size);
+      for (const std::uint32_t sibling_page : emptied_sibling_pages) {
+        shadow_table->ClearTranslatedCode(sibling_page << memory::guest_page_shift_4k,
+                                          memory::guest_page_size_4k);
+      }
+    }
   }
 
   return affected_entries.size();
+}
+
+std::size_t A64CodeCache::ResetHostRangeToResolve(std::uintptr_t host_begin,
+                                                  std::uintptr_t host_end) noexcept {
+  if (!initialized_ || host_begin >= host_end) {
+    return 0U;
+  }
+
+  std::size_t reset_count = 0U;
+  std::unique_lock lock(page_map_mutex_);
+  for (auto it = entry_page_ranges_.begin(); it != entry_page_ranges_.end();) {
+    const std::uint32_t guest_addr = it->first;
+    const GuestPageRange range = it->second;
+    bool matches = false;
+
+    if (IsInIndirectionRange(guest_addr)) {
+      const std::size_t slot = IndirectionSlotIndex(guest_addr);
+      void* const cur = indirection_table_[slot].load(std::memory_order_acquire);
+      const auto cur_pc = reinterpret_cast<std::uintptr_t>(cur);
+      if (cur_pc >= host_begin && cur_pc < host_end) {
+        indirection_table_[slot].store(resolve_thunk_, std::memory_order_release);
+        matches = true;
+      }
+    } else {
+      if (const auto fit = fallback_entries_.find(guest_addr); fit != fallback_entries_.end()) {
+        const auto cur_pc = reinterpret_cast<std::uintptr_t>(fit->second);
+        if (cur_pc >= host_begin && cur_pc < host_end) {
+          fallback_entries_.erase(fit);
+          matches = true;
+        }
+      }
+    }
+
+    if (matches) {
+      for (std::uint32_t page = range.first_page; page <= range.last_page; ++page) {
+        if (const auto pit = page_to_guest_entries_.find(page);
+            pit != page_to_guest_entries_.end()) {
+          std::erase(pit->second, guest_addr);
+          if (pit->second.empty()) {
+            page_to_guest_entries_.erase(pit);
+          }
+        }
+      }
+      it = entry_page_ranges_.erase(it);
+      ++reset_count;
+    } else {
+      ++it;
+    }
+  }
+
+  return reset_count;
 }
 
 CodeAuditReport A64CodeCache::AuditAllCommittedCode() const {

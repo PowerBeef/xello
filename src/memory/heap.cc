@@ -276,18 +276,18 @@ bool VirtualHeap::Protect(std::uint32_t guest_address, std::uint32_t size, PageA
     }
   }
 
-  if (out_old_access != nullptr) {
-    *out_old_access = shadow_table_->Load(first_4k_page).Access();
-  }
-
   for (std::uint32_t i = 0U; i < page_count_4k; ++i) {
     const std::uint32_t page = first_4k_page + i;
-    ShadowPageEntry entry = shadow_table_->Load(page);
-    entry.SetAccess(new_access);
-    if (heap_base_ == 0U && page == 0U) {
-      entry.SetGuard(new_access == PageAccess::kNoAccess);
+    const ShadowPageEntry old_entry =
+        shadow_table_->UpdateEntry(page, [this, page, new_access](ShadowPageEntry& entry) noexcept {
+          entry.SetAccess(new_access);
+          if (heap_base_ == 0U && page == 0U) {
+            entry.SetGuard(new_access == PageAccess::kNoAccess);
+          }
+        });
+    if (i == 0U && out_old_access != nullptr) {
+      *out_old_access = old_entry.Access();
     }
-    shadow_table_->Store(page, entry);
   }
 
   SyncHostProtectionRangeLocked(static_cast<std::uint32_t>(start_4k),
@@ -727,16 +727,23 @@ bool PhysicalHeap::Protect(std::uint32_t guest_address, std::uint32_t size, Page
     }
   }
 
-  if (out_old_access != nullptr) {
-    *out_old_access = shadow_table_->Load(first_mirror_a_page).Access();
-  }
-
-  // Record logical permissions in ShadowPageTable across all 3 mirrors; NEVER mprotect physical
-  // RAM!
-  for (std::uint32_t i = 0U; i < page_count; ++i) {
-    ShadowPageEntry entry = shadow_table_->Load(first_mirror_a_page + i);
+  // Atomically update logical permissions in ShadowPageTable across all 3 mirrors via CAS;
+  // NEVER mprotect physical RAM!
+  const std::uint32_t mirror_a_base = physical_mirror_64k_base >> guest_page_shift_4k;
+  const std::uint32_t mirror_c_base = physical_mirror_16m_base >> guest_page_shift_4k;
+  const std::uint32_t mirror_e_base = physical_mirror_4k_base >> guest_page_shift_4k;
+  const auto set_access = [new_access](ShadowPageEntry& entry) noexcept {
     entry.SetAccess(new_access);
-    UpdateShadowMirrorsLocked(first_phys_page + i, 1U, entry);
+  };
+  for (std::uint32_t i = 0U; i < page_count; ++i) {
+    const std::uint32_t phys_page = first_phys_page + i;
+    const std::uint32_t e_offset_page = (phys_page - 1U) & (physical_page_count_4k - 1U);
+    const ShadowPageEntry old_a = shadow_table_->UpdateEntry(mirror_a_base + phys_page, set_access);
+    (void)shadow_table_->UpdateEntry(mirror_c_base + phys_page, set_access);
+    (void)shadow_table_->UpdateEntry(mirror_e_base + e_offset_page, set_access);
+    if (i == 0U && out_old_access != nullptr) {
+      *out_old_access = old_a.Access();
+    }
   }
   return true;
 }

@@ -6,6 +6,7 @@
 #include "xello/base/bit_ops.h"
 #include "xello/base/logging.h"
 #include "xello/cpu/a64/a64_emitter.h"
+#include "xello/cpu/a64/a64_reservation.h"
 #include "xello/cpu/hir/hir_builder.h"
 #include "xello/cpu/hir/hir_pass.h"
 #include "xello/cpu/ppc/ppc_context.h"
@@ -17,6 +18,7 @@
 #include <bit>
 #include <cassert>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -559,8 +561,15 @@ void RunGlobalContextOptimization(hir::HIRModule& module, AotOptimizeStats& stat
       }
     }
 
+    // C-4.3: an unconverged fixed point under-approximates live_out, so deleting or sinking
+    // stores based on it could drop live architectural state. Skip Part A entirely.
+    const bool liveness_converged = !changed;
+
     // Delete dead kStoreContext instructions!
     for (hir::HIRBlock* b : rpo) {
+      if (!liveness_converged) {
+        break;
+      }
       if (!b->reachable) {
         continue;
       }
@@ -594,6 +603,9 @@ void RunGlobalContextOptimization(hir::HIRModule& module, AotOptimizeStats& stat
     // (Eliminates loop-carried CR0/XER packing inside hot loops while keeping 100% bit-exact
     // architectural state on loop exit!)
     for (hir::HIRBlock* b : rpo) {
+      if (!liveness_converged) {
+        break;
+      }
       if (!b->reachable || b->outgoing_edge_count != 2U) {
         continue;
       }
@@ -704,6 +716,12 @@ void RunGlobalContextOptimization(hir::HIRModule& module, AotOptimizeStats& stat
           if (can_sink) {
             b->RemoveInstr(instr);
             live_succ->InsertAfter(nullptr, instr);
+            // C-4.2: the sunk load now reads its slot at the entry of `live_succ`; keep
+            // live_in coherent so the symmetric try_sink_into never treats it as dead.
+            if (instr->opcode == hir::Opcode::kLoadContext) {
+              live_in[live_succ->ordinal].Add(static_cast<std::uint32_t>(instr->src1.offset),
+                                              hir::TypeByteSize(instr->dest->type));
+            }
           }
           instr = prev;
         }
@@ -813,6 +831,16 @@ void RunGlobalContextOptimization(hir::HIRModule& module, AotOptimizeStats& stat
     return true;
   };
 
+  // C-4.1: forwarded (removed) kLoadContext defs may still be cached inside other blocks'
+  // exit_values; always resolve through this forwarding map before using a cached value.
+  std::unordered_map<const hir::HIRValue*, hir::HIRValue*> forwarded;
+  auto resolve = [&](hir::HIRValue* v) -> hir::HIRValue* {
+    for (auto it = forwarded.find(v); it != forwarded.end(); it = forwarded.find(v)) {
+      v = it->second;
+    }
+    return v;
+  };
+
   for (hir::HIRBlock* b : module.RpoBlocks()) {
     if (!b->reachable || b->idom == nullptr || b->idom == b) {
       continue;
@@ -843,10 +871,17 @@ void RunGlobalContextOptimization(hir::HIRModule& module, AotOptimizeStats& stat
           const hir::HIRBlock* dom = b->idom;
           while (dom != nullptr) {
             const auto& dsum = summaries[dom->ordinal];
-            if (const auto it = dsum.exit_values.find(off);
-                it != dsum.exit_values.end() && it->second->type == instr->dest->type) {
-              if (path_is_clean(dom, b, off, sz)) {
-                hir::HIRInstr::ReplaceAllUsesWith(instr->dest, it->second);
+            hir::HIRValue* replacement = nullptr;
+            if (const auto it = dsum.exit_values.find(off); it != dsum.exit_values.end()) {
+              replacement = resolve(it->second);
+            }
+            if (replacement != nullptr &&
+                (replacement->IsConstant() || replacement->def != nullptr) &&
+                replacement->type == instr->dest->type) {
+              if (replacement != instr->dest && path_is_clean(dom, b, off, sz)) {
+                hir::HIRValue* old_def = instr->dest;
+                hir::HIRInstr::ReplaceAllUsesWith(old_def, replacement);
+                forwarded[old_def] = replacement;
                 instr->Remove();
                 ++stats.cross_block_loads_forwarded;
               }
@@ -1671,6 +1706,18 @@ class AotRelocatableEmitter {
     cg_->dd(0x94000000U);  // Placeholder BL #0
   }
 
+  void EmitRelocDirectTailJump(std::uint32_t target_guest_addr) {
+    const auto word_offset = static_cast<std::uint32_t>(cg_->getSize() / sizeof(std::uint32_t));
+    relocations_.push_back(AotRelocation{
+        .code_word_offset = word_offset,
+        .kind = AotRelocKind::kRelocDirectAotTarget,
+        .reg_index = 1U,  // B (tail branch)
+        .reserved = 0U,
+        .target = target_guest_addr,
+    });
+    cg_->dd(0x14000000U);  // Placeholder B #0
+  }
+
   // ---- Verified Apple Silicon ISA helpers ----
   void EmitBtiJc() { cg_->dd(0xD50324DFU); }
   void EmitDcZva(const XReg& rt) {
@@ -1725,13 +1772,27 @@ class AotRelocatableEmitter {
     assert(dst.getIdx() != a64::reg_idx_forbidden_x18);
     cg_->mov_imm(dst, imm);
   }
+  void EmitAddSpOffsetSafe(const XReg& dst, std::int32_t sp_offset) {
+    assert(sp_offset >= 0);
+    assert(dst.getIdx() < 31U && dst.getIdx() != a64::reg_idx_forbidden_x18);
+    if (sp_offset == 0) {
+      cg_->mov(dst, cg_->sp);
+    } else if (sp_offset <= 4095) {
+      cg_->add(dst, cg_->sp, static_cast<std::uint32_t>(sp_offset));
+    } else {
+      EmitLoadImm64(dst, static_cast<std::uint64_t>(sp_offset));
+      cg_->add(dst, cg_->sp, dst, UXTX);
+    }
+  }
   void EmitLoadStack64(const XReg& dst, std::int32_t sp_offset) {
+    assert(dst.getIdx() < 31U && dst.getIdx() != a64::reg_idx_forbidden_x18);
     if (sp_offset <= 32760) {
       cg_->ldr(dst, ptr(cg_->sp, static_cast<std::uint32_t>(sp_offset)));
     } else {
-      EmitLoadImm64(cg_->x16, static_cast<std::uint64_t>(sp_offset));
-      cg_->add(cg_->x16, cg_->sp, cg_->x16);
-      cg_->ldr(dst, ptr(cg_->x16));
+      // Use `dst` itself as the base register so neither x16 nor x17 is clobbered.
+      EmitLoadImm64(dst, static_cast<std::uint64_t>(sp_offset));
+      cg_->add(dst, cg_->sp, dst, UXTX);
+      cg_->ldr(dst, ptr(dst));
     }
   }
   void EmitStoreStack64(const XReg& src, std::int32_t sp_offset) {
@@ -1740,7 +1801,7 @@ class AotRelocatableEmitter {
     } else {
       const XReg addr = (src.getIdx() == a64::reg_idx_scratch0) ? cg_->x17 : cg_->x16;
       EmitLoadImm64(addr, static_cast<std::uint64_t>(sp_offset));
-      cg_->add(addr, cg_->sp, addr);
+      cg_->add(addr, cg_->sp, addr, UXTX);
       cg_->str(src, ptr(addr));
     }
   }
@@ -1749,7 +1810,7 @@ class AotRelocatableEmitter {
       cg_->ldr(dst, ptr(cg_->sp, static_cast<std::uint32_t>(sp_offset)));
     } else {
       EmitLoadImm64(cg_->x16, static_cast<std::uint64_t>(sp_offset));
-      cg_->add(cg_->x16, cg_->sp, cg_->x16);
+      cg_->add(cg_->x16, cg_->sp, cg_->x16, UXTX);
       cg_->ldr(dst, ptr(cg_->x16));
     }
   }
@@ -1758,7 +1819,7 @@ class AotRelocatableEmitter {
       cg_->str(src, ptr(cg_->sp, static_cast<std::uint32_t>(sp_offset)));
     } else {
       EmitLoadImm64(cg_->x16, static_cast<std::uint64_t>(sp_offset));
-      cg_->add(cg_->x16, cg_->sp, cg_->x16);
+      cg_->add(cg_->x16, cg_->sp, cg_->x16, UXTX);
       cg_->str(src, ptr(cg_->x16));
     }
   }
@@ -2478,6 +2539,17 @@ class AotRelocatableEmitter {
     cursor += static_cast<std::int32_t>(base::AlignUp(
         static_cast<std::size_t>(CountBits(callee_save_gpr_mask_)) * 8U, std::size_t{16}));
 
+    // Keep helper argument staging and scoped-temp save slots at low fixed offsets (< 256 B from
+    // SP), completely disjoint from each other and unaffected by spill_slot_count_ frame growth.
+    helper_vec_arg_base_ = cursor;
+    cursor += 48;  // 3 x 16 B Vec128 helper in/out staging slots
+    helper_scalar_arg_base_ = cursor;
+    cursor += 16;  // 2 x 8 B scalar helper arg/return staging slots (immune to large-frame saves)
+    temp_gpr_base_ = cursor;
+    cursor += 32;  // 4 x 8 B ScopedTempGpr save slots
+    temp_vec_base_ = cursor;
+    cursor += 64;  // 4 x 16 B ScopedTempVec / ScopedTempVecPair save slots
+
     spill_base_offset_ = cursor;
     cursor += static_cast<std::int32_t>(spill_slot_count_ * 16U);
 
@@ -2487,11 +2559,6 @@ class AotRelocatableEmitter {
     }
     cursor += static_cast<std::int32_t>(
         base::AlignUp(static_cast<std::size_t>(flag_count) * 8U, std::size_t{16}));
-
-    temp_gpr_base_ = cursor;
-    cursor += 32;
-    temp_vec_base_ = cursor;
-    cursor += 64;
 
     helper_save_base_ = cursor;
     if (needs_helper_save_) {
@@ -2509,9 +2576,31 @@ class AotRelocatableEmitter {
     } else if (frame_size_ <= 4095) {
       cg_->sub(cg_->sp, cg_->sp, static_cast<std::uint32_t>(frame_size_));
       cg_->stp(cg_->x29, cg_->x30, ptr(cg_->sp));
-    } else {
+    } else if (frame_size_ < 16384) {
       EmitLoadImm64(cg_->x16, static_cast<std::uint64_t>(frame_size_));
-      cg_->sub(cg_->sp, cg_->sp, cg_->x16);
+      cg_->sub(cg_->sp, cg_->sp, cg_->x16, UXTX);
+      cg_->stp(cg_->x29, cg_->x30, ptr(cg_->sp));
+    } else {
+      // C-13: Darwin 16 KiB stack probe loop so large frames never leap past the guard page.
+      constexpr std::uint32_t k_probe_page_bytes = 16384U;
+      const auto total = static_cast<std::uint32_t>(frame_size_);
+      const std::uint32_t full_pages = total / k_probe_page_bytes;
+      const std::uint32_t rem = total % k_probe_page_bytes;
+      EmitLoadImm32(cg_->w16, full_pages);
+      Label probe_loop;
+      cg_->L(probe_loop);
+      cg_->sub(cg_->sp, cg_->sp, 4U, 12U);  // sp -= 16384
+      cg_->ldr(cg_->xzr, ptr(cg_->sp));     // probe current 16 KiB stack page
+      cg_->subs(cg_->w16, cg_->w16, 1U);
+      cg_->b(NE, probe_loop);
+      if (rem > 0U) {
+        if (rem <= 4095U) {
+          cg_->sub(cg_->sp, cg_->sp, rem);
+        } else {
+          EmitLoadImm64(cg_->x16, static_cast<std::uint64_t>(rem));
+          cg_->sub(cg_->sp, cg_->sp, cg_->x16, UXTX);
+        }
+      }
       cg_->stp(cg_->x29, cg_->x30, ptr(cg_->sp));
     }
     cg_->mov(cg_->x29, cg_->sp);
@@ -2529,12 +2618,9 @@ class AotRelocatableEmitter {
     EmitLoadAllPromoted();
   }
 
-  void EmitEpilogue() {
-    cg_->L(epilogue_label_);
-
-    // Flush modified promoted PPCContext slots ONCE back to PPCContext!
-    EmitFlushModifiedPromoted();
-
+  // Restores callee-saved x24..x28, x29/x30, and pops frame_size_ from SP WITHOUT touching
+  // x0, x16, or x17 (so tail-call targets / guest PCs / extern IDs remain intact!).
+  void EmitFrameTeardown() {
     std::int32_t off = callee_save_offset_;
     std::uint32_t mask = callee_save_gpr_mask_;
     while (mask != 0U) {
@@ -2551,9 +2637,19 @@ class AotRelocatableEmitter {
       cg_->add(cg_->sp, cg_->sp, static_cast<std::uint32_t>(frame_size_));
     } else {
       cg_->ldp(cg_->x29, cg_->x30, ptr(cg_->sp));
-      EmitLoadImm64(cg_->x16, static_cast<std::uint64_t>(frame_size_));
-      cg_->add(cg_->sp, cg_->sp, cg_->x16);
+      // Use caller-saved x9 (never x0, x16, x17, x18) so tail-call registers survive teardown.
+      EmitLoadImm64(cg_->x9, static_cast<std::uint64_t>(frame_size_));
+      cg_->add(cg_->sp, cg_->sp, cg_->x9, UXTX);
     }
+  }
+
+  void EmitEpilogue() {
+    cg_->L(epilogue_label_);
+
+    // Flush modified promoted PPCContext slots ONCE back to PPCContext!
+    EmitFlushModifiedPromoted();
+
+    EmitFrameTeardown();
     cg_->ret();
   }
 
@@ -2584,16 +2680,40 @@ class AotRelocatableEmitter {
       cg_->cmp(cg_->x16, 5U);
       cg_->b(LO, skip_dirty);
     }
+    // C-6: Store-release STLRB ensures the preceding guest store is globally visible before
+    // any GPU/consumer thread observes dirty == 0 via SWPALB.
     cg_->ubfx(cg_->x16, cg_->x17, 12U, 17U);
-    cg_->strb(cg_->wzr, ptr(cg_->x22, cg_->x16));
+    cg_->add(cg_->x16, cg_->x22, cg_->x16);
+    cg_->stlrb(cg_->wzr, ptr(cg_->x16));
     if (access_bytes > 1U) {
       cg_->add(cg_->x16, cg_->x17, access_bytes - 1U);
       cg_->ubfx(cg_->x16, cg_->x16, 12U, 17U);
-      cg_->strb(cg_->wzr, ptr(cg_->x22, cg_->x16));
+      cg_->add(cg_->x16, cg_->x22, cg_->x16);
+      cg_->stlrb(cg_->wzr, ptr(cg_->x16));
     }
     if (!hir::HasMemFlag(flags, hir::MemFlags::kKnownPhysicalDirect)) {
       cg_->L(skip_dirty);
     }
+  }
+
+  // C-12: Bump the 128-byte reservation granule epoch after any inline FEAT_LSE atomic so
+  // concurrent lwarx/ldarx + stwcx./stdcx. threads cannot suffer ABA or stale cross-offset commits.
+  // Expects x17 = 64-bit translated guest offset (including +0x1000 for >= 0xE0000000).
+  // Clobbers x16, x17.
+  void EmitBumpReservationEpochFromX17() {
+    static_assert(sizeof(a64::ReservationGranule) == 128U);
+    static_assert(offsetof(a64::ReservationGranule, epoch) == 8U);
+    CodeGenerator& cg = *cg_;
+    Label skip_epoch;
+    EmitRelocMov64(16U, AotRelocKind::kRelocHelperAddr,
+                   static_cast<std::uint64_t>(AotHelperId::kReservationTable));
+    cg.cbz(cg.x16, skip_epoch);
+    cg.ubfx(cg.x17, cg.x17, 7U, 12U);
+    cg.add(cg.x17, cg.x16, cg.x17, LSL, 7U);
+    cg.add(cg.x17, cg.x17, static_cast<std::uint32_t>(offsetof(a64::ReservationGranule, epoch)));
+    cg.movz(cg.x16, 1U);
+    cg.staddl(cg.x16, ptr(cg.x17));
+    cg.L(skip_epoch);
   }
 
   static void MaskSmallInt(CodeGenerator& cg, hir::TypeName type, const WReg& reg) {
@@ -2853,72 +2973,106 @@ class AotRelocatableEmitter {
           const XReg d64 = DestGpr64(dst, cg.x16);
           const WReg d32 = DestGpr32(dst, cg.w16);
 
-          if (features_.feat_frintts && !is_u && is_sat) {
-            // Hardware FEAT_FRINTTS (frint32z/x, frint64z/x) saturating PPC float-to-int!
-            const bool to_zero = (rmode == hir::RoundingMode::kToZero);
+          auto round_fp = [&]() {
             if (src_f64) {
-              if (dst_i64) {
-                to_zero ? EmitFrint64z(tv_tmp.D(), DRegFor(s.getIdx()))
-                        : EmitFrint64x(tv_tmp.D(), DRegFor(s.getIdx()));
-                cg.fcvtzs(d64, tv_tmp.D());
-              } else {
-                to_zero ? EmitFrint32z(tv_tmp.D(), DRegFor(s.getIdx()))
-                        : EmitFrint32x(tv_tmp.D(), DRegFor(s.getIdx()));
-                cg.fcvtzs(d32, tv_tmp.D());
+              const DReg sn = DRegFor(s.getIdx());
+              switch (rmode) {
+                case hir::RoundingMode::kToNearest:
+                  cg.frintn(tv_tmp.D(), sn);
+                  break;
+                case hir::RoundingMode::kToZero:
+                  cg.frintz(tv_tmp.D(), sn);
+                  break;
+                case hir::RoundingMode::kToPosInf:
+                  cg.frintp(tv_tmp.D(), sn);
+                  break;
+                case hir::RoundingMode::kToNegInf:
+                  cg.frintm(tv_tmp.D(), sn);
+                  break;
+                case hir::RoundingMode::kDynamic:
+                  cg.frinti(tv_tmp.D(), sn);
+                  break;
               }
             } else {
-              if (dst_i64) {
-                to_zero ? EmitFrint64z(tv_tmp.S(), SRegFor(s.getIdx()))
-                        : EmitFrint64x(tv_tmp.S(), SRegFor(s.getIdx()));
-                cg.fcvtzs(d64, tv_tmp.S());
+              const SReg sn = SRegFor(s.getIdx());
+              switch (rmode) {
+                case hir::RoundingMode::kToNearest:
+                  cg.frintn(tv_tmp.S(), sn);
+                  break;
+                case hir::RoundingMode::kToZero:
+                  cg.frintz(tv_tmp.S(), sn);
+                  break;
+                case hir::RoundingMode::kToPosInf:
+                  cg.frintp(tv_tmp.S(), sn);
+                  break;
+                case hir::RoundingMode::kToNegInf:
+                  cg.frintm(tv_tmp.S(), sn);
+                  break;
+                case hir::RoundingMode::kDynamic:
+                  cg.frinti(tv_tmp.S(), sn);
+                  break;
+              }
+            }
+          };
+
+          if (features_.feat_frintts && !is_u && is_sat) {
+            // C-8: Verified FEAT_FRINTTS saturating PowerPC float-to-int lowering:
+            //   1. FRINT{32,64}{Z,X} maps NaN, < INT_MIN, and > INT_MAX -> -2^{31,63}.
+            //      Restrict FRINT{32,64}X strictly to kDynamic; explicit rounding modes round
+            //      first with FRINTN/P/M then range-saturate with FRINT{32,64}Z.
+            //   2. FCVTZS converts exact in-range values and maps -2^{31,63} -> INT_MIN.
+            //   3. Positive overflow (src > 0.0 && dst < 0) clamps to INT_MAX using x17/w17
+            //      (never clobbering spilled d64/d32 in x16/w16!).
+            if (src_f64) {
+              const DReg sn = DRegFor(s.getIdx());
+              const DReg tn = tv_tmp.D();
+              if (rmode == hir::RoundingMode::kToZero) {
+                dst_i64 ? EmitFrint64z(tn, sn) : EmitFrint32z(tn, sn);
+              } else if (rmode == hir::RoundingMode::kDynamic) {
+                dst_i64 ? EmitFrint64x(tn, sn) : EmitFrint32x(tn, sn);
               } else {
-                to_zero ? EmitFrint32z(tv_tmp.S(), SRegFor(s.getIdx()))
-                        : EmitFrint32x(tv_tmp.S(), SRegFor(s.getIdx()));
-                cg.fcvtzs(d32, tv_tmp.S());
+                round_fp();
+                dst_i64 ? EmitFrint64z(tn, tn) : EmitFrint32z(tn, tn);
+              }
+              if (dst_i64) {
+                cg.fcvtzs(d64, tn);
+                cg.fcmp(sn, 0.0);
+                cg.ccmp(d64, 0U, 0U, GT);
+                EmitLoadImm64(cg.x17, 0x7FFFFFFFFFFFFFFFULL);
+                cg.csel(d64, cg.x17, d64, LT);
+              } else {
+                cg.fcvtzs(d32, tn);
+                cg.fcmp(sn, 0.0);
+                cg.ccmp(d32, 0U, 0U, GT);
+                EmitLoadImm32(cg.w17, 0x7FFFFFFFU);
+                cg.csel(d32, cg.w17, d32, LT);
+              }
+            } else {
+              const SReg sn = SRegFor(s.getIdx());
+              const SReg tn = tv_tmp.S();
+              if (rmode == hir::RoundingMode::kToZero) {
+                dst_i64 ? EmitFrint64z(tn, sn) : EmitFrint32z(tn, sn);
+              } else if (rmode == hir::RoundingMode::kDynamic) {
+                dst_i64 ? EmitFrint64x(tn, sn) : EmitFrint32x(tn, sn);
+              } else {
+                round_fp();
+                dst_i64 ? EmitFrint64z(tn, tn) : EmitFrint32z(tn, tn);
+              }
+              if (dst_i64) {
+                cg.fcvtzs(d64, tn);
+                cg.fcmp(sn, 0.0);
+                cg.ccmp(d64, 0U, 0U, GT);
+                EmitLoadImm64(cg.x17, 0x7FFFFFFFFFFFFFFFULL);
+                cg.csel(d64, cg.x17, d64, LT);
+              } else {
+                cg.fcvtzs(d32, tn);
+                cg.fcmp(sn, 0.0);
+                cg.ccmp(d32, 0U, 0U, GT);
+                EmitLoadImm32(cg.w17, 0x7FFFFFFFU);
+                cg.csel(d32, cg.w17, d32, LT);
               }
             }
           } else {
-            auto round_fp = [&]() {
-              if (src_f64) {
-                const DReg sn = DRegFor(s.getIdx());
-                switch (rmode) {
-                  case hir::RoundingMode::kToNearest:
-                    cg.frintn(tv_tmp.D(), sn);
-                    break;
-                  case hir::RoundingMode::kToZero:
-                    cg.frintz(tv_tmp.D(), sn);
-                    break;
-                  case hir::RoundingMode::kToPosInf:
-                    cg.frintp(tv_tmp.D(), sn);
-                    break;
-                  case hir::RoundingMode::kToNegInf:
-                    cg.frintm(tv_tmp.D(), sn);
-                    break;
-                  case hir::RoundingMode::kDynamic:
-                    cg.frinti(tv_tmp.D(), sn);
-                    break;
-                }
-              } else {
-                const SReg sn = SRegFor(s.getIdx());
-                switch (rmode) {
-                  case hir::RoundingMode::kToNearest:
-                    cg.frintn(tv_tmp.S(), sn);
-                    break;
-                  case hir::RoundingMode::kToZero:
-                    cg.frintz(tv_tmp.S(), sn);
-                    break;
-                  case hir::RoundingMode::kToPosInf:
-                    cg.frintp(tv_tmp.S(), sn);
-                    break;
-                  case hir::RoundingMode::kToNegInf:
-                    cg.frintm(tv_tmp.S(), sn);
-                    break;
-                  case hir::RoundingMode::kDynamic:
-                    cg.frinti(tv_tmp.S(), sn);
-                    break;
-                }
-              }
-            };
             round_fp();
             if (src_f64) {
               if (is_u) {
@@ -2931,6 +3085,20 @@ class AotRelocatableEmitter {
                 dst_i64 ? cg.fcvtzu(d64, tv_tmp.S()) : cg.fcvtzu(d32, tv_tmp.S());
               } else {
                 dst_i64 ? cg.fcvtzs(d64, tv_tmp.S()) : cg.fcvtzs(d32, tv_tmp.S());
+              }
+            }
+            if (!is_u && is_sat) {
+              if (src_f64) {
+                cg.fcmp(DRegFor(s.getIdx()), DRegFor(s.getIdx()));
+              } else {
+                cg.fcmp(SRegFor(s.getIdx()), SRegFor(s.getIdx()));
+              }
+              if (dst_i64) {
+                EmitLoadImm64(cg.x17, 0x8000000000000000ULL);
+                cg.csel(d64, cg.x17, d64, VS);
+              } else {
+                EmitLoadImm32(cg.w17, 0x80000000U);
+                cg.csel(d32, cg.w17, d32, VS);
               }
             }
           }
@@ -3066,17 +3234,20 @@ class AotRelocatableEmitter {
           }
           const XReg s2 = LoadGpr64(rhs, cg.x17);
           if (track_carry) {
+            // C-7: Commit `d` BEFORE cset(w17, CS) / StoreFlagSlot so spilled `d == x16` is
+            // never clobbered (CommitGpr preserves NZCV flags!).
             is_add ? cg.adds(d, s1, s2) : cg.subs(d, s1, s2);
-            cg.cset(cg.w16, CS);
-            StoreFlagSlot(dst, cg.w16);
+            CommitGpr(dst, d);
+            cg.cset(cg.w17, CS);
+            StoreFlagSlot(dst, cg.w17);
           } else {
             is_add ? cg.add(d, s1, s2) : cg.sub(d, s1, s2);
+            CommitGpr(dst, d);
           }
-          CommitGpr(dst, d);
-        } else {
+        } else if (dst->type == hir::TypeName::kInt32) {
           const WReg s1 = LoadGpr32(lhs, cg.w16);
           const WReg d = DestGpr32(dst, cg.w16);
-          if (!track_carry && dst->type == hir::TypeName::kInt32 && rhs->IsConstant()) {
+          if (!track_carry && rhs->IsConstant()) {
             const std::int32_t sc = rhs->ConstantInt32();
             if (sc >= 0 && sc <= 4095) {
               is_add ? cg.add(d, s1, static_cast<std::uint32_t>(sc))
@@ -3094,13 +3265,41 @@ class AotRelocatableEmitter {
           const WReg s2 = LoadGpr32(rhs, cg.w17);
           if (track_carry) {
             is_add ? cg.adds(d, s1, s2) : cg.subs(d, s1, s2);
-            cg.cset(cg.w16, CS);
-            StoreFlagSlot(dst, cg.w16);
+            CommitGpr32(dst, d);
+            cg.cset(cg.w17, CS);
+            StoreFlagSlot(dst, cg.w17);
           } else {
             is_add ? cg.add(d, s1, s2) : cg.sub(d, s1, s2);
+            CommitGpr32(dst, d);
           }
-          MaskSmallInt(cg, dst->type, d);
-          CommitGpr32(dst, d);
+        } else {
+          const WReg s1 = LoadGpr32(lhs, cg.w16);
+          const WReg s2 = LoadGpr32(rhs, cg.w17);
+          ZeroExtendSmallIntTo32(cg, dst->type, cg.w16, s1);
+          ZeroExtendSmallIntTo32(cg, dst->type, cg.w17, s2);
+          const WReg d = DestGpr32(dst, cg.w16);
+          if (is_add) {
+            cg.add(d, cg.w16, cg.w17);
+            if (track_carry) {
+              cg.lsr(cg.w17, d, hir::TypeBitSize(dst->type));
+              cg.and_(cg.w17, cg.w17, 1U);
+              EmitStoreStack64(cg.x17, helper_scalar_arg_base_);
+            }
+            MaskSmallInt(cg, dst->type, d);
+            CommitGpr32(dst, d);
+            if (track_carry) {
+              EmitLoadStack64(cg.x17, helper_scalar_arg_base_);
+              StoreFlagSlot(dst, cg.w17);
+            }
+          } else {
+            cg.subs(d, cg.w16, cg.w17);
+            MaskSmallInt(cg, dst->type, d);
+            CommitGpr32(dst, d);
+            if (track_carry) {
+              cg.cset(cg.w17, CS);
+              StoreFlagSlot(dst, cg.w17);
+            }
+          }
         }
         return true;
       }
@@ -3116,13 +3315,14 @@ class AotRelocatableEmitter {
           const XReg d = DestGpr64(dst, cg.x16);
           if (track_carry) {
             cg.adcs(d, s1, s2);
+            CommitGpr(dst, d);
             cg.cset(cg.w17, CS);
             StoreFlagSlot(dst, cg.w17);
           } else {
             cg.adc(d, s1, s2);
+            CommitGpr(dst, d);
           }
-          CommitGpr(dst, d);
-        } else {
+        } else if (dst->type == hir::TypeName::kInt32) {
           const WReg s1 = LoadGpr32(instr->src1.value, cg.w16);
           const WReg s2 = LoadGpr32(instr->src2.value, cg.w17);
           ScopedTempGpr tc(*this, RegBit(s1) | RegBit(s2), 0U);
@@ -3131,13 +3331,36 @@ class AotRelocatableEmitter {
           const WReg d = DestGpr32(dst, cg.w16);
           if (track_carry) {
             cg.adcs(d, s1, s2);
+            CommitGpr32(dst, d);
             cg.cset(cg.w17, CS);
             StoreFlagSlot(dst, cg.w17);
           } else {
             cg.adc(d, s1, s2);
+            CommitGpr32(dst, d);
+          }
+        } else {
+          const WReg s1 = LoadGpr32(instr->src1.value, cg.w16);
+          const WReg s2 = LoadGpr32(instr->src2.value, cg.w17);
+          ZeroExtendSmallIntTo32(cg, dst->type, cg.w16, s1);
+          ZeroExtendSmallIntTo32(cg, dst->type, cg.w17, s2);
+          ScopedTempGpr tc(*this, 0U, 0U);
+          const WReg cin = LoadGpr32(instr->src3.value, tc.W());
+          cg.cmp(cin, 0U);
+          cg.cset(tc.W(), NE);
+          const WReg d = DestGpr32(dst, cg.w16);
+          cg.add(d, cg.w16, cg.w17);
+          cg.add(d, d, tc.W());
+          if (track_carry) {
+            cg.lsr(cg.w17, d, hir::TypeBitSize(dst->type));
+            cg.and_(cg.w17, cg.w17, 1U);
+            EmitStoreStack64(cg.x17, helper_scalar_arg_base_);
           }
           MaskSmallInt(cg, dst->type, d);
           CommitGpr32(dst, d);
+          if (track_carry) {
+            EmitLoadStack64(cg.x17, helper_scalar_arg_base_);
+            StoreFlagSlot(dst, cg.w17);
+          }
         }
         return true;
       }
@@ -3414,7 +3637,7 @@ class AotRelocatableEmitter {
             cg.rorv(d, s1, cg.x17);
             CommitGpr(dst, d);
           }
-        } else {
+        } else if (dst->type == hir::TypeName::kInt32) {
           const WReg s1 = LoadGpr32(lhs, cg.w16);
           const WReg d = DestGpr32(dst, cg.w16);
           if (rhs->IsConstant()) {
@@ -3429,6 +3652,40 @@ class AotRelocatableEmitter {
             const WReg s2 = LoadGpr32(rhs, cg.w17);
             cg.neg(cg.w17, s2);
             cg.rorv(d, s1, cg.w17);
+            CommitGpr32(dst, d);
+          }
+        } else {
+          // C-7: Width-masked 8/16-bit rotate left (safe when dst is spilled to w16).
+          const std::uint32_t bits = hir::TypeBitSize(dst->type);
+          const WReg s1 = LoadGpr32(lhs, cg.w16);
+          ZeroExtendSmallIntTo32(cg, dst->type, cg.w16, s1);
+          if (rhs->IsConstant()) {
+            const auto sh = static_cast<std::uint32_t>(rhs->ConstantMaskedUint64() & (bits - 1U));
+            const WReg d = DestGpr32(dst, cg.w16);
+            if (sh == 0U) {
+              if (d.getIdx() != a64::reg_idx_scratch0) {
+                cg.mov(d, cg.w16);
+              }
+            } else {
+              cg.lsl(cg.w17, cg.w16, sh);
+              cg.lsr(cg.w16, cg.w16, bits - sh);
+              cg.orr(d, cg.w17, cg.w16);
+              MaskSmallInt(cg, dst->type, d);
+            }
+            CommitGpr32(dst, d);
+          } else {
+            ScopedTempGpr tg_val(*this, 0U, 0U);
+            ScopedTempGpr tg_sh(*this, RegBit(tg_val.X()), 1U);
+            cg.mov(tg_val.W(), cg.w16);
+            const WReg s2 = LoadGpr32(rhs, cg.w17);
+            cg.and_(tg_sh.W(), s2, bits - 1U);
+            cg.lslv(cg.w16, tg_val.W(), tg_sh.W());
+            cg.mov(cg.w17, bits);
+            cg.sub(cg.w17, cg.w17, tg_sh.W());
+            cg.lsrv(cg.w17, tg_val.W(), cg.w17);
+            const WReg d = DestGpr32(dst, cg.w16);
+            cg.orr(d, cg.w16, cg.w17);
+            MaskSmallInt(cg, dst->type, d);
             CommitGpr32(dst, d);
           }
         }
@@ -4165,23 +4422,26 @@ class AotRelocatableEmitter {
 
         if (mode == hir::VecShiftMode::kByte128 || mode == hir::VecShiftMode::kBit128) {
           const LiveSaveState live = ComputeLiveAcross(instr, true);
-          ScopedTempVec tv0(*this, 0U, 0U);
-          const VReg s = LoadVec(instr->src1.value, tv0.V());
-          if (instr->src2.value->type == hir::TypeName::kVec128) {
-            ScopedTempVec tv1(*this, RegBit(s), 1U);
-            cg.umov(cg.w17, LoadVec(instr->src2.value, tv1.V()).b[0]);
-          } else {
-            const WReg sh = LoadGpr32(instr->src2.value, cg.w17);
-            if (sh.getIdx() != a64::reg_idx_scratch1) {
-              cg.mov(cg.w17, sh);
+          {
+            ScopedTempVec tv0(*this, 0U, 0U);
+            const VReg s = LoadVec(instr->src1.value, tv0.V());
+            EmitStoreStack128(QRegFor(s.getIdx()), helper_vec_arg_base_);
+            if (instr->src2.value->type == hir::TypeName::kVec128) {
+              ScopedTempVec tv1(*this, RegBit(s), 1U);
+              cg.umov(cg.w17, LoadVec(instr->src2.value, tv1.V()).b[0]);
+            } else {
+              const WReg sh = LoadGpr32(instr->src2.value, cg.w17);
+              if (sh.getIdx() != a64::reg_idx_scratch1) {
+                cg.mov(cg.w17, sh);
+              }
             }
+            EmitStoreStack64(cg.x17, helper_scalar_arg_base_);
           }
-          EmitStoreStack128(QRegFor(s.getIdx()), temp_vec_base_);
           EmitSaveLiveRegs(live);
 
-          cg.add(cg.x0, cg.sp, static_cast<std::uint32_t>(temp_vec_base_));
-          cg.add(cg.x1, cg.sp, static_cast<std::uint32_t>(temp_vec_base_ + 16));
-          cg.mov(cg.w2, cg.w17);
+          EmitAddSpOffsetSafe(cg.x0, helper_vec_arg_base_);
+          EmitAddSpOffsetSafe(cg.x1, helper_vec_arg_base_ + 16);
+          EmitLoadStack64(cg.x2, helper_scalar_arg_base_);
           const std::uint32_t dir = (op == hir::Opcode::kVecShiftLeft)
                                         ? 0U
                                         : (op == hir::Opcode::kVecShiftRight ? 1U : 2U);
@@ -4192,10 +4452,12 @@ class AotRelocatableEmitter {
           cg.blr(cg.x16);
 
           EmitRestoreLiveRegs(live);
-          ScopedTempVec tvd(*this, 0U, 2U);
-          const VReg d = DestVec(dst, tvd.V());
-          EmitLoadStack128(QRegFor(d.getIdx()), temp_vec_base_ + 16);
-          CommitVec(dst, d);
+          {
+            ScopedTempVec tvd(*this, 0U, 0U);
+            const VReg d = DestVec(dst, tvd.V());
+            EmitLoadStack128(QRegFor(d.getIdx()), helper_vec_arg_base_ + 16);
+            CommitVec(dst, d);
+          }
           return true;
         }
 
@@ -4765,12 +5027,15 @@ class AotRelocatableEmitter {
       case hir::Opcode::kVecLog2:
       case hir::Opcode::kVecExp2: {
         const LiveSaveState live = ComputeLiveAcross(instr, true);
-        ScopedTempVec tv0(*this, 0U, 0U);
-        EmitStoreStack128(QRegFor(LoadVec(instr->src1.value, tv0.V()).getIdx()), temp_vec_base_);
+        {
+          ScopedTempVec tv0(*this, 0U, 0U);
+          EmitStoreStack128(QRegFor(LoadVec(instr->src1.value, tv0.V()).getIdx()),
+                            helper_vec_arg_base_);
+        }
         EmitSaveLiveRegs(live);
         cg.mov(cg.x0, cg.x19);
-        cg.add(cg.x1, cg.sp, static_cast<std::uint32_t>(temp_vec_base_));
-        cg.add(cg.x2, cg.sp, static_cast<std::uint32_t>(temp_vec_base_ + 16));
+        EmitAddSpOffsetSafe(cg.x1, helper_vec_arg_base_);
+        EmitAddSpOffsetSafe(cg.x2, helper_vec_arg_base_ + 16);
         cg.mov(cg.w3, features_.feat_afp ? 1U : 0U);
         EmitRelocMov64(
             16U, AotRelocKind::kRelocHelperAddr,
@@ -4778,10 +5043,12 @@ class AotRelocatableEmitter {
                                                                    : AotHelperId::kVecExp2Fn));
         cg.blr(cg.x16);
         EmitRestoreLiveRegs(live);
-        ScopedTempVec tvd(*this, 0U, 2U);
-        const VReg d = DestVec(dst, tvd.V());
-        EmitLoadStack128(QRegFor(d.getIdx()), temp_vec_base_ + 16);
-        CommitVec(dst, d);
+        {
+          ScopedTempVec tvd(*this, 0U, 0U);
+          const VReg d = DestVec(dst, tvd.V());
+          EmitLoadStack128(QRegFor(d.getIdx()), helper_vec_arg_base_ + 16);
+          CommitVec(dst, d);
+        }
         return true;
       }
 
@@ -4868,17 +5135,19 @@ class AotRelocatableEmitter {
           return true;
         }
         const LiveSaveState live = ComputeLiveAcross(instr, true);
-        ScopedTempVec tv0(*this, 0U, 0U);
-        const VReg s1 = LoadVec(instr->src1.value, tv0.V());
-        ScopedTempVec tv1(*this, RegBit(s1), 1U);
-        const VReg s2 = LoadVec(instr->src2.value, tv1.V());
-        EmitStoreStack128(QRegFor(s1.getIdx()), temp_vec_base_);
-        EmitStoreStack128(QRegFor(s2.getIdx()), temp_vec_base_ + 16);
+        {
+          ScopedTempVec tv0(*this, 0U, 0U);
+          const VReg s1 = LoadVec(instr->src1.value, tv0.V());
+          ScopedTempVec tv1(*this, RegBit(s1), 1U);
+          const VReg s2 = LoadVec(instr->src2.value, tv1.V());
+          EmitStoreStack128(QRegFor(s1.getIdx()), helper_vec_arg_base_);
+          EmitStoreStack128(QRegFor(s2.getIdx()), helper_vec_arg_base_ + 16);
+        }
         EmitSaveLiveRegs(live);
         cg.mov(cg.x0, cg.x19);
-        cg.add(cg.x1, cg.sp, static_cast<std::uint32_t>(temp_vec_base_));
-        cg.add(cg.x2, cg.sp, static_cast<std::uint32_t>(temp_vec_base_ + 16));
-        cg.add(cg.x3, cg.sp, static_cast<std::uint32_t>(temp_vec_base_ + 32));
+        EmitAddSpOffsetSafe(cg.x1, helper_vec_arg_base_);
+        EmitAddSpOffsetSafe(cg.x2, helper_vec_arg_base_ + 16);
+        EmitAddSpOffsetSafe(cg.x3, helper_vec_arg_base_ + 32);
         cg.mov(cg.w4, static_cast<std::uint32_t>(pack_type));
         cg.mov(cg.w5, features_.feat_afp ? 1U : 0U);
         EmitRelocMov64(16U, AotRelocKind::kRelocHelperAddr,
@@ -4889,10 +5158,12 @@ class AotRelocatableEmitter {
           cg.movz(cg.w16, 0U);
           StoreFlagSlot(dst, cg.w16);
         }
-        ScopedTempVec tvd(*this, 0U, 2U);
-        const VReg d = DestVec(dst, tvd.V());
-        EmitLoadStack128(QRegFor(d.getIdx()), temp_vec_base_ + 32);
-        CommitVec(dst, d);
+        {
+          ScopedTempVec tvd(*this, 0U, 0U);
+          const VReg d = DestVec(dst, tvd.V());
+          EmitLoadStack128(QRegFor(d.getIdx()), helper_vec_arg_base_ + 32);
+          CommitVec(dst, d);
+        }
         return true;
       }
 
@@ -4928,22 +5199,27 @@ class AotRelocatableEmitter {
           return true;
         }
         const LiveSaveState live = ComputeLiveAcross(instr, true);
-        ScopedTempVec tv0(*this, 0U, 0U);
-        EmitStoreStack128(QRegFor(LoadVec(instr->src1.value, tv0.V()).getIdx()), temp_vec_base_);
+        {
+          ScopedTempVec tv0(*this, 0U, 0U);
+          EmitStoreStack128(QRegFor(LoadVec(instr->src1.value, tv0.V()).getIdx()),
+                            helper_vec_arg_base_);
+        }
         EmitSaveLiveRegs(live);
         cg.mov(cg.x0, cg.x19);
-        cg.add(cg.x1, cg.sp, static_cast<std::uint32_t>(temp_vec_base_));
-        cg.add(cg.x2, cg.sp, static_cast<std::uint32_t>(temp_vec_base_ + 16));
+        EmitAddSpOffsetSafe(cg.x1, helper_vec_arg_base_);
+        EmitAddSpOffsetSafe(cg.x2, helper_vec_arg_base_ + 16);
         cg.mov(cg.w3, static_cast<std::uint32_t>(pack_type));
         cg.mov(cg.w4, features_.feat_afp ? 1U : 0U);
         EmitRelocMov64(16U, AotRelocKind::kRelocHelperAddr,
                        static_cast<std::uint64_t>(AotHelperId::kVecUnpackD3dFn));
         cg.blr(cg.x16);
         EmitRestoreLiveRegs(live);
-        ScopedTempVec tvd(*this, 0U, 2U);
-        const VReg d = DestVec(dst, tvd.V());
-        EmitLoadStack128(QRegFor(d.getIdx()), temp_vec_base_ + 16);
-        CommitVec(dst, d);
+        {
+          ScopedTempVec tvd(*this, 0U, 0U);
+          const VReg d = DestVec(dst, tvd.V());
+          EmitLoadStack128(QRegFor(d.getIdx()), helper_vec_arg_base_ + 16);
+          CommitVec(dst, d);
+        }
         return true;
       }
 
@@ -5160,18 +5436,20 @@ class AotRelocatableEmitter {
           if (ea_w.getIdx() != a64::reg_idx_scratch1) {
             cg.mov(cg.w17, ea_w);
           }
+          EmitStoreStack64(cg.x17, helper_scalar_arg_base_);
           EmitSaveLiveRegs(live);
           EmitRelocMov64(0U, AotRelocKind::kRelocHelperAddr,
                          static_cast<std::uint64_t>(AotHelperId::kBackendPtr));
-          cg.mov(cg.w1, cg.w17);
+          EmitLoadStack64(cg.x1, helper_scalar_arg_base_);
           EmitRelocMov64(16U, AotRelocKind::kRelocHelperAddr,
                          static_cast<std::uint64_t>(AotHelperId::kMmioRead32Fn));
           cg.blr(cg.x16);
-          cg.mov(cg.w16, cg.w0);
           if (!be) {
-            cg.rev(cg.w16, cg.w16);
+            cg.rev(cg.w0, cg.w0);
           }
+          EmitStoreStack64(cg.x0, helper_scalar_arg_base_);
           EmitRestoreLiveRegs(live);
+          EmitLoadStack64(cg.x16, helper_scalar_arg_base_);
           if (dst->type == hir::TypeName::kFloat32) {
             ScopedTempVec tv(*this, 0U, 0U);
             const VReg d = DestVec(dst, tv.V());
@@ -5290,6 +5568,7 @@ class AotRelocatableEmitter {
           if (ea_w.getIdx() != a64::reg_idx_scratch1) {
             cg.mov(cg.w17, ea_w);
           }
+          EmitStoreStack64(cg.x17, helper_scalar_arg_base_);
           if (val->type == hir::TypeName::kFloat32) {
             ScopedTempVec tv(*this, 0U, 0U);
             cg.fmov(cg.w16, SRegFor(LoadVec(val, tv.V()).getIdx()));
@@ -5302,11 +5581,12 @@ class AotRelocatableEmitter {
           if (!be) {
             cg.rev(cg.w16, cg.w16);
           }
+          EmitStoreStack64(cg.x16, helper_scalar_arg_base_ + 8);
           EmitSaveLiveRegs(live);
           EmitRelocMov64(0U, AotRelocKind::kRelocHelperAddr,
                          static_cast<std::uint64_t>(AotHelperId::kBackendPtr));
-          cg.mov(cg.w1, cg.w17);
-          cg.mov(cg.w2, cg.w16);
+          EmitLoadStack64(cg.x1, helper_scalar_arg_base_);
+          EmitLoadStack64(cg.x2, helper_scalar_arg_base_ + 8);
           EmitRelocMov64(16U, AotRelocKind::kRelocHelperAddr,
                          static_cast<std::uint64_t>(AotHelperId::kMmioWrite32Fn));
           cg.blr(cg.x16);
@@ -5350,18 +5630,20 @@ class AotRelocatableEmitter {
         if (ea_w.getIdx() != a64::reg_idx_scratch1) {
           cg.mov(cg.w17, ea_w);
         }
+        EmitStoreStack64(cg.x17, helper_scalar_arg_base_);
         EmitSaveLiveRegs(live);
         EmitRelocMov64(0U, AotRelocKind::kRelocHelperAddr,
                        static_cast<std::uint64_t>(AotHelperId::kReservationTable));
         cg.mov(cg.x1, cg.x19);
-        cg.mov(cg.w2, cg.w17);
+        EmitLoadStack64(cg.x2, helper_scalar_arg_base_);
         cg.mov(cg.w3, be ? 1U : 0U);
         EmitRelocMov64(16U, AotRelocKind::kRelocHelperAddr,
                        static_cast<std::uint64_t>(is_64 ? AotHelperId::kReserveLoad64Fn
                                                         : AotHelperId::kReserveLoad32Fn));
         cg.blr(cg.x16);
-        cg.mov(cg.x16, cg.x0);
+        EmitStoreStack64(cg.x0, helper_scalar_arg_base_);
         EmitRestoreLiveRegs(live);
+        EmitLoadStack64(cg.x16, helper_scalar_arg_base_);
         is_64 ? CommitGpr(instr->dest, cg.x16) : CommitGpr32(instr->dest, cg.w16);
         return true;
       }
@@ -5375,6 +5657,7 @@ class AotRelocatableEmitter {
         if (ea_w.getIdx() != a64::reg_idx_scratch1) {
           cg.mov(cg.w17, ea_w);
         }
+        EmitStoreStack64(cg.x17, helper_scalar_arg_base_);
         if (is_64) {
           const XReg v = LoadGpr64(instr->src2.value, cg.x16);
           if (v.getIdx() != a64::reg_idx_scratch0) {
@@ -5386,19 +5669,21 @@ class AotRelocatableEmitter {
             cg.mov(cg.w16, v);
           }
         }
+        EmitStoreStack64(cg.x16, helper_scalar_arg_base_ + 8);
         EmitSaveLiveRegs(live);
         EmitRelocMov64(0U, AotRelocKind::kRelocHelperAddr,
                        static_cast<std::uint64_t>(AotHelperId::kReservationTable));
         cg.mov(cg.x1, cg.x19);
-        cg.mov(cg.w2, cg.w17);
-        is_64 ? cg.mov(cg.x3, cg.x16) : cg.mov(cg.w3, cg.w16);
+        EmitLoadStack64(cg.x2, helper_scalar_arg_base_);
+        EmitLoadStack64(cg.x3, helper_scalar_arg_base_ + 8);
         cg.mov(cg.w4, be ? 1U : 0U);
         EmitRelocMov64(16U, AotRelocKind::kRelocHelperAddr,
                        static_cast<std::uint64_t>(is_64 ? AotHelperId::kReserveStore64Fn
                                                         : AotHelperId::kReserveStore32Fn));
         cg.blr(cg.x16);
-        cg.mov(cg.w16, cg.w0);
+        EmitStoreStack64(cg.x0, helper_scalar_arg_base_);
         EmitRestoreLiveRegs(live);
+        EmitLoadStack64(cg.x16, helper_scalar_arg_base_);
         CommitGpr32(instr->dest, cg.w16);
         return true;
       }
@@ -5431,6 +5716,7 @@ class AotRelocatableEmitter {
             cg.rev(t_exp.X(), t_exp.X());
           }
           EmitDirtyMarkAfterStore(flags, 8U);
+          EmitBumpReservationEpochFromX17();
           CommitGpr(instr->dest, t_exp.X());
         } else {
           const WReg e = LoadGpr32(instr->src2.value, t_exp.W());
@@ -5450,6 +5736,7 @@ class AotRelocatableEmitter {
             cg.rev(t_exp.W(), t_exp.W());
           }
           EmitDirtyMarkAfterStore(flags, 4U);
+          EmitBumpReservationEpochFromX17();
           CommitGpr32(instr->dest, t_exp.W());
         }
         return true;
@@ -5469,10 +5756,12 @@ class AotRelocatableEmitter {
           if (is_64) {
             cg.ldaddal(LoadGpr64(instr->src2.value, t_delta.X()), t_old.X(), ptr(t_ptr.X()));
             EmitDirtyMarkAfterStore(flags, 8U);
+            EmitBumpReservationEpochFromX17();
             CommitGpr(instr->dest, t_old.X());
           } else {
             cg.ldaddal(LoadGpr32(instr->src2.value, t_delta.W()), t_old.W(), ptr(t_ptr.X()));
             EmitDirtyMarkAfterStore(flags, 4U);
+            EmitBumpReservationEpochFromX17();
             CommitGpr32(instr->dest, t_old.W());
           }
         } else {
@@ -5492,6 +5781,7 @@ class AotRelocatableEmitter {
             cg.b(NE, retry);
             cg.rev(t_old.X(), t_old.X());
             EmitDirtyMarkAfterStore(flags, 8U);
+            EmitBumpReservationEpochFromX17();
             CommitGpr(instr->dest, t_old.X());
           } else {
             const WReg delta = LoadGpr32(instr->src2.value, t_delta.W());
@@ -5506,6 +5796,7 @@ class AotRelocatableEmitter {
             cg.b(NE, retry);
             cg.rev(t_old.W(), t_old.W());
             EmitDirtyMarkAfterStore(flags, 4U);
+            EmitBumpReservationEpochFromX17();
             CommitGpr32(instr->dest, t_old.W());
           }
         }
@@ -5535,6 +5826,7 @@ class AotRelocatableEmitter {
             cg.rev(t_old.X(), t_old.X());
           }
           EmitDirtyMarkAfterStore(flags, 8U);
+          EmitBumpReservationEpochFromX17();
           CommitGpr(instr->dest, t_old.X());
         } else {
           const WReg d = LoadGpr32(instr->src2.value, t_des.W());
@@ -5549,6 +5841,7 @@ class AotRelocatableEmitter {
             cg.rev(t_old.W(), t_old.W());
           }
           EmitDirtyMarkAfterStore(flags, 4U);
+          EmitBumpReservationEpochFromX17();
           CommitGpr32(instr->dest, t_old.W());
         }
         return true;
@@ -5575,8 +5868,9 @@ class AotRelocatableEmitter {
         EmitRelocMov64(16U, AotRelocKind::kRelocHelperAddr,
                        static_cast<std::uint64_t>(AotHelperId::kLoadClockFn));
         cg.blr(cg.x16);
-        cg.mov(cg.x16, cg.x0);
+        EmitStoreStack64(cg.x0, helper_scalar_arg_base_);
         EmitRestoreLiveRegs(live);
+        EmitLoadStack64(cg.x16, helper_scalar_arg_base_);
         CommitGpr(instr->dest, cg.x16);
         return true;
       }
@@ -5678,13 +5972,23 @@ class AotRelocatableEmitter {
         const bool is_tail_or_noreturn =
             hir::HasCallFlag(static_cast<hir::CallFlags>(instr->flags), hir::CallFlags::kTail) ||
             hir::HasCallFlag(static_cast<hir::CallFlags>(instr->flags), hir::CallFlags::kNoReturn);
-        const LiveSaveState live =
-            is_tail_or_noreturn ? LiveSaveState{} : ComputeLiveAcross(instr, false);
 
         EmitFlushModifiedPromoted();
-        if (!is_tail_or_noreturn) {
-          EmitSaveLiveRegs(live);
+        if (is_tail_or_noreturn) {
+          // C-1 / C-2: Flush modified promoted regs ONCE, tear down the frame, and emit a true
+          // tail branch (relocated direct B or indirect BR x17). Never BL then EmitEpilogue!
+          EmitFrameTeardown();
+          if (options_.devirtualize_direct_calls && target_addr != 0U) {
+            EmitRelocDirectTailJump(target_addr);
+          } else {
+            EmitLoadImm32(cg.w16, target_addr);
+            EmitIndirectTableDispatch(/*is_tail=*/true);
+          }
+          return true;
         }
+
+        const LiveSaveState live = ComputeLiveAcross(instr, false);
+        EmitSaveLiveRegs(live);
 
         if (options_.devirtualize_direct_calls && target_addr != 0U) {
           // Single-instruction devirtualized relocatable BL!
@@ -5692,18 +5996,11 @@ class AotRelocatableEmitter {
           EmitRelocDirectCall(target_addr);
         } else {
           EmitLoadImm32(cg.w16, target_addr);
-          EmitIndirectTableDispatch();
+          EmitIndirectTableDispatch(/*is_tail=*/false);
         }
 
-        if (is_tail_or_noreturn) {
-          if (current_block_ == nullptr || current_block_->next != nullptr ||
-              instr->next != nullptr) {
-            cg.b(epilogue_label_);
-          }
-        } else {
-          EmitRestoreLiveRegs(live);
-          EmitLoadAllPromoted();
-        }
+        EmitRestoreLiveRegs(live);
+        EmitLoadAllPromoted();
         return true;
       }
 
@@ -5711,8 +6008,6 @@ class AotRelocatableEmitter {
         const bool is_tail_or_noreturn =
             hir::HasCallFlag(static_cast<hir::CallFlags>(instr->flags), hir::CallFlags::kTail) ||
             hir::HasCallFlag(static_cast<hir::CallFlags>(instr->flags), hir::CallFlags::kNoReturn);
-        const LiveSaveState live =
-            is_tail_or_noreturn ? LiveSaveState{} : ComputeLiveAcross(instr, false);
 
         const WReg target_w = LoadGpr32(instr->src1.value, cg.w16);
         if (target_w.getIdx() != a64::reg_idx_scratch0) {
@@ -5720,9 +6015,30 @@ class AotRelocatableEmitter {
         }
 
         EmitFlushModifiedPromoted();
-        if (!is_tail_or_noreturn) {
-          EmitSaveLiveRegs(live);
+        if (is_tail_or_noreturn) {
+          // C-1 / C-2: Tear down frame (preserving w16!) then true tail branch (B or BR x17).
+          EmitFrameTeardown();
+          const auto obs_it = indirect_targets_by_pc_.find(instr->guest_pc);
+          if (options_.devirtualize_direct_calls && obs_it != indirect_targets_by_pc_.end() &&
+              !obs_it->second.empty()) {
+            const std::size_t max_guards = std::min<std::size_t>(obs_it->second.size(), 4U);
+            for (std::size_t i = 0U; i < max_guards; ++i) {
+              Label next_guard;
+              EmitLoadImm32(cg.w17, obs_it->second[i]);
+              cg.cmp(cg.w16, cg.w17);
+              cg.b(NE, next_guard);
+              EmitRelocDirectTailJump(obs_it->second[i]);
+              cg.L(next_guard);
+            }
+          }
+          EmitIndirectTableDispatch(/*is_tail=*/true);
+          return true;
         }
+
+        const LiveSaveState live = ComputeLiveAcross(instr, false);
+        EmitStoreStack64(cg.x16, helper_scalar_arg_base_);
+        EmitSaveLiveRegs(live);
+        EmitLoadStack64(cg.x16, helper_scalar_arg_base_);
 
         // Inline polymorphic devirtualization using CfgProfiler observed indirect targets!
         const auto obs_it = indirect_targets_by_pc_.find(instr->guest_pc);
@@ -5739,21 +6055,14 @@ class AotRelocatableEmitter {
             cg.b(after_call);
             cg.L(next_guard);
           }
-          EmitIndirectTableDispatch();
+          EmitIndirectTableDispatch(/*is_tail=*/false);
           cg.L(after_call);
         } else {
-          EmitIndirectTableDispatch();
+          EmitIndirectTableDispatch(/*is_tail=*/false);
         }
 
-        if (is_tail_or_noreturn) {
-          if (current_block_ == nullptr || current_block_->next != nullptr ||
-              instr->next != nullptr) {
-            cg.b(epilogue_label_);
-          }
-        } else {
-          EmitRestoreLiveRegs(live);
-          EmitLoadAllPromoted();
-        }
+        EmitRestoreLiveRegs(live);
+        EmitLoadAllPromoted();
         return true;
       }
 
@@ -5761,26 +6070,25 @@ class AotRelocatableEmitter {
         const bool is_tail_or_noreturn =
             hir::HasCallFlag(static_cast<hir::CallFlags>(instr->flags), hir::CallFlags::kTail) ||
             hir::HasCallFlag(static_cast<hir::CallFlags>(instr->flags), hir::CallFlags::kNoReturn);
-        const LiveSaveState live =
-            is_tail_or_noreturn ? LiveSaveState{} : ComputeLiveAcross(instr, false);
 
         EmitFlushModifiedPromoted();
-        if (!is_tail_or_noreturn) {
-          EmitSaveLiveRegs(live);
+        if (is_tail_or_noreturn) {
+          // C-1 / C-2: Flush promoted regs ONCE, tear down frame, tail-branch to GuestToHostThunk.
+          EmitFrameTeardown();
+          EmitLoadImm64(cg.x0, instr->src1.offset);
+          EmitRelocMov64(17U, AotRelocKind::kRelocCallExtern, 0ULL);
+          cg.br(cg.x17);
+          return true;
         }
+
+        const LiveSaveState live = ComputeLiveAcross(instr, false);
+        EmitSaveLiveRegs(live);
         EmitLoadImm64(cg.x0, instr->src1.offset);
         EmitRelocMov64(16U, AotRelocKind::kRelocCallExtern, 0ULL);
         cg.blr(cg.x16);
 
-        if (is_tail_or_noreturn) {
-          if (current_block_ == nullptr || current_block_->next != nullptr ||
-              instr->next != nullptr) {
-            cg.b(epilogue_label_);
-          }
-        } else {
-          EmitRestoreLiveRegs(live);
-          EmitLoadAllPromoted();
-        }
+        EmitRestoreLiveRegs(live);
+        EmitLoadAllPromoted();
         return true;
       }
 
@@ -5842,7 +6150,7 @@ class AotRelocatableEmitter {
 
   // Fast indirection-table dispatch via pinned x23 with relocatable ResolveFunctionThunk fallback.
   // Expects w16 = 32-bit guest target address.
-  void EmitIndirectTableDispatch() {
+  void EmitIndirectTableDispatch(bool is_tail = false) {
     CodeGenerator& cg = *cg_;
     Label slow_resolve;
     Label call_target;
@@ -5864,7 +6172,11 @@ class AotRelocatableEmitter {
     EmitRelocMov64(17U, AotRelocKind::kRelocResolveThunk, 0ULL);
 
     cg.L(call_target);
-    cg.blr(cg.x17);
+    if (is_tail) {
+      cg.br(cg.x17);
+    } else {
+      cg.blr(cg.x17);
+    }
   }
 
   a64::A64CpuFeatures features_{};
@@ -5890,6 +6202,8 @@ class AotRelocatableEmitter {
 
   std::int32_t frame_size_ = 16;
   std::int32_t callee_save_offset_ = 16;
+  std::int32_t helper_vec_arg_base_ = 16;
+  std::int32_t helper_scalar_arg_base_ = 16;
   std::int32_t spill_base_offset_ = 16;
   std::int32_t flag_slot_base_ = 16;
   std::int32_t temp_gpr_base_ = 16;
@@ -5913,7 +6227,10 @@ class AotRelocatableEmitter {
   std::vector<std::uint32_t> pages;
   const std::uint32_t eff_size = guest_size > 0U ? guest_size : 4U;
   const std::uint32_t first_p = guest_addr >> memory::guest_page_shift_4k;
-  const std::uint32_t last_p = (guest_addr + eff_size - 1U) >> memory::guest_page_shift_4k;
+  const std::uint64_t end_addr = std::min<std::uint64_t>(
+      static_cast<std::uint64_t>(guest_addr) + static_cast<std::uint64_t>(eff_size),
+      0x1'0000'0000ULL);
+  const auto last_p = static_cast<std::uint32_t>((end_addr - 1ULL) >> memory::guest_page_shift_4k);
   for (std::uint32_t p = first_p; p <= last_p; ++p) {
     pages.push_back(p);
   }

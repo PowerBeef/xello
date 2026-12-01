@@ -26,7 +26,7 @@ class HostPathDevice final : public VfsDevice {
  public:
   HostPathDevice(std::string_view mount_path, std::filesystem::path host_root,
                  bool read_only = false, bool atomic_writes = false);
-  ~HostPathDevice() override = default;
+  ~HostPathDevice() override;
 
   VfsStatus Mount() override;
 
@@ -37,13 +37,21 @@ class HostPathDevice final : public VfsDevice {
   [[nodiscard]] std::string_view FormatName() const noexcept override { return "HostDirectory"; }
 
   [[nodiscard]] const std::filesystem::path& host_path() const noexcept { return host_root_; }
+  [[nodiscard]] const std::filesystem::path& canonical_root() const noexcept {
+    return canonical_root_;
+  }
+  [[nodiscard]] int root_fd() const noexcept { return root_fd_; }
 
   [[nodiscard]] std::uint32_t total_allocation_units() const noexcept override;
   [[nodiscard]] std::uint32_t available_allocation_units() const noexcept override;
   [[nodiscard]] std::uint32_t bytes_per_sector() const noexcept override { return 4096U; }
 
  private:
+  void CloseRootFd() noexcept;
+
   std::filesystem::path host_root_;
+  std::filesystem::path canonical_root_;
+  int root_fd_ = -1;
   bool read_only_ = false;
   bool atomic_writes_ = false;
 };

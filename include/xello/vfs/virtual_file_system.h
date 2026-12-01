@@ -7,6 +7,8 @@
 #include "xello/vfs/vfs_entry.h"
 #include "xello/vfs/vfs_file.h"
 
+#include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -14,8 +16,10 @@
 #include <memory>
 #include <mutex>
 #include <ostream>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace xello::vfs {
@@ -60,6 +64,7 @@ struct AutoMountResult {
   VfsDevice* device = nullptr;
   std::string mount_path;
   std::string format_name;
+  std::shared_ptr<VfsDevice> shared_device;
 };
 
 using DiscChangeCallback = std::function<void(std::string_view mount_path, VfsDevice* new_device,
@@ -86,6 +91,7 @@ class VirtualFileSystem {
   VfsStatus MountDevice(std::string_view mount_path, std::unique_ptr<VfsDevice> device);
   VfsStatus UnmountDevice(std::string_view mount_path);
   [[nodiscard]] VfsDevice* FindDevice(std::string_view path) const;
+  [[nodiscard]] std::shared_ptr<VfsDevice> FindDeviceShared(std::string_view path) const;
   [[nodiscard]] std::vector<VfsDevice*> MountedDevices() const;
 
   // Symbolic links (e.g., "game:", "d:", "cache:", "content:", "update:").
@@ -95,6 +101,7 @@ class VirtualFileSystem {
 
   // Path resolution & file operations.
   [[nodiscard]] VfsEntry* ResolvePath(std::string_view path) const;
+  [[nodiscard]] std::shared_ptr<VfsEntry> ResolvePathShared(std::string_view path) const;
   VfsStatus OpenFile(std::string_view path, VfsFileAccess access,
                      std::unique_ptr<VfsFile>* out_file) const;
   VfsStatus ReadFileAll(std::string_view path, std::vector<std::byte>* out_data) const;
@@ -127,15 +134,20 @@ class VirtualFileSystem {
   };
 
   [[nodiscard]] std::string ResolveSymbolicLinksLocked(std::string_view path) const;
-  [[nodiscard]] std::pair<VfsDevice*, std::string> MatchDeviceLocked(
+  [[nodiscard]] std::pair<std::shared_ptr<VfsDevice>, std::string> MatchDeviceLocked(
       std::string_view resolved_path) const;
 
-  mutable std::mutex mutex_;
-  std::vector<std::unique_ptr<VfsDevice>> devices_;
+  mutable std::shared_mutex mutex_;
+  std::vector<std::shared_ptr<VfsDevice>> devices_;
   std::vector<SymlinkEntry> symlinks_;
   std::vector<CallbackEntry> disc_callbacks_;
   std::uint64_t next_callback_token_ = 1U;
-  std::uint64_t disc_swap_generation_ = 0U;
+  std::atomic<std::uint64_t> disc_swap_generation_{0U};
+
+  mutable std::mutex callback_wait_mutex_;
+  std::condition_variable callback_wait_cv_;
+  std::size_t active_disc_callbacks_ = 0U;
+  std::vector<std::thread::id> active_callback_threads_;
 };
 
 }  // namespace xello::vfs

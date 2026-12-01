@@ -18,6 +18,11 @@ void Metal4BarrierTracker::BeginCommandBuffer() noexcept {
   for (auto& state : domains_) {
     state.encoder_dirty_stages = GpuStage::kNone;
     state.encoder_aliased = false;
+    state.encoder_satisfied_consumers = GpuStage::kNone;
+    state.encoder_satisfied_alias_consumers = GpuStage::kNone;
+    state.producer_flushed_stages = GpuStage::kNone;
+    state.producer_satisfied_queue_consumers = GpuStage::kNone;
+    state.producer_satisfied_queue_alias_consumers = GpuStage::kNone;
   }
 }
 
@@ -40,14 +45,40 @@ void Metal4BarrierTracker::EndEncoder() noexcept {
     return;
   }
   // Promote all writes issued inside the ending encoder into queue-level dirty state so subsequent
-  // encoders know which queue stages must complete before reading.
+  // encoders know which queue stages must complete before reading. Preserve producer-barrier
+  // satisfaction ONLY for downstream queue stages explicitly covered when all encoder dirty stages
+  // were flushed.
   for (auto& state : domains_) {
     if (state.encoder_dirty_stages != GpuStage::kNone) {
+      const GpuStage remaining_unflushed =
+          state.encoder_dirty_stages & ~state.producer_flushed_stages;
+      const bool had_prior_queue_dirty = state.queue_dirty_stages != GpuStage::kNone;
       state.queue_dirty_stages |= state.encoder_dirty_stages;
       state.queue_aliased = state.queue_aliased || state.encoder_aliased;
-      state.encoder_dirty_stages = GpuStage::kNone;
-      state.encoder_aliased = false;
+
+      if (remaining_unflushed == GpuStage::kNone && !had_prior_queue_dirty) {
+        state.queue_satisfied_consumers = state.producer_satisfied_queue_consumers;
+        state.queue_satisfied_alias_consumers = state.producer_satisfied_queue_alias_consumers;
+      } else {
+        // Any unflushed write or pre-existing queue dirty state requires re-synchronizing all
+        // consumer stages unless explicitly satisfied by both.
+        state.queue_satisfied_consumers =
+            had_prior_queue_dirty
+                ? (state.queue_satisfied_consumers & state.producer_satisfied_queue_consumers)
+                : GpuStage::kNone;
+        state.queue_satisfied_alias_consumers =
+            had_prior_queue_dirty ? (state.queue_satisfied_alias_consumers &
+                                     state.producer_satisfied_queue_alias_consumers)
+                                  : GpuStage::kNone;
+      }
     }
+    state.encoder_dirty_stages = GpuStage::kNone;
+    state.encoder_aliased = false;
+    state.encoder_satisfied_consumers = GpuStage::kNone;
+    state.encoder_satisfied_alias_consumers = GpuStage::kNone;
+    state.producer_flushed_stages = GpuStage::kNone;
+    state.producer_satisfied_queue_consumers = GpuStage::kNone;
+    state.producer_satisfied_queue_alias_consumers = GpuStage::kNone;
   }
   active_encoder_ = EncoderDomain::kNone;
 }
@@ -65,9 +96,16 @@ void Metal4BarrierTracker::RecordWrite(ResourceDomain domain, GpuStage producer_
   if (active_encoder_ != EncoderDomain::kNone) {
     state.encoder_dirty_stages |= producer_stage;
     state.encoder_aliased = state.encoder_aliased || resource_aliased;
+    state.encoder_satisfied_consumers = GpuStage::kNone;
+    state.encoder_satisfied_alias_consumers = GpuStage::kNone;
+    state.producer_flushed_stages &= ~producer_stage;
+    state.producer_satisfied_queue_consumers = GpuStage::kNone;
+    state.producer_satisfied_queue_alias_consumers = GpuStage::kNone;
   } else {
     state.queue_dirty_stages |= producer_stage;
     state.queue_aliased = state.queue_aliased || resource_aliased;
+    state.queue_satisfied_consumers = GpuStage::kNone;
+    state.queue_satisfied_alias_consumers = GpuStage::kNone;
   }
 }
 
@@ -82,47 +120,131 @@ BarrierRecord Metal4BarrierTracker::PlanReadBarrier(ResourceDomain domain, GpuSt
   DomainHazardState& state = domains_[idx];
 
   // Priority 1: Intra-pass dependency (write happened earlier in the SAME encoder).
+  // Satisfying consumer_stage NEVER erases dirty state for other stages or later aliased reads.
   if (state.encoder_dirty_stages != GpuStage::kNone && active_encoder_ != EncoderDomain::kNone) {
     const GpuStage valid_mask = ValidStagesForEncoder(active_encoder_);
     const GpuStage after = state.encoder_dirty_stages & valid_mask;
     const GpuStage before = consumer_stage & valid_mask;
-    if (after != GpuStage::kNone && before != GpuStage::kNone) {
-      const BarrierVisibility vis = (state.encoder_aliased || aliased_read)
-                                        ? BarrierVisibility::kDeviceAndAlias
-                                        : BarrierVisibility::kDevice;
-      state.encoder_dirty_stages = GpuStage::kNone;
-      state.encoder_aliased = false;
+    const bool need_alias = state.encoder_aliased || aliased_read;
+    const GpuStage already_satisfied = need_alias ? state.encoder_satisfied_alias_consumers
+                                                  : state.encoder_satisfied_consumers;
+    const GpuStage unsatisfied = before & ~already_satisfied;
+    if (after != GpuStage::kNone && unsatisfied != GpuStage::kNone) {
+      const BarrierVisibility vis =
+          need_alias ? BarrierVisibility::kDeviceAndAlias : BarrierVisibility::kDevice;
+      state.encoder_satisfied_consumers |= unsatisfied;
+      if (need_alias) {
+        state.encoder_satisfied_alias_consumers |= unsatisfied;
+      }
       ++stats_.intrapass_barriers;
       RecordVisibilityStats(vis);
       return BarrierRecord{
           .kind = BarrierKind::kIntraPass,
           .after_stages = after,
-          .before_stages = before,
+          .before_stages = unsatisfied,
           .visibility = vis,
       };
     }
   }
 
   // Priority 2: Consumer queue barrier (write happened in an earlier encoder on the same queue).
+  // Track satisfaction per consumer stage and alias level so satisfying e.g. kFragment never
+  // wipes pending visibility for kVertex / kMesh / kDispatch or a subsequent aliased_read=true.
   if (state.queue_dirty_stages != GpuStage::kNone) {
-    const BarrierVisibility vis = (state.queue_aliased || aliased_read)
-                                      ? BarrierVisibility::kDeviceAndAlias
-                                      : BarrierVisibility::kDevice;
-    const GpuStage after = state.queue_dirty_stages;
-    state.queue_dirty_stages = GpuStage::kNone;
-    state.queue_aliased = false;
-    ++stats_.consumer_barriers;
-    RecordVisibilityStats(vis);
-    return BarrierRecord{
-        .kind = BarrierKind::kConsumerQueue,
-        .after_stages = after,
-        .before_stages = consumer_stage,
-        .visibility = vis,
-    };
+    const bool need_alias = state.queue_aliased || aliased_read;
+    const GpuStage already_satisfied =
+        need_alias ? state.queue_satisfied_alias_consumers : state.queue_satisfied_consumers;
+    const GpuStage unsatisfied = consumer_stage & ~already_satisfied;
+    if (unsatisfied != GpuStage::kNone) {
+      const BarrierVisibility vis =
+          need_alias ? BarrierVisibility::kDeviceAndAlias : BarrierVisibility::kDevice;
+      state.queue_satisfied_consumers |= unsatisfied;
+      if (need_alias) {
+        state.queue_satisfied_alias_consumers |= unsatisfied;
+      }
+      ++stats_.consumer_barriers;
+      RecordVisibilityStats(vis);
+      return BarrierRecord{
+          .kind = BarrierKind::kConsumerQueue,
+          .after_stages = state.queue_dirty_stages,
+          .before_stages = unsatisfied,
+          .visibility = vis,
+      };
+    }
   }
 
   ++stats_.elided_barriers;
   return BarrierRecord{};
+}
+
+std::size_t Metal4BarrierTracker::PlanReadBarriers(
+    ResourceDomain domain, GpuStage consumer_stage, bool aliased_read,
+    std::array<BarrierRecord, 2U>& out_records) noexcept {
+  out_records = {};
+  const auto idx = static_cast<std::size_t>(domain);
+  if (idx >= domain_count || consumer_stage == GpuStage::kNone) {
+    ++stats_.elided_barriers;
+    return 0U;
+  }
+
+  std::size_t count = 0U;
+  DomainHazardState& state = domains_[idx];
+
+  // Queue barrier first (synchronizes writes from earlier encoders on the queue).
+  if (state.queue_dirty_stages != GpuStage::kNone) {
+    const bool need_alias = state.queue_aliased || aliased_read;
+    const GpuStage already_satisfied =
+        need_alias ? state.queue_satisfied_alias_consumers : state.queue_satisfied_consumers;
+    const GpuStage unsatisfied = consumer_stage & ~already_satisfied;
+    if (unsatisfied != GpuStage::kNone) {
+      const BarrierVisibility vis =
+          need_alias ? BarrierVisibility::kDeviceAndAlias : BarrierVisibility::kDevice;
+      state.queue_satisfied_consumers |= unsatisfied;
+      if (need_alias) {
+        state.queue_satisfied_alias_consumers |= unsatisfied;
+      }
+      ++stats_.consumer_barriers;
+      RecordVisibilityStats(vis);
+      out_records[count++] = BarrierRecord{
+          .kind = BarrierKind::kConsumerQueue,
+          .after_stages = state.queue_dirty_stages,
+          .before_stages = unsatisfied,
+          .visibility = vis,
+      };
+    }
+  }
+
+  // Intra-pass barrier second (synchronizes writes from earlier draws/dispatches in THIS encoder).
+  if (state.encoder_dirty_stages != GpuStage::kNone && active_encoder_ != EncoderDomain::kNone) {
+    const GpuStage valid_mask = ValidStagesForEncoder(active_encoder_);
+    const GpuStage after = state.encoder_dirty_stages & valid_mask;
+    const GpuStage before = consumer_stage & valid_mask;
+    const bool need_alias = state.encoder_aliased || aliased_read;
+    const GpuStage already_satisfied = need_alias ? state.encoder_satisfied_alias_consumers
+                                                  : state.encoder_satisfied_consumers;
+    const GpuStage unsatisfied = before & ~already_satisfied;
+    if (after != GpuStage::kNone && unsatisfied != GpuStage::kNone) {
+      const BarrierVisibility vis =
+          need_alias ? BarrierVisibility::kDeviceAndAlias : BarrierVisibility::kDevice;
+      state.encoder_satisfied_consumers |= unsatisfied;
+      if (need_alias) {
+        state.encoder_satisfied_alias_consumers |= unsatisfied;
+      }
+      ++stats_.intrapass_barriers;
+      RecordVisibilityStats(vis);
+      out_records[count++] = BarrierRecord{
+          .kind = BarrierKind::kIntraPass,
+          .after_stages = after,
+          .before_stages = unsatisfied,
+          .visibility = vis,
+      };
+    }
+  }
+
+  if (count == 0U) {
+    ++stats_.elided_barriers;
+  }
+  return count;
 }
 
 BarrierRecord Metal4BarrierTracker::PlanProducerBarrier(ResourceDomain domain,
@@ -137,15 +259,18 @@ BarrierRecord Metal4BarrierTracker::PlanProducerBarrier(ResourceDomain domain,
   const auto idx = static_cast<std::size_t>(domain);
   if (idx < domain_count) {
     DomainHazardState& state = domains_[idx];
-    // Producer barrier flushes encoder writes to the requested visibility point so subsequent
-    // encoders on the queue do not need a duplicate consumer barrier for the same stages.
-    state.encoder_dirty_stages &= ~after_stages;
-    if (state.encoder_dirty_stages == GpuStage::kNone) {
-      state.encoder_aliased = false;
-    }
-    state.queue_dirty_stages &= ~after_stages;
-    if (state.queue_dirty_stages == GpuStage::kNone) {
-      state.queue_aliased = false;
+    // Per Metal 4.1 (MTL4CommandEncoder.h), barrierAfterStages:beforeQueueStages: synchronizes
+    // subsequent encoders ONLY for before_queue_stages (NOT same-encoder draws and NOT other
+    // consumer stages). Keep encoder_dirty_stages intact for intra-pass readers, and record which
+    // downstream queue stages are satisfied once EndEncoder promotes the write.
+    const bool flushes_device = HasVisibility(visibility, BarrierVisibility::kDevice);
+    const bool flushes_alias = HasVisibility(visibility, BarrierVisibility::kResourceAlias);
+    if (flushes_device) {
+      state.producer_flushed_stages |= after_stages;
+      state.producer_satisfied_queue_consumers |= before_queue_stages;
+      if (flushes_alias) {
+        state.producer_satisfied_queue_alias_consumers |= before_queue_stages;
+      }
     }
   }
 

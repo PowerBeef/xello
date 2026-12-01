@@ -10,11 +10,14 @@
 #include "xello/base/logging.h"
 #include "xello/base/profiling.h"
 #include "xello/gpu/metal4/metal4_context.h"
+#include "xello/gpu/metal4/texture_cache.h"
 #include "xello/memory/memory.h"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -171,13 +174,13 @@ void ForEachSurfaceTile(const EdramSurfaceDesc& surface, Callback&& callback) no
   std::error_code ec;
   const fs::path rel(k_rov_shader_rel_path);
 
-  const fs::path direct = fs::path("shaders") / rel;
+  fs::path direct = fs::path("shaders") / rel;
   if (fs::is_regular_file(direct, ec)) {
     return direct;
   }
 
 #if defined(XELLO_SHADERS_DIR)
-  const fs::path build_dir = fs::path(XELLO_SHADERS_DIR) / rel;
+  fs::path build_dir = fs::path(XELLO_SHADERS_DIR) / rel;
   if (fs::is_regular_file(build_dir, ec)) {
     return build_dir;
   }
@@ -385,21 +388,47 @@ EdramRovImageblockSpecKey BuildImageblockSpecKey(const EdramRovDrawRequest& requ
 // CVar `gpu.edram_mode` & EdramTierPolicy Pure C++23 Implementation
 // =============================================================================
 
+namespace {
+
+std::mutex g_edram_mode_cvar_mutex;
+std::atomic<bool> g_edram_mode_cvar_registered{false};
+std::atomic<std::uint8_t> g_cached_edram_mode{static_cast<std::uint8_t>(EdramModeOverride::kAuto)};
+
+}  // namespace
+
 void RegisterEdramModeCVar() {
-  (void)xello::base::CVarRegistry::Instance().Register<std::string>(
+  std::scoped_lock lock(g_edram_mode_cvar_mutex);
+  auto& reg = xello::base::CVarRegistry::Instance();
+  const bool already_present = reg.Find(k_edram_mode_cvar_name).has_value();
+  auto cvar = reg.Register<std::string>(
       "gpu", "edram_mode", std::string("auto"),
       "Two-Tier 10 MiB eDRAM execution mode: auto | tier_a | tier_b");
+  g_cached_edram_mode.store(static_cast<std::uint8_t>(ParseEdramModeOverride(cvar.Get())),
+                            std::memory_order_relaxed);
+  if (!already_present || !g_edram_mode_cvar_registered.load(std::memory_order_acquire)) {
+    cvar.AddChangeCallback([](const xello::base::CVarSnapshot& snap) {
+      if (const auto* s = std::get_if<std::string>(&snap.value)) {
+        g_cached_edram_mode.store(static_cast<std::uint8_t>(ParseEdramModeOverride(*s)),
+                                  std::memory_order_relaxed);
+      }
+    });
+    g_edram_mode_cvar_registered.store(true, std::memory_order_release);
+  }
 }
 
 EdramModeOverride ParseEdramModeOverride(std::string_view value) noexcept {
-  std::string lower;
-  lower.reserve(value.size());
+  std::array<char, 16U> buf{};
+  std::size_t len = 0U;
   for (const char ch : value) {
     if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
       continue;
     }
-    lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+    if (len >= buf.size()) {
+      return EdramModeOverride::kAuto;
+    }
+    buf[len++] = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
   }
+  const std::string_view lower(buf.data(), len);
   if (lower == "tier_a" || lower == "tiera" || lower == "tbdr") {
     return EdramModeOverride::kTierA;
   }
@@ -422,11 +451,18 @@ std::string_view EdramModeOverrideName(EdramModeOverride mode) noexcept {
 }
 
 EdramModeOverride GetConfiguredEdramModeOverride() noexcept {
-  const auto val = xello::base::CVarRegistry::Instance().Get<std::string>(k_edram_mode_cvar_name);
-  if (!val.has_value()) {
+  if (g_edram_mode_cvar_registered.load(std::memory_order_acquire)) {
+    return static_cast<EdramModeOverride>(g_cached_edram_mode.load(std::memory_order_relaxed));
+  }
+  try {
+    const auto val = xello::base::CVarRegistry::Instance().Get<std::string>(k_edram_mode_cvar_name);
+    if (!val.has_value()) {
+      return EdramModeOverride::kAuto;
+    }
+    return ParseEdramModeOverride(*val);
+  } catch (...) {
     return EdramModeOverride::kAuto;
   }
-  return ParseEdramModeOverride(*val);
 }
 
 void EdramTierPolicy::Reset() noexcept {
@@ -624,6 +660,7 @@ struct EdramRovEngine::Impl {
   Metal4Context* context = nullptr;
   Metal4BarrierTracker* barrier_tracker = nullptr;
   xello::memory::Memory* memory = nullptr;
+  TextureCache* texture_cache = nullptr;
 
   EdramTierPolicy tier_policy{};
   EdramRovStats stats{};
@@ -884,7 +921,17 @@ struct EdramRovEngine::Impl {
 
 EdramRovEngine::EdramRovEngine() : impl_(std::make_unique<Impl>()) {}
 
-EdramRovEngine::~EdramRovEngine() { Shutdown(); }
+EdramRovEngine::~EdramRovEngine() {
+  try {
+    Shutdown();
+  } catch (const std::exception& err) {
+    (void)std::fputs("EdramRovEngine::~EdramRovEngine suppressed exception: ", stderr);
+    (void)std::fputs(err.what(), stderr);
+    (void)std::fputc('\n', stderr);
+  } catch (...) {
+    (void)std::fputs("EdramRovEngine::~EdramRovEngine suppressed unknown exception\n", stderr);
+  }
+}
 
 bool EdramRovEngine::Initialize(Metal4Context& context, Metal4BarrierTracker& barrier_tracker,
                                 const EdramRovConfig& config, xello::memory::Memory* memory) {
@@ -1050,11 +1097,16 @@ void EdramRovEngine::Shutdown() {
     impl_->context = nullptr;
     impl_->barrier_tracker = nullptr;
     impl_->memory = nullptr;
+    impl_->texture_cache = nullptr;
     impl_->initialized = false;
   }
 }
 
 bool EdramRovEngine::IsInitialized() const noexcept { return impl_->initialized; }
+
+void EdramRovEngine::AttachTextureCache(TextureCache* texture_cache) noexcept {
+  impl_->texture_cache = texture_cache;
+}
 
 std::uint64_t EdramRovEngine::raw_edram_buffer_gpu_address() const noexcept {
   return impl_->edram_gpu_address;
@@ -1117,7 +1169,12 @@ bool EdramRovEngine::CanUseImageblockCache(const EdramRovDrawRequest& request) n
     return false;
   }
 
-  // Sub-tile unaligned offsets or intra-pass tile overlap require Direct 10 MiB ROV.
+  // Sub-tile unaligned offsets, non-zero window offsets (which translate tile coordinates relative
+  // to screen coordinates in edram_rov_tile_load/store), or intra-pass tile overlap require
+  // Direct 10 MiB ROV.
+  if (request.window_offset_x != 0 || request.window_offset_y != 0) {
+    return false;
+  }
   if (request.depth.active &&
       (request.depth.subtile_offset_x != 0U || request.depth.subtile_offset_y != 0U)) {
     return false;
@@ -1420,12 +1477,12 @@ bool EdramRovEngine::EncodeRovDraw(const EdramRovDrawRequest& request) {
 
   id<MTL4RenderCommandEncoder> enc = impl_->active_render_enc;
   const MTLViewport vp = {
-      0.0,
-      0.0,
-      static_cast<double>(impl_->active_pass_width),
-      static_cast<double>(impl_->active_pass_height),
-      0.0,
-      1.0,
+      .originX = 0.0,
+      .originY = 0.0,
+      .width = static_cast<double>(impl_->active_pass_width),
+      .height = static_cast<double>(impl_->active_pass_height),
+      .znear = 0.0,
+      .zfar = 1.0,
   };
   [enc setViewport:vp];
 
@@ -1434,10 +1491,14 @@ bool EdramRovEngine::EncodeRovDraw(const EdramRovDrawRequest& request) {
     const std::uint32_t sy = std::min(request.scissor_top, impl_->active_pass_height);
     const std::uint32_t ex = std::clamp(request.scissor_right, sx, impl_->active_pass_width);
     const std::uint32_t ey = std::clamp(request.scissor_bottom, sy, impl_->active_pass_height);
-    [enc setScissorRect:MTLScissorRect{sx, sy, ex - sx, ey - sy}];
+    [enc setScissorRect:MTLScissorRect{.x = sx, .y = sy, .width = ex - sx, .height = ey - sy}];
   } else {
-    [enc
-        setScissorRect:MTLScissorRect{0U, 0U, impl_->active_pass_width, impl_->active_pass_height}];
+    [enc setScissorRect:MTLScissorRect{
+                            .x = 0U,
+                            .y = 0U,
+                            .width = impl_->active_pass_width,
+                            .height = impl_->active_pass_height,
+                        }];
   }
 
   [enc setCullMode:ToMtlCullMode(request.cull_mode)];
@@ -1678,15 +1739,19 @@ bool EdramRovEngine::EncodeRovResolveColorToGuest(const EdramRovColorResolveRequ
     impl_->barrier_tracker->EndEncoder();
   }
 
+  const std::uint32_t bpp =
+      request.raw_copy ? (is_64bpp ? 8U : 4U) : ColorFormatBytesPerPixel(request.dest_format);
+  const std::uint32_t eff_p =
+      request.dest_tiled ? xello::base::AlignUp(dest_pitch, 32U) : dest_pitch;
+  const std::uint32_t eff_h =
+      request.dest_tiled ? xello::base::AlignUp(request.dest_offset_y + request.rect_height, 32U)
+                         : (request.dest_offset_y + request.rect_height);
+  const std::uint32_t resolved_bytes = eff_p * eff_h * bpp;
   if (impl_->memory != nullptr && impl_->memory->IsInitialized()) {
-    const std::uint32_t bpp =
-        request.raw_copy ? (is_64bpp ? 8U : 4U) : ColorFormatBytesPerPixel(request.dest_format);
-    const std::uint32_t eff_p =
-        request.dest_tiled ? xello::base::AlignUp(dest_pitch, 32U) : dest_pitch;
-    const std::uint32_t eff_h =
-        request.dest_tiled ? xello::base::AlignUp(request.dest_offset_y + request.rect_height, 32U)
-                           : (request.dest_offset_y + request.rect_height);
-    impl_->memory->dirty_tracker().MarkRangeDirty(params.dest_base_bytes, eff_p * eff_h * bpp);
+    impl_->memory->dirty_tracker().MarkRangeDirty(params.dest_base_bytes, resolved_bytes);
+  }
+  if (impl_->texture_cache != nullptr) {
+    impl_->texture_cache->MarkGpuWrittenRange(params.dest_base_bytes, resolved_bytes);
   }
 
   if (request.clear_edram_after_resolve && (request.clear_write_mask & 0xFU) == 0xFU) {
@@ -1781,14 +1846,17 @@ bool EdramRovEngine::EncodeRovResolveDepthToGuest(const EdramRovDepthTransferReq
     impl_->barrier_tracker->EndEncoder();
   }
 
+  const std::uint32_t eff_p =
+      request.guest_tiled ? xello::base::AlignUp(guest_pitch, 32U) : guest_pitch;
+  const std::uint32_t eff_h =
+      request.guest_tiled ? xello::base::AlignUp(request.guest_offset_y + request.rect_height, 32U)
+                          : (request.guest_offset_y + request.rect_height);
+  const std::uint32_t resolved_bytes = eff_p * eff_h * 4U;
   if (impl_->memory != nullptr && impl_->memory->IsInitialized()) {
-    const std::uint32_t eff_p =
-        request.guest_tiled ? xello::base::AlignUp(guest_pitch, 32U) : guest_pitch;
-    const std::uint32_t eff_h =
-        request.guest_tiled
-            ? xello::base::AlignUp(request.guest_offset_y + request.rect_height, 32U)
-            : (request.guest_offset_y + request.rect_height);
-    impl_->memory->dirty_tracker().MarkRangeDirty(params.guest_base_bytes, eff_p * eff_h * 4U);
+    impl_->memory->dirty_tracker().MarkRangeDirty(params.guest_base_bytes, resolved_bytes);
+  }
+  if (impl_->texture_cache != nullptr) {
+    impl_->texture_cache->MarkGpuWrittenRange(params.guest_base_bytes, resolved_bytes);
   }
 
   if (request.clear_after_resolve) {

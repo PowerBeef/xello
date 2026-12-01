@@ -67,6 +67,29 @@ constexpr std::uint64_t k_zarchive_footer_size = 144ULL;
 }  // namespace
 
 // ============================================================================
+// VfsFile
+// ============================================================================
+
+VfsFile::VfsFile(VfsEntry* entry, VfsFileAccess access) noexcept
+    : VfsFile(entry, nullptr, nullptr, access) {}
+
+VfsFile::VfsFile(VfsEntry* entry, std::shared_ptr<VfsEntry> retained_entry,
+                 std::shared_ptr<VfsDevice> retained_device, VfsFileAccess access) noexcept
+    : retained_device_(std::move(retained_device)),
+      retained_entry_(std::move(retained_entry)),
+      entry_(entry != nullptr ? entry : retained_entry_.get()),
+      access_(access) {
+  if (retained_entry_ == nullptr && entry_ != nullptr) {
+    retained_entry_ = entry_->shared_self();
+  }
+  if (retained_device_ == nullptr && entry_ != nullptr && entry_->device() != nullptr) {
+    retained_device_ = entry_->device()->shared_self();
+  }
+}
+
+VfsFile::~VfsFile() = default;
+
+// ============================================================================
 // VfsEntry
 // ============================================================================
 
@@ -93,25 +116,101 @@ std::string VfsEntry::absolute_path() const {
   return detail::JoinRelativePath(base, path_);
 }
 
-VfsEntry* VfsEntry::GetChild(std::string_view name) {
+std::vector<std::shared_ptr<VfsEntry>> VfsEntry::children() const {
+  std::scoped_lock lock(children_mutex_);
+  return children_;
+}
+
+std::shared_ptr<VfsEntry> VfsEntry::GetChildShared(std::string_view name) {
+  std::scoped_lock lock(children_mutex_);
   for (const auto& child : children_) {
     if (detail::EqualsIgnoreCaseAscii(child->name(), name)) {
-      return child.get();
+      return child;
     }
   }
   return nullptr;
+}
+
+std::shared_ptr<const VfsEntry> VfsEntry::GetChildShared(std::string_view name) const {
+  std::scoped_lock lock(children_mutex_);
+  for (const auto& child : children_) {
+    if (detail::EqualsIgnoreCaseAscii(child->name(), name)) {
+      return child;
+    }
+  }
+  return nullptr;
+}
+
+VfsEntry* VfsEntry::GetChild(std::string_view name) {
+  return GetChildShared(name).get();
 }
 
 const VfsEntry* VfsEntry::GetChild(std::string_view name) const {
-  for (const auto& child : children_) {
-    if (detail::EqualsIgnoreCaseAscii(child->name(), name)) {
-      return child.get();
+  return GetChildShared(name).get();
+}
+
+std::shared_ptr<VfsEntry> VfsEntry::ResolvePathShared(std::string_view relative_path) {
+  std::shared_ptr<VfsEntry> current = shared_self();
+  if (!current) {
+    return nullptr;
+  }
+  const std::vector<std::string_view> components = detail::SplitPathComponents(relative_path);
+  for (const std::string_view part : components) {
+    if (part == ".") {
+      continue;
+    }
+    if (part == "..") {
+      if (current->parent() != nullptr) {
+        if (std::shared_ptr<VfsEntry> parent_shared = current->parent()->shared_self()) {
+          current = std::move(parent_shared);
+        }
+      }
+      continue;
+    }
+    if (!current->is_directory()) {
+      return nullptr;
+    }
+    current = current->GetChildShared(part);
+    if (!current) {
+      return nullptr;
     }
   }
-  return nullptr;
+  return current;
+}
+
+std::shared_ptr<const VfsEntry> VfsEntry::ResolvePathShared(std::string_view relative_path) const {
+  std::shared_ptr<const VfsEntry> current = shared_self();
+  if (!current) {
+    return nullptr;
+  }
+  const std::vector<std::string_view> components = detail::SplitPathComponents(relative_path);
+  for (const std::string_view part : components) {
+    if (part == ".") {
+      continue;
+    }
+    if (part == "..") {
+      if (current->parent() != nullptr) {
+        if (std::shared_ptr<const VfsEntry> parent_shared = current->parent()->shared_self()) {
+          current = std::move(parent_shared);
+        }
+      }
+      continue;
+    }
+    if (!current->is_directory()) {
+      return nullptr;
+    }
+    current = current->GetChildShared(part);
+    if (!current) {
+      return nullptr;
+    }
+  }
+  return current;
 }
 
 VfsEntry* VfsEntry::ResolvePath(std::string_view relative_path) {
+  if (shared_self()) {
+    return ResolvePathShared(relative_path).get();
+  }
   const std::vector<std::string_view> components = detail::SplitPathComponents(relative_path);
   VfsEntry* current = this;
   for (const std::string_view part : components) {
@@ -136,6 +235,9 @@ VfsEntry* VfsEntry::ResolvePath(std::string_view relative_path) {
 }
 
 const VfsEntry* VfsEntry::ResolvePath(std::string_view relative_path) const {
+  if (shared_self()) {
+    return ResolvePathShared(relative_path).get();
+  }
   const std::vector<std::string_view> components = detail::SplitPathComponents(relative_path);
   const VfsEntry* current = this;
   for (const std::string_view part : components) {
@@ -174,7 +276,7 @@ VfsStatus VfsEntry::ReadAll(std::vector<std::byte>* out_data) {
   }
 
   out_data->clear();
-  out_data->resize(static_cast<std::size_t>(size_));
+  out_data->resize(static_cast<std::size_t>(size()));
 
   std::size_t total_read = 0U;
   while (total_read < out_data->size()) {
@@ -219,26 +321,55 @@ void VfsEntry::DumpTree(std::ostream& out, std::size_t indent) const {
   } else if (is_directory()) {
     out << name_ << "/ [DIR]\n";
   } else {
-    out << name_ << " (" << size_ << " bytes)\n";
+    out << name_ << " (" << size() << " bytes)\n";
   }
-  for (const auto& child : children_) {
+  const std::vector<std::shared_ptr<VfsEntry>> snapshot = children();
+  for (const auto& child : snapshot) {
     child->DumpTree(out, indent + 1U);
   }
 }
 
-VfsEntry* VfsEntry::AddChild(std::unique_ptr<VfsEntry> child) {
+VfsEntry* VfsEntry::AddChild(std::shared_ptr<VfsEntry> child) {
   VfsEntry* raw = child.get();
+  std::scoped_lock lock(children_mutex_);
   children_.push_back(std::move(child));
   return raw;
 }
 
-bool VfsEntry::RemoveChild(const VfsEntry* child) {
-  const auto it = std::ranges::find_if(
-      children_, [child](const std::unique_ptr<VfsEntry>& entry) { return entry.get() == child; });
-  if (it == children_.end()) {
-    return false;
+std::shared_ptr<VfsEntry> VfsEntry::AddChildIfMissing(std::shared_ptr<VfsEntry> child,
+                                                      bool* out_inserted) {
+  if (out_inserted != nullptr) {
+    *out_inserted = false;
   }
-  children_.erase(it);
+  if (!child) {
+    return nullptr;
+  }
+  std::scoped_lock lock(children_mutex_);
+  for (const auto& existing : children_) {
+    if (detail::EqualsIgnoreCaseAscii(existing->name(), child->name())) {
+      return existing;
+    }
+  }
+  children_.push_back(child);
+  if (out_inserted != nullptr) {
+    *out_inserted = true;
+  }
+  return child;
+}
+
+bool VfsEntry::RemoveChild(const VfsEntry* child) {
+  std::shared_ptr<VfsEntry> removed;
+  {
+    std::scoped_lock lock(children_mutex_);
+    const auto it = std::ranges::find_if(
+        children_,
+        [child](const std::shared_ptr<VfsEntry>& entry) { return entry.get() == child; });
+    if (it == children_.end()) {
+      return false;
+    }
+    removed = std::move(*it);
+    children_.erase(it);
+  }
   return true;
 }
 
@@ -253,18 +384,26 @@ void VfsDevice::SetMountPath(std::string_view mount_path) {
   mount_path_ = VirtualFileSystem::NormalizePath(mount_path);
 }
 
-VfsEntry* VfsDevice::ResolvePath(std::string_view relative_path) {
-  if (!is_mounted_ || root_entry_ == nullptr) {
+std::shared_ptr<VfsEntry> VfsDevice::ResolvePathShared(std::string_view relative_path) {
+  if (!is_mounted() || root_entry_ == nullptr) {
     return nullptr;
   }
-  return root_entry_->ResolvePath(relative_path);
+  return root_entry_->ResolvePathShared(relative_path);
+}
+
+std::shared_ptr<const VfsEntry> VfsDevice::ResolvePathShared(std::string_view relative_path) const {
+  if (!is_mounted() || root_entry_ == nullptr) {
+    return nullptr;
+  }
+  return static_cast<const VfsEntry*>(root_entry_.get())->ResolvePathShared(relative_path);
+}
+
+VfsEntry* VfsDevice::ResolvePath(std::string_view relative_path) {
+  return ResolvePathShared(relative_path).get();
 }
 
 const VfsEntry* VfsDevice::ResolvePath(std::string_view relative_path) const {
-  if (!is_mounted_ || root_entry_ == nullptr) {
-    return nullptr;
-  }
-  return root_entry_->ResolvePath(relative_path);
+  return ResolvePathShared(relative_path).get();
 }
 
 VfsStatus VfsDevice::CreateEntry(std::string_view relative_path, VfsAttributes attributes,
@@ -272,7 +411,7 @@ VfsStatus VfsDevice::CreateEntry(std::string_view relative_path, VfsAttributes a
   if (out_entry != nullptr) {
     *out_entry = nullptr;
   }
-  if (!is_mounted_ || root_entry_ == nullptr) {
+  if (!is_mounted() || root_entry_ == nullptr) {
     return VfsStatus::kNotMounted;
   }
   if (IsReadOnly()) {
@@ -284,10 +423,10 @@ VfsStatus VfsDevice::CreateEntry(std::string_view relative_path, VfsAttributes a
     return VfsStatus::kInvalidPath;
   }
 
-  VfsEntry* parent = root_entry_.get();
+  std::shared_ptr<VfsEntry> parent = root_entry_;
   for (std::size_t i = 0; i + 1U < parts.size(); ++i) {
-    parent = parent->GetChild(parts[i]);
-    if (parent == nullptr) {
+    parent = parent->GetChildShared(parts[i]);
+    if (!parent) {
       return VfsStatus::kNotFound;
     }
     if (!parent->is_directory()) {
@@ -299,25 +438,25 @@ VfsStatus VfsDevice::CreateEntry(std::string_view relative_path, VfsAttributes a
 }
 
 VfsStatus VfsDevice::DeleteEntry(std::string_view relative_path) {
-  if (!is_mounted_ || root_entry_ == nullptr) {
+  if (!is_mounted() || root_entry_ == nullptr) {
     return VfsStatus::kNotMounted;
   }
   if (IsReadOnly()) {
     return VfsStatus::kReadOnly;
   }
-  VfsEntry* entry = ResolvePath(relative_path);
-  if (entry == nullptr) {
+  const std::shared_ptr<VfsEntry> entry = ResolvePathShared(relative_path);
+  if (!entry) {
     return VfsStatus::kNotFound;
   }
-  if (entry == root_entry_.get()) {
+  if (entry == root_entry_) {
     return VfsStatus::kAccessDenied;
   }
   return entry->Delete();
 }
 
 void VfsDevice::DumpTree(std::ostream& out) const {
-  if (root_entry_ != nullptr) {
-    root_entry_->DumpTree(out, 0U);
+  if (const std::shared_ptr<VfsEntry> root = root_entry_) {
+    root->DumpTree(out, 0U);
   }
 }
 
@@ -337,7 +476,7 @@ PackageFormat DetectPackageFormat(const std::filesystem::path& path) {
     return PackageFormat::kUnknown;
   }
 
-  detail::UniqueFd fd(::open(path.c_str(), O_RDONLY));
+  detail::UniqueFd fd(::open(path.c_str(), O_RDONLY | O_CLOEXEC));
   if (!fd) {
     return PackageFormat::kUnknown;
   }
@@ -498,28 +637,35 @@ VfsStatus VirtualFileSystem::MountDevice(std::unique_ptr<VfsDevice> device) {
   if (device == nullptr) {
     return VfsStatus::kInvalidPath;
   }
-  const std::string norm_mount = NormalizePath(device->MountPath());
+  std::shared_ptr<VfsDevice> shared_device(std::move(device));
+  const std::string norm_mount = NormalizePath(shared_device->MountPath());
   if (norm_mount.empty()) {
     return VfsStatus::kInvalidPath;
   }
-  device->SetMountPath(norm_mount);
+  shared_device->SetMountPath(norm_mount);
 
-  if (!device->is_mounted()) {
-    const VfsStatus status = device->Mount();
+  if (!shared_device->is_mounted()) {
+    const VfsStatus status = shared_device->Mount();
     if (status != VfsStatus::kSuccess) {
       return status;
     }
   }
 
   const std::string mount_key = detail::ToLowerAscii(norm_mount);
-  std::scoped_lock lock(mutex_);
-  for (auto& existing : devices_) {
-    if (NormalizeMountKey(existing->MountPath()) == mount_key) {
-      existing = std::move(device);
-      return VfsStatus::kSuccess;
+  std::shared_ptr<VfsDevice> replaced_device;
+  {
+    std::unique_lock lock(mutex_);
+    for (auto& existing : devices_) {
+      if (NormalizeMountKey(existing->MountPath()) == mount_key) {
+        replaced_device = std::move(existing);
+        existing = std::move(shared_device);
+        break;
+      }
+    }
+    if (shared_device != nullptr) {
+      devices_.push_back(std::move(shared_device));
     }
   }
-  devices_.push_back(std::move(device));
   return VfsStatus::kSuccess;
 }
 
@@ -538,26 +684,34 @@ VfsStatus VirtualFileSystem::UnmountDevice(std::string_view mount_path) {
     return VfsStatus::kInvalidPath;
   }
 
-  std::scoped_lock lock(mutex_);
-  const auto it =
-      std::ranges::find_if(devices_, [&mount_key](const std::unique_ptr<VfsDevice>& dev) {
-        return NormalizeMountKey(dev->MountPath()) == mount_key;
-      });
-  if (it == devices_.end()) {
-    return VfsStatus::kNotFound;
+  std::shared_ptr<VfsDevice> removed_device;
+  {
+    std::unique_lock lock(mutex_);
+    const auto it =
+        std::ranges::find_if(devices_, [&mount_key](const std::shared_ptr<VfsDevice>& dev) {
+          return NormalizeMountKey(dev->MountPath()) == mount_key;
+        });
+    if (it == devices_.end()) {
+      return VfsStatus::kNotFound;
+    }
+    removed_device = std::move(*it);
+    devices_.erase(it);
   }
-  devices_.erase(it);
   return VfsStatus::kSuccess;
 }
 
-VfsDevice* VirtualFileSystem::FindDevice(std::string_view path) const {
-  std::scoped_lock lock(mutex_);
+std::shared_ptr<VfsDevice> VirtualFileSystem::FindDeviceShared(std::string_view path) const {
+  std::shared_lock lock(mutex_);
   const std::string resolved = ResolveSymbolicLinksLocked(path);
   return MatchDeviceLocked(resolved).first;
 }
 
+VfsDevice* VirtualFileSystem::FindDevice(std::string_view path) const {
+  return FindDeviceShared(path).get();
+}
+
 std::vector<VfsDevice*> VirtualFileSystem::MountedDevices() const {
-  std::scoped_lock lock(mutex_);
+  std::shared_lock lock(mutex_);
   std::vector<VfsDevice*> result;
   result.reserve(devices_.size());
   for (const auto& dev : devices_) {
@@ -573,7 +727,7 @@ bool VirtualFileSystem::RegisterSymbolicLink(std::string_view link, std::string_
     return false;
   }
 
-  std::scoped_lock lock(mutex_);
+  std::unique_lock lock(mutex_);
   for (auto& entry : symlinks_) {
     if (entry.link == norm_link) {
       entry.target = norm_target;
@@ -586,7 +740,7 @@ bool VirtualFileSystem::RegisterSymbolicLink(std::string_view link, std::string_
 
 bool VirtualFileSystem::UnregisterSymbolicLink(std::string_view link) {
   const std::string norm_link = detail::ToLowerAscii(NormalizePath(link));
-  std::scoped_lock lock(mutex_);
+  std::unique_lock lock(mutex_);
   const auto it = std::ranges::find_if(
       symlinks_, [&norm_link](const SymlinkEntry& entry) { return entry.link == norm_link; });
   if (it == symlinks_.end()) {
@@ -597,7 +751,7 @@ bool VirtualFileSystem::UnregisterSymbolicLink(std::string_view link) {
 }
 
 std::string VirtualFileSystem::ResolveSymbolicLinks(std::string_view path) const {
-  std::scoped_lock lock(mutex_);
+  std::shared_lock lock(mutex_);
   return ResolveSymbolicLinksLocked(path);
 }
 
@@ -639,9 +793,9 @@ std::string VirtualFileSystem::ResolveSymbolicLinksLocked(std::string_view path)
   return current;
 }
 
-std::pair<VfsDevice*, std::string> VirtualFileSystem::MatchDeviceLocked(
+std::pair<std::shared_ptr<VfsDevice>, std::string> VirtualFileSystem::MatchDeviceLocked(
     std::string_view resolved_path) const {
-  VfsDevice* best_device = nullptr;
+  std::shared_ptr<VfsDevice> best_device;
   std::size_t best_len = 0U;
 
   for (const auto& dev : devices_) {
@@ -655,12 +809,12 @@ std::pair<VfsDevice*, std::string> VirtualFileSystem::MatchDeviceLocked(
       continue;
     }
     if (mp.size() > best_len) {
-      best_device = dev.get();
+      best_device = dev;
       best_len = mp.size();
     }
   }
 
-  if (best_device == nullptr) {
+  if (!best_device) {
     return {nullptr, {}};
   }
 
@@ -668,17 +822,21 @@ std::pair<VfsDevice*, std::string> VirtualFileSystem::MatchDeviceLocked(
   while (!remainder.empty() && remainder.front() == '\\') {
     remainder.remove_prefix(1U);
   }
-  return {best_device, std::string(remainder)};
+  return {std::move(best_device), std::string(remainder)};
+}
+
+std::shared_ptr<VfsEntry> VirtualFileSystem::ResolvePathShared(std::string_view path) const {
+  std::shared_lock lock(mutex_);
+  const std::string resolved = ResolveSymbolicLinksLocked(path);
+  auto [device, rel_path] = MatchDeviceLocked(resolved);
+  if (!device) {
+    return nullptr;
+  }
+  return device->ResolvePathShared(rel_path);
 }
 
 VfsEntry* VirtualFileSystem::ResolvePath(std::string_view path) const {
-  std::scoped_lock lock(mutex_);
-  const std::string resolved = ResolveSymbolicLinksLocked(path);
-  auto [device, rel_path] = MatchDeviceLocked(resolved);
-  if (device == nullptr) {
-    return nullptr;
-  }
-  return device->ResolvePath(rel_path);
+  return ResolvePathShared(path).get();
 }
 
 VfsStatus VirtualFileSystem::OpenFile(std::string_view path, VfsFileAccess access,
@@ -686,8 +844,14 @@ VfsStatus VirtualFileSystem::OpenFile(std::string_view path, VfsFileAccess acces
   if (out_file != nullptr) {
     out_file->reset();
   }
-  VfsEntry* entry = ResolvePath(path);
-  if (entry == nullptr) {
+  std::shared_lock lock(mutex_);
+  const std::string resolved = ResolveSymbolicLinksLocked(path);
+  auto [device, rel_path] = MatchDeviceLocked(resolved);
+  if (!device) {
+    return VfsStatus::kNotFound;
+  }
+  const std::shared_ptr<VfsEntry> entry = device->ResolvePathShared(rel_path);
+  if (!entry) {
     return VfsStatus::kNotFound;
   }
   return entry->Open(access, out_file);
@@ -695,11 +859,37 @@ VfsStatus VirtualFileSystem::OpenFile(std::string_view path, VfsFileAccess acces
 
 VfsStatus VirtualFileSystem::ReadFileAll(std::string_view path,
                                          std::vector<std::byte>* out_data) const {
-  VfsEntry* entry = ResolvePath(path);
-  if (entry == nullptr) {
-    return VfsStatus::kNotFound;
+  if (out_data == nullptr) {
+    return VfsStatus::kInvalidPath;
   }
-  return entry->ReadAll(out_data);
+  std::unique_ptr<VfsFile> file;
+  const VfsStatus open_status = OpenFile(path, VfsFileAccess::kReadOnly, &file);
+  if (open_status != VfsStatus::kSuccess || file == nullptr) {
+    return open_status;
+  }
+
+  const std::uint64_t expected_size = (file->entry() != nullptr) ? file->entry()->size() : 0U;
+  out_data->clear();
+  out_data->resize(static_cast<std::size_t>(expected_size));
+
+  std::size_t total_read = 0U;
+  while (total_read < out_data->size()) {
+    std::size_t chunk_read = 0U;
+    const VfsStatus read_status = file->ReadSync(
+        std::span<std::byte>(out_data->data() + total_read, out_data->size() - total_read),
+        static_cast<std::uint64_t>(total_read), &chunk_read);
+    if (read_status != VfsStatus::kSuccess) {
+      file->Close();
+      return read_status;
+    }
+    if (chunk_read == 0U) {
+      break;
+    }
+    total_read += chunk_read;
+  }
+  out_data->resize(total_read);
+  file->Close();
+  return VfsStatus::kSuccess;
 }
 
 VfsStatus VirtualFileSystem::CreateEntry(std::string_view path, VfsAttributes attributes,
@@ -707,40 +897,57 @@ VfsStatus VirtualFileSystem::CreateEntry(std::string_view path, VfsAttributes at
   if (out_entry != nullptr) {
     *out_entry = nullptr;
   }
-  std::scoped_lock lock(mutex_);
+  std::shared_lock lock(mutex_);
   const std::string resolved = ResolveSymbolicLinksLocked(path);
   auto [device, rel_path] = MatchDeviceLocked(resolved);
-  if (device == nullptr) {
+  if (!device) {
     return VfsStatus::kNotFound;
   }
   return device->CreateEntry(rel_path, attributes, out_entry);
 }
 
 VfsStatus VirtualFileSystem::DeleteEntry(std::string_view path) const {
-  std::scoped_lock lock(mutex_);
+  std::shared_lock lock(mutex_);
   const std::string resolved = ResolveSymbolicLinksLocked(path);
   auto [device, rel_path] = MatchDeviceLocked(resolved);
-  if (device == nullptr) {
+  if (!device) {
     return VfsStatus::kNotFound;
   }
   return device->DeleteEntry(rel_path);
 }
 
 std::uint64_t VirtualFileSystem::RegisterDiscChangeCallback(DiscChangeCallback callback) {
-  std::scoped_lock lock(mutex_);
+  std::unique_lock lock(mutex_);
   const std::uint64_t token = next_callback_token_++;
   disc_callbacks_.push_back(CallbackEntry{.token = token, .callback = std::move(callback)});
   return token;
 }
 
 bool VirtualFileSystem::UnregisterDiscChangeCallback(std::uint64_t token) {
-  std::scoped_lock lock(mutex_);
-  const auto it = std::ranges::find_if(
-      disc_callbacks_, [token](const CallbackEntry& entry) { return entry.token == token; });
-  if (it == disc_callbacks_.end()) {
+  bool erased = false;
+  {
+    std::unique_lock lock(mutex_);
+    const auto it = std::ranges::find_if(
+        disc_callbacks_, [token](const CallbackEntry& entry) { return entry.token == token; });
+    if (it != disc_callbacks_.end()) {
+      disc_callbacks_.erase(it);
+      erased = true;
+    }
+  }
+  if (!erased) {
     return false;
   }
-  disc_callbacks_.erase(it);
+
+  // Drain any in-flight SwapDisc callbacks running on other threads so callers can safely destroy
+  // callback targets immediately after UnregisterDiscChangeCallback returns.
+  const std::thread::id self_tid = std::this_thread::get_id();
+  std::unique_lock wait_lock(callback_wait_mutex_);
+  callback_wait_cv_.wait(wait_lock, [this, self_tid]() {
+    if (active_disc_callbacks_ == 0U) {
+      return true;
+    }
+    return std::ranges::find(active_callback_threads_, self_tid) != active_callback_threads_.end();
+  });
   return true;
 }
 
@@ -748,31 +955,35 @@ VfsStatus VirtualFileSystem::SwapDisc(std::unique_ptr<VfsDevice> new_device) {
   if (new_device == nullptr) {
     return VfsStatus::kInvalidPath;
   }
-  new_device->SetMountPath(kCdromDevicePath);
-  if (!new_device->is_mounted()) {
-    const VfsStatus mount_status = new_device->Mount();
+  std::shared_ptr<VfsDevice> shared_new(std::move(new_device));
+  shared_new->SetMountPath(kCdromDevicePath);
+  if (!shared_new->is_mounted()) {
+    const VfsStatus mount_status = shared_new->Mount();
     if (mount_status != VfsStatus::kSuccess) {
       return mount_status;
     }
   }
 
-  VfsDevice* mounted_raw = new_device.get();
+  VfsDevice* mounted_raw = shared_new.get();
+  std::shared_ptr<VfsDevice> replaced_old;
   std::vector<DiscChangeCallback> callbacks_snapshot;
   std::uint64_t generation = 0U;
+  const std::thread::id self_tid = std::this_thread::get_id();
 
   {
-    std::scoped_lock lock(mutex_);
+    std::unique_lock lock(mutex_);
     const std::string cdrom_key = NormalizeMountKey(kCdromDevicePath);
     bool replaced = false;
     for (auto& existing : devices_) {
       if (NormalizeMountKey(existing->MountPath()) == cdrom_key) {
-        existing = std::move(new_device);
+        replaced_old = std::move(existing);
+        existing = shared_new;
         replaced = true;
         break;
       }
     }
     if (!replaced) {
-      devices_.push_back(std::move(new_device));
+      devices_.push_back(shared_new);
     }
 
     // Ensure standard disc symlinks stay aligned to \Device\Cdrom0.
@@ -789,24 +1000,56 @@ VfsStatus VirtualFileSystem::SwapDisc(std::unique_ptr<VfsDevice> new_device) {
     ensure_link("game:");
     ensure_link("d:");
 
-    generation = ++disc_swap_generation_;
+    generation = disc_swap_generation_.fetch_add(1U, std::memory_order_acq_rel) + 1U;
     callbacks_snapshot.reserve(disc_callbacks_.size());
     for (const auto& cb : disc_callbacks_) {
       if (cb.callback) {
         callbacks_snapshot.push_back(cb.callback);
       }
     }
+
+    if (!callbacks_snapshot.empty()) {
+      std::scoped_lock wait_lock(callback_wait_mutex_);
+      ++active_disc_callbacks_;
+      active_callback_threads_.push_back(self_tid);
+    }
   }
 
-  for (const auto& cb : callbacks_snapshot) {
-    cb(kCdromDevicePath, mounted_raw, generation);
+  // Drop old device outside mutex_ (still stays alive if any VfsFile retains shared_ptr to it).
+  replaced_old.reset();
+
+  if (!callbacks_snapshot.empty()) {
+    struct CallbackDrainGuard {
+      VirtualFileSystem* vfs;
+      std::thread::id tid;
+      ~CallbackDrainGuard() {
+        try {
+          {
+            std::scoped_lock wait_lock(vfs->callback_wait_mutex_);
+            const auto it = std::ranges::find(vfs->active_callback_threads_, tid);
+            if (it != vfs->active_callback_threads_.end()) {
+              vfs->active_callback_threads_.erase(it);
+            }
+            if (vfs->active_disc_callbacks_ > 0U) {
+              --vfs->active_disc_callbacks_;
+            }
+          }
+          vfs->callback_wait_cv_.notify_all();
+        } catch (...) {
+          vfs->callback_wait_cv_.notify_all();
+        }
+      }
+    } drain_guard{.vfs = this, .tid = self_tid};
+
+    for (const auto& cb : callbacks_snapshot) {
+      cb(kCdromDevicePath, mounted_raw, generation);
+    }
   }
   return VfsStatus::kSuccess;
 }
 
 std::uint64_t VirtualFileSystem::disc_swap_generation() const noexcept {
-  std::scoped_lock lock(mutex_);
-  return disc_swap_generation_;
+  return disc_swap_generation_.load(std::memory_order_acquire);
 }
 
 AutoMountResult VirtualFileSystem::AutoMountPackage(const std::filesystem::path& path,
@@ -844,14 +1087,15 @@ AutoMountResult VirtualFileSystem::AutoMountPackage(const std::filesystem::path&
   VfsDevice* raw = device.get();
   result.status = MountDevice(std::move(device));
   if (result.status == VfsStatus::kSuccess) {
-    result.device = raw;
-    result.format_name = std::string(raw->FormatName());
+    result.shared_device = FindDeviceShared(result.mount_path);
+    result.device = (result.shared_device != nullptr) ? result.shared_device.get() : raw;
+    result.format_name = std::string(result.device->FormatName());
   }
   return result;
 }
 
 void VirtualFileSystem::DumpMountTable(std::ostream& out) const {
-  std::scoped_lock lock(mutex_);
+  std::shared_lock lock(mutex_);
   out << "=== VFS Mount Table ===\n";
   for (const auto& dev : devices_) {
     out << "  " << dev->MountPath() << " -> " << dev->DeviceName() << " [" << dev->FormatName()

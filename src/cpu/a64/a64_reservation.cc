@@ -3,6 +3,7 @@
 
 #include "xello/cpu/a64/a64_reservation.h"
 
+#include "xello/cpu/a64/a64_exception_handler.h"
 #include "xello/memory/dirty_tracker.h"
 
 #include <bit>
@@ -11,17 +12,6 @@
 namespace xello::cpu::a64 {
 
 namespace {
-
-// Per-thread ABA epoch snapshot paired with PPCContext's reservation slot.
-// Prevents ABA false commits when another thread transitions memory A -> B -> A inside the
-// same 128-byte granule between lwarx/ldarx and stwcx./stdcx.
-struct ThreadReservationEpoch {
-  const ppc::PPCContext* ctx = nullptr;
-  const ReservationGranule* granule = nullptr;
-  std::uint64_t epoch = 0ULL;
-};
-
-thread_local ThreadReservationEpoch tls_reservation_epoch{};
 
 inline void CpuYield() noexcept {
 #if defined(__aarch64__)
@@ -81,44 +71,50 @@ void ReservationTable::Reset() noexcept {
 
 std::uint32_t ReservationTable::LoadAcquireReserve32(ppc::PPCContext* ctx, std::uint32_t guest_addr,
                                                      bool is_big_endian) noexcept {
-  const std::uint32_t canonical = CanonicalizeAddress(guest_addr);
-  ReservationGranule& granule = granules_[StripeIndex(guest_addr)];
+  // Mask low 2 bits to enforce PowerPC lwarx word alignment and prevent ARM64 unaligned SIGBUS.
+  const std::uint32_t aligned_addr = guest_addr & ~3U;
+  const std::uint32_t canonical = CanonicalizeAddress(aligned_addr);
+  ReservationGranule& granule = granules_[StripeIndex(aligned_addr)];
   const std::uint64_t epoch_before = granule.epoch.load(std::memory_order_acquire);
 
-  auto* host_ptr = reinterpret_cast<std::uint32_t*>(TranslateGuestPointer(ctx, guest_addr));
-  const std::uint32_t raw_val = __atomic_load_n(host_ptr, __ATOMIC_ACQUIRE);
+  std::uint32_t raw_val = 0U;
+  {
+    ScopedHostFaultGuard fault_guard(ctx);
+    auto* host_ptr = reinterpret_cast<std::uint32_t*>(TranslateGuestPointer(ctx, aligned_addr));
+    raw_val = __atomic_load_n(host_ptr, __ATOMIC_ACQUIRE);
+  }
 
   ctx->reserve_addr = canonical;
   ctx->reserve_value = raw_val;
   ctx->reserve_size = 4U;
+  ctx->reserve_epoch = epoch_before;
   ctx->reserve_active = 1U;
   ctx->reserve_granule_ptr = nullptr;
-
-  tls_reservation_epoch.ctx = ctx;
-  tls_reservation_epoch.granule = &granule;
-  tls_reservation_epoch.epoch = epoch_before;
 
   return is_big_endian ? std::byteswap(raw_val) : raw_val;
 }
 
 std::uint64_t ReservationTable::LoadAcquireReserve64(ppc::PPCContext* ctx, std::uint32_t guest_addr,
                                                      bool is_big_endian) noexcept {
-  const std::uint32_t canonical = CanonicalizeAddress(guest_addr);
-  ReservationGranule& granule = granules_[StripeIndex(guest_addr)];
+  // Mask low 3 bits to enforce PowerPC ldarx doubleword alignment and prevent ARM64 SIGBUS.
+  const std::uint32_t aligned_addr = guest_addr & ~7U;
+  const std::uint32_t canonical = CanonicalizeAddress(aligned_addr);
+  ReservationGranule& granule = granules_[StripeIndex(aligned_addr)];
   const std::uint64_t epoch_before = granule.epoch.load(std::memory_order_acquire);
 
-  auto* host_ptr = reinterpret_cast<std::uint64_t*>(TranslateGuestPointer(ctx, guest_addr));
-  const std::uint64_t raw_val = __atomic_load_n(host_ptr, __ATOMIC_ACQUIRE);
+  std::uint64_t raw_val = 0ULL;
+  {
+    ScopedHostFaultGuard fault_guard(ctx);
+    auto* host_ptr = reinterpret_cast<std::uint64_t*>(TranslateGuestPointer(ctx, aligned_addr));
+    raw_val = __atomic_load_n(host_ptr, __ATOMIC_ACQUIRE);
+  }
 
   ctx->reserve_addr = canonical;
   ctx->reserve_value = raw_val;
   ctx->reserve_size = 8U;
+  ctx->reserve_epoch = epoch_before;
   ctx->reserve_active = 1U;
   ctx->reserve_granule_ptr = nullptr;
-
-  tls_reservation_epoch.ctx = ctx;
-  tls_reservation_epoch.granule = &granule;
-  tls_reservation_epoch.epoch = epoch_before;
 
   return is_big_endian ? std::byteswap(raw_val) : raw_val;
 }
@@ -132,7 +128,8 @@ std::uint8_t ReservationTable::StoreReleaseConditional32(ppc::PPCContext* ctx,
     return 0U;
   }
 
-  const std::uint32_t canonical = CanonicalizeAddress(guest_addr);
+  const std::uint32_t aligned_addr = guest_addr & ~3U;
+  const std::uint32_t canonical = CanonicalizeAddress(aligned_addr);
   const std::uint32_t reserved_granule =
       static_cast<std::uint32_t>(ctx->reserve_addr) >> reservation_granule_shift;
   const std::uint32_t target_granule = canonical >> reservation_granule_shift;
@@ -141,40 +138,43 @@ std::uint8_t ReservationTable::StoreReleaseConditional32(ppc::PPCContext* ctx,
     return 0U;
   }
 
-  ReservationGranule& granule = granules_[StripeIndex(guest_addr)];
+  ReservationGranule& granule = granules_[StripeIndex(aligned_addr)];
   granule.Lock();
   // Publish held granule pointer BEFORE touching guest memory so SIGSEGV/SIGBUS releases it!
   ctx->reserve_granule_ptr = &granule;
   std::atomic_signal_fence(std::memory_order_release);
 
-  bool epoch_ok = true;
-  if (tls_reservation_epoch.ctx == ctx && tls_reservation_epoch.granule == &granule) {
-    epoch_ok = (granule.epoch.load(std::memory_order_relaxed) == tls_reservation_epoch.epoch);
-  }
+  // Strict ABA epoch check stored in PPCContext (survives thread migration; never defaults true!).
+  const bool epoch_ok = (granule.epoch.load(std::memory_order_acquire) == ctx->reserve_epoch);
 
   std::uint8_t committed = 0U;
   if (epoch_ok) {
-    auto* host_ptr = reinterpret_cast<std::uint32_t*>(TranslateGuestPointer(ctx, guest_addr));
     const std::uint32_t raw_desired = is_big_endian ? std::byteswap(value) : value;
     auto expected = static_cast<std::uint32_t>(ctx->reserve_value);
 
-    // If the reservation targeted the exact word, verify the word wasn't modified externally
-    // (e.g. by a concurrent FEAT_LSE CAS/LDADD or non-LL/SC store) and perform the atomic store.
-    if (canonical == static_cast<std::uint32_t>(ctx->reserve_addr)) {
-      if (__atomic_compare_exchange_n(host_ptr, &expected, raw_desired, false, __ATOMIC_ACQ_REL,
-                                      __ATOMIC_ACQUIRE)) {
+    {
+      ScopedHostFaultGuard fault_guard(ctx);
+      auto* host_ptr = reinterpret_cast<std::uint32_t*>(TranslateGuestPointer(ctx, aligned_addr));
+      // If the reservation targeted the exact word, verify the word wasn't modified externally
+      // (e.g. by a concurrent FEAT_LSE CAS/LDADD or non-LL/SC store) and perform the atomic store.
+      if (canonical == static_cast<std::uint32_t>(ctx->reserve_addr)) {
+        if (__atomic_compare_exchange_n(host_ptr, &expected, raw_desired, false, __ATOMIC_ACQ_REL,
+                                        __ATOMIC_ACQUIRE)) {
+          committed = 1U;
+        }
+      } else {
+        // Reservation was on a different offset in the same 128-byte granule (permitted by PPC
+        // ISA). Because inline FEAT_LSE atomics also bump granule.epoch (C-12), epoch_ok guarantees
+        // no intervening LL/SC or LSE write touched this granule.
+        __atomic_store_n(host_ptr, raw_desired, __ATOMIC_RELEASE);
         committed = 1U;
       }
-    } else {
-      // Reservation was on a different offset in the same 128-byte granule (permitted by PPC ISA).
-      __atomic_store_n(host_ptr, raw_desired, __ATOMIC_RELEASE);
-      committed = 1U;
     }
 
     if (committed != 0U) {
       granule.epoch.fetch_add(1ULL, std::memory_order_release);
       // Strict store-before-dirty ordering for physical mirror stores.
-      MarkPhysicalDirtyAfterStore(ctx, guest_addr, 4U);
+      MarkPhysicalDirtyAfterStore(ctx, aligned_addr, 4U);
     }
   }
 
@@ -194,7 +194,8 @@ std::uint8_t ReservationTable::StoreReleaseConditional64(ppc::PPCContext* ctx,
     return 0U;
   }
 
-  const std::uint32_t canonical = CanonicalizeAddress(guest_addr);
+  const std::uint32_t aligned_addr = guest_addr & ~7U;
+  const std::uint32_t canonical = CanonicalizeAddress(aligned_addr);
   const std::uint32_t reserved_granule =
       static_cast<std::uint32_t>(ctx->reserve_addr) >> reservation_granule_shift;
   const std::uint32_t target_granule = canonical >> reservation_granule_shift;
@@ -203,36 +204,36 @@ std::uint8_t ReservationTable::StoreReleaseConditional64(ppc::PPCContext* ctx,
     return 0U;
   }
 
-  ReservationGranule& granule = granules_[StripeIndex(guest_addr)];
+  ReservationGranule& granule = granules_[StripeIndex(aligned_addr)];
   granule.Lock();
   // Publish held granule pointer BEFORE touching guest memory so SIGSEGV/SIGBUS releases it!
   ctx->reserve_granule_ptr = &granule;
   std::atomic_signal_fence(std::memory_order_release);
 
-  bool epoch_ok = true;
-  if (tls_reservation_epoch.ctx == ctx && tls_reservation_epoch.granule == &granule) {
-    epoch_ok = (granule.epoch.load(std::memory_order_relaxed) == tls_reservation_epoch.epoch);
-  }
+  const bool epoch_ok = (granule.epoch.load(std::memory_order_acquire) == ctx->reserve_epoch);
 
   std::uint8_t committed = 0U;
   if (epoch_ok) {
-    auto* host_ptr = reinterpret_cast<std::uint64_t*>(TranslateGuestPointer(ctx, guest_addr));
     const std::uint64_t raw_desired = is_big_endian ? std::byteswap(value) : value;
     std::uint64_t expected = ctx->reserve_value;
 
-    if (canonical == static_cast<std::uint32_t>(ctx->reserve_addr)) {
-      if (__atomic_compare_exchange_n(host_ptr, &expected, raw_desired, false, __ATOMIC_ACQ_REL,
-                                      __ATOMIC_ACQUIRE)) {
+    {
+      ScopedHostFaultGuard fault_guard(ctx);
+      auto* host_ptr = reinterpret_cast<std::uint64_t*>(TranslateGuestPointer(ctx, aligned_addr));
+      if (canonical == static_cast<std::uint32_t>(ctx->reserve_addr)) {
+        if (__atomic_compare_exchange_n(host_ptr, &expected, raw_desired, false, __ATOMIC_ACQ_REL,
+                                        __ATOMIC_ACQUIRE)) {
+          committed = 1U;
+        }
+      } else {
+        __atomic_store_n(host_ptr, raw_desired, __ATOMIC_RELEASE);
         committed = 1U;
       }
-    } else {
-      __atomic_store_n(host_ptr, raw_desired, __ATOMIC_RELEASE);
-      committed = 1U;
     }
 
     if (committed != 0U) {
       granule.epoch.fetch_add(1ULL, std::memory_order_release);
-      MarkPhysicalDirtyAfterStore(ctx, guest_addr, 8U);
+      MarkPhysicalDirtyAfterStore(ctx, aligned_addr, 8U);
     }
   }
 

@@ -14,6 +14,7 @@
 #include "xello/memory/memory.h"
 
 #include <atomic>
+#include <condition_variable>
 #include <csetjmp>
 #include <cstddef>
 #include <cstdint>
@@ -23,6 +24,8 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <unordered_map>
 
 namespace xello::cpu::a64 {
 
@@ -145,6 +148,12 @@ class A64Backend {
   [[nodiscard]] void* guest_to_host_thunk() const noexcept { return guest_to_host_thunk_; }
   [[nodiscard]] void* resolve_function_thunk() const noexcept { return resolve_function_thunk_; }
 
+  // Exposes the C-callable trap dispatch trampoline so Tier-2 AOT shares Tier-1's trap path (H-8).
+  using TrapDispatchFn = void (*)(void*, ppc::PPCContext*, std::uint32_t) noexcept;
+  [[nodiscard]] static TrapDispatchFn TrapDispatchEntry() noexcept {
+    return &TrapDispatchTrampoline;
+  }
+
  private:
   static void InitHostFpcrTrampoline(std::uint32_t ppc_fpscr) noexcept;
   static void DispatchExternTrampoline(void* backend_ptr, ppc::PPCContext* ctx,
@@ -179,6 +188,11 @@ class A64Backend {
   ResolveCallback resolve_callback_;
   ExternCallHandler extern_call_handler_;
   TrapHandler trap_handler_;
+
+  // Per-guest_addr in-flight resolution table deduplicating concurrent cold misses (H-11).
+  std::mutex resolve_inflight_mutex_;
+  std::condition_variable resolve_inflight_cv_;
+  std::unordered_map<std::uint32_t, std::thread::id> in_flight_resolves_;
 
   std::atomic<std::uint64_t> stat_functions_compiled_{0U};
   std::atomic<std::uint64_t> stat_total_host_bytes_{0U};

@@ -15,11 +15,66 @@
 #include <bit>
 #include <cstdint>
 #include <cstring>
+#include <map>
 #include <mutex>
+#include <unordered_map>
 
 namespace xello::kernel::xboxkrnl {
 
 namespace {
+
+struct VirtualRegionRecord {
+  std::uint32_t base = 0U;
+  std::uint32_t size = 0U;
+  std::uint32_t alloc_protect = 0U;
+};
+
+struct VirtualRegionRegistry {
+  std::mutex mutex;
+  std::unordered_map<const KernelState*, std::map<std::uint32_t, VirtualRegionRecord>> by_kernel;
+};
+
+VirtualRegionRegistry& GlobalVirtualRegions() {
+  static VirtualRegionRegistry reg;
+  return reg;
+}
+
+void RecordVirtualRegion(const KernelState& ks, std::uint32_t base, std::uint32_t size,
+                         std::uint32_t alloc_protect) {
+  VirtualRegionRegistry& reg = GlobalVirtualRegions();
+  std::scoped_lock lock(reg.mutex);
+  auto& regions = reg.by_kernel[&ks];
+  regions[base] = VirtualRegionRecord{.base = base, .size = size, .alloc_protect = alloc_protect};
+}
+
+void EraseVirtualRegion(const KernelState& ks, std::uint32_t base) {
+  VirtualRegionRegistry& reg = GlobalVirtualRegions();
+  std::scoped_lock lock(reg.mutex);
+  if (auto it = reg.by_kernel.find(&ks); it != reg.by_kernel.end()) {
+    it->second.erase(base);
+  }
+}
+
+[[nodiscard]] std::optional<VirtualRegionRecord> LookupVirtualRegion(const KernelState& ks,
+                                                                     std::uint32_t addr) {
+  VirtualRegionRegistry& reg = GlobalVirtualRegions();
+  std::scoped_lock lock(reg.mutex);
+  const auto kit = reg.by_kernel.find(&ks);
+  if (kit == reg.by_kernel.end() || kit->second.empty()) {
+    return std::nullopt;
+  }
+  auto it = kit->second.upper_bound(addr);
+  if (it == kit->second.begin()) {
+    return std::nullopt;
+  }
+  --it;
+  const VirtualRegionRecord& rec = it->second;
+  if (addr >= rec.base &&
+      static_cast<std::uint64_t>(addr) < static_cast<std::uint64_t>(rec.base) + rec.size) {
+    return rec;
+  }
+  return std::nullopt;
+}
 
 [[nodiscard]] memory::PageAccess NtProtectToPageAccess(std::uint32_t protect) noexcept {
   const std::uint32_t base_prot = protect & 0xFFU;
@@ -254,9 +309,23 @@ void NtAllocateVirtualMemory(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     const std::uint32_t end_offset = (base_addr - aligned_base) + region_size;
     const auto aligned_size = base::AlignUp<std::uint32_t>(end_offset, heap_page);
 
-    if (mem->shadow_page_table().LoadAddress(aligned_base).IsAllocated()) {
-      // Committing an already-reserved range updates permissions cleanly.
-      if ((alloc_type & x_mem_commit) != 0U) {
+    // Inspect EVERY page across [aligned_base, aligned_base + aligned_size) so partial overlaps
+    // are caught cleanly instead of only checking the first page.
+    std::size_t allocated_pages = 0U;
+    std::size_t total_pages = 0U;
+    for (std::uint64_t p = aligned_base;
+         p < static_cast<std::uint64_t>(aligned_base) + aligned_size;
+         p += memory::guest_page_size_4k) {
+      ++total_pages;
+      if (mem->shadow_page_table().LoadAddress(static_cast<std::uint32_t>(p)).IsAllocated()) {
+        ++allocated_pages;
+      }
+    }
+
+    if (allocated_pages > 0U) {
+      // Committing an already-reserved range requires ALL pages in range to be allocated and
+      // MEM_COMMIT requested (and rejects pure MEM_RESERVE collisions or partial overlaps).
+      if (allocated_pages == total_pages && (alloc_type & x_mem_commit) != 0U) {
         (void)mem->Protect(aligned_base, aligned_size, access);
         mem->Write<std::uint32_t>(base_addr_ptr, aligned_base);
         mem->Write<std::uint32_t>(region_size_ptr, aligned_size);
@@ -267,13 +336,18 @@ void NtAllocateVirtualMemory(KernelState& ks, cpu::ppc::PPCContext& ctx) {
       return;
     }
 
-    if (!mem->AllocateAt(aligned_base, aligned_size, access)) {
+    const bool reserve_only =
+        (alloc_type & x_mem_commit) == 0U && (alloc_type & x_mem_reserve) != 0U;
+    const memory::PageAccess initial_access = reserve_only ? memory::PageAccess::kNoAccess : access;
+    if (!mem->AllocateAt(aligned_base, aligned_size, initial_access)) {
       ReturnStatus(ctx, x_status_no_memory);
       return;
     }
 
+    const std::uint32_t actual_size = mem->QuerySize(aligned_base);
+    RecordVirtualRegion(ks, aligned_base, actual_size, protect_bits);
     mem->Write<std::uint32_t>(base_addr_ptr, aligned_base);
-    mem->Write<std::uint32_t>(region_size_ptr, mem->QuerySize(aligned_base));
+    mem->Write<std::uint32_t>(region_size_ptr, actual_size);
     ReturnStatus(ctx, x_status_success);
     return;
   }
@@ -283,15 +357,19 @@ void NtAllocateVirtualMemory(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   flags.align_to_host_16k = true;
   flags.zero_initialize = (alloc_type & x_mem_nozero) == 0U;
 
+  const bool reserve_only = (alloc_type & x_mem_commit) == 0U && (alloc_type & x_mem_reserve) != 0U;
+  const memory::PageAccess initial_access = reserve_only ? memory::PageAccess::kNoAccess : access;
   const auto aligned_size = base::AlignUp<std::uint32_t>(region_size, page_size);
-  base_addr = mem->AllocateVirtual(aligned_size, page_size, access, use_64k, flags);
+  base_addr = mem->AllocateVirtual(aligned_size, page_size, initial_access, use_64k, flags);
   if (base_addr == 0U) {
     ReturnStatus(ctx, x_status_no_memory);
     return;
   }
 
+  const std::uint32_t actual_size = mem->QuerySize(base_addr);
+  RecordVirtualRegion(ks, base_addr, actual_size, protect_bits);
   mem->Write<std::uint32_t>(base_addr_ptr, base_addr);
-  mem->Write<std::uint32_t>(region_size_ptr, mem->QuerySize(base_addr));
+  mem->Write<std::uint32_t>(region_size_ptr, actual_size);
   ReturnStatus(ctx, x_status_success);
 }
 
@@ -319,6 +397,7 @@ void NtFreeVirtualMemory(KernelState& ks, cpu::ppc::PPCContext& ctx) {
       ReturnStatus(ctx, x_status_invalid_parameter);
       return;
     }
+    EraseVirtualRegion(ks, base_addr);
     mem->Write<std::uint32_t>(region_size_ptr, freed_size);
     ReturnStatus(ctx, x_status_success);
     return;
@@ -390,12 +469,19 @@ void NtQueryVirtualMemory(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 
   GuestMemoryBasicInfo info{};
   info.base_address = aligned_addr;
-  if (alloc_size > 0U && shadow.IsAllocated()) {
+  const std::optional<VirtualRegionRecord> tracked = LookupVirtualRegion(ks, aligned_addr);
+  if ((alloc_size > 0U || tracked.has_value()) && shadow.IsAllocated()) {
     const std::uint32_t prot = PageAccessToNtProtect(shadow.Access());
-    info.allocation_base = aligned_addr;
-    info.allocation_protect = prot;
-    info.region_size = alloc_size;
-    info.state = x_mem_commit;
+    if (tracked.has_value() && mem->QuerySize(tracked->base) > 0U) {
+      info.allocation_base = tracked->base;
+      info.allocation_protect = tracked->alloc_protect;
+      info.region_size = (tracked->base + tracked->size) - aligned_addr;
+    } else {
+      info.allocation_base = aligned_addr;
+      info.allocation_protect = prot;
+      info.region_size = (alloc_size > 0U) ? alloc_size : page_size;
+    }
+    info.state = (shadow.Access() == memory::PageAccess::kNoAccess) ? x_mem_reserve : x_mem_commit;
     info.protect = prot;
     info.type = x_mem_private;
   } else {
@@ -451,7 +537,8 @@ void MmGetPhysicalAddress(KernelState& /*ks*/, cpu::ppc::PPCContext& ctx) {
     ReturnU32(ctx, memory::Memory::PhysicalMirrorToPhysical(base_addr));
     return;
   }
-  ReturnU32(ctx, base_addr & memory::physical_address_mask);
+  // Non-physical virtual allocations (< 0xA0000000) have no Xbox 360 physical mirror address.
+  ReturnU32(ctx, 0U);
 }
 
 void MmIsAddressValid(KernelState& ks, cpu::ppc::PPCContext& ctx) {

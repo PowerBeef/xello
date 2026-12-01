@@ -6,6 +6,7 @@
 #include "xello/vfs/vfs_entry.h"
 #include "xello/vfs/vfs_file.h"
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <ostream>
@@ -14,7 +15,7 @@
 
 namespace xello::vfs {
 
-class VfsDevice {
+class VfsDevice : public std::enable_shared_from_this<VfsDevice> {
  public:
   explicit VfsDevice(std::string_view mount_path);
   virtual ~VfsDevice() = default;
@@ -24,8 +25,18 @@ class VfsDevice {
   VfsDevice(VfsDevice&&) = delete;
   VfsDevice& operator=(VfsDevice&&) = delete;
 
+  [[nodiscard]] std::shared_ptr<VfsDevice> shared_self() noexcept {
+    return weak_from_this().lock();
+  }
+  [[nodiscard]] std::shared_ptr<const VfsDevice> shared_self() const noexcept {
+    return weak_from_this().lock();
+  }
+
   virtual VfsStatus Mount() = 0;
 
+  [[nodiscard]] virtual std::shared_ptr<VfsEntry> ResolvePathShared(std::string_view relative_path);
+  [[nodiscard]] virtual std::shared_ptr<const VfsEntry> ResolvePathShared(
+      std::string_view relative_path) const;
   [[nodiscard]] virtual VfsEntry* ResolvePath(std::string_view relative_path);
   [[nodiscard]] virtual const VfsEntry* ResolvePath(std::string_view relative_path) const;
 
@@ -42,8 +53,11 @@ class VfsDevice {
   [[nodiscard]] const std::string& MountPath() const noexcept { return mount_path_; }
   void SetMountPath(std::string_view mount_path);
 
-  [[nodiscard]] bool is_mounted() const noexcept { return is_mounted_; }
+  [[nodiscard]] bool is_mounted() const noexcept {
+    return is_mounted_.load(std::memory_order_acquire);
+  }
   [[nodiscard]] VfsEntry* root_entry() const noexcept { return root_entry_.get(); }
+  [[nodiscard]] std::shared_ptr<VfsEntry> root_entry_shared() const noexcept { return root_entry_; }
 
   [[nodiscard]] virtual std::uint32_t total_allocation_units() const noexcept { return 0U; }
   [[nodiscard]] virtual std::uint32_t available_allocation_units() const noexcept { return 0U; }
@@ -51,12 +65,12 @@ class VfsDevice {
   [[nodiscard]] virtual std::uint32_t bytes_per_sector() const noexcept { return 2048U; }
 
  protected:
-  void set_mounted(bool mounted) noexcept { is_mounted_ = mounted; }
-  void set_root_entry(std::unique_ptr<VfsEntry> root) noexcept { root_entry_ = std::move(root); }
+  void set_mounted(bool mounted) noexcept { is_mounted_.store(mounted, std::memory_order_release); }
+  void set_root_entry(std::shared_ptr<VfsEntry> root) noexcept { root_entry_ = std::move(root); }
 
   std::string mount_path_;
-  bool is_mounted_ = false;
-  std::unique_ptr<VfsEntry> root_entry_;
+  std::atomic<bool> is_mounted_{false};
+  std::shared_ptr<VfsEntry> root_entry_;
 };
 
 }  // namespace xello::vfs

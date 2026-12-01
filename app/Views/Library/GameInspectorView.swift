@@ -53,7 +53,19 @@ struct GameInspectorView: View {
       let entries = await EmulatorSession.discoverExecutables(at: game.primaryPath)
       guard !Task.isCancelled else { return }
       discoveredExecutables = entries
-      selectedXexRelativePath = entries.first?.relativePath ?? ""
+      let saved = session.selectedXexByGameID[game.id]
+      if let saved, entries.contains(where: { $0.relativePath == saved }) {
+        selectedXexRelativePath = saved
+      } else {
+        selectedXexRelativePath = entries.first?.relativePath ?? ""
+      }
+    }
+    .onChange(of: selectedXexRelativePath) {
+      if discoveredExecutables.count > 1 && !selectedXexRelativePath.isEmpty {
+        session.selectedXexByGameID[game.id] = selectedXexRelativePath
+      } else {
+        session.selectedXexByGameID.removeValue(forKey: game.id)
+      }
     }
   }
 
@@ -339,13 +351,31 @@ struct GameInspectorView: View {
   }
 
   private func applyQuickOverridesToToml() {
+    let escapedName =
+      game.titleName
+      .replacingOccurrences(of: "\\", with: "\\\\")
+      .replacingOccurrences(of: "\"", with: "\\\"")
     var lines = [
       "# Per-TitleID CVar overrides for \(game.titleIDHex)",
-      "title_name = \"\(game.titleName)\"",
+      "title_name = \"\(escapedName)\"",
       "title_id = \"\(game.titleIDHex)\"",
-      "",
-      "[cvars.gpu]",
     ]
+    let existingNotes = ProfileTomlService.extractNotes(from: tomlSource)
+    if let existingNotes, !existingNotes.isEmpty {
+      let safeNotes = existingNotes.replacingOccurrences(of: "\"\"\"", with: "\\\"\\\"\\\"")
+      lines.append("notes = \"\"\"\(safeNotes)\"\"\"")
+    }
+    if !game.engineFamily.isEmpty {
+      let escapedFamily =
+        game.engineFamily
+        .replacingOccurrences(of: "\\", with: "\\\\")
+        .replacingOccurrences(of: "\"", with: "\\\"")
+      lines.append("")
+      lines.append("[engine]")
+      lines.append("family = \"\(escapedFamily)\"")
+    }
+    lines.append("")
+    lines.append("[cvars.gpu]")
     if quickEdramMode != "inherit" {
       lines.append("edram_mode = \"\(quickEdramMode)\"")
     }

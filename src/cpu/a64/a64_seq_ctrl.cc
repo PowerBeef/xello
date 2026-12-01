@@ -131,14 +131,13 @@ bool A64Emitter::EmitCtrlInstr(const hir::HIRInstr* instr) {
       EmitLoadImm64(cg.x17, reinterpret_cast<std::uintptr_t>(env_.resolve_function_thunk));
 
       cg.L(call_target);
-      cg.blr(cg.x17);
-
       if (is_tail_or_noreturn) {
-        if (CurrentBlock() == nullptr || CurrentBlock()->next != nullptr ||
-            instr->next != nullptr) {
-          cg.b(EpilogueLabel());
-        }
+        // True tail call (C-2): tear down frame without clobbering w16 (ResolveFunctionThunk
+        // guest_addr) or x17 (host target) and tail-branch via BR so host stack never grows!
+        EmitFrameTeardownNoScratch();
+        cg.br(cg.x17);
       } else {
+        cg.blr(cg.x17);
         EmitRestoreLiveRegs(live);
       }
       return true;
@@ -153,14 +152,12 @@ bool A64Emitter::EmitCtrlInstr(const hir::HIRInstr* instr) {
         EmitSaveLiveRegs(live);
       }
       EmitLoadImm64(cg.x0, instr->src1.offset);
-      EmitLoadImm64(cg.x16, reinterpret_cast<std::uintptr_t>(env_.guest_to_host_thunk));
-      cg.blr(cg.x16);
+      EmitLoadImm64(cg.x17, reinterpret_cast<std::uintptr_t>(env_.guest_to_host_thunk));
       if (is_tail_or_noreturn) {
-        if (CurrentBlock() == nullptr || CurrentBlock()->next != nullptr ||
-            instr->next != nullptr) {
-          cg.b(EpilogueLabel());
-        }
+        EmitFrameTeardownNoScratch();
+        cg.br(cg.x17);
       } else {
+        cg.blr(cg.x17);
         EmitRestoreLiveRegs(live);
       }
       return true;

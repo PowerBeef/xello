@@ -15,6 +15,7 @@
 #include <fcntl.h>
 #include <fstream>
 #include <unistd.h>
+#include <utility>
 #include <zstd.h>
 
 namespace xello::cpu::aot {
@@ -383,6 +384,15 @@ AotFormatStatus DeserializeArchive(std::span<const std::uint8_t> bytes,
   out_archive.xex_sha256 = hdr.xex_sha256;
   out_archive.cpu_feature_mask = hdr.cpu_feature_mask;
   out_archive.abi_version = hdr.abi_version;
+
+  // Each serialized function header occupies 28 bytes (addr4 + size4 + hash8 + 3*count4).
+  // Bound function_count before reserve() so crafted headers cannot trigger OOM allocations.
+  constexpr std::size_t k_min_function_record_bytes = 28U;
+  if (static_cast<std::size_t>(hdr.function_count) >
+      reader.Remaining() / k_min_function_record_bytes) {
+    out_archive = AotArchive{};
+    return AotFormatStatus::kCorruptPayload;
+  }
   out_archive.functions.reserve(hdr.function_count);
 
   for (std::uint32_t fi = 0U; fi < hdr.function_count; ++fi) {
@@ -398,10 +408,17 @@ AotFormatStatus DeserializeArchive(std::span<const std::uint8_t> bytes,
       return AotFormatStatus::kCorruptPayload;
     }
 
+    const std::size_t rem = reader.Remaining();
+    if (static_cast<std::size_t>(word_count) > rem / 4U ||
+        static_cast<std::size_t>(reloc_count) > rem / 16U ||
+        static_cast<std::size_t>(page_count) > rem / 4U) {
+      out_archive = AotArchive{};
+      return AotFormatStatus::kCorruptPayload;
+    }
     const std::size_t needed_bytes = (static_cast<std::size_t>(word_count) * 4U) +
                                      (static_cast<std::size_t>(reloc_count) * 16U) +
                                      (static_cast<std::size_t>(page_count) * 4U);
-    if (needed_bytes > reader.Remaining()) {
+    if (needed_bytes > rem) {
       out_archive = AotArchive{};
       return AotFormatStatus::kCorruptPayload;
     }
@@ -522,6 +539,9 @@ AotFormatStatus ReadArchiveFromFile(const std::filesystem::path& path,
   const std::streamoff size = ifs.tellg();
   if (size < 0) {
     return AotFormatStatus::kIoError;
+  }
+  if (std::cmp_greater(size, aot_max_file_bytes)) {
+    return AotFormatStatus::kCorruptPayload;
   }
   ifs.seekg(0, std::ios::beg);
 

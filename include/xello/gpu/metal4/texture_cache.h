@@ -37,6 +37,7 @@ struct TextureCacheStats {
   std::uint64_t cache_hits = 0U;
   std::uint64_t cache_misses = 0U;
   std::uint64_t crc_validated_skips = 0U;
+  std::uint64_t gpu_write_invalidations = 0U;
   std::uint64_t dirty_reuploads = 0U;
   std::uint64_t dirty_pages_consumed = 0U;
   std::uint64_t crc32_bytes_hashed = 0U;
@@ -104,6 +105,12 @@ class TextureCache {
   // Checks if `tfc` is already cached and clean (no dirty/mutated guest pages). When false, the
   // caller should ensure a compute encoder is open before calling ResolveTexture().
   [[nodiscard]] bool NeedsComputeUpload(const TextureFetchConstant& tfc);
+
+  // Records that an asynchronous GPU write (eDRAM color/depth resolve, ROV resolve, or MEMEXPORT)
+  // modified guest physical memory in [phys_addr, phys_addr + byte_len). Cached textures
+  // overlapping these 4 KiB pages bypass CPU FEAT_CRC32 skip (which would race or observe stale
+  // pre-resolve guest RAM) and are re-untiled on the GPU timeline.
+  void MarkGpuWrittenRange(std::uint32_t phys_addr, std::uint32_t byte_len) noexcept;
 
   // Resolves `tfc` to a GPU texture view (with minLOD + swizzle) and sampler resource ID.
   // If an upload/re-untile is required, opens a unified MTL4ComputeCommandEncoder on the active

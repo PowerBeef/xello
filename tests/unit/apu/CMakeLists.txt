@@ -4,6 +4,7 @@
 # Per-module unit tests for xello-apu.
 
 target_sources(xello-tests PRIVATE
+  hardening_apu_test.cc
   auhal_audio_system_test.cc
   spsc_ring_buffer_test.cc
   vdsp_mixer_test.cc

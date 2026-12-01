@@ -8,6 +8,7 @@ target_sources(xello-tests PRIVATE
   clock_test.cc
   cvar_test.cc
   endian_bitops_crc32_test.cc
+  hardening_base_test.cc
   logging_profiling_test.cc
   threading_test.cc
 )

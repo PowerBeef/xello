@@ -15,11 +15,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace xello::vfs {
@@ -80,6 +83,12 @@ struct EmulatorConfig {
   bool enable_audio_pump = true;
   xello::memory::MemoryConfig memory_config{};
   std::string retail_key_hex;
+
+  // Optional subsystem injection factories (primarily for deterministic testing/spies).
+  // When non-empty, invoked during Initialize() in place of default backend construction.
+  std::function<std::unique_ptr<xello::gpu::IGraphicsSystem>()> graphics_factory;
+  std::function<std::unique_ptr<xello::apu::IAudioSystem>()> audio_factory;
+  std::function<std::unique_ptr<xello::hid::IInputSystem>()> input_factory;
 };
 
 struct UnimplementedOrdinalStat {
@@ -152,32 +161,24 @@ class Emulator {
   [[nodiscard]] TelemetrySnapshot CaptureTelemetry() const noexcept;
 
   // Owned subsystem accessors (valid while IsInitialized() is true).
-  [[nodiscard]] xello::memory::Memory* memory() const noexcept { return memory_.get(); }
-  [[nodiscard]] xello::vfs::VirtualFileSystem* vfs() const noexcept { return vfs_.get(); }
-  [[nodiscard]] xello::cpu::a64::A64Backend* a64_backend() const noexcept {
-    return a64_backend_.get();
-  }
+  [[nodiscard]] xello::memory::Memory* memory() const noexcept;
+  [[nodiscard]] xello::vfs::VirtualFileSystem* vfs() const noexcept;
+  [[nodiscard]] xello::cpu::a64::A64Backend* a64_backend() const noexcept;
   [[nodiscard]] xello::cpu::aot::AotCacheManager* aot_cache() noexcept { return &aot_cache_; }
   [[nodiscard]] const xello::cpu::aot::AotCacheManager* aot_cache() const noexcept {
     return &aot_cache_;
   }
-  [[nodiscard]] xello::kernel::KernelState* kernel_state() const noexcept {
-    return kernel_state_.get();
-  }
-  [[nodiscard]] xello::gpu::IGraphicsSystem* graphics_system() const noexcept {
-    return graphics_system_.get();
-  }
-  [[nodiscard]] xello::apu::IAudioSystem* audio_system() const noexcept {
-    return audio_system_.get();
-  }
-  [[nodiscard]] xello::hid::IInputSystem* input_system() const noexcept {
-    return input_system_.get();
-  }
+  [[nodiscard]] xello::kernel::KernelState* kernel_state() const noexcept;
+  [[nodiscard]] xello::gpu::IGraphicsSystem* graphics_system() const noexcept;
+  [[nodiscard]] xello::apu::IAudioSystem* audio_system() const noexcept;
+  [[nodiscard]] xello::hid::IInputSystem* input_system() const noexcept;
   [[nodiscard]] Patcher& patcher() noexcept { return patcher_; }
   [[nodiscard]] const Patcher& patcher() const noexcept { return patcher_; }
   [[nodiscard]] TelemetryCollector& telemetry() noexcept { return telemetry_; }
   [[nodiscard]] const TelemetryCollector& telemetry() const noexcept { return telemetry_; }
-  [[nodiscard]] std::uint32_t dlc_packages_found() const noexcept { return dlc_packages_found_; }
+  [[nodiscard]] std::uint32_t dlc_packages_found() const noexcept {
+    return dlc_packages_found_.load(std::memory_order_acquire);
+  }
   [[nodiscard]] const EmulatorConfig& config() const noexcept { return config_; }
 
   // Phase 8 SMC invalidation across both Tier-2 AOT cache and Tier-1 A64Backend.
@@ -204,17 +205,27 @@ class Emulator {
   [[nodiscard]] static std::size_t LinkedModuleCount() noexcept;
 
  private:
+  class ExclusiveLifecycleLock;
+  class SharedLifecycleLock;
+
+  [[nodiscard]] bool InitializeLocked(const EmulatorConfig& config);
+  void ShutdownLocked();
   [[nodiscard]] BootReport ExecuteLoadedTitle(xello::kernel::XexModule* primary_module,
                                               std::string title_path, std::string package_format,
                                               std::uint32_t run_timeout_ms);
   void RegisterUnresolvedImportStubs();
   void UpdateLoadedImageKernelVariables(const xello::kernel::XexModule& mod);
 
+  mutable std::shared_mutex lifecycle_mutex_;
+  mutable std::atomic<std::thread::id> lifecycle_owner_thread_{};
+  std::atomic<bool> shutdown_requested_{false};
+  std::atomic<bool> launch_in_progress_{false};
+
   xello::base::HostTelemetry host_telemetry_;
   EmulatorConfig config_{};
   std::atomic<bool> initialized_{false};
-  bool title_launched_ = false;
-  std::uint32_t dlc_packages_found_ = 0U;
+  std::atomic<bool> title_launched_{false};
+  std::atomic<std::uint32_t> dlc_packages_found_{0U};
 
   std::unique_ptr<xello::memory::Memory> memory_;
   std::unique_ptr<xello::vfs::VirtualFileSystem> vfs_;

@@ -64,8 +64,8 @@ constant uint kRtFmt2_10_10_10_Float = 3u;  // 7e3 FP10 HDR
 constant uint kRtFmt16_16 = 4u;             // Signed [-32, 32] EXPAND
 constant uint kRtFmt16_16_16_16 = 5u;       // Signed [-32, 32] EXPAND (64bpp)
 constant uint kRtFmt16_16_Float = 6u;
-constant uint kRtFmt16_16_16_16_Float = 7u;              // 64bpp
-constant uint kRtFmt2_10_10_10_As_16_16_16_16 = 10u;     // 64bpp
+constant uint kRtFmt16_16_16_16_Float = 7u;                 // 64bpp
+constant uint kRtFmt2_10_10_10_As_16_16_16_16 = 10u;        // 64bpp
 constant uint kRtFmt2_10_10_10_Float_As_16_16_16_16 = 12u;  // 64bpp
 constant uint kRtFmt32_Float = 14u;
 constant uint kRtFmt32_32_Float = 15u;  // 64bpp
@@ -387,10 +387,9 @@ inline uint xenos_rov_sample_word_index(uint edram_base, uint pitch_tiles, uint 
 
   const uint sx = (local_px * msaa_x_scale + sub_x) * (is_64bpp ? 2u : 1u);
   const uint sy = local_py * msaa_y_scale + sub_y;
-  const uint final_sx = is_depth
-                            ? ((sx < kEdramDepthColumnSwap) ? (sx + kEdramDepthColumnSwap)
-                                                            : (sx - kEdramDepthColumnSwap))
-                            : sx;
+  const uint final_sx = is_depth ? ((sx < kEdramDepthColumnSwap) ? (sx + kEdramDepthColumnSwap)
+                                                                 : (sx - kEdramDepthColumnSwap))
+                                 : sx;
   return tile_idx * kEdramTileWords + sy * kEdramTileWidthSamples + final_sx;
 }
 
@@ -448,8 +447,8 @@ inline uint xenos_rov_float32_to_20e4(float x, bool round_nearest_even) {
   const float scaled = c * as_type<float>(0x50800000u);
   const uint sub_res = round_nearest_even ? uint(rint(scaled)) : uint(trunc(scaled));
   const uint shifted = bits - 0x38000000u;
-  const uint norm_res = round_nearest_even ? ((shifted + 3u + ((shifted >> 3u) & 1u)) >> 3u)
-                                           : (shifted >> 3u);
+  const uint norm_res =
+      round_nearest_even ? ((shifted + 3u + ((shifted >> 3u) & 1u)) >> 3u) : (shifted >> 3u);
   return select(norm_res, sub_res, bits < 0x38800000u);
 }
 
@@ -568,8 +567,8 @@ inline float4 xenos_rov_unpack_rt_color(uint rt_format, uint lo, uint hi) {
                     float((lo >> 30u) & 0x3u) * (1.0f / 3.0f));
     }
     case kRtFmt2_10_10_10_Float: {
-      const float3 rgb =
-          xenos_rov_7e3_to_float32_rgb(uint3(lo & 0x3FFu, (lo >> 10u) & 0x3FFu, (lo >> 20u) & 0x3FFu));
+      const float3 rgb = xenos_rov_7e3_to_float32_rgb(
+          uint3(lo & 0x3FFu, (lo >> 10u) & 0x3FFu, (lo >> 20u) & 0x3FFu));
       return float4(rgb, float((lo >> 30u) & 0x3u) * (1.0f / 3.0f));
     }
     case kRtFmt16_16: {
@@ -589,10 +588,9 @@ inline float4 xenos_rov_unpack_rt_color(uint rt_format, uint lo, uint hi) {
     }
     case kRtFmt16_16_16_16_Float:
     case kRtFmt2_10_10_10_Float_As_16_16_16_16: {
-      return float4(float(as_type<half>(ushort(lo & 0xFFFFu))),
-                    float(as_type<half>(ushort(lo >> 16u))),
-                    float(as_type<half>(ushort(hi & 0xFFFFu))),
-                    float(as_type<half>(ushort(hi >> 16u))));
+      return float4(
+          float(as_type<half>(ushort(lo & 0xFFFFu))), float(as_type<half>(ushort(lo >> 16u))),
+          float(as_type<half>(ushort(hi & 0xFFFFu))), float(as_type<half>(ushort(hi >> 16u))));
     }
     case kRtFmt32_Float: {
       return float4(as_type<float>(lo), 0.0f, 0.0f, 1.0f);
@@ -750,8 +748,8 @@ inline uint xenos_rov_apply_stencil_op(uint cur, uint ref_val, uint op) {
   }
 }
 
-inline uint xenos_rov_alpha_to_coverage_mask(float alpha, uint px, uint py, uint msaa,
-                                             uint offsets, bool use_dither) {
+inline uint xenos_rov_alpha_to_coverage_mask(float alpha, uint px, uint py, uint msaa, uint offsets,
+                                             bool use_dither) {
   const uint num_samples = xenos_rov_msaa_sample_count(msaa);
   const float a = isnan(alpha) ? 0.0f : saturate(alpha);
   const uint grid_idx = ((py & 1u) << 1u) | (px & 1u);
@@ -857,8 +855,8 @@ inline RovDepthStencilResult xenos_rov_depth_stencil_test(uint stored_ds, float 
   uint src_d24 = stored_d24;
   if (z_enable) {
     const bool round_ne = (dp.flags & kDepthFlagRoundNearestEven) != 0u;
-    src_d24 = is_d24fs8 ? xenos_rov_float32_to_20e4(frag_z, round_ne)
-                        : xenos_rov_pack_unorm24(frag_z);
+    src_d24 =
+        is_d24fs8 ? xenos_rov_float32_to_20e4(frag_z, round_ne) : xenos_rov_pack_unorm24(frag_z);
     z_pass = xenos_rov_compare_u32(src_d24, stored_d24, z_func);
   }
 
@@ -1090,10 +1088,10 @@ struct EdramRovStageIn {
   float4 color3;
 };
 
-vertex EdramRovStageIn edram_rov_passthrough_vs(
-    uint vertex_id [[vertex_id]],
-    constant EdramRovDrawParams& params [[buffer(0)]],
-    device const EdramRovVertex* vertices [[buffer(2)]]) {
+vertex EdramRovStageIn edram_rov_passthrough_vs(uint vertex_id [[vertex_id]],
+                                                constant EdramRovDrawParams& params [[buffer(0)]],
+                                                device const EdramRovVertex* vertices
+                                                [[buffer(2)]]) {
   EdramRovStageIn out;
   if ((params.draw_flags & kDrawFlagFullscreenTri) != 0u) {
     const float2 pos_lut[3] = {
@@ -1119,12 +1117,11 @@ vertex EdramRovStageIn edram_rov_passthrough_vs(
   return out;
 }
 
-fragment void edram_rov_om_fragment(
-    EdramRovStageIn in [[stage_in]],
-    bool front_facing [[front_facing]],
-    uint in_sample_mask [[sample_mask]],
-    constant EdramRovDrawParams& params [[buffer(0)]],
-    device uint* edram_buf [[buffer(1), raster_order_group(0)]]) {
+fragment void edram_rov_om_fragment(EdramRovStageIn in [[stage_in]],
+                                    bool front_facing [[front_facing]],
+                                    uint in_sample_mask [[sample_mask]],
+                                    constant EdramRovDrawParams& params [[buffer(0)]],
+                                    device uint* edram_buf [[buffer(1), raster_order_group(0)]]) {
   // Compute screen-space depth derivatives in uniform quad control flow before early returns.
   const float dz_dx = dfdx(in.position.z);
   const float dz_dy = dfdy(in.position.z);
@@ -1221,10 +1218,10 @@ fragment void edram_rov_om_fragment(
         dst_color = xenos_rov_unpack_rt_color(rt.color_format, dst_lo, dst_hi);
       }
 
-      const float4 src1 = ((rt.blend_control & kBlendDualSourceBit) != 0u) ? in.color1 : float4(0.0f);
-      const float4 final_color = xenos_rov_apply_rt_blend_and_mask(src_colors[rt_i], src1,
-                                                                   dst_color, rt,
-                                                                   params.blend_constant);
+      const float4 src1 =
+          ((rt.blend_control & kBlendDualSourceBit) != 0u) ? in.color1 : float4(0.0f);
+      const float4 final_color = xenos_rov_apply_rt_blend_and_mask(
+          src_colors[rt_i], src1, dst_color, rt, params.blend_constant);
       const uint2 packed = xenos_rov_pack_rt_color(rt.color_format, final_color);
       edram_buf[c_word_idx] = packed.x;
       if (is_64bpp) {
@@ -1258,10 +1255,8 @@ struct EdramRovImageblockOut {
 // pressure so Apple Silicon compiles with maxTotalThreadsPerThreadgroup == 1024 for 32x32 tiles).
 kernel void edram_rov_tile_load_1x(
     imageblock<EdramRovImageblockSample, imageblock_layout_explicit> img_blk,
-    ushort2 tid [[thread_position_in_threadgroup]],
-    ushort2 gid [[thread_position_in_grid]],
-    constant EdramRovDrawParams& params [[buffer(0)]],
-    device const uint* edram_buf [[buffer(1)]]) {
+    ushort2 tid [[thread_position_in_threadgroup]], ushort2 gid [[thread_position_in_grid]],
+    constant EdramRovDrawParams& params [[buffer(0)]], device const uint* edram_buf [[buffer(1)]]) {
   const uint px = uint(gid.x);
   const uint py = uint(gid.y);
   if (px >= params.surface_width || py >= params.surface_height) {
@@ -1320,10 +1315,8 @@ kernel void edram_rov_tile_load_1x(
 
 kernel void edram_rov_tile_load(
     imageblock<EdramRovImageblockSample, imageblock_layout_explicit> img_blk,
-    ushort2 tid [[thread_position_in_threadgroup]],
-    ushort2 gid [[thread_position_in_grid]],
-    constant EdramRovDrawParams& params [[buffer(0)]],
-    device const uint* edram_buf [[buffer(1)]]) {
+    ushort2 tid [[thread_position_in_threadgroup]], ushort2 gid [[thread_position_in_grid]],
+    constant EdramRovDrawParams& params [[buffer(0)]], device const uint* edram_buf [[buffer(1)]]) {
   const uint px = uint(gid.x);
   const uint py = uint(gid.y);
   if (px >= params.surface_width || py >= params.surface_height) {
@@ -1377,8 +1370,9 @@ kernel void edram_rov_tile_load(
 // Function-Constant Specialized Imageblock ROV Output-Merger (Zero Dead Branches)
 // =============================================================================
 
-inline RovDepthStencilResult xenos_rov_depth_stencil_test_spec(
-    uint stored_ds, float frag_z, bool front_facing, constant EdramRovDepthParams& dp) {
+inline RovDepthStencilResult xenos_rov_depth_stencil_test_spec(uint stored_ds, float frag_z,
+                                                               bool front_facing,
+                                                               constant EdramRovDepthParams& dp) {
   RovDepthStencilResult res;
   res.new_ds_word = stored_ds;
   res.passed = true;
@@ -1395,8 +1389,8 @@ inline RovDepthStencilResult xenos_rov_depth_stencil_test_spec(
   // Fast path: z_func == kAlways, no stencil, no depth bounds -> pure branchless depth pack!
   if (!depth_bounds && !stencil_enable && z_enable && z_func == 7u) {
     if (z_write_enable) {
-      const uint src_d24 = is_d24fs8 ? xenos_rov_float32_to_20e4(frag_z, round_ne)
-                                     : xenos_rov_pack_unorm24(frag_z);
+      const uint src_d24 =
+          is_d24fs8 ? xenos_rov_float32_to_20e4(frag_z, round_ne) : xenos_rov_pack_unorm24(frag_z);
       res.new_ds_word = (src_d24 << 8u) | (stored_ds & 0xFFu);
       res.write_ds = true;
     }
@@ -1430,10 +1424,8 @@ inline RovDepthStencilResult xenos_rov_depth_stencil_test_spec(
         use_bf ? ((kSpecDepthControl >> 20u) & 7u) : ((kSpecDepthControl >> 8u) & 7u);
     const uint st_fail_op =
         use_bf ? ((kSpecDepthControl >> 23u) & 7u) : ((kSpecDepthControl >> 11u) & 7u);
-    st_zpass_op =
-        use_bf ? ((kSpecDepthControl >> 26u) & 7u) : ((kSpecDepthControl >> 14u) & 7u);
-    st_zfail_op =
-        use_bf ? ((kSpecDepthControl >> 29u) & 7u) : ((kSpecDepthControl >> 17u) & 7u);
+    st_zpass_op = use_bf ? ((kSpecDepthControl >> 26u) & 7u) : ((kSpecDepthControl >> 14u) & 7u);
+    st_zfail_op = use_bf ? ((kSpecDepthControl >> 29u) & 7u) : ((kSpecDepthControl >> 17u) & 7u);
 
     const uint srm = use_bf ? dp.stencil_ref_mask_bf : dp.stencil_ref_mask;
     st_ref = srm & 0xFFu;
@@ -1455,8 +1447,8 @@ inline RovDepthStencilResult xenos_rov_depth_stencil_test_spec(
   bool z_pass = true;
   uint src_d24 = stored_d24;
   if (z_enable) {
-    src_d24 = is_d24fs8 ? xenos_rov_float32_to_20e4(frag_z, round_ne)
-                        : xenos_rov_pack_unorm24(frag_z);
+    src_d24 =
+        is_d24fs8 ? xenos_rov_float32_to_20e4(frag_z, round_ne) : xenos_rov_pack_unorm24(frag_z);
     z_pass = xenos_rov_compare_u32(src_d24, stored_d24, z_func);
   }
 
@@ -1620,9 +1612,8 @@ inline EdramRovImageblockSample xenos_rov_execute_imageblock_spec_sample(
           ((rt1.blend_control & kBlendEnableBit) != 0u) || ((rt1.write_mask & 0xFu) != 0xFu);
       const float4 dst1 =
           need_dst ? xenos_rov_unpack_rt_color(kSpecRt1Format, cur.rt1_lo, 0u) : float4(0.0f);
-      const float4 res1 =
-          xenos_rov_apply_rt_blend_and_mask(in.color1, float4(0.0f), dst1, rt1,
-                                            params.blend_constant);
+      const float4 res1 = xenos_rov_apply_rt_blend_and_mask(in.color1, float4(0.0f), dst1, rt1,
+                                                            params.blend_constant);
       const uint2 packed1 = xenos_rov_pack_rt_color(kSpecRt1Format, res1);
       out.rt1_lo = packed1.x;
     }
@@ -1632,8 +1623,7 @@ inline EdramRovImageblockSample xenos_rov_execute_imageblock_spec_sample(
 }
 
 fragment EdramRovImageblockOut edram_rov_om_imageblock_1x_spec_fragment(
-    EdramRovStageIn in [[stage_in]],
-    bool front_facing [[front_facing]],
+    EdramRovStageIn in [[stage_in]], bool front_facing [[front_facing]],
     EdramRovImageblockSample cur [[imageblock_data]],
     constant EdramRovDrawParams& params [[buffer(0)]]) {
   float poly_offset = 0.0f;
@@ -1652,10 +1642,8 @@ fragment EdramRovImageblockOut edram_rov_om_imageblock_1x_spec_fragment(
 }
 
 fragment EdramRovImageblockOut edram_rov_om_imageblock_msaa_spec_fragment(
-    EdramRovStageIn in [[stage_in]],
-    bool front_facing [[front_facing]],
-    uint sample_id [[sample_id]],
-    EdramRovImageblockSample cur [[imageblock_data]],
+    EdramRovStageIn in [[stage_in]], bool front_facing [[front_facing]],
+    uint sample_id [[sample_id]], EdramRovImageblockSample cur [[imageblock_data]],
     constant EdramRovDrawParams& params [[buffer(0)]]) {
   float poly_offset = 0.0f;
   if (kSpecDepthFormat != kSpecAttachmentInactive &&
@@ -1729,10 +1717,11 @@ inline EdramRovImageblockSample xenos_rov_execute_imageblock_sample(
     constant EdramRovRenderTargetParams& rt0 = params.rt[0];
     const bool need_dst =
         ((rt0.blend_control & kBlendEnableBit) != 0u) || ((rt0.write_mask & 0xFu) != 0xFu);
-    const float4 dst0 =
-        need_dst ? xenos_rov_unpack_rt_color(rt0.color_format, cur.rt0_lo, cur.rt0_hi)
-                 : float4(0.0f);
-    const float4 src1 = ((rt0.blend_control & kBlendDualSourceBit) != 0u) ? in.color1 : float4(0.0f);
+    const float4 dst0 = need_dst
+                            ? xenos_rov_unpack_rt_color(rt0.color_format, cur.rt0_lo, cur.rt0_hi)
+                            : float4(0.0f);
+    const float4 src1 =
+        ((rt0.blend_control & kBlendDualSourceBit) != 0u) ? in.color1 : float4(0.0f);
     const float4 res0 =
         xenos_rov_apply_rt_blend_and_mask(in.color0, src1, dst0, rt0, params.blend_constant);
     const uint2 packed0 = xenos_rov_pack_rt_color(rt0.color_format, res0);
@@ -1749,8 +1738,8 @@ inline EdramRovImageblockSample xenos_rov_execute_imageblock_sample(
         ((rt1.blend_control & kBlendEnableBit) != 0u) || ((rt1.write_mask & 0xFu) != 0xFu);
     const float4 dst1 =
         need_dst ? xenos_rov_unpack_rt_color(rt1.color_format, cur.rt1_lo, 0u) : float4(0.0f);
-    const float4 res1 =
-        xenos_rov_apply_rt_blend_and_mask(in.color1, float4(0.0f), dst1, rt1, params.blend_constant);
+    const float4 res1 = xenos_rov_apply_rt_blend_and_mask(in.color1, float4(0.0f), dst1, rt1,
+                                                          params.blend_constant);
     const uint2 packed1 = xenos_rov_pack_rt_color(rt1.color_format, res1);
     out.rt1_lo = packed1.x;
   }
@@ -1759,8 +1748,7 @@ inline EdramRovImageblockSample xenos_rov_execute_imageblock_sample(
 }
 
 fragment EdramRovImageblockOut edram_rov_om_imageblock_1x_fragment(
-    EdramRovStageIn in [[stage_in]],
-    bool front_facing [[front_facing]],
+    EdramRovStageIn in [[stage_in]], bool front_facing [[front_facing]],
     EdramRovImageblockSample cur [[imageblock_data]],
     constant EdramRovDrawParams& params [[buffer(0)]]) {
   float poly_offset = 0.0f;
@@ -1778,10 +1766,8 @@ fragment EdramRovImageblockOut edram_rov_om_imageblock_1x_fragment(
 }
 
 fragment EdramRovImageblockOut edram_rov_om_imageblock_msaa_fragment(
-    EdramRovStageIn in [[stage_in]],
-    bool front_facing [[front_facing]],
-    uint sample_id [[sample_id]],
-    EdramRovImageblockSample cur [[imageblock_data]],
+    EdramRovStageIn in [[stage_in]], bool front_facing [[front_facing]],
+    uint sample_id [[sample_id]], EdramRovImageblockSample cur [[imageblock_data]],
     constant EdramRovDrawParams& params [[buffer(0)]]) {
   float poly_offset = 0.0f;
   if ((params.draw_flags & kDrawFlagDepthActive) != 0u &&
@@ -1802,10 +1788,8 @@ fragment EdramRovImageblockOut edram_rov_om_imageblock_msaa_fragment(
 // cache-line coalescing across 32x32 TBDR tiles with maxTotalThreadsPerThreadgroup == 1024).
 kernel void edram_rov_tile_store_1x(
     imageblock<EdramRovImageblockSample, imageblock_layout_explicit> img_blk,
-    ushort2 tid [[thread_position_in_threadgroup]],
-    ushort2 gid [[thread_position_in_grid]],
-    constant EdramRovDrawParams& params [[buffer(0)]],
-    device uint* edram_buf [[buffer(1)]]) {
+    ushort2 tid [[thread_position_in_threadgroup]], ushort2 gid [[thread_position_in_grid]],
+    constant EdramRovDrawParams& params [[buffer(0)]], device uint* edram_buf [[buffer(1)]]) {
   const uint px = uint(gid.x);
   const uint py = uint(gid.y);
   if (px >= params.surface_width || py >= params.surface_height) {
@@ -1848,10 +1832,8 @@ kernel void edram_rov_tile_store_1x(
 
 kernel void edram_rov_tile_store(
     imageblock<EdramRovImageblockSample, imageblock_layout_explicit> img_blk,
-    ushort2 tid [[thread_position_in_threadgroup]],
-    ushort2 gid [[thread_position_in_grid]],
-    constant EdramRovDrawParams& params [[buffer(0)]],
-    device uint* edram_buf [[buffer(1)]]) {
+    ushort2 tid [[thread_position_in_threadgroup]], ushort2 gid [[thread_position_in_grid]],
+    constant EdramRovDrawParams& params [[buffer(0)]], device uint* edram_buf [[buffer(1)]]) {
   const uint px = uint(gid.x);
   const uint py = uint(gid.y);
   if (px >= params.surface_width || py >= params.surface_height) {
@@ -1899,8 +1881,8 @@ inline uint xenos_rov_swap_u32(uint v, uint endian) {
     case 1u:
       return ((v & 0x00FF00FFu) << 8u) | ((v >> 8u) & 0x00FF00FFu);
     case 2u:
-      return ((v & 0x000000FFu) << 24u) | ((v & 0x0000FF00u) << 8u) |
-             ((v >> 8u) & 0x0000FF00u) | ((v >> 24u) & 0x000000FFu);
+      return ((v & 0x000000FFu) << 24u) | ((v & 0x0000FF00u) << 8u) | ((v >> 8u) & 0x0000FF00u) |
+             ((v >> 24u) & 0x000000FFu);
     case 3u:
       return (v << 16u) | (v >> 16u);
     default:
@@ -1919,8 +1901,8 @@ inline ushort xenos_rov_swap_u16(ushort v, uint endian) {
 inline uint xenos_rov_tiled_offset_2d_outer(uint y, uint width_aligned, uint log2_bpp) {
   const uint macro = ((y >> 5u) * (width_aligned >> 5u)) << (log2_bpp + 7u);
   const uint micro_y = ((y & 6u) << 2u) << log2_bpp;
-  return macro + ((micro_y & ~15u) << 1u) + (micro_y & 15u) +
-         ((y & 8u) << (3u + log2_bpp)) + ((y & 1u) << 4u);
+  return macro + ((micro_y & ~15u) << 1u) + (micro_y & 15u) + ((y & 8u) << (3u + log2_bpp)) +
+         ((y & 1u) << 4u);
 }
 
 inline uint xenos_rov_tiled_offset_2d_inner(uint x, uint y, uint log2_bpp, uint outer) {
@@ -2055,10 +2037,9 @@ inline void xenos_rov_store_u128(device uint* guest_ram, uint byte_offset, uint4
 // Unified Compute Clear Kernel (10 MiB Raw eDRAM Color + Depth/Stencil Clear)
 // =============================================================================
 
-kernel void edram_rov_clear_compute(
-    uint2 gid [[thread_position_in_grid]],
-    constant EdramRovClearParams& params [[buffer(0)]],
-    device uint* edram_buf [[buffer(1)]]) {
+kernel void edram_rov_clear_compute(uint2 gid [[thread_position_in_grid]],
+                                    constant EdramRovClearParams& params [[buffer(0)]],
+                                    device uint* edram_buf [[buffer(1)]]) {
   if (gid.x >= params.rect_width || gid.y >= params.rect_height) {
     return;
   }
@@ -2070,9 +2051,9 @@ kernel void edram_rov_clear_compute(
     const bool is_64bpp = xenos_rov_is_64bpp_rt(params.color_format);
     const bool raw_words = (params.flags & kClearFlagRawColorWords) != 0u;
     const uint wmask = params.color_write_mask & 0xFu;
-    const uint2 packed_full = raw_words ? uint2(params.color_raw_lo, params.color_raw_hi)
-                                        : xenos_rov_pack_rt_color(params.color_format,
-                                                                  params.clear_color);
+    const uint2 packed_full =
+        raw_words ? uint2(params.color_raw_lo, params.color_raw_hi)
+                  : xenos_rov_pack_rt_color(params.color_format, params.clear_color);
 
     for (uint s = 0u; s < num_samples; ++s) {
       const uint idx = xenos_rov_sample_word_index(
@@ -2248,8 +2229,7 @@ inline void xenos_rov_store_resolved_color(float4 color, uint dest_x, uint dest_
           is_signed ? xenos_rov_pack_snorm(c.g, 511, 0x3FFu) : xenos_rov_pack_unorm(c.g, 1023u);
       const uint b =
           is_signed ? xenos_rov_pack_snorm(c.b, 511, 0x3FFu) : xenos_rov_pack_unorm(c.b, 1023u);
-      const uint a =
-          is_signed ? xenos_rov_pack_snorm(c.a, 1, 0x3u) : xenos_rov_pack_unorm(c.a, 3u);
+      const uint a = is_signed ? xenos_rov_pack_snorm(c.a, 1, 0x3u) : xenos_rov_pack_unorm(c.a, 3u);
       xenos_rov_store_u32(guest_ram, byte_off, r | (g << 10u) | (b << 20u) | (a << 30u),
                           params.endian);
       break;
@@ -2353,11 +2333,11 @@ inline void xenos_rov_store_resolved_color(float4 color, uint dest_x, uint dest_
   }
 }
 
-kernel void edram_rov_resolve_color_compute(
-    uint2 gid [[thread_position_in_grid]],
-    constant EdramRovColorResolveParams& params [[buffer(0)]],
-    device uint* edram_buf [[buffer(1)]],
-    device uint* guest_ram [[buffer(2)]]) {
+kernel void edram_rov_resolve_color_compute(uint2 gid [[thread_position_in_grid]],
+                                            constant EdramRovColorResolveParams& params
+                                            [[buffer(0)]],
+                                            device uint* edram_buf [[buffer(1)]],
+                                            device uint* guest_ram [[buffer(2)]]) {
   if (gid.x >= params.rect_width || gid.y >= params.rect_height) {
     return;
   }
@@ -2467,18 +2447,19 @@ kernel void edram_rov_resolve_color_compute(
 // Unified Compute Depth Resolve & Upload (10 MiB Raw eDRAM <-> Zero-Copy Guest RAM)
 // =============================================================================
 
-kernel void edram_rov_resolve_depth_compute(
-    uint2 gid [[thread_position_in_grid]],
-    constant EdramRovDepthTransferParams& params [[buffer(0)]],
-    device uint* edram_buf [[buffer(1)]],
-    device uint* guest_ram [[buffer(2)]]) {
+kernel void edram_rov_resolve_depth_compute(uint2 gid [[thread_position_in_grid]],
+                                            constant EdramRovDepthTransferParams& params
+                                            [[buffer(0)]],
+                                            device uint* edram_buf [[buffer(1)]],
+                                            device uint* guest_ram [[buffer(2)]]) {
   if (gid.x >= params.rect_width || gid.y >= params.rect_height) {
     return;
   }
   const uint px = params.rect_x + gid.x;
   const uint py = params.rect_y + gid.y;
   const uint num_samples = xenos_rov_msaa_sample_count(params.msaa_samples);
-  const uint s_idx = (params.sample_select <= 3u) ? min(params.sample_select, num_samples - 1u) : 0u;
+  const uint s_idx =
+      (params.sample_select <= 3u) ? min(params.sample_select, num_samples - 1u) : 0u;
 
   const uint d_idx = xenos_rov_sample_word_index(
       params.edram_base, params.edram_pitch_tiles, px + params.subtile_offset_x,
@@ -2490,9 +2471,9 @@ kernel void edram_rov_resolve_depth_compute(
 
   const bool tiled = (params.flags & kDepthXferFlagGuestTiled) != 0u;
   const uint byte_off =
-      params.guest_base_bytes +
-      xenos_rov_surface_byte_offset(params.guest_offset_x + gid.x, params.guest_offset_y + gid.y,
-                                    params.guest_pitch_pixels, 2u, tiled);
+      params.guest_base_bytes + xenos_rov_surface_byte_offset(params.guest_offset_x + gid.x,
+                                                              params.guest_offset_y + gid.y,
+                                                              params.guest_pitch_pixels, 2u, tiled);
   xenos_rov_store_u32(guest_ram, byte_off, word, params.endian);
 
   if ((params.flags & kDepthXferFlagClearAfterResolve) != 0u) {
@@ -2505,11 +2486,11 @@ kernel void edram_rov_resolve_depth_compute(
   }
 }
 
-kernel void edram_rov_upload_depth_compute(
-    uint2 gid [[thread_position_in_grid]],
-    constant EdramRovDepthTransferParams& params [[buffer(0)]],
-    device const uint* guest_ram [[buffer(1)]],
-    device uint* edram_buf [[buffer(2)]]) {
+kernel void edram_rov_upload_depth_compute(uint2 gid [[thread_position_in_grid]],
+                                           constant EdramRovDepthTransferParams& params
+                                           [[buffer(0)]],
+                                           device const uint* guest_ram [[buffer(1)]],
+                                           device uint* edram_buf [[buffer(2)]]) {
   if (gid.x >= params.rect_width || gid.y >= params.rect_height) {
     return;
   }
@@ -2517,9 +2498,9 @@ kernel void edram_rov_upload_depth_compute(
   const uint py = params.rect_y + gid.y;
   const bool tiled = (params.flags & kDepthXferFlagGuestTiled) != 0u;
   const uint byte_off =
-      params.guest_base_bytes +
-      xenos_rov_surface_byte_offset(params.guest_offset_x + gid.x, params.guest_offset_y + gid.y,
-                                    params.guest_pitch_pixels, 2u, tiled);
+      params.guest_base_bytes + xenos_rov_surface_byte_offset(params.guest_offset_x + gid.x,
+                                                              params.guest_offset_y + gid.y,
+                                                              params.guest_pitch_pixels, 2u, tiled);
   const uint word = xenos_rov_load_u32(guest_ram, byte_off, params.endian);
   const bool include_stencil = (params.flags & kDepthXferFlagIncludeStencil) != 0u;
 
@@ -2545,7 +2526,8 @@ kernel void edram_rov_upload_depth_compute(
 // =============================================================================
 
 inline float4 xenos_rov_load_guest_color(device const uint* guest_ram,
-                                         constant EdramRovColorUploadParams& params, uint byte_off) {
+                                         constant EdramRovColorUploadParams& params,
+                                         uint byte_off) {
   const bool is_signed = (params.flags & kUploadFlagSignedSrc) != 0u;
   switch (params.src_format) {
     case kFmt8:
@@ -2553,7 +2535,8 @@ inline float4 xenos_rov_load_guest_color(device const uint* guest_ram,
     case kFmt8_B: {
       const uint b = uint(xenos_rov_load_u8(guest_ram, byte_off, params.endian));
       const float v = is_signed ? xenos_rov_unpack_snorm(b, 8u, 127.0f) : (float(b) / 255.0f);
-      return (params.src_format == kFmt8_A) ? float4(0.0f, 0.0f, 0.0f, v) : float4(v, 0.0f, 0.0f, 1.0f);
+      return (params.src_format == kFmt8_A) ? float4(0.0f, 0.0f, 0.0f, v)
+                                            : float4(v, 0.0f, 0.0f, 1.0f);
     }
     case kFmt16_16_Expand: {
       const uint w = xenos_rov_load_u32(guest_ram, byte_off, params.endian);
@@ -2574,10 +2557,9 @@ inline float4 xenos_rov_load_guest_color(device const uint* guest_ram,
     }
     case kFmt16_16_16_16_Float: {
       const uint2 q = xenos_rov_load_u64(guest_ram, byte_off, params.endian);
-      return float4(float(as_type<half>(ushort(q.x & 0xFFFFu))),
-                    float(as_type<half>(ushort(q.x >> 16u))),
-                    float(as_type<half>(ushort(q.y & 0xFFFFu))),
-                    float(as_type<half>(ushort(q.y >> 16u))));
+      return float4(
+          float(as_type<half>(ushort(q.x & 0xFFFFu))), float(as_type<half>(ushort(q.x >> 16u))),
+          float(as_type<half>(ushort(q.y & 0xFFFFu))), float(as_type<half>(ushort(q.y >> 16u))));
     }
     case kFmt2_10_10_10_Float: {
       const uint w = xenos_rov_load_u32(guest_ram, byte_off, params.endian);
@@ -2618,18 +2600,17 @@ inline float4 xenos_rov_load_guest_color(device const uint* guest_ram,
                       xenos_rov_unpack_snorm((w >> 16u) & 0xFFu, 8u, 127.0f),
                       xenos_rov_unpack_snorm((w >> 24u) & 0xFFu, 8u, 127.0f));
       }
-      return float4(float((w >> 0u) & 0xFFu), float((w >> 8u) & 0xFFu),
-                    float((w >> 16u) & 0xFFu), float((w >> 24u) & 0xFFu)) *
+      return float4(float((w >> 0u) & 0xFFu), float((w >> 8u) & 0xFFu), float((w >> 16u) & 0xFFu),
+                    float((w >> 24u) & 0xFFu)) *
              (1.0f / 255.0f);
     }
   }
 }
 
-kernel void edram_rov_upload_color_compute(
-    uint2 gid [[thread_position_in_grid]],
-    constant EdramRovColorUploadParams& params [[buffer(0)]],
-    device const uint* guest_ram [[buffer(1)]],
-    device uint* edram_buf [[buffer(2)]]) {
+kernel void edram_rov_upload_color_compute(uint2 gid [[thread_position_in_grid]],
+                                           constant EdramRovColorUploadParams& params [[buffer(0)]],
+                                           device const uint* guest_ram [[buffer(1)]],
+                                           device uint* edram_buf [[buffer(2)]]) {
   if (gid.x >= params.rect_width || gid.y >= params.rect_height) {
     return;
   }

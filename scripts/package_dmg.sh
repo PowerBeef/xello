@@ -179,6 +179,11 @@ scan_bundle_hygiene() {
       -iname '*.xzp' -o \
       -iname '*.xtt' -o \
       -iname '*.zar' -o \
+      -iname '*.god' -o \
+      -iname '*.svod' -o \
+      -iname '*.gputrace' -o \
+      -iname '*.xlaot' -o \
+      -iname '*.mtl4archive' -o \
       -iname 'FFFE07DF*' -o \
       -name 'games' -o \
       -name 'SystemUpdate' -o \
@@ -342,7 +347,7 @@ if [[ "${MODE}" == "dry-run" ]]; then
          --archive-path ${ARCHIVE_PATH} \\
          --xcodebuild-flag=-destination --xcodebuild-flag=generic/platform=macOS --output json
   4. Strict bundle hygiene scan on ${ARCHIVE_PATH}
-       (asserts ZERO *.iso, *.xex, *.lex, *.xzp, *.xtt, *.zar, FFFE07DF*, games/, SystemUpdate/, .local-baselines/)
+       (asserts ZERO *.iso, *.xex, *.lex, *.xzp, *.xtt, *.zar, *.god, *.svod, *.gputrace, *.xlaot, *.mtl4archive, FFFE07DF*, games/, SystemUpdate/, .local-baselines/)
   5. Export Developer ID app (via xcodebuild -exportArchive):
        xcodebuild -exportArchive -archivePath ${ARCHIVE_PATH} -exportPath ${EXPORT_DIR} \\
          -exportOptionsPlist ${RESOLVED_PLIST}

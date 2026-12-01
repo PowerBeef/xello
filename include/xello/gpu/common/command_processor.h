@@ -164,6 +164,11 @@ class CommandProcessor {
   // Blocks until the worker catches read_pointer() == write_pointer() or timeout expires.
   bool WaitUntilIdle(std::uint64_t timeout_ms = 5000U);
 
+  // Configures the bounded watchdog timeout (ms) for PM4_WAIT_REG_MEM (default 5000 ms).
+  void SetWaitRegMemTimeoutMs(std::uint64_t timeout_ms) noexcept {
+    wait_reg_mem_timeout_ms_.store(timeout_ms, std::memory_order_release);
+  }
+
   [[nodiscard]] bool IsWorkerRunning() const noexcept;
   [[nodiscard]] std::uint32_t read_pointer() const noexcept {
     return read_pointer_.load(std::memory_order_acquire);
@@ -245,11 +250,13 @@ class CommandProcessor {
   std::uint32_t rb_log2_size_ = 0U;
   std::uint32_t rb_size_dwords_ = 0U;
   bool rb_initialized_ = false;
+  std::uint64_t rb_generation_ = 0U;
   std::uint32_t rptr_writeback_ptr_ = 0U;
   std::uint32_t rptr_writeback_block_log2_ = 0U;
 
   std::atomic<std::uint32_t> read_pointer_{0U};
   std::atomic<std::uint32_t> write_pointer_{0U};
+  std::atomic<std::uint64_t> wait_reg_mem_timeout_ms_{5000U};
 
   std::atomic<bool> stop_requested_{false};
   mutable std::mutex worker_mutex_;

@@ -5,15 +5,24 @@
 
 #include "passes/hir_scratch.h"
 
+#include <algorithm>
 #include <cstdint>
 
 namespace xello::cpu::hir {
 
 namespace {
 
-inline constexpr std::int64_t k_safe_virtual_low_disp = 0x01000000LL;  // 16 MiB
+inline constexpr std::uint64_t k_abi_vlow_min = 0x00010000ULL;  // 64 KiB above 0
+inline constexpr std::uint64_t k_abi_vlow_max = 0x9FFEFFFFULL;  // 64 KiB below 0xA0000000
 inline constexpr std::uint64_t k_physical_mirror_start = 0xA0000000ULL;
 inline constexpr std::uint64_t k_e000_mirror_start = 0xE0000000ULL;
+inline constexpr std::uint64_t k_u32_max = 0xFFFFFFFFULL;
+
+struct AddrInterval {
+  std::uint64_t lo = 0ULL;
+  std::uint64_t hi = k_u32_max;
+  bool known = false;
+};
 
 [[nodiscard]] bool AllUsesAreByteSwap(const HIRValue* val) noexcept {
   if (!val->HasUses()) {
@@ -140,7 +149,9 @@ bool FuseEndianSwaps(HIRModule& module) {
   return changed;
 }
 
-// Stage 2: Propagate address range provenance and annotate kKnownVirtualLow / kKnownPhysicalDirect.
+// Stage 2: Sound modular 32-bit [lo, hi] address interval analysis for kKnownVirtualLow /
+// kKnownPhysicalDirect. Rejects any kAdd/kSub that can cross 0xA0000000, cross 0xE0000000, or
+// wrap modulo 2^32 (C-5).
 bool AnnotateAddressRanges(HIRModule& module, const CompilerOptions& options) {
   bool changed = false;
 
@@ -155,51 +166,95 @@ bool AnnotateAddressRanges(HIRModule& module, const CompilerOptions& options) {
     }
   }
 
-  auto is_vlow = [](const HIRValue* v) noexcept -> bool {
-    if (v == nullptr) {
-      return false;
+  detail::SmallBuffer<AddrInterval, 128U> intervals;
+  intervals.Resize(module.ValueCount(), AddrInterval{});
+
+  auto interval_of = [&](const HIRValue* v) noexcept -> AddrInterval {
+    if (v == nullptr || !IsIntegerType(v->type)) {
+      return AddrInterval{};
+    }
+    if (v->IsConstant()) {
+      const std::uint64_t c = v->ConstantMaskedUint64() & k_u32_max;
+      return AddrInterval{.lo = c, .hi = c, .known = true};
+    }
+    if (v->ordinal < intervals.Size() && intervals[v->ordinal].known) {
+      return intervals[v->ordinal];
     }
     if (v->IsKnownVirtualLow()) {
-      return true;
-    }
-    if (v->IsConstant() && IsIntegerType(v->type)) {
-      return (v->ConstantMaskedUint64() & 0xFFFFFFFFULL) < k_physical_mirror_start;
-    }
-    return false;
-  };
-
-  auto is_pdir = [](const HIRValue* v) noexcept -> bool {
-    if (v == nullptr) {
-      return false;
+      return AddrInterval{.lo = 0ULL, .hi = k_physical_mirror_start - 1ULL, .known = true};
     }
     if (v->IsKnownPhysicalDirect()) {
-      return true;
+      return AddrInterval{
+          .lo = k_physical_mirror_start, .hi = k_e000_mirror_start - 1ULL, .known = true};
     }
-    if (v->IsConstant() && IsIntegerType(v->type)) {
-      const std::uint64_t addr32 = v->ConstantMaskedUint64() & 0xFFFFFFFFULL;
-      return addr32 >= k_physical_mirror_start && addr32 < k_e000_mirror_start;
+    return AddrInterval{};
+  };
+
+  // Exact modulo-2^32 constant addition without wraparound: either positive unsigned addition
+  // stays <= 0xFFFFFFFF, or negative signed displacement (>= 0x80000000) stays >= 0.
+  auto add_const_u32 = [](const AddrInterval& base, std::uint64_t u32) noexcept -> AddrInterval {
+    if (!base.known) {
+      return AddrInterval{};
     }
-    return false;
+    if (u32 == 0ULL) {
+      return base;
+    }
+    if (base.hi + u32 <= k_u32_max) {
+      return AddrInterval{.lo = base.lo + u32, .hi = base.hi + u32, .known = true};
+    }
+    if (u32 >= 0x80000000ULL) {
+      const std::uint64_t neg = 0x1'0000'0000ULL - u32;
+      if (base.lo >= neg) {
+        return AddrInterval{.lo = base.lo - neg, .hi = base.hi - neg, .known = true};
+      }
+    }
+    return AddrInterval{};
+  };
+
+  auto type_max_u32 = [](TypeName t) noexcept -> std::uint64_t {
+    if (t == TypeName::kInt8) {
+      return 0xFFULL;
+    }
+    if (t == TypeName::kInt16) {
+      return 0xFFFFULL;
+    }
+    return k_u32_max;
   };
 
   for (HIRBlock* b : order) {
     for (HIRInstr* instr = b->instr_head; instr != nullptr; instr = instr->next) {
       if (instr->dest != nullptr && IsIntegerType(instr->dest->type)) {
+        AddrInterval res{};
         switch (instr->opcode) {
           case Opcode::kLoadContext: {
             const auto off = static_cast<std::uint32_t>(instr->src1.offset);
             if (options.IsKnownVirtualLowContextOffset(off)) {
-              instr->dest->SetFlag(ValueFlags::kKnownVirtualLow);
+              res = AddrInterval{.lo = k_abi_vlow_min, .hi = k_abi_vlow_max, .known = true};
             }
             break;
           }
-          case Opcode::kAssign:
-          case Opcode::kTruncate:
+          case Opcode::kAssign: {
+            res = interval_of(instr->src1.value);
+            break;
+          }
+          case Opcode::kTruncate: {
+            const AddrInterval src_iv = interval_of(instr->src1.value);
+            const std::uint64_t cap = type_max_u32(instr->dest->type);
+            if (src_iv.known && src_iv.hi <= cap) {
+              res = src_iv;
+            } else if (cap < k_u32_max) {
+              res = AddrInterval{.lo = 0ULL, .hi = cap, .known = true};
+            }
+            break;
+          }
           case Opcode::kZeroExtend: {
-            if (is_vlow(instr->src1.value)) {
-              instr->dest->SetFlag(ValueFlags::kKnownVirtualLow);
-            } else if (is_pdir(instr->src1.value)) {
-              instr->dest->SetFlag(ValueFlags::kKnownPhysicalDirect);
+            const AddrInterval src_iv = interval_of(instr->src1.value);
+            const std::uint64_t src_cap = type_max_u32(instr->src1.value->type);
+            if (src_iv.known) {
+              res =
+                  AddrInterval{.lo = src_iv.lo, .hi = std::min(src_iv.hi, src_cap), .known = true};
+            } else if (src_cap < k_u32_max) {
+              res = AddrInterval{.lo = 0ULL, .hi = src_cap, .known = true};
             }
             break;
           }
@@ -207,48 +262,60 @@ bool AnnotateAddressRanges(HIRModule& module, const CompilerOptions& options) {
           case Opcode::kSub: {
             HIRValue* lhs = instr->src1.value;
             HIRValue* rhs = instr->src2.value;
-            HIRValue* base = nullptr;
-            HIRValue* disp = nullptr;
             if (rhs->IsConstant()) {
-              base = lhs;
-              disp = rhs;
+              const std::uint64_t raw = rhs->ConstantMaskedUint64() & k_u32_max;
+              const std::uint64_t u32 =
+                  (instr->opcode == Opcode::kSub) ? ((0ULL - raw) & k_u32_max) : raw;
+              res = add_const_u32(interval_of(lhs), u32);
             } else if (instr->opcode == Opcode::kAdd && lhs->IsConstant()) {
-              base = rhs;
-              disp = lhs;
-            }
-            if (base != nullptr && disp != nullptr) {
-              const std::int64_t d = disp->ConstantSignedInt64();
-              if (d >= -k_safe_virtual_low_disp && d <= k_safe_virtual_low_disp) {
-                if (is_vlow(base)) {
-                  instr->dest->SetFlag(ValueFlags::kKnownVirtualLow);
-                } else if (is_pdir(base)) {
-                  instr->dest->SetFlag(ValueFlags::kKnownPhysicalDirect);
-                }
-              }
+              const std::uint64_t u32 = lhs->ConstantMaskedUint64() & k_u32_max;
+              res = add_const_u32(interval_of(rhs), u32);
             }
             break;
           }
           case Opcode::kAnd: {
+            HIRValue* lhs = instr->src1.value;
             HIRValue* rhs = instr->src2.value;
-            if (rhs->IsConstant() &&
-                ((rhs->ConstantMaskedUint64() & 0xFFFFFFFFULL) < k_physical_mirror_start ||
-                 is_vlow(instr->src1.value))) {
-              instr->dest->SetFlag(ValueFlags::kKnownVirtualLow);
+            const HIRValue* mask_val = nullptr;
+            const HIRValue* other_val = nullptr;
+            if (rhs->IsConstant()) {
+              mask_val = rhs;
+              other_val = lhs;
+            } else if (lhs->IsConstant()) {
+              mask_val = lhs;
+              other_val = rhs;
+            }
+            if (mask_val != nullptr) {
+              const std::uint64_t m = mask_val->ConstantMaskedUint64() & k_u32_max;
+              const AddrInterval other_iv = interval_of(other_val);
+              const std::uint64_t hi = other_iv.known ? std::min(other_iv.hi, m) : m;
+              res = AddrInterval{.lo = 0ULL, .hi = hi, .known = true};
             }
             break;
           }
           default:
             break;
         }
+
+        if (res.known && instr->dest->ordinal < intervals.Size()) {
+          intervals[instr->dest->ordinal] = res;
+          if (res.hi < k_physical_mirror_start) {
+            instr->dest->SetFlag(ValueFlags::kKnownVirtualLow);
+          } else if (res.lo >= k_physical_mirror_start && res.hi < k_e000_mirror_start) {
+            instr->dest->SetFlag(ValueFlags::kKnownPhysicalDirect);
+          }
+        }
       }
 
       if (IsMemoryAddrOpcode(instr->opcode)) {
-        HIRValue* ea = instr->src1.value;
+        const AddrInterval ea_iv = interval_of(instr->src1.value);
         const auto cur_flags = static_cast<MemFlags>(instr->flags);
-        if (is_vlow(ea) && !HasMemFlag(cur_flags, MemFlags::kKnownVirtualLow)) {
+        if (ea_iv.known && ea_iv.hi < k_physical_mirror_start &&
+            !HasMemFlag(cur_flags, MemFlags::kKnownVirtualLow)) {
           instr->flags |= static_cast<std::uint16_t>(MemFlags::kKnownVirtualLow);
           changed = true;
-        } else if (!is_vlow(ea) && is_pdir(ea) &&
+        } else if (ea_iv.known && ea_iv.lo >= k_physical_mirror_start &&
+                   ea_iv.hi < k_e000_mirror_start &&
                    !HasMemFlag(cur_flags, MemFlags::kKnownPhysicalDirect)) {
           instr->flags |= static_cast<std::uint16_t>(MemFlags::kKnownPhysicalDirect);
           changed = true;
@@ -296,8 +363,9 @@ bool FuseLlScIdioms(HIRModule& module) {
         HIRValue* stored_val = sc->src2.value;
         const auto merged_flags = static_cast<std::uint16_t>(ll_flags | sc_flags);
 
-        // Pattern A: v_new = Add(v_old, delta) or Sub(v_old, delta) -> kAtomicAdd (LE only!).
-        if (!ll_be && stored_val->def != nullptr && stored_val->def->block == b &&
+        // Pattern A: v_new = Add(v_old, delta) or Sub(v_old, delta) -> kAtomicAdd
+        // (LE lowers to FEAT_LSE LDADDAL; BE lowers to FEAT_LSE CASAL retry loop — H-10).
+        if (stored_val->def != nullptr && stored_val->def->block == b &&
             (stored_val->def->opcode == Opcode::kAdd || stored_val->def->opcode == Opcode::kSub)) {
           HIRInstr* rmw = stored_val->def;
           HIRValue* delta = nullptr;
@@ -401,8 +469,25 @@ bool FuseLlScIdioms(HIRModule& module) {
           const auto sc_flags = static_cast<MemFlags>(sc->flags);
           const bool sc_be = HasMemFlag(sc_flags, MemFlags::kBigEndian);
 
-          if (sc->src1.value == ea && desired->type == v_old->type && ll_be == sc_be &&
-              IsLoopInvariantForBlock(desired, b) && IsLoopInvariantForBlock(desired, b2)) {
+          bool b2_has_external_live_defs = false;
+          for (const HIRInstr* cur = b2->instr_head; cur != nullptr; cur = cur->next) {
+            if (cur == sc || cur == b2_term || cur->dest == nullptr) {
+              continue;
+            }
+            for (const Use* u = cur->dest->use_head; u != nullptr; u = u->next) {
+              if (u->instr == nullptr || u->instr->block != b2) {
+                b2_has_external_live_defs = true;
+                break;
+              }
+            }
+            if (b2_has_external_live_defs) {
+              break;
+            }
+          }
+
+          if (!b2_has_external_live_defs && sc->src1.value == ea && desired->type == v_old->type &&
+              ll_be == sc_be && IsLoopInvariantForBlock(desired, b) &&
+              IsLoopInvariantForBlock(desired, b2)) {
             const auto merged_flags = static_cast<std::uint16_t>(ll_flags | sc_flags);
 
             HIRInstr* cas =

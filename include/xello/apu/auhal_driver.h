@@ -9,8 +9,10 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 
 namespace xello::apu {
 
@@ -88,9 +90,9 @@ class AuhalDriver {
                                    std::uint32_t channels_per_buffer,
                                    std::uint32_t frame_count) noexcept;
 
-  // Allows auxiliary real-time audio threads (e.g., XAudioBridge pump) to join/leave the
-  // hardware output device's os_workgroup_t cleanly.
-  [[nodiscard]] bool HasDeviceWorkgroup() const noexcept { return device_workgroup_ != nullptr; }
+  // Allows auxiliary real-time audio threads to join/leave the hardware output device's
+  // os_workgroup_t cleanly.
+  [[nodiscard]] bool HasDeviceWorkgroup() const noexcept;
   [[nodiscard]] bool JoinDeviceWorkgroup(WorkgroupJoinToken* out_token) const noexcept;
   void LeaveDeviceWorkgroup(WorkgroupJoinToken* token) const noexcept;
 
@@ -98,16 +100,20 @@ class AuhalDriver {
   [[nodiscard]] bool IsHeadless() const noexcept {
     return headless_.load(std::memory_order_acquire);
   }
-  [[nodiscard]] std::uint32_t sample_rate_hz() const noexcept { return sample_rate_hz_; }
-  [[nodiscard]] std::uint32_t output_channels() const noexcept { return output_channels_; }
+  [[nodiscard]] std::uint32_t sample_rate_hz() const noexcept {
+    return sample_rate_hz_.load(std::memory_order_acquire);
+  }
+  [[nodiscard]] std::uint32_t output_channels() const noexcept {
+    return output_channels_.load(std::memory_order_acquire);
+  }
   [[nodiscard]] std::uint32_t hardware_buffer_frames() const noexcept {
-    return hardware_buffer_frames_;
+    return hardware_buffer_frames_.load(std::memory_order_acquire);
   }
   [[nodiscard]] std::uint32_t device_latency_frames() const noexcept {
-    return device_latency_frames_;
+    return device_latency_frames_.load(std::memory_order_acquire);
   }
   [[nodiscard]] std::uint32_t device_safety_offset_frames() const noexcept {
-    return device_safety_offset_frames_;
+    return device_safety_offset_frames_.load(std::memory_order_acquire);
   }
 
   // Output buffer latency in ms: (hardware_buffer_frames + queued_spsc_samples) / sample_rate.
@@ -129,25 +135,39 @@ class AuhalDriver {
 
   void RenderInternal(float* out_interleaved, std::uint32_t frame_count,
                       std::uint32_t out_channels) noexcept;
+  void RenderChunkInternal(float* out_interleaved, std::uint32_t chunk_frames,
+                           std::uint32_t out_channels) noexcept;
 
-  bool TryStartHardware(const AuhalDriverConfig& config);
-  void TeardownHardware() noexcept;
+  bool TryStartHardwareLocked(const AuhalDriverConfig& config);
+  void TeardownHardwareLocked() noexcept;
+  void InstallDefaultDeviceListener() noexcept;
+  void RemoveDefaultDeviceListener() noexcept;
+  void HandleDefaultDeviceChanged() noexcept;
 
   SpscAudioRingBuffer* ring_buffer_ = nullptr;
   VdspMixer mixer_;
 
   // Pre-allocated scratch strictly owned by the single RT render thread (0 heap allocations).
   AudioFrame rt_pop_frame_{};
-  alignas(16) std::array<float, mixer_max_block_frames * xaudio_channels> rt_scratch_interleaved_{};
+  alignas(16) std::array<float, mixer_max_block_frames *
+                                    max_mixer_output_channels> rt_scratch_interleaved_{};
 
+  mutable std::mutex hw_lifecycle_mutex_;
+  AuhalDriverConfig last_config_{};
   CoreAudioHandles* hw_ = nullptr;
   void* device_workgroup_ = nullptr;  // Retained os_workgroup_t (released via os_release).
 
-  std::uint32_t sample_rate_hz_ = xaudio_sample_rate_hz;
-  std::uint32_t output_channels_ = 2U;
-  std::uint32_t hardware_buffer_frames_ = default_auhal_buffer_frames;
-  std::uint32_t device_latency_frames_ = 0U;
-  std::uint32_t device_safety_offset_frames_ = 0U;
+  std::atomic<bool> hotplug_listener_installed_{false};
+  std::atomic<bool> hotplug_stopping_{false};
+  mutable std::mutex hotplug_inflight_mutex_;
+  std::condition_variable hotplug_inflight_cv_;
+  std::uint32_t hotplug_callbacks_in_flight_ = 0U;
+
+  std::atomic<std::uint32_t> sample_rate_hz_{xaudio_sample_rate_hz};
+  std::atomic<std::uint32_t> output_channels_{2U};
+  std::atomic<std::uint32_t> hardware_buffer_frames_{default_auhal_buffer_frames};
+  std::atomic<std::uint32_t> device_latency_frames_{0U};
+  std::atomic<std::uint32_t> device_safety_offset_frames_{0U};
 
   std::atomic<bool> running_{false};
   std::atomic<bool> headless_{false};

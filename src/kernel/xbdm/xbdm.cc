@@ -38,7 +38,7 @@ void DmGetXbeInfo_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t out_info_ptr = ArgGuestAddr(ctx, 1U);
 
   if (out_info_ptr == 0U || ks.memory() == nullptr || !ks.memory()->IsInitialized()) {
-    ReturnU32(ctx, xbdm_invalid_arg);
+    ReturnHResult(ctx, xbdm_invalid_arg);
     return;
   }
 
@@ -110,7 +110,7 @@ void DmCaptureStackBackTrace_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t out_ptr = ArgGuestAddr(ctx, 1U);
 
   if (out_ptr == 0U || ks.memory() == nullptr || !ks.memory()->IsInitialized()) {
-    ReturnU32(ctx, xbdm_invalid_arg);
+    ReturnHResult(ctx, xbdm_invalid_arg);
     return;
   }
 

@@ -8,12 +8,16 @@ namespace xello::kernel {
 XMutant::XMutant(KernelState* kernel_state) noexcept : XObject(kernel_state, ObjectType::kMutant) {}
 
 bool XMutant::Initialize(bool initial_owner) {
+  return InitializeWithOwner(initial_owner ? CurrentWaiterThreadId() : 0U, initial_owner ? 1U : 0U);
+}
+
+bool XMutant::InitializeWithOwner(std::uint32_t owner_thread_id, std::uint32_t recursion_count) {
   WaitCoordinator& coord = wait_coordinator();
   std::scoped_lock lock(coord.mutex());
   abandoned_ = false;
-  if (initial_owner) {
-    owner_thread_id_ = CurrentWaiterThreadId();
-    recursion_count_ = 1U;
+  if (owner_thread_id != 0U && recursion_count > 0U) {
+    owner_thread_id_ = owner_thread_id;
+    recursion_count_ = recursion_count;
   } else {
     owner_thread_id_ = 0U;
     recursion_count_ = 0U;
@@ -41,6 +45,10 @@ std::uint32_t XMutant::ReleaseMutant(std::uint32_t /*priority_increment*/, bool 
     return x_status_success;
   }
 
+  return SignalForWaitLocked();
+}
+
+std::uint32_t XMutant::SignalForWaitLocked() noexcept {
   const std::uint32_t caller_id = CurrentWaiterThreadId();
   if (recursion_count_ == 0U || owner_thread_id_ != caller_id) {
     return x_status_mutant_not_owned;
@@ -49,7 +57,7 @@ std::uint32_t XMutant::ReleaseMutant(std::uint32_t /*priority_increment*/, bool 
   --recursion_count_;
   if (recursion_count_ == 0U) {
     owner_thread_id_ = 0U;
-    coord.NotifyAllLocked();
+    wait_coordinator().NotifyAllLocked();
   }
   return x_status_success;
 }

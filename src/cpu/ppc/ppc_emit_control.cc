@@ -34,8 +34,11 @@ inline constexpr std::uint32_t k_rfid_trap_code = 0x52464944U;
   if (!ignore_ctr) {
     hir::HIRValue* ctr = b.Sub(ctx.LoadCtr(), b.LoadConstantUint64(1ULL));
     ctx.StoreCtr(ctr);
-    hir::HIRValue* zero = b.LoadConstantUint64(0ULL);
-    ctr_ok = ctr_zero_expected ? b.CompareEq(ctr, zero) : b.CompareNe(ctr, zero);
+    // PowerPC 2.02 MSR[SF]=0 (Xbox 360 32-bit mode): decrement full 64-bit CTR,
+    // but test only low 32 bits (CTR[32:63]) against zero (H-3).
+    hir::HIRValue* ctr32 = b.Truncate(ctr, hir::TypeName::kInt32);
+    hir::HIRValue* zero32 = b.LoadConstantUint32(0U);
+    ctr_ok = ctr_zero_expected ? b.CompareEq(ctr32, zero32) : b.CompareNe(ctr32, zero32);
   }
 
   hir::HIRValue* cond_ok = nullptr;

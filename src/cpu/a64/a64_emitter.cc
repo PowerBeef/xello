@@ -1267,8 +1267,9 @@ void* A64Emitter::EmitHostToGuestThunk(A64CodeCache& cache) {
   // Signature: void HostToGuestThunk(PPCContext* x0, void* target_host_code x1)
   EmitBtiJc();
 
-  // Save FP/LR + callee-saved x19..x28 + callee-saved d8..d15 (160 bytes, 16-byte aligned).
-  cg_->stp(cg_->x29, cg_->x30, pre_ptr(cg_->sp, -160));
+  // Save FP/LR + callee-saved x19..x28 + callee-saved d8..d15 + caller host FPCR (176 B, 16 B
+  // aligned). Restoring caller host FPCR on exit ensures guest FPCR never leaks into C++ (H-2).
+  cg_->stp(cg_->x29, cg_->x30, pre_ptr(cg_->sp, -176));
   cg_->mov(cg_->x29, cg_->sp);
   cg_->stp(cg_->x19, cg_->x20, ptr(cg_->sp, 16));
   cg_->stp(cg_->x21, cg_->x22, ptr(cg_->sp, 32));
@@ -1279,6 +1280,8 @@ void* A64Emitter::EmitHostToGuestThunk(A64CodeCache& cache) {
   cg_->stp(cg_->d10, cg_->d11, ptr(cg_->sp, 112));
   cg_->stp(cg_->d12, cg_->d13, ptr(cg_->sp, 128));
   cg_->stp(cg_->d14, cg_->d15, ptr(cg_->sp, 144));
+  EmitMrsFpcr(cg_->x16);
+  cg_->str(cg_->x16, ptr(cg_->sp, 160));
 
   // Pin canonical Xello registers from PPCContext (x0) and A64CodeCache.
   cg_->mov(cg_->x19, cg_->x0);
@@ -1298,7 +1301,9 @@ void* A64Emitter::EmitHostToGuestThunk(A64CodeCache& cache) {
   // Enter guest code block!
   cg_->blr(cg_->x24);
 
-  // Restore callee-saved state and Darwin frame chain.
+  // Restore host FPCR, callee-saved state, and Darwin frame chain (H-2).
+  cg_->ldr(cg_->x16, ptr(cg_->sp, 160));
+  EmitMsrFpcr(cg_->x16);
   cg_->ldp(cg_->d14, cg_->d15, ptr(cg_->sp, 144));
   cg_->ldp(cg_->d12, cg_->d13, ptr(cg_->sp, 128));
   cg_->ldp(cg_->d10, cg_->d11, ptr(cg_->sp, 112));
@@ -1308,7 +1313,7 @@ void* A64Emitter::EmitHostToGuestThunk(A64CodeCache& cache) {
   cg_->ldp(cg_->x23, cg_->x24, ptr(cg_->sp, 48));
   cg_->ldp(cg_->x21, cg_->x22, ptr(cg_->sp, 32));
   cg_->ldp(cg_->x19, cg_->x20, ptr(cg_->sp, 16));
-  cg_->ldp(cg_->x29, cg_->x30, post_ptr(cg_->sp, 160));
+  cg_->ldp(cg_->x29, cg_->x30, post_ptr(cg_->sp, 176));
   cg_->ret();
 
   cg_->ready();
@@ -1325,6 +1330,12 @@ void* A64Emitter::EmitGuestToHostThunk(A64CodeCache& cache) {
   cg_->stp(cg_->x29, cg_->x30, pre_ptr(cg_->sp, -16));
   cg_->mov(cg_->x29, cg_->sp);
 
+  // Restore standard IEEE-754 RN/non-FTZ/non-DN host FPCR before entering C++ host code (H-2).
+  constexpr std::uint64_t k_managed_fpcr_mask = 0x03C09F07ULL;
+  EmitMrsFpcr(cg_->x16);
+  EmitAndImmSafe(cg_->x16, cg_->x16, ~k_managed_fpcr_mask);
+  EmitMsrFpcr(cg_->x16);
+
   if (env_.dispatch_extern_fn != nullptr) {
     // dispatch_extern_fn(backend_ptr, ctx, extern_symbol_id)
     cg_->mov(cg_->x2, cg_->x0);
@@ -1334,7 +1345,8 @@ void* A64Emitter::EmitGuestToHostThunk(A64CodeCache& cache) {
     cg_->blr(cg_->x16);
   }
 
-  // Re-initialize host ARM64 FPCR on host-to-guest re-entry so host callbacks never leak FPCR.
+  // Re-initialize host ARM64 FPCR on host-to-guest re-entry so host callbacks never leak FPCR
+  // and guest mtfsf*/mtfsfi/mtfsb*/mtvscr updates take effect immediately (H-1, H-2).
   if (env_.init_host_fpcr_fn != nullptr) {
     cg_->ldr(cg_->w0, ptr(cg_->x19, static_cast<std::uint32_t>(ppc::OffsetOfFpscr())));
     EmitLoadImm64(cg_->x16, reinterpret_cast<std::uintptr_t>(env_.init_host_fpcr_fn));
@@ -1356,21 +1368,38 @@ void* A64Emitter::EmitResolveFunctionThunk(A64CodeCache& cache) {
   // Input: w16 = target 32-bit guest_addr, x19 = PPCContext*.
   // Resolves / lazily JIT-compiles guest_addr and tail-branches directly to compiled host code.
   EmitBtiJc();
-  cg_->stp(cg_->x29, cg_->x30, pre_ptr(cg_->sp, -16));
+  cg_->stp(cg_->x29, cg_->x30, pre_ptr(cg_->sp, -32));
   cg_->mov(cg_->x29, cg_->sp);
 
   if (env_.resolve_function_fn != nullptr) {
-    // void* resolve_function_fn(backend_ptr, ctx, guest_addr)
+    // Copy w16 (guest_addr) into w2 BEFORE resetting FPCR so EmitAndImmSafe scratch regs
+    // (x16/x17) never clobber guest_addr!
     cg_->mov(cg_->w2, cg_->w16);
     cg_->mov(cg_->x1, cg_->x19);
     EmitLoadImm64(cg_->x0, reinterpret_cast<std::uintptr_t>(env_.backend_ptr));
+
+    // Restore standard IEEE-754 host FPCR before calling C++ JIT compilation (H-2).
+    constexpr std::uint64_t k_managed_fpcr_mask = 0x03C09F07ULL;
+    EmitMrsFpcr(cg_->x16);
+    EmitAndImmSafe(cg_->x16, cg_->x16, ~k_managed_fpcr_mask);
+    EmitMsrFpcr(cg_->x16);
+
     EmitLoadImm64(cg_->x17, reinterpret_cast<std::uintptr_t>(env_.resolve_function_fn));
     cg_->blr(cg_->x17);
   } else {
     cg_->movz(cg_->x0, 0U);
   }
 
-  cg_->ldp(cg_->x29, cg_->x30, post_ptr(cg_->sp, 16));
+  // Re-sync guest FPCR before branching into the resolved target (H-2).
+  if (env_.init_host_fpcr_fn != nullptr) {
+    cg_->str(cg_->x0, ptr(cg_->sp, 16));
+    cg_->ldr(cg_->w0, ptr(cg_->x19, static_cast<std::uint32_t>(ppc::OffsetOfFpscr())));
+    EmitLoadImm64(cg_->x16, reinterpret_cast<std::uintptr_t>(env_.init_host_fpcr_fn));
+    cg_->blr(cg_->x16);
+    cg_->ldr(cg_->x0, ptr(cg_->sp, 16));
+  }
+
+  cg_->ldp(cg_->x29, cg_->x30, post_ptr(cg_->sp, 32));
 
   Label unresolved;
   cg_->cbz(cg_->x0, unresolved);
@@ -1424,22 +1453,15 @@ void A64Emitter::AnalyzeFrame(const hir::HIRModule& module) {
   }
 
   // Lay out stack frame offsets (all 16-byte aligned).
+  // Place ALL fixed-size hot regions (callee-saves, emergency temps, helper vec I/O, and live
+  // caller-save area) BEFORE variable-size flag/spill areas so they ALWAYS reside at small
+  // offsets (< 1024 B from sp) and NEVER touch x16/x17 even on > 32 KiB frames (C-7).
   std::int32_t cursor = 16;  // [sp + 0..15] = saved x29, x30
 
   callee_save_offset_ = cursor;
   const std::uint32_t callee_save_count = CountBits(callee_save_gpr_mask_);
   cursor += static_cast<std::int32_t>(
       base::AlignUp(static_cast<std::size_t>(callee_save_count) * std::size_t{8}, std::size_t{16}));
-
-  spill_base_offset_ = cursor;
-  cursor += static_cast<std::int32_t>(spill_slot_count_ * 16U);
-
-  flag_slot_base_offset_ = cursor;
-  for (auto& [_, slot_idx] : flag_slots_) {
-    slot_idx = flag_slot_base_offset_ + (slot_idx * 8);
-  }
-  cursor += static_cast<std::int32_t>(
-      base::AlignUp(static_cast<std::size_t>(flag_slot_count) * std::size_t{8}, std::size_t{16}));
 
   // Reserve emergency scratch slots for temp GPRs (32 B) and temp Vec128s (64 B).
   temp_gpr_base_offset_ = cursor;
@@ -1457,9 +1479,20 @@ void A64Emitter::AnalyzeFrame(const hir::HIRModule& module) {
   helper_save_base_offset_ = cursor;
   if (needs_helper_save_area_) {
     // Worst-case live caller-saved save space: 16 GPRs (128 B) + align pad (8 B) + 32 QRegs (512
-    // B).
+    // B). Total offset remains < 1024 B so EmitSaveLiveRegs/EmitRestoreLiveRegs never clobber
+    // x16/x17.
     cursor += 656;
   }
+
+  flag_slot_base_offset_ = cursor;
+  for (auto& [_, slot_idx] : flag_slots_) {
+    slot_idx = flag_slot_base_offset_ + (slot_idx * 8);
+  }
+  cursor += static_cast<std::int32_t>(
+      base::AlignUp(static_cast<std::size_t>(flag_slot_count) * std::size_t{8}, std::size_t{16}));
+
+  spill_base_offset_ = cursor;
+  cursor += static_cast<std::int32_t>(spill_slot_count_ * 16U);
 
   frame_size_ =
       static_cast<std::int32_t>(base::AlignUp(static_cast<std::size_t>(cursor), std::size_t{16}));
@@ -1470,13 +1503,37 @@ void A64Emitter::EmitPrologue() {
 
   if (frame_size_ <= 504) {
     cg_->stp(cg_->x29, cg_->x30, pre_ptr(cg_->sp, -frame_size_));
-  } else {
+  } else if (frame_size_ < 16384) {
     EmitSubImmSafe(cg_->sp, cg_->sp, static_cast<std::int64_t>(frame_size_));
+    cg_->stp(cg_->x29, cg_->x30, ptr(cg_->sp));
+  } else {
+    // Darwin ARM64 16 KiB stack guard probe (C-13): step sp down one 16 KiB host page at a time
+    // and touch [sp] so large frames never leap over the thread's stack guard page.
+    constexpr std::int32_t k_darwin_page = 16384;
+    const std::int32_t full_pages = frame_size_ / k_darwin_page;
+    const std::int32_t rem = frame_size_ % k_darwin_page;
+    if (full_pages <= 4) {
+      for (std::int32_t p = 0; p < full_pages; ++p) {
+        cg_->sub(cg_->sp, cg_->sp, 4U, 12U);  // sub sp, sp, #16384
+        cg_->str(cg_->xzr, ptr(cg_->sp));
+      }
+    } else {
+      Label probe_loop;
+      EmitLoadImm32(cg_->w16, static_cast<std::uint32_t>(full_pages));
+      cg_->L(probe_loop);
+      cg_->sub(cg_->sp, cg_->sp, 4U, 12U);  // sub sp, sp, #16384
+      cg_->str(cg_->xzr, ptr(cg_->sp));
+      cg_->subs(cg_->w16, cg_->w16, 1U);
+      cg_->b(NE, probe_loop);
+    }
+    if (rem > 0) {
+      EmitSubImmSafe(cg_->sp, cg_->sp, static_cast<std::int64_t>(rem));
+    }
     cg_->stp(cg_->x29, cg_->x30, ptr(cg_->sp));
   }
   cg_->mov(cg_->x29, cg_->sp);
 
-  // Save any callee-saved GPRs x24..x28 used by this function.
+  // Save any callee-saved GPRs x24..x28 used by this function (callee_save_offset_ <= 64).
   std::int32_t off = callee_save_offset_;
   std::uint32_t mask = callee_save_gpr_mask_;
   while (mask != 0U) {
@@ -1487,9 +1544,9 @@ void A64Emitter::EmitPrologue() {
   }
 }
 
-void A64Emitter::EmitEpilogue() {
-  cg_->L(epilogue_label_);
-
+void A64Emitter::EmitFrameTeardownNoScratch() {
+  // Restore callee-saved x24..x28 (callee_save_offset_ <= 64 -> immediate LDR, never touches
+  // x16/x17/x0!).
   std::int32_t off = callee_save_offset_;
   std::uint32_t mask = callee_save_gpr_mask_;
   while (mask != 0U) {
@@ -1503,8 +1560,23 @@ void A64Emitter::EmitEpilogue() {
     cg_->ldp(cg_->x29, cg_->x30, post_ptr(cg_->sp, frame_size_));
   } else {
     cg_->ldp(cg_->x29, cg_->x30, ptr(cg_->sp));
-    EmitAddImmSafe(cg_->sp, cg_->sp, static_cast<std::int64_t>(frame_size_));
+    // Pop frame_size_ using zero-scratch shifted/unshifted ADD imm steps so w16 (guest_addr for
+    // ResolveFunctionThunk), x17 (tail-branch target), and x0 (tail extern id) remain intact!
+    auto rem = static_cast<std::uint64_t>(frame_size_);
+    while (rem >= 0x1000ULL) {
+      const auto pages = static_cast<std::uint32_t>(std::min<std::uint64_t>(rem >> 12U, 0xFFFULL));
+      cg_->add(cg_->sp, cg_->sp, pages, 12U);
+      rem -= static_cast<std::uint64_t>(pages) << 12U;
+    }
+    if (rem > 0ULL) {
+      cg_->add(cg_->sp, cg_->sp, static_cast<std::uint32_t>(rem));
+    }
   }
+}
+
+void A64Emitter::EmitEpilogue() {
+  cg_->L(epilogue_label_);
+  EmitFrameTeardownNoScratch();
   cg_->ret();
 }
 

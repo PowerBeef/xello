@@ -174,10 +174,39 @@ void Memory::CopyToGuest(std::uint32_t guest_addr, const void* src, std::size_t 
     return;
   }
 
-  if (IsPhysicalMirrorAddress(guest_addr)) {
-    const auto* src_bytes = static_cast<const std::uint8_t*>(src);
-    std::uint32_t phys = PhysicalMirrorToPhysical(guest_addr);
-    std::size_t remaining = size;
+  const auto* src_bytes = static_cast<const std::uint8_t*>(src);
+  std::uint64_t cur_va = guest_addr;
+  std::size_t remaining = size;
+
+  // Segment 1: Virtual address space (< 0xA0000000) — no DirtyTracker updates.
+  if (cur_va < physical_mirror_64k_base) {
+    const std::size_t chunk = std::min<std::size_t>(
+        remaining, static_cast<std::size_t>(physical_mirror_64k_base - cur_va));
+    std::memcpy(virtual_membase_ + cur_va, src_bytes, chunk);
+    src_bytes += chunk;
+    cur_va += chunk;
+    remaining -= chunk;
+  }
+
+  // Segment 2: 0xA0000000..0xBFFFFFFF and 0xC0000000..0xDFFFFFFF direct physical mirrors.
+  while (remaining > 0U && cur_va < physical_mirror_4k_base) {
+    const std::uint64_t mirror_end =
+        (cur_va < physical_mirror_16m_base) ? physical_mirror_16m_base : physical_mirror_4k_base;
+    const std::size_t chunk =
+        std::min<std::size_t>(remaining, static_cast<std::size_t>(mirror_end - cur_va));
+    const auto phys = static_cast<std::uint32_t>(cur_va) & physical_address_mask;
+    std::memcpy(physical_ram_backing_rw_ + phys, src_bytes, chunk);
+    if (dirty_tracker_ != nullptr) {
+      dirty_tracker_->MarkRangeDirty(phys, static_cast<std::uint32_t>(chunk));
+    }
+    src_bytes += chunk;
+    cur_va += chunk;
+    remaining -= chunk;
+  }
+
+  // Segment 3: 0xE0000000..0xFFFFFFFF (+0x1000 physical mirror with 512 MiB wrap-around).
+  if (remaining > 0U) {
+    std::uint32_t phys = PhysicalMirrorToPhysical(static_cast<std::uint32_t>(cur_va));
     while (remaining > 0U) {
       const std::size_t chunk =
           std::min<std::size_t>(remaining, static_cast<std::size_t>(physical_ram_size - phys));
@@ -189,10 +218,7 @@ void Memory::CopyToGuest(std::uint32_t guest_addr, const void* src, std::size_t 
       remaining -= chunk;
       phys = 0U;
     }
-    return;
   }
-
-  std::memcpy(TranslateVirtual(guest_addr), src, size);
 }
 
 void Memory::CopyFromGuest(void* dst, std::uint32_t guest_addr, std::size_t size) const {
@@ -200,10 +226,33 @@ void Memory::CopyFromGuest(void* dst, std::uint32_t guest_addr, std::size_t size
     return;
   }
 
-  if (IsPhysicalMirrorAddress(guest_addr)) {
-    auto* dst_bytes = static_cast<std::uint8_t*>(dst);
-    std::uint32_t phys = PhysicalMirrorToPhysical(guest_addr);
-    std::size_t remaining = size;
+  auto* dst_bytes = static_cast<std::uint8_t*>(dst);
+  std::uint64_t cur_va = guest_addr;
+  std::size_t remaining = size;
+
+  if (cur_va < physical_mirror_64k_base) {
+    const std::size_t chunk = std::min<std::size_t>(
+        remaining, static_cast<std::size_t>(physical_mirror_64k_base - cur_va));
+    std::memcpy(dst_bytes, virtual_membase_ + cur_va, chunk);
+    dst_bytes += chunk;
+    cur_va += chunk;
+    remaining -= chunk;
+  }
+
+  while (remaining > 0U && cur_va < physical_mirror_4k_base) {
+    const std::uint64_t mirror_end =
+        (cur_va < physical_mirror_16m_base) ? physical_mirror_16m_base : physical_mirror_4k_base;
+    const std::size_t chunk =
+        std::min<std::size_t>(remaining, static_cast<std::size_t>(mirror_end - cur_va));
+    const auto phys = static_cast<std::uint32_t>(cur_va) & physical_address_mask;
+    std::memcpy(dst_bytes, physical_ram_backing_rw_ + phys, chunk);
+    dst_bytes += chunk;
+    cur_va += chunk;
+    remaining -= chunk;
+  }
+
+  if (remaining > 0U) {
+    std::uint32_t phys = PhysicalMirrorToPhysical(static_cast<std::uint32_t>(cur_va));
     while (remaining > 0U) {
       const std::size_t chunk =
           std::min<std::size_t>(remaining, static_cast<std::size_t>(physical_ram_size - phys));
@@ -212,10 +261,7 @@ void Memory::CopyFromGuest(void* dst, std::uint32_t guest_addr, std::size_t size
       remaining -= chunk;
       phys = 0U;
     }
-    return;
   }
-
-  std::memcpy(dst, TranslateVirtual(guest_addr), size);
 }
 
 void Memory::FillGuest(std::uint32_t guest_addr, std::uint8_t value, std::size_t size) {
@@ -223,9 +269,33 @@ void Memory::FillGuest(std::uint32_t guest_addr, std::uint8_t value, std::size_t
     return;
   }
 
-  if (IsPhysicalMirrorAddress(guest_addr)) {
-    std::uint32_t phys = PhysicalMirrorToPhysical(guest_addr);
-    std::size_t remaining = size;
+  std::uint64_t cur_va = guest_addr;
+  std::size_t remaining = size;
+
+  if (cur_va < physical_mirror_64k_base) {
+    const std::size_t chunk = std::min<std::size_t>(
+        remaining, static_cast<std::size_t>(physical_mirror_64k_base - cur_va));
+    std::memset(virtual_membase_ + cur_va, value, chunk);
+    cur_va += chunk;
+    remaining -= chunk;
+  }
+
+  while (remaining > 0U && cur_va < physical_mirror_4k_base) {
+    const std::uint64_t mirror_end =
+        (cur_va < physical_mirror_16m_base) ? physical_mirror_16m_base : physical_mirror_4k_base;
+    const std::size_t chunk =
+        std::min<std::size_t>(remaining, static_cast<std::size_t>(mirror_end - cur_va));
+    const auto phys = static_cast<std::uint32_t>(cur_va) & physical_address_mask;
+    std::memset(physical_ram_backing_rw_ + phys, value, chunk);
+    if (dirty_tracker_ != nullptr) {
+      dirty_tracker_->MarkRangeDirty(phys, static_cast<std::uint32_t>(chunk));
+    }
+    cur_va += chunk;
+    remaining -= chunk;
+  }
+
+  if (remaining > 0U) {
+    std::uint32_t phys = PhysicalMirrorToPhysical(static_cast<std::uint32_t>(cur_va));
     while (remaining > 0U) {
       const std::size_t chunk =
           std::min<std::size_t>(remaining, static_cast<std::size_t>(physical_ram_size - phys));
@@ -236,10 +306,7 @@ void Memory::FillGuest(std::uint32_t guest_addr, std::uint8_t value, std::size_t
       remaining -= chunk;
       phys = 0U;
     }
-    return;
   }
-
-  std::memset(TranslateVirtual(guest_addr), value, size);
 }
 
 void Memory::ZeroGuest(std::uint32_t guest_addr, std::size_t size) {

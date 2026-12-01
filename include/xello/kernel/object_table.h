@@ -90,6 +90,9 @@ class ObjectTable {
 
   // Guest object pointer <-> XObject mapping (for KeInitializeEvent / KEVENT* / KTHREAD* etc.).
   void RegisterGuestObject(std::uint32_t guest_ptr, XObject* object);
+  // Atomically inserts `object` at `guest_ptr` if absent, otherwise returns the existing object.
+  [[nodiscard]] ObjectRef<XObject> RegisterGuestObjectIfAbsent(std::uint32_t guest_ptr,
+                                                               XObject* object);
   void UnregisterGuestObject(std::uint32_t guest_ptr, const XObject* expected = nullptr);
   [[nodiscard]] ObjectRef<XObject> LookupByGuestPtr(std::uint32_t guest_ptr) const;
 

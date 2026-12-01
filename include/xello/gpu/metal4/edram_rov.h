@@ -22,6 +22,7 @@ class Memory;
 namespace xello::gpu::metal4 {
 
 class Metal4Context;
+class TextureCache;
 
 // =============================================================================
 // Exact 80x16 eDRAM Sample Addressing (Matches shaders/edram/edram_rov_om.metal)
@@ -522,6 +523,7 @@ class EdramRovEngine {
   void Shutdown();
 
   [[nodiscard]] bool IsInitialized() const noexcept;
+  void AttachTextureCache(TextureCache* texture_cache) noexcept;
 
   // 10 MiB raw eDRAM buffer accessors.
   [[nodiscard]] std::uint64_t raw_edram_buffer_gpu_address() const noexcept;

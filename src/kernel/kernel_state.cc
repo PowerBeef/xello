@@ -4,10 +4,12 @@
 #include "xello/kernel/kernel_state.h"
 
 #include "xello/base/bit_ops.h"
+#include "xello/base/clock.h"
 #include "xello/base/logging.h"
 #include "xello/cpu/a64/a64_backend.h"
 #include "xello/cpu/hir/hir_builder.h"
 #include "xello/cpu/ppc/ppc_frontend.h"
+#include "xello/kernel/xboxkrnl.h"
 #include "xello/kernel/xmutant.h"
 #include "xello/kernel/xnotify_listener.h"
 #include "xello/memory/dirty_tracker.h"
@@ -90,7 +92,7 @@ bool KernelState::Initialize(const KernelConfig& config) {
   }
 
   // 2. Initialize ExportResolver, ModuleManager, and HleThunkDispatcher.
-  export_resolver_ = ExportResolver{};
+  export_resolver_.Reset();
   if (config.register_default_metadata) {
     export_resolver_.RegisterDefaultPhase1Metadata();
   }
@@ -184,38 +186,43 @@ void KernelState::Shutdown() {
   // 1. Stop timer wheel first so no new timer DPCs are queued during teardown.
   timer_wheel_.Shutdown();
 
-  // 2. Terminate and join every registered guest XThread cleanly.
-  std::vector<ObjectRef<XThread>> threads_to_stop;
-  {
-    std::scoped_lock lock(threads_mutex_);
-    threads_to_stop.reserve(threads_by_id_.size());
-    for (const auto& [tid, thread_ref] : threads_by_id_) {
-      (void)tid;
-      if (thread_ref) {
-        threads_to_stop.push_back(thread_ref);
+  // 2. Terminate and join every registered guest XThread cleanly, looping until threads_by_id_
+  //    is empty so no child thread racing the start of Shutdown() can escape join/cleanup.
+  std::vector<ObjectRef<XThread>> all_stopped_threads;
+  while (true) {
+    std::vector<ObjectRef<XThread>> batch;
+    {
+      std::scoped_lock lock(threads_mutex_);
+      if (threads_by_id_.empty()) {
+        break;
       }
+      batch.reserve(threads_by_id_.size());
+      for (auto& [tid, thread_ref] : threads_by_id_) {
+        (void)tid;
+        if (thread_ref) {
+          batch.push_back(std::move(thread_ref));
+        }
+      }
+      threads_by_id_.clear();
     }
-  }
-  for (auto& thread : threads_to_stop) {
-    thread->Terminate(0U);
-  }
-  wait_coordinator_.NotifyAll();
-  for (auto& thread : threads_to_stop) {
-    thread->Join();
+    for (auto& thread : batch) {
+      thread->Terminate(0U);
+    }
+    wait_coordinator_.NotifyAll();
+    for (auto& thread : batch) {
+      thread->Join();
+      all_stopped_threads.push_back(std::move(thread));
+    }
   }
 
   // 3. Stop and join DPC worker thread cleanly before releasing kernel heap / object table.
   dpc_dispatcher_.Shutdown();
 
   // 4. Clean up guest allocations held by threads while kernel_heap_ and memory_ are still live.
-  for (auto& thread : threads_to_stop) {
+  for (auto& thread : all_stopped_threads) {
     thread->CleanupGuestResources();
   }
-  {
-    std::scoped_lock lock(threads_mutex_);
-    threads_by_id_.clear();
-  }
-  threads_to_stop.clear();
+  all_stopped_threads.clear();
 
   // 5. Reset ObjectTable (closes every handle, releases every object -> ActiveObjectCount == 0).
   object_table_.Reset();
@@ -226,6 +233,7 @@ void KernelState::Shutdown() {
     module_manager_.reset();
   }
   executable_module_ = nullptr;
+  ke_timestamp_bundle_guest_addr_.store(0U, std::memory_order_release);
   {
     std::scoped_lock lock(listeners_mutex_);
     notify_listeners_.clear();
@@ -257,7 +265,11 @@ void KernelState::Shutdown() {
   }
 
   // 9. Tear down TLSF kernel heap and return its virtual region to Memory.
-  kernel_heap_.Shutdown();
+  {
+    std::scoped_lock heap_lock(kernel_heap_mutex_);
+    live_kernel_allocs_.clear();
+    kernel_heap_.Shutdown();
+  }
   if (kernel_heap_base_ != 0U && memory_ != nullptr && memory_->IsInitialized()) {
     (void)memory_->Deallocate(kernel_heap_base_);
   }
@@ -322,10 +334,7 @@ void* KernelState::ResolveAndCompileGuestFunction(std::uint32_t guest_addr) {
   std::uint32_t end_addr = 0U;
   std::string module_name = "guest";
   if (module_manager_ != nullptr) {
-    for (const auto& mod : module_manager_->modules()) {
-      if (!mod->ContainsGuestAddress(guest_addr)) {
-        continue;
-      }
+    if (XexModule* mod = module_manager_->FindModuleContainingAddress(guest_addr); mod != nullptr) {
       module_name = mod->name();
       std::uint32_t enclosing_end = 0U;
       for (const PdataFunction& fn : mod->pdata_functions()) {
@@ -344,7 +353,6 @@ void* KernelState::ResolveAndCompileGuestFunction(std::uint32_t guest_addr) {
         const std::uint32_t mod_end = mod->base_address() + mod->mapped_size();
         end_addr = std::min<std::uint32_t>(mod_end, guest_addr + 0x10000U);
       }
-      break;
     }
   }
 
@@ -383,10 +391,20 @@ void* KernelState::ResolveAndCompileGuestFunction(std::uint32_t guest_addr) {
 }
 
 std::uint32_t KernelState::AllocateKernelMemory(std::size_t size, std::size_t alignment) {
-  if (!kernel_heap_.IsInitialized() || size == 0U) {
+  if (size == 0U) {
     return 0U;
   }
-  const std::uint32_t addr = kernel_heap_.Allocate(size, alignment);
+  std::uint32_t addr = 0U;
+  {
+    std::scoped_lock heap_lock(kernel_heap_mutex_);
+    if (!kernel_heap_.IsInitialized()) {
+      return 0U;
+    }
+    addr = kernel_heap_.Allocate(size, alignment);
+    if (addr != 0U) {
+      live_kernel_allocs_.insert(addr);
+    }
+  }
   if (addr != 0U && memory_ != nullptr && memory_->IsInitialized()) {
     memory_->ZeroGuest(addr, size);
   }
@@ -394,17 +412,30 @@ std::uint32_t KernelState::AllocateKernelMemory(std::size_t size, std::size_t al
 }
 
 void KernelState::FreeKernelMemory(std::uint32_t guest_addr) {
-  if (guest_addr == 0U || !kernel_heap_.IsInitialized()) {
+  if (guest_addr == 0U) {
+    return;
+  }
+  std::scoped_lock heap_lock(kernel_heap_mutex_);
+  if (!kernel_heap_.IsInitialized()) {
+    return;
+  }
+  if (live_kernel_allocs_.erase(guest_addr) == 0U) {
+    XELLO_LOG_WARN(base::LogCategory::kKernel,
+                   "Ignoring FreeKernelMemory(0x{:08X}) for untracked or already-freed pointer",
+                   guest_addr);
     return;
   }
   kernel_heap_.Free(guest_addr);
 }
 
-void KernelState::RegisterThread(XThread* thread) {
+bool KernelState::RegisterThread(XThread* thread) {
   if (thread == nullptr) {
-    return;
+    return false;
   }
   std::scoped_lock lock(threads_mutex_);
+  if (shutting_down_.load(std::memory_order_acquire)) {
+    return false;
+  }
   const bool newly_inserted = !threads_by_id_.contains(thread->thread_id());
   threads_by_id_.insert_or_assign(thread->thread_id(), RetainObject(thread));
   if (newly_inserted) {
@@ -423,6 +454,7 @@ void KernelState::RegisterThread(XThread* thread) {
          !max_concurrent_threads_.compare_exchange_weak(
              observed, concurrent, std::memory_order_acq_rel, std::memory_order_relaxed)) {
   }
+  return true;
 }
 
 void KernelState::UnregisterThread(std::uint32_t thread_id) {
@@ -560,6 +592,25 @@ void KernelState::RecordGuestFault(std::uint32_t thread_id, int signal_number, s
 GuestFaultSummary KernelState::guest_fault() const noexcept {
   std::scoped_lock lock(fault_mutex_);
   return guest_fault_;
+}
+
+void KernelState::set_executable_module(XexModule* module) noexcept {
+  executable_module_ = module;
+  if (module != nullptr && IsInitialized() && !IsShuttingDown()) {
+    xboxkrnl::SyncExecutableModuleHandle(*this);
+  }
+}
+
+void KernelState::RefreshKeTimeStampBundle() noexcept {
+  const std::uint32_t bundle_addr = ke_timestamp_bundle_guest_addr_.load(std::memory_order_acquire);
+  if (bundle_addr == 0U || memory_ == nullptr || !memory_->IsInitialized() || IsShuttingDown()) {
+    return;
+  }
+  xboxkrnl::GuestTimestampBundle bundle{};
+  bundle.system_time = base::QueryGuestSystemTime();
+  bundle.interrupt_time = static_cast<std::uint32_t>(base::QueryHostUptimeNs() / 1'000'000ULL);
+  bundle.padding = 0U;
+  memory_->CopyToGuest(bundle_addr, &bundle, sizeof(bundle));
 }
 
 void KernelState::RequestTitleTermination(std::uint32_t exit_code) {

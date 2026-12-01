@@ -123,15 +123,16 @@ void TestKernelReportShim(KernelState& /*ks*/, xello::cpu::ppc::PPCContext& ctx)
   if (g_jit_test_report != nullptr) {
     g_jit_test_report->calls.fetch_add(1U, std::memory_order_relaxed);
 
-    // Verify ARM64 FPCR has DN=1 and traps=0 (PPCFPSCR::InitHost invariant active).
+    // Verify GuestToHostThunk restored clean host IEEE-754 FPCR (DN=0, traps=0) before entering
+    // C++ host code (H-2 invariant), and dirty FPCR below so GuestToHostThunk re-inits on return.
     const std::uint64_t fpcr = xello::cpu::ppc::PPCFPSCR::ReadHostFpcr();
-    if ((fpcr & xello::cpu::ppc::arm64_fpcr_dn_bit) != 0ULL &&
+    if ((fpcr & xello::cpu::ppc::arm64_fpcr_dn_bit) == 0ULL &&
         (fpcr & xello::cpu::ppc::arm64_fpcr_trap_mask) == 0ULL) {
       g_jit_test_report->fpcr_valid_calls.fetch_add(1U, std::memory_order_relaxed);
     }
 
     // Deliberately dirty host FPCR before returning to verify GuestToHostThunk re-initializes it.
-    xello::cpu::ppc::PPCFPSCR::WriteHostFpcr(fpcr & ~xello::cpu::ppc::arm64_fpcr_dn_bit);
+    xello::cpu::ppc::PPCFPSCR::WriteHostFpcr(fpcr | xello::cpu::ppc::arm64_fpcr_dn_bit);
 
     if (XThread* cur = XThread::GetCurrentThread(); cur != nullptr) {
       if (cur->thread_id() == tid && cur->kpcr_guest_addr() == kpcr_self) {
@@ -1011,7 +1012,7 @@ TEST_CASE("HLE ABI helpers and HleThunkDispatcher dispatch + unimplemented telem
   ReturnU64(ctx, 0xFEDCBA9876543210ULL);
   CHECK(ctx.r[3] == 0xFEDCBA9876543210ULL);
   ReturnStatus(ctx, x_status_invalid_handle);
-  CHECK(ctx.r[3] == x_status_invalid_handle);
+  CHECK(ctx.r[3] == SignExtendStatus(x_status_invalid_handle));
   ReturnBool(ctx, true);
   CHECK(ctx.r[3] == 1ULL);
   ReturnF64(ctx, 6.25);
@@ -1077,7 +1078,7 @@ TEST_CASE("HLE ABI helpers and HleThunkDispatcher dispatch + unimplemented telem
   REQUIRE(unimpl_thunk != 0U);
   ks.hle_dispatcher().SetUnimplementedDefaultStatus(x_status_not_implemented);
   REQUIRE(backend.Execute(&ctx, unimpl_thunk));
-  CHECK(ctx.r[3] == x_status_not_implemented);
+  CHECK(ctx.r[3] == SignExtendStatus(x_status_not_implemented));
   REQUIRE(backend.Execute(&ctx, unimpl_thunk));  // 2nd hit increments count, logs only once!
   CHECK(ks.hle_dispatcher().UniqueUnimplementedCount() == 1U);
   CHECK(ks.hle_dispatcher().TotalUnimplementedHits() == 2U);
@@ -1126,7 +1127,7 @@ TEST_CASE("Live 6-thread MAP_JIT r13 KPCR/TLS + HLE thunk + FPCR + 10 zero-leak 
     //   2. Reads KPCR.tls_ptr (0x00(r13)) -> r10
     //   3. Stores start_param (r3) into TLS slot 4 (0x10(r10)) and reloads into r5
     //   4. Reads KPCR.current_cpu (0x10C(r13)) -> r6
-    //   5. Reads KPCR.current_thread (0x100(r13)) -> r11; KTHREAD.thread_id (0xFC(r11)) -> r7
+    //   5. Reads KPCR.current_thread (0x100(r13)) -> r11; KTHREAD.thread_id (0x14C(r11)) -> r7
     //   6. Calls HLE thunk `report_thunk` via mtctr + bctrl (saving/restoring LR on guest stack r1)
     //   7. Returns HLE checksum in r3 via blr!
     const auto thunk_hi = static_cast<std::int16_t>((report_thunk >> 16U) & 0xFFFFU);
@@ -1141,7 +1142,7 @@ TEST_CASE("Live 6-thread MAP_JIT r13 KPCR/TLS + HLE thunk + FPCR + 10 zero-leak 
         PpcLwz(5U, 10U, 0x10),        // r5 = TLS[4]
         PpcLbz(6U, 13U, 0x10C),       // r6 = KPCR.current_cpu (0..5)
         PpcLwz(11U, 13U, 0x100),      // r11 = KPCR.current_thread (KTHREAD*)
-        PpcLwz(7U, 11U, 0xFC),        // r7 = KTHREAD.thread_id
+        PpcLwz(7U, 11U, 0x14C),       // r7 = KTHREAD.thread_id (+0x14C)
         PpcAddis(12U, 0U, thunk_hi),  // r12 = hi16(report_thunk)
         PpcOri(12U, 12U, thunk_lo),   // r12 |= lo16(report_thunk)
         PpcMtctr(12U),                // CTR = report_thunk

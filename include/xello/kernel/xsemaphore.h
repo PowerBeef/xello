@@ -34,6 +34,7 @@ class XSemaphore final : public XObject {
   [[nodiscard]] std::int32_t maximum_count() const noexcept { return maximum_count_; }
 
  protected:
+  [[nodiscard]] std::uint32_t SignalForWaitLocked() noexcept override;
   [[nodiscard]] bool IsSignaledLocked(std::uint32_t waiter_thread_id, bool entered_wait,
                                       std::uint64_t wait_start_pulse_epoch) const noexcept override;
   [[nodiscard]] WaitAcquireResult TryAcquireLocked(

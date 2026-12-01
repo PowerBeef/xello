@@ -4,6 +4,7 @@
 #include "xello/base/clock.h"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
 
@@ -14,6 +15,11 @@
 namespace xello::base {
 
 namespace {
+
+static_assert(std::atomic<std::uint64_t>::is_always_lock_free,
+              "GuestClock atomic epoch fields must be lock-free on ARM64");
+static_assert(std::atomic<std::uint8_t>::is_always_lock_free,
+              "GuestClock atomic paused flag must be lock-free on ARM64");
 
 constexpr std::uint64_t scale_ppm_unit = 1'000'000ULL;
 constexpr double min_clock_scale = 0.001;
@@ -41,6 +47,18 @@ double ClampScale(double scale) noexcept {
 std::uint64_t ScaleToPpm(double clamped_scale) noexcept {
   const auto ppm = static_cast<std::uint64_t>(std::llround(clamped_scale * scale_ppm_unit));
   return std::max<std::uint64_t>(ppm, 1ULL);
+}
+
+constexpr __uint128_t PackU128(std::uint64_t hi, std::uint64_t lo) noexcept {
+  return (static_cast<__uint128_t>(hi) << 64U) | static_cast<__uint128_t>(lo);
+}
+
+constexpr std::uint64_t U128Low(__uint128_t value) noexcept {
+  return static_cast<std::uint64_t>(value);
+}
+
+constexpr std::uint64_t U128High(__uint128_t value) noexcept {
+  return static_cast<std::uint64_t>(value >> 64U);
 }
 
 std::uint64_t CurrentWallClockFiletime() noexcept {
@@ -123,9 +141,9 @@ std::int64_t FiletimeToUnixSeconds(std::uint64_t filetime) noexcept {
 }
 
 std::uint64_t QueryHostCounter() noexcept {
-  static std::atomic<std::uint64_t> monotonic_guard{0};
-  const std::uint64_t raw = ReadRawCntvctOrdered();
-  return EnforceMonotonicFloor(monotonic_guard, raw);
+  // ISB + MRS CNTVCT_EL0 is architecturally monotonic across all Apple Silicon CPU clusters;
+  // zero global atomic CAS contention on the clock hot path.
+  return ReadRawCntvctOrdered();
 }
 
 std::uint64_t QueryHostCounterFrequency() noexcept {
@@ -143,13 +161,15 @@ GuestClock::GuestClock(CounterSource counter_source, std::uint64_t host_frequenc
                                                  : QueryHostCounterFrequency()) {
   const std::uint64_t now = ReadCounter();
   start_host_counter_.store(now, std::memory_order_relaxed);
-  epoch_.base_host_counter = now;
-  epoch_.accumulated_scaled_ticks = 0;
-  epoch_.filetime_anchor_scaled_ticks = 0;
-  epoch_.filetime_anchor = initial_filetime;
-  epoch_.scale_ppm = scale_ppm_unit;
-  epoch_.scale = 1.0;
-  epoch_.paused = false;
+  writer_epoch_.base_host_counter = now;
+  writer_epoch_.accumulated_scaled_ticks = 0;
+  writer_epoch_.filetime_anchor_scaled_ticks = 0;
+  writer_epoch_.filetime_anchor = initial_filetime;
+  writer_epoch_.scale_ppm = scale_ppm_unit;
+  writer_epoch_.scale = 1.0;
+  writer_epoch_.system_time_gen = 0;
+  writer_epoch_.paused = false;
+  StoreEpochRelaxed(writer_epoch_);
 }
 
 GuestClock& GuestClock::Global() noexcept {
@@ -161,16 +181,48 @@ std::uint64_t GuestClock::ReadCounter() const noexcept {
   return counter_source_();
 }
 
+void GuestClock::StoreEpochRelaxed(const EpochState& state) noexcept {
+  epoch_.base_host_counter.store(state.base_host_counter, std::memory_order_relaxed);
+  epoch_.accumulated_scaled_lo.store(U128Low(state.accumulated_scaled_ticks),
+                                     std::memory_order_relaxed);
+  epoch_.accumulated_scaled_hi.store(U128High(state.accumulated_scaled_ticks),
+                                     std::memory_order_relaxed);
+  epoch_.filetime_anchor_scaled_lo.store(U128Low(state.filetime_anchor_scaled_ticks),
+                                         std::memory_order_relaxed);
+  epoch_.filetime_anchor_scaled_hi.store(U128High(state.filetime_anchor_scaled_ticks),
+                                         std::memory_order_relaxed);
+  epoch_.filetime_anchor.store(state.filetime_anchor, std::memory_order_relaxed);
+  epoch_.scale_ppm.store(state.scale_ppm, std::memory_order_relaxed);
+  epoch_.scale_bits.store(std::bit_cast<std::uint64_t>(state.scale), std::memory_order_relaxed);
+  epoch_.system_time_gen.store(state.system_time_gen, std::memory_order_relaxed);
+  epoch_.paused.store(state.paused ? 1U : 0U, std::memory_order_relaxed);
+}
+
 GuestClock::Snapshot GuestClock::ReadSnapshot() const noexcept {
   for (;;) {
     const std::uint64_t seq1 = seq_.load(std::memory_order_acquire);
     if ((seq1 & 1ULL) != 0ULL) {
+      asm volatile("yield" ::: "memory");
       continue;
     }
-    const EpochState copy = epoch_;
-    // Ordered counter read executes strictly AFTER seq1 and epoch_ loads.
+
+    EpochState copy{};
+    copy.base_host_counter = epoch_.base_host_counter.load(std::memory_order_relaxed);
+    const std::uint64_t acc_lo = epoch_.accumulated_scaled_lo.load(std::memory_order_relaxed);
+    const std::uint64_t acc_hi = epoch_.accumulated_scaled_hi.load(std::memory_order_relaxed);
+    copy.accumulated_scaled_ticks = PackU128(acc_hi, acc_lo);
+    const std::uint64_t ft_lo = epoch_.filetime_anchor_scaled_lo.load(std::memory_order_relaxed);
+    const std::uint64_t ft_hi = epoch_.filetime_anchor_scaled_hi.load(std::memory_order_relaxed);
+    copy.filetime_anchor_scaled_ticks = PackU128(ft_hi, ft_lo);
+    copy.filetime_anchor = epoch_.filetime_anchor.load(std::memory_order_relaxed);
+    copy.scale_ppm = epoch_.scale_ppm.load(std::memory_order_relaxed);
+    copy.scale = std::bit_cast<double>(epoch_.scale_bits.load(std::memory_order_relaxed));
+    copy.system_time_gen = epoch_.system_time_gen.load(std::memory_order_relaxed);
+    copy.paused = epoch_.paused.load(std::memory_order_relaxed) != 0U;
+
+    // Ordered counter read executes strictly AFTER seq1 and atomic epoch loads.
     const std::uint64_t host_now = ReadCounter();
-    // Acquire fence ensures epoch_ and host_now complete BEFORE seq2 load on ARM64.
+    // Acquire fence ensures atomic epoch loads & host_now complete BEFORE seq2 load on ARM64.
     std::atomic_thread_fence(std::memory_order_acquire);
     const std::uint64_t seq2 = seq_.load(std::memory_order_relaxed);
     if (seq1 == seq2) {
@@ -210,37 +262,51 @@ std::uint64_t GuestClock::QueryHostUptimeNs() noexcept {
 }
 
 std::uint64_t GuestClock::QueryGuestSystemTime() noexcept {
-  const Snapshot snap = ReadSnapshot();
-  if (host_frequency_hz_ == 0U) {
-    return snap.epoch.filetime_anchor;
+  for (;;) {
+    const Snapshot snap = ReadSnapshot();
+    std::uint64_t candidate = snap.epoch.filetime_anchor;
+    if (host_frequency_hz_ != 0U) {
+      const __uint128_t total_scaled = ComputeTotalScaledTicks(snap);
+      const __uint128_t elapsed_scaled =
+          (total_scaled > snap.epoch.filetime_anchor_scaled_ticks)
+              ? (total_scaled - snap.epoch.filetime_anchor_scaled_ticks)
+              : static_cast<__uint128_t>(0);
+      const __uint128_t den =
+          static_cast<__uint128_t>(host_frequency_hz_) * static_cast<__uint128_t>(scale_ppm_unit);
+      const auto delta_ft = static_cast<std::uint64_t>(
+          (elapsed_scaled * static_cast<__uint128_t>(filetime_ticks_per_second)) / den);
+      candidate = snap.epoch.filetime_anchor + delta_ft;
+    }
+
+    if (snap.epoch.system_time_gen != system_time_gen_.load(std::memory_order_acquire)) {
+      continue;
+    }
+    const std::uint64_t floored = EnforceMonotonicFloor(last_guest_system_time_, candidate);
+    if (snap.epoch.system_time_gen != system_time_gen_.load(std::memory_order_acquire)) {
+      continue;
+    }
+    return floored;
   }
-  const __uint128_t total_scaled = ComputeTotalScaledTicks(snap);
-  const __uint128_t elapsed_scaled = (total_scaled > snap.epoch.filetime_anchor_scaled_ticks)
-                                         ? (total_scaled - snap.epoch.filetime_anchor_scaled_ticks)
-                                         : static_cast<__uint128_t>(0);
-  const __uint128_t den =
-      static_cast<__uint128_t>(host_frequency_hz_) * static_cast<__uint128_t>(scale_ppm_unit);
-  const auto delta_ft = static_cast<std::uint64_t>(
-      (elapsed_scaled * static_cast<__uint128_t>(filetime_ticks_per_second)) / den);
-  return snap.epoch.filetime_anchor + delta_ft;
 }
 
 void GuestClock::SetPaused(bool paused) noexcept {
   std::scoped_lock lock(writer_mutex_);
-  if (epoch_.paused == paused) {
+  if (writer_epoch_.paused == paused) {
     return;
   }
-  const std::uint64_t now = ReadCounter();
   const std::uint64_t seq = seq_.load(std::memory_order_relaxed);
-  seq_.store(seq + 1ULL, std::memory_order_relaxed);
+  seq_.store(seq + 1ULL, std::memory_order_seq_cst);
   std::atomic_thread_fence(std::memory_order_release);
 
-  if (!epoch_.paused && now > epoch_.base_host_counter) {
-    epoch_.accumulated_scaled_ticks += static_cast<__uint128_t>(now - epoch_.base_host_counter) *
-                                       static_cast<__uint128_t>(epoch_.scale_ppm);
+  const std::uint64_t now = ReadCounter();
+  if (!writer_epoch_.paused && now > writer_epoch_.base_host_counter) {
+    writer_epoch_.accumulated_scaled_ticks +=
+        static_cast<__uint128_t>(now - writer_epoch_.base_host_counter) *
+        static_cast<__uint128_t>(writer_epoch_.scale_ppm);
   }
-  epoch_.base_host_counter = now;
-  epoch_.paused = paused;
+  writer_epoch_.base_host_counter = now;
+  writer_epoch_.paused = paused;
+  StoreEpochRelaxed(writer_epoch_);
 
   seq_.store(seq + 2ULL, std::memory_order_release);
 }
@@ -254,21 +320,23 @@ void GuestClock::SetScale(double scale) noexcept {
   const std::uint64_t new_ppm = ScaleToPpm(clamped);
 
   std::scoped_lock lock(writer_mutex_);
-  if (epoch_.scale_ppm == new_ppm && epoch_.scale == clamped) {
+  if (writer_epoch_.scale_ppm == new_ppm && writer_epoch_.scale == clamped) {
     return;
   }
-  const std::uint64_t now = ReadCounter();
   const std::uint64_t seq = seq_.load(std::memory_order_relaxed);
-  seq_.store(seq + 1ULL, std::memory_order_relaxed);
+  seq_.store(seq + 1ULL, std::memory_order_seq_cst);
   std::atomic_thread_fence(std::memory_order_release);
 
-  if (!epoch_.paused && now > epoch_.base_host_counter) {
-    epoch_.accumulated_scaled_ticks += static_cast<__uint128_t>(now - epoch_.base_host_counter) *
-                                       static_cast<__uint128_t>(epoch_.scale_ppm);
+  const std::uint64_t now = ReadCounter();
+  if (!writer_epoch_.paused && now > writer_epoch_.base_host_counter) {
+    writer_epoch_.accumulated_scaled_ticks +=
+        static_cast<__uint128_t>(now - writer_epoch_.base_host_counter) *
+        static_cast<__uint128_t>(writer_epoch_.scale_ppm);
   }
-  epoch_.base_host_counter = now;
-  epoch_.scale = clamped;
-  epoch_.scale_ppm = new_ppm;
+  writer_epoch_.base_host_counter = now;
+  writer_epoch_.scale = clamped;
+  writer_epoch_.scale_ppm = new_ppm;
+  StoreEpochRelaxed(writer_epoch_);
 
   seq_.store(seq + 2ULL, std::memory_order_release);
 }
@@ -279,39 +347,49 @@ double GuestClock::GetScale() const noexcept {
 
 void GuestClock::SetGuestSystemTimeBase(std::uint64_t filetime) noexcept {
   std::scoped_lock lock(writer_mutex_);
-  const std::uint64_t now = ReadCounter();
   const std::uint64_t seq = seq_.load(std::memory_order_relaxed);
-  seq_.store(seq + 1ULL, std::memory_order_relaxed);
+  seq_.store(seq + 1ULL, std::memory_order_seq_cst);
   std::atomic_thread_fence(std::memory_order_release);
 
-  if (!epoch_.paused && now > epoch_.base_host_counter) {
-    epoch_.accumulated_scaled_ticks += static_cast<__uint128_t>(now - epoch_.base_host_counter) *
-                                       static_cast<__uint128_t>(epoch_.scale_ppm);
+  const std::uint64_t now = ReadCounter();
+  if (!writer_epoch_.paused && now > writer_epoch_.base_host_counter) {
+    writer_epoch_.accumulated_scaled_ticks +=
+        static_cast<__uint128_t>(now - writer_epoch_.base_host_counter) *
+        static_cast<__uint128_t>(writer_epoch_.scale_ppm);
   }
-  epoch_.base_host_counter = now;
-  epoch_.filetime_anchor_scaled_ticks = epoch_.accumulated_scaled_ticks;
-  epoch_.filetime_anchor = filetime;
+  writer_epoch_.base_host_counter = now;
+  writer_epoch_.filetime_anchor_scaled_ticks = writer_epoch_.accumulated_scaled_ticks;
+  writer_epoch_.filetime_anchor = filetime;
+  ++writer_epoch_.system_time_gen;
+  system_time_gen_.store(writer_epoch_.system_time_gen, std::memory_order_release);
+  StoreEpochRelaxed(writer_epoch_);
+  last_guest_system_time_.store(filetime, std::memory_order_release);
 
   seq_.store(seq + 2ULL, std::memory_order_release);
 }
 
 void GuestClock::Reset() noexcept {
   std::scoped_lock lock(writer_mutex_);
-  const std::uint64_t now = ReadCounter();
   const std::uint64_t seq = seq_.load(std::memory_order_relaxed);
-  seq_.store(seq + 1ULL, std::memory_order_relaxed);
+  seq_.store(seq + 1ULL, std::memory_order_seq_cst);
   std::atomic_thread_fence(std::memory_order_release);
 
+  const std::uint64_t now = ReadCounter();
+  const std::uint64_t wall_ft = CurrentWallClockFiletime();
   start_host_counter_.store(now, std::memory_order_release);
-  epoch_.base_host_counter = now;
-  epoch_.accumulated_scaled_ticks = 0;
-  epoch_.filetime_anchor_scaled_ticks = 0;
-  epoch_.filetime_anchor = CurrentWallClockFiletime();
-  epoch_.scale_ppm = scale_ppm_unit;
-  epoch_.scale = 1.0;
-  epoch_.paused = false;
-  last_guest_ticks_.store(0ULL, std::memory_order_relaxed);
-  last_host_uptime_ns_.store(0ULL, std::memory_order_relaxed);
+  writer_epoch_.base_host_counter = now;
+  writer_epoch_.accumulated_scaled_ticks = 0;
+  writer_epoch_.filetime_anchor_scaled_ticks = 0;
+  writer_epoch_.filetime_anchor = wall_ft;
+  writer_epoch_.scale_ppm = scale_ppm_unit;
+  writer_epoch_.scale = 1.0;
+  writer_epoch_.paused = false;
+  ++writer_epoch_.system_time_gen;
+  system_time_gen_.store(writer_epoch_.system_time_gen, std::memory_order_release);
+  StoreEpochRelaxed(writer_epoch_);
+  last_guest_ticks_.store(0ULL, std::memory_order_release);
+  last_host_uptime_ns_.store(0ULL, std::memory_order_release);
+  last_guest_system_time_.store(0ULL, std::memory_order_release);
 
   seq_.store(seq + 2ULL, std::memory_order_release);
 }

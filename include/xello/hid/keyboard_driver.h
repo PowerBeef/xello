@@ -179,7 +179,7 @@ class KeyboardDriver {
   bool DispatchSyntheticAppKitFlagsEventForTesting(bool shift_down, bool ctrl_down);
 
  private:
-  std::unique_ptr<Impl> impl_;
+  std::shared_ptr<Impl> impl_;
 };
 
 }  // namespace xello::hid

@@ -45,7 +45,9 @@
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
+#include <shared_mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -132,7 +134,64 @@ namespace fs = std::filesystem;
   return {};
 }
 
+// Terminates, joins, cleans up guest resources, and unregisters every guest thread in a loop
+// until KernelState::GetAllThreads() is empty (catching any threads spawned during teardown).
+void DrainAndJoinGuestThreads(kernel::KernelState& ks, std::uint32_t exit_code) {
+  while (true) {
+    std::vector<kernel::ObjectRef<kernel::XThread>> batch = ks.GetAllThreads();
+    if (batch.empty()) {
+      break;
+    }
+    for (const auto& thread : batch) {
+      if (thread && !thread->is_terminated()) {
+        thread->Terminate(exit_code);
+      }
+    }
+    ks.wait_coordinator().NotifyAll();
+    for (const auto& thread : batch) {
+      if (!thread) {
+        continue;
+      }
+      const std::uint32_t tid = thread->thread_id();
+      thread->Join();
+      thread->CleanupGuestResources();
+      ks.UnregisterThread(tid);
+    }
+  }
+}
+
 }  // namespace
+
+class Emulator::ExclusiveLifecycleLock {
+ public:
+  explicit ExclusiveLifecycleLock(const Emulator& emu) : emu_(emu), lock_(emu.lifecycle_mutex_) {
+    emu_.lifecycle_owner_thread_.store(std::this_thread::get_id(), std::memory_order_release);
+  }
+  ~ExclusiveLifecycleLock() {
+    emu_.lifecycle_owner_thread_.store(std::thread::id{}, std::memory_order_release);
+  }
+  ExclusiveLifecycleLock(const ExclusiveLifecycleLock&) = delete;
+  ExclusiveLifecycleLock& operator=(const ExclusiveLifecycleLock&) = delete;
+
+ private:
+  const Emulator& emu_;
+  std::unique_lock<std::shared_mutex> lock_;
+};
+
+class Emulator::SharedLifecycleLock {
+ public:
+  explicit SharedLifecycleLock(const Emulator& emu) {
+    if (emu.lifecycle_owner_thread_.load(std::memory_order_acquire) != std::this_thread::get_id()) {
+      lock_ = std::shared_lock<std::shared_mutex>(emu.lifecycle_mutex_);
+    }
+  }
+  ~SharedLifecycleLock() = default;
+  SharedLifecycleLock(const SharedLifecycleLock&) = delete;
+  SharedLifecycleLock& operator=(const SharedLifecycleLock&) = delete;
+
+ private:
+  std::shared_lock<std::shared_mutex> lock_;
+};
 
 Emulator::Emulator() noexcept : host_telemetry_(base::QueryHostTelemetry()) {}
 
@@ -145,15 +204,21 @@ Emulator::~Emulator() {
 }
 
 bool Emulator::Initialize(const EmulatorConfig& config) {
+  ExclusiveLifecycleLock lifecycle_lock(*this);
+  return InitializeLocked(config);
+}
+
+bool Emulator::InitializeLocked(const EmulatorConfig& config) {
   XELLO_SIGNPOST_SCOPE(base::LogCategory::kRuntime, "emulator_initialize");
 
   if (initialized_.load(std::memory_order_acquire)) {
-    Shutdown();
+    ShutdownLocked();
   }
 
+  shutdown_requested_.store(false, std::memory_order_release);
   config_ = config;
-  title_launched_ = false;
-  dlc_packages_found_ = 0U;
+  title_launched_.store(false, std::memory_order_release);
+  dlc_packages_found_.store(0U, std::memory_order_release);
   resolve_calls_since_enqueue_.store(0U, std::memory_order_relaxed);
   patcher_.Clear();
   telemetry_.Reset();
@@ -180,7 +245,7 @@ bool Emulator::Initialize(const EmulatorConfig& config) {
   memory_ = std::make_unique<memory::Memory>();
   if (!memory_->Initialize(config_.memory_config)) {
     XELLO_LOG_ERROR(base::LogCategory::kRuntime, "Emulator failed to initialize Memory");
-    Shutdown();
+    ShutdownLocked();
     return false;
   }
 
@@ -195,7 +260,7 @@ bool Emulator::Initialize(const EmulatorConfig& config) {
   a64_cfg.use_hardware_trap_instruction = false;
   if (!a64_backend_->Initialize(memory_.get(), a64_cfg)) {
     XELLO_LOG_ERROR(base::LogCategory::kRuntime, "Emulator failed to initialize A64Backend");
-    Shutdown();
+    ShutdownLocked();
     return false;
   }
 
@@ -221,7 +286,9 @@ bool Emulator::Initialize(const EmulatorConfig& config) {
   });
 
   // 4. Initialize GPU, Audio, and Input backends (pure abstract interfaces).
-  if (config_.gpu_backend == GpuBackendKind::kMetal4) {
+  if (config_.graphics_factory) {
+    graphics_system_ = config_.graphics_factory();
+  } else if (config_.gpu_backend == GpuBackendKind::kMetal4) {
     const auto caps = gpu::metal4::ProbeMetal4Capabilities();
     if (!caps.has_device) {
       XELLO_LOG_WARN(base::LogCategory::kRuntime,
@@ -250,13 +317,15 @@ bool Emulator::Initialize(const EmulatorConfig& config) {
     gpu_cfg.enable_vblank_thread = config_.enable_vblank_thread;
     graphics_system_ = std::make_unique<gpu::NullGraphicsSystem>(gpu_cfg);
   }
-  if (!graphics_system_->Initialize(memory_.get())) {
+  if (graphics_system_ == nullptr || !graphics_system_->Initialize(memory_.get())) {
     XELLO_LOG_ERROR(base::LogCategory::kRuntime, "Emulator failed to initialize IGraphicsSystem");
-    Shutdown();
+    ShutdownLocked();
     return false;
   }
 
-  if (config_.audio_backend == AudioBackendKind::kAuhal) {
+  if (config_.audio_factory) {
+    audio_system_ = config_.audio_factory();
+  } else if (config_.audio_backend == AudioBackendKind::kAuhal) {
     (void)apu::RegisterApuCVars();
     apu::AuhalAudioConfig auhal_cfg{};
     auhal_cfg.enable_pump_thread = config_.enable_audio_pump;
@@ -266,22 +335,24 @@ bool Emulator::Initialize(const EmulatorConfig& config) {
     audio_cfg.enable_pump_thread = config_.enable_audio_pump;
     audio_system_ = std::make_unique<apu::NullAudioSystem>(audio_cfg);
   }
-  if (!audio_system_->Initialize(memory_.get())) {
+  if (audio_system_ == nullptr || !audio_system_->Initialize(memory_.get())) {
     XELLO_LOG_ERROR(base::LogCategory::kRuntime, "Emulator failed to initialize IAudioSystem");
-    Shutdown();
+    ShutdownLocked();
     return false;
   }
 
-  if (config_.input_backend == InputBackendKind::kGameController) {
+  if (config_.input_factory) {
+    input_system_ = config_.input_factory();
+  } else if (config_.input_backend == InputBackendKind::kGameController) {
     hid::EnsureHidCVarsRegistered();
     hid::MacInputConfig mac_input_cfg{};
     input_system_ = std::make_unique<hid::MacInputSystem>(mac_input_cfg);
   } else {
     input_system_ = std::make_unique<hid::NullInputSystem>();
   }
-  if (!input_system_->Initialize()) {
+  if (input_system_ == nullptr || !input_system_->Initialize()) {
     XELLO_LOG_ERROR(base::LogCategory::kRuntime, "Emulator failed to initialize IInputSystem");
-    Shutdown();
+    ShutdownLocked();
     return false;
   }
 
@@ -298,7 +369,7 @@ bool Emulator::Initialize(const EmulatorConfig& config) {
   kcfg.install_default_resolve_callback = true;
   if (!kernel_state_->Initialize(kcfg)) {
     XELLO_LOG_ERROR(base::LogCategory::kRuntime, "Emulator failed to initialize KernelState");
-    Shutdown();
+    ShutdownLocked();
     return false;
   }
 
@@ -341,8 +412,9 @@ bool Emulator::Initialize(const EmulatorConfig& config) {
 
   if (const kernel::xam::XamState* xam_state = kernel::xam::FindXamState(*kernel_state_);
       xam_state != nullptr) {
-    dlc_packages_found_ =
-        static_cast<std::uint32_t>(xam_state->content_manager().DiscoveredDlcCount());
+    dlc_packages_found_.store(
+        static_cast<std::uint32_t>(xam_state->content_manager().DiscoveredDlcCount()),
+        std::memory_order_release);
   }
 
   // 7. Load optional load-time binary patches directory (*.patch.toml).
@@ -361,6 +433,14 @@ bool Emulator::Initialize(const EmulatorConfig& config) {
 }
 
 void Emulator::Shutdown() {
+  // Signal any in-flight ExecuteLoadedTitle() poll loop before acquiring the exclusive lifecycle
+  // lock so concurrent Shutdown() during LaunchTitle() wakes and drains promptly without deadlock.
+  shutdown_requested_.store(true, std::memory_order_release);
+  ExclusiveLifecycleLock lifecycle_lock(*this);
+  ShutdownLocked();
+}
+
+void Emulator::ShutdownLocked() {
   XELLO_SIGNPOST_SCOPE(base::LogCategory::kRuntime, "emulator_shutdown");
 
   const bool has_any_subsystem = initialized_.load(std::memory_order_acquire) ||
@@ -372,44 +452,74 @@ void Emulator::Shutdown() {
     return;
   }
 
-  // Deterministic strict reverse-order teardown guaranteeing 0 leaked threads/handles/objects:
-  // KernelState (joins all guest/timer/DPC threads & resets ObjectTable/XamState)
-  // -> xboxkrnl host state cleanup -> Audio -> Graphics (flushes MTL4Archive & detaches
-  // DisplayLink) -> Input -> AotCacheManager (joins Efficiency-core worker & flushes .xlaot)
-  // -> A64Backend -> VFS -> Memory.
+  initialized_.store(false, std::memory_order_release);
+
+  // Deterministic strict reverse-dependency teardown guaranteeing 0 UAFs and 0 leaked threads:
+  // (1) Request title termination, stop timers, drain/join ALL guest threads (loop until
+  //     GetAllThreads() is empty), and stop DPC delivery while all subsystems remain live.
   if (kernel_state_ != nullptr) {
-    kernel::xam::ShutdownXam(*kernel_state_);
-    kernel_state_->Shutdown();
-    kernel::xboxkrnl::ShutdownXboxkrnlExports(*kernel_state_);
-    kernel_state_.reset();
+    const std::uint32_t exit_code =
+        kernel_state_->IsTitleTerminationRequested() ? kernel_state_->title_exit_code() : 0U;
+    kernel_state_->RequestTitleTermination(exit_code);
+    kernel_state_->timer_wheel().Shutdown();
+    DrainAndJoinGuestThreads(*kernel_state_, exit_code);
+    kernel_state_->dpc_dispatcher().Shutdown();
+    kernel::xam::StopXamTasks(*kernel_state_);
+    // Re-drain in case a final in-flight DPC/task spawned a guest thread before shutdown completed.
+    DrainAndJoinGuestThreads(*kernel_state_, exit_code);
   }
 
-  if (a64_backend_ != nullptr && a64_backend_->IsInitialized()) {
-    a64_backend_->SetResolveCallback({});
-  }
-
+  // (2) Shut down Audio and Graphics (draining AUHAL/XAudio2 pump & VBlank/DisplayLink/present
+  //     callbacks) BEFORE KernelState and Memory are destroyed.
   if (audio_system_ != nullptr) {
     audio_system_->Shutdown();
+    if (kernel_state_ != nullptr) {
+      kernel_state_->SetAudioSystem(nullptr);
+    }
     audio_system_.reset();
   }
 
   if (graphics_system_ != nullptr) {
     graphics_system_->Shutdown();
+    if (kernel_state_ != nullptr) {
+      kernel_state_->SetGraphicsSystem(nullptr);
+    }
     graphics_system_.reset();
   }
 
-  if (input_system_ != nullptr) {
-    input_system_->Shutdown();
-    input_system_.reset();
+  // (3) Shut down Tier-2 AOT cache (joins Efficiency-core worker & flushes .xlaot) and Tier-1
+  //     A64Backend before KernelState and Memory are destroyed.
+  if (kernel_state_ != nullptr) {
+    kernel_state_->AttachA64Backend(nullptr, /*install_resolve_callback=*/false);
   }
-
+  if (a64_backend_ != nullptr && a64_backend_->IsInitialized()) {
+    a64_backend_->SetResolveCallback({});
+    a64_backend_->SetExternCallHandler({});
+    a64_backend_->SetTrapHandler({});
+  }
   if (aot_cache_.IsInitialized()) {
     aot_cache_.Shutdown();
   }
-
   if (a64_backend_ != nullptr) {
     a64_backend_->Shutdown();
     a64_backend_.reset();
+  }
+
+  // (4) Shut down Input backend before KernelState and Memory.
+  if (input_system_ != nullptr) {
+    input_system_->Shutdown();
+    if (kernel_state_ != nullptr) {
+      kernel_state_->SetInputSystem(nullptr);
+    }
+    input_system_.reset();
+  }
+
+  // (5) Tear down XAM -> KernelState -> xboxkrnl -> VFS -> Memory last.
+  if (kernel_state_ != nullptr) {
+    kernel::xam::ShutdownXam(*kernel_state_);
+    kernel_state_->Shutdown();
+    kernel::xboxkrnl::ShutdownXboxkrnlExports(*kernel_state_);
+    kernel_state_.reset();
   }
 
   vfs_.reset();
@@ -427,9 +537,8 @@ void Emulator::Shutdown() {
   }
 
   patcher_.Clear();
-  dlc_packages_found_ = 0U;
-  title_launched_ = false;
-  initialized_.store(false, std::memory_order_release);
+  dlc_packages_found_.store(0U, std::memory_order_release);
+  title_launched_.store(false, std::memory_order_release);
 }
 
 void Emulator::RegisterUnresolvedImportStubs() {
@@ -493,21 +602,46 @@ BootReport Emulator::LaunchTitle(const std::filesystem::path& path, std::uint32_
 
   BootReport report{};
   report.title_path = path.string();
-  report.dlc_packages_found = dlc_packages_found_;
 
-  if (!IsInitialized()) {
-    report.stop_reason = "emulator_not_initialized";
+  bool expected_running = false;
+  if (!launch_in_progress_.compare_exchange_strong(expected_running, true,
+                                                   std::memory_order_acq_rel)) {
+    report.stop_reason = "launch_already_in_progress";
     return report;
   }
+  struct LaunchInProgressGuard {
+    std::atomic<bool>& flag;
+    ~LaunchInProgressGuard() { flag.store(false, std::memory_order_release); }
+  } launch_guard{launch_in_progress_};
 
-  // If a prior title ran on this Emulator instance, cleanly reset all guest state first.
-  if (title_launched_) {
-    const EmulatorConfig saved_cfg = config_;
-    if (!Initialize(saved_cfg)) {
-      report.stop_reason = "reinitialize_failed";
+  // Lifecycle transition: acquire exclusive lock to check initialization and, if a prior title
+  // ran on this Emulator instance, cleanly reinitialize all subsystems without self-deadlocking.
+  {
+    ExclusiveLifecycleLock excl_lock(*this);
+    report.dlc_packages_found = dlc_packages_found_.load(std::memory_order_acquire);
+    if (!initialized_.load(std::memory_order_acquire) ||
+        shutdown_requested_.load(std::memory_order_acquire)) {
+      report.stop_reason = "emulator_not_initialized";
       return report;
     }
-    report.dlc_packages_found = dlc_packages_found_;
+
+    if (title_launched_.load(std::memory_order_acquire)) {
+      const EmulatorConfig saved_cfg = config_;
+      if (!InitializeLocked(saved_cfg)) {
+        report.stop_reason = "reinitialize_failed";
+        return report;
+      }
+      report.dlc_packages_found = dlc_packages_found_.load(std::memory_order_acquire);
+    }
+  }
+
+  // Hold shared lifecycle lock across loading & execution so HUD/telemetry/config accessors can
+  // poll concurrently while Shutdown() waits for ExecuteLoadedTitle() to exit promptly.
+  SharedLifecycleLock lifecycle_lock(*this);
+  if (!initialized_.load(std::memory_order_acquire) ||
+      shutdown_requested_.load(std::memory_order_acquire)) {
+    report.stop_reason = "emulator_not_initialized";
+    return report;
   }
 
   std::error_code ec;
@@ -571,9 +705,23 @@ BootReport Emulator::LaunchXexBuffer(std::string_view module_name,
   BootReport report{};
   report.title_path = std::string(module_name);
   report.package_format = "xex2-memory";
-  report.dlc_packages_found = dlc_packages_found_;
 
-  if (!IsInitialized()) {
+  bool expected_running = false;
+  if (!launch_in_progress_.compare_exchange_strong(expected_running, true,
+                                                   std::memory_order_acq_rel)) {
+    report.stop_reason = "launch_already_in_progress";
+    return report;
+  }
+  struct LaunchInProgressGuard {
+    std::atomic<bool>& flag;
+    ~LaunchInProgressGuard() { flag.store(false, std::memory_order_release); }
+  } launch_guard{launch_in_progress_};
+
+  SharedLifecycleLock lifecycle_lock(*this);
+  report.dlc_packages_found = dlc_packages_found_.load(std::memory_order_acquire);
+
+  if (!initialized_.load(std::memory_order_acquire) ||
+      shutdown_requested_.load(std::memory_order_acquire)) {
     report.stop_reason = "emulator_not_initialized";
     return report;
   }
@@ -598,7 +746,7 @@ BootReport Emulator::LaunchXexBuffer(std::string_view module_name,
 BootReport Emulator::ExecuteLoadedTitle(kernel::XexModule* primary_module, std::string title_path,
                                         std::string package_format, std::uint32_t run_timeout_ms) {
   const auto t_start = std::chrono::steady_clock::now();
-  title_launched_ = true;
+  title_launched_.store(true, std::memory_order_release);
 
   BootReport report{};
   report.title_path = std::move(title_path);
@@ -606,7 +754,7 @@ BootReport Emulator::ExecuteLoadedTitle(kernel::XexModule* primary_module, std::
   report.title_id = primary_module->title_id();
   report.media_id = primary_module->media_id();
   report.entry_point = primary_module->entry_point();
-  report.dlc_packages_found = dlc_packages_found_;
+  report.dlc_packages_found = dlc_packages_found_.load(std::memory_order_acquire);
 
   kernel_state_->set_executable_module(primary_module);
   kernel_state_->set_title_id(primary_module->title_id());
@@ -736,20 +884,28 @@ BootReport Emulator::ExecuteLoadedTitle(kernel::XexModule* primary_module, std::
     observed_peak_threads = std::max(observed_peak_threads, active);
     telemetry_.SetGuestThreadsActive(active);
 
+    if (shutdown_requested_.load(std::memory_order_acquire)) {
+      report.stop_reason = "shutdown_requested";
+      kernel_state_->RequestTitleTermination(0U);
+      break;
+    }
+
+    // Check fatal guest faults on EVERY poll tick so a worker-thread fault aborts promptly
+    // instead of spinning until run_timeout_ms expires.
+    if (kernel_state_->has_guest_fault()) {
+      report.stop_reason = "guest_fault";
+      kernel_state_->RequestTitleTermination(kernel::x_status_unsuccessful);
+      break;
+    }
+
     if (kernel_state_->IsTitleTerminationRequested()) {
       report.stop_reason = "title_terminated";
       break;
     }
 
-    if (main_thread->is_terminated()) {
-      if (kernel_state_->has_guest_fault()) {
-        report.stop_reason = "guest_fault";
-        break;
-      }
-      if (active == 0U) {
-        report.stop_reason = "main_thread_exit";
-        break;
-      }
+    if (main_thread->is_terminated() && active == 0U) {
+      report.stop_reason = "main_thread_exit";
+      break;
     }
 
     if (has_timeout && std::chrono::steady_clock::now() >= deadline) {
@@ -766,31 +922,27 @@ BootReport Emulator::ExecuteLoadedTitle(kernel::XexModule* primary_module, std::
       }
       slice = std::min<std::chrono::nanoseconds>(slice, remaining);
     }
-    (void)main_thread->Wait(static_cast<std::uint64_t>(slice.count()), /*alertable=*/false);
+    if (!main_thread->is_terminated()) {
+      (void)main_thread->Wait(static_cast<std::uint64_t>(slice.count()), /*alertable=*/false);
+    } else {
+      std::this_thread::sleep_for(
+          std::min<std::chrono::nanoseconds>(slice, std::chrono::milliseconds(1)));
+    }
   }
 
-  // 5. Deterministically stop & join all guest threads before snapshotting final telemetry.
+  // 5. Deterministically stop & join all guest threads in a loop until GetAllThreads() is empty
+  //    before snapshotting final telemetry.
   const std::uint32_t final_exit_code = kernel_state_->IsTitleTerminationRequested()
                                             ? kernel_state_->title_exit_code()
                                             : main_thread->exit_code();
 
-  if (kernel_state_->ActiveThreadCount() > 0U) {
+  if (kernel_state_->ActiveThreadCount() > 0U || !kernel_state_->GetAllThreads().empty()) {
     kernel_state_->RequestTitleTermination(final_exit_code);
   }
 
-  const std::vector<kernel::ObjectRef<kernel::XThread>> all_threads =
-      kernel_state_->GetAllThreads();
-  for (const auto& thread : all_threads) {
-    if (thread && !thread->is_terminated()) {
-      thread->Terminate(final_exit_code);
-    }
-  }
-  for (const auto& thread : all_threads) {
-    if (thread) {
-      thread->Join();
-    }
-  }
+  DrainAndJoinGuestThreads(*kernel_state_, final_exit_code);
   main_thread->Join();
+  main_thread->CleanupGuestResources();
   main_thread.Reset();
 
   if (aot_cache_.IsInitialized()) {
@@ -867,10 +1019,46 @@ BootReport Emulator::ExecuteLoadedTitle(kernel::XexModule* primary_module, std::
   return report;
 }
 
+xello::memory::Memory* Emulator::memory() const noexcept {
+  SharedLifecycleLock lifecycle_lock(*this);
+  return memory_.get();
+}
+
+xello::vfs::VirtualFileSystem* Emulator::vfs() const noexcept {
+  SharedLifecycleLock lifecycle_lock(*this);
+  return vfs_.get();
+}
+
+xello::cpu::a64::A64Backend* Emulator::a64_backend() const noexcept {
+  SharedLifecycleLock lifecycle_lock(*this);
+  return a64_backend_.get();
+}
+
+xello::kernel::KernelState* Emulator::kernel_state() const noexcept {
+  SharedLifecycleLock lifecycle_lock(*this);
+  return kernel_state_.get();
+}
+
+xello::gpu::IGraphicsSystem* Emulator::graphics_system() const noexcept {
+  SharedLifecycleLock lifecycle_lock(*this);
+  return graphics_system_.get();
+}
+
+xello::apu::IAudioSystem* Emulator::audio_system() const noexcept {
+  SharedLifecycleLock lifecycle_lock(*this);
+  return audio_system_.get();
+}
+
+xello::hid::IInputSystem* Emulator::input_system() const noexcept {
+  SharedLifecycleLock lifecycle_lock(*this);
+  return input_system_.get();
+}
+
 std::size_t Emulator::InvalidateGuestCodeRange(std::uint32_t guest_addr, std::uint32_t size) {
   if (size == 0U) {
     return 0U;
   }
+  SharedLifecycleLock lifecycle_lock(*this);
   std::size_t invalidated = 0U;
   if (aot_cache_.IsInitialized()) {
     invalidated += aot_cache_.InvalidateGuestRange(guest_addr, size);
@@ -882,6 +1070,7 @@ std::size_t Emulator::InvalidateGuestCodeRange(std::uint32_t guest_addr, std::ui
 }
 
 void Emulator::SetUpscalerMode(gpu::metal4::UpscalerMode mode) {
+  SharedLifecycleLock lifecycle_lock(*this);
   {
     std::scoped_lock lock(presentation_mutex_);
     upscaler_mode_ = mode;
@@ -893,6 +1082,7 @@ void Emulator::SetUpscalerMode(gpu::metal4::UpscalerMode mode) {
 }
 
 gpu::metal4::UpscalerMode Emulator::GetUpscalerMode() const noexcept {
+  SharedLifecycleLock lifecycle_lock(*this);
   if (const auto* metal4 =
           dynamic_cast<const gpu::metal4::Metal4GraphicsSystem*>(graphics_system_.get());
       metal4 != nullptr) {
@@ -903,6 +1093,7 @@ gpu::metal4::UpscalerMode Emulator::GetUpscalerMode() const noexcept {
 }
 
 void Emulator::SetFrameInterpolationEnabled(bool enabled) {
+  SharedLifecycleLock lifecycle_lock(*this);
   {
     std::scoped_lock lock(presentation_mutex_);
     frame_interpolation_enabled_ = enabled;
@@ -914,6 +1105,7 @@ void Emulator::SetFrameInterpolationEnabled(bool enabled) {
 }
 
 bool Emulator::IsFrameInterpolationEnabled() const noexcept {
+  SharedLifecycleLock lifecycle_lock(*this);
   if (const auto* metal4 =
           dynamic_cast<const gpu::metal4::Metal4GraphicsSystem*>(graphics_system_.get());
       metal4 != nullptr) {
@@ -924,6 +1116,7 @@ bool Emulator::IsFrameInterpolationEnabled() const noexcept {
 }
 
 void Emulator::SetHdrEdrEnabled(bool enabled) {
+  SharedLifecycleLock lifecycle_lock(*this);
   void* attached_layer = nullptr;
   {
     std::scoped_lock lock(presentation_mutex_);
@@ -948,6 +1141,7 @@ void Emulator::SetHdrEdrEnabled(bool enabled) {
 }
 
 bool Emulator::IsHdrEdrEnabled() const noexcept {
+  SharedLifecycleLock lifecycle_lock(*this);
   if (const auto* metal4 =
           dynamic_cast<const gpu::metal4::Metal4GraphicsSystem*>(graphics_system_.get());
       metal4 != nullptr) {
@@ -958,6 +1152,7 @@ bool Emulator::IsHdrEdrEnabled() const noexcept {
 }
 
 void Emulator::SetTargetFps(std::uint32_t target_fps) {
+  SharedLifecycleLock lifecycle_lock(*this);
   {
     std::scoped_lock lock(presentation_mutex_);
     target_fps_ = target_fps;
@@ -969,6 +1164,7 @@ void Emulator::SetTargetFps(std::uint32_t target_fps) {
 }
 
 std::uint32_t Emulator::GetTargetFps() const noexcept {
+  SharedLifecycleLock lifecycle_lock(*this);
   if (const auto* metal4 =
           dynamic_cast<const gpu::metal4::Metal4GraphicsSystem*>(graphics_system_.get());
       metal4 != nullptr) {
@@ -979,6 +1175,7 @@ std::uint32_t Emulator::GetTargetFps() const noexcept {
 }
 
 bool Emulator::AttachPresentationLayer(void* ca_metal_layer) {
+  SharedLifecycleLock lifecycle_lock(*this);
   if (auto* metal4 = dynamic_cast<gpu::metal4::Metal4GraphicsSystem*>(graphics_system_.get());
       metal4 != nullptr) {
     const bool ok = metal4->AttachPresentationLayer(ca_metal_layer);
@@ -1007,6 +1204,7 @@ bool Emulator::AttachPresentationLayer(void* ca_metal_layer) {
 }
 
 void Emulator::DetachPresentationLayer() {
+  SharedLifecycleLock lifecycle_lock(*this);
   if (auto* metal4 = dynamic_cast<gpu::metal4::Metal4GraphicsSystem*>(graphics_system_.get());
       metal4 != nullptr) {
     metal4->DetachPresentationLayer();
@@ -1018,6 +1216,7 @@ void Emulator::DetachPresentationLayer() {
 }
 
 bool Emulator::HasAttachedPresentationLayer() const noexcept {
+  SharedLifecycleLock lifecycle_lock(*this);
   if (const auto* metal4 =
           dynamic_cast<const gpu::metal4::Metal4GraphicsSystem*>(graphics_system_.get());
       metal4 != nullptr) {
@@ -1028,6 +1227,7 @@ bool Emulator::HasAttachedPresentationLayer() const noexcept {
 }
 
 TelemetrySnapshot Emulator::CaptureTelemetry() const noexcept {
+  SharedLifecycleLock lifecycle_lock(*this);
   TelemetrySnapshot snap =
       telemetry_.Capture(graphics_system_.get(), audio_system_.get(), input_system_.get(),
                          aot_cache_.IsInitialized() ? &aot_cache_ : nullptr);

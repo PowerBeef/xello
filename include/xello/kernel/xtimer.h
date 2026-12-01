@@ -42,6 +42,13 @@ class TimerWheel {
   void Schedule(XTimer* timer, std::chrono::steady_clock::time_point due_time, std::uint64_t token);
   void Cancel(const XTimer* timer);
 
+  // Lock-safe variants returning any replaced/removed ObjectRef<XTimer> so callers holding
+  // WaitCoordinator::mutex() can drop the reference after unlocking.
+  [[nodiscard]] ObjectRef<XTimer> ScheduleReplacing(XTimer* timer,
+                                                    std::chrono::steady_clock::time_point due_time,
+                                                    std::uint64_t token);
+  [[nodiscard]] ObjectRef<XTimer> CancelAndDetach(const XTimer* timer);
+
   [[nodiscard]] std::size_t PendingTimerCount() const noexcept;
 
  private:
@@ -81,7 +88,14 @@ class XTimer final : public XObject {
   // Returns true if the timer was already armed prior to this call.
   bool SetTimer(std::int64_t due_time_100ns, std::uint32_t period_ms = 0U,
                 std::uint32_t dpc_routine = 0U, std::uint32_t dpc_context = 0U,
-                std::uint32_t dpc_arg1 = 0U, std::uint32_t dpc_arg2 = 0U);
+                std::uint32_t dpc_arg1 = 0U, std::uint32_t dpc_arg2 = 0U,
+                std::uint32_t dpc_arg3 = 0U);
+
+  // Arms the timer to queue a user APC on `apc_thread_id` (used by NtSetTimerEx) instead of
+  // dispatching on DpcDispatcher.
+  bool SetTimerApc(std::int64_t due_time_100ns, std::uint32_t period_ms,
+                   std::uint32_t apc_thread_id, std::uint32_t apc_routine,
+                   std::uint32_t apc_context);
 
   // Optional host-side callback invoked each time the timer fires (in addition to any guest DPC).
   void SetHostCallback(std::function<void()> callback);
@@ -121,6 +135,10 @@ class XTimer final : public XObject {
   std::uint32_t dpc_context_ = 0U;
   std::uint32_t dpc_arg1_ = 0U;
   std::uint32_t dpc_arg2_ = 0U;
+  std::uint32_t dpc_arg3_ = 0U;
+  std::uint32_t apc_thread_id_ = 0U;
+  std::uint32_t apc_routine_ = 0U;
+  std::uint32_t apc_context_ = 0U;
   std::uint64_t fire_count_ = 0U;
   std::function<void()> host_callback_;
 };

@@ -124,6 +124,17 @@ class Memory {
       }
     }
     T raw{};
+    if constexpr (sizeof(T) > 1U) {
+      const std::uint64_t end = static_cast<std::uint64_t>(guest_addr) + sizeof(T);
+      if (guest_addr < physical_mirror_4k_base && end > physical_mirror_4k_base) {
+        const auto first_part = static_cast<std::size_t>(physical_mirror_4k_base - guest_addr);
+        auto* raw_bytes = reinterpret_cast<std::uint8_t*>(&raw);
+        std::memcpy(raw_bytes, TranslateVirtual(guest_addr), first_part);
+        std::memcpy(raw_bytes + first_part, TranslateVirtual(physical_mirror_4k_base),
+                    sizeof(T) - first_part);
+        return detail::ByteSwapBigEndian(raw);
+      }
+    }
     std::memcpy(&raw, TranslateVirtual(guest_addr), sizeof(T));
     return detail::ByteSwapBigEndian(raw);
   }
@@ -139,10 +150,30 @@ class Memory {
       }
     }
     const T encoded = detail::ByteSwapBigEndian(value);
-    std::memcpy(TranslateVirtual(guest_addr), &encoded, sizeof(T));
-    if (IsPhysicalMirrorAddress(guest_addr) && dirty_tracker_) {
-      const std::uint32_t phys = PhysicalMirrorToPhysical(guest_addr);
-      dirty_tracker_->MarkRangeDirty(phys, static_cast<std::uint32_t>(sizeof(T)));
+    const std::uint64_t end = static_cast<std::uint64_t>(guest_addr) + sizeof(T);
+    if constexpr (sizeof(T) > 1U) {
+      if (guest_addr < physical_mirror_4k_base && end > physical_mirror_4k_base) {
+        const auto first_part = static_cast<std::size_t>(physical_mirror_4k_base - guest_addr);
+        const auto* enc_bytes = reinterpret_cast<const std::uint8_t*>(&encoded);
+        std::memcpy(TranslateVirtual(guest_addr), enc_bytes, first_part);
+        std::memcpy(TranslateVirtual(physical_mirror_4k_base), enc_bytes + first_part,
+                    sizeof(T) - first_part);
+      } else {
+        std::memcpy(TranslateVirtual(guest_addr), &encoded, sizeof(T));
+      }
+    } else {
+      std::memcpy(TranslateVirtual(guest_addr), &encoded, sizeof(T));
+    }
+    if (end > physical_mirror_64k_base && dirty_tracker_) {
+      if (IsPhysicalMirrorAddress(guest_addr)) {
+        dirty_tracker_->MarkPhysicalAddressDirty(PhysicalMirrorToPhysical(guest_addr));
+      }
+      if constexpr (sizeof(T) > 1U) {
+        const auto last_guest = static_cast<std::uint32_t>(end - 1ULL);
+        if (IsPhysicalMirrorAddress(last_guest)) {
+          dirty_tracker_->MarkPhysicalAddressDirty(PhysicalMirrorToPhysical(last_guest));
+        }
+      }
     }
   }
 

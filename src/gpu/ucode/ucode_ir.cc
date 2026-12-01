@@ -228,6 +228,33 @@ bool TryEvalConstantVectorAlu(const IrAluStmt& alu, std::array<float, 4U>& out) 
   return true;
 }
 
+std::uint8_t VectorSourceActiveMask(AluVectorOpcode opc, std::uint8_t write_mask,
+                                    std::uint32_t operand_index) noexcept {
+  switch (opc) {
+    case AluVectorOpcode::kDot4:
+    case AluVectorOpcode::kMax4:
+    case AluVectorOpcode::kCube:
+    case AluVectorOpcode::kKillEq:
+    case AluVectorOpcode::kKillGt:
+    case AluVectorOpcode::kKillGe:
+    case AluVectorOpcode::kKillNe:
+    case AluVectorOpcode::kPredSetEqPush:
+    case AluVectorOpcode::kPredSetNePush:
+    case AluVectorOpcode::kPredSetGtPush:
+    case AluVectorOpcode::kPredSetGePush:
+    case AluVectorOpcode::kMovA:
+      return 0xFU;
+    case AluVectorOpcode::kDot3:
+      return 0x7U;
+    case AluVectorOpcode::kDot2Add:
+      return (operand_index == 2U) ? 0x1U : 0x3U;
+    case AluVectorOpcode::kDst:
+      return (operand_index == 0U) ? 0x6U : 0xAU;
+    default:
+      return (write_mask != 0U) ? write_mask : 0xFU;
+  }
+}
+
 std::uint32_t FoldBlockConstants(ShaderBlock& block, KnownGprConstants& known) {
   std::uint32_t folded = 0U;
   for (auto& stmt : block.stmts) {
@@ -243,17 +270,12 @@ std::uint32_t FoldBlockConstants(ShaderBlock& block, KnownGprConstants& known) {
         bool vec_is_const = false;
 
         if (alu.has_vector) {
-          const std::uint8_t active_mask =
-              (alu.vector_opc == AluVectorOpcode::kDot4)
-                  ? 0xFU
-                  : ((alu.vector_opc == AluVectorOpcode::kDot3)
-                         ? 0x7U
-                         : ((alu.vector_write_mask != 0U) ? alu.vector_write_mask : 0xFU));
-
           for (std::uint32_t i = 0U; i < alu.vector_operand_count; ++i) {
             if (FoldImmediateModifiers(alu.vector_operands[i])) {
               ++folded;
             }
+            const std::uint8_t active_mask =
+                VectorSourceActiveMask(alu.vector_opc, alu.vector_write_mask, i);
             if (!predicated && known.TrySubstitute(alu.vector_operands[i], active_mask)) {
               ++folded;
             }
@@ -385,6 +407,18 @@ std::uint32_t FoldBlockConstants(ShaderBlock& block, KnownGprConstants& known) {
       }
 
       case ShaderStmtKind::kCall:
+      case ShaderStmtKind::kBreak:
+      case ShaderStmtKind::kContinue:
+      case ShaderStmtKind::kEndShader:
+        known.InvalidateAll();
+        break;
+
+      case ShaderStmtKind::kCfStateMachine:
+        known.InvalidateAll();
+        for (auto& cf_case : stmt.cf_state_machine.cases) {
+          KnownGprConstants case_known{};
+          folded += FoldBlockConstants(cf_case.body, case_known);
+        }
         known.InvalidateAll();
         break;
 
@@ -450,33 +484,6 @@ struct LivenessState {
     }
   }
 };
-
-std::uint8_t VectorSourceActiveMask(AluVectorOpcode opc, std::uint8_t write_mask,
-                                    std::uint32_t operand_index) noexcept {
-  switch (opc) {
-    case AluVectorOpcode::kDot4:
-    case AluVectorOpcode::kMax4:
-    case AluVectorOpcode::kCube:
-    case AluVectorOpcode::kKillEq:
-    case AluVectorOpcode::kKillGt:
-    case AluVectorOpcode::kKillGe:
-    case AluVectorOpcode::kKillNe:
-    case AluVectorOpcode::kPredSetEqPush:
-    case AluVectorOpcode::kPredSetNePush:
-    case AluVectorOpcode::kPredSetGtPush:
-    case AluVectorOpcode::kPredSetGePush:
-    case AluVectorOpcode::kMovA:
-      return 0xFU;
-    case AluVectorOpcode::kDot3:
-      return 0x7U;
-    case AluVectorOpcode::kDot2Add:
-      return (operand_index == 2U) ? 0x1U : 0x3U;
-    case AluVectorOpcode::kDst:
-      return (operand_index == 0U) ? 0x6U : 0xAU;
-    default:
-      return (write_mask != 0U) ? write_mask : 0xFU;
-  }
-}
 
 void EliminateDeadChannelsInBlock(ShaderBlock& block, LivenessState& live,
                                   std::uint32_t& dead_channels_removed,
@@ -714,7 +721,22 @@ void EliminateDeadChannelsInBlock(ShaderBlock& block, LivenessState& live,
       }
 
       case ShaderStmtKind::kCall:
-      case ShaderStmtKind::kReturn: {
+      case ShaderStmtKind::kReturn:
+      case ShaderStmtKind::kBreak:
+      case ShaderStmtKind::kContinue:
+      case ShaderStmtKind::kEndShader: {
+        live.MarkAllGprsLive();
+        break;
+      }
+
+      case ShaderStmtKind::kCfStateMachine: {
+        live.MarkAllGprsLive();
+        for (auto& cf_case : stmt.cf_state_machine.cases) {
+          LivenessState case_live{};
+          case_live.MarkAllGprsLive();
+          EliminateDeadChannelsInBlock(cf_case.body, case_live, dead_channels_removed,
+                                       nops_removed);
+        }
         live.MarkAllGprsLive();
         break;
       }
@@ -896,6 +918,43 @@ void DumpBlock(const ShaderBlock& block, std::ostringstream& oss, std::uint32_t 
 
       case ShaderStmtKind::kReturn: {
         oss << pad << "return\n";
+        break;
+      }
+
+      case ShaderStmtKind::kBreak: {
+        oss << pad << "break\n";
+        break;
+      }
+
+      case ShaderStmtKind::kContinue: {
+        oss << pad << "continue\n";
+        break;
+      }
+
+      case ShaderStmtKind::kEndShader: {
+        oss << pad << "end_shader\n";
+        break;
+      }
+
+      case ShaderStmtKind::kCfStateMachine: {
+        const auto& sm = stmt.cf_state_machine;
+        oss << pad
+            << std::format("cf_state_machine (entry={}, exit={}) {{\n", sm.entry_cf_index,
+                           sm.exit_cf_index);
+        for (const auto& cf_case : sm.cases) {
+          oss << pad << std::format("  case {}:\n", cf_case.cf_index);
+          DumpBlock(cf_case.body, oss, indent + 2U);
+          if (cf_case.has_jump) {
+            oss << pad
+                << std::format("    jmp -> {} (uncond={})\n", cf_case.jump.target_cf_index,
+                               cf_case.jump.is_unconditional ? 1 : 0);
+          } else if (cf_case.ends_shader) {
+            oss << pad << "    end_shader\n";
+          } else if (cf_case.returns_subroutine) {
+            oss << pad << "    return\n";
+          }
+        }
+        oss << pad << "}\n";
         break;
       }
     }

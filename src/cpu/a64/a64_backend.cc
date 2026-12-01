@@ -140,9 +140,8 @@ A64CompileResult A64Backend::CompileHIR(hir::HIRModule& module, std::uint32_t gu
 
   if (config_.run_hir_passes_if_needed && !module.HasRegisterAllocation()) {
     hir::CompilerOptions opts{};
-    // Register canonical PPCContext virtual-low base offsets (r1 SP, r2 TOC, r13 KPCR/TLS).
+    // Register canonical PPCContext virtual-low base offsets (r1 SP, r13 KPCR/TLS; never r2; C-5).
     opts.AddKnownVirtualLowContextOffset(static_cast<std::uint32_t>(ppc::OffsetOfGpr(1U)));
-    opts.AddKnownVirtualLowContextOffset(static_cast<std::uint32_t>(ppc::OffsetOfGpr(2U)));
     opts.AddKnownVirtualLowContextOffset(static_cast<std::uint32_t>(ppc::OffsetOfGpr(13U)));
     const hir::PassRunResult pass_res = hir::PassManager::RunDefaultPipeline(module, opts);
     if (!pass_res.ok) {
@@ -217,6 +216,46 @@ void* A64Backend::LookupOrCompile(std::uint32_t guest_addr) {
   if (!cb) {
     return nullptr;
   }
+
+  // Deduplicate concurrent cold misses on the same guest_addr so racing threads never leak
+  // duplicate machine code into the non-evicting MAP_JIT pool (H-11).
+  const std::thread::id self_tid = std::this_thread::get_id();
+  bool claimed = false;
+  {
+    std::unique_lock lock(resolve_inflight_mutex_);
+    for (;;) {
+      if (void* existing = code_cache_.LookupCompiledEntry(guest_addr); existing != nullptr) {
+        return existing;
+      }
+      const auto it = in_flight_resolves_.find(guest_addr);
+      if (it == in_flight_resolves_.end()) {
+        in_flight_resolves_.emplace(guest_addr, self_tid);
+        claimed = true;
+        break;
+      }
+      if (it->second == self_tid) {
+        // Same-thread recursive resolution: proceed without self-deadlocking.
+        break;
+      }
+      resolve_inflight_cv_.wait(lock);
+    }
+  }
+
+  struct InFlightRelease {
+    A64Backend* self = nullptr;
+    std::uint32_t addr = 0U;
+    bool active = false;
+    ~InFlightRelease() {
+      if (active) {
+        {
+          std::unique_lock lock(self->resolve_inflight_mutex_);
+          self->in_flight_resolves_.erase(addr);
+        }
+        self->resolve_inflight_cv_.notify_all();
+      }
+    }
+  } release_guard{.self = this, .addr = guest_addr, .active = claimed};
+
   stat_lazy_resolutions_.fetch_add(1U, std::memory_order_relaxed);
   return cb(guest_addr);
 }
@@ -269,6 +308,9 @@ bool A64Backend::ExecuteGuarded(ppc::PPCContext* ctx, std::uint32_t guest_addr,
   }
 
   PopulateContextRuntimePointers(ctx);
+  // Save host FPCR before sigsetjmp so abnormal siglongjmp fault unwind never leaks guest FPCR
+  // into host C++ code (H-2).
+  const volatile std::uint64_t saved_host_fpcr = ppc::PPCFPSCR::ReadHostFpcr();
   sigjmp_buf recovery_env{};
   ScopedActiveGuestContext guard(ctx, memory_, &code_cache_, &recovery_env);
 
@@ -281,6 +323,7 @@ bool A64Backend::ExecuteGuarded(ppc::PPCContext* ctx, std::uint32_t guest_addr,
     return true;
   }
 
+  ppc::PPCFPSCR::WriteHostFpcr(saved_host_fpcr);
   if (out_fault != nullptr) {
     *out_fault = guard.LastFault();
   }
@@ -340,6 +383,26 @@ void A64Backend::DispatchExternTrampoline(void* backend_ptr, ppc::PPCContext* ct
   if (backend == nullptr) {
     return;
   }
+  // Intercept internal PPC runtime control operations (H-1 FPCR sync & H-5 icbi SMC flush)
+  // without counting them as title extern calls or forwarding to HLE callbacks.
+  if (extern_symbol_id == ppc::ppc_internal_sync_fpcr_extern_id) {
+    // EmitGuestToHostThunk immediately re-applies init_host_fpcr_fn(ctx->fpscr) on return.
+    return;
+  }
+  if (extern_symbol_id == ppc::ppc_internal_icbi_extern_id) {
+    try {
+      if (ctx != nullptr && backend->memory_ != nullptr) {
+        const std::uint32_t aligned_ea = ctx->scratch_u32 & ~127U;
+        if (backend->memory_->shadow_page_table().LoadAddress(aligned_ea).HasTranslatedCode()) {
+          (void)backend->InvalidateGuestRange(aligned_ea, 128U);
+        }
+      }
+    } catch (...) {
+      (void)std::fprintf(stderr, "[xello-a64] Exception during icbi SMC invalidation\n");
+    }
+    return;
+  }
+
   backend->stat_extern_calls_.fetch_add(1U, std::memory_order_relaxed);
   try {
     ExternCallHandler handler;

@@ -412,7 +412,23 @@ TEST_CASE("Phase 8 Wave 8A: Corrupt archive inspection, recovery, and stats inva
   check_valid_magic("fat_metal.mtl4archive", {0xCBU, 0xFEU, 0xBAU, 0xBEU});
   check_valid_magic("fat_macho.mtl4archive", {0xCAU, 0xFEU, 0xBAU, 0xBEU});
   check_valid_magic("macho64.mtl4archive", {0xCFU, 0xFAU, 0xEDU, 0xFEU});
-  check_valid_magic("opaque_bin.mtl4archive", {0xDEU, 0xADU, 0xBEU, 0xEFU});
+  // Arbitrary non-allowlisted binary headers (e.g. 0xDEADBEEF) MUST be rejected pre-flight so
+  // malformed bytes are never handed to MTLDevice::newArchiveWithURL:error: (CRIT-01).
+  {
+    const auto deadbeef_path = tmp.path / "opaque_bin.mtl4archive";
+    std::vector<std::uint8_t> bytes(128U, 0x11U);
+    bytes[0] = 0xDEU;
+    bytes[1] = 0xADU;
+    bytes[2] = 0xBEU;
+    bytes[3] = 0xEFU;
+    {
+      std::ofstream out(deadbeef_path, std::ios::binary);
+      out.write(reinterpret_cast<const char*>(bytes.data()),
+                static_cast<std::streamsize>(bytes.size()));
+    }
+    CHECK(InspectShaderArchiveFile(deadbeef_path).status ==
+          ShaderArchiveFileStatus::kInvalidHeader);
+  }
 
   // 6. Uninitialized PipelineCache stats & archive API guards.
   PipelineCache cache;

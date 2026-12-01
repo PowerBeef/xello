@@ -437,6 +437,9 @@ class XamState {
 // on KernelState::Shutdown()). Returns the total number of registered xam.xex ordinals.
 std::size_t RegisterXamExports(KernelState& ks, const XamConfig& config = {});
 
+// Stops and joins any background PASSIVE_LEVEL XAM task workers for `ks` while A64/Memory are live.
+void StopXamTasks(KernelState& ks);
+
 // Explicitly tears down and detaches the XamState bound to `ks` (idempotent).
 void ShutdownXam(KernelState& ks);
 

@@ -11,12 +11,14 @@
 #include "xello/gpu/metal4/pipeline_cache.h"
 #include "xello/kernel/content_manager.h"
 #include "xello/kernel/xex_headers.h"
+#include "xello/runtime/playtest_harness.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <catch2/catch_test_macros.hpp>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -967,4 +969,386 @@ TEST_CASE("Sprint 1 Bridge: Readback mode, license mask, multi-XEX discovery & l
   CHECK(std::string_view(snap.last_error) == "xex_not_found");
 
   xello_engine_destroy(engine);
+}
+
+namespace {
+
+[[nodiscard]] bool IsValidUtf8(std::string_view text) noexcept {
+  std::size_t i = 0U;
+  while (i < text.size()) {
+    const auto c = static_cast<unsigned char>(text[i]);
+    if ((c & 0x80U) == 0x00U) {
+      ++i;
+    } else if ((c & 0xE0U) == 0xC0U) {
+      if (i + 1U >= text.size() || (static_cast<unsigned char>(text[i + 1U]) & 0xC0U) != 0x80U) {
+        return false;
+      }
+      i += 2U;
+    } else if ((c & 0xF0U) == 0xE0U) {
+      if (i + 2U >= text.size() || (static_cast<unsigned char>(text[i + 1U]) & 0xC0U) != 0x80U ||
+          (static_cast<unsigned char>(text[i + 2U]) & 0xC0U) != 0x80U) {
+        return false;
+      }
+      i += 3U;
+    } else if ((c & 0xF8U) == 0xF0U) {
+      if (i + 3U >= text.size() || (static_cast<unsigned char>(text[i + 1U]) & 0xC0U) != 0x80U ||
+          (static_cast<unsigned char>(text[i + 2U]) & 0xC0U) != 0x80U ||
+          (static_cast<unsigned char>(text[i + 3U]) & 0xC0U) != 0x80U) {
+        return false;
+      }
+      i += 4U;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+struct BlockingCallbackGate {
+  std::mutex mutex;
+  std::condition_variable entered_cv;
+  std::condition_variable release_cv;
+  bool entered = false;
+  bool release = false;
+  std::atomic<std::uint32_t> invocations{0U};
+  std::atomic<bool> callback_exited{false};
+};
+
+void BlockingStateCallback(XelloSessionState /*new_state*/, void* user_data) {
+  auto* gate = static_cast<BlockingCallbackGate*>(user_data);
+  if (gate == nullptr) {
+    return;
+  }
+  const std::uint32_t count = gate->invocations.fetch_add(1U, std::memory_order_acq_rel);
+  if (count == 0U) {
+    std::unique_lock lock(gate->mutex);
+    gate->entered = true;
+    gate->entered_cv.notify_all();
+    gate->release_cv.wait(lock, [gate]() { return gate->release; });
+    gate->callback_exited.store(true, std::memory_order_release);
+  }
+}
+
+}  // namespace
+
+TEST_CASE("Hardening Bridge: Callback drain barrier prevents UAF on clear and destroy",
+          "[runtime][bridge][hardening]") {
+  ScopedTempDir tmp("cb_drain");
+  const fs::path quick_xex = tmp.path() / "quick.xex";
+  WriteBinaryFile(quick_xex, BuildSyntheticPhase9Xex(/*loop_forever=*/false));
+
+  XelloEngine* engine = xello_engine_create();
+  REQUIRE(engine != nullptr);
+
+  BlockingCallbackGate gate;
+  REQUIRE(xello_engine_set_state_change_callback(engine, &BlockingStateCallback, &gate) == 0);
+
+  // Trigger state callback asynchronously from another thread so launch can block in callback #1.
+  std::thread launcher([&]() {
+    (void)xello_engine_launch_title_async(engine, quick_xex.c_str(), nullptr, nullptr);
+  });
+
+  {
+    std::unique_lock lock(gate.mutex);
+    REQUIRE(
+        gate.entered_cv.wait_for(lock, std::chrono::seconds(5), [&]() { return gate.entered; }));
+  }
+
+  // Start clearing the callback while the callback is actively executing in-flight.
+  std::atomic<bool> clear_returned{false};
+  std::thread clearer([&]() {
+    CHECK(xello_engine_set_state_change_callback(engine, nullptr, nullptr) == 0);
+    clear_returned.store(true, std::memory_order_release);
+  });
+
+  // Drain barrier MUST hold clear_returned == false until the in-flight callback exits!
+  std::this_thread::sleep_for(std::chrono::milliseconds(40));
+  CHECK_FALSE(clear_returned.load(std::memory_order_acquire));
+  CHECK_FALSE(gate.callback_exited.load(std::memory_order_acquire));
+
+  {
+    std::scoped_lock lock(gate.mutex);
+    gate.release = true;
+  }
+  gate.release_cv.notify_all();
+
+  clearer.join();
+  CHECK(clear_returned.load(std::memory_order_acquire));
+  CHECK(gate.callback_exited.load(std::memory_order_acquire));
+
+  launcher.join();
+  const std::uint32_t count_after_clear = gate.invocations.load(std::memory_order_acquire);
+  REQUIRE(xello_engine_stop(engine) == 0);
+  CHECK(gate.invocations.load(std::memory_order_acquire) == count_after_clear);
+
+  xello_engine_destroy(engine);
+}
+
+TEST_CASE("Hardening Bridge: CVar global vs per-title profile precedence & fallback inspection",
+          "[runtime][bridge][hardening]") {
+  ScopedTempDir tmp("cvar_precedence");
+  constexpr std::uint32_t k_prof_tid = 0x584D0055U;
+  const fs::path xex_path = tmp.path() / "precedence_title.xex";
+  WriteBinaryFile(xex_path, BuildSyntheticPhase9Xex(/*loop_forever=*/false, k_prof_tid));
+
+  const fs::path bundled_dir = tmp.path() / "bundled_profiles";
+  const fs::path user_dir = tmp.path() / "user_profiles";
+  fs::create_directories(bundled_dir);
+  fs::create_directories(user_dir);
+
+  WriteTextFile(bundled_dir / "584D0055.toml", R"(
+title_name = "Bundled Precedence Title"
+title_id = "584D0055"
+
+[engine]
+family = "BundledEngine"
+
+[cvars.gpu]
+edram_mode = "tier_b"
+readback_mode = "full"
+
+[cvars.xam]
+license_mask = -1
+)");
+
+  // 1. Dual-directory inspection: empty user_dir falls back cleanly to bundled_dir.
+  XelloGameMetadata meta{};
+  REQUIRE(xello_inspect_game_package_with_fallback(xex_path.c_str(), user_dir.c_str(),
+                                                   bundled_dir.c_str(), &meta) == 0);
+  CHECK(meta.valid == 1U);
+  CHECK(meta.has_profile == 1U);
+  CHECK(std::string_view(meta.title_name) == "Bundled Precedence Title");
+  CHECK(std::string_view(meta.engine_family) == "BundledEngine");
+  CHECK(std::string_view(meta.default_edram_mode) == "tier_b");
+
+  // User override takes priority over bundled profile when present.
+  WriteTextFile(user_dir / "584D0055.toml", R"(
+title_name = "User Override Title"
+title_id = "584D0055"
+
+[cvars.gpu]
+edram_mode = "tier_a"
+)");
+  REQUIRE(xello_inspect_game_package_with_fallback(xex_path.c_str(), user_dir.c_str(),
+                                                   bundled_dir.c_str(), &meta) == 0);
+  CHECK(meta.has_profile == 1U);
+  CHECK(std::string_view(meta.title_name) == "User Override Title");
+  CHECK(std::string_view(meta.default_edram_mode) == "tier_a");
+
+  // 2. Global Settings defaults (kGlobalToml) MUST NOT clobber per-title profile (kProfileToml).
+  XelloEngine* engine = xello_engine_create();
+  REQUIRE(engine != nullptr);
+
+  REQUIRE(xello_engine_set_edram_mode(engine, XELLO_EDRAM_MODE_TIER_A) == 0);
+  REQUIRE(xello_engine_set_readback_mode(engine, XELLO_READBACK_MODE_NONE) == 0);
+  REQUIRE(xello_engine_set_license_mask(engine, 0U) == 0);
+  CHECK(xello_engine_get_edram_mode(engine) == XELLO_EDRAM_MODE_TIER_A);
+  CHECK(xello_engine_get_readback_mode(engine) == XELLO_READBACK_MODE_NONE);
+  CHECK(xello_engine_get_license_mask(engine) == 0U);
+
+  REQUIRE(xello_engine_launch_title_async(engine, xex_path.c_str(), bundled_dir.c_str(), nullptr) ==
+          0);
+  REQUIRE(WaitForState(engine, XELLO_SESSION_IDLE, std::chrono::milliseconds(5000)));
+  CHECK(xello_engine_get_edram_mode(engine) == XELLO_EDRAM_MODE_TIER_B);
+  CHECK(xello_engine_get_readback_mode(engine) == XELLO_READBACK_MODE_FULL);
+  CHECK(xello_engine_get_license_mask(engine) == 0xFFFFFFFFU);
+
+  // 3. Explicit kRuntimeOverride DOES override per-title profile.
+  REQUIRE(xello_engine_set_edram_mode_with_source(engine, XELLO_EDRAM_MODE_TIER_A,
+                                                  XELLO_CVAR_SOURCE_RUNTIME_OVERRIDE) == 0);
+  REQUIRE(xello_engine_set_readback_mode_with_source(engine, XELLO_READBACK_MODE_FAST,
+                                                     XELLO_CVAR_SOURCE_RUNTIME_OVERRIDE) == 0);
+  REQUIRE(xello_engine_set_license_mask_with_source(engine, 0U,
+                                                    XELLO_CVAR_SOURCE_RUNTIME_OVERRIDE) == 0);
+  REQUIRE(xello_engine_launch_title_async(engine, xex_path.c_str(), bundled_dir.c_str(), nullptr) ==
+          0);
+  REQUIRE(WaitForState(engine, XELLO_SESSION_IDLE, std::chrono::milliseconds(5000)));
+  CHECK(xello_engine_get_edram_mode(engine) == XELLO_EDRAM_MODE_TIER_A);
+  CHECK(xello_engine_get_readback_mode(engine) == XELLO_READBACK_MODE_FAST);
+  CHECK(xello_engine_get_license_mask(engine) == 0U);
+
+  // 4. Returning to global config clears runtime override so profiles win again.
+  REQUIRE(xello_engine_set_edram_mode(engine, XELLO_EDRAM_MODE_AUTO) == 0);
+  REQUIRE(xello_engine_set_readback_mode(engine, XELLO_READBACK_MODE_AUTO) == 0);
+  REQUIRE(xello_engine_set_license_mask(engine, 0xFFFFFFFFU) == 0);
+  REQUIRE(xello_engine_launch_title_async(engine, xex_path.c_str(), bundled_dir.c_str(), nullptr) ==
+          0);
+  REQUIRE(WaitForState(engine, XELLO_SESSION_IDLE, std::chrono::milliseconds(5000)));
+  CHECK(xello_engine_get_edram_mode(engine) == XELLO_EDRAM_MODE_TIER_B);
+  CHECK(xello_engine_get_readback_mode(engine) == XELLO_READBACK_MODE_FULL);
+
+  // Reset global CVars cleanly for subsequent test cases.
+  REQUIRE(xello_engine_set_edram_mode(engine, XELLO_EDRAM_MODE_AUTO) == 0);
+  REQUIRE(xello_engine_set_readback_mode(engine, XELLO_READBACK_MODE_AUTO) == 0);
+  REQUIRE(xello_engine_set_license_mask(engine, 0xFFFFFFFFU) == 0);
+  xello_engine_destroy(engine);
+}
+
+TEST_CASE("Hardening Bridge: UTF-8 continuation-byte safe truncation in bounded C strings",
+          "[runtime][bridge][hardening]") {
+  ScopedTempDir tmp("utf8_trunc");
+  constexpr std::uint32_t k_utf8_tid = 0x584D0077U;
+  const fs::path prof_dir = tmp.path() / "profiles";
+  fs::create_directories(prof_dir);
+
+  // Mix 3-byte Japanese characters and 4-byte emoji so buffer boundaries land mid-codepoint.
+  const std::string utf8_toml =
+      "title_name = \"あいうえお🎮🎮🎮あいうえお\"\n"
+      "title_id = \"584D0077\"\n";
+  REQUIRE(xello_engine_write_profile_toml(prof_dir.c_str(), k_utf8_tid, utf8_toml.c_str()) == 0);
+
+  for (uint32_t cap = 2U; cap <= 48U; ++cap) {
+    std::vector<char> buf(cap, 'X');
+    const int32_t rc =
+        xello_engine_read_profile_toml(prof_dir.c_str(), k_utf8_tid, buf.data(), cap);
+    CHECK(rc != 0);
+    const std::size_t len = strnlen(buf.data(), cap);
+    REQUIRE(len < cap);
+    CHECK(buf[len] == '\0');
+    CHECK(IsValidUtf8(std::string_view(buf.data(), len)));
+  }
+
+  // Also test >128-byte UTF-8 title_name truncation inside XelloGameMetadata.
+  std::string long_name;
+  for (int i = 0; i < 48; ++i) {
+    long_name += "あ";  // 48 * 3 = 144 bytes > 128-byte title_name field.
+  }
+  const std::string long_toml = "title_name = \"" + long_name + "\"\ntitle_id = \"584D0077\"\n";
+  REQUIRE(xello_engine_write_profile_toml(prof_dir.c_str(), k_utf8_tid, long_toml.c_str()) == 0);
+  const fs::path xex_path = tmp.path() / "utf8_title.xex";
+  WriteBinaryFile(xex_path, BuildSyntheticPhase9Xex(/*loop_forever=*/false, k_utf8_tid));
+
+  XelloGameMetadata meta{};
+  REQUIRE(xello_inspect_game_package(xex_path.c_str(), prof_dir.c_str(), &meta) == 0);
+  CHECK(meta.valid == 1U);
+  const std::string_view truncated_name(meta.title_name);
+  CHECK(truncated_name.size() <= 126U);
+  CHECK((truncated_name.size() % 3U) == 0U);
+  CHECK(IsValidUtf8(truncated_name));
+}
+
+TEST_CASE("Hardening Bridge: 4 newly wired Settings APIs & 3 playtest/capture hooks",
+          "[runtime][bridge][hardening]") {
+  // Null guards for all newly added C99 bridge APIs.
+  XelloVirtualGamepad pad{};
+  pad.buttons = 0x1000U;  // A button
+  pad.left_trigger = 128U;
+  pad.right_trigger = 255U;
+  pad.thumb_lx = 16000;
+  pad.thumb_ly = -16000;
+  CHECK(xello_engine_set_resolution_scale(nullptr, 2U) != 0);
+  CHECK(xello_engine_get_resolution_scale(nullptr) == 1U);
+  CHECK(xello_engine_set_rumble_enabled(nullptr, 0U) != 0);
+  CHECK(xello_engine_get_rumble_enabled(nullptr) == 1U);
+  CHECK(xello_engine_set_aot_cache_enabled(nullptr, 0U) != 0);
+  CHECK(xello_engine_get_aot_cache_enabled(nullptr) == 1U);
+  CHECK(xello_engine_set_shader_cache_enabled(nullptr, 0U) != 0);
+  CHECK(xello_engine_get_shader_cache_enabled(nullptr) == 1U);
+  CHECK(xello_engine_reset_keyboard_state(nullptr) != 0);
+  CHECK(xello_engine_reconfigure_metal_layer(nullptr, 2.0F) != 0);
+  CHECK(xello_engine_set_virtual_gamepad(nullptr, 0U, &pad) != 0);
+  CHECK(xello_engine_clear_virtual_gamepad(nullptr, 0U) != 0);
+  CHECK(xello_engine_capture_frame_png(nullptr, "/tmp/out.png") != 0);
+  CHECK(xello_engine_request_gpu_trace(nullptr, "/tmp/out.gputrace") != 0);
+
+  XelloEngine* engine = xello_engine_create();
+  REQUIRE(engine != nullptr);
+  struct EngineSettingsGuard {
+    XelloEngine* eng = nullptr;
+    ~EngineSettingsGuard() {
+      if (eng != nullptr) {
+        (void)xello_engine_stop(eng);
+        (void)xello_engine_set_resolution_scale(eng, 1U);
+        (void)xello_engine_set_rumble_enabled(eng, 1U);
+        (void)xello_engine_set_aot_cache_enabled(eng, 1U);
+        (void)xello_engine_set_shader_cache_enabled(eng, 1U);
+        xello_engine_destroy(eng);
+      }
+    }
+  } engine_guard{engine};
+
+  // 1. Resolution scale (1..3 valid, 0 & 4 rejected).
+  CHECK(xello_engine_set_resolution_scale(engine, 0U) != 0);
+  CHECK(xello_engine_set_resolution_scale(engine, 4U) != 0);
+  for (uint32_t scale : {2U, 3U, 1U}) {
+    REQUIRE(xello_engine_set_resolution_scale(engine, scale) == 0);
+    CHECK(xello_engine_get_resolution_scale(engine) == scale);
+    CHECK(xello::base::CVarRegistry::Instance().Get<std::int64_t>("gpu.resolution_scale") ==
+          static_cast<std::int64_t>(scale));
+  }
+
+  // 2. Rumble enabled synced with hid.rumble & MacInputSystem.
+  REQUIRE(xello_engine_set_rumble_enabled(engine, 0U) == 0);
+  CHECK(xello_engine_get_rumble_enabled(engine) == 0U);
+  XelloInputTelemetry input_t{};
+  REQUIRE(xello_engine_get_input_telemetry(engine, &input_t) == 0);
+  CHECK(input_t.rumble_enabled == 0U);
+  REQUIRE(xello_engine_set_rumble_enabled(engine, 1U) == 0);
+  CHECK(xello_engine_get_rumble_enabled(engine) == 1U);
+  REQUIRE(xello_engine_get_input_telemetry(engine, &input_t) == 0);
+  CHECK(input_t.rumble_enabled == 1U);
+
+  // 3. AOT cache & shader cache toggles synced with cpu.aot_enabled & gpu.shader_cache_enabled.
+  REQUIRE(xello_engine_set_aot_cache_enabled(engine, 0U) == 0);
+  CHECK(xello_engine_get_aot_cache_enabled(engine) == 0U);
+  REQUIRE(xello_engine_set_shader_cache_enabled(engine, 0U) == 0);
+  CHECK(xello_engine_get_shader_cache_enabled(engine) == 0U);
+  CHECK_FALSE(xello::gpu::metal4::IsShaderCacheEnabled());
+
+  // Verify AOT cache disable actually propagates to launched session config (no longer hardcoded).
+  ScopedTempDir tmp("hooks");
+  const fs::path loop_xex = tmp.path() / "hooks_loop.xex";
+  WriteBinaryFile(loop_xex, BuildSyntheticPhase9Xex(/*loop_forever=*/true));
+  REQUIRE(xello_engine_launch_title_async(engine, loop_xex.c_str(), nullptr, nullptr) == 0);
+  REQUIRE(WaitForState(engine, XELLO_SESSION_RUNNING, std::chrono::milliseconds(5000)));
+  XelloPerformanceTelemetry perf{};
+  REQUIRE(xello_engine_get_performance_telemetry(engine, &perf) == 0);
+  CHECK(perf.aot_enabled == 0U);
+
+  // 4. Keyboard state reset & ARCH-1 virtual gamepad injection.
+  REQUIRE(xello_engine_reset_keyboard_state(engine) == 0);
+  CHECK(xello_engine_set_virtual_gamepad(engine, 0U, nullptr) != 0);
+  CHECK(xello_engine_set_virtual_gamepad(engine, 4U, &pad) != 0);
+  CHECK(xello_engine_clear_virtual_gamepad(engine, 4U) != 0);
+  REQUIRE(xello_engine_set_virtual_gamepad(engine, 1U, &pad) == 0);
+  XelloControllerInfo slot1{};
+  REQUIRE(xello_engine_get_controller_info(engine, 1U, &slot1) == 0);
+  CHECK(slot1.connected == 1U);
+  REQUIRE(xello_engine_clear_virtual_gamepad(engine, 1U) == 0);
+
+  // 5. ARCH-1 capture_frame_png after >= 1 swap + request_gpu_trace.
+  XelloRuntimeSnapshot snap{};
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
+  while (std::chrono::steady_clock::now() < deadline) {
+    REQUIRE(xello_engine_get_runtime_snapshot(engine, &snap) == 0);
+    if (snap.frame_count >= 1ULL) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  REQUIRE(snap.frame_count >= 1ULL);
+
+  CHECK(xello_engine_capture_frame_png(engine, nullptr) != 0);
+  CHECK(xello_engine_capture_frame_png(engine, "") != 0);
+  const fs::path png_path = tmp.path() / "captures" / "frame.png";
+  REQUIRE(xello_engine_capture_frame_png(engine, png_path.c_str()) == 0);
+  REQUIRE(fs::exists(png_path));
+  const xello::runtime::PngDecodeResult decoded = xello::runtime::ReadPngFile(png_path);
+  REQUIRE(decoded.ok);
+  CHECK(decoded.image.width > 0U);
+  CHECK(decoded.image.height > 0U);
+
+  CHECK(xello_engine_request_gpu_trace(engine, nullptr) != 0);
+  CHECK(xello_engine_request_gpu_trace(engine, "") != 0);
+  const fs::path trace_path = tmp.path() / "traces" / "capture.gputrace";
+  const int32_t trace_rc = xello_engine_request_gpu_trace(engine, trace_path.c_str());
+  CHECK(fs::exists(trace_path.parent_path()));
+  if (std::getenv("XELLO_REQUIRE_GPU") != nullptr) {
+    REQUIRE(trace_rc == 0);
+  } else {
+    // Returns 0 when Metal 4.1 GPU is live, or -1 in headless sandbox (NullGraphicsSystem).
+    CHECK((trace_rc == 0 || trace_rc == -1));
+  }
+
+  REQUIRE(xello_engine_stop(engine) == 0);
 }

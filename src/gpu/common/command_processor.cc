@@ -136,6 +136,7 @@ bool CommandProcessor::InitializeRingBuffer(std::uint32_t rb_base, std::uint32_t
     rb_log2_size_ = rb_log2_size;
     rb_size_dwords_ = size_dwords;
     rb_initialized_ = true;
+    ++rb_generation_;
     read_pointer_.store(0U, std::memory_order_release);
     write_pointer_.store(0U, std::memory_order_release);
   }
@@ -275,6 +276,7 @@ void CommandProcessor::Reset() noexcept {
     rb_log2_size_ = 0U;
     rb_size_dwords_ = 0U;
     rb_initialized_ = false;
+    ++rb_generation_;
     rptr_writeback_ptr_ = 0U;
     rptr_writeback_block_log2_ = 0U;
     read_pointer_.store(0U, std::memory_order_release);
@@ -389,21 +391,48 @@ std::size_t CommandProcessor::ProcessRingBufferOnce() {
   std::uint32_t rb_base_phys = 0U;
   std::uint32_t rb_size_dwords = 0U;
   bool rb_ready = false;
+  std::uint64_t observed_gen = 0U;
   {
     std::scoped_lock lock(ring_mutex_);
     rb_base_phys = rb_base_phys_;
     rb_size_dwords = rb_size_dwords_;
     rb_ready = rb_initialized_;
+    observed_gen = rb_generation_;
   }
 
   if (!rb_ready || rb_size_dwords == 0U || memory_ == nullptr || !memory_->IsInitialized()) {
     return 0U;
   }
 
+  auto try_advance_read_pointer = [this, observed_gen](std::uint32_t next_rptr) -> bool {
+    {
+      std::scoped_lock lock(ring_mutex_);
+      if (!rb_initialized_ || rb_generation_ != observed_gen) {
+        return false;
+      }
+    }
+    register_file_.Write(Register::kCpRbRptr, next_rptr);
+    WriteBackReadPointer(next_rptr);
+    {
+      std::scoped_lock lock(ring_mutex_);
+      if (!rb_initialized_ || rb_generation_ != observed_gen) {
+        return false;
+      }
+      read_pointer_.store(next_rptr, std::memory_order_release);
+    }
+    return true;
+  };
+
   const std::uint32_t mask = rb_size_dwords - 1U;
   std::size_t packets_in_batch = 0U;
 
   while (!stop_requested_.load(std::memory_order_acquire)) {
+    {
+      std::scoped_lock lock(ring_mutex_);
+      if (!rb_initialized_ || rb_generation_ != observed_gen) {
+        break;
+      }
+    }
     const std::uint32_t rptr = read_pointer_.load(std::memory_order_acquire) & mask;
     const std::uint32_t wptr = write_pointer_.load(std::memory_order_acquire) & mask;
     if (rptr == wptr) {
@@ -433,9 +462,9 @@ std::size_t CommandProcessor::ProcessRingBufferOnce() {
         ++stats_.unknown_packets;
       }
       const std::uint32_t next_rptr = (rptr + 1U) & mask;
-      read_pointer_.store(next_rptr, std::memory_order_release);
-      register_file_.Write(Register::kCpRbRptr, next_rptr);
-      WriteBackReadPointer(next_rptr);
+      if (!try_advance_read_pointer(next_rptr)) {
+        break;
+      }
       continue;
     }
 
@@ -449,9 +478,9 @@ std::size_t CommandProcessor::ProcessRingBufferOnce() {
         ++stats_.unknown_packets;
       }
       const std::uint32_t next_rptr = (rptr + 1U) & mask;
-      read_pointer_.store(next_rptr, std::memory_order_release);
-      register_file_.Write(Register::kCpRbRptr, next_rptr);
-      WriteBackReadPointer(next_rptr);
+      if (!try_advance_read_pointer(next_rptr)) {
+        break;
+      }
       continue;
     }
 
@@ -482,9 +511,9 @@ std::size_t CommandProcessor::ProcessRingBufferOnce() {
     }
 
     const std::uint32_t next_rptr = (rptr + total_words + clamped_skip) & mask;
-    read_pointer_.store(next_rptr, std::memory_order_release);
-    register_file_.Write(Register::kCpRbRptr, next_rptr);
-    WriteBackReadPointer(next_rptr);
+    if (!try_advance_read_pointer(next_rptr)) {
+      break;
+    }
     ++packets_in_batch;
   }
 
@@ -858,8 +887,18 @@ void CommandProcessor::ExecuteSetPredication(std::span<const std::uint32_t> payl
   const Endian endian = ResolveConditionEndian(addr_word);
   std::uint32_t phys_addr = 0U;
   std::uint32_t query_word = 0U;
-  if (!NormalizePhysicalAddress(addr_word & ~0x3U, &phys_addr) ||
-      !ReadPhysicalWord(phys_addr, endian, &query_word)) {
+  if (!NormalizePhysicalAddress(addr_word & ~0x3U, &phys_addr)) {
+    XELLO_LOG_WARN(xello::base::LogCategory::kGpu,
+                   "CommandProcessor: PM4_SET_PREDICATION invalid memory address 0x{:08X}",
+                   addr_word);
+    predication_active_ = false;
+    predication_skip_ = false;
+    return;
+  }
+  if (ICommandBackend* backend = backend_.load(std::memory_order_acquire); backend != nullptr) {
+    backend->OnFlushPendingWork();
+  }
+  if (!ReadPhysicalWord(phys_addr, endian, &query_word)) {
     XELLO_LOG_WARN(xello::base::LogCategory::kGpu,
                    "CommandProcessor: PM4_SET_PREDICATION invalid memory address 0x{:08X}",
                    addr_word);
@@ -958,6 +997,9 @@ std::uint32_t CommandProcessor::ExecuteCondExec(std::span<const std::uint32_t> p
     return 0U;
   }
 
+  if (ICommandBackend* backend = backend_.load(std::memory_order_acquire); backend != nullptr) {
+    backend->OnFlushPendingWork();
+  }
   std::uint32_t cond_value = 0U;
   if (!ReadPhysicalWord(phys_addr, endian, &cond_value)) {
     XELLO_LOG_WARN(xello::base::LogCategory::kGpu,
@@ -1080,8 +1122,13 @@ void CommandProcessor::ExecuteCondWrite(std::span<const std::uint32_t> payload) 
   if (poll_memory) {
     const auto endian = static_cast<Endian>(payload[1] & 0x3U);
     std::uint32_t phys_addr = 0U;
-    if (!NormalizePhysicalAddress(payload[1] & ~0x3U, &phys_addr) ||
-        !ReadPhysicalWord(phys_addr, endian, &polled_val)) {
+    if (!NormalizePhysicalAddress(payload[1] & ~0x3U, &phys_addr)) {
+      return;
+    }
+    if (ICommandBackend* backend = backend_.load(std::memory_order_acquire); backend != nullptr) {
+      backend->OnFlushPendingWork();
+    }
+    if (!ReadPhysicalWord(phys_addr, endian, &polled_val)) {
       return;
     }
   } else {
@@ -1132,7 +1179,26 @@ void CommandProcessor::ExecuteWaitRegMem(std::span<const std::uint32_t> payload)
     }
   }
 
+  bool flushed_pending_gpu_work = false;
+  if (poll_memory) {
+    std::uint32_t initial_value = 0U;
+    if (!ReadPhysicalWord(poll_phys_addr, poll_endian, &initial_value)) {
+      return;
+    }
+    if (Pm4EvaluateCompare(func, initial_value & mask, reference)) {
+      return;
+    }
+    if (ICommandBackend* backend = backend_.load(std::memory_order_acquire); backend != nullptr) {
+      backend->OnFlushPendingWork();
+      flushed_pending_gpu_work = true;
+    }
+  }
+
+  const std::uint64_t timeout_ms = wait_reg_mem_timeout_ms_.load(std::memory_order_acquire);
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+
   std::uint32_t spin_count = 0U;
+  std::uint32_t last_value = 0U;
   while (!stop_requested_.load(std::memory_order_acquire)) {
     std::uint32_t value = 0U;
     if (poll_memory) {
@@ -1142,8 +1208,19 @@ void CommandProcessor::ExecuteWaitRegMem(std::span<const std::uint32_t> payload)
     } else {
       value = register_file_.Read(poll_reg);
     }
+    last_value = value;
 
     if (Pm4EvaluateCompare(func, value & mask, reference)) {
+      return;
+    }
+
+    if (timeout_ms > 0U && std::chrono::steady_clock::now() >= deadline) {
+      XELLO_LOG_WARN(
+          xello::base::LogCategory::kGpu,
+          "CommandProcessor: PM4_WAIT_REG_MEM timed out after {} ms ({} 0x{:08X}, "
+          "observed=0x{:08X}, mask=0x{:08X}, ref=0x{:08X}, func={}, flushed_gpu={})",
+          timeout_ms, poll_memory ? "phys" : "reg", poll_memory ? poll_phys_addr : poll_reg,
+          last_value, mask, reference, static_cast<std::uint32_t>(func), flushed_pending_gpu_work);
       return;
     }
 
@@ -1399,7 +1476,12 @@ void CommandProcessor::ExecuteDrawIndx(std::span<const std::uint32_t> payload) {
 
   if (initiator.source_select() == IndexSource::kDma && payload.size() >= 5U) {
     std::uint32_t phys_addr = 0U;
-    (void)NormalizePhysicalAddress(payload[3], &phys_addr);
+    if (!NormalizePhysicalAddress(payload[3], &phys_addr)) {
+      XELLO_LOG_WARN(xello::base::LogCategory::kGpu,
+                     "CommandProcessor: PM4_DRAW_INDX invalid DMA index buffer address 0x{:08X}",
+                     payload[3]);
+      return;
+    }
     info.index_buffer_phys_addr = phys_addr;
     info.index_buffer_size_words = payload[4] & 0x00FFFFFFU;
     info.index_endian = static_cast<Endian>((payload[4] >> 30U) & 0x3U);

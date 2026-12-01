@@ -123,11 +123,8 @@ void ShadowPageTable::UpdateHostPage16KMixedFlags(std::uint32_t guest_address) n
   const std::uint32_t base_sub_page = (guest_address >> guest_page_shift_4k) & ~3U;
   const bool mixed = HasMixedSubPageState(guest_address);
   for (std::uint32_t i = 0U; i < 4U; ++i) {
-    ShadowPageEntry entry = Load(base_sub_page + i);
-    if (entry.IsMixedHostPage() != mixed) {
-      entry.SetMixedHostPage(mixed);
-      Store(base_sub_page + i, entry);
-    }
+    (void)UpdateEntry(base_sub_page + i,
+                      [mixed](ShadowPageEntry& entry) noexcept { entry.SetMixedHostPage(mixed); });
   }
 }
 
@@ -142,13 +139,13 @@ void ShadowPageTable::MarkTranslatedCode(std::uint32_t guest_address, std::uint3
   const auto last_page = static_cast<std::uint32_t>((end - 1ULL) >> guest_page_shift_4k);
 
   for (std::uint32_t page = first_page; page <= last_page; ++page) {
-    ShadowPageEntry entry = Load(page);
-    entry.SetHasTranslatedCode(true);
-    entry.SetCodeDirty(false);
-    if (code_hash_24 != 0U) {
-      entry.SetCodeHash24(code_hash_24);
-    }
-    Store(page, entry);
+    (void)UpdateEntry(page, [code_hash_24](ShadowPageEntry& entry) noexcept {
+      entry.SetHasTranslatedCode(true);
+      entry.SetCodeDirty(false);
+      if (code_hash_24 != 0U) {
+        entry.SetCodeHash24(code_hash_24);
+      }
+    });
   }
 
   const std::uint32_t first_host_page = first_page & ~3U;
@@ -169,11 +166,11 @@ void ShadowPageTable::ClearTranslatedCode(std::uint32_t guest_address,
   const auto last_page = static_cast<std::uint32_t>((end - 1ULL) >> guest_page_shift_4k);
 
   for (std::uint32_t page = first_page; page <= last_page; ++page) {
-    ShadowPageEntry entry = Load(page);
-    entry.SetHasTranslatedCode(false);
-    entry.SetCodeDirty(false);
-    entry.SetCodeHash24(0U);
-    Store(page, entry);
+    (void)UpdateEntry(page, [](ShadowPageEntry& entry) noexcept {
+      entry.SetHasTranslatedCode(false);
+      entry.SetCodeDirty(false);
+      entry.SetCodeHash24(0U);
+    });
   }
 
   const std::uint32_t first_host_page = first_page & ~3U;

@@ -67,19 +67,41 @@ void A64Emitter::EmitDirtyMarkAfterStore(const WReg& /*ea_w*/, hir::MemFlags fla
     cg.b(LO, skip_dirty);
   }
 
-  // Strict store-before-dirty: STR has already executed above.
+  // Strict store-before-dirty with release ordering (C-6): STLRB WZR, [x16] guarantees the
+  // preceding guest STR / DC ZVA / LSE store is globally visible before GPU SWPALB can observe
+  // dirty == 0 and flip the byte back to 1.
   // Polarity: 0 = dirty, 1 = clean in x22 = dirty_pages[131072].
   cg.ubfx(cg.x16, cg.x17, 12U, 17U);
-  cg.strb(cg.wzr, ptr(cg.x22, cg.x16));
+  cg.add(cg.x16, cg.x22, cg.x16);
+  cg.stlrb(cg.wzr, ptr(cg.x16));
   if (access_bytes > 1U) {
     EmitAddImmSafe(cg.x16, cg.x17, static_cast<std::int64_t>(access_bytes - 1U));
     cg.ubfx(cg.x16, cg.x16, 12U, 17U);
-    cg.strb(cg.wzr, ptr(cg.x22, cg.x16));
+    cg.add(cg.x16, cg.x22, cg.x16);
+    cg.stlrb(cg.wzr, ptr(cg.x16));
   }
 
   if (!hir::HasMemFlag(flags, hir::MemFlags::kKnownPhysicalDirect)) {
     cg.L(skip_dirty);
   }
+}
+
+void A64Emitter::EmitBumpReservationEpochAfterLse(const XReg& scratch_ptr) {
+  if (env_.reservation_table == nullptr) {
+    return;
+  }
+  CodeGenerator& cg = Asm();
+  // StripeIndex(guest_addr) == (translated_offset >> 7) & 0xFFF across ALL VA/physical mirrors
+  // (<0xA, 0xA, 0xC, and +0x1000-shifted 0xE). Bump ReservationGranule::epoch (+8) atomically
+  // via FEAT_LSE LDADDL X16, XZR, [scratch_ptr] (STADDL) so racing lwarx/stwcx. never misses an
+  // LSE update (C-12). Preserves x17 for EmitDirtyMarkAfterStore.
+  cg.ubfx(cg.x16, cg.x17, 7U, 12U);
+  EmitLoadImm64(scratch_ptr,
+                reinterpret_cast<std::uintptr_t>(env_.reservation_table->granules_raw()));
+  cg.add(scratch_ptr, scratch_ptr, cg.x16, LSL, 7U);
+  cg.add(scratch_ptr, scratch_ptr, 8U);
+  cg.movz(cg.x16, 1U);
+  cg.ldaddl(cg.x16, cg.xzr, ptr(scratch_ptr));
 }
 
 bool A64Emitter::EmitMemInstr(const hir::HIRInstr* instr) {
@@ -606,6 +628,7 @@ bool A64Emitter::EmitMemInstr(const hir::HIRInstr* instr) {
         if (be) {
           cg.rev(t_exp.X(), t_exp.X());
         }
+        EmitBumpReservationEpochAfterLse(t_ptr.X());
         EmitDirtyMarkAfterStore(ea_w, flags, 8U);
         CommitGpr(dst, t_exp.X());
       } else {
@@ -625,6 +648,7 @@ bool A64Emitter::EmitMemInstr(const hir::HIRInstr* instr) {
         if (be) {
           cg.rev(t_exp.W(), t_exp.W());
         }
+        EmitBumpReservationEpochAfterLse(t_ptr.X());
         EmitDirtyMarkAfterStore(ea_w, flags, 4U);
         CommitGpr32(dst, t_exp.W());
       }
@@ -652,11 +676,13 @@ bool A64Emitter::EmitMemInstr(const hir::HIRInstr* instr) {
         if (is_64) {
           const XReg delta = LoadGpr64(delta_val, t_delta.X());
           cg.ldaddal(delta, t_old.X(), ptr(t_ptr.X()));
+          EmitBumpReservationEpochAfterLse(t_ptr.X());
           EmitDirtyMarkAfterStore(ea_w, flags, 8U);
           CommitGpr(dst, t_old.X());
         } else {
           const WReg delta = LoadGpr32(delta_val, t_delta.W());
           cg.ldaddal(delta, t_old.W(), ptr(t_ptr.X()));
+          EmitBumpReservationEpochAfterLse(t_ptr.X());
           EmitDirtyMarkAfterStore(ea_w, flags, 4U);
           CommitGpr32(dst, t_old.W());
         }
@@ -676,6 +702,7 @@ bool A64Emitter::EmitMemInstr(const hir::HIRInstr* instr) {
           cg.cmp(t_old.X(), cg.x16);
           cg.b(NE, retry);
           cg.rev(t_old.X(), t_old.X());
+          EmitBumpReservationEpochAfterLse(t_ptr.X());
           EmitDirtyMarkAfterStore(ea_w, flags, 8U);
           CommitGpr(dst, t_old.X());
         } else {
@@ -690,6 +717,7 @@ bool A64Emitter::EmitMemInstr(const hir::HIRInstr* instr) {
           cg.cmp(t_old.W(), cg.w16);
           cg.b(NE, retry);
           cg.rev(t_old.W(), t_old.W());
+          EmitBumpReservationEpochAfterLse(t_ptr.X());
           EmitDirtyMarkAfterStore(ea_w, flags, 4U);
           CommitGpr32(dst, t_old.W());
         }
@@ -726,6 +754,7 @@ bool A64Emitter::EmitMemInstr(const hir::HIRInstr* instr) {
         if (be) {
           cg.rev(t_old.X(), t_old.X());
         }
+        EmitBumpReservationEpochAfterLse(t_ptr.X());
         EmitDirtyMarkAfterStore(ea_w, flags, 8U);
         CommitGpr(dst, t_old.X());
       } else {
@@ -740,6 +769,7 @@ bool A64Emitter::EmitMemInstr(const hir::HIRInstr* instr) {
         if (be) {
           cg.rev(t_old.W(), t_old.W());
         }
+        EmitBumpReservationEpochAfterLse(t_ptr.X());
         EmitDirtyMarkAfterStore(ea_w, flags, 4U);
         CommitGpr32(dst, t_old.W());
       }

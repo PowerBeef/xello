@@ -198,6 +198,53 @@ struct GuestDispatcherHeader {
 static_assert(sizeof(GuestDispatcherHeader) == 16U);
 static_assert(std::is_trivially_copyable_v<GuestDispatcherHeader>);
 
+// Authentic Xbox 360 X_LDR_DATA_TABLE_ENTRY layout pointed to by *XexExecutableModuleHandle
+// and returned by XexGetModuleHandle / XexLoadImage for loaded XEX2 modules.
+struct GuestLdrDataTableEntry {
+  base::be<std::uint32_t> in_load_order_flink;     // +0x00
+  base::be<std::uint32_t> in_load_order_blink;     // +0x04
+  base::be<std::uint32_t> in_closure_order_flink;  // +0x08
+  base::be<std::uint32_t> in_closure_order_blink;  // +0x0C
+  base::be<std::uint32_t> in_init_order_flink;     // +0x10
+  base::be<std::uint32_t> in_init_order_blink;     // +0x14
+  base::be<std::uint32_t> image_base;              // +0x18 (DllBase / ImageBase)
+  base::be<std::uint32_t> entry_point;             // +0x1C
+  base::be<std::uint32_t> size_of_full_image;      // +0x20
+  GuestUnicodeString full_dll_name;                // +0x24..+0x2B
+  GuestUnicodeString base_dll_name;                // +0x2C..+0x33
+  base::be<std::uint32_t> flags;                   // +0x34
+  base::be<std::uint32_t> size_of_nt_image;        // +0x38
+  base::be<std::uint16_t> load_count;              // +0x3C
+  base::be<std::uint16_t> tls_index;               // +0x3E
+  base::be<std::uint32_t> checksum;                // +0x40
+  base::be<std::uint32_t> time_date_stamp;         // +0x44
+  base::be<std::uint32_t> loaded_imports;          // +0x48
+  base::be<std::uint32_t> patch_information;       // +0x4C
+  base::be<std::uint32_t> reserved_50;             // +0x50
+  base::be<std::uint32_t> reserved_54;             // +0x54
+  base::be<std::uint32_t> xex_header_base;         // +0x58
+  std::uint8_t reserved_5c[0x64];                  // +0x5C..+0xBF
+};
+static_assert(sizeof(GuestLdrDataTableEntry) == 0xC0U);
+static_assert(std::is_standard_layout_v<GuestLdrDataTableEntry>);
+static_assert(std::is_trivially_copyable_v<GuestLdrDataTableEntry>);
+static_assert(offsetof(GuestLdrDataTableEntry, image_base) == 0x18U);
+static_assert(offsetof(GuestLdrDataTableEntry, entry_point) == 0x1CU);
+static_assert(offsetof(GuestLdrDataTableEntry, size_of_full_image) == 0x20U);
+static_assert(offsetof(GuestLdrDataTableEntry, full_dll_name) == 0x24U);
+static_assert(offsetof(GuestLdrDataTableEntry, base_dll_name) == 0x2CU);
+static_assert(offsetof(GuestLdrDataTableEntry, xex_header_base) == 0x58U);
+
+// Populates (or refreshes) the guest GuestLdrDataTableEntry for `mod` and returns its guest VA.
+[[nodiscard]] std::uint32_t EnsureModuleLdrEntry(KernelState& ks, XexModule* mod);
+
+// Synchronizes *XexExecutableModuleHandle, ExLoadedImageName, and ExLoadedCommandLine with
+// ks.executable_module().
+void SyncExecutableModuleHandle(KernelState& ks);
+
+// Refreshes the guest KeTimeStampBundle (system_time + interrupt_time) from GuestClock.
+void RefreshKeTimeStampBundle(KernelState& ks) noexcept;
+
 struct GuestRtlCriticalSection {
   GuestDispatcherHeader header;
   base::be<std::int32_t> lock_count;

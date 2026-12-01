@@ -5,6 +5,7 @@
 
 #include "xello/kernel/xobject.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -84,7 +85,7 @@ class XNotifyListener final : public XObject {
 
   std::uint64_t mask_ = 0ULL;
   std::uint32_t max_version_ = 0U;
-  bool registered_ = false;
+  std::atomic<bool> registered_{false};
   // Guarded by wait_coordinator().mutex().
   std::deque<XNotification> notifications_;
 };

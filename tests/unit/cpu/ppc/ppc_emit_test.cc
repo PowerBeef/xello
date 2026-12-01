@@ -285,11 +285,11 @@ TEST_CASE("PPC frontend achieves 100% PpcOpcode coverage with valid raw and opti
   }
 }
 
-TEST_CASE("PPC frontend annotates r1/r2/r13 stack/TOC/TLS accesses as kKnownVirtualLow",
+TEST_CASE("PPC frontend annotates r1/r13 stack/TLS accesses as kKnownVirtualLow (not r2/r7)",
           "[ppc][emit]") {
   // stwu r1, -0x40(r1)
   // lwz  r3, 0x10(r1)    -> kKnownVirtualLow | kBigEndian
-  // lwz  r4, 0x20(r2)    -> kKnownVirtualLow | kBigEndian
+  // lwz  r4, 0x20(r2)    -> kBigEndian ONLY (r2 may be reused as scratch / physical ptr; C-5!)
   // lwz  r5, 0x30(r13)   -> kKnownVirtualLow | kBigEndian
   // lwz  r6, 0x0(r7)     -> kBigEndian ONLY (r7 is unproven!)
   // stw  r3, 0x18(r1)    -> kKnownVirtualLow | kBigEndian
@@ -333,8 +333,8 @@ TEST_CASE("PPC frontend annotates r1/r2/r13 stack/TOC/TLS accesses as kKnownVirt
       }
     }
   }
-  CHECK(vlow_loads == 3U);
-  CHECK(unproven_loads == 1U);
+  CHECK(vlow_loads == 2U);
+  CHECK(unproven_loads == 2U);
   CHECK(vlow_stores == 2U);
 }
 

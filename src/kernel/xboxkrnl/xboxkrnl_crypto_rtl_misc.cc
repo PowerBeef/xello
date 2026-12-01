@@ -86,19 +86,68 @@ struct PrintfArgReader {
     if (use_va_list) {
       return std::bit_cast<double>(NextU64());
     }
+    // Xbox 360 PPC64 varargs ABI: every double consumes both an FPR slot (f1..f13) AND a GPR
+    // parameter slot (r3..r10 / stack), spilling past f13 to the stack slot.
+    const std::uint32_t gp_idx = next_gp_arg++;
     const std::uint32_t fp_idx = next_fp_arg++;
-    return ArgF64(*ctx, fp_idx);
+    if (fp_idx < 13U) {
+      return ArgF64(*ctx, fp_idx);
+    }
+    const std::uint64_t bits = (mem != nullptr && mem->IsInitialized()) ? ArgU64(*mem, *ctx, gp_idx)
+                                                                        : ArgU64(*ctx, gp_idx);
+    return std::bit_cast<double>(bits);
   }
 };
 
-[[nodiscard]] std::string FormatGuestPrintfInternal(const memory::Memory& mem,
-                                                    std::uint32_t fmt_guest_ptr,
-                                                    PrintfArgReader& reader) {
-  if (!mem.IsInitialized() || fmt_guest_ptr == 0U) {
+[[nodiscard]] bool IsGuestRangeMapped(const memory::Memory& mem, std::uint32_t guest_addr,
+                                      std::uint32_t size) noexcept {
+  if (!mem.IsInitialized() || size == 0U) {
+    return false;
+  }
+  const std::uint64_t end =
+      static_cast<std::uint64_t>(guest_addr) + static_cast<std::uint64_t>(size);
+  if (end > 0x100000000ULL) {
+    return false;
+  }
+  std::uint64_t page = static_cast<std::uint64_t>(guest_addr) & ~0xFFFULL;
+  while (page < end) {
+    if (mem.shadow_page_table().LoadAddress(static_cast<std::uint32_t>(page)).Access() ==
+        memory::PageAccess::kNoAccess) {
+      return false;
+    }
+    page += memory::guest_page_size_4k;
+  }
+  return true;
+}
+
+[[nodiscard]] std::string ReadGuestUtf16AsNarrow(const memory::Memory& mem,
+                                                 std::uint32_t guest_addr,
+                                                 std::size_t max_chars = 1024U) {
+  if (!mem.IsInitialized() || guest_addr == 0U) {
+    return {};
+  }
+  std::string out;
+  for (std::size_t i = 0U; i < max_chars; ++i) {
+    const std::uint32_t addr = guest_addr + static_cast<std::uint32_t>(i * 2U);
+    if (!IsGuestRangeMapped(mem, addr, 2U)) {
+      break;
+    }
+    const auto cu = mem.Read<std::uint16_t>(addr);
+    if (cu == 0U) {
+      break;
+    }
+    out.push_back((cu < 0x100U) ? static_cast<char>(cu & 0xFFU) : '?');
+  }
+  return out;
+}
+
+[[nodiscard]] std::string FormatGuestPrintfFromString(const memory::Memory& mem,
+                                                      std::string_view fmt, PrintfArgReader& reader,
+                                                      bool is_wide_fmt = false) {
+  if (!mem.IsInitialized() || fmt.empty()) {
     return {};
   }
 
-  const std::string fmt = ReadGuestString(mem, fmt_guest_ptr, 2048U);
   std::string out;
   out.reserve(fmt.size() + 32U);
 
@@ -213,9 +262,16 @@ struct PrintfArgReader {
         out.push_back(ch);
         break;
       }
-      case 's': {
+      case 's':
+      case 'S': {
         const std::uint32_t str_ptr = reader.NextU32();
-        const std::string s = (str_ptr != 0U) ? ReadGuestString(mem, str_ptr, 1024U) : "(null)";
+        const bool read_wide =
+            (conv == 's') ? (is_wide_fmt ? !is_short : (long_count >= 1)) : (!is_wide_fmt);
+        std::string s = "(null)";
+        if (str_ptr != 0U) {
+          s = read_wide ? ReadGuestUtf16AsNarrow(mem, str_ptr, 1024U)
+                        : ReadGuestString(mem, str_ptr, 1024U);
+        }
         spec.push_back('s');
         const int needed = std::snprintf(nullptr, 0U, spec.c_str(), s.c_str());
         if (needed > 0) {
@@ -246,6 +302,16 @@ struct PrintfArgReader {
   }
 
   return out;
+}
+
+[[nodiscard]] std::string FormatGuestPrintfInternal(const memory::Memory& mem,
+                                                    std::uint32_t fmt_guest_ptr,
+                                                    PrintfArgReader& reader) {
+  if (!mem.IsInitialized() || fmt_guest_ptr == 0U) {
+    return {};
+  }
+  const std::string fmt = ReadGuestString(mem, fmt_guest_ptr, 2048U);
+  return FormatGuestPrintfFromString(mem, fmt, reader, /*is_wide_fmt=*/false);
 }
 
 // ============================================================================
@@ -442,9 +508,12 @@ void CivilFromDays(std::int64_t z, std::int32_t* out_y, std::uint32_t* out_m,
       return ks.executable_module();
     }
   }
-  if (ks.executable_module() != nullptr &&
-      module_handle == ks.executable_module()->base_address()) {
-    return ks.executable_module();
+  if (XexModule* exe = ks.executable_module();
+      exe != nullptr &&
+      (module_handle == exe->base_address() ||
+       (exe->xex_header_guest_addr() != 0U && module_handle == exe->xex_header_guest_addr()) ||
+       (exe->ldr_entry_guest_addr() != 0U && module_handle == exe->ldr_entry_guest_addr()))) {
+    return exe;
   }
 
   std::string mod_name;
@@ -458,12 +527,66 @@ void CivilFromDays(std::int64_t z, std::int32_t* out_y, std::uint32_t* out_m,
   if (!mod_name.empty()) {
     return ks.module_manager().FindModule(mod_name);
   }
-  for (const auto& mod : ks.module_manager().modules()) {
-    if (mod->base_address() == module_handle) {
-      return mod.get();
+  for (XexModule* mod : ks.module_manager().SnapshotModules()) {
+    if (mod != nullptr &&
+        (mod->base_address() == module_handle ||
+         (mod->xex_header_guest_addr() != 0U && mod->xex_header_guest_addr() == module_handle) ||
+         (mod->ldr_entry_guest_addr() != 0U && mod->ldr_entry_guest_addr() == module_handle))) {
+      return mod;
     }
   }
-  return ks.executable_module();
+  return nullptr;
+}
+
+// Reads an optional header field directly from a mapped guest XEX2 header ("XEX2" magic at
+// `header_base`). Follows authentic retail Xbox 360 RtlImageXexHeaderField semantics:
+//   - (key & 0xFF) == 0x00: returns inline 32-bit value `opt.value`
+//   - (key & 0xFF) == 0x01: returns guest VA of the 4-byte BE inline value (`header_base + 24 + i*8
+//   + 4`)
+//   - (key & 0xFF) >= 0x02: returns guest VA `header_base + opt.value` (bounds-checked)
+[[nodiscard]] std::optional<std::uint32_t> ReadMappedXexHeaderField(const memory::Memory& mem,
+                                                                    std::uint32_t header_base,
+                                                                    std::uint32_t field_key) {
+  if (header_base == 0U || !IsGuestRangeMapped(mem, header_base, sizeof(Xex2RawHeader))) {
+    return std::nullopt;
+  }
+  if (mem.Read<std::uint32_t>(header_base) != kXex2Magic) {
+    return std::nullopt;
+  }
+  const auto pe_data_offset = mem.Read<std::uint32_t>(header_base + 8U);
+  const auto opt_count = mem.Read<std::uint32_t>(header_base + 20U);
+  if (opt_count > 1024U) {
+    return 0U;
+  }
+  const std::uint32_t table_bytes = opt_count * 8U;
+  if (!IsGuestRangeMapped(mem, header_base + 24U, table_bytes)) {
+    return 0U;
+  }
+
+  for (std::uint32_t i = 0U; i < opt_count; ++i) {
+    const std::uint32_t entry_va = header_base + 24U + (i * 8U);
+    const auto key = mem.Read<std::uint32_t>(entry_va);
+    if (key != field_key) {
+      continue;
+    }
+    const auto value = mem.Read<std::uint32_t>(entry_va + 4U);
+    const std::uint32_t size_tag = field_key & 0xFFU;
+    if (size_tag == 0U) {
+      return value;
+    }
+    if (size_tag == 1U) {
+      return entry_va + 4U;
+    }
+    if (value == 0U || (pe_data_offset != 0U && value >= pe_data_offset)) {
+      return 0U;
+    }
+    const std::uint32_t field_va = header_base + value;
+    if (field_va < header_base || !IsGuestRangeMapped(mem, field_va, 4U)) {
+      return 0U;
+    }
+    return field_va;
+  }
+  return 0U;
 }
 
 }  // namespace
@@ -529,22 +652,7 @@ void XexLoadImage(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     return;
   }
 
-  const auto state = GetXboxkrnlState(ks);
-  std::uint32_t handle = 0U;
-  {
-    std::scoped_lock lock(state->misc_mutex);
-    const std::string key = ExportResolver::NormalizeLibraryName(mod->name());
-    if (const auto it = state->module_name_to_handle.find(key);
-        it != state->module_name_to_handle.end()) {
-      handle = it->second;
-    } else {
-      handle = state->next_module_handle;
-      state->next_module_handle += 0x10U;
-      state->module_name_to_handle[key] = handle;
-      state->module_handle_to_name[handle] = mod->name();
-    }
-  }
-
+  const std::uint32_t handle = EnsureModuleLdrEntry(ks, mod);
   if (out_handle_ptr != 0U) {
     mem->Write<std::uint32_t>(out_handle_ptr, handle);
   }
@@ -567,10 +675,13 @@ void XexGetModuleHandle(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 
   const auto state = GetXboxkrnlState(ks);
   if (name_ptr == 0U) {
-    const std::uint32_t exe_handle =
-        (ks.executable_module() != nullptr && ks.executable_module()->base_address() != 0U)
-            ? ks.executable_module()->base_address()
-            : state->vars.xex_executable_module_handle;
+    std::uint32_t exe_handle = 0U;
+    if (ks.executable_module() != nullptr) {
+      exe_handle = EnsureModuleLdrEntry(ks, ks.executable_module());
+    }
+    if (exe_handle == 0U && state->vars.xex_executable_module_handle != 0U) {
+      exe_handle = mem->Read<std::uint32_t>(state->vars.xex_executable_module_handle);
+    }
     mem->Write<std::uint32_t>(out_handle_ptr, exe_handle);
     ReturnStatus(ctx, x_status_success);
     return;
@@ -595,27 +706,17 @@ void XexGetModuleHandle(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   }
 
   XexModule* mod = ks.module_manager().FindModule(name);
+  if (mod == nullptr && ks.executable_module() != nullptr &&
+      ExportResolver::NormalizeLibraryName(ks.executable_module()->name()) == norm) {
+    mod = ks.executable_module();
+  }
   if (mod == nullptr) {
     mem->Write<std::uint32_t>(out_handle_ptr, 0U);
     ReturnStatus(ctx, x_status_not_found);
     return;
   }
 
-  std::uint32_t handle = 0U;
-  {
-    std::scoped_lock lock(state->misc_mutex);
-    const std::string key = ExportResolver::NormalizeLibraryName(mod->name());
-    if (const auto it = state->module_name_to_handle.find(key);
-        it != state->module_name_to_handle.end()) {
-      handle = it->second;
-    } else {
-      handle = state->next_module_handle;
-      state->next_module_handle += 0x10U;
-      state->module_name_to_handle[key] = handle;
-      state->module_handle_to_name[handle] = mod->name();
-    }
-  }
-
+  const std::uint32_t handle = EnsureModuleLdrEntry(ks, mod);
   mem->Write<std::uint32_t>(out_handle_ptr, handle);
   ReturnStatus(ctx, x_status_success);
 }
@@ -735,11 +836,8 @@ void XexPcToFileHeader(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t out_header_ptr = ArgGuestAddr(ctx, 1U);
 
   std::uint32_t base = 0U;
-  for (const auto& mod : ks.module_manager().modules()) {
-    if (mod->ContainsGuestAddress(pc)) {
-      base = mod->base_address();
-      break;
-    }
+  if (XexModule* mod = ks.module_manager().FindModuleContainingAddress(pc); mod != nullptr) {
+    base = mod->base_address();
   }
   if (base == 0U && ks.executable_module() != nullptr &&
       ks.executable_module()->ContainsGuestAddress(pc)) {
@@ -1213,12 +1311,36 @@ void RtlImageXexHeaderField(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t header_base = ArgGuestAddr(ctx, 0U);
   const std::uint32_t field_key = ArgU32(ctx, 1U);
 
+  // 1. Direct XEX2 header pointer in guest RAM (authentic Xbox 360 call pattern from
+  //    X_LDR_DATA_TABLE_ENTRY::XexHeaderBase or XexLoadImageHeaders buffer).
+  if (header_base != 0U && mem != nullptr && mem->IsInitialized()) {
+    if (const std::optional<std::uint32_t> direct =
+            ReadMappedXexHeaderField(*mem, header_base, field_key);
+        direct.has_value()) {
+      ReturnU32(ctx, *direct);
+      return;
+    }
+  }
+
+  // 2. Resolve module handle / LDR entry / image base (no fallback for unknown handles!).
   const XexModule* mod = ResolveModuleByHandle(ks, header_base);
   if (mod == nullptr) {
     ReturnU32(ctx, 0U);
     return;
   }
 
+  if (mem != nullptr && mem->IsInitialized() && mod->xex_header_guest_addr() != 0U) {
+    if (const std::optional<std::uint32_t> mapped =
+            ReadMappedXexHeaderField(*mem, mod->xex_header_guest_addr(), field_key);
+        mapped.has_value()) {
+      ReturnU32(ctx, *mapped);
+      return;
+    }
+  }
+
+  // 3. Fallback when raw XEX2 header was not mapped into guest RAM: serve cached kernel-heap
+  //    copies for known structs and inline values ONLY (never return raw file offsets as
+  //    pointers!).
   const Xex2ParsedHeaders& hdrs = mod->headers();
   const auto key_enum = static_cast<Xex2OptHeaderKey>(field_key);
 
@@ -1276,7 +1398,11 @@ void RtlImageXexHeaderField(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 
   for (const Xex2OptHeader& opt : hdrs.opt_headers) {
     if (opt.key == field_key) {
-      ReturnU32(ctx, opt.value);
+      if ((field_key & 0xFFU) == 0U) {
+        ReturnU32(ctx, opt.value);
+      } else {
+        ReturnU32(ctx, 0U);
+      }
       return;
     }
   }
@@ -1558,9 +1684,18 @@ void XeCryptShaUpdate(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 
   GuestXeCryptShaState s{};
   mem->CopyFromGuest(&s, state_ptr, sizeof(s));
-  std::vector<std::uint8_t> buf(inp_size);
-  mem->CopyFromGuest(buf.data(), inp_ptr, inp_size);
-  Sha1UpdateGuest(s, buf.data(), buf.size());
+  constexpr std::uint32_t k_chunk_bytes = 64U * 1024U;
+  std::array<std::uint8_t, k_chunk_bytes> chunk{};
+  std::uint32_t offset = 0U;
+  while (offset < inp_size) {
+    const std::uint32_t step = std::min(k_chunk_bytes, inp_size - offset);
+    if (!IsGuestRangeMapped(*mem, inp_ptr + offset, step)) {
+      break;
+    }
+    mem->CopyFromGuest(chunk.data(), inp_ptr + offset, step);
+    Sha1UpdateGuest(s, chunk.data(), step);
+    offset += step;
+  }
   mem->CopyToGuest(state_ptr, &s, sizeof(s));
   ReturnU32(ctx, 0U);
 }
@@ -1912,13 +2047,11 @@ void RtlCompareStringN(KernelState& ks, cpu::ppc::PPCContext& ctx) {
       cb = static_cast<unsigned char>(std::toupper(cb));
     }
     if (ca != cb) {
-      ReturnU32(ctx, static_cast<std::uint32_t>(static_cast<std::int32_t>(ca) -
-                                                static_cast<std::int32_t>(cb)));
+      ReturnS32(ctx, static_cast<std::int32_t>(ca) - static_cast<std::int32_t>(cb));
       return;
     }
   }
-  ReturnU32(ctx, static_cast<std::uint32_t>(static_cast<std::int32_t>(a.size()) -
-                                            static_cast<std::int32_t>(b.size())));
+  ReturnS32(ctx, static_cast<std::int32_t>(a.size()) - static_cast<std::int32_t>(b.size()));
 }
 
 void RtlUpcaseUnicodeChar(KernelState& /*ks*/, cpu::ppc::PPCContext& ctx) {
@@ -1940,7 +2073,7 @@ constexpr std::uint32_t k_exception_target_unwind = 0x00000020U;
 constexpr std::uint32_t k_status_unwind = 0xC0000027U;
 constexpr std::uint32_t k_max_unwind_frames = 256U;
 constexpr std::uint32_t k_max_single_frame_bytes = 16U * 1024U * 1024U;
-constexpr std::uint32_t k_guest_ppc_context_bytes = 0x220U;
+constexpr std::uint32_t k_guest_ppc_context_bytes = 0x228U;
 constexpr std::uint32_t k_guest_exception_record_bytes = 0x50U;
 constexpr std::uint32_t k_guest_dispatcher_context_bytes = 0x20U;
 
@@ -1960,10 +2093,8 @@ constexpr std::uint32_t k_guest_dispatcher_context_bytes = 0x20U;
   if (ks.hle_dispatcher().IsThunkAddress(addr)) {
     return true;
   }
-  for (const auto& mod : ks.module_manager().modules()) {
-    if (mod->ContainsGuestAddress(addr)) {
-      return true;
-    }
+  if (ks.module_manager().FindModuleContainingAddress(addr) != nullptr) {
+    return true;
   }
   if (const XexModule* exe = ks.executable_module();
       exe != nullptr && exe->ContainsGuestAddress(addr)) {
@@ -1992,8 +2123,8 @@ constexpr std::uint32_t k_guest_dispatcher_context_bytes = 0x20U;
     return nullptr;
   };
 
-  for (const auto& mod : ks.module_manager().modules()) {
-    if (const PdataFunction* hit = search_mod(mod.get()); hit != nullptr) {
+  if (const XexModule* mod = ks.module_manager().FindModuleContainingAddress(pc); mod != nullptr) {
+    if (const PdataFunction* hit = search_mod(mod); hit != nullptr) {
       return hit;
     }
   }
@@ -2087,7 +2218,8 @@ void RestoreCalleeSavedRegistersFromProlog(const memory::Memory& mem, const Pdat
 void WriteGuestPpcContextRecord(memory::Memory& mem, std::uint32_t dst_ptr,
                                 const cpu::ppc::PPCContext& ctx, std::uint32_t pc) {
   // Xbox 360 PPC CONTEXT layout: flags (+0x00), msr (+0x04), iar (+0x08), lr (+0x0C),
-  // ctr (+0x10), cr (+0x14), xer (+0x18), gpr[0..31] (+0x20, 8 bytes each), fpr[0..31] (+0x120).
+  // ctr (+0x10), cr (+0x14), xer (+0x18), gpr[0..31] (+0x20, 8 B each), fpscr (+0x120, 8 B),
+  // fpr[0..31] (+0x128, 8 B each -> total 0x228 B).
   mem.Write<std::uint32_t>(dst_ptr + 0x00U, 0x00000007U);
   mem.Write<std::uint32_t>(dst_ptr + 0x08U, pc);
   mem.Write<std::uint32_t>(dst_ptr + 0x0CU, static_cast<std::uint32_t>(ctx.lr));
@@ -2106,8 +2238,9 @@ void WriteGuestPpcContextRecord(memory::Memory& mem, std::uint32_t dst_ptr,
   for (std::uint32_t i = 0U; i < 32U; ++i) {
     mem.Write<std::uint64_t>(dst_ptr + 0x20U + (i * 8U), ctx.r[i]);
   }
+  mem.Write<std::uint64_t>(dst_ptr + 0x120U, static_cast<std::uint64_t>(ctx.fpscr));
   for (std::uint32_t i = 0U; i < 32U; ++i) {
-    mem.Write<std::uint64_t>(dst_ptr + 0x120U + (i * 8U), std::bit_cast<std::uint64_t>(ctx.f[i]));
+    mem.Write<std::uint64_t>(dst_ptr + 0x128U + (i * 8U), std::bit_cast<std::uint64_t>(ctx.f[i]));
   }
 }
 
@@ -2197,10 +2330,82 @@ void RtlRaiseException(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   memory::Memory* mem = ks.memory();
   const std::uint32_t record_ptr = ArgGuestAddr(ctx, 0U);
   std::uint32_t code = 0U;
-  if (mem != nullptr && mem->IsInitialized() && record_ptr != 0U) {
+  if (mem != nullptr && mem->IsInitialized() && record_ptr != 0U &&
+      IsGuestRangeMapped(*mem, record_ptr, 4U)) {
     code = mem->Read<std::uint32_t>(record_ptr);
   }
   XELLO_LOG_WARN(base::LogCategory::kKernel, "Guest RtlRaiseException(code=0x{:08X})", code);
+
+  if (mem == nullptr || !mem->IsInitialized() || record_ptr == 0U) {
+    ReturnU32(ctx, 0U);
+    return;
+  }
+
+  // Walk .pdata frames to dispatch SEH / C++ exception handlers before giving up.
+  ScopedKernelAlloc guest_ctx_alloc(&ks, k_guest_ppc_context_bytes);
+  ScopedKernelAlloc disp_ctx_alloc(&ks, k_guest_dispatcher_context_bytes);
+  ScopedKernelAlloc rt_fn_alloc(&ks, 8U, 4U);
+
+  auto frame_sp = static_cast<std::uint32_t>(ctx.r[1]);
+  auto control_pc = static_cast<std::uint32_t>(ctx.lr);
+  std::uint32_t frames_walked = 0U;
+  bool handled = false;
+
+  while (frames_walked < k_max_unwind_frames && IsValidGuestStackAddress(*mem, frame_sp)) {
+    const auto caller_sp = mem->Read<std::uint32_t>(frame_sp);
+    if (caller_sp <= frame_sp || (caller_sp - frame_sp) > k_max_single_frame_bytes ||
+        !IsValidGuestStackAddress(*mem, caller_sp)) {
+      break;
+    }
+    const std::uint32_t saved_lr = ReadSavedLrFromGuestFrame(ks, *mem, caller_sp);
+    const XexModule* owning_mod = nullptr;
+    const PdataFunction* fn =
+        (control_pc != 0U) ? FindPdataEntry(ks, control_pc, &owning_mod) : nullptr;
+    if (fn != nullptr && fn->has_exception_handler && fn->begin_address >= 8U &&
+        mem->shadow_page_table().LoadAddress(fn->begin_address - 8U).IsAllocated()) {
+      const auto handler_addr = mem->Read<std::uint32_t>(fn->begin_address - 8U);
+      const auto handler_data = mem->Read<std::uint32_t>(fn->begin_address - 4U);
+      if (handler_addr != 0U && IsValidGuestCodeAddress(ks, *mem, handler_addr)) {
+        if (guest_ctx_alloc.addr != 0U) {
+          WriteGuestPpcContextRecord(*mem, guest_ctx_alloc.addr, ctx, control_pc);
+        }
+        if (rt_fn_alloc.addr != 0U) {
+          mem->Write<std::uint32_t>(rt_fn_alloc.addr + 0x00U, fn->begin_address);
+          const std::uint32_t packed_meta =
+              (static_cast<std::uint32_t>(fn->prolog_length_insns) & 0xFFU) |
+              ((fn->function_length_insns & 0x3FFFFFU) << 8U) | (fn->is_32bit ? (1U << 30U) : 0U) |
+              (fn->has_exception_handler ? (1U << 31U) : 0U);
+          mem->Write<std::uint32_t>(rt_fn_alloc.addr + 0x04U, packed_meta);
+        }
+        if (disp_ctx_alloc.addr != 0U) {
+          mem->Write<std::uint32_t>(disp_ctx_alloc.addr + 0x00U, control_pc);
+          mem->Write<std::uint32_t>(disp_ctx_alloc.addr + 0x04U, rt_fn_alloc.addr);
+          mem->Write<std::uint32_t>(disp_ctx_alloc.addr + 0x08U, frame_sp);
+          mem->Write<std::uint32_t>(disp_ctx_alloc.addr + 0x0CU, guest_ctx_alloc.addr);
+          mem->Write<std::uint32_t>(disp_ctx_alloc.addr + 0x10U, handler_data);
+          mem->Write<std::uint32_t>(disp_ctx_alloc.addr + 0x14U,
+                                    (owning_mod != nullptr) ? owning_mod->base_address() : 0U);
+        }
+        const std::uint32_t disp_res = InvokeGuestUnwindHandler(
+            ks, ctx, handler_addr, record_ptr, frame_sp, guest_ctx_alloc.addr, disp_ctx_alloc.addr);
+        if (disp_res == 0U) {  // ExceptionContinueExecution
+          handled = true;
+          break;
+        }
+      }
+    }
+    frame_sp = caller_sp;
+    if (saved_lr != 0U) {
+      control_pc = saved_lr;
+    }
+    ++frames_walked;
+  }
+
+  if (!handled) {
+    if (XThread* cur = XThread::GetCurrentThread(); cur != nullptr && frames_walked > 0U) {
+      cur->Terminate(code);
+    }
+  }
   ReturnU32(ctx, 0U);
 }
 
@@ -2349,25 +2554,15 @@ void RtlSnwprintf(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     return;
   }
 
-  // Read UTF-16BE format string into ASCII temporary buffer and reuse FormatGuestPrintf.
-  std::string narrow_fmt;
-  for (std::uint32_t i = 0U; i < 1024U; ++i) {
-    const auto ch = mem->Read<std::uint16_t>(fmt_ptr + (i * 2U));
-    if (ch == 0U) {
-      break;
-    }
-    narrow_fmt.push_back(static_cast<char>(ch & 0xFFU));
-  }
-  const std::uint32_t tmp_va =
-      ks.AllocateKernelMemory(static_cast<std::uint32_t>(narrow_fmt.size() + 1U), 4U);
-  std::string formatted;
-  if (tmp_va != 0U) {
-    (void)WriteGuestString(*mem, tmp_va, narrow_fmt, narrow_fmt.size() + 1U);
-    formatted = FormatGuestPrintf(*mem, ctx, tmp_va, 3U);
-    ks.FreeKernelMemory(tmp_va);
-  } else {
-    formatted = narrow_fmt;
-  }
+  const std::string narrow_fmt = ReadGuestUtf16AsNarrow(*mem, fmt_ptr, 1024U);
+  PrintfArgReader reader{};
+  reader.mem = mem;
+  reader.ctx = &ctx;
+  reader.next_gp_arg = 3U;
+  reader.next_fp_arg = 0U;
+  reader.use_va_list = false;
+  const std::string formatted =
+      FormatGuestPrintfFromString(*mem, narrow_fmt, reader, /*is_wide_fmt=*/true);
 
   const std::uint32_t to_write =
       std::min<std::uint32_t>(static_cast<std::uint32_t>(formatted.size()), max_chars - 1U);
@@ -2383,19 +2578,41 @@ void RtlVswprintf(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   memory::Memory* mem = ks.memory();
   const std::uint32_t dst_ptr = ArgGuestAddr(ctx, 0U);
   const std::uint32_t fmt_ptr = ArgGuestAddr(ctx, 1U);
+  const std::uint32_t va_ptr = ArgGuestAddr(ctx, 2U);
   if (mem == nullptr || !mem->IsInitialized() || dst_ptr == 0U || fmt_ptr == 0U) {
     ReturnU32(ctx, 0U);
     return;
   }
-  std::uint32_t count = 0U;
-  for (; count < 1023U; ++count) {
-    const auto ch = mem->Read<std::uint16_t>(fmt_ptr + (count * 2U));
-    mem->Write<std::uint16_t>(dst_ptr + (count * 2U), ch);
-    if (ch == 0U) {
-      break;
+  if (va_ptr == 0U) {
+    std::uint32_t count = 0U;
+    for (; count < 1023U; ++count) {
+      const auto ch = mem->Read<std::uint16_t>(fmt_ptr + (count * 2U));
+      mem->Write<std::uint16_t>(dst_ptr + (count * 2U), ch);
+      if (ch == 0U) {
+        break;
+      }
     }
+    ReturnU32(ctx, count);
+    return;
   }
-  ReturnU32(ctx, count);
+
+  const std::string narrow_fmt = ReadGuestUtf16AsNarrow(*mem, fmt_ptr, 1024U);
+  PrintfArgReader reader{};
+  reader.mem = mem;
+  reader.ctx = &ctx;
+  reader.va_list_guest_ptr = va_ptr;
+  reader.use_va_list = true;
+  const std::string formatted =
+      FormatGuestPrintfFromString(*mem, narrow_fmt, reader, /*is_wide_fmt=*/true);
+
+  const std::uint32_t to_write =
+      std::min<std::uint32_t>(static_cast<std::uint32_t>(formatted.size()), 1023U);
+  for (std::uint32_t i = 0U; i < to_write; ++i) {
+    mem->Write<std::uint16_t>(dst_ptr + (i * 2U),
+                              static_cast<std::uint16_t>(static_cast<unsigned char>(formatted[i])));
+  }
+  mem->Write<std::uint16_t>(dst_ptr + (to_write * 2U), 0U);
+  ReturnU32(ctx, to_write);
 }
 
 void XexLoadImageHeaders(KernelState& ks, cpu::ppc::PPCContext& ctx) {
@@ -2405,8 +2622,10 @@ void XexLoadImageHeaders(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t out_ptr = ArgGuestAddr(ctx, 1U);
   const std::uint32_t out_size = ArgU32(ctx, 2U);
 
+  constexpr std::uint32_t k_max_xex_header_read = 16U * 1024U * 1024U;
   if (mem == nullptr || !mem->IsInitialized() || vfs == nullptr || path_ptr == 0U ||
-      out_ptr == 0U || out_size == 0U) {
+      out_ptr == 0U || out_size == 0U || out_size > k_max_xex_header_read ||
+      !IsGuestRangeMapped(*mem, out_ptr, out_size)) {
     ReturnStatus(ctx, x_status_invalid_parameter);
     return;
   }
@@ -2421,15 +2640,26 @@ void XexLoadImageHeaders(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     ReturnStatus(ctx, x_status_unsuccessful);
     return;
   }
-  std::vector<std::byte> buf(out_size);
-  std::size_t read_bytes = 0U;
-  const vfs::VfsStatus st = file->ReadSync(buf, 0U, &read_bytes);
-  if (st != vfs::VfsStatus::kSuccess) {
-    ReturnStatus(ctx, x_status_unsuccessful);
-    return;
-  }
-  if (read_bytes > 0U) {
-    mem->CopyToGuest(out_ptr, buf.data(), read_bytes);
+  constexpr std::uint32_t k_chunk_bytes = 64U * 1024U;
+  std::array<std::byte, k_chunk_bytes> chunk{};
+  std::uint32_t total_copied = 0U;
+  while (total_copied < out_size) {
+    const std::uint32_t step = std::min(k_chunk_bytes, out_size - total_copied);
+    std::size_t read_bytes = 0U;
+    const vfs::VfsStatus st =
+        file->ReadSync(std::span<std::byte>(chunk.data(), step), total_copied, &read_bytes);
+    if (st != vfs::VfsStatus::kSuccess) {
+      ReturnStatus(ctx, x_status_unsuccessful);
+      return;
+    }
+    if (read_bytes == 0U) {
+      break;
+    }
+    mem->CopyToGuest(out_ptr + total_copied, chunk.data(), read_bytes);
+    total_copied += static_cast<std::uint32_t>(read_bytes);
+    if (read_bytes < step) {
+      break;
+    }
   }
   ReturnStatus(ctx, x_status_success);
 }

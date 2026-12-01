@@ -25,6 +25,7 @@
 #include <iomanip>
 #include <limits>
 #include <mach/mach.h>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <thread>
@@ -1107,6 +1108,10 @@ struct PlaytestLaunchTarget {
     fs::create_directories(run_config.output_dir / "frames", ec);
   }
 
+  // Allocate SwapTelemetryTracker BEFORE Emulator and share ownership with the frame-present
+  // callback so stack unwinding on any early return or exception can never cause a tracker UAF.
+  auto tracker = std::make_shared<SwapTelemetryTracker>();
+
   Emulator emulator;
   if (!emulator.Initialize(emu_config)) {
     report.boot.ok = false;
@@ -1122,21 +1127,81 @@ struct PlaytestLaunchTarget {
     return report;
   }
 
-  SwapTelemetryTracker tracker;
+  class FramePresentCallbackGuard {
+   public:
+    explicit FramePresentCallbackGuard(gpu::metal4::Metal4GraphicsSystem* gfx) noexcept
+        : gfx_(gfx) {}
+    ~FramePresentCallbackGuard() { Reset(); }
+    FramePresentCallbackGuard(const FramePresentCallbackGuard&) = delete;
+    FramePresentCallbackGuard& operator=(const FramePresentCallbackGuard&) = delete;
+    FramePresentCallbackGuard(FramePresentCallbackGuard&&) = delete;
+    FramePresentCallbackGuard& operator=(FramePresentCallbackGuard&&) = delete;
+
+    void Reset() noexcept {
+      if (gfx_ != nullptr) {
+        try {
+          gfx_->SetFramePresentCallback(nullptr);
+        } catch (...) {
+          std::fputs("PlaytestHarness::FramePresentCallbackGuard caught exception during Reset()\n",
+                     stderr);
+        }
+        gfx_ = nullptr;
+      }
+    }
+
+   private:
+    gpu::metal4::Metal4GraphicsSystem* gfx_ = nullptr;
+  };
+
   auto* metal4_gfx = dynamic_cast<gpu::metal4::Metal4GraphicsSystem*>(emulator.graphics_system());
   if (metal4_gfx != nullptr) {
     metal4_gfx->SetFramePresentCallback(
-        [&tracker](std::uint32_t /*w*/, std::uint32_t /*h*/, std::uint64_t swap_count) {
-          tracker.RecordSwapEvent(swap_count, xello::base::QueryHostUptimeNs());
+        [tracker](std::uint32_t /*w*/, std::uint32_t /*h*/, std::uint64_t swap_count) {
+          tracker->RecordSwapEvent(swap_count, xello::base::QueryHostUptimeNs());
         });
   }
+  FramePresentCallbackGuard frame_callback_guard(metal4_gfx);
 
-  // Launch the title on a worker thread so the playtest harness can synchronously inject
-  // virtual controller states, read back rendered frames, and assert live telemetry.
+  // Launch the title on an RAII-guarded worker thread so the playtest harness can synchronously
+  // inject virtual controller states, read back rendered frames, and assert live telemetry without
+  // risking std::terminate() on exception or early return.
+  class LaunchThreadGuard {
+   public:
+    LaunchThreadGuard(Emulator* emu, std::atomic<bool>* finished, std::thread&& worker) noexcept
+        : emu_(emu), finished_(finished), thread_(std::move(worker)) {}
+    ~LaunchThreadGuard() { StopAndJoin(); }
+    LaunchThreadGuard(const LaunchThreadGuard&) = delete;
+    LaunchThreadGuard& operator=(const LaunchThreadGuard&) = delete;
+    LaunchThreadGuard(LaunchThreadGuard&&) = delete;
+    LaunchThreadGuard& operator=(LaunchThreadGuard&&) = delete;
+
+    void StopAndJoin() noexcept {
+      try {
+        if (finished_ != nullptr && !finished_->load(std::memory_order_acquire) &&
+            emu_ != nullptr) {
+          if (auto* ks = emu_->kernel_state(); ks != nullptr) {
+            ks->RequestTitleTermination(0U);
+          }
+        }
+        if (thread_.joinable()) {
+          thread_.join();
+        }
+      } catch (...) {
+        std::fputs("PlaytestHarness::LaunchThreadGuard caught exception during StopAndJoin()\n",
+                   stderr);
+      }
+    }
+
+   private:
+    Emulator* emu_ = nullptr;
+    std::atomic<bool>* finished_ = nullptr;
+    std::thread thread_;
+  };
+
   std::atomic<bool> launch_finished{false};
   BootReport boot_report{};
   const std::uint32_t emulator_timeout_ms = max_ms + 1500U;
-  std::thread launch_thread([&]() {
+  LaunchThreadGuard launch_guard(&emulator, &launch_finished, std::thread([&]() {
     if (target.is_buffer) {
       boot_report =
           emulator.LaunchXexBuffer(target.module_name, target.xex_bytes, emulator_timeout_ms);
@@ -1144,7 +1209,7 @@ struct PlaytestLaunchTarget {
       boot_report = emulator.LaunchTitle(target.title_path, emulator_timeout_ms);
     }
     launch_finished.store(true, std::memory_order_release);
-  });
+  }));
 
   const auto session_deadline = session_t0 + std::chrono::milliseconds(max_ms);
 
@@ -1154,7 +1219,7 @@ struct PlaytestLaunchTarget {
         std::min(session_deadline, session_t0 + std::chrono::milliseconds(2000));
     while (!launch_finished.load(std::memory_order_acquire) &&
            std::chrono::steady_clock::now() < boot_wait_deadline) {
-      tracker.SampleFromEmulator(emulator);
+      tracker->SampleFromEmulator(emulator);
       if (const auto* ks = emulator.kernel_state();
           ks != nullptr && (ks->ActiveThreadCount() > 0U || ks->total_threads_created() > 0U)) {
         break;
@@ -1189,7 +1254,7 @@ struct PlaytestLaunchTarget {
         (wait_ms > 0U) ? std::min(session_deadline, step_t0 + std::chrono::milliseconds(wait_ms))
                        : session_deadline;
     while (!launch_finished.load(std::memory_order_acquire)) {
-      tracker.SampleFromEmulator(emulator);
+      tracker->SampleFromEmulator(emulator);
       const std::uint64_t cur_swaps =
           (emulator.graphics_system() != nullptr) ? emulator.graphics_system()->swap_count() : 0U;
       const bool swaps_satisfied = (wait_swaps == 0U) || (cur_swaps >= start_swaps + wait_swaps);
@@ -1469,7 +1534,7 @@ struct PlaytestLaunchTarget {
             virtual_states[user].right_trigger =
                 lerp_u8(start_state.right_trigger, target_state.right_trigger);
             ApplyVirtualControllerState(emulator, user, virtual_states[user]);
-            tracker.SampleFromEmulator(emulator);
+            tracker->SampleFromEmulator(emulator);
             if (now >= ramp_end) {
               break;
             }
@@ -1620,8 +1685,8 @@ struct PlaytestLaunchTarget {
       }
 
       case PlaytestAction::kAssertPerf: {
-        tracker.SampleFromEmulator(emulator);
-        const PlaytestPerfSummary perf_now = tracker.SnapshotPerf();
+        tracker->SampleFromEmulator(emulator);
+        const PlaytestPerfSummary perf_now = tracker->SnapshotPerf();
         const TelemetrySnapshot tele_now = emulator.CaptureTelemetry();
 
         const auto fail_perf = [&](double val, double thr, std::string msg, std::string subsys) {
@@ -1677,24 +1742,15 @@ struct PlaytestLaunchTarget {
 
   // Cleanly release all virtual inputs and terminate the title so guest threads join promptly.
   ReleaseAllVirtualControllers(emulator);
-  if (metal4_gfx != nullptr) {
-    metal4_gfx->SetFramePresentCallback(nullptr);
-  }
-  if (!launch_finished.load(std::memory_order_acquire)) {
-    if (auto* ks = emulator.kernel_state(); ks != nullptr) {
-      ks->RequestTitleTermination(0U);
-    }
-  }
-  if (launch_thread.joinable()) {
-    launch_thread.join();
-  }
+  frame_callback_guard.Reset();
+  launch_guard.StopAndJoin();
 
   // Snapshot correlated final telemetry before Emulator::Shutdown().
   report.boot = std::move(boot_report);
   report.title_id = report.boot.title_id;
   report.media_id = report.boot.media_id;
   report.telemetry = emulator.CaptureTelemetry();
-  report.perf = tracker.SnapshotPerf();
+  report.perf = tracker->SnapshotPerf();
 
   if (const auto* gfx = emulator.graphics_system()) {
     report.gpu.backend_name = std::string(gfx->BackendName());

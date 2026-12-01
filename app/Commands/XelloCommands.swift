@@ -8,6 +8,7 @@ import SwiftUI
 /// Menu paths (case- and punctuation-sensitive):
 /// - `["File", "Open Game..."]` (`⌘O`)
 /// - `["File", "Add Games Folder..."]` (`⇧⌘O`)
+/// - `["Edit", "Find..."]` (`⌘F`)
 /// - `["Emulation", "Pause / Resume"]` (`⌘P`, literal title regardless of state)
 /// - `["Emulation", "Reset"]` (`⌘R`)
 /// - `["Emulation", "Stop"]` (`⌘.`)
@@ -27,6 +28,16 @@ struct XelloCommands: Commands {
         session.presentAddFolderPanel()
       }
       .keyboardShortcut("o", modifiers: [.shift, .command])
+    }
+
+    CommandGroup(after: .textEditing) {
+      Divider()
+
+      Button("Find...") {
+        session.requestLibrarySearchFocus()
+      }
+      .keyboardShortcut("f", modifiers: .command)
+      .disabled(session.isInExperienceMode)
     }
 
     CommandMenu("Emulation") {

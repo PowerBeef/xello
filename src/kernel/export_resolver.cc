@@ -631,6 +631,7 @@ void ExportResolver::RegisterDefaultPhase1Metadata() {
 
 std::uint32_t ExportResolver::RegisterExport(ExportEntry entry) {
   entry.library_name = NormalizeLibraryName(entry.library_name);
+  std::unique_lock lock(mutex_);
   if (entry.origin != ExportOrigin::kGuestDll && entry.hle_id == 0U) {
     entry.hle_id = next_hle_id_++;
   }
@@ -658,9 +659,16 @@ std::size_t ExportResolver::RegisterModuleExports(const XexModule& module) {
   return count;
 }
 
+void ExportResolver::Reset() {
+  std::unique_lock lock(mutex_);
+  libraries_.clear();
+  next_hle_id_ = 1U;
+}
+
 const ExportEntry* ExportResolver::FindExport(std::string_view library_name,
                                               std::uint16_t ordinal) const {
   const std::string norm = NormalizeLibraryName(library_name);
+  std::shared_lock lock(mutex_);
   const auto lib_it = libraries_.find(norm);
   if (lib_it == libraries_.end()) {
     return nullptr;
@@ -675,6 +683,7 @@ const ExportEntry* ExportResolver::FindExport(std::string_view library_name,
 const ExportEntry* ExportResolver::FindExportByName(std::string_view library_name,
                                                     std::string_view name) const {
   const std::string norm = NormalizeLibraryName(library_name);
+  std::shared_lock lock(mutex_);
   const auto lib_it = libraries_.find(norm);
   if (lib_it == libraries_.end()) {
     return nullptr;
@@ -693,7 +702,48 @@ const ExportEntry* ExportResolver::FindExportByName(std::string_view library_nam
   return best;
 }
 
+std::optional<ExportEntry> ExportResolver::FindExportCopy(std::string_view library_name,
+                                                          std::uint16_t ordinal) const {
+  const std::string norm = NormalizeLibraryName(library_name);
+  std::shared_lock lock(mutex_);
+  const auto lib_it = libraries_.find(norm);
+  if (lib_it == libraries_.end()) {
+    return std::nullopt;
+  }
+  const auto exp_it = lib_it->second.by_ordinal.find(ordinal);
+  if (exp_it == lib_it->second.by_ordinal.end()) {
+    return std::nullopt;
+  }
+  return exp_it->second;
+}
+
+std::optional<ExportEntry> ExportResolver::FindExportByNameCopy(std::string_view library_name,
+                                                                std::string_view name) const {
+  const std::string norm = NormalizeLibraryName(library_name);
+  std::shared_lock lock(mutex_);
+  const auto lib_it = libraries_.find(norm);
+  if (lib_it == libraries_.end()) {
+    return std::nullopt;
+  }
+  const ExportEntry* best = nullptr;
+  for (const auto& [ord, entry] : lib_it->second.by_ordinal) {
+    (void)ord;
+    if (!EqualsIgnoreCaseAscii(entry.name, name)) {
+      continue;
+    }
+    if (best == nullptr || (entry.implemented && !best->implemented) ||
+        (entry.implemented == best->implemented && entry.ordinal > best->ordinal)) {
+      best = &entry;
+    }
+  }
+  if (best == nullptr) {
+    return std::nullopt;
+  }
+  return *best;
+}
+
 std::size_t ExportResolver::ExportCount(std::string_view library_name) const {
+  std::shared_lock lock(mutex_);
   if (!library_name.empty()) {
     const auto it = libraries_.find(NormalizeLibraryName(library_name));
     return (it != libraries_.end()) ? it->second.by_ordinal.size() : 0U;
@@ -707,6 +757,7 @@ std::size_t ExportResolver::ExportCount(std::string_view library_name) const {
 }
 
 std::vector<std::string> ExportResolver::KnownLibraries() const {
+  std::shared_lock lock(mutex_);
   std::vector<std::string> libs;
   libs.reserve(libraries_.size());
   for (const auto& [name, tbl] : libraries_) {
@@ -740,7 +791,10 @@ XexModule* ModuleManager::LoadModuleFromBuffer(std::string_view name,
     (void)resolver_->RegisterModuleExports(*mod);
   }
   XexModule* raw = mod.get();
-  modules_.push_back(std::move(mod));
+  {
+    std::unique_lock lock(mutex_);
+    modules_.push_back(std::move(mod));
+  }
   return raw;
 }
 
@@ -759,7 +813,10 @@ XexModule* ModuleManager::LoadModuleFromVfs(std::string_view vfs_path,
     (void)resolver_->RegisterModuleExports(*mod);
   }
   XexModule* raw = mod.get();
-  modules_.push_back(std::move(mod));
+  {
+    std::unique_lock lock(mutex_);
+    modules_.push_back(std::move(mod));
+  }
   return raw;
 }
 
@@ -778,12 +835,16 @@ XexModule* ModuleManager::LoadModuleFromHostFile(const std::filesystem::path& pa
     (void)resolver_->RegisterModuleExports(*mod);
   }
   XexModule* raw = mod.get();
-  modules_.push_back(std::move(mod));
+  {
+    std::unique_lock lock(mutex_);
+    modules_.push_back(std::move(mod));
+  }
   return raw;
 }
 
 XexModule* ModuleManager::FindModule(std::string_view name) const {
   const std::string target = ExportResolver::NormalizeLibraryName(name);
+  std::shared_lock lock(mutex_);
   for (const auto& mod : modules_) {
     if (ExportResolver::NormalizeLibraryName(mod->name()) == target) {
       return mod.get();
@@ -794,6 +855,28 @@ XexModule* ModuleManager::FindModule(std::string_view name) const {
     }
   }
   return nullptr;
+}
+
+XexModule* ModuleManager::FindModuleContainingAddress(std::uint32_t guest_addr) const {
+  std::shared_lock lock(mutex_);
+  for (const auto& mod : modules_) {
+    if (mod && mod->ContainsGuestAddress(guest_addr)) {
+      return mod.get();
+    }
+  }
+  return nullptr;
+}
+
+std::vector<XexModule*> ModuleManager::SnapshotModules() const {
+  std::shared_lock lock(mutex_);
+  std::vector<XexModule*> snapshot;
+  snapshot.reserve(modules_.size());
+  for (const auto& mod : modules_) {
+    if (mod) {
+      snapshot.push_back(mod.get());
+    }
+  }
+  return snapshot;
 }
 
 ImportResolutionReport ModuleManager::ResolveImports(XexModule& module,
@@ -928,6 +1011,7 @@ void ModuleManager::PatchGuestImportSlot(const XexImportEntry& import_entry,
 }
 
 void ModuleManager::UnloadAll() {
+  std::unique_lock lock(mutex_);
   if (memory_ != nullptr && memory_->IsInitialized()) {
     for (auto& mod : modules_) {
       mod->Unload(*memory_);

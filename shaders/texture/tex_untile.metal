@@ -88,8 +88,8 @@ inline uint xenos_swap_u32(uint v, uint endian) {
     case 1u:  // k8in16
       return ((v & 0x00FF00FFu) << 8u) | ((v >> 8u) & 0x00FF00FFu);
     case 2u:  // k8in32
-      return ((v & 0x000000FFu) << 24u) | ((v & 0x0000FF00u) << 8u) |
-             ((v >> 8u) & 0x0000FF00u) | ((v >> 24u) & 0x000000FFu);
+      return ((v & 0x000000FFu) << 24u) | ((v & 0x0000FF00u) << 8u) | ((v >> 8u) & 0x0000FF00u) |
+             ((v >> 24u) & 0x000000FFu);
     case 3u:  // k16in32
       return (v << 16u) | (v >> 16u);
     default:  // kNone
@@ -109,8 +109,8 @@ inline ushort xenos_swap_u16(ushort v, uint endian) {
 inline uint xenos_tiled_offset_2d_outer(uint y, uint width_blocks_aligned, uint log2_bpb) {
   const uint macro = ((y >> 5u) * (width_blocks_aligned >> 5u)) << (log2_bpb + 7u);
   const uint micro_y = ((y & 6u) << 2u) << log2_bpb;
-  return macro + ((micro_y & ~15u) << 1u) + (micro_y & 15u) +
-         ((y & 8u) << (3u + log2_bpb)) + ((y & 1u) << 4u);
+  return macro + ((micro_y & ~15u) << 1u) + (micro_y & 15u) + ((y & 8u) << (3u + log2_bpb)) +
+         ((y & 1u) << 4u);
 }
 
 inline uint xenos_tiled_offset_2d_inner(uint x, uint y, uint log2_bpb, uint outer) {
@@ -118,8 +118,8 @@ inline uint xenos_tiled_offset_2d_inner(uint x, uint y, uint log2_bpb, uint oute
   const uint micro_x = (x & 7u) << log2_bpb;
   const uint offset = outer + macro_x + ((micro_x & ~15u) << 1u) + (micro_x & 15u);
   const uint bank = ((((y & 8u) >> 2u) + (x >> 3u)) & 3u) << 6u;
-  const uint byte_off = ((offset & ~511u) << 3u) + ((offset & 448u) << 2u) +
-                        (offset & 63u) + ((y & 16u) << 7u) + bank;
+  const uint byte_off = ((offset & ~511u) << 3u) + ((offset & 448u) << 2u) + (offset & 63u) +
+                        ((y & 16u) << 7u) + bank;
   return byte_off >> log2_bpb;
 }
 
@@ -134,8 +134,8 @@ inline uint xenos_tiled_offset_3d(uint x, uint y, uint z, uint width_blocks_alig
                       ((y & 8u) << (3u + log2_bpb)) + ((y & 1u) << 4u) +
                       ((z & 1u) << (7u + log2_bpb));
   const uint bank = ((((y & 8u) >> 2u) + (x >> 3u) + ((z & 1u) << 1u)) & 3u) << 6u;
-  const uint byte_off = ((offset & ~511u) << 3u) + ((offset & 448u) << 2u) +
-                        (offset & 63u) + ((z & 2u) << 10u) + bank;
+  const uint byte_off = ((offset & ~511u) << 3u) + ((offset & 448u) << 2u) + (offset & 63u) +
+                        ((z & 2u) << 10u) + bank;
   return byte_off >> log2_bpb;
 }
 
@@ -286,8 +286,8 @@ inline float4 xenos_unpack_texel(device const uint* guest_ram, uint byte_off,
       const uint w = uint(xenos_load_u16(guest_ram, byte_off, params.endian));
       const float r = is_signed ? xenos_unpack_snorm(w & 0xFFu, 8u, 1.0f / 127.0f)
                                 : (float(w & 0xFFu) / 255.0f);
-      const float g = is_signed ? xenos_unpack_snorm(w >> 8u, 8u, 1.0f / 127.0f)
-                                : (float(w >> 8u) / 255.0f);
+      const float g =
+          is_signed ? xenos_unpack_snorm(w >> 8u, 8u, 1.0f / 127.0f) : (float(w >> 8u) / 255.0f);
       c = float4(r, g, 0.0f, 1.0f);
       break;
     }
@@ -508,11 +508,10 @@ inline float4 xenos_unpack_texel(device const uint* guest_ram, uint byte_off,
 // Untiles & endian-swaps raw 1/2/4/8/16-byte blocks (including BC1-BC5, DXT5A->BC4, DXN->BC5)
 // directly from zero-copy guest_ram into a linear staging buffer for zero-CPU-copy
 // copyFromBuffer:toTexture: into MTLStorageModePrivate + MTLTextureCompressionTypeLossless.
-kernel void tex_untile_blocks_to_buffer(
-    uint3 gid [[thread_position_in_grid]],
-    constant TexUntileParams& params [[buffer(0)]],
-    device const uint* guest_ram [[buffer(1)]],
-    device uint* dst_linear_buf [[buffer(2)]]) {
+kernel void tex_untile_blocks_to_buffer(uint3 gid [[thread_position_in_grid]],
+                                        constant TexUntileParams& params [[buffer(0)]],
+                                        device const uint* guest_ram [[buffer(1)]],
+                                        device uint* dst_linear_buf [[buffer(2)]]) {
   if (gid.x >= params.width_blocks || gid.y >= params.height_blocks ||
       gid.z >= params.depth_slices) {
     return;
@@ -520,10 +519,10 @@ kernel void tex_untile_blocks_to_buffer(
 
   const uint src_byte_off = xenos_compute_guest_byte_offset(gid.x, gid.y, gid.z, params);
   const uint bpb = params.bytes_per_block;
-  const uint row_bytes = (params.dst_row_bytes != 0u) ? params.dst_row_bytes
-                                                      : (params.width_blocks * bpb);
-  const uint slice_bytes = (params.dst_slice_bytes != 0u) ? params.dst_slice_bytes
-                                                          : (row_bytes * params.height_blocks);
+  const uint row_bytes =
+      (params.dst_row_bytes != 0u) ? params.dst_row_bytes : (params.width_blocks * bpb);
+  const uint slice_bytes =
+      (params.dst_slice_bytes != 0u) ? params.dst_slice_bytes : (row_bytes * params.height_blocks);
   const uint dst_byte_off = gid.z * slice_bytes + gid.y * row_bytes + gid.x * bpb;
 
   switch (bpb) {
@@ -562,11 +561,10 @@ kernel void tex_untile_blocks_to_buffer(
 }
 
 // Directly untiles & converts uncompressed Xenos 2D textures straight into texture2d<float, write>.
-kernel void tex_untile_uncompressed_2d(
-    uint2 gid [[thread_position_in_grid]],
-    constant TexUntileParams& params [[buffer(0)]],
-    device const uint* guest_ram [[buffer(1)]],
-    texture2d<float, access::write> dst_tex [[texture(0)]]) {
+kernel void tex_untile_uncompressed_2d(uint2 gid [[thread_position_in_grid]],
+                                       constant TexUntileParams& params [[buffer(0)]],
+                                       device const uint* guest_ram [[buffer(1)]],
+                                       texture2d<float, access::write> dst_tex [[texture(0)]]) {
   if (gid.x >= params.width_blocks || gid.y >= params.height_blocks) {
     return;
   }
@@ -576,11 +574,10 @@ kernel void tex_untile_uncompressed_2d(
 }
 
 // Directly untiles & converts uncompressed Xenos 3D textures straight into texture3d<float, write>.
-kernel void tex_untile_uncompressed_3d(
-    uint3 gid [[thread_position_in_grid]],
-    constant TexUntileParams& params [[buffer(0)]],
-    device const uint* guest_ram [[buffer(1)]],
-    texture3d<float, access::write> dst_tex [[texture(0)]]) {
+kernel void tex_untile_uncompressed_3d(uint3 gid [[thread_position_in_grid]],
+                                       constant TexUntileParams& params [[buffer(0)]],
+                                       device const uint* guest_ram [[buffer(1)]],
+                                       texture3d<float, access::write> dst_tex [[texture(0)]]) {
   if (gid.x >= params.width_blocks || gid.y >= params.height_blocks ||
       gid.z >= params.depth_slices) {
     return;

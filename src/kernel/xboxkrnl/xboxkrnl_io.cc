@@ -16,8 +16,10 @@
 #include "xboxkrnl_internal.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -284,6 +286,27 @@ void CreateOrOpenFileImpl(KernelState& ks, cpu::ppc::PPCContext& ctx, std::uint3
   ReturnStatus(ctx, x_status_success);
 }
 
+[[nodiscard]] bool IsGuestIoBufferMapped(const memory::Memory& mem, std::uint32_t guest_addr,
+                                         std::uint32_t length) noexcept {
+  if (!mem.IsInitialized() || guest_addr == 0U || length == 0U) {
+    return false;
+  }
+  const std::uint64_t end =
+      static_cast<std::uint64_t>(guest_addr) + static_cast<std::uint64_t>(length);
+  if (end > 0x100000000ULL) {
+    return false;
+  }
+  std::uint64_t page = static_cast<std::uint64_t>(guest_addr) & ~0xFFFULL;
+  while (page < end) {
+    if (mem.shadow_page_table().LoadAddress(static_cast<std::uint32_t>(page)).Access() ==
+        memory::PageAccess::kNoAccess) {
+      return false;
+    }
+    page += memory::guest_page_size_4k;
+  }
+  return true;
+}
+
 [[nodiscard]] std::uint32_t EnsureGuestObjectPtr(KernelState& ks, XObject* obj) {
   if (obj == nullptr) {
     return 0U;
@@ -294,9 +317,50 @@ void CreateOrOpenFileImpl(KernelState& ks, cpu::ppc::PPCContext& ctx, std::uint3
     }
     return existing;
   }
-  const std::uint32_t stub_ptr = ks.AllocateKernelMemory(sizeof(GuestDispatcherHeader), 16U);
+
+  std::size_t struct_size = 0x20U;
+  std::uint8_t disp_type = 0U;
+  switch (obj->type()) {
+    case ObjectType::kFile:
+      struct_size = 0x60U;  // X_FILE_OBJECT
+      disp_type = 5U;
+      break;
+    case ObjectType::kTimer:
+      struct_size = 0x40U;  // X_KTIMER
+      disp_type = 8U;
+      break;
+    case ObjectType::kMutant:
+      struct_size = 0x28U;  // X_KMUTANT
+      disp_type = 2U;
+      break;
+    case ObjectType::kSemaphore:
+      struct_size = 0x20U;  // X_KSEMAPHORE
+      disp_type = 5U;
+      break;
+    case ObjectType::kEvent:
+      struct_size = 0x18U;  // X_KEVENT
+      disp_type = 1U;
+      break;
+    default:
+      struct_size = 0x20U;
+      disp_type = 0U;
+      break;
+  }
+
+  const std::uint32_t stub_ptr = ks.AllocateKernelMemory(struct_size, 16U);
   if (stub_ptr == 0U) {
     return 0U;
+  }
+  if (memory::Memory* mem = ks.memory(); mem != nullptr && mem->IsInitialized()) {
+    GuestDispatcherHeader hdr{};
+    hdr.type = disp_type;
+    hdr.absolute = 0U;
+    hdr.size = static_cast<std::uint8_t>(struct_size / 4U);
+    hdr.inserted = 0U;
+    hdr.signal_state = obj->IsSignaled() ? 1 : 0;
+    hdr.wait_list_flink = stub_ptr + 8U;
+    hdr.wait_list_blink = stub_ptr + 8U;
+    mem->CopyToGuest(stub_ptr, &hdr, sizeof(hdr));
   }
   ks.object_table().RegisterGuestObject(stub_ptr, obj);
   return stub_ptr;
@@ -375,21 +439,38 @@ void NtReadFile(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     ReturnStatus(ctx, x_status_success);
     return;
   }
-  if (buffer_ptr == 0U) {
+  if (buffer_ptr == 0U || !IsGuestIoBufferMapped(*mem, buffer_ptr, length)) {
     WriteGuestIoStatus(*mem, io_status_ptr, x_status_invalid_parameter, 0U);
     ReturnStatus(ctx, x_status_invalid_parameter);
     return;
   }
 
-  const std::optional<std::uint64_t> byte_offset = ReadOptionalFileOffset(*mem, byte_offset_ptr);
-  std::vector<std::byte> staging(length);
-  std::size_t bytes_read = 0U;
-  const std::uint32_t status = xfile->Read(staging, byte_offset, &bytes_read);
-  if (bytes_read > 0U) {
-    mem->CopyToGuest(buffer_ptr, staging.data(), bytes_read);
+  std::optional<std::uint64_t> byte_offset = ReadOptionalFileOffset(*mem, byte_offset_ptr);
+  constexpr std::size_t k_max_io_chunk = 1024U * 1024U;
+  std::vector<std::byte> staging(std::min<std::size_t>(length, k_max_io_chunk));
+  std::size_t total_read = 0U;
+  std::uint32_t status = x_status_success;
+  while (total_read < length) {
+    const std::size_t step = std::min<std::size_t>(staging.size(), length - total_read);
+    std::size_t chunk_read = 0U;
+    status = xfile->Read(std::span<std::byte>(staging.data(), step), byte_offset, &chunk_read);
+    if (chunk_read > 0U) {
+      mem->CopyToGuest(buffer_ptr + static_cast<std::uint32_t>(total_read), staging.data(),
+                       chunk_read);
+      total_read += chunk_read;
+      if (byte_offset.has_value()) {
+        *byte_offset += chunk_read;
+      }
+    }
+    if (!NtSucceeded(status) || chunk_read < step) {
+      if (status == x_status_end_of_file && total_read > 0U) {
+        status = x_status_success;
+      }
+      break;
+    }
   }
 
-  WriteGuestIoStatus(*mem, io_status_ptr, status, static_cast<std::uint32_t>(bytes_read));
+  WriteGuestIoStatus(*mem, io_status_ptr, status, static_cast<std::uint32_t>(total_read));
   if (NtSucceeded(status)) {
     CompleteAsyncIo(ks, event_handle, apc_routine, apc_context, io_status_ptr);
   }
@@ -421,15 +502,17 @@ void NtReadFileScatter(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 
   ResetAsyncIoEvent(ks, event_handle);
 
-  const std::optional<std::uint64_t> byte_offset = ReadOptionalFileOffset(*mem, byte_offset_ptr);
-  std::vector<std::byte> staging(length);
-  std::size_t bytes_read = 0U;
-  const std::uint32_t status = xfile->Read(staging, byte_offset, &bytes_read);
-
+  std::optional<std::uint64_t> byte_offset = ReadOptionalFileOffset(*mem, byte_offset_ptr);
+  std::array<std::byte, memory::guest_page_size_4k> page_buf{};
   std::size_t copied = 0U;
   std::uint32_t seg_idx = 0U;
-  while (copied < bytes_read) {
+  std::uint32_t status = x_status_success;
+  while (copied < length) {
     const std::uint32_t seg_entry_va = segment_array_ptr + (seg_idx * 8U);
+    if (!IsGuestIoBufferMapped(*mem, seg_entry_va, 8U)) {
+      status = x_status_invalid_parameter;
+      break;
+    }
     auto page_va = mem->Read<std::uint32_t>(seg_entry_va);
     if (page_va == 0U) {
       page_va = mem->Read<std::uint32_t>(seg_entry_va + 4U);
@@ -437,10 +520,26 @@ void NtReadFileScatter(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     if (page_va == 0U) {
       break;
     }
-    const std::size_t chunk =
-        std::min<std::size_t>(memory::guest_page_size_4k, bytes_read - copied);
-    mem->CopyToGuest(page_va, staging.data() + copied, chunk);
-    copied += chunk;
+    const std::size_t step = std::min<std::size_t>(memory::guest_page_size_4k, length - copied);
+    if (!IsGuestIoBufferMapped(*mem, page_va, static_cast<std::uint32_t>(step))) {
+      status = x_status_invalid_parameter;
+      break;
+    }
+    std::size_t chunk_read = 0U;
+    status = xfile->Read(std::span<std::byte>(page_buf.data(), step), byte_offset, &chunk_read);
+    if (chunk_read > 0U) {
+      mem->CopyToGuest(page_va, page_buf.data(), chunk_read);
+      copied += chunk_read;
+      if (byte_offset.has_value()) {
+        *byte_offset += chunk_read;
+      }
+    }
+    if (!NtSucceeded(status) || chunk_read < step) {
+      if (status == x_status_end_of_file && copied > 0U) {
+        status = x_status_success;
+      }
+      break;
+    }
     ++seg_idx;
   }
 
@@ -483,19 +582,33 @@ void NtWriteFile(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     ReturnStatus(ctx, x_status_success);
     return;
   }
-  if (buffer_ptr == 0U) {
+  if (buffer_ptr == 0U || !IsGuestIoBufferMapped(*mem, buffer_ptr, length)) {
     WriteGuestIoStatus(*mem, io_status_ptr, x_status_invalid_parameter, 0U);
     ReturnStatus(ctx, x_status_invalid_parameter);
     return;
   }
 
-  const std::optional<std::uint64_t> byte_offset = ReadOptionalFileOffset(*mem, byte_offset_ptr);
-  std::vector<std::byte> staging(length);
-  mem->CopyFromGuest(staging.data(), buffer_ptr, length);
-
-  std::size_t bytes_written = 0U;
-  const std::uint32_t status = xfile->Write(staging, byte_offset, &bytes_written);
-  WriteGuestIoStatus(*mem, io_status_ptr, status, static_cast<std::uint32_t>(bytes_written));
+  std::optional<std::uint64_t> byte_offset = ReadOptionalFileOffset(*mem, byte_offset_ptr);
+  constexpr std::size_t k_max_io_chunk = 1024U * 1024U;
+  std::vector<std::byte> staging(std::min<std::size_t>(length, k_max_io_chunk));
+  std::size_t total_written = 0U;
+  std::uint32_t status = x_status_success;
+  while (total_written < length) {
+    const std::size_t step = std::min<std::size_t>(staging.size(), length - total_written);
+    mem->CopyFromGuest(staging.data(), buffer_ptr + static_cast<std::uint32_t>(total_written),
+                       step);
+    std::size_t chunk_written = 0U;
+    status =
+        xfile->Write(std::span<const std::byte>(staging.data(), step), byte_offset, &chunk_written);
+    total_written += chunk_written;
+    if (byte_offset.has_value()) {
+      *byte_offset += chunk_written;
+    }
+    if (!NtSucceeded(status) || chunk_written < step) {
+      break;
+    }
+  }
+  WriteGuestIoStatus(*mem, io_status_ptr, status, static_cast<std::uint32_t>(total_written));
   if (NtSucceeded(status)) {
     CompleteAsyncIo(ks, event_handle, apc_routine, apc_context, io_status_ptr);
   }
@@ -527,11 +640,17 @@ void NtWriteFileGather(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 
   ResetAsyncIoEvent(ks, event_handle);
 
-  std::vector<std::byte> staging(length);
-  std::size_t gathered = 0U;
+  std::optional<std::uint64_t> byte_offset = ReadOptionalFileOffset(*mem, byte_offset_ptr);
+  std::array<std::byte, memory::guest_page_size_4k> page_buf{};
+  std::size_t total_written = 0U;
   std::uint32_t seg_idx = 0U;
-  while (gathered < length) {
+  std::uint32_t status = x_status_success;
+  while (total_written < length) {
     const std::uint32_t seg_entry_va = segment_array_ptr + (seg_idx * 8U);
+    if (!IsGuestIoBufferMapped(*mem, seg_entry_va, 8U)) {
+      status = x_status_invalid_parameter;
+      break;
+    }
     auto page_va = mem->Read<std::uint32_t>(seg_entry_va);
     if (page_va == 0U) {
       page_va = mem->Read<std::uint32_t>(seg_entry_va + 4U);
@@ -539,17 +658,27 @@ void NtWriteFileGather(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     if (page_va == 0U) {
       break;
     }
-    const std::size_t chunk = std::min<std::size_t>(memory::guest_page_size_4k, length - gathered);
-    mem->CopyFromGuest(staging.data() + gathered, page_va, chunk);
-    gathered += chunk;
+    const std::size_t step =
+        std::min<std::size_t>(memory::guest_page_size_4k, length - total_written);
+    if (!IsGuestIoBufferMapped(*mem, page_va, static_cast<std::uint32_t>(step))) {
+      status = x_status_invalid_parameter;
+      break;
+    }
+    mem->CopyFromGuest(page_buf.data(), page_va, step);
+    std::size_t chunk_written = 0U;
+    status = xfile->Write(std::span<const std::byte>(page_buf.data(), step), byte_offset,
+                          &chunk_written);
+    total_written += chunk_written;
+    if (byte_offset.has_value()) {
+      *byte_offset += chunk_written;
+    }
+    if (!NtSucceeded(status) || chunk_written < step) {
+      break;
+    }
     ++seg_idx;
   }
 
-  const std::optional<std::uint64_t> byte_offset = ReadOptionalFileOffset(*mem, byte_offset_ptr);
-  std::size_t bytes_written = 0U;
-  const std::uint32_t status = xfile->Write(std::span<const std::byte>(staging.data(), gathered),
-                                            byte_offset, &bytes_written);
-  WriteGuestIoStatus(*mem, io_status_ptr, status, static_cast<std::uint32_t>(bytes_written));
+  WriteGuestIoStatus(*mem, io_status_ptr, status, static_cast<std::uint32_t>(total_written));
   if (NtSucceeded(status)) {
     CompleteAsyncIo(ks, event_handle, apc_routine, apc_context, io_status_ptr);
   }
@@ -953,9 +1082,17 @@ void NtQueryDirectoryFile(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     return;
   }
 
-  const std::string pattern =
-      (file_name_ptr != 0U) ? ReadGuestAnsiString(*mem, file_name_ptr) : std::string{};
-  std::size_t cursor = restart_scan ? 0U : xfile->directory_enum_index();
+  std::string pattern;
+  if (file_name_ptr != 0U) {
+    pattern = ReadGuestAnsiString(*mem, file_name_ptr);
+    xfile->set_directory_enum_pattern(pattern);
+  } else if (restart_scan) {
+    xfile->set_directory_enum_pattern({});
+  } else {
+    pattern = xfile->directory_enum_pattern();
+  }
+  const std::size_t initial_cursor = restart_scan ? 0U : xfile->directory_enum_index();
+  std::size_t cursor = initial_cursor;
   const auto& children = dir->children();
 
   const vfs::VfsEntry* matched = nullptr;
@@ -970,12 +1107,10 @@ void NtQueryDirectoryFile(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     }
   }
 
-  xfile->set_directory_enum_index(cursor);
-
   if (matched == nullptr) {
-    const std::uint32_t done_status = (restart_scan || xfile->directory_enum_index() == 0U)
-                                          ? x_status_no_such_file
-                                          : x_status_no_more_files;
+    xfile->set_directory_enum_index(cursor);
+    const std::uint32_t done_status =
+        (initial_cursor == 0U) ? x_status_no_such_file : x_status_no_more_files;
     WriteGuestIoStatus(*mem, io_status_ptr, done_status, 0U);
     ReturnStatus(ctx, done_status);
     return;
@@ -985,10 +1120,13 @@ void NtQueryDirectoryFile(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t required =
       static_cast<std::uint32_t>(sizeof(GuestFileDirectoryInfo)) + name_len;
   if (length < required) {
+    // Do NOT advance directory_enum_index when the caller's buffer is too small.
     WriteGuestIoStatus(*mem, io_status_ptr, x_status_buffer_too_small, 0U);
     ReturnStatus(ctx, x_status_buffer_too_small);
     return;
   }
+
+  xfile->set_directory_enum_index(cursor);
 
   GuestFileDirectoryInfo out{};
   out.next_entry_offset = 0U;
@@ -1309,8 +1447,11 @@ void ObOpenObjectByName(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 
 void ObOpenObjectByPointer(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   memory::Memory* mem = ks.memory();
+  // Xbox 360 NT signature: ObOpenObjectByPointer(PVOID Object, POBJECT_TYPE ObjectType, PHANDLE
+  // Handle)
   const std::uint32_t guest_obj_ptr = ArgGuestAddr(ctx, 0U);
-  const std::uint32_t out_handle_ptr = ArgGuestAddr(ctx, 1U);
+  const std::uint32_t object_type_ptr = ArgGuestAddr(ctx, 1U);
+  const std::uint32_t out_handle_ptr = ArgGuestAddr(ctx, 2U);
 
   if (mem == nullptr || !mem->IsInitialized() || guest_obj_ptr == 0U || out_handle_ptr == 0U) {
     ReturnStatus(ctx, x_status_invalid_parameter);
@@ -1321,6 +1462,15 @@ void ObOpenObjectByPointer(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   if (!obj) {
     ReturnStatus(ctx, x_status_invalid_parameter);
     return;
+  }
+
+  if (object_type_ptr != 0U) {
+    const auto state = GetXboxkrnlState(ks);
+    const std::optional<ObjectType> expected = GuestTypePtrToObjectType(*state, object_type_ptr);
+    if (expected.has_value() && obj->type() != *expected) {
+      ReturnStatus(ctx, x_status_object_type_mismatch);
+      return;
+    }
   }
 
   std::uint32_t handle = x_invalid_handle_value;
@@ -1510,8 +1660,8 @@ void NtSetIoCompletion(KernelState& ks, cpu::ppc::PPCContext& ctx) {
         .io_status = io_status,
         .io_information = io_info,
     });
+    (void)ev->Set();
   }
-  (void)ev->Set();
   ReturnStatus(ctx, x_status_success);
 }
 
@@ -1538,6 +1688,7 @@ void NtRemoveIoCompletion(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     std::scoped_lock lock(state->io_completion_mutex);
     const auto it = state->io_completions.find(handle);
     if (it == state->io_completions.end() || it->second.empty()) {
+      (void)ev->Reset();
       return false;
     }
     *out_pkt = it->second.front();
@@ -1549,16 +1700,37 @@ void NtRemoveIoCompletion(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   };
 
   XboxkrnlState::IoCompletionPacket pkt{};
-  if (!try_pop(&pkt)) {
-    const std::optional<std::uint64_t> timeout_ns = ReadNtTimeoutNs(*mem, timeout_ptr);
-    const std::uint32_t wst = ev->Wait(timeout_ns, false);
+  const std::optional<std::uint64_t> initial_timeout_ns = ReadNtTimeoutNs(*mem, timeout_ptr);
+  const auto start_tp = std::chrono::steady_clock::now();
+  while (!try_pop(&pkt)) {
+    std::optional<std::uint64_t> remaining_ns = initial_timeout_ns;
+    if (initial_timeout_ns.has_value()) {
+      const auto elapsed_ns =
+          static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                         std::chrono::steady_clock::now() - start_tp)
+                                         .count());
+      if (elapsed_ns >= *initial_timeout_ns) {
+        if (*initial_timeout_ns == 0ULL && elapsed_ns == 0ULL) {
+          remaining_ns = 0ULL;
+        } else {
+          ReturnStatus(ctx, x_status_timeout);
+          return;
+        }
+      } else {
+        remaining_ns = *initial_timeout_ns - elapsed_ns;
+      }
+    }
+    const std::uint32_t wst = ev->Wait(remaining_ns, false);
     if (wst != x_status_success) {
       ReturnStatus(ctx, wst);
       return;
     }
-    if (!try_pop(&pkt)) {
-      ReturnStatus(ctx, x_status_timeout);
-      return;
+    if (initial_timeout_ns.has_value() && *initial_timeout_ns == 0ULL) {
+      if (!try_pop(&pkt)) {
+        ReturnStatus(ctx, x_status_timeout);
+        return;
+      }
+      break;
     }
   }
 

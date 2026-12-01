@@ -1,0 +1,500 @@
+#!/usr/bin/env bash
+# Copyright (c) 2026 Xello Contributors
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Fast (<2s), 100% offline, sandbox-safe deterministic hygiene gate for Xello.
+# Verifies all architectural, licensing, config, plist, documentation, and
+# read-only corpus invariants in a single command (exit 0 iff all 11 checks pass).
+#
+# Usage:
+#   ./scripts/check_hygiene.sh
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+cd "${REPO_ROOT}"
+
+python3 - "${REPO_ROOT}" <<'PYEOF'
+import os
+import plistlib
+import re
+import subprocess
+import sys
+import tomllib
+import urllib.parse
+from pathlib import Path
+
+repo_root = Path(sys.argv[1]).resolve()
+failures: list[str] = []
+
+
+def ok(num: int, label: str, detail: str = "") -> None:
+    suffix = f" ({detail})" if detail else ""
+    print(f"[hygiene] PASS [{num:02d}/11] {label}{suffix}")
+
+
+def fail(num: int, label: str, details: list[str]) -> None:
+    print(f"[hygiene] FAIL [{num:02d}/11] {label}")
+    for line in details[:25]:
+        print(f"          - {line}")
+    if len(details) > 25:
+        print(f"          - ... and {len(details) - 25} more")
+    failures.append(label)
+
+
+def strip_c_comments(text: str) -> str:
+    """Strip C/C++/Obj-C++/Swift/Metal // and /* */ comments while preserving string literals."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    in_str = False
+    str_ch = ""
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if in_str:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(nxt)
+                i += 2
+                continue
+            if ch == str_ch:
+                in_str = False
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            in_str = True
+            str_ch = ch
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and nxt == "/":
+            i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            i += 2
+            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                if text[i] == "\n":
+                    out.append("\n")
+                i += 1
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def walk_files(roots: list[str], exts: set[str] | None = None, names: set[str] | None = None) -> list[Path]:
+    found: list[Path] = []
+    skip_dirs = {".git", "build", ".build", "third_party", "games", "SystemUpdate", ".local-baselines", "Xello.xcodeproj"}
+    for root in roots:
+        p = repo_root / root
+        if p.is_file():
+            found.append(p)
+            continue
+        if not p.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(p):
+            dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs)
+            for fn in sorted(filenames):
+                fp = Path(dirpath) / fn
+                if exts is None and names is None:
+                    found.append(fp)
+                elif (exts and fp.suffix in exts) or (names and fn in names):
+                    found.append(fp)
+    return found
+
+
+# ---------------------------------------------------------------------------
+# [01/11] AGENTS.md prompt-injection byte ceiling (<= 19,500 bytes)
+# ---------------------------------------------------------------------------
+agents_path = repo_root / "AGENTS.md"
+max_agents_bytes = 19500
+if not agents_path.is_file():
+    fail(1, "AGENTS.md prompt budget", ["AGENTS.md not found"])
+else:
+    size = agents_path.stat().st_size
+    if size <= max_agents_bytes:
+        ok(1, "AGENTS.md prompt budget", f"{size} / {max_agents_bytes} bytes")
+    else:
+        fail(1, "AGENTS.md prompt budget", [f"AGENTS.md is {size} bytes (ceiling {max_agents_bytes})"])
+
+# ---------------------------------------------------------------------------
+# [02/11] Zero stray control bytes (\x01..\x08) or rename artifacts
+# ---------------------------------------------------------------------------
+ctrl_hits: list[str] = []
+scan_text_files = walk_files(
+    [
+        "AGENTS.md",
+        "IMPLEMENTATION_PLAN.md",
+        "CMakeLists.txt",
+        "CMakePresets.json",
+        "project.yml",
+        "include",
+        "src",
+        "app",
+        "shaders",
+        "scripts",
+        "cmake",
+        "tests",
+        "docs",
+        "config",
+        "profiles",
+        "patches",
+        "packaging",
+    ],
+    exts={
+        ".md", ".txt", ".h", ".hpp", ".c", ".cc", ".cpp", ".mm", ".swift",
+        ".metal", ".sh", ".py", ".cmake", ".toml", ".json", ".yml", ".yaml",
+        ".plist", ".entitlements", ".xcconfig", ".modulemap",
+    },
+    names={"CMakeLists.txt"},
+)
+ctrl_re = re.compile(rb"[\x01-\x08]")
+for fp in scan_text_files:
+    rel = fp.relative_to(repo_root).as_posix()
+    raw = fp.read_bytes()
+    m = ctrl_re.search(raw)
+    if m:
+        line_no = raw[: m.start()].count(b"\n") + 1
+        ctrl_hits.append(f"{rel}:{line_no}: stray control byte 0x{m.group(0)[0]:02x}")
+    if not rel.startswith("docs/audits/") and rel != "scripts/check_hygiene.sh":
+        if b"PROTECT_AGXELLO" in raw:
+            line_no = raw[: raw.index(b"PROTECT_AGXELLO")].count(b"\n") + 1
+            ctrl_hits.append(f"{rel}:{line_no}: stray PROTECT_AGXELLO token")
+        if b"com.xmetal" in raw:
+            line_no = raw[: raw.index(b"com.xmetal")].count(b"\n") + 1
+            ctrl_hits.append(f"{rel}:{line_no}: stray com.xmetal bundle identifier")
+if ctrl_hits:
+    fail(2, "Zero control-byte / rename artifacts", ctrl_hits)
+else:
+    ok(2, "Zero control-byte / rename artifacts", f"{len(scan_text_files)} files clean")
+
+# ---------------------------------------------------------------------------
+# [03/11] Zero deprecated macOS 27 Metal/Plist APIs & zero swift-mlx
+# ---------------------------------------------------------------------------
+deprecated_tokens = [
+    "MTLStorageModeManaged",
+    "MTLResourceStorageModeManaged",
+    "didModifyRange:",
+    "synchronizeResource:",
+    "MTLPixelFormatDepth24Unorm_Stencil8",
+    "MTLPixelFormatX24_Stencil8",
+    "isDepth24Stencil8PixelFormatSupported",
+    "MTLGPUFamilyMac2",
+    "MTLGPUFamilyCommon1",
+    "MTLGPUFamilyCommon2",
+    "MTLGPUFamilyCommon3",
+    "MTLStoreActionOptions",
+    "drawPatches:",
+    "drawIndexedPatches:",
+    "setTessellationFactorBuffer:",
+    "GCSupportsGameMode",
+    "NSSupportsAutomaticGraphicsSwitching",
+    "disable-library-validation",
+    "allow-unsigned-executable-memory",
+    "import MLX",
+    "import MLXLMCommon",
+]
+dep_hits: list[str] = []
+code_files = walk_files(
+    ["include", "src", "app", "shaders"],
+    exts={".h", ".hpp", ".c", ".cc", ".cpp", ".mm", ".swift", ".metal"},
+)
+for fp in code_files:
+    rel = fp.relative_to(repo_root).as_posix()
+    stripped = strip_c_comments(fp.read_text(encoding="utf-8", errors="replace"))
+    for idx, line in enumerate(stripped.splitlines(), start=1):
+        # Also ignore comment lines inside embedded R"MSL(...)MSL" shader string literals.
+        if line.lstrip().startswith("//"):
+            continue
+        for tok in deprecated_tokens:
+            if tok in line:
+                dep_hits.append(f"{rel}:{idx}: forbidden token '{tok}'")
+if dep_hits:
+    fail(3, "Zero deprecated macOS 27 APIs & swift-mlx", dep_hits)
+else:
+    ok(3, "Zero deprecated macOS 27 APIs & swift-mlx", f"{len(code_files)} files clean")
+
+# ---------------------------------------------------------------------------
+# [04/11] Zero hardcoded /Users/ or games/SystemUpdate asset paths
+# ---------------------------------------------------------------------------
+path_hits: list[str] = []
+path_scan_files = walk_files(
+    ["include", "src", "app", "shaders", "tests/unit", "tests/integration", "tests/ui"],
+    exts={".h", ".hpp", ".c", ".cc", ".cpp", ".mm", ".swift", ".metal", ".sh", ".py"},
+)
+hardcoded_users_re = re.compile(r"/Users/[A-Za-z0-9_.-]+")
+hardcoded_corpus_re = re.compile(
+    r'(?:"|\')(?:\.{0,2}/)?(?:games|SystemUpdate)/[^"\']+\.(?:iso|zar|god|svod|xtt|lex|xzp)(?:"|\')'
+    r'|(?:"|\')\./(?:games|SystemUpdate)/[^"\']+\.xex(?:"|\')',
+    re.I,
+)
+for fp in path_scan_files:
+    rel = fp.relative_to(repo_root).as_posix()
+    text = fp.read_text(encoding="utf-8", errors="replace")
+    stripped = text if fp.suffix in (".sh", ".py") else strip_c_comments(text)
+    for idx, line in enumerate(stripped.splitlines(), start=1):
+        if fp.suffix in (".sh", ".py") and line.lstrip().startswith("#"):
+            continue
+        if hardcoded_users_re.search(line):
+            path_hits.append(f"{rel}:{idx}: hardcoded /Users/ path")
+        if hardcoded_corpus_re.search(line):
+            path_hits.append(f"{rel}:{idx}: hardcoded games/ or SystemUpdate/ asset path")
+if path_hits:
+    fail(4, "Zero hardcoded /Users/ or corpus paths", path_hits)
+else:
+    ok(4, "Zero hardcoded /Users/ or corpus paths", f"{len(path_scan_files)} files clean")
+
+# ---------------------------------------------------------------------------
+# [05/11] 100% SPDX BSD-3-Clause headers on all Xello source/script files
+# ---------------------------------------------------------------------------
+spdx_missing: list[str] = []
+spdx_files = walk_files(
+    ["CMakeLists.txt", "include", "src", "app", "shaders", "scripts", "cmake", "tests/unit", "tests/integration"],
+    exts={".h", ".hpp", ".c", ".cc", ".cpp", ".mm", ".swift", ".metal", ".sh", ".py", ".cmake"},
+    names={"CMakeLists.txt"},
+)
+for fp in spdx_files:
+    rel = fp.relative_to(repo_root).as_posix()
+    head = "\n".join(fp.read_text(encoding="utf-8", errors="replace").splitlines()[:15])
+    if "SPDX-License-Identifier: BSD-3-Clause" not in head:
+        spdx_missing.append(rel)
+if spdx_missing:
+    fail(5, "100% SPDX BSD-3-Clause headers", spdx_missing)
+else:
+    ok(5, "100% SPDX BSD-3-Clause headers", f"{len(spdx_files)}/{len(spdx_files)} files compliant")
+
+# ---------------------------------------------------------------------------
+# [06/11] Zero LGPL-2.1 symbols in libxello_core.a (when present)
+# ---------------------------------------------------------------------------
+lgpl_hits: list[str] = []
+core_libs = sorted(repo_root.glob("build/macos-arm64-*/lib/libxello_core.a"))
+lgpl_sym_re = re.compile(r"\b_(?:mspack_|avcodec_|avutil_|av_frame_)")
+for lib in core_libs:
+    proc = subprocess.run(["/usr/bin/nm", "-gU", str(lib)], capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        lgpl_hits.append(f"{lib.relative_to(repo_root)}: nm failed ({proc.stderr.strip()})")
+        continue
+    for line in proc.stdout.splitlines():
+        if lgpl_sym_re.search(line):
+            lgpl_hits.append(f"{lib.relative_to(repo_root)}: {line.strip()}")
+if lgpl_hits:
+    fail(6, "Zero LGPL symbols in libxello_core.a", lgpl_hits)
+else:
+    detail = f"{len(core_libs)} archive(s) clean" if core_libs else "no libxello_core.a built yet (skipped)"
+    ok(6, "Zero LGPL symbols in libxello_core.a", detail)
+
+# ---------------------------------------------------------------------------
+# [07/11] Plist & Entitlements contract (plutil -lint + exact keys)
+# ---------------------------------------------------------------------------
+plist_errors: list[str] = []
+plist_paths = [
+    repo_root / "app/Info.plist",
+    repo_root / "app/Xello.entitlements",
+    repo_root / "packaging/ExportOptions.developer-id.plist",
+]
+for pp in plist_paths:
+    if not pp.is_file():
+        plist_errors.append(f"Missing required plist: {pp.relative_to(repo_root)}")
+        continue
+    res = subprocess.run(["/usr/bin/plutil", "-lint", str(pp)], capture_output=True, text=True, check=False)
+    if res.returncode != 0:
+        plist_errors.append(f"plutil -lint failed for {pp.relative_to(repo_root)}: {res.stdout.strip()} {res.stderr.strip()}")
+
+if not plist_errors:
+    info = plistlib.loads((repo_root / "app/Info.plist").read_bytes())
+    if info.get("CFBundleIdentifier") != "com.xello.emulator":
+        plist_errors.append(f"Info.plist CFBundleIdentifier={info.get('CFBundleIdentifier')!r} (expected com.xello.emulator)")
+    if str(info.get("LSMinimumSystemVersion")) != "27.0":
+        plist_errors.append(f"Info.plist LSMinimumSystemVersion={info.get('LSMinimumSystemVersion')!r} (expected '27.0')")
+    if info.get("LSSupportsGameMode") is not True:
+        plist_errors.append("Info.plist missing LSSupportsGameMode = true")
+    if info.get("LSApplicationCategoryType") != "public.app-category.games":
+        plist_errors.append("Info.plist LSApplicationCategoryType != public.app-category.games")
+    for bad in ("GCSupportsGameMode", "NSSupportsAutomaticGraphicsSwitching"):
+        if bad in info:
+            plist_errors.append(f"Info.plist contains forbidden deprecated key {bad}")
+
+    ent = plistlib.loads((repo_root / "app/Xello.entitlements").read_bytes())
+    if ent != {"com.apple.security.cs.allow-jit": True}:
+        plist_errors.append(f"Xello.entitlements must contain ONLY allow-jit=true (got {ent!r})")
+
+    exp = plistlib.loads((repo_root / "packaging/ExportOptions.developer-id.plist").read_bytes())
+    if exp.get("method") != "developer-id":
+        plist_errors.append(f"ExportOptions method={exp.get('method')!r} (expected 'developer-id')")
+
+if plist_errors:
+    fail(7, "Plist & Entitlements contract", plist_errors)
+else:
+    ok(7, "Plist & Entitlements contract", "3 plists linted & verified")
+
+# ---------------------------------------------------------------------------
+# [08/11] TOML manifests & config/default.config.toml CVar parity
+# ---------------------------------------------------------------------------
+toml_errors: list[str] = []
+toml_files = walk_files(["config", "profiles", "patches", "tests/playtest"], exts={".toml"})
+parsed_default_cfg: dict = {}
+for tf in toml_files:
+    rel = tf.relative_to(repo_root).as_posix()
+    try:
+        data = tomllib.loads(tf.read_text(encoding="utf-8"))
+        if rel == "config/default.config.toml":
+            parsed_default_cfg = data
+    except Exception as exc:
+        toml_errors.append(f"{rel}: TOML parse error: {exc}")
+
+registered_cvars: set[str] = set()
+reg_re = re.compile(r'Register\s*<[^>]+>\s*\(\s*"([^"]+)"\s*,\s*"([^"]+)"', re.S)
+for sf in walk_files(["src"], exts={".cc", ".cpp", ".mm", ".h", ".hpp"}):
+    txt = sf.read_text(encoding="utf-8", errors="replace")
+    for m in reg_re.finditer(txt):
+        registered_cvars.add(f"{m.group(1)}.{m.group(2)}")
+
+# 3 explicit legacy/reserved compatibility keys asserted by tests/unit/base/cvar_test.cc
+test_compat_cvars = {"cpu.jit_code_cache_mb", "cpu.clock_scale", "telemetry.capture_frame"}
+
+def flatten_toml_keys(tbl: dict, prefix: str = "") -> list[str]:
+    keys: list[str] = []
+    for k, v in tbl.items():
+        full = f"{prefix}.{k}" if prefix else k
+        if isinstance(v, dict):
+            keys.extend(flatten_toml_keys(v, full))
+        else:
+            keys.append(full)
+    return keys
+
+default_keys = flatten_toml_keys(parsed_default_cfg)
+for key in default_keys:
+    if key not in registered_cvars and key not in test_compat_cvars:
+        toml_errors.append(f"config/default.config.toml key '{key}' is not registered in src/")
+
+if toml_errors:
+    fail(8, "TOML manifests & default.config.toml CVar parity", toml_errors)
+else:
+    ok(8, "TOML manifests & default.config.toml CVar parity", f"{len(toml_files)} TOMLs valid, {len(default_keys)} config keys synced ({len(registered_cvars)} live CVars)")
+
+# ---------------------------------------------------------------------------
+# [09/11] Markdown file:// links & heading anchors
+# ---------------------------------------------------------------------------
+link_errors: list[str] = []
+md_files = walk_files(
+    ["AGENTS.md", "IMPLEMENTATION_PLAN.md", "docs", "tests", "packaging", "patches"],
+    exts={".md"},
+)
+link_re = re.compile(r"\[[^\]]*\]\((file://[^)\s]+)\)")
+heading_re = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
+anchor_cache: dict[Path, set[str]] = {}
+
+
+def github_slug(heading: str) -> str:
+    s = heading.strip()
+    # Strip markdown inline links [label](url) -> label
+    s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s)
+    # Strip backticks/bold/italic markers
+    s = s.replace("`", "").replace("*", "").replace("_", "")
+    s = s.lower()
+    out = []
+    for ch in s:
+        if ch.isalnum() or ch in (" ", "-"):
+            out.append(ch)
+    return "".join(out).replace(" ", "-")
+
+
+def get_anchors(path: Path) -> set[str]:
+    if path in anchor_cache:
+        return anchor_cache[path]
+    anchors: set[str] = set()
+    counts: dict[str, int] = {}
+    in_fence = False
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if line.lstrip().startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        m = heading_re.match(line)
+        if m:
+            slug = github_slug(m.group(2))
+            if slug in counts:
+                counts[slug] += 1
+                anchors.add(f"{slug}-{counts[slug]}")
+            else:
+                counts[slug] = 0
+                anchors.add(slug)
+    anchor_cache[path] = anchors
+    return anchors
+
+
+total_links = 0
+for mf in md_files:
+    rel = mf.relative_to(repo_root).as_posix()
+    in_fence = False
+    for line_no, line in enumerate(mf.read_text(encoding="utf-8", errors="replace").splitlines(), start=1):
+        if line.lstrip().startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        for m in link_re.finditer(line):
+            total_links += 1
+            url = m.group(1)
+            parsed = urllib.parse.urlsplit(url)
+            target = Path(urllib.parse.unquote(parsed.path))
+            if not target.exists():
+                link_errors.append(f"{rel}:{line_no}: broken file:// target '{target}'")
+                continue
+            frag = urllib.parse.unquote(parsed.fragment)
+            if frag and target.is_file() and target.suffix == ".md":
+                if re.fullmatch(r"L\d+(?:-L\d+)?", frag):
+                    continue
+                anchors = get_anchors(target)
+                if frag not in anchors:
+                    link_errors.append(f"{rel}:{line_no}: broken anchor '#{frag}' in {target.name}")
+
+if link_errors:
+    fail(9, "Markdown file:// links & heading anchors", link_errors)
+else:
+    ok(9, "Markdown file:// links & heading anchors", f"{total_links} links across {len(md_files)} docs verified")
+
+# ---------------------------------------------------------------------------
+# [10/11] Xcode .xcfilelist freshness (when build/xello_core_inputs.xcfilelist exists)
+# ---------------------------------------------------------------------------
+inputs_xcf = repo_root / "build/xello_core_inputs.xcfilelist"
+gen_script = repo_root / "scripts/gen_xcfilelists.sh"
+if inputs_xcf.is_file() and gen_script.is_file():
+    res = subprocess.run([str(gen_script), "--check"], capture_output=True, text=True, check=False)
+    if res.returncode == 0:
+        ok(10, "Xcode .xcfilelist freshness", "up to date")
+    else:
+        msg = (res.stderr or res.stdout).strip().splitlines() or ["xcfilelist check failed"]
+        fail(10, "Xcode .xcfilelist freshness", msg)
+else:
+    ok(10, "Xcode .xcfilelist freshness", "no build/xello_core_inputs.xcfilelist yet (skipped)")
+
+# ---------------------------------------------------------------------------
+# [11/11] Git read-only corpus ignore & clean-tracking check
+# ---------------------------------------------------------------------------
+git_errors: list[str] = []
+for corpus in ("games", "SystemUpdate", ".local-baselines"):
+    ig = subprocess.run(["git", "check-ignore", "-q", corpus], cwd=repo_root, check=False)
+    if ig.returncode != 0:
+        git_errors.append(f"'{corpus}/' is NOT ignored by .gitignore!")
+    ls = subprocess.run(["git", "ls-files", corpus], cwd=repo_root, capture_output=True, text=True, check=False)
+    if ls.stdout.strip():
+        git_errors.append(f"Tracked files found under forbidden directory '{corpus}/'!")
+
+if git_errors:
+    fail(11, "Git read-only corpus hygiene", git_errors)
+else:
+    ok(11, "Git read-only corpus hygiene", "games/, SystemUpdate/, .local-baselines/ ignored & untracked")
+
+if failures:
+    print(f"\n[hygiene] FAILED ({len(failures)}/11 checks failed: {', '.join(failures)})", file=sys.stderr)
+    sys.exit(1)
+
+print("\n[hygiene] ALL 11 CHECKS PASSED.")
+PYEOF

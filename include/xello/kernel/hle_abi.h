@@ -44,6 +44,24 @@ inline constexpr std::uint32_t ppc_stack_arg64_offset = 0x50U;
 inline constexpr std::uint32_t ppc_stack_arg32_offset = 0x54U;
 inline constexpr std::uint32_t ppc_stack_arg_stride = 8U;
 
+[[nodiscard]] inline bool IsGuestStackSlotReadable(const memory::Memory& memory,
+                                                   std::uint32_t slot_va,
+                                                   std::uint32_t byte_size) noexcept {
+  if (!memory.IsInitialized() || slot_va < 0x10000U || byte_size == 0U) {
+    return false;
+  }
+  const std::uint64_t end = static_cast<std::uint64_t>(slot_va) + byte_size;
+  if (end > 0x100000000ULL) {
+    return false;
+  }
+  const auto first = memory.shadow_page_table().LoadAddress(slot_va);
+  if (first.Access() == memory::PageAccess::kNoAccess) {
+    return false;
+  }
+  const auto last = memory.shadow_page_table().LoadAddress(static_cast<std::uint32_t>(end - 1ULL));
+  return last.Access() != memory::PageAccess::kNoAccess;
+}
+
 [[nodiscard]] inline std::uint64_t ArgU64(const cpu::ppc::PPCContext& ctx,
                                           std::uint32_t index) noexcept {
   if (index < 8U) {
@@ -53,7 +71,13 @@ inline constexpr std::uint32_t ppc_stack_arg_stride = 8U;
     return 0ULL;
   }
   const auto sp = static_cast<std::uint32_t>(ctx.r[1]);
+  if (sp < 0x10000U) {
+    return 0ULL;
+  }
   const std::uint32_t slot_va = sp + ppc_stack_arg64_offset + ((index - 8U) * ppc_stack_arg_stride);
+  if (slot_va < sp) {
+    return 0ULL;
+  }
   return base::LoadBigEndian<std::uint64_t>(ctx.virtual_membase +
                                             memory::Memory::TranslateVirtualOffset(slot_va));
 }
@@ -66,6 +90,9 @@ inline constexpr std::uint32_t ppc_stack_arg_stride = 8U;
   }
   const auto sp = static_cast<std::uint32_t>(ctx.r[1]);
   const std::uint32_t slot_va = sp + ppc_stack_arg64_offset + ((index - 8U) * ppc_stack_arg_stride);
+  if (slot_va < sp || !IsGuestStackSlotReadable(memory, slot_va, sizeof(std::uint64_t))) {
+    return 0ULL;
+  }
   return memory.Read<std::uint64_t>(slot_va);
 }
 
@@ -78,7 +105,13 @@ inline constexpr std::uint32_t ppc_stack_arg_stride = 8U;
     return 0U;
   }
   const auto sp = static_cast<std::uint32_t>(ctx.r[1]);
+  if (sp < 0x10000U) {
+    return 0U;
+  }
   const std::uint32_t slot_va = sp + ppc_stack_arg32_offset + ((index - 8U) * ppc_stack_arg_stride);
+  if (slot_va < sp) {
+    return 0U;
+  }
   return base::LoadBigEndian<std::uint32_t>(ctx.virtual_membase +
                                             memory::Memory::TranslateVirtualOffset(slot_va));
 }
@@ -91,6 +124,9 @@ inline constexpr std::uint32_t ppc_stack_arg_stride = 8U;
   }
   const auto sp = static_cast<std::uint32_t>(ctx.r[1]);
   const std::uint32_t slot_va = sp + ppc_stack_arg32_offset + ((index - 8U) * ppc_stack_arg_stride);
+  if (slot_va < sp || !IsGuestStackSlotReadable(memory, slot_va, sizeof(std::uint32_t))) {
+    return 0U;
+  }
   return memory.Read<std::uint32_t>(slot_va);
 }
 
@@ -154,8 +190,20 @@ inline void ReturnU64(cpu::ppc::PPCContext& ctx, std::uint64_t value) noexcept {
   ctx.r[3] = value;
 }
 
+// Sign-extends a 32-bit value into the full 64-bit GPR, matching what genuine Xenon
+// kernel code produces (`lis r3, 0xC000` sign-extends), so failure codes stay negative
+// for 64-bit signed compares (`cmpdi r3, 0; blt`).
+[[nodiscard]] constexpr std::uint64_t SignExtendStatus(std::uint32_t status) noexcept {
+  return static_cast<std::uint64_t>(static_cast<std::int64_t>(static_cast<std::int32_t>(status)));
+}
+
 inline void ReturnStatus(cpu::ppc::PPCContext& ctx, std::uint32_t nt_status) noexcept {
-  ctx.r[3] = static_cast<std::uint64_t>(nt_status);
+  ctx.r[3] = SignExtendStatus(nt_status);
+}
+
+// HRESULT returns (0x8007xxxx, 0x82DAxxxx, ...) are 32-bit signed LONG values.
+inline void ReturnHResult(cpu::ppc::PPCContext& ctx, std::uint32_t hresult) noexcept {
+  ctx.r[3] = SignExtendStatus(hresult);
 }
 
 inline void ReturnBool(cpu::ppc::PPCContext& ctx, bool value) noexcept {

@@ -551,7 +551,14 @@ class HapticMotorChannel {
   std::shared_ptr<SyncedState> state_;
 };
 
+// Unique queue-specific keys used with dispatch_queue_set_specific / dispatch_get_specific
+// (context value = Impl*) to avoid self-deadlock when Shutdown() is invoked from a callback.
+const char kHandlerQueueSpecificKey = 0;
+const char kHapticsQueueSpecificKey = 0;
+
 struct ControllerHapticsBundle {
+  mutable std::mutex mutex;
+  bool torn_down = false;
   bool dual_handle = false;
   HapticMotorChannel left_handle;
   HapticMotorChannel right_handle;
@@ -564,7 +571,14 @@ struct ControllerHapticsBundle {
   std::shared_ptr<SyntheticChannelLog> right_trigger_log;
 
   void Setup(GCController* controller, bool enable_haptics) {
-    Teardown();
+    std::scoped_lock lock(mutex);
+    if (!torn_down) {
+      SetupLocked(controller, enable_haptics);
+    }
+  }
+
+  void SetupLocked(GCController* controller, bool enable_haptics) {
+    TeardownLocked();
     if (!enable_haptics || controller == nil || controller.haptics == nil) {
       return;
     }
@@ -586,8 +600,8 @@ struct ControllerHapticsBundle {
     }
   }
 
-  void SetupSynthetic(bool dual, bool triggers) {
-    Teardown();
+  void SetupSyntheticLocked(bool dual, bool triggers) {
+    TeardownLocked();
     left_log = std::make_shared<SyntheticChannelLog>();
     (void)left_handle.SetupWithAdapter(std::make_unique<SyntheticHapticEngineAdapter>(left_log),
                                        default_left_rumble_sharpness);
@@ -610,6 +624,13 @@ struct ControllerHapticsBundle {
   }
 
   void ApplyRumble(const HapticRumbleCommand& cmd) {
+    std::scoped_lock lock(mutex);
+    if (!torn_down) {
+      ApplyRumbleLocked(cmd);
+    }
+  }
+
+  void ApplyRumbleLocked(const HapticRumbleCommand& cmd) {
     if (dual_handle) {
       left_handle.ApplyIntensity(cmd.left_heavy_intensity, cmd.left_sharpness);
       right_handle.ApplyIntensity(cmd.right_light_intensity, cmd.right_sharpness);
@@ -619,15 +640,21 @@ struct ControllerHapticsBundle {
                                                                                : cmd.left_sharpness;
       left_handle.ApplyIntensity(blended, sharp);
     }
-    ApplyImpulseTriggers(cmd.left_trigger_intensity, cmd.right_trigger_intensity);
+    ApplyImpulseTriggersLocked(cmd.left_trigger_intensity, cmd.right_trigger_intensity);
   }
 
-  void ApplyImpulseTriggers(float left_intensity, float right_intensity) {
+  void ApplyImpulseTriggersLocked(float left_intensity, float right_intensity) {
     left_trigger.ApplyIntensity(left_intensity, default_right_rumble_sharpness);
     right_trigger.ApplyIntensity(right_intensity, default_right_rumble_sharpness);
   }
 
   void Teardown() {
+    std::scoped_lock lock(mutex);
+    torn_down = true;
+    TeardownLocked();
+  }
+
+  void TeardownLocked() {
     left_handle.Teardown();
     right_handle.Teardown();
     left_trigger.Teardown();
@@ -641,47 +668,43 @@ struct ControllerSlotMeta {
   ConnectedControllerInfo info{};
   XInputVibration last_vibration{};
   bool last_guide_pressed = false;
-  std::unique_ptr<ControllerHapticsBundle> haptics;
+  std::shared_ptr<ControllerHapticsBundle> haptics;
 };
 
 }  // namespace
 
-struct GCInputDriver::Impl {
-  struct SharedState {
-    std::atomic<bool> alive{true};
-    std::atomic<bool> initialized{false};
-    std::atomic<bool> rumble_enabled{true};
+struct GCInputDriver::Impl : public std::enable_shared_from_this<GCInputDriver::Impl> {
+  std::atomic<bool> alive{true};
+  std::atomic<bool> initialized{false};
+  std::atomic<bool> rumble_enabled{true};
 
-    std::array<AtomicGamepadSlot, max_input_users> atomic_slots{};
+  std::array<AtomicGamepadSlot, max_input_users> atomic_slots{};
 
-    mutable std::mutex mutex;
-    GCDriverConfig config{};
-    std::array<ControllerSlotMeta, max_input_users> meta{};
-    GuideButtonCallback guide_callback;
-    GuideSettingsChangedCallback guide_settings_callback;
-    ControllerConnectionCallback connection_callback;
-  };
+  mutable std::mutex mutex;
+  GCDriverConfig config{};
+  std::array<ControllerSlotMeta, max_input_users> meta{};
+  GuideButtonCallback guide_callback;
+  GuideSettingsChangedCallback guide_settings_callback;
+  ControllerConnectionCallback connection_callback;
 
-  std::shared_ptr<SharedState> shared;
+  // Objective-C ARC objects guarded by `mutex` (snapshot under lock, use outside).
   dispatch_queue_t handler_queue = nil;
   dispatch_queue_t haptics_queue = nil;
+  NSOperationQueue* notification_queue = nil;
   id connect_observer = nil;
   id disconnect_observer = nil;
   GCControllerHomeButtonSettingsManager* home_settings_manager = nil;
 
-  explicit Impl(GCDriverConfig cfg) : shared(std::make_shared<SharedState>()) {
-    shared->config = cfg;
-    shared->rumble_enabled.store(cfg.rumble.enabled && cfg.enable_haptics,
-                                 std::memory_order_release);
+  explicit Impl(GCDriverConfig cfg) : config(cfg) {
+    rumble_enabled.store(cfg.rumble.enabled && cfg.enable_haptics, std::memory_order_release);
     for (std::uint32_t i = 0U; i < max_input_users; ++i) {
-      shared->meta[i].info.user_index = i;
+      meta[i].info.user_index = i;
     }
   }
 
-  static void PublishControllerState(const std::shared_ptr<SharedState>& state,
-                                     std::uint32_t slot_index, GCController* controller) {
-    if (state == nullptr || !state->alive.load(std::memory_order_acquire) ||
-        slot_index >= max_input_users || controller == nil) {
+  void PublishControllerState(std::uint32_t slot_index, GCController* controller) {
+    if (!alive.load(std::memory_order_acquire) || slot_index >= max_input_users ||
+        controller == nil) {
       return;
     }
 
@@ -692,12 +715,12 @@ struct GCInputDriver::Impl {
     bool guide_now = false;
 
     {
-      std::scoped_lock lock(state->mutex);
-      auto& slot_meta = state->meta[slot_index];
+      std::scoped_lock lock(mutex);
+      auto& slot_meta = meta[slot_index];
       if (slot_meta.controller != controller) {
         return;
       }
-      mapping_copy = state->config.mapping;
+      mapping_copy = config.mapping;
       kind = slot_meta.info.kind;
     }
 
@@ -705,16 +728,16 @@ struct GCInputDriver::Impl {
     const XInputGamepad xinput = ConvertRawSampleToXInputGamepad(raw, mapping_copy);
     const std::uint64_t now_ns = xello::base::QueryHostUptimeNs();
 
-    (void)state->atomic_slots[slot_index].Publish(xinput, true, raw.guide_pressed, kind, now_ns);
+    (void)atomic_slots[slot_index].Publish(xinput, true, raw.guide_pressed, kind, now_ns);
 
     {
-      std::scoped_lock lock(state->mutex);
-      auto& slot_meta = state->meta[slot_index];
+      std::scoped_lock lock(mutex);
+      auto& slot_meta = meta[slot_index];
       if (slot_meta.controller == controller && slot_meta.last_guide_pressed != raw.guide_pressed) {
         slot_meta.last_guide_pressed = raw.guide_pressed;
         guide_now = raw.guide_pressed;
-        notify_guide = static_cast<bool>(state->guide_callback);
-        guide_cb = state->guide_callback;
+        notify_guide = static_cast<bool>(guide_callback);
+        guide_cb = guide_callback;
       }
     }
 
@@ -723,25 +746,23 @@ struct GCInputDriver::Impl {
     }
   }
 
-  static void HandleGuideButtonEdge(const std::shared_ptr<SharedState>& state,
-                                    std::uint32_t slot_index, bool pressed) {
-    if (state == nullptr || !state->alive.load(std::memory_order_acquire) ||
-        slot_index >= max_input_users) {
+  void HandleGuideButtonEdge(std::uint32_t slot_index, bool pressed) {
+    if (!alive.load(std::memory_order_acquire) || slot_index >= max_input_users) {
       return;
     }
 
     GuideButtonCallback guide_cb;
     bool changed = false;
     {
-      std::scoped_lock lock(state->mutex);
-      auto& slot_meta = state->meta[slot_index];
+      std::scoped_lock lock(mutex);
+      auto& slot_meta = meta[slot_index];
       if (!slot_meta.info.connected) {
         return;
       }
       if (slot_meta.last_guide_pressed != pressed) {
         slot_meta.last_guide_pressed = pressed;
         changed = true;
-        guide_cb = state->guide_callback;
+        guide_cb = guide_callback;
       }
     }
 
@@ -758,19 +779,25 @@ struct GCInputDriver::Impl {
     std::int32_t assigned_slot = -1;
     ConnectedControllerInfo info_copy{};
     ControllerConnectionCallback conn_cb;
+    std::shared_ptr<ControllerHapticsBundle> haptics_bundle;
+    dispatch_queue_t handler_q = nil;
+    dispatch_queue_t haptics_q = nil;
     bool enable_haptics = false;
     bool enable_guide_capture = false;
 
     {
-      std::scoped_lock lock(shared->mutex);
+      std::scoped_lock lock(mutex);
+      if (!alive.load(std::memory_order_acquire)) {
+        return -1;
+      }
       // Avoid double-attaching the same GCController instance.
       for (std::uint32_t i = 0U; i < max_input_users; ++i) {
-        if (shared->meta[i].controller == controller) {
+        if (meta[i].controller == controller) {
           return static_cast<std::int32_t>(i);
         }
       }
       for (std::uint32_t i = 0U; i < max_input_users; ++i) {
-        if (shared->meta[i].controller == nil) {
+        if (meta[i].controller == nil) {
           assigned_slot = static_cast<std::int32_t>(i);
           break;
         }
@@ -783,7 +810,7 @@ struct GCInputDriver::Impl {
       }
 
       const auto slot_idx = static_cast<std::uint32_t>(assigned_slot);
-      auto& slot_meta = shared->meta[slot_idx];
+      auto& slot_meta = meta[slot_idx];
       slot_meta.controller = controller;
       slot_meta.last_vibration = XInputVibration{};
       slot_meta.last_guide_pressed = false;
@@ -823,17 +850,20 @@ struct GCInputDriver::Impl {
       }
 
       slot_meta.info = info;
-      slot_meta.haptics = std::make_unique<ControllerHapticsBundle>();
+      slot_meta.haptics = std::make_shared<ControllerHapticsBundle>();
+      haptics_bundle = slot_meta.haptics;
       info_copy = info;
-      conn_cb = shared->connection_callback;
-      enable_haptics = shared->config.enable_haptics;
-      enable_guide_capture = shared->config.enable_guide_button_capture;
+      conn_cb = connection_callback;
+      handler_q = handler_queue;
+      haptics_q = haptics_queue;
+      enable_haptics = config.enable_haptics;
+      enable_guide_capture = config.enable_guide_button_capture;
     }
 
     const auto slot_idx = static_cast<std::uint32_t>(assigned_slot);
 
-    if (handler_queue != nil) {
-      controller.handlerQueue = handler_queue;
+    if (handler_q != nil) {
+      controller.handlerQueue = handler_q;
     }
     if (!controller.isSnapshot) {
       controller.playerIndex = static_cast<GCControllerPlayerIndex>(slot_idx);
@@ -845,15 +875,14 @@ struct GCInputDriver::Impl {
       home_btn.preferredSystemGestureState = GCSystemGestureStateDisabled;
     }
 
-    std::weak_ptr<SharedState> weak_shared = shared;
+    std::weak_ptr<Impl> weak_impl = weak_from_this();
     __weak GCController* weak_controller = controller;
 
     controller.extendedGamepad.valueChangedHandler =
         ^(GCExtendedGamepad* /*gamepad*/, GCControllerElement* /*element*/) {
           GCController* strong_ctrl = weak_controller;
-          auto strong_state = weak_shared.lock();
-          if (strong_ctrl != nil && strong_state != nullptr) {
-            PublishControllerState(strong_state, slot_idx, strong_ctrl);
+          if (auto self = weak_impl.lock(); strong_ctrl != nil && self != nullptr) {
+            self->PublishControllerState(slot_idx, strong_ctrl);
           }
         };
 
@@ -861,39 +890,50 @@ struct GCInputDriver::Impl {
       home_btn.pressedChangedHandler =
           ^(GCControllerButtonInput* /*button*/, float /*value*/, BOOL pressed) {
             GCController* strong_ctrl = weak_controller;
-            auto strong_state = weak_shared.lock();
-            if (strong_ctrl != nil && strong_state != nullptr) {
-              PublishControllerState(strong_state, slot_idx, strong_ctrl);
-              HandleGuideButtonEdge(strong_state, slot_idx, pressed == YES);
+            if (auto self = weak_impl.lock(); strong_ctrl != nil && self != nullptr) {
+              self->PublishControllerState(slot_idx, strong_ctrl);
+              self->HandleGuideButtonEdge(slot_idx, pressed == YES);
             }
           };
     }
 
     // Initialize CoreHaptics dual-motor engines on the haptics queue (gracefully skipped if
-    // absent).
-    if (enable_haptics && controller.haptics != nil && haptics_queue != nil) {
-      dispatch_async(haptics_queue, ^{
-        auto strong_state = weak_shared.lock();
-        if (strong_state == nullptr || !strong_state->alive.load(std::memory_order_acquire)) {
+    // absent). Never hold the global `Impl::mutex` during CoreHaptics IPC; lock per-slot bundle.
+    if (enable_haptics && controller.haptics != nil && haptics_q != nil &&
+        haptics_bundle != nullptr) {
+      std::weak_ptr<ControllerHapticsBundle> weak_bundle = haptics_bundle;
+      dispatch_async(haptics_q, ^{
+        auto self = weak_impl.lock();
+        if (self == nullptr || !self->alive.load(std::memory_order_acquire)) {
           return;
         }
-        std::scoped_lock lock(strong_state->mutex);
-        auto& slot_meta = strong_state->meta[slot_idx];
-        if (slot_meta.controller == controller && slot_meta.haptics != nullptr) {
-          slot_meta.haptics->Setup(controller, true);
+        auto strong_bundle = weak_bundle.lock();
+        if (strong_bundle == nullptr) {
+          return;
+        }
+        {
+          std::scoped_lock lock(self->mutex);
+          const auto& slot_meta = self->meta[slot_idx];
+          if (slot_meta.controller != controller || slot_meta.haptics != strong_bundle) {
+            return;
+          }
+        }
+        std::scoped_lock haptics_lock(strong_bundle->mutex);
+        if (!strong_bundle->torn_down) {
+          strong_bundle->SetupLocked(controller, true);
         }
       });
     }
 
     // Publish initial snapshot immediately so synchronous GetState sees the controller right away.
-    PublishControllerState(shared, slot_idx, controller);
+    PublishControllerState(slot_idx, controller);
 
     XELLO_LOG_INFO(base::LogCategory::kHid,
                    "Attached GameController slot {}: '{}' (kind={}, haptics={}, dual_handle={})",
                    slot_idx, info_copy.vendor_name, ControllerKindName(info_copy.kind),
                    info_copy.has_haptics, info_copy.has_dual_handle_haptics);
 
-    if (conn_cb) {
+    if (conn_cb && alive.load(std::memory_order_acquire)) {
       conn_cb(slot_idx, true, info_copy);
     }
     return assigned_slot;
@@ -907,11 +947,11 @@ struct GCInputDriver::Impl {
     GCController* detached_controller = nil;
     ConnectedControllerInfo prev_info{};
     ControllerConnectionCallback conn_cb;
-    std::unique_ptr<ControllerHapticsBundle> haptics_to_teardown;
+    std::shared_ptr<ControllerHapticsBundle> haptics_to_teardown;
 
     {
-      std::scoped_lock lock(shared->mutex);
-      auto& slot_meta = shared->meta[slot_index];
+      std::scoped_lock lock(mutex);
+      auto& slot_meta = meta[slot_index];
       if (slot_meta.controller == nil) {
         return false;
       }
@@ -926,7 +966,7 @@ struct GCInputDriver::Impl {
       slot_meta.info.user_index = slot_index;
       slot_meta.last_vibration = XInputVibration{};
       slot_meta.last_guide_pressed = false;
-      conn_cb = shared->connection_callback;
+      conn_cb = connection_callback;
     }
 
     if (detached_controller != nil) {
@@ -944,12 +984,12 @@ struct GCInputDriver::Impl {
       haptics_to_teardown->Teardown();
     }
 
-    shared->atomic_slots[slot_index].PublishDisconnected(xello::base::QueryHostUptimeNs());
+    atomic_slots[slot_index].PublishDisconnected(xello::base::QueryHostUptimeNs());
 
     XELLO_LOG_INFO(base::LogCategory::kHid, "Detached GameController slot {}: '{}'", slot_index,
                    prev_info.vendor_name);
 
-    if (conn_cb && shared->alive.load(std::memory_order_acquire)) {
+    if (conn_cb && alive.load(std::memory_order_acquire)) {
       conn_cb(slot_index, false, prev_info);
     }
     return true;
@@ -961,9 +1001,9 @@ struct GCInputDriver::Impl {
     }
     std::uint32_t found_slot = max_input_users;
     {
-      std::scoped_lock lock(shared->mutex);
+      std::scoped_lock lock(mutex);
       for (std::uint32_t i = 0U; i < max_input_users; ++i) {
-        if (shared->meta[i].controller == controller) {
+        if (meta[i].controller == controller) {
           found_slot = i;
           break;
         }
@@ -975,7 +1015,7 @@ struct GCInputDriver::Impl {
   }
 };
 
-GCInputDriver::GCInputDriver(GCDriverConfig config) : impl_(std::make_unique<Impl>(config)) {}
+GCInputDriver::GCInputDriver(GCDriverConfig config) : impl_(std::make_shared<Impl>(config)) {}
 
 GCInputDriver::~GCInputDriver() { Shutdown(); }
 
@@ -1080,95 +1120,142 @@ bool GCInputDriver::ValidateCoreHapticsPatternForTesting(float base_sharpness,
 }
 
 bool GCInputDriver::Initialize() {
-  if (impl_->shared->initialized.exchange(true, std::memory_order_acq_rel)) {
+  if (impl_->initialized.exchange(true, std::memory_order_acq_rel)) {
     return true;
   }
 
   EnsureHidCVarsRegistered();
-  impl_->shared->alive.store(true, std::memory_order_release);
+  impl_->alive.store(true, std::memory_order_release);
 
   @autoreleasepool {
     GCDriverConfig cfg_copy{};
     {
-      std::scoped_lock lock(impl_->shared->mutex);
-      cfg_copy = impl_->shared->config;
+      std::scoped_lock lock(impl_->mutex);
+      cfg_copy = impl_->config;
     }
 
     GCController.shouldMonitorBackgroundEvents = cfg_copy.monitor_background_events ? YES : NO;
 
     dispatch_queue_attr_t input_attr = dispatch_queue_attr_make_with_qos_class(
         DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
-    impl_->handler_queue = dispatch_queue_create("com.xello.hid.gamecontroller", input_attr);
+    dispatch_queue_t handler_q = dispatch_queue_create("com.xello.hid.gamecontroller", input_attr);
+    dispatch_queue_set_specific(handler_q, &kHandlerQueueSpecificKey, impl_.get(), nullptr);
 
     dispatch_queue_attr_t haptics_attr =
         dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
-    impl_->haptics_queue = dispatch_queue_create("com.xello.hid.haptics", haptics_attr);
+    dispatch_queue_t haptics_q = dispatch_queue_create("com.xello.hid.haptics", haptics_attr);
+    dispatch_queue_set_specific(haptics_q, &kHapticsQueueSpecificKey, impl_.get(), nullptr);
+
+    NSOperationQueue* notif_q = [[NSOperationQueue alloc] init];
+    notif_q.maxConcurrentOperationCount = 1;
+    notif_q.name = @"com.xello.hid.gamecontroller.notifications";
+
+    std::weak_ptr<Impl> weak_impl = impl_;
 
     // Initialize macOS 27 GCControllerHomeButtonSettingsManager.
-    impl_->home_settings_manager =
-        [[GCControllerHomeButtonSettingsManager alloc] initWithQueue:impl_->handler_queue];
-    if (impl_->home_settings_manager != nil) {
-      std::weak_ptr<Impl::SharedState> weak_shared = impl_->shared;
-      impl_->home_settings_manager.settingsDidChangeHandler =
-          ^(GCControllerHomeButtonSettingsManager* manager) {
-            auto strong_state = weak_shared.lock();
-            if (strong_state == nullptr || !strong_state->alive.load(std::memory_order_acquire)) {
-              return;
-            }
-            NSError* err = nil;
-            const GCControllerHomeButtonSettingInAppAction raw =
-                [manager readControllerHomeButtonInAppActionWithError:&err];
-            const GuideButtonAction mapped = MapRawInAppHomeAction(static_cast<std::int64_t>(raw));
-            GuideSettingsChangedCallback cb;
-            {
-              std::scoped_lock lock(strong_state->mutex);
-              cb = strong_state->guide_settings_callback;
-            }
-            if (cb) {
-              cb(mapped);
-            }
-          };
+    GCControllerHomeButtonSettingsManager* home_mgr =
+        [[GCControllerHomeButtonSettingsManager alloc] initWithQueue:handler_q];
+    if (home_mgr != nil) {
+      home_mgr.settingsDidChangeHandler = ^(GCControllerHomeButtonSettingsManager* manager) {
+        auto self = weak_impl.lock();
+        if (self == nullptr || !self->alive.load(std::memory_order_acquire)) {
+          return;
+        }
+        NSError* err = nil;
+        const GCControllerHomeButtonSettingInAppAction raw =
+            [manager readControllerHomeButtonInAppActionWithError:&err];
+        const GuideButtonAction mapped = MapRawInAppHomeAction(static_cast<std::int64_t>(raw));
+        GuideSettingsChangedCallback cb;
+        {
+          std::scoped_lock lock(self->mutex);
+          cb = self->guide_settings_callback;
+        }
+        if (cb) {
+          cb(mapped);
+        }
+      };
     }
 
-    // Subscribe to connect / disconnect notifications.
-    Impl* raw_impl = impl_.get();
-    std::weak_ptr<Impl::SharedState> weak_shared = impl_->shared;
+    bool early_aborted = false;
+    {
+      std::scoped_lock lock(impl_->mutex);
+      if (!impl_->alive.load(std::memory_order_acquire)) {
+        early_aborted = true;
+      } else {
+        impl_->handler_queue = handler_q;
+        impl_->haptics_queue = haptics_q;
+        impl_->notification_queue = notif_q;
+        impl_->home_settings_manager = home_mgr;
+      }
+    }
+    if (early_aborted) {
+      if (home_mgr != nil) {
+        home_mgr.settingsDidChangeHandler = nil;
+      }
+      return false;
+    }
 
-    impl_->connect_observer = [NSNotificationCenter.defaultCenter
+    // Subscribe to connect / disconnect notifications on the dedicated serial NSOperationQueue,
+    // capturing std::weak_ptr<Impl> directly (zero raw Impl* captures).
+    id conn_obs = [NSNotificationCenter.defaultCenter
         addObserverForName:GCControllerDidConnectNotification
                     object:nil
-                     queue:nil
+                     queue:notif_q
                 usingBlock:^(NSNotification* note) {
-                  auto strong_state = weak_shared.lock();
-                  if (strong_state == nullptr ||
-                      !strong_state->alive.load(std::memory_order_acquire)) {
+                  auto self = weak_impl.lock();
+                  if (self == nullptr || !self->alive.load(std::memory_order_acquire)) {
                     return;
                   }
                   if ([note.object isKindOfClass:[GCController class]]) {
                     auto* controller = static_cast<GCController*>(note.object);
-                    (void)raw_impl->AttachController(controller);
+                    (void)self->AttachController(controller);
                   }
                 }];
 
-    impl_->disconnect_observer = [NSNotificationCenter.defaultCenter
+    id disc_obs = [NSNotificationCenter.defaultCenter
         addObserverForName:GCControllerDidDisconnectNotification
                     object:nil
-                     queue:nil
+                     queue:notif_q
                 usingBlock:^(NSNotification* note) {
-                  auto strong_state = weak_shared.lock();
-                  if (strong_state == nullptr ||
-                      !strong_state->alive.load(std::memory_order_acquire)) {
+                  auto self = weak_impl.lock();
+                  if (self == nullptr || !self->alive.load(std::memory_order_acquire)) {
                     return;
                   }
                   if ([note.object isKindOfClass:[GCController class]]) {
                     auto* controller = static_cast<GCController*>(note.object);
-                    raw_impl->DetachController(controller);
+                    self->DetachController(controller);
                   }
                 }];
+
+    bool aborted = false;
+    {
+      std::scoped_lock lock(impl_->mutex);
+      if (!impl_->alive.load(std::memory_order_acquire)) {
+        aborted = true;
+      } else {
+        impl_->connect_observer = conn_obs;
+        impl_->disconnect_observer = disc_obs;
+      }
+    }
+    if (aborted) {
+      if (conn_obs != nil) {
+        [NSNotificationCenter.defaultCenter removeObserver:conn_obs];
+      }
+      if (disc_obs != nil) {
+        [NSNotificationCenter.defaultCenter removeObserver:disc_obs];
+      }
+      if (notif_q != nil && [NSOperationQueue currentQueue] != notif_q) {
+        [notif_q waitUntilAllOperationsAreFinished];
+      }
+      return false;
+    }
 
     // Enumerate any already-paired controllers immediately.
     NSArray<GCController*>* existing = [GCController controllers];
     for (GCController* controller in existing) {
+      if (!impl_->alive.load(std::memory_order_acquire)) {
+        break;
+      }
       (void)impl_->AttachController(controller);
     }
   }
@@ -1180,47 +1267,72 @@ bool GCInputDriver::Initialize() {
 }
 
 void GCInputDriver::Shutdown() {
-  if (!impl_->shared->initialized.exchange(false, std::memory_order_acq_rel)) {
+  if (!impl_->initialized.exchange(false, std::memory_order_acq_rel)) {
     return;
   }
 
-  impl_->shared->alive.store(false, std::memory_order_release);
+  impl_->alive.store(false, std::memory_order_release);
 
   @autoreleasepool {
-    if (impl_->connect_observer != nil) {
-      [NSNotificationCenter.defaultCenter removeObserver:impl_->connect_observer];
+    id conn_obs = nil;
+    id disc_obs = nil;
+    NSOperationQueue* notif_q = nil;
+    GCControllerHomeButtonSettingsManager* home_mgr = nil;
+    dispatch_queue_t handler_q = nil;
+    dispatch_queue_t haptics_q = nil;
+
+    {
+      std::scoped_lock lock(impl_->mutex);
+      conn_obs = impl_->connect_observer;
       impl_->connect_observer = nil;
-    }
-    if (impl_->disconnect_observer != nil) {
-      [NSNotificationCenter.defaultCenter removeObserver:impl_->disconnect_observer];
+      disc_obs = impl_->disconnect_observer;
       impl_->disconnect_observer = nil;
-    }
-    if (impl_->home_settings_manager != nil) {
-      impl_->home_settings_manager.settingsDidChangeHandler = nil;
+      notif_q = impl_->notification_queue;
+      impl_->notification_queue = nil;
+      home_mgr = impl_->home_settings_manager;
       impl_->home_settings_manager = nil;
+      handler_q = impl_->handler_queue;
+      impl_->handler_queue = nil;
+      haptics_q = impl_->haptics_queue;
+      impl_->haptics_queue = nil;
+    }
+
+    if (conn_obs != nil) {
+      [NSNotificationCenter.defaultCenter removeObserver:conn_obs];
+    }
+    if (disc_obs != nil) {
+      [NSNotificationCenter.defaultCenter removeObserver:disc_obs];
+    }
+    if (home_mgr != nil) {
+      home_mgr.settingsDidChangeHandler = nil;
+    }
+
+    // Drain any in-flight notification operations before detaching slots so no attach races past
+    // teardown (skip wait if Shutdown() was invoked from inside a notification callback).
+    if (notif_q != nil && [NSOperationQueue currentQueue] != notif_q) {
+      [notif_q waitUntilAllOperationsAreFinished];
     }
 
     for (std::uint32_t i = 0U; i < max_input_users; ++i) {
       (void)impl_->DetachControllerBySlot(i);
-      impl_->shared->atomic_slots[i].Reset();
+      impl_->atomic_slots[i].Reset();
     }
 
-    // Drain any in-flight blocks on handler and haptics queues before releasing queues.
-    if (impl_->handler_queue != nil) {
-      dispatch_sync(impl_->handler_queue, ^{
+    // Drain any in-flight blocks on handler and haptics queues before releasing them, skipping
+    // dispatch_sync if Shutdown() is already executing on that queue (prevents self-deadlock).
+    if (handler_q != nil && dispatch_get_specific(&kHandlerQueueSpecificKey) != impl_.get()) {
+      dispatch_sync(handler_q, ^{
                     });
-      impl_->handler_queue = nil;
     }
-    if (impl_->haptics_queue != nil) {
-      dispatch_sync(impl_->haptics_queue, ^{
+    if (haptics_q != nil && dispatch_get_specific(&kHapticsQueueSpecificKey) != impl_.get()) {
+      dispatch_sync(haptics_q, ^{
                     });
-      impl_->haptics_queue = nil;
     }
   }
 }
 
 bool GCInputDriver::IsInitialized() const noexcept {
-  return impl_->shared->initialized.load(std::memory_order_acquire);
+  return impl_->initialized.load(std::memory_order_acquire);
 }
 
 InputResult GCInputDriver::GetState(std::uint32_t user_index, XInputState* out_state,
@@ -1233,7 +1345,7 @@ InputResult GCInputDriver::GetState(std::uint32_t user_index, XInputState* out_s
   }
 
   // Zero locks, zero Objective-C message sends: pure lock-free atomic snapshot read.
-  const GamepadSlotSnapshot snap = impl_->shared->atomic_slots[user_index].ReadSnapshot();
+  const GamepadSlotSnapshot snap = impl_->atomic_slots[user_index].ReadSnapshot();
   if (!snap.connected) {
     return InputResult::kDeviceNotConnected;
   }
@@ -1248,13 +1360,13 @@ bool GCInputDriver::IsControllerConnected(std::uint32_t user_index) const noexce
   if (user_index >= max_input_users) {
     return false;
   }
-  return impl_->shared->atomic_slots[user_index].IsConnected();
+  return impl_->atomic_slots[user_index].IsConnected();
 }
 
 std::uint32_t GCInputDriver::ConnectedCount() const noexcept {
   std::uint32_t count = 0U;
   for (std::uint32_t i = 0U; i < max_input_users; ++i) {
-    if (impl_->shared->atomic_slots[i].IsConnected()) {
+    if (impl_->atomic_slots[i].IsConnected()) {
       ++count;
     }
   }
@@ -1267,9 +1379,13 @@ ConnectedControllerInfo GCInputDriver::GetControllerInfo(std::uint32_t user_inde
   if (user_index >= max_input_users) {
     return empty;
   }
-  std::scoped_lock lock(impl_->shared->mutex);
-  ConnectedControllerInfo info = impl_->shared->meta[user_index].info;
-  GCController* controller = impl_->shared->meta[user_index].controller;
+  ConnectedControllerInfo info{};
+  GCController* controller = nil;
+  {
+    std::scoped_lock lock(impl_->mutex);
+    info = impl_->meta[user_index].info;
+    controller = impl_->meta[user_index].controller;
+  }
   if (controller != nil && controller.battery != nil) {
     info.battery_level = controller.battery.batteryLevel;
     info.battery_state = GCInputDriver::MapRawBatteryState(
@@ -1294,34 +1410,42 @@ InputResult GCInputDriver::SetVibration(std::uint32_t user_index,
 
   RumbleMappingConfig rumble_cfg{};
   bool has_haptics = false;
+  dispatch_queue_t haptics_q = nil;
+  std::shared_ptr<ControllerHapticsBundle> haptics_bundle;
   {
-    std::scoped_lock lock(impl_->shared->mutex);
-    auto& slot_meta = impl_->shared->meta[user_index];
+    std::scoped_lock lock(impl_->mutex);
+    auto& slot_meta = impl_->meta[user_index];
     if (slot_meta.controller == nil) {
       return InputResult::kDeviceNotConnected;
     }
     slot_meta.last_vibration = vibration;
-    rumble_cfg = impl_->shared->config.rumble;
+    rumble_cfg = impl_->config.rumble;
     rumble_cfg.enabled =
-        rumble_cfg.enabled && impl_->shared->rumble_enabled.load(std::memory_order_acquire);
+        rumble_cfg.enabled && impl_->rumble_enabled.load(std::memory_order_acquire);
     has_haptics = slot_meta.info.has_haptics;
+    haptics_q = impl_->haptics_queue;
+    haptics_bundle = slot_meta.haptics;
   }
 
-  if (!has_haptics || impl_->haptics_queue == nil) {
+  if (!has_haptics || haptics_q == nil || haptics_bundle == nullptr) {
     return InputResult::kSuccess;
   }
 
   const HapticRumbleCommand cmd = MapXInputVibrationToHaptics(vibration, rumble_cfg);
-  std::weak_ptr<Impl::SharedState> weak_shared = impl_->shared;
-  dispatch_async(impl_->haptics_queue, ^{
-    auto strong_state = weak_shared.lock();
-    if (strong_state == nullptr || !strong_state->alive.load(std::memory_order_acquire)) {
+  std::weak_ptr<Impl> weak_impl = impl_;
+  std::weak_ptr<ControllerHapticsBundle> weak_bundle = haptics_bundle;
+  dispatch_async(haptics_q, ^{
+    auto self = weak_impl.lock();
+    if (self == nullptr || !self->alive.load(std::memory_order_acquire)) {
       return;
     }
-    std::scoped_lock lock(strong_state->mutex);
-    auto& slot_meta = strong_state->meta[user_index];
-    if (slot_meta.haptics != nullptr) {
-      slot_meta.haptics->ApplyRumble(cmd);
+    auto strong_bundle = weak_bundle.lock();
+    if (strong_bundle == nullptr) {
+      return;
+    }
+    std::scoped_lock haptics_lock(strong_bundle->mutex);
+    if (!strong_bundle->torn_down) {
+      strong_bundle->ApplyRumbleLocked(cmd);
     }
   });
   return InputResult::kSuccess;
@@ -1335,11 +1459,15 @@ InputResult GCInputDriver::SetImpulseTriggerVibration(std::uint32_t user_index,
 
   bool connected = false;
   bool has_triggers = false;
+  dispatch_queue_t haptics_q = nil;
+  std::shared_ptr<ControllerHapticsBundle> haptics_bundle;
   {
-    std::scoped_lock lock(impl_->shared->mutex);
-    auto& slot_meta = impl_->shared->meta[user_index];
+    std::scoped_lock lock(impl_->mutex);
+    auto& slot_meta = impl_->meta[user_index];
     connected = (slot_meta.controller != nil);
     has_triggers = slot_meta.info.has_impulse_triggers;
+    haptics_q = impl_->haptics_queue;
+    haptics_bundle = slot_meta.haptics;
   }
   if (!connected) {
     return InputResult::kDeviceNotConnected;
@@ -1347,8 +1475,8 @@ InputResult GCInputDriver::SetImpulseTriggerVibration(std::uint32_t user_index,
   if (!has_triggers) {
     return InputResult::kNotSupported;
   }
-  if (!impl_->shared->rumble_enabled.load(std::memory_order_acquire) ||
-      impl_->haptics_queue == nil) {
+  if (!impl_->rumble_enabled.load(std::memory_order_acquire) || haptics_q == nil ||
+      haptics_bundle == nullptr) {
     return InputResult::kSuccess;
   }
 
@@ -1357,16 +1485,20 @@ InputResult GCInputDriver::SetImpulseTriggerVibration(std::uint32_t user_index,
   const float right_clamped =
       std::isfinite(right_intensity) ? std::clamp(right_intensity, 0.0f, 1.0f) : 0.0f;
 
-  std::weak_ptr<Impl::SharedState> weak_shared = impl_->shared;
-  dispatch_async(impl_->haptics_queue, ^{
-    auto strong_state = weak_shared.lock();
-    if (strong_state == nullptr || !strong_state->alive.load(std::memory_order_acquire)) {
+  std::weak_ptr<Impl> weak_impl = impl_;
+  std::weak_ptr<ControllerHapticsBundle> weak_bundle = haptics_bundle;
+  dispatch_async(haptics_q, ^{
+    auto self = weak_impl.lock();
+    if (self == nullptr || !self->alive.load(std::memory_order_acquire)) {
       return;
     }
-    std::scoped_lock lock(strong_state->mutex);
-    auto& slot_meta = strong_state->meta[user_index];
-    if (slot_meta.haptics != nullptr) {
-      slot_meta.haptics->ApplyImpulseTriggers(left_clamped, right_clamped);
+    auto strong_bundle = weak_bundle.lock();
+    if (strong_bundle == nullptr) {
+      return;
+    }
+    std::scoped_lock haptics_lock(strong_bundle->mutex);
+    if (!strong_bundle->torn_down) {
+      strong_bundle->ApplyImpulseTriggersLocked(left_clamped, right_clamped);
     }
   });
   return InputResult::kSuccess;
@@ -1380,8 +1512,8 @@ InputResult GCInputDriver::SetDualSenseAdaptiveTrigger(std::uint32_t user_index,
 
   GCController* controller = nil;
   {
-    std::scoped_lock lock(impl_->shared->mutex);
-    controller = impl_->shared->meta[user_index].controller;
+    std::scoped_lock lock(impl_->mutex);
+    controller = impl_->meta[user_index].controller;
   }
   if (controller == nil) {
     return InputResult::kDeviceNotConnected;
@@ -1432,12 +1564,12 @@ XInputVibration GCInputDriver::GetLastVibration(std::uint32_t user_index) const 
   if (user_index >= max_input_users) {
     return XInputVibration{};
   }
-  std::scoped_lock lock(impl_->shared->mutex);
-  return impl_->shared->meta[user_index].last_vibration;
+  std::scoped_lock lock(impl_->mutex);
+  return impl_->meta[user_index].last_vibration;
 }
 
 void GCInputDriver::SetRumbleEnabled(bool enabled) noexcept {
-  impl_->shared->rumble_enabled.store(enabled, std::memory_order_release);
+  impl_->rumble_enabled.store(enabled, std::memory_order_release);
   if (!enabled) {
     for (std::uint32_t i = 0U; i < max_input_users; ++i) {
       if (IsControllerConnected(i)) {
@@ -1448,7 +1580,7 @@ void GCInputDriver::SetRumbleEnabled(bool enabled) noexcept {
 }
 
 bool GCInputDriver::IsRumbleEnabled() const noexcept {
-  return impl_->shared->rumble_enabled.load(std::memory_order_acquire);
+  return impl_->rumble_enabled.load(std::memory_order_acquire);
 }
 
 InputResult GCInputDriver::GetCapabilities(std::uint32_t user_index, std::uint32_t flags,
@@ -1466,8 +1598,8 @@ InputResult GCInputDriver::GetCapabilities(std::uint32_t user_index, std::uint32
   bool connected = false;
   bool has_haptics = false;
   {
-    std::scoped_lock lock(impl_->shared->mutex);
-    const auto& slot_meta = impl_->shared->meta[user_index];
+    std::scoped_lock lock(impl_->mutex);
+    const auto& slot_meta = impl_->meta[user_index];
     connected = (slot_meta.controller != nil);
     has_haptics = slot_meta.info.has_haptics;
   }
@@ -1494,7 +1626,11 @@ InputResult GCInputDriver::GetCapabilities(std::uint32_t user_index, std::uint32
 
 GuideButtonAction GCInputDriver::QueryGuideButtonSetting() const {
   @autoreleasepool {
-    GCControllerHomeButtonSettingsManager* mgr = impl_->home_settings_manager;
+    GCControllerHomeButtonSettingsManager* mgr = nil;
+    {
+      std::scoped_lock lock(impl_->mutex);
+      mgr = impl_->home_settings_manager;
+    }
     if (mgr == nil) {
       mgr = [[GCControllerHomeButtonSettingsManager alloc] init];
     }
@@ -1511,7 +1647,11 @@ GuideButtonAction GCInputDriver::QueryGuideButtonSetting() const {
 GuideButtonSettingsResult GCInputDriver::QueryGuideButtonSettingDetailed() const {
   GuideButtonSettingsResult result{};
   @autoreleasepool {
-    GCControllerHomeButtonSettingsManager* mgr = impl_->home_settings_manager;
+    GCControllerHomeButtonSettingsManager* mgr = nil;
+    {
+      std::scoped_lock lock(impl_->mutex);
+      mgr = impl_->home_settings_manager;
+    }
     if (mgr == nil) {
       mgr = [[GCControllerHomeButtonSettingsManager alloc] init];
     }
@@ -1536,7 +1676,11 @@ GuideButtonSettingsResult GCInputDriver::QueryGuideButtonSettingDetailed() const
 
 bool GCInputDriver::OpenGuideButtonSettings(std::string* out_error) const {
   @autoreleasepool {
-    GCControllerHomeButtonSettingsManager* mgr = impl_->home_settings_manager;
+    GCControllerHomeButtonSettingsManager* mgr = nil;
+    {
+      std::scoped_lock lock(impl_->mutex);
+      mgr = impl_->home_settings_manager;
+    }
     if (mgr == nil) {
       mgr = [[GCControllerHomeButtonSettingsManager alloc] init];
     }
@@ -1560,38 +1704,38 @@ bool GCInputDriver::OpenGuideButtonSettings(std::string* out_error) const {
 }
 
 void GCInputDriver::SetGuideButtonCallback(GuideButtonCallback callback) {
-  std::scoped_lock lock(impl_->shared->mutex);
-  impl_->shared->guide_callback = std::move(callback);
+  std::scoped_lock lock(impl_->mutex);
+  impl_->guide_callback = std::move(callback);
 }
 
 void GCInputDriver::SetGuideSettingsChangedCallback(GuideSettingsChangedCallback callback) {
-  std::scoped_lock lock(impl_->shared->mutex);
-  impl_->shared->guide_settings_callback = std::move(callback);
+  std::scoped_lock lock(impl_->mutex);
+  impl_->guide_settings_callback = std::move(callback);
 }
 
 void GCInputDriver::SetConnectionCallback(ControllerConnectionCallback callback) {
-  std::scoped_lock lock(impl_->shared->mutex);
-  impl_->shared->connection_callback = std::move(callback);
+  std::scoped_lock lock(impl_->mutex);
+  impl_->connection_callback = std::move(callback);
 }
 
 void GCInputDriver::SetMappingConfig(const GamepadMappingConfig& config) {
-  std::scoped_lock lock(impl_->shared->mutex);
-  impl_->shared->config.mapping = config;
+  std::scoped_lock lock(impl_->mutex);
+  impl_->config.mapping = config;
 }
 
 GamepadMappingConfig GCInputDriver::GetMappingConfig() const {
-  std::scoped_lock lock(impl_->shared->mutex);
-  return impl_->shared->config.mapping;
+  std::scoped_lock lock(impl_->mutex);
+  return impl_->config.mapping;
 }
 
 void GCInputDriver::SetRumbleConfig(const RumbleMappingConfig& config) {
-  std::scoped_lock lock(impl_->shared->mutex);
-  impl_->shared->config.rumble = config;
+  std::scoped_lock lock(impl_->mutex);
+  impl_->config.rumble = config;
 }
 
 RumbleMappingConfig GCInputDriver::GetRumbleConfig() const {
-  std::scoped_lock lock(impl_->shared->mutex);
-  return impl_->shared->config.rumble;
+  std::scoped_lock lock(impl_->mutex);
+  return impl_->config.rumble;
 }
 
 std::int32_t GCInputDriver::AttachSyntheticSnapshotControllerForTesting() {
@@ -1612,13 +1756,13 @@ bool GCInputDriver::UpdateSyntheticSnapshotForTesting(std::uint32_t user_index,
 
   GCController* controller = nil;
   {
-    std::scoped_lock lock(impl_->shared->mutex);
-    controller = impl_->shared->meta[user_index].controller;
+    std::scoped_lock lock(impl_->mutex);
+    controller = impl_->meta[user_index].controller;
     if (controller == nil || !controller.isSnapshot) {
       return false;
     }
     if (sample.kind != ControllerKind::kUnknown) {
-      impl_->shared->meta[user_index].info.kind = sample.kind;
+      impl_->meta[user_index].info.kind = sample.kind;
     }
   }
 
@@ -1662,7 +1806,17 @@ bool GCInputDriver::UpdateSyntheticSnapshotForTesting(std::uint32_t user_index,
     [gp.leftTrigger setValue:sample.left_trigger];
     [gp.rightTrigger setValue:sample.right_trigger];
 
-    Impl::PublishControllerState(impl_->shared, user_index, controller);
+    dispatch_queue_t handler_q = nil;
+    {
+      std::scoped_lock lock(impl_->mutex);
+      handler_q = impl_->handler_queue;
+    }
+    if (handler_q != nil && dispatch_get_specific(&kHandlerQueueSpecificKey) != impl_.get()) {
+      dispatch_sync(handler_q, ^{
+                    });
+    }
+
+    impl_->PublishControllerState(user_index, controller);
   }
   return true;
 }
@@ -1672,7 +1826,30 @@ bool GCInputDriver::DetachSyntheticSnapshotControllerForTesting(std::uint32_t us
 }
 
 void GCInputDriver::TriggerGuideButtonForTesting(std::uint32_t user_index, bool pressed) {
-  Impl::HandleGuideButtonEdge(impl_->shared, user_index, pressed);
+  impl_->HandleGuideButtonEdge(user_index, pressed);
+}
+
+bool GCInputDriver::DispatchGuideButtonOnHandlerQueueForTesting(std::uint32_t user_index,
+                                                                bool pressed) {
+  dispatch_queue_t handler_q = nil;
+  {
+    std::scoped_lock lock(impl_->mutex);
+    handler_q = impl_->handler_queue;
+  }
+  if (handler_q == nil) {
+    return false;
+  }
+  if (dispatch_get_specific(&kHandlerQueueSpecificKey) == impl_.get()) {
+    impl_->HandleGuideButtonEdge(user_index, pressed);
+    return true;
+  }
+  std::weak_ptr<Impl> weak_impl = impl_;
+  dispatch_sync(handler_q, ^{
+    if (auto self = weak_impl.lock(); self != nullptr) {
+      self->HandleGuideButtonEdge(user_index, pressed);
+    }
+  });
+  return true;
 }
 
 bool GCInputDriver::ExerciseNotificationLifecycleForTesting() {
@@ -1685,34 +1862,63 @@ bool GCInputDriver::ExerciseNotificationLifecycleForTesting() {
       return false;
     }
 
+    NSOperationQueue* notif_q = nil;
+    GCControllerHomeButtonSettingsManager* home_mgr = nil;
+    dispatch_queue_t handler_q = nil;
+    {
+      std::scoped_lock lock(impl_->mutex);
+      notif_q = impl_->notification_queue;
+      home_mgr = impl_->home_settings_manager;
+      handler_q = impl_->handler_queue;
+    }
+
     // Exercise live NSNotificationCenter connect observer (including duplicate-connect guard).
     [NSNotificationCenter.defaultCenter postNotificationName:GCControllerDidConnectNotification
                                                       object:snapshot];
     [NSNotificationCenter.defaultCenter postNotificationName:GCControllerDidConnectNotification
                                                       object:snapshot];
-
-    // Exercise live valueChangedHandler and Home button pressedChangedHandler blocks.
-    GCExtendedGamepad* gp = snapshot.extendedGamepad;
-    [gp.buttonB setValue:1.0f];
-    if (gp.valueChangedHandler != nil) {
-      gp.valueChangedHandler(gp, gp.buttonB);
+    if (notif_q != nil && [NSOperationQueue currentQueue] != notif_q) {
+      [notif_q waitUntilAllOperationsAreFinished];
     }
-    if (GCControllerButtonInput* home_btn = ResolveHomeButton(snapshot); home_btn != nil) {
-      [home_btn setValue:1.0f];
-      if (home_btn.pressedChangedHandler != nil) {
+
+    // Exercise live valueChangedHandler, Home button pressedChangedHandler, and settings handler
+    // serialized onto handler_queue so setValue:'s async dispatches never race the test callbacks.
+    GCExtendedGamepad* gp = snapshot.extendedGamepad;
+    GCControllerButtonInput* home_btn = ResolveHomeButton(snapshot);
+    auto run_handlers = ^{
+      if (gp.valueChangedHandler != nil) {
+        gp.valueChangedHandler(gp, gp.buttonB);
+      }
+      if (home_btn != nil && home_btn.pressedChangedHandler != nil) {
         home_btn.pressedChangedHandler(home_btn, 1.0f, YES);
-        [home_btn setValue:0.0f];
         home_btn.pressedChangedHandler(home_btn, 0.0f, NO);
       }
+      if (home_mgr != nil && home_mgr.settingsDidChangeHandler != nil) {
+        home_mgr.settingsDidChangeHandler(home_mgr);
+      }
+    };
+
+    [gp.buttonB setValue:1.0f];
+    if (home_btn != nil) {
+      [home_btn setValue:1.0f];
+      [home_btn setValue:0.0f];
     }
-    if (impl_->home_settings_manager != nil &&
-        impl_->home_settings_manager.settingsDidChangeHandler != nil) {
-      impl_->home_settings_manager.settingsDidChangeHandler(impl_->home_settings_manager);
+    if (handler_q != nil && dispatch_get_specific(&kHandlerQueueSpecificKey) != impl_.get()) {
+      dispatch_sync(handler_q, run_handlers);
+    } else {
+      run_handlers();
     }
 
     // Exercise live NSNotificationCenter disconnect observer.
     [NSNotificationCenter.defaultCenter postNotificationName:GCControllerDidDisconnectNotification
                                                       object:snapshot];
+    if (notif_q != nil && [NSOperationQueue currentQueue] != notif_q) {
+      [notif_q waitUntilAllOperationsAreFinished];
+    }
+    if (handler_q != nil && dispatch_get_specific(&kHandlerQueueSpecificKey) != impl_.get()) {
+      dispatch_sync(handler_q, ^{
+                    });
+    }
     return true;
   }
 }
@@ -1722,15 +1928,32 @@ bool GCInputDriver::AttachSyntheticHapticsForTesting(std::uint32_t user_index, b
   if (user_index >= max_input_users) {
     return false;
   }
-  std::scoped_lock lock(impl_->shared->mutex);
-  auto& slot_meta = impl_->shared->meta[user_index];
-  if (slot_meta.controller == nil || slot_meta.haptics == nullptr) {
-    return false;
+  std::shared_ptr<ControllerHapticsBundle> haptics_bundle;
+  {
+    std::scoped_lock lock(impl_->mutex);
+    auto& slot_meta = impl_->meta[user_index];
+    if (slot_meta.controller == nil || slot_meta.haptics == nullptr) {
+      return false;
+    }
+    haptics_bundle = slot_meta.haptics;
   }
-  slot_meta.haptics->SetupSynthetic(dual_handle, impulse_triggers);
-  slot_meta.info.has_haptics = true;
-  slot_meta.info.has_dual_handle_haptics = dual_handle;
-  slot_meta.info.has_impulse_triggers = impulse_triggers;
+  {
+    std::scoped_lock haptics_lock(haptics_bundle->mutex);
+    if (haptics_bundle->torn_down) {
+      return false;
+    }
+    haptics_bundle->SetupSyntheticLocked(dual_handle, impulse_triggers);
+  }
+  {
+    std::scoped_lock lock(impl_->mutex);
+    auto& slot_meta = impl_->meta[user_index];
+    if (slot_meta.controller == nil || slot_meta.haptics != haptics_bundle) {
+      return false;
+    }
+    slot_meta.info.has_haptics = true;
+    slot_meta.info.has_dual_handle_haptics = dual_handle;
+    slot_meta.info.has_impulse_triggers = impulse_triggers;
+  }
   return true;
 }
 
@@ -1739,17 +1962,29 @@ bool GCInputDriver::TriggerSyntheticHapticsResetForTesting(std::uint32_t user_in
   if (user_index >= max_input_users) {
     return false;
   }
-  if (impl_->haptics_queue != nil) {
-    dispatch_sync(impl_->haptics_queue, ^{
+  dispatch_queue_t haptics_q = nil;
+  {
+    std::scoped_lock lock(impl_->mutex);
+    haptics_q = impl_->haptics_queue;
+  }
+  if (haptics_q != nil && dispatch_get_specific(&kHapticsQueueSpecificKey) != impl_.get()) {
+    dispatch_sync(haptics_q, ^{
                   });
   }
-  std::scoped_lock lock(impl_->shared->mutex);
-  auto& slot_meta = impl_->shared->meta[user_index];
-  if (slot_meta.haptics == nullptr) {
+  std::shared_ptr<ControllerHapticsBundle> haptics_bundle;
+  {
+    std::scoped_lock lock(impl_->mutex);
+    haptics_bundle = impl_->meta[user_index].haptics;
+  }
+  if (haptics_bundle == nullptr) {
+    return false;
+  }
+  std::scoped_lock haptics_lock(haptics_bundle->mutex);
+  if (haptics_bundle->torn_down) {
     return false;
   }
   if (auto* left =
-          dynamic_cast<SyntheticHapticEngineAdapter*>(slot_meta.haptics->left_handle.adapter())) {
+          dynamic_cast<SyntheticHapticEngineAdapter*>(haptics_bundle->left_handle.adapter())) {
     left->SimulateReset(permanent_stop);
     return true;
   }
@@ -1762,15 +1997,24 @@ GCInputDriver::SyntheticHapticsMetrics GCInputDriver::QuerySyntheticHapticsMetri
   if (user_index >= max_input_users) {
     return out;
   }
-  if (impl_->haptics_queue != nil) {
-    dispatch_sync(impl_->haptics_queue, ^{
+  dispatch_queue_t haptics_q = nil;
+  {
+    std::scoped_lock lock(impl_->mutex);
+    haptics_q = impl_->haptics_queue;
+  }
+  if (haptics_q != nil && dispatch_get_specific(&kHapticsQueueSpecificKey) != impl_.get()) {
+    dispatch_sync(haptics_q, ^{
                   });
   }
-  std::scoped_lock lock(impl_->shared->mutex);
-  const auto& slot_meta = impl_->shared->meta[user_index];
-  if (slot_meta.haptics == nullptr) {
+  std::shared_ptr<ControllerHapticsBundle> haptics_bundle;
+  {
+    std::scoped_lock lock(impl_->mutex);
+    haptics_bundle = impl_->meta[user_index].haptics;
+  }
+  if (haptics_bundle == nullptr) {
     return out;
   }
+  std::scoped_lock haptics_lock(haptics_bundle->mutex);
   const auto accumulate = [&](const std::shared_ptr<SyntheticChannelLog>& log, float* out_last) {
     if (log == nullptr) {
       return;
@@ -1782,10 +2026,10 @@ GCInputDriver::SyntheticHapticsMetrics GCInputDriver::QuerySyntheticHapticsMetri
     out.dynamic_updates += log->dynamic_updates;
     *out_last = log->last_intensity;
   };
-  accumulate(slot_meta.haptics->left_log, &out.last_left_intensity);
-  accumulate(slot_meta.haptics->right_log, &out.last_right_intensity);
-  accumulate(slot_meta.haptics->left_trigger_log, &out.last_left_trigger_intensity);
-  accumulate(slot_meta.haptics->right_trigger_log, &out.last_right_trigger_intensity);
+  accumulate(haptics_bundle->left_log, &out.last_left_intensity);
+  accumulate(haptics_bundle->right_log, &out.last_right_intensity);
+  accumulate(haptics_bundle->left_trigger_log, &out.last_left_trigger_intensity);
+  accumulate(haptics_bundle->right_trigger_log, &out.last_right_trigger_intensity);
   return out;
 }
 

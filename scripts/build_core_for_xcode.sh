@@ -4,14 +4,16 @@
 #
 # Xcode Pre-Build bridge for the Xello C++23 CMake/Ninja core.
 # Normalizes Xcode ${CONFIGURATION} (Debug|Profile|Release) -> lowercase preset,
-# builds all 15 static libraries + permissive static third_party deps, merges
-# them via libtool -static into build/macos-arm64-<cfg>/lib/libxello_core.a,
-# and stages embedded LGPL-2.1 .dylibs (libmspack Phase 1+, ffmpeg-xma Phase 6+)
-# into build/xcode_staged/ for Xcode's native Embed Frameworks (CodeSignOnCopy)
-# phase. LGPL .dylibs are NEVER merged into libxello_core.a.
+# auto-refreshes Xcode .xcfilelist manifests when sources drift, builds all 15
+# static libraries + permissive static third_party deps, merges them directly via
+# libtool -static into build/macos-arm64-<cfg>/lib/libxello_core.a, and stages
+# embedded LGPL-2.1 .dylibs (libmspack, ffmpeg-xma) into per-configuration
+# build/xcode_staged/${CONFIGURATION}/ so Debug/Profile/Release never cross-contaminate.
+# LGPL .dylibs are NEVER merged into libxello_core.a.
 #
 # Fast no-op path: exits in milliseconds when Ninja reports no work to do,
-# libxello_core.a is up to date, and staged LGPL .dylibs match the active config.
+# libxello_core.a + archive manifest are up to date, and staged LGPL .dylibs
+# match the active configuration.
 
 set -euo pipefail
 
@@ -25,7 +27,14 @@ RAW_CONFIG="${1:-${CONFIGURATION:-Debug}}"
 CFG_LOWER="$(printf '%s' "${RAW_CONFIG}" | tr '[:upper:]' '[:lower:]')"
 
 case "${CFG_LOWER}" in
-  debug|profile|release)
+  debug)
+    CFG_NAME="Debug"
+    ;;
+  profile)
+    CFG_NAME="Profile"
+    ;;
+  release)
+    CFG_NAME="Release"
     ;;
   *)
     echo "[build_core_for_xcode] Unsupported configuration '${RAW_CONFIG}' (expected Debug, Profile, or Release)." >&2
@@ -37,10 +46,16 @@ PRESET="macos-arm64-${CFG_LOWER}"
 BUILD_DIR="${REPO_ROOT}/build/${PRESET}"
 LIB_DIR="${BUILD_DIR}/lib"
 OUT_LIB="${LIB_DIR}/libxello_core.a"
-STAGE_DIR="${REPO_ROOT}/build/xcode_staged"
+MANIFEST_FILE="${LIB_DIR}/.xello_core_manifest"
+STAGE_DIR="${REPO_ROOT}/build/xcode_staged/${CFG_NAME}"
 
 export CLANG_MODULE_CACHE_PATH="${CLANG_MODULE_CACHE_PATH:-/tmp/clang-module-cache}"
 mkdir -p "${CLANG_MODULE_CACHE_PATH}" "${LIB_DIR}" "${STAGE_DIR}"
+
+# Keep Xcode input/output .xcfilelist manifests automatically synchronized.
+if [[ -x "${SCRIPT_DIR}/gen_xcfilelists.sh" ]]; then
+  "${SCRIPT_DIR}/gen_xcfilelists.sh" --quiet
+fi
 
 collect_input_archives() {
   find "${LIB_DIR}" -maxdepth 1 -type f -name '*.a' \
@@ -54,8 +69,18 @@ collect_input_archives() {
     | LC_ALL=C sort
 }
 
+compute_archive_manifest() {
+  printf '%s\n' "$@"
+}
+
 archives_need_merge() {
-  if [[ ! -f "${OUT_LIB}" ]]; then
+  if [[ ! -f "${OUT_LIB}" || ! -f "${MANIFEST_FILE}" ]]; then
+    return 0
+  fi
+  local expected_manifest current_manifest
+  expected_manifest="$(compute_archive_manifest "$@")"
+  current_manifest="$(cat "${MANIFEST_FILE}" 2>/dev/null || true)"
+  if [[ "${expected_manifest}" != "${current_manifest}" ]]; then
     return 0
   fi
   local archive
@@ -131,36 +156,13 @@ if [[ ${#INPUT_ARCHIVES[@]} -eq 0 ]]; then
 fi
 
 if archives_need_merge "${INPUT_ARCHIVES[@]}"; then
-  TMP_DIR="$(mktemp -d "${LIB_DIR}/.merge_objs.XXXXXX")"
   TMP_OUT="${OUT_LIB}.tmp.$$"
-  trap 'rm -rf "${TMP_DIR}" "${TMP_OUT}"' EXIT
+  trap 'rm -f "${TMP_OUT}"' EXIT
 
-  echo "[build_core_for_xcode] Merging ${#INPUT_ARCHIVES[@]} static archives -> ${OUT_LIB}"
-  MERGED_OBJS=()
-  for archive in "${INPUT_ARCHIVES[@]}"; do
-    stem="$(basename "${archive}" .a)"
-    sub="${TMP_DIR}/${stem}"
-    mkdir -p "${sub}"
-    (cd "${sub}" && /usr/bin/ar -x "${archive}")
-    idx=0
-    for obj in "${sub}"/*.o; do
-      [[ -e "${obj}" ]] || continue
-      base_obj="$(basename "${obj}")"
-      unique_obj="${TMP_DIR}/${stem}__${idx}__${base_obj}"
-      mv "${obj}" "${unique_obj}"
-      MERGED_OBJS+=("${unique_obj}")
-      idx=$((idx + 1))
-    done
-  done
-
-  if [[ ${#MERGED_OBJS[@]} -eq 0 ]]; then
-    echo "[build_core_for_xcode] Error: Extracted zero object files from static archives." >&2
-    exit 1
-  fi
-
-  /usr/bin/libtool -static -no_warning_for_no_symbols -o "${TMP_OUT}" "${MERGED_OBJS[@]}"
+  echo "[build_core_for_xcode] Merging ${#INPUT_ARCHIVES[@]} static archives directly via libtool -> ${OUT_LIB}"
+  /usr/bin/libtool -static -no_warning_for_no_symbols -o "${TMP_OUT}" "${INPUT_ARCHIVES[@]}"
   mv "${TMP_OUT}" "${OUT_LIB}"
-  rm -rf "${TMP_DIR}"
+  compute_archive_manifest "${INPUT_ARCHIVES[@]}" > "${MANIFEST_FILE}"
   trap - EXIT
 fi
 

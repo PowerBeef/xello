@@ -207,6 +207,19 @@ class XexModule {
   [[nodiscard]] std::uint32_t base_address() const noexcept { return base_address_; }
   [[nodiscard]] std::uint32_t image_size() const noexcept { return image_size_; }
   [[nodiscard]] std::uint32_t mapped_size() const noexcept { return mapped_size_; }
+  [[nodiscard]] std::uint32_t xex_header_guest_addr() const noexcept {
+    return xex_header_guest_addr_;
+  }
+  [[nodiscard]] std::uint32_t xex_header_guest_size() const noexcept {
+    return xex_header_guest_size_;
+  }
+  [[nodiscard]] std::uint32_t ldr_entry_guest_addr() const noexcept {
+    return ldr_entry_guest_addr_;
+  }
+  void set_ldr_entry_guest_addr(std::uint32_t addr) noexcept { ldr_entry_guest_addr_ = addr; }
+  [[nodiscard]] const std::vector<std::byte>& raw_xex_header() const noexcept {
+    return raw_xex_header_;
+  }
   [[nodiscard]] std::uint32_t entry_point() const noexcept { return headers_.entry_point; }
   [[nodiscard]] std::uint32_t title_id() const noexcept {
     return headers_.execution_info ? headers_.execution_info->title_id : 0U;
@@ -243,9 +256,13 @@ class XexModule {
   std::uint32_t base_address_ = 0U;
   std::uint32_t image_size_ = 0U;
   std::uint32_t mapped_size_ = 0U;
+  std::uint32_t xex_header_guest_addr_ = 0U;
+  std::uint32_t xex_header_guest_size_ = 0U;
+  std::uint32_t ldr_entry_guest_addr_ = 0U;
   bool mapped_in_memory_ = false;
   bool resource_only_ = false;
 
+  std::vector<std::byte> raw_xex_header_;
   std::vector<PeSectionInfo> sections_;
   std::vector<PdataFunction> pdata_functions_;
   std::vector<XexImportEntry> imports_;

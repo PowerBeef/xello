@@ -14,11 +14,15 @@ namespace xello::kernel {
 class XMutant final : public XObject {
  public:
   static constexpr ObjectType object_type = ObjectType::kMutant;
+  // Sentinel owner ID used when lazily materializing a guest-inline KMUTANT whose signal_state <=
+  // 0 without a resolvable guest KTHREAD owner (never collides with guest or host waiter IDs).
+  static constexpr std::uint32_t k_unknown_owner_thread_id = 0xEFFFFFFEU;
 
   explicit XMutant(KernelState* kernel_state) noexcept;
   ~XMutant() override = default;
 
   bool Initialize(bool initial_owner = false);
+  bool InitializeWithOwner(std::uint32_t owner_thread_id, std::uint32_t recursion_count);
 
   // Releases one level of ownership (or abandons the mutant when `abandon == true`).
   // Returns x_status_success or x_status_mutant_not_owned.
@@ -40,6 +44,7 @@ class XMutant final : public XObject {
   [[nodiscard]] bool is_abandoned() const noexcept;
 
  protected:
+  [[nodiscard]] std::uint32_t SignalForWaitLocked() noexcept override;
   [[nodiscard]] bool IsSignaledLocked(std::uint32_t waiter_thread_id, bool entered_wait,
                                       std::uint64_t wait_start_pulse_epoch) const noexcept override;
   [[nodiscard]] WaitAcquireResult TryAcquireLocked(

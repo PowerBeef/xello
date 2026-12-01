@@ -7,6 +7,7 @@
 target_sources(xello-tests PRIVATE
   dirty_tracker_test.cc
   guest_allocator_test.cc
+  hardening_memory_test.cc
   memory_test.cc
   mmio_test.cc
 )

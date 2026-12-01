@@ -4,17 +4,21 @@
 import Foundation
 import Observation
 import QuartzCore
+import XelloBridge
 
-/// Central @MainActor observable coordinator owning the ~Copyable XelloEngineHandle,
-/// library state, live telemetry polling, and strict Operate vs. Experience transitions.
+/// Central @MainActor observable coordinator owning `EngineSessionBox`, library state,
+/// live telemetry polling, and strict Operate vs. Experience transitions without blocking UI.
 @Observable
 final class EmulatorSession {
   // MARK: - Non-Observed Native Engine Ownership
-  @ObservationIgnored var engine: XelloEngineHandle?
-  @ObservationIgnored let callbackBridge = EngineCallbackBridge()
+  @ObservationIgnored var engineBox: EngineSessionBox?
   @ObservationIgnored let scanner = GameLibraryScanner()
   @ObservationIgnored var telemetryTask: Task<Void, Never>?
   @ObservationIgnored var scanTask: Task<Void, Never>?
+  @ObservationIgnored var lifecycleTask: Task<Void, Never>?
+  @ObservationIgnored var cacheFootprintTask: Task<Void, Never>?
+  @ObservationIgnored var sessionGeneration: UInt64 = 0
+  @ObservationIgnored weak var activeMetalLayer: CAMetalLayer?
   @ObservationIgnored var frameTimesRing: InlineArray<120, Double> = InlineArray(repeating: 0.0)
   @ObservationIgnored var validFrameTimeCount = 0
 
@@ -31,6 +35,7 @@ final class EmulatorSession {
   var activeTitleIDHex = "00000000"
   var activePackagePath: String?
   var activeXexRelativePath: String?
+  var activeTitleID: UInt32 = 0
   var pausedAtDate: Date?
 
   /// Strictly true ONLY when emulation is paused; false in idle and active unpaused gameplay.
@@ -39,9 +44,14 @@ final class EmulatorSession {
   /// Hidden and completely unmounted by default per docs/DESIGN.md.
   var isPerfHudMounted = false
 
+  /// Monotonic focus signals for deterministic keyboard focus recovery (HIGH-1, HIGH-8).
+  var viewportFocusRequestNonce: UInt64 = 0
+  var searchFocusRequestNonce: UInt64 = 0
+
   // MARK: - Navigation & Chrome State (Operate Mode)
   var selectedCollection: LibraryCollection = .allGames
   var selectedGameID: String?
+  var selectedXexByGameID: [String: String] = [:]
   var searchQuery = ""
   var isInspectorPresented = false
   var isDiagnosticsPresented = false
@@ -117,6 +127,36 @@ final class EmulatorSession {
     }
   }
 
+  // MARK: - Live Bridge Readback Accessors
+
+  var bridgeEdramMode: EdramMode {
+    engineBox?.withHandle { $0.edramMode } ?? .auto
+  }
+
+  var bridgeReadbackMode: ReadbackMode {
+    engineBox?.withHandle { $0.readbackMode } ?? .auto
+  }
+
+  var bridgeLicenseMask: UInt32 {
+    engineBox?.withHandle { $0.licenseMask } ?? LicenseMaskOption.fullRetail.rawValue
+  }
+
+  var bridgeResolutionScale: ResolutionScaleOption {
+    engineBox?.withHandle { $0.resolutionScale } ?? .scale1x
+  }
+
+  var bridgeRumbleEnabled: Bool {
+    engineBox?.withHandle { $0.rumbleEnabled } ?? true
+  }
+
+  var bridgeAotCacheEnabled: Bool {
+    engineBox?.withHandle { $0.aotCacheEnabled } ?? true
+  }
+
+  var bridgeShaderCacheEnabled: Bool {
+    engineBox?.withHandle { $0.shaderCacheEnabled } ?? true
+  }
+
   // MARK: - Lifecycle
 
   init(
@@ -155,33 +195,68 @@ final class EmulatorSession {
   deinit {
     telemetryTask?.cancel()
     scanTask?.cancel()
-    callbackBridge.clearHandlers()
+    lifecycleTask?.cancel()
+    cacheFootprintTask?.cancel()
+    engineBox?.callbackBridge.clearHandlers()
   }
 
-  /// Explicit synchronous teardown safe for tests and clean app termination.
+  /// Non-blocking @MainActor teardown: detaches CAMetalLayer strictly on main thread, clears
+  /// callbacks, and destroys the engine box off @MainActor so UI never stalls (CRIT-1, CRIT-2, CRIT-3).
   func shutdown() {
     telemetryTask?.cancel()
     telemetryTask = nil
     scanTask?.cancel()
     scanTask = nil
+    lifecycleTask?.cancel()
+    lifecycleTask = nil
+    cacheFootprintTask?.cancel()
+    cacheFootprintTask = nil
+    sessionGeneration &+= 1
     isPausedOverlayMounted = false
     isPerfHudMounted = false
-    callbackBridge.clearHandlers()
-    engine?.clearCallbacks()
-    engine?.detachMetalLayer()
-    engine?.stop()
-    engine = nil
+    activeMetalLayer = nil
     sessionState = .idle
+
+    guard let box = engineBox else { return }
+    engineBox = nil
+    box.callbackBridge.clearHandlers()
+    _ = box.withHandle { $0.detachMetalLayer() }
+    Task.detached(priority: .utility) {
+      box.teardownSync()
+    }
+  }
+
+  /// Synchronous cooperative teardown for `NSApplicationDelegate.applicationWillTerminate` (HIGH-3).
+  func shutdownSynchronously() {
+    telemetryTask?.cancel()
+    telemetryTask = nil
+    scanTask?.cancel()
+    scanTask = nil
+    lifecycleTask?.cancel()
+    lifecycleTask = nil
+    cacheFootprintTask?.cancel()
+    cacheFootprintTask = nil
+    sessionGeneration &+= 1
+    isPausedOverlayMounted = false
+    isPerfHudMounted = false
+    activeMetalLayer = nil
+    sessionState = .idle
+
+    guard let box = engineBox else { return }
+    engineBox = nil
+    box.callbackBridge.clearHandlers()
+    _ = box.withHandle { $0.detachMetalLayer() }
+    box.teardownSync()
   }
 
   func initializeEngine() {
-    guard let handle = XelloEngineHandle() else {
+    guard let box = EngineSessionBox() else {
       errorBannerMessage = "Failed to initialize Xello C++23 emulation core."
       return
     }
-    engine = consume handle
+    engineBox = box
 
-    callbackBridge.setHandlers(
+    box.callbackBridge.setHandlers(
       onGuideButton: { [weak self] _, pressed in
         guard pressed else { return }
         Task { @MainActor [weak self] in
@@ -195,32 +270,43 @@ final class EmulatorSession {
       }
     )
 
-    engine?.registerCallbacks(bridge: callbackBridge)
+    _ = box.withHandle { $0.registerCallbacks(bridge: box.callbackBridge) }
     applyPreferencesToEngine()
     refreshTelemetry()
   }
 
   func applyPreferencesToEngine() {
-    engine?.setUpscalerMode(preferences.upscalerMode)
-    engine?.setFrameInterpolation(preferences.frameInterpolationEnabled)
-    engine?.setHdrEdr(preferences.hdrEdrEnabled)
-    engine?.setTargetFps(preferences.targetFps.rawValue)
-    engine?.setEdramMode(preferences.edramMode)
-    engine?.setReadbackMode(preferences.readbackMode)
-    engine?.setLicenseMask(preferences.licenseMask.rawValue)
-    engine?.setAudioForceStereo(preferences.audioForceStereo)
-    engine?.setAudioMuted(preferences.audioMuted)
+    engineBox?.withHandle { handle in
+      handle.setUpscalerMode(preferences.upscalerMode)
+      handle.setFrameInterpolation(preferences.frameInterpolationEnabled)
+      handle.setHdrEdr(preferences.hdrEdrEnabled)
+      handle.setTargetFps(preferences.targetFps.rawValue)
+      handle.setResolutionScale(preferences.resolutionScale)
+      handle.setEdramMode(preferences.edramMode)
+      handle.setReadbackMode(preferences.readbackMode)
+      handle.setLicenseMask(preferences.licenseMask.rawValue)
+      handle.setAudioForceStereo(preferences.audioForceStereo)
+      handle.setAudioMuted(preferences.audioMuted)
+      handle.setRumbleEnabled(preferences.rumbleEnabled)
+      handle.setAotCacheEnabled(preferences.aotCacheEnabled)
+      handle.setShaderCacheEnabled(preferences.shaderCacheEnabled)
+    }
   }
+}
 
-  // MARK: - Emulation Session Controls
+extension EmulatorSession {
+  // MARK: - Emulation Session Controls (Zero @MainActor Blocking — CRIT-1)
 
   func launch(game: LibraryGameItem, xexRelativePath: String? = nil) {
+    let chosenXex = xexRelativePath ?? selectedXexByGameID[game.id]
     activeGameTitle = game.titleName
     activeTitleIDHex = game.titleIDHex
+    activeTitleID = game.titleID
     preferences.recordPlay(key: game.titleIDHex)
     launchPackage(
       at: game.primaryPath,
-      xexRelativePath: xexRelativePath,
+      xexRelativePath: chosenXex,
+      titleID: game.titleID,
       fallbackTitle: game.titleName
     )
   }
@@ -228,15 +314,65 @@ final class EmulatorSession {
   func launchPackage(
     at path: String,
     xexRelativePath: String? = nil,
+    titleID: UInt32? = nil,
     fallbackTitle: String? = nil
   ) {
     guard isHardwareSupported else { return }
-    if engine == nil {
+    if engineBox == nil {
       initializeEngine()
     }
+    guard let box = engineBox else { return }
+
+    prepareForLaunch(
+      path: path,
+      xexRelativePath: xexRelativePath,
+      titleID: titleID,
+      fallbackTitle: fallbackTitle
+    )
+
+    sessionGeneration &+= 1
+    let gen = sessionGeneration
+    // CRIT-4: Pass resolved TitleID so user TOML overrides take priority over bundled profiles!
+    let profilesDir = resolveEffectiveProfilesDirectory(forTitleID: titleID)
+    let patchesDir = bundledPatchesDir
+
+    lifecycleTask?.cancel()
+    lifecycleTask = Task { [weak self] in
+      let started =
+        await box.runLifecycle { handle in
+          if let xexRelativePath, !xexRelativePath.isEmpty {
+            return handle.launchExecutableAsync(
+              containerPath: path,
+              xexRelativePath: xexRelativePath,
+              profilesDir: profilesDir,
+              patchesDir: patchesDir
+            )
+          }
+          return handle.launchTitleAsync(
+            path: path,
+            profilesDir: profilesDir,
+            patchesDir: patchesDir
+          )
+        } ?? false
+
+      guard let self, self.sessionGeneration == gen else { return }
+      self.completeLaunchAttempt(started: started, path: path)
+    }
+  }
+
+  private func prepareForLaunch(
+    path: String,
+    xexRelativePath: String?,
+    titleID: UInt32?,
+    fallbackTitle: String?
+  ) {
     errorBannerMessage = nil
     activePackagePath = path
     activeXexRelativePath = xexRelativePath
+    if let titleID, titleID != 0 {
+      activeTitleID = titleID
+      activeTitleIDHex = String(format: "%08X", titleID)
+    }
     if let fallbackTitle, !fallbackTitle.isEmpty {
       activeGameTitle = fallbackTitle
     } else if activeGameTitle.isEmpty {
@@ -244,25 +380,10 @@ final class EmulatorSession {
     }
     isPausedOverlayMounted = false
     pausedAtDate = nil
+    sessionState = .loading
+  }
 
-    let profilesDir = resolveEffectiveProfilesDirectory(forTitleID: nil)
-    let started: Bool
-    if let xexRelativePath, !xexRelativePath.isEmpty {
-      started =
-        engine?.launchExecutableAsync(
-          containerPath: path,
-          xexRelativePath: xexRelativePath,
-          profilesDir: profilesDir,
-          patchesDir: bundledPatchesDir
-        ) ?? false
-    } else {
-      started =
-        engine?.launchTitleAsync(
-          path: path,
-          profilesDir: profilesDir,
-          patchesDir: bundledPatchesDir
-        ) ?? false
-    }
+  private func completeLaunchAttempt(started: Bool, path: String) {
     if !started {
       let name = URL(fileURLWithPath: path).lastPathComponent
       errorBannerMessage =
@@ -272,7 +393,7 @@ final class EmulatorSession {
       activeXexRelativePath = nil
       return
     }
-    sessionState = .loading
+    requestViewportFocus()
     refreshTelemetry()
   }
 
@@ -280,16 +401,16 @@ final class EmulatorSession {
     guard hasActiveSession else { return }
     if sessionState == .paused || isPausedOverlayMounted {
       resume()
-    } else {
+    } else if sessionState == .running {
       pause()
     }
   }
 
   func pause() {
-    guard hasActiveSession else { return }
-    if sessionState == .running {
-      _ = engine?.pause()
-    }
+    // HIGH-4: Only pause when actually running so pause state cannot evaporate during .loading.
+    guard sessionState == .running else { return }
+    _ = engineBox?.withHandle { $0.resetKeyboardState() }
+    guard engineBox?.withHandle({ $0.pause() }) == true else { return }
     sessionState = .paused
     pausedAtDate = Date()
     isPausedOverlayMounted = true
@@ -300,41 +421,71 @@ final class EmulatorSession {
     guard hasActiveSession else { return }
     isPausedOverlayMounted = false
     pausedAtDate = nil
-    _ = engine?.resume()
-    if let actualState = engine?.sessionState, actualState.isActiveSession {
+    _ = engineBox?.withHandle { $0.resume() }
+    if let actualState = engineBox?.withHandle({ $0.sessionState }), actualState.isActiveSession {
       sessionState = actualState
     } else {
       sessionState = .running
     }
+    requestViewportFocus()
     refreshTelemetry()
   }
 
   func reset() {
-    guard hasActiveSession else { return }
+    guard hasActiveSession, let box = engineBox else { return }
     isPausedOverlayMounted = false
     pausedAtDate = nil
-    let resetOK = engine?.reset() ?? false
-    if !resetOK, let activePackagePath {
-      launchPackage(
-        at: activePackagePath,
-        xexRelativePath: activeXexRelativePath,
-        fallbackTitle: activeGameTitle
-      )
-      return
+    sessionState = .loading
+    sessionGeneration &+= 1
+    let gen = sessionGeneration
+    let fallbackPath = activePackagePath
+    let fallbackXex = activeXexRelativePath
+    let fallbackTitleID = activeTitleID != 0 ? activeTitleID : nil
+    let fallbackTitle = activeGameTitle
+
+    lifecycleTask?.cancel()
+    lifecycleTask = Task { [weak self] in
+      let resetOK = await box.runLifecycle { $0.reset() } ?? false
+      guard let self, self.sessionGeneration == gen else { return }
+      if !resetOK, let fallbackPath {
+        self.launchPackage(
+          at: fallbackPath,
+          xexRelativePath: fallbackXex,
+          titleID: fallbackTitleID,
+          fallbackTitle: fallbackTitle
+        )
+        return
+      }
+      self.requestViewportFocus()
+      self.refreshTelemetry()
     }
-    refreshTelemetry()
   }
 
   func stop() {
     isPausedOverlayMounted = false
     isPerfHudMounted = false
     pausedAtDate = nil
-    engine?.detachMetalLayer()
-    _ = engine?.stop()
     sessionState = .idle
     activePackagePath = nil
     activeXexRelativePath = nil
-    refreshTelemetry()
+    activeTitleID = 0
+    sessionGeneration &+= 1
+
+    // CRIT-3: Detach CAMetalLayer strictly on @MainActor BEFORE offloading session_thread.join().
+    _ = engineBox?.withHandle { handle in
+      handle.resetKeyboardState()
+      handle.detachMetalLayer()
+    }
+    activeMetalLayer = nil
+
+    guard let box = engineBox else { return }
+    lifecycleTask?.cancel()
+    lifecycleTask = Task { [weak self] in
+      _ = await box.runLifecycle { $0.stop() }
+      guard let self else { return }
+      self.refreshTelemetry()
+      self.refreshCacheFootprintAsync()
+    }
   }
 
   func togglePerfHud() {
@@ -347,13 +498,26 @@ final class EmulatorSession {
     togglePauseResume()
   }
 
+  func requestViewportFocus() {
+    viewportFocusRequestNonce &+= 1
+  }
+
+  func requestLibrarySearchFocus() {
+    guard !isInExperienceMode else { return }
+    searchFocusRequestNonce &+= 1
+  }
+
   func applyEngineStateTransition(_ newState: SessionState) {
     sessionState = newState
     switch newState {
     case .paused:
       pausedAtDate = pausedAtDate ?? Date()
       isPausedOverlayMounted = true
-    case .running, .loading, .stopping:
+    case .running:
+      isPausedOverlayMounted = false
+      pausedAtDate = nil
+      requestViewportFocus()
+    case .loading, .stopping:
       isPausedOverlayMounted = false
       pausedAtDate = nil
     case .idle, .faulted:
@@ -363,14 +527,20 @@ final class EmulatorSession {
     }
   }
 
-  // MARK: - Metal Layer & Keyboard Input Bridge
+  // MARK: - Metal Layer, Keyboard & Playtest Bridge
 
   func attachMetalLayer(_ layer: CAMetalLayer) {
-    _ = engine?.attachMetalLayer(layer)
+    activeMetalLayer = layer
+    _ = engineBox?.withHandle { $0.attachMetalLayer(layer) }
   }
 
   func detachMetalLayer() {
-    _ = engine?.detachMetalLayer()
+    activeMetalLayer = nil
+    _ = engineBox?.withHandle { $0.detachMetalLayer() }
+  }
+
+  func reconfigureMetalLayer(maxEdrHeadroom: Float) {
+    _ = engineBox?.withHandle { $0.reconfigureMetalLayer(maxEdrHeadroom: maxEdrHeadroom) }
   }
 
   func forwardKeyEvent(macKeyCode: UInt16, pressed: Bool) {
@@ -379,6 +549,30 @@ final class EmulatorSession {
       togglePauseResume()
       return
     }
-    _ = engine?.setKeyboardKey(macKeyCode: macKeyCode, pressed: pressed)
+    _ = engineBox?.withHandle { $0.setKeyboardKey(macKeyCode: macKeyCode, pressed: pressed) }
+  }
+
+  func resetKeyboardState() {
+    _ = engineBox?.withHandle { $0.resetKeyboardState() }
+  }
+
+  @discardableResult
+  func setVirtualGamepad(userIndex: UInt32, gamepad: XelloVirtualGamepad) -> Bool {
+    engineBox?.withHandle { $0.setVirtualGamepad(userIndex: userIndex, gamepad: gamepad) } ?? false
+  }
+
+  @discardableResult
+  func clearVirtualGamepad(userIndex: UInt32) -> Bool {
+    engineBox?.withHandle { $0.clearVirtualGamepad(userIndex: userIndex) } ?? false
+  }
+
+  @discardableResult
+  func captureFramePng(to path: String) -> Bool {
+    engineBox?.withHandle { $0.captureFramePng(to: path) } ?? false
+  }
+
+  @discardableResult
+  func requestGpuTrace(to path: String) -> Bool {
+    engineBox?.withHandle { $0.requestGpuTrace(to: path) } ?? false
   }
 }

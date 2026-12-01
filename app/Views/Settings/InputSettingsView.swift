@@ -84,7 +84,7 @@ struct InputSettingsView: View {
       }
     }
     .formStyle(.grouped)
-    .accessibilityIdentifier(AccessibilityID.settingsTabInput)
+    .accessibilityIdentifier(AccessibilityID.settingsPaneInput)
   }
 
   private var guideStatusColor: Color {

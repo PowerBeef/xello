@@ -4,6 +4,8 @@
 # Per-module unit tests for xello-kernel.
 
 target_sources(xello-tests PRIVATE
+  hardening_sync_test.cc
+  hardening_kernel_test.cc
   kernel_core_test.cc
   xam_xbdm_test.cc
   xboxkrnl_test.cc

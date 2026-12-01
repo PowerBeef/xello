@@ -124,6 +124,15 @@ class A64CodeCache {
   std::size_t InvalidateGuestRange(std::uint32_t guest_addr, std::uint32_t size,
                                    memory::ShadowPageTable* shadow_table = nullptr);
 
+  // Resets all registered guest indirection slots whose target host PC lies in
+  // [host_begin, host_end) back to resolve_thunk_ (used before munmap of an AOT MAP_JIT arena).
+  std::size_t ResetHostRangeToResolve(std::uintptr_t host_begin, std::uintptr_t host_end) noexcept;
+
+  // Monotonic SMC invalidation counter bumped on every InvalidateGuestRange call.
+  [[nodiscard]] std::uint64_t smc_generation() const noexcept {
+    return smc_generation_.load(std::memory_order_acquire);
+  }
+
   // Raw base pointers & metadata (pinned into ARM64 register x23).
   [[nodiscard]] void* const* indirection_table_raw() const noexcept {
     return reinterpret_cast<void* const*>(indirection_table_);
@@ -184,9 +193,15 @@ class A64CodeCache {
 
   // Tracks which 4 KiB guest code pages currently hold compiled entries (so SMC invalidation
   // touches only populated pages and never faults untouched demand-paged indirection memory).
+  struct GuestPageRange {
+    std::uint32_t first_page = 0U;
+    std::uint32_t last_page = 0U;
+  };
   mutable std::shared_mutex page_map_mutex_;
   std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> page_to_guest_entries_;
+  std::unordered_map<std::uint32_t, GuestPageRange> entry_page_ranges_;
   std::unordered_map<std::uint32_t, void*> fallback_entries_;
+  std::atomic<std::uint64_t> smc_generation_{0U};
 };
 
 }  // namespace xello::cpu::a64

@@ -8,9 +8,47 @@
 #include "xello/kernel/kernel_state.h"
 
 #include <algorithm>
+#include <limits>
 #include <utility>
 
 namespace xello::kernel {
+
+namespace {
+
+[[nodiscard]] std::chrono::steady_clock::time_point ComputeNtDueTime(
+    std::int64_t due_time_100ns) noexcept {
+  const auto now = std::chrono::steady_clock::now();
+  if (due_time_100ns == 0) {
+    return now;
+  }
+
+  // Clamp relative/future delays at 1 year (well within signed 64-bit ns and Darwin timespec
+  // limits) using unsigned arithmetic so due_time_100ns == INT64_MIN never triggers signed
+  // overflow UB or wraps negative.
+  constexpr std::uint64_t max_safe_ns = 365ULL * 24ULL * 3600ULL * 1'000'000'000ULL;
+  constexpr std::uint64_t max_safe_100ns = max_safe_ns / 100ULL;
+
+  std::uint64_t delay_ns = 0ULL;
+  if (due_time_100ns < 0) {
+    const std::uint64_t rel_100ns = 0ULL - static_cast<std::uint64_t>(due_time_100ns);
+    delay_ns = (rel_100ns >= max_safe_100ns) ? max_safe_ns : (rel_100ns * 100ULL);
+  } else {
+    const std::uint64_t now_filetime = base::QueryGuestSystemTime();
+    const auto target_filetime = static_cast<std::uint64_t>(due_time_100ns);
+    if (target_filetime > now_filetime) {
+      const std::uint64_t delta_100ns = target_filetime - now_filetime;
+      delay_ns = (delta_100ns >= max_safe_100ns) ? max_safe_ns : (delta_100ns * 100ULL);
+    }
+  }
+
+  const auto max_delta = std::chrono::steady_clock::time_point::max() - now;
+  const auto max_delta_ns = static_cast<std::uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(max_delta).count());
+  const std::uint64_t clamped_ns = std::min(delay_ns, max_delta_ns);
+  return now + std::chrono::nanoseconds(static_cast<std::int64_t>(clamped_ns));
+}
+
+}  // namespace
 
 // ============================================================================
 // TimerWheel
@@ -59,28 +97,51 @@ bool TimerWheel::IsRunning() const noexcept {
 
 void TimerWheel::Schedule(XTimer* timer, std::chrono::steady_clock::time_point due_time,
                           std::uint64_t token) {
+  ObjectRef<XTimer> prev = ScheduleReplacing(timer, due_time, token);
+  prev.Reset();
+}
+
+void TimerWheel::Cancel(const XTimer* timer) {
+  ObjectRef<XTimer> removed = CancelAndDetach(timer);
+  removed.Reset();
+}
+
+ObjectRef<XTimer> TimerWheel::ScheduleReplacing(XTimer* timer,
+                                                std::chrono::steady_clock::time_point due_time,
+                                                std::uint64_t token) {
   if (timer == nullptr) {
-    return;
+    return {};
   }
+  ObjectRef<XTimer> prev;
+  bool scheduled = false;
   {
     std::scoped_lock lock(mutex_);
     if (!running_ || stop_requested_) {
-      return;
+      return {};
     }
-    std::erase_if(entries_,
-                  [timer](const ScheduledEntry& entry) { return entry.timer.Get() == timer; });
+    for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+      if (it->timer.Get() == timer) {
+        prev = std::move(it->timer);
+        entries_.erase(it);
+        break;
+      }
+    }
     entries_.push_back(ScheduledEntry{
         .due_time = due_time,
         .timer = RetainObject(timer),
         .token = token,
     });
+    scheduled = true;
   }
-  cv_.notify_all();
+  if (scheduled) {
+    cv_.notify_all();
+  }
+  return prev;
 }
 
-void TimerWheel::Cancel(const XTimer* timer) {
+ObjectRef<XTimer> TimerWheel::CancelAndDetach(const XTimer* timer) {
   if (timer == nullptr) {
-    return;
+    return {};
   }
   ObjectRef<XTimer> removed;
   {
@@ -93,7 +154,7 @@ void TimerWheel::Cancel(const XTimer* timer) {
       }
     }
   }
-  removed.Reset();
+  return removed;
 }
 
 std::size_t TimerWheel::PendingTimerCount() const noexcept {
@@ -174,30 +235,21 @@ bool XTimer::Initialize(TimerType timer_type, TimerWheel* timer_wheel) {
   dpc_context_ = 0U;
   dpc_arg1_ = 0U;
   dpc_arg2_ = 0U;
+  dpc_arg3_ = 0U;
+  apc_thread_id_ = 0U;
+  apc_routine_ = 0U;
+  apc_context_ = 0U;
   fire_count_ = 0U;
   return true;
 }
 
 bool XTimer::SetTimer(std::int64_t due_time_100ns, std::uint32_t period_ms,
                       std::uint32_t dpc_routine, std::uint32_t dpc_context, std::uint32_t dpc_arg1,
-                      std::uint32_t dpc_arg2) {
-  std::chrono::nanoseconds delay_ns{0};
-  if (due_time_100ns < 0) {
-    const auto rel_100ns = static_cast<std::uint64_t>(-due_time_100ns);
-    delay_ns = std::chrono::nanoseconds(rel_100ns * 100ULL);
-  } else if (due_time_100ns > 0) {
-    const std::uint64_t now_filetime = base::QueryGuestSystemTime();
-    const auto target_filetime = static_cast<std::uint64_t>(due_time_100ns);
-    if (target_filetime > now_filetime) {
-      delay_ns = std::chrono::nanoseconds((target_filetime - now_filetime) * 100ULL);
-    }
-  }
-
-  const auto due_tp = std::chrono::steady_clock::now() + delay_ns;
+                      std::uint32_t dpc_arg2, std::uint32_t dpc_arg3) {
+  const auto due_tp = ComputeNtDueTime(due_time_100ns);
 
   bool was_armed = false;
-  std::uint64_t token = 0U;
-  TimerWheel* wheel = nullptr;
+  ObjectRef<XTimer> prev_wheel_ref;
   {
     WaitCoordinator& coord = wait_coordinator();
     std::scoped_lock lock(coord.mutex());
@@ -205,18 +257,55 @@ bool XTimer::SetTimer(std::int64_t due_time_100ns, std::uint32_t period_ms,
     signaled_ = false;
     armed_ = true;
     ++schedule_token_;
-    token = schedule_token_;
+    const std::uint64_t token = schedule_token_;
     period_ms_ = period_ms;
     dpc_routine_ = dpc_routine;
     dpc_context_ = dpc_context;
     dpc_arg1_ = dpc_arg1;
     dpc_arg2_ = dpc_arg2;
-    wheel = ResolveTimerWheel();
+    dpc_arg3_ = dpc_arg3;
+    apc_thread_id_ = 0U;
+    apc_routine_ = 0U;
+    apc_context_ = 0U;
+    // Schedule atomically under WaitCoordinator::mutex() so Cancel() / re-SetTimer() cannot race
+    // and leave stale ObjectRef<XTimer> entries in TimerWheel.
+    if (TimerWheel* wheel = ResolveTimerWheel(); wheel != nullptr) {
+      prev_wheel_ref = wheel->ScheduleReplacing(this, due_tp, token);
+    }
   }
+  prev_wheel_ref.Reset();
+  return was_armed;
+}
 
-  if (wheel != nullptr) {
-    wheel->Schedule(this, due_tp, token);
+bool XTimer::SetTimerApc(std::int64_t due_time_100ns, std::uint32_t period_ms,
+                         std::uint32_t apc_thread_id, std::uint32_t apc_routine,
+                         std::uint32_t apc_context) {
+  const auto due_tp = ComputeNtDueTime(due_time_100ns);
+
+  bool was_armed = false;
+  ObjectRef<XTimer> prev_wheel_ref;
+  {
+    WaitCoordinator& coord = wait_coordinator();
+    std::scoped_lock lock(coord.mutex());
+    was_armed = armed_;
+    signaled_ = false;
+    armed_ = true;
+    ++schedule_token_;
+    const std::uint64_t token = schedule_token_;
+    period_ms_ = period_ms;
+    dpc_routine_ = 0U;
+    dpc_context_ = 0U;
+    dpc_arg1_ = 0U;
+    dpc_arg2_ = 0U;
+    dpc_arg3_ = 0U;
+    apc_thread_id_ = apc_thread_id;
+    apc_routine_ = apc_routine;
+    apc_context_ = apc_context;
+    if (TimerWheel* wheel = ResolveTimerWheel(); wheel != nullptr) {
+      prev_wheel_ref = wheel->ScheduleReplacing(this, due_tp, token);
+    }
   }
+  prev_wheel_ref.Reset();
   return was_armed;
 }
 
@@ -228,7 +317,7 @@ void XTimer::SetHostCallback(std::function<void()> callback) {
 
 bool XTimer::Cancel() {
   bool was_armed = false;
-  TimerWheel* wheel = nullptr;
+  ObjectRef<XTimer> wheel_ref;
   {
     WaitCoordinator& coord = wait_coordinator();
     std::scoped_lock lock(coord.mutex());
@@ -236,12 +325,14 @@ bool XTimer::Cancel() {
     armed_ = false;
     ++schedule_token_;
     period_ms_ = 0U;
-    wheel = ResolveTimerWheel();
+    apc_thread_id_ = 0U;
+    apc_routine_ = 0U;
+    apc_context_ = 0U;
+    if (TimerWheel* wheel = ResolveTimerWheel(); wheel != nullptr) {
+      wheel_ref = wheel->CancelAndDetach(this);
+    }
   }
-
-  if (wheel != nullptr) {
-    wheel->Cancel(this);
-  }
+  wheel_ref.Reset();
   return was_armed;
 }
 
@@ -269,6 +360,10 @@ void XTimer::OnTimerFired(std::uint64_t token,
   std::uint32_t dpc_context = 0U;
   std::uint32_t dpc_arg1 = 0U;
   std::uint32_t dpc_arg2 = 0U;
+  std::uint32_t dpc_arg3 = 0U;
+  std::uint32_t apc_thread_id = 0U;
+  std::uint32_t apc_routine = 0U;
+  std::uint32_t apc_context = 0U;
   std::uint32_t period = 0U;
   std::function<void()> host_cb;
   TimerWheel* wheel = nullptr;
@@ -286,6 +381,10 @@ void XTimer::OnTimerFired(std::uint64_t token,
     dpc_context = dpc_context_;
     dpc_arg1 = dpc_arg1_;
     dpc_arg2 = dpc_arg2_;
+    dpc_arg3 = dpc_arg3_;
+    apc_thread_id = apc_thread_id_;
+    apc_routine = apc_routine_;
+    apc_context = apc_context_;
     period = period_ms_;
     host_cb = host_callback_;
     wheel = ResolveTimerWheel();
@@ -296,8 +395,16 @@ void XTimer::OnTimerFired(std::uint64_t token,
     coord.NotifyAllLocked();
   }
 
-  if (dpc_routine != 0U && kernel_state_ != nullptr) {
-    kernel_state_->QueueDpc(dpc_routine, dpc_context, dpc_arg1, dpc_arg2);
+  if (apc_routine != 0U && apc_thread_id != 0U && kernel_state_ != nullptr) {
+    if (ObjectRef<XThread> target = kernel_state_->GetThreadById(apc_thread_id);
+        target && !target->is_terminated()) {
+      const std::uint64_t now_ft = base::QueryGuestSystemTime();
+      const auto time_low = static_cast<std::uint32_t>(now_ft & 0xFFFFFFFFULL);
+      const auto time_high = static_cast<std::uint32_t>(now_ft >> 32U);
+      target->EnqueueApc(apc_routine, apc_context, time_low, time_high);
+    }
+  } else if (dpc_routine != 0U && kernel_state_ != nullptr) {
+    kernel_state_->QueueDpc(dpc_routine, dpc_context, dpc_arg1, dpc_arg2, dpc_arg3);
   }
   if (host_cb) {
     host_cb();
@@ -310,15 +417,15 @@ void XTimer::OnTimerFired(std::uint64_t token,
       next_due = now + std::chrono::milliseconds(period);
     }
 
-    bool still_valid = false;
+    ObjectRef<XTimer> prev_wheel_ref;
     {
       WaitCoordinator& coord = wait_coordinator();
       std::scoped_lock lock(coord.mutex());
-      still_valid = armed_ && (token == schedule_token_);
+      if (armed_ && (token == schedule_token_)) {
+        prev_wheel_ref = wheel->ScheduleReplacing(this, next_due, token);
+      }
     }
-    if (still_valid) {
-      wheel->Schedule(this, next_due, token);
-    }
+    prev_wheel_ref.Reset();
   }
 }
 

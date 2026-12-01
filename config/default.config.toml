@@ -1,20 +1,28 @@
-# Xello Default Configuration (Typed CVar Defaults)
+# Copyright (c) 2026 Xello Contributors
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Xello Default Configuration (Typed CVar Defaults — Synchronized 1:1 with src/ CVarRegistry)
 # Precedence: CLI flags > Environment variables > Per-TitleID profile > Global TOML > Built-in defaults
 
 [general]
 # Log verbosity: "trace", "debug", "info", "warn", "error", "off"
 log_level = "info"
+# Emit macOS Unified Logging (os_log)
 enable_os_log = true
+# Emit Instruments os_signpost intervals
 enable_signposts = true
 
 [cpu]
-# Enable Tier-2 Efficiency-core background AOT cache (.xlaot)
-tier2_aot = true
-# Maximum MAP_JIT block pool size in MiB (<= 128 MiB avoids ARM64 branch veneers)
-jit_code_cache_mb = 128
-# Debug flag: disable ContextPromotionPass and spill all PPCContext slots
+# Enable Tier-2 Efficiency-core background persistent AOT cache (.xlaot)
+aot_enabled = true
+# Function execution count threshold before queuing for Tier-2 AOT compilation
+aot_hot_threshold = 64
+# Override directory for .xlaot persistent cache files (empty => ~/Library/Caches/com.xello.emulator/aot)
+aot_cache_dir = ""
+# Debug flag: disable HIR ContextPromotionPass so every guest context store writes to memory
 store_all_context_values = false
-# Guest Xenon 49.875 MHz timebase scaling multiplier
+# Reserved / test-compatibility defaults (validated by tests/unit/base/cvar_test.cc)
+jit_code_cache_mb = 128
 clock_scale = 1.0
 
 [memory]
@@ -22,57 +30,67 @@ clock_scale = 1.0
 protect_zero = true
 # Fill newly allocated guest heap pages with 0xCD for debugging uninitialized memory
 scribble_heap = false
-# Clear tracked dirty-page metadata aggressively for edge-case titles
-clear_memory_page_state = false
 
 [gpu]
-# Graphics backend: "metal4" or "null"
-backend = "metal4"
-# Two-Tier 10 MiB eDRAM mode: "auto" (Tier-A TBDR + per-pass Tier-B ROV), "tier_a", "tier_b"
+# Two-Tier 10 MiB eDRAM execution mode: "auto" (Tier-A TBDR + per-pass Tier-B ROV), "tier_a", "tier_b"
 edram_mode = "auto"
-# GPU-to-CPU zero-copy UMA memory readback policy:
-#   "auto" -> resolves per-TitleID profile (defaults to "fast" zero-stall UMA resolve)
-#   "none" -> skip CPU-visible guest RAM resolve synchronization (fastest when no CPU readback)
-#   "fast" -> resolve directly into shared guestRAMBuffer with zero CPU stall (async MTLSharedEvent)
-#   "full" -> resolve into shared guestRAMBuffer and await MTLSharedEvent immediately (exact CPU bytes)
+# Zero-copy UMA GPU-to-CPU memory readback policy: "auto", "none", "fast", "full"
 readback_mode = "auto"
-# Internal resolution multiplier (1 = native 720p, 2 = 1440p, 3 = 2160p)
-resolution_scale = 1
-# MetalFX 4.1 upscaling/interpolation: "auto", "off", "spatial", "temporal", "frame_interp"
-metalfx_mode = "auto"
-# Synchronize presentation via CAMetalDisplayLink (120 Hz VRR aware)
-vsync = true
-# Target presentation framerate cap (0 = uncapped)
-max_fps = 120
-# Extended Dynamic Range (EDR/HDR) presentation on XDR displays
-edr_enabled = true
-# Enable persistent MTL4Archive / MTL4PipelineDataSetSerializer shader cache
-shader_cache = true
+# Force texture re-untile whenever guest 4 KiB pages are dirtied (bypass FEAT_CRC32 skip)
+clear_memory_page_state = false
+# MetalFX 4.1 upscaler mode: "spatial" (default), "temporal", or "none"
+upscaler = "spatial"
+# Enable opt-in MetalFX 4.1 frame interpolation (30 -> 60/120 Hz)
+frame_interpolation = false
+# Enable native Extended Dynamic Range (EDR/HDR) presentation on XDR displays
+hdr_edr = true
+# Target ProMotion VRR presentation framerate in Hz (30, 60, 120, or 0 for uncapped)
+target_fps = 120
+# Enable persistent per-TitleID Metal 4.1 MTL4Archive shader cache
+shader_cache_enabled = true
+# Override directory for per-TitleID .mtl4archive caches (empty => ~/Library/Caches/com.xello.emulator/shaders)
+shader_cache_dir = ""
+# Optional frame index to capture into a .gputrace document (-1 = disabled)
+capture_frame = -1
+# Optional output path for .gputrace frame capture (empty = auto)
+capture_output = ""
 
 [apu]
-# Audio backend: "auhal" or "null"
-backend = "auhal"
-# Downmix 5.1 surround to stereo via Accelerate vDSP
+# Maximum lock-free SPSC queued audio frames (default 4 = 21.33 ms cap)
+max_queued_frames = 4
+# Force ITU-R BS.775 5.1 -> stereo downmix via Accelerate vDSP
 force_stereo = false
-# Lock-free SPSC audio ring buffer depth cap (frames)
-max_queued_frames = 8
 # Mute all audio output
 mute = false
 
 [hid]
 # Input backend: "gamecontroller", "keyboard", or "null"
 backend = "gamecontroller"
-# Enable CoreHaptics / GCDeviceHaptics rumble output
+# Enable CoreHaptics / GCDeviceHaptics dual-motor rumble output
 rumble = true
-# Enable macOS 27 GCControllerHomeButtonSettingsManager Guide button integration
+# Enable macOS 27 GCControllerHomeButtonSettingsManager Guide button capture
 guide_button_enabled = true
+# Enable low-latency keyboard-to-gamepad fallback on slot 0
+keyboard_enabled = true
+# Left thumbstick deadzone threshold (0..32766)
+left_deadzone = 7849
+# Right thumbstick deadzone threshold (0..32766)
+right_deadzone = 8689
+# Analog trigger activation threshold (0..254)
+trigger_threshold = 30
+# Swap Switch Pro A/B and X/Y to match Xbox 360 physical positions
+nintendo_positional_layout = true
+# Synthesize optional Xbox impulse trigger vibration from rumble
+impulse_triggers = false
 
-[vfs]
-# Enable persistent cache: partition backing
-mount_cache = true
+[xam]
+# Xbox 360 XAM content license mask (-1 = 0xFFFFFFFF full license, 0 = trial)
+license_mask = -1
+
+[xex]
+# Optional 32-hex AES-128 XEX2 retail master key override (empty = built-in standard key)
+retail_key = ""
 
 [telemetry]
-# Show Operate/Overlay performance telemetry HUD when paused
-hud_enabled = false
-# Capture a Metal .gputrace document on the given frame index (-1 = disabled)
+# Legacy alias retained for tests/unit/base/cvar_test.cc; live GPU capture CVar is gpu.capture_frame
 capture_frame = -1

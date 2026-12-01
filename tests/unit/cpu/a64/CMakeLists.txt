@@ -7,6 +7,7 @@
 target_sources(xello-tests PRIVATE
   a64_concurrency_smc_test.cc
   a64_coverage_e2e_test.cc
+  a64_hardening_test.cc
   a64_ops_test.cc
   ppc_a64_e2e_test.cc
 )

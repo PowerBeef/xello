@@ -10,7 +10,7 @@
 namespace xello::gpu::metal4 {
 
 // Pure C++23 stage bitmask mapping 1:1 onto Metal 4 MTLStages (zero Metal headers exposed).
-enum class GpuStage : std::uint32_t {
+enum class GpuStage : std::uint8_t {
   kNone = 0U,
   kVertex = 1U << 0U,
   kFragment = 1U << 1U,
@@ -21,9 +21,9 @@ enum class GpuStage : std::uint32_t {
   kDispatch = 1U << 6U,
   kBlit = 1U << 7U,
 
-  kAllRender = kVertex | kFragment | kTile | kObject | kMesh,
-  kAllCompute = kDispatch | kBlit,
-  kAll = kAllRender | kAllCompute | kResourceState,
+  kAllRender = 0x1FU,   // kVertex | kFragment | kTile | kObject | kMesh
+  kAllCompute = 0xC0U,  // kDispatch | kBlit
+  kAll = 0xFFU,         // kAllRender | kAllCompute | kResourceState
 };
 
 [[nodiscard]] constexpr GpuStage operator|(GpuStage lhs, GpuStage rhs) noexcept {
@@ -143,8 +143,15 @@ class Metal4BarrierTracker {
   [[nodiscard]] BarrierRecord PlanReadBarrier(ResourceDomain domain, GpuStage consumer_stage,
                                               bool aliased_read = false) noexcept;
 
+  // Plans all barriers required before consumer_stage reads from domain (handles cases where
+  // both an earlier encoder and the active encoder wrote to the same domain). Returns the count
+  // of non-noop records written into out_records (0, 1, or 2).
+  [[nodiscard]] std::size_t PlanReadBarriers(ResourceDomain domain, GpuStage consumer_stage,
+                                             bool aliased_read,
+                                             std::array<BarrierRecord, 2U>& out_records) noexcept;
+
   // Plans an explicit producer barrier (e.g., memexport or tile resolve -> subsequent encoders)
-  // and clears corresponding encoder-local write state for the flushed domain.
+  // and records which downstream queue stages were satisfied by the producer flush.
   [[nodiscard]] BarrierRecord PlanProducerBarrier(ResourceDomain domain, GpuStage after_stages,
                                                   GpuStage before_queue_stages,
                                                   BarrierVisibility visibility) noexcept;
@@ -174,8 +181,19 @@ class Metal4BarrierTracker {
   struct DomainHazardState {
     GpuStage queue_dirty_stages = GpuStage::kNone;
     bool queue_aliased = false;
+    GpuStage queue_satisfied_consumers = GpuStage::kNone;
+    GpuStage queue_satisfied_alias_consumers = GpuStage::kNone;
+
     GpuStage encoder_dirty_stages = GpuStage::kNone;
     bool encoder_aliased = false;
+    GpuStage encoder_satisfied_consumers = GpuStage::kNone;
+    GpuStage encoder_satisfied_alias_consumers = GpuStage::kNone;
+
+    // Downstream queue stages already satisfied by an explicit PlanProducerBarrier inside the
+    // active encoder (applied when EndEncoder promotes encoder writes to queue-dirty state).
+    GpuStage producer_flushed_stages = GpuStage::kNone;
+    GpuStage producer_satisfied_queue_consumers = GpuStage::kNone;
+    GpuStage producer_satisfied_queue_alias_consumers = GpuStage::kNone;
   };
 
   void RecordVisibilityStats(BarrierVisibility visibility) noexcept;

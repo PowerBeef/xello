@@ -2396,7 +2396,7 @@ TEST_CASE("xboxkrnl comprehensive I/O classes, gather write, IOCP, devices, and 
   CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
   const auto ob_h_by_name = fx.mem.Read<std::uint32_t>(h_ptr);
 
-  ctx = fx.MakeCtx({ob_ev_ptr, h_ptr});
+  ctx = fx.MakeCtx({ob_ev_ptr, ev_type_va, h_ptr});
   ObOpenObjectByPointer(fx.ks, ctx);
   CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
   const auto ob_h_by_ptr = fx.mem.Read<std::uint32_t>(h_ptr);
@@ -3113,7 +3113,7 @@ TEST_CASE(
   ctx = fx.MakeCtx({miss_a, 0U, 0U, out_h});
   ObOpenObjectByName(fx.ks, ctx);
   CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_object_name_not_found);
-  ctx = fx.MakeCtx({0x12345678U, out_h});
+  ctx = fx.MakeCtx({0x12345678U, 0U, out_h});
   ObOpenObjectByPointer(fx.ks, ctx);
   CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_invalid_parameter);
 

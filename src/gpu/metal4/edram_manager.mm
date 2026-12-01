@@ -10,6 +10,7 @@
 #include "xello/base/profiling.h"
 #include "xello/gpu/metal4/edram_rov.h"
 #include "xello/gpu/metal4/metal4_context.h"
+#include "xello/gpu/metal4/texture_cache.h"
 #include "xello/memory/memory.h"
 
 #include <algorithm>
@@ -578,6 +579,7 @@ struct CachedEdramSurface {
   id<MTLTexture> stencil_view = nil;  // X32_Stencil8 view for MSAA depth compute reads
   std::uint64_t allocated_bytes = 0U;
   std::uint64_t last_used_seq = 0U;
+  std::uint64_t last_used_fence = 0U;
   bool memoryless = false;
   bool is_depth = false;
 };
@@ -695,6 +697,7 @@ struct EdramManager::Impl {
   xello::memory::Memory* memory = nullptr;
   EdramRovEngine* rov_engine = nullptr;
   Metal4BarrierTracker* barrier_tracker = nullptr;
+  TextureCache* texture_cache = nullptr;
 
   EdramTierPolicy own_tier_policy{};
   EdramActivePassInfo active_pass{};
@@ -740,8 +743,10 @@ struct EdramManager::Impl {
   id<MTLBuffer> depth_staging_buf = nil;
   id<MTLBuffer> stencil_staging_buf = nil;
   std::size_t depth_staging_pixels = 0U;
+  std::uint64_t depth_staging_last_used_fence = 0U;
   id<MTLBuffer> color_staging_buf = nil;
   std::size_t color_staging_bytes = 0U;
+  std::uint64_t color_staging_last_used_fence = 0U;
 
   [[nodiscard]] EdramTierPolicy& ActiveTierPolicy() noexcept {
     return (rov_engine != nullptr) ? rov_engine->tier_policy() : own_tier_policy;
@@ -789,8 +794,9 @@ struct EdramManager::Impl {
     @autoreleasepool {
       id<MTLDevice> device = context->impl()->device;
       if (color_staging_buf != nil) {
-        context->impl()->RemoveResidentAllocation(color_staging_buf);
+        context->impl()->RetireAllocation(color_staging_buf, color_staging_last_used_fence);
         color_staging_buf = nil;
+        color_staging_last_used_fence = 0U;
       }
       const std::size_t alloc_bytes = std::max<std::size_t>(bytes, 256ULL * 1024ULL);
       const MTLResourceOptions opts =
@@ -993,6 +999,10 @@ struct EdramManager::Impl {
         }
         std::memcpy(param_slice.cpu_ptr, &params, sizeof(params));
 
+        // Guard against WAR on depth_staging_buf/stencil_staging_buf from any prior encoder.
+        [comp_enc barrierAfterQueueStages:(MTLStageDispatch | MTLStageBlit)
+                             beforeStages:MTLStageBlit
+                        visibilityOptions:MTL4VisibilityOptionNone];
         const MTLOrigin origin = MTLOriginMake(0, 0, 0);
         const MTLSize size = MTLSizeMake(w, h, 1);
         [comp_enc copyFromTexture:rec.texture
@@ -1034,6 +1044,11 @@ struct EdramManager::Impl {
         [comp_enc setArgumentTable:comp_tbl];
         [comp_enc setComputePipelineState:sync_tier_a_depth_buf_to_rov_pso];
         [comp_enc dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+        depth_staging_last_used_fence =
+            std::max(depth_staging_last_used_fence, context->LastSubmittedFenceValue() + 1U);
+        [comp_enc barrierAfterEncoderStages:MTLStageDispatch
+                        beforeEncoderStages:MTLStageBlit
+                          visibilityOptions:MTL4VisibilityOptionNone];
         synced_any = true;
       } else {
         const ConstantRingSlice param_slice =
@@ -1130,6 +1145,11 @@ struct EdramManager::Impl {
     const std::uint64_t raw_edram_addr = rov_engine->raw_edram_buffer_gpu_address();
     bool unpacked_any = false;
 
+    // Guard against WAR on color_staging_buf / depth_staging_buf from any preceding encoder.
+    [comp_enc barrierAfterQueueStages:(MTLStageDispatch | MTLStageBlit)
+                         beforeStages:MTLStageDispatch
+                    visibilityOptions:MTL4VisibilityOptionNone];
+
     for (std::uint32_t i = 0U; i < 4U; ++i) {
       if (!unpack_color_mask[i] || active_color_textures[i] == nil ||
           active_color_textures[i].storageMode == MTLStorageModeMemoryless ||
@@ -1201,6 +1221,13 @@ struct EdramManager::Impl {
               destinationSlice:0
               destinationLevel:0
              destinationOrigin:MTLOriginMake(0, 0, 0)];
+      color_staging_last_used_fence =
+          std::max(color_staging_last_used_fence, context->LastSubmittedFenceValue() + 1U);
+      // Unconditional WAR barrier so subsequent MRT iterations do not overwrite color_staging_buf
+      // before this blit finishes reading it.
+      [comp_enc barrierAfterEncoderStages:MTLStageBlit
+                      beforeEncoderStages:MTLStageDispatch
+                        visibilityOptions:MTL4VisibilityOptionNone];
       unpacked_any = true;
     }
 
@@ -1274,6 +1301,8 @@ struct EdramManager::Impl {
                     destinationLevel:0
                    destinationOrigin:dst_origin
                              options:MTLBlitOptionStencilFromDepthStencil];
+            depth_staging_last_used_fence =
+                std::max(depth_staging_last_used_fence, context->LastSubmittedFenceValue() + 1U);
             unpacked_any = true;
           }
         }
@@ -1321,9 +1350,14 @@ struct EdramManager::Impl {
 
   void EvictSurfacesIfNeeded() {
     const std::uint32_t cap = std::max<std::uint32_t>(config.max_cached_surfaces, 8U);
+    const std::uint64_t submitted = context->LastSubmittedFenceValue();
     while (surface_cache.size() >= cap) {
       auto oldest = surface_cache.end();
       for (auto it = surface_cache.begin(); it != surface_cache.end(); ++it) {
+        if (it->second.last_used_fence > submitted) {
+          // Still referenced by the current uncommitted frame; never evict mid-frame.
+          continue;
+        }
         bool in_use = (it->second.texture == active_depth_texture);
         for (std::uint32_t i = 0U; i < 4U && !in_use; ++i) {
           if (it->second.texture == active_color_textures[i] ||
@@ -1342,11 +1376,12 @@ struct EdramManager::Impl {
       if (oldest == surface_cache.end()) {
         break;
       }
+      const std::uint64_t retire_fence = oldest->second.last_used_fence;
       if (!oldest->second.memoryless && oldest->second.texture != nil) {
-        context->impl()->RemoveResidentAllocation(oldest->second.texture);
+        context->impl()->RetireAllocation(oldest->second.texture, retire_fence);
       }
       if (oldest->second.stencil_view != nil) {
-        context->impl()->RemoveResidentAllocation(oldest->second.stencil_view);
+        context->impl()->RetireAllocation(oldest->second.stencil_view, retire_fence);
       }
       surface_cache.erase(oldest);
     }
@@ -1371,6 +1406,7 @@ struct EdramManager::Impl {
 
     if (const auto it = surface_cache.find(key); it != surface_cache.end()) {
       it->second.last_used_seq = ++use_seq;
+      it->second.last_used_fence = context->LastSubmittedFenceValue() + 1U;
       return &it->second;
     }
 
@@ -1415,7 +1451,7 @@ struct EdramManager::Impl {
           stringWithFormat:@"Xello-eDRAM-%s-%s-%ux%u-%ux-b%u", is_depth ? "Depth" : "Color",
                            memoryless ? "Memoryless" : "PrivateLossless", w, h, sc, edram_base];
 
-      const std::uint64_t alloc_bytes = static_cast<std::uint64_t>([tex allocatedSize]);
+      const auto alloc_bytes = static_cast<std::uint64_t>([tex allocatedSize]);
       id<MTLTexture> stencil_view = nil;
       if (!memoryless) {
         context->impl()->AddResidentAllocation(tex);
@@ -1447,6 +1483,7 @@ struct EdramManager::Impl {
           .stencil_view = stencil_view,
           .allocated_bytes = alloc_bytes,
           .last_used_seq = ++use_seq,
+          .last_used_fence = context->LastSubmittedFenceValue() + 1U,
           .memoryless = memoryless,
           .is_depth = is_depth,
       };
@@ -1549,13 +1586,14 @@ struct EdramManager::Impl {
     @autoreleasepool {
       id<MTLDevice> device = context->impl()->device;
       if (depth_staging_buf != nil) {
-        context->impl()->RemoveResidentAllocation(depth_staging_buf);
+        context->impl()->RetireAllocation(depth_staging_buf, depth_staging_last_used_fence);
         depth_staging_buf = nil;
       }
       if (stencil_staging_buf != nil) {
-        context->impl()->RemoveResidentAllocation(stencil_staging_buf);
+        context->impl()->RetireAllocation(stencil_staging_buf, depth_staging_last_used_fence);
         stencil_staging_buf = nil;
       }
+      depth_staging_last_used_fence = 0U;
 
       const std::size_t alloc_pixels = std::max<std::size_t>(pixel_count, 65536U);
       const MTLResourceOptions opts =
@@ -1673,21 +1711,25 @@ void EdramManager::Shutdown() {
       for (auto& [key, surf] : impl_->surface_cache) {
         (void)key;
         if (!surf.memoryless && surf.texture != nil) {
-          impl_->context->impl()->RemoveResidentAllocation(surf.texture);
+          impl_->context->impl()->RetireAllocation(surf.texture, surf.last_used_fence);
         }
         if (surf.stencil_view != nil) {
-          impl_->context->impl()->RemoveResidentAllocation(surf.stencil_view);
+          impl_->context->impl()->RetireAllocation(surf.stencil_view, surf.last_used_fence);
         }
       }
       if (impl_->depth_staging_buf != nil) {
-        impl_->context->impl()->RemoveResidentAllocation(impl_->depth_staging_buf);
+        impl_->context->impl()->RetireAllocation(impl_->depth_staging_buf,
+                                                 impl_->depth_staging_last_used_fence);
       }
       if (impl_->stencil_staging_buf != nil) {
-        impl_->context->impl()->RemoveResidentAllocation(impl_->stencil_staging_buf);
+        impl_->context->impl()->RetireAllocation(impl_->stencil_staging_buf,
+                                                 impl_->depth_staging_last_used_fence);
       }
       if (impl_->color_staging_buf != nil) {
-        impl_->context->impl()->RemoveResidentAllocation(impl_->color_staging_buf);
+        impl_->context->impl()->RetireAllocation(impl_->color_staging_buf,
+                                                 impl_->color_staging_last_used_fence);
       }
+      (void)impl_->context->DrainCompletedRetirements();
     }
     impl_->live_tier_a_surfaces.clear();
     impl_->surface_cache.clear();
@@ -1700,8 +1742,10 @@ void EdramManager::Shutdown() {
     impl_->depth_staging_buf = nil;
     impl_->stencil_staging_buf = nil;
     impl_->depth_staging_pixels = 0U;
+    impl_->depth_staging_last_used_fence = 0U;
     impl_->color_staging_buf = nil;
     impl_->color_staging_bytes = 0U;
+    impl_->color_staging_last_used_fence = 0U;
     impl_->render_pass_desc = nil;
     impl_->depth_resolve_1x_pso = nil;
     impl_->depth_resolve_msaa_pso = nil;
@@ -1718,6 +1762,7 @@ void EdramManager::Shutdown() {
     impl_->compiler = nil;
     impl_->rov_engine = nullptr;
     impl_->barrier_tracker = nullptr;
+    impl_->texture_cache = nullptr;
     impl_->context = nullptr;
     impl_->memory = nullptr;
     impl_->initialized = false;
@@ -1730,6 +1775,10 @@ void EdramManager::AttachRovEngine(EdramRovEngine* rov_engine,
                                    Metal4BarrierTracker* barrier_tracker) noexcept {
   impl_->rov_engine = rov_engine;
   impl_->barrier_tracker = barrier_tracker;
+}
+
+void EdramManager::AttachTextureCache(TextureCache* texture_cache) noexcept {
+  impl_->texture_cache = texture_cache;
 }
 
 EdramRovEngine* EdramManager::rov_engine() noexcept { return impl_->rov_engine; }
@@ -1770,8 +1819,6 @@ bool EdramManager::PrepareRenderPass(const EdramRenderPassRequest& request,
   }
 
   EdramTierPolicy& policy = impl_->ActiveTierPolicy();
-  const EdramModeOverride mode_override =
-      request.force_tier_a ? EdramModeOverride::kTierA : GetConfiguredEdramModeOverride();
 
   // Inspect pre-commit tile residency so we know exactly which Tier-B surfaces need unpack back
   // into Tier-A if this pass transitions Tier-B -> Tier-A.
@@ -1782,6 +1829,22 @@ bool EdramManager::PrepareRenderPass(const EdramRenderPassRequest& request,
   }
   const bool depth_needs_tier_b_unpack = SurfaceHasResidentTierTiles(
       policy.tile_tracker(), eval_desc.depth_target, EdramTier::kTierB_BitExactROV);
+
+  // Metal forbids copyFromBuffer:toTexture: into MTLTextureType2DMultisample attachments. When an
+  // MSAA surface still holds live non-cleared Tier-B ROV tiles and ROV is available, keep the pass
+  // on Tier-B ROV until cleared so Tier-A never loads uninitialized MSAA attachments.
+  const bool any_needs_tier_b_unpack =
+      depth_needs_tier_b_unpack || surface_needs_tier_b_unpack[0] ||
+      surface_needs_tier_b_unpack[1] || surface_needs_tier_b_unpack[2] ||
+      surface_needs_tier_b_unpack[3];
+  const bool rov_available = (impl_->rov_engine != nullptr && impl_->rov_engine->IsInitialized());
+  const bool retain_msaa_on_tier_b = (MsaaSampleCount(request.msaa_samples) > 1U) &&
+                                     any_needs_tier_b_unpack && !request.force_tier_a &&
+                                     rov_available;
+  const EdramModeOverride mode_override =
+      request.force_tier_a
+          ? EdramModeOverride::kTierA
+          : (retain_msaa_on_tier_b ? EdramModeOverride::kTierB : GetConfiguredEdramModeOverride());
 
   // Evaluate and commit pass residency through the unified Two-Tier EdramTierPolicy.
   const EdramTierDecision decision = policy.BeginRenderPass(eval_desc, mode_override);
@@ -1799,7 +1862,6 @@ bool EdramManager::PrepareRenderPass(const EdramRenderPassRequest& request,
     impl_->stats.seen_escalation_reasons_mask |= static_cast<std::uint32_t>(reason);
   }
 
-  const bool rov_available = (impl_->rov_engine != nullptr && impl_->rov_engine->IsInitialized());
   const EdramTier executed_tier = (real_tier_b_selected && rov_available)
                                       ? EdramTier::kTierB_BitExactROV
                                       : EdramTier::kTierA_NativeTBDR;
@@ -2270,6 +2332,12 @@ bool EdramManager::ResolveDepthToGuestRam(const EdramDepthTransferRequest& reque
       EmitBarrierOnEncoder(comp_enc, read_rt);
     }
 
+    // Prevent WAR hazard on depth_staging_buf / stencil_staging_buf across back-to-back depth
+    // resolves or preceding Tier-A<->Tier-B sync / depth uploads in the same command buffer.
+    [comp_enc barrierAfterQueueStages:(MTLStageDispatch | MTLStageBlit)
+                         beforeStages:MTLStageBlit
+                    visibilityOptions:MTL4VisibilityOptionNone];
+
     const MTLOrigin origin = MTLOriginMake(request.rect_x, request.rect_y, 0);
     const MTLSize size = MTLSizeMake(request.rect_width, request.rect_height, 1);
 
@@ -2317,6 +2385,9 @@ bool EdramManager::ResolveDepthToGuestRam(const EdramDepthTransferRequest& reque
     [comp_enc setComputePipelineState:impl_->depth_resolve_buf_pso];
     [comp_enc dispatchThreads:MTLSizeMake(request.rect_width, request.rect_height, 1)
         threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    impl_->depth_staging_last_used_fence =
+        std::max(impl_->depth_staging_last_used_fence,
+                 impl_->context->LastSubmittedFenceValue() + 1U);
   } else {
     // 2x / 4x MSAA depth path: read texture2d_ms<float> + X32_Stencil8 view via MTLTextureViewPool.
     if (barrier_tracker != nullptr) {
@@ -2361,16 +2432,18 @@ bool EdramManager::ResolveDepthToGuestRam(const EdramDepthTransferRequest& reque
     barrier_tracker->EndEncoder();
   }
 
-  // Mark resolved guest RAM range dirty so TextureCache sees updated depth textures automatically.
+  // Mark resolved guest RAM range dirty + GPU-written so TextureCache bypasses stale CPU CRC32.
+  const std::uint32_t aligned_h =
+      request.guest_tiled ? xello::base::AlignUp(request.guest_offset_y + request.rect_height, 32U)
+                          : (request.guest_offset_y + request.rect_height);
+  const std::uint32_t aligned_p =
+      request.guest_tiled ? xello::base::AlignUp(pitch_pixels, 32U) : pitch_pixels;
+  const std::uint32_t resolved_byte_len = aligned_p * aligned_h * 4U;
   if (impl_->memory != nullptr && impl_->memory->IsInitialized()) {
-    const std::uint32_t aligned_h =
-        request.guest_tiled
-            ? xello::base::AlignUp(request.guest_offset_y + request.rect_height, 32U)
-            : (request.guest_offset_y + request.rect_height);
-    const std::uint32_t aligned_p =
-        request.guest_tiled ? xello::base::AlignUp(pitch_pixels, 32U) : pitch_pixels;
-    const std::uint32_t byte_len = aligned_p * aligned_h * 4U;
-    impl_->memory->dirty_tracker().MarkRangeDirty(params.guest_base_bytes, byte_len);
+    impl_->memory->dirty_tracker().MarkRangeDirty(params.guest_base_bytes, resolved_byte_len);
+  }
+  if (impl_->texture_cache != nullptr) {
+    impl_->texture_cache->MarkGpuWrittenRange(params.guest_base_bytes, resolved_byte_len);
   }
 
   if (request.clear_after_resolve && impl_->active_pass_desc.depth_target.active) {
@@ -2441,10 +2514,18 @@ bool EdramManager::UploadDepthFromGuestRam(const EdramDepthTransferRequest& requ
 
   if (barrier_tracker != nullptr) {
     barrier_tracker->BeginEncoder(EncoderDomain::kCompute);
-    const BarrierRecord ram_barrier =
-        barrier_tracker->PlanReadBarrier(ResourceDomain::kGuestRam, GpuStage::kDispatch);
-    EmitBarrierOnEncoder(comp_enc, ram_barrier);
+    std::array<BarrierRecord, 2U> ram_barriers{};
+    const std::size_t ram_count = barrier_tracker->PlanReadBarriers(
+        ResourceDomain::kGuestRam, GpuStage::kDispatch, /*aliased_read=*/false, ram_barriers);
+    for (std::size_t bi = 0U; bi < ram_count; ++bi) {
+      EmitBarrierOnEncoder(comp_enc, ram_barriers[bi]);
+    }
   }
+
+  // Prevent WAR on depth_staging_buf / stencil_staging_buf from any prior encoder.
+  [comp_enc barrierAfterQueueStages:(MTLStageDispatch | MTLStageBlit)
+                       beforeStages:MTLStageDispatch
+                  visibilityOptions:MTL4VisibilityOptionNone];
 
   id<MTL4ArgumentTable> comp_tbl = impl_->context->impl()->compute_argument_table;
   [comp_tbl setAddress:param_slice.gpu_address atIndex:0];
@@ -2498,6 +2579,9 @@ bool EdramManager::UploadDepthFromGuestRam(const EdramDepthTransferRequest& requ
   if (barrier_tracker != nullptr) {
     barrier_tracker->RecordWrite(ResourceDomain::kRenderTarget, GpuStage::kBlit);
   }
+  impl_->depth_staging_last_used_fence =
+      std::max(impl_->depth_staging_last_used_fence,
+               impl_->context->LastSubmittedFenceValue() + 1U);
   [comp_enc endEncoding];
   if (barrier_tracker != nullptr) {
     barrier_tracker->EndEncoder();
@@ -2728,20 +2812,29 @@ bool DispatchEdramTileColorResolve(EdramManager& mgr, id<MTL4RenderCommandEncode
                                  /*resource_aliased=*/true);
     const BarrierRecord prod = barrier_tracker->PlanProducerBarrier(
         ResourceDomain::kGuestRam, GpuStage::kTile | GpuStage::kFragment,
-        GpuStage::kFragment | GpuStage::kDispatch | GpuStage::kVertex,
+        GpuStage::kFragment | GpuStage::kDispatch | GpuStage::kVertex | GpuStage::kBlit,
         BarrierVisibility::kDeviceAndAlias);
     EmitBarrierOnEncoder(render_enc, prod);
+  } else {
+    [render_enc
+        barrierAfterStages:(MTLStageTile | MTLStageFragment)
+         beforeQueueStages:(MTLStageVertex | MTLStageFragment | MTLStageDispatch | MTLStageBlit)
+         visibilityOptions:(MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias)];
   }
 
-  // Mark resolved guest RAM region dirty so TextureCache sees updated render targets automatically.
+  // Mark resolved guest RAM region dirty + GPU-written so TextureCache bypasses stale CPU CRC32.
+  const std::uint32_t bpp = ColorFormatBytesPerPixel(request.dest_format);
+  const std::uint32_t eff_p =
+      request.dest_tiled ? xello::base::AlignUp(pitch_pixels, 32U) : pitch_pixels;
+  const std::uint32_t eff_h =
+      request.dest_tiled ? xello::base::AlignUp(request.dest_offset_y + request.rect_height, 32U)
+                         : (request.dest_offset_y + request.rect_height);
+  const std::uint32_t resolved_bytes = eff_p * eff_h * bpp;
   if (impl->memory != nullptr && impl->memory->IsInitialized()) {
-    const std::uint32_t bpp = ColorFormatBytesPerPixel(request.dest_format);
-    const std::uint32_t eff_p =
-        request.dest_tiled ? xello::base::AlignUp(pitch_pixels, 32U) : pitch_pixels;
-    const std::uint32_t eff_h =
-        request.dest_tiled ? xello::base::AlignUp(request.dest_offset_y + request.rect_height, 32U)
-                           : (request.dest_offset_y + request.rect_height);
-    impl->memory->dirty_tracker().MarkRangeDirty(params.dest_base_bytes, eff_p * eff_h * bpp);
+    impl->memory->dirty_tracker().MarkRangeDirty(params.dest_base_bytes, resolved_bytes);
+  }
+  if (impl->texture_cache != nullptr) {
+    impl->texture_cache->MarkGpuWrittenRange(params.dest_base_bytes, resolved_bytes);
   }
 
   if (request.clear_edram_after_resolve &&

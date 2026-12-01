@@ -3,13 +3,16 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <string_view>
 
 namespace xello::vfs {
 
+class VfsDevice;
 class VfsEntry;
 
 enum class VfsStatus : std::uint32_t {
@@ -81,8 +84,10 @@ enum class VfsFileAccess : std::uint32_t {
 
 class VfsFile {
  public:
-  VfsFile(VfsEntry* entry, VfsFileAccess access) noexcept : entry_(entry), access_(access) {}
-  virtual ~VfsFile() = default;
+  VfsFile(VfsEntry* entry, VfsFileAccess access) noexcept;
+  VfsFile(VfsEntry* entry, std::shared_ptr<VfsEntry> retained_entry,
+          std::shared_ptr<VfsDevice> retained_device, VfsFileAccess access) noexcept;
+  virtual ~VfsFile();
 
   VfsFile(const VfsFile&) = delete;
   VfsFile& operator=(const VfsFile&) = delete;
@@ -91,7 +96,7 @@ class VfsFile {
 
   [[nodiscard]] VfsEntry* entry() const noexcept { return entry_; }
   [[nodiscard]] VfsFileAccess access() const noexcept { return access_; }
-  [[nodiscard]] bool is_open() const noexcept { return is_open_; }
+  [[nodiscard]] bool is_open() const noexcept { return is_open_.load(std::memory_order_acquire); }
 
   virtual VfsStatus ReadSync(std::span<std::byte> buffer, std::uint64_t byte_offset,
                              std::size_t* out_bytes_read) = 0;
@@ -117,15 +122,25 @@ class VfsFile {
   // Atomically commits staged writes (temp file -> fsync -> close -> rename -> fsync parent dir).
   virtual VfsStatus CommitAtomic() { return Flush(); }
 
-  virtual void Close() noexcept { is_open_ = false; }
+  virtual void Close() noexcept { MarkClosed(); }
 
  protected:
-  void MarkClosed() noexcept { is_open_ = false; }
+  void MarkClosed() noexcept { is_open_.store(false, std::memory_order_release); }
+
+  [[nodiscard]] const std::shared_ptr<VfsDevice>& retained_device() const noexcept {
+    return retained_device_;
+  }
+  [[nodiscard]] const std::shared_ptr<VfsEntry>& retained_entry() const noexcept {
+    return retained_entry_;
+  }
 
  private:
+  // Retain device before entry so entry is always destroyed before its owning device.
+  std::shared_ptr<VfsDevice> retained_device_;
+  std::shared_ptr<VfsEntry> retained_entry_;
   VfsEntry* entry_ = nullptr;
   VfsFileAccess access_ = VfsFileAccess::kReadOnly;
-  bool is_open_ = true;
+  std::atomic<bool> is_open_{true};
 };
 
 }  // namespace xello::vfs

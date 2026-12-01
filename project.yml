@@ -71,6 +71,12 @@ targets:
       - path: shaders
         includes:
           - "**/*.metal"
+      - path: profiles
+        type: folder
+        buildPhase: resources
+      - path: patches
+        type: folder
+        buildPhase: resources
     preBuildScripts:
       - name: "Build Xello C++23 Core (CMake/Ninja + libtool merge + LGPL dylib staging)"
         script: "\"${SRCROOT}/scripts/build_core_for_xcode.sh\" \"${CONFIGURATION}\""
@@ -119,15 +125,15 @@ targets:
             - "$(inherited)"
             - "$(SRCROOT)/build/macos-arm64-release/lib"
     dependencies:
-      - framework: build/xcode_staged/libmspack.dylib
+      - framework: build/xcode_staged/$(CONFIGURATION)/libmspack.dylib
         embed: true
         codeSign: true
         link: false
-      - framework: build/xcode_staged/libavutil.dylib
+      - framework: build/xcode_staged/$(CONFIGURATION)/libavutil.dylib
         embed: true
         codeSign: true
         link: false
-      - framework: build/xcode_staged/libavcodec.dylib
+      - framework: build/xcode_staged/$(CONFIGURATION)/libavcodec.dylib
         embed: true
         codeSign: true
         link: false

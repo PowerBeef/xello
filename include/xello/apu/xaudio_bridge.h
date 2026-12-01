@@ -28,7 +28,8 @@ struct XAudioBridgeConfig {
 
 // Bridges Xbox 360 XAudio2 render clients (up to 8 slots via XAudioRegisterRenderDriverClient)
 // to the lock-free SpscAudioRingBuffer, driving guest callbacks on the exact 5.333 ms cadence
-// while joining the CoreAudio hardware output os_workgroup_t when available.
+// on QOS_CLASS_USER_INTERACTIVE (outside the CoreAudio hardware RT os_workgroup_t) and mixing all
+// active clients into one 256-sample frame per quantum.
 class XAudioBridge {
  public:
   XAudioBridge() = default;
@@ -84,6 +85,8 @@ class XAudioBridge {
   };
 
   void PumpThreadMain();
+  void FlushMixQuantumLocked() noexcept;
+  [[nodiscard]] std::uint32_t ActiveClientMaskLocked() const noexcept;
 
   XAudioBridgeConfig config_{};
   xello::memory::Memory* memory_ = nullptr;
@@ -95,13 +98,18 @@ class XAudioBridge {
   std::atomic<std::uint64_t> frames_submitted_{0U};
   std::atomic<std::uint64_t> callbacks_invoked_{0U};
 
+  // Strict lock ordering invariant: always acquire clients_mutex_ BEFORE producer_mutex_.
   mutable std::mutex clients_mutex_;
   std::array<ClientSlot, max_audio_clients> clients_{};
 
-  // Serializes multi-threaded guest SubmitFrame producers onto the SPSC producer side.
-  // Never touched by the CoreAudio AUHAL RT consumer thread!
+  // Serializes multi-threaded guest SubmitFrame producers onto the SPSC producer side and guards
+  // memory_/ring_buffer_ against concurrent Shutdown(). Never touched by CoreAudio AUHAL RT thread!
   std::mutex producer_mutex_;
   std::array<std::uint8_t, xaudio_frame_bytes> guest_staging_bytes_{};
+  AudioFrame client_staging_frame_{};
+  AudioFrame mix_accum_frame_{};
+  std::uint32_t mix_submitted_mask_ = 0U;
+  std::uint32_t pump_quantum_depth_ = 0U;
 
   mutable std::mutex pump_mutex_;
   std::condition_variable pump_cv_;

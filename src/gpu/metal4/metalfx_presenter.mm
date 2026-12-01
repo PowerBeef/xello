@@ -41,7 +41,7 @@ constexpr std::uint32_t k_max_metalfx_dim = 16384U;
 // Embedded MSL 4.1 fallback mirroring shaders/presentation/present_blit.metal so headless tests
 // work even if invoked from a working directory without XELLO_SHADERS_DIR or XelloShaders.
 // clang-format off
-constexpr std::string_view kEmbeddedPresentBlitMsl = R"XELLO_MSL(
+constexpr std::string_view k_embedded_present_blit_msl = R"XELLO_MSL(
 #include <metal_stdlib>
 using namespace metal;
 
@@ -315,12 +315,12 @@ kernel void present_research_optical_flow_stub(
 }
 
 [[nodiscard]] std::uint16_t Float32ToFloat16Bits(float v) noexcept {
-  const _Float16 h = static_cast<_Float16>(v);
+  const auto h = static_cast<_Float16>(v);
   return std::bit_cast<std::uint16_t>(h);
 }
 
 [[nodiscard]] float Float16BitsToFloat32(std::uint16_t bits) noexcept {
-  const _Float16 h = std::bit_cast<_Float16>(bits);
+  const auto h = std::bit_cast<_Float16>(bits);
   return static_cast<float>(h);
 }
 
@@ -331,7 +331,7 @@ kernel void present_research_optical_flow_stub(
   if (x >= 31.875F) {
     return 0x3FFU;
   }
-  const std::uint32_t bits = std::bit_cast<std::uint32_t>(x);
+  const auto bits = std::bit_cast<std::uint32_t>(x);
   if (bits < 0x3E800000U) {
     return static_cast<std::uint32_t>(std::lround(x * 512.0F)) & 0x3FFU;
   }
@@ -445,10 +445,15 @@ bool SetError(std::string* out, std::string_view msg) {
   return set;
 }
 
-[[nodiscard]] bool CommitAndWaitWithGpuTiming(id<MTL4CommandQueue> queue, id<MTLSharedEvent> event,
-                                              std::uint64_t fence_val,
-                                              id<MTL4CommandBuffer> cmd_buf, double* out_gpu_ms,
-                                              std::string* error_out) {
+[[nodiscard]] bool CommitAndWaitWithGpuTiming(Metal4Context* context, id<MTL4CommandBuffer> cmd_buf,
+                                              double* out_gpu_ms, std::string* error_out) {
+  if (context == nullptr || !context->IsInitialized() || context->impl() == nullptr ||
+      context->impl()->command_queue == nil || context->impl()->shared_event == nil) {
+    return SetError(error_out, "CommitAndWaitWithGpuTiming requires an initialized Metal4Context");
+  }
+  context->impl()->FlushResidencySetIfDirty();
+  id<MTL4CommandQueue> queue = context->impl()->command_queue;
+
   dispatch_semaphore_t feedback_sem = dispatch_semaphore_create(0);
   __block double measured_gpu_ms = 0.0;
   __block bool feedback_ok = true;
@@ -468,14 +473,11 @@ bool SetError(std::string* out, std::string_view msg) {
   const auto wall_start = std::chrono::steady_clock::now();
   id<MTL4CommandBuffer> cbs[1] = {cmd_buf};
   [queue commit:cbs count:1 options:opts];
-  [queue signalEvent:event value:fence_val];
+  const std::uint64_t fence_val = context->SignalFence();
 
   const dispatch_time_t timeout = dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC);
   const long sem_res = dispatch_semaphore_wait(feedback_sem, timeout);
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
-  while (event.signaledValue < fence_val && std::chrono::steady_clock::now() < deadline) {
-    std::this_thread::yield();
-  }
+  const bool fence_ok = context->WaitForFence(fence_val, 5000U);
   const auto wall_end = std::chrono::steady_clock::now();
   const double wall_ms = std::chrono::duration<double, std::milli>(wall_end - wall_start).count();
 
@@ -486,7 +488,7 @@ bool SetError(std::string* out, std::string_view msg) {
     return SetError(error_out,
                     feedback_err != nil ? feedback_err.UTF8String : "MTL4CommitFeedback error");
   }
-  if (sem_res != 0 || event.signaledValue < fence_val) {
+  if (sem_res != 0 || !fence_ok) {
     return SetError(error_out, "Timed out waiting for MetalFX GPU command buffer completion");
   }
   return true;
@@ -502,7 +504,7 @@ void RegisterMetalFxCVars() {
   auto& reg = xello::base::CVarRegistry::Instance();
   (void)reg.Register<std::string>(
       "gpu", "upscaler", std::string("spatial"),
-      "MetalFX 4.1 upscaler mode: \"spatial\" (default), \"temporal\", or \"none\"");
+      R"(MetalFX 4.1 upscaler mode: "spatial" (default), "temporal", or "none")");
   (void)reg.Register<bool>("gpu", "frame_interpolation", false,
                            "Enable opt-in MetalFX 4.1 frame interpolation (30 -> 60/120 Hz)");
   (void)reg.Register<bool>(
@@ -729,32 +731,36 @@ bool FrameInterpolatorParams::ValidateAgainst(const FrameInterpolatorDesc& desc,
 
 MetalFxCapabilities ProbeMetalFxCapabilities() noexcept {
   MetalFxCapabilities caps{};
-  caps.frame_interpolation_caveat = std::string(MetalFxPresenter::FrameInterpolationCaveat());
+  try {
+    caps.frame_interpolation_caveat = std::string(MetalFxPresenter::FrameInterpolationCaveat());
 
-  @autoreleasepool {
-    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
-    if (device == nil) {
-      return caps;
+    @autoreleasepool {
+      id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+      if (device == nil) {
+        return caps;
+      }
+      caps.has_device = true;
+      caps.supports_spatial_mtl4fx = [MTLFXSpatialScalerDescriptor supportsMetal4FX:device] == YES;
+      caps.supports_temporal_mtl4fx = [MTLFXTemporalScalerDescriptor supportsMetal4FX:device] == YES;
+      caps.supports_frame_interpolator_mtl4fx =
+          [MTLFXFrameInterpolatorDescriptor supportsMetal4FX:device] == YES;
+      caps.supports_apple10 = [device supportsFamily:MTLGPUFamilyApple10] == YES;
+      caps.supports_apple11 = [device supportsFamily:MTLGPUFamilyApple11] == YES;
+      caps.supports_neural_accelerators = caps.supports_apple10 || caps.supports_apple11;
+      caps.temporal_min_scale =
+          [MTLFXTemporalScalerDescriptor supportedInputContentMinScaleForDevice:device];
+      caps.temporal_max_scale =
+          [MTLFXTemporalScalerDescriptor supportedInputContentMaxScaleForDevice:device];
+      if (caps.supports_neural_accelerators) {
+        bool fp8_ok = false;
+        bool fp4_ok = false;
+        bool scales_ok = false;
+        caps.supports_fp8_fp4_tensors =
+            ValidateFp8Fp4TensorDescriptors(device, &fp8_ok, &fp4_ok, &scales_ok);
+      }
     }
-    caps.has_device = true;
-    caps.supports_spatial_mtl4fx = [MTLFXSpatialScalerDescriptor supportsMetal4FX:device] == YES;
-    caps.supports_temporal_mtl4fx = [MTLFXTemporalScalerDescriptor supportsMetal4FX:device] == YES;
-    caps.supports_frame_interpolator_mtl4fx =
-        [MTLFXFrameInterpolatorDescriptor supportsMetal4FX:device] == YES;
-    caps.supports_apple10 = [device supportsFamily:MTLGPUFamilyApple10] == YES;
-    caps.supports_apple11 = [device supportsFamily:MTLGPUFamilyApple11] == YES;
-    caps.supports_neural_accelerators = caps.supports_apple10 || caps.supports_apple11;
-    caps.temporal_min_scale =
-        [MTLFXTemporalScalerDescriptor supportedInputContentMinScaleForDevice:device];
-    caps.temporal_max_scale =
-        [MTLFXTemporalScalerDescriptor supportedInputContentMaxScaleForDevice:device];
-    if (caps.supports_neural_accelerators) {
-      bool fp8_ok = false;
-      bool fp4_ok = false;
-      bool scales_ok = false;
-      caps.supports_fp8_fp4_tensors =
-          ValidateFp8Fp4TensorDescriptors(device, &fp8_ok, &fp4_ok, &scales_ok);
-    }
+  } catch (...) {
+    return {};
   }
   return caps;
 }
@@ -795,6 +801,8 @@ struct MetalFxPresenter::Impl {
   id<MTL4ArgumentTable> present_fs_table = nil;
   id<MTLSamplerState> linear_sampler = nil;
   id<MTLBuffer> present_params_buf = nil;
+  std::size_t present_params_stride = 0U;
+  std::size_t present_params_slot = 0U;
   bool present_params_resident = false;
 
   // Dedicated allocator/command buffer for self-contained live verification & benchmarks.
@@ -964,8 +972,8 @@ bool MetalFxPresenter::Initialize(Metal4Context* context, const MetalFxPresenter
     if (impl_->present_library == nil) {
       MTL4LibraryDescriptor* lib_desc = [[MTL4LibraryDescriptor alloc] init];
       lib_desc.name = @"Xello-PresentBlit-Embedded";
-      lib_desc.source = [[NSString alloc] initWithBytes:kEmbeddedPresentBlitMsl.data()
-                                                 length:kEmbeddedPresentBlitMsl.size()
+      lib_desc.source = [[NSString alloc] initWithBytes:k_embedded_present_blit_msl.data()
+                                                 length:k_embedded_present_blit_msl.size()
                                                encoding:NSUTF8StringEncoding];
       lib_desc.options = MakeMsl41CompileOptions();
       NSError* emb_err = nil;
@@ -1005,8 +1013,11 @@ bool MetalFxPresenter::Initialize(Metal4Context* context, const MetalFxPresenter
     smp_desc.supportArgumentBuffers = YES;
     impl_->linear_sampler = [impl_->device newSamplerStateWithDescriptor:smp_desc];
 
+    impl_->present_params_stride = AlignUp256(sizeof(shaders::PresentBlitParams));
+    impl_->present_params_slot = 0U;
     impl_->present_params_buf =
-        [impl_->device newBufferWithLength:AlignUp256(sizeof(shaders::PresentBlitParams))
+        [impl_->device newBufferWithLength:(impl_->present_params_stride *
+                                            Metal4Context::max_frames_in_flight)
                                    options:(MTLResourceStorageModeShared |
                                             MTLResourceHazardTrackingModeUntracked)];
     if (impl_->present_params_buf != nil) {
@@ -1036,12 +1047,25 @@ bool MetalFxPresenter::Initialize(Metal4Context* context, const MetalFxPresenter
 
 void MetalFxPresenter::Shutdown() {
   std::scoped_lock lock(impl_->mutex);
-  if (impl_->present_params_resident && impl_->context != nullptr &&
-      impl_->context->impl() != nullptr && impl_->present_params_buf != nil) {
-    impl_->context->impl()->RemoveResidentAllocation(impl_->present_params_buf);
+  if (impl_->context != nullptr && impl_->context->impl() != nullptr) {
+    auto* ctx_impl = impl_->context->impl();
+    if (impl_->present_params_resident && impl_->present_params_buf != nil) {
+      ctx_impl->RetireAllocation(impl_->present_params_buf);
+    }
+    if (impl_->frame_interpolator != nil) {
+      ctx_impl->RetireObject(impl_->frame_interpolator);
+    }
+    if (impl_->temporal_scaler != nil) {
+      ctx_impl->RetireObject(impl_->temporal_scaler);
+    }
+    if (impl_->spatial_scaler != nil) {
+      ctx_impl->RetireObject(impl_->spatial_scaler);
+    }
   }
   impl_->present_params_resident = false;
   impl_->present_params_buf = nil;
+  impl_->present_params_stride = 0U;
+  impl_->present_params_slot = 0U;
   impl_->present_edr_psos.clear();
   impl_->present_vs_table = nil;
   impl_->present_fs_table = nil;
@@ -1069,7 +1093,10 @@ const MetalFxCapabilities& MetalFxPresenter::Capabilities() const noexcept {
   return impl_->capabilities;
 }
 
-const MetalFxPresenterConfig& MetalFxPresenter::Config() const noexcept { return impl_->config; }
+MetalFxPresenterConfig MetalFxPresenter::Config() const noexcept {
+  std::scoped_lock lock(impl_->mutex);
+  return impl_->config;
+}
 
 void MetalFxPresenter::SetConfig(const MetalFxPresenterConfig& config) {
   std::scoped_lock lock(impl_->mutex);
@@ -1158,6 +1185,10 @@ bool MetalFxPresenter::EnsureSpatialScaler(const SpatialScalerDesc& desc, std::s
       return SetError(error_out,
                       "MTLFXSpatialScalerDescriptor newSpatialScalerWithDevice:compiler: failed");
     }
+    if (impl_->spatial_scaler != nil && impl_->context != nullptr &&
+        impl_->context->impl() != nullptr) {
+      impl_->context->impl()->RetireObject(impl_->spatial_scaler);
+    }
     impl_->spatial_scaler = scaler;
     impl_->spatial_desc = desc;
     impl_->has_spatial_desc = true;
@@ -1218,6 +1249,10 @@ bool MetalFxPresenter::EnsureTemporalScaler(const TemporalScalerDesc& desc,
       return SetError(error_out,
                       "MTLFXTemporalScalerDescriptor newTemporalScalerWithDevice:compiler: failed");
     }
+    if (impl_->temporal_scaler != nil && impl_->context != nullptr &&
+        impl_->context->impl() != nullptr) {
+      impl_->context->impl()->RetireObject(impl_->temporal_scaler);
+    }
     impl_->temporal_scaler = scaler;
     impl_->temporal_desc = desc;
     impl_->has_temporal_desc = true;
@@ -1269,6 +1304,10 @@ bool MetalFxPresenter::EnsureFrameInterpolator(const FrameInterpolatorDesc& desc
           error_out,
           "MTLFXFrameInterpolatorDescriptor newFrameInterpolatorWithDevice:compiler: failed");
     }
+    if (impl_->frame_interpolator != nil && impl_->context != nullptr &&
+        impl_->context->impl() != nullptr) {
+      impl_->context->impl()->RetireObject(impl_->frame_interpolator);
+    }
     impl_->frame_interpolator = interp;
     impl_->interpolator_desc = desc;
     impl_->has_interpolator_desc = true;
@@ -1297,9 +1336,9 @@ bool MetalFxPresenter::EncodeSpatialUpscale(void* mtl4_command_buffer, void* src
   }
 
   @autoreleasepool {
-    id<MTL4CommandBuffer> cmd_buf = (__bridge id<MTL4CommandBuffer>)mtl4_command_buffer;
-    id<MTLTexture> src_tex = (__bridge id<MTLTexture>)src_color_texture;
-    id<MTLTexture> dst_tex = (__bridge id<MTLTexture>)dst_output_texture;
+    auto cmd_buf = (__bridge id<MTL4CommandBuffer>)mtl4_command_buffer;
+    auto src_tex = (__bridge id<MTLTexture>)src_color_texture;
+    auto dst_tex = (__bridge id<MTLTexture>)dst_output_texture;
 
     const std::uint32_t eff_w =
         (input_content_width != 0U) ? input_content_width : impl_->spatial_desc.input_width;
@@ -1350,14 +1389,14 @@ bool MetalFxPresenter::EncodeTemporalUpscale(void* mtl4_command_buffer, void* sr
   }
 
   @autoreleasepool {
-    id<MTL4CommandBuffer> cmd_buf = (__bridge id<MTL4CommandBuffer>)mtl4_command_buffer;
-    id<MTLTexture> color_tex = (__bridge id<MTLTexture>)src_color_texture;
-    id<MTLTexture> depth_tex = (__bridge id<MTLTexture>)src_depth_texture;
-    id<MTLTexture> motion_tex = (__bridge id<MTLTexture>)src_motion_texture;
+    auto cmd_buf = (__bridge id<MTL4CommandBuffer>)mtl4_command_buffer;
+    auto color_tex = (__bridge id<MTLTexture>)src_color_texture;
+    auto depth_tex = (__bridge id<MTLTexture>)src_depth_texture;
+    auto motion_tex = (__bridge id<MTLTexture>)src_motion_texture;
     id<MTLTexture> reactive_tex = (src_reactive_mask_texture != nullptr)
                                       ? (__bridge id<MTLTexture>)src_reactive_mask_texture
                                       : nil;
-    id<MTLTexture> dst_tex = (__bridge id<MTLTexture>)dst_output_texture;
+    auto dst_tex = (__bridge id<MTLTexture>)dst_output_texture;
 
     const std::uint32_t content_w = (params.input_content_width != 0U)
                                         ? params.input_content_width
@@ -1439,20 +1478,20 @@ bool MetalFxPresenter::EncodeFrameInterpolation(
   }
 
   @autoreleasepool {
-    id<MTL4CommandBuffer> cmd_buf = (__bridge id<MTL4CommandBuffer>)mtl4_command_buffer;
-    id<MTLTexture> color_tex = (__bridge id<MTLTexture>)src_color_texture;
+    auto cmd_buf = (__bridge id<MTL4CommandBuffer>)mtl4_command_buffer;
+    auto color_tex = (__bridge id<MTLTexture>)src_color_texture;
     id<MTLTexture> prev_color_tex = (prev_color_texture_nullable != nullptr)
                                         ? (__bridge id<MTLTexture>)prev_color_texture_nullable
                                         : nil;
-    id<MTLTexture> depth_tex = (__bridge id<MTLTexture>)src_depth_texture;
-    id<MTLTexture> motion_tex = (__bridge id<MTLTexture>)src_motion_texture;
+    auto depth_tex = (__bridge id<MTLTexture>)src_depth_texture;
+    auto motion_tex = (__bridge id<MTLTexture>)src_motion_texture;
     id<MTLTexture> ui_tex = (src_ui_texture_nullable != nullptr)
                                 ? (__bridge id<MTLTexture>)src_ui_texture_nullable
                                 : nil;
     id<MTLTexture> dist_tex = (src_distortion_texture_nullable != nullptr)
                                   ? (__bridge id<MTLTexture>)src_distortion_texture_nullable
                                   : nil;
-    id<MTLTexture> dst_tex = (__bridge id<MTLTexture>)dst_output_texture;
+    auto dst_tex = (__bridge id<MTLTexture>)dst_output_texture;
 
     const std::uint32_t content_w =
         (params.content_width != 0U) ? params.content_width : impl_->interpolator_desc.input_width;
@@ -1530,9 +1569,9 @@ bool MetalFxPresenter::EncodePresentBlit(void* mtl4_command_buffer, void* src_co
   }
 
   @autoreleasepool {
-    id<MTL4CommandBuffer> cmd_buf = (__bridge id<MTL4CommandBuffer>)mtl4_command_buffer;
-    id<MTLTexture> src_tex = (__bridge id<MTLTexture>)src_color_texture;
-    id<MTLTexture> dst_tex = (__bridge id<MTLTexture>)dst_color_texture;
+    auto cmd_buf = (__bridge id<MTL4CommandBuffer>)mtl4_command_buffer;
+    auto src_tex = (__bridge id<MTLTexture>)src_color_texture;
+    auto dst_tex = (__bridge id<MTLTexture>)dst_color_texture;
 
     id<MTLRenderPipelineState> pso =
         impl_->GetOrCreatePresentEdrPso(ToMtlPixelFormat(dst_format), error_out);
@@ -1551,8 +1590,12 @@ bool MetalFxPresenter::EncodePresentBlit(void* mtl4_command_buffer, void* src_co
       }
     }
     if (params_gpu_addr == 0U) {
-      std::memcpy(impl_->present_params_buf.contents, &params, sizeof(params));
-      params_gpu_addr = impl_->present_params_buf.gpuAddress;
+      const std::size_t slot_offset = impl_->present_params_slot * impl_->present_params_stride;
+      impl_->present_params_slot =
+          (impl_->present_params_slot + 1U) % Metal4Context::max_frames_in_flight;
+      auto* dst_bytes = static_cast<std::uint8_t*>(impl_->present_params_buf.contents) + slot_offset;
+      std::memcpy(dst_bytes, &params, sizeof(params));
+      params_gpu_addr = impl_->present_params_buf.gpuAddress + slot_offset;
     }
 
     MTL4RenderPassDescriptor* rpd = [[MTL4RenderPassDescriptor alloc] init];
@@ -1590,8 +1633,14 @@ bool MetalFxPresenter::EncodePresentBlit(void* mtl4_command_buffer, void* src_co
     [impl_->present_fs_table setSamplerState:impl_->linear_sampler.gpuResourceID atIndex:0];
 
     [enc setRenderPipelineState:pso];
-    [enc setViewport:MTLViewport{0.0, 0.0, static_cast<double>(dst_tex.width),
-                                 static_cast<double>(dst_tex.height), 0.0, 1.0}];
+    [enc setViewport:MTLViewport{
+                         .originX = 0.0,
+                         .originY = 0.0,
+                         .width = static_cast<double>(dst_tex.width),
+                         .height = static_cast<double>(dst_tex.height),
+                         .znear = 0.0,
+                         .zfar = 1.0,
+                     }];
     [enc setArgumentTable:impl_->present_vs_table atStages:MTLRenderStageVertex];
     [enc setArgumentTable:impl_->present_fs_table atStages:MTLRenderStageFragment];
     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
@@ -1642,8 +1691,7 @@ SpatialBenchmarkResult MetalFxPresenter::BenchmarkSpatial720pTo4KMs(
 
   @autoreleasepool {
     id<MTLDevice> device = impl_->device;
-    id<MTL4CommandQueue> queue = impl_->context->impl()->command_queue;
-    id<MTLSharedEvent> event = impl_->context->impl()->shared_event;
+    (void)impl_->context;
     id<MTL4FXSpatialScaler> scaler = impl_->spatial_scaler;
 
     MTLTextureDescriptor* in_td =
@@ -1713,8 +1761,7 @@ SpatialBenchmarkResult MetalFxPresenter::BenchmarkSpatial720pTo4KMs(
     [up_enc endEncoding];
     [impl_->bench_cmd_buf endCommandBuffer];
 
-    const std::uint64_t up_fence = impl_->context->impl()->next_fence_value.fetch_add(1U);
-    if (!CommitAndWaitWithGpuTiming(queue, event, up_fence, impl_->bench_cmd_buf, nullptr,
+    if (!CommitAndWaitWithGpuTiming(impl_->context, impl_->bench_cmd_buf, nullptr,
                                     &res.error_message)) {
       return res;
     }
@@ -1737,8 +1784,7 @@ SpatialBenchmarkResult MetalFxPresenter::BenchmarkSpatial720pTo4KMs(
         [scaler encodeToCommandBuffer:impl_->bench_cmd_buf];
       }
       [impl_->bench_cmd_buf endCommandBuffer];
-      const std::uint64_t f = impl_->context->impl()->next_fence_value.fetch_add(1U);
-      if (!CommitAndWaitWithGpuTiming(queue, event, f, impl_->bench_cmd_buf, nullptr,
+      if (!CommitAndWaitWithGpuTiming(impl_->context, impl_->bench_cmd_buf, nullptr,
                                       &res.error_message)) {
         return res;
       }
@@ -1760,8 +1806,7 @@ SpatialBenchmarkResult MetalFxPresenter::BenchmarkSpatial720pTo4KMs(
       [impl_->bench_cmd_buf endCommandBuffer];
 
       double gpu_ms = 0.0;
-      const std::uint64_t f = impl_->context->impl()->next_fence_value.fetch_add(1U);
-      if (!CommitAndWaitWithGpuTiming(queue, event, f, impl_->bench_cmd_buf, &gpu_ms,
+      if (!CommitAndWaitWithGpuTiming(impl_->context, impl_->bench_cmd_buf, &gpu_ms,
                                       &res.error_message)) {
         return res;
       }
@@ -1770,7 +1815,7 @@ SpatialBenchmarkResult MetalFxPresenter::BenchmarkSpatial720pTo4KMs(
       sum_ms += per_pass_ms;
     }
 
-    std::sort(samples.begin(), samples.end());
+    std::ranges::sort(samples);
     res.iterations = iters;
     res.min_gpu_ms = samples.front();
     res.median_gpu_ms = samples[samples.size() / 2U];
@@ -1818,8 +1863,7 @@ MetalFxVerifyResult MetalFxPresenter::VerifySpatialUpscale(std::uint32_t input_w
 
   @autoreleasepool {
     id<MTLDevice> device = impl_->device;
-    id<MTL4CommandQueue> queue = impl_->context->impl()->command_queue;
-    id<MTLSharedEvent> event = impl_->context->impl()->shared_event;
+    (void)impl_->context;
     id<MTL4FXSpatialScaler> scaler = impl_->spatial_scaler;
 
     MTLTextureDescriptor* in_td =
@@ -1934,8 +1978,7 @@ MetalFxVerifyResult MetalFxPresenter::VerifySpatialUpscale(std::uint32_t input_w
     tracker.EndCommandBuffer();
     [impl_->bench_cmd_buf endCommandBuffer];
 
-    const std::uint64_t fence_val = impl_->context->impl()->next_fence_value.fetch_add(1U);
-    if (!CommitAndWaitWithGpuTiming(queue, event, fence_val, impl_->bench_cmd_buf, &res.gpu_ms,
+    if (!CommitAndWaitWithGpuTiming(impl_->context, impl_->bench_cmd_buf, &res.gpu_ms,
                                     &res.error_message)) {
       return res;
     }
@@ -1974,8 +2017,7 @@ MetalFxVerifyResult MetalFxPresenter::VerifyTemporalUpscale(const TemporalScaler
 
   @autoreleasepool {
     id<MTLDevice> device = impl_->device;
-    id<MTL4CommandQueue> queue = impl_->context->impl()->command_queue;
-    id<MTLSharedEvent> event = impl_->context->impl()->shared_event;
+    (void)impl_->context;
     id<MTL4FXTemporalScaler> scaler = impl_->temporal_scaler;
 
     const std::uint32_t color_w =
@@ -2175,8 +2217,7 @@ MetalFxVerifyResult MetalFxPresenter::VerifyTemporalUpscale(const TemporalScaler
     tracker.EndCommandBuffer();
     [impl_->bench_cmd_buf endCommandBuffer];
 
-    const std::uint64_t fence_val = impl_->context->impl()->next_fence_value.fetch_add(1U);
-    if (!CommitAndWaitWithGpuTiming(queue, event, fence_val, impl_->bench_cmd_buf, &res.gpu_ms,
+    if (!CommitAndWaitWithGpuTiming(impl_->context, impl_->bench_cmd_buf, &res.gpu_ms,
                                     &res.error_message)) {
       return res;
     }
@@ -2227,8 +2268,7 @@ MetalFxVerifyResult MetalFxPresenter::VerifyFrameInterpolation(
 
   @autoreleasepool {
     id<MTLDevice> device = impl_->device;
-    id<MTL4CommandQueue> queue = impl_->context->impl()->command_queue;
-    id<MTLSharedEvent> event = impl_->context->impl()->shared_event;
+    (void)impl_->context;
     id<MTL4FXFrameInterpolator> interp = impl_->frame_interpolator;
 
     const std::uint32_t out_w = (params.output_texture_width != 0U)
@@ -2430,8 +2470,7 @@ MetalFxVerifyResult MetalFxPresenter::VerifyFrameInterpolation(
       tracker.EndCommandBuffer();
       [impl_->bench_cmd_buf endCommandBuffer];
 
-      const std::uint64_t fence_val = impl_->context->impl()->next_fence_value.fetch_add(1U);
-      if (!CommitAndWaitWithGpuTiming(queue, event, fence_val, impl_->bench_cmd_buf, &res.gpu_ms,
+      if (!CommitAndWaitWithGpuTiming(impl_->context, impl_->bench_cmd_buf, &res.gpu_ms,
                                       &res.error_message)) {
         return res;
       }
@@ -2479,8 +2518,7 @@ MetalFxVerifyResult MetalFxPresenter::VerifyEdrPresentBlit(float peak_input_valu
 
   @autoreleasepool {
     id<MTLDevice> device = impl_->device;
-    id<MTL4CommandQueue> queue = impl_->context->impl()->command_queue;
-    id<MTLSharedEvent> event = impl_->context->impl()->shared_event;
+    (void)impl_->context;
 
     const MTLPixelFormat src_fmt =
         test_7e3_decode ? MTLPixelFormatRGB10A2Unorm : MTLPixelFormatRGBA16Float;
@@ -2609,8 +2647,7 @@ MetalFxVerifyResult MetalFxPresenter::VerifyEdrPresentBlit(float peak_input_valu
     tracker.EndCommandBuffer();
     [impl_->bench_cmd_buf endCommandBuffer];
 
-    const std::uint64_t fence_val = impl_->context->impl()->next_fence_value.fetch_add(1U);
-    if (!CommitAndWaitWithGpuTiming(queue, event, fence_val, impl_->bench_cmd_buf, &res.gpu_ms,
+    if (!CommitAndWaitWithGpuTiming(impl_->context, impl_->bench_cmd_buf, &res.gpu_ms,
                                     &res.error_message)) {
       return res;
     }

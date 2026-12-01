@@ -8,6 +8,7 @@
 #include "xello/cpu/ppc/ppc_context.h"
 #include "xello/memory/memory.h"
 
+#include <atomic>
 #include <csetjmp>
 #include <csignal>
 #include <cstddef>
@@ -128,6 +129,32 @@ class ScopedActiveGuestContext {
   ActiveGuestThreadState* active_slot_ = nullptr;
 };
 
+// RAII scope marking a fault-safe C++ runtime helper (holding no host locks beyond the published
+// reservation granule) that touches guest memory on behalf of JIT code. While active, guest
+// memory faults raised from host (non-JIT) PCs may siglongjmp to the guarded recovery point.
+class ScopedHostFaultGuard {
+ public:
+  explicit ScopedHostFaultGuard(ppc::PPCContext* ctx) noexcept : ctx_(ctx) {
+    if (ctx_ != nullptr) {
+      ++ctx_->host_fault_guard;
+      std::atomic_signal_fence(std::memory_order_seq_cst);
+    }
+  }
+  ~ScopedHostFaultGuard() noexcept {
+    if (ctx_ != nullptr) {
+      std::atomic_signal_fence(std::memory_order_seq_cst);
+      --ctx_->host_fault_guard;
+    }
+  }
+  ScopedHostFaultGuard(const ScopedHostFaultGuard&) = delete;
+  ScopedHostFaultGuard& operator=(const ScopedHostFaultGuard&) = delete;
+  ScopedHostFaultGuard(ScopedHostFaultGuard&&) = delete;
+  ScopedHostFaultGuard& operator=(ScopedHostFaultGuard&&) = delete;
+
+ private:
+  ppc::PPCContext* ctx_ = nullptr;
+};
+
 // Optional SMC write notification callback (must be async-signal-safe if invoked directly or
 // used to resume after unprotecting).
 using SmcFaultHandler = bool (*)(std::uint32_t guest_addr, void* user_data) noexcept;
@@ -153,7 +180,22 @@ class A64ExceptionHandler {
   [[nodiscard]] bool IsInstalled() const noexcept { return installed_; }
 
   static void SetSmcFaultHandler(SmcFaultHandler handler, void* user_data) noexcept;
+
+  // Returns the calling thread's active guest state, or nullptr if this thread has never entered
+  // guest code. Async-signal-safe (POSIX pthread_getspecific, never a C++ thread_local / Darwin
+  // _tlv_get_addr lookup), so it may be called from signal handlers.
   [[nodiscard]] static ActiveGuestThreadState* CurrentThreadState() noexcept;
+
+  // Async-signal-safe registry of additional MAP_JIT guest code arenas (e.g. the Tier-2 AotLoader
+  // warm-boot arena) so traps/faults raised inside them are recognized as guest code exactly like
+  // the Tier-1 A64CodeCache pool. Returns false if all registry slots are in use.
+  static bool RegisterGuestCodeArena(const void* base, std::size_t size) noexcept;
+  static void UnregisterGuestCodeArena(const void* base) noexcept;
+  [[nodiscard]] static bool IsRegisteredGuestCodePc(std::uintptr_t host_pc) noexcept;
+
+  // True when `host_pc` lies in Tier-1 JIT code (`code_cache`) or any registered guest arena.
+  [[nodiscard]] static bool IsGuestCodePc(const A64CodeCache* code_cache,
+                                          std::uintptr_t host_pc) noexcept;
 
  private:
   static void SignalHandler(int sig, siginfo_t* info, void* ucontext_ptr) noexcept;

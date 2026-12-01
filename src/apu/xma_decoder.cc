@@ -46,6 +46,7 @@ bool XmaDecoder::Initialize(xello::memory::Memory* memory, const XmaDecoderConfi
   }
   memory_ = memory;
   context_array_ptr_.store(0U, std::memory_order_release);
+  last_locked_context_.store(max_xma_contexts, std::memory_order_release);
   total_packets_decoded_.store(0U, std::memory_order_relaxed);
   total_frames_decoded_.store(0U, std::memory_order_relaxed);
   total_subframes_written_.store(0U, std::memory_order_relaxed);
@@ -87,7 +88,15 @@ bool XmaDecoder::Initialize(xello::memory::Memory* memory, const XmaDecoderConfi
 }
 
 void XmaDecoder::Shutdown() noexcept {
-  // 1. Stop and join worker thread first (so it leaves the AudioWorkInterval before release).
+  initialized_.store(false, std::memory_order_release);
+
+  // 1. Unregister MMIO 0x7FEA0000 FIRST before draining/stopping the worker thread so no late
+  //    guest MMIO writes can arrive during teardown (MED-05).
+  if (memory_ != nullptr && mmio_registered_.load(std::memory_order_acquire)) {
+    UnregisterMmioHandlers(*memory_);
+  }
+
+  // 2. Stop and join worker thread (leaves AudioWorkInterval cleanly before release).
   std::thread thread_to_join;
   {
     std::scoped_lock lock(worker_mutex_);
@@ -107,12 +116,7 @@ void XmaDecoder::Shutdown() noexcept {
   worker_running_.store(false, std::memory_order_release);
   work_interval_active_.store(false, std::memory_order_release);
 
-  // 2. Unregister MMIO 0x7FEA0000 cleanly if still attached.
-  if (memory_ != nullptr && mmio_registered_.load(std::memory_order_acquire)) {
-    UnregisterMmioHandlers(*memory_);
-  }
-
-  // 3. Clear all 320 contexts and release lazy libavcodec allocations.
+  // 3. Clear all 320 contexts and release pre-allocated libavcodec/scratch resources.
   for (std::uint32_t i = 0U; i < max_xma_contexts; ++i) {
     contexts_[i].Initialize(i, nullptr, 0U);
   }
@@ -124,8 +128,8 @@ void XmaDecoder::Shutdown() noexcept {
     work_interval_ = nullptr;
   }
 
+  last_locked_context_.store(max_xma_contexts, std::memory_order_release);
   memory_ = nullptr;
-  initialized_.store(false, std::memory_order_release);
 }
 
 bool XmaDecoder::RegisterMmioHandlers(xello::memory::Memory& memory) {
@@ -171,6 +175,9 @@ bool XmaDecoder::EnableContext(std::uint32_t context_id) noexcept {
   if (context_id >= max_xma_contexts) {
     return false;
   }
+  // Pre-open FFmpeg codec context on the non-RT caller thread before waking the AudioWorkInterval
+  // decode worker (HIGH-12).
+  contexts_[context_id].PrepareCodec();
   contexts_[context_id].Enable();
   return KickContext(context_id);
 }
@@ -199,6 +206,34 @@ bool XmaDecoder::ResetContext(std::uint32_t context_id) noexcept {
   return true;
 }
 
+bool XmaDecoder::LockContext(std::uint32_t context_id) noexcept {
+  if (context_id >= max_xma_contexts) {
+    return false;
+  }
+  contexts_[context_id].Lock();
+  last_locked_context_.store(context_id, std::memory_order_release);
+  return true;
+}
+
+bool XmaDecoder::TryLockContext(std::uint32_t context_id) noexcept {
+  if (context_id >= max_xma_contexts) {
+    return false;
+  }
+  if (!contexts_[context_id].TryLock()) {
+    return false;
+  }
+  last_locked_context_.store(context_id, std::memory_order_release);
+  return true;
+}
+
+bool XmaDecoder::UnlockContext(std::uint32_t context_id) noexcept {
+  if (context_id >= max_xma_contexts) {
+    return false;
+  }
+  contexts_[context_id].Unlock();
+  return KickContext(context_id);
+}
+
 bool XmaDecoder::KickContext(std::uint32_t context_id) noexcept {
   if (context_id >= max_xma_contexts) {
     return false;
@@ -219,11 +254,17 @@ void XmaDecoder::NotifyWorker() noexcept {
   worker_cv_.notify_one();
 }
 
-XmaWorkResult XmaDecoder::ProcessContext(std::uint32_t context_id) {
+XmaWorkResult XmaDecoder::ProcessContextInternal(std::uint32_t context_id, bool non_blocking) {
   if (context_id >= max_xma_contexts) {
     return {};
   }
-  const XmaWorkResult res = contexts_[context_id].Work();
+  const XmaWorkResult res = contexts_[context_id].Work(non_blocking);
+  if (res.lock_contended) {
+    const std::uint32_t word_idx = context_id >> 5U;
+    const std::uint32_t bit_mask = 1U << (context_id & 31U);
+    kicked_mask_[word_idx].fetch_or(bit_mask, std::memory_order_release);
+    return res;
+  }
   if (res.packets_consumed > 0U) {
     total_packets_decoded_.fetch_add(res.packets_consumed, std::memory_order_relaxed);
   }
@@ -236,7 +277,11 @@ XmaWorkResult XmaDecoder::ProcessContext(std::uint32_t context_id) {
   return res;
 }
 
-std::uint32_t XmaDecoder::TickOnce() {
+XmaWorkResult XmaDecoder::ProcessContext(std::uint32_t context_id) {
+  return ProcessContextInternal(context_id, /*non_blocking=*/false);
+}
+
+std::uint32_t XmaDecoder::TickOnceInternal(bool non_blocking) {
   std::uint32_t contexts_processed = 0U;
 
   for (std::uint32_t word_idx = 0U; word_idx < xma_mmio_mask_word_count; ++word_idx) {
@@ -246,8 +291,8 @@ std::uint32_t XmaDecoder::TickOnce() {
     for (std::uint32_t bit = 0U; bit < 32U; ++bit) {
       const std::uint32_t ctx_id = base_id + bit;
       const bool was_kicked = ((kicked >> bit) & 1U) != 0U;
-      if (was_kicked || contexts_[ctx_id].is_enabled()) {
-        const XmaWorkResult res = ProcessContext(ctx_id);
+      if ((was_kicked || contexts_[ctx_id].is_enabled_atomic()) && !contexts_[ctx_id].is_locked()) {
+        const XmaWorkResult res = ProcessContextInternal(ctx_id, non_blocking);
         if (res.did_work) {
           ++contexts_processed;
         }
@@ -256,6 +301,10 @@ std::uint32_t XmaDecoder::TickOnce() {
   }
 
   return contexts_processed;
+}
+
+std::uint32_t XmaDecoder::TickOnce() {
+  return TickOnceInternal(/*non_blocking=*/false);
 }
 
 std::uint32_t XmaDecoder::HandleMmioRead32(std::uint32_t guest_address) const noexcept {
@@ -269,13 +318,18 @@ std::uint32_t XmaDecoder::HandleMmioRead32(std::uint32_t guest_address) const no
     return context_array_ptr_.load(std::memory_order_acquire);
   }
 
+  if (offset == xma_mmio_lock_context) {
+    const std::uint32_t last_id = last_locked_context_.load(std::memory_order_acquire);
+    return (last_id < max_xma_contexts && contexts_[last_id].is_locked()) ? 1U : 0U;
+  }
+
   if (offset >= xma_mmio_status_mask_base &&
       offset < (xma_mmio_status_mask_base + (xma_mmio_mask_word_count * 4U))) {
     const std::uint32_t word_idx = (offset - xma_mmio_status_mask_base) >> 2U;
     std::uint32_t mask = 0U;
     const std::uint32_t base_id = word_idx * 32U;
     for (std::uint32_t bit = 0U; bit < 32U; ++bit) {
-      if (contexts_[base_id + bit].is_enabled()) {
+      if (contexts_[base_id + bit].is_enabled_atomic()) {
         mask |= (1U << bit);
       }
     }
@@ -315,8 +369,15 @@ void XmaDecoder::HandleMmioWrite32(std::uint32_t guest_address, std::uint32_t va
   if (offset == xma_mmio_lock_context) {
     const std::uint32_t ctx_id = value & 0x1FFU;
     if ((value & 0x80000000U) != 0U) {
-      (void)KickContext(ctx_id);
+      (void)UnlockContext(ctx_id);
+    } else {
+      (void)LockContext(ctx_id);
     }
+    return;
+  }
+  if (offset == xma_mmio_unlock_context) {
+    const std::uint32_t ctx_id = value & 0x1FFU;
+    (void)UnlockContext(ctx_id);
     return;
   }
 
@@ -370,7 +431,7 @@ XmaDecoderStats XmaDecoder::CaptureStats() const noexcept {
     if (contexts_[i].is_allocated()) {
       ++stats.contexts_allocated;
     }
-    if (contexts_[i].is_enabled()) {
+    if (contexts_[i].is_enabled_atomic()) {
       ++stats.contexts_active;
     }
     if (contexts_[i].is_muted_error()) {
@@ -425,7 +486,7 @@ void XmaDecoder::WorkerThreadMain() {
           (os_workgroup_interval_start(interval, start_ticks, deadline_ticks, nullptr) == 0);
     }
 
-    (void)TickOnce();
+    (void)TickOnceInternal(/*non_blocking=*/true);
     worker_cycles_.fetch_add(1U, std::memory_order_relaxed);
 
     if (interval_started) {

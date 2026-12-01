@@ -78,10 +78,12 @@ void EnsureFallbackXenosMmioRegistered(KernelState& ks,
       memory::xenos_gpu_mmio_base, memory::xenos_gpu_mmio_size,
       [regs, ks_ptr, weak_state](std::uint32_t guest_addr) -> std::uint32_t {
         const std::uint32_t reg_idx = (guest_addr - memory::xenos_gpu_mmio_base) >> 2U;
-        if (reg_idx == reg_cp_rb_rptr && !weak_state.expired() && ks_ptr->IsInitialized() &&
-            !ks_ptr->IsShuttingDown()) {
-          if (gpu::IGraphicsSystem* gs = ks_ptr->graphics_system(); gs != nullptr) {
-            return gs->GetReadPointer();
+        if (reg_idx == reg_cp_rb_rptr) {
+          if (const auto strong_state = weak_state.lock();
+              strong_state && ks_ptr->IsInitialized() && !ks_ptr->IsShuttingDown()) {
+            if (gpu::IGraphicsSystem* gs = ks_ptr->graphics_system(); gs != nullptr) {
+              return gs->GetReadPointer();
+            }
           }
         }
         return (reg_idx < regs->words.size()) ? regs->words[reg_idx].load(std::memory_order_relaxed)
@@ -92,10 +94,12 @@ void EnsureFallbackXenosMmioRegistered(KernelState& ks,
         if (reg_idx < regs->words.size()) {
           regs->words[reg_idx].store(value, std::memory_order_relaxed);
         }
-        if (reg_idx == reg_cp_rb_wptr && !weak_state.expired() && ks_ptr->IsInitialized() &&
-            !ks_ptr->IsShuttingDown()) {
-          if (gpu::IGraphicsSystem* gs = ks_ptr->graphics_system(); gs != nullptr) {
-            gs->UpdateWritePointer(value);
+        if (reg_idx == reg_cp_rb_wptr) {
+          if (const auto strong_state = weak_state.lock();
+              strong_state && ks_ptr->IsInitialized() && !ks_ptr->IsShuttingDown()) {
+            if (gpu::IGraphicsSystem* gs = ks_ptr->graphics_system(); gs != nullptr) {
+              gs->UpdateWritePointer(value);
+            }
           }
         }
       },
@@ -258,6 +262,7 @@ void VdSwap(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     const gpu::DisplayMode mode = gs->GetCurrentDisplayMode();
     (void)gs->Swap(frontbuffer_ptr, mode.width, mode.height);
   }
+  ks.RefreshKeTimeStampBundle();
   ReturnStatus(ctx, x_status_success);
 }
 
@@ -414,9 +419,11 @@ void VdSetGraphicsInterruptCallback(KernelState& ks, cpu::ppc::PPCContext& ctx) 
       std::weak_ptr<XboxkrnlState> weak_state = state;
       gs->SetInterruptCallback([ks_ptr, weak_state = std::move(weak_state), callback_routine,
                                 user_data](std::uint32_t source, std::uint32_t /*cpu*/) {
-        if (weak_state.expired() || !ks_ptr->IsInitialized() || ks_ptr->IsShuttingDown()) {
+        const auto strong_state = weak_state.lock();
+        if (!strong_state || !ks_ptr->IsInitialized() || ks_ptr->IsShuttingDown()) {
           return;
         }
+        ks_ptr->RefreshKeTimeStampBundle();
         // Route VBlank / swap interrupt into KernelState's DpcDispatcher -> XHostThread.
         ks_ptr->QueueDpc(callback_routine, source, user_data);
       });

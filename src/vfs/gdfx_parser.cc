@@ -105,18 +105,6 @@ VfsStatus WalkDirectory(const GdfxReadExactFn& read_exact, std::uint64_t backing
     return VfsStatus::kInvalidFormat;
   }
 
-  std::vector<std::byte> dir_buffer(dir_size);
-  if (!read_exact(dir_offset, dir_buffer)) {
-    visited_dir_sectors.erase(dir_sector);
-    return VfsStatus::kIoError;
-  }
-
-  // Iterative in-order / pre-order B-tree walk with visited byte-offset cycle guard.
-  std::vector<std::uint32_t> stack;
-  stack.push_back(0U);
-  std::unordered_set<std::uint32_t> visited_offsets;
-  std::size_t entry_count = 0U;
-
   struct PendingSubdir {
     GdfxNode* node;
     std::uint32_t sector;
@@ -124,103 +112,118 @@ VfsStatus WalkDirectory(const GdfxReadExactFn& read_exact, std::uint64_t backing
   };
   std::vector<PendingSubdir> subdirs;
 
-  while (!stack.empty()) {
-    const std::uint32_t entry_off = stack.back();
-    stack.pop_back();
-
-    if (entry_off >= dir_size || (dir_size - entry_off) < k_gdfx_entry_header_bytes) {
+  {
+    std::vector<std::byte> dir_buffer(dir_size);
+    if (!read_exact(dir_offset, dir_buffer)) {
       visited_dir_sectors.erase(dir_sector);
-      return VfsStatus::kInvalidFormat;
-    }
-    if (!visited_offsets.insert(entry_off).second) {
-      // Cyclic B-tree pointer detected inside directory table.
-      visited_dir_sectors.erase(dir_sector);
-      return VfsStatus::kInvalidFormat;
-    }
-    if (++entry_count > k_max_entries_per_directory) {
-      visited_dir_sectors.erase(dir_sector);
-      return VfsStatus::kInvalidFormat;
+      return VfsStatus::kIoError;
     }
 
-    const auto* raw = reinterpret_cast<const std::uint8_t*>(dir_buffer.data() + entry_off);
-    const std::uint16_t left_dwords = ReadLE16(raw + 0);
-    const std::uint16_t right_dwords = ReadLE16(raw + 2);
-    const std::uint32_t child_sector = ReadLE32(raw + 4);
-    const std::uint32_t child_length = ReadLE32(raw + 8);
-    const std::uint8_t raw_attr = raw[12];
-    const std::uint8_t name_length = raw[13];
+    // Iterative in-order / pre-order B-tree walk with visited byte-offset cycle guard.
+    std::vector<std::uint32_t> stack;
+    stack.push_back(0U);
+    std::unordered_set<std::uint32_t> visited_offsets;
+    std::size_t entry_count = 0U;
 
-    // Sentinel empty/padded root entry (all 0xFF or 0x00 on empty directory sector).
-    if (entry_off == 0U && name_length == 0U && left_dwords == 0U && right_dwords == 0U &&
-        child_sector == 0U && child_length == 0U) {
-      break;
-    }
-    if (entry_off == 0U && left_dwords == 0xFFFFU && right_dwords == 0xFFFFU &&
-        name_length == 0xFFU) {
-      break;
-    }
+    while (!stack.empty()) {
+      const std::uint32_t entry_off = stack.back();
+      stack.pop_back();
 
-    if (static_cast<std::size_t>(entry_off) + k_gdfx_entry_header_bytes + name_length > dir_size) {
-      visited_dir_sectors.erase(dir_sector);
-      return VfsStatus::kInvalidFormat;
-    }
-
-    const std::string_view name_view(reinterpret_cast<const char*>(raw + k_gdfx_entry_header_bytes),
-                                     name_length);
-    if (!IsValidGdfxEntryName(name_view)) {
-      visited_dir_sectors.erase(dir_sector);
-      return VfsStatus::kInvalidFormat;
-    }
-
-    auto child = std::make_unique<GdfxNode>();
-    child->name = std::string(name_view);
-    child->sector = child_sector;
-    child->size = child_length;
-    child->attributes = DecodeGdfxAttributes(raw_attr);
-    child->timestamp = volume_timestamp;
-
-    std::uint64_t child_offset = 0U;
-    if (!ComputeExtentOffset(partition_base, sector_bias, child_sector, child_length,
-                             backing_total_size, &child_offset)) {
-      visited_dir_sectors.erase(dir_sector);
-      return VfsStatus::kInvalidFormat;
-    }
-    child->data_offset = child_offset;
-
-    GdfxNode* child_raw = child.get();
-    dir_node->children.push_back(std::move(child));
-    if (child_raw->is_directory() && child_length > 0U) {
-      subdirs.push_back(PendingSubdir{
-          .node = child_raw,
-          .sector = child_sector,
-          .size = child_length,
-      });
-    }
-
-    // Push right then left so left subtree is processed first.
-    if (right_dwords != 0U && right_dwords != 0xFFFFU) {
-      const std::uint32_t right_off = static_cast<std::uint32_t>(right_dwords) * 4U;
-      if (right_off >= dir_size) {
+      if (entry_off >= dir_size || (dir_size - entry_off) < k_gdfx_entry_header_bytes) {
         visited_dir_sectors.erase(dir_sector);
         return VfsStatus::kInvalidFormat;
       }
-      if (visited_offsets.contains(right_off)) {
+      if (!visited_offsets.insert(entry_off).second) {
+        // Cyclic B-tree pointer detected inside directory table.
         visited_dir_sectors.erase(dir_sector);
         return VfsStatus::kInvalidFormat;
       }
-      stack.push_back(right_off);
-    }
-    if (left_dwords != 0U && left_dwords != 0xFFFFU) {
-      const std::uint32_t left_off = static_cast<std::uint32_t>(left_dwords) * 4U;
-      if (left_off >= dir_size) {
+      if (++entry_count > k_max_entries_per_directory) {
         visited_dir_sectors.erase(dir_sector);
         return VfsStatus::kInvalidFormat;
       }
-      if (visited_offsets.contains(left_off)) {
+
+      const auto* raw = reinterpret_cast<const std::uint8_t*>(dir_buffer.data() + entry_off);
+      const std::uint16_t left_dwords = ReadLE16(raw + 0);
+      const std::uint16_t right_dwords = ReadLE16(raw + 2);
+      const std::uint32_t child_sector = ReadLE32(raw + 4);
+      const std::uint32_t child_length = ReadLE32(raw + 8);
+      const std::uint8_t raw_attr = raw[12];
+      const std::uint8_t name_length = raw[13];
+
+      // Sentinel empty/padded root entry (all 0xFF or 0x00 on empty directory sector).
+      if (entry_off == 0U && name_length == 0U && left_dwords == 0U && right_dwords == 0U &&
+          child_sector == 0U && child_length == 0U) {
+        break;
+      }
+      if (entry_off == 0U && left_dwords == 0xFFFFU && right_dwords == 0xFFFFU &&
+          name_length == 0xFFU) {
+        break;
+      }
+
+      if (static_cast<std::size_t>(entry_off) + k_gdfx_entry_header_bytes + name_length >
+          dir_size) {
         visited_dir_sectors.erase(dir_sector);
         return VfsStatus::kInvalidFormat;
       }
-      stack.push_back(left_off);
+
+      const std::string_view name_view(
+          reinterpret_cast<const char*>(raw + k_gdfx_entry_header_bytes), name_length);
+      if (!IsValidGdfxEntryName(name_view)) {
+        visited_dir_sectors.erase(dir_sector);
+        return VfsStatus::kInvalidFormat;
+      }
+
+      auto child = std::make_unique<GdfxNode>();
+      child->name = std::string(name_view);
+      child->sector = child_sector;
+      child->size = child_length;
+      child->attributes = DecodeGdfxAttributes(raw_attr);
+      child->timestamp = volume_timestamp;
+
+      std::uint64_t child_offset = 0U;
+      if (!ComputeExtentOffset(partition_base, sector_bias, child_sector, child_length,
+                               backing_total_size, &child_offset)) {
+        visited_dir_sectors.erase(dir_sector);
+        return VfsStatus::kInvalidFormat;
+      }
+      child->data_offset = child_offset;
+
+      GdfxNode* child_raw = child.get();
+      dir_node->children.push_back(std::move(child));
+      if (child_raw->is_directory() && child_length > 0U) {
+        subdirs.push_back(PendingSubdir{
+            .node = child_raw,
+            .sector = child_sector,
+            .size = child_length,
+        });
+      }
+
+      // Push right then left so left subtree is processed first.
+      if (right_dwords != 0U && right_dwords != 0xFFFFU) {
+        const std::uint32_t right_off = static_cast<std::uint32_t>(right_dwords) * 4U;
+        if (right_off >= dir_size) {
+          visited_dir_sectors.erase(dir_sector);
+          return VfsStatus::kInvalidFormat;
+        }
+        if (visited_offsets.contains(right_off)) {
+          visited_dir_sectors.erase(dir_sector);
+          return VfsStatus::kInvalidFormat;
+        }
+        stack.push_back(right_off);
+      }
+      if (left_dwords != 0U && left_dwords != 0xFFFFU) {
+        const std::uint32_t left_off = static_cast<std::uint32_t>(left_dwords) * 4U;
+        if (left_off >= dir_size) {
+          visited_dir_sectors.erase(dir_sector);
+          return VfsStatus::kInvalidFormat;
+        }
+        if (visited_offsets.contains(left_off)) {
+          visited_dir_sectors.erase(dir_sector);
+          return VfsStatus::kInvalidFormat;
+        }
+        stack.push_back(left_off);
+      }
     }
   }
 

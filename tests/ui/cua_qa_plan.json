@@ -286,10 +286,13 @@
   "extended_accessibility_identifiers": [
     "library.inspector",
     "library.tomlEditor",
+    "library.xexPicker",
     "viewport.perfHud",
     "settings.frameInterpToggle",
     "settings.targetFpsPicker",
     "settings.resolutionScalePicker",
+    "settings.readbackModePicker",
+    "settings.licenseMaskPicker",
     "settings.audioForceStereoToggle",
     "settings.audioMuteToggle",
     "settings.rumbleToggle",
@@ -297,6 +300,10 @@
     "settings.clearAotCacheButton",
     "settings.shaderCacheToggle",
     "settings.clearShaderCacheButton",
+    "settings.pane.graphics",
+    "settings.pane.audio",
+    "settings.pane.input",
+    "settings.pane.system",
     "diagnostics.closeButton",
     "hardware.unsupportedView"
   ],
@@ -406,6 +413,8 @@
             "settings.tab.graphics",
             "settings.upscalerPicker",
             "settings.edramModePicker",
+            "settings.readbackModePicker",
+            "settings.resolutionScalePicker",
             "settings.hdrToggle"
           ]
         },
@@ -416,7 +425,9 @@
         {
           "action": "assert_accessibility",
           "present_all": [
-            "settings.tab.audio"
+            "settings.tab.audio",
+            "settings.audioForceStereoToggle",
+            "settings.audioMuteToggle"
           ]
         },
         {
@@ -427,6 +438,7 @@
           "action": "assert_accessibility",
           "present_all": [
             "settings.tab.input",
+            "settings.rumbleToggle",
             "settings.guideButtonSettings"
           ]
         },
@@ -437,7 +449,11 @@
         {
           "action": "assert_accessibility",
           "present_all": [
-            "settings.tab.system"
+            "settings.tab.system",
+            "settings.aotCacheToggle",
+            "settings.shaderCacheToggle",
+            "settings.licenseMaskPicker",
+            "settings.clearAotCacheButton"
           ]
         },
         {

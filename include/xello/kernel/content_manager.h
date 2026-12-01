@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -199,6 +200,11 @@ class ContentManager {
   [[nodiscard]] std::optional<StorageDeviceInfo> GetDeviceInfo(std::uint32_t device_id) const;
 
  private:
+  struct DiscCallbackState {
+    std::mutex mutex;
+    ContentManager* owner = nullptr;
+  };
+
   struct OpenPackage {
     std::string normalized_root;
     std::string symlink_name;
@@ -206,6 +212,7 @@ class ContentManager {
     ContentPackageInfo info;
     std::uint32_t user_index = 0U;
     bool read_only = false;
+    bool mounting = false;
   };
 
   [[nodiscard]] static std::string NormalizeRootName(std::string_view root_name);
@@ -236,8 +243,10 @@ class ContentManager {
 
   KernelState* kernel_state_ = nullptr;
   vfs::VirtualFileSystem* vfs_ = nullptr;
+  mutable std::mutex disc_callback_attach_mutex_;
   vfs::VirtualFileSystem* disc_callback_vfs_ = nullptr;
   std::uint64_t disc_callback_token_ = 0U;
+  std::shared_ptr<DiscCallbackState> disc_callback_state_;
   std::atomic<std::uint64_t> disc_swap_notifications_sent_{0U};
   std::atomic<std::uint32_t> license_mask_{default_offline_license_mask};
   std::atomic<bool> has_explicit_license_override_{false};

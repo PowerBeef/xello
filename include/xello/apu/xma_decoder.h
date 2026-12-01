@@ -37,6 +37,7 @@ inline constexpr std::uint32_t xma_mmio_clear_context = 0x1954U;
 inline constexpr std::uint32_t xma_mmio_enable_context = 0x1958U;
 inline constexpr std::uint32_t xma_mmio_disable_context = 0x195CU;
 inline constexpr std::uint32_t xma_mmio_lock_context = 0x1960U;
+inline constexpr std::uint32_t xma_mmio_unlock_context = 0x1964U;
 
 struct XmaDecoderConfig {
   bool enable_worker_thread = true;
@@ -89,6 +90,9 @@ class XmaDecoder {
   bool ClearContext(std::uint32_t context_id) noexcept;
   bool ResetContext(std::uint32_t context_id) noexcept;
   bool KickContext(std::uint32_t context_id) noexcept;
+  bool LockContext(std::uint32_t context_id) noexcept;
+  bool TryLockContext(std::uint32_t context_id) noexcept;
+  bool UnlockContext(std::uint32_t context_id) noexcept;
 
   // Deterministic synchronous processing helpers (for tests and single-step debugging).
   std::uint32_t TickOnce();
@@ -119,6 +123,8 @@ class XmaDecoder {
  private:
   void WorkerThreadMain();
   void NotifyWorker() noexcept;
+  std::uint32_t TickOnceInternal(bool non_blocking);
+  XmaWorkResult ProcessContextInternal(std::uint32_t context_id, bool non_blocking);
 
   XmaDecoderConfig config_{};
   xello::memory::Memory* memory_ = nullptr;
@@ -129,6 +135,7 @@ class XmaDecoder {
   std::atomic<bool> worker_running_{false};
   std::atomic<bool> work_interval_active_{false};
   std::atomic<std::uint32_t> context_array_ptr_{0U};
+  std::atomic<std::uint32_t> last_locked_context_{max_xma_contexts};
 
   // Atomic bitmask tracking kicked contexts (10 x 32 bits = 320 contexts) for fast wakeup scan.
   std::array<std::atomic<std::uint32_t>, xma_mmio_mask_word_count> kicked_mask_{};

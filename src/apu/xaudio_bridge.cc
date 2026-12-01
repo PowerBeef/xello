@@ -9,16 +9,38 @@
 #include "xello/base/threading.h"
 #include "xello/memory/memory.h"
 
+#include <array>
 #include <chrono>
 #include <system_error>
 #include <utility>
-#include <vector>
 
 namespace xello::apu {
 
 namespace {
 
 constexpr std::uint32_t min_pump_interval_us = 100U;
+
+[[nodiscard]] bool IsGuestFrameReadable(const xello::memory::Memory& memory,
+                                        std::uint32_t guest_addr) noexcept {
+  if (!memory.IsInitialized() || memory.virtual_membase() == nullptr || guest_addr == 0U) {
+    return false;
+  }
+  const std::uint64_t end_addr = static_cast<std::uint64_t>(guest_addr) + xaudio_frame_bytes;
+  if (end_addr > xello::memory::virtual_address_space_size) {
+    return false;
+  }
+  const auto& spt = memory.shadow_page_table();
+  const std::uint32_t first_page = guest_addr >> xello::memory::guest_page_shift_4k;
+  const auto last_page =
+      static_cast<std::uint32_t>((end_addr - 1ULL) >> xello::memory::guest_page_shift_4k);
+  for (std::uint32_t page = first_page; page <= last_page; ++page) {
+    const auto entry = spt.Load(page);
+    if (!entry.IsAllocated() || !entry.IsReadable()) {
+      return false;
+    }
+  }
+  return true;
+}
 
 }  // namespace
 
@@ -38,13 +60,17 @@ bool XAudioBridge::Initialize(xello::memory::Memory* memory, SpscAudioRingBuffer
   }
 
   {
-    std::scoped_lock lock(clients_mutex_);
+    std::scoped_lock lock(clients_mutex_, producer_mutex_);
     memory_ = memory;
     ring_buffer_ = ring_buffer;
     driver_ = driver;
     for (auto& slot : clients_) {
       slot = ClientSlot{};
     }
+    client_staging_frame_.Clear();
+    mix_accum_frame_.Clear();
+    mix_submitted_mask_ = 0U;
+    pump_quantum_depth_ = 0U;
   }
 
   frames_submitted_.store(0U, std::memory_order_relaxed);
@@ -65,7 +91,9 @@ void XAudioBridge::Shutdown() noexcept {
 
   std::array<AudioClientCallback, max_audio_clients> detached_callbacks;
   {
-    std::scoped_lock lock(clients_mutex_);
+    // Strict lock order: clients_mutex_ -> producer_mutex_ so any in-flight SubmitFrame /
+    // SubmitHostFrame completes before memory_ / ring_buffer_ are cleared and destroyed.
+    std::scoped_lock lock(clients_mutex_, producer_mutex_);
     memory_ = nullptr;
     ring_buffer_ = nullptr;
     driver_ = nullptr;
@@ -73,7 +101,36 @@ void XAudioBridge::Shutdown() noexcept {
       detached_callbacks[i] = std::move(clients_[i].callback);
       clients_[i] = ClientSlot{};
     }
+    client_staging_frame_.Clear();
+    mix_accum_frame_.Clear();
+    mix_submitted_mask_ = 0U;
+    pump_quantum_depth_ = 0U;
   }
+}
+
+std::uint32_t XAudioBridge::ActiveClientMaskLocked() const noexcept {
+  std::uint32_t mask = 0U;
+  for (std::uint32_t i = 0U; i < max_audio_clients; ++i) {
+    if (clients_[i].active) {
+      mask |= (1U << i);
+    }
+  }
+  return mask;
+}
+
+void XAudioBridge::FlushMixQuantumLocked() noexcept {
+  if (mix_submitted_mask_ == 0U) {
+    return;
+  }
+  if (ring_buffer_ != nullptr) {
+    if (AudioFrame* slot = ring_buffer_->BeginWrite(); slot != nullptr) {
+      *slot = mix_accum_frame_;
+      ring_buffer_->CommitWrite();
+    }
+  }
+  mix_accum_frame_.Clear();
+  mix_submitted_mask_ = 0U;
+  frames_submitted_.fetch_add(1U, std::memory_order_acq_rel);
 }
 
 bool XAudioBridge::RegisterClient(AudioClientCallback cb, std::uint32_t context_ptr,
@@ -105,12 +162,18 @@ bool XAudioBridge::UnregisterClient(std::uint32_t client_index) {
 
   AudioClientCallback detached;
   {
-    std::scoped_lock lock(clients_mutex_);
+    std::scoped_lock lock(clients_mutex_, producer_mutex_);
     if (!clients_[client_index].active) {
       return false;
     }
     detached = std::move(clients_[client_index].callback);
     clients_[client_index] = ClientSlot{};
+
+    const std::uint32_t active_mask = ActiveClientMaskLocked();
+    if (pump_quantum_depth_ == 0U && mix_submitted_mask_ != 0U &&
+        (active_mask == 0U || (mix_submitted_mask_ & active_mask) == active_mask)) {
+      FlushMixQuantumLocked();
+    }
   }
   return true;
 }
@@ -120,42 +183,51 @@ bool XAudioBridge::SubmitFrame(std::uint32_t client_index, std::uint32_t samples
     return false;
   }
 
-  xello::memory::Memory* mem = nullptr;
-  SpscAudioRingBuffer* ring = nullptr;
-  {
-    std::scoped_lock lock(clients_mutex_);
-    if (!clients_[client_index].active) {
-      return false;
-    }
-    clients_[client_index].last_samples_ptr = samples_guest_ptr;
-    ++clients_[client_index].frames_submitted;
-    mem = memory_;
-    ring = ring_buffer_;
+  // Strict lock order: clients_mutex_ -> producer_mutex_. memory_ and ring_buffer_ are read and
+  // dereferenced strictly while producer_mutex_ is held so Shutdown() can never race them.
+  std::scoped_lock lock(clients_mutex_, producer_mutex_);
+  if (!clients_[client_index].active) {
+    return false;
   }
 
-  if (ring != nullptr) {
-    std::scoped_lock prod_lock(producer_mutex_);
-    if (AudioFrame* slot = ring->BeginWrite(); slot != nullptr) {
-      if (mem != nullptr && mem->IsInitialized() && samples_guest_ptr != 0U) {
-        mem->CopyFromGuest(guest_staging_bytes_.data(), samples_guest_ptr,
+  clients_[client_index].last_samples_ptr = samples_guest_ptr;
+  ++clients_[client_index].frames_submitted;
+
+  if (memory_ != nullptr && samples_guest_ptr != 0U &&
+      IsGuestFrameReadable(*memory_, samples_guest_ptr)) {
+    memory_->CopyFromGuest(guest_staging_bytes_.data(), samples_guest_ptr,
                            guest_staging_bytes_.size());
-        VdspMixer::ConvertGuestBigEndianFloatPlanar(guest_staging_bytes_, slot);
-      } else {
-        slot->Clear();
-      }
-      ring->CommitWrite();
-    }
+    VdspMixer::ConvertGuestBigEndianFloatPlanar(guest_staging_bytes_, &client_staging_frame_);
+  } else {
+    client_staging_frame_.Clear();
   }
 
-  frames_submitted_.fetch_add(1U, std::memory_order_acq_rel);
+  const std::uint32_t client_bit = 1U << client_index;
+  if ((mix_submitted_mask_ & client_bit) != 0U) {
+    // Same client submitted a second frame before this quantum flushed -> emit previous mix first.
+    FlushMixQuantumLocked();
+  }
+
+  if (mix_submitted_mask_ == 0U) {
+    mix_accum_frame_ = client_staging_frame_;
+  } else {
+    VdspMixer::AccumulateFrame(client_staging_frame_, &mix_accum_frame_);
+  }
+  mix_submitted_mask_ |= client_bit;
+
+  const std::uint32_t active_mask = ActiveClientMaskLocked();
+  if (pump_quantum_depth_ == 0U && (mix_submitted_mask_ & active_mask) == active_mask) {
+    FlushMixQuantumLocked();
+  }
+
   return true;
 }
 
 bool XAudioBridge::SubmitHostFrame(const AudioFrame& frame) noexcept {
+  std::scoped_lock prod_lock(producer_mutex_);
   if (ring_buffer_ == nullptr) {
     return false;
   }
-  std::scoped_lock prod_lock(producer_mutex_);
   const bool pushed = ring_buffer_->TryPush(frame);
   if (pushed) {
     frames_submitted_.fetch_add(1U, std::memory_order_acq_rel);
@@ -202,24 +274,47 @@ void XAudioBridge::PumpOnce() {
     AudioClientCallback callback;
     std::uint32_t context_ptr = 0U;
   };
-  std::vector<PendingCallback> to_invoke;
-  to_invoke.reserve(max_audio_clients);
+  // Fixed stack array (max 8 clients): zero dynamic vector allocations on pump cadence.
+  std::array<PendingCallback, max_audio_clients> to_invoke{};
+  std::size_t invoke_count = 0U;
 
   {
-    std::scoped_lock lock(clients_mutex_);
+    std::scoped_lock lock(clients_mutex_, producer_mutex_);
+    if (pump_quantum_depth_ == 0U && mix_submitted_mask_ != 0U) {
+      // Flush any partial async submissions from the previous quantum before starting a new one.
+      FlushMixQuantumLocked();
+    }
     for (const auto& slot : clients_) {
-      if (slot.active && slot.callback) {
-        to_invoke.push_back(PendingCallback{
+      if (slot.active && slot.callback && invoke_count < to_invoke.size()) {
+        to_invoke[invoke_count++] = PendingCallback{
             .callback = slot.callback,
             .context_ptr = slot.context_ptr,
-        });
+        };
       }
     }
+    ++pump_quantum_depth_;
   }
 
-  for (const auto& item : to_invoke) {
+  struct QuantumScopeGuard {
+    XAudioBridge* self = nullptr;
+    explicit QuantumScopeGuard(XAudioBridge* bridge) noexcept : self(bridge) {}
+    ~QuantumScopeGuard() noexcept {
+      std::scoped_lock prod_lock(self->producer_mutex_);
+      if (self->pump_quantum_depth_ > 0U) {
+        --self->pump_quantum_depth_;
+      }
+      if (self->pump_quantum_depth_ == 0U && self->mix_submitted_mask_ != 0U) {
+        self->FlushMixQuantumLocked();
+      }
+    }
+    QuantumScopeGuard(const QuantumScopeGuard&) = delete;
+    QuantumScopeGuard& operator=(const QuantumScopeGuard&) = delete;
+  };
+  QuantumScopeGuard quantum_guard{this};
+
+  for (std::size_t i = 0U; i < invoke_count; ++i) {
     callbacks_invoked_.fetch_add(1U, std::memory_order_acq_rel);
-    item.callback(item.context_ptr);
+    to_invoke[i].callback(to_invoke[i].context_ptr);
   }
 }
 
@@ -248,10 +343,11 @@ std::uint32_t XAudioBridge::last_submitted_samples_ptr(std::uint32_t client_inde
 }
 
 void XAudioBridge::PumpThreadMain() {
-  WorkgroupJoinToken wg_token{};
-  if (driver_ != nullptr && driver_->JoinDeviceWorkgroup(&wg_token)) {
-    workgroup_joined_.store(true, std::memory_order_release);
-  }
+  // Intentionally stay on QOS_CLASS_USER_INTERACTIVE outside the CoreAudio hardware RT
+  // os_workgroup_t: PumpThreadMain acquires mutexes, waits on condition variables, and dispatches
+  // guest callbacks, which would violate CoreAudio RT workgroup invariants and cause priority
+  // inversion if joined to the hardware IOProc workgroup.
+  workgroup_joined_.store(false, std::memory_order_release);
 
   const bool live_hardware_pacing =
       driver_ != nullptr && !driver_->IsHeadless() && driver_->IsRunning();
@@ -332,9 +428,6 @@ void XAudioBridge::PumpThreadMain() {
   }
 
   workgroup_joined_.store(false, std::memory_order_release);
-  if (driver_ != nullptr && wg_token.joined) {
-    driver_->LeaveDeviceWorkgroup(&wg_token);
-  }
 }
 
 }  // namespace xello::apu

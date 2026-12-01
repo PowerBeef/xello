@@ -36,6 +36,7 @@ struct alignas(128) ReservationGranule {
 
 static_assert(sizeof(ReservationGranule) == 128U);
 static_assert(alignof(ReservationGranule) == 128U);
+static_assert(offsetof(ReservationGranule, epoch) == 8U);
 static_assert(std::atomic<std::uint32_t>::is_always_lock_free);
 static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
 
@@ -75,6 +76,10 @@ class ReservationTable {
   [[nodiscard]] const ReservationGranule& GranuleFor(std::uint32_t guest_addr) const noexcept {
     return granules_[StripeIndex(guest_addr)];
   }
+
+  // Raw base pointer for inline FEAT_LSE reservation-epoch invalidation from JIT/AOT code (C-12).
+  [[nodiscard]] ReservationGranule* granules_raw() noexcept { return granules_.data(); }
+  [[nodiscard]] const ReservationGranule* granules_raw() const noexcept { return granules_.data(); }
 
   // Hardened lwarx (32-bit) / ldarx (64-bit) load-acquire-reserve.
   // Returns the guest-endian value (swapped to host order when is_big_endian is true) and

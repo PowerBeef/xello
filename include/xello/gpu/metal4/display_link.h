@@ -252,7 +252,7 @@ class Metal4DisplayLink {
   [[nodiscard]] const Impl* impl() const noexcept { return impl_.get(); }
 
  private:
-  std::unique_ptr<Impl> impl_;
+  std::shared_ptr<Impl> impl_;
 };
 
 }  // namespace xello::gpu::metal4

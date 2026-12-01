@@ -55,6 +55,10 @@ nonisolated enum AccessibilityID {
   static let settingsClearAotCacheButton = "settings.clearAotCacheButton"
   static let settingsShaderCacheToggle = "settings.shaderCacheToggle"
   static let settingsClearShaderCacheButton = "settings.clearShaderCacheButton"
+  static let settingsPaneGraphics = "settings.pane.graphics"
+  static let settingsPaneAudio = "settings.pane.audio"
+  static let settingsPaneInput = "settings.pane.input"
+  static let settingsPaneSystem = "settings.pane.system"
   static let diagnosticsCloseButton = "diagnostics.closeButton"
   static let hardwareUnsupportedView = "hardware.unsupportedView"
 

@@ -399,14 +399,14 @@ bool A64Emitter::EmitAluInstr(const hir::HIRInstr* instr) {
               cg.fcvtzs(d64, tn);
               cg.fcmp(sn, 0.0);
               cg.ccmp(d64, 0U, 0U, GT);
-              EmitLoadImm64(cg.x16, 0x7FFFFFFFFFFFFFFFULL);
-              cg.csel(d64, cg.x16, d64, LT);
+              EmitLoadImm64(cg.x17, 0x7FFFFFFFFFFFFFFFULL);
+              cg.csel(d64, cg.x17, d64, LT);
             } else {
               cg.fcvtzs(d32, tn);
               cg.fcmp(sn, 0.0);
               cg.ccmp(d32, 0U, 0U, GT);
-              EmitLoadImm32(cg.w16, 0x7FFFFFFFU);
-              cg.csel(d32, cg.w16, d32, LT);
+              EmitLoadImm32(cg.w17, 0x7FFFFFFFU);
+              cg.csel(d32, cg.w17, d32, LT);
             }
           } else {
             const SReg sn = SRegFor(s.getIdx());
@@ -436,14 +436,14 @@ bool A64Emitter::EmitAluInstr(const hir::HIRInstr* instr) {
               cg.fcvtzs(d64, tn);
               cg.fcmp(sn, 0.0);
               cg.ccmp(d64, 0U, 0U, GT);
-              EmitLoadImm64(cg.x16, 0x7FFFFFFFFFFFFFFFULL);
-              cg.csel(d64, cg.x16, d64, LT);
+              EmitLoadImm64(cg.x17, 0x7FFFFFFFFFFFFFFFULL);
+              cg.csel(d64, cg.x17, d64, LT);
             } else {
               cg.fcvtzs(d32, tn);
               cg.fcmp(sn, 0.0);
               cg.ccmp(d32, 0U, 0U, GT);
-              EmitLoadImm32(cg.w16, 0x7FFFFFFFU);
-              cg.csel(d32, cg.w16, d32, LT);
+              EmitLoadImm32(cg.w17, 0x7FFFFFFFU);
+              cg.csel(d32, cg.w17, d32, LT);
             }
           }
         } else {
@@ -654,17 +654,21 @@ bool A64Emitter::EmitAluInstr(const hir::HIRInstr* instr) {
         if (!track_carry && instr->src2.value->IsConstant()) {
           EmitAddImmSafe(d, s1,
                          static_cast<std::int64_t>(instr->src2.value->ConstantMaskedUint64()));
+          CommitGpr(dst, d);
         } else {
           const XReg s2 = LoadGpr64(instr->src2.value, cg.x17);
           if (track_carry) {
+            // Commit d BEFORE cset(w16, CS): CommitGpr preserves NZCV flags even on >32 KiB
+            // frames, and avoids clobbering spilled d == x16 (C-7).
             cg.adds(d, s1, s2);
+            CommitGpr(dst, d);
             cg.cset(cg.w16, CS);
             StoreFlagSlot(dst, cg.w16);
           } else {
             cg.add(d, s1, s2);
+            CommitGpr(dst, d);
           }
         }
-        CommitGpr(dst, d);
       } else if (dst->type == hir::TypeName::kInt32) {
         const WReg s1 = LoadGpr32(instr->src1.value, cg.w16);
         const WReg d = DestGpr32(dst, cg.w16);
@@ -672,17 +676,19 @@ bool A64Emitter::EmitAluInstr(const hir::HIRInstr* instr) {
           const auto imm32 = static_cast<std::int32_t>(
               static_cast<std::uint32_t>(instr->src2.value->ConstantMaskedUint64()));
           EmitAddImmSafe(d, s1, static_cast<std::int64_t>(imm32));
+          CommitGpr32(dst, d);
         } else {
           const WReg s2 = LoadGpr32(instr->src2.value, cg.w17);
           if (track_carry) {
             cg.adds(d, s1, s2);
+            CommitGpr32(dst, d);
             cg.cset(cg.w16, CS);
             StoreFlagSlot(dst, cg.w16);
           } else {
             cg.add(d, s1, s2);
+            CommitGpr32(dst, d);
           }
         }
-        CommitGpr32(dst, d);
       } else {
         const WReg s1 = LoadGpr32(instr->src1.value, cg.w16);
         const WReg s2 = LoadGpr32(instr->src2.value, cg.w17);
@@ -691,13 +697,17 @@ bool A64Emitter::EmitAluInstr(const hir::HIRInstr* instr) {
         const WReg d = DestGpr32(dst, cg.w16);
         cg.add(d, cg.w16, cg.w17);
         if (track_carry) {
+          ScopedTempGpr t_carry(*this, RegBit(d), 0U);
           const std::uint32_t shift = hir::TypeBitSize(dst->type);
-          cg.lsr(cg.w17, d, shift);
-          cg.and_(cg.w17, cg.w17, 1U);
-          StoreFlagSlot(dst, cg.w17);
+          cg.lsr(t_carry.W(), d, shift);
+          cg.and_(t_carry.W(), t_carry.W(), 1U);
+          MaskSmallInt(cg, dst->type, d);
+          CommitGpr32(dst, d);
+          StoreFlagSlot(dst, t_carry.W());
+        } else {
+          MaskSmallInt(cg, dst->type, d);
+          CommitGpr32(dst, d);
         }
-        MaskSmallInt(cg, dst->type, d);
-        CommitGpr32(dst, d);
       }
       return true;
     }
@@ -713,11 +723,11 @@ bool A64Emitter::EmitAluInstr(const hir::HIRInstr* instr) {
         const XReg d = DestGpr64(dst, cg.x16);
         cg.cmp(c, 1U);  // Sets C=1 iff c >= 1 (i.e. carry_in != 0)
         cg.adcs(d, s1, s2);
+        CommitGpr(dst, d);
         if (track_carry) {
           cg.cset(cg.w16, CS);
           StoreFlagSlot(dst, cg.w16);
         }
-        CommitGpr(dst, d);
       } else if (dst->type == hir::TypeName::kInt32) {
         const WReg s1 = LoadGpr32(instr->src1.value, cg.w16);
         const WReg s2 = LoadGpr32(instr->src2.value, cg.w17);
@@ -726,11 +736,11 @@ bool A64Emitter::EmitAluInstr(const hir::HIRInstr* instr) {
         const WReg d = DestGpr32(dst, cg.w16);
         cg.cmp(c, 1U);
         cg.adcs(d, s1, s2);
+        CommitGpr32(dst, d);
         if (track_carry) {
           cg.cset(cg.w16, CS);
           StoreFlagSlot(dst, cg.w16);
         }
-        CommitGpr32(dst, d);
       } else {
         const WReg s1 = LoadGpr32(instr->src1.value, cg.w16);
         const WReg s2 = LoadGpr32(instr->src2.value, cg.w17);
@@ -744,12 +754,15 @@ bool A64Emitter::EmitAluInstr(const hir::HIRInstr* instr) {
         cg.add(d, cg.w16, cg.w17);
         cg.add(d, d, tg.W());
         if (track_carry) {
-          cg.lsr(cg.w17, d, hir::TypeBitSize(dst->type));
-          cg.and_(cg.w17, cg.w17, 1U);
-          StoreFlagSlot(dst, cg.w17);
+          cg.lsr(tg.W(), d, hir::TypeBitSize(dst->type));
+          cg.and_(tg.W(), tg.W(), 1U);
+          MaskSmallInt(cg, dst->type, d);
+          CommitGpr32(dst, d);
+          StoreFlagSlot(dst, tg.W());
+        } else {
+          MaskSmallInt(cg, dst->type, d);
+          CommitGpr32(dst, d);
         }
-        MaskSmallInt(cg, dst->type, d);
-        CommitGpr32(dst, d);
       }
       return true;
     }
@@ -763,17 +776,19 @@ bool A64Emitter::EmitAluInstr(const hir::HIRInstr* instr) {
         if (!track_carry && instr->src2.value->IsConstant()) {
           EmitSubImmSafe(d, s1,
                          static_cast<std::int64_t>(instr->src2.value->ConstantMaskedUint64()));
+          CommitGpr(dst, d);
         } else {
           const XReg s2 = LoadGpr64(instr->src2.value, cg.x17);
           if (track_carry) {
             cg.subs(d, s1, s2);  // C=1 iff s1 >= s2 (no borrow, matches PowerPC subfc!)
+            CommitGpr(dst, d);
             cg.cset(cg.w16, CS);
             StoreFlagSlot(dst, cg.w16);
           } else {
             cg.sub(d, s1, s2);
+            CommitGpr(dst, d);
           }
         }
-        CommitGpr(dst, d);
       } else if (dst->type == hir::TypeName::kInt32) {
         const WReg s1 = LoadGpr32(instr->src1.value, cg.w16);
         const WReg d = DestGpr32(dst, cg.w16);
@@ -781,17 +796,19 @@ bool A64Emitter::EmitAluInstr(const hir::HIRInstr* instr) {
           const auto imm32 = static_cast<std::int32_t>(
               static_cast<std::uint32_t>(instr->src2.value->ConstantMaskedUint64()));
           EmitSubImmSafe(d, s1, static_cast<std::int64_t>(imm32));
+          CommitGpr32(dst, d);
         } else {
           const WReg s2 = LoadGpr32(instr->src2.value, cg.w17);
           if (track_carry) {
             cg.subs(d, s1, s2);
+            CommitGpr32(dst, d);
             cg.cset(cg.w16, CS);
             StoreFlagSlot(dst, cg.w16);
           } else {
             cg.sub(d, s1, s2);
+            CommitGpr32(dst, d);
           }
         }
-        CommitGpr32(dst, d);
       } else {
         const WReg s1 = LoadGpr32(instr->src1.value, cg.w16);
         const WReg s2 = LoadGpr32(instr->src2.value, cg.w17);
@@ -799,12 +816,12 @@ bool A64Emitter::EmitAluInstr(const hir::HIRInstr* instr) {
         ZeroExtendSmallIntTo32(cg, dst->type, cg.w17, s2);
         const WReg d = DestGpr32(dst, cg.w16);
         cg.subs(d, cg.w16, cg.w17);
-        if (track_carry) {
-          cg.cset(cg.w17, CS);
-          StoreFlagSlot(dst, cg.w17);
-        }
         MaskSmallInt(cg, dst->type, d);
         CommitGpr32(dst, d);
+        if (track_carry) {
+          cg.cset(cg.w16, CS);
+          StoreFlagSlot(dst, cg.w16);
+        }
       }
       return true;
     }
@@ -1178,19 +1195,19 @@ bool A64Emitter::EmitAluInstr(const hir::HIRInstr* instr) {
         }
         CommitGpr32(dst, d);
       } else {
+        // Spill-safe 8/16-bit rotate left: never clobber s1 in w16 when dst is spilled (C-7).
         const WReg s1 = LoadGpr32(instr->src1.value, cg.w16);
         ZeroExtendSmallIntTo32(cg, dst->type, cg.w16, s1);
         const WReg s2 = LoadGpr32(sh_val, cg.w17);
         ScopedTempGpr tg(*this, 0U, 0U);
+        ScopedTempGpr t_sh(*this, RegBit(tg.W()), 1U);
         const WReg d = DestGpr32(dst, cg.w16);
-        cg.and_(cg.w17, s2, bits - 1U);
-        cg.lslv(tg.W(), cg.w16, cg.w17);
+        cg.and_(t_sh.W(), s2, bits - 1U);
+        cg.lslv(tg.W(), cg.w16, t_sh.W());
         cg.mov(cg.w17, bits);
-        const WReg s2_reload = LoadGpr32(sh_val, d);
-        cg.and_(d, s2_reload, bits - 1U);
-        cg.sub(cg.w17, cg.w17, d);
-        cg.lsrv(d, cg.w16, cg.w17);
-        cg.orr(d, tg.W(), d);
+        cg.sub(cg.w17, cg.w17, t_sh.W());
+        cg.lsrv(cg.w17, cg.w16, cg.w17);
+        cg.orr(d, tg.W(), cg.w17);
         MaskSmallInt(cg, dst->type, d);
         CommitGpr32(dst, d);
       }

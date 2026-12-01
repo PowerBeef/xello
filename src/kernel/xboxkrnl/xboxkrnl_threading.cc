@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cstdint>
@@ -25,7 +26,6 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <shared_mutex>
 #include <span>
 #include <string>
 #include <thread>
@@ -122,31 +122,64 @@ void SyncGuestCriticalSectionFields(memory::Memory* mem, std::uint32_t cs_ptr,
                             cs.owner_thread_id);
 }
 
-[[nodiscard]] std::shared_ptr<std::shared_mutex> GetOrCreateRwLock(KernelState& ks,
-                                                                   std::uint32_t lock_ptr) {
+[[nodiscard]] bool IsWaitStopping(const KernelState& ks) noexcept {
+  if (ks.IsShuttingDown() || ks.IsTitleTerminationRequested()) {
+    return true;
+  }
+  if (const XThread* cur = XThread::GetCurrentThread();
+      cur != nullptr && cur->IsTerminationRequested()) {
+    return true;
+  }
+  return false;
+}
+
+[[nodiscard]] bool IsGuestRangeAllocated(const memory::Memory* mem, std::uint32_t addr,
+                                         std::size_t size) noexcept {
+  if (mem == nullptr || !mem->IsInitialized() || addr == 0U || size == 0U) {
+    return false;
+  }
+  const std::uint64_t end =
+      static_cast<std::uint64_t>(addr) + static_cast<std::uint64_t>(size) - 1ULL;
+  if (end > 0xFFFFFFFFULL) {
+    return false;
+  }
+  return mem->shadow_page_table().LoadAddress(addr).IsAllocated() &&
+         mem->shadow_page_table().LoadAddress(static_cast<std::uint32_t>(end)).IsAllocated();
+}
+
+[[nodiscard]] std::shared_ptr<RwLockHostState> GetOrCreateRwLock(KernelState& ks,
+                                                                 std::uint32_t lock_ptr) {
   const auto state = GetXboxkrnlState(ks);
   std::scoped_lock lock(state->sync_mutex);
   auto& entry = state->rw_locks[lock_ptr];
   if (!entry) {
-    entry = std::make_shared<std::shared_mutex>();
+    entry = std::make_shared<RwLockHostState>();
   }
   return entry;
 }
 
-void AcquireGuestSpinLock(KernelState& ks, std::uint32_t lock_ptr) {
-  memory::Memory* mem = ks.memory();
-  if (mem == nullptr || !mem->IsInitialized() || lock_ptr == 0U) {
+void SyncGuestRwLockWord(memory::Memory* mem, std::uint32_t lock_ptr, const RwLockHostState& rw) {
+  if (!IsGuestRangeAllocated(mem, lock_ptr, sizeof(std::uint32_t))) {
     return;
   }
-  if ((lock_ptr & 3U) != 0U) {
+  const std::uint32_t word = (rw.exclusive_owner_thread_id != 0U)
+                                 ? (0x80000000U | (rw.exclusive_recursion & 0x7FFFFFFFU))
+                                 : (rw.total_shared_count & 0x7FFFFFFFU);
+  mem->Write<std::uint32_t>(lock_ptr, word);
+}
+
+void AcquireGuestSpinLock(KernelState& ks, std::uint32_t lock_ptr) {
+  memory::Memory* mem = ks.memory();
+  if (!IsGuestRangeAllocated(mem, lock_ptr, sizeof(std::uint32_t)) || (lock_ptr & 3U) != 0U) {
     return;
   }
   auto* host_word = reinterpret_cast<std::uint32_t*>(mem->TranslateVirtual(lock_ptr));
+  std::atomic_ref<std::uint32_t> atomic_word(*host_word);
   const std::uint32_t token = base::ByteSwap(XObject::CurrentWaiterThreadId() | 1U);
-  while (!ks.IsShuttingDown()) {
+  while (!IsWaitStopping(ks)) {
     std::uint32_t expected = 0U;
-    if (__atomic_compare_exchange_n(host_word, &expected, token, /*weak=*/false, __ATOMIC_ACQUIRE,
-                                    __ATOMIC_RELAXED)) {
+    if (atomic_word.compare_exchange_weak(expected, token, std::memory_order_acquire,
+                                          std::memory_order_relaxed)) {
       return;
     }
     std::this_thread::yield();
@@ -155,23 +188,24 @@ void AcquireGuestSpinLock(KernelState& ks, std::uint32_t lock_ptr) {
 
 void ReleaseGuestSpinLock(KernelState& ks, std::uint32_t lock_ptr) {
   memory::Memory* mem = ks.memory();
-  if (mem == nullptr || !mem->IsInitialized() || lock_ptr == 0U || (lock_ptr & 3U) != 0U) {
+  if (!IsGuestRangeAllocated(mem, lock_ptr, sizeof(std::uint32_t)) || (lock_ptr & 3U) != 0U) {
     return;
   }
   auto* host_word = reinterpret_cast<std::uint32_t*>(mem->TranslateVirtual(lock_ptr));
-  __atomic_store_n(host_word, 0U, __ATOMIC_RELEASE);
+  std::atomic_ref<std::uint32_t>(*host_word).store(0U, std::memory_order_release);
 }
 
 [[nodiscard]] bool TryAcquireGuestSpinLock(KernelState& ks, std::uint32_t lock_ptr) {
   memory::Memory* mem = ks.memory();
-  if (mem == nullptr || !mem->IsInitialized() || lock_ptr == 0U || (lock_ptr & 3U) != 0U) {
+  if (!IsGuestRangeAllocated(mem, lock_ptr, sizeof(std::uint32_t)) || (lock_ptr & 3U) != 0U) {
     return false;
   }
   auto* host_word = reinterpret_cast<std::uint32_t*>(mem->TranslateVirtual(lock_ptr));
   const std::uint32_t token = base::ByteSwap(XObject::CurrentWaiterThreadId() | 1U);
   std::uint32_t expected = 0U;
-  return __atomic_compare_exchange_n(host_word, &expected, token, /*weak=*/false, __ATOMIC_ACQUIRE,
-                                     __ATOMIC_RELAXED);
+  return std::atomic_ref<std::uint32_t>(*host_word)
+      .compare_exchange_strong(expected, token, std::memory_order_acquire,
+                               std::memory_order_relaxed);
 }
 
 void UpdateGuestDispatcherSignalState(memory::Memory* mem, std::uint32_t guest_ptr,
@@ -214,14 +248,14 @@ std::optional<std::uint64_t> ReadNtTimeoutNs(const memory::Memory& mem,
   if (raw == 0) {
     return 0ULL;
   }
+  // Clamp to 1 year in nanoseconds using unsigned arithmetic so INT64_MIN and huge intervals
+  // never trigger signed-negation UB or overflow std::chrono::nanoseconds / steady_clock.
+  constexpr std::uint64_t max_safe_ns = 365ULL * 24ULL * 3600ULL * 1'000'000'000ULL;
+  constexpr std::uint64_t max_safe_100ns = max_safe_ns / 100ULL;
+
   if (raw < 0) {
-    const std::uint64_t rel_100ns =
-        (raw == std::numeric_limits<std::int64_t>::min())
-            ? static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())
-            : static_cast<std::uint64_t>(-raw);
-    constexpr std::uint64_t max_100ns = std::numeric_limits<std::uint64_t>::max() / 100ULL;
-    return (rel_100ns >= max_100ns) ? std::numeric_limits<std::uint64_t>::max()
-                                    : (rel_100ns * 100ULL);
+    const std::uint64_t rel_100ns = 0ULL - static_cast<std::uint64_t>(raw);
+    return (rel_100ns >= max_safe_100ns) ? max_safe_ns : (rel_100ns * 100ULL);
   }
   const std::uint64_t now_ft = base::QueryGuestSystemTime();
   const auto target_ft = static_cast<std::uint64_t>(raw);
@@ -229,9 +263,7 @@ std::optional<std::uint64_t> ReadNtTimeoutNs(const memory::Memory& mem,
     return 0ULL;
   }
   const std::uint64_t delta_100ns = target_ft - now_ft;
-  constexpr std::uint64_t max_100ns = std::numeric_limits<std::uint64_t>::max() / 100ULL;
-  return (delta_100ns >= max_100ns) ? std::numeric_limits<std::uint64_t>::max()
-                                    : (delta_100ns * 100ULL);
+  return (delta_100ns >= max_safe_100ns) ? max_safe_ns : (delta_100ns * 100ULL);
 }
 
 std::string ResolveObjectAttributesName(const memory::Memory& mem, std::uint32_t obj_attr_ptr) {
@@ -276,16 +308,37 @@ ObjectRef<XObject> ResolveKernelDispatcherObject(KernelState& ks, std::uint32_t 
                                     ? EventType::kNotificationEvent
                                     : EventType::kSynchronizationEvent;
       if (ev->Initialize(ev_type, signal_state != 0)) {
-        ks.object_table().RegisterGuestObject(guest_ptr, ev.Get());
-        return ev;
+        return ks.object_table().RegisterGuestObjectIfAbsent(guest_ptr, ev.Get());
       }
       break;
     }
     case k_dispatcher_mutant: {
       auto mut = MakeObject<XMutant>(&ks);
-      if (mut->Initialize(signal_state <= 0)) {
-        ks.object_table().RegisterGuestObject(guest_ptr, mut.Get());
-        return mut;
+      bool ok = false;
+      if (signal_state > 0) {
+        ok = mut->Initialize(/*initial_owner=*/false);
+      } else {
+        // Never assign ownership of an already-held lazy KMUTANT to the waiting thread!
+        // Resolve the guest KMUTANT.OwnerThread (+0x18) when present, otherwise use a sentinel
+        // non-waiter owner ID so mutual exclusion is preserved.
+        std::uint32_t owner_tid = XMutant::k_unknown_owner_thread_id;
+        if (IsGuestRangeAllocated(mem, guest_ptr + 0x18U, sizeof(std::uint32_t))) {
+          const auto owner_kthread_ptr = mem->Read<std::uint32_t>(guest_ptr + 0x18U);
+          if (owner_kthread_ptr != 0U) {
+            if (ObjectRef<XThread> owner_thr =
+                    ks.object_table().LookupByGuestPtr<XThread>(owner_kthread_ptr);
+                owner_thr) {
+              owner_tid = owner_thr->thread_id();
+            }
+          }
+        }
+        const std::uint64_t neg_state = 0ULL - static_cast<std::uint64_t>(signal_state);
+        const std::uint64_t depth64 =
+            std::min<std::uint64_t>(1ULL + neg_state, std::numeric_limits<std::uint32_t>::max());
+        ok = mut->InitializeWithOwner(owner_tid, static_cast<std::uint32_t>(depth64));
+      }
+      if (ok) {
+        return ks.object_table().RegisterGuestObjectIfAbsent(guest_ptr, mut.Get());
       }
       break;
     }
@@ -295,8 +348,7 @@ ObjectRef<XObject> ResolveKernelDispatcherObject(KernelState& ks, std::uint32_t 
       const std::int32_t init_count = std::clamp<std::int32_t>(signal_state, 0, max_count);
       auto sem = MakeObject<XSemaphore>(&ks);
       if (sem->Initialize(init_count, max_count)) {
-        ks.object_table().RegisterGuestObject(guest_ptr, sem.Get());
-        return sem;
+        return ks.object_table().RegisterGuestObjectIfAbsent(guest_ptr, sem.Get());
       }
       break;
     }
@@ -307,8 +359,7 @@ ObjectRef<XObject> ResolveKernelDispatcherObject(KernelState& ks, std::uint32_t 
                                    ? TimerType::kNotificationTimer
                                    : TimerType::kSynchronizationTimer;
       if (timer->Initialize(t_type)) {
-        ks.object_table().RegisterGuestObject(guest_ptr, timer.Get());
-        return timer;
+        return ks.object_table().RegisterGuestObjectIfAbsent(guest_ptr, timer.Get());
       }
       break;
     }
@@ -465,9 +516,7 @@ void KeSuspendThread(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 }
 
 void NtYieldExecution(KernelState& /*ks*/, cpu::ppc::PPCContext& ctx) {
-  if (XThread* cur = XThread::GetCurrentThread(); cur != nullptr) {
-    (void)cur->DeliverPendingApcs();
-  }
+  // NtYieldExecution is strictly non-alertable and must never deliver user APCs.
   std::this_thread::yield();
   ReturnStatus(ctx, x_status_success);
 }
@@ -695,7 +744,8 @@ void NtSignalAndWaitForSingleObjectEx(KernelState& ks, cpu::ppc::PPCContext& ctx
   memory::Memory* mem = ks.memory();
   const std::uint32_t signal_handle = ArgU32(ctx, 0U);
   const std::uint32_t wait_handle = ArgU32(ctx, 1U);
-  const bool alertable = ArgU32(ctx, 2U) != 0U;
+  // arg 2 is KPROCESSOR_MODE WaitMode; arg 3 is BOOLEAN Alertable.
+  const bool alertable = ArgU32(ctx, 3U) != 0U;
   const std::uint32_t timeout_ptr = ArgGuestAddr(ctx, 4U);
 
   ObjectRef<XObject> signal_obj = ks.object_table().LookupObject(signal_handle);
@@ -705,29 +755,10 @@ void NtSignalAndWaitForSingleObjectEx(KernelState& ks, cpu::ppc::PPCContext& ctx
     return;
   }
 
-  std::uint32_t sig_status = x_status_success;
-  switch (signal_obj->type()) {
-    case ObjectType::kEvent:
-      (void)static_cast<XEvent*>(signal_obj.Get())->Set();
-      break;
-    case ObjectType::kMutant:
-      sig_status = static_cast<XMutant*>(signal_obj.Get())->ReleaseMutant();
-      break;
-    case ObjectType::kSemaphore:
-      sig_status = static_cast<XSemaphore*>(signal_obj.Get())->Release(1);
-      break;
-    default:
-      sig_status = x_status_object_type_mismatch;
-      break;
-  }
-  if (sig_status != x_status_success) {
-    ReturnStatus(ctx, sig_status);
-    return;
-  }
-
   const std::optional<std::uint64_t> timeout_ns =
       (mem != nullptr && mem->IsInitialized()) ? ReadNtTimeoutNs(*mem, timeout_ptr) : std::nullopt;
-  ReturnStatus(ctx, wait_obj->Wait(timeout_ns, alertable));
+  ReturnStatus(ctx,
+               XObject::SignalAndWait(signal_obj.Get(), wait_obj.Get(), timeout_ns, alertable));
 }
 
 void KeDelayExecutionThread(KernelState& ks, cpu::ppc::PPCContext& ctx) {
@@ -746,14 +777,24 @@ void KeDelayExecutionThread(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     return;
   }
 
-  // Fallback for plain host threads (e.g., direct HLE unit tests).
+  // Fallback for plain host threads (e.g., direct HLE unit tests) using WaitCoordinator so
+  // Shutdown / RequestTitleTermination interrupts long sleeps cleanly.
   const std::optional<std::uint64_t> delay_ns = ReadNtTimeoutNs(*mem, interval_ptr);
   if (!delay_ns.has_value() || *delay_ns == 0ULL) {
     std::this_thread::yield();
-  } else {
-    std::this_thread::sleep_for(std::chrono::nanoseconds(*delay_ns));
+    ReturnStatus(ctx, IsWaitStopping(ks) ? x_status_cancelled : x_status_success);
+    return;
   }
-  ReturnStatus(ctx, x_status_success);
+  const auto now = std::chrono::steady_clock::now();
+  const auto max_delta = std::chrono::steady_clock::time_point::max() - now;
+  const auto max_delta_ns = static_cast<std::uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(max_delta).count());
+  const auto deadline =
+      now + std::chrono::nanoseconds(static_cast<std::int64_t>(std::min(*delay_ns, max_delta_ns)));
+  WaitCoordinator& coord = ks.wait_coordinator();
+  std::unique_lock lock(coord.mutex());
+  (void)coord.cv().wait_until(lock, deadline, [&]() noexcept { return IsWaitStopping(ks); });
+  ReturnStatus(ctx, IsWaitStopping(ks) ? x_status_cancelled : x_status_success);
 }
 
 void KeStallExecutionProcessor(KernelState& /*ks*/, cpu::ppc::PPCContext& ctx) {
@@ -1251,17 +1292,19 @@ void KeSetTimerEx(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   std::uint32_t dpc_context = 0U;
   std::uint32_t dpc_arg1 = 0U;
   std::uint32_t dpc_arg2 = 0U;
-  if (dpc_ptr != 0U && mem != nullptr && mem->IsInitialized()) {
+  std::uint32_t dpc_arg3 = 0U;
+  if (IsGuestRangeAllocated(mem, dpc_ptr, sizeof(GuestKeDpc))) {
     GuestKeDpc dpc{};
     mem->CopyFromGuest(&dpc, dpc_ptr, sizeof(dpc));
     dpc_routine = dpc.deferred_routine.Value();
     dpc_context = dpc_ptr;
     dpc_arg1 = dpc.deferred_context.Value();
     dpc_arg2 = dpc.arg1.Value();
+    dpc_arg3 = dpc.arg2.Value();
   }
 
-  const bool was_armed = static_cast<XTimer*>(obj.Get())->SetTimer(due_time, period_ms, dpc_routine,
-                                                                   dpc_context, dpc_arg1, dpc_arg2);
+  const bool was_armed = static_cast<XTimer*>(obj.Get())->SetTimer(
+      due_time, period_ms, dpc_routine, dpc_context, dpc_arg1, dpc_arg2, dpc_arg3);
   ReturnBool(ctx, was_armed);
 }
 
@@ -1282,17 +1325,19 @@ void KeSetTimer(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   std::uint32_t dpc_context = 0U;
   std::uint32_t dpc_arg1 = 0U;
   std::uint32_t dpc_arg2 = 0U;
-  if (dpc_ptr != 0U && mem != nullptr && mem->IsInitialized()) {
+  std::uint32_t dpc_arg3 = 0U;
+  if (IsGuestRangeAllocated(mem, dpc_ptr, sizeof(GuestKeDpc))) {
     GuestKeDpc dpc{};
     mem->CopyFromGuest(&dpc, dpc_ptr, sizeof(dpc));
     dpc_routine = dpc.deferred_routine.Value();
     dpc_context = dpc_ptr;
     dpc_arg1 = dpc.deferred_context.Value();
     dpc_arg2 = dpc.arg1.Value();
+    dpc_arg3 = dpc.arg2.Value();
   }
 
-  const bool was_armed = static_cast<XTimer*>(obj.Get())->SetTimer(due_time, 0U, dpc_routine,
-                                                                   dpc_context, dpc_arg1, dpc_arg2);
+  const bool was_armed = static_cast<XTimer*>(obj.Get())->SetTimer(
+      due_time, 0U, dpc_routine, dpc_context, dpc_arg1, dpc_arg2, dpc_arg3);
   ReturnBool(ctx, was_armed);
 }
 
@@ -1369,7 +1414,10 @@ void NtSetTimerEx(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   }
 
   const auto due_time = static_cast<std::int64_t>(mem->Read<std::uint64_t>(due_time_ptr));
-  const bool was_armed = timer->SetTimer(due_time, period_ms, routine, routine_arg, 0U, 0U);
+  const bool was_armed =
+      (routine != 0U) ? timer->SetTimerApc(due_time, period_ms, XThread::GetCurrentThreadId(),
+                                           routine, routine_arg)
+                      : timer->SetTimer(due_time, period_ms);
   if (prev_state_ptr != 0U) {
     mem->Write<std::uint32_t>(prev_state_ptr, was_armed ? 1U : 0U);
   }
@@ -1444,49 +1492,63 @@ void KeInsertQueueApc(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t arg1 = ArgU32(ctx, 1U);
   const std::uint32_t arg2 = ArgU32(ctx, 2U);
 
-  if (mem == nullptr || !mem->IsInitialized() || apc_ptr == 0U) {
+  if (!IsGuestRangeAllocated(mem, apc_ptr, sizeof(GuestKeApc))) {
+    ReturnBool(ctx, false);
+    return;
+  }
+
+  auto* enqueued_byte =
+      mem->TranslateVirtual(apc_ptr + static_cast<std::uint32_t>(offsetof(GuestKeApc, enqueued)));
+  std::atomic_ref<std::uint8_t> enqueued_ref(*enqueued_byte);
+  std::uint8_t expected = 0U;
+  if (!enqueued_ref.compare_exchange_strong(expected, 1U, std::memory_order_acq_rel,
+                                            std::memory_order_acquire)) {
     ReturnBool(ctx, false);
     return;
   }
 
   GuestKeApc apc{};
   mem->CopyFromGuest(&apc, apc_ptr, sizeof(apc));
-  if (apc.enqueued != 0U) {
-    ReturnBool(ctx, false);
-    return;
-  }
-
   ObjectRef<XThread> target = ResolveGuestThreadPtr(ks, apc.thread_ptr.Value());
   if (!target) {
+    enqueued_ref.store(0U, std::memory_order_release);
     ReturnBool(ctx, false);
     return;
   }
 
-  apc.enqueued = 1U;
-  apc.system_arg1 = arg1;
-  apc.system_arg2 = arg2;
-  mem->CopyToGuest(apc_ptr, &apc, sizeof(apc));
+  mem->Write<std::uint32_t>(apc_ptr + static_cast<std::uint32_t>(offsetof(GuestKeApc, system_arg1)),
+                            arg1);
+  mem->Write<std::uint32_t>(apc_ptr + static_cast<std::uint32_t>(offsetof(GuestKeApc, system_arg2)),
+                            arg2);
 
   const std::uint32_t routine =
       (apc.normal_routine.Value() != 0U) ? apc.normal_routine.Value() : apc.kernel_routine.Value();
-  target->EnqueueApc(routine, apc.normal_context.Value(), arg1, arg2, apc.kernel_routine.Value());
+  target->EnqueueApc(routine, apc.normal_context.Value(), arg1, arg2, apc.kernel_routine.Value(),
+                     apc_ptr);
   ReturnBool(ctx, true);
 }
 
 void KeRemoveQueueApc(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   memory::Memory* mem = ks.memory();
   const std::uint32_t apc_ptr = ArgGuestAddr(ctx, 0U);
-  if (mem == nullptr || !mem->IsInitialized() || apc_ptr == 0U) {
+  if (!IsGuestRangeAllocated(mem, apc_ptr, sizeof(GuestKeApc))) {
     ReturnBool(ctx, false);
     return;
   }
-  const auto enqueued = mem->Read<std::uint8_t>(apc_ptr + offsetof(GuestKeApc, enqueued));
-  if (enqueued == 0U) {
+  GuestKeApc apc{};
+  mem->CopyFromGuest(&apc, apc_ptr, sizeof(apc));
+  if (apc.enqueued == 0U) {
     ReturnBool(ctx, false);
     return;
   }
-  mem->Write<std::uint8_t>(apc_ptr + offsetof(GuestKeApc, enqueued), 0U);
-  ReturnBool(ctx, true);
+  bool removed = false;
+  if (ObjectRef<XThread> target = ResolveGuestThreadPtr(ks, apc.thread_ptr.Value()); target) {
+    removed = target->RemoveQueuedApc(apc_ptr);
+  }
+  auto* enqueued_byte =
+      mem->TranslateVirtual(apc_ptr + static_cast<std::uint32_t>(offsetof(GuestKeApc, enqueued)));
+  std::atomic_ref<std::uint8_t>(*enqueued_byte).store(0U, std::memory_order_release);
+  ReturnBool(ctx, removed);
 }
 
 void NtQueueApcThread(KernelState& ks, cpu::ppc::PPCContext& ctx) {
@@ -1534,7 +1596,7 @@ void KeInsertQueueDpc(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t arg1 = ArgU32(ctx, 1U);
   const std::uint32_t arg2 = ArgU32(ctx, 2U);
 
-  if (mem == nullptr || !mem->IsInitialized() || dpc_ptr == 0U) {
+  if (!IsGuestRangeAllocated(mem, dpc_ptr, sizeof(GuestKeDpc))) {
     ReturnBool(ctx, false);
     return;
   }
@@ -1542,16 +1604,40 @@ void KeInsertQueueDpc(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   GuestKeDpc dpc{};
   mem->CopyFromGuest(&dpc, dpc_ptr, sizeof(dpc));
   const std::uint32_t routine = dpc.deferred_routine.Value();
-  if (routine == 0U) {
+  if (routine == 0U || !ks.dpc_dispatcher().IsRunning()) {
     ReturnBool(ctx, false);
     return;
   }
 
-  dpc.arg1 = arg1;
-  dpc.arg2 = arg2;
-  mem->CopyToGuest(dpc_ptr, &dpc, sizeof(dpc));
+  // Atomically honor KDPC.inserted so a KDPC already queued cannot be inserted a second time.
+  constexpr auto inserted_off = static_cast<std::uint32_t>(offsetof(GuestKeDpc, inserted_number));
+  auto* inserted_byte = mem->TranslateVirtual(dpc_ptr + inserted_off);
+  std::atomic_ref<std::uint8_t> inserted_ref(*inserted_byte);
+  std::uint8_t expected = 0U;
+  if (!inserted_ref.compare_exchange_strong(expected, 1U, std::memory_order_acq_rel,
+                                            std::memory_order_acquire)) {
+    ReturnBool(ctx, false);
+    return;
+  }
 
-  ks.QueueDpc(routine, dpc_ptr, dpc.deferred_context.Value(), arg1, arg2);
+  mem->Write<std::uint32_t>(dpc_ptr + static_cast<std::uint32_t>(offsetof(GuestKeDpc, arg1)), arg1);
+  mem->Write<std::uint32_t>(dpc_ptr + static_cast<std::uint32_t>(offsetof(GuestKeDpc, arg2)), arg2);
+
+  const std::uint32_t deferred_context = dpc.deferred_context.Value();
+  ks.QueueHostDpc([&ks, dpc_ptr, routine, deferred_context, arg1, arg2]() {
+    // Authentic Xbox 360 / NT contract: clear KDPC.inserted right before invoking the routine so
+    // the routine itself may legally re-insert the same KDPC.
+    if (memory::Memory* m = ks.memory(); IsGuestRangeAllocated(m, dpc_ptr + inserted_off, 1U)) {
+      auto* byte = m->TranslateVirtual(dpc_ptr + inserted_off);
+      std::atomic_ref<std::uint8_t>(*byte).store(0U, std::memory_order_release);
+    }
+    if (ks.IsShuttingDown() || ks.IsTitleTerminationRequested()) {
+      return;
+    }
+    if (XThread* dpc_thread = XThread::GetCurrentThread(); dpc_thread != nullptr) {
+      (void)dpc_thread->ExecuteGuestCallback(routine, dpc_ptr, deferred_context, arg1, arg2);
+    }
+  });
   ReturnBool(ctx, true);
 }
 
@@ -1594,10 +1680,12 @@ void RtlInitializeCriticalSection(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   mem->CopyToGuest(cs_ptr, &guest_cs, sizeof(guest_cs));
 
   const auto host_cs = GetOrCreateCriticalSection(ks, cs_ptr);
-  std::scoped_lock lock(host_cs->mutex);
+  WaitCoordinator& coord = ks.wait_coordinator();
+  std::scoped_lock lock(coord.mutex());
   host_cs->owner_thread_id = 0U;
   host_cs->recursion_count = 0;
   host_cs->waiter_count = 0;
+  coord.NotifyAllLocked();
   ReturnStatus(ctx, x_status_success);
 }
 
@@ -1614,8 +1702,9 @@ void RtlEnterCriticalSection(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 
   const auto host_cs = GetOrCreateCriticalSection(ks, cs_ptr);
   const std::uint32_t caller_id = XObject::CurrentWaiterThreadId();
+  WaitCoordinator& coord = ks.wait_coordinator();
 
-  std::unique_lock lock(host_cs->mutex);
+  std::unique_lock lock(coord.mutex());
   if (host_cs->owner_thread_id == caller_id) {
     ++host_cs->recursion_count;
     SyncGuestCriticalSectionFields(ks.memory(), cs_ptr, *host_cs);
@@ -1626,9 +1715,11 @@ void RtlEnterCriticalSection(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   if (host_cs->owner_thread_id != 0U) {
     ++host_cs->waiter_count;
     SyncGuestCriticalSectionFields(ks.memory(), cs_ptr, *host_cs);
-    host_cs->cv.wait(lock, [&]() { return host_cs->owner_thread_id == 0U || ks.IsShuttingDown(); });
+    coord.cv().wait(
+        lock, [&]() noexcept { return host_cs->owner_thread_id == 0U || IsWaitStopping(ks); });
     --host_cs->waiter_count;
-    if (ks.IsShuttingDown()) {
+    if (IsWaitStopping(ks)) {
+      SyncGuestCriticalSectionFields(ks.memory(), cs_ptr, *host_cs);
       ReturnStatus(ctx, x_status_cancelled);
       return;
     }
@@ -1649,8 +1740,9 @@ void RtlTryEnterCriticalSection(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 
   const auto host_cs = GetOrCreateCriticalSection(ks, cs_ptr);
   const std::uint32_t caller_id = XObject::CurrentWaiterThreadId();
+  WaitCoordinator& coord = ks.wait_coordinator();
 
-  std::scoped_lock lock(host_cs->mutex);
+  std::scoped_lock lock(coord.mutex());
   if (host_cs->owner_thread_id == 0U) {
     host_cs->owner_thread_id = caller_id;
     host_cs->recursion_count = 1;
@@ -1676,21 +1768,18 @@ void RtlLeaveCriticalSection(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 
   const auto host_cs = GetOrCreateCriticalSection(ks, cs_ptr);
   const std::uint32_t caller_id = XObject::CurrentWaiterThreadId();
+  WaitCoordinator& coord = ks.wait_coordinator();
 
-  bool notify = false;
   {
-    std::scoped_lock lock(host_cs->mutex);
+    std::scoped_lock lock(coord.mutex());
     if (host_cs->owner_thread_id == caller_id && host_cs->recursion_count > 0) {
       --host_cs->recursion_count;
       if (host_cs->recursion_count == 0) {
         host_cs->owner_thread_id = 0U;
-        notify = true;
+        coord.NotifyAllLocked();
       }
       SyncGuestCriticalSectionFields(ks.memory(), cs_ptr, *host_cs);
     }
-  }
-  if (notify) {
-    host_cs->cv.notify_one();
   }
   ReturnStatus(ctx, x_status_success);
 }
@@ -1746,8 +1835,18 @@ void KfLowerIrql(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 void ExInitializeReadWriteLock(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t lock_ptr = ArgGuestAddr(ctx, 0U);
   if (lock_ptr != 0U) {
-    (void)GetOrCreateRwLock(ks, lock_ptr);
-    if (memory::Memory* mem = ks.memory(); mem != nullptr && mem->IsInitialized()) {
+    const auto rw = GetOrCreateRwLock(ks, lock_ptr);
+    WaitCoordinator& coord = ks.wait_coordinator();
+    {
+      std::scoped_lock lock(coord.mutex());
+      rw->exclusive_owner_thread_id = 0U;
+      rw->exclusive_recursion = 0U;
+      rw->total_shared_count = 0U;
+      rw->exclusive_waiters = 0U;
+      rw->shared_owners.clear();
+      coord.NotifyAllLocked();
+    }
+    if (memory::Memory* mem = ks.memory(); IsGuestRangeAllocated(mem, lock_ptr, 16U)) {
       mem->ZeroGuest(lock_ptr, 16U);
     }
   }
@@ -1757,10 +1856,35 @@ void ExInitializeReadWriteLock(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 void ExAcquireReadWriteLockExclusive(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t lock_ptr = ArgGuestAddr(ctx, 0U);
   if (lock_ptr != 0U) {
-    GetOrCreateRwLock(ks, lock_ptr)->lock();
-    if (memory::Memory* mem = ks.memory(); mem != nullptr && mem->IsInitialized()) {
-      mem->Write<std::uint32_t>(lock_ptr, 0x80000001U);
+    const auto rw = GetOrCreateRwLock(ks, lock_ptr);
+    const std::uint32_t caller_id = XObject::CurrentWaiterThreadId();
+    WaitCoordinator& coord = ks.wait_coordinator();
+
+    std::unique_lock lock(coord.mutex());
+    if (rw->exclusive_owner_thread_id == caller_id) {
+      ++rw->exclusive_recursion;
+      SyncGuestRwLockWord(ks.memory(), lock_ptr, *rw);
+      ReturnU32(ctx, 0U);
+      return;
     }
+
+    if (rw->exclusive_owner_thread_id != 0U || rw->total_shared_count > 0U) {
+      ++rw->exclusive_waiters;
+      coord.cv().wait(lock, [&]() noexcept {
+        return (rw->exclusive_owner_thread_id == 0U && rw->total_shared_count == 0U) ||
+               IsWaitStopping(ks);
+      });
+      --rw->exclusive_waiters;
+      if (IsWaitStopping(ks)) {
+        coord.NotifyAllLocked();
+        ReturnU32(ctx, 0U);
+        return;
+      }
+    }
+
+    rw->exclusive_owner_thread_id = caller_id;
+    rw->exclusive_recursion = 1U;
+    SyncGuestRwLockWord(ks.memory(), lock_ptr, *rw);
   }
   ReturnU32(ctx, 0U);
 }
@@ -1768,7 +1892,34 @@ void ExAcquireReadWriteLockExclusive(KernelState& ks, cpu::ppc::PPCContext& ctx)
 void ExAcquireReadWriteLockShared(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t lock_ptr = ArgGuestAddr(ctx, 0U);
   if (lock_ptr != 0U) {
-    GetOrCreateRwLock(ks, lock_ptr)->lock_shared();
+    const auto rw = GetOrCreateRwLock(ks, lock_ptr);
+    const std::uint32_t caller_id = XObject::CurrentWaiterThreadId();
+    WaitCoordinator& coord = ks.wait_coordinator();
+
+    std::unique_lock lock(coord.mutex());
+    if (rw->exclusive_owner_thread_id == caller_id) {
+      ++rw->exclusive_recursion;
+      SyncGuestRwLockWord(ks.memory(), lock_ptr, *rw);
+      ReturnU32(ctx, 0U);
+      return;
+    }
+
+    const bool already_shared = rw->shared_owners.contains(caller_id);
+    if (rw->exclusive_owner_thread_id != 0U || (!already_shared && rw->exclusive_waiters > 0U)) {
+      coord.cv().wait(lock, [&]() noexcept {
+        return (rw->exclusive_owner_thread_id == 0U &&
+                (already_shared || rw->exclusive_waiters == 0U)) ||
+               IsWaitStopping(ks);
+      });
+      if (IsWaitStopping(ks)) {
+        ReturnU32(ctx, 0U);
+        return;
+      }
+    }
+
+    ++rw->shared_owners[caller_id];
+    ++rw->total_shared_count;
+    SyncGuestRwLockWord(ks.memory(), lock_ptr, *rw);
   }
   ReturnU32(ctx, 0U);
 }
@@ -1776,18 +1927,31 @@ void ExAcquireReadWriteLockShared(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 void ExReleaseReadWriteLock(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t lock_ptr = ArgGuestAddr(ctx, 0U);
   if (lock_ptr != 0U) {
-    bool is_exclusive = false;
-    if (memory::Memory* mem = ks.memory(); mem != nullptr && mem->IsInitialized()) {
-      is_exclusive = (mem->Read<std::uint32_t>(lock_ptr) & 0x80000000U) != 0U;
-      if (is_exclusive) {
-        mem->Write<std::uint32_t>(lock_ptr, 0U);
-      }
-    }
     const auto rw = GetOrCreateRwLock(ks, lock_ptr);
-    if (is_exclusive) {
-      rw->unlock();
-    } else {
-      rw->unlock_shared();
+    const std::uint32_t caller_id = XObject::CurrentWaiterThreadId();
+    WaitCoordinator& coord = ks.wait_coordinator();
+
+    std::scoped_lock lock(coord.mutex());
+    if (rw->exclusive_owner_thread_id == caller_id && rw->exclusive_recursion > 0U) {
+      --rw->exclusive_recursion;
+      if (rw->exclusive_recursion == 0U) {
+        rw->exclusive_owner_thread_id = 0U;
+        coord.NotifyAllLocked();
+      }
+      SyncGuestRwLockWord(ks.memory(), lock_ptr, *rw);
+    } else if (const auto it = rw->shared_owners.find(caller_id);
+               it != rw->shared_owners.end() && it->second > 0U) {
+      --it->second;
+      if (it->second == 0U) {
+        rw->shared_owners.erase(it);
+      }
+      if (rw->total_shared_count > 0U) {
+        --rw->total_shared_count;
+      }
+      if (rw->total_shared_count == 0U) {
+        coord.NotifyAllLocked();
+      }
+      SyncGuestRwLockWord(ks.memory(), lock_ptr, *rw);
     }
   }
   ReturnU32(ctx, 0U);
@@ -1994,11 +2158,14 @@ void KeSetCurrentStackPointers(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   if (stack_ptr != 0U) {
     ctx.r[1] = stack_ptr;
   }
-  if (memory::Memory* mem = ks.memory();
-      mem != nullptr && mem->IsInitialized() && thread_ptr != 0U) {
-    // Store stack base/limit into KTHREAD fields (+0x5C / +0x60) when valid.
-    mem->Write<std::uint32_t>(thread_ptr + 0x5CU, stack_base);
-    mem->Write<std::uint32_t>(thread_ptr + 0x60U, stack_limit);
+  if (ObjectRef<XThread> thr = ResolveGuestThreadPtr(ks, thread_ptr); thr) {
+    thr->SetStackPointers(stack_base, stack_limit);
+  } else if (memory::Memory* mem = ks.memory();
+             IsGuestRangeAllocated(mem, thread_ptr, sizeof(GuestKthread))) {
+    mem->Write<std::uint32_t>(
+        thread_ptr + static_cast<std::uint32_t>(offsetof(GuestKthread, stack_base)), stack_base);
+    mem->Write<std::uint32_t>(
+        thread_ptr + static_cast<std::uint32_t>(offsetof(GuestKthread, stack_limit)), stack_limit);
   }
   ReturnBool(ctx, true);
 }
@@ -2006,10 +2173,32 @@ void KeSetCurrentStackPointers(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 void InterlockedFlushSList(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   memory::Memory* mem = ks.memory();
   const std::uint32_t header_ptr = ArgGuestAddr(ctx, 0U);
-  if (mem == nullptr || !mem->IsInitialized() || header_ptr == 0U) {
+  if (!IsGuestRangeAllocated(mem, header_ptr, sizeof(std::uint64_t))) {
     ReturnU32(ctx, 0U);
     return;
   }
+
+  // Standard 8-byte-aligned SLIST_HEADER: lock-free 64-bit CAS directly in guest RAM so HLE
+  // InterlockedFlushSList synchronizes atomically with inline PPC lwarx/stwcx. SList ops.
+  if ((header_ptr & 7U) == 0U) {
+    auto* host_hdr = reinterpret_cast<std::uint64_t*>(mem->TranslateVirtual(header_ptr));
+    std::atomic_ref<std::uint64_t> atomic_hdr(*host_hdr);
+    std::uint64_t expected_raw = atomic_hdr.load(std::memory_order_acquire);
+    while (true) {
+      const std::uint64_t cur_be = base::ByteSwap(expected_raw);
+      const auto head = static_cast<std::uint32_t>(cur_be >> 32U);
+      const auto seq = static_cast<std::uint16_t>(cur_be & 0xFFFFU);
+      const auto new_seq = static_cast<std::uint16_t>(seq + 1U);
+      const std::uint64_t desired_raw = base::ByteSwap(static_cast<std::uint64_t>(new_seq));
+      if (atomic_hdr.compare_exchange_weak(expected_raw, desired_raw, std::memory_order_acq_rel,
+                                           std::memory_order_acquire)) {
+        ReturnU32(ctx, head);
+        return;
+      }
+    }
+  }
+
+  // Misaligned fallback (avoids UB on std::atomic_ref<uint64_t>).
   const auto state = GetXboxkrnlState(ks);
   std::scoped_lock lock(state->sync_mutex);
   const auto head = mem->Read<std::uint32_t>(header_ptr + 0U);
@@ -2023,14 +2212,45 @@ void InterlockedFlushSList(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 void InterlockedPopEntrySList(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   memory::Memory* mem = ks.memory();
   const std::uint32_t header_ptr = ArgGuestAddr(ctx, 0U);
-  if (mem == nullptr || !mem->IsInitialized() || header_ptr == 0U) {
+  if (!IsGuestRangeAllocated(mem, header_ptr, sizeof(std::uint64_t))) {
     ReturnU32(ctx, 0U);
     return;
   }
+
+  if ((header_ptr & 7U) == 0U) {
+    auto* host_hdr = reinterpret_cast<std::uint64_t*>(mem->TranslateVirtual(header_ptr));
+    std::atomic_ref<std::uint64_t> atomic_hdr(*host_hdr);
+    std::uint64_t expected_raw = atomic_hdr.load(std::memory_order_acquire);
+    while (true) {
+      const std::uint64_t cur_be = base::ByteSwap(expected_raw);
+      const auto head = static_cast<std::uint32_t>(cur_be >> 32U);
+      if (head == 0U || !IsGuestRangeAllocated(mem, head, sizeof(std::uint32_t))) {
+        ReturnU32(ctx, 0U);
+        return;
+      }
+      const auto next = mem->Read<std::uint32_t>(head);
+      const auto depth = static_cast<std::uint16_t>((cur_be >> 16U) & 0xFFFFU);
+      const auto seq = static_cast<std::uint16_t>(cur_be & 0xFFFFU);
+      const auto new_depth =
+          (depth > 0U) ? static_cast<std::uint16_t>(depth - 1U) : std::uint16_t{0U};
+      const auto new_seq = static_cast<std::uint16_t>(seq + 1U);
+      const std::uint64_t new_be = (static_cast<std::uint64_t>(next) << 32U) |
+                                   (static_cast<std::uint64_t>(new_depth) << 16U) |
+                                   static_cast<std::uint64_t>(new_seq);
+      const std::uint64_t desired_raw = base::ByteSwap(new_be);
+      if (atomic_hdr.compare_exchange_weak(expected_raw, desired_raw, std::memory_order_acq_rel,
+                                           std::memory_order_acquire)) {
+        ReturnU32(ctx, head);
+        return;
+      }
+    }
+  }
+
+  // Misaligned fallback.
   const auto state = GetXboxkrnlState(ks);
   std::scoped_lock lock(state->sync_mutex);
   const auto head = mem->Read<std::uint32_t>(header_ptr + 0U);
-  if (head == 0U) {
+  if (head == 0U || !IsGuestRangeAllocated(mem, head, sizeof(std::uint32_t))) {
     ReturnU32(ctx, 0U);
     return;
   }

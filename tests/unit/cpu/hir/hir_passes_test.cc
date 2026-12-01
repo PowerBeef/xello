@@ -413,8 +413,7 @@ TEST_CASE("MemorySequenceCombinationPass fuses endian swaps, annotates vlow, and
     CHECK(CountOpcode(b.Module(), Opcode::kBranchFalse) == 0U);
   }
 
-  SECTION(
-      "Big-endian lwarx+bswap+add+bswap+stwcx. fuses endian but does NOT mis-lower to LE LDADDAL") {
+  SECTION("Big-endian lwarx+bswap+add+bswap+stwcx. fuses into kBigEndian kAtomicAdd (BE CASAL)") {
     HIRBuilder b;
     HIRLabel* loop = b.NewLabel("be_add_loop");
     HIRLabel* done = b.NewLabel("done");
@@ -437,17 +436,18 @@ TEST_CASE("MemorySequenceCombinationPass fuses endian swaps, annotates vlow, and
 
     CompilerOptions opts;
     MemorySequenceCombinationPass msc;
+    DeadCodeEliminationPass dce;
     CHECK(msc.Run(b.Module(), opts));
+    dce.Run(b.Module(), opts);
     CHECK(HIRValidator::Validate(b.Module()).valid);
 
     CHECK(CountOpcode(b.Module(), Opcode::kByteSwap) == 0U);
-    CHECK(CountOpcode(b.Module(), Opcode::kAtomicAdd) == 0U);
-    const HIRInstr* ll = FindFirstOpcode(b.Module(), Opcode::kLoadAcquireReserve);
-    const HIRInstr* sc = FindFirstOpcode(b.Module(), Opcode::kStoreReleaseConditional);
-    REQUIRE(ll != nullptr);
-    REQUIRE(sc != nullptr);
-    CHECK(HasMemFlag(static_cast<MemFlags>(ll->flags), MemFlags::kBigEndian));
-    CHECK(HasMemFlag(static_cast<MemFlags>(sc->flags), MemFlags::kBigEndian));
+    CHECK(CountOpcode(b.Module(), Opcode::kAtomicAdd) == 1U);
+    CHECK(CountOpcode(b.Module(), Opcode::kLoadAcquireReserve) == 0U);
+    CHECK(CountOpcode(b.Module(), Opcode::kStoreReleaseConditional) == 0U);
+    const HIRInstr* aadd = FindFirstOpcode(b.Module(), Opcode::kAtomicAdd);
+    REQUIRE(aadd != nullptr);
+    CHECK(HasMemFlag(static_cast<MemFlags>(aadd->flags), MemFlags::kBigEndian));
   }
 
   SECTION("Canonical 2-block CAS loop lowers to kAtomicCompareExchange (FEAT_LSE CASAL)") {

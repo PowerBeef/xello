@@ -7,10 +7,12 @@
 #include "xello/gpu/common/xenos.h"
 
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <span>
 #include <string_view>
 #include <unordered_map>
@@ -49,7 +51,7 @@ inline constexpr std::uint32_t loop_const_base = 0x4908U;
 inline constexpr std::uint32_t loop_const_count = 32U;
 
 // Canonical Xenos R500 register indices (dword indices in [0x0000..0x4FFF]).
-enum class Register : std::uint32_t {
+enum class Register : std::uint16_t {
   // Command Processor (CP) & Scratch MMIO (0x0000..0x0FFF)
   kCpRbBase = 0x01C0U,
   kCpRbCntl = 0x01C1U,
@@ -164,7 +166,7 @@ enum class Register : std::uint32_t {
 }
 
 // Coarse subsystem dirty flags for fast Metal 4 state-delta checks between draws.
-enum class RegisterDirtyFlag : std::uint32_t {
+enum class RegisterDirtyFlag : std::uint16_t {
   kNone = 0U,
   kAluConstants = 1U << 0U,
   kFetchConstants = 1U << 1U,
@@ -904,9 +906,9 @@ struct RbBlendControl {
     raw = xello::base::InsertBits(raw, static_cast<std::uint32_t>(value), 24U, 5U);
   }
   [[nodiscard]] constexpr bool IsBlendEnabled() const noexcept {
-    return !(color_comb_fcn() == BlendOp::kAdd && color_src_blend() == BlendFactor::kOne &&
-             color_dest_blend() == BlendFactor::kZero && alpha_comb_fcn() == BlendOp::kAdd &&
-             alpha_src_blend() == BlendFactor::kOne && alpha_dest_blend() == BlendFactor::kZero);
+    return color_comb_fcn() != BlendOp::kAdd || color_src_blend() != BlendFactor::kOne ||
+           color_dest_blend() != BlendFactor::kZero || alpha_comb_fcn() != BlendOp::kAdd ||
+           alpha_src_blend() != BlendFactor::kOne || alpha_dest_blend() != BlendFactor::kZero;
   }
 };
 
@@ -1205,6 +1207,10 @@ class RegisterFile {
                                        std::uint32_t new_value)>;
 
   RegisterFile();
+  RegisterFile(const RegisterFile&) = delete;
+  RegisterFile& operator=(const RegisterFile&) = delete;
+  RegisterFile(RegisterFile&&) = delete;
+  RegisterFile& operator=(RegisterFile&&) = delete;
 
   void Reset() noexcept;
 
@@ -1226,6 +1232,22 @@ class RegisterFile {
   void WriteRange(std::uint32_t base_index, std::span<const std::uint32_t> values,
                   bool single_register = false);
 
+  template <std::size_t N>
+  struct RegisterSnapshot {
+    std::array<std::uint32_t, N> words{};
+
+    [[nodiscard]] constexpr const std::uint32_t* data() const noexcept { return words.data(); }
+    [[nodiscard]] constexpr std::size_t size() const noexcept { return N; }
+    [[nodiscard]] constexpr std::size_t size_bytes() const noexcept {
+      return N * sizeof(std::uint32_t);
+    }
+    [[nodiscard]] constexpr std::uint32_t operator[](std::size_t i) const noexcept {
+      return words[i];
+    }
+    [[nodiscard]] constexpr auto begin() const noexcept { return words.begin(); }
+    [[nodiscard]] constexpr auto end() const noexcept { return words.end(); }
+  };
+
   // 512 x float4 ALU constants (0..255 VS at 0x4000..0x43FF, 256..511 PS at 0x4400..0x47FF).
   [[nodiscard]] Float4 GetFloat4Constant(std::uint32_t index) const noexcept;
   void SetFloat4Constant(std::uint32_t index, const Float4& value);
@@ -1236,20 +1258,14 @@ class RegisterFile {
     return (index < ps_float4_const_count) ? GetFloat4Constant(vs_float4_const_count + index)
                                            : Float4{};
   }
-  [[nodiscard]] std::span<const std::uint32_t, alu_const_dword_count> AluConstantsRaw()
-      const noexcept {
-    return std::span<const std::uint32_t, alu_const_dword_count>(values_.data() + alu_const_base,
-                                                                 alu_const_dword_count);
+  [[nodiscard]] RegisterSnapshot<alu_const_dword_count> AluConstantsRaw() const noexcept {
+    return SnapshotRange<alu_const_dword_count>(alu_const_base);
   }
-  [[nodiscard]] std::span<const std::uint32_t, vs_float4_const_count * 4U> VsConstantsRaw()
-      const noexcept {
-    return std::span<const std::uint32_t, vs_float4_const_count * 4U>(
-        values_.data() + vs_const_base, vs_float4_const_count * 4U);
+  [[nodiscard]] RegisterSnapshot<vs_float4_const_count * 4U> VsConstantsRaw() const noexcept {
+    return SnapshotRange<vs_float4_const_count * 4U>(vs_const_base);
   }
-  [[nodiscard]] std::span<const std::uint32_t, ps_float4_const_count * 4U> PsConstantsRaw()
-      const noexcept {
-    return std::span<const std::uint32_t, ps_float4_const_count * 4U>(
-        values_.data() + ps_const_base, ps_float4_const_count * 4U);
+  [[nodiscard]] RegisterSnapshot<ps_float4_const_count * 4U> PsConstantsRaw() const noexcept {
+    return SnapshotRange<ps_float4_const_count * 4U>(ps_const_base);
   }
 
   // 8 x uint32_t boolean constant words = 256 booleans (0x4900..0x4907).
@@ -1257,18 +1273,15 @@ class RegisterFile {
   void SetBoolWord(std::uint32_t word_index, std::uint32_t value);
   [[nodiscard]] bool GetBoolConstant(std::uint32_t bit_index) const noexcept;
   void SetBoolConstant(std::uint32_t bit_index, bool value);
-  [[nodiscard]] std::span<const std::uint32_t, bool_const_word_count> BoolWordsRaw()
-      const noexcept {
-    return std::span<const std::uint32_t, bool_const_word_count>(values_.data() + bool_const_base,
-                                                                 bool_const_word_count);
+  [[nodiscard]] RegisterSnapshot<bool_const_word_count> BoolWordsRaw() const noexcept {
+    return SnapshotRange<bool_const_word_count>(bool_const_base);
   }
 
   // 32 loop constants (0x4908..0x4927).
   [[nodiscard]] LoopConstant GetLoopConstant(std::uint32_t index) const noexcept;
   void SetLoopConstant(std::uint32_t index, std::uint32_t value);
-  [[nodiscard]] std::span<const std::uint32_t, loop_const_count> LoopConstantsRaw() const noexcept {
-    return std::span<const std::uint32_t, loop_const_count>(values_.data() + loop_const_base,
-                                                            loop_const_count);
+  [[nodiscard]] RegisterSnapshot<loop_const_count> LoopConstantsRaw() const noexcept {
+    return SnapshotRange<loop_const_count>(loop_const_base);
   }
 
   // 32 texture fetch constants (6 dwords each) & 96 vertex fetch constants (2 dwords each)
@@ -1277,10 +1290,8 @@ class RegisterFile {
   void SetTextureFetchConstant(std::uint32_t slot, const TextureFetchConstant& constant);
   [[nodiscard]] VertexFetchConstant GetVertexFetchConstant(std::uint32_t slot) const noexcept;
   void SetVertexFetchConstant(std::uint32_t slot, const VertexFetchConstant& constant);
-  [[nodiscard]] std::span<const std::uint32_t, fetch_const_dword_count> FetchConstantsRaw()
-      const noexcept {
-    return std::span<const std::uint32_t, fetch_const_dword_count>(
-        values_.data() + fetch_const_base, fetch_const_dword_count);
+  [[nodiscard]] RegisterSnapshot<fetch_const_dword_count> FetchConstantsRaw() const noexcept {
+    return SnapshotRange<fetch_const_dword_count>(fetch_const_base);
   }
 
   // Typed hardware register accessors.
@@ -1397,22 +1408,23 @@ class RegisterFile {
     return ReadFloat(Register::kPaSuPolyOffsetBackOffset);
   }
 
-  // Dirty-state tracking.
-  [[nodiscard]] std::uint32_t dirty_flags() const noexcept { return dirty_flags_; }
+  // Dirty-state tracking (thread-safe for concurrent MMIO and CP worker access).
+  [[nodiscard]] std::uint32_t dirty_flags() const noexcept {
+    return dirty_flags_.load(std::memory_order_acquire);
+  }
   [[nodiscard]] bool HasDirty(RegisterDirtyFlag flag) const noexcept {
-    return (dirty_flags_ & static_cast<std::uint32_t>(flag)) != 0U;
+    return (dirty_flags_.load(std::memory_order_acquire) & static_cast<std::uint32_t>(flag)) != 0U;
   }
   void ClearDirtyFlags(
       std::uint32_t mask = static_cast<std::uint32_t>(RegisterDirtyFlag::kAll)) noexcept {
-    dirty_flags_ &= ~mask;
+    dirty_flags_.fetch_and(~mask, std::memory_order_acq_rel);
   }
   [[nodiscard]] std::uint32_t ConsumeDirtyFlags() noexcept {
-    const std::uint32_t flags = dirty_flags_;
-    dirty_flags_ = 0U;
-    return flags;
+    return dirty_flags_.exchange(0U, std::memory_order_acq_rel);
   }
   void MarkAllDirty() noexcept {
-    dirty_flags_ = static_cast<std::uint32_t>(RegisterDirtyFlag::kAll);
+    dirty_flags_.store(static_cast<std::uint32_t>(RegisterDirtyFlag::kAll),
+                       std::memory_order_release);
   }
 
   [[nodiscard]] bool IsRegisterDirty(std::uint32_t reg_index) const noexcept;
@@ -1429,16 +1441,28 @@ class RegisterFile {
   void ClearAllWriteHooks();
   void SetGlobalWriteObserver(WriteHook observer);
 
-  [[nodiscard]] std::span<const std::uint32_t, register_file_size> raw_values() const noexcept {
+  [[nodiscard]] std::span<const std::atomic<std::uint32_t>, register_file_size> raw_values()
+      const noexcept {
     return values_;
   }
 
  private:
+  template <std::size_t N>
+  [[nodiscard]] RegisterSnapshot<N> SnapshotRange(std::uint32_t base_index) const noexcept {
+    RegisterSnapshot<N> out{};
+    for (std::size_t i = 0U; i < N; ++i) {
+      out.words[i] = values_[base_index + i].load(std::memory_order_relaxed);
+    }
+    return out;
+  }
+
   static constexpr std::size_t dirty_word_count = register_file_size / 64U;
 
-  std::array<std::uint32_t, register_file_size> values_{};
-  std::array<std::uint64_t, dirty_word_count> reg_dirty_bits_{};
-  std::uint32_t dirty_flags_ = 0U;
+  std::array<std::atomic<std::uint32_t>, register_file_size> values_{};
+  std::array<std::atomic<std::uint64_t>, dirty_word_count> reg_dirty_bits_{};
+  std::atomic<std::uint32_t> dirty_flags_{0U};
+  std::atomic<bool> has_hooks_{false};
+  mutable std::mutex hooks_mutex_;
   std::unordered_map<std::uint32_t, WriteHook> write_hooks_;
   WriteHook global_observer_;
 };

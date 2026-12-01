@@ -5,4 +5,5 @@
 
 target_sources(xello-tests PRIVATE
   aot_cache_test.cc
+  aot_hardening_test.cc
 )

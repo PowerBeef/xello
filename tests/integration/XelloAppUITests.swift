@@ -271,7 +271,7 @@ nonisolated final class XelloAppUITests: XCTestCase {
       XCTAssertNotNil(container)
       if let glassContainer = container as? NSGlassEffectContainerView {
         if let glassView = glassContainer.contentView?.subviews.first as? NSGlassEffectView {
-          XCTAssertTrue(glassView.effectIsInteractive)
+          XCTAssertFalse(glassView.effectIsInteractive)
           XCTAssertNotNil(glassView.contentView)
         }
       }
@@ -332,8 +332,10 @@ nonisolated final class XelloAppUITests: XCTestCase {
 
     session.updateEdramMode(.tierB)
     XCTAssertEqual(session.preferences.edramMode, .tierB)
+    XCTAssertEqual(session.bridgeEdramMode, .tierB)
     session.updateEdramMode(.auto)
     XCTAssertEqual(session.preferences.edramMode, .auto)
+    XCTAssertEqual(session.bridgeEdramMode, .auto)
 
     session.updateAudioForceStereo(true)
     XCTAssertTrue(session.audioTelemetry.forceStereo)
@@ -345,11 +347,6 @@ nonisolated final class XelloAppUITests: XCTestCase {
     session.updateAudioMuted(false)
     XCTAssertFalse(session.audioTelemetry.muted)
 
-    // Keyboard forwarding & cache clear round-trips.
-    session.forwardKeyEvent(macKeyCode: 0x06, pressed: true)
-    session.forwardKeyEvent(macKeyCode: 0x06, pressed: false)
-    session.clearCaches(aot: false, shaders: false)
-
     let validGuideStates: [GuideButtonActionState] = [
       .unknown,
       .systemDefault,
@@ -357,6 +354,52 @@ nonisolated final class XelloAppUITests: XCTestCase {
       .disabled,
     ]
     XCTAssertTrue(validGuideStates.contains(session.guideButtonAction))
+  }
+
+  @MainActor
+  func testHardeningSettingsAndPlaytestBridgeRoundTrips() throws {
+    let capabilities = try HardwareCheck.probe()
+    let prefs = makeIsolatedPreferences()
+    let session = EmulatorSession(
+      probeResult: .success(capabilities),
+      preferences: prefs,
+      autoStartTelemetry: false
+    )
+    defer { session.shutdownSynchronously() }
+
+    session.updateResolutionScale(.scale2x)
+    XCTAssertEqual(session.preferences.resolutionScale, .scale2x)
+    XCTAssertEqual(session.bridgeResolutionScale, .scale2x)
+    session.updateResolutionScale(.scale1x)
+    XCTAssertEqual(session.bridgeResolutionScale, .scale1x)
+
+    session.updateRumbleEnabled(false)
+    XCTAssertFalse(session.preferences.rumbleEnabled)
+    XCTAssertFalse(session.bridgeRumbleEnabled)
+    XCTAssertFalse(session.inputTelemetry.rumbleEnabled)
+    session.updateRumbleEnabled(true)
+    XCTAssertTrue(session.bridgeRumbleEnabled)
+
+    session.updateAotCacheEnabled(false)
+    XCTAssertFalse(session.preferences.aotCacheEnabled)
+    XCTAssertFalse(session.bridgeAotCacheEnabled)
+    session.updateAotCacheEnabled(true)
+    XCTAssertTrue(session.bridgeAotCacheEnabled)
+
+    session.updateShaderCacheEnabled(false)
+    XCTAssertFalse(session.preferences.shaderCacheEnabled)
+    XCTAssertFalse(session.bridgeShaderCacheEnabled)
+    session.updateShaderCacheEnabled(true)
+    XCTAssertTrue(session.bridgeShaderCacheEnabled)
+
+    session.forwardKeyEvent(macKeyCode: 0x06, pressed: true)
+    session.forwardKeyEvent(macKeyCode: 0x06, pressed: false)
+    session.resetKeyboardState()
+    var pad = XelloVirtualGamepad()
+    pad.buttons = 0x1000
+    XCTAssertTrue(session.setVirtualGamepad(userIndex: 0, gamepad: pad))
+    XCTAssertTrue(session.clearVirtualGamepad(userIndex: 0))
+    session.clearCaches(aot: false, shaders: false)
   }
 
   @MainActor
@@ -368,17 +411,23 @@ nonisolated final class XelloAppUITests: XCTestCase {
       preferences: prefs,
       autoStartTelemetry: false
     )
-    defer { session.shutdown() }
+    defer { session.shutdownSynchronously() }
 
     for mode in [ReadbackMode.none, .fast, .full, .auto] {
       session.updateReadbackMode(mode)
       XCTAssertEqual(session.preferences.readbackMode, mode)
+      XCTAssertEqual(session.bridgeReadbackMode, mode)
     }
 
     session.updateLicenseMask(.trial)
     XCTAssertEqual(session.preferences.licenseMask, .trial)
+    XCTAssertEqual(session.bridgeLicenseMask, LicenseMaskOption.trial.rawValue)
     session.updateLicenseMask(.fullRetail)
     XCTAssertEqual(session.preferences.licenseMask, .fullRetail)
+    XCTAssertEqual(session.bridgeLicenseMask, LicenseMaskOption.fullRetail.rawValue)
+
+    session.selectedXexByGameID["584D0009"] = "modes/coop.xex"
+    XCTAssertEqual(session.selectedXexByGameID["584D0009"], "modes/coop.xex")
 
     let empty = XelloEngineHandle.inspectPackageExecutables(at: "/nonexistent/package")
     XCTAssertTrue(empty.isEmpty)
@@ -393,5 +442,52 @@ nonisolated final class XelloAppUITests: XCTestCase {
     XCTAssertEqual(AccessibilityID.settingsReadbackModePicker, "settings.readbackModePicker")
     XCTAssertEqual(AccessibilityID.settingsLicenseMaskPicker, "settings.licenseMaskPicker")
     XCTAssertEqual(AccessibilityID.libraryXexPicker, "library.xexPicker")
+    XCTAssertEqual(AccessibilityID.settingsPaneGraphics, "settings.pane.graphics")
+    XCTAssertEqual(AccessibilityID.settingsPaneAudio, "settings.pane.audio")
+    XCTAssertEqual(AccessibilityID.settingsPaneInput, "settings.pane.input")
+    XCTAssertEqual(AccessibilityID.settingsPaneSystem, "settings.pane.system")
+  }
+}
+
+extension XelloAppUITests {
+  @MainActor
+  func testEmulatorSessionRawArcDeinitWithoutShutdownHasZeroRetainCycles() throws {
+    let capabilities = try HardwareCheck.probe()
+    weak var weakSession: EmulatorSession?
+    autoreleasepool {
+      let prefs = makeIsolatedPreferences()
+      let session = EmulatorSession(
+        probeResult: .success(capabilities),
+        preferences: prefs,
+        autoStartTelemetry: false
+      )
+      weakSession = session
+      session.updateRumbleEnabled(false)
+      session.updateRumbleEnabled(true)
+    }
+    XCTAssertNil(weakSession, "Raw ARC deinit must tear down cleanly with zero UAF or cycles.")
+  }
+
+  func testScannerDeduplicatesOverlappingFoldersAndSymlinks() async throws {
+    let root = try makeTempDirectory(name: "dedup")
+    let sub = root.appendingPathComponent("Sub", isDirectory: true)
+    try FileManager.default.createDirectory(at: sub, withIntermediateDirectories: true)
+    let corrupt = sub.appendingPathComponent("dup_disc.iso")
+    try Data("INVALID_ISO".utf8).write(to: corrupt)
+    let symlinkLoop = sub.appendingPathComponent("loop_to_root")
+    try? FileManager.default.createSymbolicLink(at: symlinkLoop, withDestinationURL: root)
+
+    let scanner = GameLibraryScanner()
+    let result = await scanner.scanFolders(
+      [root.path, sub.path],
+      bundledProfilesDir: nil,
+      userProfilesDir: root.appendingPathComponent("profiles").path,
+      lastPlayedDates: [:]
+    )
+    XCTAssertEqual(
+      result.errors.count,
+      1,
+      "Overlapping folders and symlink cycles must deduplicate identical files to 1 candidate."
+    )
   }
 }

@@ -9,13 +9,16 @@
 #include "xello/kernel/xevent.h"
 #include "xello/kernel/xex_headers.h"
 #include "xello/kernel/xnotify_listener.h"
+#include "xello/kernel/xthread.h"
 
 #include "xam_internal.h"
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -31,6 +34,159 @@ namespace {
 // is automatically torn down during KernelState::Shutdown() while VFS and Memory are still live.
 constexpr std::uint32_t xam_state_anchor_key = 0xFFFFFFFCU;
 constexpr std::uint32_t x_e_out_of_memory = 0x8007000EU;
+constexpr std::size_t max_xam_task_workers = 4U;
+constexpr std::uint32_t xam_task_worker_stack_size = 128U * 1024U;
+
+// Bounded PASSIVE_LEVEL worker pool backing XamTaskSchedule and non-XThread CompleteOverlapped
+// fallbacks so blocking XAM tasks never run at DISPATCH_LEVEL or starve DpcDispatcher.
+class XamTaskWorkerPool {
+ public:
+  struct TaskItem {
+    std::uint32_t callback = 0U;
+    std::uint32_t arg1 = 0U;
+    std::uint32_t arg2 = 0U;
+    std::uint32_t arg3 = 0U;
+    std::uint32_t arg4 = 0U;
+    ObjectRef<detail::XamTaskObject> task_obj;
+  };
+
+  explicit XamTaskWorkerPool(KernelState* kernel_state) noexcept : kernel_state_(kernel_state) {}
+
+  ~XamTaskWorkerPool() { Shutdown(); }
+
+  XamTaskWorkerPool(const XamTaskWorkerPool&) = delete;
+  XamTaskWorkerPool& operator=(const XamTaskWorkerPool&) = delete;
+
+  bool Enqueue(TaskItem item) {
+    if (kernel_state_ == nullptr || item.callback == 0U || kernel_state_->IsShuttingDown() ||
+        kernel_state_->IsTitleTerminationRequested()) {
+      return false;
+    }
+
+    {
+      std::scoped_lock lock(mutex_);
+      if (stop_requested_) {
+        return false;
+      }
+      queue_.push_back(std::move(item));
+      if (idle_workers_ == 0U && workers_.size() < max_xam_task_workers) {
+        const std::string worker_name = "xello-xam-worker-" + std::to_string(workers_.size());
+        auto worker = MakeObject<XHostThread>(
+            kernel_state_, worker_name,
+            [this](XHostThread& self) -> std::uint32_t {
+              WorkerLoop(self);
+              return 0U;
+            },
+            xam_task_worker_stack_size, 0U);
+        if (worker->Create(/*register_in_kernel=*/false)) {
+          workers_.push_back(std::move(worker));
+        } else if (workers_.empty()) {
+          queue_.pop_back();
+          return false;
+        }
+      }
+    }
+    cv_.notify_one();
+    return true;
+  }
+
+  void Shutdown() {
+    std::deque<TaskItem> dropped;
+    std::vector<ObjectRef<detail::XamTaskObject>> running;
+    std::vector<ObjectRef<XHostThread>> to_join;
+    {
+      std::scoped_lock lock(mutex_);
+      stop_requested_ = true;
+      dropped.swap(queue_);
+      running.swap(active_tasks_);
+      to_join.swap(workers_);
+    }
+
+    for (const TaskItem& item : dropped) {
+      if (item.task_obj) {
+        item.task_obj->RequestCancel();
+      }
+    }
+    for (const ObjectRef<detail::XamTaskObject>& task : running) {
+      if (task) {
+        task->RequestCancel();
+      }
+    }
+
+    cv_.notify_all();
+    if (kernel_state_ != nullptr) {
+      kernel_state_->wait_coordinator().NotifyAll();
+    }
+
+    for (const ObjectRef<XHostThread>& worker : to_join) {
+      if (worker) {
+        worker->Terminate(0U);
+      }
+    }
+    for (const ObjectRef<XHostThread>& worker : to_join) {
+      if (worker) {
+        worker->Join();
+        worker->CleanupGuestResources();
+      }
+    }
+    dropped.clear();
+    running.clear();
+    to_join.clear();
+  }
+
+ private:
+  void WorkerLoop(XHostThread& host_thread) {
+    while (true) {
+      TaskItem item{};
+      {
+        std::unique_lock lock(mutex_);
+        ++idle_workers_;
+        cv_.wait(lock, [this]() { return stop_requested_ || !queue_.empty(); });
+        --idle_workers_;
+        if (stop_requested_) {
+          return;
+        }
+        item = std::move(queue_.front());
+        queue_.pop_front();
+        if (item.task_obj) {
+          active_tasks_.push_back(item.task_obj);
+        }
+      }
+
+      const bool should_run = kernel_state_ != nullptr && !kernel_state_->IsShuttingDown() &&
+                              !kernel_state_->IsTitleTerminationRequested() &&
+                              (!item.task_obj || !item.task_obj->IsCancelled());
+      if (should_run) {
+        // Explicitly execute at PASSIVE_LEVEL (dpc_active = 0, current_irql = 0).
+        if (host_thread.kpcr_guest_addr() != 0U && kernel_state_->memory() != nullptr &&
+            kernel_state_->memory()->IsInitialized()) {
+          auto* kpcr = reinterpret_cast<GuestKpcr*>(
+              kernel_state_->memory()->TranslateVirtual(host_thread.kpcr_guest_addr()));
+          kpcr->dpc_active = 0U;
+          kpcr->current_irql = 0U;
+        }
+        (void)host_thread.ExecuteGuestCallback(item.callback, item.arg1, item.arg2, item.arg3,
+                                               item.arg4);
+      }
+
+      if (item.task_obj) {
+        std::scoped_lock lock(mutex_);
+        std::erase_if(active_tasks_, [&item](const ObjectRef<detail::XamTaskObject>& active) {
+          return active.Get() == item.task_obj.Get();
+        });
+      }
+    }
+  }
+
+  KernelState* kernel_state_ = nullptr;
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  std::deque<TaskItem> queue_;
+  std::vector<ObjectRef<detail::XamTaskObject>> active_tasks_;
+  std::vector<ObjectRef<XHostThread>> workers_;
+  std::size_t idle_workers_ = 0U;
+  bool stop_requested_ = false;
+};
 
 std::mutex& XamRegistryMutex() noexcept {
   static std::mutex m;
@@ -40,6 +196,26 @@ std::mutex& XamRegistryMutex() noexcept {
 std::unordered_map<const KernelState*, std::shared_ptr<XamState>>& XamRegistry() noexcept {
   static std::unordered_map<const KernelState*, std::shared_ptr<XamState>> map;
   return map;
+}
+
+std::unordered_map<const XamState*, std::shared_ptr<XamTaskWorkerPool>>&
+XamTaskPoolRegistry() noexcept {
+  static std::unordered_map<const XamState*, std::shared_ptr<XamTaskWorkerPool>> map;
+  return map;
+}
+
+std::shared_ptr<XamTaskWorkerPool> GetOrCreateXamTaskPool(KernelState& ks) {
+  XamState& xam = GetXamState(ks);
+  std::scoped_lock lock(XamRegistryMutex());
+  const auto reg_it = XamRegistry().find(&ks);
+  if (reg_it == XamRegistry().end() || reg_it->second.get() != &xam) {
+    return {};
+  }
+  auto& pool = XamTaskPoolRegistry()[&xam];
+  if (!pool) {
+    pool = std::make_shared<XamTaskWorkerPool>(&ks);
+  }
+  return pool;
 }
 
 class XamStateAnchor final : public XObject {
@@ -416,7 +592,7 @@ void XGetOverlappedExtendedError_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx
   }
   GuestXamOverlapped ov{};
   ks.memory()->CopyFromGuest(&ov, overlapped_ptr, sizeof(ov));
-  ReturnU32(ctx, ov.extended_error.Value());
+  ReturnHResult(ctx, ov.extended_error.Value());
 }
 
 // Ordinal 0x01EA (490): XamAlloc(flags, size, out_ptr)
@@ -434,7 +610,7 @@ void XamAlloc_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t addr = ks.AllocateKernelMemory(alloc_size, 16U);
   if (addr == 0U) {
     ks.memory()->Write<std::uint32_t>(out_ptr, 0U);
-    ReturnU32(ctx, x_e_out_of_memory);
+    ReturnHResult(ctx, x_e_out_of_memory);
     return;
   }
   ks.memory()->Write<std::uint32_t>(out_ptr, addr);
@@ -469,7 +645,7 @@ void XamGetExecutionId_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   if (exec_addr == 0U) {
     exec_addr = ks.AllocateKernelMemory(sizeof(Xex2RawExecutionInfo), 16U);
     if (exec_addr == 0U) {
-      ReturnU32(ctx, x_e_out_of_memory);
+      ReturnHResult(ctx, x_e_out_of_memory);
       return;
     }
     xam.set_cached_execution_id_guest_ptr(exec_addr);
@@ -680,7 +856,16 @@ void XamTaskSchedule_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     ks.memory()->Write<std::uint32_t>(out_handle_ptr, handle);
   }
   if (callback_ptr != 0U && ks.a64_backend() != nullptr) {
-    ks.QueueDpc(callback_ptr, param_ptr, handle, 0U, 0U);
+    if (const auto pool = GetOrCreateXamTaskPool(ks); pool) {
+      (void)pool->Enqueue(XamTaskWorkerPool::TaskItem{
+          .callback = callback_ptr,
+          .arg1 = param_ptr,
+          .arg2 = handle,
+          .arg3 = 0U,
+          .arg4 = 0U,
+          .task_obj = task,
+      });
+    }
   }
   ReturnU32(ctx, x_error_success);
 }
@@ -759,6 +944,17 @@ XamState::~XamState() {
 void XamState::Shutdown() {
   if (shut_down_.exchange(true, std::memory_order_acq_rel)) {
     return;
+  }
+  std::shared_ptr<XamTaskWorkerPool> task_pool;
+  {
+    std::scoped_lock lock(XamRegistryMutex());
+    if (const auto it = XamTaskPoolRegistry().find(this); it != XamTaskPoolRegistry().end()) {
+      task_pool = std::move(it->second);
+      XamTaskPoolRegistry().erase(it);
+    }
+  }
+  if (task_pool) {
+    task_pool->Shutdown();
   }
   content_manager_.Shutdown();
 }
@@ -843,8 +1039,20 @@ void CompleteOverlapped(KernelState& ks, std::uint32_t overlapped_guest_ptr, std
 
   const std::uint32_t completion_routine = ov.completion_routine.Value();
   if (completion_routine != 0U && ks.a64_backend() != nullptr) {
-    ks.QueueDpc(completion_routine, result, length, overlapped_guest_ptr,
-                ov.completion_context.Value());
+    if (XThread* cur = XThread::GetCurrentThread(); cur != nullptr && !cur->is_terminated()) {
+      // Queue XOVERLAPPED_COMPLETION_ROUTINE as a user APC on the submitting XThread.
+      cur->EnqueueApc(completion_routine, result, length, overlapped_guest_ptr);
+    } else if (const auto pool = GetOrCreateXamTaskPool(ks); pool) {
+      // Non-XThread fallback: dispatch on PASSIVE_LEVEL XAM worker instead of DpcDispatcher.
+      (void)pool->Enqueue(XamTaskWorkerPool::TaskItem{
+          .callback = completion_routine,
+          .arg1 = result,
+          .arg2 = length,
+          .arg3 = overlapped_guest_ptr,
+          .arg4 = ov.completion_context.Value(),
+          .task_obj = {},
+      });
+    }
   }
 }
 
@@ -862,6 +1070,24 @@ XamState* FindXamState(const KernelState& ks) {
   std::scoped_lock lock(XamRegistryMutex());
   const auto it = XamRegistry().find(&ks);
   return (it != XamRegistry().end()) ? it->second.get() : nullptr;
+}
+
+void StopXamTasks(KernelState& ks) {
+  std::shared_ptr<XamTaskWorkerPool> pool;
+  {
+    std::scoped_lock lock(XamRegistryMutex());
+    if (const auto xam_it = XamRegistry().find(&ks);
+        xam_it != XamRegistry().end() && xam_it->second) {
+      if (const auto pool_it = XamTaskPoolRegistry().find(xam_it->second.get());
+          pool_it != XamTaskPoolRegistry().end()) {
+        pool = std::move(pool_it->second);
+        XamTaskPoolRegistry().erase(pool_it);
+      }
+    }
+  }
+  if (pool) {
+    pool->Shutdown();
+  }
 }
 
 void ShutdownXam(KernelState& ks) {

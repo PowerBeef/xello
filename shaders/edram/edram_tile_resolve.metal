@@ -115,8 +115,8 @@ inline uint xenos_swap_u32(uint v, uint endian) {
     case 1u:  // k8in16
       return ((v & 0x00FF00FFu) << 8u) | ((v >> 8u) & 0x00FF00FFu);
     case 2u:  // k8in32
-      return ((v & 0x000000FFu) << 24u) | ((v & 0x0000FF00u) << 8u) |
-             ((v >> 8u) & 0x0000FF00u) | ((v >> 24u) & 0x000000FFu);
+      return ((v & 0x000000FFu) << 24u) | ((v & 0x0000FF00u) << 8u) | ((v >> 8u) & 0x0000FF00u) |
+             ((v >> 24u) & 0x000000FFu);
     case 3u:  // k16in32
       return (v << 16u) | (v >> 16u);
     default:  // kNone
@@ -137,8 +137,8 @@ inline ushort xenos_swap_u16(ushort v, uint endian) {
 inline uint xenos_tiled_offset_2d_outer(uint y, uint width_aligned, uint log2_bpp) {
   const uint macro = ((y >> 5u) * (width_aligned >> 5u)) << (log2_bpp + 7u);
   const uint micro_y = ((y & 6u) << 2u) << log2_bpp;
-  return macro + ((micro_y & ~15u) << 1u) + (micro_y & 15u) +
-         ((y & 8u) << (3u + log2_bpp)) + ((y & 1u) << 4u);
+  return macro + ((micro_y & ~15u) << 1u) + (micro_y & 15u) + ((y & 8u) << (3u + log2_bpp)) +
+         ((y & 1u) << 4u);
 }
 
 inline uint xenos_tiled_offset_2d_inner(uint x, uint y, uint log2_bpp, uint outer) {
@@ -146,8 +146,8 @@ inline uint xenos_tiled_offset_2d_inner(uint x, uint y, uint log2_bpp, uint oute
   const uint micro_x = (x & 7u) << log2_bpp;
   const uint offset = outer + macro_x + ((micro_x & ~15u) << 1u) + (micro_x & 15u);
   const uint bank = ((((y & 8u) >> 2u) + (x >> 3u)) & 3u) << 6u;
-  const uint byte_off = ((offset & ~511u) << 3u) + ((offset & 448u) << 2u) +
-                        (offset & 63u) + ((y & 16u) << 7u) + bank;
+  const uint byte_off = ((offset & ~511u) << 3u) + ((offset & 448u) << 2u) + (offset & 63u) +
+                        ((y & 16u) << 7u) + bank;
   return byte_off >> log2_bpp;
 }
 
@@ -396,8 +396,8 @@ inline void xenos_pack_and_store_color(float4 color, uint dest_x, uint dest_y,
     case kFmt8_A:
     case kFmt8_B: {
       const float ch = (params.dest_format == kFmt8_A) ? c.a : c.r;
-      const uchar b = is_signed ? uchar(xenos_pack_snorm(ch, 127, 0xFFu))
-                                : uchar(xenos_pack_unorm(ch, 255u));
+      const uchar b =
+          is_signed ? uchar(xenos_pack_snorm(ch, 127, 0xFFu)) : uchar(xenos_pack_unorm(ch, 255u));
       xenos_store_u8(guest_ram, byte_off, b, params.endian);
       break;
     }
@@ -482,10 +482,8 @@ inline void xenos_pack_and_store_color(float4 color, uint dest_x, uint dest_y,
     }
 
     case kFmt10_11_11: {
-      const uint r =
-          is_signed ? xenos_pack_snorm(c.r, 1023, 0x7FFu) : xenos_pack_unorm(c.r, 2047u);
-      const uint g =
-          is_signed ? xenos_pack_snorm(c.g, 1023, 0x7FFu) : xenos_pack_unorm(c.g, 2047u);
+      const uint r = is_signed ? xenos_pack_snorm(c.r, 1023, 0x7FFu) : xenos_pack_unorm(c.r, 2047u);
+      const uint g = is_signed ? xenos_pack_snorm(c.g, 1023, 0x7FFu) : xenos_pack_unorm(c.g, 2047u);
       const uint b = is_signed ? xenos_pack_snorm(c.b, 511, 0x3FFu) : xenos_pack_unorm(c.b, 1023u);
       xenos_store_u32(guest_ram, byte_off, r | (g << 11u) | (b << 22u), params.endian);
       break;
@@ -493,24 +491,22 @@ inline void xenos_pack_and_store_color(float4 color, uint dest_x, uint dest_y,
 
     case kFmt11_11_10: {
       const uint r = is_signed ? xenos_pack_snorm(c.r, 511, 0x3FFu) : xenos_pack_unorm(c.r, 1023u);
-      const uint g =
-          is_signed ? xenos_pack_snorm(c.g, 1023, 0x7FFu) : xenos_pack_unorm(c.g, 2047u);
-      const uint b =
-          is_signed ? xenos_pack_snorm(c.b, 1023, 0x7FFu) : xenos_pack_unorm(c.b, 2047u);
+      const uint g = is_signed ? xenos_pack_snorm(c.g, 1023, 0x7FFu) : xenos_pack_unorm(c.g, 2047u);
+      const uint b = is_signed ? xenos_pack_snorm(c.b, 1023, 0x7FFu) : xenos_pack_unorm(c.b, 2047u);
       xenos_store_u32(guest_ram, byte_off, r | (g << 10u) | (b << 21u), params.endian);
       break;
     }
 
     case kFmt16_16:
     case kFmt16_16_Expand: {
-      const uint r = (params.dest_format == kFmt16_16_Expand || is_expand32)
-                         ? uint(xenos_pack_expand16(c.r))
-                         : (is_signed ? xenos_pack_snorm(c.r, 32767, 0xFFFFu)
-                                      : xenos_pack_unorm(c.r, 65535u));
-      const uint g = (params.dest_format == kFmt16_16_Expand || is_expand32)
-                         ? uint(xenos_pack_expand16(c.g))
-                         : (is_signed ? xenos_pack_snorm(c.g, 32767, 0xFFFFu)
-                                      : xenos_pack_unorm(c.g, 65535u));
+      const uint r =
+          (params.dest_format == kFmt16_16_Expand || is_expand32)
+              ? uint(xenos_pack_expand16(c.r))
+              : (is_signed ? xenos_pack_snorm(c.r, 32767, 0xFFFFu) : xenos_pack_unorm(c.r, 65535u));
+      const uint g =
+          (params.dest_format == kFmt16_16_Expand || is_expand32)
+              ? uint(xenos_pack_expand16(c.g))
+              : (is_signed ? xenos_pack_snorm(c.g, 32767, 0xFFFFu) : xenos_pack_unorm(c.g, 65535u));
       xenos_store_u32(guest_ram, byte_off, r | (g << 16u), params.endian);
       break;
     }
@@ -583,8 +579,8 @@ inline void xenos_pack_and_store_color(float4 color, uint dest_x, uint dest_y,
 }
 
 template <typename TileColorT>
-inline float4 xenos_read_tile_msaa_sample(imageblock<TileColorT, imageblock_layout_implicit> img_blk,
-                                          ushort2 tid, uint sample_select) {
+inline float4 xenos_read_tile_msaa_sample(
+    imageblock<TileColorT, imageblock_layout_implicit> img_blk, ushort2 tid, uint sample_select) {
   const ushort num_samples = max(ushort(1), img_blk.get_num_samples());
   const ushort max_idx = ushort(num_samples - 1u);
 
@@ -705,37 +701,29 @@ struct EdramTileColor3 {
 
 kernel void edram_tile_resolve_color(
     imageblock<EdramTileColor0, imageblock_layout_implicit> img_blk,
-    ushort2 tid [[thread_position_in_threadgroup]],
-    ushort2 gid [[thread_position_in_grid]],
-    constant EdramTileResolveParams& params [[buffer(0)]],
-    device uint* guest_ram [[buffer(1)]]) {
+    ushort2 tid [[thread_position_in_threadgroup]], ushort2 gid [[thread_position_in_grid]],
+    constant EdramTileResolveParams& params [[buffer(0)]], device uint* guest_ram [[buffer(1)]]) {
   xenos_tile_resolve_impl(img_blk, tid, gid, params, guest_ram);
 }
 
 kernel void edram_tile_resolve_color_rt1(
     imageblock<EdramTileColor1, imageblock_layout_implicit> img_blk,
-    ushort2 tid [[thread_position_in_threadgroup]],
-    ushort2 gid [[thread_position_in_grid]],
-    constant EdramTileResolveParams& params [[buffer(0)]],
-    device uint* guest_ram [[buffer(1)]]) {
+    ushort2 tid [[thread_position_in_threadgroup]], ushort2 gid [[thread_position_in_grid]],
+    constant EdramTileResolveParams& params [[buffer(0)]], device uint* guest_ram [[buffer(1)]]) {
   xenos_tile_resolve_impl(img_blk, tid, gid, params, guest_ram);
 }
 
 kernel void edram_tile_resolve_color_rt2(
     imageblock<EdramTileColor2, imageblock_layout_implicit> img_blk,
-    ushort2 tid [[thread_position_in_threadgroup]],
-    ushort2 gid [[thread_position_in_grid]],
-    constant EdramTileResolveParams& params [[buffer(0)]],
-    device uint* guest_ram [[buffer(1)]]) {
+    ushort2 tid [[thread_position_in_threadgroup]], ushort2 gid [[thread_position_in_grid]],
+    constant EdramTileResolveParams& params [[buffer(0)]], device uint* guest_ram [[buffer(1)]]) {
   xenos_tile_resolve_impl(img_blk, tid, gid, params, guest_ram);
 }
 
 kernel void edram_tile_resolve_color_rt3(
     imageblock<EdramTileColor3, imageblock_layout_implicit> img_blk,
-    ushort2 tid [[thread_position_in_threadgroup]],
-    ushort2 gid [[thread_position_in_grid]],
-    constant EdramTileResolveParams& params [[buffer(0)]],
-    device uint* guest_ram [[buffer(1)]]) {
+    ushort2 tid [[thread_position_in_threadgroup]], ushort2 gid [[thread_position_in_grid]],
+    constant EdramTileResolveParams& params [[buffer(0)]], device uint* guest_ram [[buffer(1)]]) {
   xenos_tile_resolve_impl(img_blk, tid, gid, params, guest_ram);
 }
 
@@ -758,71 +746,71 @@ inline void xenos_unpack_depth_stencil_word(uint word, uint is_d24fs8, thread fl
 }
 
 // 1x Depth32Float_Stencil8 (+ X32_Stencil8 view) -> Guest RAM D24FS8 / D24S8.
-kernel void edram_resolve_depth_compute(
-    uint2 gid [[thread_position_in_grid]],
-    constant EdramDepthResolveParams& params [[buffer(0)]],
-    device uint* guest_ram [[buffer(1)]],
-    texture2d<float, access::read> depth_tex [[texture(0)]],
-    texture2d<uint, access::read> stencil_tex [[texture(1)]]) {
+kernel void edram_resolve_depth_compute(uint2 gid [[thread_position_in_grid]],
+                                        constant EdramDepthResolveParams& params [[buffer(0)]],
+                                        device uint* guest_ram [[buffer(1)]],
+                                        texture2d<float, access::read> depth_tex [[texture(0)]],
+                                        texture2d<uint, access::read> stencil_tex [[texture(1)]]) {
   if (gid.x >= params.rect_width || gid.y >= params.rect_height) {
     return;
   }
   const uint2 src_coord = uint2(params.rect_x + gid.x, params.rect_y + gid.y);
   const float depth_f = depth_tex.read(src_coord).x;
-  const uint stencil8 =
-      ((params.flags & kEdramDepthFlagHasStencil) != 0u) ? (stencil_tex.read(src_coord).x & 0xFFu)
-                                                         : 0u;
+  const uint stencil8 = ((params.flags & kEdramDepthFlagHasStencil) != 0u)
+                            ? (stencil_tex.read(src_coord).x & 0xFFu)
+                            : 0u;
   const uint packed = xenos_pack_depth_stencil_word(depth_f, stencil8, params.is_d24fs8);
 
   const bool tiled = (params.flags & kEdramDepthFlagGuestTiled) != 0u;
   const uint byte_off =
-      params.guest_base_bytes +
-      xenos_surface_byte_offset(params.guest_offset_x + gid.x, params.guest_offset_y + gid.y,
-                                params.guest_pitch_pixels, 2u, tiled);
+      params.guest_base_bytes + xenos_surface_byte_offset(params.guest_offset_x + gid.x,
+                                                          params.guest_offset_y + gid.y,
+                                                          params.guest_pitch_pixels, 2u, tiled);
   xenos_store_u32(guest_ram, byte_off, packed, params.endian);
 }
 
 // 2x / 4x MSAA Depth32Float_Stencil8 (+ X32_Stencil8 view) -> Guest RAM D24FS8 / D24S8.
-kernel void edram_resolve_depth_msaa_compute(
-    uint2 gid [[thread_position_in_grid]],
-    constant EdramDepthResolveParams& params [[buffer(0)]],
-    device uint* guest_ram [[buffer(1)]],
-    texture2d_ms<float, access::read> depth_tex [[texture(0)]],
-    texture2d_ms<uint, access::read> stencil_tex [[texture(1)]]) {
+kernel void edram_resolve_depth_msaa_compute(uint2 gid [[thread_position_in_grid]],
+                                             constant EdramDepthResolveParams& params [[buffer(0)]],
+                                             device uint* guest_ram [[buffer(1)]],
+                                             texture2d_ms<float, access::read> depth_tex
+                                             [[texture(0)]],
+                                             texture2d_ms<uint, access::read> stencil_tex
+                                             [[texture(1)]]) {
   if (gid.x >= params.rect_width || gid.y >= params.rect_height) {
     return;
   }
   const uint2 src_coord = uint2(params.rect_x + gid.x, params.rect_y + gid.y);
   const uint num_samples = max(1u, depth_tex.get_num_samples());
-  const uint sample_idx = (params.sample_select <= 3u) ? min(params.sample_select, num_samples - 1u)
-                                                       : 0u;
+  const uint sample_idx =
+      (params.sample_select <= 3u) ? min(params.sample_select, num_samples - 1u) : 0u;
   const float depth_f = depth_tex.read(src_coord, sample_idx).x;
-  const uint stencil8 =
-      ((params.flags & kEdramDepthFlagHasStencil) != 0u)
-          ? (stencil_tex.read(src_coord, sample_idx).x & 0xFFu)
-          : 0u;
+  const uint stencil8 = ((params.flags & kEdramDepthFlagHasStencil) != 0u)
+                            ? (stencil_tex.read(src_coord, sample_idx).x & 0xFFu)
+                            : 0u;
   const uint packed = xenos_pack_depth_stencil_word(depth_f, stencil8, params.is_d24fs8);
 
   const bool tiled = (params.flags & kEdramDepthFlagGuestTiled) != 0u;
   const uint byte_off =
-      params.guest_base_bytes +
-      xenos_surface_byte_offset(params.guest_offset_x + gid.x, params.guest_offset_y + gid.y,
-                                params.guest_pitch_pixels, 2u, tiled);
+      params.guest_base_bytes + xenos_surface_byte_offset(params.guest_offset_x + gid.x,
+                                                          params.guest_offset_y + gid.y,
+                                                          params.guest_pitch_pixels, 2u, tiled);
   xenos_store_u32(guest_ram, byte_off, packed, params.endian);
 }
 
-// Buffer-based depth resolve (paired with MTLBlitOptionDepthFromDepthStencil / StencilFromDepthStencil).
-kernel void edram_resolve_depth_buffer_compute(
-    uint2 gid [[thread_position_in_grid]],
-    constant EdramDepthResolveParams& params [[buffer(0)]],
-    device const float* src_depth_buf [[buffer(1)]],
-    device const uchar* src_stencil_buf [[buffer(2)]],
-    device uint* guest_ram [[buffer(3)]]) {
+// Buffer-based depth resolve (paired with MTLBlitOptionDepthFromDepthStencil /
+// StencilFromDepthStencil).
+kernel void edram_resolve_depth_buffer_compute(uint2 gid [[thread_position_in_grid]],
+                                               constant EdramDepthResolveParams& params
+                                               [[buffer(0)]],
+                                               device const float* src_depth_buf [[buffer(1)]],
+                                               device const uchar* src_stencil_buf [[buffer(2)]],
+                                               device uint* guest_ram [[buffer(3)]]) {
   if (gid.x >= params.rect_width || gid.y >= params.rect_height) {
     return;
   }
-  const uint pitch = (params.buffer_pitch_pixels != 0u) ? params.buffer_pitch_pixels
-                                                        : params.rect_width;
+  const uint pitch =
+      (params.buffer_pitch_pixels != 0u) ? params.buffer_pitch_pixels : params.rect_width;
   const uint src_idx = gid.y * pitch + gid.x;
   const float depth_f = src_depth_buf[src_idx];
   const uint stencil8 =
@@ -831,29 +819,28 @@ kernel void edram_resolve_depth_buffer_compute(
 
   const bool tiled = (params.flags & kEdramDepthFlagGuestTiled) != 0u;
   const uint byte_off =
-      params.guest_base_bytes +
-      xenos_surface_byte_offset(params.guest_offset_x + gid.x, params.guest_offset_y + gid.y,
-                                params.guest_pitch_pixels, 2u, tiled);
+      params.guest_base_bytes + xenos_surface_byte_offset(params.guest_offset_x + gid.x,
+                                                          params.guest_offset_y + gid.y,
+                                                          params.guest_pitch_pixels, 2u, tiled);
   xenos_store_u32(guest_ram, byte_off, packed, params.endian);
 }
 
 // Guest RAM D24FS8 (20e4) / D24S8 -> linear Depth32Float + Stencil8 staging buffers
 // (followed by unified MTL4ComputeCommandEncoder copyFromBuffer:toTexture: with
 // MTLBlitOptionDepthFromDepthStencil / MTLBlitOptionStencilFromDepthStencil).
-kernel void edram_upload_depth_compute(
-    uint2 gid [[thread_position_in_grid]],
-    constant EdramDepthResolveParams& params [[buffer(0)]],
-    device const uint* guest_ram [[buffer(1)]],
-    device float* dst_depth_buf [[buffer(2)]],
-    device uchar* dst_stencil_buf [[buffer(3)]]) {
+kernel void edram_upload_depth_compute(uint2 gid [[thread_position_in_grid]],
+                                       constant EdramDepthResolveParams& params [[buffer(0)]],
+                                       device const uint* guest_ram [[buffer(1)]],
+                                       device float* dst_depth_buf [[buffer(2)]],
+                                       device uchar* dst_stencil_buf [[buffer(3)]]) {
   if (gid.x >= params.rect_width || gid.y >= params.rect_height) {
     return;
   }
   const bool tiled = (params.flags & kEdramDepthFlagGuestTiled) != 0u;
   const uint byte_off =
-      params.guest_base_bytes +
-      xenos_surface_byte_offset(params.guest_offset_x + gid.x, params.guest_offset_y + gid.y,
-                                params.guest_pitch_pixels, 2u, tiled);
+      params.guest_base_bytes + xenos_surface_byte_offset(params.guest_offset_x + gid.x,
+                                                          params.guest_offset_y + gid.y,
+                                                          params.guest_pitch_pixels, 2u, tiled);
   const uint raw = guest_ram[(byte_off >> 2u) & kGuestRamDwordMask];
   const uint word = xenos_swap_u32(raw, params.endian);
 
@@ -861,8 +848,8 @@ kernel void edram_upload_depth_compute(
   uchar stencil8 = 0u;
   xenos_unpack_depth_stencil_word(word, params.is_d24fs8, depth_f, stencil8);
 
-  const uint pitch = (params.buffer_pitch_pixels != 0u) ? params.buffer_pitch_pixels
-                                                        : params.rect_width;
+  const uint pitch =
+      (params.buffer_pitch_pixels != 0u) ? params.buffer_pitch_pixels : params.rect_width;
   const uint dst_idx = gid.y * pitch + gid.x;
   dst_depth_buf[dst_idx] = depth_f;
   if ((params.flags & kEdramDepthFlagHasStencil) != 0u) {

@@ -517,12 +517,20 @@ bool EmitMemoryInstruction(PpcEmitContext& ctx, const DecodedInstr& instr) {
       b.MemsetZero128(aligned128, hir::MemFlags::kNone);
       return true;
     }
+    case PpcOpcode::kIcbi: {
+      // Guest icbi rA, rB flushes the 128-byte instruction cache line covering EA; trigger
+      // fast shadow-page-guarded SMC invalidation (H-5).
+      hir::HIRValue* ea32 = ctx.ComputeEaX32(instr.ra, instr.rb);
+      hir::HIRValue* aligned128 = b.And(ea32, b.LoadConstantUint32(~127U));
+      b.StoreContext(static_cast<std::uint32_t>(OffsetOfScratchU32()), aligned128);
+      b.CallExtern(ppc_internal_icbi_extern_id, hir::CallFlags::kNone);
+      return true;
+    }
     case PpcOpcode::kDcbf:
     case PpcOpcode::kDcbst:
     case PpcOpcode::kDcbt:
     case PpcOpcode::kDcbtst:
     case PpcOpcode::kDcbi:
-    case PpcOpcode::kIcbi:
     case PpcOpcode::kDst:
     case PpcOpcode::kDstst:
     case PpcOpcode::kDss:

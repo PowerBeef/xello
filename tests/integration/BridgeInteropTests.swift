@@ -25,8 +25,8 @@ nonisolated final class BridgeInteropTests: XCTestCase {
     XCTAssertNotNil(rawEngine)
     xello_engine_destroy(rawEngine)
 
-    guard let handle = EngineHandle() else {
-      XCTFail("Expected EngineHandle() to create a valid XelloEngine instance.")
+    guard let handle = XelloEngineHandle() else {
+      XCTFail("Expected XelloEngineHandle() to create a valid XelloEngine instance.")
       return
     }
     _ = consume handle
@@ -47,8 +47,10 @@ nonisolated final class BridgeInteropTests: XCTestCase {
     XCTAssertEqual(raw.jit_write_protect_supported, 1)
 
     let cpuBrand = withUnsafeBytes(of: raw.cpu_brand) { buffer -> String in
-      let bytes = buffer.prefix { $0 != 0 }
-      return String(bytes: bytes, encoding: .utf8) ?? ""
+      if buffer.contains(0), let base = buffer.baseAddress {
+        return String(cString: base.assumingMemoryBound(to: CChar.self))
+      }
+      return ""
     }
     XCTAssertFalse(cpuBrand.isEmpty)
   }
@@ -121,8 +123,10 @@ nonisolated final class BridgeInteropTests: XCTestCase {
     XCTAssertEqual(ctrlInfo.user_index, 0)
     XCTAssertEqual(ctrlInfo.connected, 1)
     let vendorName = withUnsafeBytes(of: ctrlInfo.vendor_name) { buffer -> String in
-      let bytes = buffer.prefix { $0 != 0 }
-      return String(bytes: bytes, encoding: .utf8) ?? ""
+      if buffer.contains(0), let base = buffer.baseAddress {
+        return String(cString: base.assumingMemoryBound(to: CChar.self))
+      }
+      return ""
     }
     XCTAssertFalse(vendorName.isEmpty)
     XCTAssertNotEqual(xello_engine_get_controller_info(engine, 99, &ctrlInfo), 0)

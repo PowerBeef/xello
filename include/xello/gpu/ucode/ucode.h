@@ -327,14 +327,14 @@ struct ControlFlowInstruction {
     if (index >= max_clause_instructions) {
       return false;
     }
-    return ((serialize >> (index * 2U)) & 0x1U) != 0U;
+    return ((static_cast<std::uint32_t>(serialize) >> (index * 2U)) & 0x1U) != 0U;
   }
 
   [[nodiscard]] constexpr bool IsClauseSerialized(std::uint32_t index) const noexcept {
     if (index >= max_clause_instructions) {
       return false;
     }
-    return ((serialize >> (index * 2U + 1U)) & 0x1U) != 0U;
+    return ((static_cast<std::uint32_t>(serialize) >> ((index * 2U) + 1U)) & 0x1U) != 0U;
   }
 
   [[nodiscard]] constexpr bool operator==(const ControlFlowInstruction&) const noexcept = default;
@@ -625,11 +625,12 @@ struct FetchInstruction {
 // Fetch destination swizzle uses direct 3-bit selectors per XYZW lane.
 [[nodiscard]] constexpr std::array<SwizzleChannel, 4U> DecodeFetchDstSwizzle(
     std::uint16_t raw_swiz) noexcept {
+  const std::uint32_t s = raw_swiz;
   return {
-      static_cast<SwizzleChannel>(raw_swiz & 0x7U),
-      static_cast<SwizzleChannel>((raw_swiz >> 3U) & 0x7U),
-      static_cast<SwizzleChannel>((raw_swiz >> 6U) & 0x7U),
-      static_cast<SwizzleChannel>((raw_swiz >> 9U) & 0x7U),
+      static_cast<SwizzleChannel>(s & 0x7U),
+      static_cast<SwizzleChannel>((s >> 3U) & 0x7U),
+      static_cast<SwizzleChannel>((s >> 6U) & 0x7U),
+      static_cast<SwizzleChannel>((s >> 9U) & 0x7U),
   };
 }
 
@@ -644,10 +645,11 @@ struct FetchInstruction {
 // Texture fetch 6-bit source swizzle uses direct 2-bit selectors for XYZ.
 [[nodiscard]] constexpr std::array<SwizzleChannel, 3U> DecodeTextureSrcSwizzle(
     std::uint8_t raw_swiz) noexcept {
+  const std::uint32_t s = raw_swiz;
   return {
-      static_cast<SwizzleChannel>(raw_swiz & 0x3U),
-      static_cast<SwizzleChannel>((raw_swiz >> 2U) & 0x3U),
-      static_cast<SwizzleChannel>((raw_swiz >> 4U) & 0x3U),
+      static_cast<SwizzleChannel>(s & 0x3U),
+      static_cast<SwizzleChannel>((s >> 2U) & 0x3U),
+      static_cast<SwizzleChannel>((s >> 4U) & 0x3U),
   };
 }
 

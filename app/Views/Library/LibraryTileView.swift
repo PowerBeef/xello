@@ -14,6 +14,7 @@ struct LibraryTileView: View {
   @Environment(\.colorScheme) private var colorScheme
   @Environment(\.colorSchemeContrast) private var colorSchemeContrast
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @FocusState private var isFocused: Bool
   @State private var isHovered = false
 
   var body: some View {
@@ -24,10 +25,10 @@ struct LibraryTileView: View {
         .overlay(
           RoundedRectangle(cornerRadius: DesignTokens.Radius.md, style: .continuous)
             .strokeBorder(
-              isSelected
+              isSelected || isFocused
                 ? DesignTokens.consoleEmerald(for: colorScheme)
                 : DesignTokens.borderSubtle(for: colorScheme, contrast: colorSchemeContrast),
-              lineWidth: isSelected ? 2.0 : 0.75
+              lineWidth: (isSelected || isFocused) ? 2.0 : 0.75
             )
         )
         .shadow(
@@ -74,6 +75,22 @@ struct LibraryTileView: View {
       isHovered = hovering
     }
     .contentShape(RoundedRectangle(cornerRadius: DesignTokens.Radius.md, style: .continuous))
+    .focusable()
+    .focused($isFocused)
+    .onChange(of: isFocused) {
+      if isFocused {
+        onSelect()
+      }
+    }
+    .onKeyPress(.return) {
+      onSelect()
+      onLaunch()
+      return .handled
+    }
+    .onKeyPress(.space) {
+      onSelect()
+      return .handled
+    }
     .onTapGesture(count: 2) {
       onSelect()
       onLaunch()
@@ -87,8 +104,12 @@ struct LibraryTileView: View {
     .accessibilityValue(
       "Title ID \(game.titleIDHex), \(game.shortFormatTag), \(game.formattedSize)"
     )
-    .accessibilityHint("Double-click to launch title")
+    .accessibilityHint("Press Return or double-click to launch title")
     .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : [.isButton])
+    .accessibilityAction(named: "Launch") {
+      onSelect()
+      onLaunch()
+    }
   }
 
   private var coverArtwork: some View {

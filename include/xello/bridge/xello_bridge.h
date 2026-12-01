@@ -31,6 +31,7 @@ XelloGuideButtonAction xello_engine_query_guide_button_action(const XelloEngine*
 int32_t xello_engine_open_guide_button_settings(const XelloEngine* engine, char* error_buffer,
                                                 uint32_t error_buffer_size);
 int32_t xello_engine_set_keyboard_key(XelloEngine* engine, uint16_t mac_key_code, uint8_t pressed);
+int32_t xello_engine_reset_keyboard_state(XelloEngine* engine);
 int32_t xello_engine_set_guide_button_callback(XelloEngine* engine,
                                                XelloGuideButtonCallback callback, void* user_data);
 
@@ -40,11 +41,23 @@ int32_t xello_engine_set_upscaler_mode(XelloEngine* engine, XelloUpscalerMode mo
 int32_t xello_engine_set_frame_interpolation(XelloEngine* engine, uint8_t enabled);
 int32_t xello_engine_set_hdr_edr(XelloEngine* engine, uint8_t enabled);
 int32_t xello_engine_set_target_fps(XelloEngine* engine, uint32_t target_fps);
+int32_t xello_engine_set_resolution_scale(XelloEngine* engine, uint32_t scale);
+uint32_t xello_engine_get_resolution_scale(const XelloEngine* engine);
+int32_t xello_engine_set_rumble_enabled(XelloEngine* engine, uint8_t enabled);
+uint8_t xello_engine_get_rumble_enabled(const XelloEngine* engine);
+int32_t xello_engine_set_aot_cache_enabled(XelloEngine* engine, uint8_t enabled);
+uint8_t xello_engine_get_aot_cache_enabled(const XelloEngine* engine);
+int32_t xello_engine_set_shader_cache_enabled(XelloEngine* engine, uint8_t enabled);
+uint8_t xello_engine_get_shader_cache_enabled(const XelloEngine* engine);
 int32_t xello_engine_attach_metal_layer(XelloEngine* engine, void* ca_metal_layer);
 int32_t xello_engine_detach_metal_layer(XelloEngine* engine);
+int32_t xello_engine_reconfigure_metal_layer(XelloEngine* engine, float max_edr_headroom);
 
 int32_t xello_inspect_game_package(const char* path, const char* profiles_dir,
                                    XelloGameMetadata* out_meta);
+int32_t xello_inspect_game_package_with_fallback(const char* path, const char* user_profiles_dir,
+                                                 const char* bundled_profiles_dir,
+                                                 XelloGameMetadata* out_meta);
 int32_t xello_inspect_package_executables(const char* container_path,
                                           XelloExecutableEntry* out_entries, uint32_t max_entries,
                                           uint32_t* out_count);
@@ -63,10 +76,16 @@ int32_t xello_engine_get_runtime_snapshot(const XelloEngine* engine,
 int32_t xello_engine_set_state_change_callback(XelloEngine* engine,
                                                XelloStateChangeCallback callback, void* user_data);
 int32_t xello_engine_set_edram_mode(XelloEngine* engine, XelloEdramMode mode);
+int32_t xello_engine_set_edram_mode_with_source(XelloEngine* engine, XelloEdramMode mode,
+                                                XelloCVarSource source);
 XelloEdramMode xello_engine_get_edram_mode(const XelloEngine* engine);
 int32_t xello_engine_set_readback_mode(XelloEngine* engine, XelloReadbackMode mode);
+int32_t xello_engine_set_readback_mode_with_source(XelloEngine* engine, XelloReadbackMode mode,
+                                                   XelloCVarSource source);
 XelloReadbackMode xello_engine_get_readback_mode(const XelloEngine* engine);
 int32_t xello_engine_set_license_mask(XelloEngine* engine, uint32_t mask);
+int32_t xello_engine_set_license_mask_with_source(XelloEngine* engine, uint32_t mask,
+                                                  XelloCVarSource source);
 uint32_t xello_engine_get_license_mask(const XelloEngine* engine);
 int32_t xello_engine_read_profile_toml(const char* profiles_dir, uint32_t title_id, char* out_buf,
                                        uint32_t buf_size);
@@ -75,6 +94,12 @@ int32_t xello_engine_write_profile_toml(const char* profiles_dir, uint32_t title
 int32_t xello_engine_copy_frame_times(const XelloEngine* engine, double* out_ms_ring,
                                       uint32_t max_count, uint32_t* out_written);
 int32_t xello_engine_clear_caches(XelloEngine* engine, uint8_t clear_aot, uint8_t clear_shaders);
+
+int32_t xello_engine_set_virtual_gamepad(XelloEngine* engine, uint32_t user_index,
+                                         const XelloVirtualGamepad* gamepad);
+int32_t xello_engine_clear_virtual_gamepad(XelloEngine* engine, uint32_t user_index);
+int32_t xello_engine_capture_frame_png(XelloEngine* engine, const char* out_png_path);
+int32_t xello_engine_request_gpu_trace(XelloEngine* engine, const char* out_gputrace_path);
 
 #ifdef __cplusplus
 }

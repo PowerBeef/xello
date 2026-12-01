@@ -5,5 +5,6 @@
 # Register new test translation units via target_sources(xello-tests PRIVATE ...).
 
 target_sources(xello-tests PRIVATE
+  hardening_hid_test.cc
   hid_test.cc
 )

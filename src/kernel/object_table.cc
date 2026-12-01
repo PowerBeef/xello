@@ -290,6 +290,22 @@ void ObjectTable::RegisterGuestObject(std::uint32_t guest_ptr, XObject* object) 
   }
 }
 
+ObjectRef<XObject> ObjectTable::RegisterGuestObjectIfAbsent(std::uint32_t guest_ptr,
+                                                            XObject* object) {
+  if (guest_ptr == 0U || object == nullptr) {
+    return {};
+  }
+  std::scoped_lock lock(mutex_);
+  if (const auto it = guest_ptr_table_.find(guest_ptr);
+      it != guest_ptr_table_.end() && it->second != nullptr) {
+    return ObjectRef<XObject>(it->second);
+  }
+  guest_ptr_table_.emplace(guest_ptr, object);
+  object->Retain();
+  object->set_guest_object_ptr(guest_ptr);
+  return ObjectRef<XObject>(object);
+}
+
 void ObjectTable::UnregisterGuestObject(std::uint32_t guest_ptr, const XObject* expected) {
   if (guest_ptr == 0U) {
     return;
@@ -330,6 +346,14 @@ std::vector<ObjectRef<XObject>> ObjectTable::GetObjectsByTypeRaw(ObjectType type
   std::scoped_lock lock(mutex_);
   for (std::size_t i = 1U; i < slots_.size(); ++i) {
     XObject* obj = slots_[i].object;
+    if (obj != nullptr && obj->type() == type && seen.insert(obj).second) {
+      result.emplace_back(obj);
+    }
+  }
+  // Guest-pointer-only objects (e.g. KeInitializeMutant / KeInitializeEvent with no handle) must
+  // be visible too, otherwise AbandonMutantsOwnedBy() never abandons inline KMUTANTs.
+  for (const auto& [guest_ptr, obj] : guest_ptr_table_) {
+    (void)guest_ptr;
     if (obj != nullptr && obj->type() == type && seen.insert(obj).second) {
       result.emplace_back(obj);
     }

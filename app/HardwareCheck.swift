@@ -31,21 +31,6 @@ nonisolated enum HardwareFloorError: Error, LocalizedError, Equatable, Sendable 
   }
 }
 
-nonisolated struct EngineHandle: ~Copyable {
-  private let rawPointer: OpaquePointer
-
-  init?() {
-    guard let pointer = xello_engine_create() else {
-      return nil
-    }
-    rawPointer = pointer
-  }
-
-  deinit {
-    xello_engine_destroy(rawPointer)
-  }
-}
-
 nonisolated struct HostBridgeTelemetry: Equatable, Sendable {
   let version: String
   let buildConfig: String
@@ -125,8 +110,15 @@ nonisolated enum HardwareCheck {
     let version = xello_version_string().map(String.init(cString:)) ?? "unknown"
     let buildConfig = xello_build_config_string().map(String.init(cString:)) ?? "unknown"
     let cpuBrand = withUnsafeBytes(of: raw.cpu_brand) { buffer -> String in
-      let bytes = buffer.prefix { $0 != 0 }
-      return String(bytes: bytes, encoding: .utf8) ?? ""
+      if buffer.contains(0), let base = buffer.baseAddress {
+        return String(cString: base.assumingMemoryBound(to: CChar.self))
+      }
+      var terminated = Array(buffer)
+      terminated.append(0)
+      return terminated.withUnsafeBufferPointer { ptr in
+        guard let base = ptr.baseAddress else { return "" }
+        return String(cString: base)
+      }
     }
 
     return HostBridgeTelemetry(
@@ -190,6 +182,12 @@ nonisolated enum HardwareCheck {
 
     let hasVertex = library.makeFunction(name: presentBlitVertexName) != nil
     let hasFragment = library.makeFunction(name: presentBlitFragmentName) != nil
+    guard hasVertex && hasFragment else {
+      throw HardwareFloorError.shaderLibraryLoadFailed(
+        description:
+          "Missing required presentation functions (\(presentBlitVertexName)/\(presentBlitFragmentName))."
+      )
+    }
 
     return HardwareCapabilities(
       deviceName: metalDevice.name,

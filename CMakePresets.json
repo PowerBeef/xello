@@ -13,7 +13,8 @@
       "binaryDir": "${sourceDir}/build/${presetName}",
       "toolchainFile": "${sourceDir}/cmake/SetupAppleToolchain.cmake",
       "environment": {
-        "CCACHE_DIR": "${sourceDir}/build/.ccache"
+        "CCACHE_DIR": "${sourceDir}/build/.ccache",
+        "CLANG_MODULE_CACHE_PATH": "/tmp/clang-module-cache"
       },
       "cacheVariables": {
         "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
@@ -64,6 +65,58 @@
         "CMAKE_EXE_LINKER_FLAGS_RELEASE": "-flto=thin",
         "CMAKE_SHARED_LINKER_FLAGS_RELEASE": "-flto=thin"
       }
+    },
+    {
+      "name": "macos-arm64-asan",
+      "displayName": "macOS 27 arm64 ASan + UBSan",
+      "description": "Apple Clang 21 AddressSanitizer + UndefinedBehaviorSanitizer build (-O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined)",
+      "inherits": "macos-arm64-base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "XELLO_BUILD_CONFIG": "Debug",
+        "CMAKE_C_FLAGS_DEBUG": "-O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all -DXELLO_DEBUG=1 -DXELLO_SANITIZER=1",
+        "CMAKE_CXX_FLAGS_DEBUG": "-O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all -DXELLO_DEBUG=1 -DXELLO_SANITIZER=1",
+        "CMAKE_OBJC_FLAGS_DEBUG": "-O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all -DXELLO_DEBUG=1 -DXELLO_SANITIZER=1",
+        "CMAKE_OBJCXX_FLAGS_DEBUG": "-O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all -DXELLO_DEBUG=1 -DXELLO_SANITIZER=1",
+        "CMAKE_EXE_LINKER_FLAGS_DEBUG": "-fsanitize=address,undefined",
+        "CMAKE_SHARED_LINKER_FLAGS_DEBUG": "-fsanitize=address,undefined"
+      }
+    },
+    {
+      "name": "macos-arm64-tsan",
+      "displayName": "macOS 27 arm64 TSan",
+      "description": "Apple Clang 21 ThreadSanitizer build (-O1 -g -fno-omit-frame-pointer -fsanitize=thread)",
+      "inherits": "macos-arm64-base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "XELLO_BUILD_CONFIG": "Debug",
+        "CMAKE_C_FLAGS_DEBUG": "-O1 -g -fno-omit-frame-pointer -fsanitize=thread -DXELLO_DEBUG=1 -DXELLO_SANITIZER=1",
+        "CMAKE_CXX_FLAGS_DEBUG": "-O1 -g -fno-omit-frame-pointer -fsanitize=thread -DXELLO_DEBUG=1 -DXELLO_SANITIZER=1",
+        "CMAKE_OBJC_FLAGS_DEBUG": "-O1 -g -fno-omit-frame-pointer -fsanitize=thread -DXELLO_DEBUG=1 -DXELLO_SANITIZER=1",
+        "CMAKE_OBJCXX_FLAGS_DEBUG": "-O1 -g -fno-omit-frame-pointer -fsanitize=thread -DXELLO_DEBUG=1 -DXELLO_SANITIZER=1",
+        "CMAKE_EXE_LINKER_FLAGS_DEBUG": "-fsanitize=thread",
+        "CMAKE_SHARED_LINKER_FLAGS_DEBUG": "-fsanitize=thread"
+      }
+    },
+    {
+      "name": "macos-arm64-coverage",
+      "displayName": "macOS 27 arm64 Coverage",
+      "description": "Apple Clang 21 LLVM source-based coverage build (-O1 -g -fprofile-instr-generate -fcoverage-mapping)",
+      "inherits": "macos-arm64-base",
+      "environment": {
+        "CCACHE_DISABLE": "1"
+      },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "XELLO_BUILD_CONFIG": "Debug",
+        "XELLO_ENABLE_CCACHE": "OFF",
+        "CMAKE_C_FLAGS_DEBUG": "-O1 -g -fprofile-instr-generate -fcoverage-mapping -DXELLO_DEBUG=1",
+        "CMAKE_CXX_FLAGS_DEBUG": "-O1 -g -fprofile-instr-generate -fcoverage-mapping -DXELLO_DEBUG=1",
+        "CMAKE_OBJC_FLAGS_DEBUG": "-O1 -g -fprofile-instr-generate -fcoverage-mapping -DXELLO_DEBUG=1",
+        "CMAKE_OBJCXX_FLAGS_DEBUG": "-O1 -g -fprofile-instr-generate -fcoverage-mapping -DXELLO_DEBUG=1",
+        "CMAKE_EXE_LINKER_FLAGS_DEBUG": "-fprofile-instr-generate -fcoverage-mapping",
+        "CMAKE_SHARED_LINKER_FLAGS_DEBUG": "-fprofile-instr-generate -fcoverage-mapping"
+      }
     }
   ],
   "buildPresets": [
@@ -78,6 +131,18 @@
     {
       "name": "macos-arm64-release",
       "configurePreset": "macos-arm64-release"
+    },
+    {
+      "name": "macos-arm64-asan",
+      "configurePreset": "macos-arm64-asan"
+    },
+    {
+      "name": "macos-arm64-tsan",
+      "configurePreset": "macos-arm64-tsan"
+    },
+    {
+      "name": "macos-arm64-coverage",
+      "configurePreset": "macos-arm64-coverage"
     }
   ],
   "testPresets": [
@@ -98,6 +163,34 @@
     {
       "name": "macos-arm64-release",
       "configurePreset": "macos-arm64-release",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "macos-arm64-asan",
+      "configurePreset": "macos-arm64-asan",
+      "environment": {
+        "ASAN_OPTIONS": "detect_leaks=0:abort_on_error=1",
+        "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1"
+      },
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "macos-arm64-tsan",
+      "configurePreset": "macos-arm64-tsan",
+      "environment": {
+        "TSAN_OPTIONS": "halt_on_error=1:second_deadlock_stack=1"
+      },
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "macos-arm64-coverage",
+      "configurePreset": "macos-arm64-coverage",
       "output": {
         "outputOnFailure": true
       }

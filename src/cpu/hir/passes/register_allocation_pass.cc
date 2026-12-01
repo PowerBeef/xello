@@ -14,9 +14,12 @@ namespace xello::cpu::hir {
 
 namespace {
 
-struct ActiveSpill {
-  std::uint32_t live_end = 0U;
-  std::int32_t spill_slot = invalid_spill_slot;
+struct PoolSpillSlot {
+  std::int32_t slot = invalid_spill_slot;
+  // Maximum live_end across all intervals ever assigned to this slot.
+  // Reusing the slot is sound iff max_end < target.live_start (strictly disjoint from every
+  // prior occupant, including when an earlier-starting interval is retroactively evicted).
+  std::uint32_t max_end = 0U;
 };
 
 struct IntervalRef {
@@ -78,18 +81,25 @@ void LinearScanPool(detail::SmallBuffer<IntervalRef, 128U>& intervals,
   });
 
   detail::SmallBuffer<IntervalRef, 32U> active;
-  detail::SmallBuffer<ActiveSpill, 32U> active_spills;
-  detail::SmallBuffer<std::int32_t, 32U> free_spill_slots;
+  detail::SmallBuffer<PoolSpillSlot, 32U> pool_spills;
 
   std::uint32_t free_mask = allocatable_mask;
 
-  auto alloc_spill_slot = [&]() -> std::int32_t {
-    if (!free_spill_slots.Empty()) {
-      const std::int32_t slot = free_spill_slots.Back();
-      free_spill_slots.PopBack();
-      return slot;
+  // Assigns a spill slot strictly disjoint from every interval already placed in that slot.
+  // Because pool_spills[i].max_end is the maximum live_end of ALL prior occupants of that slot,
+  // `max_end < target_start` proves non-overlap even when `target` is a retroactively evicted
+  // interval whose live_start predates the current scan position (C-3).
+  auto alloc_spill_slot_for = [&](std::uint32_t target_start,
+                                  std::uint32_t target_end) -> std::int32_t {
+    for (std::size_t i = 0U; i < pool_spills.Size(); ++i) {
+      if (pool_spills[i].max_end < target_start) {
+        pool_spills[i].max_end = target_end;
+        return pool_spills[i].slot;
+      }
     }
-    return static_cast<std::int32_t>(next_spill_slot++);
+    const auto fresh_slot = static_cast<std::int32_t>(next_spill_slot++);
+    pool_spills.PushBack(PoolSpillSlot{.slot = fresh_slot, .max_end = target_end});
+    return fresh_slot;
   };
 
   auto insert_active_sorted = [&](const IntervalRef& ref) {
@@ -113,18 +123,7 @@ void LinearScanPool(detail::SmallBuffer<IntervalRef, 128U>& intervals,
     }
     active.Resize(keep);
 
-    // 2. Expire finished spill slots for reuse.
-    std::size_t keep_spills = 0U;
-    for (std::size_t i = 0U; i < active_spills.Size(); ++i) {
-      if (active_spills[i].live_end < ref.live_start) {
-        free_spill_slots.PushBack(active_spills[i].spill_slot);
-      } else {
-        active_spills[keep_spills++] = active_spills[i];
-      }
-    }
-    active_spills.Resize(keep_spills);
-
-    // 3. Assign a free physical register if available.
+    // 2. Assign a free physical register if available.
     if (free_mask != 0U) {
       const bool crosses_call = CrossesAnyCall(cur, call_ordinals);
       const std::uint8_t reg = PickFreeRegister(cur, free_mask, callee_saved_mask, reg_class,
@@ -137,24 +136,23 @@ void LinearScanPool(detail::SmallBuffer<IntervalRef, 128U>& intervals,
       continue;
     }
 
-    // 4. Register pressure exceeded pool capacity: spill whichever interval ends farthest.
-    const std::int32_t slot = alloc_spill_slot();
+    // 3. Register pressure exceeded pool capacity: spill whichever interval ends farthest.
     if (!active.Empty() && active.Back().live_end > ref.live_end) {
-      HIRValue* evicted = active.Back().val;
-      const std::uint32_t evicted_end = active.Back().live_end;
+      const IntervalRef evicted_ref = active.Back();
+      HIRValue* evicted = evicted_ref.val;
       active.PopBack();
       const std::uint8_t stolen_reg = evicted->assigned_reg.reg_index;
+      const std::int32_t slot = alloc_spill_slot_for(evicted_ref.live_start, evicted_ref.live_end);
       evicted->assigned_reg =
           AssignedReg{.reg_class = reg_class, .reg_index = invalid_reg_index, .spill_slot = slot};
-      active_spills.PushBack(ActiveSpill{.live_end = evicted_end, .spill_slot = slot});
 
       cur->assigned_reg = AssignedReg{
           .reg_class = reg_class, .reg_index = stolen_reg, .spill_slot = invalid_spill_slot};
       insert_active_sorted(ref);
     } else {
+      const std::int32_t slot = alloc_spill_slot_for(ref.live_start, ref.live_end);
       cur->assigned_reg =
           AssignedReg{.reg_class = reg_class, .reg_index = invalid_reg_index, .spill_slot = slot};
-      active_spills.PushBack(ActiveSpill{.live_end = ref.live_end, .spill_slot = slot});
     }
   }
 }
@@ -227,20 +225,132 @@ bool RegisterAllocationPass::Run(HIRModule& module, const CompilerOptions& optio
     }
   }
 
-  // 3. Extend intervals live across loop back-edges to cover the entire loop body.
-  for (HIRBlock* b : order) {
-    for (const HIREdge* e = b->outgoing_edge_head; e != nullptr; e = e->src_next) {
-      if (!e->IsBackEdge() || e->dst == nullptr) {
-        continue;
+  // 3. Full fixed-point backward CFG liveness across ALL edges (handles irreducible loops,
+  //    multi-entry loops, and arbitrarily nested back-edges cleanly; C-3).
+  const std::size_t num_vals = all_values.Size();
+  if (num_vals > 0U) {
+    constexpr std::uint32_t k_no_dense_idx = 0xFFFFFFFFU;
+    detail::SmallBuffer<std::uint32_t, 128U> val_to_dense;
+    val_to_dense.Resize(module.ValueCount(), k_no_dense_idx);
+    for (std::size_t i = 0U; i < num_vals; ++i) {
+      if (all_values[i]->ordinal < val_to_dense.Size()) {
+        val_to_dense[all_values[i]->ordinal] = static_cast<std::uint32_t>(i);
       }
-      const std::uint32_t loop_start = block_start[e->dst->ordinal];
-      const std::uint32_t loop_end = block_end[b->ordinal];
-      if (loop_end < loop_start) {
-        continue;
+    }
+
+    std::size_t reachable_count = 0U;
+    while (reachable_count < order.size() && order[reachable_count]->reachable) {
+      ++reachable_count;
+    }
+
+    const std::size_t words = (num_vals + 63U) / 64U;
+    const std::size_t total_words = static_cast<std::size_t>(num_blocks) * words;
+    detail::SmallBuffer<std::uint64_t, 256U> use_bits;
+    detail::SmallBuffer<std::uint64_t, 256U> def_bits;
+    detail::SmallBuffer<std::uint64_t, 256U> live_in;
+    detail::SmallBuffer<std::uint64_t, 256U> live_out;
+    use_bits.Resize(total_words, 0ULL);
+    def_bits.Resize(total_words, 0ULL);
+    live_in.Resize(total_words, 0ULL);
+    live_out.Resize(total_words, 0ULL);
+
+    for (std::size_t ri = 0U; ri < reachable_count; ++ri) {
+      const HIRBlock* b = order[ri];
+      const std::size_t row = static_cast<std::size_t>(b->ordinal) * words;
+      for (const HIRInstr* instr = b->instr_head; instr != nullptr; instr = instr->next) {
+        const auto& info = instr->Info();
+        auto record_use = [&](OperandKind kind, const Operand& op) {
+          if (kind != OperandKind::kValue || op.value == nullptr || op.value->IsConstant() ||
+              op.value->ordinal >= val_to_dense.Size()) {
+            return;
+          }
+          const std::uint32_t dense = val_to_dense[op.value->ordinal];
+          if (dense == k_no_dense_idx) {
+            return;
+          }
+          const std::size_t w = dense >> 6U;
+          const std::uint64_t bit = 1ULL << (dense & 63U);
+          if ((def_bits[row + w] & bit) == 0ULL) {
+            use_bits[row + w] |= bit;
+          }
+        };
+        record_use(info.src1, instr->src1);
+        record_use(info.src2, instr->src2);
+        record_use(info.src3, instr->src3);
+
+        if (instr->dest != nullptr && !instr->dest->IsConstant() &&
+            instr->dest->ordinal < val_to_dense.Size()) {
+          const std::uint32_t dense = val_to_dense[instr->dest->ordinal];
+          if (dense != k_no_dense_idx) {
+            def_bits[row + (dense >> 6U)] |= (1ULL << (dense & 63U));
+          }
+        }
       }
-      for (HIRValue* v : all_values) {
-        if (v->live_start <= loop_start && v->live_end >= loop_start && v->live_end < loop_end) {
-          v->live_end = loop_end;
+      for (std::size_t w = 0U; w < words; ++w) {
+        live_in[row + w] = use_bits[row + w];
+      }
+    }
+
+    bool changed = true;
+    while (changed) {
+      changed = false;
+      for (std::size_t ri = reachable_count; ri > 0U; --ri) {
+        const HIRBlock* b = order[ri - 1U];
+        const std::size_t row = static_cast<std::size_t>(b->ordinal) * words;
+
+        for (const HIREdge* e = b->outgoing_edge_head; e != nullptr; e = e->src_next) {
+          if (e->dst == nullptr || !e->dst->reachable) {
+            continue;
+          }
+          const std::size_t succ_row = static_cast<std::size_t>(e->dst->ordinal) * words;
+          for (std::size_t w = 0U; w < words; ++w) {
+            const std::uint64_t merged = live_out[row + w] | live_in[succ_row + w];
+            if (merged != live_out[row + w]) {
+              live_out[row + w] = merged;
+              changed = true;
+            }
+          }
+        }
+
+        for (std::size_t w = 0U; w < words; ++w) {
+          const std::uint64_t next_in =
+              use_bits[row + w] | (live_out[row + w] & ~def_bits[row + w]);
+          if (next_in != live_in[row + w]) {
+            live_in[row + w] = next_in;
+            changed = true;
+          }
+        }
+      }
+    }
+
+    for (std::size_t ri = 0U; ri < reachable_count; ++ri) {
+      const HIRBlock* b = order[ri];
+      const std::uint32_t b_start = block_start[b->ordinal];
+      const std::uint32_t b_end = block_end[b->ordinal];
+      const std::size_t row = static_cast<std::size_t>(b->ordinal) * words;
+
+      for (std::size_t w = 0U; w < words; ++w) {
+        std::uint64_t in_mask = live_in[row + w];
+        while (in_mask != 0ULL) {
+          const auto bit = static_cast<std::uint32_t>(std::countr_zero(in_mask));
+          in_mask &= (in_mask - 1ULL);
+          HIRValue* v = all_values[(w << 6U) + bit];
+          if (b_start < v->live_start) {
+            v->live_start = b_start;
+          }
+          if (b_start > v->live_end) {
+            v->live_end = b_start;
+          }
+        }
+
+        std::uint64_t out_mask = live_out[row + w];
+        while (out_mask != 0ULL) {
+          const auto bit = static_cast<std::uint32_t>(std::countr_zero(out_mask));
+          out_mask &= (out_mask - 1ULL);
+          HIRValue* v = all_values[(w << 6U) + bit];
+          if (b_end > v->live_end) {
+            v->live_end = b_end;
+          }
         }
       }
     }

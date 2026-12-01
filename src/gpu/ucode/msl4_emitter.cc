@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <format>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <string>
@@ -387,8 +388,9 @@ void EmitMemExportHelpers(std::ostringstream& out) {
   out << "  uint dwords = xenos_memexport_format_dwords(fmt);\n";
   out << "  uint explicit_stride = (stream_const.z >> 16u) & 0xFFu;\n";
   out << "  uint stride = (explicit_stride != 0u) ? explicit_stride : dwords;\n";
-  out << "  uint word_offset = base_dwords + elem_idx * stride;\n";
-  out << "  if (word_offset < base_dwords || word_offset + dwords > 0x08000000u) { return; }\n";
+  out << "  ulong word_offset64 = ulong(base_dwords) + ulong(elem_idx) * ulong(stride);\n";
+  out << "  if (word_offset64 + ulong(dwords) > 0x08000000ul) { return; }\n";
+  out << "  uint word_offset = uint(word_offset64);\n";
   out << "  int exp_adj = int(char(stream_const.w & 0xFFu));\n";
   out << "  if (exp_adj != 0) { val = ldexp(val, int4(exp_adj)); }\n";
   out << "  switch (fmt) {\n";
@@ -1337,7 +1339,15 @@ struct EmitterContext {
   bool rov_mode = false;
   bool domain_mode = false;
   bool compute_mode = false;
+  bool void_vs_mode = false;
   bool uses_tex_state = false;
+  std::array<EdramBlendMode, max_color_targets> active_rt_blend_modes = {
+      EdramBlendMode::kNone,
+      EdramBlendMode::kNone,
+      EdramBlendMode::kNone,
+      EdramBlendMode::kNone,
+  };
+  std::uint8_t prog_blend_read_mask = 0U;
   std::array<TextureDimension, max_texture_bindings> declared_texture_dims{};
   std::array<bool, max_texture_bindings> has_declared_texture{};
   std::set<std::uint32_t> used_rgb_vfetch_slots;
@@ -1455,12 +1465,19 @@ void CheckModuleFeatures(const ShaderBlock& block, const EmitterContext& ctx, bo
     } else if (stmt.kind == ShaderStmtKind::kLoop) {
       CheckModuleFeatures(stmt.loop_stmt.body, ctx, uses_cube_alu, uses_cube_tfetch,
                           uses_transcendentals, uses_tex_state);
+    } else if (stmt.kind == ShaderStmtKind::kCfStateMachine) {
+      for (const auto& cf_case : stmt.cf_state_machine.cases) {
+        CheckModuleFeatures(cf_case.body, ctx, uses_cube_alu, uses_cube_tfetch,
+                            uses_transcendentals, uses_tex_state);
+      }
     }
   }
 }
 
 void EmitVectorAluExpr(const IrAluStmt& alu, const EmitterContext& ctx, std::ostringstream& out,
-                       std::uint32_t indent, bool declare_var) {
+                       std::uint32_t indent, bool declare_var,
+                       std::optional<std::string>& pending_a0,
+                       std::optional<std::string>& pending_p0) {
   const std::string pad = Indent(indent);
   const std::string var = std::format("v_{}", alu.vector_ssa_id);
   const std::string a = (alu.vector_operand_count >= 1U)
@@ -1560,9 +1577,11 @@ void EmitVectorAluExpr(const IrAluStmt& alu, const EmitterContext& ctx, std::ost
                      : ((alu.vector_opc == AluVectorOpcode::kPredSetGtPush) ? ">" : ">="));
       out << pad << std::format("float4 {}_a = {};\n", var, a);
       out << pad << std::format("float4 {}_b = {};\n", var, b);
-      out << pad << std::format("p0 = ({0}_a.w == 0.0f) && ({0}_b.w {1} 0.0f);\n", var, cmp);
-      rhs = std::format(
-          "float4((({0}_a.x == 0.0f) && ({0}_b.x {1} 0.0f)) ? 0.0f : ({0}_a.x + 1.0f))", var, cmp);
+      // Xenos R500 setp_*_push evaluates both p0 and the pushed counter consistently from .w.
+      out << pad
+          << std::format("bool {0}_p0 = ({0}_a.w == 0.0f) && ({0}_b.w {1} 0.0f);\n", var, cmp);
+      pending_p0 = std::format("{}_p0", var);
+      rhs = std::format("float4({0}_p0 ? 0.0f : ({0}_a.w + 1.0f))", var);
       break;
     }
     case AluVectorOpcode::kKillEq:
@@ -1585,7 +1604,9 @@ void EmitVectorAluExpr(const IrAluStmt& alu, const EmitterContext& ctx, std::ost
     }
     case AluVectorOpcode::kMovA: {
       out << pad << std::format("float4 {}_a = {};\n", var, a);
-      out << pad << std::format("a0 = clamp(int(floor({}_a.w + 0.5f)), -256, 255);\n", var);
+      out << pad
+          << std::format("int {0}_a0 = clamp(int(floor({0}_a.w + 0.5f)), -256, 255);\n", var);
+      pending_a0 = std::format("{}_a0", var);
       rhs = std::format("xenos_max({}_a, {})", var, b);
       break;
     }
@@ -1598,7 +1619,9 @@ void EmitVectorAluExpr(const IrAluStmt& alu, const EmitterContext& ctx, std::ost
 }
 
 void EmitScalarAluExpr(const IrAluStmt& alu, const EmitterContext& ctx, std::ostringstream& out,
-                       std::uint32_t indent, bool declare_var) {
+                       std::uint32_t indent, bool declare_var,
+                       std::optional<std::string>& pending_a0,
+                       std::optional<std::string>& pending_p0) {
   const std::string pad = Indent(indent);
   const std::string var = std::format("s_{}", alu.scalar_ssa_id);
   const std::string a = (alu.scalar_operand_count >= 1U)
@@ -1682,12 +1705,14 @@ void EmitScalarAluExpr(const IrAluStmt& alu, const EmitterContext& ctx, std::ost
       break;
     case AluScalarOpcode::kMovAs:
       out << pad << std::format("float {}_a = {};\n", var, a);
-      out << pad << std::format("a0 = clamp(int(floor({}_a + 0.5f)), -256, 255);\n", var);
+      out << pad << std::format("int {0}_a0 = clamp(int(floor({0}_a + 0.5f)), -256, 255);\n", var);
+      pending_a0 = std::format("{}_a0", var);
       rhs = std::format("xenos_max({}_a, {})", var, b);
       break;
     case AluScalarOpcode::kMovAFloor:
       out << pad << std::format("float {}_a = {};\n", var, a);
-      out << pad << std::format("a0 = clamp(int(floor({}_a)), -256, 255);\n", var);
+      out << pad << std::format("int {0}_a0 = clamp(int(floor({0}_a)), -256, 255);\n", var);
+      pending_a0 = std::format("{}_a0", var);
       rhs = std::format("xenos_max({}_a, {})", var, b);
       break;
     case AluScalarOpcode::kSubs:
@@ -1706,27 +1731,31 @@ void EmitScalarAluExpr(const IrAluStmt& alu, const EmitterContext& ctx, std::ost
               : ((alu.scalar_opc == AluScalarOpcode::kPredSetNe)
                      ? "!="
                      : ((alu.scalar_opc == AluScalarOpcode::kPredSetGt) ? ">" : ">="));
-      out << pad << std::format("p0 = ({} {} 0.0f);\n", a, cmp);
-      rhs = "p0 ? 0.0f : 1.0f";
+      out << pad << std::format("bool {}_p0 = ({} {} 0.0f);\n", var, a, cmp);
+      pending_p0 = std::format("{}_p0", var);
+      rhs = std::format("{}_p0 ? 0.0f : 1.0f", var);
       break;
     }
     case AluScalarOpcode::kPredSetInv:
       out << pad << std::format("float {}_a = {};\n", var, a);
-      out << pad << std::format("p0 = ({}_a == 1.0f);\n", var);
-      rhs = std::format("p0 ? 0.0f : (({0}_a == 0.0f) ? 1.0f : {0}_a)", var);
+      out << pad << std::format("bool {0}_p0 = ({0}_a == 1.0f);\n", var);
+      pending_p0 = std::format("{}_p0", var);
+      rhs = std::format("{0}_p0 ? 0.0f : (({0}_a == 0.0f) ? 1.0f : {0}_a)", var);
       break;
     case AluScalarOpcode::kPredSetPop:
       out << pad << std::format("float {}_a = {} - 1.0f;\n", var, a);
-      out << pad << std::format("p0 = ({}_a <= 0.0f);\n", var);
-      rhs = std::format("p0 ? 0.0f : {}_a", var);
+      out << pad << std::format("bool {0}_p0 = ({0}_a <= 0.0f);\n", var);
+      pending_p0 = std::format("{}_p0", var);
+      rhs = std::format("{0}_p0 ? 0.0f : {0}_a", var);
       break;
     case AluScalarOpcode::kPredSetClr:
-      out << pad << "p0 = false;\n";
+      pending_p0 = "false";
       rhs = "FLT_MAX";
       break;
     case AluScalarOpcode::kPredSetRestore:
       out << pad << std::format("float {}_a = {};\n", var, a);
-      out << pad << std::format("p0 = ({}_a == 0.0f);\n", var);
+      out << pad << std::format("bool {0}_p0 = ({0}_a == 0.0f);\n", var);
+      pending_p0 = std::format("{}_p0", var);
       rhs = std::format("{}_a", var);
       break;
     case AluScalarOpcode::kKillEq:
@@ -2115,7 +2144,12 @@ void EmitTFetchStmt(const IrTFetchStmt& tf, EmitterContext& ctx, std::ostringstr
           extra_args = ", gradientcube(tex_grad_h, tex_grad_v)";
         }
       } else if (tf.use_register_lod) {
-        extra_args = std::format(", level(tex_reg_lod + {}.w)", src_gpr);
+        if (tf.lod_bias != 0) {
+          const float bias_val = static_cast<float>(tf.lod_bias) / 16.0F;
+          extra_args = std::format(", level(tex_reg_lod + {})", FormatFloat(bias_val));
+        } else {
+          extra_args = ", level(tex_reg_lod)";
+        }
       } else if (!is_pixel || !tf.use_computed_lod) {
         // Vertex shaders and non-computed-LOD fetches require explicit level() in MSL 4.1.
         const float bias_val = static_cast<float>(tf.lod_bias) / 16.0F;
@@ -2151,10 +2185,93 @@ void EmitTFetchStmt(const IrTFetchStmt& tf, EmitterContext& ctx, std::ostringstr
   }
 }
 
-void EmitBlock(const ShaderBlock& block, EmitterContext& ctx, std::ostringstream& out,
-               std::uint32_t indent, bool inside_subroutine) {
+void EmitShaderEpilogue(const EmitterContext& ctx, std::ostringstream& out, std::uint32_t indent,
+                        bool emit_void_return) {
   const std::string pad = Indent(indent);
-  for (const auto& stmt : block.stmts) {
+  if (ctx.memexport_active) {
+    out << pad
+        << "xenos_memexport_flush(guest_ram, fetch_consts, memexport_addr, "
+           "memexport_addr_valid,\n";
+    out << pad
+        << "                      memexport_stream_idx, memexport_data, "
+           "memexport_written_mask);\n";
+  }
+
+  if (ctx.compute_mode || ctx.void_vs_mode) {
+    if (emit_void_return) {
+      out << pad << "return;\n";
+    }
+  } else if (ctx.domain_mode || ctx.module.shader_type == ShaderType::kVertex) {
+    out << pad << "// Xenos clip-space Z -> Metal [0, 1] NDC adjustment.\n";
+    out << pad
+        << "out.position.z = out.position.z * sys.ndc_z_scale + out.position.w * "
+           "sys.ndc_z_offset;\n";
+    out << pad << "return out;\n";
+  } else if (ctx.rov_mode) {
+    out << pad << "if (!out.killed) {\n";
+    out << pad << "  uint2 pixel_coord = uint2(stage_in.position.xy);\n";
+    out << pad << "  float base_frag_z = out.writes_depth ? out.depth : stage_in.position.z;\n";
+    out << pad << "  xenos_rov_edram_om_commit(edram_rov_buffer, rov_params, sys, pixel_coord,\n";
+    out << pad << "                            sample_mask_in, is_front_facing, base_frag_z,\n";
+    out << pad << "                            rov_dz_dx, rov_dz_dy, out);\n";
+    out << pad << "}\n";
+    if (emit_void_return) {
+      out << pad << "return;\n";
+    }
+  } else {
+    for (std::uint32_t i = 0U; i < max_color_targets; ++i) {
+      const EdramBlendMode mode = ctx.active_rt_blend_modes[i];
+      if (mode == EdramBlendMode::kNone) {
+        continue;
+      }
+      const bool read_dst = (ctx.prog_blend_read_mask & (1U << i)) != 0U;
+      if (mode == EdramBlendMode::k7e3ClampQuantize) {
+        if (read_dst) {
+          out << pad
+              << std::format(
+                     "out.color{0} = xenos_quantize_7e3(xenos_programmable_blend("
+                     "xenos_quantize_7e3(out.color{0}), xenos_quantize_7e3(dst_color{0}), "
+                     "sys.edram_format_flags, sys.padding_0));\n",
+                     i);
+        } else {
+          out << pad << std::format("out.color{0} = xenos_quantize_7e3(out.color{0});\n", i);
+        }
+      } else if (mode == EdramBlendMode::kPwlGamma) {
+        if (read_dst) {
+          out << pad
+              << std::format(
+                     "out.color{0} = xenos_pwl_encode(xenos_programmable_blend("
+                     "saturate(out.color{0}), xenos_pwl_decode(dst_color{0}), "
+                     "sys.edram_format_flags, sys.padding_0));\n",
+                     i);
+        } else {
+          out << pad << std::format("out.color{0} = xenos_pwl_encode(out.color{0});\n", i);
+        }
+      } else if (mode == EdramBlendMode::k16Expand) {
+        if (read_dst) {
+          out << pad
+              << std::format(
+                     "out.color{0} = xenos_clamp_16expand(xenos_programmable_blend("
+                     "xenos_clamp_16expand(out.color{0}), xenos_clamp_16expand(dst_color{0}), "
+                     "sys.edram_format_flags, sys.padding_0));\n",
+                     i);
+        } else {
+          out << pad << std::format("out.color{0} = xenos_clamp_16expand(out.color{0});\n", i);
+        }
+      }
+    }
+    out << pad << "return out;\n";
+  }
+}
+
+void EmitBlock(const ShaderBlock& block, EmitterContext& ctx, std::ostringstream& out,
+               std::uint32_t indent, bool inside_subroutine, std::uint32_t saved_al_depth = 0U) {
+  const std::string pad = Indent(indent);
+  std::optional<std::uint32_t> snapshot_p0_slot;
+  std::string snapshot_p0_var;
+
+  for (std::size_t stmt_idx = 0U; stmt_idx < block.stmts.size(); ++stmt_idx) {
+    const auto& stmt = block.stmts[stmt_idx];
     switch (stmt.kind) {
       case ShaderStmtKind::kAlu: {
         const auto& alu = stmt.alu;
@@ -2171,10 +2288,45 @@ void EmitBlock(const ShaderBlock& block, EmitterContext& ctx, std::ostringstream
 
         const bool predicated = alu.pred_select == AluPredicateSelect::kEqual ||
                                 alu.pred_select == AluPredicateSelect::kNotEqual;
+        const bool mutates_p0 = (alu.has_vector && IsAluVectorPredPush(alu.vector_opc)) ||
+                                (alu.has_scalar && IsAluScalarPredOp(alu.scalar_opc));
+        bool paired_predicated_side_effect = false;
+        if (mutates_p0) {
+          for (std::size_t next_idx = stmt_idx + 1U; next_idx < block.stmts.size(); ++next_idx) {
+            const auto& next_stmt = block.stmts[next_idx];
+            if (next_stmt.kind == ShaderStmtKind::kExport &&
+                next_stmt.export_stmt.slot_index == alu.slot_index) {
+              if (next_stmt.export_stmt.pred_select == AluPredicateSelect::kEqual ||
+                  next_stmt.export_stmt.pred_select == AluPredicateSelect::kNotEqual) {
+                paired_predicated_side_effect = true;
+              }
+            } else if (next_stmt.kind == ShaderStmtKind::kKill &&
+                       next_stmt.kill.slot_index == alu.slot_index) {
+              if (next_stmt.kill.pred_select == AluPredicateSelect::kEqual ||
+                  next_stmt.kill.pred_select == AluPredicateSelect::kNotEqual) {
+                paired_predicated_side_effect = true;
+              }
+            } else {
+              break;
+            }
+          }
+        }
+        if (paired_predicated_side_effect) {
+          snapshot_p0_slot = alu.slot_index;
+          snapshot_p0_var = std::format("slot_p0_{}_{}", alu.slot_index, stmt_idx);
+          out << pad << std::format("const bool {} = p0;\n", snapshot_p0_var);
+        } else {
+          snapshot_p0_slot.reset();
+          snapshot_p0_var.clear();
+        }
 
-        // Evaluate BOTH vector and scalar expressions before committing GPR writes.
-        // Keep SSA variables in enclosing scope so immediately following kExport / kKill can read
-        // them, while guarding any predicated side effects (p0/a0/pv/ps/GPR writes) inside if.
+        // Evaluate BOTH vector and scalar expressions before committing a0/p0/pv/ps/GPR writes
+        // (preserving simultaneous dual-issue read-before-write semantics).
+        std::optional<std::string> vec_pending_a0;
+        std::optional<std::string> vec_pending_p0;
+        std::optional<std::string> sca_pending_a0;
+        std::optional<std::string> sca_pending_p0;
+
         std::uint32_t commit_indent = indent;
         if (predicated) {
           if (alu.has_vector) {
@@ -2186,20 +2338,33 @@ void EmitBlock(const ShaderBlock& block, EmitterContext& ctx, std::ostringstream
           out << pad << std::format("if ({}p0) {{\n", alu.pred_condition ? "" : "!");
           ++commit_indent;
           if (alu.has_vector) {
-            EmitVectorAluExpr(alu, ctx, out, commit_indent, false);
+            EmitVectorAluExpr(alu, ctx, out, commit_indent, false, vec_pending_a0, vec_pending_p0);
           }
           if (alu.has_scalar) {
-            EmitScalarAluExpr(alu, ctx, out, commit_indent, false);
+            EmitScalarAluExpr(alu, ctx, out, commit_indent, false, sca_pending_a0, sca_pending_p0);
           }
         } else {
           if (alu.has_vector) {
-            EmitVectorAluExpr(alu, ctx, out, indent, true);
+            EmitVectorAluExpr(alu, ctx, out, indent, true, vec_pending_a0, vec_pending_p0);
           }
           if (alu.has_scalar) {
-            EmitScalarAluExpr(alu, ctx, out, indent, true);
+            EmitScalarAluExpr(alu, ctx, out, indent, true, sca_pending_a0, sca_pending_p0);
           }
         }
         const std::string cpad = Indent(commit_indent);
+
+        if (vec_pending_a0.has_value()) {
+          out << cpad << std::format("a0 = {};\n", *vec_pending_a0);
+        }
+        if (sca_pending_a0.has_value()) {
+          out << cpad << std::format("a0 = {};\n", *sca_pending_a0);
+        }
+        if (vec_pending_p0.has_value()) {
+          out << cpad << std::format("p0 = ({});\n", *vec_pending_p0);
+        }
+        if (sca_pending_p0.has_value()) {
+          out << cpad << std::format("p0 = ({});\n", *sca_pending_p0);
+        }
 
         if (alu.has_vector) {
           out << cpad << std::format("pv = v_{};\n", alu.vector_ssa_id);
@@ -2227,10 +2392,12 @@ void EmitBlock(const ShaderBlock& block, EmitterContext& ctx, std::ostringstream
       }
 
       case ShaderStmtKind::kVFetch:
+        snapshot_p0_slot.reset();
         EmitVFetchStmt(stmt.vfetch, ctx, out, indent);
         break;
 
       case ShaderStmtKind::kTFetch:
+        snapshot_p0_slot.reset();
         EmitTFetchStmt(stmt.tfetch, ctx, out, indent);
         break;
 
@@ -2238,9 +2405,12 @@ void EmitBlock(const ShaderBlock& block, EmitterContext& ctx, std::ostringstream
         const auto& ex = stmt.export_stmt;
         const bool predicated = ex.pred_select == AluPredicateSelect::kEqual ||
                                 ex.pred_select == AluPredicateSelect::kNotEqual;
+        const std::string pred_expr =
+            (snapshot_p0_slot.has_value() && *snapshot_p0_slot == ex.slot_index) ? snapshot_p0_var
+                                                                                 : std::string("p0");
         std::uint32_t inner = indent;
         if (predicated) {
-          out << pad << std::format("if ({}p0) {{\n", ex.pred_condition ? "" : "!");
+          out << pad << std::format("if ({}{}) {{\n", ex.pred_condition ? "" : "!", pred_expr);
           ++inner;
         }
         const std::string ip = Indent(inner);
@@ -2378,14 +2548,17 @@ void EmitBlock(const ShaderBlock& block, EmitterContext& ctx, std::ostringstream
         }
         const bool predicated = k.pred_select == AluPredicateSelect::kEqual ||
                                 k.pred_select == AluPredicateSelect::kNotEqual;
+        const std::string pred_expr =
+            (snapshot_p0_slot.has_value() && *snapshot_p0_slot == k.slot_index) ? snapshot_p0_var
+                                                                                : std::string("p0");
         const std::string cond = k.is_scalar ? std::format("(s_{} != 0.0f)", k.source_ssa_id)
                                              : std::format("any(v_{} != 0.0f)", k.source_ssa_id);
         const char* kill_action =
             ctx.rov_mode ? "out.killed = true; discard_fragment(); return;" : "discard_fragment();";
         if (predicated) {
           out << pad
-              << std::format("if ({}p0 && {}) {{ {} }}\n", k.pred_condition ? "" : "!", cond,
-                             kill_action);
+              << std::format("if ({}{} && {}) {{ {} }}\n", k.pred_condition ? "" : "!", pred_expr,
+                             cond, kill_action);
         } else {
           out << pad << std::format("if ({}) {{ {} }}\n", cond, kill_action);
         }
@@ -2393,6 +2566,7 @@ void EmitBlock(const ShaderBlock& block, EmitterContext& ctx, std::ostringstream
       }
 
       case ShaderStmtKind::kIf: {
+        snapshot_p0_slot.reset();
         const auto& i = stmt.if_stmt;
         std::string cond;
         if (i.is_predicated) {
@@ -2402,39 +2576,48 @@ void EmitBlock(const ShaderBlock& block, EmitterContext& ctx, std::ostringstream
           cond = i.expected_condition ? bc : std::format("!{}", bc);
         }
         out << pad << std::format("if ({}) {{\n", cond);
-        EmitBlock(i.then_stmts, ctx, out, indent + 1U, inside_subroutine);
+        EmitBlock(i.then_stmts, ctx, out, indent + 1U, inside_subroutine, saved_al_depth);
         if (!i.else_stmts.stmts.empty()) {
           out << pad << "} else {\n";
-          EmitBlock(i.else_stmts, ctx, out, indent + 1U, inside_subroutine);
+          EmitBlock(i.else_stmts, ctx, out, indent + 1U, inside_subroutine, saved_al_depth);
         }
         out << pad << "}\n";
         break;
       }
 
       case ShaderStmtKind::kLoop: {
+        snapshot_p0_slot.reset();
         const auto& l = stmt.loop_stmt;
         const std::uint32_t lc_idx = l.loop_const_index & (max_loop_constants - 1U);
         out << pad << "{\n";
         const std::string ip = Indent(indent + 1U);
         out << ip << std::format("uint loop_ctrl = sys.loop_constants[{}u];\n", lc_idx);
         out << ip << "uint loop_count = loop_ctrl & 0xFFu;\n";
-        out << ip << "int loop_start = int((loop_ctrl >> 8u) & 0xFFu);\n";
-        out << ip << "int loop_step = int(char((loop_ctrl >> 16u) & 0xFFu));\n";
-        out << ip << "int saved_aL = aL;\n";
+        if (!l.is_repeat) {
+          out << ip << "int loop_start = int((loop_ctrl >> 8u) & 0xFFu);\n";
+          out << ip << "int loop_step = int(char((loop_ctrl >> 16u) & 0xFFu));\n";
+          out << ip << std::format("int saved_aL_{} = aL;\n", saved_al_depth);
+        }
         out << ip << "for (uint loop_iter = 0u; loop_iter < loop_count; ++loop_iter) {\n";
-        out << Indent(indent + 2U) << "aL = loop_start + int(loop_iter) * loop_step;\n";
-        EmitBlock(l.body, ctx, out, indent + 2U, inside_subroutine);
+        if (!l.is_repeat) {
+          out << Indent(indent + 2U) << "aL = loop_start + int(loop_iter) * loop_step;\n";
+        }
+        EmitBlock(l.body, ctx, out, indent + 2U, inside_subroutine,
+                  l.is_repeat ? saved_al_depth : (saved_al_depth + 1U));
         if (l.has_predicated_break) {
           out << Indent(indent + 2U)
               << std::format("if ({}p0) {{ break; }}\n", l.break_condition ? "" : "!");
         }
         out << ip << "}\n";
-        out << ip << "aL = saved_aL;\n";
+        if (!l.is_repeat) {
+          out << ip << std::format("aL = saved_aL_{};\n", saved_al_depth);
+        }
         out << pad << "}\n";
         break;
       }
 
       case ShaderStmtKind::kCall: {
+        snapshot_p0_slot.reset();
         const auto& c = stmt.call_stmt;
         const std::string call_expr =
             std::format("{}({});", c.target_name, FormatSubroutineCallArgs(ctx));
@@ -2456,10 +2639,166 @@ void EmitBlock(const ShaderBlock& block, EmitterContext& ctx, std::ostringstream
       }
 
       case ShaderStmtKind::kReturn:
+        snapshot_p0_slot.reset();
         if (inside_subroutine) {
+          if (saved_al_depth > 0U) {
+            out << pad << "aL = saved_aL_0;\n";
+          }
           out << pad << "return;\n";
         }
         break;
+
+      case ShaderStmtKind::kBreak:
+        snapshot_p0_slot.reset();
+        out << pad << "break;\n";
+        break;
+
+      case ShaderStmtKind::kContinue:
+        snapshot_p0_slot.reset();
+        out << pad << "continue;\n";
+        break;
+
+      case ShaderStmtKind::kEndShader:
+        snapshot_p0_slot.reset();
+        if (inside_subroutine) {
+          if (saved_al_depth > 0U) {
+            out << pad << "aL = saved_aL_0;\n";
+          }
+          out << pad << "return;\n";
+        } else {
+          EmitShaderEpilogue(ctx, out, indent, true);
+        }
+        break;
+
+      case ShaderStmtKind::kCfStateMachine: {
+        snapshot_p0_slot.reset();
+        const auto& sm = stmt.cf_state_machine;
+        bool has_loops = false;
+        for (const auto& cf_case : sm.cases) {
+          if (cf_case.is_loop_start || cf_case.is_loop_end) {
+            has_loops = true;
+            break;
+          }
+        }
+        out << pad << "{\n";
+        const std::string ip = Indent(indent + 1U);
+        const std::string cp = Indent(indent + 2U);
+        const std::string bp = Indent(indent + 3U);
+        out << ip << std::format("uint cf_pc = {}u;\n", sm.entry_cf_index);
+        out << ip << "uint cf_guard = 0u;\n";
+        if (has_loops) {
+          out << ip << "uint cf_loop_rem[4] = { 0u, 0u, 0u, 0u };\n";
+          out << ip << "int cf_loop_step[4] = { 0, 0, 0, 0 };\n";
+          out << ip << "int cf_loop_saved_al[4] = { 0, 0, 0, 0 };\n";
+          out << ip << "bool cf_loop_is_repeat[4] = { false, false, false, false };\n";
+          out << ip << "uint cf_loop_depth = 0u;\n";
+        }
+        out << ip
+            << std::format("while (cf_pc != {}u && cf_guard++ < 65536u) {{\n", sm.exit_cf_index);
+        out << cp << "switch (cf_pc) {\n";
+        for (const auto& cf_case : sm.cases) {
+          out << cp << std::format("  case {}u: {{\n", cf_case.cf_index);
+          EmitBlock(cf_case.body, ctx, out, indent + 4U, inside_subroutine, saved_al_depth);
+          if (cf_case.ends_shader) {
+            if (inside_subroutine) {
+              if (has_loops) {
+                out << bp << "  if (cf_loop_depth > 0u) { aL = cf_loop_saved_al[0]; }\n";
+              }
+              if (saved_al_depth > 0U) {
+                out << bp << "  aL = saved_aL_0;\n";
+              }
+              out << bp << "  return;\n";
+            } else {
+              EmitShaderEpilogue(ctx, out, indent + 4U, true);
+            }
+          } else if (cf_case.returns_subroutine) {
+            if (inside_subroutine) {
+              if (has_loops) {
+                out << bp << "  if (cf_loop_depth > 0u) { aL = cf_loop_saved_al[0]; }\n";
+              }
+              if (saved_al_depth > 0U) {
+                out << bp << "  aL = saved_aL_0;\n";
+              }
+              out << bp << "  return;\n";
+            } else {
+              out << bp << std::format("  cf_pc = {}u;\n", sm.exit_cf_index);
+              out << bp << "  break;\n";
+            }
+          } else if (cf_case.has_jump) {
+            if (cf_case.jump.is_unconditional) {
+              out << bp << std::format("  cf_pc = {}u;\n", cf_case.jump.target_cf_index);
+            } else {
+              std::string jcond;
+              if (cf_case.jump.is_predicated) {
+                jcond = cf_case.jump.expected_condition ? "p0" : "!p0";
+              } else {
+                const std::string bc =
+                    std::format("xenos_bool_const(sys, {}u)", cf_case.jump.bool_addr);
+                jcond = cf_case.jump.expected_condition ? bc : std::format("!{}", bc);
+              }
+              out << bp
+                  << std::format("  cf_pc = ({}) ? {}u : {}u;\n", jcond,
+                                 cf_case.jump.target_cf_index, cf_case.next_cf_index);
+            }
+            out << bp << "  break;\n";
+          } else if (cf_case.is_loop_start) {
+            const std::uint32_t lc_idx = cf_case.loop_const_index & (max_loop_constants - 1U);
+            const std::uint32_t skip_pc = (cf_case.loop_pair_cf_index < sm.exit_cf_index)
+                                              ? (cf_case.loop_pair_cf_index + 1U)
+                                              : sm.exit_cf_index;
+            out << bp << std::format("  uint lc = sys.loop_constants[{}u];\n", lc_idx);
+            out << bp << "  uint lcnt = lc & 0xFFu;\n";
+            out << bp << std::format("  if (lcnt == 0u) {{ cf_pc = {}u; break; }}\n", skip_pc);
+            out << bp << "  if (cf_loop_depth < 4u) {\n";
+            out << bp << "    cf_loop_rem[cf_loop_depth] = lcnt;\n";
+            out << bp << "    cf_loop_step[cf_loop_depth] = int(char((lc >> 16u) & 0xFFu));\n";
+            out << bp << "    cf_loop_saved_al[cf_loop_depth] = aL;\n";
+            out << bp
+                << std::format("    cf_loop_is_repeat[cf_loop_depth] = {};\n",
+                               cf_case.loop_is_repeat ? "true" : "false");
+            if (!cf_case.loop_is_repeat) {
+              out << bp << "    aL = int((lc >> 8u) & 0xFFu);\n";
+            }
+            out << bp << "    ++cf_loop_depth;\n";
+            out << bp << "  }\n";
+            out << bp << std::format("  cf_pc = {}u;\n", cf_case.next_cf_index);
+            out << bp << "  break;\n";
+          } else if (cf_case.is_loop_end) {
+            out << bp << "  if (cf_loop_depth > 0u) {\n";
+            if (cf_case.loop_has_predicated_break) {
+              out << bp
+                  << std::format("    bool lbrk = {}p0;\n",
+                                 cf_case.loop_break_condition ? "" : "!");
+            } else {
+              out << bp << "    bool lbrk = false;\n";
+            }
+            out << bp << "    if (!lbrk && cf_loop_rem[cf_loop_depth - 1u] > 1u) {\n";
+            out << bp << "      --cf_loop_rem[cf_loop_depth - 1u];\n";
+            out << bp << "      if (!cf_loop_is_repeat[cf_loop_depth - 1u]) {\n";
+            out << bp << "        aL += cf_loop_step[cf_loop_depth - 1u];\n";
+            out << bp << "      }\n";
+            out << bp << std::format("      cf_pc = {}u;\n", cf_case.loop_pair_cf_index + 1U);
+            out << bp << "      break;\n";
+            out << bp << "    }\n";
+            out << bp << "    --cf_loop_depth;\n";
+            out << bp << "    if (!cf_loop_is_repeat[cf_loop_depth]) {\n";
+            out << bp << "      aL = cf_loop_saved_al[cf_loop_depth];\n";
+            out << bp << "    }\n";
+            out << bp << "  }\n";
+            out << bp << std::format("  cf_pc = {}u;\n", cf_case.next_cf_index);
+            out << bp << "  break;\n";
+          } else {
+            out << bp << std::format("  cf_pc = {}u;\n", cf_case.next_cf_index);
+            out << bp << "  break;\n";
+          }
+          out << cp << "  }\n";
+        }
+        out << cp << std::format("  default: cf_pc = {}u; break;\n", sm.exit_cf_index);
+        out << cp << "}\n";
+        out << ip << "}\n";
+        out << pad << "}\n";
+        break;
+      }
     }
   }
 }
@@ -2607,7 +2946,10 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
       .rov_mode = rov_mode,
       .domain_mode = domain_mode,
       .compute_mode = compute_mode,
+      .void_vs_mode = void_vs_mode,
       .uses_tex_state = false,
+      .active_rt_blend_modes = {},
+      .prog_blend_read_mask = 0U,
       .declared_texture_dims = {},
       .has_declared_texture = {},
       .used_rgb_vfetch_slots = {},
@@ -2679,6 +3021,8 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
       }
     }
   }
+  ctx.active_rt_blend_modes = active_rt_blend_modes;
+  ctx.prog_blend_read_mask = prog_blend_read_mask;
   result.programmable_blend_rt_mask = prog_blend_read_mask;
 
   bool uses_cube_alu = false;
@@ -2936,114 +3280,45 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
   EmitBlock(module.main_block, ctx, out, 1U, false);
   out << '\n';
 
-  if (memexport_active) {
-    out << "  xenos_memexport_flush(guest_ram, fetch_consts, memexport_addr, "
-           "memexport_addr_valid,\n";
-    out << "                        memexport_stream_idx, memexport_data, "
-           "memexport_written_mask);\n";
-  }
+  EmitShaderEpilogue(ctx, out, 1U, false);
+  out << "}\n";
 
-  if (domain_mode) {
-    out << "  // Xenos clip-space Z -> Metal [0, 1] NDC adjustment.\n";
-    out << "  out.position.z = out.position.z * sys.ndc_z_scale + out.position.w * "
-           "sys.ndc_z_offset;\n";
-    out << "  return out;\n";
-    out << "}\n";
-    if (compute_mode) {
-      out << '\n';
-      out << std::format("kernel void {}(\n", entry);
-      out << "    uint patch_index [[thread_position_in_grid]],\n";
-      out << std::format("    constant XelloSystemConstants& sys [[buffer({})]],\n",
-                         system_constants_buffer_index);
-      out << std::format("    constant float4* float_consts [[buffer({})]],\n",
-                         float_constants_buffer_index);
-      out << std::format("    constant XelloFetchConstants& fetch_consts [[buffer({})]],\n",
-                         fetch_constants_buffer_index);
-      std::vector<std::string> k_decls;
-      std::string k_args =
-          "patch_index, float3(0.0f, 0.0f, 1.0f), sys, float_consts, fetch_consts, guest_ram";
-      for (const auto& tb : meta.texture_bindings) {
-        k_decls.push_back(std::format("    {} tex_{} [[texture({})]]", TextureTypeMsl(tb.dimension),
-                                      tb.fetch_slot, texture_binding_base + tb.fetch_slot));
-        k_args += std::format(", tex_{}", tb.fetch_slot);
-      }
-      for (const std::uint32_t vf_slot : ctx.used_rgb_vfetch_slots) {
-        k_decls.push_back(
-            std::format("    texture_buffer<float, access::read> vfetch_rgb_{} [[texture({})]]",
-                        vf_slot, vfetch_texture_buffer_base + vf_slot));
-        k_args += std::format(", vfetch_rgb_{}", vf_slot);
-      }
-      for (const std::uint32_t smp_slot : ctx.used_samplers) {
-        k_decls.push_back(std::format("    sampler smp_{} [[sampler({})]]", smp_slot,
-                                      sampler_binding_base + smp_slot));
-        k_args += std::format(", smp_{}", smp_slot);
-      }
-      out << std::format("    device {}uint* guest_ram [[buffer({})]]{}\n",
-                         memexport_active ? "" : "const ", guest_ram_buffer_index,
-                         !k_decls.empty() ? "," : ") {");
-      for (std::size_t i = 0U; i < k_decls.size(); ++i) {
-        out << k_decls[i] << ((i + 1U < k_decls.size()) ? ",\n" : ") {\n");
-      }
-      out << std::format("  (void){}({});\n", domain_fn_name, k_args);
-      out << "}\n";
+  if (domain_mode && compute_mode) {
+    out << '\n';
+    out << std::format("kernel void {}(\n", entry);
+    out << "    uint patch_index [[thread_position_in_grid]],\n";
+    out << std::format("    constant XelloSystemConstants& sys [[buffer({})]],\n",
+                       system_constants_buffer_index);
+    out << std::format("    constant float4* float_consts [[buffer({})]],\n",
+                       float_constants_buffer_index);
+    out << std::format("    constant XelloFetchConstants& fetch_consts [[buffer({})]],\n",
+                       fetch_constants_buffer_index);
+    std::vector<std::string> k_decls;
+    std::string k_args =
+        "patch_index, float3(0.0f, 0.0f, 1.0f), sys, float_consts, fetch_consts, guest_ram";
+    for (const auto& tb : meta.texture_bindings) {
+      k_decls.push_back(std::format("    {} tex_{} [[texture({})]]", TextureTypeMsl(tb.dimension),
+                                    tb.fetch_slot, texture_binding_base + tb.fetch_slot));
+      k_args += std::format(", tex_{}", tb.fetch_slot);
     }
-  } else if (compute_mode || void_vs_mode) {
-    out << "}\n";
-  } else if (module.shader_type == ShaderType::kVertex) {
-    out << "  // Xenos clip-space Z -> Metal [0, 1] NDC adjustment.\n";
-    out << "  out.position.z = out.position.z * sys.ndc_z_scale + out.position.w * "
-           "sys.ndc_z_offset;\n";
-    out << "  return out;\n";
-    out << "}\n";
-  } else if (rov_mode) {
-    out << "  if (!out.killed) {\n";
-    out << "    uint2 pixel_coord = uint2(stage_in.position.xy);\n";
-    out << "    float base_frag_z = out.writes_depth ? out.depth : stage_in.position.z;\n";
-    out << "    xenos_rov_edram_om_commit(edram_rov_buffer, rov_params, sys, pixel_coord,\n";
-    out << "                              sample_mask_in, is_front_facing, base_frag_z,\n";
-    out << "                              rov_dz_dx, rov_dz_dy, out);\n";
-    out << "  }\n";
-    out << "}\n";
-  } else {
-    for (std::uint32_t i = 0U; i < max_color_targets; ++i) {
-      const EdramBlendMode mode = active_rt_blend_modes[i];
-      if (mode == EdramBlendMode::kNone) {
-        continue;
-      }
-      const bool read_dst = (prog_blend_read_mask & (1U << i)) != 0U;
-      if (mode == EdramBlendMode::k7e3ClampQuantize) {
-        if (read_dst) {
-          out << std::format(
-              "  out.color{0} = xenos_quantize_7e3(xenos_programmable_blend("
-              "xenos_quantize_7e3(out.color{0}), xenos_quantize_7e3(dst_color{0}), "
-              "sys.edram_format_flags, sys.padding_0));\n",
-              i);
-        } else {
-          out << std::format("  out.color{0} = xenos_quantize_7e3(out.color{0});\n", i);
-        }
-      } else if (mode == EdramBlendMode::kPwlGamma) {
-        if (read_dst) {
-          out << std::format(
-              "  out.color{0} = xenos_pwl_encode(xenos_programmable_blend("
-              "saturate(out.color{0}), xenos_pwl_decode(dst_color{0}), "
-              "sys.edram_format_flags, sys.padding_0));\n",
-              i);
-        } else {
-          out << std::format("  out.color{0} = xenos_pwl_encode(out.color{0});\n", i);
-        }
-      } else if (mode == EdramBlendMode::k16Expand) {
-        if (read_dst) {
-          out << std::format(
-              "  out.color{0} = xenos_clamp_16expand(xenos_programmable_blend("
-              "xenos_clamp_16expand(out.color{0}), xenos_clamp_16expand(dst_color{0}), "
-              "sys.edram_format_flags, sys.padding_0));\n",
-              i);
-        } else {
-          out << std::format("  out.color{0} = xenos_clamp_16expand(out.color{0});\n", i);
-        }
-      }
+    for (const std::uint32_t vf_slot : ctx.used_rgb_vfetch_slots) {
+      k_decls.push_back(
+          std::format("    texture_buffer<float, access::read> vfetch_rgb_{} [[texture({})]]",
+                      vf_slot, vfetch_texture_buffer_base + vf_slot));
+      k_args += std::format(", vfetch_rgb_{}", vf_slot);
     }
-    out << "  return out;\n";
+    for (const std::uint32_t smp_slot : ctx.used_samplers) {
+      k_decls.push_back(std::format("    sampler smp_{} [[sampler({})]]", smp_slot,
+                                    sampler_binding_base + smp_slot));
+      k_args += std::format(", smp_{}", smp_slot);
+    }
+    out << std::format("    device {}uint* guest_ram [[buffer({})]]{}\n",
+                       memexport_active ? "" : "const ", guest_ram_buffer_index,
+                       !k_decls.empty() ? "," : ") {");
+    for (std::size_t i = 0U; i < k_decls.size(); ++i) {
+      out << k_decls[i] << ((i + 1U < k_decls.size()) ? ",\n" : ") {\n");
+    }
+    out << std::format("  (void){}({});\n", domain_fn_name, k_args);
     out << "}\n";
   }
 

@@ -32,10 +32,33 @@ namespace {
   }
 }
 
+// IEEE-754 round-to-nearest-even independent of the active host FPCR.RMode / FE_* state (H-2).
+[[nodiscard]] double RoundNearestTiesToEven(double x) noexcept {
+  if (!std::isfinite(x)) {
+    return x;
+  }
+  constexpr double k_two_to_52 = 4503599627370496.0;
+  if (std::fabs(x) >= k_two_to_52) {
+    return x;
+  }
+  const double fl = std::floor(x);
+  const double frac = x - fl;
+  if (frac < 0.5) {
+    return (fl == 0.0) ? std::copysign(0.0, x) : fl;
+  }
+  if (frac > 0.5) {
+    const double ce = fl + 1.0;
+    return (ce == 0.0) ? std::copysign(0.0, x) : ce;
+  }
+  const double half = fl * 0.5;
+  const double res = (std::floor(half) == half) ? fl : (fl + 1.0);
+  return (res == 0.0) ? std::copysign(0.0, x) : res;
+}
+
 [[nodiscard]] double ApplyRounding(double x, RoundingMode mode) noexcept {
   switch (mode) {
     case RoundingMode::kToNearest:
-      return std::nearbyint(x);
+      return RoundNearestTiesToEven(x);
     case RoundingMode::kToZero:
       return std::trunc(x);
     case RoundingMode::kToPosInf:
@@ -43,7 +66,7 @@ namespace {
     case RoundingMode::kToNegInf:
       return std::floor(x);
     case RoundingMode::kDynamic:
-      return std::nearbyint(x);
+      return RoundNearestTiesToEven(x);
   }
   return x;
 }
