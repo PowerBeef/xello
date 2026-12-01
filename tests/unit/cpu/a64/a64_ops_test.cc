@@ -439,11 +439,11 @@ TEST_CASE("A64 executes NEON VMX128 (vperm TBL, FMLA, dot3/4, CR6, D3D pack/unpa
   CHECK(ctx.cr_fields[6] == 0x8U);
   CHECK(ctx.cr_fields[7] == 0x2U);
 
-  CHECK(ctx.v[15].u32[0] == 0xFFFF8000U);  // A=255, R=255, G=128, B=0
-  CHECK(ctx.v[16].u32[0] == 0x404000FFU);  // Xenon 3.0 + 255 * 2^-22
-  CHECK(ctx.v[16].u32[1] == 0x40400080U);  // Xenon 3.0 + 128 * 2^-22
-  CHECK(ctx.v[16].u32[2] == 0x40400000U);  // Xenon 3.0 +   0 * 2^-22
-  CHECK(ctx.v[16].u32[3] == 0x404000FFU);  // Xenon 3.0 + 255 * 2^-22
+  CHECK(ctx.v[15].u32[3] == 0xFFFF8000U);  // Word 3: A=255, R=255, G=128, B=0
+  CHECK(ctx.v[16].u32[0] == 0x3F8000FFU);  // Xenon 1.0f-biased: 0x3F800000 | R (255)
+  CHECK(ctx.v[16].u32[1] == 0x3F800080U);  // Xenon 1.0f-biased: 0x3F800000 | G (128)
+  CHECK(ctx.v[16].u32[2] == 0x3F800000U);  // Xenon 1.0f-biased: 0x3F800000 | B (0)
+  CHECK(ctx.v[16].u32[3] == 0x3F8000FFU);  // Xenon 1.0f-biased: 0x3F800000 | A (255)
 
   CHECK(ctx.v[17].f32[0] == Catch::Approx(1.0F));
   CHECK(ctx.v[17].f32[1] == Catch::Approx(2.0F));
@@ -965,11 +965,11 @@ TEST_CASE("A64Emitter P0-11: constinit dispatch table, huge immediates, and huge
     const std::uint64_t expected_x =
         ((ctx.r[3] & 0x123456789ABCDEF0ULL) | 0x0F0E0D0C0B0A0908ULL) ^ 0x13579BDF2468ACE0ULL;
     CHECK(ctx.r[4] == expected_x);
-    CHECK(ctx.v[1].u32[0] == 0xFFAA5533U);
-    CHECK(ctx.v[2].u32[0] == 0x404000AAU);
-    CHECK(ctx.v[2].u32[1] == 0x40400055U);
-    CHECK(ctx.v[2].u32[2] == 0x40400033U);
-    CHECK(ctx.v[2].u32[3] == 0x404000FFU);
+    CHECK(ctx.v[1].u32[3] == 0xFFAA5533U);
+    CHECK(ctx.v[2].u32[0] == 0x3F8000AAU);
+    CHECK(ctx.v[2].u32[1] == 0x3F800055U);
+    CHECK(ctx.v[2].u32[2] == 0x3F800033U);
+    CHECK(ctx.v[2].u32[3] == 0x3F8000FFU);
     CHECK(fx.backend.code_cache().AuditAllCommittedCode().IsClean());
   }
 }

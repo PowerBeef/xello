@@ -7,6 +7,7 @@
 #include "xello/base/logging.h"
 #include "xello/gpu/common/graphics_system.h"
 #include "xello/gpu/metal4/metal4_graphics_system.h"
+#include "xello/hid/gamepad_mapping.h"
 #include "xello/hid/input_system.h"
 #include "xello/hid/mac_input_system.h"
 #include "xello/kernel/kernel_state.h"
@@ -972,6 +973,30 @@ struct HuffmanTree {
   return false;
 }
 
+void PushNullInputKeystrokeTransitions(hid::NullInputSystem& null_in, std::uint32_t user_index,
+                                       std::uint16_t prev_buttons, std::uint16_t next_buttons) {
+  const auto changed = static_cast<std::uint16_t>(prev_buttons ^ next_buttons);
+  if (changed == 0U) {
+    return;
+  }
+  for (std::uint32_t bit = 0U; bit < 16U; ++bit) {
+    const auto mask = static_cast<std::uint16_t>(1U << bit);
+    if ((changed & mask) == 0U) {
+      continue;
+    }
+    const std::uint16_t vk = hid::XInputButtonBitToVirtualKey(mask);
+    if (vk == 0U) {
+      continue;
+    }
+    hid::XInputKeystroke ks{};
+    ks.virtual_key = vk;
+    ks.flags =
+        ((next_buttons & mask) != 0U) ? hid::xinput_keystroke_keydown : hid::xinput_keystroke_keyup;
+    ks.user_index = static_cast<std::uint8_t>(user_index);
+    null_in.PushVirtualKeystroke(ks);
+  }
+}
+
 void ApplyVirtualControllerState(Emulator& emulator, std::uint32_t user_index,
                                  const hid::XInputGamepad& gamepad) {
   hid::IInputSystem* input = emulator.input_system();
@@ -979,7 +1004,15 @@ void ApplyVirtualControllerState(Emulator& emulator, std::uint32_t user_index,
     return;
   }
   if (auto* null_in = dynamic_cast<hid::NullInputSystem*>(input)) {
+    hid::XInputState prev_state{};
+    std::uint16_t prev_buttons = 0U;
+    if (null_in->GetState(user_index, &prev_state) == hid::InputResult::kSuccess) {
+      prev_buttons = prev_state.gamepad.buttons;
+    }
     null_in->SetUserConnected(user_index, true);
+    null_in->SetVirtualState(user_index, gamepad);
+    PushNullInputKeystrokeTransitions(*null_in, user_index, prev_buttons, gamepad.buttons);
+    return;
   }
   input->SetVirtualState(user_index, gamepad);
 }
@@ -990,6 +1023,18 @@ void ReleaseAllVirtualControllers(Emulator& emulator) {
     return;
   }
   const hid::XInputGamepad neutral{};
+  if (auto* null_in = dynamic_cast<hid::NullInputSystem*>(input)) {
+    for (std::uint32_t u = 0U; u < hid::max_input_users; ++u) {
+      hid::XInputState prev_state{};
+      std::uint16_t prev_buttons = 0U;
+      if (null_in->GetState(u, &prev_state) == hid::InputResult::kSuccess) {
+        prev_buttons = prev_state.gamepad.buttons;
+      }
+      null_in->SetVirtualState(u, neutral);
+      PushNullInputKeystrokeTransitions(*null_in, u, prev_buttons, 0U);
+    }
+    return;
+  }
   for (std::uint32_t u = 0U; u < hid::max_input_users; ++u) {
     input->SetVirtualState(u, neutral);
   }
@@ -1864,12 +1909,21 @@ struct PlaytestLaunchTarget {
                     report.perf.peak_rss_mib, run_config.thresholds.high_rss_mib_threshold));
     }
     if (!report.boot.unimplemented_ordinals.empty()) {
-      const auto& top = report.boot.unimplemented_ordinals.front();
+      std::string hits_desc;
+      const std::size_t max_listed =
+          std::min<std::size_t>(report.boot.unimplemented_ordinals.size(), 5U);
+      for (std::size_t i = 0U; i < max_listed; ++i) {
+        const auto& hit = report.boot.unimplemented_ordinals[i];
+        if (i > 0U) {
+          hits_desc += ", ";
+        }
+        hits_desc += hit.library + "!@" + std::to_string(hit.ordinal) + " (" + hit.name + ") x" +
+                     std::to_string(hit.hit_count);
+      }
       report.issues.push_back(MakeIssue(
           IssueSeverity::kInfo, IssueCategory::kUnimplementedKernelOrdinal, report.steps.size(), 0U,
           "Guest invoked " + std::to_string(report.boot.unimplemented_ordinals.size()) +
-              " unique unimplemented kernel ordinal(s); top hit: " + top.library + "!@" +
-              std::to_string(top.ordinal) + " (" + top.name + ") x" + std::to_string(top.hit_count),
+              " unique unimplemented kernel ordinal(s); top hit: " + hits_desc,
           "xello-kernel (xboxkrnl / xam HLE)", {}, {},
           static_cast<double>(report.boot.unimplemented_ordinals.size()), 0.0));
     }

@@ -249,6 +249,34 @@ enum class ConvertFlags : std::uint8_t {
   return static_cast<ConvertFlags>((raw_flags >> 4U) & 0x0FU);
 }
 
+// Bitfield descriptor packed into Operand::imm_u64 for kBitfieldExtract / kBitfieldInsert:
+//   bits [0..7]  : src_lsb (0..W-1, LSB-0 starting bit in src)
+//   bits [8..15] : dst_lsb (0..W-1, LSB-0 starting bit in dest)
+//   bits [16..23]: width   (1..W, number of contiguous bits)
+// Invariant (validated by HIRValidator):
+//   type in {kInt32, kInt64} with W = TypeBitSize(type),
+//   1 <= width <= W, src_lsb + width <= W, dst_lsb + width <= W,
+//   and (src_lsb == 0 || dst_lsb == 0) (1-to-1 single-instruction ARM64 UBFM / BFM).
+struct BitfieldImm {
+  std::uint8_t src_lsb = 0U;
+  std::uint8_t dst_lsb = 0U;
+  std::uint8_t width = 1U;
+};
+
+[[nodiscard]] constexpr std::uint64_t PackBitfieldImm(std::uint8_t src_lsb, std::uint8_t dst_lsb,
+                                                      std::uint8_t width) noexcept {
+  return static_cast<std::uint64_t>(src_lsb) | (static_cast<std::uint64_t>(dst_lsb) << 8U) |
+         (static_cast<std::uint64_t>(width) << 16U);
+}
+
+[[nodiscard]] constexpr BitfieldImm UnpackBitfieldImm(std::uint64_t packed) noexcept {
+  return BitfieldImm{
+      .src_lsb = static_cast<std::uint8_t>(packed & 0xFFU),
+      .dst_lsb = static_cast<std::uint8_t>((packed >> 8U) & 0xFFU),
+      .width = static_cast<std::uint8_t>((packed >> 16U) & 0xFFU),
+  };
+}
+
 // Arithmetic signedness/saturation flags for scalar kMulHi / kDiv and vector ops.
 enum class ArithFlags : std::uint8_t {
   kNone = 0U,

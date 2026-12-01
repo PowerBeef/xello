@@ -832,3 +832,366 @@ TEST_CASE("BUG-06: MemorySequenceCombinationPass rejects boundary-straddling 0x9
   CHECK_FALSE(HasMemFlag(load_flags, MemFlags::kKnownPhysicalDirect));
   CHECK_FALSE(HasMemFlag(load_flags, MemFlags::kKnownVirtualLow));
 }
+
+TEST_CASE("CPU-OPT-1: kBitfieldExtract and kBitfieldInsert validation, folding, and optimization",
+          "[hir][bitfield]") {
+  SECTION("HIRValidator accepts valid UBFX/UBFIZ/BFXIL/BFI forms and rejects malformed forms") {
+    {
+      HIRBuilder b;
+      HIRValue* x32 = b.LoadContext(0U, TypeName::kInt32);
+      HIRValue* y32 = b.LoadContext(4U, TypeName::kInt32);
+      HIRValue* x64 = b.LoadContext(8U, TypeName::kInt64);
+      HIRValue* y64 = b.LoadContext(16U, TypeName::kInt64);
+      b.StoreContext(32U, b.BitfieldExtract(x32, 4U, 0U, 8U));   // UBFX i32
+      b.StoreContext(36U, b.BitfieldExtract(x32, 0U, 4U, 8U));   // UBFIZ i32
+      b.StoreContext(40U, b.BitfieldExtract(x64, 0U, 0U, 64U));  // Full-width i64
+      b.StoreContext(48U, b.BitfieldExtract(x64, 63U, 0U, 1U));  // Top bit extract
+      b.StoreContext(56U, b.BitfieldInsert(y32, x32, 12U, 0U, 8U));
+      b.StoreContext(64U, b.BitfieldInsert(y64, x64, 0U, 16U, 24U));
+      b.Return();
+      b.Finalize();
+      CHECK(HIRValidator::Validate(b.Module()).valid);
+      const std::string dump = b.Module().Dump();
+      CHECK(dump.find("bf_extract.s4.d0.w8") != std::string::npos);
+      CHECK(dump.find("bf_insert.s0.d16.w24") != std::string::npos);
+    }
+
+    auto expect_invalid = [](auto&& build_fn) {
+      HIRBuilder b;
+      build_fn(b);
+      b.Return();
+      b.Finalize();
+      CHECK_FALSE(HIRValidator::Validate(b.Module()).valid);
+    };
+
+    // Both src_lsb > 0 and dst_lsb > 0 (not representable by single ARM64 UBFM/BFM).
+    expect_invalid([](HIRBuilder& b) {
+      HIRValue* x = b.LoadContext(0U, TypeName::kInt64);
+      b.StoreContext(8U, b.BitfieldExtract(x, 4U, 8U, 8U));
+    });
+    expect_invalid([](HIRBuilder& b) {
+      HIRValue* x = b.LoadContext(0U, TypeName::kInt64);
+      HIRValue* y = b.LoadContext(8U, TypeName::kInt64);
+      b.StoreContext(16U, b.BitfieldInsert(x, y, 4U, 8U, 8U));
+    });
+    // Width == 0 or out-of-range src_lsb/dst_lsb + width > W.
+    expect_invalid([](HIRBuilder& b) {
+      HIRValue* x = b.LoadContext(0U, TypeName::kInt32);
+      b.StoreContext(8U, b.BitfieldExtract(x, 0U, 0U, 0U));
+    });
+    expect_invalid([](HIRBuilder& b) {
+      HIRValue* x = b.LoadContext(0U, TypeName::kInt32);
+      b.StoreContext(8U, b.BitfieldExtract(x, 28U, 0U, 8U));
+    });
+    expect_invalid([](HIRBuilder& b) {
+      HIRValue* x = b.LoadContext(0U, TypeName::kInt64);
+      HIRValue* y = b.LoadContext(8U, TypeName::kInt64);
+      b.StoreContext(16U, b.BitfieldInsert(x, y, 0U, 60U, 8U));
+    });
+    // Disallowed narrow type (i16).
+    expect_invalid([](HIRBuilder& b) {
+      HIRValue* x = b.LoadContext(0U, TypeName::kInt16);
+      b.StoreContext(8U, b.BitfieldExtract(x, 0U, 0U, 8U));
+    });
+    // Non-zero reserved bits in packed immediate.
+    expect_invalid([](HIRBuilder& b) {
+      HIRValue* x = b.LoadContext(0U, TypeName::kInt64);
+      HIRValue* e = b.BitfieldExtract(x, 0U, 0U, 8U);
+      e->def->src2.imm_u64 |= (1ULL << 24U);
+      b.StoreContext(8U, e);
+    });
+  }
+
+  SECTION("ConstantPropagationPass folds bitfield extract and insert bit-accurately") {
+    HIRBuilder b;
+    HIRValue* c32 = b.LoadConstantUint32(0x12345678U);
+    HIRValue* base32 = b.LoadConstantUint32(0xAABBCCDDU);
+    HIRValue* c64 = b.LoadConstantUint64(0x0123456789ABCDEFULL);
+    HIRValue* base64 = b.LoadConstantUint64(0xFEDCBA9876543210ULL);
+
+    b.StoreContext(0U, b.BitfieldExtract(c32, 8U, 0U, 12U));           // 0x456
+    b.StoreContext(4U, b.BitfieldExtract(c32, 0U, 16U, 12U));          // 0x06780000
+    b.StoreContext(8U, b.BitfieldExtract(c64, 48U, 0U, 16U));          // 0x0123
+    b.StoreContext(16U, b.BitfieldExtract(c64, 0U, 32U, 32U));         // 0x89ABCDEF00000000
+    b.StoreContext(24U, b.BitfieldInsert(base32, c32, 16U, 0U, 16U));  // 0xAABB1234
+    b.StoreContext(32U, b.BitfieldInsert(base64, c64, 0U, 16U, 16U));  // ...7654CDEF3210
+    b.StoreContext(40U, b.BitfieldInsert(base64, c64, 32U, 0U, 32U));  // 0xFEDCBA9801234567
+    b.StoreContext(48U, b.BitfieldExtract(c64, 0U, 0U, 64U));          // identity
+    b.Return();
+    b.Finalize();
+
+    ConstantPropagationPass cp;
+    DeadCodeEliminationPass dce;
+    CompilerOptions opts;
+    CHECK(cp.Run(b.Module(), opts));
+    dce.Run(b.Module(), opts);
+    CHECK(HIRValidator::Validate(b.Module()).valid);
+
+    std::unordered_map<std::uint64_t, const HIRValue*> stored;
+    for (const HIRInstr* i = b.Module().EntryBlock()->instr_head; i != nullptr; i = i->next) {
+      if (i->opcode == Opcode::kStoreContext) {
+        stored[i->src1.offset] = i->src2.value;
+      }
+    }
+    REQUIRE(stored[0U]->IsConstant());
+    CHECK(stored[0U]->ConstantUint32() == 0x00000456U);
+    CHECK(stored[4U]->ConstantUint32() == 0x06780000U);
+    CHECK(stored[8U]->ConstantUint64() == 0x0000000000000123ULL);
+    CHECK(stored[16U]->ConstantUint64() == 0x89ABCDEF00000000ULL);
+    CHECK(stored[24U]->ConstantUint32() == 0xAABB1234U);
+    CHECK(stored[32U]->ConstantUint64() == 0xFEDCBA98CDEF3210ULL);
+    CHECK(stored[40U]->ConstantUint64() == 0xFEDCBA9801234567ULL);
+    CHECK(stored[48U]->ConstantUint64() == 0x0123456789ABCDEFULL);
+  }
+
+  SECTION("SimplificationPass, ValueReductionPass, and AnnotateAddressRanges optimize bitfields") {
+    HIRBuilder b;
+    HIRValue* x64 = b.LoadContext(0U, TypeName::kInt64);
+    HIRValue* y64 = b.LoadContext(8U, TypeName::kInt64);
+
+    // Identities & Insert(0, y, bf) -> Extract(y, bf)
+    HIRValue* id_ext = b.BitfieldExtract(x64, 0U, 0U, 64U);
+    HIRValue* id_ins_full = b.BitfieldInsert(x64, y64, 0U, 0U, 64U);
+    HIRValue* id_ins_same = b.BitfieldInsert(x64, x64, 0U, 0U, 16U);
+    HIRValue* ins_from_zero = b.BitfieldInsert(b.LoadConstantUint64(0ULL), y64, 8U, 0U, 16U);
+
+    // ValueReduction: redundant And mask, disjoint And mask, Truncate reductions
+    HIRValue* ext_shift = b.BitfieldExtract(x64, 0U, 4U, 8U);  // bits [11:4]
+    HIRValue* red_and = b.And(ext_shift, b.LoadConstantUint64(0x0FF0ULL));
+    HIRValue* zero_and = b.And(ext_shift, b.LoadConstantUint64(0x000FULL));
+    HIRValue* hi_ext = b.BitfieldExtract(x64, 0U, 32U, 16U);
+    HIRValue* trunc_zero = b.Truncate(hi_ext, TypeName::kInt32);
+    HIRValue* low_ext = b.BitfieldExtract(x64, 0U, 0U, 28U);  // < 0xA0000000 -> vlow!
+    HIRValue* vlow_ld = b.Load(low_ext, TypeName::kInt32);
+
+    b.StoreContext(32U, id_ext);
+    b.StoreContext(40U, id_ins_full);
+    b.StoreContext(48U, id_ins_same);
+    b.StoreContext(56U, ins_from_zero);
+    b.StoreContext(64U, red_and);
+    b.StoreContext(72U, zero_and);
+    b.StoreContext(80U, trunc_zero);
+    b.StoreContext(88U, vlow_ld);
+    b.Return();
+    b.Finalize();
+
+    CompilerOptions opts;
+    opts.validate_after_each_pass = true;
+    const PassRunResult res = PassManager::RunDefaultPipeline(b.Module(), opts);
+    REQUIRE(res.ok);
+
+    CHECK(CountOpcode(b.Module(), Opcode::kBitfieldInsert) == 0U);
+    CHECK(CountOpcode(b.Module(), Opcode::kAnd) == 0U);
+    const HIRInstr* ld = FindFirstOpcode(b.Module(), Opcode::kLoad);
+    REQUIRE(ld != nullptr);
+    CHECK(HasMemFlag(static_cast<MemFlags>(ld->flags), MemFlags::kKnownVirtualLow));
+  }
+}
+
+TEST_CASE("CPU-OPT-2: Big-endian and little-endian bitwise LL/SC fusion and safety guards",
+          "[hir][atomic]") {
+  auto run_bitwise_test = [](Opcode rmw_op, Opcode expected_atomic, TypeName width, bool big_endian,
+                             bool commute) {
+    HIRBuilder b;
+    HIRLabel* loop = b.NewLabel("atomic_loop");
+    HIRLabel* done = b.NewLabel("done");
+    HIRValue* addr = b.LoadContext(0U, TypeName::kInt32);
+    HIRValue* mask = b.LoadContext(8U, width);
+
+    b.MarkLabel(loop);
+    const MemFlags mf = big_endian ? MemFlags::kBigEndian : MemFlags::kNone;
+    HIRValue* old_val = b.LoadAcquireReserve(addr, width, mf);
+    HIRValue* lhs = commute ? mask : old_val;
+    HIRValue* rhs = commute ? old_val : mask;
+    HIRValue* new_val = nullptr;
+    if (rmw_op == Opcode::kOr) {
+      new_val = b.Or(lhs, rhs);
+    } else if (rmw_op == Opcode::kAnd) {
+      new_val = b.And(lhs, rhs);
+    } else {
+      new_val = b.Xor(lhs, rhs);
+    }
+    HIRValue* ok = b.StoreReleaseConditional(addr, new_val, mf);
+    b.BranchFalse(ok, loop);
+
+    b.MarkLabel(done);
+    b.StoreContext(16U, old_val);
+    b.Return();
+    b.Finalize();
+
+    CompilerOptions opts;
+    opts.validate_after_each_pass = true;
+    const PassRunResult res = PassManager::RunDefaultPipeline(b.Module(), opts);
+    REQUIRE(res.ok);
+    CHECK(CountOpcode(b.Module(), expected_atomic) == 1U);
+    CHECK(CountOpcode(b.Module(), Opcode::kLoadAcquireReserve) == 0U);
+    CHECK(CountOpcode(b.Module(), Opcode::kStoreReleaseConditional) == 0U);
+    const HIRInstr* fused = FindFirstOpcode(b.Module(), expected_atomic);
+    REQUIRE(fused != nullptr);
+    CHECK(HasMemFlag(static_cast<MemFlags>(fused->flags), MemFlags::kBigEndian) == big_endian);
+    CHECK(fused->dest->type == width);
+  };
+
+  for (const bool be : {false, true}) {
+    for (const TypeName w : {TypeName::kInt32, TypeName::kInt64}) {
+      for (const bool commute : {false, true}) {
+        run_bitwise_test(Opcode::kOr, Opcode::kAtomicOr, w, be, commute);
+        run_bitwise_test(Opcode::kAnd, Opcode::kAtomicAnd, w, be, commute);
+        run_bitwise_test(Opcode::kXor, Opcode::kAtomicXor, w, be, commute);
+      }
+    }
+  }
+
+  SECTION("Live kDidCarry consumer blocks kAtomicAdd fusion") {
+    HIRBuilder b;
+    HIRLabel* loop = b.NewLabel("carry_loop");
+    HIRLabel* done = b.NewLabel("done");
+    HIRValue* addr = b.LoadContext(0U, TypeName::kInt32);
+    HIRValue* delta = b.LoadConstantUint32(1U);
+
+    b.MarkLabel(loop);
+    HIRValue* old_val = b.LoadAcquireReserve(addr, TypeName::kInt32, MemFlags::kBigEndian);
+    HIRValue* new_val = b.Add(old_val, delta);
+    HIRValue* carry = b.DidCarry(new_val);
+    HIRValue* ok = b.StoreReleaseConditional(addr, new_val, MemFlags::kBigEndian);
+    b.BranchFalse(ok, loop);
+
+    b.MarkLabel(done);
+    b.StoreContext(16U, carry);
+    b.Return();
+    b.Finalize();
+
+    CompilerOptions opts;
+    MemorySequenceCombinationPass msc;
+    CHECK_FALSE(msc.Run(b.Module(), opts));
+    CHECK(HIRValidator::Validate(b.Module()).valid);
+    CHECK(CountOpcode(b.Module(), Opcode::kAtomicAdd) == 0U);
+    CHECK(CountOpcode(b.Module(), Opcode::kLoadAcquireReserve) == 1U);
+  }
+
+  SECTION("Loop-carried context counter inside LL/SC loop blocks fusion") {
+    HIRBuilder b;
+    HIRLabel* loop = b.NewLabel("retry_count_loop");
+    HIRLabel* done = b.NewLabel("done");
+    HIRValue* addr = b.LoadContext(0U, TypeName::kInt32);
+
+    b.MarkLabel(loop);
+    HIRValue* old_val = b.LoadAcquireReserve(addr, TypeName::kInt32, MemFlags::kBigEndian);
+    HIRValue* retries = b.LoadContext(64U, TypeName::kInt32);
+    b.StoreContext(64U, b.Add(retries, b.LoadConstantUint32(1U)));
+    HIRValue* new_val = b.Add(old_val, b.LoadConstantUint32(1U));
+    HIRValue* ok = b.StoreReleaseConditional(addr, new_val, MemFlags::kBigEndian);
+    b.BranchFalse(ok, loop);
+
+    b.MarkLabel(done);
+    b.StoreContext(16U, old_val);
+    b.Return();
+    b.Finalize();
+
+    CompilerOptions opts;
+    MemorySequenceCombinationPass msc;
+    CHECK_FALSE(msc.Run(b.Module(), opts));
+    CHECK(HIRValidator::Validate(b.Module()).valid);
+    CHECK(CountOpcode(b.Module(), Opcode::kAtomicAdd) == 0U);
+    CHECK(CountOpcode(b.Module(), Opcode::kLoadAcquireReserve) == 1U);
+  }
+
+  SECTION("Non-commutative Sub(delta, v_old) blocks kAtomicAdd fusion") {
+    HIRBuilder b;
+    HIRLabel* loop = b.NewLabel("rev_sub_loop");
+    HIRLabel* done = b.NewLabel("done");
+    HIRValue* addr = b.LoadContext(0U, TypeName::kInt32);
+    HIRValue* delta = b.LoadContext(8U, TypeName::kInt32);
+
+    b.MarkLabel(loop);
+    HIRValue* old_val = b.LoadAcquireReserve(addr, TypeName::kInt32, MemFlags::kBigEndian);
+    HIRValue* new_val = b.Sub(delta, old_val);
+    HIRValue* ok = b.StoreReleaseConditional(addr, new_val, MemFlags::kBigEndian);
+    b.BranchFalse(ok, loop);
+
+    b.MarkLabel(done);
+    b.StoreContext(16U, old_val);
+    b.Return();
+    b.Finalize();
+
+    CompilerOptions opts;
+    MemorySequenceCombinationPass msc;
+    CHECK_FALSE(msc.Run(b.Module(), opts));
+    CHECK(HIRValidator::Validate(b.Module()).valid);
+    CHECK(CountOpcode(b.Module(), Opcode::kAtomicAdd) == 0U);
+    CHECK(CountOpcode(b.Module(), Opcode::kLoadAcquireReserve) == 1U);
+  }
+}
+
+TEST_CASE("CPU-OPT-5 & M-8: CrBitAndBranchFoldingPass eliminates CR0 packing and FromCVars caches",
+          "[hir][cr-fold]") {
+  SECTION("Folds ExtractBit(packed_cr), inverts single-use Xor(Compare), and flips Branch(Xor)") {
+    HIRBuilder b;
+    HIRLabel* taken = b.NewLabel("taken");
+    HIRLabel* fall = b.NewLabel("fall");
+
+    HIRValue* x = b.LoadContext(0U, TypeName::kInt64);
+    HIRValue* y = b.LoadContext(8U, TypeName::kInt64);
+    HIRValue* so = b.LoadContext(200U, TypeName::kInt8);  // known boolean slot
+
+    // Pack CR0 = (lt << 3) | (gt << 2) | (eq << 1) | so, then immediately overwrite CR0 later
+    // so only the extracted EQ bit feeds the branch (classic PPC cmp + bne + next cmp idiom).
+    HIRValue* lt = b.CompareSlt(x, y);
+    HIRValue* gt = b.CompareSgt(x, y);
+    HIRValue* eq = b.CompareEq(x, y);
+    HIRValue* packed =
+        b.Or(b.Or(b.Shl(b.ZeroExtend(lt, TypeName::kInt32), b.LoadConstantUint8(3U)),
+                  b.Shl(b.ZeroExtend(gt, TypeName::kInt32), b.LoadConstantUint8(2U))),
+             b.Or(b.Shl(b.ZeroExtend(eq, TypeName::kInt32), b.LoadConstantUint8(1U)),
+                  b.ZeroExtend(so, TypeName::kInt32)));
+    b.StoreContext(256U, packed);
+    HIRValue* cr0_val = b.LoadContext(256U, TypeName::kInt32);
+    HIRValue* eq_bit = b.ExtractBit(cr0_val, b.LoadConstantUint8(1U));
+    HIRValue* ne_bit = b.Xor(eq_bit, b.LoadConstantUint8(1U));
+    b.StoreContext(256U, b.LoadConstantUint32(0U));  // Overwrites CR0 -> dead CR0 packing!
+    b.BranchTrue(ne_bit, taken);
+
+    b.MarkLabel(fall);
+    b.StoreContext(16U, b.LoadConstantInt64(1));
+    b.Return();
+
+    b.MarkLabel(taken);
+    b.StoreContext(16U, b.LoadConstantInt64(2));
+    b.Return();
+    b.Finalize();
+
+    CompilerOptions opts;
+    opts.AddKnownBooleanContextOffset(200U);
+    opts.validate_after_each_pass = true;
+    const PassRunResult res = PassManager::RunDefaultPipeline(b.Module(), opts);
+    REQUIRE(res.ok);
+
+    // Dead CR0 packing (lt, gt, shl, or, extract_bit, xor) completely eliminated!
+    CHECK(CountOpcode(b.Module(), Opcode::kExtractBit) == 0U);
+    CHECK(CountOpcode(b.Module(), Opcode::kShl) == 0U);
+    CHECK(CountOpcode(b.Module(), Opcode::kOr) == 0U);
+    CHECK(CountOpcode(b.Module(), Opcode::kXor) == 0U);
+    CHECK(CountOpcode(b.Module(), Opcode::kCompareSlt) == 0U);
+    CHECK(CountOpcode(b.Module(), Opcode::kCompareSgt) == 0U);
+    // Branch condition uses eq directly (BranchFalse(CompareEq)) or inverted CompareNe!
+    CHECK((CountOpcode(b.Module(), Opcode::kBranchFalse) == 1U ||
+           CountOpcode(b.Module(), Opcode::kCompareNe) == 1U));
+  }
+
+  SECTION("M-8: Cached CVar handle tracks updates and rebinds cleanly after ResetForTesting") {
+    RegisterHirCVars();
+    auto& reg = xello::base::CVarRegistry::Instance();
+    REQUIRE(reg.Set<bool>("cpu.store_all_context_values", true));
+    CHECK(CompilerOptions::FromCVars().store_all_context_values);
+    REQUIRE(reg.Set<bool>("cpu.store_all_context_values", false));
+    CHECK_FALSE(CompilerOptions::FromCVars().store_all_context_values);
+
+    // Verify re-registration after ResetForTesting publishes a fresh active handle.
+    reg.ResetForTesting();
+    RegisterHirCVars();
+    REQUIRE(reg.Set<bool>("cpu.store_all_context_values", true));
+    CHECK(CompilerOptions::FromCVars().store_all_context_values);
+    REQUIRE(reg.Set<bool>("cpu.store_all_context_values", false));
+    CHECK_FALSE(CompilerOptions::FromCVars().store_all_context_values);
+  }
+}

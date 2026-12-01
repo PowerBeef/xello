@@ -503,6 +503,15 @@ std::string FormatOpcodeModifiers(const HIRInstr* instr) {
         mod += ".s";
       }
       break;
+    case Opcode::kBitfieldExtract:
+    case Opcode::kBitfieldInsert: {
+      const std::uint64_t raw =
+          instr->opcode == Opcode::kBitfieldExtract ? instr->src2.imm_u64 : instr->src3.imm_u64;
+      const BitfieldImm bf = UnpackBitfieldImm(raw);
+      mod += ".s" + std::to_string(bf.src_lsb) + ".d" + std::to_string(bf.dst_lsb) + ".w" +
+             std::to_string(bf.width);
+      break;
+    }
     case Opcode::kLoad:
     case Opcode::kStore:
     case Opcode::kMemsetZero128:
@@ -510,7 +519,10 @@ std::string FormatOpcodeModifiers(const HIRInstr* instr) {
     case Opcode::kStoreReleaseConditional:
     case Opcode::kAtomicCompareExchange:
     case Opcode::kAtomicAdd:
-    case Opcode::kAtomicExchange: {
+    case Opcode::kAtomicExchange:
+    case Opcode::kAtomicOr:
+    case Opcode::kAtomicAnd:
+    case Opcode::kAtomicXor: {
       const auto mf = static_cast<MemFlags>(instr->flags);
       if (HasMemFlag(mf, MemFlags::kBigEndian)) {
         mod += ".be";
@@ -829,6 +841,42 @@ bool VerifyInstructionTypes(const HIRInstr* instr, ValidationResult& result) {
         return err("set_bit operand/dest type mismatch");
       }
       return true;
+    case Opcode::kBitfieldExtract: {
+      if ((dest->type != TypeName::kInt32 && dest->type != TypeName::kInt64) ||
+          dest->type != s1->type) {
+        return err("bf_extract requires matching i32/i64 src and dest");
+      }
+      if ((instr->src2.imm_u64 >> 24U) != 0ULL) {
+        return err("bf_extract immediate has non-zero reserved bits");
+      }
+      const BitfieldImm bf = UnpackBitfieldImm(instr->src2.imm_u64);
+      const std::uint32_t bits = TypeBitSize(dest->type);
+      if (bf.width == 0U || bf.width > bits ||
+          static_cast<std::uint32_t>(bf.src_lsb) + bf.width > bits ||
+          static_cast<std::uint32_t>(bf.dst_lsb) + bf.width > bits ||
+          (bf.src_lsb != 0U && bf.dst_lsb != 0U)) {
+        return err("bf_extract immediate out of range or violates src_lsb==0 || dst_lsb==0");
+      }
+      return true;
+    }
+    case Opcode::kBitfieldInsert: {
+      if ((dest->type != TypeName::kInt32 && dest->type != TypeName::kInt64) ||
+          dest->type != s1->type || dest->type != s2->type) {
+        return err("bf_insert requires matching i32/i64 dst_base, src, and dest");
+      }
+      if ((instr->src3.imm_u64 >> 24U) != 0ULL) {
+        return err("bf_insert immediate has non-zero reserved bits");
+      }
+      const BitfieldImm bf = UnpackBitfieldImm(instr->src3.imm_u64);
+      const std::uint32_t bits = TypeBitSize(dest->type);
+      if (bf.width == 0U || bf.width > bits ||
+          static_cast<std::uint32_t>(bf.src_lsb) + bf.width > bits ||
+          static_cast<std::uint32_t>(bf.dst_lsb) + bf.width > bits ||
+          (bf.src_lsb != 0U && bf.dst_lsb != 0U)) {
+        return err("bf_insert immediate out of range or violates src_lsb==0 || dst_lsb==0");
+      }
+      return true;
+    }
     case Opcode::kFpAdd:
     case Opcode::kFpSub:
     case Opcode::kFpMul:
@@ -1003,10 +1051,13 @@ bool VerifyInstructionTypes(const HIRInstr* instr, ValidationResult& result) {
       return true;
     case Opcode::kAtomicAdd:
     case Opcode::kAtomicExchange:
+    case Opcode::kAtomicOr:
+    case Opcode::kAtomicAnd:
+    case Opcode::kAtomicXor:
       if ((s1->type != TypeName::kInt32 && s1->type != TypeName::kInt64) ||
           (dest->type != TypeName::kInt32 && dest->type != TypeName::kInt64) ||
           dest->type != s2->type) {
-        return err("atomic_add/xchg requires i32/i64 address and matching i32/i64 value");
+        return err("atomic rmw op requires i32/i64 address and matching i32/i64 value");
       }
       return true;
     case Opcode::kLoadClock:

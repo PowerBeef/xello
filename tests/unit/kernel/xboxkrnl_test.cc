@@ -67,9 +67,13 @@ constexpr std::uint32_t PpcAddis(std::uint32_t rd, std::uint32_t ra, std::int16_
 constexpr std::uint32_t PpcOri(std::uint32_t ra, std::uint32_t rs, std::uint16_t uimm) noexcept {
   return (24U << 26U) | (rs << 21U) | (ra << 16U) | uimm;
 }
+constexpr std::uint32_t PpcLwz(std::uint32_t rd, std::uint32_t ra, std::int16_t d) noexcept {
+  return (32U << 26U) | (rd << 21U) | (ra << 16U) | static_cast<std::uint16_t>(d);
+}
 constexpr std::uint32_t PpcStw(std::uint32_t rs, std::uint32_t ra, std::int16_t d) noexcept {
   return (36U << 26U) | (rs << 21U) | (ra << 16U) | static_cast<std::uint16_t>(d);
 }
+constexpr std::uint32_t ppc_sc = 0x44000002U;
 constexpr std::uint32_t ppc_blr = 0x4E800020U;
 
 void WriteGuestWords(xello::memory::Memory& mem, std::uint32_t base_addr,
@@ -1239,11 +1243,17 @@ TEST_CASE("xboxkrnl XAudio and XMA ordinals route cleanly through IAudioSystem",
       fx.mem.AllocateVirtual(0x4000U, 0x4000U, xello::memory::PageAccess::kExecuteReadWrite);
   REQUIRE(audio_code_va != 0U);
   const std::uint32_t audio_marker_va = fx.scratch + 0x040U;
+  const std::uint32_t audio_cell_ptr_va = fx.scratch + 0x044U;
   fx.mem.Write<std::uint32_t>(audio_marker_va, 0U);
-  const std::array<std::uint32_t, 4> audio_prog = {
+  fx.mem.Write<std::uint32_t>(audio_cell_ptr_va, 0U);
+  // Retail Xbox 360 XAudioRegisterRenderDriverClient passes a 4-byte guest context-cell pointer
+  // in r3 whose first dword holds callback_arg (matching xaudio2.lib's `lwz r3, 0(r3)`).
+  const std::array<std::uint32_t, 6> audio_prog = {
       PpcAddis(6U, 0U, static_cast<std::int16_t>((audio_marker_va >> 16U) & 0xFFFFU)),
       PpcOri(6U, 6U, static_cast<std::uint16_t>(audio_marker_va & 0xFFFFU)),
-      PpcStw(3U, 6U, 0),  // stores r3 = callback_arg
+      PpcStw(3U, 6U, 4),  // stores r3 = context_cell_va at audio_cell_ptr_va
+      PpcLwz(3U, 3U, 0),  // dereferences context cell to load callback_arg
+      PpcStw(3U, 6U, 0),  // stores callback_arg at audio_marker_va
       ppc_blr,
   };
   WriteGuestWords(fx.mem, audio_code_va, audio_prog);
@@ -1262,6 +1272,9 @@ TEST_CASE("xboxkrnl XAudio and XMA ordinals route cleanly through IAudioSystem",
   for (int i = 0; i < 100 && fx.mem.Read<std::uint32_t>(audio_marker_va) == 0U; ++i) {
     std::this_thread::sleep_for(std::chrono::milliseconds(2));
   }
+  const auto observed_cell_va = fx.mem.Read<std::uint32_t>(audio_cell_ptr_va);
+  CHECK(observed_cell_va != 0U);
+  CHECK(observed_cell_va != 0x41554430U);
   CHECK(fx.mem.Read<std::uint32_t>(audio_marker_va) == 0x41554430U);
 
   ctx = fx.MakeCtx({client_idx, 0xA0600000U});
@@ -2492,7 +2505,8 @@ TEST_CASE("xboxkrnl video and audio extended ordinals and ducker APIs",
 
   ctx = fx.MakeCtx({0x40000000U});
   VdSetDisplayMode(fx.ks, ctx);
-  CHECK(fx.gpu.GetCurrentDisplayMode().width == 1920U);
+  CHECK(fx.gpu.GetCurrentDisplayMode().width == 1280U);
+  CHECK(fx.gpu.GetCurrentDisplayMode().height == 720U);
   ctx = fx.MakeCtx({1920U, 1080U, std::bit_cast<std::uint32_t>(60.0F)});
   VdSetDisplayModeOverride(fx.ks, ctx);
 
@@ -3692,7 +3706,13 @@ TEST_CASE("xboxkrnl retail bring-up: fallback GPU/XMA MMIO, physical bounds, XCo
   tls_thread->Join();
   tls_thread->CleanupGuestResources();
 
-  // 6. Authentic XConfig categories: (0x0002, 0x0002) = 4-byte AV region; (0x0003, 0x000A) = audio.
+  // 6. Authentic XConfig categories & retail byte widths:
+  //    (0x0002, 0x0002) = 4-byte AV region;
+  //    (0x0003, 0x0002) = 4-byte TIME_ZONE_STD_NAME;
+  //    (0x0003, 0x0009) = 4-byte LANGUAGE (English = 1);
+  //    (0x0003, 0x000A) = 4-byte VIDEO_FLAGS (0x00040000);
+  //    (0x0003, 0x000B) = 4-byte AUDIO_FLAGS (0x00010001);
+  //    (0x0003, 0x000E) = 1-byte COUNTRY (US = 103).
   const std::uint32_t cfg_buf = fx.scratch + 0x100U;
   const std::uint32_t cfg_req = fx.scratch + 0x110U;
   ctx = fx.MakeCtx({0x0002U, 0x0002U, cfg_buf, 4U, cfg_req});
@@ -3700,10 +3720,32 @@ TEST_CASE("xboxkrnl retail bring-up: fallback GPU/XMA MMIO, physical bounds, XCo
   CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
   CHECK(fx.mem.Read<std::uint32_t>(cfg_buf) == 0x00001000U);
 
+  ctx = fx.MakeCtx({0x0003U, 0x0002U, cfg_buf, 4U, cfg_req});
+  ExGetXConfigSetting(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  CHECK(fx.mem.Read<std::uint16_t>(cfg_req) == 4U);
+
+  ctx = fx.MakeCtx({0x0003U, 0x0009U, cfg_buf, 4U, cfg_req});
+  ExGetXConfigSetting(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  CHECK(fx.mem.Read<std::uint32_t>(cfg_buf) == 1U);
+
   ctx = fx.MakeCtx({0x0003U, 0x000AU, cfg_buf, 4U, cfg_req});
   ExGetXConfigSetting(fx.ks, ctx);
   CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  CHECK(fx.mem.Read<std::uint32_t>(cfg_buf) == 0x00040000U);
+
+  ctx = fx.MakeCtx({0x0003U, 0x000BU, cfg_buf, 4U, cfg_req});
+  ExGetXConfigSetting(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
   CHECK(fx.mem.Read<std::uint32_t>(cfg_buf) == 0x00010001U);
+
+  fx.mem.Write<std::uint8_t>(cfg_buf, 0U);
+  ctx = fx.MakeCtx({0x0003U, 0x000EU, cfg_buf, 1U, cfg_req});
+  ExGetXConfigSetting(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  CHECK(fx.mem.Read<std::uint16_t>(cfg_req) == 1U);
+  CHECK(fx.mem.Read<std::uint8_t>(cfg_buf) == 103U);
 }
 
 TEST_CASE("Authentic ring-buffer VdSwap PM4_XE_SWAP injection, SQ_TEX parse & CP stream order",
@@ -3882,22 +3924,28 @@ TEST_CASE("Authentic ring-buffer VdSwap PM4_XE_SWAP injection, SQ_TEX parse & CP
   CHECK(fx.mem.Read<std::uint32_t>(log_va + 0U) == 0x494E5431U);  // source=0 (VBlank)
   CHECK(fx.mem.Read<std::uint32_t>(log_va + 4U) == 0x494E5431U);  // source=1 (Swap/CP)
 
-  // 5. Tight 64-byte slot with non-zero following packet at +0x40 must NOT overwrite +0x40!
-  const std::uint32_t tight_slot_va = rb_base + 0x2000U;
-  fx.mem.ZeroGuest(tight_slot_va, 64U);
-  fx.mem.Write<std::uint32_t>(tight_slot_va + 64U, 0xC0001000U);
+  // 5. Reused 64-dword (256 B) retail slot with stale non-zero prior-frame scribble in +0x40..+0xFC
+  // must be unconditionally NOP-filled, while leaving the next packet at +0x100 intact!
+  const std::uint32_t reused_slot_va = rb_base + 0x2000U;
+  for (std::uint32_t i = 0U; i < 64U; ++i) {
+    fx.mem.Write<std::uint32_t>(reused_slot_va + (i * 4U), 0xC0037B00U + i);
+  }
+  fx.mem.Write<std::uint32_t>(reused_slot_va + 256U, 0xC0001000U);
   const std::uint32_t w_va = fx.scratch + 0x540U;
   const std::uint32_t h_va = fx.scratch + 0x544U;
   const std::uint32_t fb_va = fx.scratch + 0x548U;
   fx.mem.Write<std::uint32_t>(w_va, 1920U);
   fx.mem.Write<std::uint32_t>(h_va, 1080U);
   fx.mem.Write<std::uint32_t>(fb_va, 0xA0500000U);
-  ctx = fx.MakeCtx({tight_slot_va, 0U, 0U, 0U, 0U, fb_va, w_va, h_va});
+  ctx = fx.MakeCtx({reused_slot_va, 0U, 0U, 0U, 0U, fb_va, w_va, h_va});
   VdSwap(fx.ks, ctx);
-  CHECK(fx.mem.Read<std::uint32_t>(tight_slot_va + 8U) == 0xA0500000U);
-  CHECK(fx.mem.Read<std::uint32_t>(tight_slot_va + 12U) == 1920U);
-  CHECK(fx.mem.Read<std::uint32_t>(tight_slot_va + 16U) == 1080U);
-  CHECK(fx.mem.Read<std::uint32_t>(tight_slot_va + 64U) == 0xC0001000U);
+  CHECK(fx.mem.Read<std::uint32_t>(reused_slot_va + 8U) == 0xA0500000U);
+  CHECK(fx.mem.Read<std::uint32_t>(reused_slot_va + 12U) == 1920U);
+  CHECK(fx.mem.Read<std::uint32_t>(reused_slot_va + 16U) == 1080U);
+  for (std::uint32_t i = 16U; i < 64U; ++i) {
+    CHECK(fx.mem.Read<std::uint32_t>(reused_slot_va + (i * 4U)) == xello::gpu::pm4_type2_nop_word);
+  }
+  CHECK(fx.mem.Read<std::uint32_t>(reused_slot_va + 256U) == 0xC0001000U);
 
   // 6. Fallback when buffer_ptr == 0 calls gs->SwapSurface directly.
   ctx = fx.MakeCtx({0U, fetch_va, 0U, 0U, 0U, fb_va, 0U, 0U});
@@ -4104,4 +4152,264 @@ TEST_CASE("BUG-12 & BUG-13: KPCR+0x10B IRQL, KTHREAD+0x68 TLS, VdSwap 0x01DB, sn
   CHECK(fx.mem.Read<std::uint16_t>(wout + 0U) == static_cast<std::uint16_t>('A'));
   CHECK(fx.mem.Read<std::uint16_t>(wout + 4U) == static_cast<std::uint16_t>('C'));
   CHECK(fx.mem.Read<std::uint16_t>(wout + 6U) == 0U);
+}
+
+TEST_CASE(
+    "Sprint 3 Wave 2 kernel semantics: video ABI, SetThreadName, async overlapped I/O, syscall "
+    "unwind",
+    "[kernel][xboxkrnl][video][io]") {
+  XboxkrnlFixture fx(/*init_backend=*/true);
+
+  // 1. VdGetSystemCommandBuffer zeroes the entire 0x94-byte struct before writing cmd_buf at +0x00.
+  {
+    const std::uint32_t out0 = fx.scratch + 0x100U;
+    const std::uint32_t out1 = fx.scratch + 0x1A0U;
+    std::array<std::uint8_t, 0x94U> scribble{};
+    scribble.fill(0xDDU);
+    fx.mem.CopyToGuest(out0, scribble.data(), scribble.size());
+    fx.mem.Write<std::uint32_t>(out1, 0x11223344U);
+
+    auto ctx = fx.MakeCtx({out0, out1});
+    VdGetSystemCommandBuffer(fx.ks, ctx);
+    CHECK(fx.mem.Read<std::uint32_t>(out0) != 0U);
+    CHECK(fx.mem.Read<std::uint32_t>(out0) != 0xDDDDDDDDU);
+    for (std::uint32_t off = 4U; off < 0x94U; off += 4U) {
+      CHECK(fx.mem.Read<std::uint32_t>(out0 + off) == 0U);
+    }
+    CHECK(fx.mem.Read<std::uint32_t>(out1) == 0U);
+  }
+
+  // 2. VdGetCurrentDisplayInformation writes width/height to authentic offsets +0x48/+0x4A/+0x56
+  //    (leaving +0x44/+0x46 window_x/window_y zero), and VdSetDisplayMode(0x40000000) keeps
+  //    1280x720.
+  {
+    auto ctx = fx.MakeCtx({0x40000000U});
+    VdSetDisplayMode(fx.ks, ctx);
+
+    const std::uint32_t disp_info = fx.scratch + 0x200U;
+    fx.mem.ZeroGuest(disp_info, 0x88U);
+    ctx = fx.MakeCtx({disp_info});
+    VdGetCurrentDisplayInformation(fx.ks, ctx);
+    CHECK(fx.mem.Read<std::uint16_t>(disp_info + 0x44U) == 0U);
+    CHECK(fx.mem.Read<std::uint16_t>(disp_info + 0x46U) == 0U);
+    CHECK(fx.mem.Read<std::uint16_t>(disp_info + 0x48U) == 1280U);
+    CHECK(fx.mem.Read<std::uint16_t>(disp_info + 0x4AU) == 720U);
+    CHECK(fx.mem.Read<std::uint16_t>(disp_info + 0x56U) == 1280U);
+  }
+
+  // 3. VdSwap retail ABI: prefers stack args 8..9, handles all-zero fetch_ptr, backfills
+  //    fetch_words[1] base/format, and unconditionally NOP-fills trailing 48 dwords (+0x40..+0xFC).
+  {
+    const std::uint32_t ring_base =
+        fx.mem.AllocatePhysical(0x4000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
+    REQUIRE(ring_base != 0U);
+    auto ctx = fx.MakeCtx({ring_base, 14U});  // 2^14 = 16 KiB
+    VdInitializeRingBuffer(fx.ks, ctx);
+
+    const std::uint32_t slot_va = ring_base + 0x200U;
+    // Scribble the entire 64-dword slot + 1 guard dword after it with non-zero sentinel.
+    for (std::uint32_t i = 0U; i < 65U; ++i) {
+      fx.mem.Write<std::uint32_t>(slot_va + (i * 4U), 0xDEADBEEFU);
+    }
+
+    const std::uint32_t fetch_va = fx.scratch + 0x300U;
+    fx.mem.ZeroGuest(fetch_va, 24U);  // All-zero fetch_ptr (retail title before first resolve)
+    const std::uint32_t fb_ptr_ptr = fx.scratch + 0x320U;
+    const std::uint32_t fmt_ptr = fx.scratch + 0x324U;
+    const std::uint32_t w_ptr = fx.scratch + 0x328U;
+    const std::uint32_t h_ptr = fx.scratch + 0x32CU;
+    const std::uint32_t stack_va = fx.scratch + 0x400U;
+    fx.mem.Write<std::uint32_t>(fb_ptr_ptr, 0xA0120000U);
+    fx.mem.Write<std::uint32_t>(fmt_ptr, 6U);  // k_8_8_8_8
+    fx.mem.Write<std::uint32_t>(w_ptr, 1280U);
+    fx.mem.Write<std::uint32_t>(h_ptr, 720U);
+    fx.mem.Write<std::uint32_t>(stack_va + 0x54U, w_ptr);  // arg 8 (width_ptr)
+    fx.mem.Write<std::uint32_t>(stack_va + 0x58U, h_ptr);  // arg 9 (height_ptr)
+
+    ctx = fx.MakeCtx({slot_va, fetch_va, 0U, 0U, 0U, fb_ptr_ptr, fmt_ptr, 0U});
+    ctx.r[1] = stack_va;
+    VdSwap(fx.ks, ctx);
+
+    // Header must be PM4_XE_SWAP (Type 3, opcode 0x64):
+    // [0]=header, [1]=magic, [2]=frontbuffer_ptr, [3]=width, [4]=height, [5..10]=fetch_words[0..5]
+    // With all-zero fetch_ptr, VdSwap uses frontbuffer_ptr_ptr + stack args 8..9 and leaves
+    // fetch_words zeroed rather than synthesizing a bogus SQ_TEX fetch constant.
+    const auto pkt0 = fx.mem.Read<std::uint32_t>(slot_va);
+    CHECK((pkt0 >> 30U) == 3U);
+    CHECK(((pkt0 >> 8U) & 0x7FU) == static_cast<std::uint32_t>(xello::gpu::Pm4Opcode::kXeSwap));
+    CHECK(fx.mem.Read<std::uint32_t>(slot_va + 8U) == 0xA0120000U);
+    CHECK(fx.mem.Read<std::uint32_t>(slot_va + 12U) == 1280U);
+    CHECK(fx.mem.Read<std::uint32_t>(slot_va + 16U) == 720U);
+    CHECK(fx.mem.Read<std::uint32_t>(slot_va + 0x18U) == 0U);
+    // Trailing 48 dwords (+0x40..+0xFC) must ALL be PM4 Type-2 NOP; guard dword at +0x100
+    // untouched.
+    for (std::uint32_t off = 0x40U; off < 0x100U; off += 4U) {
+      CHECK(fx.mem.Read<std::uint32_t>(slot_va + off) == xello::gpu::pm4_type2_nop_word);
+    }
+    CHECK(fx.mem.Read<std::uint32_t>(slot_va + 0x100U) == 0xDEADBEEFU);
+
+    // Partial SQ_TEX fetch constant (non-zero words[0]/words[2], zero words[1]) backfills base +
+    // texture format into fetch_words[1] from frontbuffer_ptr_ptr (arg 5) and texture_format_ptr
+    // (arg 6).
+    fx.mem.Write<std::uint32_t>(fetch_va + 0U, 0x00000028U);  // pitch / type
+    fx.mem.Write<std::uint32_t>(fetch_va + 4U, 0U);           // zero base + zero format
+    fx.mem.Write<std::uint32_t>(fetch_va + 8U, (1279U & 0x1FFFU) | ((719U & 0x1FFFU) << 13U));
+    ctx = fx.MakeCtx({slot_va, fetch_va, 0U, 0U, 0U, fb_ptr_ptr, fmt_ptr, 0U});
+    ctx.r[1] = stack_va;
+    VdSwap(fx.ks, ctx);
+    const auto fw1 = fx.mem.Read<std::uint32_t>(slot_va + 0x18U);
+    CHECK((fw1 & 0xFFFFF000U) == 0xA0120000U);
+    CHECK((fw1 & 0x3FU) == 6U);
+  }
+
+  // 4. RtlRaiseException(0x406D1388) MS_VC_EXCEPTION SetThreadName names thread without
+  // terminating.
+  {
+    auto named_thr = MakeObject<XThread>(&fx.ks, XThreadCreateParams{
+                                                     .creation_flags = x_create_suspended,
+                                                     .name = "initial-name",
+                                                 });
+    REQUIRE(named_thr->Create(/*register_in_kernel=*/true));
+    const std::uint32_t tid = named_thr->thread_id();
+
+    const std::uint32_t name_str_va = fx.scratch + 0x500U;
+    const std::uint32_t exc_rec_va = fx.scratch + 0x540U;
+    (void)WriteGuestString(fx.mem, name_str_va, "RenderWorkerThread", 64U);
+    fx.mem.ZeroGuest(exc_rec_va, 0x50U);
+    fx.mem.Write<std::uint32_t>(exc_rec_va + 0x00U, 0x406D1388U);  // MS_VC_EXCEPTION
+    fx.mem.Write<std::uint32_t>(exc_rec_va + 0x10U, 4U);           // NumberParameters
+    fx.mem.Write<std::uint32_t>(exc_rec_va + 0x14U, 0x1000U);      // dwType
+    fx.mem.Write<std::uint32_t>(exc_rec_va + 0x18U, name_str_va);  // szName
+    fx.mem.Write<std::uint32_t>(exc_rec_va + 0x1CU, tid);          // dwThreadID
+    fx.mem.Write<std::uint32_t>(exc_rec_va + 0x20U, 0U);           // dwFlags
+
+    auto ctx = fx.MakeCtx({exc_rec_va});
+    RtlRaiseException(fx.ks, ctx);
+    CHECK(named_thr->name() == "RenderWorkerThread");
+    CHECK_FALSE(named_thr->is_terminated());
+
+    named_thr->Terminate(0U);
+    named_thr->Join();
+    fx.ks.UnregisterThread(tid);
+  }
+
+  // 5. Async overlapped file I/O (!is_sync()) returns STATUS_PENDING (0x00000103), signals
+  //    (event_handle & ~1U), populates IO_STATUS_BLOCK, and returns STATUS_END_OF_FILE directly on
+  //    EOF.
+  {
+    const std::filesystem::path tmp_dir =
+        std::filesystem::temp_directory_path() / "xello_wave2_async_io_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+    {
+      std::ofstream f(tmp_dir / "stream.bin", std::ios::binary | std::ios::trunc);
+      const std::string payload = "XELLO_ASYNC_OVERLAPPED_OK";
+      f.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+    }
+
+    auto dev = std::make_unique<xello::vfs::HostPathDevice>(R"(\Device\AsyncIoTest)", tmp_dir,
+                                                            /*read_only=*/false);
+    REQUIRE(fx.vfs.MountDevice(std::move(dev)) == xello::vfs::VfsStatus::kSuccess);
+    REQUIRE(fx.vfs.RegisterSymbolicLink("async:", R"(\Device\AsyncIoTest)"));
+
+    const std::uint32_t path_str_va = fx.scratch + 0x600U;
+    const std::uint32_t ansi_va = fx.scratch + 0x640U;
+    const std::uint32_t oa_va = fx.scratch + 0x660U;
+    const std::uint32_t iosb_va = fx.scratch + 0x680U;
+    const std::uint32_t out_fh_va = fx.scratch + 0x690U;
+    const std::uint32_t out_ev_va = fx.scratch + 0x694U;
+    const std::uint32_t read_buf_va = fx.scratch + 0x6C0U;
+    const std::uint32_t off_va = fx.scratch + 0x700U;
+
+    constexpr std::string_view vfs_path = R"(async:\stream.bin)";
+    (void)WriteGuestString(fx.mem, path_str_va, vfs_path, 64U);
+    fx.mem.Write<std::uint16_t>(ansi_va + 0U, static_cast<std::uint16_t>(vfs_path.size()));
+    fx.mem.Write<std::uint16_t>(ansi_va + 2U, static_cast<std::uint16_t>(vfs_path.size() + 1U));
+    fx.mem.Write<std::uint32_t>(ansi_va + 4U, path_str_va);
+    fx.mem.Write<std::uint32_t>(oa_va + 0U, 0U);
+    fx.mem.Write<std::uint32_t>(oa_va + 4U, ansi_va);
+    fx.mem.Write<std::uint32_t>(oa_va + 8U, 0x40U);
+
+    // Open WITHOUT FILE_SYNCHRONOUS_IO_{ALERT,NONALERT} (overlapped async handle).
+    auto ctx = fx.MakeCtx(
+        {out_fh_va, x_generic_read | x_generic_write, oa_va, iosb_va, 0U, 0U, 3U, x_file_open, 0U});
+    NtCreateFile(fx.ks, ctx);
+    REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+    const auto async_fh = fx.mem.Read<std::uint32_t>(out_fh_va);
+
+    // Create manual-reset unsignaled event.
+    ctx = fx.MakeCtx({out_ev_va, 0U, 0U, 0U});
+    NtCreateEvent(fx.ks, ctx);
+    REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+    const auto ev_handle = fx.mem.Read<std::uint32_t>(out_ev_va);
+    auto ev_obj = fx.ks.object_table().LookupObject<XEvent>(ev_handle);
+    REQUIRE(ev_obj);
+    CHECK_FALSE(ev_obj->IsSignaled());
+
+    // Async read with low-bit tagged event handle (ev_handle | 1U) must return STATUS_PENDING,
+    // populate IO_STATUS_BLOCK, copy payload bytes, and signal the underlying event.
+    fx.mem.Write<std::uint64_t>(off_va, 0ULL);
+    fx.mem.ZeroGuest(read_buf_va, 32U);
+    ctx = fx.MakeCtx({async_fh, ev_handle | 1U, 0U, 0U, iosb_va, read_buf_va, 25U, off_va});
+    NtReadFile(fx.ks, ctx);
+    CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_pending);
+    CHECK(fx.mem.Read<std::uint32_t>(iosb_va + 0U) == x_status_success);
+    CHECK(fx.mem.Read<std::uint32_t>(iosb_va + 4U) == 25U);
+    CHECK(ev_obj->IsSignaled());
+    CHECK(ReadGuestString(fx.mem, read_buf_va, 26U) == "XELLO_ASYNC_OVERLAPPED_OK");
+
+    // Reading past EOF on async handle must return STATUS_END_OF_FILE directly (NOT pending).
+    fx.mem.Write<std::uint64_t>(off_va, 25ULL);
+    ctx = fx.MakeCtx({async_fh, ev_handle, 0U, 0U, iosb_va, read_buf_va, 16U, off_va});
+    NtReadFile(fx.ks, ctx);
+    CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_end_of_file);
+
+    // Async write must also return STATUS_PENDING on success.
+    fx.mem.Write<std::uint64_t>(off_va, 0ULL);
+    ctx = fx.MakeCtx({async_fh, ev_handle, 0U, 0U, iosb_va, read_buf_va, 5U, off_va});
+    NtWriteFile(fx.ks, ctx);
+    CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_pending);
+
+    ctx = fx.MakeCtx({async_fh});
+    NtClose(fx.ks, ctx);
+    ctx = fx.MakeCtx({ev_handle});
+    NtClose(fx.ks, ctx);
+    (void)fx.vfs.UnmountDevice(R"(\Device\AsyncIoTest)");
+    std::filesystem::remove_all(tmp_dir, ec);
+  }
+
+  // 6. CompileGuestSyscallStub: patched `li r0, dispatch_id; sc; blr` guest stub executes HLE
+  //    handler and unwinds cooperatively when title termination is requested.
+  {
+    const ExportEntry* term_exp =
+        fx.ks.export_resolver().FindExport("xboxkrnl.exe", 0x001AU);  // ExTerminateTitleProcess
+    REQUIRE(term_exp != nullptr);
+    REQUIRE(term_exp->hle_id != 0U);
+
+    const std::uint32_t stub_va =
+        fx.mem.AllocateVirtual(0x4000U, 0x4000U, xello::memory::PageAccess::kExecuteReadWrite);
+    REQUIRE(stub_va != 0U);
+    const std::array<std::uint32_t, 3> syscall_stub = {
+        PpcAddi(0U, 0U, static_cast<std::int16_t>(term_exp->hle_id)),
+        ppc_sc,
+        ppc_blr,
+    };
+    WriteGuestWords(fx.mem, stub_va, syscall_stub);
+
+    void* compiled = fx.ks.ResolveAndCompileGuestFunction(stub_va);
+    REQUIRE(compiled != nullptr);
+
+    auto thr = MakeObject<XThread>(&fx.ks, XThreadCreateParams{
+                                               .start_address = stub_va,
+                                               .start_param = 0x77U,
+                                               .name = "syscall-unwind-thr",
+                                           });
+    REQUIRE(thr->Create(/*register_in_kernel=*/true));
+    CHECK(thr->Wait(2'000'000'000ULL, /*alertable=*/false) == x_status_success);
+    thr->Join();
+    CHECK(fx.ks.IsTitleTerminationRequested());
+    CHECK(fx.ks.title_exit_code() == 0x77U);
+    fx.ks.UnregisterThread(thr->thread_id());
+  }
 }

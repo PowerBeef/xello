@@ -639,6 +639,9 @@ std::string Disassemble(const DecodedInstr& instr) {
              std::to_string(instr.uimm) + ", " + std::to_string(instr.d3d_rot);
 
     case PpcOpcode::kVupkd3d128:
+      return "vupkd3d128 " + RegVr(instr.vd) + ", " + RegVr(instr.vb) + ", " +
+             std::to_string(instr.d3d_type);
+
     case PpcOpcode::kVspltb:
     case PpcOpcode::kVsplth:
     case PpcOpcode::kVspltw:

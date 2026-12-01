@@ -38,6 +38,17 @@ namespace xello::gpu::metal4 {
 [[nodiscard]] std::array<std::uint32_t, 4U> DecodeXenosMemExportStreamConstant(
     const std::array<std::uint32_t, 4U>& raw_const) noexcept;
 
+// Pure C++23 inspection result for Metal 4.1 read-only RGB8*/RGB16*/RGB32* texture-buffer vfetch.
+struct RgbVFetchFormatInfo {
+  std::uint32_t mtl_pixel_format = 0U;
+  std::uint32_t element_bytes = 0U;
+
+  [[nodiscard]] constexpr bool operator==(const RgbVFetchFormatInfo&) const noexcept = default;
+};
+
+[[nodiscard]] RgbVFetchFormatInfo InspectRgbVFetchFormat(
+    const ucode::RgbVFetchBinding& binding) noexcept;
+
 // P0-6: 3-Mode Zero-Copy Apple Silicon UMA GPU-to-CPU readback policy (`gpu.readback_mode`).
 enum class ReadbackMode : std::uint8_t {
   kAuto = 0U,  // Resolve per-TitleID profile (defaults to kFast zero-stall UMA resolve)
@@ -106,6 +117,10 @@ struct Metal4GraphicsStats {
   std::uint64_t swaps_committed = 0U;
   std::uint64_t memory_writes = 0U;
   std::uint64_t event_writes = 0U;
+  std::uint64_t viz_queries_resolved = 0U;
+  std::uint64_t zpd_events_resolved = 0U;
+  std::uint64_t front_and_back_culled_draws = 0U;
+  std::uint64_t strip_index_promotions = 0U;
   std::uint64_t shader_loads = 0U;
   // Phase 7 Two-Tier eDRAM, Metal 4.1 Mesh Shader, Tessellation & Zero-Copy UMA memexport telemetry
   std::uint64_t tier_a_passes = 0U;
@@ -195,6 +210,8 @@ class Metal4GraphicsSystem final : public xello::gpu::IGraphicsSystem,
   void OnMemoryWrite(std::uint32_t physical_addr, std::uint64_t value, bool is_64bit,
                      Endian endian) override;
   void OnEventWrite(std::uint32_t event_type) override;
+  void OnVizQuery(const VizQueryInfo& info) override;
+  void OnEventWriteZpd(std::uint32_t event_type, std::uint32_t guest_addr) override;
   void OnSwap(std::uint32_t frontbuffer_ptr, std::uint32_t width, std::uint32_t height) override;
   void OnSwapSurface(const SwapSurfaceInfo& info) override;
   void OnFlushPendingWork() override;

@@ -305,6 +305,10 @@ class HleThunkDispatcher {
   // Ensures the HLE thunk at `thunk_guest_addr` is compiled into A64Backend (used by lazy resolve).
   [[nodiscard]] void* EnsureThunkCompiled(std::uint32_t thunk_guest_addr);
 
+  // Compiles an in-module patched PPC64 syscall import stub (`li r0, dispatch_id; sc; blr`)
+  // directly into a fast HIR extern call + cooperative termination unwind check at `guest_addr`.
+  [[nodiscard]] void* CompileGuestSyscallStub(std::uint32_t guest_addr, std::uint32_t dispatch_id);
+
   // Central A64Backend::ExternCallHandler target invoked from MAP_JIT guest code.
   void DispatchExternCall(cpu::ppc::PPCContext* ctx, std::uint64_t extern_symbol_id);
 

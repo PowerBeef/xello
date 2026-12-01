@@ -298,6 +298,17 @@ void NetDll_XNetGetEthernetLinkStatus_Shim(KernelState& /*ks*/, cpu::ppc::PPCCon
   ReturnU32(ctx, 0U);
 }
 
+// Ordinal 0x00C9 (201): BOOL NetDll_XHttpStartup(caller, reserved, reserved_ptr)
+// Initializes the offline Xbox 360 XHttp subsystem (returns TRUE on success).
+void NetDll_XHttpStartup_Shim(KernelState& /*ks*/, cpu::ppc::PPCContext& ctx) {
+  ReturnBool(ctx, true);
+}
+
+// Ordinal 0x00CA (202): void NetDll_XHttpShutdown(caller)
+void NetDll_XHttpShutdown_Shim(KernelState& /*ks*/, cpu::ppc::PPCContext& ctx) {
+  ReturnU32(ctx, 0U);
+}
+
 }  // namespace
 
 std::size_t RegisterXamNetExports(KernelState& ks) {
@@ -332,7 +343,9 @@ std::size_t RegisterXamNetExports(KernelState& ks) {
                              &NetDll_XNetGetTitleXnAddr_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x004BU, "NetDll_XNetGetEthernetLinkStatus",
                              &NetDll_XNetGetEthernetLinkStatus_Shim);
-  return 23U;
+  detail::RegisterHleOrdinal(ks, lib, 0x00C9U, "NetDll_XHttpStartup", &NetDll_XHttpStartup_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x00CAU, "NetDll_XHttpShutdown", &NetDll_XHttpShutdown_Shim);
+  return 25U;
 }
 
 }  // namespace xello::kernel::xam

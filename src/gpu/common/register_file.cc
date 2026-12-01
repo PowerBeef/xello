@@ -103,6 +103,54 @@ std::string_view RegisterName(std::uint32_t reg_index) noexcept {
       return "PA_CL_VPORT_ZSCALE";
     case Register::kPaClVportZOffset:
       return "PA_CL_VPORT_ZOFFSET";
+    case Register::kPaClUcp0X:
+      return "PA_CL_UCP_0_X";
+    case Register::kPaClUcp0Y:
+      return "PA_CL_UCP_0_Y";
+    case Register::kPaClUcp0Z:
+      return "PA_CL_UCP_0_Z";
+    case Register::kPaClUcp0W:
+      return "PA_CL_UCP_0_W";
+    case Register::kPaClUcp1X:
+      return "PA_CL_UCP_1_X";
+    case Register::kPaClUcp1Y:
+      return "PA_CL_UCP_1_Y";
+    case Register::kPaClUcp1Z:
+      return "PA_CL_UCP_1_Z";
+    case Register::kPaClUcp1W:
+      return "PA_CL_UCP_1_W";
+    case Register::kPaClUcp2X:
+      return "PA_CL_UCP_2_X";
+    case Register::kPaClUcp2Y:
+      return "PA_CL_UCP_2_Y";
+    case Register::kPaClUcp2Z:
+      return "PA_CL_UCP_2_Z";
+    case Register::kPaClUcp2W:
+      return "PA_CL_UCP_2_W";
+    case Register::kPaClUcp3X:
+      return "PA_CL_UCP_3_X";
+    case Register::kPaClUcp3Y:
+      return "PA_CL_UCP_3_Y";
+    case Register::kPaClUcp3Z:
+      return "PA_CL_UCP_3_Z";
+    case Register::kPaClUcp3W:
+      return "PA_CL_UCP_3_W";
+    case Register::kPaClUcp4X:
+      return "PA_CL_UCP_4_X";
+    case Register::kPaClUcp4Y:
+      return "PA_CL_UCP_4_Y";
+    case Register::kPaClUcp4Z:
+      return "PA_CL_UCP_4_Z";
+    case Register::kPaClUcp4W:
+      return "PA_CL_UCP_4_W";
+    case Register::kPaClUcp5X:
+      return "PA_CL_UCP_5_X";
+    case Register::kPaClUcp5Y:
+      return "PA_CL_UCP_5_Y";
+    case Register::kPaClUcp5Z:
+      return "PA_CL_UCP_5_Z";
+    case Register::kPaClUcp5W:
+      return "PA_CL_UCP_5_W";
     case Register::kSqProgramCntl:
       return "SQ_PROGRAM_CNTL";
     case Register::kSqContextMisc:
@@ -257,6 +305,30 @@ RegisterDirtyFlag ClassifyRegisterDirtyFlag(std::uint32_t reg_index) noexcept {
     case Register::kPaClGbVertDiscAdj:
     case Register::kPaClGbHorzClipAdj:
     case Register::kPaClGbHorzDiscAdj:
+    case Register::kPaClUcp0X:
+    case Register::kPaClUcp0Y:
+    case Register::kPaClUcp0Z:
+    case Register::kPaClUcp0W:
+    case Register::kPaClUcp1X:
+    case Register::kPaClUcp1Y:
+    case Register::kPaClUcp1Z:
+    case Register::kPaClUcp1W:
+    case Register::kPaClUcp2X:
+    case Register::kPaClUcp2Y:
+    case Register::kPaClUcp2Z:
+    case Register::kPaClUcp2W:
+    case Register::kPaClUcp3X:
+    case Register::kPaClUcp3Y:
+    case Register::kPaClUcp3Z:
+    case Register::kPaClUcp3W:
+    case Register::kPaClUcp4X:
+    case Register::kPaClUcp4Y:
+    case Register::kPaClUcp4Z:
+    case Register::kPaClUcp4W:
+    case Register::kPaClUcp5X:
+    case Register::kPaClUcp5Y:
+    case Register::kPaClUcp5Z:
+    case Register::kPaClUcp5W:
       return RegisterDirtyFlag::kRasterizer;
 
     case Register::kRbDepthControl:
@@ -510,6 +582,38 @@ ViewportState RegisterFile::GetViewport() const noexcept {
       .z_scale = ReadFloat(Register::kPaClVportZScale),
       .z_offset = ReadFloat(Register::kPaClVportZOffset),
   };
+}
+
+Float4 RegisterFile::GetUserClipPlane(std::uint32_t index) const noexcept {
+  if (index >= user_clip_plane_count) {
+    return Float4{};
+  }
+  const std::uint32_t base = pa_cl_ucp_base + (index * 4U);
+  return Float4{
+      .x = std::bit_cast<float>(values_[base + 0U].load(std::memory_order_acquire)),
+      .y = std::bit_cast<float>(values_[base + 1U].load(std::memory_order_acquire)),
+      .z = std::bit_cast<float>(values_[base + 2U].load(std::memory_order_acquire)),
+      .w = std::bit_cast<float>(values_[base + 3U].load(std::memory_order_acquire)),
+  };
+}
+
+void RegisterFile::SetUserClipPlane(std::uint32_t index, const Float4& plane) {
+  if (index >= user_clip_plane_count) {
+    return;
+  }
+  const std::uint32_t base = pa_cl_ucp_base + (index * 4U);
+  WriteFloat(base + 0U, plane.x);
+  WriteFloat(base + 1U, plane.y);
+  WriteFloat(base + 2U, plane.z);
+  WriteFloat(base + 3U, plane.w);
+}
+
+std::array<Float4, user_clip_plane_count> RegisterFile::GetUserClipPlanes() const noexcept {
+  std::array<Float4, user_clip_plane_count> planes{};
+  for (std::uint32_t i = 0U; i < user_clip_plane_count; ++i) {
+    planes[i] = GetUserClipPlane(i);
+  }
+  return planes;
 }
 
 ScissorRect RegisterFile::GetWindowScissor() const noexcept {

@@ -703,9 +703,14 @@ bool Metal4Context::Initialize(xello::memory::Memory* memory, const Metal4Contex
         return nil;
       }
       if (impl_->guest_ram_gpu_address != 0U) {
-        [table setAddress:impl_->guest_ram_gpu_address atIndex:3];
+        [table setAddress:impl_->guest_ram_gpu_address atIndex:ucode::guest_ram_buffer_index];
+        [table setAddress:impl_->guest_ram_gpu_address
+                  atIndex:ucode::mesh_immediate_indices_buffer_index];
+      } else if (impl_->constant_ring_gpu_base != 0U) {
+        [table setAddress:impl_->constant_ring_gpu_base
+                  atIndex:ucode::mesh_immediate_indices_buffer_index];
       }
-      const NSUInteger tex_init = std::min<NSUInteger>(td.maxTextureBindCount, 32U);
+      const NSUInteger tex_init = td.maxTextureBindCount;
       for (NSUInteger t = 0U; t < tex_init; ++t) {
         [table setTexture:impl_->fallback_texture_view_id atIndex:t];
       }

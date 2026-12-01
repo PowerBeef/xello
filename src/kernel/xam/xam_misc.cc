@@ -35,6 +35,19 @@ namespace {
 constexpr std::uint32_t xam_state_anchor_key = 0xFFFFFFFCU;
 constexpr std::uint32_t x_e_out_of_memory = 0x8007000EU;
 constexpr std::uint32_t x_e_invalid_arg = 0x80070057U;
+constexpr std::uint32_t x_e_not_impl = 0x80004001U;
+constexpr std::uint32_t x_app_id_xmp = 0x000000FAU;
+constexpr std::uint32_t xmp_msg_override_bg_music = 0x00070002U;
+constexpr std::uint32_t xmp_msg_restore_bg_music = 0x00070003U;
+constexpr std::uint32_t xmp_msg_get_status = 0x00070009U;
+constexpr std::uint32_t xmp_msg_get_volume = 0x0007000AU;
+constexpr std::uint32_t xmp_msg_set_volume = 0x0007000BU;
+constexpr std::uint32_t xmp_msg_set_playback_controller = 0x0007001AU;
+constexpr std::uint32_t xmp_msg_get_playback_controller = 0x0007001BU;
+constexpr std::uint32_t xmp_msg_set_playback_behavior = 0x00070029U;
+constexpr std::uint32_t xmp_state_idle = 0U;
+constexpr std::uint32_t xmp_controller_title = 0U;
+constexpr std::uint32_t xmp_volume_one_bits = 0x3F800000U;  // IEEE-754 1.0f
 constexpr std::size_t max_xam_task_workers = 4U;
 constexpr std::uint32_t xam_task_worker_stack_size = 128U * 1024U;
 
@@ -560,6 +573,83 @@ void XamShowDirtyDiscErrorUI_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   return true;
 }
 
+// Ordinal 0x01F4 (500):
+//   HRESULT XMsgInProcessCall(app_id, message, arg1, arg2)
+// Synchronous in-process message dispatch to built-in XAM system apps (notably 0xFA = XMP
+// background music player).
+void XMsgInProcessCall_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t app_id = ArgU32(ctx, 0U);
+  const std::uint32_t message = ArgU32(ctx, 1U);
+  const std::uint32_t arg1 = ArgGuestAddr(ctx, 2U);
+
+  if (app_id == x_app_id_xmp) {
+    memory::Memory* mem = ks.memory();
+    switch (message) {
+      case xmp_msg_get_status: {
+        // arg1 -> struct { uint32_t client; uint32_t out_state_ptr; }
+        if (mem != nullptr && mem->IsInitialized() && arg1 != 0U &&
+            IsGuestRangeAccessible(*mem, arg1, 8U, /*require_write=*/false)) {
+          const auto out_state_ptr = mem->Read<std::uint32_t>(arg1 + 4U);
+          if (out_state_ptr != 0U &&
+              IsGuestRangeAccessible(*mem, out_state_ptr, 4U, /*require_write=*/true)) {
+            mem->Write<std::uint32_t>(out_state_ptr, xmp_state_idle);
+          }
+        }
+        ReturnHResult(ctx, x_error_success);
+        return;
+      }
+      case xmp_msg_get_volume: {
+        // arg1 -> struct { uint32_t client; uint32_t out_volume_ptr; }
+        if (mem != nullptr && mem->IsInitialized() && arg1 != 0U &&
+            IsGuestRangeAccessible(*mem, arg1, 8U, /*require_write=*/false)) {
+          const auto out_volume_ptr = mem->Read<std::uint32_t>(arg1 + 4U);
+          if (out_volume_ptr != 0U &&
+              IsGuestRangeAccessible(*mem, out_volume_ptr, 4U, /*require_write=*/true)) {
+            mem->Write<std::uint32_t>(out_volume_ptr, xmp_volume_one_bits);
+          }
+        }
+        ReturnHResult(ctx, x_error_success);
+        return;
+      }
+      case xmp_msg_get_playback_controller: {
+        // arg1 -> struct { uint32_t client; uint32_t out_controller_ptr; uint32_t out_locked_ptr; }
+        // Title owns playback control (controller = 0, locked = 0) when no guide music is active.
+        if (mem != nullptr && mem->IsInitialized() && arg1 != 0U &&
+            IsGuestRangeAccessible(*mem, arg1, 12U, /*require_write=*/false)) {
+          const auto out_controller_ptr = mem->Read<std::uint32_t>(arg1 + 4U);
+          const auto out_locked_ptr = mem->Read<std::uint32_t>(arg1 + 8U);
+          if (out_controller_ptr != 0U &&
+              IsGuestRangeAccessible(*mem, out_controller_ptr, 4U, /*require_write=*/true)) {
+            mem->Write<std::uint32_t>(out_controller_ptr, xmp_controller_title);
+          }
+          if (out_locked_ptr != 0U &&
+              IsGuestRangeAccessible(*mem, out_locked_ptr, 4U, /*require_write=*/true)) {
+            mem->Write<std::uint32_t>(out_locked_ptr, 0U);
+          }
+        }
+        ReturnHResult(ctx, x_error_success);
+        return;
+      }
+      case xmp_msg_override_bg_music:
+      case xmp_msg_restore_bg_music:
+      case xmp_msg_set_volume:
+      case xmp_msg_set_playback_controller:
+      case xmp_msg_set_playback_behavior:
+        ReturnHResult(ctx, x_error_success);
+        return;
+      default:
+        // Unrecognized XMP control message: succeed harmlessly when in XMP 0x0007xxxx family.
+        if ((message & 0xFFFF0000U) == 0x00070000U) {
+          ReturnHResult(ctx, x_error_success);
+          return;
+        }
+        break;
+    }
+  }
+
+  ReturnHResult(ctx, x_e_not_impl);
+}
+
 // Ordinal 0x01F7 (503):
 //   XMsgStartIORequest(app_id, message, overlapped_ptr, buffer_ptr, buffer_len)
 // Ordinal 0x01FC (508):
@@ -662,6 +752,12 @@ void XamVoiceClose_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     ks.FreeKernelMemory(voice_ptr);
   }
   ReturnU32(ctx, x_error_success);
+}
+
+// Ordinal 0x0497 (1175): BOOL XamVoiceIsActiveProcess()
+// Reports whether the current process owns an active Xbox Live voice chat session (FALSE offline).
+void XamVoiceIsActiveProcess_Shim(KernelState& /*ks*/, cpu::ppc::PPCContext& ctx) {
+  ReturnBool(ctx, false);
 }
 
 // Ordinal 0x01FB (507) & 0x043B (1083): XamGetOverlappedResult / XGetOverlappedResult
@@ -857,6 +953,11 @@ void XGetVideoMode_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 // Ordinal 0x03CE (974) & 0x04A9 (1193): XapipGetLocale / XamGetLocale
 void XamGetLocale_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   ReturnU32(ctx, GetXamState(ks).locale());
+}
+
+// Ordinal 0x05D7 (1495): XGetLocale() -> XC_LOCALE_* (e.g. 36 / 0x24 = XC_LOCALE_UNITED_STATES)
+void XGetLocale_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  ReturnU32(ctx, GetXamState(ks).system_locale());
 }
 
 // Ordinal 0x03CD (973) & 0x03D2 (978): XGetLanguage / XamGetLanguage
@@ -1060,7 +1161,8 @@ XamState::XamState(KernelState* kernel_state, const XamConfig& config)
                        config.content_root),
       ui_callback_(config.ui_callback),
       language_(config.language),
-      locale_(config.locale) {
+      locale_(config.locale),
+      system_locale_(config.system_locale) {
   // Only override the dynamic `xam.license_mask` CVar when the caller specified a custom mask.
   if (config.license_mask != default_offline_license_mask) {
     content_manager_.SetLicenseMask(config.license_mask);
@@ -1178,6 +1280,11 @@ void XamState::RecordLaunchTitleRequest(LaunchTitleRequest request) {
 LaunchTitleRequest XamState::GetLaunchTitleRequest() const {
   std::scoped_lock lock(mutex_);
   return launch_title_request_;
+}
+
+void XamState::ClearLaunchTitleRequest() {
+  std::scoped_lock lock(mutex_);
+  launch_title_request_ = LaunchTitleRequest{};
 }
 
 // ============================================================================
@@ -1300,6 +1407,7 @@ std::size_t RegisterXamMiscExports(KernelState& ks) {
   detail::RegisterHleOrdinal(ks, lib, 0x01CFU, "XamGetCurrentTitleId", &XamGetCurrentTitleId_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x01EAU, "XamAlloc", &XamAlloc_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x01ECU, "XamFree", &XamFree_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x01F4U, "XMsgInProcessCall", &XMsgInProcessCall_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x01F7U, "XMsgStartIORequest", &XMsgStartIORequest_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x01F8U, "XMsgCancelIORequest", &XMsgCancelIORequest_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x01FBU, "XamGetOverlappedResult",
@@ -1344,8 +1452,11 @@ std::size_t RegisterXamMiscExports(KernelState& ks) {
                              &XGetOverlappedExtendedError_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x043BU, "XGetOverlappedResult",
                              &XamGetOverlappedResult_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x0497U, "XamVoiceIsActiveProcess",
+                             &XamVoiceIsActiveProcess_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x04A9U, "XamGetLocale", &XamGetLocale_Shim);
-  return 47U;
+  detail::RegisterHleOrdinal(ks, lib, 0x05D7U, "XGetLocale", &XGetLocale_Shim);
+  return 50U;
 }
 
 std::size_t RegisterXamExports(KernelState& ks, const XamConfig& config) {

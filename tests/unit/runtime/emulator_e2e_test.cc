@@ -1320,3 +1320,136 @@ TEST_CASE("BUG-15: TitleProfile CVars re-sync to live Emulator subsystems on lau
   (void)cvars.Set("gpu.target_fps", prev_target_fps, xello::base::CVarSource::kRuntimeOverride);
   (void)cvars.Set("xam.license_mask", prev_license, xello::base::CVarSource::kRuntimeOverride);
 }
+
+TEST_CASE(
+    "Emulator mounts embedded VFS STFS package and relaunches title in-place via "
+    "XamContentLaunchImageFromFileInternal",
+    "[runtime][emulator][e2e]") {
+  // 1. Build target XEX2 (TitleID 0x5841144C) that calls ExTerminateTitleProcess(0x5841).
+  std::vector<SyntheticImport> target_imports = {
+      {.library = "xboxkrnl.exe", .ordinal = 0x001AU},  // ExTerminateTitleProcess
+  };
+  constexpr std::uint32_t k_first_thunk_va = k_img_base + 0x2000U;
+  PpcCodeWriter target_code{.base_va = k_main_va, .words = {}};
+  target_code.LoadU32(3U, 0x5841U);
+  target_code.Call(k_first_thunk_va);
+  target_code.Emit(ppc_blr);
+
+  std::vector<std::byte> target_pe(k_img_size, std::byte{0});
+  for (std::size_t i = 0U; i < target_code.words.size(); ++i) {
+    StoreBigEndian<std::uint32_t>(target_pe.data() + k_main_rva + (i * 4U), target_code.words[i]);
+  }
+  const std::vector<PdataSpec> target_pdatas = {
+      {.begin_rva = k_main_rva, .insn_count = static_cast<std::uint32_t>(target_code.words.size())},
+  };
+  const std::vector<std::byte> target_xex =
+      WrapPeIntoXex2(std::move(target_pe), target_imports, target_pdatas, 0x5841144CU, 0x639D55D4U);
+
+  // 2. Pack target_xex into a clean-room synthetic read-only PIRS STFS container.
+  constexpr std::uint64_t k_block_sz = 4096ULL;
+  constexpr std::uint64_t k_hdr_sz = 0xB000ULL;
+  const auto xex_blocks =
+      static_cast<std::uint32_t>((target_xex.size() + k_block_sz - 1ULL) / k_block_sz);
+  // Backing layout (read_only_format = true -> table_size_shift = 0):
+  //   backing 0 (0xB000): L0 hash table (1 block)
+  //   backing 1 (0xC000): Data block 0 = File Table (1 block)
+  //   backing 2..(1+xex_blocks) (0xD000+): Data blocks 1..xex_blocks = default.xex (contiguous)
+  const auto stfs_bytes = static_cast<std::size_t>(k_hdr_sz + ((2ULL + xex_blocks) * k_block_sz));
+  std::vector<std::byte> stfs(stfs_bytes, std::byte{0});
+  auto* stfs_u8 = reinterpret_cast<std::uint8_t*>(stfs.data());
+  StoreBigEndian<std::uint32_t>(stfs_u8 + 0x000U, 0x50495253U);  // "PIRS"
+  StoreBigEndian<std::uint32_t>(stfs_u8 + 0x340U, static_cast<std::uint32_t>(k_hdr_sz));
+  StoreBigEndian<std::uint32_t>(stfs_u8 + 0x344U, 0x000D0000U);  // XBLA / full game package
+  StoreBigEndian<std::uint32_t>(stfs_u8 + 0x348U, 2U);           // metadata_version = 2
+  StoreBigEndian<std::uint32_t>(stfs_u8 + 0x360U, 0x5841144CU);  // title_id
+  StoreBigEndian<std::uint32_t>(stfs_u8 + 0x3A9U, 0U);           // volume_type = STFS
+
+  std::uint8_t* vd = stfs_u8 + 0x379U;
+  vd[0] = 0x24U;                                  // descriptor_size
+  vd[2] = 0x01U;                                  // read_only_format = true
+  StoreLittleEndian<std::uint16_t>(vd + 3U, 1U);  // file_table_block_count = 1
+  vd[5] = 0U;                                     // file_table_block_number = 0
+  vd[6] = 0U;
+  vd[7] = 0U;
+  StoreBigEndian<std::uint32_t>(vd + 28U, 1U + xex_blocks);  // total_allocated_blocks
+  StoreBigEndian<std::uint32_t>(vd + 32U, 0U);               // total_unallocated_blocks
+
+  // Write slot 0 of File Table at offset 0xC000.
+  std::uint8_t* ft = stfs_u8 + k_hdr_sz + k_block_sz;
+  constexpr std::string_view inner_name = "default.xex";
+  std::memcpy(ft, inner_name.data(), inner_name.size());
+  ft[0x28U] = static_cast<std::uint8_t>(0x40U | inner_name.size());  // contiguous | name_len
+  ft[0x29U] = static_cast<std::uint8_t>(xex_blocks & 0xFFU);
+  ft[0x2AU] = static_cast<std::uint8_t>((xex_blocks >> 8U) & 0xFFU);
+  ft[0x2BU] = static_cast<std::uint8_t>((xex_blocks >> 16U) & 0xFFU);
+  ft[0x2FU] = 1U;  // start_block = 1 (LE24)
+  ft[0x30U] = 0U;
+  ft[0x31U] = 0U;
+  StoreBigEndian<std::uint16_t>(ft + 0x32U, 0xFFFFU);  // root parent
+  StoreBigEndian<std::uint32_t>(ft + 0x34U, static_cast<std::uint32_t>(target_xex.size()));
+
+  std::memcpy(stfs_u8 + k_hdr_sz + (2ULL * k_block_sz), target_xex.data(), target_xex.size());
+
+  // 3. Build launcher XEX2 (TitleID 0x43430840) calling XamContentLaunchImageFromFileInternal
+  //    ("game:\\Content\\pkg.pirs", "default.xex").
+  std::vector<SyntheticImport> launcher_imports = {
+      {.library = "xam.xex", .ordinal = 0x0257U},  // XamContentLaunchImageFromFileInternal
+  };
+  constexpr std::uint32_t k_pkg_str_va = k_rdata_va + 0x500U;
+  constexpr std::uint32_t k_xex_str_va = k_rdata_va + 0x560U;
+  PpcCodeWriter launcher_code{.base_va = k_main_va, .words = {}};
+  launcher_code.LoadU32(3U, k_pkg_str_va);
+  launcher_code.LoadU32(4U, k_xex_str_va);
+  launcher_code.Call(k_first_thunk_va);
+  launcher_code.Emit(ppc_blr);
+
+  std::vector<std::byte> launcher_pe(k_img_size, std::byte{0});
+  for (std::size_t i = 0U; i < launcher_code.words.size(); ++i) {
+    StoreBigEndian<std::uint32_t>(launcher_pe.data() + k_main_rva + (i * 4U),
+                                  launcher_code.words[i]);
+  }
+  constexpr std::string_view pkg_path = R"(game:\Content\pkg.pirs)";
+  std::memcpy(launcher_pe.data() + (k_pkg_str_va - k_img_base), pkg_path.data(), pkg_path.size());
+  std::memcpy(launcher_pe.data() + (k_xex_str_va - k_img_base), inner_name.data(),
+              inner_name.size());
+  const std::vector<PdataSpec> launcher_pdatas = {
+      {.begin_rva = k_main_rva,
+       .insn_count = static_cast<std::uint32_t>(launcher_code.words.size())},
+  };
+  const std::vector<std::byte> launcher_xex = WrapPeIntoXex2(
+      std::move(launcher_pe), launcher_imports, launcher_pdatas, 0x43430840U, 0x4D8D9CDEU);
+
+  // 4. Write launcher + embedded PIRS STFS to a temporary disc directory and launch via Emulator.
+  ScopedTempDir tmp("stfs_content_relaunch");
+  fs::create_directories(tmp.path / "Content");
+  WriteBinaryFile(tmp.path / "default.xex", launcher_xex);
+  WriteBinaryFile(tmp.path / "Content" / "pkg.pirs", stfs);
+
+  EmulatorConfig cfg{};
+  cfg.gpu_backend = GpuBackendKind::kNull;
+  cfg.audio_backend = AudioBackendKind::kNull;
+  cfg.input_backend = InputBackendKind::kNull;
+  cfg.enable_vblank_thread = false;
+  cfg.enable_audio_pump = false;
+  cfg.enable_aot_cache = false;
+
+  Emulator emu;
+  REQUIRE(emu.Initialize(cfg));
+  const auto* gfx_before = emu.graphics_system();
+  const auto* apu_before = emu.audio_system();
+  const auto* hid_before = emu.input_system();
+
+  const BootReport report = emu.LaunchTitle(tmp.path, 3000U);
+  CHECK(report.ok);
+  CHECK_FALSE(report.crashed);
+  CHECK(report.title_id == 0x5841144CU);
+  CHECK(report.media_id == 0x639D55D4U);
+  CHECK(report.package_format == "STFS (PIRS)");
+  CHECK(report.stop_reason == "title_terminated");
+  CHECK(report.exit_code == 0x5841U);
+  // Subsystem instance pointers must remain stable across in-place title relaunch.
+  CHECK(emu.graphics_system() == gfx_before);
+  CHECK(emu.audio_system() == apu_before);
+  CHECK(emu.input_system() == hid_before);
+  emu.Shutdown();
+}

@@ -110,8 +110,8 @@ constexpr std::uint32_t EncVx128P5(std::uint32_t vd, std::uint32_t va, std::uint
 constexpr std::uint32_t EncVpermwi128(std::uint32_t vd, std::uint32_t vb,
                                       std::uint8_t perm) noexcept {
   return (6U << 26U) | EncVd128(vd) | EncVb128(vb) |
-         ((static_cast<std::uint32_t>(perm) & 0xF8U) << 13U) |
-         ((static_cast<std::uint32_t>(perm) & 0x07U) << 6U) | 0x210U;
+         ((static_cast<std::uint32_t>(perm) & 0xE0U) << 1U) |
+         ((static_cast<std::uint32_t>(perm) & 0x1FU) << 16U) | 0x210U;
 }
 
 // Common PPC instructions

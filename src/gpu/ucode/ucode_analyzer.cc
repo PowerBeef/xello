@@ -54,6 +54,17 @@ std::uint8_t AllocateNextFreeMemExportStream(const LiftContext& ctx) noexcept {
   return static_cast<std::uint8_t>(max_memexport_streams - 1U);
 }
 
+[[nodiscard]] std::uint8_t RawScalarConstIndex(const AluInstruction& alu) noexcept {
+  // For IsAluScalarConstOp (mulsc0/1, addsc0/1, subsc0/1), src3_sel is bit 1 of the temp GPR
+  // index rather than a const/GPR selector, so raw src3_reg[7:0] is always the 8-bit float
+  // constant index even when DecodeAlu split bits [7:6] into src_abs/src_rel_addr.
+  if (alu.src_is_const[2]) {
+    return alu.src_reg[2];
+  }
+  return static_cast<std::uint8_t>((alu.src_reg[2] & 0x3FU) | (alu.src_rel_addr[2] ? 0x40U : 0U) |
+                                   (alu.src_abs[2] ? 0x80U : 0U));
+}
+
 std::int16_t FindMemExportStreamConstIndex(const AluInstruction& alu, bool is_scalar) noexcept {
   if (!is_scalar) {
     // Scan backwards so the trailing stream constant is chosen in standard Xenos idioms:
@@ -69,7 +80,10 @@ std::int16_t FindMemExportStreamConstIndex(const AluInstruction& alu, bool is_sc
     }
     return -1;
   }
-  if (IsAluScalarConstOp(alu.scalar_opc) || alu.src_is_const[2]) {
+  if (IsAluScalarConstOp(alu.scalar_opc)) {
+    return static_cast<std::int16_t>(RawScalarConstIndex(alu));
+  }
+  if (alu.src_is_const[2]) {
     return static_cast<std::int16_t>(alu.src_reg[2]);
   }
   return -1;
@@ -207,9 +221,25 @@ std::uint8_t ComputeFetchWriteMask(const std::array<SwizzleChannel, 4U>& swiz) n
 
 void LiftAluInstruction(const ClauseInstruction& ci, LiftContext& ctx, ShaderBlock& out_block) {
   const AluInstruction& alu = ci.alu;
+  const std::uint32_t vm = static_cast<std::uint32_t>(alu.vector_write_mask) & 0xFU;
+  const std::uint32_t sm = static_cast<std::uint32_t>(alu.scalar_write_mask) & 0xFU;
+  // Xenos export_data unified write-mask rules (both vector & scalar export to vector_dest):
+  //   (vm=1, sm=0) -> vector result
+  //   (vm=0, sm=1) -> scalar result
+  //   (vm=1, sm=1) -> constant 1.0f
+  //   (vm=0, sm=0 && scalar_dest_rel=1) -> constant 0.0f
+  const auto vec_export_mask = static_cast<std::uint8_t>(alu.export_data ? (vm & ~sm) : vm);
+  const auto sca_export_mask = static_cast<std::uint8_t>(alu.export_data ? (sm & ~vm) : sm);
+  const auto const1_export_mask = static_cast<std::uint8_t>(alu.export_data ? (vm & sm) : 0U);
+  const auto const0_export_mask = static_cast<std::uint8_t>(
+      (alu.export_data && alu.scalar_dest_rel) ? (~(vm | sm) & 0xFU) : 0U);
+
   const bool has_vec = alu.has_vector_op();
-  const bool has_sca = alu.has_scalar_op();
-  if (!has_vec && !has_sca) {
+  // When export_data overlaps vm & sm for constant 1.0f with retain_prev, no scalar op is needed.
+  const bool has_sca =
+      alu.has_scalar_op() &&
+      (!alu.export_data || alu.scalar_opc != AluScalarOpcode::kRetainPrev || sca_export_mask != 0U);
+  if (!has_vec && !has_sca && const0_export_mask == 0U && const1_export_mask == 0U) {
     return;
   }
 
@@ -222,8 +252,53 @@ void LiftAluInstruction(const ClauseInstruction& ci, LiftContext& ctx, ShaderBlo
   ir.relative_addressing = alu.relative_addressing;
 
   std::vector<ShaderStmt> follow_up;
+  auto append_export = [&](std::uint8_t export_mask, bool is_scalar_src, std::uint32_t ssa_id,
+                           bool is_mem_scalar_src) {
+    if (export_mask == 0U) {
+      return;
+    }
+    const auto [target, target_idx] =
+        ClassifyExportTarget(alu.vector_dest, ctx.decoded.shader_type, ctx.active_alloc);
+    if (target == IrExportTarget::kNone) {
+      return;
+    }
+    ShaderStmt exp{};
+    exp.kind = ShaderStmtKind::kExport;
+    exp.export_stmt.slot_index = ci.slot_index;
+    exp.export_stmt.target = target;
+    exp.export_stmt.target_index = target_idx;
+    exp.export_stmt.write_mask = export_mask;
+    exp.export_stmt.is_scalar_source = is_scalar_src;
+    exp.export_stmt.source_ssa_id = ssa_id;
+    exp.export_stmt.pred_select = alu.pred_select;
+    exp.export_stmt.pred_condition = alu.pred_condition;
+    if (target == IrExportTarget::kMemExportAddr) {
+      const std::int16_t const_idx = FindMemExportStreamConstIndex(alu, is_mem_scalar_src);
+      const std::uint8_t stream_idx = ResolveMemExportStream(ctx, const_idx);
+      ctx.active_memexport_stream = stream_idx;
+      ctx.active_memexport_has_writes = true;
+      exp.export_stmt.memexport_stream_index = stream_idx;
+      exp.export_stmt.memexport_alloc_size = ctx.active_memexport_alloc_size;
+      exp.export_stmt.memexport_const_index = const_idx;
+      BackpatchUncommittedMemExportStream(out_block, stream_idx);
+      for (auto& pending : follow_up) {
+        if (pending.kind == ShaderStmtKind::kExport &&
+            pending.export_stmt.target == IrExportTarget::kMemExportData) {
+          pending.export_stmt.memexport_stream_index = stream_idx;
+        }
+      }
+    } else if (target == IrExportTarget::kMemExportData) {
+      ctx.used_memexport_streams = static_cast<std::uint8_t>(ctx.used_memexport_streams |
+                                                             (1U << ctx.active_memexport_stream));
+      ctx.active_memexport_has_writes = true;
+      exp.export_stmt.memexport_stream_index = ctx.active_memexport_stream;
+      exp.export_stmt.memexport_alloc_size = ctx.active_memexport_alloc_size;
+    }
+    follow_up.push_back(std::move(exp));
+  };
 
   // Lift vector half.
+  bool vec_uses_const = false;
   if (has_vec) {
     ir.has_vector = true;
     ir.vector_ssa_id = ctx.module.AllocateSsaId();
@@ -231,45 +306,17 @@ void LiftAluInstruction(const ClauseInstruction& ci, LiftContext& ctx, ShaderBlo
     ir.vector_operand_count = static_cast<std::uint8_t>(AluVectorOperandCount(alu.vector_opc));
     for (std::uint32_t i = 0U; i < ir.vector_operand_count; ++i) {
       ir.vector_operands[i] = BuildAluOperand(alu, i);
+      if (alu.src_is_const[i]) {
+        vec_uses_const = true;
+      }
     }
     ir.vector_write_mask = alu.vector_write_mask;
     ir.vector_clamp = alu.vector_clamp;
 
     if (alu.export_data) {
       ir.vector_writes_gpr = false;
-      if (alu.vector_write_mask != 0U) {
-        const auto [target, target_idx] =
-            ClassifyExportTarget(alu.vector_dest, ctx.decoded.shader_type, ctx.active_alloc);
-        if (target != IrExportTarget::kNone) {
-          ShaderStmt exp{};
-          exp.kind = ShaderStmtKind::kExport;
-          exp.export_stmt.slot_index = ci.slot_index;
-          exp.export_stmt.target = target;
-          exp.export_stmt.target_index = target_idx;
-          exp.export_stmt.write_mask = alu.vector_write_mask;
-          exp.export_stmt.is_scalar_source = false;
-          exp.export_stmt.source_ssa_id = ir.vector_ssa_id;
-          exp.export_stmt.pred_select = alu.pred_select;
-          exp.export_stmt.pred_condition = alu.pred_condition;
-          if (target == IrExportTarget::kMemExportAddr) {
-            const std::int16_t const_idx = FindMemExportStreamConstIndex(alu, false);
-            const std::uint8_t stream_idx = ResolveMemExportStream(ctx, const_idx);
-            ctx.active_memexport_stream = stream_idx;
-            ctx.active_memexport_has_writes = true;
-            exp.export_stmt.memexport_stream_index = stream_idx;
-            exp.export_stmt.memexport_alloc_size = ctx.active_memexport_alloc_size;
-            exp.export_stmt.memexport_const_index = const_idx;
-            BackpatchUncommittedMemExportStream(out_block, stream_idx);
-          } else if (target == IrExportTarget::kMemExportData) {
-            ctx.used_memexport_streams = static_cast<std::uint8_t>(
-                ctx.used_memexport_streams | (1U << ctx.active_memexport_stream));
-            ctx.active_memexport_has_writes = true;
-            exp.export_stmt.memexport_stream_index = ctx.active_memexport_stream;
-            exp.export_stmt.memexport_alloc_size = ctx.active_memexport_alloc_size;
-          }
-          follow_up.push_back(std::move(exp));
-        }
-      }
+      append_export(vec_export_mask, /*is_scalar_src=*/false, ir.vector_ssa_id,
+                    /*is_mem_scalar_src=*/false);
     } else {
       ir.vector_writes_gpr = (alu.vector_write_mask != 0U);
       ir.vector_dst_gpr = alu.vector_dest;
@@ -290,6 +337,9 @@ void LiftAluInstruction(const ClauseInstruction& ci, LiftContext& ctx, ShaderBlo
   }
 
   // Lift scalar half.
+  // Xenos R500 scalar ALU swizzle convention:
+  //   operand 0 (a): src3_swiz[3] (W lane = ((src3_swiz >> 6) + 3) & 3)
+  //   operand 1 (b): src3_swiz[0] (X lane = src3_swiz & 3)
   if (has_sca) {
     ir.has_scalar = true;
     ir.scalar_ssa_id = ctx.module.AllocateSsaId();
@@ -304,97 +354,51 @@ void LiftAluInstruction(const ClauseInstruction& ci, LiftContext& ctx, ShaderBlo
     } else if (alu.scalar_opc == AluScalarOpcode::kPredSetClr) {
       ir.scalar_operand_count = 0U;
     } else if (IsAluScalarConstOp(alu.scalar_opc)) {
-      // Dual-operand scalar const op: operand 0 = float const (src3), operand 1 = GPR.
+      // Xenos mulsc0/1, addsc0/1, subsc0/1:
+      //   operand 0 (a) = float const c[raw src3_reg[7:0]] using src3_swiz[3] (W lane)
+      //   operand 1 (b) = temp GPR r[(opc & 1) | (src3_sel << 1) | (src3_swiz & 0x3C)]
+      //                   using src3_swiz[0] (X lane)
       ir.scalar_operand_count = 2U;
       IrOperand c_op{};
       c_op.kind = IrOperandKind::kFloatConst;
-      c_op.index = alu.src_reg[2];
-      const bool const_flag = (alu.scalar_opc == AluScalarOpcode::kMulConst0 ||
-                               alu.scalar_opc == AluScalarOpcode::kAddConst0 ||
-                               alu.scalar_opc == AluScalarOpcode::kSubConst0)
-                                  ? alu.const_0_rel_abs
-                                  : alu.const_1_rel_abs;
+      c_op.index = RawScalarConstIndex(alu);
+      const bool const_flag = vec_uses_const ? alu.const_1_rel_abs : alu.const_0_rel_abs;
       c_op.is_relative = alu.abs_constants ? false : const_flag;
       c_op.rel_reg = alu.relative_addressing;
       c_op.abs = alu.abs_constants ? const_flag : false;
       c_op.negate = alu.src_negate[2];
-      ir.scalar_operands[0] = SplatChannel(c_op, src3_swiz[0]);
+      ir.scalar_operands[0] = SplatChannel(c_op, src3_swiz[3]);
 
+      const std::uint32_t src3_sel = alu.src_is_const[2] ? 0U : 1U;
+      const auto temp_reg = static_cast<std::uint8_t>(
+          (static_cast<std::uint32_t>(alu.scalar_opc) & 1U) | (src3_sel << 1U) |
+          (static_cast<std::uint32_t>(alu.src_swiz[2]) & 0x3CU));
       IrOperand r_op{};
       r_op.kind = IrOperandKind::kGpr;
-      if (!alu.src_is_const[0]) {
-        r_op.index = alu.src_reg[0];
-        r_op.is_relative = alu.src_rel_addr[0];
-        r_op.abs = alu.src_abs[0];
-        r_op.negate = alu.src_negate[0];
-      } else if (!alu.src_is_const[1]) {
-        r_op.index = alu.src_reg[1];
-        r_op.is_relative = alu.src_rel_addr[1];
-        r_op.abs = alu.src_abs[1];
-        r_op.negate = alu.src_negate[1];
-      } else {
-        r_op.index = alu.src_reg[2] & 0x3FU;
-      }
+      r_op.index = temp_reg;
       r_op.rel_reg = alu.relative_addressing;
-      ir.scalar_operands[1] = SplatChannel(r_op, src3_swiz[1]);
+      ir.scalar_operands[1] = SplatChannel(r_op, src3_swiz[0]);
     } else if (alu.scalar_opc == AluScalarOpcode::kAddPrev ||
                alu.scalar_opc == AluScalarOpcode::kMulPrev ||
                alu.scalar_opc == AluScalarOpcode::kMulPrev2 ||
                alu.scalar_opc == AluScalarOpcode::kSubPrev) {
       ir.scalar_operand_count = 2U;
-      ir.scalar_operands[0] = SplatChannel(BuildAluOperand(alu, 2U), src3_swiz[0]);
+      ir.scalar_operands[0] = SplatChannel(BuildAluOperand(alu, 2U), src3_swiz[3]);
       ir.scalar_operands[1].kind = IrOperandKind::kPrevScalar;
     } else if (AluScalarOperandCount(alu.scalar_opc) == 2U) {
       ir.scalar_operand_count = 2U;
       const IrOperand base = BuildAluOperand(alu, 2U);
-      ir.scalar_operands[0] = SplatChannel(base, src3_swiz[0]);
-      ir.scalar_operands[1] = SplatChannel(base, src3_swiz[1]);
+      ir.scalar_operands[0] = SplatChannel(base, src3_swiz[3]);
+      ir.scalar_operands[1] = SplatChannel(base, src3_swiz[0]);
     } else {
       ir.scalar_operand_count = 1U;
-      ir.scalar_operands[0] = SplatChannel(BuildAluOperand(alu, 2U), src3_swiz[0]);
+      ir.scalar_operands[0] = SplatChannel(BuildAluOperand(alu, 2U), src3_swiz[3]);
     }
 
     if (alu.export_data) {
       ir.scalar_writes_gpr = false;
-      if (alu.scalar_write_mask != 0U) {
-        const auto [target, target_idx] =
-            ClassifyExportTarget(alu.scalar_dest, ctx.decoded.shader_type, ctx.active_alloc);
-        if (target != IrExportTarget::kNone) {
-          ShaderStmt exp{};
-          exp.kind = ShaderStmtKind::kExport;
-          exp.export_stmt.slot_index = ci.slot_index;
-          exp.export_stmt.target = target;
-          exp.export_stmt.target_index = target_idx;
-          exp.export_stmt.write_mask = alu.scalar_write_mask;
-          exp.export_stmt.is_scalar_source = true;
-          exp.export_stmt.source_ssa_id = ir.scalar_ssa_id;
-          exp.export_stmt.pred_select = alu.pred_select;
-          exp.export_stmt.pred_condition = alu.pred_condition;
-          if (target == IrExportTarget::kMemExportAddr) {
-            const std::int16_t const_idx = FindMemExportStreamConstIndex(alu, true);
-            const std::uint8_t stream_idx = ResolveMemExportStream(ctx, const_idx);
-            ctx.active_memexport_stream = stream_idx;
-            ctx.active_memexport_has_writes = true;
-            exp.export_stmt.memexport_stream_index = stream_idx;
-            exp.export_stmt.memexport_alloc_size = ctx.active_memexport_alloc_size;
-            exp.export_stmt.memexport_const_index = const_idx;
-            BackpatchUncommittedMemExportStream(out_block, stream_idx);
-            for (auto& pending : follow_up) {
-              if (pending.kind == ShaderStmtKind::kExport &&
-                  pending.export_stmt.target == IrExportTarget::kMemExportData) {
-                pending.export_stmt.memexport_stream_index = stream_idx;
-              }
-            }
-          } else if (target == IrExportTarget::kMemExportData) {
-            ctx.used_memexport_streams = static_cast<std::uint8_t>(
-                ctx.used_memexport_streams | (1U << ctx.active_memexport_stream));
-            ctx.active_memexport_has_writes = true;
-            exp.export_stmt.memexport_stream_index = ctx.active_memexport_stream;
-            exp.export_stmt.memexport_alloc_size = ctx.active_memexport_alloc_size;
-          }
-          follow_up.push_back(std::move(exp));
-        }
-      }
+      append_export(sca_export_mask, /*is_scalar_src=*/true, ir.scalar_ssa_id,
+                    /*is_mem_scalar_src=*/true);
     } else {
       ir.scalar_writes_gpr = (alu.scalar_write_mask != 0U);
       ir.scalar_dst_gpr = alu.scalar_dest;
@@ -414,7 +418,16 @@ void LiftAluInstruction(const ClauseInstruction& ci, LiftContext& ctx, ShaderBlo
     }
   }
 
-  out_block.stmts.push_back(std::move(alu_stmt));
+  if (alu.export_data) {
+    append_export(const1_export_mask, /*is_scalar_src=*/true, export_const_one_ssa_id,
+                  /*is_mem_scalar_src=*/false);
+    append_export(const0_export_mask, /*is_scalar_src=*/true, export_const_zero_ssa_id,
+                  /*is_mem_scalar_src=*/false);
+  }
+
+  if (ir.has_vector || ir.has_scalar) {
+    out_block.stmts.push_back(std::move(alu_stmt));
+  }
   for (auto& stmt : follow_up) {
     out_block.stmts.push_back(std::move(stmt));
   }

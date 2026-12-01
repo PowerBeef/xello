@@ -1,10 +1,12 @@
 // Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
+#include "xello/base/logging.h"
 #include "xello/kernel/content_manager.h"
 #include "xello/kernel/hle_abi.h"
 #include "xello/kernel/kernel_state.h"
 #include "xello/kernel/xam.h"
+#include "xello/vfs/virtual_file_system.h"
 
 #include "xam_internal.h"
 
@@ -550,6 +552,57 @@ void XamContentFlush_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   ReturnU32(ctx, err);
 }
 
+// Ordinal 0x0257 (599): XamContentLaunchImageFromFileInternal(image_location_ptr, xex_name_ptr)
+void XamContentLaunchImageFromFileInternal_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t image_location_ptr = ArgGuestAddr(ctx, 0U);
+  const std::uint32_t second_arg = ArgGuestAddr(ctx, 1U);
+
+  if (image_location_ptr == 0U || ks.memory() == nullptr || !ks.memory()->IsInitialized()) {
+    ReturnU32(ctx, x_error_invalid_parameter);
+    return;
+  }
+
+  const std::string image_location = ReadGuestString(*ks.memory(), image_location_ptr, 512U);
+  if (image_location.empty()) {
+    ReturnU32(ctx, x_error_invalid_parameter);
+    return;
+  }
+
+  std::string xex_name;
+  std::uint32_t flags = 0U;
+  if (second_arg != 0U) {
+    if (ks.memory()->QueryProtect(second_arg) != memory::PageAccess::kNoAccess) {
+      xex_name = ReadGuestString(*ks.memory(), second_arg, 256U);
+    } else {
+      flags = second_arg;
+    }
+  }
+  if (xex_name.empty()) {
+    xex_name = "default.xex";
+  }
+
+  if (ks.vfs() == nullptr || ks.vfs()->ResolvePath(image_location) == nullptr) {
+    XELLO_LOG_WARN(base::LogCategory::kKernel,
+                   "XamContentLaunchImageFromFileInternal('{}', '{}', flags=0x{:X}): not found",
+                   image_location, xex_name, flags);
+    ReturnU32(ctx, x_error_file_not_found);
+    return;
+  }
+
+  LaunchTitleRequest req{};
+  req.mount_path = image_location;
+  req.target_path = xex_name;
+  req.flags = flags;
+  req.is_content_package = true;
+  req.requested = true;
+  XELLO_LOG_INFO(base::LogCategory::kKernel,
+                 "XamContentLaunchImageFromFileInternal('{}', '{}', flags=0x{:X})", req.mount_path,
+                 req.target_path, req.flags);
+  GetXamState(ks).RecordLaunchTitleRequest(std::move(req));
+  ks.RequestTitleTermination(0U);
+  ReturnU32(ctx, x_error_success);
+}
+
 }  // namespace
 
 std::size_t RegisterXamContentExports(KernelState& ks) {
@@ -559,6 +612,8 @@ std::size_t RegisterXamContentExports(KernelState& ks) {
   detail::RegisterHleOrdinal(ks, lib, 0x024FU, "XamGetPrivateEnumStructureFromHandle",
                              &XamGetPrivateEnumStructureFromHandle_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x0250U, "XamEnumerate", &XamEnumerate_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x0257U, "XamContentLaunchImageFromFileInternal",
+                             &XamContentLaunchImageFromFileInternal_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x0258U, "XamContentCreate", &XamContentCreate_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x0259U, "XamContentCreateEx", &XamContentCreateEx_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x025AU, "XamContentClose", &XamContentClose_Shim);
@@ -577,7 +632,7 @@ std::size_t RegisterXamContentExports(KernelState& ks) {
   detail::RegisterHleOrdinal(ks, lib, 0x0266U, "XamContentGetLicenseMask",
                              &XamContentGetLicenseMask_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x0267U, "XamContentFlush", &XamContentFlush_Shim);
-  return 15U;
+  return 16U;
 }
 
 }  // namespace xello::kernel::xam

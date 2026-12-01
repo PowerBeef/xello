@@ -67,8 +67,11 @@ struct TextureResolveResult {
   std::uint32_t depth = 1U;
   std::uint32_t mip_levels = 1U;
   float applied_min_lod = 0.0F;
+  float applied_max_lod = 15.0F;
   std::uint64_t texture_resource_id = 0U;
   std::uint64_t sampler_resource_id = 0U;
+  bool is_2d_array = false;
+  std::uint32_t host_pixel_format = 0U;
 };
 
 // GPU Compute Texture Cache & Deswizzling Engine:

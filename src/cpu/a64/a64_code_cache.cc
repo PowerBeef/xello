@@ -7,6 +7,7 @@
 #include "xello/base/logging.h"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <libkern/OSCacheControl.h>
 #include <pthread.h>
@@ -16,7 +17,66 @@ namespace xello::cpu::a64 {
 
 namespace {
 
+struct PendingFlushRange {
+  std::uint8_t* begin = nullptr;
+  std::uint8_t* end = nullptr;
+};
+
+constexpr std::size_t k_max_pending_flushes = 16U;
+constexpr std::uintptr_t k_flush_merge_gap_bytes = 64U;
+
 thread_local std::uint32_t tls_jit_write_depth = 0U;
+thread_local std::array<PendingFlushRange, k_max_pending_flushes> tls_pending_flushes{};
+thread_local std::size_t tls_pending_flush_count = 0U;
+
+std::atomic<std::uint64_t> g_wx_toggle_count{0ULL};
+std::atomic<std::uint64_t> g_icache_flush_count{0ULL};
+
+void QueueOrMergeFlushRange(void* start, std::size_t bytes) noexcept {
+  if (start == nullptr || bytes == 0U) {
+    return;
+  }
+  auto* const begin_ptr = static_cast<std::uint8_t*>(start);
+  auto* const end_ptr = begin_ptr + bytes;
+  const auto begin_addr = reinterpret_cast<std::uintptr_t>(begin_ptr);
+  const std::uintptr_t end_addr = begin_addr + bytes;
+  for (std::size_t i = 0U; i < tls_pending_flush_count; ++i) {
+    auto& r = tls_pending_flushes[i];
+    const auto r_begin_addr = reinterpret_cast<std::uintptr_t>(r.begin);
+    const auto r_end_addr = reinterpret_cast<std::uintptr_t>(r.end);
+    if (begin_addr <= (r_end_addr + k_flush_merge_gap_bytes) &&
+        end_addr + k_flush_merge_gap_bytes >= r_begin_addr) {
+      if (begin_addr < r_begin_addr) {
+        r.begin = begin_ptr;
+      }
+      if (end_addr > r_end_addr) {
+        r.end = end_ptr;
+      }
+      return;
+    }
+  }
+  if (tls_pending_flush_count < k_max_pending_flushes) {
+    tls_pending_flushes[tls_pending_flush_count++] =
+        PendingFlushRange{.begin = begin_ptr, .end = end_ptr};
+  } else {
+    ScopedJitWriteLock::FlushICache(start, bytes);
+  }
+}
+
+void DrainPendingFlushRanges() noexcept {
+  for (std::size_t i = 0U; i < tls_pending_flush_count; ++i) {
+    const auto& r = tls_pending_flushes[i];
+    if (r.begin != nullptr && r.end != nullptr) {
+      const auto r_begin_addr = reinterpret_cast<std::uintptr_t>(r.begin);
+      const auto r_end_addr = reinterpret_cast<std::uintptr_t>(r.end);
+      if (r_end_addr > r_begin_addr) {
+        ScopedJitWriteLock::FlushICache(r.begin,
+                                        static_cast<std::size_t>(r_end_addr - r_begin_addr));
+      }
+    }
+  }
+  tls_pending_flush_count = 0U;
+}
 
 // Checks whether an ARM64 32-bit instruction is a prohibited SME SMSTART/SMSTOP or MSR SVCR.
 [[nodiscard]] bool IsSmeInstruction(std::uint32_t word) noexcept {
@@ -159,6 +219,7 @@ ScopedJitWriteLock::ScopedJitWriteLock() noexcept {
   if (::pthread_jit_write_protect_supported_np() != 0) {
     if (tls_jit_write_depth == 0U) {
       ::pthread_jit_write_protect_np(0);
+      g_wx_toggle_count.fetch_add(1ULL, std::memory_order_relaxed);
     }
     ++tls_jit_write_depth;
     active_ = true;
@@ -166,14 +227,17 @@ ScopedJitWriteLock::ScopedJitWriteLock() noexcept {
 }
 
 ScopedJitWriteLock::~ScopedJitWriteLock() noexcept {
-  if (flush_start_ != nullptr && flush_bytes_ > 0U) {
-    FlushICache(flush_start_, flush_bytes_);
-  }
   if (active_) {
+    if (flush_start_ != nullptr && flush_bytes_ > 0U) {
+      QueueOrMergeFlushRange(flush_start_, flush_bytes_);
+    }
     --tls_jit_write_depth;
     if (tls_jit_write_depth == 0U) {
+      DrainPendingFlushRanges();
       ::pthread_jit_write_protect_np(1);
     }
+  } else if (flush_start_ != nullptr && flush_bytes_ > 0U) {
+    FlushICache(flush_start_, flush_bytes_);
   }
 }
 
@@ -185,7 +249,16 @@ void ScopedJitWriteLock::RegisterFlushRange(void* start, std::size_t bytes) noex
 void ScopedJitWriteLock::FlushICache(void* start, std::size_t bytes) noexcept {
   if (start != nullptr && bytes > 0U) {
     ::sys_icache_invalidate(start, bytes);
+    g_icache_flush_count.fetch_add(1ULL, std::memory_order_relaxed);
   }
+}
+
+std::uint64_t ScopedJitWriteLock::WxToggleCount() noexcept {
+  return g_wx_toggle_count.load(std::memory_order_relaxed);
+}
+
+std::uint64_t ScopedJitWriteLock::ICacheFlushCount() noexcept {
+  return g_icache_flush_count.load(std::memory_order_relaxed);
 }
 
 CodeAuditReport AuditArm64Instructions(std::span<const std::uint32_t> instructions) noexcept {
@@ -219,16 +292,19 @@ CodeAuditReport AuditArm64Instructions(std::span<const std::uint32_t> instructio
     if ((word & 0xFFBE7C00U) == 0x1E284000U) {
       ++report.frintts_count;
     }
-    // FEAT_CSSC: scalar CNT (5AC01C00/DAC01C00) and ABS (5AC02000/DAC02000)
-    if ((word & 0x7FFFFC00U) == 0x5AC01C00U || (word & 0x7FFFFC00U) == 0x5AC02000U) {
+    // FEAT_CSSC: scalar CNT (5AC01C00/DAC01C00), ABS (5AC02000/DAC02000), and
+    // SMAX/UMAX/SMIN/UMIN (1AC06000..1AC06C00 / 9AC06000..9AC06C00).
+    if ((word & 0x7FFFFC00U) == 0x5AC01C00U || (word & 0x7FFFFC00U) == 0x5AC02000U ||
+        (word & 0x7FE0F000U) == 0x1AC06000U) {
       ++report.cssc_count;
     }
     // DC ZVA, Xt: 0xD50B7420 | Rt
     if ((word & 0xFFFFFFE0U) == 0xD50B7420U) {
       ++report.dc_zva_count;
     }
-    // FEAT_LSE: CASAL (88E0FC00/C8E0FC00), LDADDAL (B8E00000/F8E00000), SWPAL (B8E08000/F8E08000)
-    if ((word & 0xBFE0FC00U) == 0x88E0FC00U || (word & 0xBFE0FC00U) == 0xB8E00000U ||
+    // FEAT_LSE: CASAL (88E0FC00/C8E0FC00), LDADDAL/LDCLRAL/LDEORAL/LDSETAL (B8E00..3 / F8E00..3),
+    // and SWPAL (B8E08000/F8E08000).
+    if ((word & 0xBFE0FC00U) == 0x88E0FC00U || (word & 0xBFE0CC00U) == 0xB8E00000U ||
         (word & 0xBFE0FC00U) == 0xB8E08000U) {
       ++report.lse_atomic_count;
     }
@@ -372,6 +448,70 @@ void* A64CodeCache::CommitCode(std::span<const std::uint32_t> code_words) {
   write_offset_.store(aligned_offset + code_bytes, std::memory_order_release);
   committed_blocks_.fetch_add(1U, std::memory_order_release);
   return dst;
+}
+
+std::vector<void*> A64CodeCache::CommitCodeBatch(
+    std::span<const std::span<const std::uint32_t>> code_blocks) {
+  std::vector<void*> results;
+  if (!initialized_ || code_blocks.empty()) {
+    return results;
+  }
+
+  std::unique_lock lock(emit_mutex_);
+  std::size_t cursor = write_offset_.load(std::memory_order_relaxed);
+  const std::size_t first_offset = base::AlignUp(cursor, std::size_t{16});
+
+  std::vector<std::size_t> offsets;
+  offsets.reserve(code_blocks.size());
+  std::size_t non_empty_count = 0U;
+
+  for (const auto& block : code_blocks) {
+    if (block.empty()) {
+      offsets.push_back(std::size_t{0});
+      continue;
+    }
+    const std::size_t aligned = base::AlignUp(cursor, std::size_t{16});
+    const std::size_t bytes = block.size() * sizeof(std::uint32_t);
+    if (bytes > pool_size_ || aligned > pool_size_ - bytes) {
+      XELLO_LOG_ERROR(base::LogCategory::kJit,
+                      "A64CodeCache exhausted during CommitCodeBatch ({} blocks, cursor={}/{})",
+                      code_blocks.size(), aligned, pool_size_);
+      return {};
+    }
+    offsets.push_back(aligned);
+    cursor = aligned + bytes;
+    ++non_empty_count;
+  }
+
+  results.resize(code_blocks.size(), nullptr);
+  if (non_empty_count == 0U) {
+    return results;
+  }
+
+  {
+    ScopedJitWriteLock write_lock;
+    for (std::size_t i = 0U; i < code_blocks.size(); ++i) {
+      if (code_blocks[i].empty()) {
+        continue;
+      }
+      std::uint8_t* dst = pool_base_ + offsets[i];
+      std::memcpy(dst, code_blocks[i].data(), code_blocks[i].size() * sizeof(std::uint32_t));
+      results[i] = dst;
+    }
+    write_lock.RegisterFlushRange(pool_base_ + first_offset, cursor - first_offset);
+  }
+
+  for (std::size_t i = 0U; i < code_blocks.size(); ++i) {
+    if (!code_blocks[i].empty()) {
+      committed_spans_.push_back(CommittedSpan{
+          .byte_offset = offsets[i],
+          .word_count = code_blocks[i].size(),
+      });
+    }
+  }
+  write_offset_.store(cursor, std::memory_order_release);
+  committed_blocks_.fetch_add(non_empty_count, std::memory_order_release);
+  return results;
 }
 
 void A64CodeCache::SetResolveThunk(void* thunk_ptr) noexcept {

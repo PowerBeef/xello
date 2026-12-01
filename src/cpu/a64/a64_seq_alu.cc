@@ -1301,6 +1301,71 @@ bool A64Emitter::EmitAluInstr(const hir::HIRInstr* instr) {
       const hir::HIRValue* dst = instr->dest;
 
       if (hir::IsIntegerType(dst->type)) {
+        // CPU-OPT-11: Lower integer min/max Select(Compare*, a, b) to single-cycle FEAT_CSSC
+        // SMIN/SMAX/UMIN/UMAX (no flags, no CSEL, and elides single-use Compare*!).
+        if (features_.feat_cssc) {
+          const SelectMinMaxMatch mm = MatchSelectMinMax(instr);
+          if (mm.kind != SelectMinMaxKind::kNone) {
+            if (dst->type == hir::TypeName::kInt64) {
+              const XReg vt = LoadGpr64(tval, cg.x16);
+              const XReg vf = LoadGpr64(fval, cg.x17);
+              const XReg d = DestGpr64(dst, cg.x16);
+              switch (mm.kind) {
+                case SelectMinMaxKind::kSmin:
+                  EmitCsscSmin(d, vt, vf);
+                  break;
+                case SelectMinMaxKind::kSmax:
+                  EmitCsscSmax(d, vt, vf);
+                  break;
+                case SelectMinMaxKind::kUmin:
+                  EmitCsscUmin(d, vt, vf);
+                  break;
+                case SelectMinMaxKind::kUmax:
+                  EmitCsscUmax(d, vt, vf);
+                  break;
+                case SelectMinMaxKind::kNone:
+                  break;
+              }
+              CommitGpr(dst, d);
+              return true;
+            }
+            WReg vt = LoadGpr32(tval, cg.w16);
+            WReg vf = LoadGpr32(fval, cg.w17);
+            if (dst->type == hir::TypeName::kInt8 || dst->type == hir::TypeName::kInt16) {
+              const bool is_signed =
+                  (mm.kind == SelectMinMaxKind::kSmin || mm.kind == SelectMinMaxKind::kSmax);
+              if (is_signed) {
+                SignExtendSmallIntTo32(cg, dst->type, cg.w16, vt);
+                SignExtendSmallIntTo32(cg, dst->type, cg.w17, vf);
+              } else {
+                ZeroExtendSmallIntTo32(cg, dst->type, cg.w16, vt);
+                ZeroExtendSmallIntTo32(cg, dst->type, cg.w17, vf);
+              }
+              vt = cg.w16;
+              vf = cg.w17;
+            }
+            const WReg d = DestGpr32(dst, cg.w16);
+            switch (mm.kind) {
+              case SelectMinMaxKind::kSmin:
+                EmitCsscSmin(d, vt, vf);
+                break;
+              case SelectMinMaxKind::kSmax:
+                EmitCsscSmax(d, vt, vf);
+                break;
+              case SelectMinMaxKind::kUmin:
+                EmitCsscUmin(d, vt, vf);
+                break;
+              case SelectMinMaxKind::kUmax:
+                EmitCsscUmax(d, vt, vf);
+                break;
+              case SelectMinMaxKind::kNone:
+                break;
+            }
+            MaskSmallInt(cg, dst->type, d);
+            CommitGpr32(dst, d);
+            return true;
+          }
+        }
         if (dst->type == hir::TypeName::kInt64) {
           const XReg vt = LoadGpr64(tval, cg.x16);
           const XReg vf = LoadGpr64(fval, cg.x17);
@@ -1427,6 +1492,22 @@ bool A64Emitter::EmitAluInstr(const hir::HIRInstr* instr) {
       const std::uint32_t src_bits = hir::TypeBitSize(val->type);
       const WReg d = DestGpr32(dst, cg.w16);
 
+      // CPU-OPT-5: Constant bit index lowers directly to 1 single ARM64 UBFX instruction!
+      if (idx->IsConstant()) {
+        const std::uint64_t bit = idx->ConstantMaskedUint64();
+        if (bit >= src_bits) {
+          cg.movz(d, 0U);
+        } else if (val->type == hir::TypeName::kInt64) {
+          const XReg s1 = LoadGpr64(val, cg.x16);
+          cg.ubfx(XRegFor(d.getIdx()), s1, static_cast<std::uint32_t>(bit), 1U);
+        } else {
+          const WReg s1 = LoadGpr32(val, cg.w16);
+          cg.ubfx(d, s1, static_cast<std::uint32_t>(bit), 1U);
+        }
+        CommitGpr32(dst, d);
+        return true;
+      }
+
       if (val->type == hir::TypeName::kInt64) {
         const XReg s1 = LoadGpr64(val, cg.x16);
         const XReg s2 = LoadGpr64(idx, cg.x17);
@@ -1493,6 +1574,113 @@ bool A64Emitter::EmitAluInstr(const hir::HIRInstr* instr) {
         cg.cmp(breg, 0U);
         cg.csel(d, cg.w17, cg.w16, NE);
         MaskSmallInt(cg, dst->type, d);
+        CommitGpr32(dst, d);
+      }
+      return true;
+    }
+
+    case hir::Opcode::kBitfieldExtract: {
+      // CPU-OPT-1: Single-instruction ARM64 UBFM (UBFX / UBFIZ / LSL / LSR)!
+      const hir::HIRValue* src = instr->src1.value;
+      const hir::HIRValue* dst = instr->dest;
+      const hir::BitfieldImm bf = hir::UnpackBitfieldImm(instr->src2.imm_u64);
+      const std::uint32_t width_bits = hir::TypeBitSize(dst->type);
+      if (dst->type == hir::TypeName::kInt64) {
+        const XReg s = LoadGpr64(src, cg.x16);
+        const XReg d = DestGpr64(dst, cg.x16);
+        if (bf.src_lsb == 0U && bf.dst_lsb == 0U && bf.width == width_bits) {
+          if (d.getIdx() != s.getIdx()) {
+            cg.mov(d, s);
+          }
+        } else if (bf.dst_lsb == 0U) {
+          cg.ubfx(d, s, bf.src_lsb, bf.width);
+        } else if (bf.src_lsb == 0U) {
+          cg.ubfiz(d, s, bf.dst_lsb, bf.width);
+        } else {
+          cg.ubfx(d, s, bf.src_lsb, bf.width);
+          cg.lsl(d, d, bf.dst_lsb);
+        }
+        CommitGpr(dst, d);
+      } else {
+        const WReg s = LoadGpr32(src, cg.w16);
+        const WReg d = DestGpr32(dst, cg.w16);
+        if (bf.src_lsb == 0U && bf.dst_lsb == 0U && bf.width == width_bits) {
+          if (d.getIdx() != s.getIdx()) {
+            cg.mov(d, s);
+          }
+        } else if (bf.dst_lsb == 0U) {
+          cg.ubfx(d, s, bf.src_lsb, bf.width);
+        } else if (bf.src_lsb == 0U) {
+          cg.ubfiz(d, s, bf.dst_lsb, bf.width);
+        } else {
+          cg.ubfx(d, s, bf.src_lsb, bf.width);
+          cg.lsl(d, d, bf.dst_lsb);
+        }
+        CommitGpr32(dst, d);
+      }
+      return true;
+    }
+
+    case hir::Opcode::kBitfieldInsert: {
+      // CPU-OPT-1: Single-instruction ARM64 BFM (BFI / BFXIL) preserving untouched dst_base bits!
+      const hir::HIRValue* base_val = instr->src1.value;
+      const hir::HIRValue* src_val = instr->src2.value;
+      const hir::HIRValue* dst = instr->dest;
+      const hir::BitfieldImm bf = hir::UnpackBitfieldImm(instr->src3.imm_u64);
+      const std::uint32_t width_bits = hir::TypeBitSize(dst->type);
+
+      if (dst->type == hir::TypeName::kInt64) {
+        const XReg base = LoadGpr64(base_val, cg.x16);
+        XReg src = LoadGpr64(src_val, cg.x17);
+        const XReg d = DestGpr64(dst, cg.x16);
+        if (bf.src_lsb == 0U && bf.dst_lsb == 0U && bf.width == width_bits) {
+          if (d.getIdx() != src.getIdx()) {
+            cg.mov(d, src);
+          }
+        } else {
+          // Guard d == src aliasing so moving base into d never clobbers src!
+          if (d.getIdx() == src.getIdx() && d.getIdx() != base.getIdx()) {
+            cg.mov(cg.x17, src);
+            src = cg.x17;
+          }
+          if (d.getIdx() != base.getIdx()) {
+            cg.mov(d, base);
+          }
+          if (bf.dst_lsb == 0U) {
+            cg.bfxil(d, src, bf.src_lsb, bf.width);
+          } else if (bf.src_lsb == 0U) {
+            cg.bfi(d, src, bf.dst_lsb, bf.width);
+          } else {
+            cg.ubfx(cg.x17, src, bf.src_lsb, bf.width);
+            cg.bfi(d, cg.x17, bf.dst_lsb, bf.width);
+          }
+        }
+        CommitGpr(dst, d);
+      } else {
+        const WReg base = LoadGpr32(base_val, cg.w16);
+        WReg src = LoadGpr32(src_val, cg.w17);
+        const WReg d = DestGpr32(dst, cg.w16);
+        if (bf.src_lsb == 0U && bf.dst_lsb == 0U && bf.width == width_bits) {
+          if (d.getIdx() != src.getIdx()) {
+            cg.mov(d, src);
+          }
+        } else {
+          if (d.getIdx() == src.getIdx() && d.getIdx() != base.getIdx()) {
+            cg.mov(cg.w17, src);
+            src = cg.w17;
+          }
+          if (d.getIdx() != base.getIdx()) {
+            cg.mov(d, base);
+          }
+          if (bf.dst_lsb == 0U) {
+            cg.bfxil(d, src, bf.src_lsb, bf.width);
+          } else if (bf.src_lsb == 0U) {
+            cg.bfi(d, src, bf.dst_lsb, bf.width);
+          } else {
+            cg.ubfx(cg.w17, src, bf.src_lsb, bf.width);
+            cg.bfi(d, cg.w17, bf.dst_lsb, bf.width);
+          }
+        }
         CommitGpr32(dst, d);
       }
       return true;

@@ -1285,7 +1285,8 @@ void DecodePrimary6(std::uint32_t raw, DecodedInstr& out) noexcept {
     out.vb = ExtractVb128(raw);
     if ((raw & 0x400U) == 0U) {
       out.opcode = PpcOpcode::kVpermwi128;
-      out.perm = static_cast<std::uint8_t>(((raw >> 13U) & 0xF8U) | ((raw >> 6U) & 0x07U));
+      // Xenon vpermwi128 8-bit perm: high 3 bits [7:5] in raw[8:6], low 5 bits [4:0] in raw[20:16].
+      out.perm = static_cast<std::uint8_t>(((raw >> 1U) & 0xE0U) | ((raw >> 16U) & 0x1FU));
     } else if ((raw & 0x100U) == 0U) {
       out.opcode = PpcOpcode::kVpkd3d128;
       out.uimm = (raw >> 16U) & 0x1FU;
@@ -1320,7 +1321,8 @@ void DecodePrimary6(std::uint32_t raw, DecodedInstr& out) noexcept {
       break;
     case PpcOpcode::kVupkd3d128:
       out.uimm = (raw >> 16U) & 0x1FU;
-      out.d3d_type = static_cast<std::uint8_t>((raw >> 16U) & 0x1FU);
+      // Xenon vupkd3d128 3-bit format type lives in raw[20:18] (same field as vpkd3d128).
+      out.d3d_type = static_cast<std::uint8_t>((raw >> 18U) & 0x7U);
       break;
     case PpcOpcode::kVspltisw128:
       out.simm = static_cast<std::int32_t>(SignExtend<5>((raw >> 16U) & 0x1FU));

@@ -646,6 +646,30 @@ void XamUserCreateStatsEnumerator_Shim(KernelState& ks, cpu::ppc::PPCContext& ct
   ReturnU32(ctx, x_error_success);
 }
 
+// Ordinal 0x0208 (520):
+//   HRESULT XamUserGetDeviceContext(user_index, category, out_device_context_ptr)
+// Queries the peripheral/voice device context bound to a user slot (top nibble 0x70000000 marks
+// Kinect/voice array devices). Returns S_OK with 0 (no auxiliary device) for signed-in users.
+void XamUserGetDeviceContext_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t user_index = ArgU32(ctx, 0U);
+  const std::uint32_t out_ctx_ptr = ArgGuestAddr(ctx, 2U);
+
+  if (out_ctx_ptr == 0U || ks.memory() == nullptr || !ks.memory()->IsInitialized() ||
+      !ks.memory()->shadow_page_table().LoadAddress(out_ctx_ptr).IsWritable()) {
+    ReturnHResult(ctx, x_e_invalid_arg);
+    return;
+  }
+
+  ks.memory()->Write<std::uint32_t>(out_ctx_ptr, 0U);
+  ProfileManager& pm = GetXamState(ks).profile_manager();
+  const std::uint32_t eff = ResolveEffectiveUserIndex(pm, user_index);
+  if (eff >= max_user_slots || !pm.IsSignedIn(eff)) {
+    ReturnHResult(ctx, x_e_no_such_user);
+    return;
+  }
+  ReturnHResult(ctx, x_error_success);
+}
+
 // Ordinal 0x02F3 (755): XamUserCreateTitlesPlayedEnumerator
 void XamUserCreateTitlesPlayedEnumerator_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t max_count = std::max(1U, ArgU32(ctx, 4U));
@@ -675,6 +699,8 @@ void XamUserCreateTitlesPlayedEnumerator_Shim(KernelState& ks, cpu::ppc::PPCCont
 
 std::size_t RegisterXamUserExports(KernelState& ks) {
   constexpr std::string_view lib = "xam.xex";
+  detail::RegisterHleOrdinal(ks, lib, 0x0208U, "XamUserGetDeviceContext",
+                             &XamUserGetDeviceContext_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x020AU, "XamUserGetXUID", &XamUserGetXUID_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x020EU, "XamUserGetName", &XamUserGetName_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x0210U, "XamUserGetSigninState",
@@ -702,7 +728,7 @@ std::size_t RegisterXamUserExports(KernelState& ks) {
                              &XamUserCreateTitlesPlayedEnumerator_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x02F7U, "XamUserCreateStatsEnumerator",
                              &XamUserCreateStatsEnumerator_Shim);
-  return 15U;
+  return 16U;
 }
 
 }  // namespace xello::kernel::xam

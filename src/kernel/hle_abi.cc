@@ -577,6 +577,73 @@ void* HleThunkDispatcher::EnsureThunkCompiled(std::uint32_t thunk_guest_addr) {
   return CompileThunkIntoBackendLocked(records_by_hle_id_[hle_id]);
 }
 
+void* HleThunkDispatcher::CompileGuestSyscallStub(std::uint32_t guest_addr,
+                                                  std::uint32_t dispatch_id) {
+  std::unique_lock lock(dispatch_mutex_);
+  if (backend_ == nullptr || !backend_->IsInitialized() || guest_addr == 0U || dispatch_id == 0U) {
+    return nullptr;
+  }
+  if (void* existing = backend_->code_cache().LookupCompiledEntry(guest_addr);
+      existing != nullptr) {
+    return existing;
+  }
+
+  EnsureTerminateUnwindStubLocked();
+
+  const bool is_known_hle = (dispatch_id & 0x4000U) == 0U &&
+                            dispatch_id < records_by_hle_id_.size() &&
+                            records_by_hle_id_[dispatch_id].hle_id == dispatch_id;
+
+  cpu::hir::HIRBuilder builder;
+  std::string fn_name;
+  std::string lib_name = "hle";
+  if (is_known_hle) {
+    const HandlerRecord& rec = records_by_hle_id_[dispatch_id];
+    fn_name = rec.name.empty() ? ("hle_" + std::to_string(dispatch_id)) : rec.name;
+    lib_name = rec.library.empty() ? std::string("hle") : rec.library;
+  } else {
+    fn_name = "unimpl_ord_" + std::to_string(dispatch_id & 0x3FFFU);
+  }
+  builder.SetFunctionName(fn_name);
+  builder.SetGuestRange(guest_addr, guest_addr + thunk_stride);
+  builder.SetGuestPc(guest_addr);
+
+  if (is_known_hle) {
+    builder.CallExtern(hle_extern_id_base | static_cast<std::uint64_t>(dispatch_id),
+                       cpu::hir::CallFlags::kNone);
+  } else {
+    builder.StoreContext(static_cast<std::uint32_t>(cpu::ppc::OffsetOfGpr(0U)),
+                         builder.LoadConstantUint64(dispatch_id));
+    builder.CallExtern(ppc_syscall_extern_base, cpu::hir::CallFlags::kNone);
+  }
+
+  if (terminate_unwind_host_code_ != nullptr) {
+    cpu::hir::HIRLabel* continue_label = builder.NewLabel();
+    cpu::hir::HIRValue* term_flag = builder.LoadContext(
+        static_cast<std::uint32_t>(cpu::ppc::OffsetOfScratchU32()), cpu::hir::TypeName::kInt32);
+    cpu::hir::HIRValue* is_terminating =
+        builder.CompareEq(term_flag, builder.LoadConstantUint32(hle_terminate_sentinel));
+    builder.BranchFalse(is_terminating, continue_label);
+    builder.StoreContext(static_cast<std::uint32_t>(cpu::ppc::OffsetOfScratchU32()),
+                         builder.LoadConstantUint32(0U));
+    builder.Call(terminate_unwind_guest_addr,
+                 cpu::hir::CallFlags::kTail | cpu::hir::CallFlags::kNoReturn);
+    builder.MarkLabel(continue_label);
+  }
+  builder.Return();
+  builder.Finalize();
+
+  const cpu::a64::A64CompileResult compiled =
+      backend_->CompileHIR(builder.Module(), guest_addr, lib_name);
+  if (!compiled.ok) {
+    XELLO_LOG_ERROR(base::LogCategory::kKernel,
+                    "Failed to compile guest HLE syscall stub at 0x{:08X} (id=0x{:X}): {}",
+                    guest_addr, dispatch_id, compiled.error);
+    return nullptr;
+  }
+  return compiled.host_code;
+}
+
 void HleThunkDispatcher::DispatchExternCallImpl(cpu::ppc::PPCContext* ctx,
                                                 std::uint64_t extern_symbol_id) {
   std::uint32_t hle_id = 0U;

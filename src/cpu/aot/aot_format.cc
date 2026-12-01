@@ -195,6 +195,9 @@ std::uint64_t ComputeCpuFeatureMask(const a64::A64CpuFeatures& features) noexcep
   if (features.dczid_prohibited) {
     mask |= cpu_mask_bits::dczid_prohibited;
   }
+  if (features.feat_rpres) {
+    mask |= cpu_mask_bits::rpres;
+  }
   std::uint64_t dczid_bs = 0ULL;
   if (features.dczid_block_bytes >= 4U && std::has_single_bit(features.dczid_block_bytes)) {
     dczid_bs = static_cast<std::uint64_t>(std::countr_zero(features.dczid_block_bytes >> 2U));

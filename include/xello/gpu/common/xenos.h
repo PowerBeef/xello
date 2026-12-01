@@ -406,14 +406,14 @@ enum class FillMode : std::uint8_t {
 }
 
 // Returns true if an eDRAM ColorRenderTargetFormat occupies 64 bits per sample (halving tile
-// width).
+// width). On Xenos R500 hardware, k_2_10_10_10_AS_16_16_16_16 (10) and
+// k_2_10_10_10_FLOAT_AS_16_16_16_16 (12) are stored as 32-bpp in eDRAM (2:10:10:10 / 7e3) and
+// only expand to 16:16:16:16 on resolve/sampling.
 [[nodiscard]] constexpr bool IsColorRenderTargetFormat64Bpp(
     ColorRenderTargetFormat format) noexcept {
   switch (format) {
     case ColorRenderTargetFormat::k_16_16_16_16:
     case ColorRenderTargetFormat::k_16_16_16_16_FLOAT:
-    case ColorRenderTargetFormat::k_2_10_10_10_AS_16_16_16_16:
-    case ColorRenderTargetFormat::k_2_10_10_10_FLOAT_AS_16_16_16_16:
     case ColorRenderTargetFormat::k_32_32_FLOAT:
       return true;
     default:

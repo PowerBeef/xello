@@ -127,8 +127,9 @@ class DirectoryVfsFile final : public vfs::VfsFile {
 }
 
 void ResetAsyncIoEvent(KernelState& ks, std::uint32_t event_handle) {
-  if (event_handle != 0U && event_handle != x_invalid_handle_value) {
-    if (ObjectRef<XEvent> ev = ks.object_table().LookupObject<XEvent>(event_handle); ev) {
+  const std::uint32_t clean_handle = event_handle & ~1U;
+  if (clean_handle != 0U && event_handle != x_invalid_handle_value) {
+    if (ObjectRef<XEvent> ev = ks.object_table().LookupObject<XEvent>(clean_handle); ev) {
       (void)ev->Reset();
     }
   }
@@ -139,8 +140,9 @@ void CompleteAsyncIo(KernelState& ks, std::uint32_t event_handle, std::uint32_t 
   // Release fence guarantees guest data buffer + IO_STATUS_BLOCK stores are globally visible
   // before the completion event is signaled or user APC is queued (Xbox 360 async I/O contract).
   std::atomic_thread_fence(std::memory_order_release);
-  if (event_handle != 0U && event_handle != x_invalid_handle_value) {
-    if (ObjectRef<XEvent> ev = ks.object_table().LookupObject<XEvent>(event_handle); ev) {
+  const std::uint32_t clean_handle = event_handle & ~1U;
+  if (clean_handle != 0U && event_handle != x_invalid_handle_value) {
+    if (ObjectRef<XEvent> ev = ks.object_table().LookupObject<XEvent>(clean_handle); ev) {
       (void)ev->Set();
     }
   }
@@ -149,6 +151,23 @@ void CompleteAsyncIo(KernelState& ks, std::uint32_t event_handle, std::uint32_t 
       cur->EnqueueApc(apc_routine, apc_context, io_status_ptr, 0U);
     }
   }
+}
+
+[[nodiscard]] std::uint32_t AsyncIoReturnStatus(const XFile& xfile, std::uint32_t status,
+                                                std::uint32_t event_handle,
+                                                std::uint32_t apc_routine,
+                                                std::uint32_t apc_context) noexcept {
+  // On Xbox 360 (NT I/O Manager), files opened without FILE_SYNCHRONOUS_IO_{ALERT,NONALERT}
+  // (i.e. FILE_FLAG_OVERLAPPED) submit overlapped I/O asynchronously and return STATUS_PENDING
+  // (0x00000103) on success after populating IO_STATUS_BLOCK and signaling the completion event /
+  // queueing any APC. Retail engines (e.g. double-buffered streaming readers) rely on ReadFile()
+  // returning FALSE + ERROR_IO_PENDING (from STATUS_PENDING) to advance their in-flight slots.
+  const bool has_async_target = (event_handle != 0U && event_handle != x_invalid_handle_value) ||
+                                (apc_routine != 0U) || (apc_context != 0U);
+  if (!xfile.is_sync() && has_async_target && NtSucceeded(status)) {
+    return x_status_pending;
+  }
+  return status;
 }
 
 [[nodiscard]] std::optional<std::uint64_t> ReadOptionalFileOffset(const memory::Memory& mem,
@@ -436,7 +455,8 @@ void NtReadFile(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   if (length == 0U) {
     WriteGuestIoStatus(*mem, io_status_ptr, x_status_success, 0U);
     CompleteAsyncIo(ks, event_handle, apc_routine, apc_context, io_status_ptr);
-    ReturnStatus(ctx, x_status_success);
+    ReturnStatus(
+        ctx, AsyncIoReturnStatus(*xfile, x_status_success, event_handle, apc_routine, apc_context));
     return;
   }
   if (buffer_ptr == 0U || !IsGuestIoBufferMapped(*mem, buffer_ptr, length)) {
@@ -474,7 +494,7 @@ void NtReadFile(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   if (NtSucceeded(status)) {
     CompleteAsyncIo(ks, event_handle, apc_routine, apc_context, io_status_ptr);
   }
-  ReturnStatus(ctx, status);
+  ReturnStatus(ctx, AsyncIoReturnStatus(*xfile, status, event_handle, apc_routine, apc_context));
 }
 
 void NtReadFileScatter(KernelState& ks, cpu::ppc::PPCContext& ctx) {
@@ -547,7 +567,7 @@ void NtReadFileScatter(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   if (NtSucceeded(status)) {
     CompleteAsyncIo(ks, event_handle, apc_routine, apc_context, io_status_ptr);
   }
-  ReturnStatus(ctx, status);
+  ReturnStatus(ctx, AsyncIoReturnStatus(*xfile, status, event_handle, apc_routine, apc_context));
 }
 
 void NtWriteFile(KernelState& ks, cpu::ppc::PPCContext& ctx) {
@@ -579,7 +599,8 @@ void NtWriteFile(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   if (length == 0U) {
     WriteGuestIoStatus(*mem, io_status_ptr, x_status_success, 0U);
     CompleteAsyncIo(ks, event_handle, apc_routine, apc_context, io_status_ptr);
-    ReturnStatus(ctx, x_status_success);
+    ReturnStatus(
+        ctx, AsyncIoReturnStatus(*xfile, x_status_success, event_handle, apc_routine, apc_context));
     return;
   }
   if (buffer_ptr == 0U || !IsGuestIoBufferMapped(*mem, buffer_ptr, length)) {
@@ -612,7 +633,7 @@ void NtWriteFile(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   if (NtSucceeded(status)) {
     CompleteAsyncIo(ks, event_handle, apc_routine, apc_context, io_status_ptr);
   }
-  ReturnStatus(ctx, status);
+  ReturnStatus(ctx, AsyncIoReturnStatus(*xfile, status, event_handle, apc_routine, apc_context));
 }
 
 void NtWriteFileGather(KernelState& ks, cpu::ppc::PPCContext& ctx) {
@@ -682,7 +703,7 @@ void NtWriteFileGather(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   if (NtSucceeded(status)) {
     CompleteAsyncIo(ks, event_handle, apc_routine, apc_context, io_status_ptr);
   }
-  ReturnStatus(ctx, status);
+  ReturnStatus(ctx, AsyncIoReturnStatus(*xfile, status, event_handle, apc_routine, apc_context));
 }
 
 void NtQueryInformationFile(KernelState& ks, cpu::ppc::PPCContext& ctx) {

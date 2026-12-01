@@ -394,6 +394,8 @@ constexpr OrdinalSeed xam_ordinals[] = {
     {0x0048U, "NetDll_XNetQosRelease", ExportType::kFunction},
     {0x0049U, "NetDll_XNetGetTitleXnAddr", ExportType::kFunction},
     {0x004BU, "NetDll_XNetGetEthernetLinkStatus", ExportType::kFunction},
+    {0x00C9U, "NetDll_XHttpStartup", ExportType::kFunction},
+    {0x00CAU, "NetDll_XHttpShutdown", ExportType::kFunction},
 
     // Input & Inactivity
     {0x0190U, "XamInputGetCapabilities", ExportType::kFunction},
@@ -420,12 +422,14 @@ constexpr OrdinalSeed xam_ordinals[] = {
     {0x01CFU, "XamGetCurrentTitleId", ExportType::kFunction},
     {0x01EAU, "XamAlloc", ExportType::kFunction},
     {0x01ECU, "XamFree", ExportType::kFunction},
+    {0x01F4U, "XMsgInProcessCall", ExportType::kFunction},
     {0x01F7U, "XMsgStartIORequest", ExportType::kFunction},
     {0x01F8U, "XMsgCancelIORequest", ExportType::kFunction},
     {0x01FBU, "XamGetOverlappedResult", ExportType::kFunction},
     {0x01FCU, "XMsgStartIORequestEx", ExportType::kFunction},
 
     // Users, Profiles & Settings
+    {0x0208U, "XamUserGetDeviceContext", ExportType::kFunction},
     {0x020AU, "XamUserGetXUID", ExportType::kFunction},
     {0x020EU, "XamUserGetName", ExportType::kFunction},
     {0x0210U, "XamUserGetSigninState", ExportType::kFunction},
@@ -443,6 +447,7 @@ constexpr OrdinalSeed xam_ordinals[] = {
     {0x024EU, "XamCreateEnumeratorHandle", ExportType::kFunction},
     {0x024FU, "XamGetPrivateEnumStructureFromHandle", ExportType::kFunction},
     {0x0250U, "XamEnumerate", ExportType::kFunction},
+    {0x0257U, "XamContentLaunchImageFromFileInternal", ExportType::kFunction},
     {0x0258U, "XamContentCreate", ExportType::kFunction},
     {0x0259U, "XamContentCreateEx", ExportType::kFunction},
     {0x025AU, "XamContentClose", ExportType::kFunction},
@@ -491,7 +496,9 @@ constexpr OrdinalSeed xam_ordinals[] = {
     {0x03D2U, "XamGetLanguage", ExportType::kFunction},
     {0x043AU, "XGetOverlappedExtendedError", ExportType::kFunction},
     {0x043BU, "XGetOverlappedResult", ExportType::kFunction},
+    {0x0497U, "XamVoiceIsActiveProcess", ExportType::kFunction},
     {0x04A9U, "XamGetLocale", ExportType::kFunction},
+    {0x05D7U, "XGetLocale", ExportType::kFunction},
 };
 
 // Authentic Xbox 360 retail/devkit ordinal metadata seeds for xbdm.xex

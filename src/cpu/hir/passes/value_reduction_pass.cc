@@ -86,6 +86,26 @@ bool ValueReductionPass::Run(HIRModule& module, const CompilerOptions& /*options
               }
             }
 
+            // And(BitfieldExtract(x, bf), mask): elide redundant mask or fold disjoint mask to 0.
+            if (s1->def != nullptr && s1->def->opcode == Opcode::kBitfieldExtract) {
+              const BitfieldImm bf = UnpackBitfieldImm(s1->def->src2.imm_u64);
+              const std::uint64_t ext_mask = xello::base::BitMask<std::uint64_t>(bf.width)
+                                             << bf.dst_lsb;
+              if ((c2 & ext_mask) == ext_mask) {
+                HIRInstr::ReplaceAllUsesWith(instr->dest, s1);
+                instr->Remove();
+                changed = true;
+                break;
+              }
+              if ((c2 & ext_mask) == 0ULL) {
+                HIRInstr::ReplaceAllUsesWith(instr->dest,
+                                             module.CreateConstantZero(instr->dest->type));
+                instr->Remove();
+                changed = true;
+                break;
+              }
+            }
+
             // And(Compare*(...), 1) -> Compare*(...) (already 0 or 1).
             if (s1->def != nullptr && IsComparisonOpcode(s1->def->opcode) && (c2 & 1ULL) == 1ULL) {
               HIRInstr::ReplaceAllUsesWith(instr->dest, s1);
@@ -175,6 +195,25 @@ bool ValueReductionPass::Run(HIRModule& module, const CompilerOptions& /*options
           if (s1->def != nullptr && s1->def->opcode == Opcode::kAnd &&
               s1->def->src2.value->IsConstant()) {
             if ((s1->def->src2.value->ConstantMaskedUint64() & dst_mask) == dst_mask) {
+              instr->SetSrc1(s1->def->src1.value);
+              changed = true;
+              break;
+            }
+          }
+          // Truncate(BitfieldExtract(x, bf), dst):
+          //   - If dst_lsb >= dst_bits, all low dst_bits are guaranteed zero.
+          //   - If src_lsb == 0 && dst_lsb == 0 && width >= dst_bits -> Truncate(x, dst).
+          if (s1->def != nullptr && s1->def->opcode == Opcode::kBitfieldExtract) {
+            const BitfieldImm bf = UnpackBitfieldImm(s1->def->src2.imm_u64);
+            const std::uint32_t dst_bits = TypeBitSize(instr->dest->type);
+            if (bf.dst_lsb >= dst_bits) {
+              HIRInstr::ReplaceAllUsesWith(instr->dest,
+                                           module.CreateConstantZero(instr->dest->type));
+              instr->Remove();
+              changed = true;
+              break;
+            }
+            if (bf.src_lsb == 0U && bf.dst_lsb == 0U && bf.width >= dst_bits) {
               instr->SetSrc1(s1->def->src1.value);
               changed = true;
               break;

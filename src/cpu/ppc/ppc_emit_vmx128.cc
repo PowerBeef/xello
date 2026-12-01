@@ -524,8 +524,8 @@ void EmitVpkd3d128(PpcEmitContext& ctx, const DecodedInstr& instr) {
 
   const std::uint8_t rot = instr.d3d_rot & 3U;
   if (rot != 0U) {
-    // Rotate left by `rot` words so out[0] (and out[1] for 64-bit packs) align to the target
-    // word slot(s): dst[i] = src[(i + rot) & 3].
+    // Rotate left by `rot` words so unrotated out[3] (and out[2] for 64-bit packs) align to the
+    // target word slot(s): dst[i] = src[(i + rot) & 3].
     const auto swiz =
         static_cast<std::uint8_t>(((0U + rot) & 3U) | (((1U + rot) & 3U) << 2U) |
                                   (((2U + rot) & 3U) << 4U) | (((3U + rot) & 3U) << 6U));
@@ -538,9 +538,9 @@ void EmitVpkd3d128(PpcEmitContext& ctx, const DecodedInstr& instr) {
   if (merge_vd) {
     hir::HIRValue* old_vd = ctx.LoadVr(instr.vd);
     std::array<std::uint32_t, 4> mask_words{0U, 0U, 0U, 0U};
-    mask_words[(0U - rot) & 3U] = 0xFFFFFFFFU;
+    mask_words[(3U - rot) & 3U] = 0xFFFFFFFFU;
     if (IsD3d64BitPack(pack_type)) {
-      mask_words[(1U - rot) & 3U] = 0xFFFFFFFFU;
+      mask_words[(2U - rot) & 3U] = 0xFFFFFFFFU;
     }
     hir::HIRValue* mask = b.LoadConstantVec128(
         hir::Vec128::FromU32(mask_words[0], mask_words[1], mask_words[2], mask_words[3]));

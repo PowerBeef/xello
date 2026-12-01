@@ -24,17 +24,24 @@ struct CompilerOptions {
   bool enable_constant_propagation = true;
   bool enable_simplification = true;
   bool enable_value_reduction = true;
+  bool enable_cr_bit_folding = true;
   bool enable_dead_code_elimination = true;
   bool enable_memory_sequence_combination = true;
   bool enable_register_allocation = true;
   bool validate_after_each_pass = false;
 
   // Platform-agnostic context byte offsets guaranteed to hold virtual-low guest
-  // addresses (< 0xA0000000), e.g., stack pointer, TOC, or KPCR/TLS base offsets
+  // addresses (< 0xA0000000), e.g., stack pointer or KPCR/TLS base offsets
   // configured by the frontend without introducing any PPC header dependency.
   static constexpr std::size_t max_virtual_low_context_offsets = 8U;
   std::array<std::uint32_t, max_virtual_low_context_offsets> known_virtual_low_context_offsets{};
   std::uint8_t known_virtual_low_context_offset_count = 0U;
+
+  // Platform-agnostic 1-byte context offsets guaranteed to hold boolean {0, 1} values
+  // (e.g., XER.SO / XER.OV / XER.CA) for CR-bit unpacking and branch folding.
+  static constexpr std::size_t max_boolean_context_offsets = 8U;
+  std::array<std::uint32_t, max_boolean_context_offsets> known_boolean_context_offsets{};
+  std::uint8_t known_boolean_context_offset_count = 0U;
 
   // Configurable ARM64 GPR pool: default x0..x15 and x24..x28 (21 GPRs),
   // strictly excluding pinned x16..x23 (x18 platform, x19..x23 runtime bases),
@@ -56,6 +63,22 @@ struct CompilerOptions {
   [[nodiscard]] bool IsKnownVirtualLowContextOffset(std::uint32_t byte_offset) const noexcept {
     for (std::uint8_t i = 0U; i < known_virtual_low_context_offset_count; ++i) {
       if (known_virtual_low_context_offsets[i] == byte_offset) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void AddKnownBooleanContextOffset(std::uint32_t byte_offset) noexcept {
+    if (known_boolean_context_offset_count < max_boolean_context_offsets) {
+      known_boolean_context_offsets[known_boolean_context_offset_count] = byte_offset;
+      ++known_boolean_context_offset_count;
+    }
+  }
+
+  [[nodiscard]] bool IsKnownBooleanContextOffset(std::uint32_t byte_offset) const noexcept {
+    for (std::uint8_t i = 0U; i < known_boolean_context_offset_count; ++i) {
+      if (known_boolean_context_offsets[i] == byte_offset) {
         return true;
       }
     }
@@ -123,6 +146,15 @@ class SimplificationPass final : public HIRPass {
 class ValueReductionPass final : public HIRPass {
  public:
   [[nodiscard]] std::string_view Name() const noexcept override { return "ValueReduction"; }
+  bool Run(HIRModule& module, const CompilerOptions& options) override;
+};
+
+// 7. Linear-time CR-bit unpacking and boolean branch folding: traces ExtractBit(packed_cr, c)
+//    back to originating 1-bit compares / SC flags, inverts single-use Xor(Compare*, 1), and
+//    flips BranchTrue/False(Xor(bool_val, 1)) so DCE eliminates dead CR0 packing in Tier-1 & AOT.
+class CrBitAndBranchFoldingPass final : public HIRPass {
+ public:
+  [[nodiscard]] std::string_view Name() const noexcept override { return "CrBitAndBranchFolding"; }
   bool Run(HIRModule& module, const CompilerOptions& options) override;
 };
 

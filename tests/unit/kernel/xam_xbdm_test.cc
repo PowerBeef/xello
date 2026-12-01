@@ -2924,3 +2924,226 @@ TEST_CASE("P0-10 xam.license_mask CVar, offline Live XUID, atomic content flush,
     CHECK(h.CallByOrdinal("xam.xex", 780U, ctx) == 0xFFFFFFFF80070057ULL);
   }
 }
+
+TEST_CASE(
+    "Sprint 3 Wave 2 XAM bring-up: XGetLocale (@1495) and XamContentLaunchImageFromFileInternal "
+    "(@0x0257)",
+    "[kernel][xam]") {
+  XamTestHarness h;
+  h.Init();
+
+  // 1. xam.xex!@1495 (0x05D7) XGetLocale returns XC_LOCALE_UNITED_STATES (36) by default
+  //    and reflects runtime system_locale overrides.
+  const ExportEntry* locale_exp = h.ks.export_resolver().FindExport("xam.xex", 1495U);
+  REQUIRE(locale_exp != nullptr);
+  CHECK(locale_exp->name == "XGetLocale");
+  CHECK(locale_exp->implemented);
+
+  auto ctx = h.MakeContext();
+  CHECK(h.CallByOrdinal("xam.xex", 1495U, ctx) == xam::default_system_locale_us);
+  CHECK(xam::default_system_locale_us == 36U);
+
+  GetXamState(h.ks).set_system_locale(12U);  // XC_LOCALE_FRANCE
+  ctx = h.MakeContext();
+  CHECK(h.CallByOrdinal("xam.xex", 1495U, ctx) == 12ULL);
+
+  // 2. xam.xex!@0x0257 (599) XamContentLaunchImageFromFileInternal validates VFS container path,
+  //    records LaunchTitleRequest (is_content_package = true), and triggers clean title exit.
+  const ExportEntry* launch_exp = h.ks.export_resolver().FindExport("xam.xex", 0x0257U);
+  REQUIRE(launch_exp != nullptr);
+  CHECK(launch_exp->name == "XamContentLaunchImageFromFileInternal");
+  CHECK(launch_exp->implemented);
+
+  // Null/empty path -> ERROR_INVALID_PARAMETER.
+  ctx = h.MakeContext();
+  ctx.r[3] = 0U;
+  ctx.r[4] = 0U;
+  CHECK(h.CallByOrdinal("xam.xex", 0x0257U, ctx) == x_error_invalid_parameter);
+
+  // Missing package in VFS -> ERROR_FILE_NOT_FOUND without terminating title.
+  const std::uint32_t missing_path_va = h.scratch_base + 0x400U;
+  (void)WriteGuestString(h.memory, missing_path_va, R"(game:\Content\missing.pirs)", 128U);
+  ctx = h.MakeContext();
+  ctx.r[3] = missing_path_va;
+  ctx.r[4] = 0U;
+  CHECK(h.CallByOrdinal("xam.xex", 0x0257U, ctx) == x_error_file_not_found);
+  CHECK_FALSE(h.ks.IsTitleTerminationRequested());
+
+  // Mount a temporary host directory with a dummy container file and invoke @0x0257.
+  const std::filesystem::path pkg_dir =
+      std::filesystem::temp_directory_path() / "xello_xam_launch_pkg_test";
+  std::error_code ec;
+  std::filesystem::remove_all(pkg_dir, ec);
+  std::filesystem::create_directories(pkg_dir / "Content", ec);
+  {
+    std::ofstream out(pkg_dir / "Content" / "game.pirs", std::ios::binary | std::ios::trunc);
+    out << "PIRS";
+  }
+  auto dev = std::make_unique<xello::vfs::HostPathDevice>(R"(\Device\LaunchPkgTest)", pkg_dir,
+                                                          /*read_only=*/true);
+  REQUIRE(h.vfs.MountDevice(std::move(dev)) == xello::vfs::VfsStatus::kSuccess);
+  REQUIRE(h.vfs.RegisterSymbolicLink("game:", R"(\Device\LaunchPkgTest)"));
+
+  const std::uint32_t valid_path_va = h.scratch_base + 0x480U;
+  const std::uint32_t xex_name_va = h.scratch_base + 0x500U;
+  (void)WriteGuestString(h.memory, valid_path_va, R"(game:\Content\game.pirs)", 128U);
+  (void)WriteGuestString(h.memory, xex_name_va, "episode.xex", 64U);
+
+  ctx = h.MakeContext();
+  ctx.r[3] = valid_path_va;
+  ctx.r[4] = xex_name_va;
+  CHECK(h.CallByOrdinal("xam.xex", 0x0257U, ctx) == x_error_success);
+  CHECK(h.ks.IsTitleTerminationRequested());
+
+  const LaunchTitleRequest req = GetXamState(h.ks).GetLaunchTitleRequest();
+  CHECK(req.requested);
+  CHECK(req.is_content_package);
+  CHECK(req.mount_path == R"(game:\Content\game.pirs)");
+  CHECK(req.target_path == "episode.xex");
+
+  GetXamState(h.ks).ClearLaunchTitleRequest();
+  CHECK_FALSE(GetXamState(h.ks).GetLaunchTitleRequest().requested);
+
+  // Passing r4 = 0 defaults target_path to "default.xex".
+  ctx = h.MakeContext();
+  ctx.r[3] = valid_path_va;
+  ctx.r[4] = 0U;
+  CHECK(h.CallByOrdinal("xam.xex", 0x0257U, ctx) == x_error_success);
+  CHECK(GetXamState(h.ks).GetLaunchTitleRequest().target_path == "default.xex");
+
+  (void)h.vfs.UnmountDevice(R"(\Device\LaunchPkgTest)");
+  std::filesystem::remove_all(pkg_dir, ec);
+}
+
+TEST_CASE(
+    "Sprint 3 Wave 3 XAM bring-up: XamUserGetDeviceContext (@520), XamVoiceIsActiveProcess "
+    "(@1175), XMsgInProcessCall (@500), and NetDll_XHttpStartup/Shutdown (@201/@202)",
+    "[kernel][xam]") {
+  XamTestHarness h;
+  h.Init();
+
+  // 1. ExportResolver metadata verification for all 5 Wave-3 ordinals.
+  struct ExpectedExport {
+    std::uint16_t ordinal;
+    const char* name;
+  };
+  const std::array<ExpectedExport, 5U> expected = {{
+      {0x00C9U, "NetDll_XHttpStartup"},
+      {0x00CAU, "NetDll_XHttpShutdown"},
+      {0x01F4U, "XMsgInProcessCall"},
+      {0x0208U, "XamUserGetDeviceContext"},
+      {0x0497U, "XamVoiceIsActiveProcess"},
+  }};
+  for (const auto& entry : expected) {
+    const ExportEntry* exp = h.ks.export_resolver().FindExport("xam.xex", entry.ordinal);
+    REQUIRE(exp != nullptr);
+    CHECK(exp->name == entry.name);
+    CHECK(exp->implemented);
+  }
+
+  // 2. xam.xex!@520 (0x0208) XamUserGetDeviceContext.
+  const std::uint32_t out_ctx_va = h.scratch_base + 0x100U;
+  h.memory.Write<std::uint32_t>(out_ctx_va, 0xDEADBEEFU);
+
+  // Null out pointer -> E_INVALIDARG.
+  auto ctx = h.MakeContext();
+  ctx.r[3] = 0U;
+  ctx.r[4] = 1U;
+  ctx.r[5] = 0U;
+  CHECK(h.CallByOrdinal("xam.xex", 520U, ctx) == 0xFFFFFFFF80070057ULL);
+
+  // Signed-in user 0 -> S_OK, writes 0 (no voice/Kinect device).
+  ctx = h.MakeContext();
+  ctx.r[3] = 0U;
+  ctx.r[4] = 1U;
+  ctx.r[5] = out_ctx_va;
+  CHECK(h.CallByOrdinal("xam.xex", 520U, ctx) == 0ULL);
+  CHECK(h.memory.Read<std::uint32_t>(out_ctx_va) == 0U);
+
+  // Signed-out user 2 -> HRESULT_FROM_WIN32(ERROR_NO_SUCH_USER), zeroes output.
+  h.memory.Write<std::uint32_t>(out_ctx_va, 0xCAFEBABEU);
+  ctx = h.MakeContext();
+  ctx.r[3] = 2U;
+  ctx.r[4] = 1U;
+  ctx.r[5] = out_ctx_va;
+  CHECK(h.CallByOrdinal("xam.xex", 520U, ctx) == 0xFFFFFFFF80070525ULL);
+  CHECK(h.memory.Read<std::uint32_t>(out_ctx_va) == 0U);
+
+  // Out-of-range user slot -> ERROR_NO_SUCH_USER.
+  ctx = h.MakeContext();
+  ctx.r[3] = 5U;
+  ctx.r[4] = 1U;
+  ctx.r[5] = out_ctx_va;
+  CHECK(h.CallByOrdinal("xam.xex", 520U, ctx) == 0xFFFFFFFF80070525ULL);
+
+  // 3. xam.xex!@1175 (0x0497) XamVoiceIsActiveProcess -> FALSE (0).
+  ctx = h.MakeContext();
+  CHECK(h.CallByOrdinal("xam.xex", 1175U, ctx) == 0ULL);
+
+  // 4. xam.xex!@500 (0x01F4) XMsgInProcessCall -> XMP (app 0xFA) messages.
+  const std::uint32_t xmp_args_va = h.scratch_base + 0x200U;
+  const std::uint32_t out_ctrl_va = h.scratch_base + 0x240U;
+  const std::uint32_t out_locked_va = h.scratch_base + 0x244U;
+  h.memory.Write<std::uint32_t>(out_ctrl_va, 0x11111111U);
+  h.memory.Write<std::uint32_t>(out_locked_va, 0x22222222U);
+  h.memory.Write<std::uint32_t>(xmp_args_va + 0U, 2U);  // client = title
+  h.memory.Write<std::uint32_t>(xmp_args_va + 4U, out_ctrl_va);
+  h.memory.Write<std::uint32_t>(xmp_args_va + 8U, out_locked_va);
+
+  // XMPGetPlaybackController (0x0007001B): title owns control (0), unlocked (0).
+  ctx = h.MakeContext();
+  ctx.r[3] = 0xFAU;
+  ctx.r[4] = 0x0007001BU;
+  ctx.r[5] = xmp_args_va;
+  ctx.r[6] = 0U;
+  CHECK(h.CallByOrdinal("xam.xex", 500U, ctx) == 0ULL);
+  CHECK(h.memory.Read<std::uint32_t>(out_ctrl_va) == 0U);
+  CHECK(h.memory.Read<std::uint32_t>(out_locked_va) == 0U);
+
+  // XMPGetStatus (0x00070009): idle (0).
+  h.memory.Write<std::uint32_t>(out_ctrl_va, 0x99999999U);
+  ctx = h.MakeContext();
+  ctx.r[3] = 0xFAU;
+  ctx.r[4] = 0x00070009U;
+  ctx.r[5] = xmp_args_va;
+  ctx.r[6] = 0U;
+  CHECK(h.CallByOrdinal("xam.xex", 500U, ctx) == 0ULL);
+  CHECK(h.memory.Read<std::uint32_t>(out_ctrl_va) == 0U);
+
+  // XMPGetVolume (0x0007000A): 1.0f (0x3F800000).
+  h.memory.Write<std::uint32_t>(out_ctrl_va, 0U);
+  ctx = h.MakeContext();
+  ctx.r[3] = 0xFAU;
+  ctx.r[4] = 0x0007000AU;
+  ctx.r[5] = xmp_args_va;
+  ctx.r[6] = 0U;
+  CHECK(h.CallByOrdinal("xam.xex", 500U, ctx) == 0ULL);
+  CHECK(h.memory.Read<std::uint32_t>(out_ctrl_va) == 0x3F800000U);
+
+  // XMPSetPlaybackController (0x0007001A) -> S_OK.
+  ctx = h.MakeContext();
+  ctx.r[3] = 0xFAU;
+  ctx.r[4] = 0x0007001AU;
+  ctx.r[5] = xmp_args_va;
+  ctx.r[6] = 0U;
+  CHECK(h.CallByOrdinal("xam.xex", 500U, ctx) == 0ULL);
+
+  // Unknown app -> E_NOTIMPL (0x80004001).
+  ctx = h.MakeContext();
+  ctx.r[3] = 0x99U;
+  ctx.r[4] = 0x00010001U;
+  ctx.r[5] = 0U;
+  ctx.r[6] = 0U;
+  CHECK(h.CallByOrdinal("xam.xex", 500U, ctx) == 0xFFFFFFFF80004001ULL);
+
+  // 5. xam.xex!@201 (0x00C9) NetDll_XHttpStartup -> TRUE (1), @202 NetDll_XHttpShutdown -> 0.
+  ctx = h.MakeContext();
+  ctx.r[3] = 1U;  // XNCALLER_TITLE
+  ctx.r[4] = 0U;
+  ctx.r[5] = 0U;
+  CHECK(h.CallByOrdinal("xam.xex", 201U, ctx) == 1ULL);
+
+  ctx = h.MakeContext();
+  ctx.r[3] = 1U;
+  CHECK(h.CallByOrdinal("xam.xex", 202U, ctx) == 0ULL);
+}

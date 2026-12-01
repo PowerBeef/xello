@@ -740,7 +740,8 @@ std::uint32_t CommandProcessor::ExecutePacketType3(std::uint32_t header,
     {
       std::scoped_lock lock(stats_mutex_);
       ++stats_.predicated_packets_skipped;
-      if (opcode == Pm4Opcode::kDrawIndx || opcode == Pm4Opcode::kDrawIndx2) {
+      if (opcode == Pm4Opcode::kDrawIndx || opcode == Pm4Opcode::kDrawIndx2 ||
+          opcode == Pm4Opcode::kDrawIndxBin || opcode == Pm4Opcode::kDrawIndx2Bin) {
         ++stats_.bin_predicated_draws_skipped;
       } else if (opcode == Pm4Opcode::kCondExec) {
         ++stats_.cond_exec_skipped;
@@ -885,6 +886,14 @@ std::uint32_t CommandProcessor::ExecutePacketType3(std::uint32_t header,
 
     case Pm4Opcode::kDrawIndx2:
       ExecuteDrawIndx2(payload);
+      break;
+
+    case Pm4Opcode::kDrawIndxBin:
+      ExecuteDrawIndxBin(payload);
+      break;
+
+    case Pm4Opcode::kDrawIndx2Bin:
+      ExecuteDrawIndx2Bin(payload);
       break;
 
     case Pm4Opcode::kSetBinMask:
@@ -1078,10 +1087,11 @@ std::uint32_t CommandProcessor::ExecuteCondExec(std::span<const std::uint32_t> p
   const std::uint32_t addr_word = payload[0];
   std::uint32_t mask = 0xFFFFFFFFU;
   const std::uint32_t skip_count = ExtractCondExecSkipCount(payload);
+  // 3-word synthetic form encodes [addr, mask, skip_count]. The authentic 4-word Xenos/a2xx form
+  // encodes [bool_addr, update_addr, command_id, exec_count], where payload[2] is the command ID
+  // (e.g., 1 = conditional execute on *bool_addr != 0), NOT a bitmask on *bool_addr.
   if (payload.size() == 3U) {
     mask = payload[1];
-  } else if (payload.size() >= 4U && payload[2] != 0U) {
-    mask = payload[2];
   }
 
   const Endian endian = ResolveConditionEndian(addr_word);
@@ -1176,6 +1186,7 @@ void CommandProcessor::ExecuteLoadAluConstant(std::span<const std::uint32_t> pay
   if (!NormalizePhysicalAddress(payload[0] & ~0x3U, &phys_addr)) {
     return;
   }
+  const Endian endian = ResolveConditionEndian(payload[0]);
   const std::uint32_t offset = payload[1] & 0x7FFU;
   const std::uint32_t count = payload[2] & 0xFFFU;
   const std::uint32_t base_reg = alu_const_base + offset;
@@ -1185,7 +1196,7 @@ void CommandProcessor::ExecuteLoadAluConstant(std::span<const std::uint32_t> pay
       break;
     }
     std::uint32_t word = 0U;
-    if (!ReadPhysicalWord(phys_addr + (i * 4U), Endian::k8in32, &word)) {
+    if (!ReadPhysicalWord(phys_addr + (i * 4U), endian, &word)) {
       break;
     }
     register_file_.Write(base_reg + i, word);
@@ -1692,6 +1703,72 @@ void CommandProcessor::ExecuteDrawIndx2(std::span<const std::uint32_t> payload) 
   }
 
   DispatchDrawOrResolve(info);
+}
+
+void CommandProcessor::ExecuteDrawIndxBin(std::span<const std::uint32_t> payload) {
+  // Xenos PM4_DRAW_INDX_BIN (0x34):
+  //   [0] viz_query_info
+  //   [1] draw_initiator
+  //   [2] bin_mask_lo
+  //   [3] bin_mask_hi
+  //   [4..] optional index_count / DMA base & size / inline indices
+  if (payload.size() < 4U) {
+    return;
+  }
+  const std::uint64_t pkt_bin_mask =
+      static_cast<std::uint64_t>(payload[2]) | (static_cast<std::uint64_t>(payload[3]) << 32U);
+  std::uint64_t current_bin_select = 0xFFFFFFFFFFFFFFFFULL;
+  {
+    std::scoped_lock lock(ring_mutex_);
+    current_bin_select = bin_select_;
+  }
+  if ((pkt_bin_mask & current_bin_select) == 0U) {
+    std::scoped_lock lock(stats_mutex_);
+    ++stats_.predicated_packets_skipped;
+    ++stats_.bin_predicated_draws_skipped;
+    return;
+  }
+
+  bin_draw_scratch_.clear();
+  bin_draw_scratch_.reserve(payload.size() - 2U);
+  bin_draw_scratch_.push_back(payload[0]);
+  bin_draw_scratch_.push_back(payload[1]);
+  for (std::size_t i = 4U; i < payload.size(); ++i) {
+    bin_draw_scratch_.push_back(payload[i]);
+  }
+  ExecuteDrawIndx(bin_draw_scratch_);
+}
+
+void CommandProcessor::ExecuteDrawIndx2Bin(std::span<const std::uint32_t> payload) {
+  // Xenos PM4_DRAW_INDX_2_BIN (0x35):
+  //   [0] draw_initiator
+  //   [1] bin_mask_lo
+  //   [2] bin_mask_hi
+  //   [3..] optional index_count / inline indices
+  if (payload.size() < 3U) {
+    return;
+  }
+  const std::uint64_t pkt_bin_mask =
+      static_cast<std::uint64_t>(payload[1]) | (static_cast<std::uint64_t>(payload[2]) << 32U);
+  std::uint64_t current_bin_select = 0xFFFFFFFFFFFFFFFFULL;
+  {
+    std::scoped_lock lock(ring_mutex_);
+    current_bin_select = bin_select_;
+  }
+  if ((pkt_bin_mask & current_bin_select) == 0U) {
+    std::scoped_lock lock(stats_mutex_);
+    ++stats_.predicated_packets_skipped;
+    ++stats_.bin_predicated_draws_skipped;
+    return;
+  }
+
+  bin_draw_scratch_.clear();
+  bin_draw_scratch_.reserve(payload.size() - 2U);
+  bin_draw_scratch_.push_back(payload[0]);
+  for (std::size_t i = 3U; i < payload.size(); ++i) {
+    bin_draw_scratch_.push_back(payload[i]);
+  }
+  ExecuteDrawIndx2(bin_draw_scratch_);
 }
 
 void CommandProcessor::ExecuteXeSwap(std::span<const std::uint32_t> payload) {

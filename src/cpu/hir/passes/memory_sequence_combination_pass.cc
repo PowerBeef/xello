@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
+#include "xello/base/bit_ops.h"
 #include "xello/cpu/hir/hir_pass.h"
 
 #include "passes/hir_scratch.h"
@@ -24,6 +25,39 @@ struct AddrInterval {
   bool known = false;
 };
 
+struct CtxByteRange {
+  std::uint32_t offset = 0U;
+  std::uint32_t size = 0U;
+};
+
+[[nodiscard]] constexpr bool CtxRangesOverlap(std::uint32_t off1, std::uint32_t sz1,
+                                              std::uint32_t off2, std::uint32_t sz2) noexcept {
+  return off1 < (off2 + sz2) && off2 < (off1 + sz1);
+}
+
+[[nodiscard]] bool OverlapsAnyCtxRange(std::uint32_t offset, std::uint32_t size,
+                                       std::span<const CtxByteRange> ranges) noexcept {
+  for (const auto& r : ranges) {
+    if (CtxRangesOverlap(offset, size, r.offset, r.size)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+[[nodiscard]] bool HasFlagConsumer(const HIRValue* val) noexcept {
+  if (val == nullptr) {
+    return false;
+  }
+  for (const Use* u = val->use_head; u != nullptr; u = u->next) {
+    if (u->instr != nullptr &&
+        (u->instr->opcode == Opcode::kDidCarry || u->instr->opcode == Opcode::kDidSaturate)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 [[nodiscard]] bool AllUsesAreByteSwap(const HIRValue* val) noexcept {
   if (!val->HasUses()) {
     return false;
@@ -46,6 +80,9 @@ struct AddrInterval {
     case Opcode::kAtomicCompareExchange:
     case Opcode::kAtomicAdd:
     case Opcode::kAtomicExchange:
+    case Opcode::kAtomicOr:
+    case Opcode::kAtomicAnd:
+    case Opcode::kAtomicXor:
       return true;
     default:
       return false;
@@ -68,6 +105,9 @@ struct AddrInterval {
     case Opcode::kAtomicCompareExchange:
     case Opcode::kAtomicAdd:
     case Opcode::kAtomicExchange:
+    case Opcode::kAtomicOr:
+    case Opcode::kAtomicAnd:
+    case Opcode::kAtomicXor:
       if (instr->dest != nullptr) {
         const std::uint32_t sz = TypeByteSize(instr->dest->type);
         return sz > 0U ? static_cast<std::uint64_t>(sz) : 16ULL;
@@ -319,6 +359,13 @@ bool AnnotateAddressRanges(HIRModule& module, const CompilerOptions& options) {
             }
             break;
           }
+          case Opcode::kBitfieldExtract: {
+            const BitfieldImm bf = UnpackBitfieldImm(instr->src2.imm_u64);
+            const std::uint64_t ext_mask =
+                (xello::base::BitMask<std::uint64_t>(bf.width) << bf.dst_lsb) & k_u32_max;
+            res = AddrInterval{.lo = 0ULL, .hi = ext_mask, .known = true};
+            break;
+          }
           default:
             break;
         }
@@ -359,77 +406,342 @@ bool AnnotateAddressRanges(HIRModule& module, const CompilerOptions& options) {
   return changed;
 }
 
+[[nodiscard]] bool AppearsBeforeInBlock(const HIRInstr* earlier, const HIRInstr* later) noexcept {
+  if (earlier == nullptr || later == nullptr || earlier->block != later->block) {
+    return false;
+  }
+  for (const HIRInstr* cur = earlier->next; cur != nullptr; cur = cur->next) {
+    if (cur == later) {
+      return true;
+    }
+  }
+  return false;
+}
+
+[[nodiscard]] bool HasDisallowedSideEffectsBetween(const HIRInstr* first_excl,
+                                                   const HIRInstr* last_excl,
+                                                   bool allow_store_context) noexcept {
+  for (const HIRInstr* cur = first_excl->next; cur != nullptr && cur != last_excl;
+       cur = cur->next) {
+    if (cur->opcode == Opcode::kComment || cur->opcode == Opcode::kNop) {
+      continue;
+    }
+    if (allow_store_context && cur->opcode == Opcode::kStoreContext) {
+      continue;
+    }
+    if (cur->Info().HasSideEffects() || cur->Info().IsMemory()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+[[nodiscard]] bool HasFlagOpBetween(const HIRInstr* first_excl,
+                                    const HIRInstr* last_excl) noexcept {
+  for (const HIRInstr* cur = first_excl->next; cur != nullptr && cur != last_excl;
+       cur = cur->next) {
+    if (cur->opcode == Opcode::kDidCarry || cur->opcode == Opcode::kDidSaturate) {
+      return true;
+    }
+  }
+  return false;
+}
+
+[[nodiscard]] bool ValuesEquivalent(const HIRValue* a, const HIRValue* b,
+                                    std::span<const CtxByteRange> stored_ctx,
+                                    std::uint32_t depth = 0U) noexcept {
+  if (a == b) {
+    return true;
+  }
+  if (a == nullptr || b == nullptr || a->type != b->type) {
+    return false;
+  }
+  if (a->IsConstant() && b->IsConstant()) {
+    return IsIntegerType(a->type) && a->ConstantMaskedUint64() == b->ConstantMaskedUint64();
+  }
+  if (depth >= 4U || a->def == nullptr || b->def == nullptr) {
+    return false;
+  }
+  const HIRInstr* da = a->def;
+  const HIRInstr* db = b->def;
+  if (da->opcode != db->opcode || da->flags != db->flags) {
+    return false;
+  }
+  switch (da->opcode) {
+    case Opcode::kLoadContext: {
+      if (da->src1.offset != db->src1.offset) {
+        return false;
+      }
+      const auto off = static_cast<std::uint32_t>(da->src1.offset);
+      const std::uint32_t sz = TypeByteSize(a->type);
+      return da->block == db->block && !OverlapsAnyCtxRange(off, sz, stored_ctx);
+    }
+    case Opcode::kAssign:
+    case Opcode::kTruncate:
+    case Opcode::kZeroExtend:
+    case Opcode::kSignExtend:
+    case Opcode::kNot:
+    case Opcode::kNeg:
+      return ValuesEquivalent(da->src1.value, db->src1.value, stored_ctx, depth + 1U);
+    case Opcode::kBitfieldExtract:
+      return da->src2.imm_u64 == db->src2.imm_u64 &&
+             ValuesEquivalent(da->src1.value, db->src1.value, stored_ctx, depth + 1U);
+    case Opcode::kAdd:
+    case Opcode::kAnd:
+    case Opcode::kOr:
+    case Opcode::kXor:
+      return (ValuesEquivalent(da->src1.value, db->src1.value, stored_ctx, depth + 1U) &&
+              ValuesEquivalent(da->src2.value, db->src2.value, stored_ctx, depth + 1U)) ||
+             (ValuesEquivalent(da->src1.value, db->src2.value, stored_ctx, depth + 1U) &&
+              ValuesEquivalent(da->src2.value, db->src1.value, stored_ctx, depth + 1U));
+    case Opcode::kSub:
+      return ValuesEquivalent(da->src1.value, db->src1.value, stored_ctx, depth + 1U) &&
+             ValuesEquivalent(da->src2.value, db->src2.value, stored_ctx, depth + 1U);
+    default:
+      return false;
+  }
+}
+
+[[nodiscard]] bool IsPureLoopInvariantExpr(const HIRValue* val, const HIRBlock* loop_block,
+                                           std::span<const CtxByteRange> stored_ctx,
+                                           std::uint32_t depth = 0U) noexcept {
+  if (val == nullptr) {
+    return false;
+  }
+  if (IsLoopInvariantForBlock(val, loop_block)) {
+    return true;
+  }
+  if (depth >= 4U || val->def == nullptr || val->def->block != loop_block || HasFlagConsumer(val)) {
+    return false;
+  }
+  const HIRInstr* d = val->def;
+  switch (d->opcode) {
+    case Opcode::kLoadContext: {
+      const auto off = static_cast<std::uint32_t>(d->src1.offset);
+      const std::uint32_t sz = TypeByteSize(val->type);
+      return !OverlapsAnyCtxRange(off, sz, stored_ctx);
+    }
+    case Opcode::kAssign:
+    case Opcode::kTruncate:
+    case Opcode::kZeroExtend:
+    case Opcode::kSignExtend:
+    case Opcode::kNot:
+    case Opcode::kNeg:
+    case Opcode::kBitfieldExtract:
+      return IsPureLoopInvariantExpr(d->src1.value, loop_block, stored_ctx, depth + 1U);
+    case Opcode::kAdd:
+    case Opcode::kSub:
+    case Opcode::kAnd:
+    case Opcode::kOr:
+    case Opcode::kXor:
+      return IsPureLoopInvariantExpr(d->src1.value, loop_block, stored_ctx, depth + 1U) &&
+             IsPureLoopInvariantExpr(d->src2.value, loop_block, stored_ctx, depth + 1U);
+    default:
+      return false;
+  }
+}
+
+void HoistPureExprBefore(HIRBlock* b, HIRInstr* anchor, HIRValue* val,
+                         std::uint32_t depth = 0U) noexcept {
+  if (val == nullptr || val->IsConstant() || val->def == nullptr || val->def->block != b ||
+      depth >= 4U) {
+    return;
+  }
+  HIRInstr* d = val->def;
+  if (d == anchor || AppearsBeforeInBlock(d, anchor)) {
+    return;
+  }
+  const auto& info = d->Info();
+  if (info.src1 == OperandKind::kValue) {
+    HoistPureExprBefore(b, anchor, d->src1.value, depth + 1U);
+  }
+  if (info.src2 == OperandKind::kValue) {
+    HoistPureExprBefore(b, anchor, d->src2.value, depth + 1U);
+  }
+  if (info.src3 == OperandKind::kValue) {
+    HoistPureExprBefore(b, anchor, d->src3.value, depth + 1U);
+  }
+  b->RemoveInstr(d);
+  b->InsertBefore(anchor, d);
+}
+
 // Stage 3: Detect canonical short lwarx/ldarx + RMW + stwcx./stdcx. loops
-// and lower them to kAtomicAdd / kAtomicExchange / kAtomicCompareExchange
-// for ARM64 FEAT_LSE (LDADDAL / SWPAL / CASAL) fast paths.
+// and lower them to kAtomicAdd / kAtomicOr / kAtomicAnd / kAtomicXor / kAtomicExchange /
+// kAtomicCompareExchange for ARM64 FEAT_LSE (LDADDAL / LDSETAL / LDCLRAL / LDEORAL / SWPAL /
+// CASAL) fast paths.
 bool FuseLlScIdioms(HIRModule& module) {
   bool changed = false;
 
   for (HIRBlock* b = module.EntryBlock(); b != nullptr;) {
     HIRBlock* next_block = b->next;
-    HIRInstr* first = FirstRealInstr(b);
-    if (first == nullptr || first->opcode != Opcode::kLoadAcquireReserve) {
+
+    // Locate the first kLoadAcquireReserve in `b`, ensuring no side-effecting or guest memory
+    // instruction precedes it (allowing pure address computation such as LoadContext + Truncate).
+    HIRInstr* ll = nullptr;
+    for (HIRInstr* cur = b->instr_head; cur != nullptr; cur = cur->next) {
+      if (cur->opcode == Opcode::kComment || cur->opcode == Opcode::kNop) {
+        continue;
+      }
+      if (cur->opcode == Opcode::kLoadAcquireReserve) {
+        ll = cur;
+        break;
+      }
+      if (cur->Info().HasSideEffects() || cur->Info().IsMemory()) {
+        break;
+      }
+    }
+    if (ll == nullptr) {
       b = next_block;
       continue;
     }
 
-    HIRInstr* ll = first;
     HIRValue* ea = ll->src1.value;
     HIRValue* v_old = ll->dest;
     const auto ll_flags = static_cast<MemFlags>(ll->flags);
     const bool ll_be = HasMemFlag(ll_flags, MemFlags::kBigEndian);
 
-    // Pattern A & C: Single-block LL/SC retry loop (AtomicAdd / AtomicExchange).
+    // Collect context stores in `b` and prove zero loop-carried context dependencies
+    // (no kStoreContext in `b` may overlap any kLoadContext in `b`).
+    detail::SmallBuffer<CtxByteRange, 16U> stored_ctx;
+    for (const HIRInstr* cur = b->instr_head; cur != nullptr; cur = cur->next) {
+      if (cur->opcode == Opcode::kStoreContext && cur->src2.value != nullptr) {
+        stored_ctx.PushBack(CtxByteRange{.offset = static_cast<std::uint32_t>(cur->src1.offset),
+                                         .size = TypeByteSize(cur->src2.value->type)});
+      }
+    }
+    bool has_ctx_loop_carry = false;
+    for (const HIRInstr* cur = b->instr_head; cur != nullptr; cur = cur->next) {
+      if (cur->opcode == Opcode::kLoadContext && cur->dest != nullptr) {
+        if (OverlapsAnyCtxRange(static_cast<std::uint32_t>(cur->src1.offset),
+                                TypeByteSize(cur->dest->type), stored_ctx.Span())) {
+          has_ctx_loop_carry = true;
+          break;
+        }
+      }
+    }
+
+    // Pattern A & C: Single-block LL/SC retry loop (AtomicAdd / Or / And / Xor / Exchange).
     HIRInstr* term = b->instr_tail;
-    if (term != nullptr && term->opcode == Opcode::kBranchFalse && term->src2.label != nullptr &&
-        term->src2.label->block == b && term->src1.value != nullptr &&
-        term->src1.value->def != nullptr &&
+    if (!has_ctx_loop_carry && term != nullptr && term->opcode == Opcode::kBranchFalse &&
+        term->src2.label != nullptr && term->src2.label->block == b &&
+        term->src1.value != nullptr && term->src1.value->def != nullptr &&
         term->src1.value->def->opcode == Opcode::kStoreReleaseConditional &&
         term->src1.value->def->block == b) {
       HIRInstr* sc = term->src1.value->def;
       const auto sc_flags = static_cast<MemFlags>(sc->flags);
       const bool sc_be = HasMemFlag(sc_flags, MemFlags::kBigEndian);
 
-      if (sc->src1.value == ea && sc->src2.value->type == v_old->type && ll_be == sc_be &&
-          !HasSideEffectsBetween(ll, sc) && !HasSideEffectsBetween(sc, term)) {
+      if (ValuesEquivalent(sc->src1.value, ea, stored_ctx.Span()) &&
+          sc->src2.value->type == v_old->type && ll_be == sc_be &&
+          !HasDisallowedSideEffectsBetween(ll, sc, /*allow_store_context=*/true) &&
+          !HasDisallowedSideEffectsBetween(sc, term, /*allow_store_context=*/true)) {
         HIRValue* stored_val = sc->src2.value;
         const auto merged_flags = static_cast<std::uint16_t>(ll_flags | sc_flags);
 
-        // Pattern A: v_new = Add(v_old, delta) or Sub(v_old, delta) -> kAtomicAdd
-        // (LE lowers to FEAT_LSE LDADDAL; BE lowers to FEAT_LSE CASAL retry loop — H-10).
-        if (stored_val->def != nullptr && stored_val->def->block == b &&
-            (stored_val->def->opcode == Opcode::kAdd || stored_val->def->opcode == Opcode::kSub)) {
-          HIRInstr* rmw = stored_val->def;
-          HIRValue* delta = nullptr;
-          bool negate_delta = false;
-          if (rmw->src1.value == v_old && IsLoopInvariantForBlock(rmw->src2.value, b)) {
-            delta = rmw->src2.value;
-            negate_delta = (rmw->opcode == Opcode::kSub);
-          } else if (rmw->opcode == Opcode::kAdd && rmw->src2.value == v_old &&
-                     IsLoopInvariantForBlock(rmw->src1.value, b)) {
-            delta = rmw->src1.value;
+        // Unwrap either direct RMW `Op(v_old, rhs)` or PPC64 widened 32-bit RMW
+        // `Truncate(Op(ZeroExtend(v_old, i64), rhs64), i32)`.
+        HIRInstr* rmw = nullptr;
+        HIRValue* rmw_old_view = v_old;
+        bool widened_32_rmw = false;
+        if (stored_val->def != nullptr && stored_val->def->block == b) {
+          const Opcode sop = stored_val->def->opcode;
+          if (sop == Opcode::kAdd || sop == Opcode::kSub || sop == Opcode::kOr ||
+              sop == Opcode::kAnd || sop == Opcode::kXor) {
+            rmw = stored_val->def;
+          } else if (v_old->type == TypeName::kInt32 && sop == Opcode::kTruncate &&
+                     stored_val->def->src1.value != nullptr &&
+                     stored_val->def->src1.value->type == TypeName::kInt64 &&
+                     stored_val->def->src1.value->def != nullptr &&
+                     stored_val->def->src1.value->def->block == b) {
+            HIRInstr* wide = stored_val->def->src1.value->def;
+            const Opcode wop = wide->opcode;
+            if (wop == Opcode::kAdd || wop == Opcode::kSub || wop == Opcode::kOr ||
+                wop == Opcode::kAnd || wop == Opcode::kXor) {
+              auto is_zext_of_old = [&](const HIRValue* v) noexcept {
+                return v != nullptr && v->def != nullptr && v->def->opcode == Opcode::kZeroExtend &&
+                       v->def->src1.value == v_old;
+              };
+              if (is_zext_of_old(wide->src1.value)) {
+                rmw = wide;
+                rmw_old_view = wide->src1.value;
+                widened_32_rmw = true;
+              } else if (wop != Opcode::kSub && is_zext_of_old(wide->src2.value)) {
+                rmw = wide;
+                rmw_old_view = wide->src2.value;
+                widened_32_rmw = true;
+              }
+            }
+          }
+        }
+
+        // Pattern A: RMW arithmetic/bitwise loop -> kAtomicAdd / kAtomicOr / kAtomicAnd /
+        // kAtomicXor (both LE and BE supported; verify no kDidCarry/kDidSaturate consumer!).
+        if (rmw != nullptr && !HasFlagConsumer(stored_val) && !HasFlagConsumer(rmw->dest) &&
+            !HasFlagOpBetween(ll, sc)) {
+          HIRValue* rhs_operand = nullptr;
+          bool negate_rhs = false;
+          if (rmw->src1.value == rmw_old_view &&
+              IsPureLoopInvariantExpr(rmw->src2.value, b, stored_ctx.Span())) {
+            rhs_operand = rmw->src2.value;
+            negate_rhs = (rmw->opcode == Opcode::kSub);
+          } else if (rmw->opcode != Opcode::kSub && rmw->src2.value == rmw_old_view &&
+                     IsPureLoopInvariantExpr(rmw->src1.value, b, stored_ctx.Span())) {
+            rhs_operand = rmw->src1.value;
           }
 
-          if (delta != nullptr) {
-            HIRValue* atomic_delta = delta;
-            if (negate_delta) {
+          if (rhs_operand != nullptr) {
+            HoistPureExprBefore(b, ll, rhs_operand);
+            HIRValue* atomic_rhs = rhs_operand;
+            if (widened_32_rmw && atomic_rhs->type != v_old->type) {
+              if (atomic_rhs->IsConstant()) {
+                atomic_rhs =
+                    module.CreateConstantInteger(v_old->type, atomic_rhs->ConstantMaskedUint64());
+              } else {
+                HIRInstr* trunc_instr = module.AllocInstr(Opcode::kTruncate, 0U, rmw->guest_pc);
+                HIRValue* trunc_val = module.AllocValue(v_old->type);
+                trunc_val->def = trunc_instr;
+                trunc_instr->dest = trunc_val;
+                trunc_instr->SetSrc1(atomic_rhs);
+                b->InsertBefore(ll, trunc_instr);
+                atomic_rhs = trunc_val;
+              }
+            }
+            if (negate_rhs) {
               HIRInstr* neg_instr = module.AllocInstr(Opcode::kNeg, 0U, rmw->guest_pc);
-              HIRValue* neg_val = module.AllocValue(delta->type);
+              HIRValue* neg_val = module.AllocValue(atomic_rhs->type);
               neg_val->def = neg_instr;
               neg_instr->dest = neg_val;
-              neg_instr->SetSrc1(delta);
+              neg_instr->SetSrc1(atomic_rhs);
               b->InsertBefore(ll, neg_instr);
-              atomic_delta = neg_val;
+              atomic_rhs = neg_val;
             }
 
-            HIRInstr* atomic_add =
-                module.AllocInstr(Opcode::kAtomicAdd, merged_flags, ll->guest_pc);
+            Opcode atomic_opcode = Opcode::kAtomicAdd;
+            switch (rmw->opcode) {
+              case Opcode::kAdd:
+              case Opcode::kSub:
+                atomic_opcode = Opcode::kAtomicAdd;
+                break;
+              case Opcode::kOr:
+                atomic_opcode = Opcode::kAtomicOr;
+                break;
+              case Opcode::kAnd:
+                atomic_opcode = Opcode::kAtomicAnd;
+                break;
+              case Opcode::kXor:
+                atomic_opcode = Opcode::kAtomicXor;
+                break;
+              default:
+                break;
+            }
+
+            HIRInstr* atomic_op = module.AllocInstr(atomic_opcode, merged_flags, ll->guest_pc);
             HIRValue* res_old = module.AllocValue(v_old->type);
-            res_old->def = atomic_add;
-            atomic_add->dest = res_old;
-            atomic_add->SetSrc1(ea);
-            atomic_add->SetSrc2(atomic_delta);
-            b->InsertBefore(ll, atomic_add);
+            res_old->def = atomic_op;
+            atomic_op->dest = res_old;
+            atomic_op->SetSrc1(ea);
+            atomic_op->SetSrc2(atomic_rhs);
+            b->InsertBefore(ll, atomic_op);
 
             HIRInstr::ReplaceAllUsesWith(v_old, res_old);
             HIRInstr::ReplaceAllUsesWith(sc->dest, module.CreateConstantUint8(1U));
@@ -444,7 +756,8 @@ bool FuseLlScIdioms(HIRModule& module) {
         }
 
         // Pattern C: stored_val is loop-invariant -> kAtomicExchange (both LE and BE safe!).
-        if (IsLoopInvariantForBlock(stored_val, b)) {
+        if (IsPureLoopInvariantExpr(stored_val, b, stored_ctx.Span())) {
+          HoistPureExprBefore(b, ll, stored_val);
           HIRInstr* atomic_xchg =
               module.AllocInstr(Opcode::kAtomicExchange, merged_flags, ll->guest_pc);
           HIRValue* res_old = module.AllocValue(v_old->type);
@@ -468,7 +781,7 @@ bool FuseLlScIdioms(HIRModule& module) {
     }
 
     // Pattern B: Canonical 2-block LL/SC Compare-Exchange loop (CASAL, both LE and BE safe!).
-    if (term != nullptr &&
+    if (ll == FirstRealInstr(b) && term != nullptr &&
         (term->opcode == Opcode::kBranchTrue || term->opcode == Opcode::kBranchFalse) &&
         term->src1.value != nullptr && term->src1.value->def != nullptr &&
         term->src1.value->def->block == b && term->src2.label != nullptr &&
@@ -517,9 +830,10 @@ bool FuseLlScIdioms(HIRModule& module) {
             }
           }
 
-          if (!b2_has_external_live_defs && sc->src1.value == ea && desired->type == v_old->type &&
-              ll_be == sc_be && IsLoopInvariantForBlock(desired, b) &&
-              IsLoopInvariantForBlock(desired, b2)) {
+          if (!b2_has_external_live_defs &&
+              ValuesEquivalent(sc->src1.value, ea, stored_ctx.Span()) &&
+              desired->type == v_old->type && ll_be == sc_be &&
+              IsLoopInvariantForBlock(desired, b) && IsLoopInvariantForBlock(desired, b2)) {
             const auto merged_flags = static_cast<std::uint16_t>(ll_flags | sc_flags);
 
             HIRInstr* cas =

@@ -214,6 +214,17 @@ void XAudioRegisterRenderDriverClient(KernelState& ks, cpu::ppc::PPCContext& ctx
   const auto callback_routine = mem->Read<std::uint32_t>(callback_struct_ptr + 0U);
   const auto callback_arg = mem->Read<std::uint32_t>(callback_struct_ptr + 4U);
 
+  // On Xbox 360 hardware, XAudioRegisterRenderDriverClient stores callback_arg in a persistent
+  // 4-byte guest context cell and passes the guest pointer to that cell (r3 = &callback_arg) to
+  // callback_routine(void* pContext). Retail XAudio2 callbacks immediately dereference r3 via
+  // `lwz r3, 0(r3)` to recover the CEngine* / mastering voice instance pointer.
+  const std::uint32_t context_cell_va = ks.AllocateKernelMemory(sizeof(std::uint32_t), 4U);
+  if (context_cell_va == 0U) {
+    ReturnStatus(ctx, x_status_no_memory);
+    return;
+  }
+  mem->Write<std::uint32_t>(context_cell_va, callback_arg);
+
   const auto state = GetXboxkrnlState(ks);
   KernelState* ks_ptr = &ks;
   std::weak_ptr<XboxkrnlState> weak_state = state;
@@ -231,14 +242,15 @@ void XAudioRegisterRenderDriverClient(KernelState& ks, cpu::ppc::PPCContext& ctx
   }
 
   std::uint32_t client_index = 0U;
-  if (!apu->RegisterClient(std::move(host_cb), callback_arg, &client_index)) {
+  if (!apu->RegisterClient(std::move(host_cb), context_cell_va, &client_index)) {
+    ks.FreeKernelMemory(context_cell_va);
     ReturnStatus(ctx, x_status_no_memory);
     return;
   }
 
   {
-    const auto state = GetXboxkrnlState(ks);
     std::scoped_lock lock(state->audio_mutex);
+    state->audio_client_context_cells.insert_or_assign(client_index, context_cell_va);
     EnsureFallbackXmaMmioRegisteredLocked(ks, *state);
   }
 
@@ -253,8 +265,24 @@ void XAudioUnregisterRenderDriverClient(KernelState& ks, cpu::ppc::PPCContext& c
     ReturnStatus(ctx, x_status_unsuccessful);
     return;
   }
-  ReturnStatus(ctx,
-               apu->UnregisterClient(client_index) ? x_status_success : x_status_invalid_parameter);
+  if (!apu->UnregisterClient(client_index)) {
+    ReturnStatus(ctx, x_status_invalid_parameter);
+    return;
+  }
+  std::uint32_t cell_va = 0U;
+  {
+    const auto state = GetXboxkrnlState(ks);
+    std::scoped_lock lock(state->audio_mutex);
+    if (const auto it = state->audio_client_context_cells.find(client_index);
+        it != state->audio_client_context_cells.end()) {
+      cell_va = it->second;
+      state->audio_client_context_cells.erase(it);
+    }
+  }
+  if (cell_va != 0U) {
+    ks.FreeKernelMemory(cell_va);
+  }
+  ReturnStatus(ctx, x_status_success);
 }
 
 void XAudioSubmitRenderDriverFrame(KernelState& ks, cpu::ppc::PPCContext& ctx) {

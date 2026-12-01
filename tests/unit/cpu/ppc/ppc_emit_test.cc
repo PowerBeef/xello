@@ -15,11 +15,14 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <catch2/catch_test_macros.hpp>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <iostream>
 #include <string>
@@ -624,8 +627,8 @@ TEST_CASE("PPC VMX128 emitter: 7-bit registers, D3D pack/unpack modes, CR6 compa
     const std::uint32_t rot = (t + 1U) & 3U;
     const std::uint32_t uimm = (t << 2U) | pack;
     code.push_back((6U << 26U) | EncVd128(115U) | (uimm << 16U) | EncVb128(116U) | (rot << 6U) |
-                   0x610U);                                          // vpkd3d128
-    code.push_back(EncVx128_3(117U, t, 118U, (31U << 6U) | 0x30U));  // vupkd3d128
+                   0x610U);                                                // vpkd3d128
+    code.push_back(EncVx128_3(117U, t << 2U, 118U, (31U << 6U) | 0x30U));  // vupkd3d128
   }
   code.push_back(k_blr);
 
@@ -674,7 +677,7 @@ TEST_CASE("PPC VMX128 emitter: 7-bit registers, D3D pack/unpack modes, CR6 compa
   CHECK(pack_clr0->src2.value->ConstantVec128().IsZero());
   CHECK(FindFirstHirOpcode(builder.Module(), hir::Opcode::kVecSelect) == nullptr);
 
-  // 32-bit pack merge mode (kD3dColor, d3d_pack=2, rot=0) -> select mask targets word 0.
+  // 32-bit pack merge mode (kD3dColor, d3d_pack=2, rot=0) -> select mask targets word 3.
   const std::array<std::uint32_t, 2> pk32_merge_rot0{
       (6U << 26U) | EncVd128(10U) | (2U << 16U) | EncVb128(11U) | (0U << 6U) | 0x610U,
       k_blr,
@@ -685,9 +688,9 @@ TEST_CASE("PPC VMX128 emitter: 7-bit registers, D3D pack/unpack modes, CR6 compa
   REQUIRE(sel32 != nullptr);
   REQUIRE(sel32->src1.value->IsConstant());
   CHECK(sel32->src1.value->ConstantVec128().AsU32() ==
-        std::array<std::uint32_t, 4>{0xFFFFFFFFU, 0U, 0U, 0U});
+        std::array<std::uint32_t, 4>{0U, 0U, 0U, 0xFFFFFFFFU});
 
-  // 64-bit pack merge mode (kFloat16_4: d3d_type=5, d3d_pack=3, rot=1) -> select mask words 3 & 0.
+  // 64-bit pack merge mode (kFloat16_4: d3d_type=5, d3d_pack=3, rot=1) -> select mask words 1 & 2.
   const std::array<std::uint32_t, 2> pk64_rot1{
       (6U << 26U) | EncVd128(10U) | (((5U << 2U) | 3U) << 16U) | EncVb128(11U) | (1U << 6U) |
           0x610U,
@@ -698,7 +701,7 @@ TEST_CASE("PPC VMX128 emitter: 7-bit registers, D3D pack/unpack modes, CR6 compa
   REQUIRE(sel64 != nullptr);
   REQUIRE(sel64->src1.value->IsConstant());
   CHECK(sel64->src1.value->ConstantVec128().AsU32() ==
-        std::array<std::uint32_t, 4>{0xFFFFFFFFU, 0U, 0U, 0xFFFFFFFFU});
+        std::array<std::uint32_t, 4>{0U, 0xFFFFFFFFU, 0xFFFFFFFFU, 0U});
 
   // Full overwrite (kFloat16_4: d3d_type=5, d3d_pack=1, rot=0) -> zero rhs, no VecSelect.
   const std::array<std::uint32_t, 2> pk64_overwrite{
@@ -1054,6 +1057,740 @@ TEST_CASE("PPC live read-only retail corpus HIR-lowering and validation sweep (e
             << " val_fail=" << total_val_fail << "\n";
   REQUIRE(total_unimpl == 0U);
   REQUIRE(total_val_fail == 0U);
+}
+
+namespace {
+
+// Minimal pure-C++ straight-line HIR interpreter for bit-exact PPC frontend semantic checks
+// (verifies rotate-mask bitfields and single-precision FPU arithmetic independently of A64).
+struct MiniHirState {
+  PPCContext ctx{};
+  std::unordered_map<std::uint32_t, std::uint64_t> values;
+  std::unordered_map<std::uint32_t, std::uint8_t> carry_flags;
+
+  std::uint64_t EvalVal(const hir::HIRValue* v) const {
+    if (v->IsConstant()) {
+      return v->ConstantMaskedUint64();
+    }
+    return values.at(v->ordinal);
+  }
+
+  double EvalF64(const hir::HIRValue* v) const { return std::bit_cast<double>(EvalVal(v)); }
+
+  float EvalF32(const hir::HIRValue* v) const {
+    return std::bit_cast<float>(static_cast<std::uint32_t>(EvalVal(v)));
+  }
+
+  void RunSingleBlock(const hir::HIRModule& mod) {
+    REQUIRE(mod.BlockCount() == 1U);
+    const auto* blk = mod.EntryBlock();
+    for (const hir::HIRInstr* i = blk->instr_head; i != nullptr; i = i->next) {
+      switch (i->opcode) {
+        case hir::Opcode::kNop:
+        case hir::Opcode::kComment:
+        case hir::Opcode::kReturn:
+          break;
+        case hir::Opcode::kLoadContext: {
+          const auto off = static_cast<std::size_t>(i->src1.offset);
+          const std::uint32_t sz = hir::TypeByteSize(i->dest->type);
+          std::uint64_t raw = 0ULL;
+          std::memcpy(&raw, reinterpret_cast<const std::byte*>(&ctx) + off, sz);
+          values[i->dest->ordinal] = raw;
+          break;
+        }
+        case hir::Opcode::kStoreContext: {
+          const auto off = static_cast<std::size_t>(i->src1.offset);
+          const std::uint32_t sz = hir::TypeByteSize(i->src2.value->type);
+          const std::uint64_t raw = EvalVal(i->src2.value);
+          std::memcpy(reinterpret_cast<std::byte*>(&ctx) + off, &raw, sz);
+          break;
+        }
+        case hir::Opcode::kAssign:
+          values[i->dest->ordinal] = EvalVal(i->src1.value);
+          break;
+        case hir::Opcode::kTruncate: {
+          const auto mask = xello::base::BitMask<std::uint64_t>(hir::TypeBitSize(i->dest->type));
+          values[i->dest->ordinal] = EvalVal(i->src1.value) & mask;
+          break;
+        }
+        case hir::Opcode::kZeroExtend: {
+          const auto mask =
+              xello::base::BitMask<std::uint64_t>(hir::TypeBitSize(i->src1.value->type));
+          values[i->dest->ordinal] = EvalVal(i->src1.value) & mask;
+          break;
+        }
+        case hir::Opcode::kAnd:
+          values[i->dest->ordinal] = EvalVal(i->src1.value) & EvalVal(i->src2.value);
+          break;
+        case hir::Opcode::kOr:
+          values[i->dest->ordinal] = EvalVal(i->src1.value) | EvalVal(i->src2.value);
+          break;
+        case hir::Opcode::kNot: {
+          const auto mask = xello::base::BitMask<std::uint64_t>(hir::TypeBitSize(i->dest->type));
+          values[i->dest->ordinal] = (~EvalVal(i->src1.value)) & mask;
+          break;
+        }
+        case hir::Opcode::kAdd: {
+          const std::uint32_t bits = hir::TypeBitSize(i->dest->type);
+          const auto mask = xello::base::BitMask<std::uint64_t>(bits);
+          const unsigned __int128 sum =
+              static_cast<unsigned __int128>(EvalVal(i->src1.value) & mask) +
+              static_cast<unsigned __int128>(EvalVal(i->src2.value) & mask);
+          values[i->dest->ordinal] = static_cast<std::uint64_t>(sum) & mask;
+          carry_flags[i->dest->ordinal] = static_cast<std::uint8_t>((sum >> bits) != 0U ? 1U : 0U);
+          break;
+        }
+        case hir::Opcode::kSub: {
+          const std::uint32_t bits = hir::TypeBitSize(i->dest->type);
+          const auto mask = xello::base::BitMask<std::uint64_t>(bits);
+          const std::uint64_t lhs = EvalVal(i->src1.value) & mask;
+          const std::uint64_t rhs = EvalVal(i->src2.value) & mask;
+          values[i->dest->ordinal] = (lhs - rhs) & mask;
+          carry_flags[i->dest->ordinal] = static_cast<std::uint8_t>(lhs >= rhs ? 1U : 0U);
+          break;
+        }
+        case hir::Opcode::kAddWithCarry: {
+          const std::uint32_t bits = hir::TypeBitSize(i->dest->type);
+          const auto mask = xello::base::BitMask<std::uint64_t>(bits);
+          const std::uint64_t cin = (EvalVal(i->src3.value) != 0ULL) ? 1ULL : 0ULL;
+          const unsigned __int128 sum =
+              static_cast<unsigned __int128>(EvalVal(i->src1.value) & mask) +
+              static_cast<unsigned __int128>(EvalVal(i->src2.value) & mask) +
+              static_cast<unsigned __int128>(cin);
+          values[i->dest->ordinal] = static_cast<std::uint64_t>(sum) & mask;
+          carry_flags[i->dest->ordinal] = static_cast<std::uint8_t>((sum >> bits) != 0U ? 1U : 0U);
+          break;
+        }
+        case hir::Opcode::kDidCarry:
+          values[i->dest->ordinal] = carry_flags.at(i->src1.value->ordinal);
+          break;
+        case hir::Opcode::kShl:
+          values[i->dest->ordinal] = EvalVal(i->src1.value) << (EvalVal(i->src2.value) & 63U);
+          break;
+        case hir::Opcode::kRotateLeft: {
+          const int sh = static_cast<int>(EvalVal(i->src2.value));
+          if (i->dest->type == hir::TypeName::kInt32) {
+            values[i->dest->ordinal] =
+                std::rotl(static_cast<std::uint32_t>(EvalVal(i->src1.value)), sh);
+          } else {
+            values[i->dest->ordinal] = std::rotl(EvalVal(i->src1.value), sh);
+          }
+          break;
+        }
+        case hir::Opcode::kBitfieldExtract: {
+          const hir::BitfieldImm bf = hir::UnpackBitfieldImm(i->src2.imm_u64);
+          const auto field_mask = xello::base::BitMask<std::uint64_t>(bf.width);
+          const auto type_mask =
+              xello::base::BitMask<std::uint64_t>(hir::TypeBitSize(i->dest->type));
+          const std::uint64_t src = EvalVal(i->src1.value) & type_mask;
+          values[i->dest->ordinal] = (((src >> bf.src_lsb) & field_mask) << bf.dst_lsb) & type_mask;
+          break;
+        }
+        case hir::Opcode::kBitfieldInsert: {
+          const hir::BitfieldImm bf = hir::UnpackBitfieldImm(i->src3.imm_u64);
+          const auto field_mask = xello::base::BitMask<std::uint64_t>(bf.width);
+          const auto type_mask =
+              xello::base::BitMask<std::uint64_t>(hir::TypeBitSize(i->dest->type));
+          const std::uint64_t dst_mask = (field_mask << bf.dst_lsb) & type_mask;
+          const std::uint64_t base = EvalVal(i->src1.value) & type_mask;
+          const std::uint64_t src = EvalVal(i->src2.value) & type_mask;
+          const std::uint64_t ins = (((src >> bf.src_lsb) & field_mask) << bf.dst_lsb) & type_mask;
+          values[i->dest->ordinal] = (base & ~dst_mask) | ins;
+          break;
+        }
+        case hir::Opcode::kCompareSlt:
+          values[i->dest->ordinal] = static_cast<std::int64_t>(EvalVal(i->src1.value)) <
+                                             static_cast<std::int64_t>(EvalVal(i->src2.value))
+                                         ? 1ULL
+                                         : 0ULL;
+          break;
+        case hir::Opcode::kCompareSgt:
+          values[i->dest->ordinal] = static_cast<std::int64_t>(EvalVal(i->src1.value)) >
+                                             static_cast<std::int64_t>(EvalVal(i->src2.value))
+                                         ? 1ULL
+                                         : 0ULL;
+          break;
+        case hir::Opcode::kCompareEq:
+          values[i->dest->ordinal] =
+              (EvalVal(i->src1.value) == EvalVal(i->src2.value)) ? 1ULL : 0ULL;
+          break;
+        case hir::Opcode::kConvert: {
+          if (i->src1.value->type == hir::TypeName::kFloat64 &&
+              i->dest->type == hir::TypeName::kFloat32) {
+            const auto f = static_cast<float>(EvalF64(i->src1.value));
+            values[i->dest->ordinal] = std::bit_cast<std::uint32_t>(f);
+          } else if (i->src1.value->type == hir::TypeName::kFloat32 &&
+                     i->dest->type == hir::TypeName::kFloat64) {
+            const auto d = static_cast<double>(EvalF32(i->src1.value));
+            values[i->dest->ordinal] = std::bit_cast<std::uint64_t>(d);
+          } else {
+            FAIL("Unexpected kConvert types in MiniHirState");
+          }
+          break;
+        }
+        case hir::Opcode::kFpAdd:
+          values[i->dest->ordinal] =
+              std::bit_cast<std::uint64_t>(EvalF64(i->src1.value) + EvalF64(i->src2.value));
+          break;
+        case hir::Opcode::kFpSub:
+          values[i->dest->ordinal] =
+              std::bit_cast<std::uint64_t>(EvalF64(i->src1.value) - EvalF64(i->src2.value));
+          break;
+        case hir::Opcode::kFpMul:
+          values[i->dest->ordinal] =
+              std::bit_cast<std::uint64_t>(EvalF64(i->src1.value) * EvalF64(i->src2.value));
+          break;
+        case hir::Opcode::kFpDiv:
+          values[i->dest->ordinal] =
+              std::bit_cast<std::uint64_t>(EvalF64(i->src1.value) / EvalF64(i->src2.value));
+          break;
+        case hir::Opcode::kFpMulAdd:
+          values[i->dest->ordinal] = std::bit_cast<std::uint64_t>(
+              std::fma(EvalF64(i->src1.value), EvalF64(i->src2.value), EvalF64(i->src3.value)));
+          break;
+        case hir::Opcode::kFpMulSub:
+          values[i->dest->ordinal] = std::bit_cast<std::uint64_t>(
+              std::fma(EvalF64(i->src1.value), EvalF64(i->src2.value), -EvalF64(i->src3.value)));
+          break;
+        case hir::Opcode::kFpNeg:
+          values[i->dest->ordinal] = std::bit_cast<std::uint64_t>(-EvalF64(i->src1.value));
+          break;
+        case hir::Opcode::kFpSqrt:
+          values[i->dest->ordinal] =
+              std::bit_cast<std::uint64_t>(std::sqrt(EvalF64(i->src1.value)));
+          break;
+        default:
+          FAIL("Unhandled opcode in MiniHirState: " << hir::OpcodeName(i->opcode));
+      }
+    }
+  }
+};
+
+constexpr std::uint64_t RefPpcMask64(std::uint32_t mb, std::uint32_t me) noexcept {
+  const std::uint64_t m_begin = (~0ULL) >> (mb & 63U);
+  const std::uint64_t m_end = (~0ULL) << (63U - (me & 63U));
+  return (mb <= me) ? (m_begin & m_end) : (m_begin | m_end);
+}
+
+constexpr std::uint32_t EncMForm(std::uint32_t op, std::uint32_t rs, std::uint32_t ra,
+                                 std::uint32_t sh, std::uint32_t mb, std::uint32_t me,
+                                 bool rc = false) noexcept {
+  return (op << 26U) | ((rs & 0x1FU) << 21U) | ((ra & 0x1FU) << 16U) | ((sh & 0x1FU) << 11U) |
+         ((mb & 0x1FU) << 6U) | ((me & 0x1FU) << 1U) | (rc ? 1U : 0U);
+}
+
+constexpr std::uint32_t EncMdForm(std::uint32_t rs, std::uint32_t ra, std::uint32_t sh,
+                                  std::uint32_t mb_or_me, std::uint32_t xo,
+                                  bool rc = false) noexcept {
+  const std::uint32_t sh_lo = sh & 0x1FU;
+  const std::uint32_t sh_hi = (sh >> 5U) & 1U;
+  const std::uint32_t m_split = ((mb_or_me & 0x1FU) << 1U) | ((mb_or_me >> 5U) & 1U);
+  return (30U << 26U) | ((rs & 0x1FU) << 21U) | ((ra & 0x1FU) << 16U) | (sh_lo << 11U) |
+         (m_split << 5U) | ((xo & 0x7U) << 2U) | (sh_hi << 1U) | (rc ? 1U : 0U);
+}
+
+}  // namespace
+
+TEST_CASE("CPU-OPT-1: Exhaustive PPC rotate-mask lowering matches PowerISA 2.02 bit-for-bit",
+          "[ppc][emit][bitfield]") {
+  constexpr std::array<std::uint64_t, 3> k_src_vals{
+      0xDEADBEEFCAFEBABEULL,
+      0x800000017FFFFFFEULL,
+      0x0123456789ABCDEFULL,
+  };
+  constexpr std::uint64_t k_init_ra = 0xFEDCBA9876543210ULL;
+
+  hir::HIRBuilder builder;
+  PpcFrontendOptions opts{};
+  opts.optimize = true;
+  opts.validate_hir = true;
+
+  // 1. Sweep rlwinm & rlwimi across representative & boundary (sh, mb, me) tuples.
+  constexpr std::array<std::uint32_t, 7> k_sh32{0U, 1U, 4U, 15U, 20U, 28U, 31U};
+  constexpr std::array<std::uint32_t, 7> k_m32{0U, 1U, 8U, 15U, 24U, 27U, 31U};
+
+  std::size_t rlwinm_bf_count = 0U;
+  std::size_t rlwimi_bf_count = 0U;
+
+  for (const std::uint32_t sh : k_sh32) {
+    for (const std::uint32_t mb : k_m32) {
+      for (const std::uint32_t me : k_m32) {
+        const std::uint64_t mask64 = RefPpcMask64(mb + 32U, me + 32U);
+        const bool non_wrap = (mb <= me);
+        const std::uint32_t dst_lsb = 31U - me;
+        const std::uint32_t width = non_wrap ? ((me - mb) + 1U) : 0U;
+        const std::uint32_t src_lsb = (dst_lsb + 32U - sh) & 31U;
+        const bool expect_bfm =
+            non_wrap && (src_lsb + width <= 32U) && (dst_lsb == 0U || src_lsb == 0U);
+
+        // rlwinm (with Rc=1 on sh==4 to also verify CR0 accuracy!)
+        {
+          const bool rc = (sh == 4U && mb == 0U && me == 27U);
+          const std::array<std::uint32_t, 2> slice{EncMForm(21U, 4U, 3U, sh, mb, me, rc), k_blr};
+          const PpcTranslateResult tr =
+              PpcFrontend::TranslateInstructionSlice(slice, 0x82010000U, builder, opts);
+          REQUIRE(tr.ok);
+
+          if (non_wrap && sh == 0U) {
+            CHECK(CountHirOpcode(builder.Module(), hir::Opcode::kRotateLeft) == 0U);
+            CHECK(CountHirOpcode(builder.Module(), hir::Opcode::kAnd) == 1U);
+          } else if (expect_bfm) {
+            CHECK(CountHirOpcode(builder.Module(), hir::Opcode::kBitfieldExtract) == 1U);
+            CHECK(CountHirOpcode(builder.Module(), hir::Opcode::kRotateLeft) == 0U);
+            CHECK(CountHirOpcode(builder.Module(), hir::Opcode::kAnd) == 0U);
+            ++rlwinm_bf_count;
+          }
+
+          for (const std::uint64_t rs : k_src_vals) {
+            MiniHirState st;
+            st.ctx.r[4] = rs;
+            st.ctx.r[3] = k_init_ra;
+            st.RunSingleBlock(builder.Module());
+
+            const std::uint32_t rot32 =
+                std::rotl(static_cast<std::uint32_t>(rs), static_cast<int>(sh));
+            const std::uint64_t wide =
+                (static_cast<std::uint64_t>(rot32) << 32U) | static_cast<std::uint64_t>(rot32);
+            const std::uint64_t expected = wide & mask64;
+            REQUIRE(st.ctx.r[3] == expected);
+            if (rc) {
+              const auto sres = static_cast<std::int64_t>(expected);
+              const std::uint32_t exp_cr0 =
+                  (sres < 0 ? 8U : 0U) | (sres > 0 ? 4U : 0U) | (sres == 0 ? 2U : 0U);
+              CHECK(st.ctx.cr_fields[0] == exp_cr0);
+            }
+          }
+        }
+
+        // rlwimi (verify rA[63:32] preservation for all mb <= me and replication for mb > me!)
+        {
+          const std::array<std::uint32_t, 2> slice{EncMForm(20U, 4U, 3U, sh, mb, me, false), k_blr};
+          const PpcTranslateResult tr =
+              PpcFrontend::TranslateInstructionSlice(slice, 0x82010100U, builder, opts);
+          REQUIRE(tr.ok);
+
+          if (expect_bfm) {
+            CHECK(CountHirOpcode(builder.Module(), hir::Opcode::kBitfieldInsert) == 1U);
+            CHECK(CountHirOpcode(builder.Module(), hir::Opcode::kRotateLeft) == 0U);
+            CHECK(CountHirOpcode(builder.Module(), hir::Opcode::kAnd) == 0U);
+            CHECK(CountHirOpcode(builder.Module(), hir::Opcode::kOr) == 0U);
+            ++rlwimi_bf_count;
+          }
+
+          for (const std::uint64_t rs : k_src_vals) {
+            MiniHirState st;
+            st.ctx.r[4] = rs;
+            st.ctx.r[3] = k_init_ra;
+            st.RunSingleBlock(builder.Module());
+
+            const std::uint32_t rot32 =
+                std::rotl(static_cast<std::uint32_t>(rs), static_cast<int>(sh));
+            const std::uint64_t wide =
+                (static_cast<std::uint64_t>(rot32) << 32U) | static_cast<std::uint64_t>(rot32);
+            const std::uint64_t expected = (wide & mask64) | (k_init_ra & ~mask64);
+            REQUIRE(st.ctx.r[3] == expected);
+          }
+        }
+      }
+    }
+  }
+  CHECK(rlwinm_bf_count >= 25U);
+  CHECK(rlwimi_bf_count >= 30U);
+
+  // 2. Sweep 64-bit rldicl (xo=0), rldicr (xo=1), rldic (xo=2), rldimi (xo=3).
+  constexpr std::array<std::uint32_t, 7> k_sh64{0U, 1U, 7U, 31U, 32U, 48U, 63U};
+  constexpr std::array<std::uint32_t, 7> k_m64{0U, 1U, 15U, 31U, 32U, 48U, 63U};
+  std::size_t rld_extract_count = 0U;
+  std::size_t rld_insert_count = 0U;
+
+  for (const std::uint32_t xo : {0U, 1U, 2U, 3U}) {
+    for (const std::uint32_t sh : k_sh64) {
+      for (const std::uint32_t m : k_m64) {
+        const std::array<std::uint32_t, 2> slice{EncMdForm(4U, 3U, sh, m, xo, false), k_blr};
+        const PpcTranslateResult tr =
+            PpcFrontend::TranslateInstructionSlice(slice, 0x82010200U, builder, opts);
+        REQUIRE(tr.ok);
+
+        rld_extract_count += CountHirOpcode(builder.Module(), hir::Opcode::kBitfieldExtract);
+        rld_insert_count += CountHirOpcode(builder.Module(), hir::Opcode::kBitfieldInsert);
+
+        const std::uint32_t mb = (xo == 1U) ? 0U : m;
+        const std::uint32_t me = (xo == 0U) ? 63U : ((xo == 1U) ? m : (63U - sh));
+        const std::uint64_t mask = RefPpcMask64(mb, me);
+
+        for (const std::uint64_t rs : k_src_vals) {
+          MiniHirState st;
+          st.ctx.r[4] = rs;
+          st.ctx.r[3] = k_init_ra;
+          st.RunSingleBlock(builder.Module());
+
+          const std::uint64_t rot = std::rotl(rs, static_cast<int>(sh));
+          const std::uint64_t expected =
+              (xo == 3U) ? ((rot & mask) | (k_init_ra & ~mask)) : (rot & mask);
+          REQUIRE(st.ctx.r[3] == expected);
+        }
+      }
+    }
+  }
+  CHECK(rld_extract_count > 30U);
+  CHECK(rld_insert_count > 15U);
+}
+
+TEST_CASE("CPU-OPT-2 & CPU-OPT-5: Real PPC big-endian LL/SC loops fuse into FEAT_LSE atomics",
+          "[ppc][emit][atomic]") {
+  hir::HIRBuilder builder;
+  PpcFrontendOptions opts{};
+  opts.optimize = true;
+  opts.validate_hir = true;
+
+  // Helper: encode `bne- -12` (BO=4, BI=2 [CR0.EQ], rel=-12).
+  constexpr std::uint32_t k_bne_loop = EncBc(4U, 2U, -12);
+  constexpr std::uint32_t k_lwarx_r5_r3 = EncX(31U, 5U, 0U, 3U, 20U);
+  constexpr std::uint32_t k_stwcx_r6_r3 = EncX(31U, 6U, 0U, 3U, 150U);
+  constexpr std::uint32_t k_stwcx_r5_r3 = EncX(31U, 5U, 0U, 3U, 150U);
+  constexpr std::uint32_t k_ldarx_r5_r3 = EncX(31U, 5U, 0U, 3U, 84U);
+  constexpr std::uint32_t k_stdcx_r6_r3 = EncX(31U, 6U, 0U, 3U, 214U);
+
+  auto verify_fuses = [&](const std::array<std::uint32_t, 5>& code, hir::Opcode expected_op,
+                          hir::TypeName expected_type) {
+    const PpcTranslateResult tr =
+        PpcFrontend::TranslateInstructionSlice(code, 0x82020000U, builder, opts);
+    REQUIRE(tr.ok);
+    CHECK(CountHirOpcode(builder.Module(), expected_op) == 1U);
+    CHECK(CountHirOpcode(builder.Module(), hir::Opcode::kLoadAcquireReserve) == 0U);
+    CHECK(CountHirOpcode(builder.Module(), hir::Opcode::kStoreReleaseConditional) == 0U);
+    const hir::HIRInstr* fused = FindFirstHirOpcode(builder.Module(), expected_op);
+    REQUIRE(fused != nullptr);
+    CHECK(hir::HasMemFlag(static_cast<hir::MemFlags>(fused->flags), hir::MemFlags::kBigEndian));
+    CHECK(fused->dest->type == expected_type);
+  };
+
+  // InterlockedIncrement: lwarx r5, 0, r3; addi r6, r5, 1; stwcx. r6, 0, r3; bne- -12; blr
+  verify_fuses({k_lwarx_r5_r3, EncD(14U, 6U, 5U, 1), k_stwcx_r6_r3, k_bne_loop, k_blr},
+               hir::Opcode::kAtomicAdd, hir::TypeName::kInt32);
+
+  // In-place InterlockedDecrement: lwarx r5, 0, r3; addi r5, r5, -1; stwcx. r5, 0, r3; bne-; blr
+  verify_fuses({k_lwarx_r5_r3, EncD(14U, 5U, 5U, -1), k_stwcx_r5_r3, k_bne_loop, k_blr},
+               hir::Opcode::kAtomicAdd, hir::TypeName::kInt32);
+
+  // Bitmask OR: lwarx r5, 0, r3; ori r6, r5, 0x80; stwcx. r6, 0, r3; bne- -12; blr
+  verify_fuses({k_lwarx_r5_r3, EncD(24U, 5U, 6U, 0x80), k_stwcx_r6_r3, k_bne_loop, k_blr},
+               hir::Opcode::kAtomicOr, hir::TypeName::kInt32);
+
+  // Bitmask AND: lwarx r5, 0, r3; and r6, r5, r4; stwcx. r6, 0, r3; bne- -12; blr
+  verify_fuses({k_lwarx_r5_r3, EncX(31U, 5U, 6U, 4U, 28U), k_stwcx_r6_r3, k_bne_loop, k_blr},
+               hir::Opcode::kAtomicAnd, hir::TypeName::kInt32);
+
+  // Bitmask ANDC: lwarx r5, 0, r3; andc r6, r5, r4; stwcx. r6, 0, r3; bne- -12; blr
+  verify_fuses({k_lwarx_r5_r3, EncX(31U, 5U, 6U, 4U, 60U), k_stwcx_r6_r3, k_bne_loop, k_blr},
+               hir::Opcode::kAtomicAnd, hir::TypeName::kInt32);
+
+  // Bitmask XOR: lwarx r5, 0, r3; xori r6, r5, 0xFF; stwcx. r6, 0, r3; bne- -12; blr
+  verify_fuses({k_lwarx_r5_r3, EncD(26U, 5U, 6U, 0xFF), k_stwcx_r6_r3, k_bne_loop, k_blr},
+               hir::Opcode::kAtomicXor, hir::TypeName::kInt32);
+
+  // 64-bit ldarx + or + stdcx. -> 64-bit kAtomicOr.be
+  verify_fuses({k_ldarx_r5_r3, EncX(31U, 5U, 6U, 4U, 444U), k_stdcx_r6_r3, k_bne_loop, k_blr},
+               hir::Opcode::kAtomicOr, hir::TypeName::kInt64);
+
+  // Negative safety test: addic writes XER.CA (DidCarry) -> MUST NOT fuse!
+  const std::array<std::uint32_t, 5> addic_loop{
+      k_lwarx_r5_r3, EncD(12U, 6U, 5U, 1),  // addic r6, r5, 1 (sets XER.CA via DidCarry!)
+      k_stwcx_r6_r3, k_bne_loop,           k_blr,
+  };
+  const PpcTranslateResult tr_carry =
+      PpcFrontend::TranslateInstructionSlice(addic_loop, 0x82020100U, builder, opts);
+  REQUIRE(tr_carry.ok);
+  CHECK(CountHirOpcode(builder.Module(), hir::Opcode::kAtomicAdd) == 0U);
+  CHECK(CountHirOpcode(builder.Module(), hir::Opcode::kLoadAcquireReserve) == 1U);
+}
+
+TEST_CASE("M-4: Single-precision PPC FPU ops compute in full f64 and round once (no double-round)",
+          "[ppc][emit][fpu][m4]") {
+  hir::HIRBuilder builder;
+  PpcFrontendOptions opts{};
+  opts.optimize = false;
+  opts.validate_hir = true;
+
+  auto run_fpu = [&](std::uint32_t raw_insn, double fa, double fb, double fc) -> double {
+    const std::array<std::uint32_t, 2> slice{raw_insn, k_blr};
+    const PpcTranslateResult tr =
+        PpcFrontend::TranslateInstructionSlice(slice, 0x82030000U, builder, opts);
+    REQUIRE(tr.ok);
+
+    // Structural M-4 check: every kFpAdd/Sub/Mul/Div/MulAdd/MulSub operates directly on kFloat64,
+    // and only a single (f64->f32, f32->f64) rounding pair follows.
+    std::size_t f64_to_f32_count = 0U;
+    std::size_t f32_to_f64_count = 0U;
+    for (const hir::HIRBlock* blk = builder.Module().EntryBlock(); blk != nullptr;
+         blk = blk->next) {
+      for (const hir::HIRInstr* ins = blk->instr_head; ins != nullptr; ins = ins->next) {
+        if (ins->opcode == hir::Opcode::kFpAdd || ins->opcode == hir::Opcode::kFpSub ||
+            ins->opcode == hir::Opcode::kFpMul || ins->opcode == hir::Opcode::kFpDiv ||
+            ins->opcode == hir::Opcode::kFpMulAdd || ins->opcode == hir::Opcode::kFpMulSub ||
+            ins->opcode == hir::Opcode::kFpSqrt) {
+          CHECK(ins->dest->type == hir::TypeName::kFloat64);
+        } else if (ins->opcode == hir::Opcode::kConvert) {
+          if (ins->src1.value->type == hir::TypeName::kFloat64 &&
+              ins->dest->type == hir::TypeName::kFloat32) {
+            ++f64_to_f32_count;
+          } else if (ins->src1.value->type == hir::TypeName::kFloat32 &&
+                     ins->dest->type == hir::TypeName::kFloat64) {
+            ++f32_to_f64_count;
+          }
+        }
+      }
+    }
+    CHECK(f64_to_f32_count == 1U);
+    CHECK(f32_to_f64_count == 1U);
+
+    MiniHirState st;
+    st.ctx.f[2] = fa;
+    st.ctx.f[3] = fb;
+    st.ctx.f[4] = fc;
+    st.RunSingleBlock(builder.Module());
+    return st.ctx.f[1];
+  };
+
+  // Double-rounding witness: float32 has 23 mantissa bits (FLT_EPSILON = 2^-23).
+  // a = 1.0 + 2^-24 is exact in f64, and rounds to even (1.0f) if pre-converted to f32;
+  // adding b = 2^-24 in f32 would stay at 1.0f, whereas full f64 computes 1.0 + 2^-23 (exact f32!).
+  const double two_m24 = std::ldexp(1.0, -24);
+  const double two_m23 = std::ldexp(1.0, -23);
+  CHECK(run_fpu(EncA(59U, 1U, 2U, 3U, 0U, 21U), 1.0 + two_m24, two_m24, 0.0) == (1.0 + two_m23));
+  CHECK(run_fpu(EncA(59U, 1U, 2U, 3U, 0U, 20U), 1.0 + two_m24, -two_m24, 0.0) == (1.0 + two_m23));
+
+  // Premature overflow/underflow witnesses: 2^130 > FLT_MAX (~2^128) and 2^-130 < FLT_MIN
+  // (~2^-126), both exact powers of 2 in f64 so pre-converting to f32 would yield Inf/NaN/0!
+  const double big = std::ldexp(1.0, 130);
+  const double tiny = std::ldexp(1.0, -130);
+  CHECK(run_fpu(EncA(59U, 1U, 2U, 3U, 0U, 21U), big, -big, 0.0) == 0.0);                 // fadds
+  CHECK(run_fpu(EncA(59U, 1U, 2U, 3U, 0U, 20U), big, big, 0.0) == 0.0);                  // fsubs
+  CHECK(run_fpu(EncA(59U, 1U, 2U, 0U, 4U, 25U), big, 0.0, tiny) == 1.0);                 // fmuls
+  CHECK(run_fpu(EncA(59U, 1U, 2U, 3U, 0U, 18U), big, big, 0.0) == 1.0);                  // fdivs
+  CHECK(run_fpu(EncA(59U, 1U, 2U, 3U, 4U, 29U), big, 2.0, tiny) == 3.0);                 // fmadds
+  CHECK(run_fpu(EncA(59U, 1U, 2U, 3U, 4U, 28U), big, 1.0, tiny) == 0.0);                 // fmsubs
+  CHECK(run_fpu(EncA(59U, 1U, 2U, 3U, 4U, 31U), big, 2.0, tiny) == -3.0);                // fnmadds
+  CHECK(run_fpu(EncA(59U, 1U, 2U, 3U, 4U, 30U), big, 4.0, tiny) == 3.0);                 // fnmsubs
+  CHECK(run_fpu(EncA(59U, 1U, 0U, 3U, 0U, 22U), 0.0, big, 0.0) == std::ldexp(1.0, 65));  // fsqrts
+}
+
+TEST_CASE("MSR[SF]=0 32-bit XER.CA: Diablo III (*p != -1) idiom and all carrying/extended ops",
+          "[ppc][emit][alu][xer_ca]") {
+  hir::HIRBuilder builder;
+
+  // 1. Retail Xbox 360 MSVC (*r25 != -1) idiom (Diablo III 0x82827394..0x828273C4):
+  //    lwz r11, 0(r25) -> zero-extended 32-bit value in r11
+  //    addi   r11, r11, 1      ; if *r25 == -1 -> r11 = 0x00000001_00000000 (low 32b == 0)
+  //    addic  r9, r11, -1      ; r9 = 0x00000000_FFFFFFFF; 32-bit XER.CA = 0 iff low32(r11) == 0
+  //    subfe. r23, r9, r11     ; r23 = ~r9 + r11 + CA = CA (0 iff *r25 == -1, 1 otherwise)
+  const std::array<std::uint32_t, 4> msvc_ne_neg1{
+      EncD(14U, 11U, 11U, 1),               // addi   r11, r11, 1
+      EncD(12U, 9U, 11U, -1),               // addic  r9, r11, -1
+      EncX(31U, 23U, 9U, 11U, 136U, true),  // subfe. r23, r9, r11
+      k_blr,
+  };
+  for (const bool optimize : {false, true}) {
+    PpcFrontendOptions opts{};
+    opts.optimize = optimize;
+    opts.validate_hir = true;
+    const PpcTranslateResult tr =
+        PpcFrontend::TranslateInstructionSlice(msvc_ne_neg1, 0x828273A4U, builder, opts);
+    REQUIRE(tr.ok);
+
+    const std::array<std::uint32_t, 6> probe_words{0xFFFFFFFFU, 0x00000000U, 0xFFFFFFFEU,
+                                                   0x00000001U, 0x7FFFFFFFU, 0x80000000U};
+    for (const std::uint32_t w : probe_words) {
+      MiniHirState st;
+      st.ctx.r[11] = static_cast<std::uint64_t>(w);  // Zero-extended as produced by lwz.
+      st.RunSingleBlock(builder.Module());
+
+      const bool is_neg1 = (w == 0xFFFFFFFFU);
+      CHECK(st.ctx.r[11] == static_cast<std::uint64_t>(w) + 1ULL);
+      CHECK(st.ctx.r[9] == static_cast<std::uint64_t>(w));
+      CHECK(st.ctx.r[23] == (is_neg1 ? 0ULL : 1ULL));
+      CHECK(st.ctx.xer_ca == (is_neg1 ? 0U : 1U));
+      CHECK(st.ctx.cr_fields[0] == (is_neg1 ? cr_eq_mask : cr_gt_mask));
+    }
+  }
+
+  // 2. Verify all 11 carrying/extended instructions keep 64-bit GPR outputs while updating XER.CA
+  //    from carry out of bit 32 (MSR[SF]=0) even when upper 32 bits differ from low 32 bits.
+  auto run_one = [&](std::uint32_t raw_insn, std::uint64_t ra, std::uint64_t rb,
+                     std::uint8_t ca_in) -> MiniHirState {
+    PpcFrontendOptions opts{};
+    opts.optimize = false;
+    opts.validate_hir = true;
+    const std::array<std::uint32_t, 2> slice{raw_insn, k_blr};
+    const PpcTranslateResult tr =
+        PpcFrontend::TranslateInstructionSlice(slice, 0x82040000U, builder, opts);
+    REQUIRE(tr.ok);
+    MiniHirState st;
+    st.ctx.r[3] = ra;
+    st.ctx.r[4] = rb;
+    st.ctx.xer_ca = ca_in;
+    st.RunSingleBlock(builder.Module());
+    return st;
+  };
+
+  // addic / addic.: 0x1_00000000 + (-1) -> 0x0_FFFFFFFF, 32-bit CA=0 (64-bit would be 1!)
+  {
+    const auto st = run_one(EncD(13U, 5U, 3U, -1), 0x0000000100000000ULL, 0ULL, 1U);
+    CHECK(st.ctx.r[5] == 0x00000000FFFFFFFFULL);
+    CHECK(st.ctx.xer_ca == 0U);
+    CHECK(st.ctx.cr_fields[0] == cr_gt_mask);  // 64-bit CR0 > 0
+  }
+  // subfic: 0 - 0x1_00000000 -> -0x1_00000000, 32-bit CA=(0 >=u 0)=1 (64-bit would be 0!)
+  {
+    const auto st = run_one(EncD(8U, 5U, 3U, 0), 0x0000000100000000ULL, 0ULL, 0U);
+    CHECK(st.ctx.r[5] == 0xFFFFFFFF00000000ULL);
+    CHECK(st.ctx.xer_ca == 1U);
+  }
+  // addc: 0xF0F00000_00000005 + 0x0FF00000_0000000A -> wraps 64b, but 5+10 does NOT carry 32b!
+  {
+    const auto st =
+        run_one(EncX(31U, 5U, 3U, 4U, 10U), 0xF0F0000000000005ULL, 0x0FF000000000000AULL, 1U);
+    CHECK(st.ctx.r[5] == (0xF0F0000000000005ULL + 0x0FF000000000000AULL));
+    CHECK(st.ctx.xer_ca == 0U);
+  }
+  // addc: 0x00000000_FFFFFFFF + 1 -> does NOT wrap 64b, DOES carry 32b!
+  {
+    const auto st =
+        run_one(EncX(31U, 5U, 3U, 4U, 10U), 0x00000000FFFFFFFFULL, 0x0000000000000001ULL, 0U);
+    CHECK(st.ctx.r[5] == 0x0000000100000000ULL);
+    CHECK(st.ctx.xer_ca == 1U);
+  }
+  // subfc: r4(0x0FF0..._000A) - r3(0xF0F0..._0005) -> 10 >=u 5 -> 32-bit CA=1!
+  {
+    const auto st =
+        run_one(EncX(31U, 5U, 3U, 4U, 8U), 0xF0F0000000000005ULL, 0x0FF000000000000AULL, 0U);
+    CHECK(st.ctx.r[5] == (0x0FF000000000000AULL - 0xF0F0000000000005ULL));
+    CHECK(st.ctx.xer_ca == 1U);
+  }
+  // adde: 0x00000000_FFFFFFFF + 0 + CA=1 -> 0x1_00000000, 32-bit CA=1!
+  {
+    const auto st = run_one(EncX(31U, 5U, 3U, 4U, 138U), 0x00000000FFFFFFFFULL, 0ULL, 1U);
+    CHECK(st.ctx.r[5] == 0x0000000100000000ULL);
+    CHECK(st.ctx.xer_ca == 1U);
+  }
+  // addze: 0x00000000_FFFFFFFF + 0 + CA=1 -> 0x1_00000000, 32-bit CA=1!
+  {
+    const auto st = run_one(EncX(31U, 5U, 3U, 0U, 202U), 0x00000000FFFFFFFFULL, 0ULL, 1U);
+    CHECK(st.ctx.r[5] == 0x0000000100000000ULL);
+    CHECK(st.ctx.xer_ca == 1U);
+  }
+  // addme: 0x00000001_00000000 + (-1) + CA=0 -> 0x0_FFFFFFFF, 32-bit CA=0!
+  {
+    const auto st = run_one(EncX(31U, 5U, 3U, 0U, 234U), 0x0000000100000000ULL, 0ULL, 0U);
+    CHECK(st.ctx.r[5] == 0x00000000FFFFFFFFULL);
+    CHECK(st.ctx.xer_ca == 0U);
+  }
+  // subfze: ~0x00000001_00000000 + 0 + CA=1 -> ~0x1_00000000 + 1; low32(~0 + 1) carries 32b!
+  {
+    const auto st = run_one(EncX(31U, 5U, 3U, 0U, 200U), 0x0000000100000000ULL, 0ULL, 1U);
+    CHECK(st.ctx.r[5] == (~0x0000000100000000ULL + 1ULL));
+    CHECK(st.ctx.xer_ca == 1U);
+  }
+  // subfme: ~0x00000000_FFFFFFFF + (-1) + CA=0 -> low32(0 + 0xFFFFFFFF + 0) -> 32-bit CA=0!
+  {
+    const auto st = run_one(EncX(31U, 5U, 3U, 0U, 232U), 0x00000000FFFFFFFFULL, 0ULL, 0U);
+    CHECK(st.ctx.r[5] == (~0x00000000FFFFFFFFULL - 1ULL));
+    CHECK(st.ctx.xer_ca == 0U);
+  }
+}
+
+TEST_CASE("VMX128 vpermwi128, vupkd3d128, and vpkd3d128 HIR lowering matches Xenon hardware",
+          "[ppc][emit][vmx128][d3d]") {
+  hir::HIRBuilder builder;
+  PpcFrontendOptions opts{};
+  opts.optimize = false;
+  opts.validate_hir = true;
+
+  // 1. Authentic Xbox 360 XMMatrixIdentity vpermwi128 words emit exact VecSwizzle masks selecting
+  //    (W,Z,Z,Z), (Z,W,Z,Z), (Z,Z,W,Z), (Z,Z,Z,W) from v60 = (3.0, 3.0, 0.0, 1.0).
+  const std::array<std::pair<std::uint32_t, std::uint8_t>, 4> identity_rows = {{
+      {0x1BEAE3D5U, 0xABU},  // perm=0xEA (3,2,2,2) -> swiz [W=2,Z=2,Y=2,X=3] = 0b10_10_10_11 = 0xAB
+      {0x1BDAE355U, 0xAEU},  // perm=0xBA (2,3,2,2) -> swiz [W=2,Z=2,Y=3,X=2] = 0b10_10_11_10 = 0xAE
+      {0x1BAEE355U, 0xBAU},  // perm=0xAE (2,2,3,2) -> swiz [W=2,Z=3,Y=2,X=2] = 0b10_11_10_10 = 0xBA
+      {0x1B8BE355U, 0xEAU},  // perm=0xAB (2,2,2,3) -> swiz [W=3,Z=2,Y=2,X=2] = 0b11_10_10_10 = 0xEA
+  }};
+  for (const auto& [raw_word, expected_swiz] : identity_rows) {
+    const std::array<std::uint32_t, 2> slice{raw_word, k_blr};
+    const PpcTranslateResult tr =
+        PpcFrontend::TranslateInstructionSlice(slice, 0x82090338U, builder, opts);
+    REQUIRE(tr.ok);
+    const hir::HIRInstr* swiz_ins = nullptr;
+    for (const hir::HIRInstr* ins = builder.Module().EntryBlock()->instr_head; ins != nullptr;
+         ins = ins->next) {
+      if (ins->opcode == hir::Opcode::kVecSwizzle) {
+        swiz_ins = ins;
+      }
+    }
+    REQUIRE(swiz_ins != nullptr);
+    CHECK(swiz_ins->src2.imm_u64 == expected_swiz);
+  }
+
+  // 2. vupkd3d128 decodes d3d_type from raw[20:18] (uimm = d3d_type << 2): uimm=4 -> kShort2
+  //    (NORMSHORT2, Z=0.0f W=1.0f), uimm=20 -> kFloat16_4, etc.
+  const std::array<hir::PackType, 8> expected_types = {
+      hir::PackType::kD3dColor,  hir::PackType::kShort2,      hir::PackType::kSint2101010,
+      hir::PackType::kFloat16_2, hir::PackType::kShort4,      hir::PackType::kFloat16_4,
+      hir::PackType::kUShort4,   hir::PackType::kUint2101010,
+  };
+  for (std::uint32_t t = 0U; t < 8U; ++t) {
+    const std::array<std::uint32_t, 2> slice{
+        EncVx128_3(60U, t << 2U, 61U, (31U << 6U) | 0x30U),
+        k_blr,
+    };
+    const PpcTranslateResult tr =
+        PpcFrontend::TranslateInstructionSlice(slice, 0x82090360U, builder, opts);
+    REQUIRE(tr.ok);
+    const hir::HIRInstr* unpk = nullptr;
+    for (const hir::HIRInstr* ins = builder.Module().EntryBlock()->instr_head; ins != nullptr;
+         ins = ins->next) {
+      if (ins->opcode == hir::Opcode::kVecUnpack) {
+        unpk = ins;
+      }
+    }
+    REQUIRE(unpk != nullptr);
+    CHECK(static_cast<hir::PackType>(unpk->flags) == expected_types[t]);
+  }
+
+  // 3. vpkd3d128 merge mask targets word (3 - rot) & 3 (32-bit) and words (2 - rot) & 3,
+  //    (3 - rot) & 3 (64-bit), matching Xenon unrotated out[3] / out[2..3] placement.
+  auto check_pack_merge_mask = [&](std::uint32_t d3d_type, std::uint32_t d3d_pack,
+                                   std::uint32_t rot, std::array<std::uint32_t, 4> expected_mask) {
+    const std::uint32_t uimm = (d3d_type << 2U) | (d3d_pack & 3U);
+    const std::uint32_t raw =
+        (6U << 26U) | EncVd128(8U) | (uimm << 16U) | EncVb128(62U) | ((rot & 3U) << 6U) | 0x610U;
+    const std::array<std::uint32_t, 2> slice{raw, k_blr};
+    const PpcTranslateResult tr =
+        PpcFrontend::TranslateInstructionSlice(slice, 0x821746D4U, builder, opts);
+    REQUIRE(tr.ok);
+    const hir::HIRInstr* sel = nullptr;
+    for (const hir::HIRInstr* ins = builder.Module().EntryBlock()->instr_head; ins != nullptr;
+         ins = ins->next) {
+      if (ins->opcode == hir::Opcode::kVecSelect) {
+        sel = ins;
+      }
+    }
+    REQUIRE(sel != nullptr);
+    REQUIRE(sel->src1.value->IsConstant());
+    const auto got = sel->src1.value->ConstantVec128().AsU32();
+    CHECK(got == expected_mask);
+  };
+  constexpr std::uint32_t k_m = 0xFFFFFFFFU;
+  // 32-bit D3DCOLOR (type=0, pack=3 merge): rot=0 -> w3, rot=1 -> w2, rot=2 -> w1, rot=3 -> w0
+  check_pack_merge_mask(0U, 3U, 0U, {0U, 0U, 0U, k_m});
+  check_pack_merge_mask(0U, 3U, 1U, {0U, 0U, k_m, 0U});
+  check_pack_merge_mask(0U, 3U, 2U, {0U, k_m, 0U, 0U});
+  check_pack_merge_mask(0U, 3U, 3U, {k_m, 0U, 0U, 0U});
+  // 64-bit FLOAT16_4 (type=5, pack=2 merge): rot=0 -> w2,w3; rot=1 -> w1,w2; rot=2 -> w0,w1; rot=3
+  // -> w3,w0
+  check_pack_merge_mask(5U, 2U, 0U, {0U, 0U, k_m, k_m});
+  check_pack_merge_mask(5U, 2U, 1U, {0U, k_m, k_m, 0U});
+  check_pack_merge_mask(5U, 2U, 2U, {k_m, k_m, 0U, 0U});
+  check_pack_merge_mask(5U, 2U, 3U, {k_m, 0U, 0U, k_m});
 }
 
 }  // namespace

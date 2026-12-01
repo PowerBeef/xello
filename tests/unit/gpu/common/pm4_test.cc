@@ -5,6 +5,7 @@
 
 #include "xello/gpu/common/command_processor.h"
 #include "xello/gpu/common/registers.h"
+#include "xello/gpu/common/texture_tiling.h"
 #include "xello/gpu/common/xenos.h"
 #include "xello/memory/memory.h"
 
@@ -316,6 +317,10 @@ TEST_CASE("Xenos hardware constants, enums, and endian swap helpers", "[gpu][pm4
   CHECK(ColorRenderTargetFormatToColorFormat(ColorRenderTargetFormat::k_32_FLOAT) ==
         ColorFormat::k_32_FLOAT);
   CHECK_FALSE(IsColorRenderTargetFormat64Bpp(ColorRenderTargetFormat::k_8_8_8_8));
+  CHECK_FALSE(IsColorRenderTargetFormat64Bpp(ColorRenderTargetFormat::k_2_10_10_10_AS_16_16_16_16));
+  CHECK_FALSE(
+      IsColorRenderTargetFormat64Bpp(ColorRenderTargetFormat::k_2_10_10_10_FLOAT_AS_16_16_16_16));
+  CHECK(IsColorRenderTargetFormat64Bpp(ColorRenderTargetFormat::k_16_16_16_16));
   CHECK(IsColorRenderTargetFormat64Bpp(ColorRenderTargetFormat::k_16_16_16_16_FLOAT));
   CHECK(IsColorRenderTargetFormat64Bpp(ColorRenderTargetFormat::k_32_32_FLOAT));
 
@@ -437,8 +442,8 @@ TEST_CASE("RegisterFile covers 0x0000..0x4FFF, constants, typed accessors, dirty
   tex.words[1] = (0x12345U << 12U) | (static_cast<std::uint32_t>(Endian::k8in32) << 6U) |
                  static_cast<std::uint32_t>(TextureFormat::k_DXT5A);
   tex.words[2] = (719U << 13U) | 1279U;  // 1280 x 720
-  tex.words[3] = 0x688U;                 // swizzle
-  tex.words[4] = (5U << 7U) | (2U << 3U);
+  tex.words[3] = PackTextureFetchSwizzle(0x688U);
+  tex.words[4] = (5U << 6U) | (2U << 2U);
   tex.words[5] = (0x12350U << 12U) | (static_cast<std::uint32_t>(TextureDimension::k2D) << 9U);
   regs.SetTextureFetchConstant(0U, tex);
   regs.SetTextureFetchConstant(32U, tex);  // OOB ignored
@@ -2628,6 +2633,249 @@ TEST_CASE("Audit HIGH fix: BUG-11 CP synchronization, endian unification & WAIT_
     CHECK(cp.bin_mask() == 0xFFFFFFFFFFFFFFFFULL);
     CHECK(cp.bin_select() == 0xFFFFFFFFFFFFFFFFULL);
     CHECK_FALSE(cp.predication_active());
+  }
+}
+
+TEST_CASE("Sprint 3 Track 1: SQ_TEX_0..5 bitfields, PA_CL_UCP_0..5, SQ_INTERPOLATOR_CNTL & PM4",
+          "[gpu][common][pm4][registers]") {
+  SECTION("SQ_TEX_0..5 exact ATI Xenos R500 bitfields and retail RE5 fetch constants") {
+    // Authentic retail Resident Evil 5 1280x720 tiled BGRA 8_8_8_8 fetch constant captured live.
+    const TextureFetchConstant re5_fb{
+        .words = {0x8A000002U, 0x01A31086U, 0x0059E4FFU, 0x00000C14U, 0x00000000U, 0x00000218U},
+    };
+    CHECK(re5_fb.type() == 2U);
+    CHECK(re5_fb.tiled());
+    CHECK(re5_fb.pitch_tiles() == 40U);  // 40 * 32 = 1280 px
+    CHECK(re5_fb.format() == TextureFormat::k_8_8_8_8);
+    CHECK(re5_fb.endian() == Endian::k8in32);
+    CHECK(re5_fb.base_address() == 0x01A31000U);
+    CHECK(re5_fb.width_2d() == 1280U);
+    CHECK(re5_fb.height_2d() == 720U);
+    CHECK(re5_fb.num_format() == 0U);
+    // Swizzle lives at words[3][12:1]: (0x00000C14 >> 1) & 0xFFF = 0x060A (B,G,R,A -> R,G,B,A).
+    CHECK(re5_fb.swizzle() == 0x060AU);
+    CHECK((re5_fb.swizzle() & 7U) == 2U);
+    CHECK(((re5_fb.swizzle() >> 3U) & 7U) == 1U);
+    CHECK(((re5_fb.swizzle() >> 6U) & 7U) == 0U);
+    CHECK(((re5_fb.swizzle() >> 9U) & 7U) == 3U);
+    CHECK(re5_fb.dimension() == TextureDimension::k2D);
+    CHECK(re5_fb.tri_clamp() == 3U);
+    CHECK(re5_fb.aniso_bias() == 0U);
+
+    // Full synthetic SQ_TEX_0..5 coverage across every bitfield.
+    TextureFetchConstant tfc{};
+    tfc.words[0] = 2U  // type [1:0]
+                   | (static_cast<std::uint32_t>(TextureSign::kGamma) << 2U) |
+                   (static_cast<std::uint32_t>(TextureSign::kGamma) << 4U) |
+                   (static_cast<std::uint32_t>(TextureSign::kSigned) << 6U) |
+                   (static_cast<std::uint32_t>(TextureSign::kUnsignedBiased) << 8U) |
+                   (6U << 10U)     // clamp_x = kClampToBorder [12:10]
+                   | (7U << 13U)   // clamp_y = kMirrorOnceBorder [15:13]
+                   | (2U << 16U)   // clamp_z = kClampToEdge [18:16]
+                   | (16U << 22U)  // pitch_tiles [30:22]
+                   | (1U << 31U);  // tiled [31]
+    tfc.words[1] = static_cast<std::uint32_t>(TextureFormat::k_DXT1)     // format [5:0]
+                   | (static_cast<std::uint32_t>(Endian::k8in16) << 6U)  // endian [7:6]
+                   | (2U << 8U)                                          // request_size [9:8]
+                   | (1U << 10U)                                         // stacked [10]
+                   | (1U << 11U)                                         // clamp_policy [11]
+                   | 0x02468000U;  // base_address [31:12] << 12
+    // Stacked 2D: width[12:0] = 255 (256), height[25:13] = 127 (128), depth[31:26] = 5 (6 slices).
+    tfc.words[2] = 255U | (127U << 13U) | (5U << 26U);
+    // words[3]: num_format=1, swizzle=0x688 at [12:1], exp_adjust=-12 (0x34 in 6-bit), filters.
+    tfc.words[3] = 1U | PackTextureFetchSwizzle(0x688U) | (0x34U << 13U) | (1U << 19U) |
+                   (2U << 21U) | (1U << 23U) | (4U << 25U);
+    // words[4]: vol_mag=1, vol_min=1, mip_min=3 [5:2], mip_max=9 [9:6], walks, lod_bias=-48 (-1.5).
+    const std::uint32_t neg_bias_10 = static_cast<std::uint32_t>(-48) & 0x3FFU;
+    tfc.words[4] = 1U | (1U << 1U) | (3U << 2U) | (9U << 6U) | (1U << 10U) | (1U << 11U) |
+                   (neg_bias_10 << 12U) | (0x1FU << 22U) | (0x0AU << 27U);
+    // words[5]: border_color=2, force_bcw_max=1, tri_clamp=2, aniso_bias=5, dim=1, packed_mips=1.
+    tfc.words[5] =
+        2U | (1U << 2U) | (2U << 3U) | (5U << 5U) | (1U << 9U) | (1U << 11U) | 0x03579000U;
+
+    CHECK(tfc.sign_x() == TextureSign::kGamma);
+    CHECK(tfc.sign_y() == TextureSign::kGamma);
+    CHECK(tfc.sign_z() == TextureSign::kSigned);
+    CHECK(tfc.sign_w() == TextureSign::kUnsignedBiased);
+    CHECK(tfc.has_gamma_sign());
+    CHECK(tfc.has_signed_channel());
+    CHECK(tfc.clamp_x() == 6U);
+    CHECK(tfc.clamp_y() == 7U);
+    CHECK(tfc.clamp_z() == 2U);
+    CHECK(tfc.pitch_tiles() == 16U);
+    CHECK(tfc.tiled());
+    CHECK(tfc.format() == TextureFormat::k_DXT1);
+    CHECK(tfc.endian() == Endian::k8in16);
+    CHECK(tfc.request_size() == 2U);
+    CHECK(tfc.stacked());
+    CHECK(tfc.clamp_policy() == 1U);
+    CHECK(tfc.base_address() == 0x02468000U);
+    CHECK(tfc.width_stack() == 256U);
+    CHECK(tfc.height_stack() == 128U);
+    CHECK(tfc.depth_stack() == 6U);
+    CHECK(tfc.num_format() == 1U);
+    CHECK(tfc.swizzle() == 0x688U);
+    CHECK(tfc.exp_adjust() == -12);
+    CHECK(tfc.mag_filter() == 1U);
+    CHECK(tfc.min_filter() == 2U);
+    CHECK(tfc.mip_filter() == 1U);
+    CHECK(tfc.aniso_filter() == 4U);
+    CHECK(tfc.vol_mag_filter() == 1U);
+    CHECK(tfc.vol_min_filter() == 1U);
+    CHECK(tfc.mip_min_level() == 3U);
+    CHECK(tfc.mip_max_level() == 9U);
+    CHECK(tfc.mag_aniso_walk());
+    CHECK(tfc.min_aniso_walk());
+    CHECK(tfc.lod_bias_raw() == -48);
+    CHECK(tfc.lod_bias() == Catch::Approx(-1.5F));
+    CHECK(tfc.grad_exp_adjust_h() == -1);
+    CHECK(tfc.grad_exp_adjust_v() == 10);
+    CHECK(tfc.border_color() == 2U);
+    CHECK(tfc.force_bcw_max());
+    CHECK(tfc.tri_clamp() == 2U);
+    CHECK(tfc.aniso_bias() == 5U);
+    CHECK(tfc.dimension() == TextureDimension::k2D);
+    CHECK(tfc.packed_mips());
+    CHECK(tfc.mip_address() == 0x03579000U);
+
+    // Positive & extreme S5.5 lod_bias checks.
+    tfc.words[4] = (48U << 12U);
+    CHECK(tfc.lod_bias_raw() == 48);
+    CHECK(tfc.lod_bias() == Catch::Approx(1.5F));
+    tfc.words[4] = (0x200U << 12U);  // -512
+    CHECK(tfc.lod_bias_raw() == -512);
+    CHECK(tfc.lod_bias() == Catch::Approx(-16.0F));
+    tfc.words[4] = (0x1FFU << 12U);  // +511
+    CHECK(tfc.lod_bias_raw() == 511);
+    CHECK(tfc.lod_bias() == Catch::Approx(511.0F / 32.0F));
+
+    // Stacked 2D mip layout honors depth > 1.
+    const TextureLayoutDesc stacked_desc{
+        .format = TextureFormat::k_8_8_8_8,
+        .dimension = TextureDimension::k2D,
+        .width = 64U,
+        .height = 64U,
+        .depth = 6U,
+        .mip_levels = 1U,
+        .tiled = true,
+        .packed_mips = false,
+    };
+    const auto layout = CalculateTextureMipLayout(stacked_desc);
+    REQUIRE(layout.mip_count == 1U);
+    CHECK(layout.levels[0].depth_slices == 6U);
+    CHECK(layout.levels[0].slice_pitch_bytes > 0U);
+    CHECK(layout.levels[0].byte_size == layout.levels[0].slice_pitch_bytes * 6U);
+  }
+
+  SECTION("PA_CL_UCP_0..5 register round-trip, dirty classification & SQ_INTERPOLATOR_CNTL") {
+    CHECK(RegIndex(Register::kPaClUcp0X) == 0x2140U);
+    CHECK(RegIndex(Register::kPaClUcp5W) == 0x2157U);
+    CHECK(RegisterName(RegIndex(Register::kPaClUcp0X)) == "PA_CL_UCP_0_X");
+    CHECK(RegisterName(RegIndex(Register::kPaClUcp5W)) == "PA_CL_UCP_5_W");
+
+    RegisterFile regs;
+    regs.ClearDirtyFlags();
+    regs.SetUserClipPlane(0U, {1.0F, 0.0F, 0.0F, -0.5F});
+    regs.SetUserClipPlane(5U, {0.0F, -1.0F, 0.25F, 2.0F});
+    CHECK(regs.HasDirty(RegisterDirtyFlag::kRasterizer));
+
+    const auto planes = regs.GetUserClipPlanes();
+    CHECK(planes[0].x == Catch::Approx(1.0F));
+    CHECK(planes[0].w == Catch::Approx(-0.5F));
+    CHECK(planes[5].y == Catch::Approx(-1.0F));
+    CHECK(planes[5].z == Catch::Approx(0.25F));
+    CHECK(planes[5].w == Catch::Approx(2.0F));
+    CHECK(regs.GetUserClipPlane(6U).x == 0.0F);
+
+    regs.Write(Register::kSqInterpolatorCntl, 0x00010001U);
+    const SqInterpolatorCntl ic = regs.sq_interpolator_cntl();
+    CHECK(ic.sampling_pattern() == 0x0001U);
+    CHECK(ic.param_shade() == 0x0001U);
+  }
+
+  SECTION("PM4_COND_EXEC 4-word Xenos command_id, PM4_DRAW_INDX_BIN/2_BIN & 64-dword VdSwap IB") {
+    xello::memory::Memory mem;
+    REQUIRE(mem.Initialize());
+    RecordingCommandBackend backend;
+    CommandProcessor cp(&mem, &backend);
+
+    const std::uint32_t ib_addr =
+        mem.AllocatePhysical(0x4000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
+    const std::uint32_t cond_mem =
+        mem.AllocatePhysical(0x1000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
+    const std::uint32_t cond_phys = xello::memory::Memory::PhysicalMirrorToPhysical(cond_mem);
+    const std::uint32_t alu_mem =
+        mem.AllocatePhysical(0x1000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
+    const std::uint32_t alu_phys = xello::memory::Memory::PhysicalMirrorToPhysical(alu_mem);
+
+    // Even non-zero boolean word (bit 0 == 0!): authentic 4-word Xenos PM4_COND_EXEC passes
+    // command_id=1 in payload[2], which must NOT mask bit 0 of *bool_addr!
+    mem.Write<std::uint32_t>(cond_mem + 0U, 0x00000002U);
+    mem.Write<std::uint32_t>(cond_mem + 4U, 0x00000000U);
+    // Write a 32-bit float constant 3.5f in big-endian for PM4_LOAD_ALU_CONSTANT.
+    mem.Write<std::uint32_t>(alu_mem + 0U, std::bit_cast<std::uint32_t>(3.5F));
+
+    std::vector<std::uint32_t> ib;
+    auto push = [&](std::initializer_list<std::uint32_t> words) {
+      ib.insert(ib.end(), words.begin(), words.end());
+    };
+
+    // 1. 4-word Xenos COND_EXEC with command_id = 1 and *bool_addr = 2 -> MUST execute!
+    push({Pm4MakeType3Header(Pm4Opcode::kCondExec, 4U), cond_phys, cond_phys, 1U, 2U});
+    push({Pm4MakeType0Header(RegIndex(Register::kScratchReg0), 1U), 0x12345678U});
+    // 2. 4-word Xenos COND_EXEC with command_id = 1 and *bool_addr = 0 -> MUST skip!
+    push({Pm4MakeType3Header(Pm4Opcode::kCondExec, 4U), cond_phys + 4U, cond_phys + 4U, 1U, 2U});
+    push({Pm4MakeType0Header(RegIndex(Register::kScratchReg1), 1U), 0xBAD00001U});
+
+    // 3. PM4_LOAD_ALU_CONSTANT with explicit k8in32 endian in low 2 bits.
+    push({Pm4MakeType3Header(Pm4Opcode::kLoadAluConstant, 3U),
+          alu_phys | static_cast<std::uint32_t>(Endian::k8in32), 0U, 1U});
+
+    // 4. PM4_DRAW_INDX_BIN (0x34) & PM4_DRAW_INDX_2_BIN (0x35) with bin_select = 0x4.
+    push({Pm4MakeType0Header(RegIndex(Register::kRbModeControl), 1U),
+          static_cast<std::uint32_t>(EdramMode::kColorDepth)});
+    push({Pm4MakeType3Header(Pm4Opcode::kSetBinSelect, 2U), 0U, 0x00000004U});
+    // Disjoint bin_mask (0x1) -> skipped!
+    push({Pm4MakeType3Header(Pm4Opcode::kDrawIndxBin, 4U), 0U,
+          (3U << 16U) | static_cast<std::uint32_t>(PrimitiveType::kTriangleList), 0x00000001U, 0U});
+    // Matching bin_mask (0x4) -> dispatched!
+    push({Pm4MakeType3Header(Pm4Opcode::kDrawIndxBin, 4U), 0U,
+          (6U << 16U) | static_cast<std::uint32_t>(PrimitiveType::kTriangleList), 0x00000004U, 0U});
+    // Disjoint DRAW_INDX_2_BIN (0x2) -> skipped!
+    push({Pm4MakeType3Header(Pm4Opcode::kDrawIndx2Bin, 3U),
+          (3U << 16U) | static_cast<std::uint32_t>(PrimitiveType::kRectangleList), 0x00000002U,
+          0U});
+    // Matching DRAW_INDX_2_BIN (0x4) -> dispatched!
+    push({Pm4MakeType3Header(Pm4Opcode::kDrawIndx2Bin, 3U),
+          (4U << 16U) | static_cast<std::uint32_t>(PrimitiveType::kQuadList), 0x00000004U, 0U});
+
+    // 5. Full 64-dword retail VdSwap slot (16-dword PM4_XE_SWAP + 48 Type-2 NOPs) followed by
+    //    trailing PM4_EVENT_WRITE_SHD fence write — verifying exact IB alignment to end!
+    const auto swap_pkt = Pm4MakeXeSwapPacket(
+        0xE0240000U, 1280U, 720U,
+        {0x8A000002U, 0x01A31086U, 0x0059E4FFU, 0x00000C14U, 0x00000000U, 0x00000218U});
+    ib.insert(ib.end(), swap_pkt.begin(), swap_pkt.end());
+    ib.insert(ib.end(), pm4_xe_swap_retail_slot_dwords - pm4_xe_swap_packet_dwords,
+              pm4_type2_nop_word);
+    push({Pm4MakeType3Header(Pm4Opcode::kEventWriteShd, 3U), 0x00000003U,
+          (cond_phys + 8U) | static_cast<std::uint32_t>(Endian::k8in32), 0xCAFEBABEU});
+
+    WriteBufferWords(mem, ib_addr, ib);
+    REQUIRE(cp.ExecuteIndirectBuffer(ib_addr, static_cast<std::uint32_t>(ib.size())));
+
+    CHECK(cp.Stats().unknown_packets == 0U);
+    CHECK(cp.register_file().Read(Register::kScratchReg0) == 0x12345678U);
+    CHECK(cp.register_file().Read(Register::kScratchReg1) == 0U);
+    CHECK(cp.register_file().ReadFloat(alu_const_base) == Catch::Approx(3.5F));
+    CHECK(cp.Stats().draws_dispatched == 2U);
+    CHECK(cp.Stats().bin_predicated_draws_skipped == 2U);
+    const auto draws = backend.Draws();
+    REQUIRE(draws.size() == 2U);
+    CHECK(draws[0].index_count == 6U);
+    CHECK(draws[1].index_count == 4U);
+    CHECK(draws[1].primitive_type == PrimitiveType::kQuadList);
+    CHECK(cp.Stats().swaps_executed == 1U);
+    CHECK(mem.Read<std::uint32_t>(cond_mem + 8U) == 0xCAFEBABEU);
   }
 }
 

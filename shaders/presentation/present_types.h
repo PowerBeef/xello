@@ -44,6 +44,7 @@ inline constexpr std::uint32_t k_present_flag_src_rec709_to_p3 = 1U << 2U;
 inline constexpr std::uint32_t k_present_flag_dst_srgb_encode = 1U << 3U;
 inline constexpr std::uint32_t k_present_flag_edr_soft_clip = 1U << 4U;
 inline constexpr std::uint32_t k_present_flag_bgr10_xr_range = 1U << 5U;
+inline constexpr std::uint32_t k_present_flag_force_opaque_alpha = 1U << 6U;
 
 struct alignas(16) PresentBlitParams {
   std::uint32_t output_mode = k_present_output_sdr_passthrough;

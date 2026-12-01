@@ -115,6 +115,28 @@ bool SimplificationPass::Run(HIRModule& module, const CompilerOptions& /*options
             replacement = s1;
           }
           break;
+        case Opcode::kBitfieldExtract: {
+          const BitfieldImm bf = UnpackBitfieldImm(instr->src2.imm_u64);
+          if (bf.src_lsb == 0U && bf.dst_lsb == 0U && bf.width == TypeBitSize(instr->dest->type)) {
+            replacement = s1;
+          }
+          break;
+        }
+        case Opcode::kBitfieldInsert: {
+          const BitfieldImm bf = UnpackBitfieldImm(instr->src3.imm_u64);
+          if (bf.src_lsb == 0U && bf.dst_lsb == 0U && bf.width == TypeBitSize(instr->dest->type)) {
+            replacement = s2;
+          } else if (s1 == s2 && bf.src_lsb == bf.dst_lsb) {
+            replacement = s1;
+          } else if (s1->IsConstantZero()) {
+            const std::uint64_t imm = instr->src3.imm_u64;
+            instr->ReplaceOpcode(Opcode::kBitfieldExtract);
+            instr->SetSrc1(s2);
+            instr->src2.imm_u64 = imm;
+            changed = true;
+          }
+          break;
+        }
         case Opcode::kNeg:
           if (s1->def != nullptr && s1->def->opcode == Opcode::kNeg) {
             replacement = s1->def->src1.value;

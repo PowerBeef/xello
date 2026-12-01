@@ -330,7 +330,7 @@ TextureMipLayout CalculateTextureMipLayout(const TextureLayoutDesc& desc) noexce
   const std::uint32_t base_h =
       (desc.dimension == TextureDimension::k1D) ? 1U : std::max(1U, desc.height);
   std::uint32_t base_d = 1U;
-  if (desc.dimension == TextureDimension::k3D) {
+  if (desc.dimension == TextureDimension::k3D || desc.dimension == TextureDimension::k2D) {
     base_d = std::max(1U, desc.depth);
   } else if (desc.dimension == TextureDimension::kCube) {
     base_d = 6U;

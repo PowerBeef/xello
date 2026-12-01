@@ -55,6 +55,7 @@ constant uint kPresentFlagSrcRec709ToP3 = 1u << 2u;
 constant uint kPresentFlagDstSrgbEncode = 1u << 3u;
 constant uint kPresentFlagEdrSoftClip = 1u << 4u;
 constant uint kPresentFlagBgr10XrRange = 1u << 5u;
+constant uint kPresentFlagForceOpaqueAlpha = 1u << 6u;
 
 constant uint kOpticalFlowFlagInvertY = 1u << 0u;
 constant uint kOpticalFlowFlagClampMotion = 1u << 1u;
@@ -208,6 +209,8 @@ fragment float4 present_edr_fragment(PresentBlitVertexOut in [[stage_in]],
   if ((params.flags & kPresentFlagSrcRec709ToP3) != 0u) {
     rgb = rec709_linear_to_display_p3_linear(rgb);
   }
+  const float out_alpha =
+      ((params.flags & kPresentFlagForceOpaqueAlpha) != 0u) ? 1.0f : sample_rgba.a;
   if (params.output_mode == kPresentOutputEdrLinear) {
     const float paper_scale = (params.paper_white_scale > 0.0f) ? params.paper_white_scale : 1.0f;
     rgb *= paper_scale;
@@ -217,7 +220,7 @@ fragment float4 present_edr_fragment(PresentBlitVertexOut in [[stage_in]],
     if ((params.flags & kPresentFlagBgr10XrRange) != 0u) {
       rgb = clamp(rgb, float3(-0.75f), float3(1.25f));
     }
-    return float4(rgb, sample_rgba.a);
+    return float4(rgb, out_alpha);
   }
   if (params.output_mode == kPresentOutputSdrAces) {
     rgb = tonemap_aces_filmic(rgb);
@@ -229,7 +232,7 @@ fragment float4 present_edr_fragment(PresentBlitVertexOut in [[stage_in]],
   if ((params.flags & kPresentFlagDstSrgbEncode) != 0u) {
     rgb = linear_to_srgb(rgb);
   }
-  return float4(rgb, sample_rgba.a);
+  return float4(rgb, out_alpha);
 }
 
 kernel void present_research_optical_flow_stub(

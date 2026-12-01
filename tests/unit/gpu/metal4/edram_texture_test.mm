@@ -382,13 +382,13 @@ void ConfigureVfc(RegisterFile& regs, std::uint32_t slot, std::uint32_t phys_add
                  ((base_phys >> 12U) << 12U);
   // word 2: width-1 [0:12], height-1 [13:25]
   tfc.words[2] = ((width - 1U) & 0x1FFFU) | (((height - 1U) & 0x1FFFU) << 13U);
-  // word 3: swizzle [0:11]
-  tfc.words[3] = swizzle & 0xFFFU;
-  // word 4: mip_min [3:6], mip_max [7:10], mag [19:20], min [21:22], mip [23:24]
+  // word 3: swizzle [12:1], mag [20:19], min [22:21], mip [24:23]
   const std::uint32_t filt = point_filter ? 0U : 1U;
   const std::uint32_t mip_filt = (mip_max > 0U) ? 0U : 2U;
-  tfc.words[4] = ((mip_min & 0xFU) << 3U) | ((mip_max & 0xFU) << 7U) | (filt << 19U) |
-                 (filt << 21U) | (mip_filt << 23U);
+  tfc.words[3] =
+      PackTextureFetchSwizzle(swizzle) | (filt << 19U) | (filt << 21U) | (mip_filt << 23U);
+  // word 4: mip_min [5:2], mip_max [9:6]
+  tfc.words[4] = ((mip_min & 0xFU) << 2U) | ((mip_max & 0xFU) << 6U);
   // word 5: dimension=k2D (1) [9:10], packed_mips [11], mip_address [12:31]
   tfc.words[5] = (static_cast<std::uint32_t>(TextureDimension::k2D) << 9U) |
                  (packed_mips ? (1U << 11U) : 0U) | ((mip_phys >> 12U) << 12U);
@@ -1056,10 +1056,11 @@ TEST_CASE("Phase 5 Golden 3: 4x MSAA Custom Xenos Sample Positions", "[gpu][meta
 
   // Check individual Xenos sample positions on the half-covered boundary column x=20, y=24:
   // Sample 0 is at (20.25, 24.25) -> INSIDE (255), Sample 2 is at (20.75, 24.25) -> OUTSIDE (0)!
+  // RB_COPY resolves into authentic 32x32 tiled Xbox 360 guest RAM layout.
   const std::uint8_t* s0_ram = memory.TranslatePhysical(k_s0_phys);
   const std::uint8_t* s2_ram = memory.TranslatePhysical(k_s2_phys);
   const std::uint8_t* avg_ram = memory.TranslatePhysical(k_avg_phys);
-  const std::size_t edge_off = (24U * k_w + 20U) * 4U;
+  const std::size_t edge_off = static_cast<std::size_t>(TiledOffset2D(20U, 24U, k_w, 4U));
   CHECK(s0_ram[edge_off] == 255U);
   CHECK(s2_ram[edge_off] == 0U);
   CHECK(avg_ram[edge_off] >= 126U);
@@ -1069,6 +1070,7 @@ TEST_CASE("Phase 5 Golden 3: 4x MSAA Custom Xenos Sample Positions", "[gpu][meta
   const auto xenos_pos = GetXenosMsaaSamplePositions(MsaaSamples::k4X);
   REQUIRE(xenos_pos.size() == 4U);
   std::vector<float> ref_img(static_cast<std::size_t>(k_w) * k_h * 4U);
+  std::vector<std::uint8_t> untiled_avg(static_cast<std::size_t>(k_w) * k_h * 4U);
   for (std::uint32_t y = 0U; y < k_h; ++y) {
     for (std::uint32_t x = 0U; x < k_w; ++x) {
       float cov = 0.0F;
@@ -1084,10 +1086,11 @@ TEST_CASE("Phase 5 Golden 3: 4x MSAA Custom Xenos Sample Positions", "[gpu][meta
       ref_img[idx + 1U] = cov;
       ref_img[idx + 2U] = cov;
       ref_img[idx + 3U] = 1.0F;
+      const std::size_t src_off = static_cast<std::size_t>(TiledOffset2D(x, y, k_w, 4U));
+      std::memcpy(untiled_avg.data() + idx, avg_ram + src_off, 4U);
     }
   }
-  const auto got_img = Rgba8ToNormalizedFloat(
-      std::span<const std::uint8_t>(avg_ram, static_cast<std::size_t>(k_w) * k_h * 4U));
+  const auto got_img = Rgba8ToNormalizedFloat(untiled_avg);
   const double ssim = ComputeSsim(got_img, ref_img, k_w, k_h, 4U);
   std::cout << "[Phase5 Golden 3] 4x MSAA Custom Xenos Sample Positions SSIM = " << ssim << "\n";
   REQUIRE(ssim >= 0.998);
@@ -1223,9 +1226,11 @@ TEST_CASE("Phase 5 Golden 4: CTX1/DXT3A/BC5 Untile + minLOD + Dirty-Table CRC32 
           const auto rgba = CpuDecodeDxt3ATexel(w0, w1, lx, ly, false);
           const std::size_t idx =
               ((static_cast<std::size_t>(by * 4U + ly) * k_w) + (bx * 4U + lx)) * 4U;
-          for (std::uint32_t c = 0U; c < 4U; ++c) {
+          for (std::uint32_t c = 0U; c < 3U; ++c) {
             ref_dxt3a[idx + c] = rgba[c];
           }
+          // Display readback always forces opaque alpha (A = 1.0) matching Xbox 360 scanout.
+          ref_dxt3a[idx + 3U] = 1.0F;
         }
       }
       const std::uint32_t off = TiledOffset2D(bx, by, k_bw, 8U);
@@ -1714,8 +1719,9 @@ TEST_CASE("Phase 5 Coverage: TextureCache Dimensions/BC Formats + EdramManager M
     } else {
       tfc.words[2] = ((w - 1U) & 0x1FFFU) | (((h - 1U) & 0x1FFFU) << 13U);
     }
-    tfc.words[3] = 0x688U;
-    tfc.words[4] = (1U << 19U) | (1U << 21U) | (1U << 23U) | ((aniso & 7U) << 25U);
+    tfc.words[3] = PackTextureFetchSwizzle(0x688U) | (1U << 19U) | (1U << 21U) | (1U << 23U) |
+                   ((aniso & 7U) << 25U);
+    tfc.words[4] = 0U;
     tfc.words[5] = (static_cast<std::uint32_t>(dim) << 9U) | (1U << 0U);
     return tfc;
   };
@@ -2334,18 +2340,19 @@ TEST_CASE("Track 4 hardening: CRIT-04 view pool, CRIT-05 GPU-write CRC bypass, C
     CHECK(estats.depth_resolves_dispatched >= 1U);
     CHECK(estats.tile_resolves_dispatched >= 1U);
 
-    // Verify resolved depth at center pixel is non-zero (z ~= 0.5 in 20e4).
+    // Verify resolved depth at center pixel is non-zero (z ~= 0.5 in 20e4; 32x32 tiled RB_COPY).
+    const std::uint32_t center_tiled_idx = TiledBlockIndex2D(k_w / 2U, k_h / 2U, k_w, 4U);
     const auto* depth_words =
         reinterpret_cast<const std::uint32_t*>(memory.TranslatePhysical(k_depth_dst_phys));
     const std::uint32_t center_depth =
-        GpuEndianSwap32(depth_words[(k_h / 2U) * k_w + (k_w / 2U)], Endian::k8in32);
+        GpuEndianSwap32(depth_words[center_tiled_idx], Endian::k8in32);
     CHECK(center_depth != 0U);
 
     // Verify resolved color at center pixel carries the sampled green texture (CRIT-04 + CRIT-06)!
     const auto* color_words =
         reinterpret_cast<const std::uint32_t*>(memory.TranslatePhysical(k_color_dst_phys));
     const std::uint32_t center_color =
-        GpuEndianSwap32(color_words[(k_h / 2U) * k_w + (k_w / 2U)], Endian::k8in32);
+        GpuEndianSwap32(color_words[center_tiled_idx], Endian::k8in32);
     const std::uint32_t r = center_color & 0xFFU;
     const std::uint32_t g = (center_color >> 8U) & 0xFFU;
     const std::uint32_t b = (center_color >> 16U) & 0xFFU;

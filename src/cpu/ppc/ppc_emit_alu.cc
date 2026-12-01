@@ -32,6 +32,24 @@ inline constexpr std::uint64_t k_xenon_pvr = 0x00710500ULL;
   return b.ExtractBit(b.And(same_sign, sign_flipped), b.LoadConstantUint8(63U));
 }
 
+// PowerPC 2.02 MSR[SF]=0 (Xbox 360 32-bit mode): fixed-point carrying/extended add & sub
+// instructions write the full 64-bit GPR result, while XER.CA records the carry out of bit 32
+// (low 32-bit word). When XER.CA is dead, ContextPromotion + DCE eliminate these 32-bit ops.
+[[nodiscard]] hir::HIRValue* ComputeCarryAdd32(hir::HIRBuilder& b, hir::HIRValue* lhs64,
+                                               hir::HIRValue* rhs32) {
+  return b.DidCarry(b.Add(b.Truncate(lhs64, hir::TypeName::kInt32), rhs32));
+}
+
+[[nodiscard]] hir::HIRValue* ComputeCarrySub32(hir::HIRBuilder& b, hir::HIRValue* lhs32,
+                                               hir::HIRValue* rhs64) {
+  return b.DidCarry(b.Sub(lhs32, b.Truncate(rhs64, hir::TypeName::kInt32)));
+}
+
+[[nodiscard]] hir::HIRValue* ComputeCarryAddWithCarry32(hir::HIRBuilder& b, hir::HIRValue* lhs64,
+                                                        hir::HIRValue* rhs32, hir::HIRValue* ca) {
+  return b.DidCarry(b.AddWithCarry(b.Truncate(lhs64, hir::TypeName::kInt32), rhs32, ca));
+}
+
 void EmitCompare(PpcEmitContext& ctx, std::uint32_t bf, hir::HIRValue* lhs, hir::HIRValue* rhs,
                  bool is_unsigned) {
   auto& b = ctx.Builder();
@@ -81,34 +99,73 @@ void EmitCrLogical(PpcEmitContext& ctx, const DecodedInstr& instr) {
 
 void EmitRotate32(PpcEmitContext& ctx, const DecodedInstr& instr) {
   auto& b = ctx.Builder();
-  hir::HIRValue* rs32 = b.Truncate(ctx.LoadGpr(instr.rs), hir::TypeName::kInt32);
-  hir::HIRValue* rot32 = nullptr;
-  if (instr.opcode == PpcOpcode::kRlwnm) {
-    hir::HIRValue* sh =
-        b.And(b.Truncate(ctx.LoadGpr(instr.rb), hir::TypeName::kInt8), b.LoadConstantUint8(31U));
-    rot32 = b.RotateLeft(rs32, sh);
-  } else if (instr.sh == 0U) {
-    rot32 = rs32;
-  } else {
-    rot32 = b.RotateLeft(rs32, b.LoadConstantUint8(instr.sh));
-  }
-
+  hir::HIRValue* rs64 = ctx.LoadGpr(instr.rs);
   const std::uint64_t mask64 = PpcMask64(instr.mb + 32U, instr.me + 32U);
-  hir::HIRValue* rot_wide = nullptr;
-  if (instr.mb <= instr.me) {
-    // Mask lies purely within low 32 bits -> upper 32 bits of (r & m) are always 0.
-    rot_wide = b.ZeroExtend(rot32, hir::TypeName::kInt64);
-  } else {
-    // Wrapping 32-bit mask sets upper 32 bits too; PPC replicates rot32 into both halves.
-    hir::HIRValue* lo = b.ZeroExtend(rot32, hir::TypeName::kInt64);
-    rot_wide = b.Or(b.Shl(lo, b.LoadConstantUint8(32U)), lo);
+  hir::HIRValue* res = nullptr;
+
+  if (instr.opcode != PpcOpcode::kRlwnm && instr.mb <= instr.me) {
+    // Non-wrapping 32-bit mask: destination bits lie strictly in [0..31]; for rlwinm upper 32 bits
+    // [63:32] are always 0, while for rlwimi upper 32 bits of rA are preserved unchanged.
+    const std::uint32_t dst_lsb = 31U - instr.me;
+    const std::uint32_t width = (instr.me - instr.mb) + 1U;
+    const std::uint32_t src_lsb = (dst_lsb + 32U - instr.sh) & 31U;
+    const bool single_bfm_eligible = (src_lsb + width <= 32U) && (dst_lsb == 0U || src_lsb == 0U);
+
+    if (instr.opcode == PpcOpcode::kRlwinm) {
+      if (instr.sh == 0U) {
+        // Pure contiguous 32-bit mask -> single 64-bit kAnd (also preserves address-range info).
+        res = b.And(rs64, b.LoadConstantUint64(mask64));
+      } else if (single_bfm_eligible) {
+        // Single ARM64 UBFM (UBFX / UBFIZ / LSL / LSR) directly on i64!
+        res =
+            b.BitfieldExtract(rs64, static_cast<std::uint8_t>(src_lsb),
+                              static_cast<std::uint8_t>(dst_lsb), static_cast<std::uint8_t>(width));
+      }
+    } else if (instr.opcode == PpcOpcode::kRlwimi) {
+      if (single_bfm_eligible) {
+        // Single 64-bit ARM64 BFM (BFI / BFXIL) inserts strictly into [0..31] and preserves
+        // rA[63:32] bit-for-bit per PPC64 semantics.
+        res =
+            b.BitfieldInsert(ctx.LoadGpr(instr.ra), rs64, static_cast<std::uint8_t>(src_lsb),
+                             static_cast<std::uint8_t>(dst_lsb), static_cast<std::uint8_t>(width));
+      } else if (instr.sh == 0U) {
+        // Zero-rotate non-wrapping insert with dst_lsb == src_lsb > 0: avoid rotate + zero-extend.
+        hir::HIRValue* masked = b.And(rs64, b.LoadConstantUint64(mask64));
+        hir::HIRValue* kept = b.And(ctx.LoadGpr(instr.ra), b.LoadConstantUint64(~mask64));
+        res = b.Or(masked, kept);
+      }
+    }
   }
 
-  hir::HIRValue* masked = b.And(rot_wide, b.LoadConstantUint64(mask64));
-  hir::HIRValue* res = masked;
-  if (instr.opcode == PpcOpcode::kRlwimi) {
-    hir::HIRValue* kept = b.And(ctx.LoadGpr(instr.ra), b.LoadConstantUint64(~mask64));
-    res = b.Or(masked, kept);
+  if (res == nullptr) {
+    hir::HIRValue* rs32 = b.Truncate(rs64, hir::TypeName::kInt32);
+    hir::HIRValue* rot32 = nullptr;
+    if (instr.opcode == PpcOpcode::kRlwnm) {
+      hir::HIRValue* sh =
+          b.And(b.Truncate(ctx.LoadGpr(instr.rb), hir::TypeName::kInt8), b.LoadConstantUint8(31U));
+      rot32 = b.RotateLeft(rs32, sh);
+    } else if (instr.sh == 0U) {
+      rot32 = rs32;
+    } else {
+      rot32 = b.RotateLeft(rs32, b.LoadConstantUint8(instr.sh));
+    }
+
+    hir::HIRValue* rot_wide = nullptr;
+    if (instr.mb <= instr.me) {
+      // Mask lies purely within low 32 bits -> upper 32 bits of (r & m) are always 0.
+      rot_wide = b.ZeroExtend(rot32, hir::TypeName::kInt64);
+    } else {
+      // Wrapping 32-bit mask sets upper 32 bits too; PPC replicates rot32 into both halves.
+      hir::HIRValue* lo = b.ZeroExtend(rot32, hir::TypeName::kInt64);
+      rot_wide = b.Or(b.Shl(lo, b.LoadConstantUint8(32U)), lo);
+    }
+
+    hir::HIRValue* masked = b.And(rot_wide, b.LoadConstantUint64(mask64));
+    res = masked;
+    if (instr.opcode == PpcOpcode::kRlwimi) {
+      hir::HIRValue* kept = b.And(ctx.LoadGpr(instr.ra), b.LoadConstantUint64(~mask64));
+      res = b.Or(masked, kept);
+    }
   }
 
   ctx.StoreGpr(instr.ra, res);
@@ -121,46 +178,84 @@ void EmitRotate64(PpcEmitContext& ctx, const DecodedInstr& instr) {
   auto& b = ctx.Builder();
   hir::HIRValue* rs = ctx.LoadGpr(instr.rs);
 
-  hir::HIRValue* rot = nullptr;
-  std::uint64_t mask = 0ULL;
-  switch (instr.opcode) {
-    case PpcOpcode::kRldicl:
-      rot = (instr.sh == 0U) ? rs : b.RotateLeft(rs, b.LoadConstantUint8(instr.sh));
-      mask = PpcMask64(instr.mb, 63U);
-      break;
-    case PpcOpcode::kRldicr:
-      rot = (instr.sh == 0U) ? rs : b.RotateLeft(rs, b.LoadConstantUint8(instr.sh));
-      mask = PpcMask64(0U, instr.me);
-      break;
-    case PpcOpcode::kRldic:
-    case PpcOpcode::kRldimi:
-      rot = (instr.sh == 0U) ? rs : b.RotateLeft(rs, b.LoadConstantUint8(instr.sh));
-      mask = PpcMask64(instr.mb, 63U - instr.sh);
-      break;
-    case PpcOpcode::kRldcl: {
-      hir::HIRValue* sh =
-          b.And(b.Truncate(ctx.LoadGpr(instr.rb), hir::TypeName::kInt8), b.LoadConstantUint8(63U));
-      rot = b.RotateLeft(rs, sh);
-      mask = PpcMask64(instr.mb, 63U);
-      break;
+  if (instr.opcode == PpcOpcode::kRldicl || instr.opcode == PpcOpcode::kRldicr ||
+      instr.opcode == PpcOpcode::kRldic || instr.opcode == PpcOpcode::kRldimi) {
+    const std::uint32_t sh = instr.sh;
+    std::uint32_t mb = 0U;
+    std::uint32_t me = 63U;
+    switch (instr.opcode) {
+      case PpcOpcode::kRldicl:
+        mb = instr.mb;
+        me = 63U;
+        break;
+      case PpcOpcode::kRldicr:
+        mb = 0U;
+        me = instr.me;
+        break;
+      case PpcOpcode::kRldic:
+      case PpcOpcode::kRldimi:
+        mb = instr.mb;
+        me = 63U - sh;
+        break;
+      default:
+        break;
     }
-    case PpcOpcode::kRldcr: {
-      hir::HIRValue* sh =
-          b.And(b.Truncate(ctx.LoadGpr(instr.rb), hir::TypeName::kInt8), b.LoadConstantUint8(63U));
-      rot = b.RotateLeft(rs, sh);
-      mask = PpcMask64(0U, instr.me);
-      break;
+
+    const std::uint64_t mask = PpcMask64(mb, me);
+    hir::HIRValue* res = nullptr;
+
+    if (mb <= me) {
+      const std::uint32_t dst_lsb = 63U - me;
+      const std::uint32_t width = (me - mb) + 1U;
+      const std::uint32_t src_lsb = (dst_lsb + 64U - sh) & 63U;
+      const bool single_bfm_eligible = (src_lsb + width <= 64U) && (dst_lsb == 0U || src_lsb == 0U);
+
+      if (instr.opcode == PpcOpcode::kRldimi) {
+        if (sh == 0U && mb == 0U) {
+          res = rs;
+        } else if (single_bfm_eligible) {
+          res = b.BitfieldInsert(ctx.LoadGpr(instr.ra), rs, static_cast<std::uint8_t>(src_lsb),
+                                 static_cast<std::uint8_t>(dst_lsb),
+                                 static_cast<std::uint8_t>(width));
+        }
+      } else {
+        if (sh == 0U) {
+          res = (mask == ~0ULL) ? rs : b.And(rs, b.LoadConstantUint64(mask));
+        } else if (single_bfm_eligible) {
+          res = b.BitfieldExtract(rs, static_cast<std::uint8_t>(src_lsb),
+                                  static_cast<std::uint8_t>(dst_lsb),
+                                  static_cast<std::uint8_t>(width));
+        }
+      }
     }
-    default:
-      return;
+
+    if (res == nullptr) {
+      hir::HIRValue* rot = (sh == 0U) ? rs : b.RotateLeft(rs, b.LoadConstantUint8(sh));
+      hir::HIRValue* masked = (mask == ~0ULL) ? rot : b.And(rot, b.LoadConstantUint64(mask));
+      res = masked;
+      if (instr.opcode == PpcOpcode::kRldimi) {
+        hir::HIRValue* kept = b.And(ctx.LoadGpr(instr.ra), b.LoadConstantUint64(~mask));
+        res = b.Or(masked, kept);
+      }
+    }
+
+    ctx.StoreGpr(instr.ra, res);
+    if (instr.rc_bit) {
+      ctx.UpdateCr0(res);
+    }
+    return;
   }
 
-  hir::HIRValue* masked = b.And(rot, b.LoadConstantUint64(mask));
-  hir::HIRValue* res = masked;
-  if (instr.opcode == PpcOpcode::kRldimi) {
-    hir::HIRValue* kept = b.And(ctx.LoadGpr(instr.ra), b.LoadConstantUint64(~mask));
-    res = b.Or(masked, kept);
+  if (instr.opcode != PpcOpcode::kRldcl && instr.opcode != PpcOpcode::kRldcr) {
+    return;
   }
+
+  hir::HIRValue* sh =
+      b.And(b.Truncate(ctx.LoadGpr(instr.rb), hir::TypeName::kInt8), b.LoadConstantUint8(63U));
+  hir::HIRValue* rot = b.RotateLeft(rs, sh);
+  const std::uint64_t mask =
+      (instr.opcode == PpcOpcode::kRldcl) ? PpcMask64(instr.mb, 63U) : PpcMask64(0U, instr.me);
+  hir::HIRValue* res = b.And(rot, b.LoadConstantUint64(mask));
 
   ctx.StoreGpr(instr.ra, res);
   if (instr.rc_bit) {
@@ -318,7 +413,7 @@ bool EmitAluInstruction(PpcEmitContext& ctx, const DecodedInstr& instr) {
       hir::HIRValue* a = ctx.LoadGpr(instr.ra);
       hir::HIRValue* imm = b.LoadConstantInt64(instr.simm);
       hir::HIRValue* res = b.Add(a, imm);
-      ctx.StoreXerCa(b.DidCarry(res));
+      ctx.StoreXerCa(ComputeCarryAdd32(b, a, b.LoadConstantInt32(instr.simm)));
       ctx.StoreGpr(instr.rd, res);
       if (instr.rc_bit) {
         ctx.UpdateCr0(res);
@@ -328,9 +423,9 @@ bool EmitAluInstruction(PpcEmitContext& ctx, const DecodedInstr& instr) {
     case PpcOpcode::kSubfic: {
       hir::HIRValue* a = ctx.LoadGpr(instr.ra);
       hir::HIRValue* imm = b.LoadConstantInt64(instr.simm);
-      // PPC subfic: (~a) + imm + 1 == imm - a, CA = (imm >=u a) == DidCarry(Sub(imm, a)).
+      // PPC subfic: (~a) + imm + 1 == imm - a; in MSR[SF]=0, CA = (imm32 >=u a32).
       hir::HIRValue* res = b.Sub(imm, a);
-      ctx.StoreXerCa(b.DidCarry(res));
+      ctx.StoreXerCa(ComputeCarrySub32(b, b.LoadConstantInt32(instr.simm), a));
       ctx.StoreGpr(instr.rd, res);
       return true;
     }
@@ -358,7 +453,7 @@ bool EmitAluInstruction(PpcEmitContext& ctx, const DecodedInstr& instr) {
       hir::HIRValue* a = ctx.LoadGpr(instr.ra);
       hir::HIRValue* rhs = ctx.LoadGpr(instr.rb);
       hir::HIRValue* res = b.Add(a, rhs);
-      ctx.StoreXerCa(b.DidCarry(res));
+      ctx.StoreXerCa(ComputeCarryAdd32(b, a, b.Truncate(rhs, hir::TypeName::kInt32)));
       ctx.StoreGpr(instr.rd, res);
       if (instr.oe_bit) {
         ctx.UpdateXerOv(ComputeSignedAddOverflow64(b, a, rhs, res));
@@ -373,7 +468,7 @@ bool EmitAluInstruction(PpcEmitContext& ctx, const DecodedInstr& instr) {
       hir::HIRValue* rhs = ctx.LoadGpr(instr.rb);
       hir::HIRValue* ca = ctx.LoadXerCa();
       hir::HIRValue* res = b.AddWithCarry(a, rhs, ca);
-      ctx.StoreXerCa(b.DidCarry(res));
+      ctx.StoreXerCa(ComputeCarryAddWithCarry32(b, a, b.Truncate(rhs, hir::TypeName::kInt32), ca));
       ctx.StoreGpr(instr.rd, res);
       if (instr.oe_bit) {
         ctx.UpdateXerOv(ComputeSignedAddOverflow64(b, a, rhs, res));
@@ -388,7 +483,7 @@ bool EmitAluInstruction(PpcEmitContext& ctx, const DecodedInstr& instr) {
       hir::HIRValue* neg1 = b.LoadConstantInt64(-1);
       hir::HIRValue* ca = ctx.LoadXerCa();
       hir::HIRValue* res = b.AddWithCarry(a, neg1, ca);
-      ctx.StoreXerCa(b.DidCarry(res));
+      ctx.StoreXerCa(ComputeCarryAddWithCarry32(b, a, b.LoadConstantInt32(-1), ca));
       ctx.StoreGpr(instr.rd, res);
       if (instr.oe_bit) {
         ctx.UpdateXerOv(ComputeSignedAddOverflow64(b, a, neg1, res));
@@ -403,7 +498,7 @@ bool EmitAluInstruction(PpcEmitContext& ctx, const DecodedInstr& instr) {
       hir::HIRValue* zero = b.LoadConstantUint64(0ULL);
       hir::HIRValue* ca = ctx.LoadXerCa();
       hir::HIRValue* res = b.AddWithCarry(a, zero, ca);
-      ctx.StoreXerCa(b.DidCarry(res));
+      ctx.StoreXerCa(ComputeCarryAddWithCarry32(b, a, b.LoadConstantUint32(0U), ca));
       ctx.StoreGpr(instr.rd, res);
       if (instr.oe_bit) {
         ctx.UpdateXerOv(ComputeSignedAddOverflow64(b, a, zero, res));
@@ -430,7 +525,7 @@ bool EmitAluInstruction(PpcEmitContext& ctx, const DecodedInstr& instr) {
       hir::HIRValue* a = ctx.LoadGpr(instr.ra);
       hir::HIRValue* rhs = ctx.LoadGpr(instr.rb);
       hir::HIRValue* res = b.Sub(rhs, a);
-      ctx.StoreXerCa(b.DidCarry(res));
+      ctx.StoreXerCa(ComputeCarrySub32(b, b.Truncate(rhs, hir::TypeName::kInt32), a));
       ctx.StoreGpr(instr.rd, res);
       if (instr.oe_bit) {
         ctx.UpdateXerOv(ComputeSignedAddOverflow64(b, b.Not(a), rhs, res));
@@ -445,7 +540,8 @@ bool EmitAluInstruction(PpcEmitContext& ctx, const DecodedInstr& instr) {
       hir::HIRValue* rhs = ctx.LoadGpr(instr.rb);
       hir::HIRValue* ca = ctx.LoadXerCa();
       hir::HIRValue* res = b.AddWithCarry(not_a, rhs, ca);
-      ctx.StoreXerCa(b.DidCarry(res));
+      ctx.StoreXerCa(
+          ComputeCarryAddWithCarry32(b, not_a, b.Truncate(rhs, hir::TypeName::kInt32), ca));
       ctx.StoreGpr(instr.rd, res);
       if (instr.oe_bit) {
         ctx.UpdateXerOv(ComputeSignedAddOverflow64(b, not_a, rhs, res));
@@ -460,7 +556,7 @@ bool EmitAluInstruction(PpcEmitContext& ctx, const DecodedInstr& instr) {
       hir::HIRValue* neg1 = b.LoadConstantInt64(-1);
       hir::HIRValue* ca = ctx.LoadXerCa();
       hir::HIRValue* res = b.AddWithCarry(not_a, neg1, ca);
-      ctx.StoreXerCa(b.DidCarry(res));
+      ctx.StoreXerCa(ComputeCarryAddWithCarry32(b, not_a, b.LoadConstantInt32(-1), ca));
       ctx.StoreGpr(instr.rd, res);
       if (instr.oe_bit) {
         ctx.UpdateXerOv(ComputeSignedAddOverflow64(b, not_a, neg1, res));
@@ -475,7 +571,7 @@ bool EmitAluInstruction(PpcEmitContext& ctx, const DecodedInstr& instr) {
       hir::HIRValue* zero = b.LoadConstantUint64(0ULL);
       hir::HIRValue* ca = ctx.LoadXerCa();
       hir::HIRValue* res = b.AddWithCarry(not_a, zero, ca);
-      ctx.StoreXerCa(b.DidCarry(res));
+      ctx.StoreXerCa(ComputeCarryAddWithCarry32(b, not_a, b.LoadConstantUint32(0U), ca));
       ctx.StoreGpr(instr.rd, res);
       if (instr.oe_bit) {
         ctx.UpdateXerOv(ComputeSignedAddOverflow64(b, not_a, zero, res));

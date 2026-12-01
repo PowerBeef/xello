@@ -107,6 +107,10 @@ class HIRBuilder {
   [[nodiscard]] HIRValue* DidSaturate(HIRValue* producer);
   [[nodiscard]] HIRValue* ExtractBit(HIRValue* value, HIRValue* bit_index);
   [[nodiscard]] HIRValue* SetBit(HIRValue* value, HIRValue* bit_index, HIRValue* bit_value);
+  [[nodiscard]] HIRValue* BitfieldExtract(HIRValue* src, std::uint8_t src_lsb, std::uint8_t dst_lsb,
+                                          std::uint8_t width);
+  [[nodiscard]] HIRValue* BitfieldInsert(HIRValue* dst_base, HIRValue* src, std::uint8_t src_lsb,
+                                         std::uint8_t dst_lsb, std::uint8_t width);
 
   // Scalar FPU
   [[nodiscard]] HIRValue* FpAdd(HIRValue* lhs, HIRValue* rhs);
@@ -212,6 +216,12 @@ class HIRBuilder {
                                     MemFlags flags = MemFlags::kNone);
   [[nodiscard]] HIRValue* AtomicExchange(HIRValue* guest_addr, HIRValue* desired,
                                          MemFlags flags = MemFlags::kNone);
+  [[nodiscard]] HIRValue* AtomicOr(HIRValue* guest_addr, HIRValue* mask,
+                                   MemFlags flags = MemFlags::kNone);
+  [[nodiscard]] HIRValue* AtomicAnd(HIRValue* guest_addr, HIRValue* mask,
+                                    MemFlags flags = MemFlags::kNone);
+  [[nodiscard]] HIRValue* AtomicXor(HIRValue* guest_addr, HIRValue* mask,
+                                    MemFlags flags = MemFlags::kNone);
   void Fence(FenceKind kind);
   [[nodiscard]] HIRValue* LoadClock();
 

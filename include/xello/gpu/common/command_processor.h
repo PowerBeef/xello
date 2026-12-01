@@ -245,6 +245,8 @@ class CommandProcessor {
   void ExecuteImLoadImmediate(std::span<const std::uint32_t> payload);
   void ExecuteDrawIndx(std::span<const std::uint32_t> payload);
   void ExecuteDrawIndx2(std::span<const std::uint32_t> payload);
+  void ExecuteDrawIndxBin(std::span<const std::uint32_t> payload);
+  void ExecuteDrawIndx2Bin(std::span<const std::uint32_t> payload);
   void ExecuteXeSwap(std::span<const std::uint32_t> payload);
 
   void DispatchDrawOrResolve(const DrawCallInfo& draw_info);
@@ -289,6 +291,7 @@ class CommandProcessor {
   // Reusable scratch buffers (zero per-packet / per-IB heap churn in steady state).
   std::vector<std::uint32_t> packet_scratch_;
   std::vector<std::uint32_t> shader_scratch_;
+  std::vector<std::uint32_t> bin_draw_scratch_;
   std::array<std::vector<std::uint32_t>, max_indirect_buffer_depth> ib_scratch_{};
 
   mutable std::mutex stats_mutex_;

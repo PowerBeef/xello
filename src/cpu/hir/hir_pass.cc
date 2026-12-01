@@ -5,28 +5,54 @@
 
 #include "xello/base/cvar.h"
 
+#include <atomic>
+#include <memory>
+#include <mutex>
+#include <vector>
+
 namespace xello::cpu::hir {
 
 namespace {
 
-constexpr std::string_view k_store_all_context_cvar = "cpu.store_all_context_values";
+// Lock-free cached handle for `cpu.store_all_context_values` (M-8).
+// RegisterHirCVars() registers (or re-registers after ResetForTesting) and publishes
+// the active handle pointer with release semantics; CompilerOptions::FromCVars() performs
+// only an acquire pointer load + relaxed bool load (zero locks / zero allocations per JIT compile).
+struct CachedHirCVars {
+  std::mutex reg_mutex;
+  std::vector<std::unique_ptr<xello::base::CVar<bool>>> owned_handles;
+  std::atomic<const xello::base::CVar<bool>*> store_all_context{nullptr};
+};
+
+[[nodiscard]] CachedHirCVars& HirCVarCache() {
+  static CachedHirCVars cache;
+  return cache;
+}
 
 }  // namespace
 
 void RegisterHirCVars() {
-  auto& registry = xello::base::CVarRegistry::Instance();
-  if (!registry.Find(k_store_all_context_cvar).has_value()) {
-    (void)registry.Register<bool>(
-        "cpu", "store_all_context_values", false,
-        "Disable HIR ContextPromotionPass so every guest context store writes directly to memory.");
-  }
+  auto handle = xello::base::CVarRegistry::Instance().Register<bool>(
+      "cpu", "store_all_context_values", false,
+      "Disable HIR ContextPromotionPass so every guest context store writes directly to memory.");
+  auto& cache = HirCVarCache();
+  std::scoped_lock lock(cache.reg_mutex);
+  auto slot = std::make_unique<xello::base::CVar<bool>>(std::move(handle));
+  const xello::base::CVar<bool>* ptr = slot.get();
+  cache.owned_handles.push_back(std::move(slot));
+  cache.store_all_context.store(ptr, std::memory_order_release);
 }
 
 CompilerOptions CompilerOptions::FromCVars() {
   CompilerOptions opts;
-  const auto val = xello::base::CVarRegistry::Instance().Get<bool>(k_store_all_context_cvar);
-  if (val.has_value()) {
-    opts.store_all_context_values = *val;
+  const xello::base::CVar<bool>* handle =
+      HirCVarCache().store_all_context.load(std::memory_order_acquire);
+  if (handle == nullptr) {
+    RegisterHirCVars();
+    handle = HirCVarCache().store_all_context.load(std::memory_order_acquire);
+  }
+  if (handle != nullptr && handle->IsValid()) {
+    opts.store_all_context_values = handle->Get();
   }
   return opts;
 }
@@ -48,6 +74,9 @@ void PassManager::AddDefaultPipeline(const CompilerOptions& options) {
   }
   if (options.enable_value_reduction) {
     AddPass<ValueReductionPass>();
+  }
+  if (options.enable_cr_bit_folding) {
+    AddPass<CrBitAndBranchFoldingPass>();
   }
   if (options.enable_dead_code_elimination) {
     AddPass<DeadCodeEliminationPass>();

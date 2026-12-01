@@ -33,7 +33,8 @@ enum class DecodeMode : std::uint8_t {
   kComputeConvert = 5U,      // Packed/exotic/eDRAM/depth/YUV formats needing compute conversion
 };
 
-// Xenos 3-bit texture channel swizzle encoding (matches SQ_TEX fetch constant word 3 [0..11]).
+// Xenos 3-bit texture channel swizzle encoding (matches SQ_TEX_3 word 3 bits [12:1], shifted down
+// to a 12-bit word via TextureFetchConstant::swizzle()).
 enum class SwizzleChannel : std::uint8_t {
   kRed = 0U,
   kGreen = 1U,

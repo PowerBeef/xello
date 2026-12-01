@@ -487,30 +487,30 @@ void SeedDefaultXConfig(std::unordered_map<std::uint32_t, std::vector<std::uint8
   put_be32(0x0002U, 0x000BU, 0x00000001U);  // AV_PACK = HDMI
   put_be32(0x0002U, 0x000EU, 103U);         // LOCALE = US
 
-  // Category 0x0003: XCONFIG_USER_CATEGORY (authentic Xbox 360 retail setting IDs)
-  put_be32(0x0003U, 0x0001U, 0x00000000U);                               // TIME_ZONE_BIAS = UTC
-  map[(0x0003U << 16U) | 0x0002U] = std::vector<std::uint8_t>(32U, 0U);  // TIME_ZONE_STD_NAME
-  map[(0x0003U << 16U) | 0x0003U] = std::vector<std::uint8_t>(32U, 0U);  // TIME_ZONE_DLT_NAME
-  map[(0x0003U << 16U) | 0x0004U] = std::vector<std::uint8_t>(16U, 0U);  // TIME_ZONE_STD_DATE
-  map[(0x0003U << 16U) | 0x0005U] = std::vector<std::uint8_t>(16U, 0U);  // TIME_ZONE_DLT_DATE
-  put_be32(0x0003U, 0x0006U, 0x00000000U);                               // TIME_ZONE_STD_BIAS
-  put_be32(0x0003U, 0x0007U, 0x00000000U);                               // TIME_ZONE_DLT_BIAS
-  put_be32(0x0003U, 0x0008U, 0x00000001U);                               // LANGUAGE = English (1)
-  put_be32(0x0003U, 0x0009U, 0x00040000U);                               // VIDEO_FLAGS = HD 720p
-  put_be32(0x0003U, 0x000AU, 0x00010001U);  // AUDIO_FLAGS = Surround+AC3
-  put_be32(0x0003U, 0x000BU, 0x00000000U);  // RETAIL_FLAGS
-  put_bytes(0x0003U, 0x000CU, {103U});      // COUNTRY = US (103)
-  put_be32(0x0003U, 0x000DU, 0x00000000U);  // AV_COMPONENT_SCREENSZ
-  put_be32(0x0003U, 0x000EU, 0x00000000U);  // AV_VGA_SCREENSZ
-  put_be32(0x0003U, 0x000FU, 0x00000000U);  // AV_COMPONENT_SETTINGS
-  put_be32(0x0003U, 0x0010U, 0x00000000U);  // AV_VGA_SETTINGS
-  put_be32(0x0003U, 0x0011U, 0x00000000U);  // AV_HDMI_SETTINGS
-  put_be32(0x0003U, 0x0012U, 0x00000000U);  // AV_SVIDEO_SETTINGS
-  put_be32(0x0003U, 0x0013U, 0x00000000U);  // PC_FLAGS
-  put_be32(0x0003U, 0x0014U, 0x00000000U);  // ARCADE_FLAGS
-  put_be32(0x0003U, 0x0015U, 0x00000000U);  // PC_GAME
-  put_be32(0x0003U, 0x0016U, 0x00000000U);  // PC_MOVIE
-  put_be32(0x0003U, 0x0017U, 0x00000000U);  // PC_TV
+  // Category 0x0003: XCONFIG_USER_CATEGORY (authentic Xbox 360 retail setting IDs & widths)
+  put_be32(0x0003U, 0x0001U, 0x00000000U);  // TIME_ZONE_BIAS = UTC
+  put_be32(0x0003U, 0x0002U, 0x00000000U);  // TIME_ZONE_STD_NAME (4-byte packed ID)
+  put_be32(0x0003U, 0x0003U, 0x00000000U);  // TIME_ZONE_DLT_NAME (4-byte packed ID)
+  put_be32(0x0003U, 0x0004U, 0x00000000U);  // TIME_ZONE_STD_DATE (4-byte packed date)
+  put_be32(0x0003U, 0x0005U, 0x00000000U);  // TIME_ZONE_DLT_DATE (4-byte packed date)
+  put_be32(0x0003U, 0x0006U, 0x00000000U);  // TIME_ZONE_STD_BIAS
+  put_be32(0x0003U, 0x0007U, 0x00000000U);  // TIME_ZONE_DLT_BIAS
+  put_be32(0x0003U, 0x0008U, 0x00000000U);  // TIME_ZONE_FLAGS
+  put_be32(0x0003U, 0x0009U, 0x00000001U);  // LANGUAGE = English (1)
+  put_be32(0x0003U, 0x000AU, 0x00040000U);  // VIDEO_FLAGS = HD 720p
+  put_be32(0x0003U, 0x000BU, 0x00010001U);  // AUDIO_FLAGS = Surround+AC3
+  put_be32(0x0003U, 0x000CU, 0x00000000U);  // RETAIL_FLAGS
+  put_be32(0x0003U, 0x000DU, 0x00000000U);  // DEVKIT_FLAGS
+  put_bytes(0x0003U, 0x000EU, {103U});      // COUNTRY = US (103, 1 byte)
+  put_be32(0x0003U, 0x000FU, 0x00000000U);  // PC_FLAGS
+  put_be32(0x0003U, 0x0010U, 0x00000000U);  // ARCADE_FLAGS
+  put_be32(0x0003U, 0x0011U, 0x00000000U);  // AV_COMPONENT_SCREENSZ
+  put_be32(0x0003U, 0x0012U, 0x00000000U);  // AV_VGA_SCREENSZ
+  put_be32(0x0003U, 0x0013U, 0x00000000U);  // AV_COMPONENT_SETTINGS
+  put_be32(0x0003U, 0x0014U, 0x00000000U);  // AV_VGA_SETTINGS
+  put_be32(0x0003U, 0x0015U, 0x00000000U);  // AV_HDMI_SETTINGS
+  put_be32(0x0003U, 0x0016U, 0x00000000U);  // PC_GAME
+  put_be32(0x0003U, 0x0017U, 0x00000000U);  // PC_MOVIE
   put_be32(0x0003U, 0x0018U, 103U);         // LOCALE = US
 }
 

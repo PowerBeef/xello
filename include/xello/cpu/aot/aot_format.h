@@ -37,6 +37,7 @@ inline constexpr std::uint64_t afp = 1ULL << 5U;
 inline constexpr std::uint64_t cssc = 1ULL << 6U;
 inline constexpr std::uint64_t bti = 1ULL << 7U;
 inline constexpr std::uint64_t dczid_prohibited = 1ULL << 8U;
+inline constexpr std::uint64_t rpres = 1ULL << 9U;
 inline constexpr std::uint32_t dczid_bs_shift = 12U;
 inline constexpr std::uint64_t dczid_bs_mask = 0xFULL << dczid_bs_shift;
 }  // namespace cpu_mask_bits

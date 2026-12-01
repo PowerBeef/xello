@@ -39,6 +39,47 @@ bool A64Emitter::EmitCtrlInstr(const hir::HIRInstr* instr) {
         return false;
       }
       Label& dst_label = LabelForBlock(target->block);
+
+      // CPU-OPT-5: Single-instruction TBNZ / TBZ when consuming a single-use constant kExtractBit!
+      if (const hir::HIRInstr* eb = FindFusedExtractBit(instr); eb != nullptr) {
+        const hir::HIRValue* src = eb->src1.value;
+        const auto bit = static_cast<std::uint32_t>(eb->src2.value->ConstantMaskedUint64());
+        if (src->type == hir::TypeName::kInt64) {
+          const XReg s = LoadGpr64(src, cg.x16);
+          if (use_long_tbz_branches_) {
+            Label skip;
+            if (op == hir::Opcode::kBranchTrue) {
+              cg.tbz(s, bit, skip);
+            } else {
+              cg.tbnz(s, bit, skip);
+            }
+            cg.b(dst_label);
+            cg.L(skip);
+          } else if (op == hir::Opcode::kBranchTrue) {
+            cg.tbnz(s, bit, dst_label);
+          } else {
+            cg.tbz(s, bit, dst_label);
+          }
+        } else {
+          const WReg s = LoadGpr32(src, cg.w16);
+          if (use_long_tbz_branches_) {
+            Label skip;
+            if (op == hir::Opcode::kBranchTrue) {
+              cg.tbz(s, bit, skip);
+            } else {
+              cg.tbnz(s, bit, skip);
+            }
+            cg.b(dst_label);
+            cg.L(skip);
+          } else if (op == hir::Opcode::kBranchTrue) {
+            cg.tbnz(s, bit, dst_label);
+          } else {
+            cg.tbz(s, bit, dst_label);
+          }
+        }
+        return true;
+      }
+
       if (cond->type == hir::TypeName::kInt64) {
         const XReg c = LoadGpr64(cond, cg.x16);
         if (use_long_branches_) {
@@ -89,12 +130,53 @@ bool A64Emitter::EmitCtrlInstr(const hir::HIRInstr* instr) {
 
       // Load 32-bit guest target address into w16 (ResolveFunctionThunk input convention!).
       if (op == hir::Opcode::kCall) {
-        EmitLoadImm32(cg.w16, static_cast<std::uint32_t>(instr->src1.offset));
-      } else {
-        const WReg target_w = LoadGpr32(instr->src1.value, cg.w16);
-        if (target_w.getIdx() != reg_idx_scratch0) {
-          cg.mov(cg.w16, target_w);
+        const auto target_addr = static_cast<std::uint32_t>(instr->src1.offset);
+        if (!is_tail_or_noreturn) {
+          EmitSaveLiveRegs(live);
         }
+        EmitLoadImm32(cg.w16, target_addr);
+
+        // CPU-OPT-3: Streamlined Tier-1 direct kCall fast path!
+        // Since `target_addr` is a compile-time constant, check alignment and indirection bounds
+        // statically and index x23 directly via constant slot byte offset (eliminating 9 insns,
+        // 2 conditional branches, and w0 clobber while keeping 100% SMC invalidation safety!).
+        const bool in_indir_table =
+            (env_.code_cache != nullptr && env_.code_cache->guest_code_size() > 0U &&
+             (target_addr & 3U) == 0U && target_addr >= env_.code_cache->guest_code_base() &&
+             (target_addr - env_.code_cache->guest_code_base()) <
+                 env_.code_cache->guest_code_size());
+        if (in_indir_table) {
+          Label call_target;
+          const std::uint64_t slot_byte_offset =
+              static_cast<std::uint64_t>(target_addr - env_.code_cache->guest_code_base()) * 2ULL;
+          if (slot_byte_offset <= 32760ULL) {
+            cg.ldr(cg.x17, ptr(cg.x23, static_cast<std::uint32_t>(slot_byte_offset)));
+          } else {
+            EmitLoadImm64(cg.x17, slot_byte_offset);
+            cg.ldr(cg.x17, ptr(cg.x23, cg.x17));
+          }
+          cg.cbnz(cg.x17, call_target);
+          EmitLoadImm64(cg.x17, reinterpret_cast<std::uintptr_t>(env_.resolve_function_thunk));
+          cg.L(call_target);
+        } else {
+          EmitLoadImm64(cg.x17, reinterpret_cast<std::uintptr_t>(env_.resolve_function_thunk));
+        }
+
+        if (is_tail_or_noreturn) {
+          // True tail call (CPU-OPT-3 / C-2): tear down frame without clobbering w16 or x17
+          // and tail-branch via BR so host stack never grows!
+          EmitFrameTeardownNoScratch();
+          cg.br(cg.x17);
+        } else {
+          cg.blr(cg.x17);
+          EmitRestoreLiveRegs(live);
+        }
+        return true;
+      }
+
+      const WReg target_w = LoadGpr32(instr->src1.value, cg.w16);
+      if (target_w.getIdx() != reg_idx_scratch0) {
+        cg.mov(cg.w16, target_w);
       }
 
       if (!is_tail_or_noreturn) {
@@ -104,8 +186,8 @@ bool A64Emitter::EmitCtrlInstr(const hir::HIRInstr* instr) {
       // Fast indirection-table dispatch via pinned x23:
       //   if (guest_addr in [base, base + size) && (guest_addr & 3) == 0):
       //     host_ptr = x23[(guest_addr - base) >> 2]
-      //     if (host_ptr != nullptr) blr host_ptr
-      //   fallback -> blr ResolveFunctionThunk (w16 = guest_addr)
+      //     if (host_ptr != nullptr) blr/br host_ptr
+      //   fallback -> blr/br ResolveFunctionThunk (w16 = guest_addr)
       Label slow_resolve;
       Label call_target;
 
@@ -137,8 +219,8 @@ bool A64Emitter::EmitCtrlInstr(const hir::HIRInstr* instr) {
 
       cg.L(call_target);
       if (is_tail_or_noreturn) {
-        // True tail call (C-2): tear down frame without clobbering w16 (ResolveFunctionThunk
-        // guest_addr) or x17 (host target) and tail-branch via BR so host stack never grows!
+        // True tail call (CPU-OPT-3 / C-2): tear down frame without clobbering w16
+        // (ResolveFunctionThunk guest_addr) or x17 (host target) and tail-branch via BR!
         EmitFrameTeardownNoScratch();
         cg.br(cg.x17);
       } else {

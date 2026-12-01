@@ -37,6 +37,7 @@ namespace {
   features.feat_crc32 = QuerySysctlBool("hw.optional.armv8_crc32");
   features.feat_afp = QuerySysctlBool("hw.optional.arm.FEAT_AFP");
   features.feat_cssc = QuerySysctlBool("hw.optional.arm.FEAT_CSSC");
+  features.feat_rpres = QuerySysctlBool("hw.optional.arm.FEAT_RPRES");
   features.feat_bti = QuerySysctlBool("hw.optional.arm.FEAT_BTI");
   features.cache_line_bytes = QuerySysctlU32("hw.cachelinesize", 128U);
   features.page_size_bytes = QuerySysctlU32("hw.pagesize", 16384U);

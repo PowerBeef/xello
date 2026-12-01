@@ -350,11 +350,12 @@ void ConfigureStandardRt(RegisterFile& regs, std::uint32_t w,
   tfc.words[1] = (static_cast<std::uint32_t>(fmt) & 0x3FU) |
                  ((static_cast<std::uint32_t>(endian) & 0x3U) << 6U) | (phys_addr & 0xFFFFF000U);
   tfc.words[2] = ((width - 1U) & 0x1FFFU) | (((height - 1U) & 0x1FFFU) << 13U);
-  // TextureFetchConstant::swizzle() lives in bits [11:0] (3 bits per RGBA lane).
-  tfc.words[3] = ((static_cast<std::uint32_t>(swiz[0]) & 0x7U) << 0U) |
-                 ((static_cast<std::uint32_t>(swiz[1]) & 0x7U) << 3U) |
-                 ((static_cast<std::uint32_t>(swiz[2]) & 0x7U) << 6U) |
-                 ((static_cast<std::uint32_t>(swiz[3]) & 0x7U) << 9U);
+  // TextureFetchConstant::swizzle() lives in SQ_TEX_3 bits [12:1] (3 bits per RGBA lane).
+  const std::uint32_t swiz12 = ((static_cast<std::uint32_t>(swiz[0]) & 0x7U) << 0U) |
+                               ((static_cast<std::uint32_t>(swiz[1]) & 0x7U) << 3U) |
+                               ((static_cast<std::uint32_t>(swiz[2]) & 0x7U) << 6U) |
+                               ((static_cast<std::uint32_t>(swiz[3]) & 0x7U) << 9U);
+  tfc.words[3] = PackTextureFetchSwizzle(swiz12);
   tfc.words[4] = 0U;
   tfc.words[5] = static_cast<std::uint32_t>(TextureDimension::k2D) << 9U;
   return tfc;
@@ -1794,7 +1795,7 @@ TEST_CASE("Sprint 2 BUG-10: Idle wait_for_gpu fence coherence, MRT1 resolve reop
   gpu.OnFlushPendingWork();
 
   const std::uint8_t* mrt1_ram = memory.TranslatePhysical(k_mrt1_resolve_phys);
-  const std::size_t mid_off = (32U * k_w + 32U) * 4U;
+  const std::size_t mid_off = static_cast<std::size_t>(TiledOffset2D(32U, 32U, k_w, 4U));
   CHECK(mrt1_ram[mid_off + 0U] <= 5U);
   CHECK(mrt1_ram[mid_off + 1U] >= 250U);  // MRT1 GREEN resolved cleanly!
   CHECK(mrt1_ram[mid_off + 2U] <= 5U);

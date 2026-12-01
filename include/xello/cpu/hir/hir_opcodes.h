@@ -58,6 +58,8 @@ enum class Opcode : std::uint16_t {
   kDidSaturate,
   kExtractBit,
   kSetBit,
+  kBitfieldExtract,
+  kBitfieldInsert,
 
   // Scalar FPU
   kFpAdd,
@@ -136,6 +138,9 @@ enum class Opcode : std::uint16_t {
   kAtomicCompareExchange,
   kAtomicAdd,
   kAtomicExchange,
+  kAtomicOr,
+  kAtomicAnd,
+  kAtomicXor,
   kFence,
   kLoadClock,
 

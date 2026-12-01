@@ -160,6 +160,10 @@ struct RenderPipelineKey {
   std::uint8_t sample_count = 1U;
   bool rasterization_enabled = true;
   bool rov_edram_mode = false;
+  // EdramMode::kDepthOnly (RB_MODECONTROL == 5): rasterize depth/stencil with zero color targets.
+  bool depth_only_pass = false;
+  // RB_COLORCONTROL::alpha_test_enable: retains fragment discard on depth-only alpha-tested draws.
+  bool alpha_test_enable = false;
   // D3D9-GAP-05: RB_COLORCONTROL::alpha_to_mask_enable -> MTL4AlphaToCoverageStateEnabled.
   bool alpha_to_coverage = false;
   // D3D9-GAP-03: Pixel shader VPOS/VFACE generation (SQ_PROGRAM_CNTL::param_gen /
@@ -167,6 +171,12 @@ struct RenderPipelineKey {
   bool param_gen_enable = false;
   std::uint8_t param_gen_pos = 0U;
   bool ps_point_sprite_coord_input = false;
+  // D3D9-GAP-10: PA_CL_CLIP_CNTL::ucp_ena != 0 && !clip_disable -> float clip_dist[6]
+  // [[clip_distance]].
+  bool emit_user_clip_planes = false;
+  // SQ_INTERPOLATOR_CNTL + SQ_CONTEXT_MISC per-interpolator [[flat]] / [[centroid_perspective]].
+  std::uint16_t interpolator_flat_mask = 0U;
+  std::uint16_t interpolator_centroid_mask = 0U;
   std::array<ColorAttachmentBlendKey, 4U> attachments{};
 
   [[nodiscard]] constexpr bool operator==(const RenderPipelineKey&) const noexcept = default;

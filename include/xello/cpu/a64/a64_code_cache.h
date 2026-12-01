@@ -43,10 +43,16 @@ class ScopedJitWriteLock {
   ScopedJitWriteLock& operator=(ScopedJitWriteLock&&) = delete;
 
   // Registers a range to invalidate via sys_icache_invalidate before switching back to execute.
+  // When nested inside an outer ScopedJitWriteLock batch window (CPU-OPT-14), contiguous ranges
+  // are coalesced and flushed in a single sys_icache_invalidate on outermost scope exit.
   void RegisterFlushRange(void* start, std::size_t bytes) noexcept;
 
   // Immediately flushes a specific code range.
   static void FlushICache(void* start, std::size_t bytes) noexcept;
+
+  // Process-wide telemetry counters for MAP_JIT W^X write transitions & icache invalidations.
+  [[nodiscard]] static std::uint64_t WxToggleCount() noexcept;
+  [[nodiscard]] static std::uint64_t ICacheFlushCount() noexcept;
 
  private:
   void* flush_start_ = nullptr;
@@ -100,6 +106,34 @@ class A64CodeCache {
   // batched ScopedJitWriteLock (W^X toggle -> memcpy -> sys_icache_invalidate -> execute mode).
   // Returns host entry pointer or nullptr if pool capacity is exhausted.
   [[nodiscard]] void* CommitCode(std::span<const std::uint32_t> code_words);
+
+  // CPU-OPT-14: Atomically commits a batch of finalized ARM64 code blocks into the MAP_JIT arena
+  // under ONE emit_mutex_ acquisition, ONE ScopedJitWriteLock W^X toggle, and ONE contiguous
+  // sys_icache_invalidate. Returns a host entry pointer per input block (empty on error/OOM).
+  [[nodiscard]] std::vector<void*> CommitCodeBatch(
+      std::span<const std::span<const std::uint32_t>> code_blocks);
+
+  // CPU-OPT-14: RAII batch commit window for multi-function prefetch/discovery bursts.
+  // Holds a single outer ScopedJitWriteLock so all CommitCode() calls issued while active share
+  // 1 W^X transition and 1 coalesced sys_icache_invalidate on scope exit.
+  class ScopedBatchCommit {
+   public:
+    explicit ScopedBatchCommit(A64CodeCache& cache) noexcept : cache_(cache) {}
+    ~ScopedBatchCommit() noexcept = default;
+
+    ScopedBatchCommit(const ScopedBatchCommit&) = delete;
+    ScopedBatchCommit& operator=(const ScopedBatchCommit&) = delete;
+    ScopedBatchCommit(ScopedBatchCommit&&) = delete;
+    ScopedBatchCommit& operator=(ScopedBatchCommit&&) = delete;
+
+    [[nodiscard]] void* CommitCode(std::span<const std::uint32_t> code_words) {
+      return cache_.CommitCode(code_words);
+    }
+
+   private:
+    A64CodeCache& cache_;
+    ScopedJitWriteLock write_lock_;
+  };
 
   // Sets the default ResolveFunctionThunk returned by uncompiled or SMC-invalidated slots.
   void SetResolveThunk(void* thunk_ptr) noexcept;

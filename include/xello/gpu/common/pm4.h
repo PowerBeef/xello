@@ -107,6 +107,9 @@ inline constexpr std::uint32_t pm4_type2_nop_word = 0x80000000U;
 inline constexpr std::uint32_t pm4_xe_swap_fetch_words = 6U;
 inline constexpr std::uint32_t pm4_xe_swap_payload_dwords = 4U + pm4_xe_swap_fetch_words;  // 10
 inline constexpr std::uint32_t pm4_xe_swap_packet_dwords = 16U;                            // 64 B
+// Retail Xbox 360 d3d9.lib reserves 64 dwords (256 B) at the VdSwap command-buffer slot; callers
+// must NOP-fill the trailing 48 dwords unconditionally so recycled IB memory never desyncs CP.
+inline constexpr std::uint32_t pm4_xe_swap_retail_slot_dwords = 64U;  // 256 B
 
 // PM4_SET_PREDICATION word 1 control bits (R500/R600/Xenos convention).
 inline constexpr std::uint32_t pm4_predication_draw_visible = 1U << 8U;

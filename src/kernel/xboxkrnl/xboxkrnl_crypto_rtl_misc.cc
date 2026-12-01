@@ -2335,6 +2335,38 @@ void RtlRaiseException(KernelState& ks, cpu::ppc::PPCContext& ctx) {
       IsGuestRangeMapped(*mem, record_ptr, 4U)) {
     code = mem->Read<std::uint32_t>(record_ptr);
   }
+
+  // Authentic Xbox 360 / MSVC SetThreadName debugger notification exception (MS_VC_EXCEPTION).
+  // Retail titles raise 0x406D1388 inside __try/__except(EXCEPTION_EXECUTE_HANDLER) with
+  // THREADNAME_INFO { dwType=0x1000, szName, dwThreadID, dwFlags } in ExceptionInformation[0..3].
+  // Apply the thread name cleanly and return without terminating the thread.
+  constexpr std::uint32_t k_ms_vc_exception_set_thread_name = 0x406D1388U;
+  if (code == k_ms_vc_exception_set_thread_name) {
+    if (mem != nullptr && mem->IsInitialized() && record_ptr != 0U &&
+        IsGuestRangeMapped(*mem, record_ptr, 0x20U)) {
+      const auto num_params = mem->Read<std::uint32_t>(record_ptr + 0x10U);
+      const auto info_type = mem->Read<std::uint32_t>(record_ptr + 0x14U);
+      if (num_params >= 3U && info_type == 0x1000U) {
+        const auto name_ptr = mem->Read<std::uint32_t>(record_ptr + 0x18U);
+        const auto target_tid = mem->Read<std::uint32_t>(record_ptr + 0x1CU);
+        if (name_ptr != 0U && IsGuestRangeMapped(*mem, name_ptr, 1U)) {
+          const std::string thread_name = ReadGuestString(*mem, name_ptr, 128U);
+          if (!thread_name.empty()) {
+            if (target_tid == 0xFFFFFFFFU) {
+              if (XThread* cur = XThread::GetCurrentThread(); cur != nullptr) {
+                cur->set_name(thread_name);
+              }
+            } else if (ObjectRef<XThread> target = ks.GetThreadById(target_tid); target) {
+              target->set_name(thread_name);
+            }
+          }
+        }
+      }
+    }
+    ReturnU32(ctx, 0U);
+    return;
+  }
+
   XELLO_LOG_WARN(base::LogCategory::kKernel, "Guest RtlRaiseException(code=0x{:08X})", code);
 
   if (mem == nullptr || !mem->IsInitialized() || record_ptr == 0U) {

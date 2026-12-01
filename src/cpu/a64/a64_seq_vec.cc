@@ -27,13 +27,16 @@ using namespace Xbyak_aarch64;
 // VMX128 C++ Runtime Helpers (ScopedVmxFpcr: FEAT_AFP FPCR.AH / M3 FZ|DN)
 // ============================================================================
 
-// Xenon VMX128 3.0f (0x40400000) IEEE-754 mantissa bias used by vpkd3d128 / vupkd3d128.
-// Between 2.0f (0x40000000) and 4.0f (0x40800000), every float has exponent 0x80 and uniform
-// 2^-22 ULP spacing, so 3.0f + n * 2^-22 encodes signed/unsigned integers directly in the low
-// mantissa bits (0x40400000 + n).
-constexpr std::uint32_t k_xenon_d3d_bias_bits = 0x40400000U;  // 3.0f
-constexpr std::uint32_t k_float32_zero_bits = 0x00000000U;    // 0.0f
-constexpr std::uint32_t k_float32_one_bits = 0x3F800000U;     // 1.0f
+// Xenon VMX128 IEEE-754 mantissa biases used by vpkd3d128 / vupkd3d128:
+// - 3.0f (0x40400000, [2.0, 4.0), ULP = 2^-22): used by ALL integer vpkd3d128 packs (both signed
+//   and unsigned) and by SIGNED vupkd3d128 unpack fields (NORMSHORT2, NORMSHORT4, NORMPACKED32
+//   X/Y/Z).
+// - 1.0f (0x3F800000, [1.0, 2.0), ULP = 2^-23): used by UNSIGNED vupkd3d128 unpack fields
+//   (D3DCOLOR RGBA bytes, NORMPACKED32 2-bit unsigned W, UINT_2_10_10_10, USHORT2/4).
+constexpr std::uint32_t k_xenon_d3d_bias_bits = 0x40400000U;   // 3.0f
+constexpr std::uint32_t k_xenon_d3d_bias1_bits = 0x3F800000U;  // 1.0f
+constexpr std::uint32_t k_float32_zero_bits = 0x00000000U;     // 0.0f
+constexpr std::uint32_t k_float32_one_bits = 0x3F800000U;      // 1.0f
 
 [[nodiscard]] std::uint16_t Float32ToFloat16Bits(float v) noexcept {
   // Xenon vpkd3d128 FLOAT16_2 / FLOAT16_4 saturates overflow/Inf to +/-65504.0f (0x7BFF / 0xFBFF)
@@ -100,10 +103,10 @@ constexpr std::uint32_t k_float32_one_bits = 0x3F800000U;     // 1.0f
                                      : static_cast<std::int32_t>(masked);
 }
 
-[[nodiscard]] std::uint32_t EncodeBiasedUnsigned(std::uint32_t raw,
-                                                 std::uint32_t bit_width) noexcept {
+[[nodiscard]] std::uint32_t EncodeBiasedUnsigned1f(std::uint32_t raw,
+                                                   std::uint32_t bit_width) noexcept {
   const std::uint32_t mask = (1U << bit_width) - 1U;
-  return k_xenon_d3d_bias_bits | (raw & mask);
+  return k_xenon_d3d_bias1_bits | (raw & mask);
 }
 
 [[nodiscard]] std::uint32_t EncodeBiasedSigned(std::uint32_t raw,
@@ -195,20 +198,23 @@ extern "C" void XelloA64VecPackD3d(const ppc::PPCContext* ctx, const hir::Vec128
   const auto rhs_u = rhs->AsU32();
   std::array<std::uint32_t, 4> out = rhs_u;
 
+  // Xenon VMX128 vpkd3d128 (unrotated rot=0) writes 32-bit packed formats into PPC word 3
+  // (out[3]) and 64-bit packed formats into PPC words 2..3 (out[2], out[3]), using big-endian
+  // halfword order ((e0 << 16) | e1) inside each REV32-loaded 32-bit word.
   switch (pack_type) {
     case hir::PackType::kD3dColor: {
-      // ARGB8888 packed in word 0: (A << 24) | (R << 16) | (G << 8) | B (3.0-biased [0..255]).
+      // ARGB8888 packed in word 3: (A << 24) | (R << 16) | (G << 8) | B (3.0f-biased [0..255]).
       const std::uint32_t r = ClampBiasedUnsigned(in_f[0], 8U);
       const std::uint32_t g = ClampBiasedUnsigned(in_f[1], 8U);
       const std::uint32_t b = ClampBiasedUnsigned(in_f[2], 8U);
       const std::uint32_t a = ClampBiasedUnsigned(in_f[3], 8U);
-      out[0] = (a << 24U) | (r << 16U) | (g << 8U) | b;
+      out[3] = (a << 24U) | (r << 16U) | (g << 8U) | b;
       break;
     }
     case hir::PackType::kFloat16_2: {
       const std::uint32_t h0 = Float32ToFloat16Bits(in_f[0]);
       const std::uint32_t h1 = Float32ToFloat16Bits(in_f[1]);
-      out[0] = h0 | (h1 << 16U);
+      out[3] = (h0 << 16U) | h1;
       break;
     }
     case hir::PackType::kFloat16_4: {
@@ -216,8 +222,8 @@ extern "C" void XelloA64VecPackD3d(const ppc::PPCContext* ctx, const hir::Vec128
       const std::uint32_t h1 = Float32ToFloat16Bits(in_f[1]);
       const std::uint32_t h2 = Float32ToFloat16Bits(in_f[2]);
       const std::uint32_t h3 = Float32ToFloat16Bits(in_f[3]);
-      out[0] = h0 | (h1 << 16U);
-      out[1] = h2 | (h3 << 16U);
+      out[2] = (h0 << 16U) | h1;
+      out[3] = (h2 << 16U) | h3;
       break;
     }
     case hir::PackType::kUint2101010: {
@@ -225,7 +231,7 @@ extern "C" void XelloA64VecPackD3d(const ppc::PPCContext* ctx, const hir::Vec128
       const std::uint32_t y = ClampBiasedUnsigned(in_f[1], 10U);
       const std::uint32_t z = ClampBiasedUnsigned(in_f[2], 10U);
       const std::uint32_t w = ClampBiasedUnsigned(in_f[3], 2U);
-      out[0] = x | (y << 10U) | (z << 20U) | (w << 30U);
+      out[3] = x | (y << 10U) | (z << 20U) | (w << 30U);
       break;
     }
     case hir::PackType::kSint2101010: {
@@ -234,13 +240,13 @@ extern "C" void XelloA64VecPackD3d(const ppc::PPCContext* ctx, const hir::Vec128
       const std::uint32_t y = ClampBiasedSigned(in_f[1], 10U);
       const std::uint32_t z = ClampBiasedSigned(in_f[2], 10U);
       const std::uint32_t w = ClampBiasedUnsigned(in_f[3], 2U);
-      out[0] = x | (y << 10U) | (z << 20U) | (w << 30U);
+      out[3] = x | (y << 10U) | (z << 20U) | (w << 30U);
       break;
     }
     case hir::PackType::kShort2: {
       const auto s0 = static_cast<std::uint16_t>(ClampBiasedSigned(in_f[0], 16U));
       const auto s1 = static_cast<std::uint16_t>(ClampBiasedSigned(in_f[1], 16U));
-      out[0] = static_cast<std::uint32_t>(s0) | (static_cast<std::uint32_t>(s1) << 16U);
+      out[3] = (static_cast<std::uint32_t>(s0) << 16U) | static_cast<std::uint32_t>(s1);
       break;
     }
     case hir::PackType::kShort4: {
@@ -248,14 +254,14 @@ extern "C" void XelloA64VecPackD3d(const ppc::PPCContext* ctx, const hir::Vec128
       const auto s1 = static_cast<std::uint16_t>(ClampBiasedSigned(in_f[1], 16U));
       const auto s2 = static_cast<std::uint16_t>(ClampBiasedSigned(in_f[2], 16U));
       const auto s3 = static_cast<std::uint16_t>(ClampBiasedSigned(in_f[3], 16U));
-      out[0] = static_cast<std::uint32_t>(s0) | (static_cast<std::uint32_t>(s1) << 16U);
-      out[1] = static_cast<std::uint32_t>(s2) | (static_cast<std::uint32_t>(s3) << 16U);
+      out[2] = (static_cast<std::uint32_t>(s0) << 16U) | static_cast<std::uint32_t>(s1);
+      out[3] = (static_cast<std::uint32_t>(s2) << 16U) | static_cast<std::uint32_t>(s3);
       break;
     }
     case hir::PackType::kUShort2: {
       const auto u0 = static_cast<std::uint16_t>(ClampBiasedUnsigned(in_f[0], 16U));
       const auto u1 = static_cast<std::uint16_t>(ClampBiasedUnsigned(in_f[1], 16U));
-      out[0] = static_cast<std::uint32_t>(u0) | (static_cast<std::uint32_t>(u1) << 16U);
+      out[3] = (static_cast<std::uint32_t>(u0) << 16U) | static_cast<std::uint32_t>(u1);
       break;
     }
     case hir::PackType::kUShort4: {
@@ -263,8 +269,8 @@ extern "C" void XelloA64VecPackD3d(const ppc::PPCContext* ctx, const hir::Vec128
       const auto u1 = static_cast<std::uint16_t>(ClampBiasedUnsigned(in_f[1], 16U));
       const auto u2 = static_cast<std::uint16_t>(ClampBiasedUnsigned(in_f[2], 16U));
       const auto u3 = static_cast<std::uint16_t>(ClampBiasedUnsigned(in_f[3], 16U));
-      out[0] = static_cast<std::uint32_t>(u0) | (static_cast<std::uint32_t>(u1) << 16U);
-      out[1] = static_cast<std::uint32_t>(u2) | (static_cast<std::uint32_t>(u3) << 16U);
+      out[2] = (static_cast<std::uint32_t>(u0) << 16U) | static_cast<std::uint32_t>(u1);
+      out[3] = (static_cast<std::uint32_t>(u2) << 16U) | static_cast<std::uint32_t>(u3);
       break;
     }
     default: {
@@ -282,70 +288,80 @@ extern "C" void XelloA64VecUnpackD3d(const ppc::PPCContext* ctx, const hir::Vec1
   const ppc::ScopedVmxFpcr guard(ctx->vscr, use_afp == 0U);
   const auto pack_type = static_cast<hir::PackType>(pack_type_raw);
   const auto in_u = src->AsU32();
-  const std::uint32_t w0 = in_u[0];
-  const std::uint32_t w1 = in_u[1];
+  // Xenon VMX128 vupkd3d128 reads 32-bit packed formats from PPC word 3 (in_u[3]) and 64-bit
+  // packed formats from PPC words 2..3 (in_u[2], in_u[3]), with big-endian halfwords (hi16, lo16).
+  const std::uint32_t w2 = in_u[2];
+  const std::uint32_t w3 = in_u[3];
 
   switch (pack_type) {
     case hir::PackType::kD3dColor: {
-      // Unpack ARGB8888 word 0 into Xenon 3.0-biased floats (0x40400000 | byte).
-      const std::uint32_t r = EncodeBiasedUnsigned((w0 >> 16U) & 0xFFU, 8U);
-      const std::uint32_t g = EncodeBiasedUnsigned((w0 >> 8U) & 0xFFU, 8U);
-      const std::uint32_t b = EncodeBiasedUnsigned(w0 & 0xFFU, 8U);
-      const std::uint32_t a = EncodeBiasedUnsigned((w0 >> 24U) & 0xFFU, 8U);
+      // Unpack ARGB8888 word 3 into Xenon 1.0f-biased RGBA floats (0x3F800000 | byte).
+      const std::uint32_t r = EncodeBiasedUnsigned1f((w3 >> 16U) & 0xFFU, 8U);
+      const std::uint32_t g = EncodeBiasedUnsigned1f((w3 >> 8U) & 0xFFU, 8U);
+      const std::uint32_t b = EncodeBiasedUnsigned1f(w3 & 0xFFU, 8U);
+      const std::uint32_t a = EncodeBiasedUnsigned1f((w3 >> 24U) & 0xFFU, 8U);
       *dst = hir::Vec128::FromU32(r, g, b, a);
       break;
     }
     case hir::PackType::kFloat16_2: {
-      const float f0 = Float16BitsToFloat32(static_cast<std::uint16_t>(w0 & 0xFFFFU));
-      const float f1 = Float16BitsToFloat32(static_cast<std::uint16_t>((w0 >> 16U) & 0xFFFFU));
+      const float f0 = Float16BitsToFloat32(static_cast<std::uint16_t>((w3 >> 16U) & 0xFFFFU));
+      const float f1 = Float16BitsToFloat32(static_cast<std::uint16_t>(w3 & 0xFFFFU));
       *dst = hir::Vec128::FromF32(f0, f1, 0.0F, 1.0F);
       break;
     }
+    case hir::PackType::kFloat16_4: {
+      const float f0 = Float16BitsToFloat32(static_cast<std::uint16_t>((w2 >> 16U) & 0xFFFFU));
+      const float f1 = Float16BitsToFloat32(static_cast<std::uint16_t>(w2 & 0xFFFFU));
+      const float f2 = Float16BitsToFloat32(static_cast<std::uint16_t>((w3 >> 16U) & 0xFFFFU));
+      const float f3 = Float16BitsToFloat32(static_cast<std::uint16_t>(w3 & 0xFFFFU));
+      *dst = hir::Vec128::FromF32(f0, f1, f2, f3);
+      break;
+    }
     case hir::PackType::kUint2101010: {
-      const std::uint32_t x = EncodeBiasedUnsigned(w0 & 0x3FFU, 10U);
-      const std::uint32_t y = EncodeBiasedUnsigned((w0 >> 10U) & 0x3FFU, 10U);
-      const std::uint32_t z = EncodeBiasedUnsigned((w0 >> 20U) & 0x3FFU, 10U);
-      const std::uint32_t w = EncodeBiasedUnsigned((w0 >> 30U) & 0x3U, 2U);
+      const std::uint32_t x = EncodeBiasedUnsigned1f(w3 & 0x3FFU, 10U);
+      const std::uint32_t y = EncodeBiasedUnsigned1f((w3 >> 10U) & 0x3FFU, 10U);
+      const std::uint32_t z = EncodeBiasedUnsigned1f((w3 >> 20U) & 0x3FFU, 10U);
+      const std::uint32_t w = EncodeBiasedUnsigned1f((w3 >> 30U) & 0x3U, 2U);
       *dst = hir::Vec128::FromU32(x, y, z, w);
       break;
     }
     case hir::PackType::kSint2101010: {
-      // Xenon NORMPACKED32: 10-bit signed X/Y/Z + 2-bit unsigned W, all 3.0-biased (0x40400000 +
-      // n).
-      const std::uint32_t x = EncodeBiasedSigned(w0 & 0x3FFU, 10U);
-      const std::uint32_t y = EncodeBiasedSigned((w0 >> 10U) & 0x3FFU, 10U);
-      const std::uint32_t z = EncodeBiasedSigned((w0 >> 20U) & 0x3FFU, 10U);
-      const std::uint32_t w = EncodeBiasedUnsigned((w0 >> 30U) & 0x3U, 2U);
+      // Xenon NORMPACKED32: 10-bit signed X/Y/Z (3.0f-biased: 0x40400000 + s10) + 2-bit unsigned
+      // W (1.0f-biased: 0x3F800000 | u2).
+      const std::uint32_t x = EncodeBiasedSigned(w3 & 0x3FFU, 10U);
+      const std::uint32_t y = EncodeBiasedSigned((w3 >> 10U) & 0x3FFU, 10U);
+      const std::uint32_t z = EncodeBiasedSigned((w3 >> 20U) & 0x3FFU, 10U);
+      const std::uint32_t w = EncodeBiasedUnsigned1f((w3 >> 30U) & 0x3U, 2U);
       *dst = hir::Vec128::FromU32(x, y, z, w);
       break;
     }
     case hir::PackType::kShort2: {
-      // Xenon NORMSHORT2: 2x signed 16-bit 3.0-biased + Z=0.0f, W=1.0f.
-      const std::uint32_t s0 = EncodeBiasedSigned(w0 & 0xFFFFU, 16U);
-      const std::uint32_t s1 = EncodeBiasedSigned((w0 >> 16U) & 0xFFFFU, 16U);
+      // Xenon NORMSHORT2: 2x signed 16-bit 3.0f-biased (hi16, lo16) + Z=0.0f, W=1.0f.
+      const std::uint32_t s0 = EncodeBiasedSigned((w3 >> 16U) & 0xFFFFU, 16U);
+      const std::uint32_t s1 = EncodeBiasedSigned(w3 & 0xFFFFU, 16U);
       *dst = hir::Vec128::FromU32(s0, s1, k_float32_zero_bits, k_float32_one_bits);
       break;
     }
     case hir::PackType::kShort4: {
-      // Xenon NORMSHORT4: 4x signed 16-bit 3.0-biased.
-      const std::uint32_t s0 = EncodeBiasedSigned(w0 & 0xFFFFU, 16U);
-      const std::uint32_t s1 = EncodeBiasedSigned((w0 >> 16U) & 0xFFFFU, 16U);
-      const std::uint32_t s2 = EncodeBiasedSigned(w1 & 0xFFFFU, 16U);
-      const std::uint32_t s3 = EncodeBiasedSigned((w1 >> 16U) & 0xFFFFU, 16U);
+      // Xenon NORMSHORT4: 4x signed 16-bit 3.0f-biased in words 2..3 (hi16, lo16).
+      const std::uint32_t s0 = EncodeBiasedSigned((w2 >> 16U) & 0xFFFFU, 16U);
+      const std::uint32_t s1 = EncodeBiasedSigned(w2 & 0xFFFFU, 16U);
+      const std::uint32_t s2 = EncodeBiasedSigned((w3 >> 16U) & 0xFFFFU, 16U);
+      const std::uint32_t s3 = EncodeBiasedSigned(w3 & 0xFFFFU, 16U);
       *dst = hir::Vec128::FromU32(s0, s1, s2, s3);
       break;
     }
     case hir::PackType::kUShort2: {
-      const std::uint32_t u0 = EncodeBiasedUnsigned(w0 & 0xFFFFU, 16U);
-      const std::uint32_t u1 = EncodeBiasedUnsigned((w0 >> 16U) & 0xFFFFU, 16U);
+      const std::uint32_t u0 = EncodeBiasedUnsigned1f((w3 >> 16U) & 0xFFFFU, 16U);
+      const std::uint32_t u1 = EncodeBiasedUnsigned1f(w3 & 0xFFFFU, 16U);
       *dst = hir::Vec128::FromU32(u0, u1, k_float32_zero_bits, k_float32_one_bits);
       break;
     }
     case hir::PackType::kUShort4: {
-      const std::uint32_t u0 = EncodeBiasedUnsigned(w0 & 0xFFFFU, 16U);
-      const std::uint32_t u1 = EncodeBiasedUnsigned((w0 >> 16U) & 0xFFFFU, 16U);
-      const std::uint32_t u2 = EncodeBiasedUnsigned(w1 & 0xFFFFU, 16U);
-      const std::uint32_t u3 = EncodeBiasedUnsigned((w1 >> 16U) & 0xFFFFU, 16U);
+      const std::uint32_t u0 = EncodeBiasedUnsigned1f((w2 >> 16U) & 0xFFFFU, 16U);
+      const std::uint32_t u1 = EncodeBiasedUnsigned1f(w2 & 0xFFFFU, 16U);
+      const std::uint32_t u2 = EncodeBiasedUnsigned1f((w3 >> 16U) & 0xFFFFU, 16U);
+      const std::uint32_t u3 = EncodeBiasedUnsigned1f(w3 & 0xFFFFU, 16U);
       *dst = hir::Vec128::FromU32(u0, u1, u2, u3);
       break;
     }
@@ -1388,16 +1404,28 @@ bool A64Emitter::EmitVecInstr(const hir::HIRInstr* instr) {
           cg.frintn(d.s4, s.s4);
           break;
         case hir::Opcode::kVecRecip: {
-          ScopedTempVec tv_one(*this, RegBit(s) | RegBit(d), 2U);
-          EmitLoadVec128Const(tv_one.V(), hir::Vec128::SplatF32(1.0F));
-          cg.fdiv(d.s4, tv_one.V().s4, s.s4);
+          if (features_.feat_rpres && features_.feat_afp) {
+            // Apple Silicon M4..M6 FEAT_RPRES (with FPCR.AH=1 set by EmitSyncVmxFpcr) upgrades
+            // NEON FRECPE to 12-bit mantissa precision, matching Xenon VMX128 vrefp in 1 insn!
+            cg.frecpe(d.s4, s.s4);
+          } else {
+            ScopedTempVec tv_one(*this, RegBit(s) | RegBit(d), 2U);
+            EmitLoadVec128Const(tv_one.V(), hir::Vec128::SplatF32(1.0F));
+            cg.fdiv(d.s4, tv_one.V().s4, s.s4);
+          }
           break;
         }
         case hir::Opcode::kVecRsqrt: {
-          ScopedTempVec tv_one(*this, RegBit(s) | RegBit(d), 2U);
-          EmitLoadVec128Const(tv_one.V(), hir::Vec128::SplatF32(1.0F));
-          cg.fsqrt(d.s4, s.s4);
-          cg.fdiv(d.s4, tv_one.V().s4, d.s4);
+          if (features_.feat_rpres && features_.feat_afp) {
+            // Apple Silicon M4..M6 FEAT_RPRES (with FPCR.AH=1) upgrades NEON FRSQRTE to 12-bit
+            // mantissa precision, matching Xenon VMX128 vrsqrtefp in 1 instruction!
+            cg.frsqrte(d.s4, s.s4);
+          } else {
+            ScopedTempVec tv_one(*this, RegBit(s) | RegBit(d), 2U);
+            EmitLoadVec128Const(tv_one.V(), hir::Vec128::SplatF32(1.0F));
+            cg.fsqrt(d.s4, s.s4);
+            cg.fdiv(d.s4, tv_one.V().s4, d.s4);
+          }
           break;
         }
         default:
@@ -1607,7 +1635,9 @@ bool A64Emitter::EmitVecInstr(const hir::HIRInstr* instr) {
             cg.sxtl2(d.s4, s.h8);
             break;
           case hir::PackType::kFloat16_4:
-            cg.fcvtl(d.s4, s.h4);
+            // Xenon FLOAT16_4 lives in PPC words 2..3 with big-endian halfwords (hi16, lo16).
+            cg.rev32(d.h8, s.h8);
+            cg.fcvtl2(d.s4, d.h8);
             break;
           default:
             break;

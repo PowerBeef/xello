@@ -191,9 +191,9 @@ bool A64Backend::Initialize(memory::Memory* memory, const A64BackendConfig& conf
 
   initialized_ = true;
   XELLO_LOG_INFO(base::LogCategory::kJit,
-                 "Initialized A64Backend (LSE={} FRINTTS={} CSSC={} AFP={} BTI={})",
+                 "Initialized A64Backend (LSE={} FRINTTS={} CSSC={} AFP={} RPRES={} BTI={})",
                  features_.feat_lse, features_.feat_frintts, features_.feat_cssc,
-                 features_.feat_afp, features_.feat_bti);
+                 features_.feat_afp, features_.feat_rpres, features_.feat_bti);
   return true;
 }
 

@@ -31,6 +31,12 @@ inline constexpr std::uint32_t export_depth = 61U;
 inline constexpr std::uint32_t export_position = 62U;
 inline constexpr std::uint32_t export_point_size = 63U;
 
+// Sentinel IrExportStmt::source_ssa_id values for Xenos export_data constant lanes:
+//   - (vector_write_mask == 0 && scalar_write_mask == 0 && scalar_dest_rel == 1) -> 0.0f
+//   - (vector_write_mask == 1 && scalar_write_mask == 1)                         -> 1.0f
+inline constexpr std::uint32_t export_const_zero_ssa_id = 0xFFFFFFFEU;
+inline constexpr std::uint32_t export_const_one_ssa_id = 0xFFFFFFFFU;
+
 enum class ShaderType : std::uint8_t {
   kVertex = 0U,
   kPixel = 1U,
@@ -243,9 +249,10 @@ enum class AluPredicateSelect : std::uint8_t {
   kEqual = 3U,     // Execute when p0
 };
 
+// Xenos ALU word 1 bit 29 (addressing_mode): 0 = loop counter aL, 1 = address register a0.
 enum class RelativeRegister : std::uint8_t {
-  kAddressA0 = 0U,
-  kLoopAL = 1U,
+  kLoopAL = 0U,
+  kAddressA0 = 1U,
 };
 
 // Packed 48-bit Control Flow instruction word.

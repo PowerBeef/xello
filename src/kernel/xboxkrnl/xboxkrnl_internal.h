@@ -153,6 +153,7 @@ struct XboxkrnlState {
   // Audio & XMA state.
   std::mutex audio_mutex;
   std::array<float, xaudio_voice_category_count> voice_category_volumes{};
+  std::unordered_map<std::uint32_t, std::uint32_t> audio_client_context_cells;
   bool audio_ducker_enabled = false;
   float audio_ducker_level = 0.0F;
   float audio_ducker_threshold = 0.0F;

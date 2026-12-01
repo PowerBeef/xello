@@ -14,6 +14,7 @@ xello_add_library(xello-cpu-hir
     passes/context_promotion_pass.cc
     passes/control_flow_analysis_pass.cc
     passes/control_flow_simplification_pass.cc
+    passes/cr_bit_and_branch_folding_pass.cc
     passes/dead_code_elimination_pass.cc
     passes/memory_sequence_combination_pass.cc
     passes/register_allocation_pass.cc

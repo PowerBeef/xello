@@ -12,6 +12,7 @@
 #include "xello/runtime/title_profile.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -209,10 +210,14 @@ class Emulator {
   class SharedLifecycleLock;
 
   [[nodiscard]] bool InitializeLocked(const EmulatorConfig& config);
+  [[nodiscard]] bool ResetForTitleRelaunchLocked(std::vector<std::uint8_t> preserved_launch_data);
   void ShutdownLocked();
   [[nodiscard]] BootReport ExecuteLoadedTitle(xello::kernel::XexModule* primary_module,
                                               std::string title_path, std::string package_format,
                                               std::uint32_t run_timeout_ms);
+  [[nodiscard]] BootReport ContinueTitleRelaunchLoop(BootReport initial_report,
+                                                     std::chrono::steady_clock::time_point t_start,
+                                                     std::uint32_t total_timeout_ms);
   void RegisterUnresolvedImportStubs();
   void UpdateLoadedImageKernelVariables(const xello::kernel::XexModule& mod);
   void SyncRuntimeCVarsToSubsystems(bool sync_explicit_readback = false);

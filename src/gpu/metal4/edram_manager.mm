@@ -89,7 +89,6 @@ struct alignas(16) EdramTierSyncParams {
 
 inline bool sync_is_64bpp_rt(uint rt_format) {
   return rt_format == kSyncRtFmt16_16_16_16 || rt_format == kSyncRtFmt16_16_16_16_Float ||
-         rt_format == kSyncRtFmt2_10_10_10_As16 || rt_format == kSyncRtFmt2_10_10_10_Float_As16 ||
          rt_format == kSyncRtFmt32_32_Float;
 }
 
@@ -186,63 +185,20 @@ inline float sync_unpack_expand16(uint raw16) {
   return (s <= -32767) ? -32.0f : (float(s) * (32.0f / 32767.0f));
 }
 
-inline float sync_linear_to_pwl(float x) {
-  if (!(x > 0.0f)) {
-    return 0.0f;
-  }
-  if (x >= 1.0f) {
-    return 1.0f;
-  }
-  if (x < 0.0625f) {
-    return x * 4.0f;
-  }
-  if (x < 0.125f) {
-    return 0.25f + (x - 0.0625f) * 2.0f;
-  }
-  if (x < 0.5f) {
-    return 0.375f + (x - 0.125f);
-  }
-  return 0.75f + (x - 0.5f) * 0.5f;
-}
-
-inline float sync_pwl_to_linear(float y) {
-  if (!(y > 0.0f)) {
-    return 0.0f;
-  }
-  if (y >= 1.0f) {
-    return 1.0f;
-  }
-  if (y < 0.25f) {
-    return y * 0.25f;
-  }
-  if (y < 0.375f) {
-    return 0.0625f + (y - 0.25f) * 0.5f;
-  }
-  if (y < 0.75f) {
-    return 0.125f + (y - 0.375f);
-  }
-  return 0.5f + (y - 0.75f) * 2.0f;
-}
-
 inline uint2 sync_pack_color_words(float4 c, uint rt_format) {
-  if (rt_format == kSyncRtFmt8_8_8_8) {
+  // Tier-A stores k_8_8_8_8_GAMMA already PWL-encoded in RGBA16Float (matching raw eDRAM bytes),
+  // so Tier-A <-> Tier-B sync packs/unpacks 8-bit UNORM directly without double-applying PWL.
+  if (rt_format == kSyncRtFmt8_8_8_8 || rt_format == kSyncRtFmt8_8_8_8_Gamma) {
     const uint w = sync_pack_unorm(c.r, 255u) | (sync_pack_unorm(c.g, 255u) << 8u) |
                    (sync_pack_unorm(c.b, 255u) << 16u) | (sync_pack_unorm(c.a, 255u) << 24u);
     return uint2(w, 0u);
   }
-  if (rt_format == kSyncRtFmt8_8_8_8_Gamma) {
-    const uint w = sync_pack_unorm(sync_linear_to_pwl(c.r), 255u) |
-                   (sync_pack_unorm(sync_linear_to_pwl(c.g), 255u) << 8u) |
-                   (sync_pack_unorm(sync_linear_to_pwl(c.b), 255u) << 16u) |
-                   (sync_pack_unorm(c.a, 255u) << 24u);
-    return uint2(w, 0u);
-  }
-  if (rt_format == kSyncRtFmt2_10_10_10) {
+  if (rt_format == kSyncRtFmt2_10_10_10 || rt_format == kSyncRtFmt2_10_10_10_As16) {
     const uint w = sync_pack_unorm(c.r, 1023u) | (sync_pack_unorm(c.g, 1023u) << 10u) |
                    (sync_pack_unorm(c.b, 1023u) << 20u) | (sync_pack_unorm(c.a, 3u) << 30u);
     return uint2(w, 0u);
   }
-  if (rt_format == kSyncRtFmt2_10_10_10_Float) {
+  if (rt_format == kSyncRtFmt2_10_10_10_Float || rt_format == kSyncRtFmt2_10_10_10_Float_As16) {
     const uint w = sync_float32_to_7e3(c.r) | (sync_float32_to_7e3(c.g) << 10u) |
                    (sync_float32_to_7e3(c.b) << 20u) | (sync_pack_unorm(c.a, 3u) << 30u);
     return uint2(w, 0u);
@@ -251,7 +207,7 @@ inline uint2 sync_pack_color_words(float4 c, uint rt_format) {
     const uint w = sync_pack_expand16(c.r) | (sync_pack_expand16(c.g) << 16u);
     return uint2(w, 0u);
   }
-  if (rt_format == kSyncRtFmt16_16_16_16 || rt_format == kSyncRtFmt2_10_10_10_As16) {
+  if (rt_format == kSyncRtFmt16_16_16_16) {
     const uint lo = sync_pack_expand16(c.r) | (sync_pack_expand16(c.g) << 16u);
     const uint hi = sync_pack_expand16(c.b) | (sync_pack_expand16(c.a) << 16u);
     return uint2(lo, hi);
@@ -260,7 +216,7 @@ inline uint2 sync_pack_color_words(float4 c, uint rt_format) {
     const uint w = uint(as_type<ushort>(half(c.r))) | (uint(as_type<ushort>(half(c.g))) << 16u);
     return uint2(w, 0u);
   }
-  if (rt_format == kSyncRtFmt16_16_16_16_Float || rt_format == kSyncRtFmt2_10_10_10_Float_As16) {
+  if (rt_format == kSyncRtFmt16_16_16_16_Float) {
     const uint lo = uint(as_type<ushort>(half(c.r))) | (uint(as_type<ushort>(half(c.g))) << 16u);
     const uint hi = uint(as_type<ushort>(half(c.b))) | (uint(as_type<ushort>(half(c.a))) << 16u);
     return uint2(lo, hi);
@@ -279,28 +235,22 @@ inline uint2 sync_pack_color_words(float4 c, uint rt_format) {
 inline float4 sync_unpack_color_words(uint2 words, uint rt_format) {
   const uint lo = words.x;
   const uint hi = words.y;
-  if (rt_format == kSyncRtFmt8_8_8_8) {
+  if (rt_format == kSyncRtFmt8_8_8_8 || rt_format == kSyncRtFmt8_8_8_8_Gamma) {
     return float4(float(lo & 0xFFu), float((lo >> 8u) & 0xFFu), float((lo >> 16u) & 0xFFu),
                   float((lo >> 24u) & 0xFFu)) * (1.0f / 255.0f);
   }
-  if (rt_format == kSyncRtFmt8_8_8_8_Gamma) {
-    return float4(sync_pwl_to_linear(float(lo & 0xFFu) * (1.0f / 255.0f)),
-                  sync_pwl_to_linear(float((lo >> 8u) & 0xFFu) * (1.0f / 255.0f)),
-                  sync_pwl_to_linear(float((lo >> 16u) & 0xFFu) * (1.0f / 255.0f)),
-                  float((lo >> 24u) & 0xFFu) * (1.0f / 255.0f));
-  }
-  if (rt_format == kSyncRtFmt2_10_10_10) {
+  if (rt_format == kSyncRtFmt2_10_10_10 || rt_format == kSyncRtFmt2_10_10_10_As16) {
     return float4(float(lo & 0x3FFu) / 1023.0f, float((lo >> 10u) & 0x3FFu) / 1023.0f,
                   float((lo >> 20u) & 0x3FFu) / 1023.0f, float((lo >> 30u) & 3u) / 3.0f);
   }
-  if (rt_format == kSyncRtFmt2_10_10_10_Float) {
+  if (rt_format == kSyncRtFmt2_10_10_10_Float || rt_format == kSyncRtFmt2_10_10_10_Float_As16) {
     return float4(sync_7e3_to_float32(lo & 0x3FFu), sync_7e3_to_float32((lo >> 10u) & 0x3FFu),
                   sync_7e3_to_float32((lo >> 20u) & 0x3FFu), float((lo >> 30u) & 3u) / 3.0f);
   }
   if (rt_format == kSyncRtFmt16_16) {
     return float4(sync_unpack_expand16(lo & 0xFFFFu), sync_unpack_expand16(lo >> 16u), 0.0f, 1.0f);
   }
-  if (rt_format == kSyncRtFmt16_16_16_16 || rt_format == kSyncRtFmt2_10_10_10_As16) {
+  if (rt_format == kSyncRtFmt16_16_16_16) {
     return float4(sync_unpack_expand16(lo & 0xFFFFu), sync_unpack_expand16(lo >> 16u),
                   sync_unpack_expand16(hi & 0xFFFFu), sync_unpack_expand16(hi >> 16u));
   }
@@ -308,7 +258,7 @@ inline float4 sync_unpack_color_words(uint2 words, uint rt_format) {
     return float4(float(as_type<half>(ushort(lo & 0xFFFFu))),
                   float(as_type<half>(ushort(lo >> 16u))), 0.0f, 1.0f);
   }
-  if (rt_format == kSyncRtFmt16_16_16_16_Float || rt_format == kSyncRtFmt2_10_10_10_Float_As16) {
+  if (rt_format == kSyncRtFmt16_16_16_16_Float) {
     return float4(float(as_type<half>(ushort(lo & 0xFFFFu))),
                   float(as_type<half>(ushort(lo >> 16u))),
                   float(as_type<half>(ushort(hi & 0xFFFFu))),
@@ -497,6 +447,22 @@ struct LiveTierASurfaceRecord {
   DepthRenderTargetFormat depth_format = DepthRenderTargetFormat::kD24S8;
 };
 
+[[nodiscard]] bool SurfaceContainedInTileSet(
+    const LiveTierASurfaceRecord& rec,
+    const std::array<std::uint64_t, edram_tile_count / 64U>& target_bits) noexcept {
+  if (rec.texture == nil || rec.tile_count == 0U) {
+    return true;
+  }
+  const std::uint32_t n = std::min(rec.tile_count, edram_tile_count);
+  for (std::uint32_t i = 0U; i < n; ++i) {
+    const std::uint32_t tile = (rec.edram_base + i) & (edram_tile_count - 1U);
+    if ((target_bits[tile >> 6U] & (1ULL << (tile & 63U))) == 0ULL) {
+      return false;
+    }
+  }
+  return true;
+}
+
 [[nodiscard]] bool SurfaceOverlapsTileSet(
     const LiveTierASurfaceRecord& rec,
     const std::array<std::uint64_t, edram_tile_count / 64U>& target_bits) noexcept {
@@ -582,6 +548,7 @@ struct CachedEdramSurface {
   std::uint64_t last_used_fence = 0U;
   bool memoryless = false;
   bool is_depth = false;
+  bool initialized = false;
 };
 
 [[nodiscard]] NSString* TileResolveEntryNameForRt(std::uint32_t rt_index) noexcept {
@@ -763,12 +730,19 @@ struct EdramManager::Impl {
     if (rec.texture == nil || rec.tile_count == 0U) {
       return;
     }
-    for (auto& existing : live_tier_a_surfaces) {
-      if (existing.edram_base == rec.edram_base && existing.is_depth == rec.is_depth) {
-        existing = rec;
-        return;
-      }
+    // Maintain strict chronological (oldest-to-newest) ordering so MaterializeTierASurfacesToRov
+    // replays newer Tier-A surfaces over older overlapping ones, and prune any prior record
+    // completely superseded by rec (e.g., an older depth surface at the same base).
+    std::array<std::uint64_t, edram_tile_count / 64U> rec_bits{};
+    const std::uint32_t n = std::min(rec.tile_count, edram_tile_count);
+    for (std::uint32_t i = 0U; i < n; ++i) {
+      const std::uint32_t tile = (rec.edram_base + i) & (edram_tile_count - 1U);
+      rec_bits[tile >> 6U] |= (1ULL << (tile & 63U));
     }
+    std::erase_if(live_tier_a_surfaces, [&](const LiveTierASurfaceRecord& existing) noexcept {
+      return (existing.edram_base == rec.edram_base && existing.is_depth == rec.is_depth) ||
+             SurfaceContainedInTileSet(existing, rec_bits);
+    });
     live_tier_a_surfaces.push_back(rec);
   }
 
@@ -1160,10 +1134,13 @@ struct EdramManager::Impl {
         continue;
       }
       const EdramSurfaceDesc& sd = incoming_desc.color_targets[i];
-      const std::uint32_t w = std::min<std::uint32_t>(
-          width, static_cast<std::uint32_t>(active_color_textures[i].width));
+      const std::uint32_t sd_w = (sd.pitch_pixels != 0U) ? std::min(width, sd.pitch_pixels) : width;
+      const std::uint32_t sd_h =
+          (sd.height_pixels != 0U) ? std::min(height, sd.height_pixels) : height;
+      const std::uint32_t w =
+          std::min<std::uint32_t>(sd_w, static_cast<std::uint32_t>(active_color_textures[i].width));
       const std::uint32_t h = std::min<std::uint32_t>(
-          height, static_cast<std::uint32_t>(active_color_textures[i].height));
+          sd_h, static_cast<std::uint32_t>(active_color_textures[i].height));
       if (w == 0U || h == 0U) {
         continue;
       }
@@ -1238,10 +1215,13 @@ struct EdramManager::Impl {
         active_depth_texture.storageMode != MTLStorageModeMemoryless &&
         active_depth_texture.sampleCount == 1U) {
       const EdramSurfaceDesc& dd = incoming_desc.depth_target;
+      const std::uint32_t dd_w = (dd.pitch_pixels != 0U) ? std::min(width, dd.pitch_pixels) : width;
+      const std::uint32_t dd_h =
+          (dd.height_pixels != 0U) ? std::min(height, dd.height_pixels) : height;
       const std::uint32_t w =
-          std::min<std::uint32_t>(width, static_cast<std::uint32_t>(active_depth_texture.width));
+          std::min<std::uint32_t>(dd_w, static_cast<std::uint32_t>(active_depth_texture.width));
       const std::uint32_t h =
-          std::min<std::uint32_t>(height, static_cast<std::uint32_t>(active_depth_texture.height));
+          std::min<std::uint32_t>(dd_h, static_cast<std::uint32_t>(active_depth_texture.height));
       if (w > 0U && h > 0U) {
         const std::uint32_t buf_pitch = xello::base::AlignUp(w, k_depth_staging_pitch_align);
         const std::size_t staging_pixels =
@@ -1917,18 +1897,32 @@ bool EdramManager::PrepareRenderPass(const EdramRenderPassRequest& request,
       (void)impl_->MaterializeTierASurfacesToRov(eval_desc);
     }
 
+    // Any tiles claimed by this Tier-B ROV pass are now authoritative in raw_edram; prune
+    // overlapping stale Tier-A surface records so a future materialization never replays them.
+    for (const auto& sd : eval_desc.color_targets) {
+      if (sd.active && sd.TileCount() > 0U) {
+        impl_->ClearLiveTierASurfacesInRange(sd.edram_base, sd.TileCount());
+      }
+    }
+    if (eval_desc.depth_target.active && eval_desc.depth_target.TileCount() > 0U) {
+      impl_->ClearLiveTierASurfacesInRange(eval_desc.depth_target.edram_base,
+                                           eval_desc.depth_target.TileCount());
+    }
+
     // 2. Dispatch Tier-B ROV compute clears ONLY for surfaces explicitly marked cleared_before_load
     //    so materialized/aliased live tiles are never clobbered.
     if (impl_->context->IsFrameActive()) {
       for (std::uint32_t i = 0U; i < 4U; ++i) {
         const EdramSurfaceDesc& sd = eval_desc.color_targets[i];
-        if (sd.active && sd.cleared_before_load && request.clear_color[i]) {
+        if (sd.active && sd.cleared_before_load && request.clear_color[i] &&
+            !request.clear_color_already_in_rov[i]) {
           EdramRovClearRequest creq{};
-          creq.rect_width = width;
-          creq.rect_height = height;
+          creq.rect_width = (sd.pitch_pixels != 0U) ? std::min(width, sd.pitch_pixels) : width;
+          creq.rect_height = (sd.height_pixels != 0U) ? std::min(height, sd.height_pixels) : height;
           creq.msaa_samples = request.msaa_samples;
           creq.clear_color = true;
           creq.color_edram_base = sd.edram_base;
+          creq.color_pitch_tiles = sd.PitchTiles();
           creq.color_format = sd.color_format;
           creq.color_write_mask = 0xFU;
           creq.clear_color_value = request.clear_color_values[i];
@@ -1937,15 +1931,17 @@ bool EdramManager::PrepareRenderPass(const EdramRenderPassRequest& request,
       }
       if (request.enable_depth_stencil && eval_desc.depth_target.active &&
           eval_desc.depth_target.cleared_before_load &&
-          (request.clear_depth || request.clear_stencil)) {
+          (request.clear_depth || request.clear_stencil) && !request.clear_depth_already_in_rov) {
+        const EdramSurfaceDesc& dd = eval_desc.depth_target;
         EdramRovClearRequest dreq{};
-        dreq.rect_width = width;
-        dreq.rect_height = height;
+        dreq.rect_width = (dd.pitch_pixels != 0U) ? std::min(width, dd.pitch_pixels) : width;
+        dreq.rect_height = (dd.height_pixels != 0U) ? std::min(height, dd.height_pixels) : height;
         dreq.msaa_samples = request.msaa_samples;
         dreq.clear_depth = request.clear_depth;
         dreq.clear_stencil = request.clear_stencil;
-        dreq.depth_edram_base = eval_desc.depth_target.edram_base;
-        dreq.depth_format = eval_desc.depth_target.depth_format;
+        dreq.depth_edram_base = dd.edram_base;
+        dreq.depth_pitch_tiles = dd.PitchTiles();
+        dreq.depth_format = dd.depth_format;
         dreq.clear_depth_value = request.clear_depth_value;
         dreq.clear_stencil_value = request.clear_stencil_value;
         (void)impl_->rov_engine->EncodeRovClear(dreq);
@@ -2050,17 +2046,22 @@ bool EdramManager::PrepareRenderPass(const EdramRenderPassRequest& request,
       impl_->active_color_pixel_formats[i] = mtl_fmt;
       active_fmts[i] = surf_desc.color_format;
       color_mask |= static_cast<std::uint8_t>(1U << i);
+      surf->initialized = true;
       if (surf->memoryless) {
         pass_memoryless_bytes += surf->allocated_bytes;
       } else {
+        const std::uint32_t eff_pitch =
+            (surf_desc.pitch_pixels != 0U) ? surf_desc.pitch_pixels : width;
+        const std::uint32_t eff_h =
+            (surf_desc.height_pixels != 0U) ? std::min(height, surf_desc.height_pixels) : height;
         impl_->RecordLiveTierASurface(LiveTierASurfaceRecord{
             .texture = surf->texture,
             .stencil_view = nil,
             .edram_base = surf_desc.edram_base & (edram_tile_count - 1U),
             .tile_count = surf_desc.TileCount(),
-            .width = width,
-            .height = height,
-            .pitch_pixels = (surf_desc.pitch_pixels != 0U) ? surf_desc.pitch_pixels : width,
+            .width = std::min(width, eff_pitch),
+            .height = eff_h,
+            .pitch_pixels = eff_pitch,
             .msaa_samples = request.msaa_samples,
             .is_depth = false,
             .color_format = surf_desc.color_format,
@@ -2115,19 +2116,25 @@ bool EdramManager::PrepareRenderPass(const EdramRenderPassRequest& request,
 
       impl_->active_depth_texture = ds->texture;
       impl_->active_depth_stencil_view = ds->stencil_view;
+      const bool ds_first_init = !ds->initialized;
+      ds->initialized = true;
       if (ds->memoryless) {
         pass_memoryless_bytes += ds->allocated_bytes;
       } else if (eval_desc.depth_target.active) {
+        const std::uint32_t eff_dpitch = (eval_desc.depth_target.pitch_pixels != 0U)
+                                             ? eval_desc.depth_target.pitch_pixels
+                                             : width;
+        const std::uint32_t eff_dh = (eval_desc.depth_target.height_pixels != 0U)
+                                         ? std::min(height, eval_desc.depth_target.height_pixels)
+                                         : height;
         impl_->RecordLiveTierASurface(LiveTierASurfaceRecord{
             .texture = ds->texture,
             .stencil_view = ds->stencil_view,
             .edram_base = depth_base & (edram_tile_count - 1U),
             .tile_count = eval_desc.depth_target.TileCount(),
-            .width = width,
-            .height = height,
-            .pitch_pixels = (eval_desc.depth_target.pitch_pixels != 0U)
-                                ? eval_desc.depth_target.pitch_pixels
-                                : width,
+            .width = std::min(width, eff_dpitch),
+            .height = eff_dh,
+            .pitch_pixels = eff_dpitch,
             .msaa_samples = request.msaa_samples,
             .is_depth = true,
             .color_format = ColorRenderTargetFormat::k_8_8_8_8,
@@ -2147,11 +2154,15 @@ bool EdramManager::PrepareRenderPass(const EdramRenderPassRequest& request,
             request.clear_stencil ? MTLLoadActionClear : MTLLoadActionDontCare;
         rp.stencilAttachment.storeAction = MTLStoreActionDontCare;
       } else {
-        rp.depthAttachment.loadAction =
-            (request.clear_depth && !need_depth_unpack) ? MTLLoadActionClear : MTLLoadActionLoad;
+        // Initialize newly allocated private depth textures cleanly on first bind so Metal's
+        // zero-initialized memory never rejects standard-Z (kLess/kLessEqual) draws when a prior
+        // pass cleared a different depth_base or MSAA sample count.
+        const bool do_clear_depth = (request.clear_depth || ds_first_init) && !need_depth_unpack;
+        const bool do_clear_stencil =
+            (request.clear_stencil || ds_first_init) && !need_depth_unpack;
+        rp.depthAttachment.loadAction = do_clear_depth ? MTLLoadActionClear : MTLLoadActionLoad;
         rp.depthAttachment.storeAction = MTLStoreActionStore;
-        rp.stencilAttachment.loadAction =
-            (request.clear_stencil && !need_depth_unpack) ? MTLLoadActionClear : MTLLoadActionLoad;
+        rp.stencilAttachment.loadAction = do_clear_stencil ? MTLLoadActionClear : MTLLoadActionLoad;
         rp.stencilAttachment.storeAction = MTLStoreActionStore;
       }
     } else {
@@ -2480,6 +2491,7 @@ bool EdramManager::UploadDepthFromGuestRam(const EdramDepthTransferRequest& requ
   if (surf == nullptr || surf->texture == nil) {
     return false;
   }
+  surf->initialized = true;
 
   const std::uint32_t buf_pitch =
       xello::base::AlignUp(request.rect_width, k_depth_staging_pitch_align);
@@ -2651,12 +2663,17 @@ EdramColorResolveRequest EdramManager::BuildColorResolveRequest(const ResolveInf
 
   req.dest_offset_x = xello::base::ExtractBits(info.copy_dest_pixel_offset, 0U, 16U);
   req.dest_offset_y = xello::base::ExtractBits(info.copy_dest_pixel_offset, 16U, 16U);
+  if (req.dest_offset_x >= req.dest_pitch_pixels) {
+    req.dest_offset_x = 0U;
+  }
   req.dest_format = info.copy_dest_info.copy_dest_format();
   req.src_rt_format = info.source_color_info.color_format();
   req.endian = info.copy_dest_info.copy_dest_endian();
   req.sample_select = info.copy_control.copy_sample_select();
   req.exp_bias = info.copy_dest_info.copy_dest_exp_bias();
-  req.dest_tiled = info.copy_dest_info.copy_dest_array();
+  // On ATI Xenos hardware, all RB_COPY eDRAM resolves write 32x32 tiled guest memory;
+  // RB_COPY_DEST_INFO::copy_dest_array selects 2D-tiled (0) vs 3D/array-tiled (1), never linear.
+  req.dest_tiled = true;
   req.dest_swap_rb = info.copy_dest_info.copy_dest_swap();
   req.src_pwl_gamma = (req.src_rt_format == ColorRenderTargetFormat::k_8_8_8_8_GAMMA);
   req.dst_pwl_gamma = (req.dest_format == ColorFormat::k_8_8_8_8_GAMMA);
@@ -2691,14 +2708,42 @@ EdramDepthTransferRequest EdramManager::BuildDepthResolveRequest(const ResolveIn
   req.rect_height = std::min(sc_h, (rt_height > req.rect_y) ? (rt_height - req.rect_y) : 0U);
   req.guest_offset_x = xello::base::ExtractBits(info.copy_dest_pixel_offset, 0U, 16U);
   req.guest_offset_y = xello::base::ExtractBits(info.copy_dest_pixel_offset, 16U, 16U);
+  if (req.guest_offset_x >= req.guest_pitch_pixels) {
+    req.guest_offset_x = 0U;
+  }
   req.msaa_samples = info.surface_info.msaa_samples();
   req.depth_format = info.source_depth_info.depth_format();
   req.endian = info.copy_dest_info.copy_dest_endian();
   req.sample_select = info.copy_control.copy_sample_select();
-  req.guest_tiled = info.copy_dest_info.copy_dest_array();
+  req.guest_tiled = true;
   req.include_stencil = true;
   req.clear_after_resolve = info.copy_control.depth_clear_enable();
   return req;
+}
+
+EdramTier EdramManager::PredictRenderPassTier(const EdramPassDesc& pass_desc,
+                                              MsaaSamples msaa_samples,
+                                              bool force_tier_a) const noexcept {
+  if (!impl_->initialized || force_tier_a) {
+    return EdramTier::kTierA_NativeTBDR;
+  }
+  const bool rov_available = (impl_->rov_engine != nullptr && impl_->rov_engine->IsInitialized());
+  if (!rov_available) {
+    return EdramTier::kTierA_NativeTBDR;
+  }
+  const EdramTierPolicy& policy = impl_->ActiveTierPolicy();
+  bool any_needs_tier_b_unpack = SurfaceHasResidentTierTiles(
+      policy.tile_tracker(), pass_desc.depth_target, EdramTier::kTierB_BitExactROV);
+  for (std::uint32_t i = 0U; i < 4U && !any_needs_tier_b_unpack; ++i) {
+    any_needs_tier_b_unpack = SurfaceHasResidentTierTiles(
+        policy.tile_tracker(), pass_desc.color_targets[i], EdramTier::kTierB_BitExactROV);
+  }
+  const bool retain_msaa_on_tier_b =
+      (MsaaSampleCount(msaa_samples) > 1U) && any_needs_tier_b_unpack;
+  const EdramModeOverride mode_override =
+      retain_msaa_on_tier_b ? EdramModeOverride::kTierB : GetConfiguredEdramModeOverride();
+  const EdramTierDecision eval = policy.EvaluateRenderPass(pass_desc, mode_override);
+  return eval.selected_tier;
 }
 
 EdramTileTracker& EdramManager::tile_tracker() noexcept {

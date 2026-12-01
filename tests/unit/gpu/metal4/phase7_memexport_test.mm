@@ -5,6 +5,7 @@
 #include "xello/gpu/common/command_processor.h"
 #include "xello/gpu/common/edram_math.h"
 #include "xello/gpu/common/registers.h"
+#include "xello/gpu/common/texture_tiling.h"
 #include "xello/gpu/common/xenos.h"
 #include "xello/gpu/metal4/edram_manager.h"
 #include "xello/gpu/metal4/edram_rov.h"
@@ -1205,7 +1206,8 @@ TEST_CASE("Sprint 1 P0-6: Zero-Copy UMA gpu.readback_mode (none / fast / full / 
   auto read_pixel_center = [&]() {
     const auto* dst = memory.TranslatePhysical(k_resolve_phys);
     std::uint32_t word = 0U;
-    std::memcpy(&word, dst + ((32U * k_w + 32U) * 4U), sizeof(word));
+    std::memcpy(&word, dst + static_cast<std::size_t>(TiledOffset2D(32U, 32U, k_w, 4U)),
+                sizeof(word));
     return word;
   };
 

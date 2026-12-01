@@ -20,6 +20,12 @@ void StoreFpResult(PpcEmitContext& ctx, const DecodedInstr& instr, hir::HIRValue
   }
 }
 
+// PowerISA 2.02 single-precision rounding (f64 -> f32 -> f64 under active FPSCR.RN; M-4).
+[[nodiscard]] hir::HIRValue* RoundToSingleAsDouble(hir::HIRBuilder& b, hir::HIRValue* val64) {
+  hir::HIRValue* f32 = b.Convert(val64, hir::TypeName::kFloat32, hir::RoundingMode::kDynamic);
+  return b.Convert(f32, hir::TypeName::kFloat64);
+}
+
 void EmitFpCompare(PpcEmitContext& ctx, const DecodedInstr& instr) {
   auto& b = ctx.Builder();
   hir::HIRValue* fa = ctx.LoadFpr(instr.ra);
@@ -76,85 +82,72 @@ bool EmitFpuInstruction(PpcEmitContext& ctx, const DecodedInstr& instr) {
           b.FpNeg(b.FpMulSub(ctx.LoadFpr(instr.ra), ctx.LoadFpr(instr.rc), ctx.LoadFpr(instr.rb))));
       return true;
 
-    // ---- Single-Precision Binary & Ternary Arithmetic (rounded to f32, stored as f64) ----
-    case PpcOpcode::kFadds: {
-      hir::HIRValue* a = b.Convert(ctx.LoadFpr(instr.ra), hir::TypeName::kFloat32);
-      hir::HIRValue* rhs = b.Convert(ctx.LoadFpr(instr.rb), hir::TypeName::kFloat32);
-      StoreFpResult(ctx, instr, b.Convert(b.FpAdd(a, rhs), hir::TypeName::kFloat64));
+    // ---- Single-Precision Binary & Ternary Arithmetic (PowerISA 2.02: full f64 op, single-round
+    //      final result f64 -> f32 -> f64 to eliminate double-rounding; M-4) ----
+    case PpcOpcode::kFadds:
+      StoreFpResult(
+          ctx, instr,
+          RoundToSingleAsDouble(b, b.FpAdd(ctx.LoadFpr(instr.ra), ctx.LoadFpr(instr.rb))));
       return true;
-    }
-    case PpcOpcode::kFsubs: {
-      hir::HIRValue* a = b.Convert(ctx.LoadFpr(instr.ra), hir::TypeName::kFloat32);
-      hir::HIRValue* rhs = b.Convert(ctx.LoadFpr(instr.rb), hir::TypeName::kFloat32);
-      StoreFpResult(ctx, instr, b.Convert(b.FpSub(a, rhs), hir::TypeName::kFloat64));
+    case PpcOpcode::kFsubs:
+      StoreFpResult(
+          ctx, instr,
+          RoundToSingleAsDouble(b, b.FpSub(ctx.LoadFpr(instr.ra), ctx.LoadFpr(instr.rb))));
       return true;
-    }
-    case PpcOpcode::kFmuls: {
-      hir::HIRValue* a = b.Convert(ctx.LoadFpr(instr.ra), hir::TypeName::kFloat32);
-      hir::HIRValue* c = b.Convert(ctx.LoadFpr(instr.rc), hir::TypeName::kFloat32);
-      StoreFpResult(ctx, instr, b.Convert(b.FpMul(a, c), hir::TypeName::kFloat64));
+    case PpcOpcode::kFmuls:
+      StoreFpResult(
+          ctx, instr,
+          RoundToSingleAsDouble(b, b.FpMul(ctx.LoadFpr(instr.ra), ctx.LoadFpr(instr.rc))));
       return true;
-    }
-    case PpcOpcode::kFdivs: {
-      hir::HIRValue* a = b.Convert(ctx.LoadFpr(instr.ra), hir::TypeName::kFloat32);
-      hir::HIRValue* rhs = b.Convert(ctx.LoadFpr(instr.rb), hir::TypeName::kFloat32);
-      StoreFpResult(ctx, instr, b.Convert(b.FpDiv(a, rhs), hir::TypeName::kFloat64));
+    case PpcOpcode::kFdivs:
+      StoreFpResult(
+          ctx, instr,
+          RoundToSingleAsDouble(b, b.FpDiv(ctx.LoadFpr(instr.ra), ctx.LoadFpr(instr.rb))));
       return true;
-    }
-    case PpcOpcode::kFmadds: {
-      hir::HIRValue* a = b.Convert(ctx.LoadFpr(instr.ra), hir::TypeName::kFloat32);
-      hir::HIRValue* c = b.Convert(ctx.LoadFpr(instr.rc), hir::TypeName::kFloat32);
-      hir::HIRValue* rhs = b.Convert(ctx.LoadFpr(instr.rb), hir::TypeName::kFloat32);
-      StoreFpResult(ctx, instr, b.Convert(b.FpMulAdd(a, c, rhs), hir::TypeName::kFloat64));
+    case PpcOpcode::kFmadds:
+      StoreFpResult(
+          ctx, instr,
+          RoundToSingleAsDouble(
+              b, b.FpMulAdd(ctx.LoadFpr(instr.ra), ctx.LoadFpr(instr.rc), ctx.LoadFpr(instr.rb))));
       return true;
-    }
-    case PpcOpcode::kFmsubs: {
-      hir::HIRValue* a = b.Convert(ctx.LoadFpr(instr.ra), hir::TypeName::kFloat32);
-      hir::HIRValue* c = b.Convert(ctx.LoadFpr(instr.rc), hir::TypeName::kFloat32);
-      hir::HIRValue* rhs = b.Convert(ctx.LoadFpr(instr.rb), hir::TypeName::kFloat32);
-      StoreFpResult(ctx, instr, b.Convert(b.FpMulSub(a, c, rhs), hir::TypeName::kFloat64));
+    case PpcOpcode::kFmsubs:
+      StoreFpResult(
+          ctx, instr,
+          RoundToSingleAsDouble(
+              b, b.FpMulSub(ctx.LoadFpr(instr.ra), ctx.LoadFpr(instr.rc), ctx.LoadFpr(instr.rb))));
       return true;
-    }
-    case PpcOpcode::kFnmadds: {
-      hir::HIRValue* a = b.Convert(ctx.LoadFpr(instr.ra), hir::TypeName::kFloat32);
-      hir::HIRValue* c = b.Convert(ctx.LoadFpr(instr.rc), hir::TypeName::kFloat32);
-      hir::HIRValue* rhs = b.Convert(ctx.LoadFpr(instr.rb), hir::TypeName::kFloat32);
-      StoreFpResult(ctx, instr, b.Convert(b.FpNeg(b.FpMulAdd(a, c, rhs)), hir::TypeName::kFloat64));
+    case PpcOpcode::kFnmadds:
+      StoreFpResult(
+          ctx, instr,
+          RoundToSingleAsDouble(b, b.FpNeg(b.FpMulAdd(ctx.LoadFpr(instr.ra), ctx.LoadFpr(instr.rc),
+                                                      ctx.LoadFpr(instr.rb)))));
       return true;
-    }
-    case PpcOpcode::kFnmsubs: {
-      hir::HIRValue* a = b.Convert(ctx.LoadFpr(instr.ra), hir::TypeName::kFloat32);
-      hir::HIRValue* c = b.Convert(ctx.LoadFpr(instr.rc), hir::TypeName::kFloat32);
-      hir::HIRValue* rhs = b.Convert(ctx.LoadFpr(instr.rb), hir::TypeName::kFloat32);
-      StoreFpResult(ctx, instr, b.Convert(b.FpNeg(b.FpMulSub(a, c, rhs)), hir::TypeName::kFloat64));
+    case PpcOpcode::kFnmsubs:
+      StoreFpResult(
+          ctx, instr,
+          RoundToSingleAsDouble(b, b.FpNeg(b.FpMulSub(ctx.LoadFpr(instr.ra), ctx.LoadFpr(instr.rc),
+                                                      ctx.LoadFpr(instr.rb)))));
       return true;
-    }
 
     // ---- Square Root, Reciprocal Estimates, Select, Moves & Rounding ----
     case PpcOpcode::kFsqrt:
       StoreFpResult(ctx, instr, b.FpSqrt(ctx.LoadFpr(instr.rb)));
       return true;
-    case PpcOpcode::kFsqrts: {
-      hir::HIRValue* f32 = b.Convert(ctx.LoadFpr(instr.rb), hir::TypeName::kFloat32);
-      StoreFpResult(ctx, instr, b.Convert(b.FpSqrt(f32), hir::TypeName::kFloat64));
+    case PpcOpcode::kFsqrts:
+      StoreFpResult(ctx, instr, RoundToSingleAsDouble(b, b.FpSqrt(ctx.LoadFpr(instr.rb))));
       return true;
-    }
     case PpcOpcode::kFre:
       StoreFpResult(ctx, instr, b.FpRecip(ctx.LoadFpr(instr.rb)));
       return true;
-    case PpcOpcode::kFres: {
-      hir::HIRValue* f32 = b.Convert(ctx.LoadFpr(instr.rb), hir::TypeName::kFloat32);
-      StoreFpResult(ctx, instr, b.Convert(b.FpRecip(f32), hir::TypeName::kFloat64));
+    case PpcOpcode::kFres:
+      StoreFpResult(ctx, instr, RoundToSingleAsDouble(b, b.FpRecip(ctx.LoadFpr(instr.rb))));
       return true;
-    }
     case PpcOpcode::kFrsqrte:
       StoreFpResult(ctx, instr, b.FpRsqrt(ctx.LoadFpr(instr.rb)));
       return true;
-    case PpcOpcode::kFrsqrtes: {
-      hir::HIRValue* f32 = b.Convert(ctx.LoadFpr(instr.rb), hir::TypeName::kFloat32);
-      StoreFpResult(ctx, instr, b.Convert(b.FpRsqrt(f32), hir::TypeName::kFloat64));
+    case PpcOpcode::kFrsqrtes:
+      StoreFpResult(ctx, instr, RoundToSingleAsDouble(b, b.FpRsqrt(ctx.LoadFpr(instr.rb))));
       return true;
-    }
     case PpcOpcode::kFsel:
       // PowerPC fsel frt, fra, frc, frb: (fra >= 0.0) ? frc : frb (NaN selects frb).
       StoreFpResult(

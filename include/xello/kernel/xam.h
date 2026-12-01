@@ -258,6 +258,9 @@ using UiDialogCallback = std::function<UiDialogResponse(const UiDialogRequest&)>
 // XamConfig & Per-KernelState XamState
 // ============================================================================
 
+// Xbox 360 XC_LOCALE_* system locale constants (returned by xam.xex!@1495 / 0x05D7 XGetLocale).
+inline constexpr std::uint32_t default_system_locale_us = 36U;  // XC_LOCALE_UNITED_STATES (0x24)
+
 struct XamConfig {
   std::filesystem::path content_root;
   std::filesystem::path profile_root;
@@ -266,6 +269,7 @@ struct XamConfig {
   std::uint32_t license_mask = default_offline_license_mask;
   std::uint32_t language = default_language_english;
   std::uint32_t locale = default_country_us;
+  std::uint32_t system_locale = default_system_locale_us;
   UiDialogCallback ui_callback;
 };
 
@@ -274,6 +278,7 @@ struct LaunchTitleRequest {
   std::string mount_path;
   std::string command_line;
   std::uint32_t flags = 0U;
+  bool is_content_package = false;
   bool requested = false;
 };
 
@@ -304,6 +309,7 @@ class XamState {
   [[nodiscard]] std::vector<std::uint8_t> GetLaunchData() const;
   void RecordLaunchTitleRequest(LaunchTitleRequest request);
   [[nodiscard]] LaunchTitleRequest GetLaunchTitleRequest() const;
+  void ClearLaunchTitleRequest();
 
   // Locale, language, UI toast configuration & inactivity state.
   [[nodiscard]] std::uint32_t language() const noexcept {
@@ -317,6 +323,12 @@ class XamState {
   }
   void set_locale(std::uint32_t locale) noexcept {
     locale_.store(locale, std::memory_order_release);
+  }
+  [[nodiscard]] std::uint32_t system_locale() const noexcept {
+    return system_locale_.load(std::memory_order_acquire);
+  }
+  void set_system_locale(std::uint32_t system_locale) noexcept {
+    system_locale_.store(system_locale, std::memory_order_release);
   }
 
   [[nodiscard]] std::uint32_t notify_ui_position() const noexcept {
@@ -421,6 +433,7 @@ class XamState {
 
   std::atomic<std::uint32_t> language_{default_language_english};
   std::atomic<std::uint32_t> locale_{default_country_us};
+  std::atomic<std::uint32_t> system_locale_{default_system_locale_us};
   std::atomic<std::uint32_t> notify_ui_position_{0U};
   std::atomic<std::uint32_t> notify_ui_delay_ms_{0U};
   std::atomic<bool> inactivity_processing_enabled_{true};

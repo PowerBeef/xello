@@ -737,13 +737,16 @@ TEST_CASE("Golden Test 2: Textured + lit pixel shader with tfetch 2D, MULADDv, R
       .src_reg = {1U, 1U, 0U},
       .src_is_const = {false, false, false},
   });
-  // Slot 2: rsq r3.y, r3.x (inverse length)
+  // Slot 2: rsq r3.y, r3.x (inverse length; scalar ALU reads operand 0 from src3_swiz[3] W lane)
   b.AddAluSlot(AluInstruction{
       .scalar_opc = AluScalarOpcode::kRecipSqIeee,
       .scalar_dest = 3U,
       .scalar_write_mask = 0x2U,
       .src_reg = {0U, 0U, 3U},
       .src_is_const = {false, false, false},
+      .src_swiz = {0x00U, 0x00U,
+                   EncodeAluSwizzle({SwizzleChannel::kX, SwizzleChannel::kX, SwizzleChannel::kX,
+                                     SwizzleChannel::kX})},
   });
   // Slot 3: mad r4.xyzw, r2, c0, c1 (texture * diffuse + ambient)
   b.AddAluSlot(AluInstruction{
@@ -1215,19 +1218,27 @@ TEST_CASE("Golden Test 5: Cube/3D/1D tfetch, getCompTexLOD, getGradients, oDepth
   tf_bcf.dimension = TextureDimension::k2D;
   b.AddTFetchSlot(tf_bcf);
 
-  // Slot 11: combine & export oColor0 + oDepth (scalar export!)
+  // Slot 11: export oColor0 = r3 + r4; Slot 12: scalar-only export oDepth = r6.w + r6.x.
+  // Xenos R500 export_data routes all lanes to vector_dest (one export target per ALU slot).
   const std::uint32_t s_exp = b.AddAluSlot(AluInstruction{
       .vector_opc = AluVectorOpcode::kAdd,
-      .scalar_opc = AluScalarOpcode::kAdds,
       .vector_dest = 0U,
       .vector_write_mask = 0xFU,
+      .export_data = true,
+      .src_reg = {3U, 4U, 0U},
+      .src_is_const = {false, false, false},
+  });
+  b.AddAluSlot(AluInstruction{
+      .scalar_opc = AluScalarOpcode::kAdds,
+      .vector_dest = static_cast<std::uint8_t>(export_depth),
+      .vector_write_mask = 0x0U,
       .scalar_dest = static_cast<std::uint8_t>(export_depth),
       .scalar_write_mask = 0x1U,
       .export_data = true,
-      .src_reg = {3U, 4U, 6U},
+      .src_reg = {0U, 0U, 6U},
       .src_is_const = {false, false, false},
   });
-  // Slot 12: also consume r5, r7, r8, r9 via memexport eA & eM0
+  // Slot 13..14: also consume r5, r7, r8, r9 via memexport eA & eM0
   const std::uint32_t s_mem = b.AddAluSlot(AluInstruction{
       .vector_opc = AluVectorOpcode::kAdd,
       .vector_dest = static_cast<std::uint8_t>(export_mem_addr),
@@ -1270,7 +1281,7 @@ TEST_CASE("Golden Test 5: Cube/3D/1D tfetch, getCompTexLOD, getGradients, oDepth
   b.AddCf(ControlFlowInstruction{
       .opcode = ControlFlowOpcode::kExec,
       .address = s_exp,
-      .count = 1U,
+      .count = 2U,
   });
   b.AddCf(ControlFlowInstruction{
       .opcode = ControlFlowOpcode::kAlloc,
@@ -1823,13 +1834,19 @@ TEST_CASE("Comprehensive ALU opcode & VertexFormat MSL 4.1 emission sweep", "[gp
 
     const std::uint32_t exp_slot = b.AddAluSlot(AluInstruction{
         .vector_opc = AluVectorOpcode::kMax,
-        .scalar_opc = AluScalarOpcode::kAdds,
         .vector_dest = static_cast<std::uint8_t>(export_position),
         .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {1U, 1U, 0U},
+    });
+    b.AddAluSlot(AluInstruction{
+        .scalar_opc = AluScalarOpcode::kAdds,
+        .vector_dest = static_cast<std::uint8_t>(export_point_size),
+        .vector_write_mask = 0x0U,
         .scalar_dest = static_cast<std::uint8_t>(export_point_size),
         .scalar_write_mask = 0x1U,
         .export_data = true,
-        .src_reg = {1U, 1U, 1U},
+        .src_reg = {0U, 0U, 1U},
     });
     b.AddCf(ControlFlowInstruction{
         .opcode = ControlFlowOpcode::kAlloc,
@@ -1839,7 +1856,7 @@ TEST_CASE("Comprehensive ALU opcode & VertexFormat MSL 4.1 emission sweep", "[gp
     b.AddCf(ControlFlowInstruction{
         .opcode = ControlFlowOpcode::kExecEnd,
         .address = exp_slot,
-        .count = 1U,
+        .count = 2U,
     });
 
     const CompiledShader compiled =
@@ -2580,14 +2597,21 @@ TEST_CASE("Phase 7: Zero-copy UMA memexport analysis, stream descriptors & MSL 4
     });
     b.AddAluSlot(AluInstruction{
         .vector_opc = AluVectorOpcode::kMax,
-        .scalar_opc = AluScalarOpcode::kAdds,
         .vector_dest = static_cast<std::uint8_t>(export_mem_data_first + 3U),
         .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {4U, 4U, 0U},
+        .src_is_const = {true, true, false},
+    });
+    b.AddAluSlot(AluInstruction{
+        .scalar_opc = AluScalarOpcode::kAdds,
+        .vector_dest = static_cast<std::uint8_t>(export_mem_data_last),
+        .vector_write_mask = 0x0U,
         .scalar_dest = static_cast<std::uint8_t>(export_mem_data_last),
         .scalar_write_mask = 0x1U,
         .export_data = true,
-        .src_reg = {4U, 4U, 5U},
-        .src_is_const = {true, true, true},
+        .src_reg = {0U, 0U, 5U},
+        .src_is_const = {false, false, true},
     });
 
     // Stream 1 (c11): eM0 written BEFORE eA (tests backpatching + buffered flush).
@@ -2645,14 +2669,21 @@ TEST_CASE("Phase 7: Zero-copy UMA memexport analysis, stream descriptors & MSL 4
 
     const std::uint32_t s3 = b.AddAluSlot(AluInstruction{
         .vector_opc = AluVectorOpcode::kAdd,
-        .scalar_opc = AluScalarOpcode::kAdds,
         .vector_dest = static_cast<std::uint8_t>(export_mem_data_first),
         .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {0U, 9U, 0U},
+        .src_is_const = {false, true, false},
+    });
+    b.AddAluSlot(AluInstruction{
+        .scalar_opc = AluScalarOpcode::kAdds,
+        .vector_dest = static_cast<std::uint8_t>(export_mem_addr),
+        .vector_write_mask = 0x0U,
         .scalar_dest = static_cast<std::uint8_t>(export_mem_addr),
         .scalar_write_mask = 0x1U,
         .export_data = true,
-        .src_reg = {0U, 9U, 13U},
-        .src_is_const = {false, true, true},
+        .src_reg = {0U, 0U, 13U},
+        .src_is_const = {false, false, true},
     });
 
     // Final position export.
@@ -2672,7 +2703,7 @@ TEST_CASE("Phase 7: Zero-copy UMA memexport analysis, stream descriptors & MSL 4
     b.AddCf(ControlFlowInstruction{
         .opcode = ControlFlowOpcode::kExec,
         .address = s0,
-        .count = 5U,
+        .count = 6U,
     });
     b.AddCf(ControlFlowInstruction{
         .opcode = ControlFlowOpcode::kAlloc,
@@ -2718,7 +2749,7 @@ TEST_CASE("Phase 7: Zero-copy UMA memexport analysis, stream descriptors & MSL 4
     b.AddCf(ControlFlowInstruction{
         .opcode = ControlFlowOpcode::kExec,
         .address = s3,
-        .count = 1U,
+        .count = 2U,
     });
     b.AddCf(ControlFlowInstruction{
         .opcode = ControlFlowOpcode::kLoopEnd,
@@ -3132,14 +3163,21 @@ TEST_CASE("Phase 7: Tessellation domain-evaluation mode & Tier-B ROV fragment mo
 
     const std::uint32_t s_body = ps_b.AddAluSlot(AluInstruction{
         .vector_opc = AluVectorOpcode::kAdd,
-        .scalar_opc = AluScalarOpcode::kAdds,
         .vector_dest = 0U,
         .vector_write_mask = 0xFU,
-        .scalar_dest = static_cast<std::uint8_t>(export_depth),
-        .scalar_write_mask = 0x1U,
         .export_data = true,
         .src_reg = {0U, 1U, 0U},
         .src_is_const = {false, true, false},
+    });
+    ps_b.AddAluSlot(AluInstruction{
+        .scalar_opc = AluScalarOpcode::kAdds,
+        .vector_dest = static_cast<std::uint8_t>(export_depth),
+        .vector_write_mask = 0x0U,
+        .scalar_dest = static_cast<std::uint8_t>(export_depth),
+        .scalar_write_mask = 0x1U,
+        .export_data = true,
+        .src_reg = {0U, 0U, 0U},
+        .src_is_const = {false, false, false},
     });
     ps_b.AddAluSlot(AluInstruction{
         .vector_opc = AluVectorOpcode::kMul,
@@ -3183,7 +3221,7 @@ TEST_CASE("Phase 7: Tessellation domain-evaluation mode & Tier-B ROV fragment mo
     ps_b.AddCf(ControlFlowInstruction{
         .opcode = ControlFlowOpcode::kExecEnd,
         .address = s_body,
-        .count = 4U,
+        .count = 5U,
     });
     ps_b.AddCf(ControlFlowInstruction{
         .opcode = ControlFlowOpcode::kExec,
@@ -3218,6 +3256,13 @@ TEST_CASE("Phase 7: Tessellation domain-evaluation mode & Tier-B ROV fragment mo
     CHECK(rov.msl_source.find("if (out.killed) { return; }") != std::string::npos);
     CHECK(rov.msl_source.find("[[color(0)]]") == std::string::npos);
     CHECK(rov.msl_source.find("[[depth(any)]]") == std::string::npos);
+    // 32-bpp eDRAM layout for k_2_10_10_10_AS_16_16_16_16 (10) & k_2_10_10_10_FLOAT_AS_16_16_16_16
+    // (12); only 5/7/15 are 64-bpp and double pitch_tiles.
+    CHECK(rov.msl_source.find("return fmt == 5u || fmt == 7u || fmt == 15u;") != std::string::npos);
+    CHECK(rov.msl_source.find("case 2u:\n    case 10u:") != std::string::npos);
+    CHECK(rov.msl_source.find("case 3u:\n    case 12u:") != std::string::npos);
+    CHECK(rov.msl_source.find("rov_params.edram_pitch_tiles * (rt_64bpp ? 2u : 1u)") !=
+          std::string::npos);
 
     // Invalid: tessellation_domain_mode on pixel shader fails cleanly.
     MslEmitOptions bad_dom{};
@@ -3814,17 +3859,19 @@ TEST_CASE("Sprint 1 P0-7: Tier-B ROV decal polygon-offset & Tier-A/Tier-B native
         .scalar_opc = AluScalarOpcode::kPredSetGt,
         .vector_dest = 0U,
         .vector_write_mask = 0xFU,
-        .scalar_dest = 1U,
-        .scalar_write_mask = 0x1U,
+        .scalar_dest = 0U,
+        .scalar_write_mask = 0x0U,
         .export_data = true,
         .src_reg = {0U, 0U, 0U},
         .src_swiz = {0U, 0U,
                      EncodeAluSwizzle({SwizzleChannel::kW, SwizzleChannel::kW, SwizzleChannel::kW,
                                        SwizzleChannel::kW})},
     });
-    // Slot 1: predicated scalar export oDepth = c[0].x when p0 is true.
+    // Slot 1: predicated scalar export oDepth = c[0].w + c[0].x when p0 is true.
     ps_b.AddAluSlot(AluInstruction{
         .scalar_opc = AluScalarOpcode::kAdds,
+        .vector_dest = static_cast<std::uint8_t>(export_depth),
+        .vector_write_mask = 0x0U,
         .scalar_dest = static_cast<std::uint8_t>(export_depth),
         .scalar_write_mask = 0x1U,
         .export_data = true,
@@ -4271,7 +4318,7 @@ TEST_CASE("Sprint #2 D3D9 MSL 4.1 emitter gaps (GAP-02/03/05/06/07)",
   SECTION(
       "D3D9-GAP-03 & GAP-06: XelloSystemConstantsLayout, PackD3D9StateFlags, VS epilogue, "
       "PS param_gen VPOS/VFACE") {
-    STATIC_CHECK(sizeof(XelloSystemConstantsLayout) == 256U);
+    STATIC_CHECK(sizeof(XelloSystemConstantsLayout) == 368U);
     STATIC_CHECK(sizeof(XelloMeshDrawParamsLayout) == 64U);
 
     RegisterFile regs;
@@ -4473,18 +4520,24 @@ TEST_CASE("Sprint #2 D3D9 MSL 4.1 emitter gaps (GAP-02/03/05/06/07)",
         .const_index = 2U,
         .dimension = TextureDimension::k2D,
     });
-    // Slot 2: export oPos = r1, scalar oPts = r2.x
+    // Slot 2: export oPos = r1; Slot 3: scalar export oPts = r2.x
     (void)vb.AddAluSlot(AluInstruction{
         .vector_opc = AluVectorOpcode::kMax,
-        .scalar_opc = AluScalarOpcode::kMaxs,
         .vector_dest = 62U,
         .vector_write_mask = 0xFU,
-        .scalar_dest = 63U,  // oPts
+        .export_data = true,
+        .src_reg = {1U, 1U, 0U},
+    });
+    (void)vb.AddAluSlot(AluInstruction{
+        .scalar_opc = AluScalarOpcode::kMaxs,
+        .vector_dest = 63U,  // oPts
+        .vector_write_mask = 0x0U,
+        .scalar_dest = 63U,
         .scalar_write_mask = 0x1U,
         .export_data = true,
-        .src_reg = {1U, 1U, 2U},
+        .src_reg = {0U, 0U, 2U},
     });
-    // Slot 3: export interp0 = r2
+    // Slot 4: export interp0 = r2
     (void)vb.AddAluSlot(AluInstruction{
         .vector_opc = AluVectorOpcode::kMax,
         .vector_dest = 0U,
@@ -4506,7 +4559,7 @@ TEST_CASE("Sprint #2 D3D9 MSL 4.1 emitter gaps (GAP-02/03/05/06/07)",
     vb.AddCf(ControlFlowInstruction{
         .opcode = ControlFlowOpcode::kExecEnd,
         .address = s0,
-        .count = 4U,
+        .count = 5U,
         .serialize = 0x05U,  // slots 0 & 1 are fetch
     });
 
@@ -5253,6 +5306,568 @@ TEST_CASE("Audit P0/HIGH fixes: BUG-07 ALU abs/rel, BUG-08 VLIW DCE, BUG-09 grad
       CHECK(res.msl_source.find("cf_pc = 3u;") != std::string::npos);
       CHECK(res.msl_source.find("xenos_sub_1(") != std::string::npos);
     }
+  }
+}
+
+TEST_CASE("Sprint 3 Track 1: UCP, lod_bias/getBCF, BC-PWL, interpolator qualifiers & 0-mask kill",
+          "[gpu][ucode]") {
+  SECTION("D3D9-GAP-10: PopulateUserClipPlanes & clip_dist[6] [[clip_distance]] on VS & Mesh VS") {
+    RegisterFile regs;
+    regs.SetUserClipPlane(0U, {1.0F, 0.0F, 0.0F, 0.5F});
+    regs.SetUserClipPlane(2U, {0.0F, 1.0F, 0.0F, -0.25F});
+    regs.SetUserClipPlane(4U, {0.0F, 0.0F, 1.0F, 0.0F});
+
+    XelloSystemConstantsLayout sys{};
+    // Disabled when ucp_ena == 0.
+    regs.Write(Register::kPaClClipCntl, 0U);
+    PopulateUserClipPlanes(regs, &sys);
+    CHECK(sys.user_clip_plane_mask == 0U);
+
+    // Enabled for planes 0, 2, 4 (0x15).
+    regs.Write(Register::kPaClClipCntl, 0x15U);
+    PopulateUserClipPlanes(regs, &sys);
+    CHECK((sys.user_clip_plane_mask & 0x3FU) == 0x15U);
+    CHECK(sys.user_clip_planes[0][0] == 1.0F);
+    CHECK(sys.user_clip_planes[0][3] == 0.5F);
+    CHECK(sys.user_clip_planes[2][1] == 1.0F);
+    CHECK(sys.user_clip_planes[2][3] == -0.25F);
+    CHECK(sys.user_clip_planes[4][2] == 1.0F);
+
+    // Disabled when clip_disable (bit 16) is set.
+    regs.Write(Register::kPaClClipCntl, 0x15U | (1U << 16U));
+    PopulateUserClipPlanes(regs, &sys);
+    CHECK(sys.user_clip_plane_mask == 0U);
+
+    // Minimal passthrough vertex shader.
+    UcodeProgramBuilder b;
+    const std::uint32_t s_pos = b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMax,
+        .vector_dest = static_cast<std::uint8_t>(export_position),
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {0U, 0U, 0U},
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kAlloc,
+        .alloc_type = AllocType::kPosition,
+        .alloc_size = 0U,
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExecEnd,
+        .address = s_pos,
+        .count = 1U,
+    });
+    const auto vs_words = b.Build();
+
+    // Default (UCP disabled): no clip_dist emitted.
+    const CompiledShader vs_no_ucp = CompileUcodeToMsl4(vs_words, ShaderType::kVertex);
+    REQUIRE(vs_no_ucp.ok);
+    CHECK(vs_no_ucp.msl_source.find("clip_distance") == std::string::npos);
+
+    // Standard VS with UCP enabled: clip_dist[6] evaluated in guest clip space before ndc_xy_scale.
+    EmitOptions vs_ucp_opts{};
+    vs_ucp_opts.emit_user_clip_planes = true;
+    const CompiledShader vs_ucp = CompileUcodeToMsl4(vs_words, ShaderType::kVertex, vs_ucp_opts);
+    REQUIRE(vs_ucp.ok);
+    CHECK(vs_ucp.msl_source.find("float clip_dist [[clip_distance]][6];") != std::string::npos);
+    const auto vte_pos = vs_ucp.msl_source.find("sys.d3d9_state_flags & 0x40u");
+    const auto ucp_pos = vs_ucp.msl_source.find("sys.user_clip_planes[ucp_i]");
+    const auto ndc_pos = vs_ucp.msl_source.find("sys.ndc_xy_scale");
+    REQUIRE(vte_pos != std::string::npos);
+    REQUIRE(ucp_pos != std::string::npos);
+    REQUIRE(ndc_pos != std::string::npos);
+    CHECK(vte_pos < ucp_pos);
+    CHECK(ucp_pos < ndc_pos);
+
+    // Mesh-callable VS with UCP enabled + buffer(7) immediate index path.
+    EmitOptions mesh_opts{};
+    mesh_opts.emit_mesh_callable_vs = true;
+    mesh_opts.emit_user_clip_planes = true;
+    const CompiledShader mesh_ucp = CompileUcodeToMsl4(vs_words, ShaderType::kVertex, mesh_opts);
+    REQUIRE(mesh_ucp.ok);
+    CHECK(mesh_ucp.msl_source.find("float clip_dist[6];") != std::string::npos);
+    CHECK(mesh_ucp.msl_source.find("float clip_dist [[clip_distance]][6];") != std::string::npos);
+    CHECK(mesh_ucp.msl_source.find("v.clip_dist[ci] = (a.clip_dist[ci] + b.clip_dist[ci])") !=
+          std::string::npos);
+    CHECK(mesh_ucp.msl_source.find("s.clip_dist[ci] = v.clip_dist[ci];") != std::string::npos);
+    CHECK(mesh_ucp.msl_source.find("mesh_immediate_indices [[buffer(7)]]") != std::string::npos);
+    CHECK(mesh_ucp.msl_source.find("(mp.flags & 8u) != 0u") != std::string::npos);
+  }
+
+  SECTION("D3D9-GAP-11 & D3D9-GAP-08: PackTextureFetchMetaWord, lod_bias, getBCF & BC-PWL decode") {
+    // Verify PackTextureFetchMetaWord bit-exact match with MSL xenos_sampler_lod_bias decode.
+    auto decode_msl_lod_bias = [](std::uint32_t meta) -> float {
+      const std::int32_t signed_raw = static_cast<std::int32_t>(meta << 10U) >> 22;
+      return static_cast<float>(signed_raw) * (1.0F / 32.0F);
+    };
+    const std::uint32_t meta_pos = PackTextureFetchMetaWord(0x60AU, 48, 6U, 7U, 2U, true);
+    CHECK((meta_pos & 0xFFFU) == 0x60AU);
+    CHECK(decode_msl_lod_bias(meta_pos) == 1.5F);
+    CHECK(((meta_pos >> 22U) & 7U) == 6U);
+    CHECK(((meta_pos >> 25U) & 7U) == 7U);
+    CHECK(((meta_pos >> 28U) & 7U) == 2U);
+    CHECK((meta_pos & texture_fetch_meta_pwl_gamma_bit) != 0U);
+
+    const std::uint32_t meta_neg = PackTextureFetchMetaWord(0x688U, -32, 0U, 1U, 6U, false);
+    CHECK((meta_neg & 0xFFFU) == 0x688U);
+    CHECK(decode_msl_lod_bias(meta_neg) == -1.0F);
+    CHECK(((meta_neg >> 28U) & 7U) == 6U);
+    CHECK((meta_neg & texture_fetch_meta_pwl_gamma_bit) == 0U);
+
+    // Pixel shader with tfetch2D (slot 5, instr lod_bias = 0 and != 0) + getBCF (slot 3, NO tex_3).
+    UcodeProgramBuilder b;
+    TextureFetchInstruction tf_zero{};
+    tf_zero.opcode = FetchOpcode::kTextureFetch;
+    tf_zero.src_reg = 0U;
+    tf_zero.dst_reg = 1U;
+    tf_zero.const_index = 5U;
+    tf_zero.dimension = TextureDimension::k2D;
+    tf_zero.use_computed_lod = true;
+    tf_zero.lod_bias = 0;
+    const std::uint32_t s_f0 = b.AddTFetchSlot(tf_zero);
+
+    TextureFetchInstruction tf_biased = tf_zero;
+    tf_biased.dst_reg = 2U;
+    tf_biased.lod_bias = 16;  // +1.0 instruction bias
+    b.AddTFetchSlot(tf_biased);
+
+    TextureFetchInstruction tf_bcf{};
+    tf_bcf.opcode = FetchOpcode::kGetTextureBorderColorFrac;
+    tf_bcf.src_reg = 0U;
+    tf_bcf.dst_reg = 3U;
+    tf_bcf.const_index = 3U;  // Slot 3 has NO kTextureFetch -> must not reference tex_3!
+    tf_bcf.dimension = TextureDimension::k2D;
+    b.AddTFetchSlot(tf_bcf);
+
+    const std::uint32_t s_comb = b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kAdd,
+        .vector_dest = 1U,
+        .vector_write_mask = 0xFU,
+        .src_reg = {1U, 2U, 0U},
+    });
+    const std::uint32_t s_exp = b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kAdd,
+        .vector_dest = 0U,
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {1U, 3U, 0U},
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExec,
+        .address = s_f0,
+        .count = 3U,
+        .serialize = MakeFetchSequence(3U, true),
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExec,
+        .address = s_comb,
+        .count = 1U,
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kAlloc,
+        .alloc_type = AllocType::kInterpolators,
+        .alloc_size = 0U,
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExecEnd,
+        .address = s_exp,
+        .count = 1U,
+    });
+
+    const CompiledShader ps = CompileUcodeToMsl4(b.Build(), ShaderType::kPixel);
+    REQUIRE(ps.ok);
+    CHECK(ps.msl_source.find("inline float xenos_sampler_lod_bias(") != std::string::npos);
+    CHECK(ps.msl_source.find("bias(xenos_sampler_lod_bias(fetch_consts, 5u))") !=
+          std::string::npos);
+    CHECK(ps.msl_source.find("bias(1.0f + xenos_sampler_lod_bias(fetch_consts, 5u))") !=
+          std::string::npos);
+    CHECK(ps.msl_source.find("inline float xenos_border_color_frac(") != std::string::npos);
+    CHECK(ps.msl_source.find("xenos_border_color_frac(fetch_consts, 3u,") != std::string::npos);
+    CHECK(ps.msl_source.find("tex_3") == std::string::npos);
+    CHECK(ps.msl_source.find("inline float3 xenos_pwl_decode_rgb(") != std::string::npos);
+    CHECK(ps.msl_source.find("(sys.texture_pwl_gamma_mask >> 5u) & 1u") != std::string::npos);
+    CHECK(ps.msl_source.find("fetch_consts.texture_fetch[5u].w & 0x80000000u") !=
+          std::string::npos);
+    CHECK(ps.msl_source.find("xenos_pwl_decode_rgb(") != std::string::npos);
+  }
+
+  SECTION("Interpolator qualifiers: ComputeInterpolatorQualifierMasks & flat/centroid MSL") {
+    RegisterFile regs;
+    // Uninitialized SQ_INTERPOLATOR_CNTL == 0 -> all smooth/center defaults.
+    auto masks = ComputeInterpolatorQualifierMasks(regs);
+    CHECK(masks.flat_mask == 0U);
+    CHECK(masks.centroid_mask == 0U);
+
+    // Retail RE5 SQ_INTERPOLATOR_CNTL = 0x00010001 at 1x MSAA -> interp0 smooth, no centroid.
+    regs.Write(Register::kSqInterpolatorCntl, 0x00010001U);
+    masks = ComputeInterpolatorQualifierMasks(regs);
+    CHECK((masks.flat_mask & 1U) == 0U);
+    CHECK(masks.centroid_mask == 0U);
+
+    // Explicit flat on interp0 & interp2 (param_shade = ~0x5 = 0xFFFA), 4x MSAA,
+    // sc_sample_cntl = 2 (kCentroidsAndCenters), sampling_pattern = ~0x3 (bits 0 & 1 centroid):
+    // bit 0 is flat (flat wins over centroid), bit 1 is centroid, bit 2 is flat.
+    regs.Write(Register::kRbSurfaceInfo, static_cast<std::uint32_t>(MsaaSamples::k4X) << 16U);
+    SqContextMisc ctx_misc{};
+    ctx_misc.set_sc_sample_cntl(2U);
+    regs.Write(Register::kSqContextMisc, ctx_misc.raw);
+    regs.Write(Register::kSqInterpolatorCntl, (0xFFFAU << 16U) | 0xFFFCU);
+    masks = ComputeInterpolatorQualifierMasks(regs);
+    CHECK(masks.flat_mask == 0x0005U);
+    CHECK(masks.centroid_mask == 0x0002U);
+
+    // sc_sample_cntl = 0 (kCentroidsOnly) at 4x MSAA: every non-flat interpolator is centroid.
+    regs.Write(Register::kSqContextMisc, 0U);
+    masks = ComputeInterpolatorQualifierMasks(regs);
+    CHECK(masks.flat_mask == 0x0005U);
+    CHECK(masks.centroid_mask == static_cast<std::uint16_t>(~0x0005U));
+
+    // Emit pixel shader with 3 interpolators (0=flat, 1=centroid, 2=default smooth/center).
+    UcodeProgramBuilder b;
+    const std::uint32_t s_a = b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kAdd,
+        .vector_dest = 3U,
+        .vector_write_mask = 0xFU,
+        .src_reg = {0U, 1U, 0U},
+    });
+    const std::uint32_t s_exp = b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kAdd,
+        .vector_dest = 0U,
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {3U, 2U, 0U},
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExec,
+        .address = s_a,
+        .count = 1U,
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kAlloc,
+        .alloc_type = AllocType::kInterpolators,
+        .alloc_size = 0U,
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExecEnd,
+        .address = s_exp,
+        .count = 1U,
+    });
+
+    EmitOptions opts{};
+    opts.interpolator_flat_mask = 0x0001U;
+    opts.interpolator_centroid_mask = 0x0002U;
+    const CompiledShader ps = CompileUcodeToMsl4(b.Build(), ShaderType::kPixel, opts);
+    REQUIRE(ps.ok);
+    CHECK(ps.msl_source.find("float4 interp0 [[user(interp0), flat]];") != std::string::npos);
+    CHECK(ps.msl_source.find("float4 interp1 [[user(interp1), centroid_perspective]];") !=
+          std::string::npos);
+    CHECK(ps.msl_source.find("float4 interp2 [[user(interp2)]];") != std::string::npos);
+  }
+
+  SECTION("Zero-write-mask vector & scalar kill_* instructions survive DCE optimization") {
+    // r1 is produced solely to feed zero-write-mask vector killgt & scalar killeq; oColor0
+    // exports c0 directly without reading r1. DCE must preserve BOTH kills and r1's producer!
+    UcodeProgramBuilder b;
+    const std::uint32_t s_prod = b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kAdd,
+        .vector_dest = 1U,
+        .vector_write_mask = 0xFU,
+        .src_reg = {0U, 0U, 0U},
+        .src_is_const = {false, true, false},
+    });
+    b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kKillGt,
+        .scalar_opc = AluScalarOpcode::kKillEq,
+        .vector_dest = 2U,
+        .vector_write_mask = 0x0U,  // ZERO write mask!
+        .scalar_dest = 2U,
+        .scalar_write_mask = 0x0U,  // ZERO write mask!
+        .export_data = false,
+        .src_reg = {1U, 1U, 1U},
+        .src_is_const = {false, true, false},
+    });
+    const std::uint32_t s_exp = b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMax,
+        .vector_dest = 0U,
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {0U, 0U, 0U},
+        .src_is_const = {true, true, false},
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExec,
+        .address = s_prod,
+        .count = 2U,
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kAlloc,
+        .alloc_type = AllocType::kInterpolators,
+        .alloc_size = 0U,
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExecEnd,
+        .address = s_exp,
+        .count = 1U,
+    });
+
+    const CompiledShader ps =
+        CompileUcodeToMsl4(b.Build(), ShaderType::kPixel, EmitOptions{}, DecodeOptions{},
+                           AnalyzeOptions{.run_optimizations = true});
+    REQUIRE(ps.ok);
+    const auto first_discard = ps.msl_source.find("discard_fragment();");
+    REQUIRE(first_discard != std::string::npos);
+    const auto second_discard = ps.msl_source.find("discard_fragment();", first_discard + 1U);
+    CHECK(second_discard != std::string::npos);
+    // Producer of r[1] must also remain live!
+    CHECK(ps.msl_source.find("r[1] = ") != std::string::npos);
+  }
+}
+
+TEST_CASE("Sprint 3 Wave 3: Xenos R500 ALU hardware invariants", "[gpu][ucode][sprint3]") {
+  SECTION("RelativeRegister d1[29]: 0 = aL (loop counter), 1 = a0 (address register)") {
+    static_assert(static_cast<std::uint8_t>(RelativeRegister::kLoopAL) == 0U);
+    static_assert(static_cast<std::uint8_t>(RelativeRegister::kAddressA0) == 1U);
+
+    UcodeProgramBuilder b;
+    // Slot 0: maxas r1.x, r0.x (sets a0)
+    const std::uint32_t s0 = b.AddAluSlot(AluInstruction{
+        .scalar_opc = AluScalarOpcode::kMovAs,
+        .scalar_dest = 1U,
+        .scalar_write_mask = 0x1U,
+        .src_reg = {0U, 0U, 0U},
+        .src_swiz = {0U, 0U,
+                     EncodeAluSwizzle({SwizzleChannel::kX, SwizzleChannel::kX, SwizzleChannel::kX,
+                                       SwizzleChannel::kX})},
+    });
+    // Slot 1: add r2, c[11 + a0], c[12 + a0] (d1[29] = 1 -> kAddressA0)
+    b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kAdd,
+        .vector_dest = 2U,
+        .vector_write_mask = 0xFU,
+        .src_reg = {11U, 12U, 0U},
+        .src_is_const = {true, true, false},
+        .src_rel_addr = {true, true, false},
+        .relative_addressing = RelativeRegister::kAddressA0,
+        .const_0_rel_abs = true,
+        .const_1_rel_abs = true,
+    });
+    // Slot 2: add oPos, r2, c[20 + aL] (d1[29] = 0 -> kLoopAL)
+    b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kAdd,
+        .vector_dest = static_cast<std::uint8_t>(export_position),
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {2U, 20U, 0U},
+        .src_is_const = {false, true, false},
+        .src_rel_addr = {false, true, false},
+        .relative_addressing = RelativeRegister::kLoopAL,
+        .const_0_rel_abs = true,
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kAlloc,
+        .alloc_type = AllocType::kPosition,
+        .alloc_size = 0U,
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExecEnd,
+        .address = s0,
+        .count = 3U,
+    });
+
+    const CompiledShader vs = CompileUcodeToMsl4(b.Build(), ShaderType::kVertex);
+    REQUIRE(vs.ok);
+    CHECK(vs.msl_source.find("float_consts[clamp(int(11) + a0, 0, 255)]") != std::string::npos);
+    CHECK(vs.msl_source.find("float_consts[clamp(int(12) + a0, 0, 255)]") != std::string::npos);
+    CHECK(vs.msl_source.find("float_consts[clamp(int(20) + aL, 0, 255)]") != std::string::npos);
+  }
+
+  SECTION("export_data unified vector_dest & 0.0f/1.0f constant lanes (Forza 4 / Halo 4 / MCLA)") {
+    UcodeProgramBuilder b;
+    // Slot 0: Dual-issue vector+scalar export to oPos: vm=0x2 (y=vec), sm=0x1 (x=sca),
+    //         srel=0 (leaves zw untouched, matching Forza 4 VS D812C62CE571E841 slot 10).
+    const std::uint32_t s0 = b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kAdd,
+        .scalar_opc = AluScalarOpcode::kAdds,
+        .vector_dest = static_cast<std::uint8_t>(export_position),
+        .vector_write_mask = 0x2U,
+        .scalar_dest = 0U,  // Ignored on export_data; must still route to oPos (62), NOT o0!
+        .scalar_write_mask = 0x1U,
+        .export_data = true,
+        .src_reg = {0U, 1U, 0U},
+        .src_is_const = {false, true, false},
+    });
+    // Slot 1: Constant 1.0f (vm & sm = 0x8 -> w=1.0f) + constant 0.0f (srel=1, ~(vm|sm)=0x4 ->
+    //         z=0.0f) + vector xy (vm & ~sm = 0x3), matching Halo 4 / MCLA 2D UI shaders.
+    b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMax,
+        .scalar_opc = AluScalarOpcode::kRetainPrev,
+        .vector_dest = static_cast<std::uint8_t>(export_position),
+        .vector_write_mask = 0xBU,
+        .scalar_dest = 0U,
+        .scalar_dest_rel = true,
+        .scalar_write_mask = 0x8U,
+        .export_data = true,
+        .src_reg = {0U, 0U, 0U},
+    });
+    // Slot 2: Pure all-zero export to interp0 (vm=0, sm=0, srel=1 -> out.interp0 = float4(0.0f)).
+    b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMax,
+        .vector_dest = 0U,
+        .vector_write_mask = 0x0U,
+        .scalar_dest = 0U,
+        .scalar_dest_rel = true,
+        .scalar_write_mask = 0x0U,
+        .export_data = true,
+        .src_reg = {0U, 0U, 0U},
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kAlloc,
+        .alloc_type = AllocType::kPosition,
+        .alloc_size = 0U,
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kAlloc,
+        .alloc_type = AllocType::kInterpolators,
+        .alloc_size = 0U,
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExecEnd,
+        .address = s0,
+        .count = 3U,
+    });
+
+    const CompiledShader vs =
+        CompileUcodeToMsl4(b.Build(), ShaderType::kVertex, EmitOptions{}, DecodeOptions{},
+                           AnalyzeOptions{.run_optimizations = true});
+    REQUIRE(vs.ok);
+    CHECK(vs.ir_module.metadata.writes_position);
+    CHECK(vs.ir_module.metadata.interpolator_mask == 0x1U);
+    CHECK(vs.msl_source.find("out.position.y = (v_") != std::string::npos);
+    CHECK(vs.msl_source.find("out.position.x = s_") != std::string::npos);
+    CHECK(vs.msl_source.find("out.position.w = 1.0f;") != std::string::npos);
+    CHECK(vs.msl_source.find("out.position.z = 0.0f;") != std::string::npos);
+    CHECK(vs.msl_source.find("out.interp0 = float4(0.0f);") != std::string::npos);
+  }
+
+  SECTION("Scalar-const ops (mulsc/addsc/subsc) 8-bit const, temp GPR & W/X swizzle") {
+    // 1. Halo 4 pattern: addsc0 with src3_sel=1 (src_is_const[2]=false), raw const 254 (0xFE ->
+    //    reg=62, rel=1, abs=1), raw_swiz=0xC1 -> temp_reg = 0 | (1<<1) | (0xC1 & 0x3C) = 2 (r2),
+    //    temp_chan = X (raw & 3 = 1 -> Y), const_chan = DecodeAluSwizzle(0xC1)[3] = ((3+3)&3) = Z!
+    // 2. Forza 4 pattern: subsc0 with src3_sel=0, const 255, raw_swiz=0x41 -> temp_reg=0 (r0),
+    //    temp_chan = Y, const_chan = DecodeAluSwizzle(0x41)[3] = ((1+3)&3) = X -> c255.x - r0.y!
+    UcodeProgramBuilder b;
+    const std::uint32_t s0 = b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kAdd,
+        .scalar_opc = AluScalarOpcode::kAddConst0,
+        .vector_dest = 1U,
+        .vector_write_mask = 0xFU,
+        .scalar_dest = 3U,
+        .scalar_write_mask = 0x1U,
+        .src_reg = {0U, 5U, 62U},  // raw 0xFE = 62 | 0x40 (rel) | 0x80 (abs)
+        .src_is_const = {false, true, false},
+        .src_rel_addr = {false, false, true},
+        .src_abs = {false, false, true},
+        .src_swiz = {0x00U, 0x00U, 0xC1U},
+    });
+    b.AddAluSlot(AluInstruction{
+        .scalar_opc = AluScalarOpcode::kSubConst0,
+        .scalar_dest = 3U,
+        .scalar_write_mask = 0x2U,
+        .src_reg = {0U, 0U, 255U},
+        .src_is_const = {false, false, true},
+        .src_swiz = {0x00U, 0x00U, 0x41U},
+    });
+    // Slot 2: addsc1 with paired vector const + const_1_rel_abs=true (abs_constants=true) ->
+    //         c[10] gets abs=true from const_1_rel_abs (NOT const_0_rel_abs=false!).
+    b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMul,
+        .scalar_opc = AluScalarOpcode::kAddConst1,
+        .vector_dest = 4U,
+        .vector_write_mask = 0xFU,
+        .scalar_dest = 3U,
+        .scalar_write_mask = 0x4U,
+        .abs_constants = true,
+        .src_reg = {1U, 2U, 10U},
+        .src_is_const = {false, true, true},
+        .src_swiz = {0x00U, 0x00U, 0x04U},  // temp_reg = 1 | 0 | 4 = r5, c10.w, r5.x
+        .const_0_rel_abs = false,
+        .const_1_rel_abs = true,
+    });
+    b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kAdd,
+        .vector_dest = 0U,
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {3U, 4U, 0U},
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kAlloc,
+        .alloc_type = AllocType::kInterpolators,
+        .alloc_size = 0U,
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExecEnd,
+        .address = s0,
+        .count = 4U,
+    });
+
+    const CompiledShader ps =
+        CompileUcodeToMsl4(b.Build(), ShaderType::kPixel, EmitOptions{}, DecodeOptions{},
+                           AnalyzeOptions{.run_optimizations = false});
+    REQUIRE(ps.ok);
+    // Slot 0: c[254].z + r[2].y
+    CHECK(ps.msl_source.find("(float_consts[254].z + r[2].y)") != std::string::npos);
+    // Slot 1: c[255].x - r[0].y
+    CHECK(ps.msl_source.find("(float_consts[255].x - r[0].y)") != std::string::npos);
+    // Slot 2: fabs(c[10].w) + r[5].x
+    CHECK(ps.msl_source.find("(fabs(float_consts[10].w) + r[5].x)") != std::string::npos);
+  }
+
+  SECTION("Scalar 2-op & 1-op swizzle convention: operand 0 = W lane, operand 1 = X lane") {
+    // Halo 4 52128CD6548D7B57 slot 28: subs r2.x, r3.y, r3.x with raw_swiz = 0xBC ([X,X,Y,Y]):
+    //   a = src3_swiz[3] = Y (r3.y), b = src3_swiz[0] = X (r3.x) -> (r[3].y - r[3].x).
+    // 1-op rcp r2.y, r3.z with raw_swiz = EncodeAluSwizzle({kX, kX, kX, kZ}) -> xenos_rcp(r[3].z).
+    UcodeProgramBuilder b;
+    const std::uint32_t s0 = b.AddAluSlot(AluInstruction{
+        .scalar_opc = AluScalarOpcode::kSubs,
+        .scalar_dest = 2U,
+        .scalar_write_mask = 0x1U,
+        .src_reg = {0U, 0U, 3U},
+        .src_swiz = {0x00U, 0x00U, 0xBCU},
+    });
+    b.AddAluSlot(AluInstruction{
+        .scalar_opc = AluScalarOpcode::kRecipIeee,
+        .scalar_dest = 2U,
+        .scalar_write_mask = 0x2U,
+        .src_reg = {0U, 0U, 3U},
+        .src_swiz = {0x00U, 0x00U,
+                     EncodeAluSwizzle({SwizzleChannel::kX, SwizzleChannel::kX, SwizzleChannel::kX,
+                                       SwizzleChannel::kZ})},
+    });
+    b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMax,
+        .vector_dest = 0U,
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {2U, 2U, 0U},
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kAlloc,
+        .alloc_type = AllocType::kInterpolators,
+        .alloc_size = 0U,
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExecEnd,
+        .address = s0,
+        .count = 3U,
+    });
+
+    const CompiledShader ps =
+        CompileUcodeToMsl4(b.Build(), ShaderType::kPixel, EmitOptions{}, DecodeOptions{},
+                           AnalyzeOptions{.run_optimizations = false});
+    REQUIRE(ps.ok);
+    CHECK(ps.msl_source.find("(r[3].y - r[3].x)") != std::string::npos);
+    CHECK(ps.msl_source.find("xenos_rcp(r[3].z)") != std::string::npos);
   }
 }
 

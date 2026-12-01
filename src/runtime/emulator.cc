@@ -39,6 +39,7 @@
 #include "xello/kernel/xthread.h"
 #include "xello/memory/module_info.h"
 #include "xello/vfs/module_info.h"
+#include "xello/vfs/stfs_container_device.h"
 #include "xello/vfs/virtual_file_system.h"
 
 #include <algorithm>
@@ -50,6 +51,8 @@
 #include <shared_mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -161,6 +164,595 @@ void DrainAndJoinGuestThreads(kernel::KernelState& ks, std::uint32_t exit_code) 
     }
   }
 }
+
+// ============================================================================
+// Clean-Room VFS-Backed STFS Container Device (for XamContentLaunchImageFromFileInternal)
+// ============================================================================
+// Mounts an STFS (CON/LIVE/PIRS) package stored inside another VfsDevice (e.g. a retail XGD3
+// compilation/XBLA disc ISO) directly via VfsFile::ReadSync with zero disk extraction/copying.
+
+constexpr std::uint64_t k_vfs_stfs_block_size = vfs::StfsContainerDevice::kBlockSize;
+constexpr std::uint32_t k_vfs_stfs_blocks_per_table = vfs::StfsContainerDevice::kBlocksPerHashTable;
+constexpr std::uint32_t k_vfs_stfs_blocks_per_l1 = vfs::StfsContainerDevice::kBlocksPerL1Table;
+constexpr std::uint32_t k_vfs_stfs_end_of_chain = vfs::StfsContainerDevice::kEndOfChain;
+constexpr std::uint64_t k_vfs_stfs_min_header = 0x3C0ULL;
+constexpr std::size_t k_vfs_stfs_hash_entry_size = 24U;
+constexpr std::size_t k_vfs_stfs_file_entry_size = 64U;
+constexpr std::size_t k_vfs_stfs_max_name_len = 40U;
+constexpr std::uint16_t k_vfs_stfs_root_parent = 0xFFFFU;
+
+[[nodiscard]] std::uint16_t ReadBe16(const std::uint8_t* p) noexcept {
+  return static_cast<std::uint16_t>((static_cast<std::uint32_t>(p[0]) << 8U) |
+                                    static_cast<std::uint32_t>(p[1]));
+}
+
+[[nodiscard]] std::uint32_t ReadBe24(const std::uint8_t* p) noexcept {
+  return (static_cast<std::uint32_t>(p[0]) << 16U) | (static_cast<std::uint32_t>(p[1]) << 8U) |
+         static_cast<std::uint32_t>(p[2]);
+}
+
+[[nodiscard]] std::uint32_t ReadBe32(const std::uint8_t* p) noexcept {
+  return (static_cast<std::uint32_t>(p[0]) << 24U) | (static_cast<std::uint32_t>(p[1]) << 16U) |
+         (static_cast<std::uint32_t>(p[2]) << 8U) | static_cast<std::uint32_t>(p[3]);
+}
+
+[[nodiscard]] std::uint16_t ReadLe16(const std::uint8_t* p) noexcept {
+  return static_cast<std::uint16_t>(static_cast<std::uint32_t>(p[0]) |
+                                    (static_cast<std::uint32_t>(p[1]) << 8U));
+}
+
+[[nodiscard]] std::uint32_t ReadLe24(const std::uint8_t* p) noexcept {
+  return static_cast<std::uint32_t>(p[0]) | (static_cast<std::uint32_t>(p[1]) << 8U) |
+         (static_cast<std::uint32_t>(p[2]) << 16U);
+}
+
+[[nodiscard]] bool IsValidStfsEntryName(std::string_view name) noexcept {
+  if (name.empty() || name == "." || name == "..") {
+    return false;
+  }
+  for (const char ch : name) {
+    if (ch == '\0' || ch == '/' || ch == '\\') {
+      return false;
+    }
+  }
+  return true;
+}
+
+class VfsFileStfsDevice final : public vfs::VfsDevice {
+ public:
+  VfsFileStfsDevice(std::string_view mount_path, std::shared_ptr<vfs::VfsEntry> source_entry)
+      : VfsDevice(mount_path), source_entry_(std::move(source_entry)) {}
+
+  ~VfsFileStfsDevice() override = default;
+
+  [[nodiscard]] bool IsReadOnly() const noexcept override { return true; }
+  [[nodiscard]] std::string_view DeviceName() const noexcept override { return "VfsFileStfs"; }
+  [[nodiscard]] std::string_view FormatName() const noexcept override {
+    switch (magic_) {
+      case vfs::StfsMagic::kCon:
+        return "STFS (CON)";
+      case vfs::StfsMagic::kLive:
+        return "STFS (LIVE)";
+      case vfs::StfsMagic::kPirs:
+        return "STFS (PIRS)";
+      case vfs::StfsMagic::kUnknown:
+        return "STFS";
+    }
+    return "STFS";
+  }
+
+  [[nodiscard]] std::uint32_t bytes_per_sector() const noexcept override { return 4096U; }
+
+  [[nodiscard]] std::uint32_t DataBlockToBackingBlock(std::uint32_t block) const noexcept {
+    std::uint32_t base = ((block + k_vfs_stfs_blocks_per_table) / k_vfs_stfs_blocks_per_table)
+                         << table_size_shift_;
+    if (block >= k_vfs_stfs_blocks_per_table) {
+      base += ((block + k_vfs_stfs_blocks_per_l1) / k_vfs_stfs_blocks_per_l1) << table_size_shift_;
+      if (block >= k_vfs_stfs_blocks_per_l1) {
+        base += (1U << table_size_shift_);
+      }
+    }
+    return block + base;
+  }
+
+  [[nodiscard]] std::uint64_t DataBlockToFileOffset(std::uint32_t block) const noexcept {
+    return aligned_header_size_ +
+           (static_cast<std::uint64_t>(DataBlockToBackingBlock(block)) * k_vfs_stfs_block_size);
+  }
+
+  vfs::VfsStatus ReadRawBlockSlice(std::uint32_t data_block, std::uint32_t offset_in_block,
+                                   std::span<std::byte> dest, std::size_t* out_bytes_read) const {
+    if (out_bytes_read != nullptr) {
+      *out_bytes_read = 0U;
+    }
+    if (!is_mounted() || backing_file_ == nullptr || offset_in_block >= k_vfs_stfs_block_size) {
+      return vfs::VfsStatus::kNotMounted;
+    }
+    if (dest.empty()) {
+      return vfs::VfsStatus::kSuccess;
+    }
+    const std::uint64_t file_offset = DataBlockToFileOffset(data_block) + offset_in_block;
+    if (file_offset >= package_size_) {
+      return vfs::VfsStatus::kSuccess;
+    }
+    const auto to_read = static_cast<std::size_t>(std::min<std::uint64_t>(
+        {dest.size(), k_vfs_stfs_block_size - offset_in_block, package_size_ - file_offset}));
+    std::scoped_lock lock(read_mutex_);
+    return backing_file_->ReadSync(dest.subspan(0U, to_read), file_offset, out_bytes_read);
+  }
+
+  vfs::VfsStatus Mount() override {
+    set_mounted(false);
+    set_root_entry(nullptr);
+    backing_file_.reset();
+    magic_ = vfs::StfsMagic::kUnknown;
+    aligned_header_size_ = 0U;
+    package_size_ = 0U;
+    table_size_shift_ = 0U;
+
+    if (!source_entry_ || source_entry_->is_directory()) {
+      return vfs::VfsStatus::kNotFound;
+    }
+    std::unique_ptr<vfs::VfsFile> file;
+    const vfs::VfsStatus open_st = source_entry_->Open(vfs::VfsFileAccess::kReadOnly, &file);
+    if (open_st != vfs::VfsStatus::kSuccess || !file) {
+      return open_st != vfs::VfsStatus::kSuccess ? open_st : vfs::VfsStatus::kIoError;
+    }
+    const std::uint64_t file_size = source_entry_->size();
+    if (file_size < k_vfs_stfs_min_header) {
+      return vfs::VfsStatus::kInvalidFormat;
+    }
+
+    const auto read_exact = [&](std::uint64_t offset, std::span<std::byte> out) -> bool {
+      std::size_t done = 0U;
+      while (done < out.size()) {
+        std::size_t chunk = 0U;
+        if (file->ReadSync(out.subspan(done), offset + done, &chunk) != vfs::VfsStatus::kSuccess ||
+            chunk == 0U) {
+          return false;
+        }
+        done += chunk;
+      }
+      return true;
+    };
+
+    const std::size_t hdr_len = static_cast<std::size_t>(std::min<std::uint64_t>(file_size, 0x500));
+    std::vector<std::byte> hdr(hdr_len);
+    if (!read_exact(0ULL, hdr)) {
+      return vfs::VfsStatus::kIoError;
+    }
+
+    const auto* raw = reinterpret_cast<const std::uint8_t*>(hdr.data());
+    const std::uint32_t raw_magic = ReadBe32(raw);
+    if (raw_magic == static_cast<std::uint32_t>(vfs::StfsMagic::kCon)) {
+      magic_ = vfs::StfsMagic::kCon;
+    } else if (raw_magic == static_cast<std::uint32_t>(vfs::StfsMagic::kLive)) {
+      magic_ = vfs::StfsMagic::kLive;
+    } else if (raw_magic == static_cast<std::uint32_t>(vfs::StfsMagic::kPirs)) {
+      magic_ = vfs::StfsMagic::kPirs;
+    } else {
+      return vfs::VfsStatus::kInvalidFormat;
+    }
+
+    const std::uint32_t header_size = ReadBe32(raw + 0x340);
+    const std::uint32_t metadata_version = ReadBe32(raw + 0x348);
+    const std::uint32_t volume_type = ReadBe32(raw + 0x3A9);
+    if (volume_type != 0U) {
+      return vfs::VfsStatus::kInvalidFormat;
+    }
+
+    const std::uint8_t* vd = raw + 0x379;
+    if (vd[0] != 0x24U) {
+      return vfs::VfsStatus::kInvalidFormat;
+    }
+    const std::uint8_t block_sep = vd[2];
+    const bool read_only_fmt = (block_sep & 0x01U) != 0U;
+    const bool root_active_idx = (block_sep & 0x02U) != 0U;
+    const std::uint16_t ft_block_count = ReadLe16(vd + 3);
+    const std::uint32_t ft_block_num = ReadLe24(vd + 5);
+    const std::uint32_t alloc_blocks = ReadBe32(vd + 28);
+    const std::uint32_t unalloc_blocks = ReadBe32(vd + 32);
+
+    if (header_size == 0U) {
+      aligned_header_size_ = (metadata_version >= 2U) ? 0xB000ULL : 0xA000ULL;
+    } else {
+      aligned_header_size_ = (static_cast<std::uint64_t>(header_size) + 0xFFFULL) & ~0xFFFULL;
+    }
+    if (aligned_header_size_ > file_size) {
+      return vfs::VfsStatus::kInvalidFormat;
+    }
+
+    table_size_shift_ = read_only_fmt ? 0U : 1U;
+    package_size_ = file_size;
+
+    std::uint32_t total_blocks = alloc_blocks + unalloc_blocks;
+    if (total_blocks == 0U) {
+      total_blocks =
+          static_cast<std::uint32_t>((file_size - aligned_header_size_) / k_vfs_stfs_block_size);
+    }
+    const std::uint64_t max_data_blocks =
+        (file_size - aligned_header_size_) / k_vfs_stfs_block_size;
+    const std::uint32_t max_possible_blocks = static_cast<std::uint32_t>(max_data_blocks) + 1U;
+    const std::uint32_t hash_levels = (total_blocks <= k_vfs_stfs_blocks_per_table) ? 1U
+                                      : (total_blocks <= k_vfs_stfs_blocks_per_l1)  ? 2U
+                                                                                    : 3U;
+
+    struct HashEntry {
+      std::uint8_t status = 0U;
+      std::uint32_t next_block = k_vfs_stfs_end_of_chain;
+    };
+    std::unordered_map<std::uint32_t, std::array<std::byte, k_vfs_stfs_block_size>> hash_cache;
+
+    const auto read_hash_at = [&](std::uint32_t backing_block, std::uint32_t sub_idx,
+                                  HashEntry* out) -> bool {
+      if (sub_idx >= k_vfs_stfs_blocks_per_table) {
+        return false;
+      }
+      auto it = hash_cache.find(backing_block);
+      if (it == hash_cache.end()) {
+        const std::uint64_t off =
+            aligned_header_size_ +
+            (static_cast<std::uint64_t>(backing_block) * k_vfs_stfs_block_size);
+        if (off + k_vfs_stfs_block_size > file_size) {
+          return false;
+        }
+        std::array<std::byte, k_vfs_stfs_block_size> blk{};
+        if (!read_exact(off, blk)) {
+          return false;
+        }
+        it = hash_cache.emplace(backing_block, blk).first;
+      }
+      const auto* p = reinterpret_cast<const std::uint8_t*>(it->second.data()) +
+                      (static_cast<std::size_t>(sub_idx) * k_vfs_stfs_hash_entry_size);
+      out->status = p[20];
+      out->next_block = ReadBe24(p + 21);
+      return true;
+    };
+
+    const auto read_l2 = [&](std::uint32_t l1_idx, HashEntry* out) -> bool {
+      if (l1_idx >= k_vfs_stfs_blocks_per_table) {
+        return false;
+      }
+      const std::uint32_t slot = (table_size_shift_ > 0U && root_active_idx) ? 1U : 0U;
+      const std::uint32_t backing = k_vfs_stfs_blocks_per_l1 + (171U << table_size_shift_) + slot;
+      return read_hash_at(backing, l1_idx, out);
+    };
+
+    const auto read_l1 = [&](std::uint32_t l0_idx, HashEntry* out) -> bool {
+      const std::uint32_t l1_idx = l0_idx / k_vfs_stfs_blocks_per_table;
+      const std::uint32_t sub_idx = l0_idx % k_vfs_stfs_blocks_per_table;
+      std::uint32_t slot = 0U;
+      if (table_size_shift_ > 0U) {
+        if (hash_levels == 2U) {
+          slot = root_active_idx ? 1U : 0U;
+        } else {
+          HashEntry l2{};
+          if (!read_l2(l1_idx, &l2)) {
+            return false;
+          }
+          slot = ((l2.status & 0x40U) != 0U) ? 1U : 0U;
+        }
+      }
+      const std::uint32_t backing =
+          (l1_idx == 0U) ? (k_vfs_stfs_blocks_per_table + (1U << table_size_shift_) + slot)
+                         : (DataBlockToBackingBlock(l1_idx * k_vfs_stfs_blocks_per_l1) -
+                            (2U << table_size_shift_) + slot);
+      return read_hash_at(backing, sub_idx, out);
+    };
+
+    const auto read_l0 = [&](std::uint32_t data_block, HashEntry* out) -> bool {
+      const std::uint32_t l0_idx = data_block / k_vfs_stfs_blocks_per_table;
+      const std::uint32_t sub_idx = data_block % k_vfs_stfs_blocks_per_table;
+      std::uint32_t slot = 0U;
+      if (table_size_shift_ > 0U) {
+        if (hash_levels == 1U) {
+          slot = root_active_idx ? 1U : 0U;
+        } else {
+          HashEntry l1{};
+          if (!read_l1(l0_idx, &l1)) {
+            return false;
+          }
+          slot = ((l1.status & 0x40U) != 0U) ? 1U : 0U;
+        }
+      }
+      const std::uint32_t backing = DataBlockToBackingBlock(l0_idx * k_vfs_stfs_blocks_per_table) -
+                                    (1U << table_size_shift_) + slot;
+      return read_hash_at(backing, sub_idx, out);
+    };
+
+    std::vector<std::byte> ft_bytes;
+    if (ft_block_count > 0U) {
+      if (static_cast<std::uint64_t>(ft_block_count) > max_data_blocks) {
+        return vfs::VfsStatus::kInvalidFormat;
+      }
+      ft_bytes.reserve(static_cast<std::size_t>(ft_block_count) * k_vfs_stfs_block_size);
+      std::uint32_t cur = ft_block_num;
+      std::unordered_set<std::uint32_t> visited;
+      for (std::uint16_t b = 0U; b < ft_block_count; ++b) {
+        if (cur == k_vfs_stfs_end_of_chain || cur >= max_possible_blocks) {
+          break;
+        }
+        if (!visited.insert(cur).second) {
+          return vfs::VfsStatus::kInvalidFormat;
+        }
+        const std::uint64_t off = DataBlockToFileOffset(cur);
+        if (off + k_vfs_stfs_block_size > file_size) {
+          return vfs::VfsStatus::kInvalidFormat;
+        }
+        const std::size_t prev = ft_bytes.size();
+        ft_bytes.resize(prev + k_vfs_stfs_block_size);
+        if (!read_exact(off, std::span<std::byte>(ft_bytes.data() + prev, k_vfs_stfs_block_size))) {
+          return vfs::VfsStatus::kIoError;
+        }
+        if (b + 1U < ft_block_count) {
+          HashEntry l0{};
+          if (!read_l0(cur, &l0)) {
+            return vfs::VfsStatus::kInvalidFormat;
+          }
+          cur = l0.next_block;
+        }
+      }
+    }
+
+    struct RawRec {
+      bool valid = false;
+      std::string name;
+      bool is_dir = false;
+      bool contiguous = false;
+      std::uint32_t alloc_blocks = 0U;
+      std::uint32_t start_block = 0U;
+      std::uint16_t parent_idx = k_vfs_stfs_root_parent;
+      std::uint32_t file_size = 0U;
+      std::vector<std::uint32_t> blocks;
+    };
+
+    const std::size_t slot_count = ft_bytes.size() / k_vfs_stfs_file_entry_size;
+    std::vector<RawRec> recs(slot_count);
+    for (std::size_t slot = 0U; slot < slot_count; ++slot) {
+      const auto* e = reinterpret_cast<const std::uint8_t*>(ft_bytes.data()) +
+                      (slot * k_vfs_stfs_file_entry_size);
+      const std::uint8_t flags = e[0x28];
+      const auto name_len = static_cast<std::size_t>(flags & 0x3FU);
+      if (name_len == 0U) {
+        continue;
+      }
+      if (name_len > k_vfs_stfs_max_name_len) {
+        return vfs::VfsStatus::kInvalidFormat;
+      }
+      const std::string_view name_sv(reinterpret_cast<const char*>(e), name_len);
+      if (!IsValidStfsEntryName(name_sv)) {
+        return vfs::VfsStatus::kInvalidFormat;
+      }
+
+      RawRec& rec = recs[slot];
+      rec.valid = true;
+      rec.name = std::string(name_sv);
+      rec.is_dir = (flags & 0x80U) != 0U;
+      rec.contiguous = (flags & 0x40U) != 0U;
+      rec.alloc_blocks = ReadLe24(e + 0x29);
+      rec.start_block = ReadLe24(e + 0x2F);
+      rec.parent_idx = ReadBe16(e + 0x32);
+      rec.file_size = ReadBe32(e + 0x34);
+
+      if (!rec.is_dir && rec.file_size > 0U) {
+        const auto needed = static_cast<std::uint32_t>(
+            (static_cast<std::uint64_t>(rec.file_size) + k_vfs_stfs_block_size - 1ULL) /
+            k_vfs_stfs_block_size);
+        const std::uint32_t count = (rec.alloc_blocks > 0U) ? rec.alloc_blocks : needed;
+        if (static_cast<std::uint64_t>(count) > max_data_blocks) {
+          return vfs::VfsStatus::kInvalidFormat;
+        }
+        rec.blocks.reserve(count);
+        if (rec.contiguous) {
+          for (std::uint32_t i = 0U; i < count; ++i) {
+            const std::uint32_t blk = rec.start_block + i;
+            if (DataBlockToFileOffset(blk) + k_vfs_stfs_block_size > file_size) {
+              return vfs::VfsStatus::kInvalidFormat;
+            }
+            rec.blocks.push_back(blk);
+          }
+        } else {
+          std::uint32_t cur = rec.start_block;
+          std::unordered_set<std::uint32_t> visited;
+          for (std::uint32_t i = 0U; i < count; ++i) {
+            if (cur == k_vfs_stfs_end_of_chain || cur >= max_possible_blocks) {
+              break;
+            }
+            if (!visited.insert(cur).second) {
+              return vfs::VfsStatus::kInvalidFormat;
+            }
+            if (DataBlockToFileOffset(cur) + k_vfs_stfs_block_size > file_size) {
+              return vfs::VfsStatus::kInvalidFormat;
+            }
+            rec.blocks.push_back(cur);
+            if (i + 1U < count) {
+              HashEntry l0{};
+              if (!read_l0(cur, &l0)) {
+                return vfs::VfsStatus::kInvalidFormat;
+              }
+              cur = l0.next_block;
+            }
+          }
+        }
+      }
+    }
+
+    std::vector<std::vector<std::size_t>> children_by_slot(slot_count);
+    std::vector<std::size_t> root_children;
+    for (std::size_t slot = 0U; slot < slot_count; ++slot) {
+      if (!recs[slot].valid) {
+        continue;
+      }
+      const std::uint16_t parent = recs[slot].parent_idx;
+      if (parent == k_vfs_stfs_root_parent) {
+        root_children.push_back(slot);
+        continue;
+      }
+      if (parent >= slot_count || !recs[parent].valid || !recs[parent].is_dir) {
+        return vfs::VfsStatus::kInvalidFormat;
+      }
+      std::uint16_t walk = parent;
+      std::size_t hops = 0U;
+      while (walk != k_vfs_stfs_root_parent) {
+        if (walk == slot || ++hops > slot_count) {
+          return vfs::VfsStatus::kInvalidFormat;
+        }
+        walk = recs[walk].parent_idx;
+        if (walk != k_vfs_stfs_root_parent &&
+            (walk >= slot_count || !recs[walk].valid || !recs[walk].is_dir)) {
+          return vfs::VfsStatus::kInvalidFormat;
+        }
+      }
+      children_by_slot[parent].push_back(slot);
+    }
+
+    auto root = std::make_shared<Entry>(
+        this, nullptr, "", 0ULL, vfs::VfsAttributes::kDirectory | vfs::VfsAttributes::kReadOnly,
+        std::vector<std::uint32_t>{});
+
+    const auto attach = [&](auto& self, Entry* parent_entry,
+                            const std::vector<std::size_t>& slots) -> void {
+      for (const std::size_t slot : slots) {
+        RawRec& rec = recs[slot];
+        const vfs::VfsAttributes attrs =
+            rec.is_dir ? (vfs::VfsAttributes::kDirectory | vfs::VfsAttributes::kReadOnly)
+                       : (vfs::VfsAttributes::kNormal | vfs::VfsAttributes::kReadOnly);
+        std::string child_path =
+            parent_entry->path().empty() ? rec.name : (parent_entry->path() + "\\" + rec.name);
+        auto child = std::make_shared<Entry>(this, parent_entry, std::move(child_path),
+                                             rec.is_dir ? 0ULL : rec.file_size, attrs,
+                                             std::move(rec.blocks));
+        Entry* child_raw = child.get();
+        parent_entry->AttachChild(std::move(child));
+        if (rec.is_dir && !children_by_slot[slot].empty()) {
+          self(self, child_raw, children_by_slot[slot]);
+        }
+      }
+    };
+    attach(attach, root.get(), root_children);
+
+    backing_file_ = std::move(file);
+    set_root_entry(std::move(root));
+    set_mounted(true);
+    return vfs::VfsStatus::kSuccess;
+  }
+
+ private:
+  class File final : public vfs::VfsFile {
+   public:
+    File(std::shared_ptr<vfs::VfsDevice> dev_owner, const VfsFileStfsDevice* dev,
+         std::shared_ptr<vfs::VfsEntry> entry_owner, vfs::VfsEntry* entry,
+         const std::vector<std::uint32_t>* blocks, std::uint64_t size,
+         vfs::VfsFileAccess access) noexcept
+        : VfsFile(entry, std::move(entry_owner), std::move(dev_owner), access),
+          dev_(dev),
+          blocks_(blocks),
+          size_(size) {}
+
+    vfs::VfsStatus ReadSync(std::span<std::byte> buffer, std::uint64_t byte_offset,
+                            std::size_t* out_bytes_read) override {
+      if (out_bytes_read != nullptr) {
+        *out_bytes_read = 0U;
+      }
+      if (!is_open()) {
+        return vfs::VfsStatus::kClosed;
+      }
+      if (!vfs::HasReadAccess(access())) {
+        return vfs::VfsStatus::kAccessDenied;
+      }
+      if (byte_offset >= size_ || buffer.empty() || blocks_ == nullptr) {
+        return vfs::VfsStatus::kSuccess;
+      }
+      const std::uint64_t max_avail = std::min<std::uint64_t>(
+          size_, static_cast<std::uint64_t>(blocks_->size()) * k_vfs_stfs_block_size);
+      if (byte_offset >= max_avail) {
+        return vfs::VfsStatus::kSuccess;
+      }
+      const std::size_t total_to_read =
+          static_cast<std::size_t>(std::min<std::uint64_t>(buffer.size(), max_avail - byte_offset));
+      std::size_t total_read = 0U;
+      while (total_read < total_to_read) {
+        const std::uint64_t cur_pos = byte_offset + total_read;
+        const auto blk_idx = static_cast<std::size_t>(cur_pos / k_vfs_stfs_block_size);
+        const auto in_blk = static_cast<std::uint32_t>(cur_pos % k_vfs_stfs_block_size);
+        if (blk_idx >= blocks_->size()) {
+          break;
+        }
+        const std::size_t step = std::min<std::size_t>(
+            total_to_read - total_read, static_cast<std::size_t>(k_vfs_stfs_block_size - in_blk));
+        std::size_t chunk_read = 0U;
+        const vfs::VfsStatus st = dev_->ReadRawBlockSlice(
+            (*blocks_)[blk_idx], in_blk, buffer.subspan(total_read, step), &chunk_read);
+        if (st != vfs::VfsStatus::kSuccess) {
+          if (out_bytes_read != nullptr) {
+            *out_bytes_read = total_read;
+          }
+          return st;
+        }
+        total_read += chunk_read;
+        if (chunk_read < step) {
+          break;
+        }
+      }
+      if (out_bytes_read != nullptr) {
+        *out_bytes_read = total_read;
+      }
+      return vfs::VfsStatus::kSuccess;
+    }
+
+   private:
+    const VfsFileStfsDevice* dev_ = nullptr;
+    const std::vector<std::uint32_t>* blocks_ = nullptr;
+    std::uint64_t size_ = 0U;
+  };
+
+  class Entry final : public vfs::VfsEntry {
+   public:
+    Entry(VfsFileStfsDevice* dev, vfs::VfsEntry* parent, std::string path, std::uint64_t size,
+          vfs::VfsAttributes attrs, std::vector<std::uint32_t> blocks)
+        : VfsEntry(dev, parent, std::move(path)), blocks_(std::move(blocks)) {
+      set_attributes(attrs);
+      set_size(size);
+      set_allocation_size(static_cast<std::uint64_t>(blocks_.size()) * k_vfs_stfs_block_size);
+    }
+
+    vfs::VfsStatus Open(vfs::VfsFileAccess access,
+                        std::unique_ptr<vfs::VfsFile>* out_file) override {
+      if (out_file != nullptr) {
+        out_file->reset();
+      }
+      if (is_directory()) {
+        return vfs::VfsStatus::kIsADirectory;
+      }
+      if (vfs::HasWriteAccess(access)) {
+        return vfs::VfsStatus::kReadOnly;
+      }
+      const vfs::LockedVfsDevice dev_lock = LockDevice();
+      if (!dev_lock) {
+        return vfs::VfsStatus::kNotMounted;
+      }
+      if (out_file != nullptr) {
+        auto* stfs_dev = static_cast<const VfsFileStfsDevice*>(dev_lock.raw);
+        *out_file = std::make_unique<File>(dev_lock.owner, stfs_dev, shared_self(), this, &blocks_,
+                                           size(), access);
+      }
+      return vfs::VfsStatus::kSuccess;
+    }
+
+    void AttachChild(std::shared_ptr<Entry> child) { (void)AddChild(std::move(child)); }
+
+   private:
+    std::vector<std::uint32_t> blocks_;
+  };
+
+  std::shared_ptr<vfs::VfsEntry> source_entry_;
+  std::unique_ptr<vfs::VfsFile> backing_file_;
+  mutable std::mutex read_mutex_;
+  vfs::StfsMagic magic_ = vfs::StfsMagic::kUnknown;
+  std::uint64_t aligned_header_size_ = 0U;
+  std::uint64_t package_size_ = 0U;
+  std::uint32_t table_size_shift_ = 0U;
+};
 
 }  // namespace
 
@@ -438,6 +1030,340 @@ bool Emulator::InitializeLocked(const EmulatorConfig& config) {
   return true;
 }
 
+bool Emulator::ResetForTitleRelaunchLocked(std::vector<std::uint8_t> preserved_launch_data) {
+  XELLO_SIGNPOST_SCOPE(base::LogCategory::kRuntime, "emulator_relaunch_reset");
+
+  // Tear down guest threads, JIT/AOT, kernel, and guest RAM while keeping VFS mounts,
+  // IInputSystem, and the owning IGraphicsSystem / IAudioSystem instances alive in-place.
+  if (kernel_state_ != nullptr) {
+    const std::uint32_t exit_code =
+        kernel_state_->IsTitleTerminationRequested() ? kernel_state_->title_exit_code() : 0U;
+    kernel_state_->RequestTitleTermination(exit_code);
+    kernel_state_->timer_wheel().Shutdown();
+    DrainAndJoinGuestThreads(*kernel_state_, exit_code);
+    kernel_state_->dpc_dispatcher().Shutdown();
+    kernel::xam::StopXamTasks(*kernel_state_);
+    DrainAndJoinGuestThreads(*kernel_state_, exit_code);
+  }
+
+  if (audio_system_ != nullptr) {
+    audio_system_->Shutdown();
+    if (kernel_state_ != nullptr) {
+      kernel_state_->SetAudioSystem(nullptr);
+    }
+  }
+
+  if (graphics_system_ != nullptr) {
+    graphics_system_->Shutdown();
+    if (kernel_state_ != nullptr) {
+      kernel_state_->SetGraphicsSystem(nullptr);
+    }
+  }
+
+  if (kernel_state_ != nullptr) {
+    kernel_state_->AttachA64Backend(nullptr, /*install_resolve_callback=*/false);
+    kernel_state_->SetInputSystem(nullptr);
+  }
+  if (a64_backend_ != nullptr && a64_backend_->IsInitialized()) {
+    a64_backend_->SetResolveCallback({});
+    a64_backend_->SetExternCallHandler({});
+    a64_backend_->SetTrapHandler({});
+  }
+  if (aot_cache_.IsInitialized()) {
+    aot_cache_.Shutdown();
+  }
+  if (a64_backend_ != nullptr) {
+    a64_backend_->Shutdown();
+    a64_backend_.reset();
+  }
+
+  if (kernel_state_ != nullptr) {
+    kernel::xam::ShutdownXam(*kernel_state_);
+    kernel_state_->Shutdown();
+    kernel::xboxkrnl::ShutdownXboxkrnlExports(*kernel_state_);
+    kernel_state_.reset();
+  }
+
+  if (memory_ != nullptr) {
+    memory_->Shutdown();
+    memory_.reset();
+  }
+
+  resolve_calls_since_enqueue_.store(0U, std::memory_order_relaxed);
+  telemetry_.Reset();
+
+  // Re-initialize guest RAM, Tier-1 JIT, Tier-2 AOT, GPU/Audio on new UMA backing, and KernelState.
+  memory_ = std::make_unique<memory::Memory>();
+  if (!memory_->Initialize(config_.memory_config)) {
+    XELLO_LOG_ERROR(base::LogCategory::kRuntime, "Emulator relaunch failed to re-init Memory");
+    return false;
+  }
+
+  a64_backend_ = std::make_unique<cpu::a64::A64Backend>();
+  cpu::a64::A64BackendConfig a64_cfg{};
+  a64_cfg.install_exception_handler = true;
+  a64_cfg.run_hir_passes_if_needed = true;
+  a64_cfg.use_hardware_trap_instruction = false;
+  if (!a64_backend_->Initialize(memory_.get(), a64_cfg)) {
+    XELLO_LOG_ERROR(base::LogCategory::kRuntime, "Emulator relaunch failed to re-init A64Backend");
+    return false;
+  }
+
+  cpu::aot::AotCacheConfig aot_cfg = cpu::aot::AotCacheConfig::FromCVars();
+  if (!config_.enable_aot_cache) {
+    aot_cfg.enabled = false;
+  }
+  if (!config_.aot_cache_dir.empty()) {
+    aot_cfg.cache_dir = config_.aot_cache_dir;
+  }
+  if (!aot_cache_.Initialize(a64_backend_.get(), aot_cfg)) {
+    XELLO_LOG_WARN(base::LogCategory::kRuntime,
+                   "Emulator relaunch failed to re-init AotCacheManager; continuing with JIT");
+  }
+
+  a64_backend_->SetTrapHandler([](cpu::ppc::PPCContext* /*ctx*/, std::uint32_t trap_code) {
+    XELLO_LOG_WARN(base::LogCategory::kKernel,
+                   "Guest PPC trap instruction executed (word=0x{:08X})", trap_code);
+    if (kernel::XThread* cur = kernel::XThread::GetCurrentThread(); cur != nullptr) {
+      cur->Terminate(kernel::x_status_unsuccessful);
+    }
+  });
+
+  if (graphics_system_ == nullptr || !graphics_system_->Initialize(memory_.get())) {
+    XELLO_LOG_ERROR(base::LogCategory::kRuntime,
+                    "Emulator relaunch failed to re-init IGraphicsSystem");
+    return false;
+  }
+  void* saved_layer = nullptr;
+  {
+    std::scoped_lock lock(presentation_mutex_);
+    saved_layer = attached_metal_layer_;
+  }
+  if (saved_layer != nullptr) {
+    if (auto* metal4 = dynamic_cast<gpu::metal4::Metal4GraphicsSystem*>(graphics_system_.get());
+        metal4 != nullptr) {
+      (void)metal4->AttachPresentationLayer(saved_layer);
+    }
+  }
+
+  if (audio_system_ == nullptr || !audio_system_->Initialize(memory_.get())) {
+    XELLO_LOG_ERROR(base::LogCategory::kRuntime,
+                    "Emulator relaunch failed to re-init IAudioSystem");
+    return false;
+  }
+
+  kernel_state_ = std::make_unique<kernel::KernelState>();
+  kernel::KernelConfig kcfg{};
+  kcfg.memory = memory_.get();
+  kcfg.vfs = vfs_.get();
+  kcfg.a64_backend = a64_backend_.get();
+  kcfg.graphics_system = graphics_system_.get();
+  kcfg.audio_system = audio_system_.get();
+  kcfg.input_system = input_system_.get();
+  kcfg.register_default_metadata = true;
+  kcfg.install_default_resolve_callback = true;
+  if (!kernel_state_->Initialize(kcfg)) {
+    XELLO_LOG_ERROR(base::LogCategory::kRuntime, "Emulator relaunch failed to re-init KernelState");
+    return false;
+  }
+
+  if (aot_cache_.IsInitialized()) {
+    a64_backend_->SetResolveCallback([this](std::uint32_t guest_addr) -> void* {
+      if (kernel_state_ == nullptr) {
+        return nullptr;
+      }
+      void* host_code = kernel_state_->ResolveAndCompileGuestFunction(guest_addr);
+      if (host_code != nullptr && !kernel_state_->hle_dispatcher().IsThunkAddress(guest_addr)) {
+        (void)aot_cache_.RecordFunctionEntry(guest_addr);
+        if ((resolve_calls_since_enqueue_.fetch_add(1U, std::memory_order_relaxed) & 15U) == 15U) {
+          (void)aot_cache_.EnqueueHotFunctions(16U);
+        }
+      }
+      return host_code;
+    });
+  }
+
+  kernel::xboxkrnl::RegisterXboxkrnlExports(*kernel_state_);
+  kernel::xam::XamConfig xam_cfg{};
+  xam_cfg.content_root = config_.content_root;
+  if (!config_.dlc_dir.empty()) {
+    std::error_code ec;
+    if (fs::is_directory(config_.dlc_dir, ec)) {
+      xam_cfg.dlc_search_dirs.push_back(config_.dlc_dir);
+    }
+  }
+  if (!config_.system_update_dir.empty()) {
+    std::error_code ec;
+    if (fs::is_directory(config_.system_update_dir, ec)) {
+      xam_cfg.optional_system_update_dir = config_.system_update_dir;
+    }
+  }
+  (void)kernel::xam::RegisterXamExports(*kernel_state_, xam_cfg);
+  (void)kernel::xbdm::RegisterXbdmExports(*kernel_state_);
+
+  if (!preserved_launch_data.empty()) {
+    kernel::xam::GetXamState(*kernel_state_).SetLaunchData(std::move(preserved_launch_data));
+  }
+  if (const kernel::xam::XamState* xam_state = kernel::xam::FindXamState(*kernel_state_);
+      xam_state != nullptr) {
+    dlc_packages_found_.store(
+        static_cast<std::uint32_t>(xam_state->content_manager().DiscoveredDlcCount()),
+        std::memory_order_release);
+  }
+  return true;
+}
+
+BootReport Emulator::ContinueTitleRelaunchLoop(BootReport report,
+                                               std::chrono::steady_clock::time_point t_start,
+                                               std::uint32_t total_timeout_ms) {
+  constexpr std::uint32_t k_max_title_relaunches = 4U;
+
+  for (std::uint32_t relaunch = 0U; relaunch < k_max_title_relaunches; ++relaunch) {
+    if (shutdown_requested_.load(std::memory_order_acquire) || report.crashed ||
+        report.stop_reason != "title_terminated") {
+      break;
+    }
+
+    kernel::xam::LaunchTitleRequest launch_req{};
+    std::vector<std::uint8_t> preserved_launch_data;
+    {
+      SharedLifecycleLock check_lock(*this);
+      if (!initialized_.load(std::memory_order_acquire) || kernel_state_ == nullptr) {
+        break;
+      }
+      if (kernel::xam::XamState* xam = kernel::xam::FindXamState(*kernel_state_); xam != nullptr) {
+        launch_req = xam->GetLaunchTitleRequest();
+        if (!launch_req.requested) {
+          break;
+        }
+        preserved_launch_data = xam->GetLaunchData();
+        xam->ClearLaunchTitleRequest();
+      } else {
+        break;
+      }
+    }
+
+    std::uint32_t remaining_timeout_ms = 0U;
+    if (total_timeout_ms > 0U) {
+      const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  std::chrono::steady_clock::now() - t_start)
+                                  .count();
+      if (std::cmp_greater_equal(elapsed_ms, total_timeout_ms)) {
+        break;
+      }
+      remaining_timeout_ms =
+          static_cast<std::uint32_t>(static_cast<std::int64_t>(total_timeout_ms) - elapsed_ms);
+    }
+
+    std::string next_xex_vfs_path;
+    std::string next_package_format = report.package_format;
+    {
+      ExclusiveLifecycleLock excl_lock(*this);
+      if (!initialized_.load(std::memory_order_acquire) ||
+          shutdown_requested_.load(std::memory_order_acquire) || vfs_ == nullptr) {
+        break;
+      }
+
+      if (launch_req.is_content_package) {
+        std::shared_ptr<vfs::VfsEntry> pkg_entry = vfs_->ResolvePathShared(launch_req.mount_path);
+        if (!pkg_entry || pkg_entry->is_directory()) {
+          XELLO_LOG_WARN(base::LogCategory::kRuntime,
+                         "Title relaunch content package '{}' not found in VFS",
+                         launch_req.mount_path);
+          break;
+        }
+
+        const std::string dev_mount = R"(\Device\ContentLaunch)" + std::to_string(relaunch + 1U);
+        auto stfs_dev = std::make_unique<VfsFileStfsDevice>(dev_mount, std::move(pkg_entry));
+        const vfs::VfsStatus mount_st = vfs_->MountDevice(std::move(stfs_dev));
+        if (mount_st != vfs::VfsStatus::kSuccess) {
+          XELLO_LOG_WARN(base::LogCategory::kRuntime,
+                         "Failed to mount relaunch STFS package '{}' ({})", launch_req.mount_path,
+                         vfs::ToString(mount_st));
+          break;
+        }
+
+        const vfs::VfsDevice* mounted_dev = vfs_->FindDevice(dev_mount);
+        if (mounted_dev != nullptr) {
+          next_package_format = std::string(mounted_dev->FormatName());
+        }
+        (void)vfs_->RegisterSymbolicLink("game:", dev_mount);
+        (void)vfs_->RegisterSymbolicLink("d:", dev_mount);
+
+        std::string candidate = launch_req.target_path;
+        if (!candidate.empty()) {
+          if (candidate.find(':') == std::string::npos && candidate[0] != '\\' &&
+              candidate[0] != '/') {
+            candidate.insert(0U, "game:\\");
+          }
+          if (vfs_->ResolvePath(candidate) != nullptr) {
+            next_xex_vfs_path = std::move(candidate);
+          }
+        }
+        if (next_xex_vfs_path.empty()) {
+          next_xex_vfs_path = FindPrimaryXexVfsPath(*vfs_, mounted_dev);
+        }
+      } else {
+        if (launch_req.target_path.empty()) {
+          // Empty target path signals clean return to dashboard.
+          break;
+        }
+        std::string candidate = launch_req.target_path;
+        if (vfs_->ResolvePath(candidate) == nullptr && candidate.find(':') == std::string::npos &&
+            candidate[0] != '\\' && candidate[0] != '/') {
+          candidate.insert(0U, "game:\\");
+        }
+        if (vfs_->ResolvePath(candidate) == nullptr) {
+          break;
+        }
+        next_xex_vfs_path = std::move(candidate);
+      }
+
+      if (next_xex_vfs_path.empty()) {
+        XELLO_LOG_WARN(
+            base::LogCategory::kRuntime, "Title relaunch found no launchable XEX inside '{}'",
+            launch_req.mount_path.empty() ? launch_req.target_path : launch_req.mount_path);
+        break;
+      }
+
+      if (!ResetForTitleRelaunchLocked(std::move(preserved_launch_data))) {
+        report.stop_reason = "relaunch_reset_failed";
+        break;
+      }
+    }
+
+    SharedLifecycleLock run_lock(*this);
+    if (!initialized_.load(std::memory_order_acquire) ||
+        shutdown_requested_.load(std::memory_order_acquire)) {
+      break;
+    }
+
+    kernel::XexKeyRing key_ring;
+    (void)key_ring.LoadFromDefaultLocations(config_.retail_key_hex);
+    kernel::XexLoadResult load_res{};
+    kernel::XexModule* next_mod = kernel_state_->module_manager().LoadModuleFromVfs(
+        next_xex_vfs_path, *vfs_, key_ring, &load_res);
+    if (next_mod == nullptr || !load_res.ok() || !next_mod->is_loaded()) {
+      XELLO_LOG_WARN(base::LogCategory::kRuntime, "Title relaunch failed to load '{}': {} ({})",
+                     next_xex_vfs_path, kernel::ToString(load_res.status), load_res.error_detail);
+      report.stop_reason =
+          "relaunch_xex_load_failed:" + std::string(kernel::ToString(load_res.status));
+      break;
+    }
+
+    XELLO_LOG_INFO(base::LogCategory::kRuntime,
+                   "Relaunched title '{}' (TitleID={:08X}, MediaID={:08X}, Entry=0x{:08X})",
+                   next_xex_vfs_path, next_mod->title_id(), next_mod->media_id(),
+                   next_mod->entry_point());
+    report = ExecuteLoadedTitle(next_mod, report.title_path, std::move(next_package_format),
+                                remaining_timeout_ms);
+  }
+
+  report.elapsed_ms =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
+  return report;
+}
+
 void Emulator::Shutdown() {
   // Signal any in-flight ExecuteLoadedTitle() poll loop before acquiring the exclusive lifecycle
   // lock so concurrent Shutdown() during LaunchTitle() wakes and drains promptly without deadlock.
@@ -591,7 +1517,14 @@ void Emulator::UpdateLoadedImageKernelVariables(const kernel::XexModule& mod) {
 
   const kernel::ExportResolver& resolver = kernel_state_->export_resolver();
   const std::string image_name = mod.name().empty() ? std::string("default.xex") : mod.name();
-  const std::string full_device_path = std::string(vfs::kCdromDevicePath) + "\\" + image_name;
+  std::string device_root = std::string(vfs::kCdromDevicePath);
+  if (vfs_ != nullptr) {
+    const std::string resolved_game = vfs_->ResolveSymbolicLinks("game:");
+    if (!resolved_game.empty() && resolved_game[0] == '\\') {
+      device_root = resolved_game;
+    }
+  }
+  const std::string full_device_path = device_root + "\\" + image_name;
 
   if (const kernel::ExportEntry* entry = resolver.FindExport("xboxkrnl.exe", 0x01AFU);
       entry != nullptr && entry->guest_address != 0U) {
@@ -641,66 +1574,74 @@ BootReport Emulator::LaunchTitle(const std::filesystem::path& path, std::uint32_
     }
   }
 
+  const auto launch_start = std::chrono::steady_clock::now();
+
   // Hold shared lifecycle lock across loading & execution so HUD/telemetry/config accessors can
   // poll concurrently while Shutdown() waits for ExecuteLoadedTitle() to exit promptly.
-  SharedLifecycleLock lifecycle_lock(*this);
-  if (!initialized_.load(std::memory_order_acquire) ||
-      shutdown_requested_.load(std::memory_order_acquire)) {
-    report.stop_reason = "emulator_not_initialized";
-    return report;
-  }
-
-  std::error_code ec;
-  if (!fs::exists(path, ec)) {
-    report.stop_reason = "path_not_found";
-    return report;
-  }
-
-  kernel::XexKeyRing key_ring;
-  (void)key_ring.LoadFromDefaultLocations(config_.retail_key_hex);
-
-  kernel::XexLoadResult load_res{};
-  kernel::XexModule* primary_mod = nullptr;
-  std::string package_format;
-
-  const bool is_direct_xex =
-      fs::is_regular_file(path, ec) && ToLowerAscii(path.extension().string()) == ".xex";
-
-  if (is_direct_xex) {
-    package_format = "xex2";
-    if (path.has_parent_path() && vfs_->ResolvePath(R"(game:\)") == nullptr) {
-      (void)vfs_->AutoMountPackage(path.parent_path(), vfs::kCdromDevicePath,
-                                   /*host_dir_read_only=*/true);
-    }
-    primary_mod = kernel_state_->module_manager().LoadModuleFromHostFile(path, key_ring, &load_res);
-  } else {
-    const vfs::AutoMountResult mount =
-        vfs_->AutoMountPackage(path, vfs::kCdromDevicePath, /*host_dir_read_only=*/true);
-    if (mount.status != vfs::VfsStatus::kSuccess || mount.device == nullptr) {
-      report.stop_reason = "mount_failed:" + std::string(vfs::ToString(mount.status));
+  {
+    SharedLifecycleLock lifecycle_lock(*this);
+    if (!initialized_.load(std::memory_order_acquire) ||
+        shutdown_requested_.load(std::memory_order_acquire)) {
+      report.stop_reason = "emulator_not_initialized";
       return report;
     }
-    package_format = mount.format_name;
-    const std::string xex_vfs_path = FindPrimaryXexVfsPath(*vfs_, mount.device);
-    if (xex_vfs_path.empty()) {
+
+    std::error_code ec;
+    if (!fs::exists(path, ec)) {
+      report.stop_reason = "path_not_found";
+      return report;
+    }
+
+    kernel::XexKeyRing key_ring;
+    (void)key_ring.LoadFromDefaultLocations(config_.retail_key_hex);
+
+    kernel::XexLoadResult load_res{};
+    kernel::XexModule* primary_mod = nullptr;
+    std::string package_format;
+
+    const bool is_direct_xex =
+        fs::is_regular_file(path, ec) && ToLowerAscii(path.extension().string()) == ".xex";
+
+    if (is_direct_xex) {
+      package_format = "xex2";
+      if (path.has_parent_path() && vfs_->ResolvePath(R"(game:\)") == nullptr) {
+        (void)vfs_->AutoMountPackage(path.parent_path(), vfs::kCdromDevicePath,
+                                     /*host_dir_read_only=*/true);
+      }
+      primary_mod =
+          kernel_state_->module_manager().LoadModuleFromHostFile(path, key_ring, &load_res);
+    } else {
+      const vfs::AutoMountResult mount =
+          vfs_->AutoMountPackage(path, vfs::kCdromDevicePath, /*host_dir_read_only=*/true);
+      if (mount.status != vfs::VfsStatus::kSuccess || mount.device == nullptr) {
+        report.stop_reason = "mount_failed:" + std::string(vfs::ToString(mount.status));
+        return report;
+      }
+      package_format = mount.format_name;
+      const std::string xex_vfs_path = FindPrimaryXexVfsPath(*vfs_, mount.device);
+      if (xex_vfs_path.empty()) {
+        report.package_format = package_format;
+        report.stop_reason = "no_primary_xex_found";
+        return report;
+      }
+      primary_mod = kernel_state_->module_manager().LoadModuleFromVfs(xex_vfs_path, *vfs_, key_ring,
+                                                                      &load_res);
+    }
+
+    if (primary_mod == nullptr || !load_res.ok() || !primary_mod->is_loaded()) {
       report.package_format = package_format;
-      report.stop_reason = "no_primary_xex_found";
+      report.stop_reason = "xex_load_failed:" + std::string(kernel::ToString(load_res.status));
+      if (!load_res.error_detail.empty()) {
+        report.stop_reason += " (" + load_res.error_detail + ")";
+      }
       return report;
     }
-    primary_mod =
-        kernel_state_->module_manager().LoadModuleFromVfs(xex_vfs_path, *vfs_, key_ring, &load_res);
+
+    report =
+        ExecuteLoadedTitle(primary_mod, path.string(), std::move(package_format), run_timeout_ms);
   }
 
-  if (primary_mod == nullptr || !load_res.ok() || !primary_mod->is_loaded()) {
-    report.package_format = package_format;
-    report.stop_reason = "xex_load_failed:" + std::string(kernel::ToString(load_res.status));
-    if (!load_res.error_detail.empty()) {
-      report.stop_reason += " (" + load_res.error_detail + ")";
-    }
-    return report;
-  }
-
-  return ExecuteLoadedTitle(primary_mod, path.string(), std::move(package_format), run_timeout_ms);
+  return ContinueTitleRelaunchLoop(std::move(report), launch_start, run_timeout_ms);
 }
 
 BootReport Emulator::LaunchXexBuffer(std::string_view module_name,
@@ -723,30 +1664,36 @@ BootReport Emulator::LaunchXexBuffer(std::string_view module_name,
     ~LaunchInProgressGuard() { flag.store(false, std::memory_order_release); }
   } launch_guard{launch_in_progress_};
 
-  SharedLifecycleLock lifecycle_lock(*this);
-  report.dlc_packages_found = dlc_packages_found_.load(std::memory_order_acquire);
+  const auto launch_start = std::chrono::steady_clock::now();
+  {
+    SharedLifecycleLock lifecycle_lock(*this);
+    report.dlc_packages_found = dlc_packages_found_.load(std::memory_order_acquire);
 
-  if (!initialized_.load(std::memory_order_acquire) ||
-      shutdown_requested_.load(std::memory_order_acquire)) {
-    report.stop_reason = "emulator_not_initialized";
-    return report;
-  }
-
-  kernel::XexKeyRing key_ring;
-  (void)key_ring.LoadFromDefaultLocations(config_.retail_key_hex);
-
-  kernel::XexLoadResult load_res{};
-  kernel::XexModule* primary_mod = kernel_state_->module_manager().LoadModuleFromBuffer(
-      module_name, xex_bytes, key_ring, &load_res);
-  if (primary_mod == nullptr || !load_res.ok() || !primary_mod->is_loaded()) {
-    report.stop_reason = "xex_load_failed:" + std::string(kernel::ToString(load_res.status));
-    if (!load_res.error_detail.empty()) {
-      report.stop_reason += " (" + load_res.error_detail + ")";
+    if (!initialized_.load(std::memory_order_acquire) ||
+        shutdown_requested_.load(std::memory_order_acquire)) {
+      report.stop_reason = "emulator_not_initialized";
+      return report;
     }
-    return report;
+
+    kernel::XexKeyRing key_ring;
+    (void)key_ring.LoadFromDefaultLocations(config_.retail_key_hex);
+
+    kernel::XexLoadResult load_res{};
+    kernel::XexModule* primary_mod = kernel_state_->module_manager().LoadModuleFromBuffer(
+        module_name, xex_bytes, key_ring, &load_res);
+    if (primary_mod == nullptr || !load_res.ok() || !primary_mod->is_loaded()) {
+      report.stop_reason = "xex_load_failed:" + std::string(kernel::ToString(load_res.status));
+      if (!load_res.error_detail.empty()) {
+        report.stop_reason += " (" + load_res.error_detail + ")";
+      }
+      return report;
+    }
+
+    report =
+        ExecuteLoadedTitle(primary_mod, std::string(module_name), "xex2-memory", run_timeout_ms);
   }
 
-  return ExecuteLoadedTitle(primary_mod, std::string(module_name), "xex2-memory", run_timeout_ms);
+  return ContinueTitleRelaunchLoop(std::move(report), launch_start, run_timeout_ms);
 }
 
 BootReport Emulator::ExecuteLoadedTitle(kernel::XexModule* primary_module, std::string title_path,

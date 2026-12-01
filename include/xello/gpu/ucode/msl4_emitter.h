@@ -26,7 +26,7 @@ namespace xello::gpu::ucode {
 // =============================================================================
 //
 // Buffer bindings in MTL4ArgumentTable (vertex, fragment, mesh & compute stages):
-//   [[buffer(0)]] constant XelloSystemConstants& sys    (256 bytes, 16-byte aligned)
+//   [[buffer(0)]] constant XelloSystemConstants& sys    (368 bytes, 16-byte aligned)
 //   [[buffer(1)]] constant float4* float_consts          (256 x float4 per stage)
 //   [[buffer(2)]] constant XelloFetchConstants& fetch_consts (1344 bytes: vfetch + tfetch +
 //   memexport)
@@ -37,6 +37,7 @@ namespace xello::gpu::ucode {
 //   [[buffer(5)]] device uint32_t* edram_rov_buffer [[raster_order_group(0)]]
 //                                                        (Tier-B ROV 10 MiB raw eDRAM buffer)
 //   [[buffer(6)]] constant XelloMeshDrawParams& mesh_params (GAP-07 mesh VS entry only, 64 B)
+//   [[buffer(7)]] device const uint32_t* mesh_immediate_indices (GAP-07 mesh VS immediate indices)
 //
 // Texture & Sampler bindings in MTL4ArgumentTable / MTLTextureViewPool:
 //   [[texture(0..31)]]   texture1d / texture2d / texture3d / texturecube
@@ -145,16 +146,29 @@ struct alignas(16) XelloSystemConstantsLayout {
   // Pixels subtracted from the fragment position to recover guest VPOS (= window offset the
   // host actually applied to geometry, else 0).
   std::array<float, 2U> window_offset = {0.0F, 0.0F};
+  // ---- D3D9-GAP-10 User Clip Planes & D3D9-GAP-08 BC1-3 PWL Gamma (offset 256) ----
+  // 6 x float4 clip-space plane equations PA_CL_UCP_{0..5}_{X,Y,Z,W} (0x2140..0x2157).
+  std::array<std::array<float, 4U>, 6U> user_clip_planes = {};
+  // Bits [5:0] = PA_CL_CLIP_CNTL::ucp_ena (0 when clip_disable == 1);
+  // Bit  [6]   = PA_CL_CLIP_CNTL::ucp_cull_only_ena.
+  std::uint32_t user_clip_plane_mask = 0U;
+  // Per-texture-slot (bits [31:0]) post-sample Xenos 4-segment PWL gamma-to-linear decode mask
+  // for BC1-BC3 textures with SQ_TEX_0 sign_x/y/z == TextureSign::kGamma (3).
+  std::uint32_t texture_pwl_gamma_mask = 0U;
+  std::array<std::uint32_t, 2U> padding_2 = {0U, 0U};
 };
 
-static_assert(sizeof(XelloSystemConstantsLayout) == 256U,
-              "XelloSystemConstantsLayout size must match MSL struct layout.");
+static_assert(sizeof(XelloSystemConstantsLayout) == 368U,
+              "XelloSystemConstantsLayout size must match MSL struct layout (368 bytes).");
 static_assert(offsetof(XelloSystemConstantsLayout, bool_constants) == 64U);
 static_assert(offsetof(XelloSystemConstantsLayout, loop_constants) == 96U);
 static_assert(offsetof(XelloSystemConstantsLayout, d3d9_state_flags) == 224U);
 static_assert(offsetof(XelloSystemConstantsLayout, ndc_xy_scale) == 232U);
 static_assert(offsetof(XelloSystemConstantsLayout, ndc_xy_offset) == 240U);
 static_assert(offsetof(XelloSystemConstantsLayout, window_offset) == 248U);
+static_assert(offsetof(XelloSystemConstantsLayout, user_clip_planes) == 256U);
+static_assert(offsetof(XelloSystemConstantsLayout, user_clip_plane_mask) == 352U);
+static_assert(offsetof(XelloSystemConstantsLayout, texture_pwl_gamma_mask) == 356U);
 
 // XelloSystemConstantsLayout::d3d9_state_flags bits.
 inline constexpr std::uint32_t d3d9_flag_alpha_test_enable = 1U << 0U;  // RB_COLORCONTROL b3
@@ -188,6 +202,23 @@ inline constexpr std::uint32_t d3d9_flag_half_pixel_offset_enable = 1U << 9U;  /
 [[nodiscard]] std::uint32_t PackD3D9StateFlags(const RegisterFile& regs,
                                                bool half_pixel_offset_enable) noexcept;
 
+// Populates XelloSystemConstantsLayout::user_clip_planes and user_clip_plane_mask directly from
+// PA_CL_UCP_{0..5}_{X,Y,Z,W} and PA_CL_CLIP_CNTL in the guest register file.
+void PopulateUserClipPlanes(const RegisterFile& regs, XelloSystemConstantsLayout* out) noexcept;
+
+// Per-interpolator (16 bits) MSL qualification masks derived from SQ_INTERPOLATOR_CNTL +
+// SQ_CONTEXT_MISC + RB_SURFACE_INFO.
+struct InterpolatorQualifierMasks {
+  std::uint16_t flat_mask = 0U;
+  std::uint16_t centroid_mask = 0U;
+
+  [[nodiscard]] constexpr bool operator==(const InterpolatorQualifierMasks&) const noexcept =
+      default;
+};
+
+[[nodiscard]] InterpolatorQualifierMasks ComputeInterpolatorQualifierMasks(
+    const RegisterFile& regs) noexcept;
+
 // =============================================================================
 // GAP-07 Mesh Callable VS Contract ([[buffer(6)]] XelloMeshDrawParams)
 // =============================================================================
@@ -202,6 +233,7 @@ inline constexpr std::uint32_t d3d9_flag_half_pixel_offset_enable = 1U << 9U;  /
 // Output vertices carry [[position]], every VS interpolator (`[[user(interpN)]]`) and
 // `float2 point_coord [[user(xello_point_coord)]]` (point-sprite (s,t), else 0).
 inline constexpr std::uint32_t mesh_draw_params_buffer_index = 6U;
+inline constexpr std::uint32_t mesh_immediate_indices_buffer_index = 7U;
 inline constexpr std::uint32_t mesh_threads_per_threadgroup = 4U;
 
 inline constexpr std::uint32_t mesh_kind_rectangle_list = 0U;  // 3 verts/prim, v3 extrapolated
@@ -211,6 +243,7 @@ inline constexpr std::uint32_t mesh_kind_point_list = 2U;      // 1 vert/prim, s
 inline constexpr std::uint32_t mesh_flag_indexed = 1U << 0U;
 inline constexpr std::uint32_t mesh_flag_index32 = 1U << 1U;
 inline constexpr std::uint32_t mesh_flag_reset_enabled = 1U << 2U;
+inline constexpr std::uint32_t mesh_flag_immediate_indices = 1U << 3U;
 
 struct alignas(16) XelloMeshDrawParamsLayout {
   std::uint32_t primitive_kind = mesh_kind_rectangle_list;  // mesh_kind_*
@@ -448,7 +481,25 @@ static_assert(sizeof(XelloRovOmParamsLayout) == 112U,
 //   x: width | (height << 16)
 //   y: depth | (mip_levels << 16)
 //   z: format_flags | (endian << 8)
-//   w: swizzle_and_lod_bias
+//   w: PackTextureFetchMetaWord(swizzle12, lod_bias_raw_10bit, clamp_x, clamp_y, clamp_z,
+//                               post_sample_pwl_gamma):
+//        bits [11:0]  = 12-bit swizzle (TextureFetchConstant::swizzle())
+//        bits [21:12] = 10-bit signed 5.5 fixed-point sampler lod_bias_raw (/ 32.0f)
+//        bits [24:22] = clamp_x (SQ_TEX_0 [12:10])
+//        bits [27:25] = clamp_y (SQ_TEX_0 [15:13])
+//        bits [30:28] = clamp_z (SQ_TEX_0 [18:16])
+//        bit  [31]    = post-sample Xenos 4-segment PWL gamma-to-linear decode flag (OR'd with
+//                       XelloSystemConstantsLayout::texture_pwl_gamma_mask bit slot)
+inline constexpr std::uint32_t texture_fetch_meta_pwl_gamma_bit = 1U << 31U;
+
+[[nodiscard]] constexpr std::uint32_t PackTextureFetchMetaWord(
+    std::uint32_t swizzle12, std::int32_t lod_bias_raw_10bit = 0, std::uint32_t clamp_x = 0U,
+    std::uint32_t clamp_y = 0U, std::uint32_t clamp_z = 0U,
+    bool post_sample_pwl_gamma = false) noexcept {
+  return (swizzle12 & 0xFFFU) | ((static_cast<std::uint32_t>(lod_bias_raw_10bit) & 0x3FFU) << 12U) |
+         ((clamp_x & 0x7U) << 22U) | ((clamp_y & 0x7U) << 25U) | ((clamp_z & 0x7U) << 28U) |
+         (post_sample_pwl_gamma ? texture_fetch_meta_pwl_gamma_bit : 0U);
+}
 // Each memexport stream entry is a uint4 (offset 1280, 64 bytes; packed via
 // PackMemExportStreamConstant):
 //   x: base_address_dwords (physical byte offset >> 2, masked to 0x07FFFFFF)
@@ -554,6 +605,16 @@ struct EmitOptions {
   // D3D9-GAP-05: Tier-A fixed-function alpha test epilogue on non-ROV pixel shaders, gated at
   // runtime by sys.d3d9_state_flags (alpha_test_enable + 3-bit alpha_func vs alpha_test_ref).
   bool emit_alpha_test = true;
+
+  // D3D9-GAP-10: Emit `float clip_dist[6] [[clip_distance]];` on vertex / mesh-callable VS
+  // outputs when PA_CL_CLIP_CNTL::ucp_ena != 0 && !clip_disable.
+  bool emit_user_clip_planes = false;
+
+  // Per-interpolator (bits [15:0]) MSL qualifier masks derived from SQ_INTERPOLATOR_CNTL +
+  // SQ_CONTEXT_MISC (bit i in flat_mask emits [[flat]], taking precedence over centroid_mask
+  // which emits [[centroid_perspective]]).
+  std::uint16_t interpolator_flat_mask = 0U;
+  std::uint16_t interpolator_centroid_mask = 0U;
 
   [[nodiscard]] constexpr EdramBlendMode EffectiveEdramBlendMode(
       std::uint32_t rt_index) const noexcept {

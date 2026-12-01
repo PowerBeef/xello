@@ -50,6 +50,9 @@ inline constexpr std::uint32_t bool_const_bit_count = bool_const_word_count * 32
 inline constexpr std::uint32_t loop_const_base = 0x4908U;
 inline constexpr std::uint32_t loop_const_count = 32U;
 
+inline constexpr std::uint32_t pa_cl_ucp_base = 0x2140U;
+inline constexpr std::uint32_t user_clip_plane_count = 6U;
+
 // Power-on defaults applied by RegisterFile::Reset() matching the state Direct3D 9 always
 // programs on Xbox 360: all color channels writable (an explicit 0 written later is preserved
 // for Z-prepass / stencil-only passes), viewport X/Y/Z scale+offset enabled with VTX_W0_FMT
@@ -115,6 +118,31 @@ enum class Register : std::uint16_t {
   kPaClVportYOffset = 0x2112U,
   kPaClVportZScale = 0x2113U,
   kPaClVportZOffset = 0x2114U,
+  // User clip planes PA_CL_UCP_{0..5}_{X,Y,Z,W} (6 planes x 4 IEEE FP32 components).
+  kPaClUcp0X = 0x2140U,
+  kPaClUcp0Y = 0x2141U,
+  kPaClUcp0Z = 0x2142U,
+  kPaClUcp0W = 0x2143U,
+  kPaClUcp1X = 0x2144U,
+  kPaClUcp1Y = 0x2145U,
+  kPaClUcp1Z = 0x2146U,
+  kPaClUcp1W = 0x2147U,
+  kPaClUcp2X = 0x2148U,
+  kPaClUcp2Y = 0x2149U,
+  kPaClUcp2Z = 0x214AU,
+  kPaClUcp2W = 0x214BU,
+  kPaClUcp3X = 0x214CU,
+  kPaClUcp3Y = 0x214DU,
+  kPaClUcp3Z = 0x214EU,
+  kPaClUcp3W = 0x214FU,
+  kPaClUcp4X = 0x2150U,
+  kPaClUcp4Y = 0x2151U,
+  kPaClUcp4Z = 0x2152U,
+  kPaClUcp4W = 0x2153U,
+  kPaClUcp5X = 0x2154U,
+  kPaClUcp5Y = 0x2155U,
+  kPaClUcp5Z = 0x2156U,
+  kPaClUcp5W = 0x2157U,
   kSqProgramCntl = 0x2180U,
   kSqContextMisc = 0x2181U,
   kSqInterpolatorCntl = 0x2182U,
@@ -367,6 +395,27 @@ struct SqContextMisc {
   }
   constexpr void set_tx_cache_sel(bool value) noexcept {
     raw = xello::base::InsertBits(raw, value ? 1U : 0U, 18U, 1U);
+  }
+};
+
+// SQ_INTERPOLATOR_CNTL (0x2182)
+//   bits [15:0]  sampling_pattern: per-interpolator MSAA sampling location when
+//                SQ_CONTEXT_MISC::sc_sample_cntl == 2 (0 = centroid, 1 = center).
+//   bits [31:16] param_shade: per-interpolator shading mode (0 = flat, 1 = smooth).
+struct SqInterpolatorCntl {
+  std::uint32_t raw = 0U;
+
+  [[nodiscard]] constexpr std::uint16_t sampling_pattern() const noexcept {
+    return static_cast<std::uint16_t>(xello::base::ExtractBits(raw, 0U, 16U));
+  }
+  constexpr void set_sampling_pattern(std::uint16_t value) noexcept {
+    raw = xello::base::InsertBits(raw, static_cast<std::uint32_t>(value), 0U, 16U);
+  }
+  [[nodiscard]] constexpr std::uint16_t param_shade() const noexcept {
+    return static_cast<std::uint16_t>(xello::base::ExtractBits(raw, 16U, 16U));
+  }
+  constexpr void set_param_shade(std::uint16_t value) noexcept {
+    raw = xello::base::InsertBits(raw, static_cast<std::uint32_t>(value), 16U, 16U);
   }
 };
 
@@ -1256,12 +1305,47 @@ struct VertexFetchConstant {
   [[nodiscard]] constexpr bool operator==(const VertexFetchConstant&) const noexcept = default;
 };
 
-// Texture fetch constant (6 dwords, 32 slots in 0x4800..0x48BF).
+// Per-channel sign / gamma encoding in SQ_TEX_0 (TextureFetchConstant::words[0] bits [9:2]).
+enum class TextureSign : std::uint8_t {
+  kUnsigned = 0U,
+  kSigned = 1U,
+  kUnsignedBiased = 2U,
+  kGamma = 3U,
+};
+
+// Packs a 12-bit Xenos SQ_TEX swizzle word (3 bits per RGBA lane) into SQ_TEX_3 bits [12:1].
+[[nodiscard]] constexpr std::uint32_t PackTextureFetchSwizzle(std::uint32_t swiz12) noexcept {
+  return (swiz12 & 0xFFFU) << 1U;
+}
+
+// Texture fetch constant (6 dwords, 32 slots in 0x4800..0x48BF; ATI Xenos R500 / SQ_TEX_0..5).
 struct TextureFetchConstant {
   std::array<std::uint32_t, texture_fetch_const_words> words{};
 
+  // SQ_TEX_0 (words[0])
   [[nodiscard]] constexpr std::uint32_t type() const noexcept {
     return xello::base::ExtractBits(words[0], 0U, 2U);
+  }
+  [[nodiscard]] constexpr TextureSign sign_x() const noexcept {
+    return static_cast<TextureSign>(xello::base::ExtractBits(words[0], 2U, 2U));
+  }
+  [[nodiscard]] constexpr TextureSign sign_y() const noexcept {
+    return static_cast<TextureSign>(xello::base::ExtractBits(words[0], 4U, 2U));
+  }
+  [[nodiscard]] constexpr TextureSign sign_z() const noexcept {
+    return static_cast<TextureSign>(xello::base::ExtractBits(words[0], 6U, 2U));
+  }
+  [[nodiscard]] constexpr TextureSign sign_w() const noexcept {
+    return static_cast<TextureSign>(xello::base::ExtractBits(words[0], 8U, 2U));
+  }
+  [[nodiscard]] constexpr std::uint32_t clamp_x() const noexcept {
+    return xello::base::ExtractBits(words[0], 10U, 3U);
+  }
+  [[nodiscard]] constexpr std::uint32_t clamp_y() const noexcept {
+    return xello::base::ExtractBits(words[0], 13U, 3U);
+  }
+  [[nodiscard]] constexpr std::uint32_t clamp_z() const noexcept {
+    return xello::base::ExtractBits(words[0], 16U, 3U);
   }
   [[nodiscard]] constexpr std::uint32_t pitch_tiles() const noexcept {
     return xello::base::ExtractBits(words[0], 22U, 9U);
@@ -1269,14 +1353,30 @@ struct TextureFetchConstant {
   [[nodiscard]] constexpr bool tiled() const noexcept {
     return xello::base::ExtractBits(words[0], 31U, 1U) != 0U;
   }
+
+  // SQ_TEX_1 (words[1])
   [[nodiscard]] constexpr TextureFormat format() const noexcept {
     return static_cast<TextureFormat>(xello::base::ExtractBits(words[1], 0U, 6U));
   }
   [[nodiscard]] constexpr Endian endian() const noexcept {
     return static_cast<Endian>(xello::base::ExtractBits(words[1], 6U, 2U));
   }
+  [[nodiscard]] constexpr std::uint32_t request_size() const noexcept {
+    return xello::base::ExtractBits(words[1], 8U, 2U);
+  }
+  [[nodiscard]] constexpr bool stacked() const noexcept {
+    return xello::base::ExtractBits(words[1], 10U, 1U) != 0U;
+  }
+  [[nodiscard]] constexpr std::uint32_t clamp_policy() const noexcept {
+    return xello::base::ExtractBits(words[1], 11U, 1U);
+  }
   [[nodiscard]] constexpr std::uint32_t base_address() const noexcept {
     return xello::base::ExtractBits(words[1], 12U, 20U) << 12U;
+  }
+
+  // SQ_TEX_2 (words[2]): union of 1D, 2D, 2D stacked array (size_stack), and 3D dimensions.
+  [[nodiscard]] constexpr std::uint32_t width_1d() const noexcept {
+    return xello::base::ExtractBits(words[2], 0U, 24U) + 1U;
   }
   [[nodiscard]] constexpr std::uint32_t width_2d() const noexcept {
     return xello::base::ExtractBits(words[2], 0U, 13U) + 1U;
@@ -1284,8 +1384,14 @@ struct TextureFetchConstant {
   [[nodiscard]] constexpr std::uint32_t height_2d() const noexcept {
     return xello::base::ExtractBits(words[2], 13U, 13U) + 1U;
   }
-  [[nodiscard]] constexpr std::uint32_t width_1d() const noexcept {
-    return xello::base::ExtractBits(words[2], 0U, 24U) + 1U;
+  [[nodiscard]] constexpr std::uint32_t width_stack() const noexcept {
+    return xello::base::ExtractBits(words[2], 0U, 13U) + 1U;
+  }
+  [[nodiscard]] constexpr std::uint32_t height_stack() const noexcept {
+    return xello::base::ExtractBits(words[2], 13U, 13U) + 1U;
+  }
+  [[nodiscard]] constexpr std::uint32_t depth_stack() const noexcept {
+    return xello::base::ExtractBits(words[2], 26U, 6U) + 1U;
   }
   [[nodiscard]] constexpr std::uint32_t width_3d() const noexcept {
     return xello::base::ExtractBits(words[2], 0U, 11U) + 1U;
@@ -1296,20 +1402,93 @@ struct TextureFetchConstant {
   [[nodiscard]] constexpr std::uint32_t depth_3d() const noexcept {
     return xello::base::ExtractBits(words[2], 22U, 10U) + 1U;
   }
+
+  // SQ_TEX_3 (words[3])
+  [[nodiscard]] constexpr std::uint32_t num_format() const noexcept {
+    return xello::base::ExtractBits(words[3], 0U, 1U);
+  }
   [[nodiscard]] constexpr std::uint32_t swizzle() const noexcept {
-    return xello::base::ExtractBits(words[3], 0U, 12U);
+    return xello::base::ExtractBits(words[3], 1U, 12U);
+  }
+  [[nodiscard]] constexpr std::int32_t exp_adjust() const noexcept {
+    return xello::base::SignExtend<6U>(xello::base::ExtractBits(words[3], 13U, 6U));
+  }
+  [[nodiscard]] constexpr std::uint32_t mag_filter() const noexcept {
+    return xello::base::ExtractBits(words[3], 19U, 2U);
+  }
+  [[nodiscard]] constexpr std::uint32_t min_filter() const noexcept {
+    return xello::base::ExtractBits(words[3], 21U, 2U);
+  }
+  [[nodiscard]] constexpr std::uint32_t mip_filter() const noexcept {
+    return xello::base::ExtractBits(words[3], 23U, 2U);
+  }
+  [[nodiscard]] constexpr std::uint32_t aniso_filter() const noexcept {
+    return xello::base::ExtractBits(words[3], 25U, 3U);
+  }
+
+  // SQ_TEX_4 (words[4])
+  [[nodiscard]] constexpr std::uint32_t vol_mag_filter() const noexcept {
+    return xello::base::ExtractBits(words[4], 0U, 1U);
+  }
+  [[nodiscard]] constexpr std::uint32_t vol_min_filter() const noexcept {
+    return xello::base::ExtractBits(words[4], 1U, 1U);
   }
   [[nodiscard]] constexpr std::uint32_t mip_min_level() const noexcept {
-    return xello::base::ExtractBits(words[4], 3U, 4U);
+    return xello::base::ExtractBits(words[4], 2U, 4U);
   }
   [[nodiscard]] constexpr std::uint32_t mip_max_level() const noexcept {
-    return xello::base::ExtractBits(words[4], 7U, 4U);
+    return xello::base::ExtractBits(words[4], 6U, 4U);
+  }
+  [[nodiscard]] constexpr bool mag_aniso_walk() const noexcept {
+    return xello::base::ExtractBits(words[4], 10U, 1U) != 0U;
+  }
+  [[nodiscard]] constexpr bool min_aniso_walk() const noexcept {
+    return xello::base::ExtractBits(words[4], 11U, 1U) != 0U;
+  }
+  [[nodiscard]] constexpr std::int32_t lod_bias_raw() const noexcept {
+    return xello::base::SignExtend<10U>(xello::base::ExtractBits(words[4], 12U, 10U));
+  }
+  [[nodiscard]] constexpr float lod_bias() const noexcept {
+    return static_cast<float>(lod_bias_raw()) / 32.0F;
+  }
+  [[nodiscard]] constexpr std::int32_t grad_exp_adjust_h() const noexcept {
+    return xello::base::SignExtend<5U>(xello::base::ExtractBits(words[4], 22U, 5U));
+  }
+  [[nodiscard]] constexpr std::int32_t grad_exp_adjust_v() const noexcept {
+    return xello::base::SignExtend<5U>(xello::base::ExtractBits(words[4], 27U, 5U));
+  }
+
+  // SQ_TEX_5 (words[5])
+  [[nodiscard]] constexpr std::uint32_t border_color() const noexcept {
+    return xello::base::ExtractBits(words[5], 0U, 2U);
+  }
+  [[nodiscard]] constexpr bool force_bcw_max() const noexcept {
+    return xello::base::ExtractBits(words[5], 2U, 1U) != 0U;
+  }
+  [[nodiscard]] constexpr std::uint32_t tri_clamp() const noexcept {
+    return xello::base::ExtractBits(words[5], 3U, 2U);
+  }
+  [[nodiscard]] constexpr std::uint32_t aniso_bias() const noexcept {
+    return xello::base::ExtractBits(words[5], 5U, 4U);
   }
   [[nodiscard]] constexpr TextureDimension dimension() const noexcept {
     return static_cast<TextureDimension>(xello::base::ExtractBits(words[5], 9U, 2U));
   }
+  [[nodiscard]] constexpr bool packed_mips() const noexcept {
+    return xello::base::ExtractBits(words[5], 11U, 1U) != 0U;
+  }
   [[nodiscard]] constexpr std::uint32_t mip_address() const noexcept {
     return xello::base::ExtractBits(words[5], 12U, 20U) << 12U;
+  }
+
+  // Convenience helpers for channel sign / gamma classification.
+  [[nodiscard]] constexpr bool has_gamma_sign() const noexcept {
+    return sign_x() == TextureSign::kGamma || sign_y() == TextureSign::kGamma ||
+           sign_z() == TextureSign::kGamma;
+  }
+  [[nodiscard]] constexpr bool has_signed_channel() const noexcept {
+    return sign_x() == TextureSign::kSigned || sign_y() == TextureSign::kSigned ||
+           sign_z() == TextureSign::kSigned || sign_w() == TextureSign::kSigned;
   }
 
   [[nodiscard]] constexpr bool operator==(const TextureFetchConstant&) const noexcept = default;
@@ -1420,6 +1599,9 @@ class RegisterFile {
   [[nodiscard]] SqContextMisc sq_context_misc() const noexcept {
     return SqContextMisc{.raw = Read(Register::kSqContextMisc)};
   }
+  [[nodiscard]] SqInterpolatorCntl sq_interpolator_cntl() const noexcept {
+    return SqInterpolatorCntl{.raw = Read(Register::kSqInterpolatorCntl)};
+  }
   [[nodiscard]] std::uint32_t vgt_event_initiator() const noexcept {
     return Read(Register::kVgtEventInitiator);
   }
@@ -1436,6 +1618,10 @@ class RegisterFile {
     return Read(Register::kVgtMinVtxIndx);
   }
   [[nodiscard]] ViewportState GetViewport() const noexcept;
+  // 6 x float4 user clip planes PA_CL_UCP_{0..5}_{X,Y,Z,W} (0x2140..0x2157).
+  [[nodiscard]] Float4 GetUserClipPlane(std::uint32_t index) const noexcept;
+  void SetUserClipPlane(std::uint32_t index, const Float4& plane);
+  [[nodiscard]] std::array<Float4, user_clip_plane_count> GetUserClipPlanes() const noexcept;
   [[nodiscard]] PaScWindowOffset pa_sc_window_offset() const noexcept {
     return PaScWindowOffset{.raw = Read(Register::kPaScWindowOffset)};
   }

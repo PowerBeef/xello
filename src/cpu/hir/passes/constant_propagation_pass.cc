@@ -553,6 +553,24 @@ bool ConstantPropagationPass::Run(HIRModule& module, const CompilerOptions& /*op
             folded = module.CreateConstantInteger(dt, val);
             break;
           }
+          case Opcode::kBitfieldExtract: {
+            const BitfieldImm bf = UnpackBitfieldImm(instr->src2.imm_u64);
+            const auto field_mask = xello::base::BitMask<std::uint64_t>(bf.width);
+            const std::uint64_t extracted =
+                ((s1->ConstantMaskedUint64() >> bf.src_lsb) & field_mask) << bf.dst_lsb;
+            folded = module.CreateConstantInteger(dt, extracted);
+            break;
+          }
+          case Opcode::kBitfieldInsert: {
+            const BitfieldImm bf = UnpackBitfieldImm(instr->src3.imm_u64);
+            const auto field_mask = xello::base::BitMask<std::uint64_t>(bf.width);
+            const std::uint64_t dst_mask = field_mask << bf.dst_lsb;
+            const std::uint64_t base_val = s1->ConstantMaskedUint64();
+            const std::uint64_t src_bits = ((s2->ConstantMaskedUint64() >> bf.src_lsb) & field_mask)
+                                           << bf.dst_lsb;
+            folded = module.CreateConstantInteger(dt, (base_val & ~dst_mask) | src_bits);
+            break;
+          }
           case Opcode::kFpAdd:
             folded =
                 dt == TypeName::kFloat32

@@ -12,6 +12,7 @@ target_sources(xello-tests PRIVATE
   phase7_memexport_test.mm
   shader_archive_test.mm
   sprint2_d3d9_test.mm
+  sprint3_metal4_test.mm
 )
 
 target_include_directories(xello-tests PRIVATE

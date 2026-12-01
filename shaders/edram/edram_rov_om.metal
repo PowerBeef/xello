@@ -65,8 +65,8 @@ constant uint kRtFmt16_16 = 4u;             // Signed [-32, 32] EXPAND
 constant uint kRtFmt16_16_16_16 = 5u;       // Signed [-32, 32] EXPAND (64bpp)
 constant uint kRtFmt16_16_Float = 6u;
 constant uint kRtFmt16_16_16_16_Float = 7u;                 // 64bpp
-constant uint kRtFmt2_10_10_10_As_16_16_16_16 = 10u;        // 64bpp
-constant uint kRtFmt2_10_10_10_Float_As_16_16_16_16 = 12u;  // 64bpp
+constant uint kRtFmt2_10_10_10_As_16_16_16_16 = 10u;        // 32bpp in eDRAM
+constant uint kRtFmt2_10_10_10_Float_As_16_16_16_16 = 12u;  // 32bpp in eDRAM (7e3)
 constant uint kRtFmt32_Float = 14u;
 constant uint kRtFmt32_32_Float = 15u;  // 64bpp
 
@@ -349,8 +349,7 @@ static_assert(sizeof(EdramRovColorUploadParams) == 80u, "EdramRovColorUploadPara
 
 inline bool xenos_rov_is_64bpp_rt(uint rt_format) {
   return rt_format == kRtFmt16_16_16_16 || rt_format == kRtFmt16_16_16_16_Float ||
-         rt_format == kRtFmt2_10_10_10_As_16_16_16_16 ||
-         rt_format == kRtFmt2_10_10_10_Float_As_16_16_16_16 || rt_format == kRtFmt32_32_Float;
+         rt_format == kRtFmt32_32_Float;
 }
 
 inline uint xenos_rov_msaa_sample_count(uint msaa) {
@@ -560,13 +559,15 @@ inline float4 xenos_rov_unpack_rt_color(uint rt_format, uint lo, uint hi) {
                        (1.0f / 255.0f);
       return xenos_rov_pwl_to_linear(g);
     }
-    case kRtFmt2_10_10_10: {
+    case kRtFmt2_10_10_10:
+    case kRtFmt2_10_10_10_As_16_16_16_16: {
       return float4(float((lo >> 0u) & 0x3FFu) * (1.0f / 1023.0f),
                     float((lo >> 10u) & 0x3FFu) * (1.0f / 1023.0f),
                     float((lo >> 20u) & 0x3FFu) * (1.0f / 1023.0f),
                     float((lo >> 30u) & 0x3u) * (1.0f / 3.0f));
     }
-    case kRtFmt2_10_10_10_Float: {
+    case kRtFmt2_10_10_10_Float:
+    case kRtFmt2_10_10_10_Float_As_16_16_16_16: {
       const float3 rgb = xenos_rov_7e3_to_float32_rgb(
           uint3(lo & 0x3FFu, (lo >> 10u) & 0x3FFu, (lo >> 20u) & 0x3FFu));
       return float4(rgb, float((lo >> 30u) & 0x3u) * (1.0f / 3.0f));
@@ -575,8 +576,7 @@ inline float4 xenos_rov_unpack_rt_color(uint rt_format, uint lo, uint hi) {
       return float4(xenos_rov_expand16_to_float(ushort(lo & 0xFFFFu)),
                     xenos_rov_expand16_to_float(ushort(lo >> 16u)), 0.0f, 1.0f);
     }
-    case kRtFmt16_16_16_16:
-    case kRtFmt2_10_10_10_As_16_16_16_16: {
+    case kRtFmt16_16_16_16: {
       return float4(xenos_rov_expand16_to_float(ushort(lo & 0xFFFFu)),
                     xenos_rov_expand16_to_float(ushort(lo >> 16u)),
                     xenos_rov_expand16_to_float(ushort(hi & 0xFFFFu)),
@@ -586,8 +586,7 @@ inline float4 xenos_rov_unpack_rt_color(uint rt_format, uint lo, uint hi) {
       return float4(float(as_type<half>(ushort(lo & 0xFFFFu))),
                     float(as_type<half>(ushort(lo >> 16u))), 0.0f, 1.0f);
     }
-    case kRtFmt16_16_16_16_Float:
-    case kRtFmt2_10_10_10_Float_As_16_16_16_16: {
+    case kRtFmt16_16_16_16_Float: {
       return float4(
           float(as_type<half>(ushort(lo & 0xFFFFu))), float(as_type<half>(ushort(lo >> 16u))),
           float(as_type<half>(ushort(hi & 0xFFFFu))), float(as_type<half>(ushort(hi >> 16u))));
@@ -623,14 +622,16 @@ inline uint2 xenos_rov_pack_rt_color(uint rt_format, float4 c) {
       const uint a = xenos_rov_pack_unorm(pwl.a, 255u);
       return uint2(r | (g << 8u) | (b << 16u) | (a << 24u), 0u);
     }
-    case kRtFmt2_10_10_10: {
+    case kRtFmt2_10_10_10:
+    case kRtFmt2_10_10_10_As_16_16_16_16: {
       const uint r = xenos_rov_pack_unorm(c.r, 1023u);
       const uint g = xenos_rov_pack_unorm(c.g, 1023u);
       const uint b = xenos_rov_pack_unorm(c.b, 1023u);
       const uint a = xenos_rov_pack_unorm(c.a, 3u);
       return uint2(r | (g << 10u) | (b << 20u) | (a << 30u), 0u);
     }
-    case kRtFmt2_10_10_10_Float: {
+    case kRtFmt2_10_10_10_Float:
+    case kRtFmt2_10_10_10_Float_As_16_16_16_16: {
       const uint3 rgb = xenos_rov_float32_to_7e3_rgb(c.rgb);
       const uint a = xenos_rov_pack_unorm(c.a, 3u);
       return uint2(rgb.x | (rgb.y << 10u) | (rgb.z << 20u) | (a << 30u), 0u);
@@ -640,8 +641,7 @@ inline uint2 xenos_rov_pack_rt_color(uint rt_format, float4 c) {
       const uint g = uint(xenos_rov_float_to_expand16(c.g));
       return uint2(r | (g << 16u), 0u);
     }
-    case kRtFmt16_16_16_16:
-    case kRtFmt2_10_10_10_As_16_16_16_16: {
+    case kRtFmt16_16_16_16: {
       const uint r = uint(xenos_rov_float_to_expand16(c.r));
       const uint g = uint(xenos_rov_float_to_expand16(c.g));
       const uint b = uint(xenos_rov_float_to_expand16(c.b));
@@ -653,8 +653,7 @@ inline uint2 xenos_rov_pack_rt_color(uint rt_format, float4 c) {
       const uint g = uint(as_type<ushort>(half(c.g)));
       return uint2(r | (g << 16u), 0u);
     }
-    case kRtFmt16_16_16_16_Float:
-    case kRtFmt2_10_10_10_Float_As_16_16_16_16: {
+    case kRtFmt16_16_16_16_Float: {
       const uint r = uint(as_type<ushort>(half(c.r)));
       const uint g = uint(as_type<ushort>(half(c.g)));
       const uint b = uint(as_type<ushort>(half(c.b)));

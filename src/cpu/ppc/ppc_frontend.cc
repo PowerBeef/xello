@@ -392,6 +392,10 @@ hir::CompilerOptions PpcFrontend::MakeCompilerOptions(const PpcFrontendOptions& 
   // as scratch or hold physical-mirror pointers (C-5).
   comp_opts.AddKnownVirtualLowContextOffset(static_cast<std::uint32_t>(OffsetOfGpr(1U)));
   comp_opts.AddKnownVirtualLowContextOffset(static_cast<std::uint32_t>(OffsetOfGpr(13U)));
+  // Register 1-bit XER boolean flag slots for HIR CrBitAndBranchFoldingPass.
+  comp_opts.AddKnownBooleanContextOffset(static_cast<std::uint32_t>(OffsetOfXerSo()));
+  comp_opts.AddKnownBooleanContextOffset(static_cast<std::uint32_t>(OffsetOfXerOv()));
+  comp_opts.AddKnownBooleanContextOffset(static_cast<std::uint32_t>(OffsetOfXerCa()));
   return comp_opts;
 }
 

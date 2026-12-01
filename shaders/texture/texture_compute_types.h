@@ -46,6 +46,22 @@ inline constexpr std::uint32_t k_tex_untile_flag_signed = 1U << 2U;
 inline constexpr std::uint32_t k_tex_untile_flag_decode_pwl = 1U << 3U;
 inline constexpr std::uint32_t k_tex_untile_flag_expand_32 = 1U << 4U;
 inline constexpr std::uint32_t k_tex_untile_flag_swap_rb = 1U << 5U;
+// D3D9-GAP-08: Per-channel Xenos TextureSign encoding in TexUntileParams::flags[13:6]:
+//   bits [7:6]=sign_x, [9:8]=sign_y, [11:10]=sign_z, [13:12]=sign_w
+//   (0=Unsigned, 1=Signed, 2=UnsignedBiased, 3=Gamma PWL), enabled by bit 14.
+inline constexpr std::uint32_t k_tex_untile_sign_x_shift = 6U;
+inline constexpr std::uint32_t k_tex_untile_sign_y_shift = 8U;
+inline constexpr std::uint32_t k_tex_untile_sign_z_shift = 10U;
+inline constexpr std::uint32_t k_tex_untile_sign_w_shift = 12U;
+inline constexpr std::uint32_t k_tex_untile_flag_per_channel_sign = 1U << 14U;
+
+[[nodiscard]] constexpr std::uint32_t PackTexUntileChannelSigns(std::uint32_t sx, std::uint32_t sy,
+                                                                std::uint32_t sz,
+                                                                std::uint32_t sw) noexcept {
+  return k_tex_untile_flag_per_channel_sign | ((sx & 0x3U) << k_tex_untile_sign_x_shift) |
+         ((sy & 0x3U) << k_tex_untile_sign_y_shift) | ((sz & 0x3U) << k_tex_untile_sign_z_shift) |
+         ((sw & 0x3U) << k_tex_untile_sign_w_shift);
+}
 
 struct alignas(16) TexUntileParams {
   std::uint32_t guest_base_bytes = 0U;

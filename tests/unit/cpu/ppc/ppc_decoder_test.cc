@@ -455,15 +455,30 @@ TEST_CASE("PPC decoder: standard AltiVec and full 7-bit Xbox 360 VMX128 encoding
   REQUIRE(vcmpge_rc.vb == 90U);
   REQUIRE(Disassemble(vcmpge_rc) == "vcmpgefp128. v70, v80, v90");
 
-  // vpermwi128 v105, v77, 0xE4 (0xE4 = 0b11100_100 -> hi5=0x1C in bits 20:16, lo3=4 in bits 8:6)
+  // vpermwi128 v105, v77, 0xE4 (0xE4 = 0b111_00100 -> hi3=7 in bits 8:6, lo5=4 in bits 20:16)
   const std::uint32_t raw_vpermwi128 =
-      (6U << 26U) | EncVd128(105U) | EncVb128(77U) | (0x1CU << 16U) | (0x4U << 6U) | 528U;
+      (6U << 26U) | EncVd128(105U) | EncVb128(77U) | (0x04U << 16U) | (0x7U << 6U) | 528U;
   const DecodedInstr vpermwi = DecodeInstruction(raw_vpermwi128);
   REQUIRE(vpermwi.opcode == PpcOpcode::kVpermwi128);
   REQUIRE(vpermwi.vd == 105U);
   REQUIRE(vpermwi.vb == 77U);
   REQUIRE(vpermwi.perm == 0xE4U);
   REQUIRE(Disassemble(vpermwi) == "vpermwi128 v105, v77, 0xE4");
+
+  // Authentic Xbox 360 XMMatrixIdentity vpermwi128 bit patterns (0xEA, 0xBA, 0xAE, 0xAB)
+  const std::array<std::pair<std::uint32_t, std::uint8_t>, 6> retail_vpermwi = {{
+      {0x1BEAE3D5U, 0xEAU},  // (W,Z,Z,Z)
+      {0x1BDAE355U, 0xBAU},  // (Z,W,Z,Z)
+      {0x1BAEE355U, 0xAEU},  // (Z,Z,W,Z)
+      {0x1B8BE355U, 0xABU},  // (Z,Z,Z,W)
+      {0x19ABFB51U, 0xABU},
+      {0x1981FA11U, 0x01U},
+  }};
+  for (const auto& [raw_word, expected_perm] : retail_vpermwi) {
+    const DecodedInstr d = DecodeInstruction(raw_word);
+    REQUIRE(d.opcode == PpcOpcode::kVpermwi128);
+    CHECK(d.perm == expected_perm);
+  }
 
   // vpkd3d128 v127, v64, type=5, pack=2, rot=3
   const std::uint32_t raw_vpkd3d128 =
@@ -503,10 +518,16 @@ TEST_CASE("PPC decoder: standard AltiVec and full 7-bit Xbox 360 VMX128 encoding
   REQUIRE(vspltisw128.simm == -2);
   REQUIRE(Disassemble(vspltisw128) == "vspltisw128 v111, -2");
 
-  const DecodedInstr vupkd3d = DecodeInstruction(EncVx128_3(64U, 3U, 127U, 2032U));
+  // vupkd3d128: 3-bit d3d_type lives in bits [20:18] (uimm = d3d_type << 2, matching vpkd3d128).
+  const DecodedInstr vupkd3d = DecodeInstruction(EncVx128_3(64U, 3U << 2U, 127U, 2032U));
   REQUIRE(vupkd3d.opcode == PpcOpcode::kVupkd3d128);
   REQUIRE(vupkd3d.d3d_type == 3U);
   REQUIRE(Disassemble(vupkd3d) == "vupkd3d128 v64, v127, 3");
+  for (std::uint32_t t = 0U; t < 8U; ++t) {
+    const DecodedInstr d = DecodeInstruction(EncVx128_3(64U, t << 2U, 127U, 2032U));
+    REQUIRE(d.opcode == PpcOpcode::kVupkd3d128);
+    CHECK(d.d3d_type == t);
+  }
 
   // VX128 Primary 6 word shifts/rotates (bit 4 == 1, bit 9 == 0) across full 7-bit v0..v127!
   const DecodedInstr vrlw128 = DecodeInstruction(EncVx128(6U, 99U, 101U, 103U, 80U));

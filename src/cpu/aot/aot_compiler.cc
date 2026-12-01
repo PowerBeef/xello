@@ -1082,6 +1082,8 @@ void RunAlgebraicAndStrengthReduction(hir::HIRModule& module, AotOptimizeStats& 
     case hir::Opcode::kCompareUge:
     case hir::Opcode::kExtractBit:
     case hir::Opcode::kSetBit:
+    case hir::Opcode::kBitfieldExtract:
+    case hir::Opcode::kBitfieldInsert:
     case hir::Opcode::kFpAdd:
     case hir::Opcode::kFpSub:
     case hir::Opcode::kFpMul:
@@ -1585,10 +1587,12 @@ class AotRelocatableEmitter {
 
     constexpr std::size_t k_max_scratch = 32ULL * 1024ULL * 1024ULL;
     constexpr std::size_t k_long_branch_threshold = 512ULL * 1024ULL;
-    std::size_t est_bytes = std::min<std::size_t>(
-        k_max_scratch,
-        std::max<std::size_t>(64U * 1024U, (module.InstructionCount() + 32U) * 128U));
-    use_long_branches_ = est_bytes >= k_long_branch_threshold;
+    constexpr std::size_t k_long_tbz_branch_threshold = 24ULL * 1024ULL;
+    const std::size_t raw_est_bytes = (module.InstructionCount() + 32U) * 128U;
+    std::size_t est_bytes =
+        std::min<std::size_t>(k_max_scratch, std::max<std::size_t>(64U * 1024U, raw_est_bytes));
+    use_long_branches_ = raw_est_bytes >= k_long_branch_threshold;
+    use_long_tbz_branches_ = use_long_branches_ || (raw_est_bytes >= k_long_tbz_branch_threshold);
 
     for (;;) {
       try {
@@ -1637,7 +1641,7 @@ class AotRelocatableEmitter {
           cg_->L(block_labels_[block]);
           for (const hir::HIRInstr* instr = block->instr_head; instr != nullptr;
                instr = instr->next) {
-            if (fused_compare_instrs_.contains(instr)) {
+            if (fused_compare_instrs_.contains(instr) || fused_elided_instrs_.contains(instr)) {
               continue;
             }
             if (!EmitInstr(instr)) {
@@ -1669,9 +1673,15 @@ class AotRelocatableEmitter {
           est_bytes = std::min<std::size_t>(std::max(est_bytes, cap) * 2U, k_max_scratch);
           continue;
         }
-        if (code == ERR_LABEL_IS_TOO_FAR && !use_long_branches_) {
-          use_long_branches_ = true;
-          continue;
+        if (code == ERR_LABEL_IS_TOO_FAR) {
+          if (!use_long_tbz_branches_) {
+            use_long_tbz_branches_ = true;
+            continue;
+          }
+          if (!use_long_branches_) {
+            use_long_branches_ = true;
+            continue;
+          }
         }
         out.error = std::string("xbyak_aarch64 error: ") + err.what();
         return out;
@@ -1787,7 +1797,56 @@ class AotRelocatableEmitter {
     cg_->dd(0x5AC02000U | ((rn.getIdx() & 0x1FU) << 5U) | (rd.getIdx() & 0x1FU));
   }
   void EmitCsscAbs(const XReg& rd, const XReg& rn) {
+    assert(rd.getIdx() != a64::reg_idx_forbidden_x18 && rn.getIdx() != a64::reg_idx_forbidden_x18);
     cg_->dd(0xDAC02000U | ((rn.getIdx() & 0x1FU) << 5U) | (rd.getIdx() & 0x1FU));
+  }
+  void EmitCsscSmax(const WReg& rd, const WReg& rn, const WReg& rm) {
+    assert(rd.getIdx() != a64::reg_idx_forbidden_x18 && rn.getIdx() != a64::reg_idx_forbidden_x18 &&
+           rm.getIdx() != a64::reg_idx_forbidden_x18);
+    cg_->dd(0x1AC06000U | ((rm.getIdx() & 0x1FU) << 16U) | ((rn.getIdx() & 0x1FU) << 5U) |
+            (rd.getIdx() & 0x1FU));
+  }
+  void EmitCsscSmax(const XReg& rd, const XReg& rn, const XReg& rm) {
+    assert(rd.getIdx() != a64::reg_idx_forbidden_x18 && rn.getIdx() != a64::reg_idx_forbidden_x18 &&
+           rm.getIdx() != a64::reg_idx_forbidden_x18);
+    cg_->dd(0x9AC06000U | ((rm.getIdx() & 0x1FU) << 16U) | ((rn.getIdx() & 0x1FU) << 5U) |
+            (rd.getIdx() & 0x1FU));
+  }
+  void EmitCsscUmax(const WReg& rd, const WReg& rn, const WReg& rm) {
+    assert(rd.getIdx() != a64::reg_idx_forbidden_x18 && rn.getIdx() != a64::reg_idx_forbidden_x18 &&
+           rm.getIdx() != a64::reg_idx_forbidden_x18);
+    cg_->dd(0x1AC06400U | ((rm.getIdx() & 0x1FU) << 16U) | ((rn.getIdx() & 0x1FU) << 5U) |
+            (rd.getIdx() & 0x1FU));
+  }
+  void EmitCsscUmax(const XReg& rd, const XReg& rn, const XReg& rm) {
+    assert(rd.getIdx() != a64::reg_idx_forbidden_x18 && rn.getIdx() != a64::reg_idx_forbidden_x18 &&
+           rm.getIdx() != a64::reg_idx_forbidden_x18);
+    cg_->dd(0x9AC06400U | ((rm.getIdx() & 0x1FU) << 16U) | ((rn.getIdx() & 0x1FU) << 5U) |
+            (rd.getIdx() & 0x1FU));
+  }
+  void EmitCsscSmin(const WReg& rd, const WReg& rn, const WReg& rm) {
+    assert(rd.getIdx() != a64::reg_idx_forbidden_x18 && rn.getIdx() != a64::reg_idx_forbidden_x18 &&
+           rm.getIdx() != a64::reg_idx_forbidden_x18);
+    cg_->dd(0x1AC06800U | ((rm.getIdx() & 0x1FU) << 16U) | ((rn.getIdx() & 0x1FU) << 5U) |
+            (rd.getIdx() & 0x1FU));
+  }
+  void EmitCsscSmin(const XReg& rd, const XReg& rn, const XReg& rm) {
+    assert(rd.getIdx() != a64::reg_idx_forbidden_x18 && rn.getIdx() != a64::reg_idx_forbidden_x18 &&
+           rm.getIdx() != a64::reg_idx_forbidden_x18);
+    cg_->dd(0x9AC06800U | ((rm.getIdx() & 0x1FU) << 16U) | ((rn.getIdx() & 0x1FU) << 5U) |
+            (rd.getIdx() & 0x1FU));
+  }
+  void EmitCsscUmin(const WReg& rd, const WReg& rn, const WReg& rm) {
+    assert(rd.getIdx() != a64::reg_idx_forbidden_x18 && rn.getIdx() != a64::reg_idx_forbidden_x18 &&
+           rm.getIdx() != a64::reg_idx_forbidden_x18);
+    cg_->dd(0x1AC06C00U | ((rm.getIdx() & 0x1FU) << 16U) | ((rn.getIdx() & 0x1FU) << 5U) |
+            (rd.getIdx() & 0x1FU));
+  }
+  void EmitCsscUmin(const XReg& rd, const XReg& rn, const XReg& rm) {
+    assert(rd.getIdx() != a64::reg_idx_forbidden_x18 && rn.getIdx() != a64::reg_idx_forbidden_x18 &&
+           rm.getIdx() != a64::reg_idx_forbidden_x18);
+    cg_->dd(0x9AC06C00U | ((rm.getIdx() & 0x1FU) << 16U) | ((rn.getIdx() & 0x1FU) << 5U) |
+            (rd.getIdx() & 0x1FU));
   }
   void EmitMrsFpsr(const XReg& rt) { cg_->dd(0xD53B4420U | (rt.getIdx() & 0x1FU)); }
   void EmitMsrFpsr(const XReg& rt) { cg_->dd(0xD51B4420U | (rt.getIdx() & 0x1FU)); }
@@ -1862,6 +1921,11 @@ class AotRelocatableEmitter {
     cg.and_(cg.x17, cg.x16, ~0x03C00000ULL);
     cg.and_(cg.x17, cg.x17, ~0x00000003ULL);
     cg.orr(cg.x17, cg.x17, 0x02000000ULL);
+    if (features_.feat_afp && features_.feat_rpres) {
+      // Keep FZ=0, FIZ=0 (exact subnormals in Java mode) while enabling AH(1)=1 so
+      // FEAT_RPRES 12-bit FRECPE/FRSQRTE precision holds in both NJ=1 and NJ=0 modes.
+      cg.orr(cg.x17, cg.x17, 0x00000002ULL);
+    }
 
     cg.L(apply_fpcr);
     cg.cmp(cg.x16, cg.x17);
@@ -2005,6 +2069,9 @@ class AotRelocatableEmitter {
       case hir::Opcode::kShr:
       case hir::Opcode::kSha:
       case hir::Opcode::kRotateLeft:
+      case hir::Opcode::kBitfieldExtract:
+      case hir::Opcode::kBitfieldInsert:
+      case hir::Opcode::kSelect:
       case hir::Opcode::kFpAdd:
       case hir::Opcode::kFpSub:
       case hir::Opcode::kFpMul:
@@ -2024,6 +2091,8 @@ class AotRelocatableEmitter {
       case hir::Opcode::kVecOr:
       case hir::Opcode::kVecXor:
       case hir::Opcode::kVecNot:
+      case hir::Opcode::kVecRecip:
+      case hir::Opcode::kVecRsqrt:
         return true;
       default:
         return false;
@@ -2072,6 +2141,10 @@ class AotRelocatableEmitter {
         if (const auto fit = fused_branch_to_compare_.find(cur);
             fit != fused_branch_to_compare_.end()) {
           fused_reads = uses_dst(fit->second);
+        }
+        if (const auto fit = fused_branch_to_extract_bit_.find(cur);
+            fit != fused_branch_to_extract_bit_.end()) {
+          fused_reads = fused_reads || uses_dst(fit->second);
         }
         if ((cur_reads || fused_reads) && clobbered) {
           safe = false;
@@ -2632,7 +2705,9 @@ class AotRelocatableEmitter {
     all_values_.clear();
     flag_slots_.clear();
     fused_compare_instrs_.clear();
+    fused_elided_instrs_.clear();
     fused_branch_to_compare_.clear();
+    fused_branch_to_extract_bit_.clear();
     block_exit_fpcr_mode_.clear();
     needs_helper_save_ = false;
     module_has_vmx_fp_ = false;
@@ -2656,16 +2731,34 @@ class AotRelocatableEmitter {
             flag_slots_.emplace(prod, static_cast<std::int32_t>(flag_count++));
           }
         }
-        // Detect adjacent single-use Compare* -> BranchTrue/BranchFalse for direct cmp + b.<cc>!
+        // CPU-OPT-11: Elide single-use Compare* consumed only by FEAT_CSSC SMIN/SMAX/UMIN/UMAX.
+        if (features_.feat_cssc && instr->opcode == hir::Opcode::kSelect) {
+          const a64::A64Emitter::SelectMinMaxMatch mm = a64::A64Emitter::MatchSelectMinMax(instr);
+          if (mm.kind != a64::A64Emitter::SelectMinMaxKind::kNone && mm.cmp_instr != nullptr &&
+              mm.cmp_instr->block == b && mm.cmp_instr->dest != nullptr &&
+              mm.cmp_instr->dest->HasSingleUse()) {
+            fused_elided_instrs_.insert(mm.cmp_instr);
+          }
+        }
+        // Detect adjacent single-use Compare* -> BranchTrue/BranchFalse for direct cmp + b.<cc>,
+        // and adjacent single-use constant kExtractBit -> BranchTrue/BranchFalse for TBNZ/TBZ!
         if (options_.enable_compare_branch_fusion &&
             (instr->opcode == hir::Opcode::kBranchTrue ||
              instr->opcode == hir::Opcode::kBranchFalse) &&
             instr->src1.value != nullptr && instr->src1.value->def != nullptr) {
-          const hir::HIRInstr* cmp = instr->src1.value->def;
-          if (IsIntCompareOpcode(cmp->opcode) && cmp->block == b && cmp->next == instr &&
-              cmp->dest->HasSingleUse()) {
-            fused_compare_instrs_.insert(cmp);
-            fused_branch_to_compare_.emplace(instr, cmp);
+          const hir::HIRInstr* src_def = instr->src1.value->def;
+          if (IsIntCompareOpcode(src_def->opcode) && src_def->block == b &&
+              src_def->next == instr && src_def->dest->HasSingleUse()) {
+            fused_compare_instrs_.insert(src_def);
+            fused_branch_to_compare_.emplace(instr, src_def);
+          } else if (src_def->opcode == hir::Opcode::kExtractBit && src_def->block == b &&
+                     src_def->next == instr && src_def->dest->HasSingleUse() &&
+                     src_def->src1.value != nullptr && src_def->src2.value != nullptr &&
+                     src_def->src2.value->IsConstant() &&
+                     src_def->src2.value->ConstantMaskedUint64() <
+                         hir::TypeBitSize(src_def->src1.value->type)) {
+            fused_elided_instrs_.insert(src_def);
+            fused_branch_to_extract_bit_.emplace(instr, src_def);
           }
         }
       }
@@ -2807,13 +2900,16 @@ class AotRelocatableEmitter {
     cg_->csel(cg_->x17, cg_->x16, cg_->x17, EQ);
   }
 
-  void EmitDirtyMarkAfterStore(hir::MemFlags flags, std::uint32_t access_bytes) {
+  void EmitDirtyMarkAfterStore(hir::MemFlags flags, std::uint32_t access_bytes,
+                               bool single_page_guaranteed = false) {
     if (hir::HasMemFlag(flags, hir::MemFlags::kKnownVirtualLow)) {
       return;
     }
+    // CPU-OPT-12: Single STLRB dirty mark when store cannot cross a 4 KiB page boundary!
+    const bool multi_page = !single_page_guaranteed && (access_bytes > 1U);
     Label skip_dirty;
     if (!hir::HasMemFlag(flags, hir::MemFlags::kKnownPhysicalDirect)) {
-      if (access_bytes > 1U) {
+      if (multi_page) {
         cg_->add(cg_->x16, cg_->x17, access_bytes - 1U);
         cg_->lsr(cg_->x16, cg_->x16, 29U);
       } else {
@@ -2827,7 +2923,7 @@ class AotRelocatableEmitter {
     cg_->ubfx(cg_->x16, cg_->x17, 12U, 17U);
     cg_->add(cg_->x16, cg_->x22, cg_->x16);
     cg_->stlrb(cg_->wzr, ptr(cg_->x16));
-    if (access_bytes > 1U) {
+    if (multi_page) {
       cg_->add(cg_->x16, cg_->x17, access_bytes - 1U);
       cg_->ubfx(cg_->x16, cg_->x16, 12U, 17U);
       cg_->add(cg_->x16, cg_->x22, cg_->x16);
@@ -2918,7 +3014,7 @@ class AotRelocatableEmitter {
     }
 
     const auto raw = static_cast<std::uint16_t>(instr->opcode);
-    if (raw <= static_cast<std::uint16_t>(hir::Opcode::kSetBit)) {
+    if (raw <= static_cast<std::uint16_t>(hir::Opcode::kBitfieldInsert)) {
       return EmitAlu(instr);
     }
     if (raw <= static_cast<std::uint16_t>(hir::Opcode::kFpIsNan)) {
@@ -3895,6 +3991,71 @@ class AotRelocatableEmitter {
         const hir::HIRValue* tval = instr->src2.value;
         const hir::HIRValue* fval = instr->src3.value;
         if (hir::IsIntegerType(dst->type)) {
+          // CPU-OPT-11: Lower integer min/max Select(Compare*, a, b) to single-cycle FEAT_CSSC
+          // SMIN/SMAX/UMIN/UMAX (0 flags, 0 temp GPRs, elides single-use Compare*!).
+          if (features_.feat_cssc) {
+            const a64::A64Emitter::SelectMinMaxMatch mm = a64::A64Emitter::MatchSelectMinMax(instr);
+            if (mm.kind != a64::A64Emitter::SelectMinMaxKind::kNone) {
+              if (dst->type == hir::TypeName::kInt64) {
+                const XReg vt = LoadGpr64(tval, cg.x16);
+                const XReg vf = LoadGpr64(fval, cg.x17);
+                const XReg d = DestGpr64(dst, cg.x16);
+                switch (mm.kind) {
+                  case a64::A64Emitter::SelectMinMaxKind::kSmin:
+                    EmitCsscSmin(d, vt, vf);
+                    break;
+                  case a64::A64Emitter::SelectMinMaxKind::kSmax:
+                    EmitCsscSmax(d, vt, vf);
+                    break;
+                  case a64::A64Emitter::SelectMinMaxKind::kUmin:
+                    EmitCsscUmin(d, vt, vf);
+                    break;
+                  case a64::A64Emitter::SelectMinMaxKind::kUmax:
+                    EmitCsscUmax(d, vt, vf);
+                    break;
+                  case a64::A64Emitter::SelectMinMaxKind::kNone:
+                    break;
+                }
+                CommitGpr(dst, d);
+                return true;
+              }
+              WReg vt = LoadGpr32(tval, cg.w16);
+              WReg vf = LoadGpr32(fval, cg.w17);
+              if (dst->type == hir::TypeName::kInt8 || dst->type == hir::TypeName::kInt16) {
+                const bool is_signed = (mm.kind == a64::A64Emitter::SelectMinMaxKind::kSmin ||
+                                        mm.kind == a64::A64Emitter::SelectMinMaxKind::kSmax);
+                if (is_signed) {
+                  SignExtendSmallIntTo32(cg, dst->type, cg.w16, vt);
+                  SignExtendSmallIntTo32(cg, dst->type, cg.w17, vf);
+                } else {
+                  ZeroExtendSmallIntTo32(cg, dst->type, cg.w16, vt);
+                  ZeroExtendSmallIntTo32(cg, dst->type, cg.w17, vf);
+                }
+                vt = cg.w16;
+                vf = cg.w17;
+              }
+              const WReg d = DestGpr32(dst, cg.w16);
+              switch (mm.kind) {
+                case a64::A64Emitter::SelectMinMaxKind::kSmin:
+                  EmitCsscSmin(d, vt, vf);
+                  break;
+                case a64::A64Emitter::SelectMinMaxKind::kSmax:
+                  EmitCsscSmax(d, vt, vf);
+                  break;
+                case a64::A64Emitter::SelectMinMaxKind::kUmin:
+                  EmitCsscUmin(d, vt, vf);
+                  break;
+                case a64::A64Emitter::SelectMinMaxKind::kUmax:
+                  EmitCsscUmax(d, vt, vf);
+                  break;
+                case a64::A64Emitter::SelectMinMaxKind::kNone:
+                  break;
+              }
+              MaskSmallInt(cg, dst->type, d);
+              CommitGpr32(dst, d);
+              return true;
+            }
+          }
           ScopedTempGpr tc(*this, 0U, 0U);
           if (cond->type == hir::TypeName::kInt64) {
             const XReg c = LoadGpr64(cond, tc.X());
@@ -4068,6 +4229,110 @@ class AotRelocatableEmitter {
           cg.cmp(br, 0U);
           cg.csel(d, cg.w17, cg.w16, NE);
           MaskSmallInt(cg, dst->type, d);
+          CommitGpr32(dst, d);
+        }
+        return true;
+      }
+
+      case hir::Opcode::kBitfieldExtract: {
+        // CPU-OPT-1: Single-instruction ARM64 UBFM (UBFX / UBFIZ / LSL / LSR)!
+        const hir::HIRValue* src = instr->src1.value;
+        const hir::BitfieldImm bf = hir::UnpackBitfieldImm(instr->src2.imm_u64);
+        const std::uint32_t width_bits = hir::TypeBitSize(dst->type);
+        if (dst->type == hir::TypeName::kInt64) {
+          const XReg s = LoadGpr64(src, cg.x16);
+          const XReg d = DestGpr64(dst, cg.x16);
+          if (bf.src_lsb == 0U && bf.dst_lsb == 0U && bf.width == width_bits) {
+            if (d.getIdx() != s.getIdx()) {
+              cg.mov(d, s);
+            }
+          } else if (bf.dst_lsb == 0U) {
+            cg.ubfx(d, s, bf.src_lsb, bf.width);
+          } else if (bf.src_lsb == 0U) {
+            cg.ubfiz(d, s, bf.dst_lsb, bf.width);
+          } else {
+            cg.ubfx(d, s, bf.src_lsb, bf.width);
+            cg.lsl(d, d, bf.dst_lsb);
+          }
+          CommitGpr(dst, d);
+        } else {
+          const WReg s = LoadGpr32(src, cg.w16);
+          const WReg d = DestGpr32(dst, cg.w16);
+          if (bf.src_lsb == 0U && bf.dst_lsb == 0U && bf.width == width_bits) {
+            if (d.getIdx() != s.getIdx()) {
+              cg.mov(d, s);
+            }
+          } else if (bf.dst_lsb == 0U) {
+            cg.ubfx(d, s, bf.src_lsb, bf.width);
+          } else if (bf.src_lsb == 0U) {
+            cg.ubfiz(d, s, bf.dst_lsb, bf.width);
+          } else {
+            cg.ubfx(d, s, bf.src_lsb, bf.width);
+            cg.lsl(d, d, bf.dst_lsb);
+          }
+          CommitGpr32(dst, d);
+        }
+        return true;
+      }
+
+      case hir::Opcode::kBitfieldInsert: {
+        // CPU-OPT-1: Single-instruction ARM64 BFM (BFI / BFXIL) preserving untouched dst_base bits!
+        const hir::HIRValue* base_val = instr->src1.value;
+        const hir::HIRValue* src_val = instr->src2.value;
+        const hir::BitfieldImm bf = hir::UnpackBitfieldImm(instr->src3.imm_u64);
+        const std::uint32_t width_bits = hir::TypeBitSize(dst->type);
+        if (dst->type == hir::TypeName::kInt64) {
+          const XReg base = LoadGpr64(base_val, cg.x16);
+          XReg src = LoadGpr64(src_val, cg.x17);
+          const XReg d = DestGpr64(dst, cg.x16);
+          if (bf.src_lsb == 0U && bf.dst_lsb == 0U && bf.width == width_bits) {
+            if (d.getIdx() != src.getIdx()) {
+              cg.mov(d, src);
+            }
+          } else {
+            // Guard d == src aliasing (including promoted destination aliasing src!).
+            if (d.getIdx() == src.getIdx() && d.getIdx() != base.getIdx()) {
+              cg.mov(cg.x17, src);
+              src = cg.x17;
+            }
+            if (d.getIdx() != base.getIdx()) {
+              cg.mov(d, base);
+            }
+            if (bf.dst_lsb == 0U) {
+              cg.bfxil(d, src, bf.src_lsb, bf.width);
+            } else if (bf.src_lsb == 0U) {
+              cg.bfi(d, src, bf.dst_lsb, bf.width);
+            } else {
+              cg.ubfx(cg.x17, src, bf.src_lsb, bf.width);
+              cg.bfi(d, cg.x17, bf.dst_lsb, bf.width);
+            }
+          }
+          CommitGpr(dst, d);
+        } else {
+          const WReg base = LoadGpr32(base_val, cg.w16);
+          WReg src = LoadGpr32(src_val, cg.w17);
+          const WReg d = DestGpr32(dst, cg.w16);
+          if (bf.src_lsb == 0U && bf.dst_lsb == 0U && bf.width == width_bits) {
+            if (d.getIdx() != src.getIdx()) {
+              cg.mov(d, src);
+            }
+          } else {
+            if (d.getIdx() == src.getIdx() && d.getIdx() != base.getIdx()) {
+              cg.mov(cg.w17, src);
+              src = cg.w17;
+            }
+            if (d.getIdx() != base.getIdx()) {
+              cg.mov(d, base);
+            }
+            if (bf.dst_lsb == 0U) {
+              cg.bfxil(d, src, bf.src_lsb, bf.width);
+            } else if (bf.src_lsb == 0U) {
+              cg.bfi(d, src, bf.dst_lsb, bf.width);
+            } else {
+              cg.ubfx(cg.w17, src, bf.src_lsb, bf.width);
+              cg.bfi(d, cg.w17, bf.dst_lsb, bf.width);
+            }
+          }
           CommitGpr32(dst, d);
         }
         return true;
@@ -5158,16 +5423,28 @@ class AotRelocatableEmitter {
             cg.frintn(d.s4, s.s4);
             break;
           case hir::Opcode::kVecRecip: {
-            ScopedTempVec tv_one(*this, RegBit(s) | RegBit(d), 2U);
-            EmitLoadVec128Const(tv_one.V(), hir::Vec128::SplatF32(1.0F));
-            cg.fdiv(d.s4, tv_one.V().s4, s.s4);
+            if (features_.feat_rpres && features_.feat_afp) {
+              // Apple Silicon M4..M6 FEAT_RPRES (with FPCR.AH=1 set by EmitSyncVmxFpcr) upgrades
+              // NEON FRECPE to 12-bit mantissa precision, matching Xenon VMX128 vrefp in 1 insn!
+              cg.frecpe(d.s4, s.s4);
+            } else {
+              ScopedTempVec tv_one(*this, RegBit(s) | RegBit(d), 2U);
+              EmitLoadVec128Const(tv_one.V(), hir::Vec128::SplatF32(1.0F));
+              cg.fdiv(d.s4, tv_one.V().s4, s.s4);
+            }
             break;
           }
           case hir::Opcode::kVecRsqrt: {
-            ScopedTempVec tv_one(*this, RegBit(s) | RegBit(d), 2U);
-            EmitLoadVec128Const(tv_one.V(), hir::Vec128::SplatF32(1.0F));
-            cg.fsqrt(d.s4, s.s4);
-            cg.fdiv(d.s4, tv_one.V().s4, d.s4);
+            if (features_.feat_rpres && features_.feat_afp) {
+              // Apple Silicon M4..M6 FEAT_RPRES (with FPCR.AH=1) upgrades NEON FRSQRTE to 12-bit
+              // mantissa precision, matching Xenon VMX128 vrsqrtefp in 1 instruction!
+              cg.frsqrte(d.s4, s.s4);
+            } else {
+              ScopedTempVec tv_one(*this, RegBit(s) | RegBit(d), 2U);
+              EmitLoadVec128Const(tv_one.V(), hir::Vec128::SplatF32(1.0F));
+              cg.fsqrt(d.s4, s.s4);
+              cg.fdiv(d.s4, tv_one.V().s4, d.s4);
+            }
             break;
           }
           default:
@@ -5349,7 +5626,9 @@ class AotRelocatableEmitter {
               cg.sxtl2(d.s4, s.h8);
               break;
             case hir::PackType::kFloat16_4:
-              cg.fcvtl(d.s4, s.h4);
+              // Xenon FLOAT16_4 lives in PPC words 2..3 with big-endian halfwords (hi16, lo16).
+              cg.rev32(d.h8, s.h8);
+              cg.fcvtl2(d.s4, d.h8);
               break;
             default:
               break;
@@ -5730,7 +6009,9 @@ class AotRelocatableEmitter {
             return false;
         }
 
-        EmitDirtyMarkAfterStore(flags, access_bytes);
+        EmitDirtyMarkAfterStore(
+            flags, access_bytes,
+            a64::A64Emitter::IsGuaranteedSinglePageAccess(ea_val, access_bytes));
 
         if (check_mmio) {
           cg.b(done_lbl);
@@ -5796,7 +6077,8 @@ class AotRelocatableEmitter {
             cg.stp(cg.xzr, cg.xzr, ptr(cg.x16, static_cast<std::int32_t>(off)));
           }
         }
-        EmitDirtyMarkAfterStore(flags, 128U);
+        // EA was explicitly masked & ~0x7FU (128 B aligned), which can never cross a 4 KiB page.
+        EmitDirtyMarkAfterStore(flags, 128U, /*single_page_guaranteed=*/true);
         return true;
       }
 
@@ -5877,6 +6159,9 @@ class AotRelocatableEmitter {
         const auto flags = static_cast<hir::MemFlags>(instr->flags);
         const bool be = hir::HasMemFlag(flags, hir::MemFlags::kBigEndian);
         const bool is_64 = (instr->dest->type == hir::TypeName::kInt64);
+        const std::uint32_t access_bytes = is_64 ? 8U : 4U;
+        const bool single_page =
+            a64::A64Emitter::IsGuaranteedSinglePageAccess(instr->src1.value, access_bytes);
         const WReg ea_w = LoadGpr32(instr->src1.value, cg.w17);
         EmitTranslateEaToX17(ea_w, flags);
         ScopedTempGpr t_ptr(*this, 0U, 0U);
@@ -5900,7 +6185,7 @@ class AotRelocatableEmitter {
           if (be) {
             cg.rev(t_exp.X(), t_exp.X());
           }
-          EmitDirtyMarkAfterStore(flags, 8U);
+          EmitDirtyMarkAfterStore(flags, 8U, single_page);
           EmitBumpReservationEpochFromX17();
           CommitGpr(instr->dest, t_exp.X());
         } else {
@@ -5920,7 +6205,7 @@ class AotRelocatableEmitter {
           if (be) {
             cg.rev(t_exp.W(), t_exp.W());
           }
-          EmitDirtyMarkAfterStore(flags, 4U);
+          EmitDirtyMarkAfterStore(flags, 4U, single_page);
           EmitBumpReservationEpochFromX17();
           CommitGpr32(instr->dest, t_exp.W());
         }
@@ -5931,6 +6216,9 @@ class AotRelocatableEmitter {
         const auto flags = static_cast<hir::MemFlags>(instr->flags);
         const bool be = hir::HasMemFlag(flags, hir::MemFlags::kBigEndian);
         const bool is_64 = (instr->dest->type == hir::TypeName::kInt64);
+        const std::uint32_t access_bytes = is_64 ? 8U : 4U;
+        const bool single_page =
+            a64::A64Emitter::IsGuaranteedSinglePageAccess(instr->src1.value, access_bytes);
         const WReg ea_w = LoadGpr32(instr->src1.value, cg.w17);
         EmitTranslateEaToX17(ea_w, flags);
         ScopedTempGpr t_ptr(*this, 0U, 0U);
@@ -5940,12 +6228,12 @@ class AotRelocatableEmitter {
         if (!be) {
           if (is_64) {
             cg.ldaddal(LoadGpr64(instr->src2.value, t_delta.X()), t_old.X(), ptr(t_ptr.X()));
-            EmitDirtyMarkAfterStore(flags, 8U);
+            EmitDirtyMarkAfterStore(flags, 8U, single_page);
             EmitBumpReservationEpochFromX17();
             CommitGpr(instr->dest, t_old.X());
           } else {
             cg.ldaddal(LoadGpr32(instr->src2.value, t_delta.W()), t_old.W(), ptr(t_ptr.X()));
-            EmitDirtyMarkAfterStore(flags, 4U);
+            EmitDirtyMarkAfterStore(flags, 4U, single_page);
             EmitBumpReservationEpochFromX17();
             CommitGpr32(instr->dest, t_old.W());
           }
@@ -5965,7 +6253,7 @@ class AotRelocatableEmitter {
             cg.cmp(t_old.X(), cg.x16);
             cg.b(NE, retry);
             cg.rev(t_old.X(), t_old.X());
-            EmitDirtyMarkAfterStore(flags, 8U);
+            EmitDirtyMarkAfterStore(flags, 8U, single_page);
             EmitBumpReservationEpochFromX17();
             CommitGpr(instr->dest, t_old.X());
           } else {
@@ -5980,7 +6268,7 @@ class AotRelocatableEmitter {
             cg.cmp(t_old.W(), cg.w16);
             cg.b(NE, retry);
             cg.rev(t_old.W(), t_old.W());
-            EmitDirtyMarkAfterStore(flags, 4U);
+            EmitDirtyMarkAfterStore(flags, 4U, single_page);
             EmitBumpReservationEpochFromX17();
             CommitGpr32(instr->dest, t_old.W());
           }
@@ -5992,6 +6280,9 @@ class AotRelocatableEmitter {
         const auto flags = static_cast<hir::MemFlags>(instr->flags);
         const bool be = hir::HasMemFlag(flags, hir::MemFlags::kBigEndian);
         const bool is_64 = (instr->dest->type == hir::TypeName::kInt64);
+        const std::uint32_t access_bytes = is_64 ? 8U : 4U;
+        const bool single_page =
+            a64::A64Emitter::IsGuaranteedSinglePageAccess(instr->src1.value, access_bytes);
         const WReg ea_w = LoadGpr32(instr->src1.value, cg.w17);
         EmitTranslateEaToX17(ea_w, flags);
         ScopedTempGpr t_ptr(*this, 0U, 0U);
@@ -6010,7 +6301,7 @@ class AotRelocatableEmitter {
           if (be) {
             cg.rev(t_old.X(), t_old.X());
           }
-          EmitDirtyMarkAfterStore(flags, 8U);
+          EmitDirtyMarkAfterStore(flags, 8U, single_page);
           EmitBumpReservationEpochFromX17();
           CommitGpr(instr->dest, t_old.X());
         } else {
@@ -6025,7 +6316,74 @@ class AotRelocatableEmitter {
           if (be) {
             cg.rev(t_old.W(), t_old.W());
           }
-          EmitDirtyMarkAfterStore(flags, 4U);
+          EmitDirtyMarkAfterStore(flags, 4U, single_page);
+          EmitBumpReservationEpochFromX17();
+          CommitGpr32(instr->dest, t_old.W());
+        }
+        return true;
+      }
+
+      case hir::Opcode::kAtomicOr:
+      case hir::Opcode::kAtomicAnd:
+      case hir::Opcode::kAtomicXor: {
+        // CPU-OPT-2: Single-instruction lock-free ARM64 FEAT_LSE LDSETAL / LDCLRAL / LDEORAL!
+        // Note: kAtomicAnd takes positive AND mask (*ptr &= mask), so LDCLRAL clears (~mask).
+        const auto flags = static_cast<hir::MemFlags>(instr->flags);
+        const bool be = hir::HasMemFlag(flags, hir::MemFlags::kBigEndian);
+        const bool is_64 = (instr->dest->type == hir::TypeName::kInt64);
+        const std::uint32_t access_bytes = is_64 ? 8U : 4U;
+        const bool single_page =
+            a64::A64Emitter::IsGuaranteedSinglePageAccess(instr->src1.value, access_bytes);
+        const WReg ea_w = LoadGpr32(instr->src1.value, cg.w17);
+        EmitTranslateEaToX17(ea_w, flags);
+        ScopedTempGpr t_ptr(*this, 0U, 0U);
+        ScopedTempGpr t_old(*this, RegBit(t_ptr.X()), 1U);
+        ScopedTempGpr t_mask(*this, RegBit(t_ptr.X()) | RegBit(t_old.X()), 2U);
+        cg.add(t_ptr.X(), cg.x20, cg.x17);
+        if (is_64) {
+          const XReg m_in = LoadGpr64(instr->src2.value, t_mask.X());
+          if (op == hir::Opcode::kAtomicAnd) {
+            cg.mvn(t_mask.X(), m_in);
+          } else if (m_in.getIdx() != t_mask.Idx()) {
+            cg.mov(t_mask.X(), m_in);
+          }
+          if (be) {
+            cg.rev(t_mask.X(), t_mask.X());
+          }
+          if (op == hir::Opcode::kAtomicOr) {
+            cg.ldsetal(t_mask.X(), t_old.X(), ptr(t_ptr.X()));
+          } else if (op == hir::Opcode::kAtomicAnd) {
+            cg.ldclral(t_mask.X(), t_old.X(), ptr(t_ptr.X()));
+          } else {
+            cg.ldeoral(t_mask.X(), t_old.X(), ptr(t_ptr.X()));
+          }
+          if (be) {
+            cg.rev(t_old.X(), t_old.X());
+          }
+          EmitDirtyMarkAfterStore(flags, 8U, single_page);
+          EmitBumpReservationEpochFromX17();
+          CommitGpr(instr->dest, t_old.X());
+        } else {
+          const WReg m_in = LoadGpr32(instr->src2.value, t_mask.W());
+          if (op == hir::Opcode::kAtomicAnd) {
+            cg.mvn(t_mask.W(), m_in);
+          } else if (m_in.getIdx() != t_mask.Idx()) {
+            cg.mov(t_mask.W(), m_in);
+          }
+          if (be) {
+            cg.rev(t_mask.W(), t_mask.W());
+          }
+          if (op == hir::Opcode::kAtomicOr) {
+            cg.ldsetal(t_mask.W(), t_old.W(), ptr(t_ptr.X()));
+          } else if (op == hir::Opcode::kAtomicAnd) {
+            cg.ldclral(t_mask.W(), t_old.W(), ptr(t_ptr.X()));
+          } else {
+            cg.ldeoral(t_mask.W(), t_old.W(), ptr(t_ptr.X()));
+          }
+          if (be) {
+            cg.rev(t_old.W(), t_old.W());
+          }
+          EmitDirtyMarkAfterStore(flags, 4U, single_page);
           EmitBumpReservationEpochFromX17();
           CommitGpr32(instr->dest, t_old.W());
         }
@@ -6093,6 +6451,38 @@ class AotRelocatableEmitter {
           return false;
         }
         Label& dst_label = block_labels_[target->block];
+
+        // CPU-OPT-5: Single-instruction TBNZ / TBZ for fused single-use constant kExtractBit!
+        if (const auto fit = fused_branch_to_extract_bit_.find(instr);
+            fit != fused_branch_to_extract_bit_.end()) {
+          const hir::HIRInstr* eb = fit->second;
+          const hir::HIRValue* src = eb->src1.value;
+          const auto bit = static_cast<std::uint32_t>(eb->src2.value->ConstantMaskedUint64());
+          if (src->type == hir::TypeName::kInt64) {
+            const XReg s = LoadGpr64(src, cg.x16);
+            if (use_long_tbz_branches_) {
+              Label skip;
+              (op == hir::Opcode::kBranchTrue) ? cg.tbz(s, bit, skip) : cg.tbnz(s, bit, skip);
+              cg.b(dst_label);
+              cg.L(skip);
+            } else {
+              (op == hir::Opcode::kBranchTrue) ? cg.tbnz(s, bit, dst_label)
+                                               : cg.tbz(s, bit, dst_label);
+            }
+          } else {
+            const WReg s = LoadGpr32(src, cg.w16);
+            if (use_long_tbz_branches_) {
+              Label skip;
+              (op == hir::Opcode::kBranchTrue) ? cg.tbz(s, bit, skip) : cg.tbnz(s, bit, skip);
+              cg.b(dst_label);
+              cg.L(skip);
+            } else {
+              (op == hir::Opcode::kBranchTrue) ? cg.tbnz(s, bit, dst_label)
+                                               : cg.tbz(s, bit, dst_label);
+            }
+          }
+          return true;
+        }
 
         // Tier-2 Fused Compare + Branch fast path (cmp + b.<cc> or single cbz/cbnz!).
         if (const auto fit = fused_branch_to_compare_.find(instr);
@@ -6172,8 +6562,7 @@ class AotRelocatableEmitter {
           if (options_.devirtualize_direct_calls && target_addr != 0U) {
             EmitRelocDirectTailJump(target_addr);
           } else {
-            EmitLoadImm32(cg.w16, target_addr);
-            EmitIndirectTableDispatch(/*is_tail=*/true);
+            EmitDirectTableDispatch(target_addr, /*is_tail=*/true);
           }
           return true;
         }
@@ -6186,8 +6575,7 @@ class AotRelocatableEmitter {
           // Patched to direct AOT target (or resolve veneer if target absent from archive).
           EmitRelocDirectCall(target_addr);
         } else {
-          EmitLoadImm32(cg.w16, target_addr);
-          EmitIndirectTableDispatch(/*is_tail=*/false);
+          EmitDirectTableDispatch(target_addr, /*is_tail=*/false);
         }
 
         EmitRestoreLiveRegs(live);
@@ -6364,6 +6752,37 @@ class AotRelocatableEmitter {
     }
   }
 
+  // CPU-OPT-3: Streamlined constant-target indirection-table dispatch (avoids runtime alignment
+  // and bounds checks when target_addr is statically inside [guest_code_base, +guest_code_size)).
+  void EmitDirectTableDispatch(std::uint32_t target_addr, bool is_tail = false) {
+    CodeGenerator& cg = *cg_;
+    EmitLoadImm32(cg.w16, target_addr);
+    const bool in_indir = (options_.guest_code_size > 0U && (target_addr & 3U) == 0U &&
+                           target_addr >= options_.guest_code_base &&
+                           (target_addr - options_.guest_code_base) < options_.guest_code_size);
+    if (in_indir) {
+      Label call_target;
+      const std::uint64_t slot_byte_offset =
+          static_cast<std::uint64_t>(target_addr - options_.guest_code_base) * 2ULL;
+      if (slot_byte_offset <= 32760ULL) {
+        cg.ldr(cg.x17, ptr(cg.x23, static_cast<std::uint32_t>(slot_byte_offset)));
+      } else {
+        EmitLoadImm64(cg.x17, slot_byte_offset);
+        cg.ldr(cg.x17, ptr(cg.x23, cg.x17));
+      }
+      cg.cbnz(cg.x17, call_target);
+      EmitRelocMov64(17U, AotRelocKind::kRelocResolveThunk, 0ULL);
+      cg.L(call_target);
+    } else {
+      EmitRelocMov64(17U, AotRelocKind::kRelocResolveThunk, 0ULL);
+    }
+    if (is_tail) {
+      cg.br(cg.x17);
+    } else {
+      cg.blr(cg.x17);
+    }
+  }
+
   // Fast indirection-table dispatch via pinned x23 with relocatable ResolveFunctionThunk fallback.
   // Expects w16 = 32-bit guest target address.
   void EmitIndirectTableDispatch(bool is_tail = false) {
@@ -6410,6 +6829,7 @@ class AotRelocatableEmitter {
   std::uint32_t spill_slot_count_ = 0U;
   bool needs_helper_save_ = false;
   bool use_long_branches_ = false;
+  bool use_long_tbz_branches_ = false;
 
   std::uint32_t current_avoid_gpr_ = 0U;
   std::uint32_t current_avoid_vec_ = 0U;
@@ -6429,7 +6849,9 @@ class AotRelocatableEmitter {
   std::vector<const hir::HIRValue*> all_values_;
   std::unordered_map<const hir::HIRValue*, std::int32_t> flag_slots_;
   std::unordered_set<const hir::HIRInstr*> fused_compare_instrs_;
+  std::unordered_set<const hir::HIRInstr*> fused_elided_instrs_;
   std::unordered_map<const hir::HIRInstr*, const hir::HIRInstr*> fused_branch_to_compare_;
+  std::unordered_map<const hir::HIRInstr*, const hir::HIRInstr*> fused_branch_to_extract_bit_;
   std::unordered_map<const hir::HIRValue*, std::uint8_t> direct_promoted_src_;
   std::unordered_map<const hir::HIRValue*, std::uint8_t> direct_promoted_dst_;
   std::unordered_map<const hir::HIRBlock*, Label> block_labels_;
@@ -6535,19 +6957,25 @@ AotCompileResult AotCompiler::CompileHIR(
     (void)dce.Run(module, base_opts);
     cfa.Run(module, base_opts);
 
-    // Schedule single-use integer Compare* immediately before its BranchTrue/BranchFalse so
-    // RegisterAllocationPass keeps comparison operands live to the branch and AotEmitter fuses
-    // cmp + b.<cc> / cbz / cbnz!
+    // Schedule single-use integer Compare* or constant-bit kExtractBit immediately before its
+    // BranchTrue/BranchFalse so RegisterAllocationPass keeps operands live to the branch and
+    // AotEmitter fuses cmp + b.<cc> / cbz / cbnz / tbz / tbnz!
     for (hir::HIRBlock* b = module.EntryBlock(); b != nullptr; b = b->next) {
       hir::HIRInstr* term = b->Terminator();
       if (term != nullptr &&
           (term->opcode == hir::Opcode::kBranchTrue || term->opcode == hir::Opcode::kBranchFalse) &&
           term->src1.value != nullptr && term->src1.value->def != nullptr) {
-        hir::HIRInstr* cmp = term->src1.value->def;
-        if (IsIntCompareOpcode(cmp->opcode) && cmp->block == b && cmp->next != term &&
-            cmp->dest->HasSingleUse()) {
-          b->RemoveInstr(cmp);
-          b->InsertBefore(term, cmp);
+        hir::HIRInstr* src_def = term->src1.value->def;
+        const bool is_fusible_cmp = IsIntCompareOpcode(src_def->opcode);
+        const bool is_fusible_eb =
+            src_def->opcode == hir::Opcode::kExtractBit && src_def->src1.value != nullptr &&
+            src_def->src2.value != nullptr && src_def->src2.value->IsConstant() &&
+            src_def->src2.value->ConstantMaskedUint64() <
+                hir::TypeBitSize(src_def->src1.value->type);
+        if ((is_fusible_cmp || is_fusible_eb) && src_def->block == b && src_def->next != term &&
+            src_def->dest->HasSingleUse()) {
+          b->RemoveInstr(src_def);
+          b->InsertBefore(term, src_def);
         }
       }
     }

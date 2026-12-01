@@ -337,6 +337,29 @@ HIRValue* HIRBuilder::SetBit(HIRValue* value, HIRValue* bit_index, HIRValue* bit
   return EmitTernary(Opcode::kSetBit, value->type, value, bit_index, bit_value);
 }
 
+HIRValue* HIRBuilder::BitfieldExtract(HIRValue* src, std::uint8_t src_lsb, std::uint8_t dst_lsb,
+                                      std::uint8_t width) {
+  HIRInstr* instr = Emit(Opcode::kBitfieldExtract);
+  HIRValue* dest = module_->AllocValue(src->type);
+  dest->def = instr;
+  instr->dest = dest;
+  instr->SetSrc1(src);
+  instr->src2.imm_u64 = PackBitfieldImm(src_lsb, dst_lsb, width);
+  return dest;
+}
+
+HIRValue* HIRBuilder::BitfieldInsert(HIRValue* dst_base, HIRValue* src, std::uint8_t src_lsb,
+                                     std::uint8_t dst_lsb, std::uint8_t width) {
+  HIRInstr* instr = Emit(Opcode::kBitfieldInsert);
+  HIRValue* dest = module_->AllocValue(dst_base->type);
+  dest->def = instr;
+  instr->dest = dest;
+  instr->SetSrc1(dst_base);
+  instr->SetSrc2(src);
+  instr->src3.imm_u64 = PackBitfieldImm(src_lsb, dst_lsb, width);
+  return dest;
+}
+
 // ============================================================================
 // Scalar FPU
 // ============================================================================
@@ -710,6 +733,21 @@ HIRValue* HIRBuilder::AtomicAdd(HIRValue* guest_addr, HIRValue* delta, MemFlags 
 
 HIRValue* HIRBuilder::AtomicExchange(HIRValue* guest_addr, HIRValue* desired, MemFlags flags) {
   return EmitBinary(Opcode::kAtomicExchange, desired->type, guest_addr, desired,
+                    static_cast<std::uint16_t>(flags));
+}
+
+HIRValue* HIRBuilder::AtomicOr(HIRValue* guest_addr, HIRValue* mask, MemFlags flags) {
+  return EmitBinary(Opcode::kAtomicOr, mask->type, guest_addr, mask,
+                    static_cast<std::uint16_t>(flags));
+}
+
+HIRValue* HIRBuilder::AtomicAnd(HIRValue* guest_addr, HIRValue* mask, MemFlags flags) {
+  return EmitBinary(Opcode::kAtomicAnd, mask->type, guest_addr, mask,
+                    static_cast<std::uint16_t>(flags));
+}
+
+HIRValue* HIRBuilder::AtomicXor(HIRValue* guest_addr, HIRValue* mask, MemFlags flags) {
+  return EmitBinary(Opcode::kAtomicXor, mask->type, guest_addr, mask,
                     static_cast<std::uint16_t>(flags));
 }
 

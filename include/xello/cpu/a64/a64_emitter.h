@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <span>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #if defined(__clang__)
@@ -135,6 +136,22 @@ class A64Emitter {
   void EmitCsscCnt(const Xbyak_aarch64::XReg& rd, const Xbyak_aarch64::XReg& rn);
   void EmitCsscAbs(const Xbyak_aarch64::WReg& rd, const Xbyak_aarch64::WReg& rn);
   void EmitCsscAbs(const Xbyak_aarch64::XReg& rd, const Xbyak_aarch64::XReg& rn);
+  void EmitCsscSmax(const Xbyak_aarch64::WReg& rd, const Xbyak_aarch64::WReg& rn,
+                    const Xbyak_aarch64::WReg& rm);
+  void EmitCsscSmax(const Xbyak_aarch64::XReg& rd, const Xbyak_aarch64::XReg& rn,
+                    const Xbyak_aarch64::XReg& rm);
+  void EmitCsscUmax(const Xbyak_aarch64::WReg& rd, const Xbyak_aarch64::WReg& rn,
+                    const Xbyak_aarch64::WReg& rm);
+  void EmitCsscUmax(const Xbyak_aarch64::XReg& rd, const Xbyak_aarch64::XReg& rn,
+                    const Xbyak_aarch64::XReg& rm);
+  void EmitCsscSmin(const Xbyak_aarch64::WReg& rd, const Xbyak_aarch64::WReg& rn,
+                    const Xbyak_aarch64::WReg& rm);
+  void EmitCsscSmin(const Xbyak_aarch64::XReg& rd, const Xbyak_aarch64::XReg& rn,
+                    const Xbyak_aarch64::XReg& rm);
+  void EmitCsscUmin(const Xbyak_aarch64::WReg& rd, const Xbyak_aarch64::WReg& rn,
+                    const Xbyak_aarch64::WReg& rm);
+  void EmitCsscUmin(const Xbyak_aarch64::XReg& rd, const Xbyak_aarch64::XReg& rn,
+                    const Xbyak_aarch64::XReg& rm);
   void EmitMrsFpsr(const Xbyak_aarch64::XReg& rt);
   void EmitMsrFpsr(const Xbyak_aarch64::XReg& rt);
   void EmitMrsFpcr(const Xbyak_aarch64::XReg& rt);
@@ -354,9 +371,38 @@ class A64Emitter {
 
   // Emits strict store-before-dirty 4 KiB physical page dirty mark (polarity 0 = dirty) AFTER
   // a guest store has executed using STLRB store-release ordering (C-6). Uses x17 (translated
-  // 64-bit guest offset) and w16/x16.
+  // 64-bit guest offset) and w16/x16. When `single_page_guaranteed` is true (e.g. 1-byte stores,
+  // 128 B aligned dcbz128, 16 B aligned stvx, or statically proven aligned/in-page stores),
+  // emits only 1 STLRB dirty mark instead of 2 (CPU-OPT-12).
   void EmitDirtyMarkAfterStore(const Xbyak_aarch64::WReg& ea_w, hir::MemFlags flags,
-                               std::uint32_t access_bytes);
+                               std::uint32_t access_bytes, bool single_page_guaranteed = false);
+
+  // Returns true iff a store of `access_bytes` starting at guest EA `ea_val` is statically
+  // guaranteed not to cross any 4 KiB page boundary (CPU-OPT-12).
+  [[nodiscard]] static bool IsGuaranteedSinglePageAccess(const hir::HIRValue* ea_val,
+                                                         std::uint32_t access_bytes) noexcept;
+
+  // Pattern-matching helper for FEAT_CSSC SMIN/SMAX/UMIN/UMAX lowering of Select(Compare*, a, b).
+  enum class SelectMinMaxKind : std::uint8_t {
+    kNone = 0U,
+    kSmin = 1U,
+    kSmax = 2U,
+    kUmin = 3U,
+    kUmax = 4U,
+  };
+
+  struct SelectMinMaxMatch {
+    SelectMinMaxKind kind = SelectMinMaxKind::kNone;
+    const hir::HIRInstr* cmp_instr = nullptr;
+  };
+
+  [[nodiscard]] static SelectMinMaxMatch MatchSelectMinMax(
+      const hir::HIRInstr* select_instr) noexcept;
+
+  // Returns the fused single-use constant-bit kExtractBit producer for a kBranchTrue/kBranchFalse
+  // instruction (CPU-OPT-5 TBZ/TBNZ fusion), or nullptr if unfused.
+  [[nodiscard]] const hir::HIRInstr* FindFusedExtractBit(
+      const hir::HIRInstr* branch_instr) const noexcept;
 
   // Atomically increments the 128-byte ReservationGranule::epoch for the translated guest offset
   // currently held in x17 using FEAT_LSE STADDL (preserves x17, clobbers scratch_ptr & x16; C-12).
@@ -398,6 +444,7 @@ class A64Emitter {
   std::uint32_t spill_slot_count_ = 0U;
   bool needs_helper_save_area_ = false;
   bool use_long_branches_ = false;
+  bool use_long_tbz_branches_ = false;
   std::uint32_t current_instr_avoid_gpr_mask_ = 0U;
   std::uint32_t current_instr_avoid_vec_mask_ = 0U;
   std::uint32_t active_temp_gpr_mask_ = 0U;
@@ -414,6 +461,8 @@ class A64Emitter {
 
   std::vector<const hir::HIRValue*> all_values_;
   std::unordered_map<const hir::HIRValue*, std::int32_t> flag_slots_;
+  std::unordered_set<const hir::HIRInstr*> fused_elided_instrs_;
+  std::unordered_map<const hir::HIRInstr*, const hir::HIRInstr*> fused_branch_to_extract_bit_;
   std::unordered_map<const hir::HIRBlock*, Xbyak_aarch64::Label> block_labels_;
   std::unordered_map<const hir::HIRBlock*, FpcrMode> block_exit_fpcr_mode_;
   Xbyak_aarch64::Label epilogue_label_{};

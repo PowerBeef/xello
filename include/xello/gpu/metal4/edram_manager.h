@@ -64,6 +64,7 @@ struct EdramRenderPassRequest {
   bool transient_color = false;  // True -> MTLStorageModeMemoryless (0 B resident RAM)
   bool transient_depth = true;   // True -> MTLStorageModeMemoryless (0 B resident RAM)
   std::array<bool, 4U> clear_color = {true, false, false, false};
+  std::array<bool, 4U> clear_color_already_in_rov = {false, false, false, false};
   std::array<std::array<float, 4U>, 4U> clear_color_values = {{
       {0.0F, 0.0F, 0.0F, 1.0F},
       {0.0F, 0.0F, 0.0F, 1.0F},
@@ -71,6 +72,7 @@ struct EdramRenderPassRequest {
       {0.0F, 0.0F, 0.0F, 1.0F},
   }};
   bool clear_depth = true;
+  bool clear_depth_already_in_rov = false;
   float clear_depth_value = 1.0F;
   bool clear_stencil = true;
   std::uint8_t clear_stencil_value = 0U;
@@ -261,6 +263,13 @@ class EdramManager {
     }
     return 1U;
   }
+
+  // Evaluates the exact Two-Tier execution tier `PrepareRenderPass` would choose (including
+  // MSAA Tier-B retention when live non-cleared Tier-B tiles cannot be unpacked to MSAA textures)
+  // without mutating tile ownership or stats.
+  [[nodiscard]] EdramTier PredictRenderPassTier(const EdramPassDesc& pass_desc,
+                                                MsaaSamples msaa_samples,
+                                                bool force_tier_a = false) const noexcept;
 
   // Direct ownership tracker & memoryless footprint accessors.
   [[nodiscard]] EdramTileTracker& tile_tracker() noexcept;

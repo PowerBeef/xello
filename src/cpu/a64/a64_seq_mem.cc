@@ -50,7 +50,7 @@ void A64Emitter::EmitTranslateEaToX17(const WReg& ea_w, hir::MemFlags flags) {
 }
 
 void A64Emitter::EmitDirtyMarkAfterStore(const WReg& /*ea_w*/, hir::MemFlags flags,
-                                         std::uint32_t access_bytes) {
+                                         std::uint32_t access_bytes, bool single_page_guaranteed) {
   CodeGenerator& cg = Asm();
 
   // Elide dirty marking completely when HIR statically proved ea < 0xA0000000.
@@ -58,12 +58,17 @@ void A64Emitter::EmitDirtyMarkAfterStore(const WReg& /*ea_w*/, hir::MemFlags fla
     return;
   }
 
+  // CPU-OPT-12: When access_bytes <= 1 OR the store is proven naturally aligned / within a single
+  // 4 KiB page (e.g. stvx & ~0xF, dcbz128 & ~0x7F, constant aligned stores), it can NEVER cross a
+  // 4 KiB boundary (including 0xA0000000), so emit 1 single STLRB dirty mark instead of 2!
+  const bool multi_page = !single_page_guaranteed && (access_bytes > 1U);
+
   Label skip_dirty;
   if (!hir::HasMemFlag(flags, hir::MemFlags::kKnownPhysicalDirect)) {
     // Guard unproven stores so virtual-heap / XEX writes strictly below 0xA0000000 never dirty RAM.
-    // Check the LAST touched byte (x17 + access_bytes - 1) so unaligned 4-16 B stores straddling
-    // 0x9FFFFFFC..0xA000000B still mark physical page 0 dirty (BUG-06).
-    if (access_bytes > 1U) {
+    // Check the LAST touched byte (x17 + access_bytes - 1) only when store may straddle a 4 KiB
+    // boundary (BUG-06).
+    if (multi_page) {
       EmitAddImmSafe(cg.x16, cg.x17, static_cast<std::int64_t>(access_bytes - 1U));
       cg.lsr(cg.x16, cg.x16, 29U);
     } else {
@@ -80,7 +85,7 @@ void A64Emitter::EmitDirtyMarkAfterStore(const WReg& /*ea_w*/, hir::MemFlags fla
   cg.ubfx(cg.x16, cg.x17, 12U, 17U);
   cg.add(cg.x16, cg.x22, cg.x16);
   cg.stlrb(cg.wzr, ptr(cg.x16));
-  if (access_bytes > 1U) {
+  if (multi_page) {
     EmitAddImmSafe(cg.x16, cg.x17, static_cast<std::int64_t>(access_bytes - 1U));
     cg.ubfx(cg.x16, cg.x16, 12U, 17U);
     cg.add(cg.x16, cg.x22, cg.x16);
@@ -462,7 +467,8 @@ bool A64Emitter::EmitMemInstr(const hir::HIRInstr* instr) {
       }
 
       // STRICT STORE-BEFORE-DIRTY: mark 4 KiB dirty byte AFTER guest STR!
-      EmitDirtyMarkAfterStore(ea_w, flags, access_bytes);
+      EmitDirtyMarkAfterStore(ea_w, flags, access_bytes,
+                              IsGuaranteedSinglePageAccess(ea_val, access_bytes));
 
       if (check_mmio) {
         cg.b(done_label);
@@ -532,7 +538,8 @@ bool A64Emitter::EmitMemInstr(const hir::HIRInstr* instr) {
         }
       }
       // Strict store-before-dirty: mark physical page dirty AFTER DC ZVA!
-      EmitDirtyMarkAfterStore(cg.w17, flags, 128U);
+      // EA was explicitly masked & ~0x7FU (128 B aligned), which can never cross a 4 KiB page.
+      EmitDirtyMarkAfterStore(cg.w17, flags, 128U, /*single_page_guaranteed=*/true);
       return true;
     }
 
@@ -658,7 +665,7 @@ bool A64Emitter::EmitMemInstr(const hir::HIRInstr* instr) {
           cg.rev(t_exp.X(), t_exp.X());
         }
         EmitBumpReservationEpochAfterLse(t_ptr.X());
-        EmitDirtyMarkAfterStore(ea_w, flags, 8U);
+        EmitDirtyMarkAfterStore(ea_w, flags, 8U, IsGuaranteedSinglePageAccess(ea_val, 8U));
         CommitGpr(dst, t_exp.X());
       } else {
         const WReg e = LoadGpr32(exp_val, t_exp.W());
@@ -678,7 +685,7 @@ bool A64Emitter::EmitMemInstr(const hir::HIRInstr* instr) {
           cg.rev(t_exp.W(), t_exp.W());
         }
         EmitBumpReservationEpochAfterLse(t_ptr.X());
-        EmitDirtyMarkAfterStore(ea_w, flags, 4U);
+        EmitDirtyMarkAfterStore(ea_w, flags, 4U, IsGuaranteedSinglePageAccess(ea_val, 4U));
         CommitGpr32(dst, t_exp.W());
       }
       return true;
@@ -692,6 +699,8 @@ bool A64Emitter::EmitMemInstr(const hir::HIRInstr* instr) {
       const auto flags = static_cast<hir::MemFlags>(instr->flags);
       const bool be = hir::HasMemFlag(flags, hir::MemFlags::kBigEndian);
       const bool is_64 = (dst->type == hir::TypeName::kInt64);
+      const std::uint32_t access_bytes = is_64 ? 8U : 4U;
+      const bool single_page = IsGuaranteedSinglePageAccess(ea_val, access_bytes);
 
       const WReg ea_w = LoadGpr32(ea_val, cg.w17);
       EmitTranslateEaToX17(ea_w, flags);
@@ -706,13 +715,13 @@ bool A64Emitter::EmitMemInstr(const hir::HIRInstr* instr) {
           const XReg delta = LoadGpr64(delta_val, t_delta.X());
           cg.ldaddal(delta, t_old.X(), ptr(t_ptr.X()));
           EmitBumpReservationEpochAfterLse(t_ptr.X());
-          EmitDirtyMarkAfterStore(ea_w, flags, 8U);
+          EmitDirtyMarkAfterStore(ea_w, flags, 8U, single_page);
           CommitGpr(dst, t_old.X());
         } else {
           const WReg delta = LoadGpr32(delta_val, t_delta.W());
           cg.ldaddal(delta, t_old.W(), ptr(t_ptr.X()));
           EmitBumpReservationEpochAfterLse(t_ptr.X());
-          EmitDirtyMarkAfterStore(ea_w, flags, 4U);
+          EmitDirtyMarkAfterStore(ea_w, flags, 4U, single_page);
           CommitGpr32(dst, t_old.W());
         }
       } else {
@@ -732,7 +741,7 @@ bool A64Emitter::EmitMemInstr(const hir::HIRInstr* instr) {
           cg.b(NE, retry);
           cg.rev(t_old.X(), t_old.X());
           EmitBumpReservationEpochAfterLse(t_ptr.X());
-          EmitDirtyMarkAfterStore(ea_w, flags, 8U);
+          EmitDirtyMarkAfterStore(ea_w, flags, 8U, single_page);
           CommitGpr(dst, t_old.X());
         } else {
           const WReg delta = LoadGpr32(delta_val, t_delta.W());
@@ -747,7 +756,7 @@ bool A64Emitter::EmitMemInstr(const hir::HIRInstr* instr) {
           cg.b(NE, retry);
           cg.rev(t_old.W(), t_old.W());
           EmitBumpReservationEpochAfterLse(t_ptr.X());
-          EmitDirtyMarkAfterStore(ea_w, flags, 4U);
+          EmitDirtyMarkAfterStore(ea_w, flags, 4U, single_page);
           CommitGpr32(dst, t_old.W());
         }
       }
@@ -762,6 +771,8 @@ bool A64Emitter::EmitMemInstr(const hir::HIRInstr* instr) {
       const auto flags = static_cast<hir::MemFlags>(instr->flags);
       const bool be = hir::HasMemFlag(flags, hir::MemFlags::kBigEndian);
       const bool is_64 = (dst->type == hir::TypeName::kInt64);
+      const std::uint32_t access_bytes = is_64 ? 8U : 4U;
+      const bool single_page = IsGuaranteedSinglePageAccess(ea_val, access_bytes);
 
       const WReg ea_w = LoadGpr32(ea_val, cg.w17);
       EmitTranslateEaToX17(ea_w, flags);
@@ -784,7 +795,7 @@ bool A64Emitter::EmitMemInstr(const hir::HIRInstr* instr) {
           cg.rev(t_old.X(), t_old.X());
         }
         EmitBumpReservationEpochAfterLse(t_ptr.X());
-        EmitDirtyMarkAfterStore(ea_w, flags, 8U);
+        EmitDirtyMarkAfterStore(ea_w, flags, 8U, single_page);
         CommitGpr(dst, t_old.X());
       } else {
         const WReg d_in = LoadGpr32(des_val, t_des.W());
@@ -799,7 +810,80 @@ bool A64Emitter::EmitMemInstr(const hir::HIRInstr* instr) {
           cg.rev(t_old.W(), t_old.W());
         }
         EmitBumpReservationEpochAfterLse(t_ptr.X());
-        EmitDirtyMarkAfterStore(ea_w, flags, 4U);
+        EmitDirtyMarkAfterStore(ea_w, flags, 4U, single_page);
+        CommitGpr32(dst, t_old.W());
+      }
+      return true;
+    }
+
+    case hir::Opcode::kAtomicOr:
+    case hir::Opcode::kAtomicAnd:
+    case hir::Opcode::kAtomicXor: {
+      // CPU-OPT-2: Single-instruction lock-free ARM64 FEAT_LSE LDSETAL / LDCLRAL / LDEORAL!
+      // Works for both LE and BE because bitwise OR/AND/XOR commute with byte-swapping!
+      // Note: kAtomicAnd takes positive AND mask (*ptr &= mask), so LDCLRAL clears (~mask).
+      const hir::HIRValue* ea_val = instr->src1.value;
+      const hir::HIRValue* mask_val = instr->src2.value;
+      const hir::HIRValue* dst = instr->dest;
+      const auto flags = static_cast<hir::MemFlags>(instr->flags);
+      const bool be = hir::HasMemFlag(flags, hir::MemFlags::kBigEndian);
+      const bool is_64 = (dst->type == hir::TypeName::kInt64);
+      const std::uint32_t access_bytes = is_64 ? 8U : 4U;
+      const bool single_page = IsGuaranteedSinglePageAccess(ea_val, access_bytes);
+
+      const WReg ea_w = LoadGpr32(ea_val, cg.w17);
+      EmitTranslateEaToX17(ea_w, flags);
+
+      ScopedTempGpr t_ptr(*this, 0U, 0U);
+      ScopedTempGpr t_old(*this, RegBit(t_ptr.X()), 1U);
+      ScopedTempGpr t_mask(*this, RegBit(t_ptr.X()) | RegBit(t_old.X()), 2U);
+      cg.add(t_ptr.X(), cg.x20, cg.x17);
+
+      if (is_64) {
+        const XReg m_in = LoadGpr64(mask_val, t_mask.X());
+        if (op == hir::Opcode::kAtomicAnd) {
+          cg.mvn(t_mask.X(), m_in);
+        } else if (m_in.getIdx() != t_mask.Idx()) {
+          cg.mov(t_mask.X(), m_in);
+        }
+        if (be) {
+          cg.rev(t_mask.X(), t_mask.X());
+        }
+        if (op == hir::Opcode::kAtomicOr) {
+          cg.ldsetal(t_mask.X(), t_old.X(), ptr(t_ptr.X()));
+        } else if (op == hir::Opcode::kAtomicAnd) {
+          cg.ldclral(t_mask.X(), t_old.X(), ptr(t_ptr.X()));
+        } else {
+          cg.ldeoral(t_mask.X(), t_old.X(), ptr(t_ptr.X()));
+        }
+        if (be) {
+          cg.rev(t_old.X(), t_old.X());
+        }
+        EmitBumpReservationEpochAfterLse(t_ptr.X());
+        EmitDirtyMarkAfterStore(ea_w, flags, 8U, single_page);
+        CommitGpr(dst, t_old.X());
+      } else {
+        const WReg m_in = LoadGpr32(mask_val, t_mask.W());
+        if (op == hir::Opcode::kAtomicAnd) {
+          cg.mvn(t_mask.W(), m_in);
+        } else if (m_in.getIdx() != t_mask.Idx()) {
+          cg.mov(t_mask.W(), m_in);
+        }
+        if (be) {
+          cg.rev(t_mask.W(), t_mask.W());
+        }
+        if (op == hir::Opcode::kAtomicOr) {
+          cg.ldsetal(t_mask.W(), t_old.W(), ptr(t_ptr.X()));
+        } else if (op == hir::Opcode::kAtomicAnd) {
+          cg.ldclral(t_mask.W(), t_old.W(), ptr(t_ptr.X()));
+        } else {
+          cg.ldeoral(t_mask.W(), t_old.W(), ptr(t_ptr.X()));
+        }
+        if (be) {
+          cg.rev(t_old.W(), t_old.W());
+        }
+        EmitBumpReservationEpochAfterLse(t_ptr.X());
+        EmitDirtyMarkAfterStore(ea_w, flags, 4U, single_page);
         CommitGpr32(dst, t_old.W());
       }
       return true;

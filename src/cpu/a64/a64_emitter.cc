@@ -89,6 +89,8 @@ BuildOpcodeDispatchTable() noexcept {
   bind(hir::Opcode::kDidSaturate, &A64Emitter::EmitAluInstr);
   bind(hir::Opcode::kExtractBit, &A64Emitter::EmitAluInstr);
   bind(hir::Opcode::kSetBit, &A64Emitter::EmitAluInstr);
+  bind(hir::Opcode::kBitfieldExtract, &A64Emitter::EmitAluInstr);
+  bind(hir::Opcode::kBitfieldInsert, &A64Emitter::EmitAluInstr);
 
   // ---- Scalar FPU (a64_seq_fpu.cc) ----
   bind(hir::Opcode::kFpAdd, &A64Emitter::EmitFpuInstr);
@@ -167,6 +169,9 @@ BuildOpcodeDispatchTable() noexcept {
   bind(hir::Opcode::kAtomicCompareExchange, &A64Emitter::EmitMemInstr);
   bind(hir::Opcode::kAtomicAdd, &A64Emitter::EmitMemInstr);
   bind(hir::Opcode::kAtomicExchange, &A64Emitter::EmitMemInstr);
+  bind(hir::Opcode::kAtomicOr, &A64Emitter::EmitMemInstr);
+  bind(hir::Opcode::kAtomicAnd, &A64Emitter::EmitMemInstr);
+  bind(hir::Opcode::kAtomicXor, &A64Emitter::EmitMemInstr);
   bind(hir::Opcode::kFence, &A64Emitter::EmitMemInstr);
   bind(hir::Opcode::kLoadClock, &A64Emitter::EmitMemInstr, true);
 
@@ -327,6 +332,70 @@ void A64Emitter::EmitCsscAbs(const WReg& rd, const WReg& rn) {
 void A64Emitter::EmitCsscAbs(const XReg& rd, const XReg& rn) {
   assert(rd.getIdx() != reg_idx_forbidden_x18 && rn.getIdx() != reg_idx_forbidden_x18);
   cg_->dd(0xDAC02000U | ((rn.getIdx() & 0x1FU) << 5U) | (rd.getIdx() & 0x1FU));
+}
+
+void A64Emitter::EmitCsscSmax(const WReg& rd, const WReg& rn, const WReg& rm) {
+  assert(rd.getIdx() != reg_idx_forbidden_x18 && rn.getIdx() != reg_idx_forbidden_x18 &&
+         rm.getIdx() != reg_idx_forbidden_x18);
+  // FEAT_CSSC SMAX Wd, Wn, Wm — verified 0x1AC06000 via Apple Clang 21
+  cg_->dd(0x1AC06000U | ((rm.getIdx() & 0x1FU) << 16U) | ((rn.getIdx() & 0x1FU) << 5U) |
+          (rd.getIdx() & 0x1FU));
+}
+
+void A64Emitter::EmitCsscSmax(const XReg& rd, const XReg& rn, const XReg& rm) {
+  assert(rd.getIdx() != reg_idx_forbidden_x18 && rn.getIdx() != reg_idx_forbidden_x18 &&
+         rm.getIdx() != reg_idx_forbidden_x18);
+  // FEAT_CSSC SMAX Xd, Xn, Xm — verified 0x9AC06000 via Apple Clang 21
+  cg_->dd(0x9AC06000U | ((rm.getIdx() & 0x1FU) << 16U) | ((rn.getIdx() & 0x1FU) << 5U) |
+          (rd.getIdx() & 0x1FU));
+}
+
+void A64Emitter::EmitCsscUmax(const WReg& rd, const WReg& rn, const WReg& rm) {
+  assert(rd.getIdx() != reg_idx_forbidden_x18 && rn.getIdx() != reg_idx_forbidden_x18 &&
+         rm.getIdx() != reg_idx_forbidden_x18);
+  // FEAT_CSSC UMAX Wd, Wn, Wm — verified 0x1AC06400 via Apple Clang 21
+  cg_->dd(0x1AC06400U | ((rm.getIdx() & 0x1FU) << 16U) | ((rn.getIdx() & 0x1FU) << 5U) |
+          (rd.getIdx() & 0x1FU));
+}
+
+void A64Emitter::EmitCsscUmax(const XReg& rd, const XReg& rn, const XReg& rm) {
+  assert(rd.getIdx() != reg_idx_forbidden_x18 && rn.getIdx() != reg_idx_forbidden_x18 &&
+         rm.getIdx() != reg_idx_forbidden_x18);
+  // FEAT_CSSC UMAX Xd, Xn, Xm — verified 0x9AC06400 via Apple Clang 21
+  cg_->dd(0x9AC06400U | ((rm.getIdx() & 0x1FU) << 16U) | ((rn.getIdx() & 0x1FU) << 5U) |
+          (rd.getIdx() & 0x1FU));
+}
+
+void A64Emitter::EmitCsscSmin(const WReg& rd, const WReg& rn, const WReg& rm) {
+  assert(rd.getIdx() != reg_idx_forbidden_x18 && rn.getIdx() != reg_idx_forbidden_x18 &&
+         rm.getIdx() != reg_idx_forbidden_x18);
+  // FEAT_CSSC SMIN Wd, Wn, Wm — verified 0x1AC06800 via Apple Clang 21
+  cg_->dd(0x1AC06800U | ((rm.getIdx() & 0x1FU) << 16U) | ((rn.getIdx() & 0x1FU) << 5U) |
+          (rd.getIdx() & 0x1FU));
+}
+
+void A64Emitter::EmitCsscSmin(const XReg& rd, const XReg& rn, const XReg& rm) {
+  assert(rd.getIdx() != reg_idx_forbidden_x18 && rn.getIdx() != reg_idx_forbidden_x18 &&
+         rm.getIdx() != reg_idx_forbidden_x18);
+  // FEAT_CSSC SMIN Xd, Xn, Xm — verified 0x9AC06800 via Apple Clang 21
+  cg_->dd(0x9AC06800U | ((rm.getIdx() & 0x1FU) << 16U) | ((rn.getIdx() & 0x1FU) << 5U) |
+          (rd.getIdx() & 0x1FU));
+}
+
+void A64Emitter::EmitCsscUmin(const WReg& rd, const WReg& rn, const WReg& rm) {
+  assert(rd.getIdx() != reg_idx_forbidden_x18 && rn.getIdx() != reg_idx_forbidden_x18 &&
+         rm.getIdx() != reg_idx_forbidden_x18);
+  // FEAT_CSSC UMIN Wd, Wn, Wm — verified 0x1AC06C00 via Apple Clang 21
+  cg_->dd(0x1AC06C00U | ((rm.getIdx() & 0x1FU) << 16U) | ((rn.getIdx() & 0x1FU) << 5U) |
+          (rd.getIdx() & 0x1FU));
+}
+
+void A64Emitter::EmitCsscUmin(const XReg& rd, const XReg& rn, const XReg& rm) {
+  assert(rd.getIdx() != reg_idx_forbidden_x18 && rn.getIdx() != reg_idx_forbidden_x18 &&
+         rm.getIdx() != reg_idx_forbidden_x18);
+  // FEAT_CSSC UMIN Xd, Xn, Xm — verified 0x9AC06C00 via Apple Clang 21
+  cg_->dd(0x9AC06C00U | ((rm.getIdx() & 0x1FU) << 16U) | ((rn.getIdx() & 0x1FU) << 5U) |
+          (rd.getIdx() & 0x1FU));
 }
 
 void A64Emitter::EmitMrsFpsr(const XReg& rt) {
@@ -1425,6 +1494,166 @@ void* A64Emitter::EmitResolveFunctionThunk(A64CodeCache& cache) {
 }
 
 // ============================================================================
+// Shared Optimization Pattern Helpers (CPU-OPT-5, CPU-OPT-11, CPU-OPT-12)
+// ============================================================================
+
+namespace {
+
+[[nodiscard]] bool SameIntHirValue(const hir::HIRValue* a, const hir::HIRValue* b) noexcept {
+  if (a == b) {
+    return a != nullptr;
+  }
+  if (a == nullptr || b == nullptr) {
+    return false;
+  }
+  return a->IsConstant() && b->IsConstant() && a->type == b->type && hir::IsIntegerType(a->type) &&
+         a->ConstantMaskedUint64() == b->ConstantMaskedUint64();
+}
+
+[[nodiscard]] bool IsKnownPowerOfTwoAligned(const hir::HIRValue* val, std::uint32_t align_bytes,
+                                            std::uint32_t depth = 0U) noexcept {
+  if (val == nullptr || depth > 6U) {
+    return false;
+  }
+  const std::uint64_t align_mask = static_cast<std::uint64_t>(align_bytes) - 1ULL;
+  if (val->IsConstant()) {
+    return hir::IsIntegerType(val->type) && (val->ConstantMaskedUint64() & align_mask) == 0ULL;
+  }
+  const hir::HIRInstr* def = val->def;
+  if (def == nullptr) {
+    return false;
+  }
+  switch (def->opcode) {
+    case hir::Opcode::kAssign:
+    case hir::Opcode::kZeroExtend:
+    case hir::Opcode::kSignExtend:
+    case hir::Opcode::kTruncate:
+    case hir::Opcode::kCast: {
+      const hir::HIRValue* src = def->src1.value;
+      if (src == nullptr || !hir::IsIntegerType(src->type) || !hir::IsIntegerType(val->type)) {
+        return false;
+      }
+      const auto min_bits = static_cast<std::uint32_t>(std::countr_zero(align_bytes));
+      if (hir::TypeBitSize(val->type) < min_bits || hir::TypeBitSize(src->type) < min_bits) {
+        return false;
+      }
+      return IsKnownPowerOfTwoAligned(src, align_bytes, depth + 1U);
+    }
+    case hir::Opcode::kAnd: {
+      const hir::HIRValue* s1 = def->src1.value;
+      const hir::HIRValue* s2 = def->src2.value;
+      if (s1 != nullptr && s1->IsConstant() && (s1->ConstantMaskedUint64() & align_mask) == 0ULL) {
+        return true;
+      }
+      if (s2 != nullptr && s2->IsConstant() && (s2->ConstantMaskedUint64() & align_mask) == 0ULL) {
+        return true;
+      }
+      return IsKnownPowerOfTwoAligned(s1, align_bytes, depth + 1U) ||
+             IsKnownPowerOfTwoAligned(s2, align_bytes, depth + 1U);
+    }
+    case hir::Opcode::kOr:
+    case hir::Opcode::kXor:
+    case hir::Opcode::kAdd:
+    case hir::Opcode::kSub:
+      return IsKnownPowerOfTwoAligned(def->src1.value, align_bytes, depth + 1U) &&
+             IsKnownPowerOfTwoAligned(def->src2.value, align_bytes, depth + 1U);
+    case hir::Opcode::kShl: {
+      const hir::HIRValue* sh = def->src2.value;
+      return sh != nullptr && sh->IsConstant() &&
+             sh->ConstantMaskedUint64() >=
+                 static_cast<std::uint64_t>(std::countr_zero(align_bytes));
+    }
+    case hir::Opcode::kBitfieldExtract: {
+      const hir::BitfieldImm bf = hir::UnpackBitfieldImm(def->src2.imm_u64);
+      if (bf.dst_lsb >= static_cast<std::uint8_t>(std::countr_zero(align_bytes))) {
+        return true;
+      }
+      return bf.src_lsb == 0U && bf.dst_lsb == 0U &&
+             IsKnownPowerOfTwoAligned(def->src1.value, align_bytes, depth + 1U);
+    }
+    default:
+      return false;
+  }
+}
+
+}  // namespace
+
+bool A64Emitter::IsGuaranteedSinglePageAccess(const hir::HIRValue* ea_val,
+                                              std::uint32_t access_bytes) noexcept {
+  if (access_bytes <= 1U) {
+    return true;
+  }
+  if (ea_val == nullptr) {
+    return false;
+  }
+  if (ea_val->IsConstant() && hir::IsIntegerType(ea_val->type)) {
+    const auto addr32 = static_cast<std::uint32_t>(ea_val->ConstantMaskedUint64());
+    return ((addr32 & 0xFFFU) + access_bytes) <= 4096U;
+  }
+  if (access_bytes > 4096U || !std::has_single_bit(access_bytes)) {
+    return false;
+  }
+  return IsKnownPowerOfTwoAligned(ea_val, access_bytes, 0U);
+}
+
+A64Emitter::SelectMinMaxMatch A64Emitter::MatchSelectMinMax(
+    const hir::HIRInstr* select_instr) noexcept {
+  if (select_instr == nullptr || select_instr->opcode != hir::Opcode::kSelect ||
+      select_instr->dest == nullptr || !hir::IsIntegerType(select_instr->dest->type)) {
+    return {};
+  }
+  const hir::HIRValue* cond = select_instr->src1.value;
+  const hir::HIRValue* tval = select_instr->src2.value;
+  const hir::HIRValue* fval = select_instr->src3.value;
+  if (cond == nullptr || cond->def == nullptr || tval == nullptr || fval == nullptr) {
+    return {};
+  }
+  const hir::HIRInstr* cmp = cond->def;
+  const hir::HIRValue* lhs = cmp->src1.value;
+  const hir::HIRValue* rhs = cmp->src2.value;
+  const hir::TypeName dst_ty = select_instr->dest->type;
+  if (lhs == nullptr || rhs == nullptr || lhs->type != dst_ty || rhs->type != dst_ty ||
+      tval->type != dst_ty || fval->type != dst_ty) {
+    return {};
+  }
+
+  const bool direct = SameIntHirValue(tval, lhs) && SameIntHirValue(fval, rhs);
+  const bool swapped = !direct && SameIntHirValue(tval, rhs) && SameIntHirValue(fval, lhs);
+  if (!direct && !swapped) {
+    return {};
+  }
+
+  SelectMinMaxKind kind = SelectMinMaxKind::kNone;
+  switch (cmp->opcode) {
+    case hir::Opcode::kCompareSlt:
+    case hir::Opcode::kCompareSle:
+      kind = direct ? SelectMinMaxKind::kSmin : SelectMinMaxKind::kSmax;
+      break;
+    case hir::Opcode::kCompareSgt:
+    case hir::Opcode::kCompareSge:
+      kind = direct ? SelectMinMaxKind::kSmax : SelectMinMaxKind::kSmin;
+      break;
+    case hir::Opcode::kCompareUlt:
+    case hir::Opcode::kCompareUle:
+      kind = direct ? SelectMinMaxKind::kUmin : SelectMinMaxKind::kUmax;
+      break;
+    case hir::Opcode::kCompareUgt:
+    case hir::Opcode::kCompareUge:
+      kind = direct ? SelectMinMaxKind::kUmax : SelectMinMaxKind::kUmin;
+      break;
+    default:
+      return {};
+  }
+  return SelectMinMaxMatch{.kind = kind, .cmp_instr = cmp};
+}
+
+const hir::HIRInstr* A64Emitter::FindFusedExtractBit(
+    const hir::HIRInstr* branch_instr) const noexcept {
+  const auto it = fused_branch_to_extract_bit_.find(branch_instr);
+  return (it != fused_branch_to_extract_bit_.end()) ? it->second : nullptr;
+}
+
+// ============================================================================
 // Module Frame Analysis, Prologue/Epilogue & Emission Loop
 // ============================================================================
 
@@ -1438,6 +1667,8 @@ void A64Emitter::AnalyzeFrame(const hir::HIRModule& module) {
 
   all_values_.clear();
   flag_slots_.clear();
+  fused_elided_instrs_.clear();
+  fused_branch_to_extract_bit_.clear();
   block_labels_.clear();
   block_exit_fpcr_mode_.clear();
   needs_helper_save_area_ = false;
@@ -1463,6 +1694,34 @@ void A64Emitter::AnalyzeFrame(const hir::HIRModule& module) {
         if (producer != nullptr && !flag_slots_.contains(producer)) {
           flag_slots_.emplace(producer, static_cast<std::int32_t>(flag_slot_count));
           ++flag_slot_count;
+        }
+      }
+      // CPU-OPT-11: Elide single-use Compare* consumed only by FEAT_CSSC SMIN/SMAX/UMIN/UMAX.
+      if (features_.feat_cssc && instr->opcode == hir::Opcode::kSelect) {
+        const SelectMinMaxMatch mm = MatchSelectMinMax(instr);
+        if (mm.kind != SelectMinMaxKind::kNone && mm.cmp_instr != nullptr &&
+            mm.cmp_instr->block == b && mm.cmp_instr->dest != nullptr &&
+            mm.cmp_instr->dest->HasSingleUse()) {
+          fused_elided_instrs_.insert(mm.cmp_instr);
+        }
+      }
+      // CPU-OPT-5: Fuse single-use constant-bit kExtractBit -> kBranchTrue/kBranchFalse into
+      // single-instruction ARM64 TBNZ/TBZ when source value remains live through the branch.
+      if ((instr->opcode == hir::Opcode::kBranchTrue ||
+           instr->opcode == hir::Opcode::kBranchFalse) &&
+          instr->src1.value != nullptr && instr->src1.value->def != nullptr &&
+          instr->src1.value->HasSingleUse()) {
+        const hir::HIRInstr* eb = instr->src1.value->def;
+        if (eb->opcode == hir::Opcode::kExtractBit && eb->block == b && eb->src1.value != nullptr &&
+            eb->src2.value != nullptr && eb->src2.value->IsConstant() &&
+            eb->src2.value->ConstantMaskedUint64() < hir::TypeBitSize(eb->src1.value->type)) {
+          const hir::HIRValue* src = eb->src1.value;
+          const bool src_safe_at_branch =
+              (eb->next == instr) || src->IsConstant() || (src->live_end >= instr->ordinal);
+          if (src_safe_at_branch) {
+            fused_elided_instrs_.insert(eb);
+            fused_branch_to_extract_bit_.emplace(instr, eb);
+          }
         }
       }
     }
@@ -1730,11 +1989,16 @@ void A64Emitter::EmitSyncVmxFpcr() {
   }
   cg.b(apply_fpcr);
 
-  // Java / IEEE mode (VSCR.NJ == 0): RMode=RN(0), DN=1, FZ=0, AH=0, FIZ=0.
+  // Java / IEEE mode (VSCR.NJ == 0): RMode=RN(0), DN=1, FZ=0, FIZ=0.
+  // When FEAT_RPRES + FEAT_AFP are supported, keep AH(1)=1 (leaving FZ=0, FIZ=0 so subnormals
+  // remain bit-exact!) so NEON FRECPE/FRSQRTE preserve 12-bit Xenon precision even in Java mode.
   cg.L(java_mode);
   cg.and_(cg.x17, cg.x16, ~0x03C00000ULL);
   cg.and_(cg.x17, cg.x17, ~0x00000003ULL);
   cg.orr(cg.x17, cg.x17, 0x02000000ULL);
+  if (features_.feat_afp && features_.feat_rpres) {
+    cg.orr(cg.x17, cg.x17, 0x00000002ULL);  // AH(1) only; FZ=0, FIZ=0
+  }
 
   cg.L(apply_fpcr);
   cg.cmp(cg.x16, cg.x17);
@@ -1774,15 +2038,21 @@ A64EmitOutput A64Emitter::EmitModule(const hir::HIRModule& module) {
 
   constexpr std::size_t max_scratch_bytes = 64ULL * 1024ULL * 1024ULL;
   constexpr std::size_t long_branch_threshold_bytes = 512ULL * 1024ULL;
+  constexpr std::size_t long_tbz_branch_threshold_bytes = 24ULL * 1024ULL;
 
   AnalyzeFrame(module);
 
-  // Estimate required code buffer size generously (~128 bytes per HIR instruction, min 64 KiB)
+  // Estimate required code buffer size generously (~128 bytes per HIR instruction, min 256 KiB)
   // and dynamically double on ERR_CODE_IS_TOO_BIG for huge unrolled retail functions.
+  // Use the unclamped estimate for branch-range thresholds: TBZ/TBNZ has a +/-32 KiB 14-bit range
+  // (vs +/-1 MiB for CBZ/CBNZ/B.cond), so widen TBZ/TBNZ proactively at 24 KiB to avoid throwing
+  // Xbyak::Error(ERR_LABEL_IS_TOO_FAR) to stderr while preserving short CBZ/CBNZ/B.cond up to 512
+  // KiB.
+  const std::size_t raw_est_bytes = (module.InstructionCount() + 32U) * 128U;
   std::size_t est_bytes = std::min<std::size_t>(
-      max_scratch_bytes,
-      std::max<std::size_t>(default_buffer_bytes, (module.InstructionCount() + 32U) * 128U));
-  use_long_branches_ = est_bytes >= long_branch_threshold_bytes;
+      max_scratch_bytes, std::max<std::size_t>(default_buffer_bytes, raw_est_bytes));
+  use_long_branches_ = raw_est_bytes >= long_branch_threshold_bytes;
+  use_long_tbz_branches_ = use_long_branches_ || (raw_est_bytes >= long_tbz_branch_threshold_bytes);
 
   for (;;) {
     try {
@@ -1834,6 +2104,9 @@ A64EmitOutput A64Emitter::EmitModule(const hir::HIRModule& module) {
 
         for (const hir::HIRInstr* instr = block->instr_head; instr != nullptr;
              instr = instr->next) {
+          if (fused_elided_instrs_.contains(instr)) {
+            continue;
+          }
           if (!EmitInstr(instr)) {
             current_block_ = nullptr;
             XELLO_LOG_ERROR(base::LogCategory::kJit, "A64Emitter: unsupported HIR opcode '{}' ({})",
@@ -1863,9 +2136,15 @@ A64EmitOutput A64Emitter::EmitModule(const hir::HIRModule& module) {
         est_bytes = std::min<std::size_t>(std::max(est_bytes, current_cap) * 2U, max_scratch_bytes);
         continue;
       }
-      if (code == ERR_LABEL_IS_TOO_FAR && !use_long_branches_) {
-        use_long_branches_ = true;
-        continue;
+      if (code == ERR_LABEL_IS_TOO_FAR) {
+        if (!use_long_tbz_branches_) {
+          use_long_tbz_branches_ = true;
+          continue;
+        }
+        if (!use_long_branches_) {
+          use_long_branches_ = true;
+          continue;
+        }
       }
       XELLO_LOG_ERROR(base::LogCategory::kJit,
                       "A64Emitter: xbyak_aarch64 emission error ({}: {}) for {} HIR instrs", code,

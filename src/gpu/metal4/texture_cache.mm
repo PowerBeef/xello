@@ -41,6 +41,8 @@ struct TextureCacheKey {
   Endian endian = Endian::kNone;
   bool tiled = true;
   bool packed_mips = true;
+  bool is_2d_array = false;
+  std::uint8_t sign_bits = 0U;
   std::uint16_t pitch_tiles = 0U;
 
   [[nodiscard]] constexpr bool operator==(const TextureCacheKey&) const noexcept = default;
@@ -57,7 +59,9 @@ struct TextureCacheKeyHash {
     const std::uint64_t meta =
         static_cast<std::uint64_t>(k.format) | (static_cast<std::uint64_t>(k.endian) << 8U) |
         (k.tiled ? (1ULL << 10U) : 0ULL) | (k.packed_mips ? (1ULL << 11U) : 0ULL) |
-        (static_cast<std::uint64_t>(k.pitch_tiles) << 16U);
+        (k.is_2d_array ? (1ULL << 12U) : 0ULL) |
+        (static_cast<std::uint64_t>(k.pitch_tiles) << 16U) |
+        (static_cast<std::uint64_t>(k.sign_bits) << 32U);
     h ^= meta * 0x9E3779B97F4A7C15ULL;
     return std::hash<std::uint64_t>{}(h);
   }
@@ -72,6 +76,7 @@ struct SamplerKey {
   std::uint8_t mip_filter = 2U;
   std::uint8_t max_aniso = 1U;
   std::uint8_t border_color = 0U;
+  std::uint8_t mip_max_level = 15U;
 
   [[nodiscard]] constexpr bool operator==(const SamplerKey&) const noexcept = default;
 };
@@ -86,7 +91,8 @@ struct SamplerKeyHash {
                                  (static_cast<std::uint64_t>(k.mip_filter) << 40U) |
                                  (static_cast<std::uint64_t>(k.max_aniso) << 48U) |
                                  (static_cast<std::uint64_t>(k.border_color) << 56U);
-    return std::hash<std::uint64_t>{}(packed);
+    return std::hash<std::uint64_t>{}(
+        packed ^ (static_cast<std::uint64_t>(k.mip_max_level) * 0x9E3779B97F4A7C15ULL));
   }
 };
 
@@ -147,7 +153,37 @@ struct CachedTextureEntry {
                                        resolve(fetch[3]));
 }
 
-[[nodiscard]] MTLPixelFormat MapHostTexturePixelFormat(TextureFormat fmt,
+[[nodiscard]] constexpr std::uint8_t PackTextureSignBits(const TextureFetchConstant& tfc) noexcept {
+  return static_cast<std::uint8_t>(xello::base::ExtractBits(tfc.words[0], 2U, 8U));
+}
+
+[[nodiscard]] constexpr TextureSign ChannelSignAt(std::uint8_t sign_bits,
+                                                  std::uint32_t channel) noexcept {
+  return static_cast<TextureSign>((static_cast<std::uint32_t>(sign_bits) >> (channel * 2U)) & 0x3U);
+}
+
+[[nodiscard]] constexpr bool AllChannelsHaveSign(std::uint8_t sign_bits,
+                                                 std::uint32_t channel_count,
+                                                 TextureSign expected) noexcept {
+  for (std::uint32_t i = 0U; i < channel_count; ++i) {
+    if (ChannelSignAt(sign_bits, i) != expected) {
+      return false;
+    }
+  }
+  return true;
+}
+
+[[nodiscard]] constexpr bool AnyChannelNonUnsigned(std::uint8_t sign_bits,
+                                                   std::uint32_t channel_count) noexcept {
+  for (std::uint32_t i = 0U; i < channel_count; ++i) {
+    if (ChannelSignAt(sign_bits, i) != TextureSign::kUnsigned) {
+      return true;
+    }
+  }
+  return false;
+}
+
+[[nodiscard]] MTLPixelFormat MapHostTexturePixelFormat(TextureFormat fmt, std::uint8_t sign_bits,
                                                        bool supports_bc) noexcept {
   const TextureFormatInfo& info = GetTextureFormatInfo(fmt);
   switch (info.decode_mode) {
@@ -164,9 +200,14 @@ struct CachedTextureEntry {
           case TextureFormat::k_DXT4_5_AS_16_16_16_16:
             return MTLPixelFormatBC3_RGBA;
           case TextureFormat::k_DXT5A:
-            return MTLPixelFormatBC4_RUnorm;
+            return (ChannelSignAt(sign_bits, 0U) == TextureSign::kSigned)
+                       ? MTLPixelFormatBC4_RSnorm
+                       : MTLPixelFormatBC4_RUnorm;
           case TextureFormat::k_DXN:
-            return MTLPixelFormatBC5_RGUnorm;
+            return (ChannelSignAt(sign_bits, 0U) == TextureSign::kSigned ||
+                    ChannelSignAt(sign_bits, 1U) == TextureSign::kSigned)
+                       ? MTLPixelFormatBC5_RGSnorm
+                       : MTLPixelFormatBC5_RGUnorm;
           default:
             break;
         }
@@ -180,51 +221,118 @@ struct CachedTextureEntry {
     case DecodeMode::kDirectCopy:
     case DecodeMode::kComputeConvert:
       switch (fmt) {
+        case TextureFormat::k_24_8:
+        case TextureFormat::k_24_8_FLOAT:
+          // Preserve full 24-bit depth (R) and 8-bit stencil (G) without 8-bit truncation.
+          return MTLPixelFormatRG32Float;
         case TextureFormat::k_8:
         case TextureFormat::k_8_A:
         case TextureFormat::k_8_B:
-          return MTLPixelFormatR8Unorm;
+        case TextureFormat::k_8_INTERLACED: {
+          const TextureSign sx = ChannelSignAt(sign_bits, 0U);
+          if (sx == TextureSign::kSigned) {
+            return MTLPixelFormatR8Snorm;
+          }
+          return (sx == TextureSign::kUnsigned) ? MTLPixelFormatR8Unorm : MTLPixelFormatR16Float;
+        }
         case TextureFormat::k_8_8:
-          return MTLPixelFormatRG8Unorm;
+          if (AllChannelsHaveSign(sign_bits, 2U, TextureSign::kUnsigned)) {
+            return MTLPixelFormatRG8Unorm;
+          }
+          if (AllChannelsHaveSign(sign_bits, 2U, TextureSign::kSigned)) {
+            return MTLPixelFormatRG8Snorm;
+          }
+          return MTLPixelFormatRG16Float;
+        case TextureFormat::k_8_8_8_8:
+        case TextureFormat::k_8_8_8_8_A:
+          if (AllChannelsHaveSign(sign_bits, 4U, TextureSign::kUnsigned)) {
+            return MTLPixelFormatRGBA8Unorm;
+          }
+          if (AllChannelsHaveSign(sign_bits, 4U, TextureSign::kSigned)) {
+            return MTLPixelFormatRGBA8Snorm;
+          }
+          // Mixed signed/unsigned, unsigned-biased, or PWL gamma decode needs FP16 precision.
+          return MTLPixelFormatRGBA16Float;
+        case TextureFormat::k_16:
+        case TextureFormat::k_16_MPEG:
+        case TextureFormat::k_16_INTERLACED:
+        case TextureFormat::k_16_MPEG_INTERLACED:
+          return AnyChannelNonUnsigned(sign_bits, 1U) ? MTLPixelFormatR16Float
+                                                      : MTLPixelFormatR16Unorm;
+        case TextureFormat::k_16_16:
+        case TextureFormat::k_16_16_MPEG:
+        case TextureFormat::k_16_16_MPEG_INTERLACED:
+          return AnyChannelNonUnsigned(sign_bits, 2U) ? MTLPixelFormatRG16Float
+                                                      : MTLPixelFormatRG16Unorm;
+        case TextureFormat::k_16_16_16_16:
+          return AnyChannelNonUnsigned(sign_bits, 4U) ? MTLPixelFormatRGBA16Float
+                                                      : MTLPixelFormatRGBA16Unorm;
         case TextureFormat::k_16_FLOAT:
         case TextureFormat::k_16_EXPAND:
           return MTLPixelFormatR16Float;
         case TextureFormat::k_16_16_FLOAT:
         case TextureFormat::k_16_16_EXPAND:
+        case TextureFormat::k_16_16_EDRAM:
           return MTLPixelFormatRG16Float;
         case TextureFormat::k_16_16_16_16_FLOAT:
         case TextureFormat::k_16_16_16_16_EXPAND:
         case TextureFormat::k_16_16_16_16_EDRAM:
         case TextureFormat::k_2_10_10_10_FLOAT_EDRAM:
         case TextureFormat::k_8_8_8_8_GAMMA_EDRAM:
+        case TextureFormat::k_8_8_8_8_AS_16_16_16_16:
+        case TextureFormat::k_2_10_10_10_AS_16_16_16_16:
+        case TextureFormat::k_10_11_11_AS_16_16_16_16:
+        case TextureFormat::k_11_11_10_AS_16_16_16_16:
+        case TextureFormat::k_10_11_11:
+        case TextureFormat::k_11_11_10:
           return MTLPixelFormatRGBA16Float;
+        case TextureFormat::k_2_10_10_10:
+          return AnyChannelNonUnsigned(sign_bits, 4U) ? MTLPixelFormatRGBA16Float
+                                                      : MTLPixelFormatRGB10A2Unorm;
+        case TextureFormat::k_32:
         case TextureFormat::k_32_FLOAT:
           return MTLPixelFormatR32Float;
+        case TextureFormat::k_32_32:
         case TextureFormat::k_32_32_FLOAT:
           return MTLPixelFormatRG32Float;
+        case TextureFormat::k_32_32_32_FLOAT:
+        case TextureFormat::k_32_32_32_32:
         case TextureFormat::k_32_32_32_32_FLOAT:
           return MTLPixelFormatRGBA32Float;
-        case TextureFormat::k_2_10_10_10:
-          return MTLPixelFormatRGB10A2Unorm;
+        case TextureFormat::k_Cr_Y1_Cb_Y0_REP:
+        case TextureFormat::k_Y1_Cr_Y0_Cb_REP:
+          return AnyChannelNonUnsigned(sign_bits, 3U) ? MTLPixelFormatRGBA16Float
+                                                      : MTLPixelFormatRGBA8Unorm;
         default:
-          return MTLPixelFormatRGBA8Unorm;
+          return AnyChannelNonUnsigned(sign_bits, 4U) ? MTLPixelFormatRGBA16Float
+                                                      : MTLPixelFormatRGBA8Unorm;
       }
   }
   return MTLPixelFormatRGBA8Unorm;
 }
 
-[[nodiscard]] MTLTextureType MapHostTextureType(TextureDimension dim) noexcept {
+[[nodiscard]] MTLTextureType MapHostTextureType(TextureDimension dim, bool is_2d_array) noexcept {
   switch (dim) {
     case TextureDimension::k1D:
       return MTLTextureType1D;
     case TextureDimension::k2D:
-      return MTLTextureType2D;
+      return is_2d_array ? MTLTextureType2DArray : MTLTextureType2D;
     case TextureDimension::k3D:
       return MTLTextureType3D;
     case TextureDimension::kCube:
       return MTLTextureTypeCube;
   }
   return MTLTextureType2D;
+}
+
+[[nodiscard]] constexpr std::uint32_t SliceCountForKey(const TextureCacheKey& key) noexcept {
+  if (key.dimension == TextureDimension::kCube) {
+    return 6U;
+  }
+  if (key.is_2d_array) {
+    return std::max<std::uint32_t>(1U, key.depth);
+  }
+  return 1U;
 }
 
 [[nodiscard]] MTLSamplerAddressMode MapXenosClampMode(std::uint8_t mode) noexcept {
@@ -249,16 +357,19 @@ struct CachedTextureEntry {
 
 [[nodiscard]] SamplerKey ExtractSamplerKey(const TextureFetchConstant& tfc) noexcept {
   SamplerKey key{};
-  key.clamp_x = static_cast<std::uint8_t>(xello::base::ExtractBits(tfc.words[0], 10U, 3U));
-  key.clamp_y = static_cast<std::uint8_t>(xello::base::ExtractBits(tfc.words[0], 13U, 3U));
-  key.clamp_z = static_cast<std::uint8_t>(xello::base::ExtractBits(tfc.words[0], 16U, 3U));
-  key.mag_filter = static_cast<std::uint8_t>(xello::base::ExtractBits(tfc.words[4], 19U, 2U));
-  key.min_filter = static_cast<std::uint8_t>(xello::base::ExtractBits(tfc.words[4], 21U, 2U));
-  key.mip_filter = static_cast<std::uint8_t>(xello::base::ExtractBits(tfc.words[4], 23U, 2U));
-  const std::uint32_t aniso_raw = xello::base::ExtractBits(tfc.words[4], 25U, 3U);
+  key.clamp_x = static_cast<std::uint8_t>(tfc.clamp_x());
+  key.clamp_y = static_cast<std::uint8_t>(tfc.clamp_y());
+  key.clamp_z = static_cast<std::uint8_t>(tfc.clamp_z());
+  key.mag_filter = static_cast<std::uint8_t>(tfc.mag_filter());
+  key.min_filter = static_cast<std::uint8_t>(tfc.min_filter());
+  key.mip_filter = static_cast<std::uint8_t>(tfc.mip_filter());
+  const std::uint32_t aniso_raw = tfc.aniso_filter();
   key.max_aniso =
       (aniso_raw >= 1U && aniso_raw <= 4U) ? static_cast<std::uint8_t>(1U << aniso_raw) : 1U;
-  key.border_color = static_cast<std::uint8_t>(xello::base::ExtractBits(tfc.words[5], 0U, 2U));
+  key.border_color = static_cast<std::uint8_t>(tfc.border_color());
+  // Clamp lodMaxClamp >= mip_min_level so view minLOD never exceeds sampler lodMaxClamp.
+  const std::uint32_t max_lod = std::max(tfc.mip_min_level(), tfc.mip_max_level());
+  key.mip_max_level = static_cast<std::uint8_t>(std::min<std::uint32_t>(max_lod, 15U));
   return key;
 }
 
@@ -270,8 +381,10 @@ struct CachedTextureEntry {
   key.format = tfc.format();
   key.endian = tfc.endian();
   key.tiled = tfc.tiled();
-  key.packed_mips = xello::base::ExtractBits(tfc.words[5], 11U, 1U) != 0U;
+  key.packed_mips = tfc.packed_mips();
   key.pitch_tiles = static_cast<std::uint16_t>(tfc.pitch_tiles());
+  key.sign_bits = PackTextureSignBits(tfc);
+  key.is_2d_array = false;
 
   switch (key.dimension) {
     case TextureDimension::k1D:
@@ -280,9 +393,18 @@ struct CachedTextureEntry {
       key.depth = 1U;
       break;
     case TextureDimension::k2D:
-      key.width = static_cast<std::uint16_t>(std::clamp(tfc.width_2d(), 1U, k_max_texture_dim));
-      key.height = static_cast<std::uint16_t>(std::clamp(tfc.height_2d(), 1U, k_max_texture_dim));
-      key.depth = 1U;
+      if (tfc.stacked() && tfc.depth_stack() > 1U) {
+        key.is_2d_array = true;
+        key.width =
+            static_cast<std::uint16_t>(std::clamp(tfc.width_stack(), 1U, k_max_texture_dim));
+        key.height =
+            static_cast<std::uint16_t>(std::clamp(tfc.height_stack(), 1U, k_max_texture_dim));
+        key.depth = static_cast<std::uint16_t>(std::clamp(tfc.depth_stack(), 1U, 64U));
+      } else {
+        key.width = static_cast<std::uint16_t>(std::clamp(tfc.width_2d(), 1U, k_max_texture_dim));
+        key.height = static_cast<std::uint16_t>(std::clamp(tfc.height_2d(), 1U, k_max_texture_dim));
+        key.depth = 1U;
+      }
       break;
     case TextureDimension::k3D:
       key.width = static_cast<std::uint16_t>(std::clamp(tfc.width_3d(), 1U, 2048U));
@@ -315,7 +437,7 @@ struct CachedTextureEntry {
       .dimension = key.dimension,
       .width = key.width,
       .height = key.height,
-      .depth = (key.dimension == TextureDimension::k3D) ? key.depth : 1U,
+      .depth = (key.dimension == TextureDimension::k3D || key.is_2d_array) ? key.depth : 1U,
       .mip_levels = key.mip_levels,
       .tiled = key.tiled,
       .packed_mips = key.packed_mips,
@@ -606,10 +728,12 @@ struct TextureCache::Impl {
           break;
       }
       desc.maxAnisotropy = std::clamp<NSUInteger>(skey.max_aniso, 1U, 16U);
-      desc.borderColor = (skey.border_color == 1U)
-                             ? MTLSamplerBorderColorOpaqueWhite
-                             : ((skey.border_color == 2U) ? MTLSamplerBorderColorOpaqueBlack
-                                                          : MTLSamplerBorderColorTransparentBlack);
+      desc.lodMinClamp = 0.0F;
+      desc.lodMaxClamp = static_cast<float>(skey.mip_max_level);
+      // Xenos SQ_TEX_5::border_color: 0=ABGR_Black (0,0,0,0), 1=ABGR_White (1,1,1,1),
+      // 2=ACBYCR_Black, 3=ACBCRY_Black. Arbitrary & YUV border colors use getBorderColorFrac.
+      desc.borderColor = (skey.border_color == 1U) ? MTLSamplerBorderColorOpaqueWhite
+                                                   : MTLSamplerBorderColorTransparentBlack;
       desc.supportArgumentBuffers = YES;
       desc.label = @"Xello-CachedSampler";
 
@@ -711,7 +835,7 @@ struct TextureCache::Impl {
 
     const TextureFormatInfo& fmt_info = GetTextureFormatInfo(entry.key.format);
     const std::uint32_t mip_base = EffectiveMipChainBase(entry.key, entry.layout);
-    const std::uint32_t slice_count = (entry.key.dimension == TextureDimension::kCube) ? 6U : 1U;
+    const std::uint32_t slice_count = SliceCountForKey(entry.key);
     const bool is_3d = (entry.key.dimension == TextureDimension::k3D);
     const bool is_1d = (entry.key.dimension == TextureDimension::k1D);
     const bool use_bc_staging = (fmt_info.decode_mode == DecodeMode::kNativeBC &&
@@ -898,9 +1022,18 @@ struct TextureCache::Impl {
           params.log2_bpb = fmt_info.log2_bytes_per_block();
           params.xenos_format = static_cast<std::uint32_t>(entry.key.format);
           params.endian = static_cast<std::uint32_t>(entry.key.endian);
+          const auto sign_u32 = static_cast<std::uint32_t>(entry.key.sign_bits);
+          const std::uint32_t sx = (sign_u32 >> 0U) & 0x3U;
+          const std::uint32_t sy = (sign_u32 >> 2U) & 0x3U;
+          const std::uint32_t sz = (sign_u32 >> 4U) & 0x3U;
+          const std::uint32_t sw = (sign_u32 >> 6U) & 0x3U;
+          const std::uint32_t eff_sx = fmt_info.is_pwl_gamma ? 3U : sx;
+          const std::uint32_t eff_sy = fmt_info.is_pwl_gamma ? 3U : sy;
+          const std::uint32_t eff_sz = fmt_info.is_pwl_gamma ? 3U : sz;
           params.flags = (entry.key.tiled ? shaders::k_tex_untile_flag_tiled : 0U) |
                          (is_3d ? shaders::k_tex_untile_flag_is_3d : 0U) |
-                         (fmt_info.is_pwl_gamma ? shaders::k_tex_untile_flag_decode_pwl : 0U);
+                         (fmt_info.is_pwl_gamma ? shaders::k_tex_untile_flag_decode_pwl : 0U) |
+                         shaders::PackTexUntileChannelSigns(eff_sx, eff_sy, eff_sz, sw);
           params.packed_mip_offset_x = lv.packed_offset.x_blocks;
           params.packed_mip_offset_y = lv.packed_offset.y_blocks;
           params.packed_mip_offset_z = lv.packed_offset.z_slices;
@@ -964,7 +1097,7 @@ struct TextureCache::Impl {
       vdesc.pixelFormat = entry.host_format;
       vdesc.textureType = entry.host_type;
       vdesc.levelRange = NSMakeRange(0, entry.layout.mip_count);
-      vdesc.sliceRange = NSMakeRange(0, (entry.key.dimension == TextureDimension::kCube) ? 6U : 1U);
+      vdesc.sliceRange = NSMakeRange(0, SliceCountForKey(entry.key));
       vdesc.swizzle = ComposeMtlSwizzle(info.default_swizzle, swizzle_word);
       vdesc.minLOD = min_lod;
       return [context->impl()->texture_view_pool setTextureView:entry.texture
@@ -980,8 +1113,9 @@ struct TextureCache::Impl {
     const TextureFormatInfo& fmt_info = GetTextureFormatInfo(key.format);
 
     const bool supports_bc = context->Capabilities().supports_bc_compression;
-    const MTLPixelFormat host_fmt = MapHostTexturePixelFormat(key.format, supports_bc);
-    const MTLTextureType host_type = MapHostTextureType(key.dimension);
+    const MTLPixelFormat host_fmt =
+        MapHostTexturePixelFormat(key.format, key.sign_bits, supports_bc);
+    const MTLTextureType host_type = MapHostTextureType(key.dimension, key.is_2d_array);
     const bool is_bc = (fmt_info.decode_mode == DecodeMode::kNativeBC && supports_bc);
     const bool is_1d = (key.dimension == TextureDimension::k1D);
 
@@ -1031,7 +1165,7 @@ struct TextureCache::Impl {
       desc.height = (key.dimension == TextureDimension::k1D) ? 1U : key.height;
       desc.depth = (key.dimension == TextureDimension::k3D) ? key.depth : 1U;
       desc.mipmapLevelCount = std::max<NSUInteger>(1U, layout.mip_count);
-      desc.arrayLength = 1U;
+      desc.arrayLength = key.is_2d_array ? std::max<NSUInteger>(1U, key.depth) : 1U;
       desc.sampleCount = 1U;
       desc.storageMode = MTLStorageModePrivate;
       desc.compressionType = MTLTextureCompressionTypeLossless;
@@ -1055,7 +1189,7 @@ struct TextureCache::Impl {
       vdesc.pixelFormat = host_fmt;
       vdesc.textureType = host_type;
       vdesc.levelRange = NSMakeRange(0, layout.mip_count);
-      vdesc.sliceRange = NSMakeRange(0, (key.dimension == TextureDimension::kCube) ? 6U : 1U);
+      vdesc.sliceRange = NSMakeRange(0, SliceCountForKey(key));
       vdesc.swizzle = ComposeMtlSwizzle(fmt_info.default_swizzle, swizzle_word);
       vdesc.minLOD = clamped_lod;
 
@@ -1377,8 +1511,11 @@ TextureResolveResult TextureCache::ResolveTexture(const TextureFetchConstant& tf
   res.depth = entry->key.depth;
   res.mip_levels = entry->layout.mip_count;
   res.applied_min_lod = clamped_lod;
+  res.applied_max_lod = static_cast<float>(ExtractSamplerKey(tfc).mip_max_level);
   res.texture_resource_id = view_id._impl;
   res.sampler_resource_id = sampler_id._impl;
+  res.is_2d_array = entry->key.is_2d_array;
+  res.host_pixel_format = static_cast<std::uint32_t>(entry->host_format);
   return res;
 }
 
@@ -1521,6 +1658,7 @@ ResolvedFrontbufferTexture ResolveFrontbufferTextureInternal(TextureCache& cache
 
   TextureCacheKey key = BuildCacheKey(tfc);
   key.dimension = TextureDimension::k2D;
+  key.is_2d_array = false;
   key.depth = 1U;
   key.mip_levels = 1U;
 

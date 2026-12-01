@@ -1429,3 +1429,324 @@ TEST_CASE("PlaytestHarness extended bring-up honors max_ms until swaps/draws or 
 
   fs::remove_all(scratch_root, ec);
 }
+
+TEST_CASE("PlaytestHarness delivers VK_PAD keydown/keyup keystrokes to NullInputSystem",
+          "[runtime][playtest]") {
+  namespace fs = std::filesystem;
+
+  // Build a minimal guest XEX2 polling XamInputGetKeystrokeEx(0x0198) until it receives both
+  // VK_PAD_START (0x5814) KEYDOWN (flags bit 0) and KEYUP (flags bit 1), then calls
+  // ExTerminateTitleProcess(0x5814) so PlaytestHarness observes clean completion.
+  const std::vector<SynthImport> imports = {
+      {.library = "xam.xex", .ordinal = 0x0198U},       // 0: XamInputGetKeystrokeEx
+      {.library = "xboxkrnl.exe", .ordinal = 0x005AU},  // 1: KeDelayExecutionThread
+      {.library = "xboxkrnl.exe", .ordinal = 0x001AU},  // 2: ExTerminateTitleProcess
+  };
+  const auto thunk = [](std::size_t idx) -> std::uint32_t {
+    return k_pt_img_base + 0x2000U + static_cast<std::uint32_t>(idx * 16U);
+  };
+
+  constexpr std::uint32_t k_user_idx_va = k_pt_data_va + 0x040U;
+  constexpr std::uint32_t k_ks_buf_va = k_pt_data_va + 0x048U;
+
+  PpcAsm m{.base_va = k_pt_main_va, .words = {}};
+  m.Emit(PpcMflr(0U));
+  m.Emit(PpcStdu(1U, 1U, -0x80));
+  m.Emit(PpcStd(0U, 1U, 0x70));
+  // r26 = observed mask (bit 0 = keydown seen, bit 1 = keyup seen).
+  m.Emit(PpcAddi(26U, 0U, 0));
+
+  const std::uint32_t poll_pc = m.Pc();
+  // *k_user_idx_va = 0xFF (XUSER_INDEX_ANY)
+  m.LoadU32(10U, k_user_idx_va);
+  m.Emit(PpcAddi(11U, 0U, 0xFF));
+  m.Emit(PpcStw(11U, 10U, 0));
+
+  // XamInputGetKeystrokeEx(&user_idx, 0, &keystroke)
+  m.LoadU32(3U, k_user_idx_va);
+  m.Emit(PpcAddi(4U, 0U, 0));
+  m.LoadU32(5U, k_ks_buf_va);
+  m.Call(thunk(0U));
+
+  // If r3 != 0 (ERROR_EMPTY), sleep 2 ms and retry.
+  m.Emit(PpcCmpwi(3U, 0));
+  const std::size_t br_sleep = m.words.size();
+  m.Emit(0U);
+
+  // Load virtual_key (be16 at +0) and flags (be16 at +4); check virtual_key == 0x5814 (START).
+  m.LoadU32(10U, k_ks_buf_va);
+  m.Emit(PpcLhz(11U, 10U, 0));
+  m.Emit(PpcCmpwi(11U, 0x5814));
+  const std::size_t br_not_start = m.words.size();
+  m.Emit(0U);
+
+  m.Emit(PpcLhz(12U, 10U, 4));
+  // r26 |= (flags & 3)
+  m.Emit(PpcAndiDot(12U, 12U, 3U));
+  m.Emit(PpcAdd(26U, 26U, 12U));
+  // Done once both keydown (1) and keyup (2) have been received (r26 >= 3).
+  m.Emit(PpcCmpwi(26U, 3));
+  const std::size_t br_wait_more = m.words.size();
+  m.Emit(0U);
+
+  m.LoadU32(3U, 0x5814U);
+  m.Call(thunk(2U));
+  m.Emit(0x4E800020U);  // blr
+
+  const std::uint32_t sleep_pc = m.Pc();
+  m.words[br_sleep] = PpcBne(k_pt_main_va + static_cast<std::uint32_t>(br_sleep * 4U), sleep_pc);
+  m.words[br_not_start] =
+      PpcBne(k_pt_main_va + static_cast<std::uint32_t>(br_not_start * 4U), poll_pc);
+  m.words[br_wait_more] =
+      PpcBne(k_pt_main_va + static_cast<std::uint32_t>(br_wait_more * 4U), poll_pc);
+
+  m.Emit(PpcAddi(3U, 0U, 0));
+  m.Emit(PpcAddi(4U, 0U, 0));
+  m.LoadU32(5U, k_pt_delay_va);
+  m.Call(thunk(1U));
+  m.Emit(PpcB(m.Pc(), poll_pc));
+
+  // Wrap PE32 + XEX2 (identical minimal unencrypted layout to BuildInteractivePlaytestGuestXex2).
+  std::vector<std::byte> pe(k_pt_img_size, std::byte{0});
+  auto* pe_u8 = reinterpret_cast<std::uint8_t*>(pe.data());
+  for (std::size_t i = 0U; i < m.words.size(); ++i) {
+    StoreBigEndian<std::uint32_t>(pe_u8 + k_pt_main_rva + (i * 4U), m.words[i]);
+  }
+  StoreBigEndian<std::int64_t>(pe_u8 + (k_pt_delay_va - k_pt_img_base), -20000LL);  // 2 ms
+
+  StoreLittleEndian<std::uint16_t>(pe_u8 + 0x00U, 0x5A4DU);
+  constexpr std::uint32_t k_pe_off = 0x80U;
+  StoreLittleEndian<std::uint32_t>(pe_u8 + 0x3CU, k_pe_off);
+  StoreLittleEndian<std::uint32_t>(pe_u8 + k_pe_off, 0x00004550U);
+  StoreLittleEndian<std::uint16_t>(pe_u8 + k_pe_off + 4U, 0x01F2U);
+  StoreLittleEndian<std::uint16_t>(pe_u8 + k_pe_off + 6U, 4U);
+  StoreLittleEndian<std::uint16_t>(pe_u8 + k_pe_off + 20U, 0xE0U);
+  StoreLittleEndian<std::uint16_t>(pe_u8 + k_pe_off + 22U, 0x0102U);
+  const std::size_t opt_off = k_pe_off + 24U;
+  StoreLittleEndian<std::uint16_t>(pe_u8 + opt_off + 0U, 0x010BU);
+  StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 16U, k_pt_main_rva);
+  StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 28U, k_pt_img_base);
+  StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 56U, k_pt_img_size);
+  StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 92U, 16U);
+  StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 96U + (3U * 8U) + 0U, 0x5000U);
+  StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 96U + (3U * 8U) + 4U, 8U);
+
+  const auto write_sec = [&](std::size_t idx, std::string_view name, std::uint32_t va,
+                             std::uint32_t sz, std::uint32_t chars) {
+    std::uint8_t* s = pe_u8 + opt_off + 0xE0U + (idx * 40U);
+    std::copy_n(reinterpret_cast<const std::uint8_t*>(name.data()),
+                std::min<std::size_t>(name.size(), 8U), s);
+    StoreLittleEndian<std::uint32_t>(s + 8U, sz);
+    StoreLittleEndian<std::uint32_t>(s + 12U, va);
+    StoreLittleEndian<std::uint32_t>(s + 16U, sz);
+    StoreLittleEndian<std::uint32_t>(s + 20U, va);
+    StoreLittleEndian<std::uint32_t>(s + 36U, chars);
+  };
+  write_sec(0U, ".text", 0x1000U, 0x2000U, 0x60000020U);
+  write_sec(1U, ".rdata", 0x3000U, 0x1000U, 0x40000040U);
+  write_sec(2U, ".data", 0x4000U, 0x1000U, 0xC0000040U);
+  write_sec(3U, ".pdata", 0x5000U, 0x1000U, 0x40000040U);
+
+  StoreBigEndian<std::uint32_t>(pe_u8 + 0x5000U, k_pt_main_va);
+  StoreBigEndian<std::uint32_t>(
+      pe_u8 + 0x5004U,
+      1U | ((static_cast<std::uint32_t>(m.words.size()) & 0x3FFFFFU) << 8U) | (1U << 30U));
+
+  std::vector<std::string> unique_libs;
+  const auto get_lib_idx = [&](const std::string& lib) -> std::uint16_t {
+    for (std::size_t i = 0U; i < unique_libs.size(); ++i) {
+      if (unique_libs[i] == lib) {
+        return static_cast<std::uint16_t>(i);
+      }
+    }
+    unique_libs.push_back(lib);
+    return static_cast<std::uint16_t>(unique_libs.size() - 1U);
+  };
+  std::vector<std::vector<std::uint32_t>> records_by_lib;
+  std::uint32_t next_iat_rva = 0x3000U;
+  std::uint32_t next_thunk_rva = 0x2000U;
+  for (const SynthImport& imp : imports) {
+    const std::uint16_t lib_idx = get_lib_idx(imp.library);
+    if (records_by_lib.size() <= lib_idx) {
+      records_by_lib.resize(static_cast<std::size_t>(lib_idx) + 1U);
+    }
+    StoreBigEndian<std::uint32_t>(
+        pe_u8 + next_iat_rva,
+        (0x00U << 24U) | (static_cast<std::uint32_t>(lib_idx) << 16U) | imp.ordinal);
+    StoreBigEndian<std::uint32_t>(
+        pe_u8 + next_thunk_rva,
+        (0x01U << 24U) | (static_cast<std::uint32_t>(lib_idx) << 16U) | imp.ordinal);
+    records_by_lib[lib_idx].push_back(k_pt_img_base + next_iat_rva);
+    records_by_lib[lib_idx].push_back(k_pt_img_base + next_thunk_rva);
+    next_iat_rva += 4U;
+    next_thunk_rva += 16U;
+  }
+
+  std::vector<std::byte> xex;
+  const auto append_zeros = [&](std::size_t n) -> std::size_t {
+    const std::size_t off = xex.size();
+    xex.resize(off + n, std::byte{0});
+    return off;
+  };
+  const auto align_hdr = [&](std::size_t align) {
+    xex.resize(AlignUp<std::size_t>(xex.size(), align), std::byte{0});
+  };
+  constexpr std::uint32_t k_opt_count = 7U;
+  (void)append_zeros(sizeof(Xex2RawHeader) + (k_opt_count * sizeof(Xex2RawOptHeader)));
+  std::vector<Xex2OptHeader> opts;
+  const auto add_opt = [&](Xex2OptHeaderKey key, std::uint32_t val) {
+    opts.push_back(Xex2OptHeader{.key = static_cast<std::uint32_t>(key), .value = val});
+  };
+  align_hdr(4U);
+  const auto fmt_off = static_cast<std::uint32_t>(xex.size());
+  (void)append_zeros(8U);
+  StoreBigEndian<std::uint32_t>(xex.data() + fmt_off + 0U, 8U);
+  StoreBigEndian<std::uint16_t>(xex.data() + fmt_off + 4U,
+                                static_cast<std::uint16_t>(Xex2EncryptionType::kNotEncrypted));
+  StoreBigEndian<std::uint16_t>(xex.data() + fmt_off + 6U,
+                                static_cast<std::uint16_t>(Xex2CompressionType::kNone));
+  add_opt(Xex2OptHeaderKey::kBaseFileFormat, fmt_off);
+  add_opt(Xex2OptHeaderKey::kEntryPoint, k_pt_main_va);
+  add_opt(Xex2OptHeaderKey::kImageBaseAddress, k_pt_img_base);
+  add_opt(Xex2OptHeaderKey::kDefaultStackSize, 0x20000U);
+
+  align_hdr(4U);
+  const auto exec_off = static_cast<std::uint32_t>(xex.size());
+  (void)append_zeros(sizeof(Xex2RawExecutionInfo));
+  const std::uint32_t ver_raw = (2U << 28U) | (17559U << 8U);
+  StoreBigEndian<std::uint32_t>(xex.data() + exec_off + 0x00U, k_pt_media_id);
+  StoreBigEndian<std::uint32_t>(xex.data() + exec_off + 0x04U, ver_raw);
+  StoreBigEndian<std::uint32_t>(xex.data() + exec_off + 0x08U, ver_raw);
+  StoreBigEndian<std::uint32_t>(xex.data() + exec_off + 0x0CU, k_pt_title_id);
+  StoreBigEndian<std::uint32_t>(xex.data() + exec_off + 0x14U, k_pt_title_id);
+  add_opt(Xex2OptHeaderKey::kExecutionInfo, exec_off);
+
+  align_hdr(4U);
+  const auto pe_name_off = static_cast<std::uint32_t>(xex.size());
+  constexpr std::string_view pe_name = "xello_ks_probe.exe";
+  const auto pe_name_sz =
+      AlignUp<std::uint32_t>(static_cast<std::uint32_t>(4U + pe_name.size() + 1U), 4U);
+  (void)append_zeros(pe_name_sz);
+  StoreBigEndian<std::uint32_t>(xex.data() + pe_name_off, pe_name_sz);
+  std::memcpy(xex.data() + pe_name_off + 4U, pe_name.data(), pe_name.size());
+  add_opt(Xex2OptHeaderKey::kOriginalPeName, pe_name_off);
+
+  align_hdr(4U);
+  const auto imp_off = static_cast<std::uint32_t>(xex.size());
+  std::vector<std::byte> str_tbl;
+  for (const std::string& lib : unique_libs) {
+    const std::size_t off = str_tbl.size();
+    str_tbl.resize(off + AlignUp<std::size_t>(lib.size() + 1U, 4U), std::byte{0});
+    std::memcpy(str_tbl.data() + off, lib.c_str(), lib.size() + 1U);
+  }
+  std::vector<std::byte> lib_entries;
+  for (std::size_t li = 0U; li < unique_libs.size(); ++li) {
+    const auto& recs = records_by_lib[li];
+    const auto entry_sz = static_cast<std::uint32_t>(0x28U + (recs.size() * 4U));
+    const std::size_t off = lib_entries.size();
+    lib_entries.resize(off + entry_sz, std::byte{0});
+    StoreBigEndian<std::uint32_t>(lib_entries.data() + off + 0x00U, entry_sz);
+    StoreBigEndian<std::uint32_t>(lib_entries.data() + off + 0x18U, static_cast<std::uint32_t>(li));
+    StoreBigEndian<std::uint32_t>(lib_entries.data() + off + 0x1CU, ver_raw);
+    StoreBigEndian<std::uint32_t>(lib_entries.data() + off + 0x20U, ver_raw);
+    StoreBigEndian<std::uint16_t>(lib_entries.data() + off + 0x24U, static_cast<std::uint16_t>(li));
+    StoreBigEndian<std::uint16_t>(lib_entries.data() + off + 0x26U,
+                                  static_cast<std::uint16_t>(recs.size()));
+    for (std::size_t r = 0U; r < recs.size(); ++r) {
+      StoreBigEndian<std::uint32_t>(lib_entries.data() + off + 0x28U + (r * 4U), recs[r]);
+    }
+  }
+  const auto imp_total = static_cast<std::uint32_t>(12U + str_tbl.size() + lib_entries.size());
+  (void)append_zeros(imp_total);
+  StoreBigEndian<std::uint32_t>(xex.data() + imp_off + 0U, imp_total);
+  StoreBigEndian<std::uint32_t>(xex.data() + imp_off + 4U,
+                                static_cast<std::uint32_t>(str_tbl.size()));
+  StoreBigEndian<std::uint32_t>(xex.data() + imp_off + 8U,
+                                static_cast<std::uint32_t>(unique_libs.size()));
+  std::memcpy(xex.data() + imp_off + 12U, str_tbl.data(), str_tbl.size());
+  std::memcpy(xex.data() + imp_off + 12U + str_tbl.size(), lib_entries.data(), lib_entries.size());
+  add_opt(Xex2OptHeaderKey::kImportLibraries, imp_off);
+
+  align_hdr(16U);
+  const auto sec_off = static_cast<std::uint32_t>(xex.size());
+  (void)append_zeros(sizeof(Xex2RawSecurityInfo));
+  StoreBigEndian<std::uint32_t>(xex.data() + sec_off + 0x000U, sizeof(Xex2RawSecurityInfo));
+  StoreBigEndian<std::uint32_t>(xex.data() + sec_off + 0x004U, k_pt_img_size);
+  StoreBigEndian<std::uint32_t>(xex.data() + sec_off + 0x10CU,
+                                static_cast<std::uint32_t>(Xex2ImageFlags::kPageSize4KB));
+  StoreBigEndian<std::uint32_t>(xex.data() + sec_off + 0x110U, k_pt_img_base);
+  StoreBigEndian<std::uint32_t>(xex.data() + sec_off + 0x128U,
+                                static_cast<std::uint32_t>(unique_libs.size()));
+  StoreBigEndian<std::uint32_t>(xex.data() + sec_off + 0x178U, 0xFFFFFFFFU);
+  StoreBigEndian<std::uint32_t>(xex.data() + sec_off + 0x17CU, 0x000000FFU);
+
+  align_hdr(0x100U);
+  const auto pe_data_offset = static_cast<std::uint32_t>(xex.size());
+  StoreBigEndian<std::uint32_t>(xex.data() + 0x00U, kXex2Magic);
+  StoreBigEndian<std::uint32_t>(
+      xex.data() + 0x04U,
+      static_cast<std::uint32_t>(Xex2ModuleFlags::kTitle | Xex2ModuleFlags::kUserMode));
+  StoreBigEndian<std::uint32_t>(xex.data() + 0x08U, pe_data_offset);
+  StoreBigEndian<std::uint32_t>(xex.data() + 0x10U, sec_off);
+  StoreBigEndian<std::uint32_t>(xex.data() + 0x14U, k_opt_count);
+  for (std::size_t i = 0U; i < opts.size(); ++i) {
+    const std::size_t off = sizeof(Xex2RawHeader) + (i * sizeof(Xex2RawOptHeader));
+    StoreBigEndian<std::uint32_t>(xex.data() + off + 0U, opts[i].key);
+    StoreBigEndian<std::uint32_t>(xex.data() + off + 4U, opts[i].value);
+  }
+  xex.insert(xex.end(), pe.begin(), pe.end());
+
+  const fs::path scratch_root = fs::temp_directory_path() / "xello_playtest_keystroke_test";
+  std::error_code ec;
+  fs::remove_all(scratch_root, ec);
+  fs::create_directories(scratch_root, ec);
+
+  EmulatorConfig emu_cfg{};
+  emu_cfg.gpu_backend = GpuBackendKind::kNull;
+  emu_cfg.audio_backend = AudioBackendKind::kNull;
+  emu_cfg.input_backend = InputBackendKind::kNull;
+  emu_cfg.enable_aot_cache = false;
+  emu_cfg.enable_vblank_thread = false;
+  emu_cfg.enable_audio_pump = false;
+
+  PlaytestScript script{};
+  script.name = "keystroke_probe";
+  script.default_max_ms = 2000U;
+  script.sample_interval_ms = 4U;
+  {
+    PlaytestStep s{};
+    s.action = PlaytestAction::kWait;
+    s.label = "boot_wait";
+    s.duration_ms = 30U;
+    script.steps.push_back(std::move(s));
+  }
+  {
+    PlaytestStep s{};
+    s.action = PlaytestAction::kPress;
+    s.label = "press_start";
+    s.button_mask = xello::hid::xinput_button_start;
+    s.duration_ms = 40U;
+    script.steps.push_back(std::move(s));
+  }
+  {
+    PlaytestStep s{};
+    s.action = PlaytestAction::kWait;
+    s.label = "after_press";
+    s.duration_ms = 200U;
+    script.steps.push_back(std::move(s));
+  }
+
+  PlaytestRunConfig run_cfg{};
+  run_cfg.output_dir = scratch_root / "run";
+  run_cfg.max_ms = 2000U;
+  run_cfg.emit_auto_issues = false;
+
+  const PlaytestReport rep =
+      PlaytestHarness::RunXexBuffer("keystroke_probe.xex", xex, emu_cfg, script, run_cfg);
+  REQUIRE(rep.boot.ok);
+  CHECK_FALSE(rep.boot.crashed);
+  CHECK(rep.boot.stop_reason == "title_terminated");
+  CHECK(rep.boot.exit_code == 0x5814U);
+
+  fs::remove_all(scratch_root, ec);
+}

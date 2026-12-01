@@ -333,6 +333,21 @@ void* KernelState::ResolveAndCompileGuestFunction(std::uint32_t guest_addr) {
     return nullptr;
   }
 
+  // 1b. In-module XEX2 patched HLE syscall stub (`li r0, dispatch_id; sc; blr`): compile directly
+  //     via HleThunkDispatcher so every retail import call gets O(1) direct dispatch AND the
+  //     cooperative termination unwind check at the pure MAP_JIT boundary.
+  if (guest_addr <= 0xFFFFFFF0U &&
+      memory_->shadow_page_table().LoadAddress(guest_addr).IsAllocated() &&
+      memory_->shadow_page_table().LoadAddress(guest_addr + 8U).IsAllocated()) {
+    const auto w0 = memory_->Read<std::uint32_t>(guest_addr + 0U);
+    const auto w1 = memory_->Read<std::uint32_t>(guest_addr + 4U);
+    const auto w2 = memory_->Read<std::uint32_t>(guest_addr + 8U);
+    if ((w0 & 0xFFFF8000U) == 0x38000000U && (w0 & 0x7FFFU) != 0U && w1 == 0x44000002U &&
+        w2 == 0x4E800020U) {
+      return hle_dispatcher_.CompileGuestSyscallStub(guest_addr, w0 & 0x7FFFU);
+    }
+  }
+
   // 2. Check loaded XEX2 module .pdata table for exact or enclosing function bounds if available.
   std::uint32_t end_addr = 0U;
   std::string module_name = "guest";

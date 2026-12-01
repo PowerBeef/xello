@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstdint>
 #include <memory>
@@ -301,6 +302,14 @@ void VdGetSystemCommandBuffer(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 
   if (mem != nullptr && mem->IsInitialized()) {
     if (out_ptr0 != 0U) {
+      // Xbox 360 VdGetSystemCommandBuffer populates a 0x94-byte system command/scaler block at p0.
+      // Zero the full 0x94-byte struct before writing the header pointer so retail d3d9.lib does
+      // not interpret uninitialized stack garbage at +0x08/+0x1C/+0x20..+0x90 as an active system
+      // overlay scaler override (which causes an infinite filter-tap convergence loop).
+      constexpr std::uint32_t system_cmd_block_size = 0x94U;
+      if (IsGuestRangeAccessible(*mem, out_ptr0, system_cmd_block_size, /*require_write=*/true)) {
+        mem->ZeroGuest(out_ptr0, system_cmd_block_size);
+      }
       mem->Write<std::uint32_t>(out_ptr0, cmd_buf);
     }
     if (out_ptr1 != 0U) {
@@ -351,27 +360,42 @@ void VdSwap(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   surface.width = display_mode.width;
   surface.height = display_mode.height;
 
+  // Retail Xbox 360 d3d9.lib ABI (verified live across retail XGD2/XGD3 titles):
+  //   r3  (arg 0): buffer_ptr            (64-dword writable primary command-buffer slot)
+  //   r4  (arg 1): fetch_ptr             (6-dword big-endian SQ_TEX frontbuffer fetch constant)
+  //   r5  (arg 2): unk2                  (system command buffer / device GPU pointer)
+  //   r6  (arg 3): unk3                  (swap filter/gamma parameter pointer)
+  //   r7  (arg 4): unk4                  (flags / reserved, 0)
+  //   r8  (arg 5): frontbuffer_ptr_ptr   (uint32_t* guest frontbuffer address)
+  //   r9  (arg 6): texture_format_ptr    (uint32_t* TextureFormat enum; legacy synthetic width_ptr)
+  //   r10 (arg 7): color_space_ptr       (uint32_t* color space; legacy synthetic height_ptr)
+  //   s8  (arg 8): width_ptr             (uint32_t* display width in pixels)
+  //   s9  (arg 9): height_ptr            (uint32_t* display height in pixels)
   bool has_fetch_dims = false;
   if (mem_ready && fetch_ptr != 0U &&
       IsGuestRangeAccessible(*mem, fetch_ptr, gpu::swap_fetch_constant_words * 4U,
                              /*require_write=*/false)) {
     gpu::TextureFetchConstant tex_fetch{};
+    bool any_nonzero = false;
     for (std::uint32_t i = 0U; i < gpu::swap_fetch_constant_words; ++i) {
       tex_fetch.words[i] = mem->Read<std::uint32_t>(fetch_ptr + (i * 4U));
+      any_nonzero = any_nonzero || (tex_fetch.words[i] != 0U);
     }
-    surface.fetch_words = tex_fetch.words;
-    surface.has_fetch = true;
+    if (any_nonzero) {
+      surface.fetch_words = tex_fetch.words;
+      surface.has_fetch = true;
 
-    const std::uint32_t fetch_base = tex_fetch.base_address();
-    if (fetch_base != 0U) {
-      surface.frontbuffer_ptr = fetch_base;
-    }
-    const std::uint32_t fetch_w = tex_fetch.width_2d();
-    const std::uint32_t fetch_h = tex_fetch.height_2d();
-    if (IsPlausibleSwapDimension(fetch_w) && IsPlausibleSwapDimension(fetch_h)) {
-      surface.width = fetch_w;
-      surface.height = fetch_h;
-      has_fetch_dims = true;
+      const std::uint32_t fetch_base = tex_fetch.base_address();
+      if (fetch_base != 0U) {
+        surface.frontbuffer_ptr = fetch_base;
+      }
+      const std::uint32_t fetch_w = tex_fetch.width_2d();
+      const std::uint32_t fetch_h = tex_fetch.height_2d();
+      if (IsPlausibleSwapDimension(fetch_w) && IsPlausibleSwapDimension(fetch_h)) {
+        surface.width = fetch_w;
+        surface.height = fetch_h;
+        has_fetch_dims = true;
+      }
     }
   }
 
@@ -379,15 +403,28 @@ void VdSwap(KernelState& ks, cpu::ppc::PPCContext& ctx) {
       IsGuestRangeAccessible(*mem, frontbuffer_ptr_ptr, sizeof(std::uint32_t),
                              /*require_write=*/false)) {
     const auto indirect_fb = mem->Read<std::uint32_t>(frontbuffer_ptr_ptr);
-    if (indirect_fb != 0U && surface.frontbuffer_ptr == 0U) {
-      surface.frontbuffer_ptr = indirect_fb;
+    if (indirect_fb != 0U) {
+      if (surface.frontbuffer_ptr == 0U) {
+        surface.frontbuffer_ptr = indirect_fb;
+      }
+      if (surface.has_fetch && (surface.fetch_words[1] & 0xFFFFF000U) == 0U) {
+        surface.fetch_words[1] =
+            (surface.fetch_words[1] & 0x00000FFFU) | (indirect_fb & 0xFFFFF000U);
+      }
+    }
+  }
+
+  if (mem_ready && surface.has_fetch && (surface.fetch_words[1] & 0x3FU) == 0U && arg6_ptr != 0U &&
+      IsGuestRangeAccessible(*mem, arg6_ptr, sizeof(std::uint32_t), /*require_write=*/false)) {
+    const auto fmt = mem->Read<std::uint32_t>(arg6_ptr);
+    if (fmt > 0U && fmt < 64U) {
+      surface.fetch_words[1] = (surface.fetch_words[1] & ~0x3FU) | fmt;
     }
   }
 
   if (mem_ready && !has_fetch_dims) {
-    // Support both synthetic callers passing (width_ptr, height_ptr) in args 6..7 and retail
-    // Xbox 360 d3d9.lib passing (texture_format_ptr, color_space_ptr, width_ptr, height_ptr)
-    // in args 6..9 by checking for plausible pixel dimensions.
+    // Prefer authentic retail stack args 8..9 (width_ptr, height_ptr) BEFORE legacy synthetic
+    // args 6..7 so retail texture_format_ptr / color_space_ptr are never mistaken for dimensions.
     const auto try_read_dims = [&](std::uint32_t w_ptr, std::uint32_t h_ptr) -> bool {
       if (w_ptr == 0U || h_ptr == 0U ||
           !IsGuestRangeAccessible(*mem, w_ptr, sizeof(std::uint32_t), false) ||
@@ -403,10 +440,10 @@ void VdSwap(KernelState& ks, cpu::ppc::PPCContext& ctx) {
       }
       return false;
     };
-    if (!try_read_dims(arg6_ptr, arg7_ptr)) {
-      const std::uint32_t arg8_ptr = ArgU32(*mem, ctx, 8U);
-      const std::uint32_t arg9_ptr = ArgU32(*mem, ctx, 9U);
-      (void)try_read_dims(arg8_ptr, arg9_ptr);
+    const std::uint32_t arg8_ptr = ArgU32(*mem, ctx, 8U);
+    const std::uint32_t arg9_ptr = ArgU32(*mem, ctx, 9U);
+    if (!try_read_dims(arg8_ptr, arg9_ptr)) {
+      (void)try_read_dims(arg6_ptr, arg7_ptr);
     }
   }
 
@@ -422,8 +459,8 @@ void VdSwap(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   }
 
   bool in_ring_buffer = false;
+  std::uint32_t buf_phys = 0U;
   if (rb_active && buffer_ptr != 0U) {
-    std::uint32_t buf_phys = 0U;
     if (NormalizeToPhysical(buffer_ptr, &buf_phys)) {
       in_ring_buffer = (buf_phys >= rb_phys_base) &&
                        (static_cast<std::uint64_t>(buf_phys) +
@@ -452,27 +489,24 @@ void VdSwap(KernelState& ks, cpu::ppc::PPCContext& ctx) {
       mem->Write<std::uint32_t>(buffer_ptr + (i * 4U), packet[i]);
     }
 
-    // Retail d3d9.lib reserves 64 dwords (256 B) of zeros at `buffer_ptr`. If the trailing 48
-    // dwords (+0x40..+0x100) are writable and all zero, pad them with PM4 Type-2 NOPs so the
-    // CommandProcessor does not execute 24 spurious Type-0 writes to register 0.
+    // Retail d3d9.lib always reserves a full 64-dword (256 B) VdSwap slot in its command buffer
+    // ring and does NOT re-zero the slot when the command buffer wraps and reuses prior-frame IB
+    // memory. Real Xbox 360 VdSwap overwrites all 64 dwords, so unconditionally NOP-fill the
+    // trailing 48 dwords (+0x40..+0xFC) to prevent stale prior-frame packets from desynchronizing
+    // the CommandProcessor before the post-swap fence packets at +0x100.
     constexpr std::uint32_t tail_offset_bytes = gpu::pm4_xe_swap_packet_dwords * 4U;
     constexpr std::uint32_t tail_dwords =
         retail_vd_swap_slot_dwords - gpu::pm4_xe_swap_packet_dwords;
     constexpr std::uint32_t tail_bytes = tail_dwords * 4U;
-    if (IsGuestRangeAccessible(*mem, buffer_ptr + tail_offset_bytes, tail_bytes,
-                               /*require_write=*/true)) {
-      bool tail_all_zero = true;
+    const bool tail_fits_ring =
+        !in_ring_buffer || (static_cast<std::uint64_t>(buf_phys) +
+                                static_cast<std::uint64_t>(retail_vd_swap_slot_dwords) * 4ULL <=
+                            static_cast<std::uint64_t>(rb_phys_base) + rb_size_bytes);
+    if (tail_fits_ring && IsGuestRangeAccessible(*mem, buffer_ptr + tail_offset_bytes, tail_bytes,
+                                                 /*require_write=*/true)) {
       for (std::uint32_t i = 0U; i < tail_dwords; ++i) {
-        if (mem->Read<std::uint32_t>(buffer_ptr + tail_offset_bytes + (i * 4U)) != 0U) {
-          tail_all_zero = false;
-          break;
-        }
-      }
-      if (tail_all_zero) {
-        for (std::uint32_t i = 0U; i < tail_dwords; ++i) {
-          mem->Write<std::uint32_t>(buffer_ptr + tail_offset_bytes + (i * 4U),
-                                    gpu::pm4_type2_nop_word);
-        }
+        mem->Write<std::uint32_t>(buffer_ptr + tail_offset_bytes + (i * 4U),
+                                  gpu::pm4_type2_nop_word);
       }
     }
 
@@ -525,13 +559,17 @@ void VdGetCurrentDisplayInformation(KernelState& ks, cpu::ppc::PPCContext& ctx) 
   const gpu::DisplayMode mode = QueryEffectiveDisplayMode(ks);
   constexpr std::uint32_t display_info_size = 0x58U;
   mem->ZeroGuest(display_info_ptr, display_info_size);
-  // Xbox 360 D3D_DISPLAY_INFO key offsets: frontbuffer width/height at +0x00/+0x02,
-  // display width/height at +0x44/+0x46.
+  // Xbox 360 VdGetCurrentDisplayInformation (0x58-byte display info struct):
+  //   +0x00 / +0x02 (uint16): frontbuffer width / height
+  //   +0x44 / +0x46 (uint16): display window X / Y origin (0, 0)
+  //   +0x48 / +0x4A (uint16): display window width / height (read by retail d3d9.lib scaler setup)
+  //   +0x56         (uint16): active display horizontal width (read alongside +0x48/+0x4A)
   mem->Write<std::uint16_t>(display_info_ptr + 0x00U, static_cast<std::uint16_t>(mode.width));
   mem->Write<std::uint16_t>(display_info_ptr + 0x02U, static_cast<std::uint16_t>(mode.height));
   mem->Write<std::uint32_t>(display_info_ptr + 0x04U, 0U);
-  mem->Write<std::uint16_t>(display_info_ptr + 0x44U, static_cast<std::uint16_t>(mode.width));
-  mem->Write<std::uint16_t>(display_info_ptr + 0x46U, static_cast<std::uint16_t>(mode.height));
+  mem->Write<std::uint16_t>(display_info_ptr + 0x48U, static_cast<std::uint16_t>(mode.width));
+  mem->Write<std::uint16_t>(display_info_ptr + 0x4AU, static_cast<std::uint16_t>(mode.height));
+  mem->Write<std::uint16_t>(display_info_ptr + 0x56U, static_cast<std::uint16_t>(mode.width));
   ReturnU32(ctx, 0U);
 }
 
@@ -586,14 +624,15 @@ void VdQueryVideoFlags(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 }
 
 void VdSetDisplayMode(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  // Xbox 360 VdSetDisplayMode(flags): retail d3d9.lib passes 0x40000000 (default HD mode) during
+  // presentation setup to commit/maintain the console's active display mode (720p by default), NOT
+  // to override the display resolution to 1920x1080. Only VdSetDisplayModeOverride changes WxH.
   const std::uint32_t mode_flags = ArgU32(ctx, 0U);
   if (gpu::IGraphicsSystem* gs = ks.graphics_system(); gs != nullptr) {
     gpu::DisplayMode mode = gs->GetCurrentDisplayMode();
-    if (mode_flags == 0x40000000U) {
-      mode.width = 1920U;
-      mode.height = 1080U;
-      mode.is_hi_def = true;
-      mode.is_widescreen = true;
+    if ((mode_flags & 0x00000002U) != 0U) {
+      // Bit 1 marks SD/480p-576p presentation hint; preserve existing dimensions.
+      mode.is_hi_def = (mode.height >= 720U);
     }
     gs->SetDisplayMode(mode);
   }
