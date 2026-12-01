@@ -1035,3 +1035,263 @@ TEST_CASE(
   }
   CHECK(ctx.vscr == 0U);
 }
+
+TEST_CASE("CPU-OPT-4: Tier-1 loop-aware FpcrMode emits 0 MRS/MSR FPCR inside multi-block VMX loops",
+          "[cpu][a64][hardening][cpu_opt4]") {
+  HardeningFixture fx;
+
+  auto enc_vx = [](std::uint32_t vd, std::uint32_t va, std::uint32_t vb,
+                   std::uint32_t xo) -> std::uint32_t {
+    return (4U << 26U) | (vd << 21U) | (va << 16U) | (vb << 11U) | (xo & 0x7FFU);
+  };
+  auto enc_va = [](std::uint32_t vd, std::uint32_t va, std::uint32_t vb, std::uint32_t vc,
+                   std::uint32_t xo) -> std::uint32_t {
+    return (4U << 26U) | (vd << 21U) | (va << 16U) | (vb << 11U) | (vc << 6U) | (xo & 0x3FU);
+  };
+  auto enc_fmul = [](std::uint32_t fd, std::uint32_t fa, std::uint32_t fc) -> std::uint32_t {
+    return (63U << 26U) | (fd << 21U) | (fa << 16U) | (fc << 6U) | (25U << 1U);
+  };
+
+  auto decode_branch_rel_words = [](std::uint32_t w) -> std::int32_t {
+    if ((w & 0xFC000000U) == 0x14000000U) {  // B imm26
+      const std::uint32_t raw = w & 0x03FFFFFFU;
+      return static_cast<std::int32_t>(raw << 6U) >> 6;
+    }
+    if ((w & 0xFF000010U) == 0x54000000U || (w & 0x7E000000U) == 0x34000000U) {  // B.cond / CB(N)Z
+      const std::uint32_t raw = (w >> 5U) & 0x7FFFFU;
+      return static_cast<std::int32_t>(raw << 13U) >> 13;
+    }
+    if ((w & 0x7E000000U) == 0x36000000U) {  // TB(N)Z
+      const std::uint32_t raw = (w >> 5U) & 0x3FFFU;
+      return static_cast<std::int32_t>(raw << 18U) >> 18;
+    }
+    return 0;
+  };
+  auto is_mrs_fpcr = [](std::uint32_t w) noexcept { return (w & 0xFFFFFFE0U) == 0xD53B4400U; };
+  auto is_msr_fpcr = [](std::uint32_t w) noexcept { return (w & 0xFFFFFFE0U) == 0xD51B4400U; };
+
+  // Multi-block pure-VMX128 loop with early-exit preheader (leaving preheader in kScalar!),
+  // diamond control flow inside the loop body (vaddfp + vmaddfp vs vrefp), and scalar IEEE fmul
+  // epilogue after the loop:
+  //   0x00: cmpwi   cr0, r3, 0        (preheader)
+  //   0x04: ble     +0x2C -> 0x30     (early exit when count <= 0)
+  //   0x08: mtctr   r3                (preheader still in kScalar!)
+  //   0x0C: vaddfp  v3, v3, v1        (LoopHeader: accum += step)
+  //   0x10: andi.   r6, r4, 1         (diamond predicate inside loop)
+  //   0x14: beq     +0x0C -> 0x20
+  //   0x18: vmaddfp v4, v5, v6, v2    (LoopArmA: denorm FLT_MIN*0.5 -> 0 under NJ=1)
+  //   0x1C: b       +0x08 -> 0x24
+  //   0x20: vrefp   v7, v8            (LoopArmB: 1/4.0 = 0.25 with FEAT_RPRES AH=1)
+  //   0x24: addi    r4, r4, 1         (LoopLatch)
+  //   0x28: bdnz    -0x1C -> 0x0C     (back-edge to LoopHeader!)
+  //   0x2C: fmul    f3, f1, f2        (Exit: MUST restore kScalar so IEEE subnormal survives!)
+  //   0x30: blr
+  const std::array<std::uint32_t, 13> code = {
+      EncD(11U, 0U, 3U, 0),                                     // 0x00: cmpwi cr0, r3, 0
+      EncBc(4U, 1U, 0x2C),                                      // 0x04: ble cr0, +0x2C -> 0x30
+      (31U << 26U) | (3U << 21U) | (9U << 16U) | (467U << 1U),  // 0x08: mtctr r3
+      enc_vx(3U, 3U, 1U, 10U),                                  // 0x0C: vaddfp v3, v3, v1
+      EncD(28U, 4U, 6U, 1),                                     // 0x10: andi. r6, r4, 1
+      EncBc(12U, 2U, 0x0C),                                     // 0x14: beq cr0, +0x0C -> 0x20
+      enc_va(4U, 5U, 2U, 6U, 46U),                              // 0x18: vmaddfp v4, v5, v6, v2
+      (18U << 26U) | 0x08U,                                     // 0x1C: b +0x08 -> 0x24
+      enc_vx(7U, 0U, 8U, 266U),                                 // 0x20: vrefp v7, v8
+      EncD(14U, 4U, 4U, 1),                                     // 0x24: addi r4, r4, 1
+      EncBc(16U, 0U, -0x1C),                                    // 0x28: bdnz -0x1C -> 0x0C
+      enc_fmul(3U, 1U, 2U),                                     // 0x2C: fmul f3, f1, f2
+      k_ppc_blr,                                                // 0x30: blr
+  };
+
+  constexpr std::uint32_t k_pc = 0x82184000U;
+  HIRBuilder builder;
+  PpcFrontendOptions fe_opts{};
+  fe_opts.optimize = true;
+  fe_opts.validate_hir = true;
+  const PpcTranslateResult tr =
+      PpcFrontend::TranslateInstructionSlice(code, k_pc, builder, fe_opts);
+  REQUIRE(tr.ok);
+
+  const A64CompileResult cr = fx.backend.CompileHIR(builder.Module(), k_pc, "cpu_opt4_loop");
+  REQUIRE(cr.ok);
+  REQUIRE(cr.host_code != nullptr);
+  REQUIRE(cr.host_code_bytes > 0U);
+
+  const std::span<const std::uint32_t> words{reinterpret_cast<const std::uint32_t*>(cr.host_code),
+                                             cr.host_code_bytes / sizeof(std::uint32_t)};
+
+  // Locate the compiled backward branch of the loop and verify 0 MRS/MSR FPCR inside the loop!
+  bool found_back_edge = false;
+  std::size_t total_msr_fpcr = 0U;
+  for (std::size_t i = 0U; i < words.size(); ++i) {
+    if (is_msr_fpcr(words[i])) {
+      ++total_msr_fpcr;
+    }
+    const std::int32_t rel = decode_branch_rel_words(words[i]);
+    if (rel < 0) {
+      found_back_edge = true;
+      const auto hdr_idx = static_cast<std::size_t>(static_cast<std::ptrdiff_t>(i) + rel);
+      REQUIRE(hdr_idx < i);
+      std::size_t loop_mrs = 0U;
+      std::size_t loop_msr = 0U;
+      for (std::size_t k = hdr_idx; k <= i; ++k) {
+        if (is_mrs_fpcr(words[k])) {
+          ++loop_mrs;
+        }
+        if (is_msr_fpcr(words[k])) {
+          ++loop_msr;
+        }
+      }
+      CHECK(loop_mrs == 0U);
+      CHECK(loop_msr == 0U);
+    }
+  }
+  REQUIRE(found_back_edge);
+  // Exactly 2 MSR FPCR sites in the entire function: 1 preheader kVmx sync + 1 post-loop kScalar!
+  CHECK(total_msr_fpcr == 2U);
+
+  // Execute 8 iterations under VSCR.NJ=1 + IEEE scalar FPSCR and verify numerical exactness!
+  const std::uint64_t host_fpcr_before = PPCFPSCR::ReadHostFpcr();
+  PPCContext ctx = fx.MakeCtx();
+  ctx.r[3] = 8ULL;
+  ctx.r[4] = 0ULL;
+  ctx.fpscr = 0U;
+  ctx.vscr = vscr_non_java_mask;
+  ctx.f[1] = std::numeric_limits<double>::min();
+  ctx.f[2] = 0.5;
+  for (int i = 0; i < 4; ++i) {
+    ctx.v[1].f32[i] = 1.5F;
+    ctx.v[2].f32[i] = 0.0F;
+    ctx.v[3].f32[i] = 2.0F;
+    ctx.v[4].u32[i] = 0xDEADBEEFU;
+    ctx.v[5].f32[i] = std::numeric_limits<float>::min();
+    ctx.v[6].f32[i] = 0.5F;
+    ctx.v[8].f32[i] = 4.0F;
+  }
+
+  REQUIRE(fx.backend.Execute(&ctx, k_pc));
+  CHECK(PPCFPSCR::ReadHostFpcr() == host_fpcr_before);
+
+  const auto expected_subnormal =
+      std::bit_cast<std::uint64_t>(std::numeric_limits<double>::min() * 0.5);
+  CHECK(std::bit_cast<std::uint64_t>(ctx.f[3]) == expected_subnormal);
+  for (int i = 0; i < 4; ++i) {
+    CHECK(ctx.v[3].f32[i] == 14.0F);                              // 2.0 + 8 * 1.5
+    CHECK(ctx.v[4].u32[i] == 0U);                                 // flushed to 0 under VSCR.NJ=1
+    CHECK(std::abs(ctx.v[7].f32[i] - 0.25F) < (1.0F / 2048.0F));  // 12-bit FEAT_RPRES accuracy
+  }
+
+  // Also verify early-exit (r3 == 0) skips the loop cleanly without corrupting host/scalar FPCR.
+  PPCContext early_ctx = fx.MakeCtx();
+  early_ctx.r[3] = 0ULL;
+  early_ctx.fpscr = static_cast<std::uint32_t>(PpcRoundingMode::kTowardZero);
+  early_ctx.vscr = vscr_non_java_mask;
+  REQUIRE(fx.backend.Execute(&early_ctx, k_pc));
+  CHECK(PPCFPSCR::ReadHostFpcr() == host_fpcr_before);
+
+  // Sub-case 2: Single-block EntryBlock-rooted VMX128 loop (`pre_switch_function_entry_to_vmx`)!
+  {
+    const std::array<std::uint32_t, 3> entry_loop_fixed = {
+        enc_vx(3U, 3U, 1U, 10U),
+        EncBc(16U, 0U, -4),
+        k_ppc_blr,
+    };
+    constexpr std::uint32_t k_entry_loop_pc = 0x82185000U;
+    HIRBuilder b2;
+    REQUIRE(
+        PpcFrontend::TranslateInstructionSlice(entry_loop_fixed, k_entry_loop_pc, b2, fe_opts).ok);
+    const A64CompileResult cr2 =
+        fx.backend.CompileHIR(b2.Module(), k_entry_loop_pc, "cpu_opt4_entry_loop");
+    REQUIRE(cr2.ok);
+    const std::span<const std::uint32_t> w2{reinterpret_cast<const std::uint32_t*>(cr2.host_code),
+                                            cr2.host_code_bytes / sizeof(std::uint32_t)};
+    bool saw_back = false;
+    for (std::size_t i = 0U; i < w2.size(); ++i) {
+      const std::int32_t rel = decode_branch_rel_words(w2[i]);
+      if (rel < 0) {
+        saw_back = true;
+        const auto hdr = static_cast<std::size_t>(static_cast<std::ptrdiff_t>(i) + rel);
+        for (std::size_t k = hdr; k <= i; ++k) {
+          CHECK(!is_mrs_fpcr(w2[k]));
+          CHECK(!is_msr_fpcr(w2[k]));
+        }
+      }
+    }
+    REQUIRE(saw_back);
+    PPCContext c2 = fx.MakeCtx();
+    c2.ctr = 5ULL;
+    c2.vscr = vscr_non_java_mask;
+    for (int i = 0; i < 4; ++i) {
+      c2.v[1].f32[i] = 2.0F;
+      c2.v[3].f32[i] = 1.0F;
+    }
+    REQUIRE(fx.backend.Execute(&c2, k_entry_loop_pc));
+    for (int i = 0; i < 4; ++i) {
+      CHECK(c2.v[3].f32[i] == 11.0F);
+    }
+  }
+
+  // Sub-case 3: Conditional-branch entry into a VMX128 loop (`vmx_entry_stub_labels_` trampoline)!
+  //   0x00: mtctr  r3
+  //   0x04: cmpwi  cr0, r3, 0
+  //   0x08: bgt    +0x0C -> 0x14 (conditional jump from kScalar directly into VMX loop header!)
+  //   0x0C: fmul   f3, f1, f2    (not-taken fallthrough stays in kScalar!)
+  //   0x10: blr
+  //   0x14: vaddfp v3, v3, v1    (VMX loop header)
+  //   0x18: bdnz   -4 -> 0x14
+  //   0x1C: fmul   f3, f1, f2
+  //   0x20: blr
+  {
+    const std::array<std::uint32_t, 9> cond_entry_loop = {
+        (31U << 26U) | (3U << 21U) | (9U << 16U) | (467U << 1U),  // 0x00: mtctr r3
+        EncD(11U, 0U, 3U, 0),                                     // 0x04: cmpwi cr0, r3, 0
+        EncBc(12U, 1U, 0x0C),                                     // 0x08: bgt cr0, +0x0C -> 0x14
+        enc_fmul(3U, 1U, 2U),                                     // 0x0C: fmul f3, f1, f2
+        k_ppc_blr,                                                // 0x10: blr
+        enc_vx(3U, 3U, 1U, 10U),                                  // 0x14: vaddfp v3, v3, v1
+        EncBc(16U, 0U, -4),                                       // 0x18: bdnz -4 -> 0x14
+        enc_fmul(3U, 1U, 2U),                                     // 0x1C: fmul f3, f1, f2
+        k_ppc_blr,                                                // 0x20: blr
+    };
+    constexpr std::uint32_t k_cond_loop_pc = 0x82186000U;
+    HIRBuilder b3;
+    REQUIRE(
+        PpcFrontend::TranslateInstructionSlice(cond_entry_loop, k_cond_loop_pc, b3, fe_opts).ok);
+    const A64CompileResult cr3 =
+        fx.backend.CompileHIR(b3.Module(), k_cond_loop_pc, "cpu_opt4_cond_entry_loop");
+    REQUIRE(cr3.ok);
+    const std::span<const std::uint32_t> w3{reinterpret_cast<const std::uint32_t*>(cr3.host_code),
+                                            cr3.host_code_bytes / sizeof(std::uint32_t)};
+    // Loop back-edge at 0x18 must have 0 MRS/MSR FPCR inside its loop body!
+    // (Note: the out-of-line stub jumps backward to 0x14 too, so check the smaller self-loop span!)
+    bool saw_inner_loop = false;
+    for (std::size_t i = 0U; i < w3.size(); ++i) {
+      const std::int32_t rel = decode_branch_rel_words(w3[i]);
+      if (rel < 0 && rel >= -16) {
+        saw_inner_loop = true;
+        const auto hdr = static_cast<std::size_t>(static_cast<std::ptrdiff_t>(i) + rel);
+        for (std::size_t k = hdr; k <= i; ++k) {
+          CHECK(!is_mrs_fpcr(w3[k]));
+          CHECK(!is_msr_fpcr(w3[k]));
+        }
+      }
+    }
+    REQUIRE(saw_inner_loop);
+
+    for (const std::uint64_t n : {0ULL, 6ULL}) {
+      PPCContext c3 = fx.MakeCtx();
+      c3.r[3] = n;
+      c3.vscr = vscr_non_java_mask;
+      c3.f[1] = std::numeric_limits<double>::min();
+      c3.f[2] = 0.5;
+      for (int i = 0; i < 4; ++i) {
+        c3.v[1].f32[i] = 3.0F;
+        c3.v[3].f32[i] = 1.0F;
+      }
+      REQUIRE(fx.backend.Execute(&c3, k_cond_loop_pc));
+      CHECK(std::bit_cast<std::uint64_t>(c3.f[3]) == expected_subnormal);
+      for (int i = 0; i < 4; ++i) {
+        CHECK(c3.v[3].f32[i] == (1.0F + static_cast<float>(n) * 3.0F));
+      }
+    }
+  }
+}

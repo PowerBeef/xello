@@ -41,6 +41,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -4412,4 +4413,248 @@ TEST_CASE(
     CHECK(fx.ks.title_exit_code() == 0x77U);
     fx.ks.UnregisterThread(thr->thread_id());
   }
+}
+
+TEST_CASE(
+    "P1-5 & P1-6: VdRegisterGraphicsNotification VBlank/trampoline delivery, strict IRQL + "
+    "critical-region APC gating, KernelRoutine+NormalRoutine, KDPC.inserted, and 0xE0000000 "
+    "MmGetPhysicalAddress round-trip",
+    "[kernel][xboxkrnl][hardening]") {
+  XboxkrnlFixture fx(/*init_backend=*/true);
+
+  const std::uint32_t code_va =
+      fx.mem.AllocateVirtual(0x8000U, 0x4000U, xello::memory::PageAccess::kExecuteReadWrite);
+  REQUIRE(code_va != 0U);
+
+  // 1. VdRegisterGraphicsNotification + VdCallGraphicsNotificationRoutines + VBlank delivery:
+  //    Callback(r3=source, r4=context): writes r3 -> out+0, r4 -> out+4, increments *(out+8).
+  {
+    const std::uint32_t notif_code_va = code_va;
+    const std::uint32_t out_va = fx.scratch + 0x1000U;
+    fx.mem.ZeroGuest(out_va, 16U);
+
+    const std::array<std::uint32_t, 8> notif_prog = {
+        PpcAddis(7U, 0U, static_cast<std::int16_t>(out_va >> 16U)),
+        PpcOri(7U, 7U, static_cast<std::uint16_t>(out_va & 0xFFFFU)),
+        PpcStw(3U, 7U, 0),
+        PpcStw(4U, 7U, 4),
+        PpcLwz(8U, 7U, 8),
+        PpcAddi(8U, 8U, 1),
+        PpcStw(8U, 7U, 8),
+        ppc_blr,
+    };
+    WriteGuestWords(fx.mem, notif_code_va, notif_prog);
+
+    const std::uint32_t reg_ctx_va = fx.scratch + 0x1040U;
+    auto ctx = fx.MakeCtx({notif_code_va, reg_ctx_va});
+    VdRegisterGraphicsNotification(fx.ks, ctx);
+
+    // (a) Non-XThread host invocation of VdCallGraphicsNotificationRoutines trampolines cleanly
+    //     onto DpcDispatcher's XHostThread with authentic (source, args_ptr).
+    const std::uint32_t call_args_va = fx.scratch + 0x1080U;
+    ctx = fx.MakeCtx({9U, call_args_va});
+    VdCallGraphicsNotificationRoutines(fx.ks, ctx);
+    CHECK(fx.mem.Read<std::uint32_t>(out_va + 0U) == 9U);
+    CHECK(fx.mem.Read<std::uint32_t>(out_va + 4U) == call_args_va);
+    CHECK(fx.mem.Read<std::uint32_t>(out_va + 8U) == 1U);
+
+    // (b) Live VBlank interrupt (even WITHOUT VdSetGraphicsInterruptCallback!) invokes the
+    //     registered notification routine on XHostThread with (source=0, context=reg_ctx_va).
+    fx.gpu.TriggerVBlank();
+    for (int i = 0; i < 200 && fx.mem.Read<std::uint32_t>(out_va + 8U) < 2U; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    CHECK(fx.mem.Read<std::uint32_t>(out_va + 0U) == xello::gpu::vblank_interrupt_source);
+    CHECK(fx.mem.Read<std::uint32_t>(out_va + 4U) == reg_ctx_va);
+    CHECK(fx.mem.Read<std::uint32_t>(out_va + 8U) == 2U);
+
+    // (c) Unregister (arg1 = 0) stops both VdCallGraphicsNotificationRoutines and VBlank delivery.
+    ctx = fx.MakeCtx({notif_code_va, 0U});
+    VdRegisterGraphicsNotification(fx.ks, ctx);
+    ctx = fx.MakeCtx({1U, call_args_va});
+    VdCallGraphicsNotificationRoutines(fx.ks, ctx);
+    fx.gpu.TriggerVBlank();
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    CHECK(fx.mem.Read<std::uint32_t>(out_va + 8U) == 2U);
+  }
+
+  // 2. Strict APC gating on IRQL == 0 && critical_region_depth == 0, KernelRoutine+NormalRoutine,
+  //    KernelMode vs UserMode APCs, and atomic KeRemoveQueueApc:
+  {
+    const std::uint32_t kernel_apc_code_va = code_va + 0x200U;
+    const std::uint32_t normal_apc_code_va = code_va + 0x300U;
+    const std::uint32_t apc_log_va = fx.scratch + 0x1100U;
+    fx.mem.ZeroGuest(apc_log_va, 32U);
+
+    // KernelRoutine(r3=Apc, r4=&NormalRoutine, r5=&NormalContext, r6=&SysArg1, r7=&SysArg2):
+    //   Reads KPCR->current_irql (`lbz r9, 0x10B(r13)` = opcode 34) -> stores at apc_log_va + 0;
+    //   Rewrites *NormalContext (`stw r10, 0(r5)`) to 0xCAFE1234 -> increments *(apc_log_va + 4).
+    constexpr std::uint32_t k_lbz_r9_kpcr_irql =
+        (34U << 26U) | (9U << 21U) | (13U << 16U) | 0x010BU;
+    const std::array<std::uint32_t, 10> kernel_routine_prog = {
+        PpcAddis(8U, 0U, static_cast<std::int16_t>(apc_log_va >> 16U)),
+        PpcOri(8U, 8U, static_cast<std::uint16_t>(apc_log_va & 0xFFFFU)),
+        k_lbz_r9_kpcr_irql,
+        PpcStw(9U, 8U, 0),
+        PpcAddis(10U, 0U, static_cast<std::int16_t>(0xCAFEU)),
+        PpcOri(10U, 10U, 0x1234U),
+        PpcStw(10U, 5U, 0),  // *NormalContext = 0xCAFE1234
+        PpcLwz(11U, 8U, 4),
+        PpcAddi(11U, 11U, 1),
+        PpcStw(11U, 8U, 4),
+    };
+    WriteGuestWords(fx.mem, kernel_apc_code_va, kernel_routine_prog);
+    fx.mem.Write<std::uint32_t>(
+        kernel_apc_code_va + static_cast<std::uint32_t>(kernel_routine_prog.size() * 4U), ppc_blr);
+
+    // NormalRoutine(r3=NormalContext, r4=SysArg1, r5=SysArg2):
+    //   Reads KPCR->current_irql -> apc_log_va + 8; stores r3 -> +12, r4 -> +16, r5 -> +20.
+    const std::array<std::uint32_t, 8> normal_routine_prog = {
+        PpcAddis(8U, 0U, static_cast<std::int16_t>(apc_log_va >> 16U)),
+        PpcOri(8U, 8U, static_cast<std::uint16_t>(apc_log_va & 0xFFFFU)),
+        k_lbz_r9_kpcr_irql,
+        PpcStw(9U, 8U, 8),
+        PpcStw(3U, 8U, 12),
+        PpcStw(4U, 8U, 16),
+        PpcStw(5U, 8U, 20),
+        ppc_blr,
+    };
+    WriteGuestWords(fx.mem, normal_apc_code_va, normal_routine_prog);
+
+    auto apc_worker = MakeObject<XHostThread>(
+        &fx.ks, "test-apc-irql-gating", [&](XHostThread& self) -> std::uint32_t {
+          const std::uint32_t user_apc_va = fx.scratch + 0x1200U;
+          const std::uint32_t kern_apc_va = fx.scratch + 0x1240U;
+
+          // Initialize a UserMode KAPC (apc_mode = 1) with both KernelRoutine and NormalRoutine.
+          auto ctx = fx.MakeCtx({user_apc_va, self.kthread_guest_addr(), kernel_apc_code_va, 0U,
+                                 normal_apc_code_va, 1U, 0x11112222U});
+          KeInitializeApc(fx.ks, ctx);
+          ctx = fx.MakeCtx({user_apc_va, 0xAAAA0001U, 0xBBBB0002U, 0U});
+          KeInsertQueueApc(fx.ks, ctx);
+          CHECK(ctx.r[3] == 1ULL);
+
+          // Duplicate insert while enqueued MUST fail with FALSE (0).
+          ctx = fx.MakeCtx({user_apc_va, 0xDEADU, 0xBEEFU, 0U});
+          KeInsertQueueApc(fx.ks, ctx);
+          CHECK(ctx.r[3] == 0ULL);
+
+          // Non-alertable DelayExecution(false, 0) at IRQL == 0 must NOT deliver a UserMode APC!
+          CHECK(self.DelayExecution(/*alertable=*/false, 0) == x_status_success);
+          CHECK(fx.mem.Read<std::uint32_t>(apc_log_va + 4U) == 0U);
+
+          // Raise IRQL to DISPATCH_LEVEL (2): alertable DelayExecution MUST NOT deliver APCs!
+          ctx = fx.MakeCtx({2U});
+          KfRaiseIrql(fx.ks, ctx);
+          CHECK(self.CurrentIrql() == 2U);
+          CHECK(self.AreApcsDisabled());
+          CHECK(self.DelayExecution(/*alertable=*/true, 0) == x_status_success);
+          CHECK(fx.mem.Read<std::uint32_t>(apc_log_va + 4U) == 0U);
+
+          // Lower IRQL back to PASSIVE_LEVEL (0), enter critical region: still gated!
+          ctx = fx.MakeCtx({0U});
+          KfLowerIrql(fx.ks, ctx);
+          CHECK(self.CurrentIrql() == 0U);
+          ctx = fx.MakeCtx({});
+          KeEnterCriticalRegion(fx.ks, ctx);
+          CHECK(self.AreApcsDisabled());
+          CHECK(self.DelayExecution(/*alertable=*/true, 0) == x_status_success);
+          CHECK(fx.mem.Read<std::uint32_t>(apc_log_va + 4U) == 0U);
+
+          // Leave critical region -> UserMode APC still waits for an alertable wait!
+          ctx = fx.MakeCtx({});
+          KeLeaveCriticalRegion(fx.ks, ctx);
+          CHECK_FALSE(self.AreApcsDisabled());
+          CHECK(fx.mem.Read<std::uint32_t>(apc_log_va + 4U) == 0U);
+
+          // Alertable wait at IRQL == 0 && critical_region_depth == 0 delivers KernelRoutine
+          // (at IRQL 1, mutating *NormalContext -> 0xCAFE1234) then NormalRoutine (at IRQL 0)!
+          CHECK(self.DelayExecution(/*alertable=*/true, 0) == x_status_user_apc);
+          CHECK(fx.mem.Read<std::uint32_t>(apc_log_va + 0U) == 1U);  // KernelRoutine IRQL == 1
+          CHECK(fx.mem.Read<std::uint32_t>(apc_log_va + 4U) == 1U);
+          CHECK(fx.mem.Read<std::uint32_t>(apc_log_va + 8U) == 0U);  // NormalRoutine IRQL == 0
+          CHECK(fx.mem.Read<std::uint32_t>(apc_log_va + 12U) == 0xCAFE1234U);
+          CHECK(fx.mem.Read<std::uint32_t>(apc_log_va + 16U) == 0xAAAA0001U);
+          CHECK(fx.mem.Read<std::uint32_t>(apc_log_va + 20U) == 0xBBBB0002U);
+
+          // KernelMode KAPC (apc_mode = 0) queued while at IRQL == 2 is held until KfLowerIrql(0),
+          // then drains automatically upon lowering IRQL to 0 without needing an alertable wait!
+          ctx = fx.MakeCtx({2U});
+          KfRaiseIrql(fx.ks, ctx);
+          ctx = fx.MakeCtx(
+              {kern_apc_va, self.kthread_guest_addr(), kernel_apc_code_va, 0U, 0U, 0U, 0U});
+          KeInitializeApc(fx.ks, ctx);
+          ctx = fx.MakeCtx({kern_apc_va, 1U, 2U, 0U});
+          KeInsertQueueApc(fx.ks, ctx);
+          CHECK(ctx.r[3] == 1ULL);
+          CHECK(fx.mem.Read<std::uint32_t>(apc_log_va + 4U) == 1U);  // still gated at IRQL 2
+
+          // Remove then re-insert while gated at IRQL 2 to verify KeRemoveQueueApc round-trip.
+          ctx = fx.MakeCtx({kern_apc_va});
+          KeRemoveQueueApc(fx.ks, ctx);
+          CHECK(ctx.r[3] == 1ULL);
+          CHECK(fx.mem.Read<std::uint8_t>(kern_apc_va + offsetof(GuestKeApc, enqueued)) == 0U);
+          ctx = fx.MakeCtx({kern_apc_va, 3U, 4U, 0U});
+          KeInsertQueueApc(fx.ks, ctx);
+          CHECK(ctx.r[3] == 1ULL);
+
+          // Lowering IRQL to 0 immediately drains the pending KernelMode APC!
+          ctx = fx.MakeCtx({0U});
+          KfLowerIrql(fx.ks, ctx);
+          CHECK(fx.mem.Read<std::uint32_t>(apc_log_va + 4U) == 2U);
+          CHECK(fx.mem.Read<std::uint8_t>(kern_apc_va + offsetof(GuestKeApc, enqueued)) == 0U);
+          return 0U;
+        });
+    REQUIRE(apc_worker->Create(/*register_in_kernel=*/true));
+    apc_worker->Join();
+    fx.ks.UnregisterThread(apc_worker->thread_id());
+  }
+
+  // 3. MmAllocatePhysicalMemoryEx (0xE0000000 4 KiB mirror, both unconstrained and range-bounded
+  //    with 64 KiB alignment) + MmGetPhysicalAddress + live JIT load/store byte-exact round-trip:
+  {
+    const std::uint32_t rw_code_va = code_va + 0x500U;
+    // Guest function(r3=va, r4=val): `stw r4, 0(r3); lwz r3, 0(r3); blr`.
+    const std::array<std::uint32_t, 3> rw_prog = {
+        PpcStw(4U, 3U, 0),
+        PpcLwz(3U, 3U, 0),
+        ppc_blr,
+    };
+    WriteGuestWords(fx.mem, rw_code_va, rw_prog);
+
+    for (const std::uint32_t max_phys : {0xFFFFFFFFU, 0x0FFFFFFFU}) {
+      auto ctx =
+          fx.MakeCtx({0U, 0x4000U, x_page_readwrite | x_page_writecombine, 0U, max_phys, 0x8000U});
+      MmAllocatePhysicalMemoryEx(fx.ks, ctx);
+      const auto va_e = static_cast<std::uint32_t>(ctx.r[3]);
+      REQUIRE(va_e >= 0xE0000000U);
+      CHECK((va_e & 0x7FFFU) == 0U);  // 32 KiB aligned in guest VA space!
+
+      ctx = fx.MakeCtx({va_e});
+      MmGetPhysicalAddress(fx.ks, ctx);
+      const auto phys_addr = static_cast<std::uint32_t>(ctx.r[3]);
+      CHECK(phys_addr == ((va_e + 0x1000U) & 0x1FFFFFFFU));
+
+      // Write 0x5A6B7C8D through live A64 JIT `0xE0000000` translation (`+0x1000` offset) and
+      // verify `physical_ram_backing_rw + phys_addr` holds the exact big-endian bytes!
+      auto probe = MakeObject<XHostThread>(
+          &fx.ks, "test-phys-e-mirror", [&](XHostThread& self) -> std::uint32_t {
+            const std::uint64_t echoed = self.ExecuteGuestCallback(rw_code_va, va_e, 0x5A6B7C8DU);
+            CHECK(static_cast<std::uint32_t>(echoed) == 0x5A6B7C8DU);
+            return 0U;
+          });
+      REQUIRE(probe->Create(/*register_in_kernel=*/false));
+      probe->Join();
+      probe->CleanupGuestResources();
+
+      const auto raw_be = *reinterpret_cast<const xello::base::be<std::uint32_t>*>(
+          fx.mem.physical_ram_backing_rw() + phys_addr);
+      CHECK(raw_be.Value() == 0x5A6B7C8DU);
+
+      ctx = fx.MakeCtx({0U, va_e});
+      MmFreePhysicalMemory(fx.ks, ctx);
+    }
+  }
+
+  (void)fx.mem.Deallocate(code_va);
 }

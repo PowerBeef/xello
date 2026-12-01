@@ -13,6 +13,7 @@
 #include "xello/base/version.h"
 #include "xello/cpu/a64/a64_backend.h"
 #include "xello/cpu/a64/a64_code_cache.h"
+#include "xello/cpu/a64/a64_cpu_features.h"
 #include "xello/cpu/aot/aot_cache_manager.h"
 #include "xello/cpu/aot/aot_compiler.h"
 #include "xello/cpu/aot/aot_format.h"
@@ -223,7 +224,9 @@ void PrintVersion() {
 void PrintHostInfo() {
   const auto& info = xello::base::VersionInfo();
   const auto host = xello::base::QueryHostTelemetry();
+  const auto& cpu_feat = xello::cpu::a64::A64CpuFeatures::DetectHost();
   const auto gpu = xello::gpu::metal4::ProbeMetal4Capabilities();
+  const auto preset = xello::runtime::RecommendHostTierDefaults();
   const std::uint64_t memory_gib = host.memory_size_bytes / (1024ULL * 1024ULL * 1024ULL);
 
   const std::string_view metal_device_name =
@@ -242,7 +245,7 @@ void PrintHostInfo() {
             << " CRC32=" << (host.has_feat_crc32 ? 1 : 0)
             << " FRINTTS=" << (host.has_feat_frintts ? 1 : 0)
             << " AFP=" << (host.has_feat_afp ? 1 : 0) << " CSSC=" << (host.has_feat_cssc ? 1 : 0)
-            << "\n"
+            << " RPRES=" << (cpu_feat.feat_rpres ? 1 : 0) << "\n"
             << "  MAP_JIT W^X:    " << (host.jit_write_protect_supported ? "supported" : "no")
             << "\n"
             << "  Metal Device:   " << metal_device_name << "\n"
@@ -251,6 +254,11 @@ void PrintHostInfo() {
             << " Apple11=" << (gpu.supports_apple11 ? 1 : 0)
             << " Metal4=" << (gpu.supports_metal4 ? 1 : 0)
             << " MetalFX4=" << (gpu.supports_metalfx4 ? 1 : 0) << "\n"
+            << "  SoC Auto-Tier:  " << xello::runtime::ToString(preset.tier)
+            << " (upscaler=" << preset.upscaler << ", target_fps=" << preset.target_fps
+            << ", aot_threads=" << preset.background_aot_threads
+            << ", mtl4_threads=" << preset.mtl4_compiler_threads
+            << ", tex_cache=" << preset.texture_cache_budget_mib << " MiB)\n"
             << "  Modules (" << info.module_count << "):";
 
   for (const std::string_view name : xello::runtime::Emulator::LinkedModules()) {
@@ -282,8 +290,8 @@ void PrintUsage() {
          "[--playtest-ref-spec=<path.reference.toml>]\n"
       << "             [--playtest-out=<dir>] [--playtest-golden-dir=<dir>]\n"
       << "             [--playtest-max-ms=8000] [--playtest-gpu=metal4|null]\n"
-      << "             [--playtest-capture-gputrace-on-error] [--smoke|--full]\n"
-      << "             [--report-json <path>]\n"
+      << "             [--playtest-ab-tier-a] [--playtest-capture-gputrace-on-error]\n"
+      << "             [--smoke|--full] [--report-json <path>]\n"
       << "  xello-cli --system-update-dir <dir> "
          "--stage=<vfs-xex|ppc-scan|kernel-boot|shader-sweep|frame-capture|audio-soak|"
          "gpu-accuracy|full-soak|playtest>\n"
@@ -2561,11 +2569,47 @@ void PrintBootReportSummary(std::string_view label, const xello::runtime::BootRe
   std::cout << "\n";
 }
 
+[[nodiscard]] bool IsValidGpuBackendArg(std::string_view value) noexcept {
+  return EqualsIgnoreCaseAscii(value, "null") || EqualsIgnoreCaseAscii(value, "metal4") ||
+         EqualsIgnoreCaseAscii(value, "metal");
+}
+
 [[nodiscard]] xello::runtime::GpuBackendKind ParseGpuBackend(std::string_view value) noexcept {
   if (EqualsIgnoreCaseAscii(value, "metal4") || EqualsIgnoreCaseAscii(value, "metal")) {
     return xello::runtime::GpuBackendKind::kMetal4;
   }
   return xello::runtime::GpuBackendKind::kNull;
+}
+
+[[nodiscard]] bool VerifyLiveMetal4ForExplicitCliFlag(std::string_view flag_label) {
+  const auto caps = xello::gpu::metal4::ProbeMetal4Capabilities();
+  if (caps.MeetsMinimumFloor()) {
+    return true;
+  }
+  std::cerr << "xello-cli: " << flag_label
+            << " requires a live Apple9 + Metal 4.1 GPU device, which is unavailable ("
+            << (caps.has_device ? ("device '" + caps.device_name + "' lacks Apple9/Metal4 support")
+                                : "MTLCreateSystemDefaultDevice() returned nil / sandbox-blocked")
+            << "). Re-run outside the terminal sandbox for live Metal 4.1 execution, or pass "
+               "--gpu=null for headless CPU-only mode.\n";
+  return false;
+}
+
+[[nodiscard]] bool EnsureEmulatorHasLiveMetal4IfRequested(
+    const xello::runtime::Emulator& emulator, const xello::runtime::EmulatorConfig& emu_config,
+    std::string_view context_label) {
+  if (emu_config.gpu_backend != xello::runtime::GpuBackendKind::kMetal4) {
+    return true;
+  }
+  const auto* m4 =
+      dynamic_cast<const xello::gpu::metal4::Metal4GraphicsSystem*>(emulator.graphics_system());
+  if (m4 != nullptr && m4->IsInitialized()) {
+    return true;
+  }
+  std::cerr << context_label
+            << ": Metal4GraphicsSystem failed to initialize (live Apple9 + Metal 4.1 GPU device "
+               "unavailable or sandbox-blocked).\n";
+  return false;
 }
 
 [[nodiscard]] bool IsValidAudioBackendArg(std::string_view value) noexcept {
@@ -2596,9 +2640,21 @@ int RunSingleTitle(const fs::path& target_path, const xello::runtime::EmulatorCo
                    std::uint32_t timeout_ms, const std::optional<fs::path>& report_json) {
   XELLO_SIGNPOST_SCOPE(xello::base::LogCategory::kRuntime, "cli_run_title");
 
+  if (emu_config.gpu_backend == xello::runtime::GpuBackendKind::kMetal4 &&
+      !VerifyLiveMetal4ForExplicitCliFlag("--gpu=metal4")) {
+    return 1;
+  }
+
   xello::runtime::Emulator emulator;
   if (!emulator.Initialize(emu_config)) {
-    std::cerr << "run: failed to initialize Xello Emulator\n";
+    std::cerr << "run: failed to initialize Xello Emulator"
+              << ((emu_config.gpu_backend == xello::runtime::GpuBackendKind::kMetal4)
+                      ? " (Metal4GraphicsSystem initialization failed)\n"
+                      : "\n");
+    return 1;
+  }
+  if (!EnsureEmulatorHasLiveMetal4IfRequested(emulator, emu_config, "run")) {
+    emulator.Shutdown();
     return 1;
   }
 
@@ -2716,9 +2772,22 @@ int RunGamesDirKernelBoot(const fs::path& games_dir, bool full_mode,
 
     xello::runtime::Emulator emulator;
     if (!emulator.Initialize(effective_cfg)) {
+      if (effective_cfg.gpu_backend == xello::runtime::GpuBackendKind::kMetal4) {
+        std::cerr << "kernel-boot: Metal4GraphicsSystem failed to initialize for '"
+                  << item.filename().string() << "'\n";
+      }
       rec.report.ok = false;
       rec.report.title_path = item.string();
       rec.report.stop_reason = "emulator_init_failed";
+      any_failure = true;
+      records.push_back(std::move(rec));
+      continue;
+    }
+    if (!EnsureEmulatorHasLiveMetal4IfRequested(emulator, effective_cfg, "kernel-boot")) {
+      emulator.Shutdown();
+      rec.report.ok = false;
+      rec.report.title_path = item.string();
+      rec.report.stop_reason = "metal4_gpu_unavailable";
       any_failure = true;
       records.push_back(std::move(rec));
       continue;
@@ -3647,9 +3716,20 @@ int RunGamesDirFrameCapture(const fs::path& games_dir, bool full_mode,
 
     xello::runtime::Emulator emulator;
     if (!emulator.Initialize(effective_cfg)) {
+      std::cerr << "frame-capture: Metal4GraphicsSystem failed to initialize for '"
+                << item.filename().string() << "'\n";
       rec.boot.ok = false;
       rec.boot.title_path = item.string();
       rec.boot.stop_reason = "emulator_init_failed";
+      any_failure = true;
+      records.push_back(std::move(rec));
+      continue;
+    }
+    if (!EnsureEmulatorHasLiveMetal4IfRequested(emulator, effective_cfg, "frame-capture")) {
+      emulator.Shutdown();
+      rec.boot.ok = false;
+      rec.boot.title_path = item.string();
+      rec.boot.stop_reason = "metal4_gpu_unavailable";
       any_failure = true;
       records.push_back(std::move(rec));
       continue;
@@ -6832,6 +6912,7 @@ int RunCli(int argc, char* argv[]) {
   xello::gpu::metal4::RegisterMetalFxCVars();
   (void)xello::apu::RegisterApuCVars();
   xello::hid::EnsureHidCVarsRegistered();
+  (void)xello::runtime::ApplyHostTierDefaults(cvars, xello::runtime::RecommendHostTierDefaults());
 
   // Load config/default.config.toml (if present), then environment variables (XELLO_*).
   std::optional<fs::path> config_override;
@@ -6847,6 +6928,7 @@ int RunCli(int argc, char* argv[]) {
   std::optional<std::string> benchmark_aot_mode;
   std::uint32_t benchmark_aot_batches = phase8_cli::k_aot_bench_default_batches;
   std::string gpu_backend_arg = "null";
+  bool gpu_backend_explicit = false;
   std::string audio_backend_arg = "null";
   std::string input_backend_arg = "null";
   std::optional<std::int64_t> capture_frame_opt;
@@ -6866,7 +6948,9 @@ int RunCli(int argc, char* argv[]) {
   std::optional<fs::path> playtest_golden_dir;
   std::uint32_t playtest_max_ms = 8000U;
   std::string playtest_gpu_arg = "metal4";
+  bool playtest_gpu_explicit = false;
   bool playtest_capture_gputrace_on_error = false;
+  bool playtest_ab_tier_a = false;
   std::optional<fs::path> report_json;
   std::optional<fs::path> baseline_dir;
   std::string stage;
@@ -6936,7 +7020,12 @@ int RunCli(int argc, char* argv[]) {
         return 1;
       }
     } else if (take_value(i, arg, "--gpu", &val)) {
+      if (!IsValidGpuBackendArg(val)) {
+        std::cerr << "Invalid --gpu backend '" << val << "' (supported: null, metal4)\n";
+        return 1;
+      }
       gpu_backend_arg = val;
+      gpu_backend_explicit = true;
     } else if (take_value(i, arg, "--audio", &val)) {
       if (!IsValidAudioBackendArg(val)) {
         std::cerr << "Invalid --audio backend '" << val << "' (supported: null, auhal)\n";
@@ -6999,9 +7088,16 @@ int RunCli(int argc, char* argv[]) {
         return 1;
       }
     } else if (take_value(i, arg, "--playtest-gpu", &val)) {
+      if (!IsValidGpuBackendArg(val)) {
+        std::cerr << "Invalid --playtest-gpu backend '" << val << "' (supported: metal4, null)\n";
+        return 1;
+      }
       playtest_gpu_arg = val;
+      playtest_gpu_explicit = true;
     } else if (arg == "--playtest-capture-gputrace-on-error") {
       playtest_capture_gputrace_on_error = true;
+    } else if (arg == "--playtest-ab-tier-a") {
+      playtest_ab_tier_a = true;
     } else if (take_value(i, arg, "--stage", &val)) {
       stage = val;
     } else if (take_value(i, arg, "--report-json", &val)) {
@@ -7105,6 +7201,15 @@ int RunCli(int argc, char* argv[]) {
     return cfg;
   };
 
+  if (!EqualsIgnoreCaseAscii(stage, "playtest") && gpu_backend_explicit &&
+      ParseGpuBackend(gpu_backend_arg) == xello::runtime::GpuBackendKind::kMetal4) {
+    if (!VerifyLiveMetal4ForExplicitCliFlag("--gpu=metal4")) {
+      xello::base::FlushLogs();
+      xello::base::ShutdownLogging();
+      return 1;
+    }
+  }
+
   int exit_code = 0;
 
   if (benchmark_aot_mode.has_value()) {
@@ -7130,6 +7235,10 @@ int RunCli(int argc, char* argv[]) {
   } else if (vfs_dump_path.has_value()) {
     exit_code = RunVfsDump(*vfs_dump_path);
   } else if (EqualsIgnoreCaseAscii(stage, "playtest")) {
+    if (!playtest_gpu_explicit && gpu_backend_explicit) {
+      playtest_gpu_arg = gpu_backend_arg;
+      playtest_gpu_explicit = true;
+    }
     xello::cli::PlaytestCliOptions pt_opts{};
     pt_opts.title_path = std::move(title_path);
     pt_opts.games_dir = std::move(games_dir);
@@ -7145,7 +7254,9 @@ int RunCli(int argc, char* argv[]) {
     pt_opts.max_ms = timeout_ms_opt.value_or(playtest_max_ms);
     pt_opts.full_mode = full_mode;
     pt_opts.capture_gputrace_on_error = playtest_capture_gputrace_on_error;
+    pt_opts.ab_tier_a = playtest_ab_tier_a;
     pt_opts.gpu_backend = std::move(playtest_gpu_arg);
+    pt_opts.gpu_backend_explicit = playtest_gpu_explicit;
     pt_opts.base_emu_config = build_emulator_config();
     exit_code = xello::cli::RunPlaytestStage(pt_opts);
   } else if (games_dir.has_value() || system_update_dir.has_value()) {

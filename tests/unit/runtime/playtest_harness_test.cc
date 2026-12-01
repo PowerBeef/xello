@@ -4,10 +4,13 @@
 #include "xello/runtime/playtest_harness.h"
 
 #include "xello/base/bit_ops.h"
+#include "xello/base/cvar.h"
 #include "xello/base/endian.h"
+#include "xello/gpu/common/graphics_system.h"
 #include "xello/hid/xinput_state.h"
 #include "xello/kernel/xex_headers.h"
 #include "xello/runtime/emulator.h"
+#include "xello/runtime/title_profile.h"
 
 #include <algorithm>
 #include <array>
@@ -1747,6 +1750,274 @@ TEST_CASE("PlaytestHarness delivers VK_PAD keydown/keyup keystrokes to NullInput
   CHECK_FALSE(rep.boot.crashed);
   CHECK(rep.boot.stop_reason == "title_terminated");
   CHECK(rep.boot.exit_code == 0x5814U);
+
+  fs::remove_all(scratch_root, ec);
+}
+
+TEST_CASE("FrameQualityAnalyzer reports per-channel RGBA metrics and catches dead_color_channel",
+          "[runtime][playtest][visual]") {
+  const VisualAnalyzerThresholds thr{};
+
+  // 1. Clean 3-channel scene reports accurate per-channel means/maxima & 5-bit color diversity,
+  //    with zero dead_color_channel warnings.
+  const RgbaImage clean = MakeCleanSceneImage(160U, 96U, 0U);
+  const FrameVisualMetrics clean_m = FrameQualityAnalyzer::Analyze(clean);
+  CHECK(clean_m.r_mean > 20.0);
+  CHECK(clean_m.g_mean > 40.0);
+  CHECK(clean_m.b_mean > 30.0);
+  CHECK(clean_m.a_mean == Catch::Approx(255.0));
+  CHECK(clean_m.r_max >= 200U);
+  CHECK(clean_m.g_max >= 200U);
+  CHECK(clean_m.b_max >= 150U);
+  CHECK(clean_m.a_max == 255U);
+  CHECK(clean_m.unique_colors_5bit >= 32U);
+  const auto clean_issues =
+      FrameQualityAnalyzer::DetectVisualAnomalies(clean_m, 0U, 1U, "clean.png", "", thr);
+  CHECK_FALSE(HasIssueCategory(clean_issues, IssueCategory::kDeadColorChannel));
+
+  // 2. Sprint #2 swizzle-shift class bug: non-black textured cyan scene (R=0 everywhere,
+  //    G/B active up to ~186, unique_colors_5bit >= 4) triggers [warning/dead_color_channel]!
+  RgbaImage swizzle_bug = clean;
+  for (std::size_t i = 0U; i < swizzle_bug.pixel_count(); ++i) {
+    swizzle_bug.rgba[i * 4U + 0U] = 0U;
+    swizzle_bug.rgba[i * 4U + 1U] =
+        static_cast<std::uint8_t>(std::min<int>(186, swizzle_bug.rgba[i * 4U + 1U]));
+    swizzle_bug.rgba[i * 4U + 2U] =
+        static_cast<std::uint8_t>(std::min<int>(186, swizzle_bug.rgba[i * 4U + 2U]));
+  }
+  const FrameVisualMetrics swiz_m = FrameQualityAnalyzer::Analyze(swizzle_bug);
+  CHECK(swiz_m.r_mean == Catch::Approx(0.0));
+  CHECK(swiz_m.r_max == 0U);
+  CHECK(swiz_m.g_max >= 150U);
+  CHECK(swiz_m.b_max >= 150U);
+  CHECK(swiz_m.unique_colors_5bit >= 8U);
+  const auto swiz_issues =
+      FrameQualityAnalyzer::DetectVisualAnomalies(swiz_m, 2U, 3U, "swizzle_bug.png", "", thr);
+  REQUIRE(HasIssueCategory(swiz_issues, IssueCategory::kDeadColorChannel));
+  for (const auto& iss : swiz_issues) {
+    if (iss.category == IssueCategory::kDeadColorChannel) {
+      CHECK(iss.severity == IssueSeverity::kWarning);
+      CHECK(ToString(iss.category) == "dead_color_channel");
+      CHECK(iss.suggested_subsystem == "xello-gpu-metal4 (SQ_TEX swizzle / channel mask)");
+      CHECK(iss.diagnosis.find("[R]") != std::string::npos);
+    }
+  }
+
+  // 3. Single-channel shaded gradient (G=0, B=0, R gradient with active edge energy) also triggers!
+  RgbaImage red_only_grad = clean;
+  for (std::size_t i = 0U; i < red_only_grad.pixel_count(); ++i) {
+    red_only_grad.rgba[i * 4U + 1U] = 0U;
+    red_only_grad.rgba[i * 4U + 2U] = 0U;
+  }
+  const FrameVisualMetrics red_grad_m = FrameQualityAnalyzer::Analyze(red_only_grad);
+  CHECK(red_grad_m.r_max >= 200U);
+  CHECK(red_grad_m.g_max == 0U);
+  CHECK(red_grad_m.b_max == 0U);
+  CHECK(red_grad_m.unique_colors_5bit >= 6U);
+  const auto red_grad_issues =
+      FrameQualityAnalyzer::DetectVisualAnomalies(red_grad_m, 3U, 4U, "red_grad.png", "", thr);
+  CHECK(HasIssueCategory(red_grad_issues, IssueCategory::kDeadColorChannel));
+
+  // 4. Intentional solid pure-R / pure-G / pure-B / solid-(0,186,186) test clears have
+  //    unique_colors_5bit == 1 (< 4) and MUST NOT false-fire dead_color_channel!
+  for (const RgbaImage& solid_clear : {
+           MakeSolidImage(64U, 64U, 255U, 0U, 0U),
+           MakeSolidImage(64U, 64U, 0U, 255U, 0U),
+           MakeSolidImage(64U, 64U, 0U, 0U, 255U),
+           MakeSolidImage(64U, 64U, 0U, 186U, 186U),
+       }) {
+    const FrameVisualMetrics sm = FrameQualityAnalyzer::Analyze(solid_clear);
+    CHECK(sm.unique_colors_5bit == 1U);
+    const auto issues =
+        FrameQualityAnalyzer::DetectVisualAnomalies(sm, 0U, 1U, "solid_clear.png", "", thr);
+    CHECK_FALSE(HasIssueCategory(issues, IssueCategory::kDeadColorChannel));
+  }
+
+  // 5. Verify SerializeReportJson serializes per-channel RGBA fields and issue "code".
+  PlaytestReport rep{};
+  rep.passed = true;
+  rep.ok = true;
+  PlaytestCapturedFrame cf{};
+  cf.capture_index = 1U;
+  cf.label = "swizzle_probe";
+  cf.metrics = swiz_m;
+  rep.frames.push_back(cf);
+  rep.issues = swiz_issues;
+  rep.warning_count = static_cast<std::uint32_t>(swiz_issues.size());
+  const std::string json = PlaytestHarness::SerializeReportJson(rep);
+  CHECK(json.find(R"("unique_colors_5bit": )") != std::string::npos);
+  CHECK(json.find(R"("r_mean": 0.000)") != std::string::npos);
+  CHECK(json.find(R"("r_max": 0)") != std::string::npos);
+  CHECK(json.find(R"("code": "dead_color_channel")") != std::string::npos);
+}
+
+TEST_CASE("PlaytestHarness automated A/B Tier-A bisect, Metal 4 guardrail & SoC tier defaults",
+          "[runtime][playtest][ab]") {
+  const fs::path scratch_root = fs::temp_directory_path() / "xello_playtest_ab_tier_test";
+  std::error_code ec;
+  fs::remove_all(scratch_root, ec);
+  fs::create_directories(scratch_root / "synth_auto", ec);
+  fs::create_directories(scratch_root / "synth_tier_a", ec);
+
+  // 1. Deterministic CompareAbTierReports locus classification:
+  //    Case A: Auto is blank/black while Tier-A renders clean geometry -> tier_b_rov_or_clear.
+  const RgbaImage black_img = MakeSolidImage(128U, 72U, 0U, 0U, 0U);
+  const RgbaImage clean_img = MakeCleanSceneImage(128U, 72U, 0U);
+  const fs::path auto_black_png = scratch_root / "synth_auto" / "frame_001.png";
+  const fs::path tier_a_clean_png = scratch_root / "synth_tier_a" / "frame_001.png";
+  REQUIRE(WritePngFile(auto_black_png, black_img));
+  REQUIRE(WritePngFile(tier_a_clean_png, clean_img));
+
+  PlaytestReport auto_blank_rep{};
+  auto_blank_rep.output_dir = (scratch_root / "synth_auto").string();
+  {
+    PlaytestCapturedFrame f{};
+    f.capture_index = 1U;
+    f.label = "title_boot";
+    f.screenshot_path = auto_black_png.string();
+    f.metrics = FrameQualityAnalyzer::Analyze(black_img);
+    auto_blank_rep.frames.push_back(std::move(f));
+  }
+  auto_blank_rep.issues = FrameQualityAnalyzer::DetectVisualAnomalies(
+      auto_blank_rep.frames[0].metrics, 0U, 1U, auto_black_png.string(), "");
+
+  PlaytestReport tier_a_good_rep{};
+  tier_a_good_rep.output_dir = (scratch_root / "synth_tier_a").string();
+  {
+    PlaytestCapturedFrame f{};
+    f.capture_index = 1U;
+    f.label = "title_boot";
+    f.screenshot_path = tier_a_clean_png.string();
+    f.metrics = FrameQualityAnalyzer::Analyze(clean_img);
+    tier_a_good_rep.frames.push_back(std::move(f));
+  }
+
+  const AbTierComparisonSummary rov_div = PlaytestHarness::CompareAbTierReports(
+      auto_blank_rep, tier_a_good_rep, scratch_root / "diff_rov");
+  CHECK(rov_div.enabled);
+  CHECK(rov_div.ok);
+  CHECK_FALSE(rov_div.all_frames_match);
+  CHECK(rov_div.compared_frames == 1U);
+  CHECK(rov_div.divergent_frames == 1U);
+  CHECK(rov_div.white_or_black_divergence);
+  CHECK(rov_div.suspected_locus == "tier_b_rov_or_clear");
+  CHECK(rov_div.summary_line.starts_with("[A/B Tier-A vs Auto]"));
+  REQUIRE(rov_div.frames.size() == 1U);
+  CHECK_FALSE(rov_div.frames[0].diff_heatmap_path.empty());
+  CHECK(fs::is_regular_file(rov_div.frames[0].diff_heatmap_path));
+
+  //    Case B: Both Auto and Tier-A are identically black -> shared_upstream_cpu_ucode.
+  const AbTierComparisonSummary upstream_bug =
+      PlaytestHarness::CompareAbTierReports(auto_blank_rep, auto_blank_rep);
+  CHECK(upstream_bug.all_frames_match);
+  CHECK(upstream_bug.suspected_locus == "shared_upstream_cpu_ucode");
+
+  //    Case C: Both Auto and Tier-A render matching clean scenes -> consistent.
+  const AbTierComparisonSummary consistent =
+      PlaytestHarness::CompareAbTierReports(tier_a_good_rep, tier_a_good_rep);
+  CHECK(consistent.all_frames_match);
+  CHECK(consistent.divergent_frames == 0U);
+  CHECK(consistent.suspected_locus == "consistent");
+
+  // 2. End-to-end RunXexBufferAbTierA on live PPC64 guest + CVar restoration + JSON serialization.
+  auto& cvars = xello::base::CVarRegistry::Instance();
+  auto edram_cvar = cvars.Register<std::string>("gpu", "edram_mode", std::string("auto"));
+  REQUIRE(edram_cvar.Set("tier_b", xello::base::CVarSource::kCli));
+
+  const std::vector<std::byte> guest_xex = BuildInteractivePlaytestGuestXex2();
+  EmulatorConfig emu_cfg{};
+  emu_cfg.gpu_backend = GpuBackendKind::kNull;
+  emu_cfg.audio_backend = AudioBackendKind::kNull;
+  emu_cfg.input_backend = InputBackendKind::kNull;
+  emu_cfg.enable_aot_cache = false;
+  emu_cfg.enable_vblank_thread = true;
+  emu_cfg.enable_audio_pump = false;
+
+  PlaytestScript ab_script{};
+  ab_script.name = "ab_bisect_probe";
+  ab_script.default_max_ms = 2500U;
+  ab_script.sample_interval_ms = 4U;
+  {
+    PlaytestStep w{};
+    w.action = PlaytestAction::kWait;
+    w.label = "boot_settle";
+    w.duration_ms = 120U;
+    w.wait_swaps = 2U;
+    ab_script.steps.push_back(std::move(w));
+  }
+  {
+    PlaytestStep c{};
+    c.action = PlaytestAction::kCapture;
+    c.label = "boot_frame";
+    ab_script.steps.push_back(std::move(c));
+  }
+
+  PlaytestRunConfig ab_cfg{};
+  ab_cfg.output_dir = scratch_root / "e2e_ab";
+  ab_cfg.max_ms = 2500U;
+
+  const PlaytestReport ab_rep = PlaytestHarness::RunXexBufferAbTierA(
+      "ab_bisect_guest.xex", guest_xex, emu_cfg, ab_script, ab_cfg);
+  REQUIRE(ab_rep.boot.ok);
+  CHECK(ab_rep.passed);
+  REQUIRE(ab_rep.ab_tier_comparison.has_value());
+  CHECK(ab_rep.ab_tier_comparison->enabled);
+  CHECK(ab_rep.ab_tier_comparison->all_frames_match);
+  CHECK(ab_rep.ab_tier_comparison->suspected_locus == "consistent");
+  CHECK(fs::is_regular_file(scratch_root / "e2e_ab" / "auto" / "playtest_report.json"));
+  CHECK(fs::is_regular_file(scratch_root / "e2e_ab" / "tier_a" / "playtest_report.json"));
+  CHECK(fs::is_regular_file(scratch_root / "e2e_ab" / "playtest_report.json"));
+
+  {
+    std::ifstream jf(scratch_root / "e2e_ab" / "playtest_report.json");
+    const std::string json_text((std::istreambuf_iterator<char>(jf)),
+                                std::istreambuf_iterator<char>());
+    CHECK(json_text.find(R"("ab_tier_comparison": {)") != std::string::npos);
+    CHECK(json_text.find(R"("suspected_locus": "consistent")") != std::string::npos);
+  }
+
+  // Confirm ScopedEdramModeOverride restored previous CLI CVar value & source cleanly!
+  CHECK(edram_cvar.Get() == "tier_b");
+  CHECK(edram_cvar.Source() == xello::base::CVarSource::kCli);
+  edram_cvar.ResetToDefault();
+
+  // 3. Hard-fail require_live_metal4 guardrail when Metal4GraphicsSystem is unavailable.
+  EmulatorConfig fallback_cfg = emu_cfg;
+  fallback_cfg.gpu_backend = GpuBackendKind::kMetal4;
+  fallback_cfg.graphics_factory = []() {
+    return std::make_unique<xello::gpu::NullGraphicsSystem>(
+        xello::gpu::NullGraphicsConfig{.enable_vblank_thread = false});
+  };
+  PlaytestRunConfig strict_m4_cfg{};
+  strict_m4_cfg.output_dir = scratch_root / "strict_metal4_fail";
+  strict_m4_cfg.max_ms = 1000U;
+  strict_m4_cfg.require_live_metal4 = true;
+
+  const PlaytestReport fail_rep = PlaytestHarness::RunXexBuffer(
+      "strict_metal4.xex", guest_xex, fallback_cfg, ab_script, strict_m4_cfg);
+  CHECK_FALSE(fail_rep.passed);
+  CHECK_FALSE(fail_rep.ok);
+  CHECK(fail_rep.error_count == 1U);
+  CHECK(fail_rep.boot.stop_reason == "metal4_gpu_unavailable");
+
+  // 4. Verify RecommendHostTierDefaults cleanly integrates with playtest CVar overrides.
+  HostCapabilityProbe m6_probe{};
+  m6_probe.has_metal4_gpu = true;
+  m6_probe.supports_apple9 = true;
+  m6_probe.supports_apple10 = true;
+  m6_probe.supports_apple11 = true;
+  m6_probe.supports_metal4 = true;
+  m6_probe.supports_metalfx4 = true;
+  m6_probe.feat_rpres = true;
+  m6_probe.super_cores = 2U;
+  m6_probe.performance_cores = 4U;
+  m6_probe.efficiency_cores = 6U;
+  m6_probe.total_physical_cpus = 12U;
+  m6_probe.unified_memory_bytes = 16ULL * 1024ULL * 1024ULL * 1024ULL;
+  const HostTierDefaults m6_def = RecommendHostTierDefaults(m6_probe);
+  CHECK(m6_def.tier == AppleSiliconTier::kM6_Apple11);
+  CHECK(m6_def.upscaler == "spatial");
+  CHECK(m6_def.target_fps == 120);
 
   fs::remove_all(scratch_root, ec);
 }

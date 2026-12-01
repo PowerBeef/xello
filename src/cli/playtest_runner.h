@@ -25,7 +25,9 @@ struct PlaytestCliOptions {
   std::uint32_t max_ms = 8000U;
   bool full_mode = false;
   bool capture_gputrace_on_error = false;
+  bool ab_tier_a = false;
   std::string gpu_backend = "metal4";
+  bool gpu_backend_explicit = false;
   xello::runtime::EmulatorConfig base_emu_config{};
 };
 

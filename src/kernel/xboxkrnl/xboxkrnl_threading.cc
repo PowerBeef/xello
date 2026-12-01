@@ -1522,10 +1522,11 @@ void KeInsertQueueApc(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   mem->Write<std::uint32_t>(apc_ptr + static_cast<std::uint32_t>(offsetof(GuestKeApc, system_arg2)),
                             arg2);
 
-  const std::uint32_t routine =
-      (apc.normal_routine.Value() != 0U) ? apc.normal_routine.Value() : apc.kernel_routine.Value();
-  target->EnqueueApc(routine, apc.normal_context.Value(), arg1, arg2, apc.kernel_routine.Value(),
-                     apc_ptr);
+  // NT / Xbox 360 contract: a KAPC with NormalRoutine == NULL is always a KernelMode APC (0).
+  const std::uint32_t normal_routine = apc.normal_routine.Value();
+  const std::uint8_t effective_mode = (normal_routine == 0U) ? 0U : (apc.apc_mode & 1U);
+  target->EnqueueApc(normal_routine, apc.normal_context.Value(), arg1, arg2,
+                     apc.kernel_routine.Value(), apc_ptr, effective_mode);
   ReturnBool(ctx, true);
 }
 
@@ -1538,17 +1539,18 @@ void KeRemoveQueueApc(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   }
   GuestKeApc apc{};
   mem->CopyFromGuest(&apc, apc_ptr, sizeof(apc));
-  if (apc.enqueued == 0U) {
+  auto* enqueued_byte =
+      mem->TranslateVirtual(apc_ptr + static_cast<std::uint32_t>(offsetof(GuestKeApc, enqueued)));
+  if (std::atomic_ref<std::uint8_t>(*enqueued_byte).load(std::memory_order_acquire) == 0U) {
     ReturnBool(ctx, false);
     return;
   }
   bool removed = false;
   if (ObjectRef<XThread> target = ResolveGuestThreadPtr(ks, apc.thread_ptr.Value()); target) {
+    // RemoveQueuedApc unlinks from apc_queue_ and atomically clears KAPC.enqueued under
+    // WaitCoordinator::mutex(), returning false if the APC was already popped for delivery.
     removed = target->RemoveQueuedApc(apc_ptr);
   }
-  auto* enqueued_byte =
-      mem->TranslateVirtual(apc_ptr + static_cast<std::uint32_t>(offsetof(GuestKeApc, enqueued)));
-  std::atomic_ref<std::uint8_t>(*enqueued_byte).store(0U, std::memory_order_release);
   ReturnBool(ctx, removed);
 }
 
@@ -1625,20 +1627,22 @@ void KeInsertQueueDpc(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   mem->Write<std::uint32_t>(dpc_ptr + static_cast<std::uint32_t>(offsetof(GuestKeDpc, arg2)), arg2);
 
   const std::uint32_t deferred_context = dpc.deferred_context.Value();
-  ks.QueueHostDpc([&ks, dpc_ptr, routine, deferred_context, arg1, arg2]() {
-    // Authentic Xbox 360 / NT contract: clear KDPC.inserted right before invoking the routine so
-    // the routine itself may legally re-insert the same KDPC.
-    if (memory::Memory* m = ks.memory(); IsGuestRangeAllocated(m, dpc_ptr + inserted_off, 1U)) {
-      auto* byte = m->TranslateVirtual(dpc_ptr + inserted_off);
-      std::atomic_ref<std::uint8_t>(*byte).store(0U, std::memory_order_release);
-    }
-    if (ks.IsShuttingDown() || ks.IsTitleTerminationRequested()) {
-      return;
-    }
-    if (XThread* dpc_thread = XThread::GetCurrentThread(); dpc_thread != nullptr) {
-      (void)dpc_thread->ExecuteGuestCallback(routine, dpc_ptr, deferred_context, arg1, arg2);
-    }
-  });
+  ks.QueueHostDpc(
+      [&ks, dpc_ptr, routine, deferred_context, arg1, arg2]() {
+        // Authentic Xbox 360 / NT contract: clear KDPC.inserted right before invoking the routine
+        // so the routine itself may legally re-insert the same KDPC.
+        if (memory::Memory* m = ks.memory(); IsGuestRangeAllocated(m, dpc_ptr + inserted_off, 1U)) {
+          auto* byte = m->TranslateVirtual(dpc_ptr + inserted_off);
+          std::atomic_ref<std::uint8_t>(*byte).store(0U, std::memory_order_release);
+        }
+        if (ks.IsShuttingDown() || ks.IsTitleTerminationRequested()) {
+          return;
+        }
+        if (XThread* dpc_thread = XThread::GetCurrentThread(); dpc_thread != nullptr) {
+          (void)dpc_thread->ExecuteGuestCallback(routine, dpc_ptr, deferred_context, arg1, arg2);
+        }
+      },
+      dpc_ptr);
   ReturnBool(ctx, true);
 }
 
@@ -1657,14 +1661,20 @@ void KeEnterCriticalRegion(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 }
 
 void KeLeaveCriticalRegion(KernelState& ks, cpu::ppc::PPCContext& ctx) {
-  if (XThread* cur = XThread::GetCurrentThread(); cur != nullptr) {
+  XThread* cur = XThread::GetCurrentThread();
+  if (cur != nullptr) {
     cur->LeaveCriticalRegion();
   }
-  const auto state = GetXboxkrnlState(ks);
-  std::scoped_lock lock(state->sync_mutex);
-  auto& depth = state->thread_critical_region_depth[XObject::CurrentWaiterThreadId()];
-  if (depth > 0U) {
-    --depth;
+  {
+    const auto state = GetXboxkrnlState(ks);
+    std::scoped_lock lock(state->sync_mutex);
+    auto& depth = state->thread_critical_region_depth[XObject::CurrentWaiterThreadId()];
+    if (depth > 0U) {
+      --depth;
+    }
+  }
+  if (cur != nullptr && !cur->AreApcsDisabled()) {
+    (void)cur->DeliverPendingApcs(/*include_user_apcs=*/false);
   }
   ReturnU32(ctx, 0U);
 }
@@ -1804,6 +1814,11 @@ void KfReleaseSpinLock(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t old_irql = ArgU32(ctx, 1U);
   ReleaseGuestSpinLock(ks, lock_ptr);
   SetCurrentIrql(ks, ctx, old_irql);
+  if (old_irql == 0U) {
+    if (XThread* cur = XThread::GetCurrentThread(); cur != nullptr && !cur->AreApcsDisabled()) {
+      (void)cur->DeliverPendingApcs(/*include_user_apcs=*/false);
+    }
+  }
   ReturnU32(ctx, 0U);
 }
 
@@ -1835,7 +1850,13 @@ void KfRaiseIrql(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 }
 
 void KfLowerIrql(KernelState& ks, cpu::ppc::PPCContext& ctx) {
-  SetCurrentIrql(ks, ctx, ArgU32(ctx, 0U));
+  const std::uint32_t new_irql = ArgU32(ctx, 0U);
+  SetCurrentIrql(ks, ctx, new_irql);
+  if (new_irql == 0U) {
+    if (XThread* cur = XThread::GetCurrentThread(); cur != nullptr && !cur->AreApcsDisabled()) {
+      (void)cur->DeliverPendingApcs(/*include_user_apcs=*/false);
+    }
+  }
   ReturnU32(ctx, 0U);
 }
 

@@ -630,7 +630,7 @@ std::uint32_t XThread::Execute() {
 
 std::uint64_t XThread::ExecuteGuestCallback(std::uint32_t guest_routine, std::uint64_t arg1,
                                             std::uint64_t arg2, std::uint64_t arg3,
-                                            std::uint64_t arg4) {
+                                            std::uint64_t arg4, std::uint64_t arg5) {
   // CRITICAL ReXGlue/Xenia Invariant: Always re-initialize host FPCR on EVERY host->guest re-entry!
   cpu::ppc::PPCFPSCR::InitHost(context_->fpscr);
 
@@ -684,6 +684,7 @@ std::uint64_t XThread::ExecuteGuestCallback(std::uint32_t guest_routine, std::ui
   context_->r[4] = arg2;
   context_->r[5] = arg3;
   context_->r[6] = arg4;
+  context_->r[7] = arg5;
   context_->lr = 0ULL;
 
   cpu::a64::GuestFaultRecord fault{};
@@ -922,14 +923,21 @@ std::uint32_t XThread::DelayExecution(bool alertable, std::int64_t interval_100n
   const auto deadline = std::chrono::steady_clock::now() + delay_ns;
 
   if (interval_100ns == 0) {
-    if (alertable) {
+    {
       std::unique_lock lock(coord.mutex());
-      if (!AreApcsDisabled() && HasPendingApcsLocked()) {
-        lock.unlock();
-        (void)DeliverPendingApcs();
-        return x_status_user_apc;
+      if (!AreApcsDisabled()) {
+        if (alertable && HasPendingUserApcsLocked()) {
+          lock.unlock();
+          (void)DeliverPendingApcs(/*include_user_apcs=*/true);
+          return x_status_user_apc;
+        }
+        if (HasPendingApcsLocked(/*include_user_apcs=*/false)) {
+          lock.unlock();
+          (void)DeliverPendingApcs(/*include_user_apcs=*/false);
+          lock.lock();
+        }
       }
-      if (ConsumeAlertedLocked()) {
+      if (alertable && ConsumeAlertedLocked()) {
         return x_status_alerted;
       }
     }
@@ -942,15 +950,21 @@ std::uint32_t XThread::DelayExecution(bool alertable, std::int64_t interval_100n
 
   std::unique_lock lock(coord.mutex());
   while (true) {
-    if (alertable) {
-      if (!AreApcsDisabled() && HasPendingApcsLocked()) {
+    if (!AreApcsDisabled()) {
+      if (alertable && HasPendingUserApcsLocked()) {
         lock.unlock();
-        (void)DeliverPendingApcs();
+        (void)DeliverPendingApcs(/*include_user_apcs=*/true);
         return x_status_user_apc;
       }
-      if (ConsumeAlertedLocked()) {
-        return x_status_alerted;
+      if (HasPendingApcsLocked(/*include_user_apcs=*/false)) {
+        lock.unlock();
+        (void)DeliverPendingApcs(/*include_user_apcs=*/false);
+        lock.lock();
+        continue;
       }
+    }
+    if (alertable && ConsumeAlertedLocked()) {
+      return x_status_alerted;
     }
     if (is_stopping()) {
       return x_status_cancelled;
@@ -1039,9 +1053,32 @@ void XThread::SwitchToFiber(const FiberState& target, FiberState* out_previous) 
   RestoreFiberState(target);
 }
 
+std::uint8_t XThread::CurrentIrql() const noexcept {
+  std::scoped_lock res_lock(guest_resources_mutex_);
+  if (!guest_resources_allocated_ || kpcr_guest_addr_ == 0U || kernel_state_ == nullptr ||
+      kernel_state_->memory() == nullptr || !kernel_state_->memory()->IsInitialized()) {
+    return 0U;
+  }
+  return kernel_state_->memory()->Read<std::uint8_t>(kpcr_guest_addr_ +
+                                                     offsetof(GuestKpcr, current_irql));
+}
+
+bool XThread::HasPendingApcsLocked(bool include_user_apcs) const noexcept {
+  if (include_user_apcs) {
+    return !apc_queue_.empty();
+  }
+  return std::ranges::any_of(apc_queue_,
+                             [](const ApcEntry& apc) noexcept { return apc.apc_mode == 0U; });
+}
+
+bool XThread::HasPendingUserApcsLocked() const noexcept {
+  return std::ranges::any_of(apc_queue_,
+                             [](const ApcEntry& apc) noexcept { return apc.apc_mode != 0U; });
+}
+
 void XThread::EnqueueApc(std::uint32_t routine, std::uint32_t arg1, std::uint32_t arg2,
                          std::uint32_t arg3, std::uint32_t kernel_routine,
-                         std::uint32_t guest_apc_ptr) {
+                         std::uint32_t guest_apc_ptr, std::uint8_t apc_mode) {
   WaitCoordinator& coord = wait_coordinator();
   std::scoped_lock lock(coord.mutex());
   apc_queue_.push_back(ApcEntry{
@@ -1051,6 +1088,7 @@ void XThread::EnqueueApc(std::uint32_t routine, std::uint32_t arg1, std::uint32_
       .arg3 = arg3,
       .kernel_routine = kernel_routine,
       .guest_apc_ptr = guest_apc_ptr,
+      .apc_mode = apc_mode,
       .host_callback = {},
   });
   coord.NotifyAllLocked();
@@ -1069,6 +1107,7 @@ void XThread::EnqueueHostApc(std::function<void()> callback) {
       .arg3 = 0U,
       .kernel_routine = 0U,
       .guest_apc_ptr = 0U,
+      .apc_mode = 1U,
       .host_callback = std::move(callback),
   });
   coord.NotifyAllLocked();
@@ -1083,13 +1122,21 @@ bool XThread::RemoveQueuedApc(std::uint32_t guest_apc_ptr) {
   for (auto it = apc_queue_.begin(); it != apc_queue_.end(); ++it) {
     if (it->guest_apc_ptr == guest_apc_ptr) {
       apc_queue_.erase(it);
+      if (kernel_state_ != nullptr && kernel_state_->memory() != nullptr &&
+          kernel_state_->memory()->IsInitialized()) {
+        memory::Memory& mem = *kernel_state_->memory();
+        if (IsGuestRangeReadable(mem, guest_apc_ptr + 1U, 1U)) {
+          auto* enqueued_byte = mem.TranslateVirtual(guest_apc_ptr + 1U);
+          std::atomic_ref<std::uint8_t>(*enqueued_byte).store(0U, std::memory_order_release);
+        }
+      }
       return true;
     }
   }
   return false;
 }
 
-std::size_t XThread::DeliverPendingApcs() {
+std::size_t XThread::DeliverPendingApcs(bool include_user_apcs) {
   if (AreApcsDisabled()) {
     return 0U;
   }
@@ -1100,7 +1147,30 @@ std::size_t XThread::DeliverPendingApcs() {
     if (AreApcsDisabled()) {
       return 0U;
     }
-    pending.swap(apc_queue_);
+    if (include_user_apcs) {
+      pending.swap(apc_queue_);
+    } else {
+      for (auto it = apc_queue_.begin(); it != apc_queue_.end();) {
+        if (it->apc_mode == 0U) {
+          pending.push_back(std::move(*it));
+          it = apc_queue_.erase(it);
+        } else {
+          ++it;
+        }
+      }
+    }
+    // Clear KAPC.enqueued atomically inside WaitCoordinator::mutex() at dequeue time so
+    // concurrent KeRemoveQueueApc never races with an APC already extracted for delivery.
+    if (!pending.empty() && kernel_state_ != nullptr && kernel_state_->memory() != nullptr &&
+        kernel_state_->memory()->IsInitialized()) {
+      memory::Memory& mem = *kernel_state_->memory();
+      for (const ApcEntry& apc : pending) {
+        if (apc.guest_apc_ptr != 0U && IsGuestRangeReadable(mem, apc.guest_apc_ptr + 1U, 1U)) {
+          auto* enqueued_byte = mem.TranslateVirtual(apc.guest_apc_ptr + 1U);
+          std::atomic_ref<std::uint8_t>(*enqueued_byte).store(0U, std::memory_order_release);
+        }
+      }
+    }
   }
 
   std::size_t delivered = 0U;
@@ -1110,19 +1180,62 @@ std::size_t XThread::DeliverPendingApcs() {
          (kernel_state_->IsTitleTerminationRequested() || kernel_state_->IsShuttingDown()))) {
       break;
     }
-    if (apc.guest_apc_ptr != 0U && kernel_state_ != nullptr && kernel_state_->memory() != nullptr &&
-        kernel_state_->memory()->IsInitialized()) {
-      memory::Memory& mem = *kernel_state_->memory();
-      if (IsGuestRangeReadable(mem, apc.guest_apc_ptr + 1U, 1U)) {
-        mem.Write<std::uint8_t>(apc.guest_apc_ptr + 1U, 0U);
-      }
-    }
     if (apc.host_callback) {
       cpu::ppc::PPCFPSCR::InitHost(context_->fpscr);
       apc.host_callback();
       ++delivered;
-    } else if (apc.routine != 0U) {
-      (void)ExecuteGuestCallback(apc.routine, apc.arg1, apc.arg2, apc.arg3);
+      continue;
+    }
+
+    std::uint32_t normal_routine = apc.routine;
+    std::uint32_t normal_context = apc.arg1;
+    std::uint32_t sys_arg1 = apc.arg2;
+    std::uint32_t sys_arg2 = apc.arg3;
+    bool invoked_any = false;
+
+    if (apc.kernel_routine != 0U && kernel_state_ != nullptr &&
+        kernel_state_->memory() != nullptr && kernel_state_->memory()->IsInitialized()) {
+      memory::Memory& mem = *kernel_state_->memory();
+      const std::uint32_t cell_va = kernel_state_->AllocateKernelMemory(16U, 4U);
+      if (cell_va != 0U) {
+        mem.Write<std::uint32_t>(cell_va + 0U, normal_routine);
+        mem.Write<std::uint32_t>(cell_va + 4U, normal_context);
+        mem.Write<std::uint32_t>(cell_va + 8U, sys_arg1);
+        mem.Write<std::uint32_t>(cell_va + 12U, sys_arg2);
+
+        // Authentic NT PKKERNEL_ROUTINE executes at APC_LEVEL (IRQL = 1) and may mutate or clear
+        // *NormalRoutine / *NormalContext / *SystemArgument1 / *SystemArgument2, or free *Apc.
+        std::uint32_t kpcr_va = 0U;
+        {
+          std::scoped_lock res_lock(guest_resources_mutex_);
+          if (guest_resources_allocated_) {
+            kpcr_va = kpcr_guest_addr_;
+          }
+        }
+        if (kpcr_va != 0U) {
+          mem.Write<std::uint8_t>(kpcr_va + offsetof(GuestKpcr, current_irql), 1U);
+        }
+        (void)ExecuteGuestCallback(apc.kernel_routine, apc.guest_apc_ptr, cell_va + 0U,
+                                   cell_va + 4U, cell_va + 8U, cell_va + 12U);
+        if (kpcr_va != 0U) {
+          mem.Write<std::uint8_t>(kpcr_va + offsetof(GuestKpcr, current_irql), 0U);
+        }
+
+        normal_routine = mem.Read<std::uint32_t>(cell_va + 0U);
+        normal_context = mem.Read<std::uint32_t>(cell_va + 4U);
+        sys_arg1 = mem.Read<std::uint32_t>(cell_va + 8U);
+        sys_arg2 = mem.Read<std::uint32_t>(cell_va + 12U);
+        kernel_state_->FreeKernelMemory(cell_va);
+        invoked_any = true;
+      }
+    }
+
+    if (normal_routine != 0U) {
+      (void)ExecuteGuestCallback(normal_routine, normal_context, sys_arg1, sys_arg2);
+      invoked_any = true;
+    }
+
+    if (invoked_any) {
       ++delivered;
     }
   }
@@ -1227,13 +1340,28 @@ bool DpcDispatcher::Start(KernelState* kernel_state) {
 
 void DpcDispatcher::Shutdown() {
   ObjectRef<XHostThread> to_join;
+  std::deque<DpcEntry> dropped;
+  KernelState* ks = nullptr;
   {
     std::scoped_lock lock(mutex_);
     stop_requested_ = true;
     running_ = false;
-    queue_.clear();
+    dropped.swap(queue_);
+    ks = kernel_state_;
     to_join = std::move(worker_thread_);
   }
+  if (!dropped.empty() && ks != nullptr && ks->memory() != nullptr &&
+      ks->memory()->IsInitialized()) {
+    memory::Memory& mem = *ks->memory();
+    for (const DpcEntry& entry : dropped) {
+      // Clear GuestKeDpc::inserted_number (+2) on any queued KDPC dropped during shutdown.
+      if (entry.guest_dpc_ptr != 0U && IsGuestRangeReadable(mem, entry.guest_dpc_ptr + 2U, 1U)) {
+        auto* byte = mem.TranslateVirtual(entry.guest_dpc_ptr + 2U);
+        std::atomic_ref<std::uint8_t>(*byte).store(0U, std::memory_order_release);
+      }
+    }
+  }
+  dropped.clear();
   cv_.notify_all();
   if (to_join) {
     to_join->Terminate(0U);
@@ -1276,7 +1404,7 @@ void DpcDispatcher::QueueDpcOnCpu(std::uint32_t target_cpu, std::uint32_t routin
   cv_.notify_one();
 }
 
-void DpcDispatcher::QueueHostDpc(std::function<void()> callback) {
+void DpcDispatcher::QueueHostDpc(std::function<void()> callback, std::uint32_t guest_dpc_ptr) {
   if (!callback) {
     return;
   }
@@ -1290,6 +1418,7 @@ void DpcDispatcher::QueueHostDpc(std::function<void()> callback) {
         .context = 0U,
         .arg1 = 0U,
         .arg2 = 0U,
+        .guest_dpc_ptr = guest_dpc_ptr,
         .host_callback = std::move(callback),
     });
   }

@@ -491,6 +491,21 @@ void PushLatencySample(std::vector<double>& ring, std::size_t& cursor, double ms
     if (serialized == NO) {
       std::error_code rm_ec;
       std::filesystem::remove(tmp_path, rm_ec);
+      // When all compiled PSOs were already resolved from a warm on-disk MTL4Archive, Apple's
+      // serializer reports MTLBinaryArchiveDomain code 3 ("Nothing to serialize") because zero
+      // new binaries were needed; keep the existing verified on-disk archive intact cleanly.
+      std::error_code exist_ec;
+      if (error != nil && error.code == 3 &&
+          [error.domain isEqualToString:@"MTLBinaryArchiveDomain"] &&
+          std::filesystem::is_regular_file(output_path, exist_ec) && !exist_ec) {
+        const std::uintmax_t existing_sz = std::filesystem::file_size(output_path, exist_ec);
+        if (!exist_ec && existing_sz > 0U) {
+          if (out_bytes_written != nullptr) {
+            *out_bytes_written = static_cast<std::uint64_t>(existing_sz);
+          }
+          return true;
+        }
+      }
       const std::string err_str = FormatNsError(error, "serializeAsArchiveAndFlushToURL failed");
       if (error_out != nullptr) {
         *error_out = err_str;
@@ -572,6 +587,11 @@ struct LoadedArchiveOutcome {
   std::uint64_t bytes_on_disk = 0U;
 };
 
+[[nodiscard]] bool IsMetalShaderValidationEnabled() noexcept {
+  const char* env = std::getenv("MTL_SHADER_VALIDATION");
+  return env != nullptr && std::strcmp(env, "1") == 0;
+}
+
 [[nodiscard]] LoadedArchiveOutcome LoadLookupArchiveFromDisk(
     id<MTLDevice> device, const std::filesystem::path& archive_path,
     std::string_view expected_gpu_family) {
@@ -609,6 +629,17 @@ struct LoadedArchiveOutcome {
                    archive_path.string(), sidecar_err);
     (void)RemoveCorruptShaderArchiveFile(archive_path, sidecar_err);
     out.recovered_corrupt = true;
+    return out;
+  }
+
+  // Pitfall #2: [MTLDevice newArchiveWithURL:error:] fails under MTL_SHADER_VALIDATION=1 on
+  // macOS 27.2.1. Fall back cleanly to live MTL4Compiler without deleting the valid archive!
+  if (IsMetalShaderValidationEnabled()) {
+    XELLO_LOG_INFO(xello::base::LogCategory::kGpu,
+                   "PipelineCache: skipping MTL4Archive reload for '{}' under "
+                   "MTL_SHADER_VALIDATION=1 (preserving on-disk archive)",
+                   archive_path.string());
+    out.bytes_on_disk = inspection.file_size_bytes;
     return out;
   }
 
@@ -1377,7 +1408,17 @@ struct PipelineCache::Impl {
 
 PipelineCache::PipelineCache() : impl_(std::make_unique<Impl>()) {}
 
-PipelineCache::~PipelineCache() { Shutdown(); }
+PipelineCache::~PipelineCache() {
+  try {
+    Shutdown();
+  } catch (const std::exception& err) {
+    (void)std::fputs("PipelineCache::~PipelineCache suppressed exception: ", stderr);
+    (void)std::fputs(err.what(), stderr);
+    (void)std::fputc('\n', stderr);
+  } catch (...) {
+    (void)std::fputs("PipelineCache::~PipelineCache suppressed unknown exception\n", stderr);
+  }
+}
 
 bool PipelineCache::Initialize(Metal4Context* context, const PipelineCacheConfig& config) {
   XELLO_SIGNPOST_SCOPE(xello::base::LogCategory::kGpu, "metal4_pipeline_cache_init");
@@ -1460,6 +1501,23 @@ bool PipelineCache::Initialize(Metal4Context* context, const PipelineCacheConfig
 void PipelineCache::Shutdown() {
   if (!impl_) {
     return;
+  }
+  // Join in-flight specializations & async flushes BEFORE flipping `shutting_down` so any newly
+  // learned PSOs finish harvesting into `serializer` and persist atomically to `.mtl4archive`.
+  WaitForPendingSpecializations();
+  WaitForPendingArchiveFlushes();
+  if (!IsMetalShaderValidationEnabled()) {
+    bool should_auto_flush = false;
+    {
+      std::scoped_lock lock(impl_->mutex);
+      should_auto_flush =
+          impl_->initialized && impl_->archive_enabled && !impl_->active_archive_path.empty() &&
+          impl_->serializer != nil &&
+          impl_->pipelines_harvested_in_serializer > impl_->pipelines_harvested_at_last_flush;
+    }
+    if (should_auto_flush) {
+      (void)FlushTitleArchiveSync();
+    }
   }
   {
     std::scoped_lock lock(impl_->mutex);
@@ -1910,14 +1968,11 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
         result.error_message = "Vertex shader not compiled in PipelineCache";
         return result;
       }
-    } else if (key.emit_user_clip_planes || key.interpolator_flat_mask != 0U ||
-               key.interpolator_centroid_mask != 0U) {
+    } else if (key.emit_user_clip_planes) {
       ucode::EmitOptions custom_vs_opts{};
       custom_vs_opts.use_rgb_texture_buffers_vfetch =
           impl_->config.enable_rgb_vfetch_texture_buffers;
       custom_vs_opts.emit_user_clip_planes = key.emit_user_clip_planes;
-      custom_vs_opts.interpolator_flat_mask = key.interpolator_flat_mask;
-      custom_vs_opts.interpolator_centroid_mask = key.interpolator_centroid_mask;
       const ShaderVariantKey custom_vs_key = MakeShaderVariantKey(key.vs_hash, custom_vs_opts);
       if (const auto vvit = impl_->shader_variants.find(custom_vs_key);
           vvit != impl_->shader_variants.end()) {
@@ -2091,14 +2146,11 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
     }
   }
 
-  // Synthesize & cache custom VS variant when User Clip Planes or non-default interpolator
-  // qualifiers ([[flat]] / [[centroid_perspective]]) are active.
+  // Synthesize & cache custom VS variant when User Clip Planes are active.
   if (base_pso == nil && key.rasterization_enabled && need_vs_custom_variant) {
     ucode::EmitOptions custom_vs_opts{};
     custom_vs_opts.use_rgb_texture_buffers_vfetch = impl_->config.enable_rgb_vfetch_texture_buffers;
     custom_vs_opts.emit_user_clip_planes = key.emit_user_clip_planes;
-    custom_vs_opts.interpolator_flat_mask = key.interpolator_flat_mask;
-    custom_vs_opts.interpolator_centroid_mask = key.interpolator_centroid_mask;
     const ucode::CompiledShader rebuilt_vs =
         ucode::CompileUcodeToMsl4(vs_copy.raw_dwords, ucode::ShaderType::kVertex, custom_vs_opts);
     if (rebuilt_vs.ok) {
@@ -2240,8 +2292,6 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
     compat_opts.emit_all_interpolators = true;
     compat_opts.use_rgb_texture_buffers_vfetch = impl_->config.enable_rgb_vfetch_texture_buffers;
     compat_opts.emit_user_clip_planes = key.emit_user_clip_planes;
-    compat_opts.interpolator_flat_mask = key.interpolator_flat_mask;
-    compat_opts.interpolator_centroid_mask = key.interpolator_centroid_mask;
     const ShaderVariantKey compat_key = MakeShaderVariantKey(key.vs_hash, compat_opts);
     bool found_cached_compat = false;
     {
@@ -2643,8 +2693,6 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateGuestMeshPipeline(
   mesh_vs_opts.emit_all_interpolators = true;
   mesh_vs_opts.use_rgb_texture_buffers_vfetch = impl_->config.enable_rgb_vfetch_texture_buffers;
   mesh_vs_opts.emit_user_clip_planes = key.emit_user_clip_planes;
-  mesh_vs_opts.interpolator_flat_mask = key.interpolator_flat_mask;
-  mesh_vs_opts.interpolator_centroid_mask = key.interpolator_centroid_mask;
   const ShaderVariantKey mesh_vs_vkey = MakeShaderVariantKey(key.vs_hash, mesh_vs_opts);
 
   id<MTL4Compiler> active_compiler = nil;
@@ -3110,7 +3158,7 @@ void PipelineCache::CloseTitleArchive(bool flush_before_close) {
   WaitForPendingSpecializations();
   WaitForPendingArchiveFlushes();
 
-  if (flush_before_close) {
+  if (flush_before_close && !IsMetalShaderValidationEnabled()) {
     bool should_flush = false;
     {
       std::scoped_lock lock(impl_->mutex);
@@ -3424,10 +3472,9 @@ id<MTLComputePipelineState> LookupComputePipelineStateObject(
   return impl->compute_handle_table[idx];
 }
 
-ResolvedGuestFragmentFunction LookupGuestFragmentFunctionInternal(PipelineCache& cache,
-                                                                  std::uint64_t ps_hash,
-                                                                  bool param_gen_enable,
-                                                                  std::uint8_t param_gen_pos) {
+ResolvedGuestFragmentFunction LookupGuestFragmentFunctionInternal(
+    PipelineCache& cache, std::uint64_t ps_hash, bool param_gen_enable, std::uint8_t param_gen_pos,
+    std::uint16_t interpolator_flat_mask, std::uint16_t interpolator_centroid_mask) {
   ResolvedGuestFragmentFunction out{};
   auto* impl = cache.impl();
   if (impl == nullptr || !impl->initialized || ps_hash == 0U) {
@@ -3437,12 +3484,16 @@ ResolvedGuestFragmentFunction LookupGuestFragmentFunctionInternal(PipelineCache&
   id<MTL4Compiler> active_compiler = nil;
   CompiledShaderEntry ps_copy{};
   bool need_variant = false;
+  const bool wants_variant =
+      param_gen_enable || interpolator_flat_mask != 0U || interpolator_centroid_mask != 0U;
   const PsVariantKey pv_key{
       .ps_hash = ps_hash,
       .packed_blend_modes = 0U,
       .param_gen_enable = param_gen_enable,
       .param_gen_pos = param_gen_enable ? param_gen_pos : static_cast<std::uint8_t>(0U),
       .ps_point_sprite_coord_input = false,
+      .interpolator_flat_mask = interpolator_flat_mask,
+      .interpolator_centroid_mask = interpolator_centroid_mask,
   };
 
   {
@@ -3456,7 +3507,7 @@ ResolvedGuestFragmentFunction LookupGuestFragmentFunctionInternal(PipelineCache&
       return out;
     }
     ps_copy = it->second;
-    if (param_gen_enable && !ps_copy.raw_dwords.empty()) {
+    if (wants_variant && !ps_copy.raw_dwords.empty()) {
       if (const auto pv_it = impl->ps_blend_variants.find(pv_key);
           pv_it != impl->ps_blend_variants.end() && pv_it->second.library != nil) {
         ps_copy = pv_it->second;
@@ -3468,8 +3519,10 @@ ResolvedGuestFragmentFunction LookupGuestFragmentFunctionInternal(PipelineCache&
 
   if (need_variant) {
     ucode::EmitOptions ps_opts{};
-    ps_opts.param_gen_enable = true;
-    ps_opts.param_gen_pos = param_gen_pos;
+    ps_opts.param_gen_enable = param_gen_enable;
+    ps_opts.param_gen_pos = param_gen_enable ? param_gen_pos : static_cast<std::uint8_t>(0U);
+    ps_opts.interpolator_flat_mask = interpolator_flat_mask;
+    ps_opts.interpolator_centroid_mask = interpolator_centroid_mask;
     const ucode::CompiledShader rebuilt =
         ucode::CompileUcodeToMsl4(ps_copy.raw_dwords, ucode::ShaderType::kPixel, ps_opts);
     if (rebuilt.ok) {
@@ -3477,9 +3530,12 @@ ResolvedGuestFragmentFunction LookupGuestFragmentFunctionInternal(PipelineCache&
         MTL4LibraryDescriptor* lib_desc = [[MTL4LibraryDescriptor alloc] init];
         lib_desc.source = [NSString stringWithUTF8String:rebuilt.msl_source.c_str()];
         lib_desc.options = MakeMsl41CompileOptions();
-        lib_desc.name = [NSString stringWithFormat:@"Xello-PSTessVar-%016llX-P%u",
-                                                   static_cast<unsigned long long>(ps_hash),
-                                                   static_cast<unsigned>(param_gen_pos)];
+        lib_desc.name =
+            [NSString stringWithFormat:@"Xello-PSTessVar-%016llX-P%u-F%04X-C%04X",
+                                       static_cast<unsigned long long>(ps_hash),
+                                       static_cast<unsigned>(pv_key.param_gen_pos),
+                                       static_cast<unsigned>(interpolator_flat_mask),
+                                       static_cast<unsigned>(interpolator_centroid_mask)];
         NSError* err = nil;
         id<MTLLibrary> lib = [active_compiler newLibraryWithDescriptor:lib_desc error:&err];
         if (lib != nil) {

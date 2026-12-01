@@ -144,9 +144,15 @@ struct XboxkrnlState {
   std::uint64_t ring_buffer_size_bytes = 0U;
   std::uint32_t system_cmd_buffer_ptr = 0U;
   std::uint32_t system_cmd_buffer_gpu_id_addr = 0U;
+  struct GraphicsNotificationEntry {
+    std::uint32_t routine = 0U;
+    std::uint32_t context = 0U;
+    std::uint32_t registration_ptr = 0U;
+  };
+
   std::uint32_t vblank_callback_routine = 0U;
   std::uint32_t vblank_callback_user_data = 0U;
-  std::vector<std::uint32_t> graphics_notifications;
+  std::vector<GraphicsNotificationEntry> graphics_notifications;
   bool fallback_xenos_mmio_registered = false;
   std::shared_ptr<FallbackXenosMmioRegs> fallback_xenos_mmio_regs;
 

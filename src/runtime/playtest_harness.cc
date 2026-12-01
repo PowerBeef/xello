@@ -4,8 +4,11 @@
 #include "xello/runtime/playtest_harness.h"
 
 #include "xello/base/clock.h"
+#include "xello/base/cvar.h"
 #include "xello/base/logging.h"
 #include "xello/gpu/common/graphics_system.h"
+#include "xello/gpu/metal4/edram_rov.h"
+#include "xello/gpu/metal4/metal4_context.h"
 #include "xello/gpu/metal4/metal4_graphics_system.h"
 #include "xello/hid/gamepad_mapping.h"
 #include "xello/hid/input_system.h"
@@ -17,6 +20,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bitset>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -1163,6 +1167,35 @@ struct PlaytestLaunchTarget {
   // callback so stack unwinding on any early return or exception can never cause a tracker UAF.
   auto tracker = std::make_shared<SwapTelemetryTracker>();
 
+  if (run_config.require_live_metal4 && !emu_config.graphics_factory) {
+    const auto caps = gpu::metal4::ProbeMetal4Capabilities();
+    if (!caps.MeetsMinimumFloor()) {
+      report.boot.ok = false;
+      report.boot.stop_reason = "metal4_gpu_unavailable";
+      report.issues.push_back(MakeIssue(
+          IssueSeverity::kError, IssueCategory::kAssertionFailed, 0U, 0U,
+          "Explicit Metal 4.1 backend requested, but live Apple9 + Metal 4.1 GPU device is "
+          "unavailable (" +
+              (caps.has_device
+                   ? ("device '" + caps.device_name + "' lacks Apple9/Metal4 support")
+                   : std::string("MTLCreateSystemDefaultDevice() returned nil / sandbox-blocked")) +
+              ")",
+          "xello-gpu-metal4 (device probe)"));
+      report.error_count = 1U;
+      report.ok = false;
+      report.passed = false;
+      report.elapsed_ms = elapsed_since_start_ms();
+      report.summary = "FAIL: live Metal 4.1 GPU unavailable";
+      if (run_config.write_report_json && !run_config.output_dir.empty()) {
+        const fs::path json_path = run_config.output_dir / "playtest_report.json";
+        if (PlaytestHarness::WriteReportJson(report, json_path)) {
+          report.report_json_path = json_path.string();
+        }
+      }
+      return report;
+    }
+  }
+
   Emulator emulator;
   if (!emulator.Initialize(emu_config)) {
     report.boot.ok = false;
@@ -1175,6 +1208,35 @@ struct PlaytestLaunchTarget {
     report.passed = false;
     report.elapsed_ms = elapsed_since_start_ms();
     report.summary = "FAIL: emulator initialization failed";
+    if (run_config.write_report_json && !run_config.output_dir.empty()) {
+      const fs::path json_path = run_config.output_dir / "playtest_report.json";
+      if (PlaytestHarness::WriteReportJson(report, json_path)) {
+        report.report_json_path = json_path.string();
+      }
+    }
+    return report;
+  }
+
+  auto* metal4_gfx = dynamic_cast<gpu::metal4::Metal4GraphicsSystem*>(emulator.graphics_system());
+  if (run_config.require_live_metal4 && (metal4_gfx == nullptr || !metal4_gfx->IsInitialized())) {
+    emulator.Shutdown();
+    report.boot.ok = false;
+    report.boot.stop_reason = "metal4_gpu_unavailable";
+    report.issues.push_back(MakeIssue(
+        IssueSeverity::kError, IssueCategory::kAssertionFailed, 0U, 0U,
+        "Explicit Metal 4.1 backend requested, but Metal4GraphicsSystem failed to initialize",
+        "xello-gpu-metal4 (context initialization)"));
+    report.error_count = 1U;
+    report.ok = false;
+    report.passed = false;
+    report.elapsed_ms = elapsed_since_start_ms();
+    report.summary = "FAIL: Metal4GraphicsSystem initialization failed";
+    if (run_config.write_report_json && !run_config.output_dir.empty()) {
+      const fs::path json_path = run_config.output_dir / "playtest_report.json";
+      if (PlaytestHarness::WriteReportJson(report, json_path)) {
+        report.report_json_path = json_path.string();
+      }
+    }
     return report;
   }
 
@@ -1204,7 +1266,6 @@ struct PlaytestLaunchTarget {
     gpu::metal4::Metal4GraphicsSystem* gfx_ = nullptr;
   };
 
-  auto* metal4_gfx = dynamic_cast<gpu::metal4::Metal4GraphicsSystem*>(emulator.graphics_system());
   if (metal4_gfx != nullptr) {
     metal4_gfx->SetFramePresentCallback(
         [tracker](std::uint32_t /*w*/, std::uint32_t /*h*/, std::uint64_t swap_count) {
@@ -2835,6 +2896,8 @@ std::string_view ToString(IssueCategory category) noexcept {
       return "unimplemented_kernel_ordinal";
     case IssueCategory::kAssertionFailed:
       return "assertion_failed";
+    case IssueCategory::kDeadColorChannel:
+      return "dead_color_channel";
   }
   return "assertion_failed";
 }
@@ -2855,8 +2918,17 @@ FrameVisualMetrics FrameQualityAnalyzer::Analyze(const RgbaImage& image,
 
   std::vector<float> luma(pixels, 0.0F);
   std::array<std::uint32_t, 4096U> hist{};
+  std::bitset<32768U> seen_5bit{};
   std::uint64_t non_black_count = 0U;
   std::uint64_t magenta_count = 0U;
+  std::uint64_t r_sum = 0U;
+  std::uint64_t g_sum = 0U;
+  std::uint64_t b_sum = 0U;
+  std::uint64_t a_sum = 0U;
+  std::uint8_t r_max = 0U;
+  std::uint8_t g_max = 0U;
+  std::uint8_t b_max = 0U;
+  std::uint8_t a_max = 0U;
   double luma_sum = 0.0;
   double luma_sq_sum = 0.0;
 
@@ -2867,6 +2939,16 @@ FrameVisualMetrics FrameQualityAnalyzer::Analyze(const RgbaImage& image,
     const std::uint8_t r = image.rgba[off + 0U];
     const std::uint8_t g = image.rgba[off + 1U];
     const std::uint8_t b = image.rgba[off + 2U];
+    const std::uint8_t a = image.rgba[off + 3U];
+
+    r_sum += r;
+    g_sum += g;
+    b_sum += b;
+    a_sum += a;
+    r_max = std::max(r_max, r);
+    g_max = std::max(g_max, g);
+    b_max = std::max(b_max, b);
+    a_max = std::max(a_max, a);
 
     const double y = PixelLuma01(r, g, b);
     luma[i] = static_cast<float>(y);
@@ -2884,6 +2966,10 @@ FrameVisualMetrics FrameQualityAnalyzer::Analyze(const RgbaImage& image,
                             (static_cast<std::size_t>(g >> 4U) << 4U) |
                             static_cast<std::size_t>(b >> 4U);
     ++hist[bin];
+    const std::size_t bin5 = (static_cast<std::size_t>(r >> 3U) << 10U) |
+                             (static_cast<std::size_t>(g >> 3U) << 5U) |
+                             static_cast<std::size_t>(b >> 3U);
+    seen_5bit.set(bin5);
   }
 
   const double inv_pixels = 1.0 / static_cast<double>(pixels);
@@ -2892,6 +2978,15 @@ FrameVisualMetrics FrameQualityAnalyzer::Analyze(const RgbaImage& image,
   const double variance = std::max(0.0, (luma_sq_sum * inv_pixels) - (m.mean_luma * m.mean_luma));
   m.luma_stddev = std::sqrt(variance);
   m.magenta_missing_shader_ratio = static_cast<double>(magenta_count) * inv_pixels;
+  m.r_mean = static_cast<double>(r_sum) * inv_pixels;
+  m.g_mean = static_cast<double>(g_sum) * inv_pixels;
+  m.b_mean = static_cast<double>(b_sum) * inv_pixels;
+  m.a_mean = static_cast<double>(a_sum) * inv_pixels;
+  m.r_max = r_max;
+  m.g_max = g_max;
+  m.b_max = b_max;
+  m.a_max = a_max;
+  m.unique_colors_5bit = static_cast<std::uint32_t>(seen_5bit.count());
 
   std::uint32_t max_bin = 0U;
   std::uint32_t unique_bins = 0U;
@@ -3454,6 +3549,52 @@ std::vector<PlaytestIssue> FrameQualityAnalyzer::DetectVisualAnomalies(
     });
   }
 
+  {
+    const std::uint8_t peak_rgb = std::max({metrics.r_max, metrics.g_max, metrics.b_max});
+    const std::uint32_t dead_rgb_channels = (metrics.r_max == 0U ? 1U : 0U) +
+                                            (metrics.g_max == 0U ? 1U : 0U) +
+                                            (metrics.b_max == 0U ? 1U : 0U);
+    const std::uint32_t active_rgb_channels = 3U - dead_rgb_channels;
+    if (metrics.non_black_ratio >= thresholds.black_screen_non_black_ratio &&
+        peak_rgb >= thresholds.dead_channel_min_active_max &&
+        metrics.unique_colors_5bit >= thresholds.dead_channel_min_unique_colors_5bit &&
+        dead_rgb_channels >= 1U && dead_rgb_channels <= 2U &&
+        (active_rgb_channels >= 2U ||
+         metrics.edge_energy > thresholds.flat_solid_max_edge_energy)) {
+      std::string dead_names;
+      if (metrics.r_max == 0U) {
+        dead_names.push_back('R');
+      }
+      if (metrics.g_max == 0U) {
+        if (!dead_names.empty()) {
+          dead_names.push_back(',');
+        }
+        dead_names.push_back('G');
+      }
+      if (metrics.b_max == 0U) {
+        if (!dead_names.empty()) {
+          dead_names.push_back(',');
+        }
+        dead_names.push_back('B');
+      }
+      issues.push_back(PlaytestIssue{
+          .severity = IssueSeverity::kWarning,
+          .category = IssueCategory::kDeadColorChannel,
+          .step_index = step_index,
+          .frame_index = frame_index,
+          .screenshot_path = std::string(screenshot_path),
+          .diff_path = std::string(diff_path),
+          .metric_value = static_cast<double>(dead_rgb_channels),
+          .threshold = 0.0,
+          .diagnosis = "Non-black textured frame has dead RGB channel(s) [" + dead_names +
+                       "] (r_max=" + std::to_string(metrics.r_max) + ", g_max=" +
+                       std::to_string(metrics.g_max) + ", b_max=" + std::to_string(metrics.b_max) +
+                       ", unique_colors_5bit=" + std::to_string(metrics.unique_colors_5bit) + ")",
+          .suggested_subsystem = "xello-gpu-metal4 (SQ_TEX swizzle / channel mask)",
+      });
+    }
+  }
+
   if (metrics.tile_seam_score > thresholds.max_tile_seam_score) {
     issues.push_back(PlaytestIssue{
         .severity = IssueSeverity::kError,
@@ -3622,6 +3763,309 @@ PlaytestReport PlaytestHarness::RunXexBuffer(std::string_view module_name,
   return ExecutePlaytestSession(target, emu_config, script, run_config);
 }
 
+AbTierComparisonSummary PlaytestHarness::CompareAbTierReports(
+    const PlaytestReport& auto_report, const PlaytestReport& tier_a_report,
+    const std::filesystem::path& diff_output_dir, std::uint8_t pixel_tolerance) {
+  AbTierComparisonSummary out{};
+  out.enabled = true;
+  out.auto_output_dir = auto_report.output_dir;
+  out.tier_a_output_dir = tier_a_report.output_dir;
+  out.auto_report_json_path = auto_report.report_json_path;
+  out.tier_a_report_json_path = tier_a_report.report_json_path;
+  out.auto_swaps = auto_report.boot.swaps;
+  out.tier_a_swaps = tier_a_report.boot.swaps;
+  out.auto_tier_a_passes = auto_report.gpu.tier_a_passes;
+  out.auto_tier_b_passes = auto_report.gpu.tier_b_passes;
+  out.tier_a_mode_tier_a_passes = tier_a_report.gpu.tier_a_passes;
+  out.tier_a_mode_tier_b_passes = tier_a_report.gpu.tier_b_passes;
+
+  const std::size_t pair_count =
+      std::min<std::size_t>(auto_report.frames.size(), tier_a_report.frames.size());
+  out.frames.reserve(pair_count);
+
+  double ssim_sum = 0.0;
+  double mad_sum = 0.0;
+  double min_ssim = 1.0;
+  std::uint8_t max_diff = 0U;
+  std::size_t compared = 0U;
+  std::size_t divergent = 0U;
+  bool any_wb_div = false;
+  bool tier_a_visibly_better = false;
+  bool auto_visibly_better = false;
+
+  for (std::size_t i = 0U; i < pair_count; ++i) {
+    const PlaytestCapturedFrame& af = auto_report.frames[i];
+    const PlaytestCapturedFrame& tf = tier_a_report.frames[i];
+
+    AbTierFrameComparison fc{};
+    fc.frame_index = i;
+    fc.label = !af.label.empty() ? af.label : tf.label;
+    fc.auto_screenshot_path = af.screenshot_path;
+    fc.tier_a_screenshot_path = tf.screenshot_path;
+    fc.auto_non_black_ratio = af.metrics.non_black_ratio;
+    fc.tier_a_non_black_ratio = tf.metrics.non_black_ratio;
+    fc.auto_mean_luma = af.metrics.mean_luma;
+    fc.tier_a_mean_luma = tf.metrics.mean_luma;
+
+    if (af.screenshot_path.empty() || tf.screenshot_path.empty()) {
+      fc.diagnosis = "Missing screenshot artifact for Auto or Tier-A capture";
+      out.frames.push_back(std::move(fc));
+      continue;
+    }
+
+    const PngDecodeResult auto_png = ReadPngFile(af.screenshot_path);
+    const PngDecodeResult tier_a_png = ReadPngFile(tf.screenshot_path);
+    if (!auto_png.ok || !tier_a_png.ok) {
+      fc.diagnosis = "Failed to decode Auto or Tier-A screenshot PNG";
+      out.frames.push_back(std::move(fc));
+      continue;
+    }
+
+    RgbaImage tier_a_aligned = tier_a_png.image;
+    if (tier_a_aligned.width != auto_png.image.width ||
+        tier_a_aligned.height != auto_png.image.height) {
+      tier_a_aligned =
+          ResizeRgbaBilinear(tier_a_png.image, auto_png.image.width, auto_png.image.height);
+    }
+
+    const TierDifferentialResult diff = FrameQualityAnalyzer::CompareTierFrames(
+        tier_a_aligned.rgba, auto_png.image.rgba, auto_png.image.width, auto_png.image.height, 0.98,
+        0.05, pixel_tolerance);
+    if (!diff.ok) {
+      fc.diagnosis = diff.error_message;
+      out.frames.push_back(std::move(fc));
+      continue;
+    }
+
+    fc.ok = true;
+    fc.ssim = diff.ssim;
+    fc.structural_ssim = diff.structural_ssim;
+    fc.psnr_db = diff.psnr_db;
+    fc.color_hist_distance = diff.color_hist_distance;
+    fc.mean_abs_diff = ComputeFrameDiffMad(tier_a_aligned, auto_png.image) * 255.0;
+    fc.max_abs_diff = diff.max_abs_channel_error;
+    fc.mismatched_pixel_ratio = diff.mismatched_pixel_ratio;
+
+    const FrameVisualMetrics am = FrameQualityAnalyzer::Analyze(auto_png.image);
+    const FrameVisualMetrics tm = FrameQualityAnalyzer::Analyze(tier_a_aligned);
+    fc.auto_non_black_ratio = am.non_black_ratio;
+    fc.tier_a_non_black_ratio = tm.non_black_ratio;
+    fc.auto_mean_luma = am.mean_luma;
+    fc.tier_a_mean_luma = tm.mean_luma;
+
+    const bool auto_black = am.non_black_ratio < 0.005;
+    const bool tier_a_black = tm.non_black_ratio < 0.005;
+    const bool auto_white = (am.mean_luma > 0.97 && am.dominant_color_ratio >= 0.98);
+    const bool tier_a_white = (tm.mean_luma > 0.97 && tm.dominant_color_ratio >= 0.98);
+    fc.white_or_black_divergence = (auto_black != tier_a_black) || (auto_white != tier_a_white) ||
+                                   (std::fabs(am.mean_luma - tm.mean_luma) >= 0.35);
+    fc.matches = diff.matches && !fc.white_or_black_divergence;
+    fc.diagnosis = diff.diagnosis;
+
+    if (!diff_output_dir.empty() && !diff.diff_heatmap.empty()) {
+      char prefix[32];
+      std::snprintf(prefix, sizeof(prefix), "frame_%06zu_", i + 1U);
+      const fs::path heatmap_path =
+          diff_output_dir /
+          (std::string(prefix) + SanitizeFilenameToken(fc.label) + "_ab_diff.png");
+      if (WritePngFile(heatmap_path, diff.diff_heatmap)) {
+        fc.diff_heatmap_path = heatmap_path.string();
+      }
+    }
+
+    ++compared;
+    ssim_sum += fc.ssim;
+    mad_sum += fc.mean_abs_diff;
+    min_ssim = std::min(min_ssim, fc.ssim);
+    max_diff = std::max(max_diff, fc.max_abs_diff);
+    if (fc.white_or_black_divergence) {
+      any_wb_div = true;
+    }
+    if (!fc.matches) {
+      ++divergent;
+      const bool auto_blank_or_flat =
+          auto_black || auto_white || (am.unique_colors_5bit < 4U && am.edge_energy <= 0.003);
+      const bool tier_a_blank_or_flat =
+          tier_a_black || tier_a_white || (tm.unique_colors_5bit < 4U && tm.edge_energy <= 0.003);
+      if (auto_blank_or_flat && !tier_a_blank_or_flat) {
+        tier_a_visibly_better = true;
+      } else if (tier_a_blank_or_flat && !auto_blank_or_flat) {
+        auto_visibly_better = true;
+      }
+    }
+
+    out.frames.push_back(std::move(fc));
+  }
+
+  out.compared_frames = compared;
+  out.divergent_frames = divergent;
+  out.ok = (compared > 0U);
+  out.all_frames_match = (compared > 0U) && (divergent == 0U);
+  out.min_ssim = (compared > 0U) ? min_ssim : 0.0;
+  out.mean_ssim = (compared > 0U) ? (ssim_sum / static_cast<double>(compared)) : 0.0;
+  out.mean_abs_diff = (compared > 0U) ? (mad_sum / static_cast<double>(compared)) : 0.0;
+  out.max_abs_diff = max_diff;
+  out.white_or_black_divergence = any_wb_div;
+
+  const auto has_upstream_visual_bug = [](const PlaytestReport& r) noexcept -> bool {
+    for (const auto& iss : r.issues) {
+      if (iss.category == IssueCategory::kBlackScreen ||
+          iss.category == IssueCategory::kFlatSolidFrame ||
+          iss.category == IssueCategory::kMagentaErrorFill ||
+          iss.category == IssueCategory::kDeadColorChannel) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  std::string explanation;
+  if (compared == 0U) {
+    out.suspected_locus = "shared_upstream_cpu_ucode";
+    explanation =
+        "No comparable frames captured in Auto or Tier-A; inspect shared upstream CPU/JIT, Kernel "
+        "VBlank/VdSwap, or PM4 submission";
+  } else if (divergent > 0U) {
+    if (tier_a_visibly_better && !auto_visibly_better) {
+      out.suspected_locus = "tier_b_rov_or_clear";
+      explanation =
+          "Divergence isolated to Tier-B ROV / eDRAM clear/resolve (Tier-A TBDR renders visible "
+          "content while Auto is blank/flat; upstream CPU/UCODE OK)";
+    } else if (auto_visibly_better && !tier_a_visibly_better) {
+      out.suspected_locus = "tier_a_tbdr";
+      explanation =
+          "Divergence isolated to Tier-A TBDR attachment/blend/resolve (Auto Tier-B ROV renders "
+          "visible content while Tier-A is blank/flat; upstream CPU/UCODE OK)";
+    } else {
+      out.suspected_locus = "tier_b_rov_or_clear";
+      explanation =
+          "Divergence isolated to eDRAM Tier-B ROV/clear vs Tier-A TBDR Output-Merger (inspect "
+          "7e3/20e4/PWL/tile aliasing; shared upstream CPU/UCODE OK)";
+    }
+  } else if (has_upstream_visual_bug(auto_report) && has_upstream_visual_bug(tier_a_report)) {
+    out.suspected_locus = "shared_upstream_cpu_ucode";
+    explanation =
+        "Auto and Tier-A produced identical anomalous frames; Tier-B ROV/clear ruled out — inspect "
+        "shared upstream CPU/JIT, Kernel sync, PM4, or UCODE";
+  } else {
+    out.suspected_locus = "consistent";
+    explanation = "Tier-A TBDR matches Auto (Two-Tier ROV) within tolerance";
+  }
+
+  std::ostringstream line;
+  line << std::fixed << "[A/B Tier-A vs Auto] frames=" << out.compared_frames
+       << " divergent=" << out.divergent_frames << " min_ssim=" << std::setprecision(3)
+       << out.min_ssim << " mean_abs_diff=" << std::setprecision(2) << out.mean_abs_diff
+       << " max_diff=" << static_cast<std::uint32_t>(out.max_abs_diff)
+       << " wb_div=" << (out.white_or_black_divergence ? 1 : 0) << " locus=" << out.suspected_locus
+       << " | " << explanation;
+  out.summary_line = line.str();
+  return out;
+}
+
+namespace {
+
+class ScopedEdramModeOverride {
+ public:
+  ScopedEdramModeOverride() {
+    gpu::metal4::RegisterEdramModeCVar();
+    cvar_ = base::CVarRegistry::Instance().Register<std::string>("gpu", "edram_mode",
+                                                                 std::string("auto"));
+    saved_value_ = cvar_.Get();
+    saved_source_ = cvar_.Source();
+  }
+
+  ~ScopedEdramModeOverride() noexcept {
+    try {
+      if (cvar_.IsValid()) {
+        cvar_.ResetToDefault();
+        if (saved_source_ != base::CVarSource::kDefault) {
+          (void)cvar_.Set(std::move(saved_value_), saved_source_);
+        }
+      }
+    } catch (...) {
+      std::fputs("ScopedEdramModeOverride::~ScopedEdramModeOverride caught exception\n", stderr);
+    }
+  }
+
+  ScopedEdramModeOverride(const ScopedEdramModeOverride&) = delete;
+  ScopedEdramModeOverride& operator=(const ScopedEdramModeOverride&) = delete;
+
+  void ForceMode(std::string_view mode) {
+    if (cvar_.IsValid()) {
+      (void)cvar_.Set(std::string(mode), base::CVarSource::kRuntimeOverride);
+    }
+  }
+
+ private:
+  base::CVar<std::string> cvar_;
+  std::string saved_value_;
+  base::CVarSource saved_source_ = base::CVarSource::kDefault;
+};
+
+[[nodiscard]] PlaytestReport ExecuteAbTierASession(const PlaytestLaunchTarget& target,
+                                                   const EmulatorConfig& emu_config,
+                                                   const PlaytestScript& script,
+                                                   const PlaytestRunConfig& run_config) {
+  ScopedEdramModeOverride edram_guard;
+  const fs::path base_out = run_config.output_dir;
+
+  PlaytestRunConfig auto_cfg = run_config;
+  if (!base_out.empty()) {
+    auto_cfg.output_dir = base_out / "auto";
+  }
+  edram_guard.ForceMode("auto");
+  PlaytestReport auto_rep = ExecutePlaytestSession(target, emu_config, script, auto_cfg);
+  if (auto_rep.boot.stop_reason == "metal4_gpu_unavailable") {
+    return auto_rep;
+  }
+
+  PlaytestRunConfig tier_a_cfg = run_config;
+  if (!base_out.empty()) {
+    tier_a_cfg.output_dir = base_out / "tier_a";
+  }
+  edram_guard.ForceMode("tier_a");
+  const PlaytestReport tier_a_rep = ExecutePlaytestSession(target, emu_config, script, tier_a_cfg);
+
+  const fs::path diff_dir = base_out.empty() ? fs::path{} : (base_out / "ab_diff");
+  auto_rep.ab_tier_comparison = PlaytestHarness::CompareAbTierReports(
+      auto_rep, tier_a_rep, diff_dir, run_config.thresholds.golden_pixel_tolerance);
+  if (!base_out.empty()) {
+    auto_rep.output_dir = base_out.string();
+    if (run_config.write_report_json) {
+      const fs::path top_json = base_out / "playtest_report.json";
+      if (PlaytestHarness::WriteReportJson(auto_rep, top_json)) {
+        auto_rep.report_json_path = top_json.string();
+      }
+    }
+  }
+  return auto_rep;
+}
+
+}  // namespace
+
+PlaytestReport PlaytestHarness::RunTitleAbTierA(const std::filesystem::path& title_path,
+                                                const EmulatorConfig& emu_config,
+                                                const PlaytestScript& script,
+                                                const PlaytestRunConfig& run_config) {
+  PlaytestLaunchTarget target{};
+  target.is_buffer = false;
+  target.title_path = title_path;
+  return ExecuteAbTierASession(target, emu_config, script, run_config);
+}
+
+PlaytestReport PlaytestHarness::RunXexBufferAbTierA(std::string_view module_name,
+                                                    std::span<const std::byte> xex_bytes,
+                                                    const EmulatorConfig& emu_config,
+                                                    const PlaytestScript& script,
+                                                    const PlaytestRunConfig& run_config) {
+  PlaytestLaunchTarget target{};
+  target.is_buffer = true;
+  target.module_name = std::string(module_name);
+  target.xex_bytes = xex_bytes;
+  return ExecuteAbTierASession(target, emu_config, script, run_config);
+}
+
 std::string PlaytestHarness::SerializeReportJson(const PlaytestReport& report) {
   std::ostringstream os;
   os << std::fixed << std::setprecision(4);
@@ -3727,7 +4171,16 @@ std::string PlaytestHarness::SerializeReportJson(const PlaytestReport& report) {
        << R"(        "luma_stddev": )" << m.luma_stddev << ",\n"
        << R"(        "dominant_color_ratio": )" << m.dominant_color_ratio << ",\n"
        << R"(        "unique_quantized_colors": )" << m.unique_quantized_colors << ",\n"
-       << R"(        "edge_energy": )" << m.edge_energy << ",\n"
+       << R"(        "unique_colors_5bit": )" << m.unique_colors_5bit << ",\n"
+       << R"(        "r_mean": )" << std::setprecision(3) << m.r_mean << ",\n"
+       << R"(        "g_mean": )" << m.g_mean << ",\n"
+       << R"(        "b_mean": )" << m.b_mean << ",\n"
+       << R"(        "a_mean": )" << m.a_mean << ",\n"
+       << R"(        "r_max": )" << static_cast<std::uint32_t>(m.r_max) << ",\n"
+       << R"(        "g_max": )" << static_cast<std::uint32_t>(m.g_max) << ",\n"
+       << R"(        "b_max": )" << static_cast<std::uint32_t>(m.b_max) << ",\n"
+       << R"(        "a_max": )" << static_cast<std::uint32_t>(m.a_max) << ",\n"
+       << R"(        "edge_energy": )" << std::setprecision(5) << m.edge_energy << ",\n"
        << R"(        "magenta_missing_shader_ratio": )" << m.magenta_missing_shader_ratio << ",\n"
        << R"(        "tile_seam_score": )" << m.tile_seam_score << ",\n"
        << R"(        "has_prev_comparison": )" << (m.has_prev_comparison ? "true" : "false")
@@ -3758,6 +4211,7 @@ std::string PlaytestHarness::SerializeReportJson(const PlaytestReport& report) {
     os << "    {\n"
        << R"(      "severity": ")" << ToString(iss.severity) << "\",\n"
        << R"(      "category": ")" << ToString(iss.category) << "\",\n"
+       << R"(      "code": ")" << ToString(iss.category) << "\",\n"
        << R"(      "step_index": )" << iss.step_index << ",\n"
        << R"(      "frame_index": )" << iss.frame_index << ",\n"
        << R"(      "screenshot_path": ")" << JsonEscape(iss.screenshot_path) << "\",\n"
@@ -3768,8 +4222,70 @@ std::string PlaytestHarness::SerializeReportJson(const PlaytestReport& report) {
        << R"(      "suggested_subsystem": ")" << JsonEscape(iss.suggested_subsystem) << "\"\n"
        << "    }" << ((i + 1U < report.issues.size()) ? "," : "") << "\n";
   }
-  os << "  ]\n"
-     << "}\n";
+  os << "  ]";
+
+  if (report.ab_tier_comparison.has_value() && report.ab_tier_comparison->enabled) {
+    const AbTierComparisonSummary& ab = *report.ab_tier_comparison;
+    os << ",\n"
+       << "  \"ab_tier_comparison\": {\n"
+       << R"(    "enabled": true,)" << "\n"
+       << R"(    "ok": )" << (ab.ok ? "true" : "false") << ",\n"
+       << R"(    "all_frames_match": )" << (ab.all_frames_match ? "true" : "false") << ",\n"
+       << R"(    "auto_output_dir": ")" << JsonEscape(ab.auto_output_dir) << "\",\n"
+       << R"(    "tier_a_output_dir": ")" << JsonEscape(ab.tier_a_output_dir) << "\",\n"
+       << R"(    "auto_report_json": ")" << JsonEscape(ab.auto_report_json_path) << "\",\n"
+       << R"(    "tier_a_report_json": ")" << JsonEscape(ab.tier_a_report_json_path) << "\",\n"
+       << R"(    "auto_swaps": )" << ab.auto_swaps << ",\n"
+       << R"(    "tier_a_swaps": )" << ab.tier_a_swaps << ",\n"
+       << R"(    "auto_tier_a_passes": )" << ab.auto_tier_a_passes << ",\n"
+       << R"(    "auto_tier_b_passes": )" << ab.auto_tier_b_passes << ",\n"
+       << R"(    "tier_a_mode_tier_a_passes": )" << ab.tier_a_mode_tier_a_passes << ",\n"
+       << R"(    "tier_a_mode_tier_b_passes": )" << ab.tier_a_mode_tier_b_passes << ",\n"
+       << R"(    "compared_frames": )" << ab.compared_frames << ",\n"
+       << R"(    "divergent_frames": )" << ab.divergent_frames << ",\n"
+       << R"(    "min_ssim": )" << std::setprecision(5) << ab.min_ssim << ",\n"
+       << R"(    "mean_ssim": )" << ab.mean_ssim << ",\n"
+       << R"(    "mean_abs_diff": )" << std::setprecision(3) << ab.mean_abs_diff << ",\n"
+       << R"(    "max_abs_diff": )" << static_cast<std::uint32_t>(ab.max_abs_diff) << ",\n"
+       << R"(    "white_or_black_divergence": )"
+       << (ab.white_or_black_divergence ? "true" : "false") << ",\n"
+       << R"(    "suspected_locus": ")" << JsonEscape(ab.suspected_locus) << "\",\n"
+       << R"(    "summary_line": ")" << JsonEscape(ab.summary_line) << "\",\n"
+       << "    \"frames\": [\n";
+    for (std::size_t i = 0U; i < ab.frames.size(); ++i) {
+      const auto& fc = ab.frames[i];
+      os << "      {\n"
+         << R"(        "frame_index": )" << fc.frame_index << ",\n"
+         << R"(        "label": ")" << JsonEscape(fc.label) << "\",\n"
+         << R"(        "ok": )" << (fc.ok ? "true" : "false") << ",\n"
+         << R"(        "matches": )" << (fc.matches ? "true" : "false") << ",\n"
+         << R"(        "ssim": )" << std::setprecision(5) << fc.ssim << ",\n"
+         << R"(        "structural_ssim": )" << fc.structural_ssim << ",\n"
+         << R"(        "psnr_db": )" << std::setprecision(2) << fc.psnr_db << ",\n"
+         << R"(        "color_hist_distance": )" << std::setprecision(5) << fc.color_hist_distance
+         << ",\n"
+         << R"(        "mean_abs_diff": )" << std::setprecision(3) << fc.mean_abs_diff << ",\n"
+         << R"(        "max_abs_diff": )" << static_cast<std::uint32_t>(fc.max_abs_diff) << ",\n"
+         << R"(        "mismatched_pixel_ratio": )" << std::setprecision(5)
+         << fc.mismatched_pixel_ratio << ",\n"
+         << R"(        "auto_non_black_ratio": )" << fc.auto_non_black_ratio << ",\n"
+         << R"(        "tier_a_non_black_ratio": )" << fc.tier_a_non_black_ratio << ",\n"
+         << R"(        "auto_mean_luma": )" << fc.auto_mean_luma << ",\n"
+         << R"(        "tier_a_mean_luma": )" << fc.tier_a_mean_luma << ",\n"
+         << R"(        "white_or_black_divergence": )"
+         << (fc.white_or_black_divergence ? "true" : "false") << ",\n"
+         << R"(        "auto_screenshot_path": ")" << JsonEscape(fc.auto_screenshot_path) << "\",\n"
+         << R"(        "tier_a_screenshot_path": ")" << JsonEscape(fc.tier_a_screenshot_path)
+         << "\",\n"
+         << R"(        "diff_heatmap_path": ")" << JsonEscape(fc.diff_heatmap_path) << "\",\n"
+         << R"(        "diagnosis": ")" << JsonEscape(fc.diagnosis) << "\"\n"
+         << "      }" << ((i + 1U < ab.frames.size()) ? "," : "") << "\n";
+    }
+    os << "    ]\n"
+       << "  }";
+  }
+
+  os << "\n}\n";
   return os.str();
 }
 

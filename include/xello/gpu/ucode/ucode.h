@@ -49,9 +49,10 @@ enum class Endian : std::uint8_t {
   k16in32 = 3U,
 };
 
+// Xenos CF word 1 bit 11 (address_mode): 0 = ADDRESS_ABSOLUTE, 1 = ADDRESS_RELATIVE.
 enum class AddressingMode : std::uint8_t {
-  kRelative = 0U,
-  kAbsolute = 1U,
+  kAbsolute = 0U,
+  kRelative = 1U,
 };
 
 enum class ControlFlowOpcode : std::uint8_t {
@@ -299,7 +300,7 @@ struct RawInstructionSlot {
 // Decoded Control Flow instruction (covers all 16 CF opcodes).
 struct ControlFlowInstruction {
   ControlFlowOpcode opcode = ControlFlowOpcode::kNop;
-  AddressingMode addressing_mode = AddressingMode::kRelative;
+  AddressingMode addressing_mode = AddressingMode::kAbsolute;
 
   // Exec / Loop / Call / Jmp target address (96-bit slot index for Exec; CF index for
   // Loop/Call/Jmp).

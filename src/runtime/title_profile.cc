@@ -3,6 +3,11 @@
 
 #include "xello/runtime/title_profile.h"
 
+#include "xello/base/host_telemetry.h"
+#include "xello/base/threading.h"
+#include "xello/cpu/a64/a64_cpu_features.h"
+#include "xello/gpu/metal4/metal4_context.h"
+
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -297,6 +302,233 @@ const xello::base::CVarValue* TitleProfile::FindCVar(std::string_view full_name)
     }
   }
   return nullptr;
+}
+
+HostCapabilityProbe HostCapabilityProbe::DetectLiveHost() {
+  const xello::base::HostTelemetry host = xello::base::QueryHostTelemetry();
+  const xello::base::CoreTopology& topo = xello::base::QueryCoreTopology();
+  const xello::cpu::a64::A64CpuFeatures& cpu_feat = xello::cpu::a64::A64CpuFeatures::DetectHost();
+  const xello::gpu::metal4::Metal4HardwareCapabilities gpu =
+      xello::gpu::metal4::ProbeMetal4Capabilities();
+
+  HostCapabilityProbe probe{};
+  probe.has_metal4_gpu = gpu.has_device;
+  probe.supports_apple9 = gpu.supports_apple9;
+  probe.supports_apple10 = gpu.supports_apple10;
+  probe.supports_apple11 = gpu.supports_apple11;
+  probe.supports_metal4 = gpu.supports_metal4;
+  probe.supports_metalfx4 = gpu.supports_metalfx4;
+  probe.feat_rpres = cpu_feat.feat_rpres;
+  probe.feat_afp = cpu_feat.feat_afp || host.has_feat_afp;
+  probe.feat_cssc = cpu_feat.feat_cssc || host.has_feat_cssc;
+  probe.total_physical_cpus =
+      (topo.total_physical_cpus > 0U) ? topo.total_physical_cpus : host.physical_cpu_count;
+  probe.super_cores = topo.super_cores;
+  probe.performance_cores = topo.performance_cores;
+  probe.efficiency_cores = topo.efficiency_cores;
+  probe.unified_memory_bytes = host.memory_size_bytes;
+  return probe;
+}
+
+AppleSiliconTier ClassifyAppleSiliconTier(const HostCapabilityProbe& probe) noexcept {
+  if (probe.has_metal4_gpu && (!probe.supports_apple9 || !probe.supports_metal4)) {
+    return AppleSiliconTier::kUnsupported;
+  }
+  if (probe.supports_apple11 || (!probe.has_metal4_gpu && probe.super_cores > 0U)) {
+    return AppleSiliconTier::kM6_Apple11;
+  }
+  if (probe.supports_apple10) {
+    return AppleSiliconTier::kM5_Apple10;
+  }
+  if (probe.feat_rpres) {
+    return AppleSiliconTier::kM4_Apple9Rpres;
+  }
+  if (probe.supports_apple9 || (!probe.has_metal4_gpu && probe.total_physical_cpus > 0U)) {
+    return AppleSiliconTier::kM3_Apple9;
+  }
+  return AppleSiliconTier::kUnsupported;
+}
+
+HostTierDefaults RecommendHostTierDefaults(const HostCapabilityProbe& probe,
+                                           const xello::base::CVarRegistry* registry,
+                                           const TitleProfile* profile) {
+  constexpr std::uint64_t k_gib = 1024ULL * 1024ULL * 1024ULL;
+
+  HostTierDefaults out{};
+  out.tier = ClassifyAppleSiliconTier(probe);
+  out.enable_rpres_12bit_recip = probe.feat_rpres;
+  out.supports_neural_accelerators = probe.supports_apple10 || probe.supports_apple11 ||
+                                     (out.tier >= AppleSiliconTier::kM5_Apple10);
+
+  const std::uint64_t ram_bytes = probe.unified_memory_bytes;
+  const bool constrained_8gib = (ram_bytes > 0ULL) && (ram_bytes <= 8ULL * k_gib);
+  const bool spacious_24gib_plus = ram_bytes >= 24ULL * k_gib;
+  const std::uint32_t high_perf_cores = probe.super_cores + probe.performance_cores;
+  const std::uint32_t eff_cores = probe.efficiency_cores;
+  const std::uint32_t total_cores =
+      (probe.total_physical_cpus > 0U) ? probe.total_physical_cpus : (high_perf_cores + eff_cores);
+
+  // Texture residency budget scales with unified memory capacity (8 GiB vs 16 GiB vs 24+ GiB).
+  if (constrained_8gib) {
+    out.texture_cache_budget_mib = 768ULL;
+  } else if (spacious_24gib_plus) {
+    out.texture_cache_budget_mib = 3072ULL;
+  } else {
+    out.texture_cache_budget_mib = 1536ULL;
+  }
+
+  // Tier-specific GPU presentation & compiler concurrency defaults.
+  switch (out.tier) {
+    case AppleSiliconTier::kUnsupported:
+    case AppleSiliconTier::kM3_Apple9: {
+      out.upscaler = constrained_8gib ? "none" : "spatial";
+      out.target_fps = (constrained_8gib && high_perf_cores <= 4U && total_cores <= 8U) ? 60 : 120;
+      out.aot_hot_threshold = constrained_8gib ? 128ULL : 64ULL;
+      const std::uint32_t e_budget =
+          (eff_cores > 1U) ? (eff_cores - 1U) : std::max<std::uint32_t>(1U, total_cores / 4U);
+      out.background_aot_threads =
+          std::clamp<std::uint32_t>(e_budget, 1U, constrained_8gib ? 2U : 3U);
+      out.mtl4_compiler_threads = (constrained_8gib || total_cores <= 8U) ? 1U : 2U;
+      break;
+    }
+    case AppleSiliconTier::kM4_Apple9Rpres: {
+      out.upscaler = constrained_8gib ? "none" : "spatial";
+      out.target_fps = constrained_8gib ? 60 : 120;
+      out.aot_hot_threshold = constrained_8gib ? 96ULL : 64ULL;
+      const std::uint32_t e_budget =
+          (eff_cores > 1U) ? (eff_cores - 1U) : std::max<std::uint32_t>(2U, total_cores / 3U);
+      out.background_aot_threads =
+          std::clamp<std::uint32_t>(e_budget, 1U, constrained_8gib ? 2U : 3U);
+      out.mtl4_compiler_threads = (total_cores >= 12U) ? 3U : 2U;
+      break;
+    }
+    case AppleSiliconTier::kM5_Apple10: {
+      out.upscaler = (spacious_24gib_plus && (probe.supports_metalfx4 || !probe.has_metal4_gpu))
+                         ? "temporal"
+                         : (constrained_8gib ? "none" : "spatial");
+      out.target_fps = 120;
+      out.aot_hot_threshold = 48ULL;
+      const std::uint32_t e_budget =
+          (eff_cores > 1U) ? (eff_cores - 1U) : std::max<std::uint32_t>(2U, total_cores / 3U);
+      out.background_aot_threads = std::clamp<std::uint32_t>(e_budget, 2U, 4U);
+      out.mtl4_compiler_threads = 3U;
+      break;
+    }
+    case AppleSiliconTier::kM6_Apple11: {
+      out.upscaler = (spacious_24gib_plus && (probe.supports_metalfx4 || !probe.has_metal4_gpu))
+                         ? "temporal"
+                         : "spatial";
+      out.target_fps = 120;
+      out.aot_hot_threshold = 48ULL;
+      const std::uint32_t e_budget =
+          (eff_cores > 2U) ? (eff_cores - 2U) : std::max<std::uint32_t>(2U, total_cores / 3U);
+      out.background_aot_threads = std::clamp<std::uint32_t>(e_budget, 2U, 4U);
+      out.mtl4_compiler_threads = (total_cores >= 12U) ? 4U : 3U;
+      break;
+    }
+  }
+
+  // Respect explicit CVar / TOML / TitleProfile / Env / CLI / Runtime overrides:
+  // Precedence: RuntimeOverride > CLI > Env > ProfileToml > GlobalToml > HostTierDefault.
+  if (profile != nullptr) {
+    if (const auto* prof_up = profile->FindCVar("gpu.upscaler")) {
+      if (const auto* sval = std::get_if<std::string>(prof_up)) {
+        out.upscaler = *sval;
+        out.upscaler_overridden = true;
+      }
+    }
+    if (const auto* prof_fps = profile->FindCVar("gpu.target_fps")) {
+      if (const auto* ival = std::get_if<std::int64_t>(prof_fps)) {
+        out.target_fps = *ival;
+        out.target_fps_overridden = true;
+      }
+    }
+    if (const auto* prof_aot = profile->FindCVar("cpu.aot_hot_threshold")) {
+      if (const auto* uval = std::get_if<std::uint64_t>(prof_aot)) {
+        out.aot_hot_threshold = *uval;
+        out.aot_hot_threshold_overridden = true;
+      } else if (const auto* ival = std::get_if<std::int64_t>(prof_aot);
+                 ival != nullptr && *ival >= 0) {
+        out.aot_hot_threshold = static_cast<std::uint64_t>(*ival);
+        out.aot_hot_threshold_overridden = true;
+      }
+    }
+  }
+
+  if (registry != nullptr) {
+    const auto min_reg_source = (profile != nullptr) ? xello::base::CVarSource::kProfileToml
+                                                     : xello::base::CVarSource::kGlobalToml;
+    if (const auto snap = registry->Find("gpu.upscaler");
+        snap.has_value() && snap->type == xello::base::CVarType::kString) {
+      const bool beats_profile =
+          !out.upscaler_overridden || (snap->source >= xello::base::CVarSource::kEnv);
+      if (snap->source >= min_reg_source ||
+          (snap->source >= xello::base::CVarSource::kGlobalToml && beats_profile)) {
+        out.upscaler = std::get<std::string>(snap->value);
+        out.upscaler_overridden = true;
+      }
+    }
+    if (const auto snap = registry->Find("gpu.target_fps");
+        snap.has_value() && snap->type == xello::base::CVarType::kInt64) {
+      const bool beats_profile =
+          !out.target_fps_overridden || (snap->source >= xello::base::CVarSource::kEnv);
+      if (snap->source >= min_reg_source ||
+          (snap->source >= xello::base::CVarSource::kGlobalToml && beats_profile)) {
+        out.target_fps = std::get<std::int64_t>(snap->value);
+        out.target_fps_overridden = true;
+      }
+    }
+    if (const auto snap = registry->Find("cpu.aot_hot_threshold");
+        snap.has_value() && snap->type == xello::base::CVarType::kUint64) {
+      const bool beats_profile =
+          !out.aot_hot_threshold_overridden || (snap->source >= xello::base::CVarSource::kEnv);
+      if (snap->source >= min_reg_source ||
+          (snap->source >= xello::base::CVarSource::kGlobalToml && beats_profile)) {
+        out.aot_hot_threshold = std::get<std::uint64_t>(snap->value);
+        out.aot_hot_threshold_overridden = true;
+      }
+    }
+  }
+
+  return out;
+}
+
+HostTierDefaults RecommendHostTierDefaults(const xello::base::CVarRegistry* registry,
+                                           const TitleProfile* profile) {
+  return RecommendHostTierDefaults(HostCapabilityProbe::DetectLiveHost(), registry, profile);
+}
+
+std::size_t ApplyHostTierDefaults(xello::base::CVarRegistry& registry,
+                                  const HostTierDefaults& defaults) {
+  std::size_t applied = 0U;
+  if (!defaults.upscaler_overridden) {
+    if (const auto snap = registry.Find("gpu.upscaler");
+        snap.has_value() && snap->source == xello::base::CVarSource::kDefault) {
+      if (registry.Set<std::string>("gpu.upscaler", defaults.upscaler,
+                                    xello::base::CVarSource::kDefault)) {
+        ++applied;
+      }
+    }
+  }
+  if (!defaults.target_fps_overridden) {
+    if (const auto snap = registry.Find("gpu.target_fps");
+        snap.has_value() && snap->source == xello::base::CVarSource::kDefault) {
+      if (registry.Set<std::int64_t>("gpu.target_fps", defaults.target_fps,
+                                     xello::base::CVarSource::kDefault)) {
+        ++applied;
+      }
+    }
+  }
+  if (!defaults.aot_hot_threshold_overridden) {
+    if (const auto snap = registry.Find("cpu.aot_hot_threshold");
+        snap.has_value() && snap->source == xello::base::CVarSource::kDefault) {
+      if (registry.Set<std::uint64_t>("cpu.aot_hot_threshold", defaults.aot_hot_threshold,
+                                      xello::base::CVarSource::kDefault)) {
+        ++applied;
+      }
+    }
+  }
+  return applied;
 }
 
 }  // namespace xello::runtime

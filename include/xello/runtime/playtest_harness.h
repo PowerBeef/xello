@@ -158,6 +158,15 @@ struct FrameVisualMetrics {
   double luma_stddev = 0.0;
   double dominant_color_ratio = 0.0;
   std::uint32_t unique_quantized_colors = 0U;
+  std::uint32_t unique_colors_5bit = 0U;
+  double r_mean = 0.0;
+  double g_mean = 0.0;
+  double b_mean = 0.0;
+  double a_mean = 0.0;
+  std::uint8_t r_max = 0U;
+  std::uint8_t g_max = 0U;
+  std::uint8_t b_max = 0U;
+  std::uint8_t a_max = 0U;
   double edge_energy = 0.0;
   double magenta_missing_shader_ratio = 0.0;
   double tile_seam_score = 0.0;
@@ -267,6 +276,8 @@ struct VisualAnalyzerThresholds {
   double min_ref_structural_ssim = 0.0;
   double max_ref_color_hist_distance = 1.0;
   std::uint8_t golden_pixel_tolerance = 2U;
+  std::uint8_t dead_channel_min_active_max = 96U;
+  std::uint32_t dead_channel_min_unique_colors_5bit = 4U;
   double low_fps_threshold = 15.0;
   double stutter_p99_ms_threshold = 50.0;
   double high_rss_mib_threshold = 4096.0;
@@ -292,6 +303,7 @@ enum class IssueCategory : std::uint8_t {
   kHighRss = 10U,
   kUnimplementedKernelOrdinal = 11U,
   kAssertionFailed = 12U,
+  kDeadColorChannel = 13U,
 };
 
 [[nodiscard]] std::string_view ToString(IssueSeverity severity) noexcept;
@@ -408,9 +420,59 @@ struct PlaytestRunConfig {
   std::uint32_t max_ms = 8000U;
   bool extend_until_draw_or_deadline = false;
   bool capture_gputrace_on_error = false;
+  bool require_live_metal4 = false;
   bool emit_auto_issues = true;
   bool write_report_json = true;
   VisualAnalyzerThresholds thresholds{};
+};
+
+struct AbTierFrameComparison {
+  std::size_t frame_index = 0U;
+  std::string label;
+  std::string auto_screenshot_path;
+  std::string tier_a_screenshot_path;
+  std::string diff_heatmap_path;
+  bool ok = false;
+  bool matches = false;
+  double ssim = 0.0;
+  double structural_ssim = 0.0;
+  double psnr_db = 0.0;
+  double color_hist_distance = 0.0;
+  double mean_abs_diff = 0.0;
+  std::uint8_t max_abs_diff = 0U;
+  double mismatched_pixel_ratio = 0.0;
+  double auto_non_black_ratio = 0.0;
+  double tier_a_non_black_ratio = 0.0;
+  double auto_mean_luma = 0.0;
+  double tier_a_mean_luma = 0.0;
+  bool white_or_black_divergence = false;
+  std::string diagnosis;
+};
+
+struct AbTierComparisonSummary {
+  bool enabled = false;
+  bool ok = false;
+  bool all_frames_match = false;
+  std::string auto_output_dir;
+  std::string tier_a_output_dir;
+  std::string auto_report_json_path;
+  std::string tier_a_report_json_path;
+  std::uint64_t auto_swaps = 0U;
+  std::uint64_t tier_a_swaps = 0U;
+  std::uint64_t auto_tier_a_passes = 0U;
+  std::uint64_t auto_tier_b_passes = 0U;
+  std::uint64_t tier_a_mode_tier_a_passes = 0U;
+  std::uint64_t tier_a_mode_tier_b_passes = 0U;
+  std::size_t compared_frames = 0U;
+  std::size_t divergent_frames = 0U;
+  double min_ssim = 1.0;
+  double mean_ssim = 1.0;
+  double mean_abs_diff = 0.0;
+  std::uint8_t max_abs_diff = 0U;
+  bool white_or_black_divergence = false;
+  std::string suspected_locus;
+  std::string summary_line;
+  std::vector<AbTierFrameComparison> frames;
 };
 
 struct PlaytestReport {
@@ -431,6 +493,7 @@ struct PlaytestReport {
   std::vector<PlaytestStepRecord> steps;
   std::vector<PlaytestCapturedFrame> frames;
   std::vector<PlaytestIssue> issues;
+  std::optional<AbTierComparisonSummary> ab_tier_comparison;
   std::uint32_t error_count = 0U;
   std::uint32_t warning_count = 0U;
   std::uint32_t info_count = 0U;
@@ -449,6 +512,24 @@ class PlaytestHarness {
                                                    const EmulatorConfig& emu_config,
                                                    const PlaytestScript& script,
                                                    const PlaytestRunConfig& run_config = {});
+
+  // Automated Two-Tier eDRAM bisect: runs first with `gpu.edram_mode = "auto"` (`<out>/auto`) and
+  // then with `gpu.edram_mode = "tier_a"` (`<out>/tier_a`), compares captured frames via
+  // FrameQualityAnalyzer::CompareTierFrames(), and attaches `ab_tier_comparison` to the report.
+  [[nodiscard]] static PlaytestReport RunTitleAbTierA(const std::filesystem::path& title_path,
+                                                      const EmulatorConfig& emu_config,
+                                                      const PlaytestScript& script,
+                                                      const PlaytestRunConfig& run_config = {});
+
+  [[nodiscard]] static PlaytestReport RunXexBufferAbTierA(std::string_view module_name,
+                                                          std::span<const std::byte> xex_bytes,
+                                                          const EmulatorConfig& emu_config,
+                                                          const PlaytestScript& script,
+                                                          const PlaytestRunConfig& run_config = {});
+
+  [[nodiscard]] static AbTierComparisonSummary CompareAbTierReports(
+      const PlaytestReport& auto_report, const PlaytestReport& tier_a_report,
+      const std::filesystem::path& diff_output_dir = {}, std::uint8_t pixel_tolerance = 2U);
 
   [[nodiscard]] static std::string SerializeReportJson(const PlaytestReport& report);
   [[nodiscard]] static bool WriteReportJson(const PlaytestReport& report,

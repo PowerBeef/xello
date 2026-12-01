@@ -1651,4 +1651,252 @@ TEST_CASE("Sprint 3 Wave 3: Retail eDRAM clear isolation, DepthOnly, 4x fast-cle
   gpu.Shutdown();
 }
 
+// =============================================================================
+// Sprint #4 Track 4: Killed-Pixel memexport Guard, Retail const0100 Stream
+//                    Constant, Warm MTL4Archive Auto-Persistence & Hitch Removal
+// =============================================================================
+TEST_CASE("Sprint 4 Track 4: Killed-pixel memexport suppression, retail const0100 stream, "
+          "Shutdown MTL4Archive persistence & zero-stall OnMemoryWrite",
+          "[gpu][metal4][sprint4]") {
+  if (!RequireLiveMetal4Device()) {
+    SKIP("Live Metal 4.1 device unavailable in sandboxed ctest.");
+  }
+
+  xello::memory::Memory mem;
+  REQUIRE(mem.Initialize());
+
+  const std::filesystem::path tmp_cache_dir =
+      std::filesystem::temp_directory_path() / "xello_sprint4_gpu_archive_test";
+  std::error_code ec;
+  std::filesystem::remove_all(tmp_cache_dir, ec);
+
+  constexpr std::uint32_t k_w = 64U;
+  constexpr std::uint32_t k_h = 64U;
+
+  Metal4GraphicsConfig cfg{};
+  cfg.default_width = k_w;
+  cfg.default_height = k_h;
+  cfg.enable_vblank_thread = false;
+  cfg.start_command_processor_thread = false;
+  cfg.enable_readback_capture = true;
+  cfg.shader_cache_dir = tmp_cache_dir;
+
+  {
+    Metal4GraphicsSystem gpu(cfg);
+    REQUIRE(gpu.Initialize(&mem));
+
+    // 1. SetActiveTitleId propagates into EffectiveReadbackMode (Forza 4 = 0x4D530910 -> kFull)
+    //    and OpenTitleShaderArchive updates ActiveTitleId (RE5 = 0x434307D4 -> kFull).
+    CHECK(gpu.GetEffectiveReadbackMode() == ReadbackMode::kFast);
+    gpu.SetActiveTitleId(0x4D530910U);
+    CHECK(gpu.ActiveTitleId() == 0x4D530910U);
+    CHECK(gpu.GetEffectiveReadbackMode() == ReadbackMode::kFull);
+    REQUIRE(gpu.OpenTitleShaderArchive(0x434307D4U, tmp_cache_dir));
+    CHECK(gpu.ActiveTitleId() == 0x434307D4U);
+    CHECK(gpu.GetEffectiveReadbackMode() == ReadbackMode::kFull);
+
+    // 2. Idle OnEventWrite + OnMemoryWrite must NOT emit empty SignalFence or GPU waits!
+    const std::uint64_t fences_0 = gpu.context()->Stats().fence_signals;
+    const std::uint64_t waits_0 = gpu.context()->Stats().fence_waits;
+    gpu.OnEventWrite(0x16U);
+    gpu.OnMemoryWrite(0x00100000U, 1U, false, Endian::k8in32);
+    CHECK(gpu.context()->Stats().fence_signals == fences_0);
+    CHECK(gpu.context()->Stats().fence_waits == waits_0);
+
+    // 3. Build pixel shader with authentic retail GPU_MEMEXPORT_STREAM_CONSTANT + const0100 +
+    //    kill_gt AFTER eM0 write:
+    //      slot 0: mad eA, r0, c2, c0   (c2 = (0, 1, 0, 0), c0 = retail xe_gpu_memexport_stream_t)
+    //      slot 1: max eM0, r0, r0
+    //      slot 2: kill_gt _, c1, r0    (kills if any lane of c1 > r0; c1 = (-10, -10, -10, 0.5)
+    //                                    -> kills when r0.w < 0.5!)
+    //      slot 3: max oC0, r0, r0
+    Sprint3UcodeBuilder ps_b;
+    const std::uint32_t s_me = ps_b.AddAlu(ucode::AluInstruction{
+        .vector_opc = ucode::AluVectorOpcode::kMulAdd,
+        .vector_dest = 32U,  // eA
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {0U, 2U, 0U},
+        .src_is_const = {false, true, true},
+    });
+    (void)ps_b.AddAlu(ucode::AluInstruction{
+        .vector_opc = ucode::AluVectorOpcode::kMax,
+        .vector_dest = 0U,  // eM0
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {0U, 0U, 0U},
+    });
+    (void)ps_b.AddAlu(ucode::AluInstruction{
+        .vector_opc = ucode::AluVectorOpcode::kKillGt,
+        .vector_dest = 0U,
+        .vector_write_mask = 0x0U,
+        .src_reg = {1U, 0U, 0U},
+        .src_is_const = {true, false, false},
+    });
+    (void)ps_b.AddAlu(ucode::AluInstruction{
+        .vector_opc = ucode::AluVectorOpcode::kMax,
+        .vector_dest = 0U,
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {0U, 0U, 0U},
+    });
+    (void)ps_b.AddCf({.opcode = ucode::ControlFlowOpcode::kAlloc,
+                      .alloc_type = ucode::AllocType::kMemory,
+                      .alloc_size = 0U});
+    // Place `mad eA` + `max eM0` BEFORE `alloc colors` and `kill_gt` + `max oC0` AFTER `alloc
+    // colors` so even cross-clause `kMemExportCommit` staging is verified live on Apple M6!
+    (void)ps_b.AddCf({.opcode = ucode::ControlFlowOpcode::kExec, .address = s_me, .count = 2U});
+    (void)ps_b.AddCf({.opcode = ucode::ControlFlowOpcode::kAlloc,
+                      .alloc_type = ucode::AllocType::kInterpolators,
+                      .alloc_size = 0U});
+    (void)ps_b.AddCf(
+        {.opcode = ucode::ControlFlowOpcode::kExecEnd, .address = s_me + 2U, .count = 2U});
+
+    const auto vs = BuildPosColorVsUcode(0U);
+    const auto ps_me = ps_b.Build();
+    const auto ps_plain = BuildPassThroughPsUcode();
+    gpu.OnShaderLoad(ShaderType::kVertex, 0x21000U, vs);
+    gpu.OnShaderLoad(ShaderType::kPixel, 0x22000U, ps_me);
+
+    RegisterFile& regs = gpu.command_processor()->register_file();
+    ConfigureStandardPassState(regs, k_w, k_h);
+    // Flat-shade interp0 so vertex values (1, elem_index, payload, alpha) arrive exact with zero
+    // interpolation blur!
+    regs.Write(Register::kSqInterpolatorCntl, 0x00000001U);
+
+    constexpr std::uint32_t k_me_phys = 0x00600000U;
+    auto* me_words = reinterpret_cast<std::uint32_t*>(mem.TranslatePhysical(k_me_phys));
+    for (std::size_t i = 0U; i < 64U; ++i) {
+      me_words[i] = 0xCAFEBABEU;
+    }
+
+    // Authentic retail Xbox 360 GPU_MEMEXPORT_STREAM_CONSTANT in PS c[0] (256 + 0):
+    //   w0 = (k_me_phys >> 2) | (1u << 30)
+    //   w1 = 0x4B000000u
+    //   w2 = 0u (Endian::kNone) | (0x26u << 8) (k_32_32_32_32_FLOAT) | (1u << 16) | (0x4B0u << 20)
+    //   w3 = 0x4B000000u | 16u (max_elements = 16)
+    const Float4 stream_c0{
+        .x = std::bit_cast<float>(((k_me_phys >> 2U) & 0x3FFFFFFFU) | (1U << 30U)),
+        .y = std::bit_cast<float>(0x4B000000U),
+        .z = std::bit_cast<float>((0x26U << 8U) | (1U << 16U) | (0x4B0U << 20U)),
+        .w = std::bit_cast<float>(0x4B000000U | 16U),
+    };
+    regs.SetFloat4Constant(256U + 0U, stream_c0);
+    regs.SetFloat4Constant(256U + 1U, Float4{.x = -10.0F, .y = -10.0F, .z = -10.0F, .w = 0.5F});
+    regs.SetFloat4Constant(256U + 2U, Float4{.x = 0.0F, .y = 1.0F, .z = 0.0F, .w = 0.0F});
+
+    // Enable Tier-A alpha test (alpha_func = kGreaterEqual, ref = 0.75) to ALSO verify alpha-test
+    // discard suppresses memexport!
+    RbColorControl cc{};
+    cc.set_alpha_test_enable(true);
+    cc.set_alpha_func(CompareFunction::kGreaterEqual);
+    regs.Write(Register::kRbColorControl, cc.raw);
+    regs.WriteFloat(Register::kRbAlphaRef, 0.75F);
+
+    // Three quads:
+    //   [0..5]   Killed by `kill_gt` (r0.w = 0.1 < 0.5) targeting elem 1 -> MUST stay 0xCAFEBABE!
+    //   [6..11]  Survives `kill_gt` (r0.w = 0.6 >= 0.5) BUT killed by Tier-A alpha test
+    //            (0.6 < 0.75) targeting elem 2 -> MUST stay 0xCAFEBABE!
+    //   [12..17] Survives BOTH (`r0.w = 1.0 >= 0.75`) targeting elem 3 -> writes (1.0, 3.0, 42.5,
+    //   1.0)!
+    constexpr std::uint32_t k_vb_me = 0x00610000U;
+    const std::array<VertexPosColor4, 18U> me_quads = {{
+        // Quad 0 (left third): elem 1, w=0.1 -> killed by kill_gt
+        {-0.9F, 0.5F, 0.5F, 1.0F, 1.0F, 1.0F, 99.0F, 0.1F},
+        {-0.4F, 0.5F, 0.5F, 1.0F, 1.0F, 1.0F, 99.0F, 0.1F},
+        {-0.9F, -0.5F, 0.5F, 1.0F, 1.0F, 1.0F, 99.0F, 0.1F},
+        {-0.4F, 0.5F, 0.5F, 1.0F, 1.0F, 1.0F, 99.0F, 0.1F},
+        {-0.4F, -0.5F, 0.5F, 1.0F, 1.0F, 1.0F, 99.0F, 0.1F},
+        {-0.9F, -0.5F, 0.5F, 1.0F, 1.0F, 1.0F, 99.0F, 0.1F},
+        // Quad 1 (middle third): elem 2, w=0.6 -> killed by alpha_test (< 0.75)
+        {-0.2F, 0.5F, 0.5F, 1.0F, 1.0F, 2.0F, 88.0F, 0.6F},
+        {0.2F, 0.5F, 0.5F, 1.0F, 1.0F, 2.0F, 88.0F, 0.6F},
+        {-0.2F, -0.5F, 0.5F, 1.0F, 1.0F, 2.0F, 88.0F, 0.6F},
+        {0.2F, 0.5F, 0.5F, 1.0F, 1.0F, 2.0F, 88.0F, 0.6F},
+        {0.2F, -0.5F, 0.5F, 1.0F, 1.0F, 2.0F, 88.0F, 0.6F},
+        {-0.2F, -0.5F, 0.5F, 1.0F, 1.0F, 2.0F, 88.0F, 0.6F},
+        // Quad 2 (right third): elem 3, w=1.0 -> survives!
+        {0.4F, 0.5F, 0.5F, 1.0F, 1.0F, 3.0F, 42.5F, 1.0F},
+        {0.9F, 0.5F, 0.5F, 1.0F, 1.0F, 3.0F, 42.5F, 1.0F},
+        {0.4F, -0.5F, 0.5F, 1.0F, 1.0F, 3.0F, 42.5F, 1.0F},
+        {0.9F, 0.5F, 0.5F, 1.0F, 1.0F, 3.0F, 42.5F, 1.0F},
+        {0.9F, -0.5F, 0.5F, 1.0F, 1.0F, 3.0F, 42.5F, 1.0F},
+        {0.4F, -0.5F, 0.5F, 1.0F, 1.0F, 3.0F, 42.5F, 1.0F},
+    }};
+    WriteBeVertices(mem, k_vb_me, me_quads);
+    ConfigureVfc(regs, 0U, k_vb_me, static_cast<std::uint32_t>(me_quads.size() * 8U),
+                 Endian::k8in32);
+
+    DrawCallInfo me_draw{};
+    me_draw.primitive_type = PrimitiveType::kTriangleList;
+    me_draw.index_source = IndexSource::kAutoIndex;
+    me_draw.index_count = 18U;
+    gpu.OnDraw(me_draw);
+
+    // Because `frame_has_memexport == true`, OnMemoryWrite MUST flush & await GPU completion!
+    gpu.OnMemoryWrite(0x00100004U, 2U, false, Endian::k8in32);
+    CHECK_FALSE(gpu.context()->IsFrameActive());
+
+    // Elem 1 (offset 4..7 words) & Elem 2 (offset 8..11 words) MUST remain 0xCAFEBABE!
+    CHECK(me_words[4U] == 0xCAFEBABEU);
+    CHECK(me_words[5U] == 0xCAFEBABEU);
+    CHECK(me_words[8U] == 0xCAFEBABEU);
+    CHECK(me_words[9U] == 0xCAFEBABEU);
+
+    // Elem 3 (offset 12..15 words) MUST contain (1.0f, 3.0f, 42.5f, 1.0f)!
+    CHECK(std::abs(std::bit_cast<float>(me_words[12U]) - 1.0F) < 1e-4F);
+    CHECK(std::abs(std::bit_cast<float>(me_words[13U]) - 3.0F) < 1e-4F);
+    CHECK(std::abs(std::bit_cast<float>(me_words[14U]) - 42.5F) < 1e-4F);
+    CHECK(std::abs(std::bit_cast<float>(me_words[15U]) - 1.0F) < 1e-4F);
+
+    // 4. Verify P1-1: changing SQ_INTERPOLATOR_CNTL centroid/flat masks on 4x MSAA does NOT
+    //    recompile the vertex shader!
+    regs.Write(Register::kRbColorControl, 0U);
+    gpu.OnShaderLoad(ShaderType::kPixel, 0x23000U, ps_plain);
+    DrawCallInfo plain_draw = me_draw;
+    plain_draw.index_count = 6U;
+    plain_draw.base_vertex = 12;
+    const std::uint64_t shaders_before_msaa = gpu.pipeline_cache()->Stats().compiled_shaders;
+    RbSurfaceInfo si_4x{};
+    si_4x.set_surface_pitch(k_w);
+    si_4x.set_msaa_samples(MsaaSamples::k4X);
+    regs.Write(Register::kRbSurfaceInfo, si_4x.raw);
+    regs.Write(Register::kSqInterpolatorCntl, (1U << 16U));  // interp0 centroid on 4x MSAA
+    gpu.OnDraw(plain_draw);
+    CHECK(gpu.pipeline_cache()->Stats().compiled_shaders == shaders_before_msaa);
+
+    // Submit async Swap (frame_has_draws becomes false, zero GPU->RAM write in flight) and verify
+    // subsequent OnEventWrite + OnMemoryWrite at start of next frame do NOT trigger bogus GPU
+    // fence signals or waits!
+    (void)gpu.Swap(0U, k_w, k_h);
+    const std::uint64_t post_swap_signals = gpu.context()->Stats().fence_signals;
+    const std::uint64_t post_swap_waits = gpu.context()->Stats().fence_waits;
+    gpu.OnEventWrite(0x16U);
+    gpu.OnMemoryWrite(0x00100008U, 3U, false, Endian::k8in32);
+    CHECK(gpu.context()->Stats().fence_signals == post_swap_signals);
+    CHECK(gpu.context()->Stats().fence_waits == post_swap_waits);
+
+    // 5. Shutdown() WITHOUT manual FlushTitleShaderArchiveSync() must auto-persist .mtl4archive!
+    gpu.Shutdown();
+  }
+
+  const char* sv_env = std::getenv("MTL_SHADER_VALIDATION");
+  const bool sv_on = (sv_env != nullptr && std::strcmp(sv_env, "1") == 0);
+  if (!sv_on) {
+    const std::string_view fam = DetectRuntimeGpuFamilyTag();
+    const std::filesystem::path arch_path = BuildShaderArchivePath(tmp_cache_dir, 0x434307D4U, fam);
+    REQUIRE(std::filesystem::is_regular_file(arch_path));
+    CHECK(std::filesystem::file_size(arch_path) >= 64U);
+
+    // Warm relaunch via Metal4GraphicsSystem loads the auto-persisted archive!
+    Metal4GraphicsSystem warm_gpu(cfg);
+    REQUIRE(warm_gpu.Initialize(&mem));
+    REQUIRE(warm_gpu.OpenTitleShaderArchive(0x434307D4U, tmp_cache_dir));
+    CHECK(warm_gpu.pipeline_cache()->HasLoadedArchive());
+    warm_gpu.Shutdown();
+  }
+
+  std::filesystem::remove_all(tmp_cache_dir, ec);
+}
+
 }  // namespace xello::gpu::metal4

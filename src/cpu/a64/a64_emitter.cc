@@ -6,6 +6,7 @@
 #include "xello/base/bit_ops.h"
 #include "xello/base/logging.h"
 
+#include <algorithm>
 #include <bit>
 #include <cassert>
 #include <cstring>
@@ -1327,6 +1328,14 @@ Label& A64Emitter::LabelForBlock(const hir::HIRBlock* block) {
   return block_labels_[block];
 }
 
+Label& A64Emitter::TargetLabelForCondBranch(const hir::HIRInstr* branch_instr,
+                                            const hir::HIRBlock* dst_block) {
+  if (module_has_vmx_fp_ && fpcr_plan_.redirect_cond_branches_to_vmx_stub.contains(branch_instr)) {
+    return vmx_entry_stub_labels_[dst_block];
+  }
+  return block_labels_[dst_block];
+}
+
 // ============================================================================
 // Canonical Calling Thunks (Darwin Frame Chain + Pinned x19..x23 + Zero x18)
 // ============================================================================
@@ -1670,7 +1679,8 @@ void A64Emitter::AnalyzeFrame(const hir::HIRModule& module) {
   fused_elided_instrs_.clear();
   fused_branch_to_extract_bit_.clear();
   block_labels_.clear();
-  block_exit_fpcr_mode_.clear();
+  vmx_entry_stub_labels_.clear();
+  fpcr_plan_ = ModuleFpcrPlan{};
   needs_helper_save_area_ = false;
   module_has_vmx_fp_ = false;
   fpcr_mode_ = FpcrMode::kScalar;
@@ -1771,6 +1781,10 @@ void A64Emitter::AnalyzeFrame(const hir::HIRModule& module) {
 
   frame_size_ =
       static_cast<std::int32_t>(base::AlignUp(static_cast<std::size_t>(cursor), std::size_t{16}));
+
+  if (module_has_vmx_fp_) {
+    fpcr_plan_ = ComputeModuleFpcrPlan(module);
+  }
 }
 
 void A64Emitter::EmitPrologue() {
@@ -2031,6 +2045,449 @@ void A64Emitter::OnContextStoreFpcrCheck(std::int64_t offset) noexcept {
   }
 }
 
+FpcrMode A64Emitter::StepInstrFpcrMode(const hir::HIRInstr* instr, FpcrMode cur_mode) noexcept {
+  if (instr == nullptr) {
+    return cur_mode;
+  }
+  if (InstrRequiresScalarFpcr(instr)) {
+    return FpcrMode::kScalar;
+  }
+  if (InstrRequiresVmxFpcr(instr)) {
+    return FpcrMode::kVmx;
+  }
+
+  switch (instr->opcode) {
+    case hir::Opcode::kVecShiftLeft:
+    case hir::Opcode::kVecShiftRight:
+    case hir::Opcode::kVecShiftArithRight: {
+      const hir::VecShiftMode mode = hir::UnpackVecShiftMode(instr->flags);
+      if (mode == hir::VecShiftMode::kByte128 || mode == hir::VecShiftMode::kBit128) {
+        return FpcrMode::kScalar;
+      }
+      return cur_mode;
+    }
+    case hir::Opcode::kVecLog2:
+    case hir::Opcode::kVecExp2:
+      return FpcrMode::kScalar;
+    case hir::Opcode::kVecPack: {
+      const auto pack_type = static_cast<hir::PackType>(instr->flags & 0xFFU);
+      if (pack_type == hir::PackType::kInt8Saturate || pack_type == hir::PackType::kUint8Saturate ||
+          pack_type == hir::PackType::kInt16Saturate ||
+          pack_type == hir::PackType::kUint16Saturate || pack_type == hir::PackType::kUint8Wrap ||
+          pack_type == hir::PackType::kUint16Wrap) {
+        return cur_mode;
+      }
+      return FpcrMode::kScalar;
+    }
+    case hir::Opcode::kVecUnpack: {
+      const auto pack_type = static_cast<hir::PackType>(instr->flags & 0xFFU);
+      if (pack_type == hir::PackType::kSbyteHi || pack_type == hir::PackType::kSbyteLo ||
+          pack_type == hir::PackType::kShortHi || pack_type == hir::PackType::kShortLo ||
+          pack_type == hir::PackType::kFloat16_4) {
+        return cur_mode;
+      }
+      return FpcrMode::kScalar;
+    }
+    case hir::Opcode::kLoadAcquireReserve:
+    case hir::Opcode::kStoreReleaseConditional:
+    case hir::Opcode::kLoadClock:
+    case hir::Opcode::kCall:
+    case hir::Opcode::kCallIndirect:
+    case hir::Opcode::kReturn:
+    case hir::Opcode::kTrap:
+    case hir::Opcode::kDebugBreak:
+      return FpcrMode::kScalar;
+    case hir::Opcode::kCallExtern:
+      if (instr->src1.offset == ppc::ppc_internal_sync_vscr_extern_id) {
+        return FpcrMode::kVmx;
+      }
+      return FpcrMode::kScalar;
+    case hir::Opcode::kStoreContext: {
+      const std::int64_t offset = instr->src1.offset;
+      if (std::cmp_equal(offset, ppc::OffsetOfVscr())) {
+        return (cur_mode == FpcrMode::kVmx) ? FpcrMode::kUnknown : cur_mode;
+      }
+      if (std::cmp_equal(offset, ppc::OffsetOfFpscr())) {
+        return (cur_mode == FpcrMode::kScalar) ? FpcrMode::kUnknown : cur_mode;
+      }
+      return cur_mode;
+    }
+    default:
+      return cur_mode;
+  }
+}
+
+ModuleFpcrPlan A64Emitter::ComputeModuleFpcrPlan(const hir::HIRModule& module) {
+  ModuleFpcrPlan plan{};
+  if (module.EntryBlock() == nullptr) {
+    return plan;
+  }
+
+  std::vector<const hir::HIRBlock*> blocks;
+  std::unordered_map<const hir::HIRBlock*, std::uint32_t> block_to_idx;
+  for (const hir::HIRBlock* b = module.EntryBlock(); b != nullptr; b = b->next) {
+    const auto idx = static_cast<std::uint32_t>(blocks.size());
+    blocks.push_back(b);
+    block_to_idx.emplace(b, idx);
+  }
+  const auto num_blocks = static_cast<std::uint32_t>(blocks.size());
+
+  auto dominates = [&](const hir::HIRBlock* dom, const hir::HIRBlock* node) noexcept -> bool {
+    const hir::HIRBlock* cur = node;
+    for (std::uint32_t steps = 0U; cur != nullptr && steps <= num_blocks; ++steps) {
+      if (cur == dom) {
+        return true;
+      }
+      if (cur == cur->idom) {
+        break;
+      }
+      cur = cur->idom;
+    }
+    return false;
+  };
+
+  auto is_uncond_stop = [](const hir::HIRInstr* instr) noexcept -> bool {
+    switch (instr->opcode) {
+      case hir::Opcode::kBranch:
+      case hir::Opcode::kReturn:
+      case hir::Opcode::kTrap:
+        return true;
+      case hir::Opcode::kCall:
+      case hir::Opcode::kCallIndirect:
+      case hir::Opcode::kCallExtern: {
+        const auto flags = static_cast<hir::CallFlags>(instr->flags);
+        return hir::HasCallFlag(flags, hir::CallFlags::kTail) ||
+               hir::HasCallFlag(flags, hir::CallFlags::kNoReturn);
+      }
+      default:
+        return false;
+    }
+  };
+
+  struct OutSite {
+    std::uint32_t src_idx = 0U;
+    std::uint32_t dst_idx = 0U;
+    const hir::HIRInstr* branch_instr = nullptr;  // nullptr == sequential fallthrough
+    bool is_conditional = false;
+    bool is_back_edge = false;
+  };
+
+  std::vector<std::vector<OutSite>> out_sites(num_blocks);
+  std::vector<std::vector<std::uint32_t>> in_preds(num_blocks);
+  std::vector<std::vector<std::uint32_t>> back_edge_sources(num_blocks);
+
+  const bool cfg_valid = module.IsCfgValid();
+  for (std::uint32_t u = 0U; u < num_blocks; ++u) {
+    const hir::HIRBlock* blk = blocks[u];
+    bool stopped = false;
+    for (const hir::HIRInstr* instr = blk->instr_head; instr != nullptr; instr = instr->next) {
+      if (instr->opcode == hir::Opcode::kBranchTrue || instr->opcode == hir::Opcode::kBranchFalse) {
+        if (instr->src2.label != nullptr && instr->src2.label->block != nullptr) {
+          if (const auto it = block_to_idx.find(instr->src2.label->block);
+              it != block_to_idx.end()) {
+            const std::uint32_t v = it->second;
+            const bool back = cfg_valid ? dominates(blocks[v], blk) : (v <= u);
+            out_sites[u].push_back(OutSite{
+                .src_idx = u,
+                .dst_idx = v,
+                .branch_instr = instr,
+                .is_conditional = true,
+                .is_back_edge = back,
+            });
+            in_preds[v].push_back(u);
+            if (back) {
+              back_edge_sources[v].push_back(u);
+            }
+          }
+        }
+      } else if (instr->opcode == hir::Opcode::kBranch) {
+        if (instr->src1.label != nullptr && instr->src1.label->block != nullptr) {
+          if (const auto it = block_to_idx.find(instr->src1.label->block);
+              it != block_to_idx.end()) {
+            const std::uint32_t v = it->second;
+            const bool back = cfg_valid ? dominates(blocks[v], blk) : (v <= u);
+            out_sites[u].push_back(OutSite{
+                .src_idx = u,
+                .dst_idx = v,
+                .branch_instr = instr,
+                .is_conditional = false,
+                .is_back_edge = back,
+            });
+            in_preds[v].push_back(u);
+            if (back) {
+              back_edge_sources[v].push_back(u);
+            }
+          }
+        }
+        stopped = true;
+        break;
+      } else if (is_uncond_stop(instr)) {
+        stopped = true;
+        break;
+      }
+    }
+    if (!stopped && blk->next != nullptr && (u + 1U) < num_blocks) {
+      const std::uint32_t v = u + 1U;
+      out_sites[u].push_back(OutSite{
+          .src_idx = u,
+          .dst_idx = v,
+          .branch_instr = nullptr,
+          .is_conditional = false,
+          .is_back_edge = false,
+      });
+      in_preds[v].push_back(u);
+    }
+  }
+
+  // Forward reachability from EntryBlock (0).
+  std::vector<bool> reachable(num_blocks, false);
+  {
+    std::vector<std::uint32_t> stack;
+    reachable[0U] = true;
+    stack.push_back(0U);
+    while (!stack.empty()) {
+      const std::uint32_t u = stack.back();
+      stack.pop_back();
+      for (const OutSite& s : out_sites[u]) {
+        if (!reachable[s.dst_idx]) {
+          reachable[s.dst_idx] = true;
+          stack.push_back(s.dst_idx);
+        }
+      }
+    }
+  }
+
+  // Natural-loop discovery & pure-VMX128 loop-header qualification.
+  std::vector<bool> promoted_vmx_header(num_blocks, false);
+  std::vector<std::vector<bool>> in_loop_of(num_blocks);
+
+  for (std::uint32_t h = 0U; h < num_blocks; ++h) {
+    if (!reachable[h] || back_edge_sources[h].empty()) {
+      continue;
+    }
+
+    std::vector<bool> in_loop(num_blocks, false);
+    in_loop[h] = true;
+    std::vector<std::uint32_t> rev_stack;
+    bool any_reachable_back = false;
+    for (const std::uint32_t src : back_edge_sources[h]) {
+      if (!reachable[src]) {
+        continue;
+      }
+      any_reachable_back = true;
+      if (!in_loop[src]) {
+        in_loop[src] = true;
+        rev_stack.push_back(src);
+      }
+    }
+    if (!any_reachable_back) {
+      continue;
+    }
+
+    while (!rev_stack.empty()) {
+      const std::uint32_t x = rev_stack.back();
+      rev_stack.pop_back();
+      for (const std::uint32_t p : in_preds[x]) {
+        if (reachable[p] && !in_loop[p]) {
+          in_loop[p] = true;
+          rev_stack.push_back(p);
+        }
+      }
+    }
+
+    // Verify single-entry reducible natural loop rooted at `h`.
+    if (h != 0U && in_loop[0U]) {
+      continue;
+    }
+    bool reducible = true;
+    for (std::uint32_t x = 0U; x < num_blocks; ++x) {
+      if (!in_loop[x] || x == h) {
+        continue;
+      }
+      for (const std::uint32_t p : in_preds[x]) {
+        if (reachable[p] && !in_loop[p]) {
+          reducible = false;
+          break;
+        }
+      }
+      if (!reducible) {
+        break;
+      }
+    }
+    if (!reducible) {
+      continue;
+    }
+
+    // Check that all internal loop paths from `h` (when entering `h` in kVmx) stay in kVmx across
+    // every intra-loop edge (including back-edges to `h`) and actually execute >= 1 VMX FP op.
+    bool loop_uses_vmx = false;
+    bool pure_vmx_cycles = true;
+    for (std::uint32_t x = 0U; x < num_blocks && pure_vmx_cycles; ++x) {
+      if (!in_loop[x]) {
+        continue;
+      }
+      FpcrMode cur = FpcrMode::kVmx;
+      std::size_t site_cursor = 0U;
+      bool left_vmx_so_far = false;
+      for (const hir::HIRInstr* instr = blocks[x]->instr_head; instr != nullptr;
+           instr = instr->next) {
+        if (InstrUsesVmxFpcrSync(instr)) {
+          loop_uses_vmx = true;
+        }
+        cur = StepInstrFpcrMode(instr, cur);
+        if (cur != FpcrMode::kVmx) {
+          left_vmx_so_far = true;
+        }
+        while (site_cursor < out_sites[x].size() &&
+               out_sites[x][site_cursor].branch_instr == instr) {
+          const OutSite& s = out_sites[x][site_cursor];
+          if (in_loop[s.dst_idx] && (cur != FpcrMode::kVmx || left_vmx_so_far)) {
+            pure_vmx_cycles = false;
+            break;
+          }
+          ++site_cursor;
+        }
+        if (!pure_vmx_cycles || is_uncond_stop(instr)) {
+          break;
+        }
+      }
+      while (pure_vmx_cycles && site_cursor < out_sites[x].size()) {
+        const OutSite& s = out_sites[x][site_cursor];
+        if (in_loop[s.dst_idx] && (cur != FpcrMode::kVmx || left_vmx_so_far)) {
+          pure_vmx_cycles = false;
+          break;
+        }
+        ++site_cursor;
+      }
+    }
+
+    if (loop_uses_vmx && pure_vmx_cycles) {
+      promoted_vmx_header[h] = true;
+      in_loop_of[h] = std::move(in_loop);
+    }
+  }
+
+  // Optimistic greatest-fixed-point dataflow over {kUnvisited(3) > {kScalar(0), kVmx(1)} >
+  // kUnknown(2)}.
+  constexpr std::uint8_t k_unvisited = 3U;
+  auto meet_mode = [](std::uint8_t lhs, FpcrMode rhs) noexcept -> std::uint8_t {
+    const auto r = static_cast<std::uint8_t>(rhs);
+    if (lhs == k_unvisited) {
+      return r;
+    }
+    if (lhs == r) {
+      return lhs;
+    }
+    return static_cast<std::uint8_t>(FpcrMode::kUnknown);
+  };
+
+  std::vector<std::uint8_t> entry_state(num_blocks, k_unvisited);
+  std::vector<bool> in_worklist(num_blocks, false);
+  std::vector<std::uint32_t> worklist;
+
+  entry_state[0U] =
+      static_cast<std::uint8_t>(promoted_vmx_header[0U] ? FpcrMode::kVmx : FpcrMode::kScalar);
+  worklist.push_back(0U);
+  in_worklist[0U] = true;
+
+  std::size_t wl_head = 0U;
+  while (wl_head < worklist.size()) {
+    const std::uint32_t u = worklist[wl_head++];
+    in_worklist[u] = false;
+
+    auto cur = static_cast<FpcrMode>(entry_state[u]);
+    std::size_t site_cursor = 0U;
+
+    auto propagate_site = [&](const OutSite& s, FpcrMode raw_mode) {
+      const std::uint32_t v = s.dst_idx;
+      const FpcrMode eff_mode =
+          (promoted_vmx_header[v] && !in_loop_of[v][u]) ? FpcrMode::kVmx : raw_mode;
+      const std::uint8_t next_state = meet_mode(entry_state[v], eff_mode);
+      if (next_state != entry_state[v]) {
+        entry_state[v] = next_state;
+        if (!in_worklist[v]) {
+          in_worklist[v] = true;
+          worklist.push_back(v);
+        }
+      }
+    };
+
+    for (const hir::HIRInstr* instr = blocks[u]->instr_head; instr != nullptr;
+         instr = instr->next) {
+      cur = StepInstrFpcrMode(instr, cur);
+      while (site_cursor < out_sites[u].size() && out_sites[u][site_cursor].branch_instr == instr) {
+        propagate_site(out_sites[u][site_cursor], cur);
+        ++site_cursor;
+      }
+      if (is_uncond_stop(instr)) {
+        break;
+      }
+    }
+    while (site_cursor < out_sites[u].size()) {
+      propagate_site(out_sites[u][site_cursor], cur);
+      ++site_cursor;
+    }
+  }
+
+  plan.block_entry_mode.reserve(num_blocks);
+  for (std::uint32_t u = 0U; u < num_blocks; ++u) {
+    const FpcrMode resolved = (!reachable[u] || entry_state[u] == k_unvisited)
+                                  ? FpcrMode::kUnknown
+                                  : static_cast<FpcrMode>(entry_state[u]);
+    plan.block_entry_mode.emplace(blocks[u], resolved);
+  }
+
+  plan.pre_switch_function_entry_to_vmx = promoted_vmx_header[0U];
+
+  std::vector<bool> stub_needed(num_blocks, false);
+  for (std::uint32_t u = 0U; u < num_blocks; ++u) {
+    if (!reachable[u]) {
+      continue;
+    }
+    FpcrMode cur = plan.block_entry_mode[blocks[u]];
+    std::size_t site_cursor = 0U;
+
+    auto record_edge_transition = [&](const OutSite& s, FpcrMode raw_mode) {
+      const std::uint32_t v = s.dst_idx;
+      if (!promoted_vmx_header[v] || in_loop_of[v][u] || raw_mode == FpcrMode::kVmx) {
+        return;
+      }
+      if (s.branch_instr == nullptr) {
+        plan.pre_switch_fallthrough_blocks_to_vmx.insert(blocks[u]);
+      } else if (!s.is_conditional) {
+        plan.pre_switch_uncond_branches_to_vmx.insert(s.branch_instr);
+      } else {
+        plan.redirect_cond_branches_to_vmx_stub.insert(s.branch_instr);
+        stub_needed[v] = true;
+      }
+    };
+
+    for (const hir::HIRInstr* instr = blocks[u]->instr_head; instr != nullptr;
+         instr = instr->next) {
+      cur = StepInstrFpcrMode(instr, cur);
+      while (site_cursor < out_sites[u].size() && out_sites[u][site_cursor].branch_instr == instr) {
+        record_edge_transition(out_sites[u][site_cursor], cur);
+        ++site_cursor;
+      }
+      if (is_uncond_stop(instr)) {
+        break;
+      }
+    }
+    while (site_cursor < out_sites[u].size()) {
+      record_edge_transition(out_sites[u][site_cursor], cur);
+      ++site_cursor;
+    }
+  }
+
+  for (std::uint32_t v = 0U; v < num_blocks; ++v) {
+    if (stub_needed[v]) {
+      plan.vmx_stub_headers.push_back(blocks[v]);
+    }
+  }
+
+  return plan;
+}
+
 A64EmitOutput A64Emitter::EmitModule(const hir::HIRModule& module) {
   if (module.EntryBlock() == nullptr) {
     return A64EmitOutput{};
@@ -2059,9 +2516,12 @@ A64EmitOutput A64Emitter::EmitModule(const hir::HIRModule& module) {
       ResetScratchBuffer(est_bytes);
 
       block_labels_.clear();
-      block_exit_fpcr_mode_.clear();
+      vmx_entry_stub_labels_.clear();
       for (const hir::HIRBlock* b = module.EntryBlock(); b != nullptr; b = b->next) {
         block_labels_.try_emplace(b);
+      }
+      for (const hir::HIRBlock* hdr : fpcr_plan_.vmx_stub_headers) {
+        vmx_entry_stub_labels_.try_emplace(hdr);
       }
       epilogue_label_ = Label{};
       fpcr_mode_ = FpcrMode::kScalar;
@@ -2071,30 +2531,15 @@ A64EmitOutput A64Emitter::EmitModule(const hir::HIRModule& module) {
       for (const hir::HIRBlock* block = module.EntryBlock(); block != nullptr;
            block = block->next) {
         current_block_ = block;
-        if (!module_has_vmx_fp_ ||
-            (block == module.EntryBlock() && block->incoming_edge_count == 0U)) {
+        if (!module_has_vmx_fp_) {
           fpcr_mode_ = FpcrMode::kScalar;
-        } else if (module.IsCfgValid() && block->incoming_edge_count > 0U &&
-                   block != module.EntryBlock()) {
-          bool first = true;
-          FpcrMode joined = FpcrMode::kUnknown;
-          for (const hir::HIREdge* e = block->incoming_edge_head; e != nullptr; e = e->dst_next) {
-            const auto it = block_exit_fpcr_mode_.find(e->src);
-            if (it == block_exit_fpcr_mode_.end() || it->second == FpcrMode::kUnknown) {
-              joined = FpcrMode::kUnknown;
-              break;
-            }
-            if (first) {
-              joined = it->second;
-              first = false;
-            } else if (joined != it->second) {
-              joined = FpcrMode::kUnknown;
-              break;
-            }
-          }
-          fpcr_mode_ = joined;
         } else {
-          fpcr_mode_ = FpcrMode::kUnknown;
+          if (block == module.EntryBlock() && fpcr_plan_.pre_switch_function_entry_to_vmx) {
+            EnsureFpcrMode(FpcrMode::kVmx);
+          }
+          const auto mode_it = fpcr_plan_.block_entry_mode.find(block);
+          fpcr_mode_ =
+              (mode_it != fpcr_plan_.block_entry_mode.end()) ? mode_it->second : FpcrMode::kUnknown;
         }
 
         cg_->L(block_labels_[block]);
@@ -2115,11 +2560,18 @@ A64EmitOutput A64Emitter::EmitModule(const hir::HIRModule& module) {
             return A64EmitOutput{};
           }
         }
-        block_exit_fpcr_mode_[block] = fpcr_mode_;
+        if (module_has_vmx_fp_ && fpcr_plan_.pre_switch_fallthrough_blocks_to_vmx.contains(block)) {
+          EnsureFpcrMode(FpcrMode::kVmx);
+        }
       }
 
       current_block_ = nullptr;
       EmitEpilogue();
+      for (const hir::HIRBlock* hdr : fpcr_plan_.vmx_stub_headers) {
+        cg_->L(vmx_entry_stub_labels_[hdr]);
+        EmitSyncVmxFpcr();
+        cg_->b(block_labels_[hdr]);
+      }
       cg_->ready();
 
       assert((cg_->getSize() % sizeof(std::uint32_t)) == 0U);

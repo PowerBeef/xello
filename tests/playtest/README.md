@@ -1,26 +1,47 @@
 # Xello Deterministic Playtest & Visual/Perf Feedback Harness
 
-This directory hosts reusable, generic `.playtest.toml` scripts for Xello's automated Xbox 360 playtesting, visual quality analysis, golden-frame regression checking, and correlated performance telemetry loop (`xello-cli --stage=playtest`).
+This directory hosts reusable, generic `.playtest.toml` scripts and real-hardware `.reference.toml` manifests for Xello's automated Xbox 360 playtesting, visual quality analysis, Tier-A vs. Tier-B eDRAM differential bisects, and correlated performance telemetry loop (`xello-cli --stage=playtest`).
 
-> **Clean-Room Rule:** Never commit game assets, screenshots, `.gputrace` files, or machine-specific paths to `games/` or `SystemUpdate/` here. All playtest outputs default to `.local-baselines/playtest/` (strictly `.gitignore`d).
+> **Clean-Room Rule:** Never commit game assets, retail corpus screenshots from `.local-baselines/`, `.gputrace` files, or machine-specific paths to `games/` or `SystemUpdate/` here. All playtest outputs default to `.local-baselines/playtest/` (strictly `.gitignore`d).
+
+---
+
+## Reusable Templates (`tests/playtest/templates/`)
+
+| Template | Default Cap | Purpose |
+| :--- | :---: | :--- |
+| [title_boot_and_press_start.playtest.toml](templates/title_boot_and_press_start.playtest.toml) | `10,000 ms` | Fast menu-navigation smoke probe (`boot → capture → START → DPAD_DOWN + A → capture`). |
+| [deep_boot_progression.playtest.toml](templates/deep_boot_progression.playtest.toml) | `26,000 ms` | **Deep retail boot probe (`45 / 95 / 145` swaps):** waits for ~45, ~95 (`+50`), and ~145 (`+50`) `VdSwap`s interspersed with `START` & `A` presses, capturing `swap_45`, `swap_95`, and `swap_145` PNGs and checking non-magenta / tile-seam invariants past initial MPQ/package loads and splash transitions. |
+| [gameplay_input_sweep.playtest.toml](templates/gameplay_input_sweep.playtest.toml) | `12,000 ms` | Analog stick (`LX/LY`, `RX/RY`), trigger (`LT/RT`), bumper, and face-button sweep with frametime, RSS & AUHAL underrun gates. |
 
 ---
 
 ## Quick Start
 
 ```bash
-# Single title using the built-in menu-navigation probe (START -> DPAD_DOWN -> A)
-xello-cli --stage=playtest --title=/path/to/title.iso
+# 1. Deep retail boot progression probe (45 / 95 / 145 swaps + real-hardware reference spec)
+xello-cli --stage=playtest \
+  --title="./games/<TITLE_ISO_OR_DIR>" \
+  --playtest-script=tests/playtest/templates/deep_boot_progression.playtest.toml \
+  --playtest-ref-spec=tests/playtest/reference_specs/<TITLE_ID>.reference.toml \
+  --playtest-out=.local-baselines/playtest/deep_probe \
+  --playtest-capture-gputrace-on-error
 
-# Single title with a custom declarative script & golden reference comparison
+# 2. Automated 10s Tier-A vs. Auto eDRAM A/B bisect (isolates ROV/clear vs. upstream CPU/UCODE bugs)
+xello-cli --stage=playtest \
+  --title="./games/<TITLE_ISO_OR_DIR>" \
+  --playtest-ab-tier-a \
+  --playtest-max-ms=10000 \
+  --playtest-out=.local-baselines/playtest/ab_bisect
+
+# 3. Single title with golden reference comparison
 xello-cli --stage=playtest \
   --title=/path/to/title.iso \
   --playtest-script=tests/playtest/templates/title_boot_and_press_start.playtest.toml \
   --playtest-golden-dir=/path/to/golden_pngs \
-  --playtest-out=.local-baselines/playtest/my_run \
-  --playtest-capture-gputrace-on-error
+  --playtest-out=.local-baselines/playtest/my_run
 
-# Read-only corpus sweep (--smoke selects one anchor title; --full tests all titles)
+# 4. Read-only corpus sweep (--smoke selects one anchor title; --full tests all titles)
 xello-cli --stage=playtest --games-dir=./games --smoke --playtest-max-ms=8000
 ```
 
@@ -28,14 +49,15 @@ xello-cli --stage=playtest --games-dir=./games --smoke --playtest-max-ms=8000
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
-| `--title=<path>` | — | Single Xbox 360 title (`.iso`, `.zar`, `.xex`, GOD/SVOD, STFS, or directory). |
+| `--title=<path>` | — | Single Xbox 360 title (`.iso`, `.zar`, `.xex`, GOD/SVOD, STFS/PIRS, or directory). |
 | `--games-dir=<dir>` | — | Read-only title corpus directory (auto-discovers sibling `dlc/`). |
 | `--playtest-script=<path.toml>` | Built-in probe | Declarative `.playtest.toml` input & assertion script. |
-| `--playtest-ref-spec=<path.reference.toml>` | — | Real Xbox 360 hardware reference spec (`native_fps`, `native_width/height`, perceptual thresholds & checkpoints). |
+| `--playtest-ref-spec=<path.reference.toml>` | — | Real Xbox 360 hardware reference spec ([reference_specs/README.md](reference_specs/README.md)). |
 | `--playtest-out=<dir>` | `.local-baselines/playtest` | Output directory for `playtest_report.json`, `frames/*.png`, diff heatmaps, and `.gputrace`. |
 | `--playtest-golden-dir=<dir>` | — | Directory containing golden reference `.png` images referenced by `golden_file`. |
-| `--playtest-max-ms=<ms>` | `8000` | Maximum playtest wall-clock duration in milliseconds. |
-| `--playtest-gpu=metal4\|null` | `metal4` | Graphics backend (`metal4` falls back cleanly to `null` if no Metal 4.1 GPU is present). |
+| `--playtest-max-ms=<ms>` | Script `default_max_ms` (`8000`) | Maximum playtest wall-clock duration in milliseconds. |
+| `--playtest-gpu=metal4\|null` | `metal4` | Graphics backend. Explicitly requesting `metal4` when no live Metal 4.1 GPU is available (e.g. inside a GPU-restricted sandbox) hard-fails with a diagnostic error rather than silently running `null`; pass `null` explicitly for headless CI. |
+| `--playtest-ab-tier-a` | off | Runs each target twice (`gpu.edram_mode="auto"` into `<out>/auto` vs. `"tier_a"` into `<out>/tier_a`), compares corresponding captures via `FrameQualityAnalyzer::CompareTierFrames()`, prints a concise `[A/B Tier-A vs Auto]` verdict, and records `"ab_tier_comparison"` in the JSON report. |
 | `--playtest-capture-gputrace-on-error` | off | Schedules an Xcode `.gputrace` capture automatically on the first visual error. |
 
 ---
@@ -52,12 +74,12 @@ Each `[[steps]]` entry supports:
 
 | Action | Fields | Behavior |
 | :--- | :--- | :--- |
-| `press` | `button` or `buttons = [...]`, `user_index` (`0..3`), `duration_ms` / `duration_frames`, `release_after_ms` | Presses Xbox 360 button(s), waits hold duration, releases, and optionally settles for `release_after_ms`. |
+| `press` | `button` or `buttons = [...]`, `user_index` (`0..3`), `duration_ms` / `duration_frames`, `release_after_ms` | Presses Xbox 360 button(s) (and synthesizes matching `XamInputGetKeystrokeEx` `VK_PAD_*` events), waits hold duration, releases, and optionally settles for `release_after_ms`. |
 | `hold` | `button` or `buttons = [...]`, `user_index`, `duration_ms` / `duration_frames` | Presses and keeps button(s) held across subsequent steps. |
 | `release` | Optional `button` / `buttons`, `user_index`, `duration_ms` / `duration_frames` | Releases specified button(s), or clears all buttons + analog axes when omitted. |
 | `analog` | `lx`, `ly`, `rx`, `ry` in `[-1.0, 1.0]`, `lt`, `rt` in `[0.0, 1.0]`, `ramp_ms`, `duration_ms`, `hold` | Smoothly ramps and holds virtual sticks/triggers, then returns to neutral unless `hold = true`. |
-| `wait` | `duration_ms`, `wait_swaps` | Waits for wall-clock duration and/or `VdSwap` increments while sampling frametimes & RSS. |
-| `capture` | `label`, optional `golden_file` | Reads back RGBA8 frame (Metal 4.1 readback or guest frontbuffer fallback), writes `frames/frame_NNNNNN_<label>.png`, analyzes visual quality, and writes `_diff.png` if `golden_file` is set. |
+| `wait` | `duration_ms`, `wait_swaps` | Waits until `wait_swaps` additional `VdSwap`s occur (bounded by `duration_ms` when both are non-zero) while sampling frametimes & RSS. |
+| `capture` | `label`, optional `golden_file` | Reads back lossless RGBA8 frame, writes `frames/frame_NNNNNN_<label>.png`, computes luminance/seam/per-channel RGBA metrics, and writes `_diff.png` if `golden_file` is set. |
 | `assert_visual` | `expect_not_black`, `expect_changed_from_prev`, `min_non_black_ratio`, `max_tile_seam_score`, `max_magenta_ratio`, `min_golden_ssim`, `golden_file` | Fails the step with a structured `PlaytestIssue` if any visual predicate fails. |
 | `assert_perf` | `min_fps`, `max_p99_frame_ms`, `max_hitches_100ms`, `max_audio_underruns`, `max_rss_mib` | Fails the step if rolling frametime, audio underrun, or resident memory budgets are exceeded. |
 
@@ -65,9 +87,12 @@ Supported Xbox 360 buttons: `A`, `B`, `X`, `Y`, `START`, `BACK`, `GUIDE`, `DPAD_
 
 ---
 
-## Automated Feedback Loop
+## Automated Visual Diagnostics & Triage Workflow
 
-1. Run `xello-cli --stage=playtest ...`.
-2. Inspect `<playtest-out>/playtest_report.json` for structured `issues[]` (`severity`, `category`, `metric_value`, `threshold`, `diagnosis`, `suggested_subsystem`).
-3. View `<playtest-out>/frames/frame_NNNNNN_<label>.png` (and `_diff.png` heatmaps) directly in macOS Preview or AI vision tools.
-4. Fix the identified GPU / shader / eDRAM / kernel / audio / performance defect and re-run to confirm `passed: true` and `error_count: 0`.
+1. **Probe Deep Boot (`45 / 95 / 145` Swaps):** Run `xello-cli --stage=playtest` with [deep_boot_progression.playtest.toml](templates/deep_boot_progression.playtest.toml). Short 2-swap probes often capture only an initial black clear or loading bar before shaders/MPQs finish streaming (~10–15s on *Diablo III* or PIRS relaunch on *RE: Revelations 2*).
+2. **Inspect Per-Channel RGBA & Dead-Channel Warnings:** Every captured frame in `playtest_report.json` records `r_mean`/`g_mean`/`b_mean`/`a_mean`, `r_max`/`g_max`/`b_max`/`a_max`, and `unique_colors_5bit`. When a multi-color non-black frame (`max(r_max, g_max, b_max) >= 96` and `unique_colors_5bit >= 4`) has one or two RGB channels completely dead (`max == 0`), the harness automatically emits a `[warning/dead_color_channel]` issue pointing to `SQ_TEX_3` `[12:1]` swizzle / `RB_COLOR_MASK` / `vupkd3d128` channel decode.
+3. **Visually Inspect Captured PNGs Directly:** Always view `<playtest-out>/frames/frame_NNNNNN_swap_{45,95,145}.png` directly (e.g. via `read_file` or macOS Preview) alongside numeric metrics—never trust `non_black_ratio` alone without visual confirmation.
+4. **Bisect `auto` vs. `tier_a` in One Command (`--playtest-ab-tier-a`):** Whenever a frame exhibits white flashes, 2×-wide tile stretching, or missing geometry, run `--playtest-ab-tier-a --playtest-max-ms=10000`:
+   - **`auto` broken, `tier_a` clean** → bug is isolated to Tier-B ROV (`edram_rov_om.metal`), 32/64-bpp tile stride, or cross-tier `pending_clears` / PWL sync (`edram_manager.mm`).
+   - **Both `auto` and `tier_a` broken identically** → bug is upstream in PPC/VMX128 CPU math, UCODE→MSL translation, `SQ_TEX` bitfields, or `PA_CL_VTE_CNTL` viewport state.
+5. **Regression Diffing:** Compare baseline vs. candidate reports with `./scripts/diff_playtest.py <base_report.json> <cand_report.json> --markdown --fail-on-regression`.

@@ -130,6 +130,7 @@ struct CommandProcessorStats {
   std::uint64_t bin_predicated_draws_skipped = 0U;
   std::uint64_t viz_queries_executed = 0U;
   std::uint64_t zpd_events_written = 0U;
+  std::uint64_t indirect_buffer_scratch_reallocs = 0U;
 
   [[nodiscard]] constexpr bool operator==(const CommandProcessorStats&) const noexcept = default;
 };
@@ -143,6 +144,8 @@ class CommandProcessor {
   // Capped at 26 (512 MiB == physical RAM size) to avoid uint32_t overflow.
   static constexpr std::uint32_t max_ring_buffer_log2_size = 26U;
   static constexpr std::uint32_t max_indirect_buffer_depth = 16U;
+  static constexpr std::size_t default_ib_depth0_reserve_words = 16384U;
+  static constexpr std::size_t default_ib_nested_reserve_words = 2048U;
 
   explicit CommandProcessor(xello::memory::Memory* memory, ICommandBackend* backend = nullptr);
   ~CommandProcessor();
@@ -197,6 +200,10 @@ class CommandProcessor {
   [[nodiscard]] CommandProcessorStats Stats() const noexcept;
   void ResetStats() noexcept;
   void Reset() noexcept;
+
+  // Diagnostic accessors for D3D9-GAP-13 pre-reserved per-depth IB scratch pool verification.
+  [[nodiscard]] std::size_t IndirectBufferScratchCapacity(std::uint32_t depth) const noexcept;
+  [[nodiscard]] const std::uint32_t* IndirectBufferScratchData(std::uint32_t depth) const noexcept;
 
   [[nodiscard]] std::uint64_t bin_mask() const noexcept;
   [[nodiscard]] std::uint64_t bin_select() const noexcept;

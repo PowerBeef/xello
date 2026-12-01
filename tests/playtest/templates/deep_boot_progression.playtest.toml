@@ -1,0 +1,86 @@
+# Copyright (c) 2026 Xello Contributors
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Generic Xello Playtest Template: Deep Boot & Swap Progression Probe (45 / 95 / 145 Swaps)
+# Advances retail titles past initial splash/legal/loading phases by waiting for cumulative
+# ~45, ~95, and ~145 VdSwaps interspersed with START and A button presses, capturing lossless
+# 1280x720 frames (swap_45, swap_95, swap_145) and asserting zero magenta error fills or
+# eDRAM/texture tile seams at each checkpoint.
+
+name = "deep_boot_progression"
+description = "Probes deep retail boot progression across ~45 / ~95 / ~145 VdSwaps with START & A inputs, capturing swap_45, swap_95, and swap_145 frames and checking non-magenta & tile-seam visual invariants."
+default_max_ms = 26000
+sample_interval_ms = 4
+
+# Stage 1: Initial boot & asset/shader streaming to ~45 cumulative VdSwaps
+[[steps]]
+action = "wait"
+label = "wait_to_swap_45"
+duration_ms = 12000
+wait_swaps = 45
+
+[[steps]]
+action = "capture"
+label = "swap_45"
+
+[[steps]]
+action = "assert_visual"
+label = "verify_swap_45_clean"
+max_tile_seam_score = 1.25
+max_magenta_ratio = 0.02
+
+[[steps]]
+action = "press"
+label = "press_start_after_swap_45"
+button = "START"
+user_index = 0
+duration_ms = 140
+release_after_ms = 300
+
+# Stage 2: Post-splash / second logo / disclaimer progression (+50 swaps -> ~95 cumulative VdSwaps)
+[[steps]]
+action = "wait"
+label = "wait_to_swap_95"
+duration_ms = 6500
+wait_swaps = 50
+
+[[steps]]
+action = "capture"
+label = "swap_95"
+
+[[steps]]
+action = "assert_visual"
+label = "verify_swap_95_clean"
+max_tile_seam_score = 1.25
+max_magenta_ratio = 0.02
+
+[[steps]]
+action = "press"
+label = "press_a_after_swap_95"
+button = "A"
+user_index = 0
+duration_ms = 140
+release_after_ms = 300
+
+# Stage 3: Title screen / autosave / menu entry progression (+50 swaps -> ~145 cumulative VdSwaps)
+[[steps]]
+action = "wait"
+label = "wait_to_swap_145"
+duration_ms = 6500
+wait_swaps = 50
+
+[[steps]]
+action = "capture"
+label = "swap_145"
+
+[[steps]]
+action = "assert_visual"
+label = "verify_swap_145_clean"
+max_tile_seam_score = 1.25
+max_magenta_ratio = 0.02
+
+[[steps]]
+action = "assert_perf"
+label = "verify_deep_boot_perf"
+max_audio_underruns = 0
+max_rss_mib = 4096.0

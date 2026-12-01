@@ -172,7 +172,8 @@ struct FiberState {
   cpu::ppc::Vec128 v[cpu::ppc::num_vrs]{};
 };
 
-// Asynchronous Procedure Call delivered to an XThread during alertable waits.
+// Asynchronous Procedure Call delivered to an XThread (kernel mode at PASSIVE_LEVEL outside
+// critical regions; user mode strictly during alertable waits at PASSIVE_LEVEL).
 struct ApcEntry {
   std::uint32_t routine = 0U;
   std::uint32_t arg1 = 0U;
@@ -180,6 +181,7 @@ struct ApcEntry {
   std::uint32_t arg3 = 0U;
   std::uint32_t kernel_routine = 0U;
   std::uint32_t guest_apc_ptr = 0U;
+  std::uint8_t apc_mode = 1U;  // 0 = KernelMode, 1 = UserMode
   std::function<void()> host_callback;
 };
 
@@ -190,6 +192,7 @@ struct DpcEntry {
   std::uint32_t arg1 = 0U;
   std::uint32_t arg2 = 0U;
   std::uint32_t arg3 = 0U;
+  std::uint32_t guest_dpc_ptr = 0U;
   // 0..5 temporarily sets KPCR/KTHREAD current_cpu during DPC execution; >= 6 keeps worker default.
   std::uint32_t target_cpu = 0xFFFFFFFFU;
   std::function<void()> host_callback;
@@ -248,7 +251,7 @@ class XThread : public XObject {
   // unconditionally calling PPCFPSCR::InitHost() on host-to-guest re-entry!
   std::uint64_t ExecuteGuestCallback(std::uint32_t guest_routine, std::uint64_t arg1 = 0ULL,
                                      std::uint64_t arg2 = 0ULL, std::uint64_t arg3 = 0ULL,
-                                     std::uint64_t arg4 = 0ULL);
+                                     std::uint64_t arg4 = 0ULL, std::uint64_t arg5 = 0ULL);
 
   // Guest TLS value accessors backed directly by guest RAM at `tls_guest_addr_ + slot * 4`.
   [[nodiscard]] std::uint32_t GetTlsValue(std::uint32_t slot) const;
@@ -263,14 +266,14 @@ class XThread : public XObject {
   // APC queue & alert management.
   void EnqueueApc(std::uint32_t routine, std::uint32_t arg1 = 0U, std::uint32_t arg2 = 0U,
                   std::uint32_t arg3 = 0U, std::uint32_t kernel_routine = 0U,
-                  std::uint32_t guest_apc_ptr = 0U);
+                  std::uint32_t guest_apc_ptr = 0U, std::uint8_t apc_mode = 1U);
   void EnqueueHostApc(std::function<void()> callback);
   bool RemoveQueuedApc(std::uint32_t guest_apc_ptr);
-  std::size_t DeliverPendingApcs();
+  std::size_t DeliverPendingApcs(bool include_user_apcs = true);
   void Alert();
   [[nodiscard]] bool TestAlert();
 
-  // Critical region APC disable depth (KeEnterCriticalRegion / KeLeaveCriticalRegion).
+  // Critical region APC disable depth & KPCR IRQL gating (APCs require IRQL == 0 && depth == 0).
   void EnterCriticalRegion() noexcept {
     apc_disable_count_.fetch_add(1, std::memory_order_acq_rel);
   }
@@ -280,8 +283,9 @@ class XThread : public XObject {
                           cur, cur - 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
     }
   }
+  [[nodiscard]] std::uint8_t CurrentIrql() const noexcept;
   [[nodiscard]] bool AreApcsDisabled() const noexcept {
-    return apc_disable_count_.load(std::memory_order_acquire) > 0;
+    return apc_disable_count_.load(std::memory_order_acquire) > 0 || CurrentIrql() != 0U;
   }
   [[nodiscard]] std::int32_t apc_disable_count() const noexcept {
     return apc_disable_count_.load(std::memory_order_acquire);
@@ -343,8 +347,10 @@ class XThread : public XObject {
   [[nodiscard]] cpu::ppc::PPCContext* context() noexcept { return context_.get(); }
   [[nodiscard]] const cpu::ppc::PPCContext* context() const noexcept { return context_.get(); }
 
-  // Invoked under WaitCoordinator::mutex() by XObject::WaitMultiple().
-  [[nodiscard]] bool HasPendingApcsLocked() const noexcept { return !apc_queue_.empty(); }
+  // Invoked under WaitCoordinator::mutex() by XObject::WaitMultiple() and
+  // XThread::DelayExecution().
+  [[nodiscard]] bool HasPendingApcsLocked(bool include_user_apcs = true) const noexcept;
+  [[nodiscard]] bool HasPendingUserApcsLocked() const noexcept;
   [[nodiscard]] bool ConsumeAlertedLocked() noexcept {
     const bool was = alerted_;
     alerted_ = false;
@@ -463,7 +469,7 @@ class DpcDispatcher {
                 std::uint32_t arg2 = 0U, std::uint32_t arg3 = 0U);
   void QueueDpcOnCpu(std::uint32_t target_cpu, std::uint32_t routine, std::uint32_t context = 0U,
                      std::uint32_t arg1 = 0U, std::uint32_t arg2 = 0U, std::uint32_t arg3 = 0U);
-  void QueueHostDpc(std::function<void()> callback);
+  void QueueHostDpc(std::function<void()> callback, std::uint32_t guest_dpc_ptr = 0U);
 
   [[nodiscard]] std::uint64_t dispatched_count() const noexcept {
     return dispatched_count_.load(std::memory_order_acquire);

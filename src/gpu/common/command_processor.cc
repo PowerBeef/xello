@@ -89,6 +89,11 @@ CommandProcessor::CommandProcessor(xello::memory::Memory* memory, ICommandBacken
     : memory_(memory), backend_(backend) {
   packet_scratch_.reserve(256U);
   shader_scratch_.reserve(512U);
+  bin_draw_scratch_.reserve(256U);
+  ib_scratch_[0].reserve(default_ib_depth0_reserve_words);
+  for (std::uint32_t depth = 1U; depth < max_indirect_buffer_depth; ++depth) {
+    ib_scratch_[depth].reserve(default_ib_nested_reserve_words);
+  }
   constexpr std::uint32_t k_scratch_base = RegIndex(Register::kScratchReg0);
   for (std::uint32_t i = 0U; i < 8U; ++i) {
     register_file_.SetWriteHook(
@@ -287,6 +292,21 @@ CommandProcessorStats CommandProcessor::Stats() const noexcept {
 void CommandProcessor::ResetStats() noexcept {
   std::scoped_lock lock(stats_mutex_);
   stats_ = CommandProcessorStats{};
+}
+
+std::size_t CommandProcessor::IndirectBufferScratchCapacity(std::uint32_t depth) const noexcept {
+  if (depth >= max_indirect_buffer_depth) {
+    return 0U;
+  }
+  return ib_scratch_[depth].capacity();
+}
+
+const std::uint32_t* CommandProcessor::IndirectBufferScratchData(
+    std::uint32_t depth) const noexcept {
+  if (depth >= max_indirect_buffer_depth) {
+    return nullptr;
+  }
+  return ib_scratch_[depth].data();
 }
 
 std::uint64_t CommandProcessor::bin_mask() const noexcept {
@@ -637,9 +657,17 @@ bool CommandProcessor::ExecuteIndirectBufferInternal(std::uint32_t ib_addr,
   }
 
   std::vector<std::uint32_t>& words = ib_scratch_[depth];
+  if (ib_size_words > words.capacity()) {
+    words.reserve(std::bit_ceil(static_cast<std::size_t>(ib_size_words)));
+    std::scoped_lock lock(stats_mutex_);
+    ++stats_.indirect_buffer_scratch_reallocs;
+  }
   words.resize(ib_size_words);
+  const auto* src_words =
+      reinterpret_cast<const std::uint32_t*>(memory_->TranslatePhysical(phys_base));
   for (std::uint32_t i = 0U; i < ib_size_words; ++i) {
-    (void)ReadPhysicalWord(phys_base + (i * 4U), Endian::k8in32, &words[i]);
+    const std::uint32_t raw = __atomic_load_n(&src_words[i], __ATOMIC_ACQUIRE);
+    words[i] = std::byteswap(raw);
   }
 
   std::uint32_t cursor = 0U;

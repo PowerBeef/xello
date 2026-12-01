@@ -209,6 +209,14 @@ void NullGraphicsSystem::SetInterruptCallback(VBlankCallback cb) {
   interrupt_callback_ = std::move(cb);
 }
 
+void NullGraphicsSystem::SetActiveTitleId(std::uint32_t title_id) {
+  active_title_id_.store(title_id, std::memory_order_release);
+}
+
+std::uint32_t NullGraphicsSystem::ActiveTitleId() const noexcept {
+  return active_title_id_.load(std::memory_order_acquire);
+}
+
 std::uint64_t NullGraphicsSystem::swap_count() const noexcept {
   return swap_count_.load(std::memory_order_acquire);
 }

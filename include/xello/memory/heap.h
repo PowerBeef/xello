@@ -68,7 +68,9 @@ class Heap {
   virtual bool Protect(std::uint32_t guest_address, std::uint32_t size, PageAccess new_access,
                        PageAccess* out_old_access = nullptr) = 0;
 
-  // Returns the size (in bytes) of the allocation containing guest_address, or 0 if unallocated.
+  // Returns the remaining size (in bytes, from guest_address's page to the end of the allocation)
+  // of the allocation containing guest_address, matching Xbox 360 MmQueryAllocationSize / PFN-end
+  // walk semantics, or 0 if guest_address is unallocated.
   [[nodiscard]] virtual std::uint32_t QuerySize(std::uint32_t guest_address) const = 0;
 
   // Returns the logical 4 KiB PageAccess of guest_address.

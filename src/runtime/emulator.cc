@@ -1054,6 +1054,8 @@ bool Emulator::ResetForTitleRelaunchLocked(std::vector<std::uint8_t> preserved_l
   }
 
   if (graphics_system_ != nullptr) {
+    (void)graphics_system_->FlushShaderArchiveSync();
+    graphics_system_->SetActiveTitleId(0U);
     graphics_system_->Shutdown();
     if (kernel_state_ != nullptr) {
       kernel_state_->SetGraphicsSystem(nullptr);
@@ -1412,6 +1414,8 @@ void Emulator::ShutdownLocked() {
   }
 
   if (graphics_system_ != nullptr) {
+    (void)graphics_system_->FlushShaderArchiveSync();
+    graphics_system_->SetActiveTitleId(0U);
     graphics_system_->Shutdown();
     if (kernel_state_ != nullptr) {
       kernel_state_->SetGraphicsSystem(nullptr);
@@ -1787,6 +1791,9 @@ BootReport Emulator::ExecuteLoadedTitle(kernel::XexModule* primary_module, std::
     report.aot_warm_load_ms = warm_res.warm_load_ms;
   }
 
+  if (graphics_system_ != nullptr && primary_module->title_id() != 0U) {
+    graphics_system_->SetActiveTitleId(primary_module->title_id());
+  }
   auto* metal4_gfx = dynamic_cast<gpu::metal4::Metal4GraphicsSystem*>(graphics_system_.get());
   if (metal4_gfx != nullptr && primary_module->title_id() != 0U) {
     (void)metal4_gfx->OpenTitleShaderArchive(primary_module->title_id(), config_.shader_cache_dir);

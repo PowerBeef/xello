@@ -183,12 +183,17 @@ class PpcEmitContext {
     StoreCrField(field, packed);
   }
 
-  // Updates CR0 by signed 64-bit comparison of `val64` against 0 plus XER.SO.
+  // Updates CR0 per PowerPC 2.02 MSR[SF]=0 (Xbox 360 32-bit computation mode): compares the
+  // signed low-order 32 bits `result[32:63]` against 0 plus XER.SO, while preserving full 64-bit
+  // GPR values written by instructions.
   void UpdateCr0(hir::HIRValue* val64) {
-    hir::HIRValue* zero = builder_.LoadConstantInt64(0);
-    hir::HIRValue* lt = builder_.CompareSlt(val64, zero);
-    hir::HIRValue* gt = builder_.CompareSgt(val64, zero);
-    hir::HIRValue* eq = builder_.CompareEq(val64, zero);
+    hir::HIRValue* val32 = (val64->type == hir::TypeName::kInt32)
+                               ? val64
+                               : builder_.Truncate(val64, hir::TypeName::kInt32);
+    hir::HIRValue* zero = builder_.LoadConstantInt32(0);
+    hir::HIRValue* lt = builder_.CompareSlt(val32, zero);
+    hir::HIRValue* gt = builder_.CompareSgt(val32, zero);
+    hir::HIRValue* eq = builder_.CompareEq(val32, zero);
     hir::HIRValue* so = LoadXerSo();
     StoreCrBits(0U, lt, gt, eq, so);
   }

@@ -160,7 +160,8 @@ TEST_CASE("16 KiB/4 KiB shadow pages, protect_zero, scribble_heap, and <= 8 MiB 
 
   REQUIRE(mem.AllocateAt(0x00001000U, 0x3000U, xello::memory::PageAccess::kReadWrite));
   CHECK(mem.QuerySize(0x00001000U) == 0x3000U);
-  CHECK(mem.QuerySize(0x00002500U) == 0x3000U);
+  CHECK(mem.QuerySize(0x00001500U) == 0x3000U);
+  CHECK(mem.QuerySize(0x00002500U) == 0x2000U);
   CHECK(mem.QueryProtect(0x00000000U) == xello::memory::PageAccess::kNoAccess);
   CHECK(mem.shadow_page_table().LoadAddress(0x00000000U).IsGuard());
   CHECK(mem.QueryProtect(0x00001000U) == xello::memory::PageAccess::kReadWrite);
@@ -429,10 +430,11 @@ TEST_CASE("VirtualHeap and PhysicalHeap edge cases, top-down, 0xE alignment, and
   CHECK(v4k.QuerySize(0x00000500U) == 0U);
   CHECK(v4k.QueryProtect(0x50000000U) == xello::memory::PageAccess::kNoAccess);
 
-  // QuerySize gap check between two allocations.
+  // QuerySize remaining-bytes & gap check between two allocations.
   REQUIRE(v4k.AllocateAt(0x00100000U, 0x2000U, xello::memory::PageAccess::kReadWrite));
   REQUIRE(v4k.AllocateAt(0x00200000U, 0x2000U, xello::memory::PageAccess::kReadWrite));
-  CHECK(v4k.QuerySize(0x00101000U) == 0x2000U);
+  CHECK(v4k.QuerySize(0x00100000U) == 0x2000U);
+  CHECK(v4k.QuerySize(0x00101000U) == 0x1000U);
   CHECK(v4k.QuerySize(0x00150000U) == 0U);
   CHECK(v4k.Deallocate(0x00100000U));
   CHECK(v4k.Deallocate(0x00200000U));
@@ -480,15 +482,25 @@ TEST_CASE("VirtualHeap and PhysicalHeap edge cases, top-down, 0xE alignment, and
   CHECK((ptd_a % 0x10000U) == 0U);
   CHECK((ptd_e % 0x10000U) == 0U);
 
-  // QuerySize across exact base, interior offset, all 3 mirrors, and unallocated gaps.
+  // QuerySize across exact base, sub-page offset, interior pages (remaining bytes matching
+  // Xbox 360 MmQueryAllocationSize / PFN-end walk), all 3 mirrors, and unallocated gaps.
   CHECK(pheap.QuerySize(0x00010000U) == 0U);
   CHECK(pheap.QuerySize(0xA0000000U) == 0U);
   CHECK(pheap.QuerySize(pa0) == 0x4000U);
-  CHECK(pheap.QuerySize(pa0 + 0x1234U) == 0x4000U);
+  CHECK(pheap.QuerySize(pa0 + 0x0234U) == 0x4000U);
+  CHECK(pheap.QuerySize(pa0 + 0x1234U) == 0x3000U);
   const std::uint32_t pa0_as_c = xello::memory::PhysicalHeap::PhysicalToMirrorAddress(
       xello::memory::PhysicalHeap::MirrorAddressToPhysical(pa0),
       xello::memory::PhysicalMirror::kMirror16M);
-  CHECK(pheap.QuerySize(pa0_as_c + 0x2000U) == 0x4000U);
+  CHECK(pheap.QuerySize(pa0_as_c + 0x2000U) == 0x2000U);
+  const std::uint32_t pa0_as_e = xello::memory::PhysicalHeap::PhysicalToMirrorAddress(
+      xello::memory::PhysicalHeap::MirrorAddressToPhysical(pa0),
+      xello::memory::PhysicalMirror::kMirror4K);
+  // MCLA 4-slot physical arena invariant: slot_va + QuerySize(slot_va) == arena_end across slots.
+  for (std::uint32_t slot = 0U; slot < 4U; ++slot) {
+    const std::uint32_t slot_va = pa0_as_e + slot * 0x1000U;
+    CHECK(slot_va + pheap.QuerySize(slot_va) == pa0_as_e + 0x4000U);
+  }
   CHECK(pheap.QuerySize(pa0 + 0x8000U) == 0U);
 
   // AllocateAt physical page 0 via wrap-around 0xFFFFF000 + Protect + Deallocate cross-mirror.

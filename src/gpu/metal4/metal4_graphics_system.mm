@@ -971,6 +971,27 @@ std::array<std::uint32_t, 4U> DecodeXenosMemExportStreamConstant(
     desc.element_stride_dwords = static_cast<std::uint8_t>((raw_const[2] >> 17U) & 0x7FU);
     return ucode::PackMemExportStreamConstant(desc);
   }
+  // Authentic retail Xbox 360 GPU_MEMEXPORT_STREAM_CONSTANT (`xe_gpu_memexport_stream_t`):
+  //   dword 0 = base_address_dwords[29:0] | (1u << 30)
+  //   dword 1 = 0x4B000000u | base_index[22:0]
+  //   dword 2 = endian128[2:0] | (format[5:0] << 8) | (num_format << 16) | (signed << 17) |
+  //             (red_blue_swap << 19) | (0x4B0u << 20)
+  //   dword 3 = 0x4B000000u | index_count[22:0]
+  if ((raw_const[0] >> 30U) == 1U && (raw_const[1] & 0xFF800000U) == 0x4B000000U &&
+      (raw_const[2] >> 20U) == 0x4B0U) {
+    ucode::MemExportStreamDesc desc{};
+    desc.base_address_bytes = (raw_const[0] & 0x07FFFFFFU) << 2U;
+    desc.max_elements =
+        ((raw_const[3] & 0xFF800000U) == 0x4B000000U) ? (raw_const[3] & 0x007FFFFFU) : raw_const[3];
+    const std::uint32_t raw_endian = raw_const[2] & 0x7U;
+    desc.endian = static_cast<ucode::Endian>((raw_endian <= 3U) ? raw_endian : 2U);
+    desc.format = static_cast<ucode::MemExportFormat>((raw_const[2] >> 8U) & 0x3FU);
+    const std::uint32_t num_format = (raw_const[2] >> 16U) & 0x1U;
+    desc.is_signed = ((raw_const[2] >> 17U) & 0x1U) != 0U;
+    desc.is_normalized = (num_format == 0U);
+    desc.swap_rb = ((raw_const[2] >> 19U) & 0x1U) != 0U;
+    return ucode::PackMemExportStreamConstant(desc);
+  }
   if (raw_const[1] != 0U && raw_const[0] < 0x08000000U) {
     return raw_const;
   }
@@ -979,6 +1000,7 @@ std::array<std::uint32_t, 4U> DecodeXenosMemExportStreamConstant(
 
 struct Metal4GraphicsSystem::Impl {
   Metal4GraphicsConfig config{};
+  std::atomic<std::uint32_t> active_title_id{0U};
   xello::memory::Memory* memory = nullptr;
   std::atomic<bool> initialized{false};
   bool mmio_registered = false;
@@ -1101,6 +1123,8 @@ struct Metal4GraphicsSystem::Impl {
   bool frame_cleared_depth = false;
   bool frame_has_draws = false;
   bool frame_has_memexport = false;
+  bool frame_has_gpu_memory_writes = false;
+  std::uint64_t last_gpu_memory_write_fence = 0U;
   bool color_dirty_for_readback = false;
   bool swapped_since_last_draw = false;
   float depth_bounds_min = 0.0F;
@@ -1213,7 +1237,9 @@ struct Metal4GraphicsSystem::Impl {
   }
 
   [[nodiscard]] ReadbackMode EffectiveReadbackMode() const noexcept {
-    return ResolveEffectiveReadbackMode(ConfiguredReadbackMode(), config.title_id);
+    const std::uint32_t tid = active_title_id.load(std::memory_order_acquire);
+    return ResolveEffectiveReadbackMode(ConfiguredReadbackMode(),
+                                        (tid != 0U) ? tid : config.title_id);
   }
 
   void SyncTierPolicyStatsLocked() noexcept {
@@ -2997,6 +3023,10 @@ struct Metal4GraphicsSystem::Impl {
 
     frame_has_draws = false;
     viz_slots_used_this_frame = 0U;
+    if ((frame_has_gpu_memory_writes || frame_has_memexport) && fence > 0U) {
+      last_gpu_memory_write_fence = fence;
+      frame_has_gpu_memory_writes = false;
+    }
     if (frame_has_memexport && fence > 0U) {
       memexport_shared_events.fetch_add(1U, std::memory_order_relaxed);
       frame_has_memexport = false;
@@ -3334,6 +3364,7 @@ struct Metal4GraphicsSystem::Impl {
           draws_executed.fetch_add(1U, std::memory_order_relaxed);
           frame_has_draws = true;
           frame_has_memexport = true;
+          frame_has_gpu_memory_writes = true;
         }
         return true;
       }
@@ -3358,9 +3389,12 @@ struct Metal4GraphicsSystem::Impl {
       ResolvedGuestFragmentFunction guest_ps{};
       if (active_ps_hash != 0U) {
         const SqProgramCntl prog = regs.sq_program_cntl();
+        const ucode::InterpolatorQualifierMasks interp_q =
+            ucode::ComputeInterpolatorQualifierMasks(regs);
         guest_ps = LookupGuestFragmentFunctionInternal(
             pipeline_cache, active_ps_hash, prog.param_gen(),
-            static_cast<std::uint8_t>(regs.sq_context_misc().param_gen_pos()));
+            static_cast<std::uint8_t>(regs.sq_context_misc().param_gen_pos()), interp_q.flat_mask,
+            interp_q.centroid_mask);
         if (guest_ps.valid && (guest_ps.interpolator_mask & ~0x000FU) == 0U &&
             UploadDirtyConstantsLocked(regs, dirty, info.base_vertex)) {
           treq.target.guest_ps_hash = active_ps_hash;
@@ -4079,6 +4113,23 @@ std::uint64_t Metal4GraphicsSystem::vblank_count() const noexcept {
 
 std::string_view Metal4GraphicsSystem::BackendName() const noexcept { return "metal4"; }
 
+void Metal4GraphicsSystem::SetActiveTitleId(std::uint32_t title_id) noexcept {
+  impl_->active_title_id.store(title_id, std::memory_order_release);
+  std::scoped_lock lock(impl_->state_mutex);
+  impl_->config.title_id = title_id;
+}
+
+std::uint32_t Metal4GraphicsSystem::ActiveTitleId() const noexcept {
+  const std::uint32_t tid = impl_->active_title_id.load(std::memory_order_acquire);
+  if (tid != 0U) {
+    return tid;
+  }
+  std::scoped_lock lock(impl_->state_mutex);
+  return impl_->config.title_id;
+}
+
+bool Metal4GraphicsSystem::FlushShaderArchiveSync() { return FlushTitleShaderArchiveSync(nullptr); }
+
 void Metal4GraphicsSystem::OnShaderLoad(ShaderType type, std::uint32_t /*guest_addr*/,
                                         std::span<const std::uint32_t> ucode_words) {
   if (!impl_->initialized.load(std::memory_order_acquire) || ucode_words.empty()) {
@@ -4524,14 +4575,18 @@ void Metal4GraphicsSystem::OnDraw(const DrawCallInfo& info) {
         (impl_->active_ps_uses_memexport ? GpuStage::kFragment : GpuStage::kNone);
     impl_->barrier_tracker.RecordWrite(ResourceDomain::kGuestRam, prod_stages,
                                        /*resource_aliased=*/true);
-    // CRIT-03: Emit an intra-encoder barrier so subsequent draws inside the SAME render pass see
-    // MEMEXPORT writes to guestRAMBuffer, plus a queue-level producer barrier for subsequent
-    // render/compute/blit encoders.
-    [impl_->active_render_encoder
-        barrierAfterEncoderStages:ToMtlStages(prod_stages)
-              beforeEncoderStages:(MTLStageVertex | MTLStageFragment | MTLStageObject |
-                                   MTLStageMesh)
-                visibilityOptions:(MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias)];
+    // CRIT-03 / Metal 4.1 TBDR rule: On MTL4RenderCommandEncoder, intra-encoder
+    // `barrierAfterEncoderStages:` only accepts geometry stages (Vertex | Object | Mesh) in
+    // `afterEncoderStages`. For vertex memexport, synchronize intra-pass; for fragment memexport,
+    // emit the queue-level producer barrier and end the render encoder so subsequent consumers
+    // start a fresh MTLLoadActionLoad pass with queue-level coherence.
+    if (impl_->active_vs_uses_memexport) {
+      [impl_->active_render_encoder barrierAfterEncoderStages:MTLStageVertex
+                                          beforeEncoderStages:(MTLStageVertex | MTLStageFragment |
+                                                               MTLStageObject | MTLStageMesh)
+                                            visibilityOptions:(MTL4VisibilityOptionDevice |
+                                                               MTL4VisibilityOptionResourceAlias)];
+    }
     if (impl_->active_vs_memexport_info.requires_device_alias_barrier ||
         impl_->active_ps_memexport_info.requires_device_alias_barrier) {
       const BarrierRecord prod = impl_->barrier_tracker.PlanProducerBarrier(
@@ -4544,8 +4599,12 @@ void Metal4GraphicsSystem::OnDraw(const DrawCallInfo& info) {
         impl_->memexport_barriers.fetch_add(1U, std::memory_order_relaxed);
       }
     }
+    if (impl_->active_ps_uses_memexport) {
+      impl_->EndRenderEncoderLocked();
+    }
     impl_->MarkMemExportDirtyPagesLocked();
     impl_->frame_has_memexport = true;
+    impl_->frame_has_gpu_memory_writes = true;
     impl_->memexport_draws.fetch_add(1U, std::memory_order_relaxed);
   }
   impl_->frame_has_draws = true;
@@ -4710,6 +4769,7 @@ void Metal4GraphicsSystem::OnResolve(const ResolveInfo& info) {
     if (!has_copy || !dispatched_resolve) {
       return;
     }
+    impl_->frame_has_gpu_memory_writes = true;
     if (eff_mode == ReadbackMode::kFull) {
       (void)impl_->FlushFrameLocked(/*perform_readback=*/false, /*wait_for_gpu=*/true);
       impl_->readback_full_resolves.fetch_add(1U, std::memory_order_relaxed);
@@ -4941,20 +5001,19 @@ void Metal4GraphicsSystem::OnMemoryWrite(std::uint32_t /*physical_addr*/, std::u
                                          bool /*is_64bit*/, Endian /*endian*/) {
   impl_->memory_writes.fetch_add(1U, std::memory_order_relaxed);
   std::scoped_lock lock(impl_->render_mutex);
-  // Ensure GPU draws/resolves encoded before a PM4_MEM_WRITE / PM4_EVENT_WRITE_EXT fence retire on
-  // the GPU before CommandProcessor commits the fence dword into guest physical RAM.
-  if (impl_->frame_has_draws || impl_->context.IsFrameActive() ||
-      (impl_->context.LastSubmittedFenceValue() > impl_->context.CompletedFenceValue())) {
+  // Ensure GPU draws/resolves/memexports encoded in the current frame retire before committing a
+  // PM4_MEM_WRITE / PM4_EVENT_WRITE_SHD / PM4_EVENT_WRITE_EXT fence dword, while avoiding bogus
+  // `wait_for_gpu=true` stalls when `frame_has_draws == false` and no GPU->RAM write is in flight
+  // (e.g. immediately after an async VdSwap presentation/readback or empty OnEventWrite).
+  if (impl_->frame_has_draws || impl_->frame_has_gpu_memory_writes || impl_->frame_has_memexport) {
     (void)impl_->FlushFrameLocked(/*perform_readback=*/false, /*wait_for_gpu=*/true);
+  } else if (impl_->last_gpu_memory_write_fence > impl_->context.CompletedFenceValue()) {
+    (void)impl_->context.WaitForFence(impl_->last_gpu_memory_write_fence, 5000U);
   }
 }
 
 void Metal4GraphicsSystem::OnEventWrite(std::uint32_t /*event_type*/) {
   impl_->event_writes.fetch_add(1U, std::memory_order_relaxed);
-  std::scoped_lock lock(impl_->render_mutex);
-  if (impl_->context.IsInitialized() && !impl_->context.IsFrameActive()) {
-    (void)impl_->context.SignalFence();
-  }
 }
 
 void Metal4GraphicsSystem::OnVizQuery(const VizQueryInfo& info) {
@@ -5253,6 +5312,7 @@ const Metal4DisplayLink* Metal4GraphicsSystem::display_link() const noexcept {
 
 bool Metal4GraphicsSystem::OpenTitleShaderArchive(std::uint32_t title_id,
                                                   const std::filesystem::path& cache_dir) {
+  SetActiveTitleId(title_id);
   if (!impl_->initialized.load(std::memory_order_acquire) ||
       !impl_->pipeline_cache.IsInitialized()) {
     return false;
@@ -5534,6 +5594,7 @@ bool Metal4GraphicsSystem::DispatchComputeMemExport(std::uint64_t vs_hash,
   impl_->MarkMemExportDirtyPagesLocked();
   impl_->memexport_draws.fetch_add(1U, std::memory_order_relaxed);
   impl_->frame_has_memexport = true;
+  impl_->frame_has_gpu_memory_writes = true;
   impl_->frame_has_draws = true;
 
   if (wait_for_cpu_read) {

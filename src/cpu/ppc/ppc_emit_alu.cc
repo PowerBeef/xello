@@ -24,12 +24,13 @@ inline constexpr std::uint64_t k_xenon_pvr = 0x00710500ULL;
   return (mb <= me) ? (m_begin & m_end) : (m_begin | m_end);
 }
 
-// Signed 64-bit addition overflow predicate: bit 63 of (~(lhs ^ rhs) & (lhs ^ sum)).
-[[nodiscard]] hir::HIRValue* ComputeSignedAddOverflow64(hir::HIRBuilder& b, hir::HIRValue* lhs,
+// Signed 32-bit addition overflow predicate for PowerPC 2.02 MSR[SF]=0 (Xbox 360 32-bit mode):
+// bit 31 of (~(lhs ^ rhs) & (lhs ^ sum)), recording signed overflow of the low 32-bit word.
+[[nodiscard]] hir::HIRValue* ComputeSignedAddOverflow32(hir::HIRBuilder& b, hir::HIRValue* lhs,
                                                         hir::HIRValue* rhs, hir::HIRValue* sum) {
   hir::HIRValue* same_sign = b.Not(b.Xor(lhs, rhs));
   hir::HIRValue* sign_flipped = b.Xor(lhs, sum);
-  return b.ExtractBit(b.And(same_sign, sign_flipped), b.LoadConstantUint8(63U));
+  return b.ExtractBit(b.And(same_sign, sign_flipped), b.LoadConstantUint8(31U));
 }
 
 // PowerPC 2.02 MSR[SF]=0 (Xbox 360 32-bit mode): fixed-point carrying/extended add & sub
@@ -442,7 +443,7 @@ bool EmitAluInstruction(PpcEmitContext& ctx, const DecodedInstr& instr) {
       hir::HIRValue* res = b.Add(a, rhs);
       ctx.StoreGpr(instr.rd, res);
       if (instr.oe_bit) {
-        ctx.UpdateXerOv(ComputeSignedAddOverflow64(b, a, rhs, res));
+        ctx.UpdateXerOv(ComputeSignedAddOverflow32(b, a, rhs, res));
       }
       if (instr.rc_bit) {
         ctx.UpdateCr0(res);
@@ -456,7 +457,7 @@ bool EmitAluInstruction(PpcEmitContext& ctx, const DecodedInstr& instr) {
       ctx.StoreXerCa(ComputeCarryAdd32(b, a, b.Truncate(rhs, hir::TypeName::kInt32)));
       ctx.StoreGpr(instr.rd, res);
       if (instr.oe_bit) {
-        ctx.UpdateXerOv(ComputeSignedAddOverflow64(b, a, rhs, res));
+        ctx.UpdateXerOv(ComputeSignedAddOverflow32(b, a, rhs, res));
       }
       if (instr.rc_bit) {
         ctx.UpdateCr0(res);
@@ -471,7 +472,7 @@ bool EmitAluInstruction(PpcEmitContext& ctx, const DecodedInstr& instr) {
       ctx.StoreXerCa(ComputeCarryAddWithCarry32(b, a, b.Truncate(rhs, hir::TypeName::kInt32), ca));
       ctx.StoreGpr(instr.rd, res);
       if (instr.oe_bit) {
-        ctx.UpdateXerOv(ComputeSignedAddOverflow64(b, a, rhs, res));
+        ctx.UpdateXerOv(ComputeSignedAddOverflow32(b, a, rhs, res));
       }
       if (instr.rc_bit) {
         ctx.UpdateCr0(res);
@@ -486,7 +487,7 @@ bool EmitAluInstruction(PpcEmitContext& ctx, const DecodedInstr& instr) {
       ctx.StoreXerCa(ComputeCarryAddWithCarry32(b, a, b.LoadConstantInt32(-1), ca));
       ctx.StoreGpr(instr.rd, res);
       if (instr.oe_bit) {
-        ctx.UpdateXerOv(ComputeSignedAddOverflow64(b, a, neg1, res));
+        ctx.UpdateXerOv(ComputeSignedAddOverflow32(b, a, neg1, res));
       }
       if (instr.rc_bit) {
         ctx.UpdateCr0(res);
@@ -501,7 +502,7 @@ bool EmitAluInstruction(PpcEmitContext& ctx, const DecodedInstr& instr) {
       ctx.StoreXerCa(ComputeCarryAddWithCarry32(b, a, b.LoadConstantUint32(0U), ca));
       ctx.StoreGpr(instr.rd, res);
       if (instr.oe_bit) {
-        ctx.UpdateXerOv(ComputeSignedAddOverflow64(b, a, zero, res));
+        ctx.UpdateXerOv(ComputeSignedAddOverflow32(b, a, zero, res));
       }
       if (instr.rc_bit) {
         ctx.UpdateCr0(res);
@@ -514,7 +515,7 @@ bool EmitAluInstruction(PpcEmitContext& ctx, const DecodedInstr& instr) {
       hir::HIRValue* res = b.Sub(rhs, a);
       ctx.StoreGpr(instr.rd, res);
       if (instr.oe_bit) {
-        ctx.UpdateXerOv(ComputeSignedAddOverflow64(b, b.Not(a), rhs, res));
+        ctx.UpdateXerOv(ComputeSignedAddOverflow32(b, b.Not(a), rhs, res));
       }
       if (instr.rc_bit) {
         ctx.UpdateCr0(res);
@@ -528,7 +529,7 @@ bool EmitAluInstruction(PpcEmitContext& ctx, const DecodedInstr& instr) {
       ctx.StoreXerCa(ComputeCarrySub32(b, b.Truncate(rhs, hir::TypeName::kInt32), a));
       ctx.StoreGpr(instr.rd, res);
       if (instr.oe_bit) {
-        ctx.UpdateXerOv(ComputeSignedAddOverflow64(b, b.Not(a), rhs, res));
+        ctx.UpdateXerOv(ComputeSignedAddOverflow32(b, b.Not(a), rhs, res));
       }
       if (instr.rc_bit) {
         ctx.UpdateCr0(res);
@@ -544,7 +545,7 @@ bool EmitAluInstruction(PpcEmitContext& ctx, const DecodedInstr& instr) {
           ComputeCarryAddWithCarry32(b, not_a, b.Truncate(rhs, hir::TypeName::kInt32), ca));
       ctx.StoreGpr(instr.rd, res);
       if (instr.oe_bit) {
-        ctx.UpdateXerOv(ComputeSignedAddOverflow64(b, not_a, rhs, res));
+        ctx.UpdateXerOv(ComputeSignedAddOverflow32(b, not_a, rhs, res));
       }
       if (instr.rc_bit) {
         ctx.UpdateCr0(res);
@@ -559,7 +560,7 @@ bool EmitAluInstruction(PpcEmitContext& ctx, const DecodedInstr& instr) {
       ctx.StoreXerCa(ComputeCarryAddWithCarry32(b, not_a, b.LoadConstantInt32(-1), ca));
       ctx.StoreGpr(instr.rd, res);
       if (instr.oe_bit) {
-        ctx.UpdateXerOv(ComputeSignedAddOverflow64(b, not_a, neg1, res));
+        ctx.UpdateXerOv(ComputeSignedAddOverflow32(b, not_a, neg1, res));
       }
       if (instr.rc_bit) {
         ctx.UpdateCr0(res);
@@ -574,7 +575,7 @@ bool EmitAluInstruction(PpcEmitContext& ctx, const DecodedInstr& instr) {
       ctx.StoreXerCa(ComputeCarryAddWithCarry32(b, not_a, b.LoadConstantUint32(0U), ca));
       ctx.StoreGpr(instr.rd, res);
       if (instr.oe_bit) {
-        ctx.UpdateXerOv(ComputeSignedAddOverflow64(b, not_a, zero, res));
+        ctx.UpdateXerOv(ComputeSignedAddOverflow32(b, not_a, zero, res));
       }
       if (instr.rc_bit) {
         ctx.UpdateCr0(res);
@@ -586,8 +587,8 @@ bool EmitAluInstruction(PpcEmitContext& ctx, const DecodedInstr& instr) {
       hir::HIRValue* res = b.Neg(a);
       ctx.StoreGpr(instr.rd, res);
       if (instr.oe_bit) {
-        ctx.UpdateXerOv(
-            b.CompareEq(a, b.LoadConstantInt64(std::numeric_limits<std::int64_t>::min())));
+        ctx.UpdateXerOv(b.CompareEq(b.Truncate(a, hir::TypeName::kInt32),
+                                    b.LoadConstantInt32(std::numeric_limits<std::int32_t>::min())));
       }
       if (instr.rc_bit) {
         ctx.UpdateCr0(res);

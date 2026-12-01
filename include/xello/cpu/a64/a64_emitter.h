@@ -86,6 +86,19 @@ enum class FpcrMode : std::uint8_t {
   kUnknown = 2U,
 };
 
+// Precomputed CFG- & loop-aware FPCR mode plan for a HIRModule (CPU-OPT-4 / P1-2).
+// Classifies each block's entry FpcrMode across back-edges and identifies pure-VMX128 natural
+// loops whose outside entry edges pre-switch to FpcrMode::kVmx once so loop bodies execute zero
+// serializing MRS/MSR FPCR instructions.
+struct ModuleFpcrPlan {
+  std::unordered_map<const hir::HIRBlock*, FpcrMode> block_entry_mode;
+  bool pre_switch_function_entry_to_vmx = false;
+  std::unordered_set<const hir::HIRInstr*> pre_switch_uncond_branches_to_vmx;
+  std::unordered_set<const hir::HIRBlock*> pre_switch_fallthrough_blocks_to_vmx;
+  std::unordered_set<const hir::HIRInstr*> redirect_cond_branches_to_vmx_stub;
+  std::vector<const hir::HIRBlock*> vmx_stub_headers;
+};
+
 // Reusable Apple Silicon Tier-1 ARM64 JIT emitter built over xbyak_aarch64 writing into a
 // pre-allocated scratch code buffer (zero per-function mmap/mprotect syscalls) prior to
 // batched MAP_JIT commit.
@@ -412,10 +425,13 @@ class A64Emitter {
   // x16, x17, or x0 (used by both EmitEpilogue and true tail-call BR teardown; C-2).
   void EmitFrameTeardownNoScratch();
 
-  // ---- Lazy Scalar <-> VMX128 FPCR mode tracking helpers (BUG-05) ----
+  // ---- Lazy Scalar <-> VMX128 FPCR mode tracking helpers (BUG-05 & CPU-OPT-4) ----
   [[nodiscard]] static bool InstrRequiresScalarFpcr(const hir::HIRInstr* instr) noexcept;
   [[nodiscard]] static bool InstrRequiresVmxFpcr(const hir::HIRInstr* instr) noexcept;
   [[nodiscard]] static bool InstrUsesVmxFpcrSync(const hir::HIRInstr* instr) noexcept;
+  [[nodiscard]] static FpcrMode StepInstrFpcrMode(const hir::HIRInstr* instr,
+                                                  FpcrMode cur_mode) noexcept;
+  [[nodiscard]] static ModuleFpcrPlan ComputeModuleFpcrPlan(const hir::HIRModule& module);
 
   [[nodiscard]] bool ModuleHasVmxFp() const noexcept { return module_has_vmx_fp_; }
   [[nodiscard]] FpcrMode CurrentFpcrMode() const noexcept { return fpcr_mode_; }
@@ -424,6 +440,11 @@ class A64Emitter {
   void EmitSyncVmxFpcr();
   void EnsureFpcrMode(FpcrMode required);
   void OnContextStoreFpcrCheck(std::int64_t offset) noexcept;
+  [[nodiscard]] bool ShouldPreSwitchBranchToVmx(const hir::HIRInstr* branch_instr) const noexcept {
+    return fpcr_plan_.pre_switch_uncond_branches_to_vmx.contains(branch_instr);
+  }
+  [[nodiscard]] Xbyak_aarch64::Label& TargetLabelForCondBranch(const hir::HIRInstr* branch_instr,
+                                                               const hir::HIRBlock* dst_block);
 
  private:
   void ResetScratchBuffer(std::size_t min_bytes);
@@ -464,7 +485,8 @@ class A64Emitter {
   std::unordered_set<const hir::HIRInstr*> fused_elided_instrs_;
   std::unordered_map<const hir::HIRInstr*, const hir::HIRInstr*> fused_branch_to_extract_bit_;
   std::unordered_map<const hir::HIRBlock*, Xbyak_aarch64::Label> block_labels_;
-  std::unordered_map<const hir::HIRBlock*, FpcrMode> block_exit_fpcr_mode_;
+  std::unordered_map<const hir::HIRBlock*, Xbyak_aarch64::Label> vmx_entry_stub_labels_;
+  ModuleFpcrPlan fpcr_plan_{};
   Xbyak_aarch64::Label epilogue_label_{};
   const hir::HIRBlock* current_block_ = nullptr;
   bool module_has_vmx_fp_ = false;

@@ -5871,4 +5871,264 @@ TEST_CASE("Sprint 3 Wave 3: Xenos R500 ALU hardware invariants", "[gpu][ucode][s
   }
 }
 
+TEST_CASE(
+    "Sprint 4 P1-3 & P1-1: Killed-pixel memexport guard, const0100 eA.y decode & MSAA qualifiers",
+    "[gpu][ucode][sprint4]") {
+  SECTION(
+      "Pixel shader memexport + kill_gt (main & subroutine, Tier-A & Tier-B ROV) guards flush") {
+    UcodeProgramBuilder b;
+    // Subroutine at slot 0: kill_gt _, c1, r0
+    const std::uint32_t sub_kill = b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kKillGt,
+        .vector_dest = 0U,
+        .vector_write_mask = 0x0U,
+        .src_reg = {1U, 0U, 0U},
+        .src_is_const = {true, false, false},
+    });
+    // Main slot 1: mad eA, r0, c2, c0
+    const std::uint32_t main_ea = b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMulAdd,
+        .vector_dest = static_cast<std::uint8_t>(export_mem_addr),
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {0U, 2U, 0U},
+        .src_is_const = {false, true, true},
+    });
+    // Main slot 2: max eM0, r0, r0
+    b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMax,
+        .vector_dest = 0U,
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {0U, 0U, 0U},
+    });
+    // Main slot 3: kill_gt _, c1, r0 (after eM0 write!)
+    b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kKillGt,
+        .vector_dest = 0U,
+        .vector_write_mask = 0x0U,
+        .src_reg = {1U, 0U, 0U},
+        .src_is_const = {true, false, false},
+    });
+    // Main slot 4: export color0 = r0
+    const std::uint32_t main_col = b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMax,
+        .vector_dest = 0U,
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {0U, 0U, 0U},
+    });
+
+    // CF 0: call subroutine at CF 5
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kCondCall,
+        .address = 5U,
+        .is_unconditional = true,
+    });
+    // CF 1..2: alloc memory + exec main_ea..kill
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kAlloc,
+        .alloc_type = AllocType::kMemory,
+        .alloc_size = 0U,
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExec,
+        .address = main_ea,
+        .count = 3U,
+    });
+    // CF 3..4: alloc colors + exec_end main_col
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kAlloc,
+        .alloc_type = AllocType::kInterpolators,
+        .alloc_size = 0U,
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExecEnd,
+        .address = main_col,
+        .count = 1U,
+    });
+    // CF 5..6: subroutine body (exec sub_kill + return)
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExec,
+        .address = sub_kill,
+        .count = 1U,
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kReturn,
+    });
+
+    const std::vector<std::uint32_t> dwords = b.Build();
+
+    // 1. Tier-A pixel shader with memexport + alpha test:
+    const CompiledShader tier_a = CompileUcodeToMsl4(dwords, ShaderType::kPixel);
+    REQUIRE(tier_a.ok);
+    CHECK(tier_a.memexport_info.active);
+    CHECK(tier_a.msl_source.find("bool memexport_killed = false;") != std::string::npos);
+    CHECK(tier_a.msl_source.find("XelloPsMemExportQueue memexport_ps_q = {};") !=
+          std::string::npos);
+    CHECK(tier_a.msl_source.find("thread bool& memexport_killed") != std::string::npos);
+    CHECK(tier_a.msl_source.find("memexport_killed = true; memexport_ps_q.count = 0u; "
+                                 "memexport_addr_valid = false; memexport_written_mask = 0u; "
+                                 "discard_fragment();") != std::string::npos);
+    // Mid-shader kMemExportCommit stages into memexport_ps_q instead of flushing early!
+    CHECK(tier_a.msl_source.find("xenos_ps_memexport_stage(") != std::string::npos);
+    // Retail const0100 eA.y index decode + dynamic stream_const fallback:
+    CHECK(tier_a.msl_source.find("if ((ea_bits.y & 0xFF800000u) == 0x4B000000u)") !=
+          std::string::npos);
+    CHECK(tier_a.msl_source.find("(ea_bits.z >> 20u) == 0x4B0u") != std::string::npos);
+    // Tier-A alpha test must run BEFORE epilogue xenos_ps_memexport_commit_all and set
+    // memexport_killed:
+    const std::size_t pos_alpha = tier_a.msl_source.find("sys.alpha_test_ref");
+    const std::size_t pos_epilogue_flush =
+        tier_a.msl_source.rfind("if (!memexport_killed) {\n    xenos_ps_memexport_commit_all(");
+    REQUIRE(pos_alpha != std::string::npos);
+    REQUIRE(pos_epilogue_flush != std::string::npos);
+    CHECK(pos_alpha < pos_epilogue_flush);
+
+    // 2. Tier-B ROV pixel shader with memexport:
+    EmitOptions rov_opts{};
+    rov_opts.rov_edram_mode = true;
+    const CompiledShader tier_b = CompileUcodeToMsl4(dwords, ShaderType::kPixel, rov_opts);
+    REQUIRE(tier_b.ok);
+    CHECK(tier_b.msl_source.find("if (!memexport_killed && !out.killed)") != std::string::npos);
+    CHECK(tier_b.msl_source.find("if (!rov_alpha_killed)") != std::string::npos);
+  }
+
+  SECTION("P1-1: Fragment StageInOut [[flat]] and [[centroid_perspective]] qualifiers") {
+    UcodeProgramBuilder b;
+    const std::uint32_t s0 = b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kAdd,
+        .vector_dest = 0U,
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {0U, 1U, 0U},
+    });
+    (void)b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kAdd,
+        .vector_dest = 0U,
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {0U, 2U, 0U},
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kAlloc,
+        .alloc_type = AllocType::kInterpolators,
+        .alloc_size = 0U,
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExecEnd,
+        .address = s0,
+        .count = 2U,
+    });
+
+    EmitOptions opts{};
+    opts.interpolator_flat_mask = 0x0001U;      // interp0 flat
+    opts.interpolator_centroid_mask = 0x0002U;  // interp1 centroid_perspective
+    const CompiledShader ps = CompileUcodeToMsl4(b.Build(), ShaderType::kPixel, opts);
+    REQUIRE(ps.ok);
+    CHECK(ps.msl_source.find("float4 interp0 [[user(interp0), flat]];") != std::string::npos);
+    CHECK(ps.msl_source.find("float4 interp1 [[user(interp1), centroid_perspective]];") !=
+          std::string::npos);
+    CHECK(ps.msl_source.find("float4 interp2 [[user(interp2)]];") != std::string::npos);
+  }
+
+  SECTION("Xenos CF bit 11 addressing_mode (0=Absolute, 1=Relative) on raw XDK hex") {
+    // Anchor directly to raw XDK fxc.exe hex words from Resident Evil 5 sprite VS
+    // (hash 0x5B5ABD832F364147): CF word 1 bit 11 == 0 is ADDRESS_ABSOLUTE, 1 is ADDRESS_RELATIVE.
+    const auto cf_slot1 = UnpackControlFlowPair(
+        RawInstructionSlot{.dword_0 = 0x00004007U, .dword_1 = 0x6011B000U, .dword_2 = 0x12000000U});
+    const ControlFlowInstruction cf2 = DecodeControlFlow(cf_slot1[0]);
+    CHECK(cf2.opcode == ControlFlowOpcode::kCondJmp);
+    CHECK(cf2.addressing_mode == AddressingMode::kAbsolute);
+    CHECK(cf2.address == 7U);
+    CHECK(cf2.is_predicated);
+    CHECK_FALSE(cf2.condition);
+
+    const ControlFlowInstruction cf2_rel = DecodeControlFlow(
+        RawControlFlowWord{.dword_0 = 0x00004007U, .dword_1 = static_cast<std::uint16_t>(0xB800U)});
+    CHECK(cf2_rel.opcode == ControlFlowOpcode::kCondJmp);
+    CHECK(cf2_rel.addressing_mode == AddressingMode::kRelative);
+    CHECK(cf2_rel.address == 7U);
+
+    const auto cf_slot3 = UnpackControlFlowPair(
+        RawInstructionSlot{.dword_0 = 0x00002008U, .dword_1 = 0x201FB000U, .dword_2 = 0x12000000U});
+    const ControlFlowInstruction cf6 = DecodeControlFlow(cf_slot3[0]);
+    CHECK(cf6.opcode == ControlFlowOpcode::kCondJmp);
+    CHECK(cf6.addressing_mode == AddressingMode::kAbsolute);
+    CHECK(cf6.address == 8U);
+    CHECK(cf6.is_unconditional);
+
+    const auto cf_slot4 = UnpackControlFlowPair(
+        RawInstructionSlot{.dword_0 = 0x00002021U, .dword_1 = 0x000B1200U, .dword_2 = 0xB0000000U});
+    const ControlFlowInstruction cf9 = DecodeControlFlow(cf_slot4[1]);
+    CHECK(cf9.opcode == ControlFlowOpcode::kCondJmp);
+    CHECK(cf9.addressing_mode == AddressingMode::kAbsolute);
+    CHECK(cf9.address == 11U);
+    CHECK(cf9.bool_addr == 0U);
+    CHECK_FALSE(cf9.condition);
+
+    // Full 47-slot raw XDK ucode for VS_5B5ABD832F364147: with bit 11 == 0 decoded as kAbsolute,
+    // CF[2]->CF[7]/CF[6]->CF[8] and CF[9]->CF[11] lower to structured if/else without cf_pc
+    // state-machine fallback and execute CF[11..12] (oPos.w = 1.0f / -1.0f) on every path.
+    constexpr std::array<std::uint32_t, 47U * 3U> k_re5_sprite_vs_words = {
+        0xF9556009U, 0x200F1201U, 0x10000000U,  // slot 000
+        0x00004007U, 0x6011B000U, 0x12000000U,  // slot 001
+        0x00006017U, 0x201D1200U, 0x12000000U,  // slot 002
+        0x00002008U, 0x201FB000U, 0x12000000U,  // slot 003
+        0x00002021U, 0x000B1200U, 0xB0000000U,  // slot 004
+        0x00004023U, 0x10271200U, 0x10000000U,  // slot 005
+        0x00002028U, 0x00005600U, 0xC2000000U,  // slot 006
+        0x0000202AU, 0x00001200U, 0xC4000000U,  // slot 007
+        0x0000202CU, 0x00002200U, 0x00000000U,  // slot 008
+        0x3DF85000U, 0x00393055U, 0x00000008U,  // slot 009
+        0x05F82000U, 0x40060688U, 0x00000308U,  // slot 010
+        0x05F80000U, 0x401A1217U, 0x00000408U,  // slot 011
+        0x05F83000U, 0x400620CAU, 0x00000608U,  // slot 012
+        0x05F81000U, 0x40062E0AU, 0x00000708U,  // slot 013
+        0xC8030004U, 0x00B0B000U, 0x20000000U,  // slot 014
+        0xC8010000U, 0x006C6C00U, 0x21030400U,  // slot 015
+        0x740C0004U, 0x00DBAC6CU, 0x2000FF80U,  // slot 016
+        0xC8030006U, 0x00C5C600U, 0xA001FC00U,  // slot 017
+        0xC8060001U, 0x00BCBC16U, 0xAB03FE03U,  // slot 018
+        0xC8010000U, 0x00C6B1B1U, 0x8B01FDFCU,  // slot 019
+        0xAC140306U, 0x006C0000U, 0xC80000FCU,  // slot 020
+        0xA81E0103U, 0x00A6CB42U, 0x8106FFFCU,  // slot 021
+        0xA8810100U, 0x00B16C43U, 0x8003FDFCU,  // slot 022
+        0xC42C0300U, 0x005BAC6CU, 0xA1010100U,  // slot 023
+        0xC0430301U, 0x001AB16CU, 0xE1030100U,  // slot 024
+        0xC8070001U, 0x006DC000U, 0xE1010300U,  // slot 025
+        0xC8030003U, 0x006CC500U, 0xE1010300U,  // slot 026
+        0xC8010001U, 0x026CC600U, 0xE0030100U,  // slot 027
+        0xC8020001U, 0x00B1B100U, 0xE0030100U,  // slot 028
+        0xC8030001U, 0x00B0C700U, 0xE0010500U,  // slot 029
+        0xC8030001U, 0x00B0B0C7U, 0xEB010404U,  // slot 030
+        0xC80C0000U, 0x00DB1B00U, 0xA100FD00U,  // slot 031
+        0xC8030001U, 0x00B0C7C7U, 0xEB040504U,  // slot 032
+        0xA8100000U, 0x000000C1U, 0xC20000FDU,  // slot 033
+        0xC8070002U, 0x006CC000U, 0xE1000200U,  // slot 034
+        0xC8020000U, 0x00D0A700U, 0xAF051700U,  // slot 035
+        0xB8100000U, 0x01000041U, 0xC2000002U,  // slot 036
+        0xAA100000U, 0x00000080U, 0xC2000002U,  // slot 037
+        0xC8080002U, 0x006C1B00U, 0xE1000200U,  // slot 038
+        0x70080001U, 0x006CC66CU, 0x8680FE04U,  // slot 039
+        0xC8010000U, 0x181B1B00U, 0x65FE0200U,  // slot 040
+        0xC8080001U, 0x186C6CB1U, 0x8C00FFFFU,  // slot 041
+        0x14400100U, 0x000000B1U, 0xE2000005U,  // slot 042
+        0xC80F803EU, 0x00000000U, 0xE2010100U,  // slot 043
+        0xC803C001U, 0x001A1A00U, 0xE2000000U,  // slot 044
+        0xC80F8000U, 0x00222200U, 0xE2020200U,  // slot 045
+        0x00000000U, 0x00000000U, 0x00000000U,  // slot 046
+    };
+    const CompiledShader vs = CompileUcodeToMsl4(k_re5_sprite_vs_words, ShaderType::kVertex);
+    REQUIRE(vs.ok);
+    CHECK(vs.msl_source.find("cf_pc") == std::string::npos);
+    CHECK(vs.msl_source.find("else {") != std::string::npos);
+    const std::size_t pos_sge_w = vs.msl_source.find("float_consts[254].zzzz");
+    const std::size_t pos_out_pos = vs.msl_source.rfind("out.position =");
+    REQUIRE(pos_sge_w != std::string::npos);
+    REQUIRE(pos_out_pos != std::string::npos);
+    CHECK(pos_sge_w < pos_out_pos);
+  }
+}
+
 }  // namespace xello::gpu::ucode

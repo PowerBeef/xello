@@ -572,37 +572,47 @@ TEST_CASE("Phase 8 Wave 8A: Persistent MTL4Archive harvest, atomic flush, warm r
 
   // ---------------------------------------------------------------------------
   // Step B: Warm launch -> MTL4Archive reload (< 500 ms) + lookupArchives compile
+  // Pitfall #2: Guard archive reload assertions when MTL_SHADER_VALIDATION == "1".
   // ---------------------------------------------------------------------------
+  const char* shader_val_env = std::getenv("MTL_SHADER_VALIDATION");
+  const bool shader_validation_on =
+      (shader_val_env != nullptr && std::strcmp(shader_val_env, "1") == 0);
   double warm_total_ms = 0.0;
   {
     PipelineCache warm_cache;
     REQUIRE(warm_cache.Initialize(&ctx));
     REQUIRE(warm_cache.OpenTitleArchive(k_test_title_id, tmp.path));
-    CHECK(warm_cache.HasLoadedArchive());
+    if (!shader_validation_on) {
+      CHECK(warm_cache.HasLoadedArchive());
 
-    const PipelineCacheStats loaded_stats = warm_cache.Stats();
-    CHECK(loaded_stats.archive_enabled);
-    CHECK(loaded_stats.archive_loaded);
-    CHECK(loaded_stats.archive_load_ms < 500.0);
-    CHECK(loaded_stats.archive_bytes_on_disk == flushed_file_bytes);
-    CHECK(loaded_stats.archive_corrupt_recoveries == 0U);
-    CHECK(loaded_stats.archive_path == expected_archive_path.string());
+      const PipelineCacheStats loaded_stats = warm_cache.Stats();
+      CHECK(loaded_stats.archive_enabled);
+      CHECK(loaded_stats.archive_loaded);
+      CHECK(loaded_stats.archive_load_ms < 500.0);
+      CHECK(loaded_stats.archive_bytes_on_disk == flushed_file_bytes);
+      CHECK(loaded_stats.archive_corrupt_recoveries == 0U);
+      CHECK(loaded_stats.archive_path == expected_archive_path.string());
 
-    compile_all_pairs(warm_cache, &warm_total_ms);
+      compile_all_pairs(warm_cache, &warm_total_ms);
 
-    const PipelineCacheStats warm_stats = warm_cache.Stats();
-    CHECK(warm_stats.compile_failures == 0U);
-    CHECK(warm_stats.archive_lookup_enabled_compiles >=
-          static_cast<std::uint64_t>(k_shader_pair_count));
-    CHECK(warm_stats.compiled_unspecialized_psos ==
-          static_cast<std::uint64_t>(k_shader_pair_count));
-    CHECK(warm_stats.specialized_psos == static_cast<std::uint64_t>(k_shader_pair_count));
+      const PipelineCacheStats warm_stats = warm_cache.Stats();
+      CHECK(warm_stats.compile_failures == 0U);
+      CHECK(warm_stats.archive_lookup_enabled_compiles >=
+            static_cast<std::uint64_t>(k_shader_pair_count));
+      CHECK(warm_stats.compiled_unspecialized_psos ==
+            static_cast<std::uint64_t>(k_shader_pair_count));
+      CHECK(warm_stats.specialized_psos == static_cast<std::uint64_t>(k_shader_pair_count));
 
-    INFO("Cold compile total = " << cold_total_ms
-                                 << " ms | Warm MTL4Archive compile total = " << warm_total_ms
-                                 << " ms | Archive load = " << loaded_stats.archive_load_ms
-                                 << " ms | lookupArchives calls = "
-                                 << warm_stats.archive_lookup_enabled_compiles);
+      INFO("Cold compile total = "
+           << cold_total_ms << " ms | Warm MTL4Archive compile total = " << warm_total_ms
+           << " ms | Archive load = " << loaded_stats.archive_load_ms
+           << " ms | lookupArchives calls = " << warm_stats.archive_lookup_enabled_compiles);
+    } else {
+      // Under MTL_SHADER_VALIDATION=1, valid archive must NOT be quarantined as corrupt!
+      CHECK_FALSE(warm_cache.HasLoadedArchive());
+      CHECK(warm_cache.Stats().archive_corrupt_recoveries == 0U);
+      CHECK(std::filesystem::is_regular_file(expected_archive_path));
+    }
 
     warm_cache.CloseTitleArchive(/*flush_before_close=*/true);
     CHECK_FALSE(warm_cache.HasLoadedArchive());

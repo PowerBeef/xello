@@ -122,6 +122,11 @@ class IGraphicsSystem {
   // NOLINTNEXTLINE(performance-unnecessary-value-param)
   virtual void SetInterruptCallback(VBlankCallback cb) { (void)cb; }
 
+  // Active XEX TitleID lifecycle hooks (e.g., per-TitleID MTL4Archive & readback policy).
+  virtual void SetActiveTitleId(std::uint32_t title_id) { (void)title_id; }
+  [[nodiscard]] virtual std::uint32_t ActiveTitleId() const noexcept { return 0U; }
+  virtual bool FlushShaderArchiveSync() { return false; }
+
   [[nodiscard]] virtual std::uint64_t swap_count() const noexcept { return 0U; }
   [[nodiscard]] virtual std::uint64_t vblank_count() const noexcept { return 0U; }
 
@@ -163,6 +168,8 @@ class NullGraphicsSystem final : public IGraphicsSystem {
   [[nodiscard]] DisplayMode GetCurrentDisplayMode() const noexcept override;
   void SetDisplayMode(const DisplayMode& mode) override;
   void SetInterruptCallback(VBlankCallback cb) override;
+  void SetActiveTitleId(std::uint32_t title_id) override;
+  [[nodiscard]] std::uint32_t ActiveTitleId() const noexcept override;
 
   [[nodiscard]] std::uint64_t swap_count() const noexcept override;
   [[nodiscard]] std::uint64_t vblank_count() const noexcept override;
@@ -203,6 +210,7 @@ class NullGraphicsSystem final : public IGraphicsSystem {
   SwapSurfaceInfo last_swap_surface_{};
   std::atomic<std::uint64_t> swap_count_{0U};
   std::atomic<std::uint64_t> vblank_count_{0U};
+  std::atomic<std::uint32_t> active_title_id_{0U};
 
   mutable std::mutex callback_mutex_;
   VBlankCallback interrupt_callback_;

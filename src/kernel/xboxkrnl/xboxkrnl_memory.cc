@@ -167,12 +167,24 @@ void EraseVirtualRegion(const KernelState& ks, std::uint32_t base) {
       (max_addr != 0U && max_addr != 0xFFFFFFFFU)) {
     const auto step =
         std::max<std::uint32_t>({effective_align, mirror_page, memory::host_page_size_16k});
-    const auto range_lo =
-        base::AlignUp<std::uint64_t>(std::max<std::uint64_t>(min_addr, phys_title_floor), step);
+    // In 0xE0000000 (kMirror4K), guest VA = 0xE0000000 + ((phys - 0x1000) & 0x1FFFFFFF), so
+    // `cand` must sit at +0x1000 mod `step` for `cand_va` to honor `effective_align` and 16 KiB
+    // host-page alignment simultaneously.
+    const std::uint64_t phase_bytes =
+        (mirror == memory::PhysicalMirror::kMirror4K) ? memory::guest_page_size_4k : 0ULL;
+    const std::uint64_t min_floor = std::max<std::uint64_t>(min_addr, phys_title_floor);
+    std::uint64_t range_lo =
+        (min_floor <= phase_bytes)
+            ? phase_bytes
+            : (base::AlignUp<std::uint64_t>(min_floor - phase_bytes, step) + phase_bytes);
     if (range_lo + aligned_size > eff_max_excl) {
       return 0U;
     }
-    const std::uint64_t range_hi = ((eff_max_excl - aligned_size) / step) * step;
+    const std::uint64_t max_base = eff_max_excl - aligned_size;
+    if (max_base < range_lo) {
+      return 0U;
+    }
+    const std::uint64_t range_hi = (((max_base - phase_bytes) / step) * step) + phase_bytes;
     if (range_hi < range_lo) {
       return 0U;
     }

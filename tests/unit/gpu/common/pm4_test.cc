@@ -2877,6 +2877,121 @@ TEST_CASE("Sprint 3 Track 1: SQ_TEX_0..5 bitfields, PA_CL_UCP_0..5, SQ_INTERPOLA
     CHECK(cp.Stats().swaps_executed == 1U);
     CHECK(mem.Read<std::uint32_t>(cond_mem + 8U) == 0xCAFEBABEU);
   }
+
+  SECTION(
+      "D3D9-GAP-13: Pre-reserved per-depth IB scratch pool executes nested & large IBs with 0 "
+      "steady-state reallocs") {
+    xello::memory::Memory mem;
+    REQUIRE(mem.Initialize());
+    RecordingCommandBackend backend;
+    CommandProcessor cp(&mem, &backend);
+
+    // 1. Verify all 16 recursion depths are pre-allocated once on construction.
+    CHECK(cp.IndirectBufferScratchCapacity(0U) >=
+          CommandProcessor::default_ib_depth0_reserve_words);
+    for (std::uint32_t d = 1U; d < CommandProcessor::max_indirect_buffer_depth; ++d) {
+      CHECK(cp.IndirectBufferScratchCapacity(d) >=
+            CommandProcessor::default_ib_nested_reserve_words);
+      CHECK(cp.IndirectBufferScratchData(d) != nullptr);
+    }
+    CHECK(cp.IndirectBufferScratchCapacity(CommandProcessor::max_indirect_buffer_depth) == 0U);
+    CHECK(cp.IndirectBufferScratchData(CommandProcessor::max_indirect_buffer_depth) == nullptr);
+
+    const std::uint32_t nested_region =
+        mem.AllocatePhysical(0x40000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
+    const std::uint32_t nested_phys =
+        xello::memory::Memory::PhysicalMirrorToPhysical(nested_region);
+
+    // 2. Build a 4-level nested IB chain (depth 0 -> depth 1 -> depth 2 -> depth 3) where each
+    //    parent IB ALSO executes trailing packets AFTER returning from the child IB (verifying
+    //    child depths never overwrite or reallocate parent scratch spans!).
+    const std::uint32_t ib0_va = nested_region + 0x0000U;
+    const std::uint32_t ib1_va = nested_region + 0x1000U;
+    const std::uint32_t ib2_va = nested_region + 0x2000U;
+    const std::uint32_t ib3_va = nested_region + 0x3000U;
+    const std::uint32_t ib1_phys = nested_phys + 0x1000U;
+    const std::uint32_t ib2_phys = nested_phys + 0x2000U;
+    const std::uint32_t ib3_phys = nested_phys + 0x3000U;
+
+    const std::array<std::uint32_t, 2U> ib3_words = {
+        Pm4MakeType0Header(RegIndex(Register::kScratchReg3), 1U),
+        0x33333333U,
+    };
+    const std::array<std::uint32_t, 5U> ib2_words = {
+        Pm4MakeType3Header(Pm4Opcode::kIndirectBuffer, 2U),
+        ib3_phys,
+        static_cast<std::uint32_t>(ib3_words.size()),
+        Pm4MakeType0Header(RegIndex(Register::kScratchReg2), 1U),
+        0x22222222U,
+    };
+    const std::array<std::uint32_t, 5U> ib1_words = {
+        Pm4MakeType3Header(Pm4Opcode::kIndirectBufferPfd, 2U),
+        ib2_phys,
+        static_cast<std::uint32_t>(ib2_words.size()),
+        Pm4MakeType0Header(RegIndex(Register::kScratchReg1), 1U),
+        0x11111111U,
+    };
+    const std::array<std::uint32_t, 5U> ib0_words = {
+        Pm4MakeType3Header(Pm4Opcode::kIndirectBuffer, 2U),
+        ib1_phys,
+        static_cast<std::uint32_t>(ib1_words.size()),
+        Pm4MakeType0Header(RegIndex(Register::kScratchReg0), 1U),
+        0x0000AAAAU,
+    };
+    WriteBufferWords(mem, ib0_va, ib0_words);
+    WriteBufferWords(mem, ib1_va, ib1_words);
+    WriteBufferWords(mem, ib2_va, ib2_words);
+    WriteBufferWords(mem, ib3_va, ib3_words);
+
+    const std::uint32_t* const ptr0_before = cp.IndirectBufferScratchData(0U);
+    const std::uint32_t* const ptr1_before = cp.IndirectBufferScratchData(1U);
+    const std::uint32_t* const ptr2_before = cp.IndirectBufferScratchData(2U);
+    const std::uint32_t* const ptr3_before = cp.IndirectBufferScratchData(3U);
+
+    for (int iter = 0; iter < 64; ++iter) {
+      REQUIRE(cp.ExecuteIndirectBuffer(ib0_va, static_cast<std::uint32_t>(ib0_words.size())));
+    }
+    CHECK(cp.Stats().indirect_buffers_executed == 64U * 4U);
+    CHECK(cp.Stats().indirect_buffer_scratch_reallocs == 0U);
+    CHECK(cp.IndirectBufferScratchData(0U) == ptr0_before);
+    CHECK(cp.IndirectBufferScratchData(1U) == ptr1_before);
+    CHECK(cp.IndirectBufferScratchData(2U) == ptr2_before);
+    CHECK(cp.IndirectBufferScratchData(3U) == ptr3_before);
+    CHECK(cp.register_file().Read(Register::kScratchReg0) == 0x0000AAAAU);
+    CHECK(cp.register_file().Read(Register::kScratchReg1) == 0x11111111U);
+    CHECK(cp.register_file().Read(Register::kScratchReg2) == 0x22222222U);
+    CHECK(cp.register_file().Read(Register::kScratchReg3) == 0x33333333U);
+
+    // 3. Large IB (> default_ib_depth0_reserve_words) grows once to power-of-two capacity and
+    //    reuses that exact buffer across subsequent large/small runs and Reset() with 0 reallocs.
+    constexpr std::size_t k_large_words = 20000U;
+    const std::uint32_t large_va =
+        mem.AllocatePhysical(0x20000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
+    std::vector<std::uint32_t> large_ib(k_large_words, pm4_type2_nop_word);
+    large_ib[k_large_words - 2U] = Pm4MakeType0Header(RegIndex(Register::kScratchReg7), 1U);
+    large_ib[k_large_words - 1U] = 0x778899AAU;
+    WriteBufferWords(mem, large_va, large_ib);
+
+    REQUIRE(cp.ExecuteIndirectBuffer(large_va, static_cast<std::uint32_t>(large_ib.size())));
+    CHECK(cp.Stats().indirect_buffer_scratch_reallocs == 1U);
+    CHECK(cp.register_file().Read(Register::kScratchReg7) == 0x778899AAU);
+
+    const std::size_t grown_cap = cp.IndirectBufferScratchCapacity(0U);
+    const std::uint32_t* const grown_ptr = cp.IndirectBufferScratchData(0U);
+    CHECK(grown_cap >= 32768U);
+
+    cp.Reset();
+    CHECK(cp.IndirectBufferScratchCapacity(0U) == grown_cap);
+    CHECK(cp.IndirectBufferScratchData(0U) == grown_ptr);
+
+    for (int iter = 0; iter < 16; ++iter) {
+      REQUIRE(cp.ExecuteIndirectBuffer(large_va, static_cast<std::uint32_t>(large_ib.size())));
+      REQUIRE(cp.ExecuteIndirectBuffer(ib0_va, static_cast<std::uint32_t>(ib0_words.size())));
+    }
+    CHECK(cp.Stats().indirect_buffer_scratch_reallocs == 0U);
+    CHECK(cp.IndirectBufferScratchCapacity(0U) == grown_cap);
+    CHECK(cp.IndirectBufferScratchData(0U) == grown_ptr);
+  }
 }
 
 }  // namespace xello::gpu

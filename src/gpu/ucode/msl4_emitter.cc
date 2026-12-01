@@ -344,6 +344,9 @@ void EmitMemExportHelpers(std::ostringstream& out) {
   out << "inline uint xenos_memexport_decode_index(uint4 ea_bits) {\n";
   out << "  // Xenos GPU_MEMEXPORT_STREAM_CONSTANT adds integer element index to 0x4B000000 "
          "(2^23).\n";
+  out << "  if ((ea_bits.y & 0xFF800000u) == 0x4B000000u) {\n";
+  out << "    return ea_bits.y & 0x007FFFFFu;\n";
+  out << "  }\n";
   out << "  if ((ea_bits.x & 0xFF800000u) == 0x4B000000u) {\n";
   out << "    return ea_bits.x & 0x007FFFFFu;\n";
   out << "  }\n";
@@ -380,6 +383,23 @@ void EmitMemExportHelpers(std::ostringstream& out) {
 
   out << "inline void xenos_memexport_write(device uint* guest_ram, uint4 stream_const,\n";
   out << "                                  uint4 ea_bits, uint em_index, float4 val) {\n";
+  out << "  if (stream_const.y == 0u && (ea_bits.x >> 30u) == 1u && "
+         "(ea_bits.z >> 20u) == 0x4B0u) {\n";
+  out << "    uint dyn_base = ea_bits.x & 0x07FFFFFFu;\n";
+  out << "    uint dyn_max = ((ea_bits.w & 0xFF800000u) == 0x4B000000u)\n";
+  out << "                       ? (ea_bits.w & 0x007FFFFFu)\n";
+  out << "                       : ea_bits.w;\n";
+  out << "    uint raw_endian = ea_bits.z & 0x7u;\n";
+  out << "    uint dyn_endian = (raw_endian <= 3u) ? raw_endian : 2u;\n";
+  out << "    uint dyn_fmt = (ea_bits.z >> 8u) & 0x3Fu;\n";
+  out << "    uint dyn_signed = (ea_bits.z >> 17u) & 1u;\n";
+  out << "    uint dyn_norm = (((ea_bits.z >> 16u) & 1u) == 0u) ? 1u : 0u;\n";
+  out << "    uint dyn_swap_rb = (ea_bits.z >> 19u) & 1u;\n";
+  out << "    stream_const = uint4(dyn_base, dyn_max,\n";
+  out << "                         dyn_fmt | (dyn_endian << 6u) | (dyn_signed << 8u) |\n";
+  out << "                             (dyn_norm << 9u) | (dyn_swap_rb << 10u),\n";
+  out << "                         0u);\n";
+  out << "  }\n";
   out << "  uint base_dwords = stream_const.x & 0x07FFFFFFu;\n";
   out << "  uint max_elements = stream_const.y;\n";
   out << "  if (max_elements == 0u) { return; }\n";
@@ -568,6 +588,67 @@ void EmitMemExportHelpers(std::ostringstream& out) {
   out << "    memexport_written_mask = 0u;\n";
   out << "  }\n";
   out << "  memexport_addr_valid = false;\n";
+  out << "}\n\n";
+
+  out << "struct XelloPsMemExportQueue {\n";
+  out << "  uint count;\n";
+  out << "  uint4 addr[4];\n";
+  out << "  uint stream_idx[4];\n";
+  out << "  uint mask[4];\n";
+  out << "  float4 data[4][5];\n";
+  out << "};\n\n";
+
+  out << "inline void xenos_ps_memexport_stage(\n";
+  out << "    device uint* guest_ram,\n";
+  out << "    constant XelloFetchConstants& fetch_consts,\n";
+  out << "    thread XelloPsMemExportQueue& q,\n";
+  out << "    thread uint4& ea_bits,\n";
+  out << "    thread bool& ea_valid,\n";
+  out << "    uint stream_idx,\n";
+  out << "    thread float4* em_data,\n";
+  out << "    thread uint& written_mask) {\n";
+  out << "  if (!ea_valid || written_mask == 0u) {\n";
+  out << "    written_mask = 0u;\n";
+  out << "    ea_valid = false;\n";
+  out << "    return;\n";
+  out << "  }\n";
+  out << "  if (q.count < 4u) {\n";
+  out << "    uint slot = q.count++;\n";
+  out << "    q.addr[slot] = ea_bits;\n";
+  out << "    q.stream_idx[slot] = stream_idx;\n";
+  out << "    q.mask[slot] = written_mask;\n";
+  out << "    for (uint i = 0u; i < 5u; ++i) {\n";
+  out << "      q.data[slot][i] = em_data[i];\n";
+  out << "      em_data[i] = float4(0.0f);\n";
+  out << "    }\n";
+  out << "    written_mask = 0u;\n";
+  out << "    ea_valid = false;\n";
+  out << "    return;\n";
+  out << "  }\n";
+  out << "  xenos_memexport_flush(guest_ram, fetch_consts, ea_bits, ea_valid, stream_idx, em_data, "
+         "written_mask);\n";
+  out << "}\n\n";
+
+  out << "inline void xenos_ps_memexport_commit_all(\n";
+  out << "    device uint* guest_ram,\n";
+  out << "    constant XelloFetchConstants& fetch_consts,\n";
+  out << "    thread XelloPsMemExportQueue& q,\n";
+  out << "    thread uint4& ea_bits,\n";
+  out << "    thread bool& ea_valid,\n";
+  out << "    uint stream_idx,\n";
+  out << "    thread float4* em_data,\n";
+  out << "    thread uint& written_mask) {\n";
+  out << "  for (uint s = 0u; s < q.count; ++s) {\n";
+  out << "    bool v = true;\n";
+  out << "    uint st = q.stream_idx[s];\n";
+  out << "    uint m = q.mask[s];\n";
+  out << "    float4 d[5] = { q.data[s][0], q.data[s][1], q.data[s][2], q.data[s][3], q.data[s][4] "
+         "};\n";
+  out << "    xenos_memexport_flush(guest_ram, fetch_consts, q.addr[s], v, st, d, m);\n";
+  out << "  }\n";
+  out << "  q.count = 0u;\n";
+  out << "  xenos_memexport_flush(guest_ram, fetch_consts, ea_bits, ea_valid, stream_idx, em_data, "
+         "written_mask);\n";
   out << "}\n\n";
 }
 
@@ -1414,6 +1495,7 @@ struct EmitterContext {
   const EmitOptions& options;
   std::uint32_t gpr_array_size = 16U;
   bool memexport_active = false;
+  bool ps_memexport_guard = false;
   bool rov_mode = false;
   bool domain_mode = false;
   bool compute_mode = false;
@@ -1472,6 +1554,10 @@ std::string FormatSubroutineParams(const EmitterContext& ctx) {
         ",\n    thread uint4& memexport_addr, thread bool& memexport_addr_valid,\n"
         "    thread uint& memexport_stream_idx, thread float4* memexport_data,\n"
         "    thread uint& memexport_written_mask";
+    if (ctx.ps_memexport_guard) {
+      params +=
+          ",\n    thread bool& memexport_killed, thread XelloPsMemExportQueue& memexport_ps_q";
+    }
   }
   for (const auto& tb : meta.texture_bindings) {
     params += std::format(",\n    {} tex_{}", TextureTypeMsl(tb.dimension), tb.fetch_slot);
@@ -1495,6 +1581,9 @@ std::string FormatSubroutineCallArgs(const EmitterContext& ctx) {
     args +=
         ", memexport_addr, memexport_addr_valid, memexport_stream_idx, memexport_data, "
         "memexport_written_mask";
+    if (ctx.ps_memexport_guard) {
+      args += ", memexport_killed, memexport_ps_q";
+    }
   }
   for (const auto& tb : meta.texture_bindings) {
     args += std::format(", tex_{}", tb.fetch_slot);
@@ -2304,7 +2393,7 @@ void EmitTFetchStmt(const IrTFetchStmt& tf, EmitterContext& ctx, std::ostringstr
 void EmitShaderEpilogue(const EmitterContext& ctx, std::ostringstream& out, std::uint32_t indent,
                         bool emit_void_return) {
   const std::string pad = Indent(indent);
-  if (ctx.memexport_active) {
+  if (ctx.memexport_active && !ctx.ps_memexport_guard) {
     out << pad
         << "xenos_memexport_flush(guest_ram, fetch_consts, memexport_addr, "
            "memexport_addr_valid,\n";
@@ -2344,6 +2433,23 @@ void EmitShaderEpilogue(const EmitterContext& ctx, std::ostringstream& out, std:
            "sys.ndc_z_offset;\n";
     out << pad << "return out;\n";
   } else if (ctx.rov_mode) {
+    if (ctx.ps_memexport_guard) {
+      out << pad << "if (!memexport_killed && !out.killed) {\n";
+      out << pad << "  const bool rov_alpha_killed = ((rov_params.flags & (1u << 5u)) != 0u) &&\n";
+      out << pad
+          << "      !xenos_rov_compare_f32(out.color0.a, sys.alpha_test_ref, "
+             "(rov_params.flags >> 6u) & 7u);\n";
+      out << pad << "  if (!rov_alpha_killed) {\n";
+      out << pad
+          << "    xenos_ps_memexport_commit_all(guest_ram, fetch_consts, memexport_ps_q, "
+             "memexport_addr,\n";
+      out << pad
+          << "                                  memexport_addr_valid, memexport_stream_idx, "
+             "memexport_data,\n";
+      out << pad << "                                  memexport_written_mask);\n";
+      out << pad << "  }\n";
+      out << pad << "}\n";
+    }
     out << pad << "if (!out.killed) {\n";
     out << pad << "  uint2 pixel_coord = uint2(stage_in.position.xy);\n";
     out << pad << "  float base_frag_z = out.writes_depth ? out.depth : stage_in.position.z;\n";
@@ -2362,8 +2468,22 @@ void EmitShaderEpilogue(const EmitterContext& ctx, std::ostringstream& out, std:
       out << pad
           << std::format("  if (!xenos_compare({}, sys.alpha_test_ref, alpha_func)) {{\n",
                          ctx.has_color0 ? "out.color0.a" : "0.0f");
+      if (ctx.ps_memexport_guard) {
+        out << pad << "    memexport_killed = true;\n";
+      }
       out << pad << "    discard_fragment();\n";
       out << pad << "  }\n";
+      out << pad << "}\n";
+    }
+    if (ctx.ps_memexport_guard) {
+      out << pad << "if (!memexport_killed) {\n";
+      out << pad
+          << "  xenos_ps_memexport_commit_all(guest_ram, fetch_consts, memexport_ps_q, "
+             "memexport_addr,\n";
+      out << pad
+          << "                                memexport_addr_valid, memexport_stream_idx, "
+             "memexport_data,\n";
+      out << pad << "                                memexport_written_mask);\n";
       out << pad << "}\n";
     }
     for (std::uint32_t i = 0U; i < max_color_targets; ++i) {
@@ -2635,36 +2755,62 @@ void EmitBlock(const ShaderBlock& block, EmitterContext& ctx, std::ostringstream
             break;
           case IrExportTarget::kMemExportAddr:
             if (ctx.memexport_active) {
-              out << ip << "if (memexport_addr_valid && memexport_written_mask != 0u) {\n";
-              out << ip
-                  << "  xenos_memexport_flush(guest_ram, fetch_consts, memexport_addr, "
-                     "memexport_addr_valid,\n";
-              out << ip
-                  << "                        memexport_stream_idx, memexport_data, "
-                     "memexport_written_mask);\n";
-              out << ip << "}\n";
-              out << ip
+              const std::uint32_t me_indent = ctx.ps_memexport_guard ? (inner + 1U) : inner;
+              const std::string me_ip = Indent(me_indent);
+              if (ctx.ps_memexport_guard) {
+                out << ip << "if (!memexport_killed) {\n";
+              }
+              out << me_ip << "if (memexport_addr_valid && memexport_written_mask != 0u) {\n";
+              if (ctx.ps_memexport_guard) {
+                out << me_ip
+                    << "  xenos_ps_memexport_stage(guest_ram, fetch_consts, memexport_ps_q, "
+                       "memexport_addr,\n";
+                out << me_ip
+                    << "                           memexport_addr_valid, memexport_stream_idx, "
+                       "memexport_data,\n";
+                out << me_ip << "                           memexport_written_mask);\n";
+              } else {
+                out << me_ip
+                    << "  xenos_memexport_flush(guest_ram, fetch_consts, memexport_addr, "
+                       "memexport_addr_valid,\n";
+                out << me_ip
+                    << "                        memexport_stream_idx, memexport_data, "
+                       "memexport_written_mask);\n";
+              }
+              out << me_ip << "}\n";
+              out << me_ip
                   << std::format("memexport_addr = as_type<uint4>({});\n",
                                  scalar_src ? std::format("float4({})", src) : src);
-              out << ip << "memexport_addr_valid = true;\n";
-              out << ip
+              out << me_ip << "memexport_addr_valid = true;\n";
+              out << me_ip
                   << std::format("memexport_stream_idx = {}u;\n",
                                  ex.memexport_stream_index & (max_memexport_streams - 1U));
+              if (ctx.ps_memexport_guard) {
+                out << ip << "}\n";
+              }
             } else if (ctx.options.emit_debug_comments) {
               out << ip << "// memexport eA suppressed (enable_memexport == false)\n";
             }
             break;
           case IrExportTarget::kMemExportData: {
             if (ctx.memexport_active) {
+              const std::uint32_t me_indent = ctx.ps_memexport_guard ? (inner + 1U) : inner;
+              const std::string me_ip = Indent(me_indent);
+              if (ctx.ps_memexport_guard) {
+                out << ip << "if (!memexport_killed) {\n";
+              }
               const std::uint32_t em_idx =
                   std::min<std::uint32_t>(ex.target_index, max_memexport_data_regs - 1U);
               const std::string dst = std::format("memexport_data[{}u]", em_idx);
               if (scalar_src) {
-                EmitMaskedAssignScalar(dst, src, ex.write_mask, out, inner);
+                EmitMaskedAssignScalar(dst, src, ex.write_mask, out, me_indent);
               } else {
-                EmitMaskedAssignVector(dst, src, ex.write_mask, out, inner);
+                EmitMaskedAssignVector(dst, src, ex.write_mask, out, me_indent);
               }
-              out << ip << std::format("memexport_written_mask |= {}u;\n", (1U << em_idx));
+              out << me_ip << std::format("memexport_written_mask |= {}u;\n", (1U << em_idx));
+              if (ctx.ps_memexport_guard) {
+                out << ip << "}\n";
+              }
             } else if (ctx.options.emit_debug_comments) {
               out << ip << "// memexport eM suppressed (enable_memexport == false)\n";
             }
@@ -2672,12 +2818,24 @@ void EmitBlock(const ShaderBlock& block, EmitterContext& ctx, std::ostringstream
           }
           case IrExportTarget::kMemExportCommit: {
             if (ctx.memexport_active) {
-              out << ip
-                  << "xenos_memexport_flush(guest_ram, fetch_consts, memexport_addr, "
-                     "memexport_addr_valid,\n";
-              out << ip
-                  << "                      memexport_stream_idx, memexport_data, "
-                     "memexport_written_mask);\n";
+              if (ctx.ps_memexport_guard) {
+                out << ip << "if (!memexport_killed) {\n";
+                out << ip
+                    << "  xenos_ps_memexport_stage(guest_ram, fetch_consts, memexport_ps_q, "
+                       "memexport_addr,\n";
+                out << ip
+                    << "                           memexport_addr_valid, memexport_stream_idx, "
+                       "memexport_data,\n";
+                out << ip << "                           memexport_written_mask);\n";
+                out << ip << "}\n";
+              } else {
+                out << ip
+                    << "xenos_memexport_flush(guest_ram, fetch_consts, memexport_addr, "
+                       "memexport_addr_valid,\n";
+                out << ip
+                    << "                      memexport_stream_idx, memexport_data, "
+                       "memexport_written_mask);\n";
+              }
             }
             break;
           }
@@ -2707,7 +2865,16 @@ void EmitBlock(const ShaderBlock& block, EmitterContext& ctx, std::ostringstream
         const std::string cond = k.is_scalar ? std::format("(s_{} != 0.0f)", k.source_ssa_id)
                                              : std::format("any(v_{} != 0.0f)", k.source_ssa_id);
         const char* kill_action =
-            ctx.rov_mode ? "out.killed = true; discard_fragment(); return;" : "discard_fragment();";
+            ctx.rov_mode ? (ctx.ps_memexport_guard
+                                ? "memexport_killed = true; memexport_ps_q.count = 0u; "
+                                  "memexport_addr_valid = false; memexport_written_mask = 0u; "
+                                  "out.killed = true; discard_fragment(); return;"
+                                : "out.killed = true; discard_fragment(); return;")
+                         : (ctx.ps_memexport_guard
+                                ? "memexport_killed = true; memexport_ps_q.count = 0u; "
+                                  "memexport_addr_valid = false; memexport_written_mask = 0u; "
+                                  "discard_fragment();"
+                                : "discard_fragment();");
         if (predicated) {
           out << pad
               << std::format("if ({}{} && {}) {{ {} }}\n", k.pred_condition ? "" : "!", pred_expr,
@@ -3303,6 +3470,7 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
       .options = options,
       .gpr_array_size = std::clamp<std::uint32_t>(gpr_needed, 16U, max_gpr_count),
       .memexport_active = memexport_active,
+      .ps_memexport_guard = (module.shader_type == ShaderType::kPixel) && memexport_active,
       .rov_mode = rov_mode,
       .domain_mode = domain_mode,
       .compute_mode = compute_mode,
@@ -3433,6 +3601,9 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
         out << "  (void)memexport_addr; (void)memexport_addr_valid;\n";
         out << "  (void)memexport_stream_idx; (void)memexport_data; "
                "(void)memexport_written_mask;\n";
+        if (ctx.ps_memexport_guard) {
+          out << "  (void)memexport_killed; (void)memexport_ps_q;\n";
+        }
       }
       EmitBlock(sub.body, ctx, out, 1U, true);
       out << "}\n\n";
@@ -3597,6 +3768,11 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
     out << "  uint memexport_written_mask = 0u;\n";
     out << "  (void)memexport_addr; (void)memexport_addr_valid;\n";
     out << "  (void)memexport_stream_idx; (void)memexport_data; (void)memexport_written_mask;\n";
+    if (ctx.ps_memexport_guard) {
+      out << "  bool memexport_killed = false;\n";
+      out << "  XelloPsMemExportQueue memexport_ps_q = {};\n";
+      out << "  (void)memexport_killed; (void)memexport_ps_q;\n";
+    }
   }
 
   if (domain_mode) {

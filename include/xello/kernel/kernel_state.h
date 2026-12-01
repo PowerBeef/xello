@@ -178,7 +178,7 @@ class KernelState {
                 std::uint32_t arg2 = 0U, std::uint32_t arg3 = 0U);
   void QueueDpcOnCpu(std::uint32_t target_cpu, std::uint32_t routine, std::uint32_t context = 0U,
                      std::uint32_t arg1 = 0U, std::uint32_t arg2 = 0U, std::uint32_t arg3 = 0U);
-  void QueueHostDpc(std::function<void()> callback);
+  void QueueHostDpc(std::function<void()> callback, std::uint32_t guest_dpc_ptr = 0U);
 
   // Notification listener registry & broadcast fan-out.
   void RegisterNotifyListener(XNotifyListener* listener);

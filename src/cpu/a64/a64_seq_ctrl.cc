@@ -23,6 +23,9 @@ bool A64Emitter::EmitCtrlInstr(const hir::HIRInstr* instr) {
       if (target == nullptr || target->block == nullptr) {
         return false;
       }
+      if (ModuleHasVmxFp() && ShouldPreSwitchBranchToVmx(instr)) {
+        EnsureFpcrMode(FpcrMode::kVmx);
+      }
       // Elide redundant branch when falling directly into the next sequential block.
       if (CurrentBlock() != nullptr && target->block == CurrentBlock()->next) {
         return true;
@@ -38,7 +41,7 @@ bool A64Emitter::EmitCtrlInstr(const hir::HIRInstr* instr) {
       if (cond == nullptr || target == nullptr || target->block == nullptr) {
         return false;
       }
-      Label& dst_label = LabelForBlock(target->block);
+      Label& dst_label = TargetLabelForCondBranch(instr, target->block);
 
       // CPU-OPT-5: Single-instruction TBNZ / TBZ when consuming a single-use constant kExtractBit!
       if (const hir::HIRInstr* eb = FindFusedExtractBit(instr); eb != nullptr) {

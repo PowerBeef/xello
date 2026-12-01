@@ -299,16 +299,16 @@ std::uint32_t VirtualHeap::QuerySize(std::uint32_t guest_address) const {
   if (!ContainsAddress(guest_address)) {
     return 0U;
   }
+  const std::uint32_t query_page = (guest_address - heap_base_) >> page_shift_;
   std::scoped_lock lock(mutex_);
   auto it = allocations_.upper_bound(guest_address);
   if (it == allocations_.begin()) {
     return 0U;
   }
   --it;
-  const std::uint64_t alloc_start = it->first;
-  const std::uint64_t alloc_size = static_cast<std::uint64_t>(it->second.page_count) << page_shift_;
-  if (guest_address >= alloc_start && guest_address < alloc_start + alloc_size) {
-    return static_cast<std::uint32_t>(alloc_size);
+  const std::uint32_t end_page = it->second.first_page + it->second.page_count;
+  if (query_page >= it->second.first_page && query_page < end_page) {
+    return (end_page - query_page) << page_shift_;
   }
   return 0U;
 }
@@ -760,9 +760,9 @@ std::uint32_t PhysicalHeap::QuerySize(std::uint32_t guest_address) const {
   }
   --it;
   const auto& record = it->second;
-  if (phys_page >= record.first_phys_page &&
-      phys_page < record.first_phys_page + record.page_count) {
-    return record.page_count << guest_page_shift_4k;
+  const std::uint32_t end_phys_page = record.first_phys_page + record.page_count;
+  if (phys_page >= record.first_phys_page && phys_page < end_phys_page) {
+    return (end_phys_page - phys_page) << guest_page_shift_4k;
   }
   return 0U;
 }

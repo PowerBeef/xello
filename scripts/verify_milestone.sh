@@ -38,7 +38,8 @@ Modes:
                      -> full parallel lint.sh -> package_dmg.sh --dry-run
                      -> run_cua_qa.sh --dry-run -> optional read-only games/ smoke.
   --host-gpu         Live host Metal 4.1 GPU unit test suite (run outside sandbox):
-                     XELLO_REQUIRE_GPU=1 xello-tests "[gpu][metal4]".
+                     prints Apple Silicon SoC tier capabilities (xello-cli --host-info)
+                     and runs XELLO_REQUIRE_GPU=1 xello-tests "[gpu][metal4]".
 
 Options:
   --skip-games       Skip optional read-only games/ playtest smoke during --full.
@@ -91,10 +92,16 @@ step() {
 
 if [[ "${MODE}" == "host-gpu" ]]; then
   step "Host Metal 4.1 Live GPU Unit Tests (XELLO_REQUIRE_GPU=1)"
+  echo "[verify] Note: Run --host-gpu outside the terminal sandbox so MTLCreateSystemDefaultDevice() is accessible."
+  echo "[verify] Tip:  For live retail eDRAM A/B bisect, run: xello-cli --stage=playtest --playtest-gpu=metal4 --playtest-ab-tier-a ..."
   TEST_BIN="${REPO_ROOT}/build/macos-arm64-debug/bin/xello-tests"
+  CLI_BIN="${REPO_ROOT}/build/macos-arm64-debug/bin/xello-cli"
   if [[ ! -x "${TEST_BIN}" ]]; then
     cmake --preset macos-arm64-debug
-    cmake --build --preset macos-arm64-debug --target xello-tests
+    cmake --build --preset macos-arm64-debug --target xello-tests xello-cli
+  fi
+  if [[ -x "${CLI_BIN}" ]]; then
+    "${CLI_BIN}" --host-info
   fi
   XELLO_REQUIRE_GPU=1 "${TEST_BIN}" "[gpu][metal4]"
   echo "[verify] HOST-GPU SUITE PASSED."

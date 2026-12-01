@@ -149,6 +149,9 @@ void PrintPlaytestSummary(std::string_view label, const xello::runtime::Playtest
   if (!rep.gputrace_path.empty()) {
     std::cout << "      Trace:   " << rep.gputrace_path << "\n";
   }
+  if (rep.ab_tier_comparison.has_value() && rep.ab_tier_comparison->enabled) {
+    std::cout << "      " << rep.ab_tier_comparison->summary_line << "\n";
+  }
   const std::size_t shown = std::min<std::size_t>(rep.issues.size(), 5U);
   for (std::size_t i = 0U; i < shown; ++i) {
     const auto& iss = rep.issues[i];
@@ -200,11 +203,19 @@ int RunPlaytestStage(const PlaytestCliOptions& options) {
   } else if (EqualsIgnoreCaseAscii(options.gpu_backend, "metal4") ||
              EqualsIgnoreCaseAscii(options.gpu_backend, "metal")) {
     const auto caps = xello::gpu::metal4::ProbeMetal4Capabilities();
-    if (caps.has_device && caps.supports_apple9 && caps.supports_metal4) {
+    if (caps.MeetsMinimumFloor()) {
       emu_cfg.gpu_backend = xello::runtime::GpuBackendKind::kMetal4;
+    } else if (options.gpu_backend_explicit) {
+      std::cerr << "playtest: live Apple9 + Metal 4.1 GPU device is unavailable ("
+                << (caps.has_device
+                        ? ("device '" + caps.device_name + "' lacks Apple9/Metal4 support")
+                        : "MTLCreateSystemDefaultDevice() returned nil / sandbox-blocked")
+                << "). Re-run outside the terminal sandbox for live Metal 4.1 rendering, or pass "
+                   "--playtest-gpu=null for headless CPU-only execution.\n";
+      return 1;
     } else {
       std::cout << "[playtest] Metal 4.1 GPU unavailable in current environment; falling back to "
-                   "null graphics backend.\n";
+                   "null graphics backend (pass --playtest-gpu=metal4 to enforce live GPU).\n";
       emu_cfg.gpu_backend = xello::runtime::GpuBackendKind::kNull;
     }
   } else {
@@ -292,7 +303,7 @@ int RunPlaytestStage(const PlaytestCliOptions& options) {
             << script.name << ", titles=" << targets.size() << ", gpu="
             << ((emu_cfg.gpu_backend == xello::runtime::GpuBackendKind::kMetal4) ? "metal4"
                                                                                  : "null")
-            << ", max_ms=" << options.max_ms << ")\n";
+            << ", max_ms=" << options.max_ms << (options.ab_tier_a ? ", ab_tier_a=1" : "") << ")\n";
 
   std::vector<xello::runtime::PlaytestReport> reports;
   reports.reserve(targets.size());
@@ -305,6 +316,7 @@ int RunPlaytestStage(const PlaytestCliOptions& options) {
     xello::runtime::PlaytestRunConfig run_cfg{};
     run_cfg.max_ms = options.max_ms;
     run_cfg.capture_gputrace_on_error = options.capture_gputrace_on_error;
+    run_cfg.require_live_metal4 = (emu_cfg.gpu_backend == xello::runtime::GpuBackendKind::kMetal4);
     if (options.golden_dir.has_value()) {
       run_cfg.golden_dir = *options.golden_dir;
     }
@@ -316,7 +328,16 @@ int RunPlaytestStage(const PlaytestCliOptions& options) {
                              : (options.output_dir / SanitizeDirToken(target.stem().string()));
 
     xello::runtime::PlaytestReport rep =
-        xello::runtime::PlaytestHarness::RunTitle(target, emu_cfg, script, run_cfg);
+        options.ab_tier_a
+            ? xello::runtime::PlaytestHarness::RunTitleAbTierA(target, emu_cfg, script, run_cfg)
+            : xello::runtime::PlaytestHarness::RunTitle(target, emu_cfg, script, run_cfg);
+    if (run_cfg.require_live_metal4 && (rep.boot.stop_reason == "metal4_gpu_unavailable" ||
+                                        !EqualsIgnoreCaseAscii(rep.gpu.backend_name, "metal4"))) {
+      std::cerr << "playtest: Metal4GraphicsSystem failed to initialize for '"
+                << target.filename().string()
+                << "' (live Apple9 + Metal 4.1 GPU device unavailable or sandbox-blocked).\n";
+      any_failure = true;
+    }
     PrintPlaytestSummary(target.filename().string(), rep);
     if (!rep.passed) {
       any_failure = true;
@@ -339,6 +360,7 @@ int RunPlaytestStage(const PlaytestCliOptions& options) {
        << "  \"stage\": \"playtest\",\n"
        << R"(  "script_name": ")" << JsonEscape(script.name) << "\",\n"
        << R"(  "mode": ")" << (options.full_mode ? "full" : "smoke") << "\",\n"
+       << R"(  "ab_tier_a": )" << (options.ab_tier_a ? "true" : "false") << ",\n"
        << R"(  "title_count": )" << reports.size() << ",\n"
        << R"(  "passed": )" << (!any_failure ? "true" : "false") << ",\n"
        << "  \"titles\": [\n";
@@ -353,8 +375,25 @@ int RunPlaytestStage(const PlaytestCliOptions& options) {
          << R"(      "warnings": )" << r.warning_count << ",\n"
          << R"(      "swaps": )" << r.boot.swaps << ",\n"
          << R"(      "frames_captured": )" << r.frames.size() << ",\n"
-         << R"(      "report_json": ")" << JsonEscape(r.report_json_path) << "\"\n"
-         << "    }" << ((i + 1U < reports.size()) ? "," : "") << "\n";
+         << R"(      "report_json": ")" << JsonEscape(r.report_json_path) << "\"";
+      if (r.ab_tier_comparison.has_value() && r.ab_tier_comparison->enabled) {
+        const auto& ab = *r.ab_tier_comparison;
+        os << ",\n"
+           << "      \"ab_tier_comparison\": {\n"
+           << R"(        "all_frames_match": )" << (ab.all_frames_match ? "true" : "false") << ",\n"
+           << R"(        "compared_frames": )" << ab.compared_frames << ",\n"
+           << R"(        "divergent_frames": )" << ab.divergent_frames << ",\n"
+           << R"(        "min_ssim": )" << std::fixed << std::setprecision(5) << ab.min_ssim
+           << ",\n"
+           << R"(        "mean_abs_diff": )" << std::setprecision(3) << ab.mean_abs_diff << ",\n"
+           << R"(        "max_abs_diff": )" << static_cast<std::uint32_t>(ab.max_abs_diff) << ",\n"
+           << R"(        "white_or_black_divergence": )"
+           << (ab.white_or_black_divergence ? "true" : "false") << ",\n"
+           << R"(        "suspected_locus": ")" << JsonEscape(ab.suspected_locus) << "\",\n"
+           << R"(        "summary_line": ")" << JsonEscape(ab.summary_line) << "\"\n"
+           << "      }";
+      }
+      os << "\n    }" << ((i + 1U < reports.size()) ? "," : "") << "\n";
     }
     os << "  ]\n"
        << "}\n";

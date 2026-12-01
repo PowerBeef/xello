@@ -277,18 +277,30 @@ std::uint32_t XObject::WaitMultipleLocked(std::unique_lock<std::mutex>& lock,
   bool entered_wait = false;
 
   while (true) {
-    // 1. Alertable wait: deliver queued APCs (unless disabled by KeEnterCriticalRegion) or
-    //    return STATUS_ALERTED immediately.
-    if (alertable && current_thread != nullptr) {
-      if (!current_thread->AreApcsDisabled() && current_thread->HasPendingApcsLocked()) {
+    // 1. Strict APC gating (IRQL == 0 && critical_region_depth == 0):
+    //    - User APCs execute ONLY on alertable waits and return STATUS_USER_APC.
+    //    - Kernel APCs execute transparently at PASSIVE_LEVEL outside critical regions without
+    //      aborting the wait with STATUS_USER_APC.
+    if (current_thread != nullptr && !current_thread->AreApcsDisabled()) {
+      if (alertable && current_thread->HasPendingUserApcsLocked()) {
         reg.EndLocked();
         lock.unlock();
-        (void)current_thread->DeliverPendingApcs();
+        (void)current_thread->DeliverPendingApcs(/*include_user_apcs=*/true);
         return x_status_user_apc;
       }
-      if (current_thread->ConsumeAlertedLocked()) {
-        return x_status_alerted;
+      if (current_thread->HasPendingApcsLocked(/*include_user_apcs=*/false)) {
+        if (entered_wait) {
+          reg.EndLocked();
+          entered_wait = false;
+        }
+        lock.unlock();
+        (void)current_thread->DeliverPendingApcs(/*include_user_apcs=*/false);
+        lock.lock();
+        continue;
       }
+    }
+    if (alertable && current_thread != nullptr && current_thread->ConsumeAlertedLocked()) {
+      return x_status_alerted;
     }
 
     // 2. Clean cancellation when KernelState::Shutdown() / RequestTitleTermination() /

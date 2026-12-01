@@ -1075,6 +1075,16 @@ struct MiniHirState {
     return values.at(v->ordinal);
   }
 
+  std::int64_t EvalSigned(const hir::HIRValue* v) const {
+    const std::uint32_t bits = hir::TypeBitSize(v->type);
+    const std::uint64_t raw = EvalVal(v) & xello::base::BitMask<std::uint64_t>(bits);
+    if (bits >= 64U) {
+      return static_cast<std::int64_t>(raw);
+    }
+    const std::uint32_t sh = 64U - bits;
+    return static_cast<std::int64_t>(raw << sh) >> sh;
+  }
+
   double EvalF64(const hir::HIRValue* v) const { return std::bit_cast<double>(EvalVal(v)); }
 
   float EvalF32(const hir::HIRValue* v) const {
@@ -1199,21 +1209,20 @@ struct MiniHirState {
           break;
         }
         case hir::Opcode::kCompareSlt:
-          values[i->dest->ordinal] = static_cast<std::int64_t>(EvalVal(i->src1.value)) <
-                                             static_cast<std::int64_t>(EvalVal(i->src2.value))
-                                         ? 1ULL
-                                         : 0ULL;
+          values[i->dest->ordinal] =
+              (EvalSigned(i->src1.value) < EvalSigned(i->src2.value)) ? 1ULL : 0ULL;
           break;
         case hir::Opcode::kCompareSgt:
-          values[i->dest->ordinal] = static_cast<std::int64_t>(EvalVal(i->src1.value)) >
-                                             static_cast<std::int64_t>(EvalVal(i->src2.value))
-                                         ? 1ULL
-                                         : 0ULL;
-          break;
-        case hir::Opcode::kCompareEq:
           values[i->dest->ordinal] =
-              (EvalVal(i->src1.value) == EvalVal(i->src2.value)) ? 1ULL : 0ULL;
+              (EvalSigned(i->src1.value) > EvalSigned(i->src2.value)) ? 1ULL : 0ULL;
           break;
+        case hir::Opcode::kCompareEq: {
+          const auto mask =
+              xello::base::BitMask<std::uint64_t>(hir::TypeBitSize(i->src1.value->type));
+          values[i->dest->ordinal] =
+              ((EvalVal(i->src1.value) & mask) == (EvalVal(i->src2.value) & mask)) ? 1ULL : 0ULL;
+          break;
+        }
         case hir::Opcode::kConvert: {
           if (i->src1.value->type == hir::TypeName::kFloat64 &&
               i->dest->type == hir::TypeName::kFloat32) {
@@ -1354,7 +1363,7 @@ TEST_CASE("CPU-OPT-1: Exhaustive PPC rotate-mask lowering matches PowerISA 2.02 
             const std::uint64_t expected = wide & mask64;
             REQUIRE(st.ctx.r[3] == expected);
             if (rc) {
-              const auto sres = static_cast<std::int64_t>(expected);
+              const auto sres = static_cast<std::int32_t>(static_cast<std::uint32_t>(expected));
               const std::uint32_t exp_cr0 =
                   (sres < 0 ? 8U : 0U) | (sres > 0 ? 4U : 0U) | (sres == 0 ? 2U : 0U);
               CHECK(st.ctx.cr_fields[0] == exp_cr0);
@@ -1633,12 +1642,33 @@ TEST_CASE("MSR[SF]=0 32-bit XER.CA: Diablo III (*p != -1) idiom and all carrying
     return st;
   };
 
-  // addic / addic.: 0x1_00000000 + (-1) -> 0x0_FFFFFFFF, 32-bit CA=0 (64-bit would be 1!)
+  // addic / addic.: 0x1_00000000 + (-1) -> 0x0_FFFFFFFF, 32-bit CA=0 & 32-bit CR0=LT (-1 < 0)!
   {
     const auto st = run_one(EncD(13U, 5U, 3U, -1), 0x0000000100000000ULL, 0ULL, 1U);
     CHECK(st.ctx.r[5] == 0x00000000FFFFFFFFULL);
     CHECK(st.ctx.xer_ca == 0U);
-    CHECK(st.ctx.cr_fields[0] == cr_gt_mask);  // 64-bit CR0 > 0
+    CHECK(st.ctx.cr_fields[0] == cr_lt_mask);  // MSR[SF]=0 signed 32-bit CR0 < 0
+  }
+  // Gears of War 2 (4D53082D, 0x82355DA4): `subf. r5, r3, r4` where r4=0, r3=1 -> 0x0_FFFFFFFF
+  // (when r4 had upper32=1, r5=0x0_FFFFFFFF) must set CR0=LT (< 0) under MSR[SF]=0, NOT GT!
+  {
+    const auto st = run_one(EncX(31U, 5U, 3U, 4U, 40U, true), 1ULL, 0x0000000100000000ULL, 0U);
+    CHECK(st.ctx.r[5] == 0x00000000FFFFFFFFULL);
+    CHECK(st.ctx.cr_fields[0] == cr_lt_mask);
+  }
+  // `andis. r5, r3, 0x8000` on 0x00000000_80001234 -> 0x0_80000000 -> MSR[SF]=0 CR0=LT!
+  {
+    const auto st = run_one(EncD(29U, 3U, 5U, -0x8000), 0x0000000080001234ULL, 0ULL, 0U);
+    CHECK(st.ctx.r[5] == 0x0000000080000000ULL);
+    CHECK(st.ctx.cr_fields[0] == cr_lt_mask);
+  }
+  // 64-bit `rldicr.` with upper32 non-zero and low32 == 0 -> MSR[SF]=0 CR0=EQ!
+  {
+    const std::uint32_t rldicr_dot =
+        (30U << 26U) | (3U << 21U) | (5U << 16U) | (0U << 11U) | (31U << 6U) | (1U << 2U) | 1U;
+    const auto st = run_one(rldicr_dot, 0x1234567800000000ULL, 0ULL, 0U);
+    CHECK(st.ctx.r[5] == 0x1234567800000000ULL);
+    CHECK(st.ctx.cr_fields[0] == cr_eq_mask);
   }
   // subfic: 0 - 0x1_00000000 -> -0x1_00000000, 32-bit CA=(0 >=u 0)=1 (64-bit would be 0!)
   {

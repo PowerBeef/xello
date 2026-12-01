@@ -1599,9 +1599,12 @@ class AotRelocatableEmitter {
         ResetScratchBuffer(est_bytes);
         relocations_.clear();
         block_labels_.clear();
-        block_exit_fpcr_mode_.clear();
+        vmx_entry_stub_labels_.clear();
         for (const hir::HIRBlock* b = module.EntryBlock(); b != nullptr; b = b->next) {
           block_labels_.try_emplace(b);
+        }
+        for (const hir::HIRBlock* hdr : fpcr_plan_.vmx_stub_headers) {
+          vmx_entry_stub_labels_.try_emplace(hdr);
         }
         epilogue_label_ = Label{};
         fpcr_mode_ = a64::FpcrMode::kScalar;
@@ -1611,30 +1614,15 @@ class AotRelocatableEmitter {
         for (const hir::HIRBlock* block = module.EntryBlock(); block != nullptr;
              block = block->next) {
           current_block_ = block;
-          if (!module_has_vmx_fp_ ||
-              (block == module.EntryBlock() && block->incoming_edge_count == 0U)) {
+          if (!module_has_vmx_fp_) {
             fpcr_mode_ = a64::FpcrMode::kScalar;
-          } else if (module.IsCfgValid() && block->incoming_edge_count > 0U &&
-                     block != module.EntryBlock()) {
-            bool first = true;
-            a64::FpcrMode joined = a64::FpcrMode::kUnknown;
-            for (const hir::HIREdge* e = block->incoming_edge_head; e != nullptr; e = e->dst_next) {
-              const auto it = block_exit_fpcr_mode_.find(e->src);
-              if (it == block_exit_fpcr_mode_.end() || it->second == a64::FpcrMode::kUnknown) {
-                joined = a64::FpcrMode::kUnknown;
-                break;
-              }
-              if (first) {
-                joined = it->second;
-                first = false;
-              } else if (joined != it->second) {
-                joined = a64::FpcrMode::kUnknown;
-                break;
-              }
-            }
-            fpcr_mode_ = joined;
           } else {
-            fpcr_mode_ = a64::FpcrMode::kUnknown;
+            if (block == module.EntryBlock() && fpcr_plan_.pre_switch_function_entry_to_vmx) {
+              EnsureFpcrMode(a64::FpcrMode::kVmx);
+            }
+            const auto mode_it = fpcr_plan_.block_entry_mode.find(block);
+            fpcr_mode_ = (mode_it != fpcr_plan_.block_entry_mode.end()) ? mode_it->second
+                                                                        : a64::FpcrMode::kUnknown;
           }
 
           PrepareBlockPromotedAliases(block);
@@ -1651,11 +1639,19 @@ class AotRelocatableEmitter {
               return out;
             }
           }
-          block_exit_fpcr_mode_[block] = fpcr_mode_;
+          if (module_has_vmx_fp_ &&
+              fpcr_plan_.pre_switch_fallthrough_blocks_to_vmx.contains(block)) {
+            EnsureFpcrMode(a64::FpcrMode::kVmx);
+          }
         }
 
         current_block_ = nullptr;
         EmitEpilogue();
+        for (const hir::HIRBlock* hdr : fpcr_plan_.vmx_stub_headers) {
+          cg_->L(vmx_entry_stub_labels_[hdr]);
+          EmitSyncVmxFpcr();
+          cg_->b(block_labels_[hdr]);
+        }
         cg_->ready();
 
         assert((cg_->getSize() % sizeof(std::uint32_t)) == 0U);
@@ -2708,7 +2704,8 @@ class AotRelocatableEmitter {
     fused_elided_instrs_.clear();
     fused_branch_to_compare_.clear();
     fused_branch_to_extract_bit_.clear();
-    block_exit_fpcr_mode_.clear();
+    vmx_entry_stub_labels_.clear();
+    fpcr_plan_ = a64::ModuleFpcrPlan{};
     needs_helper_save_ = false;
     module_has_vmx_fp_ = false;
     fpcr_mode_ = a64::FpcrMode::kScalar;
@@ -2797,6 +2794,10 @@ class AotRelocatableEmitter {
 
     frame_size_ =
         static_cast<std::int32_t>(base::AlignUp(static_cast<std::size_t>(cursor), std::size_t{16}));
+
+    if (module_has_vmx_fp_) {
+      fpcr_plan_ = a64::A64Emitter::ComputeModuleFpcrPlan(module);
+    }
   }
 
   void EmitPrologue() {
@@ -6437,6 +6438,9 @@ class AotRelocatableEmitter {
         if (target == nullptr || target->block == nullptr) {
           return false;
         }
+        if (module_has_vmx_fp_ && fpcr_plan_.pre_switch_uncond_branches_to_vmx.contains(instr)) {
+          EnsureFpcrMode(a64::FpcrMode::kVmx);
+        }
         if (current_block_ != nullptr && target->block == current_block_->next) {
           return true;
         }
@@ -6450,7 +6454,10 @@ class AotRelocatableEmitter {
         if (target == nullptr || target->block == nullptr) {
           return false;
         }
-        Label& dst_label = block_labels_[target->block];
+        Label& dst_label =
+            (module_has_vmx_fp_ && fpcr_plan_.redirect_cond_branches_to_vmx_stub.contains(instr))
+                ? vmx_entry_stub_labels_[target->block]
+                : block_labels_[target->block];
 
         // CPU-OPT-5: Single-instruction TBNZ / TBZ for fused single-use constant kExtractBit!
         if (const auto fit = fused_branch_to_extract_bit_.find(instr);
@@ -6855,7 +6862,8 @@ class AotRelocatableEmitter {
   std::unordered_map<const hir::HIRValue*, std::uint8_t> direct_promoted_src_;
   std::unordered_map<const hir::HIRValue*, std::uint8_t> direct_promoted_dst_;
   std::unordered_map<const hir::HIRBlock*, Label> block_labels_;
-  std::unordered_map<const hir::HIRBlock*, a64::FpcrMode> block_exit_fpcr_mode_;
+  std::unordered_map<const hir::HIRBlock*, Label> vmx_entry_stub_labels_;
+  a64::ModuleFpcrPlan fpcr_plan_{};
   Label epilogue_label_{};
   const hir::HIRBlock* current_block_ = nullptr;
   bool module_has_vmx_fp_ = false;

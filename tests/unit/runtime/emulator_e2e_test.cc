@@ -5,6 +5,7 @@
 #include "xello/base/clock.h"
 #include "xello/base/endian.h"
 #include "xello/cpu/a64/a64_backend.h"
+#include "xello/gpu/common/graphics_system.h"
 #include "xello/hid/input_system.h"
 #include "xello/hid/xinput_state.h"
 #include "xello/kernel/content_manager.h"
@@ -1451,5 +1452,8 @@ TEST_CASE(
   CHECK(emu.graphics_system() == gfx_before);
   CHECK(emu.audio_system() == apu_before);
   CHECK(emu.input_system() == hid_before);
+  // ActiveTitleId must reflect the relaunched STFS title (0x5841144C) while live, then clear on
+  // Shutdown().
+  CHECK(emu.graphics_system()->ActiveTitleId() == 0x5841144CU);
   emu.Shutdown();
 }

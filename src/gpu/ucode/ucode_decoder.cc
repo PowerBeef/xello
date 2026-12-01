@@ -287,13 +287,14 @@ ControlFlowInstruction DecodeControlFlow(RawControlFlowWord raw) noexcept {
       cf.is_unserialized = ExtractBits(w1, 8U, 1U) != 0U;
       cf.alloc_type = static_cast<AllocType>(ExtractBits(w1, 9U, 2U));
       cf.alloc_mode = ExtractBits(w1, 11U, 1U) != 0U;
-      cf.addressing_mode = AddressingMode::kRelative;
+      cf.addressing_mode = AddressingMode::kAbsolute;
       break;
     }
 
     case ControlFlowOpcode::kNop:
     case ControlFlowOpcode::kReturn:
     case ControlFlowOpcode::kMarkVsFetchDone:
+      cf.addressing_mode = AddressingMode::kAbsolute;
       break;
   }
 

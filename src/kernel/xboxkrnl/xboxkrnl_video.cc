@@ -2,11 +2,14 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 #include "xello/base/logging.h"
+#include "xello/cpu/a64/a64_backend.h"
+#include "xello/cpu/ppc/ppc_fpscr.h"
 #include "xello/gpu/common/graphics_system.h"
 #include "xello/gpu/common/pm4.h"
 #include "xello/gpu/common/registers.h"
 #include "xello/kernel/hle_abi.h"
 #include "xello/kernel/xboxkrnl.h"
+#include "xello/kernel/xex_module.h"
 #include "xello/kernel/xthread.h"
 #include "xello/memory/memory.h"
 #include "xello/memory/mmio.h"
@@ -18,6 +21,7 @@
 #include <atomic>
 #include <bit>
 #include <cstdint>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -175,6 +179,116 @@ void EnsureFallbackXenosMmioRegistered(KernelState& ks,
   }
 }
 
+[[nodiscard]] bool IsGuestNotificationCallable(const KernelState& ks, const memory::Memory& mem,
+                                               std::uint32_t addr) noexcept {
+  if (addr == 0U || (addr & 3U) != 0U) {
+    return false;
+  }
+  if (ks.hle_dispatcher().IsThunkAddress(addr)) {
+    return true;
+  }
+  if (!IsGuestRangeAccessible(mem, addr, sizeof(std::uint32_t), /*require_write=*/false)) {
+    return false;
+  }
+  if (mem.shadow_page_table().LoadAddress(addr).IsExecutable()) {
+    return true;
+  }
+  if (ks.module_manager().FindModuleContainingAddress(addr) != nullptr) {
+    return true;
+  }
+  if (const XexModule* exe = ks.executable_module();
+      exe != nullptr && exe->ContainsGuestAddress(addr)) {
+    return true;
+  }
+  return false;
+}
+
+void SyncGraphicsInterruptForwarder(KernelState& ks, const std::shared_ptr<XboxkrnlState>& state) {
+  gpu::IGraphicsSystem* gs = ks.graphics_system();
+  if (gs == nullptr || !state) {
+    return;
+  }
+
+  bool has_any_handler = false;
+  {
+    std::scoped_lock lock(state->video_mutex);
+    has_any_handler =
+        (state->vblank_callback_routine != 0U) || !state->graphics_notifications.empty();
+  }
+  if (!has_any_handler) {
+    gs->SetInterruptCallback({});
+    return;
+  }
+
+  KernelState* ks_ptr = &ks;
+  std::weak_ptr<XboxkrnlState> weak_state = state;
+  gs->SetInterruptCallback([ks_ptr, weak_state = std::move(weak_state)](std::uint32_t source,
+                                                                        std::uint32_t cpu) {
+    const auto strong_state = weak_state.lock();
+    if (!strong_state || !ks_ptr->IsInitialized() || ks_ptr->IsShuttingDown() ||
+        ks_ptr->IsTitleTerminationRequested()) {
+      return;
+    }
+    ks_ptr->RefreshKeTimeStampBundle();
+
+    std::uint32_t vblank_cb = 0U;
+    std::uint32_t vblank_user_data = 0U;
+    std::vector<XboxkrnlState::GraphicsNotificationEntry> notifs;
+    {
+      std::scoped_lock lock(strong_state->video_mutex);
+      vblank_cb = strong_state->vblank_callback_routine;
+      vblank_user_data = strong_state->vblank_callback_user_data;
+      if (source == gpu::vblank_interrupt_source && !strong_state->graphics_notifications.empty()) {
+        notifs = strong_state->graphics_notifications;
+      }
+    }
+
+    // 1. Route VBlank / PM4_INTERRUPT into KernelState's DpcDispatcher -> XHostThread.
+    // For PM4_INTERRUPT (source == 1), `cpu` carries the 6-bit Xenon hardware-thread mask from
+    // the packet payload; dispatch once per set bit with authentic KPCR->current_cpu (0..5) so
+    // d3d9.lib clears `SCRATCH_REG0 &= ~(1 << KPCR->current_cpu)` immediately.
+    if (vblank_cb != 0U) {
+      if (source == gpu::swap_interrupt_source) {
+        const std::uint32_t cpu_mask = cpu & 0x3FU;
+        if (cpu_mask != 0U) {
+          for (std::uint32_t hw = 0U; hw < max_hardware_threads; ++hw) {
+            if ((cpu_mask & (1U << hw)) != 0U) {
+              ks_ptr->QueueDpcOnCpu(hw, vblank_cb, source, vblank_user_data);
+            }
+          }
+        } else {
+          ks_ptr->QueueDpcOnCpu(0U, vblank_cb, source, vblank_user_data);
+        }
+      } else {
+        const std::uint32_t target_cpu = (cpu < max_hardware_threads) ? cpu : 0U;
+        ks_ptr->QueueDpcOnCpu(target_cpu, vblank_cb, source, vblank_user_data);
+      }
+    }
+
+    // 2. Deliver VBlank notifications to routines registered via VdRegisterGraphicsNotification on
+    // DpcDispatcher's XHostThread (which enforces PPCFPSCR::InitHost() on entry and re-entry)
+    // with authentic (source, context) arguments.
+    if (!notifs.empty()) {
+      ks_ptr->QueueHostDpc([ks_ptr, source, notifs = std::move(notifs)]() {
+        if (!ks_ptr->IsInitialized() || ks_ptr->IsShuttingDown() ||
+            ks_ptr->IsTitleTerminationRequested()) {
+          return;
+        }
+        memory::Memory* mem = ks_ptr->memory();
+        XThread* dpc_thread = XThread::GetCurrentThread();
+        if (mem == nullptr || !mem->IsInitialized() || dpc_thread == nullptr) {
+          return;
+        }
+        for (const auto& entry : notifs) {
+          if (IsGuestNotificationCallable(*ks_ptr, *mem, entry.routine)) {
+            (void)dpc_thread->ExecuteGuestCallback(entry.routine, source, entry.context);
+          }
+        }
+      });
+    }
+  });
+}
+
 }  // namespace
 
 void UnregisterFallbackXenosMmio(KernelState& ks, const std::shared_ptr<XboxkrnlState>& state) {
@@ -214,6 +328,7 @@ void VdInitializeEngines(KernelState& ks, cpu::ppc::PPCContext& ctx) {
       return;
     }
   }
+  SyncGraphicsInterruptForwarder(ks, state);
   // Xbox 360 VdInitializeEngines returns BOOL TRUE (1) on success.
   ReturnU32(ctx, 1U);
 }
@@ -227,6 +342,7 @@ void VdShutdownEngines(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     state->ring_buffer_size_bytes = 0U;
     state->vblank_callback_routine = 0U;
     state->vblank_callback_user_data = 0U;
+    state->graphics_notifications.clear();
   }
   UnregisterFallbackXenosMmio(ks, state);
   if (gpu::IGraphicsSystem* gs = ks.graphics_system(); gs != nullptr) {
@@ -683,41 +799,7 @@ void VdSetGraphicsInterruptCallback(KernelState& ks, cpu::ppc::PPCContext& ctx) 
     state->vblank_callback_user_data = user_data;
   }
 
-  if (gpu::IGraphicsSystem* gs = ks.graphics_system(); gs != nullptr) {
-    if (callback_routine == 0U) {
-      gs->SetInterruptCallback({});
-    } else {
-      KernelState* ks_ptr = &ks;
-      std::weak_ptr<XboxkrnlState> weak_state = state;
-      gs->SetInterruptCallback([ks_ptr, weak_state = std::move(weak_state), callback_routine,
-                                user_data](std::uint32_t source, std::uint32_t cpu) {
-        const auto strong_state = weak_state.lock();
-        if (!strong_state || !ks_ptr->IsInitialized() || ks_ptr->IsShuttingDown()) {
-          return;
-        }
-        ks_ptr->RefreshKeTimeStampBundle();
-        // Route VBlank / PM4_INTERRUPT into KernelState's DpcDispatcher -> XHostThread.
-        // For PM4_INTERRUPT (source == 1), `cpu` carries the 6-bit Xenon hardware-thread mask
-        // from the packet payload; dispatch once per set bit with authentic KPCR->current_cpu
-        // (0..5) so d3d9.lib clears `SCRATCH_REG0 &= ~(1 << KPCR->current_cpu)` immediately.
-        if (source == gpu::swap_interrupt_source) {
-          const std::uint32_t cpu_mask = cpu & 0x3FU;
-          if (cpu_mask != 0U) {
-            for (std::uint32_t hw = 0U; hw < max_hardware_threads; ++hw) {
-              if ((cpu_mask & (1U << hw)) != 0U) {
-                ks_ptr->QueueDpcOnCpu(hw, callback_routine, source, user_data);
-              }
-            }
-          } else {
-            ks_ptr->QueueDpcOnCpu(0U, callback_routine, source, user_data);
-          }
-          return;
-        }
-        const std::uint32_t target_cpu = (cpu < max_hardware_threads) ? cpu : 0U;
-        ks_ptr->QueueDpcOnCpu(target_cpu, callback_routine, source, user_data);
-      });
-    }
-  }
+  SyncGraphicsInterruptForwarder(ks, state);
   ReturnU32(ctx, 0U);
 }
 
@@ -749,10 +831,10 @@ void VdInitializeScalerCommandBuffer(KernelState& ks, cpu::ppc::PPCContext& ctx)
 }
 
 void VdCallGraphicsNotificationRoutines(KernelState& ks, cpu::ppc::PPCContext& ctx) {
-  const std::uint32_t reason = ArgU32(ctx, 0U);
+  const std::uint32_t source = ArgU32(ctx, 0U);
   const std::uint32_t args_ptr = ArgGuestAddr(ctx, 1U);
 
-  std::vector<std::uint32_t> callbacks;
+  std::vector<XboxkrnlState::GraphicsNotificationEntry> callbacks;
   {
     const auto state = GetXboxkrnlState(ks);
     std::scoped_lock lock(state->video_mutex);
@@ -760,33 +842,130 @@ void VdCallGraphicsNotificationRoutines(KernelState& ks, cpu::ppc::PPCContext& c
   }
 
   memory::Memory* mem = ks.memory();
-  XThread* cur_thread = XThread::GetCurrentThread();
-  if (mem != nullptr && mem->IsInitialized() && cur_thread != nullptr && !callbacks.empty()) {
-    for (const std::uint32_t cb_addr : callbacks) {
-      if (cb_addr != 0U && (cb_addr & 3U) == 0U &&
-          IsGuestRangeAccessible(*mem, cb_addr, sizeof(std::uint32_t), /*require_write=*/false)) {
-        (void)cur_thread->ExecuteGuestCallback(cb_addr, reason, args_ptr);
+  if (mem == nullptr || !mem->IsInitialized() || callbacks.empty()) {
+    ReturnU32(ctx, 0U);
+    return;
+  }
+
+  if (XThread* cur_thread = XThread::GetCurrentThread(); cur_thread != nullptr) {
+    for (const auto& entry : callbacks) {
+      if (IsGuestNotificationCallable(ks, *mem, entry.routine)) {
+        const std::uint32_t eff_ctx = (args_ptr != 0U) ? args_ptr : entry.context;
+        (void)cur_thread->ExecuteGuestCallback(entry.routine, source, eff_ctx, entry.context);
+      }
+    }
+    ReturnU32(ctx, 0U);
+    return;
+  }
+
+  // Non-XThread caller: trampoline synchronously onto DpcDispatcher's XHostThread (which owns a
+  // valid guest KPCR/stack and enforces PPCFPSCR::InitHost() on entry and every guest re-entry).
+  if (ks.dpc_dispatcher().IsRunning() && ks.a64_backend() != nullptr &&
+      ks.a64_backend()->IsInitialized() && !ks.IsShuttingDown()) {
+    auto done = std::make_shared<std::promise<void>>();
+    std::future<void> done_f = done->get_future();
+    ks.QueueHostDpc([&ks, source, args_ptr, callbacks = std::move(callbacks), done]() {
+      memory::Memory* m = ks.memory();
+      XThread* dpc_thread = XThread::GetCurrentThread();
+      if (m != nullptr && m->IsInitialized() && dpc_thread != nullptr && !ks.IsShuttingDown() &&
+          !ks.IsTitleTerminationRequested()) {
+        for (const auto& entry : callbacks) {
+          if (IsGuestNotificationCallable(ks, *m, entry.routine)) {
+            const std::uint32_t eff_ctx = (args_ptr != 0U) ? args_ptr : entry.context;
+            (void)dpc_thread->ExecuteGuestCallback(entry.routine, source, eff_ctx, entry.context);
+          }
+        }
+      }
+      done->set_value();
+    });
+    done_f.wait();
+    ReturnU32(ctx, 0U);
+    return;
+  }
+
+  // Lightweight HLE thunk fallback when A64Backend is not initialized in unit tests.
+  for (const auto& entry : callbacks) {
+    if (ks.hle_dispatcher().IsThunkAddress(entry.routine) &&
+        IsGuestRangeAccessible(*mem, entry.routine, sizeof(std::uint32_t), false)) {
+      const auto w0 = mem->Read<std::uint32_t>(entry.routine);
+      if ((w0 & 0xFFFF0000U) == 0x38000000U) {
+        const std::uint32_t hle_id = w0 & 0xFFFFU;
+        cpu::ppc::PPCContext cb_ctx{};
+        cb_ctx.r[1] = ctx.r[1];
+        cb_ctx.r[3] = source;
+        cb_ctx.r[4] = (args_ptr != 0U) ? args_ptr : entry.context;
+        cb_ctx.r[5] = entry.context;
+        cb_ctx.r[13] = ctx.r[13];
+        cb_ctx.virtual_membase = mem->virtual_membase();
+        cb_ctx.physical_membase = mem->physical_ram_backing_rw();
+        cb_ctx.dirty_table_base = mem->dirty_table_base();
+        cb_ctx.kernel_state = &ks;
+        cpu::ppc::PPCFPSCR::InitHost(cb_ctx.fpscr);
+        ks.hle_dispatcher().DispatchExternCall(
+            &cb_ctx, HleThunkDispatcher::hle_extern_id_base | static_cast<std::uint64_t>(hle_id));
       }
     }
   }
+  cpu::ppc::PPCFPSCR::InitHost(ctx.fpscr);
   ReturnU32(ctx, 0U);
 }
 
 void VdRegisterGraphicsNotification(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t notif_ptr = ArgGuestAddr(ctx, 0U);
-  const bool add = ArgU32(ctx, 1U) != 0U;
-  if (notif_ptr != 0U) {
-    const auto state = GetXboxkrnlState(ks);
-    std::scoped_lock lock(state->video_mutex);
-    if (add) {
-      if (std::ranges::find(state->graphics_notifications, notif_ptr) ==
-          state->graphics_notifications.end()) {
-        state->graphics_notifications.push_back(notif_ptr);
+  const std::uint32_t arg1 = ArgU32(ctx, 1U);
+  if (notif_ptr == 0U) {
+    ReturnU32(ctx, 0U);
+    return;
+  }
+
+  const auto state = GetXboxkrnlState(ks);
+  memory::Memory* mem = ks.memory();
+
+  // Resolve registration target:
+  // - arg1 == 0 unregisters matching routine / registration_ptr.
+  // - arg1 != 0 registers either a direct callback routine (with optional context when arg1 > 1)
+  //   or a non-executable guest registration struct `{ be<uint32_t> routine; be<uint32_t> ctx; }`.
+  std::uint32_t routine = notif_ptr;
+  std::uint32_t notif_ctx = (arg1 > 1U) ? arg1 : 0U;
+  if (mem != nullptr && mem->IsInitialized() && !IsGuestNotificationCallable(ks, *mem, notif_ptr) &&
+      IsGuestRangeAccessible(*mem, notif_ptr, 8U, /*require_write=*/false)) {
+    const auto candidate_fn = mem->Read<std::uint32_t>(notif_ptr + 0U);
+    if (IsGuestNotificationCallable(ks, *mem, candidate_fn)) {
+      routine = candidate_fn;
+      if (notif_ctx == 0U) {
+        notif_ctx = notif_ptr;
       }
-    } else {
-      std::erase(state->graphics_notifications, notif_ptr);
     }
   }
+
+  {
+    std::scoped_lock lock(state->video_mutex);
+    if (arg1 == 0U) {
+      std::erase_if(state->graphics_notifications,
+                    [notif_ptr, routine](const XboxkrnlState::GraphicsNotificationEntry& e) {
+                      return e.registration_ptr == notif_ptr || e.routine == notif_ptr ||
+                             e.routine == routine;
+                    });
+    } else {
+      const auto it = std::ranges::find_if(
+          state->graphics_notifications, [notif_ptr, routine](const auto& e) noexcept {
+            return e.registration_ptr == notif_ptr || e.routine == routine;
+          });
+      if (it != state->graphics_notifications.end()) {
+        it->routine = routine;
+        it->context = notif_ctx;
+        it->registration_ptr = notif_ptr;
+      } else {
+        state->graphics_notifications.push_back(XboxkrnlState::GraphicsNotificationEntry{
+            .routine = routine,
+            .context = notif_ctx,
+            .registration_ptr = notif_ptr,
+        });
+      }
+    }
+  }
+
+  SyncGraphicsInterruptForwarder(ks, state);
   ReturnU32(ctx, 0U);
 }
 

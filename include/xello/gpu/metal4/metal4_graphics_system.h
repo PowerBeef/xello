@@ -201,6 +201,9 @@ class Metal4GraphicsSystem final : public xello::gpu::IGraphicsSystem,
   [[nodiscard]] std::uint64_t swap_count() const noexcept override;
   [[nodiscard]] std::uint64_t vblank_count() const noexcept override;
   [[nodiscard]] std::string_view BackendName() const noexcept override;
+  void SetActiveTitleId(std::uint32_t title_id) noexcept override;
+  [[nodiscard]] std::uint32_t ActiveTitleId() const noexcept override;
+  bool FlushShaderArchiveSync() override;
 
   // ICommandBackend implementation (invoked by owned CommandProcessor)
   void OnShaderLoad(ShaderType type, std::uint32_t guest_addr,

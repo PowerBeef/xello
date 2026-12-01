@@ -192,7 +192,8 @@ struct ResolvedGuestFragmentFunction {
 
 [[nodiscard]] ResolvedGuestFragmentFunction LookupGuestFragmentFunctionInternal(
     PipelineCache& cache, std::uint64_t ps_hash, bool param_gen_enable = false,
-    std::uint8_t param_gen_pos = 0U);
+    std::uint8_t param_gen_pos = 0U, std::uint16_t interpolator_flat_mask = 0U,
+    std::uint16_t interpolator_centroid_mask = 0U);
 
 // Internal Obj-C++23 helpers for EdramManager (edram_manager.mm).
 [[nodiscard]] MTL4RenderPassDescriptor* GetEdramRenderPassDescriptor(

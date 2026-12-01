@@ -543,7 +543,7 @@ TEST_CASE("PPC64->A64 E2E: Integer ALU, carry/overflow, Rc CR0, mul/div, bitops,
     ctx.r[18] = 20ULL;                  // subfe 20 - 5 = 15, CA=1
     ctx.r[20] = 0ULL;                   // subfze ~0 + 1 = 0, CA=1
     ctx.r[22] = 1ULL;                   // subfme ~1 - 1 + 1 = ~1 = -2, CA=1
-    ctx.r[24] = 0x8000000000000000ULL;  // nego. -> INT64_MIN, OV=1, SO=1
+    ctx.r[24] = 0xFFFFFFFF80000000ULL;  // nego. -> INT32_MIN in low32 (MSR[SF]=0), OV=1, SO=1
     fx.RunPpc(code, ctx);
     CHECK(ctx.r[5] == 4ULL);
     CHECK(ctx.r[6] == 301ULL);
@@ -553,28 +553,32 @@ TEST_CASE("PPC64->A64 E2E: Integer ALU, carry/overflow, Rc CR0, mul/div, bitops,
     CHECK(ctx.r[16] == 15ULL);
     CHECK(ctx.r[19] == 0ULL);
     CHECK(static_cast<std::int64_t>(ctx.r[21]) == -2LL);
-    CHECK(ctx.r[23] == 0x8000000000000000ULL);
+    CHECK(ctx.r[23] == 0x0000000080000000ULL);
     CHECK(ctx.xer_ov == 1U);
     CHECK(ctx.xer_so == 1U);
     CHECK(ctx.cr_fields[0] == (cr_lt_mask | cr_so_mask));
   }
 
-  // 1C. Signed overflow on addo. / subfo. + sticky XER.SO
+  // 1C. Signed 32-bit overflow (MSR[SF]=0) on addo. / subfo. + sticky XER.SO + 32-bit CR0
   {
     const std::vector<std::uint32_t> code = {
-        EncXo(5U, 3U, 4U, 266U, true, true),  // addo. r5, INT64_MAX, 1 -> OV=1, SO=1
+        EncXo(5U, 3U, 4U, 266U, true, true),  // addo. r5, INT32_MAX, 1 -> OV=1, SO=1, CR0=LT|SO
         EncXo(6U, 3U, 3U, 40U, true, true),   // subfo. r6, r3, r3 -> 0, OV=0, SO stays 1!
+        EncXo(7U, 8U, 9U, 40U, false, true),  // subf. r7, r8, r9 -> 0x00000000FFFFFFFF (-1 in 32b)
         k_blr,
     };
     PPCContext ctx{};
-    ctx.r[3] = 0x7FFFFFFFFFFFFFFFULL;
+    ctx.r[3] = 0x000000007FFFFFFFULL;
     ctx.r[4] = 1ULL;
+    ctx.r[8] = 0x0000000000000005ULL;
+    ctx.r[9] = 0x0000000100000004ULL;
     fx.RunPpc(code, ctx);
-    CHECK(ctx.r[5] == 0x8000000000000000ULL);
+    CHECK(ctx.r[5] == 0x0000000080000000ULL);
     CHECK(ctx.r[6] == 0ULL);
+    CHECK(ctx.r[7] == 0x00000000FFFFFFFFULL);
     CHECK(ctx.xer_ov == 0U);
     CHECK(ctx.xer_so == 1U);
-    CHECK(ctx.cr_fields[0] == (cr_eq_mask | cr_so_mask));
+    CHECK(ctx.cr_fields[0] == (cr_lt_mask | cr_so_mask));
   }
 
   // 1D. Multiply & Divide (32-bit & 64-bit, signed/unsigned, overflow & div-by-zero safety)

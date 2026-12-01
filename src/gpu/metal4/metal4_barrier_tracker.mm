@@ -382,9 +382,18 @@ void EmitBarrierOnEncoder(id<MTL4CommandEncoder> encoder, const BarrierRecord& r
     case BarrierKind::kProducerQueue:
       [encoder barrierAfterStages:after beforeQueueStages:before visibilityOptions:vis];
       break;
-    case BarrierKind::kIntraPass:
-      [encoder barrierAfterEncoderStages:after beforeEncoderStages:before visibilityOptions:vis];
+    case BarrierKind::kIntraPass: {
+      MTLStages eff_after = after;
+      if ([encoder conformsToProtocol:@protocol(MTL4RenderCommandEncoder)]) {
+        eff_after &= (MTLStageVertex | MTLStageObject | MTLStageMesh);
+      }
+      if (eff_after != 0) {
+        [encoder barrierAfterEncoderStages:eff_after
+                       beforeEncoderStages:before
+                         visibilityOptions:vis];
+      }
       break;
+    }
     case BarrierKind::kNone:
       break;
   }

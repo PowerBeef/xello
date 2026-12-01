@@ -639,3 +639,158 @@ TEST_CASE("TelemetryCollector captures runtime and subsystem counters and format
   gfx.Shutdown();
   apu.Shutdown();
 }
+
+TEST_CASE("P1-7 RecommendHostTierDefaults scales across M3/M4/M5/M6 and respects CVar overrides",
+          "[runtime][profile][telemetry]") {
+  using namespace xello::base;
+  using namespace xello::runtime;
+
+  constexpr std::uint64_t k_gib = 1024ULL * 1024ULL * 1024ULL;
+
+  // 1. Constrained 8 GiB Apple M3 (Apple9, 4P+4E, no FEAT_RPRES).
+  HostCapabilityProbe m3_8g{};
+  m3_8g.has_metal4_gpu = true;
+  m3_8g.supports_apple9 = true;
+  m3_8g.supports_metal4 = true;
+  m3_8g.supports_metalfx4 = true;
+  m3_8g.feat_rpres = false;
+  m3_8g.total_physical_cpus = 8U;
+  m3_8g.performance_cores = 4U;
+  m3_8g.efficiency_cores = 4U;
+  m3_8g.unified_memory_bytes = 8ULL * k_gib;
+
+  const HostTierDefaults d_m3_8g = RecommendHostTierDefaults(m3_8g);
+  CHECK(d_m3_8g.tier == AppleSiliconTier::kM3_Apple9);
+  CHECK(ToString(d_m3_8g.tier) == "m3_apple9");
+  CHECK_FALSE(d_m3_8g.enable_rpres_12bit_recip);
+  CHECK_FALSE(d_m3_8g.supports_neural_accelerators);
+  CHECK(d_m3_8g.upscaler == "none");
+  CHECK(d_m3_8g.target_fps == 60);
+  CHECK(d_m3_8g.background_aot_threads == 2U);
+  CHECK(d_m3_8g.mtl4_compiler_threads == 1U);
+  CHECK(d_m3_8g.aot_hot_threshold == 128ULL);
+  CHECK(d_m3_8g.texture_cache_budget_mib == 768ULL);
+
+  // 2. 16 GiB Apple M4 (Apple9 + FEAT_RPRES + FEAT_CSSC, 4P+6E).
+  HostCapabilityProbe m4_16g = m3_8g;
+  m4_16g.feat_rpres = true;
+  m4_16g.feat_afp = true;
+  m4_16g.feat_cssc = true;
+  m4_16g.total_physical_cpus = 10U;
+  m4_16g.performance_cores = 4U;
+  m4_16g.efficiency_cores = 6U;
+  m4_16g.unified_memory_bytes = 16ULL * k_gib;
+
+  const HostTierDefaults d_m4 = RecommendHostTierDefaults(m4_16g);
+  CHECK(d_m4.tier == AppleSiliconTier::kM4_Apple9Rpres);
+  CHECK(ToString(d_m4.tier) == "m4_apple9_rpres");
+  CHECK(d_m4.enable_rpres_12bit_recip);
+  CHECK_FALSE(d_m4.supports_neural_accelerators);
+  CHECK(d_m4.upscaler == "spatial");
+  CHECK(d_m4.target_fps == 120);
+  CHECK(d_m4.background_aot_threads == 3U);
+  CHECK(d_m4.mtl4_compiler_threads == 2U);
+  CHECK(d_m4.aot_hot_threshold == 64ULL);
+  CHECK(d_m4.texture_cache_budget_mib == 1536ULL);
+
+  // 3. 24 GiB Apple M5 (Apple10 + Neural Accelerators, 4P+6E).
+  HostCapabilityProbe m5_24g = m4_16g;
+  m5_24g.supports_apple10 = true;
+  m5_24g.unified_memory_bytes = 24ULL * k_gib;
+
+  const HostTierDefaults d_m5 = RecommendHostTierDefaults(m5_24g);
+  CHECK(d_m5.tier == AppleSiliconTier::kM5_Apple10);
+  CHECK(ToString(d_m5.tier) == "m5_apple10");
+  CHECK(d_m5.supports_neural_accelerators);
+  CHECK(d_m5.upscaler == "temporal");
+  CHECK(d_m5.target_fps == 120);
+  CHECK(d_m5.background_aot_threads == 4U);
+  CHECK(d_m5.mtl4_compiler_threads == 3U);
+  CHECK(d_m5.aot_hot_threshold == 48ULL);
+  CHECK(d_m5.texture_cache_budget_mib == 3072ULL);
+
+  // 4. 16 GiB & 32 GiB Apple M6 (Apple11, 3-tier 2S+4P+6E).
+  HostCapabilityProbe m6_16g = m5_24g;
+  m6_16g.supports_apple11 = true;
+  m6_16g.total_physical_cpus = 12U;
+  m6_16g.super_cores = 2U;
+  m6_16g.performance_cores = 4U;
+  m6_16g.efficiency_cores = 6U;
+  m6_16g.unified_memory_bytes = 16ULL * k_gib;
+
+  const HostTierDefaults d_m6_16g = RecommendHostTierDefaults(m6_16g);
+  CHECK(d_m6_16g.tier == AppleSiliconTier::kM6_Apple11);
+  CHECK(ToString(d_m6_16g.tier) == "m6_apple11");
+  CHECK(d_m6_16g.enable_rpres_12bit_recip);
+  CHECK(d_m6_16g.supports_neural_accelerators);
+  CHECK(d_m6_16g.upscaler == "spatial");
+  CHECK(d_m6_16g.target_fps == 120);
+  CHECK(d_m6_16g.background_aot_threads == 4U);
+  CHECK(d_m6_16g.mtl4_compiler_threads == 4U);
+  CHECK(d_m6_16g.texture_cache_budget_mib == 1536ULL);
+
+  HostCapabilityProbe m6_32g = m6_16g;
+  m6_32g.unified_memory_bytes = 32ULL * k_gib;
+  const HostTierDefaults d_m6_32g = RecommendHostTierDefaults(m6_32g);
+  CHECK(d_m6_32g.upscaler == "temporal");
+  CHECK(d_m6_32g.texture_cache_budget_mib == 3072ULL);
+
+  // 5. Unsupported GPU device (missing Apple9/Metal4 floor).
+  HostCapabilityProbe unsupported{};
+  unsupported.has_metal4_gpu = true;
+  unsupported.supports_apple9 = false;
+  unsupported.supports_metal4 = false;
+  CHECK(ClassifyAppleSiliconTier(unsupported) == AppleSiliconTier::kUnsupported);
+  CHECK(ToString(AppleSiliconTier::kUnsupported) == "unsupported");
+
+  // 6. ApplyHostTierDefaults & CVar/TOML/Profile/CLI override precedence.
+  CVarRegistry reg;
+  auto up_cvar = reg.Register<std::string>("gpu", "upscaler", std::string("spatial"));
+  auto fps_cvar = reg.Register<std::int64_t>("gpu", "target_fps", 120);
+  auto aot_cvar = reg.Register<std::uint64_t>("cpu", "aot_hot_threshold", 64ULL);
+
+  CHECK(ApplyHostTierDefaults(reg, d_m6_32g) == 3U);
+  CHECK(up_cvar.Get() == "temporal");
+  CHECK(up_cvar.Source() == CVarSource::kDefault);
+  CHECK(aot_cvar.Get() == 48ULL);
+  CHECK(aot_cvar.Source() == CVarSource::kDefault);
+
+  // Explicit Global TOML override beats kDefault and is never clobbered by ApplyHostTierDefaults.
+  REQUIRE(reg.LoadTomlString("[gpu]\nupscaler = \"none\"\n", CVarSource::kGlobalToml).ok);
+  CHECK(up_cvar.Get() == "none");
+  CHECK(up_cvar.Source() == CVarSource::kGlobalToml);
+  CHECK(ApplyHostTierDefaults(reg, d_m6_32g) == 2U);
+  CHECK(up_cvar.Get() == "none");
+
+  // TitleProfile overrides Global TOML, while CLI overrides TitleProfile.
+  const auto prof_loaded = TitleProfile::ParseFromString(R"(
+    title_id = "4D530910"
+    [cvars.gpu]
+    upscaler = "spatial"
+    target_fps = 60
+    [cvars.cpu]
+    aot_hot_threshold = 96
+  )");
+  REQUIRE(prof_loaded.ok);
+
+  const HostTierDefaults with_prof = RecommendHostTierDefaults(m6_32g, &reg, &prof_loaded.profile);
+  CHECK(with_prof.upscaler == "spatial");
+  CHECK(with_prof.upscaler_overridden);
+  CHECK(with_prof.target_fps == 60);
+  CHECK(with_prof.target_fps_overridden);
+  CHECK(with_prof.aot_hot_threshold == 96ULL);
+  CHECK(with_prof.aot_hot_threshold_overridden);
+
+  const std::array<std::string_view, 1> cli_args = {"--gpu.target_fps=30"};
+  CHECK(reg.ParseCommandLine(cli_args).errors.empty());
+  const HostTierDefaults with_cli = RecommendHostTierDefaults(m6_32g, &reg, &prof_loaded.profile);
+  CHECK(with_cli.target_fps == 30);
+  CHECK(with_cli.upscaler == "spatial");
+
+  // 7. Live host probe smoke check.
+  const HostCapabilityProbe live = HostCapabilityProbe::DetectLiveHost();
+  CHECK(live.total_physical_cpus > 0U);
+  CHECK(live.unified_memory_bytes > 0ULL);
+  const HostTierDefaults live_defaults = RecommendHostTierDefaults();
+  CHECK(live_defaults.background_aot_threads >= 1U);
+}

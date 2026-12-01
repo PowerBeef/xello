@@ -1680,3 +1680,130 @@ TEST_CASE("AOT BUG-05: Tier-2 mtvscr & lazy FpcrMode flush VMX128 denormals acro
     }
   }
 }
+
+TEST_CASE(
+    "AOT CPU-OPT-4: Tier-2 loop-aware FpcrMode emits 0 MRS/MSR FPCR inside multi-block VMX loops",
+    "[aot][hardening][cpu_opt4]") {
+  HardeningEnv env;
+  AotCompiler compiler(env.backend.features(), DefaultTestOpts(env.backend));
+
+  auto enc_vx = [](std::uint32_t vd, std::uint32_t va, std::uint32_t vb,
+                   std::uint32_t xo) -> std::uint32_t {
+    return (4U << 26U) | (vd << 21U) | (va << 16U) | (vb << 11U) | (xo & 0x7FFU);
+  };
+  auto enc_va = [](std::uint32_t vd, std::uint32_t va, std::uint32_t vb, std::uint32_t vc,
+                   std::uint32_t xo) -> std::uint32_t {
+    return (4U << 26U) | (vd << 21U) | (va << 16U) | (vb << 11U) | (vc << 6U) | (xo & 0x3FU);
+  };
+  auto enc_fmul = [](std::uint32_t fd, std::uint32_t fa, std::uint32_t fc) -> std::uint32_t {
+    return (63U << 26U) | (fd << 21U) | (fa << 16U) | (fc << 6U) | (25U << 1U);
+  };
+  auto enc_d = [](std::uint32_t op, std::uint32_t rt, std::uint32_t ra,
+                  std::int16_t imm) -> std::uint32_t {
+    return (op << 26U) | (rt << 21U) | (ra << 16U) | (static_cast<std::uint32_t>(imm) & 0xFFFFU);
+  };
+  auto enc_bc = [](std::uint32_t bo, std::uint32_t bi, std::int16_t rel) -> std::uint32_t {
+    return (16U << 26U) | (bo << 21U) | (bi << 16U) | (static_cast<std::uint32_t>(rel) & 0xFFFCU);
+  };
+  constexpr std::uint32_t k_blr = 0x4E800020U;
+
+  auto decode_branch_rel_words = [](std::uint32_t w) -> std::int32_t {
+    if ((w & 0xFC000000U) == 0x14000000U) {
+      const std::uint32_t raw = w & 0x03FFFFFFU;
+      return static_cast<std::int32_t>(raw << 6U) >> 6;
+    }
+    if ((w & 0xFF000010U) == 0x54000000U || (w & 0x7E000000U) == 0x34000000U) {
+      const std::uint32_t raw = (w >> 5U) & 0x7FFFFU;
+      return static_cast<std::int32_t>(raw << 13U) >> 13;
+    }
+    if ((w & 0x7E000000U) == 0x36000000U) {
+      const std::uint32_t raw = (w >> 5U) & 0x3FFFU;
+      return static_cast<std::int32_t>(raw << 18U) >> 18;
+    }
+    return 0;
+  };
+  auto is_mrs_fpcr = [](std::uint32_t w) noexcept { return (w & 0xFFFFFFE0U) == 0xD53B4400U; };
+  auto is_msr_fpcr = [](std::uint32_t w) noexcept { return (w & 0xFFFFFFE0U) == 0xD51B4400U; };
+
+  const std::array<std::uint32_t, 13> ppc_code = {
+      enc_d(11U, 0U, 3U, 0),                                    // 0x00: cmpwi cr0, r3, 0
+      enc_bc(4U, 1U, 0x2C),                                     // 0x04: ble cr0, +0x2C -> 0x30
+      (31U << 26U) | (3U << 21U) | (9U << 16U) | (467U << 1U),  // 0x08: mtctr r3
+      enc_vx(3U, 3U, 1U, 10U),                                  // 0x0C: vaddfp v3, v3, v1
+      enc_d(28U, 4U, 6U, 1),                                    // 0x10: andi. r6, r4, 1
+      enc_bc(12U, 2U, 0x0C),                                    // 0x14: beq cr0, +0x0C -> 0x20
+      enc_va(4U, 5U, 2U, 6U, 46U),                              // 0x18: vmaddfp v4, v5, v6, v2
+      (18U << 26U) | 0x08U,                                     // 0x1C: b +0x08 -> 0x24
+      enc_vx(7U, 0U, 8U, 266U),                                 // 0x20: vrefp v7, v8
+      enc_d(14U, 4U, 4U, 1),                                    // 0x24: addi r4, r4, 1
+      enc_bc(16U, 0U, -0x1C),                                   // 0x28: bdnz -0x1C -> 0x0C
+      enc_fmul(3U, 1U, 2U),                                     // 0x2C: fmul f3, f1, f2
+      k_blr,                                                    // 0x30: blr
+  };
+
+  constexpr std::uint32_t k_fn = 0x820D4000U;
+  const AotCompileResult res = compiler.CompileInstructionSlice(ppc_code, k_fn);
+  REQUIRE(res.ok);
+
+  const auto& words = res.function.code_words;
+  bool found_back_edge = false;
+  std::size_t total_msr_fpcr = 0U;
+  for (std::size_t i = 0U; i < words.size(); ++i) {
+    if (is_msr_fpcr(words[i])) {
+      ++total_msr_fpcr;
+    }
+    const std::int32_t rel = decode_branch_rel_words(words[i]);
+    if (rel < 0) {
+      found_back_edge = true;
+      const auto hdr_idx = static_cast<std::size_t>(static_cast<std::ptrdiff_t>(i) + rel);
+      REQUIRE(hdr_idx < i);
+      std::size_t loop_mrs = 0U;
+      std::size_t loop_msr = 0U;
+      for (std::size_t k = hdr_idx; k <= i; ++k) {
+        if (is_mrs_fpcr(words[k])) {
+          ++loop_mrs;
+        }
+        if (is_msr_fpcr(words[k])) {
+          ++loop_msr;
+        }
+      }
+      CHECK(loop_mrs == 0U);
+      CHECK(loop_msr == 0U);
+    }
+  }
+  REQUIRE(found_back_edge);
+  CHECK(total_msr_fpcr == 2U);
+
+  AotLoader loader;
+  REQUIRE(LoadSingleFunction(loader, env, res.function).ok);
+
+  const std::uint64_t fpcr_before = PPCFPSCR::ReadHostFpcr();
+  PPCContext ctx{};
+  ctx.r[3] = 8ULL;
+  ctx.r[4] = 0ULL;
+  ctx.fpscr = 0U;
+  ctx.vscr = vscr_non_java_mask;
+  ctx.f[1] = std::numeric_limits<double>::min();
+  ctx.f[2] = 0.5;
+  for (int i = 0; i < 4; ++i) {
+    ctx.v[1].f32[i] = 1.5F;
+    ctx.v[2].f32[i] = 0.0F;
+    ctx.v[3].f32[i] = 2.0F;
+    ctx.v[4].u32[i] = 0xDEADBEEFU;
+    ctx.v[5].f32[i] = std::numeric_limits<float>::min();
+    ctx.v[6].f32[i] = 0.5F;
+    ctx.v[8].f32[i] = 4.0F;
+  }
+
+  REQUIRE(env.backend.Execute(&ctx, k_fn));
+  CHECK(PPCFPSCR::ReadHostFpcr() == fpcr_before);
+
+  const auto expected_subnormal =
+      std::bit_cast<std::uint64_t>(std::numeric_limits<double>::min() * 0.5);
+  CHECK(std::bit_cast<std::uint64_t>(ctx.f[3]) == expected_subnormal);
+  for (int i = 0; i < 4; ++i) {
+    CHECK(ctx.v[3].f32[i] == 14.0F);
+    CHECK(ctx.v[4].u32[i] == 0U);
+    CHECK(std::abs(ctx.v[7].f32[i] - 0.25F) < (1.0F / 2048.0F));
+  }
+}
