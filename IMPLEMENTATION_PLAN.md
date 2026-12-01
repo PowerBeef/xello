@@ -2,8 +2,16 @@
 
 **Project:** Xello (`com.xello.emulator`, **BSD-3-Clause**) — Ground-Up Xbox 360 Emulator for Apple Silicon Macs  
 **Target Platform Floor:** macOS 27.0+ (`arm64`), **`MTLGPUFamilyApple9`+ (Apple M3/M4/M5/M6) + `MTLGPUFamilyMetal4`**, Metal 4.1 (`MTLLanguageVersion4_1`), C++23 (`Apple Clang 21`), Swift `6.4.2`  
-**Verified Local Host Baseline:** macOS `27.2.1` (`26B131`, Darwin `27.2.0`), Apple M6 (12 cores: 2 Super + 4 Performance + 6 Efficiency, 16 GiB UMA, 16 KiB pages, 128 B cache lines), Xcode `27.2` (`27B52`, `MacOSX27.2.sdk`)  
-**Companion Specs:** [docs/ARCHITECTURE.md](file:///Users/patricedery/Coding%20projects/x-metal/docs/ARCHITECTURE.md) · [AGENTS.md](file:///Users/patricedery/Coding%20projects/x-metal/AGENTS.md)
+**Verified Local Host Baseline:** macOS `27.2.1` (`26B131`, Darwin `27.2.0`), Apple M6 (12 cores: 2 Super + 4 Performance + 6 Efficiency, 16 GiB UMA, 16 KiB pages, 128 B cache lines; live-verified `FEAT_AFP=1`, `FEAT_CSSC=1`, `FEAT_RPRES=1`), Xcode `27.2` (`27B52`, `MacOSX27.2.sdk`)  
+**Companion Specs:** [docs/ARCHITECTURE.md](file:///Users/patricedery/Coding%20projects/x-metal/docs/ARCHITECTURE.md) · [docs/REFERENCE_HANDBOOK.md](file:///Users/patricedery/Coding%20projects/x-metal/docs/REFERENCE_HANDBOOK.md) · [docs/research/README.md](file:///Users/patricedery/Coding%20projects/x-metal/docs/research/README.md) · [AGENTS.md](file:///Users/patricedery/Coding%20projects/x-metal/AGENTS.md)
+
+> [!IMPORTANT]
+> **Project Milestone Status (Verified Live on Apple M6 / macOS 27.2.1):**
+> - **Phases 0–9 (`f8f9134..6366630`) — COMPLETE & VERIFIED:** All 15 C++23 core targets, Tier-1 `MAP_JIT` + Tier-2 `.xlaot` AOT, 423+ HLE exports, pure Metal 4.1 Two-Tier TBDR/ROV + Mesh shaders + `MTL4Archive` + `MTL4FX*`, 100% C++23 AUHAL + XMA2, `GameController`, Swift 6.4.2 Liquid Glass `XelloApp`, automated Playtest Harness, and DMG packaging scripts.
+> - **Xello Identity Rename (`0ab7eff`) — COMPLETE & VERIFIED:** Canonical bundle ID `com.xello.emulator`, C++23 namespace `xello::*`, `XelloApp`, `XelloBridge`, and `XelloShaders.metallib`.
+> - **Sprint #1 (`c909ba9`) — COMPLETE & VERIFIED:** All **11/11** original P0 hardware-accuracy items (`P0-1..P0-11`) + initial 6-title retail kernel unblockers (`329/329` CTest, `42/42` live Apple M6 XCTest incl. [Sprint1P0Tests.swift](file:///Users/patricedery/Coding%20projects/x-metal/tests/integration/Sprint1P0Tests.swift), `0` warnings, **`0` unimplemented ordinals across all 7 retail discs**, *RE: Revelations 2* & *Forza 4 Disc 2* reaching `CP_RB_WPTR` + `VdSwap`).
+> - **Research Corpus Complete (8 Clean-Room Dossiers, incl. Dossier #7 `1903602` & Dossier #8):** All live codebase gaps (`D3D9-GAP-01..14` & `CPU-OPT-1..14`) are sequenced across **Sprints #2–#6** in **[Section 6](#6-post-phase-9-retail-game-visual-bring-up--apple-silicon-optimization-roadmap-sprints-16)**.
+> - **Current Active Frontier:** **Sprint #2 ("First Retail Pixels on Screen" Vertical Slice + `D3D9-GAP-01..07`)**.
 
 ---
 
@@ -12,19 +20,23 @@
 **Xello** is an Apple Silicon–native, ground-up Xbox 360 emulator engineered around the hardware strengths of modern M-series Macs running **macOS 27** and **Metal 4.1**. Rather than porting legacy Windows/x86-64/discrete-GPU/MoltenVK abstractions, Xello synthesizes battle-tested Xbox 360 emulation architecture from Xenia Canary and modular C++23 runtime engineering from ReXGlue SDK with a pure Apple Silicon UMA, TBDR, and Metal 4.1 design.
 
 ### 1.1 Grounding Research Reports
-Every architectural decision, Apple API, C++23/Swift 6 idiom, and Antigravity MCP workflow in this plan is grounded in the four verified Phase-1 research reports:
+Every architectural decision, Apple API, C++23/Swift 6 idiom, Antigravity MCP workflow, and Post-Phase-9 retail bring-up sprint in this plan is grounded in the eight verified clean-room research dossiers indexed in [docs/research/README.md](file:///Users/patricedery/Coding%20projects/x-metal/docs/research/README.md):
 
 1. [xenia-canary.md](file:///Users/patricedery/Coding%20projects/x-metal/docs/research/xenia-canary.md) — Xenon PPC64 JIT/HIR pipeline, hardened LL/SC reservations, 10 MiB eDRAM tile geometry (`7e3`, `20e4`, PWL, depth column swap), 320-context XMA/XMA2 audio, XEX2/VFS/kernel HLE, and why 4 KiB assumptions / MoltenVK / host geometry shaders hurt macOS.
 2. [rexglue-sdk.md](file:///Users/patricedery/Coding%20projects/x-metal/docs/research/rexglue-sdk.md) — Acyclic modular CMake library DAG, `IGraphicsSystem` decoupling, deterministic $O(1)$ TLSF allocator, typed CVar hierarchy, ARM64 `FPCR` thread re-entry and timebase ordering fixes, and ReXGlue-inspired persistent AOT caching over `MAP_JIT`.
 3. [apple-macos27-metal41.md](file:///Users/patricedery/Coding%20projects/x-metal/docs/research/apple-macos27-metal41.md) — `MacOSX27.2.sdk`-verified Metal 4.0/4.1 APIs (`MTL4*`, `MTLLanguageVersion4_1`, `RGB8/16/32*` texture buffers, `minLOD`, `MTLFloatingPointConversionRoundingMode`, `MTL4MeshRenderPipelineDescriptor`, `MTL4FX*`), zero-copy UMA `newBufferWithBytesNoCopy:`, `mach_vm_remap`, `MAP_JIT` W^X, AUHAL + `AudioWorkIntervalCreate` + `vDSP`, `GCControllerHomeButtonSettingsManager`, `LSSupportsGameMode`, and macOS 27 Liquid Glass UI rules.
 4. [antigravity-apple-tooling.md](file:///Users/patricedery/Coding%20projects/x-metal/docs/research/antigravity-apple-tooling.md) — Verified host toolchain inventory, Antigravity MCP server capabilities and macOS platform boundaries (`sosumi`, `axiom`, `context7`, `mobilebuildmcp`, `memorydetective`, `lldb-mcp`, `pyghidra-mcp`, `cua-driver`, `impeccable`, `asc`), terminal sandbox collisions, and Developer ID notarization rules.
+5. [xbox360-ecosystem-survey.md](file:///Users/patricedery/Coding%20projects/x-metal/docs/research/xbox360-ecosystem-survey.md) — Clean-room survey of 11 Xbox 360 emulators, strict SPDX license firewall, retail compatibility insights (`gpu.readback_mode`, decal bias, `TowardZero`, atomic saves, `license_mask`, 40 Hz ProMotion, `INetworkSystem`), and Tier-1 real-hardware ground truth protocol.
+6. [xbox360-hardware-and-dev-docs.md](file:///Users/patricedery/Coding%20projects/x-metal/docs/research/xbox360-hardware-and-dev-docs.md) — Primary Xbox 360 hardware specification catalog, 14 line-verified codebase hardware-accuracy findings, retail engine risk matrix, and 7-suite clean-room `libxenon` hardware micro-test ROM strategy.
+7. [ppc-to-arm64-translation.md](file:///Users/patricedery/Coding%20projects/x-metal/docs/research/ppc-to-arm64-translation.md) — Clean-room PowerPC → Apple Silicon ARM64 translation study (13 console & classic PowerPC Mac translators), live-verified M6 `FEAT_RPRES=1` (12-bit hardware `FRECPE`/`FRSQRTE`), and **14 code-anchored optimizations (`CPU-OPT-1..14`)**.
+8. [xbox360-d3d9-to-metal41.md](file:///Users/patricedery/Coding%20projects/x-metal/docs/research/xbox360-d3d9-to-metal41.md) — Clean-room 3-way mapping of Xbox 360 Direct3D 9.0c+ (and D3D10-class Xenos extensions) → Xenos PM4/registers → native Metal 4.1, and **14 Sprint #2+ line-level GPU semantic gaps (`D3D9-GAP-01..14`)**.
 
 ### 1.2 Canonical Architectural Contract & Verified Baseline
 
 | Dimension | Canonical Specification |
 | :--- | :--- |
 | **Identity, License & Deps** | Project **`Xello`** (**BSD-3-Clause** clean-room core), C++23 namespace **`xello::*`**, Swift 6.4.2 app target **`XelloApp`**, narrow C/C++23 interop bridge **`XelloBridge`**, bundle ID **`com.xello.emulator`**. Third-party deps are **pinned Git submodules under `third_party/`** (offline sandbox builds, isolated from `-Wall -Wextra -Werror`); LGPL-2.1 deps (`libmspack`, minimal XMA/XMA2-only `ffmpeg-xma`) ship strictly as **embedded Developer ID–signed `.dylib`s** in `Contents/Frameworks/`. |
-| **Target OS & Hardware Floor** | Hard minimum: **`macOS 27.0+`** (`MACOSX_DEPLOYMENT_TARGET = 27.0`), **`MTLGPUFamilyApple9`+ (Apple M3 / M4 / M5 / M6) + `MTLGPUFamilyMetal4`**. Startup asserts `supportsFamily(.apple9) && supportsFamily(.metal4)` (unconditionally guaranteeing Apple Silicon Dynamic Caching, hardware Mesh Shaders, and pure Metal 4.1 `MTLLanguageVersion4_1`), while dynamically detecting M5/M6 (`Apple10`/`Apple11`) Neural Accelerators (`MTLTensor` FP8/FP4), `FEAT_AFP`/`FEAT_CSSC`, and M6 3-tier `2S+4P+6E` topology at runtime. Reference host: macOS `27.2.1` (`MacOSX27.2.sdk`), Apple M6 (16 GiB UMA, `hw.pagesize = 16384`, `hw.cachelinesize = 128`). |
+| **Target OS & Hardware Floor** | Hard minimum: **`macOS 27.0+`** (`MACOSX_DEPLOYMENT_TARGET = 27.0`), **`MTLGPUFamilyApple9`+ (Apple M3 / M4 / M5 / M6) + `MTLGPUFamilyMetal4`**. Startup asserts `supportsFamily(.apple9) && supportsFamily(.metal4)` (unconditionally guaranteeing Apple Silicon Dynamic Caching, hardware Mesh Shaders, and pure Metal 4.1 `MTLLanguageVersion4_1`), while dynamically detecting M5/M6 (`Apple10`/`Apple11`) Neural Accelerators (`MTLTensor` FP8/FP4), `FEAT_AFP`/`FEAT_CSSC`/`FEAT_RPRES` (12-bit `FRECPE`/`FRSQRTE`, verified `= 1` on M6), and M6 3-tier `2S+4P+6E` topology at runtime. Reference host: macOS `27.2.1` (`MacOSX27.2.sdk`), Apple M6 (16 GiB UMA, `hw.pagesize = 16384`, `hw.cachelinesize = 128`). |
 | **Signing, Release & DoD** | Phases 0–8: **same-Team-ID local Apple Development signing** across `Xello.app` and embedded `Contents/Frameworks/*.dylib`s with `Xello.entitlements` (`com.apple.security.cs.allow-jit`, Hardened Runtime + Library Validation active; pure ad-hoc `-` signing is strictly a fallback for local non-Hardened-Runtime `Debug` builds or Phase 0 before embedded `.dylib`s when no Apple Development cert is configured); Phase 9: **Signed & Notarized DMG** (`xcodebuild -exportArchive` `method=developer-id` → `hdiutil` → `codesign` → `asc notarization submit/staple` → `spctl`). Every task passes CMake/Ninja + `xello-tests` (+ `mobilebuildmcp` when `app/`/`shaders/`/`project.yml` change) + read-only `xello-cli --games-dir ./games --smoke` (Phases 1+; `--full` at phase boundaries; optional `--system-update-dir ./SystemUpdate` for retail STFS/PIRS & XEX2 validation); local Conventional Commits only (never `git push` unprompted); **`games/`** and **`SystemUpdate/`** are strictly `.gitignore`d and **READ-ONLY** (core HLE stays 100% clean-room with zero proprietary firmware required); **`.local-baselines/`** is strictly `.gitignore`d local-only harness output written exclusively by `xello-cli` (never manually edited, committed, or bundled). |
 | **Compilers & Build Tools** | **Apple Clang `21.0.0`** (`-std=c++23`) for all linked C++23 targets; **Apple Swift `6.4.2`**; **CMake `4.5.1`** + **Ninja `1.13.2`** + `ccache`; **XcodeGen `2.49.0`**; **Xcode `27.2`** (`27B52`). Homebrew LLVM `23.1.6` is strictly restricted to offline `clang-tidy`/`clang-format`/`clangd` (never linked into app binaries). |
 | **CPU Execution** | **Hybrid Tier-1 Fast SSA HIR → ARM64 Dynamic JIT** + **Tier-2 Background Persistent AOT Cache** loaded once into `MAP_JIT` on warm boot (`pthread_jit_write_protect_np(0)` → `sys_icache_invalidate()` → `(1)`). NEON for VMX128 (never SME2 in hot JIT); relaxed ARM64 memory ordering (no Rosetta TSO); `REV*` endian swaps; hardened 128 B reservation granules + `FEAT_LSE`; per-thread `FPCR` FTZ/DN init. |
@@ -1030,7 +1042,165 @@ As the user drops additional notoriously difficult titles/engines into `games/` 
 
 ---
 
-## 6. Engineering Risk Register & Mitigations
+## 6. Post-Phase-9 Retail Game Visual Bring-Up & Apple Silicon Optimization Roadmap (Sprints #1–#6)
+
+With **Phases 0–9** (`f8f9134..6366630`) and the **Xello** identity rename (`0ab7eff`) complete, Xello transitioned into a 6-sprint retail visual bring-up, Apple Silicon performance optimization, and production-release program grounded in [docs/REFERENCE_HANDBOOK.md](file:///Users/patricedery/Coding%20projects/x-metal/docs/REFERENCE_HANDBOOK.md), **Dossier #7** ([ppc-to-arm64-translation.md](file:///Users/patricedery/Coding%20projects/x-metal/docs/research/ppc-to-arm64-translation.md) — `CPU-OPT-1..14` + `FEAT_RPRES=1`), and **Dossier #8** ([xbox360-d3d9-to-metal41.md](file:///Users/patricedery/Coding%20projects/x-metal/docs/research/xbox360-d3d9-to-metal41.md) — `D3D9-GAP-01..14`).
+
+| Sprint | Status | Theme & Primary Deliverable | Backlog Scope | Blocking Exit Gate |
+| :--- | :---: | :--- | :--- | :--- |
+| **Sprint #1** | **COMPLETE** (`c909ba9`) | **P0 Hardware-Accuracy Closure & Retail Boot Unblockers** | `P0-1..P0-11` + retail `MmAllocatePhysicalMemoryEx` / TLS / `XMsgStartIORequest` | `329/329` CTest, `42/42` live M6 XCTest, `0` warnings, `0` unimpl ordinals across all 7 discs, `VdSwap` reached on *RE Rev 2* & *Forza 4 Disc 2*. |
+| **Sprint #2** | **NEXT (ACTIVE)** | **"First Retail Pixels on Screen" Vertical Slice** | **`D3D9-GAP-01..07`** (7 P0 GPU blockers) + 15–30s live Metal 4.1 bring-up on *RE Rev 2* & *Forza 4* | Recognizable retail splash screens / menus rendered via `PM4_DRAW_INDX` in `Xello.app` & `--stage=playtest` PNG captures (`0` Metal validation errors). |
+| **Sprint #3** | **PLANNED** | **PowerPC → Apple Silicon Performance & Accuracy Surge** | **`CPU-OPT-1..5`** + **`CPU-OPT-11`** (`FEAT_RPRES=1` / `FEAT_CSSC`) + `P1-2` | Verified CPU throughput win via `axiom_xcprof_compare` (`failOnRegression: true`), bit-exact `VSCR.NJ`/`FEAT_AFP`, `mtlr; blr` safety, 0 regressions. |
+| **Sprint #4** | **PLANNED** | **Multi-Title 3D Playability & Visual Reference QA (All 6 Titles)** | **`D3D9-GAP-08..11`** + **`P1-1, P1-3..P1-7`** + deep-boot fixes (*Halo 4*, *Diablo III*, *RE5*) | All 6 retail titles boot to rendered 3D/menus and pass side-by-side vision + perceptual SSIM/HSV/seam QA vs. `tests/playtest/reference_specs/*.reference.toml`. |
+| **Sprint #5** | **PLANNED** | **Advanced Apple Silicon JIT/AOT Architecture & Micro-Test ROMs** | **`CPU-OPT-6..14`** + **`D3D9-GAP-12..14`** + **`P2-1..P2-4`** | `farcode` + `PROT_NONE` `0x7F` fastmem, Rosetta-1 `REV` hoisting, ABI promotion, inline `mftb`/`vpkd3d128`, 7/7 clean-room `libxenon` hardware ROM goldens passing. |
+| **Sprint #6** | **PLANNED** | **System Link LAN, Hardening & Production Notarized Release** | **`P2-5`** (`INetworkSystem` + Bonjour), **`P2-6`** (`JitCodeWriter`), **Signed & Notarized `Xello.dmg`** | 2-instance Bonjour System Link LAN pass, 0 leaks across 5 load/unload cycles (`memorydetective`), Gatekeeper `spctl` `accepted` on notarized `Xello.dmg`. |
+
+---
+
+### Sprint #1 (COMPLETE — `c909ba9`): Hardware-Accuracy P0 Closure & Initial 6-Title Retail Kernel Unblockers
+
+#### Goal
+Resolve all 11 original P0 hardware-accuracy & compatibility blockers (`P0-1..P0-11`) identified across Dossiers #5–#6, wire `XelloBridge`/`XelloApp` controls, and push all 7 retail discs in `games/` to `0` unimplemented ordinals and live `VdSwap` / `CP_RB_WPTR` execution.
+
+#### Verified Delivered Milestones (`c909ba9` — 82 files, `+10,444 / -1,140` lines)
+- **All 11/11 Original P0 Items Resolved:**
+  - `P0-1` (`tfetchCube` `xenos_cube_face_uv_to_dir` all-6-face decode), `P0-2` (inline ROV `20e4` `0x38800000` 1024× subnormal fix + 4× MSAA ordering + stencil parity), `P0-3` (live Tier-B ROV escalation dispatch + 2,048-tile sync), `P0-4` (`vpkd3d128`/`vupkd3d128` `3.0` bias + `d3d_pack` + `±65504.0` FP16 saturation), `P0-5` (`PM4_COND_EXEC` `0x44`, `SET_BIN_MASK`/`SELECT` `0x50`/`0x51`, `VIZ_QUERY`/`EVENT_WRITE_ZPD` parsing), `P0-6` (3-mode zero-copy UMA `gpu.readback_mode` across C++/Bridge/Swift UI), `P0-7` (Tier-A & Tier-B `PA_SU_POLY_OFFSET_*` decal depth bias + `oDepth`), `P0-8` (`MTLLanguageVersion4_1` + `MTLMathModeSafe` + `TowardZero` + `preserveInvariance = YES`), `P0-9` (atomic temp+`fsync`+`rename` saves + `cache:`/`scratch:`), `P0-10` (`xam.license_mask=-1` + offline Live XUID + multi-`.xex` UI/CLI selector), `P0-11` (`constinit` A64 tables + immediate guards + `.pdata` SEH `RtlUnwind`).
+- **Authentic Retail Kernel Unblockers:**
+  - Enforced authentic retail physical RAM bounds `[0x00010000, 0x1FC00000)` in `MmAllocatePhysicalMemoryEx` (unblocking *Halo 4*'s `461 MiB` `0x1CCF0000` arena at `0xA2F10000`), expanded guest TLS to `1,024` isolated 16 KiB-aligned slots outside TLSF `kernel_heap_`, added `shadow_page_table()` safety in `ResolveKernelDispatcherObject` (fixing *Forza 4 Disc 2* DPC `0x38000000` crash), and implemented `xam.xex!@503` (`0x01F7` `XMsgStartIORequest`).
+- **Verified Exit Evidence:** **`329/329` CTest (`xello-tests`) PASSED** · **`42/42` live Apple M6 XCTest (`XelloAppTests`, incl. [Sprint1P0Tests.swift](file:///Users/patricedery/Coding%20projects/x-metal/tests/integration/Sprint1P0Tests.swift)) PASSED** · **`0` warnings** across Clang 21 / `clang-tidy` / `swiftlint` / `swift-format` · **`0` unimplemented ordinals across all 7 retail discs** · *Resident Evil: Revelations 2* (`[PASS] Swaps=1..2`, `CP_RB_WPTR` `0x16→0x43`) & *Forza Motorsport 4 Disc 2* (`[PASS] Swaps=1..2`) reaching live `VdSwap`, alongside `[PASS]` on *Forza 4 Disc 1* & *Midnight Club: LA*.
+
+---
+
+### Sprint #2 ("First Retail Pixels on Screen" Vertical Slice + `D3D9-GAP-01..07`)
+
+#### Goal
+Close all **7 P0 Direct3D 9.0c+ → Metal 4.1 rendering & presentation blockers (`D3D9-GAP-01..07`)** audited in [docs/research/xbox360-d3d9-to-metal41.md §3](file:///Users/patricedery/Coding%20projects/x-metal/docs/research/xbox360-d3d9-to-metal41.md#L233-L246) and drive *Resident Evil: Revelations 2* (`43430840`) and *Forza Motorsport 4* (`4D530910`) for 15–30 seconds on live Apple M6 Metal 4.1 until real `PM4_DRAW_INDX` draw calls produce recognizable retail splash screens / title menus in both `XelloApp` (`CAMetalLayer`) and `xello-cli --stage=playtest` PNG captures.
+
+#### Ordered Engineering Steps
+1. **`D3D9-GAP-01` — Live `VdSwap` Frontbuffer → `MetalFxPresenter` → `CAMetalLayer` Chain ([xboxkrnl_video.cc](file:///Users/patricedery/Coding%20projects/x-metal/src/kernel/xboxkrnl/xboxkrnl_video.cc#L244-L262), [metal4_graphics_system.mm](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/metal4_graphics_system.mm#L2069-L2118)):**
+   - Wire `Metal4GraphicsSystem::Swap(frontbuffer_ptr, width, height)` and `OnSwap(...)` to resolve/untile the guest's resolved frontbuffer texture directly from zero-copy `guestRAMBuffer` via `TextureCache` / compute untile (falling back cleanly to active RT0 when `frontbuffer_ptr == 0`), run `MetalFxPresenter` (`MTL4FXSpatialScaler` / EDR tonemap), and present through `Metal4DisplayLink::PresentFrame(...)` on the attached `CAMetalLayer`.
+   - Ensure `ReadbackLastFrameRGBA8` captures the exact resolved/presented frontbuffer for headless `xello-cli --stage=playtest` PNG verification (regardless of MSAA or `RGBA16Float` RT format).
+2. **`D3D9-GAP-02` — Fix Double-Applied `VGT_INDX_OFFSET` (`BaseVertexIndex`) ([metal4_graphics_system.mm](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/metal4_graphics_system.mm#L2484-L2497), [msl4_emitter.cc](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/ucode/msl4_emitter.cc#L1869-L1890)):**
+   - Pass `baseVertex:0` / `vertexStart:0` to Metal's `drawIndexedPrimitives:` / `drawPrimitives:` and apply `sys.vfetch_base_vertex` **exactly once** when initializing `r[0].x = float(int(vertex_id) + sys.vfetch_base_vertex)` in the VS prologue (removing duplicate `+ sys.vfetch_base_vertex` from `EmitVFetchStmt`), preserving negative `BaseVertexIndex` and `SetStreamSourceFreq` instancing math.
+3. **`D3D9-GAP-03` — Resolve `PA_SU_VTX_CNTL` (`0x2293`) Collision, Half-Pixel `PIX_CENTER` & `VPOS`/`VFACE` ([registers.h](file:///Users/patricedery/Coding%20projects/x-metal/include/xello/gpu/common/registers.h#L135-L136), [msl4_emitter.cc](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/ucode/msl4_emitter.cc#L2910-L2913)):**
+   - Separate `kPaSuVtxCntl` from `kPaScVizQuery = 0x2293U`, add `PaSuVtxCntl` bitfields (`pix_center`, `round_mode`, `quant_mode`), apply D3D9 `(0,0)` → Metal `(0.5,0.5)` half-pixel offset in VS epilogue when `PIX_CENTER == 0` (respecting `gpu.half_pixel_offset`), and inject `VPOS` (window-offset adjusted) + `VFACE` (`is_front_facing ? +1.0f : -1.0f`) into `r[param_gen_pos]` whenever `SQ_PROGRAM_CNTL::param_gen` is enabled.
+4. **`D3D9-GAP-04` — Wire Full Tier-A Stencil & Two-Sided Stencil ([metal4_graphics_system.mm](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/metal4_graphics_system.mm#L727-L746)):**
+   - Populate `MTLDepthStencilDescriptor.frontFaceStencil` & `backFaceStencil` (`RbDepthControl` + `RbStencilRefMask` / `RB_STENCILREFMASK_BF` masks/ops) keyed into `depth_stencil_cache`, and issue `[MTL4RenderCommandEncoder setStencilFrontReferenceValue:backReferenceValue:]`.
+5. **`D3D9-GAP-05` — Wire Tier-A Fixed-Function Alpha Test (`D3DRS_ALPHATESTENABLE`) & Preserve `RB_COLOR_MASK == 0` ([msl4_emitter.cc](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/ucode/msl4_emitter.cc#L3007-L3048), [metal4_graphics_system.mm](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/metal4_graphics_system.mm#L2292)):**
+   - Pack `alpha_test_enable` + 3-bit `alpha_func` into `XelloSystemConstantsLayout`, emit Tier-A fragment epilogue compare + `discard_fragment()`, wire `MTL4AlphaToCoverageStateEnabled`, initialize `RB_COLOR_MASK = 0xFFFF` in `RegisterFile::Reset()`, and pass `cmask.write_mask(i)` verbatim (allowing `MTLColorWriteMaskNone` for Z-prepass / shadow / stencil draws).
+6. **`D3D9-GAP-06` — Viewport Sign Flips, `PA_SC_WINDOW_OFFSET`/`SCREEN_SCISSOR` Predicated Tiling & `PA_CL_VTE_CNTL` ([metal4_graphics_system.mm](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/metal4_graphics_system.mm#L1248-L1295)):**
+   - Propagate signed `ndc_scale_xyz`/`ndc_offset_z` (including `dx_clip_space_def == 0` `[-w,w]→[0,w]` and `PA_CL_VTE_CNTL::vtx_xy_fmt == 1` screen-space-to-NDC conversion), invert winding when `sign(x_scale) * sign(y_scale) > 0`, apply `PA_SC_WINDOW_OFFSET` to `MTLViewport`/`MTLScissorRect`, intersect `PA_SC_SCREEN_SCISSOR` with `PA_SC_WINDOW_SCISSOR`, and call `setDepthClipMode:`.
+7. **`D3D9-GAP-07` — Guest Translated VS & PS Execution on `MTL4MeshRenderPipelineDescriptor` ([metal4_graphics_system.mm](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/metal4_graphics_system.mm#L1509-L1718), [mesh_pipeline.mm](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/mesh_pipeline.mm)):**
+   - Link the guest's translated VS callable directly inside the Mesh stage for `kRectangleList` (`v3 = v1 + v2 - v0` across clip position + all 16 interpolators), `kQuadList`, sized `kPointList`, and tessellation patches, and bind the guest's actual translated PS (`active_ps_hash`) as `fragmentFunctionDescriptor`.
+8. **15–30s Live Metal 4.1 Retail First-Pixels Bring-Up (*RE: Revelations 2* `43430840` & *Forza Motorsport 4* `4D530910`):**
+   - Run 15–30 second live Metal 4.1 traces (`--stage=playtest --playtest-gpu=metal4 --playtest-max-ms=30000 --playtest-capture-gputrace-on-error`) on *RE: Revelations 2* and *Forza Motorsport 4*, diagnosing and fixing any remaining general PM4/register/kernel/video unblockers preventing live `PM4_DRAW_INDX` submission until recognizable splash screens / menus render cleanly.
+
+#### Exit Criteria & DoD Gates (Sprint #2)
+- All **7/7** `D3D9-GAP-01..07` items backed by Catch2 unit tests (`xello-tests`) AND live Apple M6 Metal 4.1 XCTests (`mobilebuildmcp` `build_macos` + `test_macos`, `0` Metal Validation errors, `0` warnings).
+- *Resident Evil: Revelations 2* (`43430840`) and/or *Forza Motorsport 4* (`4D530910`) submit real `PM4_DRAW_INDX` draws and produce **non-blank, visually recognizable retail splash / title-screen PNG captures** via `xello-cli --stage=playtest` and live on-screen output in `XelloApp` (`CAMetalLayer`).
+- Read-only `xello-cli --games-dir ./games --smoke` and `--full` remain at **`0` unimplemented ordinals** and zero regressions.
+
+---
+
+### Sprint #3 (PowerPC → Apple Silicon Performance & Accuracy Surge — `CPU-OPT-1..5` + `CPU-OPT-11` / `FEAT_RPRES`)
+
+#### Goal
+Capture the top-ROI PowerPC → ARM64 CPU throughput and VMX128 numerical-accuracy wins from [docs/research/ppc-to-arm64-translation.md §3](file:///Users/patricedery/Coding%20projects/x-metal/docs/research/ppc-to-arm64-translation.md#L243-L317), unlocking Apple M6's live-verified `FEAT_RPRES = 1` and `FEAT_AFP = 1` hardware capabilities while keeping clean M3 (`Apple9`) fallbacks.
+
+#### Ordered Engineering Steps
+1. **`CPU-OPT-2` — Unlock Big-Endian `lwarx`/`stwcx.` Atomic Fusion ([memory_sequence_combination_pass.cc:299-301](file:///Users/patricedery/Coding%20projects/x-metal/src/cpu/hir/passes/memory_sequence_combination_pass.cc#L299-L301), [a64_seq_mem.cc:663-696](file:///Users/patricedery/Coding%20projects/x-metal/src/cpu/a64/a64_seq_mem.cc#L663-L696)):**
+   - Remove the `!ll_be &&` guard on Pattern A (`kAtomicAdd` → inline BE `FEAT_LSE CASAL` retry loop), verify dirty-byte marking & flag-consumer safety in both Tier-1 and Tier-2, and extend Pattern A to single-instruction BE bitwise atomics (`LDSETAL`/`LDCLRAL`/`LDEORAL` with `bswap(mask)`).
+2. **`CPU-OPT-1` — Single-Instruction ARM64 `UBFM`/`SBFM`/`BFM`/`EXTR` Rotate-Masks ([ppc_emit_alu.cc](file:///Users/patricedery/Coding%20projects/x-metal/src/cpu/ppc/ppc_emit_alu.cc#L82-L169), [a64_seq_alu.cc](file:///Users/patricedery/Coding%20projects/x-metal/src/cpu/a64/a64_seq_alu.cc#L1139-L1198), [aot_compiler.cc](file:///Users/patricedery/Coding%20projects/x-metal/src/cpu/aot/aot_compiler.cc#L3397-L3436)):**
+   - Introduce canonical bitfield/rotate-mask lowering (`kBitfieldExtract`/`kBitfieldInsert`/`kRotateMask`) lowering non-wrapping `rlwinm`/`rldic*` → single-instruction `UBFM`, `rlwimi`/`rldimi` → single-instruction `BFM`, and `sh == 0` → single-instruction `AND #bitmask_imm` across both Tier-1 and Tier-2.
+3. **`CPU-OPT-3` — Frame-Unwound Tail Calls (`B`/`BR`), `LR`-Mismatch `blr` Guard & RSB Pairing ([ppc_emit_control.cc](file:///Users/patricedery/Coding%20projects/x-metal/src/cpu/ppc/ppc_emit_control.cc#L157-L175), [a64_seq_ctrl.cc](file:///Users/patricedery/Coding%20projects/x-metal/src/cpu/a64/a64_seq_ctrl.cc#L78-L145), [aot_compiler.cc](file:///Users/patricedery/Coding%20projects/x-metal/src/cpu/aot/aot_compiler.cc#L5676-L5758)):**
+   - Unwind caller frames cleanly before tail/noreturn `B`/`BR` jumps; guard `blr` against modified `ctx->lr` (`mtlr; blr` / XDK `__restgprlr_*` millicode) while eliding the guard at zero cost on statically verified leaf/LR-preserving functions; streamline Tier-1 direct `kCall` dispatch.
+4. **`CPU-OPT-4` (`P1-2`) — Lazy Inline VMX128 `VSCR.NJ` / `FEAT_AFP` Mode Switching ([a64_seq_vec.cc](file:///Users/patricedery/Coding%20projects/x-metal/src/cpu/a64/a64_seq_vec.cc#L889-L1155), [a64_emitter.cc](file:///Users/patricedery/Coding%20projects/x-metal/src/cpu/a64/a64_emitter.cc#L1291-L1296)):**
+   - Track `FpcrMode { kScalar, kVmx, kUnknown }` lazily across basic blocks in Tier-1 & Tier-2, emitting `MSR FPCR` (`FPCR.FZ | (feat_afp ? (FPCR.AH | FPCR.FIZ) : 0)`) strictly at Scalar↔VMX128 transitions and restoring `kScalar` on exit/calls.
+5. **`CPU-OPT-5` — Tier-1 Fast CR/Branch Folding, Constant `ExtractBit → UBFX` & `TBZ`/`TBNZ` ([hir_pass.cc](file:///Users/patricedery/Coding%20projects/x-metal/src/cpu/hir/hir_pass.cc#L34-L68), [a64_seq_alu.cc](file:///Users/patricedery/Coding%20projects/x-metal/src/cpu/a64/a64_seq_alu.cc#L1406-L1432), [aot_compiler.cc](file:///Users/patricedery/Coding%20projects/x-metal/src/cpu/aot/aot_compiler.cc#L5607-L5674)):**
+   - Promote linear-time `RunCrBitAndBranchFolding` into `xello-cpu-hir`, add constant-index `ExtractBit → UBFX` in Tier-1, and fuse `ExtractBit(src, const_bit) + BranchTrue/False` into single-instruction `TBZ`/`TBNZ` across Tier-1 & Tier-2.
+6. **`CPU-OPT-11` — Runtime-Detected Apple M6 `FEAT_RPRES` (12-Bit `FRECPE`/`FRSQRTE`) & Full `FEAT_CSSC` ([a64_cpu_features.cc](file:///Users/patricedery/Coding%20projects/x-metal/src/cpu/a64/a64_cpu_features.cc#L31-L51), [a64_seq_vec.cc](file:///Users/patricedery/Coding%20projects/x-metal/src/cpu/a64/a64_seq_vec.cc#L1387-L1399)):**
+   - Probe `hw.optional.arm.FEAT_RPRES` at startup; emit single-instruction 12-bit `FRECPE`/`FRSQRTE` for `vrefp`/`vrsqrtefp` when `FEAT_RPRES == 1` (falling back cleanly on M3 `Apple9`), and emit `FEAT_CSSC` `SMIN`/`SMAX`/`UMIN`/`UMAX` for integer clamps.
+
+#### Exit Criteria & DoD Gates (Sprint #3)
+- Exhaustive Catch2 unit suites (`a64_ops_test`, `ppc_a64_e2e_test`, `aot_test`) verify: 1-word ARM64 emission for non-wrapping `rlwinm`/`rlwimi`/`rldic*`/`rldimi`, 6-thread BE `CASAL`/`LDSETAL` atomics, `mtlr; blr` / `__restgprlr_*` millicode round-trips, inline `VSCR.NJ=1` FTZ/NaN fidelity, `TBZ`/`TBNZ` encoding, and `FEAT_RPRES` 12-bit + 1-NR 24-bit convergence.
+- `Profile`-build Instruments comparison via **`axiom_xcprof_record` → `axiom_xcprof_compare({failOnRegression: true, thresholdPct: 3.0})`** demonstrates measurable CPU time reduction (**≥ 15–25%** on scalar/atomic/VMX128 kernels) vs. Sprint #2 baseline with zero regressions across all 7 retail discs (`--games-dir ./games --full`).
+
+---
+
+### Sprint #4 (Multi-Title 3D Playability & Visual Reference QA Across All 6 Retail Titles — `D3D9-GAP-08..11` + `P1-1, P1-3..P1-7`)
+
+#### Goal
+Resolve the remaining deeper-boot retail kernel faults in *Halo 4* (`tid=24`), *Diablo III* (`0x14`), and *Resident Evil 5* (`0x1B4`), land all P1 D3D9/Xenos/Kernel/Pacing fidelity items, and run the complete side-by-side vision + perceptual SSIM/HSV/seam QA loop against all 6 real Xbox 360 hardware manifests in [tests/playtest/reference_specs/](file:///Users/patricedery/Coding%20projects/x-metal/tests/playtest/reference_specs/README.md).
+
+#### Ordered Engineering Steps
+1. **Authentic Deeper-Boot Retail Kernel Fixes (*Halo 4* `tid=24`, *Diablo III* `0x14`, *RE5* `0x1B4`):**
+   - Trace PPC disassembly + HLE logs for each remaining deeper-boot guest fault and implement clean, general Xbox 360 kernel/XAM/VFS semantics (zero title-specific hacks) so all 6 retail titles progress cleanly to live Metal 4.1 rendering.
+2. **`D3D9-GAP-08` & `P1-4` — Texture Formats, Sampled Depth, 16-Bit Precision, Xenos PWL Gamma & `2D-Array` ([texture_cache.mm](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/texture_cache.mm), [tex_untile.metal](file:///Users/patricedery/Coding%20projects/x-metal/shaders/texture/tex_untile.metal), [edram_math.cc](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/common/edram_math.cc)):**
+   - Add `YUY2`/`UYVY` (`0x0B`/`0x0C`) compute unpack for FMV playback; map `k_24_8`/`k_24_8_FLOAT` → `MTLPixelFormatRG32Float`, `k_16*` → `R/RG/RGBA16Unorm`/`16Float`, and `*_AS_16_16_16_16` → `RGBA16Float`; extract `tfc.words[3]` `sign_{x,y,z,w}` to apply authentic Xenos 4-/5-segment PWL gamma decode (never host IEC sRGB!) on uncompressed & `DXT*_AS_16` textures; support `MTLTextureType2DArray`.
+3. **`P1-1` & `P1-3` — `[[centroid_perspective]]`/`[[flat]]`, Exact MSAA Coords & `MEMEXPORT`/`kill _` Audit ([msl4_emitter.cc](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/ucode/msl4_emitter.cc), [ucode_analyzer.cc](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/ucode/ucode_analyzer.cc)):**
+   - Plumb per-interpolator centroid/flat qualifiers from `SQ_CONTEXT_MISC`/PS metadata; verify 2×/4× rotated 1/16th-pixel sample coordinates; ensure `ucode_analyzer` never DCE-strips zero-mask `kill_* _` and suppress `xenos_memexport_flush` after pixel `kill`.
+4. **`D3D9-GAP-09`, `D3D9-GAP-10`, `D3D9-GAP-11` — Visibility Queries, User Clip Planes & Sampler Fidelity:**
+   - Override `OnVizQuery`/`OnEventWriteZpd` in `Metal4GraphicsSystem` backed by `MTL4RenderPassDescriptor.visibilityResultBuffer` (`MTLVisibilityResultModeCounting`); add `PA_CL_UCP_0..5` → `float clip_dist[6] [[clip_distance]]`; fix `D3DSAMP_BORDERCOLOR` + `kGetTextureBorderColorFrac` + `D3DSAMP_MIPMAPLODBIAS` + `lodMaxClamp`.
+5. **`P1-5`, `P1-6`, `P1-7` — Kernel Notification/APC/DPC Hardening, 40 Hz ProMotion & SoC Auto-Presets:**
+   - Implement `VdCallGraphicsNotificationRoutines` via `XHostThread` (`fpscr.InitHost()`), true `KeRemoveQueueApc` dequeue, `KDPC.inserted` dedup, and `IRQL == 0 && critical_region_depth == 0` APC gating; add 40 Hz ProMotion cadence + strict VBlank physics lock + spin-quanta `YIELD` & `apu.max_queued_frames` drift clamp; implement M3/M4/M5/M6 capability-tier auto-presets and `MSR[SF]=0` / `PM4_ME_INIT` audit tests.
+6. **Full 6-Title Visual Reference QA Loop (`tests/playtest/reference_specs/*.reference.toml`):**
+   - Run `xello-cli --stage=playtest` with `--playtest-ref-spec` and `--playtest-capture-gputrace-on-error` across all 6 retail titles, auditing side-by-side PNGs, `ref_structural_ssim` (`≥ 0.68–0.75`), `ref_color_hist_distance` (`≤ 0.22–0.26`), `tile_seam_score` (`≤ 1.20–1.25`), and `FrameQualityAnalyzer::CompareTierFrames()`.
+
+#### Exit Criteria & DoD Gates (Sprint #4)
+- All **6/6** retail titles (*Halo 4*, *Forza 4*, *Diablo III*, *RE5*, *RE: Revelations 2*, *Midnight Club: LA*) pass `--stage=playtest` on live Apple M6 Metal 4.1 without fatal faults and pass calibrated `ref_structural_ssim`, `ref_color_hist_distance`, and `tile_seam_score` gates against real Xbox 360 hardware reference specs.
+- Full `xello-tests` + `mobilebuildmcp` `test_macos` pass with `0` warnings and `0` Metal Validation errors.
+
+---
+
+### Sprint #5 (Advanced Apple Silicon JIT/AOT Architecture & Hardware Micro-Tests — `CPU-OPT-6..14` + `D3D9-GAP-12..14` + `P2-1..P2-4`)
+
+#### Goal
+Elevate Xello's JIT/AOT codegen toward static-recompiler efficiency on Apple Silicon, close remaining GPU/APU/Kernel P2 precision gaps, and establish permanent offline hardware-accuracy CI via 7 clean-room `libxenon` micro-test ROMs.
+
+#### Ordered Engineering Steps
+1. **`CPU-OPT-6` — Near/Far-Code Splitting & `PROT_NONE` `0x7F` Fastmem MMIO ([a64_seq_mem.cc](file:///Users/patricedery/Coding%20projects/x-metal/src/cpu/a64/a64_seq_mem.cc), [a64_emitter.cc](file:///Users/patricedery/Coding%20projects/x-metal/src/cpu/a64/a64_emitter.cc), [a64_exception_handler.cc](file:///Users/patricedery/Coding%20projects/x-metal/src/cpu/a64/a64_exception_handler.cc)):**
+   - Move cold slow stubs after function epilogues (near/far-code layout); map `[virtual_membase + 0x7F000000, +16 MiB)` as `PROT_NONE` so standard 32-bit loads/stores drop inline 3-insn `0x7F` MMIO checks, trap rare MMIO accesses through `A64ExceptionHandler`, and reclaim −704 B per Tier-1 stack frame.
+2. **`CPU-OPT-7`, `CPU-OPT-8`, `CPU-OPT-9`, `CPU-OPT-10` — Advanced Tier-2 / NEON Codegen:**
+   - Implement Rosetta-1 register-resident big-endian swap elimination (raw copies, bitwise chains, zero/equality tests) & loop `REV` hoisting (`CPU-OPT-7`); Xbox 360 ABI cross-call promotion (`r14..r31`/`vr14..vr31` & callee clobber masks) + scalar `d8..d15` callee-saves (`CPU-OPT-8`); inline `mftb` (`CNTVCT_EL0`), inline NEON `vslo`/`vsro`/`vpkd3d128`/`vupkd3d128` (`FEAT_FP16` `FCVTN`), NEON `popcntb`/`cmpb` (`CPU-OPT-9`); and scalar FPU `f32`-exact provenance tracking (`CPU-OPT-10`).
+3. **`CPU-OPT-12`, `CPU-OPT-13`, `CPU-OPT-14` — Dirty-Table, Switch & `MAP_JIT` Batching Polish:**
+   - Emit single-page dirty marks on proven-aligned stores (`stvx`, aligned `stw`/`std`); emit `O(1)` PC-relative ARM64 jump tables (`ADR+LDRSW+ADD+BR`) for dense recovered `bctr` switches (`≥ 6` cases); batch multi-function Tier-1 `MAP_JIT` commits under one `ScopedJitWriteLock`.
+4. **`D3D9-GAP-12..14` — GPU Edge-Case & Zero-Churn Polish:**
+   - Handle `CullMode::kFrontAndBack`, `FillMode::kPoint`, and non-restart `0xFFFF` 16-bit strip promotion (`D3D9-GAP-12`); eliminate per-IB `std::vector` heap churn in `ExecuteIndirectBufferInternal` (`D3D9-GAP-13`); expand `MapRgbVFetchPixelFormat` across Metal 4.1's `RGB8*`/`RGB16*`/`RGB32{U,S}int` texture buffers (`D3D9-GAP-14`).
+5. **`P2-2`, `P2-3`, `P2-4` — Audio, Atomic & Kernel Long-Tail Precision:**
+   - Fix XMA2 cross-buffer loop-end restart & 128-sample subframe seam trimming (`P2-2`); validate `*(reserve_addr) == reserve_value` on cross-offset `stwcx.` vs. `FEAT_LSE` (`P2-3`); defer `XN_SYS_UI(0)` + `XOVERLAPPED` pacing & make `NtSignalAndWaitForSingleObjectEx` atomic (`P2-4`).
+6. **`P2-1` — 7-Suite Clean-Room `libxenon` Hardware Micro-Test ROM Harness (`tests/hw_fixtures/`):**
+   - Build 7 tiny (<16 KiB) BSD-3-Clause `xenon-gcc` test ROMs (`hw_vmx128_d3d_pack`, `hw_ppc_llsc_mem`, `hw_xenos_edram_alias`, `hw_xenos_msaa_centroid`, `hw_xenos_alu_cube_kill`, `hw_xenos_memexport_tess`, `hw_xma2_loop_straddle`) with real-hardware CRC32 JSON/TOML goldens wired into `xello-cli --headless --verify-golden`.
+
+#### Exit Criteria & DoD Gates (Sprint #5)
+- `axiom_xcprof_compare` verifies further **≥ 15–25%** CPU/I-cache speedup over Sprint #3 (`failOnRegression: true`) and **0 steady-state per-IB heap allocs** (`memorydetective`).
+- `xello-cli --headless --verify-golden` passes **7/7** clean-room `libxenon` hardware micro-test ROM suites in offline CI, and all 6 retail titles maintain `0` regressions under `--stage=full-soak`.
+
+---
+
+### Sprint #6 (System Link LAN, Hardening & Production Notarized Release — `P2-5`, `P2-6`, Notarized `Xello.dmg`)
+
+#### Goal
+Deliver native macOS System Link multiplayer (`INetworkSystem` + Bonjour), harden `MAP_JIT` & patch management, pass full release memory/GUI/security audits, and ship the production Developer ID–signed, Apple-notarized, Gatekeeper-verified `Xello.dmg`.
+
+#### Ordered Engineering Steps
+1. **`P2-5` — Clean-Room `INetworkSystem` + Bonjour System Link LAN ([xam_net.cc](file:///Users/patricedery/Coding%20projects/x-metal/src/kernel/xam/xam_net.cc)):**
+   - Decouple `xam_net` behind pure abstract `INetworkSystem` (matching `IGraphicsSystem`/`IAudioSystem`/`IInputSystem`), implementing native macOS `Network.framework` + Bonjour mDNS System Link LAN discovery and optional user-configured REST matchmaking.
+2. **`P2-6` — `JitCodeWriter` (`jit-write-allowlist`-Ready) & Per-Patch Inspector UI ([a64_code_cache.cc](file:///Users/patricedery/Coding%20projects/x-metal/src/cpu/a64/a64_code_cache.cc), [patcher.cc](file:///Users/patricedery/Coding%20projects/x-metal/src/runtime/patcher.cc), `app/`):**
+   - Route every `MAP_JIT` write exclusively through a centralized `JitCodeWriter` gate ready for `com.apple.security.cs.jit-write-allowlist` (`pthread_jit_write_with_callback_np`), and expose per-TitleID `patches/<TitleID>.patch.toml` toggles in `XelloApp`'s Game Inspector (defaulting to unpatched hardware-accurate audits).
+3. **Final Production Memory, Hitch, Audio & GUI QA Audits:**
+   - Run 5 consecutive load → play → pause Liquid Glass HUD → unload cycles under `MallocStackLogging=1` + `memorydetective` (`captureMemgraph`, `findCycles`, `analyzeAbandonedMemory`, `verifyFix`) verifying **0 leaks / 0 retain cycles** and peak RSS ≤ 3.5 GiB on 16 GiB M6.
+   - Run `cua-driver` L4 native GUI regression on `agent_display` + `axiom` audit agents (`liquid-glass-auditor`, `concurrency-auditor`, `accessibility-auditor`, `security-privacy-scanner`).
+4. **Developer ID Signed & Apple Notarized `Xello.dmg` Release ([package_dmg.sh](file:///Users/patricedery/Coding%20projects/x-metal/scripts/package_dmg.sh)):**
+   - With explicit user confirmation (and isolated `BypassSandbox: true` strictly for Keychain/Notary commands), execute `./scripts/package_dmg.sh --execute` (`asc xcode archive` → `xcodebuild -exportArchive` `method=developer-id` → Team-ID-matched `--timestamp` signing of embedded LGPL `.dylib`s & `Xello.app` → `hdiutil create` → `codesign` DMG → `asc notarization submit` → `asc notarization staple` → `asc notarization validate` → `spctl -a -vvv` + `axiom_xcsym_verify`).
+
+#### Exit Criteria & DoD Gates (Sprint #6)
+- Two local `Xello` instances discover and connect over Bonjour System Link LAN (*Halo 4* / *RE5* / *MCLA*) with zero third-party VPN software; `0` direct `pthread_jit_write_protect_np` calls exist outside `JitCodeWriter`.
+- `memorydetective` `verifyFix` confirms **0 leaks & 0 retain cycles** across 5 game cycles; `cua-driver` L4 GUI suite passes 100%; `0` files from `games/`, `SystemUpdate/`, or `.local-baselines/` exist inside `Xello.app` or `Xello.dmg`.
+- `spctl -a -vvv -t open --context context:primary-signature .asc/artifacts/Xello.dmg` returns **`accepted` (`source=Notarized Developer ID`)**, `codesign -d --entitlements -` confirms `com.apple.security.cs.allow-jit` + Hardened Runtime + Library Validation, and `axiom_xcsym_verify` confirms 100% UUID parity with archived `.dSYM`s.
+
+---
+
+## 7. Engineering Risk Register & Mitigations
 
 | # | Risk | Likelihood | Impact | Detection Signal | Concrete Mitigation |
 | :--- | :--- | :---: | :---: | :--- | :--- |
