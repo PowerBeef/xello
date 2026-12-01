@@ -1,11 +1,11 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/gpu/common/registers.h"
+#include "xello/gpu/common/registers.h"
 
 #include <utility>
 
-namespace xmetal::gpu {
+namespace xello::gpu {
 
 std::string_view RegisterName(std::uint32_t reg_index) noexcept {
   switch (static_cast<Register>(reg_index)) {
@@ -571,4 +571,4 @@ void RegisterFile::SetGlobalWriteObserver(WriteHook observer) {
   global_observer_ = std::move(observer);
 }
 
-}  // namespace xmetal::gpu
+}  // namespace xello::gpu

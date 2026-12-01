@@ -1,19 +1,19 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/cpu/aot/module_info.h"
+#include "xello/cpu/aot/module_info.h"
 
-#include "xmetal/cpu/a64/module_info.h"
-#include "xmetal/cpu/hir/module_info.h"
-#include "xmetal/cpu/ppc/module_info.h"
+#include "xello/cpu/a64/module_info.h"
+#include "xello/cpu/hir/module_info.h"
+#include "xello/cpu/ppc/module_info.h"
 
-namespace xmetal::cpu::aot {
+namespace xello::cpu::aot {
 
 std::string_view ModuleName() noexcept {
-  (void)xmetal::cpu::hir::ModuleName();
-  (void)xmetal::cpu::ppc::ModuleName();
-  (void)xmetal::cpu::a64::ModuleName();
-  return "xmetal-cpu-aot";
+  (void)xello::cpu::hir::ModuleName();
+  (void)xello::cpu::ppc::ModuleName();
+  (void)xello::cpu::a64::ModuleName();
+  return "xello-cpu-aot";
 }
 
-}  // namespace xmetal::cpu::aot
+}  // namespace xello::cpu::aot

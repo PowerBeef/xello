@@ -1,13 +1,13 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/base/logging.h"
-#include "xmetal/kernel/hle_abi.h"
-#include "xmetal/kernel/kernel_state.h"
-#include "xmetal/kernel/xam.h"
-#include "xmetal/kernel/xevent.h"
-#include "xmetal/kernel/xex_headers.h"
-#include "xmetal/kernel/xnotify_listener.h"
+#include "xello/base/logging.h"
+#include "xello/kernel/hle_abi.h"
+#include "xello/kernel/kernel_state.h"
+#include "xello/kernel/xam.h"
+#include "xello/kernel/xevent.h"
+#include "xello/kernel/xex_headers.h"
+#include "xello/kernel/xnotify_listener.h"
 
 #include "xam_internal.h"
 
@@ -21,7 +21,7 @@
 #include <utility>
 #include <vector>
 
-namespace xmetal::kernel::xam {
+namespace xello::kernel::xam {
 
 namespace {
 
@@ -337,8 +337,8 @@ void XamShowGamerCardUIForXUID_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) 
 // Ordinal 0x02D9 (729): XamShowDirtyDiscErrorUI(user_index)
 void XamShowDirtyDiscErrorUI_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t user_index = ArgU32(ctx, 0U);
-  XMETAL_LOG_WARN(base::LogCategory::kKernel, "XamShowDirtyDiscErrorUI invoked for user {}",
-                  user_index);
+  XELLO_LOG_WARN(base::LogCategory::kKernel, "XamShowDirtyDiscErrorUI invoked for user {}",
+                 user_index);
 
   UiDialogRequest req{};
   req.kind = UiDialogKind::kDirtyDiscError;
@@ -572,8 +572,8 @@ void XamLoaderLaunchTitle_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   if (name_ptr != 0U && ks.memory() != nullptr && ks.memory()->IsInitialized()) {
     req.target_path = ReadGuestString(*ks.memory(), name_ptr, 512U);
   }
-  XMETAL_LOG_INFO(base::LogCategory::kKernel, "XamLoaderLaunchTitle('{}', flags=0x{:X})",
-                  req.target_path, flags);
+  XELLO_LOG_INFO(base::LogCategory::kKernel, "XamLoaderLaunchTitle('{}', flags=0x{:X})",
+                 req.target_path, flags);
   GetXamState(ks).RecordLaunchTitleRequest(std::move(req));
   ks.RequestTitleTermination(0U);
   ReturnU32(ctx, x_error_success);
@@ -600,9 +600,9 @@ void XamLoaderLaunchTitleEx_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
       req.command_line = ReadGuestString(*ks.memory(), cmdline_ptr, 1024U);
     }
   }
-  XMETAL_LOG_INFO(base::LogCategory::kKernel,
-                  "XamLoaderLaunchTitleEx('{}', mount='{}', flags=0x{:X})", req.target_path,
-                  req.mount_path, flags);
+  XELLO_LOG_INFO(base::LogCategory::kKernel,
+                 "XamLoaderLaunchTitleEx('{}', mount='{}', flags=0x{:X})", req.target_path,
+                 req.mount_path, flags);
   GetXamState(ks).RecordLaunchTitleRequest(std::move(req));
   ks.RequestTitleTermination(0U);
   ReturnU32(ctx, x_error_success);
@@ -610,7 +610,7 @@ void XamLoaderLaunchTitleEx_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 
 // Ordinal 0x01A9 (425): XamLoaderTerminateTitle()
 void XamLoaderTerminateTitle_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
-  XMETAL_LOG_INFO(base::LogCategory::kKernel, "XamLoaderTerminateTitle()");
+  XELLO_LOG_INFO(base::LogCategory::kKernel, "XamLoaderTerminateTitle()");
   ks.RequestTitleTermination(0U);
   ReturnU32(ctx, x_error_success);
 }
@@ -894,4 +894,4 @@ std::size_t RegisterXamExports(KernelState& ks, const XamConfig& config) {
   return count;
 }
 
-}  // namespace xmetal::kernel::xam
+}  // namespace xello::kernel::xam

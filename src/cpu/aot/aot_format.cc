@@ -1,9 +1,9 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/cpu/aot/aot_format.h"
+#include "xello/cpu/aot/aot_format.h"
 
-#include "xmetal/base/cvar.h"
+#include "xello/base/cvar.h"
 
 #include <CommonCrypto/CommonDigest.h>
 #include <atomic>
@@ -17,7 +17,7 @@
 #include <unistd.h>
 #include <zstd.h>
 
-namespace xmetal::cpu::aot {
+namespace xello::cpu::aot {
 
 namespace {
 
@@ -223,7 +223,7 @@ std::string FormatSha256Hex(const std::array<std::uint8_t, 32>& digest) {
 std::string FormatCacheFileName(const std::array<std::uint8_t, 32>& xex_sha256,
                                 std::uint32_t abi_version, std::uint64_t cpu_feature_mask) {
   char suffix[48];
-  (void)std::snprintf(suffix, sizeof(suffix), "_v%u_%016llx.xmaot", abi_version,
+  (void)std::snprintf(suffix, sizeof(suffix), "_v%u_%016llx.xlaot", abi_version,
                       static_cast<unsigned long long>(cpu_feature_mask));
   return FormatSha256Hex(xex_sha256) + suffix;
 }
@@ -235,9 +235,9 @@ std::filesystem::path DefaultCacheDirectory() {
   }
   const char* home = std::getenv("HOME");
   if (home != nullptr && home[0] != '\0') {
-    return std::filesystem::path(home) / "Library" / "Caches" / "com.xmetal.emulator" / "aot";
+    return std::filesystem::path(home) / "Library" / "Caches" / "com.xello.emulator" / "aot";
   }
-  return std::filesystem::temp_directory_path() / "com.xmetal.emulator" / "aot";
+  return std::filesystem::temp_directory_path() / "com.xello.emulator" / "aot";
 }
 
 std::filesystem::path BuildCacheFilePath(const std::filesystem::path& cache_dir,
@@ -534,4 +534,4 @@ AotFormatStatus ReadArchiveFromFile(const std::filesystem::path& path,
                             verify_xex_sha256, verify_cpu_mask);
 }
 
-}  // namespace xmetal::cpu::aot
+}  // namespace xello::cpu::aot

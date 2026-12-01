@@ -1,17 +1,17 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/cpu/hir/hir_builder.h"
-#include "xmetal/cpu/hir/hir_module.h"
-#include "xmetal/cpu/hir/hir_opcodes.h"
-#include "xmetal/cpu/hir/hir_types.h"
-#include "xmetal/cpu/ppc/ppc_context.h"
-#include "xmetal/cpu/ppc/ppc_decoder.h"
-#include "xmetal/cpu/ppc/ppc_frontend.h"
-#include "xmetal/cpu/ppc/ppc_opcode.h"
-#include "xmetal/kernel/xex_module.h"
-#include "xmetal/memory/memory.h"
-#include "xmetal/vfs/virtual_file_system.h"
+#include "xello/cpu/hir/hir_builder.h"
+#include "xello/cpu/hir/hir_module.h"
+#include "xello/cpu/hir/hir_opcodes.h"
+#include "xello/cpu/hir/hir_types.h"
+#include "xello/cpu/ppc/ppc_context.h"
+#include "xello/cpu/ppc/ppc_decoder.h"
+#include "xello/cpu/ppc/ppc_frontend.h"
+#include "xello/cpu/ppc/ppc_opcode.h"
+#include "xello/kernel/xex_module.h"
+#include "xello/memory/memory.h"
+#include "xello/vfs/virtual_file_system.h"
 
 #include <algorithm>
 #include <array>
@@ -26,7 +26,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace xmetal::cpu::ppc {
+namespace xello::cpu::ppc {
 namespace {
 
 constexpr std::uint32_t k_nop = 0x60000000U;
@@ -945,11 +945,11 @@ LiveHirSweepStats SweepModuleHir(const memory::Memory& mem, const kernel::XexMod
 
 TEST_CASE("PPC live read-only retail corpus HIR-lowering and validation sweep (env-gated)",
           "[ppc][emit][live-corpus]") {
-  const char* games_dir_env = std::getenv("XMETAL_LIVE_GAMES_DIR");
-  const char* sysupdate_dir_env = std::getenv("XMETAL_LIVE_SYSTEM_UPDATE_DIR");
+  const char* games_dir_env = std::getenv("XELLO_LIVE_GAMES_DIR");
+  const char* sysupdate_dir_env = std::getenv("XELLO_LIVE_SYSTEM_UPDATE_DIR");
   if ((games_dir_env == nullptr || games_dir_env[0] == '\0') &&
       (sysupdate_dir_env == nullptr || sysupdate_dir_env[0] == '\0')) {
-    SKIP("Set XMETAL_LIVE_GAMES_DIR / XMETAL_LIVE_SYSTEM_UPDATE_DIR to run live HIR sweep");
+    SKIP("Set XELLO_LIVE_GAMES_DIR / XELLO_LIVE_SYSTEM_UPDATE_DIR to run live HIR sweep");
   }
 
   std::uint64_t total_funcs = 0U;
@@ -1024,4 +1024,4 @@ TEST_CASE("PPC live read-only retail corpus HIR-lowering and validation sweep (e
 }
 
 }  // namespace
-}  // namespace xmetal::cpu::ppc
+}  // namespace xello::cpu::ppc

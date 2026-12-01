@@ -1,7 +1,7 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/apu/spsc_ring_buffer.h"
+#include "xello/apu/spsc_ring_buffer.h"
 
 #include <atomic>
 #include <catch2/catch_approx.hpp>
@@ -12,8 +12,8 @@
 
 namespace {
 
-using xmetal::apu::AudioFrame;
-using xmetal::apu::SpscAudioRingBuffer;
+using xello::apu::AudioFrame;
+using xello::apu::SpscAudioRingBuffer;
 
 AudioFrame MakeConstantFrame(float value) {
   AudioFrame frame{};
@@ -63,11 +63,11 @@ TEST_CASE("SpscAudioRingBuffer enforces capacity cap, overruns, underruns, and s
   const float* ch0 = out.ChannelData(0U);
   CHECK(ch0[0U] < 1.0F);
   CHECK(ch0[0U] > 0.9F);
-  for (std::uint32_t i = 1U; i < xmetal::apu::underrun_fade_samples; ++i) {
+  for (std::uint32_t i = 1U; i < xello::apu::underrun_fade_samples; ++i) {
     CHECK(ch0[i] <= ch0[i - 1U]);
   }
-  CHECK(ch0[xmetal::apu::underrun_fade_samples - 1U] == Catch::Approx(0.0F).margin(1e-6F));
-  CHECK(ch0[xmetal::apu::underrun_fade_samples] == 0.0F);
+  CHECK(ch0[xello::apu::underrun_fade_samples - 1U] == Catch::Approx(0.0F).margin(1e-6F));
+  CHECK(ch0[xello::apu::underrun_fade_samples] == 0.0F);
   CHECK(ch0[255U] == 0.0F);
 
   // Second consecutive underrun outputs pure silence (no repeated fade-out click).

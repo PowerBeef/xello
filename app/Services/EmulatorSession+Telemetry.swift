@@ -1,4 +1,4 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
 import Foundation
@@ -61,7 +61,7 @@ extension EmulatorSession {
   private func refreshFrameTimesAndCaches() {
     if engine != nil {
       validFrameTimeCount = engine?.copyFrameTimes(into: &frameTimesRing) ?? 0
-      frameTimingSummary = XMetalEngineHandle.summarizeFrameTimes(
+      frameTimingSummary = XelloEngineHandle.summarizeFrameTimes(
         from: frameTimesRing,
         validCount: validFrameTimeCount
       )
@@ -70,12 +70,12 @@ extension EmulatorSession {
   }
 
   func refreshCacheFootprint() {
-    aotCacheBytesOnDisk = XMetalStoragePaths.directorySizeBytes(
-      at: XMetalStoragePaths.aotCacheDirectory
+    aotCacheBytesOnDisk = XelloStoragePaths.directorySizeBytes(
+      at: XelloStoragePaths.aotCacheDirectory
     )
     let perfShaderBytes = performanceTelemetry.shaderArchiveBytesOnDisk
-    let dirShaderBytes = XMetalStoragePaths.directorySizeBytes(
-      at: XMetalStoragePaths.shaderCacheDirectory
+    let dirShaderBytes = XelloStoragePaths.directorySizeBytes(
+      at: XelloStoragePaths.shaderCacheDirectory
     )
     shaderCacheBytesOnDisk = max(perfShaderBytes, dirShaderBytes)
   }

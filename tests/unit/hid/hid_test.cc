@@ -1,14 +1,14 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/base/clock.h"
-#include "xmetal/base/cvar.h"
-#include "xmetal/hid/gamepad_mapping.h"
-#include "xmetal/hid/gc_driver.h"
-#include "xmetal/hid/input_system.h"
-#include "xmetal/hid/keyboard_driver.h"
-#include "xmetal/hid/mac_input_system.h"
-#include "xmetal/hid/xinput_state.h"
+#include "xello/base/clock.h"
+#include "xello/base/cvar.h"
+#include "xello/hid/gamepad_mapping.h"
+#include "xello/hid/gc_driver.h"
+#include "xello/hid/input_system.h"
+#include "xello/hid/keyboard_driver.h"
+#include "xello/hid/mac_input_system.h"
+#include "xello/hid/xinput_state.h"
 
 #include <atomic>
 #include <catch2/catch_approx.hpp>
@@ -22,116 +22,116 @@
 
 namespace {
 
-using xmetal::hid::AdaptiveTriggerConfig;
-using xmetal::hid::AdaptiveTriggerMode;
-using xmetal::hid::AtomicGamepadSlot;
-using xmetal::hid::BatteryState;
-using xmetal::hid::ConnectedControllerInfo;
-using xmetal::hid::ControllerKind;
-using xmetal::hid::ControllerKindName;
-using xmetal::hid::DeadzoneMode;
-using xmetal::hid::GamepadMappingConfig;
-using xmetal::hid::GamepadSlotSnapshot;
-using xmetal::hid::GCDriverConfig;
-using xmetal::hid::GCInputDriver;
-using xmetal::hid::GuideButtonAction;
-using xmetal::hid::GuideButtonActionName;
-using xmetal::hid::HapticMotorAction;
-using xmetal::hid::HapticMotorStateMachine;
-using xmetal::hid::HapticRumbleCommand;
-using xmetal::hid::InputLatencyStats;
-using xmetal::hid::InputResult;
-using xmetal::hid::KeyboardBindings;
-using xmetal::hid::KeyboardDriver;
-using xmetal::hid::KeyboardDriverConfig;
-using xmetal::hid::MacInputConfig;
-using xmetal::hid::MacInputSystem;
-using xmetal::hid::NullInputSystem;
-using xmetal::hid::RawGamepadSample;
-using xmetal::hid::RumbleMappingConfig;
-using xmetal::hid::StickResult;
-using xmetal::hid::XInputCapabilities;
-using xmetal::hid::XInputGamepad;
-using xmetal::hid::XInputKeystroke;
-using xmetal::hid::XInputState;
-using xmetal::hid::XInputVibration;
+using xello::hid::AdaptiveTriggerConfig;
+using xello::hid::AdaptiveTriggerMode;
+using xello::hid::AtomicGamepadSlot;
+using xello::hid::BatteryState;
+using xello::hid::ConnectedControllerInfo;
+using xello::hid::ControllerKind;
+using xello::hid::ControllerKindName;
+using xello::hid::DeadzoneMode;
+using xello::hid::GamepadMappingConfig;
+using xello::hid::GamepadSlotSnapshot;
+using xello::hid::GCDriverConfig;
+using xello::hid::GCInputDriver;
+using xello::hid::GuideButtonAction;
+using xello::hid::GuideButtonActionName;
+using xello::hid::HapticMotorAction;
+using xello::hid::HapticMotorStateMachine;
+using xello::hid::HapticRumbleCommand;
+using xello::hid::InputLatencyStats;
+using xello::hid::InputResult;
+using xello::hid::KeyboardBindings;
+using xello::hid::KeyboardDriver;
+using xello::hid::KeyboardDriverConfig;
+using xello::hid::MacInputConfig;
+using xello::hid::MacInputSystem;
+using xello::hid::NullInputSystem;
+using xello::hid::RawGamepadSample;
+using xello::hid::RumbleMappingConfig;
+using xello::hid::StickResult;
+using xello::hid::XInputCapabilities;
+using xello::hid::XInputGamepad;
+using xello::hid::XInputKeystroke;
+using xello::hid::XInputState;
+using xello::hid::XInputVibration;
 
 TEST_CASE("HID deadzone curves and trigger normalization match Xbox 360 thresholds",
           "[hid][mapping]") {
   SECTION("Radial deadzone suppresses noise inside threshold and rescales cleanly to full range") {
     // Inside left stick deadzone (7849 / 32767 ~= 0.23954).
-    const StickResult inside = xmetal::hid::ApplyStickDeadzone(
-        0.15f, -0.15f, xmetal::hid::xinput_left_thumb_deadzone, DeadzoneMode::kRadial);
+    const StickResult inside = xello::hid::ApplyStickDeadzone(
+        0.15f, -0.15f, xello::hid::xinput_left_thumb_deadzone, DeadzoneMode::kRadial);
     REQUIRE(inside.x == 0);
     REQUIRE(inside.y == 0);
 
     // Exactly on threshold boundary.
-    const float exact_dz = static_cast<float>(xmetal::hid::xinput_left_thumb_deadzone) / 32767.0f;
-    const StickResult boundary = xmetal::hid::ApplyStickDeadzone(
-        exact_dz, 0.0f, xmetal::hid::xinput_left_thumb_deadzone, DeadzoneMode::kRadial);
+    const float exact_dz = static_cast<float>(xello::hid::xinput_left_thumb_deadzone) / 32767.0f;
+    const StickResult boundary = xello::hid::ApplyStickDeadzone(
+        exact_dz, 0.0f, xello::hid::xinput_left_thumb_deadzone, DeadzoneMode::kRadial);
     REQUIRE(boundary.x == 0);
     REQUIRE(boundary.y == 0);
 
     // Just outside deadzone produces small non-zero positive value.
-    const StickResult outside = xmetal::hid::ApplyStickDeadzone(
-        exact_dz + 0.05f, 0.0f, xmetal::hid::xinput_left_thumb_deadzone, DeadzoneMode::kRadial);
+    const StickResult outside = xello::hid::ApplyStickDeadzone(
+        exact_dz + 0.05f, 0.0f, xello::hid::xinput_left_thumb_deadzone, DeadzoneMode::kRadial);
     REQUIRE(outside.x > 0);
     REQUIRE(outside.y == 0);
 
     // Full positive and negative cardinal deflections saturate to exact int16 limits.
-    const StickResult full_pos = xmetal::hid::ApplyStickDeadzone(
-        1.0f, 0.0f, xmetal::hid::xinput_right_thumb_deadzone, DeadzoneMode::kRadial);
-    REQUIRE(full_pos.x == xmetal::hid::xinput_thumb_max);
+    const StickResult full_pos = xello::hid::ApplyStickDeadzone(
+        1.0f, 0.0f, xello::hid::xinput_right_thumb_deadzone, DeadzoneMode::kRadial);
+    REQUIRE(full_pos.x == xello::hid::xinput_thumb_max);
     REQUIRE(full_pos.y == 0);
 
-    const StickResult full_neg = xmetal::hid::ApplyStickDeadzone(
-        0.0f, -1.0f, xmetal::hid::xinput_right_thumb_deadzone, DeadzoneMode::kRadial);
+    const StickResult full_neg = xello::hid::ApplyStickDeadzone(
+        0.0f, -1.0f, xello::hid::xinput_right_thumb_deadzone, DeadzoneMode::kRadial);
     REQUIRE(full_neg.x == 0);
-    REQUIRE(full_neg.y == xmetal::hid::xinput_thumb_min);
+    REQUIRE(full_neg.y == xello::hid::xinput_thumb_min);
 
     // Diagonal beyond unit circle is clamped cleanly to unit circle radius.
-    const StickResult diag = xmetal::hid::ApplyStickDeadzone(
-        1.0f, 1.0f, xmetal::hid::xinput_left_thumb_deadzone, DeadzoneMode::kRadial);
+    const StickResult diag = xello::hid::ApplyStickDeadzone(
+        1.0f, 1.0f, xello::hid::xinput_left_thumb_deadzone, DeadzoneMode::kRadial);
     const double diag_mag = std::hypot(static_cast<double>(diag.x), static_cast<double>(diag.y));
     REQUIRE(diag_mag == Catch::Approx(32767.0).margin(2.0));
     REQUIRE(diag.x == diag.y);
   }
 
   SECTION("Axial deadzone filters X and Y independently") {
-    const StickResult res = xmetal::hid::ApplyStickDeadzone(
-        0.10f, 1.0f, xmetal::hid::xinput_left_thumb_deadzone, DeadzoneMode::kAxial);
+    const StickResult res = xello::hid::ApplyStickDeadzone(
+        0.10f, 1.0f, xello::hid::xinput_left_thumb_deadzone, DeadzoneMode::kAxial);
     REQUIRE(res.x == 0);
-    REQUIRE(res.y == xmetal::hid::xinput_thumb_max);
+    REQUIRE(res.y == xello::hid::xinput_thumb_max);
 
-    const StickResult neg = xmetal::hid::ApplyStickDeadzone(
-        -0.50f, -0.10f, xmetal::hid::xinput_left_thumb_deadzone, DeadzoneMode::kAxial);
+    const StickResult neg = xello::hid::ApplyStickDeadzone(
+        -0.50f, -0.10f, xello::hid::xinput_left_thumb_deadzone, DeadzoneMode::kAxial);
     REQUIRE(neg.x < 0);
     REQUIRE(neg.y == 0);
   }
 
   SECTION("DeadzoneMode::kNone and non-finite sanitization") {
-    const StickResult raw = xmetal::hid::ApplyStickDeadzone(0.5f, -0.5f, 7849, DeadzoneMode::kNone);
+    const StickResult raw = xello::hid::ApplyStickDeadzone(0.5f, -0.5f, 7849, DeadzoneMode::kNone);
     REQUIRE(raw.x == 16384);
     REQUIRE(raw.y == -16384);
 
-    const StickResult nan_res = xmetal::hid::ApplyStickDeadzone(
+    const StickResult nan_res = xello::hid::ApplyStickDeadzone(
         std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(),
-        xmetal::hid::xinput_left_thumb_deadzone, DeadzoneMode::kRadial);
+        xello::hid::xinput_left_thumb_deadzone, DeadzoneMode::kRadial);
     REQUIRE(nan_res.x == 0);
     REQUIRE(nan_res.y == 0);
   }
 
   SECTION("Trigger normalization honors XINPUT_GAMEPAD_TRIGGER_THRESHOLD = 30") {
-    REQUIRE(xmetal::hid::NormalizeTrigger(0.0f) == 0U);
-    REQUIRE(xmetal::hid::NormalizeTrigger(30.0f / 255.0f) == 0U);
-    REQUIRE(xmetal::hid::NormalizeTrigger(31.0f / 255.0f) >= 1U);
-    REQUIRE(xmetal::hid::NormalizeTrigger(0.5f) > 100U);
-    REQUIRE(xmetal::hid::NormalizeTrigger(1.0f) == 255U);
-    REQUIRE(xmetal::hid::NormalizeTrigger(1.5f) == 255U);
-    REQUIRE(xmetal::hid::NormalizeTrigger(-0.2f) == 0U);
-    REQUIRE(xmetal::hid::NormalizeTrigger(std::numeric_limits<float>::quiet_NaN()) == 0U);
-    REQUIRE(xmetal::hid::NormalizeTrigger(0.5f, 0U) == 128U);
-    REQUIRE(xmetal::hid::NormalizeTrigger(1.0f, 255U) == 0U);
+    REQUIRE(xello::hid::NormalizeTrigger(0.0f) == 0U);
+    REQUIRE(xello::hid::NormalizeTrigger(30.0f / 255.0f) == 0U);
+    REQUIRE(xello::hid::NormalizeTrigger(31.0f / 255.0f) >= 1U);
+    REQUIRE(xello::hid::NormalizeTrigger(0.5f) > 100U);
+    REQUIRE(xello::hid::NormalizeTrigger(1.0f) == 255U);
+    REQUIRE(xello::hid::NormalizeTrigger(1.5f) == 255U);
+    REQUIRE(xello::hid::NormalizeTrigger(-0.2f) == 0U);
+    REQUIRE(xello::hid::NormalizeTrigger(std::numeric_limits<float>::quiet_NaN()) == 0U);
+    REQUIRE(xello::hid::NormalizeTrigger(0.5f, 0U) == 128U);
+    REQUIRE(xello::hid::NormalizeTrigger(1.0f, 255U) == 0U);
   }
 }
 
@@ -151,59 +151,58 @@ TEST_CASE("HID button mapping supports Xbox, DualSense, Switch Pro, Elite paddle
     GamepadMappingConfig cfg{};
     cfg.nintendo_positional_layout = true;
 
-    const std::uint16_t a_out = xmetal::hid::RemapButtonsForControllerKind(
-        xmetal::hid::xinput_button_a | xmetal::hid::xinput_button_start, ControllerKind::kSwitchPro,
+    const std::uint16_t a_out = xello::hid::RemapButtonsForControllerKind(
+        xello::hid::xinput_button_a | xello::hid::xinput_button_start, ControllerKind::kSwitchPro,
         cfg);
-    REQUIRE(a_out == (xmetal::hid::xinput_button_b | xmetal::hid::xinput_button_start));
+    REQUIRE(a_out == (xello::hid::xinput_button_b | xello::hid::xinput_button_start));
 
-    const std::uint16_t bxy_out = xmetal::hid::RemapButtonsForControllerKind(
-        xmetal::hid::xinput_button_b | xmetal::hid::xinput_button_x, ControllerKind::kSwitchPro,
-        cfg);
-    REQUIRE(bxy_out == (xmetal::hid::xinput_button_a | xmetal::hid::xinput_button_y));
+    const std::uint16_t bxy_out = xello::hid::RemapButtonsForControllerKind(
+        xello::hid::xinput_button_b | xello::hid::xinput_button_x, ControllerKind::kSwitchPro, cfg);
+    REQUIRE(bxy_out == (xello::hid::xinput_button_a | xello::hid::xinput_button_y));
 
-    const std::uint16_t y_out = xmetal::hid::RemapButtonsForControllerKind(
-        xmetal::hid::xinput_button_y, ControllerKind::kSwitchPro, cfg);
-    REQUIRE(y_out == xmetal::hid::xinput_button_x);
+    const std::uint16_t y_out = xello::hid::RemapButtonsForControllerKind(
+        xello::hid::xinput_button_y, ControllerKind::kSwitchPro, cfg);
+    REQUIRE(y_out == xello::hid::xinput_button_x);
 
     cfg.nintendo_positional_layout = false;
-    REQUIRE(xmetal::hid::RemapButtonsForControllerKind(xmetal::hid::xinput_button_a,
-                                                       ControllerKind::kSwitchPro,
-                                                       cfg) == xmetal::hid::xinput_button_a);
+    REQUIRE(xello::hid::RemapButtonsForControllerKind(xello::hid::xinput_button_a,
+                                                      ControllerKind::kSwitchPro,
+                                                      cfg) == xello::hid::xinput_button_a);
   }
 
   SECTION("Xbox Elite paddles, DualSense touchpad, and Guide forwarding policy") {
     GamepadMappingConfig cfg{};
-    cfg.elite_paddle_bindings = {xmetal::hid::xinput_button_a, xmetal::hid::xinput_button_b,
-                                 xmetal::hid::xinput_button_x, xmetal::hid::xinput_button_y};
+    cfg.elite_paddle_bindings = {xello::hid::xinput_button_a, xello::hid::xinput_button_b,
+                                 xello::hid::xinput_button_x, xello::hid::xinput_button_y};
 
     RawGamepadSample xbox{};
     xbox.kind = ControllerKind::kXbox;
     xbox.elite_paddles = 0x05U;  // Paddles 1 and 3.
     xbox.guide_pressed = true;
-    xbox.buttons = xmetal::hid::xinput_button_guide;
+    xbox.buttons = xello::hid::xinput_button_guide;
     xbox.left_trigger = 1.0f;
     xbox.right_stick_x = 1.0f;
 
     // Default forward_guide_button_to_guest = false masks Guide out of guest buttons.
-    const XInputGamepad gp_no_guide = xmetal::hid::ConvertRawSampleToXInputGamepad(xbox, cfg);
-    REQUIRE(gp_no_guide.buttons == (xmetal::hid::xinput_button_a | xmetal::hid::xinput_button_x));
+    const XInputGamepad gp_no_guide = xello::hid::ConvertRawSampleToXInputGamepad(xbox, cfg);
+    REQUIRE(gp_no_guide.buttons == (xello::hid::xinput_button_a | xello::hid::xinput_button_x));
     REQUIRE(gp_no_guide.left_trigger == 255U);
-    REQUIRE(gp_no_guide.thumb_rx == xmetal::hid::xinput_thumb_max);
+    REQUIRE(gp_no_guide.thumb_rx == xello::hid::xinput_thumb_max);
 
     cfg.forward_guide_button_to_guest = true;
-    const XInputGamepad gp_with_guide = xmetal::hid::ConvertRawSampleToXInputGamepad(xbox, cfg);
-    REQUIRE((gp_with_guide.buttons & xmetal::hid::xinput_button_guide) != 0U);
+    const XInputGamepad gp_with_guide = xello::hid::ConvertRawSampleToXInputGamepad(xbox, cfg);
+    REQUIRE((gp_with_guide.buttons & xello::hid::xinput_button_guide) != 0U);
 
     RawGamepadSample ds{};
     ds.kind = ControllerKind::kDualSense;
     ds.touchpad_pressed = true;
-    const XInputGamepad ds_gp = xmetal::hid::ConvertRawSampleToXInputGamepad(ds, cfg);
-    REQUIRE((ds_gp.buttons & xmetal::hid::xinput_button_back) != 0U);
+    const XInputGamepad ds_gp = xello::hid::ConvertRawSampleToXInputGamepad(ds, cfg);
+    REQUIRE((ds_gp.buttons & xello::hid::xinput_button_back) != 0U);
   }
 
   SECTION("CVar overrides update GamepadMappingConfig and RumbleMappingConfig") {
-    xmetal::hid::EnsureHidCVarsRegistered();
-    auto& cvars = xmetal::base::CVarRegistry::Instance();
+    xello::hid::EnsureHidCVarsRegistered();
+    auto& cvars = xello::base::CVarRegistry::Instance();
 
     const auto orig_left = cvars.Get<std::int64_t>("hid.left_deadzone").value_or(7849);
     const auto orig_right = cvars.Get<std::int64_t>("hid.right_deadzone").value_or(8689);
@@ -239,41 +238,41 @@ TEST_CASE("HID button mapping supports Xbox, DualSense, Switch Pro, Elite paddle
   }
 
   SECTION("XInputButtonBitToVirtualKey covers all standard buttons") {
-    REQUIRE(xmetal::hid::XInputButtonBitToVirtualKey(xmetal::hid::xinput_button_a) ==
-            xmetal::hid::xinput_vk_pad_a);
-    REQUIRE(xmetal::hid::XInputButtonBitToVirtualKey(xmetal::hid::xinput_button_b) ==
-            xmetal::hid::xinput_vk_pad_b);
-    REQUIRE(xmetal::hid::XInputButtonBitToVirtualKey(xmetal::hid::xinput_button_x) ==
-            xmetal::hid::xinput_vk_pad_x);
-    REQUIRE(xmetal::hid::XInputButtonBitToVirtualKey(xmetal::hid::xinput_button_y) ==
-            xmetal::hid::xinput_vk_pad_y);
-    REQUIRE(xmetal::hid::XInputButtonBitToVirtualKey(xmetal::hid::xinput_button_left_shoulder) ==
-            xmetal::hid::xinput_vk_pad_lshoulder);
-    REQUIRE(xmetal::hid::XInputButtonBitToVirtualKey(xmetal::hid::xinput_button_right_shoulder) ==
-            xmetal::hid::xinput_vk_pad_rshoulder);
-    REQUIRE(xmetal::hid::XInputButtonBitToVirtualKey(xmetal::hid::xinput_button_dpad_up) ==
-            xmetal::hid::xinput_vk_pad_dpad_up);
-    REQUIRE(xmetal::hid::XInputButtonBitToVirtualKey(xmetal::hid::xinput_button_dpad_down) ==
-            xmetal::hid::xinput_vk_pad_dpad_down);
-    REQUIRE(xmetal::hid::XInputButtonBitToVirtualKey(xmetal::hid::xinput_button_dpad_left) ==
-            xmetal::hid::xinput_vk_pad_dpad_left);
-    REQUIRE(xmetal::hid::XInputButtonBitToVirtualKey(xmetal::hid::xinput_button_dpad_right) ==
-            xmetal::hid::xinput_vk_pad_dpad_right);
-    REQUIRE(xmetal::hid::XInputButtonBitToVirtualKey(xmetal::hid::xinput_button_start) ==
-            xmetal::hid::xinput_vk_pad_start);
-    REQUIRE(xmetal::hid::XInputButtonBitToVirtualKey(xmetal::hid::xinput_button_back) ==
-            xmetal::hid::xinput_vk_pad_back);
-    REQUIRE(xmetal::hid::XInputButtonBitToVirtualKey(xmetal::hid::xinput_button_left_thumb) ==
-            xmetal::hid::xinput_vk_pad_lthumb_press);
-    REQUIRE(xmetal::hid::XInputButtonBitToVirtualKey(xmetal::hid::xinput_button_right_thumb) ==
-            xmetal::hid::xinput_vk_pad_rthumb_press);
-    REQUIRE(xmetal::hid::XInputButtonBitToVirtualKey(xmetal::hid::xinput_button_guide) == 0U);
+    REQUIRE(xello::hid::XInputButtonBitToVirtualKey(xello::hid::xinput_button_a) ==
+            xello::hid::xinput_vk_pad_a);
+    REQUIRE(xello::hid::XInputButtonBitToVirtualKey(xello::hid::xinput_button_b) ==
+            xello::hid::xinput_vk_pad_b);
+    REQUIRE(xello::hid::XInputButtonBitToVirtualKey(xello::hid::xinput_button_x) ==
+            xello::hid::xinput_vk_pad_x);
+    REQUIRE(xello::hid::XInputButtonBitToVirtualKey(xello::hid::xinput_button_y) ==
+            xello::hid::xinput_vk_pad_y);
+    REQUIRE(xello::hid::XInputButtonBitToVirtualKey(xello::hid::xinput_button_left_shoulder) ==
+            xello::hid::xinput_vk_pad_lshoulder);
+    REQUIRE(xello::hid::XInputButtonBitToVirtualKey(xello::hid::xinput_button_right_shoulder) ==
+            xello::hid::xinput_vk_pad_rshoulder);
+    REQUIRE(xello::hid::XInputButtonBitToVirtualKey(xello::hid::xinput_button_dpad_up) ==
+            xello::hid::xinput_vk_pad_dpad_up);
+    REQUIRE(xello::hid::XInputButtonBitToVirtualKey(xello::hid::xinput_button_dpad_down) ==
+            xello::hid::xinput_vk_pad_dpad_down);
+    REQUIRE(xello::hid::XInputButtonBitToVirtualKey(xello::hid::xinput_button_dpad_left) ==
+            xello::hid::xinput_vk_pad_dpad_left);
+    REQUIRE(xello::hid::XInputButtonBitToVirtualKey(xello::hid::xinput_button_dpad_right) ==
+            xello::hid::xinput_vk_pad_dpad_right);
+    REQUIRE(xello::hid::XInputButtonBitToVirtualKey(xello::hid::xinput_button_start) ==
+            xello::hid::xinput_vk_pad_start);
+    REQUIRE(xello::hid::XInputButtonBitToVirtualKey(xello::hid::xinput_button_back) ==
+            xello::hid::xinput_vk_pad_back);
+    REQUIRE(xello::hid::XInputButtonBitToVirtualKey(xello::hid::xinput_button_left_thumb) ==
+            xello::hid::xinput_vk_pad_lthumb_press);
+    REQUIRE(xello::hid::XInputButtonBitToVirtualKey(xello::hid::xinput_button_right_thumb) ==
+            xello::hid::xinput_vk_pad_rthumb_press);
+    REQUIRE(xello::hid::XInputButtonBitToVirtualKey(xello::hid::xinput_button_guide) == 0U);
   }
 }
 
 TEST_CASE("HID dual-motor rumble math and CoreHaptics continuous pattern validation",
           "[hid][rumble]") {
-  const HapticRumbleCommand silent = xmetal::hid::MapXInputVibrationToHaptics(XInputVibration{});
+  const HapticRumbleCommand silent = xello::hid::MapXInputVibrationToHaptics(XInputVibration{});
   REQUIRE_FALSE(silent.active);
   REQUIRE(silent.left_heavy_intensity == 0.0f);
   REQUIRE(silent.right_light_intensity == 0.0f);
@@ -281,7 +280,7 @@ TEST_CASE("HID dual-motor rumble math and CoreHaptics continuous pattern validat
   REQUIRE(silent.right_sharpness == Catch::Approx(0.85f));
 
   const HapticRumbleCommand full =
-      xmetal::hid::MapXInputVibrationToHaptics(XInputVibration{65535U, 32768U});
+      xello::hid::MapXInputVibrationToHaptics(XInputVibration{65535U, 32768U});
   REQUIRE(full.active);
   REQUIRE(full.left_heavy_intensity == Catch::Approx(1.0f));
   REQUIRE(full.right_light_intensity == Catch::Approx(0.5f).margin(0.001f));
@@ -293,7 +292,7 @@ TEST_CASE("HID dual-motor rumble math and CoreHaptics continuous pattern validat
   trigger_cfg.synthesize_impulse_triggers = true;
   trigger_cfg.impulse_trigger_scale = 0.5f;
   const HapticRumbleCommand with_triggers =
-      xmetal::hid::MapXInputVibrationToHaptics(XInputVibration{65535U, 65535U}, trigger_cfg);
+      xello::hid::MapXInputVibrationToHaptics(XInputVibration{65535U, 65535U}, trigger_cfg);
   REQUIRE(with_triggers.left_heavy_intensity == Catch::Approx(0.8f));
   REQUIRE(with_triggers.right_light_intensity == Catch::Approx(0.8f));
   REQUIRE(with_triggers.left_trigger_intensity == Catch::Approx(0.4f));
@@ -302,7 +301,7 @@ TEST_CASE("HID dual-motor rumble math and CoreHaptics continuous pattern validat
   RumbleMappingConfig disabled_cfg{};
   disabled_cfg.enabled = false;
   const HapticRumbleCommand muted =
-      xmetal::hid::MapXInputVibrationToHaptics(XInputVibration{65535U, 65535U}, disabled_cfg);
+      xello::hid::MapXInputVibrationToHaptics(XInputVibration{65535U, 65535U}, disabled_cfg);
   REQUIRE_FALSE(muted.active);
   REQUIRE(muted.left_heavy_intensity == 0.0f);
   REQUIRE(muted.right_light_intensity == 0.0f);
@@ -383,7 +382,7 @@ TEST_CASE("AtomicGamepadSlot is tear-free and achieves sub-millisecond multi-thr
   REQUIRE(slot.Kind() == ControllerKind::kUnknown);
 
   XInputGamepad gp{};
-  gp.buttons = xmetal::hid::xinput_button_a;
+  gp.buttons = xello::hid::xinput_button_a;
   gp.thumb_lx = 12345;
   REQUIRE(slot.Publish(gp, true, false, ControllerKind::kXbox, 1000U));
   REQUIRE(slot.IsConnected());
@@ -428,7 +427,7 @@ TEST_CASE("AtomicGamepadSlot is tear-free and achieves sub-millisecond multi-thr
   };
 
   (void)slot.Publish(make_coherent_gamepad(1U), true, false, ControllerKind::kXbox,
-                     xmetal::base::QueryHostUptimeNs());
+                     xello::base::QueryHostUptimeNs());
 
   std::thread producer([&]() {
     while (!start_flag.load(std::memory_order_acquire)) {
@@ -436,7 +435,7 @@ TEST_CASE("AtomicGamepadSlot is tear-free and achieves sub-millisecond multi-thr
     }
     for (std::uint32_t seq = 2U; seq <= producer_iterations; ++seq) {
       (void)slot.Publish(make_coherent_gamepad(seq), true, (seq & 1U) != 0U, ControllerKind::kXbox,
-                         xmetal::base::QueryHostUptimeNs());
+                         xello::base::QueryHostUptimeNs());
     }
     producer_done.store(true, std::memory_order_release);
   });
@@ -448,9 +447,9 @@ TEST_CASE("AtomicGamepadSlot is tear-free and achieves sub-millisecond multi-thr
   std::uint32_t last_packet = 0U;
 
   for (std::uint32_t i = 0U; i < consumer_polls; ++i) {
-    const std::uint64_t t0 = xmetal::base::QueryHostUptimeNs();
+    const std::uint64_t t0 = xello::base::QueryHostUptimeNs();
     const GamepadSlotSnapshot snap = slot.ReadSnapshot();
-    const std::uint64_t t1 = xmetal::base::QueryHostUptimeNs();
+    const std::uint64_t t1 = xello::base::QueryHostUptimeNs();
     const std::uint64_t dt = (t1 >= t0) ? (t1 - t0) : 0U;
     total_poll_ns += dt;
     if (dt > max_poll_ns) {
@@ -505,90 +504,90 @@ TEST_CASE("KeyboardDriver maps keys to XInput state, diagonal sticks, keystrokes
   driver.SetKeystrokeCallback([&](const XInputKeystroke& ks) { emitted_keystrokes.push_back(ks); });
 
   SECTION("WASD left stick, diagonal normalization, and opposing-axis cancellation") {
-    REQUIRE(driver.SetKeyState(xmetal::hid::mac_vk_w, true));
-    REQUIRE_FALSE(driver.SetKeyState(xmetal::hid::mac_vk_w, true));  // No-op repeat.
-    REQUIRE(driver.IsKeyPressed(xmetal::hid::mac_vk_w));
+    REQUIRE(driver.SetKeyState(xello::hid::mac_vk_w, true));
+    REQUIRE_FALSE(driver.SetKeyState(xello::hid::mac_vk_w, true));  // No-op repeat.
+    REQUIRE(driver.IsKeyPressed(xello::hid::mac_vk_w));
 
     XInputState st{};
     std::uint64_t ts = 0U;
     REQUIRE(driver.GetState(&st, &ts) == InputResult::kSuccess);
     REQUIRE(ts > 0U);
     REQUIRE(st.gamepad.thumb_lx == 0);
-    REQUIRE(st.gamepad.thumb_ly == xmetal::hid::xinput_thumb_max);
+    REQUIRE(st.gamepad.thumb_ly == xello::hid::xinput_thumb_max);
 
     // Diagonal W + D -> normalized to unit circle (~23170, ~23170).
-    REQUIRE(driver.SetKeyState(xmetal::hid::mac_vk_d, true));
+    REQUIRE(driver.SetKeyState(xello::hid::mac_vk_d, true));
     REQUIRE(driver.GetState(&st) == InputResult::kSuccess);
     REQUIRE(st.gamepad.thumb_lx == Catch::Approx(23170).margin(2));
     REQUIRE(st.gamepad.thumb_ly == Catch::Approx(23170).margin(2));
 
     // Pressing S cancels W -> Y returns to 0 while D remains +max.
-    REQUIRE(driver.SetKeyState(xmetal::hid::mac_vk_s, true));
+    REQUIRE(driver.SetKeyState(xello::hid::mac_vk_s, true));
     REQUIRE(driver.GetState(&st) == InputResult::kSuccess);
-    REQUIRE(st.gamepad.thumb_lx == xmetal::hid::xinput_thumb_max);
+    REQUIRE(st.gamepad.thumb_lx == xello::hid::xinput_thumb_max);
     REQUIRE(st.gamepad.thumb_ly == 0);
 
     // IJKL right stick + A left stick + all D-Pad arrows.
-    REQUIRE(driver.SetKeyState(xmetal::hid::mac_vk_a, true));
-    REQUIRE(driver.SetKeyState(xmetal::hid::mac_vk_d, false));
-    REQUIRE(driver.SetKeyState(xmetal::hid::mac_vk_j, true));
-    REQUIRE(driver.SetKeyState(xmetal::hid::mac_vk_k, true));
+    REQUIRE(driver.SetKeyState(xello::hid::mac_vk_a, true));
+    REQUIRE(driver.SetKeyState(xello::hid::mac_vk_d, false));
+    REQUIRE(driver.SetKeyState(xello::hid::mac_vk_j, true));
+    REQUIRE(driver.SetKeyState(xello::hid::mac_vk_k, true));
     REQUIRE(driver.GetState(&st) == InputResult::kSuccess);
-    REQUIRE(st.gamepad.thumb_lx == xmetal::hid::xinput_thumb_min);
+    REQUIRE(st.gamepad.thumb_lx == xello::hid::xinput_thumb_min);
     REQUIRE(st.gamepad.thumb_rx < -20000);
     REQUIRE(st.gamepad.thumb_ry < -20000);
 
-    REQUIRE(driver.SetKeyState(xmetal::hid::mac_vk_j, false));
-    REQUIRE(driver.SetKeyState(xmetal::hid::mac_vk_k, false));
-    REQUIRE(driver.SetKeyState(xmetal::hid::mac_vk_l, true));
-    REQUIRE(driver.SetKeyState(xmetal::hid::mac_vk_i, true));
-    REQUIRE(driver.SetKeyState(xmetal::hid::mac_vk_down_arrow, true));
-    REQUIRE(driver.SetKeyState(xmetal::hid::mac_vk_left_arrow, true));
+    REQUIRE(driver.SetKeyState(xello::hid::mac_vk_j, false));
+    REQUIRE(driver.SetKeyState(xello::hid::mac_vk_k, false));
+    REQUIRE(driver.SetKeyState(xello::hid::mac_vk_l, true));
+    REQUIRE(driver.SetKeyState(xello::hid::mac_vk_i, true));
+    REQUIRE(driver.SetKeyState(xello::hid::mac_vk_down_arrow, true));
+    REQUIRE(driver.SetKeyState(xello::hid::mac_vk_left_arrow, true));
     REQUIRE(driver.GetState(&st) == InputResult::kSuccess);
     REQUIRE(st.gamepad.thumb_rx > 20000);
     REQUIRE(st.gamepad.thumb_ry > 20000);
-    REQUIRE((st.gamepad.buttons & xmetal::hid::xinput_button_dpad_down) != 0U);
-    REQUIRE((st.gamepad.buttons & xmetal::hid::xinput_button_dpad_left) != 0U);
+    REQUIRE((st.gamepad.buttons & xello::hid::xinput_button_dpad_down) != 0U);
+    REQUIRE((st.gamepad.buttons & xello::hid::xinput_button_dpad_left) != 0U);
   }
 
   SECTION("Face buttons, alt bindings, arrows, shoulders, triggers, start/back, and Guide") {
     // Space and Z both bind to A; releasing Space while Z held preserves A.
-    REQUIRE(driver.SetKeyState(xmetal::hid::mac_vk_space, true));
-    REQUIRE(driver.SetKeyState(xmetal::hid::mac_vk_z, true));
-    REQUIRE(driver.SetKeyState(xmetal::hid::mac_vk_space, false));
+    REQUIRE(driver.SetKeyState(xello::hid::mac_vk_space, true));
+    REQUIRE(driver.SetKeyState(xello::hid::mac_vk_z, true));
+    REQUIRE(driver.SetKeyState(xello::hid::mac_vk_space, false));
 
-    REQUIRE(driver.SetKeyState(xmetal::hid::mac_vk_x, true));
-    REQUIRE(driver.SetKeyState(xmetal::hid::mac_vk_c, true));
-    REQUIRE(driver.SetKeyState(xmetal::hid::mac_vk_v, true));
-    REQUIRE(driver.SetKeyState(xmetal::hid::mac_vk_q, true));
-    REQUIRE(driver.SetKeyState(xmetal::hid::mac_vk_e, true));
-    REQUIRE(driver.SetKeyState(xmetal::hid::mac_vk_1, true));
-    REQUIRE(driver.SetKeyState(xmetal::hid::mac_vk_3, true));
-    REQUIRE(driver.SetKeyState(xmetal::hid::mac_vk_return, true));
-    REQUIRE(driver.SetKeyState(xmetal::hid::mac_vk_tab, true));
-    REQUIRE(driver.SetKeyState(xmetal::hid::mac_vk_up_arrow, true));
-    REQUIRE(driver.SetKeyState(xmetal::hid::mac_vk_right_arrow, true));
-    REQUIRE(driver.SetKeyState(xmetal::hid::mac_vk_left_control, true));
-    REQUIRE(driver.SetKeyState(xmetal::hid::mac_vk_r, true));
+    REQUIRE(driver.SetKeyState(xello::hid::mac_vk_x, true));
+    REQUIRE(driver.SetKeyState(xello::hid::mac_vk_c, true));
+    REQUIRE(driver.SetKeyState(xello::hid::mac_vk_v, true));
+    REQUIRE(driver.SetKeyState(xello::hid::mac_vk_q, true));
+    REQUIRE(driver.SetKeyState(xello::hid::mac_vk_e, true));
+    REQUIRE(driver.SetKeyState(xello::hid::mac_vk_1, true));
+    REQUIRE(driver.SetKeyState(xello::hid::mac_vk_3, true));
+    REQUIRE(driver.SetKeyState(xello::hid::mac_vk_return, true));
+    REQUIRE(driver.SetKeyState(xello::hid::mac_vk_tab, true));
+    REQUIRE(driver.SetKeyState(xello::hid::mac_vk_up_arrow, true));
+    REQUIRE(driver.SetKeyState(xello::hid::mac_vk_right_arrow, true));
+    REQUIRE(driver.SetKeyState(xello::hid::mac_vk_left_control, true));
+    REQUIRE(driver.SetKeyState(xello::hid::mac_vk_r, true));
 
     XInputState st{};
     REQUIRE(driver.GetState(&st) == InputResult::kSuccess);
     const std::uint16_t expected_buttons =
-        xmetal::hid::xinput_button_a | xmetal::hid::xinput_button_b | xmetal::hid::xinput_button_x |
-        xmetal::hid::xinput_button_y | xmetal::hid::xinput_button_left_shoulder |
-        xmetal::hid::xinput_button_right_shoulder | xmetal::hid::xinput_button_start |
-        xmetal::hid::xinput_button_back | xmetal::hid::xinput_button_dpad_up |
-        xmetal::hid::xinput_button_dpad_right | xmetal::hid::xinput_button_left_thumb |
-        xmetal::hid::xinput_button_right_thumb;
+        xello::hid::xinput_button_a | xello::hid::xinput_button_b | xello::hid::xinput_button_x |
+        xello::hid::xinput_button_y | xello::hid::xinput_button_left_shoulder |
+        xello::hid::xinput_button_right_shoulder | xello::hid::xinput_button_start |
+        xello::hid::xinput_button_back | xello::hid::xinput_button_dpad_up |
+        xello::hid::xinput_button_dpad_right | xello::hid::xinput_button_left_thumb |
+        xello::hid::xinput_button_right_thumb;
     REQUIRE(st.gamepad.buttons == expected_buttons);
     REQUIRE(st.gamepad.left_trigger == 255U);
     REQUIRE(st.gamepad.right_trigger == 255U);
     REQUIRE_FALSE(emitted_keystrokes.empty());
 
     // Escape triggers Guide callback edge (press + release).
-    REQUIRE(driver.SetKeyState(xmetal::hid::mac_vk_escape, true));
+    REQUIRE(driver.SetKeyState(xello::hid::mac_vk_escape, true));
     REQUIRE(driver.IsGuidePressed());
-    REQUIRE(driver.SetKeyState(xmetal::hid::mac_vk_escape, false));
+    REQUIRE(driver.SetKeyState(xello::hid::mac_vk_escape, false));
     REQUIRE_FALSE(driver.IsGuidePressed());
     REQUIRE(guide_events.size() == 2U);
     REQUIRE(guide_events[0U] == std::pair<std::uint32_t, bool>{0U, true});
@@ -605,7 +604,7 @@ TEST_CASE("KeyboardDriver maps keys to XInput state, diagonal sticks, keystrokes
     REQUIRE(driver.HandleGCKeyCode(44, true));  // GCKeyCodeSpacebar -> A.
     XInputState st{};
     REQUIRE(driver.GetState(&st) == InputResult::kSuccess);
-    REQUIRE((st.gamepad.buttons & xmetal::hid::xinput_button_a) != 0U);
+    REQUIRE((st.gamepad.buttons & xello::hid::xinput_button_a) != 0U);
     REQUIRE(driver.HandleGCKeyCode(44, false));
     REQUIRE_FALSE(driver.HandleGCKeyCode(99999, true));
 
@@ -616,15 +615,15 @@ TEST_CASE("KeyboardDriver maps keys to XInput state, diagonal sticks, keystrokes
     REQUIRE(driver.GetState(nullptr) == InputResult::kInvalidParameter);
 
     // Real AppKit NSEvent keyDown, keyUp, and flagsChanged routing.
-    REQUIRE(driver.DispatchSyntheticAppKitKeyEventForTesting(xmetal::hid::mac_vk_c, true));
+    REQUIRE(driver.DispatchSyntheticAppKitKeyEventForTesting(xello::hid::mac_vk_c, true));
     REQUIRE(driver.GetState(&st) == InputResult::kSuccess);
-    REQUIRE((st.gamepad.buttons & xmetal::hid::xinput_button_x) != 0U);
-    REQUIRE(driver.DispatchSyntheticAppKitKeyEventForTesting(xmetal::hid::mac_vk_c, false));
+    REQUIRE((st.gamepad.buttons & xello::hid::xinput_button_x) != 0U);
+    REQUIRE(driver.DispatchSyntheticAppKitKeyEventForTesting(xello::hid::mac_vk_c, false));
 
     REQUIRE(driver.DispatchSyntheticAppKitFlagsEventForTesting(true, true));
     REQUIRE(driver.GetState(&st) == InputResult::kSuccess);
     REQUIRE(st.gamepad.left_trigger == 255U);
-    REQUIRE((st.gamepad.buttons & xmetal::hid::xinput_button_left_thumb) != 0U);
+    REQUIRE((st.gamepad.buttons & xello::hid::xinput_button_left_thumb) != 0U);
     REQUIRE(driver.DispatchSyntheticAppKitFlagsEventForTesting(false, false));
 
     // GCKeyboard / AppKit monitor lifecycle init & teardown.
@@ -637,11 +636,11 @@ TEST_CASE("KeyboardDriver maps keys to XInput state, diagonal sticks, keystrokes
 
     // Custom binding and SampleCurrentState.
     KeyboardBindings custom = driver.GetBindings();
-    custom.button_y = xmetal::hid::mac_vk_2;
+    custom.button_y = xello::hid::mac_vk_2;
     driver.SetBindings(custom);
-    REQUIRE(driver.GetBindings().button_y == xmetal::hid::mac_vk_2);
-    REQUIRE(driver.SetKeyState(xmetal::hid::mac_vk_2, true));
-    REQUIRE((driver.SampleCurrentState().buttons & xmetal::hid::xinput_button_y) != 0U);
+    REQUIRE(driver.GetBindings().button_y == xello::hid::mac_vk_2);
+    REQUIRE(driver.SetKeyState(xello::hid::mac_vk_2, true));
+    REQUIRE((driver.SampleCurrentState().buttons & xello::hid::xinput_button_y) != 0U);
 
     GamepadMappingConfig map_cfg = driver.GetMappingConfig();
     map_cfg.forward_guide_button_to_guest = true;
@@ -739,16 +738,16 @@ TEST_CASE("GCInputDriver initializes live on macOS 27 and handles Guide settings
     XInputState st{};
     XInputCapabilities caps{};
     REQUIRE(driver.GetState(0U, nullptr) == InputResult::kInvalidParameter);
-    REQUIRE(driver.GetState(xmetal::hid::max_input_users, &st) == InputResult::kDeviceNotConnected);
+    REQUIRE(driver.GetState(xello::hid::max_input_users, &st) == InputResult::kDeviceNotConnected);
     REQUIRE(driver.GetCapabilities(0U, 0U, nullptr) == InputResult::kInvalidParameter);
     REQUIRE(driver.GetCapabilities(0U, 0x8000U, &caps) == InputResult::kInvalidParameter);
-    REQUIRE(driver.GetCapabilities(xmetal::hid::max_input_users, 0U, &caps) ==
+    REQUIRE(driver.GetCapabilities(xello::hid::max_input_users, 0U, &caps) ==
             InputResult::kDeviceNotConnected);
-    REQUIRE(driver.SetVibration(xmetal::hid::max_input_users, XInputVibration{1000U, 2000U}) ==
+    REQUIRE(driver.SetVibration(xello::hid::max_input_users, XInputVibration{1000U, 2000U}) ==
             InputResult::kDeviceNotConnected);
-    REQUIRE(driver.SetImpulseTriggerVibration(xmetal::hid::max_input_users, 0.5f, 0.5f) ==
+    REQUIRE(driver.SetImpulseTriggerVibration(xello::hid::max_input_users, 0.5f, 0.5f) ==
             InputResult::kDeviceNotConnected);
-    REQUIRE(driver.SetDualSenseAdaptiveTrigger(xmetal::hid::max_input_users, false,
+    REQUIRE(driver.SetDualSenseAdaptiveTrigger(xello::hid::max_input_users, false,
                                                AdaptiveTriggerConfig{}) ==
             InputResult::kDeviceNotConnected);
     if (!driver.IsControllerConnected(3U)) {
@@ -769,9 +768,9 @@ TEST_CASE("GCInputDriver initializes live on macOS 27 and handles Guide settings
     REQUIRE_FALSE(driver.TriggerSyntheticHapticsResetForTesting(9U, false));
     REQUIRE(driver.QuerySyntheticHapticsMetricsForTesting(9U).dynamic_updates == 0U);
     driver.TriggerGuideButtonForTesting(9U, true);
-    REQUIRE(driver.GetLastVibration(xmetal::hid::max_input_users) == XInputVibration{});
-    REQUIRE_FALSE(driver.IsControllerConnected(xmetal::hid::max_input_users));
-    REQUIRE_FALSE(driver.GetControllerInfo(xmetal::hid::max_input_users).connected);
+    REQUIRE(driver.GetLastVibration(xello::hid::max_input_users) == XInputVibration{});
+    REQUIRE_FALSE(driver.IsControllerConnected(xello::hid::max_input_users));
+    REQUIRE_FALSE(driver.GetControllerInfo(xello::hid::max_input_users).connected);
   }
 
   SECTION("End-to-end GameController snapshot attach, poll, capabilities, rumble, Guide & detach") {
@@ -800,9 +799,9 @@ TEST_CASE("GCInputDriver initializes live on macOS 27 and handles Guide settings
 
     RawGamepadSample sample{};
     sample.kind = ControllerKind::kXbox;
-    sample.buttons = xmetal::hid::xinput_button_a | xmetal::hid::xinput_button_right_shoulder |
-                     xmetal::hid::xinput_button_dpad_up | xmetal::hid::xinput_button_dpad_right |
-                     xmetal::hid::xinput_button_start;
+    sample.buttons = xello::hid::xinput_button_a | xello::hid::xinput_button_right_shoulder |
+                     xello::hid::xinput_button_dpad_up | xello::hid::xinput_button_dpad_right |
+                     xello::hid::xinput_button_start;
     sample.left_stick_x = 1.0f;
     sample.left_stick_y = 0.0f;
     sample.right_stick_x = 0.0f;
@@ -816,8 +815,8 @@ TEST_CASE("GCInputDriver initializes live on macOS 27 and handles Guide settings
     REQUIRE(driver.GetState(u_slot, &polled, &ts) == InputResult::kSuccess);
     REQUIRE(ts > 0U);
     REQUIRE(polled.gamepad.buttons == sample.buttons);
-    REQUIRE(polled.gamepad.thumb_lx == xmetal::hid::xinput_thumb_max);
-    REQUIRE(polled.gamepad.thumb_ry == xmetal::hid::xinput_thumb_min);
+    REQUIRE(polled.gamepad.thumb_lx == xello::hid::xinput_thumb_max);
+    REQUIRE(polled.gamepad.thumb_ry == xello::hid::xinput_thumb_min);
     REQUIRE(polled.gamepad.left_trigger > 100U);
     REQUIRE(polled.gamepad.right_trigger == 255U);
 
@@ -825,19 +824,19 @@ TEST_CASE("GCInputDriver initializes live on macOS 27 and handles Guide settings
     // Down/Left, Guide).
     RawGamepadSample sample2{};
     sample2.kind = ControllerKind::kXbox;
-    sample2.buttons = xmetal::hid::xinput_button_b | xmetal::hid::xinput_button_x |
-                      xmetal::hid::xinput_button_y | xmetal::hid::xinput_button_left_shoulder |
-                      xmetal::hid::xinput_button_back | xmetal::hid::xinput_button_left_thumb |
-                      xmetal::hid::xinput_button_right_thumb |
-                      xmetal::hid::xinput_button_dpad_down | xmetal::hid::xinput_button_dpad_left;
+    sample2.buttons = xello::hid::xinput_button_b | xello::hid::xinput_button_x |
+                      xello::hid::xinput_button_y | xello::hid::xinput_button_left_shoulder |
+                      xello::hid::xinput_button_back | xello::hid::xinput_button_left_thumb |
+                      xello::hid::xinput_button_right_thumb | xello::hid::xinput_button_dpad_down |
+                      xello::hid::xinput_button_dpad_left;
     sample2.guide_pressed = true;
     REQUIRE(driver.UpdateSyntheticSnapshotForTesting(u_slot, sample2));
     REQUIRE(driver.GetState(u_slot, &polled) == InputResult::kSuccess);
-    REQUIRE((polled.gamepad.buttons & xmetal::hid::xinput_button_b) != 0U);
-    REQUIRE((polled.gamepad.buttons & xmetal::hid::xinput_button_dpad_down) != 0U);
+    REQUIRE((polled.gamepad.buttons & xello::hid::xinput_button_b) != 0U);
+    REQUIRE((polled.gamepad.buttons & xello::hid::xinput_button_dpad_down) != 0U);
     sample2.guide_pressed = false;
     REQUIRE(driver.UpdateSyntheticSnapshotForTesting(u_slot, sample2));
-    REQUIRE_FALSE(driver.UpdateSyntheticSnapshotForTesting(xmetal::hid::max_input_users, sample2));
+    REQUIRE_FALSE(driver.UpdateSyntheticSnapshotForTesting(xello::hid::max_input_users, sample2));
 
     // Also exercise live NSNotificationCenter connect/disconnect + valueChangedHandler +
     // pressedChangedHandler + settingsDidChangeHandler lifecycle.
@@ -845,10 +844,10 @@ TEST_CASE("GCInputDriver initializes live on macOS 27 and handles Guide settings
     guide_events.clear();
 
     XInputCapabilities caps{};
-    REQUIRE(driver.GetCapabilities(u_slot, xmetal::hid::xinput_flag_gamepad, &caps) ==
+    REQUIRE(driver.GetCapabilities(u_slot, xello::hid::xinput_flag_gamepad, &caps) ==
             InputResult::kSuccess);
-    REQUIRE(caps.type == xmetal::hid::xinput_devtype_gamepad);
-    REQUIRE(caps.gamepad.buttons == xmetal::hid::xinput_button_standard_mask);
+    REQUIRE(caps.type == xello::hid::xinput_devtype_gamepad);
+    REQUIRE(caps.gamepad.buttons == xello::hid::xinput_button_standard_mask);
 
     // Rumble dispatches cleanly even on controllers without haptics hardware.
     const XInputVibration vib{40000U, 20000U};
@@ -869,9 +868,9 @@ TEST_CASE("GCInputDriver initializes live on macOS 27 and handles Guide settings
     // dispatch, continuous CHHapticDynamicParameter updates without stop/restart stutter,
     // resetHandler recovery, and single-handle blending fallback.
     REQUIRE(driver.AttachSyntheticHapticsForTesting(u_slot, true, true));
-    REQUIRE(driver.GetCapabilities(u_slot, xmetal::hid::xinput_flag_gamepad, &caps) ==
+    REQUIRE(driver.GetCapabilities(u_slot, xello::hid::xinput_flag_gamepad, &caps) ==
             InputResult::kSuccess);
-    REQUIRE((caps.flags & xmetal::hid::xinput_caps_ffb_supported) != 0U);
+    REQUIRE((caps.flags & xello::hid::xinput_caps_ffb_supported) != 0U);
 
     REQUIRE(driver.SetVibration(u_slot, XInputVibration{65535U, 32768U}) == InputResult::kSuccess);
     auto hmetrics = driver.QuerySyntheticHapticsMetricsForTesting(u_slot);
@@ -938,7 +937,7 @@ TEST_CASE("GCInputDriver initializes live on macOS 27 and handles Guide settings
 
     // Fill remaining slots up to max_input_users (4) and verify 5th attach is rejected.
     std::vector<std::uint32_t> extra_slots;
-    while (driver.ConnectedCount() < xmetal::hid::max_input_users) {
+    while (driver.ConnectedCount() < xello::hid::max_input_users) {
       const std::int32_t extra = driver.AttachSyntheticSnapshotControllerForTesting();
       REQUIRE(extra >= 0);
       extra_slots.push_back(static_cast<std::uint32_t>(extra));
@@ -994,24 +993,24 @@ TEST_CASE("MacInputSystem integrates GameController, keyboard fallback, keystrok
       input.SetGuideButtonCallback(
           [&](std::uint32_t idx, bool pressed) { guide_events.emplace_back(idx, pressed); });
 
-      REQUIRE(input.SetKeyState(xmetal::hid::mac_vk_space, true));
-      REQUIRE(input.SetKeyState(xmetal::hid::mac_vk_w, true));
+      REQUIRE(input.SetKeyState(xello::hid::mac_vk_space, true));
+      REQUIRE(input.SetKeyState(xello::hid::mac_vk_w, true));
 
       XInputState st{};
       REQUIRE(input.GetState(0U, &st) == InputResult::kSuccess);
-      REQUIRE((st.gamepad.buttons & xmetal::hid::xinput_button_a) != 0U);
-      REQUIRE(st.gamepad.thumb_ly == xmetal::hid::xinput_thumb_max);
+      REQUIRE((st.gamepad.buttons & xello::hid::xinput_button_a) != 0U);
+      REQUIRE(st.gamepad.thumb_ly == xello::hid::xinput_thumb_max);
 
       // Auto-generated keystroke from keyboard button press.
       XInputKeystroke ks{};
       REQUIRE(input.GetKeystroke(0U, 0U, &ks) == InputResult::kSuccess);
-      REQUIRE(ks.virtual_key == xmetal::hid::xinput_vk_pad_a);
-      REQUIRE(ks.flags == xmetal::hid::xinput_keystroke_keydown);
+      REQUIRE(ks.virtual_key == xello::hid::xinput_vk_pad_a);
+      REQUIRE(ks.flags == xello::hid::xinput_keystroke_keydown);
       REQUIRE(input.GetKeystroke(0U, 0U, &ks) == InputResult::kEmpty);
 
       // Capabilities & SetState succeed cleanly on keyboard fallback.
       XInputCapabilities caps{};
-      REQUIRE(input.GetCapabilities(0U, xmetal::hid::xinput_flag_gamepad, &caps) ==
+      REQUIRE(input.GetCapabilities(0U, xello::hid::xinput_flag_gamepad, &caps) ==
               InputResult::kSuccess);
       REQUIRE(caps.flags == 0U);
 
@@ -1020,8 +1019,8 @@ TEST_CASE("MacInputSystem integrates GameController, keyboard fallback, keystrok
       REQUIRE(input.GetLastVibration(0U) == vib);
 
       // Escape triggers unified Guide callback.
-      REQUIRE(input.SetKeyState(xmetal::hid::mac_vk_escape, true));
-      REQUIRE(input.SetKeyState(xmetal::hid::mac_vk_escape, false));
+      REQUIRE(input.SetKeyState(xello::hid::mac_vk_escape, true));
+      REQUIRE(input.SetKeyState(xello::hid::mac_vk_escape, false));
       REQUIRE(guide_events.size() == 2U);
 
       input.ResetKeyboardState();
@@ -1042,24 +1041,24 @@ TEST_CASE("MacInputSystem integrates GameController, keyboard fallback, keystrok
 
   SECTION("Physical controller takes priority over keyboard fallback on slot 0") {
     if (!has_physical_slot0) {
-      REQUIRE(input.SetKeyState(xmetal::hid::mac_vk_x, true));  // Keyboard B pressed.
+      REQUIRE(input.SetKeyState(xello::hid::mac_vk_x, true));  // Keyboard B pressed.
       const std::int32_t slot = input.gc_driver().AttachSyntheticSnapshotControllerForTesting();
       REQUIRE(slot == 0);
 
       RawGamepadSample phys{};
       phys.kind = ControllerKind::kXbox;
-      phys.buttons = xmetal::hid::xinput_button_y;
+      phys.buttons = xello::hid::xinput_button_y;
       REQUIRE(input.gc_driver().UpdateSyntheticSnapshotForTesting(0U, phys));
 
       XInputState st{};
       REQUIRE(input.GetState(0U, &st) == InputResult::kSuccess);
       // Physical Y wins; keyboard B is suppressed while physical occupies slot 0.
-      REQUIRE(st.gamepad.buttons == xmetal::hid::xinput_button_y);
+      REQUIRE(st.gamepad.buttons == xello::hid::xinput_button_y);
       REQUIRE(input.GetControllerInfo(0U).kind == ControllerKind::kXbox);
 
       // Physical slot 0 vibration, capabilities, and Guide callback routing.
       XInputCapabilities phys_caps{};
-      REQUIRE(input.GetCapabilities(0U, xmetal::hid::xinput_flag_gamepad, &phys_caps) ==
+      REQUIRE(input.GetCapabilities(0U, xello::hid::xinput_flag_gamepad, &phys_caps) ==
               InputResult::kSuccess);
       const XInputVibration phys_vib{11111U, 22222U};
       REQUIRE(input.SetState(0U, phys_vib) == InputResult::kSuccess);
@@ -1079,14 +1078,14 @@ TEST_CASE("MacInputSystem integrates GameController, keyboard fallback, keystrok
 
       // After physical detach, slot 0 falls back seamlessly to keyboard again.
       REQUIRE(input.GetState(0U, &st) == InputResult::kSuccess);
-      REQUIRE((st.gamepad.buttons & xmetal::hid::xinput_button_b) != 0U);
+      REQUIRE((st.gamepad.buttons & xello::hid::xinput_button_b) != 0U);
       input.ResetKeyboardState();
     }
   }
 
   SECTION("Virtual state override, keystroke queue, latency telemetry, and Guide queries") {
     XInputGamepad virt{};
-    virt.buttons = xmetal::hid::xinput_button_start;
+    virt.buttons = xello::hid::xinput_button_start;
     virt.thumb_rx = -16000;
     input.SetVirtualState(2U, virt);
     REQUIRE(input.IsUserConnected(2U));
@@ -1098,18 +1097,18 @@ TEST_CASE("MacInputSystem integrates GameController, keyboard fallback, keystrok
 
     XInputCapabilities caps{};
     REQUIRE(input.GetCapabilities(2U, 0U, &caps) == InputResult::kSuccess);
-    REQUIRE((caps.flags & xmetal::hid::xinput_caps_ffb_supported) != 0U);
+    REQUIRE((caps.flags & xello::hid::xinput_caps_ffb_supported) != 0U);
     REQUIRE(input.SetState(2U, XInputVibration{5000U, 6000U}) == InputResult::kSuccess);
 
     XInputKeystroke ks{};
-    REQUIRE(input.GetKeystroke(xmetal::hid::user_index_any, 0U, &ks) == InputResult::kSuccess);
+    REQUIRE(input.GetKeystroke(xello::hid::user_index_any, 0U, &ks) == InputResult::kSuccess);
     REQUIRE(ks.user_index == 2U);
-    REQUIRE(ks.virtual_key == xmetal::hid::xinput_vk_pad_start);
+    REQUIRE(ks.virtual_key == xello::hid::xinput_vk_pad_start);
 
     XInputKeystroke manual{};
     manual.user_index = 2U;
-    manual.virtual_key = xmetal::hid::xinput_vk_pad_y;
-    manual.flags = xmetal::hid::xinput_keystroke_keydown;
+    manual.virtual_key = xello::hid::xinput_vk_pad_y;
+    manual.flags = xello::hid::xinput_keystroke_keydown;
     input.PushKeystroke(manual);
     REQUIRE(input.GetKeystroke(2U, 0U, &ks) == InputResult::kSuccess);
     REQUIRE(ks == manual);
@@ -1134,8 +1133,8 @@ TEST_CASE("MacInputSystem integrates GameController, keyboard fallback, keystrok
     for (std::uint16_t k = 0U; k < 135U; ++k) {
       XInputKeystroke filler{};
       filler.user_index = 2U;
-      filler.virtual_key = xmetal::hid::xinput_vk_pad_a;
-      filler.flags = xmetal::hid::xinput_keystroke_keydown;
+      filler.virtual_key = xello::hid::xinput_vk_pad_a;
+      filler.flags = xello::hid::xinput_keystroke_keydown;
       input.PushKeystroke(filler);
     }
     while (input.GetKeystroke(2U, 0U, &ks) == InputResult::kSuccess) {
@@ -1173,7 +1172,7 @@ TEST_CASE("MacInputSystem integrates GameController, keyboard fallback, keystrok
     REQUIRE_FALSE(input.IsUserConnected(2U));
     if (!has_physical_slot0) {
       input.SetKeyboardFallbackEnabled(false);
-      REQUIRE(input.GetKeystroke(xmetal::hid::user_index_any, 0U, &ks) ==
+      REQUIRE(input.GetKeystroke(xello::hid::user_index_any, 0U, &ks) ==
               InputResult::kDeviceNotConnected);
       input.SetKeyboardFallbackEnabled(true);
     }
@@ -1184,7 +1183,7 @@ TEST_CASE("MacInputSystem integrates GameController, keyboard fallback, keystrok
 }
 
 TEST_CASE("HID ModuleName and NullInputSystem backwards compatibility", "[hid][null]") {
-  REQUIRE(xmetal::hid::ModuleName() == "xmetal-hid");
+  REQUIRE(xello::hid::ModuleName() == "xello-hid");
 
   NullInputSystem null_hid;
   REQUIRE(null_hid.Initialize());
@@ -1194,7 +1193,7 @@ TEST_CASE("HID ModuleName and NullInputSystem backwards compatibility", "[hid][n
   REQUIRE_FALSE(null_hid.IsUserConnected(1U));
 
   XInputGamepad gp{};
-  gp.buttons = xmetal::hid::xinput_button_a;
+  gp.buttons = xello::hid::xinput_button_a;
   null_hid.SetVirtualState(0U, gp);
 
   XInputState st{};
@@ -1207,16 +1206,16 @@ TEST_CASE("HID ModuleName and NullInputSystem backwards compatibility", "[hid][n
 
   XInputCapabilities caps{};
   REQUIRE(null_hid.GetCapabilities(0U, 0U, &caps) == InputResult::kSuccess);
-  REQUIRE(caps.type == xmetal::hid::xinput_devtype_gamepad);
+  REQUIRE(caps.type == xello::hid::xinput_devtype_gamepad);
 
   XInputKeystroke ks{};
   ks.user_index = 0U;
-  ks.virtual_key = xmetal::hid::xinput_vk_pad_a;
-  ks.flags = xmetal::hid::xinput_keystroke_keydown;
+  ks.virtual_key = xello::hid::xinput_vk_pad_a;
+  ks.flags = xello::hid::xinput_keystroke_keydown;
   null_hid.PushVirtualKeystroke(ks);
 
   XInputKeystroke out_ks{};
-  REQUIRE(null_hid.GetKeystroke(xmetal::hid::user_index_any, 0U, &out_ks) == InputResult::kSuccess);
+  REQUIRE(null_hid.GetKeystroke(xello::hid::user_index_any, 0U, &out_ks) == InputResult::kSuccess);
   REQUIRE(out_ks == ks);
   REQUIRE(null_hid.GetKeystroke(0U, 0U, &out_ks) == InputResult::kEmpty);
 

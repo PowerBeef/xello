@@ -1,22 +1,22 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/base/bit_ops.h"
-#include "xmetal/base/endian.h"
-#include "xmetal/gpu/common/command_processor.h"
-#include "xmetal/gpu/common/pm4.h"
-#include "xmetal/gpu/common/registers.h"
-#include "xmetal/gpu/metal4/metal4_barrier_tracker.h"
-#include "xmetal/gpu/metal4/metal4_context.h"
-#include "xmetal/gpu/metal4/metal4_graphics_system.h"
-#include "xmetal/gpu/metal4/pipeline_cache.h"
-#include "xmetal/gpu/ucode/msl4_emitter.h"
-#include "xmetal/gpu/ucode/ucode.h"
-#include "xmetal/gpu/ucode/ucode_decoder.h"
-#include "xmetal/kernel/xex_headers.h"
-#include "xmetal/memory/memory.h"
-#include "xmetal/memory/mmio.h"
-#include "xmetal/runtime/emulator.h"
+#include "xello/base/bit_ops.h"
+#include "xello/base/endian.h"
+#include "xello/gpu/common/command_processor.h"
+#include "xello/gpu/common/pm4.h"
+#include "xello/gpu/common/registers.h"
+#include "xello/gpu/metal4/metal4_barrier_tracker.h"
+#include "xello/gpu/metal4/metal4_context.h"
+#include "xello/gpu/metal4/metal4_graphics_system.h"
+#include "xello/gpu/metal4/pipeline_cache.h"
+#include "xello/gpu/ucode/msl4_emitter.h"
+#include "xello/gpu/ucode/ucode.h"
+#include "xello/gpu/ucode/ucode_decoder.h"
+#include "xello/kernel/xex_headers.h"
+#include "xello/memory/memory.h"
+#include "xello/memory/mmio.h"
+#include "xello/runtime/emulator.h"
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -45,14 +45,14 @@
 
 namespace {
 
-using xmetal::base::AlignUp;
-using xmetal::base::StoreBigEndian;
-using xmetal::base::StoreLittleEndian;
-using namespace xmetal::gpu;
-using namespace xmetal::gpu::metal4;
-namespace ucode = xmetal::gpu::ucode;
-namespace kernel = xmetal::kernel;
-namespace runtime = xmetal::runtime;
+using xello::base::AlignUp;
+using xello::base::StoreBigEndian;
+using xello::base::StoreLittleEndian;
+using namespace xello::gpu;
+using namespace xello::gpu::metal4;
+namespace ucode = xello::gpu::ucode;
+namespace kernel = xello::kernel;
+namespace runtime = xello::runtime;
 
 // Thread-local malloc counter via macOS system malloc_logger to prove 0 heap/Obj-C allocations
 // on the active thread inside steady-state draw submission.
@@ -95,13 +95,13 @@ struct ScopedThreadAllocCounter {
 };
 
 // Guard for live GPU tests: skips cleanly only if running inside a restricted Seatbelt sandbox
-// without IOGPU access (unless XMETAL_REQUIRE_GPU=1 forces a hard assertion).
+// without IOGPU access (unless XELLO_REQUIRE_GPU=1 forces a hard assertion).
 bool RequireLiveMetal4Device() {
   const auto caps = ProbeMetal4Capabilities();
   if (!caps.has_device) {
-    const char* req = std::getenv("XMETAL_REQUIRE_GPU");
+    const char* req = std::getenv("XELLO_REQUIRE_GPU");
     if (req != nullptr && std::string_view(req) == "1") {
-      FAIL("XMETAL_REQUIRE_GPU=1 set, but MTLCreateSystemDefaultDevice() returned nil.");
+      FAIL("XELLO_REQUIRE_GPU=1 set, but MTLCreateSystemDefaultDevice() returned nil.");
     }
     return false;
   }
@@ -507,7 +507,7 @@ std::vector<std::byte> BuildMinimalXex2(std::vector<std::byte> pe,
 
   align_hdr(4U);
   const auto pe_name_off = static_cast<std::uint32_t>(hdr.size());
-  constexpr std::string_view k_pe_name = "xmetal_tri.exe";
+  constexpr std::string_view k_pe_name = "xello_tri.exe";
   const auto pe_name_sz =
       AlignUp<std::uint32_t>(static_cast<std::uint32_t>(4U + k_pe_name.size() + 1U), 4U);
   (void)append_zeros(pe_name_sz);
@@ -674,7 +674,7 @@ TEST_CASE("Metal4Context zero-copy guest RAM, triple-buffered allocators, and MT
     SKIP("Metal GPU device unavailable in sandboxed environment.");
   }
 
-  xmetal::memory::Memory memory;
+  xello::memory::Memory memory;
   REQUIRE(memory.Initialize());
 
   Metal4Context ctx;
@@ -682,7 +682,7 @@ TEST_CASE("Metal4Context zero-copy guest RAM, triple-buffered allocators, and MT
   REQUIRE(ctx.IsInitialized());
   CHECK(ctx.Capabilities().MeetsMinimumFloor());
   CHECK(ctx.HasGuestRamBuffer());
-  CHECK(ctx.GuestRamSizeBytes() == xmetal::memory::physical_ram_size);
+  CHECK(ctx.GuestRamSizeBytes() == xello::memory::physical_ram_size);
   CHECK(ctx.GuestRamCpuPointer() == memory.physical_ram_backing_rw());
   CHECK(ctx.GuestRamGpuAddress() != 0U);
   CHECK(ctx.TextureViewPoolCapacity() >= 256U);
@@ -737,7 +737,7 @@ TEST_CASE("Metal4Context zero-copy guest RAM, triple-buffered allocators, and MT
 
   // Frame capture API wiring check (writes actual .gputrace when METAL_CAPTURE_ENABLED=1).
   const auto trace_path =
-      std::filesystem::temp_directory_path() / "xmetal_unit_test_capture.gputrace";
+      std::filesystem::temp_directory_path() / "xello_unit_test_capture.gputrace";
   ctx.ConfigureFrameCapture(6U, trace_path);
   REQUIRE(ctx.BeginFrame());
   const std::uint64_t cap_fence = ctx.EndAndCommitFrame();
@@ -758,13 +758,13 @@ TEST_CASE("PipelineCache MTL4Compiler cold unspecialized PSO < 8 ms & async spec
     SKIP("Metal GPU device unavailable in sandboxed environment.");
   }
 
-  xmetal::memory::Memory memory;
+  xello::memory::Memory memory;
   REQUIRE(memory.Initialize());
   Metal4Context ctx;
   REQUIRE(ctx.Initialize(&memory));
 
   const auto archive_path =
-      std::filesystem::temp_directory_path() / "xmetal_phase4_test_archive.mtl4a";
+      std::filesystem::temp_directory_path() / "xello_phase4_test_archive.mtl4a";
   {
     std::error_code ec;
     std::filesystem::remove(archive_path, ec);
@@ -888,7 +888,7 @@ TEST_CASE("Metal4GraphicsSystem steady-state draw overhead < 1.5 us/draw and 0 h
     SKIP("Metal GPU device unavailable in sandboxed environment.");
   }
 
-  xmetal::memory::Memory memory;
+  xello::memory::Memory memory;
   REQUIRE(memory.Initialize());
 
   Metal4GraphicsConfig cfg{};
@@ -1110,7 +1110,7 @@ TEST_CASE("Full E2E 3D triangle: PPC64 JIT -> Kernel Vd* -> PM4 -> UCODE -> MSL 
   constexpr std::uint32_t k_fence_phys = 0x00060010U;
   constexpr std::uint32_t k_fence_sentinel = 0xCAFEBABEU;
   constexpr std::uint32_t k_cp_rb_wptr_mmio =
-      xmetal::memory::xenos_gpu_mmio_base + (RegIndex(Register::kCpRbWptr) * 4U);
+      xello::memory::xenos_gpu_mmio_base + (RegIndex(Register::kCpRbWptr) * 4U);
   constexpr std::uint32_t k_guest_observed_fence_va = k_e2e_data_va + 0x00U;
 
   // Build real Xenos VS + PS microcode streams.
@@ -1403,7 +1403,7 @@ TEST_CASE("Metal4Context, PipelineCache & Metal4GraphicsSystem full state matrix
     SKIP("Metal GPU device unavailable in sandboxed environment.");
   }
 
-  xmetal::memory::Memory memory;
+  xello::memory::Memory memory;
   REQUIRE(memory.Initialize());
 
   // 2. Metal4Context without guest memory + re-init + Config/IsCaptureActive/WaitForFence(0).
@@ -1427,7 +1427,7 @@ TEST_CASE("Metal4Context, PipelineCache & Metal4GraphicsSystem full state matrix
     // RegisterMsl4Shader, VS-only, base-PSO cache hit, interpolator mismatch re-emit,
     // blend/formats.
     const auto bogus_archive =
-        std::filesystem::temp_directory_path() / "xmetal_corrupt_archive_test.mtl4a";
+        std::filesystem::temp_directory_path() / "xello_corrupt_archive_test.mtl4a";
     {
       std::ofstream out(bogus_archive, std::ios::binary);
       out << "NOT_A_VALID_MTL4_ARCHIVE";

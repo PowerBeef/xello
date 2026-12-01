@@ -18,9 +18,9 @@ AllowShortLoopsOnASingleLine: false
 SortIncludes: CaseSensitive
 IncludeBlocks: Regroup
 IncludeCategories:
-  - Regex: '^"xmetal/'
+  - Regex: '^"xello/'
     Priority: 1
-  - Regex: '^<xmetal/'
+  - Regex: '^<xello/'
     Priority: 2
   - Regex: '^"'
     Priority: 3

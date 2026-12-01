@@ -1,19 +1,19 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/base/clock.h"
-#include "xmetal/hid/input_system.h"
-#include "xmetal/hid/xinput_state.h"
-#include "xmetal/kernel/hle_abi.h"
-#include "xmetal/kernel/kernel_state.h"
-#include "xmetal/kernel/xam.h"
+#include "xello/base/clock.h"
+#include "xello/hid/input_system.h"
+#include "xello/hid/xinput_state.h"
+#include "xello/kernel/hle_abi.h"
+#include "xello/kernel/kernel_state.h"
+#include "xello/kernel/xam.h"
 
 #include "xam_internal.h"
 
 #include <cstddef>
 #include <cstdint>
 
-namespace xmetal::kernel::xam {
+namespace xello::kernel::xam {
 
 namespace {
 
@@ -318,4 +318,4 @@ std::size_t RegisterXamInputExports(KernelState& ks) {
   return 10U;
 }
 
-}  // namespace xmetal::kernel::xam
+}  // namespace xello::kernel::xam

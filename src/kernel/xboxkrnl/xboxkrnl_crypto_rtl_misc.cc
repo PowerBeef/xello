@@ -1,16 +1,16 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/base/bit_ops.h"
-#include "xmetal/base/clock.h"
-#include "xmetal/base/endian.h"
-#include "xmetal/base/logging.h"
-#include "xmetal/kernel/export_resolver.h"
-#include "xmetal/kernel/hle_abi.h"
-#include "xmetal/kernel/xboxkrnl.h"
-#include "xmetal/kernel/xex_headers.h"
-#include "xmetal/kernel/xex_module.h"
-#include "xmetal/memory/memory.h"
+#include "xello/base/bit_ops.h"
+#include "xello/base/clock.h"
+#include "xello/base/endian.h"
+#include "xello/base/logging.h"
+#include "xello/kernel/export_resolver.h"
+#include "xello/kernel/hle_abi.h"
+#include "xello/kernel/xboxkrnl.h"
+#include "xello/kernel/xex_headers.h"
+#include "xello/kernel/xex_module.h"
+#include "xello/memory/memory.h"
 
 #include "xboxkrnl_internal.h"
 
@@ -30,7 +30,7 @@
 #include <string_view>
 #include <vector>
 
-namespace xmetal::kernel::xboxkrnl {
+namespace xello::kernel::xboxkrnl {
 
 namespace {
 
@@ -840,7 +840,7 @@ void ExRegisterThreadNotification(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 
 void HalReturnToFirmware(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t routine = ArgU32(ctx, 0U);
-  XMETAL_LOG_INFO(base::LogCategory::kKernel, "Guest HalReturnToFirmware(routine={})", routine);
+  XELLO_LOG_INFO(base::LogCategory::kKernel, "Guest HalReturnToFirmware(routine={})", routine);
   ks.RequestTitleTermination(routine);
   ReturnU32(ctx, 0U);
 }
@@ -874,20 +874,20 @@ void DbgPrint(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     while (!formatted.empty() && (formatted.back() == '\n' || formatted.back() == '\r')) {
       formatted.pop_back();
     }
-    XMETAL_LOG_INFO(base::LogCategory::kKernel, "[Guest DbgPrint] {}", formatted);
+    XELLO_LOG_INFO(base::LogCategory::kKernel, "[Guest DbgPrint] {}", formatted);
   }
   ReturnStatus(ctx, x_status_success);
 }
 
 void DbgBreakPoint(KernelState& /*ks*/, cpu::ppc::PPCContext& ctx) {
-  XMETAL_LOG_WARN(base::LogCategory::kKernel, "Guest DbgBreakPoint() triggered");
+  XELLO_LOG_WARN(base::LogCategory::kKernel, "Guest DbgBreakPoint() triggered");
   ReturnU32(ctx, 0U);
 }
 
 void DbgBreakPointWithStatus(KernelState& /*ks*/, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t status = ArgU32(ctx, 0U);
-  XMETAL_LOG_WARN(base::LogCategory::kKernel, "Guest DbgBreakPointWithStatus(0x{:08X}) triggered",
-                  status);
+  XELLO_LOG_WARN(base::LogCategory::kKernel, "Guest DbgBreakPointWithStatus(0x{:08X}) triggered",
+                 status);
   ReturnU32(ctx, 0U);
 }
 
@@ -1957,7 +1957,7 @@ void RtlRaiseException(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   if (mem != nullptr && mem->IsInitialized() && record_ptr != 0U) {
     code = mem->Read<std::uint32_t>(record_ptr);
   }
-  XMETAL_LOG_WARN(base::LogCategory::kKernel, "Guest RtlRaiseException(code=0x{:08X})", code);
+  XELLO_LOG_WARN(base::LogCategory::kKernel, "Guest RtlRaiseException(code=0x{:08X})", code);
   ReturnU32(ctx, 0U);
 }
 
@@ -2095,4 +2095,4 @@ void XeKeysConsoleSignatureVerification(KernelState& /*ks*/, cpu::ppc::PPCContex
   ReturnBool(ctx, true);
 }
 
-}  // namespace xmetal::kernel::xboxkrnl
+}  // namespace xello::kernel::xboxkrnl

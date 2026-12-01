@@ -1,24 +1,24 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/base/clock.h"
-#include "xmetal/base/endian.h"
-#include "xmetal/cpu/a64/a64_backend.h"
-#include "xmetal/cpu/ppc/ppc_fpscr.h"
-#include "xmetal/kernel/hle_abi.h"
-#include "xmetal/kernel/kernel_state.h"
-#include "xmetal/kernel/object_table.h"
-#include "xmetal/kernel/xevent.h"
-#include "xmetal/kernel/xfile.h"
-#include "xmetal/kernel/xmutant.h"
-#include "xmetal/kernel/xnotify_listener.h"
-#include "xmetal/kernel/xobject.h"
-#include "xmetal/kernel/xsemaphore.h"
-#include "xmetal/kernel/xthread.h"
-#include "xmetal/kernel/xtimer.h"
-#include "xmetal/memory/memory.h"
-#include "xmetal/vfs/host_path_device.h"
-#include "xmetal/vfs/virtual_file_system.h"
+#include "xello/base/clock.h"
+#include "xello/base/endian.h"
+#include "xello/cpu/a64/a64_backend.h"
+#include "xello/cpu/ppc/ppc_fpscr.h"
+#include "xello/kernel/hle_abi.h"
+#include "xello/kernel/kernel_state.h"
+#include "xello/kernel/object_table.h"
+#include "xello/kernel/xevent.h"
+#include "xello/kernel/xfile.h"
+#include "xello/kernel/xmutant.h"
+#include "xello/kernel/xnotify_listener.h"
+#include "xello/kernel/xobject.h"
+#include "xello/kernel/xsemaphore.h"
+#include "xello/kernel/xthread.h"
+#include "xello/kernel/xtimer.h"
+#include "xello/memory/memory.h"
+#include "xello/vfs/host_path_device.h"
+#include "xello/vfs/virtual_file_system.h"
 
 #include <array>
 #include <atomic>
@@ -37,7 +37,7 @@
 
 namespace {
 
-using namespace xmetal::kernel;
+using namespace xello::kernel;
 
 // Minimal PPC64 instruction encoders for live MAP_JIT tests.
 constexpr std::uint32_t PpcLwz(std::uint32_t rd, std::uint32_t ra, std::int16_t d) noexcept {
@@ -77,7 +77,7 @@ constexpr std::uint32_t ppc_bctrl = 0x4E800421U;
 constexpr std::uint32_t ppc_blr = 0x4E800020U;
 constexpr std::uint32_t ppc_sc = 0x44000002U;
 
-void WriteGuestCode(xmetal::memory::Memory& mem, std::uint32_t base_addr,
+void WriteGuestCode(xello::memory::Memory& mem, std::uint32_t base_addr,
                     std::span<const std::uint32_t> words) {
   for (std::size_t i = 0U; i < words.size(); ++i) {
     mem.Write<std::uint32_t>(base_addr + static_cast<std::uint32_t>(i * 4U), words[i]);
@@ -113,7 +113,7 @@ struct JitTestReport {
 
 JitTestReport* g_jit_test_report = nullptr;
 
-void TestKernelReportShim(KernelState& /*ks*/, xmetal::cpu::ppc::PPCContext& ctx) {
+void TestKernelReportShim(KernelState& /*ks*/, xello::cpu::ppc::PPCContext& ctx) {
   const std::uint32_t param = ArgU32(ctx, 0U);
   const std::uint32_t kpcr_self = ArgU32(ctx, 1U);
   const std::uint32_t tls_val = ArgU32(ctx, 2U);
@@ -124,14 +124,14 @@ void TestKernelReportShim(KernelState& /*ks*/, xmetal::cpu::ppc::PPCContext& ctx
     g_jit_test_report->calls.fetch_add(1U, std::memory_order_relaxed);
 
     // Verify ARM64 FPCR has DN=1 and traps=0 (PPCFPSCR::InitHost invariant active).
-    const std::uint64_t fpcr = xmetal::cpu::ppc::PPCFPSCR::ReadHostFpcr();
-    if ((fpcr & xmetal::cpu::ppc::arm64_fpcr_dn_bit) != 0ULL &&
-        (fpcr & xmetal::cpu::ppc::arm64_fpcr_trap_mask) == 0ULL) {
+    const std::uint64_t fpcr = xello::cpu::ppc::PPCFPSCR::ReadHostFpcr();
+    if ((fpcr & xello::cpu::ppc::arm64_fpcr_dn_bit) != 0ULL &&
+        (fpcr & xello::cpu::ppc::arm64_fpcr_trap_mask) == 0ULL) {
       g_jit_test_report->fpcr_valid_calls.fetch_add(1U, std::memory_order_relaxed);
     }
 
     // Deliberately dirty host FPCR before returning to verify GuestToHostThunk re-initializes it.
-    xmetal::cpu::ppc::PPCFPSCR::WriteHostFpcr(fpcr & ~xmetal::cpu::ppc::arm64_fpcr_dn_bit);
+    xello::cpu::ppc::PPCFPSCR::WriteHostFpcr(fpcr & ~xello::cpu::ppc::arm64_fpcr_dn_bit);
 
     if (XThread* cur = XThread::GetCurrentThread(); cur != nullptr) {
       if (cur->thread_id() == tid && cur->kpcr_guest_addr() == kpcr_self) {
@@ -151,7 +151,7 @@ void TestKernelReportShim(KernelState& /*ks*/, xmetal::cpu::ppc::PPCContext& ctx
   ReturnU32(ctx, checksum);
 }
 
-void SimpleAddShim(KernelState& /*ks*/, xmetal::cpu::ppc::PPCContext& ctx) {
+void SimpleAddShim(KernelState& /*ks*/, xello::cpu::ppc::PPCContext& ctx) {
   const std::uint32_t a = ArgU32(ctx, 0U);
   const std::uint32_t b = ArgU32(ctx, 1U);
   ReturnU32(ctx, a + b);
@@ -515,9 +515,9 @@ TEST_CASE("XSemaphore count bounds and concurrent signaling", "[kernel][core][xs
 
 TEST_CASE("XTimer one-shot, periodic firing, cancellation, and live JIT DPC callback",
           "[kernel][core][xtimer]") {
-  xmetal::memory::Memory mem;
+  xello::memory::Memory mem;
   REQUIRE(mem.Initialize());
-  xmetal::cpu::a64::A64Backend backend;
+  xello::cpu::a64::A64Backend backend;
   REQUIRE(backend.Initialize(&mem));
 
   KernelState ks;
@@ -562,7 +562,7 @@ TEST_CASE("XTimer one-shot, periodic firing, cancellation, and live JIT DPC call
   //   stw  r6, 4(r3)        ; write [context + 4] = KPCR.dpc_active
   //   blr
   constexpr std::uint32_t dpc_code_addr = 0x82004000U;
-  REQUIRE(mem.AllocateAt(dpc_code_addr, 0x4000U, xmetal::memory::PageAccess::kExecuteReadWrite));
+  REQUIRE(mem.AllocateAt(dpc_code_addr, 0x4000U, xello::memory::PageAccess::kExecuteReadWrite));
   const std::array<std::uint32_t, 5> dpc_code = {
       PpcLwz(6U, 13U, 0x150), PpcAdd(7U, 4U, 5U), PpcStw(7U, 3U, 0), PpcStw(6U, 3U, 4), ppc_blr,
   };
@@ -590,7 +590,7 @@ TEST_CASE("XTimer one-shot, periodic firing, cancellation, and live JIT DPC call
   // Also test absolute FILETIME due time in the past (fires immediately).
   auto abs_timer = MakeObject<XTimer>(&ks);
   REQUIRE(abs_timer->Initialize(TimerType::kNotificationTimer));
-  const auto past_ft = static_cast<std::int64_t>(xmetal::base::QueryGuestSystemTime() - 10'000ULL);
+  const auto past_ft = static_cast<std::int64_t>(xello::base::QueryGuestSystemTime() - 10'000ULL);
   (void)abs_timer->SetTimer(past_ft, 0U);
   CHECK(abs_timer->Wait(2'000'000'000ULL) == x_status_wait_0);
 
@@ -605,39 +605,39 @@ TEST_CASE("XTimer one-shot, periodic firing, cancellation, and live JIT DPC call
 // ============================================================================
 
 TEST_CASE("XFile VFS read/write/seek/truncate/QueryInfo round-trip", "[kernel][core][xfile]") {
-  CHECK(VfsStatusToNtStatus(xmetal::vfs::VfsStatus::kSuccess) == x_status_success);
-  CHECK(VfsStatusToNtStatus(xmetal::vfs::VfsStatus::kNotFound) == x_status_no_such_file);
-  CHECK(VfsStatusToNtStatus(xmetal::vfs::VfsStatus::kReadOnly) == x_status_access_denied);
-  CHECK(VfsStatusToNtStatus(xmetal::vfs::VfsStatus::kOutOfRange) == x_status_end_of_file);
-  CHECK(VfsStatusToNtStatus(xmetal::vfs::VfsStatus::kClosed) == x_status_invalid_handle);
-  CHECK(VfsStatusToNtStatus(xmetal::vfs::VfsStatus::kNotSupported) == x_status_not_implemented);
-  CHECK(VfsStatusToNtStatus(xmetal::vfs::VfsStatus::kAlreadyExists) ==
+  CHECK(VfsStatusToNtStatus(xello::vfs::VfsStatus::kSuccess) == x_status_success);
+  CHECK(VfsStatusToNtStatus(xello::vfs::VfsStatus::kNotFound) == x_status_no_such_file);
+  CHECK(VfsStatusToNtStatus(xello::vfs::VfsStatus::kReadOnly) == x_status_access_denied);
+  CHECK(VfsStatusToNtStatus(xello::vfs::VfsStatus::kOutOfRange) == x_status_end_of_file);
+  CHECK(VfsStatusToNtStatus(xello::vfs::VfsStatus::kClosed) == x_status_invalid_handle);
+  CHECK(VfsStatusToNtStatus(xello::vfs::VfsStatus::kNotSupported) == x_status_not_implemented);
+  CHECK(VfsStatusToNtStatus(xello::vfs::VfsStatus::kAlreadyExists) ==
         x_status_object_name_collision);
-  CHECK(VfsStatusToNtStatus(xmetal::vfs::VfsStatus::kInvalidPath) == x_status_invalid_parameter);
-  CHECK(VfsStatusToNtStatus(xmetal::vfs::VfsStatus::kIoError) == x_status_unsuccessful);
+  CHECK(VfsStatusToNtStatus(xello::vfs::VfsStatus::kInvalidPath) == x_status_invalid_parameter);
+  CHECK(VfsStatusToNtStatus(xello::vfs::VfsStatus::kIoError) == x_status_unsuccessful);
 
   const std::filesystem::path temp_dir =
-      std::filesystem::temp_directory_path() / "xmetal_kernel_xfile_test";
+      std::filesystem::temp_directory_path() / "xello_kernel_xfile_test";
   std::filesystem::remove_all(temp_dir);
   std::filesystem::create_directories(temp_dir);
 
-  xmetal::vfs::VirtualFileSystem vfs;
-  auto host_dev = std::make_unique<xmetal::vfs::HostPathDevice>(R"(\Device\Harddisk0\Cache)",
-                                                                temp_dir, /*read_only=*/false);
-  REQUIRE(vfs.MountDevice(std::move(host_dev)) == xmetal::vfs::VfsStatus::kSuccess);
+  xello::vfs::VirtualFileSystem vfs;
+  auto host_dev = std::make_unique<xello::vfs::HostPathDevice>(R"(\Device\Harddisk0\Cache)",
+                                                               temp_dir, /*read_only=*/false);
+  REQUIRE(vfs.MountDevice(std::move(host_dev)) == xello::vfs::VfsStatus::kSuccess);
   REQUIRE(vfs.RegisterSymbolicLink("cache:", R"(\Device\Harddisk0\Cache)"));
 
-  xmetal::vfs::VfsEntry* root = vfs.ResolvePath("cache:\\");
+  xello::vfs::VfsEntry* root = vfs.ResolvePath("cache:\\");
   REQUIRE(root != nullptr);
 
-  xmetal::vfs::VfsEntry* file_entry = nullptr;
-  REQUIRE(root->CreateEntry("save.bin", xmetal::vfs::VfsAttributes::kNormal, &file_entry) ==
-          xmetal::vfs::VfsStatus::kSuccess);
+  xello::vfs::VfsEntry* file_entry = nullptr;
+  REQUIRE(root->CreateEntry("save.bin", xello::vfs::VfsAttributes::kNormal, &file_entry) ==
+          xello::vfs::VfsStatus::kSuccess);
   REQUIRE(file_entry != nullptr);
 
-  std::unique_ptr<xmetal::vfs::VfsFile> vfs_file;
-  REQUIRE(file_entry->Open(xmetal::vfs::VfsFileAccess::kReadWrite, &vfs_file) ==
-          xmetal::vfs::VfsStatus::kSuccess);
+  std::unique_ptr<xello::vfs::VfsFile> vfs_file;
+  REQUIRE(file_entry->Open(xello::vfs::VfsFileAccess::kReadWrite, &vfs_file) ==
+          xello::vfs::VfsStatus::kSuccess);
 
   KernelState ks;
   REQUIRE(ks.Initialize(KernelConfig{.vfs = &vfs}));
@@ -655,7 +655,7 @@ TEST_CASE("XFile VFS read/write/seek/truncate/QueryInfo round-trip", "[kernel][c
   REQUIRE(ks.object_table().AddHandle(xfile, &file_handle) == x_status_success);
 
   // Sync write advances file position.
-  const std::string payload = "X-Metal Xbox 360 Kernel XFile Payload";
+  const std::string payload = "Xello Xbox 360 Kernel XFile Payload";
   std::size_t written = 0U;
   REQUIRE(xfile->Write(std::as_bytes(std::span<const char>(payload.data(), payload.size())),
                        std::nullopt, &written) == x_status_success);
@@ -686,15 +686,15 @@ TEST_CASE("XFile VFS read/write/seek/truncate/QueryInfo round-trip", "[kernel][c
   CHECK(read_back == payload);
 
   // Explicit byte offset read & SetLength truncation.
-  std::string slice(7U, '\0');
+  std::string slice(5U, '\0');
   REQUIRE(xfile->Read(std::as_writable_bytes(std::span<char>(slice.data(), slice.size())), 0ULL,
                       &bytes_read) == x_status_success);
-  CHECK(slice == "X-Metal");
+  CHECK(slice == "Xello");
 
-  REQUIRE(xfile->SetLength(7U) == x_status_success);
-  CHECK(xfile->position() <= 7U);
+  REQUIRE(xfile->SetLength(5U) == x_status_success);
+  CHECK(xfile->position() <= 5U);
   REQUIRE(xfile->QueryInfo(&info) == x_status_success);
-  CHECK(info.size == 7U);
+  CHECK(info.size == 5U);
 
   xfile->set_directory_enum_index(3U);
   CHECK(xfile->directory_enum_index() == 3U);
@@ -772,9 +772,9 @@ TEST_CASE("XNotifyListener mask filtering, waitable queue, and BroadcastNotifica
 
 TEST_CASE("WaitMultiple WaitAny/WaitAll and alertable-wait APC delivery",
           "[kernel][core][wait][apc]") {
-  xmetal::memory::Memory mem;
+  xello::memory::Memory mem;
   REQUIRE(mem.Initialize());
-  xmetal::cpu::a64::A64Backend backend;
+  xello::cpu::a64::A64Backend backend;
   REQUIRE(backend.Initialize(&mem));
 
   KernelState ks;
@@ -832,7 +832,7 @@ TEST_CASE("WaitMultiple WaitAny/WaitAll and alertable-wait APC delivery",
   // Guest APC routine at 0x82005000:
   //   r3 = output guest address, r4 = val1, r5 = val2 -> writes val1 + val2 to [r3], blr.
   constexpr std::uint32_t apc_code_addr = 0x82005000U;
-  REQUIRE(mem.AllocateAt(apc_code_addr, 0x4000U, xmetal::memory::PageAccess::kExecuteReadWrite));
+  REQUIRE(mem.AllocateAt(apc_code_addr, 0x4000U, xello::memory::PageAccess::kExecuteReadWrite));
   const std::array<std::uint32_t, 3> apc_code = {
       PpcAdd(6U, 4U, 5U),
       PpcStw(6U, 3U, 0),
@@ -969,9 +969,9 @@ TEST_CASE("WaitMultiple WaitAny/WaitAll and alertable-wait APC delivery",
 
 TEST_CASE("HLE ABI helpers and HleThunkDispatcher dispatch + unimplemented telemetry",
           "[kernel][core][hle]") {
-  xmetal::memory::Memory mem;
+  xello::memory::Memory mem;
   REQUIRE(mem.Initialize());
-  xmetal::cpu::a64::A64Backend backend;
+  xello::cpu::a64::A64Backend backend;
   REQUIRE(backend.Initialize(&mem));
 
   KernelState ks;
@@ -979,8 +979,8 @@ TEST_CASE("HLE ABI helpers and HleThunkDispatcher dispatch + unimplemented telem
 
   // 1. Test PPC64 ABI helpers for registers r3..r10 AND stack args at r1+0x50 / r1+0x54.
   const std::uint32_t sp =
-      mem.AllocateVirtual(0x10000U, 0x10000U, xmetal::memory::PageAccess::kReadWrite) + 0x8000U;
-  xmetal::cpu::ppc::PPCContext ctx{};
+      mem.AllocateVirtual(0x10000U, 0x10000U, xello::memory::PageAccess::kReadWrite) + 0x8000U;
+  xello::cpu::ppc::PPCContext ctx{};
   ctx.virtual_membase = mem.virtual_membase();
   ctx.r[1] = sp;
   for (std::uint32_t i = 0U; i < 8U; ++i) {
@@ -1060,7 +1060,7 @@ TEST_CASE("HLE ABI helpers and HleThunkDispatcher dispatch + unimplemented telem
   const ExportEntry* exp = ks.export_resolver().FindExport("xboxkrnl.exe", 990U);
   REQUIRE(exp != nullptr);
   constexpr std::uint32_t stub_addr = 0x82006000U;
-  REQUIRE(mem.AllocateAt(stub_addr, 0x4000U, xmetal::memory::PageAccess::kExecuteReadWrite));
+  REQUIRE(mem.AllocateAt(stub_addr, 0x4000U, xello::memory::PageAccess::kExecuteReadWrite));
   const std::array<std::uint32_t, 3> ppc_stub = {
       PpcAddi(0U, 0U, static_cast<std::int16_t>(exp->hle_id & 0xFFFFU)),
       ppc_sc,
@@ -1101,14 +1101,14 @@ TEST_CASE("HLE ABI helpers and HleThunkDispatcher dispatch + unimplemented telem
 
 TEST_CASE("Live 6-thread MAP_JIT r13 KPCR/TLS + HLE thunk + FPCR + 10 zero-leak boot cycles",
           "[kernel][core][jit][threading]") {
-  xmetal::memory::Memory mem;
+  xello::memory::Memory mem;
   REQUIRE(mem.Initialize());
-  xmetal::cpu::a64::A64Backend backend;
+  xello::cpu::a64::A64Backend backend;
   REQUIRE(backend.Initialize(&mem));
 
   // Allocate guest code page at 0x82010000 for the 6-thread PPC64 entry routine.
   constexpr std::uint32_t guest_fn_addr = 0x82010000U;
-  REQUIRE(mem.AllocateAt(guest_fn_addr, 0x4000U, xmetal::memory::PageAccess::kExecuteReadWrite));
+  REQUIRE(mem.AllocateAt(guest_fn_addr, 0x4000U, xello::memory::PageAccess::kExecuteReadWrite));
 
   for (int cycle = 0; cycle < 10; ++cycle) {
     KernelState ks;
@@ -1297,12 +1297,12 @@ TEST_CASE("Kernel core edge cases: cancellation, WaitAll abandoned, UTF-16, host
   CHECK(live_count.load() == 0);
 
   // 2. KernelState fallback heap (when 0x80100000 is pre-occupied), re-init, thread table & DPCs.
-  xmetal::memory::Memory mem;
+  xello::memory::Memory mem;
   REQUIRE(mem.Initialize());
   REQUIRE(mem.AllocateAt(KernelState::preferred_kernel_heap_base, 0x10000U,
-                         xmetal::memory::PageAccess::kReadWrite));
+                         xello::memory::PageAccess::kReadWrite));
 
-  xmetal::cpu::a64::A64Backend backend;
+  xello::cpu::a64::A64Backend backend;
   REQUIRE(backend.Initialize(&mem));
 
   KernelState ks;
@@ -1337,13 +1337,13 @@ TEST_CASE("Kernel core edge cases: cancellation, WaitAll abandoned, UTF-16, host
 
   // Bad PPC opcode triggers graceful ResolveAndCompileGuestFunction nullptr return.
   constexpr std::uint32_t bad_code_addr = 0x82020000U;
-  REQUIRE(mem.AllocateAt(bad_code_addr, 0x4000U, xmetal::memory::PageAccess::kExecuteReadWrite));
+  REQUIRE(mem.AllocateAt(bad_code_addr, 0x4000U, xello::memory::PageAccess::kExecuteReadWrite));
   mem.Write<std::uint32_t>(bad_code_addr, 0xFFFFFFFFU);
   CHECK(ks.ResolveAndCompileGuestFunction(bad_code_addr) == nullptr);
 
   // DispatchExternCall edge cases (nullptr, unknown extern namespace, unknown hle_id, multi-lib
   // sort).
-  xmetal::cpu::ppc::PPCContext ctx{};
+  xello::cpu::ppc::PPCContext ctx{};
   ctx.virtual_membase = mem.virtual_membase();
   ks.hle_dispatcher().DispatchExternCall(nullptr, 0ULL);
   ks.hle_dispatcher().DispatchExternCall(&ctx, 0x12345678ULL);
@@ -1440,7 +1440,7 @@ TEST_CASE("Kernel core edge cases: cancellation, WaitAll abandoned, UTF-16, host
 
         // Relative short delay & absolute past FILETIME delay.
         delay_rel_ok.store(self.DelayExecution(false, -10'000) == x_status_success);
-        const auto past = static_cast<std::int64_t>(xmetal::base::QueryGuestSystemTime() - 10'000U);
+        const auto past = static_cast<std::int64_t>(xello::base::QueryGuestSystemTime() - 10'000U);
         delay_abs_ok.store(self.DelayExecution(false, past) == x_status_success);
 
         // Block indefinitely until main thread cancels via Terminate().
@@ -1513,7 +1513,7 @@ TEST_CASE("Kernel core edge cases: cancellation, WaitAll abandoned, UTF-16, host
 
 namespace {
 
-void TerminateSelfShim(KernelState& /*ks*/, xmetal::cpu::ppc::PPCContext& ctx) {
+void TerminateSelfShim(KernelState& /*ks*/, xello::cpu::ppc::PPCContext& ctx) {
   const std::uint32_t exit_code = ArgU32(ctx, 0U);
   if (XThread* cur = XThread::GetCurrentThread(); cur != nullptr) {
     cur->Terminate(exit_code);
@@ -1524,17 +1524,17 @@ void TerminateSelfShim(KernelState& /*ks*/, xmetal::cpu::ppc::PPCContext& ctx) {
 
 TEST_CASE("Guarded guest fault capture, HLE/SIGUSR1 unwind, and KernelState telemetry",
           "[kernel][core][guarded]") {
-  xmetal::memory::Memory mem;
+  xello::memory::Memory mem;
   REQUIRE(mem.Initialize());
 
-  xmetal::cpu::a64::A64Backend backend;
+  xello::cpu::a64::A64Backend backend;
   REQUIRE(backend.Initialize(&mem));
 
   KernelState ks;
   REQUIRE(ks.Initialize(KernelConfig{.memory = &mem, .a64_backend = &backend}));
 
   constexpr std::uint32_t code_base = 0x82040000U;
-  REQUIRE(mem.AllocateAt(code_base, 0x10000U, xmetal::memory::PageAccess::kExecuteReadWrite));
+  REQUIRE(mem.AllocateAt(code_base, 0x10000U, xello::memory::PageAccess::kExecuteReadWrite));
 
   // 1. Guarded guest memory fault in XThread::Execute() is caught cleanly without crashing host.
   constexpr std::uint32_t fault_fn_addr = code_base + 0x0000U;
@@ -1561,7 +1561,7 @@ TEST_CASE("Guarded guest fault capture, HLE/SIGUSR1 unwind, and KernelState tele
   CHECK(fault.occurred);
   CHECK(fault.thread_id == faulting_thread->thread_id());
   CHECK(fault.kind ==
-        static_cast<std::uint8_t>(xmetal::cpu::a64::GuestFaultKind::kGuestMemoryFault));
+        static_cast<std::uint8_t>(xello::cpu::a64::GuestFaultKind::kGuestMemoryFault));
   CHECK(fault.guest_addr == 0x50000000U);
   CHECK(ks.total_threads_created() == 1U);
   CHECK(ks.max_concurrent_threads() == 1U);

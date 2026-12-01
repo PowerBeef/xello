@@ -1,12 +1,12 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/cpu/hir/hir_builder.h"
-#include "xmetal/cpu/hir/hir_module.h"
-#include "xmetal/cpu/hir/hir_opcodes.h"
-#include "xmetal/cpu/hir/hir_pass.h"
-#include "xmetal/cpu/hir/hir_types.h"
-#include "xmetal/cpu/hir/module_info.h"
+#include "xello/cpu/hir/hir_builder.h"
+#include "xello/cpu/hir/hir_module.h"
+#include "xello/cpu/hir/hir_opcodes.h"
+#include "xello/cpu/hir/hir_pass.h"
+#include "xello/cpu/hir/hir_types.h"
+#include "xello/cpu/hir/module_info.h"
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -14,10 +14,10 @@
 #include <limits>
 #include <string>
 
-using namespace xmetal::cpu::hir;
+using namespace xello::cpu::hir;
 
 TEST_CASE("HIR module identity and type metadata helpers", "[hir]") {
-  CHECK(ModuleName() == "xmetal-cpu-hir");
+  CHECK(ModuleName() == "xello-cpu-hir");
 
   CHECK(TypeNameString(TypeName::kVoid) == "void");
   CHECK(TypeNameString(TypeName::kInt8) == "i8");

@@ -1,11 +1,11 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
 import Foundation
 import Metal
 import XCTest
 
-@testable import XMetalApp
+@testable import XelloApp
 
 // MARK: - Phase 7 Live Metal 4.1 Golden Tests (ROV, Mesh/Tess, memexport, M6 Perf KPI)
 
@@ -74,7 +74,7 @@ nonisolated extension EDRamGoldenTests {
       "tess_memexport_kernel",
     ]
     for fnName in required {
-      XCTAssertTrue(names.contains(fnName), "Missing Phase 7 kernel \(fnName) in XMetalShaders")
+      XCTAssertTrue(names.contains(fnName), "Missing Phase 7 kernel \(fnName) in XelloShaders")
     }
   }
 

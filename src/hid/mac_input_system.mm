@@ -1,11 +1,11 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/hid/mac_input_system.h"
+#include "xello/hid/mac_input_system.h"
 
-#include "xmetal/base/clock.h"
-#include "xmetal/base/cvar.h"
-#include "xmetal/base/logging.h"
+#include "xello/base/clock.h"
+#include "xello/base/cvar.h"
+#include "xello/base/logging.h"
 
 #include <array>
 #include <atomic>
@@ -17,7 +17,7 @@
 #include <string>
 #include <utility>
 
-namespace xmetal::hid {
+namespace xello::hid {
 
 namespace {
 
@@ -109,7 +109,7 @@ bool MacInputSystem::Initialize() {
   EnsureHidCVarsRegistered();
 
   if (impl_->config.apply_cvar_overrides) {
-    const auto& cvars = xmetal::base::CVarRegistry::Instance();
+    const auto& cvars = xello::base::CVarRegistry::Instance();
 
     GamepadMappingConfig mapping = GamepadMappingConfig::FromCVars();
     mapping.deadzone_mode = impl_->config.gc_config.mapping.deadzone_mode;
@@ -162,9 +162,9 @@ bool MacInputSystem::Initialize() {
     return false;
   }
 
-  XMETAL_LOG_INFO(base::LogCategory::kHid,
-                  "MacInputSystem initialized (physical_controllers={}, keyboard_fallback={})",
-                  impl_->gc_driver.ConnectedCount(), IsKeyboardFallbackEnabled());
+  XELLO_LOG_INFO(base::LogCategory::kHid,
+                 "MacInputSystem initialized (physical_controllers={}, keyboard_fallback={})",
+                 impl_->gc_driver.ConnectedCount(), IsKeyboardFallbackEnabled());
   return true;
 }
 
@@ -201,7 +201,7 @@ InputResult MacInputSystem::GetState(std::uint32_t user_index, XInputState* out_
     return InputResult::kDeviceNotConnected;
   }
 
-  const std::uint64_t poll_start_ns = xmetal::base::QueryHostUptimeNs();
+  const std::uint64_t poll_start_ns = xello::base::QueryHostUptimeNs();
   std::uint64_t sample_ts_ns = 0U;
   InputResult result = InputResult::kDeviceNotConnected;
 
@@ -218,7 +218,7 @@ InputResult MacInputSystem::GetState(std::uint32_t user_index, XInputState* out_
     result = impl_->keyboard_driver.GetState(out_state, &sample_ts_ns);
   }
 
-  const std::uint64_t poll_end_ns = xmetal::base::QueryHostUptimeNs();
+  const std::uint64_t poll_end_ns = xello::base::QueryHostUptimeNs();
   const std::uint64_t duration_ns =
       (poll_end_ns >= poll_start_ns) ? (poll_end_ns - poll_start_ns) : 0U;
 
@@ -327,7 +327,7 @@ void MacInputSystem::SetVirtualState(std::uint32_t user_index, const XInputGamep
   if (user_index >= max_input_users) {
     return;
   }
-  const std::uint64_t now_ns = xmetal::base::QueryHostUptimeNs();
+  const std::uint64_t now_ns = xello::base::QueryHostUptimeNs();
   const bool guide = (gamepad.buttons & xinput_button_guide) != 0U;
   (void)impl_->virtual_slots[user_index].Publish(gamepad, true, guide, ControllerKind::kXbox,
                                                  now_ns);
@@ -550,4 +550,4 @@ const KeyboardDriver& MacInputSystem::keyboard_driver() const noexcept {
   return impl_->keyboard_driver;
 }
 
-}  // namespace xmetal::hid
+}  // namespace xello::hid

@@ -1,4 +1,4 @@
-# Copyright (c) 2026 X-Metal Contributors
+# Copyright (c) 2026 Xello Contributors
 # SPDX-License-Identifier: BSD-3-Clause
 #
 # Pins Apple Clang 21 (XcodeDefault toolchain), C++23, arm64, macOS 27.0,
@@ -6,19 +6,19 @@
 
 include_guard(GLOBAL)
 
-set(_xmetal_xcode_toolchain_bin
+set(_xello_xcode_toolchain_bin
     "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin")
 
-if(NOT EXISTS "${_xmetal_xcode_toolchain_bin}/clang" OR NOT EXISTS "${_xmetal_xcode_toolchain_bin}/clang++")
+if(NOT EXISTS "${_xello_xcode_toolchain_bin}/clang" OR NOT EXISTS "${_xello_xcode_toolchain_bin}/clang++")
   message(FATAL_ERROR
-    "X-Metal requires Apple Clang 21 from Xcode.app at ${_xmetal_xcode_toolchain_bin}. "
-    "Homebrew LLVM must not be used for linking X-Metal binaries.")
+    "Xello requires Apple Clang 21 from Xcode.app at ${_xello_xcode_toolchain_bin}. "
+    "Homebrew LLVM must not be used for linking Xello binaries.")
 endif()
 
-set(CMAKE_C_COMPILER "${_xmetal_xcode_toolchain_bin}/clang" CACHE FILEPATH "Apple Clang C compiler" FORCE)
-set(CMAKE_CXX_COMPILER "${_xmetal_xcode_toolchain_bin}/clang++" CACHE FILEPATH "Apple Clang C++ compiler" FORCE)
-set(CMAKE_OBJC_COMPILER "${_xmetal_xcode_toolchain_bin}/clang" CACHE FILEPATH "Apple Clang Objective-C compiler" FORCE)
-set(CMAKE_OBJCXX_COMPILER "${_xmetal_xcode_toolchain_bin}/clang++" CACHE FILEPATH "Apple Clang Objective-C++ compiler" FORCE)
+set(CMAKE_C_COMPILER "${_xello_xcode_toolchain_bin}/clang" CACHE FILEPATH "Apple Clang C compiler" FORCE)
+set(CMAKE_CXX_COMPILER "${_xello_xcode_toolchain_bin}/clang++" CACHE FILEPATH "Apple Clang C++ compiler" FORCE)
+set(CMAKE_OBJC_COMPILER "${_xello_xcode_toolchain_bin}/clang" CACHE FILEPATH "Apple Clang Objective-C compiler" FORCE)
+set(CMAKE_OBJCXX_COMPILER "${_xello_xcode_toolchain_bin}/clang++" CACHE FILEPATH "Apple Clang Objective-C++ compiler" FORCE)
 
 set(CMAKE_OSX_ARCHITECTURES "arm64" CACHE STRING "Target architecture (Apple Silicon arm64)" FORCE)
 set(CMAKE_OSX_DEPLOYMENT_TARGET "27.0" CACHE STRING "Minimum supported macOS deployment target" FORCE)
@@ -38,16 +38,16 @@ set(CMAKE_OBJCXX_EXTENSIONS OFF CACHE BOOL "Disable GNU Objective-C++ extensions
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON CACHE BOOL "Emit compile_commands.json for clang-tidy" FORCE)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON CACHE BOOL "Build position-independent static archives" FORCE)
 
-option(XMETAL_ENABLE_CCACHE "Use ccache compiler launcher when available" ON)
-if(XMETAL_ENABLE_CCACHE)
-  find_program(XMETAL_CCACHE_EXECUTABLE
+option(XELLO_ENABLE_CCACHE "Use ccache compiler launcher when available" ON)
+if(XELLO_ENABLE_CCACHE)
+  find_program(XELLO_CCACHE_EXECUTABLE
     NAMES ccache
     HINTS /opt/homebrew/bin /usr/local/bin
   )
-  if(XMETAL_CCACHE_EXECUTABLE)
-    set(CMAKE_C_COMPILER_LAUNCHER "${XMETAL_CCACHE_EXECUTABLE}" CACHE STRING "C compiler launcher" FORCE)
-    set(CMAKE_CXX_COMPILER_LAUNCHER "${XMETAL_CCACHE_EXECUTABLE}" CACHE STRING "C++ compiler launcher" FORCE)
-    set(CMAKE_OBJC_COMPILER_LAUNCHER "${XMETAL_CCACHE_EXECUTABLE}" CACHE STRING "ObjC compiler launcher" FORCE)
-    set(CMAKE_OBJCXX_COMPILER_LAUNCHER "${XMETAL_CCACHE_EXECUTABLE}" CACHE STRING "ObjC++ compiler launcher" FORCE)
+  if(XELLO_CCACHE_EXECUTABLE)
+    set(CMAKE_C_COMPILER_LAUNCHER "${XELLO_CCACHE_EXECUTABLE}" CACHE STRING "C compiler launcher" FORCE)
+    set(CMAKE_CXX_COMPILER_LAUNCHER "${XELLO_CCACHE_EXECUTABLE}" CACHE STRING "C++ compiler launcher" FORCE)
+    set(CMAKE_OBJC_COMPILER_LAUNCHER "${XELLO_CCACHE_EXECUTABLE}" CACHE STRING "ObjC compiler launcher" FORCE)
+    set(CMAKE_OBJCXX_COMPILER_LAUNCHER "${XELLO_CCACHE_EXECUTABLE}" CACHE STRING "ObjC++ compiler launcher" FORCE)
   endif()
 endif()

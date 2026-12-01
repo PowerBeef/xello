@@ -1,9 +1,9 @@
-# Copyright (c) 2026 X-Metal Contributors
+# Copyright (c) 2026 Xello Contributors
 # SPDX-License-Identifier: BSD-3-Clause
 #
-# Platform-agnostic SSA HIR module: depends on xmetal::base ONLY.
+# Platform-agnostic SSA HIR module: depends on xello::base ONLY.
 
-xmetal_add_library(xmetal-cpu-hir
+xello_add_library(xello-cpu-hir
   SOURCES
     hir_builder.cc
     hir_module.cc
@@ -20,15 +20,15 @@ xmetal_add_library(xmetal-cpu-hir
     passes/simplification_pass.cc
     passes/value_reduction_pass.cc
   HEADERS
-    ${PROJECT_SOURCE_DIR}/include/xmetal/cpu/hir/hir_block.h
-    ${PROJECT_SOURCE_DIR}/include/xmetal/cpu/hir/hir_builder.h
-    ${PROJECT_SOURCE_DIR}/include/xmetal/cpu/hir/hir_instr.h
-    ${PROJECT_SOURCE_DIR}/include/xmetal/cpu/hir/hir_module.h
-    ${PROJECT_SOURCE_DIR}/include/xmetal/cpu/hir/hir_opcodes.h
-    ${PROJECT_SOURCE_DIR}/include/xmetal/cpu/hir/hir_pass.h
-    ${PROJECT_SOURCE_DIR}/include/xmetal/cpu/hir/hir_types.h
-    ${PROJECT_SOURCE_DIR}/include/xmetal/cpu/hir/hir_value.h
-    ${PROJECT_SOURCE_DIR}/include/xmetal/cpu/hir/module_info.h
+    ${PROJECT_SOURCE_DIR}/include/xello/cpu/hir/hir_block.h
+    ${PROJECT_SOURCE_DIR}/include/xello/cpu/hir/hir_builder.h
+    ${PROJECT_SOURCE_DIR}/include/xello/cpu/hir/hir_instr.h
+    ${PROJECT_SOURCE_DIR}/include/xello/cpu/hir/hir_module.h
+    ${PROJECT_SOURCE_DIR}/include/xello/cpu/hir/hir_opcodes.h
+    ${PROJECT_SOURCE_DIR}/include/xello/cpu/hir/hir_pass.h
+    ${PROJECT_SOURCE_DIR}/include/xello/cpu/hir/hir_types.h
+    ${PROJECT_SOURCE_DIR}/include/xello/cpu/hir/hir_value.h
+    ${PROJECT_SOURCE_DIR}/include/xello/cpu/hir/module_info.h
   PUBLIC_DEPS
-    xmetal::base
+    xello::base
 )

@@ -1,11 +1,11 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 //
 // Metal 4.1 (MTLLanguageVersion4_1, MTLMathModeSafe) Tier-A Native TBDR eDRAM
 // Tile Shader Color Resolve & Compute Depth Resolve/Upload Kernels.
 //
 // Self-contained (only #include <metal_stdlib>) so it compiles identically both
-// offline into XMetalShaders.metallib and online via MTL4Compiler.
+// offline into XelloShaders.metallib and online via MTL4Compiler.
 // Host-side parameter structs are mirrored in shaders/edram/edram_resolve_types.h.
 
 #include <metal_stdlib>
@@ -29,7 +29,7 @@ constant uint kEdramResolveFlagEdramExpand32 = 1u << 6u;
 constant uint kEdramDepthFlagGuestTiled = 1u << 0u;
 constant uint kEdramDepthFlagHasStencil = 1u << 1u;
 
-// Xenos ColorFormat 6-bit codes (matching xmetal::gpu::ColorFormat).
+// Xenos ColorFormat 6-bit codes (matching xello::gpu::ColorFormat).
 constant uint kFmt8 = 0x02u;
 constant uint kFmt1_5_5_5 = 0x03u;
 constant uint kFmt5_6_5 = 0x04u;

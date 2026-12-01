@@ -1,10 +1,10 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/kernel/hle_abi.h"
-#include "xmetal/kernel/kernel_state.h"
-#include "xmetal/kernel/xam.h"
-#include "xmetal/kernel/xevent.h"
+#include "xello/kernel/hle_abi.h"
+#include "xello/kernel/kernel_state.h"
+#include "xello/kernel/xam.h"
+#include "xello/kernel/xevent.h"
 
 #include "xam_internal.h"
 
@@ -16,7 +16,7 @@
 #include <cstring>
 #include <vector>
 
-namespace xmetal::kernel::xam {
+namespace xello::kernel::xam {
 
 namespace {
 
@@ -53,7 +53,7 @@ void NetDll_WSAStartup_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     GuestWsaData data{};
     data.version = (version_req != 0U) ? version_req : 0x0202U;
     data.high_version = 0x0202U;
-    constexpr const char* desc = "X-Metal Offline Winsock 2.2";
+    constexpr const char* desc = "Xello Offline Winsock 2.2";
     constexpr const char* status = "Offline";
     std::memcpy(data.description, desc, std::strlen(desc) + 1U);
     std::memcpy(data.system_status, status, std::strlen(status) + 1U);
@@ -325,4 +325,4 @@ std::size_t RegisterXamNetExports(KernelState& ks) {
   return 23U;
 }
 
-}  // namespace xmetal::kernel::xam
+}  // namespace xello::kernel::xam

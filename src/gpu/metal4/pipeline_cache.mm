@@ -1,13 +1,13 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/gpu/metal4/pipeline_cache.h"
+#include "xello/gpu/metal4/pipeline_cache.h"
 
 #include "metal4_internal.h"
-#include "xmetal/base/cvar.h"
-#include "xmetal/base/logging.h"
-#include "xmetal/base/profiling.h"
-#include "xmetal/gpu/metal4/metal4_context.h"
+#include "xello/base/cvar.h"
+#include "xello/base/logging.h"
+#include "xello/base/profiling.h"
+#include "xello/gpu/metal4/metal4_context.h"
 
 #include <dispatch/dispatch.h>
 #include <unistd.h>
@@ -27,7 +27,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
-namespace xmetal::gpu::metal4 {
+namespace xello::gpu::metal4 {
 
 namespace {
 
@@ -247,7 +247,7 @@ constexpr std::uint64_t k_min_shader_archive_bytes = 64U;
         if (error_out != nullptr) {
           *error_out = msg;
         }
-        XMETAL_LOG_WARN(xmetal::base::LogCategory::kGpu, "PipelineCache: {}", msg);
+        XELLO_LOG_WARN(xello::base::LogCategory::kGpu, "PipelineCache: {}", msg);
         return false;
       }
     }
@@ -271,9 +271,9 @@ constexpr std::uint64_t k_min_shader_archive_bytes = 64U;
       if (error_out != nullptr) {
         *error_out = err_str;
       }
-      XMETAL_LOG_WARN(xmetal::base::LogCategory::kGpu,
-                      "PipelineCache: serializeAsArchiveAndFlushToURL('{}') failed: {}",
-                      tmp_path.string(), err_str);
+      XELLO_LOG_WARN(xello::base::LogCategory::kGpu,
+                     "PipelineCache: serializeAsArchiveAndFlushToURL('{}') failed: {}",
+                     tmp_path.string(), err_str);
       return false;
     }
 
@@ -289,8 +289,8 @@ constexpr std::uint64_t k_min_shader_archive_bytes = 64U;
       if (error_out != nullptr) {
         *error_out = msg;
       }
-      XMETAL_LOG_WARN(xmetal::base::LogCategory::kGpu, "PipelineCache: {} ('{}')", msg,
-                      output_path.string());
+      XELLO_LOG_WARN(xello::base::LogCategory::kGpu, "PipelineCache: {} ('{}')", msg,
+                     output_path.string());
       return false;
     }
 
@@ -305,7 +305,7 @@ constexpr std::uint64_t k_min_shader_archive_bytes = 64U;
       if (error_out != nullptr) {
         *error_out = msg;
       }
-      XMETAL_LOG_WARN(xmetal::base::LogCategory::kGpu, "PipelineCache: {}", msg);
+      XELLO_LOG_WARN(xello::base::LogCategory::kGpu, "PipelineCache: {}", msg);
       return false;
     }
 
@@ -338,10 +338,10 @@ struct LoadedArchiveOutcome {
   }
 
   if (inspection.status != ShaderArchiveFileStatus::kValidCandidate) {
-    XMETAL_LOG_WARN(xmetal::base::LogCategory::kGpu,
-                    "PipelineCache: corrupt/invalid MTL4Archive '{}' ({}); removing and falling "
-                    "back to cold compile",
-                    archive_path.string(), inspection.detail);
+    XELLO_LOG_WARN(xello::base::LogCategory::kGpu,
+                   "PipelineCache: corrupt/invalid MTL4Archive '{}' ({}); removing and falling "
+                   "back to cold compile",
+                   archive_path.string(), inspection.detail);
     if (inspection.status != ShaderArchiveFileStatus::kNotRegularFile) {
       (void)RemoveCorruptShaderArchiveFile(archive_path, inspection.detail);
     }
@@ -360,10 +360,10 @@ struct LoadedArchiveOutcome {
 
     if (loaded == nil) {
       const std::string err_str = FormatNsError(arch_err, "MTLDevice newArchiveWithURL failed");
-      XMETAL_LOG_WARN(xmetal::base::LogCategory::kGpu,
-                      "PipelineCache: could not load MTL4Archive '{}' ({}); removing corrupt/"
-                      "incompatible archive and falling back to cold compile",
-                      archive_path.string(), err_str);
+      XELLO_LOG_WARN(xello::base::LogCategory::kGpu,
+                     "PipelineCache: could not load MTL4Archive '{}' ({}); removing corrupt/"
+                     "incompatible archive and falling back to cold compile",
+                     archive_path.string(), err_str);
       (void)RemoveCorruptShaderArchiveFile(archive_path, err_str);
       out.recovered_corrupt = true;
       return out;
@@ -377,9 +377,9 @@ struct LoadedArchiveOutcome {
     out.loaded = true;
     out.bytes_on_disk = inspection.file_size_bytes;
 
-    XMETAL_LOG_INFO(xmetal::base::LogCategory::kGpu,
-                    "PipelineCache: loaded persistent MTL4Archive '{}' ({} bytes in {:.2f} ms)",
-                    archive_path.string(), out.bytes_on_disk, out.load_ms);
+    XELLO_LOG_INFO(xello::base::LogCategory::kGpu,
+                   "PipelineCache: loaded persistent MTL4Archive '{}' ({} bytes in {:.2f} ms)",
+                   archive_path.string(), out.bytes_on_disk, out.load_ms);
     return out;
   }
 }
@@ -528,21 +528,21 @@ struct CachedComputePipelineEntry {
 // =============================================================================
 
 void RegisterShaderCacheCVars() {
-  auto& reg = xmetal::base::CVarRegistry::Instance();
+  auto& reg = xello::base::CVarRegistry::Instance();
   (void)reg.Register<bool>("gpu", "shader_cache_enabled", true,
                            "Enable persistent per-TitleID Metal 4.1 MTL4Archive shader cache");
   (void)reg.Register<std::string>("gpu", "shader_cache_dir", std::string{},
                                   "Override directory for per-TitleID .mtl4archive caches "
-                                  "(empty => ~/Library/Caches/com.xmetal.emulator/shaders)");
+                                  "(empty => ~/Library/Caches/com.xello.emulator/shaders)");
 }
 
 bool IsShaderCacheEnabled() noexcept {
-  const auto val = xmetal::base::CVarRegistry::Instance().Get<bool>(k_shader_cache_enabled_cvar);
+  const auto val = xello::base::CVarRegistry::Instance().Get<bool>(k_shader_cache_enabled_cvar);
   return val.value_or(true);
 }
 
 std::filesystem::path DefaultShaderCacheDirectory() {
-  return ResolveUserHomeDirectory() / "Library" / "Caches" / "com.xmetal.emulator" / "shaders";
+  return ResolveUserHomeDirectory() / "Library" / "Caches" / "com.xello.emulator" / "shaders";
 }
 
 std::filesystem::path ResolveShaderCacheDirectory(
@@ -551,7 +551,7 @@ std::filesystem::path ResolveShaderCacheDirectory(
     return ExpandHomePrefix(explicit_override_dir);
   }
   const auto cvar_dir =
-      xmetal::base::CVarRegistry::Instance().Get<std::string>(k_shader_cache_dir_cvar);
+      xello::base::CVarRegistry::Instance().Get<std::string>(k_shader_cache_dir_cvar);
   if (cvar_dir.has_value() && !cvar_dir->empty()) {
     return ExpandHomePrefix(std::filesystem::path(*cvar_dir));
   }
@@ -713,14 +713,14 @@ bool RemoveCorruptShaderArchiveFile(const std::filesystem::path& archive_path,
   }
   const bool removed = std::filesystem::remove(archive_path, ec);
   if (ec || !removed) {
-    XMETAL_LOG_WARN(xmetal::base::LogCategory::kGpu,
-                    "PipelineCache: failed to remove corrupt MTL4Archive '{}' ({}): {}",
-                    archive_path.string(), reason.empty() ? "corrupt" : reason, ec.message());
+    XELLO_LOG_WARN(xello::base::LogCategory::kGpu,
+                   "PipelineCache: failed to remove corrupt MTL4Archive '{}' ({}): {}",
+                   archive_path.string(), reason.empty() ? "corrupt" : reason, ec.message());
     return false;
   }
-  XMETAL_LOG_WARN(xmetal::base::LogCategory::kGpu,
-                  "PipelineCache: removed corrupt MTL4Archive '{}' ({})", archive_path.string(),
-                  reason.empty() ? "corrupt" : reason);
+  XELLO_LOG_WARN(xello::base::LogCategory::kGpu,
+                 "PipelineCache: removed corrupt MTL4Archive '{}' ({})", archive_path.string(),
+                 reason.empty() ? "corrupt" : reason);
   return true;
 }
 
@@ -798,7 +798,7 @@ struct PipelineCache::Impl {
     }
 
     MTL4CompilerDescriptor* comp_desc = [[MTL4CompilerDescriptor alloc] init];
-    comp_desc.label = @"XMetal-MTL4Compiler";
+    comp_desc.label = @"Xello-MTL4Compiler";
 
     if (attach_serializer) {
       MTL4PipelineDataSetSerializerDescriptor* ser_desc =
@@ -808,8 +808,8 @@ struct PipelineCache::Impl {
       ser_desc.configuration = MTL4PipelineDataSetSerializerConfigurationCaptureBinaries;
       bundle.serializer = [device newPipelineDataSetSerializerWithDescriptor:ser_desc];
       if (bundle.serializer == nil) {
-        XMETAL_LOG_WARN(xmetal::base::LogCategory::kGpu,
-                        "PipelineCache: newPipelineDataSetSerializerWithDescriptor returned nil");
+        XELLO_LOG_WARN(xello::base::LogCategory::kGpu,
+                       "PipelineCache: newPipelineDataSetSerializerWithDescriptor returned nil");
       }
       comp_desc.pipelineDataSetSerializer = bundle.serializer;
     }
@@ -817,9 +817,9 @@ struct PipelineCache::Impl {
     NSError* error = nil;
     bundle.compiler = [device newCompilerWithDescriptor:comp_desc error:&error];
     if (bundle.compiler == nil) {
-      XMETAL_LOG_ERROR(xmetal::base::LogCategory::kGpu,
-                       "PipelineCache: newCompilerWithDescriptor failed: {}",
-                       FormatNsError(error, "unknown"));
+      XELLO_LOG_ERROR(xello::base::LogCategory::kGpu,
+                      "PipelineCache: newCompilerWithDescriptor failed: {}",
+                      FormatNsError(error, "unknown"));
       bundle.serializer = nil;
     }
     return bundle;
@@ -901,7 +901,7 @@ struct PipelineCache::Impl {
 
     const char* tag = key.rov_edram_mode ? "RovPSO" : (unspecialized ? "UnspecPSO" : "SpecPSO");
     const std::uint64_t state_hash = ComputeDeterministicPipelineStateHash(key, unspecialized);
-    desc.label = [NSString stringWithFormat:@"XMetal-%s-VS%016llX-PS%016llX-S%016llX", tag,
+    desc.label = [NSString stringWithFormat:@"Xello-%s-VS%016llX-PS%016llX-S%016llX", tag,
                                             static_cast<unsigned long long>(key.vs_hash),
                                             static_cast<unsigned long long>(key.ps_hash),
                                             static_cast<unsigned long long>(state_hash)];
@@ -914,7 +914,7 @@ PipelineCache::PipelineCache() : impl_(std::make_unique<Impl>()) {}
 PipelineCache::~PipelineCache() { Shutdown(); }
 
 bool PipelineCache::Initialize(Metal4Context* context, const PipelineCacheConfig& config) {
-  XMETAL_SIGNPOST_SCOPE(xmetal::base::LogCategory::kGpu, "metal4_pipeline_cache_init");
+  XELLO_SIGNPOST_SCOPE(xello::base::LogCategory::kGpu, "metal4_pipeline_cache_init");
 
   RegisterShaderCacheCVars();
 
@@ -924,8 +924,8 @@ bool PipelineCache::Initialize(Metal4Context* context, const PipelineCacheConfig
 
   if (context == nullptr || !context->IsInitialized() || context->impl() == nullptr ||
       context->impl()->device == nil) {
-    XMETAL_LOG_ERROR(xmetal::base::LogCategory::kGpu,
-                     "PipelineCache: valid initialized Metal4Context required");
+    XELLO_LOG_ERROR(xello::base::LogCategory::kGpu,
+                    "PipelineCache: valid initialized Metal4Context required");
     return false;
   }
 
@@ -961,9 +961,9 @@ bool PipelineCache::Initialize(Metal4Context* context, const PipelineCacheConfig
     // execute politely on Efficiency cores without starving foreground cold PSO builds.
     dispatch_queue_attr_t attr =
         dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
-    impl_->utility_queue = dispatch_queue_create("com.xmetal.pipeline.specialize", attr);
+    impl_->utility_queue = dispatch_queue_create("com.xello.pipeline.specialize", attr);
     impl_->spec_group = dispatch_group_create();
-    impl_->flush_queue = dispatch_queue_create("com.xmetal.pipeline.archive_flush", attr);
+    impl_->flush_queue = dispatch_queue_create("com.xello.pipeline.archive_flush", attr);
     impl_->flush_group = dispatch_group_create();
 
     if (!config.archive_lookup_path.empty()) {
@@ -1173,7 +1173,7 @@ ShaderCompileResult PipelineCache::GetOrCompileShader(std::span<const std::uint3
                    : (compiled.uses_rov_edram ? "PSRov"
                                               : (type == ShaderType::kVertex ? "VS" : "PS")));
     lib_desc.name = [NSString
-        stringWithFormat:@"XMetal-%s-%016llX", stage_tag, static_cast<unsigned long long>(hash)];
+        stringWithFormat:@"Xello-%s-%016llX", stage_tag, static_cast<unsigned long long>(hash)];
     NSError* error = nil;
     id<MTLLibrary> lib = [compiler newLibraryWithDescriptor:lib_desc error:&error];
     const auto t_mtl_1 = std::chrono::steady_clock::now();
@@ -1185,9 +1185,9 @@ ShaderCompileResult PipelineCache::GetOrCompileShader(std::span<const std::uint3
       res.error_message = (error != nil && error.localizedDescription != nil)
                               ? std::string([error.localizedDescription UTF8String])
                               : std::string("MTL4Compiler failed to compile translated MSL 4.1");
-      XMETAL_LOG_ERROR(xmetal::base::LogCategory::kGpu,
-                       "PipelineCache: MTL4Compiler failed for shader 0x{:016X}: {}", hash,
-                       res.error_message);
+      XELLO_LOG_ERROR(xello::base::LogCategory::kGpu,
+                      "PipelineCache: MTL4Compiler failed for shader 0x{:016X}: {}", hash,
+                      res.error_message);
       return res;
     }
 
@@ -1264,7 +1264,7 @@ ShaderCompileResult PipelineCache::RegisterMsl4Shader(std::uint64_t shader_hash,
                                              encoding:NSUTF8StringEncoding];
     lib_desc.options = MakeMsl41CompileOptions();
     lib_desc.name = [NSString
-        stringWithFormat:@"XMetal-Custom-%016llX", static_cast<unsigned long long>(shader_hash)];
+        stringWithFormat:@"Xello-Custom-%016llX", static_cast<unsigned long long>(shader_hash)];
     NSError* error = nil;
     id<MTLLibrary> lib = [compiler newLibraryWithDescriptor:lib_desc error:&error];
     const auto t1 = std::chrono::steady_clock::now();
@@ -1524,7 +1524,7 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
       MTL4LibraryDescriptor* lib_desc = [[MTL4LibraryDescriptor alloc] init];
       lib_desc.source = [NSString stringWithUTF8String:rebuilt_vs.msl_source.c_str()];
       lib_desc.options = MakeMsl41CompileOptions();
-      lib_desc.name = [NSString stringWithFormat:@"XMetal-VSMemExpVoid-%016llX",
+      lib_desc.name = [NSString stringWithFormat:@"Xello-VSMemExpVoid-%016llX",
                                                  static_cast<unsigned long long>(key.vs_hash)];
       NSError* err = nil;
       id<MTLLibrary> void_lib = [active_compiler newLibraryWithDescriptor:lib_desc error:&err];
@@ -1571,7 +1571,7 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
       lib_desc.source = [NSString stringWithUTF8String:rebuilt_ps.msl_source.c_str()];
       lib_desc.options = MakeMsl41CompileOptions();
       lib_desc.name = [NSString
-          stringWithFormat:@"XMetal-PSRov-%016llX", static_cast<unsigned long long>(key.ps_hash)];
+          stringWithFormat:@"Xello-PSRov-%016llX", static_cast<unsigned long long>(key.ps_hash)];
       NSError* err = nil;
       id<MTLLibrary> rov_lib = [active_compiler newLibraryWithDescriptor:lib_desc error:&err];
       if (rov_lib == nil) {
@@ -1614,7 +1614,7 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
         lib_desc.source = [NSString stringWithUTF8String:rebuilt_ps.msl_source.c_str()];
         lib_desc.options = MakeMsl41CompileOptions();
         lib_desc.name =
-            [NSString stringWithFormat:@"XMetal-PSProgBlend-%016llX-%04X",
+            [NSString stringWithFormat:@"Xello-PSProgBlend-%016llX-%04X",
                                        static_cast<unsigned long long>(key.ps_hash), packed_modes];
         NSError* err = nil;
         id<MTLLibrary> prog_lib = [active_compiler newLibraryWithDescriptor:lib_desc error:&err];
@@ -1652,7 +1652,7 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
         MTL4LibraryDescriptor* lib_desc = [[MTL4LibraryDescriptor alloc] init];
         lib_desc.source = [NSString stringWithUTF8String:rebuilt.msl_source.c_str()];
         lib_desc.options = MakeMsl41CompileOptions();
-        lib_desc.name = [NSString stringWithFormat:@"XMetal-VSCompat-%016llX",
+        lib_desc.name = [NSString stringWithFormat:@"Xello-VSCompat-%016llX",
                                                    static_cast<unsigned long long>(key.vs_hash)];
         NSError* err = nil;
         id<MTLLibrary> compat_lib = [active_compiler newLibraryWithDescriptor:lib_desc error:&err];
@@ -1690,9 +1690,9 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
             (error != nil && error.localizedDescription != nil)
                 ? std::string([error.localizedDescription UTF8String])
                 : std::string("MTL4Compiler failed to build unspecialized render pipeline");
-        XMETAL_LOG_ERROR(xmetal::base::LogCategory::kGpu,
-                         "PipelineCache: unspecialized PSO failed (VS={:016X} PS={:016X}): {}",
-                         key.vs_hash, key.ps_hash, result.error_message);
+        XELLO_LOG_ERROR(xello::base::LogCategory::kGpu,
+                        "PipelineCache: unspecialized PSO failed (VS={:016X} PS={:016X}): {}",
+                        key.vs_hash, key.ps_hash, result.error_message);
         return result;
       }
 
@@ -1781,8 +1781,8 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
             raw_impl->specialization_generation.fetch_add(1U, std::memory_order_release);
           } else {
             ++raw_impl->compile_failures;
-            XMETAL_LOG_WARN(
-                xmetal::base::LogCategory::kGpu,
+            XELLO_LOG_WARN(
+                xello::base::LogCategory::kGpu,
                 "PipelineCache: async PSO specialization failed (VS={:016X} PS={:016X}): {}",
                 captured_key.vs_hash, captured_key.ps_hash,
                 (spec_err != nil && spec_err.localizedDescription != nil)
@@ -1872,7 +1872,7 @@ ComputePipelineLookupResult PipelineCache::GetOrCreateComputeMemExportPipeline(
       lib_desc.source = [NSString stringWithUTF8String:compiled.msl_source.c_str()];
       lib_desc.options = MakeMsl41CompileOptions();
       lib_desc.name = [NSString
-          stringWithFormat:@"XMetal-CSMemExp-%016llX", static_cast<unsigned long long>(vs_hash)];
+          stringWithFormat:@"Xello-CSMemExp-%016llX", static_cast<unsigned long long>(vs_hash)];
       NSError* lib_err = nil;
       id<MTLLibrary> lib = [active_compiler newLibraryWithDescriptor:lib_desc error:&lib_err];
       if (lib == nil) {
@@ -1907,7 +1907,7 @@ ComputePipelineLookupResult PipelineCache::GetOrCreateComputeMemExportPipeline(
     MTL4ComputePipelineDescriptor* comp_desc = [[MTL4ComputePipelineDescriptor alloc] init];
     comp_desc.computeFunctionDescriptor = fn_desc;
     comp_desc.label = [NSString
-        stringWithFormat:@"XMetal-CSMemExpPSO-%016llX", static_cast<unsigned long long>(vs_hash)];
+        stringWithFormat:@"Xello-CSMemExpPSO-%016llX", static_cast<unsigned long long>(vs_hash)];
 
     const bool used_lookup_archive = (active_task_options != nil);
     NSError* pso_err = nil;
@@ -1967,8 +1967,7 @@ std::uint64_t PipelineCache::SpecializationGeneration() const noexcept {
 
 bool PipelineCache::OpenTitleArchive(std::uint32_t title_id,
                                      const std::filesystem::path& optional_cache_dir) {
-  XMETAL_SIGNPOST_SCOPE(xmetal::base::LogCategory::kGpu,
-                        "metal4_pipeline_cache_open_title_archive");
+  XELLO_SIGNPOST_SCOPE(xello::base::LogCategory::kGpu, "metal4_pipeline_cache_open_title_archive");
 
   RegisterShaderCacheCVars();
 
@@ -2170,8 +2169,8 @@ bool PipelineCache::FlushTitleArchiveAsync() {
   Impl* raw_impl = impl_.get();
   dispatch_group_async(g, q, ^{
     @autoreleasepool {
-      XMETAL_SIGNPOST_SCOPE(xmetal::base::LogCategory::kGpu,
-                            "metal4_pipeline_cache_async_archive_flush");
+      XELLO_SIGNPOST_SCOPE(xello::base::LogCategory::kGpu,
+                           "metal4_pipeline_cache_async_archive_flush");
       std::scoped_lock flush_lock(raw_impl->flush_mutex);
       std::uint64_t bytes_written = 0U;
       std::string err;
@@ -2329,4 +2328,4 @@ id<MTLComputePipelineState> LookupComputePipelineStateObject(
   return impl->compute_handle_table[idx];
 }
 
-}  // namespace xmetal::gpu::metal4
+}  // namespace xello::gpu::metal4

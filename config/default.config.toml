@@ -1,4 +1,4 @@
-# X-Metal Default Configuration (Typed CVar Defaults)
+# Xello Default Configuration (Typed CVar Defaults)
 # Precedence: CLI flags > Environment variables > Per-TitleID profile > Global TOML > Built-in defaults
 
 [general]
@@ -8,7 +8,7 @@ enable_os_log = true
 enable_signposts = true
 
 [cpu]
-# Enable Tier-2 Efficiency-core background AOT cache (.xmaot)
+# Enable Tier-2 Efficiency-core background AOT cache (.xlaot)
 tier2_aot = true
 # Maximum MAP_JIT block pool size in MiB (<= 128 MiB avoids ARM64 branch veneers)
 jit_code_cache_mb = 128

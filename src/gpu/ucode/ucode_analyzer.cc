@@ -1,7 +1,7 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/gpu/ucode/ucode_analyzer.h"
+#include "xello/gpu/ucode/ucode_analyzer.h"
 
 #include <algorithm>
 #include <array>
@@ -13,7 +13,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace xmetal::gpu::ucode {
+namespace xello::gpu::ucode {
 
 namespace {
 
@@ -1159,4 +1159,4 @@ AnalyzeResult AnalyzeAndLiftShader(const DecodedShader& decoded, AnalyzeOptions 
   return result;
 }
 
-}  // namespace xmetal::gpu::ucode
+}  // namespace xello::gpu::ucode

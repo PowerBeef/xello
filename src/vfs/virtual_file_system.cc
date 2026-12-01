@@ -1,13 +1,13 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/vfs/virtual_file_system.h"
+#include "xello/vfs/virtual_file_system.h"
 
-#include "xmetal/vfs/disc_image_device.h"
-#include "xmetal/vfs/host_path_device.h"
-#include "xmetal/vfs/stfs_container_device.h"
-#include "xmetal/vfs/xcontent_device.h"
-#include "xmetal/vfs/zarchive_device.h"
+#include "xello/vfs/disc_image_device.h"
+#include "xello/vfs/host_path_device.h"
+#include "xello/vfs/stfs_container_device.h"
+#include "xello/vfs/xcontent_device.h"
+#include "xello/vfs/zarchive_device.h"
 
 #include "gdfx_parser.h"
 #include "vfs_util.h"
@@ -20,7 +20,7 @@
 #include <utility>
 #include <vector>
 
-namespace xmetal::vfs {
+namespace xello::vfs {
 
 namespace {
 
@@ -863,4 +863,4 @@ void VirtualFileSystem::DumpMountTable(std::ostream& out) const {
   }
 }
 
-}  // namespace xmetal::vfs
+}  // namespace xello::vfs

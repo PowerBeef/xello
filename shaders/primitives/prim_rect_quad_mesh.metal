@@ -1,4 +1,4 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 //
 // Metal 4.1 (MTLLanguageVersion4_1, MTLMathModeSafe) Object + Mesh Shader Pipeline
@@ -6,7 +6,7 @@
 // diagonal conventions) and kQuadList (4-vertex quad -> 2 triangles).
 //
 // Self-contained (only #include <metal_stdlib>) so it compiles identically offline
-// into XMetalShaders.metallib and online via MTL4Compiler.
+// into XelloShaders.metallib and online via MTL4Compiler.
 // Host-side parameter/payload structs are mirrored in shaders/primitives/prim_mesh_types.h.
 
 #include <metal_stdlib>
@@ -74,7 +74,7 @@ struct alignas(16) RectQuadObjectPayload {
   uint4 prim_indices[32];
 };
 
-// Matches xmetal::gpu::ucode StageInOut semantic names (interp0..interp3) so translated
+// Matches xello::gpu::ucode StageInOut semantic names (interp0..interp3) so translated
 // Xenos pixel shaders can bind directly as fragment stages on this mesh pipeline.
 struct PrimMeshVertexOut {
   float4 position [[position]];

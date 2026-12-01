@@ -1,19 +1,19 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/hid/input_system.h"
+#include "xello/hid/input_system.h"
 
-#include "xmetal/base/version.h"
+#include "xello/base/version.h"
 
 #import <CoreHaptics/CoreHaptics.h>
 #import <Foundation/Foundation.h>
 #import <GameController/GameController.h>
 
-namespace xmetal::hid {
+namespace xello::hid {
 
 std::string_view ModuleName() noexcept {
-  (void)xmetal::base::ModuleName();
-  return "xmetal-hid";
+  (void)xello::base::ModuleName();
+  return "xello-hid";
 }
 
-}  // namespace xmetal::hid
+}  // namespace xello::hid

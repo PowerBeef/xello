@@ -1,7 +1,7 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/base/threading.h"
+#include "xello/base/threading.h"
 
 #include <array>
 #include <atomic>
@@ -12,7 +12,7 @@
 
 TEST_CASE("QueryCoreTopology dynamically probes Apple Silicon perf levels and caches",
           "[base][threading]") {
-  using namespace xmetal::base;
+  using namespace xello::base;
 
   const CoreTopology& topology = QueryCoreTopology();
   CHECK(topology.perf_level_count >= 2U);
@@ -45,7 +45,7 @@ TEST_CASE("QueryCoreTopology dynamically probes Apple Silicon perf levels and ca
 
 TEST_CASE("BuildCoreTopologyFromLevels adapts cleanly to 2-tier M3/M4/M5 and 3-tier M6 topologies",
           "[base][threading]") {
-  using namespace xmetal::base;
+  using namespace xello::base;
 
   // Synthetic 2-tier M3/M4 (4P + 4E).
   {
@@ -149,7 +149,7 @@ TEST_CASE("BuildCoreTopologyFromLevels adapts cleanly to 2-tier M3/M4/M5 and 3-t
 
 TEST_CASE("ThreadRole maps to Apple Silicon QoS classes and configures live threads",
           "[base][threading]") {
-  using namespace xmetal::base;
+  using namespace xello::base;
 
   CHECK(QosSpecForRole(ThreadRole::kGuestCpu).qos_class == QOS_CLASS_USER_INTERACTIVE);
   CHECK(QosSpecForRole(ThreadRole::kGpuCommand).qos_class == QOS_CLASS_USER_INTERACTIVE);
@@ -165,7 +165,7 @@ TEST_CASE("ThreadRole maps to Apple Silicon QoS classes and configures live thre
   for (const ThreadRole role : all_roles) {
     qos_class_t observed_qos = QOS_CLASS_UNSPECIFIED;
     std::string observed_name;
-    const std::string expected_name = "xmetal." + std::string(ThreadRoleName(role));
+    const std::string expected_name = "xello." + std::string(ThreadRoleName(role));
 
     std::thread worker = SpawnThread(role, expected_name, [&]() {
       observed_qos = GetCurrentThreadQosClass();

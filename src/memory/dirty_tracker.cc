@@ -1,13 +1,13 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/memory/dirty_tracker.h"
+#include "xello/memory/dirty_tracker.h"
 
 #include <algorithm>
 #include <arm_acle.h>
 #include <cstring>
 
-namespace xmetal::memory {
+namespace xello::memory {
 
 namespace {
 
@@ -312,4 +312,4 @@ std::uint32_t DirtyTracker::HashPage4K(const void* page_data, std::uint32_t seed
   return ~crc;
 }
 
-}  // namespace xmetal::memory
+}  // namespace xello::memory

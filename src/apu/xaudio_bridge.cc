@@ -1,20 +1,20 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/apu/xaudio_bridge.h"
+#include "xello/apu/xaudio_bridge.h"
 
-#include "xmetal/apu/auhal_driver.h"
-#include "xmetal/apu/vdsp_mixer.h"
-#include "xmetal/base/logging.h"
-#include "xmetal/base/threading.h"
-#include "xmetal/memory/memory.h"
+#include "xello/apu/auhal_driver.h"
+#include "xello/apu/vdsp_mixer.h"
+#include "xello/base/logging.h"
+#include "xello/base/threading.h"
+#include "xello/memory/memory.h"
 
 #include <chrono>
 #include <system_error>
 #include <utility>
 #include <vector>
 
-namespace xmetal::apu {
+namespace xello::apu {
 
 namespace {
 
@@ -26,7 +26,7 @@ XAudioBridge::~XAudioBridge() {
   Shutdown();
 }
 
-bool XAudioBridge::Initialize(xmetal::memory::Memory* memory, SpscAudioRingBuffer* ring_buffer,
+bool XAudioBridge::Initialize(xello::memory::Memory* memory, SpscAudioRingBuffer* ring_buffer,
                               AuhalDriver* driver, const XAudioBridgeConfig& config) {
   if (initialized_.load(std::memory_order_acquire)) {
     Shutdown();
@@ -120,7 +120,7 @@ bool XAudioBridge::SubmitFrame(std::uint32_t client_index, std::uint32_t samples
     return false;
   }
 
-  xmetal::memory::Memory* mem = nullptr;
+  xello::memory::Memory* mem = nullptr;
   SpscAudioRingBuffer* ring = nullptr;
   {
     std::scoped_lock lock(clients_mutex_);
@@ -170,8 +170,8 @@ void XAudioBridge::StartPumpThread() {
   }
   pump_stop_requested_ = false;
   pump_running_ = true;
-  pump_thread_ = xmetal::base::SpawnThread(xmetal::base::ThreadRole::kAudioRealtime,
-                                           "xmetal-xaudio", [this]() { PumpThreadMain(); });
+  pump_thread_ = xello::base::SpawnThread(xello::base::ThreadRole::kAudioRealtime, "xello-xaudio",
+                                          [this]() { PumpThreadMain(); });
 }
 
 void XAudioBridge::StopPumpThread() noexcept {
@@ -191,8 +191,8 @@ void XAudioBridge::StopPumpThread() noexcept {
     try {
       thread_to_join.join();
     } catch (const std::system_error& err) {
-      XMETAL_LOG_ERROR(xmetal::base::LogCategory::kApu,
-                       "XAudioBridge: failed to join pump thread: {}", err.what());
+      XELLO_LOG_ERROR(xello::base::LogCategory::kApu,
+                      "XAudioBridge: failed to join pump thread: {}", err.what());
     }
   }
 }
@@ -337,4 +337,4 @@ void XAudioBridge::PumpThreadMain() {
   }
 }
 
-}  // namespace xmetal::apu
+}  // namespace xello::apu

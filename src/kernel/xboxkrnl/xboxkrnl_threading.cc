@@ -1,17 +1,17 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/base/clock.h"
-#include "xmetal/base/logging.h"
-#include "xmetal/cpu/a64/a64_backend.h"
-#include "xmetal/kernel/hle_abi.h"
-#include "xmetal/kernel/xboxkrnl.h"
-#include "xmetal/kernel/xevent.h"
-#include "xmetal/kernel/xmutant.h"
-#include "xmetal/kernel/xsemaphore.h"
-#include "xmetal/kernel/xthread.h"
-#include "xmetal/kernel/xtimer.h"
-#include "xmetal/memory/memory.h"
+#include "xello/base/clock.h"
+#include "xello/base/logging.h"
+#include "xello/cpu/a64/a64_backend.h"
+#include "xello/kernel/hle_abi.h"
+#include "xello/kernel/xboxkrnl.h"
+#include "xello/kernel/xevent.h"
+#include "xello/kernel/xmutant.h"
+#include "xello/kernel/xsemaphore.h"
+#include "xello/kernel/xthread.h"
+#include "xello/kernel/xtimer.h"
+#include "xello/memory/memory.h"
 
 #include "xboxkrnl_internal.h"
 
@@ -31,7 +31,7 @@
 #include <thread>
 #include <vector>
 
-namespace xmetal::kernel::xboxkrnl {
+namespace xello::kernel::xboxkrnl {
 
 namespace {
 
@@ -1955,7 +1955,7 @@ void NtSetSystemTime(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 
 void KeBugCheck(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t code = ArgU32(ctx, 0U);
-  XMETAL_LOG_ERROR(base::LogCategory::kKernel, "Guest KeBugCheck(0x{:08X})", code);
+  XELLO_LOG_ERROR(base::LogCategory::kKernel, "Guest KeBugCheck(0x{:08X})", code);
   GetXboxkrnlState(ks)->last_bugcheck_code.store(code, std::memory_order_release);
   ks.RequestTitleTermination(code);
   ReturnU32(ctx, 0U);
@@ -1967,7 +1967,7 @@ void KeBugCheckEx(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t p2 = ArgU32(ctx, 2U);
   const std::uint32_t p3 = ArgU32(ctx, 3U);
   const std::uint32_t p4 = ArgU32(ctx, 4U);
-  XMETAL_LOG_ERROR(
+  XELLO_LOG_ERROR(
       base::LogCategory::kKernel,
       "Guest KeBugCheckEx(code=0x{:08X}, p1=0x{:08X}, p2=0x{:08X}, p3=0x{:08X}, p4=0x{:08X})", code,
       p1, p2, p3, p4);
@@ -2037,4 +2037,4 @@ void InterlockedPopEntrySList(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   ReturnU32(ctx, head);
 }
 
-}  // namespace xmetal::kernel::xboxkrnl
+}  // namespace xello::kernel::xboxkrnl

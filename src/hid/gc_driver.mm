@@ -1,10 +1,10 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/hid/gc_driver.h"
+#include "xello/hid/gc_driver.h"
 
-#include "xmetal/base/clock.h"
-#include "xmetal/base/logging.h"
+#include "xello/base/clock.h"
+#include "xello/base/logging.h"
 
 #import <CoreHaptics/CoreHaptics.h>
 #import <Foundation/Foundation.h>
@@ -20,7 +20,7 @@
 #include <string>
 #include <utility>
 
-namespace xmetal::hid {
+namespace xello::hid {
 
 namespace {
 
@@ -703,7 +703,7 @@ struct GCInputDriver::Impl {
 
     const RawGamepadSample raw = ExtractRawSampleFromController(controller, kind);
     const XInputGamepad xinput = ConvertRawSampleToXInputGamepad(raw, mapping_copy);
-    const std::uint64_t now_ns = xmetal::base::QueryHostUptimeNs();
+    const std::uint64_t now_ns = xello::base::QueryHostUptimeNs();
 
     (void)state->atomic_slots[slot_index].Publish(xinput, true, raw.guide_pressed, kind, now_ns);
 
@@ -776,9 +776,9 @@ struct GCInputDriver::Impl {
         }
       }
       if (assigned_slot < 0) {
-        XMETAL_LOG_WARN(base::LogCategory::kHid,
-                        "Ignoring controller '{}': all {} player slots occupied",
-                        ToStdString(controller.vendorName), max_input_users);
+        XELLO_LOG_WARN(base::LogCategory::kHid,
+                       "Ignoring controller '{}': all {} player slots occupied",
+                       ToStdString(controller.vendorName), max_input_users);
         return -1;
       }
 
@@ -888,10 +888,10 @@ struct GCInputDriver::Impl {
     // Publish initial snapshot immediately so synchronous GetState sees the controller right away.
     PublishControllerState(shared, slot_idx, controller);
 
-    XMETAL_LOG_INFO(base::LogCategory::kHid,
-                    "Attached GameController slot {}: '{}' (kind={}, haptics={}, dual_handle={})",
-                    slot_idx, info_copy.vendor_name, ControllerKindName(info_copy.kind),
-                    info_copy.has_haptics, info_copy.has_dual_handle_haptics);
+    XELLO_LOG_INFO(base::LogCategory::kHid,
+                   "Attached GameController slot {}: '{}' (kind={}, haptics={}, dual_handle={})",
+                   slot_idx, info_copy.vendor_name, ControllerKindName(info_copy.kind),
+                   info_copy.has_haptics, info_copy.has_dual_handle_haptics);
 
     if (conn_cb) {
       conn_cb(slot_idx, true, info_copy);
@@ -944,10 +944,10 @@ struct GCInputDriver::Impl {
       haptics_to_teardown->Teardown();
     }
 
-    shared->atomic_slots[slot_index].PublishDisconnected(xmetal::base::QueryHostUptimeNs());
+    shared->atomic_slots[slot_index].PublishDisconnected(xello::base::QueryHostUptimeNs());
 
-    XMETAL_LOG_INFO(base::LogCategory::kHid, "Detached GameController slot {}: '{}'", slot_index,
-                    prev_info.vendor_name);
+    XELLO_LOG_INFO(base::LogCategory::kHid, "Detached GameController slot {}: '{}'", slot_index,
+                   prev_info.vendor_name);
 
     if (conn_cb && shared->alive.load(std::memory_order_acquire)) {
       conn_cb(slot_index, false, prev_info);
@@ -1098,11 +1098,11 @@ bool GCInputDriver::Initialize() {
 
     dispatch_queue_attr_t input_attr = dispatch_queue_attr_make_with_qos_class(
         DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
-    impl_->handler_queue = dispatch_queue_create("com.xmetal.hid.gamecontroller", input_attr);
+    impl_->handler_queue = dispatch_queue_create("com.xello.hid.gamecontroller", input_attr);
 
     dispatch_queue_attr_t haptics_attr =
         dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
-    impl_->haptics_queue = dispatch_queue_create("com.xmetal.hid.haptics", haptics_attr);
+    impl_->haptics_queue = dispatch_queue_create("com.xello.hid.haptics", haptics_attr);
 
     // Initialize macOS 27 GCControllerHomeButtonSettingsManager.
     impl_->home_settings_manager =
@@ -1173,9 +1173,9 @@ bool GCInputDriver::Initialize() {
     }
   }
 
-  XMETAL_LOG_INFO(base::LogCategory::kHid,
-                  "GCInputDriver initialized (connected_controllers={}, guide_setting={})",
-                  ConnectedCount(), GuideButtonActionName(QueryGuideButtonSetting()));
+  XELLO_LOG_INFO(base::LogCategory::kHid,
+                 "GCInputDriver initialized (connected_controllers={}, guide_setting={})",
+                 ConnectedCount(), GuideButtonActionName(QueryGuideButtonSetting()));
   return true;
 }
 
@@ -1789,4 +1789,4 @@ GCInputDriver::SyntheticHapticsMetrics GCInputDriver::QuerySyntheticHapticsMetri
   return out;
 }
 
-}  // namespace xmetal::hid
+}  // namespace xello::hid

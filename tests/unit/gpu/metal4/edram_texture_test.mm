@@ -1,23 +1,23 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/base/bit_ops.h"
-#include "xmetal/base/clock.h"
-#include "xmetal/base/cvar.h"
-#include "xmetal/gpu/common/command_processor.h"
-#include "xmetal/gpu/common/edram_math.h"
-#include "xmetal/gpu/common/primitive_processor.h"
-#include "xmetal/gpu/common/registers.h"
-#include "xmetal/gpu/common/texture_tiling.h"
-#include "xmetal/gpu/metal4/edram_manager.h"
-#include "xmetal/gpu/metal4/metal4_barrier_tracker.h"
-#include "xmetal/gpu/metal4/metal4_context.h"
-#include "xmetal/gpu/metal4/metal4_graphics_system.h"
-#include "xmetal/gpu/metal4/pipeline_cache.h"
-#include "xmetal/gpu/metal4/texture_cache.h"
-#include "xmetal/gpu/ucode/msl4_emitter.h"
-#include "xmetal/gpu/ucode/ucode.h"
-#include "xmetal/memory/memory.h"
+#include "xello/base/bit_ops.h"
+#include "xello/base/clock.h"
+#include "xello/base/cvar.h"
+#include "xello/gpu/common/command_processor.h"
+#include "xello/gpu/common/edram_math.h"
+#include "xello/gpu/common/primitive_processor.h"
+#include "xello/gpu/common/registers.h"
+#include "xello/gpu/common/texture_tiling.h"
+#include "xello/gpu/metal4/edram_manager.h"
+#include "xello/gpu/metal4/metal4_barrier_tracker.h"
+#include "xello/gpu/metal4/metal4_context.h"
+#include "xello/gpu/metal4/metal4_graphics_system.h"
+#include "xello/gpu/metal4/pipeline_cache.h"
+#include "xello/gpu/metal4/texture_cache.h"
+#include "xello/gpu/ucode/msl4_emitter.h"
+#include "xello/gpu/ucode/ucode.h"
+#include "xello/memory/memory.h"
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -35,15 +35,15 @@
 #include <iostream>
 #include <vector>
 
-namespace xmetal::gpu::metal4 {
+namespace xello::gpu::metal4 {
 namespace {
 
 bool RequireLiveMetal4Device() {
   const auto caps = ProbeMetal4Capabilities();
   if (!caps.has_device) {
-    const char* req = std::getenv("XMETAL_REQUIRE_GPU");
+    const char* req = std::getenv("XELLO_REQUIRE_GPU");
     if (req != nullptr && std::string_view(req) == "1") {
-      FAIL("XMETAL_REQUIRE_GPU=1 set, but MTLCreateSystemDefaultDevice() returned nil.");
+      FAIL("XELLO_REQUIRE_GPU=1 set, but MTLCreateSystemDefaultDevice() returned nil.");
     }
     return false;
   }
@@ -349,7 +349,7 @@ struct VertexPosColor4 {
   float r, g, b, a;
 };
 
-void WriteBeVertices4(xmetal::memory::Memory& mem, std::uint32_t phys_addr,
+void WriteBeVertices4(xello::memory::Memory& mem, std::uint32_t phys_addr,
                       std::span<const VertexPosColor4> verts) {
   auto* dst = reinterpret_cast<std::uint32_t*>(mem.TranslatePhysical(phys_addr));
   std::size_t w = 0U;
@@ -470,7 +470,7 @@ TEST_CASE("Phase 5 Golden 1: 7e3 HDR Programmable Blending + 4x MSAA Memoryless 
     SKIP("Metal GPU device unavailable in sandboxed environment.");
   }
 
-  xmetal::memory::Memory memory;
+  xello::memory::Memory memory;
   REQUIRE(memory.Initialize());
 
   constexpr std::uint32_t k_w = 64U;
@@ -682,7 +682,7 @@ TEST_CASE("Phase 5 Golden 2: D24FS8 20e4 Reversed-Z + Depth Bounds + Compute Upl
     SKIP("Metal GPU device unavailable in sandboxed environment.");
   }
 
-  xmetal::memory::Memory memory;
+  xello::memory::Memory memory;
   REQUIRE(memory.Initialize());
 
   constexpr std::uint32_t k_w = 64U;
@@ -937,7 +937,7 @@ TEST_CASE("Phase 5 Golden 3: 4x MSAA Custom Xenos Sample Positions", "[gpu][meta
     SKIP("Metal GPU device unavailable in sandboxed environment.");
   }
 
-  xmetal::memory::Memory memory;
+  xello::memory::Memory memory;
   REQUIRE(memory.Initialize());
 
   constexpr std::uint32_t k_w = 64U;
@@ -1088,7 +1088,7 @@ TEST_CASE("Phase 5 Golden 4: CTX1/DXT3A/BC5 Untile + minLOD + Dirty-Table CRC32 
     SKIP("Metal GPU device unavailable in sandboxed environment.");
   }
 
-  xmetal::memory::Memory memory;
+  xello::memory::Memory memory;
   REQUIRE(memory.Initialize());
 
   constexpr std::uint32_t k_w = 64U;
@@ -1449,7 +1449,7 @@ TEST_CASE("Phase 5 Golden 5: Metal 4.1 Read-Only RGB32Float texture_buffer vfetc
     SKIP("Metal GPU device unavailable in sandboxed environment.");
   }
 
-  xmetal::memory::Memory memory;
+  xello::memory::Memory memory;
   REQUIRE(memory.Initialize());
 
   constexpr std::uint32_t k_w = 64U;
@@ -1653,7 +1653,7 @@ TEST_CASE("Phase 5 Coverage: TextureCache Dimensions/BC Formats + EdramManager M
     SKIP("Metal GPU device unavailable in sandboxed environment.");
   }
 
-  xmetal::memory::Memory memory;
+  xello::memory::Memory memory;
   REQUIRE(memory.Initialize());
 
   Metal4GraphicsConfig cfg{};
@@ -1861,7 +1861,7 @@ TEST_CASE("Phase 5 Coverage 2: EdramManager MRT/Eviction/DepthResolve, TextureCa
     SKIP("Metal GPU device unavailable in sandboxed environment.");
   }
 
-  xmetal::memory::Memory memory;
+  xello::memory::Memory memory;
   REQUIRE(memory.Initialize());
 
   // 1. EdramManager surface cache eviction (cap = 8), fallback RT0, enable_depth_stencil = false,
@@ -1885,9 +1885,9 @@ TEST_CASE("Phase 5 Coverage 2: EdramManager MRT/Eviction/DepthResolve, TextureCa
 
     // Verify GPU MMIO read/write hooks (including kCpRbWptr special case).
     const std::uint32_t clear_mmio =
-        xmetal::memory::xenos_gpu_mmio_base + (RegIndex(Register::kRbClearColor) << 2U);
+        xello::memory::xenos_gpu_mmio_base + (RegIndex(Register::kRbClearColor) << 2U);
     const std::uint32_t wptr_mmio =
-        xmetal::memory::xenos_gpu_mmio_base + (RegIndex(Register::kCpRbWptr) << 2U);
+        xello::memory::xenos_gpu_mmio_base + (RegIndex(Register::kCpRbWptr) << 2U);
     REQUIRE(memory.mmio_registry().Write32(clear_mmio, 0xFF112233U));
     std::uint32_t read_back = 0U;
     REQUIRE(memory.mmio_registry().Read32(clear_mmio, &read_back));
@@ -1906,7 +1906,7 @@ TEST_CASE("Phase 5 Coverage 2: EdramManager MRT/Eviction/DepthResolve, TextureCa
     CHECK(ctx->Config().texture_view_pool_capacity >= 4096U);
     CHECK(ctx->ResidencySetAllocationCount() >= 1U);
     CHECK(ctx->CompletedFenceValue() <= ctx->LastSubmittedFenceValue());
-    CHECK(ctx->GuestRamSizeBytes() == xmetal::memory::physical_ram_size);
+    CHECK(ctx->GuestRamSizeBytes() == xello::memory::physical_ram_size);
     (void)ctx->SupportsGpuTraceCapture();
     CHECK_FALSE(ctx->IsCaptureActive());
     ctx->ConfigureFrameCapture(std::nullopt, {});
@@ -2129,4 +2129,4 @@ TEST_CASE("Phase 5 Coverage 2: EdramManager MRT/Eviction/DepthResolve, TextureCa
   }
 }
 
-}  // namespace xmetal::gpu::metal4
+}  // namespace xello::gpu::metal4

@@ -1,12 +1,12 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/base/clock.h"
-#include "xmetal/base/endian.h"
-#include "xmetal/base/logging.h"
-#include "xmetal/kernel/hle_abi.h"
-#include "xmetal/kernel/xboxkrnl.h"
-#include "xmetal/memory/memory.h"
+#include "xello/base/clock.h"
+#include "xello/base/endian.h"
+#include "xello/base/logging.h"
+#include "xello/kernel/hle_abi.h"
+#include "xello/kernel/xboxkrnl.h"
+#include "xello/memory/memory.h"
 
 #include "xboxkrnl_internal.h"
 
@@ -21,7 +21,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace xmetal::kernel::xboxkrnl {
+namespace xello::kernel::xboxkrnl {
 
 namespace {
 
@@ -713,10 +713,10 @@ void RegisterXboxkrnlExports(KernelState& ks) {
     (void)disp.RegisterHandler(k_xboxkrnl_lib, entry.ordinal, entry.name, entry.handler);
   }
 
-  XMETAL_LOG_INFO(base::LogCategory::kKernel,
-                  "Registered {} xboxkrnl.exe HLE exports ({} functions + {} kernel variables)",
-                  RegisteredXboxkrnlExportCount(), std::size(k_function_table),
-                  k_exported_variable_count);
+  XELLO_LOG_INFO(base::LogCategory::kKernel,
+                 "Registered {} xboxkrnl.exe HLE exports ({} functions + {} kernel variables)",
+                 RegisteredXboxkrnlExportCount(), std::size(k_function_table),
+                 k_exported_variable_count);
 }
 
 void ShutdownXboxkrnlExports(KernelState& ks) {
@@ -729,4 +729,4 @@ std::size_t RegisteredXboxkrnlExportCount() noexcept {
   return std::size(k_function_table) + k_exported_variable_count;
 }
 
-}  // namespace xmetal::kernel::xboxkrnl
+}  // namespace xello::kernel::xboxkrnl

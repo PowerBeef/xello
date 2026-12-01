@@ -1,10 +1,10 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/base/cvar.h"
-#include "xmetal/gpu/metal4/display_link.h"
-#include "xmetal/gpu/metal4/metal4_context.h"
-#include "xmetal/gpu/metal4/metalfx_presenter.h"
+#include "xello/base/cvar.h"
+#include "xello/gpu/metal4/display_link.h"
+#include "xello/gpu/metal4/metal4_context.h"
+#include "xello/gpu/metal4/metalfx_presenter.h"
 
 #include "presentation/present_types.h"
 
@@ -22,7 +22,7 @@
 #include <string>
 #include <string_view>
 
-namespace xmetal::gpu::metal4 {
+namespace xello::gpu::metal4 {
 namespace {
 
 using Catch::Approx;
@@ -30,9 +30,9 @@ using Catch::Approx;
 bool RequireLiveMetal4Device() {
   const auto caps = ProbeMetal4Capabilities();
   if (!caps.has_device) {
-    const char* req = std::getenv("XMETAL_REQUIRE_GPU");
+    const char* req = std::getenv("XELLO_REQUIRE_GPU");
     if (req != nullptr && std::string_view(req) == "1") {
-      FAIL("XMETAL_REQUIRE_GPU=1 set, but MTLCreateSystemDefaultDevice() returned nil.");
+      FAIL("XELLO_REQUIRE_GPU=1 set, but MTLCreateSystemDefaultDevice() returned nil.");
     }
     return false;
   }
@@ -62,7 +62,7 @@ TEST_CASE("Presentation shader POD parameter layouts match MSL 4.1 contracts",
 
 TEST_CASE("MetalFX CVars register defaults and support typed overrides",
           "[gpu][metal4][metalfx][cvar]") {
-  auto& reg = xmetal::base::CVarRegistry::Instance();
+  auto& reg = xello::base::CVarRegistry::Instance();
   reg.ResetForTesting();
 
   RegisterMetalFxCVars();
@@ -345,7 +345,7 @@ TEST_CASE("MetalFX descriptor validation & Metal 4.1 subrectangle bounds math",
   fi.input_height = 720U;
   fi.output_width = 1280U;
   fi.output_height = 720U;
-  fi.requires_prev_color_texture = false;  // Metal 4.1 default in X-Metal
+  fi.requires_prev_color_texture = false;  // Metal 4.1 default in Xello
   REQUIRE(fi.Validate(&err));
 
   FrameInterpolatorParams fip{};
@@ -556,4 +556,4 @@ TEST_CASE("Live EDR present_blit preserves linear RGBA16Float and Xenos 7e3 peak
   ctx.Shutdown();
 }
 
-}  // namespace xmetal::gpu::metal4
+}  // namespace xello::gpu::metal4

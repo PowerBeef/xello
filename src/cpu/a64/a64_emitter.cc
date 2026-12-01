@@ -1,16 +1,16 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/cpu/a64/a64_emitter.h"
+#include "xello/cpu/a64/a64_emitter.h"
 
-#include "xmetal/base/bit_ops.h"
-#include "xmetal/base/logging.h"
+#include "xello/base/bit_ops.h"
+#include "xello/base/logging.h"
 
 #include <bit>
 #include <cassert>
 #include <cstring>
 
-namespace xmetal::cpu::a64 {
+namespace xello::cpu::a64 {
 
 namespace {
 
@@ -644,7 +644,7 @@ void* A64Emitter::EmitHostToGuestThunk(A64CodeCache& cache) {
   cg_->stp(cg_->d12, cg_->d13, ptr(cg_->sp, 128));
   cg_->stp(cg_->d14, cg_->d15, ptr(cg_->sp, 144));
 
-  // Pin canonical X-Metal registers from PPCContext (x0) and A64CodeCache.
+  // Pin canonical Xello registers from PPCContext (x0) and A64CodeCache.
   cg_->mov(cg_->x19, cg_->x0);
   cg_->mov(cg_->x24, cg_->x1);  // Target host block survives InitHost() call.
   cg_->ldr(cg_->x20, ptr(cg_->x19, static_cast<std::uint32_t>(ppc::OffsetOfVirtualMembase())));
@@ -914,9 +914,9 @@ A64EmitOutput A64Emitter::EmitModule(const hir::HIRModule& module) {
              instr = instr->next) {
           if (!EmitInstr(instr)) {
             current_block_ = nullptr;
-            XMETAL_LOG_ERROR(
-                base::LogCategory::kJit, "A64Emitter: unsupported HIR opcode '{}' ({})",
-                hir::OpcodeName(instr->opcode), static_cast<std::uint32_t>(instr->opcode));
+            XELLO_LOG_ERROR(base::LogCategory::kJit, "A64Emitter: unsupported HIR opcode '{}' ({})",
+                            hir::OpcodeName(instr->opcode),
+                            static_cast<std::uint32_t>(instr->opcode));
             return A64EmitOutput{};
           }
         }
@@ -944,9 +944,9 @@ A64EmitOutput A64Emitter::EmitModule(const hir::HIRModule& module) {
         use_long_branches_ = true;
         continue;
       }
-      XMETAL_LOG_ERROR(base::LogCategory::kJit,
-                       "A64Emitter: xbyak_aarch64 emission error ({}: {}) for {} HIR instrs", code,
-                       err.what(), module.InstructionCount());
+      XELLO_LOG_ERROR(base::LogCategory::kJit,
+                      "A64Emitter: xbyak_aarch64 emission error ({}: {}) for {} HIR instrs", code,
+                      err.what(), module.InstructionCount());
       return A64EmitOutput{};
     }
   }
@@ -992,4 +992,4 @@ bool A64Emitter::EmitInstr(const hir::HIRInstr* instr) {
   return EmitCtrlInstr(instr);
 }
 
-}  // namespace xmetal::cpu::a64
+}  // namespace xello::cpu::a64

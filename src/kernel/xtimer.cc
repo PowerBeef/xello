@@ -1,16 +1,16 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/kernel/xtimer.h"
+#include "xello/kernel/xtimer.h"
 
-#include "xmetal/base/clock.h"
-#include "xmetal/base/threading.h"
-#include "xmetal/kernel/kernel_state.h"
+#include "xello/base/clock.h"
+#include "xello/base/threading.h"
+#include "xello/kernel/kernel_state.h"
 
 #include <algorithm>
 #include <utility>
 
-namespace xmetal::kernel {
+namespace xello::kernel {
 
 // ============================================================================
 // TimerWheel
@@ -27,7 +27,7 @@ void TimerWheel::Start() {
   }
   stop_requested_ = false;
   running_ = true;
-  worker_ = base::SpawnThread(base::ThreadRole::kGuestCpu, "xmetal-timer-wheel",
+  worker_ = base::SpawnThread(base::ThreadRole::kGuestCpu, "xello-timer-wheel",
                               [this]() { WorkerLoop(); });
 }
 
@@ -343,4 +343,4 @@ WaitAcquireResult XTimer::TryAcquireLocked(std::uint32_t /*waiter_thread_id*/,
   return WaitAcquireResult::kAcquired;
 }
 
-}  // namespace xmetal::kernel
+}  // namespace xello::kernel

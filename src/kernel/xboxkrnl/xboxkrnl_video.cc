@@ -1,11 +1,11 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/base/logging.h"
-#include "xmetal/gpu/common/graphics_system.h"
-#include "xmetal/kernel/hle_abi.h"
-#include "xmetal/kernel/xboxkrnl.h"
-#include "xmetal/memory/memory.h"
+#include "xello/base/logging.h"
+#include "xello/gpu/common/graphics_system.h"
+#include "xello/kernel/hle_abi.h"
+#include "xello/kernel/xboxkrnl.h"
+#include "xello/memory/memory.h"
 
 #include "xboxkrnl_internal.h"
 
@@ -15,12 +15,12 @@
 #include <memory>
 #include <mutex>
 
-namespace xmetal::kernel::xboxkrnl {
+namespace xello::kernel::xboxkrnl {
 
 namespace {
 
 // Strict subsystem boundary: xboxkrnl_video.cc interacts with the GPU exclusively via
-// xmetal::gpu::IGraphicsSystem (zero Metal / QuartzCore headers).
+// xello::gpu::IGraphicsSystem (zero Metal / QuartzCore headers).
 
 [[nodiscard]] gpu::DisplayMode QueryEffectiveDisplayMode(const KernelState& ks) noexcept {
   if (gpu::IGraphicsSystem* gs = ks.graphics_system(); gs != nullptr) {
@@ -402,4 +402,4 @@ void VdRetrainEDRAMWorker(KernelState& /*ks*/, cpu::ppc::PPCContext& ctx) {
   ReturnStatus(ctx, x_status_success);
 }
 
-}  // namespace xmetal::kernel::xboxkrnl
+}  // namespace xello::kernel::xboxkrnl

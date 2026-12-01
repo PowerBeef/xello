@@ -1,16 +1,16 @@
-# Copyright (c) 2026 X-Metal Contributors
+# Copyright (c) 2026 Xello Contributors
 # SPDX-License-Identifier: BSD-3-Clause
 
-xmetal_add_executable(xmetal-tests
+xello_add_executable(xello-tests
   SOURCES
     phase0_smoke_test.cc
   DEPS
-    xmetal::runtime
-    xmetal::bridge
+    xello::runtime
+    xello::bridge
     Catch2::Catch2WithMain
 )
 
-target_compile_options(xmetal-tests PRIVATE
+target_compile_options(xello-tests PRIVATE
   $<$<COMPILE_LANGUAGE:OBJC,OBJCXX>:-fobjc-arc>
 )
 
@@ -30,4 +30,4 @@ add_subdirectory(gpu/metal4)
 add_subdirectory(apu)
 add_subdirectory(hid)
 
-catch_discover_tests(xmetal-tests)
+catch_discover_tests(xello-tests)

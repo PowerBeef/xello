@@ -1,6 +1,6 @@
-# Antigravity Apple Tooling & Engineering Playbook for X-Metal
+# Antigravity Apple Tooling & Engineering Playbook for Xello
 
-**Target Project:** X-Metal — ground-up Xbox 360 emulator (C++23 core + Swift 6 macOS 27 Liquid Glass app + Metal 4.1 / MetalFX backend)  
+**Target Project:** Xello — ground-up Xbox 360 emulator (C++23 core + Swift 6 macOS 27 Liquid Glass app + Metal 4.1 / MetalFX backend)  
 **Host Baseline Verified:** macOS 27.2.1 (Build `26B131`) · Apple M6 (`arm64`, 12 cores: 2 Super / 4 Performance / 6 Efficiency, 16 GiB unified RAM, 16,384-byte host page size) · Xcode 27.2 (Build `27B52`, SDK `macosx27.2`)  
 **Scope:** Complete audit of installed Antigravity MCP servers, Apple-platform skills, and local macOS CLI developer tools, synthesized into an end-to-end 7-stage engineering lifecycle playbook.
 
@@ -12,7 +12,7 @@ All tools below were verified directly against the local macOS 27.2.1 host envir
 
 ### 1.1 Hardware & OS Baseline
 
-| Property | Verified Value | Engineering Implication for X-Metal |
+| Property | Verified Value | Engineering Implication for Xello |
 |---|---|---|
 | macOS | `27.2.1` (Build `26B131`) | Native macOS 27 Liquid Glass & Metal 4.1 target matches host directly |
 | CPU | Apple M6 (`arm64`), 12 cores (`hw.nperflevels = 3`: 2 Super, 4 Performance, 6 Efficiency) | Pin Xenon PPC64 guest threads / JIT compilation to Super/Performance QoS (`QOS_CLASS_USER_INTERACTIVE`) and background shader pre-warm / VFS I/O to Utility/Efficiency cores |
@@ -22,7 +22,7 @@ All tools below were verified directly against the local macOS 27.2.1 host envir
 
 ### 1.2 Verified Local CLI Tools
 
-| Tool | Path | Verified Version / Status | Role in X-Metal |
+| Tool | Path | Verified Version / Status | Role in Xello |
 |---|---|---|---|
 | `xcodebuild` | `/usr/bin/xcodebuild` | Xcode `27.2` (`27B52`) | App build/archive/export (prefer `mobilebuildmcp` for day-to-day builds; `asc xcode archive` / `xcodebuild -exportArchive` for Developer ID release) |
 | `swift` / `swift package` | `/usr/bin/swift` | Apple Swift `6.4.2` (`swift-driver 1.168.6`, `swiftlang-6.4.2.1.9`, `arm64-apple-macosx27.2.0`) | Swift 6 strict concurrency host app, Swift Testing, SwiftPM packages (**Note:** `PackageDescription.CXXLanguageStandard` exposes `.cxx2b` / `.gnucxx2b`, not `.cxx23`) |
@@ -31,7 +31,7 @@ All tools below were verified directly against the local macOS 27.2.1 host envir
 | `cmake` | `/opt/homebrew/bin/cmake` | `4.5.1` | C++23 core build graph, `compile_commands.json` export, third-party C++ dependencies, `ctest` |
 | `ninja` | `/opt/homebrew/bin/ninja` | `1.13.2` | Sub-second incremental C++23 rebuilds |
 | `ccache` | `/opt/homebrew/bin/ccache` | Installed | Compiler cache for fast C++23 clean/branch rebuilds |
-| `xcodegen` | `/opt/homebrew/bin/xcodegen` | `2.49.0` | Declarative `project.yml` -> `X-Metal.xcodeproj` generation (eliminates `.pbxproj` merge conflicts) |
+| `xcodegen` | `/opt/homebrew/bin/xcodegen` | `2.49.0` | Declarative `project.yml` -> `Xello.xcodeproj` generation (eliminates `.pbxproj` merge conflicts) |
 | `xcproject` | `/opt/homebrew/bin/xcproject` | Installed (bundled with `axiom-mcp`, Swift 6.4 build) | Read-only `.xcodeproj` / `.pbxproj` inspection (`discover`, `inspect`, `settings`) without spawning `xcodebuild` |
 | `xcrun metal` / `xcrun metallib` | Xcode toolchain stub -> Cryptex mount `com.apple.MobileAsset.MetalToolchain-v27.2.47.0.*` | Installed via Cryptex; **blocked (`EPERM`) inside terminal sandbox** (see §4.1) | Offline `.metal` -> `.air` -> `.metallib` shader compilation; run via host-side `mobilebuildmcp` (`xcodebuild`) or unsandboxed |
 | `xctrace` | `/usr/bin/xctrace` | `27.2` (`27B52`); **crashes inside terminal sandbox** writing InstrumentsCLI cache (see §4.1) | Instruments trace recording/export; invoke via `axiom_xcprof_*` or `memorydetective` MCP servers |
@@ -42,7 +42,7 @@ All tools below were verified directly against the local macOS 27.2.1 host envir
 | `brew` / `git` / `python3` / `pkg-config` | `/opt/homebrew/bin`, `/usr/bin` | Homebrew `7.0.17` · Git `2.54.0` · Python `3.15.2` | Dependency & script tooling |
 | Not installed (optional) | — | `tuist`, `sccache`, `metal-shaderconverter` not present | Not required (`xcodegen` + `ccache` + native Xenos UCODE->MSL translator cover all needs) |
 
-### 1.3 Verified Xcode 27.2 Instruments Templates (Relevant to X-Metal)
+### 1.3 Verified Xcode 27.2 Instruments Templates (Relevant to Xello)
 
 Verified directly inside `/Applications/Xcode.app/Contents/Applications/Instruments.app`:
 - **CPU / JIT:** `Time Profiler`, `CPU Profiler`, `CPU Counters`, `Processor Trace` (hardware trace on Apple Silicon M6), `System Trace`, `Swift Concurrency`
@@ -71,7 +71,7 @@ Verified directly inside `/Applications/Xcode.app/Contents/Applications/Instrume
   - `axiom_xcsym_crash` (`file*`, `dsym`, `dsymPaths`, `format: summary|standard|full`, `filter`, `fromMetrickit`, `noCache`, `noDefaults`, `noSpotlight`, `noSymbolicate`, `preferLocallySymbolicated`) — end-to-end parse, dSYM discovery, `atos` symbolication, and classification for `.ips` (v1/v2), MetricKit `MXCrashDiagnostic` JSON, legacy `.crash`, and `.xccrashpoint`. **Critical exit-code contract:** `3` (UUID mismatch), `4` (arch mismatch), and `7` (other images missing/mismatched) still return partial reports; `2` = missing input or missing main-binary dSYM; `1` = usage error or non-crash (`hang_report` / `non_fatal_resource` routed elsewhere); `5`/`6`/`8` = real tool/timeout/output failure.
   - `axiom_xcsym_verify`, `axiom_xcsym_find_dsym`, `axiom_xcsym_list_dsyms`, `axiom_xcsym_resolve` (direct `atos` on `addresses*` + `loadAddr*` + `dsym*`), `axiom_xcsym_triage` (file-path JSONL root-cause clustering), `axiom_xcsym_anonymize` (strips PII before sharing fixtures).
 - **Console Capture (`axiom_xclog_*`, 4 tools — CRITICAL PLATFORM LIMITATION):**
-  - `axiom_xclog_list`, `axiom_xclog_launch`, `axiom_xclog_attach`, `axiom_xclog_show` target **iOS Simulators** (and `show` also supports physical iOS devices via `deviceUdid`). They do **not** capture local macOS desktop app logs — use `memorydetective`'s `logShow`/`logStream` for X-Metal on macOS!
+  - `axiom_xclog_list`, `axiom_xclog_launch`, `axiom_xclog_attach`, `axiom_xclog_show` target **iOS Simulators** (and `show` also supports physical iOS devices via `deviceUdid`). They do **not** capture local macOS desktop app logs — use `memorydetective`'s `logShow`/`logStream` for Xello on macOS!
 - **Key `instructions.md` rules:** Never deny OS/Xcode versions ≥ 26 (Apple jumped 18 -> 26 -> 27); establish `MACOSX_DEPLOYMENT_TARGET` before version-specific advice; cite the Axiom skill name once when it materially shapes an answer.
 
 #### 2. `sosumi` (4 tools · `instructions.md` present)
@@ -103,7 +103,7 @@ Verified directly inside `/Applications/Xcode.app/Contents/Applications/Instrume
   - `captureMemgraph` (`appName` or `pid`, `output*`) — wraps `leaks --outputGraph` for local Mac apps (requires launching target with `MallocStackLogging=1` on macOS 26+).
   - `analyzeMemgraph`, `findCycles`, `findRetainers`, `classifyCycle` (8 known Swift/ObjC retain-cycle antipatterns + `suggestedNextCalls`), `reachableFromCycle`, `countAlive`, `diffMemgraphs`, `analyzeAbandonedMemory` (catches non-cycle leaks: orphaned KVO, NotificationCenter, unbounded caches, singletons), `renderCycleGraph` (Mermaid / DOT), `verifyFix` (before/after cycle-semantic PASS/PARTIAL/FAIL gate with `expectedAliveClasses` and `expectedPatternId`).
   - CI leak harnesses: `detectLeaksInXCTest` / `detectLeaksInXCUITest` (accept `destination`, e.g., `platform=macOS`, and `processName`).
-- **Host macOS Unified Logging (`[mg.log]` — CRITICAL FOR X-METAL):**
+- **Host macOS Unified Logging (`[mg.log]` — CRITICAL FOR XELLO):**
   - `logShow` (`last`, `level: default|info|debug`, `process`, `subsystem`, `predicate`, `maxEntries`) and `logStream` (`durationSec` ≤ 60, `process`, `subsystem`, `predicate`, `level`) wrap macOS `/usr/bin/log` directly on the local Mac.
 - **Swift Symbol Inspection (`[mg.code]`):**
   - `swiftGetSymbolDefinition`, `swiftGetSymbolsOverview`, `swiftGetHoverInfo`, `swiftFindSymbolReferences` (requires IndexStoreDB at `<projectRoot>/.build/index/store`), `swiftSearchPattern` (regex, no LSP/index required).
@@ -113,17 +113,17 @@ Verified directly inside `/Applications/Xcode.app/Contents/Applications/Instrume
 #### 5. `cua-driver_cua-driver` (`cua-driver` v0.68.0 · 63 tools · `instructions.md` present)
 - **Role:** Primary **background-safe native macOS GUI automation, AX tree inspection, screenshot capture, and visual regression** server.
 - **Core macOS tools:** `health_report`, `check_permissions` (`prompt: false` for read-only TCC status), `list_apps`, `list_windows`, `launch_app` (idempotent, background-safe via `FocusRestoreGuard`, supports `creates_new_application_instance` and `additional_arguments`), `get_window_state` (returns **both** compact 250-node AX markdown tree + screenshot; supports `query`, `max_elements`, `since: "latest"` diffs, `include_screenshot: false`, `include_accessibility_tree: false`), `click` / `double_click` / `right_click` / `type_text` / `set_value` / `press_key` / `hotkey` / `scroll` / `drag` / `zoom`, `invoke_menu` (exact native menu bar paths without fronting), `set_window_frame`, `run_steps` (preferred batched execution with `observe: {}`, `wait_for`, `expect`), `run_script` (sandboxed JS loops/branches over `cua` API), `verify_state` (bounded predicate assertions), `agent_display` (virtual off-screen display, 1:1 non-Retina, no TCC needed!), `start_recording` / `stop_recording` (native macOS ScreenCaptureKit `SCStream` + `SCRecordingOutput` MP4 + per-turn `before.png`/`after.png`/`action.json` — zero `ffmpeg` needed on macOS).
-- **Non-negotiable macOS rules (from `MACOS.md` & `instructions.md`):** Never launch apps with `open -a` / `open <path>` or use `osascript activate` / `cliclick` (they steal user focus). Always start narrow with `query`, act by `element_token` (`<snapshot_id>:N`), use pixels `(x, y)` only on non-AX surfaces (like X-Metal's `MTKView` Metal 4 framebuffer), and never treat `effect: "unverifiable"` or `unknown` as success. Deprecated tools to avoid: `get_accessibility_tree`, `replay_trajectory`, `install_ffmpeg`.
+- **Non-negotiable macOS rules (from `MACOS.md` & `instructions.md`):** Never launch apps with `open -a` / `open <path>` or use `osascript activate` / `cliclick` (they steal user focus). Always start narrow with `query`, act by `element_token` (`<snapshot_id>:N`), use pixels `(x, y)` only on non-AX surfaces (like Xello's `MTKView` Metal 4 framebuffer), and never treat `effect: "unverifiable"` or `unknown` as success. Deprecated tools to avoid: `get_accessibility_tree`, `replay_trajectory`, `install_ffmpeg`.
 
 #### 6. `context7_context7` (2 tools · `instructions.md` present)
 - `resolve-library-id` (`libraryName*`, `query*`) -> `query-docs` (`libraryId*`, `query*`, `language`, `version`).
 - **Rules:** Max 3 calls per tool per question; never pass proprietary code, keys, or secrets; prefer over web search for third-party C++23/Swift/CMake library APIs (CMake 4, Catch2/GoogleTest, FFmpeg `libavcodec`, Oaknut/AsmJit, Capstone, zstd/lz4, Swift Testing, Sparkle).
 
-#### 7. Bonus Pre-Installed Non-Apple-Exclusive MCPs Useful for X-Metal
+#### 7. Bonus Pre-Installed Non-Apple-Exclusive MCPs Useful for Xello
 Inspection of `/Users/patricedery/.gemini/antigravity/mcp/` revealed three additional configured MCP servers that directly fill gaps in an Xbox 360 emulator workflow:
 - **`lldb-mcp`** (2 tools: `debugger_list`, `command`) — fills the **macOS native LLDB gap** left by MobileBuildMCP's simulator-only `debugging` workflow; essential for live inspection of ARM64 JIT code buffers, `SIGSEGV`/`EXC_BAD_ACCESS` writewatch traps, register state, and C++23/Swift mixed stacks.
 - **`pyghidra-mcp`** (20 tools: `import_binary`, `decompile_function`, `disassemble`, `list_imports`, `list_exports`, `list_xrefs`, `search_code`, `gen_callgraph`, etc.) — valuable for clean-room analysis of homebrew / test PPC64 XEX2 binaries, ABI/calling-convention verification, and kernel ordinal dispatch inspection.
-- **`perfetto-mcp`** (12 tools) — Android-oriented by default (`anr_*`, `binder_*`), **but** its generic `execute_sql_query` and `find_slices` work on standard Perfetto `.pftrace` files if X-Metal instruments its C++23 JIT/GPU scheduler with Perfetto SDK track events for cross-thread timeline SQL queries.
+- **`perfetto-mcp`** (12 tools) — Android-oriented by default (`anr_*`, `binder_*`), **but** its generic `execute_sql_query` and `find_slices` work on standard Perfetto `.pftrace` files if Xello instruments its C++23 JIT/GPU scheduler with Perfetto SDK track events for cross-thread timeline SQL queries.
 
 ### 2.2 Installed Apple-Relevant Skills Summary
 
@@ -145,7 +145,7 @@ Inspection of `/Users/patricedery/.gemini/antigravity/mcp/` revealed three addit
 
 ### 3.1 Master Tooling Matrix
 
-| Stage | Primary MCP / Skill | Secondary / Fallback Tools | Key Commands / Skills | Critical macOS 27 / X-Metal Rule |
+| Stage | Primary MCP / Skill | Secondary / Fallback Tools | Key Commands / Skills | Critical macOS 27 / Xello Rule |
 |---|---|---|---|---|
 | **1. Architecture & API Verification** | `sosumi` + `axiom` + `context7` | Local `MacOSX.sdk` headers / `.swiftinterface` | `searchAppleDocumentation`, `fetchAppleVideoTranscript`, `axiom_search_skills(source:"apple"\|"axiom")`, `query-docs` | Verify Swift/Metal protocol conformances & Metal 4.1 symbols directly against `MacOSX.sdk` headers; never trust training memory for OS 26/27 APIs |
 | **2. Scaffolding, Swift 6 + C++23 Build & Testing** | `mobilebuildmcp` + `cmake`/`ninja` | `xcodegen` 2.49.0, `xcproject`, `ctest`, `swiftlint`, `xcrun swift-format`, LLVM `clang-tidy` | `session_show_defaults`, `build_macos`, `test_macos`, `swift_package_test`, `get_coverage_report` | Link C++23 core with **Apple Clang 21** (not Homebrew LLVM 23); SwiftPM uses `.cxx2b` not `.cxx23`; delegate Xcode/Metal builds to host-side `mobilebuildmcp` to bypass sandbox traps |
@@ -166,7 +166,7 @@ Inspection of `/Users/patricedery/.gemini/antigravity/mcp/` revealed three addit
    - **Mandatory verification step (per `sosumi/instructions.md`):** Confirm exact method signatures, `@available(macOS 27, *)` gates, and generic conformance clauses against local SDK headers (`/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/System/Library/Frameworks/Metal.framework/Headers/MTL4*.h` and `.swiftinterface` files).
 2. **Apple-Platform Engineering Patterns (`axiom`):**
    - Run `axiom_search_skills` with targeted queries and read only needed sections via `axiom_read_skill`.
-   - High-value verified skills for X-Metal:
+   - High-value verified skills for Xello:
      - Graphics & Games: `axiom-graphics--metal-migration`, `axiom-graphics--metal-migration-ref`, `axiom-graphics--display-performance`, `axiom-graphics--hdr-color-ref`, `axiom-graphics--resizable-rendering`, `axiom-games--game-input`.
      - Swift 6 & Ownership: `axiom-concurrency--swift-concurrency`, `axiom-concurrency--synchronization`, `axiom-swift--ownership-conventions`, plus Xcode 27.2's bundled `Swift-InlineArray-Span.md` and `Swift-Concurrency-Updates.md` (`source: "apple"`).
      - macOS Host Architecture: `axiom-macos--appkit-interop`, `axiom-macos--windows`, `axiom-macos--menus-and-commands`, `axiom-macos--settings`, `axiom-macos--direct-distribution`.
@@ -180,38 +180,38 @@ Inspection of `/Users/patricedery/.gemini/antigravity/mcp/` revealed three addit
 
 ##### Recommended Hybrid Build Topology
 ```text
-x-metal/
+xello/
 ├── core/                         # Pure C++23 emulator engine (CMake 4.5.1 + Ninja 1.13.2)
-│   ├── CMakeLists.txt            # Exports compile_commands.json; builds libxmetal_core.a + ctest suites
+│   ├── CMakeLists.txt            # Exports compile_commands.json; builds libxello_core.a + ctest suites
 │   ├── CMakePresets.json         # macos-arm64-debug, macos-arm64-profile, macos-arm64-release (Apple Clang 21!)
-│   ├── include/xmetal_bridge/    # Narrow C ABI + Swift-interop-clean C++23 facade + module.modulemap
+│   ├── include/xello_bridge/    # Narrow C ABI + Swift-interop-clean C++23 facade + module.modulemap
 │   └── src/{base,cpu,memory,gpu,kernel,apu,vfs,hid}/
 ├── shaders/                      # Static Metal 4.1 .metal shaders (eDRAM resolve, swizzle, blit, UI)
-├── Packages/XMetalKit/           # Local SwiftPM package (Swift 6.4.2): Metal 4.1 host, GameController, ViewModels
+├── Packages/XelloKit/           # Local SwiftPM package (Swift 6.4.2): Metal 4.1 host, GameController, ViewModels
 │   └── Package.swift             # If wrapping C++ directly: cxxLanguageStandard: .cxx2b (NOT .cxx23!)
-├── app/                          # Native macOS 27 SwiftUI + AppKit Liquid Glass app + X-Metal.entitlements
-├── project.yml                   # XcodeGen 2.49.0 spec -> generates X-Metal.xcodeproj (committed or generated)
+├── app/                          # Native macOS 27 SwiftUI + AppKit Liquid Glass app + Xello.entitlements
+├── project.yml                   # XcodeGen 2.49.0 spec -> generates Xello.xcodeproj (committed or generated)
 ├── .mobilebuildmcp/config.yaml   # Persisted macOS defaults for MobileBuildMCP
 └── docs/
 ```
 
 ##### How to Make `mobilebuildmcp` Seamless with C++23 + Swift 6
-1. **Generate `X-Metal.xcodeproj` declaratively with `xcodegen 2.49.0`** (`project.yml`):
+1. **Generate `Xello.xcodeproj` declaratively with `xcodegen 2.49.0`** (`project.yml`):
    - Define three build configurations: `Debug` (`-O0 -g`), **`Profile`** (`-O2 -g -fno-omit-frame-pointer`, `DEBUG_INFORMATION_FORMAT = dwarf-with-dsym` — essential for Instruments/`axiom_xcprof`/`axiom_xcsym` on JIT/C++ frames), and `Release` (`-O3 -flto=thin`, `dwarf-with-dsym`, Hardened Runtime).
-   - Add an Xcode **Pre-Build Run Script Phase** (or External Build System target dependency) that invokes `cmake --build --preset macos-arm64-${CONFIGURATION}` using **explicit `.xcfilelist` input/output paths** (`libxmetal_core.a` + bridge headers) so incremental `build_macos` runs skip CMake work in milliseconds when C++ files are untouched.
+   - Add an Xcode **Pre-Build Run Script Phase** (or External Build System target dependency) that invokes `cmake --build --preset macos-arm64-${CONFIGURATION}` using **explicit `.xcfilelist` input/output paths** (`libxello_core.a` + bridge headers) so incremental `build_macos` runs skip CMake work in milliseconds when C++ files are untouched.
    - **Compiler/ABI discipline:** Always pin `CMAKE_CXX_COMPILER=/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang++` (Apple Clang 21.0.0) in `CMakePresets.json` so `libc++`, Swift/C++ interop (`-cxx-interoperability-mode=default`), DWARF debug info, and Mach-O UUIDs match Xcode 27.2. Use Homebrew LLVM 23.1.6 **only** for offline `clang-tidy` / `clang-format` / `clangd` analysis.
-   - **Narrow Bridge Boundary:** Expose a clean C ABI (or small non-templated C++23 facade with `SWIFT_IMMORTAL_REFERENCE` / `SWIFT_SHARED_REFERENCE` annotations) in `include/xmetal_bridge/module.modulemap`. Never expose raw template-heavy HIR/JIT/PM4 internals directly to Swift's C++ importer (avoids slow Swift compiles and fragile importer diagnostics).
+   - **Narrow Bridge Boundary:** Expose a clean C ABI (or small non-templated C++23 facade with `SWIFT_IMMORTAL_REFERENCE` / `SWIFT_SHARED_REFERENCE` annotations) in `include/xello_bridge/module.modulemap`. Never expose raw template-heavy HIR/JIT/PM4 internals directly to Swift's C++ importer (avoids slow Swift compiles and fragile importer diagnostics).
    - **Static `.metal` shaders** live in the Xcode target's Sources build phase so `xcodebuild` (invoked host-side by `mobilebuildmcp`) compiles them automatically using Xcode's Metal Toolchain Cryptex without hitting terminal sandbox `EPERM`.
 2. **Configure `mobilebuildmcp` session defaults once:**
    - First in every session, call `session_show_defaults`.
    - Initialize `.mobilebuildmcp/config.yaml` via:
      ```json
      session_set_defaults({
-       "projectPath": "/Users/patricedery/Coding projects/x-metal/X-Metal.xcodeproj",
-       "scheme": "X-Metal",
+       "projectPath": "/Users/patricedery/Coding projects/x-metal/Xello.xcodeproj",
+       "scheme": "Xello",
        "configuration": "Debug",
        "arch": "arm64",
-       "bundleId": "com.xmetal.emulator",
+       "bundleId": "com.xello.emulator",
        "persist": true
      })
      ```
@@ -219,9 +219,9 @@ x-metal/
 3. **Two-Tier Automated Test & Coverage Loop:**
    - **Tier 1 — Fast C++23 Core Unit Tests (`cmake` + `ninja` + `ctest`):** Test PPC64 instruction decode, HIR optimization passes, ARM64 emitter encoding, big-endian memory/16 KiB writewatch logic, XEX2 loader, PM4 parser, and Xenos UCODE->MSL translation directly in the sandbox (set `CLANG_MODULE_CACHE_PATH=/tmp/clang-module-cache` if any Apple framework headers are included).
    - **Tier 2 — Full macOS Host, Bridge & Metal 4.1 Integration Tests (`mobilebuildmcp`):**
-     - `swift_package_test({packagePath: "Packages/XMetalKit", parallel: true, showCodecov: true})` for pure Swift 6 modules.
-     - `test_macos({extraArgs: ["-enableCodeCoverage", "YES", "-resultBundlePath", ".build/X-Metal.xcresult"]})` for live Metal 4.1 device pipelines, `MTL4FX` scalers, Swift<->C++ bridge, and UI view models.
-     - Inspect line-level coverage via `get_coverage_report({xcresultPath: ".build/X-Metal.xcresult", showFiles: true})` and `get_file_coverage`.
+     - `swift_package_test({packagePath: "Packages/XelloKit", parallel: true, showCodecov: true})` for pure Swift 6 modules.
+     - `test_macos({extraArgs: ["-enableCodeCoverage", "YES", "-resultBundlePath", ".build/Xello.xcresult"]})` for live Metal 4.1 device pipelines, `MTL4FX` scalers, Swift<->C++ bridge, and UI view models.
+     - Inspect line-level coverage via `get_coverage_report({xcresultPath: ".build/Xello.xcresult", showFiles: true})` and `get_file_coverage`.
    - On build/test failures, load Axiom's `build-fixer` or `test-failure-analyzer` agent (`axiom_get_agent`) and `axiom-build--build-debugging` / `axiom-testing--swift-testing`.
 
 ---
@@ -232,23 +232,23 @@ Always profile the **`Profile` build configuration** (`-O2 -g -fno-omit-frame-po
 1. **CPU JIT, PPC64 Dispatch & CI Regression Gating (`axiom_xcprof_*`):**
    - Preflight once: `axiom_xcprof_doctor`.
    - Record against the host Mac (defaults to `device: "host"`):
-     - General CPU hotspots: `axiom_xcprof_record({attach: "X-Metal", template: "Time Profiler", timeLimit: "30s"})` (or `launch` with `allowLaunch: true` for deterministic headless benchmark runs).
+     - General CPU hotspots: `axiom_xcprof_record({attach: "Xello", template: "Time Profiler", timeLimit: "30s"})` (or `launch` with `allowLaunch: true` for deterministic headless benchmark runs).
      - Microarchitectural JIT tuning on Apple M6 (branch mispredicts, icache misses from self-modifying code, TLB pressure): record with `template: "CPU Counters"` or `template: "Processor Trace"`.
      - Real-time XMA2/CoreAudio underruns: `template: "Audio System Trace"`.
-   - Analyze structured hotspots: `axiom_xcprof_analyze({trace: "<path>.trace", userBinary: "X-Metal", hangThresholdMs: 250})`.
+   - Analyze structured hotspots: `axiom_xcprof_analyze({trace: "<path>.trace", userBinary: "Xello", hangThresholdMs: 250})`.
    - **Automated CI JIT regression gate:** Run `axiom_xcprof_compare({baseline: "base.trace", current: "pr.trace", failOnRegression: true, thresholdPct: 3.0})` to catch per-function CPU regressions in PPC64->ARM64 codegen or command-processor parsing.
 
 2. **Memory Footprint, Retain Cycles & Abandoned Caches (`memorydetective`):**
-   - Launch X-Metal with **`MallocStackLogging=1`** (mandatory on macOS 26+ for `leaks --outputGraph` to capture complete allocation stacks; pass via `session_set_defaults` `env` or launch environment).
+   - Launch Xello with **`MallocStackLogging=1`** (mandatory on macOS 26+ for `leaks --outputGraph` to capture complete allocation stacks; pass via `session_set_defaults` `env` or launch environment).
    - **Interactive leak & abandoned-memory loop (critical for 512 MiB UMA + shader/texture cache eviction on 16 GiB Macs):**
-     1. Boot title A -> `captureMemgraph({appName: "X-Metal", output: "/tmp/before.memgraph"})`.
-     2. Unload title A / boot title B / repeat -> `captureMemgraph({appName: "X-Metal", output: "/tmp/after.memgraph"})`.
+     1. Boot title A -> `captureMemgraph({appName: "Xello", output: "/tmp/before.memgraph"})`.
+     2. Unload title A / boot title B / repeat -> `captureMemgraph({appName: "Xello", output: "/tmp/after.memgraph"})`.
      3. Cycle analysis: `analyzeMemgraph` -> `classifyCycle` -> `findRetainers` -> `reachableFromCycle` -> `renderCycleGraph` (Mermaid).
      4. **Non-cycle leak analysis (catches orphaned KVO/NotificationCenter, leaked `MTLBuffer`/texture cache entries, SwiftUI closures):** `analyzeAbandonedMemory({beforePath, afterPath})`.
      5. Jump straight to Swift culprit declarations via `swiftGetSymbolDefinition` / `swiftFindSymbolReferences` (requires IndexStoreDB at `.build/index/store`) / `swiftSearchPattern`.
      6. Gate the fix with `verifyFix({before, after, expectedPatternId, expectedAliveClasses: [...]})`.
    - **Trace-based memory analysis:** Record with `Allocations`, `Leaks`, or `Game Memory` templates -> `inspectTrace` / `summarizeTrace` -> `analyzeAllocations`, `analyzeMemoryFootprint` (tracks peak resident/dirty bytes and VM regions across guest RAM + Metal heaps), `analyzeLeakTimeline`.
-   - **CI leak testing:** Use `detectLeaksInXCTest({scheme: "X-Metal", destination: "platform=macOS", processName: "X-Metal", testCaseFilter: "..."})`.
+   - **CI leak testing:** Use `detectLeaksInXCTest({scheme: "Xello", destination: "platform=macOS", processName: "Xello", testCaseFilter: "..."})`.
 
 3. **GPU Frame-Time, Hitches, Hangs & Launch Profiling (`memorydetective` + Xcode Metal Debugger):**
    - Discover the local Mac's UDID via `listTraceDevices` and available templates via `listTraceTemplates`.
@@ -262,17 +262,17 @@ Always profile the **`Profile` build configuration** (`-O2 -g -fno-omit-frame-po
 
 #### Stage 4: Crash Symbolication & Runtime Log Triage
 1. **Crash Symbolication (`axiom_xcsym_*`):**
-   - When X-Metal crashes (`~/Library/Logs/DiagnosticReports/X-Metal-*.ips` or TestFlight/MetricKit diagnostics):
+   - When Xello crashes (`~/Library/Logs/DiagnosticReports/Xello-*.ips` or TestFlight/MetricKit diagnostics):
      1. Validate dSYM UUID/arch parity: `axiom_xcsym_verify({file: "<crash>.ips", dsymPaths: "<build_dsym_dir>"})`.
      2. Symbolicate & classify end-to-end: `axiom_xcsym_crash({file: "<crash>.ips", format: "standard"})`. Check exit codes (`3`/`4`/`7` indicate partial symbolication; exit `1` with `hang_report` routes to `memorydetective` `analyzeHangs`).
      3. Locate missing dSYMs with `axiom_xcsym_find_dsym` / `axiom_xcsym_list_dsyms`, or resolve ad-hoc addresses with `axiom_xcsym_resolve({dsym, loadAddr, addresses})`.
      4. Cluster bulk crash corpora via `axiom_xcsym_triage` (file-path JSONL) and scrub PII with `axiom_xcsym_anonymize` before attaching logs to issues.
-   - **Emulator JIT Symbolication Caveat:** Dynamically emitted ARM64 blocks inside `MAP_JIT` regions are **not** Mach-O binaries and have **no dSYM**. `axiom_xcsym_*` will symbolicate all C++23/Swift host frames cleanly, while JIT frames appear as raw hex PCs. **Required X-Metal engineering measure:** Maintain a lock-free ring/table mapping host JIT code ranges `[host_pc_start, host_pc_end) -> (guest_ppc_addr, block_hash, xex_module)` and dump it to crash metadata (plus provide a lightweight `lldb-mcp` helper command to resolve JIT PCs interactively during live debugging!).
+   - **Emulator JIT Symbolication Caveat:** Dynamically emitted ARM64 blocks inside `MAP_JIT` regions are **not** Mach-O binaries and have **no dSYM**. `axiom_xcsym_*` will symbolicate all C++23/Swift host frames cleanly, while JIT frames appear as raw hex PCs. **Required Xello engineering measure:** Maintain a lock-free ring/table mapping host JIT code ranges `[host_pc_start, host_pc_end) -> (guest_ppc_addr, block_hash, xex_module)` and dump it to crash metadata (plus provide a lightweight `lldb-mcp` helper command to resolve JIT PCs interactively during live debugging!).
 2. **Runtime Log Triage (`memorydetective` — NOT `axiom_xclog_*`):**
-   - Instrument C++23 (`os_log_create("com.xmetal.emulator", "jit"|"gpu"|"kernel"|"apu"|"vfs")`) and Swift 6 (`Logger(subsystem: "com.xmetal.emulator", category: ...)`) using macOS Unified Logging.
-   - **Important:** Do **not** call `axiom_xclog_*` for X-Metal on macOS (those tools target iOS Simulators / physical iOS devices). Instead use:
-     - Live bounded capture: `memorydetective` `logStream({process: "X-Metal", subsystem: "com.xmetal.emulator", level: "debug", durationSec: 30})`.
-     - Post-mortem lookback: `memorydetective` `logShow({process: "X-Metal", subsystem: "com.xmetal.emulator", last: "5m", level: "info"})`.
+   - Instrument C++23 (`os_log_create("com.xello.emulator", "jit"|"gpu"|"kernel"|"apu"|"vfs")`) and Swift 6 (`Logger(subsystem: "com.xello.emulator", category: ...)`) using macOS Unified Logging.
+   - **Important:** Do **not** call `axiom_xclog_*` for Xello on macOS (those tools target iOS Simulators / physical iOS devices). Instead use:
+     - Live bounded capture: `memorydetective` `logStream({process: "Xello", subsystem: "com.xello.emulator", level: "debug", durationSec: 30})`.
+     - Post-mortem lookback: `memorydetective` `logShow({process: "Xello", subsystem: "com.xello.emulator", last: "5m", level: "info"})`.
    - For deep C++23/JIT signal crashes (e.g., writewatch `EXC_BAD_ACCESS` handlers, corrupted PPC registers), attach with **`lldb-mcp`** (`debugger_list`, `command`) and load Axiom's `axiom-build--lldb` / `crash-analyzer` guidance.
 
 ---
@@ -292,11 +292,11 @@ Always profile the **`Profile` build configuration** (`-O2 -g -fno-omit-frame-po
      4. Post-implementation audits: run Axiom's `liquid-glass-auditor`, `swiftui-performance-analyzer`, and `accessibility-auditor` agents (`axiom_get_agent`) alongside `/impeccable audit`, `/impeccable harden`, and `/impeccable polish`.
 
 2. **Automated Native macOS GUI & Visual Verification (`cua-driver` — NOT `mobilebuildmcp`):**
-   - **Do NOT use `mobilebuildmcp`'s `screenshot` or `snapshot_ui` for X-Metal on macOS** — those tools are strictly `targetPlatforms: [iOS]` Simulator tools. (Reserve them only if X-Metal ever builds an iOS/iPadOS companion harness.)
+   - **Do NOT use `mobilebuildmcp`'s `screenshot` or `snapshot_ui` for Xello on macOS** — those tools are strictly `targetPlatforms: [iOS]` Simulator tools. (Reserve them only if Xello ever builds an iOS/iPadOS companion harness.)
    - **Canonical `cua-driver` macOS verification loop:**
      1. Preflight read-only: `health_report()` or `check_permissions({prompt: false})`. Confirm `accessibility` and `screen_recording` are granted (if missing, follow `cua-driver permissions grant` — see §4.3).
-     2. Optional isolated virtual screen (keeps the developer's main monitor undisturbed): `agent_display({action: "create", width: 1440, height: 900, name: "xmetal-qa", session: "qa-1"})` -> `set_window_frame` to move X-Metal onto that display (1:1 non-Retina pixels!).
-     3. Background-safe launch (never `open -a`): `launch_app({bundle_id: "com.xmetal.emulator", session: "qa-1"})`.
+     2. Optional isolated virtual screen (keeps the developer's main monitor undisturbed): `agent_display({action: "create", width: 1440, height: 900, name: "xello-qa", session: "qa-1"})` -> `set_window_frame` to move Xello onto that display (1:1 non-Retina pixels!).
+     3. Background-safe launch (never `open -a`): `launch_app({bundle_id: "com.xello.emulator", session: "qa-1"})`.
      4. Narrow AX + visual observation: `get_window_state({pid, window_id, query: "Library|Settings|Play", session: "qa-1"})`. Every call returns both a bounded AX tree (with `element_token` `<snapshot_id>:N`) and a screenshot.
      5. Batched interaction & assertion: drive controls via `run_steps({pid, window_id, session: "qa-1", steps: [...], observe: {}})` (or `run_script` for multi-title loops and `invoke_menu` for macOS menu-bar actions like `["Emulation", "Reset"]`). Re-read with `since: "latest"` diffs!
      6. Deterministic postcondition check: `verify_state({pid, window_id, expect: [...], include_screenshot: true})`.
@@ -307,8 +307,8 @@ Always profile the **`Profile` build configuration** (`-O2 -g -fno-omit-frame-po
 
 #### Stage 6: Signing, Hardened Runtime (`allow-jit`), Developer ID Notarization & Release
 ##### Distribution Channel & Entitlements Architecture
-- **Channel:** Direct macOS distribution (**Developer ID Application + Hardened Runtime + Apple Notarization**, optionally Sparkle updates). Do **not** target the Mac App Store while X-Metal uses a dynamic ARM64 JIT (`MAP_JIT`), because App Sandbox + MAS review policies are incompatible with unrestricted console-emulator dynamic code generation.
-- **Minimal Required Entitlements (`X-Metal.entitlements`):**
+- **Channel:** Direct macOS distribution (**Developer ID Application + Hardened Runtime + Apple Notarization**, optionally Sparkle updates). Do **not** target the Mac App Store while Xello uses a dynamic ARM64 JIT (`MAP_JIT`), because App Sandbox + MAS review policies are incompatible with unrestricted console-emulator dynamic code generation.
+- **Minimal Required Entitlements (`Xello.entitlements`):**
   - `com.apple.security.cs.allow-jit = true` — permits `mmap(..., MAP_JIT)` + per-thread Apple Silicon W^X toggling via `pthread_jit_write_protect_np(0/1)`. **Prefer `allow-jit` strictly over the overly permissive `com.apple.security.cs.allow-unsigned-executable-memory`**, and keep `com.apple.security.app-sandbox = false`.
   - Keep library validation enabled (`com.apple.security.cs.disable-library-validation` omitted) unless loading user-supplied unsigned plugins; sign every bundled dylib/framework (e.g., FFmpeg) with your Developer ID and `--timestamp`.
   - **Hardened Runtime hardware entitlements (only when needed):** Add `com.apple.security.device.audio-input = true` (+ `NSMicrophoneUsageDescription` in `Info.plist`) *only* if Xbox 360 headset microphone passthrough is implemented, and `com.apple.security.device.bluetooth = true` (+ `NSBluetoothAlwaysUsageDescription`) *only* if raw Bluetooth access beyond `GameController` is needed. Do **not** add `com.apple.security.device.usb` — that is an App Sandbox entitlement, not a Hardened Runtime entitlement (and standard USB/Bluetooth controllers via `GameController` / IOKit HID do not need it when `com.apple.security.app-sandbox = false`).
@@ -327,13 +327,13 @@ Always profile the **`Profile` build configuration** (`-O2 -g -fno-omit-frame-po
    - Note (`asc-signing-setup/SKILL.md`): Developer ID Application / Installer certificates **cannot** be created via the App Store Connect API — create them at `https://developer.apple.com/account/resources/certificates/add`. If `codesign` errors with `"Invalid trust settings"` / `errSecInternalComponent`, audit `security dump-trust-settings` and remove custom overrides via `security remove-trusted-cert`.
 2. **Version Bump & Archive (`asc-xcode-build`):**
    ```bash
-   asc xcode version view --project "X-Metal.xcodeproj" --output json
+   asc xcode version view --project "Xello.xcodeproj" --output json
    asc xcode archive \
-     --project "X-Metal.xcodeproj" \
-     --scheme "X-Metal" \
+     --project "Xello.xcodeproj" \
+     --scheme "Xello" \
      --configuration Release \
      --clean \
-     --archive-path ".asc/artifacts/X-Metal.xcarchive" \
+     --archive-path ".asc/artifacts/Xello.xcarchive" \
      --xcodebuild-flag=-destination \
      --xcodebuild-flag=generic/platform=macOS \
      --output json
@@ -342,15 +342,15 @@ Always profile the **`Profile` build configuration** (`-O2 -g -fno-omit-frame-po
    - **`asc xcode export --method` only accepts `app-store-connect`, `release-testing`, `debugging`, or `enterprise` — it does NOT support `developer-id`.** Therefore, follow `asc-notarization/SKILL.md` with an explicit `ExportOptions.developer-id.plist` (`method = developer-id`, `signingStyle = automatic`, `teamID = <TEAM_ID>`):
      ```bash
      xcodebuild -exportArchive \
-       -archivePath ".asc/artifacts/X-Metal.xcarchive" \
+       -archivePath ".asc/artifacts/Xello.xcarchive" \
        -exportPath ".asc/artifacts/export" \
        -exportOptionsPlist "Packaging/ExportOptions.developer-id.plist"
      ```
    - For isolated CI signing without mutating the login keychain, wrap the export in `asc signing run --identity ... --identity-password-file ... -- xcodebuild -exportArchive ...`. (Note: `asc signing sync push` rejects private-identity sync for `MAC_APP_DIRECT`.)
    - **Verify signature, Hardened Runtime, timestamp, and `allow-jit` entitlement before upload:**
      ```bash
-     codesign -dvvv ".asc/artifacts/export/X-Metal.app" 2>&1 | grep -E "Authority|Timestamp|flags="
-     codesign -d --entitlements :- ".asc/artifacts/export/X-Metal.app"
+     codesign -dvvv ".asc/artifacts/export/Xello.app" 2>&1 | grep -E "Authority|Timestamp|flags="
+     codesign -d --entitlements :- ".asc/artifacts/export/Xello.app"
      ```
      Confirm `Authority=Developer ID Application: ...`, `Timestamp=...`, `flags=...(runtime)`, and `com.apple.security.cs.allow-jit` = `<true/>`.
 4. **Notarize, Staple & Gatekeeper-Verify (`asc` 7.8.0):**
@@ -359,38 +359,38 @@ Always profile the **`Profile` build configuration** (`-O2 -g -fno-omit-frame-po
    - **Option A — DMG Release Flow (drag-and-drop installer):**
      ```bash
      # 1. Create and codesign the DMG itself (Developer ID + secure timestamp)
-     hdiutil create -volname "X-Metal" -srcfolder ".asc/artifacts/export/X-Metal.app" -ov -format UDZO ".asc/artifacts/X-Metal.dmg"
-     codesign --force --timestamp --sign "Developer ID Application: YOUR NAME (TEAM_ID)" ".asc/artifacts/X-Metal.dmg"
+     hdiutil create -volname "Xello" -srcfolder ".asc/artifacts/export/Xello.app" -ov -format UDZO ".asc/artifacts/Xello.dmg"
+     codesign --force --timestamp --sign "Developer ID Application: YOUR NAME (TEAM_ID)" ".asc/artifacts/Xello.dmg"
 
      # 2. Submit the signed DMG via Apple Notary API v2 (requires explicit user confirmation + unsandboxed HTTPS)
-     asc notarization submit --file ".asc/artifacts/X-Metal.dmg" --wait --output json
+     asc notarization submit --file ".asc/artifacts/Xello.dmg" --wait --output json
      # On failure, inspect the Notary diagnostic log:
      asc notarization log --id "<SUBMISSION_ID>"
 
      # 3. Staple and validate the notarized DMG, and verify Gatekeeper acceptance
-     asc notarization staple --file ".asc/artifacts/X-Metal.dmg" --confirm
-     asc notarization validate --file ".asc/artifacts/X-Metal.dmg"
-     spctl -a -vvv -t open --context context:primary-signature ".asc/artifacts/X-Metal.dmg"
+     asc notarization staple --file ".asc/artifacts/Xello.dmg" --confirm
+     asc notarization validate --file ".asc/artifacts/Xello.dmg"
+     spctl -a -vvv -t open --context context:primary-signature ".asc/artifacts/Xello.dmg"
      ```
    - **Option B — ZIP / Sparkle Release Flow (notarize `.app` via `.zip`, staple `.app`, then repackage):**
      ```bash
      # 1. Package the signed .app into a submission ZIP (uses ditto; never overwrites existing output)
      asc notarization package \
-       --file ".asc/artifacts/export/X-Metal.app" \
-       --output-path ".asc/artifacts/X-Metal-submit.zip"
+       --file ".asc/artifacts/export/Xello.app" \
+       --output-path ".asc/artifacts/Xello-submit.zip"
 
      # 2. Submit via Apple Notary API v2 (requires explicit user confirmation + unsandboxed HTTPS)
-     asc notarization submit --file ".asc/artifacts/X-Metal-submit.zip" --wait --output json
+     asc notarization submit --file ".asc/artifacts/Xello-submit.zip" --wait --output json
      # On failure, inspect the Notary diagnostic log:
      asc notarization log --id "<SUBMISSION_ID>"
 
      # 3. Staple & validate the contained .app bundle (ZIPs cannot be stapled directly), then recreate the distributable ZIP
-     asc notarization staple --file ".asc/artifacts/export/X-Metal.app" --confirm
-     asc notarization validate --file ".asc/artifacts/export/X-Metal.app"
-     spctl -a -vvv -t exec ".asc/artifacts/export/X-Metal.app"
+     asc notarization staple --file ".asc/artifacts/export/Xello.app" --confirm
+     asc notarization validate --file ".asc/artifacts/export/Xello.app"
+     spctl -a -vvv -t exec ".asc/artifacts/export/Xello.app"
      asc notarization package \
-       --file ".asc/artifacts/export/X-Metal.app" \
-       --output-path ".asc/artifacts/X-Metal-dist.zip"
+       --file ".asc/artifacts/export/Xello.app" \
+       --output-path ".asc/artifacts/Xello-dist.zip"
      ```
    - Also consult Axiom's `axiom-macos--direct-distribution` and `axiom-security--code-signing` skills for nested dylib signing and Sparkle EdDSA update verification.
 
@@ -407,7 +407,7 @@ Always profile the **`Profile` build configuration** (`-O2 -g -fno-omit-frame-po
 | **Opt-in out-of-band UX features** (e.g., pause-screen OCR/translation overlay for import Xbox 360 titles, local compatibility Q&A) | N/A | **YES (Strictly Isolated)** | Must run out-of-band from the emulation loop inside a dedicated Swift `actor` (since `MLXArray` is non-`Sendable` and lazy ops are not thread-safe) and must never block the main or GPU submission thread. |
 
 **Mandatory 16 GiB Unified-Memory Guardrail if `swift-mlx` Is Ever Added:**
-Coordinate any auxiliary MLX workload through `WiredMemoryManager.shared` using `WiredMemoryTicket` (`.reservation` for weights while idle, `.active` via `withWiredLimit` only during inference) with a custom `CappedPolicy` (see `swift-mlx/references/wired-memory.md`) so MLX never starves X-Metal's 512 MiB guest RAM, JIT code cache, or Metal 4 texture heaps. Never call deprecated `GPU.withWiredLimit(...)` or `Memory.withWiredLimit(...)`.
+Coordinate any auxiliary MLX workload through `WiredMemoryManager.shared` using `WiredMemoryTicket` (`.reservation` for weights while idle, `.active` via `withWiredLimit` only during inference) with a custom `CappedPolicy` (see `swift-mlx/references/wired-memory.md`) so MLX never starves Xello's 512 MiB guest RAM, JIT code cache, or Metal 4 texture heaps. Never call deprecated `GPU.withWiredLimit(...)` or `Memory.withWiredLimit(...)`.
 
 ---
 
@@ -415,7 +415,7 @@ Coordinate any auxiliary MLX workload through `WiredMemoryManager.shared` using 
 
 ### 4.1 Verified Terminal Sandbox Friction Points (Observed on This Host)
 
-Running read-only diagnostics on this Mac exposed **four concrete sandbox collisions** that every X-Metal engineer and agent must plan around:
+Running read-only diagnostics on this Mac exposed **four concrete sandbox collisions** that every Xello engineer and agent must plan around:
 
 | Failure Observed in Terminal Sandbox | Exact Error Seen | Root Cause | Recommended Solution |
 |---|---|---|---|
@@ -433,7 +433,7 @@ Running read-only diagnostics on this Mac exposed **four concrete sandbox collis
 2. **SwiftPM `CXXLanguageStandard` naming trap:**
    - Xcode 27.2's `PackageDescription` exposes `.cxx2b` and `.gnucxx2b` (which emit `-std=c++2b` -> `__cplusplus == 202302L`), **not** `.cxx23`. Using `.cxx23` fails manifest compilation.
 3. **`memorydetective` macOS prerequisites:**
-   - Launch X-Metal with `MallocStackLogging=1` before calling `captureMemgraph` (macOS 26+ regression in `leaks --outputGraph`).
+   - Launch Xello with `MallocStackLogging=1` before calling `captureMemgraph` (macOS 26+ regression in `leaks --outputGraph`).
    - Build an IndexStoreDB (`swift build -Xswiftc -index-store-path -Xswiftc <repo>/.build/index/store`) if using `swiftFindSymbolReferences`.
    - Trace root defaults to `$MEMORYDETECTIVE_TRACE_ROOT` (`~/Library/Application Support/memorydetective/traces`); periodically prune with `cleanupTraces`.
    - If `recordTimeProfile` hangs on a specific Instruments template, use `recordViaInstrumentsApp` (user-in-loop fallback).
@@ -449,12 +449,12 @@ Running read-only diagnostics on this Mac exposed **four concrete sandbox collis
    - Developer ID certificates cannot be minted via ASC API (create in Apple Developer Portal).
    - `asc signing sync push` rejects private-identity sync for `MAC_APP_DIRECT`.
 
-### 4.3 Day-1 Bootstrap Checklist for X-Metal
+### 4.3 Day-1 Bootstrap Checklist for Xello
 
 - [ ] **Toolchain check:** Confirm `xcodebuild -version` (`27.2`), `cmake --version` (`4.5.1`), `ninja --version` (`1.13.2`), `xcodegen --version` (`2.49.0`), `asc --version` (`7.8.0`), `cua-driver --version` (`0.68.0`).
 - [ ] **Create `core/CMakePresets.json`:** Pin Apple Clang 21 (`-std=c++23`), Ninja generator, `CMAKE_EXPORT_COMPILE_COMMANDS=ON`, `ccache` launcher, and `Debug` / `Profile` (`-O2 -g -fno-omit-frame-pointer`) / `Release` presets.
-- [ ] **Create `project.yml` (XcodeGen) -> `X-Metal.xcodeproj`:** Wire CMake pre-build phase with `.xcfilelist` outputs, `X-Metal.entitlements` (`com.apple.security.cs.allow-jit`), `DWARF with dSYM File` in `Profile`/`Release`, and `enableCodeCoverage: true` on test schemes.
-- [ ] **Persist MobileBuildMCP defaults:** Call `session_show_defaults` -> `session_set_defaults({projectPath, scheme: "X-Metal", configuration: "Debug", arch: "arm64", bundleId: "com.xmetal.emulator", persist: true})` to write `.mobilebuildmcp/config.yaml`.
+- [ ] **Create `project.yml` (XcodeGen) -> `Xello.xcodeproj`:** Wire CMake pre-build phase with `.xcfilelist` outputs, `Xello.entitlements` (`com.apple.security.cs.allow-jit`), `DWARF with dSYM File` in `Profile`/`Release`, and `enableCodeCoverage: true` on test schemes.
+- [ ] **Persist MobileBuildMCP defaults:** Call `session_show_defaults` -> `session_set_defaults({projectPath, scheme: "Xello", configuration: "Debug", arch: "arm64", bundleId: "com.xello.emulator", persist: true})` to write `.mobilebuildmcp/config.yaml`.
 - [ ] **Verify profiling & crash pipelines:** Call `axiom_xcprof_doctor` and `memorydetective` `listTraceDevices` + `listTraceTemplates` once to confirm host recording readiness.
 - [ ] **Verify GUI QA readiness:** Run `cua-driver` `health_report()` (or `check_permissions({prompt: false})`) and complete `cua-driver permissions grant` if Accessibility / Screen Recording / direct capture are pending.
 - [ ] **Verify release readiness (when ready to ship):** Outside sandbox, run `asc auth status`, `asc doctor`, `asc xcode doctor --output json`, and `security find-identity -v -p codesigning | grep "Developer ID Application"`.

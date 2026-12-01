@@ -1,11 +1,11 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
 #pragma once
 
 #include <cstdint>
 
-namespace xmetal::gpu::shaders {
+namespace xello::gpu::shaders {
 
 // =============================================================================
 // Shared Host/GPU Parameter Layouts for shaders/presentation/present_blit.metal
@@ -93,4 +93,4 @@ static_assert(sizeof(OpticalFlowResearchParams) == 32U,
 static_assert(alignof(OpticalFlowResearchParams) == 16U,
               "OpticalFlowResearchParams must be 16-byte aligned.");
 
-}  // namespace xmetal::gpu::shaders
+}  // namespace xello::gpu::shaders

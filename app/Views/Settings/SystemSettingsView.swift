@@ -1,10 +1,10 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
 import AppKit
 import SwiftUI
 
-/// Settings > System & Caches (`settings.tab.system`) managing Tier-2 `.xmaot` AOT cache,
+/// Settings > System & Caches (`settings.tab.system`) managing Tier-2 `.xlaot` AOT cache,
 /// `MTL4Archive` shader archive footprint, and clean-room storage locations.
 struct SystemSettingsView: View {
   let session: EmulatorSession
@@ -15,7 +15,7 @@ struct SystemSettingsView: View {
 
   var body: some View {
     Form {
-      Section("Tier-2 AOT Cache (.xmaot)") {
+      Section("Tier-2 AOT Cache (.xlaot)") {
         Toggle(
           "Enable Background Efficiency-Core AOT Cache",
           isOn: Binding(
@@ -106,7 +106,7 @@ struct SystemSettingsView: View {
 
         LabeledContent("Application Support") {
           Button("Reveal in Finder") {
-            let dir = XMetalStoragePaths.applicationSupportDirectory
+            let dir = XelloStoragePaths.applicationSupportDirectory
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             NSWorkspace.shared.activateFileViewerSelecting([dir])
           }
@@ -116,7 +116,7 @@ struct SystemSettingsView: View {
 
         LabeledContent("Local Caches") {
           Button("Reveal in Finder") {
-            let dir = XMetalStoragePaths.cachesDirectory
+            let dir = XelloStoragePaths.cachesDirectory
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             NSWorkspace.shared.activateFileViewerSelecting([dir])
           }
@@ -144,7 +144,7 @@ struct SystemSettingsView: View {
       Button("Cancel", role: .cancel) {}
     } message: {
       Text(
-        "Removes compiled .xmaot cache files. Games remain untouched and will regenerate "
+        "Removes compiled .xlaot cache files. Games remain untouched and will regenerate "
           + "AOT caches in the background on next boot."
       )
     }

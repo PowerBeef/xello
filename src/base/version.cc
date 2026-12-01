@@ -1,17 +1,17 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/base/version.h"
+#include "xello/base/version.h"
 
-#ifndef XMETAL_VERSION_STRING
-#define XMETAL_VERSION_STRING "0.1.0"
+#ifndef XELLO_VERSION_STRING
+#define XELLO_VERSION_STRING "0.1.0"
 #endif
 
-#ifndef XMETAL_BUILD_CONFIG
-#define XMETAL_BUILD_CONFIG "Debug"
+#ifndef XELLO_BUILD_CONFIG
+#define XELLO_BUILD_CONFIG "Debug"
 #endif
 
-namespace xmetal::base {
+namespace xello::base {
 
 namespace {
 
@@ -21,8 +21,8 @@ constexpr std::uint32_t total_module_count = 15U;
 
 const VersionDetails& VersionInfo() noexcept {
   static const VersionDetails details{
-      .version = XMETAL_VERSION_STRING,
-      .build_config = XMETAL_BUILD_CONFIG,
+      .version = XELLO_VERSION_STRING,
+      .build_config = XELLO_BUILD_CONFIG,
       .compiler = __VERSION__,
       .target_arch = "arm64",
       .module_count = total_module_count,
@@ -31,15 +31,15 @@ const VersionDetails& VersionInfo() noexcept {
 }
 
 const char* VersionString() noexcept {
-  return XMETAL_VERSION_STRING;
+  return XELLO_VERSION_STRING;
 }
 
 const char* BuildConfigString() noexcept {
-  return XMETAL_BUILD_CONFIG;
+  return XELLO_BUILD_CONFIG;
 }
 
 std::string_view ModuleName() noexcept {
-  return "xmetal-base";
+  return "xello-base";
 }
 
-}  // namespace xmetal::base
+}  // namespace xello::base

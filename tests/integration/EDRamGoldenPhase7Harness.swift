@@ -1,11 +1,11 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
 import Foundation
 import Metal
 import XCTest
 
-@testable import XMetalApp
+@testable import XelloApp
 
 // MARK: - Phase 7 Host Parameter Mirrors (matching shaders/edram & shaders/primitives)
 

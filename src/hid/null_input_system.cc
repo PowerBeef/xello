@@ -1,9 +1,9 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/hid/input_system.h"
+#include "xello/hid/input_system.h"
 
-namespace xmetal::hid {
+namespace xello::hid {
 
 NullInputSystem::NullInputSystem() noexcept {
   users_[0].connected = true;
@@ -173,4 +173,4 @@ void NullInputSystem::PushVirtualKeystroke(const XInputKeystroke& keystroke) {
   keystroke_queue_.push_back(keystroke);
 }
 
-}  // namespace xmetal::hid
+}  // namespace xello::hid

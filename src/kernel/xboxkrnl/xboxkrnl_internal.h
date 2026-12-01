@@ -1,10 +1,10 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
 #pragma once
 
-#include "xmetal/kernel/xboxkrnl.h"
-#include "xmetal/kernel/xobject.h"
+#include "xello/kernel/xboxkrnl.h"
+#include "xello/kernel/xobject.h"
 
 #include <array>
 #include <atomic>
@@ -21,7 +21,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace xmetal::kernel::xboxkrnl {
+namespace xello::kernel::xboxkrnl {
 
 inline constexpr std::size_t xma_context_count = 320U;
 inline constexpr std::size_t xaudio_voice_category_count = 8U;
@@ -185,4 +185,4 @@ struct XboxkrnlState {
 void WriteGuestIoStatus(memory::Memory& mem, std::uint32_t io_status_ptr, std::uint32_t status,
                         std::uint32_t information);
 
-}  // namespace xmetal::kernel::xboxkrnl
+}  // namespace xello::kernel::xboxkrnl

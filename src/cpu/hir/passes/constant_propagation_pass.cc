@@ -1,9 +1,9 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/base/bit_ops.h"
-#include "xmetal/base/endian.h"
-#include "xmetal/cpu/hir/hir_pass.h"
+#include "xello/base/bit_ops.h"
+#include "xello/base/endian.h"
+#include "xello/cpu/hir/hir_pass.h"
 
 #include "passes/hir_scratch.h"
 
@@ -14,7 +14,7 @@
 #include <limits>
 #include <optional>
 
-namespace xmetal::cpu::hir {
+namespace xello::cpu::hir {
 
 namespace {
 
@@ -306,11 +306,11 @@ bool ConstantPropagationPass::Run(HIRModule& module, const CompilerOptions& /*op
             if (dt == TypeName::kInt8) {
               folded = module.CreateConstantUint8(s1->ConstantUint8());
             } else if (dt == TypeName::kInt16) {
-              folded = module.CreateConstantUint16(xmetal::base::ByteSwap(s1->ConstantUint16()));
+              folded = module.CreateConstantUint16(xello::base::ByteSwap(s1->ConstantUint16()));
             } else if (dt == TypeName::kInt32) {
-              folded = module.CreateConstantUint32(xmetal::base::ByteSwap(s1->ConstantUint32()));
+              folded = module.CreateConstantUint32(xello::base::ByteSwap(s1->ConstantUint32()));
             } else if (dt == TypeName::kInt64) {
-              folded = module.CreateConstantUint64(xmetal::base::ByteSwap(s1->ConstantUint64()));
+              folded = module.CreateConstantUint64(xello::base::ByteSwap(s1->ConstantUint64()));
             }
             break;
           }
@@ -438,13 +438,13 @@ bool ConstantPropagationPass::Run(HIRModule& module, const CompilerOptions& /*op
             const int sh = static_cast<int>(s2->ConstantMaskedUint64() & (bits - 1U));
             std::uint64_t res = 0ULL;
             if (dt == TypeName::kInt8) {
-              res = xmetal::base::RotateLeft(s1->ConstantUint8(), sh);
+              res = xello::base::RotateLeft(s1->ConstantUint8(), sh);
             } else if (dt == TypeName::kInt16) {
-              res = xmetal::base::RotateLeft(s1->ConstantUint16(), sh);
+              res = xello::base::RotateLeft(s1->ConstantUint16(), sh);
             } else if (dt == TypeName::kInt32) {
-              res = xmetal::base::RotateLeft(s1->ConstantUint32(), sh);
+              res = xello::base::RotateLeft(s1->ConstantUint32(), sh);
             } else {
-              res = xmetal::base::RotateLeft(s1->ConstantUint64(), sh);
+              res = xello::base::RotateLeft(s1->ConstantUint64(), sh);
             }
             folded = module.CreateConstantInteger(dt, res);
             break;
@@ -452,20 +452,20 @@ bool ConstantPropagationPass::Run(HIRModule& module, const CompilerOptions& /*op
           case Opcode::kCountLeadingZeros: {
             std::uint32_t clz = 0U;
             if (dt == TypeName::kInt8) {
-              clz = xmetal::base::CountLeadingZeros(s1->ConstantUint8());
+              clz = xello::base::CountLeadingZeros(s1->ConstantUint8());
             } else if (dt == TypeName::kInt16) {
-              clz = xmetal::base::CountLeadingZeros(s1->ConstantUint16());
+              clz = xello::base::CountLeadingZeros(s1->ConstantUint16());
             } else if (dt == TypeName::kInt32) {
-              clz = xmetal::base::CountLeadingZeros(s1->ConstantUint32());
+              clz = xello::base::CountLeadingZeros(s1->ConstantUint32());
             } else {
-              clz = xmetal::base::CountLeadingZeros(s1->ConstantUint64());
+              clz = xello::base::CountLeadingZeros(s1->ConstantUint64());
             }
             folded = module.CreateConstantInteger(dt, clz);
             break;
           }
           case Opcode::kPopCount:
-            folded = module.CreateConstantInteger(
-                dt, xmetal::base::PopCount(s1->ConstantMaskedUint64()));
+            folded =
+                module.CreateConstantInteger(dt, xello::base::PopCount(s1->ConstantMaskedUint64()));
             break;
           case Opcode::kCompareEq:
             folded = module.CreateConstantUint8(
@@ -707,4 +707,4 @@ bool ConstantPropagationPass::Run(HIRModule& module, const CompilerOptions& /*op
   return changed;
 }
 
-}  // namespace xmetal::cpu::hir
+}  // namespace xello::cpu::hir

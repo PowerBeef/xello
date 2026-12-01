@@ -1,32 +1,32 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/base/clock.h"
-#include "xmetal/base/logging.h"
-#include "xmetal/base/threading.h"
-#include "xmetal/gpu/common/graphics_system.h"
-#include "xmetal/memory/dirty_tracker.h"
-#include "xmetal/memory/memory.h"
+#include "xello/base/clock.h"
+#include "xello/base/logging.h"
+#include "xello/base/threading.h"
+#include "xello/gpu/common/graphics_system.h"
+#include "xello/memory/dirty_tracker.h"
+#include "xello/memory/memory.h"
 
 #include <algorithm>
 #include <chrono>
 #include <system_error>
 #include <utility>
 
-namespace xmetal::gpu {
+namespace xello::gpu {
 
 namespace {
 
 constexpr std::uint32_t max_ring_buffer_log2_size = 27U;
 constexpr std::uint32_t min_vblank_interval_us = 100U;
 
-bool CanWriteGuestWord(const xmetal::memory::Memory& memory, std::uint32_t guest_addr,
+bool CanWriteGuestWord(const xello::memory::Memory& memory, std::uint32_t guest_addr,
                        std::uint32_t* out_resolved_addr) noexcept {
   if (!memory.IsInitialized() || guest_addr == 0U || guest_addr > 0xFFFFFFFCU) {
     return false;
   }
 
-  if (xmetal::memory::Memory::IsPhysicalMirrorAddress(guest_addr)) {
+  if (xello::memory::Memory::IsPhysicalMirrorAddress(guest_addr)) {
     *out_resolved_addr = guest_addr;
     return true;
   }
@@ -44,9 +44,9 @@ bool CanWriteGuestWord(const xmetal::memory::Memory& memory, std::uint32_t guest
   // Xbox 360 VdEnableRingBufferRPtrWriteBack typically passes a raw 29-bit physical address
   // (< 512 MiB) obtained from MmGetPhysicalAddress(). Route to the 0xA0000000 physical mirror so
   // both physical-backing readers and guest mirror reads observe the BE writeback safely.
-  if (guest_addr <= (static_cast<std::uint32_t>(xmetal::memory::physical_ram_size) - 4U)) {
-    *out_resolved_addr = xmetal::memory::Memory::PhysicalToVirtualMirror(
-        guest_addr, xmetal::memory::PhysicalMirror::kMirror64K);
+  if (guest_addr <= (static_cast<std::uint32_t>(xello::memory::physical_ram_size) - 4U)) {
+    *out_resolved_addr = xello::memory::Memory::PhysicalToVirtualMirror(
+        guest_addr, xello::memory::PhysicalMirror::kMirror64K);
     return true;
   }
 
@@ -65,7 +65,7 @@ NullGraphicsSystem::~NullGraphicsSystem() {
   Shutdown();
 }
 
-bool NullGraphicsSystem::Initialize(xmetal::memory::Memory* memory) {
+bool NullGraphicsSystem::Initialize(xello::memory::Memory* memory) {
   if (initialized_.load(std::memory_order_acquire)) {
     Shutdown();
   }
@@ -162,7 +162,7 @@ SwapEventInfo NullGraphicsSystem::Swap(std::uint32_t frontbuffer_ptr, std::uint3
       .frontbuffer_width = width,
       .frontbuffer_height = height,
       .swap_count = next_count,
-      .timestamp_ns = xmetal::base::QueryHostUptimeNs(),
+      .timestamp_ns = xello::base::QueryHostUptimeNs(),
   };
 
   {
@@ -211,9 +211,8 @@ void NullGraphicsSystem::StartVBlankThread() {
   }
   vblank_stop_requested_ = false;
   vblank_running_ = true;
-  vblank_thread_ =
-      xmetal::base::SpawnThread(xmetal::base::ThreadRole::kBackgroundIo, "xmetal-null-vblank",
-                                [this]() { VBlankThreadMain(); });
+  vblank_thread_ = xello::base::SpawnThread(xello::base::ThreadRole::kBackgroundIo,
+                                            "xello-null-vblank", [this]() { VBlankThreadMain(); });
 }
 
 void NullGraphicsSystem::StopVBlankThread() noexcept {
@@ -233,8 +232,8 @@ void NullGraphicsSystem::StopVBlankThread() noexcept {
     try {
       thread_to_join.join();
     } catch (const std::system_error& err) {
-      XMETAL_LOG_ERROR(xmetal::base::LogCategory::kGpu,
-                       "NullGraphicsSystem: failed to join VBlank thread: {}", err.what());
+      XELLO_LOG_ERROR(xello::base::LogCategory::kGpu,
+                      "NullGraphicsSystem: failed to join VBlank thread: {}", err.what());
     }
   }
 }
@@ -311,4 +310,4 @@ void NullGraphicsSystem::VBlankThreadMain() {
   }
 }
 
-}  // namespace xmetal::gpu
+}  // namespace xello::gpu

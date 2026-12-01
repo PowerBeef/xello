@@ -1,17 +1,17 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/base/clock.h"
-#include "xmetal/cpu/a64/a64_backend.h"
-#include "xmetal/cpu/a64/a64_code_cache.h"
-#include "xmetal/cpu/a64/a64_cpu_features.h"
-#include "xmetal/cpu/hir/hir_builder.h"
-#include "xmetal/cpu/hir/hir_pass.h"
-#include "xmetal/cpu/ppc/ppc_context.h"
-#include "xmetal/cpu/ppc/ppc_decoder.h"
-#include "xmetal/cpu/ppc/ppc_fpscr.h"
-#include "xmetal/cpu/ppc/ppc_frontend.h"
-#include "xmetal/memory/memory.h"
+#include "xello/base/clock.h"
+#include "xello/cpu/a64/a64_backend.h"
+#include "xello/cpu/a64/a64_code_cache.h"
+#include "xello/cpu/a64/a64_cpu_features.h"
+#include "xello/cpu/hir/hir_builder.h"
+#include "xello/cpu/hir/hir_pass.h"
+#include "xello/cpu/ppc/ppc_context.h"
+#include "xello/cpu/ppc/ppc_decoder.h"
+#include "xello/cpu/ppc/ppc_fpscr.h"
+#include "xello/cpu/ppc/ppc_frontend.h"
+#include "xello/memory/memory.h"
 
 #include <array>
 #include <bit>
@@ -29,10 +29,10 @@
 
 namespace {
 
-using namespace xmetal::cpu::a64;
-using namespace xmetal::cpu::hir;
-using namespace xmetal::cpu::ppc;
-using namespace xmetal::memory;
+using namespace xello::cpu::a64;
+using namespace xello::cpu::hir;
+using namespace xello::cpu::ppc;
+using namespace xello::memory;
 
 // ============================================================================
 // Xenon PPC64 + VMX128 Mini-Assembler (Verified Against ppc_decoder.cc)
@@ -717,7 +717,7 @@ TEST_CASE("PPC64->A64 E2E: Integer ALU, carry/overflow, Rc CR0, mul/div, bitops,
     // Prime GuestClock::Global() past tick 0 (bounded up to 1 ms) so fast -O3 Release runs
     // deterministically observe CNTVCT_EL0 advancing at least 1 tick before `mftb r17`.
     const auto prime_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1);
-    while (xmetal::base::QueryGuestTickCount() == 0ULL &&
+    while (xello::base::QueryGuestTickCount() == 0ULL &&
            std::chrono::steady_clock::now() < prime_deadline) {
       std::this_thread::yield();
     }
@@ -1900,7 +1900,7 @@ TEST_CASE(
   auto* pk_did_sat = b.DidSaturate(pk_sat);
   // 3.0-biased mantissa D3D pack inputs
   const auto biased =
-      xmetal::cpu::hir::Vec128::FromU32(0x404000AAU, 0x40400055U, 0x40400033U, 0x404000FFU);
+      xello::cpu::hir::Vec128::FromU32(0x404000AAU, 0x40400055U, 0x40400033U, 0x404000FFU);
   auto* pk_biased_col =
       b.VecPack(b.VecLoadConst(biased), b.LoadZero(TypeName::kVec128), PackType::kD3dColor);
   auto* pk_biased_u10 =
@@ -2206,7 +2206,7 @@ TEST_CASE("PPC64->A64 E2E: Exhaustive opcode matrix (updates, FPU, VMX128, branc
     };
 
     const auto make_f32 = [](float x, float y, float z, float w) noexcept {
-      xmetal::cpu::ppc::Vec128 v{};
+      xello::cpu::ppc::Vec128 v{};
       v.f32[0] = x;
       v.f32[1] = y;
       v.f32[2] = z;
@@ -2215,7 +2215,7 @@ TEST_CASE("PPC64->A64 E2E: Exhaustive opcode matrix (updates, FPU, VMX128, branc
     };
     const auto make_u32 = [](std::uint32_t x, std::uint32_t y, std::uint32_t z,
                              std::uint32_t w) noexcept {
-      xmetal::cpu::ppc::Vec128 v{};
+      xello::cpu::ppc::Vec128 v{};
       v.u32[0] = x;
       v.u32[1] = y;
       v.u32[2] = z;

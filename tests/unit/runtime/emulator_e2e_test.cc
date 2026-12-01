@@ -1,18 +1,18 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/base/bit_ops.h"
-#include "xmetal/base/clock.h"
-#include "xmetal/base/endian.h"
-#include "xmetal/cpu/a64/a64_backend.h"
-#include "xmetal/hid/input_system.h"
-#include "xmetal/hid/xinput_state.h"
-#include "xmetal/kernel/hle_abi.h"
-#include "xmetal/kernel/kernel_state.h"
-#include "xmetal/kernel/xboxkrnl.h"
-#include "xmetal/kernel/xex_headers.h"
-#include "xmetal/memory/memory.h"
-#include "xmetal/runtime/emulator.h"
+#include "xello/base/bit_ops.h"
+#include "xello/base/clock.h"
+#include "xello/base/endian.h"
+#include "xello/cpu/a64/a64_backend.h"
+#include "xello/hid/input_system.h"
+#include "xello/hid/xinput_state.h"
+#include "xello/kernel/hle_abi.h"
+#include "xello/kernel/kernel_state.h"
+#include "xello/kernel/xboxkrnl.h"
+#include "xello/kernel/xex_headers.h"
+#include "xello/memory/memory.h"
+#include "xello/runtime/emulator.h"
 
 #include <array>
 #include <catch2/catch_test_macros.hpp>
@@ -33,11 +33,11 @@
 namespace {
 
 namespace fs = std::filesystem;
-using xmetal::base::AlignUp;
-using xmetal::base::StoreBigEndian;
-using xmetal::base::StoreLittleEndian;
-using namespace xmetal::kernel;
-using namespace xmetal::runtime;
+using xello::base::AlignUp;
+using xello::base::StoreBigEndian;
+using xello::base::StoreLittleEndian;
+using namespace xello::kernel;
+using namespace xello::runtime;
 
 // ============================================================================
 // Minimal Big-Endian PPC64 Instruction Encoders for Synthetic Homebrew XEX2s
@@ -215,7 +215,7 @@ constexpr std::uint32_t k_worker_magic = 0x574F524BU;  // "WORK"
 constexpr std::uint32_t k_done_sentinel = 0x00C0FFEEU;
 constexpr std::uint32_t k_patch_orig = 0x11111111U;
 constexpr std::uint32_t k_patch_new = 0x42424242U;
-constexpr std::string_view k_hello_text = "Hello from X-Metal VFS!\n";
+constexpr std::string_view k_hello_text = "Hello from Xello VFS!\n";
 
 // Wraps a 24 KiB PE32 image with XEX2 headers and import records into a valid unencrypted XEX2.
 std::vector<std::byte> WrapPeIntoXex2(std::vector<std::byte> pe,
@@ -363,7 +363,7 @@ std::vector<std::byte> WrapPeIntoXex2(std::vector<std::byte> pe,
   // Opt 7: kImportLibraries + OriginalPeName
   align_hdr(4U);
   const auto pe_name_off = static_cast<std::uint32_t>(hdr.size());
-  constexpr std::string_view pe_name = "xmetal_homebrew.exe";
+  constexpr std::string_view pe_name = "xello_homebrew.exe";
   const auto pe_name_sz =
       AlignUp<std::uint32_t>(static_cast<std::uint32_t>(4U + pe_name.size() + 1U), 4U);
   (void)append_zeros(pe_name_sz);
@@ -705,9 +705,9 @@ std::vector<std::byte> BuildFullHomebrewXex2() {
   StoreBigEndian<std::uint32_t>(pe_u8 + (k_obj_attr_va - k_img_base) + 4U, k_ansi_str_va);
   StoreBigEndian<std::uint32_t>(pe_u8 + (k_obj_attr_va - k_img_base) + 8U, 0U);
 
-  constexpr std::string_view dbg_main = "X-Metal homebrew boot: swaps=%u signin=%u\n";
+  constexpr std::string_view dbg_main = "Xello homebrew boot: swaps=%u signin=%u\n";
   std::memcpy(pe_u8 + (k_dbg_main_fmt_va - k_img_base), dbg_main.data(), dbg_main.size());
-  constexpr std::string_view dbg_worker = "X-Metal worker done (kpcr=0x%08X)\n";
+  constexpr std::string_view dbg_worker = "Xello worker done (kpcr=0x%08X)\n";
   std::memcpy(pe_u8 + (k_dbg_worker_fmt_va - k_img_base), dbg_worker.data(), dbg_worker.size());
 
   // .data initial values
@@ -747,7 +747,7 @@ struct ScopedTempDir {
   fs::path path;
 
   explicit ScopedTempDir(std::string_view suffix)
-      : path(fs::temp_directory_path() / ("xmetal_e2e_" + std::string(suffix))) {
+      : path(fs::temp_directory_path() / ("xello_e2e_" + std::string(suffix))) {
     std::error_code ec;
     fs::remove_all(path, ec);
     fs::create_directories(path, ec);
@@ -793,12 +793,12 @@ TEST_CASE("Emulator boots multi-threaded synthetic homebrew XEX2 end-to-end",
 
   // Per-TitleID profile + load-time binary patch verifying profile/patcher integration.
   WriteTextFile(profiles_dir / "584D0001.toml",
-                "title_name = \"X-Metal Synthetic Homebrew\"\n"
+                "title_name = \"Xello Synthetic Homebrew\"\n"
                 "title_id = \"584D0001\"\n"
                 "[cvars]\n"
                 "\"homebrew.test_profile_loaded\" = true\n");
   WriteTextFile(patches_dir / "584D0001 - Homebrew.patch.toml",
-                "title_name = \"X-Metal Synthetic Homebrew\"\n"
+                "title_name = \"Xello Synthetic Homebrew\"\n"
                 "title_id = \"584D0001\"\n"
                 "[[patch]]\n"
                 "name = \"Set Patch Sentinel\"\n"
@@ -821,8 +821,8 @@ TEST_CASE("Emulator boots multi-threaded synthetic homebrew XEX2 end-to-end",
   REQUIRE(emu.IsInitialized());
 
   // Inject virtual controller buttons for XamInputGetState verification.
-  xmetal::hid::XInputGamepad pad{};
-  pad.buttons = xmetal::hid::xinput_button_a | xmetal::hid::xinput_button_start;
+  xello::hid::XInputGamepad pad{};
+  pad.buttons = xello::hid::xinput_button_a | xello::hid::xinput_button_start;
   pad.left_trigger = 200U;
   emu.input_system()->SetVirtualState(0U, pad);
 
@@ -844,7 +844,7 @@ TEST_CASE("Emulator boots multi-threaded synthetic homebrew XEX2 end-to-end",
   CHECK((report.stop_reason == "title_terminated" || report.stop_reason == "main_thread_exit"));
 
   // Inspect guest RAM outputs written by JIT-compiled PPC64 code!
-  const xmetal::memory::Memory* mem = emu.memory();
+  const xello::memory::Memory* mem = emu.memory();
   REQUIRE(mem != nullptr);
   CHECK(mem->Read<std::uint32_t>(k_nt_alloc_status_va) == x_status_success);
   CHECK(mem->Read<std::uint32_t>(k_alloc_base_va) != 0U);
@@ -880,7 +880,7 @@ TEST_CASE("Emulator boots multi-threaded synthetic homebrew XEX2 end-to-end",
   CHECK(mem->Read<std::uint32_t>(k_signin_state_va) == 1U);
   CHECK(mem->Read<std::uint32_t>(k_input_status_va) == 0U);
   CHECK(mem->Read<std::uint16_t>(k_input_state_va + 4U) ==
-        (xmetal::hid::xinput_button_a | xmetal::hid::xinput_button_start));
+        (xello::hid::xinput_button_a | xello::hid::xinput_button_start));
   CHECK(mem->Read<std::uint8_t>(k_input_state_va + 6U) == 200U);
 
   // Verify completion sentinel and load-time binary patch.
@@ -947,7 +947,7 @@ TEST_CASE("Emulator runs 10 consecutive boot/shutdown cycles with zero leaked re
 
 TEST_CASE("KeQueryPerformanceCounter wall-clock drift stays strictly below 0.1%",
           "[emulator][clock]") {
-  const char* long_env = std::getenv("XMETAL_LONG_CLOCK_TEST");
+  const char* long_env = std::getenv("XELLO_LONG_CLOCK_TEST");
   const bool run_full_60s = (long_env != nullptr && std::string_view(long_env) == "1");
   const double measure_seconds = run_full_60s ? 60.0 : 2.5;
 
@@ -987,17 +987,17 @@ TEST_CASE("KeQueryPerformanceCounter wall-clock drift stays strictly below 0.1%"
   REQUIRE(boot.ok);
   CHECK_FALSE(boot.crashed);
 
-  const std::uint64_t freq = xmetal::base::QueryGuestTickFrequency();
+  const std::uint64_t freq = xello::base::QueryGuestTickFrequency();
   REQUIRE(freq == 49'875'000ULL);
 
   // Sample t0 from guest MAP_JIT execution of KeQueryPerformanceCounter alongside
   // CLOCK_MONOTONIC_RAW.
-  xmetal::cpu::ppc::PPCContext ctx{};
+  xello::cpu::ppc::PPCContext ctx{};
   ctx.virtual_membase = emu.memory()->virtual_membase();
   ctx.physical_membase = emu.memory()->physical_ram_backing_rw();
   ctx.dirty_table_base = emu.memory()->dirty_table_base();
   const std::uint32_t probe_stack = emu.memory()->AllocateVirtual(
-      0x10000U, xmetal::memory::host_page_size_16k, xmetal::memory::PageAccess::kReadWrite);
+      0x10000U, xello::memory::host_page_size_16k, xello::memory::PageAccess::kReadWrite);
   REQUIRE(probe_stack != 0U);
   ctx.r[1] = static_cast<std::uint64_t>(probe_stack) + 0xF000ULL;
 
@@ -1039,7 +1039,7 @@ TEST_CASE("Emulator handles tight PPC spin-loop timeout, guarded guest fault, an
   {
     Emulator emu;
     REQUIRE(emu.Initialize());
-    const BootReport r = emu.LaunchTitle("/nonexistent/xmetal_missing_title.iso", 100U);
+    const BootReport r = emu.LaunchTitle("/nonexistent/xello_missing_title.iso", 100U);
     CHECK_FALSE(r.ok);
     CHECK(r.stop_reason == "path_not_found");
     emu.Shutdown();
@@ -1102,7 +1102,7 @@ TEST_CASE("Emulator handles tight PPC spin-loop timeout, guarded guest fault, an
 
 TEST_CASE("Emulator handles unimplemented imports, traps, backend fallbacks, and launch edge cases",
           "[emulator][coverage]") {
-  CHECK(xmetal::runtime::ModuleName() == "xmetal-runtime");
+  CHECK(xello::runtime::ModuleName() == "xello-runtime");
   CHECK(Emulator::LinkedModuleCount() == 14U);
   CHECK(Emulator::LinkedModules().size() == 14U);
 

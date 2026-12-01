@@ -11,6 +11,6 @@
 	<key>stripSwiftSymbols</key>
 	<true/>
 	<key>teamID</key>
-	<string>${XMETAL_TEAM_ID}</string>
+	<string>${XELLO_TEAM_ID}</string>
 </dict>
 </plist>

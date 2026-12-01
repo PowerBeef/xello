@@ -1,17 +1,17 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 //
 // Private Objective-C++23 internal declarations shared ONLY across src/gpu/metal4/*.mm.
-// NEVER include this header from include/xmetal/** or pure C++23 modules.
+// NEVER include this header from include/xello/** or pure C++23 modules.
 
 #pragma once
 
-#include "xmetal/gpu/common/registers.h"
-#include "xmetal/gpu/common/xenos.h"
-#include "xmetal/gpu/metal4/metal4_barrier_tracker.h"
-#include "xmetal/gpu/metal4/metal4_context.h"
-#include "xmetal/gpu/metal4/pipeline_cache.h"
-#include "xmetal/gpu/ucode/msl4_emitter.h"
+#include "xello/gpu/common/registers.h"
+#include "xello/gpu/common/xenos.h"
+#include "xello/gpu/metal4/metal4_barrier_tracker.h"
+#include "xello/gpu/metal4/metal4_context.h"
+#include "xello/gpu/metal4/pipeline_cache.h"
+#include "xello/gpu/ucode/msl4_emitter.h"
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -26,7 +26,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace xmetal::gpu::metal4 {
+namespace xello::gpu::metal4 {
 
 class EdramManager;
 class TextureCache;
@@ -121,7 +121,7 @@ struct Metal4Context::Impl {
 // Shared Metal 4.1 compile options (MTLLanguageVersion4_1, MTLMathModeSafe, preserveInvariance).
 [[nodiscard]] MTLCompileOptions* MakeMsl41CompileOptions();
 
-// Loads a built-in X-Metal shader library from XMetalShaders.metallib (when bundled) or compiles
+// Loads a built-in Xello shader library from XelloShaders.metallib (when bundled) or compiles
 // the corresponding .metal source file live via MTL4Compiler (for headless CLI / unit tests).
 [[nodiscard]] id<MTLLibrary> LoadBuiltinMetalLibrary(id<MTLDevice> device,
                                                      id<MTL4Compiler> compiler,
@@ -171,4 +171,4 @@ struct BoundTextureHandle {
     id<MTL4ComputeCommandEncoder> compute_encoder, Metal4BarrierTracker* barrier_tracker,
     std::uint64_t current_fence, bool* out_needs_compute_encoder = nullptr);
 
-}  // namespace xmetal::gpu::metal4
+}  // namespace xello::gpu::metal4

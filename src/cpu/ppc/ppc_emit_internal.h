@@ -1,17 +1,17 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
 #pragma once
 
-#include "xmetal/cpu/hir/hir_builder.h"
-#include "xmetal/cpu/ppc/ppc_cfg.h"
-#include "xmetal/cpu/ppc/ppc_context.h"
-#include "xmetal/cpu/ppc/ppc_decoder.h"
+#include "xello/cpu/hir/hir_builder.h"
+#include "xello/cpu/ppc/ppc_cfg.h"
+#include "xello/cpu/ppc/ppc_context.h"
+#include "xello/cpu/ppc/ppc_decoder.h"
 
 #include <cstdint>
 #include <unordered_map>
 
-namespace xmetal::cpu::ppc::detail {
+namespace xello::cpu::ppc::detail {
 
 // Internal shared emission context passed across the 5 modular PPC -> HIR emitters.
 class PpcEmitContext {
@@ -261,4 +261,4 @@ class PpcEmitContext {
 [[nodiscard]] bool EmitMemoryInstruction(PpcEmitContext& ctx, const DecodedInstr& instr);
 [[nodiscard]] bool EmitControlInstruction(PpcEmitContext& ctx, const DecodedInstr& instr);
 
-}  // namespace xmetal::cpu::ppc::detail
+}  // namespace xello::cpu::ppc::detail

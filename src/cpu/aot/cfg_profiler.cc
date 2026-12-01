@@ -1,13 +1,13 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/cpu/aot/cfg_profiler.h"
+#include "xello/cpu/aot/cfg_profiler.h"
 
 #include <algorithm>
 #include <bit>
 #include <ranges>
 
-namespace xmetal::cpu::aot {
+namespace xello::cpu::aot {
 
 namespace {
 
@@ -411,4 +411,4 @@ void CfgProfiler::Reset() {
   overflow_indirect_targets_.clear();
 }
 
-}  // namespace xmetal::cpu::aot
+}  // namespace xello::cpu::aot

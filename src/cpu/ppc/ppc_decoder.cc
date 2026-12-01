@@ -1,19 +1,19 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/cpu/ppc/ppc_decoder.h"
+#include "xello/cpu/ppc/ppc_decoder.h"
 
-#include "xmetal/base/bit_ops.h"
+#include "xello/base/bit_ops.h"
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
 
-namespace xmetal::cpu::ppc {
+namespace xello::cpu::ppc {
 
 namespace {
 
-using xmetal::base::SignExtend;
+using xello::base::SignExtend;
 
 struct OpcodeMeta {
   PpcOpcode opcode;
@@ -2220,4 +2220,4 @@ DecodedInstr DecodeInstruction(std::uint32_t raw, std::uint32_t pc) noexcept {
   return out;
 }
 
-}  // namespace xmetal::cpu::ppc
+}  // namespace xello::cpu::ppc

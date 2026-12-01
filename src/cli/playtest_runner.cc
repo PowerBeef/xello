@@ -1,14 +1,14 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
 #include "playtest_runner.h"
 
-#include "xmetal/base/logging.h"
-#include "xmetal/base/profiling.h"
-#include "xmetal/gpu/metal4/metal4_context.h"
-#include "xmetal/runtime/playtest_harness.h"
-#include "xmetal/runtime/title_profile.h"
-#include "xmetal/vfs/virtual_file_system.h"
+#include "xello/base/logging.h"
+#include "xello/base/profiling.h"
+#include "xello/gpu/metal4/metal4_context.h"
+#include "xello/runtime/playtest_harness.h"
+#include "xello/runtime/title_profile.h"
+#include "xello/vfs/virtual_file_system.h"
 
 #include <algorithm>
 #include <cctype>
@@ -22,7 +22,7 @@
 #include <string_view>
 #include <vector>
 
-namespace xmetal::cli {
+namespace xello::cli {
 
 namespace {
 
@@ -127,10 +127,10 @@ namespace fs = std::filesystem;
   return out.good();
 }
 
-void PrintPlaytestSummary(std::string_view label, const xmetal::runtime::PlaytestReport& rep) {
+void PrintPlaytestSummary(std::string_view label, const xello::runtime::PlaytestReport& rep) {
   std::cout << "  [" << (rep.passed ? "PASS" : "FAIL") << "] " << label << " ("
-            << xmetal::runtime::TitleProfile::FormatTitleId(rep.title_id) << " / "
-            << xmetal::runtime::TitleProfile::FormatTitleId(rep.media_id) << ")\n"
+            << xello::runtime::TitleProfile::FormatTitleId(rep.title_id) << " / "
+            << xello::runtime::TitleProfile::FormatTitleId(rep.media_id) << ")\n"
             << "      Script:  " << rep.script_name << " | Steps=" << rep.steps.size()
             << " | Frames=" << rep.frames.size() << " | Swaps=" << rep.boot.swaps
             << " | GPU=" << rep.gpu.backend_name << " (draws=" << rep.gpu.draws_executed
@@ -152,8 +152,8 @@ void PrintPlaytestSummary(std::string_view label, const xmetal::runtime::Playtes
   const std::size_t shown = std::min<std::size_t>(rep.issues.size(), 5U);
   for (std::size_t i = 0U; i < shown; ++i) {
     const auto& iss = rep.issues[i];
-    std::cout << "      - [" << xmetal::runtime::ToString(iss.severity) << "/"
-              << xmetal::runtime::ToString(iss.category) << "] " << iss.diagnosis << " ("
+    std::cout << "      - [" << xello::runtime::ToString(iss.severity) << "/"
+              << xello::runtime::ToString(iss.category) << "] " << iss.diagnosis << " ("
               << iss.suggested_subsystem << ")\n";
   }
 }
@@ -161,7 +161,7 @@ void PrintPlaytestSummary(std::string_view label, const xmetal::runtime::Playtes
 }  // namespace
 
 int RunPlaytestStage(const PlaytestCliOptions& options) {
-  XMETAL_SIGNPOST_SCOPE(xmetal::base::LogCategory::kRuntime, "cli_playtest_stage");
+  XELLO_SIGNPOST_SCOPE(xello::base::LogCategory::kRuntime, "cli_playtest_stage");
 
   if (!options.title_path.has_value() && !options.games_dir.has_value() &&
       !options.system_update_dir.has_value()) {
@@ -170,10 +170,9 @@ int RunPlaytestStage(const PlaytestCliOptions& options) {
     return 1;
   }
 
-  xmetal::runtime::PlaytestScript script =
-      xmetal::runtime::PlaytestScript::CreateDefaultMenuProbe();
+  xello::runtime::PlaytestScript script = xello::runtime::PlaytestScript::CreateDefaultMenuProbe();
   if (options.script_path.has_value()) {
-    const auto loaded = xmetal::runtime::PlaytestScript::LoadFromFile(*options.script_path);
+    const auto loaded = xello::runtime::PlaytestScript::LoadFromFile(*options.script_path);
     if (!loaded.ok || !loaded.script) {
       std::cerr << "playtest: failed to load script '" << options.script_path->string()
                 << "': " << loaded.error_message << "\n";
@@ -182,9 +181,9 @@ int RunPlaytestStage(const PlaytestCliOptions& options) {
     script = *loaded.script;
   }
 
-  std::optional<xmetal::runtime::ReferenceSpec> ref_spec;
+  std::optional<xello::runtime::ReferenceSpec> ref_spec;
   if (options.ref_spec_path.has_value()) {
-    const auto loaded_ref = xmetal::runtime::LoadReferenceSpecFromFile(*options.ref_spec_path);
+    const auto loaded_ref = xello::runtime::LoadReferenceSpecFromFile(*options.ref_spec_path);
     if (!loaded_ref.ok) {
       std::cerr << "playtest: failed to load reference spec '" << options.ref_spec_path->string()
                 << "': " << loaded_ref.error_message << "\n";
@@ -193,20 +192,20 @@ int RunPlaytestStage(const PlaytestCliOptions& options) {
     ref_spec = loaded_ref.spec;
   }
 
-  xmetal::runtime::EmulatorConfig emu_cfg = options.base_emu_config;
+  xello::runtime::EmulatorConfig emu_cfg = options.base_emu_config;
   emu_cfg.enable_vblank_thread = true;
 
   if (EqualsIgnoreCaseAscii(options.gpu_backend, "null")) {
-    emu_cfg.gpu_backend = xmetal::runtime::GpuBackendKind::kNull;
+    emu_cfg.gpu_backend = xello::runtime::GpuBackendKind::kNull;
   } else if (EqualsIgnoreCaseAscii(options.gpu_backend, "metal4") ||
              EqualsIgnoreCaseAscii(options.gpu_backend, "metal")) {
-    const auto caps = xmetal::gpu::metal4::ProbeMetal4Capabilities();
+    const auto caps = xello::gpu::metal4::ProbeMetal4Capabilities();
     if (caps.has_device && caps.supports_apple9 && caps.supports_metal4) {
-      emu_cfg.gpu_backend = xmetal::runtime::GpuBackendKind::kMetal4;
+      emu_cfg.gpu_backend = xello::runtime::GpuBackendKind::kMetal4;
     } else {
       std::cout << "[playtest] Metal 4.1 GPU unavailable in current environment; falling back to "
                    "null graphics backend.\n";
-      emu_cfg.gpu_backend = xmetal::runtime::GpuBackendKind::kNull;
+      emu_cfg.gpu_backend = xello::runtime::GpuBackendKind::kNull;
     }
   } else {
     std::cerr << "playtest: invalid --playtest-gpu backend '" << options.gpu_backend
@@ -240,7 +239,7 @@ int RunPlaytestStage(const PlaytestCliOptions& options) {
         continue;
       }
       if (entry.is_regular_file(ec)) {
-        if (xmetal::vfs::DetectPackageFormat(p) != xmetal::vfs::PackageFormat::kUnknown) {
+        if (xello::vfs::DetectPackageFormat(p) != xello::vfs::PackageFormat::kUnknown) {
           candidates.push_back(p);
         }
       } else if (entry.is_directory(ec)) {
@@ -288,14 +287,14 @@ int RunPlaytestStage(const PlaytestCliOptions& options) {
     emu_cfg.dlc_dir = *discovered_dlc_dir;
   }
 
-  std::cout << "X-Metal Phase 9 Deterministic Playtest & Visual/Perf Harness (stage=playtest, "
+  std::cout << "Xello Phase 9 Deterministic Playtest & Visual/Perf Harness (stage=playtest, "
                "script="
             << script.name << ", titles=" << targets.size() << ", gpu="
-            << ((emu_cfg.gpu_backend == xmetal::runtime::GpuBackendKind::kMetal4) ? "metal4"
-                                                                                  : "null")
+            << ((emu_cfg.gpu_backend == xello::runtime::GpuBackendKind::kMetal4) ? "metal4"
+                                                                                 : "null")
             << ", max_ms=" << options.max_ms << ")\n";
 
-  std::vector<xmetal::runtime::PlaytestReport> reports;
+  std::vector<xello::runtime::PlaytestReport> reports;
   reports.reserve(targets.size());
   bool any_failure = false;
 
@@ -303,7 +302,7 @@ int RunPlaytestStage(const PlaytestCliOptions& options) {
       (targets.size() == 1U) && options.output_dir_explicit && options.title_path.has_value();
 
   for (const fs::path& target : targets) {
-    xmetal::runtime::PlaytestRunConfig run_cfg{};
+    xello::runtime::PlaytestRunConfig run_cfg{};
     run_cfg.max_ms = options.max_ms;
     run_cfg.capture_gputrace_on_error = options.capture_gputrace_on_error;
     if (options.golden_dir.has_value()) {
@@ -316,8 +315,8 @@ int RunPlaytestStage(const PlaytestCliOptions& options) {
                              ? options.output_dir
                              : (options.output_dir / SanitizeDirToken(target.stem().string()));
 
-    xmetal::runtime::PlaytestReport rep =
-        xmetal::runtime::PlaytestHarness::RunTitle(target, emu_cfg, script, run_cfg);
+    xello::runtime::PlaytestReport rep =
+        xello::runtime::PlaytestHarness::RunTitle(target, emu_cfg, script, run_cfg);
     PrintPlaytestSummary(target.filename().string(), rep);
     if (!rep.passed) {
       any_failure = true;
@@ -327,8 +326,8 @@ int RunPlaytestStage(const PlaytestCliOptions& options) {
 
   if (reports.size() == 1U) {
     if (options.report_json.has_value()) {
-      if (!xmetal::runtime::PlaytestHarness::WriteReportJson(reports.front(),
-                                                             *options.report_json)) {
+      if (!xello::runtime::PlaytestHarness::WriteReportJson(reports.front(),
+                                                            *options.report_json)) {
         std::cerr << "playtest: failed to write JSON report: " << options.report_json->string()
                   << "\n";
         return 1;
@@ -347,7 +346,7 @@ int RunPlaytestStage(const PlaytestCliOptions& options) {
       const auto& r = reports[i];
       os << "    {\n"
          << R"(      "title_path": ")" << JsonEscape(r.title_path) << "\",\n"
-         << R"(      "title_id": ")" << xmetal::runtime::TitleProfile::FormatTitleId(r.title_id)
+         << R"(      "title_id": ")" << xello::runtime::TitleProfile::FormatTitleId(r.title_id)
          << "\",\n"
          << R"(      "passed": )" << (r.passed ? "true" : "false") << ",\n"
          << R"(      "errors": )" << r.error_count << ",\n"
@@ -374,4 +373,4 @@ int RunPlaytestStage(const PlaytestCliOptions& options) {
   return any_failure ? 1 : 0;
 }
 
-}  // namespace xmetal::cli
+}  // namespace xello::cli

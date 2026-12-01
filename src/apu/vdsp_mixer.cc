@@ -1,16 +1,16 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/apu/vdsp_mixer.h"
+#include "xello/apu/vdsp_mixer.h"
 
-#include "xmetal/base/endian.h"
+#include "xello/base/endian.h"
 
 #include <Accelerate/Accelerate.h>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 
-namespace xmetal::apu {
+namespace xello::apu {
 
 namespace {
 
@@ -71,7 +71,7 @@ void VdspMixer::ConvertGuestBigEndianFloatPlanar(std::span<const std::uint8_t> g
   }
 
   for (std::uint32_t i = 0U; i < xaudio_frame_floats; ++i) {
-    const auto sample = xmetal::base::LoadBigEndian<float>(
+    const auto sample = xello::base::LoadBigEndian<float>(
         guest_bytes.data() + (static_cast<std::size_t>(i) * sizeof(float)));
     out_frame->samples[i] = SanitizeSample(sample);
   }
@@ -91,7 +91,7 @@ void VdspMixer::ConvertGuestBigEndianFloatInterleaved(std::span<const std::uint8
     for (std::uint32_t ch = 0U; ch < xaudio_channels; ++ch) {
       const std::size_t byte_offset =
           (static_cast<std::size_t>(s) * xaudio_channels + ch) * sizeof(float);
-      const auto sample = xmetal::base::LoadBigEndian<float>(guest_bytes.data() + byte_offset);
+      const auto sample = xello::base::LoadBigEndian<float>(guest_bytes.data() + byte_offset);
       out_frame->ChannelData(ch)[s] = SanitizeSample(sample);
     }
   }
@@ -123,7 +123,7 @@ void VdspMixer::ConvertGuestBigEndianPcm16(std::span<const std::uint8_t> guest_b
     for (std::uint32_t s = 0U; s < clamped_samples; ++s) {
       const std::size_t byte_offset =
           (static_cast<std::size_t>(s) * channels + ch) * sizeof(std::int16_t);
-      pcm_dst[s] = xmetal::base::LoadBigEndian<std::int16_t>(guest_bytes.data() + byte_offset);
+      pcm_dst[s] = xello::base::LoadBigEndian<std::int16_t>(guest_bytes.data() + byte_offset);
     }
     float* float_dst = out_frame->ChannelData(ch);
     vDSP_vflt16(pcm_dst, 1, float_dst, 1, static_cast<vDSP_Length>(clamped_samples));
@@ -451,4 +451,4 @@ std::uint32_t VdspMixer::DecimateWithFilter(std::span<const float> input,
   return static_cast<std::uint32_t>(count);
 }
 
-}  // namespace xmetal::apu
+}  // namespace xello::apu

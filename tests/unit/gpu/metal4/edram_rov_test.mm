@@ -1,16 +1,16 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/gpu/metal4/edram_rov.h"
-#include "xmetal/base/cvar.h"
-#include "xmetal/gpu/common/edram_math.h"
-#include "xmetal/gpu/common/registers.h"
-#include "xmetal/gpu/common/texture_tiling.h"
-#include "xmetal/gpu/common/xenos.h"
-#include "xmetal/gpu/metal4/edram_manager.h"
-#include "xmetal/gpu/metal4/metal4_barrier_tracker.h"
-#include "xmetal/gpu/metal4/metal4_context.h"
-#include "xmetal/memory/memory.h"
+#include "xello/gpu/metal4/edram_rov.h"
+#include "xello/base/cvar.h"
+#include "xello/gpu/common/edram_math.h"
+#include "xello/gpu/common/registers.h"
+#include "xello/gpu/common/texture_tiling.h"
+#include "xello/gpu/common/xenos.h"
+#include "xello/gpu/metal4/edram_manager.h"
+#include "xello/gpu/metal4/metal4_barrier_tracker.h"
+#include "xello/gpu/metal4/metal4_context.h"
+#include "xello/memory/memory.h"
 
 #include "edram/edram_rov_types.h"
 
@@ -33,15 +33,15 @@
 #include <string_view>
 #include <vector>
 
-namespace xmetal::gpu::metal4 {
+namespace xello::gpu::metal4 {
 namespace {
 
 bool RequireLiveMetal4Device() {
   const auto caps = ProbeMetal4Capabilities();
   if (!caps.has_device) {
-    const char* req = std::getenv("XMETAL_REQUIRE_GPU");
+    const char* req = std::getenv("XELLO_REQUIRE_GPU");
     if (req != nullptr && std::string_view(req) == "1") {
-      FAIL("XMETAL_REQUIRE_GPU=1 set, but MTLCreateSystemDefaultDevice() returned nil.");
+      FAIL("XELLO_REQUIRE_GPU=1 set, but MTLCreateSystemDefaultDevice() returned nil.");
     }
     return false;
   }
@@ -244,9 +244,9 @@ TEST_CASE("EdramTierPolicy automatic Tier-A <-> Tier-B escalation, de-escalation
   CHECK(EdramModeOverrideName(EdramModeOverride::kTierA) == "tier_a");
   CHECK(EdramModeOverrideName(EdramModeOverride::kTierB) == "tier_b");
 
-  auto& cvars = xmetal::base::CVarRegistry::Instance();
+  auto& cvars = xello::base::CVarRegistry::Instance();
   REQUIRE(
-      cvars.Set<std::string>("gpu.edram_mode", "auto", xmetal::base::CVarSource::kRuntimeOverride));
+      cvars.Set<std::string>("gpu.edram_mode", "auto", xello::base::CVarSource::kRuntimeOverride));
   CHECK(GetConfiguredEdramModeOverride() == EdramModeOverride::kAuto);
 
   EdramTierPolicy policy;
@@ -329,14 +329,14 @@ TEST_CASE("EdramTierPolicy automatic Tier-A <-> Tier-B escalation, de-escalation
   // Test `gpu.edram_mode = "tier_b"` forces Tier-B on clean pass, and `"tier_a"` forces Tier-A on
   // aliased pass while preserving natural escalation reason diagnostics.
   REQUIRE(cvars.Set<std::string>("gpu.edram_mode", "tier_b",
-                                 xmetal::base::CVarSource::kRuntimeOverride));
+                                 xello::base::CVarSource::kRuntimeOverride));
   const EdramTierDecision dfb = policy.BeginRenderPass(pass1);
   CHECK(dfb.selected_tier == EdramTier::kTierB_BitExactROV);
   CHECK(HasEscalationReason(dfb.escalation_reason, EdramEscalationReason::kForcedByProfile));
   CHECK(policy.Stats().tier_b_forced_by_cvar_passes == 1U);
 
   REQUIRE(cvars.Set<std::string>("gpu.edram_mode", "tier_a",
-                                 xmetal::base::CVarSource::kRuntimeOverride));
+                                 xello::base::CVarSource::kRuntimeOverride));
   const EdramTierDecision dfa = policy.BeginRenderPass(pass2);
   CHECK(dfa.selected_tier == EdramTier::kTierA_NativeTBDR);
   CHECK(dfa.natural_tier == EdramTier::kTierB_BitExactROV);
@@ -346,7 +346,7 @@ TEST_CASE("EdramTierPolicy automatic Tier-A <-> Tier-B escalation, de-escalation
 
   // Restore CVar to default "auto".
   REQUIRE(
-      cvars.Set<std::string>("gpu.edram_mode", "auto", xmetal::base::CVarSource::kRuntimeOverride));
+      cvars.Set<std::string>("gpu.edram_mode", "auto", xello::base::CVarSource::kRuntimeOverride));
 
   // Verify CanUseImageblockCache legality rules.
   EdramRovDrawRequest clean_req{};
@@ -481,7 +481,7 @@ TEST_CASE(
     SKIP("Metal GPU device unavailable in sandboxed environment.");
   }
 
-  xmetal::memory::Memory memory;
+  xello::memory::Memory memory;
   REQUIRE(memory.Initialize());
 
   Metal4Context ctx;
@@ -631,7 +631,7 @@ TEST_CASE("EdramRovEngine achieves 100% bit-exact depth-as-color column swap (0-
     SKIP("Metal GPU device unavailable in sandboxed environment.");
   }
 
-  xmetal::memory::Memory memory;
+  xello::memory::Memory memory;
   REQUIRE(memory.Initialize());
 
   Metal4Context ctx;
@@ -741,7 +741,7 @@ TEST_CASE(
     SKIP("Metal GPU device unavailable in sandboxed environment.");
   }
 
-  xmetal::memory::Memory memory;
+  xello::memory::Memory memory;
   REQUIRE(memory.Initialize());
 
   Metal4Context ctx;
@@ -991,7 +991,7 @@ TEST_CASE("EdramRovEngine Tier-B ROV vs Tier-A TBDR frame-time overhead benchmar
     SKIP("Metal GPU device unavailable in sandboxed environment.");
   }
 
-  xmetal::memory::Memory memory;
+  xello::memory::Memory memory;
   REQUIRE(memory.Initialize());
 
   Metal4Context ctx;
@@ -1118,7 +1118,7 @@ TEST_CASE("EdramRovEngine Tier-B ROV vs Tier-A TBDR frame-time overhead benchmar
   CHECK(perf_stats.last_imageblock_tile_width == shaders::k_edram_rov_imageblock_tile_dim_1x);
   CHECK(perf_stats.last_imageblock_tile_height == shaders::k_edram_rov_imageblock_tile_dim_1x);
   CHECK(median_b > 0.0);
-  const char* strict_perf = std::getenv("XMETAL_REQUIRE_GPU_PERF");
+  const char* strict_perf = std::getenv("XELLO_REQUIRE_GPU_PERF");
   if (strict_perf != nullptr && std::string_view(strict_perf) == "1") {
     CHECK(ratio <= 1.35);
   }
@@ -1128,4 +1128,4 @@ TEST_CASE("EdramRovEngine Tier-B ROV vs Tier-A TBDR frame-time overhead benchmar
   ctx.Shutdown();
 }
 
-}  // namespace xmetal::gpu::metal4
+}  // namespace xello::gpu::metal4

@@ -1,4 +1,4 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
 #pragma once
@@ -9,7 +9,7 @@
 #include <type_traits>
 #include <vector>
 
-namespace xmetal::cpu::hir::detail {
+namespace xello::cpu::hir::detail {
 
 // Stack-first growable buffer for trivially copyable scratch arrays inside HIR passes.
 // Avoids heap malloc/free completely for typical Xenon functions (<= InlineCap elements).
@@ -123,4 +123,4 @@ class SmallBuffer {
   bool use_heap_ = false;
 };
 
-}  // namespace xmetal::cpu::hir::detail
+}  // namespace xello::cpu::hir::detail

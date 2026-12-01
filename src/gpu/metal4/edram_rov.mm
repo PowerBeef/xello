@@ -1,16 +1,16 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/gpu/metal4/edram_rov.h"
+#include "xello/gpu/metal4/edram_rov.h"
 
 #include "edram/edram_rov_types.h"
 #include "metal4_internal.h"
-#include "xmetal/base/bit_ops.h"
-#include "xmetal/base/cvar.h"
-#include "xmetal/base/logging.h"
-#include "xmetal/base/profiling.h"
-#include "xmetal/gpu/metal4/metal4_context.h"
-#include "xmetal/memory/memory.h"
+#include "xello/base/bit_ops.h"
+#include "xello/base/cvar.h"
+#include "xello/base/logging.h"
+#include "xello/base/profiling.h"
+#include "xello/gpu/metal4/metal4_context.h"
+#include "xello/memory/memory.h"
 
 #include <algorithm>
 #include <array>
@@ -24,7 +24,7 @@
 #include <system_error>
 #include <unordered_map>
 
-namespace xmetal::gpu::metal4 {
+namespace xello::gpu::metal4 {
 
 static_assert(EdramRovImageblockSpecKey::k_attachment_inactive ==
                   shaders::k_edram_rov_fc_attachment_inactive,
@@ -176,8 +176,8 @@ void ForEachSurfaceTile(const EdramSurfaceDesc& surface, Callback&& callback) no
     return direct;
   }
 
-#if defined(XMETAL_SHADERS_DIR)
-  const fs::path build_dir = fs::path(XMETAL_SHADERS_DIR) / rel;
+#if defined(XELLO_SHADERS_DIR)
+  const fs::path build_dir = fs::path(XELLO_SHADERS_DIR) / rel;
   if (fs::is_regular_file(build_dir, ec)) {
     return build_dir;
   }
@@ -386,7 +386,7 @@ EdramRovImageblockSpecKey BuildImageblockSpecKey(const EdramRovDrawRequest& requ
 // =============================================================================
 
 void RegisterEdramModeCVar() {
-  (void)xmetal::base::CVarRegistry::Instance().Register<std::string>(
+  (void)xello::base::CVarRegistry::Instance().Register<std::string>(
       "gpu", "edram_mode", std::string("auto"),
       "Two-Tier 10 MiB eDRAM execution mode: auto | tier_a | tier_b");
 }
@@ -422,7 +422,7 @@ std::string_view EdramModeOverrideName(EdramModeOverride mode) noexcept {
 }
 
 EdramModeOverride GetConfiguredEdramModeOverride() noexcept {
-  const auto val = xmetal::base::CVarRegistry::Instance().Get<std::string>(k_edram_mode_cvar_name);
+  const auto val = xello::base::CVarRegistry::Instance().Get<std::string>(k_edram_mode_cvar_name);
   if (!val.has_value()) {
     return EdramModeOverride::kAuto;
   }
@@ -623,7 +623,7 @@ struct EdramRovEngine::Impl {
   EdramRovConfig config{};
   Metal4Context* context = nullptr;
   Metal4BarrierTracker* barrier_tracker = nullptr;
-  xmetal::memory::Memory* memory = nullptr;
+  xello::memory::Memory* memory = nullptr;
 
   EdramTierPolicy tier_policy{};
   EdramRovStats stats{};
@@ -679,11 +679,11 @@ struct EdramRovEngine::Impl {
                                                                   compilerTaskOptions:nil
                                                                                 error:&err];
     if (pso == nil) {
-      XMETAL_LOG_ERROR(xmetal::base::LogCategory::kGpu,
-                       "EdramRovEngine: compute PSO '{}' failed: {}", [fn_name UTF8String],
-                       (err != nil&& err.localizedDescription != nil)
-                           ? [err.localizedDescription UTF8String]
-                           : "unknown");
+      XELLO_LOG_ERROR(xello::base::LogCategory::kGpu, "EdramRovEngine: compute PSO '{}' failed: {}",
+                      [fn_name UTF8String],
+                      (err != nil&& err.localizedDescription != nil)
+                          ? [err.localizedDescription UTF8String]
+                          : "unknown");
       return nil;
     }
     ++stats.pso_compilations;
@@ -714,15 +714,15 @@ struct EdramRovEngine::Impl {
       desc.rasterizationEnabled = YES;
       desc.rasterSampleCount = sc;
       desc.colorAttachmentMappingState = MTL4LogicalToPhysicalColorAttachmentMappingStateIdentity;
-      desc.label = [NSString stringWithFormat:@"XMetal-EdramRovDirect-%ux", sc];
+      desc.label = [NSString stringWithFormat:@"Xello-EdramRovDirect-%ux", sc];
 
       NSError* err = nil;
       id<MTLRenderPipelineState> pso = [compiler newRenderPipelineStateWithDescriptor:desc
                                                                   compilerTaskOptions:nil
                                                                                 error:&err];
       if (pso == nil) {
-        XMETAL_LOG_ERROR(
-            xmetal::base::LogCategory::kGpu, "EdramRovEngine: direct ROV PSO ({}x) failed: {}", sc,
+        XELLO_LOG_ERROR(
+            xello::base::LogCategory::kGpu, "EdramRovEngine: direct ROV PSO ({}x) failed: {}", sc,
             (err != nil && err.localizedDescription != nil) ? [err.localizedDescription UTF8String]
                                                             : "unknown");
         return nil;
@@ -758,18 +758,18 @@ struct EdramRovEngine::Impl {
       desc.rasterizationEnabled = YES;
       desc.rasterSampleCount = sc;
       desc.colorAttachmentMappingState = MTL4LogicalToPhysicalColorAttachmentMappingStateIdentity;
-      desc.label = [NSString stringWithFormat:@"XMetal-EdramRovImageblock-%ux", sc];
+      desc.label = [NSString stringWithFormat:@"Xello-EdramRovImageblock-%ux", sc];
 
       NSError* err = nil;
       id<MTLRenderPipelineState> pso = [compiler newRenderPipelineStateWithDescriptor:desc
                                                                   compilerTaskOptions:nil
                                                                                 error:&err];
       if (pso == nil) {
-        XMETAL_LOG_ERROR(xmetal::base::LogCategory::kGpu,
-                         "EdramRovEngine: imageblock ROV PSO ({}x) failed: {}", sc,
-                         (err != nil && err.localizedDescription != nil)
-                             ? [err.localizedDescription UTF8String]
-                             : "unknown");
+        XELLO_LOG_ERROR(xello::base::LogCategory::kGpu,
+                        "EdramRovEngine: imageblock ROV PSO ({}x) failed: {}", sc,
+                        (err != nil && err.localizedDescription != nil)
+                            ? [err.localizedDescription UTF8String]
+                            : "unknown");
         return nil;
       }
       imageblock_rov_psos[slot] = pso;
@@ -813,7 +813,7 @@ struct EdramRovEngine::Impl {
       desc.rasterizationEnabled = YES;
       desc.rasterSampleCount = key.sample_count;
       desc.colorAttachmentMappingState = MTL4LogicalToPhysicalColorAttachmentMappingStateIdentity;
-      desc.label = [NSString stringWithFormat:@"XMetal-EdramRovImgSpec-%ux-rt0_%u-d_%u-b_%x",
+      desc.label = [NSString stringWithFormat:@"Xello-EdramRovImgSpec-%ux-rt0_%u-d_%u-b_%x",
                                               key.sample_count, key.rt0_format, key.depth_format,
                                               key.rt0_blend_control];
 
@@ -822,8 +822,8 @@ struct EdramRovEngine::Impl {
                                                                   compilerTaskOptions:nil
                                                                                 error:&err];
       if (pso == nil) {
-        XMETAL_LOG_ERROR(
-            xmetal::base::LogCategory::kGpu,
+        XELLO_LOG_ERROR(
+            xello::base::LogCategory::kGpu,
             "EdramRovEngine: specialized imageblock ROV PSO ({}x, rt0={}, d={}) failed: {}",
             key.sample_count, key.rt0_format, key.depth_format,
             (err != nil && err.localizedDescription != nil) ? [err.localizedDescription UTF8String]
@@ -861,15 +861,15 @@ struct EdramRovEngine::Impl {
       desc.rasterSampleCount = sc;
       desc.threadgroupSizeMatchesTileSize = YES;
       desc.label =
-          [NSString stringWithFormat:@"XMetal-EdramRovTile%s-%ux", is_store ? "Store" : "Load", sc];
+          [NSString stringWithFormat:@"Xello-EdramRovTile%s-%ux", is_store ? "Store" : "Load", sc];
 
       NSError* err = nil;
       id<MTLRenderPipelineState> pso = [compiler newRenderPipelineStateWithDescriptor:desc
                                                                   compilerTaskOptions:nil
                                                                                 error:&err];
       if (pso == nil) {
-        XMETAL_LOG_ERROR(
-            xmetal::base::LogCategory::kGpu, "EdramRovEngine: tile {} PSO ({}x) failed: {}",
+        XELLO_LOG_ERROR(
+            xello::base::LogCategory::kGpu, "EdramRovEngine: tile {} PSO ({}x) failed: {}",
             is_store ? "store" : "load", sc,
             (err != nil && err.localizedDescription != nil) ? [err.localizedDescription UTF8String]
                                                             : "unknown");
@@ -887,8 +887,8 @@ EdramRovEngine::EdramRovEngine() : impl_(std::make_unique<Impl>()) {}
 EdramRovEngine::~EdramRovEngine() { Shutdown(); }
 
 bool EdramRovEngine::Initialize(Metal4Context& context, Metal4BarrierTracker& barrier_tracker,
-                                const EdramRovConfig& config, xmetal::memory::Memory* memory) {
-  XMETAL_SIGNPOST_SCOPE(xmetal::base::LogCategory::kGpu, "metal4_edram_rov_init");
+                                const EdramRovConfig& config, xello::memory::Memory* memory) {
+  XELLO_SIGNPOST_SCOPE(xello::base::LogCategory::kGpu, "metal4_edram_rov_init");
 
   if (impl_->initialized) {
     Shutdown();
@@ -899,17 +899,17 @@ bool EdramRovEngine::Initialize(Metal4Context& context, Metal4BarrierTracker& ba
   }
 
   if (!context.IsInitialized() || context.impl() == nullptr || context.impl()->device == nil) {
-    XMETAL_LOG_ERROR(xmetal::base::LogCategory::kGpu,
-                     "EdramRovEngine: valid initialized Metal4Context required");
+    XELLO_LOG_ERROR(xello::base::LogCategory::kGpu,
+                    "EdramRovEngine: valid initialized Metal4Context required");
     return false;
   }
 
   @autoreleasepool {
     id<MTLDevice> device = context.impl()->device;
     if (!device.areRasterOrderGroupsSupported) {
-      XMETAL_LOG_ERROR(xmetal::base::LogCategory::kGpu,
-                       "EdramRovEngine: device '{}' does not support Raster Order Groups",
-                       context.Capabilities().device_name);
+      XELLO_LOG_ERROR(xello::base::LogCategory::kGpu,
+                      "EdramRovEngine: device '{}' does not support Raster Order Groups",
+                      context.Capabilities().device_name);
       return false;
     }
 
@@ -927,12 +927,12 @@ bool EdramRovEngine::Initialize(Metal4Context& context, Metal4BarrierTracker& ba
         MTLResourceHazardTrackingModeUntracked;
     impl_->edram_buffer = [device newBufferWithLength:k_raw_edram_size_bytes options:buf_opts];
     if (impl_->edram_buffer == nil) {
-      XMETAL_LOG_ERROR(xmetal::base::LogCategory::kGpu,
-                       "EdramRovEngine: failed to allocate 10 MiB raw eDRAM buffer");
+      XELLO_LOG_ERROR(xello::base::LogCategory::kGpu,
+                      "EdramRovEngine: failed to allocate 10 MiB raw eDRAM buffer");
       Shutdown();
       return false;
     }
-    impl_->edram_buffer.label = @"XMetal-RawEdram-10MiB";
+    impl_->edram_buffer.label = @"Xello-RawEdram-10MiB";
     impl_->edram_gpu_address = static_cast<std::uint64_t>(impl_->edram_buffer.gpuAddress);
     if (config.enable_cpu_readback) {
       impl_->edram_cpu_ptr = static_cast<std::uint32_t*>(impl_->edram_buffer.contents);
@@ -943,23 +943,23 @@ bool EdramRovEngine::Initialize(Metal4Context& context, Metal4BarrierTracker& ba
       impl_->edram_cpu_ptr = nullptr;
     }
     if (!context.impl()->AddResidentAllocation(impl_->edram_buffer)) {
-      XMETAL_LOG_ERROR(xmetal::base::LogCategory::kGpu,
-                       "EdramRovEngine: failed to add 10 MiB raw eDRAM buffer to MTLResidencySet");
+      XELLO_LOG_ERROR(xello::base::LogCategory::kGpu,
+                      "EdramRovEngine: failed to add 10 MiB raw eDRAM buffer to MTLResidencySet");
       Shutdown();
       return false;
     }
 
-    // 2. Create MTL4Compiler & load edram_rov_om.metal (XMetalShaders.metallib -> live fallback).
+    // 2. Create MTL4Compiler & load edram_rov_om.metal (XelloShaders.metallib -> live fallback).
     MTL4CompilerDescriptor* comp_desc = [[MTL4CompilerDescriptor alloc] init];
-    comp_desc.label = @"XMetal-EdramRovCompiler";
+    comp_desc.label = @"Xello-EdramRovCompiler";
     NSError* comp_err = nil;
     impl_->compiler = [device newCompilerWithDescriptor:comp_desc error:&comp_err];
     if (impl_->compiler == nil) {
-      XMETAL_LOG_ERROR(xmetal::base::LogCategory::kGpu,
-                       "EdramRovEngine: newCompilerWithDescriptor failed: {}",
-                       (comp_err != nil && comp_err.localizedDescription != nil)
-                           ? [comp_err.localizedDescription UTF8String]
-                           : "unknown");
+      XELLO_LOG_ERROR(xello::base::LogCategory::kGpu,
+                      "EdramRovEngine: newCompilerWithDescriptor failed: {}",
+                      (comp_err != nil && comp_err.localizedDescription != nil)
+                          ? [comp_err.localizedDescription UTF8String]
+                          : "unknown");
       Shutdown();
       return false;
     }
@@ -985,22 +985,22 @@ bool EdramRovEngine::Initialize(Metal4Context& context, Metal4BarrierTracker& ba
     impl_->rov_library = LoadBuiltinMetalLibrary(device, impl_->compiler, k_rov_shader_rel_path,
                                                  required_fns, &load_err);
     if (impl_->rov_library == nil) {
-      XMETAL_LOG_ERROR(xmetal::base::LogCategory::kGpu, "EdramRovEngine: failed to load {}: {}",
-                       k_rov_shader_rel_path, load_err);
+      XELLO_LOG_ERROR(xello::base::LogCategory::kGpu, "EdramRovEngine: failed to load {}: {}",
+                      k_rov_shader_rel_path, load_err);
       Shutdown();
       return false;
     }
 
     // 3. Compile unified compute PSOs eagerly.
-    impl_->clear_pso = impl_->BuildComputePso(@"edram_rov_clear_compute", @"XMetal-EdramRovClear");
+    impl_->clear_pso = impl_->BuildComputePso(@"edram_rov_clear_compute", @"Xello-EdramRovClear");
     impl_->resolve_color_pso =
-        impl_->BuildComputePso(@"edram_rov_resolve_color_compute", @"XMetal-EdramRovResolveColor");
+        impl_->BuildComputePso(@"edram_rov_resolve_color_compute", @"Xello-EdramRovResolveColor");
     impl_->resolve_depth_pso =
-        impl_->BuildComputePso(@"edram_rov_resolve_depth_compute", @"XMetal-EdramRovResolveDepth");
+        impl_->BuildComputePso(@"edram_rov_resolve_depth_compute", @"Xello-EdramRovResolveDepth");
     impl_->upload_color_pso =
-        impl_->BuildComputePso(@"edram_rov_upload_color_compute", @"XMetal-EdramRovUploadColor");
+        impl_->BuildComputePso(@"edram_rov_upload_color_compute", @"Xello-EdramRovUploadColor");
     impl_->upload_depth_pso =
-        impl_->BuildComputePso(@"edram_rov_upload_depth_compute", @"XMetal-EdramRovUploadDepth");
+        impl_->BuildComputePso(@"edram_rov_upload_depth_compute", @"Xello-EdramRovUploadDepth");
     if (impl_->clear_pso == nil || impl_->resolve_color_pso == nil ||
         impl_->resolve_depth_pso == nil || impl_->upload_color_pso == nil ||
         impl_->upload_depth_pso == nil) {
@@ -1277,7 +1277,7 @@ bool EdramRovEngine::BeginRovRenderPass(const EdramRovDrawRequest& pass_setup) {
   if (enc == nil) {
     return false;
   }
-  enc.label = use_imageblock ? @"XMetal-TierB-ROV-ImageblockPass" : @"XMetal-TierB-ROV-DirectPass";
+  enc.label = use_imageblock ? @"Xello-TierB-ROV-ImageblockPass" : @"Xello-TierB-ROV-DirectPass";
 
   if (impl_->barrier_tracker != nullptr) {
     impl_->barrier_tracker->BeginEncoder(EncoderDomain::kRender);
@@ -1558,7 +1558,7 @@ bool EdramRovEngine::EncodeRovClear(const EdramRovClearRequest& request) {
   if (comp_enc == nil) {
     return false;
   }
-  comp_enc.label = @"XMetal-TierB-ROV-Clear";
+  comp_enc.label = @"Xello-TierB-ROV-Clear";
 
   if (impl_->barrier_tracker != nullptr) {
     impl_->barrier_tracker->BeginEncoder(EncoderDomain::kCompute);
@@ -1609,7 +1609,7 @@ bool EdramRovEngine::EncodeRovResolveColorToGuest(const EdramRovColorResolveRequ
       request.msaa_samples, is_64bpp);
   params.src_rt_format = static_cast<std::uint32_t>(request.src_rt_format);
   params.msaa_samples = static_cast<std::uint32_t>(request.msaa_samples);
-  params.dest_base_bytes = request.dest_base_bytes & xmetal::memory::physical_address_mask;
+  params.dest_base_bytes = request.dest_base_bytes & xello::memory::physical_address_mask;
   params.dest_pitch_pixels = dest_pitch;
   params.rect_x = request.rect_x;
   params.rect_y = request.rect_y;
@@ -1647,7 +1647,7 @@ bool EdramRovEngine::EncodeRovResolveColorToGuest(const EdramRovColorResolveRequ
   if (comp_enc == nil) {
     return false;
   }
-  comp_enc.label = @"XMetal-TierB-ROV-ResolveColor";
+  comp_enc.label = @"Xello-TierB-ROV-ResolveColor";
 
   if (impl_->barrier_tracker != nullptr) {
     impl_->barrier_tracker->BeginEncoder(EncoderDomain::kCompute);
@@ -1682,9 +1682,9 @@ bool EdramRovEngine::EncodeRovResolveColorToGuest(const EdramRovColorResolveRequ
     const std::uint32_t bpp =
         request.raw_copy ? (is_64bpp ? 8U : 4U) : ColorFormatBytesPerPixel(request.dest_format);
     const std::uint32_t eff_p =
-        request.dest_tiled ? xmetal::base::AlignUp(dest_pitch, 32U) : dest_pitch;
+        request.dest_tiled ? xello::base::AlignUp(dest_pitch, 32U) : dest_pitch;
     const std::uint32_t eff_h =
-        request.dest_tiled ? xmetal::base::AlignUp(request.dest_offset_y + request.rect_height, 32U)
+        request.dest_tiled ? xello::base::AlignUp(request.dest_offset_y + request.rect_height, 32U)
                            : (request.dest_offset_y + request.rect_height);
     impl_->memory->dirty_tracker().MarkRangeDirty(params.dest_base_bytes, eff_p * eff_h * bpp);
   }
@@ -1720,7 +1720,7 @@ bool EdramRovEngine::EncodeRovResolveDepthToGuest(const EdramRovDepthTransferReq
       request.msaa_samples, false);
   params.msaa_samples = static_cast<std::uint32_t>(request.msaa_samples);
   params.depth_format = static_cast<std::uint32_t>(request.depth_format);
-  params.guest_base_bytes = request.guest_base_bytes & xmetal::memory::physical_address_mask;
+  params.guest_base_bytes = request.guest_base_bytes & xello::memory::physical_address_mask;
   params.guest_pitch_pixels = guest_pitch;
   params.rect_x = request.rect_x;
   params.rect_y = request.rect_y;
@@ -1750,7 +1750,7 @@ bool EdramRovEngine::EncodeRovResolveDepthToGuest(const EdramRovDepthTransferReq
   if (comp_enc == nil) {
     return false;
   }
-  comp_enc.label = @"XMetal-TierB-ROV-ResolveDepth";
+  comp_enc.label = @"Xello-TierB-ROV-ResolveDepth";
 
   if (impl_->barrier_tracker != nullptr) {
     impl_->barrier_tracker->BeginEncoder(EncoderDomain::kCompute);
@@ -1783,10 +1783,10 @@ bool EdramRovEngine::EncodeRovResolveDepthToGuest(const EdramRovDepthTransferReq
 
   if (impl_->memory != nullptr && impl_->memory->IsInitialized()) {
     const std::uint32_t eff_p =
-        request.guest_tiled ? xmetal::base::AlignUp(guest_pitch, 32U) : guest_pitch;
+        request.guest_tiled ? xello::base::AlignUp(guest_pitch, 32U) : guest_pitch;
     const std::uint32_t eff_h =
         request.guest_tiled
-            ? xmetal::base::AlignUp(request.guest_offset_y + request.rect_height, 32U)
+            ? xello::base::AlignUp(request.guest_offset_y + request.rect_height, 32U)
             : (request.guest_offset_y + request.rect_height);
     impl_->memory->dirty_tracker().MarkRangeDirty(params.guest_base_bytes, eff_p * eff_h * 4U);
   }
@@ -1823,7 +1823,7 @@ bool EdramRovEngine::EncodeRovUploadColorFromGuest(const EdramRovColorUploadRequ
       request.msaa_samples, is_64bpp);
   params.dst_rt_format = static_cast<std::uint32_t>(request.dst_rt_format);
   params.msaa_samples = static_cast<std::uint32_t>(request.msaa_samples);
-  params.guest_base_bytes = request.guest_base_bytes & xmetal::memory::physical_address_mask;
+  params.guest_base_bytes = request.guest_base_bytes & xello::memory::physical_address_mask;
   params.guest_pitch_pixels = guest_pitch;
   params.rect_x = request.rect_x;
   params.rect_y = request.rect_y;
@@ -1855,7 +1855,7 @@ bool EdramRovEngine::EncodeRovUploadColorFromGuest(const EdramRovColorUploadRequ
   if (comp_enc == nil) {
     return false;
   }
-  comp_enc.label = @"XMetal-TierB-ROV-UploadColor";
+  comp_enc.label = @"Xello-TierB-ROV-UploadColor";
 
   if (impl_->barrier_tracker != nullptr) {
     impl_->barrier_tracker->BeginEncoder(EncoderDomain::kCompute);
@@ -1906,7 +1906,7 @@ bool EdramRovEngine::EncodeRovUploadDepthFromGuest(const EdramRovDepthTransferRe
       request.msaa_samples, false);
   params.msaa_samples = static_cast<std::uint32_t>(request.msaa_samples);
   params.depth_format = static_cast<std::uint32_t>(request.depth_format);
-  params.guest_base_bytes = request.guest_base_bytes & xmetal::memory::physical_address_mask;
+  params.guest_base_bytes = request.guest_base_bytes & xello::memory::physical_address_mask;
   params.guest_pitch_pixels = guest_pitch;
   params.rect_x = request.rect_x;
   params.rect_y = request.rect_y;
@@ -1935,7 +1935,7 @@ bool EdramRovEngine::EncodeRovUploadDepthFromGuest(const EdramRovDepthTransferRe
   if (comp_enc == nil) {
     return false;
   }
-  comp_enc.label = @"XMetal-TierB-ROV-UploadDepth";
+  comp_enc.label = @"Xello-TierB-ROV-UploadDepth";
 
   if (impl_->barrier_tracker != nullptr) {
     impl_->barrier_tracker->BeginEncoder(EncoderDomain::kCompute);
@@ -2025,4 +2025,4 @@ EdramRovStats EdramRovEngine::Stats() const noexcept { return impl_->stats; }
 
 void EdramRovEngine::ResetStats() noexcept { impl_->stats = EdramRovStats{}; }
 
-}  // namespace xmetal::gpu::metal4
+}  // namespace xello::gpu::metal4

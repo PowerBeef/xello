@@ -1,19 +1,19 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/kernel/xthread.h"
+#include "xello/kernel/xthread.h"
 
-#include "xmetal/base/bit_ops.h"
-#include "xmetal/base/clock.h"
-#include "xmetal/base/logging.h"
-#include "xmetal/base/threading.h"
-#include "xmetal/cpu/a64/a64_backend.h"
-#include "xmetal/cpu/a64/a64_exception_handler.h"
-#include "xmetal/cpu/a64/a64_reservation.h"
-#include "xmetal/cpu/ppc/ppc_fpscr.h"
-#include "xmetal/kernel/kernel_state.h"
-#include "xmetal/memory/dirty_tracker.h"
-#include "xmetal/memory/memory.h"
+#include "xello/base/bit_ops.h"
+#include "xello/base/clock.h"
+#include "xello/base/logging.h"
+#include "xello/base/threading.h"
+#include "xello/cpu/a64/a64_backend.h"
+#include "xello/cpu/a64/a64_exception_handler.h"
+#include "xello/cpu/a64/a64_reservation.h"
+#include "xello/cpu/ppc/ppc_fpscr.h"
+#include "xello/kernel/kernel_state.h"
+#include "xello/memory/dirty_tracker.h"
+#include "xello/memory/memory.h"
 
 #include <algorithm>
 #include <bit>
@@ -25,7 +25,7 @@
 #include <sys/ucontext.h>
 #include <utility>
 
-namespace xmetal::kernel {
+namespace xello::kernel {
 
 namespace {
 
@@ -540,18 +540,18 @@ std::uint32_t XThread::Execute() {
       kernel_state_->RecordGuestFault(thread_id_, fault.signal_number,
                                       static_cast<std::uint8_t>(fault.kind), fault.guest_addr,
                                       fault.host_pc);
-      XMETAL_LOG_WARN(base::LogCategory::kKernel,
-                      "XThread {} guest fault (sig={}, kind={}, guest=0x{:08X}, host_pc=0x{:X}) "
-                      "at entry 0x{:08X}",
-                      thread_id_, fault.signal_number, static_cast<std::uint32_t>(fault.kind),
-                      fault.guest_addr, fault.host_pc, params_.start_address);
+      XELLO_LOG_WARN(base::LogCategory::kKernel,
+                     "XThread {} guest fault (sig={}, kind={}, guest=0x{:08X}, host_pc=0x{:X}) "
+                     "at entry 0x{:08X}",
+                     thread_id_, fault.signal_number, static_cast<std::uint32_t>(fault.kind),
+                     fault.guest_addr, fault.host_pc, params_.start_address);
       return x_status_unsuccessful;
     }
     if (terminating) {
       return exit_code_.load(std::memory_order_acquire);
     }
-    XMETAL_LOG_WARN(base::LogCategory::kKernel, "XThread {} failed to execute guest entry 0x{:08X}",
-                    thread_id_, params_.start_address);
+    XELLO_LOG_WARN(base::LogCategory::kKernel, "XThread {} failed to execute guest entry 0x{:08X}",
+                   thread_id_, params_.start_address);
     return x_status_unsuccessful;
   }
 
@@ -602,11 +602,11 @@ std::uint64_t XThread::ExecuteGuestCallback(std::uint32_t guest_routine, std::ui
     kernel_state_->RecordGuestFault(thread_id_, fault.signal_number,
                                     static_cast<std::uint8_t>(fault.kind), fault.guest_addr,
                                     fault.host_pc);
-    XMETAL_LOG_WARN(base::LogCategory::kKernel,
-                    "XThread {} callback fault (sig={}, kind={}, guest=0x{:08X}, host_pc=0x{:X}) "
-                    "at routine 0x{:08X}",
-                    thread_id_, fault.signal_number, static_cast<std::uint32_t>(fault.kind),
-                    fault.guest_addr, fault.host_pc, guest_routine);
+    XELLO_LOG_WARN(base::LogCategory::kKernel,
+                   "XThread {} callback fault (sig={}, kind={}, guest=0x{:08X}, host_pc=0x{:X}) "
+                   "at routine 0x{:08X}",
+                   thread_id_, fault.signal_number, static_cast<std::uint32_t>(fault.kind),
+                   fault.guest_addr, fault.host_pc, guest_routine);
   }
 
   // Restore caller registers and enforce host FPCR state on return.
@@ -1039,7 +1039,7 @@ bool DpcDispatcher::Start(KernelState* kernel_state) {
   running_ = true;
 
   worker_thread_ = MakeObject<XHostThread>(
-      kernel_state_, "xmetal-dpc-worker",
+      kernel_state_, "xello-dpc-worker",
       [this](XHostThread& self) -> std::uint32_t {
         WorkerLoop(self);
         return 0U;
@@ -1163,4 +1163,4 @@ void DpcDispatcher::WorkerLoop(XHostThread& host_thread) {
   }
 }
 
-}  // namespace xmetal::kernel
+}  // namespace xello::kernel

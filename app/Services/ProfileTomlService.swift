@@ -1,4 +1,4 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
 import Foundation
@@ -19,14 +19,14 @@ nonisolated enum ProfileTomlService {
     userProfilesDir: String,
     bundledProfilesDir: String?
   ) -> (content: String, isUserOverride: Bool) {
-    if let userContent = XMetalEngineHandle.readProfileToml(
+    if let userContent = XelloEngineHandle.readProfileToml(
       profilesDir: userProfilesDir,
       titleID: titleID
     ) {
       return (userContent, true)
     }
     if let bundledDir = bundledProfilesDir {
-      if let bundled = XMetalEngineHandle.readProfileToml(
+      if let bundled = XelloEngineHandle.readProfileToml(
         profilesDir: bundledDir,
         titleID: titleID
       ) {
@@ -53,7 +53,7 @@ nonisolated enum ProfileTomlService {
     if let issue = validateSyntax(toml, expectedTitleID: titleID) {
       return .failure(issue)
     }
-    let ok = XMetalEngineHandle.writeProfileToml(
+    let ok = XelloEngineHandle.writeProfileToml(
       profilesDir: userProfilesDir,
       titleID: titleID,
       toml: toml
@@ -64,7 +64,7 @@ nonisolated enum ProfileTomlService {
     return .failure(
       TomlValidationIssue(
         lineNumber: 1,
-        message: "XMetalBridge TOML parser rejected this profile. Check key syntax and title_id."
+        message: "XelloBridge TOML parser rejected this profile. Check key syntax and title_id."
       )
     )
   }

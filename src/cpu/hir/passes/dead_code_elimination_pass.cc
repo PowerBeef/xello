@@ -1,9 +1,9 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/cpu/hir/hir_pass.h"
+#include "xello/cpu/hir/hir_pass.h"
 
-namespace xmetal::cpu::hir {
+namespace xello::cpu::hir {
 
 namespace {
 
@@ -48,4 +48,4 @@ bool DeadCodeEliminationPass::Run(HIRModule& module, const CompilerOptions& /*op
   return any_changed;
 }
 
-}  // namespace xmetal::cpu::hir
+}  // namespace xello::cpu::hir

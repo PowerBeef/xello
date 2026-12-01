@@ -1,6 +1,6 @@
-# X-Metal Deterministic Playtest & Visual/Perf Feedback Harness
+# Xello Deterministic Playtest & Visual/Perf Feedback Harness
 
-This directory hosts reusable, generic `.playtest.toml` scripts for X-Metal's automated Xbox 360 playtesting, visual quality analysis, golden-frame regression checking, and correlated performance telemetry loop (`xmetal-cli --stage=playtest`).
+This directory hosts reusable, generic `.playtest.toml` scripts for Xello's automated Xbox 360 playtesting, visual quality analysis, golden-frame regression checking, and correlated performance telemetry loop (`xello-cli --stage=playtest`).
 
 > **Clean-Room Rule:** Never commit game assets, screenshots, `.gputrace` files, or machine-specific paths to `games/` or `SystemUpdate/` here. All playtest outputs default to `.local-baselines/playtest/` (strictly `.gitignore`d).
 
@@ -10,10 +10,10 @@ This directory hosts reusable, generic `.playtest.toml` scripts for X-Metal's au
 
 ```bash
 # Single title using the built-in menu-navigation probe (START -> DPAD_DOWN -> A)
-xmetal-cli --stage=playtest --title=/path/to/title.iso
+xello-cli --stage=playtest --title=/path/to/title.iso
 
 # Single title with a custom declarative script & golden reference comparison
-xmetal-cli --stage=playtest \
+xello-cli --stage=playtest \
   --title=/path/to/title.iso \
   --playtest-script=tests/playtest/templates/title_boot_and_press_start.playtest.toml \
   --playtest-golden-dir=/path/to/golden_pngs \
@@ -21,7 +21,7 @@ xmetal-cli --stage=playtest \
   --playtest-capture-gputrace-on-error
 
 # Read-only corpus sweep (--smoke selects one anchor title; --full tests all titles)
-xmetal-cli --stage=playtest --games-dir=./games --smoke --playtest-max-ms=8000
+xello-cli --stage=playtest --games-dir=./games --smoke --playtest-max-ms=8000
 ```
 
 ## CLI Flags (`--stage=playtest`)
@@ -67,7 +67,7 @@ Supported Xbox 360 buttons: `A`, `B`, `X`, `Y`, `START`, `BACK`, `GUIDE`, `DPAD_
 
 ## Automated Feedback Loop
 
-1. Run `xmetal-cli --stage=playtest ...`.
+1. Run `xello-cli --stage=playtest ...`.
 2. Inspect `<playtest-out>/playtest_report.json` for structured `issues[]` (`severity`, `category`, `metric_value`, `threshold`, `diagnosis`, `suggested_subsystem`).
 3. View `<playtest-out>/frames/frame_NNNNNN_<label>.png` (and `_diff.png` heatmaps) directly in macOS Preview or AI vision tools.
 4. Fix the identified GPU / shader / eDRAM / kernel / audio / performance defect and re-run to confirm `passed: true` and `error_count: 0`.

@@ -1,11 +1,11 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/gpu/metal4/metal4_barrier_tracker.h"
+#include "xello/gpu/metal4/metal4_barrier_tracker.h"
 
 #include "metal4_internal.h"
 
-namespace xmetal::gpu::metal4 {
+namespace xello::gpu::metal4 {
 
 void Metal4BarrierTracker::Reset() noexcept {
   active_encoder_ = EncoderDomain::kNone;
@@ -265,4 +265,4 @@ void EmitBarrierOnEncoder(id<MTL4CommandEncoder> encoder, const BarrierRecord& r
   }
 }
 
-}  // namespace xmetal::gpu::metal4
+}  // namespace xello::gpu::metal4

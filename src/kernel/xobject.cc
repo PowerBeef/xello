@@ -1,10 +1,10 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/kernel/xobject.h"
+#include "xello/kernel/xobject.h"
 
-#include "xmetal/kernel/kernel_state.h"
-#include "xmetal/kernel/xthread.h"
+#include "xello/kernel/kernel_state.h"
+#include "xello/kernel/xthread.h"
 
 #include <array>
 #include <atomic>
@@ -12,7 +12,7 @@
 #include <cstdint>
 #include <utility>
 
-namespace xmetal::kernel {
+namespace xello::kernel {
 
 namespace {
 
@@ -289,4 +289,4 @@ std::uint32_t XObject::WaitMultiple(std::span<XObject* const> objects, bool wait
   }
 }
 
-}  // namespace xmetal::kernel
+}  // namespace xello::kernel

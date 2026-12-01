@@ -1,7 +1,7 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/vfs/disc_image_device.h"
+#include "xello/vfs/disc_image_device.h"
 
 #include "gdfx_parser.h"
 #include "vfs_util.h"
@@ -14,7 +14,7 @@
 #include <unistd.h>
 #include <utility>
 
-namespace xmetal::vfs {
+namespace xello::vfs {
 
 namespace {
 
@@ -239,4 +239,4 @@ VfsStatus DiscImageDevice::ReadRaw(std::uint64_t file_offset, std::span<std::byt
   return VfsStatus::kSuccess;
 }
 
-}  // namespace xmetal::vfs
+}  // namespace xello::vfs

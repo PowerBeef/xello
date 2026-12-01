@@ -1,16 +1,16 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/apu/audio_system.h"
-#include "xmetal/base/logging.h"
-#include "xmetal/base/threading.h"
+#include "xello/apu/audio_system.h"
+#include "xello/base/logging.h"
+#include "xello/base/threading.h"
 
 #include <chrono>
 #include <system_error>
 #include <utility>
 #include <vector>
 
-namespace xmetal::apu {
+namespace xello::apu {
 
 namespace {
 
@@ -29,7 +29,7 @@ NullAudioSystem::~NullAudioSystem() {
   Shutdown();
 }
 
-bool NullAudioSystem::Initialize(xmetal::memory::Memory* memory) {
+bool NullAudioSystem::Initialize(xello::memory::Memory* memory) {
   if (initialized_.load(std::memory_order_acquire)) {
     Shutdown();
   }
@@ -142,8 +142,8 @@ void NullAudioSystem::StartPumpThread() {
   }
   pump_stop_requested_ = false;
   pump_running_ = true;
-  pump_thread_ = xmetal::base::SpawnThread(xmetal::base::ThreadRole::kBackgroundIo,
-                                           "xmetal-null-apu", [this]() { PumpThreadMain(); });
+  pump_thread_ = xello::base::SpawnThread(xello::base::ThreadRole::kBackgroundIo, "xello-null-apu",
+                                          [this]() { PumpThreadMain(); });
 }
 
 void NullAudioSystem::StopPumpThread() noexcept {
@@ -163,8 +163,8 @@ void NullAudioSystem::StopPumpThread() noexcept {
     try {
       thread_to_join.join();
     } catch (const std::system_error& err) {
-      XMETAL_LOG_ERROR(xmetal::base::LogCategory::kApu,
-                       "NullAudioSystem: failed to join pump thread: {}", err.what());
+      XELLO_LOG_ERROR(xello::base::LogCategory::kApu,
+                      "NullAudioSystem: failed to join pump thread: {}", err.what());
     }
   }
 }
@@ -246,4 +246,4 @@ void NullAudioSystem::PumpThreadMain() {
   }
 }
 
-}  // namespace xmetal::apu
+}  // namespace xello::apu

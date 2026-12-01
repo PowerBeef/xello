@@ -1,7 +1,7 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/gpu/ucode/ucode_ir.h"
+#include "xello/gpu/ucode/ucode_ir.h"
 
 #include <algorithm>
 #include <array>
@@ -13,7 +13,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace xmetal::gpu::ucode {
+namespace xello::gpu::ucode {
 
 namespace {
 
@@ -519,7 +519,7 @@ void EliminateDeadChannelsInBlock(ShaderBlock& block, LivenessState& live,
             const auto dropped = static_cast<std::uint8_t>(
                 static_cast<std::uint32_t>(old_mask) & ~static_cast<std::uint32_t>(needed_mask));
             if (dropped != 0U) {
-              dead_channels_removed += xmetal::base::PopCount(static_cast<std::uint32_t>(dropped));
+              dead_channels_removed += xello::base::PopCount(static_cast<std::uint32_t>(dropped));
               alu.scalar_write_mask = needed_mask;
             }
             if (!predicated) {
@@ -559,7 +559,7 @@ void EliminateDeadChannelsInBlock(ShaderBlock& block, LivenessState& live,
             const auto dropped = static_cast<std::uint8_t>(
                 static_cast<std::uint32_t>(old_mask) & ~static_cast<std::uint32_t>(needed_mask));
             if (dropped != 0U) {
-              dead_channels_removed += xmetal::base::PopCount(static_cast<std::uint32_t>(dropped));
+              dead_channels_removed += xello::base::PopCount(static_cast<std::uint32_t>(dropped));
               alu.vector_write_mask = needed_mask;
             }
             if (!predicated) {
@@ -603,7 +603,7 @@ void EliminateDeadChannelsInBlock(ShaderBlock& block, LivenessState& live,
           const auto dropped = static_cast<std::uint8_t>(static_cast<std::uint32_t>(old_mask) &
                                                          ~static_cast<std::uint32_t>(needed_mask));
           if (dropped != 0U) {
-            dead_channels_removed += xmetal::base::PopCount(static_cast<std::uint32_t>(dropped));
+            dead_channels_removed += xello::base::PopCount(static_cast<std::uint32_t>(dropped));
             vf.dst_write_mask = needed_mask;
             for (std::uint32_t lane = 0U; lane < 4U; ++lane) {
               if ((dropped & (1U << lane)) != 0U) {
@@ -647,7 +647,7 @@ void EliminateDeadChannelsInBlock(ShaderBlock& block, LivenessState& live,
           const auto dropped = static_cast<std::uint8_t>(static_cast<std::uint32_t>(old_mask) &
                                                          ~static_cast<std::uint32_t>(needed_mask));
           if (dropped != 0U) {
-            dead_channels_removed += xmetal::base::PopCount(static_cast<std::uint32_t>(dropped));
+            dead_channels_removed += xello::base::PopCount(static_cast<std::uint32_t>(dropped));
             tf.dst_write_mask = needed_mask;
             for (std::uint32_t lane = 0U; lane < 4U; ++lane) {
               if ((dropped & (1U << lane)) != 0U) {
@@ -971,7 +971,7 @@ OptimizationStats OptimizeShaderModule(ShaderModule& module) {
 
 std::string DumpShaderIr(const ShaderModule& module) {
   std::ostringstream oss;
-  oss << std::format("; X-Metal SSA Shader IR | {} | hash=0x{:016X}\n",
+  oss << std::format("; Xello SSA Shader IR | {} | hash=0x{:016X}\n",
                      module.shader_type == ShaderType::kVertex ? "Vertex" : "Pixel",
                      module.ucode_hash);
   for (const auto& sub : module.subroutines) {
@@ -985,4 +985,4 @@ std::string DumpShaderIr(const ShaderModule& module) {
   return oss.str();
 }
 
-}  // namespace xmetal::gpu::ucode
+}  // namespace xello::gpu::ucode

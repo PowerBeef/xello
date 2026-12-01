@@ -1,17 +1,17 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/runtime/playtest_harness.h"
+#include "xello/runtime/playtest_harness.h"
 
-#include "xmetal/base/clock.h"
-#include "xmetal/base/logging.h"
-#include "xmetal/gpu/common/graphics_system.h"
-#include "xmetal/gpu/metal4/metal4_graphics_system.h"
-#include "xmetal/hid/input_system.h"
-#include "xmetal/hid/mac_input_system.h"
-#include "xmetal/kernel/kernel_state.h"
-#include "xmetal/memory/memory.h"
-#include "xmetal/runtime/title_profile.h"
+#include "xello/base/clock.h"
+#include "xello/base/logging.h"
+#include "xello/gpu/common/graphics_system.h"
+#include "xello/gpu/metal4/metal4_graphics_system.h"
+#include "xello/hid/input_system.h"
+#include "xello/hid/mac_input_system.h"
+#include "xello/kernel/kernel_state.h"
+#include "xello/memory/memory.h"
+#include "xello/runtime/title_profile.h"
 
 #include <algorithm>
 #include <array>
@@ -31,7 +31,7 @@
 #include <toml++/toml.hpp>
 #include <utility>
 
-namespace xmetal::runtime {
+namespace xello::runtime {
 
 namespace {
 
@@ -837,7 +837,7 @@ struct HuffmanTree {
   return true;
 }
 
-[[nodiscard]] bool IsGuestVirtualRangeReadable(const xmetal::memory::Memory& memory,
+[[nodiscard]] bool IsGuestVirtualRangeReadable(const xello::memory::Memory& memory,
                                                std::uint32_t guest_addr,
                                                std::size_t byte_size) noexcept {
   if (guest_addr == 0U || byte_size == 0U) {
@@ -849,12 +849,12 @@ struct HuffmanTree {
   }
   if (memory.IsPhysicalMirrorAddress(guest_addr)) {
     const std::uint32_t phys = memory.PhysicalMirrorToPhysical(guest_addr);
-    return (static_cast<std::uint64_t>(phys) + byte_size) <= xmetal::memory::physical_ram_size;
+    return (static_cast<std::uint64_t>(phys) + byte_size) <= xello::memory::physical_ram_size;
   }
   constexpr std::uint64_t k_page = 0x1000ULL;
   for (std::uint64_t addr = guest_addr & ~0xFFFULL; addr < end_addr; addr += k_page) {
     if (memory.QueryProtect(static_cast<std::uint32_t>(addr)) ==
-        xmetal::memory::PageAccess::kNoAccess) {
+        xello::memory::PageAccess::kNoAccess) {
       return false;
     }
   }
@@ -900,7 +900,7 @@ struct HuffmanTree {
   if (IsGuestVirtualRangeReadable(*mem, swap.frontbuffer_ptr, byte_size)) {
     src = mem->TranslateVirtual(swap.frontbuffer_ptr);
   } else if (static_cast<std::uint64_t>(swap.frontbuffer_ptr) + byte_size <=
-             xmetal::memory::physical_ram_size) {
+             xello::memory::physical_ram_size) {
     src = mem->TranslatePhysical(swap.frontbuffer_ptr);
   }
   if (src == nullptr) {
@@ -1049,7 +1049,7 @@ struct SwapTelemetryTracker {
       const std::uint64_t sc = std::max(info.swap_count, gfx->swap_count());
       if (sc > 0U) {
         const std::uint64_t ts =
-            (info.timestamp_ns != 0U) ? info.timestamp_ns : xmetal::base::QueryHostUptimeNs();
+            (info.timestamp_ns != 0U) ? info.timestamp_ns : xello::base::QueryHostUptimeNs();
         RecordSwapEvent(sc, ts);
       }
     }
@@ -1113,7 +1113,7 @@ struct PlaytestLaunchTarget {
     report.boot.stop_reason = "emulator_init_failed";
     report.issues.push_back(
         MakeIssue(IssueSeverity::kError, IssueCategory::kAssertionFailed, 0U, 0U,
-                  "Failed to initialize X-Metal Emulator for playtest session", "xmetal-runtime"));
+                  "Failed to initialize Xello Emulator for playtest session", "xello-runtime"));
     report.error_count = 1U;
     report.ok = false;
     report.passed = false;
@@ -1127,7 +1127,7 @@ struct PlaytestLaunchTarget {
   if (metal4_gfx != nullptr) {
     metal4_gfx->SetFramePresentCallback(
         [&tracker](std::uint32_t /*w*/, std::uint32_t /*h*/, std::uint64_t swap_count) {
-          tracker.RecordSwapEvent(swap_count, xmetal::base::QueryHostUptimeNs());
+          tracker.RecordSwapEvent(swap_count, xello::base::QueryHostUptimeNs());
         });
   }
 
@@ -1298,7 +1298,7 @@ struct PlaytestLaunchTarget {
           report.issues.push_back(
               MakeIssue(IssueSeverity::kError, IssueCategory::kGoldenSsimRegression, step_idx,
                         cf.capture_index, "Golden comparison failed: " + cmp.error_message,
-                        "xmetal-gpu-metal4 (render target dimensions)", cf.screenshot_path));
+                        "xello-gpu-metal4 (render target dimensions)", cf.screenshot_path));
         }
       } else {
         report.issues.push_back(MakeIssue(
@@ -1334,7 +1334,7 @@ struct PlaytestLaunchTarget {
                 std::to_string(cf.metrics.height) + " differs from reference native " +
                 std::to_string(run_config.reference_spec->native_width) + "x" +
                 std::to_string(run_config.reference_spec->native_height),
-            "xmetal-gpu-metal4 (display mode / render target)", cf.screenshot_path, {},
+            "xello-gpu-metal4 (display mode / render target)", cf.screenshot_path, {},
             static_cast<double>(cf.metrics.width),
             static_cast<double>(run_config.reference_spec->native_width)));
       }
@@ -1545,7 +1545,7 @@ struct PlaytestLaunchTarget {
               MakeIssue(IssueSeverity::kError, IssueCategory::kAssertionFailed, step_idx, 0U,
                         "assert_visual failed: no rendered frame available from Metal 4.1 or "
                         "guest frontbuffer",
-                        "xmetal-gpu-metal4 (VdSwap / readback)"));
+                        "xello-gpu-metal4 (VdSwap / readback)"));
           break;
         }
 
@@ -1574,12 +1574,12 @@ struct PlaytestLaunchTarget {
           fail_assert(IssueCategory::kAssertionFailed, m.non_black_ratio,
                       run_config.thresholds.black_screen_non_black_ratio,
                       "assert_visual expect_not_black failed: frame is effectively black",
-                      "xmetal-gpu-metal4 (eDRAM resolve / VdSwap)");
+                      "xello-gpu-metal4 (eDRAM resolve / VdSwap)");
         }
         if (step.min_non_black_ratio.has_value() && m.non_black_ratio < *step.min_non_black_ratio) {
           fail_assert(IssueCategory::kAssertionFailed, m.non_black_ratio, *step.min_non_black_ratio,
                       "assert_visual min_non_black_ratio failed",
-                      "xmetal-gpu-metal4 (render pass / resolve)");
+                      "xello-gpu-metal4 (render pass / resolve)");
         }
         if (step.expect_changed_from_prev.has_value() && *step.expect_changed_from_prev) {
           if (!m.has_prev_comparison ||
@@ -1588,13 +1588,13 @@ struct PlaytestLaunchTarget {
                         run_config.thresholds.frozen_frame_max_mad,
                         "assert_visual expect_changed_from_prev failed: frame did not change "
                         "after input/wait",
-                        "xmetal-hid / xmetal-kernel (input handling or guest freeze)");
+                        "xello-hid / xello-kernel (input handling or guest freeze)");
           }
         }
         if (step.max_tile_seam_score.has_value() && m.tile_seam_score > *step.max_tile_seam_score) {
           fail_assert(IssueCategory::kAssertionFailed, m.tile_seam_score, *step.max_tile_seam_score,
                       "assert_visual max_tile_seam_score failed: tile boundary seam detected",
-                      "xmetal-gpu-metal4 (TextureCache untiling / eDRAM pitch)");
+                      "xello-gpu-metal4 (TextureCache untiling / eDRAM pitch)");
         }
         if (step.max_magenta_ratio.has_value() &&
             m.magenta_missing_shader_ratio > *step.max_magenta_ratio) {
@@ -1602,7 +1602,7 @@ struct PlaytestLaunchTarget {
                       *step.max_magenta_ratio,
                       "assert_visual max_magenta_ratio failed: missing-shader magenta pixels "
                       "exceeded limit",
-                      "xmetal-gpu-ucode (MSL4 shader translation)");
+                      "xello-gpu-ucode (MSL4 shader translation)");
         }
         if (step.min_golden_ssim.has_value()) {
           if (!m.has_golden_comparison) {
@@ -1612,7 +1612,7 @@ struct PlaytestLaunchTarget {
           } else if (m.golden_ssim < *step.min_golden_ssim) {
             fail_assert(IssueCategory::kGoldenSsimRegression, m.golden_ssim, *step.min_golden_ssim,
                         "assert_visual min_golden_ssim failed: SSIM below golden threshold",
-                        "xmetal-gpu-metal4 (visual regression)");
+                        "xello-gpu-metal4 (visual regression)");
           }
         }
         rec.detail = rec.passed ? "visual assertions passed" : "visual assertion(s) failed";
@@ -1635,30 +1635,30 @@ struct PlaytestLaunchTarget {
         if (step.min_fps.has_value() && perf_now.sample_count > 0U &&
             perf_now.avg_fps < *step.min_fps) {
           fail_perf(perf_now.avg_fps, *step.min_fps, "assert_perf min_fps failed",
-                    "xmetal-cpu-a64 / xmetal-gpu-metal4 (frame pacing)");
+                    "xello-cpu-a64 / xello-gpu-metal4 (frame pacing)");
         }
         if (step.max_p99_frame_ms.has_value() && perf_now.sample_count > 0U &&
             perf_now.p99_ms > *step.max_p99_frame_ms) {
           fail_perf(perf_now.p99_ms, *step.max_p99_frame_ms, "assert_perf max_p99_frame_ms failed",
-                    "xmetal-gpu-metal4 (pipeline compilation / frame stutters)");
+                    "xello-gpu-metal4 (pipeline compilation / frame stutters)");
         }
         if (step.max_hitches_100ms.has_value() &&
             perf_now.hitches_gt_100ms > *step.max_hitches_100ms) {
           fail_perf(static_cast<double>(perf_now.hitches_gt_100ms),
                     static_cast<double>(*step.max_hitches_100ms),
                     "assert_perf max_hitches_100ms failed",
-                    "xmetal-cpu-a64 / xmetal-gpu-metal4 (hitch elimination)");
+                    "xello-cpu-a64 / xello-gpu-metal4 (hitch elimination)");
         }
         if (step.max_audio_underruns.has_value() &&
             tele_now.audio_underruns > *step.max_audio_underruns) {
           fail_perf(static_cast<double>(tele_now.audio_underruns),
                     static_cast<double>(*step.max_audio_underruns),
                     "assert_perf max_audio_underruns failed",
-                    "xmetal-apu (AUHAL / XMA2 ring buffer)");
+                    "xello-apu (AUHAL / XMA2 ring buffer)");
         }
         if (step.max_rss_mib.has_value() && perf_now.peak_rss_mib > *step.max_rss_mib) {
           fail_perf(perf_now.peak_rss_mib, *step.max_rss_mib, "assert_perf max_rss_mib failed",
-                    "xmetal-memory / xmetal-gpu-metal4 (memory residency)");
+                    "xello-memory / xello-gpu-metal4 (memory residency)");
         }
         rec.detail =
             rec.passed ? "performance assertions passed" : "performance assertion(s) failed";
@@ -1721,7 +1721,7 @@ struct PlaytestLaunchTarget {
           MakeIssue(IssueSeverity::kWarning, IssueCategory::kLowFps, report.steps.size(),
                     report.frames.empty() ? 0U : report.frames.back().capture_index,
                     "Average FPS dropped below target threshold during playtest",
-                    "xmetal-cpu-a64 / xmetal-gpu-metal4 (frame throughput)", {}, {},
+                    "xello-cpu-a64 / xello-gpu-metal4 (frame throughput)", {}, {},
                     report.perf.avg_fps, effective_thresholds.low_fps_threshold));
     }
     if (report.perf.sample_count >= 5U &&
@@ -1731,21 +1731,21 @@ struct PlaytestLaunchTarget {
           MakeIssue(IssueSeverity::kWarning, IssueCategory::kFrameStutter, report.steps.size(),
                     report.frames.empty() ? 0U : report.frames.back().capture_index,
                     "Elevated p99 frametime or >100 ms hitch observed during playtest",
-                    "xmetal-gpu-metal4 (async PSO specialization / shader cache)", {}, {},
+                    "xello-gpu-metal4 (async PSO specialization / shader cache)", {}, {},
                     report.perf.p99_ms, effective_thresholds.stutter_p99_ms_threshold));
     }
     if (report.telemetry.audio_underruns > 0U) {
       report.issues.push_back(
           MakeIssue(IssueSeverity::kWarning, IssueCategory::kAudioUnderrun, report.steps.size(), 0U,
                     "AUHAL audio ring underruns detected during playtest",
-                    "xmetal-apu (AUHAL / XMA2 decode timing)", {}, {},
+                    "xello-apu (AUHAL / XMA2 decode timing)", {}, {},
                     static_cast<double>(report.telemetry.audio_underruns), 0.0));
     }
     if (report.perf.peak_rss_mib > run_config.thresholds.high_rss_mib_threshold) {
       report.issues.push_back(
           MakeIssue(IssueSeverity::kWarning, IssueCategory::kHighRss, report.steps.size(), 0U,
                     "Peak physical memory footprint exceeded high-RSS threshold",
-                    "xmetal-memory / xmetal-gpu-metal4 (texture & heap residency)", {}, {},
+                    "xello-memory / xello-gpu-metal4 (texture & heap residency)", {}, {},
                     report.perf.peak_rss_mib, run_config.thresholds.high_rss_mib_threshold));
     }
     if (!report.boot.unimplemented_ordinals.empty()) {
@@ -1755,7 +1755,7 @@ struct PlaytestLaunchTarget {
           "Guest invoked " + std::to_string(report.boot.unimplemented_ordinals.size()) +
               " unique unimplemented kernel ordinal(s); top hit: " + top.library + "!@" +
               std::to_string(top.ordinal) + " (" + top.name + ") x" + std::to_string(top.hit_count),
-          "xmetal-kernel (xboxkrnl / xam HLE)", {}, {},
+          "xello-kernel (xboxkrnl / xam HLE)", {}, {},
           static_cast<double>(report.boot.unimplemented_ordinals.size()), 0.0));
     }
   }
@@ -3250,7 +3250,7 @@ std::vector<PlaytestIssue> FrameQualityAnalyzer::DetectVisualAnomalies(
         .metric_value = metrics.non_black_ratio,
         .threshold = thresholds.black_screen_non_black_ratio,
         .diagnosis = "Captured frame is effectively black (<0.5% non-black pixels)",
-        .suggested_subsystem = "xmetal-gpu-metal4 (eDRAM resolve / VdSwap / shader output)",
+        .suggested_subsystem = "xello-gpu-metal4 (eDRAM resolve / VdSwap / shader output)",
     });
   } else if (metrics.dominant_color_ratio >= thresholds.flat_solid_dominant_ratio &&
              metrics.edge_energy <= thresholds.flat_solid_max_edge_energy) {
@@ -3265,7 +3265,7 @@ std::vector<PlaytestIssue> FrameQualityAnalyzer::DetectVisualAnomalies(
         .threshold = thresholds.flat_solid_dominant_ratio,
         .diagnosis = "Captured frame is a flat solid color with near-zero edge energy "
                      "(clear-only pass or missing geometry)",
-        .suggested_subsystem = "xmetal-gpu-metal4 (PM4 draws / vertex fetch / culling)",
+        .suggested_subsystem = "xello-gpu-metal4 (PM4 draws / vertex fetch / culling)",
     });
   }
 
@@ -3281,7 +3281,7 @@ std::vector<PlaytestIssue> FrameQualityAnalyzer::DetectVisualAnomalies(
         .threshold = thresholds.max_magenta_ratio,
         .diagnosis = "Significant hot-pink/magenta fill detected (uninitialized texture or "
                      "fallback error shader)",
-        .suggested_subsystem = "xmetal-gpu-ucode / xmetal-gpu-metal4 (MSL4 shader or texture bind)",
+        .suggested_subsystem = "xello-gpu-ucode / xello-gpu-metal4 (MSL4 shader or texture bind)",
     });
   }
 
@@ -3297,7 +3297,7 @@ std::vector<PlaytestIssue> FrameQualityAnalyzer::DetectVisualAnomalies(
         .threshold = thresholds.max_tile_seam_score,
         .diagnosis = "Periodic discontinuity detected on Xenos 80x16 eDRAM or 32x32 texture tile "
                      "boundaries",
-        .suggested_subsystem = "xmetal-gpu-metal4 (TextureCache untiling / eDRAM resolve stride)",
+        .suggested_subsystem = "xello-gpu-metal4 (TextureCache untiling / eDRAM resolve stride)",
     });
   }
 
@@ -3315,7 +3315,7 @@ std::vector<PlaytestIssue> FrameQualityAnalyzer::DetectVisualAnomalies(
           .threshold = thresholds.frozen_frame_max_mad,
           .diagnosis = "Consecutive captured frames are pixel-identical (possible frozen frame, "
                        "stuck loading screen, or unresponsive menu)",
-          .suggested_subsystem = "xmetal-kernel / xmetal-hid (VBlank, sync, or input delivery)",
+          .suggested_subsystem = "xello-kernel / xello-hid (VBlank, sync, or input delivery)",
       });
     }
     if (metrics.luma_delta_from_prev >= thresholds.flicker_min_luma_delta &&
@@ -3331,7 +3331,7 @@ std::vector<PlaytestIssue> FrameQualityAnalyzer::DetectVisualAnomalies(
           .threshold = thresholds.flicker_min_luma_delta,
           .diagnosis = "Severe frame-to-frame luminance spike detected (strobing, missing "
                        "barrier, or double-buffer race)",
-          .suggested_subsystem = "xmetal-gpu-metal4 (MTL4VisibilityOptions barriers / eDRAM)",
+          .suggested_subsystem = "xello-gpu-metal4 (MTL4VisibilityOptions barriers / eDRAM)",
       });
     }
   }
@@ -3348,7 +3348,7 @@ std::vector<PlaytestIssue> FrameQualityAnalyzer::DetectVisualAnomalies(
         .metric_value = metrics.golden_ssim,
         .threshold = thresholds.default_min_golden_ssim,
         .diagnosis = "Frame SSIM regressed below golden reference threshold",
-        .suggested_subsystem = "xmetal-gpu-metal4 (inspect diff heatmap)",
+        .suggested_subsystem = "xello-gpu-metal4 (inspect diff heatmap)",
     });
   }
 
@@ -3365,7 +3365,7 @@ std::vector<PlaytestIssue> FrameQualityAnalyzer::DetectVisualAnomalies(
         .threshold = thresholds.min_ref_structural_ssim,
         .diagnosis = "Downsampled structural luma SSIM regressed below real-hardware reference "
                      "threshold (geometry, lighting, or layout mismatch)",
-        .suggested_subsystem = "xmetal-gpu-metal4 (geometry / lighting / layout)",
+        .suggested_subsystem = "xello-gpu-metal4 (geometry / lighting / layout)",
     });
   }
 
@@ -3382,7 +3382,7 @@ std::vector<PlaytestIssue> FrameQualityAnalyzer::DetectVisualAnomalies(
         .threshold = thresholds.max_ref_color_hist_distance,
         .diagnosis = "Perceptual HSV/RGB color-histogram distance exceeded real-hardware "
                      "reference threshold (gamma/PWL, 7e3 HDR, or channel-swap bug)",
-        .suggested_subsystem = "xmetal-gpu-metal4 (PWL gamma / 7e3 / channel swizzle)",
+        .suggested_subsystem = "xello-gpu-metal4 (PWL gamma / 7e3 / channel swizzle)",
     });
   }
 
@@ -3622,4 +3622,4 @@ bool PlaytestHarness::WriteReportJson(const PlaytestReport& report,
   return out.good();
 }
 
-}  // namespace xmetal::runtime
+}  // namespace xello::runtime

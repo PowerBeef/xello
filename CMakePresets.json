@@ -17,36 +17,36 @@
       },
       "cacheVariables": {
         "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
-        "XMETAL_BUILD_TESTS": "ON",
-        "XMETAL_BUILD_CLI": "ON"
+        "XELLO_BUILD_TESTS": "ON",
+        "XELLO_BUILD_CLI": "ON"
       }
     },
     {
       "name": "macos-arm64-debug",
       "displayName": "macOS 27 arm64 Debug",
-      "description": "Apple Clang 21 C++23 Debug build (-O0 -g -DXMETAL_DEBUG=1)",
+      "description": "Apple Clang 21 C++23 Debug build (-O0 -g -DXELLO_DEBUG=1)",
       "inherits": "macos-arm64-base",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug",
-        "XMETAL_BUILD_CONFIG": "Debug",
-        "CMAKE_C_FLAGS_DEBUG": "-O0 -g -DXMETAL_DEBUG=1",
-        "CMAKE_CXX_FLAGS_DEBUG": "-O0 -g -DXMETAL_DEBUG=1",
-        "CMAKE_OBJC_FLAGS_DEBUG": "-O0 -g -DXMETAL_DEBUG=1",
-        "CMAKE_OBJCXX_FLAGS_DEBUG": "-O0 -g -DXMETAL_DEBUG=1"
+        "XELLO_BUILD_CONFIG": "Debug",
+        "CMAKE_C_FLAGS_DEBUG": "-O0 -g -DXELLO_DEBUG=1",
+        "CMAKE_CXX_FLAGS_DEBUG": "-O0 -g -DXELLO_DEBUG=1",
+        "CMAKE_OBJC_FLAGS_DEBUG": "-O0 -g -DXELLO_DEBUG=1",
+        "CMAKE_OBJCXX_FLAGS_DEBUG": "-O0 -g -DXELLO_DEBUG=1"
       }
     },
     {
       "name": "macos-arm64-profile",
       "displayName": "macOS 27 arm64 Profile",
-      "description": "Apple Clang 21 C++23 Profile build (-O2 -g -fno-omit-frame-pointer -DXMETAL_PROFILE=1)",
+      "description": "Apple Clang 21 C++23 Profile build (-O2 -g -fno-omit-frame-pointer -DXELLO_PROFILE=1)",
       "inherits": "macos-arm64-base",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "RelWithDebInfo",
-        "XMETAL_BUILD_CONFIG": "Profile",
-        "CMAKE_C_FLAGS_RELWITHDEBINFO": "-O2 -g -fno-omit-frame-pointer -DXMETAL_PROFILE=1",
-        "CMAKE_CXX_FLAGS_RELWITHDEBINFO": "-O2 -g -fno-omit-frame-pointer -DXMETAL_PROFILE=1",
-        "CMAKE_OBJC_FLAGS_RELWITHDEBINFO": "-O2 -g -fno-omit-frame-pointer -DXMETAL_PROFILE=1",
-        "CMAKE_OBJCXX_FLAGS_RELWITHDEBINFO": "-O2 -g -fno-omit-frame-pointer -DXMETAL_PROFILE=1"
+        "XELLO_BUILD_CONFIG": "Profile",
+        "CMAKE_C_FLAGS_RELWITHDEBINFO": "-O2 -g -fno-omit-frame-pointer -DXELLO_PROFILE=1",
+        "CMAKE_CXX_FLAGS_RELWITHDEBINFO": "-O2 -g -fno-omit-frame-pointer -DXELLO_PROFILE=1",
+        "CMAKE_OBJC_FLAGS_RELWITHDEBINFO": "-O2 -g -fno-omit-frame-pointer -DXELLO_PROFILE=1",
+        "CMAKE_OBJCXX_FLAGS_RELWITHDEBINFO": "-O2 -g -fno-omit-frame-pointer -DXELLO_PROFILE=1"
       }
     },
     {
@@ -56,7 +56,7 @@
       "inherits": "macos-arm64-base",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
-        "XMETAL_BUILD_CONFIG": "Release",
+        "XELLO_BUILD_CONFIG": "Release",
         "CMAKE_C_FLAGS_RELEASE": "-O3 -g -flto=thin -DNDEBUG",
         "CMAKE_CXX_FLAGS_RELEASE": "-O3 -g -flto=thin -DNDEBUG",
         "CMAKE_OBJC_FLAGS_RELEASE": "-O3 -g -flto=thin -DNDEBUG",

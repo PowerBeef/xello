@@ -1,5 +1,5 @@
 ---
-name: X-Metal
+name: Xello
 description: Native macOS 27 Liquid Glass design system for Apple Silicon Xbox 360 emulation, enforcing strict Operate vs. Experience separation and zero gameplay glass GPU overhead.
 colors:
   accent-primary: "#107C10"
@@ -99,9 +99,9 @@ components:
     padding: "6px 12px"
 ---
 
-# Design System: X-Metal
+# Design System: Xello
 
-> **Normative Contract for Phase 9 (`XMetalApp` & `tests/ui/`):**  
+> **Normative Contract for Phase 9 (`XelloApp` & `tests/ui/`):**  
 > This document defines the visual language, verified macOS 27 Liquid Glass API usage, `Operate` vs. `Experience` surface separation, accessibility/contrast rules, and the **exact Menu-Bar + `accessibilityIdentifier` contract** shared between Wave 9B (`app/`) and Wave 9C (`tests/ui/` `cua-driver` automated GUI QA). Every Apple API symbol below is verified directly against **`MacOSX27.2.sdk`** (`SwiftUI.swiftinterface`, `SwiftUICore.swiftinterface`, `AppKit/NSGlassEffectView.h`, `GameController/GCControllerHomeButtonSettingsManager.h`) and Xcode 27.2's bundled Liquid Glass documentation.
 
 ---
@@ -110,7 +110,7 @@ components:
 
 **Creative North Star: "The Precision Console Instrument"**
 
-X-Metal looks and behaves like a machined Apple Silicon hardware instrument built by engineers who revere Xbox 360 preservation. It rejects both extremes of emulator UI design: it is neither a cluttered cross-platform developer dump of unaligned checkboxes nor a neon-drenched "gamer" skin full of glowing halos and decorative glass. Every surface obeys strict functional restraint in `Operate` mode — native macOS 27 `NavigationSplitView`, Liquid Glass sidebar and toolbar chrome, quiet semantic neutrals, crisp SF Pro typography, and rock-steady tabular telemetry — and steps completely out of the frame in `Experience` mode so the Xbox 360 title's Metal 4.1 framebuffer commands 100% of the display and GPU budget.
+Xello looks and behaves like a machined Apple Silicon hardware instrument built by engineers who revere Xbox 360 preservation. It rejects both extremes of emulator UI design: it is neither a cluttered cross-platform developer dump of unaligned checkboxes nor a neon-drenched "gamer" skin full of glowing halos and decorative glass. Every surface obeys strict functional restraint in `Operate` mode — native macOS 27 `NavigationSplitView`, Liquid Glass sidebar and toolbar chrome, quiet semantic neutrals, crisp SF Pro typography, and rock-steady tabular telemetry — and steps completely out of the frame in `Experience` mode so the Xbox 360 title's Metal 4.1 framebuffer commands 100% of the display and GPU budget.
 
 When the user pauses or presses the Xbox Guide button, Liquid Glass serves its authentic architectural purpose: a compact, tactile optical lens floating cleanly above the frozen game frame, grouped inside a single glass container so controls refract the artwork underneath without cluttering the viewport, and immediately **unmounted from the view hierarchy** the millisecond gameplay resumes.
 
@@ -124,7 +124,7 @@ When the user pauses or presses the Xbox Guide button, Liquid Glass serves its a
 
 ## Colors
 
-X-Metal adopts macOS 27 adaptive semantic materials and neutrals as its foundation, anchored by a restrained Xbox-heritage emerald accent and unambiguous status tokens that exceed WCAG AA (`>= 4.5:1`) in Light, Dark, and Increased Contrast modes.
+Xello adopts macOS 27 adaptive semantic materials and neutrals as its foundation, anchored by a restrained Xbox-heritage emerald accent and unambiguous status tokens that exceed WCAG AA (`>= 4.5:1`) in Light, Dark, and Increased Contrast modes.
 
 ### Primary
 - **Console Emerald — Light** (`#107C10` · contrast `5.37:1` with `#FFFFFF`, `4.54:1` on Light Sidebar): Primary action tint for Play buttons, active Resume controls, selected library badges, and focused confirmation states in Light appearance.
@@ -134,7 +134,7 @@ X-Metal adopts macOS 27 adaptive semantic materials and neutrals as its foundati
 ### Semantic Status
 - **Verified / Active (`status-success`, `#147A31` Light [`4.61:1` on Sidebar / `5.00:1` on Window] · `#3FB950` Dark [`5.89:1` on Elevated]):** Hardware floor pass (`Apple9 + Metal 4`), controller connected, `Guide Button: Defer to App`, warm AOT/shader cache hit, AUHAL workgroup joined.
 - **Advisory / Escalated (`status-warning`, `#945600` Light [`4.95:1` on Sidebar / `5.37:1` on Window] · `#D29922` Dark [`5.92:1` on Elevated]):** Guide button intercepted by macOS (`System Default`), eDRAM Tier-B ROV escalation active, opt-in `Frame Interpolation` caveat, missing optional cover art.
-- **Error / Blocked (`status-error`, `#C41E2A` Light [`4.98:1` on Sidebar] · `#FF6B63` Dark [`5.36:1` on Elevated]):** Unsupported hardware (`< Apple9` or missing Metal 4), missing `XMetalShaders.metallib`, unreadable/corrupt container, failed settings launch.
+- **Error / Blocked (`status-error`, `#C41E2A` Light [`4.98:1` on Sidebar] · `#FF6B63` Dark [`5.36:1` on Elevated]):** Unsupported hardware (`< Apple9` or missing Metal 4), missing `XelloShaders.metallib`, unreadable/corrupt container, failed settings launch.
 - **Informational (`status-info`, `#085EC4` Light [`5.22:1` on Sidebar] · `#58A6FF` Dark [`5.92:1` on Elevated]):** Background `@concurrent` library scan in progress, background Tier-2 AOT / `MTL4Compiler` Efficiency-core activity, `Apple10`/`Apple11` Neural Accelerator availability.
 
 ### Neutral
@@ -176,7 +176,7 @@ X-Metal adopts macOS 27 adaptive semantic materials and neutrals as its foundati
 
 ### Dual-Mode Surface Architecture (`Operate` vs. `Experience`)
 
-X-Metal partitions every window and view into exactly one of two mutually exclusive modes:
+Xello partitions every window and view into exactly one of two mutually exclusive modes:
 
 | Surface | Mode | Window / Container | Liquid Glass Policy |
 | :--- | :--- | :--- | :--- |
@@ -200,7 +200,7 @@ X-Metal partitions every window and view into exactly one of two mutually exclus
 
 ## Elevation & Depth
 
-X-Metal combines **flat tonal layering** inside `Operate` mode with **authentic optical Liquid Glass** strictly for floating navigation chrome and summonable `Experience` overlays.
+Xello combines **flat tonal layering** inside `Operate` mode with **authentic optical Liquid Glass** strictly for floating navigation chrome and summonable `Experience` overlays.
 
 - **Layer 0 — Ground (`Operate` Canvas / `Experience` `#000000` Viewport):** Flat, zero drop shadows.
 - **Layer 1 — Contained Surfaces (`Operate` Tiles, Grouped Form Sections, Code Wells):** Separated by subtle tonal delta + crisp `1px` hairline border (`border-subtle-*`, `0.5pt` on Retina), not heavy drop shadows. Hovering a library tile lifts cleanly via subtle scale (`1.015`, `150 ms` ease-out — disabled under Reduce Motion) and a soft directional shadow (`y: 6pt, blur: 16pt, black @ 18%`).
@@ -231,7 +231,7 @@ X-Metal combines **flat tonal layering** inside `Operate` mode with **authentic 
 > **SDK Ground-Truth Check (`MacOSX27.2.sdk` vs. Xcode 27.2 AdditionalDocumentation):**  
 > Before implementing Wave 9B (`app/`), engineers MUST use the exact verified symbols below. Two symbols referenced in early beta prose of `SwiftUI-Implementing-Liquid-Glass-Design.md` — **`.scrollExtensionMode(.underSidebar)`** and **`glassEffect(_:in:isEnabled:)`** — **do NOT exist in `MacOSX27.2.sdk`** and will fail compilation if used. Use the verified `MacOSX27.2.sdk` replacements listed in the table below.
 
-| Capability | Verified `MacOSX27.2.sdk` API Signature | Approved Usage in `XMetalApp` |
+| Capability | Verified `MacOSX27.2.sdk` API Signature | Approved Usage in `XelloApp` |
 | :--- | :--- | :--- |
 | **SwiftUI Glass Surface** | `View.glassEffect(_ glass: Glass = .regular, in shape: some Shape = DefaultGlassEffectShape()) -> some View` (`SwiftUICore.swiftinterface:3085`) | Quick Pause HUD container (`in: .rect(cornerRadius: 18)`), Performance HUD capsule (`in: .capsule`), interactive glass pills via `Glass.regular.interactive()` / `.tint(_:)`. Use `Glass.identity` or conditional view removal instead of non-existent `isEnabled:`. |
 | **SwiftUI Glass Value Type** | `Glass.regular`, `Glass.clear`, `Glass.identity`, `.tint(_ color: Color?)`, `.interactive(_ isEnabled: Bool = true)` (`SwiftUICore.swiftinterface:7422-7435`) | `.regular.interactive()` on interactive HUD clusters; `.regular.tint(...)` for primary Resume prominence; `.identity` when Reduce Transparency requires solid fallback. |
@@ -243,7 +243,7 @@ X-Metal combines **flat tonal layering** inside `Operate` mode with **authentic 
 | **Toolbar Cluster Spacing** | `ToolbarSpacer` (`SwiftUI.swiftinterface:29653`) | Separates Add Folder / Open Game controls from Search and Diagnostics actions into distinct macOS 27 glass toolbar capsules. |
 | **AppKit Glass View** | `NSGlassEffectView` (`NSGlassEffectView.h:24-47`): `contentView`, `cornerRadius`, `tintColor`, `style` (`.regular` / `.clear`), **`effectIsInteractive: Bool`** *(new in `macos(27.0)`!)* | AppKit-hosted overlay over the `NSViewRepresentable` `CAMetalLayer` host when rendering native AppKit pause/guide chrome. **Only place content inside `contentView`** (never arbitrary subviews). Set `effectIsInteractive = true` for interactive HUD containers. |
 | **AppKit Glass Batch Container** | `NSGlassEffectContainerView` (`NSGlassEffectView.h:53-66`): `contentView`, `spacing` | Hosts sibling `NSGlassEffectView` panels over the `CAMetalLayer` NSView; completely removed via `removeFromSuperview()` whenever gameplay is active and unpaused. |
-| **macOS 27 Guide Button Settings** | `GCControllerHomeButtonSettingsManager` (`GCControllerHomeButtonSettingsManager.h:117-153`), bridged cleanly via `xmetal_engine_query_guide_button_action` & `xmetal_engine_open_guide_button_settings` | Live status readout + one-click `"Open Controller Settings"` button in Settings > Input (`GCControllerHomeButtonSettingsCustomizeInAppActionActivity`). Note SDK constraint (`:113-114`): operations require a connected controller. |
+| **macOS 27 Guide Button Settings** | `GCControllerHomeButtonSettingsManager` (`GCControllerHomeButtonSettingsManager.h:117-153`), bridged cleanly via `xello_engine_query_guide_button_action` & `xello_engine_open_guide_button_settings` | Live status readout + one-click `"Open Controller Settings"` button in Settings > Input (`GCControllerHomeButtonSettingsCustomizeInAppActionActivity`). Note SDK constraint (`:113-114`): operations require a connected controller. |
 
 ---
 
@@ -272,24 +272,24 @@ Every interactive component specifies **all seven states** (`default`, `hover`, 
 ### 3. Settings Window (`Operate` Mode — `app/Views/Settings/`)
 Native macOS `Settings` scene (`⌘,`) with four concise, icon-labeled `TabView` panes using `.formStyle(.grouped)`:
 
-| Tab | Accessibility ID | Controls & Live `XMetalBridge` / CVar Bindings |
+| Tab | Accessibility ID | Controls & Live `XelloBridge` / CVar Bindings |
 | :--- | :--- | :--- |
-| **Graphics** | `settings.tab.graphics` | - **MetalFX 4.1 Upscaler** (`settings.upscalerPicker`): Segmented/menu picker (`Off`, `Spatial (Recommended)`, `Temporal`) -> `xmetal_engine_set_upscaler_mode` (`XMetalUpscalerMode`) / `gpu.metalfx_mode`.<br>- **MetalFX Frame Interpolation** (`settings.frameInterpToggle`): Opt-in toggle with honest 1-line helper note about HUD/fast-motion ghosting -> `xmetal_engine_set_frame_interpolation`.<br>- **Native EDR / HDR Output** (`settings.hdrToggle`): Toggle + live `max_edr_headroom` readout (e.g., `3.19× XDR`) -> `xmetal_engine_set_hdr_edr` / `gpu.edr_enabled`.<br>- **Target Frame Rate (ProMotion VRR)** (`settings.targetFpsPicker`): `30 Hz`, `60 Hz`, `120 Hz`, `Uncapped` -> `xmetal_engine_set_target_fps` / `gpu.max_fps`.<br>- **10 MiB eDRAM Mode** (`settings.edramModePicker`): `Auto (TBDR + ROV Escalation)`, `Tier-A (Native TBDR)`, `Tier-B (Bit-Exact ROV)` -> `gpu.edram_mode`.<br>- **Internal Resolution Scale** (`settings.resolutionScalePicker`): `1× (720p)`, `2× (1440p)`, `3× (2160p)` -> `gpu.resolution_scale`. |
-| **Audio** | `settings.tab.audio` | - **AUHAL Real-Time Output Status:** Live tabular readouts from `xmetal_engine_get_audio_telemetry` (`latency_ms`, `hardware_buffer_frames` @ 48 kHz, `workgroup_joined`, `work_interval_active`, `xma_contexts_active`, `underruns`).<br>- **Force Stereo Downmix (5.1 -> 2.0 via `vDSP`)** (`settings.audioForceStereoToggle`) -> `xmetal_engine_set_audio_force_stereo` / `apu.force_stereo`.<br>- **Mute Audio** (`settings.audioMuteToggle`) -> `xmetal_engine_set_audio_muted` / `apu.mute`. |
-| **Input** | `settings.tab.input` | - **4-Player Controller Grid:** Heap-free `InlineArray<4, ControllerSlot>` displaying live `xmetal_engine_get_controller_info(0..3)` — vendor/category, connection state, battery percentage (`.monospacedDigit()`), dual-handle `GCDeviceHaptics` / Impulse / Adaptive trigger capability chips, and Keyboard Fallback badge.<br>- **Dual-Motor Rumble Toggle** (`settings.rumbleToggle`) -> `hid.rumble`.<br>- **macOS 27 Xbox Guide Button Section:** Displays live `xmetal_engine_query_guide_button_action` state (`Defer to App` [green], `System Default` [amber warning], `Disabled` [neutral], `Unavailable / No Controller` [neutral]) alongside a one-click **`"Open Controller Settings"`** button (`settings.guideButtonSettings`) invoking `xmetal_engine_open_guide_button_settings`. If no controller is connected, clearly states the macOS 27 prerequisite (*"Connect a game controller to customize Guide button routing in System Settings"*); if opening returns an error, displays the exact localized recovery message inline. |
-| **System & Caches** | `settings.tab.system` | - **Tier-2 AOT Cache (`.xmaot`):** Toggle (`cpu.tier2_aot`), warm-load timing (`aot_warm_load_ms`), cached function count (`aot_active_functions`), gameplay W^X toggle counter (`aot_gameplay_wx_toggles`), disk size, and **`"Clear AOT Cache"`** button (`settings.clearAotCacheButton`) with confirmation.<br>- **Metal 4.1 Shader Archive (`MTL4Archive`):** Toggle (`gpu.shader_cache`), archive load timing (`shader_archive_load_ms`), on-disk size (`shader_archive_bytes_on_disk`), and **`"Clear Shader Cache"`** button (`settings.clearShaderCacheButton`) with confirmation.<br>- **Privacy & Clean-Room Status:** Read-only confirmation showing zero proprietary firmware loaded and standard Application Support / Caches paths with `"Reveal in Finder"`. |
+| **Graphics** | `settings.tab.graphics` | - **MetalFX 4.1 Upscaler** (`settings.upscalerPicker`): Segmented/menu picker (`Off`, `Spatial (Recommended)`, `Temporal`) -> `xello_engine_set_upscaler_mode` (`XelloUpscalerMode`) / `gpu.metalfx_mode`.<br>- **MetalFX Frame Interpolation** (`settings.frameInterpToggle`): Opt-in toggle with honest 1-line helper note about HUD/fast-motion ghosting -> `xello_engine_set_frame_interpolation`.<br>- **Native EDR / HDR Output** (`settings.hdrToggle`): Toggle + live `max_edr_headroom` readout (e.g., `3.19× XDR`) -> `xello_engine_set_hdr_edr` / `gpu.edr_enabled`.<br>- **Target Frame Rate (ProMotion VRR)** (`settings.targetFpsPicker`): `30 Hz`, `60 Hz`, `120 Hz`, `Uncapped` -> `xello_engine_set_target_fps` / `gpu.max_fps`.<br>- **10 MiB eDRAM Mode** (`settings.edramModePicker`): `Auto (TBDR + ROV Escalation)`, `Tier-A (Native TBDR)`, `Tier-B (Bit-Exact ROV)` -> `gpu.edram_mode`.<br>- **Internal Resolution Scale** (`settings.resolutionScalePicker`): `1× (720p)`, `2× (1440p)`, `3× (2160p)` -> `gpu.resolution_scale`. |
+| **Audio** | `settings.tab.audio` | - **AUHAL Real-Time Output Status:** Live tabular readouts from `xello_engine_get_audio_telemetry` (`latency_ms`, `hardware_buffer_frames` @ 48 kHz, `workgroup_joined`, `work_interval_active`, `xma_contexts_active`, `underruns`).<br>- **Force Stereo Downmix (5.1 -> 2.0 via `vDSP`)** (`settings.audioForceStereoToggle`) -> `xello_engine_set_audio_force_stereo` / `apu.force_stereo`.<br>- **Mute Audio** (`settings.audioMuteToggle`) -> `xello_engine_set_audio_muted` / `apu.mute`. |
+| **Input** | `settings.tab.input` | - **4-Player Controller Grid:** Heap-free `InlineArray<4, ControllerSlot>` displaying live `xello_engine_get_controller_info(0..3)` — vendor/category, connection state, battery percentage (`.monospacedDigit()`), dual-handle `GCDeviceHaptics` / Impulse / Adaptive trigger capability chips, and Keyboard Fallback badge.<br>- **Dual-Motor Rumble Toggle** (`settings.rumbleToggle`) -> `hid.rumble`.<br>- **macOS 27 Xbox Guide Button Section:** Displays live `xello_engine_query_guide_button_action` state (`Defer to App` [green], `System Default` [amber warning], `Disabled` [neutral], `Unavailable / No Controller` [neutral]) alongside a one-click **`"Open Controller Settings"`** button (`settings.guideButtonSettings`) invoking `xello_engine_open_guide_button_settings`. If no controller is connected, clearly states the macOS 27 prerequisite (*"Connect a game controller to customize Guide button routing in System Settings"*); if opening returns an error, displays the exact localized recovery message inline. |
+| **System & Caches** | `settings.tab.system` | - **Tier-2 AOT Cache (`.xlaot`):** Toggle (`cpu.tier2_aot`), warm-load timing (`aot_warm_load_ms`), cached function count (`aot_active_functions`), gameplay W^X toggle counter (`aot_gameplay_wx_toggles`), disk size, and **`"Clear AOT Cache"`** button (`settings.clearAotCacheButton`) with confirmation.<br>- **Metal 4.1 Shader Archive (`MTL4Archive`):** Toggle (`gpu.shader_cache`), archive load timing (`shader_archive_load_ms`), on-disk size (`shader_archive_bytes_on_disk`), and **`"Clear Shader Cache"`** button (`settings.clearShaderCacheButton`) with confirmation.<br>- **Privacy & Clean-Room Status:** Read-only confirmation showing zero proprietary firmware loaded and standard Application Support / Caches paths with `"Reveal in Finder"`. |
 
 ### 4. Hardware Diagnostics Sheet (`Operate` Mode — `app/Views/Diagnostics/`)
 - **Accessibility ID:** `diagnostics.sheet` (summoned via `View > Show Hardware Diagnostics`, `⌥⌘D`, or sidebar hardware badge).
 - **Content:** Native `.formStyle(.grouped)` sheet upgrading `HardwareStatusView` with:
-  1. **X-Metal Runtime & Bridge:** Version, build config, 15 core C++23 modules, `MAP_JIT` W^X verified badge.
-  2. **Metal 4.1 & GPU Tier:** GPU device name, detected tier (`Apple9` / `Apple10` / `Apple11`), Neural Accelerators FP8/FP4 availability, `XMetalShaders.metallib` function verification, hardware BC1–BC7 support, and live `MTL4FX` / `EDR` headroom.
+  1. **Xello Runtime & Bridge:** Version, build config, 15 core C++23 modules, `MAP_JIT` W^X verified badge.
+  2. **Metal 4.1 & GPU Tier:** GPU device name, detected tier (`Apple9` / `Apple10` / `Apple11`), Neural Accelerators FP8/FP4 availability, `XelloShaders.metallib` function verification, hardware BC1–BC7 support, and live `MTL4FX` / `EDR` headroom.
   3. **Apple Silicon Host Telemetry:** CPU brand, core topology (`3-tier Super + Performance + Efficiency` vs. `2-tier`), physical core count, unified memory GiB, `16384 B` page / `128 B` cache line geometry, and active ARM64 ISA chips (`LSE`, `LSE2`, `CRC32`, `FRINTTS`, `AFP`, `CSSC`).
-  4. **Unsupported Hardware Blocking State (`hardware.unsupportedView`):** If `HardwareCheck.probe()` fails (`missingMetalDevice`, `unsupportedHardwareFloor`, `shaderLibraryNotFound`, `shaderLibraryLoadFailed`, `telemetryQueryFailed`), renders a clear `ContentUnavailableView` explaining the exact macOS 27 + Apple Silicon M3+ (`MTLGPUFamilyApple9` + `MTLGPUFamilyMetal4`) floor, reporting the detected device values verbatim, and offering a `"Quit X-Metal"` action.
+  4. **Unsupported Hardware Blocking State (`hardware.unsupportedView`):** If `HardwareCheck.probe()` fails (`missingMetalDevice`, `unsupportedHardwareFloor`, `shaderLibraryNotFound`, `shaderLibraryLoadFailed`, `telemetryQueryFailed`), renders a clear `ContentUnavailableView` explaining the exact macOS 27 + Apple Silicon M3+ (`MTLGPUFamilyApple9` + `MTLGPUFamilyMetal4`) floor, reporting the detected device values verbatim, and offering a `"Quit Xello"` action.
 
 ### 5. Emulation Viewport & Summonable Liquid Glass Overlays (`Experience` Mode — `app/Views/Viewport/`, `app/Views/Overlay/`)
 - **Metal 4.1 Host (`viewport.metalHost`):**
-  - `NSViewRepresentable` hosting an `NSView` whose layer is a configured `CAMetalLayer` attached via `xmetal_engine_attach_metal_layer` and detached deterministically on teardown (`xmetal_engine_detach_metal_layer`).
+  - `NSViewRepresentable` hosting an `NSView` whose layer is a configured `CAMetalLayer` attached via `xello_engine_attach_metal_layer` and detached deterministically on teardown (`xello_engine_detach_metal_layer`).
   - Backed by pure `#000000` (`surface-viewport`). Zero SwiftUI chrome, zero status bars, zero glass subviews mounted while unpaused.
 - **Summonable Quick Pause / Xbox Guide Overlay (`viewport.pauseHud`):**
   - **Lifecycle Contract:** Rendered inside an explicit conditional branch (`if session.isPausedOverlayMounted`) AND, on the AppKit host side, its `NSGlassEffectContainerView` is inserted via `addSubview(_:)` only upon Pause/Guide press and removed via `removeFromSuperview()` upon Resume/Stop.
@@ -325,7 +325,7 @@ Native macOS `Settings` scene (`⌘,`) with four concise, icon-labeled `TabView`
 | `["Emulation", "Stop"]` | `⌘.` | Enabled when a title is loaded; disabled in idle Library | Cleanly stops emulation, detaches `CAMetalLayer`, unmounts all overlays, tears down guest session, and returns to `Operate` Library. |
 | `["Emulation", "Toggle Performance HUD"]` | `⌥⌘H` | Enabled when a title is loaded; disabled in idle Library | Mounts or completely unmounts `viewport.perfHud` (`telemetry.hud_enabled`). |
 | `["View", "Show Hardware Diagnostics"]` | `⌥⌘D` | Always enabled | Presents `diagnostics.sheet` displaying live Metal 4.1 / Apple Silicon / Bridge diagnostics. |
-| `["X-Metal", "Settings..."]` | `⌘,` | Always enabled (standard macOS `Settings` scene) | Opens or focuses the native macOS Settings window. |
+| `["Xello", "Settings..."]` | `⌘,` | Always enabled (standard macOS `Settings` scene) | Opens or focuses the native macOS Settings window. |
 
 ### Normative `accessibilityIdentifier` Contract
 
@@ -347,11 +347,11 @@ Native macOS `Settings` scene (`⌘,`) with four concise, icon-labeled `TabView`
 | `settings.tab.graphics` | Settings (`Operate`) | Tab item — Graphics | Selects MetalFX 4.1, Frame Interpolation, EDR/HDR, Target FPS, eDRAM, Resolution Scale pane. |
 | `settings.tab.audio` | Settings (`Operate`) | Tab item — Audio | Selects AUHAL telemetry, Force Stereo, and Mute pane. |
 | `settings.tab.input` | Settings (`Operate`) | Tab item — Input | Selects 4-player `GameController` grid, Rumble, and Guide Button pane. |
-| `settings.tab.system` | Settings (`Operate`) | Tab item — System & Caches | Selects Tier-2 AOT `.xmaot` and `MTL4Archive` shader cache controls. |
-| `settings.guideButtonSettings` | Settings > Input (`Operate`) | Button (`"Open Controller Settings"`) | Invokes `xmetal_engine_open_guide_button_settings` (`GCControllerHomeButtonSettingsCustomizeInAppActionActivity`). |
-| `settings.upscalerPicker` | Settings > Graphics (`Operate`) | Picker (`Off` / `Spatial` / `Temporal`) | Updates `xmetal_engine_set_upscaler_mode` and persists `gpu.metalfx_mode`. |
+| `settings.tab.system` | Settings (`Operate`) | Tab item — System & Caches | Selects Tier-2 AOT `.xlaot` and `MTL4Archive` shader cache controls. |
+| `settings.guideButtonSettings` | Settings > Input (`Operate`) | Button (`"Open Controller Settings"`) | Invokes `xello_engine_open_guide_button_settings` (`GCControllerHomeButtonSettingsCustomizeInAppActionActivity`). |
+| `settings.upscalerPicker` | Settings > Graphics (`Operate`) | Picker (`Off` / `Spatial` / `Temporal`) | Updates `xello_engine_set_upscaler_mode` and persists `gpu.metalfx_mode`. |
 | `settings.edramModePicker` | Settings > Graphics (`Operate`) | Picker (`Auto` / `Tier-A` / `Tier-B`) | Updates per-session / global `gpu.edram_mode`. |
-| `settings.hdrToggle` | Settings > Graphics (`Operate`) | Toggle (`Native EDR / HDR`) | Updates `xmetal_engine_set_hdr_edr` and persists `gpu.edr_enabled`. |
+| `settings.hdrToggle` | Settings > Graphics (`Operate`) | Toggle (`Native EDR / HDR`) | Updates `xello_engine_set_hdr_edr` and persists `gpu.edr_enabled`. |
 | `diagnostics.sheet` | Diagnostics (`Operate`) | Sheet / diagnostics form root | Mounted when `View > Show Hardware Diagnostics` (`⌥⌘D`) is open; dismissible via `Esc` or Close button. |
 
 #### Extended Recommended Identifiers (Consistent Namespace for Auxiliary Controls)
@@ -385,4 +385,4 @@ Native macOS `Settings` scene (`⌘,`) with four concise, icon-labeled `TabView`
 - **Don't** apply Liquid Glass decoration to `Operate`-mode form rows, library grid cards, or inspector tables — reserve Liquid Glass for native navigation chrome and summonable `Experience` overlays.
 - **Don't** use eyebrows/kickers above headings, nested cards, gradient text, one-sided colored accent bars on rounded boxes, custom display fonts in UI labels, centered loading spinners in place of skeletons, or Unicode/emoji icons in place of SF Symbols.
 - **Don't** write into, rename, or mutate files inside any user-selected game folder, or require proprietary Xbox 360 firmware/BIOS/NAND dumps anywhere in onboarding or Settings.
-- **Don't** import or execute `swift-mlx` anywhere on `XMetalApp`'s emulation path, and never invoke Swift or Objective-C from real-time audio threads.
+- **Don't** import or execute `swift-mlx` anywhere on `XelloApp`'s emulation path, and never invoke Swift or Objective-C from real-time audio threads.

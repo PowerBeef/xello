@@ -1,16 +1,16 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/vfs/disc_image_device.h"
-#include "xmetal/vfs/host_path_device.h"
-#include "xmetal/vfs/module_info.h"
-#include "xmetal/vfs/stfs_container_device.h"
-#include "xmetal/vfs/vfs_device.h"
-#include "xmetal/vfs/vfs_entry.h"
-#include "xmetal/vfs/vfs_file.h"
-#include "xmetal/vfs/virtual_file_system.h"
-#include "xmetal/vfs/xcontent_device.h"
-#include "xmetal/vfs/zarchive_device.h"
+#include "xello/vfs/disc_image_device.h"
+#include "xello/vfs/host_path_device.h"
+#include "xello/vfs/module_info.h"
+#include "xello/vfs/stfs_container_device.h"
+#include "xello/vfs/vfs_device.h"
+#include "xello/vfs/vfs_entry.h"
+#include "xello/vfs/vfs_file.h"
+#include "xello/vfs/virtual_file_system.h"
+#include "xello/vfs/xcontent_device.h"
+#include "xello/vfs/zarchive_device.h"
 
 #include <algorithm>
 #include <array>
@@ -33,7 +33,7 @@
 #include <vector>
 #include <zarchive/zarchivewriter.h>
 
-namespace xmetal::vfs::testing {
+namespace xello::vfs::testing {
 
 namespace {
 
@@ -42,7 +42,7 @@ class ScopedTempDir {
   ScopedTempDir() {
     static std::atomic<std::uint64_t> counter{0U};
     const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
-    const std::string dir_name = "xmetal_vfs_test_" + std::to_string(::getpid()) + "_" +
+    const std::string dir_name = "xello_vfs_test_" + std::to_string(::getpid()) + "_" +
                                  std::to_string(now) + "_" + std::to_string(counter.fetch_add(1U));
     path_ = std::filesystem::temp_directory_path() / dir_name;
     std::filesystem::create_directories(path_);
@@ -231,7 +231,7 @@ struct StfsBuildOptions {
   bool root_active_index = false;
   bool l0_secondary_active = false;  // For read-write L1 entry active_index bit 0x40
   bool inject_chain_cycle = false;
-  std::string display_name = "X-Metal STFS Fixture";
+  std::string display_name = "Xello STFS Fixture";
 };
 
 void WriteSyntheticStfsPackage(const std::filesystem::path& path, const StfsBuildOptions& opts,
@@ -573,7 +573,7 @@ TEST_CASE("DiscImageDevice probes XGD3, XGD2, Legacy XISO, and Trimmed XISO offs
 
   const std::string xex_payload = std::string("XEX2") + std::string(3000U, 'X');
   const std::string map_payload = "GDFX_SUBDIR_MAP_PAYLOAD_0123456789";
-  const std::string readme_payload = "Hello from X-Metal GDFX";
+  const std::string readme_payload = "Hello from Xello GDFX";
 
   for (const auto& tc : kCases) {
     const std::filesystem::path iso_path = tmp.path() / tc.filename;
@@ -606,11 +606,11 @@ TEST_CASE("DiscImageDevice probes XGD3, XGD2, Legacy XISO, and Trimmed XISO offs
     std::unique_ptr<VfsFile> file;
     REQUIRE(vfs.OpenFile(R"(\Device\Cdrom0\readme.txt)", VfsFileAccess::kReadOnly, &file) ==
             VfsStatus::kSuccess);
-    std::array<std::byte, 7> slice{};
+    std::array<std::byte, 5> slice{};
     std::size_t nread = 0U;
     REQUIRE(file->ReadSync(slice, 11U, &nread) == VfsStatus::kSuccess);
-    CHECK(nread == 7U);
-    CHECK(std::string_view(reinterpret_cast<const char*>(slice.data()), nread) == "X-Metal");
+    CHECK(nread == 5U);
+    CHECK(std::string_view(reinterpret_cast<const char*>(slice.data()), nread) == "Xello");
 
     std::size_t nwritten = 99U;
     CHECK(file->WriteSync(slice, 0U, &nwritten) == VfsStatus::kReadOnly);
@@ -1113,7 +1113,7 @@ TEST_CASE("HostPathDevice supports case-insensitive R/W and immediate size sync"
 // ============================================================================
 
 TEST_CASE("VfsEntry, VfsDevice, and VirtualFileSystem handle edge and error paths", "[vfs]") {
-  CHECK(ModuleName() == "xmetal-vfs");
+  CHECK(ModuleName() == "xello-vfs");
   CHECK(ZstdVersionNumber() > 0U);
 
   // Enum string helpers.
@@ -1951,8 +1951,8 @@ TEST_CASE(
 
 TEST_CASE("Live read-only verification against user-supplied games and SystemUpdate corpus",
           "[vfs][live]") {
-  const char* games_dir_env = std::getenv("XMETAL_LIVE_GAMES_DIR");
-  const char* sys_dir_env = std::getenv("XMETAL_LIVE_SYSTEM_UPDATE_DIR");
+  const char* games_dir_env = std::getenv("XELLO_LIVE_GAMES_DIR");
+  const char* sys_dir_env = std::getenv("XELLO_LIVE_SYSTEM_UPDATE_DIR");
   if (games_dir_env == nullptr && sys_dir_env == nullptr) {
     // Hermetic default test run: skip when live env vars are not provided.
     SUCCEED("Live env vars unset; hermetic VFS suite passed.");
@@ -2105,4 +2105,4 @@ TEST_CASE("Live read-only verification against user-supplied games and SystemUpd
   }
 }
 
-}  // namespace xmetal::vfs::testing
+}  // namespace xello::vfs::testing

@@ -1,7 +1,7 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/vfs/zarchive_device.h"
+#include "xello/vfs/zarchive_device.h"
 
 #include "vfs_util.h"
 
@@ -10,7 +10,7 @@
 #include <utility>
 #include <zarchive/zarchivereader.h>
 
-namespace xmetal::vfs {
+namespace xello::vfs {
 
 namespace {
 
@@ -200,4 +200,4 @@ VfsStatus DiscZArchiveDevice::ReadNode(std::uint32_t node_handle, std::uint64_t 
   return VfsStatus::kSuccess;
 }
 
-}  // namespace xmetal::vfs
+}  // namespace xello::vfs

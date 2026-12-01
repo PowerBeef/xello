@@ -1,0 +1,1388 @@
+// Copyright (c) 2026 Xello Contributors
+// SPDX-License-Identifier: BSD-3-Clause
+
+#pragma once
+
+#include "xello/base/bit_ops.h"
+#include "xello/gpu/common/xenos.h"
+
+#include <array>
+#include <bit>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <span>
+#include <string_view>
+#include <unordered_map>
+
+namespace xello::gpu {
+
+// Full Xenos R500 register index space [0x0000..0x4FFF] (20,480 dwords = 80 KiB).
+inline constexpr std::uint32_t register_file_size = 0x5000U;
+inline constexpr std::uint32_t mmio_register_count = 0x1000U;
+
+// Shader constant register ranges inside the unified 0x5000 register space.
+inline constexpr std::uint32_t alu_const_base = 0x4000U;
+inline constexpr std::uint32_t vs_const_base = 0x4000U;
+inline constexpr std::uint32_t ps_const_base = 0x4400U;
+inline constexpr std::uint32_t vs_float4_const_count = 256U;
+inline constexpr std::uint32_t ps_float4_const_count = 256U;
+inline constexpr std::uint32_t total_float4_const_count = 512U;
+inline constexpr std::uint32_t alu_const_dword_count = total_float4_const_count * 4U;  // 0x800
+
+inline constexpr std::uint32_t fetch_const_base = 0x4800U;
+inline constexpr std::uint32_t texture_fetch_const_count = 32U;
+inline constexpr std::uint32_t texture_fetch_const_words = 6U;
+inline constexpr std::uint32_t vertex_fetch_const_count = 96U;
+inline constexpr std::uint32_t vertex_fetch_const_words = 2U;
+inline constexpr std::uint32_t fetch_const_dword_count =
+    texture_fetch_const_count * texture_fetch_const_words;  // 192 = 0xC0
+
+static_assert(vertex_fetch_const_count * vertex_fetch_const_words == fetch_const_dword_count,
+              "Xenos vertex (96x2) and texture (32x6) fetch constant banks must alias 192 dwords.");
+
+inline constexpr std::uint32_t bool_const_base = 0x4900U;
+inline constexpr std::uint32_t bool_const_word_count = 8U;
+inline constexpr std::uint32_t bool_const_bit_count = bool_const_word_count * 32U;
+
+inline constexpr std::uint32_t loop_const_base = 0x4908U;
+inline constexpr std::uint32_t loop_const_count = 32U;
+
+// Canonical Xenos R500 register indices (dword indices in [0x0000..0x4FFF]).
+enum class Register : std::uint32_t {
+  // Command Processor (CP) & Scratch MMIO (0x0000..0x0FFF)
+  kCpRbBase = 0x01C0U,
+  kCpRbCntl = 0x01C1U,
+  kCpRbRptrAddr = 0x01C3U,
+  kCpRbRptr = 0x01C4U,
+  kCpRbWptr = 0x01C5U,
+  kCpRbWptrDelay = 0x01C6U,
+  kCpRbRptrWr = 0x01C7U,
+  kScratchUmsk = 0x0570U,
+  kScratchAddr = 0x0571U,
+  kScratchReg0 = 0x0578U,
+  kScratchReg1 = 0x0579U,
+  kScratchReg2 = 0x057AU,
+  kScratchReg3 = 0x057BU,
+  kScratchReg4 = 0x057CU,
+  kScratchReg5 = 0x057DU,
+  kScratchReg6 = 0x057EU,
+  kScratchReg7 = 0x057FU,
+
+  // Render Backend Surface / MRT / Scissor (0x2000..0x20FF)
+  kRbSurfaceInfo = 0x2000U,
+  kRbColorInfo = 0x2001U,
+  kRbDepthInfo = 0x2002U,
+  kRbColor1Info = 0x2003U,
+  kRbColor2Info = 0x2004U,
+  kRbColor3Info = 0x2005U,
+  kPaScScreenScissorTl = 0x200EU,
+  kPaScScreenScissorBr = 0x200FU,
+  kPaScWindowOffset = 0x2080U,
+  kPaScWindowScissorTl = 0x2081U,
+  kPaScWindowScissorBr = 0x2082U,
+
+  // VGT / Blend Constants / Stencil / Viewport / Shader Sequencer (0x2100..0x21FF)
+  kVgtMaxVtxIndx = 0x2100U,
+  kVgtMinVtxIndx = 0x2101U,
+  kVgtIndxOffset = 0x2102U,
+  kVgtMultiPrimIbResetIndx = 0x2103U,
+  kRbColorMask = 0x2104U,
+  kRbBlendRed = 0x2105U,
+  kRbBlendGreen = 0x2106U,
+  kRbBlendBlue = 0x2107U,
+  kRbBlendAlpha = 0x2108U,
+  kRbFogColor = 0x2109U,
+  kRbStencilRefMaskBf = 0x210AU,
+  kRbStencilRefMask = 0x210DU,
+  kRbAlphaRef = 0x210EU,
+  kPaClVportXScale = 0x210FU,
+  kPaClVportXOffset = 0x2110U,
+  kPaClVportYScale = 0x2111U,
+  kPaClVportYOffset = 0x2112U,
+  kPaClVportZScale = 0x2113U,
+  kPaClVportZOffset = 0x2114U,
+  kSqProgramCntl = 0x2180U,
+  kSqContextMisc = 0x2181U,
+  kSqInterpolatorCntl = 0x2182U,
+  kSqWrapping0 = 0x2183U,
+  kSqWrapping1 = 0x2184U,
+  kSqPsProgram = 0x2185U,
+  kSqVsProgram = 0x2186U,
+  kVgtHosCntl = 0x21F0U,
+  kVgtHosMaxTessLevel = 0x21F1U,
+  kVgtHosMinTessLevel = 0x21F2U,
+  kVgtHosReuseDepth = 0x21F3U,
+  kVgtDrawInitiator = 0x21FCU,
+
+  // Depth / Blend / Clip / Rasterizer / Mode Control (0x2200..0x22FF)
+  kRbDepthControl = 0x2200U,
+  kRbBlendControl0 = 0x2201U,
+  kRbColorControl = 0x2202U,
+  kPaClClipCntl = 0x2204U,
+  kPaSuScModeCntl = 0x2205U,
+  kPaClVteCntl = 0x2206U,
+  kRbModeControl = 0x2208U,
+  kRbSampleCountCtl = 0x2209U,
+  kRbColorDestMask = 0x220AU,
+  kRbBlendControl1 = 0x220BU,
+  kRbBlendControl2 = 0x220CU,
+  kRbBlendControl3 = 0x220DU,
+  kPaSuPointSize = 0x2280U,
+  kPaSuPointMinMax = 0x2281U,
+  kPaSuLineCntl = 0x2282U,
+  kPaSuVtxCntl = 0x2293U,
+
+  // Render Backend Copy / Resolve & Clear (0x2300..0x23FF)
+  kRbCopyControl = 0x2318U,
+  kRbCopyDestBase = 0x2319U,
+  kRbCopyDestPitch = 0x231AU,
+  kRbCopyDestInfo = 0x231BU,
+  kRbCopyDestPixelOffset = 0x231CU,
+  kRbDepthClearValue = 0x231DU,
+  kRbClearColor = 0x231EU,
+  kRbColorClearHi = 0x231FU,
+
+  // Shader Constant Banks (0x4000..0x4927)
+  kSqAluConstBase = alu_const_base,
+  kSqVsConstBase = vs_const_base,
+  kSqPsConstBase = ps_const_base,
+  kSqFetchConstBase = fetch_const_base,
+  kSqCfBooleansBase = bool_const_base,
+  kSqCfLoopBase = loop_const_base,
+};
+
+[[nodiscard]] constexpr std::uint32_t RegIndex(Register reg) noexcept {
+  return static_cast<std::uint32_t>(reg);
+}
+
+// Coarse subsystem dirty flags for fast Metal 4 state-delta checks between draws.
+enum class RegisterDirtyFlag : std::uint32_t {
+  kNone = 0U,
+  kAluConstants = 1U << 0U,
+  kFetchConstants = 1U << 1U,
+  kBoolConstants = 1U << 2U,
+  kLoopConstants = 1U << 3U,
+  kViewport = 1U << 4U,
+  kScissor = 1U << 5U,
+  kRasterizer = 1U << 6U,
+  kDepthStencil = 1U << 7U,
+  kBlend = 1U << 8U,
+  kRenderTargets = 1U << 9U,
+  kResolve = 1U << 10U,
+  kShaderConfig = 1U << 11U,
+  kDraw = 1U << 12U,
+  kGeneral = 1U << 13U,
+  kAll = (1U << 14U) - 1U,
+};
+
+// 4-component float vector matching Xenos ALU constant slots.
+struct Float4 {
+  float x = 0.0F;
+  float y = 0.0F;
+  float z = 0.0F;
+  float w = 0.0F;
+
+  [[nodiscard]] constexpr bool operator==(const Float4&) const noexcept = default;
+};
+
+// Blend constant RGBA color from RB_BLEND_{RED,GREEN,BLUE,ALPHA}.
+struct BlendColor {
+  float red = 0.0F;
+  float green = 0.0F;
+  float blue = 0.0F;
+  float alpha = 0.0F;
+
+  [[nodiscard]] constexpr bool operator==(const BlendColor&) const noexcept = default;
+};
+
+// Viewport transform parameters from PA_CL_VPORT_{X,Y,Z}{SCALE,OFFSET}.
+struct ViewportState {
+  float x_scale = 0.0F;
+  float x_offset = 0.0F;
+  float y_scale = 0.0F;
+  float y_offset = 0.0F;
+  float z_scale = 0.0F;
+  float z_offset = 0.0F;
+
+  [[nodiscard]] constexpr bool operator==(const ViewportState&) const noexcept = default;
+};
+
+// Decoded scissor rectangle (top-left inclusive, bottom-right exclusive).
+struct ScissorRect {
+  std::uint32_t left = 0U;
+  std::uint32_t top = 0U;
+  std::uint32_t right = 0U;
+  std::uint32_t bottom = 0U;
+  bool window_offset_disable = false;
+
+  [[nodiscard]] constexpr bool operator==(const ScissorRect&) const noexcept = default;
+};
+
+// SQ_PROGRAM_CNTL (0x2180)
+struct SqProgramCntl {
+  std::uint32_t raw = 0U;
+
+  [[nodiscard]] constexpr std::uint32_t vs_regs() const noexcept {
+    return xello::base::ExtractBits(raw, 0U, 6U);
+  }
+  constexpr void set_vs_regs(std::uint32_t value) noexcept {
+    raw = xello::base::InsertBits(raw, value, 0U, 6U);
+  }
+  [[nodiscard]] constexpr std::uint32_t ps_regs() const noexcept {
+    return xello::base::ExtractBits(raw, 8U, 6U);
+  }
+  constexpr void set_ps_regs(std::uint32_t value) noexcept {
+    raw = xello::base::InsertBits(raw, value, 8U, 6U);
+  }
+  [[nodiscard]] constexpr bool vs_resource() const noexcept {
+    return xello::base::ExtractBits(raw, 16U, 1U) != 0U;
+  }
+  constexpr void set_vs_resource(bool value) noexcept {
+    raw = xello::base::InsertBits(raw, value ? 1U : 0U, 16U, 1U);
+  }
+  [[nodiscard]] constexpr bool ps_resource() const noexcept {
+    return xello::base::ExtractBits(raw, 17U, 1U) != 0U;
+  }
+  constexpr void set_ps_resource(bool value) noexcept {
+    raw = xello::base::InsertBits(raw, value ? 1U : 0U, 17U, 1U);
+  }
+  [[nodiscard]] constexpr bool param_gen() const noexcept {
+    return xello::base::ExtractBits(raw, 18U, 1U) != 0U;
+  }
+  constexpr void set_param_gen(bool value) noexcept {
+    raw = xello::base::InsertBits(raw, value ? 1U : 0U, 18U, 1U);
+  }
+  [[nodiscard]] constexpr bool gen_index_pix() const noexcept {
+    return xello::base::ExtractBits(raw, 19U, 1U) != 0U;
+  }
+  constexpr void set_gen_index_pix(bool value) noexcept {
+    raw = xello::base::InsertBits(raw, value ? 1U : 0U, 19U, 1U);
+  }
+  [[nodiscard]] constexpr std::uint32_t vs_export_count() const noexcept {
+    return xello::base::ExtractBits(raw, 20U, 4U);
+  }
+  constexpr void set_vs_export_count(std::uint32_t value) noexcept {
+    raw = xello::base::InsertBits(raw, value, 20U, 4U);
+  }
+  [[nodiscard]] constexpr std::uint32_t vs_export_mode() const noexcept {
+    return xello::base::ExtractBits(raw, 24U, 3U);
+  }
+  constexpr void set_vs_export_mode(std::uint32_t value) noexcept {
+    raw = xello::base::InsertBits(raw, value, 24U, 3U);
+  }
+  [[nodiscard]] constexpr bool ps_export_z() const noexcept {
+    return xello::base::ExtractBits(raw, 27U, 1U) != 0U;
+  }
+  constexpr void set_ps_export_z(bool value) noexcept {
+    raw = xello::base::InsertBits(raw, value ? 1U : 0U, 27U, 1U);
+  }
+  [[nodiscard]] constexpr std::uint32_t ps_export_mode() const noexcept {
+    return xello::base::ExtractBits(raw, 27U, 4U);
+  }
+  constexpr void set_ps_export_mode(std::uint32_t value) noexcept {
+    raw = xello::base::InsertBits(raw, value, 27U, 4U);
+  }
+  [[nodiscard]] constexpr bool gen_index_vtx() const noexcept {
+    return xello::base::ExtractBits(raw, 31U, 1U) != 0U;
+  }
+  constexpr void set_gen_index_vtx(bool value) noexcept {
+    raw = xello::base::InsertBits(raw, value ? 1U : 0U, 31U, 1U);
+  }
+};
+
+// SQ_CONTEXT_MISC (0x2181)
+struct SqContextMisc {
+  std::uint32_t raw = 0U;
+
+  [[nodiscard]] constexpr bool inst_pred_optimize() const noexcept {
+    return xello::base::ExtractBits(raw, 0U, 1U) != 0U;
+  }
+  constexpr void set_inst_pred_optimize(bool value) noexcept {
+    raw = xello::base::InsertBits(raw, value ? 1U : 0U, 0U, 1U);
+  }
+  [[nodiscard]] constexpr bool sc_output_screen_xy() const noexcept {
+    return xello::base::ExtractBits(raw, 1U, 1U) != 0U;
+  }
+  constexpr void set_sc_output_screen_xy(bool value) noexcept {
+    raw = xello::base::InsertBits(raw, value ? 1U : 0U, 1U, 1U);
+  }
+  [[nodiscard]] constexpr std::uint32_t sc_sample_cntl() const noexcept {
+    return xello::base::ExtractBits(raw, 2U, 2U);
+  }
+  constexpr void set_sc_sample_cntl(std::uint32_t value) noexcept {
+    raw = xello::base::InsertBits(raw, value, 2U, 2U);
+  }
+  [[nodiscard]] constexpr std::uint32_t param_gen_pos() const noexcept {
+    return xello::base::ExtractBits(raw, 8U, 8U);
+  }
+  constexpr void set_param_gen_pos(std::uint32_t value) noexcept {
+    raw = xello::base::InsertBits(raw, value, 8U, 8U);
+  }
+  [[nodiscard]] constexpr bool perf_counter_ref() const noexcept {
+    return xello::base::ExtractBits(raw, 16U, 1U) != 0U;
+  }
+  constexpr void set_perf_counter_ref(bool value) noexcept {
+    raw = xello::base::InsertBits(raw, value ? 1U : 0U, 16U, 1U);
+  }
+  [[nodiscard]] constexpr bool yield_optimize() const noexcept {
+    return xello::base::ExtractBits(raw, 17U, 1U) != 0U;
+  }
+  constexpr void set_yield_optimize(bool value) noexcept {
+    raw = xello::base::InsertBits(raw, value ? 1U : 0U, 17U, 1U);
+  }
+  [[nodiscard]] constexpr bool tx_cache_sel() const noexcept {
+    return xello::base::ExtractBits(raw, 18U, 1U) != 0U;
+  }
+  constexpr void set_tx_cache_sel(bool value) noexcept {
+    raw = xello::base::InsertBits(raw, value ? 1U : 0U, 18U, 1U);
+  }
+};
+
+// VGT_DRAW_INITIATOR (0x21FC)
+struct VgtDrawInitiator {
+  std::uint32_t raw = 0U;
+
+  [[nodiscard]] constexpr PrimitiveType prim_type() const noexcept {
+    return static_cast<PrimitiveType>(xello::base::ExtractBits(raw, 0U, 6U));
+  }
+  constexpr void set_prim_type(PrimitiveType value) noexcept {
+    raw = xello::base::InsertBits(raw, static_cast<std::uint32_t>(value), 0U, 6U);
+  }
+  [[nodiscard]] constexpr IndexSource source_select() const noexcept {
+    return static_cast<IndexSource>(xello::base::ExtractBits(raw, 6U, 2U));
+  }
+  constexpr void set_source_select(IndexSource value) noexcept {
+    raw = xello::base::InsertBits(raw, static_cast<std::uint32_t>(value), 6U, 2U);
+  }
+  [[nodiscard]] constexpr MajorMode major_mode() const noexcept {
+    return static_cast<MajorMode>(xello::base::ExtractBits(raw, 8U, 2U));
+  }
+  constexpr void set_major_mode(MajorMode value) noexcept {
+    raw = xello::base::InsertBits(raw, static_cast<std::uint32_t>(value), 8U, 2U);
+  }
+  [[nodiscard]] constexpr bool not_eop() const noexcept {
+    return xello::base::ExtractBits(raw, 10U, 1U) != 0U;
+  }
+  constexpr void set_not_eop(bool value) noexcept {
+    raw = xello::base::InsertBits(raw, value ? 1U : 0U, 10U, 1U);
+  }
+  [[nodiscard]] constexpr IndexFormat index_size() const noexcept {
+    return static_cast<IndexFormat>(xello::base::ExtractBits(raw, 11U, 1U));
+  }
+  constexpr void set_index_size(IndexFormat value) noexcept {
+    raw = xello::base::InsertBits(raw, static_cast<std::uint32_t>(value), 11U, 1U);
+  }
+  [[nodiscard]] constexpr bool use_opaq() const noexcept {
+    return xello::base::ExtractBits(raw, 12U, 1U) != 0U;
+  }
+  constexpr void set_use_opaq(bool value) noexcept {
+    raw = xello::base::InsertBits(raw, value ? 1U : 0U, 12U, 1U);
+  }
+  [[nodiscard]] constexpr std::uint32_t num_indices() const noexcept {
+    return xello::base::ExtractBits(raw, 16U, 16U);
+  }
+  constexpr void set_num_indices(std::uint32_t value) noexcept {
+    raw = xello::base::InsertBits(raw, value, 16U, 16U);
+  }
+};
+
+// PA_SC_{SCREEN,WINDOW}_SCISSOR_{TL,BR} (0x200E, 0x200F, 0x2081, 0x2082)
+struct PaScScissorCoord {
+  std::uint32_t raw = 0U;
+
+  [[nodiscard]] constexpr std::uint32_t x() const noexcept {
+    return xello::base::ExtractBits(raw, 0U, 15U);
+  }
+  constexpr void set_x(std::uint32_t value) noexcept {
+    raw = xello::base::InsertBits(raw, value, 0U, 15U);
+  }
+  [[nodiscard]] constexpr std::uint32_t y() const noexcept {
+    return xello::base::ExtractBits(raw, 16U, 15U);
+  }
+  constexpr void set_y(std::uint32_t value) noexcept {
+    raw = xello::base::InsertBits(raw, value, 16U, 15U);
+  }
+  [[nodiscard]] constexpr bool window_offset_disable() const noexcept {
+    return xello::base::ExtractBits(raw, 31U, 1U) != 0U;
+  }
+  constexpr void set_window_offset_disable(bool value) noexcept {
+    raw = xello::base::InsertBits(raw, value ? 1U : 0U, 31U, 1U);
+  }
+};
+
+// PA_SC_WINDOW_OFFSET (0x2080)
+struct PaScWindowOffset {
+  std::uint32_t raw = 0U;
+
+  [[nodiscard]] constexpr std::int32_t window_x_offset() const noexcept {
+    return xello::base::SignExtend<15U>(xello::base::ExtractBits(raw, 0U, 15U));
+  }
+  constexpr void set_window_x_offset(std::int32_t value) noexcept {
+    raw = xello::base::InsertBits(raw, static_cast<std::uint32_t>(value), 0U, 15U);
+  }
+  [[nodiscard]] constexpr std::int32_t window_y_offset() const noexcept {
+    return xello::base::SignExtend<15U>(xello::base::ExtractBits(raw, 16U, 15U));
+  }
+  constexpr void set_window_y_offset(std::int32_t value) noexcept {
+    raw = xello::base::InsertBits(raw, static_cast<std::uint32_t>(value), 16U, 15U);
+  }
+};
+
+// PA_SU_SC_MODE_CNTL (0x2205)
+struct PaSuScModeCntl {
+  std::uint32_t raw = 0U;
+
+  [[nodiscard]] constexpr bool cull_front() const noexcept {
+    return xello::base::ExtractBits(raw, 0U, 1U) != 0U;
+  }
+  constexpr void set_cull_front(bool value) noexcept {
+    raw = xello::base::InsertBits(raw, value ? 1U : 0U, 0U, 1U);
+  }
+  [[nodiscard]] constexpr bool cull_back() const noexcept {
+    return xello::base::ExtractBits(raw, 1U, 1U) != 0U;
+  }
+  constexpr void set_cull_back(bool value) noexcept {
+    raw = xello::base::InsertBits(raw, value ? 1U : 0U, 1U, 1U);
+  }
+  [[nodiscard]] constexpr CullMode cull_mode() const noexcept {
+    return static_cast<CullMode>(xello::base::ExtractBits(raw, 0U, 2U));
+  }
+  constexpr void set_cull_mode(CullMode mode) noexcept {
+    raw = xello::base::InsertBits(raw, static_cast<std::uint32_t>(mode), 0U, 2U);
+  }
+  // 0 = CCW front face, 1 = CW front face.
+  [[nodiscard]] constexpr bool face_cw() const noexcept {
+    return xello::base::ExtractBits(raw, 2U, 1U) != 0U;
+  }
+  constexpr void set_face_cw(bool value) noexcept {
+    raw = xello::base::InsertBits(raw, value ? 1U : 0U, 2U, 1U);
+  }
+  [[nodiscard]] constexpr std::uint32_t poly_mode() const noexcept {
+    return xello::base::ExtractBits(raw, 3U, 2U);
+  }
+  constexpr void set_poly_mode(std::uint32_t value) noexcept {
+    raw = xello::base::InsertBits(raw, value, 3U, 2U);
+  }
+  [[nodiscard]] constexpr FillMode polymode_front_ptype() const noexcept {
+    return static_cast<FillMode>(xello::base::ExtractBits(raw, 5U, 3U));
+  }
+  constexpr void set_polymode_front_ptype(FillMode value) noexcept {
+    raw = xello::base::InsertBits(raw, static_cast<std::uint32_t>(value), 5U, 3U);
+  }
+  [[nodiscard]] constexpr FillMode polymode_back_ptype() const noexcept {
+    return static_cast<FillMode>(xello::base::ExtractBits(raw, 8U, 3U));
+  }
+  constexpr void set_polymode_back_ptype(FillMode value) noexcept {
+    raw = xello::base::InsertBits(raw, static_cast<std::uint32_t>(value), 8U, 3U);
+  }
+  [[nodiscard]] constexpr bool poly_offset_front_enable() const noexcept {
+    return xello::base::ExtractBits(raw, 11U, 1U) != 0U;
+  }
+  constexpr void set_poly_offset_front_enable(bool value) noexcept {
+    raw = xello::base::InsertBits(raw, value ? 1U : 0U, 11U, 1U);
+  }
+  [[nodiscard]] constexpr bool poly_offset_back_enable() const noexcept {
+    return xello::base::ExtractBits(raw, 12U, 1U) != 0U;
+  }
+  constexpr void set_poly_offset_back_enable(bool value) noexcept {
+    raw = xello::base::InsertBits(raw, value ? 1U : 0U, 12U, 1U);
+  }
+  [[nodiscard]] constexpr bool msaa_enable() const noexcept {
+    return xello::base::ExtractBits(raw, 15U, 1U) != 0U;
+  }
+  constexpr void set_msaa_enable(bool value) noexcept {
+    raw = xello::base::InsertBits(raw, value ? 1U : 0U, 15U, 1U);
+  }
+  [[nodiscard]] constexpr bool vtx_window_offset_enable() const noexcept {
+    return xello::base::ExtractBits(raw, 16U, 1U) != 0U;
+  }
+  constexpr void set_vtx_window_offset_enable(bool value) noexcept {
+    raw = xello::base::InsertBits(raw, value ? 1U : 0U, 16U, 1U);
+  }
+  [[nodiscard]] constexpr bool provoking_vtx_last() const noexcept {
+    return xello::base::ExtractBits(raw, 19U, 1U) != 0U;
+  }
+  constexpr void set_provoking_vtx_last(bool value) noexcept {
+    raw = xello::base::InsertBits(raw, value ? 1U : 0U, 19U, 1U);
+  }
+  [[nodiscard]] constexpr bool multi_prim_ib_ena() const noexcept {
+    return xello::base::ExtractBits(raw, 21U, 1U) != 0U;
+  }
+  constexpr void set_multi_prim_ib_ena(bool value) noexcept {
+    raw = xello::base::InsertBits(raw, value ? 1U : 0U, 21U, 1U);
+  }
+};
+
+// PA_CL_CLIP_CNTL (0x2204)
+struct PaClClipCntl {
+  std::uint32_t raw = 0U;
+
+  [[nodiscard]] constexpr std::uint32_t ucp_ena() const noexcept {
+    return xello::base::ExtractBits(raw, 0U, 6U);
+  }
+  constexpr void set_ucp_ena(std::uint32_t value) noexcept {
+    raw = xello::base::InsertBits(raw, value, 0U, 6U);
+  }
+  [[nodiscard]] constexpr std::uint32_t ps_ucp_mode() const noexcept {
+    return xello::base::ExtractBits(raw, 14U, 2U);
+  }
+  constexpr void set_ps_ucp_mode(std::uint32_t value) noexcept {
+    raw = xello::base::InsertBits(raw, value, 14U, 2U);
+  }
+  [[nodiscard]] constexpr bool clip_disable() const noexcept {
+    return xello::base::ExtractBits(raw, 16U, 1U) != 0U;
+  }
+  constexpr void set_clip_disable(bool value) noexcept {
+    raw = xello::base::InsertBits(raw, value ? 1U : 0U, 16U, 1U);
+  }
+  [[nodiscard]] constexpr bool ucp_cull_only_ena() const noexcept {
+    return xello::base::ExtractBits(raw, 17U, 1U) != 0U;
+  }
+  constexpr void set_ucp_cull_only_ena(bool value) noexcept {
+    raw = xello::base::InsertBits(raw, value ? 1U : 0U, 17U, 1U);
+  }
+  [[nodiscard]] constexpr bool dx_clip_space_def() const noexcept {
+    return xello::base::ExtractBits(raw, 19U, 1U) != 0U;
+  }
+  constexpr void set_dx_clip_space_def(bool value) noexcept {
+    raw = xello::base::InsertBits(raw, value ? 1U : 0U, 19U, 1U);
+  }
+  [[nodiscard]] constexpr bool vtx_kill_or() const noexcept {
+    return xello::base::ExtractBits(raw, 21U, 1U) != 0U;
+  }
+  constexpr void set_vtx_kill_or(bool value) noexcept {
+    raw = xello::base::InsertBits(raw, value ? 1U : 0U, 21U, 1U);
+  }
+  [[nodiscard]] constexpr bool xy_nan_retain() const noexcept {
+    return xello::base::ExtractBits(raw, 22U, 1U) != 0U;
+  }
+  constexpr void set_xy_nan_retain(bool value) noexcept {
+    raw = xello::base::InsertBits(raw, value ? 1U : 0U, 22U, 1U);
+  }
+  [[nodiscard]] constexpr bool z_nan_retain() const noexcept {
+    return xello::base::ExtractBits(raw, 23U, 1U) != 0U;
+  }
+  constexpr void set_z_nan_retain(bool value) noexcept {
+    raw = xello::base::InsertBits(raw, value ? 1U : 0U, 23U, 1U);
+  }
+  [[nodiscard]] constexpr bool w_nan_retain() const noexcept {
+    return xello::base::ExtractBits(raw, 24U, 1U) != 0U;
+  }
+  constexpr void set_w_nan_retain(bool value) noexcept {
+    raw = xello::base::InsertBits(raw, value ? 1U : 0U, 24U, 1U);
+  }
+};
+
+// PA_CL_VTE_CNTL (0x2206)
+struct PaClVteCntl {
+  std::uint32_t raw = 0U;
+
+  [[nodiscard]] constexpr bool vport_x_scale_ena() const noexcept {
+    return xello::base::ExtractBits(raw, 0U, 1U) != 0U;
+  }
+  constexpr void set_vport_x_scale_ena(bool value) noexcept {
+    raw = xello::base::InsertBits(raw, value ? 1U : 0U, 0U, 1U);
+  }
+  [[nodiscard]] constexpr bool vport_x_offset_ena() const noexcept {
+    return xello::base::ExtractBits(raw, 1U, 1U) != 0U;
+  }
+  constexpr void set_vport_x_offset_ena(bool value) noexcept {
+    raw = xello::base::InsertBits(raw, value ? 1U : 0U, 1U, 1U);
+  }
+  [[nodiscard]] constexpr bool vport_y_scale_ena() const noexcept {
+    return xello::base::ExtractBits(raw, 2U, 1U) != 0U;
+  }
+  constexpr void set_vport_y_scale_ena(bool value) noexcept {
+    raw = xello::base::InsertBits(raw, value ? 1U : 0U, 2U, 1U);
+  }
+  [[nodiscard]] constexpr bool vport_y_offset_ena() const noexcept {
+    return xello::base::ExtractBits(raw, 3U, 1U) != 0U;
+  }
+  constexpr void set_vport_y_offset_ena(bool value) noexcept {
+    raw = xello::base::InsertBits(raw, value ? 1U : 0U, 3U, 1U);
+  }
+  [[nodiscard]] constexpr bool vport_z_scale_ena() const noexcept {
+    return xello::base::ExtractBits(raw, 4U, 1U) != 0U;
+  }
+  constexpr void set_vport_z_scale_ena(bool value) noexcept {
+    raw = xello::base::InsertBits(raw, value ? 1U : 0U, 4U, 1U);
+  }
+  [[nodiscard]] constexpr bool vport_z_offset_ena() const noexcept {
+    return xello::base::ExtractBits(raw, 5U, 1U) != 0U;
+  }
+  constexpr void set_vport_z_offset_ena(bool value) noexcept {
+    raw = xello::base::InsertBits(raw, value ? 1U : 0U, 5U, 1U);
+  }
+  [[nodiscard]] constexpr bool vtx_xy_fmt() const noexcept {
+    return xello::base::ExtractBits(raw, 8U, 1U) != 0U;
+  }
+  constexpr void set_vtx_xy_fmt(bool value) noexcept {
+    raw = xello::base::InsertBits(raw, value ? 1U : 0U, 8U, 1U);
+  }
+  [[nodiscard]] constexpr bool vtx_z_fmt() const noexcept {
+    return xello::base::ExtractBits(raw, 9U, 1U) != 0U;
+  }
+  constexpr void set_vtx_z_fmt(bool value) noexcept {
+    raw = xello::base::InsertBits(raw, value ? 1U : 0U, 9U, 1U);
+  }
+  [[nodiscard]] constexpr bool vtx_w0_fmt() const noexcept {
+    return xello::base::ExtractBits(raw, 10U, 1U) != 0U;
+  }
+  constexpr void set_vtx_w0_fmt(bool value) noexcept {
+    raw = xello::base::InsertBits(raw, value ? 1U : 0U, 10U, 1U);
+  }
+};
+
+// RB_MODECONTROL (0x2208)
+struct RbModeControl {
+  std::uint32_t raw = 0U;
+
+  [[nodiscard]] constexpr EdramMode edram_mode() const noexcept {
+    return static_cast<EdramMode>(xello::base::ExtractBits(raw, 0U, 3U));
+  }
+  constexpr void set_edram_mode(EdramMode mode) noexcept {
+    raw = xello::base::InsertBits(raw, static_cast<std::uint32_t>(mode), 0U, 3U);
+  }
+};
+
+// RB_SURFACE_INFO (0x2000)
+struct RbSurfaceInfo {
+  std::uint32_t raw = 0U;
+
+  [[nodiscard]] constexpr std::uint32_t surface_pitch() const noexcept {
+    return xello::base::ExtractBits(raw, 0U, 14U);
+  }
+  constexpr void set_surface_pitch(std::uint32_t pitch) noexcept {
+    raw = xello::base::InsertBits(raw, pitch, 0U, 14U);
+  }
+  [[nodiscard]] constexpr MsaaSamples msaa_samples() const noexcept {
+    return static_cast<MsaaSamples>(xello::base::ExtractBits(raw, 16U, 2U));
+  }
+  constexpr void set_msaa_samples(MsaaSamples samples) noexcept {
+    raw = xello::base::InsertBits(raw, static_cast<std::uint32_t>(samples), 16U, 2U);
+  }
+  [[nodiscard]] constexpr std::uint32_t hiz_pitch() const noexcept {
+    return xello::base::ExtractBits(raw, 18U, 14U);
+  }
+  constexpr void set_hiz_pitch(std::uint32_t pitch) noexcept {
+    raw = xello::base::InsertBits(raw, pitch, 18U, 14U);
+  }
+};
+
+// RB_COLOR_INFO / RB_COLOR1_INFO / RB_COLOR2_INFO / RB_COLOR3_INFO (0x2001, 0x2003..0x2005)
+struct RbColorInfo {
+  std::uint32_t raw = 0U;
+
+  [[nodiscard]] constexpr std::uint32_t color_base() const noexcept {
+    return xello::base::ExtractBits(raw, 0U, 12U);
+  }
+  constexpr void set_color_base(std::uint32_t tile_base) noexcept {
+    raw = xello::base::InsertBits(raw, tile_base, 0U, 12U);
+  }
+  [[nodiscard]] constexpr ColorRenderTargetFormat color_format() const noexcept {
+    return static_cast<ColorRenderTargetFormat>(xello::base::ExtractBits(raw, 16U, 4U));
+  }
+  constexpr void set_color_format(ColorRenderTargetFormat format) noexcept {
+    raw = xello::base::InsertBits(raw, static_cast<std::uint32_t>(format), 16U, 4U);
+  }
+  [[nodiscard]] constexpr std::int32_t color_exp_bias() const noexcept {
+    return xello::base::SignExtend<6U>(xello::base::ExtractBits(raw, 20U, 6U));
+  }
+  constexpr void set_color_exp_bias(std::int32_t bias) noexcept {
+    raw = xello::base::InsertBits(raw, static_cast<std::uint32_t>(bias), 20U, 6U);
+  }
+};
+
+// RB_DEPTH_INFO (0x2002)
+struct RbDepthInfo {
+  std::uint32_t raw = 0U;
+
+  [[nodiscard]] constexpr std::uint32_t depth_base() const noexcept {
+    return xello::base::ExtractBits(raw, 0U, 12U);
+  }
+  constexpr void set_depth_base(std::uint32_t tile_base) noexcept {
+    raw = xello::base::InsertBits(raw, tile_base, 0U, 12U);
+  }
+  [[nodiscard]] constexpr DepthRenderTargetFormat depth_format() const noexcept {
+    return static_cast<DepthRenderTargetFormat>(xello::base::ExtractBits(raw, 16U, 1U));
+  }
+  constexpr void set_depth_format(DepthRenderTargetFormat format) noexcept {
+    raw = xello::base::InsertBits(raw, static_cast<std::uint32_t>(format), 16U, 1U);
+  }
+};
+
+// RB_DEPTHCONTROL (0x2200)
+struct RbDepthControl {
+  std::uint32_t raw = 0U;
+
+  [[nodiscard]] constexpr bool stencil_enable() const noexcept {
+    return xello::base::ExtractBits(raw, 0U, 1U) != 0U;
+  }
+  constexpr void set_stencil_enable(bool value) noexcept {
+    raw = xello::base::InsertBits(raw, value ? 1U : 0U, 0U, 1U);
+  }
+  [[nodiscard]] constexpr bool z_enable() const noexcept {
+    return xello::base::ExtractBits(raw, 1U, 1U) != 0U;
+  }
+  constexpr void set_z_enable(bool value) noexcept {
+    raw = xello::base::InsertBits(raw, value ? 1U : 0U, 1U, 1U);
+  }
+  [[nodiscard]] constexpr bool z_write_enable() const noexcept {
+    return xello::base::ExtractBits(raw, 2U, 1U) != 0U;
+  }
+  constexpr void set_z_write_enable(bool value) noexcept {
+    raw = xello::base::InsertBits(raw, value ? 1U : 0U, 2U, 1U);
+  }
+  [[nodiscard]] constexpr bool early_z_enable() const noexcept {
+    return xello::base::ExtractBits(raw, 3U, 1U) != 0U;
+  }
+  constexpr void set_early_z_enable(bool value) noexcept {
+    raw = xello::base::InsertBits(raw, value ? 1U : 0U, 3U, 1U);
+  }
+  [[nodiscard]] constexpr CompareFunction z_func() const noexcept {
+    return static_cast<CompareFunction>(xello::base::ExtractBits(raw, 4U, 3U));
+  }
+  constexpr void set_z_func(CompareFunction func) noexcept {
+    raw = xello::base::InsertBits(raw, static_cast<std::uint32_t>(func), 4U, 3U);
+  }
+  [[nodiscard]] constexpr bool backface_enable() const noexcept {
+    return xello::base::ExtractBits(raw, 7U, 1U) != 0U;
+  }
+  constexpr void set_backface_enable(bool value) noexcept {
+    raw = xello::base::InsertBits(raw, value ? 1U : 0U, 7U, 1U);
+  }
+  [[nodiscard]] constexpr CompareFunction stencil_func() const noexcept {
+    return static_cast<CompareFunction>(xello::base::ExtractBits(raw, 8U, 3U));
+  }
+  constexpr void set_stencil_func(CompareFunction func) noexcept {
+    raw = xello::base::InsertBits(raw, static_cast<std::uint32_t>(func), 8U, 3U);
+  }
+  [[nodiscard]] constexpr StencilOp stencil_fail() const noexcept {
+    return static_cast<StencilOp>(xello::base::ExtractBits(raw, 11U, 3U));
+  }
+  constexpr void set_stencil_fail(StencilOp op) noexcept {
+    raw = xello::base::InsertBits(raw, static_cast<std::uint32_t>(op), 11U, 3U);
+  }
+  [[nodiscard]] constexpr StencilOp stencil_zpass() const noexcept {
+    return static_cast<StencilOp>(xello::base::ExtractBits(raw, 14U, 3U));
+  }
+  constexpr void set_stencil_zpass(StencilOp op) noexcept {
+    raw = xello::base::InsertBits(raw, static_cast<std::uint32_t>(op), 14U, 3U);
+  }
+  [[nodiscard]] constexpr StencilOp stencil_zfail() const noexcept {
+    return static_cast<StencilOp>(xello::base::ExtractBits(raw, 17U, 3U));
+  }
+  constexpr void set_stencil_zfail(StencilOp op) noexcept {
+    raw = xello::base::InsertBits(raw, static_cast<std::uint32_t>(op), 17U, 3U);
+  }
+  [[nodiscard]] constexpr CompareFunction stencil_func_bf() const noexcept {
+    return static_cast<CompareFunction>(xello::base::ExtractBits(raw, 20U, 3U));
+  }
+  constexpr void set_stencil_func_bf(CompareFunction func) noexcept {
+    raw = xello::base::InsertBits(raw, static_cast<std::uint32_t>(func), 20U, 3U);
+  }
+  [[nodiscard]] constexpr StencilOp stencil_fail_bf() const noexcept {
+    return static_cast<StencilOp>(xello::base::ExtractBits(raw, 23U, 3U));
+  }
+  constexpr void set_stencil_fail_bf(StencilOp op) noexcept {
+    raw = xello::base::InsertBits(raw, static_cast<std::uint32_t>(op), 23U, 3U);
+  }
+  [[nodiscard]] constexpr StencilOp stencil_zpass_bf() const noexcept {
+    return static_cast<StencilOp>(xello::base::ExtractBits(raw, 26U, 3U));
+  }
+  constexpr void set_stencil_zpass_bf(StencilOp op) noexcept {
+    raw = xello::base::InsertBits(raw, static_cast<std::uint32_t>(op), 26U, 3U);
+  }
+  [[nodiscard]] constexpr StencilOp stencil_zfail_bf() const noexcept {
+    return static_cast<StencilOp>(xello::base::ExtractBits(raw, 29U, 3U));
+  }
+  constexpr void set_stencil_zfail_bf(StencilOp op) noexcept {
+    raw = xello::base::InsertBits(raw, static_cast<std::uint32_t>(op), 29U, 3U);
+  }
+};
+
+// RB_STENCILREFMASK (0x210D) / RB_STENCILREFMASK_BF (0x210A)
+struct RbStencilRefMask {
+  std::uint32_t raw = 0U;
+
+  [[nodiscard]] constexpr std::uint8_t stencil_ref() const noexcept {
+    return static_cast<std::uint8_t>(xello::base::ExtractBits(raw, 0U, 8U));
+  }
+  constexpr void set_stencil_ref(std::uint8_t value) noexcept {
+    raw = xello::base::InsertBits(raw, static_cast<std::uint32_t>(value), 0U, 8U);
+  }
+  [[nodiscard]] constexpr std::uint8_t stencil_mask() const noexcept {
+    return static_cast<std::uint8_t>(xello::base::ExtractBits(raw, 8U, 8U));
+  }
+  constexpr void set_stencil_mask(std::uint8_t value) noexcept {
+    raw = xello::base::InsertBits(raw, static_cast<std::uint32_t>(value), 8U, 8U);
+  }
+  [[nodiscard]] constexpr std::uint8_t stencil_write_mask() const noexcept {
+    return static_cast<std::uint8_t>(xello::base::ExtractBits(raw, 16U, 8U));
+  }
+  constexpr void set_stencil_write_mask(std::uint8_t value) noexcept {
+    raw = xello::base::InsertBits(raw, static_cast<std::uint32_t>(value), 16U, 8U);
+  }
+};
+
+// RB_BLENDCONTROL0..3 (0x2201, 0x220B..0x220D)
+struct RbBlendControl {
+  std::uint32_t raw = 0U;
+
+  [[nodiscard]] constexpr BlendFactor color_src_blend() const noexcept {
+    return static_cast<BlendFactor>(xello::base::ExtractBits(raw, 0U, 5U));
+  }
+  constexpr void set_color_src_blend(BlendFactor value) noexcept {
+    raw = xello::base::InsertBits(raw, static_cast<std::uint32_t>(value), 0U, 5U);
+  }
+  [[nodiscard]] constexpr BlendOp color_comb_fcn() const noexcept {
+    return static_cast<BlendOp>(xello::base::ExtractBits(raw, 5U, 3U));
+  }
+  constexpr void set_color_comb_fcn(BlendOp value) noexcept {
+    raw = xello::base::InsertBits(raw, static_cast<std::uint32_t>(value), 5U, 3U);
+  }
+  [[nodiscard]] constexpr BlendFactor color_dest_blend() const noexcept {
+    return static_cast<BlendFactor>(xello::base::ExtractBits(raw, 8U, 5U));
+  }
+  constexpr void set_color_dest_blend(BlendFactor value) noexcept {
+    raw = xello::base::InsertBits(raw, static_cast<std::uint32_t>(value), 8U, 5U);
+  }
+  [[nodiscard]] constexpr BlendFactor alpha_src_blend() const noexcept {
+    return static_cast<BlendFactor>(xello::base::ExtractBits(raw, 16U, 5U));
+  }
+  constexpr void set_alpha_src_blend(BlendFactor value) noexcept {
+    raw = xello::base::InsertBits(raw, static_cast<std::uint32_t>(value), 16U, 5U);
+  }
+  [[nodiscard]] constexpr BlendOp alpha_comb_fcn() const noexcept {
+    return static_cast<BlendOp>(xello::base::ExtractBits(raw, 21U, 3U));
+  }
+  constexpr void set_alpha_comb_fcn(BlendOp value) noexcept {
+    raw = xello::base::InsertBits(raw, static_cast<std::uint32_t>(value), 21U, 3U);
+  }
+  [[nodiscard]] constexpr BlendFactor alpha_dest_blend() const noexcept {
+    return static_cast<BlendFactor>(xello::base::ExtractBits(raw, 24U, 5U));
+  }
+  constexpr void set_alpha_dest_blend(BlendFactor value) noexcept {
+    raw = xello::base::InsertBits(raw, static_cast<std::uint32_t>(value), 24U, 5U);
+  }
+  [[nodiscard]] constexpr bool IsBlendEnabled() const noexcept {
+    return !(color_comb_fcn() == BlendOp::kAdd && color_src_blend() == BlendFactor::kOne &&
+             color_dest_blend() == BlendFactor::kZero && alpha_comb_fcn() == BlendOp::kAdd &&
+             alpha_src_blend() == BlendFactor::kOne && alpha_dest_blend() == BlendFactor::kZero);
+  }
+};
+
+// RB_COLORCONTROL (0x2202)
+struct RbColorControl {
+  std::uint32_t raw = 0U;
+
+  [[nodiscard]] constexpr CompareFunction alpha_func() const noexcept {
+    return static_cast<CompareFunction>(xello::base::ExtractBits(raw, 0U, 3U));
+  }
+  constexpr void set_alpha_func(CompareFunction func) noexcept {
+    raw = xello::base::InsertBits(raw, static_cast<std::uint32_t>(func), 0U, 3U);
+  }
+  [[nodiscard]] constexpr bool alpha_test_enable() const noexcept {
+    return xello::base::ExtractBits(raw, 3U, 1U) != 0U;
+  }
+  constexpr void set_alpha_test_enable(bool value) noexcept {
+    raw = xello::base::InsertBits(raw, value ? 1U : 0U, 3U, 1U);
+  }
+  [[nodiscard]] constexpr bool alpha_to_mask_enable() const noexcept {
+    return xello::base::ExtractBits(raw, 4U, 1U) != 0U;
+  }
+  constexpr void set_alpha_to_mask_enable(bool value) noexcept {
+    raw = xello::base::InsertBits(raw, value ? 1U : 0U, 4U, 1U);
+  }
+  [[nodiscard]] constexpr std::uint32_t rop_code() const noexcept {
+    return xello::base::ExtractBits(raw, 16U, 4U);
+  }
+  constexpr void set_rop_code(std::uint32_t value) noexcept {
+    raw = xello::base::InsertBits(raw, value, 16U, 4U);
+  }
+  [[nodiscard]] constexpr std::uint32_t dither_mode() const noexcept {
+    return xello::base::ExtractBits(raw, 20U, 2U);
+  }
+  constexpr void set_dither_mode(std::uint32_t value) noexcept {
+    raw = xello::base::InsertBits(raw, value, 20U, 2U);
+  }
+  [[nodiscard]] constexpr std::uint32_t dither_type() const noexcept {
+    return xello::base::ExtractBits(raw, 22U, 2U);
+  }
+  constexpr void set_dither_type(std::uint32_t value) noexcept {
+    raw = xello::base::InsertBits(raw, value, 22U, 2U);
+  }
+};
+
+// RB_COLOR_MASK (0x2104)
+struct RbColorMask {
+  std::uint32_t raw = 0U;
+
+  [[nodiscard]] constexpr std::uint8_t write_mask(std::uint32_t rt_index) const noexcept {
+    if (rt_index >= 4U) {
+      return 0U;
+    }
+    return static_cast<std::uint8_t>(xello::base::ExtractBits(raw, rt_index * 4U, 4U));
+  }
+  constexpr void set_write_mask(std::uint32_t rt_index, std::uint8_t mask) noexcept {
+    if (rt_index < 4U) {
+      raw = xello::base::InsertBits(raw, static_cast<std::uint32_t>(mask), rt_index * 4U, 4U);
+    }
+  }
+};
+
+// RB_COPY_CONTROL (0x2318)
+struct RbCopyControl {
+  std::uint32_t raw = 0U;
+
+  // 0..3 = Color RT0..RT3, 4 = Depth/Stencil.
+  [[nodiscard]] constexpr std::uint32_t copy_src_select() const noexcept {
+    return xello::base::ExtractBits(raw, 0U, 3U);
+  }
+  constexpr void set_copy_src_select(std::uint32_t value) noexcept {
+    raw = xello::base::InsertBits(raw, value, 0U, 3U);
+  }
+  [[nodiscard]] constexpr CopySampleSelect copy_sample_select() const noexcept {
+    return static_cast<CopySampleSelect>(xello::base::ExtractBits(raw, 4U, 3U));
+  }
+  constexpr void set_copy_sample_select(CopySampleSelect value) noexcept {
+    raw = xello::base::InsertBits(raw, static_cast<std::uint32_t>(value), 4U, 3U);
+  }
+  [[nodiscard]] constexpr bool color_clear_enable() const noexcept {
+    return xello::base::ExtractBits(raw, 8U, 1U) != 0U;
+  }
+  constexpr void set_color_clear_enable(bool value) noexcept {
+    raw = xello::base::InsertBits(raw, value ? 1U : 0U, 8U, 1U);
+  }
+  [[nodiscard]] constexpr bool depth_clear_enable() const noexcept {
+    return xello::base::ExtractBits(raw, 9U, 1U) != 0U;
+  }
+  constexpr void set_depth_clear_enable(bool value) noexcept {
+    raw = xello::base::InsertBits(raw, value ? 1U : 0U, 9U, 1U);
+  }
+  [[nodiscard]] constexpr std::uint32_t clear_mask() const noexcept {
+    return xello::base::ExtractBits(raw, 16U, 4U);
+  }
+  constexpr void set_clear_mask(std::uint32_t value) noexcept {
+    raw = xello::base::InsertBits(raw, value, 16U, 4U);
+  }
+  [[nodiscard]] constexpr CopyCommand copy_command() const noexcept {
+    return static_cast<CopyCommand>(xello::base::ExtractBits(raw, 20U, 2U));
+  }
+  constexpr void set_copy_command(CopyCommand value) noexcept {
+    raw = xello::base::InsertBits(raw, static_cast<std::uint32_t>(value), 20U, 2U);
+  }
+};
+
+// RB_COPY_DEST_PITCH (0x231A)
+struct RbCopyDestPitch {
+  std::uint32_t raw = 0U;
+
+  [[nodiscard]] constexpr std::uint32_t copy_dest_pitch() const noexcept {
+    return xello::base::ExtractBits(raw, 0U, 14U);
+  }
+  constexpr void set_copy_dest_pitch(std::uint32_t value) noexcept {
+    raw = xello::base::InsertBits(raw, value, 0U, 14U);
+  }
+  [[nodiscard]] constexpr std::uint32_t copy_dest_height() const noexcept {
+    return xello::base::ExtractBits(raw, 16U, 14U);
+  }
+  constexpr void set_copy_dest_height(std::uint32_t value) noexcept {
+    raw = xello::base::InsertBits(raw, value, 16U, 14U);
+  }
+};
+
+// RB_COPY_DEST_INFO (0x231B)
+struct RbCopyDestInfo {
+  std::uint32_t raw = 0U;
+
+  [[nodiscard]] constexpr Endian copy_dest_endian() const noexcept {
+    return static_cast<Endian>(xello::base::ExtractBits(raw, 0U, 2U));
+  }
+  constexpr void set_copy_dest_endian(Endian value) noexcept {
+    raw = xello::base::InsertBits(raw, static_cast<std::uint32_t>(value), 0U, 2U);
+  }
+  [[nodiscard]] constexpr bool copy_dest_array() const noexcept {
+    return xello::base::ExtractBits(raw, 3U, 1U) != 0U;
+  }
+  constexpr void set_copy_dest_array(bool value) noexcept {
+    raw = xello::base::InsertBits(raw, value ? 1U : 0U, 3U, 1U);
+  }
+  [[nodiscard]] constexpr std::uint32_t copy_dest_slice() const noexcept {
+    return xello::base::ExtractBits(raw, 4U, 3U);
+  }
+  constexpr void set_copy_dest_slice(std::uint32_t value) noexcept {
+    raw = xello::base::InsertBits(raw, value, 4U, 3U);
+  }
+  [[nodiscard]] constexpr ColorFormat copy_dest_format() const noexcept {
+    return static_cast<ColorFormat>(xello::base::ExtractBits(raw, 7U, 6U));
+  }
+  constexpr void set_copy_dest_format(ColorFormat value) noexcept {
+    raw = xello::base::InsertBits(raw, static_cast<std::uint32_t>(value), 7U, 6U);
+  }
+  [[nodiscard]] constexpr std::uint32_t copy_dest_number() const noexcept {
+    return xello::base::ExtractBits(raw, 13U, 3U);
+  }
+  constexpr void set_copy_dest_number(std::uint32_t value) noexcept {
+    raw = xello::base::InsertBits(raw, value, 13U, 3U);
+  }
+  [[nodiscard]] constexpr std::int32_t copy_dest_exp_bias() const noexcept {
+    return xello::base::SignExtend<6U>(xello::base::ExtractBits(raw, 16U, 6U));
+  }
+  constexpr void set_copy_dest_exp_bias(std::int32_t value) noexcept {
+    raw = xello::base::InsertBits(raw, static_cast<std::uint32_t>(value), 16U, 6U);
+  }
+  [[nodiscard]] constexpr bool copy_dest_swap() const noexcept {
+    return xello::base::ExtractBits(raw, 24U, 1U) != 0U;
+  }
+  constexpr void set_copy_dest_swap(bool value) noexcept {
+    raw = xello::base::InsertBits(raw, value ? 1U : 0U, 24U, 1U);
+  }
+};
+
+// RB_DEPTHCLEARVALUE (0x231D)
+struct RbDepthClearValue {
+  std::uint32_t raw = 0U;
+
+  [[nodiscard]] constexpr std::uint8_t stencil_clear() const noexcept {
+    return static_cast<std::uint8_t>(xello::base::ExtractBits(raw, 0U, 8U));
+  }
+  constexpr void set_stencil_clear(std::uint8_t value) noexcept {
+    raw = xello::base::InsertBits(raw, static_cast<std::uint32_t>(value), 0U, 8U);
+  }
+  [[nodiscard]] constexpr std::uint32_t depth_clear() const noexcept {
+    return xello::base::ExtractBits(raw, 8U, 24U);
+  }
+  constexpr void set_depth_clear(std::uint32_t value) noexcept {
+    raw = xello::base::InsertBits(raw, value, 8U, 24U);
+  }
+};
+
+// SQ_CF_LOOP entry (0x4908..0x4927)
+struct LoopConstant {
+  std::uint32_t raw = 0U;
+
+  [[nodiscard]] constexpr std::uint32_t count() const noexcept {
+    return xello::base::ExtractBits(raw, 0U, 8U);
+  }
+  [[nodiscard]] constexpr std::uint32_t start() const noexcept {
+    return xello::base::ExtractBits(raw, 8U, 8U);
+  }
+  [[nodiscard]] constexpr std::int32_t step() const noexcept {
+    return xello::base::SignExtend<8U>(xello::base::ExtractBits(raw, 16U, 8U));
+  }
+};
+
+// Vertex fetch constant (2 dwords, 96 slots in 0x4800..0x48BF).
+struct VertexFetchConstant {
+  std::array<std::uint32_t, vertex_fetch_const_words> words{};
+
+  [[nodiscard]] constexpr std::uint32_t type() const noexcept {
+    return xello::base::ExtractBits(words[0], 0U, 2U);
+  }
+  [[nodiscard]] constexpr std::uint32_t address() const noexcept { return words[0] & ~0x3U; }
+  [[nodiscard]] constexpr Endian endian() const noexcept {
+    return static_cast<Endian>(xello::base::ExtractBits(words[1], 0U, 2U));
+  }
+  [[nodiscard]] constexpr std::uint32_t size_dwords() const noexcept {
+    return xello::base::ExtractBits(words[1], 2U, 24U);
+  }
+  [[nodiscard]] constexpr std::uint32_t request_size() const noexcept {
+    return xello::base::ExtractBits(words[1], 26U, 2U);
+  }
+  [[nodiscard]] constexpr std::uint32_t clamp_mode() const noexcept {
+    return xello::base::ExtractBits(words[1], 28U, 2U);
+  }
+
+  [[nodiscard]] constexpr bool operator==(const VertexFetchConstant&) const noexcept = default;
+};
+
+// Texture fetch constant (6 dwords, 32 slots in 0x4800..0x48BF).
+struct TextureFetchConstant {
+  std::array<std::uint32_t, texture_fetch_const_words> words{};
+
+  [[nodiscard]] constexpr std::uint32_t type() const noexcept {
+    return xello::base::ExtractBits(words[0], 0U, 2U);
+  }
+  [[nodiscard]] constexpr std::uint32_t pitch_tiles() const noexcept {
+    return xello::base::ExtractBits(words[0], 22U, 9U);
+  }
+  [[nodiscard]] constexpr bool tiled() const noexcept {
+    return xello::base::ExtractBits(words[0], 31U, 1U) != 0U;
+  }
+  [[nodiscard]] constexpr TextureFormat format() const noexcept {
+    return static_cast<TextureFormat>(xello::base::ExtractBits(words[1], 0U, 6U));
+  }
+  [[nodiscard]] constexpr Endian endian() const noexcept {
+    return static_cast<Endian>(xello::base::ExtractBits(words[1], 6U, 2U));
+  }
+  [[nodiscard]] constexpr std::uint32_t base_address() const noexcept {
+    return xello::base::ExtractBits(words[1], 12U, 20U) << 12U;
+  }
+  [[nodiscard]] constexpr std::uint32_t width_2d() const noexcept {
+    return xello::base::ExtractBits(words[2], 0U, 13U) + 1U;
+  }
+  [[nodiscard]] constexpr std::uint32_t height_2d() const noexcept {
+    return xello::base::ExtractBits(words[2], 13U, 13U) + 1U;
+  }
+  [[nodiscard]] constexpr std::uint32_t width_1d() const noexcept {
+    return xello::base::ExtractBits(words[2], 0U, 24U) + 1U;
+  }
+  [[nodiscard]] constexpr std::uint32_t width_3d() const noexcept {
+    return xello::base::ExtractBits(words[2], 0U, 11U) + 1U;
+  }
+  [[nodiscard]] constexpr std::uint32_t height_3d() const noexcept {
+    return xello::base::ExtractBits(words[2], 11U, 11U) + 1U;
+  }
+  [[nodiscard]] constexpr std::uint32_t depth_3d() const noexcept {
+    return xello::base::ExtractBits(words[2], 22U, 10U) + 1U;
+  }
+  [[nodiscard]] constexpr std::uint32_t swizzle() const noexcept {
+    return xello::base::ExtractBits(words[3], 0U, 12U);
+  }
+  [[nodiscard]] constexpr std::uint32_t mip_min_level() const noexcept {
+    return xello::base::ExtractBits(words[4], 3U, 4U);
+  }
+  [[nodiscard]] constexpr std::uint32_t mip_max_level() const noexcept {
+    return xello::base::ExtractBits(words[4], 7U, 4U);
+  }
+  [[nodiscard]] constexpr TextureDimension dimension() const noexcept {
+    return static_cast<TextureDimension>(xello::base::ExtractBits(words[5], 9U, 2U));
+  }
+  [[nodiscard]] constexpr std::uint32_t mip_address() const noexcept {
+    return xello::base::ExtractBits(words[5], 12U, 20U) << 12U;
+  }
+
+  [[nodiscard]] constexpr bool operator==(const TextureFetchConstant&) const noexcept = default;
+};
+
+[[nodiscard]] std::string_view RegisterName(std::uint32_t reg_index) noexcept;
+[[nodiscard]] RegisterDirtyFlag ClassifyRegisterDirtyFlag(std::uint32_t reg_index) noexcept;
+
+// Complete Xenos R500 GPU RegisterFile covering [0x0000..0x4FFF] with typed accessors,
+// subsystem + per-register dirty tracking, and register write hooks.
+class RegisterFile {
+ public:
+  using WriteHook = std::function<void(std::uint32_t reg_index, std::uint32_t old_value,
+                                       std::uint32_t new_value)>;
+
+  RegisterFile();
+
+  void Reset() noexcept;
+
+  // Raw 32-bit dword read/write across [0x0000..0x4FFF].
+  [[nodiscard]] std::uint32_t Read(std::uint32_t reg_index) const noexcept;
+  [[nodiscard]] std::uint32_t Read(Register reg) const noexcept { return Read(RegIndex(reg)); }
+  [[nodiscard]] float ReadFloat(std::uint32_t reg_index) const noexcept {
+    return std::bit_cast<float>(Read(reg_index));
+  }
+  [[nodiscard]] float ReadFloat(Register reg) const noexcept { return ReadFloat(RegIndex(reg)); }
+
+  void Write(std::uint32_t reg_index, std::uint32_t value);
+  void Write(Register reg, std::uint32_t value) { Write(RegIndex(reg), value); }
+  void WriteFloat(std::uint32_t reg_index, float value) {
+    Write(reg_index, std::bit_cast<std::uint32_t>(value));
+  }
+  void WriteFloat(Register reg, float value) { WriteFloat(RegIndex(reg), value); }
+
+  void WriteRange(std::uint32_t base_index, std::span<const std::uint32_t> values,
+                  bool single_register = false);
+
+  // 512 x float4 ALU constants (0..255 VS at 0x4000..0x43FF, 256..511 PS at 0x4400..0x47FF).
+  [[nodiscard]] Float4 GetFloat4Constant(std::uint32_t index) const noexcept;
+  void SetFloat4Constant(std::uint32_t index, const Float4& value);
+  [[nodiscard]] Float4 GetVsFloat4Constant(std::uint32_t index) const noexcept {
+    return (index < vs_float4_const_count) ? GetFloat4Constant(index) : Float4{};
+  }
+  [[nodiscard]] Float4 GetPsFloat4Constant(std::uint32_t index) const noexcept {
+    return (index < ps_float4_const_count) ? GetFloat4Constant(vs_float4_const_count + index)
+                                           : Float4{};
+  }
+  [[nodiscard]] std::span<const std::uint32_t, alu_const_dword_count> AluConstantsRaw()
+      const noexcept {
+    return std::span<const std::uint32_t, alu_const_dword_count>(values_.data() + alu_const_base,
+                                                                 alu_const_dword_count);
+  }
+  [[nodiscard]] std::span<const std::uint32_t, vs_float4_const_count * 4U> VsConstantsRaw()
+      const noexcept {
+    return std::span<const std::uint32_t, vs_float4_const_count * 4U>(
+        values_.data() + vs_const_base, vs_float4_const_count * 4U);
+  }
+  [[nodiscard]] std::span<const std::uint32_t, ps_float4_const_count * 4U> PsConstantsRaw()
+      const noexcept {
+    return std::span<const std::uint32_t, ps_float4_const_count * 4U>(
+        values_.data() + ps_const_base, ps_float4_const_count * 4U);
+  }
+
+  // 8 x uint32_t boolean constant words = 256 booleans (0x4900..0x4907).
+  [[nodiscard]] std::uint32_t GetBoolWord(std::uint32_t word_index) const noexcept;
+  void SetBoolWord(std::uint32_t word_index, std::uint32_t value);
+  [[nodiscard]] bool GetBoolConstant(std::uint32_t bit_index) const noexcept;
+  void SetBoolConstant(std::uint32_t bit_index, bool value);
+  [[nodiscard]] std::span<const std::uint32_t, bool_const_word_count> BoolWordsRaw()
+      const noexcept {
+    return std::span<const std::uint32_t, bool_const_word_count>(values_.data() + bool_const_base,
+                                                                 bool_const_word_count);
+  }
+
+  // 32 loop constants (0x4908..0x4927).
+  [[nodiscard]] LoopConstant GetLoopConstant(std::uint32_t index) const noexcept;
+  void SetLoopConstant(std::uint32_t index, std::uint32_t value);
+  [[nodiscard]] std::span<const std::uint32_t, loop_const_count> LoopConstantsRaw() const noexcept {
+    return std::span<const std::uint32_t, loop_const_count>(values_.data() + loop_const_base,
+                                                            loop_const_count);
+  }
+
+  // 32 texture fetch constants (6 dwords each) & 96 vertex fetch constants (2 dwords each)
+  // aliasing 0x4800..0x48BF.
+  [[nodiscard]] TextureFetchConstant GetTextureFetchConstant(std::uint32_t slot) const noexcept;
+  void SetTextureFetchConstant(std::uint32_t slot, const TextureFetchConstant& constant);
+  [[nodiscard]] VertexFetchConstant GetVertexFetchConstant(std::uint32_t slot) const noexcept;
+  void SetVertexFetchConstant(std::uint32_t slot, const VertexFetchConstant& constant);
+  [[nodiscard]] std::span<const std::uint32_t, fetch_const_dword_count> FetchConstantsRaw()
+      const noexcept {
+    return std::span<const std::uint32_t, fetch_const_dword_count>(
+        values_.data() + fetch_const_base, fetch_const_dword_count);
+  }
+
+  // Typed hardware register accessors.
+  [[nodiscard]] SqProgramCntl sq_program_cntl() const noexcept {
+    return SqProgramCntl{.raw = Read(Register::kSqProgramCntl)};
+  }
+  [[nodiscard]] SqContextMisc sq_context_misc() const noexcept {
+    return SqContextMisc{.raw = Read(Register::kSqContextMisc)};
+  }
+  [[nodiscard]] VgtDrawInitiator vgt_draw_initiator() const noexcept {
+    return VgtDrawInitiator{.raw = Read(Register::kVgtDrawInitiator)};
+  }
+  [[nodiscard]] std::int32_t vgt_indx_offset() const noexcept {
+    return static_cast<std::int32_t>(Read(Register::kVgtIndxOffset));
+  }
+  [[nodiscard]] std::uint32_t vgt_max_vtx_indx() const noexcept {
+    return Read(Register::kVgtMaxVtxIndx);
+  }
+  [[nodiscard]] std::uint32_t vgt_min_vtx_indx() const noexcept {
+    return Read(Register::kVgtMinVtxIndx);
+  }
+  [[nodiscard]] ViewportState GetViewport() const noexcept;
+  [[nodiscard]] PaScWindowOffset pa_sc_window_offset() const noexcept {
+    return PaScWindowOffset{.raw = Read(Register::kPaScWindowOffset)};
+  }
+  [[nodiscard]] PaScScissorCoord pa_sc_window_scissor_tl() const noexcept {
+    return PaScScissorCoord{.raw = Read(Register::kPaScWindowScissorTl)};
+  }
+  [[nodiscard]] PaScScissorCoord pa_sc_window_scissor_br() const noexcept {
+    return PaScScissorCoord{.raw = Read(Register::kPaScWindowScissorBr)};
+  }
+  [[nodiscard]] PaScScissorCoord pa_sc_screen_scissor_tl() const noexcept {
+    return PaScScissorCoord{.raw = Read(Register::kPaScScreenScissorTl)};
+  }
+  [[nodiscard]] PaScScissorCoord pa_sc_screen_scissor_br() const noexcept {
+    return PaScScissorCoord{.raw = Read(Register::kPaScScreenScissorBr)};
+  }
+  [[nodiscard]] ScissorRect GetWindowScissor() const noexcept;
+  [[nodiscard]] ScissorRect GetScreenScissor() const noexcept;
+  [[nodiscard]] PaSuScModeCntl pa_su_sc_mode_cntl() const noexcept {
+    return PaSuScModeCntl{.raw = Read(Register::kPaSuScModeCntl)};
+  }
+  [[nodiscard]] PaClClipCntl pa_cl_clip_cntl() const noexcept {
+    return PaClClipCntl{.raw = Read(Register::kPaClClipCntl)};
+  }
+  [[nodiscard]] PaClVteCntl pa_cl_vte_cntl() const noexcept {
+    return PaClVteCntl{.raw = Read(Register::kPaClVteCntl)};
+  }
+  [[nodiscard]] RbModeControl rb_mode_control() const noexcept {
+    return RbModeControl{.raw = Read(Register::kRbModeControl)};
+  }
+  [[nodiscard]] RbSurfaceInfo rb_surface_info() const noexcept {
+    return RbSurfaceInfo{.raw = Read(Register::kRbSurfaceInfo)};
+  }
+  [[nodiscard]] RbColorInfo rb_color_info(std::uint32_t rt_index = 0U) const noexcept;
+  [[nodiscard]] RbDepthInfo rb_depth_info() const noexcept {
+    return RbDepthInfo{.raw = Read(Register::kRbDepthInfo)};
+  }
+  [[nodiscard]] RbDepthControl rb_depth_control() const noexcept {
+    return RbDepthControl{.raw = Read(Register::kRbDepthControl)};
+  }
+  [[nodiscard]] RbStencilRefMask rb_stencil_ref_mask() const noexcept {
+    return RbStencilRefMask{.raw = Read(Register::kRbStencilRefMask)};
+  }
+  [[nodiscard]] RbStencilRefMask rb_stencil_ref_mask_bf() const noexcept {
+    return RbStencilRefMask{.raw = Read(Register::kRbStencilRefMaskBf)};
+  }
+  [[nodiscard]] RbBlendControl rb_blend_control(std::uint32_t rt_index) const noexcept;
+  [[nodiscard]] BlendColor GetBlendColor() const noexcept;
+  [[nodiscard]] RbColorControl rb_color_control() const noexcept {
+    return RbColorControl{.raw = Read(Register::kRbColorControl)};
+  }
+  [[nodiscard]] float rb_alpha_ref() const noexcept { return ReadFloat(Register::kRbAlphaRef); }
+  [[nodiscard]] RbColorMask rb_color_mask() const noexcept {
+    return RbColorMask{.raw = Read(Register::kRbColorMask)};
+  }
+  [[nodiscard]] RbCopyControl rb_copy_control() const noexcept {
+    return RbCopyControl{.raw = Read(Register::kRbCopyControl)};
+  }
+  [[nodiscard]] std::uint32_t rb_copy_dest_base() const noexcept {
+    return Read(Register::kRbCopyDestBase);
+  }
+  [[nodiscard]] RbCopyDestPitch rb_copy_dest_pitch() const noexcept {
+    return RbCopyDestPitch{.raw = Read(Register::kRbCopyDestPitch)};
+  }
+  [[nodiscard]] RbCopyDestInfo rb_copy_dest_info() const noexcept {
+    return RbCopyDestInfo{.raw = Read(Register::kRbCopyDestInfo)};
+  }
+  [[nodiscard]] std::uint32_t rb_clear_color() const noexcept {
+    return Read(Register::kRbClearColor);
+  }
+  [[nodiscard]] RbDepthClearValue rb_depth_clear_value() const noexcept {
+    return RbDepthClearValue{.raw = Read(Register::kRbDepthClearValue)};
+  }
+
+  // Dirty-state tracking.
+  [[nodiscard]] std::uint32_t dirty_flags() const noexcept { return dirty_flags_; }
+  [[nodiscard]] bool HasDirty(RegisterDirtyFlag flag) const noexcept {
+    return (dirty_flags_ & static_cast<std::uint32_t>(flag)) != 0U;
+  }
+  void ClearDirtyFlags(
+      std::uint32_t mask = static_cast<std::uint32_t>(RegisterDirtyFlag::kAll)) noexcept {
+    dirty_flags_ &= ~mask;
+  }
+  [[nodiscard]] std::uint32_t ConsumeDirtyFlags() noexcept {
+    const std::uint32_t flags = dirty_flags_;
+    dirty_flags_ = 0U;
+    return flags;
+  }
+  void MarkAllDirty() noexcept {
+    dirty_flags_ = static_cast<std::uint32_t>(RegisterDirtyFlag::kAll);
+  }
+
+  [[nodiscard]] bool IsRegisterDirty(std::uint32_t reg_index) const noexcept;
+  [[nodiscard]] bool IsRegisterDirty(Register reg) const noexcept {
+    return IsRegisterDirty(RegIndex(reg));
+  }
+  void ClearRegisterDirty(std::uint32_t reg_index) noexcept;
+  void ClearAllRegisterDirty() noexcept;
+
+  // Register write hooks & global observer.
+  void SetWriteHook(std::uint32_t reg_index, WriteHook hook);
+  void SetWriteHook(Register reg, WriteHook hook) { SetWriteHook(RegIndex(reg), std::move(hook)); }
+  void ClearWriteHook(std::uint32_t reg_index);
+  void ClearAllWriteHooks();
+  void SetGlobalWriteObserver(WriteHook observer);
+
+  [[nodiscard]] std::span<const std::uint32_t, register_file_size> raw_values() const noexcept {
+    return values_;
+  }
+
+ private:
+  static constexpr std::size_t dirty_word_count = register_file_size / 64U;
+
+  std::array<std::uint32_t, register_file_size> values_{};
+  std::array<std::uint64_t, dirty_word_count> reg_dirty_bits_{};
+  std::uint32_t dirty_flags_ = 0U;
+  std::unordered_map<std::uint32_t, WriteHook> write_hooks_;
+  WriteHook global_observer_;
+};
+
+}  // namespace xello::gpu

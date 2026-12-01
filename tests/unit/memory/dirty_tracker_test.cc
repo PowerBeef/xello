@@ -1,9 +1,9 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/memory/dirty_tracker.h"
+#include "xello/memory/dirty_tracker.h"
 
-#include "xmetal/memory/memory.h"
+#include "xello/memory/memory.h"
 
 #include <array>
 #include <atomic>
@@ -17,27 +17,27 @@
 
 TEST_CASE("DirtyTracker polarity, Memory store-before-dirty integration, and wrap-around",
           "[memory][dirty]") {
-  xmetal::memory::Memory mem;
+  xello::memory::Memory mem;
   REQUIRE(mem.Initialize());
 
   auto& tracker = mem.dirty_tracker();
-  CHECK(xmetal::memory::DirtyTracker::MetadataBytes() == 131072U);
+  CHECK(xello::memory::DirtyTracker::MetadataBytes() == 131072U);
   CHECK((reinterpret_cast<std::uintptr_t>(tracker.RawTableData()) %
-         xmetal::memory::cache_line_bytes) == 0U);
+         xello::memory::cache_line_bytes) == 0U);
 
   // All pages start clean (1).
   CHECK(!tracker.IsPageDirty(0U));
   CHECK(!tracker.IsPageDirty(1U));
-  CHECK(!tracker.IsPageDirty(xmetal::memory::physical_page_count_4k - 1U));
-  CHECK(tracker.RawTableData()[0] == xmetal::memory::DirtyTracker::clean_state);
+  CHECK(!tracker.IsPageDirty(xello::memory::physical_page_count_4k - 1U));
+  CHECK(tracker.RawTableData()[0] == xello::memory::DirtyTracker::clean_state);
 
   // VirtualHeap writes (< 0xA0000000) must NOT mark physical dirty pages.
   const std::uint32_t va =
-      mem.AllocateVirtual(0x4000U, 0x4000U, xmetal::memory::PageAccess::kReadWrite);
+      mem.AllocateVirtual(0x4000U, 0x4000U, xello::memory::PageAccess::kReadWrite);
   REQUIRE(va != 0U);
   mem.Write<std::uint32_t>(va, 0x11223344U);
   CHECK(!tracker.HasDirtyPagesInRange(
-      0U, static_cast<std::uint32_t>(xmetal::memory::physical_ram_size)));
+      0U, static_cast<std::uint32_t>(xello::memory::physical_ram_size)));
 
   // Physical mirror writes mark exact 4 KiB pages dirty (0) AFTER the store.
   mem.Write<std::uint32_t>(0xA0005000U, 0x12345678U);  // Physical page 5
@@ -45,22 +45,22 @@ TEST_CASE("DirtyTracker polarity, Memory store-before-dirty integration, and wra
   mem.Write<std::uint32_t>(0xE0000000U, 0xAABBCCDDU);  // Physical page 1 (+0x1000)
   mem.Write<std::uint32_t>(0xFFFFF000U, 0xDEADBEEFU);  // Physical page 0 (wrap-around)
 
-  CHECK(tracker.RawTableData()[0] == xmetal::memory::DirtyTracker::dirty_state);
-  CHECK(tracker.RawTableData()[1] == xmetal::memory::DirtyTracker::dirty_state);
-  CHECK(tracker.RawTableData()[5] == xmetal::memory::DirtyTracker::dirty_state);
-  CHECK(tracker.RawTableData()[10] == xmetal::memory::DirtyTracker::dirty_state);
-  CHECK(tracker.RawTableData()[2] == xmetal::memory::DirtyTracker::clean_state);
+  CHECK(tracker.RawTableData()[0] == xello::memory::DirtyTracker::dirty_state);
+  CHECK(tracker.RawTableData()[1] == xello::memory::DirtyTracker::dirty_state);
+  CHECK(tracker.RawTableData()[5] == xello::memory::DirtyTracker::dirty_state);
+  CHECK(tracker.RawTableData()[10] == xello::memory::DirtyTracker::dirty_state);
+  CHECK(tracker.RawTableData()[2] == xello::memory::DirtyTracker::clean_state);
 
   std::vector<std::uint32_t> consumed_pages;
   const std::uint32_t count = tracker.ConsumeDirtyPagesInRange(
-      0U, 16U * xmetal::memory::guest_page_size_4k,
+      0U, 16U * xello::memory::guest_page_size_4k,
       [&consumed_pages](std::uint32_t page_index) { consumed_pages.push_back(page_index); });
   CHECK(count == 4U);
   CHECK(consumed_pages == std::vector<std::uint32_t>{0U, 1U, 5U, 10U});
 
   // Consumed pages are now clean (1); re-consuming finds 0 dirty pages.
-  CHECK(tracker.RawTableData()[0] == xmetal::memory::DirtyTracker::clean_state);
-  CHECK(tracker.ConsumeDirtyPagesInRange(0U, 16U * xmetal::memory::guest_page_size_4k,
+  CHECK(tracker.RawTableData()[0] == xello::memory::DirtyTracker::clean_state);
+  CHECK(tracker.ConsumeDirtyPagesInRange(0U, 16U * xello::memory::guest_page_size_4k,
                                          [](std::uint32_t) {}) == 0U);
 }
 
@@ -70,11 +70,11 @@ TEST_CASE("DirtyTracker 6-thread concurrent STRB/SWPALB stress test has zero los
   constexpr std::uint32_t kPageCount = 64U;
   constexpr std::uint32_t kIterationsPerThread = 20000U;
 
-  auto tracker = std::make_unique<xmetal::memory::DirtyTracker>();
+  auto tracker = std::make_unique<xello::memory::DirtyTracker>();
   // 64 x 4 KiB pages, each holding 6 atomic uint64_t sequence slots (one per Xenon thread).
-  std::vector<std::uint8_t> ram(kPageCount * xmetal::memory::guest_page_size_4k, 0U);
+  std::vector<std::uint8_t> ram(kPageCount * xello::memory::guest_page_size_4k, 0U);
   auto* page_slots = reinterpret_cast<std::atomic<std::uint64_t>*>(ram.data());
-  constexpr std::size_t kU64PerPage = xmetal::memory::guest_page_size_4k / sizeof(std::uint64_t);
+  constexpr std::size_t kU64PerPage = xello::memory::guest_page_size_4k / sizeof(std::uint64_t);
 
   std::array<std::uint64_t, kPageCount * kThreadCount> observed_seq{};
   std::array<std::uint64_t, kPageCount * kThreadCount> expected_final_seq{};
@@ -97,17 +97,17 @@ TEST_CASE("DirtyTracker 6-thread concurrent STRB/SWPALB stress test has zero los
       }
       // Exercise FEAT_CRC32 page hashing concurrently as well.
       volatile std::uint32_t digest =
-          xmetal::memory::DirtyTracker::HashPage4K(ram.data() + (page * 4096U));
+          xello::memory::DirtyTracker::HashPage4K(ram.data() + (page * 4096U));
       (void)digest;
       total_consumed.fetch_add(1U, std::memory_order_relaxed);
     };
 
     while (!writers_done.load(std::memory_order_acquire)) {
-      tracker->ConsumeDirtyPagesInRange(0U, kPageCount * xmetal::memory::guest_page_size_4k,
+      tracker->ConsumeDirtyPagesInRange(0U, kPageCount * xello::memory::guest_page_size_4k,
                                         process_page);
     }
     // Final drain after all writers joined guarantees every last write is observed.
-    tracker->ConsumeDirtyPagesInRange(0U, kPageCount * xmetal::memory::guest_page_size_4k,
+    tracker->ConsumeDirtyPagesInRange(0U, kPageCount * xello::memory::guest_page_size_4k,
                                       process_page);
   });
 
@@ -151,7 +151,7 @@ TEST_CASE("FEAT_CRC32 HashPage4K matches RFC 3720 CRC32C and exceeds 8 GB/s thro
           "[memory][dirty][crc32]") {
   // Standard RFC 3720 / iSCSI CRC32C test vector: "123456789" -> 0xE3069283.
   constexpr std::array<char, 9> kRfcVector{'1', '2', '3', '4', '5', '6', '7', '8', '9'};
-  CHECK(xmetal::memory::DirtyTracker::HashBytes(kRfcVector.data(), kRfcVector.size()) ==
+  CHECK(xello::memory::DirtyTracker::HashBytes(kRfcVector.data(), kRfcVector.size()) ==
         0xE3069283U);
 
   // Verify HashPage4K matches HashBytes bit-for-bit and detects single-bit flips.
@@ -159,14 +159,14 @@ TEST_CASE("FEAT_CRC32 HashPage4K matches RFC 3720 CRC32C and exceeds 8 GB/s thro
   for (std::size_t i = 0U; i < page.size(); ++i) {
     page[i] = static_cast<std::uint8_t>((i * 131U + 17U) & 0xFFU);
   }
-  const std::uint32_t h_page = xmetal::memory::DirtyTracker::HashPage4K(page.data());
-  const std::uint32_t h_bytes = xmetal::memory::DirtyTracker::HashBytes(page.data(), page.size());
+  const std::uint32_t h_page = xello::memory::DirtyTracker::HashPage4K(page.data());
+  const std::uint32_t h_bytes = xello::memory::DirtyTracker::HashBytes(page.data(), page.size());
   CHECK(h_page == h_bytes);
 
   page[2047] ^= 0x01U;
-  CHECK(xmetal::memory::DirtyTracker::HashPage4K(page.data()) != h_page);
+  CHECK(xello::memory::DirtyTracker::HashPage4K(page.data()) != h_page);
   page[2047] ^= 0x01U;
-  CHECK(xmetal::memory::DirtyTracker::HashPage4K(page.data()) == h_page);
+  CHECK(xello::memory::DirtyTracker::HashPage4K(page.data()) == h_page);
 
   // Throughput benchmark: hash 256 MiB across a 256 KiB cache-warm buffer (64 x 4 KiB pages).
   constexpr std::size_t kBufferPages = 64U;
@@ -181,13 +181,13 @@ TEST_CASE("FEAT_CRC32 HashPage4K matches RFC 3720 CRC32C and exceeds 8 GB/s thro
   // Warmup pass.
   std::uint32_t sink = 0U;
   for (std::size_t p = 0U; p < kBufferPages; ++p) {
-    sink ^= xmetal::memory::DirtyTracker::HashPage4K(buffer.data() + (p * 4096U));
+    sink ^= xello::memory::DirtyTracker::HashPage4K(buffer.data() + (p * 4096U));
   }
 
   const auto start = std::chrono::steady_clock::now();
   for (std::size_t r = 0U; r < kRounds; ++r) {
     for (std::size_t p = 0U; p < kBufferPages; ++p) {
-      sink ^= xmetal::memory::DirtyTracker::HashPage4K(buffer.data() + (p * 4096U), sink);
+      sink ^= xello::memory::DirtyTracker::HashPage4K(buffer.data() + (p * 4096U), sink);
     }
   }
   const auto end = std::chrono::steady_clock::now();
@@ -199,7 +199,7 @@ TEST_CASE("FEAT_CRC32 HashPage4K matches RFC 3720 CRC32C and exceeds 8 GB/s thro
   CAPTURE(sink, elapsed_sec, gb_per_sec, us_per_page);
   CHECK(elapsed_sec > 0.0);
   CHECK(gb_per_sec > 0.0);
-#if !defined(XMETAL_DEBUG)
+#if !defined(XELLO_DEBUG)
   // Quantitative Phase 1 KPI (macos-arm64-profile / release): > 8 GB/s per core (< 0.5 us/page).
   CHECK(gb_per_sec > 8.0);
   CHECK(us_per_page < 0.5);
@@ -209,18 +209,18 @@ TEST_CASE("FEAT_CRC32 HashPage4K matches RFC 3720 CRC32C and exceeds 8 GB/s thro
 TEST_CASE("ShadowPageTable and DirtyTracker cover OOB, SMC clear, MarkAllDirty, and CRC32 tails",
           "[memory][dirty]") {
   // 1. ShadowPageTable: StoreAddress, OOB bounds, MarkTranslatedCode/ClearTranslatedCode, moved.
-  xmetal::memory::ShadowPageTable table;
-  CHECK(table.Load(xmetal::memory::virtual_page_count_4k).raw == 0U);
-  xmetal::memory::ShadowPageEntry custom{};
+  xello::memory::ShadowPageTable table;
+  CHECK(table.Load(xello::memory::virtual_page_count_4k).raw == 0U);
+  xello::memory::ShadowPageEntry custom{};
   custom.SetAllocated(true);
-  custom.SetAccess(xmetal::memory::PageAccess::kExecuteRead);
-  table.Store(xmetal::memory::virtual_page_count_4k, custom);  // OOB safe no-op
-  table.SetRange(xmetal::memory::virtual_page_count_4k, 4U, custom);
+  custom.SetAccess(xello::memory::PageAccess::kExecuteRead);
+  table.Store(xello::memory::virtual_page_count_4k, custom);  // OOB safe no-op
+  table.SetRange(xello::memory::virtual_page_count_4k, 4U, custom);
   table.SetRange(0U, 0U, custom);
 
   table.StoreAddress(0x82010000U, custom);
   CHECK(table.LoadAddress(0x82010000U) == custom);
-  CHECK(table.ComputeHostPage16KUnion(0x82010000U) == xmetal::memory::PageAccess::kReadOnly);
+  CHECK(table.ComputeHostPage16KUnion(0x82010000U) == xello::memory::PageAccess::kReadOnly);
   CHECK(table.HasMixedSubPageState(0x82010000U));
 
   // MarkTranslatedCode & ClearTranslatedCode (including size == 0 guards and multi-page span).
@@ -239,35 +239,35 @@ TEST_CASE("ShadowPageTable and DirtyTracker cover OOB, SMC clear, MarkAllDirty, 
   CHECK(table.LoadAddress(0x82010000U).CodeHash24() == 0U);
 
   // Moved-from ShadowPageTable safely returns defaults on all methods.
-  xmetal::memory::ShadowPageTable moved_to(std::move(table));
+  xello::memory::ShadowPageTable moved_to(std::move(table));
   CHECK(moved_to.LoadAddress(0x82010000U).IsAllocated());
   table.Clear();
   CHECK(table.Load(0U).raw == 0U);
   table.Store(0U, custom);
   table.SetRange(0U, 1U, custom);
-  CHECK(table.ComputeHostPage16KUnion(0U) == xmetal::memory::PageAccess::kNoAccess);
+  CHECK(table.ComputeHostPage16KUnion(0U) == xello::memory::PageAccess::kNoAccess);
   CHECK(!table.HasMixedSubPageState(0U));
   table.UpdateHostPage16KMixedFlags(0U);
   table.MarkTranslatedCode(0U, 0x1000U, 0x123U);
   table.ClearTranslatedCode(0U, 0x1000U);
 
   // 2. DirtyTracker: MarkAllDirty, relaxed/OOB paths, HasDirtyPagesInRange, zero-length guards.
-  auto tracker = std::make_unique<xmetal::memory::DirtyTracker>();
+  auto tracker = std::make_unique<xello::memory::DirtyTracker>();
   tracker->MarkAllDirty();
   CHECK(tracker->IsPageDirty(0U));
   CHECK(tracker->IsPageDirty(65536U));
-  CHECK(tracker->IsPageDirty(xmetal::memory::physical_page_count_4k - 1U));
+  CHECK(tracker->IsPageDirty(xello::memory::physical_page_count_4k - 1U));
   CHECK(tracker->HasDirtyPagesInRange(0x10000U, 0x4000U));
   tracker->ResetAllClean();
   CHECK(!tracker->HasDirtyPagesInRange(0x10000U, 0x4000U));
 
-  tracker->MarkPageDirty(xmetal::memory::physical_page_count_4k);
-  tracker->MarkPageDirtyRelaxed(xmetal::memory::physical_page_count_4k);
+  tracker->MarkPageDirty(xello::memory::physical_page_count_4k);
+  tracker->MarkPageDirtyRelaxed(xello::memory::physical_page_count_4k);
   tracker->MarkPageDirtyRelaxed(42U);
   CHECK(tracker->IsPageDirty(42U));
   CHECK(tracker->ConsumeDirtyPage(42U));
   CHECK(!tracker->ConsumeDirtyPage(42U));
-  CHECK(!tracker->ConsumeDirtyPage(xmetal::memory::physical_page_count_4k));
+  CHECK(!tracker->ConsumeDirtyPage(xello::memory::physical_page_count_4k));
 
   tracker->MarkPhysicalAddressDirty(0x00050000U);
   CHECK(tracker->HasDirtyPagesInRange(0x00050000U, 0x1000U));
@@ -291,15 +291,15 @@ TEST_CASE("ShadowPageTable and DirtyTracker cover OOB, SMC clear, MarkAllDirty, 
     return ~crc;
   };
 
-  CHECK(xmetal::memory::DirtyTracker::HashBytes(nullptr, 16U, 0x12345678U) == 0x12345678U);
-  CHECK(xmetal::memory::DirtyTracker::HashPage4K(nullptr, 0xABCDEF01U) == 0xABCDEF01U);
+  CHECK(xello::memory::DirtyTracker::HashBytes(nullptr, 16U, 0x12345678U) == 0x12345678U);
+  CHECK(xello::memory::DirtyTracker::HashPage4K(nullptr, 0xABCDEF01U) == 0xABCDEF01U);
 
   std::array<std::uint8_t, 80> sample{};
   for (std::size_t i = 0U; i < sample.size(); ++i) {
     sample[i] = static_cast<std::uint8_t>((i * 53U + 19U) & 0xFFU);
   }
   for (std::size_t len = 0U; len < sample.size(); ++len) {
-    const std::uint32_t hw = xmetal::memory::DirtyTracker::HashBytes(sample.data(), len, 0U);
+    const std::uint32_t hw = xello::memory::DirtyTracker::HashBytes(sample.data(), len, 0U);
     const std::uint32_t sw = software_crc32c(sample.data(), len, 0U);
     REQUIRE(hw == sw);
   }

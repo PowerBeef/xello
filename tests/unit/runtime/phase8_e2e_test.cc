@@ -1,20 +1,20 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/base/bit_ops.h"
-#include "xmetal/base/cvar.h"
-#include "xmetal/base/endian.h"
-#include "xmetal/bridge/xmetal_bridge.h"
-#include "xmetal/cpu/a64/a64_backend.h"
-#include "xmetal/cpu/aot/aot_cache_manager.h"
-#include "xmetal/cpu/hir/hir_builder.h"
-#include "xmetal/cpu/ppc/ppc_context.h"
-#include "xmetal/gpu/metal4/metalfx_presenter.h"
-#include "xmetal/gpu/metal4/pipeline_cache.h"
-#include "xmetal/kernel/xex_headers.h"
-#include "xmetal/memory/memory.h"
-#include "xmetal/runtime/emulator.h"
-#include "xmetal/runtime/telemetry.h"
+#include "xello/base/bit_ops.h"
+#include "xello/base/cvar.h"
+#include "xello/base/endian.h"
+#include "xello/bridge/xello_bridge.h"
+#include "xello/cpu/a64/a64_backend.h"
+#include "xello/cpu/aot/aot_cache_manager.h"
+#include "xello/cpu/hir/hir_builder.h"
+#include "xello/cpu/ppc/ppc_context.h"
+#include "xello/gpu/metal4/metalfx_presenter.h"
+#include "xello/gpu/metal4/pipeline_cache.h"
+#include "xello/kernel/xex_headers.h"
+#include "xello/memory/memory.h"
+#include "xello/runtime/emulator.h"
+#include "xello/runtime/telemetry.h"
 
 #include <algorithm>
 #include <array>
@@ -31,11 +31,11 @@
 namespace {
 
 namespace fs = std::filesystem;
-using xmetal::base::AlignUp;
-using xmetal::base::StoreBigEndian;
-using xmetal::base::StoreLittleEndian;
-using namespace xmetal::kernel;
-using namespace xmetal::runtime;
+using xello::base::AlignUp;
+using xello::base::StoreBigEndian;
+using xello::base::StoreLittleEndian;
+using namespace xello::kernel;
+using namespace xello::runtime;
 
 // Minimal big-endian PPC64 encoders for a synthetic Phase 8 E2E XEX2 title.
 [[nodiscard]] constexpr std::uint32_t PpcAddi(std::uint32_t rd, std::uint32_t ra,
@@ -100,7 +100,7 @@ class ScopedTempDir {
     const auto stamp =
         static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
     path_ = fs::temp_directory_path() /
-            ("xmetal_phase8_e2e_" + std::string(tag) + "_" + std::to_string(stamp));
+            ("xello_phase8_e2e_" + std::string(tag) + "_" + std::to_string(stamp));
     fs::create_directories(path_);
   }
   ~ScopedTempDir() {
@@ -308,12 +308,12 @@ TEST_CASE("Phase 8 E2E: Emulator cold->warm Tier-2 AOT cache lifecycle and SMC i
     REQUIRE(emu.aot_cache()->profiler().LookupFunctionEnd(k_main_va) > k_main_va);
     REQUIRE(emu.aot_cache()->profiler().LookupFunctionEnd(k_helper_va) > k_helper_va);
 
-    REQUIRE(emu.aot_cache()->EnqueueCandidate(xmetal::cpu::aot::HotFunctionCandidate{
+    REQUIRE(emu.aot_cache()->EnqueueCandidate(xello::cpu::aot::HotFunctionCandidate{
         .guest_addr = k_main_va,
         .guest_end_addr = emu.aot_cache()->profiler().LookupFunctionEnd(k_main_va),
         .execution_count = 100U,
     }));
-    REQUIRE(emu.aot_cache()->EnqueueCandidate(xmetal::cpu::aot::HotFunctionCandidate{
+    REQUIRE(emu.aot_cache()->EnqueueCandidate(xello::cpu::aot::HotFunctionCandidate{
         .guest_addr = k_helper_va,
         .guest_end_addr = emu.aot_cache()->profiler().LookupFunctionEnd(k_helper_va),
         .execution_count = 100U,
@@ -321,21 +321,21 @@ TEST_CASE("Phase 8 E2E: Emulator cold->warm Tier-2 AOT cache lifecycle and SMC i
     emu.aot_cache()->WaitForBackgroundIdle();
     REQUIRE(emu.aot_cache()->Stats().background_compiled_functions >= 2U);
 
-    // Shutdown() atomically flushes the .xmaot archive to disk with zero leaks.
+    // Shutdown() atomically flushes the .xlaot archive to disk with zero leaks.
     emu.Shutdown();
   }
 
-  // Verify content-addressed .xmaot file exists on disk.
-  std::size_t xmaot_files = 0U;
+  // Verify content-addressed .xlaot file exists on disk.
+  std::size_t xlaot_files = 0U;
   for (const auto& entry : fs::directory_iterator(tmp.path())) {
-    if (entry.path().extension() == ".xmaot") {
-      ++xmaot_files;
+    if (entry.path().extension() == ".xlaot") {
+      ++xlaot_files;
       REQUIRE(fs::file_size(entry.path()) > 0U);
     }
   }
-  REQUIRE(xmaot_files == 1U);
+  REQUIRE(xlaot_files == 1U);
 
-  // 2. Warm boot on a fresh Emulator: loads .xmaot in 1 W^X toggle, executes with 0 gameplay W^X!
+  // 2. Warm boot on a fresh Emulator: loads .xlaot in 1 W^X toggle, executes with 0 gameplay W^X!
   {
     Emulator warm_emu;
     EmulatorConfig cfg{};
@@ -386,21 +386,21 @@ TEST_CASE("Phase 8 E2E: TelemetrySnapshot Phase 8 JSON/summary formatting & pres
   cfg.enable_audio_pump = false;
   REQUIRE(emu.Initialize(cfg));
 
-  emu.SetUpscalerMode(xmetal::gpu::metal4::UpscalerMode::kTemporal);
+  emu.SetUpscalerMode(xello::gpu::metal4::UpscalerMode::kTemporal);
   emu.SetFrameInterpolationEnabled(true);
   emu.SetHdrEdrEnabled(false);
   emu.SetTargetFps(60U);
   REQUIRE(emu.AttachPresentationLayer(nullptr));
   REQUIRE_FALSE(emu.HasAttachedPresentationLayer());
 
-  REQUIRE(emu.GetUpscalerMode() == xmetal::gpu::metal4::UpscalerMode::kTemporal);
+  REQUIRE(emu.GetUpscalerMode() == xello::gpu::metal4::UpscalerMode::kTemporal);
   REQUIRE(emu.IsFrameInterpolationEnabled());
   REQUIRE_FALSE(emu.IsHdrEdrEnabled());
   REQUIRE(emu.GetTargetFps() == 60U);
 
   const TelemetrySnapshot snap = emu.CaptureTelemetry();
   REQUIRE(snap.upscaler_mode ==
-          static_cast<std::uint8_t>(xmetal::gpu::metal4::UpscalerMode::kTemporal));
+          static_cast<std::uint8_t>(xello::gpu::metal4::UpscalerMode::kTemporal));
   REQUIRE(snap.frame_interpolation_enabled);
   REQUIRE_FALSE(snap.hdr_edr_enabled);
   REQUIRE(snap.target_fps == 60U);
@@ -423,78 +423,78 @@ TEST_CASE("Phase 8 E2E: TelemetrySnapshot Phase 8 JSON/summary formatting & pres
   emu.Shutdown();
 }
 
-TEST_CASE("Phase 8 E2E: XMetalBridge C99 performance telemetry, settings & null/range guards",
+TEST_CASE("Phase 8 E2E: XelloBridge C99 performance telemetry, settings & null/range guards",
           "[runtime][bridge][phase8]") {
   // Null/invalid-argument guard coverage.
-  XMetalPerformanceTelemetry perf{};
-  CHECK(xmetal_engine_get_performance_telemetry(nullptr, &perf) != 0);
-  CHECK(xmetal_engine_set_upscaler_mode(nullptr, XMETAL_UPSCALER_MODE_SPATIAL) != 0);
-  CHECK(xmetal_engine_set_frame_interpolation(nullptr, 1U) != 0);
-  CHECK(xmetal_engine_set_hdr_edr(nullptr, 1U) != 0);
-  CHECK(xmetal_engine_set_target_fps(nullptr, 120U) != 0);
-  CHECK(xmetal_engine_attach_metal_layer(nullptr, nullptr) != 0);
-  CHECK(xmetal_engine_detach_metal_layer(nullptr) != 0);
+  XelloPerformanceTelemetry perf{};
+  CHECK(xello_engine_get_performance_telemetry(nullptr, &perf) != 0);
+  CHECK(xello_engine_set_upscaler_mode(nullptr, XELLO_UPSCALER_MODE_SPATIAL) != 0);
+  CHECK(xello_engine_set_frame_interpolation(nullptr, 1U) != 0);
+  CHECK(xello_engine_set_hdr_edr(nullptr, 1U) != 0);
+  CHECK(xello_engine_set_target_fps(nullptr, 120U) != 0);
+  CHECK(xello_engine_attach_metal_layer(nullptr, nullptr) != 0);
+  CHECK(xello_engine_detach_metal_layer(nullptr) != 0);
 
-  XMetalEngine* engine = xmetal_engine_create();
+  XelloEngine* engine = xello_engine_create();
   REQUIRE(engine != nullptr);
 
-  CHECK(xmetal_engine_get_performance_telemetry(engine, nullptr) != 0);
-  REQUIRE(xmetal_engine_get_performance_telemetry(engine, &perf) == 0);
+  CHECK(xello_engine_get_performance_telemetry(engine, nullptr) != 0);
+  REQUIRE(xello_engine_get_performance_telemetry(engine, &perf) == 0);
   CHECK(perf.aot_enabled == 1U);
   CHECK(perf.aot_gameplay_wx_toggles == 0U);
   CHECK(perf.target_fps == 120U);
 
   // Exercise all valid upscaler modes + reject invalid enum value.
-  REQUIRE(xmetal_engine_set_upscaler_mode(engine, XMETAL_UPSCALER_MODE_NONE) == 0);
-  REQUIRE(xmetal_engine_get_performance_telemetry(engine, &perf) == 0);
-  CHECK(perf.upscaler_mode == static_cast<uint8_t>(XMETAL_UPSCALER_MODE_NONE));
+  REQUIRE(xello_engine_set_upscaler_mode(engine, XELLO_UPSCALER_MODE_NONE) == 0);
+  REQUIRE(xello_engine_get_performance_telemetry(engine, &perf) == 0);
+  CHECK(perf.upscaler_mode == static_cast<uint8_t>(XELLO_UPSCALER_MODE_NONE));
 
-  REQUIRE(xmetal_engine_set_upscaler_mode(engine, XMETAL_UPSCALER_MODE_TEMPORAL) == 0);
-  REQUIRE(xmetal_engine_get_performance_telemetry(engine, &perf) == 0);
-  CHECK(perf.upscaler_mode == static_cast<uint8_t>(XMETAL_UPSCALER_MODE_TEMPORAL));
+  REQUIRE(xello_engine_set_upscaler_mode(engine, XELLO_UPSCALER_MODE_TEMPORAL) == 0);
+  REQUIRE(xello_engine_get_performance_telemetry(engine, &perf) == 0);
+  CHECK(perf.upscaler_mode == static_cast<uint8_t>(XELLO_UPSCALER_MODE_TEMPORAL));
 
-  REQUIRE(xmetal_engine_set_upscaler_mode(engine, XMETAL_UPSCALER_MODE_SPATIAL) == 0);
-  REQUIRE(xmetal_engine_get_performance_telemetry(engine, &perf) == 0);
-  CHECK(perf.upscaler_mode == static_cast<uint8_t>(XMETAL_UPSCALER_MODE_SPATIAL));
+  REQUIRE(xello_engine_set_upscaler_mode(engine, XELLO_UPSCALER_MODE_SPATIAL) == 0);
+  REQUIRE(xello_engine_get_performance_telemetry(engine, &perf) == 0);
+  CHECK(perf.upscaler_mode == static_cast<uint8_t>(XELLO_UPSCALER_MODE_SPATIAL));
 
-  CHECK(xmetal_engine_set_upscaler_mode(engine, static_cast<XMetalUpscalerMode>(99)) != 0);
+  CHECK(xello_engine_set_upscaler_mode(engine, static_cast<XelloUpscalerMode>(99)) != 0);
 
   // Frame interpolation, HDR/EDR, target FPS (including 0 uncapped and >240 rejection).
-  REQUIRE(xmetal_engine_set_frame_interpolation(engine, 1U) == 0);
-  REQUIRE(xmetal_engine_set_hdr_edr(engine, 0U) == 0);
-  REQUIRE(xmetal_engine_set_target_fps(engine, 60U) == 0);
-  REQUIRE(xmetal_engine_get_performance_telemetry(engine, &perf) == 0);
+  REQUIRE(xello_engine_set_frame_interpolation(engine, 1U) == 0);
+  REQUIRE(xello_engine_set_hdr_edr(engine, 0U) == 0);
+  REQUIRE(xello_engine_set_target_fps(engine, 60U) == 0);
+  REQUIRE(xello_engine_get_performance_telemetry(engine, &perf) == 0);
   CHECK(perf.frame_interpolation_enabled == 1U);
   CHECK(perf.hdr_edr_enabled == 0U);
   CHECK(perf.target_fps == 60U);
 
-  REQUIRE(xmetal_engine_set_frame_interpolation(engine, 0U) == 0);
-  REQUIRE(xmetal_engine_set_hdr_edr(engine, 1U) == 0);
-  REQUIRE(xmetal_engine_set_target_fps(engine, 0U) == 0);
-  REQUIRE(xmetal_engine_get_performance_telemetry(engine, &perf) == 0);
+  REQUIRE(xello_engine_set_frame_interpolation(engine, 0U) == 0);
+  REQUIRE(xello_engine_set_hdr_edr(engine, 1U) == 0);
+  REQUIRE(xello_engine_set_target_fps(engine, 0U) == 0);
+  REQUIRE(xello_engine_get_performance_telemetry(engine, &perf) == 0);
   CHECK(perf.frame_interpolation_enabled == 0U);
   CHECK(perf.hdr_edr_enabled == 1U);
   CHECK(perf.target_fps == 0U);
 
-  CHECK(xmetal_engine_set_target_fps(engine, 241U) != 0);
-  CHECK(xmetal_engine_set_target_fps(engine, 120U) == 0);
+  CHECK(xello_engine_set_target_fps(engine, 241U) != 0);
+  CHECK(xello_engine_set_target_fps(engine, 120U) == 0);
 
   // Headless attach (nullptr CAMetalLayer) and detach must succeed cleanly.
-  REQUIRE(xmetal_engine_attach_metal_layer(engine, nullptr) == 0);
-  REQUIRE(xmetal_engine_get_performance_telemetry(engine, &perf) == 0);
+  REQUIRE(xello_engine_attach_metal_layer(engine, nullptr) == 0);
+  REQUIRE(xello_engine_get_performance_telemetry(engine, &perf) == 0);
   CHECK(perf.layer_attached == 0U);
-  REQUIRE(xmetal_engine_detach_metal_layer(engine) == 0);
+  REQUIRE(xello_engine_detach_metal_layer(engine) == 0);
 
-  xmetal_engine_destroy(engine);
+  xello_engine_destroy(engine);
 }
 
 TEST_CASE("Phase 8 regression: Tier-1 A64 64-bit dynamic kSha with spilled src1 is bit-exact",
           "[a64][phase8]") {
-  using namespace xmetal::cpu::a64;
-  using namespace xmetal::cpu::hir;
-  using namespace xmetal::cpu::ppc;
+  using namespace xello::cpu::a64;
+  using namespace xello::cpu::hir;
+  using namespace xello::cpu::ppc;
 
-  xmetal::memory::Memory mem;
+  xello::memory::Memory mem;
   REQUIRE(mem.Initialize());
   A64Backend backend;
   A64BackendConfig cfg{};

@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
-# Copyright (c) 2026 X-Metal Contributors
+# Copyright (c) 2026 Xello Contributors
 # SPDX-License-Identifier: BSD-3-Clause
 #
-# Xcode Pre-Build bridge for the X-Metal C++23 CMake/Ninja core.
+# Xcode Pre-Build bridge for the Xello C++23 CMake/Ninja core.
 # Normalizes Xcode ${CONFIGURATION} (Debug|Profile|Release) -> lowercase preset,
 # builds all 15 static libraries + permissive static third_party deps, merges
-# them via libtool -static into build/macos-arm64-<cfg>/lib/libxmetal_core.a,
+# them via libtool -static into build/macos-arm64-<cfg>/lib/libxello_core.a,
 # and stages embedded LGPL-2.1 .dylibs (libmspack Phase 1+, ffmpeg-xma Phase 6+)
 # into build/xcode_staged/ for Xcode's native Embed Frameworks (CodeSignOnCopy)
-# phase. LGPL .dylibs are NEVER merged into libxmetal_core.a.
+# phase. LGPL .dylibs are NEVER merged into libxello_core.a.
 #
 # Fast no-op path: exits in milliseconds when Ninja reports no work to do,
-# libxmetal_core.a is up to date, and staged LGPL .dylibs match the active config.
+# libxello_core.a is up to date, and staged LGPL .dylibs match the active config.
 
 set -euo pipefail
 
@@ -36,7 +36,7 @@ esac
 PRESET="macos-arm64-${CFG_LOWER}"
 BUILD_DIR="${REPO_ROOT}/build/${PRESET}"
 LIB_DIR="${BUILD_DIR}/lib"
-OUT_LIB="${LIB_DIR}/libxmetal_core.a"
+OUT_LIB="${LIB_DIR}/libxello_core.a"
 STAGE_DIR="${REPO_ROOT}/build/xcode_staged"
 
 export CLANG_MODULE_CACHE_PATH="${CLANG_MODULE_CACHE_PATH:-/tmp/clang-module-cache}"
@@ -44,7 +44,7 @@ mkdir -p "${CLANG_MODULE_CACHE_PATH}" "${LIB_DIR}" "${STAGE_DIR}"
 
 collect_input_archives() {
   find "${LIB_DIR}" -maxdepth 1 -type f -name '*.a' \
-    ! -name 'libxmetal_core.a' \
+    ! -name 'libxello_core.a' \
     ! -name '*Catch2*' \
     ! -name '*catch2*' \
     ! -name '*mspack*' \
@@ -97,7 +97,7 @@ if [[ -f "${BUILD_DIR}/build.ninja" \
    && -f "${LIB_DIR}/libavutil.dylib" \
    && -f "${LIB_DIR}/libavcodec.dylib" ]]; then
   if command -v ninja >/dev/null 2>&1; then
-    NINJA_DRY="$(ninja -C "${BUILD_DIR}" -n xmetal-bridge mspack ffmpeg_xma_build 2>/dev/null || true)"
+    NINJA_DRY="$(ninja -C "${BUILD_DIR}" -n xello-bridge mspack ffmpeg_xma_build 2>/dev/null || true)"
     if [[ "${NINJA_DRY}" == *"ninja: no work to do."* ]]; then
       INPUT_ARCHIVES=()
       while IFS= read -r a; do
@@ -117,8 +117,8 @@ if [[ ! -f "${BUILD_DIR}/build.ninja" ]]; then
   cmake --preset "${PRESET}"
 fi
 
-echo "[build_core_for_xcode] Building xmetal-bridge, mspack, and ffmpeg_xma_build (${PRESET})..."
-cmake --build --preset "${PRESET}" --target xmetal-bridge mspack ffmpeg_xma_build
+echo "[build_core_for_xcode] Building xello-bridge, mspack, and ffmpeg_xma_build (${PRESET})..."
+cmake --build --preset "${PRESET}" --target xello-bridge mspack ffmpeg_xma_build
 
 INPUT_ARCHIVES=()
 while IFS= read -r a; do

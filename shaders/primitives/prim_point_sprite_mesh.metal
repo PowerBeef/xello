@@ -1,4 +1,4 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 //
 // Metal 4.1 (MTLLanguageVersion4_1, MTLMathModeSafe) Object + Mesh Shader Pipeline
@@ -7,7 +7,7 @@
 // into a 2-triangle screen-aligned quad with exact [0..1] screen-space sprite UVs.
 //
 // Self-contained (only #include <metal_stdlib>) so it compiles identically offline
-// into XMetalShaders.metallib and online via MTL4Compiler.
+// into XelloShaders.metallib and online via MTL4Compiler.
 // Host-side parameter/payload structs are mirrored in shaders/primitives/prim_mesh_types.h.
 
 #include <metal_stdlib>

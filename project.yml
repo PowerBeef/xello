@@ -1,9 +1,9 @@
-# Copyright (c) 2026 X-Metal Contributors
+# Copyright (c) 2026 Xello Contributors
 # SPDX-License-Identifier: BSD-3-Clause
 
-name: X-Metal
+name: Xello
 options:
-  bundleIdPrefix: com.xmetal
+  bundleIdPrefix: com.xello
   deploymentTarget:
     macOS: "27.0"
   xcodeVersion: "27.2"
@@ -35,13 +35,13 @@ settings:
     ENABLE_HARDENED_RUNTIME: YES
   configs:
     Debug:
-      XMETAL_CMAKE_PRESET: macos-arm64-debug
+      XELLO_CMAKE_PRESET: macos-arm64-debug
       DEBUG_INFORMATION_FORMAT: dwarf
       GCC_OPTIMIZATION_LEVEL: 0
       SWIFT_OPTIMIZATION_LEVEL: -Onone
       ENABLE_TESTABILITY: YES
     Profile:
-      XMETAL_CMAKE_PRESET: macos-arm64-profile
+      XELLO_CMAKE_PRESET: macos-arm64-profile
       DEBUG_INFORMATION_FORMAT: dwarf-with-dsym
       GCC_OPTIMIZATION_LEVEL: 2
       SWIFT_OPTIMIZATION_LEVEL: -O
@@ -52,46 +52,46 @@ settings:
         - "$(inherited)"
         - "-fno-omit-frame-pointer"
     Release:
-      XMETAL_CMAKE_PRESET: macos-arm64-release
+      XELLO_CMAKE_PRESET: macos-arm64-release
       DEBUG_INFORMATION_FORMAT: dwarf-with-dsym
       GCC_OPTIMIZATION_LEVEL: 3
       SWIFT_OPTIMIZATION_LEVEL: -O
       LLVM_LTO: YES_THIN
 
 targets:
-  XMetalApp:
+  XelloApp:
     type: application
     platform: macOS
     sources:
       - path: app
         excludes:
           - "Info.plist"
-          - "XMetal.entitlements"
+          - "Xello.entitlements"
           - "Signing.xcconfig"
       - path: shaders
         includes:
           - "**/*.metal"
     preBuildScripts:
-      - name: "Build X-Metal C++23 Core (CMake/Ninja + libtool merge + LGPL dylib staging)"
+      - name: "Build Xello C++23 Core (CMake/Ninja + libtool merge + LGPL dylib staging)"
         script: "\"${SRCROOT}/scripts/build_core_for_xcode.sh\" \"${CONFIGURATION}\""
         inputFileLists:
-          - "$(SRCROOT)/build/xmetal_core_inputs.xcfilelist"
+          - "$(SRCROOT)/build/xello_core_inputs.xcfilelist"
         outputFileLists:
-          - "$(SRCROOT)/build/xmetal_core_outputs.xcfilelist"
+          - "$(SRCROOT)/build/xello_core_outputs.xcfilelist"
         basedOnDependencyAnalysis: true
     settings:
       base:
         INFOPLIST_FILE: app/Info.plist
-        CODE_SIGN_ENTITLEMENTS: app/XMetal.entitlements
-        PRODUCT_BUNDLE_IDENTIFIER: com.xmetal.emulator
-        PRODUCT_NAME: X-Metal
-        PRODUCT_MODULE_NAME: XMetalApp
+        CODE_SIGN_ENTITLEMENTS: app/Xello.entitlements
+        PRODUCT_BUNDLE_IDENTIFIER: com.xello.emulator
+        PRODUCT_NAME: Xello
+        PRODUCT_MODULE_NAME: XelloApp
         ASSETCATALOG_COMPILER_APPICON_NAME: ""
-        METAL_LIBRARY_FILE_BASE: XMetalShaders
+        METAL_LIBRARY_FILE_BASE: XelloShaders
         MTL_ENABLE_DEBUG_INFO: INCLUDE_SOURCE
         SWIFT_INCLUDE_PATHS:
           - "$(inherited)"
-          - "$(SRCROOT)/include/xmetal/bridge"
+          - "$(SRCROOT)/include/xello/bridge"
         HEADER_SEARCH_PATHS:
           - "$(inherited)"
           - "$(SRCROOT)/include"
@@ -100,7 +100,7 @@ targets:
           - "@executable_path/../Frameworks"
         OTHER_LDFLAGS:
           - "$(inherited)"
-          - "-lxmetal_core"
+          - "-lxello_core"
           - "-lmspack"
           - "-lavcodec"
           - "-lavutil"
@@ -142,40 +142,40 @@ targets:
       - sdk: CoreHaptics.framework
       - sdk: UniformTypeIdentifiers.framework
 
-  XMetalAppTests:
+  XelloAppTests:
     type: bundle.unit-test
     platform: macOS
     sources:
       - path: tests/integration
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.xmetal.emulator.tests
+        PRODUCT_BUNDLE_IDENTIFIER: com.xello.emulator.tests
         GENERATE_INFOPLIST_FILE: YES
         CODE_SIGN_ENTITLEMENTS: ""
-        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/X-Metal.app/Contents/MacOS/X-Metal"
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Xello.app/Contents/MacOS/Xello"
         BUNDLE_LOADER: "$(TEST_HOST)"
         SWIFT_INCLUDE_PATHS:
           - "$(inherited)"
-          - "$(SRCROOT)/include/xmetal/bridge"
+          - "$(SRCROOT)/include/xello/bridge"
         HEADER_SEARCH_PATHS:
           - "$(inherited)"
           - "$(SRCROOT)/include"
     dependencies:
-      - target: XMetalApp
+      - target: XelloApp
 
 schemes:
-  XMetalApp:
+  XelloApp:
     build:
       targets:
-        XMetalApp: all
-        XMetalAppTests: [test]
+        XelloApp: all
+        XelloAppTests: [test]
     run:
       config: Debug
     test:
       config: Debug
       gatherCoverageData: true
       targets:
-        - XMetalAppTests
+        - XelloAppTests
     profile:
       config: Profile
     archive:

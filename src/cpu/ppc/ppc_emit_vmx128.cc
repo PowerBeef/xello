@@ -1,20 +1,20 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/cpu/hir/hir_builder.h"
-#include "xmetal/cpu/hir/hir_types.h"
-#include "xmetal/cpu/ppc/ppc_opcode.h"
+#include "xello/cpu/hir/hir_builder.h"
+#include "xello/cpu/hir/hir_types.h"
+#include "xello/cpu/ppc/ppc_opcode.h"
 
 #include "ppc_emit_internal.h"
 
 #include <array>
 #include <cstdint>
 
-namespace xmetal::cpu::ppc::detail {
+namespace xello::cpu::ppc::detail {
 
 namespace {
 
-// Under X-Metal's Xenia-compatible REV32 Vec128 storage layout:
+// Under Xello's Xenia-compatible REV32 Vec128 storage layout:
 //   - 32-bit words [0..3] sit directly at host u32[0..3] / f32[0..3] (X, Y, Z, W).
 //   - PPC 16-bit halfword `h` sits at host halfword `h ^ 1`.
 //   - PPC 8-bit byte `p` sits at host byte `p ^ 3`.
@@ -1441,4 +1441,4 @@ bool EmitVmx128Instruction(PpcEmitContext& ctx, const DecodedInstr& instr) {
   }
 }
 
-}  // namespace xmetal::cpu::ppc::detail
+}  // namespace xello::cpu::ppc::detail

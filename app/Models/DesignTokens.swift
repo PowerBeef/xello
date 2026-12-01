@@ -1,10 +1,10 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
 import AppKit
 import SwiftUI
 
-/// Normative accessibility identifiers shared between XMetalApp (Wave 9B) and automated GUI QA (Wave 9C).
+/// Normative accessibility identifiers shared between XelloApp (Wave 9B) and automated GUI QA (Wave 9C).
 /// Every string here is verbatim from docs/DESIGN.md.
 nonisolated enum AccessibilityID {
   // MARK: - 20 Mandatory Core Identifiers

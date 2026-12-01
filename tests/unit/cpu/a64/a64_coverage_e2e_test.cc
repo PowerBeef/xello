@@ -1,13 +1,13 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/cpu/a64/a64_backend.h"
-#include "xmetal/cpu/a64/a64_code_cache.h"
-#include "xmetal/cpu/a64/a64_cpu_features.h"
-#include "xmetal/cpu/hir/hir_builder.h"
-#include "xmetal/cpu/ppc/ppc_context.h"
-#include "xmetal/cpu/ppc/ppc_frontend.h"
-#include "xmetal/memory/memory.h"
+#include "xello/cpu/a64/a64_backend.h"
+#include "xello/cpu/a64/a64_code_cache.h"
+#include "xello/cpu/a64/a64_cpu_features.h"
+#include "xello/cpu/hir/hir_builder.h"
+#include "xello/cpu/ppc/ppc_context.h"
+#include "xello/cpu/ppc/ppc_frontend.h"
+#include "xello/memory/memory.h"
 
 #include <array>
 #include <bit>
@@ -19,10 +19,10 @@
 
 namespace {
 
-using namespace xmetal::cpu::a64;
-using namespace xmetal::cpu::hir;
-using namespace xmetal::cpu::ppc;
-using namespace xmetal::memory;
+using namespace xello::cpu::a64;
+using namespace xello::cpu::hir;
+using namespace xello::cpu::ppc;
+using namespace xello::memory;
 
 // Minimal PPC64 big-endian instruction encoders for end-to-end PPC -> HIR -> A64 MAP_JIT tests.
 [[nodiscard]] constexpr std::uint32_t PpcAddi(std::uint32_t rt, std::uint32_t ra,
@@ -377,7 +377,7 @@ TEST_CASE("A64 exhaustive width, lane, pack/unpack, 64-bit atomic, and trap cove
   float f1_v = 4.0F;
   std::memcpy(&ctx.f[0], &f0_v, sizeof(float));
   std::memcpy(&ctx.f[1], &f1_v, sizeof(float));
-  const auto init_v = xmetal::cpu::hir::Vec128::FromU32(1U, 2U, 3U, 4U);
+  const auto init_v = xello::cpu::hir::Vec128::FromU32(1U, 2U, 3U, 4U);
   std::memcpy(&ctx.v[0], &init_v, 16U);
   std::memcpy(&ctx.v[1], &init_v, 16U);
 
@@ -648,7 +648,7 @@ TEST_CASE("A64 exhaustive ALU, Convert/Round, Float32, and NEON lane matrix", "[
     ctx.f[2] = 9.5;
     ctx.f[3] = 2.5;
     const auto va =
-        xmetal::cpu::hir::Vec128::FromU32(0x11223344U, 0x55667788U, 0x99AABBCCU, 0xDDEEFF00U);
+        xello::cpu::hir::Vec128::FromU32(0x11223344U, 0x55667788U, 0x99AABBCCU, 0xDDEEFF00U);
     std::memcpy(&ctx.v[0], &va, 16U);
     std::memcpy(&ctx.v[1], &va, 16U);
 
@@ -674,7 +674,7 @@ TEST_CASE("A64 exhaustive ALU, Convert/Round, Float32, and NEON lane matrix", "[
     auto* sf64 = b.LoadContext(static_cast<std::uint32_t>(OffsetOfFpr(1U)), TypeName::kFloat64);
 
     auto* vc = b.VecLoadConst(
-        xmetal::cpu::hir::Vec128::FromU32(0xFFFFFFFFU, 0x00000000U, 0xFFFFFFFFU, 0x00000000U));
+        xello::cpu::hir::Vec128::FromU32(0xFFFFFFFFU, 0x00000000U, 0xFFFFFFFFU, 0x00000000U));
     auto* vand = b.VecAnd(v0, vc);
     auto* vsel = b.VecSelect(vc, v0, v1);
 
@@ -760,9 +760,9 @@ TEST_CASE("A64 exhaustive ALU, Convert/Round, Float32, and NEON lane matrix", "[
     std::memcpy(&ctx.f[0], &s0, sizeof(float));
     ctx.f[1] = 2.5;
     const auto va =
-        xmetal::cpu::hir::Vec128::FromU32(0x11111111U, 0x22222222U, 0x33333333U, 0x88888888U);
+        xello::cpu::hir::Vec128::FromU32(0x11111111U, 0x22222222U, 0x33333333U, 0x88888888U);
     const auto vb =
-        xmetal::cpu::hir::Vec128::FromU32(0xAAAAAAA0U, 0xBBBBBBB0U, 0xCCCCCCC0U, 0xDDDDDDD0U);
+        xello::cpu::hir::Vec128::FromU32(0xAAAAAAA0U, 0xBBBBBBB0U, 0xCCCCCCC0U, 0xDDDDDDD0U);
     std::memcpy(&ctx.v[0], &va, 16U);
     std::memcpy(&ctx.v[1], &vb, 16U);
 

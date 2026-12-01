@@ -1,7 +1,7 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/vfs/xcontent_device.h"
+#include "xello/vfs/xcontent_device.h"
 
 #include "gdfx_parser.h"
 #include "vfs_util.h"
@@ -15,7 +15,7 @@
 #include <unistd.h>
 #include <utility>
 
-namespace xmetal::vfs {
+namespace xello::vfs {
 
 namespace {
 
@@ -472,4 +472,4 @@ VfsStatus XContentContainerDevice::ReadLogical(std::uint64_t logical_offset,
   return VfsStatus::kSuccess;
 }
 
-}  // namespace xmetal::vfs
+}  // namespace xello::vfs

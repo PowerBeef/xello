@@ -1,9 +1,9 @@
-# Copyright (c) 2026 X-Metal Contributors
+# Copyright (c) 2026 Xello Contributors
 # SPDX-License-Identifier: BSD-3-Clause
 #
-# Per-module unit & E2E tests for xmetal-gpu-metal4.
+# Per-module unit & E2E tests for xello-gpu-metal4.
 
-target_sources(xmetal-tests PRIVATE
+target_sources(xello-tests PRIVATE
   edram_rov_test.mm
   edram_texture_test.mm
   mesh_pipeline_test.mm
@@ -13,6 +13,6 @@ target_sources(xmetal-tests PRIVATE
   shader_archive_test.mm
 )
 
-target_include_directories(xmetal-tests PRIVATE
+target_include_directories(xello-tests PRIVATE
   ${PROJECT_SOURCE_DIR}/shaders
 )

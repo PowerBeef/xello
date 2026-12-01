@@ -1,10 +1,10 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
 #pragma once
 
-#include "xmetal/vfs/vfs_entry.h"
-#include "xmetal/vfs/vfs_file.h"
+#include "xello/vfs/vfs_entry.h"
+#include "xello/vfs/vfs_file.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -15,7 +15,7 @@
 #include <string_view>
 #include <vector>
 
-namespace xmetal::vfs::detail {
+namespace xello::vfs::detail {
 
 inline constexpr std::uint64_t kGdfxSectorSize = 2048ULL;
 inline constexpr std::uint64_t kGdfxVolumeDescriptorSector = 32ULL;
@@ -62,4 +62,4 @@ using GdfxReadExactFn = std::function<bool(std::uint64_t offset, std::span<std::
                                       const GdfxVolumeDescriptor& descriptor,
                                       std::unique_ptr<GdfxNode>* out_root);
 
-}  // namespace xmetal::vfs::detail
+}  // namespace xello::vfs::detail

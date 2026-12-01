@@ -1,10 +1,10 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/hid/keyboard_driver.h"
+#include "xello/hid/keyboard_driver.h"
 
-#include "xmetal/base/clock.h"
-#include "xmetal/base/logging.h"
+#include "xello/base/clock.h"
+#include "xello/base/logging.h"
 
 #import <AppKit/AppKit.h>
 #import <Foundation/Foundation.h>
@@ -19,7 +19,7 @@
 #include <mutex>
 #include <utility>
 
-namespace xmetal::hid {
+namespace xello::hid {
 
 namespace {
 
@@ -250,7 +250,7 @@ struct KeyboardDriver::Impl {
       kb_mapping.deadzone_mode = DeadzoneMode::kNone;
       const XInputGamepad gamepad =
           is_enabled ? ConvertRawSampleToXInputGamepad(raw, kb_mapping) : XInputGamepad{};
-      const std::uint64_t now_ns = xmetal::base::QueryHostUptimeNs();
+      const std::uint64_t now_ns = xello::base::QueryHostUptimeNs();
 
       (void)atomic_slot.Publish(gamepad, is_enabled, is_enabled && raw.guide_pressed,
                                 ControllerKind::kKeyboard, now_ns);
@@ -403,7 +403,7 @@ bool KeyboardDriver::Initialize() {
     }
   }
 
-  XMETAL_LOG_INFO(base::LogCategory::kHid, "KeyboardDriver initialized (enabled={})", IsEnabled());
+  XELLO_LOG_INFO(base::LogCategory::kHid, "KeyboardDriver initialized (enabled={})", IsEnabled());
   return true;
 }
 
@@ -595,4 +595,4 @@ bool KeyboardDriver::DispatchSyntheticAppKitFlagsEventForTesting(bool shift_down
   }
 }
 
-}  // namespace xmetal::hid
+}  // namespace xello::hid

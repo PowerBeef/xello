@@ -1,0 +1,73 @@
+// Copyright (c) 2026 Xello Contributors
+// SPDX-License-Identifier: BSD-3-Clause
+
+#ifndef XELLO_BRIDGE_XELLO_BRIDGE_H_
+#define XELLO_BRIDGE_XELLO_BRIDGE_H_
+
+#include "xello_bridge_types.h"
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+const char* xello_version_string(void);
+const char* xello_build_config_string(void);
+uint32_t xello_module_count(void);
+int32_t xello_query_host_telemetry(XelloHostTelemetry* out_telemetry);
+XelloEngine* xello_engine_create(void);
+void xello_engine_destroy(XelloEngine* engine);
+
+int32_t xello_engine_get_audio_telemetry(const XelloEngine* engine,
+                                         XelloAudioTelemetry* out_telemetry);
+int32_t xello_engine_get_input_telemetry(const XelloEngine* engine,
+                                         XelloInputTelemetry* out_telemetry);
+int32_t xello_engine_get_controller_info(const XelloEngine* engine, uint32_t user_index,
+                                         XelloControllerInfo* out_info);
+int32_t xello_engine_set_audio_muted(XelloEngine* engine, uint8_t muted);
+int32_t xello_engine_set_audio_force_stereo(XelloEngine* engine, uint8_t force_stereo);
+XelloGuideButtonAction xello_engine_query_guide_button_action(const XelloEngine* engine);
+int32_t xello_engine_open_guide_button_settings(const XelloEngine* engine, char* error_buffer,
+                                                uint32_t error_buffer_size);
+int32_t xello_engine_set_keyboard_key(XelloEngine* engine, uint16_t mac_key_code, uint8_t pressed);
+int32_t xello_engine_set_guide_button_callback(XelloEngine* engine,
+                                               XelloGuideButtonCallback callback, void* user_data);
+
+int32_t xello_engine_get_performance_telemetry(const XelloEngine* engine,
+                                               XelloPerformanceTelemetry* out_telemetry);
+int32_t xello_engine_set_upscaler_mode(XelloEngine* engine, XelloUpscalerMode mode);
+int32_t xello_engine_set_frame_interpolation(XelloEngine* engine, uint8_t enabled);
+int32_t xello_engine_set_hdr_edr(XelloEngine* engine, uint8_t enabled);
+int32_t xello_engine_set_target_fps(XelloEngine* engine, uint32_t target_fps);
+int32_t xello_engine_attach_metal_layer(XelloEngine* engine, void* ca_metal_layer);
+int32_t xello_engine_detach_metal_layer(XelloEngine* engine);
+
+int32_t xello_inspect_game_package(const char* path, const char* profiles_dir,
+                                   XelloGameMetadata* out_meta);
+int32_t xello_engine_launch_title_async(XelloEngine* engine, const char* path,
+                                        const char* profiles_dir, const char* patches_dir);
+int32_t xello_engine_pause(XelloEngine* engine);
+int32_t xello_engine_resume(XelloEngine* engine);
+int32_t xello_engine_reset(XelloEngine* engine);
+int32_t xello_engine_stop(XelloEngine* engine);
+XelloSessionState xello_engine_get_session_state(const XelloEngine* engine);
+int32_t xello_engine_get_runtime_snapshot(const XelloEngine* engine,
+                                          XelloRuntimeSnapshot* out_snapshot);
+int32_t xello_engine_set_state_change_callback(XelloEngine* engine,
+                                               XelloStateChangeCallback callback, void* user_data);
+int32_t xello_engine_set_edram_mode(XelloEngine* engine, XelloEdramMode mode);
+XelloEdramMode xello_engine_get_edram_mode(const XelloEngine* engine);
+int32_t xello_engine_read_profile_toml(const char* profiles_dir, uint32_t title_id, char* out_buf,
+                                       uint32_t buf_size);
+int32_t xello_engine_write_profile_toml(const char* profiles_dir, uint32_t title_id,
+                                        const char* toml_utf8);
+int32_t xello_engine_copy_frame_times(const XelloEngine* engine, double* out_ms_ring,
+                                      uint32_t max_count, uint32_t* out_written);
+int32_t xello_engine_clear_caches(XelloEngine* engine, uint8_t clear_aot, uint8_t clear_shaders);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif  // XELLO_BRIDGE_XELLO_BRIDGE_H_

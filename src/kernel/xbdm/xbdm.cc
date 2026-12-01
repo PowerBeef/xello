@@ -1,12 +1,12 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/kernel/xbdm.h"
+#include "xello/kernel/xbdm.h"
 
-#include "xmetal/base/logging.h"
-#include "xmetal/kernel/hle_abi.h"
-#include "xmetal/kernel/kernel_state.h"
-#include "xmetal/vfs/virtual_file_system.h"
+#include "xello/base/logging.h"
+#include "xello/kernel/hle_abi.h"
+#include "xello/kernel/kernel_state.h"
+#include "xello/vfs/virtual_file_system.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -15,7 +15,7 @@
 #include <string>
 #include <string_view>
 
-namespace xmetal::kernel::xbdm {
+namespace xello::kernel::xbdm {
 
 namespace {
 
@@ -88,9 +88,9 @@ void DmRegisterCommandProcessor_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx)
   if (prefix_ptr != 0U && ks.memory() != nullptr && ks.memory()->IsInitialized()) {
     prefix = ReadGuestString(*ks.memory(), prefix_ptr, 128U);
   }
-  XMETAL_LOG_DEBUG(base::LogCategory::kKernel,
-                   "[xbdm] DmRegisterCommandProcessor(prefix='{}', proc=0x{:08X})", prefix,
-                   proc_ptr);
+  XELLO_LOG_DEBUG(base::LogCategory::kKernel,
+                  "[xbdm] DmRegisterCommandProcessor(prefix='{}', proc=0x{:08X})", prefix,
+                  proc_ptr);
   ReturnU32(ctx, xbdm_noerr);
 }
 
@@ -99,7 +99,7 @@ void DmSendNotificationString_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t msg_ptr = ArgGuestAddr(ctx, 0U);
   if (msg_ptr != 0U && ks.memory() != nullptr && ks.memory()->IsInitialized()) {
     const std::string msg = ReadGuestString(*ks.memory(), msg_ptr, 2048U);
-    XMETAL_LOG_INFO(base::LogCategory::kKernel, "[xbdm] {}", msg);
+    XELLO_LOG_INFO(base::LogCategory::kKernel, "[xbdm] {}", msg);
   }
   ReturnU32(ctx, xbdm_noerr);
 }
@@ -125,7 +125,7 @@ void DmCaptureStackBackTrace_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 // Ordinal 0x005A (90): DmSetProfilingOptions(flags)
 void DmSetProfilingOptions_Shim(KernelState& /*ks*/, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t flags = ArgU32(ctx, 0U);
-  XMETAL_LOG_DEBUG(base::LogCategory::kKernel, "[xbdm] DmSetProfilingOptions(0x{:08X})", flags);
+  XELLO_LOG_DEBUG(base::LogCategory::kKernel, "[xbdm] DmSetProfilingOptions(0x{:08X})", flags);
   ReturnU32(ctx, xbdm_noerr);
 }
 
@@ -150,4 +150,4 @@ std::size_t RegisterXbdmExports(KernelState& ks) {
   return 7U;
 }
 
-}  // namespace xmetal::kernel::xbdm
+}  // namespace xello::kernel::xbdm

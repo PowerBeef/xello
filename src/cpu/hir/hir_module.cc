@@ -1,7 +1,7 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/cpu/hir/hir_module.h"
+#include "xello/cpu/hir/hir_module.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -14,7 +14,7 @@
 #include <utility>
 #include <vector>
 
-namespace xmetal::cpu::hir {
+namespace xello::cpu::hir {
 
 // ============================================================================
 // HIRArena
@@ -72,7 +72,7 @@ void* HIRArena::AllocateSlow(std::size_t bytes, std::size_t alignment) {
   // First try any pre-allocated subsequent chunk left over from prior Reset().
   for (std::size_t next_idx = current_chunk_ + 1U; next_idx < chunks_.size(); ++next_idx) {
     auto& chunk = chunks_[next_idx];
-    const std::size_t aligned_offset = xmetal::base::AlignUp(chunk.used, alignment);
+    const std::size_t aligned_offset = xello::base::AlignUp(chunk.used, alignment);
     if (aligned_offset + bytes <= chunk.capacity) {
       current_chunk_ = next_idx;
       chunk.used = aligned_offset + bytes;
@@ -87,7 +87,7 @@ void* HIRArena::AllocateSlow(std::size_t bytes, std::size_t alignment) {
   }
   const std::size_t needed = bytes + alignment;
   if (new_capacity < needed) {
-    new_capacity = xmetal::base::AlignUp(needed, static_cast<std::size_t>(4096U));
+    new_capacity = xello::base::AlignUp(needed, static_cast<std::size_t>(4096U));
   }
 
   constexpr std::size_t min_chunk_align = 64U;
@@ -1366,4 +1366,4 @@ ValidationResult HIRValidator::Validate(const HIRModule& module, const Validatio
   return result;
 }
 
-}  // namespace xmetal::cpu::hir
+}  // namespace xello::cpu::hir

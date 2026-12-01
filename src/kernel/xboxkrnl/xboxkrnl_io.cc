@@ -1,17 +1,17 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/base/logging.h"
-#include "xmetal/kernel/hle_abi.h"
-#include "xmetal/kernel/xboxkrnl.h"
-#include "xmetal/kernel/xevent.h"
-#include "xmetal/kernel/xfile.h"
-#include "xmetal/kernel/xthread.h"
-#include "xmetal/memory/memory.h"
-#include "xmetal/vfs/vfs_device.h"
-#include "xmetal/vfs/vfs_entry.h"
-#include "xmetal/vfs/vfs_file.h"
-#include "xmetal/vfs/virtual_file_system.h"
+#include "xello/base/logging.h"
+#include "xello/kernel/hle_abi.h"
+#include "xello/kernel/xboxkrnl.h"
+#include "xello/kernel/xevent.h"
+#include "xello/kernel/xfile.h"
+#include "xello/kernel/xthread.h"
+#include "xello/memory/memory.h"
+#include "xello/vfs/vfs_device.h"
+#include "xello/vfs/vfs_entry.h"
+#include "xello/vfs/vfs_file.h"
+#include "xello/vfs/virtual_file_system.h"
 
 #include "xboxkrnl_internal.h"
 
@@ -27,7 +27,7 @@
 #include <string_view>
 #include <vector>
 
-namespace xmetal::kernel::xboxkrnl {
+namespace xello::kernel::xboxkrnl {
 
 namespace {
 
@@ -820,7 +820,7 @@ void NtQueryVolumeInformationFile(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 
   switch (fs_info_class) {
     case x_file_fs_volume_information: {
-      constexpr std::string_view label = "XMETAL";
+      constexpr std::string_view label = "XELLO";
       constexpr std::uint32_t header_size = 18U;
       if (length < header_size) {
         status = x_status_info_length_mismatch;
@@ -1557,4 +1557,4 @@ void StfsControlDevice(KernelState& /*ks*/, cpu::ppc::PPCContext& ctx) {
   ReturnStatus(ctx, x_status_success);
 }
 
-}  // namespace xmetal::kernel::xboxkrnl
+}  // namespace xello::kernel::xboxkrnl

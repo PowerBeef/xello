@@ -1,7 +1,7 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/base/clock.h"
+#include "xello/base/clock.h"
 
 #include <atomic>
 #include <catch2/catch_approx.hpp>
@@ -24,7 +24,7 @@ std::uint64_t ReadFakeHostCounter() noexcept {
 
 TEST_CASE("ARM64 CNTVCT_EL0 counter and 128-bit Xenon 49.875 MHz scaling math are exact",
           "[base][clock]") {
-  using namespace xmetal::base;
+  using namespace xello::base;
 
   CHECK(QueryGuestTickFrequency() == 49'875'000ULL);
   CHECK(GuestClock::QueryGuestTickFrequency() == 49'875'000ULL);
@@ -84,7 +84,7 @@ TEST_CASE("ARM64 CNTVCT_EL0 counter and 128-bit Xenon 49.875 MHz scaling math ar
 
 TEST_CASE("GuestClock handles pause, time scaling, sub-tick stability, and FILETIME anchor",
           "[base][clock]") {
-  using namespace xmetal::base;
+  using namespace xello::base;
 
   constexpr std::uint64_t synthetic_freq = 24'000'000ULL;
   constexpr std::uint64_t initial_ft = unix_to_filetime_epoch_offset + 1'000'000'000ULL;
@@ -170,7 +170,7 @@ TEST_CASE("GuestClock handles pause, time scaling, sub-tick stability, and FILET
 
 TEST_CASE("Live GuestClock stays strictly monotonic under 6-thread concurrent pause/scale stress",
           "[base][clock]") {
-  using namespace xmetal::base;
+  using namespace xello::base;
 
   GuestClock clock;
   const std::uint64_t t0 = clock.QueryGuestTickCount();

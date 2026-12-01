@@ -1,0 +1,246 @@
+// Copyright (c) 2026 Xello Contributors
+// SPDX-License-Identifier: BSD-3-Clause
+
+#pragma once
+
+#include "xello/base/host_telemetry.h"
+#include "xello/cpu/aot/aot_cache_manager.h"
+#include "xello/gpu/metal4/metalfx_presenter.h"
+#include "xello/memory/memory.h"
+#include "xello/runtime/patcher.h"
+#include "xello/runtime/telemetry.h"
+#include "xello/runtime/title_profile.h"
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <mutex>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace xello::vfs {
+class VirtualFileSystem;
+}  // namespace xello::vfs
+
+namespace xello::cpu::a64 {
+class A64Backend;
+}  // namespace xello::cpu::a64
+
+namespace xello::gpu {
+class IGraphicsSystem;
+}  // namespace xello::gpu
+
+namespace xello::apu {
+class IAudioSystem;
+}  // namespace xello::apu
+
+namespace xello::hid {
+class IInputSystem;
+}  // namespace xello::hid
+
+namespace xello::kernel {
+class KernelState;
+class XexModule;
+}  // namespace xello::kernel
+
+namespace xello::runtime {
+
+enum class GpuBackendKind : std::uint8_t {
+  kNull = 0U,
+  kMetal4 = 1U,
+};
+
+enum class AudioBackendKind : std::uint8_t {
+  kNull = 0U,
+  kAuhal = 1U,
+};
+
+enum class InputBackendKind : std::uint8_t {
+  kNull = 0U,
+  kGameController = 1U,
+};
+
+struct EmulatorConfig {
+  GpuBackendKind gpu_backend = GpuBackendKind::kNull;
+  AudioBackendKind audio_backend = AudioBackendKind::kNull;
+  InputBackendKind input_backend = InputBackendKind::kNull;
+  std::filesystem::path profiles_dir;
+  std::filesystem::path patches_dir;
+  std::filesystem::path dlc_dir;
+  std::filesystem::path system_update_dir;
+  std::filesystem::path content_root;
+  std::filesystem::path aot_cache_dir;
+  std::filesystem::path shader_cache_dir;
+  bool enable_aot_cache = true;
+  bool enable_vblank_thread = true;
+  bool enable_audio_pump = true;
+  xello::memory::MemoryConfig memory_config{};
+  std::string retail_key_hex;
+};
+
+struct UnimplementedOrdinalStat {
+  std::string library;
+  std::uint16_t ordinal = 0U;
+  std::string name;
+  std::uint64_t hit_count = 0U;
+};
+
+struct BootReport {
+  bool ok = false;
+  bool crashed = false;
+  std::string title_path;
+  std::string package_format;
+  std::uint32_t title_id = 0U;
+  std::uint32_t media_id = 0U;
+  std::uint32_t entry_point = 0U;
+  std::uint32_t threads_created = 0U;
+  std::uint32_t max_concurrent_threads = 0U;
+  std::uint64_t compiled_functions = 0U;
+  std::uint64_t hle_calls_total = 0U;
+  std::uint64_t swaps = 0U;
+  std::uint64_t vblanks = 0U;
+  std::uint64_t audio_frames = 0U;
+  std::uint32_t applied_patches = 0U;
+  std::uint32_t dlc_packages_found = 0U;
+  std::uint32_t resolved_hle_imports = 0U;
+  std::uint32_t unresolved_imports = 0U;
+  std::uint32_t exit_code = 0U;
+  double elapsed_ms = 0.0;
+  bool aot_warm_cache_loaded = false;
+  std::uint64_t aot_warm_loaded_functions = 0U;
+  double aot_warm_load_ms = 0.0;
+  bool shader_archive_loaded = false;
+  double shader_archive_load_ms = 0.0;
+  std::vector<UnimplementedOrdinalStat> unimplemented_ordinals;
+  std::string stop_reason;
+};
+
+// Top-level Xello emulator orchestrator managing deterministic initialization, title boot,
+// profile/patch application, live MAP_JIT execution, telemetry capture, and zero-leak teardown.
+class Emulator {
+ public:
+  Emulator() noexcept;
+  ~Emulator();
+  Emulator(const Emulator&) = delete;
+  Emulator& operator=(const Emulator&) = delete;
+  Emulator(Emulator&&) = delete;
+  Emulator& operator=(Emulator&&) = delete;
+
+  [[nodiscard]] bool Initialize(const EmulatorConfig& config = {});
+  void Shutdown();
+
+  [[nodiscard]] bool IsInitialized() const noexcept {
+    return initialized_.load(std::memory_order_acquire);
+  }
+
+  // Mounts a retail/homebrew package (ISO, ZAR, STFS, GOD/SVOD, directory, or direct .xex),
+  // loads the primary XEX2 into guest RAM, resolves imports, applies profiles/patches, and
+  // executes the title headlessly until termination, timeout, or guarded guest fault.
+  [[nodiscard]] BootReport LaunchTitle(const std::filesystem::path& path,
+                                       std::uint32_t run_timeout_ms = 0U);
+
+  // Launches an in-memory XEX2 image directly (useful for synthetic/homebrew testing when VFS
+  // devices have been pre-mounted on vfs()).
+  [[nodiscard]] BootReport LaunchXexBuffer(std::string_view module_name,
+                                           std::span<const std::byte> xex_bytes,
+                                           std::uint32_t run_timeout_ms = 0U);
+
+  [[nodiscard]] TelemetrySnapshot CaptureTelemetry() const noexcept;
+
+  // Owned subsystem accessors (valid while IsInitialized() is true).
+  [[nodiscard]] xello::memory::Memory* memory() const noexcept { return memory_.get(); }
+  [[nodiscard]] xello::vfs::VirtualFileSystem* vfs() const noexcept { return vfs_.get(); }
+  [[nodiscard]] xello::cpu::a64::A64Backend* a64_backend() const noexcept {
+    return a64_backend_.get();
+  }
+  [[nodiscard]] xello::cpu::aot::AotCacheManager* aot_cache() noexcept { return &aot_cache_; }
+  [[nodiscard]] const xello::cpu::aot::AotCacheManager* aot_cache() const noexcept {
+    return &aot_cache_;
+  }
+  [[nodiscard]] xello::kernel::KernelState* kernel_state() const noexcept {
+    return kernel_state_.get();
+  }
+  [[nodiscard]] xello::gpu::IGraphicsSystem* graphics_system() const noexcept {
+    return graphics_system_.get();
+  }
+  [[nodiscard]] xello::apu::IAudioSystem* audio_system() const noexcept {
+    return audio_system_.get();
+  }
+  [[nodiscard]] xello::hid::IInputSystem* input_system() const noexcept {
+    return input_system_.get();
+  }
+  [[nodiscard]] Patcher& patcher() noexcept { return patcher_; }
+  [[nodiscard]] const Patcher& patcher() const noexcept { return patcher_; }
+  [[nodiscard]] TelemetryCollector& telemetry() noexcept { return telemetry_; }
+  [[nodiscard]] const TelemetryCollector& telemetry() const noexcept { return telemetry_; }
+  [[nodiscard]] std::uint32_t dlc_packages_found() const noexcept { return dlc_packages_found_; }
+  [[nodiscard]] const EmulatorConfig& config() const noexcept { return config_; }
+
+  // Phase 8 SMC invalidation across both Tier-2 AOT cache and Tier-1 A64Backend.
+  std::size_t InvalidateGuestCodeRange(std::uint32_t guest_addr, std::uint32_t size);
+
+  // Phase 8 MetalFX 4.1, 120 Hz ProMotion VRR & Native EDR/HDR presentation controls.
+  void SetUpscalerMode(xello::gpu::metal4::UpscalerMode mode);
+  [[nodiscard]] xello::gpu::metal4::UpscalerMode GetUpscalerMode() const noexcept;
+  void SetFrameInterpolationEnabled(bool enabled);
+  [[nodiscard]] bool IsFrameInterpolationEnabled() const noexcept;
+  void SetHdrEdrEnabled(bool enabled);
+  [[nodiscard]] bool IsHdrEdrEnabled() const noexcept;
+  void SetTargetFps(std::uint32_t target_fps);
+  [[nodiscard]] std::uint32_t GetTargetFps() const noexcept;
+  [[nodiscard]] bool AttachPresentationLayer(void* ca_metal_layer);
+  void DetachPresentationLayer();
+  [[nodiscard]] bool HasAttachedPresentationLayer() const noexcept;
+
+  [[nodiscard]] const xello::base::HostTelemetry& HostTelemetry() const noexcept {
+    return host_telemetry_;
+  }
+
+  [[nodiscard]] static std::span<const std::string_view> LinkedModules() noexcept;
+  [[nodiscard]] static std::size_t LinkedModuleCount() noexcept;
+
+ private:
+  [[nodiscard]] BootReport ExecuteLoadedTitle(xello::kernel::XexModule* primary_module,
+                                              std::string title_path, std::string package_format,
+                                              std::uint32_t run_timeout_ms);
+  void RegisterUnresolvedImportStubs();
+  void UpdateLoadedImageKernelVariables(const xello::kernel::XexModule& mod);
+
+  xello::base::HostTelemetry host_telemetry_;
+  EmulatorConfig config_{};
+  std::atomic<bool> initialized_{false};
+  bool title_launched_ = false;
+  std::uint32_t dlc_packages_found_ = 0U;
+
+  std::unique_ptr<xello::memory::Memory> memory_;
+  std::unique_ptr<xello::vfs::VirtualFileSystem> vfs_;
+  std::unique_ptr<xello::cpu::a64::A64Backend> a64_backend_;
+  xello::cpu::aot::AotCacheManager aot_cache_;
+  std::unique_ptr<xello::gpu::IGraphicsSystem> graphics_system_;
+  std::unique_ptr<xello::apu::IAudioSystem> audio_system_;
+  std::unique_ptr<xello::hid::IInputSystem> input_system_;
+  std::unique_ptr<xello::kernel::KernelState> kernel_state_;
+
+  std::atomic<std::uint64_t> resolve_calls_since_enqueue_{0U};
+
+  mutable std::mutex presentation_mutex_;
+  xello::gpu::metal4::UpscalerMode upscaler_mode_ = xello::gpu::metal4::UpscalerMode::kSpatial;
+  bool frame_interpolation_enabled_ = false;
+  bool hdr_edr_enabled_ = true;
+  bool hdr_edr_active_ = false;
+  bool layer_attached_ = false;
+  std::uint32_t target_fps_ = 120U;
+  float max_edr_headroom_ = 1.0F;
+  void* attached_metal_layer_ = nullptr;
+
+  Patcher patcher_;
+  TelemetryCollector telemetry_;
+};
+
+std::string_view ModuleName() noexcept;
+
+}  // namespace xello::runtime

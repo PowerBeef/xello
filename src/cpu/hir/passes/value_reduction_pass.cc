@@ -1,12 +1,12 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/base/bit_ops.h"
-#include "xmetal/cpu/hir/hir_pass.h"
+#include "xello/base/bit_ops.h"
+#include "xello/cpu/hir/hir_pass.h"
 
 #include <cstdint>
 
-namespace xmetal::cpu::hir {
+namespace xello::cpu::hir {
 
 namespace {
 
@@ -41,7 +41,7 @@ namespace {
 
 [[nodiscard]] std::uint64_t FullTypeMask(TypeName type) noexcept {
   const std::uint32_t bits = TypeBitSize(type);
-  return bits == 0U ? 0ULL : xmetal::base::BitMask<std::uint64_t>(bits);
+  return bits == 0U ? 0ULL : xello::base::BitMask<std::uint64_t>(bits);
 }
 
 [[nodiscard]] bool HasFlagConsumer(const HIRValue* val) noexcept {
@@ -248,4 +248,4 @@ bool ValueReductionPass::Run(HIRModule& module, const CompilerOptions& /*options
   return changed;
 }
 
-}  // namespace xmetal::cpu::hir
+}  // namespace xello::cpu::hir

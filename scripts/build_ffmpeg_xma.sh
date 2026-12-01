@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Copyright (c) 2026 X-Metal Contributors
+# Copyright (c) 2026 Xello Contributors
 # SPDX-License-Identifier: BSD-3-Clause
 #
 # Out-of-tree, idempotent builder for minimal LGPL-2.1 XMA1/XMA2/WMAPro
@@ -13,7 +13,7 @@
 #     arm64, macOS 27.0+, zero Homebrew/external dylib dependencies.
 #   - Strictly SHARED (.dylib) with @rpath/libavcodec.dylib and
 #     @rpath/libavutil.dylib install names (NEVER statically merged into
-#     libxmetal_core.a).
+#     libxello_core.a).
 #
 # Usage:
 #   ./scripts/build_ffmpeg_xma.sh <preset|Debug|Profile|Release> [output_lib_dir]
@@ -37,11 +37,11 @@ PRESET_LOWER="$(printf '%s' "${RAW_PRESET}" | tr '[:upper:]' '[:lower:]')"
 case "${PRESET_LOWER}" in
   debug|macos-arm64-debug)
     PRESET="macos-arm64-debug"
-    OPT_CFLAGS="-O1 -g -DXMETAL_DEBUG=1"
+    OPT_CFLAGS="-O1 -g -DXELLO_DEBUG=1"
     ;;
   profile|relwithdebinfo|macos-arm64-profile)
     PRESET="macos-arm64-profile"
-    OPT_CFLAGS="-O2 -g -fno-omit-frame-pointer -DXMETAL_PROFILE=1"
+    OPT_CFLAGS="-O2 -g -fno-omit-frame-pointer -DXELLO_PROFILE=1"
     ;;
   release|macos-arm64-release)
     PRESET="macos-arm64-release"
@@ -119,7 +119,7 @@ echo "[build_ffmpeg_xma] Configuring minimal LGPL-2.1 XMA1/XMA2/WMAPro FFmpeg ($
 (
   cd "${BUILD_DIR}"
   SDKROOT="${SDKROOT}" TMPDIR="/tmp" ./src/configure \
-    --prefix=/xmetal-ffmpeg \
+    --prefix=/xello-ffmpeg \
     --arch=arm64 \
     --target-os=darwin \
     --cc="${CC}" \

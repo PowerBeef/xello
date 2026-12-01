@@ -1,14 +1,14 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/cpu/a64/a64_backend.h"
-#include "xmetal/cpu/a64/a64_code_cache.h"
-#include "xmetal/cpu/a64/a64_exception_handler.h"
-#include "xmetal/cpu/a64/a64_reservation.h"
-#include "xmetal/cpu/a64/jit_symbol_table.h"
-#include "xmetal/cpu/hir/hir_builder.h"
-#include "xmetal/cpu/ppc/ppc_context.h"
-#include "xmetal/memory/memory.h"
+#include "xello/cpu/a64/a64_backend.h"
+#include "xello/cpu/a64/a64_code_cache.h"
+#include "xello/cpu/a64/a64_exception_handler.h"
+#include "xello/cpu/a64/a64_reservation.h"
+#include "xello/cpu/a64/jit_symbol_table.h"
+#include "xello/cpu/hir/hir_builder.h"
+#include "xello/cpu/ppc/ppc_context.h"
+#include "xello/memory/memory.h"
 
 #include <atomic>
 #include <catch2/catch_test_macros.hpp>
@@ -23,10 +23,10 @@
 
 namespace {
 
-using namespace xmetal::cpu::a64;
-using namespace xmetal::cpu::hir;
-using namespace xmetal::cpu::ppc;
-using namespace xmetal::memory;
+using namespace xello::cpu::a64;
+using namespace xello::cpu::hir;
+using namespace xello::cpu::ppc;
+using namespace xello::memory;
 
 }  // namespace
 
@@ -236,7 +236,7 @@ TEST_CASE("A64 6-thread LL/SC contention, FEAT_LSE atomics, and ABA detection st
     }
     CHECK(sum == k_total_ops);
     std::cout << "[a64-kpi] 10,000,000 6-thread atomic ops completed in " << elapsed_sec << " s\n";
-#if defined(XMETAL_PROFILE) || defined(NDEBUG)
+#if defined(XELLO_PROFILE) || defined(NDEBUG)
     CHECK(elapsed_sec < 2.0);
 #else
     CHECK(elapsed_sec < 5.0);
@@ -480,17 +480,17 @@ TEST_CASE(
     CHECK(sym->module_name == "bench.xex");
   }
   CHECK(backend.symbol_table().EntryCount() == k_func_count);
-  CHECK(backend.symbol_table().FormatSummary(5U).find("X-Metal JIT Symbol Table") !=
+  CHECK(backend.symbol_table().FormatSummary(5U).find("Xello JIT Symbol Table") !=
         std::string::npos);
 
   const std::filesystem::path sidecar =
-      std::filesystem::temp_directory_path() / "xmetal_a64_jit_sidecar_test.json";
+      std::filesystem::temp_directory_path() / "xello_a64_jit_sidecar_test.json";
   REQUIRE(backend.symbol_table().DumpCrashSidecar(sidecar));
   {
     std::ifstream in(sidecar);
     const std::string content((std::istreambuf_iterator<char>(in)),
                               std::istreambuf_iterator<char>());
-    CHECK(content.find("xmetal-jit-symbols-v1") != std::string::npos);
+    CHECK(content.find("xello-jit-symbols-v1") != std::string::npos);
     CHECK(content.find("bench.xex") != std::string::npos);
   }
   std::filesystem::remove(sidecar);

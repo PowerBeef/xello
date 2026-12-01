@@ -1,7 +1,7 @@
-# X-Metal Declarative Load-Time Binary Patches (`patches/*.patch.toml`)
+# Xello Declarative Load-Time Binary Patches (`patches/*.patch.toml`)
 
-X-Metal's load-time patcher (`xmetal::runtime::Patcher`, defined in
-[`include/xmetal/runtime/patcher.h`](../include/xmetal/runtime/patcher.h)) loads declarative
+Xello's load-time patcher (`xello::runtime::Patcher`, defined in
+[`include/xello/runtime/patcher.h`](../include/xello/runtime/patcher.h)) loads declarative
 `*.patch.toml` files and applies opt-in memory patches atomically after an XEX2 module is mapped
 into guest RAM and before guest execution begins.
 
@@ -49,7 +49,7 @@ Each file may declare one or more `[[patch]]` tables. Patches are **disabled by 
 [[patch]]
 name = "Example 60 FPS Frame Interval"
 desc = "Clean-room example demonstrating typed big-endian patch tables (disabled by default)."
-author = "X-Metal Contributors"
+author = "Xello Contributors"
 is_enabled = false
 
 be32 = [

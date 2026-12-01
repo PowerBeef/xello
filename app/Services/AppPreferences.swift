@@ -1,4 +1,4 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
 import Foundation
@@ -8,19 +8,19 @@ import Observation
 @Observable
 final class AppPreferences {
   private enum Key {
-    static let upscalerMode = "xmetal.graphics.upscalerMode"
-    static let frameInterpolation = "xmetal.graphics.frameInterpolation"
-    static let hdrEdr = "xmetal.graphics.hdrEdr"
-    static let targetFps = "xmetal.graphics.targetFps"
-    static let edramMode = "xmetal.graphics.edramMode"
-    static let resolutionScale = "xmetal.graphics.resolutionScale"
-    static let audioForceStereo = "xmetal.audio.forceStereo"
-    static let audioMuted = "xmetal.audio.muted"
-    static let rumbleEnabled = "xmetal.input.rumbleEnabled"
-    static let aotCacheEnabled = "xmetal.system.aotCacheEnabled"
-    static let shaderCacheEnabled = "xmetal.system.shaderCacheEnabled"
-    static let libraryFolders = "xmetal.library.folderPaths"
-    static let recentPlayDates = "xmetal.library.recentPlayDates"
+    static let upscalerMode = "xello.graphics.upscalerMode"
+    static let frameInterpolation = "xello.graphics.frameInterpolation"
+    static let hdrEdr = "xello.graphics.hdrEdr"
+    static let targetFps = "xello.graphics.targetFps"
+    static let edramMode = "xello.graphics.edramMode"
+    static let resolutionScale = "xello.graphics.resolutionScale"
+    static let audioForceStereo = "xello.audio.forceStereo"
+    static let audioMuted = "xello.audio.muted"
+    static let rumbleEnabled = "xello.input.rumbleEnabled"
+    static let aotCacheEnabled = "xello.system.aotCacheEnabled"
+    static let shaderCacheEnabled = "xello.system.shaderCacheEnabled"
+    static let libraryFolders = "xello.library.folderPaths"
+    static let recentPlayDates = "xello.library.recentPlayDates"
   }
 
   @ObservationIgnored private let defaults: UserDefaults

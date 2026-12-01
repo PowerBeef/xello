@@ -1,4 +1,4 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
 import AppKit
@@ -28,7 +28,7 @@ struct HardwareDiagnosticsView: View {
       Divider()
 
       Form {
-        Section("X-Metal Runtime & Bridge") {
+        Section("Xello Runtime & Bridge") {
           LabeledContent("Version", value: capabilities.telemetry.version)
           LabeledContent("Build Configuration", value: capabilities.telemetry.buildConfig)
           LabeledContent("Core C++23 Modules") {
@@ -67,7 +67,7 @@ struct HardwareDiagnosticsView: View {
                 hasNeural ? DesignTokens.statusInfo(for: colorScheme) : .secondary
               )
           }
-          LabeledContent("XMetalShaders.metallib") {
+          LabeledContent("XelloShaders.metallib") {
             let complete =
               capabilities.shaderLibraryLoaded
               && capabilities.hasPresentBlitVertex
@@ -146,7 +146,7 @@ struct UnsupportedHardwareView: View {
     } description: {
       VStack(spacing: DesignTokens.Spacing.sm) {
         Text(
-          "X-Metal requires Apple Silicon M3 or newer (MTLGPUFamilyApple9+) "
+          "Xello requires Apple Silicon M3 or newer (MTLGPUFamilyApple9+) "
             + "with Metal 4.1 (MTLGPUFamilyMetal4) on macOS 27.0+."
         )
         Text(error.localizedDescription)
@@ -155,7 +155,7 @@ struct UnsupportedHardwareView: View {
       }
       .frame(maxWidth: 480)
     } actions: {
-      Button("Quit X-Metal") {
+      Button("Quit Xello") {
         NSApplication.shared.terminate(nil)
       }
       .buttonStyle(.borderedProminent)

@@ -1,11 +1,11 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/cpu/ppc/ppc_cfg.h"
-#include "xmetal/cpu/ppc/ppc_decoder.h"
-#include "xmetal/kernel/xex_module.h"
-#include "xmetal/memory/memory.h"
-#include "xmetal/vfs/virtual_file_system.h"
+#include "xello/cpu/ppc/ppc_cfg.h"
+#include "xello/cpu/ppc/ppc_decoder.h"
+#include "xello/kernel/xex_module.h"
+#include "xello/memory/memory.h"
+#include "xello/vfs/virtual_file_system.h"
 
 #include <algorithm>
 #include <catch2/catch_test_macros.hpp>
@@ -17,7 +17,7 @@
 #include <string>
 #include <vector>
 
-namespace xmetal::cpu::ppc {
+namespace xello::cpu::ppc {
 namespace {
 
 struct SweepStats {
@@ -77,11 +77,11 @@ void PrintSweepStats(const SweepStats& s) {
 }
 
 TEST_CASE("PPC live read-only corpus decode and CFG sweep (env-gated)", "[ppc][live-corpus]") {
-  const char* games_dir_env = std::getenv("XMETAL_LIVE_GAMES_DIR");
-  const char* sysupdate_dir_env = std::getenv("XMETAL_LIVE_SYSTEM_UPDATE_DIR");
+  const char* games_dir_env = std::getenv("XELLO_LIVE_GAMES_DIR");
+  const char* sysupdate_dir_env = std::getenv("XELLO_LIVE_SYSTEM_UPDATE_DIR");
   if ((games_dir_env == nullptr || games_dir_env[0] == '\0') &&
       (sysupdate_dir_env == nullptr || sysupdate_dir_env[0] == '\0')) {
-    SKIP("Set XMETAL_LIVE_GAMES_DIR / XMETAL_LIVE_SYSTEM_UPDATE_DIR to run live retail sweep");
+    SKIP("Set XELLO_LIVE_GAMES_DIR / XELLO_LIVE_SYSTEM_UPDATE_DIR to run live retail sweep");
   }
 
   std::uint64_t total_funcs = 0U;
@@ -155,4 +155,4 @@ TEST_CASE("PPC live read-only corpus decode and CFG sweep (env-gated)", "[ppc][l
 }
 
 }  // namespace
-}  // namespace xmetal::cpu::ppc
+}  // namespace xello::cpu::ppc

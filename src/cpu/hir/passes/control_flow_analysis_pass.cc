@@ -1,13 +1,13 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/cpu/hir/hir_pass.h"
+#include "xello/cpu/hir/hir_pass.h"
 
 #include "passes/hir_scratch.h"
 
 #include <cstdint>
 
-namespace xmetal::cpu::hir {
+namespace xello::cpu::hir {
 
 namespace {
 
@@ -177,4 +177,4 @@ bool ControlFlowAnalysisPass::Run(HIRModule& module, const CompilerOptions& /*op
   return false;
 }
 
-}  // namespace xmetal::cpu::hir
+}  // namespace xello::cpu::hir

@@ -1,9 +1,9 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/kernel/xsemaphore.h"
+#include "xello/kernel/xsemaphore.h"
 
-namespace xmetal::kernel {
+namespace xello::kernel {
 
 XSemaphore::XSemaphore(KernelState* kernel_state) noexcept
     : XObject(kernel_state, ObjectType::kSemaphore) {}
@@ -61,4 +61,4 @@ WaitAcquireResult XSemaphore::TryAcquireLocked(std::uint32_t /*waiter_thread_id*
   return WaitAcquireResult::kAcquired;
 }
 
-}  // namespace xmetal::kernel
+}  // namespace xello::kernel

@@ -1,10 +1,10 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/cpu/a64/a64_code_cache.h"
+#include "xello/cpu/a64/a64_code_cache.h"
 
-#include "xmetal/base/bit_ops.h"
-#include "xmetal/base/logging.h"
+#include "xello/base/bit_ops.h"
+#include "xello/base/logging.h"
 
 #include <algorithm>
 #include <cstring>
@@ -12,7 +12,7 @@
 #include <pthread.h>
 #include <sys/mman.h>
 
-namespace xmetal::cpu::a64 {
+namespace xello::cpu::a64 {
 
 namespace {
 
@@ -247,9 +247,9 @@ bool A64CodeCache::Initialize(const A64CodeCacheConfig& config) {
   }
 
   if (::pthread_jit_write_protect_supported_np() != 1) {
-    XMETAL_LOG_ERROR(base::LogCategory::kJit,
-                     "pthread_jit_write_protect_supported_np() returned 0; Apple Silicon MAP_JIT "
-                     "W^X support is required");
+    XELLO_LOG_ERROR(base::LogCategory::kJit,
+                    "pthread_jit_write_protect_supported_np() returned 0; Apple Silicon MAP_JIT "
+                    "W^X support is required");
     return false;
   }
 
@@ -261,9 +261,9 @@ bool A64CodeCache::Initialize(const A64CodeCacheConfig& config) {
   void* jit_mem = ::mmap(nullptr, pool_size_, PROT_READ | PROT_WRITE | PROT_EXEC,
                          MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0);
   if (jit_mem == MAP_FAILED) {
-    XMETAL_LOG_ERROR(base::LogCategory::kJit,
-                     "mmap(MAP_JIT, {} bytes) failed; verify com.apple.security.cs.allow-jit",
-                     pool_size_);
+    XELLO_LOG_ERROR(base::LogCategory::kJit,
+                    "mmap(MAP_JIT, {} bytes) failed; verify com.apple.security.cs.allow-jit",
+                    pool_size_);
     pool_size_ = 0U;
     return false;
   }
@@ -280,8 +280,8 @@ bool A64CodeCache::Initialize(const A64CodeCacheConfig& config) {
   void* table_mem = ::mmap(nullptr, indirection_table_bytes_, PROT_READ | PROT_WRITE,
                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   if (table_mem == MAP_FAILED) {
-    XMETAL_LOG_ERROR(base::LogCategory::kJit, "mmap(indirection_table, {} bytes) failed",
-                     indirection_table_bytes_);
+    XELLO_LOG_ERROR(base::LogCategory::kJit, "mmap(indirection_table, {} bytes) failed",
+                    indirection_table_bytes_);
     ::munmap(jit_mem, pool_size_);
     pool_size_ = 0U;
     indirection_table_bytes_ = 0U;
@@ -298,11 +298,11 @@ bool A64CodeCache::Initialize(const A64CodeCacheConfig& config) {
   fallback_entries_.clear();
   initialized_ = true;
 
-  XMETAL_LOG_INFO(base::LogCategory::kJit,
-                  "Initialized A64CodeCache: MAP_JIT={} MiB at 0x{:x}, indirection=[0x{:08x}, "
-                  "+0x{:08x})",
-                  pool_size_ / (1024U * 1024U), reinterpret_cast<std::uintptr_t>(pool_base_),
-                  guest_code_base_, guest_code_size_);
+  XELLO_LOG_INFO(base::LogCategory::kJit,
+                 "Initialized A64CodeCache: MAP_JIT={} MiB at 0x{:x}, indirection=[0x{:08x}, "
+                 "+0x{:08x})",
+                 pool_size_ / (1024U * 1024U), reinterpret_cast<std::uintptr_t>(pool_base_),
+                 guest_code_base_, guest_code_size_);
   return true;
 }
 
@@ -349,9 +349,9 @@ void* A64CodeCache::CommitCode(std::span<const std::uint32_t> code_words) {
   const std::size_t aligned_offset =
       base::AlignUp(write_offset_.load(std::memory_order_relaxed), std::size_t{16});
   if (aligned_offset + code_bytes > pool_size_) {
-    XMETAL_LOG_ERROR(base::LogCategory::kJit,
-                     "A64CodeCache exhausted: requested {} bytes at offset {} / {}", code_bytes,
-                     aligned_offset, pool_size_);
+    XELLO_LOG_ERROR(base::LogCategory::kJit,
+                    "A64CodeCache exhausted: requested {} bytes at offset {} / {}", code_bytes,
+                    aligned_offset, pool_size_);
     return nullptr;
   }
 
@@ -504,4 +504,4 @@ CodeAuditReport A64CodeCache::AuditAllCommittedCode() const {
   return total;
 }
 
-}  // namespace xmetal::cpu::a64
+}  // namespace xello::cpu::a64

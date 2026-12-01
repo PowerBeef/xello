@@ -1,28 +1,28 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/kernel/xboxkrnl.h"
+#include "xello/kernel/xboxkrnl.h"
 
-#include "xmetal/apu/audio_system.h"
-#include "xmetal/base/bit_ops.h"
-#include "xmetal/base/clock.h"
-#include "xmetal/base/endian.h"
-#include "xmetal/base/logging.h"
-#include "xmetal/cpu/a64/a64_backend.h"
-#include "xmetal/gpu/common/graphics_system.h"
-#include "xmetal/kernel/hle_abi.h"
-#include "xmetal/kernel/kernel_state.h"
-#include "xmetal/kernel/xevent.h"
-#include "xmetal/kernel/xex_headers.h"
-#include "xmetal/kernel/xex_module.h"
-#include "xmetal/kernel/xfile.h"
-#include "xmetal/kernel/xmutant.h"
-#include "xmetal/kernel/xsemaphore.h"
-#include "xmetal/kernel/xthread.h"
-#include "xmetal/kernel/xtimer.h"
-#include "xmetal/memory/memory.h"
-#include "xmetal/vfs/host_path_device.h"
-#include "xmetal/vfs/virtual_file_system.h"
+#include "xello/apu/audio_system.h"
+#include "xello/base/bit_ops.h"
+#include "xello/base/clock.h"
+#include "xello/base/endian.h"
+#include "xello/base/logging.h"
+#include "xello/cpu/a64/a64_backend.h"
+#include "xello/gpu/common/graphics_system.h"
+#include "xello/kernel/hle_abi.h"
+#include "xello/kernel/kernel_state.h"
+#include "xello/kernel/xevent.h"
+#include "xello/kernel/xex_headers.h"
+#include "xello/kernel/xex_module.h"
+#include "xello/kernel/xfile.h"
+#include "xello/kernel/xmutant.h"
+#include "xello/kernel/xsemaphore.h"
+#include "xello/kernel/xthread.h"
+#include "xello/kernel/xtimer.h"
+#include "xello/memory/memory.h"
+#include "xello/vfs/host_path_device.h"
+#include "xello/vfs/virtual_file_system.h"
 
 #include <algorithm>
 #include <array>
@@ -50,8 +50,8 @@
 
 namespace {
 
-using namespace xmetal::kernel;
-using namespace xmetal::kernel::xboxkrnl;
+using namespace xello::kernel;
+using namespace xello::kernel::xboxkrnl;
 
 // Minimal PPC64 encoders for live MAP_JIT callback / thread verification.
 constexpr std::uint32_t PpcAddi(std::uint32_t rd, std::uint32_t ra, std::int16_t simm) noexcept {
@@ -68,7 +68,7 @@ constexpr std::uint32_t PpcStw(std::uint32_t rs, std::uint32_t ra, std::int16_t 
 }
 constexpr std::uint32_t ppc_blr = 0x4E800020U;
 
-void WriteGuestWords(xmetal::memory::Memory& mem, std::uint32_t base_addr,
+void WriteGuestWords(xello::memory::Memory& mem, std::uint32_t base_addr,
                      std::span<const std::uint32_t> words) {
   for (std::size_t i = 0U; i < words.size(); ++i) {
     mem.Write<std::uint32_t>(base_addr + static_cast<std::uint32_t>(i * 4U), words[i]);
@@ -76,12 +76,11 @@ void WriteGuestWords(xmetal::memory::Memory& mem, std::uint32_t base_addr,
 }
 
 struct XboxkrnlFixture {
-  xmetal::memory::Memory mem;
-  xmetal::vfs::VirtualFileSystem vfs;
-  xmetal::cpu::a64::A64Backend backend;
-  xmetal::gpu::NullGraphicsSystem gpu{
-      xmetal::gpu::NullGraphicsConfig{.enable_vblank_thread = false}};
-  xmetal::apu::NullAudioSystem apu{xmetal::apu::NullAudioConfig{.enable_pump_thread = false}};
+  xello::memory::Memory mem;
+  xello::vfs::VirtualFileSystem vfs;
+  xello::cpu::a64::A64Backend backend;
+  xello::gpu::NullGraphicsSystem gpu{xello::gpu::NullGraphicsConfig{.enable_vblank_thread = false}};
+  xello::apu::NullAudioSystem apu{xello::apu::NullAudioConfig{.enable_pump_thread = false}};
   KernelState ks;
   std::uint32_t scratch = 0U;
   std::uint32_t stack_top = 0U;
@@ -91,7 +90,7 @@ struct XboxkrnlFixture {
     REQUIRE(gpu.Initialize(&mem));
     REQUIRE(apu.Initialize(&mem));
     if (init_backend) {
-      xmetal::cpu::a64::A64BackendConfig bcfg{};
+      xello::cpu::a64::A64BackendConfig bcfg{};
       bcfg.code_cache_size = 8U * 1024U * 1024U;
       REQUIRE(backend.Initialize(&mem, bcfg));
     }
@@ -121,9 +120,9 @@ struct XboxkrnlFixture {
     mem.Shutdown();
   }
 
-  [[nodiscard]] xmetal::cpu::ppc::PPCContext MakeCtx(
+  [[nodiscard]] xello::cpu::ppc::PPCContext MakeCtx(
       std::initializer_list<std::uint64_t> args = {}) {
-    xmetal::cpu::ppc::PPCContext ctx{};
+    xello::cpu::ppc::PPCContext ctx{};
     ctx.virtual_membase = mem.virtual_membase();
     ctx.physical_membase = mem.physical_ram_backing_rw();
     ctx.dirty_table_base = mem.dirty_table_base();
@@ -304,7 +303,7 @@ TEST_CASE("xboxkrnl authentic retail NT ordinals, kernel variables, and 10x clea
   CHECK(ReadGuestString(fx.mem, img_name->guest_address) == R"(\Device\Cdrom0\default.xex)");
 
   // Repeat 10 consecutive boot/register/shutdown cycles to verify zero leaked objects/handles.
-  xmetal::memory::Memory cycle_mem;
+  xello::memory::Memory cycle_mem;
   REQUIRE(cycle_mem.Initialize());
   KernelState cycle_ks;
   for (int i = 0; i < 10; ++i) {
@@ -700,7 +699,7 @@ TEST_CASE("xboxkrnl threading, sync primitives, critical sections, spinlocks, ti
 
   // 3C. Live JIT PPC64 ExCreateThread + Timer + DPC + APC!
   const std::uint32_t code_va =
-      fx.mem.AllocateVirtual(0x4000U, 0x4000U, xmetal::memory::PageAccess::kExecuteReadWrite);
+      fx.mem.AllocateVirtual(0x4000U, 0x4000U, xello::memory::PageAccess::kExecuteReadWrite);
   REQUIRE(code_va != 0U);
   const std::uint32_t out_marker_va = fx.scratch + 0x300U;
   fx.mem.Write<std::uint32_t>(out_marker_va, 0U);
@@ -882,7 +881,7 @@ TEST_CASE("xboxkrnl KeQueryPerformanceFrequency and KeQueryPerformanceCounter dr
 
   ctx = fx.MakeCtx({sys_time_ptr});
   KeQuerySystemTime(fx.ks, ctx);
-  CHECK(fx.mem.Read<std::uint64_t>(sys_time_ptr) > xmetal::base::unix_to_filetime_epoch_offset);
+  CHECK(fx.mem.Read<std::uint64_t>(sys_time_ptr) > xello::base::unix_to_filetime_epoch_offset);
   ctx = fx.MakeCtx({});
   KeQueryInterruptTime(fx.ks, ctx);
 }
@@ -896,14 +895,14 @@ TEST_CASE("xboxkrnl VFS file I/O, directory enumeration, and object manager ordi
   XboxkrnlFixture fx;
 
   const std::filesystem::path tmp_root =
-      std::filesystem::temp_directory_path() / "xmetal_xboxkrnl_io_test";
+      std::filesystem::temp_directory_path() / "xello_xboxkrnl_io_test";
   std::error_code ec;
   std::filesystem::remove_all(tmp_root, ec);
   REQUIRE(std::filesystem::create_directories(tmp_root, ec));
 
-  auto dev = std::make_unique<xmetal::vfs::HostPathDevice>(xmetal::vfs::kHarddiskPartition1Path,
-                                                           tmp_root, /*read_only=*/false);
-  REQUIRE(fx.vfs.MountDevice(std::move(dev)) == xmetal::vfs::VfsStatus::kSuccess);
+  auto dev = std::make_unique<xello::vfs::HostPathDevice>(xello::vfs::kHarddiskPartition1Path,
+                                                          tmp_root, /*read_only=*/false);
+  REQUIRE(fx.vfs.MountDevice(std::move(dev)) == xello::vfs::VfsStatus::kSuccess);
 
   // ObCreateSymbolicLink / ObTranslateSymbolicLink / ObDeleteSymbolicLink.
   const std::uint32_t link_s =
@@ -939,7 +938,7 @@ TEST_CASE("xboxkrnl VFS file I/O, directory enumeration, and object manager ordi
   const auto fh = fx.mem.Read<std::uint32_t>(h_ptr);
   CHECK(fx.mem.Read<std::uint32_t>(iosb_ptr + 4U) == x_file_created);
 
-  const std::string payload = "X-Metal Xbox 360 VFS round-trip payload 0123456789!";
+  const std::string payload = "Xello Xbox 360 VFS round-trip payload 0123456789!";
   const std::uint32_t wbuf = fx.scratch + 0x200U;
   const std::uint32_t rbuf = fx.scratch + 0x300U;
   fx.mem.CopyToGuest(wbuf, payload.data(), payload.size());
@@ -1170,7 +1169,7 @@ TEST_CASE("xboxkrnl video ordinals route cleanly through IGraphicsSystem and VBl
 
   // VdSetGraphicsInterruptCallback -> TriggerVBlank() -> DpcDispatcher -> live PPC64 guest cb!
   const std::uint32_t cb_code_va =
-      fx.mem.AllocateVirtual(0x4000U, 0x4000U, xmetal::memory::PageAccess::kExecuteReadWrite);
+      fx.mem.AllocateVirtual(0x4000U, 0x4000U, xello::memory::PageAccess::kExecuteReadWrite);
   REQUIRE(cb_code_va != 0U);
   const std::uint32_t vblank_out_va = fx.scratch + 0x240U;
   fx.mem.Write<std::uint32_t>(vblank_out_va, 0U);
@@ -1214,7 +1213,7 @@ TEST_CASE("xboxkrnl XAudio and XMA ordinals route cleanly through IAudioSystem",
   auto ctx = fx.MakeCtx({out_u32});
   XAudioGetSpeakerConfig(fx.ks, ctx);
   REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
-  CHECK(fx.mem.Read<std::uint32_t>(out_u32) == xmetal::apu::default_speaker_config);
+  CHECK(fx.mem.Read<std::uint32_t>(out_u32) == xello::apu::default_speaker_config);
 
   ctx = fx.MakeCtx({0U, out_u32});
   XAudioGetVoiceCategoryVolumeChangeMask(fx.ks, ctx);
@@ -1232,7 +1231,7 @@ TEST_CASE("xboxkrnl XAudio and XMA ordinals route cleanly through IAudioSystem",
   // Register render driver client -> PumpOnce() -> live PPC64 audio DPC -> SubmitFrame ->
   // Unregister.
   const std::uint32_t audio_code_va =
-      fx.mem.AllocateVirtual(0x4000U, 0x4000U, xmetal::memory::PageAccess::kExecuteReadWrite);
+      fx.mem.AllocateVirtual(0x4000U, 0x4000U, xello::memory::PageAccess::kExecuteReadWrite);
   REQUIRE(audio_code_va != 0U);
   const std::uint32_t audio_marker_va = fx.scratch + 0x040U;
   fx.mem.Write<std::uint32_t>(audio_marker_va, 0U);
@@ -1465,20 +1464,20 @@ TEST_CASE("xboxkrnl XConfig, DbgPrint, RTL strings/formatting/time, and module r
 
   // DbgPrint captured via custom spdlog sink -> verifies kKernel Unified Logging routing.
   auto sink = std::make_shared<CaptureLogSink>();
-  xmetal::base::AddLogSink(sink);
+  xello::base::AddLogSink(sink);
   const std::uint32_t fmt_va = fx.scratch + 0x100U;
   const std::uint32_t str_arg = fx.scratch + 0x140U;
   (void)WriteGuestString(fx.mem, fmt_va, "Hello %s #%d 0x%04X\n", 64U);
-  (void)WriteGuestString(fx.mem, str_arg, "X-Metal", 32U);
+  (void)WriteGuestString(fx.mem, str_arg, "Xello", 32U);
   ctx = fx.MakeCtx({fmt_va, str_arg, 360U, 0xBEEFU});
   DbgPrint(fx.ks, ctx);
   CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
-  xmetal::base::ClearExtraLogSinks();
+  xello::base::ClearExtraLogSinks();
 
   const std::vector<std::string> logs = sink->Messages();
   bool found_dbg = false;
   for (const std::string& line : logs) {
-    if (line.find("Hello X-Metal #360 0xBEEF") != std::string::npos) {
+    if (line.find("Hello Xello #360 0xBEEF") != std::string::npos) {
       found_dbg = true;
       break;
     }
@@ -1580,7 +1579,7 @@ TEST_CASE("xboxkrnl XConfig, DbgPrint, RTL strings/formatting/time, and module r
   ctx = fx.MakeCtx({tf_va, ft_va});
   RtlTimeFieldsToTime(fx.ks, ctx);
   REQUIRE(ctx.r[3] == 1ULL);
-  CHECK(fx.mem.Read<std::uint64_t>(ft_va) == xmetal::base::unix_to_filetime_epoch_offset);
+  CHECK(fx.mem.Read<std::uint64_t>(ft_va) == xello::base::unix_to_filetime_epoch_offset);
 
   GuestTimeFields leap_day{};
   leap_day.year = 2000;
@@ -1645,9 +1644,9 @@ namespace {
 // XexGetModuleSection, XexPcToFileHeader, XexCheckExecutablePrivilege, and RtlImageXexHeaderField.
 std::vector<std::byte> BuildMinimalTestXex2(std::uint32_t base_addr, std::uint32_t title_id,
                                             bool with_export = false) {
-  using xmetal::base::AlignUp;
-  using xmetal::base::StoreBigEndian;
-  using xmetal::base::StoreLittleEndian;
+  using xello::base::AlignUp;
+  using xello::base::StoreBigEndian;
+  using xello::base::StoreLittleEndian;
 
   constexpr std::uint32_t image_size = 0x4000U;
   std::vector<std::byte> pe(image_size, std::byte{0});
@@ -1990,7 +1989,7 @@ TEST_CASE("xboxkrnl threading lazy dispatchers, queries, SList, alerts, and cach
   KeCancelTimer(fx.ks, ctx);
 
   // Absolute future timeout in ReadNtTimeoutNs (positive FILETIME).
-  const std::uint64_t abs_ft = xmetal::base::QueryGuestSystemTime() + 10'000ULL;  // +1ms
+  const std::uint64_t abs_ft = xello::base::QueryGuestSystemTime() + 10'000ULL;  // +1ms
   fx.mem.Write<std::uint64_t>(timeout_ptr, abs_ft);
   ctx = fx.MakeCtx({raw_ntimer, 0U, 0U, 0U, timeout_ptr});
   KeWaitForSingleObject(fx.ks, ctx);
@@ -2041,7 +2040,7 @@ TEST_CASE("xboxkrnl threading lazy dispatchers, queries, SList, alerts, and cach
   // Thread lifecycle: suspended thread ->
   // NtSuspendThread/KeSuspendThread/KeResumeThread/alerts/APC.
   const std::uint32_t code_va =
-      fx.mem.AllocateVirtual(0x1000U, 0x1000U, xmetal::memory::PageAccess::kExecuteReadWrite);
+      fx.mem.AllocateVirtual(0x1000U, 0x1000U, xello::memory::PageAccess::kExecuteReadWrite);
   REQUIRE(code_va != 0U);
   const std::array<std::uint32_t, 2> ret_zero = {PpcAddi(3U, 0U, 0), ppc_blr};
   WriteGuestWords(fx.mem, code_va, ret_zero);
@@ -2171,7 +2170,7 @@ TEST_CASE("xboxkrnl threading lazy dispatchers, queries, SList, alerts, and cach
   KeQueryInterruptTime(fx.ks, ctx);
   const std::uint32_t new_t_ptr = fx.scratch + 0x3E0U;
   const std::uint32_t old_t_ptr = fx.scratch + 0x3E8U;
-  fx.mem.Write<std::uint64_t>(new_t_ptr, xmetal::base::QueryGuestSystemTime());
+  fx.mem.Write<std::uint64_t>(new_t_ptr, xello::base::QueryGuestSystemTime());
   ctx = fx.MakeCtx({new_t_ptr, old_t_ptr});
   NtSetSystemTime(fx.ks, ctx);
   CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
@@ -2194,12 +2193,12 @@ TEST_CASE("xboxkrnl comprehensive I/O classes, gather write, IOCP, devices, and 
           "[kernel][xboxkrnl][io]") {
   XboxkrnlFixture fx;
   const std::filesystem::path temp_dir =
-      std::filesystem::temp_directory_path() / "xmetal_xboxkrnl_io_full_test";
+      std::filesystem::temp_directory_path() / "xello_xboxkrnl_io_full_test";
   std::error_code ec;
   std::filesystem::remove_all(temp_dir, ec);
   std::filesystem::create_directories(temp_dir, ec);
-  auto dev = std::make_unique<xmetal::vfs::HostPathDevice>("\\Device\\FullIo", temp_dir, false);
-  REQUIRE(fx.vfs.MountDevice(std::move(dev)) == xmetal::vfs::VfsStatus::kSuccess);
+  auto dev = std::make_unique<xello::vfs::HostPathDevice>("\\Device\\FullIo", temp_dir, false);
+  REQUIRE(fx.vfs.MountDevice(std::move(dev)) == xello::vfs::VfsStatus::kSuccess);
   REQUIRE(fx.vfs.RegisterSymbolicLink("fio:", "\\Device\\FullIo"));
 
   const std::uint32_t h_ptr = fx.scratch + 0x000U;
@@ -2245,7 +2244,7 @@ TEST_CASE("xboxkrnl comprehensive I/O classes, gather write, IOCP, devices, and 
 
   // NtWriteFileGather across two 4 KiB pages + explicit offset read + async completion event.
   const std::uint32_t gbuf =
-      fx.mem.AllocateVirtual(0x2000U, 0x1000U, xmetal::memory::PageAccess::kReadWrite);
+      fx.mem.AllocateVirtual(0x2000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
   REQUIRE(gbuf != 0U);
   fx.mem.FillGuest(gbuf, 0x5AU, 0x1000U);
   fx.mem.FillGuest(gbuf + 0x1000U, 0xA5U, 0x1000U);
@@ -2566,7 +2565,7 @@ TEST_CASE("xboxkrnl XEX module loader, RtlImageXexHeaderField, wide/va printf, S
 
   // Mount temp host dir containing synthetic game:\default.xex and game:\helper.xex.
   const std::filesystem::path temp_dir =
-      std::filesystem::temp_directory_path() / "xmetal_xboxkrnl_xex_full_test";
+      std::filesystem::temp_directory_path() / "xello_xboxkrnl_xex_full_test";
   std::error_code ec;
   std::filesystem::remove_all(temp_dir, ec);
   std::filesystem::create_directories(temp_dir, ec);
@@ -2581,8 +2580,8 @@ TEST_CASE("xboxkrnl XEX module loader, RtlImageXexHeaderField, wide/va printf, S
     f2.write(reinterpret_cast<const char*>(dll_xex.data()),
              static_cast<std::streamsize>(dll_xex.size()));
   }
-  auto dev = std::make_unique<xmetal::vfs::HostPathDevice>("\\Device\\Cdrom0", temp_dir, true);
-  REQUIRE(fx.vfs.MountDevice(std::move(dev)) == xmetal::vfs::VfsStatus::kSuccess);
+  auto dev = std::make_unique<xello::vfs::HostPathDevice>("\\Device\\Cdrom0", temp_dir, true);
+  REQUIRE(fx.vfs.MountDevice(std::move(dev)) == xello::vfs::VfsStatus::kSuccess);
   REQUIRE(fx.vfs.RegisterSymbolicLink("game:", "\\Device\\Cdrom0"));
 
   // Load main executable into KernelState.
@@ -2945,7 +2944,7 @@ TEST_CASE(
 
   // ExCreateThread + live KPCR TLS/IRQL + ObLookupThreadByThreadId success.
   const std::uint32_t code_va =
-      fx.mem.AllocateVirtual(0x1000U, 0x1000U, xmetal::memory::PageAccess::kExecuteReadWrite);
+      fx.mem.AllocateVirtual(0x1000U, 0x1000U, xello::memory::PageAccess::kExecuteReadWrite);
   REQUIRE(code_va != 0U);
   const std::array<std::uint32_t, 2> ret_zero = {PpcAddi(3U, 0U, 0), ppc_blr};
   WriteGuestWords(fx.mem, code_va, ret_zero);
@@ -3005,7 +3004,7 @@ TEST_CASE(
 
   // --- File I/O & Object Manager error paths, wildcard backtracking, RO device ---
   const std::filesystem::path ro_dir =
-      std::filesystem::temp_directory_path() / "xmetal_xboxkrnl_cov_ro";
+      std::filesystem::temp_directory_path() / "xello_xboxkrnl_cov_ro";
   std::error_code ec;
   std::filesystem::remove_all(ro_dir, ec);
   std::filesystem::create_directories(ro_dir, ec);
@@ -3013,8 +3012,8 @@ TEST_CASE(
     std::ofstream f(ro_dir / "sample_abc.txt");
     f << "hello world";
   }
-  auto ro_dev = std::make_unique<xmetal::vfs::HostPathDevice>("\\Device\\RoCov", ro_dir, true);
-  REQUIRE(fx.vfs.MountDevice(std::move(ro_dev)) == xmetal::vfs::VfsStatus::kSuccess);
+  auto ro_dev = std::make_unique<xello::vfs::HostPathDevice>("\\Device\\RoCov", ro_dir, true);
+  REQUIRE(fx.vfs.MountDevice(std::move(ro_dev)) == xello::vfs::VfsStatus::kSuccess);
   REQUIRE(fx.vfs.RegisterSymbolicLink("rocov:", "\\Device\\RoCov"));
 
   // CreateOrOpenFileImpl error paths: null handle, empty path, missing file, RO write denied.
@@ -3241,9 +3240,9 @@ TEST_CASE(
 
 TEST_CASE("xboxkrnl retail corpus import coverage audit (env-gated)",
           "[kernel][xboxkrnl][live-corpus]") {
-  const char* games_dir_env = std::getenv("XMETAL_LIVE_GAMES_DIR");
+  const char* games_dir_env = std::getenv("XELLO_LIVE_GAMES_DIR");
   if (games_dir_env == nullptr || games_dir_env[0] == '\0') {
-    SKIP("Set XMETAL_LIVE_GAMES_DIR to run read-only retail xboxkrnl ordinal audit");
+    SKIP("Set XELLO_LIVE_GAMES_DIR to run read-only retail xboxkrnl ordinal audit");
   }
   const std::filesystem::path games_dir(games_dir_env);
   REQUIRE(std::filesystem::exists(games_dir));
@@ -3264,12 +3263,12 @@ TEST_CASE("xboxkrnl retail corpus import coverage audit (env-gated)",
   std::size_t covered_krnl_imports = 0U;
 
   for (const auto& iso_path : isos) {
-    xmetal::vfs::VirtualFileSystem disc_vfs;
-    const xmetal::vfs::AutoMountResult mount = disc_vfs.AutoMountPackage(
-        iso_path, xmetal::vfs::kCdromDevicePath, /*host_dir_read_only=*/true);
-    REQUIRE(mount.status == xmetal::vfs::VfsStatus::kSuccess);
+    xello::vfs::VirtualFileSystem disc_vfs;
+    const xello::vfs::AutoMountResult mount = disc_vfs.AutoMountPackage(
+        iso_path, xello::vfs::kCdromDevicePath, /*host_dir_read_only=*/true);
+    REQUIRE(mount.status == xello::vfs::VfsStatus::kSuccess);
 
-    xmetal::memory::Memory disc_mem;
+    xello::memory::Memory disc_mem;
     REQUIRE(disc_mem.Initialize());
     XexModule mod;
     const XexLoadResult res = mod.LoadFromVfs(R"(game:\default.xex)", disc_vfs, &disc_mem);

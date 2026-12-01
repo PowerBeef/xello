@@ -1,7 +1,7 @@
 # Xenia Canary Deep Architectural Research Report
 
 **Target Repository:** [`xenia-canary/xenia-canary`](https://github.com/xenia-canary/xenia-canary) (primary active branch: `canary_experimental`), compared where relevant with upstream [`xenia-project/xenia`](https://github.com/xenia-project/xenia) and Apple-focused community forks (`has207/xenia-edge`, `wmarti/xenia-mac`, `xenios-jp/XeniOS`).  
-**Purpose:** Architectural intelligence and lessons learned for designing **X-Metal**, a ground-up Xbox 360 emulator for modern Apple Silicon Macs running macOS 27 with Metal 4.1.
+**Purpose:** Architectural intelligence and lessons learned for designing **Xello**, a ground-up Xbox 360 emulator for modern Apple Silicon Macs running macOS 27 with Metal 4.1.
 
 ---
 
@@ -15,7 +15,7 @@
 - A rewritten **XMA/XMA2 audio context state machine** (`use_new_decoder` / `xma_decoder = "new"`) and dedicated XMA worker threading (`use_dedicated_xma_thread`).
 - Expanded OS/ecosystem subsystems: TOML game patcher (`src/xenia/patcher/`), per-game configs (`config/<TitleID>.config.toml`), `ProfileManager` (local profiles/achievements/XUIDs), compressed `.zar` disc images (`disc_zarchive_device`), and extended `xboxkrnl`/`xam` HLE coverage.
 
-At the same time, Xenia Canary carries deep **Windows / x86-64 / discrete-GPU (D3D12/Vulkan)** assumptions—4 KB host-page expectations, OS page-fault write-watching across aliased memory views, host geometry shaders for Xenos primitive conversion, discrete CPU/GPU staging uploads/readbacks, and no native Metal/CoreAudio/GameController backends—that make porting it cleanly to Apple Silicon macOS painful. A ground-up emulator like **X-Metal** can keep Xenia's proven conceptual models (SSA HIR + late byte-swap fusion, bit-exact 10 MiB eDRAM emulation, modular HLE kernel/VFS) while redesigning memory, JIT, and GPU pipelines natively around **Apple Silicon UMA, 16 KB pages, TBDR tile memory / Raster Order Groups, and Metal Mesh Shaders**.
+At the same time, Xenia Canary carries deep **Windows / x86-64 / discrete-GPU (D3D12/Vulkan)** assumptions—4 KB host-page expectations, OS page-fault write-watching across aliased memory views, host geometry shaders for Xenos primitive conversion, discrete CPU/GPU staging uploads/readbacks, and no native Metal/CoreAudio/GameController backends—that make porting it cleanly to Apple Silicon macOS painful. A ground-up emulator like **Xello** can keep Xenia's proven conceptual models (SSA HIR + late byte-swap fusion, bit-exact 10 MiB eDRAM emulation, modular HLE kernel/VFS) while redesigning memory, JIT, and GPU pipelines natively around **Apple Silicon UMA, 16 KB pages, TBDR tile memory / Raster Order Groups, and Metal Mesh Shaders**.
 
 ---
 
@@ -322,9 +322,9 @@ Implemented across `src/xenia/cpu/xex_module.cc`, `src/xenia/kernel/util/xex2_in
 
 ---
 
-## 7. Key Lessons & Pitfalls for X-Metal (macOS 27 / Metal 4.1 / Apple Silicon)
+## 7. Key Lessons & Pitfalls for Xello (macOS 27 / Metal 4.1 / Apple Silicon)
 
-### 7.1 What Xenia Canary Got Right (Preserve in X-Metal)
+### 7.1 What Xenia Canary Got Right (Preserve in Xello)
 
 1. **Fast Custom SSA HIR Instead of LLVM:** Keeping JIT compilation sub-millisecond per function via a compact custom HIR with targeted passes (`ContextPromotionPass`, late `MemorySequenceCombinationPass`, fast register allocation) avoids unbearable in-game compile stutters.
 2. **Indirection-Table Lazy Compilation:** Mapping guest code addresses through a flat indirection table defaulting to a `ResolveFunction` thunk yields fast indirect branches (`bctr`/`bctrl`) without expensive hash-table lookups on every call.
@@ -343,7 +343,7 @@ Implemented across `src/xenia/cpu/xex_module.cc`, `src/xenia/kernel/util/xex2_in
 | **x64-first JIT with retrofitted `xbyak_aarch64`** | Misses Apple Silicon strengths (native `MAP_JIT` W^X lifecycle, full 32 NEON regs + 2-reg `TBL` for `vperm`, FEAT_LSE/LSE2 atomics, clean Mach unwind info). |
 | **Win32/Premake5/XAudio2/XInput/Winkey stack** | Non-native UX, extra SDL2 latency/translation layers, painful Xcode/signing/Hardened Runtime integration. |
 
-### 7.3 Architectural Blueprint Recommendations for X-Metal
+### 7.3 Architectural Blueprint Recommendations for Xello
 
 > *Note: Specific macOS 27 and Metal 4.1 API class/method names are verified separately in `docs/research/apple-macos27-metal41.md`; the recommendations below focus on the hardware/architectural mismatches exposed by Xenia Canary.*
 
@@ -356,7 +356,7 @@ Implemented across `src/xenia/cpu/xex_module.cc`, `src/xenia/kernel/util/xex2_in
    - For the 4 KB guest virtual heap (`0x00000000–0x3FFFFFFF`) and sub-16 KB protection requests (guard pages, mixed R/W/X XEX sections), decouple guest 4 KB protection metadata from host 16 KB `mprotect` permissions (enforcing strict 4 KB boundaries in software or padding non-fixed allocations to 16 KB where guest code permits).
    - Design the JIT code cache natively around `MAP_JIT` + Hardened Runtime (`com.apple.security.cs.allow-jit`), 16 KB block alignment, batched `pthread_jit_write_protect_np` toggles, and `sys_icache_invalidate`.
 3. **Direct Xenos UCODE → SSA IR → MSL 4.1 Shader Pipeline (Zero MoltenVK / SPIR-V):**
-   - Translate Xenos microcode directly through X-Metal's SSA shader IR into **MSL 4.1**, compiled natively via Metal 4's **`MTL4Compiler`** (aligning with `docs/research/apple-macos27-metal41.md`), bypassing SPIR-V and MoltenVK entirely. Avoid emitting private/undocumented Apple AIR bitcode directly, which is fragile across macOS/GPU driver updates compared to Apple's officially supported MSL 4.1 + `MTL4Compiler` toolchain.
+   - Translate Xenos microcode directly through Xello's SSA shader IR into **MSL 4.1**, compiled natively via Metal 4's **`MTL4Compiler`** (aligning with `docs/research/apple-macos27-metal41.md`), bypassing SPIR-V and MoltenVK entirely. Avoid emitting private/undocumented Apple AIR bitcode directly, which is fragile across macOS/GPU driver updates compared to Apple's officially supported MSL 4.1 + `MTL4Compiler` toolchain.
 4. **Exploit Apple Silicon TBDR (Tile Memory + Imageblocks + Raster Order Groups) for 10 MiB eDRAM:**
    - Unlike discrete immediate-mode PC GPUs where ROV/FSI hammers off-chip VRAM/L2, Apple Silicon GPUs are **Tile-Based Deferred Renderers (TBDR)** with fast on-chip tile memory and native **Raster Order Groups (`[[raster_order_group(n)]]`)**.
    - Design a **two-tier eDRAM strategy** tailored to Apple Silicon:

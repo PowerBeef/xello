@@ -1,12 +1,12 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/gpu/metal4/mesh_pipeline.h"
-#include "xmetal/gpu/common/registers.h"
-#include "xmetal/gpu/common/xenos.h"
-#include "xmetal/gpu/metal4/metal4_barrier_tracker.h"
-#include "xmetal/gpu/metal4/metal4_context.h"
-#include "xmetal/memory/memory.h"
+#include "xello/gpu/metal4/mesh_pipeline.h"
+#include "xello/gpu/common/registers.h"
+#include "xello/gpu/common/xenos.h"
+#include "xello/gpu/metal4/metal4_barrier_tracker.h"
+#include "xello/gpu/metal4/metal4_context.h"
+#include "xello/memory/memory.h"
 
 #include "primitives/prim_mesh_types.h"
 
@@ -24,7 +24,7 @@
 #include <string_view>
 #include <vector>
 
-namespace xmetal::gpu::metal4 {
+namespace xello::gpu::metal4 {
 namespace {
 
 using Catch::Approx;
@@ -32,9 +32,9 @@ using Catch::Approx;
 bool RequireLiveMetal4Device() {
   const auto caps = ProbeMetal4Capabilities();
   if (!caps.has_device) {
-    const char* req = std::getenv("XMETAL_REQUIRE_GPU");
+    const char* req = std::getenv("XELLO_REQUIRE_GPU");
     if (req != nullptr && std::string_view(req) == "1") {
-      FAIL("XMETAL_REQUIRE_GPU=1 set, but MTLCreateSystemDefaultDevice() returned nil.");
+      FAIL("XELLO_REQUIRE_GPU=1 set, but MTLCreateSystemDefaultDevice() returned nil.");
     }
     return false;
   }
@@ -51,21 +51,21 @@ float TriangleSignedArea2D(const Float4& a, const Float4& b, const Float4& c) no
   return (abx * acy) - (aby * acx);
 }
 
-void WriteGuestU32(xmetal::memory::Memory& mem, std::uint32_t phys_offset, std::uint32_t value,
+void WriteGuestU32(xello::memory::Memory& mem, std::uint32_t phys_offset, std::uint32_t value,
                    Endian endian) {
   auto* base = static_cast<std::uint8_t*>(mem.physical_ram_backing_rw());
   REQUIRE(base != nullptr);
   const std::uint32_t swapped = GpuEndianSwap32(value, endian);
-  std::memcpy(base + (phys_offset & xmetal::memory::physical_address_mask), &swapped,
+  std::memcpy(base + (phys_offset & xello::memory::physical_address_mask), &swapped,
               sizeof(swapped));
 }
 
-void WriteGuestF32(xmetal::memory::Memory& mem, std::uint32_t phys_offset, float value,
+void WriteGuestF32(xello::memory::Memory& mem, std::uint32_t phys_offset, float value,
                    Endian endian) {
   WriteGuestU32(mem, phys_offset, std::bit_cast<std::uint32_t>(value), endian);
 }
 
-void WriteGuestFloat4(xmetal::memory::Memory& mem, std::uint32_t phys_offset, const Float4& v,
+void WriteGuestFloat4(xello::memory::Memory& mem, std::uint32_t phys_offset, const Float4& v,
                       Endian endian) {
   WriteGuestF32(mem, phys_offset + 0U, v.x, endian);
   WriteGuestF32(mem, phys_offset + 4U, v.y, endian);
@@ -73,25 +73,24 @@ void WriteGuestFloat4(xmetal::memory::Memory& mem, std::uint32_t phys_offset, co
   WriteGuestF32(mem, phys_offset + 12U, v.w, endian);
 }
 
-void WriteGuestU16(xmetal::memory::Memory& mem, std::uint32_t phys_offset, std::uint16_t value,
+void WriteGuestU16(xello::memory::Memory& mem, std::uint32_t phys_offset, std::uint16_t value,
                    Endian endian) {
   auto* base = static_cast<std::uint8_t*>(mem.physical_ram_backing_rw());
   REQUIRE(base != nullptr);
   const std::uint16_t swapped = GpuEndianSwap16(value, endian);
-  std::memcpy(base + (phys_offset & xmetal::memory::physical_address_mask), &swapped,
+  std::memcpy(base + (phys_offset & xello::memory::physical_address_mask), &swapped,
               sizeof(swapped));
 }
 
-float ReadGuestF32(const xmetal::memory::Memory& mem, std::uint32_t phys_offset, Endian endian) {
+float ReadGuestF32(const xello::memory::Memory& mem, std::uint32_t phys_offset, Endian endian) {
   const auto* base = static_cast<const std::uint8_t*>(mem.physical_ram_backing_rw());
   REQUIRE(base != nullptr);
   std::uint32_t raw = 0U;
-  std::memcpy(&raw, base + (phys_offset & xmetal::memory::physical_address_mask), sizeof(raw));
+  std::memcpy(&raw, base + (phys_offset & xello::memory::physical_address_mask), sizeof(raw));
   return std::bit_cast<float>(GpuEndianSwap32(raw, endian));
 }
 
-Float4 ReadGuestFloat4(const xmetal::memory::Memory& mem, std::uint32_t phys_offset,
-                       Endian endian) {
+Float4 ReadGuestFloat4(const xello::memory::Memory& mem, std::uint32_t phys_offset, Endian endian) {
   return Float4{
       .x = ReadGuestF32(mem, phys_offset + 0U, endian),
       .y = ReadGuestF32(mem, phys_offset + 4U, endian),
@@ -420,7 +419,7 @@ TEST_CASE("Live Metal 4.1 MTL4MeshRenderPipelineDescriptor golden pixel tests fo
     SKIP("No Metal device available in sandbox; live Metal 4.1 golden test skipped.");
   }
 
-  xmetal::memory::Memory mem;
+  xello::memory::Memory mem;
   REQUIRE(mem.Initialize());
 
   Metal4Context ctx;
@@ -515,7 +514,7 @@ TEST_CASE("Live Metal 4.1 sized kPointList point sprite Mesh shader golden pixel
     SKIP("No Metal device available in sandbox; live Metal 4.1 point sprite test skipped.");
   }
 
-  xmetal::memory::Memory mem;
+  xello::memory::Memory mem;
   REQUIRE(mem.Initialize());
 
   Metal4Context ctx;
@@ -586,7 +585,7 @@ TEST_CASE("Live Metal 4.1 hardware tessellation Mesh shaders (discrete, continuo
     SKIP("No Metal device available in sandbox; live Metal 4.1 tessellation test skipped.");
   }
 
-  xmetal::memory::Memory mem;
+  xello::memory::Memory mem;
   REQUIRE(mem.Initialize());
 
   Metal4Context ctx;
@@ -739,4 +738,4 @@ TEST_CASE("Live Metal 4.1 hardware tessellation Mesh shaders (discrete, continuo
   mem.Shutdown();
 }
 
-}  // namespace xmetal::gpu::metal4
+}  // namespace xello::gpu::metal4

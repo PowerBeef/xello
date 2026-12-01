@@ -1,9 +1,9 @@
-# Copyright (c) 2026 X-Metal Contributors
+# Copyright (c) 2026 Xello Contributors
 # SPDX-License-Identifier: BSD-3-Clause
 #
-# Per-module unit tests for xmetal-kernel.
+# Per-module unit tests for xello-kernel.
 
-target_sources(xmetal-tests PRIVATE
+target_sources(xello-tests PRIVATE
   kernel_core_test.cc
   xam_xbdm_test.cc
   xboxkrnl_test.cc

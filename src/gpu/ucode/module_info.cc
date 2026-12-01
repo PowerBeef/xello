@@ -1,15 +1,15 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/gpu/ucode/module_info.h"
+#include "xello/gpu/ucode/module_info.h"
 
-#include "xmetal/gpu/common/graphics_system.h"
+#include "xello/gpu/common/graphics_system.h"
 
-namespace xmetal::gpu::ucode {
+namespace xello::gpu::ucode {
 
 std::string_view ModuleName() noexcept {
-  (void)xmetal::gpu::ModuleName();
-  return "xmetal-gpu-ucode";
+  (void)xello::gpu::ModuleName();
+  return "xello-gpu-ucode";
 }
 
-}  // namespace xmetal::gpu::ucode
+}  // namespace xello::gpu::ucode

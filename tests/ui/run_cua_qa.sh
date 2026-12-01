@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Copyright (c) 2026 X-Metal Contributors
+# Copyright (c) 2026 Xello Contributors
 # SPDX-License-Identifier: BSD-3-Clause
 #
-# Automated Native macOS 27 Liquid Glass GUI QA runner for X-Metal via cua-driver.
+# Automated Native macOS 27 Liquid Glass GUI QA runner for Xello via cua-driver.
 # Aligned 100% with docs/DESIGN.md (7-path Menu-Bar & 20-ID Accessibility Contract)
 # and docs/PRODUCT.md (Operate vs. Experience separation, 0% gameplay Liquid Glass).
 #
@@ -15,11 +15,11 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 PLAN_PATH="${SCRIPT_DIR}/cua_qa_plan.json"
 
-BUNDLE_ID="com.xmetal.emulator"
+BUNDLE_ID="com.xello.emulator"
 VIRTUAL_DISPLAY_WIDTH=1440
 VIRTUAL_DISPLAY_HEIGHT=900
-VIRTUAL_DISPLAY_NAME="X-Metal UI QA"
-SESSION_ID="xmetal-ui-qa-$$"
+VIRTUAL_DISPLAY_NAME="Xello UI QA"
+SESSION_ID="xello-ui-qa-$$"
 
 DRY_RUN=0
 NO_RECORDING=0
@@ -38,7 +38,7 @@ SYNTHETIC_XEX_PATH=""
 
 usage() {
   cat <<'EOF'
-X-Metal Native macOS GUI QA Runner (cua-driver)
+Xello Native macOS GUI QA Runner (cua-driver)
 
 Usage:
   ./tests/ui/run_cua_qa.sh [OPTIONS]
@@ -50,8 +50,8 @@ Options:
                             generation, print the planned cua-driver execution steps,
                             and exit without launching any GUI application or touching
                             .local-baselines/.
-  --app <path>              Path to a specific X-Metal.app bundle to launch. When
-                            omitted, cua-driver launches bundle_id com.xmetal.emulator.
+  --app <path>              Path to a specific Xello.app bundle to launch. When
+                            omitted, cua-driver launches bundle_id com.xello.emulator.
   --recording-dir <path>    Directory for QA report JSON, screenshots, and trajectory
                             recordings (default: .local-baselines/ui_qa).
   --no-recording            Skip cua-driver start_recording / stop_recording capture
@@ -92,7 +92,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     --app)
       if [[ $# -lt 2 || -z "${2}" ]]; then
-        log_err "--app requires a path to X-Metal.app"
+        log_err "--app requires a path to Xello.app"
         usage >&2
         exit 2
       fi
@@ -252,7 +252,7 @@ for idx, (va, cnt) in enumerate([(MAIN_VA, len(main_words)), (HELPER_VA, len(hel
 struct.pack_into(">I", pe, IAT_RVA, (0x00 << 24) | VD_SWAP_ORD)
 struct.pack_into(">I", pe, THUNK_RVA, (0x01 << 24) | VD_SWAP_ORD)
 
-# 2. Construct XEX2 headers matching include/xmetal/kernel/xex_headers.h
+# 2. Construct XEX2 headers matching include/xello/kernel/xex_headers.h
 opt_count = 7
 hdr = bytearray(24 + opt_count * 8)
 opts = []
@@ -331,13 +331,13 @@ payload = bytes(hdr) + bytes(pe)
 with open(out_path, "wb") as f:
     f.write(payload)
 
-# Mark read-only to honor X-Metal's read-only game package invariant.
+# Mark read-only to honor Xello's read-only game package invariant.
 os.chmod(out_path, 0o444)
 PYEOF
   printf '%s\n' "${out_file}"
 }
 
-# Mandatory cleanup trap: ALWAYS stops recording, quits com.xmetal.emulator,
+# Mandatory cleanup trap: ALWAYS stops recording, quits com.xello.emulator,
 # removes /tmp synthetic fixture, destroys virtual agent_display, and ends session.
 cleanup() {
   local exit_code=$?
@@ -382,7 +382,7 @@ cleanup() {
     CUA_SESSION_STARTED=0
   fi
 
-  if [[ -n "${SYNTHETIC_TMP_DIR}" && "${SYNTHETIC_TMP_DIR}" == /tmp/xmetal_ui_qa_* && -d "${SYNTHETIC_TMP_DIR}" ]]; then
+  if [[ -n "${SYNTHETIC_TMP_DIR}" && "${SYNTHETIC_TMP_DIR}" == /tmp/xello_ui_qa_* && -d "${SYNTHETIC_TMP_DIR}" ]]; then
     log_info "Cleanup: removing ephemeral synthetic fixture (${SYNTHETIC_TMP_DIR})..."
     chmod -R u+w "${SYNTHETIC_TMP_DIR}" >/dev/null 2>&1 || true
     rm -rf "${SYNTHETIC_TMP_DIR}" >/dev/null 2>&1 || true
@@ -500,7 +500,7 @@ if [[ ${DRY_RUN} -eq 1 ]]; then
   fi
 
   # Verify clean-room synthetic XEX2 generation in an ephemeral /tmp directory and verify bytes.
-  SYNTHETIC_TMP_DIR="$(mktemp -d /tmp/xmetal_ui_qa_dryrun_XXXXXX)"
+  SYNTHETIC_TMP_DIR="$(mktemp -d /tmp/xello_ui_qa_dryrun_XXXXXX)"
   SYNTHETIC_XEX_PATH="$(create_synthetic_xex_fixture "${SYNTHETIC_TMP_DIR}")"
   python3 - "${SYNTHETIC_XEX_PATH}" <<'PYEOF'
 import os
@@ -542,10 +542,10 @@ PYEOF
   7. Scenario 01: cua-driver call launch_app + set_window_frame + get_window_state/verify_state (Operate Library)
   8. Scenario 02: cua-driver call invoke_menu ["View","Show Hardware Diagnostics"] -> diagnostics.sheet -> press_key escape -> absent
   9. Scenario 03: cua-driver call hotkey ["cmd",","] -> settings.tab.{graphics,audio,input,system} + mandatory controls -> hotkey ["cmd","w"]
- 10. Scenario 04: Launch ephemeral /tmp/xmetal_ui_qa_*/synthetic_loop.xex -> viewport.metalHost PRESENT & viewport.pauseHud ABSENT (Zero-Gameplay-Glass)
+ 10. Scenario 04: Launch ephemeral /tmp/xello_ui_qa_*/synthetic_loop.xex -> viewport.metalHost PRESENT & viewport.pauseHud ABSENT (Zero-Gameplay-Glass)
  11. Scenario 05: cua-driver call invoke_menu ["Emulation","Pause / Resume"] -> viewport.pauseHud + hud.{resume,reset,stop,settings}Button PRESENT -> run_steps click hud.resumeButton -> viewport.pauseHud ABSENT
  12. Scenario 06: cua-driver call invoke_menu ["Emulation","Stop"] -> viewport.metalHost ABSENT & Library restored -> hotkey ["cmd","q"]
- 13. Trap cleanup: stop_recording -> quit app -> remove agent_display -> end_session -> rm -rf /tmp/xmetal_ui_qa_*
+ 13. Trap cleanup: stop_recording -> quit app -> remove agent_display -> end_session -> rm -rf /tmp/xello_ui_qa_*
 EOF
   log_info "DRY-RUN PASSED."
   exit 0
@@ -626,7 +626,7 @@ import sys
 
 report = {
     "schema_version": "1.0",
-    "suite": "xmetal-macos27-cua-ui-qa",
+    "suite": "xello-macos27-cua-ui-qa",
     "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
     "bundle_id": bundle_id,
     "app_path": app_path or None,
@@ -717,7 +717,7 @@ if [[ "${HAS_ACCESSIBILITY}" != "true" || "${HAS_SCREEN_RECORDING}" != "true" ]]
     fi
   fi
   log_err "Missing required macOS TCC permission(s) for CuaDriver: ${MISSING_LIST}."
-  log_err "Action required (manual approval — X-Metal QA never bypasses macOS permissions):"
+  log_err "Action required (manual approval — Xello QA never bypasses macOS permissions):"
   log_err "  1. Run: cua-driver permissions grant"
   log_err "  2. In System Settings > Privacy & Security, enable CuaDriver (/Applications/CuaDriver.app)"
   log_err "     under BOTH Accessibility and Screen & System Audio Recording."
@@ -763,7 +763,7 @@ if [[ ${NO_RECORDING} -eq 0 ]]; then
 fi
 
 # Create ephemeral read-only synthetic XEX2 fixture in /tmp (cleaned up by EXIT trap).
-SYNTHETIC_TMP_DIR="$(mktemp -d /tmp/xmetal_ui_qa_XXXXXX)"
+SYNTHETIC_TMP_DIR="$(mktemp -d /tmp/xello_ui_qa_XXXXXX)"
 SYNTHETIC_XEX_PATH="$(create_synthetic_xex_fixture "${SYNTHETIC_TMP_DIR}")"
 log_info "Prepared ephemeral read-only synthetic XEX2 fixture: ${SYNTHETIC_XEX_PATH} (TitleID=584D0009)"
 
@@ -1056,7 +1056,7 @@ def click_by_identifier(pid: int, wid: int, identifier: str, tag: str) -> dict:
     )
 
 
-def launch_xmetal(additional_args=None, urls=None) -> tuple:
+def launch_xello(additional_args=None, urls=None) -> tuple:
     args = {}
     if app_path:
         args["name"] = app_path
@@ -1107,7 +1107,7 @@ def run_scenario(sc_id: str, name: str, fn):
 
 # Scenario 01: Cold launch & Operate mode verification
 def scenario_01(rec):
-    pid, wid = launch_xmetal()
+    pid, wid = launch_xello()
     ctx["pid"] = pid
     ctx["main_wid"] = wid
     # Deterministic verify_state check that main window exists.
@@ -1190,7 +1190,7 @@ def scenario_03(rec):
     try:
         settings_win = wait_for_window(pid, timeout_s=4.0, exclude_ids=before_ids)
     except RuntimeError:
-        cua_call("invoke_menu", {"pid": pid, "window_id": wid, "path": ["X-Metal", "Settings..."]})
+        cua_call("invoke_menu", {"pid": pid, "window_id": wid, "path": ["Xello", "Settings..."]})
         settings_win = wait_for_window(pid, timeout_s=6.0, exclude_ids=before_ids)
     swid = int(settings_win["window_id"])
     move_window_to_agent_display(pid, swid, 620, 520)
@@ -1273,7 +1273,7 @@ def scenario_04(rec):
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline and list_app_windows(pid):
             time.sleep(0.2)
-        pid, wid = launch_xmetal(additional_args=["--open", synthetic_xex_path])
+        pid, wid = launch_xello(additional_args=["--open", synthetic_xex_path])
         ctx["pid"] = pid
         ctx["main_wid"] = wid
 

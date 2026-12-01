@@ -1,9 +1,9 @@
-# X-Metal System Architecture Specification
+# Xello System Architecture Specification
 
-**Project:** **X-Metal** — Ground-Up Xbox 360 Emulator for Apple Silicon Macs (**BSD-3-Clause**)  
+**Project:** **Xello** — Ground-Up Xbox 360 Emulator for Apple Silicon Macs (**BSD-3-Clause**)  
 **Target Platform Floor:** Apple Silicon (`arm64`), **macOS 27.0+** (`MACOSX_DEPLOYMENT_TARGET=27.0`), **`MTLGPUFamilyApple9`+ (Apple M3/M4/M5/M6) + `MTLGPUFamilyMetal4`**, **Metal 4.1** (`MTLLanguageVersion4_1`), **C++23** (Apple Clang 21), **Swift 6.4.2**  
 **Verified Reference Host:** `macOS 27.2.1` (Build `26B131`, Darwin `27.2.0`, `RELEASE_ARM64_T8152`) · Xcode `27.2` (`27B52`, `MacOSX27.2.sdk`) · **Apple M6** (12 cores: 2 Super + 4 Performance + 6 Efficiency, 16 GiB UMA, 16 KiB host pages, 128 B cache lines)  
-**Canonical Identity:** C++23 namespace `xmetal::*` · Swift App Target `XMetalApp` · Bridge Module `XMetalBridge` · Shader Archive `XMetalShaders.metallib` · Bundle ID `com.xmetal.emulator`
+**Canonical Identity:** C++23 namespace `xello::*` · Swift App Target `XelloApp` · Bridge Module `XelloBridge` · Shader Archive `XelloShaders.metallib` · Bundle ID `com.xello.emulator`
 
 > **Companion Documents & Verified Phase-1 Ground Truth**  
 > Every hardware invariant, macOS 27 / Metal 4.1 symbol, Xbox 360 subsystem detail, and toolchain rule in this specification is grounded in the verified Phase-1 research corpus and synchronized with the operational handbook and phased execution plan:
@@ -22,31 +22,31 @@
 
 Legacy Xbox 360 emulators carry deep Windows / x86-64 / discrete-GPU (D3D12/Vulkan) assumptions that actively fight Apple Silicon hardware: 4 KiB OS page-fault write-watching across aliased memory views, duplicated 512 MiB GPU mirrors with PCIe staging/readback stalls, host geometry shaders unsupported by Metal, fragile MoltenVK/SPIRV-Cross translation layers, and SDL2/Win32 audio/input stacks.
 
-**X-Metal** preserves the battle-tested conceptual foundations of Xenia Canary (compact SSA HIR with late byte-swap fusion, hardened LL/SC reservation granules, bit-exact 10 MiB eDRAM math, modular HLE kernel/VFS/XMA2) and ReXGlue SDK (acyclic C++23 library DAG, strict `IGraphicsSystem` boundary, $O(1)$ TLSF guest allocation, persistent AOT optimization, typed CVars and declarative TOML profiles), while redesigning every hardware boundary from scratch around **Apple Silicon UMA, 16 KiB pages, 128 B cache lines, TBDR tile memory, and native Metal 4.1**:
+**Xello** preserves the battle-tested conceptual foundations of Xenia Canary (compact SSA HIR with late byte-swap fusion, hardened LL/SC reservation granules, bit-exact 10 MiB eDRAM math, modular HLE kernel/VFS/XMA2) and ReXGlue SDK (acyclic C++23 library DAG, strict `IGraphicsSystem` boundary, $O(1)$ TLSF guest allocation, persistent AOT optimization, typed CVars and declarative TOML profiles), while redesigning every hardware boundary from scratch around **Apple Silicon UMA, 16 KiB pages, 128 B cache lines, TBDR tile memory, and native Metal 4.1**:
 
 1. **Zero-Copy Apple Silicon UMA:** The Xbox 360's 512 MiB unified GDDR3 memory maps onto a **single dedicated permanently-`PROT_READ|PROT_WRITE` 16 KiB-aligned host allocation** wrapped in one zero-copy `MTLStorageModeShared` `MTLBuffer` (`newBufferWithBytesNoCopy:`). Vertex pulls (`vfetch`), index reads, `memexport` scatter writes, GPU texture untiling, and CPU-read eDRAM resolves touch the same physical DRAM with zero staging duplication.
 2. **Pure Metal 4.1 (`MTLLanguageVersion4_1`) & TBDR-First eDRAM:** Direct `Xenos UCODE -> SSA IR -> MSL 4.1` compilation via async `MTL4Compiler` with zero MoltenVK, zero DXIL/`libmetalirconverter`, and zero undocumented private AIR bitcode. A **Two-Tier 10 MiB eDRAM Engine** pairs an ultra-fast native TBDR path (Memoryless MSAA + `RGBA16Float` programmable blending + Tile Shader resolve) with automatic per-render-pass escalation to a bit-exact Raster Order Group (`[[raster_order_group(n)]]`) + Imageblock fallback whenever a title exploits eDRAM tile/depth-column-swap aliasing.
 3. **Hybrid Tier-1 ARM64 JIT + Tier-2 Persistent AOT Cache:** Turnkey immediate boot via fast `PPC64 -> HIR -> ARM64` dynamic JIT, upgraded transparently in the background on Efficiency cores into a content-addressed persistent AOT ARM64 cache loaded once into `MAP_JIT` on warm boot—delivering near-static AOT performance with **zero gameplay W^X toggles**, full self-modifying code (SMC) support, and 100% AMFI + Hardened Runtime (`com.apple.security.cs.allow-jit` + Library Validation) compliance.
-4. **Native macOS 27 Platform Layer:** 100% C++23 real-time audio (CoreAudio AUHAL + `os_workgroup_t` + `AudioWorkIntervalCreate` + Accelerate `vDSP`), native `GameController` + macOS 27 `GCControllerHomeButtonSettingsManager` (Xbox Guide button) + `LSSupportsGameMode = YES`, `CAMetalDisplayLink` 120 Hz ProMotion VRR + EDR/HDR, and a Swift 6.4.2 Liquid Glass app shell (`XMetalApp`) that unmounts backdrop glass during active gameplay.
+4. **Native macOS 27 Platform Layer:** 100% C++23 real-time audio (CoreAudio AUHAL + `os_workgroup_t` + `AudioWorkIntervalCreate` + Accelerate `vDSP`), native `GameController` + macOS 27 `GCControllerHomeButtonSettingsManager` (Xbox Guide button) + `LSSupportsGameMode = YES`, `CAMetalDisplayLink` 120 Hz ProMotion VRR + EDR/HDR, and a Swift 6.4.2 Liquid Glass app shell (`XelloApp`) that unmounts backdrop glass during active gameplay.
 
 ### 1.2 Verified Hardware, OS & Toolchain Invariants
 
-| Dimension | Verified Baseline (`MacOSX27.2.sdk` / Local Host) | Architectural Contract in X-Metal |
+| Dimension | Verified Baseline (`MacOSX27.2.sdk` / Local Host) | Architectural Contract in Xello |
 | :--- | :--- | :--- |
 | **Target OS & Hardware Floor** | **macOS `27.0+`** (verified `27.2.1` / `26B131`), `arm64`, **`MTLGPUFamilyApple9`+ (Apple M3 / M4 / M5 / M6) + `MTLGPUFamilyMetal4` hard minimum** | Startup asserts `supportsFamily(.apple9) && supportsFamily(.metal4)`, unconditionally guaranteeing Apple Silicon Dynamic Caching, hardware Mesh Shaders, and pure Metal 4.1 (`MTLLanguageVersion4_1`); zero Intel/x86_64 or pre-M3 paths. |
 | **CPU Topology & ISA Detection** | Reference Apple M6: 12 cores — **2 Super** (192 KiB L1I, 128 KiB L1D, 20 MiB L2) + **4 Performance** (128 KiB L1I, 64 KiB L1D, 20 MiB L2) + **6 Efficiency** (160 KiB L1I, 96 KiB L1D, 8 MiB L2) | Dynamically detects core tiers (`hw.nperflevels` — M6 3-tier `2S+4P+6E` vs M3/M4/M5 2-tier P+E) and optional CPU features (`FEAT_AFP`, `FEAT_CSSC` via `sysctlbyname`) at runtime; on M6, 6 Super+Performance cores match Xenon's **6 hardware threads** 1:1 while 6 Efficiency cores absorb Tier-2 AOT, `MTL4Compiler`, and VFS decompression. |
 | **Page & Cache Geometry** | `hw.pagesize = 16384` (16 KiB); `hw.cachelinesize = 128` bytes | 128 B cache line matches Xenon `dcbz128` and reservation granules exactly; 4 KiB guest pages managed via software dirty bitmap + `FEAT_CRC32` sub-page hashing. |
 | **Unified Memory Budget** | 16 GiB UMA (`17,179,869,184` B) baseline | 512 MiB guest RAM = 3.1% of RAM; strict residency/heap budgets and zero `swift-mlx` on the emulation hot path. |
 | **Metal & GPU Families** | Metal `4.1` (`MTLLanguageVersion4_1`), **`MTLGPUFamilyApple9 = 1009` (M3/M4) + `MTLGPUFamilyMetal4 = 5002` floor**; dynamically detects `MTLGPUFamilyApple10 = 1010` (M5) / `MTLGPUFamilyApple11 = 1011` (M6) | Exclusively `MTL4*` command/compiler/argument/residency stack; runtime-detected M5/M6 Neural Accelerators (`MTLTensor` FP8/FP4); `debug.iogpu.metal4_disable_async_mapping = 0`, `iogpu.dynamic_lwm = 1`. |
-| **License & Third-Party Deps** | **BSD-3-Clause** (all clean-room X-Metal source); **pinned Git submodules** under `third_party/` | Deterministic commits, isolated from `-Wall -Wextra -Werror`, 100% offline sandbox builds after clone; LGPL-2.1 deps (`libmspack`, minimal XMA/XMA2-only `ffmpeg-xma`) packaged strictly as embedded Developer ID–signed `.dylib`s in `Contents/Frameworks/`. |
+| **License & Third-Party Deps** | **BSD-3-Clause** (all clean-room Xello source); **pinned Git submodules** under `third_party/` | Deterministic commits, isolated from `-Wall -Wextra -Werror`, 100% offline sandbox builds after clone; LGPL-2.1 deps (`libmspack`, minimal XMA/XMA2-only `ffmpeg-xma`) packaged strictly as embedded Developer ID–signed `.dylib`s in `Contents/Frameworks/`. |
 | **C++ & Swift Compilers** | Apple Clang `21.0.0` (`-std=c++23`, `__cplusplus == 202302L`); Apple Swift `6.4.2` (`-cxx-interoperability-mode=default`) | All linked C++23 static libraries compiled strictly with Apple Clang 21 (never mixing Homebrew LLVM `libc++`). Homebrew LLVM `23.1.6` used solely for offline `clang-tidy`/`clang-format`/`clangd`. |
-| **Build Orchestration** | CMake `4.5.1` + Ninja `1.13.2` + `ccache`; XcodeGen `2.49.0` -> `X-Metal.xcodeproj` | SwiftPM targets (if any) must specify `.cxx2b` / `.gnucxx2b` (SwiftPM lacks `.cxx23`). Static `.metal` shaders built by Xcode's Metal Toolchain (`XMetalShaders.metallib`). |
+| **Build Orchestration** | CMake `4.5.1` + Ninja `1.13.2` + `ccache`; XcodeGen `2.49.0` -> `Xello.xcodeproj` | SwiftPM targets (if any) must specify `.cxx2b` / `.gnucxx2b` (SwiftPM lacks `.cxx23`). Static `.metal` shaders built by Xcode's Metal Toolchain (`XelloShaders.metallib`). |
 
 ### 1.3 macOS 27 Explicit Deprecation & Exclusion Rules
 
-Verified directly from `MacOSX27.2.sdk` headers, X-Metal **forbids** use of the following deprecated/removed APIs anywhere in the codebase:
+Verified directly from `MacOSX27.2.sdk` headers, Xello **forbids** use of the following deprecated/removed APIs anywhere in the codebase:
 
-| Forbidden Legacy API / Key | Status on macOS 27 / Metal 4.1 | Mandatory X-Metal Replacement |
+| Forbidden Legacy API / Key | Status on macOS 27 / Metal 4.1 | Mandatory Xello Replacement |
 | :--- | :--- | :--- |
 | `MTLStorageModeManaged`, `didModifyRange:`, `synchronizeResource:` | Deprecated (`macos(27.0)`) — no-op on Apple Silicon | `MTLStorageModeShared`, `MTLStorageModePrivate`, `MTLStorageModeMemoryless` |
 | `MTLPixelFormatDepth24Unorm_Stencil8`, `X24_Stencil8`, `isDepth24Stencil8PixelFormatSupported` | Never supported on Apple Silicon; deprecated (`macos(27.0)`) | `MTLPixelFormatDepth32Float_Stencil8` (+ `20e4` conversion shaders) |
@@ -65,42 +65,42 @@ Verified directly from `MacOSX27.2.sdk` headers, X-Metal **forbids** use of the 
 
 ### 2.1 Hybrid CMake + XcodeGen Build Architecture
 
-X-Metal splits its build into two cleanly decoupled layers so C++23 engine engineers get sub-second Ninja/`ctest` iteration while macOS UI, Metal 4.1 shader compilation, Instruments profiling, and Developer ID archiving remain native Xcode targets:
+Xello splits its build into two cleanly decoupled layers so C++23 engine engineers get sub-second Ninja/`ctest` iteration while macOS UI, Metal 4.1 shader compilation, Instruments profiling, and Developer ID archiving remain native Xcode targets:
 
 1. **C++23 Emulation Core (CMake `4.5.1` + Ninja `1.13.2` + `ccache`):**
-   - Builds **15 static C++23 libraries** plus headless CLI `xmetal-cli` and unit test runner `xmetal-tests`, with all third-party dependencies tracked as **pinned Git submodules under `third_party/`** (deterministic commits, isolated from strict `-Wall -Wextra -Werror` warning flags on `xmetal-*` targets, guaranteeing **100% offline builds** inside the terminal sandbox after initial clone).
+   - Builds **15 static C++23 libraries** plus headless CLI `xello-cli` and unit test runner `xello-tests`, with all third-party dependencies tracked as **pinned Git submodules under `third_party/`** (deterministic commits, isolated from strict `-Wall -Wextra -Werror` warning flags on `xello-*` targets, guaranteeing **100% offline builds** inside the terminal sandbox after initial clone).
    - Pins `CMAKE_CXX_COMPILER` to Xcode 27.2's Apple Clang `21.0.0` (`/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang++`) across `Debug`, `Profile` (`-O2 -g -fno-omit-frame-pointer`, `dwarf-with-dsym`), and `Release` (`-O3 -flto=thin`, `dwarf-with-dsym`) presets.
-   - Mirrors ReXGlue SDK's clean `EXPORT_NAME` target aliasing: every library `xmetal-<mod>` automatically exposes a namespaced CMake alias (`xmetal::base`, `xmetal::memory`, etc.) and strict `target_include_directories` boundaries (`#pragma once`, `<xmetal/...>` public headers).
-2. **Native macOS 27 App & Shader Bundle (XcodeGen `2.49.0` -> `X-Metal.xcodeproj`):**
-   - Declarative `project.yml` generates `X-Metal.xcodeproj` (zero `.pbxproj` merge conflicts) containing:
-     - **`XMetalApp`:** Swift 6.4.2 + SwiftUI macOS 27 Liquid Glass app target (`com.xmetal.emulator`), linked against `xmetal-bridge` and its transitive static core archive (`libxmetal_core.a` merging the 15 `xmetal-*` libs + permissive static submodules) via a pre-build CMake/Ninja phase tracked by explicit `.xcfilelist` inputs/outputs, plus **embedded LGPL-2.1 `.dylib`s** (`libmspack`, minimal XMA/XMA2-only `ffmpeg-xma`) under `X-Metal.app/Contents/Frameworks/` (`@rpath`, signed for Hardened Runtime Library Validation).
-     - **`XMetalShaders.metallib`:** Static Metal 4.1 `.metal` kernels (Tier-A/Tier-B eDRAM tile resolve, 32×32 texture untiling, `CTX1`/`DXT3A` compute decoders, Object+Mesh primitive expanders, EDR/HDR presentation tone-mapping) compiled cleanly through Xcode's Metal Toolchain Cryptex.
-     - **`XMetal.entitlements`:** Minimal Hardened Runtime entitlements (`com.apple.security.cs.allow-jit = true`, `com.apple.security.app-sandbox = false`, Library Validation retained). Whenever Hardened Runtime Library Validation is active, `X-Metal.app` and embedded `Contents/Frameworks/*.dylib`s MUST share the **same Team ID** (local **Apple Development** cert during Phases 0–8; **Developer ID Application + `--timestamp`** in Phase 9); pure ad-hoc (`-`) signing is strictly a fallback for local non-Hardened-Runtime `Debug` builds (or Phase 0 before embedded `.dylib`s) when no Apple Development cert is configured.
+   - Mirrors ReXGlue SDK's clean `EXPORT_NAME` target aliasing: every library `xello-<mod>` automatically exposes a namespaced CMake alias (`xello::base`, `xello::memory`, etc.) and strict `target_include_directories` boundaries (`#pragma once`, `<xello/...>` public headers).
+2. **Native macOS 27 App & Shader Bundle (XcodeGen `2.49.0` -> `Xello.xcodeproj`):**
+   - Declarative `project.yml` generates `Xello.xcodeproj` (zero `.pbxproj` merge conflicts) containing:
+     - **`XelloApp`:** Swift 6.4.2 + SwiftUI macOS 27 Liquid Glass app target (`com.xello.emulator`), linked against `xello-bridge` and its transitive static core archive (`libxello_core.a` merging the 15 `xello-*` libs + permissive static submodules) via a pre-build CMake/Ninja phase tracked by explicit `.xcfilelist` inputs/outputs, plus **embedded LGPL-2.1 `.dylib`s** (`libmspack`, minimal XMA/XMA2-only `ffmpeg-xma`) under `Xello.app/Contents/Frameworks/` (`@rpath`, signed for Hardened Runtime Library Validation).
+     - **`XelloShaders.metallib`:** Static Metal 4.1 `.metal` kernels (Tier-A/Tier-B eDRAM tile resolve, 32×32 texture untiling, `CTX1`/`DXT3A` compute decoders, Object+Mesh primitive expanders, EDR/HDR presentation tone-mapping) compiled cleanly through Xcode's Metal Toolchain Cryptex.
+     - **`Xello.entitlements`:** Minimal Hardened Runtime entitlements (`com.apple.security.cs.allow-jit = true`, `com.apple.security.app-sandbox = false`, Library Validation retained). Whenever Hardened Runtime Library Validation is active, `Xello.app` and embedded `Contents/Frameworks/*.dylib`s MUST share the **same Team ID** (local **Apple Development** cert during Phases 0–8; **Developer ID Application + `--timestamp`** in Phase 9); pure ad-hoc (`-`) signing is strictly a fallback for local non-Hardened-Runtime `Debug` builds (or Phase 0 before embedded `.dylib`s) when no Apple Development cert is configured.
 
 ### 2.2 Complete 15-Module Acyclic Dependency DAG
 
 ```mermaid
 flowchart TD
-    APP["XMetalApp (Swift 6.4.2 Liquid Glass)"]
-    SHADERS["XMetalShaders.metallib (Metal 4.1)"]
-    BRIDGE["xmetal-bridge (XMetalBridge C/C++23 Facade)"]
-    CLI["xmetal-cli (Headless Runner)"]
-    TESTS["xmetal-tests (Catch2 + PPC/GPU Suite)"]
-    RUNTIME["xmetal-runtime (Emulator Orchestrator)"]
+    APP["XelloApp (Swift 6.4.2 Liquid Glass)"]
+    SHADERS["XelloShaders.metallib (Metal 4.1)"]
+    BRIDGE["xello-bridge (XelloBridge C/C++23 Facade)"]
+    CLI["xello-cli (Headless Runner)"]
+    TESTS["xello-tests (Catch2 + PPC/GPU Suite)"]
+    RUNTIME["xello-runtime (Emulator Orchestrator)"]
 
-    KERNEL["xmetal-kernel (XEX2, xboxkrnl, xam, xbdm)"]
-    GPU_M4["xmetal-gpu-metal4 (Native Metal 4.1 IGraphicsSystem)"]
-    APU["xmetal-apu (C++23 AUHAL, XMA2, IAudioSystem)"]
-    HID["xmetal-hid (GameController, IInputSystem)"]
-    CPU_AOT["xmetal-cpu-aot (Tier-2 Background AOT Cache)"]
-    CPU_A64["xmetal-cpu-a64 (Tier-1 ARM64 MAP_JIT Backend)"]
-    CPU_HIR["xmetal-cpu-hir (SSA HIR + Opt Passes)"]
-    CPU_PPC["xmetal-cpu-ppc (Xenon PPC64/VMX128 Frontend)"]
-    GPU_UCODE["xmetal-gpu-ucode (UCODE -> SSA IR -> MSL 4.1)"]
-    GPU_COMMON["xmetal-gpu-common (IGraphicsSystem, PM4, eDRAM Meta)"]
-    VFS["xmetal-vfs (Host, GDFX, ZAR, STFS, GOD)"]
-    MEM["xmetal-memory (512 MiB UMA, 16 KiB, TLSF, Dirty Bitmap)"]
-    BASE["xmetal-base (CVars, Logging, Clocks, QoS, TOML)"]
+    KERNEL["xello-kernel (XEX2, xboxkrnl, xam, xbdm)"]
+    GPU_M4["xello-gpu-metal4 (Native Metal 4.1 IGraphicsSystem)"]
+    APU["xello-apu (C++23 AUHAL, XMA2, IAudioSystem)"]
+    HID["xello-hid (GameController, IInputSystem)"]
+    CPU_AOT["xello-cpu-aot (Tier-2 Background AOT Cache)"]
+    CPU_A64["xello-cpu-a64 (Tier-1 ARM64 MAP_JIT Backend)"]
+    CPU_HIR["xello-cpu-hir (SSA HIR + Opt Passes)"]
+    CPU_PPC["xello-cpu-ppc (Xenon PPC64/VMX128 Frontend)"]
+    GPU_UCODE["xello-gpu-ucode (UCODE -> SSA IR -> MSL 4.1)"]
+    GPU_COMMON["xello-gpu-common (IGraphicsSystem, PM4, eDRAM Meta)"]
+    VFS["xello-vfs (Host, GDFX, ZAR, STFS, GOD)"]
+    MEM["xello-memory (512 MiB UMA, 16 KiB, TLSF, Dirty Bitmap)"]
+    BASE["xello-base (CVars, Logging, Clocks, QoS, TOML)"]
 
     APP --> BRIDGE
     APP --> SHADERS
@@ -150,39 +150,39 @@ flowchart TD
 
 | # | CMake Target | C++23 Namespace | Responsibility & Strict Boundary Rules | Direct Dependencies |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | `xmetal-base` | `xmetal::base` | Typed CVar registry (CLI > Env > Per-Game TOML > Global TOML > Defaults, late registration), `os_log`/`os_signpost`/Tracy sinks, `CNTVCT_EL0` ordered clock, Apple Silicon QoS thread helpers, `FEAT_CRC32` utilities, TOML parser. | macOS System libs |
-| 2 | `xmetal-memory` | `xmetal::memory` | 4 GiB guest VA window, dedicated permanently-RW 16 KiB-aligned 512 MiB backing, `mach_vm_remap` mirrors (`0xA0000000`/`0xC0000000`), `0xE0000000` `+0x1000` translator, `VirtualHeap`, `PhysicalHeap`, TLSF `GuestAllocator`, 4 KiB dirty table + `FEAT_CRC32` verifier, MMIO dispatch registry. | `xmetal-base` |
-| 3 | `xmetal-cpu-hir` | `xmetal::cpu::hir` | Pure platform-agnostic typed SSA HIR (`HIRBuilder`, `Instr`, `Value`, `Block`, generic context-offset POD descriptors), 8-stage optimization pipeline (including `ContextPromotionPass` and late `MemorySequenceCombinationPass`), linear-scan register allocation. | `xmetal-base` |
-| 4 | `xmetal-cpu-ppc` | `xmetal::cpu::ppc` | `alignas(128) PPCContext`, Xenon PPC64 + VMX128 decoder, basic-block/CFG builder, PPC->HIR emitters (lowering guest instructions via `HIRBuilder`), `FPSCR`/`VSCR` semantics. | `xmetal-base`, `xmetal-memory`, `xmetal-cpu-hir` |
-| 5 | `xmetal-cpu-a64` | `xmetal::cpu::a64` | Tier-1 ARM64 dynamic JIT backend (`MAP_JIT` arena, `pthread_jit_write_protect_np`, `sys_icache_invalidate`, NEON VMX128, `REV*`, hardened 128 B LL/SC granules + `FEAT_LSE`, `FEAT_FRINTTS`/`FEAT_AFP`/`FEAT_CSSC`, indirection table + `ResolveFunctionThunk`, JIT PC symbol map). | `xmetal-base`, `xmetal-memory`, `xmetal-cpu-hir`, `xmetal-cpu-ppc` |
-| 6 | `xmetal-cpu-aot` | `xmetal::cpu::aot` | Tier-2 background optimizing recompiler & persistent content-addressed `.xmaot` cache (warm-boot single-copy load into `MAP_JIT`, runtime CFG profiling intake, SMC block invalidation). | `xmetal-base`, `xmetal-cpu-hir`, `xmetal-cpu-ppc`, `xmetal-cpu-a64` |
-| 7 | `xmetal-vfs` | `xmetal::vfs` | `VirtualFileSystem`, NT path mapping (`game:`, `cache:`, `content:`), modular `IVfsDevice` implementations: `HostPathDevice`, `DiscImageDevice` (GDFX Redump XGD3/XGD2 & trimmed XISO + multi-disc swap), `DiscZArchiveDevice` (`.zar` Zstd), `StfsContainerDevice` (STFS), `XContentContainerDevice` (GOD/SVOD). | `xmetal-base` |
-| 8 | `xmetal-kernel` | `xmetal::kernel` | XEX2 loader (retail/devkit AES-128-CBC, LZX decompression, multi-module DLL ordinal resolution), `KernelState`, `ObjectTable`, `XThread`/`XHostThread` (guest `KPCR`/`KTHREAD` in `r13`, fibers, APC/DPC, TLS), NT sync objects (`XMutant`, `XEvent`, `XSemaphore`, `XTimer`), `xboxkrnl.exe`, `xam.xex` (`ProfileManager`, `ContentManager`, achievements, saves, XNet stubs), `xbdm.xex`. | `xmetal-base`, `xmetal-memory`, `xmetal-vfs`, `xmetal-cpu-a64`, `xmetal-gpu-common`, `xmetal-apu`, `xmetal-hid` |
-| 9 | `xmetal-gpu-common` | `xmetal::gpu` | Abstract **`IGraphicsSystem`** interface (zero Metal headers exposed to kernel!), Xenos PM4 command processor, `RegisterFile`, eDRAM 80×16 tile/format definitions (`7e3`, `20e4`, PWL), 32×32 texture swizzle math, `NullGraphicsSystem` for headless testing. | `xmetal-base`, `xmetal-memory` |
-| 10 | `xmetal-gpu-ucode` | `xmetal::gpu::ucode` | Xenos R500 VLIW microcode disassembler, `AnalyzeUcode` control-flow structurer, SSA shader IR, direct **MSL 4.1** source generator (`vfetch`, `tfetch`, `memexport`, tessellation domain, Tier-A programmable blend & Tier-B ROV epilogues). | `xmetal-base`, `xmetal-gpu-common` |
-| 11 | `xmetal-gpu-metal4` | `xmetal::gpu::metal4` | Native Metal 4.1 `IGraphicsSystem` implementation (thin Objective-C++23/ARC-disabled `MTL4*` engine): zero-copy 512 MiB `MTLBuffer`, `MTL4CommandQueue`/`Allocator`/`Buffer`, unified `MTL4ComputeCommandEncoder`, `MTL4ArgumentTable`, `MTLTextureViewPool`, `MTLResidencySet`, `MTL4Compiler`/`MTL4Archive`, Two-Tier eDRAM Engine, Object+Mesh pipelines, `MTL4FX*`, `CAMetalDisplayLink` & EDR/HDR. | `xmetal-base`, `xmetal-memory`, `xmetal-gpu-common`, `xmetal-gpu-ucode`, `Metal.framework`, `MetalFX.framework`, `QuartzCore.framework` |
-| 12 | `xmetal-apu` | `xmetal::apu` | Abstract **`IAudioSystem`** + 100% C++23 CoreAudio AUHAL output, `os_workgroup_t` + `AudioWorkIntervalCreate`, Accelerate `vDSP` mixer/resampler, 320-context XMA/XMA2 state machine & decoder, XAudio2 client ring buffers. | `xmetal-base`, `xmetal-memory`, `AudioToolbox`, `CoreAudio`, `Accelerate` |
-| 13 | `xmetal-hid` | `xmetal::hid` | Abstract **`IInputSystem`** + native `GameController` driver (`GCXboxGamepad`, `GCDualSenseGamepad`, `GCDeviceHaptics`, macOS 27 `GCControllerHomeButtonSettingsManager`, keyboard mapper). | `xmetal-base`, `GameController.framework`, `CoreHaptics.framework` |
-| 14 | `xmetal-runtime` | `xmetal::runtime` | Top-level `Emulator` lifecycle orchestrator: boots XEX2/ISO/ZAR/STFS/GOD, wires Memory/CPU/VFS/Kernel/GPU/APU/HID, applies declarative TOML per-title compatibility profiles & binary patches, publishes lock-free frame telemetry snapshots. | `xmetal-kernel`, `xmetal-gpu-metal4`, `xmetal-apu`, `xmetal-hid`, `xmetal-cpu-aot` |
-| 15 | `xmetal-bridge` | `xmetal::bridge` | Narrow **`XMetalBridge`** C ABI + Swift 6.4.2 C++23 interop boundary (`module.modulemap`): opaque RAII engine handle (`~Copyable` in Swift), `CAMetalLayer*` attachment, `Span`-backed telemetry/library structs, `@c` event callbacks. **Never exposes HIR, JIT, PM4, or template-heavy headers to Swift.** | `xmetal-runtime` |
-| — | `xmetal-cli` | — | Headless CLI driver for CI boot verification, PM4 replay, AOT pre-warming, Instruments benchmark launches, and reusable `--games-dir ./games` local compatibility & regression harness. | `xmetal-runtime` |
-| — | `xmetal-tests` | — | Catch2 unit/differential test binary: PPC64/VMX128/LL-SC verification, 16 KiB memory/dirty-bitmap tests, XEX2/VFS tests, UCODE->MSL golden compiler tests. | Core static targets |
+| 1 | `xello-base` | `xello::base` | Typed CVar registry (CLI > Env > Per-Game TOML > Global TOML > Defaults, late registration), `os_log`/`os_signpost`/Tracy sinks, `CNTVCT_EL0` ordered clock, Apple Silicon QoS thread helpers, `FEAT_CRC32` utilities, TOML parser. | macOS System libs |
+| 2 | `xello-memory` | `xello::memory` | 4 GiB guest VA window, dedicated permanently-RW 16 KiB-aligned 512 MiB backing, `mach_vm_remap` mirrors (`0xA0000000`/`0xC0000000`), `0xE0000000` `+0x1000` translator, `VirtualHeap`, `PhysicalHeap`, TLSF `GuestAllocator`, 4 KiB dirty table + `FEAT_CRC32` verifier, MMIO dispatch registry. | `xello-base` |
+| 3 | `xello-cpu-hir` | `xello::cpu::hir` | Pure platform-agnostic typed SSA HIR (`HIRBuilder`, `Instr`, `Value`, `Block`, generic context-offset POD descriptors), 8-stage optimization pipeline (including `ContextPromotionPass` and late `MemorySequenceCombinationPass`), linear-scan register allocation. | `xello-base` |
+| 4 | `xello-cpu-ppc` | `xello::cpu::ppc` | `alignas(128) PPCContext`, Xenon PPC64 + VMX128 decoder, basic-block/CFG builder, PPC->HIR emitters (lowering guest instructions via `HIRBuilder`), `FPSCR`/`VSCR` semantics. | `xello-base`, `xello-memory`, `xello-cpu-hir` |
+| 5 | `xello-cpu-a64` | `xello::cpu::a64` | Tier-1 ARM64 dynamic JIT backend (`MAP_JIT` arena, `pthread_jit_write_protect_np`, `sys_icache_invalidate`, NEON VMX128, `REV*`, hardened 128 B LL/SC granules + `FEAT_LSE`, `FEAT_FRINTTS`/`FEAT_AFP`/`FEAT_CSSC`, indirection table + `ResolveFunctionThunk`, JIT PC symbol map). | `xello-base`, `xello-memory`, `xello-cpu-hir`, `xello-cpu-ppc` |
+| 6 | `xello-cpu-aot` | `xello::cpu::aot` | Tier-2 background optimizing recompiler & persistent content-addressed `.xlaot` cache (warm-boot single-copy load into `MAP_JIT`, runtime CFG profiling intake, SMC block invalidation). | `xello-base`, `xello-cpu-hir`, `xello-cpu-ppc`, `xello-cpu-a64` |
+| 7 | `xello-vfs` | `xello::vfs` | `VirtualFileSystem`, NT path mapping (`game:`, `cache:`, `content:`), modular `IVfsDevice` implementations: `HostPathDevice`, `DiscImageDevice` (GDFX Redump XGD3/XGD2 & trimmed XISO + multi-disc swap), `DiscZArchiveDevice` (`.zar` Zstd), `StfsContainerDevice` (STFS), `XContentContainerDevice` (GOD/SVOD). | `xello-base` |
+| 8 | `xello-kernel` | `xello::kernel` | XEX2 loader (retail/devkit AES-128-CBC, LZX decompression, multi-module DLL ordinal resolution), `KernelState`, `ObjectTable`, `XThread`/`XHostThread` (guest `KPCR`/`KTHREAD` in `r13`, fibers, APC/DPC, TLS), NT sync objects (`XMutant`, `XEvent`, `XSemaphore`, `XTimer`), `xboxkrnl.exe`, `xam.xex` (`ProfileManager`, `ContentManager`, achievements, saves, XNet stubs), `xbdm.xex`. | `xello-base`, `xello-memory`, `xello-vfs`, `xello-cpu-a64`, `xello-gpu-common`, `xello-apu`, `xello-hid` |
+| 9 | `xello-gpu-common` | `xello::gpu` | Abstract **`IGraphicsSystem`** interface (zero Metal headers exposed to kernel!), Xenos PM4 command processor, `RegisterFile`, eDRAM 80×16 tile/format definitions (`7e3`, `20e4`, PWL), 32×32 texture swizzle math, `NullGraphicsSystem` for headless testing. | `xello-base`, `xello-memory` |
+| 10 | `xello-gpu-ucode` | `xello::gpu::ucode` | Xenos R500 VLIW microcode disassembler, `AnalyzeUcode` control-flow structurer, SSA shader IR, direct **MSL 4.1** source generator (`vfetch`, `tfetch`, `memexport`, tessellation domain, Tier-A programmable blend & Tier-B ROV epilogues). | `xello-base`, `xello-gpu-common` |
+| 11 | `xello-gpu-metal4` | `xello::gpu::metal4` | Native Metal 4.1 `IGraphicsSystem` implementation (thin Objective-C++23/ARC-disabled `MTL4*` engine): zero-copy 512 MiB `MTLBuffer`, `MTL4CommandQueue`/`Allocator`/`Buffer`, unified `MTL4ComputeCommandEncoder`, `MTL4ArgumentTable`, `MTLTextureViewPool`, `MTLResidencySet`, `MTL4Compiler`/`MTL4Archive`, Two-Tier eDRAM Engine, Object+Mesh pipelines, `MTL4FX*`, `CAMetalDisplayLink` & EDR/HDR. | `xello-base`, `xello-memory`, `xello-gpu-common`, `xello-gpu-ucode`, `Metal.framework`, `MetalFX.framework`, `QuartzCore.framework` |
+| 12 | `xello-apu` | `xello::apu` | Abstract **`IAudioSystem`** + 100% C++23 CoreAudio AUHAL output, `os_workgroup_t` + `AudioWorkIntervalCreate`, Accelerate `vDSP` mixer/resampler, 320-context XMA/XMA2 state machine & decoder, XAudio2 client ring buffers. | `xello-base`, `xello-memory`, `AudioToolbox`, `CoreAudio`, `Accelerate` |
+| 13 | `xello-hid` | `xello::hid` | Abstract **`IInputSystem`** + native `GameController` driver (`GCXboxGamepad`, `GCDualSenseGamepad`, `GCDeviceHaptics`, macOS 27 `GCControllerHomeButtonSettingsManager`, keyboard mapper). | `xello-base`, `GameController.framework`, `CoreHaptics.framework` |
+| 14 | `xello-runtime` | `xello::runtime` | Top-level `Emulator` lifecycle orchestrator: boots XEX2/ISO/ZAR/STFS/GOD, wires Memory/CPU/VFS/Kernel/GPU/APU/HID, applies declarative TOML per-title compatibility profiles & binary patches, publishes lock-free frame telemetry snapshots. | `xello-kernel`, `xello-gpu-metal4`, `xello-apu`, `xello-hid`, `xello-cpu-aot` |
+| 15 | `xello-bridge` | `xello::bridge` | Narrow **`XelloBridge`** C ABI + Swift 6.4.2 C++23 interop boundary (`module.modulemap`): opaque RAII engine handle (`~Copyable` in Swift), `CAMetalLayer*` attachment, `Span`-backed telemetry/library structs, `@c` event callbacks. **Never exposes HIR, JIT, PM4, or template-heavy headers to Swift.** | `xello-runtime` |
+| — | `xello-cli` | — | Headless CLI driver for CI boot verification, PM4 replay, AOT pre-warming, Instruments benchmark launches, and reusable `--games-dir ./games` local compatibility & regression harness. | `xello-runtime` |
+| — | `xello-tests` | — | Catch2 unit/differential test binary: PPC64/VMX128/LL-SC verification, 16 KiB memory/dirty-bitmap tests, XEX2/VFS tests, UCODE->MSL golden compiler tests. | Core static targets |
 
 ### 2.4 Core Subsystem Abstraction Contracts
 
-Enforcing ReXGlue's strict interface rule, `xmetal-kernel` and `xmetal-runtime` communicate with graphics, audio, and input **exclusively** through pure abstract C++23 interfaces—never downcasting to Metal 4, CoreAudio, or GameController internals:
+Enforcing ReXGlue's strict interface rule, `xello-kernel` and `xello-runtime` communicate with graphics, audio, and input **exclusively** through pure abstract C++23 interfaces—never downcasting to Metal 4, CoreAudio, or GameController internals:
 
-- **`xmetal::gpu::IGraphicsSystem` (`xmetal-gpu-common`):**
+- **`xello::gpu::IGraphicsSystem` (`xello-gpu-common`):**
   - `Initialize(Memory&, Processor&, void* caMetalLayer)` — attaches `CAMetalLayer*` (or `nullptr` in headless/CI mode), binds zero-copy `guestRAMBuffer`.
   - `InitializeRingBuffer(uint32_t ptr, uint32_t size_log2)` / `UpdateWritePointer(uint32_t wptr)` — fed by `VdInitializeRingBuffer` and guest MMIO `CP_RB_WPTR` writes.
   - `EnableReadPointerWriteBack(uint32_t ptr, uint32_t block_size_log2)` — hardware read-pointer writeback to guest RAM.
   - `RequestSwap(uint32_t frontbuffer_ptr, uint32_t width, uint32_t height)` — triggered by `VdSwap`, synchronized to `CAMetalDisplayLink`.
   - `SetInterruptCallback(uint32_t callback_guest_addr, uint32_t user_data)` — dispatches VBlank and GPU fence interrupts via guest DPCs.
   - `CaptureNextFrame(std::filesystem::path gputrace_out)` — invokes `MTLCaptureManager` developer `.gputrace` capture.
-- **`xmetal::apu::IAudioSystem` (`xmetal-apu`):**
+- **`xello::apu::IAudioSystem` (`xello-apu`):**
   - `RegisterClient(uint32_t callback_guest_addr, uint32_t callback_arg, uint32_t* out_client_index)` / `UnregisterClient(uint32_t index)` / `SubmitFrame(uint32_t index, uint32_t samples_guest_ptr)`.
-  - `XmaDecoder()` — exposes 320-context MMIO interface (`0x7FEA0000`) to `xmetal-memory`.
-- **`xmetal::hid::IInputSystem` (`xmetal-hid`):**
+  - `XmaDecoder()` — exposes 320-context MMIO interface (`0x7FEA0000`) to `xello-memory`.
+- **`xello::hid::IInputSystem` (`xello-hid`):**
   - `GetState(uint32_t user_index, XInputState* out_state)` / `SetState(uint32_t user_index, const XInputVibration& vib)` / `GetCapabilities(...)` / `GetKeystroke(...)` — synchronous lock-free atomic snapshot reads (matching ReXGlue `v0.12.0` synchronous pad-poll semantics).
 
 ---
@@ -247,8 +247,8 @@ flowchart LR
 ```
 
 **Critical Architectural Invariant — Dedicated Permanently-RW Backing (`physicalRAMBackingRW`):**
-1. X-Metal allocates the 512 MiB physical backing once on a 16 KiB page boundary (`mach_vm_allocate`) with permanent `PROT_READ | PROT_WRITE` protection.
-2. `xmetal-gpu-metal4` wraps `physicalRAMBackingRW` in **one** `MTLBuffer`:
+1. Xello allocates the 512 MiB physical backing once on a 16 KiB page boundary (`mach_vm_allocate`) with permanent `PROT_READ | PROT_WRITE` protection.
+2. `xello-gpu-metal4` wraps `physicalRAMBackingRW` in **one** `MTLBuffer`:
    ```objc
    id<MTLBuffer> guestRAMBuffer = [device newBufferWithBytesNoCopy:physicalRAMBackingRW
                                                             length:512ULL * 1024 * 1024
@@ -262,10 +262,10 @@ flowchart LR
 
 ### 3.3 Handling the `0xE0000000` (`+0x1000`) Physical Mirror on 16 KiB Pages
 
-Because macOS `mach_vm_remap` strictly requires both source and destination addresses to be multiples of `vm_page_size` (`0x4000` / 16 KiB), mapping guest `0xE0000000` directly onto `physicalRAMBackingRW + 0x1000` is impossible at the XNU VM layer. X-Metal solves this cleanly with **zero-branch fast-path translation**:
+Because macOS `mach_vm_remap` strictly requires both source and destination addresses to be multiples of `vm_page_size` (`0x4000` / 16 KiB), mapping guest `0xE0000000` directly onto `physicalRAMBackingRW + 0x1000` is impossible at the XNU VM layer. Xello solves this cleanly with **zero-branch fast-path translation**:
 
 - `0xA0000000–0xBFFFFFFF` and `0xC0000000–0xDFFFFFFF` are `mach_vm_remap`-aliased at offset `0x0` onto `physicalRAMBackingRW`, so direct `virtual_membase + ea` accesses hit physical RAM in 1 cycle.
-- In `virtual_membase + 0xE0000000`, the 512 MiB host view is **also** `mach_vm_remap`-aliased at 16 KiB-aligned offset `0x0` onto `physicalRAMBackingRW`, and `virtual_membase` reserves **`4 GiB + 16 KiB`** (placing a `PROT_NONE` 16 KiB guard tail at `virtual_membase + 0x100000000`). X-Metal's JIT memory emitter and `Memory::TranslateVirtual(uint32_t ea)` apply the exact `+0x1000` adjustment in 64-bit address arithmetic whenever `ea >= 0xE0000000`:
+- In `virtual_membase + 0xE0000000`, the 512 MiB host view is **also** `mach_vm_remap`-aliased at 16 KiB-aligned offset `0x0` onto `physicalRAMBackingRW`, and `virtual_membase` reserves **`4 GiB + 16 KiB`** (placing a `PROT_NONE` 16 KiB guard tail at `virtual_membase + 0x100000000`). Xello's JIT memory emitter and `Memory::TranslateVirtual(uint32_t ea)` apply the exact `+0x1000` adjustment in 64-bit address arithmetic whenever `ea >= 0xE0000000`:
   ```asm
   ; Branchless ARM64 sequence (valid exact encodings, zero constant load, zero 32-bit wrap):
   ; Input: x_ea = zero-extended 32-bit guest effective address (w_ea)
@@ -284,12 +284,12 @@ Because macOS `mach_vm_remap` strictly requires both source and destination addr
 
 ### 3.4 Eliminating 16 KiB `SIGSEGV` Writewatch Storms: 4 KiB Software Dirty Table + `FEAT_CRC32`
 
-Xenia's legacy `mprotect(PROT_READ)` writewatch causes catastrophic 16 KiB false-sharing `SIGSEGV` storms on Apple Silicon whenever a CPU-hot 4 KiB page sits adjacent to a watched GPU texture page. X-Metal eliminates writewatch `SIGSEGV` faults for GPU resources completely:
+Xenia's legacy `mprotect(PROT_READ)` writewatch causes catastrophic 16 KiB false-sharing `SIGSEGV` storms on Apple Silicon whenever a CPU-hot 4 KiB page sits adjacent to a watched GPU texture page. Xello eliminates writewatch `SIGSEGV` faults for GPU resources completely:
 
 1. **Linear GPU Buffers (`vfetch`, Index, Constants, `memexport`, CPU-Read Resolves):** Need **zero** dirty tracking. Because the GPU reads and writes `guestRAMBuffer` directly via UMA, both CPU and GPU see up-to-date bytes immediately at PM4 / `MTLSharedEvent` synchronization boundaries.
 2. **Untiled / Decoded Host Texture Cache Validation:**
    - Only decoded/untiled GPU textures cached in `MTLStorageModePrivate` textures need invalidation when the guest CPU overwrites backing physical RAM.
-   - `xmetal-memory` maintains a **4 KiB Software Dirty Table** covering all `512 MiB / 4 KiB = 131,072` physical 4 KiB pages as a lock-free byte-per-page array (**`uint8_t dirty_pages[131072]` = 128 KiB**, fitting cleanly inside Apple Silicon L1D/L2) using **`0 = dirty, 1 = clean`** polarity (initialized to `0x01`).
+   - `xello-memory` maintains a **4 KiB Software Dirty Table** covering all `512 MiB / 4 KiB = 131,072` physical 4 KiB pages as a lock-free byte-per-page array (**`uint8_t dirty_pages[131072]` = 128 KiB**, fitting cleanly inside Apple Silicon L1D/L2) using **`0 = dirty, 1 = clean`** polarity (initialized to `0x01`).
    - **Store-First Ordering & Non-Physical Guarding:**
      - **Strict Store-Before-Dirty Ordering:** The dirty mark **`strb wzr, [x22, x16]`** MUST always execute **after** the guest store instruction (`str`/`strh`/`strb`/`st1`). Because Xbox 360 titles emit a PowerPC `sync`/`lwsync`/`eieio` (`DMB ISH` / `DMB ISHST`) before advancing `CP_RB_WPTR`, both the data store and the subsequent dirty byte are guaranteed globally visible before the GPU command processor consumes the texture; for any mid-frame concurrent CPU writes, executing `str` first (or `stlrb wzr, [x22, x16]` on strict async paths) guarantees the GPU validator cannot clear the dirty bit to `1` and hash stale pre-store bytes while losing the update.
      - **Non-Physical Store Elision vs. Guarding (`ea < 0xA0000000`):**
@@ -313,7 +313,7 @@ Xenia's legacy `mprotect(PROT_READ)` writewatch causes catastrophic 16 KiB false
          ```
    - **Race-Free Sub-Page `FEAT_CRC32` Content Verification:** When the GPU texture cache validates a texture whose backing 4 KiB page byte is `0` (dirty), it atomically resets the byte to `1` via `exchange(1, std::memory_order_acq_rel)` (`SWPALB`) **before** computing a hardware-accelerated **`FEAT_CRC32` (`__crc32cd`)** digest over the texture's exact byte footprint (~8 GB/s+ per core on Apple Silicon). Any concurrent CPU store during hashing clears the byte back to `0` so updates are never missed. If the `FEAT_CRC32` digest matches the cached texture's stored hash (e.g., an adjacent struct inside the same 4 KiB page was written, or identical data was rewritten), the GPU skips untiling/re-uploading entirely!
 3. **Self-Modifying Code (SMC) & 4 KiB Sub-Page Protection Table:**
-   - Guest code pages (`0x80000000–0x9FFFFFFF` or dynamically JIT'd regions) are rare to write after load. X-Metal maintains a **4 KiB Shadow Page Table** (`ShadowPageEntry[1,048,576]` = 4 MiB covering the full 4 GiB VA space) recording exact guest 4 KiB permissions (`R/W/X`), `has_translated_code` bit, and code `FEAT_CRC32` hash.
+   - Guest code pages (`0x80000000–0x9FFFFFFF` or dynamically JIT'd regions) are rare to write after load. Xello maintains a **4 KiB Shadow Page Table** (`ShadowPageEntry[1,048,576]` = 4 MiB covering the full 4 GiB VA space) recording exact guest 4 KiB permissions (`R/W/X`), `has_translated_code` bit, and code `FEAT_CRC32` hash.
    - Executable 16 KiB host pages containing translated guest code are protected `PROT_READ` *only* on the CPU virtual mapping. If a guest store faults inside a 16 KiB page containing mixed `.text` (4 KiB) + `.data` (4 KiB):
      - If the faulting 4 KiB sub-page has `has_translated_code == 0`, the handler logs a **mixed-page split**, upgrades the 16 KiB host page to `PROT_READ|PROT_WRITE`, marks the `.text` sub-page for lightweight software/CRC check on rare dynamic code calls, and **never takes another `SIGSEGV` storm on that `.data` page**.
      - If the faulting 4 KiB sub-page has `has_translated_code == 1`, the handler invalidates only the translated functions intersecting that 4 KiB sub-page in the indirection table (reverting them to `ResolveFunctionThunk`), marks the sub-page dirty, and resumes execution cleanly.
@@ -322,7 +322,7 @@ Xenia's legacy `mprotect(PROT_READ)` writewatch causes catastrophic 16 KiB false
 
 ### 3.5 Deterministic $O(1)$ TLSF Allocator (`GuestAllocator`)
 
-Adopted from ReXGlue SDK, X-Metal's `GuestAllocator` (used for kernel guest heap shims, `KPCR`/`KTHREAD` blocks, XMA context buffers, and internal GPU staging metadata) uses **TLSF (Two-Level Segregated Fit)**, guaranteeing bounded $O(1)$ allocation/deallocation latency and low fragmentation with zero unbounded free-list walks on hot kernel paths.
+Adopted from ReXGlue SDK, Xello's `GuestAllocator` (used for kernel guest heap shims, `KPCR`/`KTHREAD` blocks, XMA context buffers, and internal GPU staging metadata) uses **TLSF (Two-Level Segregated Fit)**, guaranteeing bounded $O(1)$ allocation/deallocation latency and low fragmentation with zero unbounded free-list walks on hot kernel paths.
 
 ---
 
@@ -333,7 +333,7 @@ Adopted from ReXGlue SDK, X-Metal's `GuestAllocator` (used for kernel guest heap
 Xenon is a 3.2 GHz, tri-core, 2-way SMT (**6 hardware threads**), big-endian PowerPC 64-bit processor with **128-byte cache lines** and **VMX128**. Matching Apple Silicon's `hw.cachelinesize = 128` eliminates cross-core false sharing across all 6 guest threads:
 
 ```cpp
-namespace xmetal::cpu::ppc {
+namespace xello::cpu::ppc {
 
 struct alignas(128) PPCContext {
   // Hot integer & control state (Cache Lines 0-3)
@@ -364,14 +364,14 @@ struct alignas(128) PPCContext {
   void* kernel_state;
 };
 
-}  // namespace xmetal::cpu::ppc
+}  // namespace xello::cpu::ppc
 ```
 
 ### 4.2 Apple Silicon ARM64 Register Allocation Contract
 
-X-Metal's ARM64 code generator (`xmetal-cpu-a64` & `xmetal-cpu-aot`) strictly respects Darwin `arm64` ABI invariants (notably never touching Apple's platform-reserved `x18` register) while exploiting Apple Silicon's 31 GPRs and 32 NEON registers:
+Xello's ARM64 code generator (`xello-cpu-a64` & `xello-cpu-aot`) strictly respects Darwin `arm64` ABI invariants (notably never touching Apple's platform-reserved `x18` register) while exploiting Apple Silicon's 31 GPRs and 32 NEON registers:
 
-| ARM64 Register(s) | X-Metal Role | Persistence & Rationale |
+| ARM64 Register(s) | Xello Role | Persistence & Rationale |
 | :--- | :--- | :--- |
 | **`x19`** | `PPCContext*` base pointer | Pinned callee-saved across all guest blocks; all context spills use `[x19, #imm]`. |
 | **`x20`** | `virtual_membase` (4 GiB guest VA base) | Pinned callee-saved; guest loads compile to `LDR [x20, w_ea, uxtw]`. |
@@ -402,12 +402,12 @@ X-Metal's ARM64 code generator (`xmetal-cpu-a64` & `xmetal-cpu-aot`) strictly re
 
 ### 4.4 Hybrid Tier-1 Dynamic JIT + Tier-2 Background Persistent AOT Cache
 
-X-Metal synthesizes Xenia Canary's turnkey dynamic JIT with ReXGlue SDK's optimizing AOT compilation into a **Two-Tier Execution Engine** tailored specifically for Apple Silicon's `MAP_JIT` / AMFI / Hardened Runtime rules:
+Xello synthesizes Xenia Canary's turnkey dynamic JIT with ReXGlue SDK's optimizing AOT compilation into a **Two-Tier Execution Engine** tailored specifically for Apple Silicon's `MAP_JIT` / AMFI / Hardened Runtime rules:
 
 ```mermaid
 flowchart LR
     XEX["XEX2 / DLL Guest Binary"]
-    CACHE_CHK{"Valid .xmaot Cache Exists? (SHA-256 + ISA Ver)"}
+    CACHE_CHK{"Valid .xlaot Cache Exists? (SHA-256 + ISA Ver)"}
 
     subgraph WarmBoot["Warm Boot Fast Path (Zero Gameplay W^X Toggles)"]
         VERIFY["Verify SHA-256 + Reloc Table"]
@@ -415,15 +415,15 @@ flowchart LR
     end
 
     subgraph Tier1["Tier-1 Fast Dynamic JIT (Cold Boot & SMC)"]
-        FRONT["xmetal-cpu-ppc (PPC64/VMX128 Decoder + Frontend)"]
-        HIR["xmetal-cpu-hir (SSA HIR + 8 Fast Passes)"]
-        EMIT["xmetal-cpu-a64 (Fast ARM64 Emitter -> MAP_JIT +/-128 MiB)"]
+        FRONT["xello-cpu-ppc (PPC64/VMX128 Decoder + Frontend)"]
+        HIR["xello-cpu-hir (SSA HIR + 8 Fast Passes)"]
+        EMIT["xello-cpu-a64 (Fast ARM64 Emitter -> MAP_JIT +/-128 MiB)"]
         PROF["Runtime CFG & Hotness Profiler (bctr/bctrl Targets + Switch Bounds)"]
     end
 
     subgraph Tier2["Tier-2 Background Optimizer (QOS_CLASS_UTILITY / Efficiency Cores)"]
-        OPT["xmetal-cpu-aot (Whole-Function Opt: Cross-Block RegAlloc, Dead-CR Elim, Tight NEON)"]
-        SERIAL["Serialize Relocatable ARM64 + Patch Table -> Content-Addressed .xmaot"]
+        OPT["xello-cpu-aot (Whole-Function Opt: Cross-Block RegAlloc, Dead-CR Elim, Tight NEON)"]
+        SERIAL["Serialize Relocatable ARM64 + Patch Table -> Content-Addressed .xlaot"]
     end
 
     EXEC["Guest Execution on 6 Super/Perf Cores (Permanent W^X Execute Mode = 1)"]
@@ -446,7 +446,7 @@ flowchart LR
     SMC --> FRONT
 ```
 
-#### Tier-1 HIR Optimization Pass Order (`xmetal-cpu-hir`)
+#### Tier-1 HIR Optimization Pass Order (`xello-cpu-hir`)
 Sub-millisecond per-function compilation via a compact, non-LLVM custom SSA HIR running 8 focused passes:
 1. `ControlFlowAnalysisPass` (CFG + dominator tree construction)
 2. `ControlFlowSimplificationPass` (dead edge & trampoline pruning)
@@ -454,14 +454,14 @@ Sub-millisecond per-function compilation via a compact, non-LLVM custom SSA HIR 
 4. `ConstantPropagationPass`
 5. `SimplificationPass` & `ValueReductionPass` (algebraic identities, shift/mask folding, 32-bit EA range proof eliding `0xE0000000` offset checks)
 6. `DeadCodeEliminationPass` (strips unused CR/XER flag computations)
-7. `MemorySequenceCombinationPass` (**intentionally late** — fuses `ByteSwap` + `Load`/`Store` into single endian-swapped memory HIR ops so `xmetal-cpu-a64` emits tight `LDR`+`REV*` pairs)
+7. `MemorySequenceCombinationPass` (**intentionally late** — fuses `ByteSwap` + `Load`/`Store` into single endian-swapped memory HIR ops so `xello-cpu-a64` emits tight `LDR`+`REV*` pairs)
 8. `RegisterAllocationPass` (linear-scan over pinned + caller-saved GPRs and 32 NEON registers with 2-register adjacency hints for `TBL`/`vperm`).
 
-#### Tier-2 Background Persistent AOT Cache & AMFI Compliance (`xmetal-cpu-aot`)
+#### Tier-2 Background Persistent AOT Cache & AMFI Compliance (`xello-cpu-aot`)
 - **Solving ReXGlue's Jump-Table Limitation Automatically:** Tier-1 executes cold code immediately while recording runtime-verified indirect `bctr`/`bctrl` jump targets, switch-table extents, and call counts alongside static XEX2 `.pdata` tables. Tier-2 ingests this ground-truth CFG metadata on background Efficiency cores (`QOS_CLASS_UTILITY`)—eliminating manual reverse-engineered TOML jump tables while still honoring optional TOML `[[switch_tables]]` overrides for edge cases.
-- **AMFI & Hardened Runtime Compliance (CRITICAL):** Under `com.apple.security.cs.allow-jit` + Library Validation (without `allow-unsigned-executable-memory` or `disable-library-validation`), macOS forbids `mmap(..., PROT_READ|PROT_EXEC)` of unsigned on-disk files and rejects loading ad-hoc-signed or mismatched-Team-ID `.dylib`s (which is why embedded LGPL-2.1 `.dylib`s in `Contents/Frameworks/` must share the same Team ID as `X-Metal.app` whenever Hardened Runtime is enabled, whereas `.xmaot` CPU caches are never `dlopen`ed). Therefore:
-  1. X-Metal allocates a single contiguous **128 MiB `MAP_JIT` code arena** (`mmap(..., PROT_READ|PROT_WRITE|PROT_EXEC, MAP_PRIVATE|MAP_ANONYMOUS|MAP_JIT, -1, 0)`), keeping all compiled functions within ±128 MiB so ARM64 direct `B`/`BL` branch linking succeeds with zero trampolines.
-  2. On **warm boot**, X-Metal validates the per-title `.xmaot` artifact's SHA-256 digest (keyed by `(XEX SHA-256, X-Metal AOT ABI Version, Host CPU Feature Mask)`), calls **`pthread_jit_write_protect_np(0)` once**, copies and relocates the cached ARM64 code blocks into the `MAP_JIT` arena, patches runtime thunk addresses, executes **`sys_icache_invalidate(arena_start, loaded_bytes)`**, and calls **`pthread_jit_write_protect_np(1)`** permanently for all 6 execution threads.
+- **AMFI & Hardened Runtime Compliance (CRITICAL):** Under `com.apple.security.cs.allow-jit` + Library Validation (without `allow-unsigned-executable-memory` or `disable-library-validation`), macOS forbids `mmap(..., PROT_READ|PROT_EXEC)` of unsigned on-disk files and rejects loading ad-hoc-signed or mismatched-Team-ID `.dylib`s (which is why embedded LGPL-2.1 `.dylib`s in `Contents/Frameworks/` must share the same Team ID as `Xello.app` whenever Hardened Runtime is enabled, whereas `.xlaot` CPU caches are never `dlopen`ed). Therefore:
+  1. Xello allocates a single contiguous **128 MiB `MAP_JIT` code arena** (`mmap(..., PROT_READ|PROT_WRITE|PROT_EXEC, MAP_PRIVATE|MAP_ANONYMOUS|MAP_JIT, -1, 0)`), keeping all compiled functions within ±128 MiB so ARM64 direct `B`/`BL` branch linking succeeds with zero trampolines.
+  2. On **warm boot**, Xello validates the per-title `.xlaot` artifact's SHA-256 digest (keyed by `(XEX SHA-256, Xello AOT ABI Version, Host CPU Feature Mask)`), calls **`pthread_jit_write_protect_np(0)` once**, copies and relocates the cached ARM64 code blocks into the `MAP_JIT` arena, patches runtime thunk addresses, executes **`sys_icache_invalidate(arena_start, loaded_bytes)`**, and calls **`pthread_jit_write_protect_np(1)`** permanently for all 6 execution threads.
   3. During gameplay, warm-booted titles experience **zero cold-JIT compile stutters and zero W^X toggles**. Only uncached indirect targets or SMC-invalidated pages invoke the dedicated JIT emitter thread (which batches emissions inside a single `pthread_jit_write_protect_np(0)` -> emit -> `sys_icache_invalidate()` -> `(1)` window, while all 6 guest execution threads stay permanently in execute mode `1`!).
   4. **Optional Defense-in-Depth:** Release builds can opt into `com.apple.security.cs.jit-write-allowlist` (`PTHREAD_JIT_WRITE_ALLOW_CALLBACKS_NP`, `pthread_jit_write_with_callback_np`, `pthread_jit_write_freeze_callbacks_np`) to eliminate unrestricted `pthread_jit_write_protect_np` gadgets.
 
@@ -469,7 +469,7 @@ Sub-millisecond per-function compilation via a compact, non-LLVM custom SSA HIR 
 
 On Apple Silicon's asymmetric core clusters (dynamically detected via `hw.nperflevels` — adapting seamlessly from M3/M4/M5 2-tier P+E systems to the 12-core Apple M6's 3-tier **2 Super + 4 Performance + 6 Efficiency** topology):
 
-| X-Metal Thread Pool | Thread Count | POSIX / Mach QoS Policy | Target Apple Silicon Cluster |
+| Xello Thread Pool | Thread Count | POSIX / Mach QoS Policy | Target Apple Silicon Cluster |
 | :--- | :--- | :--- | :--- |
 | **Xenon Guest Hardware Threads (`XThread`)** | Up to 6 active runnable guest threads (3 cores × 2 SMT) | `QOS_CLASS_USER_INTERACTIVE` (`pthread_set_qos_class_self_np`) | **2 Super + 4 Performance** (exact 1:1 hardware match!) |
 | **Xenos PM4 Command Processor & Metal 4 Encoder** | 1 dedicated thread (+ optional parallel suspending/resuming render pass workers) | `QOS_CLASS_USER_INTERACTIVE` | **Super / Performance** |
@@ -486,9 +486,9 @@ On Apple Silicon's asymmetric core clusters (dynamically detected via `hw.nperfl
 ```mermaid
 sequenceDiagram
     participant PPC as Xenon PPC Guest Thread (S/P Core)
-    participant CP as PM4 Command Processor (xmetal-gpu-common)
+    participant CP as PM4 Command Processor (xello-gpu-common)
     participant COMP as MTL4Compiler (Efficiency Core)
-    participant M4 as Metal 4.1 Encoder (xmetal-gpu-metal4)
+    participant M4 as Metal 4.1 Encoder (xello-gpu-metal4)
     participant GPU as Apple Silicon GPU (MTL4CommandQueue)
     participant DL as CAMetalDisplayLink (120 Hz ProMotion VRR)
 
@@ -511,8 +511,8 @@ sequenceDiagram
 
 ### 5.2 Command Processor (`PM4`) & Metal 4.1 Execution Architecture
 
-- **PM4 Ring Buffer (`xmetal-gpu-common`):** Reads 32-bit big-endian command words from guest RAM (`CP_RB_BASE`, `CP_RB_RPTR`, `CP_RB_WPTR`), following `PM4_INDIRECT_BUFFER` chains and decoding Type 0 (register burst writes), Type 2 (NOP), and Type 3 (`PM4_ME_INIT`, `PM4_DRAW_INDX`, `PM4_DRAW_INDX_2`, `PM4_EVENT_WRITE`, `PM4_WAIT_REG_MEM`, `PM4_MEM_WRITE`, `PM4_SET_CONSTANT`, `PM4_REG_RMW`) packets into `RegisterFile`.
-- **Metal 4.1 Core Resource & Submission Stack (`xmetal-gpu-metal4`):**
+- **PM4 Ring Buffer (`xello-gpu-common`):** Reads 32-bit big-endian command words from guest RAM (`CP_RB_BASE`, `CP_RB_RPTR`, `CP_RB_WPTR`), following `PM4_INDIRECT_BUFFER` chains and decoding Type 0 (register burst writes), Type 2 (NOP), and Type 3 (`PM4_ME_INIT`, `PM4_DRAW_INDX`, `PM4_DRAW_INDX_2`, `PM4_EVENT_WRITE`, `PM4_WAIT_REG_MEM`, `PM4_MEM_WRITE`, `PM4_SET_CONSTANT`, `PM4_REG_RMW`) packets into `RegisterFile`.
+- **Metal 4.1 Core Resource & Submission Stack (`xello-gpu-metal4`):**
   - **`MTL4CommandAllocator` Ring (Triple-Buffered):** One pre-allocated allocator per frame-in-flight (`reset()` only after `MTLSharedEvent` signals frame retirement) — zero per-frame command memory churn.
   - **`MTL4CommandBuffer`:** Reusable across frames (`beginCommandBufferWithAllocator:options:` / `endCommandBuffer`), supporting parallel multi-threaded render-pass recording via `MTL4RenderEncoderOptionSuspending` / `MTL4RenderEncoderOptionResuming` when predicated tiling splits a frame across strips.
   - **`MTL4CommandQueue`:** Batched submission (`commit:count:options:` with `MTL4CommitFeedback` GPU timestamps), explicit `signalEvent:value:` / `waitForEvent:value:` (`MTLSharedEvent` bridging Xenos `EVENT_WRITE_EXT` and `PM4_WAIT_REG_MEM` back to PPC threads), and explicit presentation handshakes (`waitForDrawable:` / `signalDrawable:`).
@@ -523,9 +523,9 @@ sequenceDiagram
 
 ### 5.3 Direct Xenos UCODE -> SSA IR -> MSL 4.1 Shader Pipeline
 
-X-Metal translates Xenos R500 VLIW microcode directly into idiomatic **MSL 4.1 (`MTLLanguageVersion4_1`)**:
+Xello translates Xenos R500 VLIW microcode directly into idiomatic **MSL 4.1 (`MTLLanguageVersion4_1`)**:
 
-1. **UCODE Analysis & Structuring (`xmetal-gpu-ucode`):**
+1. **UCODE Analysis & Structuring (`xello-gpu-ucode`):**
    - Decodes decoupled `CF_OPCODE` control flow (`kExec`, `kExecPred`, `kCondJmp`, `kCondCall`, `kLoopStart`/`kLoopEnd`, `kAlloc`), dual-issue Vector+Scalar ALU clauses, `vfetch` (full/mini), `tfetch` (1D/2D/3D/Cube/`kGetTextureComputedLod`), and `memexport` (`eA`, `eM0`–`eM4`).
    - Reconstructs structured `if`/`else`/`while`/`switch` blocks into a clean SSA shader IR, eliminating dead channels and folding constant modifiers.
 2. **MSL 4.1 Compilation Options (`MTLCompileOptions`):**
@@ -545,9 +545,9 @@ X-Metal translates Xenos R500 VLIW microcode directly into idiomatic **MSL 4.1 (
 
 ### 5.4 Object + Mesh Shaders Replacing Geometry Shaders & Legacy Tessellation
 
-Metal has **no geometry shader stage**, and Metal 4's `MTL4RenderCommandEncoder` **removed legacy hardware tessellation** (`drawPatches:` / `drawIndexedPatches:` / `setTessellationFactorBuffer:`). X-Metal unifies both Xenos topology expansion and hardware tessellation cleanly onto **`MTL4MeshRenderPipelineDescriptor`**:
+Metal has **no geometry shader stage**, and Metal 4's `MTL4RenderCommandEncoder` **removed legacy hardware tessellation** (`drawPatches:` / `drawIndexedPatches:` / `setTessellationFactorBuffer:`). Xello unifies both Xenos topology expansion and hardware tessellation cleanly onto **`MTL4MeshRenderPipelineDescriptor`**:
 
-| Xenos GPU Feature | Xenia Legacy Approach (Breaks on Metal) | X-Metal Native Metal 4.1 Mapping |
+| Xenos GPU Feature | Xenia Legacy Approach (Breaks on Metal) | Xello Native Metal 4.1 Mapping |
 | :--- | :--- | :--- |
 | **`kRectangleList`** (3-vertex screen quad — ubiquitous in UI/post/shadows) | Host Geometry Shader | **Object+Mesh (`MTL4MeshRenderPipelineDescriptor`)**: Object reads 3 indices/verts from `guestRAMBuffer`, Mesh invokes translated Xenos VS for 3 verts, synthesizes 4th parallelogram corner (`v3 = v1 + v2 - v0`), emits 2 triangles. |
 | **`kQuadList` & Sized `kPointList` Sprites** | Host Geometry Shader | **Object+Mesh**: Mesh expands each quad into 2 triangles or each point sprite + `psize` into a screen-aligned quad with interpolated UV `[0,1]²`. |
@@ -618,7 +618,7 @@ flowchart TD
 ```
 
 ```cpp
-namespace xmetal::gpu::metal4 {
+namespace xello::gpu::metal4 {
 
 enum class EdramTier : uint8_t { kTierA_NativeTBDR, kTierB_BitExactROV };
 
@@ -659,14 +659,14 @@ EdramTier SelectRenderPassEdramTier(const RenderPassDesc& pass,
   return EdramTier::kTierA_NativeTBDR;
 }
 
-}  // namespace xmetal::gpu::metal4
+}  // namespace xello::gpu::metal4
 ```
 
 **De-Escalation Rule:** Whenever an eDRAM resolve clears the resolved tiles (`RB_COPY_CONTROL` clear flag) or a subsequent render pass starts with a full clear over previously aliased tile ranges, `TileOwnership::role` resets to `0` (`Free/Cleared`), allowing subsequent passes in the same frame to immediately return to **Tier-A Native TBDR** without sticky performance degradation.
 
 ### 5.6 Explicit Metal 4.1 Barrier & Cache-Coherence Hazard Rules
 
-Metal 4 disables implicit per-resource hazard tracking on `MTL4CommandBuffer` (`MTLResourceHazardTrackingModeUntracked`). X-Metal enforces a strict, centralized barrier matrix inside `Metal4BarrierTracker`:
+Metal 4 disables implicit per-resource hazard tracking on `MTL4CommandBuffer` (`MTLResourceHazardTrackingModeUntracked`). Xello enforces a strict, centralized barrier matrix inside `Metal4BarrierTracker`:
 
 | Xenos GPU Hazard Scenario | Exact Metal 4.1 Barrier Method | Stage Mask (`After -> Before`) | `MTL4VisibilityOptions` |
 | :--- | :--- | :--- | :--- |
@@ -703,11 +703,11 @@ Metal 4 disables implicit per-resource hazard tracking on `MTL4CommandBuffer` (`
 
 ## 6. Audio (APU), Kernel HLE, VFS, Input (HID) & App Shell
 
-### 6.1 Audio Processing Unit (`xmetal-apu`) — 100% C++23 Real-Time CoreAudio
+### 6.1 Audio Processing Unit (`xello-apu`) — 100% C++23 Real-Time CoreAudio
 
 The Xbox 360 APU outputs **48 kHz 6-channel (5.1) float PCM** in **256-sample (~5.33 ms)** XAudio2 render quanta, fed by **320 hardware XMA/XMA2 decoding contexts** (64-byte context structs in guest RAM controlled via MMIO `0x7FEA0000`, parsing 2,048-byte packets containing 512-sample WMA-Pro-derived frames that frequently straddle packet boundaries).
 
-- **Hard Language & Real-Time Safety Boundary:** Per `MacOSX27.2.sdk`'s `AudioToolbox/AudioWorkInterval.h:52-53`, the Swift runtime is unsafe on real-time audio threads (`AudioWorkIntervalCreate` is `__SWIFT_UNAVAILABLE_MSG`). X-Metal enforces **100% pure C++23** across the entire audio render and XMA2 pipeline: **zero Swift calls, zero Objective-C messaging, zero heap allocations, and zero mutexes** inside the AUHAL callback.
+- **Hard Language & Real-Time Safety Boundary:** Per `MacOSX27.2.sdk`'s `AudioToolbox/AudioWorkInterval.h:52-53`, the Swift runtime is unsafe on real-time audio threads (`AudioWorkIntervalCreate` is `__SWIFT_UNAVAILABLE_MSG`). Xello enforces **100% pure C++23** across the entire audio render and XMA2 pipeline: **zero Swift calls, zero Objective-C messaging, zero heap allocations, and zero mutexes** inside the AUHAL callback.
 - **CoreAudio AUHAL & Audio Workgroups:**
   - Opens `kAudioUnitSubType_HALOutput` at 48 kHz with `kAudioDevicePropertyBufferFrameSize` tuned to **128–256 frames (2.67–5.33 ms)**—an exact 1:1 cadence match to Xbox 360's 5.33 ms audio frame!
   - Joins the audio producer/mixer to the hardware output workgroup via `kAudioDevicePropertyIOThreadOSWorkgroup` / `kAudioOutputUnitProperty_OSWorkgroup` (`os_workgroup_t`), and schedules the dedicated asynchronous XMA2 decode worker inside an **`AudioWorkIntervalCreate`** (`OS_CLOCK_MACH_ABSOLUTE_TIME`) real-time deadline interval.
@@ -715,7 +715,7 @@ The Xbox 360 APU outputs **48 kHz 6-channel (5.1) float PCM** in **256-sample (~
 - **Accelerate `vDSP` Signal Processing:** Hardware-vectorized `vDSP_vflt16`, `vDSP_vsmul`, `vDSP_vma`, `vDSP_desamp`, and `vDSP_fft_zrip` handle 5.1 -> stereo/Spatial downmixing (`apu.force_stereo` CVar) and smooth fractional micro-resampling to absorb guest/host clock drift without audible clicks.
 - **Lock-Free SPSC Ring Buffers:** Decouple guest `XAudioSubmitFrame` / XMA2 outputs from the AUHAL real-time render callback using acquire/release atomic indices aligned to 128-byte cache lines.
 
-### 6.2 Kernel HLE (`xmetal-kernel`) & Virtual File System (`xmetal-vfs`)
+### 6.2 Kernel HLE (`xello-kernel`) & Virtual File System (`xello-vfs`)
 
 - **XEX2 Executable Loader:**
   - Parses `XEX2` headers, security blocks, Execution/Title/Media IDs, region flags, entry point, default stack size, TLS templates, and import tables.
@@ -730,7 +730,7 @@ The Xbox 360 APU outputs **48 kHz 6-channel (5.1) float PCM** in **256-sample (~
   - Allocates guest-visible **`KPCR`** and **`KTHREAD`** structs in guest RAM and initializes PPC **`r13`** to the thread's `KPCR`/TLS pointer so inline guest reads of TLS slots, thread ID, and IRQL execute natively without kernel traps.
   - `XHostThread` entry/re-entry wrappers unconditionally invoke `ctx.fpscr.InitHost()` before executing any guest callback (APCs, DPCs, `VdSwap`, `XAudio` callbacks).
   - Supports guest fibers, alertable-wait **APC** queues, timer/VBlank/audio **DPC** queues, and a 32-bit handle `ObjectTable` managing ref-counted `XMutant`, `XEvent`, `XSemaphore`, `XTimer`, `XFile`, `XModule`, `XThread`, and `XNotifyListener` objects.
-- **Modular Virtual File System (`xmetal-vfs`):**
+- **Modular Virtual File System (`xello-vfs`):**
   - Mounts Xbox 360 NT device namespaces (`\Device\Cdrom0` / `game:`, `\Device\Harddisk0\Partition1`, `cache:`, `content:`) over five first-class `IVfsDevice` implementations:
     1. **`HostPathDevice`** (unpacked directories, save folders, title update overlays, with immediate host file-size sync after writes)
     2. **`DiscImageDevice`** (uncompressed 2 KiB-sector **GDFX** `.iso` / XISO images with 64-bit `pread`/mapped I/O for 8+ GiB discs and runtime **Multi-Disc Swapping** remounting `\Device\Cdrom0` + firing `xam.xex` disc-change notifications)
@@ -749,7 +749,7 @@ The Xbox 360 APU outputs **48 kHz 6-channel (5.1) float PCM** in **256-sample (~
     All directory entry sector offsets inside the GDFX B-tree are resolved as `partition_base + (uint64_t(sector) * 2048ULL)`, ensuring seamless identical mounting across Redump XGD3, Redump XGD2, and trimmed XISO images.
 - **Declarative TOML Compatibility DB & Patcher:** Per-Title-ID TOML profiles (`profiles/<TitleID>.toml`) and community patches (`patches/*.patch.toml`) override CVars (`gpu.edram_mode`, `memory.protect_zero`, `memory.scribble_heap`, `apu.force_stereo`, `gpu.readback_mode`), supply optional known `[[switch_tables]]` for Tier-2 AOT, and apply load-time memory patches cleanly outside core emulation code.
 
-### 6.3 Input (`xmetal-hid`) & macOS 27 Game Mode
+### 6.3 Input (`xello-hid`) & macOS 27 Game Mode
 
 - **`GameController.framework` Primary Driver:**
   - Native zero-config support for up to 4 players using Bluetooth/USB **Xbox Wireless Controllers** (`GCXboxGamepad`: Xbox One S, Series X|S, Elite Series 2 paddles/Share), **DualSense** (`GCDualSenseGamepad`), DualShock 4, Switch Pro, MFi controllers, and a built-in keyboard-to-gamepad mapper.
@@ -758,15 +758,15 @@ The Xbox 360 APU outputs **48 kHz 6-channel (5.1) float PCM** in **256-sample (~
 - **macOS 27 Xbox Guide Button (`GCControllerHomeButtonSettingsManager`):**
   - Sets `controller.physicalInputProfile.buttons[GCInputButtonHome].preferredSystemGestureState = GCSystemGestureStateDisabled`.
   - Queries `readControllerHomeButtonInAppActionWithError:` to check for `GCControllerHomeButtonSettingInAppActionDefer`.
-  - If macOS intercepts the Guide button, `XMetalApp` surfaces a one-click prompt calling `openControllerHomeButtonSettingsForActivity:GCControllerHomeButtonSettingsCustomizeInAppActionActivity error:` to open System Settings directly.
+  - If macOS intercepts the Guide button, `XelloApp` surfaces a one-click prompt calling `openControllerHomeButtonSettingsForActivity:GCControllerHomeButtonSettingsCustomizeInAppActionActivity error:` to open System Settings directly.
 - **macOS Game Mode (`Info.plist`):**
   - Declares **`LSSupportsGameMode = YES`** and **`LSApplicationCategoryType = public.app-category.games`** (omitting deprecated `GCSupportsGameMode` and obsolete `NSSupportsAutomaticGraphicsSwitching`), activating macOS Game Mode in full-screen for doubled Bluetooth controller polling rates, prioritized CPU/GPU scheduling, and reduced Bluetooth audio latency.
 
-### 6.4 Native macOS 27 Liquid Glass App Shell (`XMetalApp`), `XMetalBridge` & `swift-mlx` Boundary
+### 6.4 Native macOS 27 Liquid Glass App Shell (`XelloApp`), `XelloBridge` & `swift-mlx` Boundary
 
-- **Swift 6.4.2 Concurrency & `XMetalBridge` Interop:**
-  - `XMetalApp` enables Approachable Concurrency with `@MainActor` default actor isolation for UI views/view-models and explicit `@concurrent` tasks for off-main library scanning, cover-art decoding, and archive inspection.
-  - Crosses into `xmetal-bridge` (`XMetalBridge`) via zero-overhead Swift 6.4 <-> C++23 primitives: `std::span` <-> Swift `Span`/`MutableSpan`/`RawSpan` for live telemetry rings, `~Copyable` RAII handles wrapping `std::unique_ptr<EmulatorHandle>`, `InlineArray<4, ControllerSlot>` for fixed-size controller UI state, and `@c` (SE-0495) callbacks for lifecycle/achievement notifications.
+- **Swift 6.4.2 Concurrency & `XelloBridge` Interop:**
+  - `XelloApp` enables Approachable Concurrency with `@MainActor` default actor isolation for UI views/view-models and explicit `@concurrent` tasks for off-main library scanning, cover-art decoding, and archive inspection.
+  - Crosses into `xello-bridge` (`XelloBridge`) via zero-overhead Swift 6.4 <-> C++23 primitives: `std::span` <-> Swift `Span`/`MutableSpan`/`RawSpan` for live telemetry rings, `~Copyable` RAII handles wrapping `std::unique_ptr<EmulatorHandle>`, `InlineArray<4, ControllerSlot>` for fixed-size controller UI state, and `@c` (SE-0495) callbacks for lifecycle/achievement notifications.
 - **Liquid Glass Surface Discipline & Gameplay GPU Budget Protection:**
   - **`Operate` Mode (Game Library, Per-Game Settings, Controller Mapper, Performance Inspector, Debugger):** `NavigationSplitView` with `.scrollExtensionMode(.underSidebar)`, `.glassEffect(.regular.interactive(), in: .rect(cornerRadius: 16))` and `.buttonStyle(.glass)` inside `GlassEffectContainer(spacing:)` (`@Namespace` + `.glassEffectID` / `.glassEffectUnion`), tabular numerals for FPS/frametime/guest addresses, strict contrast and accessibility compliance.
   - **`Experience` Mode (Active Emulation Viewport over `CAMetalLayer`):** Pause/Guide menus and performance pills use `NSGlassEffectView` inside `NSGlassEffectContainerView`. **Mandatory GPU Budget Rule:** During active unpaused gameplay, all `NSGlassEffectView` and `.glassEffect()` overlays are **explicitly hidden/unmounted** so WindowServer backdrop blur passes never compete with `MTL4CommandQueue` frame deadlines!
@@ -780,9 +780,9 @@ The Xbox 360 APU outputs **48 kHz 6-channel (5.1) float PCM** in **256-sample (~
 
 ### 7.1 Licensing, Hardened Runtime, Entitlements & Direct Distribution
 
-All clean-room X-Metal source code is licensed under **BSD-3-Clause**. Because X-Metal requires dynamic `MAP_JIT` code generation, during Phases 0–8 it uses local **Apple Development** signing (same Team ID across `X-Metal.app` and embedded `Contents/Frameworks/*.dylib`s with `XMetal.entitlements` and Hardened Runtime Library Validation active; pure ad-hoc `-` signing is strictly a fallback for local non-Hardened-Runtime `Debug` builds or Phase 0 before embedded `.dylib`s when no Apple Development cert is configured), and targets **direct macOS distribution via a Signed & Notarized DMG** in Phase 9 (Developer ID Application + Hardened Runtime + Apple Notary API v2) rather than the Mac App Store:
+All clean-room Xello source code is licensed under **BSD-3-Clause**. Because Xello requires dynamic `MAP_JIT` code generation, during Phases 0–8 it uses local **Apple Development** signing (same Team ID across `Xello.app` and embedded `Contents/Frameworks/*.dylib`s with `Xello.entitlements` and Hardened Runtime Library Validation active; pure ad-hoc `-` signing is strictly a fallback for local non-Hardened-Runtime `Debug` builds or Phase 0 before embedded `.dylib`s when no Apple Development cert is configured), and targets **direct macOS distribution via a Signed & Notarized DMG** in Phase 9 (Developer ID Application + Hardened Runtime + Apple Notary API v2) rather than the Mac App Store:
 
-- **`XMetal.entitlements` (Minimal Privilege Principle):**
+- **`Xello.entitlements` (Minimal Privilege Principle):**
   ```xml
   <?xml version="1.0" encoding="UTF-8"?>
   <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -794,25 +794,25 @@ All clean-room X-Metal source code is licensed under **BSD-3-Clause**. Because X
   </plist>
   ```
   - `com.apple.security.app-sandbox`: **omitted / `false`**.
-  - `com.apple.security.cs.disable-library-validation`: **omitted** (Library Validation stays active on all Hardened Runtime and Release builds; LGPL-2.1 dependencies `libmspack` and minimal XMA/XMA2-only `ffmpeg-xma` are packaged strictly as **embedded `.dylib`s under `X-Metal.app/Contents/Frameworks/`** with `@rpath` install names, signed with the **same Team ID** as `X-Metal.app` — local **Apple Development** cert in Phases 0–8 and **Developer ID Application + `--timestamp`** in Phase 9 — for full LGPL-2.1 compliance and Library Validation compatibility; pure ad-hoc `-` signing is only a local fallback for non-Hardened-Runtime `Debug` builds when no Apple Development cert is configured).
+  - `com.apple.security.cs.disable-library-validation`: **omitted** (Library Validation stays active on all Hardened Runtime and Release builds; LGPL-2.1 dependencies `libmspack` and minimal XMA/XMA2-only `ffmpeg-xma` are packaged strictly as **embedded `.dylib`s under `Xello.app/Contents/Frameworks/`** with `@rpath` install names, signed with the **same Team ID** as `Xello.app` — local **Apple Development** cert in Phases 0–8 and **Developer ID Application + `--timestamp`** in Phase 9 — for full LGPL-2.1 compliance and Library Validation compatibility; pure ad-hoc `-` signing is only a local fallback for non-Hardened-Runtime `Debug` builds when no Apple Development cert is configured).
   - `com.apple.security.cs.allow-unsigned-executable-memory`: **strictly forbidden** (replaced cleanly by `MAP_JIT` warm-boot loading).
   - `com.apple.security.device.usb`: **omitted** (App Sandbox-only key; not a Hardened Runtime entitlement).
   - `com.apple.security.device.audio-input` / `bluetooth`: **omitted** unless headset microphone passthrough or raw Bluetooth access beyond `GameController` is explicitly added in a future release.
-- **Phase 9 Release & Notarization Invariant (Signed & Notarized DMG):** Release builds archive via `asc xcode archive`, export with Developer ID via **`xcodebuild -exportArchive`** (`ExportOptions.developer-id.plist` with `method=developer-id`, since `asc xcode export` lacks `developer-id`), package via `hdiutil create` into `X-Metal.dmg`, sign the `.dmg` with `codesign --force --timestamp`, submit via `asc notarization submit --wait`, staple the `.dmg` directly (`asc notarization staple --confirm`), and verify with `asc notarization validate` & `spctl -a -vvv -t open --context context:primary-signature X-Metal.dmg` (honoring Apple's CDHash stapling rule; any optional future ZIP/Sparkle updater must staple `.app` before repackaging the distributable `.zip`).
+- **Phase 9 Release & Notarization Invariant (Signed & Notarized DMG):** Release builds archive via `asc xcode archive`, export with Developer ID via **`xcodebuild -exportArchive`** (`ExportOptions.developer-id.plist` with `method=developer-id`, since `asc xcode export` lacks `developer-id`), package via `hdiutil create` into `Xello.dmg`, sign the `.dmg` with `codesign --force --timestamp`, submit via `asc notarization submit --wait`, staple the `.dmg` directly (`asc notarization staple --confirm`), and verify with `asc notarization validate` & `spctl -a -vvv -t open --context context:primary-signature Xello.dmg` (honoring Apple's CDHash stapling rule; any optional future ZIP/Sparkle updater must staple `.app` before repackaging the distributable `.zip`).
 
 ### 7.2 Telemetry, Logging, Crash Symbolication & Profiling Hooks
 
-- **Unified Logging:** Structured `os_log_create("com.xmetal.emulator", "jit"|"memory"|"gpu"|"kernel"|"apu"|"vfs"|"hid")` in C++23 and `Logger(subsystem: "com.xmetal.emulator", category: ...)` in Swift 6.4.2 — captured on macOS via `memorydetective`'s `logShow`/`logStream` (never iOS-only `axiom_xclog_*`).
+- **Unified Logging:** Structured `os_log_create("com.xello.emulator", "jit"|"memory"|"gpu"|"kernel"|"apu"|"vfs"|"hid")` in C++23 and `Logger(subsystem: "com.xello.emulator", category: ...)` in Swift 6.4.2 — captured on macOS via `memorydetective`'s `logShow`/`logStream` (never iOS-only `axiom_xclog_*`).
 - **Signposts & Profiler Hooks:** `os_signpost` intervals on PM4 submission, eDRAM Tier-A/Tier-B escalation, Tier-1/Tier-2 compilation, and `VdSwap` frame pacing feed directly into Instruments (`Time Profiler`, `Processor Trace`, `Metal System Trace`, `Game Performance`, `Audio System Trace`, `Game Memory`), gated programmatically via `axiom_xcprof_compare` and `memorydetective` (`captureMemgraph` with `MallocStackLogging=1`, `analyzeAbandonedMemory`, `compareTracesByPattern`).
-- **JIT Crash Attribution:** Because `MAP_JIT` blocks have no Mach-O dSYM, `xmetal-cpu-a64` maintains a lock-free JIT PC range table (`[host_pc_start, host_pc_end) -> (guest_ppc_addr, block_hash, xex_module)`) dumped on fatal faults and queryable via a companion `lldb-mcp` script, complementing `axiom_xcsym_crash` symbolication of all C++23/Swift host frames.
-- **Frame-Level GPU Inspection:** Developer hotkey and `xmetal-cli --capture-frame N` trigger **`MTLCaptureManager`** (`MTLCaptureDestination.gpuTraceDocument`) to write `.gputrace` bundles inspectable in Xcode 27.2's Metal Debugger (verifying `MTL4ArgumentTable` slots, `vfetch` buffers, and Tier-A/Tier-B eDRAM passes).
+- **JIT Crash Attribution:** Because `MAP_JIT` blocks have no Mach-O dSYM, `xello-cpu-a64` maintains a lock-free JIT PC range table (`[host_pc_start, host_pc_end) -> (guest_ppc_addr, block_hash, xex_module)`) dumped on fatal faults and queryable via a companion `lldb-mcp` script, complementing `axiom_xcsym_crash` symbolication of all C++23/Swift host frames.
+- **Frame-Level GPU Inspection:** Developer hotkey and `xello-cli --capture-frame N` trigger **`MTLCaptureManager`** (`MTLCaptureDestination.gpuTraceDocument`) to write `.gputrace` bundles inspectable in Xcode 27.2's Metal Debugger (verifying `MTL4ArgumentTable` slots, `vfetch` buffers, and Tier-A/Tier-B eDRAM passes).
 
 ### 7.3 Local `games/` & `SystemUpdate/` Compatibility & Regression Harness Boundary
 
-To validate X-Metal continuously against real commercial Xbox 360 engines, retail STFS/PIRS containers, and notoriously hard-to-emulate edge cases while preserving strict clean-room repository hygiene:
+To validate Xello continuously against real commercial Xbox 360 engines, retail STFS/PIRS containers, and notoriously hard-to-emulate edge cases while preserving strict clean-room repository hygiene:
 
-- **Strict `.gitignore`, READ-ONLY & Clean-Room Packaging Boundary:** `/Users/patricedery/Coding projects/x-metal/games/` and `/Users/patricedery/Coding projects/x-metal/SystemUpdate/` are **strictly `.gitignore`d and READ-ONLY** — NEVER modify, delete, commit, reverse-engineer proprietary code into X-Metal source, hardcode machine-specific paths to them, or bundle any file under `games/` or `SystemUpdate/` into `XMetalApp` / release `.xcarchive`/`.dmg` artifacts. **`.local-baselines/`** is strictly `.gitignore`d local-only harness output written exclusively by `xmetal-cli --baseline-dir` / `--report-json` (never manually edited, committed, or bundled into `X-Metal.app`). Core HLE `xboxkrnl`/`xam` remains 100% clean-room and boots titles with zero proprietary firmware required, while supporting optional read-only mounting of user-supplied system assets (`XenonSCLatin.xtt`, `FFFE07DF*` avatar/UI packages, or opt-in `dash.xex` bring-up testing) without ever requiring or shipping them.
-- **Reusable Multi-Title & System-Update Harness (`xmetal-cli --games-dir ./games --smoke | --full` & optional `--system-update-dir ./SystemUpdate`):** Automatically discovers every supported container dropped into `games/` (Redump XGD3/XGD2 `.iso`, trimmed XISO, `.zar`, STFS, GOD, or extracted title folders) and optionally validates real retail **STFS/PIRS** packages (`su20076000_00000000`, `FFFE07DF00000001/02/06/08`) and broad **XEX2** decryption/LZX/DLL import-ordinal coverage (`dash.xex`, `AvatarEditor.xex`, `Xna_TitleLauncher.xex`, `dash.ClosedCaptionDll.xex`) from `SystemUpdate/` via phase-appropriate read-only gates (`--smoke` on every task in Phases 1+; `--full` at phase boundaries):
+- **Strict `.gitignore`, READ-ONLY & Clean-Room Packaging Boundary:** `/Users/patricedery/Coding projects/x-metal/games/` and `/Users/patricedery/Coding projects/x-metal/SystemUpdate/` are **strictly `.gitignore`d and READ-ONLY** — NEVER modify, delete, commit, reverse-engineer proprietary code into Xello source, hardcode machine-specific paths to them, or bundle any file under `games/` or `SystemUpdate/` into `XelloApp` / release `.xcarchive`/`.dmg` artifacts. **`.local-baselines/`** is strictly `.gitignore`d local-only harness output written exclusively by `xello-cli --baseline-dir` / `--report-json` (never manually edited, committed, or bundled into `Xello.app`). Core HLE `xboxkrnl`/`xam` remains 100% clean-room and boots titles with zero proprietary firmware required, while supporting optional read-only mounting of user-supplied system assets (`XenonSCLatin.xtt`, `FFFE07DF*` avatar/UI packages, or opt-in `dash.xex` bring-up testing) without ever requiring or shipping them.
+- **Reusable Multi-Title & System-Update Harness (`xello-cli --games-dir ./games --smoke | --full` & optional `--system-update-dir ./SystemUpdate`):** Automatically discovers every supported container dropped into `games/` (Redump XGD3/XGD2 `.iso`, trimmed XISO, `.zar`, STFS, GOD, or extracted title folders) and optionally validates real retail **STFS/PIRS** packages (`su20076000_00000000`, `FFFE07DF00000001/02/06/08`) and broad **XEX2** decryption/LZX/DLL import-ordinal coverage (`dash.xex`, `AvatarEditor.xex`, `Xna_TitleLauncher.xex`, `dash.ClosedCaptionDll.xex`) from `SystemUpdate/` via phase-appropriate read-only gates (`--smoke` on every task in Phases 1+; `--full` at phase boundaries):
   - **VFS & Loader Gate:** Mounts the detected partition layout (`0x02080000` XGD3, `0x0FD90000` XGD2, `0x00000000` XISO), locates `default.xex`, decrypts/decompresses XEX2 headers and LZX sections, and audits every imported `xboxkrnl.exe` / `xam.xex` / `xbdm.xex` ordinal against `ExportResolver`.
   - **Runtime & GPU Regression Gate:** Captures structured per-Title-ID JSON telemetry (boot stage reached, Tier-1 JIT vs. Tier-2 AOT block hit rate, `SIGSEGV`/SMC fault count, 4 KiB dirty-table CRC skip rate, eDRAM Tier-A vs. Tier-B pass escalation ratio, `MTL4Compiler` shader permutation/cache-hit stats, AUHAL/XMA2 underruns) alongside offscreen Metal 4.1 frame captures for deterministic PNG/SSIM regression diffing.
 - **Engine Stress-Test Coverage:** Progressive drops into `games/`—beginning with Redump XGD3 *Halo 4 (Disc 1)* (Blam! engine stressing 6-thread VMX128 job pools, `7e3` FP10 HDR eDRAM resolves, depth aliasing, `memexport`, XMA2 streaming, heavy shader permutations, and multi-disc mounts) and expanding to additional third-party engines—continuously exercise every subsystem contract defined in §§3–6.

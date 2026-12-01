@@ -1,7 +1,7 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/base/cvar.h"
+#include "xello/base/cvar.h"
 
 #include <algorithm>
 #include <cctype>
@@ -15,7 +15,7 @@
 #include <stdexcept>
 #include <toml++/toml.hpp>
 
-namespace xmetal::base {
+namespace xello::base {
 
 namespace {
 
@@ -804,7 +804,7 @@ void CVarRegistry::ResetForTesting() {
   pending_profile_toml_.clear();
   pending_env_.clear();
   pending_cli_.clear();
-  env_prefix_ = "XMETAL_";
+  env_prefix_ = "XELLO_";
 }
 
-}  // namespace xmetal::base
+}  // namespace xello::base

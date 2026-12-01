@@ -1,9 +1,9 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/apu/auhal_driver.h"
+#include "xello/apu/auhal_driver.h"
 
-#include "xmetal/base/logging.h"
+#include "xello/base/logging.h"
 
 #include <AudioToolbox/AudioToolbox.h>
 #include <CoreAudio/CoreAudio.h>
@@ -15,7 +15,7 @@
 #include <os/workgroup.h>
 #include <vector>
 
-namespace xmetal::apu {
+namespace xello::apu {
 
 static_assert(sizeof(os_workgroup_join_token_s) <= sizeof(WorkgroupJoinToken::storage),
               "WorkgroupJoinToken storage too small for os_workgroup_join_token_s");
@@ -219,8 +219,8 @@ bool AuhalDriver::Start(const AuhalDriverConfig& config) {
     return true;
   }
 
-  XMETAL_LOG_WARN(xmetal::base::LogCategory::kApu,
-                  "AuhalDriver: CoreAudio hardware unavailable; falling back to headless mode");
+  XELLO_LOG_WARN(xello::base::LogCategory::kApu,
+                 "AuhalDriver: CoreAudio hardware unavailable; falling back to headless mode");
   return StartHeadless(config);
 }
 
@@ -371,10 +371,10 @@ bool AuhalDriver::TryStartHardware(const AuhalDriverConfig& config) {
   }
   handles->unit_started = true;
 
-  XMETAL_LOG_INFO(xmetal::base::LogCategory::kApu,
-                  "AuhalDriver started: {} Hz, {} ch, hw_buf={} frames ({:.2f} ms), workgroup={}",
-                  sample_rate_hz_, output_channels_, hardware_buffer_frames_,
-                  hardware_buffer_latency_ms(), (device_workgroup_ != nullptr) ? "yes" : "no");
+  XELLO_LOG_INFO(xello::base::LogCategory::kApu,
+                 "AuhalDriver started: {} Hz, {} ch, hw_buf={} frames ({:.2f} ms), workgroup={}",
+                 sample_rate_hz_, output_channels_, hardware_buffer_frames_,
+                 hardware_buffer_latency_ms(), (device_workgroup_ != nullptr) ? "yes" : "no");
   return true;
 }
 
@@ -510,4 +510,4 @@ double AuhalDriver::effective_latency_ms() const noexcept {
   return (total_samples * 1000.0) / rate;
 }
 
-}  // namespace xmetal::apu
+}  // namespace xello::apu

@@ -1,4 +1,4 @@
-# Generic X-Metal Playtest Template: Title Boot & Press Start Menu Probe
+# Generic Xello Playtest Template: Title Boot & Press Start Menu Probe
 # SPDX-License-Identifier: BSD-3-Clause
 
 name = "title_boot_and_press_start"

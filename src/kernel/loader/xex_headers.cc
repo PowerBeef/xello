@@ -1,10 +1,10 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/kernel/xex_headers.h"
+#include "xello/kernel/xex_headers.h"
 
-#include "xmetal/base/bit_ops.h"
-#include "xmetal/base/endian.h"
+#include "xello/base/bit_ops.h"
+#include "xello/base/endian.h"
 
 #include <CommonCrypto/CommonDigest.h>
 #include <algorithm>
@@ -13,7 +13,7 @@
 #include <cstring>
 #include <limits>
 
-namespace xmetal::kernel {
+namespace xello::kernel {
 
 namespace {
 
@@ -38,7 +38,7 @@ constexpr std::uint32_t max_page_descriptor_count = 65536U;
   if (!CheckRange(data.size(), offset, 4U)) {
     return {};
   }
-  const auto total_size = xmetal::base::LoadBigEndian<std::uint32_t>(data.data() + offset);
+  const auto total_size = xello::base::LoadBigEndian<std::uint32_t>(data.data() + offset);
   if (total_size <= 4U || !CheckRange(data.size(), offset, total_size)) {
     return {};
   }
@@ -62,7 +62,7 @@ constexpr std::uint32_t max_page_descriptor_count = 65536U;
   }
 
   const auto* base = data.data() + offset;
-  const auto info_size = xmetal::base::LoadBigEndian<std::uint32_t>(base + 0U);
+  const auto info_size = xello::base::LoadBigEndian<std::uint32_t>(base + 0U);
   if (info_size < 8U || !CheckRange(data.size(), offset, info_size)) {
     if (out_error != nullptr) {
       *out_error = "FileFormatInfo size out of bounds";
@@ -70,8 +70,8 @@ constexpr std::uint32_t max_page_descriptor_count = 65536U;
     return XexLoadStatus::kInvalidOptionalHeader;
   }
 
-  const auto raw_enc = xmetal::base::LoadBigEndian<std::uint16_t>(base + 4U);
-  const auto raw_comp = xmetal::base::LoadBigEndian<std::uint16_t>(base + 6U);
+  const auto raw_enc = xello::base::LoadBigEndian<std::uint16_t>(base + 4U);
+  const auto raw_comp = xello::base::LoadBigEndian<std::uint16_t>(base + 6U);
 
   if (raw_enc > static_cast<std::uint16_t>(Xex2EncryptionType::kNormalEncrypted)) {
     if (out_error != nullptr) {
@@ -138,9 +138,9 @@ constexpr std::uint32_t max_page_descriptor_count = 65536U;
   }
 
   const auto* base = data.data() + offset;
-  const auto total_size = xmetal::base::LoadBigEndian<std::uint32_t>(base + 0U);
-  const auto string_table_size = xmetal::base::LoadBigEndian<std::uint32_t>(base + 4U);
-  const auto string_table_count = xmetal::base::LoadBigEndian<std::uint32_t>(base + 8U);
+  const auto total_size = xello::base::LoadBigEndian<std::uint32_t>(base + 0U);
+  const auto string_table_size = xello::base::LoadBigEndian<std::uint32_t>(base + 4U);
+  const auto string_table_count = xello::base::LoadBigEndian<std::uint32_t>(base + 8U);
 
   if (total_size < 12U || !CheckRange(data.size(), offset, total_size) ||
       static_cast<std::uint64_t>(12U) + string_table_size > total_size) {
@@ -164,7 +164,7 @@ constexpr std::uint32_t max_page_descriptor_count = 65536U;
 
     // Advance past the NUL terminator and 4-byte alignment padding.
     const std::size_t next = str_pos + len + 1U;
-    str_pos = xmetal::base::AlignUp<std::size_t>(next, 4U);
+    str_pos = xello::base::AlignUp<std::size_t>(next, 4U);
     while (str_pos < string_table_size && str_base[str_pos] == '\0') {
       str_pos += 4U;
     }
@@ -174,7 +174,7 @@ constexpr std::uint32_t max_page_descriptor_count = 65536U;
   std::size_t lib_pos = 12U + static_cast<std::size_t>(string_table_size);
   while (lib_pos + 0x28U <= total_size) {
     const auto* lib_ptr = base + lib_pos;
-    const auto lib_size = xmetal::base::LoadBigEndian<std::uint32_t>(lib_ptr + 0x00U);
+    const auto lib_size = xello::base::LoadBigEndian<std::uint32_t>(lib_ptr + 0x00U);
     if (lib_size < 0x28U || (lib_pos + lib_size) > total_size) {
       if (out_error != nullptr) {
         *out_error = "Import library entry size out of bounds";
@@ -184,11 +184,11 @@ constexpr std::uint32_t max_page_descriptor_count = 65536U;
 
     Xex2ImportLibraryHeader lib{};
     std::memcpy(lib.next_import_digest.data(), lib_ptr + 0x04U, lib.next_import_digest.size());
-    lib.id = xmetal::base::LoadBigEndian<std::uint32_t>(lib_ptr + 0x18U);
-    lib.version.raw = xmetal::base::LoadBigEndian<std::uint32_t>(lib_ptr + 0x1CU);
-    lib.version_min.raw = xmetal::base::LoadBigEndian<std::uint32_t>(lib_ptr + 0x20U);
-    lib.name_index = xmetal::base::LoadBigEndian<std::uint16_t>(lib_ptr + 0x24U);
-    const auto record_count = xmetal::base::LoadBigEndian<std::uint16_t>(lib_ptr + 0x26U);
+    lib.id = xello::base::LoadBigEndian<std::uint32_t>(lib_ptr + 0x18U);
+    lib.version.raw = xello::base::LoadBigEndian<std::uint32_t>(lib_ptr + 0x1CU);
+    lib.version_min.raw = xello::base::LoadBigEndian<std::uint32_t>(lib_ptr + 0x20U);
+    lib.name_index = xello::base::LoadBigEndian<std::uint16_t>(lib_ptr + 0x24U);
+    const auto record_count = xello::base::LoadBigEndian<std::uint16_t>(lib_ptr + 0x26U);
 
     if (static_cast<std::size_t>(0x28U) + (static_cast<std::size_t>(record_count) * 4U) >
         lib_size) {
@@ -206,7 +206,7 @@ constexpr std::uint32_t max_page_descriptor_count = 65536U;
 
     lib.records.reserve(record_count);
     for (std::uint16_t r = 0U; r < record_count; ++r) {
-      lib.records.push_back(xmetal::base::LoadBigEndian<std::uint32_t>(
+      lib.records.push_back(xello::base::LoadBigEndian<std::uint32_t>(
           lib_ptr + 0x28U + (static_cast<std::size_t>(r) * 4U)));
     }
 
@@ -423,9 +423,9 @@ XexLoadStatus ParseXex2Headers(std::span<const std::byte> data, Xex2ParsedHeader
           }
           return XexLoadStatus::kInvalidOptionalHeader;
         }
-        out_headers->checksum = xmetal::base::LoadBigEndian<std::uint32_t>(data.data() + opt.value);
+        out_headers->checksum = xello::base::LoadBigEndian<std::uint32_t>(data.data() + opt.value);
         out_headers->timestamp =
-            xmetal::base::LoadBigEndian<std::uint32_t>(data.data() + opt.value + 4U);
+            xello::base::LoadBigEndian<std::uint32_t>(data.data() + opt.value + 4U);
         break;
       }
       case Xex2OptHeaderKey::kOriginalPeName:
@@ -488,7 +488,7 @@ XexLoadStatus ParseXex2Headers(std::span<const std::byte> data, Xex2ParsedHeader
           }
           return XexLoadStatus::kInvalidOptionalHeader;
         }
-        const auto total_size = xmetal::base::LoadBigEndian<std::uint32_t>(data.data() + opt.value);
+        const auto total_size = xello::base::LoadBigEndian<std::uint32_t>(data.data() + opt.value);
         if (total_size < 4U || !CheckRange(data.size(), opt.value, total_size)) {
           if (out_error != nullptr) {
             *out_error = "StaticLibraries size out of bounds";
@@ -521,7 +521,7 @@ XexLoadStatus ParseXex2Headers(std::span<const std::byte> data, Xex2ParsedHeader
           }
           return XexLoadStatus::kInvalidOptionalHeader;
         }
-        const auto total_size = xmetal::base::LoadBigEndian<std::uint32_t>(data.data() + opt.value);
+        const auto total_size = xello::base::LoadBigEndian<std::uint32_t>(data.data() + opt.value);
         if (total_size < 4U || !CheckRange(data.size(), opt.value, total_size)) {
           if (out_error != nullptr) {
             *out_error = "ResourceInfo size out of bounds";
@@ -567,4 +567,4 @@ XexLoadStatus ParseXex2Headers(std::span<const std::byte> data, Xex2ParsedHeader
   return XexLoadStatus::kSuccess;
 }
 
-}  // namespace xmetal::kernel
+}  // namespace xello::kernel

@@ -1,12 +1,12 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/apu/xma_decoder.h"
+#include "xello/apu/xma_decoder.h"
 
-#include "xmetal/apu/audio_system.h"
-#include "xmetal/apu/xma_context.h"
-#include "xmetal/base/endian.h"
-#include "xmetal/memory/memory.h"
+#include "xello/apu/audio_system.h"
+#include "xello/apu/xma_context.h"
+#include "xello/base/endian.h"
+#include "xello/memory/memory.h"
 
 #include <array>
 #include <catch2/catch_test_macros.hpp>
@@ -17,14 +17,14 @@
 
 namespace {
 
-using xmetal::apu::XmaContext;
-using xmetal::apu::XmaContextData;
-using xmetal::apu::XmaDecoder;
-using xmetal::apu::XmaDecoderConfig;
-using xmetal::apu::XmaPacketHeader;
-using xmetal::memory::Memory;
-using xmetal::memory::MemoryConfig;
-using xmetal::memory::PageAccess;
+using xello::apu::XmaContext;
+using xello::apu::XmaContextData;
+using xello::apu::XmaDecoder;
+using xello::apu::XmaDecoderConfig;
+using xello::apu::XmaPacketHeader;
+using xello::memory::Memory;
+using xello::memory::MemoryConfig;
+using xello::memory::PageAccess;
 
 // MSB-first bit writer for constructing exact, authentic XMA2 packets and frames.
 class BitWriter {
@@ -114,7 +114,7 @@ BitWriter MakeCorruptXma2MonoFrame() {
   return bw;
 }
 
-void WriteBitToPacket(std::array<std::uint8_t, xmetal::apu::xma_packet_size_bytes>& pkt,
+void WriteBitToPacket(std::array<std::uint8_t, xello::apu::xma_packet_size_bytes>& pkt,
                       std::uint32_t bit_index, std::uint32_t bit_val) {
   const std::uint32_t byte_idx = bit_index >> 3U;
   const std::uint32_t shift = 7U - (bit_index & 7U);
@@ -125,7 +125,7 @@ void WriteBitToPacket(std::array<std::uint8_t, xmetal::apu::xma_packet_size_byte
   }
 }
 
-void WriteBitsToPacket(std::array<std::uint8_t, xmetal::apu::xma_packet_size_bytes>& pkt,
+void WriteBitsToPacket(std::array<std::uint8_t, xello::apu::xma_packet_size_bytes>& pkt,
                        std::uint32_t start_bit, std::uint32_t value, std::uint32_t count) {
   for (std::uint32_t i = 0U; i < count; ++i) {
     const std::uint32_t bit = (value >> (count - 1U - i)) & 1U;
@@ -149,7 +149,7 @@ bool WaitUntil(Pred&& pred, std::chrono::milliseconds timeout) {
 
 TEST_CASE("XmaContextData 64-byte pack/unpack and XmaPacketHeader round-trip exactly",
           "[apu][xma]") {
-  REQUIRE(xmetal::apu::HasXma2Decoder());
+  REQUIRE(xello::apu::HasXma2Decoder());
 
   const XmaPacketHeader hdr{
       .frame_count = 12U,
@@ -157,17 +157,17 @@ TEST_CASE("XmaContextData 64-byte pack/unpack and XmaPacketHeader round-trip exa
       .packet_metadata = 5U,
       .packet_skip_count = 3U,
   };
-  const std::uint32_t packed_hdr = xmetal::apu::PackXmaPacketHeader(hdr);
-  const XmaPacketHeader unpacked_hdr = xmetal::apu::ParseXmaPacketHeader(packed_hdr);
+  const std::uint32_t packed_hdr = xello::apu::PackXmaPacketHeader(hdr);
+  const XmaPacketHeader unpacked_hdr = xello::apu::ParseXmaPacketHeader(packed_hdr);
   CHECK(unpacked_hdr.frame_count == 12U);
   CHECK(unpacked_hdr.frame_offset_in_bits == 1234U);
   CHECK(unpacked_hdr.packet_metadata == 5U);
   CHECK(unpacked_hdr.packet_skip_count == 3U);
 
-  CHECK(xmetal::apu::XmaSampleRateHzFromCode(0U) == 24000U);
-  CHECK(xmetal::apu::XmaSampleRateHzFromCode(1U) == 32000U);
-  CHECK(xmetal::apu::XmaSampleRateHzFromCode(2U) == 44100U);
-  CHECK(xmetal::apu::XmaSampleRateHzFromCode(3U) == 48000U);
+  CHECK(xello::apu::XmaSampleRateHzFromCode(0U) == 24000U);
+  CHECK(xello::apu::XmaSampleRateHzFromCode(1U) == 32000U);
+  CHECK(xello::apu::XmaSampleRateHzFromCode(2U) == 44100U);
+  CHECK(xello::apu::XmaSampleRateHzFromCode(3U) == 48000U);
 
   XmaContextData orig{};
   orig.input_buffer_0_packet_count = 17U;
@@ -196,7 +196,7 @@ TEST_CASE("XmaContextData 64-byte pack/unpack and XmaPacketHeader round-trip exa
   orig.error_status = 3U;
   orig.error_set = 7U;
 
-  std::array<std::uint32_t, xmetal::apu::xma_context_word_count> words{};
+  std::array<std::uint32_t, xello::apu::xma_context_word_count> words{};
   orig.PackWords(&words);
   const XmaContextData rt = XmaContextData::UnpackWords(words);
 
@@ -240,13 +240,13 @@ TEST_CASE("XmaDecoder decodes 2,048-byte packet-straddling 15-bit XMA2 frames vi
 
   // Build 2 contiguous 2,048-byte packets where Frame 0 starts at bit 16,368 of Packet 0
   // (16 bits in Packet 0 + 15 continuation bits at bit 32 of Packet 1 -> straddling!).
-  std::array<std::uint8_t, xmetal::apu::xma_packet_size_bytes> pkt0{};
-  std::array<std::uint8_t, xmetal::apu::xma_packet_size_bytes> pkt1{};
+  std::array<std::uint8_t, xello::apu::xma_packet_size_bytes> pkt0{};
+  std::array<std::uint8_t, xello::apu::xma_packet_size_bytes> pkt1{};
 
-  constexpr std::uint32_t straddle_start_bit = xmetal::apu::xma_packet_size_bits - 16U;  // 16368
+  constexpr std::uint32_t straddle_start_bit = xello::apu::xma_packet_size_bits - 16U;  // 16368
   constexpr std::uint32_t pkt0_offset_from_payload =
-      straddle_start_bit - xmetal::apu::xma_packet_header_bits;  // 16336
-  constexpr std::uint32_t tail_bits_in_pkt1 = 31U - 16U;         // 15 bits
+      straddle_start_bit - xello::apu::xma_packet_header_bits;  // 16336
+  constexpr std::uint32_t tail_bits_in_pkt1 = 31U - 16U;        // 15 bits
 
   const XmaPacketHeader hdr0{
       .frame_count = 1U,
@@ -258,29 +258,29 @@ TEST_CASE("XmaDecoder decodes 2,048-byte packet-straddling 15-bit XMA2 frames vi
       .frame_count = 1U,
       .frame_offset_in_bits = static_cast<std::uint16_t>(tail_bits_in_pkt1),
       .packet_metadata = 1U,
-      .packet_skip_count = xmetal::apu::xma_packet_skip_eos,
+      .packet_skip_count = xello::apu::xma_packet_skip_eos,
   };
-  xmetal::base::StoreBigEndian<std::uint32_t>(pkt0.data(), xmetal::apu::PackXmaPacketHeader(hdr0));
-  xmetal::base::StoreBigEndian<std::uint32_t>(pkt1.data(), xmetal::apu::PackXmaPacketHeader(hdr1));
+  xello::base::StoreBigEndian<std::uint32_t>(pkt0.data(), xello::apu::PackXmaPacketHeader(hdr0));
+  xello::base::StoreBigEndian<std::uint32_t>(pkt1.data(), xello::apu::PackXmaPacketHeader(hdr1));
 
   const BitWriter frame0 = MakeValidXma2MonoFrame(/*more_frames=*/false);
   for (std::uint32_t b = 0U; b < 16U; ++b) {
     WriteBitToPacket(pkt0, straddle_start_bit + b, frame0.ReadBit(b));
   }
   for (std::uint32_t b = 16U; b < 31U; ++b) {
-    WriteBitToPacket(pkt1, xmetal::apu::xma_packet_header_bits + (b - 16U), frame0.ReadBit(b));
+    WriteBitToPacket(pkt1, xello::apu::xma_packet_header_bits + (b - 16U), frame0.ReadBit(b));
   }
 
   // Place Frame 1 right after the continuation tail in Packet 1, followed by 0x7FFF terminator.
   const BitWriter frame1 = MakeValidXma2MonoFrame(/*more_frames=*/false);
-  const std::uint32_t frame1_start = xmetal::apu::xma_packet_header_bits + tail_bits_in_pkt1;
+  const std::uint32_t frame1_start = xello::apu::xma_packet_header_bits + tail_bits_in_pkt1;
   for (std::uint32_t b = 0U; b < frame1.bit_count(); ++b) {
     WriteBitToPacket(pkt1, frame1_start + b, frame1.ReadBit(b));
   }
   WriteBitsToPacket(pkt1, frame1_start + frame1.bit_count(), 0x7FFFU, 15U);
 
   mem.CopyToGuest(in_buf0, pkt0.data(), pkt0.size());
-  mem.CopyToGuest(in_buf0 + xmetal::apu::xma_packet_size_bytes, pkt1.data(), pkt1.size());
+  mem.CopyToGuest(in_buf0 + xello::apu::xma_packet_size_bytes, pkt1.data(), pkt1.size());
 
   // 1. Verify raw bit-level extraction detects packet straddling cleanly.
   XmaContextData probe_data{};
@@ -294,7 +294,7 @@ TEST_CASE("XmaDecoder decodes 2,048-byte packet-straddling 15-bit XMA2 frames vi
   CHECK(extracted0.bit_length == 31U);
   CHECK(extracted0.straddled_packet_boundary);
   CHECK(extracted0.packets_crossed == 1U);
-  CHECK(probe_data.input_buffer_read_offset == (xmetal::apu::xma_packet_size_bits + frame1_start));
+  CHECK(probe_data.input_buffer_read_offset == (xello::apu::xma_packet_size_bits + frame1_start));
 
   XmaContext::ExtractedFrame extracted1{};
   REQUIRE(XmaContext::ExtractNextFrameFromGuest(mem, &probe_data, &extracted1));
@@ -349,16 +349,16 @@ TEST_CASE("XmaDecoder bit-offset looping, silence/reset recovery, and XMA1 stere
   const std::uint32_t out_buf = mem.AllocatePhysical(0x10000U, 4096U, PageAccess::kReadWrite);
 
   // Build 1 packet containing 3 valid XMA2 mono frames starting at bit 32.
-  std::array<std::uint8_t, xmetal::apu::xma_packet_size_bytes> pkt{};
+  std::array<std::uint8_t, xello::apu::xma_packet_size_bytes> pkt{};
   const XmaPacketHeader hdr{
       .frame_count = 3U,
       .frame_offset_in_bits = 0U,
       .packet_metadata = 1U,
-      .packet_skip_count = xmetal::apu::xma_packet_skip_eos,
+      .packet_skip_count = xello::apu::xma_packet_skip_eos,
   };
-  xmetal::base::StoreBigEndian<std::uint32_t>(pkt.data(), xmetal::apu::PackXmaPacketHeader(hdr));
+  xello::base::StoreBigEndian<std::uint32_t>(pkt.data(), xello::apu::PackXmaPacketHeader(hdr));
 
-  std::uint32_t cursor = xmetal::apu::xma_packet_header_bits;
+  std::uint32_t cursor = xello::apu::xma_packet_header_bits;
   const std::uint32_t f0_bit = cursor;
   const BitWriter f0 = MakeValidXma2MonoFrame(true);
   for (std::uint32_t b = 0U; b < f0.bit_count(); ++b) {
@@ -418,14 +418,13 @@ TEST_CASE("XmaDecoder bit-offset looping, silence/reset recovery, and XMA1 stere
   CHECK(XmaContextData::LoadFromGuest(mem, ctx_guest).loop_count == 0U);
 
   // Silence & Reset recovery on malformed XMA2 packet.
-  std::array<std::uint8_t, xmetal::apu::xma_packet_size_bytes> bad_pkt{};
-  xmetal::base::StoreBigEndian<std::uint32_t>(bad_pkt.data(),
-                                              xmetal::apu::PackXmaPacketHeader(hdr));
+  std::array<std::uint8_t, xello::apu::xma_packet_size_bytes> bad_pkt{};
+  xello::base::StoreBigEndian<std::uint32_t>(bad_pkt.data(), xello::apu::PackXmaPacketHeader(hdr));
   const BitWriter bad_frame = MakeCorruptXma2MonoFrame();
   for (std::uint32_t b = 0U; b < bad_frame.bit_count(); ++b) {
-    WriteBitToPacket(bad_pkt, xmetal::apu::xma_packet_header_bits + b, bad_frame.ReadBit(b));
+    WriteBitToPacket(bad_pkt, xello::apu::xma_packet_header_bits + b, bad_frame.ReadBit(b));
   }
-  WriteBitsToPacket(bad_pkt, xmetal::apu::xma_packet_header_bits + bad_frame.bit_count(), 0x7FFFU,
+  WriteBitsToPacket(bad_pkt, xello::apu::xma_packet_header_bits + bad_frame.bit_count(), 0x7FFFU,
                     15U);
   mem.CopyToGuest(in_buf, bad_pkt.data(), bad_pkt.size());
 
@@ -451,16 +450,16 @@ TEST_CASE("XmaDecoder bit-offset looping, silence/reset recovery, and XMA1 stere
   REQUIRE(decoder.ResetContext(1U));
   CHECK(XmaContextData::LoadFromGuest(mem, ctx_guest).error_status == 0U);
 
-  std::array<std::uint8_t, xmetal::apu::xma_packet_size_bytes> stereo_pkt{};
+  std::array<std::uint8_t, xello::apu::xma_packet_size_bytes> stereo_pkt{};
   const XmaPacketHeader stereo_hdr{
       .frame_count = 2U,
       .frame_offset_in_bits = 0U,
       .packet_metadata = 0U,
-      .packet_skip_count = xmetal::apu::xma_packet_skip_eos,
+      .packet_skip_count = xello::apu::xma_packet_skip_eos,
   };
-  xmetal::base::StoreBigEndian<std::uint32_t>(stereo_pkt.data(),
-                                              xmetal::apu::PackXmaPacketHeader(stereo_hdr));
-  std::uint32_t s_cur = xmetal::apu::xma_packet_header_bits;
+  xello::base::StoreBigEndian<std::uint32_t>(stereo_pkt.data(),
+                                             xello::apu::PackXmaPacketHeader(stereo_hdr));
+  std::uint32_t s_cur = xello::apu::xma_packet_header_bits;
   const BitWriter sf0 = MakeValidXma2StereoFrame(true);
   for (std::uint32_t b = 0U; b < sf0.bit_count(); ++b) {
     WriteBitToPacket(stereo_pkt, s_cur++, sf0.ReadBit(b));
@@ -513,15 +512,15 @@ TEST_CASE("XmaDecoder schedules all 320 contexts via 0x7FEA0000 MMIO and AudioWo
   REQUIRE(out_pool_ptr != 0U);
 
   // Build 1 valid XMA2 packet with 2 mono frames.
-  std::array<std::uint8_t, xmetal::apu::xma_packet_size_bytes> pkt{};
+  std::array<std::uint8_t, xello::apu::xma_packet_size_bytes> pkt{};
   const XmaPacketHeader hdr{
       .frame_count = 2U,
       .frame_offset_in_bits = 0U,
       .packet_metadata = 1U,
-      .packet_skip_count = xmetal::apu::xma_packet_skip_eos,
+      .packet_skip_count = xello::apu::xma_packet_skip_eos,
   };
-  xmetal::base::StoreBigEndian<std::uint32_t>(pkt.data(), xmetal::apu::PackXmaPacketHeader(hdr));
-  std::uint32_t cur = xmetal::apu::xma_packet_header_bits;
+  xello::base::StoreBigEndian<std::uint32_t>(pkt.data(), xello::apu::PackXmaPacketHeader(hdr));
+  std::uint32_t cur = xello::apu::xma_packet_header_bits;
   const BitWriter f0 = MakeValidXma2MonoFrame(true);
   for (std::uint32_t b = 0U; b < f0.bit_count(); ++b) {
     WriteBitToPacket(pkt, cur++, f0.ReadBit(b));
@@ -534,7 +533,7 @@ TEST_CASE("XmaDecoder schedules all 320 contexts via 0x7FEA0000 MMIO and AudioWo
   mem.CopyToGuest(shared_in_ptr, pkt.data(), pkt.size());
 
   // Populate all 320 context blocks in guest RAM.
-  for (std::uint32_t id = 0U; id < xmetal::apu::max_xma_contexts; ++id) {
+  for (std::uint32_t id = 0U; id < xello::apu::max_xma_contexts; ++id) {
     XmaContextData d{};
     d.input_buffer_0_ptr = shared_in_ptr;
     d.input_buffer_0_packet_count = 1U;
@@ -544,7 +543,7 @@ TEST_CASE("XmaDecoder schedules all 320 contexts via 0x7FEA0000 MMIO and AudioWo
     d.output_buffer_valid = true;
     d.subframe_decode_count = 4U;
     d.sample_rate = 3U;
-    d.StoreToGuest(mem, ctx_table_ptr + (id * xmetal::apu::xma_context_guest_bytes));
+    d.StoreToGuest(mem, ctx_table_ptr + (id * xello::apu::xma_context_guest_bytes));
   }
 
   XmaDecoder decoder;
@@ -561,47 +560,45 @@ TEST_CASE("XmaDecoder schedules all 320 contexts via 0x7FEA0000 MMIO and AudioWo
   CHECK(decoder.IsWorkIntervalActive());
 
   // Configure context table base pointer via guest MMIO write to 0x7FEA1940.
-  mem.Write<std::uint32_t>(
-      xmetal::apu::xma_mmio_base_addr + xmetal::apu::xma_mmio_context_array_ptr, ctx_table_ptr);
-  CHECK(mem.Read<std::uint32_t>(xmetal::apu::xma_mmio_base_addr +
-                                xmetal::apu::xma_mmio_context_array_ptr) == ctx_table_ptr);
+  mem.Write<std::uint32_t>(xello::apu::xma_mmio_base_addr + xello::apu::xma_mmio_context_array_ptr,
+                           ctx_table_ptr);
+  CHECK(mem.Read<std::uint32_t>(xello::apu::xma_mmio_base_addr +
+                                xello::apu::xma_mmio_context_array_ptr) == ctx_table_ptr);
 
   // Enable and kick ALL 320 contexts concurrently through the 10-word 320-bit MMIO mask bank!
-  for (std::uint32_t w = 0U; w < xmetal::apu::xma_mmio_mask_word_count; ++w) {
+  for (std::uint32_t w = 0U; w < xello::apu::xma_mmio_mask_word_count; ++w) {
     mem.Write<std::uint32_t>(
-        xmetal::apu::xma_mmio_base_addr + xmetal::apu::xma_mmio_enable_mask_base + (w * 4U),
+        xello::apu::xma_mmio_base_addr + xello::apu::xma_mmio_enable_mask_base + (w * 4U),
         0xFFFFFFFFU);
   }
-  CHECK(mem.Read<std::uint32_t>(xmetal::apu::xma_mmio_base_addr +
-                                xmetal::apu::xma_mmio_status_mask_base) == 0xFFFFFFFFU);
+  CHECK(mem.Read<std::uint32_t>(xello::apu::xma_mmio_base_addr +
+                                xello::apu::xma_mmio_status_mask_base) == 0xFFFFFFFFU);
 
   // Wait for dedicated AudioWorkInterval worker thread to decode all 320 contexts!
   REQUIRE(WaitUntil(
       [&]() {
-        return decoder.CaptureStats().frames_decoded >= (xmetal::apu::max_xma_contexts * 2U);
+        return decoder.CaptureStats().frames_decoded >= (xello::apu::max_xma_contexts * 2U);
       },
       std::chrono::milliseconds(5000)));
 
   const auto stats = decoder.CaptureStats();
-  CHECK(stats.contexts_allocated == xmetal::apu::max_xma_contexts);
-  CHECK(stats.contexts_active == xmetal::apu::max_xma_contexts);
-  CHECK(stats.frames_decoded == xmetal::apu::max_xma_contexts * 2U);
-  CHECK(stats.subframes_written >= xmetal::apu::max_xma_contexts);
+  CHECK(stats.contexts_allocated == xello::apu::max_xma_contexts);
+  CHECK(stats.contexts_active == xello::apu::max_xma_contexts);
+  CHECK(stats.frames_decoded == xello::apu::max_xma_contexts * 2U);
+  CHECK(stats.subframes_written >= xello::apu::max_xma_contexts);
   CHECK(stats.muted_contexts == 0U);
   CHECK(stats.work_interval_active);
 
   // Exercise single-context MMIO kick/disable/clear + bitmask disable/clear banks.
-  mem.Write<std::uint32_t>(xmetal::apu::xma_mmio_base_addr + xmetal::apu::xma_mmio_kick_context,
-                           0U);
-  mem.Write<std::uint32_t>(xmetal::apu::xma_mmio_base_addr + xmetal::apu::xma_mmio_disable_context,
+  mem.Write<std::uint32_t>(xello::apu::xma_mmio_base_addr + xello::apu::xma_mmio_kick_context, 0U);
+  mem.Write<std::uint32_t>(xello::apu::xma_mmio_base_addr + xello::apu::xma_mmio_disable_context,
                            0U);
   CHECK_FALSE(decoder.context(0U)->is_enabled());
-  mem.Write<std::uint32_t>(xmetal::apu::xma_mmio_base_addr + xmetal::apu::xma_mmio_clear_context,
-                           0U);
+  mem.Write<std::uint32_t>(xello::apu::xma_mmio_base_addr + xello::apu::xma_mmio_clear_context, 0U);
 
-  for (std::uint32_t w = 0U; w < xmetal::apu::xma_mmio_mask_word_count; ++w) {
+  for (std::uint32_t w = 0U; w < xello::apu::xma_mmio_mask_word_count; ++w) {
     mem.Write<std::uint32_t>(
-        xmetal::apu::xma_mmio_base_addr + xmetal::apu::xma_mmio_clear_mask_base + (w * 4U),
+        xello::apu::xma_mmio_base_addr + xello::apu::xma_mmio_clear_mask_base + (w * 4U),
         0xFFFFFFFFU);
   }
   CHECK(decoder.CaptureStats().contexts_active == 0U);
@@ -623,13 +620,13 @@ TEST_CASE("XmaDecoder handles buffer-0->1 straddling, packet skip, streaming FIF
   const std::uint32_t out_buf = mem.AllocatePhysical(0x10000U, 4096U, PageAccess::kReadWrite);
 
   // 1. Frame straddling from input_buffer_0 -> input_buffer_1!
-  std::array<std::uint8_t, xmetal::apu::xma_packet_size_bytes> b0_pkt{};
-  std::array<std::uint8_t, xmetal::apu::xma_packet_size_bytes> b1_pkt{};
-  constexpr std::uint32_t b0_start = xmetal::apu::xma_packet_size_bits - 10U;  // 10 bits in buf0
+  std::array<std::uint8_t, xello::apu::xma_packet_size_bytes> b0_pkt{};
+  std::array<std::uint8_t, xello::apu::xma_packet_size_bytes> b1_pkt{};
+  constexpr std::uint32_t b0_start = xello::apu::xma_packet_size_bits - 10U;  // 10 bits in buf0
   const XmaPacketHeader b0_hdr{
       .frame_count = 1U,
       .frame_offset_in_bits =
-          static_cast<std::uint16_t>(b0_start - xmetal::apu::xma_packet_header_bits),
+          static_cast<std::uint16_t>(b0_start - xello::apu::xma_packet_header_bits),
       .packet_metadata = 1U,
       .packet_skip_count = 0U,
   };
@@ -637,23 +634,23 @@ TEST_CASE("XmaDecoder handles buffer-0->1 straddling, packet skip, streaming FIF
       .frame_count = 1U,
       .frame_offset_in_bits = 21U,  // 31 - 10 = 21 continuation bits
       .packet_metadata = 1U,
-      .packet_skip_count = xmetal::apu::xma_packet_skip_eos,
+      .packet_skip_count = xello::apu::xma_packet_skip_eos,
   };
-  xmetal::base::StoreBigEndian<std::uint32_t>(b0_pkt.data(),
-                                              xmetal::apu::PackXmaPacketHeader(b0_hdr));
-  xmetal::base::StoreBigEndian<std::uint32_t>(b1_pkt.data(),
-                                              xmetal::apu::PackXmaPacketHeader(b1_hdr));
+  xello::base::StoreBigEndian<std::uint32_t>(b0_pkt.data(),
+                                             xello::apu::PackXmaPacketHeader(b0_hdr));
+  xello::base::StoreBigEndian<std::uint32_t>(b1_pkt.data(),
+                                             xello::apu::PackXmaPacketHeader(b1_hdr));
 
   const BitWriter strad_f = MakeValidXma2MonoFrame(false);
   for (std::uint32_t b = 0U; b < 10U; ++b) {
     WriteBitToPacket(b0_pkt, b0_start + b, strad_f.ReadBit(b));
   }
   for (std::uint32_t b = 10U; b < 31U; ++b) {
-    WriteBitToPacket(b1_pkt, xmetal::apu::xma_packet_header_bits + (b - 10U), strad_f.ReadBit(b));
+    WriteBitToPacket(b1_pkt, xello::apu::xma_packet_header_bits + (b - 10U), strad_f.ReadBit(b));
   }
   // Place 12 continuous valid frames in buf1 after the continuation tail (exercises steady-state
   // FFmpeg FIFO drain without EOF AND output ring full/resume pending_subframes_ drain!).
-  std::uint32_t cur = xmetal::apu::xma_packet_header_bits + 21U;
+  std::uint32_t cur = xello::apu::xma_packet_header_bits + 21U;
   for (int i = 0; i < 12; ++i) {
     const BitWriter f = MakeValidXma2MonoFrame(i < 11);
     for (std::uint32_t b = 0U; b < f.bit_count(); ++b) {
@@ -725,23 +722,23 @@ TEST_CASE("XmaDecoder handles buffer-0->1 straddling, packet skip, streaming FIF
 
   // Also test 0x7FFF terminator advancing from packet 0 -> packet 1 and switching buf0 -> buf1,
   // plus frame ending exactly at packet boundary.
-  std::array<std::uint8_t, xmetal::apu::xma_packet_size_bytes> term_pkt0{};
-  std::array<std::uint8_t, xmetal::apu::xma_packet_size_bytes> exact_pkt1{};
-  xmetal::base::StoreBigEndian<std::uint32_t>(term_pkt0.data(),
-                                              xmetal::apu::PackXmaPacketHeader(XmaPacketHeader{
-                                                  .frame_count = 0U,
-                                                  .frame_offset_in_bits = 0U,
-                                                  .packet_metadata = 1U,
-                                                  .packet_skip_count = 0U,
-                                              }));
-  WriteBitsToPacket(term_pkt0, xmetal::apu::xma_packet_header_bits, 0x7FFFU, 15U);
+  std::array<std::uint8_t, xello::apu::xma_packet_size_bytes> term_pkt0{};
+  std::array<std::uint8_t, xello::apu::xma_packet_size_bytes> exact_pkt1{};
+  xello::base::StoreBigEndian<std::uint32_t>(term_pkt0.data(),
+                                             xello::apu::PackXmaPacketHeader(XmaPacketHeader{
+                                                 .frame_count = 0U,
+                                                 .frame_offset_in_bits = 0U,
+                                                 .packet_metadata = 1U,
+                                                 .packet_skip_count = 0U,
+                                             }));
+  WriteBitsToPacket(term_pkt0, xello::apu::xma_packet_header_bits, 0x7FFFU, 15U);
 
-  constexpr std::uint32_t exact_end_start = xmetal::apu::xma_packet_size_bits - 31U;
-  xmetal::base::StoreBigEndian<std::uint32_t>(
-      exact_pkt1.data(), xmetal::apu::PackXmaPacketHeader(XmaPacketHeader{
+  constexpr std::uint32_t exact_end_start = xello::apu::xma_packet_size_bits - 31U;
+  xello::base::StoreBigEndian<std::uint32_t>(
+      exact_pkt1.data(), xello::apu::PackXmaPacketHeader(XmaPacketHeader{
                              .frame_count = 1U,
                              .frame_offset_in_bits = static_cast<std::uint16_t>(
-                                 exact_end_start - xmetal::apu::xma_packet_header_bits),
+                                 exact_end_start - xello::apu::xma_packet_header_bits),
                              .packet_metadata = 1U,
                              .packet_skip_count = 0U,
                          }));
@@ -750,7 +747,7 @@ TEST_CASE("XmaDecoder handles buffer-0->1 straddling, packet skip, streaming FIF
     WriteBitToPacket(exact_pkt1, exact_end_start + b, exact_f.ReadBit(b));
   }
   mem.CopyToGuest(in_buf0, term_pkt0.data(), term_pkt0.size());
-  mem.CopyToGuest(in_buf0 + xmetal::apu::xma_packet_size_bytes, exact_pkt1.data(),
+  mem.CopyToGuest(in_buf0 + xello::apu::xma_packet_size_bytes, exact_pkt1.data(),
                   exact_pkt1.size());
   XmaContextData term_d{};
   term_d.input_buffer_0_ptr = in_buf0;
@@ -778,34 +775,33 @@ TEST_CASE("XmaDecoder handles buffer-0->1 straddling, packet skip, streaming FIF
   CHECK_FALSE(bad_buf_d.input_buffer_1_valid);
 
   // 2. Skip-only packet (frame_offset_in_bits = 0x7FFF) + packet_skip_count = 1 -> skips pkt 1!
-  std::array<std::uint8_t, xmetal::apu::xma_packet_size_bytes> skip_pkt0{};
-  std::array<std::uint8_t, xmetal::apu::xma_packet_size_bytes> dummy_pkt1{};
-  std::array<std::uint8_t, xmetal::apu::xma_packet_size_bytes> target_pkt2{};
-  xmetal::base::StoreBigEndian<std::uint32_t>(
-      skip_pkt0.data(), xmetal::apu::PackXmaPacketHeader(XmaPacketHeader{
+  std::array<std::uint8_t, xello::apu::xma_packet_size_bytes> skip_pkt0{};
+  std::array<std::uint8_t, xello::apu::xma_packet_size_bytes> dummy_pkt1{};
+  std::array<std::uint8_t, xello::apu::xma_packet_size_bytes> target_pkt2{};
+  xello::base::StoreBigEndian<std::uint32_t>(
+      skip_pkt0.data(), xello::apu::PackXmaPacketHeader(XmaPacketHeader{
                             .frame_count = 0U,
                             .frame_offset_in_bits = 0x7FFFU,
                             .packet_metadata = 1U,
                             .packet_skip_count = 1U,  // Skip dummy_pkt1, land on target_pkt2!
                         }));
-  xmetal::base::StoreBigEndian<std::uint32_t>(
-      target_pkt2.data(), xmetal::apu::PackXmaPacketHeader(XmaPacketHeader{
+  xello::base::StoreBigEndian<std::uint32_t>(
+      target_pkt2.data(), xello::apu::PackXmaPacketHeader(XmaPacketHeader{
                               .frame_count = 1U,
                               .frame_offset_in_bits = 0U,
                               .packet_metadata = 1U,
-                              .packet_skip_count = xmetal::apu::xma_packet_skip_eos,
+                              .packet_skip_count = xello::apu::xma_packet_skip_eos,
                           }));
   const BitWriter tf = MakeValidXma2MonoFrame(false);
   for (std::uint32_t b = 0U; b < tf.bit_count(); ++b) {
-    WriteBitToPacket(target_pkt2, xmetal::apu::xma_packet_header_bits + b, tf.ReadBit(b));
+    WriteBitToPacket(target_pkt2, xello::apu::xma_packet_header_bits + b, tf.ReadBit(b));
   }
-  WriteBitsToPacket(target_pkt2, xmetal::apu::xma_packet_header_bits + tf.bit_count(), 0x7FFFU,
-                    15U);
+  WriteBitsToPacket(target_pkt2, xello::apu::xma_packet_header_bits + tf.bit_count(), 0x7FFFU, 15U);
 
   mem.CopyToGuest(in_buf0, skip_pkt0.data(), skip_pkt0.size());
-  mem.CopyToGuest(in_buf0 + xmetal::apu::xma_packet_size_bytes, dummy_pkt1.data(),
+  mem.CopyToGuest(in_buf0 + xello::apu::xma_packet_size_bytes, dummy_pkt1.data(),
                   dummy_pkt1.size());
-  mem.CopyToGuest(in_buf0 + (2U * xmetal::apu::xma_packet_size_bytes), target_pkt2.data(),
+  mem.CopyToGuest(in_buf0 + (2U * xello::apu::xma_packet_size_bytes), target_pkt2.data(),
                   target_pkt2.size());
 
   XmaContextData skip_d{};
@@ -823,12 +819,12 @@ TEST_CASE("XmaDecoder handles buffer-0->1 straddling, packet skip, streaming FIF
   eos_d.input_buffer_1_ptr = in_buf0;
   eos_d.input_buffer_1_packet_count = 1U;
   eos_d.input_buffer_1_valid = true;
-  xmetal::base::StoreBigEndian<std::uint32_t>(
-      skip_pkt0.data(), xmetal::apu::PackXmaPacketHeader(XmaPacketHeader{
+  xello::base::StoreBigEndian<std::uint32_t>(
+      skip_pkt0.data(), xello::apu::PackXmaPacketHeader(XmaPacketHeader{
                             .frame_count = 0U,
                             .frame_offset_in_bits = 0x7FFFU,
                             .packet_metadata = 1U,
-                            .packet_skip_count = xmetal::apu::xma_packet_skip_eos,
+                            .packet_skip_count = xello::apu::xma_packet_skip_eos,
                         }));
   mem.CopyToGuest(in_buf0, skip_pkt0.data(), skip_pkt0.size());
   CHECK_FALSE(XmaContext::ExtractNextFrameFromGuest(mem, &eos_d, &skip_ext));
@@ -848,16 +844,16 @@ TEST_CASE("XmaDecoder handles buffer-0->1 straddling, packet skip, streaming FIF
   CHECK_FALSE(decoder.ProcessContext(999U).did_work);
 
   CHECK(decoder.HandleMmioRead32(0x1000U) == 0U);
-  CHECK(decoder.HandleMmioRead32(xmetal::apu::xma_mmio_base_addr + 0x0100U) == 0U);
+  CHECK(decoder.HandleMmioRead32(xello::apu::xma_mmio_base_addr + 0x0100U) == 0U);
   decoder.HandleMmioWrite32(0x1000U, 1U);
-  decoder.HandleMmioWrite32(xmetal::apu::xma_mmio_base_addr + xmetal::apu::xma_mmio_enable_context,
+  decoder.HandleMmioWrite32(xello::apu::xma_mmio_base_addr + xello::apu::xma_mmio_enable_context,
                             2U);
-  decoder.HandleMmioWrite32(xmetal::apu::xma_mmio_base_addr + xmetal::apu::xma_mmio_lock_context,
+  decoder.HandleMmioWrite32(xello::apu::xma_mmio_base_addr + xello::apu::xma_mmio_lock_context,
                             0x80000002U);
-  decoder.HandleMmioWrite32(xmetal::apu::xma_mmio_base_addr + xmetal::apu::xma_mmio_kick_mask_base,
+  decoder.HandleMmioWrite32(xello::apu::xma_mmio_base_addr + xello::apu::xma_mmio_kick_mask_base,
                             0x04U);
-  decoder.HandleMmioWrite32(
-      xmetal::apu::xma_mmio_base_addr + xmetal::apu::xma_mmio_disable_mask_base, 0x04U);
+  decoder.HandleMmioWrite32(xello::apu::xma_mmio_base_addr + xello::apu::xma_mmio_disable_mask_base,
+                            0x04U);
   CHECK_FALSE(decoder.context(2U)->is_enabled());
   CHECK(decoder.TickOnce() == 0U);
 

@@ -1,9 +1,9 @@
-# Copyright (c) 2026 X-Metal Contributors
+# Copyright (c) 2026 Xello Contributors
 # SPDX-License-Identifier: BSD-3-Clause
 #
-# Per-module unit tests for xmetal-runtime and Wave 3A subsystem interfaces.
+# Per-module unit tests for xello-runtime and Wave 3A subsystem interfaces.
 
-target_sources(xmetal-tests PRIVATE
+target_sources(xello-tests PRIVATE
   emulator_e2e_test.cc
   phase6_e2e_test.cc
   phase8_e2e_test.cc

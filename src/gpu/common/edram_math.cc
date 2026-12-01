@@ -1,7 +1,7 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/gpu/common/edram_math.h"
+#include "xello/gpu/common/edram_math.h"
 
 #include <algorithm>
 #include <array>
@@ -10,7 +10,7 @@
 #include <cstdint>
 #include <span>
 
-namespace xmetal::gpu {
+namespace xello::gpu {
 namespace {
 
 // FNV-1a 32-bit hash mixer for lightweight surface-descriptor fingerprinting.
@@ -437,7 +437,7 @@ void EdramTileTracker::Reset() noexcept {
 
 EdramTier EdramTileTracker::SelectRenderPassEdramTier(
     const EdramPassDesc& pass, EdramEscalationReason* out_reason) const noexcept {
-  return ::xmetal::gpu::SelectRenderPassEdramTier(pass, tiles_, out_reason);
+  return ::xello::gpu::SelectRenderPassEdramTier(pass, tiles_, out_reason);
 }
 
 EdramTier EdramTileTracker::BeginRenderPass(const EdramPassDesc& pass,
@@ -499,4 +499,4 @@ void EdramTileTracker::ClearSurface(const EdramSurfaceDesc& surface) noexcept {
   ClearTiles(surface.edram_base, surface.TileCount());
 }
 
-}  // namespace xmetal::gpu
+}  // namespace xello::gpu

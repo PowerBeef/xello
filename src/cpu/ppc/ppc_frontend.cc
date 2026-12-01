@@ -1,12 +1,12 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/cpu/ppc/ppc_frontend.h"
+#include "xello/cpu/ppc/ppc_frontend.h"
 
-#include "xmetal/cpu/hir/hir_module.h"
-#include "xmetal/cpu/hir/hir_opcodes.h"
-#include "xmetal/cpu/ppc/ppc_context.h"
-#include "xmetal/cpu/ppc/ppc_decoder.h"
+#include "xello/cpu/hir/hir_module.h"
+#include "xello/cpu/hir/hir_opcodes.h"
+#include "xello/cpu/ppc/ppc_context.h"
+#include "xello/cpu/ppc/ppc_decoder.h"
 
 #include "ppc_emit_internal.h"
 
@@ -18,7 +18,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace xmetal::cpu::ppc {
+namespace xello::cpu::ppc {
 
 namespace {
 
@@ -400,4 +400,4 @@ PpcTranslateResult PpcFrontend::TranslateInstructionSlice(
       builder, options, /*slice_mode=*/true);
 }
 
-}  // namespace xmetal::cpu::ppc
+}  // namespace xello::cpu::ppc

@@ -1,14 +1,14 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/cpu/a64/jit_symbol_table.h"
+#include "xello/cpu/a64/jit_symbol_table.h"
 
 #include <algorithm>
 #include <format>
 #include <fstream>
 #include <sstream>
 
-namespace xmetal::cpu::a64 {
+namespace xello::cpu::a64 {
 
 namespace {
 
@@ -97,7 +97,7 @@ bool JitSymbolTable::DumpCrashSidecar(const std::filesystem::path& path) const {
   }
 
   out << "{\n";
-  out << "  \"format\": \"xmetal-jit-symbols-v1\",\n";
+  out << "  \"format\": \"xello-jit-symbols-v1\",\n";
   out << "  \"entry_count\": " << snapshot.size() << ",\n";
   out << "  \"symbols\": [\n";
   for (std::size_t i = 0U; i < snapshot.size(); ++i) {
@@ -118,7 +118,7 @@ bool JitSymbolTable::DumpCrashSidecar(const std::filesystem::path& path) const {
 std::string JitSymbolTable::FormatSummary(std::size_t max_entries) const {
   const std::vector<JitSymbolEntry> snapshot = Snapshot();
   std::ostringstream oss;
-  oss << std::format("X-Metal JIT Symbol Table ({} entries):\n", snapshot.size());
+  oss << std::format("Xello JIT Symbol Table ({} entries):\n", snapshot.size());
   const std::size_t limit = std::min(snapshot.size(), max_entries);
   for (std::size_t i = 0U; i < limit; ++i) {
     const auto& e = snapshot[i];
@@ -152,4 +152,4 @@ void JitSymbolTable::Clear() {
   entries_.clear();
 }
 
-}  // namespace xmetal::cpu::a64
+}  // namespace xello::cpu::a64

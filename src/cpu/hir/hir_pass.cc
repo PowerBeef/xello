@@ -1,11 +1,11 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/cpu/hir/hir_pass.h"
+#include "xello/cpu/hir/hir_pass.h"
 
-#include "xmetal/base/cvar.h"
+#include "xello/base/cvar.h"
 
-namespace xmetal::cpu::hir {
+namespace xello::cpu::hir {
 
 namespace {
 
@@ -14,7 +14,7 @@ constexpr std::string_view k_store_all_context_cvar = "cpu.store_all_context_val
 }  // namespace
 
 void RegisterHirCVars() {
-  auto& registry = xmetal::base::CVarRegistry::Instance();
+  auto& registry = xello::base::CVarRegistry::Instance();
   if (!registry.Find(k_store_all_context_cvar).has_value()) {
     (void)registry.Register<bool>(
         "cpu", "store_all_context_values", false,
@@ -24,7 +24,7 @@ void RegisterHirCVars() {
 
 CompilerOptions CompilerOptions::FromCVars() {
   CompilerOptions opts;
-  const auto val = xmetal::base::CVarRegistry::Instance().Get<bool>(k_store_all_context_cvar);
+  const auto val = xello::base::CVarRegistry::Instance().Get<bool>(k_store_all_context_cvar);
   if (val.has_value()) {
     opts.store_all_context_values = *val;
   }
@@ -94,4 +94,4 @@ PassRunResult PassManager::RunDefaultPipeline(HIRModule& module, const CompilerO
   return pm.Run(module, options);
 }
 
-}  // namespace xmetal::cpu::hir
+}  // namespace xello::cpu::hir

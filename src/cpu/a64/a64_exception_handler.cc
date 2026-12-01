@@ -1,16 +1,16 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/cpu/a64/a64_exception_handler.h"
+#include "xello/cpu/a64/a64_exception_handler.h"
 
-#include "xmetal/cpu/a64/a64_reservation.h"
-#include "xmetal/memory/dirty_tracker.h"
+#include "xello/cpu/a64/a64_reservation.h"
+#include "xello/memory/dirty_tracker.h"
 
 #include <atomic>
 #include <mutex>
 #include <sys/ucontext.h>
 
-namespace xmetal::cpu::a64 {
+namespace xello::cpu::a64 {
 
 namespace {
 
@@ -269,4 +269,4 @@ void A64ExceptionHandler::ChainPreviousHandler(int sig, siginfo_t* info,
   ::raise(sig);
 }
 
-}  // namespace xmetal::cpu::a64
+}  // namespace xello::cpu::a64

@@ -1,21 +1,21 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/base/cvar.h"
-#include "xmetal/gpu/common/command_processor.h"
-#include "xmetal/gpu/common/edram_math.h"
-#include "xmetal/gpu/common/registers.h"
-#include "xmetal/gpu/common/xenos.h"
-#include "xmetal/gpu/metal4/edram_rov.h"
-#include "xmetal/gpu/metal4/mesh_pipeline.h"
-#include "xmetal/gpu/metal4/metal4_barrier_tracker.h"
-#include "xmetal/gpu/metal4/metal4_context.h"
-#include "xmetal/gpu/metal4/metal4_graphics_system.h"
-#include "xmetal/gpu/metal4/pipeline_cache.h"
-#include "xmetal/gpu/ucode/msl4_emitter.h"
-#include "xmetal/gpu/ucode/ucode.h"
-#include "xmetal/gpu/ucode/ucode_decoder.h"
-#include "xmetal/memory/memory.h"
+#include "xello/base/cvar.h"
+#include "xello/gpu/common/command_processor.h"
+#include "xello/gpu/common/edram_math.h"
+#include "xello/gpu/common/registers.h"
+#include "xello/gpu/common/xenos.h"
+#include "xello/gpu/metal4/edram_rov.h"
+#include "xello/gpu/metal4/mesh_pipeline.h"
+#include "xello/gpu/metal4/metal4_barrier_tracker.h"
+#include "xello/gpu/metal4/metal4_context.h"
+#include "xello/gpu/metal4/metal4_graphics_system.h"
+#include "xello/gpu/metal4/pipeline_cache.h"
+#include "xello/gpu/ucode/msl4_emitter.h"
+#include "xello/gpu/ucode/ucode.h"
+#include "xello/gpu/ucode/ucode_decoder.h"
+#include "xello/memory/memory.h"
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -33,7 +33,7 @@
 #include <string_view>
 #include <vector>
 
-namespace xmetal::gpu::metal4 {
+namespace xello::gpu::metal4 {
 namespace {
 
 using Catch::Approx;
@@ -41,17 +41,17 @@ using Catch::Approx;
 struct ScopedEdramModeReset {
   ScopedEdramModeReset() { RegisterEdramModeCVar(); }
   ~ScopedEdramModeReset() {
-    (void)xmetal::base::CVarRegistry::Instance().Set<std::string>(
-        "gpu.edram_mode", "auto", xmetal::base::CVarSource::kRuntimeOverride);
+    (void)xello::base::CVarRegistry::Instance().Set<std::string>(
+        "gpu.edram_mode", "auto", xello::base::CVarSource::kRuntimeOverride);
   }
 };
 
 bool RequireLiveMetal4Device() {
   const auto caps = ProbeMetal4Capabilities();
   if (!caps.has_device) {
-    const char* req = std::getenv("XMETAL_REQUIRE_GPU");
+    const char* req = std::getenv("XELLO_REQUIRE_GPU");
     if (req != nullptr && std::string_view(req) == "1") {
-      FAIL("XMETAL_REQUIRE_GPU=1 set, but MTLCreateSystemDefaultDevice() returned nil.");
+      FAIL("XELLO_REQUIRE_GPU=1 set, but MTLCreateSystemDefaultDevice() returned nil.");
     }
     return false;
   }
@@ -372,7 +372,7 @@ void WriteRaw4Const(RegisterFile& regs, std::uint32_t base_reg, std::uint32_t sl
   }
 }
 
-void WriteBeFloat4ToPhysical(xmetal::memory::Memory& mem, std::uint32_t phys_addr,
+void WriteBeFloat4ToPhysical(xello::memory::Memory& mem, std::uint32_t phys_addr,
                              const std::array<float, 4U>& v) {
   auto* dst = mem.TranslatePhysical(phys_addr);
   for (std::uint32_t i = 0U; i < 4U; ++i) {
@@ -397,14 +397,14 @@ void ConfigureVfc0(RegisterFile& regs, std::uint32_t phys_addr, std::uint32_t si
 // 1. Pure Unit Checks (100% Sandbox-Safe, Always Runs Without GPU!)
 // =============================================================================
 
-TEST_CASE("Phase 7 Wave 7B: XMetalFetchConstantsLayout 1344 B contract, packing & dirty ranges",
+TEST_CASE("Phase 7 Wave 7B: XelloFetchConstantsLayout 1344 B contract, packing & dirty ranges",
           "[gpu][metal4][phase7][memexport]") {
-  STATIC_REQUIRE(sizeof(ucode::XMetalFetchConstantsLayout) == 1344U);
-  STATIC_REQUIRE(alignof(ucode::XMetalFetchConstantsLayout) == 16U);
-  STATIC_REQUIRE(offsetof(ucode::XMetalFetchConstantsLayout, vertex_fetch) == 0U);
-  STATIC_REQUIRE(offsetof(ucode::XMetalFetchConstantsLayout, texture_fetch) == 768U);
-  STATIC_REQUIRE(offsetof(ucode::XMetalFetchConstantsLayout, memexport_streams) == 1280U);
-  STATIC_REQUIRE(sizeof(ucode::XMetalRovOmParamsLayout) == 112U);
+  STATIC_REQUIRE(sizeof(ucode::XelloFetchConstantsLayout) == 1344U);
+  STATIC_REQUIRE(alignof(ucode::XelloFetchConstantsLayout) == 16U);
+  STATIC_REQUIRE(offsetof(ucode::XelloFetchConstantsLayout, vertex_fetch) == 0U);
+  STATIC_REQUIRE(offsetof(ucode::XelloFetchConstantsLayout, texture_fetch) == 768U);
+  STATIC_REQUIRE(offsetof(ucode::XelloFetchConstantsLayout, memexport_streams) == 1280U);
+  STATIC_REQUIRE(sizeof(ucode::XelloRovOmParamsLayout) == 112U);
 
   const ucode::MemExportStreamDesc desc{
       .base_address_bytes = 0x00400000U,
@@ -571,7 +571,7 @@ TEST_CASE("Phase 7 Live Metal 4.1: Zero-copy UMA memexport VS 4x4 skinning, Comp
   }
   ScopedEdramModeReset mode_guard;
 
-  xmetal::memory::Memory memory;
+  xello::memory::Memory memory;
   REQUIRE(memory.Initialize({}));
 
   Metal4GraphicsConfig cfg{};
@@ -595,7 +595,7 @@ TEST_CASE("Phase 7 Live Metal 4.1: Zero-copy UMA memexport VS 4x4 skinning, Comp
     constexpr std::uint32_t k_bone_count = 8U;
     constexpr std::uint32_t k_vs_out_phys = 0x00400000U;
     constexpr std::uint32_t k_vs_out_vaddr =
-        xmetal::memory::physical_mirror_64k_base + k_vs_out_phys;
+        xello::memory::physical_mirror_64k_base + k_vs_out_phys;
 
     // Clear target region and clear dirty tracking before GPU scatter-write.
     std::memset(memory.TranslatePhysical(k_vs_out_phys), 0, k_bone_count * 64U);
@@ -661,7 +661,7 @@ TEST_CASE("Phase 7 Live Metal 4.1: Zero-copy UMA memexport VS 4x4 skinning, Comp
     // --- Subtest 1B: Same Xenos VS lowered via compute_memexport_mode = true! ---
     constexpr std::uint32_t k_cs_out_phys = 0x00410000U;
     constexpr std::uint32_t k_cs_out_vaddr =
-        xmetal::memory::physical_mirror_64k_base + k_cs_out_phys;
+        xello::memory::physical_mirror_64k_base + k_cs_out_phys;
     std::memset(memory.TranslatePhysical(k_cs_out_phys), 0, k_bone_count * 64U);
     ucode::MemExportStreamDesc cs_stream = stream0;
     cs_stream.base_address_bytes = k_cs_out_phys;
@@ -688,7 +688,7 @@ TEST_CASE("Phase 7 Live Metal 4.1: Zero-copy UMA memexport VS 4x4 skinning, Comp
     constexpr std::uint32_t k_ps_vb_phys = 0x00420000U;
     constexpr std::uint32_t k_ps_out_phys = 0x00430000U;
     constexpr std::uint32_t k_ps_out_vaddr =
-        xmetal::memory::physical_mirror_64k_base + k_ps_out_phys;
+        xello::memory::physical_mirror_64k_base + k_ps_out_phys;
     std::memset(memory.TranslatePhysical(k_ps_out_phys), 0, 64U);
 
     // Fullscreen triangle covering the 64x64 RT.
@@ -740,7 +740,7 @@ TEST_CASE("Phase 7 Live Metal 4.1: Zero-copy UMA memexport VS 4x4 skinning, Comp
     constexpr std::uint32_t k_tess_vb_phys = 0x00440000U;
     constexpr std::uint32_t k_tess_out_phys = 0x00450000U;
     constexpr std::uint32_t k_tess_out_vaddr =
-        xmetal::memory::physical_mirror_64k_base + k_tess_out_phys;
+        xello::memory::physical_mirror_64k_base + k_tess_out_phys;
     std::memset(memory.TranslatePhysical(k_tess_out_phys), 0, 1024U);
 
     // 3 triangle patch control points (stride = 32 B: pos float4 + color float4, big-endian).
@@ -792,8 +792,8 @@ TEST_CASE("Phase 7 Live Metal 4.1: Zero-copy UMA memexport VS 4x4 skinning, Comp
 
   // --- Subtest 4: Translated Xenos Shader Executing in Tier-B ROV Mode via gpu.edram_mode ---
   {
-    REQUIRE(xmetal::base::CVarRegistry::Instance().Set<std::string>(
-        "gpu.edram_mode", "tier_b", xmetal::base::CVarSource::kRuntimeOverride));
+    REQUIRE(xello::base::CVarRegistry::Instance().Set<std::string>(
+        "gpu.edram_mode", "tier_b", xello::base::CVarSource::kRuntimeOverride));
 
     constexpr std::uint32_t k_rov_vb_phys = 0x00460000U;
     WriteBeFloat4ToPhysical(memory, k_rov_vb_phys + 0U, {-1.0F, -1.0F, 0.5F, 1.0F});
@@ -843,4 +843,4 @@ TEST_CASE("Phase 7 Live Metal 4.1: Zero-copy UMA memexport VS 4x4 skinning, Comp
   gpu.Shutdown();
 }
 
-}  // namespace xmetal::gpu::metal4
+}  // namespace xello::gpu::metal4

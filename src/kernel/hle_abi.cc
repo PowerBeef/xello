@@ -1,22 +1,22 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/kernel/hle_abi.h"
+#include "xello/kernel/hle_abi.h"
 
-#include "xmetal/base/logging.h"
-#include "xmetal/cpu/a64/a64_backend.h"
-#include "xmetal/cpu/a64/a64_exception_handler.h"
-#include "xmetal/cpu/a64/a64_reservation.h"
-#include "xmetal/cpu/hir/hir_builder.h"
-#include "xmetal/kernel/kernel_state.h"
-#include "xmetal/kernel/xthread.h"
+#include "xello/base/logging.h"
+#include "xello/cpu/a64/a64_backend.h"
+#include "xello/cpu/a64/a64_exception_handler.h"
+#include "xello/cpu/a64/a64_reservation.h"
+#include "xello/cpu/hir/hir_builder.h"
+#include "xello/kernel/kernel_state.h"
+#include "xello/kernel/xthread.h"
 
 #include <algorithm>
 #include <csetjmp>
 #include <cstring>
 #include <utility>
 
-namespace xmetal::kernel {
+namespace xello::kernel {
 
 namespace {
 
@@ -151,9 +151,9 @@ bool HleThunkDispatcher::Initialize(KernelState* kernel_state, memory::Memory* m
   if (memory_ != nullptr && memory_->IsInitialized()) {
     if (!memory_->AllocateAt(thunk_region_base, thunk_region_size,
                              memory::PageAccess::kExecuteReadWrite)) {
-      XMETAL_LOG_ERROR(base::LogCategory::kKernel,
-                       "HleThunkDispatcher failed to allocate kernel thunk region 0x{:08X}",
-                       thunk_region_base);
+      XELLO_LOG_ERROR(base::LogCategory::kKernel,
+                      "HleThunkDispatcher failed to allocate kernel thunk region 0x{:08X}",
+                      thunk_region_base);
       return false;
     }
     thunk_region_allocated_ = true;
@@ -288,9 +288,8 @@ void* HleThunkDispatcher::CompileThunkIntoBackendLocked(const HandlerRecord& rec
   const cpu::a64::A64CompileResult compiled =
       backend_->CompileHIR(builder.Module(), record.thunk_guest_addr, record.library);
   if (!compiled.ok) {
-    XMETAL_LOG_ERROR(base::LogCategory::kKernel,
-                     "Failed to compile HLE thunk {}!@{} (0x{:08X}): {}", record.library,
-                     record.ordinal, record.thunk_guest_addr, compiled.error);
+    XELLO_LOG_ERROR(base::LogCategory::kKernel, "Failed to compile HLE thunk {}!@{} (0x{:08X}): {}",
+                    record.library, record.ordinal, record.thunk_guest_addr, compiled.error);
     return nullptr;
   }
   return compiled.host_code;
@@ -341,8 +340,8 @@ std::uint32_t HleThunkDispatcher::RegisterHandler(std::string_view library, std:
     std::unique_lock lock(dispatch_mutex_);
     if (thunk_addr == 0U) {
       if (next_thunk_slot_ >= max_thunks) {
-        XMETAL_LOG_ERROR(base::LogCategory::kKernel,
-                         "HleThunkDispatcher exhausted {} kernel thunk slots", max_thunks);
+        XELLO_LOG_ERROR(base::LogCategory::kKernel,
+                        "HleThunkDispatcher exhausted {} kernel thunk slots", max_thunks);
         return 0U;
       }
       thunk_addr = thunk_region_base + (next_thunk_slot_ * thunk_stride);
@@ -571,8 +570,8 @@ void HleThunkDispatcher::RecordUnimplementedOrdinal(std::string_view library, st
 
   total_unimplemented_hits_.fetch_add(1U, std::memory_order_relaxed);
   if (first_hit) {
-    XMETAL_LOG_WARN(base::LogCategory::kKernel, "Unimplemented HLE ordinal: {}!@{} ({})", norm_lib,
-                    ordinal, logged_name);
+    XELLO_LOG_WARN(base::LogCategory::kKernel, "Unimplemented HLE ordinal: {}!@{} ({})", norm_lib,
+                   ordinal, logged_name);
   }
 }
 
@@ -616,4 +615,4 @@ std::size_t HleThunkDispatcher::AllocatedThunkCount() const noexcept {
   return next_thunk_slot_;
 }
 
-}  // namespace xmetal::kernel
+}  // namespace xello::kernel

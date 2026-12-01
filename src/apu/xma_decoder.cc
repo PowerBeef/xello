@@ -1,12 +1,12 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/apu/xma_decoder.h"
+#include "xello/apu/xma_decoder.h"
 
-#include "xmetal/base/logging.h"
-#include "xmetal/base/threading.h"
-#include "xmetal/memory/memory.h"
-#include "xmetal/memory/mmio.h"
+#include "xello/base/logging.h"
+#include "xello/base/threading.h"
+#include "xello/memory/memory.h"
+#include "xello/memory/mmio.h"
 
 #include <AudioToolbox/AudioWorkInterval.h>
 #include <chrono>
@@ -16,7 +16,7 @@
 #include <os/workgroup.h>
 #include <system_error>
 
-namespace xmetal::apu {
+namespace xello::apu {
 
 namespace {
 
@@ -35,7 +35,7 @@ XmaDecoder::~XmaDecoder() {
   Shutdown();
 }
 
-bool XmaDecoder::Initialize(xmetal::memory::Memory* memory, const XmaDecoderConfig& config) {
+bool XmaDecoder::Initialize(xello::memory::Memory* memory, const XmaDecoderConfig& config) {
   if (initialized_.load(std::memory_order_acquire)) {
     Shutdown();
   }
@@ -61,7 +61,7 @@ bool XmaDecoder::Initialize(xmetal::memory::Memory* memory, const XmaDecoderConf
   }
 
   // Create real-time macOS AudioWorkInterval for the dedicated XMA decode worker thread.
-  os_workgroup_interval_t interval = AudioWorkIntervalCreate("com.xmetal.emulator.xma-decoder",
+  os_workgroup_interval_t interval = AudioWorkIntervalCreate("com.xello.emulator.xma-decoder",
                                                              OS_CLOCK_MACH_ABSOLUTE_TIME, nullptr);
   if (interval != nullptr) {
     work_interval_ = static_cast<void*>(interval);
@@ -80,8 +80,8 @@ bool XmaDecoder::Initialize(xmetal::memory::Memory* memory, const XmaDecoderConf
       kick_pending_ = false;
     }
     worker_running_.store(true, std::memory_order_release);
-    worker_thread_ = xmetal::base::SpawnThread(xmetal::base::ThreadRole::kAudioRealtime,
-                                               "xmetal-xma", [this]() { WorkerThreadMain(); });
+    worker_thread_ = xello::base::SpawnThread(xello::base::ThreadRole::kAudioRealtime, "xello-xma",
+                                              [this]() { WorkerThreadMain(); });
   }
   return true;
 }
@@ -100,8 +100,8 @@ void XmaDecoder::Shutdown() noexcept {
     try {
       thread_to_join.join();
     } catch (const std::system_error& err) {
-      XMETAL_LOG_ERROR(xmetal::base::LogCategory::kApu,
-                       "XmaDecoder: failed to join worker thread: {}", err.what());
+      XELLO_LOG_ERROR(xello::base::LogCategory::kApu,
+                      "XmaDecoder: failed to join worker thread: {}", err.what());
     }
   }
   worker_running_.store(false, std::memory_order_release);
@@ -128,7 +128,7 @@ void XmaDecoder::Shutdown() noexcept {
   initialized_.store(false, std::memory_order_release);
 }
 
-bool XmaDecoder::RegisterMmioHandlers(xmetal::memory::Memory& memory) {
+bool XmaDecoder::RegisterMmioHandlers(xello::memory::Memory& memory) {
   if (mmio_registered_.load(std::memory_order_acquire)) {
     return true;
   }
@@ -143,7 +143,7 @@ bool XmaDecoder::RegisterMmioHandlers(xmetal::memory::Memory& memory) {
   return registered;
 }
 
-void XmaDecoder::UnregisterMmioHandlers(xmetal::memory::Memory& memory) noexcept {
+void XmaDecoder::UnregisterMmioHandlers(xello::memory::Memory& memory) noexcept {
   if (!mmio_registered_.exchange(false, std::memory_order_acq_rel)) {
     return;
   }
@@ -439,4 +439,4 @@ void XmaDecoder::WorkerThreadMain() {
   }
 }
 
-}  // namespace xmetal::apu
+}  // namespace xello::apu

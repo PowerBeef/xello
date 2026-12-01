@@ -1,0 +1,5 @@
+module XelloBridge {
+  header "xello_bridge_types.h"
+  header "xello_bridge.h"
+  export *
+}

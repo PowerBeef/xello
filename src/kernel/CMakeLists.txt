@@ -1,7 +1,7 @@
-# Copyright (c) 2026 X-Metal Contributors
+# Copyright (c) 2026 Xello Contributors
 # SPDX-License-Identifier: BSD-3-Clause
 
-xmetal_add_library(xmetal-kernel
+xello_add_library(xello-kernel
   SOURCES
     export_resolver.cc
     hle_abi.cc
@@ -20,30 +20,30 @@ xmetal_add_library(xmetal-kernel
     xthread.cc
     xtimer.cc
   HEADERS
-    ${PROJECT_SOURCE_DIR}/include/xmetal/kernel/export_resolver.h
-    ${PROJECT_SOURCE_DIR}/include/xmetal/kernel/hle_abi.h
-    ${PROJECT_SOURCE_DIR}/include/xmetal/kernel/kernel_state.h
-    ${PROJECT_SOURCE_DIR}/include/xmetal/kernel/module_info.h
-    ${PROJECT_SOURCE_DIR}/include/xmetal/kernel/object_table.h
-    ${PROJECT_SOURCE_DIR}/include/xmetal/kernel/xevent.h
-    ${PROJECT_SOURCE_DIR}/include/xmetal/kernel/xex_headers.h
-    ${PROJECT_SOURCE_DIR}/include/xmetal/kernel/xex_module.h
-    ${PROJECT_SOURCE_DIR}/include/xmetal/kernel/xfile.h
-    ${PROJECT_SOURCE_DIR}/include/xmetal/kernel/xmutant.h
-    ${PROJECT_SOURCE_DIR}/include/xmetal/kernel/xnotify_listener.h
-    ${PROJECT_SOURCE_DIR}/include/xmetal/kernel/xobject.h
-    ${PROJECT_SOURCE_DIR}/include/xmetal/kernel/xsemaphore.h
-    ${PROJECT_SOURCE_DIR}/include/xmetal/kernel/xthread.h
-    ${PROJECT_SOURCE_DIR}/include/xmetal/kernel/xtimer.h
+    ${PROJECT_SOURCE_DIR}/include/xello/kernel/export_resolver.h
+    ${PROJECT_SOURCE_DIR}/include/xello/kernel/hle_abi.h
+    ${PROJECT_SOURCE_DIR}/include/xello/kernel/kernel_state.h
+    ${PROJECT_SOURCE_DIR}/include/xello/kernel/module_info.h
+    ${PROJECT_SOURCE_DIR}/include/xello/kernel/object_table.h
+    ${PROJECT_SOURCE_DIR}/include/xello/kernel/xevent.h
+    ${PROJECT_SOURCE_DIR}/include/xello/kernel/xex_headers.h
+    ${PROJECT_SOURCE_DIR}/include/xello/kernel/xex_module.h
+    ${PROJECT_SOURCE_DIR}/include/xello/kernel/xfile.h
+    ${PROJECT_SOURCE_DIR}/include/xello/kernel/xmutant.h
+    ${PROJECT_SOURCE_DIR}/include/xello/kernel/xnotify_listener.h
+    ${PROJECT_SOURCE_DIR}/include/xello/kernel/xobject.h
+    ${PROJECT_SOURCE_DIR}/include/xello/kernel/xsemaphore.h
+    ${PROJECT_SOURCE_DIR}/include/xello/kernel/xthread.h
+    ${PROJECT_SOURCE_DIR}/include/xello/kernel/xtimer.h
   PUBLIC_DEPS
-    xmetal::base
-    xmetal::memory
-    xmetal::vfs
-    xmetal::cpu-ppc
-    xmetal::cpu-a64
-    xmetal::gpu-common
-    xmetal::apu
-    xmetal::hid
+    xello::base
+    xello::memory
+    xello::vfs
+    xello::cpu-ppc
+    xello::cpu-a64
+    xello::gpu-common
+    xello::apu
+    xello::hid
   PRIVATE_DEPS
     mspack::mspack
 )

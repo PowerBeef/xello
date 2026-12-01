@@ -1,16 +1,16 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/gpu/common/texture_tiling.h"
+#include "xello/gpu/common/texture_tiling.h"
 
-#include "xmetal/base/bit_ops.h"
+#include "xello/base/bit_ops.h"
 
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <cstdint>
 
-namespace xmetal::gpu {
+namespace xello::gpu {
 namespace {
 
 constexpr std::array<SwizzleChannel, 4> swiz_rgba = {
@@ -227,12 +227,12 @@ void ComputeLevelStorage(TextureMipLevelLayout& level_out, const TextureFormatIn
 
   if (hw_tiled) {
     if (dim == TextureDimension::k3D) {
-      storage_w_blocks = xmetal::base::AlignUp(storage_w_blocks, texture_3d_macro_tile_width);
-      storage_h_blocks = xmetal::base::AlignUp(storage_h_blocks, texture_3d_macro_tile_height);
-      storage_d = xmetal::base::AlignUp(storage_d, texture_3d_macro_tile_depth);
+      storage_w_blocks = xello::base::AlignUp(storage_w_blocks, texture_3d_macro_tile_width);
+      storage_h_blocks = xello::base::AlignUp(storage_h_blocks, texture_3d_macro_tile_height);
+      storage_d = xello::base::AlignUp(storage_d, texture_3d_macro_tile_depth);
     } else {
-      storage_w_blocks = xmetal::base::AlignUp(storage_w_blocks, texture_macro_tile_width);
-      storage_h_blocks = xmetal::base::AlignUp(storage_h_blocks, texture_macro_tile_height);
+      storage_w_blocks = xello::base::AlignUp(storage_w_blocks, texture_macro_tile_width);
+      storage_h_blocks = xello::base::AlignUp(storage_h_blocks, texture_macro_tile_height);
     }
     level_out.storage_width_blocks = storage_w_blocks;
     level_out.storage_height_blocks = storage_h_blocks;
@@ -242,10 +242,10 @@ void ComputeLevelStorage(TextureMipLevelLayout& level_out, const TextureFormatIn
     if (dim == TextureDimension::k3D) {
       const std::uint32_t total_raw = storage_w_blocks * storage_h_blocks * storage_d * bpb;
       level_out.slice_pitch_bytes = storage_w_blocks * storage_h_blocks * bpb;
-      level_out.byte_size = xmetal::base::AlignUp(total_raw, texture_tile_page_alignment);
+      level_out.byte_size = xello::base::AlignUp(total_raw, texture_tile_page_alignment);
     } else {
       const std::uint32_t face_raw = storage_w_blocks * storage_h_blocks * bpb;
-      level_out.slice_pitch_bytes = xmetal::base::AlignUp(face_raw, texture_tile_page_alignment);
+      level_out.slice_pitch_bytes = xello::base::AlignUp(face_raw, texture_tile_page_alignment);
       level_out.byte_size = level_out.slice_pitch_bytes * storage_d;
     }
   } else {
@@ -253,7 +253,7 @@ void ComputeLevelStorage(TextureMipLevelLayout& level_out, const TextureFormatIn
     level_out.storage_height_blocks = storage_h_blocks;
     level_out.storage_depth = storage_d;
     level_out.row_pitch_bytes =
-        xmetal::base::AlignUp(storage_w_blocks * bpb, texture_linear_pitch_alignment);
+        xello::base::AlignUp(storage_w_blocks * bpb, texture_linear_pitch_alignment);
     level_out.slice_pitch_bytes = level_out.row_pitch_bytes * storage_h_blocks;
     level_out.byte_size = level_out.slice_pitch_bytes * storage_d;
   }
@@ -452,4 +452,4 @@ TextureMipLayout CalculateTextureMipLayout(const TextureLayoutDesc& desc) noexce
   return layout;
 }
 
-}  // namespace xmetal::gpu
+}  // namespace xello::gpu

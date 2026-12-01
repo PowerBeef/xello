@@ -1,14 +1,14 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/apu/audio_system.h"
-#include "xmetal/base/cvar.h"
-#include "xmetal/gpu/common/graphics_system.h"
-#include "xmetal/memory/dirty_tracker.h"
-#include "xmetal/memory/memory.h"
-#include "xmetal/runtime/patcher.h"
-#include "xmetal/runtime/telemetry.h"
-#include "xmetal/runtime/title_profile.h"
+#include "xello/apu/audio_system.h"
+#include "xello/base/cvar.h"
+#include "xello/gpu/common/graphics_system.h"
+#include "xello/memory/dirty_tracker.h"
+#include "xello/memory/memory.h"
+#include "xello/runtime/patcher.h"
+#include "xello/runtime/telemetry.h"
+#include "xello/runtime/title_profile.h"
 
 #include <array>
 #include <catch2/catch_approx.hpp>
@@ -30,7 +30,7 @@ class ScopedTempDir {
   explicit ScopedTempDir(std::string_view tag) {
     const auto now_ns = std::chrono::steady_clock::now().time_since_epoch().count();
     path_ = std::filesystem::temp_directory_path() /
-            ("xmetal_runtime_test_" + std::string(tag) + "_" + std::to_string(now_ns));
+            ("xello_runtime_test_" + std::string(tag) + "_" + std::to_string(now_ns));
     std::filesystem::create_directories(path_);
   }
 
@@ -58,8 +58,8 @@ class ScopedTempDir {
 
 TEST_CASE("TitleProfile parses metadata and [cvars] and respects kProfileToml CVar precedence",
           "[runtime][profile]") {
-  using namespace xmetal::base;
-  using namespace xmetal::runtime;
+  using namespace xello::base;
+  using namespace xello::runtime;
 
   // FormatTitleId & ParseTitleId edge cases.
   CHECK(TitleProfile::FormatTitleId(0x4D5307E6U) == "4D5307E6");
@@ -130,7 +130,7 @@ TEST_CASE("TitleProfile parses metadata and [cvars] and respects kProfileToml CV
 
   // Env overrides force_stereo = false (higher precedence than kProfileToml).
   const std::unordered_map<std::string, std::string> env = {
-      {"XMETAL_APU_FORCE_STEREO", "false"},
+      {"XELLO_APU_FORCE_STEREO", "false"},
   };
   REQUIRE(registry.LoadFromEnvironmentMap(env) == 1U);
   CHECK(force_stereo.Source() == CVarSource::kEnv);
@@ -187,7 +187,7 @@ TEST_CASE("TitleProfile parses metadata and [cvars] and respects kProfileToml CV
 
 TEST_CASE("TitleProfile file loading, directory lookup, and validation errors",
           "[runtime][profile]") {
-  using namespace xmetal::runtime;
+  using namespace xello::runtime;
 
   ScopedTempDir dir("profiles");
   dir.WriteFile("4D5307E6.toml", R"(
@@ -237,8 +237,8 @@ TEST_CASE("TitleProfile file loading, directory lookup, and validation errors",
 
 TEST_CASE("Patcher applies all big-endian TOML patch types to Memory and validates bounds",
           "[runtime][patcher]") {
-  using namespace xmetal::memory;
-  using namespace xmetal::runtime;
+  using namespace xello::memory;
+  using namespace xello::runtime;
 
   Memory memory;
   REQUIRE(memory.Initialize());
@@ -264,7 +264,7 @@ TEST_CASE("Patcher applies all big-endian TOML patch types to Memory and validat
     [[patch]]
     name = "All Types Patch"
     desc = "Exercises be8, be16, be32, be64, f32, f64, string"
-    author = "X-Metal"
+    author = "Xello"
     is_enabled = true
 
     [[patch.be8]]
@@ -305,11 +305,11 @@ TEST_CASE("Patcher applies all big-endian TOML patch types to Memory and validat
 
     [[patch.string]]
     address = 0x82000200
-    value = "X-METAL"
+    value = "XELLO"
 
     [[patch]]
     name = "Disabled Patch"
-    author = "X-Metal"
+    author = "Xello"
     is_enabled = false
 
     [[patch.be32]]
@@ -357,11 +357,11 @@ TEST_CASE("Patcher applies all big-endian TOML patch types to Memory and validat
   CHECK(apply_res.patches_skipped_disabled == 1U);
   CHECK(apply_res.patches_failed == 0U);
   CHECK(apply_res.entries_written == 11U);
-  // Bytes: 1 + 2 + 4 + 8 + 8 + 4 + 4 + 8 + 8 + 7 ("X-METAL") + 4 = 58 bytes
-  CHECK(apply_res.bytes_written == 58U);
+  // Bytes: 1 + 2 + 4 + 8 + 8 + 4 + 4 + 8 + 8 + 5 ("XELLO") + 4 = 56 bytes
+  CHECK(apply_res.bytes_written == 56U);
   CHECK(patcher.applied_patch_count() == 2U);
   CHECK(patcher.applied_entry_count() == 11U);
-  CHECK(patcher.applied_bytes_count() == 58U);
+  CHECK(patcher.applied_bytes_count() == 56U);
 
   // Verify exact big-endian values in Memory.
   CHECK(memory.Read<std::uint8_t>(0x82000100U) == 0x5AU);
@@ -385,10 +385,10 @@ TEST_CASE("Patcher applies all big-endian TOML patch types to Memory and validat
   CHECK(raw_be64[7] == 0x10U);
 
   // Verify string write did not clobber adjacent sentinel byte.
-  std::array<std::uint8_t, 8> str_bytes{};
+  std::array<std::uint8_t, 6> str_bytes{};
   memory.CopyFromGuest(str_bytes.data(), 0x82000200U, str_bytes.size());
-  CHECK(std::string_view(reinterpret_cast<const char*>(str_bytes.data()), 7U) == "X-METAL");
-  CHECK(str_bytes[7] == 0xAAU);
+  CHECK(std::string_view(reinterpret_cast<const char*>(str_bytes.data()), 5U) == "XELLO");
+  CHECK(str_bytes[5] == 0xAAU);
 
   // Verify read-only/execute-read page permissions were restored cleanly!
   CHECK(memory.QueryProtect(0x82000000U) == PageAccess::kExecuteRead);
@@ -463,7 +463,7 @@ TEST_CASE("Patcher applies all big-endian TOML patch types to Memory and validat
 }
 
 TEST_CASE("Patcher directory loading and schema parse error handling", "[runtime][patcher]") {
-  using namespace xmetal::runtime;
+  using namespace xello::runtime;
 
   ScopedTempDir dir("patches");
   dir.WriteFile("4D5307E6 - Halo 3.patch.toml", R"(
@@ -556,7 +556,7 @@ TEST_CASE("Patcher directory loading and schema parse error handling", "[runtime
 
 TEST_CASE("TelemetryCollector captures runtime and subsystem counters and formats JSON/summary",
           "[runtime][telemetry]") {
-  using namespace xmetal::runtime;
+  using namespace xello::runtime;
 
   TelemetryCollector collector;
   collector.SetTitleInfo(0x4D530919U, 0x1A2B3C4DU);
@@ -592,9 +592,8 @@ TEST_CASE("TelemetryCollector captures runtime and subsystem counters and format
   CHECK(snap.uptime_ms >= 1U);
 
   // Pull live counters directly from NullGraphicsSystem and NullAudioSystem.
-  xmetal::gpu::NullGraphicsSystem gfx(
-      xmetal::gpu::NullGraphicsConfig{.enable_vblank_thread = false});
-  xmetal::apu::NullAudioSystem apu(xmetal::apu::NullAudioConfig{.enable_pump_thread = false});
+  xello::gpu::NullGraphicsSystem gfx(xello::gpu::NullGraphicsConfig{.enable_vblank_thread = false});
+  xello::apu::NullAudioSystem apu(xello::apu::NullAudioConfig{.enable_pump_thread = false});
   REQUIRE(gfx.Initialize(nullptr));
   REQUIRE(apu.Initialize(nullptr));
   gfx.Swap(0xA0001000U, 1280U, 720U);

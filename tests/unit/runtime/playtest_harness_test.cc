@@ -1,13 +1,13 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/runtime/playtest_harness.h"
+#include "xello/runtime/playtest_harness.h"
 
-#include "xmetal/base/bit_ops.h"
-#include "xmetal/base/endian.h"
-#include "xmetal/hid/xinput_state.h"
-#include "xmetal/kernel/xex_headers.h"
-#include "xmetal/runtime/emulator.h"
+#include "xello/base/bit_ops.h"
+#include "xello/base/endian.h"
+#include "xello/hid/xinput_state.h"
+#include "xello/kernel/xex_headers.h"
+#include "xello/runtime/emulator.h"
 
 #include <algorithm>
 #include <array>
@@ -25,11 +25,11 @@
 namespace {
 
 namespace fs = std::filesystem;
-using xmetal::base::AlignUp;
-using xmetal::base::StoreBigEndian;
-using xmetal::base::StoreLittleEndian;
-using namespace xmetal::kernel;
-using namespace xmetal::runtime;
+using xello::base::AlignUp;
+using xello::base::StoreBigEndian;
+using xello::base::StoreLittleEndian;
+using namespace xello::kernel;
+using namespace xello::runtime;
 
 // ============================================================================
 // Synthetic RGBA8 Pattern Builders for Visual Quality & Anomaly Matrix Tests
@@ -324,21 +324,21 @@ constexpr std::uint32_t k_pt_scene_va = k_pt_data_va + 0x030U;
   m.Emit(PpcLha(28U, 24U, 8));  // gamepad.thumb_lx
 
   // Check START (0x0010) -> scene = 1
-  m.Emit(PpcAndiDot(10U, 27U, xmetal::hid::xinput_button_start));
+  m.Emit(PpcAndiDot(10U, 27U, xello::hid::xinput_button_start));
   const std::size_t skip_start = m.words.size();
   m.Emit(0U);
   m.Emit(PpcAddi(26U, 0U, 1));
   m.words[skip_start] = PpcBeq(k_pt_main_va + static_cast<std::uint32_t>(skip_start * 4U), m.Pc());
 
   // Check DPAD_DOWN (0x0002) -> scene = 2
-  m.Emit(PpcAndiDot(10U, 27U, xmetal::hid::xinput_button_dpad_down));
+  m.Emit(PpcAndiDot(10U, 27U, xello::hid::xinput_button_dpad_down));
   const std::size_t skip_down = m.words.size();
   m.Emit(0U);
   m.Emit(PpcAddi(26U, 0U, 2));
   m.words[skip_down] = PpcBeq(k_pt_main_va + static_cast<std::uint32_t>(skip_down * 4U), m.Pc());
 
   // Check A (0x1000) -> scene = 3
-  m.Emit(PpcAndiDot(10U, 27U, xmetal::hid::xinput_button_a));
+  m.Emit(PpcAndiDot(10U, 27U, xello::hid::xinput_button_a));
   const std::size_t skip_a = m.words.size();
   m.Emit(0U);
   m.Emit(PpcAddi(26U, 0U, 3));
@@ -352,7 +352,7 @@ constexpr std::uint32_t k_pt_scene_va = k_pt_data_va + 0x030U;
   m.words[skip_lx] = PpcBle(k_pt_main_va + static_cast<std::uint32_t>(skip_lx * 4U), m.Pc());
 
   // Check B (0x2000) -> scene = 9 (deliberate magenta error-shader regression!)
-  m.Emit(PpcAndiDot(10U, 27U, xmetal::hid::xinput_button_b));
+  m.Emit(PpcAndiDot(10U, 27U, xello::hid::xinput_button_b));
   const std::size_t skip_b = m.words.size();
   m.Emit(0U);
   m.Emit(PpcAddi(26U, 0U, 9));
@@ -584,7 +584,7 @@ constexpr std::uint32_t k_pt_scene_va = k_pt_data_va + 0x030U;
 
   align_hdr(4U);
   const auto pe_name_off = static_cast<std::uint32_t>(hdr.size());
-  constexpr std::string_view pe_name = "xmetal_playtest_e2e.exe";
+  constexpr std::string_view pe_name = "xello_playtest_e2e.exe";
   const auto pe_name_sz =
       AlignUp<std::uint32_t>(static_cast<std::uint32_t>(4U + pe_name.size() + 1U), 4U);
   (void)append_zeros(pe_name_sz);
@@ -754,19 +754,19 @@ max_rss_mib = 2048.0
   CHECK(s.steps[1].action == PlaytestAction::kPress);
   CHECK(s.steps[1].user_index == 1U);
   const std::uint16_t expected_combo =
-      xmetal::hid::xinput_button_a | xmetal::hid::xinput_button_b | xmetal::hid::xinput_button_x |
-      xmetal::hid::xinput_button_y | xmetal::hid::xinput_button_start |
-      xmetal::hid::xinput_button_back | xmetal::hid::xinput_button_guide;
+      xello::hid::xinput_button_a | xello::hid::xinput_button_b | xello::hid::xinput_button_x |
+      xello::hid::xinput_button_y | xello::hid::xinput_button_start |
+      xello::hid::xinput_button_back | xello::hid::xinput_button_guide;
   CHECK(s.steps[1].button_mask == expected_combo);
   CHECK(s.steps[1].duration_ms == 120U);
   CHECK(s.steps[1].release_after_ms == 80U);
 
   CHECK(s.steps[2].action == PlaytestAction::kHold);
   const std::uint16_t expected_dpad_bumpers =
-      xmetal::hid::xinput_button_dpad_up | xmetal::hid::xinput_button_dpad_down |
-      xmetal::hid::xinput_button_dpad_left | xmetal::hid::xinput_button_dpad_right |
-      xmetal::hid::xinput_button_left_shoulder | xmetal::hid::xinput_button_right_shoulder |
-      xmetal::hid::xinput_button_left_thumb | xmetal::hid::xinput_button_right_thumb;
+      xello::hid::xinput_button_dpad_up | xello::hid::xinput_button_dpad_down |
+      xello::hid::xinput_button_dpad_left | xello::hid::xinput_button_dpad_right |
+      xello::hid::xinput_button_left_shoulder | xello::hid::xinput_button_right_shoulder |
+      xello::hid::xinput_button_left_thumb | xello::hid::xinput_button_right_thumb;
   CHECK(s.steps[2].button_mask == expected_dpad_bumpers);
   CHECK(s.steps[2].duration_frames == 2U);
 
@@ -856,7 +856,7 @@ TEST_CASE("Clean-room PNG codec round-trips multi-block RGBA8 images bit-identic
   CHECK(decoded.image.rgba == original.rgba);
 
   // File I/O round-trip.
-  const fs::path tmp_png = fs::temp_directory_path() / "xmetal_playtest_roundtrip_test.png";
+  const fs::path tmp_png = fs::temp_directory_path() / "xello_playtest_roundtrip_test.png";
   REQUIRE(WritePngFile(tmp_png, original, &err));
   const PngDecodeResult from_file = ReadPngFile(tmp_png);
   REQUIRE(from_file.ok);
@@ -1135,7 +1135,7 @@ TEST_CASE("ComputePerfSummary computes exact frametime percentiles, FPS, and stu
 TEST_CASE("PlaytestHarness drives live PPC64 guest inputs, captures PNGs, and catches regressions",
           "[runtime][playtest][e2e]") {
   const std::vector<std::byte> guest_xex = BuildInteractivePlaytestGuestXex2();
-  const fs::path scratch_root = fs::temp_directory_path() / "xmetal_playtest_e2e_scratch";
+  const fs::path scratch_root = fs::temp_directory_path() / "xello_playtest_e2e_scratch";
   std::error_code ec;
   fs::remove_all(scratch_root, ec);
 

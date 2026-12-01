@@ -1,7 +1,7 @@
-# Copyright (c) 2026 X-Metal Contributors
+# Copyright (c) 2026 Xello Contributors
 # SPDX-License-Identifier: BSD-3-Clause
 
-xmetal_add_library(xmetal-hid
+xello_add_library(xello-hid
   SOURCES
     gamepad_mapping.cc
     gc_driver.mm
@@ -10,14 +10,14 @@ xmetal_add_library(xmetal-hid
     mac_input_system.mm
     null_input_system.cc
   HEADERS
-    ${PROJECT_SOURCE_DIR}/include/xmetal/hid/gamepad_mapping.h
-    ${PROJECT_SOURCE_DIR}/include/xmetal/hid/gc_driver.h
-    ${PROJECT_SOURCE_DIR}/include/xmetal/hid/input_system.h
-    ${PROJECT_SOURCE_DIR}/include/xmetal/hid/keyboard_driver.h
-    ${PROJECT_SOURCE_DIR}/include/xmetal/hid/mac_input_system.h
-    ${PROJECT_SOURCE_DIR}/include/xmetal/hid/xinput_state.h
+    ${PROJECT_SOURCE_DIR}/include/xello/hid/gamepad_mapping.h
+    ${PROJECT_SOURCE_DIR}/include/xello/hid/gc_driver.h
+    ${PROJECT_SOURCE_DIR}/include/xello/hid/input_system.h
+    ${PROJECT_SOURCE_DIR}/include/xello/hid/keyboard_driver.h
+    ${PROJECT_SOURCE_DIR}/include/xello/hid/mac_input_system.h
+    ${PROJECT_SOURCE_DIR}/include/xello/hid/xinput_state.h
   PUBLIC_DEPS
-    xmetal::base
+    xello::base
   FRAMEWORKS
     GameController
     CoreHaptics
@@ -25,6 +25,6 @@ xmetal_add_library(xmetal-hid
     AppKit
 )
 
-target_compile_options(xmetal-hid PRIVATE
+target_compile_options(xello-hid PRIVATE
   $<$<COMPILE_LANGUAGE:OBJC,OBJCXX>:-fobjc-arc>
 )

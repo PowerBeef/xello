@@ -1,9 +1,9 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/cpu/ppc/module_info.h"
-#include "xmetal/cpu/ppc/ppc_context.h"
-#include "xmetal/cpu/ppc/ppc_fpscr.h"
+#include "xello/cpu/ppc/module_info.h"
+#include "xello/cpu/ppc/ppc_context.h"
+#include "xello/cpu/ppc/ppc_fpscr.h"
 
 #include <catch2/catch_test_macros.hpp>
 #include <cmath>
@@ -12,11 +12,11 @@
 #include <limits>
 #include <memory>
 
-namespace xmetal::cpu::ppc {
+namespace xello::cpu::ppc {
 namespace {
 
 TEST_CASE("PPC module_info returns canonical name", "[ppc]") {
-  REQUIRE(ModuleName() == "xmetal-cpu-ppc");
+  REQUIRE(ModuleName() == "xello-cpu-ppc");
 }
 
 TEST_CASE("PPCContext alignment, cache-line isolation, and type-safe offsets", "[ppc][context]") {
@@ -243,4 +243,4 @@ TEST_CASE("ScopedVmxFpcr switches ARM64 FPCR for VMX128 and restores scalar IEEE
 }
 
 }  // namespace
-}  // namespace xmetal::cpu::ppc
+}  // namespace xello::cpu::ppc

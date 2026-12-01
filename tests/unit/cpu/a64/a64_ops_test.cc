@@ -1,15 +1,15 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/base/clock.h"
-#include "xmetal/cpu/a64/a64_backend.h"
-#include "xmetal/cpu/a64/a64_code_cache.h"
-#include "xmetal/cpu/a64/a64_cpu_features.h"
-#include "xmetal/cpu/a64/module_info.h"
-#include "xmetal/cpu/hir/hir_builder.h"
-#include "xmetal/cpu/ppc/ppc_context.h"
-#include "xmetal/cpu/ppc/ppc_fpscr.h"
-#include "xmetal/memory/memory.h"
+#include "xello/base/clock.h"
+#include "xello/cpu/a64/a64_backend.h"
+#include "xello/cpu/a64/a64_code_cache.h"
+#include "xello/cpu/a64/a64_cpu_features.h"
+#include "xello/cpu/a64/module_info.h"
+#include "xello/cpu/hir/hir_builder.h"
+#include "xello/cpu/ppc/ppc_context.h"
+#include "xello/cpu/ppc/ppc_fpscr.h"
+#include "xello/memory/memory.h"
 
 #include <array>
 #include <bit>
@@ -23,10 +23,10 @@
 
 namespace {
 
-using namespace xmetal::cpu::a64;
-using namespace xmetal::cpu::hir;
-using namespace xmetal::cpu::ppc;
-using namespace xmetal::memory;
+using namespace xello::cpu::a64;
+using namespace xello::cpu::hir;
+using namespace xello::cpu::ppc;
+using namespace xello::memory;
 
 struct A64TestFixture {
   Memory mem;
@@ -53,7 +53,7 @@ struct A64TestFixture {
 }  // namespace
 
 TEST_CASE("A64 module info and Apple Silicon host feature detection", "[a64]") {
-  CHECK(ModuleName() == "xmetal-cpu-a64");
+  CHECK(ModuleName() == "xello-cpu-a64");
   CHECK(!AssemblerVersion().empty());
 
   const A64CpuFeatures& features = A64CpuFeatures::DetectHost();
@@ -326,9 +326,9 @@ TEST_CASE("A64 executes NEON VMX128 (vperm TBL, FMLA, dot3/4, CR6, D3D pack/unpa
   ctx.vscr = vscr_non_java_mask;
 
   // v0 = [1.0, 2.0, 3.0, 4.0], v1 = [5.0, 6.0, 7.0, 8.0], v2 = [0.5, 0.5, 0.5, 0.5]
-  const auto v0_init = xmetal::cpu::hir::Vec128::FromF32(1.0F, 2.0F, 3.0F, 4.0F);
-  const auto v1_init = xmetal::cpu::hir::Vec128::FromF32(5.0F, 6.0F, 7.0F, 8.0F);
-  const auto v2_init = xmetal::cpu::hir::Vec128::FromF32(0.5F, 0.5F, 0.5F, 0.5F);
+  const auto v0_init = xello::cpu::hir::Vec128::FromF32(1.0F, 2.0F, 3.0F, 4.0F);
+  const auto v1_init = xello::cpu::hir::Vec128::FromF32(5.0F, 6.0F, 7.0F, 8.0F);
+  const auto v2_init = xello::cpu::hir::Vec128::FromF32(0.5F, 0.5F, 0.5F, 0.5F);
   std::memcpy(&ctx.v[0], &v0_init, 16U);
   std::memcpy(&ctx.v[1], &v1_init, 16U);
   std::memcpy(&ctx.v[2], &v2_init, 16U);
@@ -347,12 +347,12 @@ TEST_CASE("A64 executes NEON VMX128 (vperm TBL, FMLA, dot3/4, CR6, D3D pack/unpa
   std::memcpy(&ctx.v[5], ctrl.data(), 16U);
 
   // Normalized color in v6 for D3DCOLOR pack/unpack
-  const auto col_init = xmetal::cpu::hir::Vec128::FromF32(1.0F, 0.5F, 0.0F, 1.0F);
+  const auto col_init = xello::cpu::hir::Vec128::FromF32(1.0F, 0.5F, 0.0F, 1.0F);
   std::memcpy(&ctx.v[6], &col_init, 16U);
 
   // Saturating u8 vectors in v7 & v8 (200 + 100 -> 255, DidSaturate = 1)
-  const auto sat_a = xmetal::cpu::hir::Vec128::SplatU8(200U);
-  const auto sat_b = xmetal::cpu::hir::Vec128::SplatU8(100U);
+  const auto sat_a = xello::cpu::hir::Vec128::SplatU8(200U);
+  const auto sat_b = xello::cpu::hir::Vec128::SplatU8(100U);
   std::memcpy(&ctx.v[7], &sat_a, 16U);
   std::memcpy(&ctx.v[8], &sat_b, 16U);
 
@@ -386,7 +386,7 @@ TEST_CASE("A64 executes NEON VMX128 (vperm TBL, FMLA, dot3/4, CR6, D3D pack/unpa
   auto* sat_did = b.DidSaturate(sat_sum);
 
   auto* log2_v =
-      b.VecLog2(b.VecLoadConst(xmetal::cpu::hir::Vec128::FromF32(1.0F, 2.0F, 4.0F, 8.0F)));
+      b.VecLog2(b.VecLoadConst(xello::cpu::hir::Vec128::FromF32(1.0F, 2.0F, 4.0F, 8.0F)));
   auto* exp2_v = b.VecExp2(log2_v);
 
   auto* shl_byte =
@@ -533,7 +533,7 @@ TEST_CASE("A64 memory big-endian fusion, 0xE0000000 +0x1000, store-before-dirty,
 
   // Prime GuestClock::Global() past tick 0 so fast -O3 Release runs never read CNTVCT_EL0 within
   // the first 41.67 ns tick after lazy initialization.
-  while (xmetal::base::QueryGuestTickCount() == 0ULL) {
+  while (xello::base::QueryGuestTickCount() == 0ULL) {
   }
 
   fx.RunBuilder(b, ctx, 0x82005000U);
@@ -672,7 +672,7 @@ TEST_CASE("A64 control flow loops, direct/indirect calls, kCallExtern FPCR re-en
     for (std::uint32_t i = 0U; i < 36U; ++i) {
       vecs.push_back(
           sp.VecAdd(sp.LoadContext(static_cast<std::uint32_t>(OffsetOfVr(0U)), TypeName::kVec128),
-                    sp.VecLoadConst(xmetal::cpu::hir::Vec128::SplatF32(static_cast<float>(i + 1U))),
+                    sp.VecLoadConst(xello::cpu::hir::Vec128::SplatF32(static_cast<float>(i + 1U))),
                     VecLaneType::kFloat32));
     }
     HIRValue* gsum = sp.LoadConstantUint64(0ULL);
@@ -692,7 +692,7 @@ TEST_CASE("A64 control flow loops, direct/indirect calls, kCallExtern FPCR re-en
 
     PPCContext sctx{};
     sctx.r[0] = 10ULL;
-    const auto base_v = xmetal::cpu::hir::Vec128::SplatF32(1.0F);
+    const auto base_v = xello::cpu::hir::Vec128::SplatF32(1.0F);
     std::memcpy(&sctx.v[0], &base_v, 16U);
     REQUIRE(fx.backend.Execute(&sctx, 0x82007000U));
 

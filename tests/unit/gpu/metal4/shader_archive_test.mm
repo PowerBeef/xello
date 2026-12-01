@@ -1,12 +1,12 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/base/cvar.h"
-#include "xmetal/gpu/metal4/metal4_context.h"
-#include "xmetal/gpu/metal4/pipeline_cache.h"
-#include "xmetal/gpu/ucode/msl4_emitter.h"
-#include "xmetal/gpu/ucode/ucode.h"
-#include "xmetal/gpu/ucode/ucode_decoder.h"
+#include "xello/base/cvar.h"
+#include "xello/gpu/metal4/metal4_context.h"
+#include "xello/gpu/metal4/pipeline_cache.h"
+#include "xello/gpu/ucode/msl4_emitter.h"
+#include "xello/gpu/ucode/ucode.h"
+#include "xello/gpu/ucode/ucode_decoder.h"
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -24,17 +24,17 @@
 #include <system_error>
 #include <vector>
 
-namespace xmetal::gpu::metal4 {
+namespace xello::gpu::metal4 {
 namespace {
 
 struct ScopedShaderCacheCVarReset {
   ScopedShaderCacheCVarReset() { RegisterShaderCacheCVars(); }
   ~ScopedShaderCacheCVarReset() {
-    auto& reg = xmetal::base::CVarRegistry::Instance();
+    auto& reg = xello::base::CVarRegistry::Instance();
     (void)reg.Set<bool>("gpu.shader_cache_enabled", true,
-                        xmetal::base::CVarSource::kRuntimeOverride);
+                        xello::base::CVarSource::kRuntimeOverride);
     (void)reg.Set<std::string>("gpu.shader_cache_dir", std::string{},
-                               xmetal::base::CVarSource::kRuntimeOverride);
+                               xello::base::CVarSource::kRuntimeOverride);
   }
 };
 
@@ -61,13 +61,13 @@ struct ScopedTempDir {
 };
 
 // Guard for live Metal 4.1 tests: skips cleanly in a restricted sandbox without IOGPU access
-// unless XMETAL_REQUIRE_GPU=1 forces a hard assertion.
+// unless XELLO_REQUIRE_GPU=1 forces a hard assertion.
 bool RequireLiveMetal4Device() {
   const auto caps = ProbeMetal4Capabilities();
   if (!caps.has_device) {
-    const char* req = std::getenv("XMETAL_REQUIRE_GPU");
+    const char* req = std::getenv("XELLO_REQUIRE_GPU");
     if (req != nullptr && std::string_view(req) == "1") {
-      FAIL("XMETAL_REQUIRE_GPU=1 set, but MTLCreateSystemDefaultDevice() returned nil.");
+      FAIL("XELLO_REQUIRE_GPU=1 set, but MTLCreateSystemDefaultDevice() returned nil.");
     }
     return false;
   }
@@ -257,7 +257,7 @@ TEST_CASE("Phase 8 Wave 8A: BuildShaderArchivePath and GPU family tag detection"
   CHECK(DetectGpuFamilyTag(no_caps) == "unknown");
 
   // Deterministic per-TitleID archive paths: <cache_dir>/<TITLE_ID_HEX8>_<gpu_family>.mtl4archive.
-  const std::filesystem::path base_dir("/tmp/xmetal_shaders");
+  const std::filesystem::path base_dir("/tmp/xello_shaders");
   const auto halo4_m6 = BuildShaderArchivePath(base_dir, 0x4D530919U, "apple11");
   CHECK(halo4_m6 == base_dir / "4D530919_apple11.mtl4archive");
 
@@ -282,10 +282,10 @@ TEST_CASE("Phase 8 Wave 8A: BuildShaderArchivePath and GPU family tag detection"
   CHECK(BuildShaderArchivePath(base_dir, 0x12345678U, "../bad/tag") ==
         base_dir / "12345678_badtag.mtl4archive");
 
-  // Default macOS cache location follows ~/Library/Caches/com.xmetal.emulator/shaders.
+  // Default macOS cache location follows ~/Library/Caches/com.xello.emulator/shaders.
   const std::filesystem::path default_dir = DefaultShaderCacheDirectory();
   CHECK(default_dir.filename() == "shaders");
-  CHECK(default_dir.parent_path().filename() == "com.xmetal.emulator");
+  CHECK(default_dir.parent_path().filename() == "com.xello.emulator");
   CHECK(default_dir.parent_path().parent_path().filename() == "Caches");
   CHECK(default_dir.parent_path().parent_path().parent_path().filename() == "Library");
 }
@@ -298,44 +298,44 @@ TEST_CASE("Phase 8 Wave 8A: Shader cache CVar registration and directory precede
   RegisterShaderCacheCVars();
   RegisterShaderCacheCVars();
 
-  auto& reg = xmetal::base::CVarRegistry::Instance();
+  auto& reg = xello::base::CVarRegistry::Instance();
   const auto enabled_snap = reg.Find("gpu.shader_cache_enabled");
   REQUIRE(enabled_snap.has_value());
-  CHECK(enabled_snap->type == xmetal::base::CVarType::kBool);
+  CHECK(enabled_snap->type == xello::base::CVarType::kBool);
   CHECK(std::get<bool>(enabled_snap->default_value) == true);
   CHECK(IsShaderCacheEnabled());
 
   const auto dir_snap = reg.Find("gpu.shader_cache_dir");
   REQUIRE(dir_snap.has_value());
-  CHECK(dir_snap->type == xmetal::base::CVarType::kString);
+  CHECK(dir_snap->type == xello::base::CVarType::kString);
   CHECK(std::get<std::string>(dir_snap->default_value).empty());
 
-  // Default resolution falls back to ~/Library/Caches/com.xmetal.emulator/shaders.
+  // Default resolution falls back to ~/Library/Caches/com.xello.emulator/shaders.
   CHECK(ResolveShaderCacheDirectory() == DefaultShaderCacheDirectory());
 
   // CVar directory overrides default.
-  REQUIRE(reg.Set<std::string>("gpu.shader_cache_dir", "/tmp/xmetal-cvar-shader-cache",
-                               xmetal::base::CVarSource::kRuntimeOverride));
-  CHECK(ResolveShaderCacheDirectory() == std::filesystem::path("/tmp/xmetal-cvar-shader-cache"));
+  REQUIRE(reg.Set<std::string>("gpu.shader_cache_dir", "/tmp/xello-cvar-shader-cache",
+                               xello::base::CVarSource::kRuntimeOverride));
+  CHECK(ResolveShaderCacheDirectory() == std::filesystem::path("/tmp/xello-cvar-shader-cache"));
 
   // Explicit override takes precedence over CVar.
-  CHECK(ResolveShaderCacheDirectory("/tmp/xmetal-explicit-shader-cache") ==
-        std::filesystem::path("/tmp/xmetal-explicit-shader-cache"));
+  CHECK(ResolveShaderCacheDirectory("/tmp/xello-explicit-shader-cache") ==
+        std::filesystem::path("/tmp/xello-explicit-shader-cache"));
 
   // Leading "~/" expansion works for both CVar and explicit overrides.
-  const std::filesystem::path tilde_resolved = ResolveShaderCacheDirectory("~/xmetal_test_shaders");
+  const std::filesystem::path tilde_resolved = ResolveShaderCacheDirectory("~/xello_test_shaders");
   CHECK_FALSE(tilde_resolved.string().starts_with("~/"));
-  CHECK(tilde_resolved.filename() == "xmetal_test_shaders");
+  CHECK(tilde_resolved.filename() == "xello_test_shaders");
 
   // Disabling via CVar propagates cleanly to IsShaderCacheEnabled().
   REQUIRE(
-      reg.Set<bool>("gpu.shader_cache_enabled", false, xmetal::base::CVarSource::kRuntimeOverride));
+      reg.Set<bool>("gpu.shader_cache_enabled", false, xello::base::CVarSource::kRuntimeOverride));
   CHECK_FALSE(IsShaderCacheEnabled());
 }
 
 TEST_CASE("Phase 8 Wave 8A: Corrupt archive inspection, recovery, and stats invariants",
           "[gpu][metal4][phase8][shader_archive]") {
-  ScopedTempDir tmp("xmetal_shader_archive_unit");
+  ScopedTempDir tmp("xello_shader_archive_unit");
   REQUIRE(std::filesystem::is_directory(tmp.path));
 
   // 1. Missing & empty paths.
@@ -452,7 +452,7 @@ TEST_CASE("Phase 8 Wave 8A: Persistent MTL4Archive harvest, atomic flush, warm r
   }
 
   ScopedShaderCacheCVarReset cvar_guard;
-  ScopedTempDir tmp("xmetal_shader_archive_live");
+  ScopedTempDir tmp("xello_shader_archive_live");
   REQUIRE(std::filesystem::is_directory(tmp.path));
 
   Metal4Context ctx;
@@ -661,8 +661,8 @@ TEST_CASE("Phase 8 Wave 8A: Persistent MTL4Archive harvest, atomic flush, warm r
   // Step D: CVar gpu.shader_cache_enabled = false disables archive & serializer
   // ---------------------------------------------------------------------------
   {
-    REQUIRE(xmetal::base::CVarRegistry::Instance().Set<bool>(
-        "gpu.shader_cache_enabled", false, xmetal::base::CVarSource::kRuntimeOverride));
+    REQUIRE(xello::base::CVarRegistry::Instance().Set<bool>(
+        "gpu.shader_cache_enabled", false, xello::base::CVarSource::kRuntimeOverride));
     PipelineCache disabled_cache;
     REQUIRE(disabled_cache.Initialize(&ctx));
     CHECK_FALSE(disabled_cache.OpenTitleArchive(k_test_title_id, tmp.path));
@@ -680,4 +680,4 @@ TEST_CASE("Phase 8 Wave 8A: Persistent MTL4Archive harvest, atomic flush, warm r
   ctx.Shutdown();
 }
 
-}  // namespace xmetal::gpu::metal4
+}  // namespace xello::gpu::metal4

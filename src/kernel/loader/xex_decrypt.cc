@@ -1,8 +1,8 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/base/logging.h"
-#include "xmetal/kernel/xex_module.h"
+#include "xello/base/logging.h"
+#include "xello/kernel/xex_module.h"
 
 #include <CommonCrypto/CommonCryptor.h>
 #include <algorithm>
@@ -14,7 +14,7 @@
 #include <sstream>
 #include <toml++/toml.hpp>
 
-namespace xmetal::kernel {
+namespace xello::kernel {
 
 namespace {
 
@@ -154,8 +154,8 @@ bool XexKeyRing::LoadFromTomlFile(const std::filesystem::path& path) {
   try {
     table = toml::parse(buffer.str());
   } catch (const toml::parse_error& err) {
-    XMETAL_LOG_WARN(xmetal::base::LogCategory::kKernel, "Failed to parse key TOML '{}': {}",
-                    path.string(), err.description());
+    XELLO_LOG_WARN(xello::base::LogCategory::kKernel, "Failed to parse key TOML '{}': {}",
+                   path.string(), err.description());
     return false;
   }
 
@@ -182,8 +182,8 @@ bool XexKeyRing::LoadFromDefaultLocations(std::string_view explicit_hex) {
     if (SetRetailKeyFromHex(explicit_hex)) {
       return true;
     }
-    XMETAL_LOG_WARN(xmetal::base::LogCategory::kKernel,
-                    "Ignoring malformed xex.retail_key (expected 32 hex characters)");
+    XELLO_LOG_WARN(xello::base::LogCategory::kKernel,
+                   "Ignoring malformed xex.retail_key (expected 32 hex characters)");
   }
 
   if (LoadFromTomlFile(std::filesystem::path("config") / "keys.local.toml")) {
@@ -192,7 +192,7 @@ bool XexKeyRing::LoadFromDefaultLocations(std::string_view explicit_hex) {
 
   if (const char* home = std::getenv("HOME"); home != nullptr && home[0] != '\0') {
     const std::filesystem::path app_support_keys =
-        std::filesystem::path(home) / "Library" / "Application Support" / "X-Metal" / "keys.toml";
+        std::filesystem::path(home) / "Library" / "Application Support" / "Xello" / "keys.toml";
     if (LoadFromTomlFile(app_support_keys)) {
       return true;
     }
@@ -225,4 +225,4 @@ bool DecryptXexSessionKey(std::span<const std::uint8_t, 16> master_key,
   return Aes128CbcDecrypt(master_key, zero_iv, encrypted_key, *out_session_key);
 }
 
-}  // namespace xmetal::kernel
+}  // namespace xello::kernel

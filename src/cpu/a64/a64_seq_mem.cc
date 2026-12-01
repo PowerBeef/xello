@@ -1,14 +1,14 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/base/clock.h"
-#include "xmetal/cpu/a64/a64_emitter.h"
-#include "xmetal/memory/dirty_tracker.h"
-#include "xmetal/memory/mmio.h"
+#include "xello/base/clock.h"
+#include "xello/cpu/a64/a64_emitter.h"
+#include "xello/memory/dirty_tracker.h"
+#include "xello/memory/mmio.h"
 
 #include <cstdint>
 
-namespace xmetal::cpu::a64 {
+namespace xello::cpu::a64 {
 
 namespace {
 
@@ -19,7 +19,7 @@ using namespace Xbyak_aarch64;
   return idx < 32U ? (1U << idx) : 0U;
 }
 
-extern "C" std::uint64_t XMetalA64LoadClockHelper() noexcept {
+extern "C" std::uint64_t XelloA64LoadClockHelper() noexcept {
   return base::QueryGuestTickCount();
 }
 
@@ -544,8 +544,8 @@ bool A64Emitter::EmitMemInstr(const hir::HIRInstr* instr) {
       cg.mov(cg.x1, cg.x19);
       cg.mov(cg.w2, cg.w17);
       cg.mov(cg.w3, be ? 1U : 0U);
-      const auto helper_addr = is_64 ? reinterpret_cast<std::uintptr_t>(&XMetalA64ReserveLoad64)
-                                     : reinterpret_cast<std::uintptr_t>(&XMetalA64ReserveLoad32);
+      const auto helper_addr = is_64 ? reinterpret_cast<std::uintptr_t>(&XelloA64ReserveLoad64)
+                                     : reinterpret_cast<std::uintptr_t>(&XelloA64ReserveLoad32);
       EmitLoadImm64(cg.x16, helper_addr);
       cg.blr(cg.x16);
 
@@ -594,8 +594,8 @@ bool A64Emitter::EmitMemInstr(const hir::HIRInstr* instr) {
         cg.mov(cg.w3, cg.w16);
       }
       cg.mov(cg.w4, be ? 1U : 0U);
-      const auto helper_addr = is_64 ? reinterpret_cast<std::uintptr_t>(&XMetalA64ReserveStore64)
-                                     : reinterpret_cast<std::uintptr_t>(&XMetalA64ReserveStore32);
+      const auto helper_addr = is_64 ? reinterpret_cast<std::uintptr_t>(&XelloA64ReserveStore64)
+                                     : reinterpret_cast<std::uintptr_t>(&XelloA64ReserveStore32);
       EmitLoadImm64(cg.x16, helper_addr);
       cg.blr(cg.x16);
 
@@ -802,7 +802,7 @@ bool A64Emitter::EmitMemInstr(const hir::HIRInstr* instr) {
     case hir::Opcode::kLoadClock: {
       const LiveSaveState live = ComputeLiveAcross(instr);
       EmitSaveLiveRegs(live);
-      EmitLoadImm64(cg.x16, reinterpret_cast<std::uintptr_t>(&XMetalA64LoadClockHelper));
+      EmitLoadImm64(cg.x16, reinterpret_cast<std::uintptr_t>(&XelloA64LoadClockHelper));
       cg.blr(cg.x16);
       cg.mov(cg.x16, cg.x0);
       EmitRestoreLiveRegs(live);
@@ -815,4 +815,4 @@ bool A64Emitter::EmitMemInstr(const hir::HIRInstr* instr) {
   }
 }
 
-}  // namespace xmetal::cpu::a64
+}  // namespace xello::cpu::a64

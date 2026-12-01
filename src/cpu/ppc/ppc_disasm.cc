@@ -1,13 +1,13 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/cpu/ppc/ppc_decoder.h"
+#include "xello/cpu/ppc/ppc_decoder.h"
 
 #include <cstdio>
 #include <string>
 #include <string_view>
 
-namespace xmetal::cpu::ppc {
+namespace xello::cpu::ppc {
 
 namespace {
 
@@ -704,4 +704,4 @@ std::string Disassemble(std::uint32_t raw, std::uint32_t pc) {
   return Disassemble(DecodeInstruction(raw, pc));
 }
 
-}  // namespace xmetal::cpu::ppc
+}  // namespace xello::cpu::ppc

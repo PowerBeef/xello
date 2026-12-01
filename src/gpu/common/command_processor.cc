@@ -1,13 +1,13 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/gpu/common/command_processor.h"
+#include "xello/gpu/common/command_processor.h"
 
-#include "xmetal/base/logging.h"
-#include "xmetal/base/threading.h"
-#include "xmetal/memory/dirty_tracker.h"
-#include "xmetal/memory/heap.h"
-#include "xmetal/memory/memory.h"
+#include "xello/base/logging.h"
+#include "xello/base/threading.h"
+#include "xello/memory/dirty_tracker.h"
+#include "xello/memory/heap.h"
+#include "xello/memory/memory.h"
 
 #include <algorithm>
 #include <atomic>
@@ -15,20 +15,20 @@
 #include <cstring>
 #include <system_error>
 
-namespace xmetal::gpu {
+namespace xello::gpu {
 
 namespace {
 
 constexpr std::uint32_t wait_poll_sleep_us = 100U;
 constexpr std::uint32_t wait_spin_iterations = 32U;
 
-bool ResolveWriteBackAddress(const xmetal::memory::Memory& memory, std::uint32_t guest_addr,
+bool ResolveWriteBackAddress(const xello::memory::Memory& memory, std::uint32_t guest_addr,
                              std::uint32_t* out_virtual_addr, bool* out_is_raw_physical) noexcept {
   if (!memory.IsInitialized() || guest_addr == 0U || guest_addr > 0xFFFFFFFCU) {
     return false;
   }
 
-  if (xmetal::memory::Memory::IsPhysicalMirrorAddress(guest_addr)) {
+  if (xello::memory::Memory::IsPhysicalMirrorAddress(guest_addr)) {
     *out_virtual_addr = guest_addr;
     *out_is_raw_physical = false;
     return true;
@@ -44,7 +44,7 @@ bool ResolveWriteBackAddress(const xmetal::memory::Memory& memory, std::uint32_t
     return true;
   }
 
-  if (guest_addr <= (static_cast<std::uint32_t>(xmetal::memory::physical_ram_size) - 4U)) {
+  if (guest_addr <= (static_cast<std::uint32_t>(xello::memory::physical_ram_size) - 4U)) {
     *out_virtual_addr = guest_addr;
     *out_is_raw_physical = true;
     return true;
@@ -55,7 +55,7 @@ bool ResolveWriteBackAddress(const xmetal::memory::Memory& memory, std::uint32_t
 
 }  // namespace
 
-CommandProcessor::CommandProcessor(xmetal::memory::Memory* memory, ICommandBackend* backend)
+CommandProcessor::CommandProcessor(xello::memory::Memory* memory, ICommandBackend* backend)
     : memory_(memory), backend_(backend) {
   packet_scratch_.reserve(256U);
   shader_scratch_.reserve(512U);
@@ -74,11 +74,11 @@ bool CommandProcessor::NormalizePhysicalAddress(std::uint32_t guest_or_phys_addr
   if (out_phys_addr == nullptr) {
     return false;
   }
-  if (xmetal::memory::Memory::IsPhysicalMirrorAddress(guest_or_phys_addr)) {
-    *out_phys_addr = xmetal::memory::Memory::PhysicalMirrorToPhysical(guest_or_phys_addr);
+  if (xello::memory::Memory::IsPhysicalMirrorAddress(guest_or_phys_addr)) {
+    *out_phys_addr = xello::memory::Memory::PhysicalMirrorToPhysical(guest_or_phys_addr);
     return true;
   }
-  if (guest_or_phys_addr < static_cast<std::uint32_t>(xmetal::memory::physical_ram_size)) {
+  if (guest_or_phys_addr < static_cast<std::uint32_t>(xello::memory::physical_ram_size)) {
     *out_phys_addr = guest_or_phys_addr;
     return true;
   }
@@ -87,24 +87,24 @@ bool CommandProcessor::NormalizePhysicalAddress(std::uint32_t guest_or_phys_addr
 
 bool CommandProcessor::InitializeRingBuffer(std::uint32_t rb_base, std::uint32_t rb_log2_size) {
   if (rb_log2_size > max_ring_buffer_log2_size) {
-    XMETAL_LOG_ERROR(xmetal::base::LogCategory::kGpu,
-                     "CommandProcessor: invalid ring buffer log2 size {} (max {})", rb_log2_size,
-                     max_ring_buffer_log2_size);
+    XELLO_LOG_ERROR(xello::base::LogCategory::kGpu,
+                    "CommandProcessor: invalid ring buffer log2 size {} (max {})", rb_log2_size,
+                    max_ring_buffer_log2_size);
     return false;
   }
 
   std::uint32_t phys_base = 0U;
   if (!NormalizePhysicalAddress(rb_base, &phys_base)) {
-    XMETAL_LOG_ERROR(xmetal::base::LogCategory::kGpu,
-                     "CommandProcessor: non-physical ring buffer base 0x{:08X}", rb_base);
+    XELLO_LOG_ERROR(xello::base::LogCategory::kGpu,
+                    "CommandProcessor: non-physical ring buffer base 0x{:08X}", rb_base);
     return false;
   }
 
   const std::uint64_t size_bytes = 1ULL << (rb_log2_size + 3U);
-  if (static_cast<std::uint64_t>(phys_base) + size_bytes > xmetal::memory::physical_ram_size) {
-    XMETAL_LOG_ERROR(xmetal::base::LogCategory::kGpu,
-                     "CommandProcessor: ring buffer [0x{:08X}, +{} B) exceeds 512 MiB physical RAM",
-                     phys_base, size_bytes);
+  if (static_cast<std::uint64_t>(phys_base) + size_bytes > xello::memory::physical_ram_size) {
+    XELLO_LOG_ERROR(xello::base::LogCategory::kGpu,
+                    "CommandProcessor: ring buffer [0x{:08X}, +{} B) exceeds 512 MiB physical RAM",
+                    phys_base, size_bytes);
     return false;
   }
 
@@ -156,8 +156,8 @@ void CommandProcessor::StartWorkerThread() {
   }
   stop_requested_.store(false, std::memory_order_release);
   worker_running_ = true;
-  worker_thread_ = xmetal::base::SpawnThread(xmetal::base::ThreadRole::kGpuCommand, "xmetal-gpu-cp",
-                                             [this]() { WorkerThreadMain(); });
+  worker_thread_ = xello::base::SpawnThread(xello::base::ThreadRole::kGpuCommand, "xello-gpu-cp",
+                                            [this]() { WorkerThreadMain(); });
 }
 
 void CommandProcessor::StopWorkerThread() noexcept {
@@ -180,8 +180,8 @@ void CommandProcessor::StopWorkerThread() noexcept {
     try {
       thread_to_join.join();
     } catch (const std::system_error& err) {
-      XMETAL_LOG_ERROR(xmetal::base::LogCategory::kGpu,
-                       "CommandProcessor: failed to join worker thread: {}", err.what());
+      XELLO_LOG_ERROR(xello::base::LogCategory::kGpu,
+                      "CommandProcessor: failed to join worker thread: {}", err.what());
     }
   }
 }
@@ -274,7 +274,7 @@ void CommandProcessor::WorkerThreadMain() {
 bool CommandProcessor::ReadPhysicalWord(std::uint32_t phys_addr, Endian endian,
                                         std::uint32_t* out_value) const noexcept {
   if (memory_ == nullptr || !memory_->IsInitialized() || out_value == nullptr ||
-      phys_addr > (static_cast<std::uint32_t>(xmetal::memory::physical_ram_size) - 4U)) {
+      phys_addr > (static_cast<std::uint32_t>(xello::memory::physical_ram_size) - 4U)) {
     return false;
   }
 
@@ -295,7 +295,7 @@ bool CommandProcessor::ReadPhysicalWord(std::uint32_t phys_addr, Endian endian,
 bool CommandProcessor::WritePhysicalWord(std::uint32_t phys_addr, std::uint32_t value,
                                          Endian endian) noexcept {
   if (memory_ == nullptr || !memory_->IsInitialized() ||
-      phys_addr > (static_cast<std::uint32_t>(xmetal::memory::physical_ram_size) - 4U)) {
+      phys_addr > (static_cast<std::uint32_t>(xello::memory::physical_ram_size) - 4U)) {
     return false;
   }
 
@@ -374,9 +374,9 @@ std::size_t CommandProcessor::ProcessRingBufferOnce() {
     } else if (packet_type == Pm4PacketType::kType3) {
       payload_words = Pm4GetType3Count(header);
     } else {
-      XMETAL_LOG_WARN(xmetal::base::LogCategory::kGpu,
-                      "CommandProcessor: unexpected PM4 Type-1 word 0x{:08X} at rptr {}", header,
-                      rptr);
+      XELLO_LOG_WARN(xello::base::LogCategory::kGpu,
+                     "CommandProcessor: unexpected PM4 Type-1 word 0x{:08X} at rptr {}", header,
+                     rptr);
       {
         std::scoped_lock lock(stats_mutex_);
         ++stats_.unknown_packets;
@@ -390,9 +390,9 @@ std::size_t CommandProcessor::ProcessRingBufferOnce() {
 
     const std::uint32_t total_words = 1U + payload_words;
     if (total_words >= rb_size_dwords) {
-      XMETAL_LOG_WARN(xmetal::base::LogCategory::kGpu,
-                      "CommandProcessor: packet header 0x{:08X} length {} exceeds ring size {}",
-                      header, total_words, rb_size_dwords);
+      XELLO_LOG_WARN(xello::base::LogCategory::kGpu,
+                     "CommandProcessor: packet header 0x{:08X} length {} exceeds ring size {}",
+                     header, total_words, rb_size_dwords);
       {
         std::scoped_lock lock(stats_mutex_);
         ++stats_.unknown_packets;
@@ -445,10 +445,10 @@ bool CommandProcessor::ExecuteIndirectBufferInternal(std::uint32_t ib_addr,
     return true;
   }
   if (depth >= max_indirect_buffer_depth) {
-    XMETAL_LOG_ERROR(xmetal::base::LogCategory::kGpu,
-                     "CommandProcessor: PM4_INDIRECT_BUFFER exceeded max nesting depth {} at "
-                     "0x{:08X}",
-                     max_indirect_buffer_depth, ib_addr);
+    XELLO_LOG_ERROR(xello::base::LogCategory::kGpu,
+                    "CommandProcessor: PM4_INDIRECT_BUFFER exceeded max nesting depth {} at "
+                    "0x{:08X}",
+                    max_indirect_buffer_depth, ib_addr);
     return false;
   }
   if (memory_ == nullptr || !memory_->IsInitialized()) {
@@ -457,16 +457,16 @@ bool CommandProcessor::ExecuteIndirectBufferInternal(std::uint32_t ib_addr,
 
   std::uint32_t phys_base = 0U;
   if (!NormalizePhysicalAddress(ib_addr & ~0x3U, &phys_base)) {
-    XMETAL_LOG_ERROR(xmetal::base::LogCategory::kGpu,
-                     "CommandProcessor: invalid PM4_INDIRECT_BUFFER address 0x{:08X}", ib_addr);
+    XELLO_LOG_ERROR(xello::base::LogCategory::kGpu,
+                    "CommandProcessor: invalid PM4_INDIRECT_BUFFER address 0x{:08X}", ib_addr);
     return false;
   }
 
   const std::uint64_t byte_size = static_cast<std::uint64_t>(ib_size_words) * 4ULL;
-  if (static_cast<std::uint64_t>(phys_base) + byte_size > xmetal::memory::physical_ram_size) {
-    XMETAL_LOG_ERROR(xmetal::base::LogCategory::kGpu,
-                     "CommandProcessor: PM4_INDIRECT_BUFFER [0x{:08X}, +{} B) exceeds 512 MiB RAM",
-                     phys_base, byte_size);
+  if (static_cast<std::uint64_t>(phys_base) + byte_size > xello::memory::physical_ram_size) {
+    XELLO_LOG_ERROR(xello::base::LogCategory::kGpu,
+                    "CommandProcessor: PM4_INDIRECT_BUFFER [0x{:08X}, +{} B) exceeds 512 MiB RAM",
+                    phys_base, byte_size);
     return false;
   }
 
@@ -502,10 +502,10 @@ bool CommandProcessor::ExecuteIndirectBufferInternal(std::uint32_t ib_addr,
 
     const std::uint32_t total_words = 1U + payload_words;
     if (cursor + total_words > ib_size_words) {
-      XMETAL_LOG_WARN(xmetal::base::LogCategory::kGpu,
-                      "CommandProcessor: truncated packet 0x{:08X} in IB 0x{:08X} (need {}, left "
-                      "{})",
-                      header, ib_addr, total_words, ib_size_words - cursor);
+      XELLO_LOG_WARN(xello::base::LogCategory::kGpu,
+                     "CommandProcessor: truncated packet 0x{:08X} in IB 0x{:08X} (need {}, left "
+                     "{})",
+                     header, ib_addr, total_words, ib_size_words - cursor);
       {
         std::scoped_lock lock(stats_mutex_);
         ++stats_.unknown_packets;
@@ -712,9 +712,9 @@ void CommandProcessor::ExecutePacketType3(std::uint32_t header,
       break;
 
     default:
-      XMETAL_LOG_WARN(xmetal::base::LogCategory::kGpu,
-                      "CommandProcessor: unhandled PM4 Type-3 opcode 0x{:02X} (count={})",
-                      static_cast<std::uint32_t>(opcode), payload.size());
+      XELLO_LOG_WARN(xello::base::LogCategory::kGpu,
+                     "CommandProcessor: unhandled PM4 Type-3 opcode 0x{:02X} (count={})",
+                     static_cast<std::uint32_t>(opcode), payload.size());
       {
         std::scoped_lock lock(stats_mutex_);
         ++stats_.unknown_packets;
@@ -749,9 +749,9 @@ void CommandProcessor::ExecuteSetConstant(std::span<const std::uint32_t> payload
       base_reg = 0x2000U + offset;
       break;
     default:
-      XMETAL_LOG_WARN(xmetal::base::LogCategory::kGpu,
-                      "CommandProcessor: unknown PM4_SET_CONSTANT type {}",
-                      static_cast<std::uint32_t>(target));
+      XELLO_LOG_WARN(xello::base::LogCategory::kGpu,
+                     "CommandProcessor: unknown PM4_SET_CONSTANT type {}",
+                     static_cast<std::uint32_t>(target));
       return;
   }
 
@@ -871,9 +871,9 @@ void CommandProcessor::ExecuteWaitRegMem(std::span<const std::uint32_t> payload)
   if (poll_memory) {
     poll_endian = static_cast<Endian>(payload[1] & 0x3U);
     if (!NormalizePhysicalAddress(payload[1] & ~0x3U, &poll_phys_addr)) {
-      XMETAL_LOG_WARN(xmetal::base::LogCategory::kGpu,
-                      "CommandProcessor: PM4_WAIT_REG_MEM invalid memory address 0x{:08X}",
-                      payload[1]);
+      XELLO_LOG_WARN(xello::base::LogCategory::kGpu,
+                     "CommandProcessor: PM4_WAIT_REG_MEM invalid memory address 0x{:08X}",
+                     payload[1]);
       return;
     }
   }
@@ -1001,16 +1001,16 @@ void CommandProcessor::ExecuteImLoad(std::span<const std::uint32_t> payload) {
 
   std::uint32_t phys_addr = 0U;
   if (!NormalizePhysicalAddress(guest_addr, &phys_addr)) {
-    XMETAL_LOG_WARN(xmetal::base::LogCategory::kGpu,
-                    "CommandProcessor: PM4_IM_LOAD invalid address 0x{:08X}", guest_addr);
+    XELLO_LOG_WARN(xello::base::LogCategory::kGpu,
+                   "CommandProcessor: PM4_IM_LOAD invalid address 0x{:08X}", guest_addr);
     return;
   }
 
   const std::uint64_t byte_size = static_cast<std::uint64_t>(size_dwords) * 4ULL;
-  if (static_cast<std::uint64_t>(phys_addr) + byte_size > xmetal::memory::physical_ram_size) {
-    XMETAL_LOG_WARN(xmetal::base::LogCategory::kGpu,
-                    "CommandProcessor: PM4_IM_LOAD [0x{:08X}, +{} B) out of bounds", phys_addr,
-                    byte_size);
+  if (static_cast<std::uint64_t>(phys_addr) + byte_size > xello::memory::physical_ram_size) {
+    XELLO_LOG_WARN(xello::base::LogCategory::kGpu,
+                   "CommandProcessor: PM4_IM_LOAD [0x{:08X}, +{} B) out of bounds", phys_addr,
+                   byte_size);
     return;
   }
 
@@ -1185,4 +1185,4 @@ ResolveInfo CommandProcessor::BuildResolveInfo() const noexcept {
   return info;
 }
 
-}  // namespace xmetal::gpu
+}  // namespace xello::gpu

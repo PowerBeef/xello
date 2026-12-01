@@ -1,11 +1,11 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
 #pragma once
 
 #include <cstdint>
 
-namespace xmetal::gpu::shaders {
+namespace xello::gpu::shaders {
 
 // =============================================================================
 // Shared Host/GPU Parameter Layouts for shaders/texture/*.metal
@@ -58,8 +58,8 @@ struct alignas(16) TexUntileParams {
   std::uint32_t bytes_per_block = 4U;  // 1, 2, 4, 8, or 16
   std::uint32_t log2_bpb = 2U;         // 0, 1, 2, 3, or 4
 
-  std::uint32_t xenos_format = 0x06U;  // xmetal::gpu::TextureFormat
-  std::uint32_t endian = 0U;           // xmetal::gpu::Endian
+  std::uint32_t xenos_format = 0x06U;  // xello::gpu::TextureFormat
+  std::uint32_t endian = 0U;           // xello::gpu::Endian
   std::uint32_t dst_row_bytes = 0U;    // Staging bytesPerRow (for tex_untile_blocks_to_buffer)
   std::uint32_t dst_slice_bytes = 0U;  // Staging bytesPerImage (for 3D/array buffer output)
 
@@ -97,4 +97,4 @@ struct alignas(16) TexDecodeBlockParams {
 static_assert(sizeof(TexDecodeBlockParams) == 48U,
               "TexDecodeBlockParams must match MSL struct layout (48 bytes).");
 
-}  // namespace xmetal::gpu::shaders
+}  // namespace xello::gpu::shaders

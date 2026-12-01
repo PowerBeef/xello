@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
-# Copyright (c) 2026 X-Metal Contributors
+# Copyright (c) 2026 Xello Contributors
 # SPDX-License-Identifier: BSD-3-Clause
 #
 # Phase 9 Hardened Runtime Signing, Developer ID Export & Apple Notarization
-# pipeline for X-Metal (com.xmetal.emulator) on macOS 27 Apple Silicon.
+# pipeline for Xello (com.xello.emulator) on macOS 27 Apple Silicon.
 #
 # Honors ADR-1, ADR-4, ADR-5, and Apple's CDHash notarization rule:
 #   - Strictly refuses to submit to Apple Notary unless --execute is passed.
 #   - Uses `xcodebuild -exportArchive` (NOT `asc xcode export`) for Developer ID.
 #   - Verifies Hardened Runtime, Timestamp, Developer ID Team ID parity across
-#     X-Metal.app AND all 3 embedded LGPL-2.1 dylibs (libmspack, libavutil,
+#     Xello.app AND all 3 embedded LGPL-2.1 dylibs (libmspack, libavutil,
 #     libavcodec), `com.apple.security.cs.allow-jit = true`, and active Library
 #     Validation (never `disable-library-validation`).
 #   - Enforces strict bundle hygiene: ZERO retail game assets, SystemUpdate
-#     assets, or .local-baselines artifacts anywhere in .xcarchive or X-Metal.app.
+#     assets, or .local-baselines artifacts anywhere in .xcarchive or Xello.app.
 #
 # Usage:
 #   ./scripts/package_dmg.sh --dry-run [--team-id TEAMID] [--identity "Developer ID Application: ..."]
@@ -29,19 +29,19 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${REPO_ROOT}"
 
 MODE=""
-TEAM_ID="${XMETAL_TEAM_ID:-}"
-SIGN_IDENTITY="${XMETAL_DEVELOPER_ID:-}"
+TEAM_ID="${XELLO_TEAM_ID:-}"
+SIGN_IDENTITY="${XELLO_DEVELOPER_ID:-}"
 OUT_DIR="${REPO_ROOT}/.asc/artifacts"
 SCAN_BUNDLE_TARGET=""
 
-PROJECT_PATH="${REPO_ROOT}/X-Metal.xcodeproj"
-SCHEME="XMetalApp"
+PROJECT_PATH="${REPO_ROOT}/Xello.xcodeproj"
+SCHEME="XelloApp"
 EXPORT_PLIST_TEMPLATE="${REPO_ROOT}/packaging/ExportOptions.developer-id.plist"
 LICENSES_FILE="${REPO_ROOT}/packaging/THIRD_PARTY_LICENSES.md"
 
 usage() {
   cat <<'EOF'
-X-Metal Developer ID Release Packaging & Apple Notarization Pipeline
+Xello Developer ID Release Packaging & Apple Notarization Pipeline
 
 Modes (exactly one required):
   --dry-run         Validate packaging inputs and print the full release plan
@@ -53,9 +53,9 @@ Modes (exactly one required):
                     submission -> stapling -> Gatekeeper spctl verification.
 
 Options:
-  --team-id ID      10-character Apple Developer Team ID (or env XMETAL_TEAM_ID).
+  --team-id ID      10-character Apple Developer Team ID (or env XELLO_TEAM_ID).
   --identity NAME   Full "Developer ID Application: ..." signing identity
-                    (or env XMETAL_DEVELOPER_ID; auto-detected in --execute if unique).
+                    (or env XELLO_DEVELOPER_ID; auto-detected in --execute if unique).
   --output-dir DIR  Output directory for archive/export/DMG (default: .asc/artifacts).
   --scan-bundle P   Run the strict bundle hygiene scanner against path P.
   -h, --help        Show this help text.
@@ -117,11 +117,11 @@ if [[ -z "${MODE}" ]]; then
   exit 2
 fi
 
-ARCHIVE_PATH="${OUT_DIR}/X-Metal.xcarchive"
+ARCHIVE_PATH="${OUT_DIR}/Xello.xcarchive"
 EXPORT_DIR="${OUT_DIR}/export"
-APP_PATH="${EXPORT_DIR}/X-Metal.app"
+APP_PATH="${EXPORT_DIR}/Xello.app"
 DMG_STAGE_DIR="${OUT_DIR}/dmg_stage"
-DMG_PATH="${OUT_DIR}/X-Metal.dmg"
+DMG_PATH="${OUT_DIR}/Xello.dmg"
 RESOLVED_PLIST="${OUT_DIR}/ExportOptions.resolved.plist"
 
 validate_static_packaging_inputs() {
@@ -135,19 +135,19 @@ validate_static_packaging_inputs() {
     echo "[package_dmg] Error: Missing ${LICENSES_FILE}" >&2
     exit 1
   fi
-  if [[ ! -f "${REPO_ROOT}/app/XMetal.entitlements" ]]; then
-    echo "[package_dmg] Error: Missing app/XMetal.entitlements" >&2
+  if [[ ! -f "${REPO_ROOT}/app/Xello.entitlements" ]]; then
+    echo "[package_dmg] Error: Missing app/Xello.entitlements" >&2
     exit 1
   fi
-  /usr/bin/plutil -lint "${REPO_ROOT}/app/XMetal.entitlements" >/dev/null
+  /usr/bin/plutil -lint "${REPO_ROOT}/app/Xello.entitlements" >/dev/null
 
   # Verify entitlements template grants ONLY allow-jit and never disables Library Validation.
-  if grep -q "disable-library-validation" "${REPO_ROOT}/app/XMetal.entitlements"; then
-    echo "[package_dmg] Error: Forbidden entitlement 'disable-library-validation' found in app/XMetal.entitlements!" >&2
+  if grep -q "disable-library-validation" "${REPO_ROOT}/app/Xello.entitlements"; then
+    echo "[package_dmg] Error: Forbidden entitlement 'disable-library-validation' found in app/Xello.entitlements!" >&2
     exit 1
   fi
-  if ! grep -q "com.apple.security.cs.allow-jit" "${REPO_ROOT}/app/XMetal.entitlements"; then
-    echo "[package_dmg] Error: Missing required 'com.apple.security.cs.allow-jit' in app/XMetal.entitlements!" >&2
+  if ! grep -q "com.apple.security.cs.allow-jit" "${REPO_ROOT}/app/Xello.entitlements"; then
+    echo "[package_dmg] Error: Missing required 'com.apple.security.cs.allow-jit' in app/Xello.entitlements!" >&2
     exit 1
   fi
 
@@ -352,7 +352,7 @@ if [[ "${MODE}" == "dry-run" ]]; then
        ${APP_PATH}/Contents/Frameworks/libavutil.dylib
        ${APP_PATH}/Contents/Frameworks/libavcodec.dylib
   7. Build UDZO DMG (including /Applications symlink + THIRD_PARTY_LICENSES.md):
-       hdiutil create -volname "X-Metal" -srcfolder ${DMG_STAGE_DIR} -ov -format UDZO ${DMG_PATH}
+       hdiutil create -volname "Xello" -srcfolder ${DMG_STAGE_DIR} -ov -format UDZO ${DMG_PATH}
   8. Sign DMG (Apple CDHash rule: sign DMG before Notary submission):
        codesign --force --timestamp --sign "${DISPLAY_IDENTITY}" ${DMG_PATH}
   9. Apple Notary API v2 submit, staple, validate & Gatekeeper spctl verify:
@@ -379,7 +379,7 @@ if [[ "${MODE}" != "execute" ]]; then
 fi
 
 if [[ -z "${TEAM_ID}" ]]; then
-  echo "[package_dmg] Error: --execute requires --team-id <TEAM_ID> or env XMETAL_TEAM_ID." >&2
+  echo "[package_dmg] Error: --execute requires --team-id <TEAM_ID> or env XELLO_TEAM_ID." >&2
   exit 2
 fi
 if [[ ! "${TEAM_ID}" =~ ^[A-Z0-9]{10}$ ]]; then
@@ -416,7 +416,7 @@ cp -f "${EXPORT_PLIST_TEMPLATE}" "${RESOLVED_PLIST}"
 /usr/bin/plutil -replace teamID -string "${TEAM_ID}" "${RESOLVED_PLIST}"
 /usr/bin/plutil -lint "${RESOLVED_PLIST}" >/dev/null
 
-echo "[package_dmg] [1/6] Archiving XMetalApp (Release) -> ${ARCHIVE_PATH}..."
+echo "[package_dmg] [1/6] Archiving XelloApp (Release) -> ${ARCHIVE_PATH}..."
 asc xcode archive \
   --project "${PROJECT_PATH}" \
   --scheme "${SCHEME}" \
@@ -445,12 +445,12 @@ verify_app_codesign_and_entitlements "${APP_PATH}" "${TEAM_ID}"
 
 echo "[package_dmg] [3/6] Creating compressed UDZO release DMG -> ${DMG_PATH}..."
 mkdir -p "${DMG_STAGE_DIR}"
-/usr/bin/ditto "${APP_PATH}" "${DMG_STAGE_DIR}/X-Metal.app"
+/usr/bin/ditto "${APP_PATH}" "${DMG_STAGE_DIR}/Xello.app"
 ln -s /Applications "${DMG_STAGE_DIR}/Applications"
 cp -f "${LICENSES_FILE}" "${DMG_STAGE_DIR}/THIRD_PARTY_LICENSES.md"
 
 /usr/bin/hdiutil create \
-  -volname "X-Metal" \
+  -volname "Xello" \
   -srcfolder "${DMG_STAGE_DIR}" \
   -ov \
   -format UDZO \

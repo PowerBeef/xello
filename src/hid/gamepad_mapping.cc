@@ -1,9 +1,9 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/hid/gamepad_mapping.h"
+#include "xello/hid/gamepad_mapping.h"
 
-#include "xmetal/base/cvar.h"
+#include "xello/base/cvar.h"
 
 #include <algorithm>
 #include <cmath>
@@ -12,7 +12,7 @@
 #include <string>
 #include <thread>
 
-namespace xmetal::hid {
+namespace xello::hid {
 
 namespace {
 
@@ -88,7 +88,7 @@ void PackXInputState(const XInputState& state, std::uint64_t* out_word0,
 }  // namespace
 
 void EnsureHidCVarsRegistered() {
-  auto& reg = xmetal::base::CVarRegistry::Instance();
+  auto& reg = xello::base::CVarRegistry::Instance();
   (void)reg.Register<std::string>("hid", "backend", std::string("gamecontroller"),
                                   "Input backend: gamecontroller, keyboard, or null");
   (void)reg.Register<bool>("hid", "rumble", true,
@@ -115,7 +115,7 @@ void EnsureHidCVarsRegistered() {
 GamepadMappingConfig GamepadMappingConfig::FromCVars() {
   EnsureHidCVarsRegistered();
   GamepadMappingConfig config{};
-  const auto& reg = xmetal::base::CVarRegistry::Instance();
+  const auto& reg = xello::base::CVarRegistry::Instance();
 
   if (const auto left_dz = reg.Get<std::int64_t>("hid.left_deadzone"); left_dz.has_value()) {
     config.left_deadzone = static_cast<std::int16_t>(
@@ -139,7 +139,7 @@ GamepadMappingConfig GamepadMappingConfig::FromCVars() {
 RumbleMappingConfig RumbleMappingConfig::FromCVars() {
   EnsureHidCVarsRegistered();
   RumbleMappingConfig config{};
-  const auto& reg = xmetal::base::CVarRegistry::Instance();
+  const auto& reg = xello::base::CVarRegistry::Instance();
 
   if (const auto rumble = reg.Get<bool>("hid.rumble"); rumble.has_value()) {
     config.enabled = *rumble;
@@ -504,4 +504,4 @@ ControllerKind AtomicGamepadSlot::Kind() const noexcept {
   return static_cast<ControllerKind>((meta >> meta_kind_shift) & meta_kind_mask);
 }
 
-}  // namespace xmetal::hid
+}  // namespace xello::hid

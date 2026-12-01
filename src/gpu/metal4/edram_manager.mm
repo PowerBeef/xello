@@ -1,16 +1,16 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/gpu/metal4/edram_manager.h"
+#include "xello/gpu/metal4/edram_manager.h"
 
 #include "edram/edram_resolve_types.h"
 #include "metal4_internal.h"
-#include "xmetal/base/bit_ops.h"
-#include "xmetal/base/logging.h"
-#include "xmetal/base/profiling.h"
-#include "xmetal/gpu/metal4/edram_rov.h"
-#include "xmetal/gpu/metal4/metal4_context.h"
-#include "xmetal/memory/memory.h"
+#include "xello/base/bit_ops.h"
+#include "xello/base/logging.h"
+#include "xello/base/profiling.h"
+#include "xello/gpu/metal4/edram_rov.h"
+#include "xello/gpu/metal4/metal4_context.h"
+#include "xello/memory/memory.h"
 
 #include <algorithm>
 #include <array>
@@ -18,7 +18,7 @@
 #include <string>
 #include <unordered_map>
 
-namespace xmetal::gpu::metal4 {
+namespace xello::gpu::metal4 {
 
 namespace {
 
@@ -136,7 +136,7 @@ struct EdramManager::Impl {
   bool initialized = false;
   EdramManagerConfig config{};
   Metal4Context* context = nullptr;
-  xmetal::memory::Memory* memory = nullptr;
+  xello::memory::Memory* memory = nullptr;
 
   EdramTileTracker tile_tracker;
   EdramActivePassInfo active_pass{};
@@ -272,15 +272,15 @@ struct EdramManager::Impl {
 
       id<MTLTexture> tex = [device newTextureWithDescriptor:desc];
       if (tex == nil) {
-        XMETAL_LOG_ERROR(xmetal::base::LogCategory::kGpu,
-                         "EdramManager: failed to allocate {} {}x{} {}x surface (fmt={})",
-                         memoryless ? "memoryless" : "private", w, h, sc,
-                         static_cast<std::uint32_t>(pixel_format));
+        XELLO_LOG_ERROR(xello::base::LogCategory::kGpu,
+                        "EdramManager: failed to allocate {} {}x{} {}x surface (fmt={})",
+                        memoryless ? "memoryless" : "private", w, h, sc,
+                        static_cast<std::uint32_t>(pixel_format));
         return nullptr;
       }
 
       tex.label = [NSString
-          stringWithFormat:@"XMetal-eDRAM-%s-%s-%ux%u-%ux-b%u", is_depth ? "Depth" : "Color",
+          stringWithFormat:@"Xello-eDRAM-%s-%s-%ux%u-%ux-b%u", is_depth ? "Depth" : "Color",
                            memoryless ? "Memoryless" : "PrivateLossless", w, h, sc, edram_base];
 
       const std::uint64_t alloc_bytes = static_cast<std::uint64_t>([tex allocatedSize]);
@@ -290,7 +290,7 @@ struct EdramManager::Impl {
         if (is_depth && pixel_format == MTLPixelFormatDepth32Float_Stencil8) {
           stencil_view = [tex newTextureViewWithPixelFormat:MTLPixelFormatX32_Stencil8];
           if (stencil_view != nil) {
-            stencil_view.label = @"XMetal-eDRAM-X32Stencil8View";
+            stencil_view.label = @"Xello-eDRAM-X32Stencil8View";
             context->impl()->AddResidentAllocation(stencil_view);
           }
         }
@@ -359,19 +359,19 @@ struct EdramManager::Impl {
         }
       }
       tile_desc.label = [NSString
-          stringWithFormat:@"XMetal-EdramTileResolve-RT%u-%ux", rt_index, active_pass.sample_count];
+          stringWithFormat:@"Xello-EdramTileResolve-RT%u-%ux", rt_index, active_pass.sample_count];
 
       NSError* err = nil;
       id<MTLRenderPipelineState> pso = [compiler newRenderPipelineStateWithDescriptor:tile_desc
                                                                   compilerTaskOptions:nil
                                                                                 error:&err];
       if (pso == nil) {
-        XMETAL_LOG_ERROR(xmetal::base::LogCategory::kGpu,
-                         "EdramManager: tile resolve PSO build failed (RT{} {}x): {}", rt_index,
-                         active_pass.sample_count,
-                         (err != nil && err.localizedDescription != nil)
-                             ? [err.localizedDescription UTF8String]
-                             : "unknown");
+        XELLO_LOG_ERROR(xello::base::LogCategory::kGpu,
+                        "EdramManager: tile resolve PSO build failed (RT{} {}x): {}", rt_index,
+                        active_pass.sample_count,
+                        (err != nil && err.localizedDescription != nil)
+                            ? [err.localizedDescription UTF8String]
+                            : "unknown");
         return nil;
       }
 
@@ -398,11 +398,11 @@ struct EdramManager::Impl {
                                                                   compilerTaskOptions:nil
                                                                                 error:&err];
     if (pso == nil) {
-      XMETAL_LOG_ERROR(xmetal::base::LogCategory::kGpu, "EdramManager: compute PSO '{}' failed: {}",
-                       [fn_name UTF8String],
-                       (err != nil&& err.localizedDescription != nil)
-                           ? [err.localizedDescription UTF8String]
-                           : "unknown");
+      XELLO_LOG_ERROR(xello::base::LogCategory::kGpu, "EdramManager: compute PSO '{}' failed: {}",
+                      [fn_name UTF8String],
+                      (err != nil&& err.localizedDescription != nil)
+                          ? [err.localizedDescription UTF8String]
+                          : "unknown");
       return nil;
     }
     ++stats.compute_pso_compilations;
@@ -436,8 +436,8 @@ struct EdramManager::Impl {
         depth_staging_pixels = 0U;
         return false;
       }
-      depth_staging_buf.label = @"XMetal-eDRAM-DepthStaging";
-      stencil_staging_buf.label = @"XMetal-eDRAM-StencilStaging";
+      depth_staging_buf.label = @"Xello-eDRAM-DepthStaging";
+      stencil_staging_buf.label = @"Xello-eDRAM-StencilStaging";
       context->impl()->AddResidentAllocation(depth_staging_buf);
       context->impl()->AddResidentAllocation(stencil_staging_buf);
       depth_staging_pixels = alloc_pixels;
@@ -450,9 +450,9 @@ EdramManager::EdramManager() : impl_(std::make_unique<Impl>()) {}
 
 EdramManager::~EdramManager() { Shutdown(); }
 
-bool EdramManager::Initialize(Metal4Context* context, xmetal::memory::Memory* memory,
+bool EdramManager::Initialize(Metal4Context* context, xello::memory::Memory* memory,
                               const EdramManagerConfig& config) {
-  XMETAL_SIGNPOST_SCOPE(xmetal::base::LogCategory::kGpu, "metal4_edram_manager_init");
+  XELLO_SIGNPOST_SCOPE(xello::base::LogCategory::kGpu, "metal4_edram_manager_init");
 
   RegisterEdramModeCVar();
 
@@ -462,8 +462,8 @@ bool EdramManager::Initialize(Metal4Context* context, xmetal::memory::Memory* me
 
   if (context == nullptr || !context->IsInitialized() || context->impl() == nullptr ||
       context->impl()->device == nil) {
-    XMETAL_LOG_ERROR(xmetal::base::LogCategory::kGpu,
-                     "EdramManager: valid initialized Metal4Context required");
+    XELLO_LOG_ERROR(xello::base::LogCategory::kGpu,
+                    "EdramManager: valid initialized Metal4Context required");
     return false;
   }
 
@@ -476,15 +476,15 @@ bool EdramManager::Initialize(Metal4Context* context, xmetal::memory::Memory* me
 
     id<MTLDevice> device = context->impl()->device;
     MTL4CompilerDescriptor* comp_desc = [[MTL4CompilerDescriptor alloc] init];
-    comp_desc.label = @"XMetal-EdramShaderCompiler";
+    comp_desc.label = @"Xello-EdramShaderCompiler";
     NSError* comp_err = nil;
     impl_->compiler = [device newCompilerWithDescriptor:comp_desc error:&comp_err];
     if (impl_->compiler == nil) {
-      XMETAL_LOG_ERROR(xmetal::base::LogCategory::kGpu,
-                       "EdramManager: newCompilerWithDescriptor failed: {}",
-                       (comp_err != nil && comp_err.localizedDescription != nil)
-                           ? [comp_err.localizedDescription UTF8String]
-                           : "unknown");
+      XELLO_LOG_ERROR(xello::base::LogCategory::kGpu,
+                      "EdramManager: newCompilerWithDescriptor failed: {}",
+                      (comp_err != nil && comp_err.localizedDescription != nil)
+                          ? [comp_err.localizedDescription UTF8String]
+                          : "unknown");
       Shutdown();
       return false;
     }
@@ -503,20 +503,20 @@ bool EdramManager::Initialize(Metal4Context* context, xmetal::memory::Memory* me
     impl_->resolve_library = LoadBuiltinMetalLibrary(
         device, impl_->compiler, "edram/edram_tile_resolve.metal", required_fns, &load_err);
     if (impl_->resolve_library == nil) {
-      XMETAL_LOG_ERROR(xmetal::base::LogCategory::kGpu,
-                       "EdramManager: failed to load edram_tile_resolve.metal: {}", load_err);
+      XELLO_LOG_ERROR(xello::base::LogCategory::kGpu,
+                      "EdramManager: failed to load edram_tile_resolve.metal: {}", load_err);
       Shutdown();
       return false;
     }
 
     impl_->depth_resolve_1x_pso =
-        impl_->BuildComputePso(@"edram_resolve_depth_compute", @"XMetal-DepthResolve1x");
+        impl_->BuildComputePso(@"edram_resolve_depth_compute", @"Xello-DepthResolve1x");
     impl_->depth_resolve_msaa_pso =
-        impl_->BuildComputePso(@"edram_resolve_depth_msaa_compute", @"XMetal-DepthResolveMSAA");
+        impl_->BuildComputePso(@"edram_resolve_depth_msaa_compute", @"Xello-DepthResolveMSAA");
     impl_->depth_resolve_buf_pso =
-        impl_->BuildComputePso(@"edram_resolve_depth_buffer_compute", @"XMetal-DepthResolveBuf");
+        impl_->BuildComputePso(@"edram_resolve_depth_buffer_compute", @"Xello-DepthResolveBuf");
     impl_->depth_upload_pso =
-        impl_->BuildComputePso(@"edram_upload_depth_compute", @"XMetal-DepthUpload");
+        impl_->BuildComputePso(@"edram_upload_depth_compute", @"Xello-DepthUpload");
     if (impl_->depth_resolve_1x_pso == nil || impl_->depth_resolve_msaa_pso == nil ||
         impl_->depth_resolve_buf_pso == nil || impl_->depth_upload_pso == nil) {
       Shutdown();
@@ -584,7 +584,7 @@ bool EdramManager::PrepareRenderPass(const EdramRenderPassRequest& request,
     return false;
   }
 
-  XMETAL_SIGNPOST_SCOPE(xmetal::base::LogCategory::kGpu, "edram_prepare_render_pass");
+  XELLO_SIGNPOST_SCOPE(xello::base::LogCategory::kGpu, "edram_prepare_render_pass");
 
   EdramPassDesc eval_desc = request.pass_desc;
   if (impl_->config.force_tier_b_telemetry) {
@@ -613,10 +613,10 @@ bool EdramManager::PrepareRenderPass(const EdramRenderPassRequest& request,
   if (evaluated_tier == EdramTier::kTierB_BitExactROV) {
     ++impl_->stats.tier_b_escalation_candidates;
     impl_->stats.seen_escalation_reasons_mask |= static_cast<std::uint32_t>(reason);
-    XMETAL_LOG_DEBUG(xmetal::base::LogCategory::kGpu,
-                     "EdramManager: Tier-B ROV escalation candidate logged (reason_mask=0x{:03X}); "
-                     "executing on Tier-A Native TBDR in Phase 5",
-                     static_cast<std::uint32_t>(reason));
+    XELLO_LOG_DEBUG(xello::base::LogCategory::kGpu,
+                    "EdramManager: Tier-B ROV escalation candidate logged (reason_mask=0x{:03X}); "
+                    "executing on Tier-A Native TBDR in Phase 5",
+                    static_cast<std::uint32_t>(reason));
   }
 
   const std::uint32_t width = std::clamp(request.width, k_min_edram_dim, k_max_edram_dim);
@@ -863,10 +863,10 @@ bool EdramManager::ResolveDepthToGuestRam(const EdramDepthTransferRequest& reque
   const std::uint32_t pitch_pixels =
       (request.guest_pitch_pixels != 0U) ? request.guest_pitch_pixels : request.rect_width;
   const std::uint32_t buf_pitch =
-      xmetal::base::AlignUp(request.rect_width, k_depth_staging_pitch_align);
+      xello::base::AlignUp(request.rect_width, k_depth_staging_pitch_align);
 
   shaders::EdramDepthResolveParams params{};
-  params.guest_base_bytes = request.guest_base_bytes & xmetal::memory::physical_address_mask;
+  params.guest_base_bytes = request.guest_base_bytes & xello::memory::physical_address_mask;
   params.guest_pitch_pixels = pitch_pixels;
   params.rect_x = request.rect_x;
   params.rect_y = request.rect_y;
@@ -1010,10 +1010,10 @@ bool EdramManager::ResolveDepthToGuestRam(const EdramDepthTransferRequest& reque
   if (impl_->memory != nullptr && impl_->memory->IsInitialized()) {
     const std::uint32_t aligned_h =
         request.guest_tiled
-            ? xmetal::base::AlignUp(request.guest_offset_y + request.rect_height, 32U)
+            ? xello::base::AlignUp(request.guest_offset_y + request.rect_height, 32U)
             : (request.guest_offset_y + request.rect_height);
     const std::uint32_t aligned_p =
-        request.guest_tiled ? xmetal::base::AlignUp(pitch_pixels, 32U) : pitch_pixels;
+        request.guest_tiled ? xello::base::AlignUp(pitch_pixels, 32U) : pitch_pixels;
     const std::uint32_t byte_len = aligned_p * aligned_h * 4U;
     impl_->memory->dirty_tracker().MarkRangeDirty(params.guest_base_bytes, byte_len);
   }
@@ -1045,7 +1045,7 @@ bool EdramManager::UploadDepthFromGuestRam(const EdramDepthTransferRequest& requ
   }
 
   const std::uint32_t buf_pitch =
-      xmetal::base::AlignUp(request.rect_width, k_depth_staging_pitch_align);
+      xello::base::AlignUp(request.rect_width, k_depth_staging_pitch_align);
   const std::size_t staging_pixels =
       static_cast<std::size_t>(buf_pitch) * static_cast<std::size_t>(request.rect_height);
   if (!impl_->EnsureDepthStagingBuffers(staging_pixels)) {
@@ -1056,7 +1056,7 @@ bool EdramManager::UploadDepthFromGuestRam(const EdramDepthTransferRequest& requ
       (request.guest_pitch_pixels != 0U) ? request.guest_pitch_pixels : request.rect_width;
 
   shaders::EdramDepthResolveParams params{};
-  params.guest_base_bytes = request.guest_base_bytes & xmetal::memory::physical_address_mask;
+  params.guest_base_bytes = request.guest_base_bytes & xello::memory::physical_address_mask;
   params.guest_pitch_pixels = guest_pitch;
   params.rect_x = request.rect_x;
   params.rect_y = request.rect_y;
@@ -1159,7 +1159,7 @@ EdramColorResolveRequest EdramManager::BuildColorResolveRequest(const ResolveInf
                                                                 std::uint32_t rt_height) noexcept {
   EdramColorResolveRequest req{};
   req.rt_index = std::min<std::uint32_t>(info.copy_control.copy_src_select(), 3U);
-  req.dest_base_bytes = info.copy_dest_base_phys & xmetal::memory::physical_address_mask;
+  req.dest_base_bytes = info.copy_dest_base_phys & xello::memory::physical_address_mask;
 
   const std::uint32_t pitch = info.copy_dest_pitch.copy_dest_pitch();
   const std::uint32_t dst_h = info.copy_dest_pitch.copy_dest_height();
@@ -1179,8 +1179,8 @@ EdramColorResolveRequest EdramManager::BuildColorResolveRequest(const ResolveInf
     req.rect_height = dst_h;
   }
 
-  req.dest_offset_x = xmetal::base::ExtractBits(info.copy_dest_pixel_offset, 0U, 16U);
-  req.dest_offset_y = xmetal::base::ExtractBits(info.copy_dest_pixel_offset, 16U, 16U);
+  req.dest_offset_x = xello::base::ExtractBits(info.copy_dest_pixel_offset, 0U, 16U);
+  req.dest_offset_y = xello::base::ExtractBits(info.copy_dest_pixel_offset, 16U, 16U);
   req.dest_format = info.copy_dest_info.copy_dest_format();
   req.src_rt_format = info.source_color_info.color_format();
   req.endian = info.copy_dest_info.copy_dest_endian();
@@ -1205,7 +1205,7 @@ EdramDepthTransferRequest EdramManager::BuildDepthResolveRequest(const ResolveIn
                                                                  std::uint32_t rt_height) noexcept {
   EdramDepthTransferRequest req{};
   req.edram_base = info.source_depth_info.depth_base();
-  req.guest_base_bytes = info.copy_dest_base_phys & xmetal::memory::physical_address_mask;
+  req.guest_base_bytes = info.copy_dest_base_phys & xello::memory::physical_address_mask;
   const std::uint32_t pitch = info.copy_dest_pitch.copy_dest_pitch();
   req.guest_pitch_pixels = (pitch != 0U) ? pitch : rt_width;
 
@@ -1219,8 +1219,8 @@ EdramDepthTransferRequest EdramManager::BuildDepthResolveRequest(const ResolveIn
       has_scissor ? (info.window_scissor.bottom - info.window_scissor.top) : rt_height;
   req.rect_width = std::min(sc_w, (rt_width > req.rect_x) ? (rt_width - req.rect_x) : 0U);
   req.rect_height = std::min(sc_h, (rt_height > req.rect_y) ? (rt_height - req.rect_y) : 0U);
-  req.guest_offset_x = xmetal::base::ExtractBits(info.copy_dest_pixel_offset, 0U, 16U);
-  req.guest_offset_y = xmetal::base::ExtractBits(info.copy_dest_pixel_offset, 16U, 16U);
+  req.guest_offset_x = xello::base::ExtractBits(info.copy_dest_pixel_offset, 0U, 16U);
+  req.guest_offset_y = xello::base::ExtractBits(info.copy_dest_pixel_offset, 16U, 16U);
   req.msaa_samples = info.surface_info.msaa_samples();
   req.depth_format = info.source_depth_info.depth_format();
   req.endian = info.copy_dest_info.copy_dest_endian();
@@ -1293,7 +1293,7 @@ bool DispatchEdramTileColorResolve(EdramManager& mgr, id<MTL4RenderCommandEncode
       (request.dest_pitch_pixels != 0U) ? request.dest_pitch_pixels : request.rect_width;
 
   shaders::EdramTileResolveParams params{};
-  params.dest_base_bytes = request.dest_base_bytes & xmetal::memory::physical_address_mask;
+  params.dest_base_bytes = request.dest_base_bytes & xello::memory::physical_address_mask;
   params.dest_pitch_pixels = pitch_pixels;
   params.rect_x = request.rect_x;
   params.rect_y = request.rect_y;
@@ -1350,9 +1350,9 @@ bool DispatchEdramTileColorResolve(EdramManager& mgr, id<MTL4RenderCommandEncode
   if (impl->memory != nullptr && impl->memory->IsInitialized()) {
     const std::uint32_t bpp = ColorFormatBytesPerPixel(request.dest_format);
     const std::uint32_t eff_p =
-        request.dest_tiled ? xmetal::base::AlignUp(pitch_pixels, 32U) : pitch_pixels;
+        request.dest_tiled ? xello::base::AlignUp(pitch_pixels, 32U) : pitch_pixels;
     const std::uint32_t eff_h =
-        request.dest_tiled ? xmetal::base::AlignUp(request.dest_offset_y + request.rect_height, 32U)
+        request.dest_tiled ? xello::base::AlignUp(request.dest_offset_y + request.rect_height, 32U)
                            : (request.dest_offset_y + request.rect_height);
     impl->memory->dirty_tracker().MarkRangeDirty(params.dest_base_bytes, eff_p * eff_h * bpp);
   }
@@ -1379,4 +1379,4 @@ void ApplyEdramDepthBounds(EdramManager& mgr, id<MTL4RenderCommandEncoder> rende
   }
 }
 
-}  // namespace xmetal::gpu::metal4
+}  // namespace xello::gpu::metal4

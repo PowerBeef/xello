@@ -1,15 +1,15 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/kernel/content_manager.h"
+#include "xello/kernel/content_manager.h"
 
-#include "xmetal/base/endian.h"
-#include "xmetal/base/logging.h"
-#include "xmetal/kernel/kernel_state.h"
-#include "xmetal/kernel/xam.h"
-#include "xmetal/kernel/xnotify_listener.h"
-#include "xmetal/vfs/host_path_device.h"
-#include "xmetal/vfs/stfs_container_device.h"
+#include "xello/base/endian.h"
+#include "xello/base/logging.h"
+#include "xello/kernel/kernel_state.h"
+#include "xello/kernel/xam.h"
+#include "xello/kernel/xnotify_listener.h"
+#include "xello/vfs/host_path_device.h"
+#include "xello/vfs/stfs_container_device.h"
 
 #include "xam_internal.h"
 
@@ -22,7 +22,7 @@
 #include <unordered_set>
 #include <utility>
 
-namespace xmetal::kernel::xam {
+namespace xello::kernel::xam {
 
 namespace {
 
@@ -157,9 +157,9 @@ OptionalSystemAssetsResult MountOptionalSystemAssets(
     }
   }
 
-  XMETAL_LOG_INFO(base::LogCategory::kKernel,
-                  "Mounted optional read-only system assets at sysassets: (font={}, pirs_packs={})",
-                  result.has_latin_font, result.mounted_pirs_packs);
+  XELLO_LOG_INFO(base::LogCategory::kKernel,
+                 "Mounted optional read-only system assets at sysassets: (font={}, pirs_packs={})",
+                 result.has_latin_font, result.mounted_pirs_packs);
   return result;
 }
 
@@ -243,8 +243,8 @@ bool ContentManager::SetContentRoot(std::filesystem::path content_root) {
   std::error_code ec;
   std::filesystem::create_directories(content_root, ec);
   if (ec) {
-    XMETAL_LOG_ERROR(base::LogCategory::kKernel, "Failed to create content_root '{}': {}",
-                     content_root.string(), ec.message());
+    XELLO_LOG_ERROR(base::LogCategory::kKernel, "Failed to create content_root '{}': {}",
+                    content_root.string(), ec.message());
     return false;
   }
 
@@ -402,8 +402,8 @@ std::size_t ContentManager::RegisterDlcSearchDirectory(const std::filesystem::pa
   }
 
   if (added > 0U) {
-    XMETAL_LOG_INFO(base::LogCategory::kKernel, "Discovered {} read-only STFS DLC/TU packs in '{}'",
-                    added, search_dir.string());
+    XELLO_LOG_INFO(base::LogCategory::kKernel, "Discovered {} read-only STFS DLC/TU packs in '{}'",
+                   added, search_dir.string());
   }
   return added;
 }
@@ -666,8 +666,8 @@ std::uint32_t ContentManager::CreateContent(std::uint32_t user_index, std::uint6
   if (vfs_ != nullptr && device_to_mount != nullptr) {
     const vfs::VfsStatus status = vfs_->MountDevice(mount_path, std::move(device_to_mount));
     if (status != vfs::VfsStatus::kSuccess) {
-      XMETAL_LOG_ERROR(base::LogCategory::kKernel, "Failed to mount content package '{}' -> {}: {}",
-                       norm_root, mount_path, vfs::ToString(status));
+      XELLO_LOG_ERROR(base::LogCategory::kKernel, "Failed to mount content package '{}' -> {}: {}",
+                      norm_root, mount_path, vfs::ToString(status));
       return x_error_function_failed;
     }
     (void)vfs_->RegisterSymbolicLink(symlink_name, mount_path);
@@ -897,4 +897,4 @@ std::optional<StorageDeviceInfo> ContentManager::GetDeviceInfo(std::uint32_t dev
   return std::nullopt;
 }
 
-}  // namespace xmetal::kernel::xam
+}  // namespace xello::kernel::xam

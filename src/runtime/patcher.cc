@@ -1,11 +1,11 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/runtime/patcher.h"
+#include "xello/runtime/patcher.h"
 
-#include "xmetal/memory/dirty_tracker.h"
-#include "xmetal/memory/memory.h"
-#include "xmetal/runtime/title_profile.h"
+#include "xello/memory/dirty_tracker.h"
+#include "xello/memory/memory.h"
+#include "xello/runtime/title_profile.h"
 
 #include <algorithm>
 #include <cctype>
@@ -19,7 +19,7 @@
 #include <toml++/toml.hpp>
 #include <utility>
 
-namespace xmetal::runtime {
+namespace xello::runtime {
 
 namespace {
 
@@ -228,7 +228,7 @@ bool ParseTypedDataArray(const toml::table& patch_table, std::string_view key, P
   return true;
 }
 
-bool ValidateAddressBounds(const xmetal::memory::Memory& memory, std::uint32_t address,
+bool ValidateAddressBounds(const xello::memory::Memory& memory, std::uint32_t address,
                            std::size_t byte_size, std::string& reason_out) {
   if (byte_size == 0U) {
     return true;
@@ -236,7 +236,7 @@ bool ValidateAddressBounds(const xmetal::memory::Memory& memory, std::uint32_t a
 
   const std::uint64_t start = address;
   const std::uint64_t end = start + byte_size;
-  if (end > xmetal::memory::virtual_address_space_size || end < start) {
+  if (end > xello::memory::virtual_address_space_size || end < start) {
     reason_out = "Patch range overflows 32-bit guest address space";
     return false;
   }
@@ -252,7 +252,7 @@ bool ValidateAddressBounds(const xmetal::memory::Memory& memory, std::uint32_t a
 
   const auto& shadow = memory.shadow_page_table();
   for (std::uint64_t page = first_page; page <= last_page;
-       page += xmetal::memory::guest_page_size_4k) {
+       page += xello::memory::guest_page_size_4k) {
     const auto page_addr = static_cast<std::uint32_t>(page);
     if (memory.LookupHeap(page_addr) != expected_heap) {
       reason_out = "Patch range crosses guest heap boundary or enters MMIO";
@@ -269,7 +269,7 @@ bool ValidateAddressBounds(const xmetal::memory::Memory& memory, std::uint32_t a
   return true;
 }
 
-void WritePatchEntryToMemory(xmetal::memory::Memory& memory, const PatchDataEntry& entry) {
+void WritePatchEntryToMemory(xello::memory::Memory& memory, const PatchDataEntry& entry) {
   const std::size_t byte_size = entry.ByteSize();
   if (byte_size == 0U) {
     return;
@@ -280,25 +280,25 @@ void WritePatchEntryToMemory(xmetal::memory::Memory& memory, const PatchDataEntr
   // Never call Protect() on physical mirrors (>= 0xA0000000), which are permanently RW.
   struct SavedPageAccess {
     std::uint32_t page_addr = 0U;
-    xmetal::memory::PageAccess original_access = xmetal::memory::PageAccess::kNoAccess;
+    xello::memory::PageAccess original_access = xello::memory::PageAccess::kNoAccess;
   };
   std::vector<SavedPageAccess> elevated_pages;
 
-  if (!xmetal::memory::Memory::IsPhysicalMirrorAddress(entry.address)) {
+  if (!xello::memory::Memory::IsPhysicalMirrorAddress(entry.address)) {
     const std::uint64_t first_page =
         static_cast<std::uint64_t>(entry.address) & ~static_cast<std::uint64_t>(0xFFFU);
     const std::uint64_t last_page = (static_cast<std::uint64_t>(entry.address) + byte_size - 1ULL) &
                                     ~static_cast<std::uint64_t>(0xFFFU);
     const auto& shadow = memory.shadow_page_table();
     for (std::uint64_t page = first_page; page <= last_page;
-         page += xmetal::memory::guest_page_size_4k) {
+         page += xello::memory::guest_page_size_4k) {
       const auto page_addr = static_cast<std::uint32_t>(page);
       const auto sp = shadow.LoadAddress(page_addr);
       if (!sp.IsWritable()) {
         const auto orig = sp.Access();
         const auto writable =
-            xmetal::memory::CombinePageAccess(orig, xmetal::memory::PageAccess::kWriteOnly);
-        if (memory.Protect(page_addr, xmetal::memory::guest_page_size_4k, writable)) {
+            xello::memory::CombinePageAccess(orig, xello::memory::PageAccess::kWriteOnly);
+        if (memory.Protect(page_addr, xello::memory::guest_page_size_4k, writable)) {
           elevated_pages.push_back(
               SavedPageAccess{.page_addr = page_addr, .original_access = orig});
         }
@@ -333,8 +333,7 @@ void WritePatchEntryToMemory(xmetal::memory::Memory& memory, const PatchDataEntr
   }
 
   for (const auto& saved : elevated_pages) {
-    (void)memory.Protect(saved.page_addr, xmetal::memory::guest_page_size_4k,
-                         saved.original_access);
+    (void)memory.Protect(saved.page_addr, xello::memory::guest_page_size_4k, saved.original_access);
   }
 }
 
@@ -598,7 +597,7 @@ PatchDirectoryLoadResult Patcher::LoadDirectory(const std::filesystem::path& pat
   return result;
 }
 
-PatchApplyResult Patcher::ApplyPatchesForTitle(xmetal::memory::Memory& memory,
+PatchApplyResult Patcher::ApplyPatchesForTitle(xello::memory::Memory& memory,
                                                std::uint32_t title_id,
                                                std::string_view module_hash) {
   PatchApplyResult result{};
@@ -662,4 +661,4 @@ void Patcher::Clear() {
   applied_bytes_count_ = 0U;
 }
 
-}  // namespace xmetal::runtime
+}  // namespace xello::runtime

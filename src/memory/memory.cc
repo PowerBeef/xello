@@ -1,7 +1,7 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/memory/memory.h"
+#include "xello/memory/memory.h"
 
 #include <algorithm>
 #include <cstring>
@@ -11,7 +11,7 @@
 #include <mach/vm_prot.h>
 #include <spdlog/spdlog.h>
 
-namespace xmetal::memory {
+namespace xello::memory {
 
 namespace {
 
@@ -44,7 +44,7 @@ bool Memory::Initialize(const MemoryConfig& config) {
   kern_return_t kr =
       ::mach_vm_allocate(mach_task_self(), &phys_addr, physical_ram_size, VM_FLAGS_ANYWHERE);
   if (kr != KERN_SUCCESS || phys_addr == 0U || (phys_addr % host_page_size_16k) != 0U) {
-    spdlog::error("xmetal-memory: failed to allocate 512 MiB physical backing (kr={})", kr);
+    spdlog::error("xello-memory: failed to allocate 512 MiB physical backing (kr={})", kr);
     if (phys_addr != 0U) {
       (void)::mach_vm_deallocate(mach_task_self(), phys_addr, physical_ram_size);
     }
@@ -57,7 +57,7 @@ bool Memory::Initialize(const MemoryConfig& config) {
   mach_vm_address_t va_addr = 0U;
   kr = ::mach_vm_allocate(mach_task_self(), &va_addr, virtual_reservation_size, VM_FLAGS_ANYWHERE);
   if (kr != KERN_SUCCESS || va_addr == 0U || (va_addr % host_page_size_16k) != 0U) {
-    spdlog::error("xmetal-memory: failed to reserve 4 GiB + 16 KiB virtual space (kr={})", kr);
+    spdlog::error("xello-memory: failed to reserve 4 GiB + 16 KiB virtual space (kr={})", kr);
     if (va_addr != 0U) {
       (void)::mach_vm_deallocate(mach_task_self(), va_addr, virtual_reservation_size);
     }
@@ -68,7 +68,7 @@ bool Memory::Initialize(const MemoryConfig& config) {
 
   kr = ::mach_vm_protect(mach_task_self(), va_addr, virtual_reservation_size, FALSE, VM_PROT_NONE);
   if (kr != KERN_SUCCESS) {
-    spdlog::error("xmetal-memory: failed to set VM_PROT_NONE on virtual reservation (kr={})", kr);
+    spdlog::error("xello-memory: failed to set VM_PROT_NONE on virtual reservation (kr={})", kr);
     Shutdown();
     return false;
   }
@@ -85,7 +85,7 @@ bool Memory::Initialize(const MemoryConfig& config) {
       MapPhysicalMirror(physical_mirror_4k_base, 0ULL, physical_ram_size) &&
       MapPhysicalMirror(virtual_address_space_size, 0ULL, virtual_guard_tail_size);
   if (!mirrors_ok) {
-    spdlog::error("xmetal-memory: failed to establish zero-copy mach_vm_remap physical mirrors");
+    spdlog::error("xello-memory: failed to establish zero-copy mach_vm_remap physical mirrors");
     Shutdown();
     return false;
   }
@@ -150,7 +150,7 @@ bool Memory::MapPhysicalMirror(std::uint64_t virtual_offset, std::uint64_t physi
       ::mach_vm_remap(mach_task_self(), &dst, size, 0U, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
                       mach_task_self(), src, FALSE, &cur_prot, &max_prot, VM_INHERIT_NONE);
   if (kr != KERN_SUCCESS || dst != expected_dst) {
-    spdlog::error("xmetal-memory: mach_vm_remap failed at offset=0x{:X} size=0x{:X} (kr={})",
+    spdlog::error("xello-memory: mach_vm_remap failed at offset=0x{:X} size=0x{:X} (kr={})",
                   virtual_offset, size, kr);
     return false;
   }
@@ -161,7 +161,7 @@ bool Memory::MapPhysicalMirror(std::uint64_t virtual_offset, std::uint64_t physi
   const auto max_mask = static_cast<unsigned>(max_prot);
   if ((cur_mask & required_prot) != required_prot || (max_mask & required_prot) != required_prot) {
     spdlog::error(
-        "xmetal-memory: mach_vm_remap prot mismatch at offset=0x{:X} (cur=0x{:X}, max=0x{:X})",
+        "xello-memory: mach_vm_remap prot mismatch at offset=0x{:X} (cur=0x{:X}, max=0x{:X})",
         virtual_offset, cur_mask, max_mask);
     return false;
   }
@@ -351,4 +351,4 @@ std::size_t Memory::TotalMetadataBytes() const noexcept {
   return total;
 }
 
-}  // namespace xmetal::memory
+}  // namespace xello::memory

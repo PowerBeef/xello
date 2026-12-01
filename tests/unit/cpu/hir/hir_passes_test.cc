@@ -1,9 +1,9 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/base/cvar.h"
-#include "xmetal/cpu/hir/hir_builder.h"
-#include "xmetal/cpu/hir/hir_pass.h"
+#include "xello/base/cvar.h"
+#include "xello/cpu/hir/hir_builder.h"
+#include "xello/cpu/hir/hir_pass.h"
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -13,7 +13,7 @@
 #include <unordered_map>
 #include <vector>
 
-using namespace xmetal::cpu::hir;
+using namespace xello::cpu::hir;
 
 namespace {
 
@@ -167,7 +167,7 @@ TEST_CASE("ContextPromotionPass promotes slots, eliminates dead stores, and hono
 
   SECTION("CVar cpu.store_all_context_values configures CompilerOptions::FromCVars") {
     RegisterHirCVars();
-    auto& reg = xmetal::base::CVarRegistry::Instance();
+    auto& reg = xello::base::CVarRegistry::Instance();
     CHECK(reg.Set<bool>("cpu.store_all_context_values", true));
     const CompilerOptions opts = CompilerOptions::FromCVars();
     CHECK(opts.store_all_context_values);
@@ -750,7 +750,7 @@ TEST_CASE("Full PassManager default pipeline validates after every pass and meet
   const double us_per_block = total_us / static_cast<double>(iterations * blocks_per_fn);
 
   INFO("HIR build+optimize+regalloc latency: " << us_per_block << " us/basic-block");
-#if defined(XMETAL_PROFILE) || defined(NDEBUG)
+#if defined(XELLO_PROFILE) || defined(NDEBUG)
   CHECK(us_per_block < 5.0);
 #else
   // Unoptimized Debug (-O0) build budget

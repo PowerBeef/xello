@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Copyright (c) 2026 X-Metal Contributors
+# Copyright (c) 2026 Xello Contributors
 # SPDX-License-Identifier: BSD-3-Clause
 #
-# Runs formatting and static analysis checks across X-Metal C++23 and Swift 6.4.2 sources.
+# Runs formatting and static analysis checks across Xello C++23 and Swift 6.4.2 sources.
 # Usage: ./scripts/lint.sh [--fix]
 
 set -euo pipefail

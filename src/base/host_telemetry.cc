@@ -1,13 +1,13 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/base/host_telemetry.h"
+#include "xello/base/host_telemetry.h"
 
 #include <cstring>
 #include <pthread.h>
 #include <sys/sysctl.h>
 
-namespace xmetal::base {
+namespace xello::base {
 
 namespace {
 
@@ -83,4 +83,4 @@ HostTelemetry QueryHostTelemetry() noexcept {
   return telemetry;
 }
 
-}  // namespace xmetal::base
+}  // namespace xello::base

@@ -1,4 +1,4 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
 import Foundation
@@ -8,19 +8,19 @@ nonisolated struct LibraryScanResult: Equatable, Sendable {
   let errors: [LibraryScanError]
 }
 
-nonisolated enum XMetalStoragePaths {
+nonisolated enum XelloStoragePaths {
   static var applicationSupportDirectory: URL {
     let base =
       FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
       ?? URL(fileURLWithPath: NSTemporaryDirectory())
-    return base.appendingPathComponent("X-Metal", isDirectory: true)
+    return base.appendingPathComponent("Xello", isDirectory: true)
   }
 
   static var cachesDirectory: URL {
     let base =
       FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
       ?? URL(fileURLWithPath: NSTemporaryDirectory())
-    return base.appendingPathComponent("X-Metal", isDirectory: true)
+    return base.appendingPathComponent("Xello", isDirectory: true)
   }
 
   static var userProfilesDirectory: URL {
@@ -40,7 +40,7 @@ nonisolated enum XMetalStoragePaths {
     environment: [String: String] = ProcessInfo.processInfo.environment
   ) -> String? {
     resolveSubdirectory(
-      envKey: "XMETAL_PROFILES_DIR",
+      envKey: "XELLO_PROFILES_DIR",
       folderName: "profiles",
       bundle: bundle,
       environment: environment
@@ -52,7 +52,7 @@ nonisolated enum XMetalStoragePaths {
     environment: [String: String] = ProcessInfo.processInfo.environment
   ) -> String? {
     resolveSubdirectory(
-      envKey: "XMETAL_PATCHES_DIR",
+      envKey: "XELLO_PATCHES_DIR",
       folderName: "patches",
       bundle: bundle,
       environment: environment
@@ -107,7 +107,7 @@ nonisolated enum XMetalStoragePaths {
   }
 }
 
-/// Read-only off-main @concurrent library scanner using XMetalBridge's C99 package inspector.
+/// Read-only off-main @concurrent library scanner using XelloBridge's C99 package inspector.
 nonisolated struct GameLibraryScanner: Sendable {
   private static let supportedFileExtensions: Set<String> = ["iso", "zar", "xex"]
   private static let maxScanDepth = 4
@@ -166,8 +166,8 @@ nonisolated struct GameLibraryScanner: Sendable {
     bundledProfilesDir: String?,
     userProfilesDir: String
   ) async -> GamePackageMetadata? {
-    XMetalEngineHandle.inspectGamePackage(path: path, profilesDir: userProfilesDir)
-      ?? XMetalEngineHandle.inspectGamePackage(path: path, profilesDir: bundledProfilesDir)
+    XelloEngineHandle.inspectGamePackage(path: path, profilesDir: userProfilesDir)
+      ?? XelloEngineHandle.inspectGamePackage(path: path, profilesDir: bundledProfilesDir)
   }
 
   private static func inspectCandidates(
@@ -181,8 +181,8 @@ nonisolated struct GameLibraryScanner: Sendable {
     for candidate in candidates {
       if Task.isCancelled { return ([:], []) }
       let meta =
-        XMetalEngineHandle.inspectGamePackage(path: candidate.path, profilesDir: userProfilesDir)
-        ?? XMetalEngineHandle.inspectGamePackage(
+        XelloEngineHandle.inspectGamePackage(path: candidate.path, profilesDir: userProfilesDir)
+        ?? XelloEngineHandle.inspectGamePackage(
           path: candidate.path,
           profilesDir: bundledProfilesDir
         )

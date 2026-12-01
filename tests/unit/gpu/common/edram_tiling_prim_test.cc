@@ -1,9 +1,9 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/gpu/common/edram_math.h"
-#include "xmetal/gpu/common/primitive_processor.h"
-#include "xmetal/gpu/common/texture_tiling.h"
+#include "xello/gpu/common/edram_math.h"
+#include "xello/gpu/common/primitive_processor.h"
+#include "xello/gpu/common/texture_tiling.h"
 
 #include <array>
 #include <bit>
@@ -19,7 +19,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace xmetal::gpu {
+namespace xello::gpu {
 namespace {
 
 template <typename T>
@@ -1011,4 +1011,4 @@ TEST_CASE("PrimitiveProcessor pass-through topologies, endian swap, restart rema
   }
 }
 
-}  // namespace xmetal::gpu
+}  // namespace xello::gpu

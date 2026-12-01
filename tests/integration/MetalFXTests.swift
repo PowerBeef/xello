@@ -1,4 +1,4 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
 import CoreGraphics
@@ -7,10 +7,10 @@ import Metal
 import MetalFX
 import QuartzCore
 import XCTest
-import XMetalBridge
+import XelloBridge
 import simd
 
-@testable import XMetalApp
+@testable import XelloApp
 
 nonisolated private struct PresentBlitParamsSwift {
   var outputMode: UInt32 = 3
@@ -236,7 +236,7 @@ nonisolated private enum MetalFXTestBuilders {
 
   static func makeArchiveTestLibraryDescriptor() -> MTL4LibraryDescriptor {
     let libDesc = MTL4LibraryDescriptor()
-    libDesc.name = "XMetal-ArchiveTestLib"
+    libDesc.name = "Xello-ArchiveTestLib"
     libDesc.source = """
       #include <metal_stdlib>
       using namespace metal;
@@ -348,7 +348,7 @@ nonisolated final class MetalFXTests: XCTestCase {
   func testMTL4ArchiveRoundTripSerializationAndWarmLookupUnder500Ms() throws {
     let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
     let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(
-      "xmetal_mtl4archive_\(UUID().uuidString)",
+      "xello_mtl4archive_\(UUID().uuidString)",
       isDirectory: true
     )
     try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
@@ -364,7 +364,7 @@ nonisolated final class MetalFXTests: XCTestCase {
     let coldCompiler = try device.makeCompiler(descriptor: coldDesc)
     let libDesc = MetalFXTestBuilders.makeArchiveTestLibraryDescriptor()
     let coldLib = try coldCompiler.makeLibrary(descriptor: libDesc)
-    let psoLabel = "XMetal-ArchiveRoundTrip-PSO"
+    let psoLabel = "Xello-ArchiveRoundTrip-PSO"
     let coldPso = MetalFXTestBuilders.makeRenderPsoDesc(
       library: coldLib,
       vsName: "archive_vs",
@@ -536,7 +536,7 @@ nonisolated final class MetalFXTests: XCTestCase {
       library: library,
       vsName: "present_edr_vertex",
       fsName: "present_edr_fragment",
-      label: "XMetal-PresentEDR-Test"
+      label: "Xello-PresentEDR-Test"
     )
     let pso = try harness.compiler.makeRenderPipelineState(descriptor: psoDesc)
     let srcTex = try harness.makeTex(.rgba16Float, 16, 16, .shaderRead)
@@ -569,29 +569,29 @@ nonisolated final class MetalFXTests: XCTestCase {
   }
 
   private func verifyPhase8BridgeRoundTrip(device: any MTLDevice, layer: CAMetalLayer) throws {
-    let engine = try XCTUnwrap(xmetal_engine_create())
-    defer { xmetal_engine_destroy(engine) }
+    let engine = try XCTUnwrap(xello_engine_create())
+    defer { xello_engine_destroy(engine) }
 
-    var perf = XMetalPerformanceTelemetry()
-    XCTAssertEqual(xmetal_engine_get_performance_telemetry(engine, &perf), 0)
+    var perf = XelloPerformanceTelemetry()
+    XCTAssertEqual(xello_engine_get_performance_telemetry(engine, &perf), 0)
     XCTAssertEqual(perf.aot_enabled, 1)
     XCTAssertEqual(perf.aot_gameplay_wx_toggles, 0)
     if device.supportsFamily(.apple10) {
       XCTAssertEqual(perf.supports_neural_accelerators, 1)
     }
 
-    XCTAssertEqual(xmetal_engine_set_upscaler_mode(engine, XMETAL_UPSCALER_MODE_TEMPORAL), 0)
-    XCTAssertEqual(xmetal_engine_set_frame_interpolation(engine, 1), 0)
-    XCTAssertEqual(xmetal_engine_set_hdr_edr(engine, 1), 0)
-    XCTAssertEqual(xmetal_engine_set_target_fps(engine, 120), 0)
+    XCTAssertEqual(xello_engine_set_upscaler_mode(engine, XELLO_UPSCALER_MODE_TEMPORAL), 0)
+    XCTAssertEqual(xello_engine_set_frame_interpolation(engine, 1), 0)
+    XCTAssertEqual(xello_engine_set_hdr_edr(engine, 1), 0)
+    XCTAssertEqual(xello_engine_set_target_fps(engine, 120), 0)
     let rawLayer = Unmanaged.passUnretained(layer).toOpaque()
-    XCTAssertEqual(xmetal_engine_attach_metal_layer(engine, rawLayer), 0)
-    XCTAssertEqual(xmetal_engine_get_performance_telemetry(engine, &perf), 0)
-    XCTAssertEqual(perf.upscaler_mode, UInt8(XMETAL_UPSCALER_MODE_TEMPORAL.rawValue))
+    XCTAssertEqual(xello_engine_attach_metal_layer(engine, rawLayer), 0)
+    XCTAssertEqual(xello_engine_get_performance_telemetry(engine, &perf), 0)
+    XCTAssertEqual(perf.upscaler_mode, UInt8(XELLO_UPSCALER_MODE_TEMPORAL.rawValue))
     XCTAssertEqual(perf.frame_interpolation_enabled, 1)
     XCTAssertEqual(perf.hdr_edr_enabled, 1)
     XCTAssertEqual(perf.target_fps, 120)
     XCTAssertEqual(perf.layer_attached, 1)
-    XCTAssertEqual(xmetal_engine_detach_metal_layer(engine), 0)
+    XCTAssertEqual(xello_engine_detach_metal_layer(engine), 0)
   }
 }

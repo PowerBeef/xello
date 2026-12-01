@@ -1,7 +1,7 @@
-# Copyright (c) 2026 X-Metal Contributors
+# Copyright (c) 2026 Xello Contributors
 # SPDX-License-Identifier: BSD-3-Clause
 
-xmetal_add_library(xmetal-cpu-ppc
+xello_add_library(xello-cpu-ppc
   SOURCES
     module_info.cc
     ppc_cfg.cc
@@ -15,15 +15,15 @@ xmetal_add_library(xmetal-cpu-ppc
     ppc_fpscr.cc
     ppc_frontend.cc
   HEADERS
-    ${PROJECT_SOURCE_DIR}/include/xmetal/cpu/ppc/module_info.h
-    ${PROJECT_SOURCE_DIR}/include/xmetal/cpu/ppc/ppc_cfg.h
-    ${PROJECT_SOURCE_DIR}/include/xmetal/cpu/ppc/ppc_context.h
-    ${PROJECT_SOURCE_DIR}/include/xmetal/cpu/ppc/ppc_decoder.h
-    ${PROJECT_SOURCE_DIR}/include/xmetal/cpu/ppc/ppc_fpscr.h
-    ${PROJECT_SOURCE_DIR}/include/xmetal/cpu/ppc/ppc_frontend.h
-    ${PROJECT_SOURCE_DIR}/include/xmetal/cpu/ppc/ppc_opcode.h
+    ${PROJECT_SOURCE_DIR}/include/xello/cpu/ppc/module_info.h
+    ${PROJECT_SOURCE_DIR}/include/xello/cpu/ppc/ppc_cfg.h
+    ${PROJECT_SOURCE_DIR}/include/xello/cpu/ppc/ppc_context.h
+    ${PROJECT_SOURCE_DIR}/include/xello/cpu/ppc/ppc_decoder.h
+    ${PROJECT_SOURCE_DIR}/include/xello/cpu/ppc/ppc_fpscr.h
+    ${PROJECT_SOURCE_DIR}/include/xello/cpu/ppc/ppc_frontend.h
+    ${PROJECT_SOURCE_DIR}/include/xello/cpu/ppc/ppc_opcode.h
   PUBLIC_DEPS
-    xmetal::base
-    xmetal::memory
-    xmetal::cpu-hir
+    xello::base
+    xello::memory
+    xello::cpu-hir
 )

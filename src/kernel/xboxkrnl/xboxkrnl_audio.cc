@@ -1,13 +1,13 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/apu/audio_system.h"
-#include "xmetal/apu/xma_context.h"
-#include "xmetal/apu/xma_decoder.h"
-#include "xmetal/base/logging.h"
-#include "xmetal/kernel/hle_abi.h"
-#include "xmetal/kernel/xboxkrnl.h"
-#include "xmetal/memory/memory.h"
+#include "xello/apu/audio_system.h"
+#include "xello/apu/xma_context.h"
+#include "xello/apu/xma_decoder.h"
+#include "xello/base/logging.h"
+#include "xello/kernel/hle_abi.h"
+#include "xello/kernel/xboxkrnl.h"
+#include "xello/memory/memory.h"
 
 #include "xboxkrnl_internal.h"
 
@@ -18,7 +18,7 @@
 #include <mutex>
 #include <optional>
 
-namespace xmetal::kernel::xboxkrnl {
+namespace xello::kernel::xboxkrnl {
 
 namespace {
 
@@ -916,4 +916,4 @@ void XAudioGetDuckerHoldTime(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   ReturnStatus(ctx, x_status_success);
 }
 
-}  // namespace xmetal::kernel::xboxkrnl
+}  // namespace xello::kernel::xboxkrnl

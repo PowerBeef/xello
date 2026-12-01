@@ -1,18 +1,18 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/cpu/aot/aot_cache_manager.h"
+#include "xello/cpu/aot/aot_cache_manager.h"
 
-#include "xmetal/base/cvar.h"
-#include "xmetal/base/logging.h"
-#include "xmetal/base/threading.h"
+#include "xello/base/cvar.h"
+#include "xello/base/logging.h"
+#include "xello/base/threading.h"
 
 #include <algorithm>
 #include <cstdio>
 #include <pthread/qos.h>
 #include <ranges>
 
-namespace xmetal::cpu::aot {
+namespace xello::cpu::aot {
 
 namespace {
 
@@ -27,7 +27,7 @@ void RegisterAotCVars() {
   if (!registry.Find(k_cvar_aot_enabled).has_value()) {
     (void)registry.Register<bool>(
         "cpu", "aot_enabled", true,
-        "Enable Tier-2 Efficiency-core background persistent AOT cache (.xmaot).");
+        "Enable Tier-2 Efficiency-core background persistent AOT cache (.xlaot).");
   }
   if (!registry.Find(k_cvar_aot_hot_threshold).has_value()) {
     (void)registry.Register<std::uint64_t>(
@@ -37,7 +37,7 @@ void RegisterAotCVars() {
   if (!registry.Find(k_cvar_aot_cache_dir).has_value()) {
     (void)registry.Register<std::string>(
         "cpu", "aot_cache_dir", std::string{},
-        "Override directory for .xmaot persistent cache files (empty uses ~/Library/Caches).");
+        "Override directory for .xlaot persistent cache files (empty uses ~/Library/Caches).");
   }
 }
 
@@ -63,7 +63,7 @@ AotCacheManager::~AotCacheManager() {
   try {
     Shutdown();
   } catch (...) {
-    (void)std::fputs("xmetal: unexpected exception during AotCacheManager::~AotCacheManager\n",
+    (void)std::fputs("xello: unexpected exception during AotCacheManager::~AotCacheManager\n",
                      stderr);
   }
 }
@@ -73,8 +73,8 @@ bool AotCacheManager::Initialize(a64::A64Backend* backend, const AotCacheConfig&
     return true;
   }
   if (backend == nullptr || !backend->IsInitialized()) {
-    XMETAL_LOG_ERROR(base::LogCategory::kJit,
-                     "AotCacheManager::Initialize requires an initialized A64Backend");
+    XELLO_LOG_ERROR(base::LogCategory::kJit,
+                    "AotCacheManager::Initialize requires an initialized A64Backend");
     return false;
   }
 
@@ -112,7 +112,7 @@ bool AotCacheManager::Initialize(a64::A64Backend* backend, const AotCacheConfig&
       compile_queue_.clear();
     }
     worker_qos_class_.store(QOS_CLASS_UNSPECIFIED, std::memory_order_relaxed);
-    worker_thread_ = base::SpawnThread(base::ThreadRole::kBackgroundCompiler, "xmetal.aot.worker",
+    worker_thread_ = base::SpawnThread(base::ThreadRole::kBackgroundCompiler, "xello.aot.worker",
                                        [this]() { WorkerLoop(); });
   }
 
@@ -143,9 +143,9 @@ void AotCacheManager::Shutdown() {
     if (should_flush) {
       const AotFormatStatus st = FlushCacheToDisk();
       if (st != AotFormatStatus::kOk) {
-        XMETAL_LOG_WARN(base::LogCategory::kJit,
-                        "AotCacheManager::Shutdown flush to '{}' returned {}",
-                        active_cache_path_.string(), AotFormatStatusName(st));
+        XELLO_LOG_WARN(base::LogCategory::kJit,
+                       "AotCacheManager::Shutdown flush to '{}' returned {}",
+                       active_cache_path_.string(), AotFormatStatusName(st));
       }
     }
   }
@@ -436,4 +436,4 @@ void AotCacheManager::WorkerLoop() {
   }
 }
 
-}  // namespace xmetal::cpu::aot
+}  // namespace xello::cpu::aot

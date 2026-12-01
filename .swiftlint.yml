@@ -9,7 +9,7 @@ excluded:
   - games
   - SystemUpdate
   - .local-baselines
-  - X-Metal.xcodeproj
+  - Xello.xcodeproj
 
 analyzer_rules:
   - unused_declaration

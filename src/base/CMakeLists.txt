@@ -1,7 +1,7 @@
-# Copyright (c) 2026 X-Metal Contributors
+# Copyright (c) 2026 Xello Contributors
 # SPDX-License-Identifier: BSD-3-Clause
 
-xmetal_add_library(xmetal-base
+xello_add_library(xello-base
   SOURCES
     clock.cc
     cvar.cc
@@ -10,16 +10,16 @@ xmetal_add_library(xmetal-base
     threading.cc
     version.cc
   HEADERS
-    ${PROJECT_SOURCE_DIR}/include/xmetal/base/bit_ops.h
-    ${PROJECT_SOURCE_DIR}/include/xmetal/base/clock.h
-    ${PROJECT_SOURCE_DIR}/include/xmetal/base/crc32.h
-    ${PROJECT_SOURCE_DIR}/include/xmetal/base/cvar.h
-    ${PROJECT_SOURCE_DIR}/include/xmetal/base/endian.h
-    ${PROJECT_SOURCE_DIR}/include/xmetal/base/host_telemetry.h
-    ${PROJECT_SOURCE_DIR}/include/xmetal/base/logging.h
-    ${PROJECT_SOURCE_DIR}/include/xmetal/base/profiling.h
-    ${PROJECT_SOURCE_DIR}/include/xmetal/base/threading.h
-    ${PROJECT_SOURCE_DIR}/include/xmetal/base/version.h
+    ${PROJECT_SOURCE_DIR}/include/xello/base/bit_ops.h
+    ${PROJECT_SOURCE_DIR}/include/xello/base/clock.h
+    ${PROJECT_SOURCE_DIR}/include/xello/base/crc32.h
+    ${PROJECT_SOURCE_DIR}/include/xello/base/cvar.h
+    ${PROJECT_SOURCE_DIR}/include/xello/base/endian.h
+    ${PROJECT_SOURCE_DIR}/include/xello/base/host_telemetry.h
+    ${PROJECT_SOURCE_DIR}/include/xello/base/logging.h
+    ${PROJECT_SOURCE_DIR}/include/xello/base/profiling.h
+    ${PROJECT_SOURCE_DIR}/include/xello/base/threading.h
+    ${PROJECT_SOURCE_DIR}/include/xello/base/version.h
   PUBLIC_DEPS
     spdlog::spdlog
     tomlplusplus::tomlplusplus

@@ -1,5 +1,0 @@
-module XMetalBridge {
-  header "xmetal_bridge_types.h"
-  header "xmetal_bridge.h"
-  export *
-}

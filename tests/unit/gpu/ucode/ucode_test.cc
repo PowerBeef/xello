@@ -1,21 +1,21 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/gpu/ucode/ucode.h"
+#include "xello/gpu/ucode/ucode.h"
 
-#include "xmetal/base/cvar.h"
-#include "xmetal/base/endian.h"
-#include "xmetal/gpu/ucode/module_info.h"
-#include "xmetal/gpu/ucode/msl4_emitter.h"
-#include "xmetal/gpu/ucode/ucode_analyzer.h"
-#include "xmetal/gpu/ucode/ucode_decoder.h"
-#include "xmetal/gpu/ucode/ucode_ir.h"
-#include "xmetal/kernel/xex_module.h"
-#include "xmetal/memory/memory.h"
-#include "xmetal/runtime/patcher.h"
-#include "xmetal/runtime/title_profile.h"
-#include "xmetal/vfs/disc_image_device.h"
-#include "xmetal/vfs/virtual_file_system.h"
+#include "xello/base/cvar.h"
+#include "xello/base/endian.h"
+#include "xello/gpu/ucode/module_info.h"
+#include "xello/gpu/ucode/msl4_emitter.h"
+#include "xello/gpu/ucode/ucode_analyzer.h"
+#include "xello/gpu/ucode/ucode_decoder.h"
+#include "xello/gpu/ucode/ucode_ir.h"
+#include "xello/kernel/xex_module.h"
+#include "xello/memory/memory.h"
+#include "xello/runtime/patcher.h"
+#include "xello/runtime/title_profile.h"
+#include "xello/vfs/disc_image_device.h"
+#include "xello/vfs/virtual_file_system.h"
 
 #include <array>
 #include <catch2/catch_test_macros.hpp>
@@ -28,7 +28,7 @@
 #include <string>
 #include <vector>
 
-namespace xmetal::gpu::ucode {
+namespace xello::gpu::ucode {
 namespace {
 
 // Helper builder assembling bit-exact Xenos microcode dwords from CF + clause instructions.
@@ -137,26 +137,26 @@ std::vector<std::uint8_t> BuildD3d9ShaderContainer(ShaderType type,
   if (add_literal_prefix) {
     shader_desc_offset = static_cast<std::uint32_t>(virt.size());
     virt.resize(virt.size() + 8U, 0U);
-    xmetal::base::StoreBigEndian<std::uint32_t>(virt.data() + shader_desc_offset,
-                                                literal_prefix_bytes);
-    xmetal::base::StoreBigEndian<std::uint32_t>(virt.data() + shader_desc_offset + 4U, ucode_bytes);
+    xello::base::StoreBigEndian<std::uint32_t>(virt.data() + shader_desc_offset,
+                                               literal_prefix_bytes);
+    xello::base::StoreBigEndian<std::uint32_t>(virt.data() + shader_desc_offset + 4U, ucode_bytes);
   }
 
   const auto virtual_size = static_cast<std::uint32_t>(virt.size());
-  xmetal::base::StoreBigEndian<std::uint32_t>(virt.data() + 0x00U, magic);
-  xmetal::base::StoreBigEndian<std::uint32_t>(virt.data() + 0x04U, virtual_size);
-  xmetal::base::StoreBigEndian<std::uint32_t>(virt.data() + 0x08U, physical_size);
-  xmetal::base::StoreBigEndian<std::uint32_t>(virt.data() + 0x0CU, debug_offset);
-  xmetal::base::StoreBigEndian<std::uint32_t>(virt.data() + 0x18U, shader_desc_offset);
+  xello::base::StoreBigEndian<std::uint32_t>(virt.data() + 0x00U, magic);
+  xello::base::StoreBigEndian<std::uint32_t>(virt.data() + 0x04U, virtual_size);
+  xello::base::StoreBigEndian<std::uint32_t>(virt.data() + 0x08U, physical_size);
+  xello::base::StoreBigEndian<std::uint32_t>(virt.data() + 0x0CU, debug_offset);
+  xello::base::StoreBigEndian<std::uint32_t>(virt.data() + 0x18U, shader_desc_offset);
 
   std::vector<std::uint8_t> blob = std::move(virt);
   blob.resize(static_cast<std::size_t>(virtual_size) + static_cast<std::size_t>(physical_size), 0U);
   std::uint8_t* ucode_dst = blob.data() + virtual_size + literal_prefix_bytes;
   for (std::size_t i = 0U; i < ucode_dwords.size(); ++i) {
     if (big_endian_ucode) {
-      xmetal::base::StoreBigEndian<std::uint32_t>(ucode_dst + i * 4U, ucode_dwords[i]);
+      xello::base::StoreBigEndian<std::uint32_t>(ucode_dst + i * 4U, ucode_dwords[i]);
     } else {
-      xmetal::base::StoreLittleEndian<std::uint32_t>(ucode_dst + i * 4U, ucode_dwords[i]);
+      xello::base::StoreLittleEndian<std::uint32_t>(ucode_dst + i * 4U, ucode_dwords[i]);
     }
   }
   return blob;
@@ -164,8 +164,8 @@ std::vector<std::uint8_t> BuildD3d9ShaderContainer(ShaderType type,
 
 }  // namespace
 
-TEST_CASE("ModuleName reports xmetal-gpu-ucode", "[gpu][ucode]") {
-  CHECK(ModuleName() == "xmetal-gpu-ucode");
+TEST_CASE("ModuleName reports xello-gpu-ucode", "[gpu][ucode]") {
+  CHECK(ModuleName() == "xello-gpu-ucode");
 }
 
 TEST_CASE("Xenos ISA bit-exact encode/decode round-trips across CF, ALU, VFetch, TFetch",
@@ -509,9 +509,9 @@ TEST_CASE("Xenos ISA bit-exact encode/decode round-trips across CF, ALU, VFetch,
     std::vector<std::uint8_t> be_bytes(host_dwords.size() * 4U);
     std::vector<std::uint8_t> le_bytes(host_dwords.size() * 4U);
     for (std::size_t i = 0U; i < host_dwords.size(); ++i) {
-      be_dwords[i] = xmetal::base::ByteSwap(host_dwords[i]);
-      xmetal::base::StoreBigEndian<std::uint32_t>(be_bytes.data() + i * 4U, host_dwords[i]);
-      xmetal::base::StoreLittleEndian<std::uint32_t>(le_bytes.data() + i * 4U, host_dwords[i]);
+      be_dwords[i] = xello::base::ByteSwap(host_dwords[i]);
+      xello::base::StoreBigEndian<std::uint32_t>(be_bytes.data() + i * 4U, host_dwords[i]);
+      xello::base::StoreLittleEndian<std::uint32_t>(le_bytes.data() + i * 4U, host_dwords[i]);
     }
     const DecodeResult swapped =
         DecodeShader(be_dwords, ShaderType::kPixel, DecodeOptions{.swap_big_endian = true});
@@ -672,11 +672,11 @@ TEST_CASE("Golden Test 1: Passthrough textured/colored 3D vertex shader (vfetch_
 
   // Verify canonical Metal 4.1 bindless layout & invariant position.
   CHECK(compiled.entry_point_name == "xenos_vs_main");
-  CHECK(compiled.msl_source.find("constant XMetalSystemConstants& sys [[buffer(0)]]") !=
+  CHECK(compiled.msl_source.find("constant XelloSystemConstants& sys [[buffer(0)]]") !=
         std::string::npos);
   CHECK(compiled.msl_source.find("constant float4* float_consts [[buffer(1)]]") !=
         std::string::npos);
-  CHECK(compiled.msl_source.find("constant XMetalFetchConstants& fetch_consts [[buffer(2)]]") !=
+  CHECK(compiled.msl_source.find("constant XelloFetchConstants& fetch_consts [[buffer(2)]]") !=
         std::string::npos);
   CHECK(compiled.msl_source.find("device const uint* guest_ram [[buffer(3)]]") !=
         std::string::npos);
@@ -1889,8 +1889,8 @@ TEST_CASE("D3D9 Xbox 360 shader container parser (0x102A1100 / 0x102A1101) & gue
   // Embed both containers inside a simulated guest memory buffer surrounded by noise + fake magic.
   std::vector<std::uint8_t> guest_mem(64U, 0xAAU);
   // Insert a bogus magic header with absurd sizes to confirm false positives are rejected.
-  xmetal::base::StoreBigEndian<std::uint32_t>(guest_mem.data() + 16U, shader_container_magic_pixel);
-  xmetal::base::StoreBigEndian<std::uint32_t>(guest_mem.data() + 20U, 0xFFFFFFFFU);
+  xello::base::StoreBigEndian<std::uint32_t>(guest_mem.data() + 16U, shader_container_magic_pixel);
+  xello::base::StoreBigEndian<std::uint32_t>(guest_mem.data() + 20U, 0xFFFFFFFFU);
 
   const std::uint32_t vs_offset = static_cast<std::uint32_t>(guest_mem.size());
   guest_mem.insert(guest_mem.end(), vs_blob.begin(), vs_blob.end());
@@ -2377,15 +2377,15 @@ TEST_CASE("Phase 5: Apple Silicon Programmable Blending ([[color(n)]]) for 7e3, 
 
 TEST_CASE("Optional live games/ retail Xenos shader extraction & MSL 4.1 sweep",
           "[gpu][ucode][live]") {
-  const char* games_dir_env = std::getenv("XMETAL_LIVE_GAMES_DIR");
+  const char* games_dir_env = std::getenv("XELLO_LIVE_GAMES_DIR");
   if (games_dir_env == nullptr || games_dir_env[0] == '\0') {
-    SUCCEED("XMETAL_LIVE_GAMES_DIR not set; skipping optional live retail shader sweep.");
+    SUCCEED("XELLO_LIVE_GAMES_DIR not set; skipping optional live retail shader sweep.");
     return;
   }
 
   const std::filesystem::path games_dir(games_dir_env);
   if (!std::filesystem::exists(games_dir)) {
-    SUCCEED("XMETAL_LIVE_GAMES_DIR does not exist; skipping optional live retail shader sweep.");
+    SUCCEED("XELLO_LIVE_GAMES_DIR does not exist; skipping optional live retail shader sweep.");
     return;
   }
 
@@ -2399,25 +2399,25 @@ TEST_CASE("Optional live games/ retail Xenos shader extraction & MSL 4.1 sweep",
     }
     ++total_isos_probed;
 
-    auto disc = std::make_unique<xmetal::vfs::DiscImageDevice>("/Device/Cdrom0", entry.path());
-    if (disc->Mount() != xmetal::vfs::VfsStatus::kSuccess) {
+    auto disc = std::make_unique<xello::vfs::DiscImageDevice>("/Device/Cdrom0", entry.path());
+    if (disc->Mount() != xello::vfs::VfsStatus::kSuccess) {
       continue;
     }
 
-    xmetal::vfs::VfsEntry* xex_entry = disc->ResolvePath("default.xex");
+    xello::vfs::VfsEntry* xex_entry = disc->ResolvePath("default.xex");
     if (xex_entry == nullptr) {
       continue;
     }
     std::vector<std::byte> xex_bytes;
-    if (xex_entry->ReadAll(&xex_bytes) != xmetal::vfs::VfsStatus::kSuccess) {
+    if (xex_entry->ReadAll(&xex_bytes) != xello::vfs::VfsStatus::kSuccess) {
       continue;
     }
 
-    xmetal::memory::Memory mem;
+    xello::memory::Memory mem;
     if (!mem.Initialize()) {
       continue;
     }
-    xmetal::kernel::XexModule xex;
+    xello::kernel::XexModule xex;
     const auto load_res = xex.LoadFromBuffer("default.xex", xex_bytes, &mem);
     if (!load_res.ok()) {
       continue;
@@ -2799,8 +2799,9 @@ TEST_CASE("Phase 7: Zero-copy UMA memexport analysis, stream descriptors & MSL 4
     CHECK(cs_res.msl_source.find("device uint* guest_ram [[buffer(3)]]") != std::string::npos);
     CHECK(cs_res.msl_source.find("[[position") == std::string::npos);
 
-    // Rasterization-disabled render-pass VS memexport mode (Apple M6 AGXMetalG18G requires
-    // `vertex void` whenever rasterizationEnabled == NO, with zero writable-resource warnings).
+    // Rasterization-disabled render-pass VS memexport mode (Apple M6 PROTECT_AGXELLO_UG18G
+    // requires `vertex void` whenever rasterizationEnabled == NO, with zero writable-resource
+    // warnings).
     MslEmitOptions void_vs_opts{};
     void_vs_opts.rasterization_disabled_memexport = true;
     const CompiledShader void_vs = CompileUcodeToMsl4(dwords, ShaderType::kVertex, void_vs_opts);
@@ -3069,8 +3070,8 @@ TEST_CASE("Phase 7: Tessellation domain-evaluation mode & Tier-B ROV fragment mo
     CHECK_FALSE(dom.is_compute_memexport);
     CHECK(dom.entry_point_name == "xenos_domain_eval");
     CHECK(dom.memexport_info.active);
-    CHECK(dom.msl_source.find("struct XMetalDomainVertexOut {") != std::string::npos);
-    CHECK(dom.msl_source.find("inline XMetalDomainVertexOut xenos_domain_eval(") !=
+    CHECK(dom.msl_source.find("struct XelloDomainVertexOut {") != std::string::npos);
+    CHECK(dom.msl_source.find("inline XelloDomainVertexOut xenos_domain_eval(") !=
           std::string::npos);
     CHECK(dom.msl_source.find("uint patch_index,") != std::string::npos);
     CHECK(dom.msl_source.find("float3 domain_uvw,") != std::string::npos);
@@ -3090,7 +3091,7 @@ TEST_CASE("Phase 7: Tessellation domain-evaluation mode & Tier-B ROV fragment mo
     REQUIRE(dom_cs.ok);
     CHECK(dom_cs.is_tessellation_domain);
     CHECK(dom_cs.is_compute_memexport);
-    CHECK(dom_cs.msl_source.find("inline XMetalDomainVertexOut xenos_domain_eval(") !=
+    CHECK(dom_cs.msl_source.find("inline XelloDomainVertexOut xenos_domain_eval(") !=
           std::string::npos);
     CHECK(dom_cs.msl_source.find("kernel void tess_memexport_kernel(") != std::string::npos);
     CHECK(dom_cs.msl_source.find("(void)xenos_domain_eval(patch_index,") != std::string::npos);
@@ -3179,12 +3180,12 @@ TEST_CASE("Phase 7: Tessellation domain-evaluation mode & Tier-B ROV fragment mo
     CHECK(rov.programmable_blend_rt_mask == 0U);
     CHECK(rov.msl_source.find("fragment void xenos_ps_rov_main(") != std::string::npos);
     CHECK(rov.msl_source.find("uint sample_mask_in [[sample_mask]],") != std::string::npos);
-    CHECK(rov.msl_source.find("constant XMetalRovOmParams& rov_params [[buffer(4)]],") !=
+    CHECK(rov.msl_source.find("constant XelloRovOmParams& rov_params [[buffer(4)]],") !=
           std::string::npos);
     CHECK(
         rov.msl_source.find("device uint* edram_rov_buffer [[buffer(5), raster_order_group(0)]]") !=
         std::string::npos);
-    CHECK(rov.msl_source.find("XMETAL_ROV_OM_HELPER_DEFINED") != std::string::npos);
+    CHECK(rov.msl_source.find("XELLO_ROV_OM_HELPER_DEFINED") != std::string::npos);
     CHECK(rov.msl_source.find("xenos_rov_edram_om_commit(") != std::string::npos);
     CHECK(rov.msl_source.find("out.color_written_mask |= 1u;") != std::string::npos);
     CHECK(rov.msl_source.find("out.color_written_mask |= 8u;") != std::string::npos);
@@ -3232,8 +3233,8 @@ TEST_CASE("Phase 7: AAA TitleID profiles/ & patches/ database validation",
   };
 
   for (const std::uint32_t tid : expected_title_ids) {
-    const auto loaded = xmetal::runtime::TitleProfile::LoadForTitle(profiles_dir, tid);
-    INFO("Profile TitleID: " << xmetal::runtime::TitleProfile::FormatTitleId(tid)
+    const auto loaded = xello::runtime::TitleProfile::LoadForTitle(profiles_dir, tid);
+    INFO("Profile TitleID: " << xello::runtime::TitleProfile::FormatTitleId(tid)
                              << " error: " << loaded.error_message);
     REQUIRE(loaded.ok);
     CHECK(loaded.profile.title_id == tid);
@@ -3248,20 +3249,20 @@ TEST_CASE("Phase 7: AAA TitleID profiles/ & patches/ database validation",
     }
     ++toml_count;
 
-    const auto loaded = xmetal::runtime::TitleProfile::LoadFromFile(entry.path());
+    const auto loaded = xello::runtime::TitleProfile::LoadFromFile(entry.path());
     INFO("Validating profile file: " << entry.path().string()
                                      << " error: " << loaded.error_message);
     REQUIRE(loaded.ok);
     CHECK(loaded.profile.title_id != 0U);
     CHECK_FALSE(loaded.profile.title_name.empty());
 
-    const auto stem_tid = xmetal::runtime::TitleProfile::ParseTitleId(entry.path().stem().string());
+    const auto stem_tid = xello::runtime::TitleProfile::ParseTitleId(entry.path().stem().string());
     REQUIRE(stem_tid.has_value());
     CHECK(*stem_tid == loaded.profile.title_id);
 
-    // Apply every profile against a CVarRegistry seeded with all canonical X-Metal CVars and
+    // Apply every profile against a CVarRegistry seeded with all canonical Xello CVars and
     // verify zero unknown/pending CVars and valid CVar types.
-    xmetal::base::CVarRegistry reg;
+    xello::base::CVarRegistry reg;
     auto edram_mode = reg.Register<std::string>("gpu", "edram_mode", std::string("auto"));
     (void)reg.Register<std::string>("gpu", "readback_mode", std::string("auto"));
     (void)reg.Register<std::string>("gpu", "metalfx_mode", std::string("auto"));
@@ -3291,7 +3292,7 @@ TEST_CASE("Phase 7: AAA TitleID profiles/ & patches/ database validation",
 
   // Validate patches/ directory (README.md + declarative example_homebrew.patch.toml).
   REQUIRE(std::filesystem::exists(patches_dir / "README.md"));
-  xmetal::runtime::Patcher patcher;
+  xello::runtime::Patcher patcher;
   const auto patch_dir_res = patcher.LoadDirectory(patches_dir);
   REQUIRE(patch_dir_res.ok);
   CHECK(patch_dir_res.files_failed == 0U);
@@ -3304,4 +3305,4 @@ TEST_CASE("Phase 7: AAA TitleID profiles/ & patches/ database validation",
   }
 }
 
-}  // namespace xmetal::gpu::ucode
+}  // namespace xello::gpu::ucode

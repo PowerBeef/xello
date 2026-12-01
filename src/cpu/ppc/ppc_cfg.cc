@@ -1,9 +1,9 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/cpu/ppc/ppc_cfg.h"
+#include "xello/cpu/ppc/ppc_cfg.h"
 
-#include "xmetal/cpu/ppc/ppc_decoder.h"
+#include "xello/cpu/ppc/ppc_decoder.h"
 
 #include <algorithm>
 #include <array>
@@ -16,7 +16,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace xmetal::cpu::ppc {
+namespace xello::cpu::ppc {
 
 namespace {
 
@@ -650,4 +650,4 @@ PpcFunctionCfg ScanFunction(const memory::Memory& memory, std::uint32_t start_ad
   return cfg;
 }
 
-}  // namespace xmetal::cpu::ppc
+}  // namespace xello::cpu::ppc

@@ -1,16 +1,16 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
 import Foundation
 import Observation
 import QuartzCore
 
-/// Central @MainActor observable coordinator owning the ~Copyable XMetalEngineHandle,
+/// Central @MainActor observable coordinator owning the ~Copyable XelloEngineHandle,
 /// library state, live telemetry polling, and strict Operate vs. Experience transitions.
 @Observable
 final class EmulatorSession {
   // MARK: - Non-Observed Native Engine Ownership
-  @ObservationIgnored var engine: XMetalEngineHandle?
+  @ObservationIgnored var engine: XelloEngineHandle?
   @ObservationIgnored let callbackBridge = EngineCallbackBridge()
   @ObservationIgnored let scanner = GameLibraryScanner()
   @ObservationIgnored var telemetryTask: Task<Void, Never>?
@@ -121,9 +121,9 @@ final class EmulatorSession {
   init(
     probeResult: Result<HardwareCapabilities, HardwareFloorError>,
     preferences: AppPreferences = AppPreferences(),
-    bundledProfilesDir: String? = XMetalStoragePaths.resolveBundledProfilesDirectory(),
-    bundledPatchesDir: String? = XMetalStoragePaths.resolveBundledPatchesDirectory(),
-    userProfilesDir: String = XMetalStoragePaths.userProfilesDirectory.path,
+    bundledProfilesDir: String? = XelloStoragePaths.resolveBundledProfilesDirectory(),
+    bundledPatchesDir: String? = XelloStoragePaths.resolveBundledPatchesDirectory(),
+    userProfilesDir: String = XelloStoragePaths.userProfilesDirectory.path,
     autoStartTelemetry: Bool = true
   ) {
     self.preferences = preferences
@@ -174,8 +174,8 @@ final class EmulatorSession {
   }
 
   func initializeEngine() {
-    guard let handle = XMetalEngineHandle() else {
-      errorBannerMessage = "Failed to initialize X-Metal C++23 emulation core."
+    guard let handle = XelloEngineHandle() else {
+      errorBannerMessage = "Failed to initialize Xello C++23 emulation core."
       return
     }
     engine = consume handle

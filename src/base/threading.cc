@@ -1,7 +1,7 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/base/threading.h"
+#include "xello/base/threading.h"
 
 #include <algorithm>
 #include <array>
@@ -11,7 +11,7 @@
 #include <sys/sysctl.h>
 #include <utility>
 
-namespace xmetal::base {
+namespace xello::base {
 
 namespace {
 
@@ -227,4 +227,4 @@ std::thread SpawnThread(ThreadRole role, std::string name, std::function<void()>
   });
 }
 
-}  // namespace xmetal::base
+}  // namespace xello::base

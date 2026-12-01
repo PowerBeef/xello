@@ -1,13 +1,13 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/gpu/metal4/metal4_context.h"
+#include "xello/gpu/metal4/metal4_context.h"
 
 #include "metal4_internal.h"
-#include "xmetal/base/bit_ops.h"
-#include "xmetal/base/logging.h"
-#include "xmetal/base/profiling.h"
-#include "xmetal/memory/memory.h"
+#include "xello/base/bit_ops.h"
+#include "xello/base/logging.h"
+#include "xello/base/profiling.h"
+#include "xello/memory/memory.h"
 
 #include <algorithm>
 #include <cassert>
@@ -17,7 +17,7 @@
 #include <sstream>
 #include <system_error>
 
-namespace xmetal::gpu::metal4 {
+namespace xello::gpu::metal4 {
 
 namespace {
 
@@ -52,8 +52,8 @@ constexpr std::size_t k_constant_ring_alignment = 256U;
     return direct;
   }
 
-#if defined(XMETAL_SHADERS_DIR)
-  const fs::path build_dir = fs::path(XMETAL_SHADERS_DIR) / rel;
+#if defined(XELLO_SHADERS_DIR)
+  const fs::path build_dir = fs::path(XELLO_SHADERS_DIR) / rel;
   if (fs::is_regular_file(build_dir, ec)) {
     return build_dir;
   }
@@ -137,10 +137,10 @@ id<MTLLibrary> LoadBuiltinMetalLibrary(id<MTLDevice> device, id<MTL4Compiler> co
   }
 
   @autoreleasepool {
-    // 1. Prefer precompiled XMetalShaders.metallib when bundled in X-Metal.app / XMetalAppTests.
+    // 1. Prefer precompiled XelloShaders.metallib when bundled in Xello.app / XelloAppTests.
     NSBundle* main_bundle = [NSBundle mainBundle];
     if (main_bundle != nil) {
-      NSURL* metallib_url = [main_bundle URLForResource:@"XMetalShaders" withExtension:@"metallib"];
+      NSURL* metallib_url = [main_bundle URLForResource:@"XelloShaders" withExtension:@"metallib"];
       if (metallib_url != nil) {
         NSError* lib_err = nil;
         id<MTLLibrary> bundled = [device newLibraryWithURL:metallib_url error:&lib_err];
@@ -155,10 +155,10 @@ id<MTLLibrary> LoadBuiltinMetalLibrary(id<MTLDevice> device, id<MTL4Compiler> co
       return default_lib;
     }
 
-    // 2. Runtime MTL4Compiler fallback for headless xmetal-cli / xmetal-tests.
+    // 2. Runtime MTL4Compiler fallback for headless xello-cli / xello-tests.
     if (compiler == nil) {
       if (error_out != nullptr) {
-        *error_out = "MTL4Compiler is nil and XMetalShaders.metallib was not found";
+        *error_out = "MTL4Compiler is nil and XelloShaders.metallib was not found";
       }
       return nil;
     }
@@ -302,8 +302,8 @@ Metal4Context::Metal4Context() : impl_(std::make_unique<Impl>()) {}
 
 Metal4Context::~Metal4Context() { Shutdown(); }
 
-bool Metal4Context::Initialize(xmetal::memory::Memory* memory, const Metal4ContextConfig& config) {
-  XMETAL_SIGNPOST_SCOPE(xmetal::base::LogCategory::kGpu, "metal4_context_initialize");
+bool Metal4Context::Initialize(xello::memory::Memory* memory, const Metal4ContextConfig& config) {
+  XELLO_SIGNPOST_SCOPE(xello::base::LogCategory::kGpu, "metal4_context_initialize");
 
   if (impl_->initialized) {
     Shutdown();
@@ -315,8 +315,8 @@ bool Metal4Context::Initialize(xmetal::memory::Memory* memory, const Metal4Conte
 
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     if (device == nil) {
-      XMETAL_LOG_ERROR(xmetal::base::LogCategory::kGpu,
-                       "Metal4Context: MTLCreateSystemDefaultDevice() returned nil");
+      XELLO_LOG_ERROR(xello::base::LogCategory::kGpu,
+                      "Metal4Context: MTLCreateSystemDefaultDevice() returned nil");
       return false;
     }
 
@@ -324,9 +324,9 @@ bool Metal4Context::Initialize(xmetal::memory::Memory* memory, const Metal4Conte
     const bool supports_apple9 = [device supportsFamily:MTLGPUFamilyApple9] == YES;
     const bool supports_metal4 = [device supportsFamily:MTLGPUFamilyMetal4] == YES;
     if (!supports_apple9 || !supports_metal4) {
-      XMETAL_LOG_ERROR(xmetal::base::LogCategory::kGpu,
-                       "Metal4Context: GPU '{}' violates hard floor (Apple9={}, Metal4={})",
-                       impl_->capabilities.device_name, supports_apple9, supports_metal4);
+      XELLO_LOG_ERROR(xello::base::LogCategory::kGpu,
+                      "Metal4Context: GPU '{}' violates hard floor (Apple9={}, Metal4={})",
+                      impl_->capabilities.device_name, supports_apple9, supports_metal4);
       return false;
     }
 
@@ -334,8 +334,8 @@ bool Metal4Context::Initialize(xmetal::memory::Memory* memory, const Metal4Conte
     impl_->device = device;
 
     const auto fail_init = [&](std::string_view step, NSError* err) -> bool {
-      XMETAL_LOG_ERROR(xmetal::base::LogCategory::kGpu, "Metal4Context: {} failed: {}", step,
-                       err != nil ? [[err localizedDescription] UTF8String] : "nil");
+      XELLO_LOG_ERROR(xello::base::LogCategory::kGpu, "Metal4Context: {} failed: {}", step,
+                      err != nil ? [[err localizedDescription] UTF8String] : "nil");
       Shutdown();
       return false;
     };
@@ -344,7 +344,7 @@ bool Metal4Context::Initialize(xmetal::memory::Memory* memory, const Metal4Conte
 
     // 1. Create MTL4CommandQueue.
     MTL4CommandQueueDescriptor* queue_desc = [[MTL4CommandQueueDescriptor alloc] init];
-    queue_desc.label = @"XMetal-MTL4CommandQueue";
+    queue_desc.label = @"Xello-MTL4CommandQueue";
     impl_->command_queue = [device newMTL4CommandQueueWithDescriptor:queue_desc error:&error];
     if (impl_->command_queue == nil) {
       return fail_init("newMTL4CommandQueueWithDescriptor", error);
@@ -353,7 +353,7 @@ bool Metal4Context::Initialize(xmetal::memory::Memory* memory, const Metal4Conte
     // 2. Create triple-buffered MTL4CommandAllocator ring and reusable MTL4CommandBuffers.
     for (std::uint32_t i = 0U; i < max_frames_in_flight; ++i) {
       MTL4CommandAllocatorDescriptor* alloc_desc = [[MTL4CommandAllocatorDescriptor alloc] init];
-      alloc_desc.label = [NSString stringWithFormat:@"XMetal-Allocator-%u", i];
+      alloc_desc.label = [NSString stringWithFormat:@"Xello-Allocator-%u", i];
       error = nil;
       impl_->allocators[i] = [device newCommandAllocatorWithDescriptor:alloc_desc error:&error];
       if (impl_->allocators[i] == nil) {
@@ -363,7 +363,7 @@ bool Metal4Context::Initialize(xmetal::memory::Memory* memory, const Metal4Conte
       if (impl_->command_buffers[i] == nil) {
         return fail_init("newCommandBuffer", nil);
       }
-      impl_->command_buffers[i].label = [NSString stringWithFormat:@"XMetal-CmdBuf-%u", i];
+      impl_->command_buffers[i].label = [NSString stringWithFormat:@"Xello-CmdBuf-%u", i];
       impl_->slot_fences[i] = 0U;
     }
 
@@ -372,7 +372,7 @@ bool Metal4Context::Initialize(xmetal::memory::Memory* memory, const Metal4Conte
     if (impl_->shared_event == nil) {
       return fail_init("newSharedEvent", nil);
     }
-    impl_->shared_event.label = @"XMetal-GPUFenceEvent";
+    impl_->shared_event.label = @"Xello-GPUFenceEvent";
     impl_->shared_event.signaledValue = 0U;
     impl_->next_fence_value.store(1U, std::memory_order_relaxed);
     impl_->last_submitted_fence.store(0U, std::memory_order_relaxed);
@@ -386,20 +386,20 @@ bool Metal4Context::Initialize(xmetal::memory::Memory* memory, const Metal4Conte
       const MTLResourceOptions ram_opts =
           MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked;
       impl_->guest_ram_buffer = [device newBufferWithBytesNoCopy:backing
-                                                          length:xmetal::memory::physical_ram_size
+                                                          length:xello::memory::physical_ram_size
                                                          options:ram_opts
                                                      deallocator:nil];
       if (impl_->guest_ram_buffer == nil) {
         return fail_init("newBufferWithBytesNoCopy(512MiB)", nil);
       }
-      impl_->guest_ram_buffer.label = @"XMetal-GuestPhysicalRAM-512MiB";
+      impl_->guest_ram_buffer.label = @"Xello-GuestPhysicalRAM-512MiB";
       impl_->guest_ram_gpu_address = static_cast<std::uint64_t>(impl_->guest_ram_buffer.gpuAddress);
-      impl_->guest_ram_size_bytes = xmetal::memory::physical_ram_size;
+      impl_->guest_ram_size_bytes = xello::memory::physical_ram_size;
       impl_->guest_ram_cpu_ptr = backing;
     }
 
     // 5. Shared constant/index staging ring buffer (default 16 MiB, sliced across 3 frame slots).
-    const std::size_t total_ring_bytes = xmetal::base::AlignUp(
+    const std::size_t total_ring_bytes = xello::base::AlignUp(
         std::max(config.constant_ring_bytes, k_min_constant_ring_bytes),
         static_cast<std::size_t>(max_frames_in_flight) * k_constant_ring_alignment);
     const MTLResourceOptions ring_opts =
@@ -408,7 +408,7 @@ bool Metal4Context::Initialize(xmetal::memory::Memory* memory, const Metal4Conte
     if (impl_->constant_ring_buffer == nil) {
       return fail_init("newBufferWithLength(constantRing)", nil);
     }
-    impl_->constant_ring_buffer.label = @"XMetal-ConstantRingBuffer";
+    impl_->constant_ring_buffer.label = @"Xello-ConstantRingBuffer";
     impl_->constant_ring_cpu_base =
         static_cast<std::uint8_t*>([impl_->constant_ring_buffer contents]);
     impl_->constant_ring_gpu_base =
@@ -422,7 +422,7 @@ bool Metal4Context::Initialize(xmetal::memory::Memory* memory, const Metal4Conte
         std::max<std::uint32_t>(config.texture_view_pool_capacity, 256U);
     MTLResourceViewPoolDescriptor* pool_desc = [[MTLResourceViewPoolDescriptor alloc] init];
     pool_desc.resourceViewCount = pool_capacity;
-    pool_desc.label = @"XMetal-TextureViewPool";
+    pool_desc.label = @"Xello-TextureViewPool";
     error = nil;
     impl_->texture_view_pool = [device newTextureViewPoolWithDescriptor:pool_desc error:&error];
     if (impl_->texture_view_pool == nil) {
@@ -457,7 +457,7 @@ bool Metal4Context::Initialize(xmetal::memory::Memory* memory, const Metal4Conte
     if (impl_->fallback_texture == nil) {
       return fail_init("newTextureWithDescriptor(fallback)", nil);
     }
-    impl_->fallback_texture.label = @"XMetal-Fallback1x1Texture";
+    impl_->fallback_texture.label = @"Xello-Fallback1x1Texture";
     const std::uint8_t white_pixel[4] = {0xFFU, 0xFFU, 0xFFU, 0xFFU};
     [impl_->fallback_texture replaceRegion:MTLRegionMake2D(0, 0, 1, 1)
                                mipmapLevel:0
@@ -474,7 +474,7 @@ bool Metal4Context::Initialize(xmetal::memory::Memory* memory, const Metal4Conte
     smp_desc.tAddressMode = MTLSamplerAddressModeClampToEdge;
     smp_desc.rAddressMode = MTLSamplerAddressModeClampToEdge;
     smp_desc.supportArgumentBuffers = YES;
-    smp_desc.label = @"XMetal-DefaultSampler";
+    smp_desc.label = @"Xello-DefaultSampler";
     impl_->default_sampler = [device newSamplerStateWithDescriptor:smp_desc];
     if (impl_->default_sampler == nil) {
       return fail_init("newSamplerStateWithDescriptor", nil);
@@ -483,7 +483,7 @@ bool Metal4Context::Initialize(xmetal::memory::Memory* memory, const Metal4Conte
 
     // 7. Create persistent MTLResidencySet and attach ONCE to MTL4CommandQueue.
     MTLResidencySetDescriptor* rs_desc = [[MTLResidencySetDescriptor alloc] init];
-    rs_desc.label = @"XMetal-PersistentResidencySet";
+    rs_desc.label = @"Xello-PersistentResidencySet";
     rs_desc.initialCapacity = 256;
     error = nil;
     impl_->residency_set = [device newResidencySetWithDescriptor:rs_desc error:&error];
@@ -528,16 +528,16 @@ bool Metal4Context::Initialize(xmetal::memory::Memory* memory, const Metal4Conte
       return table;
     };
 
-    impl_->vertex_argument_table = make_arg_table(@"XMetal-VertexArgTable");
-    impl_->fragment_argument_table = make_arg_table(@"XMetal-FragmentArgTable");
-    impl_->compute_argument_table = make_arg_table(@"XMetal-ComputeArgTable");
+    impl_->vertex_argument_table = make_arg_table(@"Xello-VertexArgTable");
+    impl_->fragment_argument_table = make_arg_table(@"Xello-FragmentArgTable");
+    impl_->compute_argument_table = make_arg_table(@"Xello-ComputeArgTable");
 
     MTL4ArgumentTableDescriptor* tile_td = [[MTL4ArgumentTableDescriptor alloc] init];
     tile_td.maxBufferBindCount = 8U;
     tile_td.maxTextureBindCount = 0U;
     tile_td.maxSamplerStateBindCount = 0U;
     tile_td.initializeBindings = YES;
-    tile_td.label = @"XMetal-TileArgTable";
+    tile_td.label = @"Xello-TileArgTable";
     error = nil;
     impl_->tile_argument_table = [device newArgumentTableWithDescriptor:tile_td error:&error];
     if (impl_->tile_argument_table != nil && impl_->guest_ram_gpu_address != 0U) {
@@ -553,7 +553,7 @@ bool Metal4Context::Initialize(xmetal::memory::Memory* memory, const Metal4Conte
     MTLCaptureManager* cap_mgr = [MTLCaptureManager sharedCaptureManager];
     if (cap_mgr != nil) {
       impl_->capture_scope = [cap_mgr newCaptureScopeWithDevice:device];
-      impl_->capture_scope.label = @"XMetal-FrameCaptureScope";
+      impl_->capture_scope.label = @"Xello-FrameCaptureScope";
     }
 
     impl_->current_frame_slot = 0U;
@@ -563,15 +563,15 @@ bool Metal4Context::Initialize(xmetal::memory::Memory* memory, const Metal4Conte
     impl_->capture_triggered_for_current_frame = false;
     impl_->initialized = true;
 
-    XMETAL_LOG_INFO(xmetal::base::LogCategory::kGpu,
-                    "Metal4Context initialized on '{}' (Apple9={} Apple10={} Apple11={} Metal4={} "
-                    "guestRAM={} MiB constRing={} MiB viewPool={} residency={})",
-                    impl_->capabilities.device_name, impl_->capabilities.supports_apple9,
-                    impl_->capabilities.supports_apple10, impl_->capabilities.supports_apple11,
-                    impl_->capabilities.supports_metal4,
-                    impl_->guest_ram_size_bytes / (1024ULL * 1024ULL),
-                    total_ring_bytes / (1024ULL * 1024ULL), impl_->texture_view_pool_capacity,
-                    impl_->stats.resident_allocations);
+    XELLO_LOG_INFO(xello::base::LogCategory::kGpu,
+                   "Metal4Context initialized on '{}' (Apple9={} Apple10={} Apple11={} Metal4={} "
+                   "guestRAM={} MiB constRing={} MiB viewPool={} residency={})",
+                   impl_->capabilities.device_name, impl_->capabilities.supports_apple9,
+                   impl_->capabilities.supports_apple10, impl_->capabilities.supports_apple11,
+                   impl_->capabilities.supports_metal4,
+                   impl_->guest_ram_size_bytes / (1024ULL * 1024ULL),
+                   total_ring_bytes / (1024ULL * 1024ULL), impl_->texture_view_pool_capacity,
+                   impl_->stats.resident_allocations);
     return true;
   }
 }
@@ -673,9 +673,9 @@ bool Metal4Context::BeginFrame(std::uint64_t wait_timeout_ms) {
   const std::uint64_t prev_fence = impl_->slot_fences[slot];
   if (prev_fence > 0U) {
     if (!WaitForFence(prev_fence, wait_timeout_ms)) {
-      XMETAL_LOG_WARN(xmetal::base::LogCategory::kGpu,
-                      "Metal4Context::BeginFrame timed out waiting for slot {} fence {}", slot,
-                      prev_fence);
+      XELLO_LOG_WARN(xello::base::LogCategory::kGpu,
+                     "Metal4Context::BeginFrame timed out waiting for slot {} fence {}", slot,
+                     prev_fence);
       return false;
     }
     [impl_->allocators[slot] reset];
@@ -689,7 +689,7 @@ bool Metal4Context::BeginFrame(std::uint64_t wait_timeout_ms) {
     const std::filesystem::path target_path =
         impl_->config.capture_output_path.empty()
             ? (std::filesystem::path(".local-baselines") /
-               ("xmetal_frame_" + std::to_string(impl_->frame_counter) + ".gputrace"))
+               ("xello_frame_" + std::to_string(impl_->frame_counter) + ".gputrace"))
             : impl_->config.capture_output_path;
     if (BeginGpuTraceCapture(target_path)) {
       impl_->capture_triggered_for_current_frame = true;
@@ -742,7 +742,7 @@ ConstantRingSlice Metal4Context::AllocateConstants(std::size_t size_bytes,
   }
   const std::size_t eff_align = std::max<std::size_t>(alignment, 16U);
   const std::size_t aligned_offset =
-      xmetal::base::AlignUp(impl_->constant_ring_slot_offset, eff_align);
+      xello::base::AlignUp(impl_->constant_ring_slot_offset, eff_align);
   if (aligned_offset + size_bytes > impl_->constant_ring_slot_size) {
     return ConstantRingSlice{};
   }
@@ -835,8 +835,8 @@ bool Metal4Context::BeginGpuTraceCapture(const std::filesystem::path& output_pat
   @autoreleasepool {
     MTLCaptureManager* mgr = [MTLCaptureManager sharedCaptureManager];
     if (mgr == nil || [mgr supportsDestination:MTLCaptureDestinationGPUTraceDocument] == NO) {
-      XMETAL_LOG_WARN(
-          xmetal::base::LogCategory::kGpu,
+      XELLO_LOG_WARN(
+          xello::base::LogCategory::kGpu,
           "Metal4Context: GPU trace capture unavailable (launch with METAL_CAPTURE_ENABLED=1)");
       return false;
     }
@@ -860,15 +860,15 @@ bool Metal4Context::BeginGpuTraceCapture(const std::filesystem::path& output_pat
 
     NSError* error = nil;
     if ([mgr startCaptureWithDescriptor:desc error:&error] == NO) {
-      XMETAL_LOG_ERROR(xmetal::base::LogCategory::kGpu,
-                       "Metal4Context: startCaptureWithDescriptor failed: {}",
-                       error != nil ? [[error localizedDescription] UTF8String] : "unknown");
+      XELLO_LOG_ERROR(xello::base::LogCategory::kGpu,
+                      "Metal4Context: startCaptureWithDescriptor failed: {}",
+                      error != nil ? [[error localizedDescription] UTF8String] : "unknown");
       return false;
     }
 
     impl_->capture_active = true;
-    XMETAL_LOG_INFO(xmetal::base::LogCategory::kGpu,
-                    "Metal4Context: started GPU trace capture -> {}", output_path.string());
+    XELLO_LOG_INFO(xello::base::LogCategory::kGpu, "Metal4Context: started GPU trace capture -> {}",
+                   output_path.string());
     return true;
   }
 }
@@ -901,4 +901,4 @@ std::uint64_t Metal4Context::ResidencySetAllocationCount() const noexcept {
 
 Metal4ContextStats Metal4Context::Stats() const noexcept { return impl_->stats; }
 
-}  // namespace xmetal::gpu::metal4
+}  // namespace xello::gpu::metal4

@@ -1,4 +1,4 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
 #include "gdfx_parser.h"
@@ -9,7 +9,7 @@
 #include <limits>
 #include <unordered_set>
 
-namespace xmetal::vfs::detail {
+namespace xello::vfs::detail {
 
 namespace {
 
@@ -287,4 +287,4 @@ VfsStatus ParseGdfxTree(const GdfxReadExactFn& read_exact, std::uint64_t backing
   return VfsStatus::kSuccess;
 }
 
-}  // namespace xmetal::vfs::detail
+}  // namespace xello::vfs::detail

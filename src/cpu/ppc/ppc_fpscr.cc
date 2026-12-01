@@ -1,11 +1,11 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/cpu/ppc/ppc_fpscr.h"
+#include "xello/cpu/ppc/ppc_fpscr.h"
 
-#include "xmetal/base/host_telemetry.h"
+#include "xello/base/host_telemetry.h"
 
-namespace xmetal::cpu::ppc {
+namespace xello::cpu::ppc {
 
 std::uint64_t PPCFPSCR::ReadHostFpcr() noexcept {
   std::uint64_t fpcr = 0U;
@@ -24,7 +24,7 @@ void PPCFPSCR::WriteHostFpcr(std::uint64_t fpcr) noexcept {
 }
 
 bool PPCFPSCR::HostSupportsFeatAfp() noexcept {
-  static const bool supported = xmetal::base::QueryHostTelemetry().has_feat_afp;
+  static const bool supported = xello::base::QueryHostTelemetry().has_feat_afp;
   return supported;
 }
 
@@ -59,4 +59,4 @@ ScopedVmxFpcr::~ScopedVmxFpcr() noexcept {
   }
 }
 
-}  // namespace xmetal::cpu::ppc
+}  // namespace xello::cpu::ppc

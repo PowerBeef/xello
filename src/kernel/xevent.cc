@@ -1,9 +1,9 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/kernel/xevent.h"
+#include "xello/kernel/xevent.h"
 
-namespace xmetal::kernel {
+namespace xello::kernel {
 
 XEvent::XEvent(KernelState* kernel_state) noexcept : XObject(kernel_state, ObjectType::kEvent) {}
 
@@ -95,4 +95,4 @@ WaitAcquireResult XEvent::TryAcquireLocked(std::uint32_t /*waiter_thread_id*/, b
   return WaitAcquireResult::kNotSignaled;
 }
 
-}  // namespace xmetal::kernel
+}  // namespace xello::kernel

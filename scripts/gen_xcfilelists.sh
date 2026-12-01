@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Copyright (c) 2026 X-Metal Contributors
+# Copyright (c) 2026 Xello Contributors
 # SPDX-License-Identifier: BSD-3-Clause
 #
 # Generates Xcode .xcfilelist input/output dependency manifests for the
-# XMetalApp pre-build CMake/Ninja bridge script. Strictly excludes games/,
+# XelloApp pre-build CMake/Ninja bridge script. Strictly excludes games/,
 # SystemUpdate/, .local-baselines/, and build artifacts.
 
 set -euo pipefail
@@ -14,11 +14,11 @@ cd "${REPO_ROOT}"
 
 mkdir -p "${REPO_ROOT}/build"
 
-INPUTS_FILE="${REPO_ROOT}/build/xmetal_core_inputs.xcfilelist"
-OUTPUTS_FILE="${REPO_ROOT}/build/xmetal_core_outputs.xcfilelist"
+INPUTS_FILE="${REPO_ROOT}/build/xello_core_inputs.xcfilelist"
+OUTPUTS_FILE="${REPO_ROOT}/build/xello_core_outputs.xcfilelist"
 
-TMP_INPUTS="$(mktemp "${REPO_ROOT}/build/.xmetal_core_inputs.XXXXXX")"
-TMP_OUTPUTS="$(mktemp "${REPO_ROOT}/build/.xmetal_core_outputs.XXXXXX")"
+TMP_INPUTS="$(mktemp "${REPO_ROOT}/build/.xello_core_inputs.XXXXXX")"
+TMP_OUTPUTS="$(mktemp "${REPO_ROOT}/build/.xello_core_outputs.XXXXXX")"
 trap 'rm -f "${TMP_INPUTS}" "${TMP_OUTPUTS}"' EXIT
 
 {
@@ -48,10 +48,10 @@ trap 'rm -f "${TMP_INPUTS}" "${TMP_OUTPUTS}"' EXIT
 } | LC_ALL=C sort -u > "${TMP_INPUTS}"
 
 cat > "${TMP_OUTPUTS}" <<'EOF'
-$(SRCROOT)/build/$(XMETAL_CMAKE_PRESET)/lib/libxmetal_core.a
-$(SRCROOT)/build/$(XMETAL_CMAKE_PRESET)/lib/libmspack.dylib
-$(SRCROOT)/build/$(XMETAL_CMAKE_PRESET)/lib/libavutil.dylib
-$(SRCROOT)/build/$(XMETAL_CMAKE_PRESET)/lib/libavcodec.dylib
+$(SRCROOT)/build/$(XELLO_CMAKE_PRESET)/lib/libxello_core.a
+$(SRCROOT)/build/$(XELLO_CMAKE_PRESET)/lib/libmspack.dylib
+$(SRCROOT)/build/$(XELLO_CMAKE_PRESET)/lib/libavutil.dylib
+$(SRCROOT)/build/$(XELLO_CMAKE_PRESET)/lib/libavcodec.dylib
 $(SRCROOT)/build/xcode_staged/libmspack.dylib
 $(SRCROOT)/build/xcode_staged/libavutil.dylib
 $(SRCROOT)/build/xcode_staged/libavcodec.dylib

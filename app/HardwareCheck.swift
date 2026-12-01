@@ -1,9 +1,9 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
 import Foundation
 import Metal
-import XMetalBridge
+import XelloBridge
 
 nonisolated enum HardwareFloorError: Error, LocalizedError, Equatable, Sendable {
   case missingMetalDevice
@@ -18,15 +18,15 @@ nonisolated enum HardwareFloorError: Error, LocalizedError, Equatable, Sendable 
       return "No system default Metal GPU device is available."
     case .unsupportedHardwareFloor(let deviceName, let supportsApple9, let supportsMetal4):
       return
-        "X-Metal requires Apple Silicon M3+ (MTLGPUFamilyApple9) and Metal 4.1 "
+        "Xello requires Apple Silicon M3+ (MTLGPUFamilyApple9) and Metal 4.1 "
         + "(MTLGPUFamilyMetal4) on macOS 27.0+. Device '\(deviceName)' reported "
         + "apple9=\(supportsApple9), metal4=\(supportsMetal4)."
     case .telemetryQueryFailed(let status):
-      return "XMetalBridge host telemetry query failed with status \(status)."
+      return "XelloBridge host telemetry query failed with status \(status)."
     case .shaderLibraryNotFound(let resourceName):
       return "Required Metal 4.1 shader library '\(resourceName).metallib' was not found in bundle."
     case .shaderLibraryLoadFailed(let description):
-      return "Failed to load XMetalShaders.metallib: \(description)"
+      return "Failed to load XelloShaders.metallib: \(description)"
     }
   }
 }
@@ -35,14 +35,14 @@ nonisolated struct EngineHandle: ~Copyable {
   private let rawPointer: OpaquePointer
 
   init?() {
-    guard let pointer = xmetal_engine_create() else {
+    guard let pointer = xello_engine_create() else {
       return nil
     }
     rawPointer = pointer
   }
 
   deinit {
-    xmetal_engine_destroy(rawPointer)
+    xello_engine_destroy(rawPointer)
   }
 }
 
@@ -111,19 +111,19 @@ nonisolated struct HardwareCapabilities: Equatable, Sendable {
 }
 
 nonisolated enum HardwareCheck {
-  static let shaderLibraryBaseName = "XMetalShaders"
+  static let shaderLibraryBaseName = "XelloShaders"
   static let presentBlitVertexName = "present_blit_vertex"
   static let presentBlitFragmentName = "present_blit_fragment"
 
   static func queryBridgeTelemetry() throws -> HostBridgeTelemetry {
-    var raw = XMetalHostTelemetry()
-    let status = xmetal_query_host_telemetry(&raw)
+    var raw = XelloHostTelemetry()
+    let status = xello_query_host_telemetry(&raw)
     guard status == 0 else {
       throw HardwareFloorError.telemetryQueryFailed(status: status)
     }
 
-    let version = xmetal_version_string().map(String.init(cString:)) ?? "unknown"
-    let buildConfig = xmetal_build_config_string().map(String.init(cString:)) ?? "unknown"
+    let version = xello_version_string().map(String.init(cString:)) ?? "unknown"
+    let buildConfig = xello_build_config_string().map(String.init(cString:)) ?? "unknown"
     let cpuBrand = withUnsafeBytes(of: raw.cpu_brand) { buffer -> String in
       let bytes = buffer.prefix { $0 != 0 }
       return String(bytes: bytes, encoding: .utf8) ?? ""
@@ -132,7 +132,7 @@ nonisolated enum HardwareCheck {
     return HostBridgeTelemetry(
       version: version,
       buildConfig: buildConfig,
-      moduleCount: xmetal_module_count(),
+      moduleCount: xello_module_count(),
       cpuBrand: cpuBrand,
       pageSizeBytes: raw.page_size_bytes,
       cacheLineBytes: raw.cache_line_bytes,
@@ -207,11 +207,11 @@ nonisolated enum HardwareCheck {
 
   static func enforceMinimumFloor(device: (any MTLDevice)? = MTLCreateSystemDefaultDevice()) {
     guard let metalDevice = device else {
-      preconditionFailure("X-Metal requires a Metal 4.1 capable Apple Silicon GPU.")
+      preconditionFailure("Xello requires a Metal 4.1 capable Apple Silicon GPU.")
     }
     precondition(
       metalDevice.supportsFamily(.apple9) && metalDevice.supportsFamily(.metal4),
-      "X-Metal requires Apple Silicon M3+ (MTLGPUFamilyApple9) and Metal 4.1 (MTLGPUFamilyMetal4)."
+      "Xello requires Apple Silicon M3+ (MTLGPUFamilyApple9) and Metal 4.1 (MTLGPUFamilyMetal4)."
     )
   }
 }

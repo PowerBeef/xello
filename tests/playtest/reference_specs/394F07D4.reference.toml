@@ -1,4 +1,4 @@
-# Copyright (c) 2026 X-Metal Contributors
+# Copyright (c) 2026 Xello Contributors
 # SPDX-License-Identifier: BSD-3-Clause
 #
 # Real Xbox 360 Hardware Graphics Reference Manifest for Diablo III: Reaper of Souls - Ultimate Evil Edition.
@@ -21,7 +21,7 @@ target_fps = 60
 vsync_behavior = "Targets 60 fps with adaptive v-sync; dips into the 50s with occasional screen tearing during dense combat (e.g., New Tristram gates / heavy multi-enemy spell storms), maintaining ~10 fps lead and less tearing than PS3"
 hdr_edram_notes = """Blizzard Isometric Action-RPG Engine on ATI Xenos 10 MiB eDRAM:
 - Renders natively at sub-HD 1120x584 (~70% of 720p) with hardware MSAA inside 10 MiB eDRAM, then scales to 1280x720 output with crisp console-specific closer camera FOV and native-res UI overlay.
-- Relies heavily on Xenos kPointList sized point-sprite particles (spells, embers, gore, loot beams) and kRectangleList UI/post-process quads (lowered to Metal 4 Object+Mesh shaders in X-Metal).
+- Relies heavily on Xenos kPointList sized point-sprite particles (spells, embers, gore, loot beams) and kRectangleList UI/post-process quads (lowered to Metal 4 Object+Mesh shaders in Xello).
 - Uses 7e3 HDR spell/fire bloom without requiring GPU memexport or aggressive eDRAM tile aliasing (gpu.edram_mode = "auto").
 - Streams dense multi-voice XMA2 gothic soundtrack, ambient wind, and combat sound effects."""
 

@@ -1,4 +1,4 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
 #pragma once
@@ -16,7 +16,7 @@
 #include <unistd.h>
 #include <vector>
 
-namespace xmetal::vfs::detail {
+namespace xello::vfs::detail {
 
 [[nodiscard]] inline char AsciiToLower(char c) noexcept {
   if (c >= 'A' && c <= 'Z') {
@@ -312,4 +312,4 @@ class UniqueFd {
   return total == src.size();
 }
 
-}  // namespace xmetal::vfs::detail
+}  // namespace xello::vfs::detail

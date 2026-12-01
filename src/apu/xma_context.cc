@@ -1,11 +1,11 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/apu/xma_context.h"
+#include "xello/apu/xma_context.h"
 
-#include "xmetal/base/endian.h"
-#include "xmetal/base/logging.h"
-#include "xmetal/memory/memory.h"
+#include "xello/base/endian.h"
+#include "xello/base/logging.h"
+#include "xello/memory/memory.h"
 
 #include <algorithm>
 #include <cmath>
@@ -19,25 +19,25 @@ extern "C" {
 #include <libavutil/mem.h>
 }
 
-namespace xmetal::apu {
+namespace xello::apu {
 
 namespace {
 
 constexpr std::uint32_t max_valid_xma_frame_bits = xma_packet_payload_bits;
 constexpr std::uint32_t min_valid_xma_frame_bits = 16U;
 
-[[nodiscard]] inline std::uint8_t ReadGuestByte(const xmetal::memory::Memory& memory,
+[[nodiscard]] inline std::uint8_t ReadGuestByte(const xello::memory::Memory& memory,
                                                 std::uint32_t guest_addr) noexcept {
   const std::uint8_t* ptr = memory.TranslateVirtual(guest_addr);
   return *ptr;
 }
 
-[[nodiscard]] inline std::uint32_t ReadGuestBe32(const xmetal::memory::Memory& memory,
+[[nodiscard]] inline std::uint32_t ReadGuestBe32(const xello::memory::Memory& memory,
                                                  std::uint32_t guest_addr) noexcept {
-  return xmetal::base::LoadBigEndian<std::uint32_t>(memory.TranslateVirtual(guest_addr));
+  return xello::base::LoadBigEndian<std::uint32_t>(memory.TranslateVirtual(guest_addr));
 }
 
-[[nodiscard]] inline std::uint32_t ReadBitFromGuestPacket(const xmetal::memory::Memory& memory,
+[[nodiscard]] inline std::uint32_t ReadBitFromGuestPacket(const xello::memory::Memory& memory,
                                                           std::uint32_t packet_guest_addr,
                                                           std::uint32_t bit_in_packet) noexcept {
   const std::uint32_t byte_idx = bit_in_packet >> 3U;
@@ -121,7 +121,7 @@ struct BitCursor {
 // Reads `num_bits` MSB-first bits starting at `cursor`, automatically traversing 2,048-byte XMA2
 // packet boundaries (skipping 32-bit headers and honoring packet_skip_count) and transitioning
 // seamlessly from input_buffer_0 <-> input_buffer_1 when a frame straddles a buffer boundary.
-[[nodiscard]] bool ReadBitsAcrossPackets(const xmetal::memory::Memory& memory,
+[[nodiscard]] bool ReadBitsAcrossPackets(const xello::memory::Memory& memory,
                                          const XmaContextData& data, BitCursor* cursor,
                                          std::uint32_t num_bits, std::uint8_t* out_bits,
                                          std::uint32_t out_bit_offset) {
@@ -273,7 +273,7 @@ XmaContextData XmaContextData::UnpackWords(
   return d;
 }
 
-XmaContextData XmaContextData::LoadFromGuest(const xmetal::memory::Memory& memory,
+XmaContextData XmaContextData::LoadFromGuest(const xello::memory::Memory& memory,
                                              std::uint32_t guest_ptr) {
   std::array<std::uint32_t, xma_context_word_count> words{};
   for (std::uint32_t i = 0U; i < xma_context_word_count; ++i) {
@@ -282,7 +282,7 @@ XmaContextData XmaContextData::LoadFromGuest(const xmetal::memory::Memory& memor
   return UnpackWords(words);
 }
 
-void XmaContextData::StoreToGuest(xmetal::memory::Memory& memory, std::uint32_t guest_ptr) const {
+void XmaContextData::StoreToGuest(xello::memory::Memory& memory, std::uint32_t guest_ptr) const {
   std::array<std::uint32_t, xma_context_word_count> words{};
   PackWords(&words);
   for (std::uint32_t i = 0U; i < xma_context_word_count; ++i) {
@@ -294,7 +294,7 @@ void XmaContextData::StoreToGuest(xmetal::memory::Memory& memory, std::uint32_t 
 // XmaContext Frame Extraction (Packet-Straddling + Bit-Offset Looping)
 // ============================================================================
 
-bool XmaContext::ExtractNextFrameFromGuest(const xmetal::memory::Memory& memory,
+bool XmaContext::ExtractNextFrameFromGuest(const xello::memory::Memory& memory,
                                            XmaContextData* data, ExtractedFrame* out_frame) {
   if (data == nullptr || out_frame == nullptr) {
     return false;
@@ -470,7 +470,7 @@ XmaContext::~XmaContext() {
   DestroyCodecLocked();
 }
 
-void XmaContext::Initialize(std::uint32_t context_id, xmetal::memory::Memory* memory,
+void XmaContext::Initialize(std::uint32_t context_id, xello::memory::Memory* memory,
                             std::uint32_t guest_ptr) noexcept {
   std::scoped_lock lock(mutex_);
   id_ = context_id;
@@ -741,12 +741,11 @@ bool XmaContext::DecodeExtractedFrameLocked(const ExtractedFrame& frame, const X
         .packet_metadata = 1U,
         .packet_skip_count = 0U,
     };
-    xmetal::base::StoreBigEndian<std::uint32_t>(av_packet_scratch_.data(),
-                                                PackXmaPacketHeader(hdr));
+    xello::base::StoreBigEndian<std::uint32_t>(av_packet_scratch_.data(), PackXmaPacketHeader(hdr));
   } else {
     const std::uint32_t hdr_word = (static_cast<std::uint32_t>(xma1_seq_num_ & 0x0FU) << 28U);
     xma1_seq_num_ = static_cast<std::uint8_t>((xma1_seq_num_ + 1U) & 0x0FU);
-    xmetal::base::StoreBigEndian<std::uint32_t>(av_packet_scratch_.data(), hdr_word);
+    xello::base::StoreBigEndian<std::uint32_t>(av_packet_scratch_.data(), hdr_word);
   }
 
   // Copy frame bits starting right after the 32-bit packet header, clearing the final
@@ -872,7 +871,7 @@ std::uint32_t XmaContext::DrainPendingSubframesToGuestLocked(XmaContextData* dat
     std::uint8_t* host_dst = memory_->TranslateVirtual(dst_guest);
     const std::uint32_t sample_count = xma_samples_per_subframe * channels;
     for (std::uint32_t i = 0U; i < sample_count; ++i) {
-      xmetal::base::StoreBigEndian<std::int16_t>(
+      xello::base::StoreBigEndian<std::int16_t>(
           host_dst + (static_cast<std::size_t>(i) * sizeof(std::int16_t)), sf.samples[i]);
     }
 
@@ -1012,4 +1011,4 @@ XmaWorkResult XmaContext::Work() {
   return result;
 }
 
-}  // namespace xmetal::apu
+}  // namespace xello::apu

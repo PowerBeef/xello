@@ -1,25 +1,25 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/apu/audio_system.h"
-#include "xmetal/apu/auhal_audio_system.h"
-#include "xmetal/apu/xma_context.h"
-#include "xmetal/apu/xma_decoder.h"
-#include "xmetal/base/bit_ops.h"
-#include "xmetal/base/endian.h"
-#include "xmetal/bridge/xmetal_bridge.h"
-#include "xmetal/cpu/ppc/ppc_context.h"
-#include "xmetal/gpu/common/graphics_system.h"
-#include "xmetal/hid/gamepad_mapping.h"
-#include "xmetal/hid/keyboard_driver.h"
-#include "xmetal/hid/mac_input_system.h"
-#include "xmetal/hid/xinput_state.h"
-#include "xmetal/kernel/kernel_state.h"
-#include "xmetal/kernel/xboxkrnl.h"
-#include "xmetal/kernel/xex_headers.h"
-#include "xmetal/memory/memory.h"
-#include "xmetal/runtime/emulator.h"
-#include "xmetal/runtime/telemetry.h"
+#include "xello/apu/audio_system.h"
+#include "xello/apu/auhal_audio_system.h"
+#include "xello/apu/xma_context.h"
+#include "xello/apu/xma_decoder.h"
+#include "xello/base/bit_ops.h"
+#include "xello/base/endian.h"
+#include "xello/bridge/xello_bridge.h"
+#include "xello/cpu/ppc/ppc_context.h"
+#include "xello/gpu/common/graphics_system.h"
+#include "xello/hid/gamepad_mapping.h"
+#include "xello/hid/keyboard_driver.h"
+#include "xello/hid/mac_input_system.h"
+#include "xello/hid/xinput_state.h"
+#include "xello/kernel/kernel_state.h"
+#include "xello/kernel/xboxkrnl.h"
+#include "xello/kernel/xex_headers.h"
+#include "xello/memory/memory.h"
+#include "xello/runtime/emulator.h"
+#include "xello/runtime/telemetry.h"
 
 #include <algorithm>
 #include <array>
@@ -34,11 +34,11 @@
 
 namespace {
 
-using xmetal::base::AlignUp;
-using xmetal::base::StoreBigEndian;
-using xmetal::base::StoreLittleEndian;
-using namespace xmetal::kernel;
-using namespace xmetal::runtime;
+using xello::base::AlignUp;
+using xello::base::StoreBigEndian;
+using xello::base::StoreLittleEndian;
+using namespace xello::kernel;
+using namespace xello::runtime;
 
 // ============================================================================
 // Minimal Big-Endian PPC64 Encoders & Synthetic XEX2 Builder for Phase 6 E2E
@@ -207,7 +207,7 @@ constexpr std::uint32_t k_xaudio_samples_va = k_data_va + 0x2000U;  // 6,144 B X
 
 constexpr std::uint32_t k_done_sentinel = 0x50483621U;  // "PH6!"
 
-void WriteBitToPacket(std::array<std::uint8_t, xmetal::apu::xma_packet_size_bytes>& pkt,
+void WriteBitToPacket(std::array<std::uint8_t, xello::apu::xma_packet_size_bytes>& pkt,
                       std::uint32_t bit_index, std::uint32_t bit_val) noexcept {
   const std::uint32_t byte_idx = bit_index >> 3U;
   const std::uint32_t shift = 7U - (bit_index & 7U);
@@ -218,7 +218,7 @@ void WriteBitToPacket(std::array<std::uint8_t, xmetal::apu::xma_packet_size_byte
   }
 }
 
-void WriteBitsToPacket(std::array<std::uint8_t, xmetal::apu::xma_packet_size_bytes>& pkt,
+void WriteBitsToPacket(std::array<std::uint8_t, xello::apu::xma_packet_size_bytes>& pkt,
                        std::uint32_t* cursor, std::uint32_t value, std::uint32_t count) noexcept {
   for (std::uint32_t i = 0U; i < count; ++i) {
     const std::uint32_t bit = (value >> (count - 1U - i)) & 1U;
@@ -226,18 +226,18 @@ void WriteBitsToPacket(std::array<std::uint8_t, xmetal::apu::xma_packet_size_byt
   }
 }
 
-[[nodiscard]] std::array<std::uint8_t, xmetal::apu::xma_packet_size_bytes> MakeValidXma2Packet(
+[[nodiscard]] std::array<std::uint8_t, xello::apu::xma_packet_size_bytes> MakeValidXma2Packet(
     std::uint8_t metadata) noexcept {
-  std::array<std::uint8_t, xmetal::apu::xma_packet_size_bytes> pkt{};
-  const xmetal::apu::XmaPacketHeader hdr{
+  std::array<std::uint8_t, xello::apu::xma_packet_size_bytes> pkt{};
+  const xello::apu::XmaPacketHeader hdr{
       .frame_count = 2U,
       .frame_offset_in_bits = 0U,
       .packet_metadata = static_cast<std::uint8_t>(metadata & 0x07U),
-      .packet_skip_count = xmetal::apu::xma_packet_skip_eos,
+      .packet_skip_count = xello::apu::xma_packet_skip_eos,
   };
-  StoreBigEndian<std::uint32_t>(pkt.data(), xmetal::apu::PackXmaPacketHeader(hdr));
+  StoreBigEndian<std::uint32_t>(pkt.data(), xello::apu::PackXmaPacketHeader(hdr));
 
-  std::uint32_t cur = xmetal::apu::xma_packet_header_bits;
+  std::uint32_t cur = xello::apu::xma_packet_header_bits;
   const auto emit_mono_frame = [&](bool more_frames) {
     WriteBitsToPacket(pkt, &cur, 31U, 15U);  // 15-bit frame length prefix
     WriteBitsToPacket(pkt, &cur, 1U, 1U);    // fixed_channel_layout = 1
@@ -248,7 +248,7 @@ void WriteBitsToPacket(std::array<std::uint8_t, xmetal::apu::xma_packet_size_byt
   };
   emit_mono_frame(true);
   emit_mono_frame(false);
-  WriteBitsToPacket(pkt, &cur, xmetal::apu::xma_end_of_stream_sentinel, 15U);
+  WriteBitsToPacket(pkt, &cur, xello::apu::xma_end_of_stream_sentinel, 15U);
   return pkt;
 }
 
@@ -378,7 +378,7 @@ std::vector<std::byte> WrapPeIntoXex2(std::vector<std::byte> pe,
 
   align_hdr(4U);
   const auto pe_name_off = static_cast<std::uint32_t>(hdr.size());
-  constexpr std::string_view pe_name = "xmetal_phase6_e2e.exe";
+  constexpr std::string_view pe_name = "xello_phase6_e2e.exe";
   const auto pe_name_sz =
       AlignUp<std::uint32_t>(static_cast<std::uint32_t>(4U + pe_name.size() + 1U), 4U);
   (void)append_zeros(pe_name_sz);
@@ -722,11 +722,10 @@ std::vector<std::byte> BuildPhase6E2eXex2() {
   std::memcpy(pe_u8 + (k_xma_in_pkt_va - k_img_base), xma2_pkt.data(), xma2_pkt.size());
 
   // 6-ch x 256-sample big-endian float32 sine wave for XAudioSubmitRenderDriverFrame.
-  for (std::uint32_t ch = 0U; ch < xmetal::apu::xaudio_channels; ++ch) {
-    for (std::uint32_t i = 0U; i < xmetal::apu::xaudio_frame_samples; ++i) {
+  for (std::uint32_t ch = 0U; ch < xello::apu::xaudio_channels; ++ch) {
+    for (std::uint32_t i = 0U; i < xello::apu::xaudio_frame_samples; ++i) {
       const float s = (ch < 2U) ? (0.2F * std::sin(0.1F * static_cast<float>(i))) : 0.0F;
-      const std::size_t idx =
-          (static_cast<std::size_t>(ch) * xmetal::apu::xaudio_frame_samples) + i;
+      const std::size_t idx = (static_cast<std::size_t>(ch) * xello::apu::xaudio_frame_samples) + i;
       StoreBigEndian<float>(pe_u8 + (k_xaudio_samples_va - k_img_base) + (idx * sizeof(float)), s);
     }
   }
@@ -743,9 +742,8 @@ std::vector<std::byte> BuildPhase6E2eXex2() {
   return WrapPeIntoXex2(std::move(pe), imports, pdatas);
 }
 
-[[nodiscard]] xmetal::cpu::ppc::PPCContext MakeKernelCtx(
-    std::initializer_list<std::uint64_t> args) {
-  xmetal::cpu::ppc::PPCContext ctx{};
+[[nodiscard]] xello::cpu::ppc::PPCContext MakeKernelCtx(std::initializer_list<std::uint64_t> args) {
+  xello::cpu::ppc::PPCContext ctx{};
   std::size_t idx = 3U;
   for (const std::uint64_t val : args) {
     if (idx <= 10U) {
@@ -759,7 +757,7 @@ std::vector<std::byte> BuildPhase6E2eXex2() {
 
 TEST_CASE("Phase 6 E2E synthetic PPC64 XEX2 runs on live AUHAL + XMA2 + GameController/Keyboard",
           "[runtime][phase6][e2e]") {
-  REQUIRE(xmetal::apu::HasXma2Decoder());
+  REQUIRE(xello::apu::HasXma2Decoder());
 
   const std::vector<std::byte> xex_bytes = BuildPhase6E2eXex2();
 
@@ -777,8 +775,8 @@ TEST_CASE("Phase 6 E2E synthetic PPC64 XEX2 runs on live AUHAL + XMA2 + GameCont
   CHECK(emulator.audio_system()->BackendName() == "auhal");
   CHECK(emulator.input_system()->BackendName() == "gamecontroller");
 
-  auto* auhal = dynamic_cast<xmetal::apu::AuhalAudioSystem*>(emulator.audio_system());
-  auto* mac_input = dynamic_cast<xmetal::hid::MacInputSystem*>(emulator.input_system());
+  auto* auhal = dynamic_cast<xello::apu::AuhalAudioSystem*>(emulator.audio_system());
+  auto* mac_input = dynamic_cast<xello::hid::MacInputSystem*>(emulator.input_system());
   REQUIRE(auhal != nullptr);
   REQUIRE(mac_input != nullptr);
   CHECK(auhal->xma_decoder() != nullptr);
@@ -799,10 +797,10 @@ TEST_CASE("Phase 6 E2E synthetic PPC64 XEX2 runs on live AUHAL + XMA2 + GameCont
   });
 
   const auto slot0_info = mac_input->GetControllerInfo(0U);
-  const bool slot0_is_keyboard = (slot0_info.kind == xmetal::hid::ControllerKind::kKeyboard);
+  const bool slot0_is_keyboard = (slot0_info.kind == xello::hid::ControllerKind::kKeyboard);
   if (slot0_is_keyboard) {
-    (void)mac_input->SetKeyState(xmetal::hid::mac_vk_escape, true);
-    (void)mac_input->SetKeyState(xmetal::hid::mac_vk_escape, false);
+    (void)mac_input->SetKeyState(xello::hid::mac_vk_escape, true);
+    (void)mac_input->SetKeyState(xello::hid::mac_vk_escape, false);
   } else {
     mac_input->gc_driver().TriggerGuideButtonForTesting(0U, true);
     mac_input->gc_driver().TriggerGuideButtonForTesting(0U, false);
@@ -813,11 +811,11 @@ TEST_CASE("Phase 6 E2E synthetic PPC64 XEX2 runs on live AUHAL + XMA2 + GameCont
   // Hold Button A (Z) + Left Stick +Y (W) on live keyboard fallback so guest XamInputGetState
   // observes authentic live input from MacInputSystem!
   if (slot0_is_keyboard) {
-    (void)mac_input->SetKeyState(xmetal::hid::mac_vk_z, true);
-    (void)mac_input->SetKeyState(xmetal::hid::mac_vk_w, true);
+    (void)mac_input->SetKeyState(xello::hid::mac_vk_z, true);
+    (void)mac_input->SetKeyState(xello::hid::mac_vk_w, true);
   } else {
-    xmetal::hid::XInputGamepad gp{};
-    gp.buttons = xmetal::hid::xinput_button_a;
+    xello::hid::XInputGamepad gp{};
+    gp.buttons = xello::hid::xinput_button_a;
     gp.thumb_ly = 32767;
     mac_input->SetVirtualState(0U, gp);
   }
@@ -829,9 +827,9 @@ TEST_CASE("Phase 6 E2E synthetic PPC64 XEX2 runs on live AUHAL + XMA2 + GameCont
   CHECK(report.exit_code == 0U);
   CHECK(report.audio_frames >= 4U);
 
-  const xmetal::memory::Memory& mem = *emulator.memory();
+  const xello::memory::Memory& mem = *emulator.memory();
   CHECK(mem.Read<std::uint32_t>(k_completion_sentinel_va) == k_done_sentinel);
-  CHECK(mem.Read<std::uint32_t>(k_speaker_cfg_va) == xmetal::apu::default_speaker_config);
+  CHECK(mem.Read<std::uint32_t>(k_speaker_cfg_va) == xello::apu::default_speaker_config);
   CHECK(mem.Read<std::uint32_t>(k_xaudio_reg_status_va) == x_status_success);
   CHECK(mem.Read<std::uint32_t>(k_xaudio_sub_status_va) == x_status_success);
   CHECK(mem.Read<std::uint32_t>(k_xaudio_unreg_status_va) == x_status_success);
@@ -861,10 +859,10 @@ TEST_CASE("Phase 6 E2E synthetic PPC64 XEX2 runs on live AUHAL + XMA2 + GameCont
 
   const auto guest_buttons = mem.Read<std::uint16_t>(k_input_state_va + 4U);
   const auto guest_thumb_ly = mem.Read<std::int16_t>(k_input_state_va + 10U);
-  CHECK((guest_buttons & xmetal::hid::xinput_button_a) != 0U);
+  CHECK((guest_buttons & xello::hid::xinput_button_a) != 0U);
   CHECK(guest_thumb_ly > 20000);
 
-  const xmetal::hid::XInputVibration last_vib = mac_input->GetLastVibration(0U);
+  const xello::hid::XInputVibration last_vib = mac_input->GetLastVibration(0U);
   CHECK(last_vib.left_motor_speed == 0x8000U);
   CHECK(last_vib.right_motor_speed == 0x4000U);
 
@@ -878,8 +876,8 @@ TEST_CASE("Phase 6 E2E synthetic PPC64 XEX2 runs on live AUHAL + XMA2 + GameCont
   CHECK(telem.input_poll_max_us < 4000.0);
 
   if (slot0_is_keyboard) {
-    (void)mac_input->SetKeyState(xmetal::hid::mac_vk_z, false);
-    (void)mac_input->SetKeyState(xmetal::hid::mac_vk_w, false);
+    (void)mac_input->SetKeyState(xello::hid::mac_vk_z, false);
+    (void)mac_input->SetKeyState(xello::hid::mac_vk_w, false);
   } else {
     mac_input->ClearVirtualState(0U);
   }
@@ -894,7 +892,7 @@ TEST_CASE("Phase 6 E2E synthetic PPC64 XEX2 runs on live AUHAL + XMA2 + GameCont
 
   REQUIRE(emulator.Initialize(cfg));
   CHECK(emulator.IsInitialized());
-  auto* auhal2 = dynamic_cast<xmetal::apu::AuhalAudioSystem*>(emulator.audio_system());
+  auto* auhal2 = dynamic_cast<xello::apu::AuhalAudioSystem*>(emulator.audio_system());
   REQUIRE(auhal2 != nullptr);
   CHECK(auhal2->xma_decoder()->IsMmioRegistered());
   emulator.Shutdown();
@@ -912,15 +910,15 @@ TEST_CASE("xboxkrnl XMA ordinals delegate all 21 operations cleanly to live XmaD
 
   Emulator emulator;
   REQUIRE(emulator.Initialize(cfg));
-  auto* auhal = dynamic_cast<xmetal::apu::AuhalAudioSystem*>(emulator.audio_system());
+  auto* auhal = dynamic_cast<xello::apu::AuhalAudioSystem*>(emulator.audio_system());
   REQUIRE(auhal != nullptr);
   auhal->SetMuted(true);
 
-  xmetal::memory::Memory& mem = *emulator.memory();
+  xello::memory::Memory& mem = *emulator.memory();
   KernelState& ks = *emulator.kernel_state();
 
   const std::uint32_t scratch =
-      mem.AllocatePhysical(0x10000U, 4096U, xmetal::memory::PageAccess::kReadWrite);
+      mem.AllocatePhysical(0x10000U, 4096U, xello::memory::PageAccess::kReadWrite);
   REQUIRE(scratch != 0U);
 
   const std::uint32_t out_ctx_va = scratch + 0x0000U;
@@ -950,7 +948,7 @@ TEST_CASE("xboxkrnl XMA ordinals delegate all 21 operations cleanly to live XmaD
   xboxkrnl::XMAInitializeContext(ks, ctx);
   CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
 
-  const auto init_data = xmetal::apu::XmaContextData::LoadFromGuest(mem, xma_ctx);
+  const auto init_data = xello::apu::XmaContextData::LoadFromGuest(mem, xma_ctx);
   CHECK(init_data.output_buffer_ptr == out_buf_va);
   CHECK(init_data.output_buffer_block_count == 8U);
   CHECK(init_data.is_stereo);
@@ -985,7 +983,7 @@ TEST_CASE("xboxkrnl XMA ordinals delegate all 21 operations cleanly to live XmaD
   mem.Write<std::uint8_t>(loop_va + 10U, 1U);
   ctx = MakeKernelCtx({xma_ctx, loop_va});
   xboxkrnl::XMASetLoopData(ks, ctx);
-  const auto loop_data = xmetal::apu::XmaContextData::LoadFromGuest(mem, xma_ctx);
+  const auto loop_data = xello::apu::XmaContextData::LoadFromGuest(mem, xma_ctx);
   CHECK(loop_data.loop_start == 32U);
   CHECK(loop_data.loop_end == 63U);
   CHECK(loop_data.loop_count == 2U);
@@ -1040,24 +1038,23 @@ TEST_CASE("xboxkrnl XMA ordinals delegate all 21 operations cleanly to live XmaD
   emulator.Shutdown();
 }
 
-TEST_CASE("TelemetryCollector and XMetalBridge C99 ABI expose live Phase 6 APU and HID metrics",
+TEST_CASE("TelemetryCollector and XelloBridge C99 ABI expose live Phase 6 APU and HID metrics",
           "[runtime][phase6][bridge]") {
   // 1. TelemetryCollector live APU + HID capture and JSON/Summary serialization.
-  xmetal::gpu::NullGraphicsSystem gfx(
-      xmetal::gpu::NullGraphicsConfig{.enable_vblank_thread = false});
-  xmetal::apu::AuhalAudioSystem apu(xmetal::apu::AuhalAudioConfig{
+  xello::gpu::NullGraphicsSystem gfx(xello::gpu::NullGraphicsConfig{.enable_vblank_thread = false});
+  xello::apu::AuhalAudioSystem apu(xello::apu::AuhalAudioConfig{
       .enable_pump_thread = false,
       .enable_xma_worker = false,
       .headless_mode = true,
       .respect_cvars = false,
       .mute = true,
   });
-  xmetal::hid::MacInputSystem hid(xmetal::hid::MacInputConfig{});
+  xello::hid::MacInputSystem hid(xello::hid::MacInputConfig{});
   REQUIRE(gfx.Initialize(nullptr));
   REQUIRE(apu.Initialize(nullptr));
   REQUIRE(hid.Initialize());
 
-  xmetal::hid::XInputState st{};
+  xello::hid::XInputState st{};
   (void)hid.GetState(0U, &st);
 
   TelemetryCollector collector;
@@ -1083,44 +1080,44 @@ TEST_CASE("TelemetryCollector and XMetalBridge C99 ABI expose live Phase 6 APU a
   apu.Shutdown();
   gfx.Shutdown();
 
-  // 2. Pure C99 XMetalBridge API round-trip.
-  XMetalEngine* engine = xmetal_engine_create();
+  // 2. Pure C99 XelloBridge API round-trip.
+  XelloEngine* engine = xello_engine_create();
   REQUIRE(engine != nullptr);
 
-  XMetalAudioTelemetry audio_t{};
-  REQUIRE(xmetal_engine_get_audio_telemetry(engine, &audio_t) == 0);
+  XelloAudioTelemetry audio_t{};
+  REQUIRE(xello_engine_get_audio_telemetry(engine, &audio_t) == 0);
   CHECK(audio_t.xma_muted_contexts == 0U);
   CHECK(audio_t.latency_ms <= 10.67);
   CHECK(audio_t.hardware_buffer_frames > 0U);
 
-  REQUIRE(xmetal_engine_set_audio_muted(engine, 1U) == 0);
-  REQUIRE(xmetal_engine_set_audio_force_stereo(engine, 1U) == 0);
-  REQUIRE(xmetal_engine_get_audio_telemetry(engine, &audio_t) == 0);
+  REQUIRE(xello_engine_set_audio_muted(engine, 1U) == 0);
+  REQUIRE(xello_engine_set_audio_force_stereo(engine, 1U) == 0);
+  REQUIRE(xello_engine_get_audio_telemetry(engine, &audio_t) == 0);
   CHECK(audio_t.muted == 1U);
   CHECK(audio_t.force_stereo == 1U);
-  REQUIRE(xmetal_engine_set_audio_muted(engine, 0U) == 0);
-  REQUIRE(xmetal_engine_set_audio_force_stereo(engine, 0U) == 0);
+  REQUIRE(xello_engine_set_audio_muted(engine, 0U) == 0);
+  REQUIRE(xello_engine_set_audio_force_stereo(engine, 0U) == 0);
 
-  XMetalInputTelemetry input_t{};
-  REQUIRE(xmetal_engine_get_input_telemetry(engine, &input_t) == 0);
+  XelloInputTelemetry input_t{};
+  REQUIRE(xello_engine_get_input_telemetry(engine, &input_t) == 0);
   CHECK(input_t.connected_controllers >= 1U);
   CHECK(input_t.poll_max_us < 4000.0);
 
-  XMetalControllerInfo ctrl_info{};
-  REQUIRE(xmetal_engine_get_controller_info(engine, 0U, &ctrl_info) == 0);
+  XelloControllerInfo ctrl_info{};
+  REQUIRE(xello_engine_get_controller_info(engine, 0U, &ctrl_info) == 0);
   CHECK(ctrl_info.connected == 1U);
   CHECK(ctrl_info.user_index == 0U);
   CHECK(std::strlen(ctrl_info.vendor_name) > 0U);
-  XMetalControllerInfo slot1_info{};
-  REQUIRE(xmetal_engine_get_controller_info(engine, 1U, &slot1_info) == 0);
+  XelloControllerInfo slot1_info{};
+  REQUIRE(xello_engine_get_controller_info(engine, 1U, &slot1_info) == 0);
   CHECK(slot1_info.user_index == 1U);
-  CHECK(xmetal_engine_get_controller_info(engine, 99U, &ctrl_info) != 0);
-  CHECK(xmetal_engine_get_controller_info(engine, 0U, nullptr) != 0);
-  CHECK(xmetal_engine_get_controller_info(nullptr, 0U, &ctrl_info) != 0);
+  CHECK(xello_engine_get_controller_info(engine, 99U, &ctrl_info) != 0);
+  CHECK(xello_engine_get_controller_info(engine, 0U, nullptr) != 0);
+  CHECK(xello_engine_get_controller_info(nullptr, 0U, &ctrl_info) != 0);
 
-  const XMetalGuideButtonAction action = xmetal_engine_query_guide_button_action(engine);
+  const XelloGuideButtonAction action = xello_engine_query_guide_button_action(engine);
   CHECK(static_cast<std::uint32_t>(action) <=
-        static_cast<std::uint32_t>(XMETAL_GUIDE_BUTTON_ACTION_DISABLED));
+        static_cast<std::uint32_t>(XELLO_GUIDE_BUTTON_ACTION_DISABLED));
 
   struct GuideHits {
     std::atomic<std::uint32_t> pressed{0U};
@@ -1135,37 +1132,37 @@ TEST_CASE("TelemetryCollector and XMetalBridge C99 ABI expose live Phase 6 APU a
       h->released.fetch_add(1U, std::memory_order_acq_rel);
     }
   };
-  REQUIRE(xmetal_engine_set_guide_button_callback(engine, cb, &hits) == 0);
-  REQUIRE(xmetal_engine_set_keyboard_key(engine, xmetal::hid::mac_vk_escape, 1U) == 0);
-  REQUIRE(xmetal_engine_set_keyboard_key(engine, xmetal::hid::mac_vk_escape, 0U) == 0);
+  REQUIRE(xello_engine_set_guide_button_callback(engine, cb, &hits) == 0);
+  REQUIRE(xello_engine_set_keyboard_key(engine, xello::hid::mac_vk_escape, 1U) == 0);
+  REQUIRE(xello_engine_set_keyboard_key(engine, xello::hid::mac_vk_escape, 0U) == 0);
   if (ctrl_info.controller_kind ==
-      static_cast<std::uint8_t>(xmetal::hid::ControllerKind::kKeyboard)) {
+      static_cast<std::uint8_t>(xello::hid::ControllerKind::kKeyboard)) {
     CHECK(hits.pressed.load(std::memory_order_acquire) == 1U);
     CHECK(hits.released.load(std::memory_order_acquire) == 1U);
   }
-  REQUIRE(xmetal_engine_set_guide_button_callback(engine, nullptr, nullptr) == 0);
+  REQUIRE(xello_engine_set_guide_button_callback(engine, nullptr, nullptr) == 0);
 
   // Exhaustive null-engine & null-output parameter guard checks across the C99 bridge ABI.
-  CHECK(xmetal_query_host_telemetry(nullptr) != 0);
-  CHECK(xmetal_engine_get_audio_telemetry(nullptr, &audio_t) != 0);
-  CHECK(xmetal_engine_get_audio_telemetry(engine, nullptr) != 0);
-  CHECK(xmetal_engine_get_input_telemetry(nullptr, &input_t) != 0);
-  CHECK(xmetal_engine_get_input_telemetry(engine, nullptr) != 0);
-  CHECK(xmetal_engine_set_audio_muted(nullptr, 1U) != 0);
-  CHECK(xmetal_engine_set_audio_force_stereo(nullptr, 1U) != 0);
-  CHECK(xmetal_engine_query_guide_button_action(nullptr) == XMETAL_GUIDE_BUTTON_ACTION_UNKNOWN);
-  CHECK(xmetal_engine_set_keyboard_key(nullptr, xmetal::hid::mac_vk_z, 1U) != 0);
-  CHECK(xmetal_engine_set_guide_button_callback(nullptr, cb, &hits) != 0);
-  CHECK(xmetal_engine_open_guide_button_settings(nullptr, nullptr, 0U) != 0);
+  CHECK(xello_query_host_telemetry(nullptr) != 0);
+  CHECK(xello_engine_get_audio_telemetry(nullptr, &audio_t) != 0);
+  CHECK(xello_engine_get_audio_telemetry(engine, nullptr) != 0);
+  CHECK(xello_engine_get_input_telemetry(nullptr, &input_t) != 0);
+  CHECK(xello_engine_get_input_telemetry(engine, nullptr) != 0);
+  CHECK(xello_engine_set_audio_muted(nullptr, 1U) != 0);
+  CHECK(xello_engine_set_audio_force_stereo(nullptr, 1U) != 0);
+  CHECK(xello_engine_query_guide_button_action(nullptr) == XELLO_GUIDE_BUTTON_ACTION_UNKNOWN);
+  CHECK(xello_engine_set_keyboard_key(nullptr, xello::hid::mac_vk_z, 1U) != 0);
+  CHECK(xello_engine_set_guide_button_callback(nullptr, cb, &hits) != 0);
+  CHECK(xello_engine_open_guide_button_settings(nullptr, nullptr, 0U) != 0);
 
   char tiny_err_buf[1]{'X'};
-  CHECK(xmetal_engine_open_guide_button_settings(nullptr, tiny_err_buf, sizeof(tiny_err_buf)) != 0);
+  CHECK(xello_engine_open_guide_button_settings(nullptr, tiny_err_buf, sizeof(tiny_err_buf)) != 0);
   CHECK(tiny_err_buf[0] == '\0');
 
   char err_buf[64]{};
-  CHECK(xmetal_engine_open_guide_button_settings(nullptr, err_buf, sizeof(err_buf)) != 0);
+  CHECK(xello_engine_open_guide_button_settings(nullptr, err_buf, sizeof(err_buf)) != 0);
   CHECK(std::strlen(err_buf) > 0U);
 
-  xmetal_engine_destroy(nullptr);
-  xmetal_engine_destroy(engine);
+  xello_engine_destroy(nullptr);
+  xello_engine_destroy(engine);
 }

@@ -1,16 +1,16 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/kernel/export_resolver.h"
+#include "xello/kernel/export_resolver.h"
 
-#include "xmetal/base/bit_ops.h"
-#include "xmetal/base/logging.h"
+#include "xello/base/bit_ops.h"
+#include "xello/base/logging.h"
 
 #include <algorithm>
 #include <cctype>
 #include <utility>
 
-namespace xmetal::kernel {
+namespace xello::kernel {
 
 namespace {
 
@@ -520,50 +520,49 @@ constexpr OrdinalSeed xbdm_ordinals[] = {
   return std::string(name);
 }
 
-void WritePatchedU32(xmetal::memory::Memory& memory, std::uint32_t guest_addr,
-                     std::uint32_t value) {
+void WritePatchedU32(xello::memory::Memory& memory, std::uint32_t guest_addr, std::uint32_t value) {
   const auto page_base =
-      xmetal::base::AlignDown<std::uint32_t>(guest_addr, xmetal::memory::guest_page_size_4k);
-  const xmetal::memory::PageAccess prev = memory.QueryProtect(page_base);
-  const bool needs_temp_write = !xmetal::memory::HasWriteAccess(prev);
+      xello::base::AlignDown<std::uint32_t>(guest_addr, xello::memory::guest_page_size_4k);
+  const xello::memory::PageAccess prev = memory.QueryProtect(page_base);
+  const bool needs_temp_write = !xello::memory::HasWriteAccess(prev);
 
   if (needs_temp_write) {
     (void)memory.Protect(
-        page_base, xmetal::memory::guest_page_size_4k,
-        xmetal::memory::CombinePageAccess(prev, xmetal::memory::PageAccess::kReadWrite));
+        page_base, xello::memory::guest_page_size_4k,
+        xello::memory::CombinePageAccess(prev, xello::memory::PageAccess::kReadWrite));
   }
 
   memory.Write<std::uint32_t>(guest_addr, value);
 
   if (needs_temp_write) {
-    (void)memory.Protect(page_base, xmetal::memory::guest_page_size_4k, prev);
+    (void)memory.Protect(page_base, xello::memory::guest_page_size_4k, prev);
   }
 }
 
-void WritePatchedThunk(xmetal::memory::Memory& memory, std::uint32_t thunk_addr, std::uint32_t w0,
+void WritePatchedThunk(xello::memory::Memory& memory, std::uint32_t thunk_addr, std::uint32_t w0,
                        std::uint32_t w1, std::uint32_t w2, std::uint32_t w3) {
   const auto first_page =
-      xmetal::base::AlignDown<std::uint32_t>(thunk_addr, xmetal::memory::guest_page_size_4k);
+      xello::base::AlignDown<std::uint32_t>(thunk_addr, xello::memory::guest_page_size_4k);
   const auto last_page =
-      xmetal::base::AlignDown<std::uint32_t>(thunk_addr + 12U, xmetal::memory::guest_page_size_4k);
+      xello::base::AlignDown<std::uint32_t>(thunk_addr + 12U, xello::memory::guest_page_size_4k);
 
-  const xmetal::memory::PageAccess prev0 = memory.QueryProtect(first_page);
-  const bool rw0 = !xmetal::memory::HasWriteAccess(prev0);
-  xmetal::memory::PageAccess prev1 = prev0;
+  const xello::memory::PageAccess prev0 = memory.QueryProtect(first_page);
+  const bool rw0 = !xello::memory::HasWriteAccess(prev0);
+  xello::memory::PageAccess prev1 = prev0;
   bool rw1 = false;
 
   if (rw0) {
     (void)memory.Protect(
-        first_page, xmetal::memory::guest_page_size_4k,
-        xmetal::memory::CombinePageAccess(prev0, xmetal::memory::PageAccess::kReadWrite));
+        first_page, xello::memory::guest_page_size_4k,
+        xello::memory::CombinePageAccess(prev0, xello::memory::PageAccess::kReadWrite));
   }
   if (last_page != first_page) {
     prev1 = memory.QueryProtect(last_page);
-    rw1 = !xmetal::memory::HasWriteAccess(prev1);
+    rw1 = !xello::memory::HasWriteAccess(prev1);
     if (rw1) {
       (void)memory.Protect(
-          last_page, xmetal::memory::guest_page_size_4k,
-          xmetal::memory::CombinePageAccess(prev1, xmetal::memory::PageAccess::kReadWrite));
+          last_page, xello::memory::guest_page_size_4k,
+          xello::memory::CombinePageAccess(prev1, xello::memory::PageAccess::kReadWrite));
     }
   }
 
@@ -573,10 +572,10 @@ void WritePatchedThunk(xmetal::memory::Memory& memory, std::uint32_t thunk_addr,
   memory.Write<std::uint32_t>(thunk_addr + 12U, w3);
 
   if (rw1) {
-    (void)memory.Protect(last_page, xmetal::memory::guest_page_size_4k, prev1);
+    (void)memory.Protect(last_page, xello::memory::guest_page_size_4k, prev1);
   }
   if (rw0) {
-    (void)memory.Protect(first_page, xmetal::memory::guest_page_size_4k, prev0);
+    (void)memory.Protect(first_page, xello::memory::guest_page_size_4k, prev0);
   }
 }
 
@@ -714,7 +713,7 @@ std::vector<std::string> ExportResolver::KnownLibraries() const {
 // ModuleManager
 // ============================================================================
 
-ModuleManager::ModuleManager(xmetal::memory::Memory* memory, ExportResolver* resolver) noexcept
+ModuleManager::ModuleManager(xello::memory::Memory* memory, ExportResolver* resolver) noexcept
     : memory_(memory), resolver_(resolver) {}
 
 XexModule* ModuleManager::LoadModuleFromBuffer(std::string_view name,
@@ -738,7 +737,7 @@ XexModule* ModuleManager::LoadModuleFromBuffer(std::string_view name,
 }
 
 XexModule* ModuleManager::LoadModuleFromVfs(std::string_view vfs_path,
-                                            const xmetal::vfs::VirtualFileSystem& vfs,
+                                            const xello::vfs::VirtualFileSystem& vfs,
                                             const XexKeyRing& key_ring, XexLoadResult* out_result) {
   auto mod = std::make_unique<XexModule>();
   const XexLoadResult result = mod->LoadFromVfs(vfs_path, vfs, memory_, key_ring);
@@ -790,7 +789,7 @@ XexModule* ModuleManager::FindModule(std::string_view name) const {
 }
 
 ImportResolutionReport ModuleManager::ResolveImports(XexModule& module,
-                                                     const xmetal::vfs::VirtualFileSystem* vfs,
+                                                     const xello::vfs::VirtualFileSystem* vfs,
                                                      const XexKeyRing* key_ring) {
   ImportResolutionReport report{};
   std::unordered_set<std::string> resolving_set;
@@ -799,7 +798,7 @@ ImportResolutionReport ModuleManager::ResolveImports(XexModule& module,
 }
 
 void ModuleManager::ResolveImportsInternal(XexModule& module,
-                                           const xmetal::vfs::VirtualFileSystem* vfs,
+                                           const xello::vfs::VirtualFileSystem* vfs,
                                            const XexKeyRing* key_ring,
                                            std::unordered_set<std::string>& resolving_set,
                                            ImportResolutionReport* report) {
@@ -929,4 +928,4 @@ void ModuleManager::UnloadAll() {
   modules_.clear();
 }
 
-}  // namespace xmetal::kernel
+}  // namespace xello::kernel

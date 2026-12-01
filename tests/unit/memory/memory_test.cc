@@ -1,11 +1,11 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/memory/memory.h"
+#include "xello/memory/memory.h"
 
-#include "xmetal/memory/dirty_tracker.h"
-#include "xmetal/memory/heap.h"
-#include "xmetal/memory/module_info.h"
+#include "xello/memory/dirty_tracker.h"
+#include "xello/memory/heap.h"
+#include "xello/memory/module_info.h"
 
 #include <array>
 #include <catch2/catch_test_macros.hpp>
@@ -34,7 +34,7 @@ vm_prot_t QueryHostCurrentProt(const void* ptr) {
 }  // namespace
 
 TEST_CASE("Memory initializes 512 MiB RW backing and zero-copy mirrors cleanly", "[memory][uma]") {
-  xmetal::memory::Memory mem;
+  xello::memory::Memory mem;
   REQUIRE(mem.Initialize());
   REQUIRE(mem.IsInitialized());
 
@@ -42,11 +42,11 @@ TEST_CASE("Memory initializes 512 MiB RW backing and zero-copy mirrors cleanly",
   REQUIRE(mem.virtual_membase() != nullptr);
   REQUIRE(mem.dirty_table_base() != nullptr);
   CHECK((reinterpret_cast<std::uintptr_t>(mem.physical_ram_backing_rw()) %
-         xmetal::memory::host_page_size_16k) == 0U);
+         xello::memory::host_page_size_16k) == 0U);
   CHECK((reinterpret_cast<std::uintptr_t>(mem.virtual_membase()) %
-         xmetal::memory::host_page_size_16k) == 0U);
+         xello::memory::host_page_size_16k) == 0U);
   CHECK((reinterpret_cast<std::uintptr_t>(mem.dirty_table_base()) %
-         xmetal::memory::cache_line_bytes) == 0U);
+         xello::memory::cache_line_bytes) == 0U);
 
   // Verify permanently-RW backing has VM_PROT_READ | VM_PROT_WRITE.
   const vm_prot_t backing_prot = QueryHostCurrentProt(mem.physical_ram_backing_rw());
@@ -55,12 +55,12 @@ TEST_CASE("Memory initializes 512 MiB RW backing and zero-copy mirrors cleanly",
   // 1. Write via 0xA0000000 + offset and verify mirror coherence across 0xC, backing, and 0xE.
   constexpr std::uint32_t kPhysOffset = 0x00123400U;
   constexpr std::uint32_t kPatternA = 0x11223344U;
-  mem.Write<std::uint32_t>(xmetal::memory::physical_mirror_64k_base + kPhysOffset, kPatternA);
+  mem.Write<std::uint32_t>(xello::memory::physical_mirror_64k_base + kPhysOffset, kPatternA);
 
-  CHECK(mem.Read<std::uint32_t>(xmetal::memory::physical_mirror_16m_base + kPhysOffset) ==
+  CHECK(mem.Read<std::uint32_t>(xello::memory::physical_mirror_16m_base + kPhysOffset) ==
         kPatternA);
-  CHECK(mem.Read<std::uint32_t>(xmetal::memory::physical_mirror_4k_base +
-                                (kPhysOffset - xmetal::memory::physical_mirror_4k_offset)) ==
+  CHECK(mem.Read<std::uint32_t>(xello::memory::physical_mirror_4k_base +
+                                (kPhysOffset - xello::memory::physical_mirror_4k_offset)) ==
         kPatternA);
 
   // Verify raw big-endian byte layout in physical_ram_backing_rw().
@@ -72,9 +72,9 @@ TEST_CASE("Memory initializes 512 MiB RW backing and zero-copy mirrors cleanly",
 
   // 2. Write via 0xC0000000 and verify across 0xA, 0xE, and backing.
   constexpr std::uint64_t kPatternC = 0x0123456789ABCDEFULL;
-  mem.Write<std::uint64_t>(xmetal::memory::physical_mirror_16m_base + 0x20000U, kPatternC);
-  CHECK(mem.Read<std::uint64_t>(xmetal::memory::physical_mirror_64k_base + 0x20000U) == kPatternC);
-  CHECK(mem.Read<std::uint64_t>(xmetal::memory::physical_mirror_4k_base + 0x1F000U) == kPatternC);
+  mem.Write<std::uint64_t>(xello::memory::physical_mirror_16m_base + 0x20000U, kPatternC);
+  CHECK(mem.Read<std::uint64_t>(xello::memory::physical_mirror_64k_base + 0x20000U) == kPatternC);
+  CHECK(mem.Read<std::uint64_t>(xello::memory::physical_mirror_4k_base + 0x1F000U) == kPatternC);
 
   // 3. Write via 0xE0000000 -> lands at physical 0x00001000 (+0x1000 offset).
   constexpr std::uint32_t kPatternE = 0xCAFEBABEU;
@@ -134,10 +134,10 @@ TEST_CASE("Memory initializes 512 MiB RW backing and zero-copy mirrors cleanly",
 
 TEST_CASE("16 KiB/4 KiB shadow pages, protect_zero, scribble_heap, and <= 8 MiB metadata KPI",
           "[memory][heap]") {
-  static_assert(sizeof(xmetal::memory::ShadowPageEntry) == 4U);
+  static_assert(sizeof(xello::memory::ShadowPageEntry) == 4U);
 
-  xmetal::memory::Memory mem;
-  REQUIRE(mem.Initialize(xmetal::memory::MemoryConfig{
+  xello::memory::Memory mem;
+  REQUIRE(mem.Initialize(xello::memory::MemoryConfig{
       .protect_zero = true,
       .scribble_heap = true,
   }));
@@ -145,25 +145,25 @@ TEST_CASE("16 KiB/4 KiB shadow pages, protect_zero, scribble_heap, and <= 8 MiB 
   // Metadata KPI: combined metadata outside 512 MiB physical backing must be <= 8 MiB.
   const std::size_t metadata_bytes = mem.TotalMetadataBytes();
   INFO("TotalMetadataBytes() = " << metadata_bytes << " bytes");
-  CHECK(metadata_bytes <= xmetal::memory::max_metadata_budget_bytes);
-  CHECK(metadata_bytes >= xmetal::memory::ShadowPageTable::MetadataBytes() +
-                              xmetal::memory::DirtyTracker::MetadataBytes());
+  CHECK(metadata_bytes <= xello::memory::max_metadata_budget_bytes);
+  CHECK(metadata_bytes >= xello::memory::ShadowPageTable::MetadataBytes() +
+                              xello::memory::DirtyTracker::MetadataBytes());
 
   // 1. protect_zero = true guards 0x0000..0x0FFF logically while allowing 0x1000..0x3FFF probe
   //    inside the same 16 KiB Apple Silicon host page without any host SIGSEGV fault.
   const auto page0 = mem.shadow_page_table().LoadAddress(0x00000000U);
   CHECK(page0.IsAllocated());
   CHECK(page0.IsGuard());
-  CHECK(page0.Access() == xmetal::memory::PageAccess::kNoAccess);
-  CHECK(mem.QueryProtect(0x00000000U) == xmetal::memory::PageAccess::kNoAccess);
-  CHECK(!mem.AllocateAt(0x00000000U, 0x1000U, xmetal::memory::PageAccess::kReadWrite));
+  CHECK(page0.Access() == xello::memory::PageAccess::kNoAccess);
+  CHECK(mem.QueryProtect(0x00000000U) == xello::memory::PageAccess::kNoAccess);
+  CHECK(!mem.AllocateAt(0x00000000U, 0x1000U, xello::memory::PageAccess::kReadWrite));
 
-  REQUIRE(mem.AllocateAt(0x00001000U, 0x3000U, xmetal::memory::PageAccess::kReadWrite));
+  REQUIRE(mem.AllocateAt(0x00001000U, 0x3000U, xello::memory::PageAccess::kReadWrite));
   CHECK(mem.QuerySize(0x00001000U) == 0x3000U);
   CHECK(mem.QuerySize(0x00002500U) == 0x3000U);
-  CHECK(mem.QueryProtect(0x00000000U) == xmetal::memory::PageAccess::kNoAccess);
+  CHECK(mem.QueryProtect(0x00000000U) == xello::memory::PageAccess::kNoAccess);
   CHECK(mem.shadow_page_table().LoadAddress(0x00000000U).IsGuard());
-  CHECK(mem.QueryProtect(0x00001000U) == xmetal::memory::PageAccess::kReadWrite);
+  CHECK(mem.QueryProtect(0x00001000U) == xello::memory::PageAccess::kReadWrite);
   CHECK(mem.shadow_page_table().HasMixedSubPageState(0x00000000U));
 
   // Verify scribble_heap (0xCD fill) on newly allocated 0x1000..0x3FFF without host fault.
@@ -177,34 +177,34 @@ TEST_CASE("16 KiB/4 KiB shadow pages, protect_zero, scribble_heap, and <= 8 MiB 
   CHECK(mem.Read<std::uint32_t>(0x00003FFCU) == 0x13572468U);
 
   // Re-applying kNoAccess to 0x0000 must NEVER revoke host RW from sibling 0x1000..0x3FFF.
-  xmetal::memory::PageAccess old_access = xmetal::memory::PageAccess::kReadWrite;
-  REQUIRE(mem.Protect(0x00000000U, 0x1000U, xmetal::memory::PageAccess::kNoAccess, &old_access));
-  CHECK(old_access == xmetal::memory::PageAccess::kNoAccess);
+  xello::memory::PageAccess old_access = xello::memory::PageAccess::kReadWrite;
+  REQUIRE(mem.Protect(0x00000000U, 0x1000U, xello::memory::PageAccess::kNoAccess, &old_access));
+  CHECK(old_access == xello::memory::PageAccess::kNoAccess);
   mem.Write<std::uint32_t>(0x00002000U, 0x99887766U);
   CHECK(mem.Read<std::uint32_t>(0x00002000U) == 0x99887766U);
 
   // 2. Non-fixed 4 KiB VirtualHeap allocations align to 16 KiB host boundaries by default.
   const std::uint32_t va1 =
-      mem.AllocateVirtual(0x1000U, 0x1000U, xmetal::memory::PageAccess::kReadWrite);
+      mem.AllocateVirtual(0x1000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
   const std::uint32_t va2 =
-      mem.AllocateVirtual(0x1000U, 0x1000U, xmetal::memory::PageAccess::kReadWrite);
+      mem.AllocateVirtual(0x1000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
   REQUIRE(va1 != 0U);
   REQUIRE(va2 != 0U);
-  CHECK((va1 % xmetal::memory::host_page_size_16k) == 0U);
-  CHECK((va2 % xmetal::memory::host_page_size_16k) == 0U);
+  CHECK((va1 % xello::memory::host_page_size_16k) == 0U);
+  CHECK((va2 % xello::memory::host_page_size_16k) == 0U);
   CHECK(va1 != va2);
   CHECK(mem.Read<std::uint8_t>(va1) == 0xCDU);
   CHECK(mem.Read<std::uint8_t>(va2) == 0xCDU);
 
   // 3. Mixed 4 KiB .text (ExecuteRead) + .data (ReadWrite) inside one 16 KiB host page at
   //    XEX2 image base 0x82000000.
-  REQUIRE(mem.AllocateAt(0x82000000U, 0x1000U, xmetal::memory::PageAccess::kExecuteRead));
-  REQUIRE(mem.AllocateAt(0x82001000U, 0x1000U, xmetal::memory::PageAccess::kReadWrite));
-  REQUIRE(mem.AllocateAt(0x82002000U, 0x1000U, xmetal::memory::PageAccess::kReadOnly));
+  REQUIRE(mem.AllocateAt(0x82000000U, 0x1000U, xello::memory::PageAccess::kExecuteRead));
+  REQUIRE(mem.AllocateAt(0x82001000U, 0x1000U, xello::memory::PageAccess::kReadWrite));
+  REQUIRE(mem.AllocateAt(0x82002000U, 0x1000U, xello::memory::PageAccess::kReadOnly));
 
-  CHECK(mem.QueryProtect(0x82000000U) == xmetal::memory::PageAccess::kExecuteRead);
-  CHECK(mem.QueryProtect(0x82001000U) == xmetal::memory::PageAccess::kReadWrite);
-  CHECK(mem.QueryProtect(0x82002000U) == xmetal::memory::PageAccess::kReadOnly);
+  CHECK(mem.QueryProtect(0x82000000U) == xello::memory::PageAccess::kExecuteRead);
+  CHECK(mem.QueryProtect(0x82001000U) == xello::memory::PageAccess::kReadWrite);
+  CHECK(mem.QueryProtect(0x82002000U) == xello::memory::PageAccess::kReadOnly);
   CHECK(mem.shadow_page_table().HasMixedSubPageState(0x82000000U));
 
   // Host OS page must NEVER have VM_PROT_EXECUTE (guest PPC code executes in MAP_JIT).
@@ -232,14 +232,14 @@ TEST_CASE("16 KiB/4 KiB shadow pages, protect_zero, scribble_heap, and <= 8 MiB 
   // 4. Unified PhysicalHeap prevents double allocation across 0xA / 0xC / 0xE mirrors and
   //    NEVER mprotects physical_ram_backing_rw_.
   const std::uint32_t phys_a =
-      mem.AllocatePhysical(0x10000U, 0x10000U, xmetal::memory::PageAccess::kReadWrite,
-                           xmetal::memory::PhysicalMirror::kMirror64K);
+      mem.AllocatePhysical(0x10000U, 0x10000U, xello::memory::PageAccess::kReadWrite,
+                           xello::memory::PhysicalMirror::kMirror64K);
   const std::uint32_t phys_c =
-      mem.AllocatePhysical(0x10000U, 0x10000U, xmetal::memory::PageAccess::kReadWrite,
-                           xmetal::memory::PhysicalMirror::kMirror16M);
+      mem.AllocatePhysical(0x10000U, 0x10000U, xello::memory::PageAccess::kReadWrite,
+                           xello::memory::PhysicalMirror::kMirror16M);
   const std::uint32_t phys_e =
-      mem.AllocatePhysical(0x4000U, 0x4000U, xmetal::memory::PageAccess::kReadWrite,
-                           xmetal::memory::PhysicalMirror::kMirror4K);
+      mem.AllocatePhysical(0x4000U, 0x4000U, xello::memory::PageAccess::kReadWrite,
+                           xello::memory::PhysicalMirror::kMirror4K);
   REQUIRE(phys_a >= 0xA0000000U);
   REQUIRE(phys_c >= 0xC0000000U);
   REQUIRE(phys_e >= 0xE0000000U);
@@ -249,25 +249,25 @@ TEST_CASE("16 KiB/4 KiB shadow pages, protect_zero, scribble_heap, and <= 8 MiB 
   CHECK(mem.Read<std::uint32_t>(phys_e) == 0xCDCDCDCDU);
 
   // Physical pages allocated through 0xA cannot be double-allocated through 0xC or 0xE.
-  const std::uint32_t phys_a_raw = xmetal::memory::Memory::PhysicalMirrorToPhysical(phys_a);
-  const std::uint32_t phys_a_in_c = xmetal::memory::Memory::PhysicalToVirtualMirror(
-      phys_a_raw, xmetal::memory::PhysicalMirror::kMirror16M);
-  CHECK(!mem.AllocateAt(phys_a_in_c, 0x1000U, xmetal::memory::PageAccess::kReadWrite));
+  const std::uint32_t phys_a_raw = xello::memory::Memory::PhysicalMirrorToPhysical(phys_a);
+  const std::uint32_t phys_a_in_c = xello::memory::Memory::PhysicalToVirtualMirror(
+      phys_a_raw, xello::memory::PhysicalMirror::kMirror16M);
+  CHECK(!mem.AllocateAt(phys_a_in_c, 0x1000U, xello::memory::PageAccess::kReadWrite));
 
   // Protect on physical mirror records logical access without mprotecting backing RW!
-  REQUIRE(mem.Protect(phys_a, 0x10000U, xmetal::memory::PageAccess::kReadOnly));
-  CHECK(mem.QueryProtect(phys_a) == xmetal::memory::PageAccess::kReadOnly);
-  CHECK(mem.QueryProtect(phys_a_in_c) == xmetal::memory::PageAccess::kReadOnly);
+  REQUIRE(mem.Protect(phys_a, 0x10000U, xello::memory::PageAccess::kReadOnly));
+  CHECK(mem.QueryProtect(phys_a) == xello::memory::PageAccess::kReadOnly);
+  CHECK(mem.QueryProtect(phys_a_in_c) == xello::memory::PageAccess::kReadOnly);
   const vm_prot_t backing_prot_after = QueryHostCurrentProt(mem.physical_ram_backing_rw());
   CHECK((backing_prot_after & (VM_PROT_READ | VM_PROT_WRITE)) == (VM_PROT_READ | VM_PROT_WRITE));
 
   // 5. protect_zero = false allows null-page read/write (e.g. Saints Row 2006 compatibility).
-  xmetal::memory::Memory mem_no_zero_guard;
-  REQUIRE(mem_no_zero_guard.Initialize(xmetal::memory::MemoryConfig{
+  xello::memory::Memory mem_no_zero_guard;
+  REQUIRE(mem_no_zero_guard.Initialize(xello::memory::MemoryConfig{
       .protect_zero = false,
       .scribble_heap = false,
   }));
-  CHECK(mem_no_zero_guard.QueryProtect(0x00000000U) == xmetal::memory::PageAccess::kReadWrite);
+  CHECK(mem_no_zero_guard.QueryProtect(0x00000000U) == xello::memory::PageAccess::kReadWrite);
   CHECK(!mem_no_zero_guard.shadow_page_table().LoadAddress(0x00000000U).IsGuard());
   CHECK(mem_no_zero_guard.Read<std::uint32_t>(0x00000000U) == 0U);
   mem_no_zero_guard.Write<std::uint32_t>(0x00000000U, 0x12345678U);
@@ -277,21 +277,21 @@ TEST_CASE("16 KiB/4 KiB shadow pages, protect_zero, scribble_heap, and <= 8 MiB 
 TEST_CASE("Memory uninitialized/reinit lifecycle and bulk Virtual/Physical copy/fill/zero paths",
           "[memory][uma]") {
   // 1. Uninitialized Memory returns safe defaults / no-ops everywhere.
-  xmetal::memory::Memory mem;
-  const xmetal::memory::Memory& const_mem = mem;
+  xello::memory::Memory mem;
+  const xello::memory::Memory& const_mem = mem;
   CHECK(!mem.IsInitialized());
   CHECK(mem.dirty_table_base() == nullptr);
   CHECK(const_mem.dirty_table_base() == nullptr);
   CHECK(mem.LookupHeap(0x00010000U) == nullptr);
   CHECK(const_mem.LookupHeap(0x82000000U) == nullptr);
-  CHECK(mem.AllocateVirtual(0x1000U, 0x1000U, xmetal::memory::PageAccess::kReadWrite) == 0U);
-  CHECK(mem.AllocatePhysical(0x1000U, 0x1000U, xmetal::memory::PageAccess::kReadWrite) == 0U);
-  CHECK(!mem.AllocateAt(0x82000000U, 0x1000U, xmetal::memory::PageAccess::kReadWrite));
+  CHECK(mem.AllocateVirtual(0x1000U, 0x1000U, xello::memory::PageAccess::kReadWrite) == 0U);
+  CHECK(mem.AllocatePhysical(0x1000U, 0x1000U, xello::memory::PageAccess::kReadWrite) == 0U);
+  CHECK(!mem.AllocateAt(0x82000000U, 0x1000U, xello::memory::PageAccess::kReadWrite));
   CHECK(!mem.Deallocate(0x82000000U));
-  CHECK(!mem.Protect(0x82000000U, 0x1000U, xmetal::memory::PageAccess::kReadOnly));
+  CHECK(!mem.Protect(0x82000000U, 0x1000U, xello::memory::PageAccess::kReadOnly));
   CHECK(mem.QuerySize(0x82000000U) == 0U);
-  CHECK(mem.QueryProtect(0x82000000U) == xmetal::memory::PageAccess::kNoAccess);
-  CHECK(mem.TotalMetadataBytes() >= xmetal::memory::ShadowPageTable::MetadataBytes());
+  CHECK(mem.QueryProtect(0x82000000U) == xello::memory::PageAccess::kNoAccess);
+  CHECK(mem.TotalMetadataBytes() >= xello::memory::ShadowPageTable::MetadataBytes());
 
   std::array<std::uint8_t, 64> tmp{};
   mem.CopyToGuest(0xA0000000U, tmp.data(), tmp.size());
@@ -300,10 +300,9 @@ TEST_CASE("Memory uninitialized/reinit lifecycle and bulk Virtual/Physical copy/
   mem.ZeroGuest(0xA0000000U, tmp.size());
 
   // 2. Initialize, then re-initialize with a different config (exercises Shutdown() inside Init).
+  REQUIRE(mem.Initialize(xello::memory::MemoryConfig{.protect_zero = true, .scribble_heap = true}));
   REQUIRE(
-      mem.Initialize(xmetal::memory::MemoryConfig{.protect_zero = true, .scribble_heap = true}));
-  REQUIRE(
-      mem.Initialize(xmetal::memory::MemoryConfig{.protect_zero = true, .scribble_heap = false}));
+      mem.Initialize(xello::memory::MemoryConfig{.protect_zero = true, .scribble_heap = false}));
   CHECK(!mem.Config().scribble_heap);
   CHECK(const_mem.dirty_table_base() != nullptr);
 
@@ -321,7 +320,7 @@ TEST_CASE("Memory uninitialized/reinit lifecycle and bulk Virtual/Physical copy/
 
   // 3. VirtualHeap 64 KiB + CopyToGuest / CopyFromGuest / FillGuest / ZeroGuest + null/zero guards.
   const std::uint32_t va64 =
-      mem.AllocateVirtual(0x20000U, 0x10000U, xmetal::memory::PageAccess::kReadWrite, true);
+      mem.AllocateVirtual(0x20000U, 0x10000U, xello::memory::PageAccess::kReadWrite, true);
   REQUIRE(va64 >= 0x40000000U);
   REQUIRE(va64 < 0x7F000000U);
   CHECK(mem.QuerySize(va64) == 0x20000U);
@@ -354,7 +353,7 @@ TEST_CASE("Memory uninitialized/reinit lifecycle and bulk Virtual/Physical copy/
   CHECK(mem.physical_ram_backing_rw()[0x000017FFU] == 0xA5U);
   CHECK(mem.dirty_tracker().IsPageDirty(0U));
   CHECK(mem.dirty_tracker().IsPageDirty(1U));
-  CHECK(mem.dirty_tracker().IsPageDirty(xmetal::memory::physical_page_count_4k - 1U));
+  CHECK(mem.dirty_tracker().IsPageDirty(xello::memory::physical_page_count_4k - 1U));
 
   mem.ZeroGuest(0xFFFFE800U, 0x2000U);
   CHECK(mem.physical_ram_backing_rw()[0x1FFFF800U] == 0U);
@@ -363,13 +362,13 @@ TEST_CASE("Memory uninitialized/reinit lifecycle and bulk Virtual/Physical copy/
 
 TEST_CASE("VirtualHeap and PhysicalHeap edge cases, top-down, 0xE alignment, and deallocation",
           "[memory][heap]") {
-  xmetal::memory::Memory mem;
+  xello::memory::Memory mem;
   REQUIRE(
-      mem.Initialize(xmetal::memory::MemoryConfig{.protect_zero = true, .scribble_heap = false}));
+      mem.Initialize(xello::memory::MemoryConfig{.protect_zero = true, .scribble_heap = false}));
 
   // --- VirtualHeap coverage ---
   auto& v4k = mem.virtual_heap_4k();
-  CHECK(v4k.Type() == xmetal::memory::HeapType::kVirtual);
+  CHECK(v4k.Type() == xello::memory::HeapType::kVirtual);
   CHECK(v4k.HeapBase() == 0U);
   CHECK(v4k.HeapSize() == 0x40000000U);
   CHECK(v4k.PageSize() == 0x1000U);
@@ -379,34 +378,34 @@ TEST_CASE("VirtualHeap and PhysicalHeap edge cases, top-down, 0xE alignment, and
   CHECK(baseline_v4k_pages == 1U);
 
   // Invalid sizes, non-power-of-two alignment, top-down, and 64-page full bitmap word skip.
-  CHECK(v4k.Allocate(0U, 0x1000U, xmetal::memory::PageAccess::kReadWrite) == 0U);
-  CHECK(v4k.Allocate(0x40000001U, 0x1000U, xmetal::memory::PageAccess::kReadWrite) == 0U);
+  CHECK(v4k.Allocate(0U, 0x1000U, xello::memory::PageAccess::kReadWrite) == 0U);
+  CHECK(v4k.Allocate(0x40000001U, 0x1000U, xello::memory::PageAccess::kReadWrite) == 0U);
 
   const std::uint32_t npot_aligned =
-      v4k.Allocate(0x2000U, 12000U, xmetal::memory::PageAccess::kReadWrite);  // rounds to 16384
+      v4k.Allocate(0x2000U, 12000U, xello::memory::PageAccess::kReadWrite);  // rounds to 16384
   REQUIRE(npot_aligned != 0U);
   CHECK((npot_aligned % 16384U) == 0U);
 
   // Non-16K aligned allocation with zero_initialize = false.
   const std::uint32_t raw_4k =
-      v4k.Allocate(0x1000U, 0x1000U, xmetal::memory::PageAccess::kReadWrite,
-                   xmetal::memory::AllocationFlags{
+      v4k.Allocate(0x1000U, 0x1000U, xello::memory::PageAccess::kReadWrite,
+                   xello::memory::AllocationFlags{
                        .top_down = false, .align_to_host_16k = false, .zero_initialize = false});
   REQUIRE(raw_4k != 0U);
 
   // Top-down allocation in VirtualHeap.
-  const std::uint32_t td1 = v4k.Allocate(0x10000U, 0x10000U, xmetal::memory::PageAccess::kReadWrite,
-                                         xmetal::memory::AllocationFlags{.top_down = true});
-  const std::uint32_t td2 = v4k.Allocate(0x10000U, 0x10000U, xmetal::memory::PageAccess::kReadWrite,
-                                         xmetal::memory::AllocationFlags{.top_down = true});
+  const std::uint32_t td1 = v4k.Allocate(0x10000U, 0x10000U, xello::memory::PageAccess::kReadWrite,
+                                         xello::memory::AllocationFlags{.top_down = true});
+  const std::uint32_t td2 = v4k.Allocate(0x10000U, 0x10000U, xello::memory::PageAccess::kReadWrite,
+                                         xello::memory::AllocationFlags{.top_down = true});
   REQUIRE(td1 != 0U);
   REQUIRE(td2 != 0U);
   CHECK(td2 < td1);
 
   // Fill a 64-page aligned run so bitmap word becomes ~0ULL, then test forward wrap-around scan.
-  REQUIRE(v4k.AllocateAt(0x00040000U, 64U * 0x1000U, xmetal::memory::PageAccess::kReadWrite));
+  REQUIRE(v4k.AllocateAt(0x00040000U, 64U * 0x1000U, xello::memory::PageAccess::kReadWrite));
   const std::uint32_t after_full_word =
-      v4k.Allocate(0x1000U, 0x1000U, xmetal::memory::PageAccess::kReadWrite);
+      v4k.Allocate(0x1000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
   REQUIRE(after_full_word != 0U);
   CHECK(v4k.Deallocate(npot_aligned));
   CHECK(v4k.Deallocate(raw_4k));
@@ -417,22 +416,22 @@ TEST_CASE("VirtualHeap and PhysicalHeap edge cases, top-down, 0xE alignment, and
   CHECK(v4k.AllocatedPageCount() == baseline_v4k_pages);
 
   // VirtualHeap error paths: AllocateAt, Deallocate, Protect, QuerySize, QueryProtect.
-  CHECK(!v4k.AllocateAt(0x00010000U, 0U, xmetal::memory::PageAccess::kReadWrite));
-  CHECK(!v4k.AllocateAt(0x50000000U, 0x1000U, xmetal::memory::PageAccess::kReadWrite));
-  CHECK(!v4k.AllocateAt(0x3FFFF000U, 0x2000U, xmetal::memory::PageAccess::kReadWrite));
+  CHECK(!v4k.AllocateAt(0x00010000U, 0U, xello::memory::PageAccess::kReadWrite));
+  CHECK(!v4k.AllocateAt(0x50000000U, 0x1000U, xello::memory::PageAccess::kReadWrite));
+  CHECK(!v4k.AllocateAt(0x3FFFF000U, 0x2000U, xello::memory::PageAccess::kReadWrite));
   CHECK(!v4k.Deallocate(0x50000000U));
   CHECK(!v4k.Deallocate(0x00080000U));
-  CHECK(!v4k.Protect(0x00010000U, 0U, xmetal::memory::PageAccess::kReadOnly));
-  CHECK(!v4k.Protect(0x50000000U, 0x1000U, xmetal::memory::PageAccess::kReadOnly));
-  CHECK(!v4k.Protect(0x3FFFF000U, 0x2000U, xmetal::memory::PageAccess::kReadOnly));
-  CHECK(!v4k.Protect(0x00080000U, 0x1000U, xmetal::memory::PageAccess::kReadOnly));
+  CHECK(!v4k.Protect(0x00010000U, 0U, xello::memory::PageAccess::kReadOnly));
+  CHECK(!v4k.Protect(0x50000000U, 0x1000U, xello::memory::PageAccess::kReadOnly));
+  CHECK(!v4k.Protect(0x3FFFF000U, 0x2000U, xello::memory::PageAccess::kReadOnly));
+  CHECK(!v4k.Protect(0x00080000U, 0x1000U, xello::memory::PageAccess::kReadOnly));
   CHECK(v4k.QuerySize(0x50000000U) == 0U);
   CHECK(v4k.QuerySize(0x00000500U) == 0U);
-  CHECK(v4k.QueryProtect(0x50000000U) == xmetal::memory::PageAccess::kNoAccess);
+  CHECK(v4k.QueryProtect(0x50000000U) == xello::memory::PageAccess::kNoAccess);
 
   // QuerySize gap check between two allocations.
-  REQUIRE(v4k.AllocateAt(0x00100000U, 0x2000U, xmetal::memory::PageAccess::kReadWrite));
-  REQUIRE(v4k.AllocateAt(0x00200000U, 0x2000U, xmetal::memory::PageAccess::kReadWrite));
+  REQUIRE(v4k.AllocateAt(0x00100000U, 0x2000U, xello::memory::PageAccess::kReadWrite));
+  REQUIRE(v4k.AllocateAt(0x00200000U, 0x2000U, xello::memory::PageAccess::kReadWrite));
   CHECK(v4k.QuerySize(0x00101000U) == 0x2000U);
   CHECK(v4k.QuerySize(0x00150000U) == 0U);
   CHECK(v4k.Deallocate(0x00100000U));
@@ -440,29 +439,27 @@ TEST_CASE("VirtualHeap and PhysicalHeap edge cases, top-down, 0xE alignment, and
 
   // --- PhysicalHeap coverage ---
   auto& pheap = mem.physical_heap();
-  CHECK(pheap.Type() == xmetal::memory::HeapType::kPhysical);
-  CHECK(pheap.HeapBase() == xmetal::memory::physical_mirror_64k_base);
-  CHECK(pheap.HeapSize() == xmetal::memory::physical_ram_size);
-  CHECK(pheap.PageSize() == xmetal::memory::guest_page_size_4k);
-  CHECK(pheap.TotalPageCount() == xmetal::memory::physical_page_count_4k);
+  CHECK(pheap.Type() == xello::memory::HeapType::kPhysical);
+  CHECK(pheap.HeapBase() == xello::memory::physical_mirror_64k_base);
+  CHECK(pheap.HeapSize() == xello::memory::physical_ram_size);
+  CHECK(pheap.PageSize() == xello::memory::guest_page_size_4k);
+  CHECK(pheap.TotalPageCount() == xello::memory::physical_page_count_4k);
   CHECK(pheap.AllocatedPageCount() == 0U);
   CHECK(pheap.MetadataBytes() > 0U);
 
   // Invalid sizes & default alignment (alignment == 0) across all 3 mirrors.
-  CHECK(pheap.Allocate(0U, 0U, xmetal::memory::PageAccess::kReadWrite) == 0U);
-  CHECK(pheap.Allocate(0x20000001U, 0U, xmetal::memory::PageAccess::kReadWrite) == 0U);
-  const std::uint32_t pa0 = pheap.Allocate(0x4000U, 0U, xmetal::memory::PageAccess::kReadWrite);
+  CHECK(pheap.Allocate(0U, 0U, xello::memory::PageAccess::kReadWrite) == 0U);
+  CHECK(pheap.Allocate(0x20000001U, 0U, xello::memory::PageAccess::kReadWrite) == 0U);
+  const std::uint32_t pa0 = pheap.Allocate(0x4000U, 0U, xello::memory::PageAccess::kReadWrite);
   const std::uint32_t pc0 =
-      pheap.AllocateInMirror(xmetal::memory::PhysicalMirror::kMirror16M, 0x4000U, 0U,
-                             xmetal::memory::PageAccess::kReadWrite);
-  const std::uint32_t pe0 =
-      pheap.AllocateInMirror(xmetal::memory::PhysicalMirror::kMirror4K, 0x4000U, 0U,
-                             xmetal::memory::PageAccess::kReadWrite,
-                             xmetal::memory::AllocationFlags{.align_to_host_16k = false});
-  const std::uint32_t pe16 =
-      pheap.AllocateInMirror(xmetal::memory::PhysicalMirror::kMirror4K, 0x4000U, 0U,
-                             xmetal::memory::PageAccess::kReadWrite,
-                             xmetal::memory::AllocationFlags{.align_to_host_16k = true});
+      pheap.AllocateInMirror(xello::memory::PhysicalMirror::kMirror16M, 0x4000U, 0U,
+                             xello::memory::PageAccess::kReadWrite);
+  const std::uint32_t pe0 = pheap.AllocateInMirror(
+      xello::memory::PhysicalMirror::kMirror4K, 0x4000U, 0U, xello::memory::PageAccess::kReadWrite,
+      xello::memory::AllocationFlags{.align_to_host_16k = false});
+  const std::uint32_t pe16 = pheap.AllocateInMirror(
+      xello::memory::PhysicalMirror::kMirror4K, 0x4000U, 0U, xello::memory::PageAccess::kReadWrite,
+      xello::memory::AllocationFlags{.align_to_host_16k = true});
   REQUIRE(pa0 >= 0xA0000000U);
   REQUIRE(pc0 >= 0xC0000000U);
   REQUIRE(pe0 >= 0xE0000000U);
@@ -473,11 +470,11 @@ TEST_CASE("VirtualHeap and PhysicalHeap edge cases, top-down, 0xE alignment, and
 
   // Top-down allocations in PhysicalHeap across 0xA and 0xE mirrors with 64 KiB alignment.
   const std::uint32_t ptd_a = pheap.AllocateInMirror(
-      xmetal::memory::PhysicalMirror::kMirror64K, 0x10000U, 0x10000U,
-      xmetal::memory::PageAccess::kReadWrite, xmetal::memory::AllocationFlags{.top_down = true});
+      xello::memory::PhysicalMirror::kMirror64K, 0x10000U, 0x10000U,
+      xello::memory::PageAccess::kReadWrite, xello::memory::AllocationFlags{.top_down = true});
   const std::uint32_t ptd_e = pheap.AllocateInMirror(
-      xmetal::memory::PhysicalMirror::kMirror4K, 0x10000U, 0x10000U,
-      xmetal::memory::PageAccess::kReadWrite, xmetal::memory::AllocationFlags{.top_down = true});
+      xello::memory::PhysicalMirror::kMirror4K, 0x10000U, 0x10000U,
+      xello::memory::PageAccess::kReadWrite, xello::memory::AllocationFlags{.top_down = true});
   REQUIRE(ptd_a >= 0xA0000000U);
   REQUIRE(ptd_e >= 0xE0000000U);
   CHECK((ptd_a % 0x10000U) == 0U);
@@ -488,40 +485,40 @@ TEST_CASE("VirtualHeap and PhysicalHeap edge cases, top-down, 0xE alignment, and
   CHECK(pheap.QuerySize(0xA0000000U) == 0U);
   CHECK(pheap.QuerySize(pa0) == 0x4000U);
   CHECK(pheap.QuerySize(pa0 + 0x1234U) == 0x4000U);
-  const std::uint32_t pa0_as_c = xmetal::memory::PhysicalHeap::PhysicalToMirrorAddress(
-      xmetal::memory::PhysicalHeap::MirrorAddressToPhysical(pa0),
-      xmetal::memory::PhysicalMirror::kMirror16M);
+  const std::uint32_t pa0_as_c = xello::memory::PhysicalHeap::PhysicalToMirrorAddress(
+      xello::memory::PhysicalHeap::MirrorAddressToPhysical(pa0),
+      xello::memory::PhysicalMirror::kMirror16M);
   CHECK(pheap.QuerySize(pa0_as_c + 0x2000U) == 0x4000U);
   CHECK(pheap.QuerySize(pa0 + 0x8000U) == 0U);
 
   // AllocateAt physical page 0 via wrap-around 0xFFFFF000 + Protect + Deallocate cross-mirror.
-  REQUIRE(pheap.AllocateAt(0xFFFFF000U, 0x1000U, xmetal::memory::PageAccess::kReadWrite));
+  REQUIRE(pheap.AllocateAt(0xFFFFF000U, 0x1000U, xello::memory::PageAccess::kReadWrite));
   CHECK(pheap.QuerySize(0xA0000000U) == 0x1000U);
   CHECK(pheap.QuerySize(0xFFFFF000U) == 0x1000U);
-  xmetal::memory::PageAccess prev_phys_access = xmetal::memory::PageAccess::kNoAccess;
-  REQUIRE(pheap.Protect(0xFFFFF000U, 0x1000U, xmetal::memory::PageAccess::kReadOnly,
-                        &prev_phys_access));
-  CHECK(prev_phys_access == xmetal::memory::PageAccess::kReadWrite);
-  CHECK(pheap.QueryProtect(0xA0000000U) == xmetal::memory::PageAccess::kReadOnly);
-  CHECK(pheap.QueryProtect(0xC0000000U) == xmetal::memory::PageAccess::kReadOnly);
-  CHECK(pheap.QueryProtect(0xFFFFF000U) == xmetal::memory::PageAccess::kReadOnly);
+  xello::memory::PageAccess prev_phys_access = xello::memory::PageAccess::kNoAccess;
+  REQUIRE(
+      pheap.Protect(0xFFFFF000U, 0x1000U, xello::memory::PageAccess::kReadOnly, &prev_phys_access));
+  CHECK(prev_phys_access == xello::memory::PageAccess::kReadWrite);
+  CHECK(pheap.QueryProtect(0xA0000000U) == xello::memory::PageAccess::kReadOnly);
+  CHECK(pheap.QueryProtect(0xC0000000U) == xello::memory::PageAccess::kReadOnly);
+  CHECK(pheap.QueryProtect(0xFFFFF000U) == xello::memory::PageAccess::kReadOnly);
 
   std::uint32_t phys_freed = 0U;
   REQUIRE(pheap.Deallocate(0xA0000000U, &phys_freed));
   CHECK(phys_freed == 0x1000U);
-  CHECK(pheap.QueryProtect(0xFFFFF000U) == xmetal::memory::PageAccess::kNoAccess);
+  CHECK(pheap.QueryProtect(0xFFFFF000U) == xello::memory::PageAccess::kNoAccess);
 
   // PhysicalHeap error paths: AllocateAt, Protect, Deallocate, QueryProtect.
-  CHECK(!pheap.AllocateAt(0xA0000000U, 0U, xmetal::memory::PageAccess::kReadWrite));
-  CHECK(!pheap.AllocateAt(0x10000000U, 0x1000U, xmetal::memory::PageAccess::kReadWrite));
-  CHECK(!pheap.AllocateAt(0xBFFFF000U, 0x2000U, xmetal::memory::PageAccess::kReadWrite));
-  CHECK(!pheap.Protect(0xA0000000U, 0U, xmetal::memory::PageAccess::kReadOnly));
-  CHECK(!pheap.Protect(0x10000000U, 0x1000U, xmetal::memory::PageAccess::kReadOnly));
-  CHECK(!pheap.Protect(0xBFFFF000U, 0x2000U, xmetal::memory::PageAccess::kReadOnly));
-  CHECK(!pheap.Protect(0xA0000000U, 0x1000U, xmetal::memory::PageAccess::kReadOnly));
+  CHECK(!pheap.AllocateAt(0xA0000000U, 0U, xello::memory::PageAccess::kReadWrite));
+  CHECK(!pheap.AllocateAt(0x10000000U, 0x1000U, xello::memory::PageAccess::kReadWrite));
+  CHECK(!pheap.AllocateAt(0xBFFFF000U, 0x2000U, xello::memory::PageAccess::kReadWrite));
+  CHECK(!pheap.Protect(0xA0000000U, 0U, xello::memory::PageAccess::kReadOnly));
+  CHECK(!pheap.Protect(0x10000000U, 0x1000U, xello::memory::PageAccess::kReadOnly));
+  CHECK(!pheap.Protect(0xBFFFF000U, 0x2000U, xello::memory::PageAccess::kReadOnly));
+  CHECK(!pheap.Protect(0xA0000000U, 0x1000U, xello::memory::PageAccess::kReadOnly));
   CHECK(!pheap.Deallocate(0x10000000U));
   CHECK(!pheap.Deallocate(0xA0000000U));
-  CHECK(pheap.QueryProtect(0x10000000U) == xmetal::memory::PageAccess::kNoAccess);
+  CHECK(pheap.QueryProtect(0x10000000U) == xello::memory::PageAccess::kNoAccess);
 
   // Free remaining physical allocations (including cross-mirror free) and verify count returns to
   // 0.

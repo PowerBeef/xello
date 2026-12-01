@@ -1,4 +1,4 @@
-# Generic X-Metal Playtest Template: Gameplay Analog Stick, Trigger & Button Sweep
+# Generic Xello Playtest Template: Gameplay Analog Stick, Trigger & Button Sweep
 # SPDX-License-Identifier: BSD-3-Clause
 
 name = "gameplay_input_sweep"

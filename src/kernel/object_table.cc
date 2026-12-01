@@ -1,16 +1,16 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/kernel/object_table.h"
+#include "xello/kernel/object_table.h"
 
-#include "xmetal/kernel/xthread.h"
+#include "xello/kernel/xthread.h"
 
 #include <cctype>
 #include <cstdio>
 #include <unordered_set>
 #include <utility>
 
-namespace xmetal::kernel {
+namespace xello::kernel {
 
 ObjectTable::ObjectTable() {
   // Reserve slot 0 sentinel so allocated slot indices start at 1 (first handle = 0x80000004).
@@ -410,4 +410,4 @@ void ObjectTable::PruneNameMappingsForHandleLocked(std::uint32_t handle) {
   }
 }
 
-}  // namespace xmetal::kernel
+}  // namespace xello::kernel

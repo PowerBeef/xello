@@ -1,11 +1,11 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/apu/vdsp_mixer.h"
+#include "xello/apu/vdsp_mixer.h"
 
-#include "xmetal/apu/auhal_driver.h"
-#include "xmetal/apu/spsc_ring_buffer.h"
-#include "xmetal/base/endian.h"
+#include "xello/apu/auhal_driver.h"
+#include "xello/apu/spsc_ring_buffer.h"
+#include "xello/base/endian.h"
 
 #include <array>
 #include <catch2/catch_approx.hpp>
@@ -134,13 +134,13 @@ void operator delete[](void* ptr, std::size_t, std::align_val_t) noexcept {
 
 namespace {
 
-using xmetal::apu::AudioFrame;
-using xmetal::apu::AuhalDriver;
-using xmetal::apu::AuhalDriverConfig;
-using xmetal::apu::ChannelIndex;
-using xmetal::apu::MixerConfig;
-using xmetal::apu::SpscAudioRingBuffer;
-using xmetal::apu::VdspMixer;
+using xello::apu::AudioFrame;
+using xello::apu::AuhalDriver;
+using xello::apu::AuhalDriverConfig;
+using xello::apu::ChannelIndex;
+using xello::apu::MixerConfig;
+using xello::apu::SpscAudioRingBuffer;
+using xello::apu::VdspMixer;
 
 constexpr double sample_rate = 48000.0;
 constexpr double two_pi = 2.0 * std::numbers::pi;
@@ -154,7 +154,7 @@ TEST_CASE("VdspMixer ITU-R BS.775 5.1 -> stereo downmix, guest conversions, and 
   // 1. ITU-R BS.775-3 exact matrix check: L = FL + 0.7071*C + 0.7071*BL, R = FR + 0.7071*C +
   // 0.7071*BR.
   AudioFrame frame{};
-  for (std::uint32_t i = 0U; i < xmetal::apu::xaudio_frame_samples; ++i) {
+  for (std::uint32_t i = 0U; i < xello::apu::xaudio_frame_samples; ++i) {
     const double phase = two_pi * 1000.0 * static_cast<double>(i) / sample_rate;
     frame.ChannelData(static_cast<std::uint32_t>(ChannelIndex::kFrontLeft))[i] =
         0.4F * static_cast<float>(std::sin(phase));
@@ -169,14 +169,14 @@ TEST_CASE("VdspMixer ITU-R BS.775 5.1 -> stereo downmix, guest conversions, and 
         0.15F * static_cast<float>(std::cos(phase));
   }
 
-  std::array<float, xmetal::apu::xaudio_frame_samples * 2U> stereo_out{};
+  std::array<float, xello::apu::xaudio_frame_samples * 2U> stereo_out{};
   MixerConfig cfg{};
   cfg.force_stereo = true;
   cfg.output_channels = 2U;
 
   const std::uint32_t written =
-      mixer.ProcessFrame(frame, stereo_out.data(), xmetal::apu::xaudio_frame_samples, cfg, 1.0);
-  REQUIRE(written == xmetal::apu::xaudio_frame_samples);
+      mixer.ProcessFrame(frame, stereo_out.data(), xello::apu::xaudio_frame_samples, cfg, 1.0);
+  REQUIRE(written == xello::apu::xaudio_frame_samples);
 
   constexpr float inv_sqrt2 = 0.7071067811865475F;
   double sig_power = 0.0;
@@ -199,29 +199,29 @@ TEST_CASE("VdspMixer ITU-R BS.775 5.1 -> stereo downmix, guest conversions, and 
   // 2. Optional LFE fold-in + master_gain + mute + 5.1 passthrough + clipping.
   cfg.lfe_downmix_gain = 0.25F;
   cfg.master_gain = 0.5F;
-  REQUIRE(mixer.ProcessFrame(frame, stereo_out.data(), xmetal::apu::xaudio_frame_samples, cfg,
-                             1.0) == xmetal::apu::xaudio_frame_samples);
+  REQUIRE(mixer.ProcessFrame(frame, stereo_out.data(), xello::apu::xaudio_frame_samples, cfg,
+                             1.0) == xello::apu::xaudio_frame_samples);
   CHECK(stereo_out[0U] == Catch::Approx(0.5F * (0.25F * 0.5F)).margin(1e-4F));
 
   cfg.mute = true;
-  REQUIRE(mixer.ProcessFrame(frame, stereo_out.data(), xmetal::apu::xaudio_frame_samples, cfg,
-                             1.0) == xmetal::apu::xaudio_frame_samples);
+  REQUIRE(mixer.ProcessFrame(frame, stereo_out.data(), xello::apu::xaudio_frame_samples, cfg,
+                             1.0) == xello::apu::xaudio_frame_samples);
   CHECK(stereo_out[0U] == 0.0F);
   CHECK(stereo_out[1U] == 0.0F);
 
-  std::array<float, xmetal::apu::xaudio_frame_samples * 6U> surround_out{};
+  std::array<float, xello::apu::xaudio_frame_samples * 6U> surround_out{};
   MixerConfig cfg51{};
   cfg51.force_stereo = false;
   cfg51.output_channels = 6U;
-  REQUIRE(mixer.ProcessFrame(frame, surround_out.data(), xmetal::apu::xaudio_frame_samples, cfg51,
-                             1.0) == xmetal::apu::xaudio_frame_samples);
+  REQUIRE(mixer.ProcessFrame(frame, surround_out.data(), xello::apu::xaudio_frame_samples, cfg51,
+                             1.0) == xello::apu::xaudio_frame_samples);
   CHECK(surround_out[3U] == Catch::Approx(0.5F));  // LFE preserved on channel 3.
 
   // 3. Guest big-endian planar float32 (including NaN sanitization) & interleaved float32.
-  std::array<std::uint8_t, xmetal::apu::xaudio_frame_bytes> guest_be{};
-  for (std::uint32_t i = 0U; i < xmetal::apu::xaudio_frame_floats; ++i) {
+  std::array<std::uint8_t, xello::apu::xaudio_frame_bytes> guest_be{};
+  for (std::uint32_t i = 0U; i < xello::apu::xaudio_frame_floats; ++i) {
     const float v = (i == 0U) ? std::numeric_limits<float>::quiet_NaN() : 0.25F;
-    xmetal::base::StoreBigEndian<float>(guest_be.data() + (i * sizeof(float)), v);
+    xello::base::StoreBigEndian<float>(guest_be.data() + (i * sizeof(float)), v);
   }
   AudioFrame decoded_planar{};
   VdspMixer::ConvertGuestBigEndianFloatPlanar(guest_be, &decoded_planar);
@@ -236,7 +236,7 @@ TEST_CASE("VdspMixer ITU-R BS.775 5.1 -> stereo downmix, guest conversions, and 
   // 4. Guest big-endian PCM16 conversion via vDSP_vflt16 + vDSP_vsmul.
   std::array<std::uint8_t, 64U * 2U> pcm16_mono_be{};
   for (std::uint32_t i = 0U; i < 64U; ++i) {
-    xmetal::base::StoreBigEndian<std::int16_t>(pcm16_mono_be.data() + (i * 2U), 16384);
+    xello::base::StoreBigEndian<std::int16_t>(pcm16_mono_be.data() + (i * 2U), 16384);
   }
   AudioFrame decoded_pcm{};
   mixer.ConvertGuestBigEndianPcm16(pcm16_mono_be, 64U, 1U, &decoded_pcm);
@@ -277,8 +277,8 @@ TEST_CASE("VdspMixer ITU-R BS.775 5.1 -> stereo downmix, guest conversions, and 
   VdspMixer::AccumulateFrame(accum_a, nullptr);
 
   cfg51.master_gain = 0.5F;
-  REQUIRE(mixer.ProcessFrame(frame, surround_out.data(), xmetal::apu::xaudio_frame_samples, cfg51,
-                             1.0) == xmetal::apu::xaudio_frame_samples);
+  REQUIRE(mixer.ProcessFrame(frame, surround_out.data(), xello::apu::xaudio_frame_samples, cfg51,
+                             1.0) == xello::apu::xaudio_frame_samples);
   CHECK(surround_out[3U] == Catch::Approx(0.25F));
   CHECK(mixer.ProcessFrame(frame, nullptr, 256U, cfg51, 1.0) == 0U);
   CHECK(mixer.ProcessFrame(frame, surround_out.data(), 0U, cfg51, 1.0) == 0U);
@@ -296,7 +296,7 @@ TEST_CASE("VdspMixer ITU-R BS.775 5.1 -> stereo downmix, guest conversions, and 
   for (int i = 0; i < 10; ++i) {
     mixer.PushReservoirFrame(frame);
   }
-  CHECK(mixer.ReservoirAvailableFrames() <= xmetal::apu::mixer_reservoir_capacity);
+  CHECK(mixer.ReservoirAvailableFrames() <= xello::apu::mixer_reservoir_capacity);
 }
 
 TEST_CASE("VdspMixer drift micro-resampler achieves > 60 dB SNR and low THD on 1 kHz sine",
@@ -317,8 +317,8 @@ TEST_CASE("VdspMixer drift micro-resampler achieves > 60 dB SNR and low THD on 1
     std::array<float, 270U * 2U> block_out{};
     for (std::uint32_t f = 0U; f < num_frames; ++f) {
       AudioFrame frame{};
-      const std::uint32_t base_sample = f * xmetal::apu::xaudio_frame_samples;
-      for (std::uint32_t i = 0U; i < xmetal::apu::xaudio_frame_samples; ++i) {
+      const std::uint32_t base_sample = f * xello::apu::xaudio_frame_samples;
+      for (std::uint32_t i = 0U; i < xello::apu::xaudio_frame_samples; ++i) {
         const double t = static_cast<double>(base_sample + i);
         const auto s = static_cast<float>(amp * std::sin(two_pi * freq_hz * t / sample_rate));
         frame.ChannelData(0U)[i] = s;
@@ -387,14 +387,14 @@ TEST_CASE("VdspMixer drift micro-resampler achieves > 60 dB SNR and low THD on 1
   CHECK(ctrl.UpdateDriftRatio(2U, 4U) > 1.0);
   for (int i = 0; i < 100; ++i) {
     const double r_high = ctrl.UpdateDriftRatio(4U, 4U);
-    CHECK(r_high >= xmetal::apu::min_drift_resample_ratio);
-    CHECK(r_high <= xmetal::apu::max_drift_resample_ratio);
+    CHECK(r_high >= xello::apu::min_drift_resample_ratio);
+    CHECK(r_high <= xello::apu::max_drift_resample_ratio);
   }
   CHECK(ctrl.current_ratio() > 1.0);
   for (int i = 0; i < 100; ++i) {
     const double r_low = ctrl.UpdateDriftRatio(0U, 4U);
-    CHECK(r_low >= xmetal::apu::min_drift_resample_ratio);
-    CHECK(r_low <= xmetal::apu::max_drift_resample_ratio);
+    CHECK(r_low >= xello::apu::min_drift_resample_ratio);
+    CHECK(r_low <= xello::apu::max_drift_resample_ratio);
   }
   CHECK(ctrl.current_ratio() < 1.0);
 }
@@ -418,7 +418,7 @@ TEST_CASE(
   // 1. Prove VdspMixer::ProcessFrame performs ZERO heap allocations across stereo, 5.1, & drift.
   VdspMixer mixer;
   AudioFrame frame{};
-  for (std::uint32_t i = 0U; i < xmetal::apu::xaudio_frame_samples; ++i) {
+  for (std::uint32_t i = 0U; i < xello::apu::xaudio_frame_samples; ++i) {
     frame.ChannelData(0U)[i] = 0.5F * std::sin(0.1F * static_cast<float>(i));
     frame.ChannelData(1U)[i] = 0.5F * std::cos(0.1F * static_cast<float>(i));
     frame.ChannelData(2U)[i] = 0.25F;

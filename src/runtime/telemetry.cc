@@ -1,21 +1,21 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/runtime/telemetry.h"
+#include "xello/runtime/telemetry.h"
 
-#include "xmetal/apu/audio_system.h"
-#include "xmetal/base/clock.h"
-#include "xmetal/cpu/aot/aot_cache_manager.h"
-#include "xmetal/gpu/common/graphics_system.h"
-#include "xmetal/gpu/metal4/metal4_graphics_system.h"
-#include "xmetal/hid/input_system.h"
-#include "xmetal/hid/mac_input_system.h"
-#include "xmetal/runtime/title_profile.h"
+#include "xello/apu/audio_system.h"
+#include "xello/base/clock.h"
+#include "xello/cpu/aot/aot_cache_manager.h"
+#include "xello/gpu/common/graphics_system.h"
+#include "xello/gpu/metal4/metal4_graphics_system.h"
+#include "xello/hid/input_system.h"
+#include "xello/hid/mac_input_system.h"
+#include "xello/runtime/title_profile.h"
 
 #include <iomanip>
 #include <sstream>
 
-namespace xmetal::runtime {
+namespace xello::runtime {
 
 namespace {
 
@@ -24,7 +24,7 @@ constexpr std::uint64_t ns_per_ms = 1'000'000ULL;
 }  // namespace
 
 TelemetryCollector::TelemetryCollector() noexcept
-    : start_uptime_ns_(xmetal::base::QueryHostUptimeNs()) {}
+    : start_uptime_ns_(xello::base::QueryHostUptimeNs()) {}
 
 void TelemetryCollector::Reset(std::uint32_t title_id, std::uint32_t media_id) noexcept {
   title_id_.store(title_id, std::memory_order_relaxed);
@@ -37,7 +37,7 @@ void TelemetryCollector::Reset(std::uint32_t title_id, std::uint32_t media_id) n
   applied_patches_.store(0U, std::memory_order_relaxed);
   applied_patch_bytes_.store(0U, std::memory_order_relaxed);
   unimplemented_ordinals_.store(0U, std::memory_order_relaxed);
-  start_uptime_ns_.store(xmetal::base::QueryHostUptimeNs(), std::memory_order_release);
+  start_uptime_ns_.store(xello::base::QueryHostUptimeNs(), std::memory_order_release);
 }
 
 void TelemetryCollector::SetTitleInfo(std::uint32_t title_id, std::uint32_t media_id) noexcept {
@@ -111,10 +111,10 @@ void TelemetryCollector::IncrementUnimplementedOrdinals(std::uint64_t delta) noe
 }
 
 TelemetrySnapshot TelemetryCollector::Capture(
-    const xmetal::gpu::IGraphicsSystem* graphics, const xmetal::apu::IAudioSystem* audio,
-    const xmetal::hid::IInputSystem* input,
-    const xmetal::cpu::aot::AotCacheManager* aot_cache) const noexcept {
-  const std::uint64_t now_ns = xmetal::base::QueryHostUptimeNs();
+    const xello::gpu::IGraphicsSystem* graphics, const xello::apu::IAudioSystem* audio,
+    const xello::hid::IInputSystem* input,
+    const xello::cpu::aot::AotCacheManager* aot_cache) const noexcept {
+  const std::uint64_t now_ns = xello::base::QueryHostUptimeNs();
   const std::uint64_t start_ns = start_uptime_ns_.load(std::memory_order_acquire);
   const std::uint64_t elapsed_ns = (now_ns >= start_ns) ? (now_ns - start_ns) : 0ULL;
 
@@ -129,9 +129,9 @@ TelemetrySnapshot TelemetryCollector::Capture(
                                             : vblank_count_.load(std::memory_order_relaxed);
   if (graphics != nullptr) {
     if (const auto* metal4 =
-            dynamic_cast<const xmetal::gpu::metal4::Metal4GraphicsSystem*>(graphics);
+            dynamic_cast<const xello::gpu::metal4::Metal4GraphicsSystem*>(graphics);
         metal4 != nullptr) {
-      const xmetal::gpu::metal4::Metal4GraphicsStats gs = metal4->Stats();
+      const xello::gpu::metal4::Metal4GraphicsStats gs = metal4->Stats();
       snap.shader_archive_enabled = gs.pipelines.archive_enabled;
       snap.shader_archive_loaded = gs.pipelines.archive_loaded;
       snap.shader_archive_load_ms = gs.pipelines.archive_load_ms;
@@ -161,7 +161,7 @@ TelemetrySnapshot TelemetryCollector::Capture(
   }
   if (aot_cache != nullptr) {
     try {
-      const xmetal::cpu::aot::AotCacheStats as = aot_cache->Stats();
+      const xello::cpu::aot::AotCacheStats as = aot_cache->Stats();
       snap.aot_enabled = as.enabled;
       snap.aot_warm_cache_loaded = as.warm_cache_loaded;
       snap.aot_warm_loaded_functions = as.warm_loaded_functions;
@@ -176,7 +176,7 @@ TelemetrySnapshot TelemetryCollector::Capture(
     }
   }
   if (audio != nullptr) {
-    const xmetal::apu::AudioTelemetry apu_telem = audio->CaptureTelemetry();
+    const xello::apu::AudioTelemetry apu_telem = audio->CaptureTelemetry();
     snap.audio_frames = apu_telem.frames_submitted;
     snap.audio_latency_ms = apu_telem.latency_ms;
     snap.audio_underruns = apu_telem.underruns;
@@ -193,21 +193,21 @@ TelemetrySnapshot TelemetryCollector::Capture(
   }
 
   if (input != nullptr) {
-    if (const auto* mac_input = dynamic_cast<const xmetal::hid::MacInputSystem*>(input);
+    if (const auto* mac_input = dynamic_cast<const xello::hid::MacInputSystem*>(input);
         mac_input != nullptr) {
       snap.connected_controllers = mac_input->ConnectedUserCount();
-      const xmetal::hid::InputLatencyStats lat = mac_input->GetLatencyStats();
+      const xello::hid::InputLatencyStats lat = mac_input->GetLatencyStats();
       snap.input_poll_avg_us = lat.avg_poll_duration_us();
       snap.input_poll_max_us = lat.max_poll_duration_us();
       try {
         snap.guide_button_action = mac_input->QueryGuideButtonSetting();
       } catch (...) {
-        snap.guide_button_action = xmetal::hid::GuideButtonAction::kUnknown;
+        snap.guide_button_action = xello::hid::GuideButtonAction::kUnknown;
       }
-    } else if (const auto* null_input = dynamic_cast<const xmetal::hid::NullInputSystem*>(input);
+    } else if (const auto* null_input = dynamic_cast<const xello::hid::NullInputSystem*>(input);
                null_input != nullptr) {
       std::uint32_t connected = 0U;
-      for (std::uint32_t i = 0U; i < xmetal::hid::max_input_users; ++i) {
+      for (std::uint32_t i = 0U; i < xello::hid::max_input_users; ++i) {
         if (null_input->IsUserConnected(i)) {
           ++connected;
         }
@@ -248,7 +248,7 @@ std::string FormatTelemetryJson(const TelemetrySnapshot& snapshot) {
       << "\"input_poll_avg_us\":" << snapshot.input_poll_avg_us << ','
       << "\"input_poll_max_us\":" << snapshot.input_poll_max_us << ','
       << R"("guide_button_action":")"
-      << xmetal::hid::GuideButtonActionName(snapshot.guide_button_action) << "\","
+      << xello::hid::GuideButtonActionName(snapshot.guide_button_action) << "\","
       << "\"aot_enabled\":" << (snapshot.aot_enabled ? "true" : "false") << ','
       << "\"aot_warm_cache_loaded\":" << (snapshot.aot_warm_cache_loaded ? "true" : "false") << ','
       << "\"aot_warm_loaded_functions\":" << snapshot.aot_warm_loaded_functions << ','
@@ -266,8 +266,8 @@ std::string FormatTelemetryJson(const TelemetrySnapshot& snapshot) {
       << "\"shader_archive_bytes_on_disk\":" << snapshot.shader_archive_bytes_on_disk << ','
       << "\"shader_archive_corrupt_recoveries\":" << snapshot.shader_archive_corrupt_recoveries
       << ',' << R"("upscaler_mode":")"
-      << xmetal::gpu::metal4::UpscalerModeName(
-             static_cast<xmetal::gpu::metal4::UpscalerMode>(snapshot.upscaler_mode))
+      << xello::gpu::metal4::UpscalerModeName(
+             static_cast<xello::gpu::metal4::UpscalerMode>(snapshot.upscaler_mode))
       << "\","
       << "\"frame_interpolation_enabled\":"
       << (snapshot.frame_interpolation_enabled ? "true" : "false") << ','
@@ -305,12 +305,12 @@ std::string FormatTelemetrySummary(const TelemetrySnapshot& snapshot) {
       << " xma_frames=" << snapshot.xma_frames_decoded
       << " controllers=" << snapshot.connected_controllers
       << " input_avg_us=" << snapshot.input_poll_avg_us
-      << " guide=" << xmetal::hid::GuideButtonActionName(snapshot.guide_button_action)
+      << " guide=" << xello::hid::GuideButtonActionName(snapshot.guide_button_action)
       << " aot_warm=" << (snapshot.aot_warm_cache_loaded ? 1 : 0)
       << " aot_funcs=" << snapshot.aot_active_functions
       << " shader_cache=" << (snapshot.shader_archive_loaded ? 1 : 0) << " upscaler="
-      << xmetal::gpu::metal4::UpscalerModeName(
-             static_cast<xmetal::gpu::metal4::UpscalerMode>(snapshot.upscaler_mode))
+      << xello::gpu::metal4::UpscalerModeName(
+             static_cast<xello::gpu::metal4::UpscalerMode>(snapshot.upscaler_mode))
       << " fi=" << (snapshot.frame_interpolation_enabled ? 1 : 0)
       << " edr=" << (snapshot.hdr_edr_active ? 1 : 0) << " fps_cap=" << snapshot.target_fps
       << " patches=" << snapshot.applied_patches << " (" << snapshot.applied_patch_bytes << " B)"
@@ -319,4 +319,4 @@ std::string FormatTelemetrySummary(const TelemetrySnapshot& snapshot) {
   return out.str();
 }
 
-}  // namespace xmetal::runtime
+}  // namespace xello::runtime

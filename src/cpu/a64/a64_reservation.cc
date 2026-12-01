@@ -1,14 +1,14 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/cpu/a64/a64_reservation.h"
+#include "xello/cpu/a64/a64_reservation.h"
 
-#include "xmetal/memory/dirty_tracker.h"
+#include "xello/memory/dirty_tracker.h"
 
 #include <bit>
 #include <cstdint>
 
-namespace xmetal::cpu::a64 {
+namespace xello::cpu::a64 {
 
 namespace {
 
@@ -260,30 +260,30 @@ bool ReleaseActiveReservation(ppc::PPCContext* ctx) noexcept {
 
 extern "C" {
 
-std::uint32_t XMetalA64ReserveLoad32(ReservationTable* table, ppc::PPCContext* ctx,
-                                     std::uint32_t guest_addr,
-                                     std::uint32_t is_big_endian) noexcept {
+std::uint32_t XelloA64ReserveLoad32(ReservationTable* table, ppc::PPCContext* ctx,
+                                    std::uint32_t guest_addr,
+                                    std::uint32_t is_big_endian) noexcept {
   return table->LoadAcquireReserve32(ctx, guest_addr, is_big_endian != 0U);
 }
 
-std::uint64_t XMetalA64ReserveLoad64(ReservationTable* table, ppc::PPCContext* ctx,
-                                     std::uint32_t guest_addr,
-                                     std::uint32_t is_big_endian) noexcept {
+std::uint64_t XelloA64ReserveLoad64(ReservationTable* table, ppc::PPCContext* ctx,
+                                    std::uint32_t guest_addr,
+                                    std::uint32_t is_big_endian) noexcept {
   return table->LoadAcquireReserve64(ctx, guest_addr, is_big_endian != 0U);
 }
 
-std::uint32_t XMetalA64ReserveStore32(ReservationTable* table, ppc::PPCContext* ctx,
-                                      std::uint32_t guest_addr, std::uint32_t value,
-                                      std::uint32_t is_big_endian) noexcept {
+std::uint32_t XelloA64ReserveStore32(ReservationTable* table, ppc::PPCContext* ctx,
+                                     std::uint32_t guest_addr, std::uint32_t value,
+                                     std::uint32_t is_big_endian) noexcept {
   return table->StoreReleaseConditional32(ctx, guest_addr, value, is_big_endian != 0U);
 }
 
-std::uint32_t XMetalA64ReserveStore64(ReservationTable* table, ppc::PPCContext* ctx,
-                                      std::uint32_t guest_addr, std::uint64_t value,
-                                      std::uint32_t is_big_endian) noexcept {
+std::uint32_t XelloA64ReserveStore64(ReservationTable* table, ppc::PPCContext* ctx,
+                                     std::uint32_t guest_addr, std::uint64_t value,
+                                     std::uint32_t is_big_endian) noexcept {
   return table->StoreReleaseConditional64(ctx, guest_addr, value, is_big_endian != 0U);
 }
 
 }  // extern "C"
 
-}  // namespace xmetal::cpu::a64
+}  // namespace xello::cpu::a64

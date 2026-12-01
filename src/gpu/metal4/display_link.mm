@@ -1,12 +1,12 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/gpu/metal4/display_link.h"
+#include "xello/gpu/metal4/display_link.h"
 
 #include "metal4_internal.h"
-#include "xmetal/base/logging.h"
-#include "xmetal/base/profiling.h"
-#include "xmetal/gpu/metal4/metal4_context.h"
+#include "xello/base/logging.h"
+#include "xello/base/profiling.h"
+#include "xello/gpu/metal4/metal4_context.h"
 
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
@@ -18,25 +18,25 @@
 #include <cmath>
 #include <mutex>
 
-// Forward-declare Obj-C delegate bridge in global scope before namespace xmetal::gpu::metal4.
-namespace xmetal::gpu::metal4 {
+// Forward-declare Obj-C delegate bridge in global scope before namespace xello::gpu::metal4.
+namespace xello::gpu::metal4 {
 struct DisplayLinkDelegateBridge {
   virtual ~DisplayLinkDelegateBridge() = default;
   virtual void HandleDisplayLinkUpdate(CAMetalDisplayLinkUpdate* update) = 0;
 };
-}  // namespace xmetal::gpu::metal4
+}  // namespace xello::gpu::metal4
 
-@interface XMetalDisplayLinkDelegateProxy : NSObject <CAMetalDisplayLinkDelegate>
-- (instancetype)initWithOwner:(xmetal::gpu::metal4::DisplayLinkDelegateBridge*)owner;
+@interface XelloDisplayLinkDelegateProxy : NSObject <CAMetalDisplayLinkDelegate>
+- (instancetype)initWithOwner:(xello::gpu::metal4::DisplayLinkDelegateBridge*)owner;
 - (void)clearOwner;
 @end
 
-@implementation XMetalDisplayLinkDelegateProxy {
+@implementation XelloDisplayLinkDelegateProxy {
   std::mutex _owner_mutex;
-  xmetal::gpu::metal4::DisplayLinkDelegateBridge* _owner;
+  xello::gpu::metal4::DisplayLinkDelegateBridge* _owner;
 }
 
-- (instancetype)initWithOwner:(xmetal::gpu::metal4::DisplayLinkDelegateBridge*)owner {
+- (instancetype)initWithOwner:(xello::gpu::metal4::DisplayLinkDelegateBridge*)owner {
   self = [super init];
   if (self != nil) {
     _owner = owner;
@@ -51,7 +51,7 @@ struct DisplayLinkDelegateBridge {
 
 - (void)metalDisplayLink:(CAMetalDisplayLink*)link needsUpdate:(CAMetalDisplayLinkUpdate*)update {
   (void)link;
-  xmetal::gpu::metal4::DisplayLinkDelegateBridge* target = nullptr;
+  xello::gpu::metal4::DisplayLinkDelegateBridge* target = nullptr;
   {
     std::scoped_lock lock(_owner_mutex);
     target = _owner;
@@ -63,7 +63,7 @@ struct DisplayLinkDelegateBridge {
 
 @end
 
-namespace xmetal::gpu::metal4 {
+namespace xello::gpu::metal4 {
 
 namespace {
 
@@ -163,8 +163,8 @@ FrameRateRangeConfig FrameRateRangeConfig::ClampedForTargetFps(std::uint32_t tar
 
 float QuerySystemMaxEdrHeadroom() noexcept {
   @autoreleasepool {
-    // Dynamically probe NSScreen if AppKit is loaded (X-Metal.app), avoiding any hard AppKit link
-    // dependency in headless xmetal-cli / xmetal-tests targets.
+    // Dynamically probe NSScreen if AppKit is loaded (Xello.app), avoiding any hard AppKit link
+    // dependency in headless xello-cli / xello-tests targets.
     Class ns_screen_cls = NSClassFromString(@"NSScreen");
     if (ns_screen_cls == Nil) {
       return 1.0F;
@@ -275,10 +275,10 @@ ResolvedDisplayLayerConfig ConfigureMetalLayerForPresentation(void* ca_metal_lay
       layer.EDRMetadata = nil;
     }
 
-    XMETAL_LOG_INFO(xmetal::base::LogCategory::kGpu,
-                    "Configured CAMetalLayer (edr={}, format={}, colorspace={}, headroom={:.2f})",
-                    resolved.edr_active, EdrPixelFormatName(resolved.pixel_format),
-                    EdrColorSpaceName(resolved.color_space), resolved.effective_max_edr_headroom);
+    XELLO_LOG_INFO(xello::base::LogCategory::kGpu,
+                   "Configured CAMetalLayer (edr={}, format={}, colorspace={}, headroom={:.2f})",
+                   resolved.edr_active, EdrPixelFormatName(resolved.pixel_format),
+                   EdrColorSpaceName(resolved.color_space), resolved.effective_max_edr_headroom);
   }
   return resolved;
 }
@@ -314,8 +314,8 @@ PresentResult PresentDrawable(Metal4Context* context, void* mtl4_command_buffer,
     MTL4CommitOptions* opts = [[MTL4CommitOptions alloc] init];
     [opts addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
       if (feedback.error != nil) {
-        XMETAL_LOG_ERROR(xmetal::base::LogCategory::kGpu, "PresentDrawable GPU feedback error: {}",
-                         feedback.error.localizedDescription.UTF8String);
+        XELLO_LOG_ERROR(xello::base::LogCategory::kGpu, "PresentDrawable GPU feedback error: {}",
+                        feedback.error.localizedDescription.UTF8String);
       }
     }];
 
@@ -358,7 +358,7 @@ struct Metal4DisplayLink::Impl final : public DisplayLinkDelegateBridge {
   CAMetalLayer* layer = nil;
   id<MTLResidencySet> attached_layer_residency_set = nil;
   CAMetalDisplayLink* display_link = nil;
-  XMetalDisplayLinkDelegateProxy* proxy = nil;
+  XelloDisplayLinkDelegateProxy* proxy = nil;
 
   DisplayLinkConfig link_config{};
   ResolvedDisplayLayerConfig resolved_layer_config{};
@@ -467,14 +467,14 @@ bool Metal4DisplayLink::AttachToMetalLayer(void* ca_metal_layer, Metal4Context* 
 
     CAMetalDisplayLink* link = [[CAMetalDisplayLink alloc] initWithMetalLayer:layer];
     if (link == nil) {
-      XMETAL_LOG_ERROR(xmetal::base::LogCategory::kGpu,
-                       "CAMetalDisplayLink initWithMetalLayer returned nil");
+      XELLO_LOG_ERROR(xello::base::LogCategory::kGpu,
+                      "CAMetalDisplayLink initWithMetalLayer returned nil");
       Detach();
       return false;
     }
 
-    XMetalDisplayLinkDelegateProxy* proxy =
-        [[XMetalDisplayLinkDelegateProxy alloc] initWithOwner:impl_.get()];
+    XelloDisplayLinkDelegateProxy* proxy =
+        [[XelloDisplayLinkDelegateProxy alloc] initWithOwner:impl_.get()];
     link.delegate = proxy;
     link.preferredFrameRateRange =
         CAFrameRateRangeMake(impl_->link_config.frame_rate_range.minimum_hz,
@@ -491,13 +491,13 @@ bool Metal4DisplayLink::AttachToMetalLayer(void* ca_metal_layer, Metal4Context* 
     impl_->display_link = link;
     impl_->attached = true;
 
-    XMETAL_LOG_INFO(xmetal::base::LogCategory::kGpu,
-                    "Attached CAMetalDisplayLink (min={:.0f} Hz, max={:.0f} Hz, pref={:.0f} Hz, "
-                    "latency={:.1f})",
-                    impl_->link_config.frame_rate_range.minimum_hz,
-                    impl_->link_config.frame_rate_range.maximum_hz,
-                    impl_->link_config.frame_rate_range.preferred_hz,
-                    impl_->link_config.preferred_frame_latency);
+    XELLO_LOG_INFO(xello::base::LogCategory::kGpu,
+                   "Attached CAMetalDisplayLink (min={:.0f} Hz, max={:.0f} Hz, pref={:.0f} Hz, "
+                   "latency={:.1f})",
+                   impl_->link_config.frame_rate_range.minimum_hz,
+                   impl_->link_config.frame_rate_range.maximum_hz,
+                   impl_->link_config.frame_rate_range.preferred_hz,
+                   impl_->link_config.preferred_frame_latency);
   }
   return true;
 }
@@ -626,4 +626,4 @@ void Metal4DisplayLink::DispatchSyntheticUpdateForTesting(const DisplayLinkUpdat
   impl_->DeliverUpdate(update);
 }
 
-}  // namespace xmetal::gpu::metal4
+}  // namespace xello::gpu::metal4

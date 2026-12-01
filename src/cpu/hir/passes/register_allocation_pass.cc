@@ -1,7 +1,7 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/cpu/hir/hir_pass.h"
+#include "xello/cpu/hir/hir_pass.h"
 
 #include "passes/hir_scratch.h"
 
@@ -10,7 +10,7 @@
 #include <cstdint>
 #include <ranges>
 
-namespace xmetal::cpu::hir {
+namespace xello::cpu::hir {
 
 namespace {
 
@@ -277,4 +277,4 @@ bool RegisterAllocationPass::Run(HIRModule& module, const CompilerOptions& optio
   return true;
 }
 
-}  // namespace xmetal::cpu::hir
+}  // namespace xello::cpu::hir

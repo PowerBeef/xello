@@ -1,12 +1,12 @@
-# Copyright (c) 2026 X-Metal Contributors
+# Copyright (c) 2026 Xello Contributors
 # SPDX-License-Identifier: BSD-3-Clause
 
-xmetal_add_library(xmetal-bridge
+xello_add_library(xello-bridge
   SOURCES
-    xmetal_bridge.cc
+    xello_bridge.cc
   HEADERS
-    ${PROJECT_SOURCE_DIR}/include/xmetal/bridge/xmetal_bridge_types.h
-    ${PROJECT_SOURCE_DIR}/include/xmetal/bridge/xmetal_bridge.h
+    ${PROJECT_SOURCE_DIR}/include/xello/bridge/xello_bridge_types.h
+    ${PROJECT_SOURCE_DIR}/include/xello/bridge/xello_bridge.h
   PUBLIC_DEPS
-    xmetal::runtime
+    xello::runtime
 )

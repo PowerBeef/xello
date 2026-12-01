@@ -1,0 +1,436 @@
+// Copyright (c) 2026 Xello Contributors
+// SPDX-License-Identifier: BSD-3-Clause
+
+#pragma once
+
+#include "xello/base/endian.h"
+#include "xello/cpu/ppc/ppc_context.h"
+#include "xello/kernel/xobject.h"
+
+#include <array>
+#include <atomic>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <type_traits>
+
+namespace xello::kernel {
+
+// ============================================================================
+// Xbox 360 Hardware Threading Constants & Creation Flags
+// ============================================================================
+
+inline constexpr std::uint32_t max_hardware_threads = 6U;
+inline constexpr std::uint32_t all_hardware_threads_mask = 0x3FU;
+inline constexpr std::uint32_t default_thread_stack_size = 64U * 1024U;
+inline constexpr std::uint32_t min_thread_stack_size = 16U * 1024U;
+inline constexpr std::uint32_t max_thread_stack_size = 16U * 1024U * 1024U;
+inline constexpr std::uint32_t max_tls_slots = 256U;
+inline constexpr std::uint32_t invalid_tls_slot = 0xFFFFFFFFU;
+
+inline constexpr std::uint32_t x_create_suspended = 0x00000001U;
+inline constexpr std::uint32_t x_thread_flag_system = 0x00000002U;
+inline constexpr std::uint32_t x_thread_flag_tls_alloc = 0x00000008U;
+
+// ============================================================================
+// Guest-Visible Big-Endian NT Structures (KPCR & KTHREAD)
+// ============================================================================
+
+// Xbox 360 Kernel Processor Control Region (4 KiB), pointed to by PPC register r13.
+struct GuestKpcr {
+  base::be<std::uint32_t> tls_ptr;         // +0x000: TLS data pointer (r13[0])
+  std::uint8_t pad_004[0x2C];              // +0x004
+  base::be<std::uint32_t> pcr_ptr;         // +0x030: self pointer to GuestKpcr
+  std::uint8_t pad_034[0x3C];              // +0x034
+  base::be<std::uint32_t> stack_base_ptr;  // +0x070: high end (top) of guest stack
+  base::be<std::uint32_t> stack_end_ptr;   // +0x074: low end (limit) of guest stack
+  std::uint8_t pad_078[0x88];              // +0x078
+  base::be<std::uint32_t> current_thread;  // +0x100: pointer to GuestKthread
+  std::uint8_t pad_104[0x08];              // +0x104
+  std::uint8_t current_cpu;                // +0x10C: hardware thread index (0..5)
+  std::uint8_t pad_10d[0x43];              // +0x10D
+  base::be<std::uint32_t> dpc_active;      // +0x150: non-zero while executing a DPC
+  base::be<std::uint32_t> current_irql;    // +0x154: 0=PASSIVE, 2=DISPATCH
+  std::uint8_t pad_158[0xEA8];             // +0x158..0xFFF
+};
+
+static_assert(sizeof(GuestKpcr) == 0x1000U);
+static_assert(std::is_standard_layout_v<GuestKpcr>);
+static_assert(std::is_trivially_copyable_v<GuestKpcr>);
+static_assert(offsetof(GuestKpcr, tls_ptr) == 0x000U);
+static_assert(offsetof(GuestKpcr, pcr_ptr) == 0x030U);
+static_assert(offsetof(GuestKpcr, stack_base_ptr) == 0x070U);
+static_assert(offsetof(GuestKpcr, stack_end_ptr) == 0x074U);
+static_assert(offsetof(GuestKpcr, current_thread) == 0x100U);
+static_assert(offsetof(GuestKpcr, current_cpu) == 0x10CU);
+static_assert(offsetof(GuestKpcr, dpc_active) == 0x150U);
+static_assert(offsetof(GuestKpcr, current_irql) == 0x154U);
+
+// Xbox 360 Kernel Thread Control Block (KTHREAD), pointed to by KPCR+0x100.
+struct GuestKthread {
+  std::uint8_t type;                       // +0x000: 6 = ThreadObject
+  std::uint8_t pad_001[3];                 // +0x001
+  base::be<std::int32_t> signal_state;     // +0x004: 0=running, 1=terminated
+  std::uint8_t pad_008[0x50];              // +0x008
+  base::be<std::uint32_t> stack_base;      // +0x058: high end (top) of stack
+  base::be<std::uint32_t> stack_limit;     // +0x05C: low end (limit) of stack
+  base::be<std::uint32_t> stack_kernel;    // +0x060: kernel stack pointer
+  base::be<std::uint32_t> tls_address;     // +0x064: TLS block address
+  std::uint8_t thread_state;               // +0x068
+  std::uint8_t alerted[2];                 // +0x069
+  std::uint8_t alertable;                  // +0x06B
+  base::be<std::int32_t> priority;         // +0x06C
+  base::be<std::uint32_t> fiber_ptr;       // +0x070
+  std::uint8_t pad_074[0x0C];              // +0x074
+  base::be<std::uint64_t> create_time;     // +0x080: FILETIME creation timestamp
+  base::be<std::uint64_t> exit_time;       // +0x088: FILETIME exit timestamp
+  base::be<std::uint32_t> exit_status;     // +0x090
+  std::uint8_t pad_094[0x08];              // +0x094
+  std::uint8_t current_cpu;                // +0x09C: hardware thread index (0..5)
+  std::uint8_t pad_09d[0x03];              // +0x09D
+  base::be<std::uint32_t> affinity_mask;   // +0x0A0: 6-bit mask (0x01..0x3F)
+  std::uint8_t pad_0a4[0x58];              // +0x0A4
+  base::be<std::uint32_t> thread_id;       // +0x0FC: guest thread ID
+  base::be<std::uint32_t> start_address;   // +0x100: guest entry point
+  std::uint8_t pad_104[0x2C];              // +0x104
+  base::be<std::uint32_t> last_error;      // +0x130: Win32/Xbox last error
+  base::be<std::uint32_t> creation_flags;  // +0x134
+  std::uint8_t pad_138[0x10];              // +0x138
+  base::be<std::uint32_t> suspend_count;   // +0x148
+  std::uint8_t pad_14c[0x04];              // +0x14C
+  base::be<std::uint32_t> process_type;    // +0x150: 0=idle, 1=user, 2=system
+  std::uint8_t pad_154[0xAC];              // +0x154..0x1FF
+};
+
+static_assert(sizeof(GuestKthread) == 0x200U);
+static_assert(std::is_standard_layout_v<GuestKthread>);
+static_assert(std::is_trivially_copyable_v<GuestKthread>);
+static_assert(offsetof(GuestKthread, signal_state) == 0x004U);
+static_assert(offsetof(GuestKthread, stack_base) == 0x058U);
+static_assert(offsetof(GuestKthread, stack_limit) == 0x05CU);
+static_assert(offsetof(GuestKthread, tls_address) == 0x064U);
+static_assert(offsetof(GuestKthread, priority) == 0x06CU);
+static_assert(offsetof(GuestKthread, fiber_ptr) == 0x070U);
+static_assert(offsetof(GuestKthread, create_time) == 0x080U);
+static_assert(offsetof(GuestKthread, current_cpu) == 0x09CU);
+static_assert(offsetof(GuestKthread, affinity_mask) == 0x0A0U);
+static_assert(offsetof(GuestKthread, thread_id) == 0x0FCU);
+static_assert(offsetof(GuestKthread, start_address) == 0x100U);
+static_assert(offsetof(GuestKthread, last_error) == 0x130U);
+static_assert(offsetof(GuestKthread, suspend_count) == 0x148U);
+static_assert(offsetof(GuestKthread, process_type) == 0x150U);
+
+// ============================================================================
+// Guest TLS Slot Bitmap Allocator
+// ============================================================================
+
+class TlsAllocator {
+ public:
+  TlsAllocator() = default;
+
+  [[nodiscard]] std::uint32_t AllocateSlot();
+  bool FreeSlot(std::uint32_t slot);
+  [[nodiscard]] bool IsSlotAllocated(std::uint32_t slot) const noexcept;
+  [[nodiscard]] std::size_t AllocatedCount() const noexcept;
+  void Reset() noexcept;
+
+ private:
+  mutable std::mutex mutex_;
+  std::array<std::uint64_t, max_tls_slots / 64U> bitmap_{};
+  std::size_t allocated_count_ = 0U;
+};
+
+// ============================================================================
+// Fibers, APC & DPC Data Structures
+// ============================================================================
+
+// Saved architectural state for cooperative Xbox 360 guest fibers.
+struct FiberState {
+  std::uint32_t fiber_data_guest_ptr = 0U;
+  std::uint32_t stack_base = 0U;
+  std::uint32_t stack_limit = 0U;
+  std::uint64_t r[cpu::ppc::num_gprs]{};
+  std::uint64_t lr = 0U;
+  std::uint64_t ctr = 0U;
+  std::uint32_t cr_fields[cpu::ppc::num_cr_fields]{};
+  std::uint32_t fpscr = 0U;
+  std::uint32_t vscr = 0U;
+  double f[cpu::ppc::num_fprs]{};
+  cpu::ppc::Vec128 v[cpu::ppc::num_vrs]{};
+};
+
+// Asynchronous Procedure Call delivered to an XThread during alertable waits.
+struct ApcEntry {
+  std::uint32_t routine = 0U;
+  std::uint32_t arg1 = 0U;
+  std::uint32_t arg2 = 0U;
+  std::uint32_t arg3 = 0U;
+  std::uint32_t kernel_routine = 0U;
+  std::function<void()> host_callback;
+};
+
+// Deferred Procedure Call dispatched sequentially on KernelState's DPC worker thread.
+struct DpcEntry {
+  std::uint32_t routine = 0U;
+  std::uint32_t context = 0U;
+  std::uint32_t arg1 = 0U;
+  std::uint32_t arg2 = 0U;
+  std::uint32_t arg3 = 0U;
+  std::function<void()> host_callback;
+};
+
+struct XThreadCreateParams {
+  std::uint32_t stack_size = default_thread_stack_size;
+  std::uint32_t creation_flags = 0U;
+  std::uint32_t start_address = 0U;
+  std::uint32_t start_param = 0U;
+  // 0..5 pins to a specific Xbox 360 hardware thread; >= 6 auto-assigns round-robin across 0..5.
+  std::uint32_t hardware_thread = 0xFFFFFFFFU;
+  std::string name;
+};
+
+// ============================================================================
+// XThread: 1:1 Host POSIX Guest Thread with r13 KPCR/KTHREAD/TLS, APC & Fibers
+// ============================================================================
+
+class XThread : public XObject {
+ public:
+  static constexpr ObjectType object_type = ObjectType::kThread;
+
+  XThread(KernelState* kernel_state, XThreadCreateParams params);
+  ~XThread() override;
+
+  // Allocates guest KPCR/KTHREAD/TLS/stack, binds r13 & r1, initializes PPCContext, and spawns
+  // the 1:1 host POSIX thread scheduled via base::ThreadRole::kGuestCpu
+  // (QOS_CLASS_USER_INTERACTIVE).
+  [[nodiscard]] bool Create(bool register_in_kernel = true);
+
+  // Decrements suspend count and wakes thread when count reaches 0.
+  [[nodiscard]] std::uint32_t Resume(std::uint32_t* out_prev_suspend_count = nullptr);
+
+  // Increments suspend count; thread pauses cleanly at next safepoint or before start.
+  [[nodiscard]] std::uint32_t Suspend(std::uint32_t* out_prev_suspend_count = nullptr);
+
+  // Requests termination with `exit_code`, wakes any suspend or object wait, and marks signaled.
+  void Terminate(std::uint32_t exit_code);
+
+  // Joins the underlying host thread (safe no-op if already joined or called from self).
+  void Join();
+
+  // Sets 6-bit Xbox 360 hardware thread affinity mask (bits 0..5); returns previous affinity mask.
+  std::uint32_t SetAffinity(std::uint32_t affinity_mask);
+
+  // Sets NT thread priority and updates guest KTHREAD.
+  std::int32_t SetPriority(std::int32_t new_priority);
+
+  // Sleeps for NT `interval_100ns` (<0 relative, >0 absolute FILETIME, 0 yield).
+  // When `alertable` is true, wakes immediately on APC delivery (x_status_user_apc) or Alert()
+  // (x_status_alerted).
+  [[nodiscard]] std::uint32_t DelayExecution(bool alertable, std::int64_t interval_100ns);
+
+  // Executes a guest PPC64 callback on this thread's PPCContext, preserving caller state and
+  // unconditionally calling PPCFPSCR::InitHost() on host-to-guest re-entry!
+  std::uint64_t ExecuteGuestCallback(std::uint32_t guest_routine, std::uint64_t arg1 = 0ULL,
+                                     std::uint64_t arg2 = 0ULL, std::uint64_t arg3 = 0ULL,
+                                     std::uint64_t arg4 = 0ULL);
+
+  // Guest TLS value accessors backed directly by guest RAM at `tls_guest_addr_ + slot * 4`.
+  [[nodiscard]] std::uint32_t GetTlsValue(std::uint32_t slot) const;
+  bool SetTlsValue(std::uint32_t slot, std::uint32_t value);
+
+  // Guest fiber save/restore/switch.
+  void ConvertToFiber(std::uint32_t fiber_data_guest_ptr);
+  void SaveFiberState(FiberState* out_state) const noexcept;
+  void RestoreFiberState(const FiberState& state);
+  void SwitchToFiber(const FiberState& target, FiberState* out_previous = nullptr);
+
+  // APC queue & alert management.
+  void EnqueueApc(std::uint32_t routine, std::uint32_t arg1 = 0U, std::uint32_t arg2 = 0U,
+                  std::uint32_t arg3 = 0U, std::uint32_t kernel_routine = 0U);
+  void EnqueueHostApc(std::function<void()> callback);
+  std::size_t DeliverPendingApcs();
+  void Alert();
+  [[nodiscard]] bool TestAlert();
+
+  // Thread-local current XThread lookup for fast HLE ordinal handlers.
+  [[nodiscard]] static XThread* GetCurrentThread() noexcept;
+  [[nodiscard]] static std::uint32_t GetCurrentThreadId() noexcept;
+
+  // Releases guest RAM allocations (stack, KPCR, KTHREAD, TLS). Safe to call multiple times.
+  void CleanupGuestResources();
+
+  // Accessors.
+  [[nodiscard]] std::uint32_t thread_id() const noexcept { return thread_id_; }
+  [[nodiscard]] std::uint32_t processor_number() const noexcept {
+    return processor_number_.load(std::memory_order_acquire);
+  }
+  [[nodiscard]] std::uint32_t affinity_mask() const noexcept {
+    return affinity_mask_.load(std::memory_order_acquire);
+  }
+  [[nodiscard]] std::int32_t priority() const noexcept {
+    return priority_.load(std::memory_order_acquire);
+  }
+  [[nodiscard]] std::uint32_t last_error() const noexcept {
+    return last_error_.load(std::memory_order_acquire);
+  }
+  void set_last_error(std::uint32_t error) noexcept;
+
+  [[nodiscard]] std::uint32_t kpcr_guest_addr() const noexcept { return kpcr_guest_addr_; }
+  [[nodiscard]] std::uint32_t kthread_guest_addr() const noexcept { return kthread_guest_addr_; }
+  [[nodiscard]] std::uint32_t tls_guest_addr() const noexcept { return tls_guest_addr_; }
+  [[nodiscard]] std::uint32_t stack_base() const noexcept { return stack_base_; }
+  [[nodiscard]] std::uint32_t stack_limit() const noexcept { return stack_limit_; }
+  [[nodiscard]] std::uint32_t start_address() const noexcept { return params_.start_address; }
+  [[nodiscard]] std::uint32_t exit_code() const noexcept {
+    return exit_code_.load(std::memory_order_acquire);
+  }
+  [[nodiscard]] bool is_running() const noexcept {
+    return running_.load(std::memory_order_acquire);
+  }
+  [[nodiscard]] bool is_terminated() const noexcept {
+    return terminated_.load(std::memory_order_acquire);
+  }
+  [[nodiscard]] bool IsTerminationRequested() const noexcept {
+    return termination_requested_.load(std::memory_order_acquire);
+  }
+
+  [[nodiscard]] cpu::ppc::PPCContext* context() noexcept { return context_.get(); }
+  [[nodiscard]] const cpu::ppc::PPCContext* context() const noexcept { return context_.get(); }
+
+  // Invoked under WaitCoordinator::mutex() by XObject::WaitMultiple().
+  [[nodiscard]] bool HasPendingApcsLocked() const noexcept { return !apc_queue_.empty(); }
+  [[nodiscard]] bool ConsumeAlertedLocked() noexcept {
+    const bool was = alerted_;
+    alerted_ = false;
+    return was;
+  }
+
+ protected:
+  // Main thread execution hook. Subclasses (XHostThread) override this.
+  virtual std::uint32_t Execute();
+
+  // Honors any pending Suspend() calls cleanly.
+  void WaitIfSuspended();
+
+  [[nodiscard]] bool IsSignaledLocked(std::uint32_t waiter_thread_id, bool entered_wait,
+                                      std::uint64_t wait_start_pulse_epoch) const noexcept override;
+  [[nodiscard]] WaitAcquireResult TryAcquireLocked(
+      std::uint32_t waiter_thread_id, bool entered_wait,
+      std::uint64_t wait_start_pulse_epoch) noexcept override;
+
+  XThreadCreateParams params_;
+  std::unique_ptr<cpu::ppc::PPCContext> context_;
+
+ private:
+  bool AllocateGuestResources();
+  void SyncGuestControlBlocks() noexcept;
+  void ThreadMain();
+
+  std::uint32_t thread_id_ = 0U;
+  std::atomic<std::uint32_t> processor_number_{0U};
+  std::atomic<std::uint32_t> affinity_mask_{all_hardware_threads_mask};
+  std::atomic<std::int32_t> priority_{0};
+  std::atomic<std::uint32_t> last_error_{0U};
+  std::atomic<std::uint32_t> exit_code_{0U};
+
+  std::uint32_t kpcr_guest_addr_ = 0U;
+  std::uint32_t kthread_guest_addr_ = 0U;
+  std::uint32_t tls_alloc_base_ = 0U;
+  std::uint32_t tls_guest_addr_ = 0U;
+  std::uint32_t tls_slot_count_ = max_tls_slots;
+  std::uint32_t stack_limit_ = 0U;
+  std::uint32_t stack_base_ = 0U;
+  std::uint32_t stack_alloc_size_ = 0U;
+  std::uint32_t fiber_data_ptr_ = 0U;
+  std::uint64_t create_time_ = 0U;
+  bool guest_resources_allocated_ = false;
+  bool registered_in_kernel_ = false;
+
+  std::thread host_thread_;
+  mutable std::mutex lifecycle_mutex_;
+  std::condition_variable suspend_cv_;
+  std::uint32_t suspend_count_ = 0U;
+  bool created_ = false;
+
+  std::mutex exit_mutex_;
+  std::condition_variable exit_cv_;
+  bool host_thread_exited_ = false;
+
+  std::atomic<bool> running_{false};
+  std::atomic<bool> terminated_{false};
+  std::atomic<bool> termination_requested_{false};
+
+  // Guarded by wait_coordinator().mutex().
+  std::deque<ApcEntry> apc_queue_;
+  bool alerted_ = false;
+};
+
+// ============================================================================
+// XHostThread: Host C++23 Worker with Guest KPCR/Stack & Mandatory FPCR Init
+// ============================================================================
+
+class XHostThread final : public XThread {
+ public:
+  using HostEntryFn = std::function<std::uint32_t(XHostThread&)>;
+
+  XHostThread(KernelState* kernel_state, std::string name, HostEntryFn host_fn,
+              std::uint32_t stack_size = default_thread_stack_size,
+              std::uint32_t creation_flags = 0U);
+  ~XHostThread() override = default;
+
+ protected:
+  // Enforces ReXGlue/Xenia invariant: calls PPCFPSCR::InitHost() on entry and every guest re-entry!
+  std::uint32_t Execute() override;
+
+ private:
+  HostEntryFn host_fn_;
+};
+
+// ============================================================================
+// DpcDispatcher: Cleanly-Joinable DPC Worker with Guest KPCR/IRQL Context
+// ============================================================================
+
+class DpcDispatcher {
+ public:
+  DpcDispatcher() = default;
+  ~DpcDispatcher();
+
+  DpcDispatcher(const DpcDispatcher&) = delete;
+  DpcDispatcher& operator=(const DpcDispatcher&) = delete;
+  DpcDispatcher(DpcDispatcher&&) = delete;
+  DpcDispatcher& operator=(DpcDispatcher&&) = delete;
+
+  bool Start(KernelState* kernel_state);
+  void Shutdown();
+
+  [[nodiscard]] bool IsRunning() const noexcept;
+
+  void QueueDpc(std::uint32_t routine, std::uint32_t context = 0U, std::uint32_t arg1 = 0U,
+                std::uint32_t arg2 = 0U, std::uint32_t arg3 = 0U);
+  void QueueHostDpc(std::function<void()> callback);
+
+  [[nodiscard]] std::uint64_t dispatched_count() const noexcept {
+    return dispatched_count_.load(std::memory_order_acquire);
+  }
+  [[nodiscard]] std::size_t PendingCount() const noexcept;
+
+ private:
+  void WorkerLoop(XHostThread& host_thread);
+
+  KernelState* kernel_state_ = nullptr;
+  mutable std::mutex mutex_;
+  std::condition_variable cv_;
+  std::deque<DpcEntry> queue_;
+  ObjectRef<XHostThread> worker_thread_;
+  bool running_ = false;
+  bool stop_requested_ = false;
+  std::atomic<std::uint64_t> dispatched_count_{0U};
+};
+
+}  // namespace xello::kernel

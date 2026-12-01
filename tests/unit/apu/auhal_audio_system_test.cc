@@ -1,11 +1,11 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/apu/auhal_audio_system.h"
+#include "xello/apu/auhal_audio_system.h"
 
-#include "xmetal/base/cvar.h"
-#include "xmetal/base/endian.h"
-#include "xmetal/memory/memory.h"
+#include "xello/base/cvar.h"
+#include "xello/base/endian.h"
+#include "xello/memory/memory.h"
 
 #include <array>
 #include <atomic>
@@ -18,11 +18,11 @@
 
 namespace {
 
-using xmetal::apu::AuhalAudioConfig;
-using xmetal::apu::AuhalAudioSystem;
-using xmetal::memory::Memory;
-using xmetal::memory::MemoryConfig;
-using xmetal::memory::PageAccess;
+using xello::apu::AuhalAudioConfig;
+using xello::apu::AuhalAudioSystem;
+using xello::memory::Memory;
+using xello::memory::MemoryConfig;
+using xello::memory::PageAccess;
 
 template <typename Pred>
 bool WaitUntil(Pred&& pred, std::chrono::milliseconds timeout) {
@@ -47,13 +47,12 @@ TEST_CASE("AuhalAudioSystem full lifecycle, guest frame submit, CVars, and laten
   REQUIRE(samples_guest != 0U);
 
   // Fill guest RAM with big-endian 6-channel x 256-sample planar float32 sine wave.
-  std::array<std::uint8_t, xmetal::apu::xaudio_frame_bytes> guest_frame_be{};
-  for (std::uint32_t ch = 0U; ch < xmetal::apu::xaudio_channels; ++ch) {
-    for (std::uint32_t i = 0U; i < xmetal::apu::xaudio_frame_samples; ++i) {
+  std::array<std::uint8_t, xello::apu::xaudio_frame_bytes> guest_frame_be{};
+  for (std::uint32_t ch = 0U; ch < xello::apu::xaudio_channels; ++ch) {
+    for (std::uint32_t i = 0U; i < xello::apu::xaudio_frame_samples; ++i) {
       const float s = (ch < 2U) ? (0.25F * std::sin(0.1F * static_cast<float>(i))) : 0.0F;
-      const std::size_t idx =
-          (static_cast<std::size_t>(ch) * xmetal::apu::xaudio_frame_samples) + i;
-      xmetal::base::StoreBigEndian<float>(guest_frame_be.data() + (idx * sizeof(float)), s);
+      const std::size_t idx = (static_cast<std::size_t>(ch) * xello::apu::xaudio_frame_samples) + i;
+      xello::base::StoreBigEndian<float>(guest_frame_be.data() + (idx * sizeof(float)), s);
     }
   }
   mem.CopyToGuest(samples_guest, guest_frame_be.data(), guest_frame_be.size());
@@ -76,10 +75,10 @@ TEST_CASE("AuhalAudioSystem full lifecycle, guest frame submit, CVars, and laten
     CHECK(apu.IsInitialized());
     CHECK(apu.xma_decoder() != nullptr);
     CHECK(apu.xma_decoder()->IsMmioRegistered());
-    CHECK(apu.GetSpeakerConfig() == xmetal::apu::default_speaker_config);
+    CHECK(apu.GetSpeakerConfig() == xello::apu::default_speaker_config);
 
     // Verify CVars were registered cleanly.
-    auto& reg = xmetal::base::CVarRegistry::Instance();
+    auto& reg = xello::base::CVarRegistry::Instance();
     CHECK(reg.Find("apu.max_queued_frames").has_value());
     CHECK(reg.Find("apu.force_stereo").has_value());
     CHECK(reg.Find("apu.mute").has_value());
@@ -159,12 +158,12 @@ TEST_CASE("AuhalAudioSystem full lifecycle, guest frame submit, CVars, and laten
 
     // Fill all 8 XAudioBridge slots + verify 9th rejected + invalid/null/silent SubmitFrame.
     CHECK_FALSE(apu.RegisterClient({}, 0U, nullptr));
-    for (std::uint32_t s = 0U; s < xmetal::apu::max_audio_clients; ++s) {
+    for (std::uint32_t s = 0U; s < xello::apu::max_audio_clients; ++s) {
       std::uint32_t idx = 0xFFU;
       REQUIRE(apu.RegisterClient({}, 0x1000U + s, &idx));
       CHECK(idx == s);
     }
-    CHECK(apu.xaudio_bridge().active_client_count() == xmetal::apu::max_audio_clients);
+    CHECK(apu.xaudio_bridge().active_client_count() == xello::apu::max_audio_clients);
     std::uint32_t overflow_idx = 0U;
     CHECK_FALSE(apu.RegisterClient({}, 0U, &overflow_idx));
     CHECK(apu.SubmitFrame(0U, 0U));  // Silent frame path (guest ptr == 0).
@@ -175,7 +174,7 @@ TEST_CASE("AuhalAudioSystem full lifecycle, guest frame submit, CVars, and laten
     REQUIRE(apu.UnregisterClient(7U));
     CHECK_FALSE(apu.SubmitFrame(7U, samples_guest));
 
-    xmetal::apu::AudioFrame host_frame{};
+    xello::apu::AudioFrame host_frame{};
     host_frame.samples.fill(0.2F);
     CHECK(apu.xaudio_bridge().SubmitHostFrame(host_frame));
 
@@ -199,13 +198,13 @@ TEST_CASE("AuhalAudioSystem full lifecycle, guest frame submit, CVars, and laten
     CHECK(apu.driver().hardware_buffer_latency_ms() == Catch::Approx(128.0 * 1000.0 / 48000.0));
     CHECK(apu.driver().device_latency_frames() == 0U);
     CHECK(apu.driver().device_safety_offset_frames() == 0U);
-    xmetal::apu::WorkgroupJoinToken tok{};
+    xello::apu::WorkgroupJoinToken tok{};
     CHECK_FALSE(apu.driver().JoinDeviceWorkgroup(&tok));
     CHECK_FALSE(apu.driver().JoinDeviceWorkgroup(nullptr));
     apu.driver().LeaveDeviceWorkgroup(&tok);
 
     // Exercise null-ring driver safety path.
-    xmetal::apu::AuhalDriver null_ring_drv(nullptr);
+    xello::apu::AuhalDriver null_ring_drv(nullptr);
     REQUIRE(null_ring_drv.StartHeadless({}));
     null_ring_drv.RenderForTest(interleaved_cb.data(), 64U);
     null_ring_drv.RenderForTest(nullptr, 64U);
@@ -227,7 +226,7 @@ TEST_CASE("AuhalAudioSystem full lifecycle, guest frame submit, CVars, and laten
     hw_cfg.enable_pump_thread = true;
     hw_cfg.enable_xma_worker = true;
     hw_cfg.requested_buffer_frames = 128U;
-    hw_cfg.frame_interval_us = xmetal::apu::default_audio_frame_interval_us;  // 5.333 ms
+    hw_cfg.frame_interval_us = xello::apu::default_audio_frame_interval_us;  // 5.333 ms
     hw_cfg.mute = true;  // Silent during automated test execution!
     hw_cfg.respect_cvars = false;
 

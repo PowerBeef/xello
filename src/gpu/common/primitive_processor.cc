@@ -1,7 +1,7 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/gpu/common/primitive_processor.h"
+#include "xello/gpu/common/primitive_processor.h"
 
 #include <algorithm>
 #include <array>
@@ -11,7 +11,7 @@
 #include <span>
 #include <vector>
 
-namespace xmetal::gpu {
+namespace xello::gpu {
 namespace {
 
 bool IsRectangleListType(PrimitiveType type) noexcept {
@@ -433,4 +433,4 @@ void ExpandRectangleListVertices(std::span<const Float4> src_vertices,
   }
 }
 
-}  // namespace xmetal::gpu
+}  // namespace xello::gpu

@@ -1,11 +1,11 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/gpu/ucode/ucode_decoder.h"
+#include "xello/gpu/ucode/ucode_decoder.h"
 
-#include "xmetal/base/bit_ops.h"
-#include "xmetal/base/crc32.h"
-#include "xmetal/base/endian.h"
+#include "xello/base/bit_ops.h"
+#include "xello/base/crc32.h"
+#include "xello/base/endian.h"
 
 #include <algorithm>
 #include <array>
@@ -18,14 +18,14 @@
 #include <string_view>
 #include <vector>
 
-namespace xmetal::gpu::ucode {
+namespace xello::gpu::ucode {
 
 namespace {
 
-using xmetal::base::ExtractBits;
-using xmetal::base::InsertBits;
-using xmetal::base::LoadBigEndian;
-using xmetal::base::SignExtend;
+using xello::base::ExtractBits;
+using xello::base::InsertBits;
+using xello::base::LoadBigEndian;
+using xello::base::SignExtend;
 
 std::string FormatWriteMask(std::uint8_t mask) {
   static constexpr std::array<char, 4U> k_chars = {'x', 'y', 'z', 'w'};
@@ -1021,8 +1021,8 @@ std::uint64_t ComputeUcodeHash(std::span<const std::uint32_t> dwords, ShaderType
     fnv *= 1099511628211ULL;
   }
   const std::uint32_t crc =
-      xmetal::base::Crc32c(dwords.data(), dwords.size() * sizeof(std::uint32_t),
-                           static_cast<std::uint32_t>(type) ^ 0x58454E4FU);
+      xello::base::Crc32c(dwords.data(), dwords.size() * sizeof(std::uint32_t),
+                          static_cast<std::uint32_t>(type) ^ 0x58454E4FU);
   return fnv ^ (static_cast<std::uint64_t>(crc) << 32U) ^ static_cast<std::uint64_t>(crc);
 }
 
@@ -1051,7 +1051,7 @@ DecodeResult DecodeShader(std::span<const std::uint32_t> dwords, ShaderType type
   shader.raw_dwords.resize(dwords.size());
   if (options.swap_big_endian) {
     for (std::size_t i = 0U; i < dwords.size(); ++i) {
-      shader.raw_dwords[i] = xmetal::base::ByteSwap(dwords[i]);
+      shader.raw_dwords[i] = xello::base::ByteSwap(dwords[i]);
     }
   } else {
     std::ranges::copy(dwords, shader.raw_dwords.begin());
@@ -1137,7 +1137,7 @@ DecodeResult DecodeShaderBytes(std::span<const std::uint8_t> bytes, ShaderType t
   std::vector<std::uint32_t> dwords(bytes.size() / 4U);
   for (std::size_t i = 0U; i < dwords.size(); ++i) {
     dwords[i] = big_endian ? LoadBigEndian<std::uint32_t>(bytes.data() + i * 4U)
-                           : xmetal::base::LoadLittleEndian<std::uint32_t>(bytes.data() + i * 4U);
+                           : xello::base::LoadLittleEndian<std::uint32_t>(bytes.data() + i * 4U);
   }
   return DecodeShader(dwords, type, DecodeOptions{.swap_big_endian = false});
 }
@@ -1432,7 +1432,7 @@ std::optional<ExtractedShader> ParseXenosShaderContainer(std::span<const std::ui
 
     // Fallback: little-endian 32-bit words (pre-swapped shader packs).
     for (std::size_t i = 0U; i < dword_count; ++i) {
-      dwords[i] = xmetal::base::LoadLittleEndian<std::uint32_t>(ptr + i * 4U);
+      dwords[i] = xello::base::LoadLittleEndian<std::uint32_t>(ptr + i * 4U);
     }
     if (ValidateMicrocodeSlice(dwords, type)) {
       return dwords;
@@ -1524,4 +1524,4 @@ std::vector<ExtractedShader> ExtractXenosShadersFromGuestMemory(
   return shaders;
 }
 
-}  // namespace xmetal::gpu::ucode
+}  // namespace xello::gpu::ucode

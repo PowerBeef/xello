@@ -1,10 +1,10 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/base/bit_ops.h"
-#include "xmetal/base/endian.h"
-#include "xmetal/base/logging.h"
-#include "xmetal/kernel/xex_module.h"
+#include "xello/base/bit_ops.h"
+#include "xello/base/endian.h"
+#include "xello/base/logging.h"
+#include "xello/kernel/xex_module.h"
 
 #include <algorithm>
 #include <array>
@@ -19,7 +19,7 @@
 #include <mspack/mspack.h>
 #include <unordered_map>
 
-namespace xmetal::kernel {
+namespace xello::kernel {
 
 namespace {
 
@@ -115,34 +115,34 @@ void MspackMessage(struct mspack_file* file, const char* format, ...) {
   if (image.size() < 0x40U) {
     return false;
   }
-  if (xmetal::base::LoadLittleEndian<std::uint16_t>(image.data()) != pe_dos_magic) {
+  if (xello::base::LoadLittleEndian<std::uint16_t>(image.data()) != pe_dos_magic) {
     return false;
   }
-  const auto pe_offset = xmetal::base::LoadLittleEndian<std::uint32_t>(image.data() + 0x3CU);
+  const auto pe_offset = xello::base::LoadLittleEndian<std::uint32_t>(image.data() + 0x3CU);
   if (pe_offset < 0x40U || static_cast<std::uint64_t>(pe_offset) + 24ULL > image.size()) {
     return false;
   }
-  return xmetal::base::LoadLittleEndian<std::uint32_t>(image.data() + pe_offset) == pe_nt_signature;
+  return xello::base::LoadLittleEndian<std::uint32_t>(image.data() + pe_offset) == pe_nt_signature;
 }
 
-[[nodiscard]] xmetal::memory::PageAccess SectionCharacteristicsToAccess(
+[[nodiscard]] xello::memory::PageAccess SectionCharacteristicsToAccess(
     std::uint32_t characteristics) noexcept {
   const bool r = (characteristics & image_scn_mem_read) != 0U;
   const bool w = (characteristics & image_scn_mem_write) != 0U;
   const bool x = (characteristics & image_scn_mem_execute) != 0U;
   if (x && w) {
-    return xmetal::memory::PageAccess::kExecuteReadWrite;
+    return xello::memory::PageAccess::kExecuteReadWrite;
   }
   if (x) {
-    return xmetal::memory::PageAccess::kExecuteRead;
+    return xello::memory::PageAccess::kExecuteRead;
   }
   if (w) {
-    return xmetal::memory::PageAccess::kReadWrite;
+    return xello::memory::PageAccess::kReadWrite;
   }
   if (r) {
-    return xmetal::memory::PageAccess::kReadOnly;
+    return xello::memory::PageAccess::kReadOnly;
   }
-  return xmetal::memory::PageAccess::kReadOnly;
+  return xello::memory::PageAccess::kReadOnly;
 }
 
 // Decrypts (if encrypted) and unframes the XEX2 normal-compression block chain into a contiguous
@@ -208,7 +208,7 @@ void MspackMessage(struct mspack_file* file, const char* format, ...) {
       block_ptr = reinterpret_cast<const std::uint8_t*>(xex_bytes.data() + src_offset);
     }
 
-    const auto next_block_size = xmetal::base::LoadBigEndian<std::uint32_t>(block_ptr);
+    const auto next_block_size = xello::base::LoadBigEndian<std::uint32_t>(block_ptr);
     const std::size_t next_offset = src_offset + block_size;
     if (next_block_size != 0U) {
       if (next_block_size < 24U ||
@@ -231,7 +231,7 @@ void MspackMessage(struct mspack_file* file, const char* format, ...) {
     bool saw_zero_terminator = false;
     std::size_t chunks_in_block = 0U;
     while (pos + 2U <= block_size) {
-      const auto chunk_size = xmetal::base::LoadBigEndian<std::uint16_t>(block_ptr + pos);
+      const auto chunk_size = xello::base::LoadBigEndian<std::uint16_t>(block_ptr + pos);
       pos += 2U;
       if (chunk_size == 0U) {
         saw_zero_terminator = true;
@@ -310,7 +310,7 @@ void MspackMessage(struct mspack_file* file, const char* format, ...) {
       const std::size_t copy_len = std::min(payload_avail, target_size);
       if (encrypted) {
         const std::size_t aligned_len = std::min(payload_avail & ~static_cast<std::size_t>(15U),
-                                                 xmetal::base::AlignUp<std::size_t>(copy_len, 16U));
+                                                 xello::base::AlignUp<std::size_t>(copy_len, 16U));
         if (aligned_len == 0U) {
           if (out_error != nullptr) {
             *out_error = "Encrypted raw XEX2 payload smaller than 16 bytes";
@@ -433,7 +433,7 @@ void MspackMessage(struct mspack_file* file, const char* format, ...) {
     return false;
   }
 
-  const auto pe_offset = xmetal::base::LoadLittleEndian<std::uint32_t>(pe_image.data() + 0x3CU);
+  const auto pe_offset = xello::base::LoadLittleEndian<std::uint32_t>(pe_image.data() + 0x3CU);
   const std::size_t coff_offset = static_cast<std::size_t>(pe_offset) + 4U;
   if (coff_offset + 20U > pe_image.size()) {
     if (out_error != nullptr) {
@@ -443,9 +443,9 @@ void MspackMessage(struct mspack_file* file, const char* format, ...) {
   }
 
   const auto num_sections =
-      xmetal::base::LoadLittleEndian<std::uint16_t>(pe_image.data() + coff_offset + 2U);
+      xello::base::LoadLittleEndian<std::uint16_t>(pe_image.data() + coff_offset + 2U);
   const auto opt_header_size =
-      xmetal::base::LoadLittleEndian<std::uint16_t>(pe_image.data() + coff_offset + 16U);
+      xello::base::LoadLittleEndian<std::uint16_t>(pe_image.data() + coff_offset + 16U);
 
   const std::size_t opt_offset = coff_offset + 20U;
   if (opt_header_size < 96U || opt_offset + opt_header_size > pe_image.size()) {
@@ -455,8 +455,7 @@ void MspackMessage(struct mspack_file* file, const char* format, ...) {
     return false;
   }
 
-  const auto opt_magic =
-      xmetal::base::LoadLittleEndian<std::uint16_t>(pe_image.data() + opt_offset);
+  const auto opt_magic = xello::base::LoadLittleEndian<std::uint16_t>(pe_image.data() + opt_offset);
   if (opt_magic != pe_opt_magic32) {
     if (out_error != nullptr) {
       *out_error = "Unsupported PE optional header magic (expected PE32 0x010B)";
@@ -465,11 +464,11 @@ void MspackMessage(struct mspack_file* file, const char* format, ...) {
   }
 
   const auto pe_entry_rva =
-      xmetal::base::LoadLittleEndian<std::uint32_t>(pe_image.data() + opt_offset + 16U);
+      xello::base::LoadLittleEndian<std::uint32_t>(pe_image.data() + opt_offset + 16U);
   const auto pe_image_base =
-      xmetal::base::LoadLittleEndian<std::uint32_t>(pe_image.data() + opt_offset + 28U);
+      xello::base::LoadLittleEndian<std::uint32_t>(pe_image.data() + opt_offset + 28U);
   const auto num_data_dirs =
-      xmetal::base::LoadLittleEndian<std::uint32_t>(pe_image.data() + opt_offset + 92U);
+      xello::base::LoadLittleEndian<std::uint32_t>(pe_image.data() + opt_offset + 92U);
 
   if (*io_base_address == 0U) {
     *io_base_address = pe_image_base;
@@ -487,8 +486,8 @@ void MspackMessage(struct mspack_file* file, const char* format, ...) {
       *out_size = 0U;
       return false;
     }
-    *out_rva = xmetal::base::LoadLittleEndian<std::uint32_t>(pe_image.data() + dir_off);
-    *out_size = xmetal::base::LoadLittleEndian<std::uint32_t>(pe_image.data() + dir_off + 4U);
+    *out_rva = xello::base::LoadLittleEndian<std::uint32_t>(pe_image.data() + dir_off);
+    *out_size = xello::base::LoadLittleEndian<std::uint32_t>(pe_image.data() + dir_off + 4U);
     return *out_rva != 0U && *out_size != 0U;
   };
 
@@ -515,11 +514,11 @@ void MspackMessage(struct mspack_file* file, const char* format, ...) {
     }
     PeSectionInfo sec{};
     sec.name = std::string(name_chars, name_len);
-    sec.virtual_size = xmetal::base::LoadLittleEndian<std::uint32_t>(sec_ptr + 8U);
-    sec.virtual_address = xmetal::base::LoadLittleEndian<std::uint32_t>(sec_ptr + 12U);
-    sec.raw_data_size = xmetal::base::LoadLittleEndian<std::uint32_t>(sec_ptr + 16U);
-    sec.raw_data_offset = xmetal::base::LoadLittleEndian<std::uint32_t>(sec_ptr + 20U);
-    sec.characteristics = xmetal::base::LoadLittleEndian<std::uint32_t>(sec_ptr + 36U);
+    sec.virtual_size = xello::base::LoadLittleEndian<std::uint32_t>(sec_ptr + 8U);
+    sec.virtual_address = xello::base::LoadLittleEndian<std::uint32_t>(sec_ptr + 12U);
+    sec.raw_data_size = xello::base::LoadLittleEndian<std::uint32_t>(sec_ptr + 16U);
+    sec.raw_data_offset = xello::base::LoadLittleEndian<std::uint32_t>(sec_ptr + 20U);
+    sec.characteristics = xello::base::LoadLittleEndian<std::uint32_t>(sec_ptr + 36U);
     sec.guest_address = base_addr + sec.virtual_address;
     sec.page_access = SectionCharacteristicsToAccess(sec.characteristics);
 
@@ -545,8 +544,8 @@ void MspackMessage(struct mspack_file* file, const char* format, ...) {
     out_pdata->reserve(entry_count);
     for (std::size_t i = 0U; i < entry_count; ++i) {
       const std::byte* e = pe_image.data() + pdata_rva + (i * 8U);
-      const auto begin_addr = xmetal::base::LoadBigEndian<std::uint32_t>(e);
-      const auto info = xmetal::base::LoadBigEndian<std::uint32_t>(e + 4U);
+      const auto begin_addr = xello::base::LoadBigEndian<std::uint32_t>(e);
+      const auto info = xello::base::LoadBigEndian<std::uint32_t>(e + 4U);
       if (begin_addr == 0U) {
         continue;
       }
@@ -574,9 +573,9 @@ void MspackMessage(struct mspack_file* file, const char* format, ...) {
     const auto exp_rva = static_cast<std::size_t>(xex_exp_va - base_addr);
     if (exp_rva + 0x2CU <= pe_image.size()) {
       const std::byte* tbl = pe_image.data() + exp_rva;
-      const auto raw_img_base = xmetal::base::LoadBigEndian<std::uint32_t>(tbl + 0x20U);
-      const auto exp_count = xmetal::base::LoadBigEndian<std::uint32_t>(tbl + 0x24U);
-      const auto exp_base = xmetal::base::LoadBigEndian<std::uint32_t>(tbl + 0x28U);
+      const auto raw_img_base = xello::base::LoadBigEndian<std::uint32_t>(tbl + 0x20U);
+      const auto exp_count = xello::base::LoadBigEndian<std::uint32_t>(tbl + 0x24U);
+      const auto exp_base = xello::base::LoadBigEndian<std::uint32_t>(tbl + 0x28U);
       const std::uint32_t addr_base =
           (raw_img_base == 0U) ? base_addr
                                : ((raw_img_base <= 0xFFFFU) ? (raw_img_base << 16U) : raw_img_base);
@@ -585,7 +584,7 @@ void MspackMessage(struct mspack_file* file, const char* format, ...) {
           exp_rva + 0x2CU + (static_cast<std::size_t>(exp_count) * 4U) <= pe_image.size()) {
         out_exports->reserve(exp_count);
         for (std::uint32_t i = 0U; i < exp_count; ++i) {
-          const auto ord_offset = xmetal::base::LoadBigEndian<std::uint32_t>(
+          const auto ord_offset = xello::base::LoadBigEndian<std::uint32_t>(
               tbl + 0x2CU + (static_cast<std::size_t>(i) * 4U));
           if (ord_offset == 0U) {
             continue;
@@ -618,18 +617,18 @@ void MspackMessage(struct mspack_file* file, const char* format, ...) {
 
   if (pe_exp_rva != 0U && static_cast<std::size_t>(pe_exp_rva) + 40U <= pe_image.size()) {
     const std::byte* dir = pe_image.data() + pe_exp_rva;
-    const auto ord_base = xmetal::base::LoadLittleEndian<std::uint32_t>(dir + 16U);
-    const auto num_funcs = xmetal::base::LoadLittleEndian<std::uint32_t>(dir + 20U);
-    const auto num_names = xmetal::base::LoadLittleEndian<std::uint32_t>(dir + 24U);
-    const auto funcs_rva = xmetal::base::LoadLittleEndian<std::uint32_t>(dir + 28U);
-    const auto names_rva = xmetal::base::LoadLittleEndian<std::uint32_t>(dir + 32U);
-    const auto name_ords_rva = xmetal::base::LoadLittleEndian<std::uint32_t>(dir + 36U);
+    const auto ord_base = xello::base::LoadLittleEndian<std::uint32_t>(dir + 16U);
+    const auto num_funcs = xello::base::LoadLittleEndian<std::uint32_t>(dir + 20U);
+    const auto num_names = xello::base::LoadLittleEndian<std::uint32_t>(dir + 24U);
+    const auto funcs_rva = xello::base::LoadLittleEndian<std::uint32_t>(dir + 28U);
+    const auto names_rva = xello::base::LoadLittleEndian<std::uint32_t>(dir + 32U);
+    const auto name_ords_rva = xello::base::LoadLittleEndian<std::uint32_t>(dir + 36U);
 
     if (num_funcs <= 65535U && funcs_rva != 0U &&
         static_cast<std::uint64_t>(funcs_rva) + (static_cast<std::uint64_t>(num_funcs) * 4ULL) <=
             pe_image.size()) {
       for (std::uint32_t i = 0U; i < num_funcs; ++i) {
-        const auto fn_rva = xmetal::base::LoadLittleEndian<std::uint32_t>(
+        const auto fn_rva = xello::base::LoadLittleEndian<std::uint32_t>(
             pe_image.data() + funcs_rva + (static_cast<std::size_t>(i) * 4U));
         if (fn_rva == 0U) {
           continue;
@@ -654,9 +653,9 @@ void MspackMessage(struct mspack_file* file, const char* format, ...) {
                 (static_cast<std::uint64_t>(num_names) * 2ULL) <=
             pe_image.size()) {
       for (std::uint32_t i = 0U; i < num_names; ++i) {
-        const auto name_rva = xmetal::base::LoadLittleEndian<std::uint32_t>(
+        const auto name_rva = xello::base::LoadLittleEndian<std::uint32_t>(
             pe_image.data() + names_rva + (static_cast<std::size_t>(i) * 4U));
-        const auto ord_idx = xmetal::base::LoadLittleEndian<std::uint16_t>(
+        const auto ord_idx = xello::base::LoadLittleEndian<std::uint16_t>(
             pe_image.data() + name_ords_rva + (static_cast<std::size_t>(i) * 2U));
         const auto ordinal = static_cast<std::uint16_t>(ord_base + ord_idx);
         if (name_rva < pe_image.size()) {
@@ -690,7 +689,7 @@ void ExtractXexImports(std::span<const std::byte> pe_image, std::uint32_t base_a
     if (rva + 4U > pe_image.size()) {
       return false;
     }
-    *out_val = xmetal::base::LoadBigEndian<std::uint32_t>(pe_image.data() + rva);
+    *out_val = xello::base::LoadBigEndian<std::uint32_t>(pe_image.data() + rva);
     return true;
   };
 
@@ -746,18 +745,18 @@ void ExtractXexImports(std::span<const std::byte> pe_image, std::uint32_t base_a
   }
 }
 
-void ApplySectionProtections(xmetal::memory::Memory& memory, std::uint32_t base_address,
+void ApplySectionProtections(xello::memory::Memory& memory, std::uint32_t base_address,
                              std::uint32_t mapped_size,
                              const std::vector<PeSectionInfo>& sections) {
-  const std::uint32_t page_count = mapped_size / xmetal::memory::guest_page_size_4k;
+  const std::uint32_t page_count = mapped_size / xello::memory::guest_page_size_4k;
   if (page_count == 0U) {
     return;
   }
 
   // Default header pages to ReadOnly; union per-4 KiB page permissions across all sections so
   // sections sharing a 4 KiB boundary never lose write or execute permissions.
-  std::vector<xmetal::memory::PageAccess> page_access(page_count,
-                                                      xmetal::memory::PageAccess::kReadOnly);
+  std::vector<xello::memory::PageAccess> page_access(page_count,
+                                                     xello::memory::PageAccess::kReadOnly);
   std::vector<bool> page_touched(page_count, false);
 
   for (const auto& sec : sections) {
@@ -772,16 +771,16 @@ void ApplySectionProtections(xmetal::memory::Memory& memory, std::uint32_t base_
     const std::uint64_t rel_end =
         std::min<std::uint64_t>(rel_start + sec_size, static_cast<std::uint64_t>(mapped_size));
     const auto first_page =
-        static_cast<std::uint32_t>(rel_start / xmetal::memory::guest_page_size_4k);
+        static_cast<std::uint32_t>(rel_start / xello::memory::guest_page_size_4k);
     const auto last_page =
-        static_cast<std::uint32_t>((rel_end - 1ULL) / xmetal::memory::guest_page_size_4k);
+        static_cast<std::uint32_t>((rel_end - 1ULL) / xello::memory::guest_page_size_4k);
 
     for (std::uint32_t p = first_page; p <= last_page && p < page_count; ++p) {
       if (!page_touched[p]) {
         page_access[p] = sec.page_access;
         page_touched[p] = true;
       } else {
-        page_access[p] = xmetal::memory::CombinePageAccess(page_access[p], sec.page_access);
+        page_access[p] = xello::memory::CombinePageAccess(page_access[p], sec.page_access);
       }
     }
   }
@@ -789,13 +788,13 @@ void ApplySectionProtections(xmetal::memory::Memory& memory, std::uint32_t base_
   // Apply contiguous permission runs cleanly via Memory::Protect.
   std::uint32_t run_start = 0U;
   while (run_start < page_count) {
-    const xmetal::memory::PageAccess access = page_access[run_start];
+    const xello::memory::PageAccess access = page_access[run_start];
     std::uint32_t run_end = run_start + 1U;
     while (run_end < page_count && page_access[run_end] == access) {
       ++run_end;
     }
-    const std::uint32_t addr = base_address + (run_start * xmetal::memory::guest_page_size_4k);
-    const std::uint32_t size = (run_end - run_start) * xmetal::memory::guest_page_size_4k;
+    const std::uint32_t addr = base_address + (run_start * xello::memory::guest_page_size_4k);
+    const std::uint32_t size = (run_end - run_start) * xello::memory::guest_page_size_4k;
     (void)memory.Protect(addr, size, access);
     run_start = run_end;
   }
@@ -871,8 +870,7 @@ XexLoadStatus DecompressXexLzx(std::span<const std::byte> lzx_stream, std::uint3
 
 XexLoadResult XexModule::LoadFromBuffer(std::string_view module_name,
                                         std::span<const std::byte> xex_bytes,
-                                        xmetal::memory::Memory* memory,
-                                        const XexKeyRing& key_ring) {
+                                        xello::memory::Memory* memory, const XexKeyRing& key_ring) {
   const auto t_start = std::chrono::steady_clock::now();
 
   name_ = std::string(module_name);
@@ -977,7 +975,7 @@ XexLoadResult XexModule::LoadFromBuffer(std::string_view module_name,
         return finish(
             XexLoadStatus::kMissingRetailKey,
             "Retail-encrypted XEX2: no retail key configured (devkit key did not match). "
-            "Provide via --xex.retail_key, XMETAL_XEX_RETAIL_KEY, or config/keys.local.toml.");
+            "Provide via --xex.retail_key, XELLO_XEX_RETAIL_KEY, or config/keys.local.toml.");
       }
       return finish(last_status == XexLoadStatus::kUnsupportedCompression
                         ? XexLoadStatus::kUnsupportedCompression
@@ -1007,11 +1005,11 @@ XexLoadResult XexModule::LoadFromBuffer(std::string_view module_name,
     ExtractXexImports(pe_image, base_address_, headers_.import_libraries, &imports_);
   }
 
-  // Step 5: Map into guest RAM via xmetal::memory::Memory when provided.
+  // Step 5: Map into guest RAM via xello::memory::Memory when provided.
   if (memory != nullptr && memory->IsInitialized()) {
     mapped_size_ =
-        xmetal::base::AlignUp<std::uint32_t>(image_size_, xmetal::memory::guest_page_size_4k);
-    if (!memory->AllocateAt(base_address_, mapped_size_, xmetal::memory::PageAccess::kReadWrite)) {
+        xello::base::AlignUp<std::uint32_t>(image_size_, xello::memory::guest_page_size_4k);
+    if (!memory->AllocateAt(base_address_, mapped_size_, xello::memory::PageAccess::kReadWrite)) {
       return finish(XexLoadStatus::kMemoryAllocationFailed,
                     "Failed to allocate guest address range for XEX2 image");
     }
@@ -1026,22 +1024,22 @@ XexLoadResult XexModule::LoadFromBuffer(std::string_view module_name,
 }
 
 XexLoadResult XexModule::LoadFromVfs(std::string_view vfs_path,
-                                     const xmetal::vfs::VirtualFileSystem& vfs,
-                                     xmetal::memory::Memory* memory, const XexKeyRing& key_ring) {
+                                     const xello::vfs::VirtualFileSystem& vfs,
+                                     xello::memory::Memory* memory, const XexKeyRing& key_ring) {
   std::vector<std::byte> raw_bytes;
-  const xmetal::vfs::VfsStatus status = vfs.ReadFileAll(vfs_path, &raw_bytes);
-  if (status != xmetal::vfs::VfsStatus::kSuccess) {
+  const xello::vfs::VfsStatus status = vfs.ReadFileAll(vfs_path, &raw_bytes);
+  if (status != xello::vfs::VfsStatus::kSuccess) {
     load_result_ = XexLoadResult{};
     load_result_.status = XexLoadStatus::kIoError;
     load_result_.error_detail = "Failed to read '" + std::string(vfs_path) + "' from VFS (" +
-                                std::string(xmetal::vfs::ToString(status)) + ")";
+                                std::string(xello::vfs::ToString(status)) + ")";
     return load_result_;
   }
   return LoadFromBuffer(vfs_path, raw_bytes, memory, key_ring);
 }
 
 XexLoadResult XexModule::LoadFromHostFile(const std::filesystem::path& host_path,
-                                          xmetal::memory::Memory* memory,
+                                          xello::memory::Memory* memory,
                                           const XexKeyRing& key_ring) {
   std::ifstream file(host_path, std::ios::in | std::ios::binary | std::ios::ate);
   if (!file.is_open()) {
@@ -1069,7 +1067,7 @@ XexLoadResult XexModule::LoadFromHostFile(const std::filesystem::path& host_path
   return LoadFromBuffer(host_path.filename().string(), raw_bytes, memory, key_ring);
 }
 
-void XexModule::Unload(xmetal::memory::Memory& memory) {
+void XexModule::Unload(xello::memory::Memory& memory) {
   if (mapped_in_memory_ && base_address_ != 0U && memory.IsInitialized()) {
     (void)memory.Deallocate(base_address_);
   }
@@ -1095,4 +1093,4 @@ const XexExportEntry* XexModule::FindExportByName(std::string_view name) const n
   return nullptr;
 }
 
-}  // namespace xmetal::kernel
+}  // namespace xello::kernel

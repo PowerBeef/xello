@@ -1,12 +1,12 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
 import Foundation
 import Metal
 import XCTest
-import XMetalBridge
+import XelloBridge
 
-@testable import XMetalApp
+@testable import XelloApp
 
 nonisolated private struct GuestVertex {
   var px: UInt32
@@ -61,12 +61,12 @@ nonisolated private let kTriangleMsl41Source = """
   #include <metal_stdlib>
   using namespace metal;
 
-  struct XMetalVertexOut {
+  struct XelloVertexOut {
     float4 position [[position]];
     float4 color [[user(interp0)]];
   };
 
-  inline float xmetal_be_float(uint raw) {
+  inline float xello_be_float(uint raw) {
     uint swapped = ((raw & 0x000000FFu) << 24u) |
                    ((raw & 0x0000FF00u) << 8u)  |
                    ((raw & 0x00FF0000u) >> 8u)  |
@@ -74,25 +74,25 @@ nonisolated private let kTriangleMsl41Source = """
     return as_type<float>(swapped);
   }
 
-  vertex XMetalVertexOut xmetal_tri_vs(
+  vertex XelloVertexOut xello_tri_vs(
       uint vid [[vertex_id]],
       const device uint* guest_ram [[buffer(3)]]) {
     uint base = vid * 8u;
-    XMetalVertexOut out;
+    XelloVertexOut out;
     out.position = float4(
-      xmetal_be_float(guest_ram[base + 0u]),
-      xmetal_be_float(guest_ram[base + 1u]),
-      xmetal_be_float(guest_ram[base + 2u]),
-      xmetal_be_float(guest_ram[base + 3u]));
+      xello_be_float(guest_ram[base + 0u]),
+      xello_be_float(guest_ram[base + 1u]),
+      xello_be_float(guest_ram[base + 2u]),
+      xello_be_float(guest_ram[base + 3u]));
     out.color = float4(
-      xmetal_be_float(guest_ram[base + 4u]),
-      xmetal_be_float(guest_ram[base + 5u]),
-      xmetal_be_float(guest_ram[base + 6u]),
-      xmetal_be_float(guest_ram[base + 7u]));
+      xello_be_float(guest_ram[base + 4u]),
+      xello_be_float(guest_ram[base + 5u]),
+      xello_be_float(guest_ram[base + 6u]),
+      xello_be_float(guest_ram[base + 7u]));
     return out;
   }
 
-  fragment float4 xmetal_tri_ps(XMetalVertexOut in [[stage_in]]) {
+  fragment float4 xello_tri_ps(XelloVertexOut in [[stage_in]]) {
     return in.color;
   }
   """
@@ -120,10 +120,10 @@ nonisolated private enum Metal4TestFixtures {
   ) -> (MTL4LibraryFunctionDescriptor, MTL4LibraryFunctionDescriptor) {
     let vsDesc = MTL4LibraryFunctionDescriptor()
     vsDesc.library = library
-    vsDesc.name = "xmetal_tri_vs"
+    vsDesc.name = "xello_tri_vs"
     let psDesc = MTL4LibraryFunctionDescriptor()
     psDesc.library = library
-    psDesc.name = "xmetal_tri_ps"
+    psDesc.name = "xello_tri_ps"
     return (vsDesc, psDesc)
   }
 
@@ -448,7 +448,7 @@ nonisolated final class Metal4CoreTests: XCTestCase {
     XCTAssertNotNil(specPso)
 
     let archiveUrl = FileManager.default.temporaryDirectory
-      .appendingPathComponent("xmetal_swift_test_\(UUID().uuidString).mtl4a")
+      .appendingPathComponent("xello_swift_test_\(UUID().uuidString).mtl4a")
     defer { try? FileManager.default.removeItem(at: archiveUrl) }
 
     try serializer.serializeAsArchiveAndFlush(url: archiveUrl)

@@ -1,8 +1,8 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/cpu/a64/a64_emitter.h"
-#include "xmetal/cpu/ppc/ppc_fpscr.h"
+#include "xello/cpu/a64/a64_emitter.h"
+#include "xello/cpu/ppc/ppc_fpscr.h"
 
 #include <algorithm>
 #include <array>
@@ -11,7 +11,7 @@
 #include <cstdint>
 #include <cstring>
 
-namespace xmetal::cpu::a64 {
+namespace xello::cpu::a64 {
 
 namespace {
 
@@ -93,25 +93,25 @@ using namespace Xbyak_aarch64;
                                      : static_cast<std::int32_t>(masked);
 }
 
-extern "C" void XMetalA64VecLog2Helper(const ppc::PPCContext* ctx, const hir::Vec128* src,
-                                       hir::Vec128* dst, std::uint32_t use_afp) noexcept {
+extern "C" void XelloA64VecLog2Helper(const ppc::PPCContext* ctx, const hir::Vec128* src,
+                                      hir::Vec128* dst, std::uint32_t use_afp) noexcept {
   const ppc::ScopedVmxFpcr guard(ctx->vscr, use_afp == 0U);
   const auto in = src->AsF32();
   *dst = hir::Vec128::FromF32(std::log2f(in[0]), std::log2f(in[1]), std::log2f(in[2]),
                               std::log2f(in[3]));
 }
 
-extern "C" void XMetalA64VecExp2Helper(const ppc::PPCContext* ctx, const hir::Vec128* src,
-                                       hir::Vec128* dst, std::uint32_t use_afp) noexcept {
+extern "C" void XelloA64VecExp2Helper(const ppc::PPCContext* ctx, const hir::Vec128* src,
+                                      hir::Vec128* dst, std::uint32_t use_afp) noexcept {
   const ppc::ScopedVmxFpcr guard(ctx->vscr, use_afp == 0U);
   const auto in = src->AsF32();
   *dst = hir::Vec128::FromF32(std::exp2f(in[0]), std::exp2f(in[1]), std::exp2f(in[2]),
                               std::exp2f(in[3]));
 }
 
-extern "C" void XMetalA64VecShift128Helper(const hir::Vec128* src, hir::Vec128* dst,
-                                           std::uint32_t shift_amount, std::uint32_t dir,
-                                           std::uint32_t is_bit_mode) noexcept {
+extern "C" void XelloA64VecShift128Helper(const hir::Vec128* src, hir::Vec128* dst,
+                                          std::uint32_t shift_amount, std::uint32_t dir,
+                                          std::uint32_t is_bit_mode) noexcept {
   // Raw host u8[0..15] little-endian 128-bit order (aligned with kVecPermute / kVecSwizzle).
   // dir: 0 = left, 1 = logical right, 2 = arithmetic right.
   const auto bytes = src->AsU8();
@@ -164,10 +164,10 @@ extern "C" void XMetalA64VecShift128Helper(const hir::Vec128* src, hir::Vec128* 
   *dst = hir::Vec128::FromBytes(out);
 }
 
-extern "C" void XMetalA64VecPackD3dHelper(const ppc::PPCContext* ctx, const hir::Vec128* lhs,
-                                          const hir::Vec128* rhs, hir::Vec128* dst,
-                                          std::uint32_t pack_type_raw,
-                                          std::uint32_t use_afp) noexcept {
+extern "C" void XelloA64VecPackD3dHelper(const ppc::PPCContext* ctx, const hir::Vec128* lhs,
+                                         const hir::Vec128* rhs, hir::Vec128* dst,
+                                         std::uint32_t pack_type_raw,
+                                         std::uint32_t use_afp) noexcept {
   const ppc::ScopedVmxFpcr guard(ctx->vscr, use_afp == 0U);
   const auto pack_type = static_cast<hir::PackType>(pack_type_raw);
   const auto in_f = lhs->AsF32();
@@ -246,9 +246,9 @@ extern "C" void XMetalA64VecPackD3dHelper(const ppc::PPCContext* ctx, const hir:
   *dst = hir::Vec128::FromU32(out[0], out[1], out[2], out[3]);
 }
 
-extern "C" void XMetalA64VecUnpackD3dHelper(const ppc::PPCContext* ctx, const hir::Vec128* src,
-                                            hir::Vec128* dst, std::uint32_t pack_type_raw,
-                                            std::uint32_t use_afp) noexcept {
+extern "C" void XelloA64VecUnpackD3dHelper(const ppc::PPCContext* ctx, const hir::Vec128* src,
+                                           hir::Vec128* dst, std::uint32_t pack_type_raw,
+                                           std::uint32_t use_afp) noexcept {
   const ppc::ScopedVmxFpcr guard(ctx->vscr, use_afp == 0U);
   const auto pack_type = static_cast<hir::PackType>(pack_type_raw);
   const auto in_u = src->AsU32();
@@ -612,7 +612,7 @@ bool A64Emitter::EmitVecInstr(const hir::HIRInstr* instr) {
                                       : ((op == hir::Opcode::kVecShiftRight) ? 1U : 2U);
         cg.mov(cg.w3, dir);
         cg.mov(cg.w4, (mode == hir::VecShiftMode::kBit128) ? 1U : 0U);
-        EmitLoadImm64(cg.x16, reinterpret_cast<std::uintptr_t>(&XMetalA64VecShift128Helper));
+        EmitLoadImm64(cg.x16, reinterpret_cast<std::uintptr_t>(&XelloA64VecShift128Helper));
         cg.blr(cg.x16);
 
         EmitRestoreLiveRegs(live);
@@ -1381,8 +1381,8 @@ bool A64Emitter::EmitVecInstr(const hir::HIRInstr* instr) {
       cg.add(cg.x2, cg.sp, static_cast<std::uint32_t>(temp_vec_base_offset_ + 16));
       cg.mov(cg.w3, features_.feat_afp ? 1U : 0U);
       const auto fn = (op == hir::Opcode::kVecLog2)
-                          ? reinterpret_cast<std::uintptr_t>(&XMetalA64VecLog2Helper)
-                          : reinterpret_cast<std::uintptr_t>(&XMetalA64VecExp2Helper);
+                          ? reinterpret_cast<std::uintptr_t>(&XelloA64VecLog2Helper)
+                          : reinterpret_cast<std::uintptr_t>(&XelloA64VecExp2Helper);
       EmitLoadImm64(cg.x16, fn);
       cg.blr(cg.x16);
 
@@ -1518,7 +1518,7 @@ bool A64Emitter::EmitVecInstr(const hir::HIRInstr* instr) {
       cg.add(cg.x3, cg.sp, static_cast<std::uint32_t>(temp_vec_base_offset_ + 32));
       cg.mov(cg.w4, static_cast<std::uint32_t>(pack_type));
       cg.mov(cg.w5, features_.feat_afp ? 1U : 0U);
-      EmitLoadImm64(cg.x16, reinterpret_cast<std::uintptr_t>(&XMetalA64VecPackD3dHelper));
+      EmitLoadImm64(cg.x16, reinterpret_cast<std::uintptr_t>(&XelloA64VecPackD3dHelper));
       cg.blr(cg.x16);
 
       EmitRestoreLiveRegs(live);
@@ -1576,7 +1576,7 @@ bool A64Emitter::EmitVecInstr(const hir::HIRInstr* instr) {
       cg.add(cg.x2, cg.sp, static_cast<std::uint32_t>(temp_vec_base_offset_ + 16));
       cg.mov(cg.w3, static_cast<std::uint32_t>(pack_type));
       cg.mov(cg.w4, features_.feat_afp ? 1U : 0U);
-      EmitLoadImm64(cg.x16, reinterpret_cast<std::uintptr_t>(&XMetalA64VecUnpackD3dHelper));
+      EmitLoadImm64(cg.x16, reinterpret_cast<std::uintptr_t>(&XelloA64VecUnpackD3dHelper));
       cg.blr(cg.x16);
 
       EmitRestoreLiveRegs(live);
@@ -1592,4 +1592,4 @@ bool A64Emitter::EmitVecInstr(const hir::HIRInstr* instr) {
   }
 }
 
-}  // namespace xmetal::cpu::a64
+}  // namespace xello::cpu::a64

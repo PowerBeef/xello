@@ -1,4 +1,4 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
 import AppKit
@@ -300,7 +300,7 @@ struct GameLibraryView: View {
       Text(
         "Add a games folder mounted strictly read-only or open a single container "
           + "(.iso, .zar, STFS, GOD, or extracted default.xex). "
-          + "X-Metal never modifies your game files."
+          + "Xello never modifies your game files."
       )
       .frame(maxWidth: 460)
     } actions: {

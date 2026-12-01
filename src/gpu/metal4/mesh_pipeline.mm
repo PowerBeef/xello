@@ -1,13 +1,13 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/gpu/metal4/mesh_pipeline.h"
+#include "xello/gpu/metal4/mesh_pipeline.h"
 
 #include "metal4_internal.h"
 #include "primitives/prim_mesh_types.h"
-#include "xmetal/base/logging.h"
-#include "xmetal/base/profiling.h"
-#include "xmetal/gpu/metal4/metal4_context.h"
+#include "xello/base/logging.h"
+#include "xello/base/profiling.h"
+#include "xello/gpu/metal4/metal4_context.h"
 
 #include <algorithm>
 #include <array>
@@ -19,7 +19,7 @@
 #include <string_view>
 #include <unordered_map>
 
-namespace xmetal::gpu::metal4 {
+namespace xello::gpu::metal4 {
 
 namespace {
 
@@ -106,12 +106,12 @@ struct MeshPsoKeyHash {
   }
 }
 
-// Embedded MSL 4.1 fallback sources for standalone xmetal-tests execution when neither
-// XMetalShaders.metallib nor on-disk shaders/primitives/*.metal is discoverable from CWD.
+// Embedded MSL 4.1 fallback sources for standalone xello-tests execution when neither
+// XelloShaders.metallib nor on-disk shaders/primitives/*.metal is discoverable from CWD.
 // Mirrors shaders/primitives/{prim_rect_quad_mesh,prim_point_sprite_mesh,tess_patch_mesh}.metal.
 // clang-format off
-constexpr std::string_view kEmbeddedRectQuadMsl = R"XMETAL_MSL(
-// Copyright (c) 2026 X-Metal Contributors
+constexpr std::string_view kEmbeddedRectQuadMsl = R"XELLO_MSL(
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 //
 // Metal 4.1 (MTLLanguageVersion4_1, MTLMathModeSafe) Object + Mesh Shader Pipeline
@@ -119,7 +119,7 @@ constexpr std::string_view kEmbeddedRectQuadMsl = R"XMETAL_MSL(
 // diagonal conventions) and kQuadList (4-vertex quad -> 2 triangles).
 //
 // Self-contained (only #include <metal_stdlib>) so it compiles identically offline
-// into XMetalShaders.metallib and online via MTL4Compiler.
+// into XelloShaders.metallib and online via MTL4Compiler.
 // Host-side parameter/payload structs are mirrored in shaders/primitives/prim_mesh_types.h.
 
 #include <metal_stdlib>
@@ -187,7 +187,7 @@ struct alignas(16) RectQuadObjectPayload {
   uint4 prim_indices[32];
 };
 
-// Matches xmetal::gpu::ucode StageInOut semantic names (interp0..interp3) so translated
+// Matches xello::gpu::ucode StageInOut semantic names (interp0..interp3) so translated
 // Xenos pixel shaders can bind directly as fragment stages on this mesh pipeline.
 struct PrimMeshVertexOut {
   float4 position [[position]];
@@ -505,10 +505,10 @@ fragment float4 prim_rect_quad_fragment(PrimMeshVertexOut in [[stage_in]],
   }
   return in.interp0;
 }
-)XMETAL_MSL";
+)XELLO_MSL";
 
-constexpr std::string_view kEmbeddedPointSpriteMsl = R"XMETAL_MSL(
-// Copyright (c) 2026 X-Metal Contributors
+constexpr std::string_view kEmbeddedPointSpriteMsl = R"XELLO_MSL(
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 //
 // Metal 4.1 (MTLLanguageVersion4_1, MTLMathModeSafe) Object + Mesh Shader Pipeline
@@ -517,7 +517,7 @@ constexpr std::string_view kEmbeddedPointSpriteMsl = R"XMETAL_MSL(
 // into a 2-triangle screen-aligned quad with exact [0..1] screen-space sprite UVs.
 //
 // Self-contained (only #include <metal_stdlib>) so it compiles identically offline
-// into XMetalShaders.metallib and online via MTL4Compiler.
+// into XelloShaders.metallib and online via MTL4Compiler.
 // Host-side parameter/payload structs are mirrored in shaders/primitives/prim_mesh_types.h.
 
 #include <metal_stdlib>
@@ -830,10 +830,10 @@ fragment float4 prim_point_sprite_fragment(PrimMeshVertexOut in [[stage_in]],
   }
   return in.interp0;
 }
-)XMETAL_MSL";
+)XELLO_MSL";
 
-constexpr std::string_view kEmbeddedTessPatchMslPart1 = R"XMETAL_MSL(
-// Copyright (c) 2026 X-Metal Contributors
+constexpr std::string_view kEmbeddedTessPatchMslPart1 = R"XELLO_MSL(
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 //
 // Metal 4.1 (MTLLanguageVersion4_1, MTLMathModeSafe) Object + Mesh Shader Pipeline
@@ -843,7 +843,7 @@ constexpr std::string_view kEmbeddedTessPatchMslPart1 = R"XMETAL_MSL(
 //
 // Zero legacy Metal drawPatches: / setTessellationFactorBuffer: usage.
 // Self-contained (only #include <metal_stdlib>) so it compiles identically offline
-// into XMetalShaders.metallib and online via MTL4Compiler.
+// into XelloShaders.metallib and online via MTL4Compiler.
 // Host-side parameter/payload structs are mirrored in shaders/primitives/prim_mesh_types.h.
 
 #include <metal_stdlib>
@@ -1455,9 +1455,9 @@ inline PrimMeshVertexOut evaluate_domain_vertex(constant TessPatchParams& params
     payload.inside_seg_v = in_v;
     payload.tiles_u = tiles_u;
     payload.tiles_v = tiles_v;
-)XMETAL_MSL";
+)XELLO_MSL";
 
-constexpr std::string_view kEmbeddedTessPatchMslPart2 = R"XMETAL_MSL(
+constexpr std::string_view kEmbeddedTessPatchMslPart2 = R"XELLO_MSL(
     payload.clamped_edge_factors = ce;
     payload.clamped_inside_u = ci_u;
     payload.clamped_inside_v = ci_v;
@@ -2081,7 +2081,7 @@ kernel void tess_memexport_kernel(constant TessPatchParams& params [[buffer(0)]]
     write_guest_f32x4(guest_ram, dst_byte_off + 48u, evaluated.interp2, params.memexport_endian);
   }
 }
-)XMETAL_MSL";
+)XELLO_MSL";
 // clang-format on
 
 [[nodiscard]] std::string MakeEmbeddedTessPatchMsl() {
@@ -2456,9 +2456,9 @@ struct MeshPipelineManager::Impl {
                                         : "unknown MTL4Compiler error";
         SetError("Embedded MSL 4.1 fallback compile failed for '" +
                  std::string(relative_metal_path) + "': " + err_str);
-        XMETAL_LOG_ERROR(xmetal::base::LogCategory::kGpu,
-                         "MeshPipelineManager: embedded MSL fallback failed for '{}': {}",
-                         relative_metal_path, err_str);
+        XELLO_LOG_ERROR(xello::base::LogCategory::kGpu,
+                        "MeshPipelineManager: embedded MSL fallback failed for '{}': {}",
+                        relative_metal_path, err_str);
         return nil;
       }
 
@@ -2502,7 +2502,7 @@ struct MeshPipelineManager::Impl {
           obj_name = @"prim_rect_quad_object";
           mesh_name = @"prim_rect_quad_mesh";
           frag_name = @"prim_rect_quad_fragment";
-          label = @"XMetal-MeshPSO-RectQuad";
+          label = @"Xello-MeshPSO-RectQuad";
           payload_len = sizeof(shaders::RectQuadObjectPayload);
           max_obj_threads = 32;
           max_mesh_threads = 32;
@@ -2513,7 +2513,7 @@ struct MeshPipelineManager::Impl {
           obj_name = @"prim_point_sprite_object";
           mesh_name = @"prim_point_sprite_mesh";
           frag_name = @"prim_point_sprite_fragment";
-          label = @"XMetal-MeshPSO-PointSprite";
+          label = @"Xello-MeshPSO-PointSprite";
           payload_len = sizeof(shaders::PointSpriteObjectPayload);
           max_obj_threads = 32;
           max_mesh_threads = 32;
@@ -2524,7 +2524,7 @@ struct MeshPipelineManager::Impl {
           obj_name = @"tess_patch_object";
           mesh_name = @"tess_patch_tri_mesh";
           frag_name = @"tess_patch_fragment";
-          label = @"XMetal-MeshPSO-TessTriQuad";
+          label = @"Xello-MeshPSO-TessTriQuad";
           payload_len = sizeof(shaders::TessPatchObjectPayload);
           max_obj_threads = 32;
           max_mesh_threads = 64;
@@ -2535,7 +2535,7 @@ struct MeshPipelineManager::Impl {
           obj_name = @"tess_patch_object";
           mesh_name = @"tess_patch_line_mesh";
           frag_name = @"tess_patch_fragment";
-          label = @"XMetal-MeshPSO-TessLine";
+          label = @"Xello-MeshPSO-TessLine";
           payload_len = sizeof(shaders::TessPatchObjectPayload);
           max_obj_threads = 32;
           max_mesh_threads = 64;
@@ -2586,9 +2586,9 @@ struct MeshPipelineManager::Impl {
                                         : "unknown MTL4MeshRenderPipelineDescriptor error";
         SetError("MeshPipelineManager: failed to compile mesh PSO '" +
                  std::string([label UTF8String]) + "': " + err_str);
-        XMETAL_LOG_ERROR(xmetal::base::LogCategory::kGpu,
-                         "MeshPipelineManager: mesh PSO '{}' build failed: {}", [label UTF8String],
-                         err_str);
+        XELLO_LOG_ERROR(xello::base::LogCategory::kGpu,
+                        "MeshPipelineManager: mesh PSO '{}' build failed: {}", [label UTF8String],
+                        err_str);
         return nil;
       }
 
@@ -2633,7 +2633,7 @@ MeshPipelineManager::~MeshPipelineManager() { Shutdown(); }
 
 bool MeshPipelineManager::Initialize(Metal4Context* context,
                                      const MeshPipelineManagerConfig& config) {
-  XMETAL_SIGNPOST_SCOPE(xmetal::base::LogCategory::kGpu, "metal4_mesh_pipeline_init");
+  XELLO_SIGNPOST_SCOPE(xello::base::LogCategory::kGpu, "metal4_mesh_pipeline_init");
 
   if (impl_->initialized) {
     Shutdown();
@@ -2655,7 +2655,7 @@ bool MeshPipelineManager::Initialize(Metal4Context* context,
 
     NSError* error = nil;
     MTL4CompilerDescriptor* comp_desc = [[MTL4CompilerDescriptor alloc] init];
-    comp_desc.label = @"XMetal-MeshPipeline-MTL4Compiler";
+    comp_desc.label = @"Xello-MeshPipeline-MTL4Compiler";
     impl_->compiler = [device newCompilerWithDescriptor:comp_desc error:&error];
     if (impl_->compiler == nil) {
       impl_->SetError("MeshPipelineManager: newCompilerWithDescriptor failed");
@@ -2669,7 +2669,7 @@ bool MeshPipelineManager::Initialize(Metal4Context* context,
     arg_desc.maxSamplerStateBindCount = 0;
     arg_desc.initializeBindings = YES;
 
-    arg_desc.label = @"XMetal-MeshPipeline-ArgTable";
+    arg_desc.label = @"Xello-MeshPipeline-ArgTable";
     impl_->mesh_arg_table = [device newArgumentTableWithDescriptor:arg_desc error:&error];
     if (impl_->mesh_arg_table == nil) {
       impl_->SetError("MeshPipelineManager: newArgumentTableWithDescriptor (mesh) failed");
@@ -2677,7 +2677,7 @@ bool MeshPipelineManager::Initialize(Metal4Context* context,
       return false;
     }
 
-    arg_desc.label = @"XMetal-MeshPipeline-ComputeArgTable";
+    arg_desc.label = @"Xello-MeshPipeline-ComputeArgTable";
     impl_->compute_arg_table = [device newArgumentTableWithDescriptor:arg_desc error:&error];
     if (impl_->compute_arg_table == nil) {
       impl_->SetError("MeshPipelineManager: newArgumentTableWithDescriptor (compute) failed");
@@ -2694,14 +2694,14 @@ bool MeshPipelineManager::Initialize(Metal4Context* context,
       Shutdown();
       return false;
     }
-    impl_->dummy_constants_buffer.label = @"XMetal-MeshPipeline-DummyConstants";
+    impl_->dummy_constants_buffer.label = @"Xello-MeshPipeline-DummyConstants";
     std::memset(impl_->dummy_constants_buffer.contents, 0, k_dummy_constants_bytes);
     (void)context->impl()->AddResidentAllocation(impl_->dummy_constants_buffer);
 
     impl_->rect_quad_library = impl_->LoadOrCompilePrimitiveLibrary(
         "primitives/prim_rect_quad_mesh.metal",
         @[ @"prim_rect_quad_object", @"prim_rect_quad_mesh", @"prim_rect_quad_fragment" ],
-        kEmbeddedRectQuadMsl, @"XMetal-PrimRectQuadMesh");
+        kEmbeddedRectQuadMsl, @"Xello-PrimRectQuadMesh");
     if (impl_->rect_quad_library == nil) {
       Shutdown();
       return false;
@@ -2710,7 +2710,7 @@ bool MeshPipelineManager::Initialize(Metal4Context* context,
     impl_->point_sprite_library = impl_->LoadOrCompilePrimitiveLibrary(
         "primitives/prim_point_sprite_mesh.metal",
         @[ @"prim_point_sprite_object", @"prim_point_sprite_mesh", @"prim_point_sprite_fragment" ],
-        kEmbeddedPointSpriteMsl, @"XMetal-PrimPointSpriteMesh");
+        kEmbeddedPointSpriteMsl, @"Xello-PrimPointSpriteMesh");
     if (impl_->point_sprite_library == nil) {
       Shutdown();
       return false;
@@ -2723,7 +2723,7 @@ bool MeshPipelineManager::Initialize(Metal4Context* context,
           @"tess_patch_object", @"tess_patch_tri_mesh", @"tess_patch_line_mesh",
           @"tess_patch_fragment", @"tess_memexport_kernel"
         ],
-        embedded_tess, @"XMetal-TessPatchMesh");
+        embedded_tess, @"Xello-TessPatchMesh");
     if (impl_->tess_patch_library == nil) {
       Shutdown();
       return false;
@@ -2735,7 +2735,7 @@ bool MeshPipelineManager::Initialize(Metal4Context* context,
     comp_fn.name = @"tess_memexport_kernel";
 
     MTL4ComputePipelineDescriptor* compute_desc = [[MTL4ComputePipelineDescriptor alloc] init];
-    compute_desc.label = @"XMetal-ComputePSO-TessMemexport";
+    compute_desc.label = @"Xello-ComputePSO-TessMemexport";
     compute_desc.computeFunctionDescriptor = comp_fn;
 
     impl_->tess_memexport_pso = [impl_->compiler newComputePipelineStateWithDescriptor:compute_desc
@@ -3519,4 +3519,4 @@ std::string MeshPipelineManager::LastError() const {
   return impl_->last_error;
 }
 
-}  // namespace xmetal::gpu::metal4
+}  // namespace xello::gpu::metal4

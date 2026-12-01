@@ -1,22 +1,22 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/kernel/kernel_state.h"
+#include "xello/kernel/kernel_state.h"
 
-#include "xmetal/base/bit_ops.h"
-#include "xmetal/base/logging.h"
-#include "xmetal/cpu/a64/a64_backend.h"
-#include "xmetal/cpu/hir/hir_builder.h"
-#include "xmetal/cpu/ppc/ppc_frontend.h"
-#include "xmetal/kernel/xmutant.h"
-#include "xmetal/kernel/xnotify_listener.h"
-#include "xmetal/memory/dirty_tracker.h"
+#include "xello/base/bit_ops.h"
+#include "xello/base/logging.h"
+#include "xello/cpu/a64/a64_backend.h"
+#include "xello/cpu/hir/hir_builder.h"
+#include "xello/cpu/ppc/ppc_frontend.h"
+#include "xello/kernel/xmutant.h"
+#include "xello/kernel/xnotify_listener.h"
+#include "xello/memory/dirty_tracker.h"
 
 #include <algorithm>
 #include <cstdio>
 #include <utility>
 
-namespace xmetal::kernel {
+namespace xello::kernel {
 
 KernelState::KernelState() = default;
 
@@ -72,9 +72,9 @@ bool KernelState::Initialize(const KernelConfig& config) {
     }
 
     if (heap_base == 0U || !kernel_heap_.Initialize(*memory_, heap_base, aligned_heap_size)) {
-      XMETAL_LOG_ERROR(base::LogCategory::kKernel,
-                       "KernelState failed to initialize {} byte TLSF guest kernel heap",
-                       aligned_heap_size);
+      XELLO_LOG_ERROR(base::LogCategory::kKernel,
+                      "KernelState failed to initialize {} byte TLSF guest kernel heap",
+                      aligned_heap_size);
       if (heap_base != 0U) {
         (void)memory_->Deallocate(heap_base);
       }
@@ -291,16 +291,16 @@ void* KernelState::ResolveAndCompileGuestFunction(std::uint32_t guest_addr) {
   const cpu::ppc::PpcTranslateResult trans =
       cpu::ppc::PpcFrontend::TranslateFunction(*memory_, guest_addr, end_addr, builder, opts);
   if (!trans.ok) {
-    XMETAL_LOG_WARN(base::LogCategory::kKernel, "Lazy PPC translate failed at 0x{:08X}: {}",
-                    guest_addr, trans.error);
+    XELLO_LOG_WARN(base::LogCategory::kKernel, "Lazy PPC translate failed at 0x{:08X}: {}",
+                   guest_addr, trans.error);
     return nullptr;
   }
 
   const cpu::a64::A64CompileResult compiled =
       a64_backend_->CompileHIR(builder.Module(), guest_addr, module_name);
   if (!compiled.ok) {
-    XMETAL_LOG_WARN(base::LogCategory::kKernel, "Lazy A64 compile failed at 0x{:08X}: {}",
-                    guest_addr, compiled.error);
+    XELLO_LOG_WARN(base::LogCategory::kKernel, "Lazy A64 compile failed at 0x{:08X}: {}",
+                   guest_addr, compiled.error);
     return nullptr;
   }
   return compiled.host_code;
@@ -501,4 +501,4 @@ void KernelState::RequestTitleTermination(std::uint32_t exit_code) {
   wait_coordinator_.NotifyAll();
 }
 
-}  // namespace xmetal::kernel
+}  // namespace xello::kernel

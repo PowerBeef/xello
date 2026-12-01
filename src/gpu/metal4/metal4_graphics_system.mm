@@ -1,22 +1,22 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/gpu/metal4/metal4_graphics_system.h"
+#include "xello/gpu/metal4/metal4_graphics_system.h"
 
 #include "metal4_internal.h"
-#include "xmetal/base/bit_ops.h"
-#include "xmetal/base/clock.h"
-#include "xmetal/base/logging.h"
-#include "xmetal/base/profiling.h"
-#include "xmetal/base/threading.h"
-#include "xmetal/gpu/common/edram_math.h"
-#include "xmetal/gpu/common/primitive_processor.h"
-#include "xmetal/gpu/common/registers.h"
-#include "xmetal/gpu/ucode/module_info.h"
-#include "xmetal/gpu/ucode/msl4_emitter.h"
-#include "xmetal/memory/memory.h"
-#include "xmetal/memory/mmio.h"
-#include "xmetal/memory/module_info.h"
+#include "xello/base/bit_ops.h"
+#include "xello/base/clock.h"
+#include "xello/base/logging.h"
+#include "xello/base/profiling.h"
+#include "xello/base/threading.h"
+#include "xello/gpu/common/edram_math.h"
+#include "xello/gpu/common/primitive_processor.h"
+#include "xello/gpu/common/registers.h"
+#include "xello/gpu/ucode/module_info.h"
+#include "xello/gpu/ucode/msl4_emitter.h"
+#include "xello/memory/memory.h"
+#include "xello/memory/mmio.h"
+#include "xello/memory/module_info.h"
 
 #include <algorithm>
 #include <array>
@@ -31,7 +31,7 @@
 #include <thread>
 #include <unordered_map>
 
-namespace xmetal::gpu::metal4 {
+namespace xello::gpu::metal4 {
 
 namespace {
 
@@ -139,12 +139,12 @@ constexpr std::size_t k_readback_row_alignment = 256U;
 }
 
 void PackFetchConstants(const RegisterFile& regs,
-                        ucode::XMetalFetchConstantsLayout* out_layout) noexcept {
+                        ucode::XelloFetchConstantsLayout* out_layout) noexcept {
   for (std::uint32_t i = 0U; i < ucode::max_vertex_fetch_slots; ++i) {
     const VertexFetchConstant vfc = regs.GetVertexFetchConstant(i);
     std::uint32_t phys = 0U;
     if (!CommandProcessor::NormalizePhysicalAddress(vfc.address(), &phys)) {
-      phys = vfc.address() & xmetal::memory::physical_address_mask;
+      phys = vfc.address() & xello::memory::physical_address_mask;
     }
     out_layout->vertex_fetch[i][0] = phys;
     out_layout->vertex_fetch[i][1] =
@@ -164,7 +164,7 @@ void PackFetchConstants(const RegisterFile& regs,
 
 void PopulateSystemConstants(const RegisterFile& regs, std::int32_t base_vertex,
                              std::uint32_t rt_width, std::uint32_t rt_height,
-                             ucode::XMetalSystemConstantsLayout* out) noexcept {
+                             ucode::XelloSystemConstantsLayout* out) noexcept {
   const ViewportState vp = regs.GetViewport();
   const bool has_vp = (vp.x_scale != 0.0F || vp.y_scale != 0.0F);
   out->viewport_scale =
@@ -233,10 +233,10 @@ void PopulateSystemConstants(const RegisterFile& regs, std::int32_t base_vertex,
   return static_cast<std::int8_t>(((masked & 0x20U) != 0U) ? (masked | 0xC0U) : masked);
 }
 
-[[nodiscard]] ucode::XMetalRovOmParamsLayout BuildRovOmParams(const RegisterFile& regs,
-                                                              std::uint32_t rt_width,
-                                                              std::uint8_t color_mask) noexcept {
-  ucode::XMetalRovOmParamsLayout rov{};
+[[nodiscard]] ucode::XelloRovOmParamsLayout BuildRovOmParams(const RegisterFile& regs,
+                                                             std::uint32_t rt_width,
+                                                             std::uint8_t color_mask) noexcept {
+  ucode::XelloRovOmParamsLayout rov{};
   const RbSurfaceInfo si = regs.rb_surface_info();
   const MsaaSamples msaa = si.msaa_samples();
   const std::uint32_t pitch_px = (si.surface_pitch() != 0U) ? si.surface_pitch() : rt_width;
@@ -317,7 +317,7 @@ std::array<std::uint32_t, 4U> DecodeXenosMemExportStreamConstant(
 
 struct Metal4GraphicsSystem::Impl {
   Metal4GraphicsConfig config{};
-  xmetal::memory::Memory* memory = nullptr;
+  xello::memory::Memory* memory = nullptr;
   std::atomic<bool> initialized{false};
   bool mmio_registered = false;
 
@@ -410,8 +410,8 @@ struct Metal4GraphicsSystem::Impl {
   std::uint64_t cached_vs_const_gpu_addr = 0U;
   std::uint64_t cached_ps_const_gpu_addr = 0U;
   std::uint64_t cached_fetch_gpu_addr = 0U;
-  ucode::XMetalSystemConstantsLayout cached_sys_layout{};
-  ucode::XMetalFetchConstantsLayout cached_fetch_layout{};
+  ucode::XelloSystemConstantsLayout cached_sys_layout{};
+  ucode::XelloFetchConstantsLayout cached_fetch_layout{};
 
   // Display mode, swap & VBlank state.
   mutable std::mutex state_mutex;
@@ -473,7 +473,7 @@ struct Metal4GraphicsSystem::Impl {
 
       // Triple-buffered readback staging buffers (StorageModeShared | Untracked).
       readback_bytes_per_row =
-          xmetal::base::AlignUp(static_cast<std::size_t>(w) * 4U, k_readback_row_alignment);
+          xello::base::AlignUp(static_cast<std::size_t>(w) * 4U, k_readback_row_alignment);
       if (config.enable_readback_capture) {
         const std::size_t total_rb_bytes = readback_bytes_per_row * static_cast<std::size_t>(h);
         const MTLResourceOptions rb_opts =
@@ -483,7 +483,7 @@ struct Metal4GraphicsSystem::Impl {
           if (readback_buffers[i] == nil) {
             return false;
           }
-          readback_buffers[i].label = [NSString stringWithFormat:@"XMetal-Readback-%u", i];
+          readback_buffers[i].label = [NSString stringWithFormat:@"Xello-Readback-%u", i];
           context.impl()->AddResidentAllocation(readback_buffers[i]);
         }
       }
@@ -638,7 +638,7 @@ struct Metal4GraphicsSystem::Impl {
   }
 
   void PopulateMemExportStreamsLocked(const RegisterFile& regs,
-                                      ucode::XMetalFetchConstantsLayout* out_layout) noexcept {
+                                      ucode::XelloFetchConstantsLayout* out_layout) noexcept {
     out_layout->memexport_streams = {};
     const auto vs_raw = regs.VsConstantsRaw();
     const auto ps_raw = regs.PsConstantsRaw();
@@ -689,9 +689,9 @@ struct Metal4GraphicsSystem::Impl {
       return true;
     }
     const std::uint8_t mask = (active_ps_color_mask != 0U) ? active_ps_color_mask : 0x1U;
-    const ucode::XMetalRovOmParamsLayout rov = BuildRovOmParams(regs, rt_width, mask);
+    const ucode::XelloRovOmParamsLayout rov = BuildRovOmParams(regs, rt_width, mask);
     const ConstantRingSlice slice =
-        context.AllocateConstants(sizeof(ucode::XMetalRovOmParamsLayout), 16U);
+        context.AllocateConstants(sizeof(ucode::XelloRovOmParamsLayout), 16U);
     if (!slice.valid()) {
       return false;
     }
@@ -807,7 +807,7 @@ struct Metal4GraphicsSystem::Impl {
       const VertexFetchConstant vfc = regs.GetVertexFetchConstant(binding.fetch_slot);
       std::uint32_t phys = 0U;
       if (!CommandProcessor::NormalizePhysicalAddress(vfc.address(), &phys)) {
-        phys = vfc.address() & xmetal::memory::physical_address_mask;
+        phys = vfc.address() & xello::memory::physical_address_mask;
       }
 
       std::uint32_t elem_bytes = 12U;
@@ -815,7 +815,7 @@ struct Metal4GraphicsSystem::Impl {
       const std::uint32_t size_dwords = std::max<std::uint32_t>(vfc.size_dwords(), 3U);
       const std::uint32_t elem_count = std::max<std::uint32_t>(size_dwords / 3U, 1U);
       const std::size_t raw_bytes = static_cast<std::size_t>(elem_count) * elem_bytes;
-      const std::size_t aligned_bytes = xmetal::base::AlignUp(raw_bytes, align);
+      const std::size_t aligned_bytes = xello::base::AlignUp(raw_bytes, align);
 
       const std::uint32_t view_slot = context.impl()->AllocateTransientViewSlot();
       if (view_slot == 0U) {
@@ -1010,7 +1010,7 @@ struct Metal4GraphicsSystem::Impl {
       if (active_render_encoder == nil) {
         return false;
       }
-      active_render_encoder.label = @"XMetal-TierB-ROV-TranslatedPass";
+      active_render_encoder.label = @"Xello-TierB-ROV-TranslatedPass";
       active_pass_is_rov = true;
       frame_cleared_color = true;
       active_edram_pass = EdramActivePassInfo{
@@ -1191,11 +1191,11 @@ struct Metal4GraphicsSystem::Impl {
     if (sys_dirty) {
       PopulateSystemConstants(regs, base_vertex, rt_width, rt_height, &cached_sys_layout);
       const ConstantRingSlice slice =
-          context.AllocateConstants(sizeof(ucode::XMetalSystemConstantsLayout), 256U);
+          context.AllocateConstants(sizeof(ucode::XelloSystemConstantsLayout), 256U);
       if (!slice.valid()) {
         return false;
       }
-      std::memcpy(slice.cpu_ptr, &cached_sys_layout, sizeof(ucode::XMetalSystemConstantsLayout));
+      std::memcpy(slice.cpu_ptr, &cached_sys_layout, sizeof(ucode::XelloSystemConstantsLayout));
       cached_sys_gpu_addr = slice.gpu_address;
       cached_base_vertex = base_vertex;
       [vs_tbl setAddress:cached_sys_gpu_addr atIndex:ucode::system_constants_buffer_index];
@@ -1243,12 +1243,12 @@ struct Metal4GraphicsSystem::Impl {
         cached_fetch_layout.memexport_streams = {};
       }
       const ConstantRingSlice fetch_slice =
-          context.AllocateConstants(sizeof(ucode::XMetalFetchConstantsLayout), 256U);
+          context.AllocateConstants(sizeof(ucode::XelloFetchConstantsLayout), 256U);
       if (!fetch_slice.valid()) {
         return false;
       }
       std::memcpy(fetch_slice.cpu_ptr, &cached_fetch_layout,
-                  sizeof(ucode::XMetalFetchConstantsLayout));
+                  sizeof(ucode::XelloFetchConstantsLayout));
       cached_fetch_gpu_addr = fetch_slice.gpu_address;
       [vs_tbl setAddress:cached_fetch_gpu_addr atIndex:ucode::fetch_constants_buffer_index];
       [fs_tbl setAddress:cached_fetch_gpu_addr atIndex:ucode::fetch_constants_buffer_index];
@@ -1353,7 +1353,7 @@ struct Metal4GraphicsSystem::Impl {
     const VertexFetchConstant vfc0 = regs.GetVertexFetchConstant(0U);
     std::uint32_t vb_phys = 0U;
     if (!CommandProcessor::NormalizePhysicalAddress(vfc0.address(), &vb_phys)) {
-      vb_phys = vfc0.address() & xmetal::memory::physical_address_mask;
+      vb_phys = vfc0.address() & xello::memory::physical_address_mask;
     }
 
     const bool reset_enabled = (regs.pa_su_sc_mode_cntl().raw & (1U << 21U)) != 0U;
@@ -1382,7 +1382,7 @@ struct Metal4GraphicsSystem::Impl {
       treq.vertex_endian = vfc0.endian();
       treq.indexed = info.is_indexed();
       treq.index_format = info.index_format;
-      treq.index_base_bytes = info.index_buffer_phys_addr & xmetal::memory::physical_address_mask;
+      treq.index_base_bytes = info.index_buffer_phys_addr & xello::memory::physical_address_mask;
       treq.index_endian = info.index_endian;
       treq.patch_count = patch_count;
       treq.control_points_per_patch = cp_per_patch;
@@ -1466,7 +1466,7 @@ struct Metal4GraphicsSystem::Impl {
       rreq.vertex_endian = vfc0.endian();
       rreq.indexed = info.is_indexed();
       rreq.index_format = info.index_format;
-      rreq.index_base_bytes = info.index_buffer_phys_addr & xmetal::memory::physical_address_mask;
+      rreq.index_base_bytes = info.index_buffer_phys_addr & xello::memory::physical_address_mask;
       rreq.index_endian = info.index_endian;
       rreq.index_count = info.index_count;
       rreq.base_vertex = info.base_vertex;
@@ -1517,7 +1517,7 @@ struct Metal4GraphicsSystem::Impl {
     preq.vertex_endian = vfc0.endian();
     preq.indexed = info.is_indexed();
     preq.index_format = info.index_format;
-    preq.index_base_bytes = info.index_buffer_phys_addr & xmetal::memory::physical_address_mask;
+    preq.index_base_bytes = info.index_buffer_phys_addr & xello::memory::physical_address_mask;
     preq.index_endian = info.index_endian;
     preq.point_count = info.index_count;
     preq.base_vertex = info.base_vertex;
@@ -1556,8 +1556,8 @@ struct Metal4GraphicsSystem::Impl {
     vblank_stop_requested = false;
     vblank_running = true;
     vblank_thread =
-        xmetal::base::SpawnThread(xmetal::base::ThreadRole::kBackgroundIo, "xmetal-metal4-vblank",
-                                  [this]() { VBlankThreadMain(); });
+        xello::base::SpawnThread(xello::base::ThreadRole::kBackgroundIo, "xello-metal4-vblank",
+                                 [this]() { VBlankThreadMain(); });
   }
 
   void StopVBlankThread() noexcept {
@@ -1576,8 +1576,8 @@ struct Metal4GraphicsSystem::Impl {
       try {
         to_join.join();
       } catch (const std::system_error& err) {
-        XMETAL_LOG_ERROR(xmetal::base::LogCategory::kGpu,
-                         "Metal4GraphicsSystem: failed to join VBlank thread: {}", err.what());
+        XELLO_LOG_ERROR(xello::base::LogCategory::kGpu,
+                        "Metal4GraphicsSystem: failed to join VBlank thread: {}", err.what());
       }
     }
   }
@@ -1638,8 +1638,8 @@ Metal4GraphicsSystem::Metal4GraphicsSystem(Metal4GraphicsConfig config)
 
 Metal4GraphicsSystem::~Metal4GraphicsSystem() { Shutdown(); }
 
-bool Metal4GraphicsSystem::Initialize(xmetal::memory::Memory* memory) {
-  XMETAL_SIGNPOST_SCOPE(xmetal::base::LogCategory::kGpu, "metal4_graphics_initialize");
+bool Metal4GraphicsSystem::Initialize(xello::memory::Memory* memory) {
+  XELLO_SIGNPOST_SCOPE(xello::base::LogCategory::kGpu, "metal4_graphics_initialize");
 
   RegisterEdramModeCVar();
   RegisterShaderCacheCVars();
@@ -1680,9 +1680,9 @@ bool Metal4GraphicsSystem::Initialize(xmetal::memory::Memory* memory) {
     fx_cfg.enable_hdr_edr = impl_->hdr_edr_enabled;
   }
   if (!impl_->metalfx_presenter.Initialize(&impl_->context, fx_cfg)) {
-    XMETAL_LOG_WARN(xmetal::base::LogCategory::kGpu,
-                    "Metal4GraphicsSystem: MetalFxPresenter init failed; continuing without "
-                    "MetalFX acceleration");
+    XELLO_LOG_WARN(xello::base::LogCategory::kGpu,
+                   "Metal4GraphicsSystem: MetalFxPresenter init failed; continuing without "
+                   "MetalFX acceleration");
   }
 
   if (!impl_->edram_manager.Initialize(&impl_->context, memory, impl_->config.edram_config)) {
@@ -1695,19 +1695,19 @@ bool Metal4GraphicsSystem::Initialize(xmetal::memory::Memory* memory) {
   if (impl_->config.enable_tier_b_rov) {
     if (!impl_->edram_rov_engine.Initialize(impl_->context, impl_->barrier_tracker,
                                             impl_->config.edram_rov_config, memory)) {
-      XMETAL_LOG_WARN(xmetal::base::LogCategory::kGpu,
-                      "Metal4GraphicsSystem: Tier-B EdramRovEngine init failed; continuing with "
-                      "Tier-A Native TBDR only");
+      XELLO_LOG_WARN(xello::base::LogCategory::kGpu,
+                     "Metal4GraphicsSystem: Tier-B EdramRovEngine init failed; continuing with "
+                     "Tier-A Native TBDR only");
     }
   }
 
   if (impl_->config.enable_mesh_pipelines) {
     if (!impl_->mesh_pipeline_manager.Initialize(&impl_->context,
                                                  impl_->config.mesh_pipeline_config)) {
-      XMETAL_LOG_WARN(xmetal::base::LogCategory::kGpu,
-                      "Metal4GraphicsSystem: MeshPipelineManager init failed ({}); falling back to "
-                      "PrimitiveProcessor",
-                      impl_->mesh_pipeline_manager.LastError());
+      XELLO_LOG_WARN(xello::base::LogCategory::kGpu,
+                     "Metal4GraphicsSystem: MeshPipelineManager init failed ({}); falling back to "
+                     "PrimitiveProcessor",
+                     impl_->mesh_pipeline_manager.LastError());
     }
   }
 
@@ -1738,8 +1738,8 @@ bool Metal4GraphicsSystem::Initialize(xmetal::memory::Memory* memory) {
         16U);
 
     if (!impl_->AllocateRenderTargetsLocked(impl_->rt_width, impl_->rt_height)) {
-      XMETAL_LOG_ERROR(xmetal::base::LogCategory::kGpu,
-                       "Metal4GraphicsSystem: failed to allocate offscreen render targets");
+      XELLO_LOG_ERROR(xello::base::LogCategory::kGpu,
+                      "Metal4GraphicsSystem: failed to allocate offscreen render targets");
       Shutdown();
       return false;
     }
@@ -1757,9 +1757,9 @@ bool Metal4GraphicsSystem::Initialize(xmetal::memory::Memory* memory) {
   if (impl_->config.enable_mmio_hooks && memory != nullptr && memory->IsInitialized()) {
     auto* self = this;
     const bool ok = memory->mmio_registry().RegisterRange(
-        xmetal::memory::xenos_gpu_mmio_base, xmetal::memory::xenos_gpu_mmio_size,
+        xello::memory::xenos_gpu_mmio_base, xello::memory::xenos_gpu_mmio_size,
         [self](std::uint32_t guest_addr) -> std::uint32_t {
-          const std::uint32_t reg_idx = (guest_addr - xmetal::memory::xenos_gpu_mmio_base) >> 2U;
+          const std::uint32_t reg_idx = (guest_addr - xello::memory::xenos_gpu_mmio_base) >> 2U;
           CommandProcessor* cp = self->impl_->command_processor.get();
           if (cp == nullptr) {
             return 0U;
@@ -1773,7 +1773,7 @@ bool Metal4GraphicsSystem::Initialize(xmetal::memory::Memory* memory) {
           return cp->register_file().Read(reg_idx);
         },
         [self](std::uint32_t guest_addr, std::uint32_t value) {
-          const std::uint32_t reg_idx = (guest_addr - xmetal::memory::xenos_gpu_mmio_base) >> 2U;
+          const std::uint32_t reg_idx = (guest_addr - xello::memory::xenos_gpu_mmio_base) >> 2U;
           CommandProcessor* cp = self->impl_->command_processor.get();
           if (cp == nullptr) {
             return;
@@ -1806,7 +1806,7 @@ void Metal4GraphicsSystem::Shutdown() {
   impl_->StopVBlankThread();
 
   if (impl_->mmio_registered && impl_->memory != nullptr && impl_->memory->IsInitialized()) {
-    (void)impl_->memory->mmio_registry().UnregisterRange(xmetal::memory::xenos_gpu_mmio_base);
+    (void)impl_->memory->mmio_registry().UnregisterRange(xello::memory::xenos_gpu_mmio_base);
     impl_->mmio_registered = false;
   }
 
@@ -1923,7 +1923,7 @@ SwapEventInfo Metal4GraphicsSystem::Swap(std::uint32_t frontbuffer_ptr, std::uin
       .frontbuffer_width = eff_w,
       .frontbuffer_height = eff_h,
       .swap_count = next_count,
-      .timestamp_ns = xmetal::base::QueryHostUptimeNs(),
+      .timestamp_ns = xello::base::QueryHostUptimeNs(),
   };
 
   {
@@ -1991,9 +1991,9 @@ void Metal4GraphicsSystem::OnShaderLoad(ShaderType type, std::uint32_t /*guest_a
   const ShaderCompileResult compiled =
       impl_->pipeline_cache.GetOrCompileShader(ucode_words, type, emit_opts);
   if (!compiled.ok) {
-    XMETAL_LOG_WARN(xmetal::base::LogCategory::kGpu,
-                    "Metal4GraphicsSystem::OnShaderLoad failed for {} shader: {}",
-                    type == ShaderType::kVertex ? "vertex" : "pixel", compiled.error_message);
+    XELLO_LOG_WARN(xello::base::LogCategory::kGpu,
+                   "Metal4GraphicsSystem::OnShaderLoad failed for {} shader: {}",
+                   type == ShaderType::kVertex ? "vertex" : "pixel", compiled.error_message);
     return;
   }
 
@@ -2197,9 +2197,9 @@ void Metal4GraphicsSystem::OnDraw(const DrawCallInfo& info) {
             std::min(raw_bytes, info.inline_indices.size_bytes()));
       } else if (impl_->memory != nullptr && impl_->memory->IsInitialized()) {
         const std::uint64_t avail =
-            xmetal::memory::physical_ram_size -
+            xello::memory::physical_ram_size -
             static_cast<std::uint64_t>(info.index_buffer_phys_addr &
-                                       xmetal::memory::physical_address_mask);
+                                       xello::memory::physical_address_mask);
         raw_span = std::span<const std::uint8_t>(
             impl_->memory->TranslatePhysical(info.index_buffer_phys_addr),
             static_cast<std::size_t>(std::min<std::uint64_t>(raw_bytes, avail)));
@@ -2823,13 +2823,13 @@ bool Metal4GraphicsSystem::DispatchComputeMemExport(std::uint64_t vs_hash,
   PopulateSystemConstants(regs, /*base_vertex=*/0, impl_->rt_width, impl_->rt_height,
                           &impl_->cached_sys_layout);
   const ConstantRingSlice sys_slice =
-      impl_->context.AllocateConstants(sizeof(ucode::XMetalSystemConstantsLayout), 256U);
+      impl_->context.AllocateConstants(sizeof(ucode::XelloSystemConstantsLayout), 256U);
   const auto vs_raw = regs.VsConstantsRaw();
   const ConstantRingSlice vs_slice = impl_->context.AllocateConstants(vs_raw.size_bytes(), 256U);
   PackFetchConstants(regs, &impl_->cached_fetch_layout);
   impl_->PopulateMemExportStreamsLocked(regs, &impl_->cached_fetch_layout);
   const ConstantRingSlice fetch_slice =
-      impl_->context.AllocateConstants(sizeof(ucode::XMetalFetchConstantsLayout), 256U);
+      impl_->context.AllocateConstants(sizeof(ucode::XelloFetchConstantsLayout), 256U);
   if (!sys_slice.valid() || !vs_slice.valid() || !fetch_slice.valid()) {
     return false;
   }
@@ -2842,7 +2842,7 @@ bool Metal4GraphicsSystem::DispatchComputeMemExport(std::uint64_t vs_hash,
   if (comp_enc == nil) {
     return false;
   }
-  comp_enc.label = @"XMetal-ComputeMemExport";
+  comp_enc.label = @"Xello-ComputeMemExport";
 
   impl_->barrier_tracker.BeginEncoder(EncoderDomain::kCompute);
   const BarrierRecord read_bar = impl_->barrier_tracker.PlanReadBarrier(
@@ -3059,9 +3059,9 @@ Metal4GraphicsStats Metal4GraphicsSystem::Stats() const noexcept {
 }
 
 std::string_view ModuleName() noexcept {
-  (void)xmetal::memory::ModuleName();
-  (void)xmetal::gpu::ucode::ModuleName();
-  return "xmetal-gpu-metal4";
+  (void)xello::memory::ModuleName();
+  (void)xello::gpu::ucode::ModuleName();
+  return "xello-gpu-metal4";
 }
 
-}  // namespace xmetal::gpu::metal4
+}  // namespace xello::gpu::metal4

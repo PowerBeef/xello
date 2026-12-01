@@ -1,11 +1,11 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/kernel/xfile.h"
+#include "xello/kernel/xfile.h"
 
 #include <utility>
 
-namespace xmetal::kernel {
+namespace xello::kernel {
 
 std::uint32_t VfsStatusToNtStatus(vfs::VfsStatus status) noexcept {
   switch (status) {
@@ -199,4 +199,4 @@ void XFile::OnAllHandlesClosed() {
   Close();
 }
 
-}  // namespace xmetal::kernel
+}  // namespace xello::kernel

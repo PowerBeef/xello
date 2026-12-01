@@ -1,7 +1,7 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/vfs/stfs_container_device.h"
+#include "xello/vfs/stfs_container_device.h"
 
 #include "vfs_util.h"
 
@@ -15,7 +15,7 @@
 #include <utility>
 #include <vector>
 
-namespace xmetal::vfs {
+namespace xello::vfs {
 
 namespace {
 
@@ -656,4 +656,4 @@ VfsStatus StfsContainerDevice::ReadRawBlockSlice(std::uint32_t data_block,
   return VfsStatus::kSuccess;
 }
 
-}  // namespace xmetal::vfs
+}  // namespace xello::vfs

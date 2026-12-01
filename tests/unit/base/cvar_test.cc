@@ -1,7 +1,7 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/base/cvar.h"
+#include "xello/base/cvar.h"
 
 #include <array>
 #include <catch2/catch_approx.hpp>
@@ -18,13 +18,13 @@
 
 namespace {
 
-XMETAL_DEFINE_CVAR_BOOL(base_test, macro_flag, false, "Macro registration smoke flag");
+XELLO_DEFINE_CVAR_BOOL(base_test, macro_flag, false, "Macro registration smoke flag");
 
 }  // namespace
 
 TEST_CASE("CVarRegistry supports all 5 typed values, parsing, callbacks, and snapshots",
           "[base][cvar]") {
-  using namespace xmetal::base;
+  using namespace xello::base;
 
   CVarRegistry reg;
   auto b = reg.Register<bool>("memory", "protect_zero", true, "Guard zero page");
@@ -170,7 +170,7 @@ TEST_CASE("CVarRegistry supports all 5 typed values, parsing, callbacks, and sna
 TEST_CASE(
     "CVarRegistry enforces strict CLI > Env > Profile TOML > Global TOML > Default precedence",
     "[base][cvar]") {
-  using namespace xmetal::base;
+  using namespace xello::base;
 
   // Forward order: Default -> Global TOML -> Profile TOML -> Env -> CLI.
   {
@@ -209,8 +209,8 @@ TEST_CASE(
     CHECK(protect_zero.Source() == CVarSource::kProfileToml);
 
     const std::unordered_map<std::string, std::string> env = {
-        {"XMETAL_GPU_MAX_FPS", "144"},
-        {"XMETAL_CPU_CLOCK_SCALE", "1.5"},
+        {"XELLO_GPU_MAX_FPS", "144"},
+        {"XELLO_CPU_CLOCK_SCALE", "1.5"},
         {"UNRELATED_VAR", "ignored"},
     };
     CHECK(reg.LoadFromEnvironmentMap(env) == 2U);
@@ -250,8 +250,8 @@ TEST_CASE(
     CHECK(max_fps.Get() == 240ULL);
 
     const std::unordered_map<std::string, std::string> env = {
-        {"XMETAL_GPU_MAX_FPS", "30"},
-        {"XMETAL_CPU_CLOCK_SCALE", "2.0"},
+        {"XELLO_GPU_MAX_FPS", "30"},
+        {"XELLO_CPU_CLOCK_SCALE", "2.0"},
     };
     reg.LoadFromEnvironmentMap(env);
     CHECK(max_fps.Get() == 240ULL);  // CLI protected against Env.
@@ -272,7 +272,7 @@ TEST_CASE(
 }
 
 TEST_CASE("CVarRegistry supports late registration across TOML, Env, and CLI", "[base][cvar]") {
-  using namespace xmetal::base;
+  using namespace xello::base;
 
   CVarRegistry reg;
 
@@ -297,9 +297,9 @@ TEST_CASE("CVarRegistry supports late registration across TOML, Env, and CLI", "
   CHECK(toml_res.pending_count == 8U);
 
   const std::unordered_map<std::string, std::string> env = {
-      {"XMETAL_CPU_JIT_CODE_CACHE_MB", "96"},
-      {"XMETAL_CPU_CLOCK_SCALE", "1.75"},
-      {"XMETAL_MEMORY_PROTECT_ZERO", "true"},
+      {"XELLO_CPU_JIT_CODE_CACHE_MB", "96"},
+      {"XELLO_CPU_CLOCK_SCALE", "1.75"},
+      {"XELLO_MEMORY_PROTECT_ZERO", "true"},
   };
   reg.LoadFromEnvironmentMap(env);
 
@@ -347,7 +347,7 @@ TEST_CASE("CVarRegistry supports late registration across TOML, Env, and CLI", "
 
 TEST_CASE("CVarRegistry reports ambiguous bare CLI flags and loads TOML files from disk",
           "[base][cvar]") {
-  using namespace xmetal::base;
+  using namespace xello::base;
 
   CVarRegistry reg;
   auto gpu_backend = reg.Register<std::string>("gpu", "backend", std::string("metal4"));
@@ -361,7 +361,7 @@ TEST_CASE("CVarRegistry reports ambiguous bare CLI flags and loads TOML files fr
 
   // Load a TOML file from disk and test missing-file error reporting.
   const std::filesystem::path tmp_toml =
-      std::filesystem::temp_directory_path() / "xmetal_cvar_test.toml";
+      std::filesystem::temp_directory_path() / "xello_cvar_test.toml";
   {
     std::ofstream out(tmp_toml);
     out << "[apu]\nbackend = \"null\"\nforce_stereo = true\n";
@@ -380,10 +380,10 @@ TEST_CASE("CVarRegistry reports ambiguous bare CLI flags and loads TOML files fr
   CHECK_FALSE(missing_res.ok);
   CHECK(!missing_res.error_message.empty());
 
-#ifdef XMETAL_DEFAULT_CONFIG_PATH
+#ifdef XELLO_DEFAULT_CONFIG_PATH
   {
     CVarRegistry default_reg;
-    const auto def_res = default_reg.LoadTomlFile(XMETAL_DEFAULT_CONFIG_PATH);
+    const auto def_res = default_reg.LoadTomlFile(XELLO_DEFAULT_CONFIG_PATH);
     REQUIRE(def_res.ok);
     CHECK(def_res.entries_loaded >= 20U);
 
@@ -404,7 +404,7 @@ TEST_CASE("CVarRegistry reports ambiguous bare CLI flags and loads TOML files fr
 
 TEST_CASE("CVarRegistry covers CLI argc/argv, live env, TOML errors, coercion, and ResetForTesting",
           "[base][cvar]") {
-  using namespace xmetal::base;
+  using namespace xello::base;
 
   CVarRegistry reg;
   auto flag_a = reg.Register<bool>("sec", "flag_a", false);
@@ -445,18 +445,18 @@ TEST_CASE("CVarRegistry covers CLI argc/argv, live env, TOML errors, coercion, a
   CHECK(late_val.Source() == CVarSource::kProfileToml);
 
   // Live process environment scan via LoadFromEnvironment().
-  REQUIRE(::setenv("XMETAL_ENVTEST_NUM", "555", 1) == 0);
-  const std::size_t env_count = reg.LoadFromEnvironment("XMETAL_");
+  REQUIRE(::setenv("XELLO_ENVTEST_NUM", "555", 1) == 0);
+  const std::size_t env_count = reg.LoadFromEnvironment("XELLO_");
   CHECK(env_count >= 1U);
   auto env_num = reg.Register<std::uint64_t>("envtest", "num", 0ULL);
   CHECK(env_num.Get() == 555ULL);
   CHECK(env_num.Source() == CVarSource::kEnv);
-  ::unsetenv("XMETAL_ENVTEST_NUM");
+  ::unsetenv("XELLO_ENVTEST_NUM");
 
   // ParseCommandLine(int argc, const char* const* argv) with bare bools, space-separated bools,
   // malformed flag, invalid value, `--` separator, and trailing bare pending flag.
   const std::array<const char*, 12> argv = {
-      "xmetal-cli",
+      "xello-cli",
       "--sec.flag-a",
       "--sec.flag_b",
       "false",

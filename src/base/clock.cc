@@ -1,17 +1,17 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/base/clock.h"
+#include "xello/base/clock.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 
 #if !defined(__aarch64__)
-#error "X-Metal GuestClock requires ARM64 (CNTVCT_EL0 / CNTFRQ_EL0)."
+#error "Xello GuestClock requires ARM64 (CNTVCT_EL0 / CNTFRQ_EL0)."
 #endif
 
-namespace xmetal::base {
+namespace xello::base {
 
 namespace {
 
@@ -348,4 +348,4 @@ void SetGuestSystemTimeBase(std::uint64_t filetime) noexcept {
   GuestClock::Global().SetGuestSystemTimeBase(filetime);
 }
 
-}  // namespace xmetal::base
+}  // namespace xello::base

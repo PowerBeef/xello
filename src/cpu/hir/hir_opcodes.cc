@@ -1,12 +1,12 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/cpu/hir/hir_opcodes.h"
+#include "xello/cpu/hir/hir_opcodes.h"
 
 #include <array>
 #include <cstddef>
 
-namespace xmetal::cpu::hir {
+namespace xello::cpu::hir {
 
 namespace {
 
@@ -271,4 +271,4 @@ std::string_view OpcodeName(Opcode opcode) noexcept {
   return GetOpcodeInfo(opcode).name;
 }
 
-}  // namespace xmetal::cpu::hir
+}  // namespace xello::cpu::hir

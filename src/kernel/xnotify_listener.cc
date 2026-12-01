@@ -1,11 +1,11 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/kernel/xnotify_listener.h"
+#include "xello/kernel/xnotify_listener.h"
 
-#include "xmetal/kernel/kernel_state.h"
+#include "xello/kernel/kernel_state.h"
 
-namespace xmetal::kernel {
+namespace xello::kernel {
 
 XNotifyListener::XNotifyListener(KernelState* kernel_state) noexcept
     : XObject(kernel_state, ObjectType::kNotifyListener) {}
@@ -106,4 +106,4 @@ WaitAcquireResult XNotifyListener::TryAcquireLocked(
   return notifications_.empty() ? WaitAcquireResult::kNotSignaled : WaitAcquireResult::kAcquired;
 }
 
-}  // namespace xmetal::kernel
+}  // namespace xello::kernel

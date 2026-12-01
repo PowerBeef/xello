@@ -1,16 +1,16 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/memory/guest_allocator.h"
+#include "xello/memory/guest_allocator.h"
 
-#include "xmetal/memory/memory.h"
+#include "xello/memory/memory.h"
 
 #include <algorithm>
 #include <bit>
 #include <cstdint>
 #include <tlsf.h>
 
-namespace xmetal::memory {
+namespace xello::memory {
 
 GuestAllocator::~GuestAllocator() {
   Shutdown();
@@ -260,4 +260,4 @@ bool GuestAllocator::CheckIntegrity() const {
   return tlsf_check(tlsf_) == 0 && tlsf_check_pool(pool_) == 0;
 }
 
-}  // namespace xmetal::memory
+}  // namespace xello::memory

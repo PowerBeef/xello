@@ -1,11 +1,11 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/cpu/a64/a64_emitter.h"
+#include "xello/cpu/a64/a64_emitter.h"
 
 #include <cstdint>
 
-namespace xmetal::cpu::a64 {
+namespace xello::cpu::a64 {
 
 namespace {
 
@@ -214,4 +214,4 @@ bool A64Emitter::EmitCtrlInstr(const hir::HIRInstr* instr) {
   }
 }
 
-}  // namespace xmetal::cpu::a64
+}  // namespace xello::cpu::a64

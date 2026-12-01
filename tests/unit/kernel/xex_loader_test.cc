@@ -1,14 +1,14 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/base/bit_ops.h"
-#include "xmetal/base/endian.h"
-#include "xmetal/kernel/export_resolver.h"
-#include "xmetal/kernel/xex_headers.h"
-#include "xmetal/kernel/xex_module.h"
-#include "xmetal/memory/memory.h"
-#include "xmetal/vfs/host_path_device.h"
-#include "xmetal/vfs/virtual_file_system.h"
+#include "xello/base/bit_ops.h"
+#include "xello/base/endian.h"
+#include "xello/kernel/export_resolver.h"
+#include "xello/kernel/xex_headers.h"
+#include "xello/kernel/xex_module.h"
+#include "xello/memory/memory.h"
+#include "xello/vfs/host_path_device.h"
+#include "xello/vfs/virtual_file_system.h"
 
 #include <array>
 #include <catch2/catch_test_macros.hpp>
@@ -23,10 +23,10 @@
 namespace {
 
 namespace fs = std::filesystem;
-using xmetal::base::AlignUp;
-using xmetal::base::StoreBigEndian;
-using xmetal::base::StoreLittleEndian;
-using namespace xmetal::kernel;
+using xello::base::AlignUp;
+using xello::base::StoreBigEndian;
+using xello::base::StoreLittleEndian;
+using namespace xello::kernel;
 
 struct SyntheticImportSpec {
   std::string library;
@@ -591,7 +591,7 @@ TEST_CASE("XexKeyRing hex parsing, default retail key, and TOML loading", "[kern
   CHECK((*ring.retail_key())[15] == 0x10U);
 
   // Verify TOML loading from a temporary file.
-  const fs::path tmp_toml = fs::temp_directory_path() / "xmetal_test_keys.toml";
+  const fs::path tmp_toml = fs::temp_directory_path() / "xello_test_keys.toml";
   {
     std::ofstream f(tmp_toml, std::ios::out | std::ios::trunc);
     f << "[xex]\nretail_key = \"FFEEDDCCBBAA99887766554433221100\"\n";
@@ -642,7 +642,7 @@ TEST_CASE("XEX2 raw unencrypted load maps into Memory at 0x82000000 with PE32/.p
 
   const auto built = BuildSyntheticXex2(opts);
 
-  xmetal::memory::Memory memory;
+  xello::memory::Memory memory;
   REQUIRE(memory.Initialize());
 
   XexModule mod;
@@ -677,9 +677,9 @@ TEST_CASE("XEX2 raw unencrypted load maps into Memory at 0x82000000 with PE32/.p
   // Verify PE32 sections and per-4 KiB shadow protections.
   REQUIRE(mod.sections().size() == 4U);
   CHECK(mod.sections()[0].name == ".text");
-  CHECK(memory.QueryProtect(0x82001000U) == xmetal::memory::PageAccess::kExecuteRead);
-  CHECK(memory.QueryProtect(0x82002000U) == xmetal::memory::PageAccess::kReadOnly);
-  CHECK(memory.QueryProtect(0x82003000U) == xmetal::memory::PageAccess::kReadWrite);
+  CHECK(memory.QueryProtect(0x82001000U) == xello::memory::PageAccess::kExecuteRead);
+  CHECK(memory.QueryProtect(0x82002000U) == xello::memory::PageAccess::kReadOnly);
+  CHECK(memory.QueryProtect(0x82003000U) == xello::memory::PageAccess::kReadWrite);
 
   // Verify guest memory bytes mapped accurately (big-endian PPC code + TLS template).
   CHECK(memory.Read<std::uint32_t>(0x82001000U) == 0x3860002AU);
@@ -721,7 +721,7 @@ TEST_CASE("XEX2 devkit-encrypted BasicCompression chains CBC IV and zero-fills g
 
   const auto built = BuildSyntheticXex2(opts);
 
-  xmetal::memory::Memory memory;
+  xello::memory::Memory memory;
   REQUIRE(memory.Initialize());
 
   XexModule mod;
@@ -752,7 +752,7 @@ TEST_CASE("XEX2 encrypted multi-block LZX decompression via libmspack.dylib",
 
   const auto built = BuildSyntheticXex2(opts);
 
-  xmetal::memory::Memory memory;
+  xello::memory::Memory memory;
   REQUIRE(memory.Initialize());
 
   // 1. Without a retail key configured, reports kMissingRetailKey while STILL returning all
@@ -860,7 +860,7 @@ TEST_CASE("ExportResolver Phase-1 metadata and ModuleManager multi-module DLL re
   const auto app_built = BuildSyntheticXex2(app_opts);
 
   // Stage both XEX2s inside a temporary host directory and mount via VirtualFileSystem.
-  const fs::path tmp_dir = fs::temp_directory_path() / "xmetal_kernel_dll_test";
+  const fs::path tmp_dir = fs::temp_directory_path() / "xello_kernel_dll_test";
   std::error_code ec;
   fs::remove_all(tmp_dir, ec);
   fs::create_directories(tmp_dir, ec);
@@ -873,11 +873,11 @@ TEST_CASE("ExportResolver Phase-1 metadata and ModuleManager multi-module DLL re
   write_bin(tmp_dir / "default.xex", app_built.xex_bytes);
   write_bin(tmp_dir / "helper_game.xex", dll_built.xex_bytes);
 
-  xmetal::vfs::VirtualFileSystem vfs;
-  const auto mount = vfs.AutoMountPackage(tmp_dir, xmetal::vfs::kCdromDevicePath, true);
-  REQUIRE(mount.status == xmetal::vfs::VfsStatus::kSuccess);
+  xello::vfs::VirtualFileSystem vfs;
+  const auto mount = vfs.AutoMountPackage(tmp_dir, xello::vfs::kCdromDevicePath, true);
+  REQUIRE(mount.status == xello::vfs::VfsStatus::kSuccess);
 
-  xmetal::memory::Memory memory;
+  xello::memory::Memory memory;
   REQUIRE(memory.Initialize());
 
   ModuleManager mgr(&memory, &resolver);
@@ -925,8 +925,8 @@ TEST_CASE("ExportResolver Phase-1 metadata and ModuleManager multi-module DLL re
   CHECK(memory.Read<std::uint32_t>(dll_imp->thunk_guest_addr + 12U) == 0x4E800420U);  // bctr
 
   // Verify original section page protections were restored after patching!
-  CHECK(memory.QueryProtect(0x82001000U) == xmetal::memory::PageAccess::kExecuteRead);
-  CHECK(memory.QueryProtect(0x82002000U) == xmetal::memory::PageAccess::kReadOnly);
+  CHECK(memory.QueryProtect(0x82001000U) == xello::memory::PageAccess::kExecuteRead);
+  CHECK(memory.QueryProtect(0x82002000U) == xello::memory::PageAccess::kReadOnly);
 
   mgr.UnloadAll();
   fs::remove_all(tmp_dir, ec);
@@ -1006,7 +1006,7 @@ TEST_CASE("XEX2 resource-only data DLL loads cleanly without PE32 headers", "[ke
   // Raw non-PE resource payload bytes at 0x400
   StoreBigEndian<std::uint32_t>(buf.data() + 0x400U, 0x44494354U);  // "DICT"
 
-  xmetal::memory::Memory memory;
+  xello::memory::Memory memory;
   REQUIRE(memory.Initialize());
 
   XexModule mod;
@@ -1043,7 +1043,7 @@ TEST_CASE("XexKeyRing edge cases, TOML variants, default locations, and AES erro
   CHECK(*ring.retail_key() == parsed);
 
   // LoadFromTomlFile: missing file, malformed TOML, empty TOML, top-level retail_key.
-  const fs::path tmp_base = fs::temp_directory_path() / "xmetal_keyring_edge_test";
+  const fs::path tmp_base = fs::temp_directory_path() / "xello_keyring_edge_test";
   std::error_code ec;
   fs::remove_all(tmp_base, ec);
   fs::create_directories(tmp_base, ec);
@@ -1375,7 +1375,7 @@ TEST_CASE("XEX2 header parser covers all optional headers, page descriptors, and
 
 TEST_CASE("XEX2 loader covers unencrypted Basic/LZX, encrypted raw, delta/corrupt, and host I/O",
           "[kernel][xex][lzx]") {
-  xmetal::memory::Memory memory;
+  xello::memory::Memory memory;
   REQUIRE(memory.Initialize());
 
   // 1. Unencrypted BasicCompression (exercises unencrypted Basic memcpy path).
@@ -1479,7 +1479,7 @@ TEST_CASE("XEX2 loader covers unencrypted Basic/LZX, encrypted raw, delta/corrup
 
   // 6. XexModule::LoadFromHostFile (valid, missing, empty) & LoadFromVfs (missing).
   {
-    const fs::path tmp_dir = fs::temp_directory_path() / "xmetal_xex_hostfile_test";
+    const fs::path tmp_dir = fs::temp_directory_path() / "xello_xex_hostfile_test";
     std::error_code ec;
     fs::remove_all(tmp_dir, ec);
     fs::create_directories(tmp_dir, ec);
@@ -1508,7 +1508,7 @@ TEST_CASE("XEX2 loader covers unencrypted Basic/LZX, encrypted raw, delta/corrup
     REQUIRE(valid_res.ok());
     mod.Unload(memory);
 
-    xmetal::vfs::VirtualFileSystem empty_vfs;
+    xello::vfs::VirtualFileSystem empty_vfs;
     const XexLoadResult vfs_miss = mod.LoadFromVfs(R"(game:\missing.xex)", empty_vfs, &memory);
     CHECK(vfs_miss.status == XexLoadStatus::kIoError);
 
@@ -1523,7 +1523,7 @@ TEST_CASE("XEX2 loader covers unencrypted Basic/LZX, encrypted raw, delta/corrup
     opts.compression = Xex2CompressionType::kNone;
     auto built = BuildSyntheticXex2(opts);
     const std::uint32_t pe_off =
-        xmetal::base::LoadBigEndian<std::uint32_t>(built.xex_bytes.data() + 8U);
+        xello::base::LoadBigEndian<std::uint32_t>(built.xex_bytes.data() + 8U);
     built.xex_bytes[pe_off] = std::byte{0x00};  // break "MZ"
     XexModule mod;
     CHECK(mod.LoadFromBuffer("bad_mz.xex", built.xex_bytes, nullptr).status ==
@@ -1538,7 +1538,7 @@ TEST_CASE("XEX2 loader covers unencrypted Basic/LZX, encrypted raw, delta/corrup
     // Oversized declared image_size (> 512 MiB) -> kInvalidPeImage.
     auto huge_img = BuildSyntheticXex2(opts);
     const std::uint32_t sec_off =
-        xmetal::base::LoadBigEndian<std::uint32_t>(huge_img.xex_bytes.data() + 0x10U);
+        xello::base::LoadBigEndian<std::uint32_t>(huge_img.xex_bytes.data() + 0x10U);
     StoreBigEndian<std::uint32_t>(huge_img.xex_bytes.data() + sec_off + 4U, 600U * 1024U * 1024U);
     CHECK(mod.LoadFromBuffer("huge.xex", huge_img.xex_bytes, nullptr).status ==
           XexLoadStatus::kInvalidPeImage);
@@ -1550,7 +1550,7 @@ TEST_CASE("XEX2 loader covers unencrypted Basic/LZX, encrypted raw, delta/corrup
     enc_raw_opts.master_key = XexKeyRing::kDevkitKey;
     auto tiny_enc = BuildSyntheticXex2(enc_raw_opts);
     const std::uint32_t tiny_pe_off =
-        xmetal::base::LoadBigEndian<std::uint32_t>(tiny_enc.xex_bytes.data() + 8U);
+        xello::base::LoadBigEndian<std::uint32_t>(tiny_enc.xex_bytes.data() + 8U);
     tiny_enc.xex_bytes.resize(tiny_pe_off + 8U);
     CHECK(mod.LoadFromBuffer("tiny_enc.xex", tiny_enc.xex_bytes, nullptr).status ==
           XexLoadStatus::kInvalidKey);
@@ -1561,7 +1561,7 @@ TEST_CASE("XEX2 loader covers unencrypted Basic/LZX, encrypted raw, delta/corrup
     lzx_opts.compression = Xex2CompressionType::kNormalCompression;
     auto bad_lzx = BuildSyntheticXex2(lzx_opts);
     const std::uint32_t fmt_off =
-        xmetal::base::LoadBigEndian<std::uint32_t>(bad_lzx.xex_bytes.data() + 0x1CU);
+        xello::base::LoadBigEndian<std::uint32_t>(bad_lzx.xex_bytes.data() + 0x1CU);
     StoreBigEndian<std::uint32_t>(bad_lzx.xex_bytes.data() + fmt_off + 12U, 8U);  // < 24
     CHECK(mod.LoadFromBuffer("bad_lzx_hdr.xex", bad_lzx.xex_bytes, nullptr).status ==
           XexLoadStatus::kDecompressionFailed);
@@ -1569,7 +1569,7 @@ TEST_CASE("XEX2 loader covers unencrypted Basic/LZX, encrypted raw, delta/corrup
     // NormalCompression with image_size == 0 -> kDecompressionFailed.
     auto zero_lzx = BuildSyntheticXex2(lzx_opts);
     const std::uint32_t z_sec_off =
-        xmetal::base::LoadBigEndian<std::uint32_t>(zero_lzx.xex_bytes.data() + 0x10U);
+        xello::base::LoadBigEndian<std::uint32_t>(zero_lzx.xex_bytes.data() + 0x10U);
     StoreBigEndian<std::uint32_t>(zero_lzx.xex_bytes.data() + z_sec_off + 4U, 0U);
     CHECK(mod.LoadFromBuffer("zero_lzx.xex", zero_lzx.xex_bytes, nullptr).status ==
           XexLoadStatus::kDecompressionFailed);
@@ -1646,7 +1646,7 @@ TEST_CASE("ExportResolver queries, cyclic/missing DLLs, variable patching, and M
   };
   const auto app = BuildSyntheticXex2(app_opts);
 
-  const fs::path tmp_dir = fs::temp_directory_path() / "xmetal_cycle_dll_test";
+  const fs::path tmp_dir = fs::temp_directory_path() / "xello_cycle_dll_test";
   std::error_code ec;
   fs::remove_all(tmp_dir, ec);
   fs::create_directories(tmp_dir, ec);
@@ -1659,11 +1659,11 @@ TEST_CASE("ExportResolver queries, cyclic/missing DLLs, variable patching, and M
   write_bin(tmp_dir / "cycle_a.xex", cycle_a.xex_bytes);
   write_bin(tmp_dir / "cycle_b.xex", cycle_b.xex_bytes);
 
-  xmetal::vfs::VirtualFileSystem vfs;
-  REQUIRE(vfs.AutoMountPackage(tmp_dir, xmetal::vfs::kCdromDevicePath, true).status ==
-          xmetal::vfs::VfsStatus::kSuccess);
+  xello::vfs::VirtualFileSystem vfs;
+  REQUIRE(vfs.AutoMountPackage(tmp_dir, xello::vfs::kCdromDevicePath, true).status ==
+          xello::vfs::VfsStatus::kSuccess);
 
-  xmetal::memory::Memory memory;
+  xello::memory::Memory memory;
   REQUIRE(memory.Initialize());
 
   ModuleManager mgr(&memory, &resolver);
@@ -1721,7 +1721,7 @@ TEST_CASE("ExportResolver queries, cyclic/missing DLLs, variable patching, and M
 
 TEST_CASE("XEX2 loader PE32 fallbacks, overlapping page permissions, and LZX/Basic edge guards",
           "[kernel][xex][lzx]") {
-  xmetal::memory::Memory memory;
+  xello::memory::Memory memory;
   REQUIRE(memory.Initialize());
 
   // 1. PE32 fallback paths:
@@ -1740,17 +1740,17 @@ TEST_CASE("XEX2 loader PE32 fallbacks, overlapping page permissions, and LZX/Bas
     auto built = BuildSyntheticXex2(opts);
 
     const std::uint32_t pe_off =
-        xmetal::base::LoadBigEndian<std::uint32_t>(built.xex_bytes.data() + 0x08U);
+        xello::base::LoadBigEndian<std::uint32_t>(built.xex_bytes.data() + 0x08U);
     const std::uint32_t sec_off =
-        xmetal::base::LoadBigEndian<std::uint32_t>(built.xex_bytes.data() + 0x10U);
+        xello::base::LoadBigEndian<std::uint32_t>(built.xex_bytes.data() + 0x10U);
     const std::uint32_t opt_count =
-        xmetal::base::LoadBigEndian<std::uint32_t>(built.xex_bytes.data() + 0x14U);
+        xello::base::LoadBigEndian<std::uint32_t>(built.xex_bytes.data() + 0x14U);
 
     // Zero XEX2 kEntryPoint, kImageBaseAddress, security_info.load_address, and export_table.
     for (std::uint32_t i = 0U; i < opt_count; ++i) {
       const std::size_t off = sizeof(Xex2RawHeader) + (i * sizeof(Xex2RawOptHeader));
       const std::uint32_t key =
-          xmetal::base::LoadBigEndian<std::uint32_t>(built.xex_bytes.data() + off);
+          xello::base::LoadBigEndian<std::uint32_t>(built.xex_bytes.data() + off);
       if (key == static_cast<std::uint32_t>(Xex2OptHeaderKey::kEntryPoint) ||
           key == static_cast<std::uint32_t>(Xex2OptHeaderKey::kImageBaseAddress)) {
         StoreBigEndian<std::uint32_t>(built.xex_bytes.data() + off + 4U, 0U);
@@ -1789,12 +1789,12 @@ TEST_CASE("XEX2 loader PE32 fallbacks, overlapping page permissions, and LZX/Bas
     for (std::uint32_t i = 0U; i < opt_count; ++i) {
       const std::size_t off = sizeof(Xex2RawHeader) + (i * sizeof(Xex2RawOptHeader));
       const std::uint32_t key =
-          xmetal::base::LoadBigEndian<std::uint32_t>(built.xex_bytes.data() + off);
+          xello::base::LoadBigEndian<std::uint32_t>(built.xex_bytes.data() + off);
       if (key == static_cast<std::uint32_t>(Xex2OptHeaderKey::kImportLibraries)) {
         const std::uint32_t imp_off =
-            xmetal::base::LoadBigEndian<std::uint32_t>(built.xex_bytes.data() + off + 4U);
+            xello::base::LoadBigEndian<std::uint32_t>(built.xex_bytes.data() + off + 4U);
         const std::uint32_t str_sz =
-            xmetal::base::LoadBigEndian<std::uint32_t>(built.xex_bytes.data() + imp_off + 4U);
+            xello::base::LoadBigEndian<std::uint32_t>(built.xex_bytes.data() + imp_off + 4U);
         const std::size_t rec0_off = imp_off + 12U + str_sz + 0x28U;
         StoreBigEndian<std::uint32_t>(built.xex_bytes.data() + rec0_off, 0x00001000U);  // < base
       }
@@ -1812,9 +1812,9 @@ TEST_CASE("XEX2 loader PE32 fallbacks, overlapping page permissions, and LZX/Bas
     REQUIRE(mod.imports().size() == 1U);
     CHECK(mod.imports()[0].table_guest_addr == 0U);
     CHECK(mod.imports()[0].thunk_guest_addr != 0U);
-    CHECK(memory.QueryProtect(0x82001000U) == xmetal::memory::PageAccess::kExecuteReadWrite);
-    CHECK(memory.QueryProtect(0x82003000U) == xmetal::memory::PageAccess::kExecuteReadWrite);
-    CHECK(memory.QueryProtect(0x82004000U) == xmetal::memory::PageAccess::kReadOnly);
+    CHECK(memory.QueryProtect(0x82001000U) == xello::memory::PageAccess::kExecuteReadWrite);
+    CHECK(memory.QueryProtect(0x82003000U) == xello::memory::PageAccess::kExecuteReadWrite);
+    CHECK(memory.QueryProtect(0x82004000U) == xello::memory::PageAccess::kReadOnly);
     mod.Unload(memory);
   }
 
@@ -1830,7 +1830,7 @@ TEST_CASE("XEX2 loader PE32 fallbacks, overlapping page permissions, and LZX/Bas
     {
       auto bad = BuildSyntheticXex2(lzx_opts);
       const std::uint32_t fmt_off =
-          xmetal::base::LoadBigEndian<std::uint32_t>(bad.xex_bytes.data() + 0x1CU);
+          xello::base::LoadBigEndian<std::uint32_t>(bad.xex_bytes.data() + 0x1CU);
       StoreBigEndian<std::uint32_t>(bad.xex_bytes.data() + fmt_off + 12U, 0x00FFFFFFU);
       CHECK(mod.LoadFromBuffer("lzx_oob.xex", bad.xex_bytes, nullptr).status ==
             XexLoadStatus::kDecompressionFailed);
@@ -1840,7 +1840,7 @@ TEST_CASE("XEX2 loader PE32 fallbacks, overlapping page permissions, and LZX/Bas
     {
       auto bad = BuildSyntheticXex2(lzx_opts);
       const std::uint32_t pe_off =
-          xmetal::base::LoadBigEndian<std::uint32_t>(bad.xex_bytes.data() + 0x08U);
+          xello::base::LoadBigEndian<std::uint32_t>(bad.xex_bytes.data() + 0x08U);
       StoreBigEndian<std::uint16_t>(bad.xex_bytes.data() + pe_off + 24U, 0xFFFFU);
       CHECK(mod.LoadFromBuffer("lzx_chunk_oob.xex", bad.xex_bytes, nullptr).status ==
             XexLoadStatus::kDecompressionFailed);
@@ -1850,9 +1850,9 @@ TEST_CASE("XEX2 loader PE32 fallbacks, overlapping page permissions, and LZX/Bas
     {
       auto bad = BuildSyntheticXex2(lzx_opts);
       const std::uint32_t fmt_off =
-          xmetal::base::LoadBigEndian<std::uint32_t>(bad.xex_bytes.data() + 0x1CU);
+          xello::base::LoadBigEndian<std::uint32_t>(bad.xex_bytes.data() + 0x1CU);
       const std::uint32_t pe_off =
-          xmetal::base::LoadBigEndian<std::uint32_t>(bad.xex_bytes.data() + 0x08U);
+          xello::base::LoadBigEndian<std::uint32_t>(bad.xex_bytes.data() + 0x08U);
       StoreBigEndian<std::uint32_t>(bad.xex_bytes.data() + fmt_off + 12U, 24U);
       StoreBigEndian<std::uint32_t>(bad.xex_bytes.data() + pe_off, 0U);
       CHECK(mod.LoadFromBuffer("lzx_empty_blk.xex", bad.xex_bytes, nullptr).status ==
@@ -1866,7 +1866,7 @@ TEST_CASE("XEX2 loader PE32 fallbacks, overlapping page permissions, and LZX/Bas
       enc_lzx.master_key = XexKeyRing::kDevkitKey;
       auto bad = BuildSyntheticXex2(enc_lzx);
       const std::uint32_t fmt_off =
-          xmetal::base::LoadBigEndian<std::uint32_t>(bad.xex_bytes.data() + 0x1CU);
+          xello::base::LoadBigEndian<std::uint32_t>(bad.xex_bytes.data() + 0x1CU);
       StoreBigEndian<std::uint32_t>(bad.xex_bytes.data() + fmt_off + 12U, 25U);
       CHECK(mod.LoadFromBuffer("lzx_enc_misaligned.xex", bad.xex_bytes, nullptr).status ==
             XexLoadStatus::kInvalidKey);
@@ -1880,7 +1880,7 @@ TEST_CASE("XEX2 loader PE32 fallbacks, overlapping page permissions, and LZX/Bas
       enc_basic.master_key = XexKeyRing::kDevkitKey;
       auto bad = BuildSyntheticXex2(enc_basic);
       const std::uint32_t fmt_off =
-          xmetal::base::LoadBigEndian<std::uint32_t>(bad.xex_bytes.data() + 0x1CU);
+          xello::base::LoadBigEndian<std::uint32_t>(bad.xex_bytes.data() + 0x1CU);
       StoreBigEndian<std::uint32_t>(bad.xex_bytes.data() + fmt_off + 8U, 17U);
       CHECK(mod.LoadFromBuffer("basic_enc_misaligned.xex", bad.xex_bytes, nullptr).status ==
             XexLoadStatus::kInvalidKey);
@@ -1891,7 +1891,7 @@ TEST_CASE("XEX2 loader PE32 fallbacks, overlapping page permissions, and LZX/Bas
       SyntheticXexOptions raw_opts{};
       auto bad_opt = BuildSyntheticXex2(raw_opts);
       const std::uint32_t pe_off =
-          xmetal::base::LoadBigEndian<std::uint32_t>(bad_opt.xex_bytes.data() + 0x08U);
+          xello::base::LoadBigEndian<std::uint32_t>(bad_opt.xex_bytes.data() + 0x08U);
       StoreLittleEndian<std::uint16_t>(bad_opt.xex_bytes.data() + pe_off + 0x80U + 20U, 16U);
       CHECK(mod.LoadFromBuffer("pe_trunc_opt.xex", bad_opt.xex_bytes, nullptr).status ==
             XexLoadStatus::kInvalidPeImage);

@@ -1,7 +1,7 @@
-# Copyright (c) 2026 X-Metal Contributors
+# Copyright (c) 2026 Xello Contributors
 # SPDX-License-Identifier: BSD-3-Clause
 
-xmetal_add_library(xmetal-apu
+xello_add_library(xello-apu
   SOURCES
     audio_system.cc
     auhal_audio_system.cc
@@ -12,17 +12,17 @@ xmetal_add_library(xmetal-apu
     xma_context.cc
     xma_decoder.cc
   HEADERS
-    ${PROJECT_SOURCE_DIR}/include/xmetal/apu/audio_system.h
-    ${PROJECT_SOURCE_DIR}/include/xmetal/apu/auhal_audio_system.h
-    ${PROJECT_SOURCE_DIR}/include/xmetal/apu/auhal_driver.h
-    ${PROJECT_SOURCE_DIR}/include/xmetal/apu/spsc_ring_buffer.h
-    ${PROJECT_SOURCE_DIR}/include/xmetal/apu/vdsp_mixer.h
-    ${PROJECT_SOURCE_DIR}/include/xmetal/apu/xaudio_bridge.h
-    ${PROJECT_SOURCE_DIR}/include/xmetal/apu/xma_context.h
-    ${PROJECT_SOURCE_DIR}/include/xmetal/apu/xma_decoder.h
+    ${PROJECT_SOURCE_DIR}/include/xello/apu/audio_system.h
+    ${PROJECT_SOURCE_DIR}/include/xello/apu/auhal_audio_system.h
+    ${PROJECT_SOURCE_DIR}/include/xello/apu/auhal_driver.h
+    ${PROJECT_SOURCE_DIR}/include/xello/apu/spsc_ring_buffer.h
+    ${PROJECT_SOURCE_DIR}/include/xello/apu/vdsp_mixer.h
+    ${PROJECT_SOURCE_DIR}/include/xello/apu/xaudio_bridge.h
+    ${PROJECT_SOURCE_DIR}/include/xello/apu/xma_context.h
+    ${PROJECT_SOURCE_DIR}/include/xello/apu/xma_decoder.h
   PUBLIC_DEPS
-    xmetal::base
-    xmetal::memory
+    xello::base
+    xello::memory
   PRIVATE_DEPS
     ffmpeg_xma::avcodec
     ffmpeg_xma::avutil

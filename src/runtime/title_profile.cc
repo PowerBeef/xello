@@ -1,7 +1,7 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/runtime/title_profile.h"
+#include "xello/runtime/title_profile.h"
 
 #include <algorithm>
 #include <array>
@@ -15,7 +15,7 @@
 #include <type_traits>
 #include <utility>
 
-namespace xmetal::runtime {
+namespace xello::runtime {
 
 namespace {
 
@@ -52,7 +52,7 @@ std::string ToLowerAscii(std::string_view input) {
 }
 
 bool FlattenCVarTable(const toml::table& table, const std::string& prefix,
-                      std::vector<std::pair<std::string, xmetal::base::CVarValue>>& out,
+                      std::vector<std::pair<std::string, xello::base::CVarValue>>& out,
                       std::string& error_out) {
   for (const auto& [key, node] : table) {
     const std::string norm_key = NormalizeCVarKey(key.str());
@@ -71,14 +71,14 @@ bool FlattenCVarTable(const toml::table& table, const std::string& prefix,
         return false;
       }
     } else if (const auto* bval = node.as_boolean()) {
-      out.emplace_back(std::move(full_key), xmetal::base::CVarValue{bval->get()});
+      out.emplace_back(std::move(full_key), xello::base::CVarValue{bval->get()});
     } else if (const auto* ival = node.as_integer()) {
       out.emplace_back(std::move(full_key),
-                       xmetal::base::CVarValue{static_cast<std::int64_t>(ival->get())});
+                       xello::base::CVarValue{static_cast<std::int64_t>(ival->get())});
     } else if (const auto* fval = node.as_floating_point()) {
-      out.emplace_back(std::move(full_key), xmetal::base::CVarValue{fval->get()});
+      out.emplace_back(std::move(full_key), xello::base::CVarValue{fval->get()});
     } else if (const auto* sval = node.as_string()) {
-      out.emplace_back(std::move(full_key), xmetal::base::CVarValue{sval->get()});
+      out.emplace_back(std::move(full_key), xello::base::CVarValue{sval->get()});
     } else {
       error_out = "Unsupported TOML value type for profile CVar '" + full_key + "'";
       return false;
@@ -239,8 +239,8 @@ TitleProfileLoadResult TitleProfile::LoadForTitle(const std::filesystem::path& p
   return result;
 }
 
-xmetal::base::TomlLoadResult TitleProfile::ApplyTo(xmetal::base::CVarRegistry& registry) const {
-  xmetal::base::TomlLoadResult result{};
+xello::base::TomlLoadResult TitleProfile::ApplyTo(xello::base::CVarRegistry& registry) const {
+  xello::base::TomlLoadResult result{};
   if (cvars.empty()) {
     result.ok = true;
     return result;
@@ -270,7 +270,7 @@ xmetal::base::TomlLoadResult TitleProfile::ApplyTo(xmetal::base::CVarRegistry& r
   if (!table.empty()) {
     std::ostringstream toml_stream;
     toml_stream << table;
-    result = registry.LoadTomlString(toml_stream.str(), xmetal::base::CVarSource::kProfileToml);
+    result = registry.LoadTomlString(toml_stream.str(), xello::base::CVarSource::kProfileToml);
     if (!result.ok) {
       return result;
     }
@@ -280,7 +280,7 @@ xmetal::base::TomlLoadResult TitleProfile::ApplyTo(xmetal::base::CVarRegistry& r
 
   for (const auto& [key, uval] : large_uints) {
     ++result.entries_loaded;
-    if (registry.Set<std::uint64_t>(key, uval, xmetal::base::CVarSource::kProfileToml)) {
+    if (registry.Set<std::uint64_t>(key, uval, xello::base::CVarSource::kProfileToml)) {
       ++result.applied_count;
     } else if (!registry.Find(key).has_value()) {
       ++result.pending_count;
@@ -290,7 +290,7 @@ xmetal::base::TomlLoadResult TitleProfile::ApplyTo(xmetal::base::CVarRegistry& r
   return result;
 }
 
-const xmetal::base::CVarValue* TitleProfile::FindCVar(std::string_view full_name) const noexcept {
+const xello::base::CVarValue* TitleProfile::FindCVar(std::string_view full_name) const noexcept {
   for (const auto& [entry_key, entry_val] : cvars) {
     if (EqualsNormalizedCVarKey(entry_key, full_name)) {
       return &entry_val;
@@ -299,4 +299,4 @@ const xmetal::base::CVarValue* TitleProfile::FindCVar(std::string_view full_name
   return nullptr;
 }
 
-}  // namespace xmetal::runtime
+}  // namespace xello::runtime

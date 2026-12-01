@@ -1,11 +1,11 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
 import Foundation
 import Metal
 import XCTest
 
-@testable import XMetalApp
+@testable import XelloApp
 
 nonisolated private struct DepthPassConfig {
   let depthTex: any MTLTexture
@@ -24,7 +24,7 @@ nonisolated private struct SamplePassConfig {
 // MARK: - Phase 5 Golden SSIM XCTest Suite (SSIM >= 0.998 across all 5 targets)
 
 nonisolated final class EDRamGoldenTests: XCTestCase {
-  func testBundledXMetalShadersMetallibContainsAllPhase5Kernels() throws {
+  func testBundledXelloShadersMetallibContainsAllPhase5Kernels() throws {
     let gpu = try Phase5Harness()
     let names = Set(gpu.bundledLib.functionNames)
     for fnName in [
@@ -36,7 +36,7 @@ nonisolated final class EDRamGoldenTests: XCTestCase {
       "tex_untile_uncompressed_2d", "tex_untile_uncompressed_3d", "tex_decode_ctx1",
       "tex_decode_dxt3a", "tex_decode_dxt3a_as_1_1_1_1",
     ] {
-      XCTAssertTrue(names.contains(fnName), "Missing \(fnName) in XMetalShaders.metallib")
+      XCTAssertTrue(names.contains(fnName), "Missing \(fnName) in XelloShaders.metallib")
     }
   }
 

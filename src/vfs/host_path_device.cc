@@ -1,7 +1,7 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/vfs/host_path_device.h"
+#include "xello/vfs/host_path_device.h"
 
 #include "vfs_util.h"
 
@@ -12,7 +12,7 @@
 #include <unistd.h>
 #include <utility>
 
-namespace xmetal::vfs {
+namespace xello::vfs {
 
 namespace {
 
@@ -425,4 +425,4 @@ std::uint32_t HostPathDevice::available_allocation_units() const noexcept {
       std::min<std::uint64_t>(units, std::numeric_limits<std::uint32_t>::max()));
 }
 
-}  // namespace xmetal::vfs
+}  // namespace xello::vfs

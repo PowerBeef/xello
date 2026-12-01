@@ -1,14 +1,14 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
 #pragma once
 
-#include "xmetal/base/endian.h"
-#include "xmetal/kernel/hle_abi.h"
-#include "xmetal/kernel/kernel_state.h"
-#include "xmetal/kernel/xam.h"
-#include "xmetal/kernel/xobject.h"
-#include "xmetal/memory/memory.h"
+#include "xello/base/endian.h"
+#include "xello/kernel/hle_abi.h"
+#include "xello/kernel/kernel_state.h"
+#include "xello/kernel/xam.h"
+#include "xello/kernel/xobject.h"
+#include "xello/memory/memory.h"
 
 #include <atomic>
 #include <cstddef>
@@ -18,7 +18,7 @@
 #include <string_view>
 #include <vector>
 
-namespace xmetal::kernel::xam::detail {
+namespace xello::kernel::xam::detail {
 
 // Registers an authentic HLE ordinal handler while cleaning up any stale unimplemented Phase-1
 // seed entry with the same name at a different ordinal so name lookups resolve unambiguously.
@@ -240,4 +240,4 @@ class XamTaskObject final : public XObject {
   std::atomic<bool> cancelled_{false};
 };
 
-}  // namespace xmetal::kernel::xam::detail
+}  // namespace xello::kernel::xam::detail

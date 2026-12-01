@@ -1,16 +1,16 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/cpu/ppc/ppc_cfg.h"
+#include "xello/cpu/ppc/ppc_cfg.h"
 
-#include "xmetal/memory/memory.h"
+#include "xello/memory/memory.h"
 
 #include <algorithm>
 #include <catch2/catch_test_macros.hpp>
 #include <cstdint>
 #include <vector>
 
-namespace xmetal::cpu::ppc {
+namespace xello::cpu::ppc {
 namespace {
 
 constexpr std::uint32_t k_nop = 0x60000000U;
@@ -437,4 +437,4 @@ TEST_CASE("PPC CFG scanner: recovers Xbox 360 MSVC 32-bit, 16-bit, 8-bit, and st
 }
 
 }  // namespace
-}  // namespace xmetal::cpu::ppc
+}  // namespace xello::cpu::ppc

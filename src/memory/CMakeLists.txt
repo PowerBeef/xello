@@ -1,7 +1,7 @@
-# Copyright (c) 2026 X-Metal Contributors
+# Copyright (c) 2026 Xello Contributors
 # SPDX-License-Identifier: BSD-3-Clause
 
-xmetal_add_library(xmetal-memory
+xello_add_library(xello-memory
   SOURCES
     dirty_tracker.cc
     guest_allocator.cc
@@ -10,13 +10,13 @@ xmetal_add_library(xmetal-memory
     mmio.cc
     module_info.cc
   HEADERS
-    ${PROJECT_SOURCE_DIR}/include/xmetal/memory/dirty_tracker.h
-    ${PROJECT_SOURCE_DIR}/include/xmetal/memory/guest_allocator.h
-    ${PROJECT_SOURCE_DIR}/include/xmetal/memory/heap.h
-    ${PROJECT_SOURCE_DIR}/include/xmetal/memory/memory.h
-    ${PROJECT_SOURCE_DIR}/include/xmetal/memory/mmio.h
-    ${PROJECT_SOURCE_DIR}/include/xmetal/memory/module_info.h
+    ${PROJECT_SOURCE_DIR}/include/xello/memory/dirty_tracker.h
+    ${PROJECT_SOURCE_DIR}/include/xello/memory/guest_allocator.h
+    ${PROJECT_SOURCE_DIR}/include/xello/memory/heap.h
+    ${PROJECT_SOURCE_DIR}/include/xello/memory/memory.h
+    ${PROJECT_SOURCE_DIR}/include/xello/memory/mmio.h
+    ${PROJECT_SOURCE_DIR}/include/xello/memory/module_info.h
   PUBLIC_DEPS
-    xmetal::base
+    xello::base
     tlsf::tlsf
 )

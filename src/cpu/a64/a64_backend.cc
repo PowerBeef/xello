@@ -1,18 +1,18 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/cpu/a64/a64_backend.h"
+#include "xello/cpu/a64/a64_backend.h"
 
-#include "xmetal/base/logging.h"
-#include "xmetal/cpu/a64/a64_emitter.h"
-#include "xmetal/cpu/ppc/ppc_fpscr.h"
-#include "xmetal/memory/dirty_tracker.h"
+#include "xello/base/logging.h"
+#include "xello/cpu/a64/a64_emitter.h"
+#include "xello/cpu/ppc/ppc_fpscr.h"
+#include "xello/memory/dirty_tracker.h"
 
 #include <chrono>
 #include <cinttypes>
 #include <cstdio>
 
-namespace xmetal::cpu::a64 {
+namespace xello::cpu::a64 {
 
 namespace {
 
@@ -38,8 +38,8 @@ bool A64Backend::Initialize(memory::Memory* memory, const A64BackendConfig& conf
     return true;
   }
   if (memory == nullptr || !memory->IsInitialized()) {
-    XMETAL_LOG_ERROR(base::LogCategory::kJit,
-                     "A64Backend::Initialize requires an initialized Memory instance");
+    XELLO_LOG_ERROR(base::LogCategory::kJit,
+                    "A64Backend::Initialize requires an initialized Memory instance");
     return false;
   }
 
@@ -82,7 +82,7 @@ bool A64Backend::Initialize(memory::Memory* memory, const A64BackendConfig& conf
 
   if (host_to_guest_thunk_ == nullptr || guest_to_host_thunk_ == nullptr ||
       resolve_function_thunk_ == nullptr) {
-    XMETAL_LOG_ERROR(base::LogCategory::kJit, "Failed to emit A64Backend calling thunks");
+    XELLO_LOG_ERROR(base::LogCategory::kJit, "Failed to emit A64Backend calling thunks");
     Shutdown();
     return false;
   }
@@ -95,15 +95,15 @@ bool A64Backend::Initialize(memory::Memory* memory, const A64BackendConfig& conf
 
   if (config.install_exception_handler) {
     if (!exception_handler_.Install()) {
-      XMETAL_LOG_WARN(base::LogCategory::kJit, "Failed to install A64ExceptionHandler");
+      XELLO_LOG_WARN(base::LogCategory::kJit, "Failed to install A64ExceptionHandler");
     }
   }
 
   initialized_ = true;
-  XMETAL_LOG_INFO(base::LogCategory::kJit,
-                  "Initialized A64Backend (LSE={} FRINTTS={} CSSC={} AFP={} BTI={})",
-                  features_.feat_lse, features_.feat_frintts, features_.feat_cssc,
-                  features_.feat_afp, features_.feat_bti);
+  XELLO_LOG_INFO(base::LogCategory::kJit,
+                 "Initialized A64Backend (LSE={} FRINTTS={} CSSC={} AFP={} BTI={})",
+                 features_.feat_lse, features_.feat_frintts, features_.feat_cssc,
+                 features_.feat_afp, features_.feat_bti);
   return true;
 }
 
@@ -351,7 +351,7 @@ void A64Backend::DispatchExternTrampoline(void* backend_ptr, ppc::PPCContext* ct
       handler(ctx, extern_symbol_id);
     }
   } catch (...) {
-    (void)std::fprintf(stderr, "[xmetal-a64] Unhandled exception in extern call 0x%" PRIx64 "\n",
+    (void)std::fprintf(stderr, "[xello-a64] Unhandled exception in extern call 0x%" PRIx64 "\n",
                        extern_symbol_id);
   }
 }
@@ -365,7 +365,7 @@ void* A64Backend::ResolveFunctionTrampoline(void* backend_ptr, ppc::PPCContext* 
   try {
     return backend->LookupOrCompile(guest_addr);
   } catch (...) {
-    (void)std::fprintf(stderr, "[xmetal-a64] Unhandled exception resolving guest 0x%08" PRIx32 "\n",
+    (void)std::fprintf(stderr, "[xello-a64] Unhandled exception resolving guest 0x%08" PRIx32 "\n",
                        guest_addr);
     return nullptr;
   }
@@ -415,9 +415,9 @@ void A64Backend::TrapDispatchTrampoline(void* backend_ptr, ppc::PPCContext* ctx,
       handler(ctx, trap_code);
     }
   } catch (...) {
-    (void)std::fprintf(stderr, "[xmetal-a64] Unhandled exception in trap handler 0x%" PRIx32 "\n",
+    (void)std::fprintf(stderr, "[xello-a64] Unhandled exception in trap handler 0x%" PRIx32 "\n",
                        trap_code);
   }
 }
 
-}  // namespace xmetal::cpu::a64
+}  // namespace xello::cpu::a64

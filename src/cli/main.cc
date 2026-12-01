@@ -1,49 +1,49 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/apu/auhal_audio_system.h"
-#include "xmetal/apu/xma_context.h"
-#include "xmetal/apu/xma_decoder.h"
-#include "xmetal/base/bit_ops.h"
-#include "xmetal/base/cvar.h"
-#include "xmetal/base/endian.h"
-#include "xmetal/base/host_telemetry.h"
-#include "xmetal/base/logging.h"
-#include "xmetal/base/profiling.h"
-#include "xmetal/base/version.h"
-#include "xmetal/cpu/a64/a64_backend.h"
-#include "xmetal/cpu/a64/a64_code_cache.h"
-#include "xmetal/cpu/aot/aot_cache_manager.h"
-#include "xmetal/cpu/aot/aot_compiler.h"
-#include "xmetal/cpu/aot/aot_format.h"
-#include "xmetal/cpu/aot/aot_loader.h"
-#include "xmetal/cpu/hir/hir_builder.h"
-#include "xmetal/cpu/ppc/ppc_context.h"
-#include "xmetal/cpu/ppc/ppc_frontend.h"
-#include "xmetal/gpu/metal4/display_link.h"
-#include "xmetal/gpu/metal4/edram_manager.h"
-#include "xmetal/gpu/metal4/edram_rov.h"
-#include "xmetal/gpu/metal4/mesh_pipeline.h"
-#include "xmetal/gpu/metal4/metal4_context.h"
-#include "xmetal/gpu/metal4/metal4_graphics_system.h"
-#include "xmetal/gpu/metal4/metalfx_presenter.h"
-#include "xmetal/gpu/metal4/pipeline_cache.h"
-#include "xmetal/gpu/ucode/msl4_emitter.h"
-#include "xmetal/gpu/ucode/ucode.h"
-#include "xmetal/gpu/ucode/ucode_decoder.h"
-#include "xmetal/hid/gamepad_mapping.h"
-#include "xmetal/hid/keyboard_driver.h"
-#include "xmetal/hid/mac_input_system.h"
-#include "xmetal/kernel/export_resolver.h"
-#include "xmetal/kernel/xex_headers.h"
-#include "xmetal/kernel/xex_module.h"
-#include "xmetal/memory/memory.h"
-#include "xmetal/runtime/emulator.h"
-#include "xmetal/runtime/title_profile.h"
-#include "xmetal/vfs/disc_image_device.h"
-#include "xmetal/vfs/stfs_container_device.h"
-#include "xmetal/vfs/virtual_file_system.h"
-#include "xmetal/vfs/xcontent_device.h"
+#include "xello/apu/auhal_audio_system.h"
+#include "xello/apu/xma_context.h"
+#include "xello/apu/xma_decoder.h"
+#include "xello/base/bit_ops.h"
+#include "xello/base/cvar.h"
+#include "xello/base/endian.h"
+#include "xello/base/host_telemetry.h"
+#include "xello/base/logging.h"
+#include "xello/base/profiling.h"
+#include "xello/base/version.h"
+#include "xello/cpu/a64/a64_backend.h"
+#include "xello/cpu/a64/a64_code_cache.h"
+#include "xello/cpu/aot/aot_cache_manager.h"
+#include "xello/cpu/aot/aot_compiler.h"
+#include "xello/cpu/aot/aot_format.h"
+#include "xello/cpu/aot/aot_loader.h"
+#include "xello/cpu/hir/hir_builder.h"
+#include "xello/cpu/ppc/ppc_context.h"
+#include "xello/cpu/ppc/ppc_frontend.h"
+#include "xello/gpu/metal4/display_link.h"
+#include "xello/gpu/metal4/edram_manager.h"
+#include "xello/gpu/metal4/edram_rov.h"
+#include "xello/gpu/metal4/mesh_pipeline.h"
+#include "xello/gpu/metal4/metal4_context.h"
+#include "xello/gpu/metal4/metal4_graphics_system.h"
+#include "xello/gpu/metal4/metalfx_presenter.h"
+#include "xello/gpu/metal4/pipeline_cache.h"
+#include "xello/gpu/ucode/msl4_emitter.h"
+#include "xello/gpu/ucode/ucode.h"
+#include "xello/gpu/ucode/ucode_decoder.h"
+#include "xello/hid/gamepad_mapping.h"
+#include "xello/hid/keyboard_driver.h"
+#include "xello/hid/mac_input_system.h"
+#include "xello/kernel/export_resolver.h"
+#include "xello/kernel/xex_headers.h"
+#include "xello/kernel/xex_module.h"
+#include "xello/memory/memory.h"
+#include "xello/runtime/emulator.h"
+#include "xello/runtime/title_profile.h"
+#include "xello/vfs/disc_image_device.h"
+#include "xello/vfs/stfs_container_device.h"
+#include "xello/vfs/virtual_file_system.h"
+#include "xello/vfs/xcontent_device.h"
 
 #include "playtest_runner.h"
 
@@ -158,7 +158,7 @@ namespace fs = std::filesystem;
   return out;
 }
 
-void CountVfsEntries(const xmetal::vfs::VfsEntry* entry, std::size_t* files, std::size_t* dirs) {
+void CountVfsEntries(const xello::vfs::VfsEntry* entry, std::size_t* files, std::size_t* dirs) {
   if (entry == nullptr) {
     return;
   }
@@ -172,8 +172,8 @@ void CountVfsEntries(const xmetal::vfs::VfsEntry* entry, std::size_t* files, std
   }
 }
 
-[[nodiscard]] std::string FindPrimaryXexVfsPath(const xmetal::vfs::VirtualFileSystem& vfs,
-                                                const xmetal::vfs::VfsDevice* device) {
+[[nodiscard]] std::string FindPrimaryXexVfsPath(const xello::vfs::VirtualFileSystem& vfs,
+                                                const xello::vfs::VfsDevice* device) {
   if (vfs.ResolvePath(R"(game:\default.xex)") != nullptr) {
     return R"(game:\default.xex)";
   }
@@ -208,28 +208,28 @@ void CountVfsEntries(const xmetal::vfs::VfsEntry* entry, std::size_t* files, std
 }
 
 void PrintVersion() {
-  const auto& info = xmetal::base::VersionInfo();
-  const auto host = xmetal::base::QueryHostTelemetry();
-  std::cout << "X-Metal " << info.version << " (" << info.build_config << ", " << info.target_arch
+  const auto& info = xello::base::VersionInfo();
+  const auto host = xello::base::QueryHostTelemetry();
+  std::cout << "Xello " << info.version << " (" << info.build_config << ", " << info.target_arch
             << ")\n"
             << "Compiler: " << info.compiler << "\n"
             << "Modules: " << info.module_count << " ("
-            << xmetal::runtime::Emulator::LinkedModuleCount() << " runtime + xmetal-bridge)\n"
+            << xello::runtime::Emulator::LinkedModuleCount() << " runtime + xello-bridge)\n"
             << "Host: " << host.CpuBrandView() << " (" << host.physical_cpu_count << " cores, "
             << host.perf_level_count << " perf tiers, " << host.page_size_bytes << " B pages, "
             << host.cache_line_bytes << " B cache line)\n";
 }
 
 void PrintHostInfo() {
-  const auto& info = xmetal::base::VersionInfo();
-  const auto host = xmetal::base::QueryHostTelemetry();
-  const auto gpu = xmetal::gpu::metal4::ProbeMetal4Capabilities();
+  const auto& info = xello::base::VersionInfo();
+  const auto host = xello::base::QueryHostTelemetry();
+  const auto gpu = xello::gpu::metal4::ProbeMetal4Capabilities();
   const std::uint64_t memory_gib = host.memory_size_bytes / (1024ULL * 1024ULL * 1024ULL);
 
   const std::string_view metal_device_name =
       gpu.has_device ? std::string_view(gpu.device_name) : std::string_view("none");
 
-  std::cout << "X-Metal Host Telemetry (" << info.version << " / " << info.build_config << ")\n"
+  std::cout << "Xello Host Telemetry (" << info.version << " / " << info.build_config << ")\n"
             << "  CPU Brand:      " << host.CpuBrandView() << "\n"
             << "  Physical CPUs:  " << host.physical_cpu_count << "\n"
             << "  Perf Tiers:     " << host.perf_level_count << "\n"
@@ -253,42 +253,42 @@ void PrintHostInfo() {
             << " MetalFX4=" << (gpu.supports_metalfx4 ? 1 : 0) << "\n"
             << "  Modules (" << info.module_count << "):";
 
-  for (const std::string_view name : xmetal::runtime::Emulator::LinkedModules()) {
+  for (const std::string_view name : xello::runtime::Emulator::LinkedModules()) {
     std::cout << ' ' << name;
   }
-  std::cout << " xmetal-bridge\n";
+  std::cout << " xello-bridge\n";
 }
 
 void PrintUsage() {
   std::cout
       << "Usage:\n"
-      << "  xmetal-cli --version | --host-info | --help\n"
-      << "  xmetal-cli vfs-dump <path>\n"
-      << "  xmetal-cli run [--gpu=null|metal4] [--audio=null|auhal] [--input=null|gamecontroller]\n"
+      << "  xello-cli --version | --host-info | --help\n"
+      << "  xello-cli vfs-dump <path>\n"
+      << "  xello-cli run [--gpu=null|metal4] [--audio=null|auhal] [--input=null|gamecontroller]\n"
       << "             [--timeout-ms N] [--capture-frame=<N>] [--capture-output=<path>]\n"
       << "             [--dlc-dir <dir>] [--system-update-dir <dir>] [--report-json <path>]\n"
       << "             <path>\n"
-      << "  xmetal-cli run-ppc [--bench matrix|sha256|lockfree|all] [--threads 6]\n"
+      << "  xello-cli run-ppc [--bench matrix|sha256|lockfree|all] [--threads 6]\n"
       << "             [--duration-ms 1500]\n"
-      << "  xmetal-cli --benchmark-aot=<tier1|tier2> [--bench-batches 7000]\n"
-      << "  xmetal-cli --games-dir <dir> "
+      << "  xello-cli --benchmark-aot=<tier1|tier2> [--bench-batches 7000]\n"
+      << "  xello-cli --games-dir <dir> "
          "--stage=<vfs-xex|ppc-scan|kernel-boot|shader-sweep|frame-capture|audio-soak|"
          "gpu-accuracy|full-soak|playtest>\n"
       << "             [--smoke|--full] [--gpu=null|metal4] [--audio=null|auhal]\n"
       << "             [--input=null|gamecontroller] [--timeout-ms 1500]\n"
       << "             [--capture-frame=<N>] [--report-json <path>] [--baseline-dir <dir>]\n"
-      << "  xmetal-cli --stage=playtest (--title=<path> | --games-dir=<dir>)\n"
+      << "  xello-cli --stage=playtest (--title=<path> | --games-dir=<dir>)\n"
       << "             [--playtest-script=<path.toml>] "
          "[--playtest-ref-spec=<path.reference.toml>]\n"
       << "             [--playtest-out=<dir>] [--playtest-golden-dir=<dir>]\n"
       << "             [--playtest-max-ms=8000] [--playtest-gpu=metal4|null]\n"
       << "             [--playtest-capture-gputrace-on-error] [--smoke|--full]\n"
       << "             [--report-json <path>]\n"
-      << "  xmetal-cli --system-update-dir <dir> "
+      << "  xello-cli --system-update-dir <dir> "
          "--stage=<vfs-xex|ppc-scan|kernel-boot|shader-sweep|frame-capture|audio-soak|"
          "gpu-accuracy|full-soak|playtest>\n"
       << "             [--smoke|--full] [--report-json <path>] [--baseline-dir <dir>]\n"
-      << "\nCVar overrides (CLI > Env XMETAL_* > TOML > Default):\n"
+      << "\nCVar overrides (CLI > Env XELLO_* > TOML > Default):\n"
       << "  --general.log_level=<trace|debug|info|warn|error|off>\n"
       << "  --memory.protect_zero=<true|false>\n"
       << "  --memory.scribble_heap=<true|false>\n"
@@ -313,15 +313,15 @@ void PrintUsage() {
 }
 
 int RunVfsDump(const fs::path& target_path) {
-  XMETAL_SIGNPOST_SCOPE(xmetal::base::LogCategory::kVfs, "cli_vfs_dump");
+  XELLO_SIGNPOST_SCOPE(xello::base::LogCategory::kVfs, "cli_vfs_dump");
 
-  xmetal::vfs::VirtualFileSystem vfs;
-  const xmetal::vfs::AutoMountResult mount =
-      vfs.AutoMountPackage(target_path, xmetal::vfs::kCdromDevicePath,
+  xello::vfs::VirtualFileSystem vfs;
+  const xello::vfs::AutoMountResult mount =
+      vfs.AutoMountPackage(target_path, xello::vfs::kCdromDevicePath,
                            /*host_dir_read_only=*/true);
-  if (mount.status != xmetal::vfs::VfsStatus::kSuccess || mount.device == nullptr) {
+  if (mount.status != xello::vfs::VfsStatus::kSuccess || mount.device == nullptr) {
     std::cerr << "vfs-dump: failed to mount '" << target_path.string() << "' ("
-              << xmetal::vfs::ToString(mount.status) << ")\n";
+              << xello::vfs::ToString(mount.status) << ")\n";
     return 1;
   }
 
@@ -334,20 +334,20 @@ int RunVfsDump(const fs::path& target_path) {
             << "Device:     " << mount.device->DeviceName() << "\n"
             << "Format:     " << mount.format_name << "\n";
 
-  if (const auto* disc = dynamic_cast<const xmetal::vfs::DiscImageDevice*>(mount.device)) {
+  if (const auto* disc = dynamic_cast<const xello::vfs::DiscImageDevice*>(mount.device)) {
     std::cout << "Partition:  " << Hex64(disc->partition_offset()) << "\n"
               << "Image Size: " << disc->image_size() << " bytes\n";
   } else if (const auto* stfs =
-                 dynamic_cast<const xmetal::vfs::StfsContainerDevice*>(mount.device)) {
+                 dynamic_cast<const xello::vfs::StfsContainerDevice*>(mount.device)) {
     const auto& hdr = stfs->header_info();
-    std::cout << "STFS Magic: " << xmetal::vfs::ToString(hdr.magic) << "\n"
+    std::cout << "STFS Magic: " << xello::vfs::ToString(hdr.magic) << "\n"
               << "Title ID:   " << Hex32(hdr.title_id) << "\n"
               << "Display:    " << hdr.display_name << "\n"
               << "Blocks:     " << hdr.total_allocated_blocks << " allocated\n";
   } else if (const auto* svod =
-                 dynamic_cast<const xmetal::vfs::XContentContainerDevice*>(mount.device)) {
+                 dynamic_cast<const xello::vfs::XContentContainerDevice*>(mount.device)) {
     const auto& hdr = svod->header_info();
-    std::cout << "SVOD Magic: " << xmetal::vfs::ToString(hdr.magic) << "\n"
+    std::cout << "SVOD Magic: " << xello::vfs::ToString(hdr.magic) << "\n"
               << "Title ID:   " << Hex32(hdr.title_id) << "\n"
               << "Display:    " << hdr.display_name << "\n"
               << "Logical:    " << svod->total_logical_bytes() << " bytes\n";
@@ -356,8 +356,8 @@ int RunVfsDump(const fs::path& target_path) {
   std::cout << "Entries:    " << file_count << " files, " << dir_count << " directories\n\n";
   mount.device->DumpTree(std::cout);
 
-  XMETAL_LOG_INFO(xmetal::base::LogCategory::kVfs, "vfs-dump '{}' format='{}' files={} dirs={}",
-                  target_path.filename().string(), mount.format_name, file_count, dir_count);
+  XELLO_LOG_INFO(xello::base::LogCategory::kVfs, "vfs-dump '{}' format='{}' files={} dirs={}",
+                 target_path.filename().string(), mount.format_name, file_count, dir_count);
   return 0;
 }
 
@@ -526,13 +526,13 @@ struct DlcPackageRecord {
   return os.str();
 }
 
-void PopulateXexTelemetry(const xmetal::kernel::XexModule* mod,
-                          const xmetal::kernel::XexLoadResult& res,
-                          const xmetal::kernel::ImportResolutionReport* imp_report,
+void PopulateXexTelemetry(const xello::kernel::XexModule* mod,
+                          const xello::kernel::XexLoadResult& res,
+                          const xello::kernel::ImportResolutionReport* imp_report,
                           XexTelemetryRecord* out) {
-  out->status = std::string(xmetal::kernel::ToString(res.status));
+  out->status = std::string(xello::kernel::ToString(res.status));
   out->error_detail = res.error_detail;
-  out->key_used = std::string(xmetal::kernel::ToString(res.key_used));
+  out->key_used = std::string(xello::kernel::ToString(res.key_used));
   out->headers_parsed = res.headers_parsed;
   out->image_loaded = res.image_loaded;
   out->load_ms = res.parse_ms;
@@ -554,8 +554,8 @@ void PopulateXexTelemetry(const xmetal::kernel::XexModule* mod,
   out->image_size = mod->image_size();
   out->mapped_size = mod->mapped_size();
   out->default_stack_size = hdr.default_stack_size;
-  out->encryption = std::string(xmetal::kernel::ToString(hdr.file_format.encryption_type));
-  out->compression = std::string(xmetal::kernel::ToString(hdr.file_format.compression_type));
+  out->encryption = std::string(xello::kernel::ToString(hdr.file_format.encryption_type));
+  out->compression = std::string(xello::kernel::ToString(hdr.file_format.compression_type));
   out->tls_slots = hdr.tls_info ? hdr.tls_info->slot_count : 0U;
   out->section_count = mod->sections().size();
   out->pdata_function_count = mod->pdata_functions().size();
@@ -568,12 +568,12 @@ void PopulateXexTelemetry(const xmetal::kernel::XexModule* mod,
 
   if (res.image_loaded) {
     for (const auto& imp : mod->imports()) {
-      ++out->imports_by_library[xmetal::kernel::ExportResolver::NormalizeLibraryName(
+      ++out->imports_by_library[xello::kernel::ExportResolver::NormalizeLibraryName(
           imp.library_name)];
     }
   } else {
     for (const auto& lib : hdr.import_libraries.libraries) {
-      out->imports_by_library[xmetal::kernel::ExportResolver::NormalizeLibraryName(lib.name)] +=
+      out->imports_by_library[xello::kernel::ExportResolver::NormalizeLibraryName(lib.name)] +=
           lib.records.size();
     }
   }
@@ -686,9 +686,9 @@ void PopulateXexTelemetry(const xmetal::kernel::XexModule* mod,
 int RunGamesDirHarness(const fs::path& games_dir, bool full_mode,
                        const std::optional<fs::path>& report_json,
                        const std::optional<fs::path>& baseline_dir,
-                       const xmetal::memory::MemoryConfig& mem_config,
-                       const xmetal::kernel::XexKeyRing& key_ring) {
-  XMETAL_SIGNPOST_SCOPE(xmetal::base::LogCategory::kRuntime, "cli_games_vfs_xex");
+                       const xello::memory::MemoryConfig& mem_config,
+                       const xello::kernel::XexKeyRing& key_ring) {
+  XELLO_SIGNPOST_SCOPE(xello::base::LogCategory::kRuntime, "cli_games_vfs_xex");
 
   std::error_code ec;
   if (!fs::is_directory(games_dir, ec)) {
@@ -708,7 +708,7 @@ int RunGamesDirHarness(const fs::path& games_dir, bool full_mode,
       continue;
     }
     if (entry.is_regular_file(ec)) {
-      if (xmetal::vfs::DetectPackageFormat(p) != xmetal::vfs::PackageFormat::kUnknown) {
+      if (xello::vfs::DetectPackageFormat(p) != xello::vfs::PackageFormat::kUnknown) {
         candidates.push_back(p);
       }
     } else if (entry.is_directory(ec)) {
@@ -740,7 +740,7 @@ int RunGamesDirHarness(const fs::path& games_dir, bool full_mode,
       if (rel_ec || HasHiddenPathComponent(rel)) {
         continue;
       }
-      if (xmetal::vfs::DetectPackageFormat(p) == xmetal::vfs::PackageFormat::kStfs) {
+      if (xello::vfs::DetectPackageFormat(p) == xello::vfs::PackageFormat::kStfs) {
         dlc_files.push_back(p);
       }
     }
@@ -757,7 +757,7 @@ int RunGamesDirHarness(const fs::path& games_dir, bool full_mode,
     return 0;
   }
 
-  xmetal::memory::Memory memory;
+  xello::memory::Memory memory;
   if (!memory.Initialize(mem_config)) {
     std::cerr << "games-dir: failed to initialize 512 MiB UMA guest memory\n";
     return 1;
@@ -769,7 +769,7 @@ int RunGamesDirHarness(const fs::path& games_dir, bool full_mode,
   dlc_records.reserve(dlc_files.size());
   bool any_failure = false;
 
-  std::cout << "X-Metal Phase 1 Compatibility Harness (stage=vfs-xex, mode="
+  std::cout << "Xello Phase 1 Compatibility Harness (stage=vfs-xex, mode="
             << (full_mode ? "full" : "smoke") << ", titles=" << candidates.size()
             << ", dlc=" << dlc_files.size() << ")\n";
 
@@ -778,15 +778,15 @@ int RunGamesDirHarness(const fs::path& games_dir, bool full_mode,
     GameHarnessRecord rec{};
     rec.filename = item.filename().string();
 
-    xmetal::vfs::VirtualFileSystem vfs;
-    const xmetal::vfs::AutoMountResult mount =
-        vfs.AutoMountPackage(item, xmetal::vfs::kCdromDevicePath, /*host_dir_read_only=*/true);
+    xello::vfs::VirtualFileSystem vfs;
+    const xello::vfs::AutoMountResult mount =
+        vfs.AutoMountPackage(item, xello::vfs::kCdromDevicePath, /*host_dir_read_only=*/true);
     const auto t_mount = std::chrono::steady_clock::now();
     rec.mount_ms = std::chrono::duration<double, std::milli>(t_mount - t0).count();
 
-    if (mount.status != xmetal::vfs::VfsStatus::kSuccess || mount.device == nullptr) {
+    if (mount.status != xello::vfs::VfsStatus::kSuccess || mount.device == nullptr) {
       rec.mount_ok = false;
-      rec.mount_error = std::string(xmetal::vfs::ToString(mount.status));
+      rec.mount_error = std::string(xello::vfs::ToString(mount.status));
       rec.total_ms = rec.mount_ms;
       any_failure = true;
       records.push_back(std::move(rec));
@@ -795,7 +795,7 @@ int RunGamesDirHarness(const fs::path& games_dir, bool full_mode,
 
     rec.mount_ok = true;
     rec.package_format = mount.format_name;
-    if (const auto* disc = dynamic_cast<const xmetal::vfs::DiscImageDevice*>(mount.device)) {
+    if (const auto* disc = dynamic_cast<const xello::vfs::DiscImageDevice*>(mount.device)) {
       rec.has_partition_offset = true;
       rec.partition_offset = disc->partition_offset();
     }
@@ -808,23 +808,23 @@ int RunGamesDirHarness(const fs::path& games_dir, bool full_mode,
       rec.xex.error_detail = "No default.xex found in mounted package";
       any_failure = true;
     } else {
-      xmetal::kernel::ExportResolver resolver;
+      xello::kernel::ExportResolver resolver;
       resolver.RegisterDefaultPhase1Metadata();
-      xmetal::kernel::ModuleManager mod_mgr(&memory, &resolver);
+      xello::kernel::ModuleManager mod_mgr(&memory, &resolver);
 
-      xmetal::kernel::XexLoadResult load_res{};
-      xmetal::kernel::XexModule* mod =
+      xello::kernel::XexLoadResult load_res{};
+      xello::kernel::XexModule* mod =
           mod_mgr.LoadModuleFromVfs(rec.xex_vfs_path, vfs, key_ring, &load_res);
 
-      std::optional<xmetal::kernel::ImportResolutionReport> imp_report;
+      std::optional<xello::kernel::ImportResolutionReport> imp_report;
       if (mod != nullptr && mod->is_loaded()) {
         imp_report = mod_mgr.ResolveImports(*mod, &vfs, &key_ring);
       }
 
       PopulateXexTelemetry(mod, load_res, imp_report ? &(*imp_report) : nullptr, &rec.xex);
 
-      if (load_res.status != xmetal::kernel::XexLoadStatus::kSuccess &&
-          load_res.status != xmetal::kernel::XexLoadStatus::kMissingRetailKey) {
+      if (load_res.status != xello::kernel::XexLoadStatus::kSuccess &&
+          load_res.status != xello::kernel::XexLoadStatus::kMissingRetailKey) {
         any_failure = true;
       }
 
@@ -853,11 +853,11 @@ int RunGamesDirHarness(const fs::path& games_dir, bool full_mode,
               << ")"
               << " | total=" << std::fixed << std::setprecision(1) << rec.total_ms << " ms\n";
 
-    XMETAL_LOG_INFO(xmetal::base::LogCategory::kKernel,
-                    "vfs-xex title='{}' format='{}' title_id={:08X} status={} pdata={} imports={} "
-                    "total_ms={:.2f}",
-                    rec.filename, rec.package_format, rec.xex.title_id, rec.xex.status,
-                    rec.xex.pdata_function_count, rec.xex.import_entry_count, rec.total_ms);
+    XELLO_LOG_INFO(xello::base::LogCategory::kKernel,
+                   "vfs-xex title='{}' format='{}' title_id={:08X} status={} pdata={} imports={} "
+                   "total_ms={:.2f}",
+                   rec.filename, rec.package_format, rec.xex.title_id, rec.xex.status,
+                   rec.xex.pdata_function_count, rec.xex.import_entry_count, rec.total_ms);
 
     if (baseline_dir.has_value()) {
       const std::string title_folder =
@@ -884,22 +884,21 @@ int RunGamesDirHarness(const fs::path& games_dir, bool full_mode,
       drec.filename = dlc_path.filename().string();
       drec.expected_title_id = ExtractExpectedDlcTitleId(dlc_path, *dlc_dir);
 
-      xmetal::vfs::VirtualFileSystem vfs;
-      const xmetal::vfs::AutoMountResult mount =
-          vfs.AutoMountPackage(dlc_path, xmetal::vfs::kContentDevicePath,
+      xello::vfs::VirtualFileSystem vfs;
+      const xello::vfs::AutoMountResult mount =
+          vfs.AutoMountPackage(dlc_path, xello::vfs::kContentDevicePath,
                                /*host_dir_read_only=*/true);
       const auto t1 = std::chrono::steady_clock::now();
       drec.mount_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
-      if (mount.status != xmetal::vfs::VfsStatus::kSuccess || mount.device == nullptr) {
+      if (mount.status != xello::vfs::VfsStatus::kSuccess || mount.device == nullptr) {
         drec.mount_ok = false;
-        drec.error = std::string(xmetal::vfs::ToString(mount.status));
+        drec.error = std::string(xello::vfs::ToString(mount.status));
         any_failure = true;
       } else {
         drec.mount_ok = true;
         drec.format = mount.format_name;
-        if (const auto* stfs =
-                dynamic_cast<const xmetal::vfs::StfsContainerDevice*>(mount.device)) {
+        if (const auto* stfs = dynamic_cast<const xello::vfs::StfsContainerDevice*>(mount.device)) {
           drec.title_id = stfs->header_info().title_id;
           drec.display_name = stfs->header_info().display_name;
           drec.allocated_blocks = stfs->header_info().total_allocated_blocks;
@@ -925,10 +924,10 @@ int RunGamesDirHarness(const fs::path& games_dir, bool full_mode,
       std::cout << " | files=" << drec.file_count << " dirs=" << drec.dir_count << " | "
                 << std::fixed << std::setprecision(1) << drec.mount_ms << " ms\n";
 
-      XMETAL_LOG_INFO(xmetal::base::LogCategory::kVfs,
-                      "vfs-xex dlc='{}' format='{}' title_id={:08X} match={} files={} ok={}",
-                      drec.relative_path, drec.format, drec.title_id, drec.title_id_matches,
-                      drec.file_count, drec.mount_ok);
+      XELLO_LOG_INFO(xello::base::LogCategory::kVfs,
+                     "vfs-xex dlc='{}' format='{}' title_id={:08X} match={} files={} ok={}",
+                     drec.relative_path, drec.format, drec.title_id, drec.title_id_matches,
+                     drec.file_count, drec.mount_ok);
       dlc_records.push_back(std::move(drec));
     }
 
@@ -991,9 +990,9 @@ int RunGamesDirHarness(const fs::path& games_dir, bool full_mode,
 int RunSystemUpdateHarness(const fs::path& update_dir, bool full_mode,
                            const std::optional<fs::path>& report_json,
                            const std::optional<fs::path>& baseline_dir,
-                           const xmetal::memory::MemoryConfig& mem_config,
-                           const xmetal::kernel::XexKeyRing& key_ring) {
-  XMETAL_SIGNPOST_SCOPE(xmetal::base::LogCategory::kRuntime, "cli_sysupdate_vfs_xex");
+                           const xello::memory::MemoryConfig& mem_config,
+                           const xello::kernel::XexKeyRing& key_ring) {
+  XELLO_SIGNPOST_SCOPE(xello::base::LogCategory::kRuntime, "cli_sysupdate_vfs_xex");
 
   std::error_code ec;
   if (!fs::is_directory(update_dir, ec)) {
@@ -1018,7 +1017,7 @@ int RunSystemUpdateHarness(const fs::path& update_dir, bool full_mode,
     const std::string lower = ToLowerAscii(fname);
     if (lower.ends_with(".xex") || lower.ends_with(".lex")) {
       xex_files.push_back(p);
-    } else if (xmetal::vfs::DetectPackageFormat(p) == xmetal::vfs::PackageFormat::kStfs) {
+    } else if (xello::vfs::DetectPackageFormat(p) == xello::vfs::PackageFormat::kStfs) {
       stfs_files.push_back(p);
     }
   }
@@ -1063,7 +1062,7 @@ int RunSystemUpdateHarness(const fs::path& update_dir, bool full_mode,
     }
   }
 
-  xmetal::memory::Memory memory;
+  xello::memory::Memory memory;
   if (!memory.Initialize(mem_config)) {
     std::cerr << "system-update-dir: failed to initialize 512 MiB UMA guest memory\n";
     return 1;
@@ -1075,7 +1074,7 @@ int RunSystemUpdateHarness(const fs::path& update_dir, bool full_mode,
   xex_records.reserve(selected_xex.size());
   bool any_failure = false;
 
-  std::cout << "X-Metal SystemUpdate Validation (stage=vfs-xex, mode="
+  std::cout << "Xello SystemUpdate Validation (stage=vfs-xex, mode="
             << (full_mode ? "full" : "smoke") << ", stfs=" << stfs_files.size()
             << ", xex=" << selected_xex.size() << "/" << xex_files.size() << ")\n";
 
@@ -1085,20 +1084,20 @@ int RunSystemUpdateHarness(const fs::path& update_dir, bool full_mode,
     StfsPackageRecord rec{};
     rec.filename = p.filename().string();
 
-    xmetal::vfs::VirtualFileSystem vfs;
-    const xmetal::vfs::AutoMountResult mount =
-        vfs.AutoMountPackage(p, xmetal::vfs::kContentDevicePath, /*host_dir_read_only=*/true);
+    xello::vfs::VirtualFileSystem vfs;
+    const xello::vfs::AutoMountResult mount =
+        vfs.AutoMountPackage(p, xello::vfs::kContentDevicePath, /*host_dir_read_only=*/true);
     const auto t1 = std::chrono::steady_clock::now();
     rec.mount_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
-    if (mount.status != xmetal::vfs::VfsStatus::kSuccess || mount.device == nullptr) {
+    if (mount.status != xello::vfs::VfsStatus::kSuccess || mount.device == nullptr) {
       rec.mount_ok = false;
-      rec.error = std::string(xmetal::vfs::ToString(mount.status));
+      rec.error = std::string(xello::vfs::ToString(mount.status));
       any_failure = true;
     } else {
       rec.mount_ok = true;
       rec.format = mount.format_name;
-      if (const auto* stfs = dynamic_cast<const xmetal::vfs::StfsContainerDevice*>(mount.device)) {
+      if (const auto* stfs = dynamic_cast<const xello::vfs::StfsContainerDevice*>(mount.device)) {
         rec.title_id = stfs->header_info().title_id;
         rec.display_name = stfs->header_info().display_name;
         rec.allocated_blocks = stfs->header_info().total_allocated_blocks;
@@ -1111,22 +1110,22 @@ int RunSystemUpdateHarness(const fs::path& update_dir, bool full_mode,
               << " dirs=" << rec.dir_count << " | " << std::fixed << std::setprecision(1)
               << rec.mount_ms << " ms\n";
 
-    XMETAL_LOG_INFO(xmetal::base::LogCategory::kVfs,
-                    "sysupdate stfs='{}' format='{}' title_id={:08X} files={} ok={}", rec.filename,
-                    rec.format, rec.title_id, rec.file_count, rec.mount_ok);
+    XELLO_LOG_INFO(xello::base::LogCategory::kVfs,
+                   "sysupdate stfs='{}' format='{}' title_id={:08X} files={} ok={}", rec.filename,
+                   rec.format, rec.title_id, rec.file_count, rec.mount_ok);
     stfs_records.push_back(std::move(rec));
   }
 
   // 2. Validate retail system .xex / .lex executables & DLLs.
-  xmetal::kernel::ExportResolver resolver;
+  xello::kernel::ExportResolver resolver;
   resolver.RegisterDefaultPhase1Metadata();
 
   for (const fs::path& p : selected_xex) {
-    xmetal::kernel::ModuleManager mod_mgr(&memory, &resolver);
-    xmetal::kernel::XexLoadResult res{};
-    xmetal::kernel::XexModule* mod = mod_mgr.LoadModuleFromHostFile(p, key_ring, &res);
+    xello::kernel::ModuleManager mod_mgr(&memory, &resolver);
+    xello::kernel::XexLoadResult res{};
+    xello::kernel::XexModule* mod = mod_mgr.LoadModuleFromHostFile(p, key_ring, &res);
 
-    std::optional<xmetal::kernel::ImportResolutionReport> imp_report;
+    std::optional<xello::kernel::ImportResolutionReport> imp_report;
     if (mod != nullptr && mod->is_loaded()) {
       imp_report = mod_mgr.ResolveImports(*mod, nullptr, &key_ring);
     }
@@ -1135,8 +1134,8 @@ int RunSystemUpdateHarness(const fs::path& update_dir, bool full_mode,
     xrec.name = p.filename().string();
     PopulateXexTelemetry(mod, res, imp_report ? &(*imp_report) : nullptr, &xrec);
 
-    if (res.status != xmetal::kernel::XexLoadStatus::kSuccess &&
-        res.status != xmetal::kernel::XexLoadStatus::kMissingRetailKey) {
+    if (res.status != xello::kernel::XexLoadStatus::kSuccess &&
+        res.status != xello::kernel::XexLoadStatus::kMissingRetailKey) {
       any_failure = true;
     }
 
@@ -1148,10 +1147,10 @@ int RunSystemUpdateHarness(const fs::path& update_dir, bool full_mode,
               << " | exports=" << xrec.export_count << " | res=" << xrec.resource_count << " | "
               << std::fixed << std::setprecision(1) << xrec.load_ms << " ms\n";
 
-    XMETAL_LOG_INFO(xmetal::base::LogCategory::kKernel,
-                    "sysupdate xex='{}' status={} dll={} pdata={} imports={} exports={} ms={:.2f}",
-                    xrec.name, xrec.status, xrec.is_dll, xrec.pdata_function_count,
-                    xrec.import_entry_count, xrec.export_count, xrec.load_ms);
+    XELLO_LOG_INFO(xello::base::LogCategory::kKernel,
+                   "sysupdate xex='{}' status={} dll={} pdata={} imports={} exports={} ms={:.2f}",
+                   xrec.name, xrec.status, xrec.is_dll, xrec.pdata_function_count,
+                   xrec.import_entry_count, xrec.export_count, xrec.load_ms);
 
     mod_mgr.UnloadAll();
     xex_records.push_back(std::move(xrec));
@@ -1282,8 +1281,8 @@ constexpr std::uint32_t EncVx128P6Unary(std::uint32_t vd, std::uint32_t uimm5, s
 
 }  // namespace ppc_asm
 
-[[nodiscard]] bool CompilePpcKernel(xmetal::memory::Memory& memory,
-                                    xmetal::cpu::a64::A64Backend& backend, std::uint32_t start_pc,
+[[nodiscard]] bool CompilePpcKernel(xello::memory::Memory& memory,
+                                    xello::cpu::a64::A64Backend& backend, std::uint32_t start_pc,
                                     std::span<const std::uint32_t> insns, std::string_view name,
                                     double* compile_us_out, std::string* error_out) {
   const auto byte_len = static_cast<std::uint32_t>(insns.size() * 4U);
@@ -1292,11 +1291,11 @@ constexpr std::uint32_t EncVx128P6Unary(std::uint32_t vd, std::uint32_t uimm5, s
   }
 
   const auto t0 = std::chrono::steady_clock::now();
-  xmetal::cpu::hir::HIRBuilder builder;
-  xmetal::cpu::ppc::PpcFrontendOptions fopts{};
+  xello::cpu::hir::HIRBuilder builder;
+  xello::cpu::ppc::PpcFrontendOptions fopts{};
   fopts.optimize = true;
   fopts.validate_hir = true;
-  const auto tr = xmetal::cpu::ppc::PpcFrontend::TranslateFunction(
+  const auto tr = xello::cpu::ppc::PpcFrontend::TranslateFunction(
       memory, start_pc, start_pc + byte_len, builder, fopts);
   if (!tr.ok || !tr.unimplemented_opcodes.empty()) {
     if (error_out != nullptr) {
@@ -1320,8 +1319,8 @@ constexpr std::uint32_t EncVx128P6Unary(std::uint32_t vd, std::uint32_t uimm5, s
 }
 
 int RunPpcBenchmarks(const std::string& bench_name, std::uint32_t thread_count,
-                     std::uint32_t duration_ms, const xmetal::memory::MemoryConfig& mem_config) {
-  XMETAL_SIGNPOST_SCOPE(xmetal::base::LogCategory::kJit, "cli_run_ppc");
+                     std::uint32_t duration_ms, const xello::memory::MemoryConfig& mem_config) {
+  XELLO_SIGNPOST_SCOPE(xello::base::LogCategory::kJit, "cli_run_ppc");
 
   const std::string bench = ToLowerAscii(bench_name);
   const bool run_matrix = (bench == "all" || bench == "matrix");
@@ -1342,18 +1341,18 @@ int RunPpcBenchmarks(const std::string& bench_name, std::uint32_t thread_count,
   const double target_ms_per_bench =
       static_cast<double>(duration_ms) / static_cast<double>(active_benches);
 
-  xmetal::memory::Memory memory;
+  xello::memory::Memory memory;
   if (!memory.Initialize(mem_config)) {
     std::cerr << "run-ppc: failed to initialize 512 MiB UMA guest memory\n";
     return 1;
   }
-  if (!memory.AllocateAt(0x82000000U, 0x00100000U, xmetal::memory::PageAccess::kExecuteReadWrite)) {
+  if (!memory.AllocateAt(0x82000000U, 0x00100000U, xello::memory::PageAccess::kExecuteReadWrite)) {
     std::cerr << "run-ppc: failed to allocate guest code region 0x82000000\n";
     return 1;
   }
 
-  xmetal::cpu::a64::A64Backend backend;
-  xmetal::cpu::a64::A64BackendConfig bcfg{};
+  xello::cpu::a64::A64Backend backend;
+  xello::cpu::a64::A64BackendConfig bcfg{};
   bcfg.code_cache_size = 16ULL * 1024ULL * 1024ULL;
   bcfg.run_hir_passes_if_needed = false;
   if (!backend.Initialize(&memory, bcfg)) {
@@ -1362,7 +1361,7 @@ int RunPpcBenchmarks(const std::string& bench_name, std::uint32_t thread_count,
   }
 
   const auto& feats = backend.features();
-  std::cout << "X-Metal Phase 2 PPC64/VMX128 Native MAP_JIT Benchmark Suite\n"
+  std::cout << "Xello Phase 2 PPC64/VMX128 Native MAP_JIT Benchmark Suite\n"
             << "  Bench:    " << bench << " | Threads: " << thread_count
             << " | Target: " << duration_ms << " ms\n"
             << "  Host ISA: LSE=" << (feats.feat_lse ? 1 : 0)
@@ -1430,8 +1429,8 @@ int RunPpcBenchmarks(const std::string& bench_name, std::uint32_t thread_count,
     } else {
       const std::uint32_t buf_bytes = ((0x200U + total_verts * 32U) + 0xFFFFU) & ~0xFFFFU;
       const std::uint32_t data =
-          memory.AllocatePhysical(buf_bytes, 0x10000U, xmetal::memory::PageAccess::kReadWrite,
-                                  xmetal::memory::PhysicalMirror::kMirror64K);
+          memory.AllocatePhysical(buf_bytes, 0x10000U, xello::memory::PageAccess::kReadWrite,
+                                  xello::memory::PhysicalMirror::kMirror64K);
       const std::uint32_t m0_addr = data;
       const std::uint32_t m1_addr = data + 0x40U;
       const std::uint32_t in_addr = data + 0x100U;
@@ -1469,7 +1468,7 @@ int RunPpcBenchmarks(const std::string& bench_name, std::uint32_t thread_count,
       workers.reserve(thread_count);
       for (std::uint32_t tid = 0U; tid < thread_count; ++tid) {
         workers.emplace_back([&, tid]() {
-          alignas(128) xmetal::cpu::ppc::PPCContext ctx{};
+          alignas(128) xello::cpu::ppc::PPCContext ctx{};
           for (std::size_t lane = 0U; lane < 4U; ++lane) {
             ctx.v[90].f32[lane] = 0.75F;
             ctx.v[91].f32[lane] = 0.25F;
@@ -1674,8 +1673,8 @@ int RunPpcBenchmarks(const std::string& bench_name, std::uint32_t thread_count,
       const std::uint32_t stride = 0x200U;
       const std::uint32_t alloc_sz = ((0x200U + thread_count * stride) + 0xFFFFU) & ~0xFFFFU;
       const std::uint32_t buf =
-          memory.AllocatePhysical(alloc_sz, 0x10000U, xmetal::memory::PageAccess::kReadWrite,
-                                  xmetal::memory::PhysicalMirror::kMirror64K);
+          memory.AllocatePhysical(alloc_sz, 0x10000U, xello::memory::PageAccess::kReadWrite,
+                                  xello::memory::PhysicalMirror::kMirror64K);
       const std::uint32_t k_addr = buf;
       for (std::uint32_t i = 0U; i < 64U; ++i) {
         memory.Write<std::uint32_t>(k_addr + i * 4U, k_tbl[i]);
@@ -1700,7 +1699,7 @@ int RunPpcBenchmarks(const std::string& bench_name, std::uint32_t thread_count,
           memory.Write<std::uint32_t>(w_addr + 0U, 0x61626380U);  // "abc" + 0x80
           memory.Write<std::uint32_t>(w_addr + 60U, 24U);         // 24 bits
 
-          alignas(128) xmetal::cpu::ppc::PPCContext ctx{};
+          alignas(128) xello::cpu::ppc::PPCContext ctx{};
           std::uint64_t local_blocks = 0ULL;
           do {
             for (std::uint32_t i = 0U; i < 8U; ++i) {
@@ -1781,8 +1780,8 @@ int RunPpcBenchmarks(const std::string& bench_name, std::uint32_t thread_count,
     } else {
       const std::uint32_t alloc_sz = ((0x200U + round_ops * 4U) + 0xFFFFU) & ~0xFFFFU;
       const std::uint32_t buf =
-          memory.AllocatePhysical(alloc_sz, 0x10000U, xmetal::memory::PageAccess::kReadWrite,
-                                  xmetal::memory::PhysicalMirror::kMirror64K);
+          memory.AllocatePhysical(alloc_sz, 0x10000U, xello::memory::PageAccess::kReadWrite,
+                                  xello::memory::PhysicalMirror::kMirror64K);
       const std::uint32_t head_addr = buf;
       const std::uint32_t slots_addr = buf + 0x100U;
 
@@ -1801,7 +1800,7 @@ int RunPpcBenchmarks(const std::string& bench_name, std::uint32_t thread_count,
         workers.reserve(thread_count);
         for (std::uint32_t tid = 0U; tid < thread_count; ++tid) {
           workers.emplace_back([&, tid]() {
-            alignas(128) xmetal::cpu::ppc::PPCContext ctx{};
+            alignas(128) xello::cpu::ppc::PPCContext ctx{};
             ctx.r[3] = head_addr;
             ctx.r[4] = slots_addr;
             ctx.r[5] = tid;
@@ -1888,12 +1887,12 @@ struct PpcScanStats {
   std::size_t compile_errors = 0U;
   double scan_ms = 0.0;
   double avg_ms_per_func = 0.0;
-  xmetal::cpu::a64::CodeAuditReport audit{};
+  xello::cpu::a64::CodeAuditReport audit{};
   std::vector<std::string> sample_errors;
 };
 
-void AccumulateAudit(xmetal::cpu::a64::CodeAuditReport* dst,
-                     const xmetal::cpu::a64::CodeAuditReport& src) noexcept {
+void AccumulateAudit(xello::cpu::a64::CodeAuditReport* dst,
+                     const xello::cpu::a64::CodeAuditReport& src) noexcept {
   dst->total_instructions += src.total_instructions;
   dst->sme_instruction_count += src.sme_instruction_count;
   dst->x18_access_count += src.x18_access_count;
@@ -1908,11 +1907,11 @@ void AccumulateAudit(xmetal::cpu::a64::CodeAuditReport* dst,
   }
 }
 
-[[nodiscard]] PpcScanStats ScanModulePpcToA64(xmetal::memory::Memory& memory,
-                                              const xmetal::kernel::XexModule& mod,
+[[nodiscard]] PpcScanStats ScanModulePpcToA64(xello::memory::Memory& memory,
+                                              const xello::kernel::XexModule& mod,
                                               std::string_view module_label,
                                               std::size_t max_functions) {
-  XMETAL_SIGNPOST_SCOPE(xmetal::base::LogCategory::kJit, "cli_ppc_scan_module");
+  XELLO_SIGNPOST_SCOPE(xello::base::LogCategory::kJit, "cli_ppc_scan_module");
   PpcScanStats stats{};
   const auto& funcs = mod.pdata_functions();
   stats.pdata_total = funcs.size();
@@ -1921,8 +1920,8 @@ void AccumulateAudit(xmetal::cpu::a64::CodeAuditReport* dst,
   }
 
   // Determine indirection table bounds covering this module's guest code range.
-  std::uint32_t code_base = xmetal::cpu::a64::default_guest_code_base;
-  std::uint32_t code_size = xmetal::cpu::a64::default_guest_code_size;
+  std::uint32_t code_base = xello::cpu::a64::default_guest_code_base;
+  std::uint32_t code_size = xello::cpu::a64::default_guest_code_size;
   std::uint32_t min_addr = 0xFFFFFFFFU;
   std::uint32_t max_end = 0U;
   for (const auto& fn : funcs) {
@@ -1939,22 +1938,22 @@ void AccumulateAudit(xmetal::cpu::a64::CodeAuditReport* dst,
     code_size = static_cast<std::uint32_t>(std::max<std::uint64_t>(span, 0x00100000ULL));
   }
 
-  xmetal::cpu::a64::A64BackendConfig bcfg{};
-  bcfg.code_cache_size = xmetal::cpu::a64::max_jit_pool_bytes;  // Full 128 MiB pool per title!
+  xello::cpu::a64::A64BackendConfig bcfg{};
+  bcfg.code_cache_size = xello::cpu::a64::max_jit_pool_bytes;  // Full 128 MiB pool per title!
   bcfg.guest_code_base = code_base;
   bcfg.guest_code_size = code_size;
   bcfg.install_exception_handler = false;
   bcfg.run_hir_passes_if_needed = false;
 
-  xmetal::cpu::a64::A64Backend backend;
+  xello::cpu::a64::A64Backend backend;
   if (!backend.Initialize(&memory, bcfg)) {
     ++stats.compile_errors;
     stats.sample_errors.emplace_back("Failed to initialize 128 MiB A64Backend pool");
     return stats;
   }
 
-  xmetal::cpu::hir::HIRBuilder builder;
-  xmetal::cpu::ppc::PpcFrontendOptions fopts{};
+  xello::cpu::hir::HIRBuilder builder;
+  xello::cpu::ppc::PpcFrontendOptions fopts{};
   fopts.optimize = true;
   fopts.validate_hir = true;
 
@@ -1981,8 +1980,8 @@ void AccumulateAudit(xmetal::cpu::a64::CodeAuditReport* dst,
     }
 
     ++stats.functions_attempted;
-    const auto tr = xmetal::cpu::ppc::PpcFrontend::TranslateFunction(
-        memory, fn.begin_address, fn.end_address, builder, fopts);
+    const auto tr = xello::cpu::ppc::PpcFrontend::TranslateFunction(memory, fn.begin_address,
+                                                                    fn.end_address, builder, fopts);
     stats.ppc_instructions += tr.instruction_count;
     stats.hir_blocks += tr.block_count;
     stats.unimplemented_opcode_count += tr.unimplemented_opcodes.size();
@@ -2092,9 +2091,9 @@ struct GamePpcScanRecord {
 int RunGamesDirPpcScan(const fs::path& games_dir, bool full_mode,
                        const std::optional<fs::path>& report_json,
                        const std::optional<fs::path>& baseline_dir,
-                       const xmetal::memory::MemoryConfig& mem_config,
-                       const xmetal::kernel::XexKeyRing& key_ring) {
-  XMETAL_SIGNPOST_SCOPE(xmetal::base::LogCategory::kJit, "cli_games_ppc_scan");
+                       const xello::memory::MemoryConfig& mem_config,
+                       const xello::kernel::XexKeyRing& key_ring) {
+  XELLO_SIGNPOST_SCOPE(xello::base::LogCategory::kJit, "cli_games_ppc_scan");
 
   constexpr double k_max_avg_ms_per_func = 0.5;
   constexpr std::size_t k_smoke_max_funcs = 2000U;
@@ -2116,7 +2115,7 @@ int RunGamesDirPpcScan(const fs::path& games_dir, bool full_mode,
       continue;
     }
     if (entry.is_regular_file(ec)) {
-      if (xmetal::vfs::DetectPackageFormat(p) != xmetal::vfs::PackageFormat::kUnknown) {
+      if (xello::vfs::DetectPackageFormat(p) != xello::vfs::PackageFormat::kUnknown) {
         candidates.push_back(p);
       }
     } else if (entry.is_directory(ec) && !EqualsIgnoreCaseAscii(fname, "dlc") &&
@@ -2133,13 +2132,13 @@ int RunGamesDirPpcScan(const fs::path& games_dir, bool full_mode,
     return 0;
   }
 
-  xmetal::memory::Memory memory;
+  xello::memory::Memory memory;
   if (!memory.Initialize(mem_config)) {
     std::cerr << "games-dir: failed to initialize 512 MiB UMA guest memory\n";
     return 1;
   }
 
-  std::cout << "X-Metal Phase 2 PPC64->ARM64 JIT Sweep (stage=ppc-scan, mode="
+  std::cout << "Xello Phase 2 PPC64->ARM64 JIT Sweep (stage=ppc-scan, mode="
             << (full_mode ? "full" : "smoke") << ", titles=" << candidates.size() << ")\n";
 
   std::vector<GamePpcScanRecord> records;
@@ -2150,17 +2149,17 @@ int RunGamesDirPpcScan(const fs::path& games_dir, bool full_mode,
   std::uint64_t agg_ppc = 0ULL;
   std::uint64_t agg_bytes = 0ULL;
   double agg_ms = 0.0;
-  xmetal::cpu::a64::CodeAuditReport agg_audit{};
+  xello::cpu::a64::CodeAuditReport agg_audit{};
 
   for (const fs::path& item : candidates) {
     GamePpcScanRecord rec{};
     rec.filename = item.filename().string();
 
-    xmetal::vfs::VirtualFileSystem vfs;
+    xello::vfs::VirtualFileSystem vfs;
     const auto mount =
-        vfs.AutoMountPackage(item, xmetal::vfs::kCdromDevicePath, /*host_dir_read_only=*/true);
-    if (mount.status != xmetal::vfs::VfsStatus::kSuccess || mount.device == nullptr) {
-      rec.error = "mount failed: " + std::string(xmetal::vfs::ToString(mount.status));
+        vfs.AutoMountPackage(item, xello::vfs::kCdromDevicePath, /*host_dir_read_only=*/true);
+    if (mount.status != xello::vfs::VfsStatus::kSuccess || mount.device == nullptr) {
+      rec.error = "mount failed: " + std::string(xello::vfs::ToString(mount.status));
       any_failure = true;
       records.push_back(std::move(rec));
       continue;
@@ -2175,13 +2174,13 @@ int RunGamesDirPpcScan(const fs::path& games_dir, bool full_mode,
       continue;
     }
 
-    xmetal::kernel::ExportResolver resolver;
+    xello::kernel::ExportResolver resolver;
     resolver.RegisterDefaultPhase1Metadata();
-    xmetal::kernel::ModuleManager mod_mgr(&memory, &resolver);
-    xmetal::kernel::XexLoadResult load_res{};
-    xmetal::kernel::XexModule* mod = mod_mgr.LoadModuleFromVfs(xex_path, vfs, key_ring, &load_res);
+    xello::kernel::ModuleManager mod_mgr(&memory, &resolver);
+    xello::kernel::XexLoadResult load_res{};
+    xello::kernel::XexModule* mod = mod_mgr.LoadModuleFromVfs(xex_path, vfs, key_ring, &load_res);
     if (mod == nullptr || !mod->is_loaded()) {
-      rec.error = "XEX2 load failed: " + std::string(xmetal::kernel::ToString(load_res.status));
+      rec.error = "XEX2 load failed: " + std::string(xello::kernel::ToString(load_res.status));
       any_failure = true;
       mod_mgr.UnloadAll();
       records.push_back(std::move(rec));
@@ -2290,9 +2289,9 @@ int RunGamesDirPpcScan(const fs::path& games_dir, bool full_mode,
 int RunSystemUpdatePpcScan(const fs::path& update_dir, bool full_mode,
                            const std::optional<fs::path>& report_json,
                            const std::optional<fs::path>& baseline_dir,
-                           const xmetal::memory::MemoryConfig& mem_config,
-                           const xmetal::kernel::XexKeyRing& key_ring) {
-  XMETAL_SIGNPOST_SCOPE(xmetal::base::LogCategory::kJit, "cli_sysupdate_ppc_scan");
+                           const xello::memory::MemoryConfig& mem_config,
+                           const xello::kernel::XexKeyRing& key_ring) {
+  XELLO_SIGNPOST_SCOPE(xello::base::LogCategory::kJit, "cli_sysupdate_ppc_scan");
 
   constexpr double k_max_avg_ms_per_func = 0.5;
 
@@ -2338,13 +2337,13 @@ int RunSystemUpdatePpcScan(const fs::path& update_dir, bool full_mode,
     }
   }
 
-  xmetal::memory::Memory memory;
+  xello::memory::Memory memory;
   if (!memory.Initialize(mem_config)) {
     std::cerr << "system-update-dir: failed to initialize 512 MiB UMA guest memory\n";
     return 1;
   }
 
-  std::cout << "X-Metal SystemUpdate PPC64->ARM64 JIT Sweep (stage=ppc-scan, mode="
+  std::cout << "Xello SystemUpdate PPC64->ARM64 JIT Sweep (stage=ppc-scan, mode="
             << (full_mode ? "full" : "smoke") << ", executables=" << selected.size() << "/"
             << xex_files.size() << ")\n";
 
@@ -2358,23 +2357,23 @@ int RunSystemUpdatePpcScan(const fs::path& update_dir, bool full_mode,
   std::vector<SysXexPpcRecord> records;
   records.reserve(selected.size());
   bool any_failure = false;
-  xmetal::kernel::ExportResolver resolver;
+  xello::kernel::ExportResolver resolver;
   resolver.RegisterDefaultPhase1Metadata();
 
   std::uint64_t agg_funcs = 0ULL;
   std::uint64_t agg_ppc = 0ULL;
   double agg_ms = 0.0;
-  xmetal::cpu::a64::CodeAuditReport agg_audit{};
+  xello::cpu::a64::CodeAuditReport agg_audit{};
 
   for (const fs::path& p : selected) {
     SysXexPpcRecord rec{};
     rec.name = p.filename().string();
 
-    xmetal::kernel::ModuleManager mod_mgr(&memory, &resolver);
-    xmetal::kernel::XexLoadResult res{};
-    xmetal::kernel::XexModule* mod = mod_mgr.LoadModuleFromHostFile(p, key_ring, &res);
+    xello::kernel::ModuleManager mod_mgr(&memory, &resolver);
+    xello::kernel::XexLoadResult res{};
+    xello::kernel::XexModule* mod = mod_mgr.LoadModuleFromHostFile(p, key_ring, &res);
     if (mod == nullptr || !mod->is_loaded()) {
-      rec.error = "XEX2 load failed: " + std::string(xmetal::kernel::ToString(res.status));
+      rec.error = "XEX2 load failed: " + std::string(xello::kernel::ToString(res.status));
       any_failure = true;
       mod_mgr.UnloadAll();
       records.push_back(std::move(rec));
@@ -2469,7 +2468,7 @@ int RunSystemUpdatePpcScan(const fs::path& update_dir, bool full_mode,
   return any_failure ? 1 : 0;
 }
 
-[[nodiscard]] std::string SerializeBootReportJson(const xmetal::runtime::BootReport& report,
+[[nodiscard]] std::string SerializeBootReportJson(const xello::runtime::BootReport& report,
                                                   int indent_spaces) {
   const std::string pad(static_cast<std::size_t>(indent_spaces), ' ');
   const std::string pad2(static_cast<std::size_t>(indent_spaces + 2), ' ');
@@ -2526,7 +2525,7 @@ int RunSystemUpdatePpcScan(const fs::path& update_dir, bool full_mode,
   return os.str();
 }
 
-void PrintBootReportSummary(std::string_view label, const xmetal::runtime::BootReport& report) {
+void PrintBootReportSummary(std::string_view label, const xello::runtime::BootReport& report) {
   std::uint64_t total_unimpl_hits = 0ULL;
   for (const auto& stat : report.unimplemented_ordinals) {
     total_unimpl_hits += stat.hit_count;
@@ -2562,11 +2561,11 @@ void PrintBootReportSummary(std::string_view label, const xmetal::runtime::BootR
   std::cout << "\n";
 }
 
-[[nodiscard]] xmetal::runtime::GpuBackendKind ParseGpuBackend(std::string_view value) noexcept {
+[[nodiscard]] xello::runtime::GpuBackendKind ParseGpuBackend(std::string_view value) noexcept {
   if (EqualsIgnoreCaseAscii(value, "metal4") || EqualsIgnoreCaseAscii(value, "metal")) {
-    return xmetal::runtime::GpuBackendKind::kMetal4;
+    return xello::runtime::GpuBackendKind::kMetal4;
   }
-  return xmetal::runtime::GpuBackendKind::kNull;
+  return xello::runtime::GpuBackendKind::kNull;
 }
 
 [[nodiscard]] bool IsValidAudioBackendArg(std::string_view value) noexcept {
@@ -2579,34 +2578,34 @@ void PrintBootReportSummary(std::string_view label, const xmetal::runtime::BootR
          EqualsIgnoreCaseAscii(value, "hid");
 }
 
-[[nodiscard]] xmetal::runtime::AudioBackendKind ParseAudioBackend(std::string_view value) noexcept {
+[[nodiscard]] xello::runtime::AudioBackendKind ParseAudioBackend(std::string_view value) noexcept {
   if (EqualsIgnoreCaseAscii(value, "auhal") || EqualsIgnoreCaseAscii(value, "coreaudio")) {
-    return xmetal::runtime::AudioBackendKind::kAuhal;
+    return xello::runtime::AudioBackendKind::kAuhal;
   }
-  return xmetal::runtime::AudioBackendKind::kNull;
+  return xello::runtime::AudioBackendKind::kNull;
 }
 
-[[nodiscard]] xmetal::runtime::InputBackendKind ParseInputBackend(std::string_view value) noexcept {
+[[nodiscard]] xello::runtime::InputBackendKind ParseInputBackend(std::string_view value) noexcept {
   if (EqualsIgnoreCaseAscii(value, "gamecontroller") || EqualsIgnoreCaseAscii(value, "hid")) {
-    return xmetal::runtime::InputBackendKind::kGameController;
+    return xello::runtime::InputBackendKind::kGameController;
   }
-  return xmetal::runtime::InputBackendKind::kNull;
+  return xello::runtime::InputBackendKind::kNull;
 }
 
-int RunSingleTitle(const fs::path& target_path, const xmetal::runtime::EmulatorConfig& emu_config,
+int RunSingleTitle(const fs::path& target_path, const xello::runtime::EmulatorConfig& emu_config,
                    std::uint32_t timeout_ms, const std::optional<fs::path>& report_json) {
-  XMETAL_SIGNPOST_SCOPE(xmetal::base::LogCategory::kRuntime, "cli_run_title");
+  XELLO_SIGNPOST_SCOPE(xello::base::LogCategory::kRuntime, "cli_run_title");
 
-  xmetal::runtime::Emulator emulator;
+  xello::runtime::Emulator emulator;
   if (!emulator.Initialize(emu_config)) {
-    std::cerr << "run: failed to initialize X-Metal Emulator\n";
+    std::cerr << "run: failed to initialize Xello Emulator\n";
     return 1;
   }
 
-  const xmetal::runtime::BootReport report = emulator.LaunchTitle(target_path, timeout_ms);
+  const xello::runtime::BootReport report = emulator.LaunchTitle(target_path, timeout_ms);
   emulator.Shutdown();
 
-  std::cout << "X-Metal Headless Title Run (timeout=" << timeout_ms << " ms)\n";
+  std::cout << "Xello Headless Title Run (timeout=" << timeout_ms << " ms)\n";
   PrintBootReportSummary(target_path.filename().string(), report);
 
   if (report_json.has_value()) {
@@ -2620,10 +2619,10 @@ int RunSingleTitle(const fs::path& target_path, const xmetal::runtime::EmulatorC
 }
 
 int RunGamesDirKernelBoot(const fs::path& games_dir, bool full_mode,
-                          const xmetal::runtime::EmulatorConfig& base_config,
+                          const xello::runtime::EmulatorConfig& base_config,
                           std::uint32_t timeout_ms, const std::optional<fs::path>& report_json,
                           const std::optional<fs::path>& baseline_dir) {
-  XMETAL_SIGNPOST_SCOPE(xmetal::base::LogCategory::kRuntime, "cli_games_kernel_boot");
+  XELLO_SIGNPOST_SCOPE(xello::base::LogCategory::kRuntime, "cli_games_kernel_boot");
 
   std::error_code ec;
   if (!fs::is_directory(games_dir, ec)) {
@@ -2643,7 +2642,7 @@ int RunGamesDirKernelBoot(const fs::path& games_dir, bool full_mode,
       continue;
     }
     if (entry.is_regular_file(ec)) {
-      if (xmetal::vfs::DetectPackageFormat(p) != xmetal::vfs::PackageFormat::kUnknown) {
+      if (xello::vfs::DetectPackageFormat(p) != xello::vfs::PackageFormat::kUnknown) {
         candidates.push_back(p);
       }
     } else if (entry.is_directory(ec)) {
@@ -2682,18 +2681,18 @@ int RunGamesDirKernelBoot(const fs::path& games_dir, bool full_mode,
     }
   }
 
-  xmetal::runtime::EmulatorConfig effective_cfg = base_config;
+  xello::runtime::EmulatorConfig effective_cfg = base_config;
   if (effective_cfg.dlc_dir.empty() && discovered_dlc_dir.has_value()) {
     effective_cfg.dlc_dir = *discovered_dlc_dir;
   }
 
-  std::cout << "X-Metal Phase 3 Headless Bring-Up Harness (stage=kernel-boot, mode="
+  std::cout << "Xello Phase 3 Headless Bring-Up Harness (stage=kernel-boot, mode="
             << (full_mode ? "full" : "smoke") << ", titles=" << selected.size() << "/"
             << candidates.size() << ", timeout=" << timeout_ms << " ms)\n";
 
   struct GameBootRecord {
     std::string filename;
-    xmetal::runtime::BootReport report{};
+    xello::runtime::BootReport report{};
   };
 
   std::vector<GameBootRecord> records;
@@ -2708,14 +2707,14 @@ int RunGamesDirKernelBoot(const fs::path& games_dir, bool full_mode,
   std::uint64_t agg_audio = 0ULL;
   std::uint32_t agg_guest_faults = 0U;
   double agg_elapsed_ms = 0.0;
-  std::map<std::pair<std::string, std::uint16_t>, xmetal::runtime::UnimplementedOrdinalStat>
+  std::map<std::pair<std::string, std::uint16_t>, xello::runtime::UnimplementedOrdinalStat>
       agg_unimpl_map;
 
   for (const fs::path& item : selected) {
     GameBootRecord rec{};
     rec.filename = item.filename().string();
 
-    xmetal::runtime::Emulator emulator;
+    xello::runtime::Emulator emulator;
     if (!emulator.Initialize(effective_cfg)) {
       rec.report.ok = false;
       rec.report.title_path = item.string();
@@ -2756,13 +2755,13 @@ int RunGamesDirKernelBoot(const fs::path& games_dir, bool full_mode,
 
     PrintBootReportSummary(rec.filename, rec.report);
 
-    XMETAL_LOG_INFO(xmetal::base::LogCategory::kRuntime,
-                    "kernel-boot title='{}' title_id={:08X} ok={} crashed={} jit={} threads={} "
-                    "hle={} unimpl={} stop='{}' elapsed_ms={:.1f}",
-                    rec.filename, rec.report.title_id, rec.report.ok, rec.report.crashed,
-                    rec.report.compiled_functions, rec.report.threads_created,
-                    rec.report.hle_calls_total, rec.report.unimplemented_ordinals.size(),
-                    rec.report.stop_reason, rec.report.elapsed_ms);
+    XELLO_LOG_INFO(xello::base::LogCategory::kRuntime,
+                   "kernel-boot title='{}' title_id={:08X} ok={} crashed={} jit={} threads={} "
+                   "hle={} unimpl={} stop='{}' elapsed_ms={:.1f}",
+                   rec.filename, rec.report.title_id, rec.report.ok, rec.report.crashed,
+                   rec.report.compiled_functions, rec.report.threads_created,
+                   rec.report.hle_calls_total, rec.report.unimplemented_ordinals.size(),
+                   rec.report.stop_reason, rec.report.elapsed_ms);
 
     if (baseline_dir.has_value()) {
       const std::string title_folder =
@@ -2779,14 +2778,14 @@ int RunGamesDirKernelBoot(const fs::path& games_dir, bool full_mode,
     records.push_back(std::move(rec));
   }
 
-  std::vector<xmetal::runtime::UnimplementedOrdinalStat> agg_unimpl;
+  std::vector<xello::runtime::UnimplementedOrdinalStat> agg_unimpl;
   agg_unimpl.reserve(agg_unimpl_map.size());
   for (const auto& [key, stat] : agg_unimpl_map) {
     (void)key;
     agg_unimpl.push_back(stat);
   }
-  std::ranges::sort(agg_unimpl, [](const xmetal::runtime::UnimplementedOrdinalStat& a,
-                                   const xmetal::runtime::UnimplementedOrdinalStat& b) {
+  std::ranges::sort(agg_unimpl, [](const xello::runtime::UnimplementedOrdinalStat& a,
+                                   const xello::runtime::UnimplementedOrdinalStat& b) {
     if (a.hit_count != b.hit_count) {
       return a.hit_count > b.hit_count;
     }
@@ -2948,9 +2947,9 @@ struct ShaderSweepTitleRecord {
 int RunGamesDirShaderSweep(const fs::path& games_dir, bool full_mode,
                            const std::optional<fs::path>& report_json,
                            const std::optional<fs::path>& baseline_dir,
-                           const xmetal::memory::MemoryConfig& mem_config,
-                           const xmetal::kernel::XexKeyRing& key_ring) {
-  XMETAL_SIGNPOST_SCOPE(xmetal::base::LogCategory::kGpu, "cli_games_shader_sweep");
+                           const xello::memory::MemoryConfig& mem_config,
+                           const xello::kernel::XexKeyRing& key_ring) {
+  XELLO_SIGNPOST_SCOPE(xello::base::LogCategory::kGpu, "cli_games_shader_sweep");
 
   std::error_code ec;
   if (!fs::is_directory(games_dir, ec)) {
@@ -2969,7 +2968,7 @@ int RunGamesDirShaderSweep(const fs::path& games_dir, bool full_mode,
       continue;
     }
     if (entry.is_regular_file(ec)) {
-      if (xmetal::vfs::DetectPackageFormat(p) != xmetal::vfs::PackageFormat::kUnknown) {
+      if (xello::vfs::DetectPackageFormat(p) != xello::vfs::PackageFormat::kUnknown) {
         candidates.push_back(p);
       }
     } else if (entry.is_directory(ec)) {
@@ -3004,30 +3003,30 @@ int RunGamesDirShaderSweep(const fs::path& games_dir, bool full_mode,
     }
   }
 
-  xmetal::memory::Memory memory;
+  xello::memory::Memory memory;
   if (!memory.Initialize(mem_config)) {
     std::cerr << "shader-sweep: failed to initialize 512 MiB UMA guest memory\n";
     return 1;
   }
 
-  xmetal::gpu::metal4::Metal4Context metal_ctx;
+  xello::gpu::metal4::Metal4Context metal_ctx;
   if (!metal_ctx.Initialize(&memory)) {
     std::cerr
         << "shader-sweep: failed to initialize Metal 4.1 context (Apple9 + Metal4 required)\n";
     return 1;
   }
 
-  xmetal::gpu::metal4::PipelineCacheConfig cache_cfg{};
+  xello::gpu::metal4::PipelineCacheConfig cache_cfg{};
   cache_cfg.enable_async_specialization = false;
   cache_cfg.enable_pipeline_serializer = false;
-  xmetal::gpu::metal4::PipelineCache pipeline_cache;
+  xello::gpu::metal4::PipelineCache pipeline_cache;
   if (!pipeline_cache.Initialize(&metal_ctx, cache_cfg)) {
     std::cerr << "shader-sweep: failed to initialize Metal 4.1 PipelineCache\n";
     return 1;
   }
 
   const auto& gpu_caps = metal_ctx.Capabilities();
-  std::cout << "X-Metal Phase 4 Live Metal 4.1 Shader Sweep (stage=shader-sweep, mode="
+  std::cout << "Xello Phase 4 Live Metal 4.1 Shader Sweep (stage=shader-sweep, mode="
             << (full_mode ? "full" : "smoke") << ", titles=" << selected.size() << "/"
             << candidates.size() << ", device=" << gpu_caps.device_name << ")\n";
 
@@ -3050,12 +3049,12 @@ int RunGamesDirShaderSweep(const fs::path& games_dir, bool full_mode,
     ShaderSweepTitleRecord rec{};
     rec.filename = item.filename().string();
 
-    xmetal::vfs::VirtualFileSystem vfs;
-    const xmetal::vfs::AutoMountResult mount =
-        vfs.AutoMountPackage(item, xmetal::vfs::kCdromDevicePath, /*host_dir_read_only=*/true);
-    if (mount.status != xmetal::vfs::VfsStatus::kSuccess || mount.device == nullptr) {
+    xello::vfs::VirtualFileSystem vfs;
+    const xello::vfs::AutoMountResult mount =
+        vfs.AutoMountPackage(item, xello::vfs::kCdromDevicePath, /*host_dir_read_only=*/true);
+    if (mount.status != xello::vfs::VfsStatus::kSuccess || mount.device == nullptr) {
       rec.ok = false;
-      rec.error = "mount_failed:" + std::string(xmetal::vfs::ToString(mount.status));
+      rec.error = "mount_failed:" + std::string(xello::vfs::ToString(mount.status));
       rec.total_ms =
           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
       any_failure = true;
@@ -3075,15 +3074,15 @@ int RunGamesDirShaderSweep(const fs::path& games_dir, bool full_mode,
       continue;
     }
 
-    xmetal::kernel::ExportResolver resolver;
+    xello::kernel::ExportResolver resolver;
     resolver.RegisterDefaultPhase1Metadata();
-    xmetal::kernel::ModuleManager mod_mgr(&memory, &resolver);
-    xmetal::kernel::XexLoadResult load_res{};
-    xmetal::kernel::XexModule* mod =
+    xello::kernel::ModuleManager mod_mgr(&memory, &resolver);
+    xello::kernel::XexLoadResult load_res{};
+    xello::kernel::XexModule* mod =
         mod_mgr.LoadModuleFromVfs(xex_vfs_path, vfs, key_ring, &load_res);
     if (mod == nullptr || !load_res.ok() || !mod->is_loaded()) {
       rec.ok = false;
-      rec.error = "xex_load_failed:" + std::string(xmetal::kernel::ToString(load_res.status));
+      rec.error = "xex_load_failed:" + std::string(xello::kernel::ToString(load_res.status));
       rec.total_ms =
           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
       any_failure = true;
@@ -3111,13 +3110,13 @@ int RunGamesDirShaderSweep(const fs::path& games_dir, bool full_mode,
     std::vector<SweepShaderCandidate> sample_ps;
 
     if (host_ptr != nullptr && image_size > 0U) {
-      const auto extracted = xmetal::gpu::ucode::ExtractXenosShadersFromGuestMemory(
+      const auto extracted = xello::gpu::ucode::ExtractXenosShadersFromGuestMemory(
           std::span<const std::uint8_t>(host_ptr, image_size), base_addr, 4096U);
       rec.shaders_extracted = extracted.size();
 
       for (std::size_t idx = 0U; idx < extracted.size(); ++idx) {
         const auto& sh = extracted[idx];
-        const bool is_vs = (sh.shader_type == xmetal::gpu::ucode::ShaderType::kVertex);
+        const bool is_vs = (sh.shader_type == xello::gpu::ucode::ShaderType::kVertex);
         if (is_vs) {
           ++rec.vertex_shaders;
         } else {
@@ -3125,8 +3124,8 @@ int RunGamesDirShaderSweep(const fs::path& games_dir, bool full_mode,
         }
         title_unique_hashes.insert(sh.ucode_hash);
 
-        const xmetal::gpu::ucode::CompiledShader translated =
-            xmetal::gpu::ucode::CompileUcodeToMsl4(sh.ucode_dwords, sh.shader_type);
+        const xello::gpu::ucode::CompiledShader translated =
+            xello::gpu::ucode::CompileUcodeToMsl4(sh.ucode_dwords, sh.shader_type);
         if (!translated.ok || translated.msl_source.empty()) {
           ++rec.mtl4_failed;
           if (rec.failure_samples.size() < 5U) {
@@ -3139,7 +3138,7 @@ int RunGamesDirShaderSweep(const fs::path& games_dir, bool full_mode,
 
         const std::string label =
             Hex32Plain(rec.title_id) + "_" + (is_vs ? "VS_" : "PS_") + std::to_string(idx);
-        const xmetal::gpu::metal4::Msl4CompileReport mtl4_res =
+        const xello::gpu::metal4::Msl4CompileReport mtl4_res =
             pipeline_cache.CompileMsl4Source(translated.msl_source, label);
         title_lib_ms.push_back(mtl4_res.compile_ms);
         all_lib_ms.push_back(mtl4_res.compile_ms);
@@ -3148,8 +3147,8 @@ int RunGamesDirShaderSweep(const fs::path& games_dir, bool full_mode,
           ++rec.mtl4_compiled;
           // Collect compact representative VS/PS candidates to benchmark real retail cold
           // unspecialized render PSO latency (< 8 ms KPI) using naturally matching interpolators.
-          const xmetal::gpu::ShaderType gpu_type =
-              is_vs ? xmetal::gpu::ShaderType::kVertex : xmetal::gpu::ShaderType::kPixel;
+          const xello::gpu::ShaderType gpu_type =
+              is_vs ? xello::gpu::ShaderType::kVertex : xello::gpu::ShaderType::kPixel;
           if (is_vs && sample_vs.size() < 12U) {
             const auto cached = pipeline_cache.GetOrCompileShader(sh.ucode_dwords, gpu_type);
             if (cached.ok) {
@@ -3201,7 +3200,7 @@ int RunGamesDirShaderSweep(const fs::path& games_dir, bool full_mode,
         if (best_vs == nullptr) {
           break;
         }
-        xmetal::gpu::metal4::RenderPipelineKey pso_key{};
+        xello::gpu::metal4::RenderPipelineKey pso_key{};
         pso_key.vs_hash = best_vs->hash;
         pso_key.ps_hash = ps_cand.hash;
         pso_key.color_target_mask = 0x1U;
@@ -3465,8 +3464,8 @@ void AppendPngChunk(std::vector<std::uint8_t>* png, std::string_view type,
 
 struct FrameCaptureTitleRecord {
   std::string filename;
-  xmetal::runtime::BootReport boot{};
-  xmetal::gpu::metal4::Metal4GraphicsStats gpu_stats{};
+  xello::runtime::BootReport boot{};
+  xello::gpu::metal4::Metal4GraphicsStats gpu_stats{};
   bool metal4_active = false;
   bool frame_captured = false;
   std::uint32_t frame_width = 0U;
@@ -3545,12 +3544,12 @@ struct FrameCaptureTitleRecord {
 }
 
 int RunGamesDirFrameCapture(const fs::path& games_dir, bool full_mode,
-                            const xmetal::runtime::EmulatorConfig& base_config,
+                            const xello::runtime::EmulatorConfig& base_config,
                             std::uint32_t timeout_ms, const std::optional<fs::path>& report_json,
                             const std::optional<fs::path>& baseline_dir) {
-  XMETAL_SIGNPOST_SCOPE(xmetal::base::LogCategory::kGpu, "cli_games_frame_capture");
+  XELLO_SIGNPOST_SCOPE(xello::base::LogCategory::kGpu, "cli_games_frame_capture");
 
-  const auto gpu_caps = xmetal::gpu::metal4::ProbeMetal4Capabilities();
+  const auto gpu_caps = xello::gpu::metal4::ProbeMetal4Capabilities();
   if (!gpu_caps.has_device || !gpu_caps.MeetsMinimumFloor()) {
     std::cerr << "frame-capture: live Apple9 + Metal 4.1 GPU device is required.\n";
     return 1;
@@ -3574,7 +3573,7 @@ int RunGamesDirFrameCapture(const fs::path& games_dir, bool full_mode,
       continue;
     }
     if (entry.is_regular_file(ec)) {
-      if (xmetal::vfs::DetectPackageFormat(p) != xmetal::vfs::PackageFormat::kUnknown) {
+      if (xello::vfs::DetectPackageFormat(p) != xello::vfs::PackageFormat::kUnknown) {
         candidates.push_back(p);
       }
     } else if (entry.is_directory(ec)) {
@@ -3611,15 +3610,15 @@ int RunGamesDirFrameCapture(const fs::path& games_dir, bool full_mode,
     }
   }
 
-  xmetal::runtime::EmulatorConfig effective_cfg = base_config;
-  effective_cfg.gpu_backend = xmetal::runtime::GpuBackendKind::kMetal4;
-  effective_cfg.audio_backend = xmetal::runtime::AudioBackendKind::kNull;
-  effective_cfg.input_backend = xmetal::runtime::InputBackendKind::kNull;
+  xello::runtime::EmulatorConfig effective_cfg = base_config;
+  effective_cfg.gpu_backend = xello::runtime::GpuBackendKind::kMetal4;
+  effective_cfg.audio_backend = xello::runtime::AudioBackendKind::kNull;
+  effective_cfg.input_backend = xello::runtime::InputBackendKind::kNull;
   if (effective_cfg.dlc_dir.empty() && discovered_dlc_dir.has_value()) {
     effective_cfg.dlc_dir = *discovered_dlc_dir;
   }
 
-  std::cout << "X-Metal Phase 5 Metal 4.1 Frame-Capture & eDRAM Telemetry Harness "
+  std::cout << "Xello Phase 5 Metal 4.1 Frame-Capture & eDRAM Telemetry Harness "
                "(stage=frame-capture, mode="
             << (full_mode ? "full" : "smoke") << ", device='" << gpu_caps.device_name
             << "', titles=" << selected.size() << "/" << candidates.size()
@@ -3646,7 +3645,7 @@ int RunGamesDirFrameCapture(const fs::path& games_dir, bool full_mode,
     FrameCaptureTitleRecord rec{};
     rec.filename = item.filename().string();
 
-    xmetal::runtime::Emulator emulator;
+    xello::runtime::Emulator emulator;
     if (!emulator.Initialize(effective_cfg)) {
       rec.boot.ok = false;
       rec.boot.title_path = item.string();
@@ -3659,7 +3658,7 @@ int RunGamesDirFrameCapture(const fs::path& games_dir, bool full_mode,
     rec.boot = emulator.LaunchTitle(item, timeout_ms);
 
     if (auto* m4 =
-            dynamic_cast<xmetal::gpu::metal4::Metal4GraphicsSystem*>(emulator.graphics_system());
+            dynamic_cast<xello::gpu::metal4::Metal4GraphicsSystem*>(emulator.graphics_system());
         m4 != nullptr) {
       rec.metal4_active = true;
       rec.gpu_stats = m4->Stats();
@@ -3795,7 +3794,7 @@ int RunGamesDirFrameCapture(const fs::path& games_dir, bool full_mode,
 // Phase 6 Audio + XMA2 + HID Soak Harness (--stage=audio-soak)
 // ============================================================================
 
-void WriteSoakBit(std::array<std::uint8_t, xmetal::apu::xma_packet_size_bytes>& pkt,
+void WriteSoakBit(std::array<std::uint8_t, xello::apu::xma_packet_size_bytes>& pkt,
                   std::uint32_t bit_index, std::uint32_t bit_val) noexcept {
   const std::uint32_t byte_idx = bit_index >> 3U;
   const std::uint32_t shift = 7U - (bit_index & 7U);
@@ -3806,7 +3805,7 @@ void WriteSoakBit(std::array<std::uint8_t, xmetal::apu::xma_packet_size_bytes>& 
   }
 }
 
-void WriteSoakBits(std::array<std::uint8_t, xmetal::apu::xma_packet_size_bytes>& pkt,
+void WriteSoakBits(std::array<std::uint8_t, xello::apu::xma_packet_size_bytes>& pkt,
                    std::uint32_t* cursor, std::uint32_t value, std::uint32_t count) noexcept {
   for (std::uint32_t i = 0U; i < count; ++i) {
     const std::uint32_t bit = (value >> (count - 1U - i)) & 1U;
@@ -3816,18 +3815,18 @@ void WriteSoakBits(std::array<std::uint8_t, xmetal::apu::xma_packet_size_bytes>&
 
 // Constructs a genuine 2,048-byte XMA2 packet with 2 valid minimal 31-bit XMA2 mono frames
 // verified against embedded third_party/ffmpeg-xma libavcodec.dylib.
-[[nodiscard]] std::array<std::uint8_t, xmetal::apu::xma_packet_size_bytes>
+[[nodiscard]] std::array<std::uint8_t, xello::apu::xma_packet_size_bytes>
 BuildValidSoakXma2Packet() noexcept {
-  std::array<std::uint8_t, xmetal::apu::xma_packet_size_bytes> pkt{};
-  const xmetal::apu::XmaPacketHeader hdr{
+  std::array<std::uint8_t, xello::apu::xma_packet_size_bytes> pkt{};
+  const xello::apu::XmaPacketHeader hdr{
       .frame_count = 2U,
       .frame_offset_in_bits = 0U,
       .packet_metadata = 1U,
-      .packet_skip_count = xmetal::apu::xma_packet_skip_eos,
+      .packet_skip_count = xello::apu::xma_packet_skip_eos,
   };
-  xmetal::base::StoreBigEndian<std::uint32_t>(pkt.data(), xmetal::apu::PackXmaPacketHeader(hdr));
+  xello::base::StoreBigEndian<std::uint32_t>(pkt.data(), xello::apu::PackXmaPacketHeader(hdr));
 
-  std::uint32_t cursor = xmetal::apu::xma_packet_header_bits;
+  std::uint32_t cursor = xello::apu::xma_packet_header_bits;
   const auto emit_mono_frame = [&](bool more_frames) {
     WriteSoakBits(pkt, &cursor, 31U, 15U);  // 15-bit frame length prefix
     WriteSoakBits(pkt, &cursor, 1U, 1U);    // fixed_channel_layout = 1
@@ -3838,13 +3837,13 @@ BuildValidSoakXma2Packet() noexcept {
   };
   emit_mono_frame(true);
   emit_mono_frame(false);
-  WriteSoakBits(pkt, &cursor, xmetal::apu::xma_end_of_stream_sentinel, 15U);
+  WriteSoakBits(pkt, &cursor, xello::apu::xma_end_of_stream_sentinel, 15U);
   return pkt;
 }
 
 struct AudioSoakTitleRecord {
   std::string filename;
-  xmetal::runtime::BootReport boot{};
+  xello::runtime::BootReport boot{};
   bool auhal_active = false;
   bool hid_active = false;
   bool headless_fallback = false;
@@ -3916,12 +3915,12 @@ struct AudioSoakTitleRecord {
 }
 
 int RunGamesDirAudioSoak(const fs::path& games_dir, bool full_mode,
-                         const xmetal::runtime::EmulatorConfig& base_config,
+                         const xello::runtime::EmulatorConfig& base_config,
                          std::uint32_t timeout_ms, const std::optional<fs::path>& report_json,
                          const std::optional<fs::path>& baseline_dir) {
-  XMETAL_SIGNPOST_SCOPE(xmetal::base::LogCategory::kApu, "cli_games_audio_soak");
+  XELLO_SIGNPOST_SCOPE(xello::base::LogCategory::kApu, "cli_games_audio_soak");
 
-  if (!xmetal::apu::HasXma2Decoder()) {
+  if (!xello::apu::HasXma2Decoder()) {
     std::cerr << "audio-soak: embedded libavcodec.dylib XMA2 decoder is unavailable.\n";
     return 1;
   }
@@ -3944,7 +3943,7 @@ int RunGamesDirAudioSoak(const fs::path& games_dir, bool full_mode,
       continue;
     }
     if (entry.is_regular_file(ec)) {
-      if (xmetal::vfs::DetectPackageFormat(p) != xmetal::vfs::PackageFormat::kUnknown) {
+      if (xello::vfs::DetectPackageFormat(p) != xello::vfs::PackageFormat::kUnknown) {
         candidates.push_back(p);
       }
     } else if (entry.is_directory(ec)) {
@@ -3980,31 +3979,30 @@ int RunGamesDirAudioSoak(const fs::path& games_dir, bool full_mode,
     }
   }
 
-  xmetal::runtime::EmulatorConfig effective_cfg = base_config;
-  effective_cfg.gpu_backend = xmetal::runtime::GpuBackendKind::kNull;
-  effective_cfg.audio_backend = xmetal::runtime::AudioBackendKind::kAuhal;
-  effective_cfg.input_backend = xmetal::runtime::InputBackendKind::kGameController;
+  xello::runtime::EmulatorConfig effective_cfg = base_config;
+  effective_cfg.gpu_backend = xello::runtime::GpuBackendKind::kNull;
+  effective_cfg.audio_backend = xello::runtime::AudioBackendKind::kAuhal;
+  effective_cfg.input_backend = xello::runtime::InputBackendKind::kGameController;
   effective_cfg.enable_audio_pump = true;
   effective_cfg.enable_vblank_thread = true;
   if (effective_cfg.dlc_dir.empty() && discovered_dlc_dir.has_value()) {
     effective_cfg.dlc_dir = *discovered_dlc_dir;
   }
 
-  const std::uint32_t soak_contexts = full_mode ? xmetal::apu::max_xma_contexts : 64U;
+  const std::uint32_t soak_contexts = full_mode ? xello::apu::max_xma_contexts : 64U;
   const auto xma2_pkt = BuildValidSoakXma2Packet();
 
   // Build reusable 6-ch x 256-sample big-endian float32 XAudio frame for live AUHAL soak.
-  std::array<std::uint8_t, xmetal::apu::xaudio_frame_bytes> xaudio_frame_be{};
-  for (std::uint32_t ch = 0U; ch < xmetal::apu::xaudio_channels; ++ch) {
-    for (std::uint32_t i = 0U; i < xmetal::apu::xaudio_frame_samples; ++i) {
+  std::array<std::uint8_t, xello::apu::xaudio_frame_bytes> xaudio_frame_be{};
+  for (std::uint32_t ch = 0U; ch < xello::apu::xaudio_channels; ++ch) {
+    for (std::uint32_t i = 0U; i < xello::apu::xaudio_frame_samples; ++i) {
       const float s = (ch < 2U) ? (0.15F * std::sin(0.08F * static_cast<float>(i))) : 0.0F;
-      const std::size_t idx =
-          (static_cast<std::size_t>(ch) * xmetal::apu::xaudio_frame_samples) + i;
-      xmetal::base::StoreBigEndian<float>(xaudio_frame_be.data() + (idx * sizeof(float)), s);
+      const std::size_t idx = (static_cast<std::size_t>(ch) * xello::apu::xaudio_frame_samples) + i;
+      xello::base::StoreBigEndian<float>(xaudio_frame_be.data() + (idx * sizeof(float)), s);
     }
   }
 
-  std::cout << "X-Metal Phase 6 AUHAL + XMA2 + HID Audio-Soak Harness (stage=audio-soak, mode="
+  std::cout << "Xello Phase 6 AUHAL + XMA2 + HID Audio-Soak Harness (stage=audio-soak, mode="
             << (full_mode ? "full" : "smoke") << ", titles=" << selected.size() << "/"
             << candidates.size() << ", xma_contexts=" << soak_contexts << ", timeout=" << timeout_ms
             << " ms)\n";
@@ -4028,7 +4026,7 @@ int RunGamesDirAudioSoak(const fs::path& games_dir, bool full_mode,
     rec.filename = item.filename().string();
     rec.xma_soak_contexts = soak_contexts;
 
-    xmetal::runtime::Emulator emulator;
+    xello::runtime::Emulator emulator;
     if (!emulator.Initialize(effective_cfg)) {
       rec.boot.ok = false;
       rec.boot.title_path = item.string();
@@ -4039,8 +4037,8 @@ int RunGamesDirAudioSoak(const fs::path& games_dir, bool full_mode,
       continue;
     }
 
-    auto* auhal = dynamic_cast<xmetal::apu::AuhalAudioSystem*>(emulator.audio_system());
-    auto* mac_input = dynamic_cast<xmetal::hid::MacInputSystem*>(emulator.input_system());
+    auto* auhal = dynamic_cast<xello::apu::AuhalAudioSystem*>(emulator.audio_system());
+    auto* mac_input = dynamic_cast<xello::hid::MacInputSystem*>(emulator.input_system());
     rec.auhal_active = (auhal != nullptr && auhal->IsInitialized());
     rec.hid_active = (mac_input != nullptr && mac_input->IsInitialized());
 
@@ -4053,27 +4051,27 @@ int RunGamesDirAudioSoak(const fs::path& games_dir, bool full_mode,
     rec.boot = emulator.LaunchTitle(item, timeout_ms);
 
     if (rec.auhal_active && emulator.memory() != nullptr && emulator.memory()->IsInitialized()) {
-      xmetal::memory::Memory& mem = *emulator.memory();
-      xmetal::apu::XmaDecoder* xma = auhal->xma_decoder();
+      xello::memory::Memory& mem = *emulator.memory();
+      xello::apu::XmaDecoder* xma = auhal->xma_decoder();
 
       // 2. Concurrent multi-context XMA2 streaming soak via 0x7FEA0000 MMIO + libavcodec.dylib.
       if (xma != nullptr) {
-        const auto ctx_table_bytes = static_cast<std::uint32_t>(xmetal::base::AlignUp<std::size_t>(
-            static_cast<std::size_t>(soak_contexts) * xmetal::apu::xma_context_guest_bytes, 4096U));
-        const auto out_pool_bytes = static_cast<std::uint32_t>(xmetal::base::AlignUp<std::size_t>(
+        const auto ctx_table_bytes = static_cast<std::uint32_t>(xello::base::AlignUp<std::size_t>(
+            static_cast<std::size_t>(soak_contexts) * xello::apu::xma_context_guest_bytes, 4096U));
+        const auto out_pool_bytes = static_cast<std::uint32_t>(xello::base::AlignUp<std::size_t>(
             static_cast<std::size_t>(soak_contexts) * 1024U, 4096U));
 
         const std::uint32_t ctx_table_ptr =
-            mem.AllocatePhysical(ctx_table_bytes, 4096U, xmetal::memory::PageAccess::kReadWrite);
+            mem.AllocatePhysical(ctx_table_bytes, 4096U, xello::memory::PageAccess::kReadWrite);
         const std::uint32_t shared_in_ptr =
-            mem.AllocatePhysical(0x4000U, 4096U, xmetal::memory::PageAccess::kReadWrite);
+            mem.AllocatePhysical(0x4000U, 4096U, xello::memory::PageAccess::kReadWrite);
         const std::uint32_t out_pool_ptr =
-            mem.AllocatePhysical(out_pool_bytes, 4096U, xmetal::memory::PageAccess::kReadWrite);
+            mem.AllocatePhysical(out_pool_bytes, 4096U, xello::memory::PageAccess::kReadWrite);
 
         if (ctx_table_ptr != 0U && shared_in_ptr != 0U && out_pool_ptr != 0U) {
           mem.CopyToGuest(shared_in_ptr, xma2_pkt.data(), xma2_pkt.size());
           for (std::uint32_t id = 0U; id < soak_contexts; ++id) {
-            xmetal::apu::XmaContextData d{};
+            xello::apu::XmaContextData d{};
             d.input_buffer_0_ptr = shared_in_ptr;
             d.input_buffer_0_packet_count = 1U;
             d.input_buffer_0_valid = true;
@@ -4082,12 +4080,12 @@ int RunGamesDirAudioSoak(const fs::path& games_dir, bool full_mode,
             d.output_buffer_valid = true;
             d.subframe_decode_count = 4U;
             d.sample_rate = 3U;
-            d.StoreToGuest(mem, ctx_table_ptr + (id * xmetal::apu::xma_context_guest_bytes));
+            d.StoreToGuest(mem, ctx_table_ptr + (id * xello::apu::xma_context_guest_bytes));
           }
 
           const auto xma_before = xma->CaptureStats();
           mem.Write<std::uint32_t>(
-              xmetal::apu::xma_mmio_base_addr + xmetal::apu::xma_mmio_context_array_ptr,
+              xello::apu::xma_mmio_base_addr + xello::apu::xma_mmio_context_array_ptr,
               ctx_table_ptr);
 
           const std::uint32_t mask_words = (soak_contexts + 31U) / 32U;
@@ -4095,7 +4093,7 @@ int RunGamesDirAudioSoak(const fs::path& games_dir, bool full_mode,
             const std::uint32_t rem = soak_contexts - (w * 32U);
             const std::uint32_t word_mask = (rem >= 32U) ? 0xFFFFFFFFU : ((1U << rem) - 1U);
             mem.Write<std::uint32_t>(
-                xmetal::apu::xma_mmio_base_addr + xmetal::apu::xma_mmio_enable_mask_base + (w * 4U),
+                xello::apu::xma_mmio_base_addr + xello::apu::xma_mmio_enable_mask_base + (w * 4U),
                 word_mask);
           }
 
@@ -4117,8 +4115,8 @@ int RunGamesDirAudioSoak(const fs::path& games_dir, bool full_mode,
           rec.work_interval_active = xma_after.work_interval_active;
 
           for (std::uint32_t id = 0U; id < soak_contexts; ++id) {
-            const auto d = xmetal::apu::XmaContextData::LoadFromGuest(
-                mem, ctx_table_ptr + (id * xmetal::apu::xma_context_guest_bytes));
+            const auto d = xello::apu::XmaContextData::LoadFromGuest(
+                mem, ctx_table_ptr + (id * xello::apu::xma_context_guest_bytes));
             if (d.error_status != 0U) {
               ++rec.xma_context_errors;
             }
@@ -4126,7 +4124,7 @@ int RunGamesDirAudioSoak(const fs::path& games_dir, bool full_mode,
 
           for (std::uint32_t w = 0U; w < mask_words; ++w) {
             mem.Write<std::uint32_t>(
-                xmetal::apu::xma_mmio_base_addr + xmetal::apu::xma_mmio_clear_mask_base + (w * 4U),
+                xello::apu::xma_mmio_base_addr + xello::apu::xma_mmio_clear_mask_base + (w * 4U),
                 0xFFFFFFFFU);
           }
         }
@@ -4144,7 +4142,7 @@ int RunGamesDirAudioSoak(const fs::path& games_dir, bool full_mode,
 
       // 3. Steady-state AuhalAudioSystem render, latency & 0-underrun verification.
       const std::uint32_t samples_guest =
-          mem.AllocatePhysical(0x4000U, 4096U, xmetal::memory::PageAccess::kReadWrite);
+          mem.AllocatePhysical(0x4000U, 4096U, xello::memory::PageAccess::kReadWrite);
       if (samples_guest != 0U) {
         mem.CopyToGuest(samples_guest, xaudio_frame_be.data(), xaudio_frame_be.size());
 
@@ -4175,10 +4173,10 @@ int RunGamesDirAudioSoak(const fs::path& games_dir, bool full_mode,
           lat_samples.reserve(24U);
 
           if (is_headless) {
-            std::array<float, xmetal::apu::xaudio_frame_floats> render_buf{};
+            std::array<float, xello::apu::xaudio_frame_floats> render_buf{};
             const std::uint32_t hw_chunk = std::clamp<std::uint32_t>(
-                auhal->driver().hardware_buffer_frames(), xmetal::apu::min_auhal_buffer_frames,
-                xmetal::apu::xaudio_frame_samples);
+                auhal->driver().hardware_buffer_frames(), xello::apu::min_auhal_buffer_frames,
+                xello::apu::xaudio_frame_samples);
 
             // Warm the mixer reservoir with 1 hardware chunk so steady-state depth locks at 1
             // queued frame (matching live 128-frame CoreAudio AUHAL callback cadence).
@@ -4194,9 +4192,9 @@ int RunGamesDirAudioSoak(const fs::path& games_dir, bool full_mode,
             for (int iter = 0; iter < 16; ++iter) {
               lat_samples.push_back(auhal->CaptureTelemetry().latency_ms);
               std::uint32_t rendered = 0U;
-              while (rendered < xmetal::apu::xaudio_frame_samples) {
+              while (rendered < xello::apu::xaudio_frame_samples) {
                 const std::uint32_t chunk =
-                    std::min(hw_chunk, xmetal::apu::xaudio_frame_samples - rendered);
+                    std::min(hw_chunk, xello::apu::xaudio_frame_samples - rendered);
                 auhal->driver().RenderForTest(render_buf.data(), chunk);
                 rendered += chunk;
               }
@@ -4234,7 +4232,7 @@ int RunGamesDirAudioSoak(const fs::path& games_dir, bool full_mode,
             rec.soak_frames_rendered = auhal->driver().frames_rendered() - ren_before;
           }
 
-          const xmetal::apu::AudioTelemetry apu_telem = auhal->CaptureTelemetry();
+          const xello::apu::AudioTelemetry apu_telem = auhal->CaptureTelemetry();
           rec.headless_fallback = apu_telem.headless_fallback;
           rec.workgroup_joined = apu_telem.workgroup_joined;
           rec.hardware_buffer_frames = apu_telem.hardware_buffer_frames;
@@ -4251,22 +4249,22 @@ int RunGamesDirAudioSoak(const fs::path& games_dir, bool full_mode,
     if (rec.hid_active) {
       mac_input->ResetLatencyStats();
       const auto slot0_info = mac_input->GetControllerInfo(0U);
-      if (slot0_info.kind == xmetal::hid::ControllerKind::kKeyboard) {
-        (void)mac_input->SetKeyState(xmetal::hid::mac_vk_z, true);
+      if (slot0_info.kind == xello::hid::ControllerKind::kKeyboard) {
+        (void)mac_input->SetKeyState(xello::hid::mac_vk_z, true);
       }
 
-      xmetal::hid::XInputState st{};
+      xello::hid::XInputState st{};
       for (int i = 0; i < 2000; ++i) {
         (void)mac_input->GetState(0U, &st);
       }
-      (void)mac_input->SetState(0U, xmetal::hid::XInputVibration{
+      (void)mac_input->SetState(0U, xello::hid::XInputVibration{
                                         .left_motor_speed = 0x4000U,
                                         .right_motor_speed = 0x2000U,
                                     });
-      (void)mac_input->SetState(0U, xmetal::hid::XInputVibration{});
+      (void)mac_input->SetState(0U, xello::hid::XInputVibration{});
 
-      if (slot0_info.kind == xmetal::hid::ControllerKind::kKeyboard) {
-        (void)mac_input->SetKeyState(xmetal::hid::mac_vk_z, false);
+      if (slot0_info.kind == xello::hid::ControllerKind::kKeyboard) {
+        (void)mac_input->SetKeyState(xello::hid::mac_vk_z, false);
       }
 
       const auto lat = mac_input->GetLatencyStats();
@@ -4275,7 +4273,7 @@ int RunGamesDirAudioSoak(const fs::path& games_dir, bool full_mode,
       rec.input_poll_avg_us = lat.avg_poll_duration_us();
       rec.input_poll_max_us = lat.max_poll_duration_us();
       rec.guide_button_action =
-          std::string(xmetal::hid::GuideButtonActionName(mac_input->QueryGuideButtonSetting()));
+          std::string(xello::hid::GuideButtonActionName(mac_input->QueryGuideButtonSetting()));
     }
 
     emulator.Shutdown();
@@ -4483,7 +4481,7 @@ struct GpuAccuracyLiveChecks {
   return "Unknown";
 }
 
-[[nodiscard]] std::string ExtractProfileEdramMode(const xmetal::runtime::TitleProfile& prof) {
+[[nodiscard]] std::string ExtractProfileEdramMode(const xello::runtime::TitleProfile& prof) {
   if (const auto* val = prof.FindCVar("gpu.edram_mode")) {
     if (const auto* s = std::get_if<std::string>(val)) {
       return *s;
@@ -4493,7 +4491,7 @@ struct GpuAccuracyLiveChecks {
 }
 
 [[nodiscard]] std::vector<std::uint32_t> BuildGpuAccuracyMemExportVsUcode() {
-  namespace ucode = xmetal::gpu::ucode;
+  namespace ucode = xello::gpu::ucode;
   std::vector<ucode::ControlFlowInstruction> cfs;
   std::vector<ucode::RawInstructionSlot> body;
 
@@ -4576,7 +4574,7 @@ struct GpuAccuracyLiveChecks {
 }
 
 [[nodiscard]] std::vector<std::uint32_t> BuildGpuAccuracyPassVsUcode() {
-  namespace ucode = xmetal::gpu::ucode;
+  namespace ucode = xello::gpu::ucode;
   std::vector<ucode::ControlFlowInstruction> cfs;
   std::vector<ucode::RawInstructionSlot> body;
   const auto vf_start = static_cast<std::uint32_t>(body.size());
@@ -4665,7 +4663,7 @@ struct GpuAccuracyLiveChecks {
 }
 
 [[nodiscard]] std::vector<std::uint32_t> BuildGpuAccuracyPassPsUcode() {
-  namespace ucode = xmetal::gpu::ucode;
+  namespace ucode = xello::gpu::ucode;
   std::vector<ucode::ControlFlowInstruction> cfs;
   std::vector<ucode::RawInstructionSlot> body;
   body.push_back(ucode::EncodeAlu(ucode::AluInstruction{
@@ -4726,12 +4724,12 @@ struct GpuAccuracyLiveChecks {
   return {};
 }
 
-[[nodiscard]] bool RunGpuAccuracyGoldenSuite(xmetal::memory::Memory& memory,
-                                             xmetal::gpu::metal4::Metal4Context* metal_ctx,
+[[nodiscard]] bool RunGpuAccuracyGoldenSuite(xello::memory::Memory& memory,
+                                             xello::gpu::metal4::Metal4Context* metal_ctx,
                                              GpuAccuracyLiveChecks* out) {
-  namespace gpu = xmetal::gpu;
-  namespace m4 = xmetal::gpu::metal4;
-  namespace ucode = xmetal::gpu::ucode;
+  namespace gpu = xello::gpu;
+  namespace m4 = xello::gpu::metal4;
+  namespace ucode = xello::gpu::ucode;
 
   // 1. Pure CPU reference checks (always run in both sandbox and live Metal 4.1 environments).
   {
@@ -4828,7 +4826,7 @@ struct GpuAccuracyLiveChecks {
     const auto decoded_stream =
         m4::DecodeXenosMemExportStreamConstant(m4::PackXenosGpuMemExportConstant(stream_desc));
     const auto dirty_rng = ucode::ComputeMemExportDirtyRange(packed_stream, 0U);
-    out->memexport_roundtrip_ok = (sizeof(ucode::XMetalFetchConstantsLayout) == 1344U) &&
+    out->memexport_roundtrip_ok = (sizeof(ucode::XelloFetchConstantsLayout) == 1344U) &&
                                   (decoded_stream == packed_stream) &&
                                   (dirty_rng.size_bytes == 256U);
   }
@@ -5052,7 +5050,7 @@ struct GpuAccuracyLiveChecks {
       out->memexport_roundtrip_ok = false;
     } else {
       constexpr std::uint32_t k_out_phys = 0x00520000U;
-      constexpr std::uint32_t k_out_vaddr = xmetal::memory::physical_mirror_64k_base + k_out_phys;
+      constexpr std::uint32_t k_out_vaddr = xello::memory::physical_mirror_64k_base + k_out_phys;
       std::memset(memory.TranslatePhysical(k_out_phys), 0, 256U);
       const auto vs_ucode = BuildGpuAccuracyMemExportVsUcode();
       gfx.OnShaderLoad(gpu::ShaderType::kVertex, 0x00108000U, vs_ucode);
@@ -5127,8 +5125,8 @@ struct GpuAccuracyLiveChecks {
         tier_a_gfx.Initialize(&memory)) {
       const std::string saved_mode =
           std::string(m4::EdramModeOverrideName(m4::GetConfiguredEdramModeOverride()));
-      (void)xmetal::base::CVarRegistry::Instance().Set<std::string>(
-          "gpu.edram_mode", "tier_a", xmetal::base::CVarSource::kRuntimeOverride);
+      (void)xello::base::CVarRegistry::Instance().Set<std::string>(
+          "gpu.edram_mode", "tier_a", xello::base::CVarSource::kRuntimeOverride);
 
       // Seed fullscreen triangle vertices (big-endian float4 pos + float4 color) for Tier-A draws.
       constexpr std::uint32_t k_bench_vb_phys = 0x00560000U;
@@ -5276,8 +5274,8 @@ struct GpuAccuracyLiveChecks {
           (out->tier_a_median_ms > 0.0) ? (out->tier_b_median_ms / out->tier_a_median_ms) : 1.0;
       out->tier_b_overhead_kpi_ok = (out->tier_b_vs_tier_a_ratio <= 1.35);
 
-      (void)xmetal::base::CVarRegistry::Instance().Set<std::string>(
-          "gpu.edram_mode", saved_mode, xmetal::base::CVarSource::kRuntimeOverride);
+      (void)xello::base::CVarRegistry::Instance().Set<std::string>(
+          "gpu.edram_mode", saved_mode, xello::base::CVarSource::kRuntimeOverride);
     }
     tier_a_gfx.Shutdown();
     rov_perf.Shutdown();
@@ -5324,9 +5322,9 @@ struct GpuAccuracyLiveChecks {
 int RunGamesDirGpuAccuracy(const fs::path& games_dir, bool full_mode, const fs::path& profiles_dir,
                            const std::optional<fs::path>& report_json,
                            const std::optional<fs::path>& baseline_dir,
-                           const xmetal::memory::MemoryConfig& mem_config,
-                           const xmetal::kernel::XexKeyRing& key_ring) {
-  XMETAL_SIGNPOST_SCOPE(xmetal::base::LogCategory::kGpu, "cli_games_gpu_accuracy");
+                           const xello::memory::MemoryConfig& mem_config,
+                           const xello::kernel::XexKeyRing& key_ring) {
+  XELLO_SIGNPOST_SCOPE(xello::base::LogCategory::kGpu, "cli_games_gpu_accuracy");
 
   std::error_code ec;
   if (!fs::is_directory(games_dir, ec)) {
@@ -5345,7 +5343,7 @@ int RunGamesDirGpuAccuracy(const fs::path& games_dir, bool full_mode, const fs::
       continue;
     }
     if (entry.is_regular_file(ec)) {
-      if (xmetal::vfs::DetectPackageFormat(p) != xmetal::vfs::PackageFormat::kUnknown) {
+      if (xello::vfs::DetectPackageFormat(p) != xello::vfs::PackageFormat::kUnknown) {
         candidates.push_back(p);
       }
     } else if (entry.is_directory(ec)) {
@@ -5374,19 +5372,19 @@ int RunGamesDirGpuAccuracy(const fs::path& games_dir, bool full_mode, const fs::
     }
   }
 
-  xmetal::memory::Memory memory;
+  xello::memory::Memory memory;
   if (!memory.Initialize(mem_config)) {
     std::cerr << "gpu-accuracy: failed to initialize 512 MiB UMA guest memory\n";
     return 1;
   }
 
   // Probe Metal 4.1 GPU (cleanly supports both live Apple M6 and sandboxed CPU-only runs).
-  const auto probed_caps = xmetal::gpu::metal4::ProbeMetal4Capabilities();
-  xmetal::gpu::metal4::Metal4Context metal_ctx;
-  xmetal::gpu::metal4::PipelineCache pipeline_cache;
+  const auto probed_caps = xello::gpu::metal4::ProbeMetal4Capabilities();
+  xello::gpu::metal4::Metal4Context metal_ctx;
+  xello::gpu::metal4::PipelineCache pipeline_cache;
   bool has_live_gpu = false;
   if (probed_caps.has_device && metal_ctx.Initialize(&memory)) {
-    xmetal::gpu::metal4::PipelineCacheConfig cache_cfg{};
+    xello::gpu::metal4::PipelineCacheConfig cache_cfg{};
     cache_cfg.enable_async_specialization = false;
     cache_cfg.enable_pipeline_serializer = false;
     has_live_gpu = pipeline_cache.Initialize(&metal_ctx, cache_cfg);
@@ -5408,7 +5406,7 @@ int RunGamesDirGpuAccuracy(const fs::path& games_dir, bool full_mode, const fs::
       if (ec || !entry.is_regular_file(ec) || entry.path().extension() != ".toml") {
         continue;
       }
-      const auto loaded = xmetal::runtime::TitleProfile::LoadFromFile(entry.path());
+      const auto loaded = xello::runtime::TitleProfile::LoadFromFile(entry.path());
       if (!loaded.ok) {
         continue;
       }
@@ -5425,7 +5423,7 @@ int RunGamesDirGpuAccuracy(const fs::path& games_dir, bool full_mode, const fs::
           check.edram_mode_valid = check.edram_mode_valid || mode_ok;
           check.edram_mode = mode_str;
           check.matched_profiles.push_back(
-              xmetal::runtime::TitleProfile::FormatTitleId(loaded.profile.title_id));
+              xello::runtime::TitleProfile::FormatTitleId(loaded.profile.title_id));
         }
       }
     }
@@ -5442,7 +5440,7 @@ int RunGamesDirGpuAccuracy(const fs::path& games_dir, bool full_mode, const fs::
   const bool golden_ok =
       RunGpuAccuracyGoldenSuite(memory, has_live_gpu ? &metal_ctx : nullptr, &live_checks);
 
-  std::cout << "X-Metal Phase 7 GPU Accuracy Harness (stage=gpu-accuracy, mode="
+  std::cout << "Xello Phase 7 GPU Accuracy Harness (stage=gpu-accuracy, mode="
             << (full_mode ? "full" : "smoke") << ", titles=" << selected.size() << "/"
             << candidates.size() << ", device=" << live_checks.device_name << ")\n"
             << "  Accuracy Suite: ROV[7e3=" << (live_checks.rov_7e3_bit_exact ? "PASS" : "FAIL")
@@ -5490,12 +5488,12 @@ int RunGamesDirGpuAccuracy(const fs::path& games_dir, bool full_mode, const fs::
     GpuAccuracyTitleRecord rec{};
     rec.filename = item.filename().string();
 
-    xmetal::vfs::VirtualFileSystem vfs;
-    const xmetal::vfs::AutoMountResult mount =
-        vfs.AutoMountPackage(item, xmetal::vfs::kCdromDevicePath, /*host_dir_read_only=*/true);
-    if (mount.status != xmetal::vfs::VfsStatus::kSuccess || mount.device == nullptr) {
+    xello::vfs::VirtualFileSystem vfs;
+    const xello::vfs::AutoMountResult mount =
+        vfs.AutoMountPackage(item, xello::vfs::kCdromDevicePath, /*host_dir_read_only=*/true);
+    if (mount.status != xello::vfs::VfsStatus::kSuccess || mount.device == nullptr) {
       rec.ok = false;
-      rec.error = "mount_failed:" + std::string(xmetal::vfs::ToString(mount.status));
+      rec.error = "mount_failed:" + std::string(xello::vfs::ToString(mount.status));
       rec.total_ms =
           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
       any_failure = true;
@@ -5515,15 +5513,15 @@ int RunGamesDirGpuAccuracy(const fs::path& games_dir, bool full_mode, const fs::
       continue;
     }
 
-    xmetal::kernel::ExportResolver resolver;
+    xello::kernel::ExportResolver resolver;
     resolver.RegisterDefaultPhase1Metadata();
-    xmetal::kernel::ModuleManager mod_mgr(&memory, &resolver);
-    xmetal::kernel::XexLoadResult load_res{};
-    xmetal::kernel::XexModule* mod =
+    xello::kernel::ModuleManager mod_mgr(&memory, &resolver);
+    xello::kernel::XexLoadResult load_res{};
+    xello::kernel::XexModule* mod =
         mod_mgr.LoadModuleFromVfs(xex_vfs_path, vfs, key_ring, &load_res);
     if (mod == nullptr || !load_res.ok() || !mod->is_loaded()) {
       rec.ok = false;
-      rec.error = "xex_load_failed:" + std::string(xmetal::kernel::ToString(load_res.status));
+      rec.error = "xex_load_failed:" + std::string(xello::kernel::ToString(load_res.status));
       rec.total_ms =
           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
       any_failure = true;
@@ -5536,7 +5534,7 @@ int RunGamesDirGpuAccuracy(const fs::path& games_dir, bool full_mode, const fs::
     rec.media_id = mod->media_id();
 
     if (!profiles_dir.empty()) {
-      const auto prof_res = xmetal::runtime::TitleProfile::LoadForTitle(profiles_dir, rec.title_id);
+      const auto prof_res = xello::runtime::TitleProfile::LoadForTitle(profiles_dir, rec.title_id);
       if (prof_res.ok) {
         rec.profile_loaded = true;
         rec.profile_name = prof_res.profile.title_name;
@@ -5549,13 +5547,13 @@ int RunGamesDirGpuAccuracy(const fs::path& games_dir, bool full_mode, const fs::
     const std::uint32_t image_size = mod->image_size();
     const std::uint8_t* host_ptr = memory.TranslateVirtual(base_addr);
     if (host_ptr != nullptr && image_size > 0U) {
-      const auto extracted = xmetal::gpu::ucode::ExtractXenosShadersFromGuestMemory(
+      const auto extracted = xello::gpu::ucode::ExtractXenosShadersFromGuestMemory(
           std::span<const std::uint8_t>(host_ptr, image_size), base_addr, 4096U);
       rec.shaders_extracted = extracted.size();
 
       for (std::size_t idx = 0U; idx < extracted.size(); ++idx) {
         const auto& sh = extracted[idx];
-        const bool is_vs = (sh.shader_type == xmetal::gpu::ucode::ShaderType::kVertex);
+        const bool is_vs = (sh.shader_type == xello::gpu::ucode::ShaderType::kVertex);
         if (is_vs) {
           ++rec.vertex_shaders;
         } else {
@@ -5563,7 +5561,7 @@ int RunGamesDirGpuAccuracy(const fs::path& games_dir, bool full_mode, const fs::
         }
 
         const auto translated =
-            xmetal::gpu::ucode::CompileUcodeToMsl4(sh.ucode_dwords, sh.shader_type);
+            xello::gpu::ucode::CompileUcodeToMsl4(sh.ucode_dwords, sh.shader_type);
         if (!translated.ok || translated.msl_source.empty()) {
           ++rec.mtl4_failed;
           continue;
@@ -5574,18 +5572,18 @@ int RunGamesDirGpuAccuracy(const fs::path& games_dir, bool full_mode, const fs::
         }
 
         if (!is_vs) {
-          xmetal::gpu::ucode::EmitOptions rov_opts{};
+          xello::gpu::ucode::EmitOptions rov_opts{};
           rov_opts.rov_edram_mode = true;
           const auto rov_tr =
-              xmetal::gpu::ucode::CompileUcodeToMsl4(sh.ucode_dwords, sh.shader_type, rov_opts);
+              xello::gpu::ucode::CompileUcodeToMsl4(sh.ucode_dwords, sh.shader_type, rov_opts);
           if (rov_tr.ok && rov_tr.uses_rov_edram) {
             ++rec.rov_ready_pixel_shaders;
           }
         } else {
-          xmetal::gpu::ucode::EmitOptions tess_opts{};
+          xello::gpu::ucode::EmitOptions tess_opts{};
           tess_opts.tessellation_domain_mode = true;
           const auto tess_tr =
-              xmetal::gpu::ucode::CompileUcodeToMsl4(sh.ucode_dwords, sh.shader_type, tess_opts);
+              xello::gpu::ucode::CompileUcodeToMsl4(sh.ucode_dwords, sh.shader_type, tess_opts);
           if (tess_tr.ok && tess_tr.is_tessellation_domain) {
             ++rec.tess_ready_vertex_shaders;
           }
@@ -5826,8 +5824,8 @@ constexpr std::uint32_t EncVpermwi128(std::uint32_t vd, std::uint32_t vb,
   };
 }
 
-[[nodiscard]] xmetal::cpu::ppc::PPCContext MakeAotBenchContext(std::uint64_t iterations) noexcept {
-  xmetal::cpu::ppc::PPCContext ctx{};
+[[nodiscard]] xello::cpu::ppc::PPCContext MakeAotBenchContext(std::uint64_t iterations) noexcept {
+  xello::cpu::ppc::PPCContext ctx{};
   ctx.r[3] = 0x12345ULL;
   ctx.r[4] = 0x9E3779B9ULL;
   ctx.r[5] = 17ULL;
@@ -5884,15 +5882,15 @@ struct AotSpeedupReport {
 };
 
 [[nodiscard]] AotSpeedupReport MeasureAotSpeedup(const fs::path& aot_cache_dir,
-                                                 const xmetal::memory::MemoryConfig& mem_cfg) {
+                                                 const xello::memory::MemoryConfig& mem_cfg) {
   AotSpeedupReport rep{};
-  xmetal::memory::Memory mem_t1;
-  xmetal::memory::Memory mem_t2;
+  xello::memory::Memory mem_t1;
+  xello::memory::Memory mem_t2;
   if (!mem_t1.Initialize(mem_cfg) || !mem_t2.Initialize(mem_cfg)) {
     return rep;
   }
-  if (!mem_t1.AllocateAt(0x82000000U, 0x00100000U, xmetal::memory::PageAccess::kExecuteReadWrite) ||
-      !mem_t2.AllocateAt(0x82000000U, 0x00100000U, xmetal::memory::PageAccess::kExecuteReadWrite)) {
+  if (!mem_t1.AllocateAt(0x82000000U, 0x00100000U, xello::memory::PageAccess::kExecuteReadWrite) ||
+      !mem_t2.AllocateAt(0x82000000U, 0x00100000U, xello::memory::PageAccess::kExecuteReadWrite)) {
     return rep;
   }
 
@@ -5904,19 +5902,19 @@ struct AotSpeedupReport {
   }
   const std::uint32_t end_addr = k_aot_bench_addr + static_cast<std::uint32_t>(words.size() * 4U);
 
-  xmetal::cpu::a64::A64BackendConfig cfg{};
+  xello::cpu::a64::A64BackendConfig cfg{};
   cfg.code_cache_size = 16ULL * 1024ULL * 1024ULL;
   cfg.install_exception_handler = false;
 
-  xmetal::cpu::a64::A64Backend t1_backend;
-  xmetal::cpu::a64::A64Backend t2_backend;
+  xello::cpu::a64::A64Backend t1_backend;
+  xello::cpu::a64::A64Backend t2_backend;
   if (!t1_backend.Initialize(&mem_t1, cfg) || !t2_backend.Initialize(&mem_t2, cfg)) {
     return rep;
   }
 
-  xmetal::cpu::hir::HIRBuilder t1_builder;
-  if (!xmetal::cpu::ppc::PpcFrontend::TranslateFunction(mem_t1, k_aot_bench_addr, end_addr,
-                                                        t1_builder)
+  xello::cpu::hir::HIRBuilder t1_builder;
+  if (!xello::cpu::ppc::PpcFrontend::TranslateFunction(mem_t1, k_aot_bench_addr, end_addr,
+                                                       t1_builder)
            .ok) {
     return rep;
   }
@@ -5925,32 +5923,32 @@ struct AotSpeedupReport {
     return rep;
   }
 
-  xmetal::cpu::aot::AotCompileOptions aot_opts{};
+  xello::cpu::aot::AotCompileOptions aot_opts{};
   aot_opts.validate_hir = true;
-  xmetal::cpu::aot::AotCompiler compiler(t2_backend.features(), aot_opts);
+  xello::cpu::aot::AotCompiler compiler(t2_backend.features(), aot_opts);
   auto t2_comp = compiler.CompileGuestFunction(mem_t2, k_aot_bench_addr, end_addr);
   if (!t2_comp.ok || !t2_comp.audit_report.IsClean()) {
     return rep;
   }
 
-  const std::array<std::uint8_t, 8U> seed = {'X', 'M', 'A', 'O', 'T', 'K', 'P', 'I'};
-  const auto xex_hash = xmetal::cpu::aot::ComputeSha256(seed);
-  const std::uint64_t cpu_mask = xmetal::cpu::aot::ComputeCpuFeatureMask(t2_backend.features());
-  xmetal::cpu::aot::AotArchive archive{};
+  const std::array<std::uint8_t, 8U> seed = {'X', 'L', 'A', 'O', 'T', 'K', 'P', 'I'};
+  const auto xex_hash = xello::cpu::aot::ComputeSha256(seed);
+  const std::uint64_t cpu_mask = xello::cpu::aot::ComputeCpuFeatureMask(t2_backend.features());
+  xello::cpu::aot::AotArchive archive{};
   archive.xex_sha256 = xex_hash;
   archive.cpu_feature_mask = cpu_mask;
   archive.functions.push_back(std::move(t2_comp.function));
 
-  const fs::path cache_file = xmetal::cpu::aot::BuildCacheFilePath(
-      aot_cache_dir, xex_hash, xmetal::cpu::aot::aot_abi_version, cpu_mask);
-  if (xmetal::cpu::aot::WriteArchiveToFile(cache_file, archive) !=
-      xmetal::cpu::aot::AotFormatStatus::kOk) {
+  const fs::path cache_file = xello::cpu::aot::BuildCacheFilePath(
+      aot_cache_dir, xex_hash, xello::cpu::aot::aot_abi_version, cpu_mask);
+  if (xello::cpu::aot::WriteArchiveToFile(cache_file, archive) !=
+      xello::cpu::aot::AotFormatStatus::kOk) {
     return rep;
   }
 
-  xmetal::cpu::aot::AotLoader loader;
+  xello::cpu::aot::AotLoader loader;
   const auto load_res = loader.LoadWarmCache(
-      cache_file, xex_hash, cpu_mask, xmetal::cpu::aot::AotRuntimeSymbols::FromBackend(t2_backend),
+      cache_file, xex_hash, cpu_mask, xello::cpu::aot::AotRuntimeSymbols::FromBackend(t2_backend),
       t2_backend.code_cache());
   if (!load_res.ok) {
     return rep;
@@ -6012,7 +6010,7 @@ struct AotSpeedupReport {
 }
 
 int RunBenchmarkAot(std::string_view mode, std::uint32_t batches,
-                    const xmetal::memory::MemoryConfig& mem_cfg) {
+                    const xello::memory::MemoryConfig& mem_cfg) {
   const bool is_tier1 = EqualsIgnoreCaseAscii(mode, "tier1");
   const bool is_tier2 = EqualsIgnoreCaseAscii(mode, "tier2");
   if (!is_tier1 && !is_tier2) {
@@ -6021,9 +6019,9 @@ int RunBenchmarkAot(std::string_view mode, std::uint32_t batches,
   }
   const std::uint32_t eff_batches = std::max<std::uint32_t>(batches, 1U);
 
-  xmetal::memory::Memory memory;
+  xello::memory::Memory memory;
   if (!memory.Initialize(mem_cfg) ||
-      !memory.AllocateAt(0x82000000U, 0x00100000U, xmetal::memory::PageAccess::kExecuteReadWrite)) {
+      !memory.AllocateAt(0x82000000U, 0x00100000U, xello::memory::PageAccess::kExecuteReadWrite)) {
     std::cerr << "benchmark-aot: failed to initialize guest memory\n";
     return 1;
   }
@@ -6034,11 +6032,11 @@ int RunBenchmarkAot(std::string_view mode, std::uint32_t batches,
   }
   const std::uint32_t end_addr = k_aot_bench_addr + static_cast<std::uint32_t>(words.size() * 4U);
 
-  xmetal::cpu::a64::A64BackendConfig cfg{};
+  xello::cpu::a64::A64BackendConfig cfg{};
   cfg.code_cache_size = 16ULL * 1024ULL * 1024ULL;
   cfg.install_exception_handler = false;
 
-  xmetal::cpu::a64::A64Backend backend;
+  xello::cpu::a64::A64Backend backend;
   if (!backend.Initialize(&memory, cfg)) {
     std::cerr << "benchmark-aot: failed to initialize A64Backend\n";
     return 1;
@@ -6049,12 +6047,12 @@ int RunBenchmarkAot(std::string_view mode, std::uint32_t batches,
   std::uint64_t gameplay_wx_toggles = 0U;
   double warm_load_ms = 0.0;
   std::size_t code_bytes = 0U;
-  xmetal::cpu::aot::AotLoader aot_loader;
+  xello::cpu::aot::AotLoader aot_loader;
 
   if (is_tier1) {
-    xmetal::cpu::hir::HIRBuilder builder;
-    if (!xmetal::cpu::ppc::PpcFrontend::TranslateFunction(memory, k_aot_bench_addr, end_addr,
-                                                          builder)
+    xello::cpu::hir::HIRBuilder builder;
+    if (!xello::cpu::ppc::PpcFrontend::TranslateFunction(memory, k_aot_bench_addr, end_addr,
+                                                         builder)
              .ok) {
       std::cerr << "benchmark-aot: Tier-1 translation failed\n";
       return 1;
@@ -6067,35 +6065,35 @@ int RunBenchmarkAot(std::string_view mode, std::uint32_t batches,
     entry_code = comp.host_code;
     code_bytes = comp.host_code_bytes;
   } else {
-    xmetal::cpu::aot::AotCompileOptions aot_opts{};
+    xello::cpu::aot::AotCompileOptions aot_opts{};
     aot_opts.validate_hir = true;
-    xmetal::cpu::aot::AotCompiler compiler(backend.features(), aot_opts);
+    xello::cpu::aot::AotCompiler compiler(backend.features(), aot_opts);
     auto comp = compiler.CompileGuestFunction(memory, k_aot_bench_addr, end_addr);
     if (!comp.ok || !comp.audit_report.IsClean()) {
       std::cerr << "benchmark-aot: Tier-2 AOT compile failed: " << comp.error << "\n";
       return 1;
     }
-    const std::array<std::uint8_t, 8U> seed = {'X', 'M', 'A', 'O', 'T', 'B', 'E', 'N'};
-    const auto xex_hash = xmetal::cpu::aot::ComputeSha256(seed);
-    const std::uint64_t cpu_mask = xmetal::cpu::aot::ComputeCpuFeatureMask(backend.features());
-    xmetal::cpu::aot::AotArchive archive{};
+    const std::array<std::uint8_t, 8U> seed = {'X', 'L', 'A', 'O', 'T', 'B', 'E', 'N'};
+    const auto xex_hash = xello::cpu::aot::ComputeSha256(seed);
+    const std::uint64_t cpu_mask = xello::cpu::aot::ComputeCpuFeatureMask(backend.features());
+    xello::cpu::aot::AotArchive archive{};
     archive.xex_sha256 = xex_hash;
     archive.cpu_feature_mask = cpu_mask;
     archive.functions.push_back(std::move(comp.function));
 
     const fs::path tmp_dir =
         fs::temp_directory_path() /
-        ("xmetal_aot_bench_" + std::to_string(static_cast<std::uint64_t>(
-                                   std::chrono::steady_clock::now().time_since_epoch().count())));
-    const fs::path cache_file = xmetal::cpu::aot::BuildCacheFilePath(
-        tmp_dir, xex_hash, xmetal::cpu::aot::aot_abi_version, cpu_mask);
-    const auto write_st = xmetal::cpu::aot::WriteArchiveToFile(cache_file, archive);
-    if (write_st != xmetal::cpu::aot::AotFormatStatus::kOk) {
-      std::cerr << "benchmark-aot: failed to write .xmaot cache file\n";
+        ("xello_aot_bench_" + std::to_string(static_cast<std::uint64_t>(
+                                  std::chrono::steady_clock::now().time_since_epoch().count())));
+    const fs::path cache_file = xello::cpu::aot::BuildCacheFilePath(
+        tmp_dir, xex_hash, xello::cpu::aot::aot_abi_version, cpu_mask);
+    const auto write_st = xello::cpu::aot::WriteArchiveToFile(cache_file, archive);
+    if (write_st != xello::cpu::aot::AotFormatStatus::kOk) {
+      std::cerr << "benchmark-aot: failed to write .xlaot cache file\n";
       return 1;
     }
     const auto load_res = aot_loader.LoadWarmCache(
-        cache_file, xex_hash, cpu_mask, xmetal::cpu::aot::AotRuntimeSymbols::FromBackend(backend),
+        cache_file, xex_hash, cpu_mask, xello::cpu::aot::AotRuntimeSymbols::FromBackend(backend),
         backend.code_cache());
     std::error_code rm_ec;
     fs::remove_all(tmp_dir, rm_ec);
@@ -6142,7 +6140,7 @@ int RunBenchmarkAot(std::string_view mode, std::uint32_t batches,
     gameplay_wx_toggles = aot_loader.gameplay_wx_toggles();
   }
 
-  std::cout << "X-Metal AOT Benchmark (mode=" << (is_tier2 ? "tier2" : "tier1")
+  std::cout << "Xello AOT Benchmark (mode=" << (is_tier2 ? "tier2" : "tier1")
             << ", batches=" << eff_batches << ", guest_iters=" << total_guest_iters
             << ", code_bytes=" << code_bytes << ")\n"
             << "  elapsed_ms=" << std::fixed << std::setprecision(3) << elapsed_ms
@@ -6245,9 +6243,9 @@ struct FullSoakLiveGpuReport {
 int RunGamesDirFullSoak(const fs::path& games_dir, bool full_mode,
                         const std::optional<fs::path>& report_json,
                         const std::optional<fs::path>& baseline_dir,
-                        const xmetal::memory::MemoryConfig& mem_config,
-                        const xmetal::kernel::XexKeyRing& key_ring) {
-  XMETAL_SIGNPOST_SCOPE(xmetal::base::LogCategory::kRuntime, "cli_games_full_soak");
+                        const xello::memory::MemoryConfig& mem_config,
+                        const xello::kernel::XexKeyRing& key_ring) {
+  XELLO_SIGNPOST_SCOPE(xello::base::LogCategory::kRuntime, "cli_games_full_soak");
 
   std::error_code ec;
   if (!fs::is_directory(games_dir, ec)) {
@@ -6266,7 +6264,7 @@ int RunGamesDirFullSoak(const fs::path& games_dir, bool full_mode,
       continue;
     }
     if (entry.is_regular_file(ec)) {
-      if (xmetal::vfs::DetectPackageFormat(p) != xmetal::vfs::PackageFormat::kUnknown) {
+      if (xello::vfs::DetectPackageFormat(p) != xello::vfs::PackageFormat::kUnknown) {
         candidates.push_back(p);
       }
     } else if (entry.is_directory(ec)) {
@@ -6300,7 +6298,7 @@ int RunGamesDirFullSoak(const fs::path& games_dir, bool full_mode,
       baseline_dir.has_value()
           ? (*baseline_dir / "phase8-cache")
           : (fs::temp_directory_path() /
-             ("xmetal_phase8_soak_" +
+             ("xello_phase8_soak_" +
               std::to_string(static_cast<std::uint64_t>(
                   std::chrono::steady_clock::now().time_since_epoch().count()))));
   const fs::path aot_cache_dir = cache_root / "aot";
@@ -6314,39 +6312,39 @@ int RunGamesDirFullSoak(const fs::path& games_dir, bool full_mode,
   // 2. Probe Metal 4.1 GPU & verify MetalFX 4.1 + EDR + DisplayLink contracts.
   FullSoakLiveGpuReport gpu_rep{};
   {
-    const auto r120 = xmetal::gpu::metal4::FrameRateRangeConfig::ClampedForTargetFps(120U);
-    xmetal::gpu::metal4::DisplayLayerConfig edr_cfg{};
+    const auto r120 = xello::gpu::metal4::FrameRateRangeConfig::ClampedForTargetFps(120U);
+    xello::gpu::metal4::DisplayLayerConfig edr_cfg{};
     edr_cfg.request_hdr_edr = true;
     edr_cfg.display_max_edr_headroom = 4.0F;
-    const auto edr_resolved = xmetal::gpu::metal4::ResolveDisplayLayerConfig(edr_cfg);
-    xmetal::gpu::metal4::SpatialScalerDesc sp_desc{};
+    const auto edr_resolved = xello::gpu::metal4::ResolveDisplayLayerConfig(edr_cfg);
+    xello::gpu::metal4::SpatialScalerDesc sp_desc{};
     gpu_rep.display_contracts_ok = r120.IsValid() && edr_resolved.edr_active && sp_desc.Validate();
   }
 
-  xmetal::memory::Memory memory;
+  xello::memory::Memory memory;
   if (!memory.Initialize(mem_config)) {
     std::cerr << "full-soak: failed to initialize 512 MiB UMA guest memory\n";
     return 1;
   }
 
-  const auto probed_caps = xmetal::gpu::metal4::ProbeMetal4Capabilities();
-  xmetal::gpu::metal4::Metal4Context metal_ctx;
+  const auto probed_caps = xello::gpu::metal4::ProbeMetal4Capabilities();
+  xello::gpu::metal4::Metal4Context metal_ctx;
   bool has_live_gpu = false;
   if (probed_caps.has_device && metal_ctx.Initialize(&memory)) {
     has_live_gpu = true;
     gpu_rep.gpu_available = true;
     gpu_rep.device_name = probed_caps.device_name;
 
-    xmetal::gpu::metal4::MetalFxPresenter presenter;
+    xello::gpu::metal4::MetalFxPresenter presenter;
     if (presenter.Initialize(&metal_ctx)) {
       gpu_rep.supports_neural_accelerators = presenter.supports_neural_accelerators();
       const auto bench = presenter.BenchmarkSpatial720pTo4KMs(
-          3U, 15U, xmetal::gpu::metal4::SpatialColorProcessingMode::kHdr);
+          3U, 15U, xello::gpu::metal4::SpatialColorProcessingMode::kHdr);
       gpu_rep.spatial_720p_to_4k_ok = bench.ok;
       gpu_rep.spatial_720p_to_4k_median_ms = bench.median_gpu_ms;
       gpu_rep.spatial_720p_to_4k_kpi_ok = bench.ok && bench.meets_kpi;
 
-      xmetal::gpu::metal4::TemporalScalerDesc tdesc{};
+      xello::gpu::metal4::TemporalScalerDesc tdesc{};
       tdesc.input_width = 640U;
       tdesc.input_height = 360U;
       tdesc.output_width = 1280U;
@@ -6354,7 +6352,7 @@ int RunGamesDirFullSoak(const fs::path& games_dir, bool full_mode,
       tdesc.output_resolution_motion_vectors_enabled = true;
       tdesc.jittered_motion_vectors_enabled = true;
       tdesc.reactive_mask_enabled = true;
-      xmetal::gpu::metal4::TemporalFrameParams tparams{};
+      xello::gpu::metal4::TemporalFrameParams tparams{};
       tparams.input_content_width = 576U;
       tparams.input_content_height = 320U;
       tparams.color_offset = {.x = 32U, .y = 16U};
@@ -6371,14 +6369,14 @@ int RunGamesDirFullSoak(const fs::path& games_dir, bool full_mode,
       tparams.reset = true;
       gpu_rep.temporal_subrect_ok = presenter.VerifyTemporalUpscale(tdesc, tparams).ok;
 
-      xmetal::gpu::metal4::FrameInterpolatorDesc fdesc{};
+      xello::gpu::metal4::FrameInterpolatorDesc fdesc{};
       fdesc.input_width = 640U;
       fdesc.input_height = 360U;
       fdesc.output_width = 640U;
       fdesc.output_height = 360U;
       fdesc.enable_ui_texture = true;
       fdesc.requires_prev_color_texture = false;
-      xmetal::gpu::metal4::FrameInterpolatorParams fparams{};
+      xello::gpu::metal4::FrameInterpolatorParams fparams{};
       fparams.content_width = 576U;
       fparams.content_height = 320U;
       fparams.depth_offset = {.x = 32U, .y = 16U};
@@ -6410,7 +6408,7 @@ int RunGamesDirFullSoak(const fs::path& games_dir, bool full_mode,
     }
   }
 
-  std::cout << "X-Metal Phase 8 Full-Soak Harness (stage=full-soak, mode="
+  std::cout << "Xello Phase 8 Full-Soak Harness (stage=full-soak, mode="
             << (full_mode ? "full" : "smoke") << ", titles=" << selected.size() << "/"
             << candidates.size() << ", device=" << gpu_rep.device_name << ")\n"
             << "  AOT KPI:     Tier-1=" << std::fixed << std::setprecision(1)
@@ -6451,12 +6449,12 @@ int RunGamesDirFullSoak(const fs::path& games_dir, bool full_mode,
     FullSoakTitleRecord rec{};
     rec.filename = item.filename().string();
 
-    xmetal::vfs::VirtualFileSystem vfs;
-    const xmetal::vfs::AutoMountResult mount =
-        vfs.AutoMountPackage(item, xmetal::vfs::kCdromDevicePath, /*host_dir_read_only=*/true);
-    if (mount.status != xmetal::vfs::VfsStatus::kSuccess || mount.device == nullptr) {
+    xello::vfs::VirtualFileSystem vfs;
+    const xello::vfs::AutoMountResult mount =
+        vfs.AutoMountPackage(item, xello::vfs::kCdromDevicePath, /*host_dir_read_only=*/true);
+    if (mount.status != xello::vfs::VfsStatus::kSuccess || mount.device == nullptr) {
       rec.ok = false;
-      rec.error = "mount_failed:" + std::string(xmetal::vfs::ToString(mount.status));
+      rec.error = "mount_failed:" + std::string(xello::vfs::ToString(mount.status));
       rec.total_ms =
           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
       any_failure = true;
@@ -6476,15 +6474,15 @@ int RunGamesDirFullSoak(const fs::path& games_dir, bool full_mode,
       continue;
     }
 
-    xmetal::kernel::ExportResolver resolver;
+    xello::kernel::ExportResolver resolver;
     resolver.RegisterDefaultPhase1Metadata();
-    xmetal::kernel::ModuleManager mod_mgr(&memory, &resolver);
-    xmetal::kernel::XexLoadResult load_res{};
-    xmetal::kernel::XexModule* mod =
+    xello::kernel::ModuleManager mod_mgr(&memory, &resolver);
+    xello::kernel::XexLoadResult load_res{};
+    xello::kernel::XexModule* mod =
         mod_mgr.LoadModuleFromVfs(xex_vfs_path, vfs, key_ring, &load_res);
     if (mod == nullptr || !load_res.ok() || !mod->is_loaded()) {
       rec.ok = false;
-      rec.error = "xex_load_failed:" + std::string(xmetal::kernel::ToString(load_res.status));
+      rec.error = "xex_load_failed:" + std::string(xello::kernel::ToString(load_res.status));
       rec.total_ms =
           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
       any_failure = true;
@@ -6501,36 +6499,36 @@ int RunGamesDirFullSoak(const fs::path& games_dir, bool full_mode,
     if (!ParseSha256HexBytes(mod->headers().sha256_hex, &xex_sha256)) {
       const std::array<std::uint32_t, 3U> fallback = {rec.title_id, rec.media_id,
                                                       mod->entry_point()};
-      xex_sha256 = xmetal::cpu::aot::ComputeSha256(std::span<const std::uint8_t>(
+      xex_sha256 = xello::cpu::aot::ComputeSha256(std::span<const std::uint8_t>(
           reinterpret_cast<const std::uint8_t*>(fallback.data()), sizeof(fallback)));
     }
 
     // --- Part A: Cold -> Warm Tier-2 AOT Cache Pass ---
     {
-      xmetal::cpu::a64::A64BackendConfig a64_cfg{};
+      xello::cpu::a64::A64BackendConfig a64_cfg{};
       a64_cfg.code_cache_size = 32ULL * 1024ULL * 1024ULL;
       a64_cfg.install_exception_handler = false;
 
       // Remove prior cache file for this title so cold pass truly exercises cold -> flush -> warm.
       const std::uint64_t cpu_mask =
-          xmetal::cpu::aot::ComputeCpuFeatureMask(xmetal::cpu::a64::A64CpuFeatures::DetectHost());
-      const fs::path expected_xmaot = xmetal::cpu::aot::BuildCacheFilePath(
-          aot_cache_dir, xex_sha256, xmetal::cpu::aot::aot_abi_version, cpu_mask);
-      fs::remove(expected_xmaot, ec);
+          xello::cpu::aot::ComputeCpuFeatureMask(xello::cpu::a64::A64CpuFeatures::DetectHost());
+      const fs::path expected_xlaot = xello::cpu::aot::BuildCacheFilePath(
+          aot_cache_dir, xex_sha256, xello::cpu::aot::aot_abi_version, cpu_mask);
+      fs::remove(expected_xlaot, ec);
 
       // Cold pass on QOS_CLASS_UTILITY Efficiency cores
       const auto cold_t0 = std::chrono::steady_clock::now();
       {
-        xmetal::cpu::a64::A64Backend cold_backend;
-        xmetal::cpu::aot::AotCacheManager cold_aot;
+        xello::cpu::a64::A64Backend cold_backend;
+        xello::cpu::aot::AotCacheManager cold_aot;
         if (cold_backend.Initialize(&memory, a64_cfg)) {
-          xmetal::cpu::aot::AotCacheConfig aot_cfg{};
+          xello::cpu::aot::AotCacheConfig aot_cfg{};
           aot_cfg.enabled = true;
           aot_cfg.enable_background_worker = true;
           aot_cfg.auto_save_on_shutdown = false;
           aot_cfg.cache_dir = aot_cache_dir;
           if (cold_aot.Initialize(&cold_backend, aot_cfg)) {
-            std::vector<xmetal::cpu::aot::PdataFunctionRange> ranges;
+            std::vector<xello::cpu::aot::PdataFunctionRange> ranges;
             ranges.reserve(mod->pdata_functions().size());
             for (const auto& fn : mod->pdata_functions()) {
               if (fn.begin_address != 0U && fn.end_address > fn.begin_address) {
@@ -6554,7 +6552,7 @@ int RunGamesDirFullSoak(const fs::path& games_dir, bool full_mode,
               if (span_bytes < 8U || span_bytes > 4096U) {
                 continue;
               }
-              xmetal::cpu::aot::HotFunctionCandidate cand{};
+              xello::cpu::aot::HotFunctionCandidate cand{};
               cand.guest_addr = fn.begin_address;
               cand.guest_end_addr = fn.end_address;
               cand.execution_count = 100U;
@@ -6573,16 +6571,16 @@ int RunGamesDirFullSoak(const fs::path& games_dir, bool full_mode,
       rec.aot_cold_compile_ms =
           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cold_t0)
               .count();
-      if (fs::is_regular_file(expected_xmaot, ec)) {
-        rec.aot_file_bytes = fs::file_size(expected_xmaot, ec);
+      if (fs::is_regular_file(expected_xlaot, ec)) {
+        rec.aot_file_bytes = fs::file_size(expected_xlaot, ec);
       }
 
       // Warm pass: fresh A64Backend + AotCacheManager -> single-shot MAP_JIT load
       {
-        xmetal::cpu::a64::A64Backend warm_backend;
-        xmetal::cpu::aot::AotCacheManager warm_aot;
+        xello::cpu::a64::A64Backend warm_backend;
+        xello::cpu::aot::AotCacheManager warm_aot;
         if (warm_backend.Initialize(&memory, a64_cfg)) {
-          xmetal::cpu::aot::AotCacheConfig aot_cfg{};
+          xello::cpu::aot::AotCacheConfig aot_cfg{};
           aot_cfg.enabled = true;
           aot_cfg.enable_background_worker = false;
           aot_cfg.auto_save_on_shutdown = false;
@@ -6608,18 +6606,18 @@ int RunGamesDirFullSoak(const fs::path& games_dir, bool full_mode,
     const std::uint8_t* host_ptr = memory.TranslateVirtual(mod->base_address());
     auto extracted =
         (host_ptr != nullptr && mod->image_size() > 0U)
-            ? xmetal::gpu::ucode::ExtractXenosShadersFromGuestMemory(
+            ? xello::gpu::ucode::ExtractXenosShadersFromGuestMemory(
                   std::span<const std::uint8_t>(host_ptr, mod->image_size()), mod->base_address(),
                   256U)
-            : decltype(xmetal::gpu::ucode::ExtractXenosShadersFromGuestMemory({}, 0U, 0U)){};
+            : decltype(xello::gpu::ucode::ExtractXenosShadersFromGuestMemory({}, 0U, 0U)){};
     rec.shaders_extracted = extracted.size();
 
     if (has_live_gpu) {
       rec.shader_gpu_tested = true;
       const std::uint32_t eff_title_id = (rec.title_id != 0U) ? rec.title_id : 0x584D0008U;
-      const fs::path expected_archive = xmetal::gpu::metal4::BuildShaderArchivePath(
+      const fs::path expected_archive = xello::gpu::metal4::BuildShaderArchivePath(
           shader_cache_dir, eff_title_id,
-          xmetal::gpu::metal4::DetectGpuFamilyTag(metal_ctx.Capabilities()));
+          xello::gpu::metal4::DetectGpuFamilyTag(metal_ctx.Capabilities()));
       fs::remove(expected_archive, ec);
 
       // Build one canonical VS/PS PSO pair + extracted retail shaders to harvest into MTL4Archive.
@@ -6644,7 +6642,7 @@ int RunGamesDirFullSoak(const fs::path& games_dir, bool full_mode,
           (static_cast<std::uint64_t>(eff_title_id) << 32U) | 0xA0000001ULL;
       const std::uint64_t ps_hash =
           (static_cast<std::uint64_t>(eff_title_id) << 32U) | 0xB0000002ULL;
-      xmetal::gpu::metal4::RenderPipelineKey pso_key{};
+      xello::gpu::metal4::RenderPipelineKey pso_key{};
       pso_key.vs_hash = vs_hash;
       pso_key.ps_hash = ps_hash;
       pso_key.color_target_mask = 0x1U;
@@ -6653,24 +6651,24 @@ int RunGamesDirFullSoak(const fs::path& games_dir, bool full_mode,
 
       // Cold pass: harvest PSO + extracted shaders -> FlushTitleArchiveSync()
       {
-        xmetal::gpu::metal4::PipelineCache cold_cache;
-        xmetal::gpu::metal4::PipelineCacheConfig ccfg{};
+        xello::gpu::metal4::PipelineCache cold_cache;
+        xello::gpu::metal4::PipelineCacheConfig ccfg{};
         ccfg.enable_async_specialization = true;
         ccfg.enable_pipeline_serializer = true;
         if (cold_cache.Initialize(&metal_ctx, ccfg) &&
             cold_cache.OpenTitleArchive(eff_title_id, shader_cache_dir)) {
-          (void)cold_cache.RegisterMsl4Shader(vs_hash, xmetal::gpu::ShaderType::kVertex,
+          (void)cold_cache.RegisterMsl4Shader(vs_hash, xello::gpu::ShaderType::kVertex,
                                               k_soak_vs_msl, "soak_vs");
-          (void)cold_cache.RegisterMsl4Shader(ps_hash, xmetal::gpu::ShaderType::kPixel,
+          (void)cold_cache.RegisterMsl4Shader(ps_hash, xello::gpu::ShaderType::kPixel,
                                               k_soak_ps_msl, "soak_ps");
           (void)cold_cache.GetOrCreateRenderPipeline(pso_key);
           constexpr std::size_t k_max_soak_shaders = 16U;
           for (std::size_t si = 0U; si < std::min(extracted.size(), k_max_soak_shaders); ++si) {
             const auto& sh = extracted[si];
-            const xmetal::gpu::ShaderType gpu_type =
-                (sh.shader_type == xmetal::gpu::ucode::ShaderType::kVertex)
-                    ? xmetal::gpu::ShaderType::kVertex
-                    : xmetal::gpu::ShaderType::kPixel;
+            const xello::gpu::ShaderType gpu_type =
+                (sh.shader_type == xello::gpu::ucode::ShaderType::kVertex)
+                    ? xello::gpu::ShaderType::kVertex
+                    : xello::gpu::ShaderType::kPixel;
             const auto res = cold_cache.GetOrCompileShader(sh.ucode_dwords, gpu_type);
             if (res.ok) {
               ++rec.shaders_cold_compiled;
@@ -6685,15 +6683,15 @@ int RunGamesDirFullSoak(const fs::path& games_dir, bool full_mode,
 
       // Warm pass: fresh PipelineCache -> OpenTitleArchive() loads .mtl4archive (< 500 ms)
       {
-        xmetal::gpu::metal4::PipelineCache warm_cache;
-        xmetal::gpu::metal4::PipelineCacheConfig wcfg{};
+        xello::gpu::metal4::PipelineCache warm_cache;
+        xello::gpu::metal4::PipelineCacheConfig wcfg{};
         wcfg.enable_async_specialization = false;
         wcfg.enable_pipeline_serializer = true;
         if (warm_cache.Initialize(&metal_ctx, wcfg) &&
             warm_cache.OpenTitleArchive(eff_title_id, shader_cache_dir)) {
-          (void)warm_cache.RegisterMsl4Shader(vs_hash, xmetal::gpu::ShaderType::kVertex,
+          (void)warm_cache.RegisterMsl4Shader(vs_hash, xello::gpu::ShaderType::kVertex,
                                               k_soak_vs_msl, "soak_vs");
-          (void)warm_cache.RegisterMsl4Shader(ps_hash, xmetal::gpu::ShaderType::kPixel,
+          (void)warm_cache.RegisterMsl4Shader(ps_hash, xello::gpu::ShaderType::kPixel,
                                               k_soak_ps_msl, "soak_ps");
           const auto pso_res = warm_cache.GetOrCreateRenderPipeline(pso_key);
           const auto wst = warm_cache.Stats();
@@ -6811,7 +6809,7 @@ int RunCli(int argc, char* argv[]) {
   }
 
   // Register Phase 1 CVars in the centralized registry.
-  auto& cvars = xmetal::base::CVarRegistry::Instance();
+  auto& cvars = xello::base::CVarRegistry::Instance();
   auto cvar_log_level =
       cvars.Register<std::string>("general", "log_level", "warn", "CLI log verbosity level");
   auto cvar_enable_os_log =
@@ -6828,14 +6826,14 @@ int RunCli(int argc, char* argv[]) {
       "gpu", "capture_frame", -1, "Optional frame index to capture into a .gputrace document");
   auto cvar_capture_output = cvars.Register<std::string>(
       "gpu", "capture_output", "", "Optional output path for .gputrace frame capture");
-  xmetal::gpu::metal4::RegisterEdramModeCVar();
-  xmetal::cpu::aot::RegisterAotCVars();
-  xmetal::gpu::metal4::RegisterShaderCacheCVars();
-  xmetal::gpu::metal4::RegisterMetalFxCVars();
-  (void)xmetal::apu::RegisterApuCVars();
-  xmetal::hid::EnsureHidCVarsRegistered();
+  xello::gpu::metal4::RegisterEdramModeCVar();
+  xello::cpu::aot::RegisterAotCVars();
+  xello::gpu::metal4::RegisterShaderCacheCVars();
+  xello::gpu::metal4::RegisterMetalFxCVars();
+  (void)xello::apu::RegisterApuCVars();
+  xello::hid::EnsureHidCVarsRegistered();
 
-  // Load config/default.config.toml (if present), then environment variables (XMETAL_*).
+  // Load config/default.config.toml (if present), then environment variables (XELLO_*).
   std::optional<fs::path> config_override;
   bool show_version = false;
   bool show_host_info = false;
@@ -7047,9 +7045,9 @@ int RunCli(int argc, char* argv[]) {
   std::error_code ec;
   const fs::path toml_path = config_override.value_or(fs::path("config") / "default.config.toml");
   if (fs::is_regular_file(toml_path, ec)) {
-    (void)cvars.LoadTomlFile(toml_path, xmetal::base::CVarSource::kGlobalToml);
+    (void)cvars.LoadTomlFile(toml_path, xello::base::CVarSource::kGlobalToml);
   }
-  (void)cvars.LoadFromEnvironment("XMETAL_");
+  (void)cvars.LoadFromEnvironment("XELLO_");
   if (!cvar_cli_args.empty()) {
     const auto parse_res = cvars.ParseCommandLine(cvar_cli_args);
     for (const auto& err : parse_res.errors) {
@@ -7060,28 +7058,28 @@ int RunCli(int argc, char* argv[]) {
     }
   }
   if (capture_frame_opt.has_value()) {
-    (void)cvar_capture_frame.Set(*capture_frame_opt, xmetal::base::CVarSource::kCli);
+    (void)cvar_capture_frame.Set(*capture_frame_opt, xello::base::CVarSource::kCli);
   }
   if (capture_output_opt.has_value()) {
-    (void)cvar_capture_output.Set(capture_output_opt->string(), xmetal::base::CVarSource::kCli);
+    (void)cvar_capture_output.Set(capture_output_opt->string(), xello::base::CVarSource::kCli);
   }
 
-  // Initialize Unified Logging (com.xmetal.emulator) + spdlog.
+  // Initialize Unified Logging (com.xello.emulator) + spdlog.
   // Keep CLI stdout clean by routing logs at info+ to os_log while keeping console logs at warn+
   // unless the user explicitly requested trace/debug via CLI/Env.
-  xmetal::base::LogConfig log_cfg{};
+  xello::base::LogConfig log_cfg{};
   log_cfg.enable_os_log = cvar_enable_os_log.Get();
-  log_cfg.enable_console = (cvar_log_level.Source() >= xmetal::base::CVarSource::kEnv);
-  if (const auto parsed_level = xmetal::base::ParseLogLevel(cvar_log_level.Get())) {
+  log_cfg.enable_console = (cvar_log_level.Source() >= xello::base::CVarSource::kEnv);
+  if (const auto parsed_level = xello::base::ParseLogLevel(cvar_log_level.Get())) {
     log_cfg.level = *parsed_level;
   } else {
-    log_cfg.level = xmetal::base::LogLevel::kInfo;
+    log_cfg.level = xello::base::LogLevel::kInfo;
   }
-  xmetal::base::InitLogging(log_cfg);
-  xmetal::base::SetSignpostsEnabled(cvar_enable_signposts.Get());
+  xello::base::InitLogging(log_cfg);
+  xello::base::SetSignpostsEnabled(cvar_enable_signposts.Get());
 
-  const auto build_emulator_config = [&]() -> xmetal::runtime::EmulatorConfig {
-    xmetal::runtime::EmulatorConfig cfg{};
+  const auto build_emulator_config = [&]() -> xello::runtime::EmulatorConfig {
+    xello::runtime::EmulatorConfig cfg{};
     cfg.gpu_backend = ParseGpuBackend(gpu_backend_arg);
     cfg.audio_backend = ParseAudioBackend(audio_backend_arg);
     cfg.input_backend = ParseInputBackend(input_backend_arg);
@@ -7110,7 +7108,7 @@ int RunCli(int argc, char* argv[]) {
   int exit_code = 0;
 
   if (benchmark_aot_mode.has_value()) {
-    xmetal::memory::MemoryConfig mem_cfg{};
+    xello::memory::MemoryConfig mem_cfg{};
     mem_cfg.protect_zero = cvar_protect_zero.Get();
     mem_cfg.scribble_heap = cvar_scribble_heap.Get();
     exit_code = phase8_cli::RunBenchmarkAot(*benchmark_aot_mode, benchmark_aot_batches, mem_cfg);
@@ -7120,19 +7118,19 @@ int RunCli(int argc, char* argv[]) {
       PrintUsage();
       exit_code = 1;
     } else {
-      const xmetal::runtime::EmulatorConfig emu_cfg = build_emulator_config();
+      const xello::runtime::EmulatorConfig emu_cfg = build_emulator_config();
       exit_code =
           RunSingleTitle(*run_target_path, emu_cfg, timeout_ms_opt.value_or(0U), report_json);
     }
   } else if (run_ppc_cmd) {
-    xmetal::memory::MemoryConfig mem_cfg{};
+    xello::memory::MemoryConfig mem_cfg{};
     mem_cfg.protect_zero = cvar_protect_zero.Get();
     mem_cfg.scribble_heap = cvar_scribble_heap.Get();
     exit_code = RunPpcBenchmarks(bench_name, bench_threads, bench_duration_ms, mem_cfg);
   } else if (vfs_dump_path.has_value()) {
     exit_code = RunVfsDump(*vfs_dump_path);
   } else if (EqualsIgnoreCaseAscii(stage, "playtest")) {
-    xmetal::cli::PlaytestCliOptions pt_opts{};
+    xello::cli::PlaytestCliOptions pt_opts{};
     pt_opts.title_path = std::move(title_path);
     pt_opts.games_dir = std::move(games_dir);
     pt_opts.system_update_dir = std::move(system_update_dir);
@@ -7149,7 +7147,7 @@ int RunCli(int argc, char* argv[]) {
     pt_opts.capture_gputrace_on_error = playtest_capture_gputrace_on_error;
     pt_opts.gpu_backend = std::move(playtest_gpu_arg);
     pt_opts.base_emu_config = build_emulator_config();
-    exit_code = xmetal::cli::RunPlaytestStage(pt_opts);
+    exit_code = xello::cli::RunPlaytestStage(pt_opts);
   } else if (games_dir.has_value() || system_update_dir.has_value()) {
     if (stage.empty()) {
       stage = "vfs-xex";
@@ -7169,11 +7167,11 @@ int RunCli(int argc, char* argv[]) {
                    "audio-soak, gpu-accuracy, full-soak, playtest)\n";
       exit_code = 1;
     } else if (is_full_soak) {
-      xmetal::memory::MemoryConfig mem_cfg{};
+      xello::memory::MemoryConfig mem_cfg{};
       mem_cfg.protect_zero = cvar_protect_zero.Get();
       mem_cfg.scribble_heap = cvar_scribble_heap.Get();
 
-      xmetal::kernel::XexKeyRing key_ring;
+      xello::kernel::XexKeyRing key_ring;
       (void)key_ring.LoadFromDefaultLocations(cvar_retail_key.Get());
 
       if (games_dir.has_value()) {
@@ -7184,11 +7182,11 @@ int RunCli(int argc, char* argv[]) {
                                                     baseline_dir, mem_cfg, key_ring);
       }
     } else if (is_gpu_accuracy) {
-      xmetal::memory::MemoryConfig mem_cfg{};
+      xello::memory::MemoryConfig mem_cfg{};
       mem_cfg.protect_zero = cvar_protect_zero.Get();
       mem_cfg.scribble_heap = cvar_scribble_heap.Get();
 
-      xmetal::kernel::XexKeyRing key_ring;
+      xello::kernel::XexKeyRing key_ring;
       (void)key_ring.LoadFromDefaultLocations(cvar_retail_key.Get());
 
       const fs::path eff_profiles_dir = ResolveProfilesDir(profiles_dir, games_dir);
@@ -7201,7 +7199,7 @@ int RunCli(int argc, char* argv[]) {
                                            report_json, baseline_dir, mem_cfg, key_ring);
       }
     } else if (is_audio_soak) {
-      const xmetal::runtime::EmulatorConfig emu_cfg = build_emulator_config();
+      const xello::runtime::EmulatorConfig emu_cfg = build_emulator_config();
       const std::uint32_t effective_timeout = timeout_ms_opt.value_or(full_mode ? 1500U : 500U);
       if (games_dir.has_value()) {
         exit_code = RunGamesDirAudioSoak(*games_dir, full_mode, emu_cfg, effective_timeout,
@@ -7211,7 +7209,7 @@ int RunCli(int argc, char* argv[]) {
                                          report_json, baseline_dir);
       }
     } else if (is_frame_capture) {
-      const xmetal::runtime::EmulatorConfig emu_cfg = build_emulator_config();
+      const xello::runtime::EmulatorConfig emu_cfg = build_emulator_config();
       const std::uint32_t effective_timeout = timeout_ms_opt.value_or(full_mode ? 1500U : 500U);
       if (games_dir.has_value()) {
         exit_code = RunGamesDirFrameCapture(*games_dir, full_mode, emu_cfg, effective_timeout,
@@ -7221,11 +7219,11 @@ int RunCli(int argc, char* argv[]) {
                                             effective_timeout, report_json, baseline_dir);
       }
     } else if (is_shader_sweep) {
-      xmetal::memory::MemoryConfig mem_cfg{};
+      xello::memory::MemoryConfig mem_cfg{};
       mem_cfg.protect_zero = cvar_protect_zero.Get();
       mem_cfg.scribble_heap = cvar_scribble_heap.Get();
 
-      xmetal::kernel::XexKeyRing key_ring;
+      xello::kernel::XexKeyRing key_ring;
       (void)key_ring.LoadFromDefaultLocations(cvar_retail_key.Get());
 
       if (games_dir.has_value()) {
@@ -7236,7 +7234,7 @@ int RunCli(int argc, char* argv[]) {
                                            mem_cfg, key_ring);
       }
     } else if (is_kernel_boot) {
-      const xmetal::runtime::EmulatorConfig emu_cfg = build_emulator_config();
+      const xello::runtime::EmulatorConfig emu_cfg = build_emulator_config();
       const std::uint32_t effective_timeout = timeout_ms_opt.value_or(full_mode ? 1500U : 500U);
       if (games_dir.has_value()) {
         exit_code = RunGamesDirKernelBoot(*games_dir, full_mode, emu_cfg, effective_timeout,
@@ -7252,11 +7250,11 @@ int RunCli(int argc, char* argv[]) {
         }
       }
     } else {
-      xmetal::memory::MemoryConfig mem_cfg{};
+      xello::memory::MemoryConfig mem_cfg{};
       mem_cfg.protect_zero = cvar_protect_zero.Get();
       mem_cfg.scribble_heap = cvar_scribble_heap.Get();
 
-      xmetal::kernel::XexKeyRing key_ring;
+      xello::kernel::XexKeyRing key_ring;
       (void)key_ring.LoadFromDefaultLocations(cvar_retail_key.Get());
 
       if (games_dir.has_value()) {
@@ -7284,8 +7282,8 @@ int RunCli(int argc, char* argv[]) {
     exit_code = 1;
   }
 
-  xmetal::base::FlushLogs();
-  xmetal::base::ShutdownLogging();
+  xello::base::FlushLogs();
+  xello::base::ShutdownLogging();
   return exit_code;
 }
 
@@ -7295,10 +7293,10 @@ int main(int argc, char* argv[]) {
   try {
     return RunCli(argc, argv);
   } catch (const std::exception& ex) {
-    std::cerr << "xmetal-cli: unhandled exception: " << ex.what() << "\n";
+    std::cerr << "xello-cli: unhandled exception: " << ex.what() << "\n";
     return 1;
   } catch (...) {
-    std::cerr << "xmetal-cli: unhandled unknown exception\n";
+    std::cerr << "xello-cli: unhandled unknown exception\n";
     return 1;
   }
 }

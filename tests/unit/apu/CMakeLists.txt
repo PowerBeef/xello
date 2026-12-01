@@ -1,9 +1,9 @@
-# Copyright (c) 2026 X-Metal Contributors
+# Copyright (c) 2026 Xello Contributors
 # SPDX-License-Identifier: BSD-3-Clause
 #
-# Per-module unit tests for xmetal-apu.
+# Per-module unit tests for xello-apu.
 
-target_sources(xmetal-tests PRIVATE
+target_sources(xello-tests PRIVATE
   auhal_audio_system_test.cc
   spsc_ring_buffer_test.cc
   vdsp_mixer_test.cc

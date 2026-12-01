@@ -1,9 +1,9 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/cpu/hir/hir_builder.h"
+#include "xello/cpu/hir/hir_builder.h"
 
-namespace xmetal::cpu::hir {
+namespace xello::cpu::hir {
 
 HIRBuilder::HIRBuilder(std::size_t arena_chunk_size)
     : owned_module_(arena_chunk_size), module_(&owned_module_) {}
@@ -788,4 +788,4 @@ void HIRBuilder::DebugBreak() {
   (void)Emit(Opcode::kDebugBreak);
 }
 
-}  // namespace xmetal::cpu::hir
+}  // namespace xello::cpu::hir

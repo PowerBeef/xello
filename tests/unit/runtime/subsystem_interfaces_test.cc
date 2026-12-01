@@ -1,15 +1,15 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/apu/audio_system.h"
-#include "xmetal/base/clock.h"
-#include "xmetal/base/endian.h"
-#include "xmetal/gpu/common/graphics_system.h"
-#include "xmetal/gpu/metal4/metal4_graphics_system.h"
-#include "xmetal/hid/input_system.h"
-#include "xmetal/hid/xinput_state.h"
-#include "xmetal/memory/dirty_tracker.h"
-#include "xmetal/memory/memory.h"
+#include "xello/apu/audio_system.h"
+#include "xello/base/clock.h"
+#include "xello/base/endian.h"
+#include "xello/gpu/common/graphics_system.h"
+#include "xello/gpu/metal4/metal4_graphics_system.h"
+#include "xello/hid/input_system.h"
+#include "xello/hid/xinput_state.h"
+#include "xello/memory/dirty_tracker.h"
+#include "xello/memory/memory.h"
 
 #include <atomic>
 #include <catch2/catch_approx.hpp>
@@ -36,16 +36,16 @@ bool WaitUntil(Predicate&& predicate, std::chrono::milliseconds timeout) {
 }  // namespace
 
 TEST_CASE("IGraphicsSystem lifecycle works cleanly on Metal4GraphicsSystem", "[runtime][gpu]") {
-  xmetal::gpu::metal4::Metal4GraphicsConfig cfg{};
+  xello::gpu::metal4::Metal4GraphicsConfig cfg{};
   cfg.enable_vblank_thread = false;
   cfg.start_command_processor_thread = false;
   cfg.enable_mmio_hooks = false;
-  xmetal::gpu::metal4::Metal4GraphicsSystem metal4(cfg);
-  xmetal::gpu::IGraphicsSystem& gfx = metal4;
+  xello::gpu::metal4::Metal4GraphicsSystem metal4(cfg);
+  xello::gpu::IGraphicsSystem& gfx = metal4;
 
   CHECK(gfx.BackendName() == "metal4");
   CHECK(gfx.backend_name() == "metal4");
-  if (!xmetal::gpu::metal4::ProbeMetal4Capabilities().has_device) {
+  if (!xello::gpu::metal4::ProbeMetal4Capabilities().has_device) {
     SKIP("Metal GPU device unavailable in sandboxed environment.");
   }
 
@@ -71,17 +71,17 @@ TEST_CASE("IGraphicsSystem lifecycle works cleanly on Metal4GraphicsSystem", "[r
 }
 
 TEST_CASE("NullGraphicsSystem ring-buffer writeback, Swap, and DisplayMode", "[runtime][gpu]") {
-  xmetal::memory::Memory memory;
+  xello::memory::Memory memory;
   REQUIRE(memory.Initialize());
 
-  xmetal::gpu::NullGraphicsConfig cfg{};
+  xello::gpu::NullGraphicsConfig cfg{};
   cfg.enable_vblank_thread = false;
   cfg.vblank_interval_us = 10U;  // Clamped internally to minimum safe interval
-  xmetal::gpu::NullGraphicsSystem gfx(cfg);
+  xello::gpu::NullGraphicsSystem gfx(cfg);
 
   CHECK(gfx.BackendName() == "null");
   CHECK(gfx.backend_name() == "null");
-  CHECK(xmetal::gpu::ModuleName() == "xmetal-gpu-common");
+  CHECK(xello::gpu::ModuleName() == "xello-gpu-common");
   CHECK_FALSE(gfx.IsInitialized());
   CHECK_FALSE(gfx.IsVBlankThreadRunning());
 
@@ -104,7 +104,7 @@ TEST_CASE("NullGraphicsSystem ring-buffer writeback, Swap, and DisplayMode", "[r
 
   // 1. Writeback via 0xA0000000 physical mirror stores big-endian rptr into guest RAM.
   const std::uint32_t phys_mirror_wb =
-      memory.AllocatePhysical(0x1000U, 0x1000U, xmetal::memory::PageAccess::kReadWrite);
+      memory.AllocatePhysical(0x1000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
   REQUIRE(phys_mirror_wb != 0U);
   memory.Write<std::uint32_t>(phys_mirror_wb, 0xDEADBEEFU);
 
@@ -117,21 +117,20 @@ TEST_CASE("NullGraphicsSystem ring-buffer writeback, Swap, and DisplayMode", "[r
   CHECK(memory.Read<std::uint32_t>(phys_mirror_wb) == 0x00000124U);
 
   // Confirm raw physical RAM bytes are exact big-endian (0x00, 0x00, 0x01, 0x24).
-  const std::uint32_t phys_offset =
-      xmetal::memory::Memory::PhysicalMirrorToPhysical(phys_mirror_wb);
+  const std::uint32_t phys_offset = xello::memory::Memory::PhysicalMirrorToPhysical(phys_mirror_wb);
   const std::uint8_t* raw_phys = memory.TranslatePhysical(phys_offset);
   CHECK(raw_phys[0] == 0x00U);
   CHECK(raw_phys[1] == 0x00U);
   CHECK(raw_phys[2] == 0x01U);
   CHECK(raw_phys[3] == 0x24U);
-  CHECK(xmetal::base::LoadBigEndian<std::uint32_t>(raw_phys) == 0x00000124U);
+  CHECK(xello::base::LoadBigEndian<std::uint32_t>(raw_phys) == 0x00000124U);
 
   // 2. Writeback via raw 29-bit Xbox 360 physical address (< 512 MiB).
   const std::uint32_t phys_mirror_wb2 =
-      memory.AllocatePhysical(0x1000U, 0x1000U, xmetal::memory::PageAccess::kReadWrite);
+      memory.AllocatePhysical(0x1000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
   REQUIRE(phys_mirror_wb2 != 0U);
   const std::uint32_t raw_phys_addr =
-      xmetal::memory::Memory::PhysicalMirrorToPhysical(phys_mirror_wb2);
+      xello::memory::Memory::PhysicalMirrorToPhysical(phys_mirror_wb2);
   gfx.EnableReadPointerWriteBack(raw_phys_addr, 2U);
   gfx.UpdateWritePointer(0x0000ABCDU);
   CHECK(gfx.GetReadPointer() == 0x0000ABCDU);
@@ -139,7 +138,7 @@ TEST_CASE("NullGraphicsSystem ring-buffer writeback, Swap, and DisplayMode", "[r
 
   // 3. Writeback via allocated VirtualHeap address.
   const std::uint32_t virt_wb =
-      memory.AllocateVirtual(0x1000U, 0x1000U, xmetal::memory::PageAccess::kReadWrite);
+      memory.AllocateVirtual(0x1000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
   REQUIRE(virt_wb != 0U);
   gfx.EnableReadPointerWriteBack(virt_wb, 2U);
   gfx.UpdateWritePointer(0x00000777U);
@@ -166,7 +165,7 @@ TEST_CASE("NullGraphicsSystem ring-buffer writeback, Swap, and DisplayMode", "[r
   CHECK(default_mode.refresh_rate == Catch::Approx(60.0F));
   CHECK(default_mode.aspect_ratio == Catch::Approx(16.0F / 9.0F));
 
-  xmetal::gpu::DisplayMode hd_mode{};
+  xello::gpu::DisplayMode hd_mode{};
   hd_mode.width = 1920U;
   hd_mode.height = 1080U;
   hd_mode.refresh_rate = 59.94F;
@@ -176,7 +175,7 @@ TEST_CASE("NullGraphicsSystem ring-buffer writeback, Swap, and DisplayMode", "[r
 
   // Warm GuestClock::Global() and advance past at least one 24 MHz CNTVCT_EL0 tick (~41.67 ns)
   // so swap1.timestamp_ns is guaranteed non-zero even under -O3 -flto=thin.
-  static_cast<void>(xmetal::base::QueryHostUptimeNs());
+  static_cast<void>(xello::base::QueryHostUptimeNs());
   std::this_thread::sleep_for(std::chrono::microseconds(1));
 
   // Swap records frontbuffer metadata and increments swap_count.
@@ -208,7 +207,7 @@ TEST_CASE("NullGraphicsSystem ring-buffer writeback, Swap, and DisplayMode", "[r
   gfx.TriggerVBlank();
   CHECK(gfx.vblank_count() == 1U);
   CHECK(cb_calls.load() == 1U);
-  CHECK(observed_source.load() == xmetal::gpu::vblank_interrupt_source);
+  CHECK(observed_source.load() == xello::gpu::vblank_interrupt_source);
   CHECK(observed_cpu.load() == 0U);
 
   gfx.Shutdown();
@@ -217,13 +216,13 @@ TEST_CASE("NullGraphicsSystem ring-buffer writeback, Swap, and DisplayMode", "[r
 
 TEST_CASE("NullGraphicsSystem synthetic VBlank thread fires callbacks and joins cleanly",
           "[runtime][gpu]") {
-  xmetal::gpu::NullGraphicsConfig cfg{};
+  xello::gpu::NullGraphicsConfig cfg{};
   cfg.enable_vblank_thread = true;
   cfg.vblank_interval_us = 2000U;  // Fast 2 ms cadence for deterministic CI test speed
-  cfg.vblank_source = xmetal::gpu::vblank_interrupt_source;
+  cfg.vblank_source = xello::gpu::vblank_interrupt_source;
   cfg.vblank_cpu = 2U;
 
-  xmetal::gpu::NullGraphicsSystem gfx(cfg);
+  xello::gpu::NullGraphicsSystem gfx(cfg);
 
   std::atomic<std::uint32_t> callback_count{0U};
   std::atomic<std::uint32_t> last_source{0xFFFFU};
@@ -243,7 +242,7 @@ TEST_CASE("NullGraphicsSystem synthetic VBlank thread fires callbacks and joins 
   REQUIRE(WaitUntil([&]() { return callback_count.load(std::memory_order_acquire) >= 3U; },
                     std::chrono::milliseconds(500)));
   CHECK(gfx.vblank_count() >= 3U);
-  CHECK(last_source.load() == xmetal::gpu::vblank_interrupt_source);
+  CHECK(last_source.load() == xello::gpu::vblank_interrupt_source);
   CHECK(last_cpu.load() == 2U);
 
   const auto stop_start = std::chrono::steady_clock::now();
@@ -261,7 +260,7 @@ TEST_CASE("NullGraphicsSystem synthetic VBlank thread fires callbacks and joins 
 TEST_CASE("NullAudioSystem manages 8 client slots, frame submission, and pump thread",
           "[runtime][apu]") {
   // Also exercise IAudioSystem virtual defaults through a minimal concrete stub.
-  class MinimalAudioStub final : public xmetal::apu::IAudioSystem {
+  class MinimalAudioStub final : public xello::apu::IAudioSystem {
    public:
     [[nodiscard]] std::string_view BackendName() const noexcept override { return "stub"; }
   };
@@ -273,20 +272,20 @@ TEST_CASE("NullAudioSystem manages 8 client slots, frame submission, and pump th
   CHECK_FALSE(stub.RegisterClient({}, 0U, &dummy_idx));
   CHECK_FALSE(stub.UnregisterClient(0U));
   CHECK_FALSE(stub.SubmitFrame(0U, 0xA0001000U));
-  CHECK(stub.GetSpeakerConfig() == xmetal::apu::default_speaker_config);
+  CHECK(stub.GetSpeakerConfig() == xello::apu::default_speaker_config);
   CHECK(stub.frames_submitted() == 0U);
   stub.Shutdown();
 
-  xmetal::apu::NullAudioConfig cfg{};
+  xello::apu::NullAudioConfig cfg{};
   cfg.enable_pump_thread = false;
   cfg.frame_interval_us = 10U;  // Clamped internally
-  xmetal::apu::NullAudioSystem apu(cfg);
+  xello::apu::NullAudioSystem apu(cfg);
 
   CHECK(apu.BackendName() == "null");
   CHECK(apu.backend_name() == "null");
-  CHECK(xmetal::apu::ModuleName() == "xmetal-apu");
+  CHECK(xello::apu::ModuleName() == "xello-apu");
   CHECK_FALSE(apu.IsInitialized());
-  CHECK(apu.GetSpeakerConfig() == xmetal::apu::default_speaker_config);
+  CHECK(apu.GetSpeakerConfig() == xello::apu::default_speaker_config);
 
   REQUIRE(apu.Initialize(nullptr));
   CHECK(apu.IsInitialized());
@@ -302,9 +301,9 @@ TEST_CASE("NullAudioSystem manages 8 client slots, frame submission, and pump th
   // Register all 8 slots.
   std::vector<std::uint32_t> indices;
   std::atomic<std::uint32_t> pump_hits{0U};
-  for (std::uint32_t i = 0U; i < xmetal::apu::max_audio_clients; ++i) {
+  for (std::uint32_t i = 0U; i < xello::apu::max_audio_clients; ++i) {
     std::uint32_t idx = 0xFFU;
-    xmetal::apu::AudioClientCallback cb;
+    xello::apu::AudioClientCallback cb;
     if (i == 0U) {
       // Callback re-entrantly submits a frame to verify lock-free callback dispatch.
       cb = [&apu, &pump_hits](std::uint32_t ctx) {
@@ -323,7 +322,7 @@ TEST_CASE("NullAudioSystem manages 8 client slots, frame submission, and pump th
     CHECK(idx == i);
     indices.push_back(idx);
   }
-  CHECK(apu.active_client_count() == xmetal::apu::max_audio_clients);
+  CHECK(apu.active_client_count() == xello::apu::max_audio_clients);
 
   // 9th registration fails cleanly.
   std::uint32_t overflow_idx = 99U;
@@ -345,21 +344,21 @@ TEST_CASE("NullAudioSystem manages 8 client slots, frame submission, and pump th
   // Unregister slot 3 and verify reuse & rejection on inactive/out-of-range slots.
   CHECK(apu.UnregisterClient(3U));
   CHECK_FALSE(apu.UnregisterClient(3U));
-  CHECK_FALSE(apu.UnregisterClient(xmetal::apu::max_audio_clients));
+  CHECK_FALSE(apu.UnregisterClient(xello::apu::max_audio_clients));
   CHECK_FALSE(apu.SubmitFrame(3U, 0xA0700000U));
-  CHECK_FALSE(apu.SubmitFrame(xmetal::apu::max_audio_clients, 0xA0700000U));
+  CHECK_FALSE(apu.SubmitFrame(xello::apu::max_audio_clients, 0xA0700000U));
   CHECK(apu.last_submitted_samples_ptr(3U) == 0U);
-  CHECK(apu.active_client_count() == xmetal::apu::max_audio_clients - 1U);
+  CHECK(apu.active_client_count() == xello::apu::max_audio_clients - 1U);
 
   std::uint32_t reused_idx = 99U;
   REQUIRE(apu.RegisterClient({}, 0x1234U, &reused_idx));
   CHECK(reused_idx == 3U);
 
   // Start background pump thread and confirm periodic invocation + clean join.
-  xmetal::apu::NullAudioConfig live_cfg{};
+  xello::apu::NullAudioConfig live_cfg{};
   live_cfg.enable_pump_thread = true;
   live_cfg.frame_interval_us = 2000U;
-  xmetal::apu::NullAudioSystem live_apu(live_cfg);
+  xello::apu::NullAudioSystem live_apu(live_cfg);
   REQUIRE(live_apu.Initialize(nullptr));
   CHECK(live_apu.IsPumpThreadRunning());
   live_apu.StartPumpThread();  // Idempotent
@@ -388,12 +387,12 @@ TEST_CASE("NullAudioSystem manages 8 client slots, frame submission, and pump th
 
 TEST_CASE("NullInputSystem handles XInput state injection, vibration, capabilities, and keystrokes",
           "[runtime][hid]") {
-  using namespace xmetal::hid;
+  using namespace xello::hid;
 
   NullInputSystem hid;
   CHECK(hid.BackendName() == "null");
   CHECK(hid.backend_name() == "null");
-  CHECK(ModuleName() == "xmetal-hid");
+  CHECK(ModuleName() == "xello-hid");
   CHECK_FALSE(hid.IsInitialized());
   REQUIRE(hid.Initialize());
   CHECK(hid.IsInitialized());

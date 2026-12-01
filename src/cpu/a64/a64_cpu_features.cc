@@ -1,12 +1,12 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/cpu/a64/a64_cpu_features.h"
+#include "xello/cpu/a64/a64_cpu_features.h"
 
 #include <cstddef>
 #include <sys/sysctl.h>
 
-namespace xmetal::cpu::a64 {
+namespace xello::cpu::a64 {
 
 namespace {
 
@@ -57,4 +57,4 @@ const A64CpuFeatures& A64CpuFeatures::DetectHost() noexcept {
   return cached;
 }
 
-}  // namespace xmetal::cpu::a64
+}  // namespace xello::cpu::a64

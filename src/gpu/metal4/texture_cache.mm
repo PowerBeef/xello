@@ -1,19 +1,19 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/gpu/metal4/texture_cache.h"
+#include "xello/gpu/metal4/texture_cache.h"
 
 #include "metal4_internal.h"
 #include "texture/texture_compute_types.h"
-#include "xmetal/base/bit_ops.h"
-#include "xmetal/base/clock.h"
-#include "xmetal/base/crc32.h"
-#include "xmetal/base/cvar.h"
-#include "xmetal/base/logging.h"
-#include "xmetal/base/profiling.h"
-#include "xmetal/gpu/metal4/metal4_context.h"
-#include "xmetal/memory/dirty_tracker.h"
-#include "xmetal/memory/memory.h"
+#include "xello/base/bit_ops.h"
+#include "xello/base/clock.h"
+#include "xello/base/crc32.h"
+#include "xello/base/cvar.h"
+#include "xello/base/logging.h"
+#include "xello/base/profiling.h"
+#include "xello/gpu/metal4/metal4_context.h"
+#include "xello/memory/dirty_tracker.h"
+#include "xello/memory/memory.h"
 
 #include <algorithm>
 #include <array>
@@ -22,7 +22,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace xmetal::gpu::metal4 {
+namespace xello::gpu::metal4 {
 
 namespace {
 
@@ -244,28 +244,28 @@ struct CachedTextureEntry {
 
 [[nodiscard]] SamplerKey ExtractSamplerKey(const TextureFetchConstant& tfc) noexcept {
   SamplerKey key{};
-  key.clamp_x = static_cast<std::uint8_t>(xmetal::base::ExtractBits(tfc.words[0], 10U, 3U));
-  key.clamp_y = static_cast<std::uint8_t>(xmetal::base::ExtractBits(tfc.words[0], 13U, 3U));
-  key.clamp_z = static_cast<std::uint8_t>(xmetal::base::ExtractBits(tfc.words[0], 16U, 3U));
-  key.mag_filter = static_cast<std::uint8_t>(xmetal::base::ExtractBits(tfc.words[4], 19U, 2U));
-  key.min_filter = static_cast<std::uint8_t>(xmetal::base::ExtractBits(tfc.words[4], 21U, 2U));
-  key.mip_filter = static_cast<std::uint8_t>(xmetal::base::ExtractBits(tfc.words[4], 23U, 2U));
-  const std::uint32_t aniso_raw = xmetal::base::ExtractBits(tfc.words[4], 25U, 3U);
+  key.clamp_x = static_cast<std::uint8_t>(xello::base::ExtractBits(tfc.words[0], 10U, 3U));
+  key.clamp_y = static_cast<std::uint8_t>(xello::base::ExtractBits(tfc.words[0], 13U, 3U));
+  key.clamp_z = static_cast<std::uint8_t>(xello::base::ExtractBits(tfc.words[0], 16U, 3U));
+  key.mag_filter = static_cast<std::uint8_t>(xello::base::ExtractBits(tfc.words[4], 19U, 2U));
+  key.min_filter = static_cast<std::uint8_t>(xello::base::ExtractBits(tfc.words[4], 21U, 2U));
+  key.mip_filter = static_cast<std::uint8_t>(xello::base::ExtractBits(tfc.words[4], 23U, 2U));
+  const std::uint32_t aniso_raw = xello::base::ExtractBits(tfc.words[4], 25U, 3U);
   key.max_aniso =
       (aniso_raw >= 1U && aniso_raw <= 4U) ? static_cast<std::uint8_t>(1U << aniso_raw) : 1U;
-  key.border_color = static_cast<std::uint8_t>(xmetal::base::ExtractBits(tfc.words[5], 0U, 2U));
+  key.border_color = static_cast<std::uint8_t>(xello::base::ExtractBits(tfc.words[5], 0U, 2U));
   return key;
 }
 
 [[nodiscard]] TextureCacheKey BuildCacheKey(const TextureFetchConstant& tfc) noexcept {
   TextureCacheKey key{};
-  key.base_address = tfc.base_address() & xmetal::memory::physical_address_mask;
-  key.mip_address = tfc.mip_address() & xmetal::memory::physical_address_mask;
+  key.base_address = tfc.base_address() & xello::memory::physical_address_mask;
+  key.mip_address = tfc.mip_address() & xello::memory::physical_address_mask;
   key.dimension = tfc.dimension();
   key.format = tfc.format();
   key.endian = tfc.endian();
   key.tiled = tfc.tiled();
-  key.packed_mips = xmetal::base::ExtractBits(tfc.words[5], 11U, 1U) != 0U;
+  key.packed_mips = xello::base::ExtractBits(tfc.words[5], 11U, 1U) != 0U;
   key.pitch_tiles = static_cast<std::uint16_t>(tfc.pitch_tiles());
 
   switch (key.dimension) {
@@ -324,9 +324,9 @@ struct TextureCache::Impl {
   bool initialized = false;
   TextureCacheConfig config{};
   Metal4Context* context = nullptr;
-  xmetal::memory::Memory* memory = nullptr;
+  xello::memory::Memory* memory = nullptr;
 
-  xmetal::base::CVar<bool> cvar_clear_page_state;
+  xello::base::CVar<bool> cvar_clear_page_state;
   bool clear_page_state_override = false;
   bool has_clear_page_state_override = false;
 
@@ -350,7 +350,7 @@ struct TextureCache::Impl {
   // Per-4 KiB physical page monotonic dirty epoch table (512 KiB).
   // Preserves exact invalidation across multiple textures sharing the same 4 KiB physical page
   // even after DirtyTracker::ConsumeDirtyPagesInRange() atomically clears 0 -> 1 via SWPALB.
-  std::array<std::uint32_t, xmetal::memory::physical_page_count_4k> page_write_epochs{};
+  std::array<std::uint32_t, xello::memory::physical_page_count_4k> page_write_epochs{};
 
   std::unordered_map<TextureCacheKey, CachedTextureEntry, TextureCacheKeyHash> textures;
   std::unordered_map<SamplerKey, id<MTLSamplerState>, SamplerKeyHash> samplers;
@@ -386,11 +386,11 @@ struct TextureCache::Impl {
                                                                   compilerTaskOptions:nil
                                                                                 error:&err];
     if (pso == nil) {
-      XMETAL_LOG_ERROR(xmetal::base::LogCategory::kGpu, "TextureCache: compute PSO '{}' failed: {}",
-                       [fn_name UTF8String],
-                       (err != nil&& err.localizedDescription != nil)
-                           ? [err.localizedDescription UTF8String]
-                           : "unknown");
+      XELLO_LOG_ERROR(xello::base::LogCategory::kGpu, "TextureCache: compute PSO '{}' failed: {}",
+                      [fn_name UTF8String],
+                      (err != nil&& err.localizedDescription != nil)
+                          ? [err.localizedDescription UTF8String]
+                          : "unknown");
     }
     return pso;
   }
@@ -405,7 +405,7 @@ struct TextureCache::Impl {
         context->impl()->RemoveResidentAllocation(linear_staging_buf);
         linear_staging_buf = nil;
       }
-      const std::size_t alloc_bytes = xmetal::base::AlignUp(
+      const std::size_t alloc_bytes = xello::base::AlignUp(
           std::max(needed_bytes, k_min_staging_bytes), static_cast<std::size_t>(4096U));
       const MTLResourceOptions opts =
           MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked;
@@ -414,7 +414,7 @@ struct TextureCache::Impl {
         linear_staging_bytes = 0U;
         return false;
       }
-      linear_staging_buf.label = @"XMetal-TextureCache-UntileStaging";
+      linear_staging_buf.label = @"Xello-TextureCache-UntileStaging";
       context->impl()->AddResidentAllocation(linear_staging_buf);
       linear_staging_bytes = alloc_bytes;
       return true;
@@ -428,9 +428,9 @@ struct TextureCache::Impl {
       return 0U;
     }
     const std::uint64_t start =
-        static_cast<std::uint64_t>(phys_addr & xmetal::memory::physical_address_mask);
+        static_cast<std::uint64_t>(phys_addr & xello::memory::physical_address_mask);
     const std::uint64_t end =
-        std::min<std::uint64_t>(start + byte_len, xmetal::memory::physical_ram_size);
+        std::min<std::uint64_t>(start + byte_len, xello::memory::physical_ram_size);
     if (start >= end) {
       return 0U;
     }
@@ -442,9 +442,9 @@ struct TextureCache::Impl {
     stats.dirty_pages_consumed += consumed;
 
     const std::uint32_t first_page =
-        static_cast<std::uint32_t>(start >> xmetal::memory::guest_page_shift_4k);
+        static_cast<std::uint32_t>(start >> xello::memory::guest_page_shift_4k);
     const std::uint32_t last_page =
-        static_cast<std::uint32_t>((end - 1ULL) >> xmetal::memory::guest_page_shift_4k);
+        static_cast<std::uint32_t>((end - 1ULL) >> xello::memory::guest_page_shift_4k);
     std::uint64_t sum = 0U;
     for (std::uint32_t p = first_page; p <= last_page; ++p) {
       sum += page_write_epochs[p];
@@ -458,15 +458,15 @@ struct TextureCache::Impl {
       return 0U;
     }
     const std::uint64_t start =
-        static_cast<std::uint64_t>(phys_addr & xmetal::memory::physical_address_mask);
+        static_cast<std::uint64_t>(phys_addr & xello::memory::physical_address_mask);
     const std::uint64_t clamped =
-        std::min<std::uint64_t>(byte_len, xmetal::memory::physical_ram_size - start);
+        std::min<std::uint64_t>(byte_len, xello::memory::physical_ram_size - start);
     if (clamped == 0U) {
       return 0U;
     }
     const std::uint8_t* ptr = memory->TranslatePhysical(static_cast<std::uint32_t>(start));
     stats.crc32_bytes_hashed += clamped;
-    return xmetal::memory::DirtyTracker::HashBytes(ptr, static_cast<std::size_t>(clamped));
+    return xello::memory::DirtyTracker::HashBytes(ptr, static_cast<std::size_t>(clamped));
   }
 
   // Resolves effective physical base for mip level >= 1 (separate mip_address or contiguous tail).
@@ -475,13 +475,13 @@ struct TextureCache::Impl {
     if (key.mip_address != 0U) {
       return key.mip_address;
     }
-    return (key.base_address + layout.base_level_bytes) & xmetal::memory::physical_address_mask;
+    return (key.base_address + layout.base_level_bytes) & xello::memory::physical_address_mask;
   }
 
   // Validates a cached entry against the 4 KiB dirty table + FEAT_CRC32.
   // Returns true if the GPU texture MUST be re-untiled; false if clean or CRC-unchanged.
   bool ValidateEntryNeedsUpload(CachedTextureEntry& entry, bool* out_crc_skipped) noexcept {
-    const std::uint64_t t0 = xmetal::base::QueryHostUptimeNs();
+    const std::uint64_t t0 = xello::base::QueryHostUptimeNs();
     *out_crc_skipped = false;
 
     const std::uint64_t base_epoch =
@@ -518,7 +518,7 @@ struct TextureCache::Impl {
       }
     }
 
-    const std::uint64_t dt_ns = xmetal::base::QueryHostUptimeNs() - t0;
+    const std::uint64_t dt_ns = xello::base::QueryHostUptimeNs() - t0;
     ++stats.validate_calls;
     stats.total_validate_ms += static_cast<double>(dt_ns) * 1e-6;
     stats.avg_validate_us =
@@ -558,7 +558,7 @@ struct TextureCache::Impl {
                              : ((skey.border_color == 2U) ? MTLSamplerBorderColorOpaqueBlack
                                                           : MTLSamplerBorderColorTransparentBlack);
       desc.supportArgumentBuffers = YES;
-      desc.label = @"XMetal-CachedSampler";
+      desc.label = @"Xello-CachedSampler";
 
       id<MTLSamplerState> smp = [context->impl()->device newSamplerStateWithDescriptor:desc];
       if (smp == nil) {
@@ -652,15 +652,15 @@ struct TextureCache::Impl {
       const TextureMipLevelLayout& lv = entry.layout.levels[level];
       const std::uint32_t level_base =
           (level == 0U) ? entry.key.base_address
-                        : ((mip_base + lv.byte_offset) & xmetal::memory::physical_address_mask);
+                        : ((mip_base + lv.byte_offset) & xello::memory::physical_address_mask);
 
       for (std::uint32_t slice = 0U; slice < slice_count; ++slice) {
         const std::uint32_t slice_base =
-            (level_base + (slice * lv.slice_pitch_bytes)) & xmetal::memory::physical_address_mask;
+            (level_base + (slice * lv.slice_pitch_bytes)) & xello::memory::physical_address_mask;
 
         if (use_bc_staging) {
           const std::uint32_t bpb = std::max<std::uint32_t>(1U, fmt_info.bytes_per_block);
-          const std::uint32_t dst_row_bytes = xmetal::base::AlignUp(lv.width_blocks * bpb, 16U);
+          const std::uint32_t dst_row_bytes = xello::base::AlignUp(lv.width_blocks * bpb, 16U);
           const std::uint32_t depth_count = is_3d ? lv.depth_slices : 1U;
           const std::uint32_t dst_slice_bytes = dst_row_bytes * lv.height_blocks;
           const std::size_t total_staging =
@@ -947,7 +947,7 @@ struct TextureCache::Impl {
         context->impl()->FreePersistentViewSlot(view_slot);
         return nullptr;
       }
-      tex.label = [NSString stringWithFormat:@"XMetal-Tex-%08X-%ux%u-m%u", key.base_address,
+      tex.label = [NSString stringWithFormat:@"Xello-Tex-%08X-%ux%u-m%u", key.base_address,
                                              key.width, key.height, layout.mip_count];
       context->impl()->AddResidentAllocation(tex);
 
@@ -1006,9 +1006,9 @@ TextureCache::TextureCache() : impl_(std::make_unique<Impl>()) {}
 
 TextureCache::~TextureCache() { Shutdown(); }
 
-bool TextureCache::Initialize(Metal4Context* context, xmetal::memory::Memory* memory,
+bool TextureCache::Initialize(Metal4Context* context, xello::memory::Memory* memory,
                               const TextureCacheConfig& config) {
-  XMETAL_SIGNPOST_SCOPE(xmetal::base::LogCategory::kGpu, "metal4_texture_cache_init");
+  XELLO_SIGNPOST_SCOPE(xello::base::LogCategory::kGpu, "metal4_texture_cache_init");
 
   if (impl_->initialized) {
     Shutdown();
@@ -1016,8 +1016,8 @@ bool TextureCache::Initialize(Metal4Context* context, xmetal::memory::Memory* me
 
   if (context == nullptr || !context->IsInitialized() || context->impl() == nullptr ||
       context->impl()->device == nil) {
-    XMETAL_LOG_ERROR(xmetal::base::LogCategory::kGpu,
-                     "TextureCache: valid initialized Metal4Context required");
+    XELLO_LOG_ERROR(xello::base::LogCategory::kGpu,
+                    "TextureCache: valid initialized Metal4Context required");
     return false;
   }
 
@@ -1031,22 +1031,22 @@ bool TextureCache::Initialize(Metal4Context* context, xmetal::memory::Memory* me
     impl_->page_write_epochs.fill(0U);
 
     // Expose typed CVar `gpu.clear_memory_page_state` (Phase 5 spec).
-    impl_->cvar_clear_page_state = xmetal::base::CVarRegistry::Instance().Register<bool>(
+    impl_->cvar_clear_page_state = xello::base::CVarRegistry::Instance().Register<bool>(
         "gpu", "clear_memory_page_state", config.clear_memory_page_state,
         "Force texture re-untile whenever guest 4 KiB pages are dirtied (bypass CRC32 skip)");
     impl_->has_clear_page_state_override = false;
 
     id<MTLDevice> device = context->impl()->device;
     MTL4CompilerDescriptor* comp_desc = [[MTL4CompilerDescriptor alloc] init];
-    comp_desc.label = @"XMetal-TextureCacheCompiler";
+    comp_desc.label = @"Xello-TextureCacheCompiler";
     NSError* comp_err = nil;
     impl_->compiler = [device newCompilerWithDescriptor:comp_desc error:&comp_err];
     if (impl_->compiler == nil) {
-      XMETAL_LOG_ERROR(xmetal::base::LogCategory::kGpu,
-                       "TextureCache: newCompilerWithDescriptor failed: {}",
-                       (comp_err != nil && comp_err.localizedDescription != nil)
-                           ? [comp_err.localizedDescription UTF8String]
-                           : "unknown");
+      XELLO_LOG_ERROR(xello::base::LogCategory::kGpu,
+                      "TextureCache: newCompilerWithDescriptor failed: {}",
+                      (comp_err != nil && comp_err.localizedDescription != nil)
+                          ? [comp_err.localizedDescription UTF8String]
+                          : "unknown");
       Shutdown();
       return false;
     }
@@ -1061,8 +1061,8 @@ bool TextureCache::Initialize(Metal4Context* context, xmetal::memory::Memory* me
                                 ],
                                 &load_err);
     if (impl_->untile_library == nil) {
-      XMETAL_LOG_ERROR(xmetal::base::LogCategory::kGpu,
-                       "TextureCache: failed to load tex_untile.metal: {}", load_err);
+      XELLO_LOG_ERROR(xello::base::LogCategory::kGpu,
+                      "TextureCache: failed to load tex_untile.metal: {}", load_err);
       Shutdown();
       return false;
     }
@@ -1078,28 +1078,28 @@ bool TextureCache::Initialize(Metal4Context* context, xmetal::memory::Memory* me
                                 ],
                                 &load_err);
     if (impl_->decode_library == nil) {
-      XMETAL_LOG_ERROR(xmetal::base::LogCategory::kGpu,
-                       "TextureCache: failed to load tex_decode_ctx1_dxt3a.metal: {}", load_err);
+      XELLO_LOG_ERROR(xello::base::LogCategory::kGpu,
+                      "TextureCache: failed to load tex_decode_ctx1_dxt3a.metal: {}", load_err);
       Shutdown();
       return false;
     }
 
     impl_->untile_blocks_pso = impl_->BuildPso(
-        impl_->untile_library, @"tex_untile_blocks_to_buffer", @"XMetal-TexUntileBlocks");
-    impl_->untile_2d_pso = impl_->BuildPso(impl_->untile_library, @"tex_untile_uncompressed_2d",
-                                           @"XMetal-TexUntile2D");
-    impl_->untile_3d_pso = impl_->BuildPso(impl_->untile_library, @"tex_untile_uncompressed_3d",
-                                           @"XMetal-TexUntile3D");
+        impl_->untile_library, @"tex_untile_blocks_to_buffer", @"Xello-TexUntileBlocks");
+    impl_->untile_2d_pso =
+        impl_->BuildPso(impl_->untile_library, @"tex_untile_uncompressed_2d", @"Xello-TexUntile2D");
+    impl_->untile_3d_pso =
+        impl_->BuildPso(impl_->untile_library, @"tex_untile_uncompressed_3d", @"Xello-TexUntile3D");
     impl_->decode_ctx1_pso =
-        impl_->BuildPso(impl_->decode_library, @"tex_decode_ctx1", @"XMetal-TexDecodeCTX1");
+        impl_->BuildPso(impl_->decode_library, @"tex_decode_ctx1", @"Xello-TexDecodeCTX1");
     impl_->decode_ctx1_3d_pso =
-        impl_->BuildPso(impl_->decode_library, @"tex_decode_ctx1_3d", @"XMetal-TexDecodeCTX1-3D");
+        impl_->BuildPso(impl_->decode_library, @"tex_decode_ctx1_3d", @"Xello-TexDecodeCTX1-3D");
     impl_->decode_dxt3a_pso =
-        impl_->BuildPso(impl_->decode_library, @"tex_decode_dxt3a", @"XMetal-TexDecodeDXT3A");
+        impl_->BuildPso(impl_->decode_library, @"tex_decode_dxt3a", @"Xello-TexDecodeDXT3A");
     impl_->decode_dxt3a_1111_pso = impl_->BuildPso(
-        impl_->decode_library, @"tex_decode_dxt3a_as_1_1_1_1", @"XMetal-TexDecodeDXT3A-1111");
+        impl_->decode_library, @"tex_decode_dxt3a_as_1_1_1_1", @"Xello-TexDecodeDXT3A-1111");
     impl_->decode_dxt3a_3d_pso =
-        impl_->BuildPso(impl_->decode_library, @"tex_decode_dxt3a_3d", @"XMetal-TexDecodeDXT3A-3D");
+        impl_->BuildPso(impl_->decode_library, @"tex_decode_dxt3a_3d", @"Xello-TexDecodeDXT3A-3D");
 
     if (impl_->untile_blocks_pso == nil || impl_->untile_2d_pso == nil ||
         impl_->untile_3d_pso == nil || impl_->decode_ctx1_pso == nil ||
@@ -1368,4 +1368,4 @@ BoundTextureHandle ResolveTextureBindingInternal(TextureCache& cache,
   return out;
 }
 
-}  // namespace xmetal::gpu::metal4
+}  // namespace xello::gpu::metal4

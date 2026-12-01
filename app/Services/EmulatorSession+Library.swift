@@ -1,4 +1,4 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
 import AppKit
@@ -61,7 +61,7 @@ extension EmulatorSession {
   func openGuideButtonSettings() {
     guideSettingsFeedback = nil
     guard let result = engine?.openGuideButtonSettings() else {
-      guideSettingsFeedback = "X-Metal engine is not ready. Try again after launch."
+      guideSettingsFeedback = "Xello engine is not ready. Try again after launch."
       return
     }
     switch result {
@@ -79,7 +79,7 @@ extension EmulatorSession {
       if aot && shaders {
         cacheStatusMessage = "Cleared Tier-2 AOT and Metal 4.1 shader caches."
       } else if aot {
-        cacheStatusMessage = "Cleared Tier-2 AOT (.xmaot) cache."
+        cacheStatusMessage = "Cleared Tier-2 AOT (.xlaot) cache."
       } else if shaders {
         cacheStatusMessage = "Cleared Metal 4.1 shader archive cache."
       }
@@ -95,7 +95,7 @@ extension EmulatorSession {
     let panel = NSOpenPanel()
     panel.title = "Add Read-Only Xbox 360 Games Folder"
     panel.message =
-      "X-Metal mounts game folders strictly read-only and never modifies files inside them."
+      "Xello mounts game folders strictly read-only and never modifies files inside them."
     panel.prompt = "Add Folder"
     panel.canChooseDirectories = true
     panel.canChooseFiles = false

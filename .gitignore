@@ -1,5 +1,5 @@
 # ==============================================================================
-# X-Metal — Root .gitignore
+# Xello — Root .gitignore
 # CRITICAL: games/, SystemUpdate/, and .local-baselines/ MUST NEVER be tracked.
 # ==============================================================================
 
@@ -20,7 +20,7 @@ SystemUpdate/
 # Build outputs & generated IDE projects
 build/
 .build/
-X-Metal.xcodeproj/
+Xello.xcodeproj/
 DerivedData/
 xcuserdata/
 *.xcuserdata/

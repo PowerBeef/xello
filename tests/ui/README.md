@@ -1,6 +1,6 @@
-# X-Metal Native macOS GUI QA Suite (`tests/ui/`)
+# Xello Native macOS GUI QA Suite (`tests/ui/`)
 
-Automated, background-safe native macOS 27 GUI verification suite for **X-Metal** (`com.xmetal.emulator`), powered by **`cua-driver`** (`>= 0.68.0`) and traced 1:1 to [docs/DESIGN.md](../../docs/DESIGN.md#L312-L368) and [docs/PRODUCT.md](../../docs/PRODUCT.md).
+Automated, background-safe native macOS 27 GUI verification suite for **Xello** (`com.xello.emulator`), powered by **`cua-driver`** (`>= 0.68.0`) and traced 1:1 to [docs/DESIGN.md](../../docs/DESIGN.md#L312-L368) and [docs/PRODUCT.md](../../docs/PRODUCT.md).
 
 ---
 
@@ -23,7 +23,7 @@ Automated, background-safe native macOS 27 GUI verification suite for **X-Metal*
 
 ### Live GUI QA Mode
 - **OS & Hardware:** macOS 27.0+ on Apple Silicon M3+ (`MTLGPUFamilyApple9` + `MTLGPUFamilyMetal4`).
-- **Built App:** `X-Metal.app` built via Xcode / `mobilebuildmcp` (`build_macos`) with `CFBundleIdentifier = com.xmetal.emulator`.
+- **Built App:** `Xello.app` built via Xcode / `mobilebuildmcp` (`build_macos`) with `CFBundleIdentifier = com.xello.emulator`.
 - **Driver:** `cua-driver` `>= 0.68.0` on `$PATH`.
 - **macOS TCC Permissions (Manual User Approval Required):**
   1. Run `cua-driver permissions grant` in an interactive macOS desktop session.
@@ -42,11 +42,11 @@ Automated, background-safe native macOS 27 GUI verification suite for **X-Metal*
 # 1. Validate plan contract, JSON schema, cua-driver CLI, and ephemeral /tmp XEX2 fixture (no GUI)
 ./tests/ui/run_cua_qa.sh --dry-run
 
-# 2. Run full live QA against installed/registered com.xmetal.emulator
+# 2. Run full live QA against installed/registered com.xello.emulator
 ./tests/ui/run_cua_qa.sh
 
-# 3. Run full live QA against a specific freshly built X-Metal.app bundle
-./tests/ui/run_cua_qa.sh --app ./build/DerivedData/Build/Products/Debug/X-Metal.app
+# 3. Run full live QA against a specific freshly built Xello.app bundle
+./tests/ui/run_cua_qa.sh --app ./build/DerivedData/Build/Products/Debug/Xello.app
 
 # 4. Run live QA without per-turn trajectory recording, writing report to a custom directory
 ./tests/ui/run_cua_qa.sh --no-recording --recording-dir ./.local-baselines/ui_qa_custom
@@ -59,14 +59,14 @@ Automated, background-safe native macOS 27 GUI verification suite for **X-Metal*
 
 ## Isolation, Synthetic Fixture & Cleanup Guarantees
 
-- **Zero Dependency on `games/` or `SystemUpdate/`:** The suite **never** reads, writes, lists, or depends on `games/` or `SystemUpdate/`. For Scenario 4 (`Experience` mode & Zero-Gameplay-Glass), `run_cua_qa.sh` generates a clean-room, unencrypted looping PPC64 XEX2 binary (`synthetic_loop.xex`, TitleID `584D0009`, importing `xboxkrnl.exe!VdSwap` `0x025B`, matching `tests/unit/runtime/phase9_bridge_test.cc`) inside an ephemeral `/tmp/xmetal_ui_qa_*` directory marked read-only (`0444`).
-- **No-Foreground Contract (`agent_display`):** Live runs create an isolated `1440x900` virtual display via `cua-driver call agent_display '{"action":"create",...}'` and position `X-Metal.app` windows there via `set_window_frame`. The runner never calls `open -a`, `osascript activate`, or `cliclick`, and uses snapshot-bound `element_token` (`<snapshot_id>:N`) actions via `run_steps` and native `invoke_menu`.
+- **Zero Dependency on `games/` or `SystemUpdate/`:** The suite **never** reads, writes, lists, or depends on `games/` or `SystemUpdate/`. For Scenario 4 (`Experience` mode & Zero-Gameplay-Glass), `run_cua_qa.sh` generates a clean-room, unencrypted looping PPC64 XEX2 binary (`synthetic_loop.xex`, TitleID `584D0009`, importing `xboxkrnl.exe!VdSwap` `0x025B`, matching `tests/unit/runtime/phase9_bridge_test.cc`) inside an ephemeral `/tmp/xello_ui_qa_*` directory marked read-only (`0444`).
+- **No-Foreground Contract (`agent_display`):** Live runs create an isolated `1440x900` virtual display via `cua-driver call agent_display '{"action":"create",...}'` and position `Xello.app` windows there via `set_window_frame`. The runner never calls `open -a`, `osascript activate`, or `cliclick`, and uses snapshot-bound `element_token` (`<snapshot_id>:N`) actions via `run_steps` and native `invoke_menu`.
 - **Mandatory `trap` Cleanup (`EXIT INT TERM`):** On normal exit, assertion failure, or interruption, `run_cua_qa.sh` deterministically:
   1. Stops trajectory recording (`stop_recording` / `cua-driver recording stop`),
-  2. Cooperatively quits `com.xmetal.emulator` (`Cmd+Q`, escalating to `kill_app` only if unresponsive),
+  2. Cooperatively quits `com.xello.emulator` (`Cmd+Q`, escalating to `kill_app` only if unresponsive),
   3. Destroys the virtual `agent_display` (`action: "remove"`),
   4. Ends the named `cua-driver` session (`end_session`), and
-  5. Removes the ephemeral `/tmp/xmetal_ui_qa_*` synthetic fixture directory.
+  5. Removes the ephemeral `/tmp/xello_ui_qa_*` synthetic fixture directory.
 - **Local-Only Output Artifacts (`.local-baselines/`):** Live runs write structured results to `.local-baselines/ui_qa/cua_qa_report.json` (plus `screenshots/` and optional `trajectory/`). `.local-baselines/` is strictly `.gitignore`d and never committed or bundled.
 
 ---
@@ -87,6 +87,6 @@ Automated, background-safe native macOS 27 GUI verification suite for **X-Metal*
 ### Normative Contract Coverage (100% Parity with `docs/DESIGN.md` Lines 319–355)
 
 - **7 Normative Menu Paths:**
-  `["File", "Open Game..."]`, `["File", "Add Games Folder..."]`, `["Emulation", "Pause / Resume"]`, `["Emulation", "Reset"]`, `["Emulation", "Stop"]`, `["Emulation", "Toggle Performance HUD"]`, `["View", "Show Hardware Diagnostics"]` (plus standard `["X-Metal", "Settings..."]`).
+  `["File", "Open Game..."]`, `["File", "Add Games Folder..."]`, `["Emulation", "Pause / Resume"]`, `["Emulation", "Reset"]`, `["Emulation", "Stop"]`, `["Emulation", "Toggle Performance HUD"]`, `["View", "Show Hardware Diagnostics"]` (plus standard `["Xello", "Settings..."]`).
 - **20 Mandatory `accessibilityIdentifier`s:**
   `library.search`, `library.addFolderButton`, `library.grid`, `library.emptyState`, `library.launchButton`, `viewport.metalHost`, `viewport.pauseHud`, `hud.resumeButton`, `hud.resetButton`, `hud.stopButton`, `hud.settingsButton`, `settings.tab.graphics`, `settings.tab.audio`, `settings.tab.input`, `settings.tab.system`, `settings.guideButtonSettings`, `settings.upscalerPicker`, `settings.edramModePicker`, `settings.hdrToggle`, `diagnostics.sheet`.

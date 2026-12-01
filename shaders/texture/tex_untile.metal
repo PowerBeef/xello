@@ -1,10 +1,10 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 //
 // Metal 4.1 (MTLLanguageVersion4_1, MTLMathModeSafe) GPU Compute Texture Untiling
 // & Uncompressed Format Conversion directly from zero-copy UMA guestRAMBuffer.
 //
-// Self-contained (only #include <metal_stdlib>) for both offline XMetalShaders.metallib
+// Self-contained (only #include <metal_stdlib>) for both offline XelloShaders.metallib
 // and online MTL4Compiler compilation. Host structs: shaders/texture/texture_compute_types.h.
 
 #include <metal_stdlib>
@@ -24,7 +24,7 @@ constant uint kTexUntileFlagDecodePwl = 1u << 3u;
 constant uint kTexUntileFlagExpand32 = 1u << 4u;
 constant uint kTexUntileFlagSwapRB = 1u << 5u;
 
-// Xenos TextureFormat 6-bit codes (matching xmetal::gpu::TextureFormat).
+// Xenos TextureFormat 6-bit codes (matching xello::gpu::TextureFormat).
 constant uint kTexFmt8 = 0x02u;
 constant uint kTexFmt1_5_5_5 = 0x03u;
 constant uint kTexFmt5_6_5 = 0x04u;
@@ -123,7 +123,7 @@ inline uint xenos_tiled_offset_2d_inner(uint x, uint y, uint log2_bpb, uint oute
   return byte_off >> log2_bpb;
 }
 
-// Exact Xenos 3D 32x16x4 volume macro-tile block offset (matches xmetal::gpu::TiledOffset3D).
+// Exact Xenos 3D 32x16x4 volume macro-tile block offset (matches xello::gpu::TiledOffset3D).
 inline uint xenos_tiled_offset_3d(uint x, uint y, uint z, uint width_blocks_aligned,
                                   uint height_blocks_aligned, uint log2_bpb) {
   const uint macro_outer =

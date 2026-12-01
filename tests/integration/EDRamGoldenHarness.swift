@@ -1,11 +1,11 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
 import Foundation
 import Metal
 import XCTest
 
-@testable import XMetalApp
+@testable import XelloApp
 
 // MARK: - Host Parameter Mirrors (matching shaders/edram & shaders/texture)
 
@@ -315,7 +315,7 @@ nonisolated final class Phase5Harness {
     allocator = try XCTUnwrap(dev.makeCommandAllocator())
 
     let url = try XCTUnwrap(
-      Bundle.main.url(forResource: "XMetalShaders", withExtension: "metallib"))
+      Bundle.main.url(forResource: "XelloShaders", withExtension: "metallib"))
     bundledLib = try dev.makeLibrary(URL: url)
     testLib = try Self.makeTestLib(compiler: compiler)
 

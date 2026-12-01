@@ -1,15 +1,15 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/cpu/ppc/ppc_decoder.h"
+#include "xello/cpu/ppc/ppc_decoder.h"
 
-#include "xmetal/cpu/ppc/ppc_opcode.h"
+#include "xello/cpu/ppc/ppc_opcode.h"
 
 #include <catch2/catch_test_macros.hpp>
 #include <cstdint>
 #include <string>
 
-namespace xmetal::cpu::ppc {
+namespace xello::cpu::ppc {
 namespace {
 
 // Encoding helpers for constructing exact 32-bit PPC64 / AltiVec / VMX128 test words.
@@ -670,4 +670,4 @@ TEST_CASE("PPC decoder: unknown opcodes, metadata bounds, and full disasm branch
 }
 
 }  // namespace
-}  // namespace xmetal::cpu::ppc
+}  // namespace xello::cpu::ppc

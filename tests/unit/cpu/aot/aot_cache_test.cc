@@ -1,21 +1,21 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/base/clock.h"
-#include "xmetal/base/cvar.h"
-#include "xmetal/cpu/a64/a64_backend.h"
-#include "xmetal/cpu/a64/a64_code_cache.h"
-#include "xmetal/cpu/a64/a64_cpu_features.h"
-#include "xmetal/cpu/aot/aot_cache_manager.h"
-#include "xmetal/cpu/aot/aot_compiler.h"
-#include "xmetal/cpu/aot/aot_format.h"
-#include "xmetal/cpu/aot/aot_loader.h"
-#include "xmetal/cpu/aot/cfg_profiler.h"
-#include "xmetal/cpu/aot/module_info.h"
-#include "xmetal/cpu/hir/hir_builder.h"
-#include "xmetal/cpu/ppc/ppc_context.h"
-#include "xmetal/cpu/ppc/ppc_frontend.h"
-#include "xmetal/memory/memory.h"
+#include "xello/base/clock.h"
+#include "xello/base/cvar.h"
+#include "xello/cpu/a64/a64_backend.h"
+#include "xello/cpu/a64/a64_code_cache.h"
+#include "xello/cpu/a64/a64_cpu_features.h"
+#include "xello/cpu/aot/aot_cache_manager.h"
+#include "xello/cpu/aot/aot_compiler.h"
+#include "xello/cpu/aot/aot_format.h"
+#include "xello/cpu/aot/aot_loader.h"
+#include "xello/cpu/aot/cfg_profiler.h"
+#include "xello/cpu/aot/module_info.h"
+#include "xello/cpu/hir/hir_builder.h"
+#include "xello/cpu/ppc/ppc_context.h"
+#include "xello/cpu/ppc/ppc_frontend.h"
+#include "xello/memory/memory.h"
 
 #include <algorithm>
 #include <array>
@@ -34,11 +34,11 @@
 
 namespace {
 
-using namespace xmetal::cpu::a64;
-using namespace xmetal::cpu::aot;
-using namespace xmetal::cpu::hir;
-using namespace xmetal::cpu::ppc;
-using namespace xmetal::memory;
+using namespace xello::cpu::a64;
+using namespace xello::cpu::aot;
+using namespace xello::cpu::hir;
+using namespace xello::cpu::ppc;
+using namespace xello::memory;
 
 // ============================================================================
 // Xenon PPC64 + VMX128 Mini-Assembler Helpers
@@ -167,7 +167,7 @@ struct ScopedTempDir {
     const auto stamp =
         static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
     path = std::filesystem::temp_directory_path() /
-           ("xmetal_aot_test_" + std::string(tag) + "_" + std::to_string(stamp));
+           ("xello_aot_test_" + std::string(tag) + "_" + std::to_string(stamp));
     std::filesystem::create_directories(path);
   }
   ~ScopedTempDir() {
@@ -211,8 +211,8 @@ std::array<std::uint8_t, 32> MakeTestXexSha256(std::uint8_t seed) {
 // 1. Module Info & CfgProfiler Tests
 // ============================================================================
 
-TEST_CASE("xmetal-cpu-aot module info and CfgProfiler hotness & indirect targets", "[aot]") {
-  REQUIRE(ModuleName() == "xmetal-cpu-aot");
+TEST_CASE("xello-cpu-aot module info and CfgProfiler hotness & indirect targets", "[aot]") {
+  REQUIRE(ModuleName() == "xello-cpu-aot");
 
   CfgProfiler profiler(/*hot_threshold=*/64U, /*function_table_slots=*/256U,
                        /*indirect_table_slots=*/128U);
@@ -304,10 +304,10 @@ TEST_CASE("xmetal-cpu-aot module info and CfgProfiler hotness & indirect targets
 }
 
 // ============================================================================
-// 2. Content-Addressed .xmaot Format, zstd, SHA-256 Tamper & Mask Rejection
+// 2. Content-Addressed .xlaot Format, zstd, SHA-256 Tamper & Mask Rejection
 // ============================================================================
 
-TEST_CASE("xmetal-cpu-aot .xmaot serialization, zstd compression, tamper & mismatch rejection",
+TEST_CASE("xello-cpu-aot .xlaot serialization, zstd compression, tamper & mismatch rejection",
           "[aot]") {
   const auto xex_hash = MakeTestXexSha256(0x42U);
   const auto wrong_xex_hash = MakeTestXexSha256(0x99U);
@@ -316,10 +316,10 @@ TEST_CASE("xmetal-cpu-aot .xmaot serialization, zstd compression, tamper & misma
   REQUIRE((cpu_mask & cpu_mask_bits::frintts) != 0ULL);
   REQUIRE((cpu_mask & cpu_mask_bits::dczid_bs_mask) != 0ULL);
 
-  // Deterministic filename contract: <xex_sha256>_v<abi>_<cpu_mask>.xmaot
+  // Deterministic filename contract: <xex_sha256>_v<abi>_<cpu_mask>.xlaot
   const std::string fname = FormatCacheFileName(xex_hash, aot_abi_version, cpu_mask);
   REQUIRE(fname.size() == 64U + 3U + 1U + 16U + 6U);
-  REQUIRE(fname.ends_with(".xmaot"));
+  REQUIRE(fname.ends_with(".xlaot"));
   REQUIRE(fname.find("_v1_") == 64U);
 
   // Build synthetic archive with relocations & covered pages.
@@ -422,7 +422,7 @@ TEST_CASE("xmetal-cpu-aot .xmaot serialization, zstd compression, tamper & misma
 // ============================================================================
 
 TEST_CASE(
-    "xmetal-cpu-aot warm-boot loads 260 cached functions in < 500 ms with 1 warm & 0 "
+    "xello-cpu-aot warm-boot loads 260 cached functions in < 500 ms with 1 warm & 0 "
     "gameplay W^X toggles",
     "[aot]") {
   TestBackendEnv env;
@@ -510,7 +510,7 @@ TEST_CASE(
 // ============================================================================
 
 TEST_CASE(
-    "xmetal-cpu-aot 4 KiB SMC invalidates ONLY affected functions while keeping untouched "
+    "xello-cpu-aot 4 KiB SMC invalidates ONLY affected functions while keeping untouched "
     "AOT functions accelerated",
     "[aot]") {
   TestBackendEnv env;
@@ -628,7 +628,7 @@ TEST_CASE(
 // ============================================================================
 
 TEST_CASE(
-    "xmetal-cpu-aot background QOS_CLASS_UTILITY worker compiles hot functions and persists "
+    "xello-cpu-aot background QOS_CLASS_UTILITY worker compiles hot functions and persists "
     "across warm reboot",
     "[aot]") {
   ScopedTempDir tmp("bg_worker");
@@ -710,7 +710,7 @@ TEST_CASE(
 // ============================================================================
 
 TEST_CASE(
-    "xmetal-cpu-aot relocations (extern, resolve veneer, indirect cache, helpers) and full "
+    "xello-cpu-aot relocations (extern, resolve veneer, indirect cache, helpers) and full "
     "HIR opcode bit-exactness",
     "[aot]") {
   TestBackendEnv tier1_env;
@@ -785,11 +785,11 @@ TEST_CASE(
     HIRValue* vfma = b.VecMulAdd(v0, v1, vdot, VecLaneType::kFloat32);
     HIRValue* vswz = b.VecSwizzle(vfma, 0xB1U);  // Pair swap fast path
     HIRValue* vperm = b.VecPermute(v0, v1,
-                                   b.LoadConstantVec128(xmetal::cpu::hir::Vec128::FromBytes(
+                                   b.LoadConstantVec128(xello::cpu::hir::Vec128::FromBytes(
                                        {0, 1, 2, 3, 16, 17, 18, 19, 4, 5, 6, 7, 20, 21, 22, 23})));
     HIRValue* vsh =
         b.VecShiftLeft(vperm, b.LoadConstantUint8(2U), VecLaneType::kUint8, VecShiftMode::kByte128);
-    HIRValue* vlog = b.VecLog2(b.VecLoadConst(xmetal::cpu::hir::Vec128::SplatF32(8.0F)));
+    HIRValue* vlog = b.VecLog2(b.VecLoadConst(xello::cpu::hir::Vec128::SplatF32(8.0F)));
     HIRValue* vexp = b.VecExp2(vlog);
     HIRValue* vd3d_p = b.VecPack(v0, v1, PackType::kD3dColor);
     HIRValue* vd3d_u = b.VecUnpack(vd3d_p, PackType::kD3dColor);
@@ -965,7 +965,7 @@ TEST_CASE(
 // ============================================================================
 
 TEST_CASE(
-    "xmetal-cpu-aot Tier-2 AOT achieves >= 25% CPU time reduction (>= 1.25x speedup) vs "
+    "xello-cpu-aot Tier-2 AOT achieves >= 25% CPU time reduction (>= 1.25x speedup) vs "
     "Tier-1 JIT with bit-exact outputs",
     "[aot]") {
   TestBackendEnv tier1_env;
@@ -1028,7 +1028,7 @@ TEST_CASE(
       tier1_env.backend.CompileHIR(t1_builder.Module(), k_bench_addr, "bench_tier1");
   REQUIRE(t1_compiled.ok);
 
-  // Compile with Tier-2 AOT -> .xmaot round-trip -> single-shot MAP_JIT warm-boot load!
+  // Compile with Tier-2 AOT -> .xlaot round-trip -> single-shot MAP_JIT warm-boot load!
   AotCompileOptions aot_opts{};
   aot_opts.validate_hir = true;
   AotCompiler aot_compiler(aot_env.backend.features(), aot_opts);
@@ -1595,11 +1595,11 @@ TEST_CASE("AotCompiler complete ALU, conversions, rounding, bit-ops & M3 fallbac
       gprs.push_back(b.Add(base, b.LoadConstantInt64(i * 13 + 7)));
       vecs.push_back(b.VecAdd(
           vbase,
-          b.VecLoadConst(xmetal::cpu::hir::Vec128::SplatU32(static_cast<std::uint32_t>(i + 1))),
+          b.VecLoadConst(xello::cpu::hir::Vec128::SplatU32(static_cast<std::uint32_t>(i + 1))),
           VecLaneType::kUint32));
     }
     HIRValue* gacc = b.LoadConstantInt64(0);
-    HIRValue* vacc = b.VecLoadConst(xmetal::cpu::hir::Vec128::Zero());
+    HIRValue* vacc = b.VecLoadConst(xello::cpu::hir::Vec128::Zero());
     for (int i = 0; i < 24; ++i) {
       gacc = b.Xor(gacc, gprs[static_cast<std::size_t>(i)]);
       vacc = b.VecXor(vacc, vecs[static_cast<std::size_t>(i)]);
@@ -1798,7 +1798,7 @@ TEST_CASE("AotCompiler complete VMX128/NEON SIMD, all 19 PackTypes & shift modes
     b.StoreContext(OffsetOfVr(12U), b.VecXor(f2i_s, f2i_u));
 
     // VecCompareEq/Gt/Ge across all lane types + VecCompareCr6.
-    HIRValue* cmask = b.VecLoadConst(xmetal::cpu::hir::Vec128::Zero());
+    HIRValue* cmask = b.VecLoadConst(xello::cpu::hir::Vec128::Zero());
     for (VecLaneType lt : {VecLaneType::kInt8, VecLaneType::kUint8, VecLaneType::kInt16,
                            VecLaneType::kUint16, VecLaneType::kInt32, VecLaneType::kUint32}) {
       cmask = b.VecXor(cmask, b.VecCompareEq(v2, v3, lt));
@@ -1821,7 +1821,7 @@ TEST_CASE("AotCompiler complete VMX128/NEON SIMD, all 19 PackTypes & shift modes
     HIRValue* v1 = b.LoadContext(OffsetOfVr(1U), TypeName::kVec128);
     HIRValue* v2 = b.LoadContext(OffsetOfVr(2U), TypeName::kVec128);
     HIRValue* v3 = b.LoadContext(OffsetOfVr(3U), TypeName::kVec128);
-    HIRValue* acc = b.VecLoadConst(xmetal::cpu::hir::Vec128::Zero());
+    HIRValue* acc = b.VecLoadConst(xello::cpu::hir::Vec128::Zero());
     HIRValue* sat_bits = b.LoadConstantInt64(0);
 
     for (VecLaneType lt : {VecLaneType::kInt8, VecLaneType::kUint8, VecLaneType::kInt16,
@@ -1870,7 +1870,7 @@ TEST_CASE("AotCompiler complete VMX128/NEON SIMD, all 19 PackTypes & shift modes
     HIRValue* sh_const = b.LoadConstantUint8(5U);
     HIRValue* sh_reg =
         b.Truncate(b.LoadContext(OffsetOfGpr(4U), TypeName::kInt64), TypeName::kInt8);
-    HIRValue* acc = b.VecLoadConst(xmetal::cpu::hir::Vec128::Zero());
+    HIRValue* acc = b.VecLoadConst(xello::cpu::hir::Vec128::Zero());
 
     // Per-lane shifts (i8, i16, i32) with vector shift amounts.
     for (VecLaneType lt : {VecLaneType::kInt8, VecLaneType::kInt16, VecLaneType::kInt32}) {
@@ -1889,7 +1889,7 @@ TEST_CASE("AotCompiler complete VMX128/NEON SIMD, all 19 PackTypes & shift modes
     b.StoreContext(OffsetOfVr(16U), acc);
 
     // Native + D3D VecPack (15 formats + DidSaturate).
-    HIRValue* pack_acc = b.VecLoadConst(xmetal::cpu::hir::Vec128::Zero());
+    HIRValue* pack_acc = b.VecLoadConst(xello::cpu::hir::Vec128::Zero());
     HIRValue* sat_sum = b.LoadConstantInt64(0);
     for (PackType pt : {PackType::kInt8Saturate, PackType::kUint8Saturate, PackType::kInt16Saturate,
                         PackType::kUint16Saturate, PackType::kUint8Wrap, PackType::kUint16Wrap,
@@ -1907,7 +1907,7 @@ TEST_CASE("AotCompiler complete VMX128/NEON SIMD, all 19 PackTypes & shift modes
     b.StoreContext(OffsetOfGpr(13U), sat_sum);
 
     // Native + D3D VecUnpack (13 formats).
-    HIRValue* unp_acc = b.VecLoadConst(xmetal::cpu::hir::Vec128::Zero());
+    HIRValue* unp_acc = b.VecLoadConst(xello::cpu::hir::Vec128::Zero());
     for (PackType pt :
          {PackType::kSbyteHi, PackType::kSbyteLo, PackType::kShortHi, PackType::kShortLo,
           PackType::kFloat16_4, PackType::kD3dColor, PackType::kFloat16_2, PackType::kUint2101010,
@@ -2211,7 +2211,7 @@ TEST_CASE("AotCompiler complete memory, atomics, barriers, context widths & cont
 
   // Prime GuestClock::Global() past tick 0 (~42 ns on 24 MHz CNTVCT_EL0) so standalone -O3
   // CTest subprocesses never observe 0 on the very first LoadClock call.
-  while (xmetal::base::GuestClock::Global().QueryGuestTickCount() == 0ULL) {
+  while (xello::base::GuestClock::Global().QueryGuestTickCount() == 0ULL) {
     std::this_thread::yield();
   }
 
@@ -2273,13 +2273,13 @@ TEST_CASE("AOT format, loader, manager & profiler error paths and edge cases", "
   const std::filesystem::path default_dir = DefaultCacheDirectory();
   REQUIRE_FALSE(default_dir.empty());
   ScopedTempDir tmp("edge");
-  auto& cvar_reg = xmetal::base::CVarRegistry::Instance();
+  auto& cvar_reg = xello::base::CVarRegistry::Instance();
   (void)cvar_reg.SetFromString("cpu.aot_cache_dir", tmp.path.string(),
-                               xmetal::base::CVarSource::kRuntimeOverride);
+                               xello::base::CVarSource::kRuntimeOverride);
   REQUIRE(DefaultCacheDirectory() == tmp.path);
   const AotCacheConfig cfg_from_cvar = AotCacheConfig::FromCVars();
   REQUIRE(cfg_from_cvar.cache_dir == tmp.path);
-  (void)cvar_reg.SetFromString("cpu.aot_cache_dir", "", xmetal::base::CVarSource::kRuntimeOverride);
+  (void)cvar_reg.SetFromString("cpu.aot_cache_dir", "", xello::base::CVarSource::kRuntimeOverride);
 
   // 12b. DeserializeArchive & ReadArchiveFromFile / WriteArchiveToFile error branches.
   const auto xex = MakeTestXexSha256(0xC3U);
@@ -2310,7 +2310,7 @@ TEST_CASE("AOT format, loader, manager & profiler error paths and edge cases", "
           AotFormatStatus::kXexHashMismatch);
 
   // Missing file & bad write path.
-  REQUIRE(ReadArchiveFromFile(tmp.path / "does_not_exist.xmaot", xex, 0x55ULL, decoded) ==
+  REQUIRE(ReadArchiveFromFile(tmp.path / "does_not_exist.xlaot", xex, 0x55ULL, decoded) ==
           AotFormatStatus::kNotFound);
   // Creating a file whose parent is an existing regular file forces IO error.
   const std::filesystem::path blocker = tmp.path / "not_a_dir";
@@ -2318,7 +2318,7 @@ TEST_CASE("AOT format, loader, manager & profiler error paths and edge cases", "
     std::ofstream f(blocker);
     f << "x";
   }
-  REQUIRE(WriteArchiveToFile(blocker / "child.xmaot", empty_arch) == AotFormatStatus::kIoError);
+  REQUIRE(WriteArchiveToFile(blocker / "child.xlaot", empty_arch) == AotFormatStatus::kIoError);
 
   // 12c. AotLoader error paths & AotRuntimeSymbols::ResolveHelper all IDs.
   TestBackendEnv env;
@@ -2338,7 +2338,7 @@ TEST_CASE("AOT format, loader, manager & profiler error paths and edge cases", "
   REQUIRE(empty_res.loaded_function_count == 0U);
 
   // LoadWarmCache missing file -> error.
-  const AotLoadResult missing_warm = loader.LoadWarmCache(tmp.path / "missing.xmaot", xex, 0x55ULL,
+  const AotLoadResult missing_warm = loader.LoadWarmCache(tmp.path / "missing.xlaot", xex, 0x55ULL,
                                                           syms, env.backend.code_cache());
   REQUIRE_FALSE(missing_warm.ok);
 

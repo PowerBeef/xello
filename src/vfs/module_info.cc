@@ -1,22 +1,22 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/vfs/module_info.h"
+#include "xello/vfs/module_info.h"
 
-#include "xmetal/base/version.h"
+#include "xello/base/version.h"
 
 #include <zstd.h>
 
-namespace xmetal::vfs {
+namespace xello::vfs {
 
 std::string_view ModuleName() noexcept {
-  (void)xmetal::base::ModuleName();
+  (void)xello::base::ModuleName();
   (void)ZstdVersionNumber();
-  return "xmetal-vfs";
+  return "xello-vfs";
 }
 
 std::uint32_t ZstdVersionNumber() noexcept {
   return static_cast<std::uint32_t>(ZSTD_versionNumber());
 }
 
-}  // namespace xmetal::vfs
+}  // namespace xello::vfs

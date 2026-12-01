@@ -1,24 +1,24 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/base/endian.h"
-#include "xmetal/base/logging.h"
-#include "xmetal/cpu/ppc/ppc_context.h"
-#include "xmetal/hid/input_system.h"
-#include "xmetal/hid/xinput_state.h"
-#include "xmetal/kernel/content_manager.h"
-#include "xmetal/kernel/hle_abi.h"
-#include "xmetal/kernel/kernel_state.h"
-#include "xmetal/kernel/profile_manager.h"
-#include "xmetal/kernel/xam.h"
-#include "xmetal/kernel/xbdm.h"
-#include "xmetal/kernel/xevent.h"
-#include "xmetal/kernel/xex_headers.h"
-#include "xmetal/kernel/xnotify_listener.h"
-#include "xmetal/memory/memory.h"
-#include "xmetal/vfs/host_path_device.h"
-#include "xmetal/vfs/stfs_container_device.h"
-#include "xmetal/vfs/virtual_file_system.h"
+#include "xello/base/endian.h"
+#include "xello/base/logging.h"
+#include "xello/cpu/ppc/ppc_context.h"
+#include "xello/hid/input_system.h"
+#include "xello/hid/xinput_state.h"
+#include "xello/kernel/content_manager.h"
+#include "xello/kernel/hle_abi.h"
+#include "xello/kernel/kernel_state.h"
+#include "xello/kernel/profile_manager.h"
+#include "xello/kernel/xam.h"
+#include "xello/kernel/xbdm.h"
+#include "xello/kernel/xevent.h"
+#include "xello/kernel/xex_headers.h"
+#include "xello/kernel/xnotify_listener.h"
+#include "xello/memory/memory.h"
+#include "xello/vfs/host_path_device.h"
+#include "xello/vfs/stfs_container_device.h"
+#include "xello/vfs/virtual_file_system.h"
 
 #include <array>
 #include <atomic>
@@ -40,9 +40,9 @@
 
 namespace {
 
-using namespace xmetal::kernel;
-using namespace xmetal::kernel::xam;
-using namespace xmetal::kernel::xbdm;
+using namespace xello::kernel;
+using namespace xello::kernel::xam;
+using namespace xello::kernel::xbdm;
 
 class TempDirGuard {
  public:
@@ -89,7 +89,7 @@ class CapturingLogSink final : public spdlog::sinks::base_sink<std::mutex> {
 };
 
 // Minimal single-file synthetic STFS/PIRS container builder compatible with StfsContainerDevice.
-void WriteMinimalSyntheticStfs(const std::filesystem::path& out_path, xmetal::vfs::StfsMagic magic,
+void WriteMinimalSyntheticStfs(const std::filesystem::path& out_path, xello::vfs::StfsMagic magic,
                                std::uint32_t title_id, std::uint32_t content_type,
                                std::string_view display_name, std::string_view inner_filename,
                                std::string_view payload) {
@@ -103,7 +103,7 @@ void WriteMinimalSyntheticStfs(const std::filesystem::path& out_path, xmetal::vf
   std::vector<std::uint8_t> image(static_cast<std::size_t>(k_aligned_hdr + (3ULL * k_block)), 0U);
 
   const auto write_be16 = [](std::uint8_t* p, std::uint16_t v) {
-    xmetal::base::StoreBigEndian<std::uint16_t>(p, v);
+    xello::base::StoreBigEndian<std::uint16_t>(p, v);
   };
   const auto write_be24 = [](std::uint8_t* p, std::uint32_t v) {
     p[0] = static_cast<std::uint8_t>((v >> 16U) & 0xFFU);
@@ -111,10 +111,10 @@ void WriteMinimalSyntheticStfs(const std::filesystem::path& out_path, xmetal::vf
     p[2] = static_cast<std::uint8_t>(v & 0xFFU);
   };
   const auto write_be32 = [](std::uint8_t* p, std::uint32_t v) {
-    xmetal::base::StoreBigEndian<std::uint32_t>(p, v);
+    xello::base::StoreBigEndian<std::uint32_t>(p, v);
   };
   const auto write_be64 = [](std::uint8_t* p, std::uint64_t v) {
-    xmetal::base::StoreBigEndian<std::uint64_t>(p, v);
+    xello::base::StoreBigEndian<std::uint64_t>(p, v);
   };
   const auto write_le16 = [](std::uint8_t* p, std::uint16_t v) {
     const std::uint32_t uv = v;
@@ -149,10 +149,10 @@ void WriteMinimalSyntheticStfs(const std::filesystem::path& out_path, xmetal::vf
   // L0 hash table at backing 0 (k_aligned_hdr).
   image[k_aligned_hdr + (0U * 24U) + 20U] = 0x80U;
   write_be24(&image[k_aligned_hdr + (0U * 24U) + 21U],
-             xmetal::vfs::StfsContainerDevice::kEndOfChain);
+             xello::vfs::StfsContainerDevice::kEndOfChain);
   image[k_aligned_hdr + (1U * 24U) + 20U] = 0x80U;
   write_be24(&image[k_aligned_hdr + (1U * 24U) + 21U],
-             xmetal::vfs::StfsContainerDevice::kEndOfChain);
+             xello::vfs::StfsContainerDevice::kEndOfChain);
 
   // File table in backing 1 (data block 0).
   std::uint8_t* entry = &image[k_aligned_hdr + k_block];
@@ -177,9 +177,9 @@ void WriteMinimalSyntheticStfs(const std::filesystem::path& out_path, xmetal::vf
 }
 
 struct XamTestHarness {
-  xmetal::memory::Memory memory;
-  xmetal::vfs::VirtualFileSystem vfs;
-  xmetal::hid::NullInputSystem hid;
+  xello::memory::Memory memory;
+  xello::vfs::VirtualFileSystem vfs;
+  xello::hid::NullInputSystem hid;
   KernelState ks;
   std::uint32_t stack_top = 0U;
   std::uint32_t scratch_base = 0U;
@@ -203,12 +203,11 @@ struct XamTestHarness {
 
     // Guest stack and scratch buffers for HLE ABI dispatch tests.
     const std::uint32_t stack_base =
-        memory.AllocateVirtual(0x10000U, 0x1000U, xmetal::memory::PageAccess::kReadWrite);
+        memory.AllocateVirtual(0x10000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
     REQUIRE(stack_base != 0U);
     stack_top = stack_base + 0xF000U;
 
-    scratch_base =
-        memory.AllocateVirtual(0x20000U, 0x1000U, xmetal::memory::PageAccess::kReadWrite);
+    scratch_base = memory.AllocateVirtual(0x20000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
     REQUIRE(scratch_base != 0U);
   }
 
@@ -218,15 +217,15 @@ struct XamTestHarness {
     memory.Shutdown();
   }
 
-  [[nodiscard]] xmetal::cpu::ppc::PPCContext MakeContext() const {
-    xmetal::cpu::ppc::PPCContext ctx{};
+  [[nodiscard]] xello::cpu::ppc::PPCContext MakeContext() const {
+    xello::cpu::ppc::PPCContext ctx{};
     ctx.virtual_membase = memory.virtual_membase();
     ctx.r[1] = stack_top;
     return ctx;
   }
 
   std::uint64_t CallByOrdinal(std::string_view lib, std::uint16_t ordinal,
-                              xmetal::cpu::ppc::PPCContext& ctx) {
+                              xello::cpu::ppc::PPCContext& ctx) {
     const ExportEntry* entry = ks.export_resolver().FindExport(lib, ordinal);
     REQUIRE(entry != nullptr);
     REQUIRE(entry->implemented);
@@ -237,14 +236,14 @@ struct XamTestHarness {
   }
 
   std::uint64_t CallByName(std::string_view lib, std::string_view name,
-                           xmetal::cpu::ppc::PPCContext& ctx) {
+                           xello::cpu::ppc::PPCContext& ctx) {
     const ExportEntry* entry = ks.export_resolver().FindExportByName(lib, name);
     REQUIRE(entry != nullptr);
     REQUIRE(entry->implemented);
     return CallByOrdinal(lib, entry->ordinal, ctx);
   }
 
-  void WriteStackArg32(const xmetal::cpu::ppc::PPCContext& ctx, std::uint32_t arg_index,
+  void WriteStackArg32(const xello::cpu::ppc::PPCContext& ctx, std::uint32_t arg_index,
                        std::uint32_t value) {
     REQUIRE(arg_index >= 8U);
     const auto sp = static_cast<std::uint32_t>(ctx.r[1]);
@@ -283,7 +282,7 @@ struct XamTestHarness {
 
 TEST_CASE("ProfileManager manages 4 local slots, GPD persistence, achievements, and XNotify",
           "[kernel][xam][profile]") {
-  TempDirGuard tmp("xmetal_profile_test");
+  TempDirGuard tmp("xello_profile_test");
 
   KernelState ks;
   KernelConfig kcfg{};
@@ -307,13 +306,13 @@ TEST_CASE("ProfileManager manages 4 local slots, GPD persistence, achievements, 
   REQUIRE(p0.has_value());
   if (p0.has_value()) {
     CHECK(p0->xuid == default_offline_xuid_base);
-    CHECK(p0->gamertag == "XMetalPlayer");
+    CHECK(p0->gamertag == "XelloPlayer");
   }
   CHECK(pm.FindUserIndexByXuid(default_offline_xuid_base) == 0U);
   const auto p0_by_xuid = pm.GetProfileByXuid(default_offline_xuid_base);
   REQUIRE(p0_by_xuid.has_value());
   if (p0_by_xuid.has_value()) {
-    CHECK(p0_by_xuid->gamertag == "XMetalPlayer");
+    CHECK(p0_by_xuid->gamertag == "XelloPlayer");
   }
   CHECK_FALSE(pm.FindUserIndexByXuid(0ULL).has_value());
 
@@ -440,7 +439,7 @@ TEST_CASE(
     "ContentManager mounts saves, discovers/mounts STFS DLC, swaps discs, and mounts "
     "optional sysassets",
     "[kernel][xam][content]") {
-  TempDirGuard tmp("xmetal_content_test");
+  TempDirGuard tmp("xello_content_test");
   const std::filesystem::path content_dir = tmp.path() / "content";
   const std::filesystem::path dlc_dir = tmp.path() / "dlc";
   const std::filesystem::path sys_dir = tmp.path() / "SystemUpdate";
@@ -449,9 +448,9 @@ TEST_CASE(
   const std::string dlc_filename = "94C659329A894CFA993A7812251D576B679DA1894D";
   const std::filesystem::path dlc_stfs_path =
       dlc_dir / "TestRacer" / "Launch Track Pack" / "4D530910" / "00000002" / dlc_filename;
-  WriteMinimalSyntheticStfs(dlc_stfs_path, xmetal::vfs::StfsMagic::kLive, 0x4D530910U,
+  WriteMinimalSyntheticStfs(dlc_stfs_path, xello::vfs::StfsMagic::kLive, 0x4D530910U,
                             content_type_marketplace_content, "Launch Track Pack", "track.dat",
-                            "XMETAL_DLC_TRACK_DATA_V1");
+                            "XELLO_DLC_TRACK_DATA_V1");
 
   // Also add a hidden dotfile and non-STFS file to verify the scanner ignores them cleanly.
   {
@@ -467,11 +466,10 @@ TEST_CASE(
     std::ofstream font(sys_dir / "XenonSCLatin.xtt", std::ios::binary);
     font << "SYNTHETIC_XTT_FONT_HEADER";
   }
-  WriteMinimalSyntheticStfs(sys_dir / "FFFE07DF00000001", xmetal::vfs::StfsMagic::kPirs,
-                            0xFFFE07DFU, 0x00008000U, "ParityPack", "parity.bin",
-                            "SYNTHETIC_PIRS_PAYLOAD");
+  WriteMinimalSyntheticStfs(sys_dir / "FFFE07DF00000001", xello::vfs::StfsMagic::kPirs, 0xFFFE07DFU,
+                            0x00008000U, "ParityPack", "parity.bin", "SYNTHETIC_PIRS_PAYLOAD");
 
-  xmetal::vfs::VirtualFileSystem vfs;
+  xello::vfs::VirtualFileSystem vfs;
   KernelState ks;
   KernelConfig kcfg{};
   kcfg.vfs = &vfs;
@@ -505,21 +503,21 @@ TEST_CASE(
                          content_flag_open_always, &disp) == x_error_already_exists);
 
   // Write and read back a file inside `save:` via VFS.
-  xmetal::vfs::VfsEntry* created = nullptr;
-  REQUIRE(vfs.CreateEntry("save:\\progress.bin", xmetal::vfs::VfsAttributes::kNormal, &created) ==
-          xmetal::vfs::VfsStatus::kSuccess);
-  std::unique_ptr<xmetal::vfs::VfsFile> file;
-  REQUIRE(vfs.OpenFile("save:\\progress.bin", xmetal::vfs::VfsFileAccess::kReadWrite, &file) ==
-          xmetal::vfs::VfsStatus::kSuccess);
+  xello::vfs::VfsEntry* created = nullptr;
+  REQUIRE(vfs.CreateEntry("save:\\progress.bin", xello::vfs::VfsAttributes::kNormal, &created) ==
+          xello::vfs::VfsStatus::kSuccess);
+  std::unique_ptr<xello::vfs::VfsFile> file;
+  REQUIRE(vfs.OpenFile("save:\\progress.bin", xello::vfs::VfsFileAccess::kReadWrite, &file) ==
+          xello::vfs::VfsStatus::kSuccess);
   const std::string save_bytes = "LAP_RECORD=59.123";
   std::size_t written = 0U;
   REQUIRE(file->WriteSync(std::as_bytes(std::span{save_bytes}), 0U, &written) ==
-          xmetal::vfs::VfsStatus::kSuccess);
+          xello::vfs::VfsStatus::kSuccess);
   CHECK(written == save_bytes.size());
   file->Close();
 
   std::vector<std::byte> read_back;
-  REQUIRE(vfs.ReadFileAll("save:\\progress.bin", &read_back) == xmetal::vfs::VfsStatus::kSuccess);
+  REQUIRE(vfs.ReadFileAll("save:\\progress.bin", &read_back) == xello::vfs::VfsStatus::kSuccess);
   CHECK(std::string(reinterpret_cast<const char*>(read_back.data()), read_back.size()) ==
         save_bytes);
 
@@ -572,9 +570,9 @@ TEST_CASE(
   CHECK(disp == content_disposition_existing);
 
   std::vector<std::byte> dlc_data;
-  REQUIRE(vfs.ReadFileAll("dlc0:\\track.dat", &dlc_data) == xmetal::vfs::VfsStatus::kSuccess);
+  REQUIRE(vfs.ReadFileAll("dlc0:\\track.dat", &dlc_data) == xello::vfs::VfsStatus::kSuccess);
   CHECK(std::string(reinterpret_cast<const char*>(dlc_data.data()), dlc_data.size()) ==
-        "XMETAL_DLC_TRACK_DATA_V1");
+        "XELLO_DLC_TRACK_DATA_V1");
 
   // External read-only STFS DLC packs cannot be deleted.
   CHECK(cm.DeleteContent(default_offline_xuid_base, 0x4D530910U, dlc_list[0]) ==
@@ -589,9 +587,9 @@ TEST_CASE(
   // 3. Multi-disc swap callback fires XNotify events.
   const std::filesystem::path disc2_dir = tmp.path() / "disc2";
   std::filesystem::create_directories(disc2_dir);
-  auto disc2 = std::make_unique<xmetal::vfs::HostPathDevice>(xmetal::vfs::kCdromDevicePath,
-                                                             disc2_dir, /*read_only=*/true);
-  REQUIRE(vfs.SwapDisc(std::move(disc2)) == xmetal::vfs::VfsStatus::kSuccess);
+  auto disc2 = std::make_unique<xello::vfs::HostPathDevice>(xello::vfs::kCdromDevicePath, disc2_dir,
+                                                            /*read_only=*/true);
+  REQUIRE(vfs.SwapDisc(std::move(disc2)) == xello::vfs::VfsStatus::kSuccess);
   CHECK(cm.disc_swap_notifications_sent() == 1U);
 
   std::uint32_t disc_param = 99U;
@@ -614,13 +612,13 @@ TEST_CASE(
 
   std::vector<std::byte> font_bytes;
   REQUIRE(vfs.ReadFileAll("sysassets:\\XenonSCLatin.xtt", &font_bytes) ==
-          xmetal::vfs::VfsStatus::kSuccess);
+          xello::vfs::VfsStatus::kSuccess);
   CHECK(std::string(reinterpret_cast<const char*>(font_bytes.data()), font_bytes.size()) ==
         "SYNTHETIC_XTT_FONT_HEADER");
 
   std::vector<std::byte> pirs_bytes;
   REQUIRE(vfs.ReadFileAll(R"(\Device\SysAssets\FFFE07DF00000001\parity.bin)", &pirs_bytes) ==
-          xmetal::vfs::VfsStatus::kSuccess);
+          xello::vfs::VfsStatus::kSuccess);
   CHECK(std::string(reinterpret_cast<const char*>(pirs_bytes.data()), pirs_bytes.size()) ==
         "SYNTHETIC_PIRS_PAYLOAD");
 
@@ -648,29 +646,29 @@ TEST_CASE("xam.xex input ordinals round-trip virtual gamepad, rumble, and keystr
   {
     auto ctx = h.MakeContext();
     ctx.r[3] = 0U;
-    ctx.r[4] = xmetal::hid::xinput_flag_gamepad;
+    ctx.r[4] = xello::hid::xinput_flag_gamepad;
     ctx.r[5] = caps_addr;
     CHECK(h.CallByOrdinal("xam.xex", 0x0190U, ctx) == x_error_success);
 
     GuestXInputCapabilities caps{};
     h.memory.CopyFromGuest(&caps, caps_addr, sizeof(caps));
-    CHECK(caps.type == xmetal::hid::xinput_devtype_gamepad);
-    CHECK(caps.sub_type == xmetal::hid::xinput_devsubtype_gamepad);
-    CHECK(caps.flags.Value() == xmetal::hid::xinput_caps_ffb_supported);
-    CHECK(caps.gamepad.buttons.Value() == xmetal::hid::xinput_button_standard_mask);
+    CHECK(caps.type == xello::hid::xinput_devtype_gamepad);
+    CHECK(caps.sub_type == xello::hid::xinput_devsubtype_gamepad);
+    CHECK(caps.flags.Value() == xello::hid::xinput_caps_ffb_supported);
+    CHECK(caps.gamepad.buttons.Value() == xello::hid::xinput_button_standard_mask);
 
     auto ctx_ex = h.MakeContext();
     ctx_ex.r[3] = 1U;
-    ctx_ex.r[4] = xmetal::hid::user_index_any;
+    ctx_ex.r[4] = xello::hid::user_index_any;
     ctx_ex.r[5] = 0U;
     ctx_ex.r[6] = caps_addr;
     CHECK(h.CallByOrdinal("xam.xex", 0x02ADU, ctx_ex) == x_error_success);
   }
 
   // Inject virtual gamepad input -> XamInputGetState (0x0191) & XamInputRawState (0x0195).
-  xmetal::hid::XInputGamepad pad{};
-  pad.buttons = static_cast<std::uint16_t>(xmetal::hid::xinput_button_a |
-                                           xmetal::hid::xinput_button_right_shoulder);
+  xello::hid::XInputGamepad pad{};
+  pad.buttons = static_cast<std::uint16_t>(xello::hid::xinput_button_a |
+                                           xello::hid::xinput_button_right_shoulder);
   pad.left_trigger = 64U;
   pad.right_trigger = 200U;
   pad.thumb_lx = -12000;
@@ -740,17 +738,17 @@ TEST_CASE("xam.xex input ordinals round-trip virtual gamepad, rumble, and keystr
 
   // XamInputGetKeystroke (0x0193) & XamInputGetKeystrokeEx (0x0198).
   {
-    xmetal::hid::XInputKeystroke k1{
+    xello::hid::XInputKeystroke k1{
         .virtual_key = 0x5800U,
         .unicode = 0U,
-        .flags = xmetal::hid::xinput_keystroke_keydown,
+        .flags = xello::hid::xinput_keystroke_keydown,
         .user_index = 0U,
         .hid_code = 0x1EU,
     };
-    xmetal::hid::XInputKeystroke k2{
+    xello::hid::XInputKeystroke k2{
         .virtual_key = 0x5801U,
         .unicode = 'A',
-        .flags = xmetal::hid::xinput_keystroke_keyup,
+        .flags = xello::hid::xinput_keystroke_keyup,
         .user_index = 0U,
         .hid_code = 0x1FU,
     };
@@ -768,7 +766,7 @@ TEST_CASE("xam.xex input ordinals round-trip virtual gamepad, rumble, and keystr
     CHECK(gk.hid_code == 0x1EU);
 
     // KeystrokeEx writes back matched user index to *uid_ptr.
-    h.memory.Write<std::uint32_t>(uid_ptr, xmetal::hid::user_index_any);
+    h.memory.Write<std::uint32_t>(uid_ptr, xello::hid::user_index_any);
     auto ctx_ex = h.MakeContext();
     ctx_ex.r[3] = uid_ptr;
     ctx_ex.r[4] = 0U;
@@ -785,7 +783,7 @@ TEST_CASE("xam.xex input ordinals round-trip virtual gamepad, rumble, and keystr
     ctx_empty.r[4] = 0U;
     ctx_empty.r[5] = ks_addr;
     CHECK(h.CallByOrdinal("xam.xex", 0x0193U, ctx_empty) ==
-          static_cast<std::uint32_t>(xmetal::hid::InputResult::kEmpty));
+          static_cast<std::uint32_t>(xello::hid::InputResult::kEmpty));
   }
 
   // Autobind + inactivity processing + reset inactivity.
@@ -852,7 +850,7 @@ TEST_CASE("xam.xex user ordinals handle XUID, signin info, profile settings, and
     ctx.r[4] = name_addr;
     ctx.r[5] = 32U;
     CHECK(h.CallByName("xam.xex", "XamUserGetName", ctx) == x_error_success);
-    CHECK(ReadGuestString(h.memory, name_addr, 32U) == "XMetalPlayer");
+    CHECK(ReadGuestString(h.memory, name_addr, 32U) == "XelloPlayer");
 
     ctx = h.MakeContext();
     ctx.r[3] = 0U;
@@ -863,7 +861,7 @@ TEST_CASE("xam.xex user ordinals handle XUID, signin info, profile settings, and
     h.memory.CopyFromGuest(&info, info_addr, sizeof(info));
     CHECK(info.xuid.Value() == default_offline_xuid_base);
     CHECK(info.signin_state.Value() == static_cast<std::uint32_t>(SignInState::kSignedInLocally));
-    CHECK(std::string(info.name) == "XMetalPlayer");
+    CHECK(std::string(info.name) == "XelloPlayer");
 
     ctx = h.MakeContext();
     ctx.r[3] = default_offline_xuid_base;
@@ -1066,7 +1064,7 @@ TEST_CASE("xam.xex user ordinals handle XUID, signin info, profile settings, and
 
 TEST_CASE("xam.xex content ordinals create, enumerate, mount, flush, close, and query devices",
           "[kernel][xam][content]") {
-  TempDirGuard tmp("xmetal_xam_content_test");
+  TempDirGuard tmp("xello_xam_content_test");
   XamConfig cfg{};
   cfg.content_root = tmp.path() / "saves";
   cfg.license_mask = 0xFACEB00CU;
@@ -1685,9 +1683,9 @@ TEST_CASE("xam.xex offline XNet and Winsock stubs behave deterministically witho
 // ============================================================================
 
 TEST_CASE("xbdm.xex devkit stubs and clean KernelState shutdown lifecycle", "[kernel][xbdm]") {
-  xmetal::base::InitLogging({});
+  xello::base::InitLogging({});
   auto sink = std::make_shared<CapturingLogSink>();
-  xmetal::base::AddLogSink(sink);
+  xello::base::AddLogSink(sink);
 
   {
     XamTestHarness h;
@@ -1732,7 +1730,7 @@ TEST_CASE("xbdm.xex devkit stubs and clean KernelState shutdown lifecycle", "[ke
 
     // DmRegisterCommandProcessor & DmSetProfilingOptions.
     const std::uint32_t prefix_addr = h.scratch_base + 0x240U;
-    (void)WriteGuestString(h.memory, prefix_addr, "XMETAL", 16U);
+    (void)WriteGuestString(h.memory, prefix_addr, "XELLO", 16U);
     ctx = h.MakeContext();
     ctx.r[3] = prefix_addr;
     ctx.r[4] = 0x82001000U;
@@ -1762,7 +1760,7 @@ TEST_CASE("xbdm.xex devkit stubs and clean KernelState shutdown lifecycle", "[ke
     CHECK(h.ks.object_table().ActiveObjectCount() == 0U);
   }
 
-  xmetal::base::ClearExtraLogSinks();
+  xello::base::ClearExtraLogSinks();
 }
 
 // ============================================================================
@@ -1771,7 +1769,7 @@ TEST_CASE("xbdm.xex devkit stubs and clean KernelState shutdown lifecycle", "[ke
 
 TEST_CASE("xam.xex extended ordinals, async overlapped paths, UTF-16BE, and error handling",
           "[kernel][xam]") {
-  TempDirGuard tmp("xmetal_extended_test");
+  TempDirGuard tmp("xello_extended_test");
   XamTestHarness h;
   XamConfig xcfg{};
   xcfg.content_root = tmp.path() / "content";
@@ -1848,7 +1846,7 @@ TEST_CASE("xam.xex extended ordinals, async overlapped paths, UTF-16BE, and erro
     ctx.r[4] = 0U;
     ctx.r[5] = buf_addr;
     CHECK(h.CallByName("xam.xex", "XamInputGetKeystroke", ctx) ==
-          static_cast<std::uint32_t>(xmetal::hid::InputResult::kEmpty));
+          static_cast<std::uint32_t>(xello::hid::InputResult::kEmpty));
     ctx = h.MakeContext();
     ctx.r[3] = 0U;  // null user_index_ptr
     ctx.r[4] = 0U;
@@ -1860,7 +1858,7 @@ TEST_CASE("xam.xex extended ordinals, async overlapped paths, UTF-16BE, and erro
     ctx.r[4] = 0U;
     ctx.r[5] = buf_addr;
     CHECK(h.CallByName("xam.xex", "XamInputGetKeystrokeEx", ctx) ==
-          static_cast<std::uint32_t>(xmetal::hid::InputResult::kEmpty));
+          static_cast<std::uint32_t>(xello::hid::InputResult::kEmpty));
 
     // Raw state with null output pointer.
     ctx = h.MakeContext();
@@ -2337,7 +2335,7 @@ TEST_CASE("xam.xex extended ordinals, async overlapped paths, UTF-16BE, and erro
     ctx.r[9] = 32U;
     ctx.r[10] = ov_addr;
     CHECK(h.CallByName("xam.xex", "XamShowKeyboardUI", ctx) == x_error_io_pending);
-    CHECK(h.ReadUtf16Guest(kb_out) == "XMetalPlayer");
+    CHECK(h.ReadUtf16Guest(kb_out) == "XelloPlayer");
 
     ctx = h.MakeContext();
     ctx.r[3] = 0U;
@@ -2451,7 +2449,7 @@ TEST_CASE("xam.xex extended ordinals, async overlapped paths, UTF-16BE, and erro
 
 TEST_CASE("ProfileManager, ContentManager, and xbdm edge cases and error branches",
           "[kernel][xam][xbdm]") {
-  TempDirGuard tmp("xmetal_edge_test");
+  TempDirGuard tmp("xello_edge_test");
 
   // 1. ProfileManager edge cases: invalid slot, unsigned-in ops, LoadProfileFromDisk, corrupt GPD.
   {
@@ -2502,7 +2500,7 @@ TEST_CASE("ProfileManager, ContentManager, and xbdm edge cases and error branche
 
   // 2. ContentManager edge cases: dispositions, STFS header fallbacks/rejections, errors.
   {
-    xmetal::vfs::VirtualFileSystem vfs;
+    xello::vfs::VirtualFileSystem vfs;
     KernelState ks;
     KernelConfig kcfg{};
     kcfg.vfs = &vfs;
@@ -2530,16 +2528,16 @@ TEST_CASE("ProfileManager, ContentManager, and xbdm edge cases and error branche
     {
       // Non-STFS (SVOD volume_type = 1 at 0x3A9).
       std::vector<std::uint8_t> svod(0x500U, 0U);
-      xmetal::base::StoreBigEndian<std::uint32_t>(&svod[0U], 0x4C495645U);
+      xello::base::StoreBigEndian<std::uint32_t>(&svod[0U], 0x4C495645U);
       svod[0x379U] = 0x24U;
-      xmetal::base::StoreBigEndian<std::uint32_t>(&svod[0x3A9U], 1U);
+      xello::base::StoreBigEndian<std::uint32_t>(&svod[0x3A9U], 1U);
       std::ofstream f(dlc_dir / "4D530910" / "00000002" / "svod_pack", std::ios::binary);
       f.write(reinterpret_cast<const char*>(svod.data()),
               static_cast<std::streamsize>(svod.size()));
     }
     // Synthetic STFS with title_id=0 and content_type=0 in header -> inferred from path dirs!
     const std::filesystem::path inferred_pack = dlc_dir / "4D530910" / "00000002" / "INFERRED01";
-    WriteMinimalSyntheticStfs(inferred_pack, xmetal::vfs::StfsMagic::kLive, 0U, 0U, "", "data.bin",
+    WriteMinimalSyntheticStfs(inferred_pack, xello::vfs::StfsMagic::kLive, 0U, 0U, "", "data.bin",
                               "INFERRED");
 
     CHECK(cm.RegisterDlcSearchDirectory(tmp.path() / "missing_dlc_dir") == 0U);
@@ -2611,7 +2609,7 @@ TEST_CASE("ProfileManager, ContentManager, and xbdm edge cases and error branche
 
   // 3. xbdm error paths + explicit launch_path & null input system XamInput paths.
   {
-    xmetal::memory::Memory mem;
+    xello::memory::Memory mem;
     REQUIRE(mem.Initialize());
     KernelState ks;
     KernelConfig kcfg{};
@@ -2624,13 +2622,13 @@ TEST_CASE("ProfileManager, ContentManager, and xbdm edge cases and error branche
     const std::uint32_t scratch = ks.AllocateKernelMemory(0x1000U, 16U);
     const std::uint32_t stack_top = ks.AllocateKernelMemory(0x4000U, 16U) + 0x3F00U;
     auto make_ctx = [&]() {
-      xmetal::cpu::ppc::PPCContext ctx{};
+      xello::cpu::ppc::PPCContext ctx{};
       ctx.virtual_membase = mem.virtual_membase();
       ctx.r[1] = stack_top;
       return ctx;
     };
     auto call_ord = [&](std::string_view lib, std::uint16_t ord,
-                        xmetal::cpu::ppc::PPCContext& ctx) -> std::uint32_t {
+                        xello::cpu::ppc::PPCContext& ctx) -> std::uint32_t {
       const ExportEntry* entry = ks.export_resolver().FindExport(lib, ord);
       REQUIRE(entry != nullptr);
       REQUIRE(entry->implemented);

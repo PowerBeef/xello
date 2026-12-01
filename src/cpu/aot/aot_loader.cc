@@ -1,15 +1,15 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/cpu/aot/aot_loader.h"
+#include "xello/cpu/aot/aot_loader.h"
 
-#include "xmetal/base/bit_ops.h"
-#include "xmetal/base/clock.h"
-#include "xmetal/base/logging.h"
-#include "xmetal/cpu/a64/a64_reservation.h"
-#include "xmetal/cpu/hir/hir_types.h"
-#include "xmetal/cpu/ppc/ppc_fpscr.h"
-#include "xmetal/memory/memory.h"
+#include "xello/base/bit_ops.h"
+#include "xello/base/clock.h"
+#include "xello/base/logging.h"
+#include "xello/cpu/a64/a64_reservation.h"
+#include "xello/cpu/hir/hir_types.h"
+#include "xello/cpu/ppc/ppc_fpscr.h"
+#include "xello/memory/memory.h"
 
 #include <algorithm>
 #include <array>
@@ -24,7 +24,7 @@
 #include <sys/mman.h>
 #include <unordered_set>
 
-namespace xmetal::cpu::aot {
+namespace xello::cpu::aot {
 
 namespace {
 
@@ -97,7 +97,7 @@ namespace {
                                      : static_cast<std::int32_t>(masked);
 }
 
-extern "C" std::uint32_t XMetalAotMmioRead32(void* backend_ptr, std::uint32_t guest_addr) noexcept {
+extern "C" std::uint32_t XelloAotMmioRead32(void* backend_ptr, std::uint32_t guest_addr) noexcept {
   auto* backend = static_cast<a64::A64Backend*>(backend_ptr);
   if (backend == nullptr || backend->memory() == nullptr) {
     return 0U;
@@ -109,8 +109,8 @@ extern "C" std::uint32_t XMetalAotMmioRead32(void* backend_ptr, std::uint32_t gu
   return backend->memory()->Read<std::uint32_t>(guest_addr);
 }
 
-extern "C" void XMetalAotMmioWrite32(void* backend_ptr, std::uint32_t guest_addr,
-                                     std::uint32_t host_value) noexcept {
+extern "C" void XelloAotMmioWrite32(void* backend_ptr, std::uint32_t guest_addr,
+                                    std::uint32_t host_value) noexcept {
   auto* backend = static_cast<a64::A64Backend*>(backend_ptr);
   if (backend == nullptr || backend->memory() == nullptr) {
     return;
@@ -121,32 +121,32 @@ extern "C" void XMetalAotMmioWrite32(void* backend_ptr, std::uint32_t guest_addr
   backend->memory()->Write<std::uint32_t>(guest_addr, host_value);
 }
 
-extern "C" void XMetalAotTrapFallback(void* /*backend_ptr*/, ppc::PPCContext* /*ctx*/,
-                                      std::uint32_t /*trap_code*/) noexcept {}
+extern "C" void XelloAotTrapFallback(void* /*backend_ptr*/, ppc::PPCContext* /*ctx*/,
+                                     std::uint32_t /*trap_code*/) noexcept {}
 
-extern "C" std::uint64_t XMetalAotLoadClock() noexcept {
+extern "C" std::uint64_t XelloAotLoadClock() noexcept {
   return base::QueryGuestTickCount();
 }
 
-extern "C" void XMetalAotVecLog2(const ppc::PPCContext* ctx, const hir::Vec128* src,
-                                 hir::Vec128* dst, std::uint32_t use_afp) noexcept {
+extern "C" void XelloAotVecLog2(const ppc::PPCContext* ctx, const hir::Vec128* src,
+                                hir::Vec128* dst, std::uint32_t use_afp) noexcept {
   const ppc::ScopedVmxFpcr guard(ctx->vscr, use_afp == 0U);
   const auto in = src->AsF32();
   *dst = hir::Vec128::FromF32(std::log2f(in[0]), std::log2f(in[1]), std::log2f(in[2]),
                               std::log2f(in[3]));
 }
 
-extern "C" void XMetalAotVecExp2(const ppc::PPCContext* ctx, const hir::Vec128* src,
-                                 hir::Vec128* dst, std::uint32_t use_afp) noexcept {
+extern "C" void XelloAotVecExp2(const ppc::PPCContext* ctx, const hir::Vec128* src,
+                                hir::Vec128* dst, std::uint32_t use_afp) noexcept {
   const ppc::ScopedVmxFpcr guard(ctx->vscr, use_afp == 0U);
   const auto in = src->AsF32();
   *dst = hir::Vec128::FromF32(std::exp2f(in[0]), std::exp2f(in[1]), std::exp2f(in[2]),
                               std::exp2f(in[3]));
 }
 
-extern "C" void XMetalAotVecShift128(const hir::Vec128* src, hir::Vec128* dst,
-                                     std::uint32_t shift_amount, std::uint32_t dir,
-                                     std::uint32_t is_bit_mode) noexcept {
+extern "C" void XelloAotVecShift128(const hir::Vec128* src, hir::Vec128* dst,
+                                    std::uint32_t shift_amount, std::uint32_t dir,
+                                    std::uint32_t is_bit_mode) noexcept {
   // Raw host u8[0..15] little-endian 128-bit order matching Tier-1 A64Emitter:
   //   dir: 0 = left, 1 = logical right, 2 = arithmetic right.
   const auto bytes = src->AsU8();
@@ -195,9 +195,9 @@ extern "C" void XMetalAotVecShift128(const hir::Vec128* src, hir::Vec128* dst,
   *dst = hir::Vec128::FromBytes(out);
 }
 
-extern "C" void XMetalAotVecPackD3d(const ppc::PPCContext* ctx, const hir::Vec128* src1,
-                                    const hir::Vec128* /*src2*/, hir::Vec128* dst,
-                                    std::uint32_t pack_type_raw, std::uint32_t use_afp) noexcept {
+extern "C" void XelloAotVecPackD3d(const ppc::PPCContext* ctx, const hir::Vec128* src1,
+                                   const hir::Vec128* /*src2*/, hir::Vec128* dst,
+                                   std::uint32_t pack_type_raw, std::uint32_t use_afp) noexcept {
   const ppc::ScopedVmxFpcr guard(ctx->vscr, use_afp == 0U);
   const auto pack_type = static_cast<hir::PackType>(pack_type_raw);
   const auto in_f = src1->AsF32();
@@ -275,9 +275,9 @@ extern "C" void XMetalAotVecPackD3d(const ppc::PPCContext* ctx, const hir::Vec12
   *dst = hir::Vec128::FromU32(out[0], out[1], out[2], out[3]);
 }
 
-extern "C" void XMetalAotVecUnpackD3d(const ppc::PPCContext* ctx, const hir::Vec128* src,
-                                      hir::Vec128* dst, std::uint32_t pack_type_raw,
-                                      std::uint32_t use_afp) noexcept {
+extern "C" void XelloAotVecUnpackD3d(const ppc::PPCContext* ctx, const hir::Vec128* src,
+                                     hir::Vec128* dst, std::uint32_t pack_type_raw,
+                                     std::uint32_t use_afp) noexcept {
   const ppc::ScopedVmxFpcr guard(ctx->vscr, use_afp == 0U);
   const auto pack_type = static_cast<hir::PackType>(pack_type_raw);
   const auto in_u = src->AsU32();
@@ -388,9 +388,9 @@ AotRuntimeSymbols AotRuntimeSymbols::FromBackend(a64::A64Backend& backend) noexc
   syms.reservation_table = &backend.reservation_table();
   syms.guest_to_host_thunk = backend.guest_to_host_thunk();
   syms.resolve_function_thunk = backend.resolve_function_thunk();
-  syms.mmio_read32_fn = &XMetalAotMmioRead32;
-  syms.mmio_write32_fn = &XMetalAotMmioWrite32;
-  syms.trap_dispatch_fn = &XMetalAotTrapFallback;
+  syms.mmio_read32_fn = &XelloAotMmioRead32;
+  syms.mmio_write32_fn = &XelloAotMmioWrite32;
+  syms.trap_dispatch_fn = &XelloAotTrapFallback;
   return syms;
 }
 
@@ -402,33 +402,33 @@ std::uintptr_t AotRuntimeSymbols::ResolveHelper(AotHelperId helper_id) const noe
       return reinterpret_cast<std::uintptr_t>(reservation_table);
     case AotHelperId::kMmioRead32Fn:
       return reinterpret_cast<std::uintptr_t>(mmio_read32_fn != nullptr ? mmio_read32_fn
-                                                                        : &XMetalAotMmioRead32);
+                                                                        : &XelloAotMmioRead32);
     case AotHelperId::kMmioWrite32Fn:
       return reinterpret_cast<std::uintptr_t>(mmio_write32_fn != nullptr ? mmio_write32_fn
-                                                                         : &XMetalAotMmioWrite32);
+                                                                         : &XelloAotMmioWrite32);
     case AotHelperId::kTrapDispatchFn:
       return reinterpret_cast<std::uintptr_t>(trap_dispatch_fn != nullptr ? trap_dispatch_fn
-                                                                          : &XMetalAotTrapFallback);
+                                                                          : &XelloAotTrapFallback);
     case AotHelperId::kReserveLoad32Fn:
-      return reinterpret_cast<std::uintptr_t>(&a64::XMetalA64ReserveLoad32);
+      return reinterpret_cast<std::uintptr_t>(&a64::XelloA64ReserveLoad32);
     case AotHelperId::kReserveLoad64Fn:
-      return reinterpret_cast<std::uintptr_t>(&a64::XMetalA64ReserveLoad64);
+      return reinterpret_cast<std::uintptr_t>(&a64::XelloA64ReserveLoad64);
     case AotHelperId::kReserveStore32Fn:
-      return reinterpret_cast<std::uintptr_t>(&a64::XMetalA64ReserveStore32);
+      return reinterpret_cast<std::uintptr_t>(&a64::XelloA64ReserveStore32);
     case AotHelperId::kReserveStore64Fn:
-      return reinterpret_cast<std::uintptr_t>(&a64::XMetalA64ReserveStore64);
+      return reinterpret_cast<std::uintptr_t>(&a64::XelloA64ReserveStore64);
     case AotHelperId::kLoadClockFn:
-      return reinterpret_cast<std::uintptr_t>(&XMetalAotLoadClock);
+      return reinterpret_cast<std::uintptr_t>(&XelloAotLoadClock);
     case AotHelperId::kVecLog2Fn:
-      return reinterpret_cast<std::uintptr_t>(&XMetalAotVecLog2);
+      return reinterpret_cast<std::uintptr_t>(&XelloAotVecLog2);
     case AotHelperId::kVecExp2Fn:
-      return reinterpret_cast<std::uintptr_t>(&XMetalAotVecExp2);
+      return reinterpret_cast<std::uintptr_t>(&XelloAotVecExp2);
     case AotHelperId::kVecShift128Fn:
-      return reinterpret_cast<std::uintptr_t>(&XMetalAotVecShift128);
+      return reinterpret_cast<std::uintptr_t>(&XelloAotVecShift128);
     case AotHelperId::kVecPackD3dFn:
-      return reinterpret_cast<std::uintptr_t>(&XMetalAotVecPackD3d);
+      return reinterpret_cast<std::uintptr_t>(&XelloAotVecPackD3d);
     case AotHelperId::kVecUnpackD3dFn:
-      return reinterpret_cast<std::uintptr_t>(&XMetalAotVecUnpackD3d);
+      return reinterpret_cast<std::uintptr_t>(&XelloAotVecUnpackD3d);
     case AotHelperId::kCount:
       break;
   }
@@ -453,7 +453,7 @@ AotLoadResult AotLoader::LoadWarmCache(
     AotLoadResult failed{};
     failed.ok = false;
     failed.format_status = status;
-    failed.error = "Failed to load .xmaot archive: " + std::string(AotFormatStatusName(status));
+    failed.error = "Failed to load .xlaot archive: " + std::string(AotFormatStatusName(status));
     return failed;
   }
 
@@ -707,11 +707,11 @@ AotLoadResult AotLoader::LoadArchive(const AotArchive& archive, const AotRuntime
   result.gameplay_wx_toggles = 0ULL;
   result.warm_load_ms = elapsed_ms;
 
-  XMETAL_LOG_INFO(base::LogCategory::kJit,
-                  "Loaded Tier-2 AOT arena: {} funcs, {} bytes, {} relocs, {} veneers in {:.2f} ms "
-                  "(W^X toggles: warm=1, gameplay=0)",
-                  result.loaded_function_count, result.total_code_bytes, result.relocations_applied,
-                  result.veneer_count, result.warm_load_ms);
+  XELLO_LOG_INFO(base::LogCategory::kJit,
+                 "Loaded Tier-2 AOT arena: {} funcs, {} bytes, {} relocs, {} veneers in {:.2f} ms "
+                 "(W^X toggles: warm=1, gameplay=0)",
+                 result.loaded_function_count, result.total_code_bytes, result.relocations_applied,
+                 result.veneer_count, result.warm_load_ms);
   return result;
 }
 
@@ -835,4 +835,4 @@ std::size_t AotLoader::active_function_count() const {
   return count;
 }
 
-}  // namespace xmetal::cpu::aot
+}  // namespace xello::cpu::aot

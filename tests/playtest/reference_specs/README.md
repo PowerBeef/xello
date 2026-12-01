@@ -1,11 +1,11 @@
-<!-- Copyright (c) 2026 X-Metal Contributors -->
+<!-- Copyright (c) 2026 Xello Contributors -->
 <!-- SPDX-License-Identifier: BSD-3-Clause -->
 
 # Real Xbox 360 Hardware Graphics Reference Manifests (`tests/playtest/reference_specs/`)
 
-This directory holds clean-room, BSD-3-Clause **real Xbox 360 hardware graphics reference manifests** (`<TITLE_ID>.reference.toml`) consumed by X-Metal's deterministic playtest harness (`xmetal-cli --stage=playtest --playtest-ref-spec=...`).
+This directory holds clean-room, BSD-3-Clause **real Xbox 360 hardware graphics reference manifests** (`<TITLE_ID>.reference.toml`) consumed by Xello's deterministic playtest harness (`xello-cli --stage=playtest --playtest-ref-spec=...`).
 
-Each manifest captures verified **original retail Xbox 360 hardware** ground truth — native framebuffer resolution, anti-aliasing mode, frame-rate & v-sync behavior, ATI Xenos 10 MiB eDRAM / `7e3` HDR / `20e4` depth / `memexport` characteristics, calibrated perceptual comparison thresholds, verified hardware reference sources, and concrete visual checkpoints — so X-Metal's Metal 4.1 renderer can be continuously audited against authentic 2005–2015 Xbox 360 output.
+Each manifest captures verified **original retail Xbox 360 hardware** ground truth — native framebuffer resolution, anti-aliasing mode, frame-rate & v-sync behavior, ATI Xenos 10 MiB eDRAM / `7e3` HDR / `20e4` depth / `memexport` characteristics, calibrated perceptual comparison thresholds, verified hardware reference sources, and concrete visual checkpoints — so Xello's Metal 4.1 renderer can be continuously audited against authentic 2005–2015 Xbox 360 output.
 
 ---
 
@@ -15,7 +15,7 @@ Each manifest captures verified **original retail Xbox 360 hardware** ground tru
 | :--- | :--- | :--- | :--- |
 | **Reference Manifests** | `tests/playtest/reference_specs/<TITLE_ID>.reference.toml` | **Committed** (BSD-3-Clause) | Declarative TOML metadata, verified real-hardware specs, perceptual thresholds, canonical external URLs, and checkpoint checklists. |
 | **Local Reference Keyframes** | `.local-baselines/playtest/<TITLE_ID>/reference/<checkpoint_id>.png` | **Strictly `.gitignore`d** | Locally extracted real Xbox 360 hardware reference PNGs used for SSIM / color-histogram / visual diff comparison. **NEVER commit or bundle.** |
-| **Live Playtest Captures & Reports** | `.local-baselines/playtest/<TITLE_ID>/` | **Strictly `.gitignore`d** | X-Metal captured `frames/*.png`, `_diff.png` heatmaps, `playtest_report.json`, and optional `.gputrace` files written by `xmetal-cli --stage=playtest`. |
+| **Live Playtest Captures & Reports** | `.local-baselines/playtest/<TITLE_ID>/` | **Strictly `.gitignore`d** | Xello captured `frames/*.png`, `_diff.png` heatmaps, `playtest_report.json`, and optional `.gputrace` files written by `xello-cli --stage=playtest`. |
 | **User Title Corpus** | `games/` & `SystemUpdate/` | **Strictly `.gitignore`d & READ-ONLY** | Local retail disc/package files. Never modify, delete, commit, hardcode paths to, or bundle. |
 
 > **Real-Hardware Ground-Truth Rule:** Every manifest MUST reference **original retail Xbox 360 hardware** only. Strictly exclude PC ports, Xbox One / Series X|S / PS4 / Switch remasters (e.g., *Halo: The Master Chief Collection*, *Resident Evil 5 Remastered*, *Revelations 2* 8th-gen), PS3 ports (which frequently differ in resolution and AA, such as *Midnight Club: LA* 960x720 QAA), and Xenia / emulator footage. Never fabricate URLs or commit ephemeral search-engine redirect tokens.
@@ -39,11 +39,11 @@ All manifests align 1:1 with `profiles/<TITLE_ID>.toml`:
 
 ## Manifest Schema (`<TITLE_ID>.reference.toml`)
 
-Parsed natively by `xmetal::runtime::LoadReferenceSpecFromFile()` (`include/xmetal/runtime/playtest_harness.h`):
+Parsed natively by `xello::runtime::LoadReferenceSpecFromFile()` (`include/xello/runtime/playtest_harness.h`):
 
 - **`[title]`**: `title_id` (8-hex string), `name`, `engine`, `publisher`, `release_year`.
 - **`[hardware_spec]`**: `native_width`, `native_height`, `aa_mode`, `target_fps`, `vsync_behavior`, `hdr_edram_notes`.
-- **`[perceptual_thresholds]`**: Tolerances calibrated for comparing uncompressed X-Metal RGBA8 captures against compressed real-hardware HDMI/YouTube/web reference keyframes:
+- **`[perceptual_thresholds]`**: Tolerances calibrated for comparing uncompressed Xello RGBA8 captures against compressed real-hardware HDMI/YouTube/web reference keyframes:
   - `min_structural_ssim`: Downsampled luma structural SSIM floor (`0.68–0.75`; resilient to H.264/VP9 macroblocking, sensitive to missing geometry/HUD/UI corruption).
   - `max_color_hist_distance`: Bhattacharyya color-histogram distance ceiling (`0.22–0.26`; catches gamma/PWL/`7e3`/channel-swap/bloom errors without false positives from capture-card variance).
   - `max_tile_seam_score`: Xenos `80x16` eDRAM & `32x32` texture tile-boundary seam ratio ceiling (`1.20–1.25`).
@@ -67,7 +67,7 @@ Follow this exact 5-step workflow whenever a new retail Xbox 360 title is added 
 Inspect the new title without mutating `games/`:
 
 ```bash
-./build/macos-arm64-debug/bin/xmetal-cli \
+./build/macos-arm64-debug/bin/xello-cli \
   --stage=vfs-xex \
   --title="/path/to/new_title.iso"
 ```
@@ -110,11 +110,11 @@ ffmpeg -ss 00:00:42 -i /tmp/xbox360_capture.mp4 -frames:v 1 \
 
 Verify every extracted PNG matches the checkpoint scene (`title_screen.png`, `main_menu.png`, `opening_scene.png`, `early_gameplay.png`, `heavy_lighting_stress.png`) and confirm `git status` shows **zero** untracked images inside the repository.
 
-### Step 5 — Run `xmetal-cli --stage=playtest` & Side-by-Side Vision Review
-Execute X-Metal's playtest harness against the new reference spec (auto-applying perceptual thresholds, FPS floor, resolution check, and checkpoint reference PNG matching):
+### Step 5 — Run `xello-cli --stage=playtest` & Side-by-Side Vision Review
+Execute Xello's playtest harness against the new reference spec (auto-applying perceptual thresholds, FPS floor, resolution check, and checkpoint reference PNG matching):
 
 ```bash
-./build/macos-arm64-debug/bin/xmetal-cli \
+./build/macos-arm64-debug/bin/xello-cli \
   --stage=playtest \
   --title="/path/to/new_title.iso" \
   --playtest-script=tests/playtest/templates/title_boot_and_press_start.playtest.toml \

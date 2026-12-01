@@ -1,13 +1,13 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/memory/mmio.h"
+#include "xello/memory/mmio.h"
 
 #include <algorithm>
 #include <mutex>
 #include <utility>
 
-namespace xmetal::memory {
+namespace xello::memory {
 
 bool MmioRegistry::RegisterRange(std::uint32_t base_address, std::uint32_t size,
                                  MmioReadCallback read_callback, MmioWriteCallback write_callback,
@@ -166,4 +166,4 @@ void MmioRegistry::UpdateBoundsLocked() noexcept {
   range_count_.store(ranges_.size(), std::memory_order_release);
 }
 
-}  // namespace xmetal::memory
+}  // namespace xello::memory

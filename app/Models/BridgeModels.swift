@@ -1,8 +1,8 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
 import Foundation
-import XMetalBridge
+import XelloBridge
 
 nonisolated enum SessionState: Int, Equatable, Hashable, Sendable {
   case idle = 0
@@ -12,19 +12,19 @@ nonisolated enum SessionState: Int, Equatable, Hashable, Sendable {
   case faulted = 4
   case stopping = 5
 
-  init(rawState: XMetalSessionState) {
+  init(rawState: XelloSessionState) {
     switch rawState {
-    case XMETAL_SESSION_IDLE:
+    case XELLO_SESSION_IDLE:
       self = .idle
-    case XMETAL_SESSION_LOADING:
+    case XELLO_SESSION_LOADING:
       self = .loading
-    case XMETAL_SESSION_RUNNING:
+    case XELLO_SESSION_RUNNING:
       self = .running
-    case XMETAL_SESSION_PAUSED:
+    case XELLO_SESSION_PAUSED:
       self = .paused
-    case XMETAL_SESSION_FAULTED:
+    case XELLO_SESSION_FAULTED:
       self = .faulted
-    case XMETAL_SESSION_STOPPING:
+    case XELLO_SESSION_STOPPING:
       self = .stopping
     default:
       self = .idle
@@ -65,25 +65,25 @@ nonisolated enum EdramMode: String, CaseIterable, Identifiable, Equatable, Senda
 
   var id: String { rawValue }
 
-  init(bridgeValue: XMetalEdramMode) {
+  init(bridgeValue: XelloEdramMode) {
     switch bridgeValue {
-    case XMETAL_EDRAM_MODE_TIER_A:
+    case XELLO_EDRAM_MODE_TIER_A:
       self = .tierA
-    case XMETAL_EDRAM_MODE_TIER_B:
+    case XELLO_EDRAM_MODE_TIER_B:
       self = .tierB
     default:
       self = .auto
     }
   }
 
-  var bridgeValue: XMetalEdramMode {
+  var bridgeValue: XelloEdramMode {
     switch self {
     case .auto:
-      return XMETAL_EDRAM_MODE_AUTO
+      return XELLO_EDRAM_MODE_AUTO
     case .tierA:
-      return XMETAL_EDRAM_MODE_TIER_A
+      return XELLO_EDRAM_MODE_TIER_A
     case .tierB:
-      return XMETAL_EDRAM_MODE_TIER_B
+      return XELLO_EDRAM_MODE_TIER_B
     }
   }
 
@@ -119,23 +119,23 @@ nonisolated enum UpscalerMode: String, CaseIterable, Identifiable, Equatable, Se
 
   init(rawBridgeByte: UInt8) {
     switch rawBridgeByte {
-    case UInt8(XMETAL_UPSCALER_MODE_NONE.rawValue):
+    case UInt8(XELLO_UPSCALER_MODE_NONE.rawValue):
       self = .off
-    case UInt8(XMETAL_UPSCALER_MODE_TEMPORAL.rawValue):
+    case UInt8(XELLO_UPSCALER_MODE_TEMPORAL.rawValue):
       self = .temporal
     default:
       self = .spatial
     }
   }
 
-  var bridgeValue: XMetalUpscalerMode {
+  var bridgeValue: XelloUpscalerMode {
     switch self {
     case .off:
-      return XMETAL_UPSCALER_MODE_NONE
+      return XELLO_UPSCALER_MODE_NONE
     case .spatial:
-      return XMETAL_UPSCALER_MODE_SPATIAL
+      return XELLO_UPSCALER_MODE_SPATIAL
     case .temporal:
-      return XMETAL_UPSCALER_MODE_TEMPORAL
+      return XELLO_UPSCALER_MODE_TEMPORAL
     }
   }
 
@@ -209,13 +209,13 @@ nonisolated enum GuideButtonActionState: Int, Equatable, Sendable {
   case deferToApp = 2
   case disabled = 3
 
-  init(bridgeValue: XMetalGuideButtonAction) {
+  init(bridgeValue: XelloGuideButtonAction) {
     switch bridgeValue {
-    case XMETAL_GUIDE_BUTTON_ACTION_SYSTEM_DEFAULT:
+    case XELLO_GUIDE_BUTTON_ACTION_SYSTEM_DEFAULT:
       self = .systemDefault
-    case XMETAL_GUIDE_BUTTON_ACTION_DEFER_TO_APP:
+    case XELLO_GUIDE_BUTTON_ACTION_DEFER_TO_APP:
       self = .deferToApp
-    case XMETAL_GUIDE_BUTTON_ACTION_DISABLED:
+    case XELLO_GUIDE_BUTTON_ACTION_DISABLED:
       self = .disabled
     default:
       self = .unknown
@@ -238,13 +238,13 @@ nonisolated enum GuideButtonActionState: Int, Equatable, Sendable {
   var guidanceText: String {
     switch self {
     case .deferToApp:
-      return "Pressing the Xbox Guide button summons X-Metal's Quick Pause overlay directly."
+      return "Pressing the Xbox Guide button summons Xello's Quick Pause overlay directly."
     case .systemDefault:
       return
         "macOS currently intercepts the Guide button. "
         + "Open Controller Settings and choose Defer to App."
     case .disabled:
-      return "System Guide actions are disabled; X-Metal receives Guide button presses directly."
+      return "System Guide actions are disabled; Xello receives Guide button presses directly."
     case .unknown:
       return "Connect a game controller to customize Guide button routing in System Settings."
     }

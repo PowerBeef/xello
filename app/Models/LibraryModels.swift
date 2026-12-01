@@ -1,4 +1,4 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
 import Foundation
@@ -135,7 +135,7 @@ nonisolated enum EngineBridgeError: Error, LocalizedError, Equatable, Sendable {
   var errorDescription: String? {
     switch self {
     case .engineUnavailable:
-      return "X-Metal engine instance is not initialized."
+      return "Xello engine instance is not initialized."
     case .bridgeCallFailed(let operation, let message):
       return message.isEmpty ? "\(operation) failed." : message
     }

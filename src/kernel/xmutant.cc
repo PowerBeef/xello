@@ -1,9 +1,9 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/kernel/xmutant.h"
+#include "xello/kernel/xmutant.h"
 
-namespace xmetal::kernel {
+namespace xello::kernel {
 
 XMutant::XMutant(KernelState* kernel_state) noexcept : XObject(kernel_state, ObjectType::kMutant) {}
 
@@ -123,4 +123,4 @@ WaitAcquireResult XMutant::TryAcquireLocked(std::uint32_t waiter_thread_id, bool
   return WaitAcquireResult::kNotSignaled;
 }
 
-}  // namespace xmetal::kernel
+}  // namespace xello::kernel

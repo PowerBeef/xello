@@ -1,8 +1,8 @@
-# Copyright (c) 2026 X-Metal Contributors
+# Copyright (c) 2026 Xello Contributors
 # SPDX-License-Identifier: BSD-3-Clause
 #
-# Per-module unit tests for xmetal-cpu-aot.
+# Per-module unit tests for xello-cpu-aot.
 
-target_sources(xmetal-tests PRIVATE
+target_sources(xello-tests PRIVATE
   aot_cache_test.cc
 )

@@ -1,16 +1,16 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/cpu/aot/aot_compiler.h"
+#include "xello/cpu/aot/aot_compiler.h"
 
-#include "xmetal/base/bit_ops.h"
-#include "xmetal/base/logging.h"
-#include "xmetal/cpu/a64/a64_emitter.h"
-#include "xmetal/cpu/hir/hir_builder.h"
-#include "xmetal/cpu/hir/hir_pass.h"
-#include "xmetal/cpu/ppc/ppc_context.h"
-#include "xmetal/cpu/ppc/ppc_frontend.h"
-#include "xmetal/memory/dirty_tracker.h"
+#include "xello/base/bit_ops.h"
+#include "xello/base/logging.h"
+#include "xello/cpu/a64/a64_emitter.h"
+#include "xello/cpu/hir/hir_builder.h"
+#include "xello/cpu/hir/hir_pass.h"
+#include "xello/cpu/ppc/ppc_context.h"
+#include "xello/cpu/ppc/ppc_frontend.h"
+#include "xello/memory/dirty_tracker.h"
 
 #include <algorithm>
 #include <array>
@@ -40,7 +40,7 @@
 #pragma clang diagnostic pop
 #endif
 
-namespace xmetal::cpu::aot {
+namespace xello::cpu::aot {
 
 namespace {
 
@@ -6130,4 +6130,4 @@ AotCompileResult AotCompiler::CompileInstructionSlice(
   return CompileHIR(builder.Module(), base_pc, guest_size, indirect_sites);
 }
 
-}  // namespace xmetal::cpu::aot
+}  // namespace xello::cpu::aot

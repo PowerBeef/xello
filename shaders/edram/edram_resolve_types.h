@@ -1,4 +1,4 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
 #pragma once
@@ -6,7 +6,7 @@
 #include <array>
 #include <cstdint>
 
-namespace xmetal::gpu::shaders {
+namespace xello::gpu::shaders {
 
 // =============================================================================
 // Shared Host/GPU Parameter Layouts for shaders/edram/edram_tile_resolve.metal
@@ -67,13 +67,13 @@ struct alignas(16) EdramTileResolveParams {
   std::uint32_t dest_offset_x = 0U;
   std::uint32_t dest_offset_y = 0U;
 
-  std::uint32_t dest_format = 0x06U;  // xmetal::gpu::ColorFormat::k_8_8_8_8
-  std::uint32_t endian = 0U;          // xmetal::gpu::Endian
-  std::uint32_t sample_select = 0U;   // xmetal::gpu::CopySampleSelect
+  std::uint32_t dest_format = 0x06U;  // xello::gpu::ColorFormat::k_8_8_8_8
+  std::uint32_t endian = 0U;          // xello::gpu::Endian
+  std::uint32_t sample_select = 0U;   // xello::gpu::CopySampleSelect
   std::int32_t exp_bias = 0;          // Signed 6-bit RB_COPY_DEST_INFO::copy_dest_exp_bias
 
   std::uint32_t flags = 0U;
-  std::uint32_t src_rt_format = 0U;       // xmetal::gpu::ColorRenderTargetFormat
+  std::uint32_t src_rt_format = 0U;       // xello::gpu::ColorRenderTargetFormat
   std::uint32_t clear_write_mask = 0xFU;  // 4-bit RGBA write mask for clear_edram_after_resolve
   std::uint32_t reserved = 0U;
 
@@ -98,8 +98,8 @@ struct alignas(16) EdramDepthResolveParams {
   std::uint32_t guest_offset_y = 0U;
 
   std::uint32_t is_d24fs8 = 0U;      // 0 = D24S8 fixed-point, 1 = D24FS8 20e4 float
-  std::uint32_t endian = 0U;         // xmetal::gpu::Endian
-  std::uint32_t sample_select = 0U;  // xmetal::gpu::CopySampleSelect (sample index for MSAA)
+  std::uint32_t endian = 0U;         // xello::gpu::Endian
+  std::uint32_t sample_select = 0U;  // xello::gpu::CopySampleSelect (sample index for MSAA)
   std::uint32_t flags = 0U;
 
   std::uint32_t buffer_pitch_pixels = 0U;
@@ -111,4 +111,4 @@ struct alignas(16) EdramDepthResolveParams {
 static_assert(sizeof(EdramDepthResolveParams) == 64U,
               "EdramDepthResolveParams must match MSL struct layout (64 bytes).");
 
-}  // namespace xmetal::gpu::shaders
+}  // namespace xello::gpu::shaders

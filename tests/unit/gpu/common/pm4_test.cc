@@ -1,12 +1,12 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/gpu/common/pm4.h"
+#include "xello/gpu/common/pm4.h"
 
-#include "xmetal/gpu/common/command_processor.h"
-#include "xmetal/gpu/common/registers.h"
-#include "xmetal/gpu/common/xenos.h"
-#include "xmetal/memory/memory.h"
+#include "xello/gpu/common/command_processor.h"
+#include "xello/gpu/common/registers.h"
+#include "xello/gpu/common/xenos.h"
+#include "xello/memory/memory.h"
 
 #include <atomic>
 #include <bit>
@@ -20,7 +20,7 @@
 #include <utility>
 #include <vector>
 
-namespace xmetal::gpu {
+namespace xello::gpu {
 namespace {
 
 struct RecordedShaderLoad {
@@ -183,7 +183,7 @@ class RecordingCommandBackend final : public ICommandBackend {
 
 // Writes a big-endian stream of 32-bit words into a circular ring buffer starting at wptr,
 // returning the wrapped next write pointer.
-std::uint32_t WriteRingWords(xmetal::memory::Memory& mem, std::uint32_t rb_base,
+std::uint32_t WriteRingWords(xello::memory::Memory& mem, std::uint32_t rb_base,
                              std::uint32_t rb_size_dwords, std::uint32_t wptr,
                              std::span<const std::uint32_t> words) {
   const std::uint32_t mask = rb_size_dwords - 1U;
@@ -194,7 +194,7 @@ std::uint32_t WriteRingWords(xmetal::memory::Memory& mem, std::uint32_t rb_base,
   return wptr;
 }
 
-void WriteBufferWords(xmetal::memory::Memory& mem, std::uint32_t base_addr,
+void WriteBufferWords(xello::memory::Memory& mem, std::uint32_t base_addr,
                       std::span<const std::uint32_t> words) {
   for (std::size_t i = 0U; i < words.size(); ++i) {
     mem.Write<std::uint32_t>(base_addr + static_cast<std::uint32_t>(i * 4U), words[i]);
@@ -707,7 +707,7 @@ TEST_CASE("RegisterFile covers 0x0000..0x4FFF, constants, typed accessors, dirty
 
 TEST_CASE("CommandProcessor handles ring-buffer wrap-around, Type 0/2, partial packets, and errors",
           "[gpu][pm4]") {
-  xmetal::memory::Memory mem;
+  xello::memory::Memory mem;
   REQUIRE(mem.Initialize());
   RecordingCommandBackend backend;
   CommandProcessor cp(&mem, &backend);
@@ -729,9 +729,9 @@ TEST_CASE("CommandProcessor handles ring-buffer wrap-around, Type 0/2, partial p
   // Allocate tiny 16-dword (64-byte) ring buffer (log2_size = 3 -> 2^(3+3)=64B = 16 dwords)
   // to force immediate wrap-around!
   const std::uint32_t rb_base =
-      mem.AllocatePhysical(0x1000U, 0x1000U, xmetal::memory::PageAccess::kReadWrite);
+      mem.AllocatePhysical(0x1000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
   const std::uint32_t wb_phys_mirror =
-      mem.AllocatePhysical(0x1000U, 0x1000U, xmetal::memory::PageAccess::kReadWrite);
+      mem.AllocatePhysical(0x1000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
   REQUIRE(rb_base != 0U);
   REQUIRE(wb_phys_mirror != 0U);
 
@@ -787,12 +787,12 @@ TEST_CASE("CommandProcessor handles ring-buffer wrap-around, Type 0/2, partial p
 
   // Verify raw physical and virtual heap rptr writeback addresses work cleanly too.
   const std::uint32_t raw_phys_wb =
-      xmetal::memory::Memory::PhysicalMirrorToPhysical(wb_phys_mirror) + 16U;
+      xello::memory::Memory::PhysicalMirrorToPhysical(wb_phys_mirror) + 16U;
   cp.EnableReadPointerWriteBack(raw_phys_wb, 0U);
   CHECK(mem.Read<std::uint32_t>(wb_phys_mirror + 16U) == 4U);
 
   const std::uint32_t virt_wb =
-      mem.AllocateVirtual(0x1000U, 0x1000U, xmetal::memory::PageAccess::kReadWrite);
+      mem.AllocateVirtual(0x1000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
   REQUIRE(virt_wb != 0U);
   cp.EnableReadPointerWriteBack(virt_wb, 0U);
   CHECK(mem.Read<std::uint32_t>(virt_wb) == 4U);
@@ -800,19 +800,19 @@ TEST_CASE("CommandProcessor handles ring-buffer wrap-around, Type 0/2, partial p
 
 TEST_CASE("CommandProcessor executes nested PM4_INDIRECT_BUFFER with recursion depth guard",
           "[gpu][pm4]") {
-  xmetal::memory::Memory mem;
+  xello::memory::Memory mem;
   REQUIRE(mem.Initialize());
   RecordingCommandBackend backend;
   CommandProcessor cp(&mem, &backend);
 
   const std::uint32_t rb_base =
-      mem.AllocatePhysical(0x4000U, 0x1000U, xmetal::memory::PageAccess::kReadWrite);
+      mem.AllocatePhysical(0x4000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
   const std::uint32_t ib1_addr =
-      mem.AllocatePhysical(0x1000U, 0x1000U, xmetal::memory::PageAccess::kReadWrite);
+      mem.AllocatePhysical(0x1000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
   const std::uint32_t ib2_addr =
-      mem.AllocatePhysical(0x1000U, 0x1000U, xmetal::memory::PageAccess::kReadWrite);
+      mem.AllocatePhysical(0x1000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
   const std::uint32_t cyclic_ib =
-      mem.AllocatePhysical(0x1000U, 0x1000U, xmetal::memory::PageAccess::kReadWrite);
+      mem.AllocatePhysical(0x1000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
   REQUIRE(cp.InitializeRingBuffer(rb_base, 8U));  // 512 dwords
 
   // IB2 writes SCRATCH_REG1 = 0x2222 and a Type-2 NOP.
@@ -829,7 +829,7 @@ TEST_CASE("CommandProcessor executes nested PM4_INDIRECT_BUFFER with recursion d
       Pm4MakeType0Header(RegIndex(Register::kScratchReg0), 1U),
       0x1111U,
       Pm4MakeType3Header(Pm4Opcode::kIndirectBufferPfd, 2U),
-      xmetal::memory::Memory::PhysicalMirrorToPhysical(ib2_addr),
+      xello::memory::Memory::PhysicalMirrorToPhysical(ib2_addr),
       static_cast<std::uint32_t>(ib2_words.size()),
       Pm4MakeType0Header(RegIndex(Register::kScratchReg2), 1U),
       0x3333U,
@@ -877,19 +877,19 @@ TEST_CASE("CommandProcessor executes nested PM4_INDIRECT_BUFFER with recursion d
 
 TEST_CASE("CommandProcessor executes constant loads, REG_RMW, COND_WRITE, and REG_TO_MEM",
           "[gpu][pm4]") {
-  xmetal::memory::Memory mem;
+  xello::memory::Memory mem;
   REQUIRE(mem.Initialize());
   RecordingCommandBackend backend;
   CommandProcessor cp(&mem, &backend);
 
   const std::uint32_t ib_addr =
-      mem.AllocatePhysical(0x4000U, 0x1000U, xmetal::memory::PageAccess::kReadWrite);
+      mem.AllocatePhysical(0x4000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
   const std::uint32_t alu_src =
-      mem.AllocatePhysical(0x1000U, 0x1000U, xmetal::memory::PageAccess::kReadWrite);
+      mem.AllocatePhysical(0x1000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
   const std::uint32_t scratch_mem =
-      mem.AllocatePhysical(0x1000U, 0x1000U, xmetal::memory::PageAccess::kReadWrite);
+      mem.AllocatePhysical(0x1000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
   const std::uint32_t scratch_mem_phys =
-      xmetal::memory::Memory::PhysicalMirrorToPhysical(scratch_mem);
+      xello::memory::Memory::PhysicalMirrorToPhysical(scratch_mem);
 
   // Stage 4 floats in guest physical RAM for PM4_LOAD_ALU_CONSTANT.
   const std::array<std::uint32_t, 4> staged_floats{
@@ -937,7 +937,7 @@ TEST_CASE("CommandProcessor executes constant loads, REG_RMW, COND_WRITE, and RE
 
   // 7. PM4_LOAD_ALU_CONSTANT -> PS float4 #1 (offset = 257 * 4 = 1028)
   push({Pm4MakeType3Header(Pm4Opcode::kLoadAluConstant, 3U),
-        xmetal::memory::Memory::PhysicalMirrorToPhysical(alu_src), 257U * 4U, 4U});
+        xello::memory::Memory::PhysicalMirrorToPhysical(alu_src), 257U * 4U, 4U});
 
   // 8. PM4_REG_RMW: immediate AND+OR, then register-sourced AND+ADD
   push({Pm4MakeType0Header(RegIndex(Register::kScratchReg0), 3U), 0x00FF00FFU, 0x0000FFFFU, 0x10U});
@@ -990,18 +990,18 @@ TEST_CASE("CommandProcessor executes constant loads, REG_RMW, COND_WRITE, and RE
 
 TEST_CASE("CommandProcessor executes shader loads, draws, resolves, fences, predication, and swaps",
           "[gpu][pm4]") {
-  xmetal::memory::Memory mem;
+  xello::memory::Memory mem;
   REQUIRE(mem.Initialize());
   RecordingCommandBackend backend;
   CommandProcessor cp(&mem, &backend);
 
   const std::uint32_t ib_addr =
-      mem.AllocatePhysical(0x4000U, 0x1000U, xmetal::memory::PageAccess::kReadWrite);
+      mem.AllocatePhysical(0x4000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
   const std::uint32_t vs_ucode_addr =
-      mem.AllocatePhysical(0x1000U, 0x1000U, xmetal::memory::PageAccess::kReadWrite);
+      mem.AllocatePhysical(0x1000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
   const std::uint32_t fence_addr =
-      mem.AllocatePhysical(0x1000U, 0x1000U, xmetal::memory::PageAccess::kReadWrite);
-  const std::uint32_t fence_phys = xmetal::memory::Memory::PhysicalMirrorToPhysical(fence_addr);
+      mem.AllocatePhysical(0x1000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
+  const std::uint32_t fence_phys = xello::memory::Memory::PhysicalMirrorToPhysical(fence_addr);
 
   const std::array<std::uint32_t, 6> vs_ucode{0x01020304U, 0x05060708U, 0x090A0B0CU,
                                               0x0D0E0F10U, 0x11121314U, 0x15161718U};
@@ -1022,7 +1022,7 @@ TEST_CASE("CommandProcessor executes shader loads, draws, resolves, fences, pred
 
   // 1. PM4_IM_LOAD (vertex shader from guest RAM)
   push({Pm4MakeType3Header(Pm4Opcode::kImLoad, 2U),
-        xmetal::memory::Memory::PhysicalMirrorToPhysical(vs_ucode_addr) |
+        xello::memory::Memory::PhysicalMirrorToPhysical(vs_ucode_addr) |
             static_cast<std::uint32_t>(ShaderType::kVertex),
         static_cast<std::uint32_t>(vs_ucode.size())});
 
@@ -1203,18 +1203,18 @@ TEST_CASE("CommandProcessor executes shader loads, draws, resolves, fences, pred
 TEST_CASE(
     "CommandProcessor async worker, WAIT_REG_MEM unblock, shutdown cancellation, and writeback",
     "[gpu][pm4]") {
-  xmetal::memory::Memory mem;
+  xello::memory::Memory mem;
   REQUIRE(mem.Initialize());
   RecordingCommandBackend backend;
   CommandProcessor cp(&mem, &backend);
 
   const std::uint32_t rb_base =
-      mem.AllocatePhysical(0x1000U, 0x1000U, xmetal::memory::PageAccess::kReadWrite);
+      mem.AllocatePhysical(0x1000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
   const std::uint32_t wb_addr =
-      mem.AllocatePhysical(0x1000U, 0x1000U, xmetal::memory::PageAccess::kReadWrite);
+      mem.AllocatePhysical(0x1000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
   const std::uint32_t gate_addr =
-      mem.AllocatePhysical(0x1000U, 0x1000U, xmetal::memory::PageAccess::kReadWrite);
-  const std::uint32_t gate_phys = xmetal::memory::Memory::PhysicalMirrorToPhysical(gate_addr);
+      mem.AllocatePhysical(0x1000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
+  const std::uint32_t gate_phys = xello::memory::Memory::PhysicalMirrorToPhysical(gate_addr);
   const std::uint32_t done_phys = gate_phys + 4U;
 
   // 32-dword ring buffer (log2 = 4 -> 128 bytes = 32 dwords) to exercise wrap-around on worker.
@@ -1412,7 +1412,7 @@ TEST_CASE("RegisterName exhaustive coverage and CommandProcessor defensive error
   CHECK_FALSE(null_cp.ExecuteIndirectBuffer(0xA0001000U, 4U));
   null_cp.EnableReadPointerWriteBack(0xA0001000U, 0U);
 
-  xmetal::memory::Memory mem;
+  xello::memory::Memory mem;
   REQUIRE(mem.Initialize());
   RecordingCommandBackend backend;
   CommandProcessor cp(&mem, &backend);
@@ -1422,9 +1422,9 @@ TEST_CASE("RegisterName exhaustive coverage and CommandProcessor defensive error
   cp.EnableReadPointerWriteBack(0xFFFFFFFEU, 0U);
 
   const std::uint32_t ib_addr =
-      mem.AllocatePhysical(0x4000U, 0x1000U, xmetal::memory::PageAccess::kReadWrite);
+      mem.AllocatePhysical(0x4000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
   const std::uint32_t rb_base =
-      mem.AllocatePhysical(0x1000U, 0x1000U, xmetal::memory::PageAccess::kReadWrite);
+      mem.AllocatePhysical(0x1000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
   REQUIRE(cp.InitializeRingBuffer(rb_base, 4U));  // 32 dwords
 
   // Malformed / short payload guards + unknown target types + OOB guards in one IB.
@@ -1510,4 +1510,4 @@ TEST_CASE("RegisterName exhaustive coverage and CommandProcessor defensive error
   cp.StopWorkerThread();
 }
 
-}  // namespace xmetal::gpu
+}  // namespace xello::gpu

@@ -1,14 +1,14 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/base/bit_ops.h"
-#include "xmetal/base/cvar.h"
-#include "xmetal/base/endian.h"
-#include "xmetal/bridge/xmetal_bridge.h"
-#include "xmetal/cpu/aot/aot_cache_manager.h"
-#include "xmetal/gpu/metal4/edram_rov.h"
-#include "xmetal/gpu/metal4/pipeline_cache.h"
-#include "xmetal/kernel/xex_headers.h"
+#include "xello/base/bit_ops.h"
+#include "xello/base/cvar.h"
+#include "xello/base/endian.h"
+#include "xello/bridge/xello_bridge.h"
+#include "xello/cpu/aot/aot_cache_manager.h"
+#include "xello/gpu/metal4/edram_rov.h"
+#include "xello/gpu/metal4/pipeline_cache.h"
+#include "xello/kernel/xex_headers.h"
 
 #include <algorithm>
 #include <array>
@@ -28,10 +28,10 @@
 namespace {
 
 namespace fs = std::filesystem;
-using xmetal::base::AlignUp;
-using xmetal::base::StoreBigEndian;
-using xmetal::base::StoreLittleEndian;
-using namespace xmetal::kernel;
+using xello::base::AlignUp;
+using xello::base::StoreBigEndian;
+using xello::base::StoreLittleEndian;
+using namespace xello::kernel;
 
 // Minimal big-endian PPC64 encoders for synthetic Phase 9 bridge XEX2 titles.
 [[nodiscard]] constexpr std::uint32_t PpcAddi(std::uint32_t rd, std::uint32_t ra,
@@ -87,7 +87,7 @@ class ScopedTempDir {
     const auto stamp =
         static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
     path_ = fs::temp_directory_path() /
-            ("xmetal_phase9_bridge_" + std::string(tag) + "_" + std::to_string(stamp));
+            ("xello_phase9_bridge_" + std::string(tag) + "_" + std::to_string(stamp));
     fs::create_directories(path_);
   }
   ~ScopedTempDir() {
@@ -321,10 +321,10 @@ void WriteTextFile(const fs::path& path, std::string_view text) {
 
 struct RecordedStates {
   std::mutex mutex;
-  std::vector<XMetalSessionState> states;
+  std::vector<XelloSessionState> states;
 };
 
-void StateCallbackRecorder(XMetalSessionState new_state, void* user_data) {
+void StateCallbackRecorder(XelloSessionState new_state, void* user_data) {
   auto* rec = static_cast<RecordedStates*>(user_data);
   if (rec != nullptr) {
     std::scoped_lock lock(rec->mutex);
@@ -334,124 +334,124 @@ void StateCallbackRecorder(XMetalSessionState new_state, void* user_data) {
 
 void DummyGuideCallback(uint32_t /*user_index*/, uint8_t /*pressed*/, void* /*user_data*/) {}
 
-[[nodiscard]] bool WaitForState(const XMetalEngine* engine, XMetalSessionState target,
+[[nodiscard]] bool WaitForState(const XelloEngine* engine, XelloSessionState target,
                                 std::chrono::milliseconds timeout) {
   const auto deadline = std::chrono::steady_clock::now() + timeout;
   while (std::chrono::steady_clock::now() < deadline) {
-    if (xmetal_engine_get_session_state(engine) == target) {
+    if (xello_engine_get_session_state(engine) == target) {
       return true;
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
   }
-  return xmetal_engine_get_session_state(engine) == target;
+  return xello_engine_get_session_state(engine) == target;
 }
 
 }  // namespace
 
 TEST_CASE("Phase 9 Bridge: Null/invalid argument guards across all C99 APIs",
           "[runtime][bridge][phase9]") {
-  CHECK(xmetal_version_string() != nullptr);
-  CHECK(xmetal_build_config_string() != nullptr);
-  CHECK(xmetal_module_count() >= 15U);
+  CHECK(xello_version_string() != nullptr);
+  CHECK(xello_build_config_string() != nullptr);
+  CHECK(xello_module_count() >= 15U);
 
-  CHECK(xmetal_query_host_telemetry(nullptr) != 0);
-  XMetalHostTelemetry host{};
-  REQUIRE(xmetal_query_host_telemetry(&host) == 0);
+  CHECK(xello_query_host_telemetry(nullptr) != 0);
+  XelloHostTelemetry host{};
+  REQUIRE(xello_query_host_telemetry(&host) == 0);
   CHECK(host.page_size_bytes == 16384U);
-  xmetal_engine_destroy(nullptr);
+  xello_engine_destroy(nullptr);
 
   // Phase 6/8 bridge null guards
-  XMetalAudioTelemetry audio_t{};
-  XMetalInputTelemetry input_t{};
-  XMetalControllerInfo ctrl_info{};
+  XelloAudioTelemetry audio_t{};
+  XelloInputTelemetry input_t{};
+  XelloControllerInfo ctrl_info{};
   char err_buf[64]{};
-  CHECK(xmetal_engine_get_audio_telemetry(nullptr, &audio_t) != 0);
-  CHECK(xmetal_engine_get_input_telemetry(nullptr, &input_t) != 0);
-  CHECK(xmetal_engine_get_controller_info(nullptr, 0U, &ctrl_info) != 0);
-  CHECK(xmetal_engine_set_audio_muted(nullptr, 1U) != 0);
-  CHECK(xmetal_engine_set_audio_force_stereo(nullptr, 1U) != 0);
-  CHECK(xmetal_engine_query_guide_button_action(nullptr) == XMETAL_GUIDE_BUTTON_ACTION_UNKNOWN);
-  CHECK(xmetal_engine_open_guide_button_settings(nullptr, err_buf, sizeof(err_buf)) != 0);
+  CHECK(xello_engine_get_audio_telemetry(nullptr, &audio_t) != 0);
+  CHECK(xello_engine_get_input_telemetry(nullptr, &input_t) != 0);
+  CHECK(xello_engine_get_controller_info(nullptr, 0U, &ctrl_info) != 0);
+  CHECK(xello_engine_set_audio_muted(nullptr, 1U) != 0);
+  CHECK(xello_engine_set_audio_force_stereo(nullptr, 1U) != 0);
+  CHECK(xello_engine_query_guide_button_action(nullptr) == XELLO_GUIDE_BUTTON_ACTION_UNKNOWN);
+  CHECK(xello_engine_open_guide_button_settings(nullptr, err_buf, sizeof(err_buf)) != 0);
   CHECK(std::strlen(err_buf) > 0U);
-  CHECK(xmetal_engine_set_keyboard_key(nullptr, 0U, 1U) != 0);
-  CHECK(xmetal_engine_set_guide_button_callback(nullptr, nullptr, nullptr) != 0);
+  CHECK(xello_engine_set_keyboard_key(nullptr, 0U, 1U) != 0);
+  CHECK(xello_engine_set_guide_button_callback(nullptr, nullptr, nullptr) != 0);
 
   // Phase 9 bridge null & empty guards
-  XMetalGameMetadata meta{};
-  XMetalRuntimeSnapshot snap{};
+  XelloGameMetadata meta{};
+  XelloRuntimeSnapshot snap{};
   double ring[8]{};
   uint32_t written = 99U;
   char toml_buf[64]{};
 
-  CHECK(xmetal_inspect_game_package("/nonexistent/path.iso", nullptr, nullptr) != 0);
-  CHECK(xmetal_inspect_game_package(nullptr, nullptr, &meta) != 0);
-  CHECK(xmetal_inspect_game_package("", nullptr, &meta) != 0);
-  CHECK(xmetal_inspect_game_package("/nonexistent/does_not_exist.iso", nullptr, &meta) != 0);
+  CHECK(xello_inspect_game_package("/nonexistent/path.iso", nullptr, nullptr) != 0);
+  CHECK(xello_inspect_game_package(nullptr, nullptr, &meta) != 0);
+  CHECK(xello_inspect_game_package("", nullptr, &meta) != 0);
+  CHECK(xello_inspect_game_package("/nonexistent/does_not_exist.iso", nullptr, &meta) != 0);
   CHECK(meta.valid == 0U);
 
-  CHECK(xmetal_engine_launch_title_async(nullptr, "/tmp/x.xex", nullptr, nullptr) != 0);
-  CHECK(xmetal_engine_pause(nullptr) != 0);
-  CHECK(xmetal_engine_resume(nullptr) != 0);
-  CHECK(xmetal_engine_reset(nullptr) != 0);
-  CHECK(xmetal_engine_stop(nullptr) != 0);
-  CHECK(xmetal_engine_get_session_state(nullptr) == XMETAL_SESSION_IDLE);
-  CHECK(xmetal_engine_get_runtime_snapshot(nullptr, &snap) != 0);
-  CHECK(xmetal_engine_set_state_change_callback(nullptr, nullptr, nullptr) != 0);
-  CHECK(xmetal_engine_set_edram_mode(nullptr, XMETAL_EDRAM_MODE_AUTO) != 0);
-  CHECK(xmetal_engine_get_edram_mode(nullptr) == XMETAL_EDRAM_MODE_AUTO);
-  CHECK(xmetal_engine_read_profile_toml(nullptr, 0x12345678U, toml_buf, sizeof(toml_buf)) != 0);
-  CHECK(xmetal_engine_read_profile_toml("", 0x12345678U, toml_buf, sizeof(toml_buf)) != 0);
-  CHECK(xmetal_engine_read_profile_toml("/tmp", 0U, toml_buf, sizeof(toml_buf)) != 0);
-  CHECK(xmetal_engine_read_profile_toml("/tmp", 0x12345678U, nullptr, sizeof(toml_buf)) != 0);
-  CHECK(xmetal_engine_read_profile_toml("/tmp", 0x12345678U, toml_buf, 0U) != 0);
-  CHECK(xmetal_engine_write_profile_toml(nullptr, 0x12345678U, "title_name = \"x\"\n") != 0);
-  CHECK(xmetal_engine_write_profile_toml("", 0x12345678U, "title_name = \"x\"\n") != 0);
-  CHECK(xmetal_engine_write_profile_toml("/tmp", 0U, "title_name = \"x\"\n") != 0);
-  CHECK(xmetal_engine_write_profile_toml("/tmp", 0x12345678U, nullptr) != 0);
-  CHECK(xmetal_engine_copy_frame_times(nullptr, ring, 8U, &written) != 0);
-  CHECK(xmetal_engine_clear_caches(nullptr, 1U, 1U) != 0);
+  CHECK(xello_engine_launch_title_async(nullptr, "/tmp/x.xex", nullptr, nullptr) != 0);
+  CHECK(xello_engine_pause(nullptr) != 0);
+  CHECK(xello_engine_resume(nullptr) != 0);
+  CHECK(xello_engine_reset(nullptr) != 0);
+  CHECK(xello_engine_stop(nullptr) != 0);
+  CHECK(xello_engine_get_session_state(nullptr) == XELLO_SESSION_IDLE);
+  CHECK(xello_engine_get_runtime_snapshot(nullptr, &snap) != 0);
+  CHECK(xello_engine_set_state_change_callback(nullptr, nullptr, nullptr) != 0);
+  CHECK(xello_engine_set_edram_mode(nullptr, XELLO_EDRAM_MODE_AUTO) != 0);
+  CHECK(xello_engine_get_edram_mode(nullptr) == XELLO_EDRAM_MODE_AUTO);
+  CHECK(xello_engine_read_profile_toml(nullptr, 0x12345678U, toml_buf, sizeof(toml_buf)) != 0);
+  CHECK(xello_engine_read_profile_toml("", 0x12345678U, toml_buf, sizeof(toml_buf)) != 0);
+  CHECK(xello_engine_read_profile_toml("/tmp", 0U, toml_buf, sizeof(toml_buf)) != 0);
+  CHECK(xello_engine_read_profile_toml("/tmp", 0x12345678U, nullptr, sizeof(toml_buf)) != 0);
+  CHECK(xello_engine_read_profile_toml("/tmp", 0x12345678U, toml_buf, 0U) != 0);
+  CHECK(xello_engine_write_profile_toml(nullptr, 0x12345678U, "title_name = \"x\"\n") != 0);
+  CHECK(xello_engine_write_profile_toml("", 0x12345678U, "title_name = \"x\"\n") != 0);
+  CHECK(xello_engine_write_profile_toml("/tmp", 0U, "title_name = \"x\"\n") != 0);
+  CHECK(xello_engine_write_profile_toml("/tmp", 0x12345678U, nullptr) != 0);
+  CHECK(xello_engine_copy_frame_times(nullptr, ring, 8U, &written) != 0);
+  CHECK(xello_engine_clear_caches(nullptr, 1U, 1U) != 0);
 
-  XMetalEngine* engine = xmetal_engine_create();
+  XelloEngine* engine = xello_engine_create();
   REQUIRE(engine != nullptr);
 
-  CHECK(xmetal_engine_get_audio_telemetry(engine, nullptr) != 0);
-  CHECK(xmetal_engine_get_input_telemetry(engine, nullptr) != 0);
-  CHECK(xmetal_engine_get_controller_info(engine, 99U, &ctrl_info) != 0);
-  CHECK(xmetal_engine_get_controller_info(engine, 0U, nullptr) != 0);
-  REQUIRE(xmetal_engine_get_audio_telemetry(engine, &audio_t) == 0);
-  REQUIRE(xmetal_engine_get_input_telemetry(engine, &input_t) == 0);
-  REQUIRE(xmetal_engine_get_controller_info(engine, 0U, &ctrl_info) == 0);
-  (void)xmetal_engine_query_guide_button_action(engine);
-  REQUIRE(xmetal_engine_set_keyboard_key(engine, 0U, 1U) == 0);
-  REQUIRE(xmetal_engine_set_keyboard_key(engine, 0U, 0U) == 0);
-  REQUIRE(xmetal_engine_set_guide_button_callback(engine, &DummyGuideCallback, nullptr) == 0);
-  REQUIRE(xmetal_engine_set_guide_button_callback(engine, nullptr, nullptr) == 0);
+  CHECK(xello_engine_get_audio_telemetry(engine, nullptr) != 0);
+  CHECK(xello_engine_get_input_telemetry(engine, nullptr) != 0);
+  CHECK(xello_engine_get_controller_info(engine, 99U, &ctrl_info) != 0);
+  CHECK(xello_engine_get_controller_info(engine, 0U, nullptr) != 0);
+  REQUIRE(xello_engine_get_audio_telemetry(engine, &audio_t) == 0);
+  REQUIRE(xello_engine_get_input_telemetry(engine, &input_t) == 0);
+  REQUIRE(xello_engine_get_controller_info(engine, 0U, &ctrl_info) == 0);
+  (void)xello_engine_query_guide_button_action(engine);
+  REQUIRE(xello_engine_set_keyboard_key(engine, 0U, 1U) == 0);
+  REQUIRE(xello_engine_set_keyboard_key(engine, 0U, 0U) == 0);
+  REQUIRE(xello_engine_set_guide_button_callback(engine, &DummyGuideCallback, nullptr) == 0);
+  REQUIRE(xello_engine_set_guide_button_callback(engine, nullptr, nullptr) == 0);
 
-  CHECK(xmetal_engine_launch_title_async(engine, nullptr, nullptr, nullptr) != 0);
-  CHECK(xmetal_engine_launch_title_async(engine, "", nullptr, nullptr) != 0);
-  CHECK(xmetal_engine_launch_title_async(engine, "/nonexistent/phase9.xex", nullptr, nullptr) != 0);
-  CHECK(xmetal_engine_pause(engine) != 0);
-  CHECK(xmetal_engine_resume(engine) != 0);
-  CHECK(xmetal_engine_reset(engine) != 0);
-  CHECK(xmetal_engine_stop(engine) == 0);
-  CHECK(xmetal_engine_get_runtime_snapshot(engine, nullptr) != 0);
-  CHECK(xmetal_engine_set_edram_mode(engine, static_cast<XMetalEdramMode>(77)) != 0);
-  CHECK(xmetal_engine_copy_frame_times(engine, nullptr, 8U, &written) != 0);
-  CHECK(xmetal_engine_copy_frame_times(engine, ring, 8U, nullptr) != 0);
-  REQUIRE(xmetal_engine_copy_frame_times(engine, ring, 0U, &written) == 0);
+  CHECK(xello_engine_launch_title_async(engine, nullptr, nullptr, nullptr) != 0);
+  CHECK(xello_engine_launch_title_async(engine, "", nullptr, nullptr) != 0);
+  CHECK(xello_engine_launch_title_async(engine, "/nonexistent/phase9.xex", nullptr, nullptr) != 0);
+  CHECK(xello_engine_pause(engine) != 0);
+  CHECK(xello_engine_resume(engine) != 0);
+  CHECK(xello_engine_reset(engine) != 0);
+  CHECK(xello_engine_stop(engine) == 0);
+  CHECK(xello_engine_get_runtime_snapshot(engine, nullptr) != 0);
+  CHECK(xello_engine_set_edram_mode(engine, static_cast<XelloEdramMode>(77)) != 0);
+  CHECK(xello_engine_copy_frame_times(engine, nullptr, 8U, &written) != 0);
+  CHECK(xello_engine_copy_frame_times(engine, ring, 8U, nullptr) != 0);
+  REQUIRE(xello_engine_copy_frame_times(engine, ring, 0U, &written) == 0);
   CHECK(written == 0U);
-  REQUIRE(xmetal_engine_copy_frame_times(engine, ring, 8U, &written) == 0);
+  REQUIRE(xello_engine_copy_frame_times(engine, ring, 8U, &written) == 0);
   CHECK(written == 0U);
-  REQUIRE(xmetal_engine_clear_caches(engine, 0U, 0U) == 0);
+  REQUIRE(xello_engine_clear_caches(engine, 0U, 0U) == 0);
 
-  REQUIRE(xmetal_engine_get_runtime_snapshot(engine, &snap) == 0);
-  CHECK(snap.state == XMETAL_SESSION_IDLE);
+  REQUIRE(xello_engine_get_runtime_snapshot(engine, &snap) == 0);
+  CHECK(snap.state == XELLO_SESSION_IDLE);
   CHECK(snap.resident_memory_bytes > 0ULL);
 
-  xmetal_engine_destroy(engine);
+  xello_engine_destroy(engine);
 }
 
-TEST_CASE("Phase 9 Bridge: Read-only xmetal_inspect_game_package (XEX2, dir, profiles, concurrent)",
+TEST_CASE("Phase 9 Bridge: Read-only xello_inspect_game_package (XEX2, dir, profiles, concurrent)",
           "[runtime][bridge][phase9]") {
   ScopedTempDir tmp("inspect");
   const std::vector<std::byte> xex_bytes = BuildSyntheticPhase9Xex(/*loop_forever=*/false);
@@ -483,15 +483,15 @@ title_name = "Phase 9 Synthetic Halo"
 title_id = "584D0009"
 
 [engine]
-family = "XMetalTestEngine"
+family = "XelloTestEngine"
 
 [cvars.gpu]
 edram_mode = "tier_b"
 )");
 
   // 1. Direct .xex without profile directory.
-  XMetalGameMetadata meta{};
-  REQUIRE(xmetal_inspect_game_package(direct_xex.c_str(), nullptr, &meta) == 0);
+  XelloGameMetadata meta{};
+  REQUIRE(xello_inspect_game_package(direct_xex.c_str(), nullptr, &meta) == 0);
   CHECK(meta.valid == 1U);
   CHECK(meta.has_profile == 0U);
   CHECK(meta.title_id == k_phase9_title_id);
@@ -505,31 +505,31 @@ edram_mode = "tier_b"
   CHECK(std::string_view(meta.default_edram_mode) == "auto");
 
   // 2. Direct .xex with profile enrichment.
-  REQUIRE(xmetal_inspect_game_package(direct_xex.c_str(), profiles_dir.c_str(), &meta) == 0);
+  REQUIRE(xello_inspect_game_package(direct_xex.c_str(), profiles_dir.c_str(), &meta) == 0);
   CHECK(meta.valid == 1U);
   CHECK(meta.has_profile == 1U);
   CHECK(std::string_view(meta.title_name) == "Phase 9 Synthetic Halo");
-  CHECK(std::string_view(meta.engine_family) == "XMetalTestEngine");
+  CHECK(std::string_view(meta.engine_family) == "XelloTestEngine");
   CHECK(std::string_view(meta.default_edram_mode) == "tier_b");
 
   // 3. Host directories containing default.xex and non-default .xex.
-  REQUIRE(xmetal_inspect_game_package(dir_default.c_str(), profiles_dir.c_str(), &meta) == 0);
+  REQUIRE(xello_inspect_game_package(dir_default.c_str(), profiles_dir.c_str(), &meta) == 0);
   CHECK(meta.valid == 1U);
   CHECK(meta.title_id == k_phase9_title_id);
   CHECK(meta.file_size_bytes >= xex_bytes.size());
   CHECK(std::string_view(meta.package_format).size() > 0U);
 
-  REQUIRE(xmetal_inspect_game_package(dir_custom.c_str(), nullptr, &meta) == 0);
+  REQUIRE(xello_inspect_game_package(dir_custom.c_str(), nullptr, &meta) == 0);
   CHECK(meta.valid == 1U);
   CHECK(meta.title_id == k_phase9_title_id);
   CHECK(std::string_view(meta.title_name) == "CustomXexDirGame");
 
   // 4. Negative package inspection cases.
-  CHECK(xmetal_inspect_game_package(empty_dir.c_str(), nullptr, &meta) != 0);
+  CHECK(xello_inspect_game_package(empty_dir.c_str(), nullptr, &meta) != 0);
   CHECK(meta.valid == 0U);
-  CHECK(xmetal_inspect_game_package(corrupt_xex.c_str(), nullptr, &meta) != 0);
+  CHECK(xello_inspect_game_package(corrupt_xex.c_str(), nullptr, &meta) != 0);
   CHECK(meta.valid == 0U);
-  CHECK(xmetal_inspect_game_package(bad_container.c_str(), nullptr, &meta) != 0);
+  CHECK(xello_inspect_game_package(bad_container.c_str(), nullptr, &meta) != 0);
   CHECK(meta.valid == 0U);
 
   // 5. Concurrent multi-threaded inspection safety (mirrors Swift @concurrent Library scanner).
@@ -538,12 +538,12 @@ edram_mode = "tier_b"
   workers.reserve(6U);
   for (int i = 0; i < 6; ++i) {
     workers.emplace_back([&, i]() {
-      XMetalGameMetadata local_meta{};
+      XelloGameMetadata local_meta{};
       const fs::path& target = (i % 2 == 0) ? direct_xex : dir_default;
-      if (xmetal_inspect_game_package(target.c_str(), profiles_dir.c_str(), &local_meta) == 0 &&
+      if (xello_inspect_game_package(target.c_str(), profiles_dir.c_str(), &local_meta) == 0 &&
           local_meta.valid == 1U && local_meta.title_id == k_phase9_title_id &&
           local_meta.has_profile == 1U &&
-          std::string_view(local_meta.engine_family) == "XMetalTestEngine") {
+          std::string_view(local_meta.engine_family) == "XelloTestEngine") {
         ok_count.fetch_add(1U, std::memory_order_relaxed);
       }
     });
@@ -571,35 +571,35 @@ title_name = "Phase 9 Live Title"
 title_id = "584D0009"
 )");
 
-  XMetalEngine* engine = xmetal_engine_create();
+  XelloEngine* engine = xello_engine_create();
   REQUIRE(engine != nullptr);
 
   RecordedStates rec;
-  REQUIRE(xmetal_engine_set_state_change_callback(engine, &StateCallbackRecorder, &rec) == 0);
-  REQUIRE(xmetal_engine_set_guide_button_callback(engine, &DummyGuideCallback, nullptr) == 0);
-  REQUIRE(xmetal_engine_set_audio_muted(engine, 1U) == 0);
-  REQUIRE(xmetal_engine_set_audio_force_stereo(engine, 1U) == 0);
-  REQUIRE(xmetal_engine_set_upscaler_mode(engine, XMETAL_UPSCALER_MODE_SPATIAL) == 0);
-  REQUIRE(xmetal_engine_set_frame_interpolation(engine, 0U) == 0);
-  REQUIRE(xmetal_engine_set_hdr_edr(engine, 1U) == 0);
-  REQUIRE(xmetal_engine_set_target_fps(engine, 120U) == 0);
+  REQUIRE(xello_engine_set_state_change_callback(engine, &StateCallbackRecorder, &rec) == 0);
+  REQUIRE(xello_engine_set_guide_button_callback(engine, &DummyGuideCallback, nullptr) == 0);
+  REQUIRE(xello_engine_set_audio_muted(engine, 1U) == 0);
+  REQUIRE(xello_engine_set_audio_force_stereo(engine, 1U) == 0);
+  REQUIRE(xello_engine_set_upscaler_mode(engine, XELLO_UPSCALER_MODE_SPATIAL) == 0);
+  REQUIRE(xello_engine_set_frame_interpolation(engine, 0U) == 0);
+  REQUIRE(xello_engine_set_hdr_edr(engine, 1U) == 0);
+  REQUIRE(xello_engine_set_target_fps(engine, 120U) == 0);
 
   // 1. Launch long-running VdSwap title asynchronously.
-  REQUIRE(xmetal_engine_launch_title_async(engine, loop_xex.c_str(), profiles_dir.c_str(),
-                                           nullptr) == 0);
-  REQUIRE(WaitForState(engine, XMETAL_SESSION_RUNNING, std::chrono::milliseconds(5000)));
+  REQUIRE(xello_engine_launch_title_async(engine, loop_xex.c_str(), profiles_dir.c_str(),
+                                          nullptr) == 0);
+  REQUIRE(WaitForState(engine, XELLO_SESSION_RUNNING, std::chrono::milliseconds(5000)));
 
   // Poll runtime snapshot until at least 2 swaps are observed so frame-time ring is populated.
-  XMetalRuntimeSnapshot snap{};
+  XelloRuntimeSnapshot snap{};
   const auto swap_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
   while (std::chrono::steady_clock::now() < swap_deadline) {
-    REQUIRE(xmetal_engine_get_runtime_snapshot(engine, &snap) == 0);
+    REQUIRE(xello_engine_get_runtime_snapshot(engine, &snap) == 0);
     if (snap.frame_count >= 2ULL && snap.frame_time_ms > 0.0) {
       break;
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   }
-  CHECK(snap.state == XMETAL_SESSION_RUNNING);
+  CHECK(snap.state == XELLO_SESSION_RUNNING);
   CHECK(snap.active_title_id == k_phase9_title_id);
   CHECK(snap.active_media_id == k_phase9_media_id);
   CHECK(std::string_view(snap.active_title_name) == "Phase 9 Live Title");
@@ -612,108 +612,108 @@ title_id = "584D0009"
   // Zero-alloc copy of frame times into fixed buffer (matching Swift InlineArray / Span).
   std::array<double, 120U> ring{};
   uint32_t written = 0U;
-  REQUIRE(xmetal_engine_copy_frame_times(engine, ring.data(), 120U, &written) == 0);
+  REQUIRE(xello_engine_copy_frame_times(engine, ring.data(), 120U, &written) == 0);
   REQUIRE(written >= 1U);
   for (uint32_t i = 0U; i < written; ++i) {
     CHECK(ring[i] > 0.0);
   }
   double single_sample = 0.0;
   uint32_t single_written = 0U;
-  REQUIRE(xmetal_engine_copy_frame_times(engine, &single_sample, 1U, &single_written) == 0);
+  REQUIRE(xello_engine_copy_frame_times(engine, &single_sample, 1U, &single_written) == 0);
   CHECK(single_written == 1U);
   CHECK(single_sample > 0.0);
 
   // 2. Pause -> idempotent pause -> snapshot/audio-mute while paused -> Resume -> idempotent
   // resume.
-  REQUIRE(xmetal_engine_pause(engine) == 0);
-  CHECK(xmetal_engine_get_session_state(engine) == XMETAL_SESSION_PAUSED);
-  CHECK(xmetal_engine_pause(engine) == 0);
-  REQUIRE(xmetal_engine_set_audio_muted(engine, 0U) == 0);
-  REQUIRE(xmetal_engine_get_runtime_snapshot(engine, &snap) == 0);
-  CHECK(snap.state == XMETAL_SESSION_PAUSED);
+  REQUIRE(xello_engine_pause(engine) == 0);
+  CHECK(xello_engine_get_session_state(engine) == XELLO_SESSION_PAUSED);
+  CHECK(xello_engine_pause(engine) == 0);
+  REQUIRE(xello_engine_set_audio_muted(engine, 0U) == 0);
+  REQUIRE(xello_engine_get_runtime_snapshot(engine, &snap) == 0);
+  CHECK(snap.state == XELLO_SESSION_PAUSED);
 
-  REQUIRE(xmetal_engine_resume(engine) == 0);
-  CHECK(xmetal_engine_get_session_state(engine) == XMETAL_SESSION_RUNNING);
-  CHECK(xmetal_engine_resume(engine) == 0);
+  REQUIRE(xello_engine_resume(engine) == 0);
+  CHECK(xello_engine_get_session_state(engine) == XELLO_SESSION_RUNNING);
+  CHECK(xello_engine_resume(engine) == 0);
 
   // 3. Reset restarts the active title cleanly.
-  REQUIRE(xmetal_engine_reset(engine) == 0);
-  REQUIRE(WaitForState(engine, XMETAL_SESSION_RUNNING, std::chrono::milliseconds(5000)));
+  REQUIRE(xello_engine_reset(engine) == 0);
+  REQUIRE(WaitForState(engine, XELLO_SESSION_RUNNING, std::chrono::milliseconds(5000)));
 
   // 4. Stop returns cleanly to IDLE.
-  REQUIRE(xmetal_engine_stop(engine) == 0);
-  CHECK(xmetal_engine_get_session_state(engine) == XMETAL_SESSION_IDLE);
+  REQUIRE(xello_engine_stop(engine) == 0);
+  CHECK(xello_engine_get_session_state(engine) == XELLO_SESSION_IDLE);
 
   // Verify expected state transitions fired through the @c callback.
   {
     std::scoped_lock lock(rec.mutex);
-    const auto has_state = [&](XMetalSessionState s) {
+    const auto has_state = [&](XelloSessionState s) {
       return std::ranges::find(rec.states, s) != rec.states.end();
     };
-    CHECK(has_state(XMETAL_SESSION_LOADING));
-    CHECK(has_state(XMETAL_SESSION_RUNNING));
-    CHECK(has_state(XMETAL_SESSION_PAUSED));
-    CHECK(has_state(XMETAL_SESSION_STOPPING));
-    CHECK(has_state(XMETAL_SESSION_IDLE));
+    CHECK(has_state(XELLO_SESSION_LOADING));
+    CHECK(has_state(XELLO_SESSION_RUNNING));
+    CHECK(has_state(XELLO_SESSION_PAUSED));
+    CHECK(has_state(XELLO_SESSION_STOPPING));
+    CHECK(has_state(XELLO_SESSION_IDLE));
   }
 
   // 5. Natural completion of a quick-exiting title: LOADING -> RUNNING -> IDLE.
-  REQUIRE(xmetal_engine_launch_title_async(engine, quick_xex.c_str(), profiles_dir.c_str(),
-                                           nullptr) == 0);
-  REQUIRE(WaitForState(engine, XMETAL_SESSION_IDLE, std::chrono::milliseconds(5000)));
-  REQUIRE(xmetal_engine_get_runtime_snapshot(engine, &snap) == 0);
-  CHECK(snap.state == XMETAL_SESSION_IDLE);
+  REQUIRE(xello_engine_launch_title_async(engine, quick_xex.c_str(), profiles_dir.c_str(),
+                                          nullptr) == 0);
+  REQUIRE(WaitForState(engine, XELLO_SESSION_IDLE, std::chrono::milliseconds(5000)));
+  REQUIRE(xello_engine_get_runtime_snapshot(engine, &snap) == 0);
+  CHECK(snap.state == XELLO_SESSION_IDLE);
   CHECK(std::string_view(snap.last_error).empty());
 
   // 6. Corrupt XEX2, empty dir, and invalid container all transition LOADING -> FAULTED.
-  REQUIRE(xmetal_engine_launch_title_async(engine, corrupt_xex.c_str(), nullptr, nullptr) == 0);
-  REQUIRE(WaitForState(engine, XMETAL_SESSION_FAULTED, std::chrono::milliseconds(5000)));
-  REQUIRE(xmetal_engine_get_runtime_snapshot(engine, &snap) == 0);
-  CHECK(snap.state == XMETAL_SESSION_FAULTED);
+  REQUIRE(xello_engine_launch_title_async(engine, corrupt_xex.c_str(), nullptr, nullptr) == 0);
+  REQUIRE(WaitForState(engine, XELLO_SESSION_FAULTED, std::chrono::milliseconds(5000)));
+  REQUIRE(xello_engine_get_runtime_snapshot(engine, &snap) == 0);
+  CHECK(snap.state == XELLO_SESSION_FAULTED);
   CHECK(std::string_view(snap.last_error).size() > 0U);
 
   const fs::path empty_dir = tmp.path() / "empty_launch_dir";
   fs::create_directories(empty_dir);
-  REQUIRE(xmetal_engine_launch_title_async(engine, empty_dir.c_str(), nullptr, nullptr) == 0);
-  REQUIRE(WaitForState(engine, XMETAL_SESSION_FAULTED, std::chrono::milliseconds(5000)));
-  REQUIRE(xmetal_engine_get_runtime_snapshot(engine, &snap) == 0);
+  REQUIRE(xello_engine_launch_title_async(engine, empty_dir.c_str(), nullptr, nullptr) == 0);
+  REQUIRE(WaitForState(engine, XELLO_SESSION_FAULTED, std::chrono::milliseconds(5000)));
+  REQUIRE(xello_engine_get_runtime_snapshot(engine, &snap) == 0);
   CHECK(std::string_view(snap.last_error).find("no_primary_xex_found") != std::string_view::npos);
 
   const fs::path bad_bin = tmp.path() / "bad_launch.bin";
   WriteTextFile(bad_bin, "NOT_A_PACKAGE");
-  REQUIRE(xmetal_engine_launch_title_async(engine, bad_bin.c_str(), nullptr, nullptr) == 0);
-  REQUIRE(WaitForState(engine, XMETAL_SESSION_FAULTED, std::chrono::milliseconds(5000)));
-  REQUIRE(xmetal_engine_get_runtime_snapshot(engine, &snap) == 0);
+  REQUIRE(xello_engine_launch_title_async(engine, bad_bin.c_str(), nullptr, nullptr) == 0);
+  REQUIRE(WaitForState(engine, XELLO_SESSION_FAULTED, std::chrono::milliseconds(5000)));
+  REQUIRE(xello_engine_get_runtime_snapshot(engine, &snap) == 0);
   CHECK(std::string_view(snap.last_error).find("mount_failed") != std::string_view::npos);
 
   // 7. Exercise guide button settings bridge call cleanly on initialized engine.
   char guide_err[128]{};
-  (void)xmetal_engine_open_guide_button_settings(engine, guide_err, sizeof(guide_err));
+  (void)xello_engine_open_guide_button_settings(engine, guide_err, sizeof(guide_err));
 
-  xmetal_engine_destroy(engine);
+  xello_engine_destroy(engine);
 }
 
 TEST_CASE("Phase 9 Bridge: eDRAM mode CVar, profile TOML read/write round-trip & cache clear",
           "[runtime][bridge][phase9]") {
   ScopedTempDir tmp("config_cache");
-  XMetalEngine* engine = xmetal_engine_create();
+  XelloEngine* engine = xello_engine_create();
   REQUIRE(engine != nullptr);
 
   // 1. eDRAM mode get/set synced with gpu.edram_mode CVar.
-  REQUIRE(xmetal_engine_set_edram_mode(engine, XMETAL_EDRAM_MODE_TIER_A) == 0);
-  CHECK(xmetal_engine_get_edram_mode(engine) == XMETAL_EDRAM_MODE_TIER_A);
-  CHECK(xmetal::gpu::metal4::GetConfiguredEdramModeOverride() ==
-        xmetal::gpu::metal4::EdramModeOverride::kTierA);
+  REQUIRE(xello_engine_set_edram_mode(engine, XELLO_EDRAM_MODE_TIER_A) == 0);
+  CHECK(xello_engine_get_edram_mode(engine) == XELLO_EDRAM_MODE_TIER_A);
+  CHECK(xello::gpu::metal4::GetConfiguredEdramModeOverride() ==
+        xello::gpu::metal4::EdramModeOverride::kTierA);
 
-  REQUIRE(xmetal_engine_set_edram_mode(engine, XMETAL_EDRAM_MODE_TIER_B) == 0);
-  CHECK(xmetal_engine_get_edram_mode(engine) == XMETAL_EDRAM_MODE_TIER_B);
-  CHECK(xmetal::gpu::metal4::GetConfiguredEdramModeOverride() ==
-        xmetal::gpu::metal4::EdramModeOverride::kTierB);
+  REQUIRE(xello_engine_set_edram_mode(engine, XELLO_EDRAM_MODE_TIER_B) == 0);
+  CHECK(xello_engine_get_edram_mode(engine) == XELLO_EDRAM_MODE_TIER_B);
+  CHECK(xello::gpu::metal4::GetConfiguredEdramModeOverride() ==
+        xello::gpu::metal4::EdramModeOverride::kTierB);
 
-  REQUIRE(xmetal_engine_set_edram_mode(engine, XMETAL_EDRAM_MODE_AUTO) == 0);
-  CHECK(xmetal_engine_get_edram_mode(engine) == XMETAL_EDRAM_MODE_AUTO);
-  CHECK(xmetal::gpu::metal4::GetConfiguredEdramModeOverride() ==
-        xmetal::gpu::metal4::EdramModeOverride::kAuto);
+  REQUIRE(xello_engine_set_edram_mode(engine, XELLO_EDRAM_MODE_AUTO) == 0);
+  CHECK(xello_engine_get_edram_mode(engine) == XELLO_EDRAM_MODE_AUTO);
+  CHECK(xello::gpu::metal4::GetConfiguredEdramModeOverride() ==
+        xello::gpu::metal4::EdramModeOverride::kAuto);
 
   // 2. Profile TOML write + read round-trip in isolated temp directory.
   const fs::path prof_dir = tmp.path() / "profiles_rw";
@@ -725,72 +725,71 @@ TEST_CASE("Phase 9 Bridge: eDRAM mode CVar, profile TOML read/write round-trip &
       "edram_mode = \"tier_b\"\n";
 
   // Reject malformed TOML and mismatched title_id.
-  CHECK(xmetal_engine_write_profile_toml(prof_dir.c_str(), k_tid, "title_name = [broken") != 0);
-  CHECK(xmetal_engine_write_profile_toml(prof_dir.c_str(), k_tid, "title_id = \"11223344\"\n") !=
-        0);
+  CHECK(xello_engine_write_profile_toml(prof_dir.c_str(), k_tid, "title_name = [broken") != 0);
+  CHECK(xello_engine_write_profile_toml(prof_dir.c_str(), k_tid, "title_id = \"11223344\"\n") != 0);
 
   // Write valid TOML and read it back.
-  REQUIRE(xmetal_engine_write_profile_toml(prof_dir.c_str(), k_tid, k_valid_toml) == 0);
+  REQUIRE(xello_engine_write_profile_toml(prof_dir.c_str(), k_tid, k_valid_toml) == 0);
 
   // Buffer-too-small guard must fail cleanly and still NUL-terminate.
   char tiny_buf[8]{};
-  CHECK(xmetal_engine_read_profile_toml(prof_dir.c_str(), k_tid, tiny_buf, sizeof(tiny_buf)) != 0);
+  CHECK(xello_engine_read_profile_toml(prof_dir.c_str(), k_tid, tiny_buf, sizeof(tiny_buf)) != 0);
   CHECK(tiny_buf[sizeof(tiny_buf) - 1U] == '\0');
 
   std::array<char, 512U> read_buf{};
-  REQUIRE(xmetal_engine_read_profile_toml(prof_dir.c_str(), k_tid, read_buf.data(),
-                                          static_cast<uint32_t>(read_buf.size())) == 0);
+  REQUIRE(xello_engine_read_profile_toml(prof_dir.c_str(), k_tid, read_buf.data(),
+                                         static_cast<uint32_t>(read_buf.size())) == 0);
   CHECK(std::string_view(read_buf.data()) == k_valid_toml);
 
   // Lowercase hex filename fallback lookup.
   WriteTextFile(prof_dir / "deadbeef.toml", "title_name = \"Lowercase\"\n");
-  REQUIRE(xmetal_engine_read_profile_toml(prof_dir.c_str(), 0xDEADBEEFU, read_buf.data(),
-                                          static_cast<uint32_t>(read_buf.size())) == 0);
+  REQUIRE(xello_engine_read_profile_toml(prof_dir.c_str(), 0xDEADBEEFU, read_buf.data(),
+                                         static_cast<uint32_t>(read_buf.size())) == 0);
   CHECK(std::string_view(read_buf.data()) == "title_name = \"Lowercase\"\n");
-  CHECK(xmetal_engine_read_profile_toml(prof_dir.c_str(), 0x01020304U, read_buf.data(),
-                                        static_cast<uint32_t>(read_buf.size())) != 0);
+  CHECK(xello_engine_read_profile_toml(prof_dir.c_str(), 0x01020304U, read_buf.data(),
+                                       static_cast<uint32_t>(read_buf.size())) != 0);
 
-  // 3. Cache clear removes ONLY .xmaot / .mtl4archive files inside configured cache dirs.
+  // 3. Cache clear removes ONLY .xlaot / .mtl4archive files inside configured cache dirs.
   const fs::path aot_dir = tmp.path() / "aot_cache";
   const fs::path shader_dir = tmp.path() / "shader_cache";
   fs::create_directories(aot_dir);
   fs::create_directories(shader_dir);
 
-  WriteTextFile(aot_dir / "sample.xmaot", "aot_data");
-  WriteTextFile(aot_dir / "sample.xmaot.tmp.1", "aot_tmp");
+  WriteTextFile(aot_dir / "sample.xlaot", "aot_data");
+  WriteTextFile(aot_dir / "sample.xlaot.tmp.1", "aot_tmp");
   WriteTextFile(aot_dir / "keep.txt", "do_not_delete");
   WriteTextFile(shader_dir / "4D530919_apple11.mtl4archive", "shader_data");
   WriteTextFile(shader_dir / "4D530919_apple11.mtl4archive.tmp.1", "shader_tmp");
   WriteTextFile(shader_dir / "keep.txt", "do_not_delete");
 
-  xmetal::cpu::aot::RegisterAotCVars();
-  xmetal::gpu::metal4::RegisterShaderCacheCVars();
-  auto& cvars = xmetal::base::CVarRegistry::Instance();
+  xello::cpu::aot::RegisterAotCVars();
+  xello::gpu::metal4::RegisterShaderCacheCVars();
+  auto& cvars = xello::base::CVarRegistry::Instance();
   const std::string prev_aot_dir = cvars.Get<std::string>("cpu.aot_cache_dir").value_or("");
   const std::string prev_shader_dir = cvars.Get<std::string>("gpu.shader_cache_dir").value_or("");
   (void)cvars.Set<std::string>("cpu.aot_cache_dir", aot_dir.string(),
-                               xmetal::base::CVarSource::kRuntimeOverride);
+                               xello::base::CVarSource::kRuntimeOverride);
   (void)cvars.Set<std::string>("gpu.shader_cache_dir", shader_dir.string(),
-                               xmetal::base::CVarSource::kRuntimeOverride);
+                               xello::base::CVarSource::kRuntimeOverride);
 
-  REQUIRE(xmetal_engine_clear_caches(engine, 1U, 0U) == 0);
-  CHECK_FALSE(fs::exists(aot_dir / "sample.xmaot"));
-  CHECK_FALSE(fs::exists(aot_dir / "sample.xmaot.tmp.1"));
+  REQUIRE(xello_engine_clear_caches(engine, 1U, 0U) == 0);
+  CHECK_FALSE(fs::exists(aot_dir / "sample.xlaot"));
+  CHECK_FALSE(fs::exists(aot_dir / "sample.xlaot.tmp.1"));
   CHECK(fs::exists(aot_dir / "keep.txt"));
   CHECK(fs::exists(shader_dir / "4D530919_apple11.mtl4archive"));
 
-  REQUIRE(xmetal_engine_clear_caches(engine, 0U, 1U) == 0);
+  REQUIRE(xello_engine_clear_caches(engine, 0U, 1U) == 0);
   CHECK_FALSE(fs::exists(shader_dir / "4D530919_apple11.mtl4archive"));
   CHECK_FALSE(fs::exists(shader_dir / "4D530919_apple11.mtl4archive.tmp.1"));
   CHECK(fs::exists(shader_dir / "keep.txt"));
 
   // Restore original cache directory CVars cleanly.
   (void)cvars.Set<std::string>("cpu.aot_cache_dir", prev_aot_dir,
-                               xmetal::base::CVarSource::kRuntimeOverride);
+                               xello::base::CVarSource::kRuntimeOverride);
   (void)cvars.Set<std::string>("gpu.shader_cache_dir", prev_shader_dir,
-                               xmetal::base::CVarSource::kRuntimeOverride);
+                               xello::base::CVarSource::kRuntimeOverride);
 
-  xmetal_engine_destroy(engine);
+  xello_engine_destroy(engine);
 }
 
 TEST_CASE("Phase 9 Bridge: 5 consecutive create/launch/pause/resume/stop/destroy cycles",
@@ -800,18 +799,18 @@ TEST_CASE("Phase 9 Bridge: 5 consecutive create/launch/pause/resume/stop/destroy
   WriteBinaryFile(loop_xex, BuildSyntheticPhase9Xex(/*loop_forever=*/true));
 
   for (int cycle = 0; cycle < 5; ++cycle) {
-    XMetalEngine* engine = xmetal_engine_create();
+    XelloEngine* engine = xello_engine_create();
     REQUIRE(engine != nullptr);
     RecordedStates rec;
-    REQUIRE(xmetal_engine_set_state_change_callback(engine, &StateCallbackRecorder, &rec) == 0);
-    REQUIRE(xmetal_engine_launch_title_async(engine, loop_xex.c_str(), nullptr, nullptr) == 0);
-    REQUIRE(WaitForState(engine, XMETAL_SESSION_RUNNING, std::chrono::milliseconds(5000)));
-    REQUIRE(xmetal_engine_pause(engine) == 0);
-    CHECK(xmetal_engine_get_session_state(engine) == XMETAL_SESSION_PAUSED);
-    REQUIRE(xmetal_engine_resume(engine) == 0);
-    CHECK(xmetal_engine_get_session_state(engine) == XMETAL_SESSION_RUNNING);
-    REQUIRE(xmetal_engine_stop(engine) == 0);
-    CHECK(xmetal_engine_get_session_state(engine) == XMETAL_SESSION_IDLE);
-    xmetal_engine_destroy(engine);
+    REQUIRE(xello_engine_set_state_change_callback(engine, &StateCallbackRecorder, &rec) == 0);
+    REQUIRE(xello_engine_launch_title_async(engine, loop_xex.c_str(), nullptr, nullptr) == 0);
+    REQUIRE(WaitForState(engine, XELLO_SESSION_RUNNING, std::chrono::milliseconds(5000)));
+    REQUIRE(xello_engine_pause(engine) == 0);
+    CHECK(xello_engine_get_session_state(engine) == XELLO_SESSION_PAUSED);
+    REQUIRE(xello_engine_resume(engine) == 0);
+    CHECK(xello_engine_get_session_state(engine) == XELLO_SESSION_RUNNING);
+    REQUIRE(xello_engine_stop(engine) == 0);
+    CHECK(xello_engine_get_session_state(engine) == XELLO_SESSION_IDLE);
+    xello_engine_destroy(engine);
   }
 }

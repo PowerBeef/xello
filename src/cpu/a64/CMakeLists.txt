@@ -1,7 +1,7 @@
-# Copyright (c) 2026 X-Metal Contributors
+# Copyright (c) 2026 Xello Contributors
 # SPDX-License-Identifier: BSD-3-Clause
 
-xmetal_add_library(xmetal-cpu-a64
+xello_add_library(xello-cpu-a64
   SOURCES
     a64_backend.cc
     a64_code_cache.cc
@@ -17,18 +17,18 @@ xmetal_add_library(xmetal-cpu-a64
     jit_symbol_table.cc
     module_info.cc
   HEADERS
-    ${PROJECT_SOURCE_DIR}/include/xmetal/cpu/a64/a64_backend.h
-    ${PROJECT_SOURCE_DIR}/include/xmetal/cpu/a64/a64_code_cache.h
-    ${PROJECT_SOURCE_DIR}/include/xmetal/cpu/a64/a64_cpu_features.h
-    ${PROJECT_SOURCE_DIR}/include/xmetal/cpu/a64/a64_emitter.h
-    ${PROJECT_SOURCE_DIR}/include/xmetal/cpu/a64/a64_exception_handler.h
-    ${PROJECT_SOURCE_DIR}/include/xmetal/cpu/a64/a64_reservation.h
-    ${PROJECT_SOURCE_DIR}/include/xmetal/cpu/a64/jit_symbol_table.h
-    ${PROJECT_SOURCE_DIR}/include/xmetal/cpu/a64/module_info.h
+    ${PROJECT_SOURCE_DIR}/include/xello/cpu/a64/a64_backend.h
+    ${PROJECT_SOURCE_DIR}/include/xello/cpu/a64/a64_code_cache.h
+    ${PROJECT_SOURCE_DIR}/include/xello/cpu/a64/a64_cpu_features.h
+    ${PROJECT_SOURCE_DIR}/include/xello/cpu/a64/a64_emitter.h
+    ${PROJECT_SOURCE_DIR}/include/xello/cpu/a64/a64_exception_handler.h
+    ${PROJECT_SOURCE_DIR}/include/xello/cpu/a64/a64_reservation.h
+    ${PROJECT_SOURCE_DIR}/include/xello/cpu/a64/jit_symbol_table.h
+    ${PROJECT_SOURCE_DIR}/include/xello/cpu/a64/module_info.h
   PUBLIC_DEPS
-    xmetal::base
-    xmetal::memory
-    xmetal::cpu-hir
-    xmetal::cpu-ppc
+    xello::base
+    xello::memory
+    xello::cpu-hir
+    xello::cpu-ppc
     xbyak_aarch64::xbyak_aarch64
 )

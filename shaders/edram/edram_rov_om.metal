@@ -1,4 +1,4 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 //
 // Metal 4.1 (MTLLanguageVersion4_1, MTLMathModeSafe) Tier-B Bit-Exact ROV eDRAM
@@ -6,7 +6,7 @@
 // Clear / Color Resolve / Depth Resolve / Upload Kernels.
 //
 // Self-contained (only #include <metal_stdlib>) so it compiles identically both
-// offline into XMetalShaders.metallib and online via MTL4Compiler.
+// offline into XelloShaders.metallib and online via MTL4Compiler.
 // Host-side parameter structs are mirrored in shaders/edram/edram_rov_types.h.
 
 #include <metal_stdlib>
@@ -70,7 +70,7 @@ constant uint kRtFmt2_10_10_10_Float_As_16_16_16_16 = 12u;  // 64bpp
 constant uint kRtFmt32_Float = 14u;
 constant uint kRtFmt32_32_Float = 15u;  // 64bpp
 
-// Xenos ColorFormat 6-bit codes (matching xmetal::gpu::ColorFormat).
+// Xenos ColorFormat 6-bit codes (matching xello::gpu::ColorFormat).
 constant uint kFmt8 = 0x02u;
 constant uint kFmt1_5_5_5 = 0x03u;
 constant uint kFmt5_6_5 = 0x04u;
@@ -361,7 +361,7 @@ inline uint xenos_rov_msaa_sample_count(uint msaa) {
 }
 
 // Exact 32-bit word index into the 10 MiB raw eDRAM buffer (byte_offset = word_index * 4).
-// Matches xmetal::gpu::EdramSampleOffsetBytes bit-for-bit across 1x/2x/4x MSAA, 32/64bpp,
+// Matches xello::gpu::EdramSampleOffsetBytes bit-for-bit across 1x/2x/4x MSAA, 32/64bpp,
 // and exact Xenos depth column swap (sample columns 0..39 <-> 40..79).
 // Uses compile-time-constant `/ 20u` (single UMULHI) + bitshifts (zero dynamic integer divides).
 inline uint xenos_rov_sample_word_index(uint edram_base, uint pitch_tiles, uint px, uint py,

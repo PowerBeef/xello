@@ -1,16 +1,16 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/apu/auhal_audio_system.h"
+#include "xello/apu/auhal_audio_system.h"
 
-#include "xmetal/base/logging.h"
+#include "xello/base/logging.h"
 
 #include <algorithm>
 
-namespace xmetal::apu {
+namespace xello::apu {
 
 ApuCVars RegisterApuCVars() {
-  auto& reg = xmetal::base::CVarRegistry::Instance();
+  auto& reg = xello::base::CVarRegistry::Instance();
   ApuCVars vars{};
   vars.max_queued_frames = reg.Register<std::uint64_t>(
       "apu", "max_queued_frames", static_cast<std::uint64_t>(default_max_queued_frames),
@@ -31,7 +31,7 @@ AuhalAudioSystem::~AuhalAudioSystem() {
   Shutdown();
 }
 
-bool AuhalAudioSystem::Initialize(xmetal::memory::Memory* memory) {
+bool AuhalAudioSystem::Initialize(xello::memory::Memory* memory) {
   if (initialized_.load(std::memory_order_acquire)) {
     Shutdown();
   }
@@ -45,15 +45,15 @@ bool AuhalAudioSystem::Initialize(xmetal::memory::Memory* memory) {
 
   if (config_.respect_cvars) {
     if (cvars_.max_queued_frames.IsValid() &&
-        cvars_.max_queued_frames.Source() != xmetal::base::CVarSource::kDefault) {
+        cvars_.max_queued_frames.Source() != xello::base::CVarSource::kDefault) {
       effective_max_q = static_cast<std::uint32_t>(
           std::clamp<std::uint64_t>(cvars_.max_queued_frames.Get(), 1ULL, spsc_ring_max_capacity));
     }
     if (cvars_.force_stereo.IsValid() &&
-        cvars_.force_stereo.Source() != xmetal::base::CVarSource::kDefault) {
+        cvars_.force_stereo.Source() != xello::base::CVarSource::kDefault) {
       effective_force_stereo = cvars_.force_stereo.Get();
     }
-    if (cvars_.mute.IsValid() && cvars_.mute.Source() != xmetal::base::CVarSource::kDefault) {
+    if (cvars_.mute.IsValid() && cvars_.mute.Source() != xello::base::CVarSource::kDefault) {
       effective_mute = cvars_.mute.Get();
     }
   }
@@ -73,8 +73,8 @@ bool AuhalAudioSystem::Initialize(xmetal::memory::Memory* memory) {
   const bool drv_ok =
       config_.headless_mode ? driver_.StartHeadless(drv_cfg) : driver_.Start(drv_cfg);
   if (!drv_ok) {
-    XMETAL_LOG_ERROR(xmetal::base::LogCategory::kApu,
-                     "AuhalAudioSystem: failed to start AuhalDriver");
+    XELLO_LOG_ERROR(xello::base::LogCategory::kApu,
+                    "AuhalAudioSystem: failed to start AuhalDriver");
     Shutdown();
     return false;
   }
@@ -84,8 +84,8 @@ bool AuhalAudioSystem::Initialize(xmetal::memory::Memory* memory) {
   xma_cfg.enable_worker_thread = config_.enable_xma_worker;
   xma_cfg.worker_cadence_us = config_.xma_worker_cadence_us;
   if (!xma_decoder_.Initialize(memory_, xma_cfg)) {
-    XMETAL_LOG_ERROR(xmetal::base::LogCategory::kApu,
-                     "AuhalAudioSystem: failed to initialize XmaDecoder");
+    XELLO_LOG_ERROR(xello::base::LogCategory::kApu,
+                    "AuhalAudioSystem: failed to initialize XmaDecoder");
     Shutdown();
     return false;
   }
@@ -95,8 +95,8 @@ bool AuhalAudioSystem::Initialize(xmetal::memory::Memory* memory) {
   bridge_cfg.enable_pump_thread = config_.enable_pump_thread;
   bridge_cfg.frame_interval_us = config_.frame_interval_us;
   if (!xaudio_bridge_.Initialize(memory_, &ring_buffer_, &driver_, bridge_cfg)) {
-    XMETAL_LOG_ERROR(xmetal::base::LogCategory::kApu,
-                     "AuhalAudioSystem: failed to initialize XAudioBridge");
+    XELLO_LOG_ERROR(xello::base::LogCategory::kApu,
+                    "AuhalAudioSystem: failed to initialize XAudioBridge");
     Shutdown();
     return false;
   }
@@ -167,15 +167,15 @@ void AuhalAudioSystem::SetSpeakerConfig(std::uint32_t speaker_config) noexcept {
 
 void AuhalAudioSystem::SyncFromCVars() noexcept {
   if (cvars_.max_queued_frames.IsValid() &&
-      cvars_.max_queued_frames.Source() != xmetal::base::CVarSource::kDefault) {
+      cvars_.max_queued_frames.Source() != xello::base::CVarSource::kDefault) {
     ring_buffer_.SetMaxQueuedFrames(static_cast<std::uint32_t>(
         std::clamp<std::uint64_t>(cvars_.max_queued_frames.Get(), 1ULL, spsc_ring_max_capacity)));
   }
   if (cvars_.force_stereo.IsValid() &&
-      cvars_.force_stereo.Source() != xmetal::base::CVarSource::kDefault) {
+      cvars_.force_stereo.Source() != xello::base::CVarSource::kDefault) {
     driver_.SetForceStereo(cvars_.force_stereo.Get());
   }
-  if (cvars_.mute.IsValid() && cvars_.mute.Source() != xmetal::base::CVarSource::kDefault) {
+  if (cvars_.mute.IsValid() && cvars_.mute.Source() != xello::base::CVarSource::kDefault) {
     driver_.SetMuted(cvars_.mute.Get());
   }
 }
@@ -208,4 +208,4 @@ AudioTelemetry AuhalAudioSystem::CaptureTelemetry() const noexcept {
   };
 }
 
-}  // namespace xmetal::apu
+}  // namespace xello::apu

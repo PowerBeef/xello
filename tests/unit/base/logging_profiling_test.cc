@@ -1,8 +1,8 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/base/logging.h"
-#include "xmetal/base/profiling.h"
+#include "xello/base/logging.h"
+#include "xello/base/profiling.h"
 
 #include <catch2/catch_test_macros.hpp>
 #include <filesystem>
@@ -14,7 +14,7 @@
 
 TEST_CASE("Log categories, level parsing, os_log handles, and sinks work end-to-end",
           "[base][logging]") {
-  using namespace xmetal::base;
+  using namespace xello::base;
 
   // Verify all 9 canonical categories and cached os_log_t handles.
   CHECK(LogCategoryName(LogCategory::kBase) == "base");
@@ -71,7 +71,7 @@ TEST_CASE("Log categories, level parsing, os_log handles, and sinks work end-to-
 
   // File sink + custom ringbuffer sink + per-category filtering.
   const std::filesystem::path log_file =
-      std::filesystem::temp_directory_path() / "xmetal_base_logging_test.log";
+      std::filesystem::temp_directory_path() / "xello_base_logging_test.log";
   std::error_code ec;
   std::filesystem::remove(log_file, ec);
 
@@ -90,18 +90,18 @@ TEST_CASE("Log categories, level parsing, os_log handles, and sinks work end-to-
   CHECK(IsOsLogEnabled());
 
   // Trace/Debug filtered out at Info; Info/Warn/Error captured.
-  XMETAL_LOG_TRACE(LogCategory::kBase, "hidden_trace {}", 1);
-  XMETAL_LOG_DEBUG(LogCategory::kBase, "hidden_debug {}", 2);
-  XMETAL_LOG_INFO(LogCategory::kBase, "visible_info {}", 42);
-  XMETAL_LOG_WARN(LogCategory::kMemory, "visible_warn");
-  XMETAL_LOG_ERROR(LogCategory::kGpu, "visible_error 0x{:X}", 0xCAFEU);
+  XELLO_LOG_TRACE(LogCategory::kBase, "hidden_trace {}", 1);
+  XELLO_LOG_DEBUG(LogCategory::kBase, "hidden_debug {}", 2);
+  XELLO_LOG_INFO(LogCategory::kBase, "visible_info {}", 42);
+  XELLO_LOG_WARN(LogCategory::kMemory, "visible_warn");
+  XELLO_LOG_ERROR(LogCategory::kGpu, "visible_error 0x{:X}", 0xCAFEU);
 
   // Per-category override enables debug for kJit only.
   SetCategoryLogLevel(LogCategory::kJit, LogLevel::kDebug);
   CHECK(GetCategoryLogLevel(LogCategory::kJit) == LogLevel::kDebug);
   CHECK(GetCategoryLogLevel(LogCategory::kBase) == LogLevel::kInfo);
-  XMETAL_LOG_DEBUG(LogCategory::kJit, "jit_debug_ok");
-  XMETAL_LOG_DEBUG(LogCategory::kBase, "base_debug_still_filtered");
+  XELLO_LOG_DEBUG(LogCategory::kJit, "jit_debug_ok");
+  XELLO_LOG_DEBUG(LogCategory::kBase, "base_debug_still_filtered");
 
   SetOsLogEnabled(false);
   CHECK_FALSE(IsOsLogEnabled());
@@ -112,7 +112,7 @@ TEST_CASE("Log categories, level parsing, os_log handles, and sinks work end-to-
   SetLogLevel(LogLevel::kTrace);
   CHECK(GetLogLevel() == LogLevel::kTrace);
   CHECK(GetCategoryLogLevel(LogCategory::kVfs) == LogLevel::kTrace);
-  XMETAL_LOG_TRACE(LogCategory::kVfs, "trace_now_visible {}", 7);
+  XELLO_LOG_TRACE(LogCategory::kVfs, "trace_now_visible {}", 7);
 
   SetLogLevel(LogLevel::kOff);
   CHECK_FALSE(ShouldLog(LogCategory::kBase, LogLevel::kError));
@@ -153,9 +153,9 @@ TEST_CASE("Log categories, level parsing, os_log handles, and sinks work end-to-
   std::filesystem::remove(log_file, ec);
 }
 
-TEST_CASE("ScopedSignpost and XMETAL_SIGNPOST_SCOPE manage RAII intervals safely",
+TEST_CASE("ScopedSignpost and XELLO_SIGNPOST_SCOPE manage RAII intervals safely",
           "[base][profiling]") {
-  using namespace xmetal::base;
+  using namespace xello::base;
 
   SetSignpostsEnabled(false);
   CHECK_FALSE(AreSignpostsEnabled());
@@ -163,8 +163,8 @@ TEST_CASE("ScopedSignpost and XMETAL_SIGNPOST_SCOPE manage RAII intervals safely
     ScopedSignpost disabled_scope(LogCategory::kBase, "DisabledScope");
     CHECK_FALSE(disabled_scope.IsActive());
     CHECK(disabled_scope.Id() == OS_SIGNPOST_ID_NULL);
-    XMETAL_SIGNPOST_SCOPE(LogCategory::kBase, "DisabledLiteralScope");
-    XMETAL_SIGNPOST_EVENT(LogCategory::kBase, "DisabledLiteralEvent");
+    XELLO_SIGNPOST_SCOPE(LogCategory::kBase, "DisabledLiteralScope");
+    XELLO_SIGNPOST_EVENT(LogCategory::kBase, "DisabledLiteralEvent");
   }
 
   SetSignpostsEnabled(true);
@@ -197,8 +197,8 @@ TEST_CASE("ScopedSignpost and XMETAL_SIGNPOST_SCOPE manage RAII intervals safely
 
   // Macro literal-name scope and point-in-time events.
   {
-    XMETAL_SIGNPOST_SCOPE(LogCategory::kBase, "LiteralSignpostScope");
-    XMETAL_SIGNPOST_EVENT(LogCategory::kBase, "LiteralSignpostEventNoArgs");
-    XMETAL_SIGNPOST_EVENT(LogCategory::kBase, "LiteralSignpostEventFormatted", "count=%d", 7);
+    XELLO_SIGNPOST_SCOPE(LogCategory::kBase, "LiteralSignpostScope");
+    XELLO_SIGNPOST_EVENT(LogCategory::kBase, "LiteralSignpostEventNoArgs");
+    XELLO_SIGNPOST_EVENT(LogCategory::kBase, "LiteralSignpostEventFormatted", "count=%d", 7);
   }
 }

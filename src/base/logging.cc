@@ -1,7 +1,7 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/base/logging.h"
+#include "xello/base/logging.h"
 
 #include <algorithm>
 #include <array>
@@ -14,7 +14,7 @@
 #include <string>
 #include <vector>
 
-namespace xmetal::base {
+namespace xello::base {
 
 namespace {
 
@@ -361,4 +361,4 @@ bool AreSignpostsEnabled() noexcept {
   return State().signposts_enabled.load(std::memory_order_relaxed);
 }
 
-}  // namespace xmetal::base
+}  // namespace xello::base

@@ -1,15 +1,15 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/gpu/metal4/metalfx_presenter.h"
+#include "xello/gpu/metal4/metalfx_presenter.h"
 
 #include "metal4_internal.h"
 #include "presentation/present_types.h"
-#include "xmetal/base/cvar.h"
-#include "xmetal/base/logging.h"
-#include "xmetal/base/profiling.h"
-#include "xmetal/gpu/metal4/metal4_barrier_tracker.h"
-#include "xmetal/gpu/metal4/metal4_context.h"
+#include "xello/base/cvar.h"
+#include "xello/base/logging.h"
+#include "xello/base/profiling.h"
+#include "xello/gpu/metal4/metal4_barrier_tracker.h"
+#include "xello/gpu/metal4/metal4_context.h"
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -32,16 +32,16 @@
 #include <unordered_map>
 #include <vector>
 
-namespace xmetal::gpu::metal4 {
+namespace xello::gpu::metal4 {
 
 namespace {
 
 constexpr std::uint32_t k_max_metalfx_dim = 16384U;
 
 // Embedded MSL 4.1 fallback mirroring shaders/presentation/present_blit.metal so headless tests
-// work even if invoked from a working directory without XMETAL_SHADERS_DIR or XMetalShaders.
+// work even if invoked from a working directory without XELLO_SHADERS_DIR or XelloShaders.
 // clang-format off
-constexpr std::string_view kEmbeddedPresentBlitMsl = R"XMETAL_MSL(
+constexpr std::string_view kEmbeddedPresentBlitMsl = R"XELLO_MSL(
 #include <metal_stdlib>
 using namespace metal;
 
@@ -266,7 +266,7 @@ kernel void present_research_optical_flow_stub(
   }
   out_motion.write(half4(half(vx), half(vy), half(0.0h), half(1.0h)), gid);
 }
-)XMETAL_MSL";
+)XELLO_MSL";
 // clang-format on
 
 [[nodiscard]] MTLPixelFormat ToMtlPixelFormat(PresentPixelFormat fmt) noexcept {
@@ -427,7 +427,7 @@ bool SetError(std::string* out, std::string_view msg) {
                                                           NSArray<id<MTLAllocation>>* allocations,
                                                           std::string* error_out) {
   MTLResidencySetDescriptor* rs_desc = [[MTLResidencySetDescriptor alloc] init];
-  rs_desc.label = @"XMetal-MetalFX-LocalResidency";
+  rs_desc.label = @"Xello-MetalFX-LocalResidency";
   rs_desc.initialCapacity = std::max<NSUInteger>(allocations.count, 4U);
   NSError* err = nil;
   id<MTLResidencySet> set = [device newResidencySetWithDescriptor:rs_desc error:&err];
@@ -499,7 +499,7 @@ bool SetError(std::string* out, std::string_view msg) {
 // =============================================================================
 
 void RegisterMetalFxCVars() {
-  auto& reg = xmetal::base::CVarRegistry::Instance();
+  auto& reg = xello::base::CVarRegistry::Instance();
   (void)reg.Register<std::string>(
       "gpu", "upscaler", std::string("spatial"),
       "MetalFX 4.1 upscaler mode: \"spatial\" (default), \"temporal\", or \"none\"");
@@ -515,7 +515,7 @@ void RegisterMetalFxCVars() {
 
 MetalFxCVarSettings GetMetalFxCVarSettings() {
   RegisterMetalFxCVars();
-  auto& reg = xmetal::base::CVarRegistry::Instance();
+  auto& reg = xello::base::CVarRegistry::Instance();
   MetalFxCVarSettings out{};
   if (auto v = reg.Get<std::string>("gpu.upscaler")) {
     out.upscaler = std::move(*v);
@@ -816,7 +816,7 @@ struct MetalFxPresenter::Impl {
     }
 
     MTL4RenderPipelineDescriptor* pso_desc = [[MTL4RenderPipelineDescriptor alloc] init];
-    pso_desc.label = @"XMetal-PresentEDR-PSO";
+    pso_desc.label = @"Xello-PresentEDR-PSO";
 
     MTL4LibraryFunctionDescriptor* vs_fn = [[MTL4LibraryFunctionDescriptor alloc] init];
     vs_fn.library = present_library;
@@ -854,7 +854,7 @@ struct MetalFxPresenter::Impl {
     if (sync_enc == nil) {
       return;
     }
-    sync_enc.label = @"XMetal-MetalFX-PreSync";
+    sync_enc.label = @"Xello-MetalFX-PreSync";
     if (barrier_tracker != nullptr) {
       barrier_tracker->BeginEncoder(EncoderDomain::kCompute);
       const BarrierRecord rec = barrier_tracker->PlanReadBarrier(
@@ -894,8 +894,8 @@ bool MetalFxPresenter::Initialize(Metal4Context* context, const MetalFxPresenter
   }
   if (context == nullptr || !context->IsInitialized() || context->impl() == nil ||
       context->impl()->device == nil) {
-    XMETAL_LOG_ERROR(xmetal::base::LogCategory::kGpu,
-                     "MetalFxPresenter::Initialize requires an initialized Metal4Context");
+    XELLO_LOG_ERROR(xello::base::LogCategory::kGpu,
+                    "MetalFxPresenter::Initialize requires an initialized Metal4Context");
     return false;
   }
 
@@ -933,13 +933,13 @@ bool MetalFxPresenter::Initialize(Metal4Context* context, const MetalFxPresenter
 
     // 1. Create dedicated MTL4Compiler for MetalFX 4.1 scalers & presentation shaders.
     MTL4CompilerDescriptor* comp_desc = [[MTL4CompilerDescriptor alloc] init];
-    comp_desc.label = @"XMetal-MetalFX-MTL4Compiler";
+    comp_desc.label = @"Xello-MetalFX-MTL4Compiler";
     NSError* comp_err = nil;
     impl_->compiler = [impl_->device newCompilerWithDescriptor:comp_desc error:&comp_err];
     if (impl_->compiler == nil) {
-      XMETAL_LOG_ERROR(xmetal::base::LogCategory::kGpu,
-                       "MetalFxPresenter: failed to create MTL4Compiler: {}",
-                       comp_err != nil ? comp_err.localizedDescription.UTF8String : "unknown");
+      XELLO_LOG_ERROR(xello::base::LogCategory::kGpu,
+                      "MetalFxPresenter: failed to create MTL4Compiler: {}",
+                      comp_err != nil ? comp_err.localizedDescription.UTF8String : "unknown");
       Shutdown();
       return false;
     }
@@ -947,7 +947,7 @@ bool MetalFxPresenter::Initialize(Metal4Context* context, const MetalFxPresenter
     // 2. Create MTLFence for untracked Metal 4 <-> MetalFX resource synchronization.
     impl_->metalfx_fence = [impl_->device newFence];
     if (impl_->metalfx_fence != nil) {
-      impl_->metalfx_fence.label = @"XMetal-MetalFX-Fence";
+      impl_->metalfx_fence.label = @"Xello-MetalFX-Fence";
     }
 
     // 3. Load presentation shader library (bundled metallib -> on-disk .metal -> embedded MSL).
@@ -963,7 +963,7 @@ bool MetalFxPresenter::Initialize(Metal4Context* context, const MetalFxPresenter
         impl_->device, impl_->compiler, "presentation/present_blit.metal", required_fns, &lib_err);
     if (impl_->present_library == nil) {
       MTL4LibraryDescriptor* lib_desc = [[MTL4LibraryDescriptor alloc] init];
-      lib_desc.name = @"XMetal-PresentBlit-Embedded";
+      lib_desc.name = @"Xello-PresentBlit-Embedded";
       lib_desc.source = [[NSString alloc] initWithBytes:kEmbeddedPresentBlitMsl.data()
                                                  length:kEmbeddedPresentBlitMsl.size()
                                                encoding:NSUTF8StringEncoding];
@@ -971,9 +971,9 @@ bool MetalFxPresenter::Initialize(Metal4Context* context, const MetalFxPresenter
       NSError* emb_err = nil;
       impl_->present_library = [impl_->compiler newLibraryWithDescriptor:lib_desc error:&emb_err];
       if (impl_->present_library == nil) {
-        XMETAL_LOG_ERROR(xmetal::base::LogCategory::kGpu,
-                         "MetalFxPresenter: failed to compile presentation shaders: {}",
-                         emb_err != nil ? emb_err.localizedDescription.UTF8String : lib_err);
+        XELLO_LOG_ERROR(xello::base::LogCategory::kGpu,
+                        "MetalFxPresenter: failed to compile presentation shaders: {}",
+                        emb_err != nil ? emb_err.localizedDescription.UTF8String : lib_err);
         Shutdown();
         return false;
       }
@@ -990,8 +990,8 @@ bool MetalFxPresenter::Initialize(Metal4Context* context, const MetalFxPresenter
     impl_->present_fs_table = [impl_->device newArgumentTableWithDescriptor:tbl_desc
                                                                       error:&tbl_err];
     if (impl_->present_vs_table == nil || impl_->present_fs_table == nil) {
-      XMETAL_LOG_ERROR(xmetal::base::LogCategory::kGpu,
-                       "MetalFxPresenter: failed to allocate MTL4ArgumentTables");
+      XELLO_LOG_ERROR(xello::base::LogCategory::kGpu,
+                      "MetalFxPresenter: failed to allocate MTL4ArgumentTables");
       Shutdown();
       return false;
     }
@@ -1010,7 +1010,7 @@ bool MetalFxPresenter::Initialize(Metal4Context* context, const MetalFxPresenter
                                    options:(MTLResourceStorageModeShared |
                                             MTLResourceHazardTrackingModeUntracked)];
     if (impl_->present_params_buf != nil) {
-      impl_->present_params_buf.label = @"XMetal-PresentBlitParams";
+      impl_->present_params_buf.label = @"Xello-PresentBlitParams";
       impl_->present_params_resident =
           context->impl()->AddResidentAllocation(impl_->present_params_buf);
     }
@@ -1018,18 +1018,18 @@ bool MetalFxPresenter::Initialize(Metal4Context* context, const MetalFxPresenter
     impl_->bench_allocator = [impl_->device newCommandAllocator];
     impl_->bench_cmd_buf = [impl_->device newCommandBuffer];
     if (impl_->bench_cmd_buf != nil) {
-      impl_->bench_cmd_buf.label = @"XMetal-MetalFX-VerifyCB";
+      impl_->bench_cmd_buf.label = @"Xello-MetalFX-VerifyCB";
     }
 
     impl_->initialized = true;
-    XMETAL_LOG_INFO(xmetal::base::LogCategory::kGpu,
-                    "MetalFxPresenter initialized (spatial={}, temporal={}, interp={}, "
-                    "apple10_neural={}, fp8_fp4_tensors={})",
-                    impl_->capabilities.supports_spatial_mtl4fx,
-                    impl_->capabilities.supports_temporal_mtl4fx,
-                    impl_->capabilities.supports_frame_interpolator_mtl4fx,
-                    impl_->capabilities.supports_neural_accelerators,
-                    impl_->capabilities.supports_fp8_fp4_tensors);
+    XELLO_LOG_INFO(xello::base::LogCategory::kGpu,
+                   "MetalFxPresenter initialized (spatial={}, temporal={}, interp={}, "
+                   "apple10_neural={}, fp8_fp4_tensors={})",
+                   impl_->capabilities.supports_spatial_mtl4fx,
+                   impl_->capabilities.supports_temporal_mtl4fx,
+                   impl_->capabilities.supports_frame_interpolator_mtl4fx,
+                   impl_->capabilities.supports_neural_accelerators,
+                   impl_->capabilities.supports_fp8_fp4_tensors);
   }
   return true;
 }
@@ -1564,7 +1564,7 @@ bool MetalFxPresenter::EncodePresentBlit(void* mtl4_command_buffer, void* src_co
     if (enc == nil) {
       return SetError(error_out, "renderCommandEncoderWithDescriptor returned nil");
     }
-    enc.label = @"XMetal-PresentEDR-Blit";
+    enc.label = @"Xello-PresentEDR-Blit";
 
     if (impl_->fence_primed_by_metalfx && impl_->metalfx_fence != nil) {
       [enc waitForFence:impl_->metalfx_fence beforeEncoderStages:MTLStageFragment];
@@ -2629,4 +2629,4 @@ MetalFxVerifyResult MetalFxPresenter::VerifyEdrPresentBlit(float peak_input_valu
   return res;
 }
 
-}  // namespace xmetal::gpu::metal4
+}  // namespace xello::gpu::metal4

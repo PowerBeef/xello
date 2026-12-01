@@ -1,43 +1,43 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/runtime/emulator.h"
+#include "xello/runtime/emulator.h"
 
-#include "xmetal/apu/audio_system.h"
-#include "xmetal/apu/auhal_audio_system.h"
-#include "xmetal/base/cvar.h"
-#include "xmetal/base/logging.h"
-#include "xmetal/base/profiling.h"
-#include "xmetal/base/version.h"
-#include "xmetal/cpu/a64/a64_backend.h"
-#include "xmetal/cpu/a64/module_info.h"
-#include "xmetal/cpu/aot/aot_cache_manager.h"
-#include "xmetal/cpu/aot/aot_format.h"
-#include "xmetal/cpu/aot/module_info.h"
-#include "xmetal/cpu/hir/module_info.h"
-#include "xmetal/cpu/ppc/module_info.h"
-#include "xmetal/gpu/common/graphics_system.h"
-#include "xmetal/gpu/metal4/display_link.h"
-#include "xmetal/gpu/metal4/metal4_graphics_system.h"
-#include "xmetal/gpu/metal4/metalfx_presenter.h"
-#include "xmetal/gpu/metal4/pipeline_cache.h"
-#include "xmetal/gpu/ucode/module_info.h"
-#include "xmetal/hid/gamepad_mapping.h"
-#include "xmetal/hid/input_system.h"
-#include "xmetal/hid/mac_input_system.h"
-#include "xmetal/kernel/export_resolver.h"
-#include "xmetal/kernel/hle_abi.h"
-#include "xmetal/kernel/kernel_state.h"
-#include "xmetal/kernel/module_info.h"
-#include "xmetal/kernel/xam.h"
-#include "xmetal/kernel/xbdm.h"
-#include "xmetal/kernel/xboxkrnl.h"
-#include "xmetal/kernel/xex_headers.h"
-#include "xmetal/kernel/xex_module.h"
-#include "xmetal/kernel/xthread.h"
-#include "xmetal/memory/module_info.h"
-#include "xmetal/vfs/module_info.h"
-#include "xmetal/vfs/virtual_file_system.h"
+#include "xello/apu/audio_system.h"
+#include "xello/apu/auhal_audio_system.h"
+#include "xello/base/cvar.h"
+#include "xello/base/logging.h"
+#include "xello/base/profiling.h"
+#include "xello/base/version.h"
+#include "xello/cpu/a64/a64_backend.h"
+#include "xello/cpu/a64/module_info.h"
+#include "xello/cpu/aot/aot_cache_manager.h"
+#include "xello/cpu/aot/aot_format.h"
+#include "xello/cpu/aot/module_info.h"
+#include "xello/cpu/hir/module_info.h"
+#include "xello/cpu/ppc/module_info.h"
+#include "xello/gpu/common/graphics_system.h"
+#include "xello/gpu/metal4/display_link.h"
+#include "xello/gpu/metal4/metal4_graphics_system.h"
+#include "xello/gpu/metal4/metalfx_presenter.h"
+#include "xello/gpu/metal4/pipeline_cache.h"
+#include "xello/gpu/ucode/module_info.h"
+#include "xello/hid/gamepad_mapping.h"
+#include "xello/hid/input_system.h"
+#include "xello/hid/mac_input_system.h"
+#include "xello/kernel/export_resolver.h"
+#include "xello/kernel/hle_abi.h"
+#include "xello/kernel/kernel_state.h"
+#include "xello/kernel/module_info.h"
+#include "xello/kernel/xam.h"
+#include "xello/kernel/xbdm.h"
+#include "xello/kernel/xboxkrnl.h"
+#include "xello/kernel/xex_headers.h"
+#include "xello/kernel/xex_module.h"
+#include "xello/kernel/xthread.h"
+#include "xello/memory/module_info.h"
+#include "xello/vfs/module_info.h"
+#include "xello/vfs/virtual_file_system.h"
 
 #include <algorithm>
 #include <array>
@@ -49,7 +49,7 @@
 #include <utility>
 #include <vector>
 
-namespace xmetal::runtime {
+namespace xello::runtime {
 
 namespace {
 
@@ -145,7 +145,7 @@ Emulator::~Emulator() {
 }
 
 bool Emulator::Initialize(const EmulatorConfig& config) {
-  XMETAL_SIGNPOST_SCOPE(base::LogCategory::kRuntime, "emulator_initialize");
+  XELLO_SIGNPOST_SCOPE(base::LogCategory::kRuntime, "emulator_initialize");
 
   if (initialized_.load(std::memory_order_acquire)) {
     Shutdown();
@@ -179,7 +179,7 @@ bool Emulator::Initialize(const EmulatorConfig& config) {
   // 1. Initialize 512 MiB UMA guest memory + 4 GiB VA layout.
   memory_ = std::make_unique<memory::Memory>();
   if (!memory_->Initialize(config_.memory_config)) {
-    XMETAL_LOG_ERROR(base::LogCategory::kRuntime, "Emulator failed to initialize Memory");
+    XELLO_LOG_ERROR(base::LogCategory::kRuntime, "Emulator failed to initialize Memory");
     Shutdown();
     return false;
   }
@@ -194,7 +194,7 @@ bool Emulator::Initialize(const EmulatorConfig& config) {
   a64_cfg.run_hir_passes_if_needed = true;
   a64_cfg.use_hardware_trap_instruction = false;
   if (!a64_backend_->Initialize(memory_.get(), a64_cfg)) {
-    XMETAL_LOG_ERROR(base::LogCategory::kRuntime, "Emulator failed to initialize A64Backend");
+    XELLO_LOG_ERROR(base::LogCategory::kRuntime, "Emulator failed to initialize A64Backend");
     Shutdown();
     return false;
   }
@@ -208,13 +208,13 @@ bool Emulator::Initialize(const EmulatorConfig& config) {
     aot_cfg.cache_dir = config_.aot_cache_dir;
   }
   if (!aot_cache_.Initialize(a64_backend_.get(), aot_cfg)) {
-    XMETAL_LOG_WARN(base::LogCategory::kRuntime,
-                    "Emulator failed to initialize AotCacheManager; continuing with Tier-1 JIT");
+    XELLO_LOG_WARN(base::LogCategory::kRuntime,
+                   "Emulator failed to initialize AotCacheManager; continuing with Tier-1 JIT");
   }
 
   a64_backend_->SetTrapHandler([](cpu::ppc::PPCContext* /*ctx*/, std::uint32_t trap_code) {
-    XMETAL_LOG_WARN(base::LogCategory::kKernel,
-                    "Guest PPC trap instruction executed (word=0x{:08X})", trap_code);
+    XELLO_LOG_WARN(base::LogCategory::kKernel,
+                   "Guest PPC trap instruction executed (word=0x{:08X})", trap_code);
     if (kernel::XThread* cur = kernel::XThread::GetCurrentThread(); cur != nullptr) {
       cur->Terminate(kernel::x_status_unsuccessful);
     }
@@ -224,9 +224,9 @@ bool Emulator::Initialize(const EmulatorConfig& config) {
   if (config_.gpu_backend == GpuBackendKind::kMetal4) {
     const auto caps = gpu::metal4::ProbeMetal4Capabilities();
     if (!caps.has_device) {
-      XMETAL_LOG_WARN(base::LogCategory::kRuntime,
-                      "No Metal GPU device available in current environment; falling back to "
-                      "NullGraphicsSystem");
+      XELLO_LOG_WARN(base::LogCategory::kRuntime,
+                     "No Metal GPU device available in current environment; falling back to "
+                     "NullGraphicsSystem");
       gpu::NullGraphicsConfig gpu_cfg{};
       gpu_cfg.enable_vblank_thread = config_.enable_vblank_thread;
       graphics_system_ = std::make_unique<gpu::NullGraphicsSystem>(gpu_cfg);
@@ -251,7 +251,7 @@ bool Emulator::Initialize(const EmulatorConfig& config) {
     graphics_system_ = std::make_unique<gpu::NullGraphicsSystem>(gpu_cfg);
   }
   if (!graphics_system_->Initialize(memory_.get())) {
-    XMETAL_LOG_ERROR(base::LogCategory::kRuntime, "Emulator failed to initialize IGraphicsSystem");
+    XELLO_LOG_ERROR(base::LogCategory::kRuntime, "Emulator failed to initialize IGraphicsSystem");
     Shutdown();
     return false;
   }
@@ -267,7 +267,7 @@ bool Emulator::Initialize(const EmulatorConfig& config) {
     audio_system_ = std::make_unique<apu::NullAudioSystem>(audio_cfg);
   }
   if (!audio_system_->Initialize(memory_.get())) {
-    XMETAL_LOG_ERROR(base::LogCategory::kRuntime, "Emulator failed to initialize IAudioSystem");
+    XELLO_LOG_ERROR(base::LogCategory::kRuntime, "Emulator failed to initialize IAudioSystem");
     Shutdown();
     return false;
   }
@@ -280,7 +280,7 @@ bool Emulator::Initialize(const EmulatorConfig& config) {
     input_system_ = std::make_unique<hid::NullInputSystem>();
   }
   if (!input_system_->Initialize()) {
-    XMETAL_LOG_ERROR(base::LogCategory::kRuntime, "Emulator failed to initialize IInputSystem");
+    XELLO_LOG_ERROR(base::LogCategory::kRuntime, "Emulator failed to initialize IInputSystem");
     Shutdown();
     return false;
   }
@@ -297,7 +297,7 @@ bool Emulator::Initialize(const EmulatorConfig& config) {
   kcfg.register_default_metadata = true;
   kcfg.install_default_resolve_callback = true;
   if (!kernel_state_->Initialize(kcfg)) {
-    XMETAL_LOG_ERROR(base::LogCategory::kRuntime, "Emulator failed to initialize KernelState");
+    XELLO_LOG_ERROR(base::LogCategory::kRuntime, "Emulator failed to initialize KernelState");
     Shutdown();
     return false;
   }
@@ -350,9 +350,9 @@ bool Emulator::Initialize(const EmulatorConfig& config) {
     std::error_code ec;
     if (fs::is_directory(config_.patches_dir, ec)) {
       const PatchDirectoryLoadResult patch_load = patcher_.LoadDirectory(config_.patches_dir);
-      XMETAL_LOG_INFO(base::LogCategory::kRuntime, "Loaded {} patch(es) from {} file(s) in '{}'",
-                      patch_load.patches_loaded, patch_load.files_loaded,
-                      config_.patches_dir.string());
+      XELLO_LOG_INFO(base::LogCategory::kRuntime, "Loaded {} patch(es) from {} file(s) in '{}'",
+                     patch_load.patches_loaded, patch_load.files_loaded,
+                     config_.patches_dir.string());
     }
   }
 
@@ -361,7 +361,7 @@ bool Emulator::Initialize(const EmulatorConfig& config) {
 }
 
 void Emulator::Shutdown() {
-  XMETAL_SIGNPOST_SCOPE(base::LogCategory::kRuntime, "emulator_shutdown");
+  XELLO_SIGNPOST_SCOPE(base::LogCategory::kRuntime, "emulator_shutdown");
 
   const bool has_any_subsystem = initialized_.load(std::memory_order_acquire) ||
                                  kernel_state_ != nullptr || audio_system_ != nullptr ||
@@ -375,7 +375,7 @@ void Emulator::Shutdown() {
   // Deterministic strict reverse-order teardown guaranteeing 0 leaked threads/handles/objects:
   // KernelState (joins all guest/timer/DPC threads & resets ObjectTable/XamState)
   // -> xboxkrnl host state cleanup -> Audio -> Graphics (flushes MTL4Archive & detaches
-  // DisplayLink) -> Input -> AotCacheManager (joins Efficiency-core worker & flushes .xmaot)
+  // DisplayLink) -> Input -> AotCacheManager (joins Efficiency-core worker & flushes .xlaot)
   // -> A64Backend -> VFS -> Memory.
   if (kernel_state_ != nullptr) {
     kernel::xam::ShutdownXam(*kernel_state_);
@@ -489,7 +489,7 @@ void Emulator::UpdateLoadedImageKernelVariables(const kernel::XexModule& mod) {
 }
 
 BootReport Emulator::LaunchTitle(const std::filesystem::path& path, std::uint32_t run_timeout_ms) {
-  XMETAL_SIGNPOST_SCOPE(base::LogCategory::kRuntime, "emulator_launch_title");
+  XELLO_SIGNPOST_SCOPE(base::LogCategory::kRuntime, "emulator_launch_title");
 
   BootReport report{};
   report.title_path = path.string();
@@ -566,7 +566,7 @@ BootReport Emulator::LaunchTitle(const std::filesystem::path& path, std::uint32_
 BootReport Emulator::LaunchXexBuffer(std::string_view module_name,
                                      std::span<const std::byte> xex_bytes,
                                      std::uint32_t run_timeout_ms) {
-  XMETAL_SIGNPOST_SCOPE(base::LogCategory::kRuntime, "emulator_launch_xex_buffer");
+  XELLO_SIGNPOST_SCOPE(base::LogCategory::kRuntime, "emulator_launch_xex_buffer");
 
   BootReport report{};
   report.title_path = std::string(module_name);
@@ -640,8 +640,8 @@ BootReport Emulator::ExecuteLoadedTitle(kernel::XexModule* primary_module, std::
         TitleProfile::LoadForTitle(config_.profiles_dir, primary_module->title_id());
     if (prof.ok) {
       (void)prof.profile.ApplyTo(base::CVarRegistry::Instance());
-      XMETAL_LOG_INFO(base::LogCategory::kRuntime, "Applied TitleProfile '{}' ({:08X})",
-                      prof.profile.title_name, primary_module->title_id());
+      XELLO_LOG_INFO(base::LogCategory::kRuntime, "Applied TitleProfile '{}' ({:08X})",
+                     prof.profile.title_name, primary_module->title_id());
     }
   }
 
@@ -713,7 +713,7 @@ BootReport Emulator::ExecuteLoadedTitle(kernel::XexModule* primary_module, std::
   main_params.start_address = primary_module->entry_point();
   main_params.start_param = 0U;
   main_params.hardware_thread = 0U;
-  main_params.name = "xmetal-main";
+  main_params.name = "xello-main";
 
   auto main_thread =
       kernel::MakeObject<kernel::XThread>(kernel_state_.get(), std::move(main_params));
@@ -1061,7 +1061,7 @@ std::size_t Emulator::LinkedModuleCount() noexcept {
 }
 
 std::string_view ModuleName() noexcept {
-  return "xmetal-runtime";
+  return "xello-runtime";
 }
 
-}  // namespace xmetal::runtime
+}  // namespace xello::runtime

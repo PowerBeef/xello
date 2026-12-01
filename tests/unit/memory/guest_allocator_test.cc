@@ -1,9 +1,9 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/memory/guest_allocator.h"
+#include "xello/memory/guest_allocator.h"
 
-#include "xmetal/memory/memory.h"
+#include "xello/memory/memory.h"
 
 #include <algorithm>
 #include <array>
@@ -17,15 +17,15 @@
 
 TEST_CASE("GuestAllocator TLSF handles alignments, Memory integration, and 10k-op random stress",
           "[memory][tlsf]") {
-  xmetal::memory::Memory mem;
+  xello::memory::Memory mem;
   REQUIRE(mem.Initialize());
 
   constexpr std::uint32_t kPoolSize = 4U * 1024U * 1024U;  // 4 MiB guest shim heap
   const std::uint32_t pool_base =
-      mem.AllocateVirtual(kPoolSize, 0x10000U, xmetal::memory::PageAccess::kReadWrite);
+      mem.AllocateVirtual(kPoolSize, 0x10000U, xello::memory::PageAccess::kReadWrite);
   REQUIRE(pool_base != 0U);
 
-  xmetal::memory::GuestAllocator allocator;
+  xello::memory::GuestAllocator allocator;
   REQUIRE(allocator.Initialize(mem, pool_base, kPoolSize));
   CHECK(allocator.IsInitialized());
   CHECK(allocator.GuestBase() == pool_base);
@@ -133,7 +133,7 @@ TEST_CASE("GuestAllocator handles misaligned host base and concurrent threads sa
   // Intentionally pass an unaligned host pointer (+16 bytes from 4 KiB boundary) with a 4 KiB
   // aligned guest base to exercise the misaligned-base alignment fallback.
   alignas(4096) std::vector<std::uint8_t> backing(1024U * 1024U + 64U, 0U);
-  xmetal::memory::GuestAllocator allocator;
+  xello::memory::GuestAllocator allocator;
   REQUIRE(allocator.Initialize(0x88000000U, backing.data() + 16U, 1024U * 1024U));
 
   const std::uint32_t aligned_4k = allocator.Allocate(512U, 4096U);
@@ -183,7 +183,7 @@ TEST_CASE("GuestAllocator handles misaligned host base and concurrent threads sa
 TEST_CASE("GuestAllocator edge, error, exhaustion, physical dirty, and reinit paths",
           "[memory][tlsf]") {
   // 1. Uninitialized state.
-  xmetal::memory::GuestAllocator alloc;
+  xello::memory::GuestAllocator alloc;
   CHECK(!alloc.IsInitialized());
   CHECK(!alloc.CheckIntegrity());
   CHECK(alloc.Allocate(64U, 16U) == 0U);
@@ -191,7 +191,7 @@ TEST_CASE("GuestAllocator edge, error, exhaustion, physical dirty, and reinit pa
   CHECK(alloc.UsedBytes() == 0U);
   CHECK(alloc.PeakBytes() == 0U);
   CHECK(alloc.AllocationCount() == 0U);
-  CHECK(alloc.MetadataBytes() >= sizeof(xmetal::memory::GuestAllocator));
+  CHECK(alloc.MetadataBytes() >= sizeof(xello::memory::GuestAllocator));
 
   // 2. Initialize failure cases.
   alignas(16) std::array<std::uint8_t, 4096> small_buf{};
@@ -201,7 +201,7 @@ TEST_CASE("GuestAllocator edge, error, exhaustion, physical dirty, and reinit pa
   // Unaligned host pointer with tiny size where lead_pad leaves insufficient pool bytes.
   CHECK(!alloc.Initialize(0x80000000U, small_buf.data() + 3U, 40U));
 
-  xmetal::memory::Memory uninit_mem;
+  xello::memory::Memory uninit_mem;
   CHECK(!alloc.Initialize(uninit_mem, 0x80000000U, 4096U));
 
   // Unaligned host pointer (+3 bytes) with adequate pool size aligns up cleanly.
@@ -209,7 +209,7 @@ TEST_CASE("GuestAllocator edge, error, exhaustion, physical dirty, and reinit pa
   CHECK(alloc.IsInitialized());
   CHECK(alloc.GuestBase() > 0x80000000U);
   CHECK(alloc.PoolSize() > 0U);
-  CHECK(alloc.MetadataBytes() > sizeof(xmetal::memory::GuestAllocator));
+  CHECK(alloc.MetadataBytes() > sizeof(xello::memory::GuestAllocator));
 
   // Invalid Allocate arguments (size == 0, non-power-of-two alignment, alignment == 0).
   CHECK(alloc.Allocate(0U, 16U) == 0U);
@@ -240,14 +240,14 @@ TEST_CASE("GuestAllocator edge, error, exhaustion, physical dirty, and reinit pa
   CHECK(alloc.CheckIntegrity());
 
   // 3. Re-initialize over a physical mirror inside Memory and verify dirty tracking.
-  xmetal::memory::Memory mem;
+  xello::memory::Memory mem;
   REQUIRE(mem.Initialize());
   CHECK(!alloc.Initialize(mem, 0xA0000000U, 0U));
   CHECK(!alloc.Initialize(mem, 0xFFFFF800U, 0x1000U));
 
   const std::uint32_t phys_pool =
-      mem.AllocatePhysical(0x10000U, 0x10000U, xmetal::memory::PageAccess::kReadWrite,
-                           xmetal::memory::PhysicalMirror::kMirror64K);
+      mem.AllocatePhysical(0x10000U, 0x10000U, xello::memory::PageAccess::kReadWrite,
+                           xello::memory::PhysicalMirror::kMirror64K);
   REQUIRE(phys_pool >= 0xA0000000U);
   REQUIRE(alloc.Initialize(mem, phys_pool, 0x10000U));  // Re-init destroys previous TLSF cleanly!
 
@@ -255,7 +255,7 @@ TEST_CASE("GuestAllocator edge, error, exhaustion, physical dirty, and reinit pa
   const std::uint32_t phys_blk = alloc.Allocate(256U, 64U);
   REQUIRE(phys_blk != 0U);
   CHECK((phys_blk % 64U) == 0U);
-  const std::uint32_t phys_addr = xmetal::memory::Memory::PhysicalMirrorToPhysical(phys_blk);
+  const std::uint32_t phys_addr = xello::memory::Memory::PhysicalMirrorToPhysical(phys_blk);
   CHECK(mem.dirty_tracker().HasDirtyPagesInRange(phys_addr, 256U));
 
   alloc.Free(phys_blk);

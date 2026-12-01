@@ -1,52 +1,52 @@
-# Copyright (c) 2026 X-Metal Contributors
+# Copyright (c) 2026 Xello Contributors
 # SPDX-License-Identifier: BSD-3-Clause
 #
-# X-Metal root CMake 4.5+ build graph:
+# Xello root CMake 4.5+ build graph:
 #   - 15 acyclic C++23 / Obj-C++23 static libraries (build/<preset>/lib/)
-#   - Pinned offline third_party/ submodules (isolated from xmetal-* warnings)
-#   - xmetal-cli headless CLI & xmetal-tests Catch2/CTest suite
+#   - Pinned offline third_party/ submodules (isolated from xello-* warnings)
+#   - xello-cli headless CLI & xello-tests Catch2/CTest suite
 
 cmake_minimum_required(VERSION 4.0)
 
 include(cmake/SetupAppleToolchain.cmake)
 
-project(XMetal
+project(Xello
   VERSION 0.1.0
   DESCRIPTION "Ground-up Xbox 360 emulator engineered natively for Apple Silicon, macOS 27, and Metal 4.1"
   LANGUAGES C CXX OBJC OBJCXX
 )
 
 if(NOT APPLE)
-  message(FATAL_ERROR "X-Metal targets macOS 27.0+ on Apple Silicon exclusively.")
+  message(FATAL_ERROR "Xello targets macOS 27.0+ on Apple Silicon exclusively.")
 endif()
 
 if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang")
   message(FATAL_ERROR
-    "X-Metal must be compiled with Apple Clang 21 (found ${CMAKE_CXX_COMPILER_ID}). "
+    "Xello must be compiled with Apple Clang 21 (found ${CMAKE_CXX_COMPILER_ID}). "
     "Use CMakePresets.json (macos-arm64-debug / profile / release).")
 endif()
 
-if(NOT DEFINED XMETAL_BUILD_CONFIG OR XMETAL_BUILD_CONFIG STREQUAL "")
+if(NOT DEFINED XELLO_BUILD_CONFIG OR XELLO_BUILD_CONFIG STREQUAL "")
   if(CMAKE_BUILD_TYPE STREQUAL "Debug")
-    set(XMETAL_BUILD_CONFIG "Debug" CACHE STRING "X-Metal build configuration label" FORCE)
+    set(XELLO_BUILD_CONFIG "Debug" CACHE STRING "Xello build configuration label" FORCE)
   elseif(CMAKE_BUILD_TYPE STREQUAL "RelWithDebInfo")
-    set(XMETAL_BUILD_CONFIG "Profile" CACHE STRING "X-Metal build configuration label" FORCE)
+    set(XELLO_BUILD_CONFIG "Profile" CACHE STRING "Xello build configuration label" FORCE)
   else()
-    set(XMETAL_BUILD_CONFIG "Release" CACHE STRING "X-Metal build configuration label" FORCE)
+    set(XELLO_BUILD_CONFIG "Release" CACHE STRING "Xello build configuration label" FORCE)
   endif()
 endif()
 
-option(XMETAL_BUILD_CLI "Build xmetal-cli headless executable" ON)
-option(XMETAL_BUILD_TESTS "Build xmetal-tests Catch2 unit test suite" ON)
+option(XELLO_BUILD_CLI "Build xello-cli headless executable" ON)
+option(XELLO_BUILD_TESTS "Build xello-tests Catch2 unit test suite" ON)
 
 set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
-include(cmake/XMetalTargets.cmake)
+include(cmake/XelloTargets.cmake)
 
 # ==============================================================================
-# Pinned third_party/ Submodules (strictly isolated from xmetal-* warning flags)
+# Pinned third_party/ Submodules (strictly isolated from xello-* warning flags)
 # ==============================================================================
 
 # 1. spdlog (MIT, static -> build/<preset>/lib/libspdlog.a)
@@ -154,8 +154,8 @@ set_target_properties(zarchive PROPERTIES
 
 # 7. libmspack (LGPL-2.1, SHARED -> build/<preset>/lib/libmspack.dylib)
 # Per ADR-1 & ADR-4, libmspack MUST be built strictly as a dynamic library with
-# @rpath/libmspack.dylib install name and embedded/signed in X-Metal.app/Contents/Frameworks/
-# (NEVER merged into libxmetal_core.a). Wrapped cleanly with zero upstream modifications.
+# @rpath/libmspack.dylib install name and embedded/signed in Xello.app/Contents/Frameworks/
+# (NEVER merged into libxello_core.a). Wrapped cleanly with zero upstream modifications.
 add_library(mspack SHARED
   third_party/libmspack/libmspack/mspack/system.c
   third_party/libmspack/libmspack/mspack/cabc.c
@@ -210,63 +210,63 @@ set_target_properties(mspack PROPERTIES
 # Per ADR-1 & ADR-4, minimal XMA1/XMA2/WMAPro FFmpeg MUST be built strictly as dynamic
 # libraries with @rpath/libavutil.dylib and @rpath/libavcodec.dylib install names, built
 # out-of-tree into build/ffmpeg-xma/<preset>/ (zero writes inside third_party/ffmpeg-xma/),
-# and embedded/signed in X-Metal.app/Contents/Frameworks/ (NEVER merged into libxmetal_core.a).
-string(TOLOWER "${XMETAL_BUILD_CONFIG}" _xmetal_cfg_lower)
-set(XMETAL_FFMPEG_PRESET "macos-arm64-${_xmetal_cfg_lower}")
-set(XMETAL_FFMPEG_BUILD_DIR "${CMAKE_CURRENT_SOURCE_DIR}/build/ffmpeg-xma/${XMETAL_FFMPEG_PRESET}")
-set(XMETAL_FFMPEG_INCLUDE_DIR "${XMETAL_FFMPEG_BUILD_DIR}/include")
-set(XMETAL_FFMPEG_AVUTIL_DYLIB "${CMAKE_BINARY_DIR}/lib/libavutil.dylib")
-set(XMETAL_FFMPEG_AVCODEC_DYLIB "${CMAKE_BINARY_DIR}/lib/libavcodec.dylib")
+# and embedded/signed in Xello.app/Contents/Frameworks/ (NEVER merged into libxello_core.a).
+string(TOLOWER "${XELLO_BUILD_CONFIG}" _xello_cfg_lower)
+set(XELLO_FFMPEG_PRESET "macos-arm64-${_xello_cfg_lower}")
+set(XELLO_FFMPEG_BUILD_DIR "${CMAKE_CURRENT_SOURCE_DIR}/build/ffmpeg-xma/${XELLO_FFMPEG_PRESET}")
+set(XELLO_FFMPEG_INCLUDE_DIR "${XELLO_FFMPEG_BUILD_DIR}/include")
+set(XELLO_FFMPEG_AVUTIL_DYLIB "${CMAKE_BINARY_DIR}/lib/libavutil.dylib")
+set(XELLO_FFMPEG_AVCODEC_DYLIB "${CMAKE_BINARY_DIR}/lib/libavcodec.dylib")
 
-file(MAKE_DIRECTORY "${XMETAL_FFMPEG_INCLUDE_DIR}")
+file(MAKE_DIRECTORY "${XELLO_FFMPEG_INCLUDE_DIR}")
 
 add_custom_command(
   OUTPUT
-    "${XMETAL_FFMPEG_AVUTIL_DYLIB}"
-    "${XMETAL_FFMPEG_AVCODEC_DYLIB}"
-    "${XMETAL_FFMPEG_INCLUDE_DIR}/libavcodec/avcodec.h"
-    "${XMETAL_FFMPEG_INCLUDE_DIR}/libavutil/avutil.h"
-    "${XMETAL_FFMPEG_INCLUDE_DIR}/libavutil/avconfig.h"
+    "${XELLO_FFMPEG_AVUTIL_DYLIB}"
+    "${XELLO_FFMPEG_AVCODEC_DYLIB}"
+    "${XELLO_FFMPEG_INCLUDE_DIR}/libavcodec/avcodec.h"
+    "${XELLO_FFMPEG_INCLUDE_DIR}/libavutil/avutil.h"
+    "${XELLO_FFMPEG_INCLUDE_DIR}/libavutil/avconfig.h"
   COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/scripts/build_ffmpeg_xma.sh"
-          "${XMETAL_FFMPEG_PRESET}"
+          "${XELLO_FFMPEG_PRESET}"
           "${CMAKE_BINARY_DIR}/lib"
   DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/scripts/build_ffmpeg_xma.sh"
     "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ffmpeg-xma/configure"
-  COMMENT "Building minimal LGPL-2.1 ffmpeg-xma shared libraries (${XMETAL_FFMPEG_PRESET})"
+  COMMENT "Building minimal LGPL-2.1 ffmpeg-xma shared libraries (${XELLO_FFMPEG_PRESET})"
   VERBATIM
 )
 
 add_custom_target(ffmpeg_xma_build
   DEPENDS
-    "${XMETAL_FFMPEG_AVUTIL_DYLIB}"
-    "${XMETAL_FFMPEG_AVCODEC_DYLIB}"
-    "${XMETAL_FFMPEG_INCLUDE_DIR}/libavcodec/avcodec.h"
-    "${XMETAL_FFMPEG_INCLUDE_DIR}/libavutil/avutil.h"
-    "${XMETAL_FFMPEG_INCLUDE_DIR}/libavutil/avconfig.h"
+    "${XELLO_FFMPEG_AVUTIL_DYLIB}"
+    "${XELLO_FFMPEG_AVCODEC_DYLIB}"
+    "${XELLO_FFMPEG_INCLUDE_DIR}/libavcodec/avcodec.h"
+    "${XELLO_FFMPEG_INCLUDE_DIR}/libavutil/avutil.h"
+    "${XELLO_FFMPEG_INCLUDE_DIR}/libavutil/avconfig.h"
 )
 
 add_library(ffmpeg_xma::avutil SHARED IMPORTED GLOBAL)
 set_target_properties(ffmpeg_xma::avutil PROPERTIES
-  IMPORTED_LOCATION "${XMETAL_FFMPEG_AVUTIL_DYLIB}"
+  IMPORTED_LOCATION "${XELLO_FFMPEG_AVUTIL_DYLIB}"
   IMPORTED_SONAME "@rpath/libavutil.dylib"
-  INTERFACE_INCLUDE_DIRECTORIES "${XMETAL_FFMPEG_INCLUDE_DIR}"
-  INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${XMETAL_FFMPEG_INCLUDE_DIR}"
+  INTERFACE_INCLUDE_DIRECTORIES "${XELLO_FFMPEG_INCLUDE_DIR}"
+  INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${XELLO_FFMPEG_INCLUDE_DIR}"
 )
 add_dependencies(ffmpeg_xma::avutil ffmpeg_xma_build)
 
 add_library(ffmpeg_xma::avcodec SHARED IMPORTED GLOBAL)
 set_target_properties(ffmpeg_xma::avcodec PROPERTIES
-  IMPORTED_LOCATION "${XMETAL_FFMPEG_AVCODEC_DYLIB}"
+  IMPORTED_LOCATION "${XELLO_FFMPEG_AVCODEC_DYLIB}"
   IMPORTED_SONAME "@rpath/libavcodec.dylib"
-  INTERFACE_INCLUDE_DIRECTORIES "${XMETAL_FFMPEG_INCLUDE_DIR}"
-  INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${XMETAL_FFMPEG_INCLUDE_DIR}"
+  INTERFACE_INCLUDE_DIRECTORIES "${XELLO_FFMPEG_INCLUDE_DIR}"
+  INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${XELLO_FFMPEG_INCLUDE_DIR}"
   INTERFACE_LINK_LIBRARIES "ffmpeg_xma::avutil"
 )
 add_dependencies(ffmpeg_xma::avcodec ffmpeg_xma_build)
 
-# 9. Catch2 v3 (BSL-1.0, test-only -> build/<preset>/test_lib/ so it never enters libxmetal_core.a)
-if(XMETAL_BUILD_TESTS)
+# 9. Catch2 v3 (BSL-1.0, test-only -> build/<preset>/test_lib/ so it never enters libxello_core.a)
+if(XELLO_BUILD_TESTS)
   set(CATCH_INSTALL_DOCS OFF CACHE BOOL "" FORCE)
   set(CATCH_INSTALL_EXTRAS OFF CACHE BOOL "" FORCE)
   set(CATCH_DEVELOPMENT_BUILD OFF CACHE BOOL "" FORCE)
@@ -277,32 +277,32 @@ if(XMETAL_BUILD_TESTS)
 endif()
 
 # ==============================================================================
-# 15 Core X-Metal Libraries (Strict Acyclic Topological DAG Order)
+# 15 Core Xello Libraries (Strict Acyclic Topological DAG Order)
 # ==============================================================================
-add_subdirectory(src/base)          # 1.  xmetal-base
-add_subdirectory(src/memory)        # 2.  xmetal-memory
-add_subdirectory(src/cpu/hir)       # 3.  xmetal-cpu-hir (xmetal-base ONLY)
-add_subdirectory(src/cpu/ppc)       # 4.  xmetal-cpu-ppc
-add_subdirectory(src/cpu/a64)       # 5.  xmetal-cpu-a64
-add_subdirectory(src/cpu/aot)       # 6.  xmetal-cpu-aot
-add_subdirectory(src/vfs)           # 7.  xmetal-vfs
-add_subdirectory(src/gpu/common)    # 8.  xmetal-gpu-common
-add_subdirectory(src/gpu/ucode)     # 9.  xmetal-gpu-ucode
-add_subdirectory(src/gpu/metal4)    # 10. xmetal-gpu-metal4
-add_subdirectory(src/apu)           # 11. xmetal-apu
-add_subdirectory(src/hid)           # 12. xmetal-hid
-add_subdirectory(src/kernel)        # 13. xmetal-kernel
-add_subdirectory(src/runtime)       # 14. xmetal-runtime
-add_subdirectory(src/bridge)        # 15. xmetal-bridge
+add_subdirectory(src/base)          # 1.  xello-base
+add_subdirectory(src/memory)        # 2.  xello-memory
+add_subdirectory(src/cpu/hir)       # 3.  xello-cpu-hir (xello-base ONLY)
+add_subdirectory(src/cpu/ppc)       # 4.  xello-cpu-ppc
+add_subdirectory(src/cpu/a64)       # 5.  xello-cpu-a64
+add_subdirectory(src/cpu/aot)       # 6.  xello-cpu-aot
+add_subdirectory(src/vfs)           # 7.  xello-vfs
+add_subdirectory(src/gpu/common)    # 8.  xello-gpu-common
+add_subdirectory(src/gpu/ucode)     # 9.  xello-gpu-ucode
+add_subdirectory(src/gpu/metal4)    # 10. xello-gpu-metal4
+add_subdirectory(src/apu)           # 11. xello-apu
+add_subdirectory(src/hid)           # 12. xello-hid
+add_subdirectory(src/kernel)        # 13. xello-kernel
+add_subdirectory(src/runtime)       # 14. xello-runtime
+add_subdirectory(src/bridge)        # 15. xello-bridge
 
 # ==============================================================================
 # Headless CLI & Automated CTest Unit Test Suite
 # ==============================================================================
-if(XMETAL_BUILD_CLI)
+if(XELLO_BUILD_CLI)
   add_subdirectory(src/cli)
 endif()
 
-if(XMETAL_BUILD_TESTS)
+if(XELLO_BUILD_TESTS)
   enable_testing()
   include(Catch)
   add_subdirectory(tests/unit)

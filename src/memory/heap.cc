@@ -1,7 +1,7 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/memory/heap.h"
+#include "xello/memory/heap.h"
 
 #include <algorithm>
 #include <bit>
@@ -10,7 +10,7 @@
 #include <mach/mach_vm.h>
 #include <mach/vm_prot.h>
 
-namespace xmetal::memory {
+namespace xello::memory {
 
 namespace {
 
@@ -801,4 +801,4 @@ void PhysicalHeap::UpdateShadowMirrorsLocked(std::uint32_t first_phys_page,
   }
 }
 
-}  // namespace xmetal::memory
+}  // namespace xello::memory

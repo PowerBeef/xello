@@ -1,15 +1,15 @@
 {
   "schema_version": "1.0",
   "license": "BSD-3-Clause",
-  "suite": "xmetal-macos27-cua-ui-qa",
-  "description": "Automated native macOS 27 Liquid Glass GUI QA specification for X-Metal driven by cua-driver, aligned 100% with docs/DESIGN.md and docs/PRODUCT.md.",
+  "suite": "xello-macos27-cua-ui-qa",
+  "description": "Automated native macOS 27 Liquid Glass GUI QA specification for Xello driven by cua-driver, aligned 100% with docs/DESIGN.md and docs/PRODUCT.md.",
   "design_contract_refs": [
     "docs/DESIGN.md#L312-L368",
     "docs/PRODUCT.md"
   ],
   "app": {
-    "name": "X-Metal",
-    "bundle_id": "com.xmetal.emulator",
+    "name": "Xello",
+    "bundle_id": "com.xello.emulator",
     "minimum_macos": "27.0",
     "required_gpu_families": [
       "MTLGPUFamilyApple9",
@@ -32,7 +32,7 @@
     "virtual_display": {
       "width": 1440,
       "height": 900,
-      "name": "X-Metal UI QA"
+      "name": "Xello UI QA"
     },
     "default_recording_dir": ".local-baselines/ui_qa",
     "default_report_filename": "cua_qa_report.json"
@@ -44,7 +44,7 @@
     "permission_bypass_forbidden": true,
     "zero_gameplay_glass_required": true,
     "synthetic_fixture": {
-      "temp_dir_prefix": "/tmp/xmetal_ui_qa_",
+      "temp_dir_prefix": "/tmp/xello_ui_qa_",
       "filename": "synthetic_loop.xex",
       "read_only_mode": "0444",
       "title_id": "584D0009",
@@ -132,7 +132,7 @@
     {
       "id": "app.settings",
       "path": [
-        "X-Metal",
+        "Xello",
         "Settings..."
       ],
       "shortcut": "⌘,",
@@ -305,11 +305,11 @@
       "id": "01_cold_launch_operate_mode",
       "name": "Cold launch and Operate mode verification",
       "mode": "Operate",
-      "description": "Cold-launch X-Metal in the background onto an isolated 1440x900 virtual agent_display and verify Operate mode Library controls are present while Experience viewport and Pause HUD are absent.",
+      "description": "Cold-launch Xello in the background onto an isolated 1440x900 virtual agent_display and verify Operate mode Library controls are present while Experience viewport and Pause HUD are absent.",
       "steps": [
         {
           "action": "launch_app",
-          "target": "com.xmetal.emulator",
+          "target": "com.xello.emulator",
           "background": true
         },
         {
@@ -387,7 +387,7 @@
             ","
           ],
           "fallback_menu_path": [
-            "X-Metal",
+            "Xello",
             "Settings..."
           ]
         },
@@ -459,7 +459,7 @@
           "action": "create_synthetic_xex_fixture",
           "title_id": "584D0009",
           "read_only": true,
-          "temp_dir_prefix": "/tmp/xmetal_ui_qa_"
+          "temp_dir_prefix": "/tmp/xello_ui_qa_"
         },
         {
           "action": "launch_synthetic_xex",
@@ -532,7 +532,7 @@
       "id": "06_clean_session_teardown_and_quit",
       "name": "Clean session teardown and app quit",
       "mode": "Experience -> Operate -> Exit",
-      "description": "Invoke Emulation > Stop to cleanly unload the guest session, verify viewport.metalHost unmounts and the Operate Library is restored, then cleanly quit com.xmetal.emulator.",
+      "description": "Invoke Emulation > Stop to cleanly unload the guest session, verify viewport.metalHost unmounts and the Operate Library is restored, then cleanly quit com.xello.emulator.",
       "steps": [
         {
           "action": "invoke_menu",
@@ -566,7 +566,7 @@
         },
         {
           "action": "assert_app_exited",
-          "bundle_id": "com.xmetal.emulator"
+          "bundle_id": "com.xello.emulator"
         }
       ]
     }

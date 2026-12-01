@@ -1,11 +1,11 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 //
 // Metal 4.1 (MTLLanguageVersion4_1, MTLMathModeSafe) GPU Compute Decompressors for
 // Xenos-Exclusive Block Formats: CTX1 (2-channel normal maps), DXT3A (4-bit explicit alpha),
 // and DXT3A_AS_1_1_1_1 (4-bit 1:1:1:1 RGBA), reading straight from zero-copy guestRAMBuffer.
 //
-// Self-contained (only #include <metal_stdlib>) for both offline XMetalShaders.metallib
+// Self-contained (only #include <metal_stdlib>) for both offline XelloShaders.metallib
 // and online MTL4Compiler compilation. Host structs: shaders/texture/texture_compute_types.h.
 
 #include <metal_stdlib>

@@ -1,14 +1,14 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/kernel/profile_manager.h"
+#include "xello/kernel/profile_manager.h"
 
-#include "xmetal/base/clock.h"
-#include "xmetal/base/endian.h"
-#include "xmetal/base/logging.h"
-#include "xmetal/kernel/kernel_state.h"
-#include "xmetal/kernel/xam.h"
-#include "xmetal/kernel/xnotify_listener.h"
+#include "xello/base/clock.h"
+#include "xello/base/endian.h"
+#include "xello/base/logging.h"
+#include "xello/kernel/kernel_state.h"
+#include "xello/kernel/xam.h"
+#include "xello/kernel/xnotify_listener.h"
 
 #include <algorithm>
 #include <array>
@@ -18,7 +18,7 @@
 #include <sstream>
 #include <utility>
 
-namespace xmetal::kernel::xam {
+namespace xello::kernel::xam {
 
 namespace {
 
@@ -82,7 +82,7 @@ UserProfile ProfileManager::MakeDefaultProfile(std::uint32_t user_index) {
   if (user_index == 0U) {
     profile.gamertag = std::string(default_gamertag);
   } else {
-    profile.gamertag = "XMetalPlayer" + std::to_string(user_index + 1U);
+    profile.gamertag = "XelloPlayer" + std::to_string(user_index + 1U);
   }
   profile.sign_in_state = SignInState::kSignedInLocally;
   profile.country = default_country_us;
@@ -458,10 +458,10 @@ bool ProfileManager::UnlockAchievement(std::uint32_t user_index, std::uint32_t t
   }
 
   if (newly_unlocked) {
-    XMETAL_LOG_INFO(base::LogCategory::kKernel,
-                    "Unlocked achievement {} ('{}', {}G) for user {} title 0x{:08X}",
-                    unlocked_copy.id, unlocked_copy.label, unlocked_copy.gamerscore, user_index,
-                    unlocked_copy.title_id);
+    XELLO_LOG_INFO(base::LogCategory::kKernel,
+                   "Unlocked achievement {} ('{}', {}G) for user {} title 0x{:08X}",
+                   unlocked_copy.id, unlocked_copy.label, unlocked_copy.gamerscore, user_index,
+                   unlocked_copy.title_id);
     if (cb_copy) {
       cb_copy(user_index, unlocked_copy);
     }
@@ -689,4 +689,4 @@ bool ProfileManager::LoadSlotLocked(SlotState& slot) const {
   return true;
 }
 
-}  // namespace xmetal::kernel::xam
+}  // namespace xello::kernel::xam

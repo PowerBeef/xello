@@ -6,11 +6,11 @@ enabledWorkflows:
   - project-discovery
   - utilities
 sessionDefaults:
-  projectPath: X-Metal.xcodeproj
-  scheme: XMetalApp
+  projectPath: Xello.xcodeproj
+  scheme: XelloApp
   configuration: Debug
   arch: arm64
-  bundleId: com.xmetal.emulator
+  bundleId: com.xello.emulator
 setupPreferences:
   platforms:
     - macOS

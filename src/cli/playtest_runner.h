@@ -1,16 +1,16 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
 #pragma once
 
-#include "xmetal/runtime/emulator.h"
+#include "xello/runtime/emulator.h"
 
 #include <cstdint>
 #include <filesystem>
 #include <optional>
 #include <string>
 
-namespace xmetal::cli {
+namespace xello::cli {
 
 struct PlaytestCliOptions {
   std::optional<std::filesystem::path> title_path;
@@ -26,9 +26,9 @@ struct PlaytestCliOptions {
   bool full_mode = false;
   bool capture_gputrace_on_error = false;
   std::string gpu_backend = "metal4";
-  xmetal::runtime::EmulatorConfig base_emu_config{};
+  xello::runtime::EmulatorConfig base_emu_config{};
 };
 
 [[nodiscard]] int RunPlaytestStage(const PlaytestCliOptions& options);
 
-}  // namespace xmetal::cli
+}  // namespace xello::cli

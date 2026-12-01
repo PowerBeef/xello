@@ -1,9 +1,9 @@
-// Copyright (c) 2026 X-Metal Contributors
+// Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "xmetal/base/bit_ops.h"
-#include "xmetal/base/crc32.h"
-#include "xmetal/base/endian.h"
+#include "xello/base/bit_ops.h"
+#include "xello/base/crc32.h"
+#include "xello/base/endian.h"
 
 #include <array>
 #include <bit>
@@ -40,17 +40,17 @@ enum class TestMode : std::uint8_t {
 
 union TestRegister {
   std::uint32_t raw;
-  xmetal::base::BitField<std::uint32_t, 0U, 1U, bool> enable;
-  xmetal::base::BitField<std::uint32_t, 1U, 2U, TestMode> mode;
-  xmetal::base::BitField<std::uint32_t, 8U, 8U, std::uint32_t> count;
-  xmetal::base::BitField<std::uint32_t, 16U, 6U, std::int32_t> signed_bias;
+  xello::base::BitField<std::uint32_t, 0U, 1U, bool> enable;
+  xello::base::BitField<std::uint32_t, 1U, 2U, TestMode> mode;
+  xello::base::BitField<std::uint32_t, 8U, 8U, std::uint32_t> count;
+  xello::base::BitField<std::uint32_t, 16U, 6U, std::int32_t> signed_bias;
 };
 
 }  // namespace
 
 TEST_CASE("ByteSwap and be<T> handle all integral and floating-point types", "[base][endian]") {
-  using xmetal::base::be;
-  using xmetal::base::ByteSwap;
+  using xello::base::be;
+  using xello::base::ByteSwap;
 
   // Compile-time checks.
   static_assert(ByteSwap(std::uint16_t{0x1234U}) == 0x3412U);
@@ -158,23 +158,23 @@ TEST_CASE("ByteSwap and be<T> handle all integral and floating-point types", "[b
   // Unaligned Load/Store helpers.
   {
     std::array<std::uint8_t, 32> buf{};
-    xmetal::base::StoreBigEndian<std::uint32_t>(buf.data() + 1U, 0xCAFEBABEU);
-    CHECK(xmetal::base::LoadBigEndian<std::uint32_t>(buf.data() + 1U) == 0xCAFEBABEU);
+    xello::base::StoreBigEndian<std::uint32_t>(buf.data() + 1U, 0xCAFEBABEU);
+    CHECK(xello::base::LoadBigEndian<std::uint32_t>(buf.data() + 1U) == 0xCAFEBABEU);
     CHECK(buf[1] == 0xCAU);
     CHECK(buf[2] == 0xFEU);
     CHECK(buf[3] == 0xBAU);
     CHECK(buf[4] == 0xBEU);
 
-    xmetal::base::StoreBigEndian<double>(buf.data() + 3U, 3.141592653589793);
-    CHECK(xmetal::base::LoadBigEndian<double>(buf.data() + 3U) == 3.141592653589793);
+    xello::base::StoreBigEndian<double>(buf.data() + 3U, 3.141592653589793);
+    CHECK(xello::base::LoadBigEndian<double>(buf.data() + 3U) == 3.141592653589793);
 
-    xmetal::base::StoreLittleEndian<std::uint64_t>(buf.data() + 5U, 0x1122334455667788ULL);
-    CHECK(xmetal::base::LoadLittleEndian<std::uint64_t>(buf.data() + 5U) == 0x1122334455667788ULL);
+    xello::base::StoreLittleEndian<std::uint64_t>(buf.data() + 5U, 0x1122334455667788ULL);
+    CHECK(xello::base::LoadLittleEndian<std::uint64_t>(buf.data() + 5U) == 0x1122334455667788ULL);
   }
 }
 
 TEST_CASE("Bit ops, alignment helpers, and BitField work accurately", "[base][bit_ops]") {
-  using namespace xmetal::base;
+  using namespace xello::base;
 
   CHECK_FALSE(IsPowerOfTwo(0U));
   CHECK(IsPowerOfTwo(1U));
@@ -262,8 +262,8 @@ TEST_CASE("Bit ops, alignment helpers, and BitField work accurately", "[base][bi
 
 TEST_CASE("ARM64 FEAT_CRC32 Crc32c and HashPage4K match Castagnoli specification",
           "[base][crc32]") {
-  using xmetal::base::Crc32c;
-  using xmetal::base::HashPage4K;
+  using xello::base::Crc32c;
+  using xello::base::HashPage4K;
 
   // Standard Castagnoli CRC-32C check value for ASCII "123456789".
   constexpr std::array<char, 9> check_str = {'1', '2', '3', '4', '5', '6', '7', '8', '9'};
@@ -295,7 +295,7 @@ TEST_CASE("ARM64 FEAT_CRC32 Crc32c and HashPage4K match Castagnoli specification
   CHECK(chained == whole);
 
   // Full 4 KiB page hash equality and single-bit sensitivity.
-  alignas(16) std::array<std::uint8_t, xmetal::base::guest_page_size_4k> page{};
+  alignas(16) std::array<std::uint8_t, xello::base::guest_page_size_4k> page{};
   for (std::size_t i = 0; i < page.size(); ++i) {
     page[i] = static_cast<std::uint8_t>((i * 131U) ^ (i >> 4U));
   }
