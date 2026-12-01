@@ -1,0 +1,95 @@
+# Copyright (c) 2026 X-Metal Contributors
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Real Xbox 360 Hardware Graphics Reference Manifest for Resident Evil 5 (MT Framework 1.4).
+# Strictly clean-room metadata + verified real Xbox 360 sources (excludes PS4/Xbox One remaster, PC, and Xenia).
+# Local reference keyframes extracted by developers live ONLY under:
+#   .local-baselines/playtest/434307D4/reference/<checkpoint_id>.png  (strictly .gitignore'd)
+
+[title]
+title_id = "434307D4"
+name = "Resident Evil 5"
+engine = "MT Framework 1.4"
+publisher = "Capcom"
+release_year = 2009
+
+[hardware_spec]
+native_width = 1280
+native_height = 720
+aa_mode = "Dynamic MSAA: 4x MSAA under normal load, scaling down dynamically to 2x MSAA (or 0x) during intense GPU scenes"
+target_fps = 30
+vsync_behavior = "30 fps cap with adaptive v-sync: drops v-sync when frames exceed 33.3 ms budget (introducing noticeable screen tearing during fast camera pans and heavy combat; Xbox 360 1080p hardware-scaled dashboard output exacerbates tearing vs native 720p)"
+hdr_edram_notes = """MT Framework 1.4 (Capcom) on ATI Xenos 10 MiB eDRAM:
+- Native 1280x720 with hardware dynamic 4x/2x MSAA inside 10 MiB eDRAM and 7e3 FP10 HDR bloom, eye-adaptation tone-mapping, and bokeh depth-of-field resolves.
+- Uses kRectangleList full-screen post-processing quads and depth-as-color eDRAM aliasing passes for SSAO, sun shafts, and DoF (triggers automatic Tier-A -> Tier-B ROV escalation via gpu.edram_mode = "auto").
+- Multi-threaded Xenon job scheduler; iconic warm greenish-yellow African sun color-grading LUT applied during final tone-map resolve."""
+
+[perceptual_thresholds]
+min_structural_ssim = 0.74
+max_color_hist_distance = 0.22
+max_tile_seam_score = 1.20
+max_fps_drop_pct = 15.0
+allow_dynamic_sky_particles = true
+
+[[sources]]
+kind = "hardware_longplay"
+url = "https://www.mobygames.com/game/39474/resident-evil-5/screenshots/xbox360/"
+channel_or_site = "MobyGames (Xbox 360 Hardware Gallery)"
+verified_hardware = "Xbox 360"
+notes = "Original Xbox 360 hardware screenshots (strictly excluding the 2016 PS4/Xbox One 1080p remaster and PC version) capturing Kijuju warm greenish-yellow LUT grading, dynamic MSAA crispness, and 720p MT Framework HUD."
+
+[[sources]]
+kind = "hardware_longplay"
+url = "https://www.speedrun.com/resident_evil_5"
+channel_or_site = "Speedrun.com (filter: Platform = Xbox 360)"
+verified_hardware = "Xbox 360"
+notes = "Verified unedited retail Xbox 360 console runs (filter strictly to Xbox 360 platform to exclude PC, PS3, PS4/Xbox One remasters, and Xenia emulator)."
+
+[[sources]]
+kind = "hardware_longplay"
+url = "https://www.trueachievements.com/game/Resident-Evil-5-Xbox-360/walkthrough"
+channel_or_site = "TrueAchievements (Xbox 360)"
+verified_hardware = "Xbox 360"
+notes = "Original Xbox 360 edition chapter-by-chapter progression reference covering Chapter 1-1 Civilian Checkpoint, Butcher alley, and Public Assembly high-contrast sunlight/shadow zones."
+
+[[sources]]
+kind = "technical_analysis"
+url = "https://www.eurogamer.net/digitalfoundry-resident-evil-5-face-off"
+channel_or_site = "Digital Foundry / Eurogamer"
+verified_hardware = "Xbox 360"
+notes = "Digital Foundry Xbox 360 vs PS3 Face-Off confirming native 1280x720, dynamic 4x/2x MSAA on Xbox 360, 30 fps cap with dropped v-sync screen tearing under load, and MT Framework 1.4 HDR/DoF/color-grading behavior."
+
+[[checkpoints]]
+id = "title_screen"
+expected_menu_inputs = "Boot disc -> wait past Capcom / MT Framework logos (~12s) -> settle on Press Start title screen"
+local_reference_png = ".local-baselines/playtest/434307D4/reference/title_screen.png"
+visual_expectations = "Deep crimson-black atmospheric Kijuju background with backlit silhouette/dust motes, iconic distressed white-and-blood-red 'RESIDENT EVIL 5' emblem centered, crisp 'PRESS START BUTTON' prompt, and smooth gradient falloff without dark-band posterization."
+known_emulation_glitches_to_watch = "Washed-out grey blacks or over-saturated red channel from incorrect PWL/sRGB gamma conversion, missing background dust/heat-haze post-process quad (kRectangleList bug), 80x16 eDRAM tile seams across dark red vignette, or XMA2 title ambience silence."
+
+[[checkpoints]]
+id = "main_menu"
+expected_menu_inputs = "Press START -> confirm storage device (A) -> settle on Play Game / Bonus Features / Options menu"
+local_reference_png = ".local-baselines/playtest/434307D4/reference/main_menu.png"
+visual_expectations = "High-contrast moody amber/olive background behind sharp sans-serif menu list ('PLAY GAME', 'BONUS FEATURES', 'OPTIONS', 'EXIT'), smooth red highlight selection bar, crisp Xbox 360 footer button prompts, and responsive DPAD_DOWN navigation."
+known_emulation_glitches_to_watch = "Flickering menu background video/scene, corrupted bitmap font kerning or alpha edges, missing red cursor highlight quad, or menu input latency/hang on storage profile enumeration."
+
+[[checkpoints]]
+id = "opening_scene"
+expected_menu_inputs = "Select 'PLAY GAME' (A) -> 'NEW GAME' (A) -> Amateur/Normal (A) -> enter Chapter 1-1 Civilian Checkpoint courtyard after jeep arrival"
+local_reference_png = ".local-baselines/playtest/434307D4/reference/opening_scene.png"
+visual_expectations = "Signature warm greenish-yellow Kijuju color grading under harsh bright African noon sun, crisp corrugated metal shack textures, detailed Chris Redfield & Sheva Alomar skin/fabric normal maps, soft ambient occlusion in shaded archways, and smooth eye-adaptation HDR transition stepping from bright plaza into dark butcher shop."
+known_emulation_glitches_to_watch = "Harsh crushed black shadows or broken SSAO contrast shifts when frame readbacks/depth-aliasing desync, missing Kijuju LUT color grading making the scene look neutral/blue, broken depth-of-field blurring foreground characters, or blocky MSAA resolve artifacts on corrugated roofs."
+
+[[checkpoints]]
+id = "early_gameplay"
+expected_menu_inputs = "Walk forward (LS up) through Civilian Checkpoint market -> enter butcher building -> meet Reynard and receive handgun -> equip and aim (LT)"
+local_reference_png = ".local-baselines/playtest/434307D4/reference/early_gameplay.png"
+visual_expectations = "Over-the-shoulder third-person framing with red laser sight beam projecting cleanly onto geometry, bottom-right translucent curved green health ring + partner Sheva bar + ammo readout, sharp 4x/2x MSAA character silhouettes, and accurate interior-to-exterior doorway bloom."
+known_emulation_glitches_to_watch = "Missing or clipped red laser sight beam (depth-buffer readback or line-primitive bug), severe doorway HDR whiteout/blackout when stepping from dim interior to sunlit alley (7e3 exposure bug), broken alpha transparency on HUD health arc, or erratic shadow flickering on Chris/Sheva."
+
+[[checkpoints]]
+id = "heavy_lighting_stress"
+expected_menu_inputs = "Advance into Chapter 1-1 Public Assembly ambush -> hold LT + RT firing amid Majini crowd, sunlight dust, and exploding red barrels"
+local_reference_png = ".local-baselines/playtest/434307D4/reference/heavy_lighting_stress.png"
+visual_expectations = "Dense dust-lit shafts of harsh sunlight cutting through Public Assembly shacks, bright orange-white explosion bloom with smooth 7e3 HDR roll-off and heat distortion, readable Majini silhouettes in shadowed interiors, and ~26-30 fps pacing consistent with real Xbox 360 hardware."
+known_emulation_glitches_to_watch = "Black NaN blocks or rainbow corruption inside barrel explosion bloom, broken heat-haze distortion quad rendering solid black or inverted upside-down, severe eDRAM tile-seam corruption during dynamic 4x->2x MSAA transitions, or XMA2 multi-voice audio crackle."

@@ -7,6 +7,8 @@ target_sources(xmetal-tests PRIVATE
   emulator_e2e_test.cc
   phase6_e2e_test.cc
   phase8_e2e_test.cc
+  phase9_bridge_test.cc
+  playtest_harness_test.cc
   profile_patcher_telemetry_test.cc
   subsystem_interfaces_test.cc
 )

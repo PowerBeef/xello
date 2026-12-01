@@ -1,0 +1,574 @@
+{
+  "schema_version": "1.0",
+  "license": "BSD-3-Clause",
+  "suite": "xmetal-macos27-cua-ui-qa",
+  "description": "Automated native macOS 27 Liquid Glass GUI QA specification for X-Metal driven by cua-driver, aligned 100% with docs/DESIGN.md and docs/PRODUCT.md.",
+  "design_contract_refs": [
+    "docs/DESIGN.md#L312-L368",
+    "docs/PRODUCT.md"
+  ],
+  "app": {
+    "name": "X-Metal",
+    "bundle_id": "com.xmetal.emulator",
+    "minimum_macos": "27.0",
+    "required_gpu_families": [
+      "MTLGPUFamilyApple9",
+      "MTLGPUFamilyMetal4"
+    ]
+  },
+  "driver": {
+    "binary": "cua-driver",
+    "min_version": "0.68.0",
+    "transport": "cli",
+    "no_foreground_contract": true,
+    "forbidden_primitives": [
+      "open -a",
+      "osascript activate",
+      "cliclick",
+      "get_accessibility_tree",
+      "replay_trajectory",
+      "install_ffmpeg"
+    ],
+    "virtual_display": {
+      "width": 1440,
+      "height": 900,
+      "name": "X-Metal UI QA"
+    },
+    "default_recording_dir": ".local-baselines/ui_qa",
+    "default_report_filename": "cua_qa_report.json"
+  },
+  "hygiene_invariants": {
+    "games_dir_read_only_and_untouched": true,
+    "system_update_dir_read_only_and_untouched": true,
+    "local_baselines_gitignored": true,
+    "permission_bypass_forbidden": true,
+    "zero_gameplay_glass_required": true,
+    "synthetic_fixture": {
+      "temp_dir_prefix": "/tmp/xmetal_ui_qa_",
+      "filename": "synthetic_loop.xex",
+      "read_only_mode": "0444",
+      "title_id": "584D0009",
+      "media_id": "09090909",
+      "import_library": "xboxkrnl.exe",
+      "import_ordinal": "0x025B",
+      "import_symbol": "VdSwap",
+      "description": "Clean-room unencrypted looping PPC64 XEX2 fixture generated ephemerally in /tmp; zero dependency on games/ or SystemUpdate/."
+    }
+  },
+  "normative_menu_paths": [
+    {
+      "id": "file.open_game",
+      "path": [
+        "File",
+        "Open Game..."
+      ],
+      "shortcut": "⌘O",
+      "availability": "always",
+      "design_ref": "docs/DESIGN.md#L321"
+    },
+    {
+      "id": "file.add_games_folder",
+      "path": [
+        "File",
+        "Add Games Folder..."
+      ],
+      "shortcut": "⇧⌘O",
+      "availability": "always",
+      "design_ref": "docs/DESIGN.md#L322"
+    },
+    {
+      "id": "emulation.pause_resume",
+      "path": [
+        "Emulation",
+        "Pause / Resume"
+      ],
+      "shortcut": "⌘P",
+      "availability": "session_loaded",
+      "literal_title_invariant": true,
+      "design_ref": "docs/DESIGN.md#L323"
+    },
+    {
+      "id": "emulation.reset",
+      "path": [
+        "Emulation",
+        "Reset"
+      ],
+      "shortcut": "⌘R",
+      "availability": "session_loaded",
+      "design_ref": "docs/DESIGN.md#L324"
+    },
+    {
+      "id": "emulation.stop",
+      "path": [
+        "Emulation",
+        "Stop"
+      ],
+      "shortcut": "⌘.",
+      "availability": "session_loaded",
+      "design_ref": "docs/DESIGN.md#L325"
+    },
+    {
+      "id": "emulation.toggle_performance_hud",
+      "path": [
+        "Emulation",
+        "Toggle Performance HUD"
+      ],
+      "shortcut": "⌥⌘H",
+      "availability": "session_loaded",
+      "design_ref": "docs/DESIGN.md#L326"
+    },
+    {
+      "id": "view.show_hardware_diagnostics",
+      "path": [
+        "View",
+        "Show Hardware Diagnostics"
+      ],
+      "shortcut": "⌥⌘D",
+      "availability": "always",
+      "design_ref": "docs/DESIGN.md#L327"
+    }
+  ],
+  "standard_macos_menu_paths": [
+    {
+      "id": "app.settings",
+      "path": [
+        "X-Metal",
+        "Settings..."
+      ],
+      "shortcut": "⌘,",
+      "availability": "always",
+      "design_ref": "docs/DESIGN.md#L328"
+    }
+  ],
+  "mandatory_accessibility_identifiers": [
+    {
+      "id": "library.search",
+      "surface": "Library",
+      "mode": "Operate",
+      "role": "search_field",
+      "design_ref": "docs/DESIGN.md#L336"
+    },
+    {
+      "id": "library.addFolderButton",
+      "surface": "Library",
+      "mode": "Operate",
+      "role": "button",
+      "design_ref": "docs/DESIGN.md#L337"
+    },
+    {
+      "id": "library.grid",
+      "surface": "Library",
+      "mode": "Operate",
+      "role": "scroll_area",
+      "design_ref": "docs/DESIGN.md#L338"
+    },
+    {
+      "id": "library.emptyState",
+      "surface": "Library",
+      "mode": "Operate",
+      "role": "group",
+      "design_ref": "docs/DESIGN.md#L339"
+    },
+    {
+      "id": "library.launchButton",
+      "surface": "Library / Inspector",
+      "mode": "Operate",
+      "role": "button",
+      "design_ref": "docs/DESIGN.md#L340"
+    },
+    {
+      "id": "viewport.metalHost",
+      "surface": "Viewport",
+      "mode": "Experience",
+      "role": "metal_host",
+      "design_ref": "docs/DESIGN.md#L341"
+    },
+    {
+      "id": "viewport.pauseHud",
+      "surface": "Quick Pause Overlay",
+      "mode": "Experience (Paused)",
+      "role": "glass_overlay",
+      "zero_gameplay_glass_guarded": true,
+      "design_ref": "docs/DESIGN.md#L342"
+    },
+    {
+      "id": "hud.resumeButton",
+      "surface": "Quick Pause Overlay",
+      "mode": "Experience (Paused)",
+      "role": "button",
+      "design_ref": "docs/DESIGN.md#L343"
+    },
+    {
+      "id": "hud.resetButton",
+      "surface": "Quick Pause Overlay",
+      "mode": "Experience (Paused)",
+      "role": "button",
+      "design_ref": "docs/DESIGN.md#L344"
+    },
+    {
+      "id": "hud.stopButton",
+      "surface": "Quick Pause Overlay",
+      "mode": "Experience (Paused)",
+      "role": "button",
+      "design_ref": "docs/DESIGN.md#L345"
+    },
+    {
+      "id": "hud.settingsButton",
+      "surface": "Quick Pause Overlay",
+      "mode": "Experience (Paused)",
+      "role": "button",
+      "design_ref": "docs/DESIGN.md#L346"
+    },
+    {
+      "id": "settings.tab.graphics",
+      "surface": "Settings",
+      "mode": "Operate",
+      "role": "tab",
+      "design_ref": "docs/DESIGN.md#L347"
+    },
+    {
+      "id": "settings.tab.audio",
+      "surface": "Settings",
+      "mode": "Operate",
+      "role": "tab",
+      "design_ref": "docs/DESIGN.md#L348"
+    },
+    {
+      "id": "settings.tab.input",
+      "surface": "Settings",
+      "mode": "Operate",
+      "role": "tab",
+      "design_ref": "docs/DESIGN.md#L349"
+    },
+    {
+      "id": "settings.tab.system",
+      "surface": "Settings",
+      "mode": "Operate",
+      "role": "tab",
+      "design_ref": "docs/DESIGN.md#L350"
+    },
+    {
+      "id": "settings.guideButtonSettings",
+      "surface": "Settings > Input",
+      "mode": "Operate",
+      "role": "button",
+      "design_ref": "docs/DESIGN.md#L351"
+    },
+    {
+      "id": "settings.upscalerPicker",
+      "surface": "Settings > Graphics",
+      "mode": "Operate",
+      "role": "picker",
+      "design_ref": "docs/DESIGN.md#L352"
+    },
+    {
+      "id": "settings.edramModePicker",
+      "surface": "Settings > Graphics",
+      "mode": "Operate",
+      "role": "picker",
+      "design_ref": "docs/DESIGN.md#L353"
+    },
+    {
+      "id": "settings.hdrToggle",
+      "surface": "Settings > Graphics",
+      "mode": "Operate",
+      "role": "toggle",
+      "design_ref": "docs/DESIGN.md#L354"
+    },
+    {
+      "id": "diagnostics.sheet",
+      "surface": "Diagnostics",
+      "mode": "Operate",
+      "role": "sheet",
+      "design_ref": "docs/DESIGN.md#L355"
+    }
+  ],
+  "extended_accessibility_identifiers": [
+    "library.inspector",
+    "library.tomlEditor",
+    "viewport.perfHud",
+    "settings.frameInterpToggle",
+    "settings.targetFpsPicker",
+    "settings.resolutionScalePicker",
+    "settings.audioForceStereoToggle",
+    "settings.audioMuteToggle",
+    "settings.rumbleToggle",
+    "settings.aotCacheToggle",
+    "settings.clearAotCacheButton",
+    "settings.shaderCacheToggle",
+    "settings.clearShaderCacheButton",
+    "diagnostics.closeButton",
+    "hardware.unsupportedView"
+  ],
+  "scenarios": [
+    {
+      "id": "01_cold_launch_operate_mode",
+      "name": "Cold launch and Operate mode verification",
+      "mode": "Operate",
+      "description": "Cold-launch X-Metal in the background onto an isolated 1440x900 virtual agent_display and verify Operate mode Library controls are present while Experience viewport and Pause HUD are absent.",
+      "steps": [
+        {
+          "action": "launch_app",
+          "target": "com.xmetal.emulator",
+          "background": true
+        },
+        {
+          "action": "set_window_frame",
+          "target": "main_window",
+          "display": "agent_display",
+          "bounds": {
+            "width": 1120,
+            "height": 720
+          }
+        },
+        {
+          "action": "assert_accessibility",
+          "present_any_of": [
+            "library.emptyState",
+            "library.grid"
+          ],
+          "present_all": [
+            "library.search",
+            "library.addFolderButton"
+          ],
+          "present_if_grid_selected": [
+            "library.launchButton"
+          ],
+          "absent_all": [
+            "viewport.metalHost",
+            "viewport.pauseHud",
+            "hardware.unsupportedView"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "02_hardware_diagnostics_sheet",
+      "name": "Hardware Diagnostics sheet open and Esc dismiss",
+      "mode": "Operate",
+      "description": "Invoke View > Show Hardware Diagnostics via native invoke_menu, verify diagnostics.sheet mounts, dismiss with Escape, and verify diagnostics.sheet unmounts cleanly.",
+      "steps": [
+        {
+          "action": "invoke_menu",
+          "menu_path": [
+            "View",
+            "Show Hardware Diagnostics"
+          ]
+        },
+        {
+          "action": "assert_accessibility",
+          "present_all": [
+            "diagnostics.sheet"
+          ]
+        },
+        {
+          "action": "press_key",
+          "key": "escape",
+          "fallback_click_identifier": "diagnostics.closeButton"
+        },
+        {
+          "action": "assert_accessibility",
+          "absent_all": [
+            "diagnostics.sheet"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "03_native_settings_window",
+      "name": "Native Settings window tabs and controls",
+      "mode": "Operate",
+      "description": "Open the native macOS Settings window via Cmd+Comma, inspect Graphics, Audio, Input, and System tabs using snapshot-bound element tokens, verify required controls on each tab, and close cleanly.",
+      "steps": [
+        {
+          "action": "hotkey",
+          "keys": [
+            "cmd",
+            ","
+          ],
+          "fallback_menu_path": [
+            "X-Metal",
+            "Settings..."
+          ]
+        },
+        {
+          "action": "select_window",
+          "window_role": "settings",
+          "move_to_agent_display": true
+        },
+        {
+          "action": "click_identifier",
+          "identifier": "settings.tab.graphics"
+        },
+        {
+          "action": "assert_accessibility",
+          "present_all": [
+            "settings.tab.graphics",
+            "settings.upscalerPicker",
+            "settings.edramModePicker",
+            "settings.hdrToggle"
+          ]
+        },
+        {
+          "action": "click_identifier",
+          "identifier": "settings.tab.audio"
+        },
+        {
+          "action": "assert_accessibility",
+          "present_all": [
+            "settings.tab.audio"
+          ]
+        },
+        {
+          "action": "click_identifier",
+          "identifier": "settings.tab.input"
+        },
+        {
+          "action": "assert_accessibility",
+          "present_all": [
+            "settings.tab.input",
+            "settings.guideButtonSettings"
+          ]
+        },
+        {
+          "action": "click_identifier",
+          "identifier": "settings.tab.system"
+        },
+        {
+          "action": "assert_accessibility",
+          "present_all": [
+            "settings.tab.system"
+          ]
+        },
+        {
+          "action": "hotkey",
+          "keys": [
+            "cmd",
+            "w"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "04_synthetic_xex_experience_zero_glass",
+      "name": "Synthetic read-only XEX launch and Zero-Gameplay-Glass verification",
+      "mode": "Experience",
+      "description": "Launch an ephemeral clean-room read-only XEX2 fixture in /tmp (never touching games/ or SystemUpdate/) into Experience mode and verify viewport.metalHost is mounted while viewport.pauseHud and HUD controls are completely unmounted from the accessibility tree.",
+      "steps": [
+        {
+          "action": "create_synthetic_xex_fixture",
+          "title_id": "584D0009",
+          "read_only": true,
+          "temp_dir_prefix": "/tmp/xmetal_ui_qa_"
+        },
+        {
+          "action": "launch_synthetic_xex",
+          "primary_mechanism": "launch_app_urls",
+          "fallback_mechanism": "launch_app_additional_arguments_open"
+        },
+        {
+          "action": "assert_accessibility",
+          "require_non_truncated_for_absence": true,
+          "present_all": [
+            "viewport.metalHost"
+          ],
+          "absent_all": [
+            "viewport.pauseHud",
+            "hud.resumeButton",
+            "hud.resetButton",
+            "hud.stopButton",
+            "hud.settingsButton",
+            "viewport.perfHud"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "05_pause_hud_mount_unmount_cycle",
+      "name": "Pause HUD mount and Resume unmount cycle",
+      "mode": "Experience (Paused -> Running)",
+      "description": "Invoke Emulation > Pause / Resume, verify Liquid Glass Quick Pause HUD and all four action controls mount, click hud.resumeButton via snapshot-bound element_token, and verify viewport.pauseHud completely unmounts.",
+      "steps": [
+        {
+          "action": "invoke_menu",
+          "menu_path": [
+            "Emulation",
+            "Pause / Resume"
+          ]
+        },
+        {
+          "action": "assert_accessibility",
+          "present_all": [
+            "viewport.metalHost",
+            "viewport.pauseHud",
+            "hud.resumeButton",
+            "hud.resetButton",
+            "hud.stopButton",
+            "hud.settingsButton"
+          ]
+        },
+        {
+          "action": "click_identifier",
+          "identifier": "hud.resumeButton",
+          "via": "run_steps_with_observe"
+        },
+        {
+          "action": "assert_accessibility",
+          "require_non_truncated_for_absence": true,
+          "present_all": [
+            "viewport.metalHost"
+          ],
+          "absent_all": [
+            "viewport.pauseHud",
+            "hud.resumeButton",
+            "hud.resetButton",
+            "hud.stopButton",
+            "hud.settingsButton"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "06_clean_session_teardown_and_quit",
+      "name": "Clean session teardown and app quit",
+      "mode": "Experience -> Operate -> Exit",
+      "description": "Invoke Emulation > Stop to cleanly unload the guest session, verify viewport.metalHost unmounts and the Operate Library is restored, then cleanly quit com.xmetal.emulator.",
+      "steps": [
+        {
+          "action": "invoke_menu",
+          "menu_path": [
+            "Emulation",
+            "Stop"
+          ]
+        },
+        {
+          "action": "assert_accessibility",
+          "require_non_truncated_for_absence": true,
+          "present_any_of": [
+            "library.emptyState",
+            "library.grid"
+          ],
+          "present_all": [
+            "library.search",
+            "library.addFolderButton"
+          ],
+          "absent_all": [
+            "viewport.metalHost",
+            "viewport.pauseHud"
+          ]
+        },
+        {
+          "action": "hotkey",
+          "keys": [
+            "cmd",
+            "q"
+          ]
+        },
+        {
+          "action": "assert_app_exited",
+          "bundle_id": "com.xmetal.emulator"
+        }
+      ]
+    }
+  ]
+}

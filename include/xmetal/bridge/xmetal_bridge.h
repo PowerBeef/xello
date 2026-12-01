@@ -45,6 +45,30 @@ int32_t xmetal_engine_set_target_fps(XMetalEngine* engine, uint32_t target_fps);
 int32_t xmetal_engine_attach_metal_layer(XMetalEngine* engine, void* ca_metal_layer);
 int32_t xmetal_engine_detach_metal_layer(XMetalEngine* engine);
 
+int32_t xmetal_inspect_game_package(const char* path, const char* profiles_dir,
+                                    XMetalGameMetadata* out_meta);
+int32_t xmetal_engine_launch_title_async(XMetalEngine* engine, const char* path,
+                                         const char* profiles_dir, const char* patches_dir);
+int32_t xmetal_engine_pause(XMetalEngine* engine);
+int32_t xmetal_engine_resume(XMetalEngine* engine);
+int32_t xmetal_engine_reset(XMetalEngine* engine);
+int32_t xmetal_engine_stop(XMetalEngine* engine);
+XMetalSessionState xmetal_engine_get_session_state(const XMetalEngine* engine);
+int32_t xmetal_engine_get_runtime_snapshot(const XMetalEngine* engine,
+                                           XMetalRuntimeSnapshot* out_snapshot);
+int32_t xmetal_engine_set_state_change_callback(XMetalEngine* engine,
+                                                XMetalStateChangeCallback callback,
+                                                void* user_data);
+int32_t xmetal_engine_set_edram_mode(XMetalEngine* engine, XMetalEdramMode mode);
+XMetalEdramMode xmetal_engine_get_edram_mode(const XMetalEngine* engine);
+int32_t xmetal_engine_read_profile_toml(const char* profiles_dir, uint32_t title_id, char* out_buf,
+                                        uint32_t buf_size);
+int32_t xmetal_engine_write_profile_toml(const char* profiles_dir, uint32_t title_id,
+                                         const char* toml_utf8);
+int32_t xmetal_engine_copy_frame_times(const XMetalEngine* engine, double* out_ms_ring,
+                                       uint32_t max_count, uint32_t* out_written);
+int32_t xmetal_engine_clear_caches(XMetalEngine* engine, uint8_t clear_aot, uint8_t clear_shaders);
+
 #ifdef __cplusplus
 }
 #endif

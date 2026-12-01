@@ -1,0 +1,457 @@
+// Copyright (c) 2026 X-Metal Contributors
+// SPDX-License-Identifier: BSD-3-Clause
+
+#pragma once
+
+#include "xmetal/hid/xinput_state.h"
+#include "xmetal/runtime/emulator.h"
+#include "xmetal/runtime/telemetry.h"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace xmetal::runtime {
+
+// ============================================================================
+// Clean-Room RGBA8 Image & PNG Codec (Zero External Dependencies)
+// ============================================================================
+
+struct RgbaImage {
+  std::uint32_t width = 0U;
+  std::uint32_t height = 0U;
+  std::vector<std::uint8_t> rgba;
+
+  [[nodiscard]] bool empty() const noexcept {
+    return width == 0U || height == 0U ||
+           rgba.size() != static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4U;
+  }
+
+  [[nodiscard]] std::size_t pixel_count() const noexcept {
+    return static_cast<std::size_t>(width) * static_cast<std::size_t>(height);
+  }
+};
+
+struct PngDecodeResult {
+  bool ok = false;
+  RgbaImage image{};
+  std::string error_message;
+};
+
+// Encodes an RGBA8 image into a standard 8-bit RGBA PNG byte stream (signature + IHDR +
+// zlib/stored-DEFLATE IDAT + IEND with IEEE CRC-32 and Adler-32 checksums).
+[[nodiscard]] bool EncodePngRgba8(const RgbaImage& image, std::vector<std::uint8_t>* out_png,
+                                  std::string* error_out = nullptr);
+
+// Decodes a standard PNG byte stream (8-bit RGB/RGBA/Grayscale/GrayAlpha, stored or Huffman
+// DEFLATE, PNG scanline filters 0..4) into a row-major RGBA8 RgbaImage.
+[[nodiscard]] PngDecodeResult DecodePngRgba8(std::span<const std::uint8_t> png_bytes);
+
+[[nodiscard]] bool WritePngFile(const std::filesystem::path& path, const RgbaImage& image,
+                                std::string* error_out = nullptr);
+[[nodiscard]] PngDecodeResult ReadPngFile(const std::filesystem::path& path);
+
+// ============================================================================
+// Declarative Playtest Script & Virtual Xbox 360 Controller Actions
+// ============================================================================
+
+enum class PlaytestAction : std::uint8_t {
+  kPress = 0U,
+  kHold = 1U,
+  kRelease = 2U,
+  kAnalog = 3U,
+  kWait = 4U,
+  kCapture = 5U,
+  kAssertVisual = 6U,
+  kAssertPerf = 7U,
+};
+
+[[nodiscard]] std::string_view ToString(PlaytestAction action) noexcept;
+[[nodiscard]] std::optional<PlaytestAction> ParsePlaytestAction(std::string_view name) noexcept;
+
+// Parses an Xbox 360 button name (case-insensitive): A, B, X, Y, START, BACK, GUIDE,
+// DPAD_UP, DPAD_DOWN, DPAD_LEFT, DPAD_RIGHT, LB, RB, LS, RS (plus common aliases).
+[[nodiscard]] std::optional<std::uint16_t> ParseXboxButtonName(std::string_view name) noexcept;
+[[nodiscard]] std::string FormatXboxButtonMask(std::uint16_t mask);
+
+// Maps normalized analog stick [-1.0, 1.0] -> int16_t and trigger [0.0, 1.0] -> uint8_t.
+[[nodiscard]] std::int16_t NormalizedStickToInt16(double value) noexcept;
+[[nodiscard]] std::uint8_t NormalizedTriggerToUint8(double value) noexcept;
+
+struct PlaytestStep {
+  PlaytestAction action = PlaytestAction::kWait;
+  std::string label;
+  std::uint32_t user_index = 0U;
+
+  // Button actions (press / hold / release).
+  std::uint16_t button_mask = 0U;
+
+  // Analog stick [-1.0, 1.0] & trigger [0.0, 1.0] targets.
+  std::optional<double> lx;
+  std::optional<double> ly;
+  std::optional<double> rx;
+  std::optional<double> ry;
+  std::optional<double> lt;
+  std::optional<double> rt;
+  bool hold_analog = false;
+
+  // Timing & synchronization.
+  std::uint32_t duration_ms = 0U;
+  std::uint32_t duration_frames = 0U;
+  std::uint32_t release_after_ms = 0U;
+  std::uint32_t ramp_ms = 0U;
+  std::uint32_t wait_swaps = 0U;
+
+  // Capture & visual assertions.
+  std::string golden_file;
+  std::optional<bool> expect_not_black;
+  std::optional<bool> expect_changed_from_prev;
+  std::optional<double> min_non_black_ratio;
+  std::optional<double> max_tile_seam_score;
+  std::optional<double> max_magenta_ratio;
+  std::optional<double> min_golden_ssim;
+
+  // Performance assertions.
+  std::optional<double> min_fps;
+  std::optional<double> max_p99_frame_ms;
+  std::optional<std::uint64_t> max_hitches_100ms;
+  std::optional<std::uint64_t> max_audio_underruns;
+  std::optional<double> max_rss_mib;
+};
+
+struct PlaytestScript;
+
+struct PlaytestScriptLoadResult {
+  bool ok = false;
+  std::string error_message;
+  std::unique_ptr<PlaytestScript> script;
+};
+
+struct PlaytestScript {
+  std::string name = "default_menu_probe";
+  std::string description;
+  std::uint32_t default_max_ms = 8000U;
+  std::uint32_t sample_interval_ms = 4U;
+  std::filesystem::path source_path;
+  std::vector<PlaytestStep> steps;
+
+  [[nodiscard]] static PlaytestScriptLoadResult LoadFromString(std::string_view toml_text);
+  [[nodiscard]] static PlaytestScriptLoadResult LoadFromFile(const std::filesystem::path& path);
+  [[nodiscard]] static PlaytestScript CreateDefaultMenuProbe();
+};
+
+// ============================================================================
+// Automated Visual Quality, Glitch Detection & Golden Comparison
+// ============================================================================
+
+struct FrameVisualMetrics {
+  std::uint32_t width = 0U;
+  std::uint32_t height = 0U;
+  double non_black_ratio = 0.0;
+  double mean_luma = 0.0;
+  double luma_stddev = 0.0;
+  double dominant_color_ratio = 0.0;
+  std::uint32_t unique_quantized_colors = 0U;
+  double edge_energy = 0.0;
+  double magenta_missing_shader_ratio = 0.0;
+  double tile_seam_score = 0.0;
+
+  bool has_prev_comparison = false;
+  double frame_diff_mad = 0.0;
+  double consecutive_ssim = 1.0;
+  double luma_delta_from_prev = 0.0;
+
+  bool has_golden_comparison = false;
+  std::string golden_file;
+  double golden_ssim = 0.0;
+  double golden_psnr_db = 0.0;
+  std::uint8_t max_abs_channel_error = 0U;
+  double mismatched_pixel_ratio = 0.0;
+
+  // Perceptual real-console reference metrics (resilient to H.264/VP9 compression noise,
+  // sensitive to gamma/PWL/7e3/channel-swap/lighting regressions).
+  double ref_color_hist_distance = 0.0;
+  double ref_structural_ssim = 0.0;
+};
+
+struct GoldenCompareResult {
+  bool ok = false;
+  std::string error_message;
+  double ssim = 0.0;
+  double psnr_db = 0.0;
+  double color_hist_distance = 0.0;
+  double structural_ssim = 0.0;
+  std::uint8_t max_abs_channel_error = 0U;
+  double mismatched_pixel_ratio = 0.0;
+  RgbaImage diff_heatmap{};
+};
+
+struct TierDifferentialResult {
+  bool ok = false;
+  bool matches = false;
+  std::string error_message;
+  double ssim = 0.0;
+  double structural_ssim = 0.0;
+  double psnr_db = 0.0;
+  double color_hist_distance = 0.0;
+  std::uint8_t max_abs_channel_error = 0U;
+  double mismatched_pixel_ratio = 0.0;
+  RgbaImage diff_heatmap{};
+  std::string diagnosis;
+};
+
+// ============================================================================
+// Real Xbox 360 Hardware Reference Spec (.reference.toml)
+// ============================================================================
+
+struct ReferenceCheckpoint {
+  std::string id;
+  std::string expected_menu_inputs;
+  std::string local_reference_png;
+  std::string visual_expectations;
+  std::string known_emulation_glitches_to_watch;
+};
+
+struct ReferenceSpec {
+  std::uint32_t title_id = 0U;
+  std::string title_name;
+  std::string engine;
+  std::string publisher;
+  std::uint32_t release_year = 0U;
+
+  std::uint32_t native_width = 1280U;
+  std::uint32_t native_height = 720U;
+  std::string aa_mode;
+  double native_fps = 30.0;
+  std::string vsync_behavior;
+  std::string hdr_edram_notes;
+
+  double min_structural_ssim = 0.72;
+  double max_color_hist_distance = 0.25;
+  double max_tile_seam_score = 1.25;
+  double max_fps_drop_pct = 15.0;
+  bool allow_dynamic_sky_particles = true;
+
+  std::vector<ReferenceCheckpoint> checkpoints;
+  std::filesystem::path source_path;
+
+  [[nodiscard]] const ReferenceCheckpoint* FindCheckpoint(std::string_view id) const noexcept;
+};
+
+struct ReferenceSpecLoadResult {
+  bool ok = false;
+  std::string error_message;
+  ReferenceSpec spec{};
+};
+
+[[nodiscard]] ReferenceSpecLoadResult LoadReferenceSpecFromString(std::string_view toml_text);
+[[nodiscard]] ReferenceSpecLoadResult LoadReferenceSpecFromFile(const std::filesystem::path& path);
+
+struct VisualAnalyzerThresholds {
+  double black_screen_non_black_ratio = 0.005;
+  double flat_solid_dominant_ratio = 0.995;
+  double flat_solid_max_edge_energy = 0.003;
+  double frozen_frame_max_mad = 0.0005;
+  double frozen_frame_min_ssim = 0.9995;
+  double flicker_min_luma_delta = 0.35;
+  double flicker_max_ssim = 0.70;
+  double max_tile_seam_score = 1.25;
+  double max_magenta_ratio = 0.02;
+  double default_min_golden_ssim = 0.95;
+  double min_ref_structural_ssim = 0.0;
+  double max_ref_color_hist_distance = 1.0;
+  std::uint8_t golden_pixel_tolerance = 2U;
+  double low_fps_threshold = 15.0;
+  double stutter_p99_ms_threshold = 50.0;
+  double high_rss_mib_threshold = 4096.0;
+};
+
+enum class IssueSeverity : std::uint8_t {
+  kInfo = 0U,
+  kWarning = 1U,
+  kError = 2U,
+};
+
+enum class IssueCategory : std::uint8_t {
+  kBlackScreen = 0U,
+  kFlatSolidFrame = 1U,
+  kFrozenFrame = 2U,
+  kFlickerSpike = 3U,
+  kTileSeamCorruption = 4U,
+  kMagentaErrorFill = 5U,
+  kGoldenSsimRegression = 6U,
+  kFrameStutter = 7U,
+  kLowFps = 8U,
+  kAudioUnderrun = 9U,
+  kHighRss = 10U,
+  kUnimplementedKernelOrdinal = 11U,
+  kAssertionFailed = 12U,
+};
+
+[[nodiscard]] std::string_view ToString(IssueSeverity severity) noexcept;
+[[nodiscard]] std::string_view ToString(IssueCategory category) noexcept;
+
+struct PlaytestIssue {
+  IssueSeverity severity = IssueSeverity::kInfo;
+  IssueCategory category = IssueCategory::kAssertionFailed;
+  std::size_t step_index = 0U;
+  std::uint64_t frame_index = 0U;
+  std::string screenshot_path;
+  std::string diff_path;
+  double metric_value = 0.0;
+  double threshold = 0.0;
+  std::string diagnosis;
+  std::string suggested_subsystem;
+};
+
+class FrameQualityAnalyzer {
+ public:
+  [[nodiscard]] static FrameVisualMetrics Analyze(const RgbaImage& image,
+                                                  const RgbaImage* prev_image = nullptr,
+                                                  const FrameVisualMetrics* prev_metrics = nullptr);
+
+  // Perceptual HSV + RGB Bhattacharyya color-histogram distance in [0.0, 1.0].
+  [[nodiscard]] static double ComputeColorHistogramDistance(const RgbaImage& a,
+                                                            const RgbaImage& b) noexcept;
+
+  // Downsampled structural luminance SSIM in [0.0, 1.0] (resilient to video codec artifacts).
+  [[nodiscard]] static double ComputeStructuralLumaSsim(const RgbaImage& a, const RgbaImage& b,
+                                                        std::uint32_t downsample_factor = 4U);
+
+  [[nodiscard]] static GoldenCompareResult CompareAgainstGolden(const RgbaImage& actual,
+                                                                const RgbaImage& golden,
+                                                                std::uint8_t pixel_tolerance = 2U,
+                                                                bool allow_resize = false);
+
+  // Tier-A TBDR vs. Tier-B Bit-Exact ROV differential cross-check helper.
+  [[nodiscard]] static TierDifferentialResult CompareTierFrames(
+      std::span<const std::uint8_t> tier_a_rgba, std::span<const std::uint8_t> tier_b_rgba,
+      std::uint32_t width, std::uint32_t height, double min_ssim = 0.98,
+      double max_color_hist_distance = 0.05, std::uint8_t pixel_tolerance = 2U);
+
+  [[nodiscard]] static std::vector<PlaytestIssue> DetectVisualAnomalies(
+      const FrameVisualMetrics& metrics, std::size_t step_index, std::uint64_t frame_index,
+      std::string_view screenshot_path, std::string_view diff_path,
+      const VisualAnalyzerThresholds& thresholds = {}, bool check_frozen = true);
+};
+
+// ============================================================================
+// Correlated Performance & Emulation Telemetry Report
+// ============================================================================
+
+struct PlaytestPerfSummary {
+  std::uint64_t sample_count = 0U;
+  double avg_ms = 0.0;
+  double p50_ms = 0.0;
+  double p95_ms = 0.0;
+  double p99_ms = 0.0;
+  double max_ms = 0.0;
+  double avg_fps = 0.0;
+  std::uint64_t stutters_gt_16_7ms = 0U;
+  std::uint64_t stutters_gt_33_3ms = 0U;
+  std::uint64_t hitches_gt_100ms = 0U;
+  double peak_rss_mib = 0.0;
+  double final_rss_mib = 0.0;
+};
+
+[[nodiscard]] PlaytestPerfSummary ComputePerfSummary(std::span<const double> frame_times_ms,
+                                                     double peak_rss_mib = 0.0,
+                                                     double final_rss_mib = 0.0);
+
+struct PlaytestGpuSummary {
+  std::string backend_name;
+  std::uint64_t draws_executed = 0U;
+  std::uint64_t resolves_executed = 0U;
+  std::uint64_t swaps_committed = 0U;
+  std::uint64_t tier_a_passes = 0U;
+  std::uint64_t tier_b_passes = 0U;
+  std::uint64_t tier_escalations = 0U;
+  std::uint64_t memexport_draws = 0U;
+  std::uint64_t pipeline_compiles = 0U;
+  std::uint64_t shader_compiles = 0U;
+};
+
+struct PlaytestCapturedFrame {
+  std::uint64_t capture_index = 0U;
+  std::uint64_t swap_count = 0U;
+  std::size_t step_index = 0U;
+  std::string label;
+  std::string source;
+  std::string screenshot_path;
+  std::string diff_path;
+  double timestamp_ms = 0.0;
+  FrameVisualMetrics metrics{};
+};
+
+struct PlaytestStepRecord {
+  std::size_t step_index = 0U;
+  PlaytestAction action = PlaytestAction::kWait;
+  std::string label;
+  bool passed = true;
+  double started_ms = 0.0;
+  double duration_ms = 0.0;
+  std::uint64_t swaps_at_start = 0U;
+  std::uint64_t swaps_at_end = 0U;
+  std::string detail;
+};
+
+struct PlaytestRunConfig {
+  std::filesystem::path output_dir = std::filesystem::path(".local-baselines") / "playtest";
+  std::filesystem::path golden_dir;
+  std::optional<ReferenceSpec> reference_spec;
+  std::uint32_t max_ms = 8000U;
+  bool capture_gputrace_on_error = false;
+  bool emit_auto_issues = true;
+  bool write_report_json = true;
+  VisualAnalyzerThresholds thresholds{};
+};
+
+struct PlaytestReport {
+  bool ok = false;
+  bool passed = false;
+  std::string script_name;
+  std::string title_path;
+  std::uint32_t title_id = 0U;
+  std::uint32_t media_id = 0U;
+  std::string output_dir;
+  std::string report_json_path;
+  std::string gputrace_path;
+  double elapsed_ms = 0.0;
+  BootReport boot{};
+  TelemetrySnapshot telemetry{};
+  PlaytestGpuSummary gpu{};
+  PlaytestPerfSummary perf{};
+  std::vector<PlaytestStepRecord> steps;
+  std::vector<PlaytestCapturedFrame> frames;
+  std::vector<PlaytestIssue> issues;
+  std::uint32_t error_count = 0U;
+  std::uint32_t warning_count = 0U;
+  std::uint32_t info_count = 0U;
+  std::string summary;
+};
+
+class PlaytestHarness {
+ public:
+  [[nodiscard]] static PlaytestReport RunTitle(const std::filesystem::path& title_path,
+                                               const EmulatorConfig& emu_config,
+                                               const PlaytestScript& script,
+                                               const PlaytestRunConfig& run_config = {});
+
+  [[nodiscard]] static PlaytestReport RunXexBuffer(std::string_view module_name,
+                                                   std::span<const std::byte> xex_bytes,
+                                                   const EmulatorConfig& emu_config,
+                                                   const PlaytestScript& script,
+                                                   const PlaytestRunConfig& run_config = {});
+
+  [[nodiscard]] static std::string SerializeReportJson(const PlaytestReport& report);
+  [[nodiscard]] static bool WriteReportJson(const PlaytestReport& report,
+                                            const std::filesystem::path& path);
+};
+
+}  // namespace xmetal::runtime

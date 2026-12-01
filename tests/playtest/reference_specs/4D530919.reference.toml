@@ -1,0 +1,103 @@
+# Copyright (c) 2026 X-Metal Contributors
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Real Xbox 360 Hardware Graphics Reference Manifest for Halo 4 (Blam! Engine).
+# Strictly clean-room metadata + verified real Xbox 360 sources (no PC / Halo MCC / Xenia footage).
+# Local reference keyframes extracted by developers live ONLY under:
+#   .local-baselines/playtest/4D530919/reference/<checkpoint_id>.png  (strictly .gitignore'd)
+
+[title]
+title_id = "4D530919"
+name = "Halo 4"
+engine = "Blam!"
+publisher = "Microsoft Studios"
+release_year = 2012
+
+[hardware_spec]
+native_width = 1280
+native_height = 720
+aa_mode = "FXAA (post-process; replaces Halo: Reach TAA and Halo 3 sub-HD)"
+target_fps = 30
+vsync_behavior = "Locked 30 fps with strict v-sync; rare single tear line confined to top overscan row under heavy streaming transitions"
+hdr_edram_notes = """Blam! Engine (343 Industries) on ATI Xenos 10 MiB eDRAM:
+- Native 1280x720 framebuffer (upgraded from Halo 3's 1152x640 dual-buffer HDR) using dual-HDR 7e3 FP10 color targets and custom bloom/tone-mapping resolves.
+- Performs depth-as-color eDRAM tile aliasing for deferred/post-process lighting passes (triggers automatic Tier-A -> Tier-B ROV escalation under gpu.edram_mode = "auto").
+- Heavy GPU memexport usage for character skinning and dynamic particle vertex streams (zero-copy UMA guestRAMBuffer).
+- 6-thread Xenon VMX128 job scheduler relying on 128 B LL/SC reservation granules; 2-disc retail release (Disc 1 Campaign / Play Disc + Disc 2 War Games Multiplayer / Spartan Ops Content Install)."""
+
+[perceptual_thresholds]
+min_structural_ssim = 0.72
+max_color_hist_distance = 0.24
+max_tile_seam_score = 1.25
+max_fps_drop_pct = 10.0
+allow_dynamic_sky_particles = true
+
+[[sources]]
+kind = "hardware_longplay"
+url = "https://longplays.org/infusions/pro_download_panel/download.php?cat_id=14&download_id=3420"
+channel_or_site = "World of Longplays (longplays.org — player: Spazbo4)"
+verified_hardware = "Xbox 360"
+notes = "Original retail Xbox 360 full-campaign no-commentary capture ('Xbox 360 Longplay [133] Halo 4', indexed on https://www.youtube.com/@world-of-longplays). Strictly real Xbox 360 hardware — excludes Halo: The Master Chief Collection (Xbox One/PC) and Xenia."
+
+[[sources]]
+kind = "hardware_longplay"
+url = "https://www.mobygames.com/game/57422/halo-4/screenshots/xbox-360/"
+channel_or_site = "MobyGames (Xbox 360 Hardware Gallery)"
+verified_hardware = "Xbox 360"
+notes = "Platform-segregated original Xbox 360 hardware screenshots verifying native 720p HUD visor framing, typography, Promethean/UNSC lighting, and color grading."
+
+[[sources]]
+kind = "hardware_longplay"
+url = "https://www.speedrun.com/halo_4"
+channel_or_site = "Speedrun.com (filter: Platform = Xbox 360)"
+verified_hardware = "Xbox 360"
+notes = "Verified unedited Xbox 360 retail console runs (filter strictly to Xbox 360 platform to exclude Halo MCC PC/Xbox One runs and emulator captures)."
+
+[[sources]]
+kind = "technical_analysis"
+url = "https://www.eurogamer.net/articles/digitalfoundry-vs-halo-4"
+channel_or_site = "Digital Foundry / Eurogamer"
+verified_hardware = "Xbox 360"
+notes = "Final retail Xbox 360 technical breakdown confirming native 1280x720, FXAA, rock-solid 30 fps v-sync lock with only rare top-overscan tearing, reworked lighting/bloom, and asset streaming."
+
+[[sources]]
+kind = "technical_analysis"
+url = "https://www.eurogamer.net/articles/digitalfoundry-tech-analysis-halo-4-at-e3"
+channel_or_site = "Digital Foundry / Eurogamer"
+verified_hardware = "Xbox 360"
+notes = "Blam! engine rewrite analysis documenting the transition to native 720p + NVIDIA FXAA, 10 MiB eDRAM framebuffer optimization, and dense geometry/alpha handling on Xbox 360."
+
+[[checkpoints]]
+id = "title_screen"
+expected_menu_inputs = "Boot Disc 1 -> wait past 343 Industries / Microsoft Studios intro logos (~15-20s) -> settle on Press Start attract background"
+local_reference_png = ".local-baselines/playtest/4D530919/reference/title_screen.png"
+visual_expectations = "Deep cool steel-blue/slate orbital backdrop with Requiem/UNSC Forward Unto Dawn silhouette, crisp white centered 'HALO 4' logotype with subtle cool-cyan bloom halo, clean 'PRESS START' prompt anchored lower-center, smooth FXAA edges with zero banding or black-crushed gradient steps."
+known_emulation_glitches_to_watch = "Black-box NaN bloom explosion in 7e3 FP10 HDR resolve, missing orbital background skybox due to memexport vertex stream stall, PWL gamma washout making dark slate look milky grey, 80x16 eDRAM tile seams across full-screen lens flares, or XMA2 title choir audio crackle."
+
+[[checkpoints]]
+id = "main_menu"
+expected_menu_inputs = "Press START -> dismiss storage device prompt (A) if shown -> settle on Campaign / Infinity / Forge menu lobby"
+local_reference_png = ".local-baselines/playtest/4D530919/reference/main_menu.png"
+visual_expectations = "Animated 3D real-time UNSC Infinity orbital dock background behind translucent dark-slate menu rail on left ('CAMPAIGN', 'INFINITY', 'FORGE', 'THEATER', 'SETTINGS'), crisp white/cyan vector typography, subtle depth-of-field blur on distant hull geometry, and smooth 30 fps camera orbit."
+known_emulation_glitches_to_watch = "Missing or corrupted 3D background geometry behind menu cards, broken alpha blending causing opaque black menu boxes, inverted depth-of-field blur from 20e4 depth-as-color aliasing failure, or deadlocked menu input when XamInputGetState reports invalid slot."
+
+[[checkpoints]]
+id = "opening_scene"
+expected_menu_inputs = "From main_menu -> A (Campaign) -> A (Start New Campaign / Mission 1: Dawn) -> wait through intro cinematic into UNSC Forward Unto Dawn cryo-bay"
+local_reference_png = ".local-baselines/playtest/4D530919/reference/opening_scene.png"
+visual_expectations = "High-contrast cold cyan cryo-chamber lighting against warm amber emergency warning strobes, Cortana hologram rendering with crisp translucent cyan scanlines and soft volumetric glow, Master Chief visor/armor specular metallic sheen, and smooth facial/armor animation."
+known_emulation_glitches_to_watch = "Missing or spiky deformed character/hologram meshes from broken GPU memexport skinning, Cortana hologram rendering solid opaque cyan or completely invisible due to additive blend/alpha-to-coverage mismatch, severe flickering shadow cascades, or desynced dialogue audio."
+
+[[checkpoints]]
+id = "early_gameplay"
+expected_menu_inputs = "Complete cryo exit prompt (press X/A/LS forward as prompted) -> climb elevator shaft and enter first Covenant boarding corridor on Mission 1: Dawn"
+local_reference_png = ".local-baselines/playtest/4D530919/reference/early_gameplay.png"
+visual_expectations = "Curved Master Chief Mjolnir visor HUD border clearly visible around screen periphery, top-center blue shield bar, top-right Assault Rifle ammo counter & icon, bottom-left motion tracker radar disc, clean 1280x720 weapon viewmodel specular reflections, and grounded dynamic shadows on metallic deck grates."
+known_emulation_glitches_to_watch = "Missing or stretched visor HUD overlay due to kRectangleList / viewport scissor mismatch, floating/missing decals and bullet casings (memexport streams), blocky/offset shadow maps on corridors, inverted depth culling weapons behind walls, or 6-thread Xenon LL/SC physics deadlock."
+
+[[checkpoints]]
+id = "heavy_lighting_stress"
+expected_menu_inputs = "Advance onto exterior hull breach of Forward Unto Dawn (or Requiem opening canyon vista in Mission 2: Requiem) -> pan RS across sun shafts and Covenant plasma fire"
+local_reference_png = ".local-baselines/playtest/4D530919/reference/heavy_lighting_stress.png"
+visual_expectations = "Intense yet controlled 7e3 HDR sun shafts and Covenant plasma/shield bloom with smooth roll-off (no hard clipping or black NaN squares), crisp distant Forerunner spires without Z-fighting, intact alpha particle smoke/sparks, and steady ~30 fps pacing."
+known_emulation_glitches_to_watch = "Spreading black or neon-magenta NaN squares across bright bloom highlights, full-screen over-bright whiteout from wrong 7e3 exponent decode/PWL gamma, severe eDRAM tile-seam striping when Tier-B ROV escalation fails to engage, or Z-fighting on distant vistas from 20e4 depth precision loss."

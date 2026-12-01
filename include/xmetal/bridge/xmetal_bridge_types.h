@@ -131,6 +131,57 @@ typedef struct XMetalPerformanceTelemetry {
   uint8_t reserved[6];
 } XMetalPerformanceTelemetry;
 
+typedef enum XMetalSessionState {
+  XMETAL_SESSION_IDLE = 0,
+  XMETAL_SESSION_LOADING = 1,
+  XMETAL_SESSION_RUNNING = 2,
+  XMETAL_SESSION_PAUSED = 3,
+  XMETAL_SESSION_FAULTED = 4,
+  XMETAL_SESSION_STOPPING = 5,
+} XMetalSessionState;
+
+typedef enum XMetalEdramMode {
+  XMETAL_EDRAM_MODE_AUTO = 0,
+  XMETAL_EDRAM_MODE_TIER_A = 1,
+  XMETAL_EDRAM_MODE_TIER_B = 2,
+} XMetalEdramMode;
+
+typedef struct XMetalGameMetadata {
+  uint32_t title_id;
+  uint32_t media_id;
+  uint32_t pdata_function_count;
+  uint32_t disc_number;
+  uint64_t file_size_bytes;
+  uint8_t valid;
+  uint8_t has_profile;
+  uint8_t reserved[6];
+  char package_format[64];
+  char title_name[128];
+  char engine_family[64];
+  char default_edram_mode[16];
+} XMetalGameMetadata;
+
+typedef struct XMetalRuntimeSnapshot {
+  XMetalSessionState state;
+  uint32_t active_title_id;
+  uint32_t active_media_id;
+  uint32_t active_threads;
+  double fps;
+  double frame_time_ms;
+  uint64_t compiled_functions;
+  uint64_t hle_calls_total;
+  uint64_t gpu_draws;
+  uint64_t tier_a_passes;
+  uint64_t tier_b_passes;
+  uint64_t memexport_draws;
+  uint64_t resident_memory_bytes;
+  uint64_t frame_count;
+  char active_title_name[128];
+  char last_error[256];
+} XMetalRuntimeSnapshot;
+
+typedef void (*XMetalStateChangeCallback)(XMetalSessionState new_state, void* user_data);
+
 #ifdef __cplusplus
 }
 #endif

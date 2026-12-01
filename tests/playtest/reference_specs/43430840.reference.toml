@@ -1,0 +1,95 @@
+# Copyright (c) 2026 X-Metal Contributors
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Real Xbox 360 Hardware Graphics Reference Manifest for Resident Evil: Revelations 2 (MT Framework 2.x).
+# Strictly clean-room metadata + verified real Xbox 360 sources (excludes PS4/Xbox One 1080p/60fps, PC, Switch, PS3, and Xenia).
+# Local reference keyframes extracted by developers live ONLY under:
+#   .local-baselines/playtest/43430840/reference/<checkpoint_id>.png  (strictly .gitignore'd)
+
+[title]
+title_id = "43430840"
+name = "Resident Evil: Revelations 2"
+engine = "MT Framework 2.x"
+publisher = "Capcom"
+release_year = 2015
+
+[hardware_spec]
+native_width = 1280
+native_height = 720
+aa_mode = "FXAA (shader-based post-process anti-aliasing; softer than MSAA on legacy 7th-gen hardware)"
+target_fps = 30
+vsync_behavior = "Hard-capped at 30 fps with internal double-buffered v-sync; contains hard screen tearing but exhibits micro-stutters and half-rate judder during heavy volumetric fog, door area loads, and optical-disc streaming transitions"
+hdr_edram_notes = """MT Framework 2.x (Capcom) on ATI Xenos 10 MiB eDRAM:
+- Native 1280x720 framebuffer with deferred lighting MRT G-buffer passes and 20e4 reversed-Z floating-point depth resolves inside 10 MiB eDRAM.
+- Relies on kRectangleList full-screen deferred lighting quads, 7e3 HDR flashlight/volumetric fog bloom, and depth-as-color eDRAM tile aliasing (automatic Tier-A -> Tier-B ROV escalation via gpu.edram_mode = "auto").
+- Episodic disc/package architecture (Episodes 1-4 + Raid Mode); requires proper STFS/DLC content-pack mounting for Episodes 2-4."""
+
+[perceptual_thresholds]
+min_structural_ssim = 0.69
+max_color_hist_distance = 0.26
+max_tile_seam_score = 1.25
+max_fps_drop_pct = 15.0
+allow_dynamic_sky_particles = true
+
+[[sources]]
+kind = "hardware_longplay"
+url = "https://www.mobygames.com/game/71735/resident-evil-revelations-2/screenshots/xbox-360/"
+channel_or_site = "MobyGames (Xbox 360 Hardware Gallery)"
+verified_hardware = "Xbox 360"
+notes = "Platform-segregated original Xbox 360 hardware captures (strictly excluding PS4/Xbox One 1080p/60fps, PC, PS3, and Switch ports) showing Episode 1 Penal Colony darkness, Claire/Moira flashlight volumetrics, and 720p FXAA presentation."
+
+[[sources]]
+kind = "hardware_longplay"
+url = "https://www.speedrun.com/re_revelations_2"
+channel_or_site = "Speedrun.com (filter: Platform = Xbox 360)"
+verified_hardware = "Xbox 360"
+notes = "Verified retail Xbox 360 console runs (filter strictly to Platform = Xbox 360 to exclude PS4, Xbox One, PC, PS3, and Xenia captures)."
+
+[[sources]]
+kind = "hardware_longplay"
+url = "https://www.trueachievements.com/game/Resident-Evil-Revelations-2/walkthrough"
+channel_or_site = "TrueAchievements (Xbox 360)"
+verified_hardware = "Xbox 360"
+notes = "Xbox 360 walkthrough & platform notes covering Episode 1 Penal Colony progression, co-op character swap (Claire/Moira), and retail Xbox 360 disc vs HDD streaming behavior."
+
+[[sources]]
+kind = "technical_analysis"
+url = "https://www.eurogamer.net/digitalfoundry-2015-face-off-resident-evil-revelations-2"
+channel_or_site = "Digital Foundry / Eurogamer"
+verified_hardware = "Xbox 360"
+notes = "Digital Foundry MT Framework 2.x technical architecture analysis detailing FXAA, deferred lighting, and volumetric effects; cross-referenced with 7th-gen Xbox 360 baseline specs (1280x720, 30 fps hard cap, double-buffered v-sync)."
+
+[[checkpoints]]
+id = "title_screen"
+expected_menu_inputs = "Boot disc -> wait past Capcom / MT Framework logos (~12s) -> settle on Press Any Button / Title screen"
+local_reference_png = ".local-baselines/playtest/43430840/reference/title_screen.png"
+visual_expectations = "Cold desaturated teal-and-charcoal abandoned prison island backdrop with faint floating dust/fog, sharp glowing red-and-white 'RESIDENT EVIL REVELATIONS 2' logo centered, pulsing crimson status bracelet motif, and clean white footer prompt."
+known_emulation_glitches_to_watch = "Startup freeze or threading stall before first VdSwap, crushed pure-black background hiding subtle prison silhouettes due to PWL/sRGB gamma error, XMA2 title music cutting out completely, or 80x16 eDRAM tile seams across dark fog gradients."
+
+[[checkpoints]]
+id = "main_menu"
+expected_menu_inputs = "Press START/A -> confirm storage device (A) -> settle on Campaign / Raid Mode / Options menu"
+local_reference_png = ".local-baselines/playtest/43430840/reference/main_menu.png"
+visual_expectations = "Atmospheric dark-slate industrial menu layout ('CAMPAIGN', 'RAID MODE', 'EXTRAS', 'OPTIONS'), crisp high-contrast white typography with pale-red active highlight, visible episode selection tiles, and clean translucent dark overlay panels."
+known_emulation_glitches_to_watch = "Episodes 2-4 locked/missing when STFS content packages fail to mount cleanly, corrupted kRectangleList UI blur backdrops, broken font alpha masks, or XMA2 episode-screen audio dropout."
+
+[[checkpoints]]
+id = "opening_scene"
+expected_menu_inputs = "Select 'CAMPAIGN' (A) -> 'EPISODE 1: PENAL COLONY' (A) -> Normal (A) -> wait past Terra Save party kidnapping intro into Claire's unlocked prison cell"
+local_reference_png = ".local-baselines/playtest/43430840/reference/opening_scene.png"
+visual_expectations = "Oppressive low-key prison cell lighting with cool fluorescent corridor spill through rusted bars, detailed damp concrete normal/specular reflections, glowing green/orange status wristband on Claire's wrist, and subtle film-grain/FXAA softness without severe shadow banding."
+known_emulation_glitches_to_watch = "Inverted 20e4 reversed-Z floating-point depth causing walls/bars to clip through Claire or disappear entirely, missing deferred MRT G-buffer lighting leaving the cell flat full-bright or pitch black, or broken shadow-map projection through cell bars."
+
+[[checkpoints]]
+id = "early_gameplay"
+expected_menu_inputs = "Exit cell (LS up) -> reunite with Moira -> pick up flashlight & crowbar -> press Y to swap/test Moira's flashlight beam down the dark detention corridor"
+local_reference_png = ".local-baselines/playtest/43430840/reference/early_gameplay.png"
+visual_expectations = "Focused cone of warm-white volumetric flashlight light piercing the dark corridor with accurate soft falloff, specular glint off wet stone floors and rusted metal doors, glowing bracelet/HUD weapon indicator in lower-right, and smooth 25-30 fps traversal."
+known_emulation_glitches_to_watch = "Flashlight cone failing to illuminate surfaces or rendering as a solid opaque white triangle (broken deferred kRectangleList light-volume quad), missing volumetric dust cone, blocky 80x16 eDRAM resolve seams in near-black shadow gradients, or severe micro-stutters on door transitions."
+
+[[checkpoints]]
+id = "heavy_lighting_stress"
+expected_menu_inputs = "Reach the rusted gear/flame-trap execution room or outdoor rain/searchlight courtyard in Episode 1 -> sweep Moira's focused flashlight (LT) across Afflicted enemies and fire/fog"
+local_reference_png = ".local-baselines/playtest/43430840/reference/heavy_lighting_stress.png"
+visual_expectations = "Simultaneous dynamic shadow-casting flashlight beam, flickering amber fire-trap glow, and dense drifting volumetric fog layered cleanly with 7e3 HDR bloom and intact depth sorting around spinning trap blades and enemies."
+known_emulation_glitches_to_watch = "Full-screen black or magenta NaN bloom corruption when flashlight and fire HDR highlights overlap, Z-fighting or broken depth-buffer fog clipping (20e4 depth precision/aliasing bug), MRT G-buffer channel swap producing neon-green/purple normal-map leaks, or audio crackle under multi-enemy load."

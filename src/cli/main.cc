@@ -45,6 +45,8 @@
 #include "xmetal/vfs/virtual_file_system.h"
 #include "xmetal/vfs/xcontent_device.h"
 
+#include "playtest_runner.h"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -271,13 +273,20 @@ void PrintUsage() {
       << "  xmetal-cli --benchmark-aot=<tier1|tier2> [--bench-batches 7000]\n"
       << "  xmetal-cli --games-dir <dir> "
          "--stage=<vfs-xex|ppc-scan|kernel-boot|shader-sweep|frame-capture|audio-soak|"
-         "gpu-accuracy|full-soak>\n"
+         "gpu-accuracy|full-soak|playtest>\n"
       << "             [--smoke|--full] [--gpu=null|metal4] [--audio=null|auhal]\n"
       << "             [--input=null|gamecontroller] [--timeout-ms 1500]\n"
       << "             [--capture-frame=<N>] [--report-json <path>] [--baseline-dir <dir>]\n"
+      << "  xmetal-cli --stage=playtest (--title=<path> | --games-dir=<dir>)\n"
+      << "             [--playtest-script=<path.toml>] "
+         "[--playtest-ref-spec=<path.reference.toml>]\n"
+      << "             [--playtest-out=<dir>] [--playtest-golden-dir=<dir>]\n"
+      << "             [--playtest-max-ms=8000] [--playtest-gpu=metal4|null]\n"
+      << "             [--playtest-capture-gputrace-on-error] [--smoke|--full]\n"
+      << "             [--report-json <path>]\n"
       << "  xmetal-cli --system-update-dir <dir> "
          "--stage=<vfs-xex|ppc-scan|kernel-boot|shader-sweep|frame-capture|audio-soak|"
-         "gpu-accuracy|full-soak>\n"
+         "gpu-accuracy|full-soak|playtest>\n"
       << "             [--smoke|--full] [--report-json <path>] [--baseline-dir <dir>]\n"
       << "\nCVar overrides (CLI > Env XMETAL_* > TOML > Default):\n"
       << "  --general.log_level=<trace|debug|info|warn|error|off>\n"
@@ -6852,6 +6861,14 @@ int RunCli(int argc, char* argv[]) {
   std::optional<fs::path> vfs_dump_path;
   std::optional<fs::path> games_dir;
   std::optional<fs::path> system_update_dir;
+  std::optional<fs::path> title_path;
+  std::optional<fs::path> playtest_script;
+  std::optional<fs::path> playtest_ref_spec;
+  std::optional<fs::path> playtest_out;
+  std::optional<fs::path> playtest_golden_dir;
+  std::uint32_t playtest_max_ms = 8000U;
+  std::string playtest_gpu_arg = "metal4";
+  bool playtest_capture_gputrace_on_error = false;
   std::optional<fs::path> report_json;
   std::optional<fs::path> baseline_dir;
   std::string stage;
@@ -6966,6 +6983,27 @@ int RunCli(int argc, char* argv[]) {
       games_dir = fs::path(val);
     } else if (take_value(i, arg, "--system-update-dir", &val)) {
       system_update_dir = fs::path(val);
+    } else if (take_value(i, arg, "--title", &val)) {
+      title_path = fs::path(val);
+    } else if (take_value(i, arg, "--playtest-script", &val)) {
+      playtest_script = fs::path(val);
+    } else if (take_value(i, arg, "--playtest-ref-spec", &val)) {
+      playtest_ref_spec = fs::path(val);
+    } else if (take_value(i, arg, "--playtest-out", &val)) {
+      playtest_out = fs::path(val);
+    } else if (take_value(i, arg, "--playtest-golden-dir", &val)) {
+      playtest_golden_dir = fs::path(val);
+    } else if (take_value(i, arg, "--playtest-max-ms", &val)) {
+      try {
+        playtest_max_ms = static_cast<std::uint32_t>(std::stoul(val));
+      } catch (...) {
+        std::cerr << "Invalid --playtest-max-ms value: " << val << "\n";
+        return 1;
+      }
+    } else if (take_value(i, arg, "--playtest-gpu", &val)) {
+      playtest_gpu_arg = val;
+    } else if (arg == "--playtest-capture-gputrace-on-error") {
+      playtest_capture_gputrace_on_error = true;
     } else if (take_value(i, arg, "--stage", &val)) {
       stage = val;
     } else if (take_value(i, arg, "--report-json", &val)) {
@@ -7093,6 +7131,25 @@ int RunCli(int argc, char* argv[]) {
     exit_code = RunPpcBenchmarks(bench_name, bench_threads, bench_duration_ms, mem_cfg);
   } else if (vfs_dump_path.has_value()) {
     exit_code = RunVfsDump(*vfs_dump_path);
+  } else if (EqualsIgnoreCaseAscii(stage, "playtest")) {
+    xmetal::cli::PlaytestCliOptions pt_opts{};
+    pt_opts.title_path = std::move(title_path);
+    pt_opts.games_dir = std::move(games_dir);
+    pt_opts.system_update_dir = std::move(system_update_dir);
+    pt_opts.script_path = std::move(playtest_script);
+    pt_opts.ref_spec_path = std::move(playtest_ref_spec);
+    if (playtest_out.has_value()) {
+      pt_opts.output_dir = std::move(*playtest_out);
+      pt_opts.output_dir_explicit = true;
+    }
+    pt_opts.golden_dir = std::move(playtest_golden_dir);
+    pt_opts.report_json = std::move(report_json);
+    pt_opts.max_ms = timeout_ms_opt.value_or(playtest_max_ms);
+    pt_opts.full_mode = full_mode;
+    pt_opts.capture_gputrace_on_error = playtest_capture_gputrace_on_error;
+    pt_opts.gpu_backend = std::move(playtest_gpu_arg);
+    pt_opts.base_emu_config = build_emulator_config();
+    exit_code = xmetal::cli::RunPlaytestStage(pt_opts);
   } else if (games_dir.has_value() || system_update_dir.has_value()) {
     if (stage.empty()) {
       stage = "vfs-xex";
@@ -7109,7 +7166,7 @@ int RunCli(int argc, char* argv[]) {
         !is_audio_soak && !is_gpu_accuracy && !is_full_soak) {
       std::cerr << "Unsupported stage '" << stage
                 << "' (supported: vfs-xex, ppc-scan, kernel-boot, shader-sweep, frame-capture, "
-                   "audio-soak, gpu-accuracy, full-soak)\n";
+                   "audio-soak, gpu-accuracy, full-soak, playtest)\n";
       exit_code = 1;
     } else if (is_full_soak) {
       xmetal::memory::MemoryConfig mem_cfg{};

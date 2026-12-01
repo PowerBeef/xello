@@ -1,0 +1,167 @@
+// Copyright (c) 2026 X-Metal Contributors
+// SPDX-License-Identifier: BSD-3-Clause
+
+import AppKit
+import SwiftUI
+
+/// Settings > System & Caches (`settings.tab.system`) managing Tier-2 `.xmaot` AOT cache,
+/// `MTL4Archive` shader archive footprint, and clean-room storage locations.
+struct SystemSettingsView: View {
+  let session: EmulatorSession
+
+  @Environment(\.colorScheme) private var colorScheme
+  @State private var confirmClearAot = false
+  @State private var confirmClearShaders = false
+
+  var body: some View {
+    Form {
+      Section("Tier-2 AOT Cache (.xmaot)") {
+        Toggle(
+          "Enable Background Efficiency-Core AOT Cache",
+          isOn: Binding(
+            get: { session.preferences.aotCacheEnabled },
+            set: { session.preferences.aotCacheEnabled = $0 }
+          )
+        )
+        .accessibilityIdentifier(AccessibilityID.settingsAotCacheToggle)
+
+        LabeledContent("Warm-Boot Load Time") {
+          Text(String(format: "%.1f ms", session.performanceTelemetry.aotWarmLoadMs))
+            .font(DesignTokens.monoTelemetryFont)
+            .monospacedDigit()
+        }
+
+        LabeledContent("Cached Functions / Gameplay W^X Toggles") {
+          let activeFuncs = session.performanceTelemetry.aotActiveFunctions
+          let wxToggles = session.performanceTelemetry.aotGameplayWxToggles
+          Text("\(activeFuncs) funcs · \(wxToggles) W^X")
+            .font(DesignTokens.monoTelemetryFont)
+            .monospacedDigit()
+        }
+
+        LabeledContent("On-Disk Footprint") {
+          HStack(spacing: DesignTokens.Spacing.md) {
+            Text(
+              ByteCountFormatter.string(
+                fromByteCount: Int64(session.aotCacheBytesOnDisk),
+                countStyle: .file
+              )
+            )
+            .font(DesignTokens.monoTelemetryFont)
+            .monospacedDigit()
+
+            Button("Clear AOT Cache", role: .destructive) {
+              confirmClearAot = true
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .accessibilityIdentifier(AccessibilityID.settingsClearAotCacheButton)
+          }
+        }
+      }
+
+      Section("Metal 4.1 Shader Archive (MTL4Archive)") {
+        Toggle(
+          "Enable Persistent Metal 4.1 Shader Cache",
+          isOn: Binding(
+            get: { session.preferences.shaderCacheEnabled },
+            set: { session.preferences.shaderCacheEnabled = $0 }
+          )
+        )
+        .accessibilityIdentifier(AccessibilityID.settingsShaderCacheToggle)
+
+        LabeledContent("Archive Load Time") {
+          Text(String(format: "%.1f ms", session.performanceTelemetry.shaderArchiveLoadMs))
+            .font(DesignTokens.monoTelemetryFont)
+            .monospacedDigit()
+        }
+
+        LabeledContent("On-Disk Footprint") {
+          HStack(spacing: DesignTokens.Spacing.md) {
+            Text(
+              ByteCountFormatter.string(
+                fromByteCount: Int64(session.shaderCacheBytesOnDisk),
+                countStyle: .file
+              )
+            )
+            .font(DesignTokens.monoTelemetryFont)
+            .monospacedDigit()
+
+            Button("Clear Shader Cache", role: .destructive) {
+              confirmClearShaders = true
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .accessibilityIdentifier(AccessibilityID.settingsClearShaderCacheButton)
+          }
+        }
+      }
+
+      Section("Clean-Room & Local Storage") {
+        LabeledContent("Core HLE Kernel Status") {
+          Label("Clean-Room BSD-3-Clause (Zero Firmware Required)", systemImage: "checkmark.shield")
+            .font(.caption)
+            .foregroundStyle(DesignTokens.statusSuccess(for: colorScheme))
+        }
+
+        LabeledContent("Application Support") {
+          Button("Reveal in Finder") {
+            let dir = XMetalStoragePaths.applicationSupportDirectory
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            NSWorkspace.shared.activateFileViewerSelecting([dir])
+          }
+          .buttonStyle(.bordered)
+          .controlSize(.small)
+        }
+
+        LabeledContent("Local Caches") {
+          Button("Reveal in Finder") {
+            let dir = XMetalStoragePaths.cachesDirectory
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            NSWorkspace.shared.activateFileViewerSelecting([dir])
+          }
+          .buttonStyle(.bordered)
+          .controlSize(.small)
+        }
+
+        if let status = session.cacheStatusMessage {
+          Text(status)
+            .font(.caption)
+            .foregroundStyle(DesignTokens.statusInfo(for: colorScheme))
+        }
+      }
+    }
+    .formStyle(.grouped)
+    .accessibilityIdentifier(AccessibilityID.settingsTabSystem)
+    .confirmationDialog(
+      "Clear Tier-2 AOT Cache?",
+      isPresented: $confirmClearAot,
+      titleVisibility: .visible
+    ) {
+      Button("Clear AOT Cache", role: .destructive) {
+        session.clearCaches(aot: true, shaders: false)
+      }
+      Button("Cancel", role: .cancel) {}
+    } message: {
+      Text(
+        "Removes compiled .xmaot cache files. Games remain untouched and will regenerate "
+          + "AOT caches in the background on next boot."
+      )
+    }
+    .confirmationDialog(
+      "Clear Metal 4.1 Shader Cache?",
+      isPresented: $confirmClearShaders,
+      titleVisibility: .visible
+    ) {
+      Button("Clear Shader Cache", role: .destructive) {
+        session.clearCaches(aot: false, shaders: true)
+      }
+      Button("Cancel", role: .cancel) {}
+    } message: {
+      Text(
+        "Removes cached MTL4Archive shader binaries. Pipelines will recompile "
+          + "asynchronously via MTL4Compiler on next launch."
+      )
+    }
+  }
+}

@@ -1,0 +1,1375 @@
+// Copyright (c) 2026 X-Metal Contributors
+// SPDX-License-Identifier: BSD-3-Clause
+
+#include "xmetal/runtime/playtest_harness.h"
+
+#include "xmetal/base/bit_ops.h"
+#include "xmetal/base/endian.h"
+#include "xmetal/hid/xinput_state.h"
+#include "xmetal/kernel/xex_headers.h"
+#include "xmetal/runtime/emulator.h"
+
+#include <algorithm>
+#include <array>
+#include <catch2/catch_approx.hpp>
+#include <catch2/catch_test_macros.hpp>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace {
+
+namespace fs = std::filesystem;
+using xmetal::base::AlignUp;
+using xmetal::base::StoreBigEndian;
+using xmetal::base::StoreLittleEndian;
+using namespace xmetal::kernel;
+using namespace xmetal::runtime;
+
+// ============================================================================
+// Synthetic RGBA8 Pattern Builders for Visual Quality & Anomaly Matrix Tests
+// ============================================================================
+
+[[nodiscard]] RgbaImage MakeSolidImage(std::uint32_t w, std::uint32_t h, std::uint8_t r,
+                                       std::uint8_t g, std::uint8_t b, std::uint8_t a = 255U) {
+  RgbaImage img{};
+  img.width = w;
+  img.height = h;
+  img.rgba.resize(static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4U);
+  for (std::size_t i = 0U; i < img.pixel_count(); ++i) {
+    img.rgba[i * 4U + 0U] = r;
+    img.rgba[i * 4U + 1U] = g;
+    img.rgba[i * 4U + 2U] = b;
+    img.rgba[i * 4U + 3U] = a;
+  }
+  return img;
+}
+
+// Smooth 3D-like procedural landscape with sky gradient, shaded sphere, horizon, and UI bar.
+// Zero periodic tile seams, rich color histogram, healthy Sobel edge energy, zero magenta.
+[[nodiscard]] RgbaImage MakeCleanSceneImage(std::uint32_t w, std::uint32_t h,
+                                            std::uint32_t shift_x = 0U) {
+  RgbaImage img{};
+  img.width = w;
+  img.height = h;
+  img.rgba.resize(static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4U);
+
+  const double cx = static_cast<double>(w) * 0.5 + static_cast<double>(shift_x);
+  const double cy = static_cast<double>(h) * 0.48;
+  const double radius = static_cast<double>(std::min(w, h)) * 0.24;
+
+  for (std::uint32_t y = 0U; y < h; ++y) {
+    const double v = static_cast<double>(y) / static_cast<double>(h);
+    for (std::uint32_t x = 0U; x < w; ++x) {
+      const double u = static_cast<double>(x) / static_cast<double>(w);
+      double r = 0.0;
+      double g = 0.0;
+      double b = 0.0;
+
+      if (v < 0.55) {
+        // Sky gradient (deep cobalt to warm horizon).
+        const double t = v / 0.55;
+        r = 20.0 + 150.0 * t;
+        g = 60.0 + 135.0 * t;
+        b = 145.0 + 75.0 * (1.0 - 0.5 * t);
+      } else {
+        // Shaded terrain with non-periodic gentle wave variation.
+        const double t = (v - 0.55) / 0.45;
+        const double wave = 0.5 + 0.5 * std::sin((u * 13.0) + (v * 9.0));
+        r = 42.0 + 45.0 * t + 18.0 * wave;
+        g = 95.0 + 70.0 * (1.0 - t) + 22.0 * wave;
+        b = 38.0 + 30.0 * t;
+      }
+
+      // Shaded 3D sphere centered near (cx, cy).
+      const double dx = static_cast<double>(x) - cx;
+      const double dy = static_cast<double>(y) - cy;
+      const double dist2 = dx * dx + dy * dy;
+      if (dist2 < radius * radius) {
+        const double nx = dx / radius;
+        const double ny = dy / radius;
+        const double nz = std::sqrt(std::max(0.0, 1.0 - nx * nx - ny * ny));
+        const double ndotl = std::max(0.15, -0.45 * nx - 0.55 * ny + 0.70 * nz);
+        r = 225.0 * ndotl;
+        g = 175.0 * ndotl;
+        b = 75.0 * ndotl + 30.0;
+      }
+
+      // Crisp HUD health/status bar in normalized top-left coordinates (resolution-independent).
+      if (u >= 0.07 && u <= 0.44 && v >= 0.07 && v <= 0.14) {
+        r = 235.0;
+        g = 215.0;
+        b = 55.0;
+      }
+
+      const std::size_t off = (static_cast<std::size_t>(y) * w + x) * 4U;
+      img.rgba[off + 0U] = static_cast<std::uint8_t>(std::clamp(r, 0.0, 255.0));
+      img.rgba[off + 1U] = static_cast<std::uint8_t>(std::clamp(g, 0.0, 255.0));
+      img.rgba[off + 2U] = static_cast<std::uint8_t>(std::clamp(b, 0.0, 255.0));
+      img.rgba[off + 3U] = 255U;
+    }
+  }
+  return img;
+}
+
+[[nodiscard]] bool HasIssueCategory(const std::vector<PlaytestIssue>& issues,
+                                    IssueCategory category) noexcept {
+  for (const auto& iss : issues) {
+    if (iss.category == category) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// ============================================================================
+// Minimal Big-Endian PPC64 Encoders & Interactive Synthetic XEX2 Builder
+// ============================================================================
+
+[[nodiscard]] constexpr std::uint32_t PpcAddi(std::uint32_t rd, std::uint32_t ra,
+                                              std::int16_t simm) noexcept {
+  return (14U << 26U) | ((rd & 31U) << 21U) | ((ra & 31U) << 16U) |
+         static_cast<std::uint32_t>(static_cast<std::uint16_t>(simm));
+}
+
+[[nodiscard]] constexpr std::uint32_t PpcAddis(std::uint32_t rd, std::uint32_t ra,
+                                               std::int16_t simm) noexcept {
+  return (15U << 26U) | ((rd & 31U) << 21U) | ((ra & 31U) << 16U) |
+         static_cast<std::uint32_t>(static_cast<std::uint16_t>(simm));
+}
+
+[[nodiscard]] constexpr std::uint32_t PpcOri(std::uint32_t ra, std::uint32_t rs,
+                                             std::uint16_t uimm) noexcept {
+  return (24U << 26U) | ((rs & 31U) << 21U) | ((ra & 31U) << 16U) | uimm;
+}
+
+[[nodiscard]] constexpr std::uint32_t PpcAndiDot(std::uint32_t ra, std::uint32_t rs,
+                                                 std::uint16_t uimm) noexcept {
+  return (28U << 26U) | ((rs & 31U) << 21U) | ((ra & 31U) << 16U) | uimm;
+}
+
+[[nodiscard]] constexpr std::uint32_t PpcAdd(std::uint32_t rd, std::uint32_t ra,
+                                             std::uint32_t rb) noexcept {
+  return (31U << 26U) | ((rd & 31U) << 21U) | ((ra & 31U) << 16U) | ((rb & 31U) << 11U) |
+         (266U << 1U);
+}
+
+[[nodiscard]] constexpr std::uint32_t PpcLwz(std::uint32_t rd, std::uint32_t ra,
+                                             std::int16_t disp) noexcept {
+  return (32U << 26U) | ((rd & 31U) << 21U) | ((ra & 31U) << 16U) |
+         static_cast<std::uint32_t>(static_cast<std::uint16_t>(disp));
+}
+
+[[nodiscard]] constexpr std::uint32_t PpcLhz(std::uint32_t rd, std::uint32_t ra,
+                                             std::int16_t disp) noexcept {
+  return (40U << 26U) | ((rd & 31U) << 21U) | ((ra & 31U) << 16U) |
+         static_cast<std::uint32_t>(static_cast<std::uint16_t>(disp));
+}
+
+[[nodiscard]] constexpr std::uint32_t PpcLha(std::uint32_t rd, std::uint32_t ra,
+                                             std::int16_t disp) noexcept {
+  return (42U << 26U) | ((rd & 31U) << 21U) | ((ra & 31U) << 16U) |
+         static_cast<std::uint32_t>(static_cast<std::uint16_t>(disp));
+}
+
+[[nodiscard]] constexpr std::uint32_t PpcStw(std::uint32_t rs, std::uint32_t ra,
+                                             std::int16_t disp) noexcept {
+  return (36U << 26U) | ((rs & 31U) << 21U) | ((ra & 31U) << 16U) |
+         static_cast<std::uint32_t>(static_cast<std::uint16_t>(disp));
+}
+
+[[nodiscard]] constexpr std::uint32_t PpcStwu(std::uint32_t rs, std::uint32_t ra,
+                                              std::int16_t disp) noexcept {
+  return (37U << 26U) | ((rs & 31U) << 21U) | ((ra & 31U) << 16U) |
+         static_cast<std::uint32_t>(static_cast<std::uint16_t>(disp));
+}
+
+[[nodiscard]] constexpr std::uint32_t PpcStd(std::uint32_t rs, std::uint32_t ra,
+                                             std::int16_t disp) noexcept {
+  return (62U << 26U) | ((rs & 31U) << 21U) | ((ra & 31U) << 16U) |
+         (static_cast<std::uint32_t>(static_cast<std::uint16_t>(disp)) & 0xFFFCU);
+}
+
+[[nodiscard]] constexpr std::uint32_t PpcStdu(std::uint32_t rs, std::uint32_t ra,
+                                              std::int16_t disp) noexcept {
+  return PpcStd(rs, ra, disp) | 1U;
+}
+
+[[nodiscard]] constexpr std::uint32_t PpcMflr(std::uint32_t rd) noexcept {
+  return (31U << 26U) | ((rd & 31U) << 21U) | (8U << 16U) | (339U << 1U);
+}
+
+[[nodiscard]] constexpr std::uint32_t PpcBl(std::uint32_t pc, std::uint32_t target) noexcept {
+  const std::uint32_t delta = target - pc;
+  return (18U << 26U) | (delta & 0x03FFFFFCU) | 1U;
+}
+
+[[nodiscard]] constexpr std::uint32_t PpcB(std::uint32_t pc, std::uint32_t target) noexcept {
+  const std::uint32_t delta = target - pc;
+  return (18U << 26U) | (delta & 0x03FFFFFCU);
+}
+
+[[nodiscard]] constexpr std::uint32_t PpcCmpwi(std::uint32_t ra, std::int16_t simm) noexcept {
+  return (11U << 26U) | ((ra & 31U) << 16U) |
+         static_cast<std::uint32_t>(static_cast<std::uint16_t>(simm));
+}
+
+[[nodiscard]] constexpr std::uint32_t PpcBeq(std::uint32_t pc, std::uint32_t target) noexcept {
+  const std::uint32_t delta = target - pc;
+  return (16U << 26U) | (12U << 21U) | (2U << 16U) | (delta & 0xFFFCU);
+}
+
+[[nodiscard]] constexpr std::uint32_t PpcBne(std::uint32_t pc, std::uint32_t target) noexcept {
+  const std::uint32_t delta = target - pc;
+  return (16U << 26U) | (4U << 21U) | (2U << 16U) | (delta & 0xFFFCU);
+}
+
+[[nodiscard]] constexpr std::uint32_t PpcBle(std::uint32_t pc, std::uint32_t target) noexcept {
+  // Branch if not GT (BO=4, BI=1).
+  const std::uint32_t delta = target - pc;
+  return (16U << 26U) | (4U << 21U) | (1U << 16U) | (delta & 0xFFFCU);
+}
+
+[[nodiscard]] constexpr std::uint32_t PpcRlwinm(std::uint32_t ra, std::uint32_t rs,
+                                                std::uint32_t sh, std::uint32_t mb,
+                                                std::uint32_t me) noexcept {
+  return (21U << 26U) | ((rs & 31U) << 21U) | ((ra & 31U) << 16U) | ((sh & 31U) << 11U) |
+         ((mb & 31U) << 6U) | ((me & 31U) << 1U);
+}
+
+struct PpcAsm {
+  std::uint32_t base_va = 0U;
+  std::vector<std::uint32_t> words;
+
+  [[nodiscard]] std::uint32_t Pc() const noexcept {
+    return base_va + static_cast<std::uint32_t>(words.size() * 4U);
+  }
+
+  void Emit(std::uint32_t w) { words.push_back(w); }
+
+  void LoadU32(std::uint32_t rd, std::uint32_t val) {
+    const auto hi = static_cast<std::int16_t>((val >> 16U) & 0xFFFFU);
+    const auto lo = static_cast<std::uint16_t>(val & 0xFFFFU);
+    Emit(PpcAddis(rd, 0U, hi));
+    if (lo != 0U) {
+      Emit(PpcOri(rd, rd, lo));
+    }
+  }
+
+  void Call(std::uint32_t target_va) { Emit(PpcBl(Pc(), target_va)); }
+};
+
+struct SynthImport {
+  std::string library;
+  std::uint16_t ordinal = 0U;
+};
+
+constexpr std::uint32_t k_pt_img_base = 0x82000000U;
+constexpr std::uint32_t k_pt_img_size = 0x6000U;
+constexpr std::uint32_t k_pt_main_rva = 0x1000U;
+constexpr std::uint32_t k_pt_main_va = k_pt_img_base + k_pt_main_rva;
+constexpr std::uint32_t k_pt_data_va = k_pt_img_base + 0x4000U;
+constexpr std::uint32_t k_pt_fb_va = 0xA1000000U;  // Physical 64K mirror @ 16 MiB (permanently RW)
+constexpr std::uint32_t k_pt_title_id = 0x584D0009U;
+constexpr std::uint32_t k_pt_media_id = 0x99990009U;
+
+constexpr std::uint32_t k_pt_input_state_va = k_pt_data_va + 0x000U;
+constexpr std::uint32_t k_pt_delay_va = k_pt_data_va + 0x020U;
+constexpr std::uint32_t k_pt_scene_va = k_pt_data_va + 0x030U;
+
+// Builds an interactive synthetic PPC64 XEX2 guest that continuously:
+//  1. Polls XamInputGetState(0, 0, &input_state).
+//  2. Updates its persistent scene mode when START, DPAD_DOWN, A, B, or analog thumb_lx > 10000
+//     are observed (pressing B triggers a deliberate magenta error-shader regression!).
+//  3. Renders a distinct multi-color textured 1280x720 RGBA8 frame into k_pt_fb_va.
+//  4. Presents via VdSwap(k_pt_fb_va, ...) and sleeps 5 ms via KeDelayExecutionThread.
+[[nodiscard]] std::vector<std::byte> BuildInteractivePlaytestGuestXex2() {
+  const std::vector<SynthImport> imports = {
+      {.library = "xam.xex", .ordinal = 0x0191U},       // 0: XamInputGetState
+      {.library = "xboxkrnl.exe", .ordinal = 0x025BU},  // 1: VdSwap
+      {.library = "xboxkrnl.exe", .ordinal = 0x005AU},  // 2: KeDelayExecutionThread
+  };
+  const auto thunk = [](std::size_t idx) -> std::uint32_t {
+    return k_pt_img_base + 0x2000U + static_cast<std::uint32_t>(idx * 16U);
+  };
+
+  PpcAsm m{.base_va = k_pt_main_va, .words = {}};
+  m.Emit(PpcMflr(0U));
+  m.Emit(PpcStdu(1U, 1U, -0x80));
+  m.Emit(PpcStd(0U, 1U, 0x70));
+
+  // Initialize persistent scene_mode = 0.
+  m.LoadU32(25U, k_pt_scene_va);
+  m.Emit(PpcAddi(4U, 0U, 0));
+  m.Emit(PpcStw(4U, 25U, 0));
+
+  const std::uint32_t loop_pc = m.Pc();
+
+  // 1. XamInputGetState(0, 0, k_pt_input_state_va)
+  m.Emit(PpcAddi(3U, 0U, 0));
+  m.Emit(PpcAddi(4U, 0U, 0));
+  m.LoadU32(5U, k_pt_input_state_va);
+  m.Call(thunk(0U));
+
+  // Load current scene_mode -> r26, buttons -> r27, thumb_lx -> r28.
+  m.LoadU32(25U, k_pt_scene_va);
+  m.Emit(PpcLwz(26U, 25U, 0));
+  m.LoadU32(24U, k_pt_input_state_va);
+  m.Emit(PpcLhz(27U, 24U, 4));  // gamepad.buttons
+  m.Emit(PpcLha(28U, 24U, 8));  // gamepad.thumb_lx
+
+  // Check START (0x0010) -> scene = 1
+  m.Emit(PpcAndiDot(10U, 27U, xmetal::hid::xinput_button_start));
+  const std::size_t skip_start = m.words.size();
+  m.Emit(0U);
+  m.Emit(PpcAddi(26U, 0U, 1));
+  m.words[skip_start] = PpcBeq(k_pt_main_va + static_cast<std::uint32_t>(skip_start * 4U), m.Pc());
+
+  // Check DPAD_DOWN (0x0002) -> scene = 2
+  m.Emit(PpcAndiDot(10U, 27U, xmetal::hid::xinput_button_dpad_down));
+  const std::size_t skip_down = m.words.size();
+  m.Emit(0U);
+  m.Emit(PpcAddi(26U, 0U, 2));
+  m.words[skip_down] = PpcBeq(k_pt_main_va + static_cast<std::uint32_t>(skip_down * 4U), m.Pc());
+
+  // Check A (0x1000) -> scene = 3
+  m.Emit(PpcAndiDot(10U, 27U, xmetal::hid::xinput_button_a));
+  const std::size_t skip_a = m.words.size();
+  m.Emit(0U);
+  m.Emit(PpcAddi(26U, 0U, 3));
+  m.words[skip_a] = PpcBeq(k_pt_main_va + static_cast<std::uint32_t>(skip_a * 4U), m.Pc());
+
+  // Check thumb_lx > 10000 -> scene = 4
+  m.Emit(PpcCmpwi(28U, 10000));
+  const std::size_t skip_lx = m.words.size();
+  m.Emit(0U);
+  m.Emit(PpcAddi(26U, 0U, 4));
+  m.words[skip_lx] = PpcBle(k_pt_main_va + static_cast<std::uint32_t>(skip_lx * 4U), m.Pc());
+
+  // Check B (0x2000) -> scene = 9 (deliberate magenta error-shader regression!)
+  m.Emit(PpcAndiDot(10U, 27U, xmetal::hid::xinput_button_b));
+  const std::size_t skip_b = m.words.size();
+  m.Emit(0U);
+  m.Emit(PpcAddi(26U, 0U, 9));
+  m.words[skip_b] = PpcBeq(k_pt_main_va + static_cast<std::uint32_t>(skip_b * 4U), m.Pc());
+
+  m.Emit(PpcStw(26U, 25U, 0));
+
+  // 2. Render 1280x720 RGBA8 frame into k_pt_fb_va (921,600 pixels).
+  //    Pick per-scene palette base (r14) and per-pixel smooth step (r15) so each scene is
+  //    vividly distinct, non-black, textured (zero tile seams, rich histogram, non-zero edges),
+  //    except scene 9 which renders hot-pink magenta (0xFF00FFFF) to simulate a shader bug!
+  m.LoadU32(14U, 0x2060B8FFU);  // scene 0: deep sky blue base
+  m.LoadU32(15U, 0x00010100U);  // smooth G/B gradient
+
+  m.Emit(PpcCmpwi(26U, 1));
+  const std::size_t not_s1 = m.words.size();
+  m.Emit(0U);
+  m.LoadU32(14U, 0x18B070FFU);  // scene 1 (START): emerald main menu
+  m.LoadU32(15U, 0x01000100U);
+  m.words[not_s1] = PpcBne(k_pt_main_va + static_cast<std::uint32_t>(not_s1 * 4U), m.Pc());
+
+  m.Emit(PpcCmpwi(26U, 2));
+  const std::size_t not_s2 = m.words.size();
+  m.Emit(0U);
+  m.LoadU32(14U, 0xD08020FFU);  // scene 2 (DPAD_DOWN): amber menu cursor
+  m.LoadU32(15U, 0x00010100U);
+  m.words[not_s2] = PpcBne(k_pt_main_va + static_cast<std::uint32_t>(not_s2 * 4U), m.Pc());
+
+  m.Emit(PpcCmpwi(26U, 3));
+  const std::size_t not_s3 = m.words.size();
+  m.Emit(0U);
+  m.LoadU32(14U, 0x30C848FFU);  // scene 3 (A): vibrant gameplay field
+  m.LoadU32(15U, 0x01010000U);
+  m.words[not_s3] = PpcBne(k_pt_main_va + static_cast<std::uint32_t>(not_s3 * 4U), m.Pc());
+
+  m.Emit(PpcCmpwi(26U, 4));
+  const std::size_t not_s4 = m.words.size();
+  m.Emit(0U);
+  m.LoadU32(14U, 0x40A8E8FFU);  // scene 4 (analog lx): panned sky/ocean view
+  m.LoadU32(15U, 0x01000000U);
+  m.words[not_s4] = PpcBne(k_pt_main_va + static_cast<std::uint32_t>(not_s4 * 4U), m.Pc());
+
+  m.Emit(PpcCmpwi(26U, 9));
+  const std::size_t not_s9 = m.words.size();
+  m.Emit(0U);
+  m.LoadU32(14U, 0xFF00FFFFU);  // scene 9 (B): hot-pink magenta error shader
+  m.Emit(PpcAddi(15U, 0U, 0));
+  m.words[not_s9] = PpcBne(k_pt_main_va + static_cast<std::uint32_t>(not_s9 * 4U), m.Pc());
+
+  // Outer loop over 720 rows (r18 = 0..719), inner loop over 1280 cols (r19 = 0..1279).
+  // Advance pixel pointer r17 with stwu for speed; vary color smoothly per row/col so
+  // gradient is continuous (zero periodic 80x16 / 32x32 seams).
+  m.LoadU32(17U, k_pt_fb_va - 4U);
+  m.Emit(PpcAddi(18U, 0U, 0));
+  const std::uint32_t row_loop_pc = m.Pc();
+
+  // row_color (r20) = base (r14) + ((y >> 2) << 16) when r15 != 0 (smooth vertical green ramp).
+  m.Emit(PpcAddi(20U, 14U, 0));
+  m.Emit(PpcCmpwi(15U, 0));
+  const std::size_t skip_grad = m.words.size();
+  m.Emit(0U);
+  m.Emit(PpcRlwinm(21U, 18U, 14U, 10U, 15U));  // ((y >> 2) & 0x3F) << 16
+  m.Emit(PpcAdd(20U, 20U, 21U));
+  m.words[skip_grad] = PpcBeq(k_pt_main_va + static_cast<std::uint32_t>(skip_grad * 4U), m.Pc());
+
+  // Inner loop: 1280 pixels per row; bump pixel color gently every 16 pixels (only if r15 != 0)
+  // via non-periodic 19-pixel step (r22 countdown) to create smooth visible texture/edges
+  // without aligning on 16/32/80 tile boundaries!
+  m.Emit(PpcAddi(19U, 0U, 1280));
+  m.Emit(PpcAddi(22U, 0U, 19));
+  const std::uint32_t col_loop_pc = m.Pc();
+  m.Emit(PpcStwu(20U, 17U, 4));
+  m.Emit(PpcAddi(22U, 22U, -1));
+  m.Emit(PpcCmpwi(22U, 0));
+  const std::size_t skip_step = m.words.size();
+  m.Emit(0U);
+  m.Emit(PpcAddi(22U, 0U, 19));
+  m.Emit(PpcAdd(20U, 20U, 15U));
+  m.words[skip_step] = PpcBne(k_pt_main_va + static_cast<std::uint32_t>(skip_step * 4U), m.Pc());
+  m.Emit(PpcAddi(19U, 19U, -1));
+  m.Emit(PpcCmpwi(19U, 0));
+  m.Emit(PpcBne(m.Pc(), col_loop_pc));
+
+  m.Emit(PpcAddi(18U, 18U, 1));
+  m.Emit(PpcCmpwi(18U, 720));
+  m.Emit(PpcBne(m.Pc(), row_loop_pc));
+
+  // 3. VdSwap(k_pt_fb_va, 0, 0, 0, 0, 0)
+  m.LoadU32(3U, k_pt_fb_va);
+  m.Emit(PpcAddi(4U, 0U, 0));
+  m.Emit(PpcAddi(5U, 0U, 0));
+  m.Emit(PpcAddi(6U, 0U, 0));
+  m.Emit(PpcAddi(7U, 0U, 0));
+  m.Emit(PpcAddi(8U, 0U, 0));
+  m.Call(thunk(1U));
+
+  // 4. KeDelayExecutionThread(0, 0, k_pt_delay_va) (5 ms)
+  m.Emit(PpcAddi(3U, 0U, 0));
+  m.Emit(PpcAddi(4U, 0U, 0));
+  m.LoadU32(5U, k_pt_delay_va);
+  m.Call(thunk(2U));
+
+  // Loop until host requests title termination.
+  m.Emit(PpcB(m.Pc(), loop_pc));
+
+  // Build PE32 + XEX2 wrapper.
+  std::vector<std::byte> pe(k_pt_img_size, std::byte{0});
+  auto* pe_u8 = reinterpret_cast<std::uint8_t*>(pe.data());
+
+  for (std::size_t i = 0U; i < m.words.size(); ++i) {
+    StoreBigEndian<std::uint32_t>(pe_u8 + k_pt_main_rva + (i * 4U), m.words[i]);
+  }
+  // 5 ms relative NT interval = -50,000 * 100 ns.
+  StoreBigEndian<std::int64_t>(pe_u8 + (k_pt_delay_va - k_pt_img_base), -50000LL);
+
+  StoreLittleEndian<std::uint16_t>(pe_u8 + 0x00U, 0x5A4DU);
+  constexpr std::uint32_t k_pe_off = 0x80U;
+  StoreLittleEndian<std::uint32_t>(pe_u8 + 0x3CU, k_pe_off);
+  StoreLittleEndian<std::uint32_t>(pe_u8 + k_pe_off, 0x00004550U);
+  StoreLittleEndian<std::uint16_t>(pe_u8 + k_pe_off + 4U, 0x01F2U);
+  StoreLittleEndian<std::uint16_t>(pe_u8 + k_pe_off + 6U, 4U);
+  StoreLittleEndian<std::uint16_t>(pe_u8 + k_pe_off + 20U, 0xE0U);
+  StoreLittleEndian<std::uint16_t>(pe_u8 + k_pe_off + 22U, 0x0102U);
+
+  const std::size_t opt_off = k_pe_off + 24U;
+  StoreLittleEndian<std::uint16_t>(pe_u8 + opt_off + 0U, 0x010BU);
+  StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 16U, k_pt_main_rva);
+  StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 28U, k_pt_img_base);
+  StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 56U, k_pt_img_size);
+  StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 92U, 16U);
+  StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 96U + (3U * 8U) + 0U, 0x5000U);
+  StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 96U + (3U * 8U) + 4U, 8U);
+
+  const auto write_sec = [&](std::size_t idx, std::string_view name, std::uint32_t va,
+                             std::uint32_t sz, std::uint32_t chars) {
+    std::uint8_t* s = pe_u8 + opt_off + 0xE0U + (idx * 40U);
+    const std::size_t copy_len = std::min<std::size_t>(name.size(), 8U);
+    std::copy_n(reinterpret_cast<const std::uint8_t*>(name.data()), copy_len, s);
+    StoreLittleEndian<std::uint32_t>(s + 8U, sz);
+    StoreLittleEndian<std::uint32_t>(s + 12U, va);
+    StoreLittleEndian<std::uint32_t>(s + 16U, sz);
+    StoreLittleEndian<std::uint32_t>(s + 20U, va);
+    StoreLittleEndian<std::uint32_t>(s + 36U, chars);
+  };
+  write_sec(0U, ".text", 0x1000U, 0x2000U, 0x60000020U);
+  write_sec(1U, ".rdata", 0x3000U, 0x1000U, 0x40000040U);
+  write_sec(2U, ".data", 0x4000U, 0x1000U, 0xC0000040U);
+  write_sec(3U, ".pdata", 0x5000U, 0x1000U, 0x40000040U);
+
+  StoreBigEndian<std::uint32_t>(pe_u8 + 0x5000U, k_pt_main_va);
+  const std::uint32_t pdata_packed =
+      1U | ((static_cast<std::uint32_t>(m.words.size()) & 0x3FFFFFU) << 8U) | (1U << 30U);
+  StoreBigEndian<std::uint32_t>(pe_u8 + 0x5004U, pdata_packed);
+
+  std::vector<std::string> unique_libs;
+  const auto get_lib_idx = [&](const std::string& lib) -> std::uint16_t {
+    for (std::size_t i = 0U; i < unique_libs.size(); ++i) {
+      if (unique_libs[i] == lib) {
+        return static_cast<std::uint16_t>(i);
+      }
+    }
+    unique_libs.push_back(lib);
+    return static_cast<std::uint16_t>(unique_libs.size() - 1U);
+  };
+
+  std::vector<std::vector<std::uint32_t>> records_by_lib;
+  std::uint32_t next_iat_rva = 0x3000U;
+  std::uint32_t next_thunk_rva = 0x2000U;
+  for (const SynthImport& imp : imports) {
+    const std::uint16_t lib_idx = get_lib_idx(imp.library);
+    if (records_by_lib.size() <= lib_idx) {
+      records_by_lib.resize(static_cast<std::size_t>(lib_idx) + 1U);
+    }
+    const std::uint32_t iat_va = k_pt_img_base + next_iat_rva;
+    const std::uint32_t thunk_va = k_pt_img_base + next_thunk_rva;
+    StoreBigEndian<std::uint32_t>(
+        pe_u8 + next_iat_rva,
+        (0x00U << 24U) | (static_cast<std::uint32_t>(lib_idx) << 16U) | imp.ordinal);
+    StoreBigEndian<std::uint32_t>(
+        pe_u8 + next_thunk_rva,
+        (0x01U << 24U) | (static_cast<std::uint32_t>(lib_idx) << 16U) | imp.ordinal);
+    records_by_lib[lib_idx].push_back(iat_va);
+    records_by_lib[lib_idx].push_back(thunk_va);
+    next_iat_rva += 4U;
+    next_thunk_rva += 16U;
+  }
+
+  std::vector<std::byte> hdr;
+  const auto append_zeros = [&](std::size_t n) -> std::size_t {
+    const std::size_t off = hdr.size();
+    hdr.resize(off + n, std::byte{0});
+    return off;
+  };
+  const auto align_hdr = [&](std::size_t align) {
+    hdr.resize(AlignUp<std::size_t>(hdr.size(), align), std::byte{0});
+  };
+
+  constexpr std::uint32_t k_opt_count = 7U;
+  (void)append_zeros(sizeof(Xex2RawHeader) + (k_opt_count * sizeof(Xex2RawOptHeader)));
+  std::vector<Xex2OptHeader> opts;
+  const auto add_opt = [&](Xex2OptHeaderKey key, std::uint32_t val) {
+    opts.push_back(Xex2OptHeader{.key = static_cast<std::uint32_t>(key), .value = val});
+  };
+
+  align_hdr(4U);
+  const auto fmt_off = static_cast<std::uint32_t>(hdr.size());
+  (void)append_zeros(8U);
+  StoreBigEndian<std::uint32_t>(hdr.data() + fmt_off + 0U, 8U);
+  StoreBigEndian<std::uint16_t>(hdr.data() + fmt_off + 4U,
+                                static_cast<std::uint16_t>(Xex2EncryptionType::kNotEncrypted));
+  StoreBigEndian<std::uint16_t>(hdr.data() + fmt_off + 6U,
+                                static_cast<std::uint16_t>(Xex2CompressionType::kNone));
+  add_opt(Xex2OptHeaderKey::kBaseFileFormat, fmt_off);
+
+  add_opt(Xex2OptHeaderKey::kEntryPoint, k_pt_main_va);
+  add_opt(Xex2OptHeaderKey::kImageBaseAddress, k_pt_img_base);
+  add_opt(Xex2OptHeaderKey::kDefaultStackSize, 0x20000U);
+
+  align_hdr(4U);
+  const auto exec_off = static_cast<std::uint32_t>(hdr.size());
+  (void)append_zeros(sizeof(Xex2RawExecutionInfo));
+  const std::uint32_t ver_raw = (2U << 28U) | (17559U << 8U);
+  StoreBigEndian<std::uint32_t>(hdr.data() + exec_off + 0x00U, k_pt_media_id);
+  StoreBigEndian<std::uint32_t>(hdr.data() + exec_off + 0x04U, ver_raw);
+  StoreBigEndian<std::uint32_t>(hdr.data() + exec_off + 0x08U, ver_raw);
+  StoreBigEndian<std::uint32_t>(hdr.data() + exec_off + 0x0CU, k_pt_title_id);
+  StoreBigEndian<std::uint32_t>(hdr.data() + exec_off + 0x14U, k_pt_title_id);
+  add_opt(Xex2OptHeaderKey::kExecutionInfo, exec_off);
+
+  align_hdr(4U);
+  const auto pe_name_off = static_cast<std::uint32_t>(hdr.size());
+  constexpr std::string_view pe_name = "xmetal_playtest_e2e.exe";
+  const auto pe_name_sz =
+      AlignUp<std::uint32_t>(static_cast<std::uint32_t>(4U + pe_name.size() + 1U), 4U);
+  (void)append_zeros(pe_name_sz);
+  StoreBigEndian<std::uint32_t>(hdr.data() + pe_name_off, pe_name_sz);
+  std::memcpy(hdr.data() + pe_name_off + 4U, pe_name.data(), pe_name.size());
+  add_opt(Xex2OptHeaderKey::kOriginalPeName, pe_name_off);
+
+  align_hdr(4U);
+  const auto imp_off = static_cast<std::uint32_t>(hdr.size());
+  std::vector<std::byte> str_tbl;
+  for (const std::string& lib : unique_libs) {
+    const std::size_t off = str_tbl.size();
+    const auto padded = AlignUp<std::size_t>(lib.size() + 1U, 4U);
+    str_tbl.resize(off + padded, std::byte{0});
+    std::memcpy(str_tbl.data() + off, lib.c_str(), lib.size() + 1U);
+  }
+  std::vector<std::byte> lib_entries;
+  for (std::size_t li = 0U; li < unique_libs.size(); ++li) {
+    const auto& recs = records_by_lib[li];
+    const auto entry_sz = static_cast<std::uint32_t>(0x28U + (recs.size() * 4U));
+    const std::size_t off = lib_entries.size();
+    lib_entries.resize(off + entry_sz, std::byte{0});
+    StoreBigEndian<std::uint32_t>(lib_entries.data() + off + 0x00U, entry_sz);
+    StoreBigEndian<std::uint32_t>(lib_entries.data() + off + 0x18U, static_cast<std::uint32_t>(li));
+    StoreBigEndian<std::uint32_t>(lib_entries.data() + off + 0x1CU, ver_raw);
+    StoreBigEndian<std::uint32_t>(lib_entries.data() + off + 0x20U, ver_raw);
+    StoreBigEndian<std::uint16_t>(lib_entries.data() + off + 0x24U, static_cast<std::uint16_t>(li));
+    StoreBigEndian<std::uint16_t>(lib_entries.data() + off + 0x26U,
+                                  static_cast<std::uint16_t>(recs.size()));
+    for (std::size_t r = 0U; r < recs.size(); ++r) {
+      StoreBigEndian<std::uint32_t>(lib_entries.data() + off + 0x28U + (r * 4U), recs[r]);
+    }
+  }
+  const auto imp_total = static_cast<std::uint32_t>(12U + str_tbl.size() + lib_entries.size());
+  (void)append_zeros(imp_total);
+  StoreBigEndian<std::uint32_t>(hdr.data() + imp_off + 0U, imp_total);
+  StoreBigEndian<std::uint32_t>(hdr.data() + imp_off + 4U,
+                                static_cast<std::uint32_t>(str_tbl.size()));
+  StoreBigEndian<std::uint32_t>(hdr.data() + imp_off + 8U,
+                                static_cast<std::uint32_t>(unique_libs.size()));
+  std::memcpy(hdr.data() + imp_off + 12U, str_tbl.data(), str_tbl.size());
+  std::memcpy(hdr.data() + imp_off + 12U + str_tbl.size(), lib_entries.data(), lib_entries.size());
+  add_opt(Xex2OptHeaderKey::kImportLibraries, imp_off);
+
+  align_hdr(16U);
+  const auto sec_off = static_cast<std::uint32_t>(hdr.size());
+  (void)append_zeros(sizeof(Xex2RawSecurityInfo));
+  StoreBigEndian<std::uint32_t>(hdr.data() + sec_off + 0x000U, sizeof(Xex2RawSecurityInfo));
+  StoreBigEndian<std::uint32_t>(hdr.data() + sec_off + 0x004U, k_pt_img_size);
+  StoreBigEndian<std::uint32_t>(hdr.data() + sec_off + 0x10CU,
+                                static_cast<std::uint32_t>(Xex2ImageFlags::kPageSize4KB));
+  StoreBigEndian<std::uint32_t>(hdr.data() + sec_off + 0x110U, k_pt_img_base);
+  StoreBigEndian<std::uint32_t>(hdr.data() + sec_off + 0x128U,
+                                static_cast<std::uint32_t>(unique_libs.size()));
+  StoreBigEndian<std::uint32_t>(hdr.data() + sec_off + 0x178U, 0xFFFFFFFFU);
+  StoreBigEndian<std::uint32_t>(hdr.data() + sec_off + 0x17CU, 0x000000FFU);
+
+  align_hdr(0x100U);
+  const auto pe_data_offset = static_cast<std::uint32_t>(hdr.size());
+  StoreBigEndian<std::uint32_t>(hdr.data() + 0x00U, kXex2Magic);
+  StoreBigEndian<std::uint32_t>(
+      hdr.data() + 0x04U,
+      static_cast<std::uint32_t>(Xex2ModuleFlags::kTitle | Xex2ModuleFlags::kUserMode));
+  StoreBigEndian<std::uint32_t>(hdr.data() + 0x08U, pe_data_offset);
+  StoreBigEndian<std::uint32_t>(hdr.data() + 0x10U, sec_off);
+  StoreBigEndian<std::uint32_t>(hdr.data() + 0x14U, k_opt_count);
+  for (std::size_t i = 0U; i < opts.size(); ++i) {
+    const std::size_t off = sizeof(Xex2RawHeader) + (i * sizeof(Xex2RawOptHeader));
+    StoreBigEndian<std::uint32_t>(hdr.data() + off + 0U, opts[i].key);
+    StoreBigEndian<std::uint32_t>(hdr.data() + off + 4U, opts[i].value);
+  }
+  hdr.insert(hdr.end(), pe.begin(), pe.end());
+  return hdr;
+}
+
+}  // namespace
+
+// ============================================================================
+// 1. Declarative Playtest Script TOML Parsing & Validation Tests
+// ============================================================================
+
+TEST_CASE("PlaytestScript parses all actions, buttons, sticks, triggers, and assertions",
+          "[runtime][playtest][toml]") {
+  constexpr std::string_view k_script = R"(
+name = "full_feature_parse_test"
+description = "Exercises every PlaytestStep action and Xbox 360 control."
+default_max_ms = 9000
+sample_interval_ms = 5
+
+[[steps]]
+action = "wait"
+label = "boot_wait"
+duration_ms = 500
+wait_swaps = 3
+
+[[steps]]
+action = "press"
+label = "combo_press"
+buttons = ["A", "B", "X", "Y", "START", "BACK", "GUIDE"]
+user_index = 1
+duration_ms = 120
+release_after_ms = 80
+
+[[steps]]
+action = "hold"
+label = "dpad_and_bumpers"
+buttons = ["DPAD_UP", "DPAD_DOWN", "DPAD_LEFT", "DPAD_RIGHT", "LB", "RB", "LS", "RS"]
+duration_frames = 2
+
+[[steps]]
+action = "release"
+label = "release_all"
+user_index = 0
+
+[[steps]]
+action = "analog"
+label = "drive_and_aim"
+lx = -1.0
+ly = 0.5
+rx = 1.0
+ry = -0.25
+lt = 0.5
+rt = 1.0
+ramp_ms = 60
+duration_ms = 200
+hold = true
+
+[[steps]]
+action = "capture"
+label = "gameplay_shot"
+golden_file = "expected_gameplay.png"
+
+[[steps]]
+action = "assert_visual"
+label = "visual_checks"
+expect_not_black = true
+expect_changed_from_prev = true
+min_non_black_ratio = 0.05
+max_tile_seam_score = 1.1
+max_magenta_ratio = 0.01
+min_golden_ssim = 0.96
+golden_file = "expected_gameplay.png"
+
+[[steps]]
+action = "assert_perf"
+label = "perf_checks"
+min_fps = 30.0
+max_p99_frame_ms = 33.3
+max_hitches_100ms = 0
+max_audio_underruns = 0
+max_rss_mib = 2048.0
+)";
+
+  const auto loaded = PlaytestScript::LoadFromString(k_script);
+  REQUIRE(loaded.ok);
+  REQUIRE(loaded.script != nullptr);
+  const PlaytestScript& s = *loaded.script;
+
+  CHECK(s.name == "full_feature_parse_test");
+  CHECK(s.default_max_ms == 9000U);
+  CHECK(s.sample_interval_ms == 5U);
+  REQUIRE(s.steps.size() == 8U);
+
+  CHECK(s.steps[0].action == PlaytestAction::kWait);
+  CHECK(s.steps[0].wait_swaps == 3U);
+
+  CHECK(s.steps[1].action == PlaytestAction::kPress);
+  CHECK(s.steps[1].user_index == 1U);
+  const std::uint16_t expected_combo =
+      xmetal::hid::xinput_button_a | xmetal::hid::xinput_button_b | xmetal::hid::xinput_button_x |
+      xmetal::hid::xinput_button_y | xmetal::hid::xinput_button_start |
+      xmetal::hid::xinput_button_back | xmetal::hid::xinput_button_guide;
+  CHECK(s.steps[1].button_mask == expected_combo);
+  CHECK(s.steps[1].duration_ms == 120U);
+  CHECK(s.steps[1].release_after_ms == 80U);
+
+  CHECK(s.steps[2].action == PlaytestAction::kHold);
+  const std::uint16_t expected_dpad_bumpers =
+      xmetal::hid::xinput_button_dpad_up | xmetal::hid::xinput_button_dpad_down |
+      xmetal::hid::xinput_button_dpad_left | xmetal::hid::xinput_button_dpad_right |
+      xmetal::hid::xinput_button_left_shoulder | xmetal::hid::xinput_button_right_shoulder |
+      xmetal::hid::xinput_button_left_thumb | xmetal::hid::xinput_button_right_thumb;
+  CHECK(s.steps[2].button_mask == expected_dpad_bumpers);
+  CHECK(s.steps[2].duration_frames == 2U);
+
+  CHECK(s.steps[3].action == PlaytestAction::kRelease);
+  CHECK(s.steps[3].button_mask == 0U);
+
+  CHECK(s.steps[4].action == PlaytestAction::kAnalog);
+  CHECK(NormalizedStickToInt16(*s.steps[4].lx) == -32767);
+  CHECK(NormalizedStickToInt16(*s.steps[4].rx) == 32767);
+  CHECK(NormalizedTriggerToUint8(*s.steps[4].lt) == 128U);
+  CHECK(NormalizedTriggerToUint8(*s.steps[4].rt) == 255U);
+  CHECK(s.steps[4].ramp_ms == 60U);
+  CHECK(s.steps[4].hold_analog);
+
+  CHECK(s.steps[5].action == PlaytestAction::kCapture);
+  CHECK(s.steps[5].golden_file == "expected_gameplay.png");
+
+  CHECK(s.steps[6].action == PlaytestAction::kAssertVisual);
+  CHECK(s.steps[6].expect_not_black == true);
+  CHECK(s.steps[6].expect_changed_from_prev == true);
+  CHECK(s.steps[6].min_golden_ssim == Catch::Approx(0.96));
+
+  CHECK(s.steps[7].action == PlaytestAction::kAssertPerf);
+  CHECK(s.steps[7].min_fps == Catch::Approx(30.0));
+  CHECK(s.steps[7].max_p99_frame_ms == Catch::Approx(33.3));
+  CHECK(s.steps[7].max_hitches_100ms == 0U);
+  CHECK(s.steps[7].max_audio_underruns == 0U);
+  CHECK(s.steps[7].max_rss_mib == Catch::Approx(2048.0));
+
+  const PlaytestScript default_probe = PlaytestScript::CreateDefaultMenuProbe();
+  CHECK(default_probe.steps.size() >= 5U);
+}
+
+TEST_CASE("PlaytestScript rejects malformed scripts and loads built-in templates cleanly",
+          "[runtime][playtest][toml]") {
+  CHECK_FALSE(PlaytestScript::LoadFromString("not valid toml [[[").ok);
+  CHECK_FALSE(PlaytestScript::LoadFromString("name = 'empty'").ok);
+  CHECK_FALSE(PlaytestScript::LoadFromString("[[steps]]\naction = 'teleport'\n").ok);
+  CHECK_FALSE(PlaytestScript::LoadFromString("[[steps]]\naction = 'press'\n").ok);
+  CHECK_FALSE(
+      PlaytestScript::LoadFromString("[[steps]]\naction = 'press'\nbutton = 'TURBO_Z'\n").ok);
+  CHECK_FALSE(
+      PlaytestScript::LoadFromString("[[steps]]\naction = 'press'\nbutton = 'A'\nuser_index = 4\n")
+          .ok);
+  CHECK_FALSE(PlaytestScript::LoadFromString("[[steps]]\naction = 'analog'\nlx = 1.5\n").ok);
+  CHECK_FALSE(PlaytestScript::LoadFromString("[[steps]]\naction = 'analog'\nrt = -0.1\n").ok);
+  CHECK_FALSE(PlaytestScript::LoadFromFile("/nonexistent/does_not_exist.playtest.toml").ok);
+
+  // Validate shipped generic template scripts in tests/playtest/templates/.
+  const fs::path template_dir =
+      fs::path(__FILE__).parent_path().parent_path().parent_path() / "playtest" / "templates";
+  const auto t1 =
+      PlaytestScript::LoadFromFile(template_dir / "title_boot_and_press_start.playtest.toml");
+  REQUIRE(t1.ok);
+  CHECK(t1.script->steps.size() >= 8U);
+
+  const auto t2 = PlaytestScript::LoadFromFile(template_dir / "gameplay_input_sweep.playtest.toml");
+  REQUIRE(t2.ok);
+  CHECK(t2.script->steps.size() >= 8U);
+}
+
+// ============================================================================
+// 2. Clean-Room PNG Encode + Decode Round-Trip Verification
+// ============================================================================
+
+TEST_CASE("Clean-room PNG codec round-trips multi-block RGBA8 images bit-identically",
+          "[runtime][playtest][png]") {
+  // 160x128x4 = 81,920 bytes > 65,535 bytes -> exercises multi-block stored DEFLATE!
+  const RgbaImage original = MakeCleanSceneImage(160U, 128U);
+  std::vector<std::uint8_t> png_bytes;
+  std::string err;
+  REQUIRE(EncodePngRgba8(original, &png_bytes, &err));
+  REQUIRE(err.empty());
+
+  // Verify PNG signature, IHDR, IDAT, and IEND markers.
+  REQUIRE(png_bytes.size() > 64U);
+  CHECK(png_bytes[0] == 0x89U);
+  CHECK(png_bytes[1] == 'P');
+  CHECK(png_bytes[2] == 'N');
+  CHECK(png_bytes[3] == 'G');
+  CHECK(std::string_view(reinterpret_cast<const char*>(png_bytes.data() + 12U), 4U) == "IHDR");
+
+  const PngDecodeResult decoded = DecodePngRgba8(png_bytes);
+  REQUIRE(decoded.ok);
+  CHECK(decoded.image.width == original.width);
+  CHECK(decoded.image.height == original.height);
+  CHECK(decoded.image.rgba == original.rgba);
+
+  // File I/O round-trip.
+  const fs::path tmp_png = fs::temp_directory_path() / "xmetal_playtest_roundtrip_test.png";
+  REQUIRE(WritePngFile(tmp_png, original, &err));
+  const PngDecodeResult from_file = ReadPngFile(tmp_png);
+  REQUIRE(from_file.ok);
+  CHECK(from_file.image.rgba == original.rgba);
+  std::error_code ec;
+  fs::remove(tmp_png, ec);
+
+  // Corrupt CRC detection.
+  std::vector<std::uint8_t> bad_crc = png_bytes;
+  bad_crc[20] ^= 0xFFU;
+  CHECK_FALSE(DecodePngRgba8(bad_crc).ok);
+
+  // Corrupt signature detection.
+  std::vector<std::uint8_t> bad_sig = png_bytes;
+  bad_sig[0] = 0x00U;
+  CHECK_FALSE(DecodePngRgba8(bad_sig).ok);
+}
+
+// ============================================================================
+// 3. Visual Quality & Glitch Detection Matrix
+// ============================================================================
+
+TEST_CASE("FrameQualityAnalyzer detects black, flat, frozen, flicker, tile seams, magenta & SSIM",
+          "[runtime][playtest][visual]") {
+  const VisualAnalyzerThresholds thr{};
+
+  // 3A. Clean 3D-like scene passes with 0 anomalies.
+  const RgbaImage clean = MakeCleanSceneImage(160U, 96U, 0U);
+  const FrameVisualMetrics clean_m = FrameQualityAnalyzer::Analyze(clean);
+  CHECK(clean_m.non_black_ratio > 0.95);
+  CHECK(clean_m.edge_energy > 0.005);
+  CHECK(clean_m.unique_quantized_colors > 20U);
+  CHECK(clean_m.magenta_missing_shader_ratio == Catch::Approx(0.0));
+  CHECK(clean_m.tile_seam_score < thr.max_tile_seam_score);
+  const auto clean_issues =
+      FrameQualityAnalyzer::DetectVisualAnomalies(clean_m, 0U, 1U, "clean.png", "", thr);
+  CHECK(clean_issues.empty());
+
+  // 3B. Black screen detection.
+  const RgbaImage black = MakeSolidImage(160U, 96U, 0U, 0U, 0U);
+  const FrameVisualMetrics black_m = FrameQualityAnalyzer::Analyze(black);
+  CHECK(black_m.non_black_ratio == Catch::Approx(0.0));
+  const auto black_issues =
+      FrameQualityAnalyzer::DetectVisualAnomalies(black_m, 1U, 2U, "black.png", "", thr);
+  CHECK(HasIssueCategory(black_issues, IssueCategory::kBlackScreen));
+
+  // 3C. Solid flat non-black fill detection.
+  const RgbaImage solid = MakeSolidImage(160U, 96U, 30U, 90U, 180U);
+  const FrameVisualMetrics solid_m = FrameQualityAnalyzer::Analyze(solid);
+  CHECK(solid_m.dominant_color_ratio == Catch::Approx(1.0));
+  CHECK(solid_m.edge_energy == Catch::Approx(0.0));
+  const auto solid_issues =
+      FrameQualityAnalyzer::DetectVisualAnomalies(solid_m, 2U, 3U, "solid.png", "", thr);
+  CHECK(HasIssueCategory(solid_issues, IssueCategory::kFlatSolidFrame));
+
+  // 3D. Frozen consecutive identical frames.
+  const FrameVisualMetrics frozen_m = FrameQualityAnalyzer::Analyze(clean, &clean, &clean_m);
+  CHECK(frozen_m.has_prev_comparison);
+  CHECK(frozen_m.frame_diff_mad == Catch::Approx(0.0));
+  CHECK(frozen_m.consecutive_ssim == Catch::Approx(1.0));
+  const auto frozen_issues =
+      FrameQualityAnalyzer::DetectVisualAnomalies(frozen_m, 3U, 4U, "frozen.png", "", thr);
+  CHECK(HasIssueCategory(frozen_issues, IssueCategory::kFrozenFrame));
+
+  // 3E. Abrupt luminance flicker spike (dark scene -> blinding bright flash).
+  const RgbaImage dark_scene = MakeSolidImage(160U, 96U, 16U, 18U, 22U);
+  const RgbaImage flash_scene = MakeSolidImage(160U, 96U, 250U, 250U, 248U);
+  const FrameVisualMetrics dark_m = FrameQualityAnalyzer::Analyze(dark_scene);
+  const FrameVisualMetrics flash_m =
+      FrameQualityAnalyzer::Analyze(flash_scene, &dark_scene, &dark_m);
+  CHECK(flash_m.luma_delta_from_prev > 0.70);
+  const auto flicker_issues =
+      FrameQualityAnalyzer::DetectVisualAnomalies(flash_m, 4U, 5U, "flicker.png", "", thr);
+  CHECK(HasIssueCategory(flicker_issues, IssueCategory::kFlickerSpike));
+
+  // 3F. Synthetic Xenos 80x16 eDRAM tile-boundary seam corruption.
+  RgbaImage tiled_bug = MakeSolidImage(240U, 96U, 90U, 110U, 130U);
+  for (std::uint32_t y = 0U; y < tiled_bug.height; ++y) {
+    for (std::uint32_t x = 0U; x < tiled_bug.width; ++x) {
+      const bool alt = (((x / 80U) + (y / 16U)) % 2U) == 1U;
+      const std::size_t off = (static_cast<std::size_t>(y) * tiled_bug.width + x) * 4U;
+      tiled_bug.rgba[off + 0U] = alt ? 220U : 40U;
+      tiled_bug.rgba[off + 1U] = alt ? 210U : 50U;
+      tiled_bug.rgba[off + 2U] = alt ? 190U : 60U;
+    }
+  }
+  const FrameVisualMetrics tile_m = FrameQualityAnalyzer::Analyze(tiled_bug);
+  CHECK(tile_m.tile_seam_score > thr.max_tile_seam_score);
+  const auto tile_issues =
+      FrameQualityAnalyzer::DetectVisualAnomalies(tile_m, 5U, 6U, "tile.png", "", thr);
+  CHECK(HasIssueCategory(tile_issues, IssueCategory::kTileSeamCorruption));
+
+  // 3G. Magenta missing-shader error fill.
+  RgbaImage magenta = clean;
+  for (std::uint32_t y = 0U; y < 48U; ++y) {
+    for (std::uint32_t x = 0U; x < 80U; ++x) {
+      const std::size_t off = (static_cast<std::size_t>(y) * magenta.width + x) * 4U;
+      magenta.rgba[off + 0U] = 255U;
+      magenta.rgba[off + 1U] = 0U;
+      magenta.rgba[off + 2U] = 255U;
+    }
+  }
+  const FrameVisualMetrics mag_m = FrameQualityAnalyzer::Analyze(magenta);
+  CHECK(mag_m.magenta_missing_shader_ratio > 0.20);
+  const auto mag_issues =
+      FrameQualityAnalyzer::DetectVisualAnomalies(mag_m, 6U, 7U, "magenta.png", "", thr);
+  CHECK(HasIssueCategory(mag_issues, IssueCategory::kMagentaErrorFill));
+
+  // 3H. Golden SSIM/PSNR + amplified diff heatmap verification.
+  const GoldenCompareResult exact = FrameQualityAnalyzer::CompareAgainstGolden(clean, clean);
+  REQUIRE(exact.ok);
+  CHECK(exact.ssim == Catch::Approx(1.0).margin(1e-4));
+  CHECK(exact.psnr_db >= 99.0);
+  CHECK(exact.max_abs_channel_error == 0U);
+  CHECK(exact.mismatched_pixel_ratio == Catch::Approx(0.0));
+
+  const GoldenCompareResult diff = FrameQualityAnalyzer::CompareAgainstGolden(magenta, clean);
+  REQUIRE(diff.ok);
+  CHECK(diff.ssim < 0.90);
+  CHECK(diff.psnr_db < 25.0);
+  CHECK(diff.max_abs_channel_error >= 150U);
+  CHECK(diff.mismatched_pixel_ratio > 0.20);
+  REQUIRE_FALSE(diff.diff_heatmap.empty());
+  // Top-left corrupted pixel (0,0) must glow vivid red/yellow (R=255, B=0).
+  CHECK(diff.diff_heatmap.rgba[0] == 255U);
+  CHECK(diff.diff_heatmap.rgba[2] == 0U);
+}
+
+TEST_CASE("Perceptual reference comparison, Tier-A vs Tier-B diff, and ReferenceSpec loader",
+          "[runtime][playtest][visual][refspec]") {
+  const RgbaImage base = MakeCleanSceneImage(160U, 96U, 0U);
+
+  // 1. Mild H.264/VP9-like compression noise (+-3 LSB checkerboard) keeps structural SSIM high
+  //    and perceptual HSV/RGB Bhattacharyya distance very low.
+  RgbaImage noisy = base;
+  for (std::size_t i = 0U; i < noisy.pixel_count(); ++i) {
+    const int delta = ((i % 2U) == 0U) ? 3 : -3;
+    for (std::size_t c = 0U; c < 3U; ++c) {
+      noisy.rgba[i * 4U + c] = static_cast<std::uint8_t>(
+          std::clamp(static_cast<int>(noisy.rgba[i * 4U + c]) + delta, 0, 255));
+    }
+  }
+  const double noisy_hist = FrameQualityAnalyzer::ComputeColorHistogramDistance(base, noisy);
+  const double noisy_struct = FrameQualityAnalyzer::ComputeStructuralLumaSsim(base, noisy);
+  CHECK(noisy_hist < 0.15);
+  CHECK(noisy_struct > 0.96);
+
+  // 2. Channel swap (R <-> B) or gamma darkening triggers high perceptual color-histogram distance!
+  RgbaImage swapped = base;
+  for (std::size_t i = 0U; i < swapped.pixel_count(); ++i) {
+    std::swap(swapped.rgba[i * 4U + 0U], swapped.rgba[i * 4U + 2U]);
+  }
+  const double swapped_hist = FrameQualityAnalyzer::ComputeColorHistogramDistance(base, swapped);
+  CHECK(swapped_hist > 0.35);
+
+  RgbaImage gamma_bug = base;
+  for (std::size_t i = 0U; i < gamma_bug.pixel_count(); ++i) {
+    for (std::size_t c = 0U; c < 3U; ++c) {
+      const double lin = static_cast<double>(gamma_bug.rgba[i * 4U + c]) / 255.0;
+      gamma_bug.rgba[i * 4U + c] = static_cast<std::uint8_t>(std::lround(lin * lin * 255.0));
+    }
+  }
+  const double gamma_hist = FrameQualityAnalyzer::ComputeColorHistogramDistance(base, gamma_bug);
+  CHECK(gamma_hist > 0.30);
+
+  // 3. Cross-resolution comparison (e.g. 160x96 capture vs 240x144 YouTube reference keyframe).
+  const RgbaImage hi_res = MakeCleanSceneImage(240U, 144U, 0U);
+  CHECK_FALSE(FrameQualityAnalyzer::CompareAgainstGolden(base, hi_res, 2U, false).ok);
+  const GoldenCompareResult cross =
+      FrameQualityAnalyzer::CompareAgainstGolden(base, hi_res, 4U, true);
+  REQUIRE(cross.ok);
+  CHECK(cross.structural_ssim > 0.90);
+  CHECK(cross.color_hist_distance < 0.10);
+
+  // 4. Tier-A TBDR vs Tier-B Bit-Exact ROV differential cross-check helper.
+  //    Simulate 1-LSB rounding delta typical of RGBA16Float TBDR vs 8-bit ROV resolve.
+  RgbaImage tier_b_close = base;
+  for (std::size_t i = 0U; i < tier_b_close.pixel_count(); ++i) {
+    if ((i % 3U) == 0U && tier_b_close.rgba[i * 4U] < 255U) {
+      ++tier_b_close.rgba[i * 4U];
+    }
+  }
+  const TierDifferentialResult tier_match = FrameQualityAnalyzer::CompareTierFrames(
+      base.rgba, tier_b_close.rgba, base.width, base.height, 0.98, 0.05, 2U);
+  REQUIRE(tier_match.ok);
+  CHECK(tier_match.matches);
+  CHECK(tier_match.ssim > 0.99);
+  CHECK(tier_match.psnr_db > 50.0);
+
+  const TierDifferentialResult tier_diverge = FrameQualityAnalyzer::CompareTierFrames(
+      base.rgba, gamma_bug.rgba, base.width, base.height, 0.98, 0.05, 2U);
+  REQUIRE(tier_diverge.ok);
+  CHECK_FALSE(tier_diverge.matches);
+  CHECK(tier_diverge.color_hist_distance > 0.30);
+  CHECK(tier_diverge.diagnosis.find("Tier-B") != std::string::npos);
+  CHECK_FALSE(tier_diverge.diff_heatmap.empty());
+
+  // 5. Real-console ReferenceSpec (.reference.toml) parsing & checkpoint lookup.
+  constexpr std::string_view k_ref_toml = R"(
+[title]
+title_id = "4D530919"
+name = "Synthetic Reference Title"
+engine = "Blam!"
+publisher = "Microsoft Studios"
+release_year = 2012
+
+[hardware_spec]
+native_width = 1280
+native_height = 720
+aa_mode = "FXAA"
+target_fps = 30
+vsync_behavior = "adaptive"
+hdr_edram_notes = "7e3 FP10 + 20e4 depth"
+
+[perceptual_thresholds]
+min_structural_ssim = 0.78
+max_color_hist_distance = 0.22
+max_tile_seam_score = 1.20
+max_fps_drop_pct = 15.0
+allow_dynamic_sky_particles = true
+
+[[checkpoints]]
+id = "title_screen"
+expected_menu_inputs = "Wait 2s"
+local_reference_png = "title_screen.png"
+visual_expectations = "Deep blue title backdrop"
+known_emulation_glitches_to_watch = "7e3 bloom NaN boxes"
+)";
+
+  const auto ref_loaded = LoadReferenceSpecFromString(k_ref_toml);
+  REQUIRE(ref_loaded.ok);
+  CHECK(ref_loaded.spec.title_id == 0x4D530919U);
+  CHECK(ref_loaded.spec.native_width == 1280U);
+  CHECK(ref_loaded.spec.native_height == 720U);
+  CHECK(ref_loaded.spec.native_fps == Catch::Approx(30.0));
+  CHECK(ref_loaded.spec.min_structural_ssim == Catch::Approx(0.78));
+  CHECK(ref_loaded.spec.max_color_hist_distance == Catch::Approx(0.22));
+  REQUIRE(ref_loaded.spec.checkpoints.size() == 1U);
+  const ReferenceCheckpoint* cp = ref_loaded.spec.FindCheckpoint("title_screen");
+  REQUIRE(cp != nullptr);
+  CHECK(cp->local_reference_png == "title_screen.png");
+  CHECK(ref_loaded.spec.FindCheckpoint("nonexistent") == nullptr);
+  CHECK_FALSE(LoadReferenceSpecFromString("bad [[[").ok);
+}
+
+// ============================================================================
+// 4. Performance Percentiles & Stutter / Hitch Calculation Tests
+// ============================================================================
+
+TEST_CASE("ComputePerfSummary computes exact frametime percentiles, FPS, and stutter/hitch counts",
+          "[runtime][playtest][perf]") {
+  std::vector<double> samples(96U, 16.0);
+  samples.push_back(24.0);
+  samples.push_back(28.0);
+  samples.push_back(45.0);
+  samples.push_back(130.0);
+
+  const PlaytestPerfSummary perf = ComputePerfSummary(samples, 512.5, 490.25);
+  CHECK(perf.sample_count == 100U);
+  CHECK(perf.p50_ms == Catch::Approx(16.0));
+  CHECK(perf.p95_ms == Catch::Approx(16.0));
+  CHECK(perf.p99_ms > 45.0);
+  CHECK(perf.max_ms == Catch::Approx(130.0));
+  CHECK(perf.avg_fps > 50.0);
+  CHECK(perf.stutters_gt_16_7ms == 4U);
+  CHECK(perf.stutters_gt_33_3ms == 2U);
+  CHECK(perf.hitches_gt_100ms == 1U);
+  CHECK(perf.peak_rss_mib == Catch::Approx(512.5));
+  CHECK(perf.final_rss_mib == Catch::Approx(490.25));
+}
+
+// ============================================================================
+// 5. End-to-End Live Synthetic PPC64 Guest Playtest & Regression Detection
+// ============================================================================
+
+TEST_CASE("PlaytestHarness drives live PPC64 guest inputs, captures PNGs, and catches regressions",
+          "[runtime][playtest][e2e]") {
+  const std::vector<std::byte> guest_xex = BuildInteractivePlaytestGuestXex2();
+  const fs::path scratch_root = fs::temp_directory_path() / "xmetal_playtest_e2e_scratch";
+  std::error_code ec;
+  fs::remove_all(scratch_root, ec);
+
+  EmulatorConfig emu_cfg{};
+  emu_cfg.gpu_backend = GpuBackendKind::kNull;
+  emu_cfg.audio_backend = AudioBackendKind::kNull;
+  emu_cfg.input_backend = InputBackendKind::kNull;
+  emu_cfg.enable_aot_cache = false;
+  emu_cfg.enable_vblank_thread = true;
+  emu_cfg.enable_audio_pump = false;
+
+  // --- Run 1: Clean interactive playtest script driving START -> DPAD_DOWN -> A -> Analog LX ---
+  constexpr std::string_view k_happy_script = R"(
+name = "synthetic_interactive_e2e"
+default_max_ms = 6000
+sample_interval_ms = 4
+
+[[steps]]
+action = "wait"
+label = "boot_title"
+duration_ms = 1200
+wait_swaps = 2
+
+[[steps]]
+action = "capture"
+label = "title_screen"
+
+[[steps]]
+action = "assert_visual"
+label = "title_visible"
+expect_not_black = true
+min_non_black_ratio = 0.50
+max_tile_seam_score = 1.25
+max_magenta_ratio = 0.01
+
+[[steps]]
+action = "press"
+label = "press_start"
+button = "START"
+duration_ms = 80
+release_after_ms = 40
+
+[[steps]]
+action = "wait"
+label = "wait_main_menu"
+duration_ms = 600
+wait_swaps = 2
+
+[[steps]]
+action = "capture"
+label = "main_menu"
+
+[[steps]]
+action = "assert_visual"
+label = "menu_changed"
+expect_not_black = true
+expect_changed_from_prev = true
+max_tile_seam_score = 1.25
+max_magenta_ratio = 0.01
+
+[[steps]]
+action = "press"
+label = "menu_down"
+button = "DPAD_DOWN"
+duration_ms = 70
+release_after_ms = 30
+
+[[steps]]
+action = "press"
+label = "select_play"
+button = "A"
+duration_ms = 80
+release_after_ms = 30
+
+[[steps]]
+action = "wait"
+label = "wait_gameplay"
+duration_ms = 600
+wait_swaps = 2
+
+[[steps]]
+action = "capture"
+label = "gameplay"
+
+[[steps]]
+action = "assert_visual"
+label = "gameplay_changed"
+expect_not_black = true
+expect_changed_from_prev = true
+max_magenta_ratio = 0.01
+
+[[steps]]
+action = "analog"
+label = "pan_right_and_trigger"
+lx = 0.90
+rt = 0.80
+ramp_ms = 30
+duration_ms = 90
+
+[[steps]]
+action = "wait"
+label = "wait_after_analog"
+duration_ms = 600
+wait_swaps = 2
+
+[[steps]]
+action = "capture"
+label = "after_analog"
+
+[[steps]]
+action = "assert_visual"
+label = "analog_changed"
+expect_not_black = true
+expect_changed_from_prev = true
+max_tile_seam_score = 1.25
+max_magenta_ratio = 0.01
+
+[[steps]]
+action = "assert_perf"
+label = "check_perf"
+min_fps = 5.0
+max_audio_underruns = 0
+max_rss_mib = 4096.0
+)";
+
+  const auto happy_loaded = PlaytestScript::LoadFromString(k_happy_script);
+  REQUIRE(happy_loaded.ok);
+
+  PlaytestRunConfig run1_cfg{};
+  run1_cfg.output_dir = scratch_root / "run1_clean";
+  run1_cfg.max_ms = 6000U;
+
+  const PlaytestReport rep1 = PlaytestHarness::RunXexBuffer("playtest_e2e.xex", guest_xex, emu_cfg,
+                                                            *happy_loaded.script, run1_cfg);
+  INFO("summary=" << rep1.summary << " stop=" << rep1.boot.stop_reason);
+  REQUIRE(rep1.boot.ok);
+  CHECK_FALSE(rep1.boot.crashed);
+  CHECK(rep1.passed);
+  CHECK(rep1.error_count == 0U);
+  CHECK(rep1.boot.swaps >= 6U);
+  REQUIRE(rep1.frames.size() == 4U);
+
+  for (const auto& f : rep1.frames) {
+    CHECK(f.source == "guest_frontbuffer");
+    CHECK(f.metrics.width == 1280U);
+    CHECK(f.metrics.height == 720U);
+    CHECK(f.metrics.non_black_ratio > 0.90);
+    CHECK(f.metrics.magenta_missing_shader_ratio == Catch::Approx(0.0));
+    REQUIRE_FALSE(f.screenshot_path.empty());
+    CHECK(fs::is_regular_file(f.screenshot_path));
+    const PngDecodeResult dec = ReadPngFile(f.screenshot_path);
+    REQUIRE(dec.ok);
+    CHECK(dec.image.width == 1280U);
+    CHECK(dec.image.height == 720U);
+  }
+  // Confirm every input stage caused a genuine visual change in the guest framebuffer!
+  CHECK(rep1.frames[1].metrics.frame_diff_mad > 0.05);
+  CHECK(rep1.frames[2].metrics.frame_diff_mad > 0.05);
+  CHECK(rep1.frames[3].metrics.frame_diff_mad > 0.05);
+
+  // Confirm playtest_report.json was written cleanly.
+  REQUIRE(fs::is_regular_file(rep1.report_json_path));
+  {
+    std::ifstream jf(rep1.report_json_path);
+    std::string content((std::istreambuf_iterator<char>(jf)), std::istreambuf_iterator<char>());
+    CHECK(content.find(R"("passed": true)") != std::string::npos);
+    CHECK(content.find(R"("script_name": "synthetic_interactive_e2e")") != std::string::npos);
+  }
+
+  // --- Run 2: Deliberately injected visual regression (press B -> magenta fill vs golden!) ---
+  const fs::path golden_dir = scratch_root / "goldens";
+  fs::create_directories(golden_dir, ec);
+  fs::copy_file(rep1.frames[2].screenshot_path, golden_dir / "gameplay_golden.png",
+                fs::copy_options::overwrite_existing, ec);
+  REQUIRE_FALSE(ec);
+
+  constexpr std::string_view k_regression_script = R"(
+name = "synthetic_regression_probe"
+default_max_ms = 5000
+sample_interval_ms = 4
+
+[[steps]]
+action = "wait"
+label = "boot_wait"
+duration_ms = 800
+wait_swaps = 2
+
+[[steps]]
+action = "press"
+label = "trigger_broken_shader"
+button = "B"
+duration_ms = 80
+release_after_ms = 40
+
+[[steps]]
+action = "wait"
+label = "wait_magenta_frame"
+duration_ms = 600
+wait_swaps = 2
+
+[[steps]]
+action = "capture"
+label = "broken_shader_frame"
+golden_file = "gameplay_golden.png"
+
+[[steps]]
+action = "assert_visual"
+label = "catch_regression"
+max_magenta_ratio = 0.02
+min_golden_ssim = 0.95
+golden_file = "gameplay_golden.png"
+)";
+
+  const auto reg_loaded = PlaytestScript::LoadFromString(k_regression_script);
+  REQUIRE(reg_loaded.ok);
+
+  PlaytestRunConfig run2_cfg{};
+  run2_cfg.output_dir = scratch_root / "run2_regression";
+  run2_cfg.golden_dir = golden_dir;
+  run2_cfg.max_ms = 5000U;
+
+  const PlaytestReport rep2 = PlaytestHarness::RunXexBuffer(
+      "playtest_regression_e2e.xex", guest_xex, emu_cfg, *reg_loaded.script, run2_cfg);
+  REQUIRE(rep2.boot.ok);
+  CHECK_FALSE(rep2.passed);
+  CHECK(rep2.error_count >= 2U);
+  CHECK(HasIssueCategory(rep2.issues, IssueCategory::kMagentaErrorFill));
+  CHECK(HasIssueCategory(rep2.issues, IssueCategory::kGoldenSsimRegression));
+  REQUIRE(rep2.frames.size() == 1U);
+  CHECK(rep2.frames[0].metrics.has_golden_comparison);
+  CHECK(rep2.frames[0].metrics.golden_ssim < 0.90);
+  REQUIRE_FALSE(rep2.frames[0].diff_path.empty());
+  CHECK(fs::is_regular_file(rep2.frames[0].diff_path));
+  CHECK(ReadPngFile(rep2.frames[0].diff_path).ok);
+
+  fs::remove_all(scratch_root, ec);
+}

@@ -1,0 +1,96 @@
+# Copyright (c) 2026 X-Metal Contributors
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Real Xbox 360 Hardware Graphics Reference Manifest for Diablo III: Reaper of Souls - Ultimate Evil Edition.
+# Strictly clean-room metadata + verified real Xbox 360 sources (excludes PS4/Xbox One 1080p, PC, and Xenia).
+# Local reference keyframes extracted by developers live ONLY under:
+#   .local-baselines/playtest/394F07D4/reference/<checkpoint_id>.png  (strictly .gitignore'd)
+
+[title]
+title_id = "394F07D4"
+name = "Diablo III: Reaper of Souls - Ultimate Evil Edition"
+engine = "Blizzard"
+publisher = "Blizzard Entertainment"
+release_year = 2014
+
+[hardware_spec]
+native_width = 1120
+native_height = 584
+aa_mode = "Hardware MSAA on native 1120x584 sub-HD framebuffer (upscaled to 720p display output)"
+target_fps = 60
+vsync_behavior = "Targets 60 fps with adaptive v-sync; dips into the 50s with occasional screen tearing during dense combat (e.g., New Tristram gates / heavy multi-enemy spell storms), maintaining ~10 fps lead and less tearing than PS3"
+hdr_edram_notes = """Blizzard Isometric Action-RPG Engine on ATI Xenos 10 MiB eDRAM:
+- Renders natively at sub-HD 1120x584 (~70% of 720p) with hardware MSAA inside 10 MiB eDRAM, then scales to 1280x720 output with crisp console-specific closer camera FOV and native-res UI overlay.
+- Relies heavily on Xenos kPointList sized point-sprite particles (spells, embers, gore, loot beams) and kRectangleList UI/post-process quads (lowered to Metal 4 Object+Mesh shaders in X-Metal).
+- Uses 7e3 HDR spell/fire bloom without requiring GPU memexport or aggressive eDRAM tile aliasing (gpu.edram_mode = "auto").
+- Streams dense multi-voice XMA2 gothic soundtrack, ambient wind, and combat sound effects."""
+
+[perceptual_thresholds]
+min_structural_ssim = 0.70
+max_color_hist_distance = 0.25
+max_tile_seam_score = 1.25
+max_fps_drop_pct = 20.0
+allow_dynamic_sky_particles = true
+
+[[sources]]
+kind = "hardware_longplay"
+url = "https://www.mobygames.com/game/67035/diablo-iii-ultimate-evil-edition/screenshots/xbox-360/"
+channel_or_site = "MobyGames (Xbox 360 Hardware Gallery)"
+verified_hardware = "Xbox 360"
+notes = "Platform-segregated original Xbox 360 Ultimate Evil Edition screenshots (strictly excluding PS4/Xbox One 1080p and PC editions) documenting exact 1120x584 upscaled scene softness, crisp console HUD globes, and dark gothic palette."
+
+[[sources]]
+kind = "hardware_longplay"
+url = "https://www.trueachievements.com/game/Diablo-III-Reaper-of-Souls-Ultimate-Evil-Edition/walkthrough"
+channel_or_site = "TrueAchievements (Xbox 360)"
+verified_hardware = "Xbox 360"
+notes = "Retail Xbox 360 Ultimate Evil Edition (TitleID 394F07D4) walkthrough covering hero selection, Act I Old Tristram Road / New Tristram gates, and Act V Westmarch. (For local video keyframes, extract strictly from verified Xbox 360 HDMI captures such as 'Diablo III: Reaper of Souls Gameplay (XBOX 360 HD)' / Xbox 360 Act 5 longplays; never use PS4, Xbox One, PC, or Xenia videos.)"
+
+[[sources]]
+kind = "technical_analysis"
+url = "https://www.eurogamer.net/face-off-diablo-3"
+channel_or_site = "Digital Foundry / Eurogamer"
+verified_hardware = "Xbox 360"
+notes = "Digital Foundry Xbox 360 vs PS3 console Face-Off confirming native 1120x584 resolution + MSAA, closer console camera FOV, 60 fps target with 50s dips and adaptive tearing under heavy New Tristram combat, and Xbox 360's ~10 fps performance lead over PS3."
+
+[[sources]]
+kind = "technical_analysis"
+url = "https://www.eurogamer.net/digitalfoundry-diablo-3-face-off"
+channel_or_site = "Digital Foundry / Eurogamer"
+verified_hardware = "Xbox 360"
+notes = "Alternate Eurogamer Digital Foundry canonical URL for the 7th-generation Diablo III Xbox 360 technical analysis shared by the Ultimate Evil Edition Xbox 360 engine."
+
+[[checkpoints]]
+id = "title_screen"
+expected_menu_inputs = "Boot disc -> wait past Blizzard Entertainment logo & intro cinematic (or press A/START to skip) -> settle on Reaper of Souls title screen"
+local_reference_png = ".local-baselines/playtest/394F07D4/reference/title_screen.png"
+visual_expectations = "Moody cold blue-teal Westmarch/Malthael backdrop with drifting dark ash and ethereal soul mist, metallic gold-and-steel 'DIABLO III: REAPER OF SOULS — ULTIMATE EVIL EDITION' crest centered, crisp gothic serif 'PRESS ANY BUTTON' prompt, and smooth dark shadow gradation without banding."
+known_emulation_glitches_to_watch = "Soft-lock or unresponsive 'Press Start/A' prompt caused by multi-controller XamInputGetState enumeration mismatch, stretched/cropped 1120x584 viewport failing to letterbox/scale to 16:9, missing drifting kPointList ash particles, or missing XMA2 gothic menu music."
+
+[[checkpoints]]
+id = "main_menu"
+expected_menu_inputs = "Press A/START -> select local storage (A) -> settle on 3D Hero Select / Continue Game lobby"
+local_reference_png = ".local-baselines/playtest/394F07D4/reference/main_menu.png"
+visual_expectations = "Full-body 3D hero standing on dark stone pedestal lit by cold overhead rim light and drifting blue mist particles, ornate dark-parchment/iron menu buttons on left ('CONTINUE', 'GAME SETTINGS', 'SWITCH HERO'), sharp console button glyph icons (A/B/X/Y), and smooth idle armor animation."
+known_emulation_glitches_to_watch = "Missing or exploded kPointList background mist sprites, corrupted hero silhouette or black lighting from shader constant mismatch, autosave/profile-write freeze on hero creation or Continue, or UI kRectangleList quads misaligned from 1120x584 -> 1280x720 scaling."
+
+[[checkpoints]]
+id = "opening_scene"
+expected_menu_inputs = "Select 'START GAME' (A) -> create/choose Crusader or Barbarian -> wait past Act I arrival cinematic onto Old Tristram Road"
+local_reference_png = ".local-baselines/playtest/394F07D4/reference/opening_scene.png"
+visual_expectations = "Isometric dusk-blue and earthy-brown painterly environment along Old Tristram Road, warm flickering orange lantern/torch pools contrasting with cool moonlight, grounded soft character/tree shadows, and crisp bottom-left red Health globe + resource globe + skill bar HUD."
+known_emulation_glitches_to_watch = "Missing warm torch point-light pools or broken additive glow sprites, severe shader-compilation stutter on first zone entry, incorrect gamma crushing dark cobblestone/foliage detail into flat black, or corrupted minimap overlay in top-right corner."
+
+[[checkpoints]]
+id = "early_gameplay"
+expected_menu_inputs = "Push LS up-right toward New Tristram gates -> trigger primary attack (A) and secondary skill (RT/X) against Risen zombies at the gate"
+local_reference_png = ".local-baselines/playtest/394F07D4/reference/early_gameplay.png"
+visual_expectations = "Fluid 50-60 fps isometric combat, visible floating damage numbers and glowing item labels, clean kPointList blood/magic impact bursts and weapon swing trails, crisp red/blue HUD globes with active cooldown sweeps, and intact New Tristram wooden gate and guard NPCs."
+known_emulation_glitches_to_watch = "Invisible or oversized full-screen broken kPointList spell/impact sprites (Metal 4 Object+Mesh point-size bug), missing weapon swing ribbon alpha, autosave icon hang/crash when entering New Tristram checkpoint, or choppy XMA2 combat audio."
+
+[[checkpoints]]
+id = "heavy_lighting_stress"
+expected_menu_inputs = "Enter New Tristram cathedral courtyard or Act V Westmarch burning street encounter -> cast rapid area-of-effect skills (A/X/Y/RB) amid multiple enemies and fire sources"
+local_reference_png = ".local-baselines/playtest/394F07D4/reference/heavy_lighting_stress.png"
+visual_expectations = "Layered overlapping spell lights, fire embers, and glowing loot beams rendered with accurate 7e3 HDR bloom (no black NaN blocks), readable enemy silhouettes amidst dense alpha particles, intact isometric depth sorting behind arches/pillars, and stable ~48-60 fps."
+known_emulation_glitches_to_watch = "Alpha-particle overdraw collapse or Z-sorting inversion drawing background flames over HUD/characters, black-square NaN bloom artifacts on bright magic bursts, heavy frame-rate collapse below 40 fps from uncached pipeline compiles, or hang on exiting to main menu."

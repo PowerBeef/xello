@@ -1,0 +1,95 @@
+# Copyright (c) 2026 X-Metal Contributors
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Real Xbox 360 Hardware Graphics Reference Manifest for Midnight Club: Los Angeles (RAGE Engine).
+# Strictly clean-room metadata + verified real Xbox 360 sources (excludes PS3 960x720 QAA, Xbox One/Series X BC, Xenia, and LARecomp).
+# Local reference keyframes extracted by developers live ONLY under:
+#   .local-baselines/playtest/545407F8/reference/<checkpoint_id>.png  (strictly .gitignore'd)
+
+[title]
+title_id = "545407F8"
+name = "Midnight Club: Los Angeles"
+engine = "RAGE"
+publisher = "Rockstar Games"
+release_year = 2008
+
+[hardware_spec]
+native_width = 1280
+native_height = 720
+aa_mode = "2x MSAA (native 1280x720 vs PS3's sub-HD 960x720 with blurry Quincunx AA)"
+target_fps = 30
+vsync_behavior = "30 fps cap with adaptive v-sync; holds steadier visual clarity than PS3 but exhibits occasional stutter/frame drops on GPS satellite zoom-ins, garage cutscenes, close-up car rotations, and heavy open-world streaming"
+hdr_edram_notes = """Rockstar Advanced Game Engine (RAGE — Rockstar San Diego) on ATI Xenos 10 MiB eDRAM:
+- Native 1280x720 with hardware 2x MSAA inside 10 MiB eDRAM, tiled framebuffer management, and stylized 7e3 FP10 HDR Southern California sun-glare and neon night-time bloom ping-pong passes.
+- Uses depth-as-color post-processing resolves (automatically escalating to Tier-B Bit-Exact ROV under gpu.edram_mode = "auto") and real-time dynamic cube-map vehicle paint reflections.
+- Relies on GPU memexport vertex/stream-out buffers for open-world particles, tire/road decals, and foliage/visibility culling, plus multi-stream XMA2 licensed radio and dynamic engine audio."""
+
+[perceptual_thresholds]
+min_structural_ssim = 0.68
+max_color_hist_distance = 0.26
+max_tile_seam_score = 1.20
+max_fps_drop_pct = 15.0
+allow_dynamic_sky_particles = true
+
+[[sources]]
+kind = "hardware_longplay"
+url = "https://www.mobygames.com/game/37452/midnight-club-los-angeles/screenshots/xbox-360/"
+channel_or_site = "MobyGames (Xbox 360 Hardware Gallery)"
+verified_hardware = "Xbox 360"
+notes = "Platform-segregated original Xbox 360 hardware captures showing native 720p 2x MSAA Sunset Strip neon bloom, daytime California sun glare, metallic clear-coat car reflections, vinyl decals, and racing HUD."
+
+[[sources]]
+kind = "hardware_longplay"
+url = "https://www.speedrun.com/midnight_club_los_angeles"
+channel_or_site = "Speedrun.com (filter: Platform = Xbox 360)"
+verified_hardware = "Xbox 360"
+notes = "Verified unedited retail Xbox 360 console runs (filter strictly to Xbox 360 hardware to exclude PS3 960x720 QAA, Xbox One/Series X backwards compatibility, Xenia, and LARecomp builds)."
+
+[[sources]]
+kind = "hardware_longplay"
+url = "https://www.trueachievements.com/game/Midnight-Club-Los-Angeles/walkthrough"
+channel_or_site = "TrueAchievements (Xbox 360)"
+verified_hardware = "Xbox 360"
+notes = "Retail Xbox 360 progression walkthrough detailing title boot, starter car selection (1988 VW Scirocco / 1998 Nissan 240SX / 1983 VW Golf GTI), Hollywood/Sunset Strip free-roam, and street races."
+
+[[sources]]
+kind = "technical_analysis"
+url = "https://www.eurogamer.net/digitalfoundry-xbox-360-vs-ps3-face-off-round-15"
+channel_or_site = "Digital Foundry / Eurogamer"
+verified_hardware = "Xbox 360"
+notes = "Digital Foundry Xbox 360 vs PS3 Face-Off: Round 15 confirming native 1280x720 + 2x MSAA on Xbox 360 (33% pixel advantage over PS3's 960x720 QAA), 30 fps cap, and specific Xbox 360 GPS-zoom / garage rotation stutter characteristics."
+
+[[checkpoints]]
+id = "title_screen"
+expected_menu_inputs = "Boot disc -> wait past Rockstar Games / Rockstar San Diego logos & LA dusk intro flyover (~18s) -> settle on Press Start title screen"
+local_reference_png = ".local-baselines/playtest/545407F8/reference/title_screen.png"
+visual_expectations = "Sun-baked orange-magenta Los Angeles skyline / palm silhouette backdrop with warm California lens bloom, crisp chrome-and-white 'MIDNIGHT CLUB: LOS ANGELES' emblem centered, clean 'PRESS START' prompt, and smooth 2x MSAA vehicle silhouettes."
+known_emulation_glitches_to_watch = "Chromatic red/green/cyan corrupted metallic paint reflections on title hero car, black-box NaN bloom over LA sunset glare, missing skybox gradients from 7e3 HDR decode bug, or XMA2 licensed soundtrack crackle."
+
+[[checkpoints]]
+id = "main_menu"
+expected_menu_inputs = "Press START -> select storage device (A) -> transition into starter car selection garage / Hollywood street pause menu"
+local_reference_png = ".local-baselines/playtest/545407F8/reference/main_menu.png"
+visual_expectations = "Well-lit tuner garage showcasing selectable starter vehicles (VW Scirocco, Nissan 240SX, VW Golf GTI) with clean specular clear-coat reflections, crisp vinyls/badging, uncluttered transparent dark UI cards, and steady ~30 fps turntable camera."
+known_emulation_glitches_to_watch = "Infamous Midnight Club: LA red/green-shifted chromatic paint reflections on car chassis, missing or upside-down vinyl/badge decals (memexport / texture pitch bug), blocky broken garage shadow maps, or severe stutter during close-up car rotations."
+
+[[checkpoints]]
+id = "opening_scene"
+expected_menu_inputs = "Confirm starter car (A) -> finish opening cutscene with Booke at Standard Hotel on Sunset Boulevard -> enter open-world free-roam"
+local_reference_png = ".local-baselines/playtest/545407F8/reference/opening_scene.png"
+visual_expectations = "Richly lit open-world Sunset Boulevard streetscape with palm trees, storefronts, traffic sedans, sharp 1280x720 2x MSAA curbs/powerlines, grounded vehicle drop-shadows, and clean stylized LA daylight sun haze."
+known_emulation_glitches_to_watch = "Flickering world buildings or disappearing road asphalt tiles from broken RAGE streaming / depth-as-color culling, missing memexport road decals and palm foliage, broken shadow cascades flickering across vehicle hood, or washed-out flat grey sky."
+
+[[checkpoints]]
+id = "early_gameplay"
+expected_menu_inputs = "Hold RT (accelerate) down Sunset Strip weaving past traffic -> press BACK/SELECT briefly or pan RS to verify HUD & GPS zoom transition"
+local_reference_png = ".local-baselines/playtest/545407F8/reference/early_gameplay.png"
+visual_expectations = "Bottom-left circular LA street radar minimap with glowing route spline, bottom-right sleek curved tachometer/speedometer + blue nitrous bar, subtle radial speed motion blur at high velocity without smearing UI, crisp glowing tail-light ribbons, and ~30 fps pacing."
+known_emulation_glitches_to_watch = "Corrupted or pitch-black speedometer/minimap HUD overlays, smeared full-screen motion blur failing to clear previous frame buffer, missing tire smoke / spark particles (memexport stream-out failure), or severe hang during GPS 3D satellite zoom-out."
+
+[[checkpoints]]
+id = "heavy_lighting_stress"
+expected_menu_inputs = "Race at night through neon-drenched Sunset Strip / Downtown LA traffic -> trigger nitrous (X) and brake/drift (LT/RB) under wet streetlamps and oncoming headlights"
+local_reference_png = ".local-baselines/playtest/545407F8/reference/heavy_lighting_stress.png"
+visual_expectations = "Vivid 7e3 HDR neon billboards, sweeping headlight cones, crimson brake-light streaks, and intense blue nitrous exhaust flames reflecting accurately across metallic car paint and asphalt without square NaN clipping or neon color-channel corruption."
+known_emulation_glitches_to_watch = "Red/green chromatic explosion across glossy night-time car paint reflections, spreading black NaN boxes over neon signs and headlight flares, severe 80x16 eDRAM tile seams when Tier-B ROV escalation fails on depth-as-color night bloom, or multi-stream XMA2 radio + engine audio desync."

@@ -4,6 +4,8 @@
 xmetal_add_executable(xmetal-cli
   SOURCES
     main.cc
+    playtest_runner.cc
+    playtest_runner.h
   DEPS
     xmetal::runtime
 )

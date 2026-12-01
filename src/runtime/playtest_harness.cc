@@ -1,0 +1,3625 @@
+// Copyright (c) 2026 X-Metal Contributors
+// SPDX-License-Identifier: BSD-3-Clause
+
+#include "xmetal/runtime/playtest_harness.h"
+
+#include "xmetal/base/clock.h"
+#include "xmetal/base/logging.h"
+#include "xmetal/gpu/common/graphics_system.h"
+#include "xmetal/gpu/metal4/metal4_graphics_system.h"
+#include "xmetal/hid/input_system.h"
+#include "xmetal/hid/mac_input_system.h"
+#include "xmetal/kernel/kernel_state.h"
+#include "xmetal/memory/memory.h"
+#include "xmetal/runtime/title_profile.h"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cctype>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <iomanip>
+#include <limits>
+#include <mach/mach.h>
+#include <mutex>
+#include <sstream>
+#include <thread>
+#include <toml++/toml.hpp>
+#include <utility>
+
+namespace xmetal::runtime {
+
+namespace {
+
+namespace fs = std::filesystem;
+
+constexpr std::array<std::uint8_t, 8U> k_png_signature = {
+    0x89U, 0x50U, 0x4EU, 0x47U, 0x0DU, 0x0AU, 0x1AU, 0x0AU,
+};
+
+constexpr std::uint32_t k_adler32_mod = 65521U;
+
+[[nodiscard]] const std::array<std::uint32_t, 256U>& Crc32Table() noexcept {
+  static const std::array<std::uint32_t, 256U> table = []() {
+    std::array<std::uint32_t, 256U> t{};
+    for (std::uint32_t n = 0U; n < 256U; ++n) {
+      std::uint32_t c = n;
+      for (int k = 0; k < 8; ++k) {
+        c = ((c & 1U) != 0U) ? (0xEDB88320U ^ (c >> 1U)) : (c >> 1U);
+      }
+      t[n] = c;
+    }
+    return t;
+  }();
+  return table;
+}
+
+[[nodiscard]] std::uint32_t UpdateCrc32(std::uint32_t crc,
+                                        std::span<const std::uint8_t> data) noexcept {
+  const auto& table = Crc32Table();
+  std::uint32_t c = crc;
+  for (const std::uint8_t b : data) {
+    c = table[(c ^ b) & 0xFFU] ^ (c >> 8U);
+  }
+  return c;
+}
+
+[[nodiscard]] std::uint32_t ComputeCrc32(std::span<const std::uint8_t> data) noexcept {
+  return UpdateCrc32(0xFFFFFFFFU, data) ^ 0xFFFFFFFFU;
+}
+
+[[nodiscard]] std::uint32_t ComputeAdler32(std::span<const std::uint8_t> data) noexcept {
+  std::uint32_t s1 = 1U;
+  std::uint32_t s2 = 0U;
+  for (const std::uint8_t b : data) {
+    s1 = (s1 + b) % k_adler32_mod;
+    s2 = (s2 + s1) % k_adler32_mod;
+  }
+  return (s2 << 16U) | s1;
+}
+
+void AppendBe32(std::vector<std::uint8_t>* out, std::uint32_t v) {
+  out->push_back(static_cast<std::uint8_t>((v >> 24U) & 0xFFU));
+  out->push_back(static_cast<std::uint8_t>((v >> 16U) & 0xFFU));
+  out->push_back(static_cast<std::uint8_t>((v >> 8U) & 0xFFU));
+  out->push_back(static_cast<std::uint8_t>(v & 0xFFU));
+}
+
+[[nodiscard]] std::uint32_t ReadBe32(std::span<const std::uint8_t> buf, std::size_t off) noexcept {
+  return (static_cast<std::uint32_t>(buf[off]) << 24U) |
+         (static_cast<std::uint32_t>(buf[off + 1U]) << 16U) |
+         (static_cast<std::uint32_t>(buf[off + 2U]) << 8U) |
+         static_cast<std::uint32_t>(buf[off + 3U]);
+}
+
+void AppendPngChunk(std::vector<std::uint8_t>* out, const char type[4],
+                    std::span<const std::uint8_t> payload) {
+  AppendBe32(out, static_cast<std::uint32_t>(payload.size()));
+  const std::size_t type_start = out->size();
+  for (int i = 0; i < 4; ++i) {
+    out->push_back(static_cast<std::uint8_t>(type[i]));
+  }
+  out->insert(out->end(), payload.begin(), payload.end());
+  const std::uint32_t crc = ComputeCrc32(
+      std::span<const std::uint8_t>(out->data() + type_start, out->size() - type_start));
+  AppendBe32(out, crc);
+}
+
+// ============================================================================
+// Clean-Room RFC 1951 DEFLATE Inflater (Stored, Fixed & Dynamic Huffman)
+// ============================================================================
+
+struct BitReader {
+  std::span<const std::uint8_t> data;
+  std::size_t byte_pos = 0U;
+  std::uint32_t bit_buf = 0U;
+  std::uint32_t bit_count = 0U;
+
+  [[nodiscard]] bool EnsureBits(std::uint32_t n) noexcept {
+    while (bit_count < n) {
+      if (byte_pos >= data.size()) {
+        return false;
+      }
+      bit_buf |= static_cast<std::uint32_t>(data[byte_pos++]) << bit_count;
+      bit_count += 8U;
+    }
+    return true;
+  }
+
+  [[nodiscard]] bool ReadBits(std::uint32_t n, std::uint32_t* out) noexcept {
+    if (n == 0U) {
+      *out = 0U;
+      return true;
+    }
+    if (!EnsureBits(n)) {
+      return false;
+    }
+    *out = bit_buf & ((1U << n) - 1U);
+    bit_buf >>= n;
+    bit_count -= n;
+    return true;
+  }
+
+  void AlignToByte() noexcept {
+    const std::uint32_t drop = bit_count & 7U;
+    bit_buf >>= drop;
+    bit_count -= drop;
+  }
+
+  [[nodiscard]] bool ReadAlignedByte(std::uint8_t* out) noexcept {
+    if (bit_count >= 8U) {
+      *out = static_cast<std::uint8_t>(bit_buf & 0xFFU);
+      bit_buf >>= 8U;
+      bit_count -= 8U;
+      return true;
+    }
+    if (byte_pos >= data.size()) {
+      return false;
+    }
+    *out = data[byte_pos++];
+    return true;
+  }
+};
+
+struct HuffmanTree {
+  static constexpr std::uint32_t k_max_bits = 15U;
+  std::array<std::uint16_t, k_max_bits + 1U> count{};
+  std::vector<std::uint16_t> symbols;
+
+  [[nodiscard]] bool Build(std::span<const std::uint8_t> lengths) {
+    count.fill(0U);
+    for (const std::uint8_t len : lengths) {
+      if (len > k_max_bits) {
+        return false;
+      }
+      ++count[len];
+    }
+    if (count[0] == lengths.size()) {
+      symbols.clear();
+      return true;
+    }
+
+    std::int32_t left = 1;
+    for (std::uint32_t bits = 1U; bits <= k_max_bits; ++bits) {
+      left *= 2;
+      left -= static_cast<std::int32_t>(count[bits]);
+      if (left < 0) {
+        return false;
+      }
+    }
+
+    std::array<std::uint16_t, k_max_bits + 1U> offsets{};
+    for (std::uint32_t bits = 1U; bits < k_max_bits; ++bits) {
+      offsets[bits + 1U] = static_cast<std::uint16_t>(offsets[bits] + count[bits]);
+    }
+
+    symbols.assign(lengths.size(), 0U);
+    for (std::size_t sym = 0U; sym < lengths.size(); ++sym) {
+      if (lengths[sym] != 0U) {
+        symbols[offsets[lengths[sym]]++] = static_cast<std::uint16_t>(sym);
+      }
+    }
+    return true;
+  }
+
+  [[nodiscard]] bool Decode(BitReader* reader, std::uint16_t* out_sym) const noexcept {
+    std::uint32_t code = 0U;
+    std::uint32_t first = 0U;
+    std::uint32_t index = 0U;
+    for (std::uint32_t len = 1U; len <= k_max_bits; ++len) {
+      std::uint32_t bit = 0U;
+      if (!reader->ReadBits(1U, &bit)) {
+        return false;
+      }
+      code |= bit;
+      const auto c = static_cast<std::uint32_t>(count[len]);
+      if (code >= first && (code - first) < c) {
+        const std::size_t pos =
+            static_cast<std::size_t>(index) + static_cast<std::size_t>(code - first);
+        if (pos >= symbols.size()) {
+          return false;
+        }
+        *out_sym = symbols[pos];
+        return true;
+      }
+      index += c;
+      first += c;
+      first <<= 1U;
+      code <<= 1U;
+    }
+    return false;
+  }
+};
+
+[[nodiscard]] bool InflateHuffmanBlock(BitReader* reader, const HuffmanTree& litlen_tree,
+                                       const HuffmanTree& dist_tree, std::vector<std::uint8_t>* out,
+                                       std::size_t max_output_bytes) {
+  static constexpr std::array<std::uint16_t, 29U> k_len_base = {
+      3U,  4U,  5U,  6U,  7U,  8U,  9U,  10U, 11U,  13U,  15U,  17U,  19U,  23U, 27U,
+      31U, 35U, 43U, 51U, 59U, 67U, 83U, 99U, 115U, 131U, 163U, 195U, 227U, 258U};
+  static constexpr std::array<std::uint8_t, 29U> k_len_extra = {
+      0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 1U, 1U, 1U, 1U, 2U, 2U, 2U,
+      2U, 3U, 3U, 3U, 3U, 4U, 4U, 4U, 4U, 5U, 5U, 5U, 5U, 0U};
+  static constexpr std::array<std::uint16_t, 30U> k_dist_base = {
+      1U,    2U,    3U,    4U,    5U,    7U,    9U,    13U,    17U,    25U,
+      33U,   49U,   65U,   97U,   129U,  193U,  257U,  385U,   513U,   769U,
+      1025U, 1537U, 2049U, 3073U, 4097U, 6145U, 8193U, 12289U, 16385U, 24577U};
+  static constexpr std::array<std::uint8_t, 30U> k_dist_extra = {
+      0U, 0U, 0U, 0U, 1U, 1U, 2U, 2U,  3U,  3U,  4U,  4U,  5U,  5U,  6U,
+      6U, 7U, 7U, 8U, 8U, 9U, 9U, 10U, 10U, 11U, 11U, 12U, 12U, 13U, 13U};
+
+  while (true) {
+    std::uint16_t sym = 0U;
+    if (!litlen_tree.Decode(reader, &sym)) {
+      return false;
+    }
+    if (sym < 256U) {
+      if (out->size() >= max_output_bytes) {
+        return false;
+      }
+      out->push_back(static_cast<std::uint8_t>(sym));
+    } else if (sym == 256U) {
+      return true;
+    } else {
+      const auto len_idx = static_cast<std::size_t>(sym - 257U);
+      if (len_idx >= k_len_base.size()) {
+        return false;
+      }
+      std::uint32_t extra = 0U;
+      if (!reader->ReadBits(k_len_extra[len_idx], &extra)) {
+        return false;
+      }
+      const std::size_t match_len = static_cast<std::size_t>(k_len_base[len_idx]) + extra;
+
+      std::uint16_t dist_sym = 0U;
+      if (!dist_tree.Decode(reader, &dist_sym) || dist_sym >= k_dist_base.size()) {
+        return false;
+      }
+      std::uint32_t dist_extra = 0U;
+      if (!reader->ReadBits(k_dist_extra[dist_sym], &dist_extra)) {
+        return false;
+      }
+      const std::size_t dist = static_cast<std::size_t>(k_dist_base[dist_sym]) + dist_extra;
+      if (dist == 0U || dist > out->size() || out->size() + match_len > max_output_bytes) {
+        return false;
+      }
+      for (std::size_t i = 0U; i < match_len; ++i) {
+        out->push_back((*out)[out->size() - dist]);
+      }
+    }
+  }
+}
+
+[[nodiscard]] bool InflateZlibStream(std::span<const std::uint8_t> zlib_bytes,
+                                     std::vector<std::uint8_t>* out, std::size_t expected_bytes,
+                                     std::string* error_out) {
+  if (zlib_bytes.size() < 6U) {
+    *error_out = "Zlib stream too short";
+    return false;
+  }
+  const std::uint8_t cmf = zlib_bytes[0];
+  const std::uint8_t flg = zlib_bytes[1];
+  if ((cmf & 0x0FU) != 8U) {
+    *error_out = "Unsupported zlib compression method";
+    return false;
+  }
+  if (((static_cast<std::uint32_t>(cmf) * 256U + flg) % 31U) != 0U) {
+    *error_out = "Invalid zlib header checksum";
+    return false;
+  }
+  if ((flg & 0x20U) != 0U) {
+    *error_out = "Preset zlib dictionaries are unsupported";
+    return false;
+  }
+
+  BitReader reader{};
+  reader.data = zlib_bytes.subspan(2U, zlib_bytes.size() - 6U);
+  out->clear();
+  out->reserve(expected_bytes);
+
+  const std::size_t max_bytes = std::max<std::size_t>(expected_bytes, 1U) + 64U;
+
+  bool final_block = false;
+  while (!final_block) {
+    std::uint32_t bfinal = 0U;
+    std::uint32_t btype = 0U;
+    if (!reader.ReadBits(1U, &bfinal) || !reader.ReadBits(2U, &btype)) {
+      *error_out = "Truncated DEFLATE block header";
+      return false;
+    }
+    final_block = (bfinal != 0U);
+
+    if (btype == 0U) {
+      reader.AlignToByte();
+      std::array<std::uint8_t, 4U> hdr{};
+      for (std::uint8_t& b : hdr) {
+        if (!reader.ReadAlignedByte(&b)) {
+          *error_out = "Truncated stored DEFLATE length";
+          return false;
+        }
+      }
+      const auto len = static_cast<std::uint16_t>(static_cast<std::uint32_t>(hdr[0]) |
+                                                  (static_cast<std::uint32_t>(hdr[1]) << 8U));
+      const auto nlen = static_cast<std::uint16_t>(static_cast<std::uint32_t>(hdr[2]) |
+                                                   (static_cast<std::uint32_t>(hdr[3]) << 8U));
+      if (static_cast<std::uint16_t>(~static_cast<std::uint32_t>(len)) != nlen) {
+        *error_out = "Corrupt stored DEFLATE NLEN complement";
+        return false;
+      }
+      if (out->size() + len > max_bytes) {
+        *error_out = "Stored DEFLATE block exceeds expected image size";
+        return false;
+      }
+      for (std::uint16_t i = 0U; i < len; ++i) {
+        std::uint8_t byte_val = 0U;
+        if (!reader.ReadAlignedByte(&byte_val)) {
+          *error_out = "Truncated stored DEFLATE payload";
+          return false;
+        }
+        out->push_back(byte_val);
+      }
+    } else if (btype == 1U) {
+      std::array<std::uint8_t, 288U> litlen_lens{};
+      for (std::size_t i = 0U; i <= 143U; ++i) {
+        litlen_lens[i] = 8U;
+      }
+      for (std::size_t i = 144U; i <= 255U; ++i) {
+        litlen_lens[i] = 9U;
+      }
+      for (std::size_t i = 256U; i <= 279U; ++i) {
+        litlen_lens[i] = 7U;
+      }
+      for (std::size_t i = 280U; i <= 287U; ++i) {
+        litlen_lens[i] = 8U;
+      }
+      std::array<std::uint8_t, 32U> dist_lens{};
+      dist_lens.fill(5U);
+
+      HuffmanTree litlen_tree;
+      HuffmanTree dist_tree;
+      if (!litlen_tree.Build(litlen_lens) || !dist_tree.Build(dist_lens) ||
+          !InflateHuffmanBlock(&reader, litlen_tree, dist_tree, out, max_bytes)) {
+        *error_out = "Failed to inflate fixed Huffman DEFLATE block";
+        return false;
+      }
+    } else if (btype == 2U) {
+      std::uint32_t hlit = 0U;
+      std::uint32_t hdist = 0U;
+      std::uint32_t hclen = 0U;
+      if (!reader.ReadBits(5U, &hlit) || !reader.ReadBits(5U, &hdist) ||
+          !reader.ReadBits(4U, &hclen)) {
+        *error_out = "Truncated dynamic Huffman table header";
+        return false;
+      }
+      hlit += 257U;
+      hdist += 1U;
+      hclen += 4U;
+      if (hlit > 286U || hdist > 30U) {
+        *error_out = "Invalid dynamic Huffman code counts";
+        return false;
+      }
+
+      static constexpr std::array<std::uint8_t, 19U> k_cl_order = {
+          16U, 17U, 18U, 0U, 8U, 7U, 9U, 6U, 10U, 5U, 11U, 4U, 12U, 3U, 13U, 2U, 14U, 1U, 15U};
+      std::array<std::uint8_t, 19U> cl_lens{};
+      for (std::uint32_t i = 0U; i < hclen; ++i) {
+        std::uint32_t v = 0U;
+        if (!reader.ReadBits(3U, &v)) {
+          *error_out = "Truncated code-length Huffman table";
+          return false;
+        }
+        cl_lens[k_cl_order[i]] = static_cast<std::uint8_t>(v);
+      }
+      HuffmanTree cl_tree;
+      if (!cl_tree.Build(cl_lens)) {
+        *error_out = "Invalid code-length Huffman tree";
+        return false;
+      }
+
+      const std::size_t total_codes =
+          static_cast<std::size_t>(hlit) + static_cast<std::size_t>(hdist);
+      std::vector<std::uint8_t> all_lens;
+      all_lens.reserve(total_codes);
+      while (all_lens.size() < total_codes) {
+        std::uint16_t sym = 0U;
+        if (!cl_tree.Decode(&reader, &sym)) {
+          *error_out = "Failed decoding dynamic code lengths";
+          return false;
+        }
+        if (sym < 16U) {
+          all_lens.push_back(static_cast<std::uint8_t>(sym));
+        } else if (sym == 16U) {
+          if (all_lens.empty()) {
+            *error_out = "Invalid repeat-previous code length at index 0";
+            return false;
+          }
+          std::uint32_t rep = 0U;
+          if (!reader.ReadBits(2U, &rep)) {
+            *error_out = "Truncated repeat-previous count";
+            return false;
+          }
+          const std::uint8_t prev = all_lens.back();
+          for (std::uint32_t r = 0U; r < rep + 3U; ++r) {
+            if (all_lens.size() >= total_codes) {
+              *error_out = "Dynamic code length overflow";
+              return false;
+            }
+            all_lens.push_back(prev);
+          }
+        } else if (sym == 17U || sym == 18U) {
+          std::uint32_t rep = 0U;
+          const std::uint32_t extra_bits = (sym == 17U) ? 3U : 7U;
+          const std::uint32_t base_rep = (sym == 17U) ? 3U : 11U;
+          if (!reader.ReadBits(extra_bits, &rep)) {
+            *error_out = "Truncated zero-run code length";
+            return false;
+          }
+          for (std::uint32_t r = 0U; r < rep + base_rep; ++r) {
+            if (all_lens.size() >= total_codes) {
+              *error_out = "Dynamic code length zero-run overflow";
+              return false;
+            }
+            all_lens.push_back(0U);
+          }
+        } else {
+          *error_out = "Unknown dynamic code length symbol";
+          return false;
+        }
+      }
+
+      HuffmanTree litlen_tree;
+      HuffmanTree dist_tree;
+      if (!litlen_tree.Build(std::span<const std::uint8_t>(all_lens.data(), hlit)) ||
+          !dist_tree.Build(std::span<const std::uint8_t>(all_lens.data() + hlit, hdist)) ||
+          !InflateHuffmanBlock(&reader, litlen_tree, dist_tree, out, max_bytes)) {
+        *error_out = "Failed to inflate dynamic Huffman DEFLATE block";
+        return false;
+      }
+    } else {
+      *error_out = "Reserved DEFLATE block type 3";
+      return false;
+    }
+  }
+
+  const std::uint32_t stored_adler = ReadBe32(zlib_bytes, zlib_bytes.size() - 4U);
+  const std::uint32_t computed_adler = ComputeAdler32(*out);
+  if (stored_adler != computed_adler) {
+    *error_out = "Zlib Adler-32 checksum mismatch";
+    return false;
+  }
+  return true;
+}
+
+[[nodiscard]] std::uint8_t PaethPredictor(std::uint8_t a, std::uint8_t b, std::uint8_t c) noexcept {
+  const int p = static_cast<int>(a) + static_cast<int>(b) - static_cast<int>(c);
+  const int pa = std::abs(p - static_cast<int>(a));
+  const int pb = std::abs(p - static_cast<int>(b));
+  const int pc = std::abs(p - static_cast<int>(c));
+  if (pa <= pb && pa <= pc) {
+    return a;
+  }
+  if (pb <= pc) {
+    return b;
+  }
+  return c;
+}
+
+// ============================================================================
+// String, JSON, Memory & Process Helpers
+// ============================================================================
+
+[[nodiscard]] bool EqualsIgnoreCaseAscii(std::string_view lhs, std::string_view rhs) noexcept {
+  if (lhs.size() != rhs.size()) {
+    return false;
+  }
+  for (std::size_t i = 0U; i < lhs.size(); ++i) {
+    if (std::tolower(static_cast<unsigned char>(lhs[i])) !=
+        std::tolower(static_cast<unsigned char>(rhs[i]))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+[[nodiscard]] PlaytestIssue MakeIssue(IssueSeverity severity, IssueCategory category,
+                                      std::size_t step_index, std::uint64_t frame_index,
+                                      std::string diagnosis, std::string suggested_subsystem,
+                                      std::string screenshot_path = {}, std::string diff_path = {},
+                                      double metric_value = 0.0, double threshold = 0.0) {
+  PlaytestIssue iss{};
+  iss.severity = severity;
+  iss.category = category;
+  iss.step_index = step_index;
+  iss.frame_index = frame_index;
+  iss.screenshot_path = std::move(screenshot_path);
+  iss.diff_path = std::move(diff_path);
+  iss.metric_value = metric_value;
+  iss.threshold = threshold;
+  iss.diagnosis = std::move(diagnosis);
+  iss.suggested_subsystem = std::move(suggested_subsystem);
+  return iss;
+}
+
+[[nodiscard]] std::string SanitizeFilenameToken(std::string_view text) {
+  std::string out;
+  out.reserve(text.size());
+  for (const unsigned char ch : text) {
+    if (std::isalnum(ch) != 0 || ch == '_' || ch == '-') {
+      out.push_back(static_cast<char>(ch));
+    } else if (ch == ' ' || ch == '.' || ch == '/') {
+      out.push_back('_');
+    }
+  }
+  if (out.empty()) {
+    out = "frame";
+  }
+  if (out.size() > 48U) {
+    out.resize(48U);
+  }
+  return out;
+}
+
+[[nodiscard]] std::string JsonEscape(std::string_view text) {
+  std::string out;
+  out.reserve(text.size() + 8U);
+  for (const unsigned char ch : text) {
+    switch (ch) {
+      case '\"':
+        out += "\\\"";
+        break;
+      case '\\':
+        out += "\\\\";
+        break;
+      case '\b':
+        out += "\\b";
+        break;
+      case '\f':
+        out += "\\f";
+        break;
+      case '\n':
+        out += "\\n";
+        break;
+      case '\r':
+        out += "\\r";
+        break;
+      case '\t':
+        out += "\\t";
+        break;
+      default:
+        if (ch < 0x20U) {
+          char esc[8];
+          std::snprintf(esc, sizeof(esc), "\\u%04x", static_cast<unsigned>(ch));
+          out += esc;
+        } else {
+          out.push_back(static_cast<char>(ch));
+        }
+        break;
+    }
+  }
+  return out;
+}
+
+[[nodiscard]] double QueryResidentMemoryMiB() noexcept {
+  task_vm_info_data_t vm_info{};
+  mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+  if (::task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&vm_info),
+                  &count) == KERN_SUCCESS) {
+    return static_cast<double>(vm_info.phys_footprint) / (1024.0 * 1024.0);
+  }
+  return 0.0;
+}
+
+[[nodiscard]] double PixelLuma01(std::uint8_t r, std::uint8_t g, std::uint8_t b) noexcept {
+  return (0.2126 * static_cast<double>(r) + 0.7152 * static_cast<double>(g) +
+          0.0722 * static_cast<double>(b)) /
+         255.0;
+}
+
+[[nodiscard]] double PixelLuma255(std::uint8_t r, std::uint8_t g, std::uint8_t b) noexcept {
+  return 0.2126 * static_cast<double>(r) + 0.7152 * static_cast<double>(g) +
+         0.0722 * static_cast<double>(b);
+}
+
+[[nodiscard]] double ComputeMeanSsim(const RgbaImage& a, const RgbaImage& b) noexcept {
+  if (a.empty() || b.empty() || a.width != b.width || a.height != b.height) {
+    return 0.0;
+  }
+  const std::uint32_t w = a.width;
+  const std::uint32_t h = a.height;
+
+  constexpr double k_c1 = 6.5025;   // (0.01 * 255)^2
+  constexpr double k_c2 = 58.5225;  // (0.03 * 255)^2
+
+  const auto window_ssim = [&](std::uint32_t x0, std::uint32_t y0, std::uint32_t bw,
+                               std::uint32_t bh) noexcept -> double {
+    const double n = static_cast<double>(bw) * static_cast<double>(bh);
+    double sum_x = 0.0;
+    double sum_y = 0.0;
+    double sum_xx = 0.0;
+    double sum_yy = 0.0;
+    double sum_xy = 0.0;
+    for (std::uint32_t y = y0; y < y0 + bh; ++y) {
+      const std::size_t row = static_cast<std::size_t>(y) * static_cast<std::size_t>(w);
+      for (std::uint32_t x = x0; x < x0 + bw; ++x) {
+        const std::size_t idx = (row + x) * 4U;
+        const double lx = PixelLuma255(a.rgba[idx], a.rgba[idx + 1U], a.rgba[idx + 2U]);
+        const double ly = PixelLuma255(b.rgba[idx], b.rgba[idx + 1U], b.rgba[idx + 2U]);
+        sum_x += lx;
+        sum_y += ly;
+        sum_xx += lx * lx;
+        sum_yy += ly * ly;
+        sum_xy += lx * ly;
+      }
+    }
+    const double mu_x = sum_x / n;
+    const double mu_y = sum_y / n;
+    const double var_x = std::max(0.0, (sum_xx / n) - (mu_x * mu_x));
+    const double var_y = std::max(0.0, (sum_yy / n) - (mu_y * mu_y));
+    const double cov_xy = (sum_xy / n) - (mu_x * mu_y);
+    const double num = (2.0 * mu_x * mu_y + k_c1) * (2.0 * cov_xy + k_c2);
+    const double den = (mu_x * mu_x + mu_y * mu_y + k_c1) * (var_x + var_y + k_c2);
+    if (den <= 0.0) {
+      return 1.0;
+    }
+    return std::clamp(num / den, 0.0, 1.0);
+  };
+
+  if (w < 8U || h < 8U) {
+    return window_ssim(0U, 0U, w, h);
+  }
+
+  double ssim_sum = 0.0;
+  std::uint64_t blocks = 0U;
+  for (std::uint32_t y = 0U; y + 8U <= h; y += 8U) {
+    for (std::uint32_t x = 0U; x + 8U <= w; x += 8U) {
+      ssim_sum += window_ssim(x, y, 8U, 8U);
+      ++blocks;
+    }
+  }
+  return (blocks > 0U) ? (ssim_sum / static_cast<double>(blocks)) : 0.0;
+}
+
+[[nodiscard]] double ComputeFrameDiffMad(const RgbaImage& a, const RgbaImage& b) noexcept {
+  if (a.empty() || b.empty() || a.width != b.width || a.height != b.height) {
+    return 1.0;
+  }
+  const std::size_t pixels = a.pixel_count();
+  double abs_sum = 0.0;
+  for (std::size_t i = 0U; i < pixels; ++i) {
+    const std::size_t off = i * 4U;
+    abs_sum += std::abs(static_cast<int>(a.rgba[off + 0U]) - static_cast<int>(b.rgba[off + 0U]));
+    abs_sum += std::abs(static_cast<int>(a.rgba[off + 1U]) - static_cast<int>(b.rgba[off + 1U]));
+    abs_sum += std::abs(static_cast<int>(a.rgba[off + 2U]) - static_cast<int>(b.rgba[off + 2U]));
+  }
+  return abs_sum / (static_cast<double>(pixels) * 3.0 * 255.0);
+}
+
+[[nodiscard]] RgbaImage ResizeRgbaBilinear(const RgbaImage& src, std::uint32_t dst_w,
+                                           std::uint32_t dst_h) {
+  RgbaImage dst{};
+  if (src.empty() || dst_w == 0U || dst_h == 0U) {
+    return dst;
+  }
+  if (src.width == dst_w && src.height == dst_h) {
+    return src;
+  }
+  dst.width = dst_w;
+  dst.height = dst_h;
+  dst.rgba.resize(static_cast<std::size_t>(dst_w) * static_cast<std::size_t>(dst_h) * 4U);
+
+  const double scale_x = static_cast<double>(src.width) / static_cast<double>(dst_w);
+  const double scale_y = static_cast<double>(src.height) / static_cast<double>(dst_h);
+
+  for (std::uint32_t y = 0U; y < dst_h; ++y) {
+    const double sy = std::clamp((static_cast<double>(y) + 0.5) * scale_y - 0.5, 0.0,
+                                 static_cast<double>(src.height - 1U));
+    const auto y0 = static_cast<std::uint32_t>(std::floor(sy));
+    const std::uint32_t y1 = std::min(y0 + 1U, src.height - 1U);
+    const double fy = sy - static_cast<double>(y0);
+
+    for (std::uint32_t x = 0U; x < dst_w; ++x) {
+      const double sx = std::clamp((static_cast<double>(x) + 0.5) * scale_x - 0.5, 0.0,
+                                   static_cast<double>(src.width - 1U));
+      const auto x0 = static_cast<std::uint32_t>(std::floor(sx));
+      const std::uint32_t x1 = std::min(x0 + 1U, src.width - 1U);
+      const double fx = sx - static_cast<double>(x0);
+
+      const std::size_t i00 = (static_cast<std::size_t>(y0) * src.width + x0) * 4U;
+      const std::size_t i10 = (static_cast<std::size_t>(y0) * src.width + x1) * 4U;
+      const std::size_t i01 = (static_cast<std::size_t>(y1) * src.width + x0) * 4U;
+      const std::size_t i11 = (static_cast<std::size_t>(y1) * src.width + x1) * 4U;
+      const std::size_t out_off = (static_cast<std::size_t>(y) * dst_w + x) * 4U;
+
+      for (std::size_t c = 0U; c < 4U; ++c) {
+        const double top = static_cast<double>(src.rgba[i00 + c]) * (1.0 - fx) +
+                           static_cast<double>(src.rgba[i10 + c]) * fx;
+        const double bot = static_cast<double>(src.rgba[i01 + c]) * (1.0 - fx) +
+                           static_cast<double>(src.rgba[i11 + c]) * fx;
+        const double val = top * (1.0 - fy) + bot * fy;
+        dst.rgba[out_off + c] = static_cast<std::uint8_t>(std::clamp(std::lround(val), 0L, 255L));
+      }
+    }
+  }
+  return dst;
+}
+
+[[nodiscard]] RgbaImage BoxDownsampleRgba(const RgbaImage& src, std::uint32_t target_w,
+                                          std::uint32_t target_h) {
+  if (src.empty() || target_w == 0U || target_h == 0U) {
+    return {};
+  }
+  if (src.width <= target_w || src.height <= target_h) {
+    return ResizeRgbaBilinear(src, target_w, target_h);
+  }
+  RgbaImage dst{};
+  dst.width = target_w;
+  dst.height = target_h;
+  dst.rgba.resize(static_cast<std::size_t>(target_w) * static_cast<std::size_t>(target_h) * 4U);
+
+  for (std::uint32_t dy = 0U; dy < target_h; ++dy) {
+    const std::uint32_t y0 = (dy * src.height) / target_h;
+    const std::uint32_t y1 = std::max(y0 + 1U, ((dy + 1U) * src.height) / target_h);
+    for (std::uint32_t dx = 0U; dx < target_w; ++dx) {
+      const std::uint32_t x0 = (dx * src.width) / target_w;
+      const std::uint32_t x1 = std::max(x0 + 1U, ((dx + 1U) * src.width) / target_w);
+      std::uint64_t r_sum = 0U;
+      std::uint64_t g_sum = 0U;
+      std::uint64_t b_sum = 0U;
+      std::uint64_t a_sum = 0U;
+      std::uint64_t count = 0U;
+      for (std::uint32_t y = y0; y < y1 && y < src.height; ++y) {
+        const std::size_t row = static_cast<std::size_t>(y) * src.width;
+        for (std::uint32_t x = x0; x < x1 && x < src.width; ++x) {
+          const std::size_t off = (row + x) * 4U;
+          r_sum += src.rgba[off + 0U];
+          g_sum += src.rgba[off + 1U];
+          b_sum += src.rgba[off + 2U];
+          a_sum += src.rgba[off + 3U];
+          ++count;
+        }
+      }
+      const std::size_t out_off = (static_cast<std::size_t>(dy) * target_w + dx) * 4U;
+      if (count > 0U) {
+        dst.rgba[out_off + 0U] = static_cast<std::uint8_t>(r_sum / count);
+        dst.rgba[out_off + 1U] = static_cast<std::uint8_t>(g_sum / count);
+        dst.rgba[out_off + 2U] = static_cast<std::uint8_t>(b_sum / count);
+        dst.rgba[out_off + 3U] = static_cast<std::uint8_t>(a_sum / count);
+      }
+    }
+  }
+  return dst;
+}
+
+[[nodiscard]] bool ReadTomlDouble(const toml::node* node, double* out) noexcept {
+  if (node == nullptr) {
+    return false;
+  }
+  if (const auto* fval = node->as_floating_point()) {
+    *out = fval->get();
+    return true;
+  }
+  if (const auto* ival = node->as_integer()) {
+    *out = static_cast<double>(ival->get());
+    return true;
+  }
+  return false;
+}
+
+[[nodiscard]] bool ReadTomlUint32(const toml::node* node, std::uint32_t* out) noexcept {
+  if (node == nullptr) {
+    return false;
+  }
+  const auto* ival = node->as_integer();
+  if (ival == nullptr) {
+    return false;
+  }
+  const std::int64_t raw = ival->get();
+  if (raw < 0 || std::cmp_greater(raw, std::numeric_limits<std::uint32_t>::max())) {
+    return false;
+  }
+  *out = static_cast<std::uint32_t>(raw);
+  return true;
+}
+
+[[nodiscard]] bool ReadTomlUint64(const toml::node* node, std::uint64_t* out) noexcept {
+  if (node == nullptr) {
+    return false;
+  }
+  const auto* ival = node->as_integer();
+  if (ival == nullptr || ival->get() < 0) {
+    return false;
+  }
+  *out = static_cast<std::uint64_t>(ival->get());
+  return true;
+}
+
+[[nodiscard]] bool IsGuestVirtualRangeReadable(const xmetal::memory::Memory& memory,
+                                               std::uint32_t guest_addr,
+                                               std::size_t byte_size) noexcept {
+  if (guest_addr == 0U || byte_size == 0U) {
+    return false;
+  }
+  const std::uint64_t end_addr = static_cast<std::uint64_t>(guest_addr) + byte_size;
+  if (end_addr > 0x100000000ULL) {
+    return false;
+  }
+  if (memory.IsPhysicalMirrorAddress(guest_addr)) {
+    const std::uint32_t phys = memory.PhysicalMirrorToPhysical(guest_addr);
+    return (static_cast<std::uint64_t>(phys) + byte_size) <= xmetal::memory::physical_ram_size;
+  }
+  constexpr std::uint64_t k_page = 0x1000ULL;
+  for (std::uint64_t addr = guest_addr & ~0xFFFULL; addr < end_addr; addr += k_page) {
+    if (memory.QueryProtect(static_cast<std::uint32_t>(addr)) ==
+        xmetal::memory::PageAccess::kNoAccess) {
+      return false;
+    }
+  }
+  return true;
+}
+
+[[nodiscard]] bool HasAnyNonZeroRgb(std::span<const std::uint8_t> rgba) noexcept {
+  for (std::size_t i = 0U; i + 3U < rgba.size(); i += 4U) {
+    if (rgba[i] != 0U || rgba[i + 1U] != 0U || rgba[i + 2U] != 0U) {
+      return true;
+    }
+  }
+  return false;
+}
+
+[[nodiscard]] bool TryReadGuestFrontbufferRgba8(const Emulator& emulator, RgbaImage* out_image) {
+  const auto* gfx = emulator.graphics_system();
+  const auto* mem = emulator.memory();
+  if (gfx == nullptr || mem == nullptr || !mem->IsInitialized()) {
+    return false;
+  }
+
+  const gpu::SwapEventInfo swap = gfx->LastSwapInfo();
+  if (swap.frontbuffer_ptr == 0U) {
+    return false;
+  }
+
+  const gpu::DisplayMode mode = gfx->GetCurrentDisplayMode();
+  const std::uint32_t width = (swap.frontbuffer_width > 0U) ? swap.frontbuffer_width : mode.width;
+  const std::uint32_t height =
+      (swap.frontbuffer_height > 0U) ? swap.frontbuffer_height : mode.height;
+  if (width == 0U || height == 0U || width > 4096U || height > 4096U) {
+    return false;
+  }
+
+  const std::size_t byte_size =
+      static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4U;
+  if (byte_size > 64ULL * 1024ULL * 1024ULL) {
+    return false;
+  }
+
+  const std::uint8_t* src = nullptr;
+  if (IsGuestVirtualRangeReadable(*mem, swap.frontbuffer_ptr, byte_size)) {
+    src = mem->TranslateVirtual(swap.frontbuffer_ptr);
+  } else if (static_cast<std::uint64_t>(swap.frontbuffer_ptr) + byte_size <=
+             xmetal::memory::physical_ram_size) {
+    src = mem->TranslatePhysical(swap.frontbuffer_ptr);
+  }
+  if (src == nullptr) {
+    return false;
+  }
+
+  out_image->width = width;
+  out_image->height = height;
+  out_image->rgba.resize(byte_size);
+  std::memcpy(out_image->rgba.data(), src, byte_size);
+
+  // If the guest frontbuffer stores RGBX (all alpha bytes == 0) with visible RGB data,
+  // normalize alpha to 255 so saved PNGs render visibly in standard image viewers.
+  bool any_nonzero_alpha = false;
+  for (std::size_t i = 3U; i < byte_size; i += 4U) {
+    if (out_image->rgba[i] != 0U) {
+      any_nonzero_alpha = true;
+      break;
+    }
+  }
+  if (!any_nonzero_alpha && HasAnyNonZeroRgb(out_image->rgba)) {
+    for (std::size_t i = 3U; i < byte_size; i += 4U) {
+      out_image->rgba[i] = 255U;
+    }
+  }
+  return true;
+}
+
+[[nodiscard]] bool CaptureFrameFromEmulator(const Emulator& emulator, RgbaImage* out_image,
+                                            std::string* out_source) {
+  if (out_image == nullptr || out_source == nullptr) {
+    return false;
+  }
+  out_image->width = 0U;
+  out_image->height = 0U;
+  out_image->rgba.clear();
+  *out_source = "unavailable";
+
+  if (const auto* m4 =
+          dynamic_cast<const gpu::metal4::Metal4GraphicsSystem*>(emulator.graphics_system())) {
+    RgbaImage m4_img{};
+    if (m4->ReadbackLastFrameRGBA8(&m4_img.rgba, &m4_img.width, &m4_img.height) &&
+        !m4_img.empty()) {
+      const gpu::metal4::Metal4GraphicsStats m4_stats = m4->Stats();
+      if (m4_stats.draws_executed > 0U || HasAnyNonZeroRgb(m4_img.rgba)) {
+        *out_image = std::move(m4_img);
+        *out_source = "metal4_readback";
+        return true;
+      }
+      // No Metal 4.1 draws yet and readback is blank: check if guest wrote directly to a
+      // guest RAM frontbuffer (e.g. homebrew/synthetic software-rendered frontbuffer).
+      RgbaImage fb_img{};
+      if (TryReadGuestFrontbufferRgba8(emulator, &fb_img) && HasAnyNonZeroRgb(fb_img.rgba)) {
+        *out_image = std::move(fb_img);
+        *out_source = "guest_frontbuffer";
+        return true;
+      }
+      *out_image = std::move(m4_img);
+      *out_source = "metal4_readback";
+      return true;
+    }
+  }
+
+  if (TryReadGuestFrontbufferRgba8(emulator, out_image)) {
+    *out_source = "guest_frontbuffer";
+    return true;
+  }
+  return false;
+}
+
+void ApplyVirtualControllerState(Emulator& emulator, std::uint32_t user_index,
+                                 const hid::XInputGamepad& gamepad) {
+  hid::IInputSystem* input = emulator.input_system();
+  if (input == nullptr || user_index >= hid::max_input_users) {
+    return;
+  }
+  if (auto* null_in = dynamic_cast<hid::NullInputSystem*>(input)) {
+    null_in->SetUserConnected(user_index, true);
+  }
+  input->SetVirtualState(user_index, gamepad);
+}
+
+void ReleaseAllVirtualControllers(Emulator& emulator) {
+  hid::IInputSystem* input = emulator.input_system();
+  if (input == nullptr) {
+    return;
+  }
+  const hid::XInputGamepad neutral{};
+  for (std::uint32_t u = 0U; u < hid::max_input_users; ++u) {
+    input->SetVirtualState(u, neutral);
+  }
+  if (auto* mac_in = dynamic_cast<hid::MacInputSystem*>(input)) {
+    for (std::uint32_t u = 0U; u < hid::max_input_users; ++u) {
+      mac_in->ClearVirtualState(u);
+    }
+  }
+}
+
+[[nodiscard]] double PercentileSorted(const std::vector<double>& sorted, double pct) noexcept {
+  if (sorted.empty()) {
+    return 0.0;
+  }
+  if (sorted.size() == 1U) {
+    return sorted.front();
+  }
+  const double pos = std::clamp(pct, 0.0, 1.0) * static_cast<double>(sorted.size() - 1U);
+  const auto lo = static_cast<std::size_t>(std::floor(pos));
+  const auto hi = static_cast<std::size_t>(std::ceil(pos));
+  const double frac = pos - static_cast<double>(lo);
+  return sorted[lo] * (1.0 - frac) + sorted[hi] * frac;
+}
+
+struct SwapTelemetryTracker {
+  std::mutex mutex;
+  std::uint64_t last_swap_count = 0U;
+  std::uint64_t last_swap_ns = 0U;
+  std::vector<double> frame_times_ms;
+  double peak_rss_mib = 0.0;
+
+  void RecordSwapEvent(std::uint64_t swap_count, std::uint64_t timestamp_ns) {
+    std::scoped_lock lock(mutex);
+    if (swap_count <= last_swap_count) {
+      return;
+    }
+    if (last_swap_count > 0U && timestamp_ns > last_swap_ns) {
+      const std::uint64_t delta_swaps = swap_count - last_swap_count;
+      const double total_ms = static_cast<double>(timestamp_ns - last_swap_ns) / 1'000'000.0;
+      const double per_swap_ms = total_ms / static_cast<double>(delta_swaps);
+      const std::uint64_t capped = std::min<std::uint64_t>(delta_swaps, 64U);
+      for (std::uint64_t i = 0U; i < capped; ++i) {
+        frame_times_ms.push_back(per_swap_ms);
+      }
+    }
+    last_swap_count = swap_count;
+    last_swap_ns = timestamp_ns;
+  }
+
+  void SampleFromEmulator(const Emulator& emulator) {
+    const double rss = QueryResidentMemoryMiB();
+    {
+      std::scoped_lock lock(mutex);
+      peak_rss_mib = std::max(peak_rss_mib, rss);
+    }
+    if (const auto* gfx = emulator.graphics_system()) {
+      const gpu::SwapEventInfo info = gfx->LastSwapInfo();
+      const std::uint64_t sc = std::max(info.swap_count, gfx->swap_count());
+      if (sc > 0U) {
+        const std::uint64_t ts =
+            (info.timestamp_ns != 0U) ? info.timestamp_ns : xmetal::base::QueryHostUptimeNs();
+        RecordSwapEvent(sc, ts);
+      }
+    }
+  }
+
+  [[nodiscard]] PlaytestPerfSummary SnapshotPerf() {
+    const double final_rss = QueryResidentMemoryMiB();
+    std::scoped_lock lock(mutex);
+    peak_rss_mib = std::max(peak_rss_mib, final_rss);
+    return ComputePerfSummary(frame_times_ms, peak_rss_mib, final_rss);
+  }
+};
+
+struct PlaytestLaunchTarget {
+  bool is_buffer = false;
+  fs::path title_path;
+  std::string module_name;
+  std::span<const std::byte> xex_bytes;
+};
+
+[[nodiscard]] PlaytestReport ExecutePlaytestSession(const PlaytestLaunchTarget& target,
+                                                    const EmulatorConfig& emu_config,
+                                                    const PlaytestScript& script,
+                                                    const PlaytestRunConfig& run_config) {
+  const auto session_t0 = std::chrono::steady_clock::now();
+  const auto elapsed_since_start_ms = [&]() -> double {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - session_t0)
+        .count();
+  };
+
+  PlaytestReport report{};
+  report.script_name = script.name;
+  report.title_path = target.is_buffer ? target.module_name : target.title_path.string();
+  report.output_dir = run_config.output_dir.string();
+
+  const std::uint32_t max_ms = (run_config.max_ms > 0U)
+                                   ? run_config.max_ms
+                                   : ((script.default_max_ms > 0U) ? script.default_max_ms : 8000U);
+  const std::uint32_t sample_ms = std::clamp(script.sample_interval_ms, 1U, 50U);
+
+  VisualAnalyzerThresholds effective_thresholds = run_config.thresholds;
+  if (run_config.reference_spec.has_value()) {
+    const ReferenceSpec& spec = *run_config.reference_spec;
+    effective_thresholds.max_tile_seam_score = spec.max_tile_seam_score;
+    effective_thresholds.min_ref_structural_ssim = spec.min_structural_ssim;
+    effective_thresholds.max_ref_color_hist_distance = spec.max_color_hist_distance;
+    if (spec.native_fps > 0.0) {
+      effective_thresholds.low_fps_threshold =
+          spec.native_fps * std::clamp(1.0 - (spec.max_fps_drop_pct / 100.0), 0.1, 1.0);
+    }
+  }
+
+  std::error_code ec;
+  if (!run_config.output_dir.empty()) {
+    fs::create_directories(run_config.output_dir / "frames", ec);
+  }
+
+  Emulator emulator;
+  if (!emulator.Initialize(emu_config)) {
+    report.boot.ok = false;
+    report.boot.stop_reason = "emulator_init_failed";
+    report.issues.push_back(
+        MakeIssue(IssueSeverity::kError, IssueCategory::kAssertionFailed, 0U, 0U,
+                  "Failed to initialize X-Metal Emulator for playtest session", "xmetal-runtime"));
+    report.error_count = 1U;
+    report.ok = false;
+    report.passed = false;
+    report.elapsed_ms = elapsed_since_start_ms();
+    report.summary = "FAIL: emulator initialization failed";
+    return report;
+  }
+
+  SwapTelemetryTracker tracker;
+  auto* metal4_gfx = dynamic_cast<gpu::metal4::Metal4GraphicsSystem*>(emulator.graphics_system());
+  if (metal4_gfx != nullptr) {
+    metal4_gfx->SetFramePresentCallback(
+        [&tracker](std::uint32_t /*w*/, std::uint32_t /*h*/, std::uint64_t swap_count) {
+          tracker.RecordSwapEvent(swap_count, xmetal::base::QueryHostUptimeNs());
+        });
+  }
+
+  // Launch the title on a worker thread so the playtest harness can synchronously inject
+  // virtual controller states, read back rendered frames, and assert live telemetry.
+  std::atomic<bool> launch_finished{false};
+  BootReport boot_report{};
+  const std::uint32_t emulator_timeout_ms = max_ms + 1500U;
+  std::thread launch_thread([&]() {
+    if (target.is_buffer) {
+      boot_report =
+          emulator.LaunchXexBuffer(target.module_name, target.xex_bytes, emulator_timeout_ms);
+    } else {
+      boot_report = emulator.LaunchTitle(target.title_path, emulator_timeout_ms);
+    }
+    launch_finished.store(true, std::memory_order_release);
+  });
+
+  const auto session_deadline = session_t0 + std::chrono::milliseconds(max_ms);
+
+  // Wait briefly until guest execution actually starts (or the title finishes/fails fast).
+  {
+    const auto boot_wait_deadline =
+        std::min(session_deadline, session_t0 + std::chrono::milliseconds(2000));
+    while (!launch_finished.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < boot_wait_deadline) {
+      tracker.SampleFromEmulator(emulator);
+      if (const auto* ks = emulator.kernel_state();
+          ks != nullptr && (ks->ActiveThreadCount() > 0U || ks->total_threads_created() > 0U)) {
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+  }
+
+  std::array<hid::XInputGamepad, hid::max_input_users> virtual_states{};
+  std::optional<RgbaImage> prev_captured_image;
+  std::optional<FrameVisualMetrics> prev_captured_metrics;
+  bool gputrace_scheduled = false;
+  std::uint64_t next_capture_index = 1U;
+  bool all_steps_passed = true;
+
+  const auto schedule_gputrace_if_requested = [&]() {
+    if (!run_config.capture_gputrace_on_error || gputrace_scheduled || metal4_gfx == nullptr ||
+        run_config.output_dir.empty()) {
+      return;
+    }
+    const std::uint64_t target_frame = emulator.graphics_system()->swap_count() + 1U;
+    const fs::path trace_path = run_config.output_dir / "error_capture.gputrace";
+    metal4_gfx->ConfigureFrameCapture(target_frame, trace_path);
+    report.gputrace_path = trace_path.string();
+    gputrace_scheduled = true;
+  };
+
+  const auto wait_loop = [&](std::uint32_t wait_ms, std::uint32_t wait_swaps,
+                             std::uint64_t start_swaps) {
+    const auto step_t0 = std::chrono::steady_clock::now();
+    const auto step_deadline =
+        (wait_ms > 0U) ? std::min(session_deadline, step_t0 + std::chrono::milliseconds(wait_ms))
+                       : session_deadline;
+    while (!launch_finished.load(std::memory_order_acquire)) {
+      tracker.SampleFromEmulator(emulator);
+      const std::uint64_t cur_swaps =
+          (emulator.graphics_system() != nullptr) ? emulator.graphics_system()->swap_count() : 0U;
+      const bool swaps_satisfied = (wait_swaps == 0U) || (cur_swaps >= start_swaps + wait_swaps);
+      const bool time_satisfied =
+          (wait_ms == 0U) || (std::chrono::steady_clock::now() >= step_deadline);
+      if (wait_swaps > 0U && wait_ms > 0U) {
+        if (swaps_satisfied || std::chrono::steady_clock::now() >= step_deadline) {
+          break;
+        }
+      } else if (wait_swaps > 0U) {
+        if (swaps_satisfied || std::chrono::steady_clock::now() >= session_deadline) {
+          break;
+        }
+      } else {
+        if (time_satisfied) {
+          break;
+        }
+      }
+      if (std::chrono::steady_clock::now() >= session_deadline) {
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(sample_ms));
+    }
+  };
+
+  const auto perform_capture = [&](std::size_t step_idx, std::string_view raw_label,
+                                   const std::string& golden_file,
+                                   bool check_frozen_anomaly) -> PlaytestCapturedFrame {
+    PlaytestCapturedFrame cf{};
+    cf.capture_index = next_capture_index++;
+    cf.step_index = step_idx;
+    cf.label = raw_label.empty() ? ("step_" + std::to_string(step_idx)) : std::string(raw_label);
+    cf.swap_count =
+        (emulator.graphics_system() != nullptr) ? emulator.graphics_system()->swap_count() : 0U;
+    cf.timestamp_ms = elapsed_since_start_ms();
+
+    RgbaImage captured{};
+    const bool got_frame = CaptureFrameFromEmulator(emulator, &captured, &cf.source);
+    if (!got_frame || captured.empty()) {
+      report.frames.push_back(cf);
+      return cf;
+    }
+
+    if (!run_config.output_dir.empty()) {
+      char prefix[32];
+      std::snprintf(prefix, sizeof(prefix), "frame_%06llu_",
+                    static_cast<unsigned long long>(cf.capture_index));
+      const std::string fname = std::string(prefix) + SanitizeFilenameToken(cf.label) + ".png";
+      const fs::path png_path = run_config.output_dir / "frames" / fname;
+      if (WritePngFile(png_path, captured)) {
+        cf.screenshot_path = png_path.string();
+      }
+    }
+
+    const RgbaImage* prev_img_ptr = prev_captured_image ? &(*prev_captured_image) : nullptr;
+    const FrameVisualMetrics* prev_met_ptr =
+        prev_captured_metrics ? &(*prev_captured_metrics) : nullptr;
+    cf.metrics = FrameQualityAnalyzer::Analyze(captured, prev_img_ptr, prev_met_ptr);
+
+    std::string effective_golden_file = golden_file;
+    bool using_ref_spec_checkpoint = false;
+    if (effective_golden_file.empty() && run_config.reference_spec.has_value()) {
+      if (const ReferenceCheckpoint* cp = run_config.reference_spec->FindCheckpoint(cf.label);
+          cp != nullptr && !cp->local_reference_png.empty()) {
+        std::error_code cp_ec;
+        const fs::path candidate_path = run_config.golden_dir.empty()
+                                            ? fs::path(cp->local_reference_png)
+                                            : (run_config.golden_dir / cp->local_reference_png);
+        if (fs::is_regular_file(candidate_path, cp_ec)) {
+          effective_golden_file = candidate_path.string();
+          using_ref_spec_checkpoint = true;
+        }
+      }
+    }
+
+    if (!effective_golden_file.empty()) {
+      const fs::path golden_path = (using_ref_spec_checkpoint || run_config.golden_dir.empty())
+                                       ? fs::path(effective_golden_file)
+                                       : (run_config.golden_dir / effective_golden_file);
+      const PngDecodeResult golden_dec = ReadPngFile(golden_path);
+      if (golden_dec.ok) {
+        const GoldenCompareResult cmp = FrameQualityAnalyzer::CompareAgainstGolden(
+            captured, golden_dec.image, effective_thresholds.golden_pixel_tolerance,
+            /*allow_resize=*/using_ref_spec_checkpoint);
+        if (cmp.ok) {
+          cf.metrics.has_golden_comparison = true;
+          cf.metrics.golden_file = effective_golden_file;
+          cf.metrics.golden_ssim = cmp.ssim;
+          cf.metrics.golden_psnr_db = cmp.psnr_db;
+          cf.metrics.ref_color_hist_distance = cmp.color_hist_distance;
+          cf.metrics.ref_structural_ssim = cmp.structural_ssim;
+          cf.metrics.max_abs_channel_error = cmp.max_abs_channel_error;
+          cf.metrics.mismatched_pixel_ratio = cmp.mismatched_pixel_ratio;
+          if (!run_config.output_dir.empty() && !cmp.diff_heatmap.empty()) {
+            char prefix[32];
+            std::snprintf(prefix, sizeof(prefix), "frame_%06llu_",
+                          static_cast<unsigned long long>(cf.capture_index));
+            const fs::path diff_path =
+                run_config.output_dir / "frames" /
+                (std::string(prefix) + SanitizeFilenameToken(cf.label) + "_diff.png");
+            if (WritePngFile(diff_path, cmp.diff_heatmap)) {
+              cf.diff_path = diff_path.string();
+            }
+          }
+        } else {
+          report.issues.push_back(
+              MakeIssue(IssueSeverity::kError, IssueCategory::kGoldenSsimRegression, step_idx,
+                        cf.capture_index, "Golden comparison failed: " + cmp.error_message,
+                        "xmetal-gpu-metal4 (render target dimensions)", cf.screenshot_path));
+        }
+      } else {
+        report.issues.push_back(MakeIssue(
+            IssueSeverity::kError, IssueCategory::kAssertionFailed, step_idx, cf.capture_index,
+            "Unable to load golden reference PNG '" + golden_path.string() +
+                "': " + golden_dec.error_message,
+            "tests/playtest (golden assets)", cf.screenshot_path));
+      }
+    }
+
+    if (run_config.emit_auto_issues) {
+      VisualAnalyzerThresholds cap_thr = effective_thresholds;
+      if (using_ref_spec_checkpoint) {
+        // Real-console compressed capture keyframes use perceptual structural SSIM + color
+        // histogram distance rather than pixel-exact raw SSIM.
+        cap_thr.default_min_golden_ssim = 0.0;
+      }
+      auto anomalies = FrameQualityAnalyzer::DetectVisualAnomalies(
+          cf.metrics, step_idx, cf.capture_index, cf.screenshot_path, cf.diff_path, cap_thr,
+          check_frozen_anomaly);
+      for (auto& issue : anomalies) {
+        if (issue.severity == IssueSeverity::kError) {
+          schedule_gputrace_if_requested();
+        }
+        report.issues.push_back(std::move(issue));
+      }
+      if (run_config.reference_spec.has_value() &&
+          (cf.metrics.width != run_config.reference_spec->native_width ||
+           cf.metrics.height != run_config.reference_spec->native_height)) {
+        report.issues.push_back(MakeIssue(
+            IssueSeverity::kInfo, IssueCategory::kAssertionFailed, step_idx, cf.capture_index,
+            "Captured resolution " + std::to_string(cf.metrics.width) + "x" +
+                std::to_string(cf.metrics.height) + " differs from reference native " +
+                std::to_string(run_config.reference_spec->native_width) + "x" +
+                std::to_string(run_config.reference_spec->native_height),
+            "xmetal-gpu-metal4 (display mode / render target)", cf.screenshot_path, {},
+            static_cast<double>(cf.metrics.width),
+            static_cast<double>(run_config.reference_spec->native_width)));
+      }
+    }
+
+    prev_captured_image = std::move(captured);
+    prev_captured_metrics = cf.metrics;
+    report.frames.push_back(cf);
+    return cf;
+  };
+
+  // Execute declarative script steps sequentially.
+  for (std::size_t step_idx = 0U; step_idx < script.steps.size(); ++step_idx) {
+    if (std::chrono::steady_clock::now() >= session_deadline) {
+      break;
+    }
+
+    const PlaytestStep& step = script.steps[step_idx];
+    PlaytestStepRecord rec{};
+    rec.step_index = step_idx;
+    rec.action = step.action;
+    rec.label = step.label;
+    rec.started_ms = elapsed_since_start_ms();
+    rec.swaps_at_start =
+        (emulator.graphics_system() != nullptr) ? emulator.graphics_system()->swap_count() : 0U;
+
+    const std::uint32_t user = std::min(step.user_index, hid::max_input_users - 1U);
+
+    switch (step.action) {
+      case PlaytestAction::kPress: {
+        virtual_states[user].buttons =
+            static_cast<std::uint16_t>(virtual_states[user].buttons | step.button_mask);
+        ApplyVirtualControllerState(emulator, user, virtual_states[user]);
+
+        const std::uint32_t hold_ms =
+            (step.duration_ms > 0U)
+                ? step.duration_ms
+                : ((step.release_after_ms > 0U) ? step.release_after_ms
+                                                : ((step.duration_frames > 0U) ? 0U : 120U));
+        wait_loop(hold_ms, step.duration_frames, rec.swaps_at_start);
+
+        virtual_states[user].buttons =
+            static_cast<std::uint16_t>(static_cast<std::uint32_t>(virtual_states[user].buttons) &
+                                       ~static_cast<std::uint32_t>(step.button_mask));
+        ApplyVirtualControllerState(emulator, user, virtual_states[user]);
+
+        if (step.duration_ms > 0U && step.release_after_ms > 0U) {
+          const std::uint64_t post_swaps = (emulator.graphics_system() != nullptr)
+                                               ? emulator.graphics_system()->swap_count()
+                                               : 0U;
+          wait_loop(step.release_after_ms, 0U, post_swaps);
+        }
+        rec.detail = "pressed " + FormatXboxButtonMask(step.button_mask) + " on user " +
+                     std::to_string(user);
+        break;
+      }
+
+      case PlaytestAction::kHold: {
+        virtual_states[user].buttons =
+            static_cast<std::uint16_t>(virtual_states[user].buttons | step.button_mask);
+        ApplyVirtualControllerState(emulator, user, virtual_states[user]);
+        if (step.duration_ms > 0U || step.duration_frames > 0U) {
+          wait_loop(step.duration_ms, step.duration_frames, rec.swaps_at_start);
+        }
+        rec.detail = "holding " + FormatXboxButtonMask(step.button_mask) + " on user " +
+                     std::to_string(user);
+        break;
+      }
+
+      case PlaytestAction::kRelease: {
+        if (step.button_mask == 0U) {
+          virtual_states[user] = hid::XInputGamepad{};
+          rec.detail = "released all inputs on user " + std::to_string(user);
+        } else {
+          virtual_states[user].buttons =
+              static_cast<std::uint16_t>(static_cast<std::uint32_t>(virtual_states[user].buttons) &
+                                         ~static_cast<std::uint32_t>(step.button_mask));
+          rec.detail = "released " + FormatXboxButtonMask(step.button_mask) + " on user " +
+                       std::to_string(user);
+        }
+        ApplyVirtualControllerState(emulator, user, virtual_states[user]);
+        if (step.duration_ms > 0U || step.duration_frames > 0U) {
+          wait_loop(step.duration_ms, step.duration_frames, rec.swaps_at_start);
+        }
+        break;
+      }
+
+      case PlaytestAction::kAnalog: {
+        const hid::XInputGamepad start_state = virtual_states[user];
+        hid::XInputGamepad target_state = start_state;
+        if (step.lx.has_value()) {
+          target_state.thumb_lx = NormalizedStickToInt16(*step.lx);
+        }
+        if (step.ly.has_value()) {
+          target_state.thumb_ly = NormalizedStickToInt16(*step.ly);
+        }
+        if (step.rx.has_value()) {
+          target_state.thumb_rx = NormalizedStickToInt16(*step.rx);
+        }
+        if (step.ry.has_value()) {
+          target_state.thumb_ry = NormalizedStickToInt16(*step.ry);
+        }
+        if (step.lt.has_value()) {
+          target_state.left_trigger = NormalizedTriggerToUint8(*step.lt);
+        }
+        if (step.rt.has_value()) {
+          target_state.right_trigger = NormalizedTriggerToUint8(*step.rt);
+        }
+
+        if (step.ramp_ms > 0U) {
+          const auto ramp_t0 = std::chrono::steady_clock::now();
+          const auto ramp_end =
+              std::min(session_deadline, ramp_t0 + std::chrono::milliseconds(step.ramp_ms));
+          while (!launch_finished.load(std::memory_order_acquire)) {
+            const auto now = std::chrono::steady_clock::now();
+            const double elapsed = std::chrono::duration<double, std::milli>(now - ramp_t0).count();
+            const double t = std::clamp(elapsed / static_cast<double>(step.ramp_ms), 0.0, 1.0);
+            const auto lerp_i16 = [t](std::int16_t a, std::int16_t b) -> std::int16_t {
+              return static_cast<std::int16_t>(
+                  std::lround(static_cast<double>(a) + t * (static_cast<double>(b) - a)));
+            };
+            const auto lerp_u8 = [t](std::uint8_t a, std::uint8_t b) -> std::uint8_t {
+              return static_cast<std::uint8_t>(
+                  std::lround(static_cast<double>(a) + t * (static_cast<double>(b) - a)));
+            };
+            virtual_states[user].thumb_lx = lerp_i16(start_state.thumb_lx, target_state.thumb_lx);
+            virtual_states[user].thumb_ly = lerp_i16(start_state.thumb_ly, target_state.thumb_ly);
+            virtual_states[user].thumb_rx = lerp_i16(start_state.thumb_rx, target_state.thumb_rx);
+            virtual_states[user].thumb_ry = lerp_i16(start_state.thumb_ry, target_state.thumb_ry);
+            virtual_states[user].left_trigger =
+                lerp_u8(start_state.left_trigger, target_state.left_trigger);
+            virtual_states[user].right_trigger =
+                lerp_u8(start_state.right_trigger, target_state.right_trigger);
+            ApplyVirtualControllerState(emulator, user, virtual_states[user]);
+            tracker.SampleFromEmulator(emulator);
+            if (now >= ramp_end) {
+              break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(sample_ms));
+          }
+        }
+
+        virtual_states[user] = target_state;
+        ApplyVirtualControllerState(emulator, user, virtual_states[user]);
+
+        const std::uint32_t hold_ms =
+            (step.duration_ms > 0U) ? step.duration_ms
+                                    : ((step.release_after_ms > 0U) ? step.release_after_ms : 0U);
+        if (hold_ms > 0U || step.duration_frames > 0U) {
+          wait_loop(hold_ms, step.duration_frames, rec.swaps_at_start);
+        }
+
+        if (!step.hold_analog && (hold_ms > 0U || step.duration_frames > 0U)) {
+          if (step.lx.has_value()) {
+            virtual_states[user].thumb_lx = 0;
+          }
+          if (step.ly.has_value()) {
+            virtual_states[user].thumb_ly = 0;
+          }
+          if (step.rx.has_value()) {
+            virtual_states[user].thumb_rx = 0;
+          }
+          if (step.ry.has_value()) {
+            virtual_states[user].thumb_ry = 0;
+          }
+          if (step.lt.has_value()) {
+            virtual_states[user].left_trigger = 0U;
+          }
+          if (step.rt.has_value()) {
+            virtual_states[user].right_trigger = 0U;
+          }
+          ApplyVirtualControllerState(emulator, user, virtual_states[user]);
+        }
+        rec.detail = "analog axes updated on user " + std::to_string(user);
+        break;
+      }
+
+      case PlaytestAction::kWait: {
+        const std::uint32_t wait_ms =
+            (step.duration_ms > 0U || step.wait_swaps > 0U) ? step.duration_ms : 100U;
+        wait_loop(wait_ms, step.wait_swaps, rec.swaps_at_start);
+        rec.detail = "waited " + std::to_string(wait_ms) + " ms / " +
+                     std::to_string(step.wait_swaps) + " swaps";
+        break;
+      }
+
+      case PlaytestAction::kCapture: {
+        const PlaytestCapturedFrame cf =
+            perform_capture(step_idx, step.label, step.golden_file, /*check_frozen_anomaly=*/true);
+        rec.detail = "captured via " + cf.source +
+                     (cf.screenshot_path.empty() ? "" : (" -> " + cf.screenshot_path));
+        break;
+      }
+
+      case PlaytestAction::kAssertVisual: {
+        const bool need_fresh_capture =
+            report.frames.empty() || (!step.golden_file.empty() &&
+                                      report.frames.back().metrics.golden_file != step.golden_file);
+        if (need_fresh_capture) {
+          (void)perform_capture(step_idx, step.label.empty() ? "assert_visual" : step.label,
+                                step.golden_file, /*check_frozen_anomaly=*/false);
+        }
+
+        if (report.frames.empty() || report.frames.back().source == "unavailable") {
+          rec.passed = false;
+          rec.detail = "no rendered frame available for visual assertion";
+          report.issues.push_back(
+              MakeIssue(IssueSeverity::kError, IssueCategory::kAssertionFailed, step_idx, 0U,
+                        "assert_visual failed: no rendered frame available from Metal 4.1 or "
+                        "guest frontbuffer",
+                        "xmetal-gpu-metal4 (VdSwap / readback)"));
+          break;
+        }
+
+        const PlaytestCapturedFrame& cf = report.frames.back();
+        const FrameVisualMetrics& m = cf.metrics;
+        const auto fail_assert = [&](IssueCategory cat, double val, double thr, std::string msg,
+                                     std::string subsys) {
+          rec.passed = false;
+          schedule_gputrace_if_requested();
+          report.issues.push_back(PlaytestIssue{
+              .severity = IssueSeverity::kError,
+              .category = cat,
+              .step_index = step_idx,
+              .frame_index = cf.capture_index,
+              .screenshot_path = cf.screenshot_path,
+              .diff_path = cf.diff_path,
+              .metric_value = val,
+              .threshold = thr,
+              .diagnosis = std::move(msg),
+              .suggested_subsystem = std::move(subsys),
+          });
+        };
+
+        if (step.expect_not_black.has_value() && *step.expect_not_black &&
+            m.non_black_ratio < run_config.thresholds.black_screen_non_black_ratio) {
+          fail_assert(IssueCategory::kAssertionFailed, m.non_black_ratio,
+                      run_config.thresholds.black_screen_non_black_ratio,
+                      "assert_visual expect_not_black failed: frame is effectively black",
+                      "xmetal-gpu-metal4 (eDRAM resolve / VdSwap)");
+        }
+        if (step.min_non_black_ratio.has_value() && m.non_black_ratio < *step.min_non_black_ratio) {
+          fail_assert(IssueCategory::kAssertionFailed, m.non_black_ratio, *step.min_non_black_ratio,
+                      "assert_visual min_non_black_ratio failed",
+                      "xmetal-gpu-metal4 (render pass / resolve)");
+        }
+        if (step.expect_changed_from_prev.has_value() && *step.expect_changed_from_prev) {
+          if (!m.has_prev_comparison ||
+              m.frame_diff_mad <= run_config.thresholds.frozen_frame_max_mad) {
+            fail_assert(IssueCategory::kAssertionFailed, m.frame_diff_mad,
+                        run_config.thresholds.frozen_frame_max_mad,
+                        "assert_visual expect_changed_from_prev failed: frame did not change "
+                        "after input/wait",
+                        "xmetal-hid / xmetal-kernel (input handling or guest freeze)");
+          }
+        }
+        if (step.max_tile_seam_score.has_value() && m.tile_seam_score > *step.max_tile_seam_score) {
+          fail_assert(IssueCategory::kAssertionFailed, m.tile_seam_score, *step.max_tile_seam_score,
+                      "assert_visual max_tile_seam_score failed: tile boundary seam detected",
+                      "xmetal-gpu-metal4 (TextureCache untiling / eDRAM pitch)");
+        }
+        if (step.max_magenta_ratio.has_value() &&
+            m.magenta_missing_shader_ratio > *step.max_magenta_ratio) {
+          fail_assert(IssueCategory::kAssertionFailed, m.magenta_missing_shader_ratio,
+                      *step.max_magenta_ratio,
+                      "assert_visual max_magenta_ratio failed: missing-shader magenta pixels "
+                      "exceeded limit",
+                      "xmetal-gpu-ucode (MSL4 shader translation)");
+        }
+        if (step.min_golden_ssim.has_value()) {
+          if (!m.has_golden_comparison) {
+            fail_assert(IssueCategory::kAssertionFailed, 0.0, *step.min_golden_ssim,
+                        "assert_visual min_golden_ssim failed: no golden comparison performed",
+                        "tests/playtest (golden_file configuration)");
+          } else if (m.golden_ssim < *step.min_golden_ssim) {
+            fail_assert(IssueCategory::kGoldenSsimRegression, m.golden_ssim, *step.min_golden_ssim,
+                        "assert_visual min_golden_ssim failed: SSIM below golden threshold",
+                        "xmetal-gpu-metal4 (visual regression)");
+          }
+        }
+        rec.detail = rec.passed ? "visual assertions passed" : "visual assertion(s) failed";
+        break;
+      }
+
+      case PlaytestAction::kAssertPerf: {
+        tracker.SampleFromEmulator(emulator);
+        const PlaytestPerfSummary perf_now = tracker.SnapshotPerf();
+        const TelemetrySnapshot tele_now = emulator.CaptureTelemetry();
+
+        const auto fail_perf = [&](double val, double thr, std::string msg, std::string subsys) {
+          rec.passed = false;
+          report.issues.push_back(
+              MakeIssue(IssueSeverity::kError, IssueCategory::kAssertionFailed, step_idx,
+                        report.frames.empty() ? 0U : report.frames.back().capture_index,
+                        std::move(msg), std::move(subsys), {}, {}, val, thr));
+        };
+
+        if (step.min_fps.has_value() && perf_now.sample_count > 0U &&
+            perf_now.avg_fps < *step.min_fps) {
+          fail_perf(perf_now.avg_fps, *step.min_fps, "assert_perf min_fps failed",
+                    "xmetal-cpu-a64 / xmetal-gpu-metal4 (frame pacing)");
+        }
+        if (step.max_p99_frame_ms.has_value() && perf_now.sample_count > 0U &&
+            perf_now.p99_ms > *step.max_p99_frame_ms) {
+          fail_perf(perf_now.p99_ms, *step.max_p99_frame_ms, "assert_perf max_p99_frame_ms failed",
+                    "xmetal-gpu-metal4 (pipeline compilation / frame stutters)");
+        }
+        if (step.max_hitches_100ms.has_value() &&
+            perf_now.hitches_gt_100ms > *step.max_hitches_100ms) {
+          fail_perf(static_cast<double>(perf_now.hitches_gt_100ms),
+                    static_cast<double>(*step.max_hitches_100ms),
+                    "assert_perf max_hitches_100ms failed",
+                    "xmetal-cpu-a64 / xmetal-gpu-metal4 (hitch elimination)");
+        }
+        if (step.max_audio_underruns.has_value() &&
+            tele_now.audio_underruns > *step.max_audio_underruns) {
+          fail_perf(static_cast<double>(tele_now.audio_underruns),
+                    static_cast<double>(*step.max_audio_underruns),
+                    "assert_perf max_audio_underruns failed",
+                    "xmetal-apu (AUHAL / XMA2 ring buffer)");
+        }
+        if (step.max_rss_mib.has_value() && perf_now.peak_rss_mib > *step.max_rss_mib) {
+          fail_perf(perf_now.peak_rss_mib, *step.max_rss_mib, "assert_perf max_rss_mib failed",
+                    "xmetal-memory / xmetal-gpu-metal4 (memory residency)");
+        }
+        rec.detail =
+            rec.passed ? "performance assertions passed" : "performance assertion(s) failed";
+        break;
+      }
+    }
+
+    rec.swaps_at_end =
+        (emulator.graphics_system() != nullptr) ? emulator.graphics_system()->swap_count() : 0U;
+    rec.duration_ms = elapsed_since_start_ms() - rec.started_ms;
+    if (!rec.passed) {
+      all_steps_passed = false;
+    }
+    report.steps.push_back(std::move(rec));
+  }
+
+  // Cleanly release all virtual inputs and terminate the title so guest threads join promptly.
+  ReleaseAllVirtualControllers(emulator);
+  if (metal4_gfx != nullptr) {
+    metal4_gfx->SetFramePresentCallback(nullptr);
+  }
+  if (!launch_finished.load(std::memory_order_acquire)) {
+    if (auto* ks = emulator.kernel_state(); ks != nullptr) {
+      ks->RequestTitleTermination(0U);
+    }
+  }
+  if (launch_thread.joinable()) {
+    launch_thread.join();
+  }
+
+  // Snapshot correlated final telemetry before Emulator::Shutdown().
+  report.boot = std::move(boot_report);
+  report.title_id = report.boot.title_id;
+  report.media_id = report.boot.media_id;
+  report.telemetry = emulator.CaptureTelemetry();
+  report.perf = tracker.SnapshotPerf();
+
+  if (const auto* gfx = emulator.graphics_system()) {
+    report.gpu.backend_name = std::string(gfx->BackendName());
+    report.gpu.swaps_committed = gfx->swap_count();
+    if (const auto* m4 = dynamic_cast<const gpu::metal4::Metal4GraphicsSystem*>(gfx)) {
+      const gpu::metal4::Metal4GraphicsStats st = m4->Stats();
+      report.gpu.draws_executed = st.draws_executed;
+      report.gpu.resolves_executed = st.resolves_executed;
+      report.gpu.swaps_committed = std::max(report.gpu.swaps_committed, st.swaps_committed);
+      report.gpu.tier_a_passes = st.tier_a_passes;
+      report.gpu.tier_b_passes = st.tier_b_passes;
+      report.gpu.tier_escalations = st.tier_escalations;
+      report.gpu.memexport_draws = st.memexport_draws;
+      report.gpu.pipeline_compiles = st.pipelines.compiled_unspecialized_psos +
+                                     st.pipelines.specialized_psos + st.pipelines.compiled_rov_psos;
+      report.gpu.shader_compiles = st.pipelines.compiled_shaders;
+    }
+  }
+
+  if (run_config.emit_auto_issues) {
+    if (report.perf.sample_count >= 5U &&
+        report.perf.avg_fps < effective_thresholds.low_fps_threshold) {
+      report.issues.push_back(
+          MakeIssue(IssueSeverity::kWarning, IssueCategory::kLowFps, report.steps.size(),
+                    report.frames.empty() ? 0U : report.frames.back().capture_index,
+                    "Average FPS dropped below target threshold during playtest",
+                    "xmetal-cpu-a64 / xmetal-gpu-metal4 (frame throughput)", {}, {},
+                    report.perf.avg_fps, effective_thresholds.low_fps_threshold));
+    }
+    if (report.perf.sample_count >= 5U &&
+        (report.perf.p99_ms > effective_thresholds.stutter_p99_ms_threshold ||
+         report.perf.hitches_gt_100ms > 0U)) {
+      report.issues.push_back(
+          MakeIssue(IssueSeverity::kWarning, IssueCategory::kFrameStutter, report.steps.size(),
+                    report.frames.empty() ? 0U : report.frames.back().capture_index,
+                    "Elevated p99 frametime or >100 ms hitch observed during playtest",
+                    "xmetal-gpu-metal4 (async PSO specialization / shader cache)", {}, {},
+                    report.perf.p99_ms, effective_thresholds.stutter_p99_ms_threshold));
+    }
+    if (report.telemetry.audio_underruns > 0U) {
+      report.issues.push_back(
+          MakeIssue(IssueSeverity::kWarning, IssueCategory::kAudioUnderrun, report.steps.size(), 0U,
+                    "AUHAL audio ring underruns detected during playtest",
+                    "xmetal-apu (AUHAL / XMA2 decode timing)", {}, {},
+                    static_cast<double>(report.telemetry.audio_underruns), 0.0));
+    }
+    if (report.perf.peak_rss_mib > run_config.thresholds.high_rss_mib_threshold) {
+      report.issues.push_back(
+          MakeIssue(IssueSeverity::kWarning, IssueCategory::kHighRss, report.steps.size(), 0U,
+                    "Peak physical memory footprint exceeded high-RSS threshold",
+                    "xmetal-memory / xmetal-gpu-metal4 (texture & heap residency)", {}, {},
+                    report.perf.peak_rss_mib, run_config.thresholds.high_rss_mib_threshold));
+    }
+    if (!report.boot.unimplemented_ordinals.empty()) {
+      const auto& top = report.boot.unimplemented_ordinals.front();
+      report.issues.push_back(MakeIssue(
+          IssueSeverity::kInfo, IssueCategory::kUnimplementedKernelOrdinal, report.steps.size(), 0U,
+          "Guest invoked " + std::to_string(report.boot.unimplemented_ordinals.size()) +
+              " unique unimplemented kernel ordinal(s); top hit: " + top.library + "!@" +
+              std::to_string(top.ordinal) + " (" + top.name + ") x" + std::to_string(top.hit_count),
+          "xmetal-kernel (xboxkrnl / xam HLE)", {}, {},
+          static_cast<double>(report.boot.unimplemented_ordinals.size()), 0.0));
+    }
+  }
+
+  emulator.Shutdown();
+
+  for (const PlaytestIssue& issue : report.issues) {
+    switch (issue.severity) {
+      case IssueSeverity::kError:
+        ++report.error_count;
+        break;
+      case IssueSeverity::kWarning:
+        ++report.warning_count;
+        break;
+      case IssueSeverity::kInfo:
+        ++report.info_count;
+        break;
+    }
+  }
+
+  report.elapsed_ms = elapsed_since_start_ms();
+  report.passed =
+      report.boot.ok && !report.boot.crashed && all_steps_passed && (report.error_count == 0U);
+  report.ok = report.passed;
+
+  {
+    std::ostringstream sum;
+    sum << (report.passed ? "PASS" : "FAIL") << " | script=" << report.script_name
+        << " | swaps=" << report.boot.swaps << " | frames=" << report.frames.size()
+        << " | errors=" << report.error_count << " | warnings=" << report.warning_count
+        << " | stop=" << report.boot.stop_reason;
+    report.summary = sum.str();
+  }
+
+  if (run_config.write_report_json && !run_config.output_dir.empty()) {
+    const fs::path json_path = run_config.output_dir / "playtest_report.json";
+    if (PlaytestHarness::WriteReportJson(report, json_path)) {
+      report.report_json_path = json_path.string();
+    }
+  }
+
+  return report;
+}
+
+}  // namespace
+
+// ============================================================================
+// Clean-Room PNG Codec Implementation
+// ============================================================================
+
+bool EncodePngRgba8(const RgbaImage& image, std::vector<std::uint8_t>* out_png,
+                    std::string* error_out) {
+  if (out_png == nullptr) {
+    if (error_out != nullptr) {
+      *error_out = "Null output vector passed to EncodePngRgba8";
+    }
+    return false;
+  }
+  if (image.empty()) {
+    if (error_out != nullptr) {
+      *error_out = "Cannot encode empty or malformed RgbaImage";
+    }
+    return false;
+  }
+
+  const std::size_t row_bytes = static_cast<std::size_t>(image.width) * 4U;
+  const std::size_t raw_size = static_cast<std::size_t>(image.height) * (row_bytes + 1U);
+  std::vector<std::uint8_t> raw_scanlines;
+  raw_scanlines.reserve(raw_size);
+  for (std::uint32_t y = 0U; y < image.height; ++y) {
+    raw_scanlines.push_back(0x00U);  // PNG filter type 0 (None)
+    const std::size_t row_off = static_cast<std::size_t>(y) * row_bytes;
+    raw_scanlines.insert(raw_scanlines.end(),
+                         image.rgba.begin() + static_cast<std::ptrdiff_t>(row_off),
+                         image.rgba.begin() + static_cast<std::ptrdiff_t>(row_off + row_bytes));
+  }
+
+  // Zlib stream: CMF=0x78 (DEFLATE, 32 KiB window), FLG=0x01 (check bits so 0x7801 % 31 == 0).
+  std::vector<std::uint8_t> zlib_stream;
+  const std::size_t num_blocks = (raw_scanlines.size() + 65534U) / 65535U;
+  zlib_stream.reserve(2U + raw_scanlines.size() + (num_blocks * 5U) + 4U);
+  zlib_stream.push_back(0x78U);
+  zlib_stream.push_back(0x01U);
+
+  std::size_t offset = 0U;
+  while (offset < raw_scanlines.size()) {
+    const std::size_t chunk = std::min<std::size_t>(65535U, raw_scanlines.size() - offset);
+    const bool is_final = (offset + chunk >= raw_scanlines.size());
+    const auto len16 = static_cast<std::uint32_t>(chunk) & 0xFFFFU;
+    const std::uint32_t nlen16 = (~len16) & 0xFFFFU;
+
+    zlib_stream.push_back(is_final ? 0x01U : 0x00U);
+    zlib_stream.push_back(static_cast<std::uint8_t>(len16 & 0xFFU));
+    zlib_stream.push_back(static_cast<std::uint8_t>((len16 >> 8U) & 0xFFU));
+    zlib_stream.push_back(static_cast<std::uint8_t>(nlen16 & 0xFFU));
+    zlib_stream.push_back(static_cast<std::uint8_t>((nlen16 >> 8U) & 0xFFU));
+    zlib_stream.insert(zlib_stream.end(),
+                       raw_scanlines.begin() + static_cast<std::ptrdiff_t>(offset),
+                       raw_scanlines.begin() + static_cast<std::ptrdiff_t>(offset + chunk));
+    offset += chunk;
+  }
+
+  const std::uint32_t adler = ComputeAdler32(raw_scanlines);
+  AppendBe32(&zlib_stream, adler);
+
+  out_png->clear();
+  out_png->reserve(k_png_signature.size() + 25U + zlib_stream.size() + 24U);
+  out_png->insert(out_png->end(), k_png_signature.begin(), k_png_signature.end());
+
+  std::vector<std::uint8_t> ihdr;
+  ihdr.reserve(13U);
+  AppendBe32(&ihdr, image.width);
+  AppendBe32(&ihdr, image.height);
+  ihdr.push_back(8U);  // bit depth
+  ihdr.push_back(6U);  // color type RGBA
+  ihdr.push_back(0U);  // compression method
+  ihdr.push_back(0U);  // filter method
+  ihdr.push_back(0U);  // interlace none
+  AppendPngChunk(out_png, "IHDR", ihdr);
+  AppendPngChunk(out_png, "IDAT", zlib_stream);
+  AppendPngChunk(out_png, "IEND", {});
+  return true;
+}
+
+PngDecodeResult DecodePngRgba8(std::span<const std::uint8_t> png_bytes) {
+  PngDecodeResult res{};
+  if (png_bytes.size() < k_png_signature.size() + 25U) {
+    res.error_message = "PNG buffer too small";
+    return res;
+  }
+  if (!std::equal(k_png_signature.begin(), k_png_signature.end(), png_bytes.begin())) {
+    res.error_message = "Invalid PNG file signature";
+    return res;
+  }
+
+  bool saw_ihdr = false;
+  bool saw_iend = false;
+  std::uint32_t width = 0U;
+  std::uint32_t height = 0U;
+  std::uint8_t bit_depth = 0U;
+  std::uint8_t color_type = 0U;
+  std::vector<std::uint8_t> idat_bytes;
+
+  std::size_t pos = k_png_signature.size();
+  while (pos + 12U <= png_bytes.size()) {
+    const std::uint32_t chunk_len = ReadBe32(png_bytes, pos);
+    const std::span<const std::uint8_t> type = png_bytes.subspan(pos + 4U, 4U);
+    if (pos + 12U + static_cast<std::size_t>(chunk_len) > png_bytes.size()) {
+      res.error_message = "Truncated PNG chunk";
+      return res;
+    }
+    const std::span<const std::uint8_t> data = png_bytes.subspan(pos + 8U, chunk_len);
+    const std::uint32_t expected_crc = ReadBe32(png_bytes, pos + 8U + chunk_len);
+    const std::uint32_t actual_crc =
+        ComputeCrc32(png_bytes.subspan(pos + 4U, 4U + static_cast<std::size_t>(chunk_len)));
+    if (actual_crc != expected_crc) {
+      res.error_message = "PNG chunk CRC-32 mismatch";
+      return res;
+    }
+
+    const std::string_view tag(reinterpret_cast<const char*>(type.data()), 4U);
+    if (tag == "IHDR") {
+      if (chunk_len != 13U) {
+        res.error_message = "Invalid IHDR chunk length";
+        return res;
+      }
+      width = ReadBe32(data, 0U);
+      height = ReadBe32(data, 4U);
+      bit_depth = data[8];
+      color_type = data[9];
+      const std::uint8_t compression = data[10];
+      const std::uint8_t filter = data[11];
+      const std::uint8_t interlace = data[12];
+      if (width == 0U || height == 0U || width > 16384U || height > 16384U) {
+        res.error_message = "Unsupported PNG dimensions";
+        return res;
+      }
+      if (bit_depth != 8U || compression != 0U || filter != 0U || interlace != 0U) {
+        res.error_message = "Unsupported PNG format (requires 8-bit non-interlaced)";
+        return res;
+      }
+      if (color_type != 0U && color_type != 2U && color_type != 4U && color_type != 6U) {
+        res.error_message = "Unsupported PNG color type (requires Gray/RGB/GrayAlpha/RGBA)";
+        return res;
+      }
+      saw_ihdr = true;
+    } else if (tag == "IDAT") {
+      idat_bytes.insert(idat_bytes.end(), data.begin(), data.end());
+    } else if (tag == "IEND") {
+      saw_iend = true;
+      break;
+    }
+
+    pos += 12U + static_cast<std::size_t>(chunk_len);
+  }
+
+  if (!saw_ihdr || !saw_iend || idat_bytes.empty()) {
+    res.error_message = "Missing required PNG chunks (IHDR/IDAT/IEND)";
+    return res;
+  }
+
+  std::size_t bpp = 4U;
+  if (color_type == 0U) {
+    bpp = 1U;
+  } else if (color_type == 2U) {
+    bpp = 3U;
+  } else if (color_type == 4U) {
+    bpp = 2U;
+  } else {
+    bpp = 4U;
+  }
+
+  const std::size_t stride = static_cast<std::size_t>(width) * bpp;
+  const std::size_t expected_raw = static_cast<std::size_t>(height) * (stride + 1U);
+  std::vector<std::uint8_t> inflated;
+  if (!InflateZlibStream(idat_bytes, &inflated, expected_raw, &res.error_message)) {
+    return res;
+  }
+  if (inflated.size() != expected_raw) {
+    res.error_message = "Inflated PNG scanline size mismatch";
+    return res;
+  }
+
+  std::vector<std::uint8_t> recon(static_cast<std::size_t>(height) * stride, 0U);
+  for (std::uint32_t y = 0U; y < height; ++y) {
+    const std::size_t in_row = static_cast<std::size_t>(y) * (stride + 1U);
+    const std::uint8_t filter_type = inflated[in_row];
+    const std::size_t out_row = static_cast<std::size_t>(y) * stride;
+
+    for (std::size_t i = 0U; i < stride; ++i) {
+      const std::uint8_t x = inflated[in_row + 1U + i];
+      const std::uint8_t a = (i >= bpp) ? recon[out_row + i - bpp] : 0U;
+      const std::uint8_t b = (y > 0U) ? recon[out_row - stride + i] : 0U;
+      const std::uint8_t c = (y > 0U && i >= bpp) ? recon[out_row - stride + i - bpp] : 0U;
+      std::uint8_t val = 0U;
+      switch (filter_type) {
+        case 0U:
+          val = x;
+          break;
+        case 1U:
+          val = static_cast<std::uint8_t>(x + a);
+          break;
+        case 2U:
+          val = static_cast<std::uint8_t>(x + b);
+          break;
+        case 3U:
+          val = static_cast<std::uint8_t>(
+              x + ((static_cast<std::uint32_t>(a) + static_cast<std::uint32_t>(b)) >> 1U));
+          break;
+        case 4U:
+          val = static_cast<std::uint8_t>(x + PaethPredictor(a, b, c));
+          break;
+        default:
+          res.error_message = "Unsupported PNG scanline filter type";
+          return res;
+      }
+      recon[out_row + i] = val;
+    }
+  }
+
+  res.image.width = width;
+  res.image.height = height;
+  res.image.rgba.resize(static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4U);
+
+  const std::size_t pixel_count = res.image.pixel_count();
+  for (std::size_t p = 0U; p < pixel_count; ++p) {
+    const std::size_t dst = p * 4U;
+    if (color_type == 6U) {
+      res.image.rgba[dst + 0U] = recon[dst + 0U];
+      res.image.rgba[dst + 1U] = recon[dst + 1U];
+      res.image.rgba[dst + 2U] = recon[dst + 2U];
+      res.image.rgba[dst + 3U] = recon[dst + 3U];
+    } else if (color_type == 2U) {
+      const std::size_t src = p * 3U;
+      res.image.rgba[dst + 0U] = recon[src + 0U];
+      res.image.rgba[dst + 1U] = recon[src + 1U];
+      res.image.rgba[dst + 2U] = recon[src + 2U];
+      res.image.rgba[dst + 3U] = 255U;
+    } else if (color_type == 4U) {
+      const std::size_t src = p * 2U;
+      res.image.rgba[dst + 0U] = recon[src];
+      res.image.rgba[dst + 1U] = recon[src];
+      res.image.rgba[dst + 2U] = recon[src];
+      res.image.rgba[dst + 3U] = recon[src + 1U];
+    } else {
+      const std::uint8_t g = recon[p];
+      res.image.rgba[dst + 0U] = g;
+      res.image.rgba[dst + 1U] = g;
+      res.image.rgba[dst + 2U] = g;
+      res.image.rgba[dst + 3U] = 255U;
+    }
+  }
+
+  res.ok = true;
+  return res;
+}
+
+bool WritePngFile(const std::filesystem::path& path, const RgbaImage& image,
+                  std::string* error_out) {
+  std::vector<std::uint8_t> png_bytes;
+  if (!EncodePngRgba8(image, &png_bytes, error_out)) {
+    return false;
+  }
+  std::error_code ec;
+  if (path.has_parent_path()) {
+    fs::create_directories(path.parent_path(), ec);
+    if (ec) {
+      if (error_out != nullptr) {
+        *error_out = "Failed to create PNG output directory: " + path.parent_path().string();
+      }
+      return false;
+    }
+  }
+  std::ofstream out(path, std::ios::out | std::ios::binary | std::ios::trunc);
+  if (!out.is_open()) {
+    if (error_out != nullptr) {
+      *error_out = "Failed to open PNG file for writing: " + path.string();
+    }
+    return false;
+  }
+  out.write(reinterpret_cast<const char*>(png_bytes.data()),
+            static_cast<std::streamsize>(png_bytes.size()));
+  if (!out.good()) {
+    if (error_out != nullptr) {
+      *error_out = "Failed writing PNG bytes: " + path.string();
+    }
+    return false;
+  }
+  return true;
+}
+
+PngDecodeResult ReadPngFile(const std::filesystem::path& path) {
+  PngDecodeResult res{};
+  std::ifstream in(path, std::ios::in | std::ios::binary);
+  if (!in.is_open()) {
+    res.error_message = "Failed to open PNG file: " + path.string();
+    return res;
+  }
+  in.seekg(0, std::ios::end);
+  const std::streamoff sz = in.tellg();
+  if (sz <= 0) {
+    res.error_message = "PNG file is empty: " + path.string();
+    return res;
+  }
+  in.seekg(0, std::ios::beg);
+  std::vector<std::uint8_t> bytes(static_cast<std::size_t>(sz));
+  in.read(reinterpret_cast<char*>(bytes.data()), sz);
+  if (!in.good()) {
+    res.error_message = "Failed reading PNG file: " + path.string();
+    return res;
+  }
+  return DecodePngRgba8(bytes);
+}
+
+// ============================================================================
+// Playtest Script Parsing & Button / Axis Mapping
+// ============================================================================
+
+std::string_view ToString(PlaytestAction action) noexcept {
+  switch (action) {
+    case PlaytestAction::kPress:
+      return "press";
+    case PlaytestAction::kHold:
+      return "hold";
+    case PlaytestAction::kRelease:
+      return "release";
+    case PlaytestAction::kAnalog:
+      return "analog";
+    case PlaytestAction::kWait:
+      return "wait";
+    case PlaytestAction::kCapture:
+      return "capture";
+    case PlaytestAction::kAssertVisual:
+      return "assert_visual";
+    case PlaytestAction::kAssertPerf:
+      return "assert_perf";
+  }
+  return "unknown";
+}
+
+std::optional<PlaytestAction> ParsePlaytestAction(std::string_view name) noexcept {
+  if (EqualsIgnoreCaseAscii(name, "press")) {
+    return PlaytestAction::kPress;
+  }
+  if (EqualsIgnoreCaseAscii(name, "hold")) {
+    return PlaytestAction::kHold;
+  }
+  if (EqualsIgnoreCaseAscii(name, "release")) {
+    return PlaytestAction::kRelease;
+  }
+  if (EqualsIgnoreCaseAscii(name, "analog")) {
+    return PlaytestAction::kAnalog;
+  }
+  if (EqualsIgnoreCaseAscii(name, "wait")) {
+    return PlaytestAction::kWait;
+  }
+  if (EqualsIgnoreCaseAscii(name, "capture")) {
+    return PlaytestAction::kCapture;
+  }
+  if (EqualsIgnoreCaseAscii(name, "assert_visual")) {
+    return PlaytestAction::kAssertVisual;
+  }
+  if (EqualsIgnoreCaseAscii(name, "assert_perf")) {
+    return PlaytestAction::kAssertPerf;
+  }
+  return std::nullopt;
+}
+
+std::optional<std::uint16_t> ParseXboxButtonName(std::string_view name) noexcept {
+  if (EqualsIgnoreCaseAscii(name, "A")) {
+    return hid::xinput_button_a;
+  }
+  if (EqualsIgnoreCaseAscii(name, "B")) {
+    return hid::xinput_button_b;
+  }
+  if (EqualsIgnoreCaseAscii(name, "X")) {
+    return hid::xinput_button_x;
+  }
+  if (EqualsIgnoreCaseAscii(name, "Y")) {
+    return hid::xinput_button_y;
+  }
+  if (EqualsIgnoreCaseAscii(name, "START")) {
+    return hid::xinput_button_start;
+  }
+  if (EqualsIgnoreCaseAscii(name, "BACK") || EqualsIgnoreCaseAscii(name, "SELECT")) {
+    return hid::xinput_button_back;
+  }
+  if (EqualsIgnoreCaseAscii(name, "GUIDE") || EqualsIgnoreCaseAscii(name, "HOME")) {
+    return hid::xinput_button_guide;
+  }
+  if (EqualsIgnoreCaseAscii(name, "DPAD_UP") || EqualsIgnoreCaseAscii(name, "UP")) {
+    return hid::xinput_button_dpad_up;
+  }
+  if (EqualsIgnoreCaseAscii(name, "DPAD_DOWN") || EqualsIgnoreCaseAscii(name, "DOWN")) {
+    return hid::xinput_button_dpad_down;
+  }
+  if (EqualsIgnoreCaseAscii(name, "DPAD_LEFT") || EqualsIgnoreCaseAscii(name, "LEFT")) {
+    return hid::xinput_button_dpad_left;
+  }
+  if (EqualsIgnoreCaseAscii(name, "DPAD_RIGHT") || EqualsIgnoreCaseAscii(name, "RIGHT")) {
+    return hid::xinput_button_dpad_right;
+  }
+  if (EqualsIgnoreCaseAscii(name, "LB") || EqualsIgnoreCaseAscii(name, "L_BUMPER") ||
+      EqualsIgnoreCaseAscii(name, "LEFT_SHOULDER")) {
+    return hid::xinput_button_left_shoulder;
+  }
+  if (EqualsIgnoreCaseAscii(name, "RB") || EqualsIgnoreCaseAscii(name, "R_BUMPER") ||
+      EqualsIgnoreCaseAscii(name, "RIGHT_SHOULDER")) {
+    return hid::xinput_button_right_shoulder;
+  }
+  if (EqualsIgnoreCaseAscii(name, "LS") || EqualsIgnoreCaseAscii(name, "L3") ||
+      EqualsIgnoreCaseAscii(name, "LEFT_THUMB")) {
+    return hid::xinput_button_left_thumb;
+  }
+  if (EqualsIgnoreCaseAscii(name, "RS") || EqualsIgnoreCaseAscii(name, "R3") ||
+      EqualsIgnoreCaseAscii(name, "RIGHT_THUMB")) {
+    return hid::xinput_button_right_thumb;
+  }
+  return std::nullopt;
+}
+
+std::string FormatXboxButtonMask(std::uint16_t mask) {
+  static constexpr std::array<std::pair<std::uint16_t, std::string_view>, 15U> k_buttons = {{
+      {hid::xinput_button_a, "A"},
+      {hid::xinput_button_b, "B"},
+      {hid::xinput_button_x, "X"},
+      {hid::xinput_button_y, "Y"},
+      {hid::xinput_button_start, "START"},
+      {hid::xinput_button_back, "BACK"},
+      {hid::xinput_button_guide, "GUIDE"},
+      {hid::xinput_button_dpad_up, "DPAD_UP"},
+      {hid::xinput_button_dpad_down, "DPAD_DOWN"},
+      {hid::xinput_button_dpad_left, "DPAD_LEFT"},
+      {hid::xinput_button_dpad_right, "DPAD_RIGHT"},
+      {hid::xinput_button_left_shoulder, "LB"},
+      {hid::xinput_button_right_shoulder, "RB"},
+      {hid::xinput_button_left_thumb, "LS"},
+      {hid::xinput_button_right_thumb, "RS"},
+  }};
+  std::string out;
+  for (const auto& [bit, name] : k_buttons) {
+    if ((mask & bit) != 0U) {
+      if (!out.empty()) {
+        out.push_back('+');
+      }
+      out.append(name);
+    }
+  }
+  return out.empty() ? "NONE" : out;
+}
+
+std::int16_t NormalizedStickToInt16(double value) noexcept {
+  const double clamped = std::clamp(value, -1.0, 1.0);
+  if (clamped >= 1.0) {
+    return std::numeric_limits<std::int16_t>::max();
+  }
+  if (clamped <= -1.0) {
+    return -32767;
+  }
+  return static_cast<std::int16_t>(std::lround(clamped * 32767.0));
+}
+
+std::uint8_t NormalizedTriggerToUint8(double value) noexcept {
+  const double clamped = std::clamp(value, 0.0, 1.0);
+  return static_cast<std::uint8_t>(std::lround(clamped * 255.0));
+}
+
+PlaytestScriptLoadResult PlaytestScript::LoadFromString(std::string_view toml_text) {
+  PlaytestScriptLoadResult result{};
+  toml::table root;
+  try {
+    root = toml::parse(toml_text);
+  } catch (const toml::parse_error& err) {
+    result.error_message = "TOML parse error: " + std::string(err.description());
+    return result;
+  }
+
+  auto script = std::make_unique<PlaytestScript>();
+  if (const auto* n = root.get("name")) {
+    const auto* s = n->as_string();
+    if (s == nullptr) {
+      result.error_message = "Field 'name' must be a string";
+      return result;
+    }
+    script->name = s->get();
+  }
+  if (const auto* d = root.get("description")) {
+    const auto* s = d->as_string();
+    if (s == nullptr) {
+      result.error_message = "Field 'description' must be a string";
+      return result;
+    }
+    script->description = s->get();
+  }
+  if (const auto* m =
+          root.get("default_max_ms") ? root.get("default_max_ms") : root.get("max_ms")) {
+    if (!ReadTomlUint32(m, &script->default_max_ms) || script->default_max_ms == 0U) {
+      result.error_message = "Field 'default_max_ms' / 'max_ms' must be a positive integer";
+      return result;
+    }
+  }
+  if (const auto* si = root.get("sample_interval_ms")) {
+    if (!ReadTomlUint32(si, &script->sample_interval_ms) || script->sample_interval_ms == 0U) {
+      result.error_message = "Field 'sample_interval_ms' must be a positive integer";
+      return result;
+    }
+  }
+
+  const auto* steps_node = root.get("steps");
+  const auto* steps_arr = (steps_node != nullptr) ? steps_node->as_array() : nullptr;
+  if (steps_arr == nullptr || steps_arr->empty()) {
+    result.error_message = "Playtest script must define a non-empty [[steps]] array";
+    return result;
+  }
+
+  script->steps.reserve(steps_arr->size());
+  for (std::size_t idx = 0U; idx < steps_arr->size(); ++idx) {
+    const auto* tbl = (*steps_arr)[idx].as_table();
+    if (tbl == nullptr) {
+      result.error_message = "Step #" + std::to_string(idx) + " must be a TOML table";
+      return result;
+    }
+
+    const auto* act_node = tbl->get("action");
+    const auto* act_str = (act_node != nullptr) ? act_node->as_string() : nullptr;
+    if (act_str == nullptr) {
+      result.error_message = "Step #" + std::to_string(idx) + " missing string 'action'";
+      return result;
+    }
+    const auto parsed_action = ParsePlaytestAction(act_str->get());
+    if (!parsed_action.has_value()) {
+      result.error_message =
+          "Step #" + std::to_string(idx) + " has unknown action '" + act_str->get() + "'";
+      return result;
+    }
+
+    PlaytestStep step{};
+    step.action = *parsed_action;
+
+    if (const auto* lbl = tbl->get("label")) {
+      const auto* s = lbl->as_string();
+      if (s == nullptr) {
+        result.error_message = "Step #" + std::to_string(idx) + " 'label' must be a string";
+        return result;
+      }
+      step.label = s->get();
+    }
+
+    if (const auto* u = tbl->get("user_index")) {
+      if (!ReadTomlUint32(u, &step.user_index) || step.user_index >= hid::max_input_users) {
+        result.error_message =
+            "Step #" + std::to_string(idx) + " 'user_index' must be in range 0..3";
+        return result;
+      }
+    }
+
+    if (const auto* btn = tbl->get("button")) {
+      const auto* s = btn->as_string();
+      if (s == nullptr) {
+        result.error_message = "Step #" + std::to_string(idx) + " 'button' must be a string";
+        return result;
+      }
+      const auto mask = ParseXboxButtonName(s->get());
+      if (!mask.has_value()) {
+        result.error_message =
+            "Step #" + std::to_string(idx) + " unknown Xbox 360 button '" + s->get() + "'";
+        return result;
+      }
+      step.button_mask |= *mask;
+    }
+
+    if (const auto* btns = tbl->get("buttons")) {
+      const auto* arr = btns->as_array();
+      if (arr == nullptr) {
+        result.error_message = "Step #" + std::to_string(idx) + " 'buttons' must be an array";
+        return result;
+      }
+      for (const auto& elem : *arr) {
+        const auto* s = elem.as_string();
+        if (s == nullptr) {
+          result.error_message =
+              "Step #" + std::to_string(idx) + " 'buttons' elements must be strings";
+          return result;
+        }
+        const auto mask = ParseXboxButtonName(s->get());
+        if (!mask.has_value()) {
+          result.error_message =
+              "Step #" + std::to_string(idx) + " unknown Xbox 360 button '" + s->get() + "'";
+          return result;
+        }
+        step.button_mask |= *mask;
+      }
+    }
+
+    if ((step.action == PlaytestAction::kPress || step.action == PlaytestAction::kHold) &&
+        step.button_mask == 0U) {
+      result.error_message = "Step #" + std::to_string(idx) + " action '" +
+                             std::string(ToString(step.action)) +
+                             "' requires 'button' or 'buttons'";
+      return result;
+    }
+
+    const auto parse_stick = [&](const char* key, std::optional<double>* dst) -> bool {
+      if (const auto* node = tbl->get(key)) {
+        double v = 0.0;
+        if (!ReadTomlDouble(node, &v) || v < -1.0 || v > 1.0) {
+          result.error_message = "Step #" + std::to_string(idx) + " '" + std::string(key) +
+                                 "' must be a number in [-1.0, 1.0]";
+          return false;
+        }
+        *dst = v;
+      }
+      return true;
+    };
+    const auto parse_trigger = [&](const char* key, std::optional<double>* dst) -> bool {
+      if (const auto* node = tbl->get(key)) {
+        double v = 0.0;
+        if (!ReadTomlDouble(node, &v) || v < 0.0 || v > 1.0) {
+          result.error_message = "Step #" + std::to_string(idx) + " '" + std::string(key) +
+                                 "' must be a number in [0.0, 1.0]";
+          return false;
+        }
+        *dst = v;
+      }
+      return true;
+    };
+
+    if (!parse_stick("lx", &step.lx) || !parse_stick("ly", &step.ly) ||
+        !parse_stick("rx", &step.rx) || !parse_stick("ry", &step.ry) ||
+        !parse_trigger("lt", &step.lt) || !parse_trigger("rt", &step.rt)) {
+      return result;
+    }
+
+    if (const auto* ha = tbl->get("hold_analog") ? tbl->get("hold_analog") : tbl->get("hold")) {
+      const auto* b = ha->as_boolean();
+      if (b == nullptr) {
+        result.error_message = "Step #" + std::to_string(idx) + " 'hold' must be a boolean";
+        return result;
+      }
+      step.hold_analog = b->get();
+    }
+
+    if (const auto* dm = tbl->get("duration_ms")) {
+      if (!ReadTomlUint32(dm, &step.duration_ms)) {
+        result.error_message =
+            "Step #" + std::to_string(idx) + " 'duration_ms' must be a non-negative integer";
+        return result;
+      }
+    }
+    if (const auto* df = tbl->get("duration_frames")) {
+      if (!ReadTomlUint32(df, &step.duration_frames)) {
+        result.error_message =
+            "Step #" + std::to_string(idx) + " 'duration_frames' must be a non-negative integer";
+        return result;
+      }
+    }
+    if (const auto* ra = tbl->get("release_after_ms")) {
+      if (!ReadTomlUint32(ra, &step.release_after_ms)) {
+        result.error_message =
+            "Step #" + std::to_string(idx) + " 'release_after_ms' must be a non-negative integer";
+        return result;
+      }
+    }
+    if (const auto* rm = tbl->get("ramp_ms")) {
+      if (!ReadTomlUint32(rm, &step.ramp_ms)) {
+        result.error_message =
+            "Step #" + std::to_string(idx) + " 'ramp_ms' must be a non-negative integer";
+        return result;
+      }
+    }
+    if (const auto* ws = tbl->get("wait_swaps")) {
+      if (!ReadTomlUint32(ws, &step.wait_swaps)) {
+        result.error_message =
+            "Step #" + std::to_string(idx) + " 'wait_swaps' must be a non-negative integer";
+        return result;
+      }
+    }
+
+    if (const auto* gf = tbl->get("golden_file")) {
+      const auto* s = gf->as_string();
+      if (s == nullptr) {
+        result.error_message = "Step #" + std::to_string(idx) + " 'golden_file' must be a string";
+        return result;
+      }
+      step.golden_file = s->get();
+    }
+
+    const auto parse_opt_bool = [&](const char* key, std::optional<bool>* dst) -> bool {
+      if (const auto* node = tbl->get(key)) {
+        const auto* b = node->as_boolean();
+        if (b == nullptr) {
+          result.error_message =
+              "Step #" + std::to_string(idx) + " '" + std::string(key) + "' must be a boolean";
+          return false;
+        }
+        *dst = b->get();
+      }
+      return true;
+    };
+    const auto parse_opt_nonneg_double = [&](const char* key, std::optional<double>* dst) -> bool {
+      if (const auto* node = tbl->get(key)) {
+        double v = 0.0;
+        if (!ReadTomlDouble(node, &v) || v < 0.0) {
+          result.error_message = "Step #" + std::to_string(idx) + " '" + std::string(key) +
+                                 "' must be a non-negative number";
+          return false;
+        }
+        *dst = v;
+      }
+      return true;
+    };
+    const auto parse_opt_u64 = [&](const char* key, std::optional<std::uint64_t>* dst) -> bool {
+      if (const auto* node = tbl->get(key)) {
+        std::uint64_t v = 0U;
+        if (!ReadTomlUint64(node, &v)) {
+          result.error_message = "Step #" + std::to_string(idx) + " '" + std::string(key) +
+                                 "' must be a non-negative integer";
+          return false;
+        }
+        *dst = v;
+      }
+      return true;
+    };
+
+    if (!parse_opt_bool("expect_not_black", &step.expect_not_black) ||
+        !parse_opt_bool("expect_changed_from_prev", &step.expect_changed_from_prev) ||
+        !parse_opt_nonneg_double("min_non_black_ratio", &step.min_non_black_ratio) ||
+        !parse_opt_nonneg_double("max_tile_seam_score", &step.max_tile_seam_score) ||
+        !parse_opt_nonneg_double("max_magenta_ratio", &step.max_magenta_ratio) ||
+        !parse_opt_nonneg_double("min_golden_ssim", &step.min_golden_ssim) ||
+        !parse_opt_nonneg_double("min_fps", &step.min_fps) ||
+        !parse_opt_nonneg_double("max_p99_frame_ms", &step.max_p99_frame_ms) ||
+        !parse_opt_u64("max_hitches_100ms", &step.max_hitches_100ms) ||
+        !parse_opt_u64("max_audio_underruns", &step.max_audio_underruns) ||
+        !parse_opt_nonneg_double("max_rss_mib", &step.max_rss_mib)) {
+      return result;
+    }
+
+    script->steps.push_back(std::move(step));
+  }
+
+  result.ok = true;
+  result.script = std::move(script);
+  return result;
+}
+
+PlaytestScriptLoadResult PlaytestScript::LoadFromFile(const std::filesystem::path& path) {
+  PlaytestScriptLoadResult result{};
+  std::ifstream in(path, std::ios::in | std::ios::binary);
+  if (!in.is_open()) {
+    result.error_message = "Failed to open playtest script: " + path.string();
+    return result;
+  }
+  std::ostringstream buf;
+  buf << in.rdbuf();
+  result = LoadFromString(buf.str());
+  if (result.ok && result.script) {
+    result.script->source_path = path;
+  }
+  return result;
+}
+
+PlaytestScript PlaytestScript::CreateDefaultMenuProbe() {
+  PlaytestScript script{};
+  script.name = "default_menu_probe";
+  script.description =
+      "Built-in deterministic boot & menu-navigation probe (boot -> START -> DPAD_DOWN -> A).";
+  script.default_max_ms = 6000U;
+  script.sample_interval_ms = 4U;
+
+  {
+    PlaytestStep s{};
+    s.action = PlaytestAction::kWait;
+    s.label = "boot_settle";
+    s.duration_ms = 800U;
+    s.wait_swaps = 2U;
+    script.steps.push_back(std::move(s));
+  }
+  {
+    PlaytestStep s{};
+    s.action = PlaytestAction::kCapture;
+    s.label = "title_boot";
+    script.steps.push_back(std::move(s));
+  }
+  {
+    PlaytestStep s{};
+    s.action = PlaytestAction::kPress;
+    s.label = "press_start";
+    s.button_mask = hid::xinput_button_start;
+    s.duration_ms = 120U;
+    s.release_after_ms = 250U;
+    script.steps.push_back(std::move(s));
+  }
+  {
+    PlaytestStep s{};
+    s.action = PlaytestAction::kCapture;
+    s.label = "after_start";
+    script.steps.push_back(std::move(s));
+  }
+  {
+    PlaytestStep s{};
+    s.action = PlaytestAction::kPress;
+    s.label = "menu_down";
+    s.button_mask = hid::xinput_button_dpad_down;
+    s.duration_ms = 100U;
+    s.release_after_ms = 150U;
+    script.steps.push_back(std::move(s));
+  }
+  {
+    PlaytestStep s{};
+    s.action = PlaytestAction::kPress;
+    s.label = "menu_select";
+    s.button_mask = hid::xinput_button_a;
+    s.duration_ms = 120U;
+    s.release_after_ms = 250U;
+    script.steps.push_back(std::move(s));
+  }
+  {
+    PlaytestStep s{};
+    s.action = PlaytestAction::kCapture;
+    s.label = "after_select";
+    script.steps.push_back(std::move(s));
+  }
+  return script;
+}
+
+// ============================================================================
+// Visual Quality Analyzer & Issue Diagnosis Engine
+// ============================================================================
+
+std::string_view ToString(IssueSeverity severity) noexcept {
+  switch (severity) {
+    case IssueSeverity::kInfo:
+      return "info";
+    case IssueSeverity::kWarning:
+      return "warning";
+    case IssueSeverity::kError:
+      return "error";
+  }
+  return "info";
+}
+
+std::string_view ToString(IssueCategory category) noexcept {
+  switch (category) {
+    case IssueCategory::kBlackScreen:
+      return "black_screen";
+    case IssueCategory::kFlatSolidFrame:
+      return "flat_solid_frame";
+    case IssueCategory::kFrozenFrame:
+      return "frozen_frame";
+    case IssueCategory::kFlickerSpike:
+      return "flicker_spike";
+    case IssueCategory::kTileSeamCorruption:
+      return "tile_seam_corruption";
+    case IssueCategory::kMagentaErrorFill:
+      return "magenta_error_fill";
+    case IssueCategory::kGoldenSsimRegression:
+      return "golden_ssim_regression";
+    case IssueCategory::kFrameStutter:
+      return "frame_stutter";
+    case IssueCategory::kLowFps:
+      return "low_fps";
+    case IssueCategory::kAudioUnderrun:
+      return "audio_underrun";
+    case IssueCategory::kHighRss:
+      return "high_rss";
+    case IssueCategory::kUnimplementedKernelOrdinal:
+      return "unimplemented_kernel_ordinal";
+    case IssueCategory::kAssertionFailed:
+      return "assertion_failed";
+  }
+  return "assertion_failed";
+}
+
+FrameVisualMetrics FrameQualityAnalyzer::Analyze(const RgbaImage& image,
+                                                 const RgbaImage* prev_image,
+                                                 const FrameVisualMetrics* prev_metrics) {
+  FrameVisualMetrics m{};
+  if (image.empty()) {
+    return m;
+  }
+
+  const std::uint32_t w = image.width;
+  const std::uint32_t h = image.height;
+  const std::size_t pixels = image.pixel_count();
+  m.width = w;
+  m.height = h;
+
+  std::vector<float> luma(pixels, 0.0F);
+  std::array<std::uint32_t, 4096U> hist{};
+  std::uint64_t non_black_count = 0U;
+  std::uint64_t magenta_count = 0U;
+  double luma_sum = 0.0;
+  double luma_sq_sum = 0.0;
+
+  constexpr double k_black_luma_threshold = 4.0 / 255.0;
+
+  for (std::size_t i = 0U; i < pixels; ++i) {
+    const std::size_t off = i * 4U;
+    const std::uint8_t r = image.rgba[off + 0U];
+    const std::uint8_t g = image.rgba[off + 1U];
+    const std::uint8_t b = image.rgba[off + 2U];
+
+    const double y = PixelLuma01(r, g, b);
+    luma[i] = static_cast<float>(y);
+    luma_sum += y;
+    luma_sq_sum += y * y;
+
+    if (y > k_black_luma_threshold) {
+      ++non_black_count;
+    }
+    if (r >= 200U && b >= 200U && g <= 55U) {
+      ++magenta_count;
+    }
+
+    const std::size_t bin = (static_cast<std::size_t>(r >> 4U) << 8U) |
+                            (static_cast<std::size_t>(g >> 4U) << 4U) |
+                            static_cast<std::size_t>(b >> 4U);
+    ++hist[bin];
+  }
+
+  const double inv_pixels = 1.0 / static_cast<double>(pixels);
+  m.non_black_ratio = static_cast<double>(non_black_count) * inv_pixels;
+  m.mean_luma = luma_sum * inv_pixels;
+  const double variance = std::max(0.0, (luma_sq_sum * inv_pixels) - (m.mean_luma * m.mean_luma));
+  m.luma_stddev = std::sqrt(variance);
+  m.magenta_missing_shader_ratio = static_cast<double>(magenta_count) * inv_pixels;
+
+  std::uint32_t max_bin = 0U;
+  std::uint32_t unique_bins = 0U;
+  for (const std::uint32_t c : hist) {
+    if (c > 0U) {
+      ++unique_bins;
+      max_bin = std::max(max_bin, c);
+    }
+  }
+  m.dominant_color_ratio = static_cast<double>(max_bin) * inv_pixels;
+  m.unique_quantized_colors = unique_bins;
+
+  // Sobel edge energy on interior pixels.
+  if (w >= 3U && h >= 3U) {
+    double grad_sum = 0.0;
+    const std::uint64_t interior_pixels =
+        static_cast<std::uint64_t>(w - 2U) * static_cast<std::uint64_t>(h - 2U);
+    for (std::uint32_t y = 1U; y + 1U < h; ++y) {
+      const std::size_t r0 = static_cast<std::size_t>(y - 1U) * w;
+      const std::size_t r1 = static_cast<std::size_t>(y) * w;
+      const std::size_t r2 = static_cast<std::size_t>(y + 1U) * w;
+      for (std::uint32_t x = 1U; x + 1U < w; ++x) {
+        const double tl = luma[r0 + x - 1U];
+        const double tc = luma[r0 + x];
+        const double tr = luma[r0 + x + 1U];
+        const double ml = luma[r1 + x - 1U];
+        const double mr = luma[r1 + x + 1U];
+        const double bl = luma[r2 + x - 1U];
+        const double bc = luma[r2 + x];
+        const double br = luma[r2 + x + 1U];
+        const double gx = (-tl + tr) + 2.0 * (-ml + mr) + (-bl + br);
+        const double gy = (-tl - 2.0 * tc - tr) + (bl + 2.0 * bc + br);
+        grad_sum += std::sqrt(gx * gx + gy * gy) * 0.25;
+      }
+    }
+    m.edge_energy = grad_sum / static_cast<double>(interior_pixels);
+  }
+
+  // Xenos 80x16 eDRAM & 32x32 texture tile-boundary seam detector.
+  double bx80_sum = 0.0;
+  std::uint64_t bx80_cnt = 0U;
+  double bx32_sum = 0.0;
+  std::uint64_t bx32_cnt = 0U;
+  double ix_sum = 0.0;
+  std::uint64_t ix_cnt = 0U;
+
+  for (std::uint32_t y = 0U; y < h; ++y) {
+    const std::size_t row = static_cast<std::size_t>(y) * w;
+    for (std::uint32_t x = 1U; x < w; ++x) {
+      const std::size_t i0 = (row + x - 1U) * 4U;
+      const std::size_t i1 = (row + x) * 4U;
+      const double diff =
+          (std::abs(static_cast<int>(image.rgba[i1 + 0U]) - static_cast<int>(image.rgba[i0 + 0U])) +
+           std::abs(static_cast<int>(image.rgba[i1 + 1U]) - static_cast<int>(image.rgba[i0 + 1U])) +
+           std::abs(static_cast<int>(image.rgba[i1 + 2U]) -
+                    static_cast<int>(image.rgba[i0 + 2U]))) /
+          (3.0 * 255.0);
+      const bool on_80 = ((x % 80U) == 0U);
+      const bool on_32 = ((x % 32U) == 0U);
+      if (on_80) {
+        bx80_sum += diff;
+        ++bx80_cnt;
+      }
+      if (on_32) {
+        bx32_sum += diff;
+        ++bx32_cnt;
+      }
+      if (!on_80 && !on_32) {
+        ix_sum += diff;
+        ++ix_cnt;
+      }
+    }
+  }
+
+  double by16_sum = 0.0;
+  std::uint64_t by16_cnt = 0U;
+  double by32_sum = 0.0;
+  std::uint64_t by32_cnt = 0U;
+  double iy_sum = 0.0;
+  std::uint64_t iy_cnt = 0U;
+
+  for (std::uint32_t y = 1U; y < h; ++y) {
+    const std::size_t row0 = static_cast<std::size_t>(y - 1U) * w;
+    const std::size_t row1 = static_cast<std::size_t>(y) * w;
+    const bool on_16 = ((y % 16U) == 0U);
+    const bool on_32 = ((y % 32U) == 0U);
+    for (std::uint32_t x = 0U; x < w; ++x) {
+      const std::size_t i0 = (row0 + x) * 4U;
+      const std::size_t i1 = (row1 + x) * 4U;
+      const double diff =
+          (std::abs(static_cast<int>(image.rgba[i1 + 0U]) - static_cast<int>(image.rgba[i0 + 0U])) +
+           std::abs(static_cast<int>(image.rgba[i1 + 1U]) - static_cast<int>(image.rgba[i0 + 1U])) +
+           std::abs(static_cast<int>(image.rgba[i1 + 2U]) -
+                    static_cast<int>(image.rgba[i0 + 2U]))) /
+          (3.0 * 255.0);
+      if (on_16) {
+        by16_sum += diff;
+        ++by16_cnt;
+      }
+      if (on_32) {
+        by32_sum += diff;
+        ++by32_cnt;
+      }
+      if (!on_16 && !on_32) {
+        iy_sum += diff;
+        ++iy_cnt;
+      }
+    }
+  }
+
+  const auto seam_excess = [](double b_sum, std::uint64_t b_cnt, double i_sum,
+                              std::uint64_t i_cnt) noexcept -> double {
+    if (b_cnt == 0U || i_cnt == 0U) {
+      return 0.0;
+    }
+    const double b_mean = b_sum / static_cast<double>(b_cnt);
+    const double i_mean = i_sum / static_cast<double>(i_cnt);
+    if (b_mean <= i_mean) {
+      return 0.0;
+    }
+    const double delta = b_mean - i_mean;
+    const double weight = std::min(1.0, delta / 0.03);
+    return weight * (delta / std::max(i_mean, 0.025));
+  };
+
+  m.tile_seam_score = std::max({seam_excess(bx80_sum, bx80_cnt, ix_sum, ix_cnt),
+                                seam_excess(bx32_sum, bx32_cnt, ix_sum, ix_cnt),
+                                seam_excess(by16_sum, by16_cnt, iy_sum, iy_cnt),
+                                seam_excess(by32_sum, by32_cnt, iy_sum, iy_cnt)});
+
+  if (prev_image != nullptr && !prev_image->empty() && prev_image->width == w &&
+      prev_image->height == h) {
+    m.has_prev_comparison = true;
+    m.frame_diff_mad = ComputeFrameDiffMad(image, *prev_image);
+    m.consecutive_ssim = ComputeMeanSsim(image, *prev_image);
+    if (prev_metrics != nullptr) {
+      m.luma_delta_from_prev = std::fabs(m.mean_luma - prev_metrics->mean_luma);
+    } else {
+      double prev_luma_sum = 0.0;
+      for (std::size_t i = 0U; i < pixels; ++i) {
+        const std::size_t off = i * 4U;
+        prev_luma_sum += PixelLuma01(prev_image->rgba[off], prev_image->rgba[off + 1U],
+                                     prev_image->rgba[off + 2U]);
+      }
+      m.luma_delta_from_prev = std::fabs(m.mean_luma - (prev_luma_sum * inv_pixels));
+    }
+  }
+
+  return m;
+}
+
+double FrameQualityAnalyzer::ComputeColorHistogramDistance(const RgbaImage& a,
+                                                           const RgbaImage& b) noexcept {
+  if (a.empty() || b.empty()) {
+    return 1.0;
+  }
+
+  constexpr std::size_t k_h_bins = 12U;
+  constexpr std::size_t k_s_bins = 4U;
+  constexpr std::size_t k_v_bins = 4U;
+  constexpr std::size_t k_hsv_bins = k_h_bins * k_s_bins * k_v_bins;  // 192
+  constexpr std::size_t k_rgb_bins = 16U;
+
+  struct ColorHist {
+    std::array<double, k_hsv_bins> hsv{};
+    std::array<double, k_rgb_bins * 3U> rgb{};
+  };
+
+  const auto build_hist = [](const RgbaImage& img) noexcept -> ColorHist {
+    ColorHist h{};
+    const std::size_t pixels = img.pixel_count();
+    if (pixels == 0U) {
+      return h;
+    }
+    const double inv_n = 1.0 / static_cast<double>(pixels);
+    const double inv_3n = inv_n / 3.0;
+    for (std::size_t i = 0U; i < pixels; ++i) {
+      const std::size_t off = i * 4U;
+      const std::uint8_t r8 = img.rgba[off + 0U];
+      const std::uint8_t g8 = img.rgba[off + 1U];
+      const std::uint8_t b8 = img.rgba[off + 2U];
+
+      h.rgb[static_cast<std::size_t>(r8 >> 4U)] += inv_3n;
+      h.rgb[k_rgb_bins + static_cast<std::size_t>(g8 >> 4U)] += inv_3n;
+      h.rgb[2U * k_rgb_bins + static_cast<std::size_t>(b8 >> 4U)] += inv_3n;
+
+      const double r = static_cast<double>(r8) / 255.0;
+      const double g = static_cast<double>(g8) / 255.0;
+      const double b = static_cast<double>(b8) / 255.0;
+      const double cmax = std::max({r, g, b});
+      const double cmin = std::min({r, g, b});
+      const double delta = cmax - cmin;
+
+      double hue = 0.0;
+      if (delta > 1e-6) {
+        if (cmax == r) {
+          hue = std::fmod((g - b) / delta, 6.0);
+        } else if (cmax == g) {
+          hue = ((b - r) / delta) + 2.0;
+        } else {
+          hue = ((r - g) / delta) + 4.0;
+        }
+        hue /= 6.0;
+        if (hue < 0.0) {
+          hue += 1.0;
+        }
+      }
+      const double sat = (cmax > 1e-6) ? (delta / cmax) : 0.0;
+      const double val = cmax;
+
+      const auto hb =
+          std::min<std::size_t>(k_h_bins - 1U, static_cast<std::size_t>(hue * k_h_bins));
+      const auto sb =
+          std::min<std::size_t>(k_s_bins - 1U, static_cast<std::size_t>(sat * k_s_bins));
+      const auto vb =
+          std::min<std::size_t>(k_v_bins - 1U, static_cast<std::size_t>(val * k_v_bins));
+      h.hsv[(hb * k_s_bins + sb) * k_v_bins + vb] += inv_n;
+    }
+    return h;
+  };
+
+  const ColorHist ha = build_hist(a);
+  const ColorHist hb = build_hist(b);
+
+  double bc_hsv = 0.0;
+  for (std::size_t i = 0U; i < k_hsv_bins; ++i) {
+    bc_hsv += std::sqrt(ha.hsv[i] * hb.hsv[i]);
+  }
+  double bc_rgb = 0.0;
+  for (std::size_t i = 0U; i < k_rgb_bins * 3U; ++i) {
+    bc_rgb += std::sqrt(ha.rgb[i] * hb.rgb[i]);
+  }
+
+  const double d_hsv = std::sqrt(std::clamp(1.0 - bc_hsv, 0.0, 1.0));
+  const double d_rgb = std::sqrt(std::clamp(1.0 - bc_rgb, 0.0, 1.0));
+  return std::clamp(std::max(d_hsv, d_rgb), 0.0, 1.0);
+}
+
+double FrameQualityAnalyzer::ComputeStructuralLumaSsim(const RgbaImage& a, const RgbaImage& b,
+                                                       std::uint32_t downsample_factor) {
+  if (a.empty() || b.empty()) {
+    return 0.0;
+  }
+  const std::uint32_t factor = std::max<std::uint32_t>(1U, downsample_factor);
+  const std::uint32_t min_w = std::min(a.width, b.width);
+  const std::uint32_t min_h = std::min(a.height, b.height);
+  const std::uint32_t dst_w = std::clamp(min_w / factor, 8U, std::min<std::uint32_t>(320U, min_w));
+  const std::uint32_t dst_h = std::clamp(min_h / factor, 8U, std::min<std::uint32_t>(180U, min_h));
+
+  const RgbaImage da = BoxDownsampleRgba(a, dst_w, dst_h);
+  const RgbaImage db = BoxDownsampleRgba(b, dst_w, dst_h);
+  return ComputeMeanSsim(da, db);
+}
+
+GoldenCompareResult FrameQualityAnalyzer::CompareAgainstGolden(const RgbaImage& actual,
+                                                               const RgbaImage& golden,
+                                                               std::uint8_t pixel_tolerance,
+                                                               bool allow_resize) {
+  GoldenCompareResult res{};
+  if (actual.empty() || golden.empty()) {
+    res.error_message = "Empty image passed to CompareAgainstGolden";
+    return res;
+  }
+
+  RgbaImage resized_golden;
+  const RgbaImage* target_golden = &golden;
+  if (actual.width != golden.width || actual.height != golden.height) {
+    if (!allow_resize) {
+      res.error_message = "Image dimension mismatch: actual=" + std::to_string(actual.width) + "x" +
+                          std::to_string(actual.height) +
+                          " golden=" + std::to_string(golden.width) + "x" +
+                          std::to_string(golden.height);
+      return res;
+    }
+    resized_golden = ResizeRgbaBilinear(golden, actual.width, actual.height);
+    target_golden = &resized_golden;
+  }
+
+  const std::size_t pixels = actual.pixel_count();
+  res.diff_heatmap.width = actual.width;
+  res.diff_heatmap.height = actual.height;
+  res.diff_heatmap.rgba.resize(pixels * 4U);
+
+  double sq_err_sum = 0.0;
+  std::uint8_t max_err = 0U;
+  std::uint64_t mismatched_pixels = 0U;
+
+  for (std::size_t i = 0U; i < pixels; ++i) {
+    const std::size_t off = i * 4U;
+    const int dr = std::abs(static_cast<int>(actual.rgba[off + 0U]) -
+                            static_cast<int>(target_golden->rgba[off + 0U]));
+    const int dg = std::abs(static_cast<int>(actual.rgba[off + 1U]) -
+                            static_cast<int>(target_golden->rgba[off + 1U]));
+    const int db = std::abs(static_cast<int>(actual.rgba[off + 2U]) -
+                            static_cast<int>(target_golden->rgba[off + 2U]));
+    sq_err_sum += static_cast<double>(dr * dr + dg * dg + db * db);
+
+    const auto px_max = static_cast<std::uint8_t>(std::max({dr, dg, db}));
+    max_err = std::max(max_err, px_max);
+
+    if (px_max > pixel_tolerance) {
+      ++mismatched_pixels;
+      const int amp = std::min(255, static_cast<int>(px_max) * 4);
+      res.diff_heatmap.rgba[off + 0U] = 255U;
+      res.diff_heatmap.rgba[off + 1U] = static_cast<std::uint8_t>(255 - amp);
+      res.diff_heatmap.rgba[off + 2U] = 0U;
+      res.diff_heatmap.rgba[off + 3U] = 255U;
+    } else {
+      const auto bg = static_cast<std::uint8_t>(
+          PixelLuma255(actual.rgba[off + 0U], actual.rgba[off + 1U], actual.rgba[off + 2U]) * 0.25);
+      res.diff_heatmap.rgba[off + 0U] = bg;
+      res.diff_heatmap.rgba[off + 1U] = bg;
+      res.diff_heatmap.rgba[off + 2U] = bg;
+      res.diff_heatmap.rgba[off + 3U] = 255U;
+    }
+  }
+
+  const double mse = sq_err_sum / (static_cast<double>(pixels) * 3.0);
+  res.psnr_db = (mse <= 1e-12) ? 99.99 : std::min(99.99, 10.0 * std::log10((255.0 * 255.0) / mse));
+  res.ssim = ComputeMeanSsim(actual, *target_golden);
+  res.color_hist_distance = ComputeColorHistogramDistance(actual, golden);
+  res.structural_ssim = ComputeStructuralLumaSsim(actual, golden, 4U);
+  res.max_abs_channel_error = max_err;
+  res.mismatched_pixel_ratio = static_cast<double>(mismatched_pixels) / static_cast<double>(pixels);
+  res.ok = true;
+  return res;
+}
+
+TierDifferentialResult FrameQualityAnalyzer::CompareTierFrames(
+    std::span<const std::uint8_t> tier_a_rgba, std::span<const std::uint8_t> tier_b_rgba,
+    std::uint32_t width, std::uint32_t height, double min_ssim, double max_color_hist_distance,
+    std::uint8_t pixel_tolerance) {
+  TierDifferentialResult out{};
+  const std::size_t expected_bytes =
+      static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4U;
+  if (width == 0U || height == 0U || tier_a_rgba.size() != expected_bytes ||
+      tier_b_rgba.size() != expected_bytes) {
+    out.error_message = "Invalid Tier-A / Tier-B RGBA8 buffer dimensions";
+    return out;
+  }
+
+  RgbaImage img_a{
+      .width = width,
+      .height = height,
+      .rgba = std::vector<std::uint8_t>(tier_a_rgba.begin(), tier_a_rgba.end()),
+  };
+  RgbaImage img_b{
+      .width = width,
+      .height = height,
+      .rgba = std::vector<std::uint8_t>(tier_b_rgba.begin(), tier_b_rgba.end()),
+  };
+
+  const GoldenCompareResult cmp =
+      CompareAgainstGolden(img_a, img_b, pixel_tolerance, /*allow_resize=*/false);
+  if (!cmp.ok) {
+    out.error_message = cmp.error_message;
+    return out;
+  }
+
+  out.ok = true;
+  out.ssim = cmp.ssim;
+  out.structural_ssim = cmp.structural_ssim;
+  out.psnr_db = cmp.psnr_db;
+  out.color_hist_distance = cmp.color_hist_distance;
+  out.max_abs_channel_error = cmp.max_abs_channel_error;
+  out.mismatched_pixel_ratio = cmp.mismatched_pixel_ratio;
+  out.diff_heatmap = cmp.diff_heatmap;
+  out.matches = (out.ssim >= min_ssim) && (out.color_hist_distance <= max_color_hist_distance);
+
+  if (out.matches) {
+    out.diagnosis = "Tier-A Native TBDR matches Tier-B Bit-Exact ROV within tolerance";
+  } else {
+    out.diagnosis =
+        "Tier-A TBDR diverged from Tier-B Bit-Exact ROV (inspect 7e3 FP10, 20e4 "
+        "depth, PWL gamma, or eDRAM tile aliasing and escalate pass to Tier-B ROV)";
+  }
+  return out;
+}
+
+const ReferenceCheckpoint* ReferenceSpec::FindCheckpoint(std::string_view id) const noexcept {
+  for (const auto& cp : checkpoints) {
+    if (cp.id == id) {
+      return &cp;
+    }
+  }
+  return nullptr;
+}
+
+ReferenceSpecLoadResult LoadReferenceSpecFromString(std::string_view toml_text) {
+  ReferenceSpecLoadResult res{};
+  toml::table root;
+  try {
+    root = toml::parse(toml_text);
+  } catch (const toml::parse_error& err) {
+    res.error_message = "Reference spec TOML parse error: " + std::string(err.description());
+    return res;
+  }
+
+  ReferenceSpec spec{};
+  if (const auto* title_tbl = root["title"].as_table()) {
+    if (const auto* id_node = title_tbl->get("title_id")) {
+      if (const auto* s = id_node->as_string()) {
+        if (const auto parsed = TitleProfile::ParseTitleId(s->get()); parsed.has_value()) {
+          spec.title_id = *parsed;
+        } else {
+          res.error_message = "Invalid hex [title].title_id: " + s->get();
+          return res;
+        }
+      } else if (std::uint32_t iv = 0U; ReadTomlUint32(id_node, &iv)) {
+        spec.title_id = iv;
+      }
+    }
+    if (const auto* s = title_tbl->get_as<std::string>("name")) {
+      spec.title_name = s->get();
+    }
+    if (const auto* s = title_tbl->get_as<std::string>("engine")) {
+      spec.engine = s->get();
+    }
+    if (const auto* s = title_tbl->get_as<std::string>("publisher")) {
+      spec.publisher = s->get();
+    }
+    (void)ReadTomlUint32(title_tbl->get("release_year"), &spec.release_year);
+  }
+
+  if (const auto* hw_tbl = root["hardware_spec"].as_table()) {
+    (void)ReadTomlUint32(hw_tbl->get("native_width"), &spec.native_width);
+    (void)ReadTomlUint32(hw_tbl->get("native_height"), &spec.native_height);
+    if (const auto* s = hw_tbl->get_as<std::string>("aa_mode")) {
+      spec.aa_mode = s->get();
+    }
+    if (const auto* fps_node =
+            hw_tbl->get("target_fps") ? hw_tbl->get("target_fps") : hw_tbl->get("native_fps")) {
+      (void)ReadTomlDouble(fps_node, &spec.native_fps);
+    }
+    if (const auto* s = hw_tbl->get_as<std::string>("vsync_behavior")) {
+      spec.vsync_behavior = s->get();
+    }
+    if (const auto* s = hw_tbl->get_as<std::string>("hdr_edram_notes")) {
+      spec.hdr_edram_notes = s->get();
+    }
+  }
+
+  if (const auto* thr_tbl = root["perceptual_thresholds"].as_table()) {
+    (void)ReadTomlDouble(thr_tbl->get("min_structural_ssim"), &spec.min_structural_ssim);
+    (void)ReadTomlDouble(thr_tbl->get("max_color_hist_distance"), &spec.max_color_hist_distance);
+    (void)ReadTomlDouble(thr_tbl->get("max_tile_seam_score"), &spec.max_tile_seam_score);
+    (void)ReadTomlDouble(thr_tbl->get("max_fps_drop_pct"), &spec.max_fps_drop_pct);
+    if (const auto* b = thr_tbl->get_as<bool>("allow_dynamic_sky_particles")) {
+      spec.allow_dynamic_sky_particles = b->get();
+    }
+  }
+
+  if (const auto* cps = root["checkpoints"].as_array()) {
+    for (const auto& elem : *cps) {
+      const auto* tbl = elem.as_table();
+      if (tbl == nullptr) {
+        continue;
+      }
+      ReferenceCheckpoint cp{};
+      if (const auto* s = tbl->get_as<std::string>("id")) {
+        cp.id = s->get();
+      }
+      if (const auto* s = tbl->get_as<std::string>("expected_menu_inputs")) {
+        cp.expected_menu_inputs = s->get();
+      }
+      if (const auto* s = tbl->get_as<std::string>("local_reference_png")) {
+        cp.local_reference_png = s->get();
+      }
+      if (const auto* s = tbl->get_as<std::string>("visual_expectations")) {
+        cp.visual_expectations = s->get();
+      }
+      if (const auto* s = tbl->get_as<std::string>("known_emulation_glitches_to_watch")) {
+        cp.known_emulation_glitches_to_watch = s->get();
+      }
+      if (!cp.id.empty()) {
+        spec.checkpoints.push_back(std::move(cp));
+      }
+    }
+  }
+
+  if (spec.title_name.empty() && spec.title_id == 0U && spec.checkpoints.empty()) {
+    res.error_message = "Reference spec missing [title] and [[checkpoints]] metadata";
+    return res;
+  }
+
+  res.ok = true;
+  res.spec = std::move(spec);
+  return res;
+}
+
+ReferenceSpecLoadResult LoadReferenceSpecFromFile(const std::filesystem::path& path) {
+  ReferenceSpecLoadResult res{};
+  std::ifstream in(path, std::ios::in | std::ios::binary);
+  if (!in.is_open()) {
+    res.error_message = "Failed to open reference spec: " + path.string();
+    return res;
+  }
+  std::ostringstream buf;
+  buf << in.rdbuf();
+  res = LoadReferenceSpecFromString(buf.str());
+  if (res.ok) {
+    res.spec.source_path = path;
+  }
+  return res;
+}
+
+std::vector<PlaytestIssue> FrameQualityAnalyzer::DetectVisualAnomalies(
+    const FrameVisualMetrics& metrics, std::size_t step_index, std::uint64_t frame_index,
+    std::string_view screenshot_path, std::string_view diff_path,
+    const VisualAnalyzerThresholds& thresholds, bool check_frozen) {
+  std::vector<PlaytestIssue> issues;
+
+  if (metrics.width == 0U || metrics.height == 0U) {
+    return issues;
+  }
+
+  if (metrics.non_black_ratio < thresholds.black_screen_non_black_ratio) {
+    issues.push_back(PlaytestIssue{
+        .severity = IssueSeverity::kError,
+        .category = IssueCategory::kBlackScreen,
+        .step_index = step_index,
+        .frame_index = frame_index,
+        .screenshot_path = std::string(screenshot_path),
+        .diff_path = std::string(diff_path),
+        .metric_value = metrics.non_black_ratio,
+        .threshold = thresholds.black_screen_non_black_ratio,
+        .diagnosis = "Captured frame is effectively black (<0.5% non-black pixels)",
+        .suggested_subsystem = "xmetal-gpu-metal4 (eDRAM resolve / VdSwap / shader output)",
+    });
+  } else if (metrics.dominant_color_ratio >= thresholds.flat_solid_dominant_ratio &&
+             metrics.edge_energy <= thresholds.flat_solid_max_edge_energy) {
+    issues.push_back(PlaytestIssue{
+        .severity = IssueSeverity::kWarning,
+        .category = IssueCategory::kFlatSolidFrame,
+        .step_index = step_index,
+        .frame_index = frame_index,
+        .screenshot_path = std::string(screenshot_path),
+        .diff_path = std::string(diff_path),
+        .metric_value = metrics.dominant_color_ratio,
+        .threshold = thresholds.flat_solid_dominant_ratio,
+        .diagnosis = "Captured frame is a flat solid color with near-zero edge energy "
+                     "(clear-only pass or missing geometry)",
+        .suggested_subsystem = "xmetal-gpu-metal4 (PM4 draws / vertex fetch / culling)",
+    });
+  }
+
+  if (metrics.magenta_missing_shader_ratio >= thresholds.max_magenta_ratio) {
+    issues.push_back(PlaytestIssue{
+        .severity = IssueSeverity::kError,
+        .category = IssueCategory::kMagentaErrorFill,
+        .step_index = step_index,
+        .frame_index = frame_index,
+        .screenshot_path = std::string(screenshot_path),
+        .diff_path = std::string(diff_path),
+        .metric_value = metrics.magenta_missing_shader_ratio,
+        .threshold = thresholds.max_magenta_ratio,
+        .diagnosis = "Significant hot-pink/magenta fill detected (uninitialized texture or "
+                     "fallback error shader)",
+        .suggested_subsystem = "xmetal-gpu-ucode / xmetal-gpu-metal4 (MSL4 shader or texture bind)",
+    });
+  }
+
+  if (metrics.tile_seam_score > thresholds.max_tile_seam_score) {
+    issues.push_back(PlaytestIssue{
+        .severity = IssueSeverity::kError,
+        .category = IssueCategory::kTileSeamCorruption,
+        .step_index = step_index,
+        .frame_index = frame_index,
+        .screenshot_path = std::string(screenshot_path),
+        .diff_path = std::string(diff_path),
+        .metric_value = metrics.tile_seam_score,
+        .threshold = thresholds.max_tile_seam_score,
+        .diagnosis = "Periodic discontinuity detected on Xenos 80x16 eDRAM or 32x32 texture tile "
+                     "boundaries",
+        .suggested_subsystem = "xmetal-gpu-metal4 (TextureCache untiling / eDRAM resolve stride)",
+    });
+  }
+
+  if (metrics.has_prev_comparison) {
+    if (check_frozen && metrics.frame_diff_mad <= thresholds.frozen_frame_max_mad &&
+        metrics.consecutive_ssim >= thresholds.frozen_frame_min_ssim) {
+      issues.push_back(PlaytestIssue{
+          .severity = IssueSeverity::kWarning,
+          .category = IssueCategory::kFrozenFrame,
+          .step_index = step_index,
+          .frame_index = frame_index,
+          .screenshot_path = std::string(screenshot_path),
+          .diff_path = std::string(diff_path),
+          .metric_value = metrics.frame_diff_mad,
+          .threshold = thresholds.frozen_frame_max_mad,
+          .diagnosis = "Consecutive captured frames are pixel-identical (possible frozen frame, "
+                       "stuck loading screen, or unresponsive menu)",
+          .suggested_subsystem = "xmetal-kernel / xmetal-hid (VBlank, sync, or input delivery)",
+      });
+    }
+    if (metrics.luma_delta_from_prev >= thresholds.flicker_min_luma_delta &&
+        metrics.consecutive_ssim <= thresholds.flicker_max_ssim) {
+      issues.push_back(PlaytestIssue{
+          .severity = IssueSeverity::kError,
+          .category = IssueCategory::kFlickerSpike,
+          .step_index = step_index,
+          .frame_index = frame_index,
+          .screenshot_path = std::string(screenshot_path),
+          .diff_path = std::string(diff_path),
+          .metric_value = metrics.luma_delta_from_prev,
+          .threshold = thresholds.flicker_min_luma_delta,
+          .diagnosis = "Severe frame-to-frame luminance spike detected (strobing, missing "
+                       "barrier, or double-buffer race)",
+          .suggested_subsystem = "xmetal-gpu-metal4 (MTL4VisibilityOptions barriers / eDRAM)",
+      });
+    }
+  }
+
+  if (metrics.has_golden_comparison && thresholds.default_min_golden_ssim > 0.0 &&
+      metrics.golden_ssim < thresholds.default_min_golden_ssim) {
+    issues.push_back(PlaytestIssue{
+        .severity = IssueSeverity::kError,
+        .category = IssueCategory::kGoldenSsimRegression,
+        .step_index = step_index,
+        .frame_index = frame_index,
+        .screenshot_path = std::string(screenshot_path),
+        .diff_path = std::string(diff_path),
+        .metric_value = metrics.golden_ssim,
+        .threshold = thresholds.default_min_golden_ssim,
+        .diagnosis = "Frame SSIM regressed below golden reference threshold",
+        .suggested_subsystem = "xmetal-gpu-metal4 (inspect diff heatmap)",
+    });
+  }
+
+  if (metrics.has_golden_comparison && thresholds.min_ref_structural_ssim > 0.0 &&
+      metrics.ref_structural_ssim < thresholds.min_ref_structural_ssim) {
+    issues.push_back(PlaytestIssue{
+        .severity = IssueSeverity::kError,
+        .category = IssueCategory::kGoldenSsimRegression,
+        .step_index = step_index,
+        .frame_index = frame_index,
+        .screenshot_path = std::string(screenshot_path),
+        .diff_path = std::string(diff_path),
+        .metric_value = metrics.ref_structural_ssim,
+        .threshold = thresholds.min_ref_structural_ssim,
+        .diagnosis = "Downsampled structural luma SSIM regressed below real-hardware reference "
+                     "threshold (geometry, lighting, or layout mismatch)",
+        .suggested_subsystem = "xmetal-gpu-metal4 (geometry / lighting / layout)",
+    });
+  }
+
+  if (metrics.has_golden_comparison && thresholds.max_ref_color_hist_distance < 1.0 &&
+      metrics.ref_color_hist_distance > thresholds.max_ref_color_hist_distance) {
+    issues.push_back(PlaytestIssue{
+        .severity = IssueSeverity::kError,
+        .category = IssueCategory::kGoldenSsimRegression,
+        .step_index = step_index,
+        .frame_index = frame_index,
+        .screenshot_path = std::string(screenshot_path),
+        .diff_path = std::string(diff_path),
+        .metric_value = metrics.ref_color_hist_distance,
+        .threshold = thresholds.max_ref_color_hist_distance,
+        .diagnosis = "Perceptual HSV/RGB color-histogram distance exceeded real-hardware "
+                     "reference threshold (gamma/PWL, 7e3 HDR, or channel-swap bug)",
+        .suggested_subsystem = "xmetal-gpu-metal4 (PWL gamma / 7e3 / channel swizzle)",
+    });
+  }
+
+  return issues;
+}
+
+// ============================================================================
+// Performance Statistics & Harness Entrypoints
+// ============================================================================
+
+PlaytestPerfSummary ComputePerfSummary(std::span<const double> frame_times_ms, double peak_rss_mib,
+                                       double final_rss_mib) {
+  PlaytestPerfSummary summary{};
+  summary.peak_rss_mib = peak_rss_mib;
+  summary.final_rss_mib = final_rss_mib;
+  if (frame_times_ms.empty()) {
+    return summary;
+  }
+
+  std::vector<double> sorted;
+  sorted.reserve(frame_times_ms.size());
+  double sum_ms = 0.0;
+  for (const double dt : frame_times_ms) {
+    const double clamped = std::max(0.0, dt);
+    sorted.push_back(clamped);
+    sum_ms += clamped;
+    if (clamped > 16.7) {
+      ++summary.stutters_gt_16_7ms;
+    }
+    if (clamped > 33.3) {
+      ++summary.stutters_gt_33_3ms;
+    }
+    if (clamped > 100.0) {
+      ++summary.hitches_gt_100ms;
+    }
+  }
+  std::ranges::sort(sorted);
+
+  summary.sample_count = sorted.size();
+  summary.avg_ms = sum_ms / static_cast<double>(sorted.size());
+  summary.p50_ms = PercentileSorted(sorted, 0.50);
+  summary.p95_ms = PercentileSorted(sorted, 0.95);
+  summary.p99_ms = PercentileSorted(sorted, 0.99);
+  summary.max_ms = sorted.back();
+  summary.avg_fps = (summary.avg_ms > 1e-6) ? (1000.0 / summary.avg_ms) : 0.0;
+  return summary;
+}
+
+PlaytestReport PlaytestHarness::RunTitle(const std::filesystem::path& title_path,
+                                         const EmulatorConfig& emu_config,
+                                         const PlaytestScript& script,
+                                         const PlaytestRunConfig& run_config) {
+  PlaytestLaunchTarget target{};
+  target.is_buffer = false;
+  target.title_path = title_path;
+  return ExecutePlaytestSession(target, emu_config, script, run_config);
+}
+
+PlaytestReport PlaytestHarness::RunXexBuffer(std::string_view module_name,
+                                             std::span<const std::byte> xex_bytes,
+                                             const EmulatorConfig& emu_config,
+                                             const PlaytestScript& script,
+                                             const PlaytestRunConfig& run_config) {
+  PlaytestLaunchTarget target{};
+  target.is_buffer = true;
+  target.module_name = std::string(module_name);
+  target.xex_bytes = xex_bytes;
+  return ExecutePlaytestSession(target, emu_config, script, run_config);
+}
+
+std::string PlaytestHarness::SerializeReportJson(const PlaytestReport& report) {
+  std::ostringstream os;
+  os << std::fixed << std::setprecision(4);
+  os << "{\n"
+     << R"(  "ok": )" << (report.ok ? "true" : "false") << ",\n"
+     << R"(  "passed": )" << (report.passed ? "true" : "false") << ",\n"
+     << R"(  "script_name": ")" << JsonEscape(report.script_name) << "\",\n"
+     << R"(  "title_path": ")" << JsonEscape(report.title_path) << "\",\n"
+     << R"(  "title_id": ")" << TitleProfile::FormatTitleId(report.title_id) << "\",\n"
+     << R"(  "media_id": ")" << TitleProfile::FormatTitleId(report.media_id) << "\",\n"
+     << R"(  "output_dir": ")" << JsonEscape(report.output_dir) << "\",\n"
+     << R"(  "gputrace_path": ")" << JsonEscape(report.gputrace_path) << "\",\n"
+     << R"(  "elapsed_ms": )" << std::setprecision(2) << report.elapsed_ms << ",\n"
+     << R"(  "error_count": )" << report.error_count << ",\n"
+     << R"(  "warning_count": )" << report.warning_count << ",\n"
+     << R"(  "info_count": )" << report.info_count << ",\n"
+     << R"(  "summary": ")" << JsonEscape(report.summary) << "\",\n"
+     << "  \"boot\": {\n"
+     << R"(    "ok": )" << (report.boot.ok ? "true" : "false") << ",\n"
+     << R"(    "crashed": )" << (report.boot.crashed ? "true" : "false") << ",\n"
+     << R"(    "package_format": ")" << JsonEscape(report.boot.package_format) << "\",\n"
+     << R"(    "threads_created": )" << report.boot.threads_created << ",\n"
+     << R"(    "max_concurrent_threads": )" << report.boot.max_concurrent_threads << ",\n"
+     << R"(    "compiled_functions": )" << report.boot.compiled_functions << ",\n"
+     << R"(    "hle_calls_total": )" << report.boot.hle_calls_total << ",\n"
+     << R"(    "swaps": )" << report.boot.swaps << ",\n"
+     << R"(    "vblanks": )" << report.boot.vblanks << ",\n"
+     << R"(    "audio_frames": )" << report.boot.audio_frames << ",\n"
+     << R"(    "stop_reason": ")" << JsonEscape(report.boot.stop_reason) << "\",\n"
+     << R"(    "unimplemented_ordinals_unique": )" << report.boot.unimplemented_ordinals.size()
+     << "\n"
+     << "  },\n"
+     << "  \"gpu\": {\n"
+     << R"(    "backend": ")" << JsonEscape(report.gpu.backend_name) << "\",\n"
+     << R"(    "draws_executed": )" << report.gpu.draws_executed << ",\n"
+     << R"(    "resolves_executed": )" << report.gpu.resolves_executed << ",\n"
+     << R"(    "swaps_committed": )" << report.gpu.swaps_committed << ",\n"
+     << R"(    "tier_a_passes": )" << report.gpu.tier_a_passes << ",\n"
+     << R"(    "tier_b_passes": )" << report.gpu.tier_b_passes << ",\n"
+     << R"(    "tier_escalations": )" << report.gpu.tier_escalations << ",\n"
+     << R"(    "memexport_draws": )" << report.gpu.memexport_draws << ",\n"
+     << R"(    "pipeline_compiles": )" << report.gpu.pipeline_compiles << ",\n"
+     << R"(    "shader_compiles": )" << report.gpu.shader_compiles << "\n"
+     << "  },\n"
+     << "  \"audio\": {\n"
+     << R"(    "latency_ms": )" << std::setprecision(3) << report.telemetry.audio_latency_ms
+     << ",\n"
+     << R"(    "underruns": )" << report.telemetry.audio_underruns << ",\n"
+     << R"(    "overruns": )" << report.telemetry.audio_overruns << ",\n"
+     << R"(    "frames_rendered": )" << report.telemetry.audio_frames_rendered << ",\n"
+     << R"(    "xma_contexts_active": )" << report.telemetry.xma_contexts_active << "\n"
+     << "  },\n"
+     << "  \"perf\": {\n"
+     << R"(    "sample_count": )" << report.perf.sample_count << ",\n"
+     << R"(    "avg_ms": )" << std::setprecision(3) << report.perf.avg_ms << ",\n"
+     << R"(    "p50_ms": )" << report.perf.p50_ms << ",\n"
+     << R"(    "p95_ms": )" << report.perf.p95_ms << ",\n"
+     << R"(    "p99_ms": )" << report.perf.p99_ms << ",\n"
+     << R"(    "max_ms": )" << report.perf.max_ms << ",\n"
+     << R"(    "avg_fps": )" << std::setprecision(2) << report.perf.avg_fps << ",\n"
+     << R"(    "stutters_gt_16_7ms": )" << report.perf.stutters_gt_16_7ms << ",\n"
+     << R"(    "stutters_gt_33_3ms": )" << report.perf.stutters_gt_33_3ms << ",\n"
+     << R"(    "hitches_gt_100ms": )" << report.perf.hitches_gt_100ms << ",\n"
+     << R"(    "peak_rss_mib": )" << report.perf.peak_rss_mib << ",\n"
+     << R"(    "final_rss_mib": )" << report.perf.final_rss_mib << "\n"
+     << "  },\n"
+     << "  \"steps\": [\n";
+
+  for (std::size_t i = 0U; i < report.steps.size(); ++i) {
+    const auto& s = report.steps[i];
+    os << "    {\n"
+       << R"(      "step_index": )" << s.step_index << ",\n"
+       << R"(      "action": ")" << ToString(s.action) << "\",\n"
+       << R"(      "label": ")" << JsonEscape(s.label) << "\",\n"
+       << R"(      "passed": )" << (s.passed ? "true" : "false") << ",\n"
+       << R"(      "started_ms": )" << std::setprecision(2) << s.started_ms << ",\n"
+       << R"(      "duration_ms": )" << s.duration_ms << ",\n"
+       << R"(      "swaps_at_start": )" << s.swaps_at_start << ",\n"
+       << R"(      "swaps_at_end": )" << s.swaps_at_end << ",\n"
+       << R"(      "detail": ")" << JsonEscape(s.detail) << "\"\n"
+       << "    }" << ((i + 1U < report.steps.size()) ? "," : "") << "\n";
+  }
+
+  os << "  ],\n"
+     << "  \"frames\": [\n";
+  for (std::size_t i = 0U; i < report.frames.size(); ++i) {
+    const auto& f = report.frames[i];
+    const auto& m = f.metrics;
+    os << "    {\n"
+       << R"(      "capture_index": )" << f.capture_index << ",\n"
+       << R"(      "swap_count": )" << f.swap_count << ",\n"
+       << R"(      "step_index": )" << f.step_index << ",\n"
+       << R"(      "label": ")" << JsonEscape(f.label) << "\",\n"
+       << R"(      "source": ")" << JsonEscape(f.source) << "\",\n"
+       << R"(      "screenshot_path": ")" << JsonEscape(f.screenshot_path) << "\",\n"
+       << R"(      "diff_path": ")" << JsonEscape(f.diff_path) << "\",\n"
+       << R"(      "timestamp_ms": )" << std::setprecision(2) << f.timestamp_ms << ",\n"
+       << "      \"metrics\": {\n"
+       << R"(        "width": )" << m.width << ",\n"
+       << R"(        "height": )" << m.height << ",\n"
+       << R"(        "non_black_ratio": )" << std::setprecision(5) << m.non_black_ratio << ",\n"
+       << R"(        "mean_luma": )" << m.mean_luma << ",\n"
+       << R"(        "luma_stddev": )" << m.luma_stddev << ",\n"
+       << R"(        "dominant_color_ratio": )" << m.dominant_color_ratio << ",\n"
+       << R"(        "unique_quantized_colors": )" << m.unique_quantized_colors << ",\n"
+       << R"(        "edge_energy": )" << m.edge_energy << ",\n"
+       << R"(        "magenta_missing_shader_ratio": )" << m.magenta_missing_shader_ratio << ",\n"
+       << R"(        "tile_seam_score": )" << m.tile_seam_score << ",\n"
+       << R"(        "has_prev_comparison": )" << (m.has_prev_comparison ? "true" : "false")
+       << ",\n"
+       << R"(        "frame_diff_mad": )" << m.frame_diff_mad << ",\n"
+       << R"(        "consecutive_ssim": )" << m.consecutive_ssim << ",\n"
+       << R"(        "luma_delta_from_prev": )" << m.luma_delta_from_prev << ",\n"
+       << R"(        "has_golden_comparison": )" << (m.has_golden_comparison ? "true" : "false")
+       << ",\n"
+       << R"(        "golden_file": ")" << JsonEscape(m.golden_file) << "\",\n"
+       << R"(        "golden_ssim": )" << m.golden_ssim << ",\n"
+       << R"(        "golden_psnr_db": )" << std::setprecision(2) << m.golden_psnr_db << ",\n"
+       << R"(        "ref_color_hist_distance": )" << std::setprecision(5)
+       << m.ref_color_hist_distance << ",\n"
+       << R"(        "ref_structural_ssim": )" << m.ref_structural_ssim << ",\n"
+       << R"(        "max_abs_channel_error": )"
+       << static_cast<std::uint32_t>(m.max_abs_channel_error) << ",\n"
+       << R"(        "mismatched_pixel_ratio": )" << std::setprecision(5)
+       << m.mismatched_pixel_ratio << "\n"
+       << "      }\n"
+       << "    }" << ((i + 1U < report.frames.size()) ? "," : "") << "\n";
+  }
+
+  os << "  ],\n"
+     << "  \"issues\": [\n";
+  for (std::size_t i = 0U; i < report.issues.size(); ++i) {
+    const auto& iss = report.issues[i];
+    os << "    {\n"
+       << R"(      "severity": ")" << ToString(iss.severity) << "\",\n"
+       << R"(      "category": ")" << ToString(iss.category) << "\",\n"
+       << R"(      "step_index": )" << iss.step_index << ",\n"
+       << R"(      "frame_index": )" << iss.frame_index << ",\n"
+       << R"(      "screenshot_path": ")" << JsonEscape(iss.screenshot_path) << "\",\n"
+       << R"(      "diff_path": ")" << JsonEscape(iss.diff_path) << "\",\n"
+       << R"(      "metric_value": )" << std::setprecision(5) << iss.metric_value << ",\n"
+       << R"(      "threshold": )" << iss.threshold << ",\n"
+       << R"(      "diagnosis": ")" << JsonEscape(iss.diagnosis) << "\",\n"
+       << R"(      "suggested_subsystem": ")" << JsonEscape(iss.suggested_subsystem) << "\"\n"
+       << "    }" << ((i + 1U < report.issues.size()) ? "," : "") << "\n";
+  }
+  os << "  ]\n"
+     << "}\n";
+  return os.str();
+}
+
+bool PlaytestHarness::WriteReportJson(const PlaytestReport& report,
+                                      const std::filesystem::path& path) {
+  std::error_code ec;
+  if (path.has_parent_path()) {
+    fs::create_directories(path.parent_path(), ec);
+    if (ec) {
+      return false;
+    }
+  }
+  std::ofstream out(path, std::ios::out | std::ios::binary | std::ios::trunc);
+  if (!out.is_open()) {
+    return false;
+  }
+  const std::string json = SerializeReportJson(report);
+  out.write(json.data(), static_cast<std::streamsize>(json.size()));
+  return out.good();
+}
+
+}  // namespace xmetal::runtime

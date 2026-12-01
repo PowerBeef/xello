@@ -1,0 +1,103 @@
+# Copyright (c) 2026 X-Metal Contributors
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Real Xbox 360 Hardware Graphics Reference Manifest for Forza Motorsport 4 (ForzaTech Engine).
+# Strictly clean-room metadata + verified real Xbox 360 sources (Xbox 360 exclusive; excludes Xenia).
+# Local reference keyframes extracted by developers live ONLY under:
+#   .local-baselines/playtest/4D530910/reference/<checkpoint_id>.png  (strictly .gitignore'd)
+
+[title]
+title_id = "4D530910"
+name = "Forza Motorsport 4"
+engine = "ForzaTech"
+publisher = "Microsoft Studios"
+release_year = 2011
+
+[hardware_spec]
+native_width = 1280
+native_height = 720
+aa_mode = "Dynamic MSAA: 2x MSAA in multi-car races, 4x MSAA in time-trial / solo / Autovista showroom modes"
+target_fps = 60
+vsync_behavior = "Tightly locked 60 fps v-synced gameplay with zero screen tearing; rear-view mirror and dynamic environment cube-map reflections decouple to 30 Hz under heavy load to protect the 60 Hz simulation loop"
+hdr_edram_notes = """ForzaTech Engine (Turn 10 Studios) on ATI Xenos 10 MiB eDRAM:
+- Native 1280x720 with hardware 2x/4x MSAA directly inside 10 MiB eDRAM and 7e3 FP10 HDR Image-Based Lighting (IBL) resolves.
+- Relies on GPU-to-CPU resolved thumbnail, livery/vinyl baking, and dynamic environment cube-map reflection readbacks (gpu.readback_mode = "auto") plus eDRAM tile aliasing (gpu.edram_mode = "auto").
+- Uses GPU memexport for car geometry/particle/skidmark streams and 60 Hz locked racing physics.
+- 2-disc retail release: Disc 1 (Play Disc) + Disc 2 (Car & Track Content Install Disc)."""
+
+[perceptual_thresholds]
+min_structural_ssim = 0.75
+max_color_hist_distance = 0.22
+max_tile_seam_score = 1.20
+max_fps_drop_pct = 10.0
+allow_dynamic_sky_particles = true
+
+[[sources]]
+kind = "hardware_longplay"
+url = "https://www.speedrun.com/forza_motorsport_4"
+channel_or_site = "Speedrun.com (Xbox 360 Exclusive)"
+verified_hardware = "Xbox 360"
+notes = "Forza Motorsport 4 is an Xbox 360 hardware exclusive (never released on PC, Xbox One, or Series X|S). Verified console runs provide authentic 60 fps real-hardware HDMI captures. (Additional verified YouTube real-hardware series discovered via search: RacingGameArchive 'Playthrough [360] Forza Motorsport 4 - Part 1 of 4'; strictly exclude Xenia emulator uploads.)"
+
+[[sources]]
+kind = "hardware_longplay"
+url = "https://www.trueachievements.com/n10058/forza-motorsport-4-screenshots"
+channel_or_site = "TrueAchievements (Xbox 360)"
+verified_hardware = "Xbox 360"
+notes = "Original Xbox 360 capture gallery documenting Bernese Alps sunlight/snow contrast, multi-layer car paint specular reflections, Autovista showroom detail, and native 720p racing HUD."
+
+[[sources]]
+kind = "hardware_longplay"
+url = "https://www.trueachievements.com/game/Forza-Motorsport-4/walkthrough"
+channel_or_site = "TrueAchievements (Xbox 360 Walkthrough)"
+verified_hardware = "Xbox 360"
+notes = "Retail Xbox 360 progression guide detailing the mandatory opening Bernese Alps Ferrari 458 Italia intro race, Season Play / World Tour flow, and garage menus."
+
+[[sources]]
+kind = "technical_analysis"
+url = "https://www.digitalfoundry.net/1/tech-analysis-forza-motorsport-4"
+channel_or_site = "Digital Foundry"
+verified_hardware = "Xbox 360"
+notes = "Primary Digital Foundry technical breakdown confirming native 1280x720, dynamic 2x MSAA (races) / 4x MSAA (time-trial & showroom), locked 60 fps v-synced simulation, and decoupled 30 Hz mirror/reflection refreshes."
+
+[[sources]]
+kind = "technical_analysis"
+url = "https://www.eurogamer.net/articles/digitalfoundry-tech-analysis-forza-motorsport-4"
+channel_or_site = "Digital Foundry / Eurogamer"
+verified_hardware = "Xbox 360"
+notes = "Eurogamer publication of Digital Foundry's ForzaTech Xbox 360 eDRAM, Image-Based Lighting (IBL), Autovista sub-6-inch geometry fidelity, and 60 Hz performance analysis."
+
+[[checkpoints]]
+id = "title_screen"
+expected_menu_inputs = "Boot Disc 1 -> wait past Turn 10 / Microsoft Studios / Top Gear intro logos (~15s) -> settle on Press Start attract screen"
+local_reference_png = ".local-baselines/playtest/4D530910/reference/title_screen.png"
+visual_expectations = "Bright, clean studio-lit Ferrari 458 Italia (or rotating hero vehicle) in minimalist white/cool-grey Top Gear / ForzaTech homespace, razor-sharp 4x MSAA bodywork silhouettes, accurate clear-coat specular reflection highlights, crisp crimson-and-white 'FORZA MOTORSPORT 4' logo, and 'PRESS START' prompt."
+known_emulation_glitches_to_watch = "Missing or pitch-black car clear-coat reflections from broken dynamic cube-map readbacks, washed-out blown-out white homespace floor due to 7e3 HDR/PWL gamma error, blocky square shadow artifacts under chassis, or XMA2 engine/music audio stutter."
+
+[[checkpoints]]
+id = "main_menu"
+expected_menu_inputs = "Press START -> confirm storage/profile (A) -> complete or exit opening demo race -> settle on Forza 4 Home / Career Hub"
+local_reference_png = ".local-baselines/playtest/4D530910/reference/main_menu.png"
+visual_expectations = "Live 3D homespace vehicle turntable with 4x MSAA, crisp white minimalist tile navigation bar ('PLAY CAREER', 'COMMUNITY', 'AUTOVISTA', 'MY PROFILE'), properly rendered car thumbnail previews (generated via GPU-to-CPU readback), and clean reflections across windshield glass."
+known_emulation_glitches_to_watch = "Blank black or corrupted rainbow car preview thumbnails (GPU-to-CPU resolve readback failure), dark/corrupted windshield tint anomalies, missing baked vinyl/livery decals on hood/doors, or 80x16 eDRAM tile seams across bright studio sky gradients."
+
+[[checkpoints]]
+id = "opening_scene"
+expected_menu_inputs = "New profile first boot -> after Jeremy Clarkson intro -> launch directly into Bernese Alps opening showcase race (Ferrari 458 Italia)"
+local_reference_png = ".local-baselines/playtest/4D530910/reference/opening_scene.png"
+visual_expectations = "Vivid snow-capped Bernese Alps peaks under crisp cerulean sky, high-contrast alpine sunlight casting clean ground shadows across asphalt and wooden bridge railings, gleaming red Ferrari 458 Italia paint with real-time alpine sky/mountain reflections, and smooth 60 fps rolling start."
+known_emulation_glitches_to_watch = "Infamous Forza Motorsport 4 square/blocky shadow map boxes projecting onto car roof, hood, and asphalt; flickering mountain geometry or distance fog clipping; missing car paint IBL reflections; or severe frame-pacing stutter breaking the 60 Hz loop."
+
+[[checkpoints]]
+id = "early_gameplay"
+expected_menu_inputs = "Hold RT (throttle 0.85) + gentle LS steering along Bernese Alps opening straight and sweeping corner for 3-5 seconds"
+local_reference_png = ".local-baselines/playtest/4D530910/reference/early_gameplay.png"
+visual_expectations = "Crisp 720p racing HUD anchored cleanly: top-left lap/position/split time, bottom-left translucent mini-map track spline, bottom-right analog tachometer & digital gear/speed readout, clean 2x MSAA trackside guardrails, subtle speed motion blur without smearing HUD text, and solid 60 fps."
+known_emulation_glitches_to_watch = "Distorted or smeared high-speed motion/detail blur obscuring the road ahead, missing rear-view mirror reflection image in cockpit/bumper cams, corrupted skidmarks or tire smoke alpha sorting, HUD font corruption, or XMA2 engine RPM pitch glitching."
+
+[[checkpoints]]
+id = "heavy_lighting_stress"
+expected_menu_inputs = "Drive through sunlit Bernese Alps stone tunnel exit or multi-car pack corner with brake lights and lens flare -> pan RS slightly around chassis"
+local_reference_png = ".local-baselines/playtest/4D530910/reference/heavy_lighting_stress.png"
+visual_expectations = "Smooth 7e3 HDR eye-adaptation exposure transition exiting tunnel into bright alpine snow glare, crimson LED tail-light bloom halos without square clipping, clean reflections of rival cars/sky across metallic bodywork and windows, and locked 60 fps frame pacing."
+known_emulation_glitches_to_watch = "Blinding permanent whiteout or pitch-black exposure lock during tunnel exit (broken luminance histogram / readback resolve), NaN black boxes on specular sun glint or brake-light bloom, severe shadow map acne across multi-car packs, or eDRAM resolve stride tearing."
