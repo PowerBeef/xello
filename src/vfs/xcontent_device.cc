@@ -140,11 +140,14 @@ class SvodEntry final : public VfsEntry {
     if (HasWriteAccess(access)) {
       return VfsStatus::kReadOnly;
     }
+    const LockedVfsDevice dev_lock = LockDevice();
+    if (!dev_lock) {
+      return VfsStatus::kNotMounted;
+    }
     if (out_file != nullptr) {
-      std::shared_ptr<VfsDevice> dev_owner =
-          (svod_device_ != nullptr) ? svod_device_->shared_self() : std::shared_ptr<VfsDevice>{};
-      *out_file = std::make_unique<SvodFile>(std::move(dev_owner), svod_device_, shared_self(),
-                                             this, logical_offset_, size(), access);
+      auto* svod_dev = static_cast<const XContentContainerDevice*>(dev_lock.raw);
+      *out_file = std::make_unique<SvodFile>(dev_lock.owner, svod_dev, shared_self(), this,
+                                             logical_offset_, size(), access);
     }
     return VfsStatus::kSuccess;
   }

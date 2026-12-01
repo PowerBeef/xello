@@ -8,6 +8,11 @@
 
 #ifdef __cplusplus
 extern "C" {
+// Give C bridge enums a fixed uint32_t underlying type in C++ so -fsanitize=enum
+// permits explicit out-of-range boundary guard tests while keeping C/Swift ABI identical.
+#define XELLO_ENUM_U32 : uint32_t
+#else
+#define XELLO_ENUM_U32
 #endif
 
 typedef struct XelloEngine XelloEngine;
@@ -29,7 +34,7 @@ typedef struct XelloHostTelemetry {
   char cpu_brand[128];
 } XelloHostTelemetry;
 
-typedef enum XelloGuideButtonAction {
+typedef enum XelloGuideButtonAction XELLO_ENUM_U32 {
   XELLO_GUIDE_BUTTON_ACTION_UNKNOWN = 0,
   XELLO_GUIDE_BUTTON_ACTION_SYSTEM_DEFAULT = 1,
   XELLO_GUIDE_BUTTON_ACTION_DEFER_TO_APP = 2,
@@ -88,7 +93,7 @@ typedef struct XelloControllerInfo {
 
 typedef void (*XelloGuideButtonCallback)(uint32_t user_index, uint8_t pressed, void* user_data);
 
-typedef enum XelloUpscalerMode {
+typedef enum XelloUpscalerMode XELLO_ENUM_U32 {
   XELLO_UPSCALER_MODE_NONE = 0,
   XELLO_UPSCALER_MODE_SPATIAL = 1,
   XELLO_UPSCALER_MODE_TEMPORAL = 2,
@@ -131,7 +136,7 @@ typedef struct XelloPerformanceTelemetry {
   uint8_t reserved[6];
 } XelloPerformanceTelemetry;
 
-typedef enum XelloSessionState {
+typedef enum XelloSessionState XELLO_ENUM_U32 {
   XELLO_SESSION_IDLE = 0,
   XELLO_SESSION_LOADING = 1,
   XELLO_SESSION_RUNNING = 2,
@@ -140,20 +145,20 @@ typedef enum XelloSessionState {
   XELLO_SESSION_STOPPING = 5,
 } XelloSessionState;
 
-typedef enum XelloEdramMode {
+typedef enum XelloEdramMode XELLO_ENUM_U32 {
   XELLO_EDRAM_MODE_AUTO = 0,
   XELLO_EDRAM_MODE_TIER_A = 1,
   XELLO_EDRAM_MODE_TIER_B = 2,
 } XelloEdramMode;
 
-typedef enum XelloReadbackMode {
+typedef enum XelloReadbackMode XELLO_ENUM_U32 {
   XELLO_READBACK_MODE_AUTO = 0,
   XELLO_READBACK_MODE_NONE = 1,
   XELLO_READBACK_MODE_FAST = 2,
   XELLO_READBACK_MODE_FULL = 3,
 } XelloReadbackMode;
 
-typedef enum XelloCVarSource {
+typedef enum XelloCVarSource XELLO_ENUM_U32 {
   XELLO_CVAR_SOURCE_GLOBAL_CONFIG = 1,
   XELLO_CVAR_SOURCE_RUNTIME_OVERRIDE = 5,
 } XelloCVarSource;
@@ -210,6 +215,8 @@ typedef struct XelloRuntimeSnapshot {
 } XelloRuntimeSnapshot;
 
 typedef void (*XelloStateChangeCallback)(XelloSessionState new_state, void* user_data);
+
+#undef XELLO_ENUM_U32
 
 #ifdef __cplusplus
 }

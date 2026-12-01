@@ -272,19 +272,19 @@ final class EmulatorSession {
 
     _ = box.withHandle { $0.registerCallbacks(bridge: box.callbackBridge) }
     applyPreferencesToEngine()
-    refreshTelemetry()
   }
 
   func applyPreferencesToEngine() {
+    let isRuntime = sessionState.isActive
     engineBox?.withHandle { handle in
       handle.setUpscalerMode(preferences.upscalerMode)
       handle.setFrameInterpolation(preferences.frameInterpolationEnabled)
       handle.setHdrEdr(preferences.hdrEdrEnabled)
       handle.setTargetFps(preferences.targetFps.rawValue)
       handle.setResolutionScale(preferences.resolutionScale)
-      handle.setEdramMode(preferences.edramMode)
-      handle.setReadbackMode(preferences.readbackMode)
-      handle.setLicenseMask(preferences.licenseMask.rawValue)
+      handle.setEdramMode(preferences.edramMode, isRuntimeOverride: isRuntime)
+      handle.setReadbackMode(preferences.readbackMode, isRuntimeOverride: isRuntime)
+      handle.setLicenseMask(preferences.licenseMask.rawValue, isRuntimeOverride: isRuntime)
       handle.setAudioForceStereo(preferences.audioForceStereo)
       handle.setAudioMuted(preferences.audioMuted)
       handle.setRumbleEnabled(preferences.rumbleEnabled)
@@ -332,12 +332,19 @@ extension EmulatorSession {
 
     sessionGeneration &+= 1
     let gen = sessionGeneration
-    // CRIT-4: Pass resolved TitleID so user TOML overrides take priority over bundled profiles!
-    let profilesDir = resolveEffectiveProfilesDirectory(forTitleID: titleID)
     let patchesDir = bundledPatchesDir
 
     lifecycleTask?.cancel()
     lifecycleTask = Task { [weak self] in
+      guard let self else { return }
+      let profilesDir = await self.resolveLaunchProfilesDirectory(
+        path: path,
+        initialTitleID: titleID,
+        fallbackTitle: fallbackTitle,
+        expectedGeneration: gen
+      )
+      guard self.sessionGeneration == gen else { return }
+
       let started =
         await box.runLifecycle { handle in
           if let xexRelativePath, !xexRelativePath.isEmpty {
@@ -355,7 +362,7 @@ extension EmulatorSession {
           )
         } ?? false
 
-      guard let self, self.sessionGeneration == gen else { return }
+      guard self.sessionGeneration == gen else { return }
       self.completeLaunchAttempt(started: started, path: path)
     }
   }
@@ -472,9 +479,14 @@ extension EmulatorSession {
     sessionGeneration &+= 1
 
     // CRIT-3: Detach CAMetalLayer strictly on @MainActor BEFORE offloading session_thread.join().
+    // BUG-15: Return live runtime overrides back to global config so subsequent titles respect
+    // their per-title kProfileToml overrides cleanly.
     _ = engineBox?.withHandle { handle in
       handle.resetKeyboardState()
       handle.detachMetalLayer()
+      handle.setEdramMode(preferences.edramMode, isRuntimeOverride: false)
+      handle.setReadbackMode(preferences.readbackMode, isRuntimeOverride: false)
+      handle.setLicenseMask(preferences.licenseMask.rawValue, isRuntimeOverride: false)
     }
     activeMetalLayer = nil
 

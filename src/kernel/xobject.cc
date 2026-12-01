@@ -277,9 +277,10 @@ std::uint32_t XObject::WaitMultipleLocked(std::unique_lock<std::mutex>& lock,
   bool entered_wait = false;
 
   while (true) {
-    // 1. Alertable wait: deliver queued APCs or return STATUS_ALERTED immediately.
+    // 1. Alertable wait: deliver queued APCs (unless disabled by KeEnterCriticalRegion) or
+    //    return STATUS_ALERTED immediately.
     if (alertable && current_thread != nullptr) {
-      if (current_thread->HasPendingApcsLocked()) {
+      if (!current_thread->AreApcsDisabled() && current_thread->HasPendingApcsLocked()) {
         reg.EndLocked();
         lock.unlock();
         (void)current_thread->DeliverPendingApcs();

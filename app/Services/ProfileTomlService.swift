@@ -12,8 +12,23 @@ nonisolated struct TomlValidationIssue: Error, LocalizedError, Equatable, Sendab
   }
 }
 
+nonisolated struct ProfileQuickOverrides: Equatable, Sendable {
+  var edramMode = "inherit"
+  var upscaler = "inherit"
+  var hdrEdr = true
+  var protectZero = true
+  var forceStereo = false
+}
+
 /// Client-side line-numbered TOML validator & profile reader/writer for the Per-Game Inspector.
 nonisolated enum ProfileTomlService {
+  private struct KeyUpdate {
+    let section: String
+    let key: String
+    let legacyKeys: [String]
+    let renderedValue: String?
+  }
+
   static func loadProfile(
     titleID: UInt32,
     userProfilesDir: String,
@@ -40,7 +55,7 @@ nonisolated enum ProfileTomlService {
 
       [cvars.gpu]
       edram_mode = "auto"
-      edr_enabled = true
+      hdr_edr = true
       """
     return (template, false)
   }
@@ -98,6 +113,97 @@ nonisolated enum ProfileTomlService {
       }
     }
     return nil
+  }
+
+  static func extractQuickOverrides(
+    from toml: String,
+    fallbackEdramMode: String = "inherit"
+  ) -> ProfileQuickOverrides {
+    var overrides = ProfileQuickOverrides(
+      edramMode: fallbackEdramMode.isEmpty ? "inherit" : fallbackEdramMode
+    )
+    let values = Self.parseSectionKeyValues(from: toml)
+
+    if let edram = values["cvars.gpu.edram_mode"] {
+      let unquoted = Self.unquoteStringValue(edram)
+      if ["auto", "tier_a", "tier_b"].contains(unquoted) {
+        overrides.edramMode = unquoted
+      }
+    }
+    let rawUpscaler = values["cvars.gpu.upscaler"] ?? values["cvars.gpu.metalfx_mode"]
+    if let rawUpscaler {
+      let unquoted = Self.unquoteStringValue(rawUpscaler)
+      if ["none", "spatial", "temporal"].contains(unquoted) {
+        overrides.upscaler = unquoted
+      }
+    }
+    let rawHdr = values["cvars.gpu.hdr_edr"] ?? values["cvars.gpu.edr_enabled"]
+    if let rawHdr, let parsed = Self.parseBoolValue(rawHdr) {
+      overrides.hdrEdr = parsed
+    }
+    if let rawProtect = values["cvars.memory.protect_zero"], let parsed = Self.parseBoolValue(rawProtect) {
+      overrides.protectZero = parsed
+    }
+    if let rawStereo = values["cvars.apu.force_stereo"], let parsed = Self.parseBoolValue(rawStereo) {
+      overrides.forceStereo = parsed
+    }
+    return overrides
+  }
+
+  /// Non-destructively merges Quick Override controls into an existing TOML document while
+  /// preserving all unrelated sections (`[multi_disc]`, `[engine]`, `[cvars.*]`), comments, and
+  /// custom keys, standardizing GPU keys onto canonical `upscaler` and `hdr_edr`.
+  static func mergingQuickOverrides(
+    _ overrides: ProfileQuickOverrides,
+    into existingToml: String,
+    titleName: String,
+    titleIDHex: String,
+    engineFamily: String = ""
+  ) -> String {
+    var lines = Self.seedBaseLines(
+      from: existingToml,
+      titleName: titleName,
+      titleIDHex: titleIDHex,
+      engineFamily: engineFamily
+    )
+
+    let updates: [KeyUpdate] = [
+      KeyUpdate(
+        section: "cvars.gpu",
+        key: "edram_mode",
+        legacyKeys: [],
+        renderedValue: overrides.edramMode == "inherit" ? nil : "\"\(overrides.edramMode)\""
+      ),
+      KeyUpdate(
+        section: "cvars.gpu",
+        key: "upscaler",
+        legacyKeys: ["metalfx_mode"],
+        renderedValue: overrides.upscaler == "inherit" ? nil : "\"\(overrides.upscaler)\""
+      ),
+      KeyUpdate(
+        section: "cvars.gpu",
+        key: "hdr_edr",
+        legacyKeys: ["edr_enabled"],
+        renderedValue: overrides.hdrEdr ? "true" : "false"
+      ),
+      KeyUpdate(
+        section: "cvars.memory",
+        key: "protect_zero",
+        legacyKeys: [],
+        renderedValue: overrides.protectZero ? "true" : "false"
+      ),
+      KeyUpdate(
+        section: "cvars.apu",
+        key: "force_stereo",
+        legacyKeys: [],
+        renderedValue: overrides.forceStereo ? "true" : "false"
+      ),
+    ]
+
+    for update in updates {
+      Self.applyKeyUpdate(update, to: &lines)
+    }
+    return lines.joined(separator: "\n")
   }
 
   static func validateSyntax(_ toml: String, expectedTitleID: UInt32) -> TomlValidationIssue? {
@@ -243,5 +349,238 @@ nonisolated enum ProfileTomlService {
       }
     }
     return false
+  }
+}
+
+nonisolated extension ProfileTomlService {
+  private static func seedBaseLines(
+    from existingToml: String,
+    titleName: String,
+    titleIDHex: String,
+    engineFamily: String
+  ) -> [String] {
+    let trimmed = existingToml.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !trimmed.isEmpty {
+      return existingToml.components(separatedBy: .newlines)
+    }
+    let escapedName = Self.escapeBasicString(titleName)
+    var lines = [
+      "# Per-TitleID CVar overrides for \(titleIDHex)",
+      "title_name = \"\(escapedName)\"",
+      "title_id = \"\(titleIDHex)\"",
+    ]
+    if !engineFamily.isEmpty {
+      lines.append("")
+      lines.append("[engine]")
+      lines.append("family = \"\(Self.escapeBasicString(engineFamily))\"")
+    }
+    return lines
+  }
+
+  private static func applyKeyUpdate(_ update: KeyUpdate, to lines: inout [String]) {
+    var currentSection = ""
+    var inMultiline = false
+    var sectionLastContentIdx: Int?
+    var matchingIndices: [Int] = []
+    let matchKeys = Set([update.key] + update.legacyKeys)
+
+    for (idx, rawLine) in lines.enumerated() {
+      let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+      if inMultiline {
+        Self.advanceMultilineState(trimmed: trimmed, inMultiline: &inMultiline)
+        if currentSection == update.section { sectionLastContentIdx = idx }
+        continue
+      }
+      if trimmed.isEmpty {
+        continue
+      }
+      if let header = Self.parseSectionHeader(trimmed) {
+        currentSection = header
+        if currentSection == update.section { sectionLastContentIdx = idx }
+        continue
+      }
+      if currentSection == update.section {
+        sectionLastContentIdx = idx
+      }
+      if trimmed.hasPrefix("#") {
+        continue
+      }
+      if let pair = Self.parseKeyValueAssignment(trimmed) {
+        Self.checkMultilineStart(value: pair.value, inMultiline: &inMultiline)
+        if currentSection == update.section, matchKeys.contains(pair.key) {
+          matchingIndices.append(idx)
+        }
+      }
+    }
+
+    Self.commitKeyUpdate(
+      update,
+      matchingIndices: matchingIndices,
+      sectionLastContentIdx: sectionLastContentIdx,
+      to: &lines
+    )
+  }
+
+  private static func commitKeyUpdate(
+    _ update: KeyUpdate,
+    matchingIndices: [Int],
+    sectionLastContentIdx: Int?,
+    to lines: inout [String]
+  ) {
+    guard let renderedValue = update.renderedValue else {
+      for idx in matchingIndices.reversed() {
+        lines.remove(at: idx)
+      }
+      return
+    }
+    let renderedLine = "\(update.key) = \(renderedValue)"
+    if let firstIdx = matchingIndices.first {
+      lines[firstIdx] = renderedLine
+      for dupIdx in matchingIndices.dropFirst().reversed() {
+        lines.remove(at: dupIdx)
+      }
+      return
+    }
+    if let insertAfter = sectionLastContentIdx {
+      lines.insert(renderedLine, at: insertAfter + 1)
+      return
+    }
+    if let last = lines.last, !last.trimmingCharacters(in: .whitespaces).isEmpty {
+      lines.append("")
+    }
+    lines.append("[\(update.section)]")
+    lines.append(renderedLine)
+  }
+
+  private static func parseSectionKeyValues(from toml: String) -> [String: String] {
+    var result: [String: String] = [:]
+    var currentSection = ""
+    var inMultiline = false
+
+    for rawLine in toml.components(separatedBy: .newlines) {
+      let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+      if inMultiline {
+        Self.advanceMultilineState(trimmed: trimmed, inMultiline: &inMultiline)
+        continue
+      }
+      if trimmed.isEmpty || trimmed.hasPrefix("#") {
+        continue
+      }
+      if let header = Self.parseSectionHeader(trimmed) {
+        currentSection = header
+        continue
+      }
+      if let pair = Self.parseKeyValueAssignment(trimmed) {
+        Self.checkMultilineStart(value: pair.value, inMultiline: &inMultiline)
+        let fullKey = currentSection.isEmpty ? pair.key : "\(currentSection).\(pair.key)"
+        result[fullKey] = Self.stripInlineComment(from: pair.value)
+      }
+    }
+    return result
+  }
+
+  private static func parseSectionHeader(_ trimmed: String) -> String? {
+    guard trimmed.hasPrefix("[") else { return nil }
+    let noComment = Self.stripInlineComment(from: trimmed)
+    guard noComment.hasPrefix("["), noComment.hasSuffix("]"), noComment.count >= 3 else {
+      return nil
+    }
+    if noComment.hasPrefix("[[") {
+      return noComment
+    }
+    return String(noComment.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
+  }
+
+  private static func parseKeyValueAssignment(_ trimmed: String) -> (key: String, value: String)? {
+    guard let eqIdx = trimmed.firstIndex(of: "=") else { return nil }
+    let key = trimmed[..<eqIdx].trimmingCharacters(in: .whitespaces)
+    let value = trimmed[trimmed.index(after: eqIdx)...].trimmingCharacters(in: .whitespaces)
+    guard !key.isEmpty, !value.isEmpty else { return nil }
+    return (key, value)
+  }
+
+  private static func checkMultilineStart(value: String, inMultiline: inout Bool) {
+    if value.hasPrefix("\"\"\"") {
+      if !value.dropFirst(3).contains("\"\"\"") {
+        inMultiline = true
+      }
+    } else if value.hasPrefix("'''") {
+      if !value.dropFirst(3).contains("'''") {
+        inMultiline = true
+      }
+    }
+  }
+
+  private static func advanceMultilineState(trimmed: String, inMultiline: inout Bool) {
+    if trimmed.contains("\"\"\"") || trimmed.contains("'''") {
+      inMultiline = false
+    }
+  }
+
+  private static func stripInlineComment(from raw: String) -> String {
+    var inDoubleQuote = false
+    var inSingleQuote = false
+    var escaped = false
+    var result = ""
+    for ch in raw {
+      if escaped {
+        result.append(ch)
+        escaped = false
+        continue
+      }
+      if inDoubleQuote {
+        result.append(ch)
+        if ch == "\\" {
+          escaped = true
+        } else if ch == "\"" {
+          inDoubleQuote = false
+        }
+        continue
+      }
+      if inSingleQuote {
+        result.append(ch)
+        if ch == "'" { inSingleQuote = false }
+        continue
+      }
+      if ch == "\"" {
+        inDoubleQuote = true
+        result.append(ch)
+      } else if ch == "'" {
+        inSingleQuote = true
+        result.append(ch)
+      } else if ch == "#" {
+        break
+      } else {
+        result.append(ch)
+      }
+    }
+    return result.trimmingCharacters(in: .whitespaces)
+  }
+
+  private static func unquoteStringValue(_ value: String) -> String {
+    let trimmed = value.trimmingCharacters(in: .whitespaces)
+    let isDoubleQuoted = trimmed.hasPrefix("\"") && trimmed.hasSuffix("\"")
+    let isSingleQuoted = trimmed.hasPrefix("'") && trimmed.hasSuffix("'")
+    if trimmed.count >= 2, isDoubleQuoted || isSingleQuoted {
+      return String(trimmed.dropFirst().dropLast())
+    }
+    return trimmed
+  }
+
+  private static func parseBoolValue(_ value: String) -> Bool? {
+    switch value.trimmingCharacters(in: .whitespaces).lowercased() {
+    case "true":
+      return true
+    case "false":
+      return false
+    default:
+      return nil
+    }
+  }
+
+  private static func escapeBasicString(_ value: String) -> String {
+    value
+      .replacingOccurrences(of: "\\", with: "\\\\")
+      .replacingOccurrences(of: "\"", with: "\\\"")
   }
 }

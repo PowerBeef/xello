@@ -11,10 +11,72 @@
 #include <chrono>
 #include <cinttypes>
 #include <cstdio>
+#include <utility>
+#include <vector>
 
 namespace xello::cpu::a64 {
 
+struct A64Backend::SmcListenerRegistry {
+  std::mutex mutex;
+  std::uint64_t next_handle = 1U;
+  std::unordered_map<SmcListenerHandle, SmcInvalidationListener> listeners;
+};
+
+A64Backend::SmcListenerGuard::SmcListenerGuard(std::weak_ptr<SmcListenerRegistry> registry,
+                                               SmcListenerHandle handle) noexcept
+    : registry_(std::move(registry)), handle_(handle) {}
+
+A64Backend::SmcListenerGuard::~SmcListenerGuard() {
+  Reset();
+}
+
+A64Backend::SmcListenerGuard::SmcListenerGuard(SmcListenerGuard&& other) noexcept
+    : registry_(std::move(other.registry_)), handle_(std::exchange(other.handle_, 0U)) {}
+
+A64Backend::SmcListenerGuard& A64Backend::SmcListenerGuard::operator=(
+    SmcListenerGuard&& other) noexcept {
+  if (this != &other) {
+    Reset();
+    registry_ = std::move(other.registry_);
+    handle_ = std::exchange(other.handle_, 0U);
+  }
+  return *this;
+}
+
+void A64Backend::SmcListenerGuard::Reset() noexcept {
+  const SmcListenerHandle h = std::exchange(handle_, 0U);
+  if (h == 0U) {
+    return;
+  }
+  if (const auto reg = registry_.lock()) {
+    std::scoped_lock lock(reg->mutex);
+    reg->listeners.erase(h);
+  }
+  registry_.reset();
+}
+
 namespace {
+
+struct ActiveResolveContext {
+  A64Backend* backend = nullptr;
+  std::uint32_t guest_addr = 0U;
+  std::uint64_t smc_generation = 0U;
+};
+
+thread_local ActiveResolveContext tls_active_resolve{};
+
+struct ScopedActiveResolveContext {
+  ActiveResolveContext prev{};
+  ScopedActiveResolveContext(A64Backend* backend, std::uint32_t guest_addr,
+                             std::uint64_t smc_generation) noexcept
+      : prev(tls_active_resolve) {
+    tls_active_resolve = ActiveResolveContext{
+        .backend = backend, .guest_addr = guest_addr, .smc_generation = smc_generation};
+  }
+  ~ScopedActiveResolveContext() noexcept { tls_active_resolve = prev; }
+  ScopedActiveResolveContext(const ScopedActiveResolveContext&) = delete;
+  ScopedActiveResolveContext& operator=(const ScopedActiveResolveContext&) = delete;
+};
 
 [[nodiscard]] std::uint64_t ComputeBlockHash(std::uint32_t guest_addr,
                                              std::span<const std::uint32_t> host_words) noexcept {
@@ -55,7 +117,7 @@ namespace {
 
 }  // namespace
 
-A64Backend::A64Backend() = default;
+A64Backend::A64Backend() : smc_listeners_(std::make_shared<SmcListenerRegistry>()) {}
 
 A64Backend::~A64Backend() {
   Shutdown();
@@ -139,6 +201,10 @@ void A64Backend::Shutdown() {
   if (!initialized_ && !code_cache_.IsInitialized()) {
     return;
   }
+  if (smc_listeners_ != nullptr) {
+    std::scoped_lock lock(smc_listeners_->mutex);
+    smc_listeners_->listeners.clear();
+  }
   exception_handler_.Uninstall();
   code_cache_.Shutdown();
   symbol_table_.Clear();
@@ -165,6 +231,10 @@ A64CompileResult A64Backend::CompileHIR(hir::HIRModule& module, std::uint32_t gu
   }
 
   const auto t_start = std::chrono::steady_clock::now();
+  const std::uint64_t expected_smc_gen =
+      (tls_active_resolve.backend == this && tls_active_resolve.guest_addr == guest_addr)
+          ? tls_active_resolve.smc_generation
+          : code_cache_.smc_generation();
 
   if (config_.run_hir_passes_if_needed && !module.HasRegisterAllocation()) {
     hir::CompilerOptions opts{};
@@ -203,7 +273,12 @@ A64CompileResult A64Backend::CompileHIR(hir::HIRModule& module, std::uint32_t gu
   const std::uint32_t guest_size =
       (module.GuestEndPc() > guest_start) ? (module.GuestEndPc() - guest_start) : 4U;
 
-  code_cache_.RegisterGuestEntry(guest_addr, guest_size, host_code, &memory_->shadow_page_table());
+  // Atomically verify smc_generation() has not advanced before publishing (BUG-04).
+  if (!code_cache_.TryRegisterGuestEntry(guest_addr, guest_size, host_code, expected_smc_gen,
+                                         &memory_->shadow_page_table())) {
+    result.error = "Discarded stale compilation due to concurrent SMC invalidation";
+    return result;
+  }
 
   symbol_table_.Register(JitSymbolEntry{
       .host_pc_start = reinterpret_cast<std::uintptr_t>(host_code),
@@ -246,9 +321,12 @@ void* A64Backend::LookupOrCompile(std::uint32_t guest_addr) {
   }
 
   // Deduplicate concurrent cold misses on the same guest_addr so racing threads never leak
-  // duplicate machine code into the non-evicting MAP_JIT pool (H-11).
+  // duplicate machine code into the non-evicting MAP_JIT pool (H-11), and snapshot
+  // smc_generation() before releasing the lock so pre-SMC compiles are discarded & retried
+  // cleanly (BUG-04).
   const std::thread::id self_tid = std::this_thread::get_id();
   bool claimed = false;
+  std::uint64_t start_smc_gen = 0U;
   {
     std::unique_lock lock(resolve_inflight_mutex_);
     for (;;) {
@@ -259,10 +337,12 @@ void* A64Backend::LookupOrCompile(std::uint32_t guest_addr) {
       if (it == in_flight_resolves_.end()) {
         in_flight_resolves_.emplace(guest_addr, self_tid);
         claimed = true;
+        start_smc_gen = code_cache_.smc_generation();
         break;
       }
       if (it->second == self_tid) {
         // Same-thread recursive resolution: proceed without self-deadlocking.
+        start_smc_gen = code_cache_.smc_generation();
         break;
       }
       resolve_inflight_cv_.wait(lock);
@@ -284,8 +364,26 @@ void* A64Backend::LookupOrCompile(std::uint32_t guest_addr) {
     }
   } release_guard{.self = this, .addr = guest_addr, .active = claimed};
 
-  stat_lazy_resolutions_.fetch_add(1U, std::memory_order_relaxed);
-  return cb(guest_addr);
+  constexpr std::uint32_t k_max_smc_retries = 8U;
+  for (std::uint32_t attempt = 0U; attempt < k_max_smc_retries; ++attempt) {
+    stat_lazy_resolutions_.fetch_add(1U, std::memory_order_relaxed);
+    void* compiled = nullptr;
+    {
+      const ScopedActiveResolveContext active_scope(this, guest_addr, start_smc_gen);
+      compiled = cb(guest_addr);
+    }
+    const std::uint64_t current_smc_gen = code_cache_.smc_generation();
+    if (current_smc_gen == start_smc_gen) {
+      return compiled;
+    }
+    // An SMC invalidation raced while compiling: discard stale result and retry against fresh RAM.
+    if (void* fresh = code_cache_.LookupCompiledEntry(guest_addr);
+        fresh != nullptr && fresh != compiled) {
+      return fresh;
+    }
+    start_smc_gen = current_smc_gen;
+  }
+  return nullptr;
 }
 
 void A64Backend::PopulateContextRuntimePointers(ppc::PPCContext* ctx) const noexcept {
@@ -336,9 +434,10 @@ bool A64Backend::ExecuteGuarded(ppc::PPCContext* ctx, std::uint32_t guest_addr,
   }
 
   PopulateContextRuntimePointers(ctx);
-  // Save host FPCR before sigsetjmp so abnormal siglongjmp fault unwind never leaks guest FPCR
-  // into host C++ code (H-2).
+  // Save host FPCR and host_return_lr before sigsetjmp so abnormal siglongjmp fault unwind never
+  // leaks guest FPCR or return-LR state into host C++ code (H-2 / BUG-03).
   const volatile std::uint64_t saved_host_fpcr = ppc::PPCFPSCR::ReadHostFpcr();
+  const volatile std::uint64_t saved_host_return_lr = ctx->host_return_lr;
   sigjmp_buf recovery_env{};
   ScopedActiveGuestContext guard(ctx, memory_, &code_cache_, &recovery_env);
 
@@ -352,6 +451,7 @@ bool A64Backend::ExecuteGuarded(ppc::PPCContext* ctx, std::uint32_t guest_addr,
   }
 
   ppc::PPCFPSCR::WriteHostFpcr(saved_host_fpcr);
+  ctx->host_return_lr = saved_host_return_lr;
   if (out_fault != nullptr) {
     *out_fault = guard.LastFault();
   }
@@ -366,6 +466,23 @@ std::size_t A64Backend::InvalidateGuestRange(std::uint32_t guest_addr, std::uint
       code_cache_.InvalidateGuestRange(guest_addr, size, &memory_->shadow_page_table());
   (void)symbol_table_.InvalidateGuestRange(guest_addr, size);
   stat_smc_invalidations_.fetch_add(1U, std::memory_order_relaxed);
+
+  // Notify attached Tier-2 AOT loaders / managers outside the registry lock (BUG-04).
+  if (smc_listeners_ != nullptr) {
+    std::vector<SmcInvalidationListener> snapshot;
+    {
+      std::scoped_lock lock(smc_listeners_->mutex);
+      snapshot.reserve(smc_listeners_->listeners.size());
+      for (const auto& [_, listener] : smc_listeners_->listeners) {
+        if (listener) {
+          snapshot.push_back(listener);
+        }
+      }
+    }
+    for (const auto& listener : snapshot) {
+      listener(guest_addr, size);
+    }
+  }
   return invalidated;
 }
 
@@ -382,6 +499,33 @@ void A64Backend::SetExternCallHandler(ExternCallHandler handler) {
 void A64Backend::SetTrapHandler(TrapHandler handler) {
   std::unique_lock lock(callback_mutex_);
   trap_handler_ = std::move(handler);
+}
+
+A64Backend::SmcListenerHandle A64Backend::AddSmcInvalidationListener(
+    SmcInvalidationListener listener) {
+  if (!listener || smc_listeners_ == nullptr) {
+    return 0U;
+  }
+  std::scoped_lock lock(smc_listeners_->mutex);
+  const SmcListenerHandle handle = smc_listeners_->next_handle++;
+  smc_listeners_->listeners.emplace(handle, std::move(listener));
+  return handle;
+}
+
+void A64Backend::RemoveSmcInvalidationListener(SmcListenerHandle handle) {
+  if (handle == 0U || smc_listeners_ == nullptr) {
+    return;
+  }
+  std::scoped_lock lock(smc_listeners_->mutex);
+  smc_listeners_->listeners.erase(handle);
+}
+
+A64Backend::SmcListenerGuard A64Backend::CreateSmcListenerGuard(SmcInvalidationListener listener) {
+  const SmcListenerHandle handle = AddSmcInvalidationListener(std::move(listener));
+  if (handle == 0U) {
+    return {};
+  }
+  return {smc_listeners_, handle};
 }
 
 A64BackendStats A64Backend::stats() const noexcept {
@@ -411,10 +555,11 @@ void A64Backend::DispatchExternTrampoline(void* backend_ptr, ppc::PPCContext* ct
   if (backend == nullptr) {
     return;
   }
-  // Intercept internal PPC runtime control operations (H-1 FPCR sync & H-5 icbi SMC flush)
-  // without counting them as title extern calls or forwarding to HLE callbacks.
-  if (extern_symbol_id == ppc::ppc_internal_sync_fpcr_extern_id) {
-    // EmitGuestToHostThunk immediately re-applies init_host_fpcr_fn(ctx->fpscr) on return.
+  // Intercept internal PPC runtime control operations (H-1/BUG-05 FPCR/VSCR sync & H-5 icbi SMC
+  // flush) without counting them as title extern calls or forwarding to HLE callbacks.
+  if (extern_symbol_id == ppc::ppc_internal_sync_fpcr_extern_id ||
+      extern_symbol_id == ppc::ppc_internal_sync_vscr_extern_id) {
+    // Tier-1 and Tier-2 lower both sync IDs inline; keep defensive fallback if reached directly.
     return;
   }
   if (extern_symbol_id == ppc::ppc_internal_icbi_extern_id) {

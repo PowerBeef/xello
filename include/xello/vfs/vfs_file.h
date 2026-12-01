@@ -95,6 +95,10 @@ class VfsFile {
   VfsFile& operator=(VfsFile&&) = delete;
 
   [[nodiscard]] VfsEntry* entry() const noexcept { return entry_; }
+  [[nodiscard]] std::shared_ptr<VfsEntry> entry_shared() const noexcept { return retained_entry_; }
+  [[nodiscard]] std::shared_ptr<VfsDevice> device_shared() const noexcept {
+    return retained_device_;
+  }
   [[nodiscard]] VfsFileAccess access() const noexcept { return access_; }
   [[nodiscard]] bool is_open() const noexcept { return is_open_.load(std::memory_order_acquire); }
 

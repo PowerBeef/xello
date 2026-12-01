@@ -391,6 +391,7 @@ TEST_CASE("HostPathEntry Delete keeps open HostPathFile alive and HostPathFile i
   REQUIRE(shared_file->Flush() == VfsStatus::kSuccess);
 
   std::atomic<bool> stop{false};
+  std::atomic<int> reader_failures{0};
   std::thread writer([&]() {
     for (int i = 0; i < 40; ++i) {
       std::size_t w = 0U;
@@ -406,22 +407,28 @@ TEST_CASE("HostPathEntry Delete keeps open HostPathFile alive and HostPathFile i
     while (!stop.load(std::memory_order_acquire)) {
       std::size_t r = 0U;
       const VfsStatus st = shared_file->ReadSync(local_buf, 0U, &r);
-      CHECK((st == VfsStatus::kSuccess || st == VfsStatus::kClosed));
+      if (st != VfsStatus::kSuccess && st != VfsStatus::kClosed) {
+        reader_failures.fetch_add(1, std::memory_order_relaxed);
+      }
     }
   });
   writer.join();
   reader.join();
+  CHECK(reader_failures.load() == 0);
   shared_file->Close();
 
   // 3. Concurrent children() enumeration + GetChild() disk discovery.
   VfsEntry* root = vfs.ResolvePath(kHarddiskPartition1Path);
   REQUIRE(root != nullptr);
   std::atomic<bool> enum_stop{false};
+  std::atomic<int> enum_failures{0};
   std::thread enumerator([&]() {
     while (!enum_stop.load(std::memory_order_acquire)) {
       const auto snapshot = root->children();
       for (const auto& ch : snapshot) {
-        CHECK(!ch->name().empty());
+        if (ch->name().empty()) {
+          enum_failures.fetch_add(1, std::memory_order_relaxed);
+        }
       }
     }
   });
@@ -432,6 +439,7 @@ TEST_CASE("HostPathEntry Delete keeps open HostPathFile alive and HostPathFile i
   }
   enum_stop.store(true, std::memory_order_release);
   enumerator.join();
+  CHECK(enum_failures.load() == 0);
 }
 
 // ============================================================================
@@ -539,6 +547,387 @@ TEST_CASE("StfsContainerDevice rejects malformed allocated_blocks exceeding cont
 
   StfsContainerDevice dev(kContentDevicePath, evil_stfs);
   CHECK(dev.Mount() == VfsStatus::kInvalidFormat);
+}
+
+// ============================================================================
+// BUG-14(1): Concurrent ResolvePathShared / CreateEntryShared vs Unmount / Delete
+// ============================================================================
+
+TEST_CASE("Concurrent ResolvePathShared and CreateEntryShared race safely vs Unmount and Delete",
+          "[vfs][hardening]") {
+  ScopedTempDir tmp;
+  const std::filesystem::path hdd_dir = tmp.path() / "hdd_race";
+  const std::filesystem::path disc_a = tmp.path() / "disc_a";
+  const std::filesystem::path disc_b = tmp.path() / "disc_b";
+  std::filesystem::create_directories(hdd_dir / "sub");
+  WriteTextFile(hdd_dir / "seed.bin", "SEED_CONTENT_123456");
+  WriteTextFile(hdd_dir / "sub" / "nested.bin", "NESTED_CONTENT");
+  WriteTextFile(disc_a / "disc.txt", "DISC_A_DATA");
+  WriteTextFile(disc_b / "disc.txt", "DISC_B_DATA");
+
+  VirtualFileSystem vfs;
+  REQUIRE(vfs.MountDevice(std::make_unique<HostPathDevice>(kHarddiskPartition1Path, hdd_dir,
+                                                           /*read_only=*/false,
+                                                           /*atomic_writes=*/true)) ==
+          VfsStatus::kSuccess);
+  REQUIRE(vfs.MountDevice(std::make_unique<HostPathDevice>(kCdromDevicePath, disc_a,
+                                                           /*read_only=*/true)) ==
+          VfsStatus::kSuccess);
+
+  // Deterministic post-unmount check: shared_ptr<VfsEntry> obtained before UnmountDevice must
+  // never UAF when accessed or opened after the owning device is destroyed.
+  {
+    const std::shared_ptr<VfsEntry> nested =
+        vfs.ResolvePathShared(R"(\Device\Harddisk0\Partition1\sub\nested.bin)");
+    const std::shared_ptr<VfsEntry> sub_dir =
+        vfs.ResolvePathShared(R"(\Device\Harddisk0\Partition1\sub)");
+    REQUIRE(nested != nullptr);
+    REQUIRE(sub_dir != nullptr);
+    REQUIRE(nested->device_shared() != nullptr);
+    REQUIRE(nested->parent_shared() == sub_dir);
+
+    REQUIRE(vfs.UnmountDevice(kHarddiskPartition1Path) == VfsStatus::kSuccess);
+    CHECK(nested->device() == nullptr);
+    CHECK(nested->device_shared() == nullptr);
+    CHECK(!nested->absolute_path().empty());
+
+    std::unique_ptr<VfsFile> stale_file;
+    CHECK(nested->Open(VfsFileAccess::kReadOnly, &stale_file) == VfsStatus::kNotMounted);
+    CHECK(stale_file == nullptr);
+    CHECK(nested->Delete() == VfsStatus::kNotMounted);
+
+    std::shared_ptr<VfsEntry> created_after_unmount;
+    CHECK(sub_dir->CreateEntryShared("after_unmount.bin", VfsAttributes::kNormal,
+                                     &created_after_unmount) == VfsStatus::kNotMounted);
+    CHECK(created_after_unmount == nullptr);
+    CHECK(sub_dir->GetChildShared("new_missing.bin") == nullptr);
+
+    // Re-mount for concurrent stress phase.
+    REQUIRE(vfs.MountDevice(std::make_unique<HostPathDevice>(kHarddiskPartition1Path, hdd_dir,
+                                                             /*read_only=*/false,
+                                                             /*atomic_writes=*/true)) ==
+            VfsStatus::kSuccess);
+  }
+
+  std::atomic<bool> stop{false};
+  std::atomic<int> worker_failures{0};
+
+  // Thread 1: repeatedly unmount/remount HDD and swap Cdrom0 discs.
+  std::thread mounter([&]() {
+    for (int i = 0; i < 40; ++i) {
+      (void)vfs.UnmountDevice(kHarddiskPartition1Path);
+      (void)vfs.MountDevice(std::make_unique<HostPathDevice>(kHarddiskPartition1Path, hdd_dir,
+                                                             /*read_only=*/false,
+                                                             /*atomic_writes=*/true));
+      const auto& target_disc = ((i % 2) == 0) ? disc_b : disc_a;
+      (void)vfs.SwapDisc(
+          std::make_unique<HostPathDevice>(kCdromDevicePath, target_disc, /*read_only=*/true));
+    }
+    stop.store(true, std::memory_order_release);
+  });
+
+  // Thread 2: continuous ResolvePathShared / FindDeviceShared / MountedDevicesShared / Open.
+  std::thread resolver([&]() {
+    std::array<std::byte, 32> buf{};
+    while (!stop.load(std::memory_order_acquire)) {
+      const auto devices = vfs.MountedDevicesShared();
+      for (const auto& dev : devices) {
+        if (dev->MountPath().empty()) {
+          worker_failures.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+      if (const std::shared_ptr<VfsDevice> dev = vfs.FindDeviceShared(kHarddiskPartition1Path)) {
+        (void)dev->ResolvePathShared("sub/nested.bin");
+      }
+      if (const std::shared_ptr<VfsEntry> entry =
+              vfs.ResolvePathShared(R"(\Device\Harddisk0\Partition1\sub\nested.bin)")) {
+        (void)entry->absolute_path();
+        (void)entry->ResolvePathShared("..");
+        std::unique_ptr<VfsFile> f;
+        if (entry->Open(VfsFileAccess::kReadOnly, &f) == VfsStatus::kSuccess && f != nullptr) {
+          std::size_t n = 0U;
+          if (f->ReadSync(buf, 0U, &n) != VfsStatus::kSuccess ||
+              BytesToString(std::span<const std::byte>(buf.data(), n)) != "NESTED_CONTENT") {
+            worker_failures.fetch_add(1, std::memory_order_relaxed);
+          }
+          f->Close();
+        }
+      }
+      if (const std::shared_ptr<VfsEntry> disc_entry = vfs.ResolvePathShared(R"(game:\disc.txt)")) {
+        std::unique_ptr<VfsFile> f;
+        if (disc_entry->Open(VfsFileAccess::kReadOnly, &f) == VfsStatus::kSuccess && f != nullptr) {
+          std::size_t n = 0U;
+          if (f->ReadSync(buf, 0U, &n) != VfsStatus::kSuccess) {
+            worker_failures.fetch_add(1, std::memory_order_relaxed);
+          }
+          f->Close();
+        }
+      }
+    }
+  });
+
+  // Thread 3: CreateEntryShared + Open + Write racing UnmountDevice & Delete.
+  std::thread creator([&]() {
+    int seq = 0;
+    while (!stop.load(std::memory_order_acquire)) {
+      const std::string path =
+          R"(\Device\Harddisk0\Partition1\race_)" + std::to_string(seq % 12) + ".bin";
+      std::shared_ptr<VfsEntry> created;
+      const VfsStatus st = vfs.CreateEntryShared(path, VfsAttributes::kNormal, &created);
+      if (st == VfsStatus::kSuccess) {
+        if (created == nullptr) {
+          worker_failures.fetch_add(1, std::memory_order_relaxed);
+        } else {
+          (void)created->absolute_path();
+          std::unique_ptr<VfsFile> f;
+          if (created->Open(VfsFileAccess::kReadWrite, &f) == VfsStatus::kSuccess && f != nullptr) {
+            std::size_t written = 0U;
+            (void)f->WriteSync(StringToBytes("RACE_DATA"), 0U, &written);
+            f->Close();
+          }
+        }
+      }
+      ++seq;
+    }
+  });
+
+  // Thread 4: DeleteEntry racing CreateEntryShared, ResolvePathShared, and UnmountDevice.
+  std::thread deleter([&]() {
+    int seq = 0;
+    while (!stop.load(std::memory_order_acquire)) {
+      const std::string path =
+          R"(\Device\Harddisk0\Partition1\race_)" + std::to_string(seq % 12) + ".bin";
+      (void)vfs.DeleteEntry(path);
+      ++seq;
+    }
+  });
+
+  mounter.join();
+  resolver.join();
+  creator.join();
+  deleter.join();
+  CHECK(worker_failures.load() == 0);
+}
+
+// ============================================================================
+// BUG-14(2): Per-Entry HostPathEntry Staging Prevents Multi-Handle Clobbering
+// ============================================================================
+
+TEST_CASE("Simultaneous writable HostPathFile handles share per-entry staging without clobbering",
+          "[vfs][hardening]") {
+  ScopedTempDir tmp;
+  const std::filesystem::path atomic_root = tmp.path() / "atomic_multi";
+  std::filesystem::create_directories(atomic_root);
+
+  VirtualFileSystem vfs;
+  REQUIRE(vfs.MountDevice(std::make_unique<HostPathDevice>(kHarddiskPartition1Path, atomic_root,
+                                                           /*read_only=*/false,
+                                                           /*atomic_writes=*/true)) ==
+          VfsStatus::kSuccess);
+
+  // 1. Two open writable handles writing disjoint offsets in atomic mode -> Flush & Close.
+  const std::string vfs_path = R"(\Device\Harddisk0\Partition1\multi_handle.sav)";
+  const std::filesystem::path host_path = atomic_root / "multi_handle.sav";
+  std::shared_ptr<VfsEntry> entry;
+  REQUIRE(vfs.CreateEntryShared(vfs_path, VfsAttributes::kNormal, &entry) == VfsStatus::kSuccess);
+  REQUIRE(entry != nullptr);
+
+  {
+    std::unique_ptr<VfsFile> init_f;
+    REQUIRE(entry->Open(VfsFileAccess::kReadWrite, &init_f) == VfsStatus::kSuccess);
+    std::size_t n = 0U;
+    REQUIRE(init_f->WriteSync(StringToBytes("................................"), 0U, &n) ==
+            VfsStatus::kSuccess);
+    REQUIRE(init_f->CommitAtomic() == VfsStatus::kSuccess);
+    init_f->Close();
+  }
+  REQUIRE(ReadTextFile(host_path) == "................................");
+
+  {
+    std::unique_ptr<VfsFile> h1;
+    std::unique_ptr<VfsFile> h2;
+    REQUIRE(vfs.OpenFile(vfs_path, VfsFileAccess::kReadWrite, &h1) == VfsStatus::kSuccess);
+    REQUIRE(vfs.OpenFile(vfs_path, VfsFileAccess::kReadWrite, &h2) == VfsStatus::kSuccess);
+
+    std::size_t w1 = 0U;
+    std::size_t w2 = 0U;
+    REQUIRE(h1->WriteSync(StringToBytes("HANDLE1_OFFSET00"), 0U, &w1) == VfsStatus::kSuccess);
+    REQUIRE(h2->WriteSync(StringToBytes("HANDLE2_OFFSET16"), 16U, &w2) == VfsStatus::kSuccess);
+    CHECK(w1 == 16U);
+    CHECK(w2 == 16U);
+
+    // On-disk target remains untouched until commit, while both handles observe merged staged data.
+    CHECK(ReadTextFile(host_path) == "................................");
+    std::array<std::byte, 32> view1{};
+    std::array<std::byte, 32> view2{};
+    std::size_t r1 = 0U;
+    std::size_t r2 = 0U;
+    REQUIRE(h1->ReadSync(view1, 0U, &r1) == VfsStatus::kSuccess);
+    REQUIRE(h2->ReadSync(view2, 0U, &r2) == VfsStatus::kSuccess);
+    CHECK(BytesToString(std::span<const std::byte>(view1.data(), r1)) ==
+          "HANDLE1_OFFSET00HANDLE2_OFFSET16");
+    CHECK(BytesToString(std::span<const std::byte>(view2.data(), r2)) ==
+          "HANDLE1_OFFSET00HANDLE2_OFFSET16");
+
+    // Flushing h1 commits both handles' staged writes; flushing h2 must NOT clobber h1.
+    REQUIRE(h1->Flush() == VfsStatus::kSuccess);
+    CHECK(ReadTextFile(host_path) == "HANDLE1_OFFSET00HANDLE2_OFFSET16");
+    REQUIRE(h2->Flush() == VfsStatus::kSuccess);
+    CHECK(ReadTextFile(host_path) == "HANDLE1_OFFSET00HANDLE2_OFFSET16");
+
+    // Subsequent disjoint writes on both handles followed by Close() also merge without clobbering.
+    REQUIRE(h2->WriteSync(StringToBytes("PATCH_H2"), 0U, &w2) == VfsStatus::kSuccess);
+    REQUIRE(h1->WriteSync(StringToBytes("PATCH_H1"), 24U, &w1) == VfsStatus::kSuccess);
+    h1->Close();
+    h2->Close();
+  }
+  CHECK(ReadTextFile(host_path) == "PATCH_H2OFFSET00HANDLE2_PATCH_H1");
+
+  // 2. Non-atomic device with two handles where handle 1 runs CommitAtomic() (inode replacement):
+  //    handle 2 must refresh onto the new inode instead of writing into the old unlinked inode.
+  const std::filesystem::path plain_root = tmp.path() / "plain_multi";
+  std::filesystem::create_directories(plain_root);
+  REQUIRE(vfs.MountDevice(std::make_unique<HostPathDevice>(kCacheDevicePath, plain_root,
+                                                           /*read_only=*/false,
+                                                           /*atomic_writes=*/false)) ==
+          VfsStatus::kSuccess);
+  const std::string plain_vfs = R"(\Device\Harddisk0\Cache0\two_handles.bin)";
+  REQUIRE(vfs.CreateEntryShared(plain_vfs, VfsAttributes::kNormal, nullptr) == VfsStatus::kSuccess);
+  {
+    std::unique_ptr<VfsFile> h1;
+    std::unique_ptr<VfsFile> h2;
+    REQUIRE(vfs.OpenFile(plain_vfs, VfsFileAccess::kReadWrite, &h1) == VfsStatus::kSuccess);
+    REQUIRE(vfs.OpenFile(plain_vfs, VfsFileAccess::kReadWrite, &h2) == VfsStatus::kSuccess);
+    std::size_t n = 0U;
+    REQUIRE(h1->WriteSync(StringToBytes("AAAA"), 0U, &n) == VfsStatus::kSuccess);
+    REQUIRE(h2->WriteSync(StringToBytes("BBBB"), 4U, &n) == VfsStatus::kSuccess);
+    REQUIRE(h1->CommitAtomic() == VfsStatus::kSuccess);
+    REQUIRE(h2->WriteSync(StringToBytes("CCCC"), 8U, &n) == VfsStatus::kSuccess);
+    h1->Close();
+    h2->Close();
+  }
+  CHECK(ReadTextFile(plain_root / "two_handles.bin") == "AAAABBBBCCCC");
+
+  // 3. Multi-threaded 4-handle concurrent disjoint-offset writes + flushes in atomic mode.
+  const std::string mt_vfs = R"(\Device\Harddisk0\Partition1\mt_disjoint.sav)";
+  const std::filesystem::path mt_host = atomic_root / "mt_disjoint.sav";
+  REQUIRE(vfs.CreateEntryShared(mt_vfs, VfsAttributes::kNormal, nullptr) == VfsStatus::kSuccess);
+  {
+    constexpr std::size_t k_num_handles = 4U;
+    constexpr std::size_t k_slice_bytes = 64U;
+    std::vector<std::unique_ptr<VfsFile>> handles(k_num_handles);
+    for (std::size_t i = 0U; i < k_num_handles; ++i) {
+      REQUIRE(vfs.OpenFile(mt_vfs, VfsFileAccess::kReadWrite, &handles[i]) == VfsStatus::kSuccess);
+    }
+
+    std::atomic<bool> go{false};
+    std::atomic<int> writer_failures{0};
+    std::vector<std::thread> writers;
+    writers.reserve(k_num_handles);
+    for (std::size_t idx = 0U; idx < k_num_handles; ++idx) {
+      writers.emplace_back([&, idx]() {
+        while (!go.load(std::memory_order_acquire)) {
+          std::this_thread::yield();
+        }
+        std::array<std::byte, k_slice_bytes> slice{};
+        slice.fill(static_cast<std::byte>(0x20U + idx));
+        const std::uint64_t offset = static_cast<std::uint64_t>(idx) * k_slice_bytes;
+        for (int iter = 0; iter < 25; ++iter) {
+          std::size_t written = 0U;
+          if (handles[idx]->WriteSync(slice, offset, &written) != VfsStatus::kSuccess ||
+              written != k_slice_bytes) {
+            writer_failures.fetch_add(1, std::memory_order_relaxed);
+          }
+          if ((iter % 5) == 0 && handles[idx]->Flush() != VfsStatus::kSuccess) {
+            writer_failures.fetch_add(1, std::memory_order_relaxed);
+          }
+        }
+        handles[idx]->Close();
+      });
+    }
+    go.store(true, std::memory_order_release);
+    for (auto& t : writers) {
+      t.join();
+    }
+    CHECK(writer_failures.load() == 0);
+
+    const std::string final_bytes = ReadTextFile(mt_host);
+    REQUIRE(final_bytes.size() == k_num_handles * k_slice_bytes);
+    for (std::size_t idx = 0U; idx < k_num_handles; ++idx) {
+      const char expected = static_cast<char>(0x20U + idx);
+      for (std::size_t j = 0U; j < k_slice_bytes; ++j) {
+        CHECK(final_bytes[(idx * k_slice_bytes) + j] == expected);
+      }
+    }
+  }
+
+  // Verify zero leftover .xello_tmp.* staging siblings remain on disk.
+  for (const auto& dir_ent : std::filesystem::directory_iterator(atomic_root)) {
+    CHECK(dir_ent.path().filename().string().find(".xello_tmp.") == std::string::npos);
+  }
+}
+
+// ============================================================================
+// BUG-14(3): FsyncHostDirectory & WriteHostFileAtomic O_NOFOLLOW Symlink Rejection
+// ============================================================================
+
+TEST_CASE("FsyncHostDirectory and WriteHostFileAtomic reject symlink directory components",
+          "[vfs][hardening]") {
+  ScopedTempDir tmp;
+  const std::filesystem::path outside_dir = tmp.path() / "outside";
+  const std::filesystem::path outside_nested = outside_dir / "nested";
+  const std::filesystem::path outside_victim = outside_dir / "victim.txt";
+  const std::filesystem::path root_dir = tmp.path() / "fsync_root";
+  const std::filesystem::path real_sub = root_dir / "real_sub";
+  std::filesystem::create_directories(outside_nested);
+  std::filesystem::create_directories(real_sub);
+  WriteTextFile(outside_victim, "UNTOUCHED_VICTIM");
+
+  // Symlink directory components (both final and intermediate).
+  const std::filesystem::path link_dir = root_dir / "link_to_outside";
+  const std::filesystem::path nested_link_dir = real_sub / "link_leaf";
+  const std::filesystem::path link_file = root_dir / "link_victim.txt";
+  std::filesystem::create_symlink(outside_dir, link_dir);
+  std::filesystem::create_symlink(outside_nested, nested_link_dir);
+  std::filesystem::create_symlink(outside_victim, link_file);
+
+  // 1. Standalone FsyncHostDirectory(path): real directories succeed; symlinks fail with
+  //    kAccessDenied (final symlink, trailing-slash symlink, intermediate symlink, "..").
+  CHECK(FsyncHostDirectory(root_dir) == VfsStatus::kSuccess);
+  CHECK(FsyncHostDirectory(real_sub) == VfsStatus::kSuccess);
+  CHECK(FsyncHostDirectory(link_dir) == VfsStatus::kAccessDenied);
+  CHECK(FsyncHostDirectory(std::filesystem::path(link_dir.string() + "/")) ==
+        VfsStatus::kAccessDenied);
+  CHECK(FsyncHostDirectory(link_dir / "nested") == VfsStatus::kAccessDenied);
+  CHECK(FsyncHostDirectory(nested_link_dir) == VfsStatus::kAccessDenied);
+  CHECK(FsyncHostDirectory(root_dir / ".." / "outside") == VfsStatus::kAccessDenied);
+  CHECK(FsyncHostDirectory(link_file) == VfsStatus::kAccessDenied);
+
+  // 2. Pinned root_fd_ FsyncDirectory / FsyncHostDirectory(root_fd, rel): strictly O_NOFOLLOW.
+  HostPathDevice dev(kHarddiskPartition1Path, root_dir, /*read_only=*/false);
+  REQUIRE(dev.Mount() == VfsStatus::kSuccess);
+  CHECK(dev.FsyncDirectory("") == VfsStatus::kSuccess);
+  CHECK(dev.FsyncDirectory("real_sub") == VfsStatus::kSuccess);
+  CHECK(dev.FsyncDirectory("link_to_outside") == VfsStatus::kAccessDenied);
+  CHECK(dev.FsyncDirectory("link_to_outside/nested") == VfsStatus::kAccessDenied);
+  CHECK(dev.FsyncDirectory("real_sub/link_leaf") == VfsStatus::kAccessDenied);
+  CHECK(dev.FsyncDirectory("../outside") == VfsStatus::kInvalidPath);
+
+  CHECK(FsyncHostDirectory(dev.root_fd(), "") == VfsStatus::kSuccess);
+  CHECK(FsyncHostDirectory(dev.root_fd(), "real_sub") == VfsStatus::kSuccess);
+  CHECK(FsyncHostDirectory(dev.root_fd(), "link_to_outside") == VfsStatus::kAccessDenied);
+  CHECK(FsyncHostDirectory(dev.root_fd(), "link_to_outside/nested") == VfsStatus::kAccessDenied);
+  CHECK(FsyncHostDirectory(dev.root_fd(), "../outside") == VfsStatus::kInvalidPath);
+
+  // 3. WriteHostFileAtomic must also reject symlink parent components and symlink targets.
+  CHECK(WriteHostFileAtomic(link_dir / "escaped.bin", StringToBytes("BAD")) ==
+        VfsStatus::kAccessDenied);
+  CHECK(WriteHostFileAtomic(link_dir / "nested" / "escaped2.bin", StringToBytes("BAD")) ==
+        VfsStatus::kAccessDenied);
+  CHECK(WriteHostFileAtomic(link_file, StringToBytes("CLOBBER")) == VfsStatus::kAccessDenied);
+  CHECK(!std::filesystem::exists(outside_dir / "escaped.bin"));
+  CHECK(!std::filesystem::exists(outside_nested / "escaped2.bin"));
+  CHECK(ReadTextFile(outside_victim) == "UNTOUCHED_VICTIM");
 }
 
 }  // namespace xello::vfs

@@ -3953,3 +3953,155 @@ TEST_CASE("KernelState::EnsureFunctionCompiled trims dead 0x00000000 alignment p
 
   (void)fx.mem.Deallocate(code_va);
 }
+
+TEST_CASE("PM4_INTERRUPT cpu_mask dispatches DPC per bit with authentic KPCR->current_cpu",
+          "[kernel][xboxkrnl][video][interrupt]") {
+  XboxkrnlFixture fx(/*init_backend=*/true);
+
+  class InterruptTestGpu final : public xello::gpu::IGraphicsSystem {
+   public:
+    [[nodiscard]] std::string_view BackendName() const noexcept override { return "int-test"; }
+    void SetInterruptCallback(xello::gpu::VBlankCallback cb) override {
+      std::scoped_lock lock(cb_mutex_);
+      cb_ = std::move(cb);
+    }
+    void Fire(std::uint32_t source, std::uint32_t cpu_or_mask) {
+      xello::gpu::VBlankCallback cb;
+      {
+        std::scoped_lock lock(cb_mutex_);
+        cb = cb_;
+      }
+      if (cb) {
+        cb(source, cpu_or_mask);
+      }
+    }
+
+   private:
+    std::mutex cb_mutex_;
+    xello::gpu::VBlankCallback cb_;
+  };
+
+  InterruptTestGpu int_gpu;
+  REQUIRE(int_gpu.Initialize(&fx.mem));
+  fx.ks.SetGraphicsSystem(&int_gpu);
+
+  const std::uint32_t code_va =
+      fx.mem.AllocateVirtual(0x4000U, 0x4000U, xello::memory::PageAccess::kExecuteReadWrite);
+  REQUIRE(code_va != 0U);
+  const std::uint32_t mask_va = fx.scratch + 0x600U;
+
+  // Authentic retail Xbox 360 d3d9.lib interrupt callback pattern:
+  //   r3 = source, r4 = user_data (mask_va)
+  //   *(uint32_t*)r4 &= ~(1u << KPCR->current_cpu);  (KPCR->current_cpu = 0x10C(r13))
+  const std::array<std::uint32_t, 7> cb_ppc = {
+      0x896D010CU,  // lbz  r11, 0x10C(r13)
+      0x39400001U,  // li   r10, 1
+      0x7D4A5830U,  // slw  r10, r10, r11
+      0x81240000U,  // lwz  r9,  0(r4)
+      0x7D295078U,  // andc r9,  r9, r10
+      0x91240000U,  // stw  r9,  0(r4)
+      ppc_blr,      // blr
+  };
+  WriteGuestWords(fx.mem, code_va, cb_ppc);
+
+  auto ctx = fx.MakeCtx({code_va, mask_va});
+  VdSetGraphicsInterruptCallback(fx.ks, ctx);
+
+  // Single non-zero CPU bit: cpu_mask = 0x04 (CPU #2, matching retail d3d9.lib PM4_INTERRUPT).
+  fx.mem.Write<std::uint32_t>(mask_va, 0x04U);
+  int_gpu.Fire(xello::gpu::swap_interrupt_source, 0x04U);
+  for (int i = 0; i < 100 && fx.mem.Read<std::uint32_t>(mask_va) != 0U; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  CHECK(fx.mem.Read<std::uint32_t>(mask_va) == 0U);
+
+  // Multi-CPU mask: CPUs #1, #3, #5 (0x2A) must each run with their respective KPCR->current_cpu.
+  fx.mem.Write<std::uint32_t>(mask_va, 0x2AU);
+  int_gpu.Fire(xello::gpu::swap_interrupt_source, 0x2AU);
+  for (int i = 0; i < 100 && fx.mem.Read<std::uint32_t>(mask_va) != 0U; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  CHECK(fx.mem.Read<std::uint32_t>(mask_va) == 0U);
+
+  VdShutdownEngines(fx.ks, ctx);
+  fx.ks.SetGraphicsSystem(&fx.gpu);
+  (void)fx.mem.Deallocate(code_va);
+}
+
+TEST_CASE("BUG-12 & BUG-13: KPCR+0x10B IRQL, KTHREAD+0x68 TLS, VdSwap 0x01DB, snwprintf -1",
+          "[kernel][xboxkrnl][hardening]") {
+  XboxkrnlFixture fx(/*init_backend=*/false);
+
+  // 1. Ordinal 0x01DB (475) is implemented alongside 0x025B for VdSwap.
+  const ExportEntry* vdswap_1db = fx.ks.export_resolver().FindExport("xboxkrnl.exe", 0x01DBU);
+  const ExportEntry* vdswap_25b = fx.ks.export_resolver().FindExport("xboxkrnl.exe", 0x025BU);
+  REQUIRE(vdswap_1db != nullptr);
+  REQUIRE(vdswap_25b != nullptr);
+  CHECK(vdswap_1db->implemented);
+  CHECK(vdswap_25b->implemented);
+
+  // 2. GuestKpcr::current_irql is a 1-byte UCHAR at +0x10B; raising/lowering IRQL must never
+  //    clobber KPCR->current_cpu at +0x10C!
+  auto thr = MakeObject<XThread>(&fx.ks, XThreadCreateParams{
+                                             .creation_flags = x_create_suspended,
+                                             .hardware_thread = 3U,
+                                             .name = "bug12-irql-tls-thr",
+                                         });
+  REQUIRE(thr->Create(/*register_in_kernel=*/false));
+  const std::uint32_t kpcr_va = thr->kpcr_guest_addr();
+  REQUIRE(kpcr_va != 0U);
+  CHECK(fx.mem.Read<std::uint8_t>(kpcr_va + 0x10CU) == 3U);
+
+  auto ctx = fx.MakeCtx({2U});
+  ctx.r[13] = kpcr_va;
+  KfRaiseIrql(fx.ks, ctx);
+  CHECK(ctx.r[3] == 0ULL);
+  CHECK(fx.mem.Read<std::uint8_t>(kpcr_va + 0x10BU) == 2U);
+  CHECK(fx.mem.Read<std::uint8_t>(kpcr_va + 0x10CU) == 3U);
+
+  ctx = fx.MakeCtx({0U});
+  ctx.r[13] = kpcr_va;
+  KfLowerIrql(fx.ks, ctx);
+  CHECK(fx.mem.Read<std::uint8_t>(kpcr_va + 0x10BU) == 0U);
+  CHECK(fx.mem.Read<std::uint8_t>(kpcr_va + 0x10CU) == 3U);
+
+  // 3. Non-XThread KeTlsSetValue/KeTlsGetValue with r13 = kpcr_va must use KTHREAD+0x68
+  //    (tls_address), NEVER corrupting static `.tls` data at KPCR+0x00!
+  const std::uint32_t fake_static_tls = fx.ks.AllocateKernelMemory(64U, 16U);
+  REQUIRE(fake_static_tls != 0U);
+  fx.mem.Write<std::uint32_t>(fake_static_tls, 0xCAFEBABEU);
+  fx.mem.Write<std::uint32_t>(kpcr_va + 0x000U, fake_static_tls);
+
+  ctx = fx.MakeCtx({});
+  KeTlsAlloc(fx.ks, ctx);
+  const auto slot = static_cast<std::uint32_t>(ctx.r[3]);
+  ctx = fx.MakeCtx({slot, 0x11223344U});
+  ctx.r[13] = kpcr_va;
+  KeTlsSetValue(fx.ks, ctx);
+  CHECK(ctx.r[3] == 1ULL);
+  CHECK(fx.mem.Read<std::uint32_t>(fake_static_tls) == 0xCAFEBABEU);  // static .tls untouched!
+  CHECK(fx.mem.Read<std::uint32_t>(thr->tls_guest_addr() + (slot * 4U)) == 0x11223344U);
+
+  ctx = fx.MakeCtx({slot});
+  ctx.r[13] = kpcr_va;
+  KeTlsGetValue(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == 0x11223344U);
+  thr->Terminate(0U);
+  thr->Join();
+
+  // 4. RtlSnwprintf returns -1 (sign-extended 0xFFFFFFFFFFFFFFFF) on truncation and NUL-terminates.
+  const std::uint32_t wfmt = fx.scratch + 0x700U;
+  const std::uint32_t wout = fx.scratch + 0x740U;
+  constexpr std::string_view src = "ABCDEF";
+  for (std::size_t i = 0U; i < src.size(); ++i) {
+    fx.mem.Write<std::uint16_t>(wfmt + static_cast<std::uint32_t>(i * 2U),
+                                static_cast<std::uint16_t>(src[i]));
+  }
+  fx.mem.Write<std::uint16_t>(wfmt + static_cast<std::uint32_t>(src.size() * 2U), 0U);
+  ctx = fx.MakeCtx({wout, 4U, wfmt});
+  RtlSnwprintf(fx.ks, ctx);
+  CHECK(static_cast<std::int64_t>(ctx.r[3]) == -1LL);
+  CHECK(fx.mem.Read<std::uint16_t>(wout + 0U) == static_cast<std::uint16_t>('A'));
+  CHECK(fx.mem.Read<std::uint16_t>(wout + 4U) == static_cast<std::uint16_t>('C'));
+  CHECK(fx.mem.Read<std::uint16_t>(wout + 6U) == 0U);
+}

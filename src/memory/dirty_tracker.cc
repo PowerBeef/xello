@@ -217,8 +217,8 @@ void DirtyTracker::MarkRangeDirty(std::uint32_t phys_addr, std::uint32_t length)
   std::atomic_thread_fence(std::memory_order_release);
 }
 
-bool DirtyTracker::HasDirtyPagesInRange(std::uint32_t phys_addr,
-                                        std::uint32_t length) const noexcept {
+bool DirtyTracker::HasDirtyPagesInRange(std::uint32_t phys_addr, std::uint32_t length,
+                                        DirtyConsumer consumer) const noexcept {
   if (length == 0U) {
     return false;
   }
@@ -229,9 +229,10 @@ bool DirtyTracker::HasDirtyPagesInRange(std::uint32_t phys_addr,
   }
   const auto first_page = static_cast<std::uint32_t>(start >> page_shift);
   const auto last_page = static_cast<std::uint32_t>((end - 1ULL) >> page_shift);
+  const std::uint8_t bit = DirtyConsumerBit(consumer);
 
   for (std::uint32_t page = first_page; page <= last_page; ++page) {
-    if (dirty_pages_[page].load(std::memory_order_acquire) == dirty_state) {
+    if ((dirty_pages_[page].load(std::memory_order_acquire) & bit) == 0U) {
       return true;
     }
   }

@@ -216,4 +216,153 @@ nonisolated final class BridgeInteropTests: XCTestCase {
     XCTAssertNotEqual(xello_engine_attach_metal_layer(nil, nil), 0)
     XCTAssertNotEqual(xello_engine_detach_metal_layer(nil), 0)
   }
+
+  func testBug16LazyEngineCreateIsLightweightAndIdleSafe() throws {
+    let start = CFAbsoluteTimeGetCurrent()
+    let engine = try XCTUnwrap(xello_engine_create())
+    let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1_000.0
+    defer { xello_engine_destroy(engine) }
+
+    XCTAssertLessThan(
+      elapsedMs,
+      50.0,
+      "xello_engine_create() must defer heavy 512 MiB UMA + Metal + AUHAL init off @MainActor."
+    )
+    XCTAssertEqual(xello_engine_get_session_state(engine), XELLO_SESSION_IDLE)
+
+    XCTAssertEqual(
+      xello_engine_set_readback_mode_with_source(
+        engine,
+        XELLO_READBACK_MODE_FAST,
+        XELLO_CVAR_SOURCE_RUNTIME_OVERRIDE
+      ),
+      0
+    )
+    XCTAssertEqual(xello_engine_get_readback_mode(engine), XELLO_READBACK_MODE_FAST)
+    XCTAssertEqual(
+      xello_engine_set_readback_mode_with_source(
+        engine,
+        XELLO_READBACK_MODE_AUTO,
+        XELLO_CVAR_SOURCE_GLOBAL_CONFIG
+      ),
+      0
+    )
+  }
+
+  private static let sampleMultiSectionToml = """
+    title_name = "Halo 4"
+    title_id = "4D530919"
+    notes = \"\"\"Blam! Engine:
+    - Multi-disc test\"\"\"
+
+    [engine]
+    family = "Blam!"
+    developer = "343 Industries"
+
+    [multi_disc]
+    disc_count = 2
+    pairing_mode = "install_content_disc"
+
+    [cvars.gpu]
+    edram_mode = "auto"
+    readback_mode = "fast"
+    metalfx_mode = "spatial"
+    edr_enabled = true
+
+    [cvars.memory]
+    protect_zero = true
+    scribble_heap = true
+
+    [cvars.xam]
+    license_mask = -1
+
+    [cvars.apu]
+    force_stereo = false
+    """
+
+  func testBug15NonDestructiveQuickOverridesPreserveSectionsAndCanonicalKeys() {
+    let extracted = ProfileTomlService.extractQuickOverrides(from: Self.sampleMultiSectionToml)
+    XCTAssertEqual(extracted, ProfileQuickOverrides(edramMode: "auto", upscaler: "spatial"))
+
+    let updated = ProfileQuickOverrides(
+      edramMode: "tier_b",
+      upscaler: "temporal",
+      hdrEdr: false,
+      protectZero: false,
+      forceStereo: true
+    )
+    let merged = ProfileTomlService.mergingQuickOverrides(
+      updated,
+      into: Self.sampleMultiSectionToml,
+      titleName: "Halo 4",
+      titleIDHex: "4D530919",
+      engineFamily: "Blam!"
+    )
+    XCTAssertNil(ProfileTomlService.validateSyntax(merged, expectedTitleID: 0x4D53_0919))
+    for expected in [
+      "edram_mode = \"tier_b\"", "upscaler = \"temporal\"", "hdr_edr = false",
+      "protect_zero = false", "force_stereo = true", "[multi_disc]", "disc_count = 2",
+      "developer = \"343 Industries\"", "readback_mode = \"fast\"", "scribble_heap = true",
+      "[cvars.xam]", "license_mask = -1",
+    ] {
+      XCTAssertTrue(merged.contains(expected), "Expected preserved/merged line '\(expected)'")
+    }
+    XCTAssertFalse(merged.contains("metalfx_mode"))
+    XCTAssertFalse(merged.contains("edr_enabled"))
+    XCTAssertEqual(ProfileTomlService.extractNotes(from: merged), "Blam! Engine:\n- Multi-disc test")
+  }
+
+  @MainActor
+  func testBug15ActiveSessionRuntimeOverrideAndDirectOpenProfileResolution() throws {
+    let dir = FileManager.default.temporaryDirectory
+      .appendingPathComponent("xello-bug15-\(UUID().uuidString)", isDirectory: true)
+    let userDir = dir.appendingPathComponent("user_profiles", isDirectory: true)
+    let bundledDir = dir.appendingPathComponent("bundled_profiles", isDirectory: true)
+    try FileManager.default.createDirectory(at: userDir, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: bundledDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    try "title_id = \"4D530919\"\n[cvars.gpu]\nhdr_edr = true\n".write(
+      to: userDir.appendingPathComponent("4D530919.toml"),
+      atomically: true,
+      encoding: .utf8
+    )
+    XCTAssertEqual(
+      EmulatorSession.resolveProfilesDirectory(
+        forTitleID: 0x4D53_0919,
+        userProfilesDir: userDir.path,
+        bundledProfilesDir: bundledDir.path
+      ),
+      userDir.path
+    )
+    XCTAssertEqual(
+      EmulatorSession.resolveProfilesDirectory(
+        forTitleID: 0x1122_3344,
+        userProfilesDir: userDir.path,
+        bundledProfilesDir: bundledDir.path
+      ),
+      bundledDir.path
+    )
+    XCTAssertFalse(SessionState.idle.isActive)
+    XCTAssertTrue(SessionState.running.isActive)
+
+    let capabilities = try HardwareCheck.probe()
+    let suite = "com.xello.tests.bug15.\(UUID().uuidString)"
+    let prefs = AppPreferences(defaults: UserDefaults(suiteName: suite) ?? .standard)
+    let session = EmulatorSession(
+      probeResult: .success(capabilities),
+      preferences: prefs,
+      bundledProfilesDir: bundledDir.path,
+      userProfilesDir: userDir.path,
+      autoStartTelemetry: false
+    )
+    defer { session.shutdownSynchronously() }
+
+    session.sessionState = .running
+    session.updateReadbackMode(.fast)
+    XCTAssertEqual(session.bridgeReadbackMode, .fast)
+    session.sessionState = .idle
+    session.updateReadbackMode(.auto)
+    XCTAssertEqual(session.bridgeReadbackMode, .auto)
+  }
 }

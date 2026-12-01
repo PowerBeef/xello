@@ -1350,11 +1350,11 @@ void RtlImageXexHeaderField(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     std::uint32_t ptr = 0U;
     {
       std::scoped_lock lock(state->misc_mutex);
-      if (state->cached_xex_exec_info_guest_ptr == 0U) {
-        state->cached_xex_exec_info_guest_ptr =
-            ks.AllocateKernelMemory(sizeof(Xex2RawExecutionInfo), 16U);
+      std::uint32_t& cached = state->cached_xex_exec_info_ptrs[mod];
+      if (cached == 0U) {
+        cached = ks.AllocateKernelMemory(sizeof(Xex2RawExecutionInfo), 16U);
       }
-      ptr = state->cached_xex_exec_info_guest_ptr;
+      ptr = cached;
     }
     if (ptr != 0U) {
       Xex2RawExecutionInfo raw{};
@@ -1379,10 +1379,11 @@ void RtlImageXexHeaderField(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     std::uint32_t ptr = 0U;
     {
       std::scoped_lock lock(state->misc_mutex);
-      if (state->cached_xex_tls_info_guest_ptr == 0U) {
-        state->cached_xex_tls_info_guest_ptr = ks.AllocateKernelMemory(sizeof(Xex2RawTlsInfo), 16U);
+      std::uint32_t& cached = state->cached_xex_tls_info_ptrs[mod];
+      if (cached == 0U) {
+        cached = ks.AllocateKernelMemory(sizeof(Xex2RawTlsInfo), 16U);
       }
-      ptr = state->cached_xex_tls_info_guest_ptr;
+      ptr = cached;
     }
     if (ptr != 0U) {
       Xex2RawTlsInfo raw{};
@@ -2550,7 +2551,7 @@ void RtlSnwprintf(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t fmt_ptr = ArgGuestAddr(ctx, 2U);
   if (mem == nullptr || !mem->IsInitialized() || dst_ptr == 0U || fmt_ptr == 0U ||
       max_chars == 0U) {
-    ReturnU32(ctx, 0U);
+    ReturnS32(ctx, -1);
     return;
   }
 
@@ -2564,6 +2565,7 @@ void RtlSnwprintf(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::string formatted =
       FormatGuestPrintfFromString(*mem, narrow_fmt, reader, /*is_wide_fmt=*/true);
 
+  const bool truncated = formatted.size() >= static_cast<std::size_t>(max_chars);
   const std::uint32_t to_write =
       std::min<std::uint32_t>(static_cast<std::uint32_t>(formatted.size()), max_chars - 1U);
   for (std::uint32_t i = 0U; i < to_write; ++i) {
@@ -2571,7 +2573,11 @@ void RtlSnwprintf(KernelState& ks, cpu::ppc::PPCContext& ctx) {
                               static_cast<std::uint16_t>(static_cast<unsigned char>(formatted[i])));
   }
   mem->Write<std::uint16_t>(dst_ptr + (to_write * 2U), 0U);
-  ReturnU32(ctx, to_write);
+  if (truncated) {
+    ReturnS32(ctx, -1);
+  } else {
+    ReturnS32(ctx, static_cast<std::int32_t>(to_write));
+  }
 }
 
 void RtlVswprintf(KernelState& ks, cpu::ppc::PPCContext& ctx) {
@@ -2580,19 +2586,27 @@ void RtlVswprintf(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t fmt_ptr = ArgGuestAddr(ctx, 1U);
   const std::uint32_t va_ptr = ArgGuestAddr(ctx, 2U);
   if (mem == nullptr || !mem->IsInitialized() || dst_ptr == 0U || fmt_ptr == 0U) {
-    ReturnU32(ctx, 0U);
+    ReturnS32(ctx, -1);
     return;
   }
+  constexpr std::uint32_t k_max_vswprintf_chars = 1023U;
   if (va_ptr == 0U) {
     std::uint32_t count = 0U;
-    for (; count < 1023U; ++count) {
+    bool found_nul = false;
+    for (; count < k_max_vswprintf_chars; ++count) {
       const auto ch = mem->Read<std::uint16_t>(fmt_ptr + (count * 2U));
       mem->Write<std::uint16_t>(dst_ptr + (count * 2U), ch);
       if (ch == 0U) {
+        found_nul = true;
         break;
       }
     }
-    ReturnU32(ctx, count);
+    if (!found_nul) {
+      mem->Write<std::uint16_t>(dst_ptr + (k_max_vswprintf_chars * 2U), 0U);
+      ReturnS32(ctx, -1);
+      return;
+    }
+    ReturnS32(ctx, static_cast<std::int32_t>(count));
     return;
   }
 
@@ -2605,14 +2619,19 @@ void RtlVswprintf(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::string formatted =
       FormatGuestPrintfFromString(*mem, narrow_fmt, reader, /*is_wide_fmt=*/true);
 
+  const bool truncated = formatted.size() > static_cast<std::size_t>(k_max_vswprintf_chars);
   const std::uint32_t to_write =
-      std::min<std::uint32_t>(static_cast<std::uint32_t>(formatted.size()), 1023U);
+      std::min<std::uint32_t>(static_cast<std::uint32_t>(formatted.size()), k_max_vswprintf_chars);
   for (std::uint32_t i = 0U; i < to_write; ++i) {
     mem->Write<std::uint16_t>(dst_ptr + (i * 2U),
                               static_cast<std::uint16_t>(static_cast<unsigned char>(formatted[i])));
   }
   mem->Write<std::uint16_t>(dst_ptr + (to_write * 2U), 0U);
-  ReturnU32(ctx, to_write);
+  if (truncated) {
+    ReturnS32(ctx, -1);
+  } else {
+    ReturnS32(ctx, static_cast<std::int32_t>(to_write));
+  }
 }
 
 void XexLoadImageHeaders(KernelState& ks, cpu::ppc::PPCContext& ctx) {

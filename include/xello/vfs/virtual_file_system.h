@@ -93,6 +93,7 @@ class VirtualFileSystem {
   [[nodiscard]] VfsDevice* FindDevice(std::string_view path) const;
   [[nodiscard]] std::shared_ptr<VfsDevice> FindDeviceShared(std::string_view path) const;
   [[nodiscard]] std::vector<VfsDevice*> MountedDevices() const;
+  [[nodiscard]] std::vector<std::shared_ptr<VfsDevice>> MountedDevicesShared() const;
 
   // Symbolic links (e.g., "game:", "d:", "cache:", "content:", "update:").
   bool RegisterSymbolicLink(std::string_view link, std::string_view target);
@@ -105,6 +106,8 @@ class VirtualFileSystem {
   VfsStatus OpenFile(std::string_view path, VfsFileAccess access,
                      std::unique_ptr<VfsFile>* out_file) const;
   VfsStatus ReadFileAll(std::string_view path, std::vector<std::byte>* out_data) const;
+  VfsStatus CreateEntryShared(std::string_view path, VfsAttributes attributes,
+                              std::shared_ptr<VfsEntry>* out_entry) const;
   VfsStatus CreateEntry(std::string_view path, VfsAttributes attributes,
                         VfsEntry** out_entry) const;
   VfsStatus DeleteEntry(std::string_view path) const;
@@ -133,6 +136,7 @@ class VirtualFileSystem {
     DiscChangeCallback callback;
   };
 
+  VfsStatus MountDeviceShared(std::shared_ptr<VfsDevice> shared_device);
   [[nodiscard]] std::string ResolveSymbolicLinksLocked(std::string_view path) const;
   [[nodiscard]] std::pair<std::shared_ptr<VfsDevice>, std::string> MatchDeviceLocked(
       std::string_view resolved_path) const;

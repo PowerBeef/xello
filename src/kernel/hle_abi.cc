@@ -20,6 +20,18 @@
 
 namespace xello::kernel {
 
+extern "C" void XelloCooperativeJitUnwind() noexcept {
+  cpu::a64::ActiveGuestThreadState* state = cpu::a64::A64ExceptionHandler::CurrentThreadState();
+  if (state != nullptr && state->has_recovery_jmp && state->recovery_jmp != nullptr) {
+    if (state->ctx != nullptr) {
+      state->ctx->scratch_u32 = 0U;
+      (void)cpu::a64::ReleaseActiveReservation(state->ctx);
+    }
+    state->last_fault = cpu::a64::GuestFaultRecord{};
+    ::siglongjmp(*state->recovery_jmp, 1);
+  }
+}
+
 namespace {
 
 [[nodiscard]] std::string MakeOrdinalKey(std::string_view norm_lib, std::uint16_t ordinal) {
@@ -225,6 +237,7 @@ void HleThunkDispatcher::Shutdown() {
     (void)backend_->InvalidateGuestRange(thunk_region_base, thunk_region_size);
   }
   backend_ = nullptr;
+  terminate_unwind_host_code_ = nullptr;
 
   if (thunk_region_allocated_ && memory_ != nullptr && memory_->IsInitialized()) {
     (void)memory_->Deallocate(thunk_region_base);
@@ -316,11 +329,49 @@ void HleThunkDispatcher::WriteGuestThunkStub(std::uint32_t thunk_guest_addr, std
   memory_->Write<std::uint32_t>(thunk_guest_addr + 12U, 0x60000000U);
 }
 
+void HleThunkDispatcher::EnsureTerminateUnwindStubLocked() {
+  if (backend_ == nullptr || !backend_->IsInitialized()) {
+    terminate_unwind_host_code_ = nullptr;
+    return;
+  }
+  if (void* existing = backend_->code_cache().LookupCompiledEntry(terminate_unwind_guest_addr);
+      existing != nullptr) {
+    terminate_unwind_host_code_ = existing;
+    return;
+  }
+  const auto target = reinterpret_cast<std::uintptr_t>(&XelloCooperativeJitUnwind);
+  const auto imm0 = static_cast<std::uint32_t>((target >> 0U) & 0xFFFFU);
+  const auto imm1 = static_cast<std::uint32_t>((target >> 16U) & 0xFFFFU);
+  const auto imm2 = static_cast<std::uint32_t>((target >> 32U) & 0xFFFFU);
+  const auto imm3 = static_cast<std::uint32_t>((target >> 48U) & 0xFFFFU);
+  // Minimal leaf ARM64 stub in MAP_JIT: BTI jc; MOVZ/MOVK x16, #&XelloCooperativeJitUnwind; BR x16.
+  // Entered via tail-branch from compiled HLE thunks strictly after DispatchExternTrampoline has
+  // returned and destroyed all C++ frames.
+  const std::array<std::uint32_t, 6> stub_words = {
+      0xD50324DFU,                 // bti jc
+      0xD2800010U | (imm0 << 5U),  // movz x16, #imm0
+      0xF2A00010U | (imm1 << 5U),  // movk x16, #imm1, lsl #16
+      0xF2C00010U | (imm2 << 5U),  // movk x16, #imm2, lsl #32
+      0xF2E00010U | (imm3 << 5U),  // movk x16, #imm3, lsl #48
+      0xD61F0200U,                 // br x16
+  };
+  void* host_stub = backend_->code_cache().CommitCode(stub_words);
+  if (host_stub != nullptr) {
+    memory::ShadowPageTable* spt =
+        (memory_ != nullptr && memory_->IsInitialized()) ? &memory_->shadow_page_table() : nullptr;
+    backend_->code_cache().RegisterGuestEntry(terminate_unwind_guest_addr, thunk_stride, host_stub,
+                                              spt);
+    terminate_unwind_host_code_ = host_stub;
+  }
+}
+
 void* HleThunkDispatcher::CompileThunkIntoBackendLocked(const HandlerRecord& record) {
   if (backend_ == nullptr || !backend_->IsInitialized() || record.thunk_guest_addr == 0U ||
       record.hle_id == 0U) {
     return nullptr;
   }
+
+  EnsureTerminateUnwindStubLocked();
 
   cpu::hir::HIRBuilder builder;
   builder.SetFunctionName(record.name.empty() ? ("hle_" + std::to_string(record.hle_id))
@@ -329,6 +380,23 @@ void* HleThunkDispatcher::CompileThunkIntoBackendLocked(const HandlerRecord& rec
   builder.SetGuestPc(record.thunk_guest_addr);
   builder.CallExtern(hle_extern_id_base | static_cast<std::uint64_t>(record.hle_id),
                      cpu::hir::CallFlags::kNone);
+  if (terminate_unwind_host_code_ != nullptr) {
+    // Cooperative termination check back at the clean MAP_JIT boundary (0 C++ frames on stack):
+    // DispatchExternCall sets PPCContext::scratch_u32 = hle_terminate_sentinel and returns
+    // cleanly through DispatchExternTrampoline; only here in pure JIT do we tail-branch into
+    // XelloCooperativeJitUnwind!
+    cpu::hir::HIRLabel* continue_label = builder.NewLabel();
+    cpu::hir::HIRValue* term_flag = builder.LoadContext(
+        static_cast<std::uint32_t>(cpu::ppc::OffsetOfScratchU32()), cpu::hir::TypeName::kInt32);
+    cpu::hir::HIRValue* is_terminating =
+        builder.CompareEq(term_flag, builder.LoadConstantUint32(hle_terminate_sentinel));
+    builder.BranchFalse(is_terminating, continue_label);
+    builder.StoreContext(static_cast<std::uint32_t>(cpu::ppc::OffsetOfScratchU32()),
+                         builder.LoadConstantUint32(0U));
+    builder.Call(terminate_unwind_guest_addr,
+                 cpu::hir::CallFlags::kTail | cpu::hir::CallFlags::kNoReturn);
+    builder.MarkLabel(continue_label);
+  }
   builder.Return();
   builder.Finalize();
 
@@ -345,10 +413,12 @@ void* HleThunkDispatcher::CompileThunkIntoBackendLocked(const HandlerRecord& rec
 void HleThunkDispatcher::AttachBackend(cpu::a64::A64Backend* backend) {
   std::unique_lock lock(dispatch_mutex_);
   backend_ = backend;
+  terminate_unwind_host_code_ = nullptr;
   if (backend_ == nullptr || !backend_->IsInitialized()) {
     return;
   }
 
+  EnsureTerminateUnwindStubLocked();
   backend_->SetExternCallHandler([this](cpu::ppc::PPCContext* ctx, std::uint64_t extern_symbol_id) {
     DispatchExternCall(ctx, extern_symbol_id);
   });
@@ -570,10 +640,10 @@ void HleThunkDispatcher::DispatchExternCall(cpu::ppc::PPCContext* ctx,
 
   DispatchExternCallImpl(ctx, extern_symbol_id);
 
-  // All local std::strings and locks in DispatchExternCallImpl are now destroyed.
-  // If the current guest thread or title was terminated (ExTerminateThread,
-  // ExTerminateTitleProcess, XamLoaderTerminateTitle, or bounded timeout), unwind cleanly
-  // out of ExecuteGuarded so terminated guest PPC code never resumes.
+  // Never siglongjmp across C++ frames (A64Backend::DispatchExternTrampoline holds an
+  // ExternCallHandler std::function + try/catch frame!). Instead, signal cooperative termination
+  // via PPCContext::scratch_u32 so we return cleanly through C++ and unwind strictly at the pure
+  // MAP_JIT thunk boundary via XelloCooperativeJitUnwind.
   const XThread* current_thread = XThread::GetCurrentThread();
   const bool thread_terminating =
       (current_thread != nullptr && current_thread->IsTerminationRequested());
@@ -581,15 +651,12 @@ void HleThunkDispatcher::DispatchExternCall(cpu::ppc::PPCContext* ctx,
       (kernel_state_ != nullptr &&
        (kernel_state_->IsTitleTerminationRequested() || kernel_state_->IsShuttingDown()));
   if (!thread_terminating && !title_terminating) {
+    ctx->scratch_u32 = 0U;
     return;
   }
 
-  cpu::a64::ActiveGuestThreadState* state = cpu::a64::A64ExceptionHandler::CurrentThreadState();
-  if (state != nullptr && state->has_recovery_jmp && state->recovery_jmp != nullptr) {
-    (void)cpu::a64::ReleaseActiveReservation(ctx);
-    state->last_fault = cpu::a64::GuestFaultRecord{};
-    ::siglongjmp(*state->recovery_jmp, 1);
-  }
+  (void)cpu::a64::ReleaseActiveReservation(ctx);
+  ctx->scratch_u32 = hle_terminate_sentinel;
 }
 
 void HleThunkDispatcher::RecordUnimplementedOrdinal(std::string_view library, std::uint16_t ordinal,

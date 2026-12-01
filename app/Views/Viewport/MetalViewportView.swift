@@ -371,7 +371,7 @@ final class MetalViewportNSView: NSView {
       shiftDown = nextShift
       let mapped =
         (keyCode == ModifierKeyCode.rightShift)
-        ? ModifierKeyCode.leftShift
+        ? ModifierKeyCode.rightShift
         : ModifierKeyCode.leftShift
       onKeyEvent?(mapped, nextShift)
     }
@@ -379,7 +379,7 @@ final class MetalViewportNSView: NSView {
       controlDown = nextControl
       let mapped =
         (keyCode == ModifierKeyCode.rightControl)
-        ? ModifierKeyCode.leftControl
+        ? ModifierKeyCode.rightControl
         : ModifierKeyCode.leftControl
       onKeyEvent?(mapped, nextControl)
     }
@@ -387,7 +387,7 @@ final class MetalViewportNSView: NSView {
       optionDown = nextOption
       let mapped =
         (keyCode == ModifierKeyCode.rightOption)
-        ? ModifierKeyCode.leftOption
+        ? ModifierKeyCode.rightOption
         : ModifierKeyCode.leftOption
       onKeyEvent?(mapped, nextOption)
     }

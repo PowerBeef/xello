@@ -52,12 +52,12 @@ struct GuestKpcr {
   base::be<std::uint32_t> stack_end_ptr;   // +0x074: low end (limit) of guest stack
   std::uint8_t pad_078[0x88];              // +0x078
   base::be<std::uint32_t> current_thread;  // +0x100: pointer to GuestKthread
-  std::uint8_t pad_104[0x08];              // +0x104
+  std::uint8_t pad_104[0x07];              // +0x104..0x10A
+  std::uint8_t current_irql;               // +0x10B: 0=PASSIVE, 2=DISPATCH (authentic 1-byte UCHAR)
   std::uint8_t current_cpu;                // +0x10C: hardware thread index (0..5)
-  std::uint8_t pad_10d[0x43];              // +0x10D
+  std::uint8_t pad_10d[0x43];              // +0x10D..0x14F
   base::be<std::uint32_t> dpc_active;      // +0x150: non-zero while executing a DPC
-  base::be<std::uint32_t> current_irql;    // +0x154: 0=PASSIVE, 2=DISPATCH
-  std::uint8_t pad_158[0xEA8];             // +0x158..0xFFF
+  std::uint8_t pad_154[0xEAC];             // +0x154..0xFFF
 };
 
 static_assert(sizeof(GuestKpcr) == 0x1000U);
@@ -68,9 +68,10 @@ static_assert(offsetof(GuestKpcr, pcr_ptr) == 0x030U);
 static_assert(offsetof(GuestKpcr, stack_base_ptr) == 0x070U);
 static_assert(offsetof(GuestKpcr, stack_end_ptr) == 0x074U);
 static_assert(offsetof(GuestKpcr, current_thread) == 0x100U);
+static_assert(offsetof(GuestKpcr, current_irql) == 0x10BU);
+static_assert(sizeof(GuestKpcr::current_irql) == 1U);
 static_assert(offsetof(GuestKpcr, current_cpu) == 0x10CU);
 static_assert(offsetof(GuestKpcr, dpc_active) == 0x150U);
-static_assert(offsetof(GuestKpcr, current_irql) == 0x154U);
 
 // Xbox 360 Kernel Thread Control Block (X_KTHREAD), pointed to by KPCR+0x100.
 //
@@ -189,6 +190,8 @@ struct DpcEntry {
   std::uint32_t arg1 = 0U;
   std::uint32_t arg2 = 0U;
   std::uint32_t arg3 = 0U;
+  // 0..5 temporarily sets KPCR/KTHREAD current_cpu during DPC execution; >= 6 keeps worker default.
+  std::uint32_t target_cpu = 0xFFFFFFFFU;
   std::function<void()> host_callback;
 };
 
@@ -266,6 +269,23 @@ class XThread : public XObject {
   std::size_t DeliverPendingApcs();
   void Alert();
   [[nodiscard]] bool TestAlert();
+
+  // Critical region APC disable depth (KeEnterCriticalRegion / KeLeaveCriticalRegion).
+  void EnterCriticalRegion() noexcept {
+    apc_disable_count_.fetch_add(1, std::memory_order_acq_rel);
+  }
+  void LeaveCriticalRegion() noexcept {
+    std::int32_t cur = apc_disable_count_.load(std::memory_order_acquire);
+    while (cur > 0 && !apc_disable_count_.compare_exchange_weak(
+                          cur, cur - 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+    }
+  }
+  [[nodiscard]] bool AreApcsDisabled() const noexcept {
+    return apc_disable_count_.load(std::memory_order_acquire) > 0;
+  }
+  [[nodiscard]] std::int32_t apc_disable_count() const noexcept {
+    return apc_disable_count_.load(std::memory_order_acquire);
+  }
 
   // Updates guest stack bounds (stack_base/stack_limit) in both host state and guest KPCR/KTHREAD.
   void SetStackPointers(std::uint32_t stack_base, std::uint32_t stack_limit) noexcept;
@@ -392,6 +412,7 @@ class XThread : public XObject {
   std::atomic<bool> running_{false};
   std::atomic<bool> terminated_{false};
   std::atomic<bool> termination_requested_{false};
+  std::atomic<std::int32_t> apc_disable_count_{0};
 
   // Guarded by wait_coordinator().mutex().
   std::deque<ApcEntry> apc_queue_;
@@ -440,6 +461,8 @@ class DpcDispatcher {
 
   void QueueDpc(std::uint32_t routine, std::uint32_t context = 0U, std::uint32_t arg1 = 0U,
                 std::uint32_t arg2 = 0U, std::uint32_t arg3 = 0U);
+  void QueueDpcOnCpu(std::uint32_t target_cpu, std::uint32_t routine, std::uint32_t context = 0U,
+                     std::uint32_t arg1 = 0U, std::uint32_t arg2 = 0U, std::uint32_t arg3 = 0U);
   void QueueHostDpc(std::function<void()> callback);
 
   [[nodiscard]] std::uint64_t dispatched_count() const noexcept {

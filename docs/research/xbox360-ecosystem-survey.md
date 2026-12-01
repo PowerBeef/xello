@@ -4,7 +4,7 @@
 # Xbox 360 Emulator Ecosystem Technical Survey & Xello Engineering Dossier
 
 **Scope:** Clean-room architectural survey of **11 active and historical Xbox 360 emulator repositories** compared directly against **Xello** (`com.xello.emulator`, ground-up Apple Silicon / macOS 27 / Metal 4.1, BSD-3-Clause).  
-**Companion Corpus:** Builds upon—without duplicating—[xenia-canary.md](file:///Users/patricedery/Coding%20projects/x-metal/docs/research/xenia-canary.md), [rexglue-sdk.md](file:///Users/patricedery/Coding%20projects/x-metal/docs/research/rexglue-sdk.md), [apple-macos27-metal41.md](file:///Users/patricedery/Coding%20projects/x-metal/docs/research/apple-macos27-metal41.md), [docs/ARCHITECTURE.md](file:///Users/patricedery/Coding%20projects/x-metal/docs/ARCHITECTURE.md), and [tests/playtest/reference_specs/README.md](file:///Users/patricedery/Coding%20projects/x-metal/tests/playtest/reference_specs/README.md).
+**Companion Corpus:** Builds upon—without duplicating—[xenia-canary.md](xenia-canary.md), [rexglue-sdk.md](rexglue-sdk.md), [apple-macos27-metal41.md](apple-macos27-metal41.md), [docs/ARCHITECTURE.md](../ARCHITECTURE.md), and [tests/playtest/reference_specs/README.md](../../tests/playtest/reference_specs/README.md).
 
 ---
 
@@ -79,7 +79,7 @@ flowchart TD
 
 ### 2.1 Desktop Upstream Lineage: Xenia & Xenia Canary (2025–2026 Delta)
 
-> *Note: Xenia Canary's foundational CPU/HIR/A64, 512 MiB memory map, 16 KiB page hazards, Xenos R500 eDRAM/UCODE, Kernel HLE, VFS, and XMA2 architecture are already documented exhaustively in [docs/research/xenia-canary.md](file:///Users/patricedery/Coding%20projects/x-metal/docs/research/xenia-canary.md). This subsection strictly captures the 2025–2026 delta and mainline-vs-Canary divergence.*
+> *Note: Xenia Canary's foundational CPU/HIR/A64, 512 MiB memory map, 16 KiB page hazards, Xenos R500 eDRAM/UCODE, Kernel HLE, VFS, and XMA2 architecture are already documented exhaustively in [docs/research/xenia-canary.md](xenia-canary.md). This subsection strictly captures the 2025–2026 delta and mainline-vs-Canary divergence.*
 
 1. **Xenia (`xenia-project/xenia`, `BSD-3-Clause`):**
    - Remains the conservative upstream research repository targeting Windows `x86_64` (D3D12 Feature Level 12_0 / SM 6.0 primary, Vulkan secondary).
@@ -103,7 +103,7 @@ flowchart TD
   - **`XNet` Peer-to-Peer Addressing:** Implements `XNet*` address registration, `XNADDR`↔IP resolution, and secure P2P socket translation so retail titles establish real UDP peer sessions without requiring Microsoft's retired/proprietary security associations.
   - **UPnP & System Link LAN Play:** Integrates automatic UPnP port mapping for zero-config hosting behind consumer NAT routers, alongside full **System Link** (Xbox 360 LAN) packet bridging compatible with virtual LAN / tunneling tools (XLink Kai, Radmin VPN).
   - **Content & Licensing Interaction:** Documents how `license_mask` interacts with XBLA/DLC/Title Updates during multiplayer sessions where mismatched TU/DLC manifests reject peers.
-- **Architectural Lesson for Xello:** Xello's `xello-kernel` (`xam.xex`) currently stubs `XNet*` ([ARCHITECTURE.md §6.2](file:///Users/patricedery/Coding%20projects/x-metal/docs/ARCHITECTURE.md#L726)). Designing an explicit, decoupled **`INetworkSystem`** boundary early (paralleling `IGraphicsSystem`/`IAudioSystem`/`IInputSystem`) allows clean-room local System Link over macOS `Network.framework`/BSD sockets + Bonjour discovery (and optional user-configured REST matchmaking) later without coupling network I/O into core HLE.
+- **Architectural Lesson for Xello:** Xello's `xello-kernel` (`xam.xex`) currently stubs `XNet*` ([ARCHITECTURE.md §6.2](../ARCHITECTURE.md#L726)). Designing an explicit, decoupled **`INetworkSystem`** boundary early (paralleling `IGraphicsSystem`/`IAudioSystem`/`IInputSystem`) allows clean-room local System Link over macOS `Network.framework`/BSD sockets + Bonjour discovery (and optional user-configured REST matchmaking) later without coupling network I/O into core HLE.
 
 ---
 
@@ -131,7 +131,7 @@ flowchart TD
 - **Verified Architectural Innovations:**
   1. **`xenios-jp/spirv2air` (Direct `SPIR-V → Apple AIR .metallib`):**
      - Rather than paying SPIRV-Cross MSL string-compile latency or redistributing Apple's closed-source `libmetalirconverter.dylib` + Mesa `spirv_to_dxil`, XeniOS built **`spirv2air`**: a lightweight, LLVM-free compiler emitting **Apple Intermediate Representation (AIR)** binary `.metallib` archives directly from SPIR-V for game shaders, eDRAM dump/transfer shaders, and tessellated surfaces (demonstrated on *Fable II*).
-     - *Strategic Verdict for Xello:* While `spirv2air` solves cold-compile stutter on resource-constrained iPhones, **Apple AIR is an undocumented, private LLVM-derived bitcode format** that Apple can mutate in any macOS/Xcode point release. Xello's architecture explicitly **forbids undocumented private AIR bitcode** ([ARCHITECTURE.md §1.3](file:///Users/patricedery/Coding%20projects/x-metal/docs/ARCHITECTURE.md#L57)), achieving the same zero-stutter goal safely via Apple's official Metal 4.1 **unspecialized flexible PSOs + parallel Efficiency-core `MTL4Compiler` + persistent binary `MTL4Archive` (`MTL4PipelineDataSetSerializer`)**.
+     - *Strategic Verdict for Xello:* While `spirv2air` solves cold-compile stutter on resource-constrained iPhones, **Apple AIR is an undocumented, private LLVM-derived bitcode format** that Apple can mutate in any macOS/Xcode point release. Xello's architecture explicitly **forbids undocumented private AIR bitcode** ([ARCHITECTURE.md §1.3](../ARCHITECTURE.md#L57)), achieving the same zero-stutter goal safely via Apple's official Metal 4.1 **unspecialized flexible PSOs + parallel Efficiency-core `MTL4Compiler` + persistent binary `MTL4Archive` (`MTL4PipelineDataSetSerializer`)**.
   2. **Legacy Metal Patch Tessellation vs. Metal 4 Removal:**
      - XeniOS routes tessellated surfaces (*Fable II*) through Metal 3's legacy patch-drawing pipeline (`drawPatches:`). On **macOS 27 Metal 4.1**, Apple **removed** `drawPatches:` / `drawIndexedPatches:` / `setTessellationFactorBuffer:` from `MTL4RenderCommandEncoder`! Xello's `MTL4MeshRenderPipelineDescriptor` (Object + Mesh shaders) cleanly unifies both Xenos tessellation and primitive expansion (`kRectangleList`, `kQuadList`, sized `kPointList`) on pure Metal 4.1.
   3. **Apple Silicon TXM (Trusted Execution Monitor) & JIT Broker (`brk #0xf00d`):**
@@ -241,7 +241,7 @@ Every item below is a concrete, clean-room improvement grounded in empirical fin
 
 ## 4. Competitive Benchmarking & Visual-Comparison Protocol
 
-Xello's verification system already establishes **original retail Xbox 360 hardware** as the single source of visual truth via [tests/playtest/reference_specs/README.md](file:///Users/patricedery/Coding%20projects/x-metal/tests/playtest/reference_specs/README.md). Peer emulators (`xenia-edge`, `xenia-canary`, `macXenos`, `XeniOS`) are valuable **strictly as a Tier-2 secondary diagnostic & competitive performance benchmark**, never as visual ground truth.
+Xello's verification system already establishes **original retail Xbox 360 hardware** as the single source of visual truth via [tests/playtest/reference_specs/README.md](../../tests/playtest/reference_specs/README.md). Peer emulators (`xenia-edge`, `xenia-canary`, `macXenos`, `XeniOS`) are valuable **strictly as a Tier-2 secondary diagnostic & competitive performance benchmark**, never as visual ground truth.
 
 ### 4.1 Strict Truth Hierarchy (Real Hardware Always Wins)
 

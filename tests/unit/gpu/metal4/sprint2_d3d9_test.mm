@@ -24,11 +24,15 @@
 #include <atomic>
 #include <bit>
 #include <catch2/catch_test_macros.hpp>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <mutex>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -337,12 +341,10 @@ void ConfigureStandardRt(RegisterFile& regs, std::uint32_t w,
   return {rgba[off + 0U], rgba[off + 1U], rgba[off + 2U], rgba[off + 3U]};
 }
 
-[[nodiscard]] TextureFetchConstant Make2DTextureFetch(std::uint32_t phys_addr, std::uint32_t width,
-                                                      std::uint32_t height, TextureFormat fmt,
-                                                      Endian endian, bool tiled,
-                                                      std::array<std::uint8_t, 4U> swiz = {0, 1, 2,
-                                                                                           3}) {
-  const std::uint32_t pitch_px = static_cast<std::uint32_t>(xello::base::AlignUp(width, 32U));
+[[nodiscard]] TextureFetchConstant Make2DTextureFetch(
+    std::uint32_t phys_addr, std::uint32_t width, std::uint32_t height, TextureFormat fmt,
+    Endian endian, bool tiled, std::array<std::uint8_t, 4U> swiz = {0, 1, 2, 3}) {
+  const auto pitch_px = static_cast<std::uint32_t>(xello::base::AlignUp(width, 32U));
   TextureFetchConstant tfc{};
   tfc.words[0] = 2U | ((tiled ? 1U : 0U) << 31U) | (((pitch_px / 32U) & 0x1FFU) << 22U);
   tfc.words[1] = (static_cast<std::uint32_t>(fmt) & 0x3FU) |
@@ -359,7 +361,7 @@ void ConfigureStandardRt(RegisterFile& regs, std::uint32_t w,
 }
 
 [[nodiscard]] std::uint16_t Float32ToHalfBits(float v) noexcept {
-  const __fp16 h = static_cast<__fp16>(v);
+  const auto h = static_cast<__fp16>(v);
   std::uint16_t bits = 0U;
   std::memcpy(&bits, &h, sizeof(bits));
   return bits;
@@ -477,7 +479,8 @@ TEST_CASE("Sprint 2 D3D9-GAP-01: Live VdSwap frontbuffer untile, MetalFxPresente
   // 2. Linear 2_10_10_10_FLOAT_EDRAM (7e3 HDR) frontbuffer via SwapSurface (RGBA16F -> RGBA8).
   constexpr std::uint32_t k_fb_7e3_phys = 0x00840000U;
   auto* fb_7e3_ram = memory.TranslatePhysical(k_fb_7e3_phys);
-  const std::uint32_t hdr_word = Pack7e3Rgb10A2(Float4{0.75F, 0.25F, 0.50F, 1.0F});
+  const std::uint32_t hdr_word =
+      Pack7e3Rgb10A2(Float4{.x = 0.75F, .y = 0.25F, .z = 0.50F, .w = 1.0F});
   for (std::uint32_t y = 0U; y < k_h; ++y) {
     for (std::uint32_t x = 0U; x < k_w; ++x) {
       xello::base::StoreBigEndian<std::uint32_t>(fb_7e3_ram + ((y * k_w + x) * 4U), hdr_word);
@@ -529,24 +532,39 @@ TEST_CASE("Sprint 2 D3D9-GAP-01: Live VdSwap frontbuffer untile, MetalFxPresente
   CHECK(std::abs(static_cast<int>(p_f16[1]) - 191) <= 6);
   CHECK(p_f16[2] >= 250U);
 
-  // 4. Live CAMetalLayer + MetalFxPresenter (MTL4FXSpatialScaler 64x64 -> 128x128) + DisplayLink!
+  // 4. Live CAMetalLayer + CAMetalDisplayLink + MetalFxPresenter (MTL4FXSpatialScaler 64->128)!
   @autoreleasepool {
     CAMetalLayer* layer = [CAMetalLayer layer];
     layer.device = MTLCreateSystemDefaultDevice();
+    layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
     layer.drawableSize = CGSizeMake(128.0, 128.0);
     layer.framebufferOnly = NO;
+    // Acquire a real live CAMetalDrawable before CAMetalDisplayLink attaches (macOS 27 forbids
+    // calling -nextDrawable directly once a CAMetalDisplayLink owns the layer), then deliver it
+    // through DispatchSyntheticUpdateForTesting to exercise the exact live DisplayLink path!
+    id<CAMetalDrawable> live_drawable = [layer nextDrawable];
+    REQUIRE(live_drawable != nil);
+
     REQUIRE(gpu.AttachPresentationLayer((__bridge void*)layer));
     gpu.SetUpscalerMode(UpscalerMode::kSpatial);
 
-    @try {
-      (void)gpu.SwapSurface(swap_f16);
-    } @catch (NSException* ex) {
-      FAIL("SwapSurface threw NSException: " << ex.name.UTF8String << " - "
-                                             << ex.reason.UTF8String);
-    }
+    // SwapSurface untiles the frontbuffer & caches it for DisplayLink without throwing
+    // CAMetalLayerInvalidOperation!
+    (void)gpu.SwapSurface(swap_f16);
+
+    DisplayLinkUpdate upd{};
+    upd.drawable_handle = (__bridge void*)live_drawable;
+    upd.drawable_texture_handle = (__bridge void*)live_drawable.texture;
+    upd.drawable_width = static_cast<std::uint32_t>(live_drawable.texture.width);
+    upd.drawable_height = static_cast<std::uint32_t>(live_drawable.texture.height);
+    upd.target_timestamp_s = CACurrentMediaTime() + 0.008;
+    upd.target_presentation_timestamp_s = upd.target_timestamp_s + 0.008;
+    gpu.display_link()->DispatchSyntheticUpdateForTesting(upd);
+
     const Metal4GraphicsStats st = gpu.Stats();
     CHECK(st.layer_attached);
     CHECK(st.display_link.frames_presented >= 1U);
+    CHECK(st.display_link.present_at_time_count >= 1U);
     CHECK(st.metalfx.spatial_passes_encoded >= 1U);
     CHECK(st.metalfx.present_blits_encoded >= 1U);
 
@@ -566,12 +584,12 @@ TEST_CASE("Sprint 2 D3D9-GAP-01: Live VdSwap frontbuffer untile, MetalFxPresente
 
   constexpr std::uint32_t k_vb_phys = 0x00900000U;
   const std::array<VertexPosColor, 6U> quad = {{
-      {-1.0F, -1.0F, 0.5F, 1.0F, 0.8F, 0.4F, 0.2F, 1.0F},
-      {1.0F, -1.0F, 0.5F, 1.0F, 0.8F, 0.4F, 0.2F, 1.0F},
-      {1.0F, 1.0F, 0.5F, 1.0F, 0.8F, 0.4F, 0.2F, 1.0F},
-      {-1.0F, -1.0F, 0.5F, 1.0F, 0.8F, 0.4F, 0.2F, 1.0F},
-      {1.0F, 1.0F, 0.5F, 1.0F, 0.8F, 0.4F, 0.2F, 1.0F},
-      {-1.0F, 1.0F, 0.5F, 1.0F, 0.8F, 0.4F, 0.2F, 1.0F},
+      {.x = -1.0F, .y = -1.0F, .z = 0.5F, .w = 1.0F, .r = 0.8F, .g = 0.4F, .b = 0.2F, .a = 1.0F},
+      {.x = 1.0F, .y = -1.0F, .z = 0.5F, .w = 1.0F, .r = 0.8F, .g = 0.4F, .b = 0.2F, .a = 1.0F},
+      {.x = 1.0F, .y = 1.0F, .z = 0.5F, .w = 1.0F, .r = 0.8F, .g = 0.4F, .b = 0.2F, .a = 1.0F},
+      {.x = -1.0F, .y = -1.0F, .z = 0.5F, .w = 1.0F, .r = 0.8F, .g = 0.4F, .b = 0.2F, .a = 1.0F},
+      {.x = 1.0F, .y = 1.0F, .z = 0.5F, .w = 1.0F, .r = 0.8F, .g = 0.4F, .b = 0.2F, .a = 1.0F},
+      {.x = -1.0F, .y = 1.0F, .z = 0.5F, .w = 1.0F, .r = 0.8F, .g = 0.4F, .b = 0.2F, .a = 1.0F},
   }};
   WriteBeVertices(memory, k_vb_phys, quad);
 
@@ -659,12 +677,18 @@ TEST_CASE("Sprint 2 D3D9-GAP-02: Single-applied positive and negative BaseVertex
       {0.0F, 0.0F, 1.0F},  // 12..17: BLUE
   }};
   for (const auto& c : colors) {
-    verts.push_back({-1.0F, -1.0F, 0.5F, 1.0F, c[0], c[1], c[2], 1.0F});
-    verts.push_back({1.0F, -1.0F, 0.5F, 1.0F, c[0], c[1], c[2], 1.0F});
-    verts.push_back({1.0F, 1.0F, 0.5F, 1.0F, c[0], c[1], c[2], 1.0F});
-    verts.push_back({-1.0F, -1.0F, 0.5F, 1.0F, c[0], c[1], c[2], 1.0F});
-    verts.push_back({1.0F, 1.0F, 0.5F, 1.0F, c[0], c[1], c[2], 1.0F});
-    verts.push_back({-1.0F, 1.0F, 0.5F, 1.0F, c[0], c[1], c[2], 1.0F});
+    verts.push_back(
+        {.x = -1.0F, .y = -1.0F, .z = 0.5F, .w = 1.0F, .r = c[0], .g = c[1], .b = c[2], .a = 1.0F});
+    verts.push_back(
+        {.x = 1.0F, .y = -1.0F, .z = 0.5F, .w = 1.0F, .r = c[0], .g = c[1], .b = c[2], .a = 1.0F});
+    verts.push_back(
+        {.x = 1.0F, .y = 1.0F, .z = 0.5F, .w = 1.0F, .r = c[0], .g = c[1], .b = c[2], .a = 1.0F});
+    verts.push_back(
+        {.x = -1.0F, .y = -1.0F, .z = 0.5F, .w = 1.0F, .r = c[0], .g = c[1], .b = c[2], .a = 1.0F});
+    verts.push_back(
+        {.x = 1.0F, .y = 1.0F, .z = 0.5F, .w = 1.0F, .r = c[0], .g = c[1], .b = c[2], .a = 1.0F});
+    verts.push_back(
+        {.x = -1.0F, .y = 1.0F, .z = 0.5F, .w = 1.0F, .r = c[0], .g = c[1], .b = c[2], .a = 1.0F});
   }
   WriteBeVertices(memory, k_vb_phys, verts);
 
@@ -770,12 +794,12 @@ TEST_CASE("Sprint 2 D3D9-GAP-03: Half-pixel offset PIX_CENTER toggle and VPOS / 
   const float x0 = px_to_ndc(15.25F);
   const float x1 = px_to_ndc(31.25F);
   const std::array<VertexPosColor, 6U> strip = {{
-      {x0, -1.0F, 0.5F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F},
-      {x1, -1.0F, 0.5F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F},
-      {x1, 1.0F, 0.5F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F},
-      {x0, -1.0F, 0.5F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F},
-      {x1, 1.0F, 0.5F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F},
-      {x0, 1.0F, 0.5F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F},
+      {.x = x0, .y = -1.0F, .z = 0.5F, .w = 1.0F, .r = 1.0F, .g = 1.0F, .b = 1.0F, .a = 1.0F},
+      {.x = x1, .y = -1.0F, .z = 0.5F, .w = 1.0F, .r = 1.0F, .g = 1.0F, .b = 1.0F, .a = 1.0F},
+      {.x = x1, .y = 1.0F, .z = 0.5F, .w = 1.0F, .r = 1.0F, .g = 1.0F, .b = 1.0F, .a = 1.0F},
+      {.x = x0, .y = -1.0F, .z = 0.5F, .w = 1.0F, .r = 1.0F, .g = 1.0F, .b = 1.0F, .a = 1.0F},
+      {.x = x1, .y = 1.0F, .z = 0.5F, .w = 1.0F, .r = 1.0F, .g = 1.0F, .b = 1.0F, .a = 1.0F},
+      {.x = x0, .y = 1.0F, .z = 0.5F, .w = 1.0F, .r = 1.0F, .g = 1.0F, .b = 1.0F, .a = 1.0F},
   }};
   WriteBeVertices(memory, k_vb_strip, strip);
   ConfigureVfc(regs, 0U, k_vb_strip, static_cast<std::uint32_t>(strip.size() * 8U));
@@ -817,7 +841,7 @@ TEST_CASE("Sprint 2 D3D9-GAP-03: Half-pixel offset PIX_CENTER toggle and VPOS / 
 
   // Case D: SQ_PROGRAM_CNTL::param_gen + SQ_CONTEXT_MISC::param_gen_pos = 1 (VPOS + VFACE).
   gpu.OnShaderLoad(ShaderType::kPixel, 0x00102000U, BuildVposVfacePsUcode());
-  regs.SetFloat4Constant(256U, Float4{1.0F / 64.0F, 1.0F / 64.0F, 0.0F, 1.0F});
+  regs.SetFloat4Constant(256U, Float4{.x = 1.0F / 64.0F, .y = 1.0F / 64.0F, .z = 0.0F, .w = 1.0F});
 
   SqProgramCntl prog{};
   prog.set_param_gen(true);
@@ -838,13 +862,13 @@ TEST_CASE("Sprint 2 D3D9-GAP-03: Half-pixel offset PIX_CENTER toggle and VPOS / 
   constexpr std::uint32_t k_vb_vface = 0x00450000U;
   const std::array<VertexPosColor, 6U> vface_tris = {{
       // Left CW in screen space: top-left -> top-right -> bottom-left (CW!)
-      {-0.95F, 0.95F, 0.5F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F},
-      {-0.05F, 0.95F, 0.5F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F},
-      {-0.95F, -0.95F, 0.5F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F},
+      {.x = -0.95F, .y = 0.95F, .z = 0.5F, .w = 1.0F, .r = 1.0F, .g = 1.0F, .b = 1.0F, .a = 1.0F},
+      {.x = -0.05F, .y = 0.95F, .z = 0.5F, .w = 1.0F, .r = 1.0F, .g = 1.0F, .b = 1.0F, .a = 1.0F},
+      {.x = -0.95F, .y = -0.95F, .z = 0.5F, .w = 1.0F, .r = 1.0F, .g = 1.0F, .b = 1.0F, .a = 1.0F},
       // Right CCW in screen space: top-left -> bottom-left -> top-right (CCW!)
-      {0.05F, 0.95F, 0.5F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F},
-      {0.05F, -0.95F, 0.5F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F},
-      {0.95F, 0.95F, 0.5F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F},
+      {.x = 0.05F, .y = 0.95F, .z = 0.5F, .w = 1.0F, .r = 1.0F, .g = 1.0F, .b = 1.0F, .a = 1.0F},
+      {.x = 0.05F, .y = -0.95F, .z = 0.5F, .w = 1.0F, .r = 1.0F, .g = 1.0F, .b = 1.0F, .a = 1.0F},
+      {.x = 0.95F, .y = 0.95F, .z = 0.5F, .w = 1.0F, .r = 1.0F, .g = 1.0F, .b = 1.0F, .a = 1.0F},
   }};
   WriteBeVertices(memory, k_vb_vface, vface_tris);
   ConfigureVfc(regs, 0U, k_vb_vface, static_cast<std::uint32_t>(vface_tris.size() * 8U));
@@ -855,18 +879,18 @@ TEST_CASE("Sprint 2 D3D9-GAP-03: Half-pixel offset PIX_CENTER toggle and VPOS / 
 
   // Sample front-facing left triangle at (10, 12): VPOS = (10, 12) -> R ≈ 40, G ≈ 48, B = 255.
   const auto p_front = SamplePixel(rgba, k_w, 10U, 12U);
-  CHECK(std::abs(static_cast<int>(p_front[0]) - static_cast<int>(std::lround(10.0 * 255.0 / 64.0))) <=
-        4);
-  CHECK(std::abs(static_cast<int>(p_front[1]) - static_cast<int>(std::lround(12.0 * 255.0 / 64.0))) <=
-        4);
+  CHECK(std::abs(static_cast<int>(p_front[0]) -
+                 static_cast<int>(std::lround(10.0 * 255.0 / 64.0))) <= 4);
+  CHECK(std::abs(static_cast<int>(p_front[1]) -
+                 static_cast<int>(std::lround(12.0 * 255.0 / 64.0))) <= 4);
   CHECK(p_front[2] >= 250U);
 
   // Sample back-facing right triangle at (42, 12): VPOS = (42, 12) -> R ≈ 167, G ≈ 48, B = 0.
   const auto p_back = SamplePixel(rgba, k_w, 42U, 12U);
-  CHECK(std::abs(static_cast<int>(p_back[0]) - static_cast<int>(std::lround(42.0 * 255.0 / 64.0))) <=
-        4);
-  CHECK(std::abs(static_cast<int>(p_back[1]) - static_cast<int>(std::lround(12.0 * 255.0 / 64.0))) <=
-        4);
+  CHECK(std::abs(static_cast<int>(p_back[0]) -
+                 static_cast<int>(std::lround(42.0 * 255.0 / 64.0))) <= 4);
+  CHECK(std::abs(static_cast<int>(p_back[1]) -
+                 static_cast<int>(std::lround(12.0 * 255.0 / 64.0))) <= 4);
   CHECK(p_back[2] <= 5U);
 
   gpu.Shutdown();
@@ -908,12 +932,12 @@ TEST_CASE("Sprint 2 D3D9-GAP-04: Tier-A single-sided and two-sided stencil maski
 
   const auto make_quad = [](float x0, float y0, float x1, float y1, float r, float g, float b) {
     return std::array<VertexPosColor, 6U>{{
-        {x0, y0, 0.5F, 1.0F, r, g, b, 1.0F},
-        {x1, y0, 0.5F, 1.0F, r, g, b, 1.0F},
-        {x1, y1, 0.5F, 1.0F, r, g, b, 1.0F},
-        {x0, y0, 0.5F, 1.0F, r, g, b, 1.0F},
-        {x1, y1, 0.5F, 1.0F, r, g, b, 1.0F},
-        {x0, y1, 0.5F, 1.0F, r, g, b, 1.0F},
+        {.x = x0, .y = y0, .z = 0.5F, .w = 1.0F, .r = r, .g = g, .b = b, .a = 1.0F},
+        {.x = x1, .y = y0, .z = 0.5F, .w = 1.0F, .r = r, .g = g, .b = b, .a = 1.0F},
+        {.x = x1, .y = y1, .z = 0.5F, .w = 1.0F, .r = r, .g = g, .b = b, .a = 1.0F},
+        {.x = x0, .y = y0, .z = 0.5F, .w = 1.0F, .r = r, .g = g, .b = b, .a = 1.0F},
+        {.x = x1, .y = y1, .z = 0.5F, .w = 1.0F, .r = r, .g = g, .b = b, .a = 1.0F},
+        {.x = x0, .y = y1, .z = 0.5F, .w = 1.0F, .r = r, .g = g, .b = b, .a = 1.0F},
     }};
   };
   WriteBeVertices(memory, k_vb_center, make_quad(-0.5F, -0.5F, 0.5F, 0.5F, 1.0F, 0.0F, 1.0F));
@@ -923,13 +947,13 @@ TEST_CASE("Sprint 2 D3D9-GAP-04: Tier-A single-sided and two-sided stencil maski
 
   const std::array<VertexPosColor, 6U> two_tris = {{
       // Left half CW (front)
-      {-0.9F, 0.9F, 0.5F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F},
-      {-0.1F, 0.9F, 0.5F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F},
-      {-0.9F, -0.9F, 0.5F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F},
+      {.x = -0.9F, .y = 0.9F, .z = 0.5F, .w = 1.0F, .r = 1.0F, .g = 1.0F, .b = 1.0F, .a = 1.0F},
+      {.x = -0.1F, .y = 0.9F, .z = 0.5F, .w = 1.0F, .r = 1.0F, .g = 1.0F, .b = 1.0F, .a = 1.0F},
+      {.x = -0.9F, .y = -0.9F, .z = 0.5F, .w = 1.0F, .r = 1.0F, .g = 1.0F, .b = 1.0F, .a = 1.0F},
       // Right half CCW (back)
-      {0.1F, 0.9F, 0.5F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F},
-      {0.1F, -0.9F, 0.5F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F},
-      {0.9F, 0.9F, 0.5F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F},
+      {.x = 0.1F, .y = 0.9F, .z = 0.5F, .w = 1.0F, .r = 1.0F, .g = 1.0F, .b = 1.0F, .a = 1.0F},
+      {.x = 0.1F, .y = -0.9F, .z = 0.5F, .w = 1.0F, .r = 1.0F, .g = 1.0F, .b = 1.0F, .a = 1.0F},
+      {.x = 0.9F, .y = 0.9F, .z = 0.5F, .w = 1.0F, .r = 1.0F, .g = 1.0F, .b = 1.0F, .a = 1.0F},
   }};
   WriteBeVertices(memory, k_vb_two_tris, two_tris);
 
@@ -1101,12 +1125,12 @@ TEST_CASE("Sprint 2 D3D9-GAP-05: Tier-A alpha test discard, alpha-to-coverage & 
   regs.Write(Register::kRbClearColor, 0xFFFF0000U);  // Blue clear
   constexpr std::uint32_t k_vb_alpha = 0x00470000U;
   const std::array<VertexPosColor, 6U> alpha_quad = {{
-      {-1.0F, -1.0F, 0.5F, 1.0F, 1.0F, 0.0F, 0.0F, 0.0F},
-      {1.0F, -1.0F, 0.5F, 1.0F, 1.0F, 0.0F, 0.0F, 1.0F},
-      {1.0F, 1.0F, 0.5F, 1.0F, 1.0F, 0.0F, 0.0F, 1.0F},
-      {-1.0F, -1.0F, 0.5F, 1.0F, 1.0F, 0.0F, 0.0F, 0.0F},
-      {1.0F, 1.0F, 0.5F, 1.0F, 1.0F, 0.0F, 0.0F, 1.0F},
-      {-1.0F, 1.0F, 0.5F, 1.0F, 1.0F, 0.0F, 0.0F, 0.0F},
+      {.x = -1.0F, .y = -1.0F, .z = 0.5F, .w = 1.0F, .r = 1.0F, .g = 0.0F, .b = 0.0F, .a = 0.0F},
+      {.x = 1.0F, .y = -1.0F, .z = 0.5F, .w = 1.0F, .r = 1.0F, .g = 0.0F, .b = 0.0F, .a = 1.0F},
+      {.x = 1.0F, .y = 1.0F, .z = 0.5F, .w = 1.0F, .r = 1.0F, .g = 0.0F, .b = 0.0F, .a = 1.0F},
+      {.x = -1.0F, .y = -1.0F, .z = 0.5F, .w = 1.0F, .r = 1.0F, .g = 0.0F, .b = 0.0F, .a = 0.0F},
+      {.x = 1.0F, .y = 1.0F, .z = 0.5F, .w = 1.0F, .r = 1.0F, .g = 0.0F, .b = 0.0F, .a = 1.0F},
+      {.x = -1.0F, .y = 1.0F, .z = 0.5F, .w = 1.0F, .r = 1.0F, .g = 0.0F, .b = 0.0F, .a = 0.0F},
   }};
   WriteBeVertices(memory, k_vb_alpha, alpha_quad);
 
@@ -1145,20 +1169,20 @@ TEST_CASE("Sprint 2 D3D9-GAP-05: Tier-A alpha test discard, alpha-to-coverage & 
   constexpr std::uint32_t k_vb_zpre = 0x00471000U;
   constexpr std::uint32_t k_vb_shade = 0x00472000U;
   const std::array<VertexPosColor, 6U> zpre_quad = {{
-      {-0.5F, -0.5F, 0.25F, 1.0F, 1.0F, 0.0F, 1.0F, 1.0F},
-      {0.5F, -0.5F, 0.25F, 1.0F, 1.0F, 0.0F, 1.0F, 1.0F},
-      {0.5F, 0.5F, 0.25F, 1.0F, 1.0F, 0.0F, 1.0F, 1.0F},
-      {-0.5F, -0.5F, 0.25F, 1.0F, 1.0F, 0.0F, 1.0F, 1.0F},
-      {0.5F, 0.5F, 0.25F, 1.0F, 1.0F, 0.0F, 1.0F, 1.0F},
-      {-0.5F, 0.5F, 0.25F, 1.0F, 1.0F, 0.0F, 1.0F, 1.0F},
+      {.x = -0.5F, .y = -0.5F, .z = 0.25F, .w = 1.0F, .r = 1.0F, .g = 0.0F, .b = 1.0F, .a = 1.0F},
+      {.x = 0.5F, .y = -0.5F, .z = 0.25F, .w = 1.0F, .r = 1.0F, .g = 0.0F, .b = 1.0F, .a = 1.0F},
+      {.x = 0.5F, .y = 0.5F, .z = 0.25F, .w = 1.0F, .r = 1.0F, .g = 0.0F, .b = 1.0F, .a = 1.0F},
+      {.x = -0.5F, .y = -0.5F, .z = 0.25F, .w = 1.0F, .r = 1.0F, .g = 0.0F, .b = 1.0F, .a = 1.0F},
+      {.x = 0.5F, .y = 0.5F, .z = 0.25F, .w = 1.0F, .r = 1.0F, .g = 0.0F, .b = 1.0F, .a = 1.0F},
+      {.x = -0.5F, .y = 0.5F, .z = 0.25F, .w = 1.0F, .r = 1.0F, .g = 0.0F, .b = 1.0F, .a = 1.0F},
   }};
   const std::array<VertexPosColor, 6U> shade_quad = {{
-      {-1.0F, -1.0F, 0.5F, 1.0F, 1.0F, 1.0F, 0.0F, 1.0F},
-      {1.0F, -1.0F, 0.5F, 1.0F, 1.0F, 1.0F, 0.0F, 1.0F},
-      {1.0F, 1.0F, 0.5F, 1.0F, 1.0F, 1.0F, 0.0F, 1.0F},
-      {-1.0F, -1.0F, 0.5F, 1.0F, 1.0F, 1.0F, 0.0F, 1.0F},
-      {1.0F, 1.0F, 0.5F, 1.0F, 1.0F, 1.0F, 0.0F, 1.0F},
-      {-1.0F, 1.0F, 0.5F, 1.0F, 1.0F, 1.0F, 0.0F, 1.0F},
+      {.x = -1.0F, .y = -1.0F, .z = 0.5F, .w = 1.0F, .r = 1.0F, .g = 1.0F, .b = 0.0F, .a = 1.0F},
+      {.x = 1.0F, .y = -1.0F, .z = 0.5F, .w = 1.0F, .r = 1.0F, .g = 1.0F, .b = 0.0F, .a = 1.0F},
+      {.x = 1.0F, .y = 1.0F, .z = 0.5F, .w = 1.0F, .r = 1.0F, .g = 1.0F, .b = 0.0F, .a = 1.0F},
+      {.x = -1.0F, .y = -1.0F, .z = 0.5F, .w = 1.0F, .r = 1.0F, .g = 1.0F, .b = 0.0F, .a = 1.0F},
+      {.x = 1.0F, .y = 1.0F, .z = 0.5F, .w = 1.0F, .r = 1.0F, .g = 1.0F, .b = 0.0F, .a = 1.0F},
+      {.x = -1.0F, .y = 1.0F, .z = 0.5F, .w = 1.0F, .r = 1.0F, .g = 1.0F, .b = 0.0F, .a = 1.0F},
   }};
   WriteBeVertices(memory, k_vb_zpre, zpre_quad);
   WriteBeVertices(memory, k_vb_shade, shade_quad);
@@ -1251,9 +1275,9 @@ TEST_CASE("Sprint 2 D3D9-GAP-06: Y-flipped & reversed-Z viewport, VTE bypass, PA
   // remain visible under CullMode::kBack (proving MTLWinding inversion!).
   constexpr std::uint32_t k_vb_yflip = 0x00480000U;
   const std::array<VertexPosColor, 3U> top_tri_cw = {{
-      {-0.8F, 0.9F, 0.5F, 1.0F, 1.0F, 0.0F, 0.0F, 1.0F},
-      {0.8F, 0.9F, 0.5F, 1.0F, 1.0F, 0.0F, 0.0F, 1.0F},
-      {0.0F, 0.25F, 0.5F, 1.0F, 1.0F, 0.0F, 0.0F, 1.0F},
+      {.x = -0.8F, .y = 0.9F, .z = 0.5F, .w = 1.0F, .r = 1.0F, .g = 0.0F, .b = 0.0F, .a = 1.0F},
+      {.x = 0.8F, .y = 0.9F, .z = 0.5F, .w = 1.0F, .r = 1.0F, .g = 0.0F, .b = 0.0F, .a = 1.0F},
+      {.x = 0.0F, .y = 0.25F, .z = 0.5F, .w = 1.0F, .r = 1.0F, .g = 0.0F, .b = 0.0F, .a = 1.0F},
   }};
   WriteBeVertices(memory, k_vb_yflip, top_tri_cw);
   WriteFloatReg(regs, Register::kPaClVportXScale, 32.0F);
@@ -1276,7 +1300,8 @@ TEST_CASE("Sprint 2 D3D9-GAP-06: Y-flipped & reversed-Z viewport, VTE bypass, PA
   CHECK(SamplePixel(rgba, k_w, 32U, 12U)[0] <= 5U);    // Top half is empty
   CHECK(SamplePixel(rgba, k_w, 32U, 52U)[0] >= 250U);  // Bottom half has RED triangle (not culled!)
 
-  // --- Subtest B: Reversed-Z viewport (z_scale = -1, z_offset = 1) + OpenGL dx_clip_space_def=0 ---
+  // --- Subtest B: Reversed-Z viewport (z_scale = -1, z_offset = 1) + OpenGL dx_clip_space_def=0
+  // ---
   WriteFloatReg(regs, Register::kPaClVportYScale, -32.0F);
   WriteFloatReg(regs, Register::kPaClVportZScale, -1.0F);
   WriteFloatReg(regs, Register::kPaClVportZOffset, 1.0F);
@@ -1295,20 +1320,20 @@ TEST_CASE("Sprint 2 D3D9-GAP-06: Y-flipped & reversed-Z viewport, VTE bypass, PA
   constexpr std::uint32_t k_vb_z02 = 0x00481000U;
   constexpr std::uint32_t k_vb_z06 = 0x00482000U;
   const std::array<VertexPosColor, 6U> quad_z02 = {{
-      {-1.0F, -1.0F, 0.2F, 1.0F, 1.0F, 0.0F, 0.0F, 1.0F},
-      {1.0F, -1.0F, 0.2F, 1.0F, 1.0F, 0.0F, 0.0F, 1.0F},
-      {1.0F, 1.0F, 0.2F, 1.0F, 1.0F, 0.0F, 0.0F, 1.0F},
-      {-1.0F, -1.0F, 0.2F, 1.0F, 1.0F, 0.0F, 0.0F, 1.0F},
-      {1.0F, 1.0F, 0.2F, 1.0F, 1.0F, 0.0F, 0.0F, 1.0F},
-      {-1.0F, 1.0F, 0.2F, 1.0F, 1.0F, 0.0F, 0.0F, 1.0F},
+      {.x = -1.0F, .y = -1.0F, .z = 0.2F, .w = 1.0F, .r = 1.0F, .g = 0.0F, .b = 0.0F, .a = 1.0F},
+      {.x = 1.0F, .y = -1.0F, .z = 0.2F, .w = 1.0F, .r = 1.0F, .g = 0.0F, .b = 0.0F, .a = 1.0F},
+      {.x = 1.0F, .y = 1.0F, .z = 0.2F, .w = 1.0F, .r = 1.0F, .g = 0.0F, .b = 0.0F, .a = 1.0F},
+      {.x = -1.0F, .y = -1.0F, .z = 0.2F, .w = 1.0F, .r = 1.0F, .g = 0.0F, .b = 0.0F, .a = 1.0F},
+      {.x = 1.0F, .y = 1.0F, .z = 0.2F, .w = 1.0F, .r = 1.0F, .g = 0.0F, .b = 0.0F, .a = 1.0F},
+      {.x = -1.0F, .y = 1.0F, .z = 0.2F, .w = 1.0F, .r = 1.0F, .g = 0.0F, .b = 0.0F, .a = 1.0F},
   }};
   const std::array<VertexPosColor, 6U> quad_z06 = {{
-      {-1.0F, -1.0F, 0.6F, 1.0F, 0.0F, 1.0F, 0.0F, 1.0F},
-      {1.0F, -1.0F, 0.6F, 1.0F, 0.0F, 1.0F, 0.0F, 1.0F},
-      {1.0F, 1.0F, 0.6F, 1.0F, 0.0F, 1.0F, 0.0F, 1.0F},
-      {-1.0F, -1.0F, 0.6F, 1.0F, 0.0F, 1.0F, 0.0F, 1.0F},
-      {1.0F, 1.0F, 0.6F, 1.0F, 0.0F, 1.0F, 0.0F, 1.0F},
-      {-1.0F, 1.0F, 0.6F, 1.0F, 0.0F, 1.0F, 0.0F, 1.0F},
+      {.x = -1.0F, .y = -1.0F, .z = 0.6F, .w = 1.0F, .r = 0.0F, .g = 1.0F, .b = 0.0F, .a = 1.0F},
+      {.x = 1.0F, .y = -1.0F, .z = 0.6F, .w = 1.0F, .r = 0.0F, .g = 1.0F, .b = 0.0F, .a = 1.0F},
+      {.x = 1.0F, .y = 1.0F, .z = 0.6F, .w = 1.0F, .r = 0.0F, .g = 1.0F, .b = 0.0F, .a = 1.0F},
+      {.x = -1.0F, .y = -1.0F, .z = 0.6F, .w = 1.0F, .r = 0.0F, .g = 1.0F, .b = 0.0F, .a = 1.0F},
+      {.x = 1.0F, .y = 1.0F, .z = 0.6F, .w = 1.0F, .r = 0.0F, .g = 1.0F, .b = 0.0F, .a = 1.0F},
+      {.x = -1.0F, .y = 1.0F, .z = 0.6F, .w = 1.0F, .r = 0.0F, .g = 1.0F, .b = 0.0F, .a = 1.0F},
   }};
   WriteBeVertices(memory, k_vb_z02, quad_z02);
   WriteBeVertices(memory, k_vb_z06, quad_z06);
@@ -1331,12 +1356,12 @@ TEST_CASE("Sprint 2 D3D9-GAP-06: Y-flipped & reversed-Z viewport, VTE bypass, PA
   regs.Write(Register::kPaClClipCntl, clip.raw);
   constexpr std::uint32_t k_vb_zneg = 0x00483000U;
   const std::array<VertexPosColor, 6U> quad_zneg = {{
-      {-1.0F, -1.0F, -0.5F, 1.0F, 0.0F, 0.0F, 1.0F, 1.0F},
-      {1.0F, -1.0F, -0.5F, 1.0F, 0.0F, 0.0F, 1.0F, 1.0F},
-      {1.0F, 1.0F, -0.5F, 1.0F, 0.0F, 0.0F, 1.0F, 1.0F},
-      {-1.0F, -1.0F, -0.5F, 1.0F, 0.0F, 0.0F, 1.0F, 1.0F},
-      {1.0F, 1.0F, -0.5F, 1.0F, 0.0F, 0.0F, 1.0F, 1.0F},
-      {-1.0F, 1.0F, -0.5F, 1.0F, 0.0F, 0.0F, 1.0F, 1.0F},
+      {.x = -1.0F, .y = -1.0F, .z = -0.5F, .w = 1.0F, .r = 0.0F, .g = 0.0F, .b = 1.0F, .a = 1.0F},
+      {.x = 1.0F, .y = -1.0F, .z = -0.5F, .w = 1.0F, .r = 0.0F, .g = 0.0F, .b = 1.0F, .a = 1.0F},
+      {.x = 1.0F, .y = 1.0F, .z = -0.5F, .w = 1.0F, .r = 0.0F, .g = 0.0F, .b = 1.0F, .a = 1.0F},
+      {.x = -1.0F, .y = -1.0F, .z = -0.5F, .w = 1.0F, .r = 0.0F, .g = 0.0F, .b = 1.0F, .a = 1.0F},
+      {.x = 1.0F, .y = 1.0F, .z = -0.5F, .w = 1.0F, .r = 0.0F, .g = 0.0F, .b = 1.0F, .a = 1.0F},
+      {.x = -1.0F, .y = 1.0F, .z = -0.5F, .w = 1.0F, .r = 0.0F, .g = 0.0F, .b = 1.0F, .a = 1.0F},
   }};
   WriteBeVertices(memory, k_vb_zneg, quad_zneg);
   ConfigureVfc(regs, 0U, k_vb_zneg, 48U);
@@ -1356,12 +1381,12 @@ TEST_CASE("Sprint 2 D3D9-GAP-06: Y-flipped & reversed-Z viewport, VTE bypass, PA
   // MUST land at y in [8, 24] (leaving y = 48 black!).
   constexpr std::uint32_t k_vb_scr = 0x00484000U;
   const std::array<VertexPosColor, 6U> scr_quad = {{
-      {8.0F, 40.0F, 0.5F, 1.0F, 0.0F, 1.0F, 1.0F, 1.0F},
-      {56.0F, 40.0F, 0.5F, 1.0F, 0.0F, 1.0F, 1.0F, 1.0F},
-      {56.0F, 56.0F, 0.5F, 1.0F, 0.0F, 1.0F, 1.0F, 1.0F},
-      {8.0F, 40.0F, 0.5F, 1.0F, 0.0F, 1.0F, 1.0F, 1.0F},
-      {56.0F, 56.0F, 0.5F, 1.0F, 0.0F, 1.0F, 1.0F, 1.0F},
-      {8.0F, 56.0F, 0.5F, 1.0F, 0.0F, 1.0F, 1.0F, 1.0F},
+      {.x = 8.0F, .y = 40.0F, .z = 0.5F, .w = 1.0F, .r = 0.0F, .g = 1.0F, .b = 1.0F, .a = 1.0F},
+      {.x = 56.0F, .y = 40.0F, .z = 0.5F, .w = 1.0F, .r = 0.0F, .g = 1.0F, .b = 1.0F, .a = 1.0F},
+      {.x = 56.0F, .y = 56.0F, .z = 0.5F, .w = 1.0F, .r = 0.0F, .g = 1.0F, .b = 1.0F, .a = 1.0F},
+      {.x = 8.0F, .y = 40.0F, .z = 0.5F, .w = 1.0F, .r = 0.0F, .g = 1.0F, .b = 1.0F, .a = 1.0F},
+      {.x = 56.0F, .y = 56.0F, .z = 0.5F, .w = 1.0F, .r = 0.0F, .g = 1.0F, .b = 1.0F, .a = 1.0F},
+      {.x = 8.0F, .y = 56.0F, .z = 0.5F, .w = 1.0F, .r = 0.0F, .g = 1.0F, .b = 1.0F, .a = 1.0F},
   }};
   WriteBeVertices(memory, k_vb_scr, scr_quad);
   PaClVteCntl vte{};
@@ -1383,7 +1408,8 @@ TEST_CASE("Sprint 2 D3D9-GAP-06: Y-flipped & reversed-Z viewport, VTE bypass, PA
   CHECK(SamplePixel(rgba, k_w, 32U, 16U)[2] >= 250U);
   CHECK(SamplePixel(rgba, k_w, 32U, 48U)[1] <= 5U);
 
-  // Also test standard VTE viewport + negative PA_SC_WINDOW_OFFSET (originY = -32 on live Metal 4!).
+  // Also test standard VTE viewport + negative PA_SC_WINDOW_OFFSET (originY = -32 on live Metal
+  // 4!).
   regs.Write(Register::kPaClVteCntl, reset_pa_cl_vte_cntl);
   ConfigureVfc(regs, 0U, k_vb_z02, 48U);  // Fullscreen RED [-1..1] shifted up by -32 -> top half!
   gpu.OnDraw(draw);
@@ -1435,12 +1461,12 @@ TEST_CASE("Sprint 2 D3D9-GAP-06: Y-flipped & reversed-Z viewport, VTE bypass, PA
   // --- Subtest E: PA_CL_CLIP_CNTL::clip_disable -> MTLDepthClipModeClamp vs Clip ---
   constexpr std::uint32_t k_vb_z15 = 0x00485000U;
   const std::array<VertexPosColor, 6U> quad_z15 = {{
-      {-1.0F, -1.0F, 1.5F, 1.0F, 0.0F, 1.0F, 0.0F, 1.0F},
-      {1.0F, -1.0F, 1.5F, 1.0F, 0.0F, 1.0F, 0.0F, 1.0F},
-      {1.0F, 1.0F, 1.5F, 1.0F, 0.0F, 1.0F, 0.0F, 1.0F},
-      {-1.0F, -1.0F, 1.5F, 1.0F, 0.0F, 1.0F, 0.0F, 1.0F},
-      {1.0F, 1.0F, 1.5F, 1.0F, 0.0F, 1.0F, 0.0F, 1.0F},
-      {-1.0F, 1.0F, 1.5F, 1.0F, 0.0F, 1.0F, 0.0F, 1.0F},
+      {.x = -1.0F, .y = -1.0F, .z = 1.5F, .w = 1.0F, .r = 0.0F, .g = 1.0F, .b = 0.0F, .a = 1.0F},
+      {.x = 1.0F, .y = -1.0F, .z = 1.5F, .w = 1.0F, .r = 0.0F, .g = 1.0F, .b = 0.0F, .a = 1.0F},
+      {.x = 1.0F, .y = 1.0F, .z = 1.5F, .w = 1.0F, .r = 0.0F, .g = 1.0F, .b = 0.0F, .a = 1.0F},
+      {.x = -1.0F, .y = -1.0F, .z = 1.5F, .w = 1.0F, .r = 0.0F, .g = 1.0F, .b = 0.0F, .a = 1.0F},
+      {.x = 1.0F, .y = 1.0F, .z = 1.5F, .w = 1.0F, .r = 0.0F, .g = 1.0F, .b = 0.0F, .a = 1.0F},
+      {.x = -1.0F, .y = 1.0F, .z = 1.5F, .w = 1.0F, .r = 0.0F, .g = 1.0F, .b = 0.0F, .a = 1.0F},
   }};
   WriteBeVertices(memory, k_vb_z15, quad_z15);
   ConfigureVfc(regs, 0U, k_vb_z15, 48U);
@@ -1542,9 +1568,9 @@ TEST_CASE("Sprint 2 D3D9-GAP-07: Guest translated VS & PS on MTL4MeshRenderPipel
   // v2 = bottom-left (0.1, 0.9, 0.1) [GREEN]
   // -> extrapolated v3 = bottom-right = v1 + v2 - v0 = (0.9, 0.9, 0.1) [YELLOW]!
   const std::array<Vertex48B, 3U> rect_verts = {{
-      {{-1.0F, 1.0F, 0.5F, 1.0F}, {0, 0, 0, 0}, {0.1F, 0.1F, 0.1F, 1.0F}},
-      {{1.0F, 1.0F, 0.5F, 1.0F}, {0, 0, 0, 0}, {0.9F, 0.1F, 0.1F, 1.0F}},
-      {{-1.0F, -1.0F, 0.5F, 1.0F}, {0, 0, 0, 0}, {0.1F, 0.9F, 0.1F, 1.0F}},
+      {.pos = {-1.0F, 1.0F, 0.5F, 1.0F}, .pad = {0, 0, 0, 0}, .color = {0.1F, 0.1F, 0.1F, 1.0F}},
+      {.pos = {1.0F, 1.0F, 0.5F, 1.0F}, .pad = {0, 0, 0, 0}, .color = {0.9F, 0.1F, 0.1F, 1.0F}},
+      {.pos = {-1.0F, -1.0F, 0.5F, 1.0F}, .pad = {0, 0, 0, 0}, .color = {0.1F, 0.9F, 0.1F, 1.0F}},
   }};
   write_be_48b(k_vb_rect, rect_verts);
   ConfigureVfc(regs, 1U, k_vb_rect, static_cast<std::uint32_t>(rect_verts.size() * 12U));
@@ -1583,10 +1609,10 @@ TEST_CASE("Sprint 2 D3D9-GAP-07: Guest translated VS & PS on MTL4MeshRenderPipel
   constexpr std::uint32_t k_vb_quad = 0x00491000U;
   constexpr std::uint32_t k_ib_quad = 0x00492000U;
   const std::array<Vertex48B, 4U> quad_verts = {{
-      {{-0.5F, 0.5F, 0.5F, 1.0F}, {0, 0, 0, 0}, {0.0F, 0.0F, 1.0F, 1.0F}},
-      {{0.5F, 0.5F, 0.5F, 1.0F}, {0, 0, 0, 0}, {0.0F, 0.0F, 1.0F, 1.0F}},
-      {{0.5F, -0.5F, 0.5F, 1.0F}, {0, 0, 0, 0}, {0.0F, 0.0F, 1.0F, 1.0F}},
-      {{-0.5F, -0.5F, 0.5F, 1.0F}, {0, 0, 0, 0}, {0.0F, 0.0F, 1.0F, 1.0F}},
+      {.pos = {-0.5F, 0.5F, 0.5F, 1.0F}, .pad = {0, 0, 0, 0}, .color = {0.0F, 0.0F, 1.0F, 1.0F}},
+      {.pos = {0.5F, 0.5F, 0.5F, 1.0F}, .pad = {0, 0, 0, 0}, .color = {0.0F, 0.0F, 1.0F, 1.0F}},
+      {.pos = {0.5F, -0.5F, 0.5F, 1.0F}, .pad = {0, 0, 0, 0}, .color = {0.0F, 0.0F, 1.0F, 1.0F}},
+      {.pos = {-0.5F, -0.5F, 0.5F, 1.0F}, .pad = {0, 0, 0, 0}, .color = {0.0F, 0.0F, 1.0F, 1.0F}},
   }};
   write_be_48b(k_vb_quad, quad_verts);
   const std::array<std::uint16_t, 4U> quad_ib = {0U, 1U, 2U, 3U};
@@ -1613,7 +1639,7 @@ TEST_CASE("Sprint 2 D3D9-GAP-07: Guest translated VS & PS on MTL4MeshRenderPipel
 
   // --- Subtest C: Sized kPointList (PA_SU_POINT_SIZE = 16x16 px) + Point Sprite UVs ---
   gpu.OnShaderLoad(ShaderType::kPixel, 0x0010C000U, BuildPointCoordPsUcode());
-  regs.SetFloat4Constant(256U, Float4{0.0F, 0.0F, 1.0F, 1.0F});
+  regs.SetFloat4Constant(256U, Float4{.x = 0.0F, .y = 0.0F, .z = 1.0F, .w = 1.0F});
 
   SqProgramCntl prog{};
   prog.set_param_gen(true);
@@ -1634,7 +1660,7 @@ TEST_CASE("Sprint 2 D3D9-GAP-07: Guest translated VS & PS on MTL4MeshRenderPipel
 
   constexpr std::uint32_t k_vb_pt = 0x00493000U;
   const std::array<Vertex48B, 1U> pt_vert = {{
-      {{0.0F, 0.0F, 0.5F, 1.0F}, {0, 0, 0, 0}, {1.0F, 1.0F, 1.0F, 1.0F}},
+      {.pos = {0.0F, 0.0F, 0.5F, 1.0F}, .pad = {0, 0, 0, 0}, .color = {1.0F, 1.0F, 1.0F, 1.0F}},
   }};
   write_be_48b(k_vb_pt, pt_vert);
   ConfigureVfc(regs, 1U, k_vb_pt, 12U);
@@ -1659,6 +1685,231 @@ TEST_CASE("Sprint 2 D3D9-GAP-07: Guest translated VS & PS on MTL4MeshRenderPipel
   CHECK(p_s_br[0] > p_s_tl[0] + 100U);
   CHECK(p_s_br[1] > p_s_tl[1] + 100U);
 
+  gpu.Shutdown();
+}
+
+// =============================================================================
+// BUG-10 Audit Regression: FlushFrameLocked fence wait, MRT1 resolve reopen &
+// OpenTitleShaderArchive PSO cache invalidation
+// =============================================================================
+
+TEST_CASE("Sprint 2 BUG-10: Idle wait_for_gpu fence coherence, MRT1 resolve reopen preserves RT0 "
+          "& OpenTitleShaderArchive resets cached PSO",
+          "[gpu][metal4][sprint2][d3d9][bug10]") {
+  if (!RequireLiveMetal4Device()) {
+    return;
+  }
+
+  xello::memory::Memory memory;
+  REQUIRE(memory.Initialize());
+
+  constexpr std::uint32_t k_w = 64U;
+  constexpr std::uint32_t k_h = 64U;
+
+  Metal4GraphicsConfig cfg{};
+  cfg.default_width = k_w;
+  cfg.default_height = k_h;
+  cfg.enable_readback_capture = true;
+  cfg.start_command_processor_thread = false;
+  cfg.enable_vblank_thread = false;
+  Metal4GraphicsSystem gpu(cfg);
+  REQUIRE(gpu.Initialize(&memory));
+
+  // Build dual-MRT PS: exports r0 -> oC0 and c0 -> oC1!
+  Sprint2UcodeBuilder ps_b;
+  const std::uint32_t ps_a0 = ps_b.AddAlu(ucode::AluInstruction{
+      .vector_opc = ucode::AluVectorOpcode::kMax,
+      .vector_dest = 0U,
+      .vector_write_mask = 0xFU,
+      .export_data = true,
+      .src_reg = {0U, 0U, 0U},
+  });
+  (void)ps_b.AddAlu(ucode::AluInstruction{
+      .vector_opc = ucode::AluVectorOpcode::kMax,
+      .vector_dest = 1U,
+      .vector_write_mask = 0xFU,
+      .export_data = true,
+      .src_reg = {0U, 0U, 0U},
+      .src_is_const = {true, true, false},
+  });
+  (void)ps_b.AddCf({.opcode = ucode::ControlFlowOpcode::kAlloc,
+                    .alloc_type = ucode::AllocType::kInterpolators,
+                    .alloc_size = 1U});
+  (void)ps_b.AddCf({.opcode = ucode::ControlFlowOpcode::kExecEnd, .address = ps_a0, .count = 2U});
+
+  gpu.OnShaderLoad(ShaderType::kVertex, 0x0010D000U, BuildPosColorVsUcode());
+  gpu.OnShaderLoad(ShaderType::kPixel, 0x0010E000U, ps_b.Build());
+
+  constexpr std::uint32_t k_vb_phys = 0x004A0000U;
+  const std::array<VertexPosColor, 6U> quad = {{
+      {.x = -1.0F, .y = -1.0F, .z = 0.5F, .w = 1.0F, .r = 1.0F, .g = 0.0F, .b = 0.0F, .a = 1.0F},
+      {.x = 1.0F, .y = -1.0F, .z = 0.5F, .w = 1.0F, .r = 1.0F, .g = 0.0F, .b = 0.0F, .a = 1.0F},
+      {.x = 1.0F, .y = 1.0F, .z = 0.5F, .w = 1.0F, .r = 1.0F, .g = 0.0F, .b = 0.0F, .a = 1.0F},
+      {.x = -1.0F, .y = -1.0F, .z = 0.5F, .w = 1.0F, .r = 1.0F, .g = 0.0F, .b = 0.0F, .a = 1.0F},
+      {.x = 1.0F, .y = 1.0F, .z = 0.5F, .w = 1.0F, .r = 1.0F, .g = 0.0F, .b = 0.0F, .a = 1.0F},
+      {.x = -1.0F, .y = 1.0F, .z = 0.5F, .w = 1.0F, .r = 1.0F, .g = 0.0F, .b = 0.0F, .a = 1.0F},
+  }};
+  WriteBeVertices(memory, k_vb_phys, quad);
+
+  auto& regs = gpu.command_processor()->register_file();
+  ConfigureStandardRt(regs, k_w);
+  // Configure MRT1 at non-overlapping eDRAM tile base 512 with GREEN via PS c0!
+  RbColorInfo ci1{};
+  ci1.set_color_base(512U);
+  ci1.set_color_format(ColorRenderTargetFormat::k_8_8_8_8);
+  regs.Write(Register::kRbColor1Info, ci1.raw);
+  regs.SetFloat4Constant(256U, Float4{.x = 0.0F, .y = 1.0F, .z = 0.0F, .w = 1.0F});
+  ConfigureVfc(regs, 0U, k_vb_phys, 48U);
+
+  DrawCallInfo draw{};
+  draw.primitive_type = PrimitiveType::kTriangleList;
+  draw.index_source = IndexSource::kAutoIndex;
+  draw.index_count = 6U;
+
+  // 1. Render dual-MRT (RT0=RED, RT1=GREEN), flush async via Swap (leaves !IsFrameActive), then
+  //    verify OnFlushPendingWork() waits on last_submitted_fence even when idle!
+  gpu.OnDraw(draw);
+  (void)gpu.Swap(0U, k_w, k_h);
+  REQUIRE_FALSE(gpu.context()->IsFrameActive());
+  gpu.OnFlushPendingWork();
+  CHECK(gpu.context()->CompletedFenceValue() >= gpu.context()->LastSubmittedFenceValue());
+
+  // 2. With active_render_encoder == nil, resolve MRT1 (copy_src_select=1) via
+  //    ReopenTierARenderEncoderForResolveLocked: must resolve GREEN into guest RAM AND preserve
+  //    RT0's primary `color_texture` (not clobber it to nil)!
+  constexpr std::uint32_t k_mrt1_resolve_phys = 0x004B0000U;
+  ResolveInfo res1{};
+  res1.copy_control.set_copy_src_select(1U);
+  res1.copy_control.set_copy_sample_select(CopySampleSelect::kSample0);
+  res1.copy_control.set_copy_command(CopyCommand::kRaw);
+  res1.copy_dest_base_phys = k_mrt1_resolve_phys;
+  res1.copy_dest_pitch.set_copy_dest_pitch(k_w);
+  res1.copy_dest_pitch.set_copy_dest_height(k_h);
+  res1.copy_dest_info.set_copy_dest_format(ColorFormat::k_8_8_8_8);
+  res1.copy_dest_info.set_copy_dest_endian(Endian::kNone);
+  res1.copy_dest_info.set_copy_dest_array(false);
+  res1.surface_info = regs.rb_surface_info();
+  res1.source_color_info = ci1;
+  gpu.OnResolve(res1);
+  gpu.OnFlushPendingWork();
+
+  const std::uint8_t* mrt1_ram = memory.TranslatePhysical(k_mrt1_resolve_phys);
+  const std::size_t mid_off = (32U * k_w + 32U) * 4U;
+  CHECK(mrt1_ram[mid_off + 0U] <= 5U);
+  CHECK(mrt1_ram[mid_off + 1U] >= 250U);  // MRT1 GREEN resolved cleanly!
+  CHECK(mrt1_ram[mid_off + 2U] <= 5U);
+
+  // Swap(0) fallback must STILL read back RT0 RED cleanly (proving color_texture != nil!).
+  (void)gpu.Swap(0U, k_w, k_h);
+  std::vector<std::uint8_t> rgba;
+  REQUIRE(gpu.ReadbackLastFrameRGBA8(&rgba));
+  const auto p_rt0 = SamplePixel(rgba, k_w, 32U, 32U);
+  CHECK(p_rt0[0] >= 250U);
+  CHECK(p_rt0[1] <= 5U);
+
+  // 3. OpenTitleShaderArchive mid-session must clear cached PSO handles cleanly so the next draw
+  //    re-binds fresh compiled PSOs with zero Metal validation errors!
+  const std::filesystem::path tmp_arch_dir =
+      std::filesystem::temp_directory_path() / "xello_bug10_archive_test";
+  std::error_code ec;
+  std::filesystem::remove_all(tmp_arch_dir, ec);
+  REQUIRE(gpu.OpenTitleShaderArchive(0x584C0010U, tmp_arch_dir));
+  gpu.OnDraw(draw);
+  (void)gpu.Swap(0U, k_w, k_h);
+  REQUIRE(gpu.ReadbackLastFrameRGBA8(&rgba));
+  CHECK(SamplePixel(rgba, k_w, 32U, 32U)[0] >= 250U);
+
+  gpu.Shutdown();
+  std::filesystem::remove_all(tmp_arch_dir, ec);
+}
+
+TEST_CASE("Sprint2 VBlank sets D1MODE_INT_STATUS (0x7FC86544) bit 0 and MMIO ack clears it",
+          "[gpu][metal4][sprint2][d3d9][vblank]") {
+  if (!RequireLiveMetal4Device()) {
+    return;
+  }
+
+  constexpr std::uint32_t k_d1mode_int_status_mmio = 0x7FC86544U;
+  constexpr std::uint32_t k_vblank_bit = 0x1U;
+
+  xello::memory::Memory memory;
+  REQUIRE(memory.Initialize());
+
+  Metal4GraphicsConfig cfg{};
+  cfg.default_width = 64U;
+  cfg.default_height = 64U;
+  cfg.enable_mmio_hooks = true;
+  cfg.start_command_processor_thread = false;
+  cfg.enable_vblank_thread = true;
+  cfg.vblank_interval_us = 40000U;  // 40 ms: fast & race-free for test verification
+  cfg.enable_async_specialization = false;
+
+  Metal4GraphicsSystem gpu(cfg);
+  REQUIRE(gpu.Initialize(&memory));
+
+  // Verify initial state before first VBlank tick (40 ms away): bit 0 must be 0.
+  std::uint32_t status = 0xFFFFFFFFU;
+  REQUIRE(memory.mmio_registry().Read32(k_d1mode_int_status_mmio, &status));
+  CHECK((status & k_vblank_bit) == 0U);
+
+  std::mutex cb_mutex;
+  std::condition_variable cb_cv;
+  std::uint32_t vblank_events = 0U;
+  std::uint32_t status_in_callback = 0U;
+
+  gpu.SetInterruptCallback([&](std::uint32_t source, std::uint32_t /*cpu_mask*/) {
+    if (source != vblank_interrupt_source) {
+      return;
+    }
+    std::uint32_t observed = 0U;
+    (void)memory.mmio_registry().Read32(k_d1mode_int_status_mmio, &observed);
+    {
+      std::scoped_lock lock(cb_mutex);
+      status_in_callback = observed;
+      ++vblank_events;
+    }
+    cb_cv.notify_all();
+  });
+
+  auto wait_for_tick = [&](std::uint32_t target_tick) {
+    std::unique_lock lock(cb_mutex);
+    return cb_cv.wait_for(lock, std::chrono::seconds(2),
+                          [&]() { return vblank_events >= target_tick; });
+  };
+
+  // Tick 1: bit 0 must be set BEFORE callback fires, remain set for async DPCs, and clear on W1C
+  // write (0x1).
+  REQUIRE(wait_for_tick(1U));
+  {
+    std::scoped_lock lock(cb_mutex);
+    CHECK((status_in_callback & k_vblank_bit) == k_vblank_bit);
+  }
+  REQUIRE(memory.mmio_registry().Read32(k_d1mode_int_status_mmio, &status));
+  CHECK((status & k_vblank_bit) == k_vblank_bit);
+
+  REQUIRE(memory.mmio_registry().Write32(k_d1mode_int_status_mmio, 0x1U));
+  REQUIRE(memory.mmio_registry().Read32(k_d1mode_int_status_mmio, &status));
+  CHECK((status & k_vblank_bit) == 0U);
+
+  // Tick 2: next VBlank re-arms bit 0, and Avivo VBLANK_ACK write (0x10) clears bit 0.
+  REQUIRE(wait_for_tick(2U));
+  REQUIRE(memory.mmio_registry().Read32(k_d1mode_int_status_mmio, &status));
+  CHECK((status & k_vblank_bit) == k_vblank_bit);
+
+  REQUIRE(memory.mmio_registry().Write32(k_d1mode_int_status_mmio, 0x10U));
+  REQUIRE(memory.mmio_registry().Read32(k_d1mode_int_status_mmio, &status));
+  CHECK((status & k_vblank_bit) == 0U);
+
+  // Tick 3: next VBlank re-arms bit 0, and clear-to-0 write (0x0) clears bit 0.
+  REQUIRE(wait_for_tick(3U));
+  REQUIRE(memory.mmio_registry().Read32(k_d1mode_int_status_mmio, &status));
+  CHECK((status & k_vblank_bit) == k_vblank_bit);
+
+  REQUIRE(memory.mmio_registry().Write32(k_d1mode_int_status_mmio, 0x0U));
+  REQUIRE(memory.mmio_registry().Read32(k_d1mode_int_status_mmio, &status));
+  CHECK((status & k_vblank_bit) == 0U);
+
+  gpu.SetInterruptCallback({});
   gpu.Shutdown();
 }
 

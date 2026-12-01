@@ -66,10 +66,12 @@ TEST_CASE("CVarRegistry supports all 5 typed values, parsing, callbacks, and sna
   CHECK(s.Get() == "null");
   CHECK(s.Source() == CVarSource::kRuntimeOverride);
 
-  // Reset restores default and source.
+  // Reset restores default and source, notifying change callbacks once.
   s.ResetToDefault();
   CHECK(s.Get() == "metal4");
   CHECK(s.Source() == CVarSource::kDefault);
+  CHECK(callback_hits == 2);
+  CHECK(observed_backend == "metal4");
 
   // ListAll returns sorted entries.
   const auto all = reg.ListAll();
@@ -485,4 +487,63 @@ TEST_CASE("CVarRegistry covers CLI argc/argv, live env, TOML errors, coercion, a
   reg.ResetForTesting();
   CHECK(reg.ListAll().empty());
   CHECK_FALSE(reg.Find("sec.flag_a").has_value());
+}
+
+TEST_CASE("CVarEntry::ResetToDefault notifies change callbacks safely only on value changes",
+          "[base][cvar]") {
+  using namespace xello::base;
+
+  CVarRegistry reg;
+  auto readback =
+      reg.Register<std::string>("gpu", "readback_mode", std::string("auto"), "GPU readback mode");
+
+  int callback_hits = 0;
+  std::string cached_mode = readback.Get();
+  std::string reentrant_get;
+  CVarSource observed_source = CVarSource::kDefault;
+
+  readback.AddChangeCallback([&](const CVarSnapshot& snap) {
+    ++callback_hits;
+    cached_mode = std::get<std::string>(snap.value);
+    observed_source = snap.source;
+    // Must not deadlock when callback re-enters CVar::Get() or CVarRegistry::Find().
+    reentrant_get = readback.Get();
+    const auto found = reg.Find(snap.full_name);
+    REQUIRE(found.has_value());
+    CHECK(std::get<std::string>(found->value) == cached_mode);
+  });
+
+  // 1. Resetting when already at default must NOT fire callbacks spuriously.
+  readback.ResetToDefault();
+  CHECK(callback_hits == 0);
+  CHECK(cached_mode == "auto");
+  CHECK(readback.Source() == CVarSource::kDefault);
+
+  // 2. Runtime override changes cached mode to "fast".
+  REQUIRE(readback.Set("fast", CVarSource::kRuntimeOverride));
+  CHECK(callback_hits == 1);
+  CHECK(cached_mode == "fast");
+  CHECK(reentrant_get == "fast");
+  CHECK(observed_source == CVarSource::kRuntimeOverride);
+
+  // 3. ResetToDefault() followed by kGlobalToml set back to default ("auto") must
+  //    fire the callback during reset so cached observers never stay stale at "fast".
+  readback.ResetToDefault();
+  CHECK(callback_hits == 2);
+  CHECK(cached_mode == "auto");
+  CHECK(reentrant_get == "auto");
+  CHECK(observed_source == CVarSource::kDefault);
+  CHECK(readback.Get() == "auto");
+  CHECK(readback.Source() == CVarSource::kDefault);
+
+  REQUIRE(readback.Set("auto", CVarSource::kGlobalToml));
+  CHECK(callback_hits == 2);
+  CHECK(cached_mode == "auto");
+  CHECK(readback.Source() == CVarSource::kGlobalToml);
+
+  // 4. Second ResetToDefault() when value already equals default restores source without
+  //    firing a spurious callback.
+  readback.ResetToDefault();
+  CHECK(callback_hits == 2);
+  CHECK(readback.Source() == CVarSource::kDefault);
 }

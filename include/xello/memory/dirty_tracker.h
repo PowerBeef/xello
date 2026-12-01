@@ -233,13 +233,34 @@ class ShadowPageTable {
   std::unique_ptr<std::atomic<std::uint32_t>[]> entries_;
 };
 
-// 128 KiB byte-per-page 4 KiB physical dirty table (0 = dirty, 1 = clean) + FEAT_CRC32 hasher.
-// Designed for lock-free inline ARM64 STRB WZR dirty marks from 6 concurrent guest threads and
-// race-free SWPALB (exchange(1, acq_rel)) consumption by GPU texture cache / SMC validators.
+// Independent dirty-page consumers sharing each active-low byte in DirtyTracker (BUG-06).
+// Bit i == 0 means dirty for consumer i; bit i == 1 means clean for consumer i.
+// Inline ARM64 JIT `STLRB WZR` writes 0x00, marking ALL 8 consumers dirty at zero extra cost,
+// while each consumer independently claims cleanliness via atomic `fetch_or(bit, acq_rel)`.
+enum class DirtyConsumer : std::uint8_t {
+  kTextureCache = 0U,
+  kVertexBufferCache = 1U,
+  kIndexBufferCache = 2U,
+  kShaderCache = 3U,
+  kSmcValidator = 4U,
+  kAux0 = 5U,
+  kAux1 = 6U,
+  kAux2 = 7U,
+};
+
+inline constexpr std::uint32_t dirty_consumer_count = 8U;
+
+[[nodiscard]] constexpr std::uint8_t DirtyConsumerBit(DirtyConsumer consumer) noexcept {
+  return static_cast<std::uint8_t>(1U << (static_cast<std::uint8_t>(consumer) & 7U));
+}
+
+// 128 KiB byte-per-page 4 KiB physical dirty bitmask (0 = dirty for all, 0xFF = clean for all) +
+// FEAT_CRC32 hasher. Designed for lock-free inline ARM64 STLRB WZR dirty marks from 6 concurrent
+// guest threads and race-free per-consumer LDSETALB (fetch_or(bit, acq_rel)) consumption.
 class alignas(cache_line_bytes) DirtyTracker {
  public:
-  static constexpr std::uint8_t dirty_state = 0U;
-  static constexpr std::uint8_t clean_state = 1U;
+  static constexpr std::uint8_t dirty_state = 0x00U;
+  static constexpr std::uint8_t clean_state = 0xFFU;
   static constexpr std::uint32_t page_size = guest_page_size_4k;
   static constexpr std::uint32_t page_shift = guest_page_shift_4k;
   static constexpr std::uint32_t page_count = physical_page_count_4k;
@@ -252,12 +273,12 @@ class alignas(cache_line_bytes) DirtyTracker {
   DirtyTracker(DirtyTracker&&) = delete;
   DirtyTracker& operator=(DirtyTracker&&) = delete;
 
-  // Initializes every 4 KiB physical page byte to 1 (clean).
+  // Initializes every 4 KiB physical page byte to 0xFF (clean for all 8 consumers).
   void ResetAllClean() noexcept;
-  // Marks every 4 KiB physical page byte to 0 (dirty).
+  // Marks every 4 KiB physical page byte to 0x00 (dirty for all 8 consumers).
   void MarkAllDirty() noexcept;
 
-  // Marks a single 4 KiB physical page dirty (0) using release ordering (store-before-dirty).
+  // Marks a single 4 KiB physical page dirty (0x00 for all consumers) using release ordering.
   inline void MarkPageDirty(std::uint32_t page_index) noexcept {
     if (page_index < page_count) {
       dirty_pages_[page_index].store(dirty_state, std::memory_order_release);
@@ -279,32 +300,40 @@ class alignas(cache_line_bytes) DirtyTracker {
   // Marks all 4 KiB physical pages intersecting [phys_addr, phys_addr + length) dirty.
   void MarkRangeDirty(std::uint32_t phys_addr, std::uint32_t length) noexcept;
 
-  [[nodiscard]] inline bool IsPageDirty(std::uint32_t page_index) const noexcept {
+  [[nodiscard]] inline bool IsPageDirty(
+      std::uint32_t page_index,
+      DirtyConsumer consumer = DirtyConsumer::kTextureCache) const noexcept {
+    const std::uint8_t bit = DirtyConsumerBit(consumer);
     return page_index < page_count &&
-           dirty_pages_[page_index].load(std::memory_order_acquire) == dirty_state;
+           (dirty_pages_[page_index].load(std::memory_order_acquire) & bit) == 0U;
   }
 
-  [[nodiscard]] bool HasDirtyPagesInRange(std::uint32_t phys_addr,
-                                          std::uint32_t length) const noexcept;
+  [[nodiscard]] bool HasDirtyPagesInRange(
+      std::uint32_t phys_addr, std::uint32_t length,
+      DirtyConsumer consumer = DirtyConsumer::kTextureCache) const noexcept;
 
-  // Atomically transitions page_index from dirty (0) -> clean (1) via SWPALB (acq_rel) BEFORE
-  // the caller hashes the page, guaranteeing no concurrent CPU store is ever lost.
-  [[nodiscard]] inline bool ConsumeDirtyPage(std::uint32_t page_index) noexcept {
+  // Atomically transitions `consumer`'s bit from dirty (0) -> clean (1) via LDSETALB
+  // (fetch_or(bit, acq_rel)) BEFORE the caller hashes the page, guaranteeing no concurrent CPU
+  // store is ever lost and independent consumers never blind each other (BUG-06).
+  [[nodiscard]] inline bool ConsumeDirtyPage(
+      std::uint32_t page_index, DirtyConsumer consumer = DirtyConsumer::kTextureCache) noexcept {
     if (page_index >= page_count) {
       return false;
     }
-    if (dirty_pages_[page_index].load(std::memory_order_relaxed) != dirty_state) {
+    const std::uint8_t bit = DirtyConsumerBit(consumer);
+    if ((dirty_pages_[page_index].load(std::memory_order_relaxed) & bit) != 0U) {
       return false;
     }
-    return dirty_pages_[page_index].exchange(clean_state, std::memory_order_acq_rel) == dirty_state;
+    return (dirty_pages_[page_index].fetch_or(bit, std::memory_order_acq_rel) & bit) == 0U;
   }
 
   // Consumes all dirty 4 KiB physical pages in [phys_addr, phys_addr + length) (clamped to the
-  // 512 MiB physical space), invoking callback(page_index) for each consumed dirty page.
+  // 512 MiB physical space) for `consumer`, invoking callback(page_index) for each consumed page.
   // Returns the number of dirty pages consumed.
   template <typename Callback>
   std::uint32_t ConsumeDirtyPagesInRange(std::uint32_t phys_addr, std::uint32_t length,
-                                         Callback&& callback) {
+                                         Callback&& callback,
+                                         DirtyConsumer consumer = DirtyConsumer::kTextureCache) {
     if (length == 0U) {
       return 0U;
     }
@@ -318,7 +347,7 @@ class alignas(cache_line_bytes) DirtyTracker {
 
     std::uint32_t consumed = 0U;
     for (std::uint32_t page = first_page; page <= last_page; ++page) {
-      if (ConsumeDirtyPage(page)) {
+      if (ConsumeDirtyPage(page, consumer)) {
         callback(page);
         ++consumed;
       }

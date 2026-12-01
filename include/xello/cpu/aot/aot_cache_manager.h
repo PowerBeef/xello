@@ -56,6 +56,7 @@ struct AotCacheStats {
   std::uint64_t warm_boot_wx_toggles = 0U;
   std::uint64_t gameplay_wx_toggles = 0U;
   std::uint64_t smc_invalidations = 0U;
+  std::uint64_t smc_discarded_compiles = 0U;
   double warm_load_ms = 0.0;
   qos_class_t worker_qos_class = QOS_CLASS_UNSPECIFIED;
   std::filesystem::path active_cache_path;
@@ -158,12 +159,15 @@ class AotCacheManager {
   // Persistent archive accumulator (warm-loaded + newly compiled Tier-2 functions).
   mutable std::mutex archive_mutex_;
   std::unordered_map<std::uint32_t, AotCompiledFunction> staged_functions_;
+  std::uint64_t archive_revision_ = 0U;
   bool archive_dirty_ = false;
+  a64::A64Backend::SmcListenerGuard smc_listener_guard_;
 
   std::atomic<bool> warm_cache_loaded_{false};
   std::atomic<std::size_t> warm_loaded_count_{0U};
   std::atomic<std::size_t> bg_compiled_count_{0U};
   std::atomic<std::size_t> bg_failed_count_{0U};
+  std::atomic<std::uint64_t> smc_discarded_compiles_{0U};
 };
 
 }  // namespace xello::cpu::aot

@@ -40,6 +40,10 @@ nonisolated enum SessionState: Int, Equatable, Hashable, Sendable {
     }
   }
 
+  var isActive: Bool {
+    isActiveSession
+  }
+
   var displayLabel: String {
     switch self {
     case .idle:

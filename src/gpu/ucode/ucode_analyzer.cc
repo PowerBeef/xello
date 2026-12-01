@@ -309,13 +309,14 @@ void LiftAluInstruction(const ClauseInstruction& ci, LiftContext& ctx, ShaderBlo
       IrOperand c_op{};
       c_op.kind = IrOperandKind::kFloatConst;
       c_op.index = alu.src_reg[2];
-      c_op.is_relative = (alu.scalar_opc == AluScalarOpcode::kMulConst0 ||
-                          alu.scalar_opc == AluScalarOpcode::kAddConst0 ||
-                          alu.scalar_opc == AluScalarOpcode::kSubConst0)
-                             ? alu.const_0_rel_abs
-                             : alu.const_1_rel_abs;
+      const bool const_flag = (alu.scalar_opc == AluScalarOpcode::kMulConst0 ||
+                               alu.scalar_opc == AluScalarOpcode::kAddConst0 ||
+                               alu.scalar_opc == AluScalarOpcode::kSubConst0)
+                                  ? alu.const_0_rel_abs
+                                  : alu.const_1_rel_abs;
+      c_op.is_relative = alu.abs_constants ? false : const_flag;
       c_op.rel_reg = alu.relative_addressing;
-      c_op.abs = alu.abs_constants;
+      c_op.abs = alu.abs_constants ? const_flag : false;
       c_op.negate = alu.src_negate[2];
       ir.scalar_operands[0] = SplatChannel(c_op, src3_swiz[0]);
 
@@ -529,12 +530,31 @@ void LiftClause(std::uint32_t cf_index, LiftContext& ctx, ShaderBlock& out_block
   }
 }
 
+[[nodiscard]] std::optional<std::uint32_t> ResolveCfTarget(const ControlFlowInstruction& cf,
+                                                           std::uint32_t cf_index) noexcept {
+  if (cf.addressing_mode == AddressingMode::kAbsolute) {
+    return cf.address;
+  }
+  const bool is_backward =
+      (cf.opcode == ControlFlowOpcode::kLoopEnd) ||
+      ((cf.opcode == ControlFlowOpcode::kCondJmp || cf.opcode == ControlFlowOpcode::kCondCall) &&
+       cf.direction);
+  if (is_backward) {
+    if (cf.address > cf_index) {
+      return std::nullopt;
+    }
+    return cf_index - cf.address;
+  }
+  return cf_index + cf.address;
+}
+
 std::uint32_t FindMatchingLoopEnd(const std::vector<ControlFlowInstruction>& cfs,
                                   std::uint32_t loop_start_idx, std::uint32_t end_cf) noexcept {
   const auto& start_cf = cfs[loop_start_idx];
   // First honor explicit hardware target address when it points directly after a matching LoopEnd.
-  if (start_cf.address > loop_start_idx + 1U && start_cf.address <= end_cf) {
-    const std::uint32_t candidate = start_cf.address - 1U;
+  const std::optional<std::uint32_t> resolved = ResolveCfTarget(start_cf, loop_start_idx);
+  if (resolved.has_value() && *resolved > loop_start_idx + 1U && *resolved <= end_cf) {
+    const std::uint32_t candidate = *resolved - 1U;
     if (cfs[candidate].opcode == ControlFlowOpcode::kLoopEnd &&
         cfs[candidate].loop_id == start_cf.loop_id) {
       return candidate;
@@ -628,7 +648,11 @@ bool RangeNeedsStateMachine(const std::vector<ControlFlowInstruction>& cfs, std:
       }
 
       case ControlFlowOpcode::kCondJmp: {
-        const std::uint32_t target = cf.address;
+        const std::optional<std::uint32_t> resolved_target = ResolveCfTarget(cf, i);
+        if (!resolved_target.has_value()) {
+          return true;
+        }
+        const std::uint32_t target = *resolved_target;
         if (active_loop_end_cf.has_value() &&
             (target == *active_loop_end_cf || target == *active_loop_end_cf + 1U)) {
           ++i;
@@ -643,10 +667,13 @@ bool RangeNeedsStateMachine(const std::vector<ControlFlowInstruction>& cfs, std:
         }
         if (target > i + 1U && target <= end_cf) {
           const std::uint32_t pre_target = target - 1U;
+          std::optional<std::uint32_t> merge_target;
           if (pre_target > i && cfs[pre_target].opcode == ControlFlowOpcode::kCondJmp &&
-              cfs[pre_target].is_unconditional && cfs[pre_target].address > target &&
-              cfs[pre_target].address <= end_cf) {
-            const std::uint32_t merge_cf = cfs[pre_target].address;
+              cfs[pre_target].is_unconditional) {
+            merge_target = ResolveCfTarget(cfs[pre_target], pre_target);
+          }
+          if (merge_target.has_value() && *merge_target > target && *merge_target <= end_cf) {
+            const std::uint32_t merge_cf = *merge_target;
             if (RangeNeedsStateMachine(cfs, i + 1U, pre_target, stop_on_return, nesting_depth + 1U,
                                        active_loop_end_cf) ||
                 RangeNeedsStateMachine(cfs, target, merge_cf, stop_on_return, nesting_depth + 1U,
@@ -725,7 +752,9 @@ void LiftCfStateMachine(LiftContext& ctx, std::uint32_t start_cf, std::uint32_t 
         }
         break;
       case ControlFlowOpcode::kCondJmp:
-        enqueue(cf.address);
+        if (const auto target = ResolveCfTarget(cf, pc); target.has_value()) {
+          enqueue(*target);
+        }
         if (!cf.is_unconditional) {
           enqueue(pc + 1U);
         }
@@ -851,20 +880,25 @@ void LiftCfStateMachine(LiftContext& ctx, std::uint32_t start_cf, std::uint32_t 
         }
         break;
 
-      case ControlFlowOpcode::kCondJmp:
+      case ControlFlowOpcode::kCondJmp: {
+        const std::optional<std::uint32_t> resolved_target = ResolveCfTarget(cf, pc);
+        const std::uint32_t target =
+            (resolved_target.has_value() && *resolved_target < limit) ? *resolved_target : limit;
         cf_case.has_jump = true;
         cf_case.jump = IrCfJumpEdge{
             .is_unconditional = cf.is_unconditional,
             .is_predicated = cf.is_predicated,
             .bool_addr = cf.bool_addr,
             .expected_condition = cf.condition,
-            .target_cf_index = (cf.address < limit) ? cf.address : limit,
+            .target_cf_index = target,
         };
         break;
+      }
 
       case ControlFlowOpcode::kCondCall: {
-        const std::uint32_t target = cf.address;
-        if (target < cfs.size()) {
+        const std::optional<std::uint32_t> resolved_target = ResolveCfTarget(cf, pc);
+        if (resolved_target.has_value() && *resolved_target < cfs.size()) {
+          const std::uint32_t target = *resolved_target;
           if (ctx.seen_subroutines.insert(target).second) {
             ctx.pending_subroutines.push_back(target);
           }
@@ -878,8 +912,9 @@ void LiftCfStateMachine(LiftContext& ctx, std::uint32_t start_cf, std::uint32_t 
           call.call_stmt.expected_condition = cf.condition;
           cf_case.body.stmts.push_back(std::move(call));
         } else {
-          ctx.warnings.push_back(
-              std::format("CF[{}]: kCondCall target {} out of range.", pc, target));
+          ctx.warnings.push_back(std::format(
+              "CF[{}]: kCondCall target {} out of range.", pc,
+              resolved_target.has_value() ? std::to_string(*resolved_target) : "underflow"));
         }
         break;
       }
@@ -1062,7 +1097,14 @@ void LiftCfRange(LiftContext& ctx, std::uint32_t start_cf, std::uint32_t end_cf,
       }
 
       case ControlFlowOpcode::kCondJmp: {
-        const std::uint32_t target = cf.address;
+        const std::optional<std::uint32_t> resolved_target = ResolveCfTarget(cf, i);
+        if (!resolved_target.has_value()) {
+          ctx.warnings.push_back(
+              std::format("CF[{}]: unstructured kCondJmp relative target underflow ignored.", i));
+          ++i;
+          break;
+        }
+        const std::uint32_t target = *resolved_target;
         // Structured loop continue (target == loop_end) or break (target == loop_end + 1).
         if (active_loop_end_cf.has_value() &&
             (target == *active_loop_end_cf || target == *active_loop_end_cf + 1U)) {
@@ -1104,10 +1146,13 @@ void LiftCfRange(LiftContext& ctx, std::uint32_t start_cf, std::uint32_t end_cf,
 
           // Detect classic if/else diamond: last CF before target is unconditional forward jump.
           const std::uint32_t pre_target = target - 1U;
+          std::optional<std::uint32_t> merge_target;
           if (pre_target > i && cfs[pre_target].opcode == ControlFlowOpcode::kCondJmp &&
-              cfs[pre_target].is_unconditional && cfs[pre_target].address > target &&
-              cfs[pre_target].address <= end_cf) {
-            const std::uint32_t merge_cf = cfs[pre_target].address;
+              cfs[pre_target].is_unconditional) {
+            merge_target = ResolveCfTarget(cfs[pre_target], pre_target);
+          }
+          if (merge_target.has_value() && *merge_target > target && *merge_target <= end_cf) {
+            const std::uint32_t merge_cf = *merge_target;
             LiftCfRange(ctx, i + 1U, pre_target, if_stmt.if_stmt.then_stmts, stop_on_return,
                         nesting_depth + 1U, active_loop_end_cf);
             LiftCfRange(ctx, target, merge_cf, if_stmt.if_stmt.else_stmts, stop_on_return,
@@ -1130,8 +1175,9 @@ void LiftCfRange(LiftContext& ctx, std::uint32_t start_cf, std::uint32_t end_cf,
       }
 
       case ControlFlowOpcode::kCondCall: {
-        const std::uint32_t target = cf.address;
-        if (target < cfs.size()) {
+        const std::optional<std::uint32_t> resolved_target = ResolveCfTarget(cf, i);
+        if (resolved_target.has_value() && *resolved_target < cfs.size()) {
+          const std::uint32_t target = *resolved_target;
           if (ctx.seen_subroutines.insert(target).second) {
             ctx.pending_subroutines.push_back(target);
           }
@@ -1145,8 +1191,9 @@ void LiftCfRange(LiftContext& ctx, std::uint32_t start_cf, std::uint32_t end_cf,
           call.call_stmt.expected_condition = cf.condition;
           out_block.stmts.push_back(std::move(call));
         } else {
-          ctx.warnings.push_back(
-              std::format("CF[{}]: kCondCall target {} out of range.", i, target));
+          ctx.warnings.push_back(std::format(
+              "CF[{}]: kCondCall target {} out of range.", i,
+              resolved_target.has_value() ? std::to_string(*resolved_target) : "underflow"));
         }
         ++i;
         break;
@@ -1332,9 +1379,13 @@ struct MetadataCollector {
             meta.uses_predication = true;
           }
           std::uint8_t src_mask = 0U;
-          const std::uint32_t dims = (tf.dimension == TextureDimension::k1D)
-                                         ? 1U
-                                         : ((tf.dimension == TextureDimension::k2D) ? 2U : 3U);
+          const bool is_gradient_setter = tf.opcode == FetchOpcode::kSetTextureGradientsH ||
+                                          tf.opcode == FetchOpcode::kSetTextureGradientsV;
+          const std::uint32_t dims =
+              is_gradient_setter ? 3U
+                                 : ((tf.dimension == TextureDimension::k1D)
+                                        ? 1U
+                                        : ((tf.dimension == TextureDimension::k2D) ? 2U : 3U));
           for (std::uint32_t d = 0U; d < dims; ++d) {
             const auto ch = static_cast<std::uint32_t>(tf.src_swizzle[d]);
             if (ch < 4U) {

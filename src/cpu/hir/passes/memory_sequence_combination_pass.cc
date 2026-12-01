@@ -52,6 +52,32 @@ struct AddrInterval {
   }
 }
 
+[[nodiscard]] std::uint64_t MemoryAccessBytes(const HIRInstr* instr) noexcept {
+  switch (instr->opcode) {
+    case Opcode::kMemsetZero128:
+      return 128ULL;
+    case Opcode::kStore:
+    case Opcode::kStoreReleaseConditional:
+      if (instr->src2.value != nullptr) {
+        const std::uint32_t sz = TypeByteSize(instr->src2.value->type);
+        return sz > 0U ? static_cast<std::uint64_t>(sz) : 16ULL;
+      }
+      return 16ULL;
+    case Opcode::kLoad:
+    case Opcode::kLoadAcquireReserve:
+    case Opcode::kAtomicCompareExchange:
+    case Opcode::kAtomicAdd:
+    case Opcode::kAtomicExchange:
+      if (instr->dest != nullptr) {
+        const std::uint32_t sz = TypeByteSize(instr->dest->type);
+        return sz > 0U ? static_cast<std::uint64_t>(sz) : 16ULL;
+      }
+      return 16ULL;
+    default:
+      return 16ULL;
+  }
+}
+
 [[nodiscard]] bool IsLoopInvariantForBlock(const HIRValue* val,
                                            const HIRBlock* loop_block) noexcept {
   if (val == nullptr) {
@@ -309,13 +335,19 @@ bool AnnotateAddressRanges(HIRModule& module, const CompilerOptions& options) {
 
       if (IsMemoryAddrOpcode(instr->opcode)) {
         const AddrInterval ea_iv = interval_of(instr->src1.value);
+        const std::uint64_t access_bytes = MemoryAccessBytes(instr);
         const auto cur_flags = static_cast<MemFlags>(instr->flags);
-        if (ea_iv.known && ea_iv.hi < k_physical_mirror_start &&
+        // Require the ENTIRE [ea, ea + access_bytes) span to lie strictly below the boundary so
+        // unaligned 4-16 B accesses at 0x9FFFFFFC / 0xDFFFFFFC (or 128 B dcbz) never elide dirty
+        // marks or +0x1000 physical-mirror shifts (BUG-06).
+        if (ea_iv.known && access_bytes <= k_physical_mirror_start &&
+            ea_iv.hi <= k_physical_mirror_start - access_bytes &&
             !HasMemFlag(cur_flags, MemFlags::kKnownVirtualLow)) {
           instr->flags |= static_cast<std::uint16_t>(MemFlags::kKnownVirtualLow);
           changed = true;
         } else if (ea_iv.known && ea_iv.lo >= k_physical_mirror_start &&
-                   ea_iv.hi < k_e000_mirror_start &&
+                   access_bytes <= k_e000_mirror_start &&
+                   ea_iv.hi <= k_e000_mirror_start - access_bytes &&
                    !HasMemFlag(cur_flags, MemFlags::kKnownPhysicalDirect)) {
           instr->flags |= static_cast<std::uint16_t>(MemFlags::kKnownPhysicalDirect);
           changed = true;

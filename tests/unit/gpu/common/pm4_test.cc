@@ -2493,4 +2493,142 @@ TEST_CASE("Sprint #2 D3D9 register fixes, defaults, and retail PM4 packet semant
   }
 }
 
+TEST_CASE("Audit HIGH fix: BUG-11 CP synchronization, endian unification & WAIT_REG flush",
+          "[gpu][common][pm4]") {
+  xello::memory::Memory mem;
+  REQUIRE(mem.Initialize());
+
+  SECTION("ResolveConditionEndian unifies endian 0 -> k8in32 in COND_WRITE and WAIT_REG_MEM") {
+    RecordingCommandBackend backend;
+    CommandProcessor cp(&mem, &backend);
+
+    constexpr std::uint32_t k_ib_addr = 0xA0500000U;
+    constexpr std::uint32_t k_mem_addr = 0xA0510000U;
+    constexpr std::uint32_t k_mem_phys = 0x00510000U;
+
+    // Guest CPU writes big-endian 32-bit values (matching Endian::k8in32).
+    mem.Write<std::uint32_t>(k_mem_addr + 0U, 0x12345678U);
+    mem.Write<std::uint32_t>(k_mem_addr + 4U, 0U);
+
+    // Raw low 2 bits == 0 (Endian::kNone) must resolve to Endian::k8in32 in BOTH
+    // PM4_WAIT_REG_MEM and PM4_COND_WRITE (poll + write)!
+    const std::vector<std::uint32_t> cmds{
+        // 1. PM4_WAIT_REG_MEM polling k_mem_phys with raw endian bits == 0.
+        Pm4MakeType3Header(Pm4Opcode::kWaitRegMem, 5U),
+        (1U << 4U) | static_cast<std::uint32_t>(Pm4WaitCompareFunc::kEqual),
+        k_mem_phys,  // low 2 bits == 0!
+        0x12345678U,
+        0xFFFFFFFFU,
+        0x10U,
+        // 2. PM4_COND_WRITE polling k_mem_phys (raw endian 0) and writing k_mem_phys + 4 (raw
+        //    endian 0) with 0xCAFEBABE.
+        Pm4MakeType3Header(Pm4Opcode::kCondWrite, 6U),
+        (1U << 8U) | (1U << 4U) | static_cast<std::uint32_t>(Pm4WaitCompareFunc::kEqual),
+        k_mem_phys,  // low 2 bits == 0!
+        0x12345678U,
+        0xFFFFFFFFU,
+        k_mem_phys + 4U,  // low 2 bits == 0!
+        0xCAFEBABEU,
+    };
+    WriteBufferWords(mem, k_ib_addr, cmds);
+    cp.SetWaitRegMemTimeoutMs(100U);
+    REQUIRE(cp.ExecuteIndirectBuffer(k_ib_addr, static_cast<std::uint32_t>(cmds.size())));
+    CHECK(mem.Read<std::uint32_t>(k_mem_addr + 4U) == 0xCAFEBABEU);
+    REQUIRE(backend.MemWrites().size() == 1U);
+    CHECK(backend.MemWrites()[0].endian == Endian::k8in32);
+  }
+
+  SECTION("PM4_WAIT_REG_MEM in register mode flushes pending backend work without deadlock") {
+    class RegFlushBackend final : public ICommandBackend {
+     public:
+      CommandProcessor* cp = nullptr;
+      std::atomic<std::uint32_t> flush_calls{0U};
+      void OnShaderLoad(ShaderType, std::uint32_t, std::span<const std::uint32_t>) override {}
+      void OnDraw(const DrawCallInfo&) override {}
+      void OnResolve(const ResolveInfo&) override {}
+      void OnMemoryWrite(std::uint32_t, std::uint64_t, bool, Endian) override {}
+      void OnEventWrite(std::uint32_t) override {}
+      void OnSwap(std::uint32_t, std::uint32_t, std::uint32_t) override {}
+      void OnFlushPendingWork() override {
+        flush_calls.fetch_add(1U, std::memory_order_acq_rel);
+        // Simulate GPU backend completing work and updating the waited register + reading CP state
+        // (proving ring_mutex_ is NOT held during OnFlushPendingWork!).
+        if (cp != nullptr) {
+          (void)cp->bin_mask();
+          cp->WriteRegister(RegIndex(Register::kScratchReg5), 0x00000099U);
+        }
+      }
+    };
+
+    RegFlushBackend backend;
+    CommandProcessor cp(&mem, &backend);
+    backend.cp = &cp;
+    cp.SetWaitRegMemTimeoutMs(250U);
+
+    constexpr std::uint32_t k_ib_addr = 0xA0520000U;
+    cp.register_file().Write(Register::kScratchReg5, 0U);
+
+    const std::vector<std::uint32_t> wait_reg_cmds{
+        Pm4MakeType3Header(Pm4Opcode::kWaitRegMem, 5U),
+        static_cast<std::uint32_t>(Pm4WaitCompareFunc::kEqual),  // poll_memory == 0 (WAIT_REG)
+        RegIndex(Register::kScratchReg5),
+        0x00000099U,
+        0xFFFFFFFFU,
+        0x10U,
+    };
+    WriteBufferWords(mem, k_ib_addr, wait_reg_cmds);
+    REQUIRE(cp.ExecuteIndirectBuffer(k_ib_addr, static_cast<std::uint32_t>(wait_reg_cmds.size())));
+    CHECK(backend.flush_calls.load(std::memory_order_acquire) == 1U);
+    CHECK(cp.register_file().Read(Register::kScratchReg5) == 0x00000099U);
+  }
+
+  SECTION("Concurrent InitializeRingBuffer/Reset vs worker rptr & predication state stays clean") {
+    RecordingCommandBackend backend;
+    CommandProcessor cp(&mem, &backend);
+
+    constexpr std::uint32_t k_rb_base = 0xA0530000U;
+    constexpr std::uint32_t k_wb_addr = 0xA0540000U;
+    constexpr std::uint32_t k_rb_log2 = 5U;  // 64 dwords
+    constexpr std::uint32_t k_rb_dwords = 1U << (k_rb_log2 + 1U);
+
+    REQUIRE(cp.InitializeRingBuffer(k_rb_base, k_rb_log2));
+    cp.EnableReadPointerWriteBack(k_wb_addr, 0U);
+    cp.StartWorkerThread();
+
+    for (std::uint32_t round = 0U; round < 20U; ++round) {
+      const std::vector<std::uint32_t> batch{
+          Pm4MakeType3Header(Pm4Opcode::kSetBinMask, 2U),
+          0x00000000U,
+          0x00000001U,
+          Pm4MakeType3Header(Pm4Opcode::kSetBinSelect, 2U),
+          0x00000000U,
+          0x00000001U,
+          Pm4MakeType2Nop(),
+          Pm4MakeType2Nop(),
+      };
+      const std::uint32_t wptr = WriteRingWords(mem, k_rb_base, k_rb_dwords, 0U, batch);
+      cp.UpdateWritePointer(wptr);
+      // Concurrently reinitialize ring buffer while worker is processing; the rb_generation_
+      // guard under ring_mutex_ must prevent any stale rptr / register / writeback overwrite!
+      REQUIRE(cp.InitializeRingBuffer(k_rb_base, k_rb_log2));
+      CHECK(cp.read_pointer() == 0U);
+      CHECK(cp.register_file().Read(Register::kCpRbRptr) == 0U);
+      CHECK(mem.Read<std::uint32_t>(k_wb_addr) == 0U);
+      // Wait for any in-flight packet from the previous generation to finish, then re-verify reset.
+      REQUIRE(cp.WaitUntilIdle(1000U));
+      REQUIRE(cp.InitializeRingBuffer(k_rb_base, k_rb_log2));
+      CHECK(cp.bin_mask() == 0xFFFFFFFFFFFFFFFFULL);
+      CHECK(cp.bin_select() == 0xFFFFFFFFFFFFFFFFULL);
+      CHECK_FALSE(cp.predication_active());
+      CHECK_FALSE(cp.predication_skip());
+    }
+
+    cp.StopWorkerThread();
+    cp.Reset();
+    CHECK(cp.bin_mask() == 0xFFFFFFFFFFFFFFFFULL);
+    CHECK(cp.bin_select() == 0xFFFFFFFFFFFFFFFFULL);
+    CHECK_FALSE(cp.predication_active());
+  }
+}
+
 }  // namespace xello::gpu

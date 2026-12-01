@@ -111,6 +111,13 @@ class A64CodeCache {
   void RegisterGuestEntry(std::uint32_t guest_addr, std::uint32_t guest_size, void* host_code,
                           memory::ShadowPageTable* shadow_table = nullptr);
 
+  // Atomically publishes host_code ONLY if smc_generation_ still equals `expected_smc_generation`
+  // while holding page_map_mutex_ (BUG-04 linearizable SMC publication fence). Returns false
+  // without touching the indirection table or ShadowPageTable if an SMC invalidation raced.
+  [[nodiscard]] bool TryRegisterGuestEntry(std::uint32_t guest_addr, std::uint32_t guest_size,
+                                           void* host_code, std::uint64_t expected_smc_generation,
+                                           memory::ShadowPageTable* shadow_table = nullptr);
+
   // Looks up the host code pointer for guest_addr. Returns nullptr if uncompiled or invalidated
   // (i.e. raw slot is null or equals resolve_thunk_).
   [[nodiscard]] void* LookupCompiledEntry(std::uint32_t guest_addr) const noexcept;
@@ -175,6 +182,10 @@ class A64CodeCache {
   [[nodiscard]] std::size_t IndirectionSlotIndex(std::uint32_t guest_addr) const noexcept {
     return static_cast<std::size_t>((guest_addr - guest_code_base_) >> 2U);
   }
+
+  void RegisterGuestEntryLocked(std::uint32_t guest_addr, std::uint32_t effective_size,
+                                std::uint32_t first_page, std::uint32_t last_page, void* host_code,
+                                memory::ShadowPageTable* shadow_table);
 
   bool initialized_ = false;
   std::uint8_t* pool_base_ = nullptr;

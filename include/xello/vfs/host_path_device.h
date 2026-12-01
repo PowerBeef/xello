@@ -5,6 +5,7 @@
 
 #include "xello/vfs/vfs_device.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -14,11 +15,15 @@
 
 namespace xello::vfs {
 
-// Durably flushes a directory entry table to disk via fsync(dir_fd).
+// Durably flushes a directory entry table to disk via component-wise O_NOFOLLOW traversal and
+// fsync(dir_fd). Rejects symlink directory components with VfsStatus::kAccessDenied.
 [[nodiscard]] VfsStatus FsyncHostDirectory(const std::filesystem::path& dir_path) noexcept;
 
+// Durably flushes a directory relative to a pinned directory descriptor using O_NOFOLLOW traversal.
+[[nodiscard]] VfsStatus FsyncHostDirectory(int root_fd, std::string_view relative_path) noexcept;
+
 // Crash-safe atomic file write:
-//   sibling temp file -> write all -> fsync(fd) -> close -> rename -> fsync(parent_dir).
+//   sibling temp file -> write all -> fsync(fd) -> close -> renameat -> fsync(parent_dir).
 [[nodiscard]] VfsStatus WriteHostFileAtomic(const std::filesystem::path& target_path,
                                             std::span<const std::byte> data);
 
@@ -31,8 +36,12 @@ class HostPathDevice final : public VfsDevice {
   VfsStatus Mount() override;
 
   [[nodiscard]] bool IsReadOnly() const noexcept override { return read_only_; }
-  [[nodiscard]] bool atomic_writes() const noexcept { return atomic_writes_; }
-  void set_atomic_writes(bool enabled) noexcept { atomic_writes_ = enabled; }
+  [[nodiscard]] bool atomic_writes() const noexcept {
+    return atomic_writes_.load(std::memory_order_acquire);
+  }
+  void set_atomic_writes(bool enabled) noexcept {
+    atomic_writes_.store(enabled && !read_only_, std::memory_order_release);
+  }
   [[nodiscard]] std::string_view DeviceName() const noexcept override { return "HostPath"; }
   [[nodiscard]] std::string_view FormatName() const noexcept override { return "HostDirectory"; }
 
@@ -41,6 +50,9 @@ class HostPathDevice final : public VfsDevice {
     return canonical_root_;
   }
   [[nodiscard]] int root_fd() const noexcept { return root_fd_; }
+
+  // Durably flushes a directory strictly relative to pinned root_fd_ using O_NOFOLLOW traversal.
+  [[nodiscard]] VfsStatus FsyncDirectory(std::string_view relative_path = {}) const noexcept;
 
   [[nodiscard]] std::uint32_t total_allocation_units() const noexcept override;
   [[nodiscard]] std::uint32_t available_allocation_units() const noexcept override;
@@ -53,7 +65,7 @@ class HostPathDevice final : public VfsDevice {
   std::filesystem::path canonical_root_;
   int root_fd_ = -1;
   bool read_only_ = false;
-  bool atomic_writes_ = false;
+  std::atomic<bool> atomic_writes_{false};
 };
 
 }  // namespace xello::vfs

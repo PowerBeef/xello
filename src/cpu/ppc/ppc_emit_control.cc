@@ -90,16 +90,48 @@ void EmitBctrJumpDispatch(PpcEmitContext& ctx, const DecodedInstr& instr, hir::H
   b.CallIndirect(target32, hir::CallFlags::kTail | hir::CallFlags::kNoReturn);
 }
 
+template <typename EmitCallFn>
+void EmitLinkedCall(PpcEmitContext& ctx, std::uint32_t next_pc, EmitCallFn&& emit_call) {
+  auto& b = ctx.Builder();
+  hir::HIRValue* prev_host_ret_lr = ctx.LoadHostReturnLr();
+  hir::HIRValue* next_pc_val = b.LoadConstantUint64(next_pc);
+  ctx.StoreLr(next_pc_val);
+  ctx.StoreHostReturnLr(next_pc_val);
+  emit_call();
+  ctx.StoreHostReturnLr(prev_host_ret_lr);
+}
+
+void EmitBlrDispatch(PpcEmitContext& ctx) {
+  auto& b = ctx.Builder();
+  if (!ctx.HasMtsprLr()) {
+    b.Return();
+    return;
+  }
+  // Dynamic LR check (BUG-03): if ctx->lr matches the active host x30 return address, return via
+  // host RET; otherwise tail-dispatch to the dynamically written LR target (computed jump thunks,
+  // C++ unwinders, longjmp, or modified __restgprlr_* frames).
+  hir::HIRValue* lr_aligned = b.And(ctx.LoadLr(), b.LoadConstantUint64(~3ULL));
+  hir::HIRValue* expected_aligned = b.And(ctx.LoadHostReturnLr(), b.LoadConstantUint64(~3ULL));
+  hir::HIRValue* matches = b.CompareEq(lr_aligned, expected_aligned);
+  hir::HIRLabel* dynamic_target = b.NewLabel("blr_dynamic");
+  b.BranchFalse(matches, dynamic_target);
+  b.Return();
+  b.MarkLabel(dynamic_target);
+  hir::HIRValue* target32 = b.Truncate(lr_aligned, hir::TypeName::kInt32);
+  b.CallIndirect(target32, hir::CallFlags::kTail | hir::CallFlags::kNoReturn);
+}
+
 void EmitBranchB(PpcEmitContext& ctx, const DecodedInstr& instr) {
   auto& b = ctx.Builder();
   const std::uint32_t next_pc = instr.pc + 4U;
 
   if (instr.lk_bit) {
-    ctx.StoreLr(b.LoadConstantUint64(next_pc));
     // PPC PIC idiom `bl .+4` reads PC into LR without calling a callee.
-    if (instr.branch_target != next_pc) {
-      b.Call(instr.branch_target, hir::CallFlags::kNone);
+    if (instr.branch_target == next_pc) {
+      ctx.StoreLr(b.LoadConstantUint64(next_pc));
+      return;
     }
+    EmitLinkedCall(ctx, next_pc, [&]() { b.Call(instr.branch_target, hir::CallFlags::kNone); });
     return;
   }
 
@@ -118,17 +150,19 @@ void EmitBranchBc(PpcEmitContext& ctx, const DecodedInstr& instr) {
 
   if (instr.lk_bit) {
     if (take == nullptr) {
-      ctx.StoreLr(b.LoadConstantUint64(next_pc));
-      if (instr.branch_target != next_pc) {
-        b.Call(instr.branch_target, hir::CallFlags::kNone);
+      if (instr.branch_target == next_pc) {
+        ctx.StoreLr(b.LoadConstantUint64(next_pc));
+        return;
       }
+      EmitLinkedCall(ctx, next_pc, [&]() { b.Call(instr.branch_target, hir::CallFlags::kNone); });
       return;
     }
     hir::HIRLabel* after = b.NewLabel("bcl_after");
     b.BranchFalse(take, after);
-    ctx.StoreLr(b.LoadConstantUint64(next_pc));
-    if (instr.branch_target != next_pc) {
-      b.Call(instr.branch_target, hir::CallFlags::kNone);
+    if (instr.branch_target == next_pc) {
+      ctx.StoreLr(b.LoadConstantUint64(next_pc));
+    } else {
+      EmitLinkedCall(ctx, next_pc, [&]() { b.Call(instr.branch_target, hir::CallFlags::kNone); });
     }
     b.Branch(after);
     b.MarkLabel(after);
@@ -167,12 +201,12 @@ void EmitBranchBclr(PpcEmitContext& ctx, const DecodedInstr& instr) {
 
   if (!instr.lk_bit) {
     if (take == nullptr) {
-      b.Return();
+      EmitBlrDispatch(ctx);
       return;
     }
     hir::HIRLabel* fallthrough = b.NewLabel("bclr_fall");
     b.BranchFalse(take, fallthrough);
-    b.Return();
+    EmitBlrDispatch(ctx);
     b.MarkLabel(fallthrough);
     return;
   }
@@ -180,15 +214,13 @@ void EmitBranchBclr(PpcEmitContext& ctx, const DecodedInstr& instr) {
   hir::HIRValue* target32 =
       b.Truncate(b.And(old_lr, b.LoadConstantUint64(~3ULL)), hir::TypeName::kInt32);
   if (take == nullptr) {
-    ctx.StoreLr(b.LoadConstantUint64(next_pc));
-    b.CallIndirect(target32, hir::CallFlags::kNone);
+    EmitLinkedCall(ctx, next_pc, [&]() { b.CallIndirect(target32, hir::CallFlags::kNone); });
     return;
   }
 
   hir::HIRLabel* after = b.NewLabel("bclrl_after");
   b.BranchFalse(take, after);
-  ctx.StoreLr(b.LoadConstantUint64(next_pc));
-  b.CallIndirect(target32, hir::CallFlags::kNone);
+  EmitLinkedCall(ctx, next_pc, [&]() { b.CallIndirect(target32, hir::CallFlags::kNone); });
   b.Branch(after);
   b.MarkLabel(after);
 }
@@ -215,15 +247,13 @@ void EmitBranchBcctr(PpcEmitContext& ctx, const DecodedInstr& instr) {
   }
 
   if (take == nullptr) {
-    ctx.StoreLr(b.LoadConstantUint64(next_pc));
-    b.CallIndirect(target32, hir::CallFlags::kNone);
+    EmitLinkedCall(ctx, next_pc, [&]() { b.CallIndirect(target32, hir::CallFlags::kNone); });
     return;
   }
 
   hir::HIRLabel* after = b.NewLabel("bcctrl_after");
   b.BranchFalse(take, after);
-  ctx.StoreLr(b.LoadConstantUint64(next_pc));
-  b.CallIndirect(target32, hir::CallFlags::kNone);
+  EmitLinkedCall(ctx, next_pc, [&]() { b.CallIndirect(target32, hir::CallFlags::kNone); });
   b.Branch(after);
   b.MarkLabel(after);
 }

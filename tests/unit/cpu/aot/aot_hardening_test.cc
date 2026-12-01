@@ -6,16 +6,20 @@
 #include "xello/cpu/a64/a64_cpu_features.h"
 #include "xello/cpu/a64/a64_exception_handler.h"
 #include "xello/cpu/a64/a64_reservation.h"
+#include "xello/cpu/aot/aot_cache_manager.h"
 #include "xello/cpu/aot/aot_compiler.h"
 #include "xello/cpu/aot/aot_format.h"
 #include "xello/cpu/aot/aot_loader.h"
 #include "xello/cpu/hir/hir_builder.h"
 #include "xello/cpu/ppc/ppc_context.h"
+#include "xello/cpu/ppc/ppc_fpscr.h"
+#include "xello/cpu/ppc/ppc_frontend.h"
 #include "xello/memory/memory.h"
 
 #include <CommonCrypto/CommonDigest.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <catch2/catch_test_macros.hpp>
 #include <chrono>
@@ -27,6 +31,7 @@
 #include <limits>
 #include <span>
 #include <string>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 #include <zstd.h>
@@ -1219,5 +1224,459 @@ TEST_CASE("AOT C-14: corrupt archive bounds, reloc 0xFFFFFFFC, Unload reset & ar
             env.backend.code_cache().resolve_thunk());
     REQUIRE(env.backend.code_cache().GetIndirectionEntry(k_fn2) ==
             env.backend.code_cache().resolve_thunk());
+  }
+}
+
+// ============================================================================
+// BUG-01: AotRuntimeSymbols::FromBackend Trap Dispatch & MMIO Telemetry Parity
+// ============================================================================
+
+TEST_CASE("AOT BUG-01: FromBackend wires Tier-2 trap handler and MMIO telemetry with SIGBUS guard",
+          "[aot][hardening][bug01]") {
+  HardeningEnv env;
+  AotCompiler compiler(env.backend.features(), DefaultTestOpts(env.backend));
+
+  // Verify FromBackend binds Tier-1's canonical trap and MMIO trampolines directly.
+  const AotRuntimeSymbols from_backend = AotRuntimeSymbols::FromBackend(env.backend);
+  CHECK(from_backend.trap_dispatch_fn == A64Backend::TrapDispatchEntry());
+  CHECK(from_backend.mmio_read32_fn == A64Backend::MmioRead32Entry());
+  CHECK(from_backend.mmio_write32_fn == A64Backend::MmioWrite32Entry());
+
+  // 1. Tier-2 AOT trap parity: `twi 31, r0, 0x16` must invoke A64Backend's registered TrapHandler!
+  {
+    constexpr std::uint32_t k_twi_uncond = (3U << 26U) | (31U << 21U) | 0x0016U;
+    constexpr std::uint32_t k_blr = 0x4E800020U;
+    const std::array<std::uint32_t, 2> trap_ppc = {k_twi_uncond, k_blr};
+
+    constexpr std::uint32_t k_t1_pc = 0x820A0000U;
+    constexpr std::uint32_t k_t2_pc = 0x820A1000U;
+
+    HIRBuilder t1_builder;
+    PpcFrontendOptions fe_opts{};
+    fe_opts.optimize = true;
+    fe_opts.validate_hir = true;
+    REQUIRE(PpcFrontend::TranslateInstructionSlice(trap_ppc, k_t1_pc, t1_builder, fe_opts).ok);
+    REQUIRE(env.backend.CompileHIR(t1_builder.Module(), k_t1_pc, "t1_trap").ok);
+
+    const AotCompileResult t2_res = compiler.CompileInstructionSlice(trap_ppc, k_t2_pc);
+    REQUIRE(t2_res.ok);
+
+    AotLoader loader;
+    REQUIRE(LoadSingleFunction(loader, env, t2_res.function).ok);
+
+    std::uint32_t last_trap_code = 0U;
+    std::uint32_t trap_count = 0U;
+    env.backend.SetTrapHandler([&](PPCContext* ctx, std::uint32_t code) {
+      ++trap_count;
+      last_trap_code = code;
+      if (ctx != nullptr) {
+        ctx->r[10] = code;
+      }
+    });
+
+    PPCContext t1_ctx{};
+    REQUIRE(env.backend.Execute(&t1_ctx, k_t1_pc));
+    REQUIRE(trap_count == 1U);
+    const std::uint32_t t1_trap = last_trap_code;
+    REQUIRE(t1_trap == k_twi_uncond);
+
+    last_trap_code = 0U;
+    PPCContext t2_ctx{};
+    REQUIRE(env.backend.Execute(&t2_ctx, k_t2_pc));
+    CHECK(trap_count == 2U);
+    CHECK(last_trap_code == t1_trap);
+    CHECK(t2_ctx.r[10] == t1_ctx.r[10]);
+  }
+
+  // 2. Tier-2 AOT MMIO telemetry parity + unmapped 0x7Fxxxxxx ShadowPageTable SIGBUS guard!
+  {
+    constexpr std::uint32_t k_stw_r4_0_r3 = (36U << 26U) | (4U << 21U) | (3U << 16U);
+    constexpr std::uint32_t k_lwz_r5_0_r3 = (32U << 26U) | (5U << 21U) | (3U << 16U);
+    constexpr std::uint32_t k_blr = 0x4E800020U;
+    const std::array<std::uint32_t, 3> mmio_ppc = {k_stw_r4_0_r3, k_lwz_r5_0_r3, k_blr};
+
+    constexpr std::uint32_t k_t2_mmio_pc = 0x820A2000U;
+    const AotCompileResult t2_res = compiler.CompileInstructionSlice(mmio_ppc, k_t2_mmio_pc);
+    REQUIRE(t2_res.ok);
+
+    AotLoader loader;
+    REQUIRE(LoadSingleFunction(loader, env, t2_res.function).ok);
+
+    const auto stats_before = env.backend.stats();
+
+    // Unregistered & unmapped 0x7FEA1800: must not SIGBUS, returns 0, does not bump MMIO counters.
+    {
+      PPCContext ctx{};
+      ctx.r[3] = 0x7FEA1800ULL;
+      ctx.r[4] = 0xDEADBEEFULL;
+      ctx.r[5] = 0x11223344ULL;
+      REQUIRE(env.backend.Execute(&ctx, k_t2_mmio_pc));
+      CHECK(ctx.r[5] == 0ULL);
+      CHECK(env.backend.stats().mmio_reads == stats_before.mmio_reads);
+      CHECK(env.backend.stats().mmio_writes == stats_before.mmio_writes);
+    }
+
+    // Registered MMIO range in 0x7Fxxxxxx: dispatches cleanly AND increments backend telemetry!
+    std::uint32_t reg_val = 0U;
+    REQUIRE(env.mem.mmio_registry().RegisterRange(
+        0x7FEA4000U, 0x1000U,
+        [&](std::uint32_t /*addr*/) -> std::uint32_t { return reg_val ^ 0x5A5A0000U; },
+        [&](std::uint32_t /*addr*/, std::uint32_t val) { reg_val = val; }));
+    {
+      PPCContext ctx{};
+      ctx.r[3] = 0x7FEA4010ULL;
+      ctx.r[4] = 0x0000BEEFULL;
+      ctx.r[5] = 0ULL;
+      REQUIRE(env.backend.Execute(&ctx, k_t2_mmio_pc));
+      CHECK(reg_val == 0x0000BEEFU);
+      CHECK(ctx.r[5] == (0x0000BEEFU ^ 0x5A5A0000U));
+      CHECK(env.backend.stats().mmio_reads == stats_before.mmio_reads + 1U);
+      CHECK(env.backend.stats().mmio_writes == stats_before.mmio_writes + 1U);
+    }
+    env.mem.mmio_registry().UnregisterRange(0x7FEA4000U);
+  }
+}
+
+// ============================================================================
+// BUG-02: r2 Physical Mirror Stores Parity (No Stale kKnownVirtualLow in Tier-2)
+// ============================================================================
+
+TEST_CASE("AOT BUG-02: Tier-1 vs Tier-2 r2 physical mirror stores emit STLRB and +0x1000 offset",
+          "[aot][hardening][bug02]") {
+  HardeningEnv env;
+  AotCompiler compiler(env.backend.features(), DefaultTestOpts(env.backend));
+
+  // PPC: stw r3, 0(r2); blr  (r2 used as general scratch holding 0xA0000000 / 0xE0000000!)
+  constexpr std::uint32_t k_stw_r3_0_r2 = (36U << 26U) | (3U << 21U) | (2U << 16U);
+  constexpr std::uint32_t k_blr = 0x4E800020U;
+  const std::array<std::uint32_t, 2> ppc_code = {k_stw_r3_0_r2, k_blr};
+
+  constexpr std::uint32_t k_t1_pc = 0x820B0000U;
+  constexpr std::uint32_t k_t2_pc = 0x820B1000U;
+
+  HIRBuilder t1_builder;
+  PpcFrontendOptions fe_opts{};
+  fe_opts.optimize = true;
+  fe_opts.validate_hir = true;
+  REQUIRE(PpcFrontend::TranslateInstructionSlice(ppc_code, k_t1_pc, t1_builder, fe_opts).ok);
+  REQUIRE(env.backend.CompileHIR(t1_builder.Module(), k_t1_pc, "t1_r2_store").ok);
+
+  const AotCompileResult t2_res = compiler.CompileInstructionSlice(ppc_code, k_t2_pc);
+  REQUIRE(t2_res.ok);
+
+  // Tier-2 must emit STLRB WZR, [X16] for unproven r2 stores (never elided as kKnownVirtualLow!).
+  constexpr std::uint32_t k_stlrb_wzr_x16 = 0x089FFC00U | (16U << 5U) | 31U;
+  const bool t2_has_stlrb = std::ranges::find(t2_res.function.code_words, k_stlrb_wzr_x16) !=
+                            t2_res.function.code_words.end();
+  REQUIRE(t2_has_stlrb);
+
+  AotLoader loader;
+  REQUIRE(LoadSingleFunction(loader, env, t2_res.function).ok);
+
+  auto verify_tier = [&](std::uint32_t fn_pc, std::uint32_t val_a, std::uint32_t val_e) {
+    // Clear physical pages 0 and 1 to known sentinels and mark clean.
+    std::memset(env.mem.physical_ram_backing_rw(), 0, 2U * guest_page_size_4k);
+    env.mem.dirty_tracker().ResetAllClean();
+
+    // 1. Write to 0xA0000000 via r2 -> physical offset 0x0000 (page 0) + dirty mark on page 0.
+    {
+      PPCContext ctx{};
+      ctx.r[2] = 0xA0000000ULL;
+      ctx.r[3] = val_a;
+      REQUIRE(env.backend.Execute(&ctx, fn_pc));
+      CHECK(env.mem.Read<std::uint32_t>(0xA0000000U) == val_a);
+      CHECK(env.mem.dirty_tracker().IsPageDirty(0U));
+      CHECK_FALSE(env.mem.dirty_tracker().IsPageDirty(1U));
+    }
+
+    // 2. Write to 0xE0000000 via r2 -> +0x1000 host offset -> physical offset 0x1000 (page 1)!
+    env.mem.dirty_tracker().ResetAllClean();
+    {
+      PPCContext ctx{};
+      ctx.r[2] = 0xE0000000ULL;
+      ctx.r[3] = val_e;
+      REQUIRE(env.backend.Execute(&ctx, fn_pc));
+      CHECK(env.mem.Read<std::uint32_t>(0xE0000000U) == val_e);
+      // Physical offset 0x1000 (via 0xA0001000) receives val_e; physical offset 0x0000 stays val_a!
+      CHECK(env.mem.Read<std::uint32_t>(0xA0001000U) == val_e);
+      CHECK(env.mem.Read<std::uint32_t>(0xA0000000U) == val_a);
+      CHECK_FALSE(env.mem.dirty_tracker().IsPageDirty(0U));
+      CHECK(env.mem.dirty_tracker().IsPageDirty(1U));
+    }
+  };
+
+  verify_tier(k_t1_pc, 0x11223344U, 0x55667788U);
+  verify_tier(k_t2_pc, 0xAABBCCDDU, 0xDEADBEEFU);
+}
+
+// ============================================================================
+// BUG-04: Guest `icbi` Invalidates Tier-2 AOT Blocks & Stale Compiles Discarded
+// ============================================================================
+
+TEST_CASE("AOT BUG-04: guest icbi invalidates Tier-2 AOT blocks + transitive callers & SMC fences",
+          "[aot][hardening][smc][bug04]") {
+  HardeningEnv env;
+
+  const auto stamp =
+      static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+  const std::filesystem::path tmp_dir =
+      std::filesystem::temp_directory_path() / ("xello_bug04_aot_" + std::to_string(stamp));
+  std::filesystem::create_directories(tmp_dir);
+  struct CleanupDir {
+    std::filesystem::path dir;
+    ~CleanupDir() {
+      std::error_code ec;
+      std::filesystem::remove_all(dir, ec);
+    }
+  } cleanup{tmp_dir};
+
+  AotCacheConfig cfg{};
+  cfg.enabled = true;
+  cfg.enable_background_worker = true;
+  cfg.auto_save_on_shutdown = false;
+  cfg.cache_dir = tmp_dir;
+
+  AotCacheManager manager;
+  REQUIRE(manager.Initialize(&env.backend, cfg));
+  const auto xex_hash = MakeSha(0xB4U);
+
+  auto enc_addi = [](std::uint32_t rt, std::uint32_t ra, std::int16_t imm) -> std::uint32_t {
+    return (14U << 26U) | (rt << 21U) | (ra << 16U) | (static_cast<std::uint32_t>(imm) & 0xFFFFU);
+  };
+  auto enc_b = [](std::int32_t rel, bool lk) -> std::uint32_t {
+    return (18U << 26U) | (static_cast<std::uint32_t>(rel) & 0x03FFFFFCU) | (lk ? 1U : 0U);
+  };
+  constexpr std::uint32_t k_mflr_r10 = (31U << 26U) | (10U << 21U) | (8U << 16U) | (339U << 1U);
+  constexpr std::uint32_t k_mtlr_r10 = (31U << 26U) | (10U << 21U) | (8U << 16U) | (467U << 1U);
+  constexpr std::uint32_t k_blr = 0x4E800020U;
+  constexpr std::uint32_t k_icbi_r0_r3 = (31U << 26U) | (3U << 11U) | (982U << 1U);
+  constexpr std::uint32_t k_isync = (19U << 26U) | (150U << 1U);
+
+  auto write_guest_words = [&](std::uint32_t addr, std::span<const std::uint32_t> words) {
+    for (std::size_t i = 0U; i < words.size(); ++i) {
+      env.mem.Write<std::uint32_t>(addr + static_cast<std::uint32_t>(i * 4U), words[i]);
+    }
+  };
+
+  constexpr std::uint32_t k_callee = 0x820C0000U;   // Page 0x820C0
+  constexpr std::uint32_t k_caller = 0x820C1000U;   // Page 0x820C1 (direct AOT BL -> k_callee)
+  constexpr std::uint32_t k_flusher = 0x820C2000U;  // Executes guest `icbi r0, r3; isync; blr`
+
+  const std::array<std::uint32_t, 2> callee_v1 = {enc_addi(3U, 0U, 111), k_blr};
+  const std::array<std::uint32_t, 5> caller_code = {
+      k_mflr_r10,
+      enc_b(static_cast<std::int32_t>(k_callee) - static_cast<std::int32_t>(k_caller + 4U), true),
+      enc_addi(3U, 3U, 1),
+      k_mtlr_r10,
+      k_blr,
+  };
+  const std::array<std::uint32_t, 3> flusher_code = {k_icbi_r0_r3, k_isync, k_blr};
+
+  write_guest_words(k_callee, callee_v1);
+  write_guest_words(k_caller, caller_code);
+  write_guest_words(k_flusher, flusher_code);
+
+  // Compile & warm-load callee + caller into Tier-2 AOT MAP_JIT arena.
+  {
+    AotCompileResult c1 = manager.CompileFunctionSync(k_callee, k_callee + 8U);
+    AotCompileResult c2 = manager.CompileFunctionSync(k_caller, k_caller + 20U);
+    REQUIRE(c1.ok);
+    REQUIRE(c2.ok);
+    manager.StageCompiledFunction(std::move(c1.function));
+    manager.StageCompiledFunction(std::move(c2.function));
+    (void)manager.TryLoadWarmCache(xex_hash);
+    REQUIRE(manager.FlushCacheToDisk() == AotFormatStatus::kOk);
+    const AotLoadResult loaded = manager.TryLoadWarmCache(xex_hash);
+    REQUIRE(loaded.ok);
+    REQUIRE(loaded.loaded_function_count == 2U);
+  }
+
+  // Register Tier-1 lazy resolver for post-SMC fallback re-JIT.
+  env.backend.SetResolveCallback([&](std::uint32_t addr) -> void* {
+    HIRBuilder b;
+    PpcFrontendOptions fe{};
+    fe.optimize = true;
+    fe.validate_hir = true;
+    const std::uint32_t end_addr = (addr == k_caller) ? (addr + 20U) : (addr + 8U);
+    if (!PpcFrontend::TranslateFunction(env.mem, addr, end_addr, b, fe).ok) {
+      return nullptr;
+    }
+    const A64CompileResult res = env.backend.CompileHIR(b.Module(), addr, "post_icbi");
+    return res.ok ? res.host_code : nullptr;
+  });
+
+  // Compile Tier-1 guest `icbi` flusher.
+  {
+    HIRBuilder fb;
+    PpcFrontendOptions fe{};
+    fe.optimize = true;
+    fe.validate_hir = true;
+    REQUIRE(PpcFrontend::TranslateInstructionSlice(flusher_code, k_flusher, fb, fe).ok);
+    REQUIRE(env.backend.CompileHIR(fb.Module(), k_flusher, "icbi_flusher").ok);
+  }
+
+  // 1. Pre-SMC Tier-2 execution returns 111 + 1 = 112.
+  {
+    PPCContext ctx{};
+    REQUIRE(env.backend.Execute(&ctx, k_caller));
+    CHECK(ctx.r[3] == 112ULL);
+    CHECK(manager.loader().LookupAotEntry(k_callee) != nullptr);
+    CHECK(manager.loader().LookupAotEntry(k_caller) != nullptr);
+  }
+
+  // 2. Patch callee in guest RAM to return 555 and execute guest `icbi r0, r3` on k_callee!
+  const std::array<std::uint32_t, 2> callee_v2 = {enc_addi(3U, 0U, 555), k_blr};
+  write_guest_words(k_callee, callee_v2);
+  {
+    PPCContext fctx{};
+    fctx.r[3] = k_callee;
+    REQUIRE(env.backend.Execute(&fctx, k_flusher));
+  }
+
+  // BOTH callee AND transitive direct-BL caller MUST be invalidated in Tier-2 AotLoader +
+  // CodeCache!
+  CHECK(manager.loader().LookupAotEntry(k_callee) == nullptr);
+  CHECK(manager.loader().LookupAotEntry(k_caller) == nullptr);
+  CHECK(env.backend.code_cache().LookupCompiledEntry(k_callee) == nullptr);
+  CHECK(env.backend.code_cache().LookupCompiledEntry(k_caller) == nullptr);
+  CHECK(manager.loader().gameplay_wx_toggles() == 0ULL);
+
+  // 3. Re-executing k_caller lazily re-JITs fresh post-SMC code -> returns 555 + 1 = 556!
+  {
+    PPCContext ctx{};
+    REQUIRE(env.backend.Execute(&ctx, k_caller));
+    CHECK(ctx.r[3] == 556ULL);
+  }
+
+  // 4. Stale pre-SMC background compile discard check: enqueue many functions while invalidating
+  //    concurrently, verify FlushCacheToDisk succeeds cleanly without hanging or corrupting disk.
+  constexpr std::uint32_t k_bg_fn = 0x820C4000U;
+  std::vector<std::uint32_t> big_fn;
+  big_fn.reserve(1025U);
+  for (std::uint32_t i = 0U; i < 1024U; ++i) {
+    big_fn.push_back(enc_addi(3U, 3U, 1));
+  }
+  big_fn.push_back(k_blr);
+  write_guest_words(k_bg_fn, big_fn);
+
+  // Hammer SMC invalidations while background worker compiles k_bg_fn repeatedly.
+  std::atomic<bool> stop_smc{false};
+  std::thread smc_thread([&]() {
+    while (!stop_smc.load(std::memory_order_acquire)) {
+      (void)env.backend.InvalidateGuestRange(k_bg_fn, 4U);
+      std::this_thread::yield();
+    }
+  });
+  for (int i = 0; i < 16; ++i) {
+    HotFunctionCandidate cand{};
+    cand.guest_addr = k_bg_fn;
+    cand.guest_end_addr = k_bg_fn + static_cast<std::uint32_t>(big_fn.size() * 4U);
+    (void)manager.EnqueueCandidate(std::move(cand));
+  }
+  manager.WaitForBackgroundIdle();
+  stop_smc.store(true, std::memory_order_release);
+  smc_thread.join();
+
+  CHECK(manager.Stats().smc_discarded_compiles > 0U);
+  CHECK(manager.FlushCacheToDisk() == AotFormatStatus::kOk);
+
+  manager.Shutdown();
+}
+
+// ============================================================================
+// BUG-05: Tier-2 AOT Lazy FpcrMode & mtvscr VMX128 Denormal Flush Parity
+// ============================================================================
+
+TEST_CASE("AOT BUG-05: Tier-2 mtvscr & lazy FpcrMode flush VMX128 denormals across CFG blocks",
+          "[aot][hardening][bug05]") {
+  HardeningEnv env;
+  AotCompiler compiler(env.backend.features(), DefaultTestOpts(env.backend));
+
+  auto enc_vx = [](std::uint32_t vd, std::uint32_t va, std::uint32_t vb,
+                   std::uint32_t xo) -> std::uint32_t {
+    return (4U << 26U) | (vd << 21U) | (va << 16U) | (vb << 11U) | (xo & 0x7FFU);
+  };
+  auto enc_va = [](std::uint32_t vd, std::uint32_t va, std::uint32_t vb, std::uint32_t vc,
+                   std::uint32_t xo) -> std::uint32_t {
+    return (4U << 26U) | (vd << 21U) | (va << 16U) | (vb << 11U) | (vc << 6U) | (xo & 0x3FU);
+  };
+  auto enc_fmul = [](std::uint32_t fd, std::uint32_t fa, std::uint32_t fc) -> std::uint32_t {
+    return (63U << 26U) | (fd << 21U) | (fa << 16U) | (fc << 6U) | (25U << 1U);
+  };
+  auto enc_cmpwi = [](std::uint32_t ra, std::int16_t imm) -> std::uint32_t {
+    return (11U << 26U) | (ra << 16U) | (static_cast<std::uint32_t>(imm) & 0xFFFFU);
+  };
+  auto enc_bc = [](std::uint32_t bo, std::uint32_t bi, std::int16_t rel) -> std::uint32_t {
+    return (16U << 26U) | (bo << 21U) | (bi << 16U) | (static_cast<std::uint32_t>(rel) & 0xFFFCU);
+  };
+  constexpr std::uint32_t k_blr = 0x4E800020U;
+
+  // Multi-block CFG merging a VMX branch and a Scalar branch before another VMX + Scalar op!
+  //   0x00: mtvscr  v0               (NJ=1)
+  //   0x04: cmpwi   cr0, r3, 0
+  //   0x08: beq     +12 (-> 0x14 scalar branch)
+  //   0x0C: vaddfp  v3, v1, v2       (VMX path -> exits in kVmx)
+  //   0x10: b       +8  (-> 0x18 join)
+  //   0x14: fmul    f3, f1, f2       (Scalar path -> exits in kScalar)
+  //   0x18: vmaddfp v4, v5, v6, v2   (Join block starts kUnknown -> MUST sync VMX FPCR!)
+  //   0x1C: fmul    f4, f1, f2       (Transition back to Scalar -> MUST sync Scalar FPCR!)
+  //   0x20: blr
+  const std::array<std::uint32_t, 9> ppc_code = {
+      enc_vx(0U, 0U, 0U, 1604U),    // 0x00: mtvscr v0
+      enc_cmpwi(3U, 0),             // 0x04: cmpwi cr0, r3, 0
+      enc_bc(12U, 2U, 12),          // 0x08: beq +12 -> 0x14
+      enc_vx(3U, 1U, 2U, 10U),      // 0x0C: vaddfp v3, v1, v2
+      (18U << 26U) | 8U,            // 0x10: b +8 -> 0x18
+      enc_fmul(3U, 1U, 2U),         // 0x14: fmul f3, f1, f2
+      enc_va(4U, 5U, 2U, 6U, 46U),  // 0x18: vmaddfp v4, v5, v6, v2
+      enc_fmul(4U, 1U, 2U),         // 0x1C: fmul f4, f1, f2
+      k_blr,                        // 0x20: blr
+  };
+
+  constexpr std::uint32_t k_fn = 0x820D0000U;
+  const AotCompileResult res = compiler.CompileInstructionSlice(ppc_code, k_fn);
+  REQUIRE(res.ok);
+
+  AotLoader loader;
+  REQUIRE(LoadSingleFunction(loader, env, res.function).ok);
+
+  const auto expected_scalar_bits =
+      std::bit_cast<std::uint64_t>(std::numeric_limits<double>::min() * 0.5);
+  const auto denorm_f32 = std::bit_cast<float>(0x00400000U);
+
+  for (const std::uint64_t branch_sel : {0ULL, 1ULL}) {
+    const std::uint64_t fpcr_before = PPCFPSCR::ReadHostFpcr();
+    PPCContext ctx{};
+    ctx.r[3] = branch_sel;
+    ctx.fpscr = 0U;
+    ctx.vscr = 0U;
+    ctx.f[1] = std::numeric_limits<double>::min();
+    ctx.f[2] = 0.5;
+    ctx.v[0].u32[3] = vscr_non_java_mask;
+    for (int i = 0; i < 4; ++i) {
+      ctx.v[1].f32[i] = denorm_f32;
+      ctx.v[2].f32[i] = 0.0F;
+      ctx.v[5].f32[i] = std::numeric_limits<float>::min();
+      ctx.v[6].f32[i] = 0.5F;
+      ctx.v[4].u32[i] = 0xDEADBEEFU;
+    }
+
+    REQUIRE(env.backend.Execute(&ctx, k_fn));
+    CHECK(PPCFPSCR::ReadHostFpcr() == fpcr_before);
+
+    // Join block vmaddfp MUST flush denormal output to 0.0f on BOTH incoming paths!
+    for (const std::uint32_t lane : ctx.v[4].u32) {
+      CHECK(lane == 0U);
+    }
+    // Join block scalar fmul MUST preserve exact IEEE subnormal on BOTH incoming paths!
+    CHECK(std::bit_cast<std::uint64_t>(ctx.f[4]) == expected_scalar_bits);
+
+    if (branch_sel == 0ULL) {
+      CHECK(std::bit_cast<std::uint64_t>(ctx.f[3]) == expected_scalar_bits);
+    } else {
+      for (const std::uint32_t lane : ctx.v[3].u32) {
+        CHECK(lane == 0U);
+      }
+    }
   }
 }

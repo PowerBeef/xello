@@ -203,10 +203,11 @@ TEST_CASE("AuhalAudioSystem full lifecycle, guest frame submit, CVars, and laten
     CHECK_FALSE(apu.driver().JoinDeviceWorkgroup(nullptr));
     apu.driver().LeaveDeviceWorkgroup(&tok);
 
-    // Exercise null-ring driver safety path.
+    // Exercise null-ring driver safety path (StartHeadless({}) defaults to 6ch 5.1 output).
     xello::apu::AuhalDriver null_ring_drv(nullptr);
     REQUIRE(null_ring_drv.StartHeadless({}));
-    null_ring_drv.RenderForTest(interleaved_cb.data(), 64U);
+    std::array<float, 64U * xello::apu::max_mixer_output_channels> null_ring_out{};
+    null_ring_drv.RenderForTest(null_ring_out.data(), 64U);
     null_ring_drv.RenderForTest(nullptr, 64U);
     CHECK(null_ring_drv.effective_latency_ms() <= 10.67);
     null_ring_drv.Stop();

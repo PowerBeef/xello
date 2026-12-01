@@ -182,9 +182,11 @@ struct XboxkrnlState {
   std::vector<std::uint32_t> thread_notifs;
   std::unordered_map<std::uint32_t, std::string> module_handle_to_name;
   std::unordered_map<std::string, std::uint32_t> module_name_to_handle;
+  std::unordered_map<std::string, std::uint16_t> module_tls_indices;
+  std::uint16_t next_dll_tls_index = 1U;
   std::uint32_t next_module_handle = 0x80000400U;
-  std::uint32_t cached_xex_exec_info_guest_ptr = 0U;
-  std::uint32_t cached_xex_tls_info_guest_ptr = 0U;
+  std::unordered_map<const XexModule*, std::uint32_t> cached_xex_exec_info_ptrs;
+  std::unordered_map<const XexModule*, std::uint32_t> cached_xex_tls_info_ptrs;
 };
 
 // Returns (or creates) the XboxkrnlState associated with `ks`.

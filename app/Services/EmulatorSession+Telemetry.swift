@@ -164,9 +164,9 @@ extension EmulatorSession {
     telemetryTask?.cancel()
     telemetryTask = Task { [weak self] in
       while !Task.isCancelled {
-        try? await Task.sleep(for: .milliseconds(250))
-        guard !Task.isCancelled, let self else { break }
+        guard let self else { break }
         self.refreshTelemetry()
+        try? await Task.sleep(for: .milliseconds(250))
       }
     }
   }

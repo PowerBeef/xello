@@ -27,6 +27,12 @@ namespace xello::kernel {
 
 class KernelState;
 
+// Clean zero-C++-frame unwind entry invoked strictly from MAP_JIT (either from a compiled HLE
+// thunk tail-branch after DispatchExternTrampoline has returned, or via SIGUSR1 ucontext PC
+// redirection after sigreturn). Never called with live C++ frames between ExecuteGuarded's
+// sigsetjmp and here.
+extern "C" void XelloCooperativeJitUnwind() noexcept;
+
 // Canonical HLE kernel ordinal shim signature (zero templates, C++23).
 using HleHandler = void (*)(KernelState& ks, cpu::ppc::PPCContext& ctx);
 
@@ -242,7 +248,13 @@ class HleThunkDispatcher {
   static constexpr std::uint32_t thunk_region_base = 0x80001000U;
   static constexpr std::uint32_t thunk_region_size = 0x00040000U;  // 256 KiB = 16,384 thunks
   static constexpr std::uint32_t thunk_stride = 16U;
-  static constexpr std::uint32_t max_thunks = thunk_region_size / thunk_stride;
+  static constexpr std::uint32_t max_thunks = (thunk_region_size / thunk_stride) - 1U;
+  // Last 16-byte slot in the kernel thunk region reserved for the pure-JIT cooperative unwind stub.
+  static constexpr std::uint32_t terminate_unwind_guest_addr =
+      thunk_region_base + (max_thunks * thunk_stride);
+  // Sentinel written into PPCContext::scratch_u32 by DispatchExternCall when the current thread or
+  // title is terminating so the compiled JIT thunk unwinds AFTER C++ frames have returned.
+  static constexpr std::uint32_t hle_terminate_sentinel = 0x58455854U;
 
   // Extern call ID namespaces handled by DispatchExternCall:
   //   1. Direct compiled HLE stubs: hle_extern_id_base | hle_id
@@ -331,6 +343,7 @@ class HleThunkDispatcher {
 
   void SeedMetadataFromResolver();
   void WriteGuestThunkStub(std::uint32_t thunk_guest_addr, std::uint32_t hle_id);
+  void EnsureTerminateUnwindStubLocked();
   [[nodiscard]] void* CompileThunkIntoBackendLocked(const HandlerRecord& record);
   void DispatchExternCallImpl(cpu::ppc::PPCContext* ctx, std::uint64_t extern_symbol_id);
   [[nodiscard]] static bool IsHleTraceEnabled() noexcept;
@@ -340,6 +353,7 @@ class HleThunkDispatcher {
   memory::Memory* memory_ = nullptr;
   ExportResolver* resolver_ = nullptr;
   cpu::a64::A64Backend* backend_ = nullptr;
+  void* terminate_unwind_host_code_ = nullptr;
   bool thunk_region_allocated_ = false;
   bool initialized_ = false;
 

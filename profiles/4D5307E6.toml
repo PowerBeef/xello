@@ -20,8 +20,8 @@ uses_7e3_hdr = true
 [cvars.gpu]
 edram_mode = "auto"
 readback_mode = "auto"
-metalfx_mode = "spatial"
-edr_enabled = true
+upscaler = "spatial"
+hdr_edr = true
 
 [cvars.memory]
 protect_zero = true

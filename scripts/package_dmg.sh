@@ -38,6 +38,8 @@ PROJECT_PATH="${REPO_ROOT}/Xello.xcodeproj"
 SCHEME="XelloApp"
 EXPORT_PLIST_TEMPLATE="${REPO_ROOT}/packaging/ExportOptions.developer-id.plist"
 LICENSES_FILE="${REPO_ROOT}/packaging/THIRD_PARTY_LICENSES.md"
+LIBMSPACK_LICENSE="${REPO_ROOT}/third_party/libmspack/libmspack/COPYING.LIB"
+FFMPEG_LICENSE="${REPO_ROOT}/third_party/ffmpeg-xma/COPYING.LGPLv2.1"
 
 usage() {
   cat <<'EOF'
@@ -133,6 +135,14 @@ validate_static_packaging_inputs() {
   /usr/bin/plutil -lint "${EXPORT_PLIST_TEMPLATE}" >/dev/null
   if [[ ! -f "${LICENSES_FILE}" ]]; then
     echo "[package_dmg] Error: Missing ${LICENSES_FILE}" >&2
+    exit 1
+  fi
+  if [[ ! -s "${LIBMSPACK_LICENSE}" ]]; then
+    echo "[package_dmg] Error: Missing verbatim LGPL-2.1 license ${LIBMSPACK_LICENSE}" >&2
+    exit 1
+  fi
+  if [[ ! -s "${FFMPEG_LICENSE}" ]]; then
+    echo "[package_dmg] Error: Missing verbatim LGPL-2.1 license ${FFMPEG_LICENSE}" >&2
     exit 1
   fi
   if [[ ! -f "${REPO_ROOT}/app/Xello.entitlements" ]]; then
@@ -304,6 +314,15 @@ verify_app_codesign_and_entitlements() {
     exit 1
   fi
 
+  # Verify verbatim LGPL-2.1 & third-party license texts are sealed inside Contents/Resources/Licenses/.
+  local lic_file
+  for lic_file in THIRD_PARTY_LICENSES.md libmspack-COPYING.LIB ffmpeg-xma-COPYING.LGPLv2.1; do
+    if [[ ! -s "${app}/Contents/Resources/Licenses/${lic_file}" ]]; then
+      echo "[package_dmg] Error: Missing required license text in app bundle: ${app}/Contents/Resources/Licenses/${lic_file}" >&2
+      exit 1
+    fi
+  done
+
   # Verify all 3 embedded LGPL-2.1 dylibs carry Developer ID + Timestamp + matching Team ID.
   local dylib dylib_path dylib_info
   for dylib in libmspack.dylib libavutil.dylib libavcodec.dylib; do
@@ -348,15 +367,17 @@ if [[ "${MODE}" == "dry-run" ]]; then
          --xcodebuild-flag=-destination --xcodebuild-flag=generic/platform=macOS --output json
   4. Strict bundle hygiene scan on ${ARCHIVE_PATH}
        (asserts ZERO *.iso, *.xex, *.lex, *.xzp, *.xtt, *.zar, *.god, *.svod, *.gputrace, *.xlaot, *.mtl4archive, FFFE07DF*, games/, SystemUpdate/, .local-baselines/)
-  5. Export Developer ID app (via xcodebuild -exportArchive):
+  5. Stage verbatim LGPL-2.1 license texts into archive Xello.app/Contents/Resources/Licenses/
+       (THIRD_PARTY_LICENSES.md, libmspack-COPYING.LIB, ffmpeg-xma-COPYING.LGPLv2.1)
+       and export Developer ID app (via xcodebuild -exportArchive):
        xcodebuild -exportArchive -archivePath ${ARCHIVE_PATH} -exportPath ${EXPORT_DIR} \\
          -exportOptionsPlist ${RESOLVED_PLIST}
-  6. Strict bundle hygiene scan + Developer ID / Hardened Runtime / allow-jit verification on:
+  6. Strict bundle hygiene scan + Developer ID / Hardened Runtime / allow-jit / LGPL license verification on:
        ${APP_PATH}
        ${APP_PATH}/Contents/Frameworks/libmspack.dylib
        ${APP_PATH}/Contents/Frameworks/libavutil.dylib
        ${APP_PATH}/Contents/Frameworks/libavcodec.dylib
-  7. Build UDZO DMG (including /Applications symlink + THIRD_PARTY_LICENSES.md):
+  7. Build UDZO DMG (including /Applications symlink + THIRD_PARTY_LICENSES.md + Licenses/ LGPL-2.1 texts):
        hdiutil create -volname "Xello" -srcfolder ${DMG_STAGE_DIR} -ov -format UDZO ${DMG_PATH}
   8. Sign DMG (Apple CDHash rule: sign DMG before Notary submission):
        codesign --force --timestamp --sign "${DISPLAY_IDENTITY}" ${DMG_PATH}
@@ -434,6 +455,14 @@ asc xcode archive \
 
 scan_bundle_hygiene "${ARCHIVE_PATH}"
 
+# Ensure verbatim LGPL-2.1 & third-party license texts are present inside the archived Xello.app
+# BEFORE xcodebuild -exportArchive seals and Developer-ID signs the bundle.
+ARCHIVE_LIC_DIR="${ARCHIVE_PATH}/Products/Applications/Xello.app/Contents/Resources/Licenses"
+mkdir -p "${ARCHIVE_LIC_DIR}"
+cp -f "${LICENSES_FILE}" "${ARCHIVE_LIC_DIR}/THIRD_PARTY_LICENSES.md"
+cp -f "${LIBMSPACK_LICENSE}" "${ARCHIVE_LIC_DIR}/libmspack-COPYING.LIB"
+cp -f "${FFMPEG_LICENSE}" "${ARCHIVE_LIC_DIR}/ffmpeg-xma-COPYING.LGPLv2.1"
+
 echo "[package_dmg] [2/6] Exporting Developer ID bundle via xcodebuild -exportArchive..."
 /usr/bin/xcodebuild -exportArchive \
   -archivePath "${ARCHIVE_PATH}" \
@@ -449,10 +478,12 @@ scan_bundle_hygiene "${APP_PATH}"
 verify_app_codesign_and_entitlements "${APP_PATH}" "${TEAM_ID}"
 
 echo "[package_dmg] [3/6] Creating compressed UDZO release DMG -> ${DMG_PATH}..."
-mkdir -p "${DMG_STAGE_DIR}"
+mkdir -p "${DMG_STAGE_DIR}/Licenses"
 /usr/bin/ditto "${APP_PATH}" "${DMG_STAGE_DIR}/Xello.app"
 ln -s /Applications "${DMG_STAGE_DIR}/Applications"
 cp -f "${LICENSES_FILE}" "${DMG_STAGE_DIR}/THIRD_PARTY_LICENSES.md"
+cp -f "${LIBMSPACK_LICENSE}" "${DMG_STAGE_DIR}/Licenses/libmspack-COPYING.LIB"
+cp -f "${FFMPEG_LICENSE}" "${DMG_STAGE_DIR}/Licenses/ffmpeg-xma-COPYING.LGPLv2.1"
 
 /usr/bin/hdiutil create \
   -volname "Xello" \

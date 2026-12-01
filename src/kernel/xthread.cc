@@ -11,6 +11,7 @@
 #include "xello/cpu/a64/a64_exception_handler.h"
 #include "xello/cpu/a64/a64_reservation.h"
 #include "xello/cpu/ppc/ppc_fpscr.h"
+#include "xello/kernel/hle_abi.h"
 #include "xello/kernel/kernel_state.h"
 #include "xello/memory/dirty_tracker.h"
 #include "xello/memory/memory.h"
@@ -71,7 +72,9 @@ std::once_flag g_cancel_sig_once;
 
 // SIGUSR1 handler installed ONCE for process lifetime (never restored to SIG_DFL so queued
 // SIGUSR1 signals can never kill the host process). Strictly a no-op whenever host_pc is outside
-// MAP_JIT, recovery_jmp is unset, or termination has not been requested.
+// MAP_JIT, recovery_jmp is unset, or termination has not been requested. Rather than calling
+// siglongjmp directly from signal context, redirects ucontext PC to XelloCooperativeJitUnwind so
+// sigreturn exits the signal handler cleanly before unwinding pure MAP_JIT frames.
 void CancelSignalHandler(int /*sig*/, siginfo_t* /*info*/, void* ucontext_ptr) noexcept {
   const std::uintptr_t host_pc = ExtractCancelSignalHostPc(ucontext_ptr);
   if (host_pc == 0U) {
@@ -99,7 +102,12 @@ void CancelSignalHandler(int /*sig*/, siginfo_t* /*info*/, void* ucontext_ptr) n
 
   (void)cpu::a64::ReleaseActiveReservation(state->ctx);
   state->last_fault = cpu::a64::GuestFaultRecord{};
+#if defined(__arm64__)
+  auto* uc = static_cast<ucontext_t*>(ucontext_ptr);
+  __darwin_arm_thread_state64_set_pc_fptr(uc->uc_mcontext->__ss, &XelloCooperativeJitUnwind);
+#else
   ::siglongjmp(*state->recovery_jmp, 1);
+#endif
 }
 
 void EnsureCancelSignalHandlerInstalled() noexcept {
@@ -916,7 +924,7 @@ std::uint32_t XThread::DelayExecution(bool alertable, std::int64_t interval_100n
   if (interval_100ns == 0) {
     if (alertable) {
       std::unique_lock lock(coord.mutex());
-      if (HasPendingApcsLocked()) {
+      if (!AreApcsDisabled() && HasPendingApcsLocked()) {
         lock.unlock();
         (void)DeliverPendingApcs();
         return x_status_user_apc;
@@ -935,7 +943,7 @@ std::uint32_t XThread::DelayExecution(bool alertable, std::int64_t interval_100n
   std::unique_lock lock(coord.mutex());
   while (true) {
     if (alertable) {
-      if (HasPendingApcsLocked()) {
+      if (!AreApcsDisabled() && HasPendingApcsLocked()) {
         lock.unlock();
         (void)DeliverPendingApcs();
         return x_status_user_apc;
@@ -1082,15 +1090,26 @@ bool XThread::RemoveQueuedApc(std::uint32_t guest_apc_ptr) {
 }
 
 std::size_t XThread::DeliverPendingApcs() {
+  if (AreApcsDisabled()) {
+    return 0U;
+  }
   std::deque<ApcEntry> pending;
   {
     WaitCoordinator& coord = wait_coordinator();
     std::scoped_lock lock(coord.mutex());
+    if (AreApcsDisabled()) {
+      return 0U;
+    }
     pending.swap(apc_queue_);
   }
 
   std::size_t delivered = 0U;
   for (auto& apc : pending) {
+    if (IsTerminationRequested() ||
+        (kernel_state_ != nullptr &&
+         (kernel_state_->IsTitleTerminationRequested() || kernel_state_->IsShuttingDown()))) {
+      break;
+    }
     if (apc.guest_apc_ptr != 0U && kernel_state_ != nullptr && kernel_state_->memory() != nullptr &&
         kernel_state_->memory()->IsInitialized()) {
       memory::Memory& mem = *kernel_state_->memory();
@@ -1124,7 +1143,7 @@ bool XThread::TestAlert() {
     WaitCoordinator& coord = wait_coordinator();
     std::scoped_lock lock(coord.mutex());
     was_alerted = ConsumeAlertedLocked();
-    had_apcs = HasPendingApcsLocked();
+    had_apcs = !AreApcsDisabled() && HasPendingApcsLocked();
   }
   if (had_apcs) {
     (void)DeliverPendingApcs();
@@ -1230,6 +1249,12 @@ bool DpcDispatcher::IsRunning() const noexcept {
 
 void DpcDispatcher::QueueDpc(std::uint32_t routine, std::uint32_t context, std::uint32_t arg1,
                              std::uint32_t arg2, std::uint32_t arg3) {
+  QueueDpcOnCpu(0xFFFFFFFFU, routine, context, arg1, arg2, arg3);
+}
+
+void DpcDispatcher::QueueDpcOnCpu(std::uint32_t target_cpu, std::uint32_t routine,
+                                  std::uint32_t context, std::uint32_t arg1, std::uint32_t arg2,
+                                  std::uint32_t arg3) {
   if (routine == 0U) {
     return;
   }
@@ -1244,6 +1269,7 @@ void DpcDispatcher::QueueDpc(std::uint32_t routine, std::uint32_t context, std::
         .arg1 = arg1,
         .arg2 = arg2,
         .arg3 = arg3,
+        .target_cpu = target_cpu,
         .host_callback = {},
     });
   }
@@ -1288,14 +1314,38 @@ void DpcDispatcher::WorkerLoop(XHostThread& host_thread) {
       queue_.pop_front();
     }
 
-    // Mark guest KPCR dpc_active / DISPATCH_LEVEL (IRQL = 2) during DPC execution.
+    // Mark guest KPCR dpc_active / DISPATCH_LEVEL (IRQL = 2) and optional target hardware thread
+    // (0..5) during DPC execution so graphics/CP interrupt callbacks see authentic
+    // KPCR->current_cpu.
     GuestKpcr* kpcr = nullptr;
+    GuestKthread* kthread = nullptr;
+    std::uint8_t saved_kpcr_cpu = 0U;
+    std::uint8_t saved_kthread_cpu = 0U;
+    std::uint32_t saved_ctx_tid = 0U;
+    bool swapped_cpu = false;
     if (host_thread.kpcr_guest_addr() != 0U && kernel_state_ != nullptr &&
         kernel_state_->memory() != nullptr && kernel_state_->memory()->IsInitialized()) {
       kpcr = reinterpret_cast<GuestKpcr*>(
           kernel_state_->memory()->TranslateVirtual(host_thread.kpcr_guest_addr()));
       kpcr->dpc_active = 1U;
       kpcr->current_irql = 2U;
+      if (host_thread.kthread_guest_addr() != 0U) {
+        kthread = reinterpret_cast<GuestKthread*>(
+            kernel_state_->memory()->TranslateVirtual(host_thread.kthread_guest_addr()));
+      }
+      if (entry.target_cpu < max_hardware_threads) {
+        saved_kpcr_cpu = kpcr->current_cpu;
+        kpcr->current_cpu = static_cast<std::uint8_t>(entry.target_cpu);
+        if (kthread != nullptr) {
+          saved_kthread_cpu = kthread->current_cpu;
+          kthread->current_cpu = static_cast<std::uint8_t>(entry.target_cpu);
+        }
+        if (host_thread.context() != nullptr) {
+          saved_ctx_tid = host_thread.context()->thread_id;
+          host_thread.context()->thread_id = entry.target_cpu;
+        }
+        swapped_cpu = true;
+      }
     }
 
     if (entry.host_callback) {
@@ -1307,6 +1357,15 @@ void DpcDispatcher::WorkerLoop(XHostThread& host_thread) {
     }
 
     if (kpcr != nullptr) {
+      if (swapped_cpu) {
+        kpcr->current_cpu = saved_kpcr_cpu;
+        if (kthread != nullptr) {
+          kthread->current_cpu = saved_kthread_cpu;
+        }
+        if (host_thread.context() != nullptr) {
+          host_thread.context()->thread_id = saved_ctx_tid;
+        }
+      }
       kpcr->dpc_active = 0U;
       kpcr->current_irql = 0U;
     }

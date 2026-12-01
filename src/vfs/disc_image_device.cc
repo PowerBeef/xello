@@ -96,11 +96,14 @@ class DiscImageEntry final : public VfsEntry {
     if (HasWriteAccess(access)) {
       return VfsStatus::kReadOnly;
     }
+    const LockedVfsDevice dev_lock = LockDevice();
+    if (!dev_lock) {
+      return VfsStatus::kNotMounted;
+    }
     if (out_file != nullptr) {
-      std::shared_ptr<VfsDevice> dev_owner =
-          (disc_device_ != nullptr) ? disc_device_->shared_self() : std::shared_ptr<VfsDevice>{};
-      *out_file = std::make_unique<DiscImageFile>(std::move(dev_owner), disc_device_, shared_self(),
-                                                  this, data_offset_, size(), access);
+      auto* disc_dev = static_cast<const DiscImageDevice*>(dev_lock.raw);
+      *out_file = std::make_unique<DiscImageFile>(dev_lock.owner, disc_dev, shared_self(), this,
+                                                  data_offset_, size(), access);
     }
     return VfsStatus::kSuccess;
   }

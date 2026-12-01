@@ -1058,7 +1058,7 @@ bool EmitVmx128Instruction(PpcEmitContext& ctx, const DecodedInstr& instr) {
     case PpcOpcode::kMtvscr: {
       hir::HIRValue* raw = b.VecExtract(ctx.LoadVr(instr.vb), 3U, hir::VecLaneType::kUint32);
       ctx.StoreVscr(b.And(raw, b.LoadConstantUint32(0x00010001U)));
-      b.CallExtern(ppc_internal_sync_fpcr_extern_id, hir::CallFlags::kNone);
+      b.CallExtern(ppc_internal_sync_vscr_extern_id, hir::CallFlags::kNone);
       return true;
     }
 

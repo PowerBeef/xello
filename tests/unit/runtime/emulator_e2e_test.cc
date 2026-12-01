@@ -7,8 +7,10 @@
 #include "xello/cpu/a64/a64_backend.h"
 #include "xello/hid/input_system.h"
 #include "xello/hid/xinput_state.h"
+#include "xello/kernel/content_manager.h"
 #include "xello/kernel/hle_abi.h"
 #include "xello/kernel/kernel_state.h"
+#include "xello/kernel/xam.h"
 #include "xello/kernel/xboxkrnl.h"
 #include "xello/kernel/xex_headers.h"
 #include "xello/memory/memory.h"
@@ -1259,4 +1261,62 @@ TEST_CASE("Emulator handles unimplemented imports, traps, backend fallbacks, and
 
     emu.Shutdown();
   }
+}
+
+TEST_CASE("BUG-15: TitleProfile CVars re-sync to live Emulator subsystems on launch",
+          "[runtime][profile][bug15]") {
+  auto& cvars = xello::base::CVarRegistry::Instance();
+  xello::gpu::metal4::RegisterMetalFxCVars();
+  xello::kernel::xam::RegisterXamLicenseMaskCVar();
+
+  const std::string prev_upscaler = cvars.Get<std::string>("gpu.upscaler").value_or("spatial");
+  const bool prev_hdr_edr = cvars.Get<bool>("gpu.hdr_edr").value_or(true);
+  const std::int64_t prev_target_fps = cvars.Get<std::int64_t>("gpu.target_fps").value_or(120);
+  const std::int64_t prev_license = cvars.Get<std::int64_t>("xam.license_mask").value_or(-1);
+
+  ScopedTempDir tmp("bug15_profile_sync");
+  const fs::path profiles_dir = tmp.path / "profiles";
+  fs::create_directories(profiles_dir);
+  WriteTextFile(profiles_dir / "584D0001.toml",
+                "title_name = \"BUG-15 Sync Probe\"\n"
+                "title_id = \"584D0001\"\n"
+                "[cvars.gpu]\n"
+                "upscaler = \"temporal\"\n"
+                "hdr_edr = false\n"
+                "target_fps = 60\n"
+                "[cvars.xam]\n"
+                "license_mask = 0\n");
+
+  const std::array<std::uint32_t, 2> exit_prog = {
+      0x38600000U,  // li r3, 0
+      0x4E800020U,  // blr
+  };
+  const std::vector<std::byte> xex = BuildMinimalPpcXex2(exit_prog);
+
+  EmulatorConfig cfg{};
+  cfg.gpu_backend = GpuBackendKind::kNull;
+  cfg.audio_backend = AudioBackendKind::kNull;
+  cfg.input_backend = InputBackendKind::kNull;
+  cfg.profiles_dir = profiles_dir;
+  cfg.enable_vblank_thread = false;
+  cfg.enable_audio_pump = false;
+  cfg.enable_aot_cache = false;
+
+  Emulator emu;
+  REQUIRE(emu.Initialize(cfg));
+  const BootReport report = emu.LaunchXexBuffer("bug15.xex", xex, 1000U);
+  CHECK(report.ok);
+  CHECK(emu.GetUpscalerMode() == xello::gpu::metal4::UpscalerMode::kTemporal);
+  CHECK_FALSE(emu.IsHdrEdrEnabled());
+  CHECK(emu.GetTargetFps() == 60U);
+  REQUIRE(emu.kernel_state() != nullptr);
+  CHECK(xello::kernel::xam::GetXamState(*emu.kernel_state()).content_manager().license_mask() ==
+        0U);
+  emu.Shutdown();
+
+  // Restore global CVars cleanly so subsequent tests see baseline defaults.
+  (void)cvars.Set("gpu.upscaler", prev_upscaler, xello::base::CVarSource::kRuntimeOverride);
+  (void)cvars.Set("gpu.hdr_edr", prev_hdr_edr, xello::base::CVarSource::kRuntimeOverride);
+  (void)cvars.Set("gpu.target_fps", prev_target_fps, xello::base::CVarSource::kRuntimeOverride);
+  (void)cvars.Set("xam.license_mask", prev_license, xello::base::CVarSource::kRuntimeOverride);
 }

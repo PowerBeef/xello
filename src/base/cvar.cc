@@ -245,10 +245,29 @@ bool CVarEntry::ApplyValue(const CVarValue& new_value, CVarSource new_source) {
 }
 
 void CVarEntry::ResetToDefault() {
-  std::scoped_lock lock(mutex);
-  value = default_value;
-  SyncScalarCacheLocked();
-  source.store(static_cast<std::uint8_t>(CVarSource::kDefault), std::memory_order_release);
+  std::vector<CVarChangeCallback> callbacks_copy;
+  std::optional<CVarSnapshot> updated_snapshot;
+
+  {
+    std::scoped_lock lock(mutex);
+    const bool changed = (value != default_value);
+    value = default_value;
+    SyncScalarCacheLocked();
+    source.store(static_cast<std::uint8_t>(CVarSource::kDefault), std::memory_order_release);
+
+    if (changed && !callbacks.empty()) {
+      callbacks_copy = callbacks;
+      updated_snapshot = SnapshotLocked();
+    }
+  }
+
+  if (updated_snapshot.has_value()) {
+    for (const auto& cb : callbacks_copy) {
+      if (cb) {
+        cb(*updated_snapshot);
+      }
+    }
+  }
 }
 
 }  // namespace detail

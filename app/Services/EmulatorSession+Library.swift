@@ -34,19 +34,22 @@ extension EmulatorSession {
 
   func updateEdramMode(_ mode: EdramMode) {
     preferences.edramMode = mode
-    _ = engineBox?.withHandle { $0.setEdramMode(mode) }
+    let isRuntime = sessionState.isActive
+    _ = engineBox?.withHandle { $0.setEdramMode(mode, isRuntimeOverride: isRuntime) }
     refreshTelemetry()
   }
 
   func updateReadbackMode(_ mode: ReadbackMode) {
     preferences.readbackMode = mode
-    _ = engineBox?.withHandle { $0.setReadbackMode(mode) }
+    let isRuntime = sessionState.isActive
+    _ = engineBox?.withHandle { $0.setReadbackMode(mode, isRuntimeOverride: isRuntime) }
     refreshTelemetry()
   }
 
   func updateLicenseMask(_ option: LicenseMaskOption) {
     preferences.licenseMask = option
-    _ = engineBox?.withHandle { $0.setLicenseMask(option.rawValue) }
+    let isRuntime = sessionState.isActive
+    _ = engineBox?.withHandle { $0.setLicenseMask(option.rawValue, isRuntimeOverride: isRuntime) }
     refreshTelemetry()
   }
 
@@ -55,6 +58,19 @@ extension EmulatorSession {
     at containerPath: String
   ) async -> [PackageExecutableEntry] {
     XelloEngineHandle.inspectPackageExecutables(at: containerPath)
+  }
+
+  @concurrent
+  nonisolated static func inspectPackageMetadata(
+    at path: String,
+    userProfilesDir: String?,
+    bundledProfilesDir: String?
+  ) async -> GamePackageMetadata? {
+    XelloEngineHandle.inspectGamePackage(
+      path: path,
+      userProfilesDir: userProfilesDir,
+      bundledProfilesDir: bundledProfilesDir
+    )
   }
 
   func updateResolutionScale(_ scale: ResolutionScaleOption) {
@@ -245,6 +261,65 @@ extension EmulatorSession {
   }
 
   func resolveEffectiveProfilesDirectory(forTitleID titleID: UInt32?) -> String? {
+    Self.resolveProfilesDirectory(
+      forTitleID: titleID,
+      userProfilesDir: userProfilesDir,
+      bundledProfilesDir: bundledProfilesDir
+    )
+  }
+
+  /// Resolves the effective profiles directory for a launch. On direct opens (`Cmd+O`, URL,
+  /// `--open`) where `initialTitleID` is absent, inspects the package off `@MainActor` first so
+  /// user `profiles/<TITLE_ID>.toml` overrides take priority over bundled profiles (BUG-15).
+  func resolveLaunchProfilesDirectory(
+    path: String,
+    initialTitleID: UInt32?,
+    fallbackTitle: String?,
+    expectedGeneration: UInt64
+  ) async -> String? {
+    if let initialTitleID, initialTitleID != 0 {
+      return resolveEffectiveProfilesDirectory(forTitleID: initialTitleID)
+    }
+    let inspected = await Self.inspectPackageMetadata(
+      at: path,
+      userProfilesDir: userProfilesDir,
+      bundledProfilesDir: bundledProfilesDir
+    )
+    let resolvedID = (inspected?.titleID ?? 0) != 0 ? inspected?.titleID : nil
+    if sessionGeneration == expectedGeneration {
+      if let resolvedID {
+        activeTitleID = resolvedID
+        activeTitleIDHex = String(format: "%08X", resolvedID)
+      }
+      if let titleName = inspected?.titleName, !titleName.isEmpty, fallbackTitle == nil {
+        activeGameTitle = titleName
+      }
+    }
+    return resolveEffectiveProfilesDirectory(forTitleID: resolvedID)
+  }
+
+  func resolveDirectOpenProfilesDirectory(
+    at path: String
+  ) async -> (titleID: UInt32?, profilesDir: String?) {
+    let inspected = await Self.inspectPackageMetadata(
+      at: path,
+      userProfilesDir: userProfilesDir,
+      bundledProfilesDir: bundledProfilesDir
+    )
+    let resolvedID = (inspected?.titleID ?? 0) != 0 ? inspected?.titleID : nil
+    let profilesDir = Self.resolveProfilesDirectory(
+      forTitleID: resolvedID,
+      userProfilesDir: userProfilesDir,
+      bundledProfilesDir: bundledProfilesDir
+    )
+    return (resolvedID, profilesDir)
+  }
+
+  nonisolated static func resolveProfilesDirectory(
+    forTitleID titleID: UInt32?,
+    userProfilesDir: String,
+    bundledProfilesDir: String?
+  ) -> String? {
     if let titleID, titleID != 0 {
       let hex = String(format: "%08X", titleID)
       let userCandidate = URL(fileURLWithPath: userProfilesDir)

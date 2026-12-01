@@ -1042,6 +1042,21 @@ XexLoadResult XexModule::LoadFromBuffer(std::string_view module_name,
     ApplySectionProtections(*memory, base_address_, mapped_size_, sections_);
     mapped_in_memory_ = true;
 
+    // Populate TLS raw_data_address from mapped .tls PE section if XEX header omitted it.
+    if (headers_.tls_info.has_value() && headers_.tls_info->raw_data_address == 0U &&
+        headers_.tls_info->data_size > 0U) {
+      for (const PeSectionInfo& sec : sections_) {
+        if (sec.name == ".tls" && sec.virtual_size > 0U) {
+          headers_.tls_info->raw_data_address = base_address_ + sec.virtual_address;
+          if (headers_.tls_info->raw_data_size == 0U) {
+            headers_.tls_info->raw_data_size =
+                std::min(sec.virtual_size, headers_.tls_info->data_size);
+          }
+          break;
+        }
+      }
+    }
+
     // Map raw XEX2 header blob into guest virtual memory for X_LDR_DATA_TABLE_ENTRY::XexHeaderBase
     // and RtlImageXexHeaderField().
     if (!raw_xex_header_.empty()) {

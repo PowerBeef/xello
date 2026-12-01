@@ -373,6 +373,7 @@ constexpr FunctionOrdinalEntry k_function_table[] = {
     {.ordinal = 0x01D9U,
      .name = "VdSetSystemCommandBufferGpuIdentifierAddress",
      .handler = VdSetSystemCommandBufferGpuIdentifierAddress},
+    {.ordinal = 0x01DBU, .name = "VdSwap", .handler = VdSwap},
     {.ordinal = 0x01DCU, .name = "VdShutdownEngines", .handler = VdShutdownEngines},
     {.ordinal = 0x025BU, .name = "VdSwap", .handler = VdSwap},
     {.ordinal = 0x0269U, .name = "VdRetrainEDRAM", .handler = VdRetrainEDRAM},
@@ -810,14 +811,31 @@ std::uint32_t EnsureModuleLdrEntry(KernelState& ks, XexModule* mod) {
   ldr.flags = 0x00004000U;
   ldr.size_of_nt_image = (mod->mapped_size() != 0U) ? mod->mapped_size() : mod->image_size();
   ldr.load_count = 1U;
-  ldr.tls_index = 0U;
+  const std::string key = ExportResolver::NormalizeLibraryName(mod->name());
+  std::uint16_t tls_idx = 0U;
+  if (mod != ks.executable_module()) {
+    const bool has_tls =
+        mod->headers().tls_info.has_value() &&
+        (mod->headers().tls_info->data_size > 0U || mod->headers().tls_info->slot_count > 0U);
+    if (has_tls) {
+      if (const auto it = state->module_tls_indices.find(key);
+          it != state->module_tls_indices.end()) {
+        tls_idx = it->second;
+      } else {
+        tls_idx = state->next_dll_tls_index++;
+        state->module_tls_indices[key] = tls_idx;
+      }
+    } else {
+      tls_idx = 0xFFFFU;
+    }
+  }
+  ldr.tls_index = tls_idx;
   ldr.checksum = mod->headers().checksum;
   ldr.time_date_stamp = mod->headers().timestamp;
   ldr.xex_header_base = mod->xex_header_guest_addr();
   mem->CopyToGuest(ldr_va, &ldr, sizeof(ldr));
 
   mod->set_ldr_entry_guest_addr(ldr_va);
-  const std::string key = ExportResolver::NormalizeLibraryName(mod->name());
   state->module_name_to_handle[key] = ldr_va;
   state->module_handle_to_name[ldr_va] = mod->name();
   return ldr_va;

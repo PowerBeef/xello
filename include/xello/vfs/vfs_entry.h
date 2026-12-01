@@ -19,6 +19,17 @@ namespace xello::vfs {
 
 class VfsDevice;
 
+namespace detail {
+struct VfsDeviceAnchor;
+}  // namespace detail
+
+struct LockedVfsDevice {
+  std::shared_ptr<VfsDevice> owner;
+  VfsDevice* raw = nullptr;
+
+  explicit operator bool() const noexcept { return raw != nullptr; }
+};
+
 enum class VfsAttributes : std::uint32_t {
   kNone = 0x0000,
   kReadOnly = 0x0001,
@@ -57,7 +68,7 @@ struct VfsTimestamps {
 class VfsEntry : public std::enable_shared_from_this<VfsEntry> {
  public:
   VfsEntry(VfsDevice* device, VfsEntry* parent, std::string path);
-  virtual ~VfsEntry() = default;
+  virtual ~VfsEntry();
 
   VfsEntry(const VfsEntry&) = delete;
   VfsEntry& operator=(const VfsEntry&) = delete;
@@ -69,8 +80,12 @@ class VfsEntry : public std::enable_shared_from_this<VfsEntry> {
     return weak_from_this().lock();
   }
 
-  [[nodiscard]] VfsDevice* device() const noexcept { return device_; }
+  [[nodiscard]] VfsDevice* device() const noexcept;
+  [[nodiscard]] std::shared_ptr<VfsDevice> device_shared() const noexcept;
   [[nodiscard]] VfsEntry* parent() const noexcept { return parent_; }
+  [[nodiscard]] std::shared_ptr<VfsEntry> parent_shared() const noexcept {
+    return weak_parent_.lock();
+  }
   [[nodiscard]] const std::string& path() const noexcept { return path_; }
   [[nodiscard]] const std::string& name() const noexcept { return name_; }
   [[nodiscard]] std::string absolute_path() const;
@@ -120,6 +135,8 @@ class VfsEntry : public std::enable_shared_from_this<VfsEntry> {
   // Convenience helper reading the full file payload into a byte vector.
   VfsStatus ReadAll(std::vector<std::byte>* out_data);
 
+  virtual VfsStatus CreateEntryShared(std::string_view name, VfsAttributes attributes,
+                                      std::shared_ptr<VfsEntry>* out_entry);
   virtual VfsStatus CreateEntry(std::string_view name, VfsAttributes attributes,
                                 VfsEntry** out_entry);
   virtual VfsStatus Delete();
@@ -127,6 +144,8 @@ class VfsEntry : public std::enable_shared_from_this<VfsEntry> {
   void DumpTree(std::ostream& out, std::size_t indent = 0U) const;
 
  protected:
+  [[nodiscard]] LockedVfsDevice LockDevice() const noexcept;
+
   VfsEntry* AddChild(std::shared_ptr<VfsEntry> child);
   // Inserts `child` if no case-insensitive match exists; returns existing or newly inserted entry.
   std::shared_ptr<VfsEntry> AddChildIfMissing(std::shared_ptr<VfsEntry> child,
@@ -147,7 +166,9 @@ class VfsEntry : public std::enable_shared_from_this<VfsEntry> {
   }
 
   VfsDevice* device_ = nullptr;
+  std::shared_ptr<detail::VfsDeviceAnchor> device_anchor_;
   VfsEntry* parent_ = nullptr;
+  std::weak_ptr<VfsEntry> weak_parent_;
   std::string path_;
   std::string name_;
   std::atomic<VfsAttributes> attributes_{VfsAttributes::kNormal};

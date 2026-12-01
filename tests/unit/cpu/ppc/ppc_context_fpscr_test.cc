@@ -61,6 +61,7 @@ TEST_CASE("PPCContext alignment, cache-line isolation, and type-safe offsets", "
   REQUIRE(OffsetOfDirtyTableBase() == offsetof(PPCContext, dirty_table_base));
   REQUIRE(OffsetOfKernelState() == offsetof(PPCContext, kernel_state));
   REQUIRE(OffsetOfThreadState() == offsetof(PPCContext, thread_state));
+  REQUIRE(OffsetOfHostReturnLr() == offsetof(PPCContext, host_return_lr));
   REQUIRE(OffsetOfReserveAddr() == offsetof(PPCContext, reserve_addr));
   REQUIRE(OffsetOfReserveValue() == offsetof(PPCContext, reserve_value));
   REQUIRE(OffsetOfReserveSize() == offsetof(PPCContext, reserve_size));

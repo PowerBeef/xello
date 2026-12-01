@@ -77,6 +77,11 @@ bool A64Emitter::EmitCtrlInstr(const hir::HIRInstr* instr) {
 
     case hir::Opcode::kCall:
     case hir::Opcode::kCallIndirect: {
+      // Calling convention invariant (BUG-05): restore scalar FPCR before any guest call/tail-call
+      // and BEFORE loading w16 (EmitSyncScalarFpcr uses x16/x17).
+      if (ModuleHasVmxFp()) {
+        EnsureFpcrMode(FpcrMode::kScalar);
+      }
       const bool is_tail_or_noreturn =
           hir::HasCallFlag(static_cast<hir::CallFlags>(instr->flags), hir::CallFlags::kTail) ||
           hir::HasCallFlag(static_cast<hir::CallFlags>(instr->flags), hir::CallFlags::kNoReturn);
@@ -144,6 +149,20 @@ bool A64Emitter::EmitCtrlInstr(const hir::HIRInstr* instr) {
     }
 
     case hir::Opcode::kCallExtern: {
+      // Lower internal PPC FPSCR / VSCR sync calls inline without GuestToHostThunk (BUG-05).
+      if (instr->src1.offset == ppc::ppc_internal_sync_vscr_extern_id) {
+        EmitSyncVmxFpcr();
+        SetCurrentFpcrMode(FpcrMode::kVmx);
+        return true;
+      }
+      if (instr->src1.offset == ppc::ppc_internal_sync_fpcr_extern_id) {
+        EmitSyncScalarFpcr();
+        SetCurrentFpcrMode(FpcrMode::kScalar);
+        return true;
+      }
+      if (ModuleHasVmxFp()) {
+        EnsureFpcrMode(FpcrMode::kScalar);
+      }
       const bool is_tail_or_noreturn =
           hir::HasCallFlag(static_cast<hir::CallFlags>(instr->flags), hir::CallFlags::kTail) ||
           hir::HasCallFlag(static_cast<hir::CallFlags>(instr->flags), hir::CallFlags::kNoReturn);
@@ -164,6 +183,9 @@ bool A64Emitter::EmitCtrlInstr(const hir::HIRInstr* instr) {
     }
 
     case hir::Opcode::kReturn: {
+      if (ModuleHasVmxFp()) {
+        EnsureFpcrMode(FpcrMode::kScalar);
+      }
       // Jump to canonical function epilogue (or fall through if last instruction of last block).
       if (CurrentBlock() != nullptr && CurrentBlock()->next == nullptr && instr->next == nullptr) {
         return true;
@@ -173,6 +195,9 @@ bool A64Emitter::EmitCtrlInstr(const hir::HIRInstr* instr) {
     }
 
     case hir::Opcode::kTrap: {
+      if (ModuleHasVmxFp()) {
+        EnsureFpcrMode(FpcrMode::kScalar);
+      }
       const auto trap_code = static_cast<std::uint32_t>(instr->src1.imm_u64);
       if (env_.use_hardware_trap_instruction || env_.trap_dispatch_fn == nullptr) {
         cg.brk(trap_code & 0xFFFFU);
@@ -191,6 +216,9 @@ bool A64Emitter::EmitCtrlInstr(const hir::HIRInstr* instr) {
     }
 
     case hir::Opcode::kDebugBreak: {
+      if (ModuleHasVmxFp()) {
+        EnsureFpcrMode(FpcrMode::kScalar);
+      }
       if (env_.use_hardware_trap_instruction || env_.trap_dispatch_fn == nullptr) {
         cg.brk(0xF000U);
       } else {

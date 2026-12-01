@@ -8,6 +8,7 @@ options:
     macOS: "27.0"
   xcodeVersion: "27.2"
   createIntermediateGroups: true
+  preGenCommand: ./scripts/gen_xcfilelists.sh --quiet
 
 configs:
   Debug: debug
@@ -84,6 +85,24 @@ targets:
           - "$(SRCROOT)/build/xello_core_inputs.xcfilelist"
         outputFileLists:
           - "$(SRCROOT)/build/xello_core_outputs.xcfilelist"
+        basedOnDependencyAnalysis: true
+    postCompileScripts:
+      - name: "Bundle Verbatim Third-Party & LGPL-2.1 License Texts"
+        script: |
+          set -euo pipefail
+          LIC_DIR="${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/Licenses"
+          mkdir -p "${LIC_DIR}"
+          cp -f "${SRCROOT}/packaging/THIRD_PARTY_LICENSES.md" "${LIC_DIR}/THIRD_PARTY_LICENSES.md"
+          cp -f "${SRCROOT}/third_party/libmspack/libmspack/COPYING.LIB" "${LIC_DIR}/libmspack-COPYING.LIB"
+          cp -f "${SRCROOT}/third_party/ffmpeg-xma/COPYING.LGPLv2.1" "${LIC_DIR}/ffmpeg-xma-COPYING.LGPLv2.1"
+        inputFiles:
+          - "$(SRCROOT)/packaging/THIRD_PARTY_LICENSES.md"
+          - "$(SRCROOT)/third_party/libmspack/libmspack/COPYING.LIB"
+          - "$(SRCROOT)/third_party/ffmpeg-xma/COPYING.LGPLv2.1"
+        outputFiles:
+          - "$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/Licenses/THIRD_PARTY_LICENSES.md"
+          - "$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/Licenses/libmspack-COPYING.LIB"
+          - "$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/Licenses/ffmpeg-xma-COPYING.LGPLv2.1"
         basedOnDependencyAnalysis: true
     settings:
       base:

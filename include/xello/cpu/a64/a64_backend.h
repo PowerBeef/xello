@@ -78,6 +78,31 @@ class A64Backend {
   using ExternCallHandler =
       std::function<void(ppc::PPCContext* ctx, std::uint64_t extern_symbol_id)>;
   using TrapHandler = std::function<void(ppc::PPCContext* ctx, std::uint32_t trap_code)>;
+  using SmcInvalidationListener = std::function<void(std::uint32_t guest_addr, std::uint32_t size)>;
+  using SmcListenerHandle = std::uint64_t;
+
+  // Lifetime-safe RAII token returned by CreateSmcListenerGuard() so attached Tier-2 AOT loaders
+  // and managers automatically detach on destruction without UAF if A64Backend shuts down first.
+  struct SmcListenerRegistry;
+  class SmcListenerGuard {
+   public:
+    SmcListenerGuard() = default;
+    SmcListenerGuard(std::weak_ptr<SmcListenerRegistry> registry,
+                     SmcListenerHandle handle) noexcept;
+    ~SmcListenerGuard();
+
+    SmcListenerGuard(const SmcListenerGuard&) = delete;
+    SmcListenerGuard& operator=(const SmcListenerGuard&) = delete;
+    SmcListenerGuard(SmcListenerGuard&& other) noexcept;
+    SmcListenerGuard& operator=(SmcListenerGuard&& other) noexcept;
+
+    void Reset() noexcept;
+    [[nodiscard]] bool Active() const noexcept { return handle_ != 0U; }
+
+   private:
+    std::weak_ptr<SmcListenerRegistry> registry_;
+    SmcListenerHandle handle_ = 0U;
+  };
 
   A64Backend();
   ~A64Backend();
@@ -123,6 +148,13 @@ class A64Backend {
   void SetExternCallHandler(ExternCallHandler handler);
   void SetTrapHandler(TrapHandler handler);
 
+  // Registers an SMC invalidation listener notified on every InvalidateGuestRange (including guest
+  // `icbi` via ppc_internal_icbi_extern_id) so Tier-2 AOT blocks stay coherent with Tier-1
+  // (BUG-04).
+  [[nodiscard]] SmcListenerHandle AddSmcInvalidationListener(SmcInvalidationListener listener);
+  void RemoveSmcInvalidationListener(SmcListenerHandle handle);
+  [[nodiscard]] SmcListenerGuard CreateSmcListenerGuard(SmcInvalidationListener listener);
+
   // Accessors
   [[nodiscard]] JitSymbolTable& symbol_table() noexcept { return symbol_table_; }
   [[nodiscard]] const JitSymbolTable& symbol_table() const noexcept { return symbol_table_; }
@@ -148,11 +180,16 @@ class A64Backend {
   [[nodiscard]] void* guest_to_host_thunk() const noexcept { return guest_to_host_thunk_; }
   [[nodiscard]] void* resolve_function_thunk() const noexcept { return resolve_function_thunk_; }
 
-  // Exposes the C-callable trap dispatch trampoline so Tier-2 AOT shares Tier-1's trap path (H-8).
+  // Exposes C-callable trap and MMIO trampolines so Tier-2 AOT shares Tier-1's dispatch,
+  // ShadowPageTable SIGBUS guards, and telemetry counters (H-8 / BUG-01).
   using TrapDispatchFn = void (*)(void*, ppc::PPCContext*, std::uint32_t) noexcept;
+  using MmioRead32Fn = std::uint32_t (*)(void*, std::uint32_t) noexcept;
+  using MmioWrite32Fn = void (*)(void*, std::uint32_t, std::uint32_t) noexcept;
   [[nodiscard]] static TrapDispatchFn TrapDispatchEntry() noexcept {
     return &TrapDispatchTrampoline;
   }
+  [[nodiscard]] static MmioRead32Fn MmioRead32Entry() noexcept { return &MmioRead32Trampoline; }
+  [[nodiscard]] static MmioWrite32Fn MmioWrite32Entry() noexcept { return &MmioWrite32Trampoline; }
 
  private:
   static void InitHostFpcrTrampoline(std::uint32_t ppc_fpscr) noexcept;
@@ -188,6 +225,7 @@ class A64Backend {
   ResolveCallback resolve_callback_;
   ExternCallHandler extern_call_handler_;
   TrapHandler trap_handler_;
+  std::shared_ptr<SmcListenerRegistry> smc_listeners_;
 
   // Per-guest_addr in-flight resolution table deduplicating concurrent cold misses (H-11).
   std::mutex resolve_inflight_mutex_;

@@ -725,7 +725,10 @@ struct EdramManager::Impl {
   std::vector<LiveTierASurfaceRecord> live_tier_a_surfaces;
   std::uint64_t use_seq = 0U;
 
-  // Pre-allocated MTL4RenderPassDescriptor updated in place (zero steady-state Obj-C allocs).
+  // Pre-allocated per-MSAA-count MTL4RenderPassDescriptors (0=1x, 1=2x, 2=4x; zero steady-state
+  // Obj-C allocs, and avoids macOS 27 setSamplePositions:nullptr count:0 failing to clear custom
+  // MSAA sample positions when transitioning 4x -> 1x).
+  std::array<MTL4RenderPassDescriptor*, 3U> render_pass_descs{};
   MTL4RenderPassDescriptor* render_pass_desc = nil;
   std::array<id<MTLTexture>, 4U> active_color_textures{};
   std::array<id<MTLTexture>, 4U> active_resolve_textures{};
@@ -1694,8 +1697,11 @@ bool EdramManager::Initialize(Metal4Context* context, xello::memory::Memory* mem
       return false;
     }
 
-    impl_->render_pass_desc = [[MTL4RenderPassDescriptor alloc] init];
-    impl_->render_pass_desc.supportColorAttachmentMapping = YES;
+    for (auto& rp_slot : impl_->render_pass_descs) {
+      rp_slot = [[MTL4RenderPassDescriptor alloc] init];
+      rp_slot.supportColorAttachmentMapping = YES;
+    }
+    impl_->render_pass_desc = impl_->render_pass_descs[0];
     impl_->initialized = true;
     return true;
   }
@@ -1747,6 +1753,7 @@ void EdramManager::Shutdown() {
     impl_->color_staging_bytes = 0U;
     impl_->color_staging_last_used_fence = 0U;
     impl_->render_pass_desc = nil;
+    impl_->render_pass_descs.fill(nil);
     impl_->depth_resolve_1x_pso = nil;
     impl_->depth_resolve_msaa_pso = nil;
     impl_->depth_resolve_buf_pso = nil;
@@ -1882,7 +1889,9 @@ bool EdramManager::PrepareRenderPass(const EdramRenderPassRequest& request,
   impl_->active_depth_texture = nil;
   impl_->active_depth_stencil_view = nil;
 
-  MTL4RenderPassDescriptor* rp = impl_->render_pass_desc;
+  const std::size_t msaa_slot = (sample_count == 4U) ? 2U : ((sample_count == 2U) ? 1U : 0U);
+  MTL4RenderPassDescriptor* rp = impl_->render_pass_descs[msaa_slot];
+  impl_->render_pass_desc = rp;
   BarrierRecord transition_barrier{};
 
   std::uint8_t color_mask = 0U;
@@ -2167,18 +2176,19 @@ bool EdramManager::PrepareRenderPass(const EdramRenderPassRequest& request,
   }
 
   // Configure exact Xenos 2x/4x MSAA sample positions via setSamplePositions:count:.
-  // Metal mandates count in {0, 2, 4, 8}; 1x MSAA uses count = 0 (default pixel center (0.5, 0.5)).
-  const auto positions = GetXenosMsaaSamplePositions(request.msaa_samples);
-  if (positions.size() >= 2U && positions.size() <= 4U &&
+  // Slot 0 (1x MSAA) never has custom sample positions programmed, avoiding macOS 27 validation
+  // assertions when transitioning from 4x/2x MSAA back to 1x.
+  if (sample_count >= 2U &&
       impl_->context->impl()->device.areProgrammableSamplePositionsSupported) {
-    std::array<MTLSamplePosition, 4U> mtl_positions{};
-    for (std::size_t i = 0U; i < positions.size(); ++i) {
-      mtl_positions[i] = MTLSamplePositionMake(positions[i].x, positions[i].y);
+    const auto positions = GetXenosMsaaSamplePositions(request.msaa_samples);
+    if (positions.size() == sample_count && positions.size() <= 4U) {
+      std::array<MTLSamplePosition, 4U> mtl_positions{};
+      for (std::size_t i = 0U; i < positions.size(); ++i) {
+        mtl_positions[i] = MTLSamplePositionMake(positions[i].x, positions[i].y);
+      }
+      [rp setSamplePositions:mtl_positions.data() count:positions.size()];
+      ++impl_->stats.msaa_custom_position_passes;
     }
-    [rp setSamplePositions:mtl_positions.data() count:positions.size()];
-    ++impl_->stats.msaa_custom_position_passes;
-  } else {
-    [rp setSamplePositions:nullptr count:0U];
   }
 
   const EdramTierPolicyStats pstats = policy.Stats();

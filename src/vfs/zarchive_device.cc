@@ -74,11 +74,14 @@ class ZArchiveEntry final : public VfsEntry {
     if (HasWriteAccess(access)) {
       return VfsStatus::kReadOnly;
     }
+    const LockedVfsDevice dev_lock = LockDevice();
+    if (!dev_lock) {
+      return VfsStatus::kNotMounted;
+    }
     if (out_file != nullptr) {
-      std::shared_ptr<VfsDevice> dev_owner =
-          (zar_device_ != nullptr) ? zar_device_->shared_self() : std::shared_ptr<VfsDevice>{};
-      *out_file = std::make_unique<ZArchiveFile>(std::move(dev_owner), zar_device_, shared_self(),
-                                                 this, node_handle_, size(), access);
+      auto* zar_dev = static_cast<const DiscZArchiveDevice*>(dev_lock.raw);
+      *out_file = std::make_unique<ZArchiveFile>(dev_lock.owner, zar_dev, shared_self(), this,
+                                                 node_handle_, size(), access);
     }
     return VfsStatus::kSuccess;
   }

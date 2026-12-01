@@ -333,7 +333,7 @@ TEST_CASE("Xenos ISA bit-exact encode/decode round-trips across CF, ALU, VFetch,
     alu.abs_constants = true;
     alu.src_reg = {3U, 199U, 7U};
     alu.src_is_const = {false, true, false};
-    alu.src_rel_addr = {true, true, false};
+    alu.src_rel_addr = {true, false, false};
     alu.src_abs = {true, true, false};
     alu.src_swiz = {raw_rev, 0x00U,
                     EncodeAluSwizzle({SwizzleChannel::kZ, SwizzleChannel::kZ, SwizzleChannel::kZ,
@@ -998,6 +998,7 @@ TEST_CASE(
   // CF[0]: LoopStart aL3 (jumps to CF[3] if 0 iterations)
   b.AddCf(ControlFlowInstruction{
       .opcode = ControlFlowOpcode::kLoopStart,
+      .addressing_mode = AddressingMode::kAbsolute,
       .address = 3U,
       .loop_id = 3U,
   });
@@ -1010,6 +1011,7 @@ TEST_CASE(
   // CF[2]: LoopEnd aL3 with predicated break
   b.AddCf(ControlFlowInstruction{
       .opcode = ControlFlowOpcode::kLoopEnd,
+      .addressing_mode = AddressingMode::kAbsolute,
       .address = 1U,
       .condition = true,
       .loop_id = 3U,
@@ -1034,6 +1036,7 @@ TEST_CASE(
   // CF[5]: CondJmp if b6 == 0 skip to CF[8] (diamond if/else)
   b.AddCf(ControlFlowInstruction{
       .opcode = ControlFlowOpcode::kCondJmp,
+      .addressing_mode = AddressingMode::kAbsolute,
       .address = 8U,
       .bool_addr = 6U,
       .condition = false,
@@ -1041,12 +1044,14 @@ TEST_CASE(
   // CF[6]: CondCall subroutine at CF[11]
   b.AddCf(ControlFlowInstruction{
       .opcode = ControlFlowOpcode::kCondCall,
+      .addressing_mode = AddressingMode::kAbsolute,
       .address = 11U,
       .is_unconditional = true,
   });
   // CF[7]: Unconditional jump over else branch to CF[9]
   b.AddCf(ControlFlowInstruction{
       .opcode = ControlFlowOpcode::kCondJmp,
+      .addressing_mode = AddressingMode::kAbsolute,
       .address = 9U,
       .is_unconditional = true,
   });
@@ -1562,6 +1567,7 @@ TEST_CASE("IR Optimizer: constant folding and dead-channel elimination", "[gpu][
     // CF[1]: Unconditional forward jump over CF[2] -> CF[3]
     eb.AddCf(ControlFlowInstruction{
         .opcode = ControlFlowOpcode::kCondJmp,
+        .addressing_mode = AddressingMode::kAbsolute,
         .address = 3U,
         .is_unconditional = true,
     });
@@ -1570,6 +1576,7 @@ TEST_CASE("IR Optimizer: constant folding and dead-channel elimination", "[gpu][
     // CF[3]: Simple conditional jump (non-diamond if) over CF[4] -> CF[5]
     eb.AddCf(ControlFlowInstruction{
         .opcode = ControlFlowOpcode::kCondJmp,
+        .addressing_mode = AddressingMode::kAbsolute,
         .address = 5U,
         .bool_addr = 1U,
         .condition = true,
@@ -1584,12 +1591,14 @@ TEST_CASE("IR Optimizer: constant folding and dead-channel elimination", "[gpu][
     // CF[5]: LoopStart using lexical LoopEnd scan (address=0)
     eb.AddCf(ControlFlowInstruction{
         .opcode = ControlFlowOpcode::kLoopStart,
+        .addressing_mode = AddressingMode::kAbsolute,
         .address = 0U,
         .loop_id = 1U,
     });
     // CF[6]: Conditional predicated call to out-of-range CF + conditional bool call
     eb.AddCf(ControlFlowInstruction{
         .opcode = ControlFlowOpcode::kCondCall,
+        .addressing_mode = AddressingMode::kAbsolute,
         .address = 999U,
         .is_predicated = true,
         .is_unconditional = false,
@@ -1597,12 +1606,14 @@ TEST_CASE("IR Optimizer: constant folding and dead-channel elimination", "[gpu][
     // CF[7]: LoopEnd
     eb.AddCf(ControlFlowInstruction{
         .opcode = ControlFlowOpcode::kLoopEnd,
+        .addressing_mode = AddressingMode::kAbsolute,
         .address = 6U,
         .loop_id = 1U,
     });
     // CF[8]: Backward CondJmp (lowered cleanly via structured CF state machine instead of dropped!)
     eb.AddCf(ControlFlowInstruction{
         .opcode = ControlFlowOpcode::kCondJmp,
+        .addressing_mode = AddressingMode::kAbsolute,
         .address = 1U,
         .bool_addr = 2U,
         .condition = true,
@@ -2700,6 +2711,7 @@ TEST_CASE("Phase 7: Zero-copy UMA memexport analysis, stream descriptors & MSL 4
     });
     b.AddCf(ControlFlowInstruction{
         .opcode = ControlFlowOpcode::kLoopStart,
+        .addressing_mode = AddressingMode::kAbsolute,
         .address = 12U,
         .loop_id = 0U,
     });
@@ -2710,6 +2722,7 @@ TEST_CASE("Phase 7: Zero-copy UMA memexport analysis, stream descriptors & MSL 4
     });
     b.AddCf(ControlFlowInstruction{
         .opcode = ControlFlowOpcode::kLoopEnd,
+        .addressing_mode = AddressingMode::kAbsolute,
         .address = 10U,
         .loop_id = 0U,
     });
@@ -3275,8 +3288,8 @@ TEST_CASE("Phase 7: AAA TitleID profiles/ & patches/ database validation",
     xello::base::CVarRegistry reg;
     auto edram_mode = reg.Register<std::string>("gpu", "edram_mode", std::string("auto"));
     (void)reg.Register<std::string>("gpu", "readback_mode", std::string("auto"));
-    (void)reg.Register<std::string>("gpu", "metalfx_mode", std::string("auto"));
-    (void)reg.Register<bool>("gpu", "edr_enabled", true);
+    (void)reg.Register<std::string>("gpu", "upscaler", std::string("spatial"));
+    (void)reg.Register<bool>("gpu", "hdr_edr", true);
     (void)reg.Register<bool>("gpu", "vsync", true);
     (void)reg.Register<bool>("gpu", "shader_cache", true);
     (void)reg.Register<std::int64_t>("gpu", "resolution_scale", 1);
@@ -3367,13 +3380,13 @@ std::uint32_t RefInlineRovFloat32To20e4(float x, bool round_nearest_even) noexce
   const float pos = (x > 0.0F) ? x : 0.0F;
   const float c = std::clamp(pos, 0.0F, std::bit_cast<float>(0x3FFFFFF8U));
   const auto bits = std::bit_cast<std::uint32_t>(c);
-  const float scaled = c * std::bit_cast<float>(0x50800000U);
-  const auto sub_res =
-      static_cast<std::uint32_t>(round_nearest_even ? std::nearbyint(scaled) : std::trunc(scaled));
+  if (bits < 0x38800000U) {
+    const float scaled = c * std::bit_cast<float>(0x50800000U);
+    return static_cast<std::uint32_t>(round_nearest_even ? std::nearbyint(scaled)
+                                                         : std::trunc(scaled));
+  }
   const std::uint32_t shifted = bits - 0x38000000U;
-  const std::uint32_t norm_res =
-      round_nearest_even ? ((shifted + 3U + ((shifted >> 3U) & 1U)) >> 3U) : (shifted >> 3U);
-  return (bits < 0x38800000U) ? sub_res : norm_res;
+  return round_nearest_even ? ((shifted + 3U + ((shifted >> 3U) & 1U)) >> 3U) : (shifted >> 3U);
 }
 
 float RefInlineRov20e4ToFloat32(std::uint32_t bits24) noexcept {
@@ -4029,6 +4042,7 @@ TEST_CASE("Track 4 hardening: CRIT-09 & HIGH-03 ucode IR/CFG/MSL4 correctness",
       });  // CF 0
       b.AddCf(ControlFlowInstruction{
           .opcode = ControlFlowOpcode::kCondJmp,
+          .addressing_mode = AddressingMode::kAbsolute,
           .address = 3U,  // skip CF 2 when b[0] == false
           .bool_addr = 0U,
           .condition = false,
@@ -4075,17 +4089,20 @@ TEST_CASE("Track 4 hardening: CRIT-09 & HIGH-03 ucode IR/CFG/MSL4 correctness",
       });  // CF 0
       b.AddCf(ControlFlowInstruction{
           .opcode = ControlFlowOpcode::kLoopStart,
+          .addressing_mode = AddressingMode::kAbsolute,
           .address = 5U,  // matching kLoopEnd at CF 5
           .loop_id = 0U,
       });  // CF 1
       b.AddCf(ControlFlowInstruction{
           .opcode = ControlFlowOpcode::kCondJmp,
+          .addressing_mode = AddressingMode::kAbsolute,
           .address = 5U,  // target == loop_end -> continue
           .bool_addr = 1U,
           .condition = true,
       });  // CF 2
       b.AddCf(ControlFlowInstruction{
           .opcode = ControlFlowOpcode::kCondJmp,
+          .addressing_mode = AddressingMode::kAbsolute,
           .address = 6U,  // target == loop_end + 1 -> break
           .bool_addr = 2U,
           .condition = true,
@@ -4097,6 +4114,7 @@ TEST_CASE("Track 4 hardening: CRIT-09 & HIGH-03 ucode IR/CFG/MSL4 correctness",
       });  // CF 4
       b.AddCf(ControlFlowInstruction{
           .opcode = ControlFlowOpcode::kLoopEnd,
+          .addressing_mode = AddressingMode::kAbsolute,
           .address = 2U,
           .loop_id = 0U,
       });  // CF 5
@@ -4531,6 +4549,710 @@ TEST_CASE("Sprint #2 D3D9 MSL 4.1 emitter gaps (GAP-02/03/05/06/07)",
     const CompiledShader bad_dom = CompileUcodeToMsl4(dwords, ShaderType::kVertex, bad_combo);
     CHECK_FALSE(bad_dom.ok);
     CHECK_FALSE(bad_dom.error.empty());
+  }
+}
+
+TEST_CASE("Audit P0/HIGH fixes: BUG-07 ALU abs/rel, BUG-08 VLIW DCE, BUG-09 gradients/pv/rel-CF",
+          "[gpu][ucode]") {
+  SECTION("BUG-07: R500 abs_constants vs relative addressing & active-operand const_slot_count") {
+    // 1. abs_constants == 1: const_0_rel_abs / const_1_rel_abs select per-slot |c| abs,
+    //    and src_rel_addr MUST remain false for both constant operands.
+    {
+      AluInstruction alu{};
+      alu.vector_opc = AluVectorOpcode::kAdd;
+      alu.vector_dest = 0U;
+      alu.vector_write_mask = 0xFU;
+      alu.abs_constants = true;
+      alu.const_0_rel_abs = true;
+      alu.const_1_rel_abs = false;
+      alu.src_reg = {10U, 20U, 0U};
+      alu.src_is_const = {true, true, false};
+      alu.src_abs = {true, false, false};
+      alu.src_rel_addr = {false, false, false};
+
+      const RawInstructionSlot raw = EncodeAlu(alu);
+      const AluInstruction dec = DecodeAlu(raw);
+      CHECK(dec.abs_constants);
+      CHECK(dec.const_0_rel_abs);
+      CHECK_FALSE(dec.const_1_rel_abs);
+      CHECK(dec.src_abs[0]);
+      CHECK_FALSE(dec.src_abs[1]);
+      CHECK_FALSE(dec.src_rel_addr[0]);
+      CHECK_FALSE(dec.src_rel_addr[1]);
+      CHECK(dec == alu);
+    }
+
+    // 2. abs_constants == 0: const_0_rel_abs / const_1_rel_abs select per-slot relative addressing,
+    //    and src_abs MUST remain false for both constant operands.
+    {
+      AluInstruction alu{};
+      alu.vector_opc = AluVectorOpcode::kAdd;
+      alu.vector_dest = 0U;
+      alu.vector_write_mask = 0xFU;
+      alu.abs_constants = false;
+      alu.const_0_rel_abs = false;
+      alu.const_1_rel_abs = true;
+      alu.relative_addressing = RelativeRegister::kAddressA0;
+      alu.src_reg = {10U, 20U, 0U};
+      alu.src_is_const = {true, true, false};
+      alu.src_abs = {false, false, false};
+      alu.src_rel_addr = {false, true, false};
+
+      const RawInstructionSlot raw = EncodeAlu(alu);
+      const AluInstruction dec = DecodeAlu(raw);
+      CHECK_FALSE(dec.abs_constants);
+      CHECK_FALSE(dec.const_0_rel_abs);
+      CHECK(dec.const_1_rel_abs);
+      CHECK_FALSE(dec.src_abs[0]);
+      CHECK_FALSE(dec.src_abs[1]);
+      CHECK_FALSE(dec.src_rel_addr[0]);
+      CHECK(dec.src_rel_addr[1]);
+      CHECK(dec == alu);
+    }
+
+    // 3. Active-operand gating: 1-op vector (kFrac, src1=r1, unused src2 has raw sel=0/is_const=1)
+    //    paired with scalar kRecipIeee using constant src3=c5 with const_0_rel_abs=1,
+    //    const_1_rel_abs=0. Unused src2 MUST NOT consume const slot 0!
+    for (const bool abs_mode : {false, true}) {
+      AluInstruction alu{};
+      alu.vector_opc = AluVectorOpcode::kFrac;
+      alu.scalar_opc = AluScalarOpcode::kRecipIeee;
+      alu.vector_dest = 2U;
+      alu.vector_write_mask = 0xFU;
+      alu.scalar_dest = 3U;
+      alu.scalar_write_mask = 0x1U;
+      alu.abs_constants = abs_mode;
+      alu.const_0_rel_abs = true;
+      alu.const_1_rel_abs = false;
+      alu.src_reg = {1U, 0U, 5U};
+      alu.src_is_const = {false, true, true};  // src2 unused with raw sel == 0!
+      alu.src_abs = {false, false, abs_mode};
+      alu.src_rel_addr = {false, false, !abs_mode};
+
+      const RawInstructionSlot raw = EncodeAlu(alu);
+      const AluInstruction dec = DecodeAlu(raw);
+      CHECK_FALSE(dec.src_abs[1]);
+      CHECK_FALSE(dec.src_rel_addr[1]);
+      CHECK(dec.src_abs[2] == abs_mode);
+      CHECK(dec.src_rel_addr[2] == !abs_mode);
+      CHECK(dec == alu);
+    }
+
+    // 4. Scalar-only ALU (vector_write_mask == 0, unused src1/src2 raw sel=0) + kMulConst0 with
+    //    abs_constants == 1: LiftAluInstruction must set abs=true, is_relative=false on const op.
+    {
+      UcodeProgramBuilder b;
+      const std::uint32_t s0 = b.AddAluSlot(AluInstruction{
+          .vector_opc = AluVectorOpcode::kAdd,
+          .scalar_opc = AluScalarOpcode::kMulConst0,
+          .vector_write_mask = 0U,
+          .scalar_dest = 1U,
+          .scalar_write_mask = 0x1U,
+          .abs_constants = true,
+          .src_reg = {0U, 0U, 7U},
+          .src_is_const = {false, true, true},
+          .src_abs = {false, false, true},
+          .const_0_rel_abs = true,
+          .const_1_rel_abs = false,
+      });
+      const std::uint32_t s_exp = b.AddAluSlot(AluInstruction{
+          .vector_opc = AluVectorOpcode::kMax,
+          .vector_dest = 0U,
+          .vector_write_mask = 0xFU,
+          .export_data = true,
+          .src_reg = {1U, 1U, 0U},
+          .src_is_const = {false, false, false},
+      });
+      b.AddCf(ControlFlowInstruction{
+          .opcode = ControlFlowOpcode::kAlloc,
+          .alloc_type = AllocType::kInterpolators,
+          .alloc_size = 0U,
+      });
+      b.AddCf(ControlFlowInstruction{
+          .opcode = ControlFlowOpcode::kExecEnd,
+          .address = s0,
+          .count = 2U,
+      });
+      (void)s_exp;
+      const CompiledShader res =
+          CompileUcodeToMsl4(b.Build(), ShaderType::kPixel, EmitOptions{}, DecodeOptions{},
+                             AnalyzeOptions{.run_optimizations = false});
+      REQUIRE(res.ok);
+      REQUIRE_FALSE(res.ir_module.main_block.stmts.empty());
+      const auto& alu0 = res.ir_module.main_block.stmts[0].alu;
+      REQUIRE(alu0.has_scalar);
+      CHECK(alu0.scalar_operands[0].abs);
+      CHECK_FALSE(alu0.scalar_operands[0].is_relative);
+    }
+  }
+
+  SECTION("BUG-08: VLIW dual-issue backward DCE preserves pre-bundle scalar reads") {
+    // Case 1: Pre-bundle producer computes r1.x = c0.x + c1.x.
+    //         Dual-issue bundle: ADDv r1.x, r2.x, r3.x (DEAD) || MULs r4.x, r1.x, r1.x (LIVE).
+    //         Export oColor0 = r4.xxxx.
+    //         DCE MUST eliminate the dead vector write to r1.x while KEEPING r1.x live before
+    //         the bundle so the producer of r1.x is NOT deleted!
+    {
+      UcodeProgramBuilder b;
+      const std::uint32_t s0 = b.AddAluSlot(AluInstruction{
+          .vector_opc = AluVectorOpcode::kAdd,
+          .vector_dest = 1U,
+          .vector_write_mask = 0x1U,
+          .src_reg = {0U, 1U, 0U},
+          .src_is_const = {true, true, false},
+      });
+      b.AddAluSlot(AluInstruction{
+          .vector_opc = AluVectorOpcode::kAdd,
+          .scalar_opc = AluScalarOpcode::kMuls,
+          .vector_dest = 1U,
+          .vector_write_mask = 0x1U,
+          .scalar_dest = 4U,
+          .scalar_write_mask = 0x1U,
+          .src_reg = {2U, 3U, 1U},
+          .src_is_const = {false, false, false},
+      });
+      b.AddAluSlot(AluInstruction{
+          .vector_opc = AluVectorOpcode::kMax,
+          .vector_dest = 0U,
+          .vector_write_mask = 0xFU,
+          .export_data = true,
+          .src_reg = {4U, 4U, 0U},
+          .src_is_const = {false, false, false},
+          .src_swiz = {EncodeAluSwizzle({SwizzleChannel::kX, SwizzleChannel::kX, SwizzleChannel::kX,
+                                         SwizzleChannel::kX}),
+                       EncodeAluSwizzle({SwizzleChannel::kX, SwizzleChannel::kX, SwizzleChannel::kX,
+                                         SwizzleChannel::kX}),
+                       0x00U},
+      });
+      b.AddCf(ControlFlowInstruction{
+          .opcode = ControlFlowOpcode::kAlloc,
+          .alloc_type = AllocType::kInterpolators,
+          .alloc_size = 0U,
+      });
+      b.AddCf(ControlFlowInstruction{
+          .opcode = ControlFlowOpcode::kExecEnd,
+          .address = s0,
+          .count = 3U,
+      });
+
+      const CompiledShader res = CompileUcodeToMsl4(b.Build(), ShaderType::kPixel);
+      REQUIRE(res.ok);
+      // Producer of r1.x (c0 + c1) MUST survive, and dead vector half of bundle must be pruned.
+      REQUIRE(res.ir_module.main_block.stmts.size() >= 3U);
+      const auto& prod = res.ir_module.main_block.stmts[0].alu;
+      CHECK(prod.has_vector);
+      CHECK(prod.vector_dst_gpr == 1U);
+      CHECK(prod.vector_write_mask == 0x1U);
+      const auto& bundle = res.ir_module.main_block.stmts[1].alu;
+      CHECK_FALSE(bundle.has_vector);
+      CHECK(bundle.has_scalar);
+      CHECK(bundle.scalar_dst_gpr == 4U);
+    }
+
+    // Case 2: Both r1.x (vector write) and r4.x (scalar write reading pre-bundle r1.x) are LIVE
+    //         after the bundle. Pre-bundle producer of r1.x MUST STILL survive!
+    {
+      UcodeProgramBuilder b;
+      const std::uint32_t s0 = b.AddAluSlot(AluInstruction{
+          .vector_opc = AluVectorOpcode::kAdd,
+          .vector_dest = 1U,
+          .vector_write_mask = 0x1U,
+          .src_reg = {0U, 1U, 0U},
+          .src_is_const = {true, true, false},
+      });
+      b.AddAluSlot(AluInstruction{
+          .vector_opc = AluVectorOpcode::kAdd,
+          .scalar_opc = AluScalarOpcode::kMuls,
+          .vector_dest = 1U,
+          .vector_write_mask = 0x1U,
+          .scalar_dest = 4U,
+          .scalar_write_mask = 0x1U,
+          .src_reg = {2U, 3U, 1U},
+          .src_is_const = {true, true, false},
+      });
+      b.AddAluSlot(AluInstruction{
+          .vector_opc = AluVectorOpcode::kAdd,
+          .vector_dest = 0U,
+          .vector_write_mask = 0xFU,
+          .export_data = true,
+          .src_reg = {1U, 4U, 0U},
+          .src_is_const = {false, false, false},
+      });
+      b.AddCf(ControlFlowInstruction{
+          .opcode = ControlFlowOpcode::kAlloc,
+          .alloc_type = AllocType::kInterpolators,
+          .alloc_size = 0U,
+      });
+      b.AddCf(ControlFlowInstruction{
+          .opcode = ControlFlowOpcode::kExecEnd,
+          .address = s0,
+          .count = 3U,
+      });
+
+      const CompiledShader res = CompileUcodeToMsl4(b.Build(), ShaderType::kPixel);
+      REQUIRE(res.ok);
+      REQUIRE(res.ir_module.main_block.stmts.size() >= 3U);
+      CHECK(res.ir_module.main_block.stmts[0].alu.has_vector);
+      CHECK(res.ir_module.main_block.stmts[0].alu.vector_dst_gpr == 1U);
+      CHECK(res.ir_module.main_block.stmts[1].alu.has_vector);
+      CHECK(res.ir_module.main_block.stmts[1].alu.has_scalar);
+    }
+  }
+
+  SECTION("BUG-09(a): kSetTextureGradientsH/V force 3 live coordinate lanes (.xyz) in DCE & meta") {
+    UcodeProgramBuilder b;
+    // Compute r2.xyz from c0 + r0 (interpolator r0.xyz), then pass r2 to setGradientH/V with raw
+    // dimension == k1D (0), then sample 3D texture using explicit gradients.
+    const std::uint32_t s_alu = b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kAdd,
+        .vector_dest = 2U,
+        .vector_write_mask = 0x7U,  // .xyz
+        .src_reg = {0U, 0U, 0U},
+        .src_is_const = {false, true, false},
+    });
+    TextureFetchInstruction grad_h{};
+    grad_h.opcode = FetchOpcode::kSetTextureGradientsH;
+    grad_h.src_reg = 2U;
+    grad_h.dimension = TextureDimension::k1D;  // Hardware encodes 0 even for 3D gradients!
+    grad_h.src_swiz =
+        EncodeTextureSrcSwizzle({SwizzleChannel::kX, SwizzleChannel::kY, SwizzleChannel::kZ});
+    const std::uint32_t s_gh = b.AddTFetchSlot(grad_h);
+
+    TextureFetchInstruction grad_v{};
+    grad_v.opcode = FetchOpcode::kSetTextureGradientsV;
+    grad_v.src_reg =
+        1U;  // Unwritten interpolator r1.xyz (partially written r1.x before? test .yz!)
+    grad_v.dimension = TextureDimension::k1D;
+    grad_v.src_swiz =
+        EncodeTextureSrcSwizzle({SwizzleChannel::kX, SwizzleChannel::kY, SwizzleChannel::kZ});
+    b.AddTFetchSlot(grad_v);
+
+    TextureFetchInstruction sample3d{};
+    sample3d.opcode = FetchOpcode::kTextureFetch;
+    sample3d.src_reg = 0U;
+    sample3d.dst_reg = 3U;
+    sample3d.const_index = 0U;
+    sample3d.dimension = TextureDimension::k3D;
+    sample3d.use_computed_lod = false;
+    sample3d.src_swiz =
+        EncodeTextureSrcSwizzle({SwizzleChannel::kX, SwizzleChannel::kY, SwizzleChannel::kZ});
+    sample3d.dst_swiz = EncodeFetchDstSwizzle(
+        {SwizzleChannel::kX, SwizzleChannel::kY, SwizzleChannel::kZ, SwizzleChannel::kW});
+    b.AddTFetchSlot(sample3d);
+
+    // Partial write to r1.x before grad_v reads r1.xyz -> r1.yz unread => r1 MUST be an
+    // interpolator in MetadataCollector!
+    const std::uint32_t s_r1x = b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMax,
+        .vector_dest = 1U,
+        .vector_write_mask = 0x1U,
+        .src_reg = {1U, 1U, 0U},
+        .src_is_const = {true, true, false},
+    });
+    const std::uint32_t s_exp = b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMax,
+        .vector_dest = 0U,
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {3U, 3U, 0U},
+        .src_is_const = {false, false, false},
+    });
+
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kAlloc,
+        .alloc_type = AllocType::kInterpolators,
+        .alloc_size = 0U,
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExec,
+        .address = s_r1x,
+        .count = 1U,
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExec,
+        .address = s_alu,
+        .count = 1U,
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExec,
+        .address = s_gh,
+        .count = 3U,
+        .serialize = MakeFetchSequence(3U, true),
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExecEnd,
+        .address = s_exp,
+        .count = 1U,
+    });
+
+    const CompiledShader res = CompileUcodeToMsl4(b.Build(), ShaderType::kPixel);
+    REQUIRE(res.ok);
+    // MetadataCollector must detect r1 as an interpolator via .yz read in grad_v!
+    CHECK((res.ir_module.metadata.interpolator_mask & (1U << 1U)) != 0U);
+    // DCE must keep ALL 3 channels (.xyz == 0x7) of the r2 gradient producer alive!
+    bool found_r2_xyz = false;
+    for (const auto& stmt : res.ir_module.main_block.stmts) {
+      if (stmt.kind == ShaderStmtKind::kAlu && stmt.alu.has_vector &&
+          stmt.alu.vector_dst_gpr == 2U) {
+        found_r2_xyz = (stmt.alu.vector_write_mask == 0x7U);
+      }
+    }
+    CHECK(found_r2_xyz);
+  }
+
+  SECTION("BUG-09(b): FoldBlockConstants preserves all 4 lanes on folded vector temporaries (pv)") {
+    // Subcase 1: r1 has all 4 lanes known (1, 2, 3, 4). Partial-mask ADDv r2.x, r1, r1 must fold
+    //            to immediate (2, 4, 6, 8) (NOT (2, 0, 0, 0)!) so subsequent pv.yzw reads get
+    //            (4, 6, 8)!
+    {
+      ShaderModule mod{};
+      mod.shader_type = ShaderType::kPixel;
+
+      ShaderStmt def_r1{};
+      def_r1.kind = ShaderStmtKind::kAlu;
+      def_r1.alu.has_vector = true;
+      def_r1.alu.vector_ssa_id = mod.AllocateSsaId();
+      def_r1.alu.vector_opc = AluVectorOpcode::kMax;
+      def_r1.alu.vector_operand_count = 2U;
+      def_r1.alu.vector_operands[0] = IrOperand::MakeImmediate(1.0F, 2.0F, 3.0F, 4.0F);
+      def_r1.alu.vector_operands[1] = def_r1.alu.vector_operands[0];
+      def_r1.alu.vector_writes_gpr = true;
+      def_r1.alu.vector_dst_gpr = 1U;
+      def_r1.alu.vector_write_mask = 0xFU;
+      mod.main_block.stmts.push_back(def_r1);
+
+      // ADDv r2.x, r1, r1 (only .x written to r2, but pv.xyzw == (2, 4, 6, 8)!)
+      ShaderStmt add_r2x{};
+      add_r2x.kind = ShaderStmtKind::kAlu;
+      add_r2x.alu.has_vector = true;
+      add_r2x.alu.vector_ssa_id = mod.AllocateSsaId();
+      add_r2x.alu.vector_opc = AluVectorOpcode::kAdd;
+      add_r2x.alu.vector_operand_count = 2U;
+      IrOperand op_r1{};
+      op_r1.kind = IrOperandKind::kGpr;
+      op_r1.index = 1U;
+      add_r2x.alu.vector_operands[0] = op_r1;
+      add_r2x.alu.vector_operands[1] = op_r1;
+      add_r2x.alu.vector_writes_gpr = true;
+      add_r2x.alu.vector_dst_gpr = 2U;
+      add_r2x.alu.vector_write_mask = 0x1U;
+      mod.main_block.stmts.push_back(add_r2x);
+
+      // Export pv directly so pv is live across add_r2x!
+      ShaderStmt exp_pv{};
+      exp_pv.kind = ShaderStmtKind::kAlu;
+      exp_pv.alu.has_vector = true;
+      exp_pv.alu.vector_ssa_id = mod.AllocateSsaId();
+      exp_pv.alu.vector_opc = AluVectorOpcode::kMax;
+      exp_pv.alu.vector_operand_count = 2U;
+      IrOperand op_pv{};
+      op_pv.kind = IrOperandKind::kPrevVector;
+      exp_pv.alu.vector_operands[0] = op_pv;
+      exp_pv.alu.vector_operands[1] = op_pv;
+      exp_pv.alu.vector_write_mask = 0xFU;
+      mod.main_block.stmts.push_back(exp_pv);
+
+      ShaderStmt exp{};
+      exp.kind = ShaderStmtKind::kExport;
+      exp.export_stmt.target = IrExportTarget::kColor;
+      exp.export_stmt.target_index = 0U;
+      exp.export_stmt.write_mask = 0xFU;
+      exp.export_stmt.source_ssa_id = exp_pv.alu.vector_ssa_id;
+      mod.main_block.stmts.push_back(exp);
+
+      (void)OptimizeShaderModule(mod);
+      bool found_folded_pv = false;
+      for (const auto& stmt : mod.main_block.stmts) {
+        if (stmt.kind == ShaderStmtKind::kAlu && stmt.alu.has_vector &&
+            stmt.alu.vector_operands[0].kind == IrOperandKind::kImmediate) {
+          const auto& imm = stmt.alu.vector_operands[0].imm;
+          if (imm[0] == 2.0F) {
+            CHECK(imm[1] == 4.0F);
+            CHECK(imm[2] == 6.0F);
+            CHECK(imm[3] == 8.0F);
+            found_folded_pv = true;
+          }
+        }
+      }
+      CHECK(found_folded_pv);
+    }
+
+    // Subcase 2: r1.x is known (1.0), r1.yzw are unknown runtime values. Partial-mask ADDv r2.x,
+    //            r1, r1 followed by pv read MUST NOT fold r1 to (1, 0, 0, 0)!
+    {
+      ShaderModule mod{};
+      mod.shader_type = ShaderType::kPixel;
+
+      ShaderStmt def_r1x{};
+      def_r1x.kind = ShaderStmtKind::kAlu;
+      def_r1x.alu.has_vector = true;
+      def_r1x.alu.vector_ssa_id = mod.AllocateSsaId();
+      def_r1x.alu.vector_opc = AluVectorOpcode::kMax;
+      def_r1x.alu.vector_operand_count = 2U;
+      def_r1x.alu.vector_operands[0] = IrOperand::MakeScalarImmediate(1.0F);
+      def_r1x.alu.vector_operands[1] = def_r1x.alu.vector_operands[0];
+      def_r1x.alu.vector_writes_gpr = true;
+      def_r1x.alu.vector_dst_gpr = 1U;
+      def_r1x.alu.vector_write_mask = 0x1U;
+      mod.main_block.stmts.push_back(def_r1x);
+
+      ShaderStmt add_r2x{};
+      add_r2x.kind = ShaderStmtKind::kAlu;
+      add_r2x.alu.has_vector = true;
+      add_r2x.alu.vector_ssa_id = mod.AllocateSsaId();
+      add_r2x.alu.vector_opc = AluVectorOpcode::kAdd;
+      add_r2x.alu.vector_operand_count = 2U;
+      IrOperand op_r1{};
+      op_r1.kind = IrOperandKind::kGpr;
+      op_r1.index = 1U;
+      add_r2x.alu.vector_operands[0] = op_r1;
+      add_r2x.alu.vector_operands[1] = op_r1;
+      add_r2x.alu.vector_writes_gpr = true;
+      add_r2x.alu.vector_dst_gpr = 2U;
+      add_r2x.alu.vector_write_mask = 0x1U;
+      mod.main_block.stmts.push_back(add_r2x);
+
+      ShaderStmt exp_pv{};
+      exp_pv.kind = ShaderStmtKind::kAlu;
+      exp_pv.alu.has_vector = true;
+      exp_pv.alu.vector_ssa_id = mod.AllocateSsaId();
+      exp_pv.alu.vector_opc = AluVectorOpcode::kMax;
+      exp_pv.alu.vector_operand_count = 2U;
+      IrOperand op_pv{};
+      op_pv.kind = IrOperandKind::kPrevVector;
+      exp_pv.alu.vector_operands[0] = op_pv;
+      exp_pv.alu.vector_operands[1] = op_pv;
+      exp_pv.alu.vector_write_mask = 0xFU;
+      mod.main_block.stmts.push_back(exp_pv);
+
+      ShaderStmt exp{};
+      exp.kind = ShaderStmtKind::kExport;
+      exp.export_stmt.target = IrExportTarget::kColor;
+      exp.export_stmt.target_index = 0U;
+      exp.export_stmt.write_mask = 0xFU;
+      exp.export_stmt.source_ssa_id = exp_pv.alu.vector_ssa_id;
+      mod.main_block.stmts.push_back(exp);
+
+      (void)OptimizeShaderModule(mod);
+      bool found_unfolded_add = false;
+      for (const auto& stmt : mod.main_block.stmts) {
+        if (stmt.kind == ShaderStmtKind::kAlu && stmt.alu.has_vector &&
+            stmt.alu.vector_opc == AluVectorOpcode::kAdd) {
+          CHECK(stmt.alu.vector_operands[0].kind == IrOperandKind::kGpr);
+          CHECK(stmt.alu.vector_operands[1].kind == IrOperandKind::kGpr);
+          found_unfolded_add = true;
+        }
+      }
+      CHECK(found_unfolded_add);
+    }
+  }
+
+  SECTION("BUG-09(c): AddressingMode::kRelative CF targets (forward/backward Jmp, Call, Loop)") {
+    // 1. Structured relative LoopStart, diamond CondJmp (forward), and relative CondCall (forward).
+    {
+      UcodeProgramBuilder b;
+      const std::uint32_t s_loop = b.AddAluSlot(AluInstruction{
+          .vector_opc = AluVectorOpcode::kAdd,
+          .vector_dest = 1U,
+          .vector_write_mask = 0xFU,
+          .src_reg = {1U, 0U, 0U},
+          .src_is_const = {false, true, false},
+      });
+      const std::uint32_t s_then = b.AddAluSlot(AluInstruction{
+          .vector_opc = AluVectorOpcode::kMul,
+          .vector_dest = 1U,
+          .vector_write_mask = 0xFU,
+          .src_reg = {1U, 1U, 0U},
+          .src_is_const = {false, true, false},
+      });
+      const std::uint32_t s_else = b.AddAluSlot(AluInstruction{
+          .vector_opc = AluVectorOpcode::kAdd,
+          .vector_dest = 1U,
+          .vector_write_mask = 0xFU,
+          .src_reg = {1U, 2U, 0U},
+          .src_is_const = {false, true, false},
+      });
+      const std::uint32_t s_sub = b.AddAluSlot(AluInstruction{
+          .vector_opc = AluVectorOpcode::kAdd,
+          .vector_dest = 1U,
+          .vector_write_mask = 0xFU,
+          .src_reg = {1U, 3U, 0U},
+          .src_is_const = {false, true, false},
+      });
+      const std::uint32_t s_exp = b.AddAluSlot(AluInstruction{
+          .vector_opc = AluVectorOpcode::kMax,
+          .vector_dest = 0U,
+          .vector_write_mask = 0xFU,
+          .export_data = true,
+          .src_reg = {1U, 1U, 0U},
+          .src_is_const = {false, false, false},
+      });
+
+      // CF[0]: NOP
+      b.AddCf(ControlFlowInstruction{.opcode = ControlFlowOpcode::kNop});
+      // CF[1]: Relative LoopStart (+3 -> CF[4], directly after LoopEnd at CF[3])
+      b.AddCf(ControlFlowInstruction{
+          .opcode = ControlFlowOpcode::kLoopStart,
+          .addressing_mode = AddressingMode::kRelative,
+          .address = 3U,
+          .loop_id = 2U,
+      });
+      // CF[2]: Exec loop body
+      b.AddCf(ControlFlowInstruction{
+          .opcode = ControlFlowOpcode::kExec,
+          .address = s_loop,
+          .count = 1U,
+      });
+      // CF[3]: Relative LoopEnd (-1 -> CF[2])
+      b.AddCf(ControlFlowInstruction{
+          .opcode = ControlFlowOpcode::kLoopEnd,
+          .addressing_mode = AddressingMode::kRelative,
+          .address = 1U,
+          .loop_id = 2U,
+      });
+      // CF[4]: Relative CondJmp (+3 -> CF[7] else branch)
+      b.AddCf(ControlFlowInstruction{
+          .opcode = ControlFlowOpcode::kCondJmp,
+          .addressing_mode = AddressingMode::kRelative,
+          .address = 3U,
+          .bool_addr = 4U,
+          .condition = false,
+          .direction = false,
+      });
+      // CF[5]: Then branch
+      b.AddCf(ControlFlowInstruction{
+          .opcode = ControlFlowOpcode::kExec,
+          .address = s_then,
+          .count = 1U,
+      });
+      // CF[6]: Relative unconditional merge jump (+2 -> CF[8])
+      b.AddCf(ControlFlowInstruction{
+          .opcode = ControlFlowOpcode::kCondJmp,
+          .addressing_mode = AddressingMode::kRelative,
+          .address = 2U,
+          .is_unconditional = true,
+          .direction = false,
+      });
+      // CF[7]: Else branch
+      b.AddCf(ControlFlowInstruction{
+          .opcode = ControlFlowOpcode::kExec,
+          .address = s_else,
+          .count = 1U,
+      });
+      // CF[8]: Relative CondCall (+3 -> CF[11])
+      b.AddCf(ControlFlowInstruction{
+          .opcode = ControlFlowOpcode::kCondCall,
+          .addressing_mode = AddressingMode::kRelative,
+          .address = 3U,
+          .is_unconditional = true,
+          .direction = false,
+      });
+      // CF[9]: Alloc color
+      b.AddCf(ControlFlowInstruction{
+          .opcode = ControlFlowOpcode::kAlloc,
+          .alloc_type = AllocType::kInterpolators,
+          .alloc_size = 0U,
+      });
+      // CF[10]: ExecEnd export
+      b.AddCf(ControlFlowInstruction{
+          .opcode = ControlFlowOpcode::kExecEnd,
+          .address = s_exp,
+          .count = 1U,
+      });
+      // CF[11]: Subroutine body
+      b.AddCf(ControlFlowInstruction{
+          .opcode = ControlFlowOpcode::kExec,
+          .address = s_sub,
+          .count = 1U,
+      });
+      // CF[12]: Return
+      b.AddCf(ControlFlowInstruction{.opcode = ControlFlowOpcode::kReturn});
+
+      const CompiledShader res = CompileUcodeToMsl4(b.Build(), ShaderType::kPixel);
+      REQUIRE(res.ok);
+      CHECK(res.warnings.empty());
+      CHECK(res.msl_source.find("cf_pc") == std::string::npos);  // Fully structured!
+      CHECK(res.msl_source.find("} else {") != std::string::npos);
+      CHECK(res.msl_source.find("xenos_sub_11(") != std::string::npos);
+    }
+
+    // 2. Relative backward CondJmp (direction=true -> pc - address) lowers to state machine with
+    //    exact resolved target_cf_index, plus relative backward CondCall.
+    {
+      UcodeProgramBuilder b;
+      const std::uint32_t s_work = b.AddAluSlot(AluInstruction{
+          .vector_opc = AluVectorOpcode::kAdd,
+          .vector_dest = 1U,
+          .vector_write_mask = 0xFU,
+          .src_reg = {1U, 0U, 0U},
+          .src_is_const = {false, true, false},
+      });
+      const std::uint32_t s_exp = b.AddAluSlot(AluInstruction{
+          .vector_opc = AluVectorOpcode::kMax,
+          .vector_dest = 0U,
+          .vector_write_mask = 0xFU,
+          .export_data = true,
+          .src_reg = {1U, 1U, 0U},
+          .src_is_const = {false, false, false},
+      });
+
+      // CF[0]: Unconditional relative forward jump (+3 -> CF[3]) over subroutine at CF[1..2]
+      b.AddCf(ControlFlowInstruction{
+          .opcode = ControlFlowOpcode::kCondJmp,
+          .addressing_mode = AddressingMode::kRelative,
+          .address = 3U,
+          .is_unconditional = true,
+          .direction = false,
+      });
+      // CF[1]: Subroutine at CF[1]
+      b.AddCf(ControlFlowInstruction{
+          .opcode = ControlFlowOpcode::kExec,
+          .address = s_work,
+          .count = 1U,
+      });
+      // CF[2]: Return
+      b.AddCf(ControlFlowInstruction{.opcode = ControlFlowOpcode::kReturn});
+      // CF[3]: Main loop entry (Exec)
+      b.AddCf(ControlFlowInstruction{
+          .opcode = ControlFlowOpcode::kExec,
+          .address = s_work,
+          .count = 1U,
+      });
+      // CF[4]: Relative backward CondCall (-3 -> CF[1])
+      b.AddCf(ControlFlowInstruction{
+          .opcode = ControlFlowOpcode::kCondCall,
+          .addressing_mode = AddressingMode::kRelative,
+          .address = 3U,
+          .is_unconditional = true,
+          .direction = true,
+      });
+      // CF[5]: Relative backward CondJmp (-2 -> CF[3]) when b[0] == true
+      b.AddCf(ControlFlowInstruction{
+          .opcode = ControlFlowOpcode::kCondJmp,
+          .addressing_mode = AddressingMode::kRelative,
+          .address = 2U,
+          .bool_addr = 0U,
+          .condition = true,
+          .direction = true,
+      });
+      // CF[6]: Alloc + CF[7]: ExecEnd
+      b.AddCf(ControlFlowInstruction{
+          .opcode = ControlFlowOpcode::kAlloc,
+          .alloc_type = AllocType::kInterpolators,
+          .alloc_size = 0U,
+      });
+      b.AddCf(ControlFlowInstruction{
+          .opcode = ControlFlowOpcode::kExecEnd,
+          .address = s_exp,
+          .count = 1U,
+      });
+
+      const CompiledShader res = CompileUcodeToMsl4(b.Build(), ShaderType::kPixel);
+      REQUIRE(res.ok);
+      CHECK(res.warnings.empty());
+      CHECK(res.msl_source.find("cf_pc = 3u;") != std::string::npos);
+      CHECK(res.msl_source.find("xenos_sub_1(") != std::string::npos);
+    }
   }
 }
 

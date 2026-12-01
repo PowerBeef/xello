@@ -603,3 +603,55 @@ TEST_CASE("A64 exact emitted word count (no 4x getSize bloat) and large-function
   const CodeAuditReport audit = backend.code_cache().AuditAllCommittedCode();
   CHECK(audit.IsClean());
 }
+
+TEST_CASE("BUG-04: Tier-1 LookupOrCompile discards stale pre-SMC compilation and retries cleanly",
+          "[a64][smc][bug04]") {
+  Memory mem;
+  REQUIRE(mem.Initialize());
+
+  A64Backend backend;
+  A64BackendConfig cfg{};
+  cfg.code_cache_size = 8ULL * 1024ULL * 1024ULL;
+  REQUIRE(backend.Initialize(&mem, cfg));
+
+  constexpr std::uint32_t k_code_addr = 0x82320000U;
+  REQUIRE(mem.AllocateAt(k_code_addr, 0x4000U, PageAccess::kExecuteReadWrite));
+  mem.Write<std::uint32_t>(k_code_addr, 111U);
+
+  std::atomic<std::uint32_t> callback_invocations{0U};
+  std::atomic<bool> stale_compile_rejected{false};
+
+  backend.SetResolveCallback([&](std::uint32_t guest_addr) -> void* {
+    const std::uint32_t attempt = callback_invocations.fetch_add(1U, std::memory_order_acq_rel);
+    const auto imm = mem.Read<std::uint32_t>(guest_addr);
+
+    if (attempt == 0U) {
+      // Simulate a concurrent SMC write + invalidation racing BETWEEN reading guest RAM (111)
+      // and publishing the compiled code via CompileHIR!
+      mem.Write<std::uint32_t>(guest_addr, 222U);
+      (void)backend.InvalidateGuestRange(guest_addr, 4U);
+    }
+
+    HIRBuilder b;
+    b.SetGuestRange(guest_addr, guest_addr + 4U);
+    b.StoreContext(static_cast<std::uint32_t>(OffsetOfGpr(3U)), b.LoadConstantUint64(imm));
+    b.Return();
+    b.Finalize();
+    const A64CompileResult res = backend.CompileHIR(b.Module(), guest_addr, "smc_race.xex");
+    if (attempt == 0U && !res.ok) {
+      stale_compile_rejected.store(true, std::memory_order_release);
+    }
+    return res.ok ? res.host_code : nullptr;
+  });
+
+  // LookupOrCompile must discard the pre-SMC compilation of 111, retry automatically, and publish
+  // the fresh post-SMC compilation of 222!
+  void* host_code = backend.LookupOrCompile(k_code_addr);
+  REQUIRE(host_code != nullptr);
+  CHECK(stale_compile_rejected.load(std::memory_order_acquire));
+  CHECK(callback_invocations.load(std::memory_order_acquire) == 2U);
+
+  PPCContext ctx{};
+  REQUIRE(backend.Execute(&ctx, k_code_addr));
+  CHECK(ctx.r[3] == 222ULL);
+}

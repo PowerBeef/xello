@@ -205,7 +205,7 @@ nonisolated final class XelloAppUITests: XCTestCase {
 
       [cvars.gpu]
       edram_mode = "tier_a"
-      edr_enabled = true
+      hdr_edr = true
       """
     XCTAssertNil(ProfileTomlService.validateSyntax(validToml, expectedTitleID: titleID))
     let saveResult = ProfileTomlService.saveUserProfile(
@@ -489,5 +489,59 @@ extension XelloAppUITests {
       1,
       "Overlapping folders and symlink cycles must deduplicate identical files to 1 candidate."
     )
+  }
+
+  @MainActor
+  func testBug16RightModifierKeysForwardRightKeyCodes() throws {
+    let viewport = MetalViewportNSView(frame: NSRect(x: 0, y: 0, width: 640, height: 360))
+    var recorded: [(keyCode: UInt16, pressed: Bool)] = []
+    viewport.onKeyEvent = { keyCode, pressed in recorded.append((keyCode, pressed)) }
+
+    let cases: [(keyCode: UInt16, flag: NSEvent.ModifierFlags)] = [
+      (0x38, .shift),
+      (0x3C, .shift),
+      (0x3B, .control),
+      (0x3E, .control),
+      (0x3A, .option),
+      (0x3D, .option),
+    ]
+
+    for (idx, testCase) in cases.enumerated() {
+      let down = try XCTUnwrap(
+        NSEvent.keyEvent(
+          with: .flagsChanged,
+          location: .zero,
+          modifierFlags: testCase.flag,
+          timestamp: 0,
+          windowNumber: 0,
+          context: nil,
+          characters: "",
+          charactersIgnoringModifiers: "",
+          isARepeat: false,
+          keyCode: testCase.keyCode
+        )
+      )
+      let up = try XCTUnwrap(
+        NSEvent.keyEvent(
+          with: .flagsChanged,
+          location: .zero,
+          modifierFlags: [],
+          timestamp: 0,
+          windowNumber: 0,
+          context: nil,
+          characters: "",
+          charactersIgnoringModifiers: "",
+          isARepeat: false,
+          keyCode: testCase.keyCode
+        )
+      )
+      viewport.flagsChanged(with: down)
+      viewport.flagsChanged(with: up)
+      XCTAssertEqual(recorded[idx * 2].keyCode, testCase.keyCode)
+      XCTAssertTrue(recorded[idx * 2].pressed)
+      XCTAssertEqual(recorded[idx * 2 + 1].keyCode, testCase.keyCode)
+      XCTAssertFalse(recorded[idx * 2 + 1].pressed)
+    }
+    XCTAssertEqual(recorded.count, 12)
   }
 }

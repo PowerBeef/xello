@@ -32,66 +32,14 @@ namespace {
 // Relocatable C++ Runtime Helpers (ASLR-safe via kRelocHelperAddr)
 // ============================================================================
 
-[[nodiscard]] bool IsGuestRange32Readable(const memory::Memory* mem,
-                                          std::uint32_t guest_addr) noexcept {
-  if (mem == nullptr || !mem->IsInitialized() || guest_addr > 0xFFFFFFFCU) {
-    return false;
-  }
-  const auto& shadow = mem->shadow_page_table();
-  const std::uint32_t first_page = guest_addr >> memory::guest_page_shift_4k;
-  const std::uint32_t last_page = (guest_addr + 3U) >> memory::guest_page_shift_4k;
-  if (!shadow.Load(first_page).IsReadable()) {
-    return false;
-  }
-  return last_page == first_page || shadow.Load(last_page).IsReadable();
-}
-
-[[nodiscard]] bool IsGuestRange32Writable(const memory::Memory* mem,
-                                          std::uint32_t guest_addr) noexcept {
-  if (mem == nullptr || !mem->IsInitialized() || guest_addr > 0xFFFFFFFCU) {
-    return false;
-  }
-  const auto& shadow = mem->shadow_page_table();
-  const std::uint32_t first_page = guest_addr >> memory::guest_page_shift_4k;
-  const std::uint32_t last_page = (guest_addr + 3U) >> memory::guest_page_shift_4k;
-  if (!shadow.Load(first_page).IsWritable()) {
-    return false;
-  }
-  return last_page == first_page || shadow.Load(last_page).IsWritable();
-}
-
 extern "C" std::uint32_t XelloAotMmioRead32(void* backend_ptr, std::uint32_t guest_addr) noexcept {
-  auto* backend = static_cast<a64::A64Backend*>(backend_ptr);
-  if (backend == nullptr || backend->memory() == nullptr) {
-    return 0U;
-  }
-  std::uint32_t value = 0U;
-  if (backend->memory()->mmio_registry().Read32(guest_addr, &value)) {
-    return value;
-  }
-  if (!IsGuestRange32Readable(backend->memory(), guest_addr)) {
-    return 0U;
-  }
-  return backend->memory()->Read<std::uint32_t>(guest_addr);
+  return a64::A64Backend::MmioRead32Entry()(backend_ptr, guest_addr);
 }
 
 extern "C" void XelloAotMmioWrite32(void* backend_ptr, std::uint32_t guest_addr,
                                     std::uint32_t host_value) noexcept {
-  auto* backend = static_cast<a64::A64Backend*>(backend_ptr);
-  if (backend == nullptr || backend->memory() == nullptr) {
-    return;
-  }
-  if (backend->memory()->mmio_registry().Write32(guest_addr, host_value)) {
-    return;
-  }
-  if (!IsGuestRange32Writable(backend->memory(), guest_addr)) {
-    return;
-  }
-  backend->memory()->Write<std::uint32_t>(guest_addr, host_value);
+  a64::A64Backend::MmioWrite32Entry()(backend_ptr, guest_addr, host_value);
 }
-
-extern "C" void XelloAotTrapFallback(void* /*backend_ptr*/, ppc::PPCContext* /*ctx*/,
-                                     std::uint32_t /*trap_code*/) noexcept {}
 
 extern "C" std::uint64_t XelloAotLoadClock() noexcept {
   return base::QueryGuestTickCount();
@@ -203,9 +151,9 @@ AotRuntimeSymbols AotRuntimeSymbols::FromBackend(a64::A64Backend& backend) noexc
   syms.reservation_table = &backend.reservation_table();
   syms.guest_to_host_thunk = backend.guest_to_host_thunk();
   syms.resolve_function_thunk = backend.resolve_function_thunk();
-  syms.mmio_read32_fn = &XelloAotMmioRead32;
-  syms.mmio_write32_fn = &XelloAotMmioWrite32;
-  syms.trap_dispatch_fn = &XelloAotTrapFallback;
+  syms.mmio_read32_fn = a64::A64Backend::MmioRead32Entry();
+  syms.mmio_write32_fn = a64::A64Backend::MmioWrite32Entry();
+  syms.trap_dispatch_fn = a64::A64Backend::TrapDispatchEntry();
   return syms;
 }
 
@@ -222,8 +170,8 @@ std::uintptr_t AotRuntimeSymbols::ResolveHelper(AotHelperId helper_id) const noe
       return reinterpret_cast<std::uintptr_t>(mmio_write32_fn != nullptr ? mmio_write32_fn
                                                                          : &XelloAotMmioWrite32);
     case AotHelperId::kTrapDispatchFn:
-      return reinterpret_cast<std::uintptr_t>(trap_dispatch_fn != nullptr ? trap_dispatch_fn
-                                                                          : &XelloAotTrapFallback);
+      return reinterpret_cast<std::uintptr_t>(
+          trap_dispatch_fn != nullptr ? trap_dispatch_fn : a64::A64Backend::TrapDispatchEntry());
     case AotHelperId::kReserveLoad32Fn:
       return reinterpret_cast<std::uintptr_t>(&a64::XelloA64ReserveLoad32);
     case AotHelperId::kReserveLoad64Fn:
@@ -468,6 +416,12 @@ AotLoadResult AotLoader::LoadArchive(const AotArchive& archive, const AotRuntime
   warm_boot_wx_toggles_.store(1ULL, std::memory_order_release);
   gameplay_wx_toggles_.store(0ULL, std::memory_order_release);
 
+  auto* backend = static_cast<a64::A64Backend*>(symbols.backend_ptr);
+  memory::ShadowPageTable* effective_shadow = shadow_table;
+  if (effective_shadow == nullptr && backend != nullptr && backend->memory() != nullptr) {
+    effective_shadow = &backend->memory()->shadow_page_table();
+  }
+
   // 6. Atomically publish all cached functions into indirection table, ShadowPageTable,
   //    JitSymbolTable, and 4 KiB SMC page index.
   {
@@ -509,7 +463,7 @@ AotLoadResult AotLoader::LoadArchive(const AotArchive& archive, const AotRuntime
                                                    .active = true,
                                                });
 
-      code_cache.RegisterGuestEntry(fn.guest_addr, eff_guest_size, host_code, shadow_table);
+      code_cache.RegisterGuestEntry(fn.guest_addr, eff_guest_size, host_code, effective_shadow);
 
       if (symbol_table != nullptr) {
         symbol_table->Register(a64::JitSymbolEntry{
@@ -522,6 +476,18 @@ AotLoadResult AotLoader::LoadArchive(const AotArchive& archive, const AotRuntime
         });
       }
     }
+  }
+
+  // Subscribe to backend SMC invalidations (including guest `icbi`) so loaded Tier-2 AOT blocks
+  // and their transitive direct-branch callers are invalidated automatically (BUG-04).
+  if (backend != nullptr && backend->IsInitialized()) {
+    smc_listener_guard_ =
+        backend->CreateSmcListenerGuard([this, backend](std::uint32_t addr, std::uint32_t sz) {
+          memory::ShadowPageTable* st =
+              backend->memory() != nullptr ? &backend->memory()->shadow_page_table() : nullptr;
+          (void)this->InvalidateGuestRange(addr, sz, backend->code_cache(), st,
+                                           &backend->symbol_table());
+        });
   }
 
   const auto t_end = std::chrono::steady_clock::now();
@@ -550,6 +516,7 @@ AotLoadResult AotLoader::LoadArchive(const AotArchive& archive, const AotRuntime
 }
 
 void AotLoader::Unload() {
+  smc_listener_guard_.Reset();
   std::uint8_t* old_base = nullptr;
   std::size_t old_size = 0U;
   a64::A64CodeCache* old_cache = nullptr;

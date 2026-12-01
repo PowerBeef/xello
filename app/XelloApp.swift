@@ -19,6 +19,9 @@ struct XelloApp: App {
   @State private var session: EmulatorSession
 
   init() {
+    // BUG-16: Cold launch stays lightweight on @MainActor (<5 ms, 0 MiB guest UMA).
+    // xello_engine_create() defers 512 MiB UMA + Metal 4.1 + AUHAL initialization until
+    // background title launch; initial telemetry refresh runs asynchronously after window mount.
     let probeResult: Result<HardwareCapabilities, HardwareFloorError>
     do {
       probeResult = .success(try HardwareCheck.probe())

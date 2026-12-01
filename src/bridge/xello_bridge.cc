@@ -39,6 +39,7 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
@@ -254,6 +255,11 @@ struct XelloEngine {
   std::shared_ptr<xello::runtime::Emulator> emulator;
   std::mutex lifecycle_mutex;
   mutable std::shared_mutex emulator_rw_mutex;
+
+  // Lightweight lazy idle input system so Operate-mode controller/Guide-button queries work
+  // immediately without allocating a 512 MiB UMA + Metal + AUHAL Emulator on cold launch (BUG-16).
+  mutable std::mutex idle_input_mutex;
+  mutable std::shared_ptr<xello::hid::MacInputSystem> idle_input;
 
   std::shared_ptr<CallbackHub> callbacks = std::make_shared<CallbackHub>();
   std::shared_ptr<FrameTimingHub> frame_timing = std::make_shared<FrameTimingHub>();
@@ -775,9 +781,8 @@ void ExecuteMainQueueTargetFpsTask(void* raw_ctx) {
   }
 }
 
-void InstallGuideCallbackOnEmulator(xello::runtime::Emulator* emu,
+void InstallGuideCallbackOnMacInput(xello::hid::MacInputSystem* mac_input,
                                     const std::shared_ptr<CallbackHub>& hub) {
-  auto* mac_input = GetMacInputSystem(emu);
   if (mac_input == nullptr || hub == nullptr) {
     return;
   }
@@ -792,6 +797,154 @@ void InstallGuideCallbackOnEmulator(xello::runtime::Emulator* emu,
   }
   mac_input->SetGuideButtonCallback(
       [hub](std::uint32_t user_index, bool pressed) { hub->InvokeGuide(user_index, pressed); });
+}
+
+void InstallGuideCallbackOnEmulator(xello::runtime::Emulator* emu,
+                                    const std::shared_ptr<CallbackHub>& hub) {
+  InstallGuideCallbackOnMacInput(GetMacInputSystem(emu), hub);
+}
+
+struct ActiveMacInputRef {
+  std::shared_ptr<xello::runtime::Emulator> emu;
+  std::shared_ptr<xello::hid::MacInputSystem> idle_input;
+  xello::hid::MacInputSystem* input = nullptr;
+};
+
+[[nodiscard]] ActiveMacInputRef AcquireActiveMacInput(const XelloEngine* engine) {
+  if (engine == nullptr) {
+    return {};
+  }
+  if (auto emu = AcquireEmulator(engine); emu != nullptr) {
+    if (auto* mac_input = GetMacInputSystem(emu.get()); mac_input != nullptr) {
+      return ActiveMacInputRef{
+          .emu = std::move(emu),
+          .idle_input = nullptr,
+          .input = mac_input,
+      };
+    }
+  }
+  std::shared_ptr<xello::hid::MacInputSystem> idle;
+  {
+    std::scoped_lock lock(engine->idle_input_mutex);
+    const XelloSessionState state = engine->session_state.load(std::memory_order_acquire);
+    const bool allow_lazy_idle = (state == XELLO_SESSION_IDLE || state == XELLO_SESSION_FAULTED);
+    if (engine->idle_input == nullptr && allow_lazy_idle) {
+      auto created = std::make_shared<xello::hid::MacInputSystem>();
+      if (created != nullptr && created->Initialize()) {
+        bool rumble = true;
+        {
+          std::scoped_lock meta_lock(engine->meta_mutex);
+          rumble = engine->rumble_enabled;
+        }
+        created->SetRumbleEnabled(rumble);
+        InstallGuideCallbackOnMacInput(created.get(), engine->callbacks);
+        engine->idle_input = std::move(created);
+      }
+    }
+    idle = engine->idle_input;
+  }
+  return ActiveMacInputRef{
+      .emu = nullptr,
+      .idle_input = idle,
+      .input = idle.get(),
+  };
+}
+
+void ShutdownAndReleaseIdleInput(const XelloEngine* engine) {
+  if (engine == nullptr) {
+    return;
+  }
+  std::shared_ptr<xello::hid::MacInputSystem> old_idle;
+  {
+    std::scoped_lock lock(engine->idle_input_mutex);
+    old_idle = std::exchange(engine->idle_input, nullptr);
+  }
+  if (old_idle != nullptr) {
+    old_idle->SetGuideButtonCallback(nullptr);
+    old_idle->Shutdown();
+    old_idle.reset();
+  }
+}
+
+struct MainQueueDetachWaitState {
+  std::shared_ptr<xello::runtime::Emulator> emu;
+  std::mutex mutex;
+  std::condition_variable cv;
+  bool done = false;
+};
+
+struct MainQueueDetachWaitTask {
+  std::shared_ptr<MainQueueDetachWaitState> state;
+};
+
+void ExecuteMainQueueDetachWaitTask(void* raw_ctx) {
+  std::unique_ptr<MainQueueDetachWaitTask> task(static_cast<MainQueueDetachWaitTask*>(raw_ctx));
+  if (task == nullptr || task->state == nullptr) {
+    return;
+  }
+  if (task->state->emu != nullptr && task->state->emu->IsInitialized()) {
+    task->state->emu->DetachPresentationLayer();
+  }
+  {
+    std::scoped_lock lock(task->state->mutex);
+    task->state->done = true;
+  }
+  task->state->cv.notify_all();
+}
+
+// Synchronously shuts down and frees any existing Emulator BEFORE constructing the next Emulator,
+// eliminating the >1 GiB dual-UMA RSS spike during title switches and resets (BUG-16).
+void ShutdownAndReleaseCurrentEmulator(XelloEngine* engine, bool honor_stop_request) {
+  if (engine == nullptr) {
+    return;
+  }
+  std::shared_ptr<xello::runtime::Emulator> old_emu;
+  {
+    std::unique_lock emu_lock(engine->emulator_rw_mutex);
+    old_emu = std::exchange(engine->emulator, nullptr);
+  }
+  if (old_emu == nullptr) {
+    return;
+  }
+  if (auto* mac_input = GetMacInputSystem(old_emu.get()); mac_input != nullptr) {
+    mac_input->SetGuideButtonCallback(nullptr);
+  }
+  if (auto* m4 =
+          dynamic_cast<xello::gpu::metal4::Metal4GraphicsSystem*>(old_emu->graphics_system());
+      m4 != nullptr) {
+    m4->SetFramePresentCallback(nullptr);
+  }
+  if (old_emu->HasAttachedPresentationLayer() && !IsOnMainThread()) {
+    auto wait_state = std::make_shared<MainQueueDetachWaitState>();
+    wait_state->emu = old_emu;
+    auto* task = new (std::nothrow) MainQueueDetachWaitTask{.state = wait_state};
+    if (task != nullptr) {
+      ::dispatch_async_f(dispatch_get_main_queue(), task, &ExecuteMainQueueDetachWaitTask);
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+      std::unique_lock lk(wait_state->mutex);
+      while (!wait_state->done) {
+        if (honor_stop_request && engine->stop_requested.load(std::memory_order_acquire)) {
+          break;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+          break;
+        }
+        (void)wait_state->cv.wait_for(lk, std::chrono::milliseconds(5));
+      }
+      if (!wait_state->done) {
+        lk.unlock();
+        ReleaseReplacedEmulatorSafely(std::move(old_emu));
+        return;
+      }
+    } else {
+      ReleaseReplacedEmulatorSafely(std::move(old_emu));
+      return;
+    }
+  } else if (old_emu->HasAttachedPresentationLayer()) {
+    old_emu->DetachPresentationLayer();
+  }
+  old_emu->Shutdown();
+  old_emu.reset();
 }
 
 void InstallFramePresentCallbackOnEmulator(xello::runtime::Emulator* emu,
@@ -1329,6 +1482,17 @@ void RunTitleSession(XelloEngine* engine) {
     return;
   }
 
+  // BUG-16: Shut down any idle HID helper (preventing duplicate Guide callbacks) AND destroy the
+  // previous Emulator's 512 MiB UMA + MAP_JIT + Metal + AUHAL BEFORE allocating next_emu,
+  // eliminating the >1 GiB dual-UMA RSS spike on title switches and warm resets!
+  ShutdownAndReleaseIdleInput(engine);
+  ShutdownAndReleaseCurrentEmulator(engine, /*honor_stop_request=*/true);
+
+  if (engine->stop_requested.load(std::memory_order_acquire)) {
+    TransitionSessionState(engine, XELLO_SESSION_IDLE);
+    return;
+  }
+
   // Sync global CVar defaults before initializing next Emulator so per-title profiles apply
   // cleanly on top of global config (CRIT-4) and Metal4 picks up hdr_edr/upscaler without
   // off-main AppKit mutations (CRIT-3).
@@ -1371,34 +1535,51 @@ void RunTitleSession(XelloEngine* engine) {
     engine->pre_launch_compiled_functions = pre_compiled;
   }
 
-  // Swap the active Emulator pointer under a microsecond unique_lock and retire old_emu off-lock!
-  std::shared_ptr<xello::runtime::Emulator> old_emu;
+  // Publish the freshly initialized Emulator under a microsecond unique_lock.
   {
     std::unique_lock emu_lock(engine->emulator_rw_mutex);
-    old_emu = std::exchange(engine->emulator, next_emu);
+    engine->emulator = next_emu;
   }
-  ReleaseReplacedEmulatorSafely(std::move(old_emu));
 
   // Attach any active CAMetalLayer strictly on the main thread (CRIT-3).
   ScheduleMainThreadLayerAttachIfPresent(engine, next_emu);
 
   engine->frame_timing->Reset();
 
-  // Atomically check stop_requested and transition LOADING -> RUNNING (HIGH-4: prevents illegal
-  // STOPPING -> RUNNING race).
-  if (!RecordStateTransitionLocked(engine, XELLO_SESSION_RUNNING, XELLO_SESSION_LOADING,
-                                   /*require_not_stopping=*/true)) {
+  if (engine->stop_requested.load(std::memory_order_acquire)) {
     TransitionSessionState(engine, XELLO_SESSION_IDLE);
     return;
   }
-  engine->callbacks->InvokeState(XELLO_SESSION_RUNNING);
+
+  // BUG-16: Transition LOADING -> RUNNING strictly AFTER LaunchTitle/LaunchXexBuffer creates and
+  // registers the guest main_thread in KernelState (fixing the early Pause race where Pause fired
+  // before any guest XThread existed to suspend!).
+  std::mutex watch_mutex;
+  std::condition_variable watch_cv;
+  bool launch_finished = false;
+  std::thread running_watcher([engine, next_emu, &watch_mutex, &watch_cv, &launch_finished]() {
+    auto* ks = next_emu->kernel_state();
+    while (true) {
+      if (engine->stop_requested.load(std::memory_order_acquire)) {
+        break;
+      }
+      if (ks != nullptr && ks->total_threads_created() > 0U) {
+        if (RecordStateTransitionLocked(engine, XELLO_SESSION_RUNNING, XELLO_SESSION_LOADING,
+                                        /*require_not_stopping=*/true)) {
+          engine->callbacks->InvokeState(XELLO_SESSION_RUNNING);
+        }
+        break;
+      }
+      std::unique_lock lock(watch_mutex);
+      if (watch_cv.wait_for(lock, std::chrono::milliseconds(1),
+                            [&launch_finished]() { return launch_finished; })) {
+        break;
+      }
+    }
+  });
 
   xello::runtime::BootReport report{};
   {
-    if (engine->stop_requested.load(std::memory_order_acquire)) {
-      TransitionSessionState(engine, XELLO_SESSION_IDLE);
-      return;
-    }
     std::error_code ec;
     const bool is_direct_xex = fs::is_regular_file(title_path, ec) &&
                                ToLowerAscii(title_path.extension().string()) == ".xex";
@@ -1423,7 +1604,25 @@ void RunTitleSession(XelloEngine* engine) {
     } else {
       report = next_emu->LaunchTitle(title_path, /*run_timeout_ms=*/0U);
     }
-    ResumePausedResources(engine, next_emu);
+  }
+
+  {
+    std::scoped_lock lock(watch_mutex);
+    launch_finished = true;
+  }
+  watch_cv.notify_all();
+  if (running_watcher.joinable()) {
+    running_watcher.join();
+  }
+
+  ResumePausedResources(engine, next_emu);
+
+  // If a fast-exiting valid title spawned and completed main_thread faster than the 1 ms watcher
+  // poll, still surface the LOADING -> RUNNING milestone before transitioning to IDLE.
+  if (report.threads_created > 0U &&
+      RecordStateTransitionLocked(engine, XELLO_SESSION_RUNNING, XELLO_SESSION_LOADING,
+                                  /*require_not_stopping=*/true)) {
+    engine->callbacks->InvokeState(XELLO_SESSION_RUNNING);
   }
 
   {
@@ -1595,24 +1794,9 @@ XelloEngine* xello_engine_create(void) {
   RegisterResolutionScaleCVar();
   (void)xello::kernel::xam::QueryLicenseMaskCVar();
 
-  auto emulator = std::make_shared<xello::runtime::Emulator>();
-  xello::runtime::EmulatorConfig cfg{};
-  cfg.gpu_backend = xello::runtime::GpuBackendKind::kMetal4;
-  cfg.audio_backend = xello::runtime::AudioBackendKind::kAuhal;
-  cfg.input_backend = xello::runtime::InputBackendKind::kGameController;
-  cfg.enable_vblank_thread = false;
-  cfg.enable_audio_pump = false;
-  if (!emulator->Initialize(cfg)) {
-    return nullptr;
-  }
-
+  // BUG-16: Keep xello_engine_create() instant (<1 ms on @MainActor) with zero 512 MiB UMA,
+  // Metal 4.1, or AUHAL allocation until a title session launches on the background worker thread.
   auto* engine = new (std::nothrow) XelloEngine{};
-  if (engine == nullptr) {
-    emulator->Shutdown();
-    return nullptr;
-  }
-  engine->emulator = std::move(emulator);
-  InstallFramePresentCallbackOnEmulator(engine->emulator.get(), engine->frame_timing);
   return engine;
 }
 
@@ -1624,6 +1808,7 @@ void xello_engine_destroy(XelloEngine* engine) {
   // CRIT-2: Drain all in-flight callbacks FIRST so no background thread can invoke user callbacks
   // after teardown begins.
   engine->callbacks->ShutdownAndDrain();
+  ShutdownAndReleaseIdleInput(engine);
 
   void* layer_to_release = nullptr;
   {
@@ -1671,12 +1856,24 @@ int32_t xello_engine_get_audio_telemetry(const XelloEngine* engine,
   }
   const auto emu = AcquireEmulator(engine);
   const xello::apu::IAudioSystem* apu = (emu != nullptr) ? emu->audio_system() : nullptr;
+  std::memset(out_telemetry, 0, sizeof(*out_telemetry));
   if (apu == nullptr) {
-    return -1;
+    bool muted = false;
+    bool force_stereo = false;
+    {
+      std::scoped_lock meta_lock(engine->meta_mutex);
+      muted = engine->audio_muted;
+      force_stereo = engine->audio_force_stereo;
+    }
+    out_telemetry->resample_ratio = 1.0;
+    out_telemetry->hardware_buffer_frames = 256U;
+    out_telemetry->headless_fallback = 1U;
+    out_telemetry->muted = muted ? 1U : 0U;
+    out_telemetry->force_stereo = force_stereo ? 1U : 0U;
+    return 0;
   }
 
   const xello::apu::AudioTelemetry t = apu->CaptureTelemetry();
-  std::memset(out_telemetry, 0, sizeof(*out_telemetry));
   out_telemetry->latency_ms = t.latency_ms;
   out_telemetry->resample_ratio = t.resample_ratio;
   out_telemetry->underruns = t.underruns;
@@ -1702,8 +1899,8 @@ int32_t xello_engine_get_input_telemetry(const XelloEngine* engine,
   if (engine == nullptr || out_telemetry == nullptr) {
     return -1;
   }
-  const auto emu = AcquireEmulator(engine);
-  const auto* mac_input = GetMacInputSystem(emu.get());
+  const ActiveMacInputRef input_ref = AcquireActiveMacInput(engine);
+  const auto* mac_input = input_ref.input;
   if (mac_input == nullptr) {
     return -1;
   }
@@ -1727,8 +1924,8 @@ int32_t xello_engine_get_controller_info(const XelloEngine* engine, uint32_t use
   if (engine == nullptr || out_info == nullptr || user_index >= xello::hid::max_input_users) {
     return -1;
   }
-  const auto emu = AcquireEmulator(engine);
-  const auto* mac_input = GetMacInputSystem(emu.get());
+  const ActiveMacInputRef input_ref = AcquireActiveMacInput(engine);
+  const auto* mac_input = input_ref.input;
   if (mac_input == nullptr) {
     return -1;
   }
@@ -1756,22 +1953,21 @@ int32_t xello_engine_set_audio_muted(XelloEngine* engine, uint8_t muted) {
   if (engine == nullptr) {
     return -1;
   }
-  const auto emu = AcquireEmulator(engine);
-  xello::apu::IAudioSystem* apu = (emu != nullptr) ? emu->audio_system() : nullptr;
-  if (apu == nullptr) {
-    return -1;
-  }
   const bool want_muted = (muted != 0U);
   {
     std::scoped_lock meta_lock(engine->meta_mutex);
     engine->audio_muted = want_muted;
   }
-  bool paused = false;
-  {
-    std::scoped_lock pause_lock(engine->pause_mutex);
-    paused = engine->is_paused;
+  if (const auto emu = AcquireEmulator(engine); emu != nullptr) {
+    if (xello::apu::IAudioSystem* apu = emu->audio_system(); apu != nullptr) {
+      bool paused = false;
+      {
+        std::scoped_lock pause_lock(engine->pause_mutex);
+        paused = engine->is_paused;
+      }
+      apu->SetMuted(want_muted || paused);
+    }
   }
-  apu->SetMuted(want_muted || paused);
   return 0;
 }
 
@@ -1779,17 +1975,16 @@ int32_t xello_engine_set_audio_force_stereo(XelloEngine* engine, uint8_t force_s
   if (engine == nullptr) {
     return -1;
   }
-  const auto emu = AcquireEmulator(engine);
-  xello::apu::IAudioSystem* apu = (emu != nullptr) ? emu->audio_system() : nullptr;
-  if (apu == nullptr) {
-    return -1;
-  }
   const bool want_stereo = (force_stereo != 0U);
   {
     std::scoped_lock meta_lock(engine->meta_mutex);
     engine->audio_force_stereo = want_stereo;
   }
-  apu->SetForceStereo(want_stereo);
+  if (const auto emu = AcquireEmulator(engine); emu != nullptr) {
+    if (xello::apu::IAudioSystem* apu = emu->audio_system(); apu != nullptr) {
+      apu->SetForceStereo(want_stereo);
+    }
+  }
   return 0;
 }
 
@@ -1797,12 +1992,11 @@ XelloGuideButtonAction xello_engine_query_guide_button_action(const XelloEngine*
   if (engine == nullptr) {
     return XELLO_GUIDE_BUTTON_ACTION_UNKNOWN;
   }
-  const auto emu = AcquireEmulator(engine);
-  const auto* mac_input = GetMacInputSystem(emu.get());
-  if (mac_input == nullptr) {
+  const ActiveMacInputRef input_ref = AcquireActiveMacInput(engine);
+  if (input_ref.input == nullptr) {
     return XELLO_GUIDE_BUTTON_ACTION_UNKNOWN;
   }
-  return ToBridgeGuideAction(mac_input->QueryGuideButtonSetting());
+  return ToBridgeGuideAction(input_ref.input->QueryGuideButtonSetting());
 }
 
 int32_t xello_engine_open_guide_button_settings(const XelloEngine* engine, char* error_buffer,
@@ -1814,15 +2008,14 @@ int32_t xello_engine_open_guide_button_settings(const XelloEngine* engine, char*
     CopyCStringBounded(error_buffer, error_buffer_size, "XelloEngine is not initialized");
     return -1;
   }
-  const auto emu = AcquireEmulator(engine);
-  const auto* mac_input = GetMacInputSystem(emu.get());
-  if (mac_input == nullptr) {
+  const ActiveMacInputRef input_ref = AcquireActiveMacInput(engine);
+  if (input_ref.input == nullptr) {
     CopyCStringBounded(error_buffer, error_buffer_size, "XelloEngine is not initialized");
     return -1;
   }
 
   std::string err;
-  const bool ok = mac_input->OpenGuideButtonSettings(&err);
+  const bool ok = input_ref.input->OpenGuideButtonSettings(&err);
   if (!ok && !err.empty()) {
     CopyCStringBounded(error_buffer, error_buffer_size, err);
   }
@@ -1833,12 +2026,11 @@ int32_t xello_engine_set_keyboard_key(XelloEngine* engine, uint16_t mac_key_code
   if (engine == nullptr) {
     return -1;
   }
-  const auto emu = AcquireEmulator(engine);
-  auto* mac_input = GetMacInputSystem(emu.get());
-  if (mac_input == nullptr) {
+  const ActiveMacInputRef input_ref = AcquireActiveMacInput(engine);
+  if (input_ref.input == nullptr) {
     return -1;
   }
-  (void)mac_input->SetKeyState(mac_key_code, pressed != 0U);
+  (void)input_ref.input->SetKeyState(mac_key_code, pressed != 0U);
   return 0;
 }
 
@@ -1846,22 +2038,26 @@ int32_t xello_engine_reset_keyboard_state(XelloEngine* engine) {
   if (engine == nullptr) {
     return -1;
   }
-  const auto emu = AcquireEmulator(engine);
-  auto* mac_input = GetMacInputSystem(emu.get());
-  if (mac_input == nullptr) {
-    return -1;
+  if (const auto emu = AcquireEmulator(engine); emu != nullptr) {
+    if (auto* mac_input = GetMacInputSystem(emu.get()); mac_input != nullptr) {
+      mac_input->ResetKeyboardState();
+    }
+    return 0;
   }
-  mac_input->ResetKeyboardState();
+  std::shared_ptr<xello::hid::MacInputSystem> idle;
+  {
+    std::scoped_lock lock(engine->idle_input_mutex);
+    idle = engine->idle_input;
+  }
+  if (idle != nullptr) {
+    idle->ResetKeyboardState();
+  }
   return 0;
 }
 
 int32_t xello_engine_set_guide_button_callback(XelloEngine* engine,
                                                XelloGuideButtonCallback callback, void* user_data) {
   if (engine == nullptr) {
-    return -1;
-  }
-  const auto emu = AcquireEmulator(engine);
-  if (GetMacInputSystem(emu.get()) == nullptr) {
     return -1;
   }
   {
@@ -1872,7 +2068,18 @@ int32_t xello_engine_set_guide_button_callback(XelloEngine* engine,
       engine->callbacks->WaitForGuideDrainLocked(lock);
     }
   }
-  InstallGuideCallbackOnEmulator(emu.get(), engine->callbacks);
+  if (const auto emu = AcquireEmulator(engine); emu != nullptr) {
+    InstallGuideCallbackOnEmulator(emu.get(), engine->callbacks);
+  } else {
+    std::shared_ptr<xello::hid::MacInputSystem> idle;
+    {
+      std::scoped_lock lock(engine->idle_input_mutex);
+      idle = engine->idle_input;
+    }
+    if (idle != nullptr) {
+      InstallGuideCallbackOnMacInput(idle.get(), engine->callbacks);
+    }
+  }
   return 0;
 }
 
@@ -1882,12 +2089,46 @@ int32_t xello_engine_get_performance_telemetry(const XelloEngine* engine,
     return -1;
   }
   const auto emu = AcquireEmulator(engine);
+  std::memset(out_telemetry, 0, sizeof(*out_telemetry));
   if (emu == nullptr) {
-    return -1;
+    static const bool k_supports_neural_accelerators =
+        xello::gpu::metal4::ProbeMetalFxCapabilities().supports_neural_accelerators;
+    bool aot_enabled = true;
+    bool shader_enabled = true;
+    xello::gpu::metal4::UpscalerMode upscaler = xello::gpu::metal4::UpscalerMode::kSpatial;
+    bool frame_interp = false;
+    bool hdr_edr = true;
+    std::uint32_t target_fps = 120U;
+    {
+      std::scoped_lock meta_lock(engine->meta_mutex);
+      aot_enabled = engine->aot_cache_enabled;
+      shader_enabled = engine->shader_cache_enabled;
+      upscaler = engine->upscaler_mode;
+      frame_interp = engine->frame_interpolation_enabled;
+      hdr_edr = engine->hdr_edr_enabled;
+      target_fps = engine->target_fps;
+    }
+    float max_headroom = 1.0F;
+    bool has_layer = false;
+    {
+      std::scoped_lock gate_lock(engine->layer_gate->mutex);
+      max_headroom = engine->layer_gate->last_edr_headroom;
+      has_layer =
+          (!engine->layer_gate->shutting_down && engine->layer_gate->retained_layer != nullptr);
+    }
+    out_telemetry->target_fps = target_fps;
+    out_telemetry->max_edr_headroom = max_headroom;
+    out_telemetry->aot_enabled = aot_enabled ? 1U : 0U;
+    out_telemetry->shader_archive_enabled = shader_enabled ? 1U : 0U;
+    out_telemetry->upscaler_mode = static_cast<uint8_t>(upscaler);
+    out_telemetry->frame_interpolation_enabled = frame_interp ? 1U : 0U;
+    out_telemetry->hdr_edr_enabled = hdr_edr ? 1U : 0U;
+    out_telemetry->supports_neural_accelerators = k_supports_neural_accelerators ? 1U : 0U;
+    out_telemetry->layer_attached = has_layer ? 1U : 0U;
+    return 0;
   }
 
   const xello::runtime::TelemetrySnapshot snap = emu->CaptureTelemetry();
-  std::memset(out_telemetry, 0, sizeof(*out_telemetry));
   out_telemetry->aot_warm_load_ms = snap.aot_warm_load_ms;
   out_telemetry->shader_archive_load_ms = snap.shader_archive_load_ms;
   out_telemetry->metalfx_last_spatial_gpu_ms = snap.metalfx_last_spatial_gpu_ms;
@@ -1942,10 +2183,6 @@ int32_t xello_engine_set_upscaler_mode(XelloEngine* engine, XelloUpscalerMode mo
     default:
       return -1;
   }
-  const auto emu = AcquireEmulator(engine);
-  if (emu == nullptr) {
-    return -1;
-  }
   {
     std::scoped_lock meta_lock(engine->meta_mutex);
     engine->upscaler_mode = cpp_mode;
@@ -1954,16 +2191,14 @@ int32_t xello_engine_set_upscaler_mode(XelloEngine* engine, XelloUpscalerMode mo
   (void)SetBridgeCVar<std::string>("gpu", "upscaler", "spatial",
                                    std::string(xello::gpu::metal4::UpscalerModeName(cpp_mode)),
                                    xello::base::CVarSource::kGlobalToml);
-  emu->SetUpscalerMode(cpp_mode);
+  if (const auto emu = AcquireEmulator(engine); emu != nullptr) {
+    emu->SetUpscalerMode(cpp_mode);
+  }
   return 0;
 }
 
 int32_t xello_engine_set_frame_interpolation(XelloEngine* engine, uint8_t enabled) {
   if (engine == nullptr) {
-    return -1;
-  }
-  const auto emu = AcquireEmulator(engine);
-  if (emu == nullptr) {
     return -1;
   }
   const bool flag = (enabled != 0U);
@@ -1974,16 +2209,14 @@ int32_t xello_engine_set_frame_interpolation(XelloEngine* engine, uint8_t enable
   xello::gpu::metal4::RegisterMetalFxCVars();
   (void)SetBridgeCVar<bool>("gpu", "frame_interpolation", false, flag,
                             xello::base::CVarSource::kGlobalToml);
-  emu->SetFrameInterpolationEnabled(flag);
+  if (const auto emu = AcquireEmulator(engine); emu != nullptr) {
+    emu->SetFrameInterpolationEnabled(flag);
+  }
   return 0;
 }
 
 int32_t xello_engine_set_hdr_edr(XelloEngine* engine, uint8_t enabled) {
   if (engine == nullptr) {
-    return -1;
-  }
-  const auto emu = AcquireEmulator(engine);
-  if (emu == nullptr) {
     return -1;
   }
   const bool flag = (enabled != 0U);
@@ -1994,6 +2227,10 @@ int32_t xello_engine_set_hdr_edr(XelloEngine* engine, uint8_t enabled) {
   xello::gpu::metal4::RegisterMetalFxCVars();
   (void)SetBridgeCVar<bool>("gpu", "hdr_edr", true, flag, xello::base::CVarSource::kGlobalToml);
 
+  const auto emu = AcquireEmulator(engine);
+  if (emu == nullptr) {
+    return 0;
+  }
   // CRIT-3: Never mutate CAMetalLayer / query NSScreen off the main thread when a layer is live.
   if (emu->HasAttachedPresentationLayer() && !IsOnMainThread()) {
     auto* task = new (std::nothrow) MainQueueHdrTask{.weak_emu = emu, .enabled = flag};
@@ -2010,10 +2247,6 @@ int32_t xello_engine_set_target_fps(XelloEngine* engine, uint32_t target_fps) {
   if (engine == nullptr || target_fps > 240U) {
     return -1;
   }
-  const auto emu = AcquireEmulator(engine);
-  if (emu == nullptr) {
-    return -1;
-  }
   {
     std::scoped_lock meta_lock(engine->meta_mutex);
     engine->target_fps = target_fps;
@@ -2022,6 +2255,10 @@ int32_t xello_engine_set_target_fps(XelloEngine* engine, uint32_t target_fps) {
   (void)SetBridgeCVar<std::int64_t>("gpu", "target_fps", 120, static_cast<std::int64_t>(target_fps),
                                     xello::base::CVarSource::kGlobalToml);
 
+  const auto emu = AcquireEmulator(engine);
+  if (emu == nullptr) {
+    return 0;
+  }
   if (emu->HasAttachedPresentationLayer() && !IsOnMainThread()) {
     auto* task =
         new (std::nothrow) MainQueueTargetFpsTask{.weak_emu = emu, .target_fps = target_fps};
@@ -2076,6 +2313,15 @@ int32_t xello_engine_set_rumble_enabled(XelloEngine* engine, uint8_t enabled) {
     if (auto* mac_input = GetMacInputSystem(emu.get()); mac_input != nullptr) {
       mac_input->SetRumbleEnabled(flag);
     }
+  } else {
+    std::shared_ptr<xello::hid::MacInputSystem> idle;
+    {
+      std::scoped_lock lock(engine->idle_input_mutex);
+      idle = engine->idle_input;
+    }
+    if (idle != nullptr) {
+      idle->SetRumbleEnabled(flag);
+    }
   }
   return 0;
 }
@@ -2088,6 +2334,14 @@ uint8_t xello_engine_get_rumble_enabled(const XelloEngine* engine) {
     if (const auto* mac_input = GetMacInputSystem(emu.get()); mac_input != nullptr) {
       return mac_input->IsRumbleEnabled() ? 1U : 0U;
     }
+  }
+  std::shared_ptr<xello::hid::MacInputSystem> idle;
+  {
+    std::scoped_lock lock(engine->idle_input_mutex);
+    idle = engine->idle_input;
+  }
+  if (idle != nullptr) {
+    return idle->IsRumbleEnabled() ? 1U : 0U;
   }
   xello::hid::EnsureHidCVarsRegistered();
   return xello::base::CVarRegistry::Instance().Get<bool>("hid.rumble").value_or(true) ? 1U : 0U;
@@ -2146,10 +2400,6 @@ int32_t xello_engine_attach_metal_layer(XelloEngine* engine, void* ca_metal_laye
   if (ca_metal_layer == nullptr) {
     return xello_engine_detach_metal_layer(engine);
   }
-  const auto emu = AcquireEmulator(engine);
-  if (emu == nullptr) {
-    return -1;
-  }
 
   // CRIT-2: Retain CAMetalLayer via CFRetain before replacing stored pointer so a concurrently
   // dismantled NSView can never create a dangling pointer inside XelloEngine.
@@ -2169,24 +2419,26 @@ int32_t xello_engine_attach_metal_layer(XelloEngine* engine, void* ca_metal_laye
   }
 
   bool ok = true;
-  if (IsOnMainThread()) {
-    ok = emu->AttachPresentationLayer(ca_metal_layer);
-    if (!ok) {
-      void* rollback_layer = nullptr;
-      {
-        std::scoped_lock gate_lock(engine->layer_gate->mutex);
-        if (engine->layer_gate->retained_layer == ca_metal_layer) {
-          rollback_layer = std::exchange(engine->layer_gate->retained_layer, previous_layer);
-          previous_layer = nullptr;
+  if (const auto emu = AcquireEmulator(engine); emu != nullptr) {
+    if (IsOnMainThread()) {
+      ok = emu->AttachPresentationLayer(ca_metal_layer);
+      if (!ok) {
+        void* rollback_layer = nullptr;
+        {
+          std::scoped_lock gate_lock(engine->layer_gate->mutex);
+          if (engine->layer_gate->retained_layer == ca_metal_layer) {
+            rollback_layer = std::exchange(engine->layer_gate->retained_layer, previous_layer);
+            previous_layer = nullptr;
+          }
+        }
+        if (rollback_layer != nullptr) {
+          ::CFRelease(static_cast<CFTypeRef>(rollback_layer));
         }
       }
-      if (rollback_layer != nullptr) {
-        ::CFRelease(static_cast<CFTypeRef>(rollback_layer));
-      }
+    } else {
+      // CRIT-3: Never configure CAMetalLayer or attach CAMetalDisplayLink off the main thread.
+      ScheduleMainThreadLayerAttachIfPresent(engine, emu);
     }
-  } else {
-    // CRIT-3: Never configure CAMetalLayer or attach CAMetalDisplayLink off the main thread.
-    ScheduleMainThreadLayerAttachIfPresent(engine, emu);
   }
 
   if (previous_layer != nullptr) {
@@ -2233,7 +2485,7 @@ int32_t xello_engine_reconfigure_metal_layer(XelloEngine* engine, float max_edr_
   }
   const auto emu = AcquireEmulator(engine);
   if (emu == nullptr) {
-    return -1;
+    return 0;
   }
   bool hdr_enabled = true;
   {
@@ -2526,6 +2778,9 @@ int32_t xello_engine_stop(XelloEngine* engine) {
   {
     std::scoped_lock lifecycle_lock(engine->lifecycle_mutex);
     StopActiveSessionLocked(engine, &pending_notifications);
+    // BUG-16: Release the 512 MiB UMA + Metal + AUHAL Emulator back to macOS on Stop so
+    // returning to the idle Library never retains a dormant 512 MiB arena or spikes >1 GiB next.
+    ShutdownAndReleaseCurrentEmulator(engine, /*honor_stop_request=*/false);
     {
       std::scoped_lock meta_lock(engine->meta_mutex);
       engine->active_title_id = 0U;
@@ -2904,6 +3159,13 @@ int32_t xello_engine_clear_caches(XelloEngine* engine, uint8_t clear_aot, uint8_
   if (engine == nullptr) {
     return -1;
   }
+
+  // BUG-16: Serialize cache deletion under lifecycle_mutex and strictly require IDLE state so
+  // live .mtl4archive / .xlaot files can NEVER be unlinked during active gameplay or loading.
+  std::scoped_lock lifecycle_lock(engine->lifecycle_mutex);
+  if (engine->session_state.load(std::memory_order_acquire) != XELLO_SESSION_IDLE) {
+    return -1;
+  }
   if (clear_aot == 0U && clear_shaders == 0U) {
     return 0;
   }
@@ -2953,8 +3215,8 @@ int32_t xello_engine_set_virtual_gamepad(XelloEngine* engine, uint32_t user_inde
   if (engine == nullptr || gamepad == nullptr || user_index >= xello::hid::max_input_users) {
     return -1;
   }
-  const auto emu = AcquireEmulator(engine);
-  if (emu == nullptr || emu->input_system() == nullptr) {
+  const ActiveMacInputRef input_ref = AcquireActiveMacInput(engine);
+  if (input_ref.input == nullptr) {
     return -1;
   }
   xello::hid::XInputGamepad pad{};
@@ -2965,7 +3227,7 @@ int32_t xello_engine_set_virtual_gamepad(XelloEngine* engine, uint32_t user_inde
   pad.thumb_ly = gamepad->thumb_ly;
   pad.thumb_rx = gamepad->thumb_rx;
   pad.thumb_ry = gamepad->thumb_ry;
-  emu->input_system()->SetVirtualState(user_index, pad);
+  input_ref.input->SetVirtualState(user_index, pad);
   return 0;
 }
 
@@ -2973,12 +3235,11 @@ int32_t xello_engine_clear_virtual_gamepad(XelloEngine* engine, uint32_t user_in
   if (engine == nullptr || user_index >= xello::hid::max_input_users) {
     return -1;
   }
-  const auto emu = AcquireEmulator(engine);
-  auto* mac_input = GetMacInputSystem(emu.get());
-  if (mac_input == nullptr) {
+  const ActiveMacInputRef input_ref = AcquireActiveMacInput(engine);
+  if (input_ref.input == nullptr) {
     return -1;
   }
-  mac_input->ClearVirtualState(user_index);
+  input_ref.input->ClearVirtualState(user_index);
   return 0;
 }
 
@@ -3066,7 +3327,7 @@ int32_t xello_engine_request_gpu_trace(XelloEngine* engine, const char* out_gput
   }
   const auto emu = AcquireEmulator(engine);
   if (emu == nullptr) {
-    return -1;
+    return 0;
   }
   auto* m4 = dynamic_cast<xello::gpu::metal4::Metal4GraphicsSystem*>(emu->graphics_system());
   if (m4 == nullptr) {

@@ -243,9 +243,7 @@ class StfsEntry final : public VfsEntry {
   StfsEntry(StfsContainerDevice* device, VfsEntry* parent, std::string path, std::uint64_t size,
             VfsAttributes attributes, VfsTimestamps timestamps,
             std::vector<std::uint32_t> block_list)
-      : VfsEntry(device, parent, std::move(path)),
-        stfs_device_(device),
-        block_list_(std::move(block_list)) {
+      : VfsEntry(device, parent, std::move(path)), block_list_(std::move(block_list)) {
     set_attributes(attributes);
     set_size(size);
     set_allocation_size(static_cast<std::uint64_t>(block_list_.size()) *
@@ -263,11 +261,14 @@ class StfsEntry final : public VfsEntry {
     if (HasWriteAccess(access)) {
       return VfsStatus::kReadOnly;
     }
+    const LockedVfsDevice dev_lock = LockDevice();
+    if (!dev_lock) {
+      return VfsStatus::kNotMounted;
+    }
     if (out_file != nullptr) {
-      std::shared_ptr<VfsDevice> dev_owner =
-          (stfs_device_ != nullptr) ? stfs_device_->shared_self() : std::shared_ptr<VfsDevice>{};
-      *out_file = std::make_unique<StfsFile>(std::move(dev_owner), stfs_device_, shared_self(),
-                                             this, &block_list_, size(), access);
+      auto* stfs_dev = static_cast<const StfsContainerDevice*>(dev_lock.raw);
+      *out_file = std::make_unique<StfsFile>(dev_lock.owner, stfs_dev, shared_self(), this,
+                                             &block_list_, size(), access);
     }
     return VfsStatus::kSuccess;
   }
@@ -275,7 +276,6 @@ class StfsEntry final : public VfsEntry {
   VfsEntry* AttachChild(std::shared_ptr<StfsEntry> child) { return AddChild(std::move(child)); }
 
  private:
-  StfsContainerDevice* stfs_device_ = nullptr;
   std::vector<std::uint32_t> block_list_;
 };
 

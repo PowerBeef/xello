@@ -200,6 +200,22 @@ bool ValidateMicrocodeSlice(std::span<const std::uint32_t> dwords, ShaderType ty
   return found_exec && found_end;
 }
 
+[[nodiscard]] constexpr std::array<bool, 3U> AluActiveSourceMask(
+    const AluInstruction& alu) noexcept {
+  const std::uint32_t vec_ops = alu.has_vector_op() ? AluVectorOperandCount(alu.vector_opc) : 0U;
+  const bool scalar_uses_src3 = alu.has_scalar_op() && (AluScalarOperandCount(alu.scalar_opc) > 0U);
+  return {
+      vec_ops >= 1U,
+      vec_ops >= 2U,
+      vec_ops >= 3U || scalar_uses_src3,
+  };
+}
+
+[[nodiscard]] constexpr bool AluScalarConstUsesSlot1(AluScalarOpcode opc) noexcept {
+  return opc == AluScalarOpcode::kMulConst1 || opc == AluScalarOpcode::kAddConst1 ||
+         opc == AluScalarOpcode::kSubConst1;
+}
+
 }  // namespace
 
 ControlFlowInstruction DecodeControlFlow(RawControlFlowWord raw) noexcept {
@@ -405,14 +421,30 @@ AluInstruction DecodeAlu(const RawInstructionSlot& slot) noexcept {
       ExtractBits(d2, 29U, 1U) == 0U,  // src3_sel
   };
 
+  const std::array<bool, 3U> src_active = AluActiveSourceMask(alu);
   std::uint32_t const_slot_count = 0U;
   for (std::uint32_t i = 0U; i < 3U; ++i) {
     alu.src_is_const[i] = is_const[i];
     if (is_const[i]) {
       alu.src_reg[i] = static_cast<std::uint8_t>(raw_regs[i]);
-      alu.src_abs[i] = alu.abs_constants;
-      alu.src_rel_addr[i] = (const_slot_count == 0U) ? alu.const_0_rel_abs : alu.const_1_rel_abs;
-      ++const_slot_count;
+      if (src_active[i]) {
+        const bool use_const_1 =
+            (i == 2U && alu.has_scalar_op() && IsAluScalarConstOp(alu.scalar_opc))
+                ? AluScalarConstUsesSlot1(alu.scalar_opc)
+                : (const_slot_count >= 1U);
+        const bool slot_flag = use_const_1 ? alu.const_1_rel_abs : alu.const_0_rel_abs;
+        if (alu.abs_constants) {
+          alu.src_abs[i] = slot_flag;
+          alu.src_rel_addr[i] = false;
+        } else {
+          alu.src_abs[i] = false;
+          alu.src_rel_addr[i] = slot_flag;
+        }
+        ++const_slot_count;
+      } else {
+        alu.src_abs[i] = false;
+        alu.src_rel_addr[i] = false;
+      }
     } else {
       alu.src_reg[i] = static_cast<std::uint8_t>(raw_regs[i] & 0x3FU);
       alu.src_rel_addr[i] = ((raw_regs[i] >> 6U) & 0x1U) != 0U;
@@ -456,26 +488,36 @@ RawInstructionSlot EncodeAlu(const AluInstruction& alu) noexcept {
   d1 = InsertBits(d1, static_cast<std::uint32_t>(effective_pred), 27U, 2U);
   d1 = InsertBits(d1, static_cast<std::uint32_t>(alu.relative_addressing), 29U, 1U);
 
-  bool c0_rel = alu.const_0_rel_abs;
-  bool c1_rel = alu.const_1_rel_abs;
+  const std::array<bool, 3U> src_active = AluActiveSourceMask(alu);
+  bool c0_rel_abs = alu.const_0_rel_abs;
+  bool c1_rel_abs = alu.const_1_rel_abs;
   std::uint32_t const_slot_count = 0U;
   std::array<std::uint32_t, 3U> raw_regs = {0U, 0U, 0U};
   for (std::uint32_t i = 0U; i < 3U; ++i) {
     if (alu.src_is_const[i]) {
       raw_regs[i] = alu.src_reg[i];
-      if (const_slot_count == 0U && alu.src_rel_addr[i]) {
-        c0_rel = true;
-      } else if (const_slot_count >= 1U && alu.src_rel_addr[i]) {
-        c1_rel = true;
+      if (src_active[i]) {
+        const bool flag_val = alu.abs_constants ? alu.src_abs[i] : alu.src_rel_addr[i];
+        const bool use_const_1 =
+            (i == 2U && alu.has_scalar_op() && IsAluScalarConstOp(alu.scalar_opc))
+                ? AluScalarConstUsesSlot1(alu.scalar_opc)
+                : (const_slot_count >= 1U);
+        if (flag_val) {
+          if (use_const_1) {
+            c1_rel_abs = true;
+          } else {
+            c0_rel_abs = true;
+          }
+        }
+        ++const_slot_count;
       }
-      ++const_slot_count;
     } else {
       raw_regs[i] = static_cast<std::uint32_t>(alu.src_reg[i] & 0x3FU) |
                     (alu.src_rel_addr[i] ? (1U << 6U) : 0U) | (alu.src_abs[i] ? (1U << 7U) : 0U);
     }
   }
-  d1 = InsertBits(d1, c1_rel ? 1U : 0U, 30U, 1U);
-  d1 = InsertBits(d1, c0_rel ? 1U : 0U, 31U, 1U);
+  d1 = InsertBits(d1, c1_rel_abs ? 1U : 0U, 30U, 1U);
+  d1 = InsertBits(d1, c0_rel_abs ? 1U : 0U, 31U, 1U);
 
   d2 = InsertBits(d2, raw_regs[2], 0U, 8U);
   d2 = InsertBits(d2, raw_regs[1], 8U, 8U);

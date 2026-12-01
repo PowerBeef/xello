@@ -75,6 +75,16 @@ struct A64EmitOutput {
   std::span<const std::uint32_t> words{};
 };
 
+// Lazy ARM64 host FPCR mode tracked across basic blocks (BUG-05):
+//   - kScalar:  host FPCR matches PPCContext::fpscr (IEEE unless FPSCR.NI=1, DN=1, RMode=fpscr)
+//   - kVmx:     host FPCR matches PPCContext::vscr (RMode=RN, DN=1, FZ [+ AH|FIZ if AFP] if NJ=1)
+//   - kUnknown: mixed/merged control-flow predecessor or modified FPSCR/VSCR; sync on next FP op.
+enum class FpcrMode : std::uint8_t {
+  kScalar = 0U,
+  kVmx = 1U,
+  kUnknown = 2U,
+};
+
 // Reusable Apple Silicon Tier-1 ARM64 JIT emitter built over xbyak_aarch64 writing into a
 // pre-allocated scratch code buffer (zero per-function mmap/mprotect syscalls) prior to
 // batched MAP_JIT commit.
@@ -356,6 +366,19 @@ class A64Emitter {
   // x16, x17, or x0 (used by both EmitEpilogue and true tail-call BR teardown; C-2).
   void EmitFrameTeardownNoScratch();
 
+  // ---- Lazy Scalar <-> VMX128 FPCR mode tracking helpers (BUG-05) ----
+  [[nodiscard]] static bool InstrRequiresScalarFpcr(const hir::HIRInstr* instr) noexcept;
+  [[nodiscard]] static bool InstrRequiresVmxFpcr(const hir::HIRInstr* instr) noexcept;
+  [[nodiscard]] static bool InstrUsesVmxFpcrSync(const hir::HIRInstr* instr) noexcept;
+
+  [[nodiscard]] bool ModuleHasVmxFp() const noexcept { return module_has_vmx_fp_; }
+  [[nodiscard]] FpcrMode CurrentFpcrMode() const noexcept { return fpcr_mode_; }
+  void SetCurrentFpcrMode(FpcrMode mode) noexcept { fpcr_mode_ = mode; }
+  void EmitSyncScalarFpcr();
+  void EmitSyncVmxFpcr();
+  void EnsureFpcrMode(FpcrMode required);
+  void OnContextStoreFpcrCheck(std::int64_t offset) noexcept;
+
  private:
   void ResetScratchBuffer(std::size_t min_bytes);
   void AnalyzeFrame(const hir::HIRModule& module);
@@ -392,8 +415,11 @@ class A64Emitter {
   std::vector<const hir::HIRValue*> all_values_;
   std::unordered_map<const hir::HIRValue*, std::int32_t> flag_slots_;
   std::unordered_map<const hir::HIRBlock*, Xbyak_aarch64::Label> block_labels_;
+  std::unordered_map<const hir::HIRBlock*, FpcrMode> block_exit_fpcr_mode_;
   Xbyak_aarch64::Label epilogue_label_{};
   const hir::HIRBlock* current_block_ = nullptr;
+  bool module_has_vmx_fp_ = false;
+  FpcrMode fpcr_mode_ = FpcrMode::kScalar;
 };
 
 }  // namespace xello::cpu::a64

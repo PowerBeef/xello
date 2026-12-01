@@ -274,8 +274,9 @@ std::uint32_t FoldBlockConstants(ShaderBlock& block, KnownGprConstants& known) {
             if (FoldImmediateModifiers(alu.vector_operands[i])) {
               ++folded;
             }
-            const std::uint8_t active_mask =
-                VectorSourceActiveMask(alu.vector_opc, alu.vector_write_mask, i);
+            // Evaluate all 4 output lanes (0xFU) rather than vector_write_mask so pre-mask
+            // `pv.xyzw` results never receive synthetic zeros on unmasked lanes.
+            const std::uint8_t active_mask = VectorSourceActiveMask(alu.vector_opc, 0xFU, i);
             if (!predicated && known.TrySubstitute(alu.vector_operands[i], active_mask)) {
               ++folded;
             }
@@ -510,7 +511,17 @@ void EliminateDeadChannelsInBlock(ShaderBlock& block, LivenessState& live,
         const bool predicated = alu.pred_select == AluPredicateSelect::kEqual ||
                                 alu.pred_select == AluPredicateSelect::kNotEqual;
 
-        // 1. Check scalar half liveness.
+        // VLIW dual-issue bundle semantics: both vector and scalar halves read from pre-bundle
+        // state and commit writes simultaneously to post-bundle state. Evaluate both halves
+        // against the post-bundle liveness snapshot first, then apply kills before gens.
+        std::array<std::uint8_t, max_gpr_count> bundle_kill_gpr{};
+        bool kill_ps = false;
+        bool kill_pv = false;
+        LivenessState bundle_gen{};
+        const bool erase_scalar_ssa = alu.has_scalar;
+        const bool erase_vector_ssa = alu.has_vector;
+
+        // 1. Evaluate scalar half against post-bundle `live`.
         if (alu.has_scalar) {
           const bool ssa_live = live.live_ssa_ids.contains(alu.scalar_ssa_id);
           const bool has_side_effect = IsAluScalarKill(alu.scalar_opc) ||
@@ -530,9 +541,8 @@ void EliminateDeadChannelsInBlock(ShaderBlock& block, LivenessState& live,
               alu.scalar_write_mask = needed_mask;
             }
             if (!predicated) {
-              live.live_gpr[alu.scalar_dst_gpr] = static_cast<std::uint8_t>(
-                  static_cast<std::uint32_t>(live.live_gpr[alu.scalar_dst_gpr]) &
-                  ~static_cast<std::uint32_t>(needed_mask));
+              bundle_kill_gpr[alu.scalar_dst_gpr] =
+                  static_cast<std::uint8_t>(bundle_kill_gpr[alu.scalar_dst_gpr] | needed_mask);
             }
           }
 
@@ -542,16 +552,15 @@ void EliminateDeadChannelsInBlock(ShaderBlock& block, LivenessState& live,
           } else {
             // Scalar op writes ps (killing prior ps unless predicated or retain_prev).
             if (!predicated && alu.scalar_opc != AluScalarOpcode::kRetainPrev) {
-              live.live_ps = false;
+              kill_ps = true;
             }
             for (std::uint32_t i = 0U; i < alu.scalar_operand_count; ++i) {
-              live.MarkOperandRead(alu.scalar_operands[i], 0x1U);
+              bundle_gen.MarkOperandRead(alu.scalar_operands[i], 0x1U);
             }
           }
-          live.live_ssa_ids.erase(alu.scalar_ssa_id);
         }
 
-        // 2. Check vector half liveness.
+        // 2. Evaluate vector half against the same post-bundle `live`.
         if (alu.has_vector) {
           const bool ssa_live = live.live_ssa_ids.contains(alu.vector_ssa_id);
           const bool has_side_effect = IsAluVectorKill(alu.vector_opc) ||
@@ -570,9 +579,8 @@ void EliminateDeadChannelsInBlock(ShaderBlock& block, LivenessState& live,
               alu.vector_write_mask = needed_mask;
             }
             if (!predicated) {
-              live.live_gpr[alu.vector_dst_gpr] = static_cast<std::uint8_t>(
-                  static_cast<std::uint32_t>(live.live_gpr[alu.vector_dst_gpr]) &
-                  ~static_cast<std::uint32_t>(needed_mask));
+              bundle_kill_gpr[alu.vector_dst_gpr] =
+                  static_cast<std::uint8_t>(bundle_kill_gpr[alu.vector_dst_gpr] | needed_mask);
             }
           }
 
@@ -581,15 +589,31 @@ void EliminateDeadChannelsInBlock(ShaderBlock& block, LivenessState& live,
             alu.vector_writes_gpr = false;
           } else {
             if (!predicated) {
-              live.live_pv = false;
+              kill_pv = true;
             }
             for (std::uint32_t i = 0U; i < alu.vector_operand_count; ++i) {
               const std::uint8_t active_mask =
-                  ssa_live ? 0xFU
-                           : VectorSourceActiveMask(alu.vector_opc, alu.vector_write_mask, i);
-              live.MarkOperandRead(alu.vector_operands[i], active_mask);
+                  (ssa_live || live.live_pv)
+                      ? 0xFU
+                      : VectorSourceActiveMask(alu.vector_opc, alu.vector_write_mask, i);
+              bundle_gen.MarkOperandRead(alu.vector_operands[i], active_mask);
             }
           }
+        }
+
+        // 3. Apply simultaneous bundle kills then gens: live_in = (live_out & ~kills) | gens.
+        for (std::uint32_t r = 0U; r < max_gpr_count; ++r) {
+          live.live_gpr[r] =
+              static_cast<std::uint8_t>((static_cast<std::uint32_t>(live.live_gpr[r]) &
+                                         ~static_cast<std::uint32_t>(bundle_kill_gpr[r])) |
+                                        static_cast<std::uint32_t>(bundle_gen.live_gpr[r]));
+        }
+        live.live_ps = (live.live_ps && !kill_ps) || bundle_gen.live_ps;
+        live.live_pv = (live.live_pv && !kill_pv) || bundle_gen.live_pv;
+        if (erase_scalar_ssa) {
+          live.live_ssa_ids.erase(alu.scalar_ssa_id);
+        }
+        if (erase_vector_ssa) {
           live.live_ssa_ids.erase(alu.vector_ssa_id);
         }
 
@@ -675,9 +699,13 @@ void EliminateDeadChannelsInBlock(ShaderBlock& block, LivenessState& live,
           if (tf.src_reg_am) {
             live.live_gpr.fill(0xFU);
           } else if (tf.src_reg < max_gpr_count) {
-            const std::uint32_t dims = (tf.dimension == TextureDimension::k1D)
-                                           ? 1U
-                                           : ((tf.dimension == TextureDimension::k2D) ? 2U : 3U);
+            const bool is_gradient_setter = tf.opcode == FetchOpcode::kSetTextureGradientsH ||
+                                            tf.opcode == FetchOpcode::kSetTextureGradientsV;
+            const std::uint32_t dims =
+                is_gradient_setter ? 3U
+                                   : ((tf.dimension == TextureDimension::k1D)
+                                          ? 1U
+                                          : ((tf.dimension == TextureDimension::k2D) ? 2U : 3U));
             for (std::uint32_t d = 0U; d < dims; ++d) {
               const auto ch = static_cast<std::uint32_t>(tf.src_swizzle[d]);
               if (ch < 4U) {

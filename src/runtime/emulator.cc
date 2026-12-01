@@ -18,6 +18,7 @@
 #include "xello/cpu/ppc/module_info.h"
 #include "xello/gpu/common/graphics_system.h"
 #include "xello/gpu/metal4/display_link.h"
+#include "xello/gpu/metal4/edram_rov.h"
 #include "xello/gpu/metal4/metal4_graphics_system.h"
 #include "xello/gpu/metal4/metalfx_presenter.h"
 #include "xello/gpu/metal4/pipeline_cache.h"
@@ -25,6 +26,7 @@
 #include "xello/hid/gamepad_mapping.h"
 #include "xello/hid/input_system.h"
 #include "xello/hid/mac_input_system.h"
+#include "xello/kernel/content_manager.h"
 #include "xello/kernel/export_resolver.h"
 #include "xello/kernel/hle_abi.h"
 #include "xello/kernel/kernel_state.h"
@@ -223,10 +225,14 @@ bool Emulator::InitializeLocked(const EmulatorConfig& config) {
   patcher_.Clear();
   telemetry_.Reset();
 
-  // Register Phase 8 Tier-2 AOT, Persistent Shader Archive, and MetalFX/VRR/EDR CVars.
+  // Register Phase 8 Tier-2 AOT, Persistent Shader Archive, eDRAM/Readback, MetalFX/VRR/EDR,
+  // and XAM license CVars so per-TitleID profiles can apply cleanly at launch time.
   cpu::aot::RegisterAotCVars();
   gpu::metal4::RegisterShaderCacheCVars();
   gpu::metal4::RegisterMetalFxCVars();
+  gpu::metal4::RegisterEdramModeCVar();
+  gpu::metal4::RegisterReadbackModeCVar();
+  kernel::xam::RegisterXamLicenseMaskCVar();
 
   {
     const gpu::metal4::MetalFxCVarSettings fx_cvars = gpu::metal4::GetMetalFxCVarSettings();
@@ -782,12 +788,20 @@ BootReport Emulator::ExecuteLoadedTitle(kernel::XexModule* primary_module, std::
   RegisterUnresolvedImportStubs();
 
   // 2. Load optional per-TitleID profile (profiles/<TITLE_ID>.toml) and apply matching binary
-  //    patches (*.patch.toml) before entering guest code.
+  //    patches (*.patch.toml) before entering guest code, then re-sync live subsystem settings
+  //    so profile-overridden CVars (`gpu.upscaler`, `gpu.hdr_edr`, `gpu.target_fps`,
+  //    `gpu.frame_interpolation`, `gpu.readback_mode`, `gpu.edram_mode`, `xam.license_mask`,
+  //    `apu.mute`, `hid.rumble`) take effect immediately.
   if (!config_.profiles_dir.empty() && primary_module->title_id() != 0U) {
     const TitleProfileLoadResult prof =
         TitleProfile::LoadForTitle(config_.profiles_dir, primary_module->title_id());
     if (prof.ok) {
       (void)prof.profile.ApplyTo(base::CVarRegistry::Instance());
+      SyncRuntimeCVarsToSubsystems(
+          /*sync_explicit_readback=*/prof.profile.FindCVar("gpu.readback_mode") != nullptr);
+      if (prof.profile.FindCVar("xam.license_mask") != nullptr && kernel_state_ != nullptr) {
+        kernel::xam::GetXamState(*kernel_state_).content_manager().ResetLicenseMaskToCVar();
+      }
       XELLO_LOG_INFO(base::LogCategory::kRuntime, "Applied TitleProfile '{}' ({:08X})",
                      prof.profile.title_name, primary_module->title_id());
     }
@@ -1067,6 +1081,62 @@ std::size_t Emulator::InvalidateGuestCodeRange(std::uint32_t guest_addr, std::ui
     invalidated += a64_backend_->InvalidateGuestRange(guest_addr, size);
   }
   return invalidated;
+}
+
+void Emulator::SyncRuntimeCVarsToSubsystems(bool sync_explicit_readback) {
+  auto& cvars = base::CVarRegistry::Instance();
+  const gpu::metal4::MetalFxCVarSettings fx_cvars = gpu::metal4::GetMetalFxCVarSettings();
+  const gpu::metal4::UpscalerMode upscaler = gpu::metal4::ParseUpscalerMode(fx_cvars.upscaler);
+  const bool frame_interp = fx_cvars.frame_interpolation;
+  const bool hdr_edr = fx_cvars.hdr_edr;
+  const std::uint32_t target_fps =
+      (fx_cvars.target_fps <= 0) ? 0U : static_cast<std::uint32_t>(fx_cvars.target_fps);
+
+  void* attached_layer = nullptr;
+  {
+    std::scoped_lock lock(presentation_mutex_);
+    upscaler_mode_ = upscaler;
+    frame_interpolation_enabled_ = frame_interp;
+    hdr_edr_enabled_ = hdr_edr;
+    target_fps_ = target_fps;
+    attached_layer = attached_metal_layer_;
+  }
+
+  if (auto* metal4 = dynamic_cast<gpu::metal4::Metal4GraphicsSystem*>(graphics_system_.get());
+      metal4 != nullptr) {
+    metal4->SetUpscalerMode(upscaler);
+    metal4->SetFrameInterpolationEnabled(frame_interp);
+    metal4->SetHdrEdrEnabled(hdr_edr);
+    metal4->SetTargetFps(target_fps);
+    if (sync_explicit_readback) {
+      if (const auto rb = cvars.Get<std::string>("gpu.readback_mode"); rb.has_value()) {
+        metal4->SetReadbackMode(gpu::metal4::ParseReadbackMode(*rb));
+      }
+    }
+  } else {
+    gpu::metal4::DisplayLayerConfig cfg{};
+    cfg.request_hdr_edr = hdr_edr;
+    cfg.display_max_edr_headroom = gpu::metal4::QuerySystemMaxEdrHeadroom();
+    const gpu::metal4::ResolvedDisplayLayerConfig resolved =
+        (attached_layer != nullptr)
+            ? gpu::metal4::ConfigureMetalLayerForPresentation(attached_layer, nullptr, cfg)
+            : gpu::metal4::ResolveDisplayLayerConfig(cfg);
+    std::scoped_lock lock(presentation_mutex_);
+    hdr_edr_active_ = resolved.edr_active;
+    max_edr_headroom_ = resolved.effective_max_edr_headroom;
+  }
+
+  if (audio_system_ != nullptr) {
+    if (const auto muted = cvars.Get<bool>("apu.mute"); muted.has_value()) {
+      audio_system_->SetMuted(*muted);
+    }
+  }
+
+  if (auto* mac_hid = dynamic_cast<hid::MacInputSystem*>(input_system_.get()); mac_hid != nullptr) {
+    if (const auto rumble = cvars.Get<bool>("hid.rumble"); rumble.has_value()) {
+      mac_hid->SetRumbleEnabled(*rumble);
+    }
+  }
 }
 
 void Emulator::SetUpscalerMode(gpu::metal4::UpscalerMode mode) {

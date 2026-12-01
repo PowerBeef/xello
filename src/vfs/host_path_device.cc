@@ -26,6 +26,17 @@ namespace {
 
 constexpr std::uint64_t k_host_block_size = 4096ULL;
 constexpr std::string_view k_atomic_temp_marker = ".xello_tmp.";
+#ifdef O_SEARCH
+constexpr unsigned k_dir_search_flag = static_cast<unsigned>(O_SEARCH);
+#else
+constexpr unsigned k_dir_search_flag = static_cast<unsigned>(O_RDONLY);
+#endif
+constexpr unsigned k_dir_rdonly_flag = static_cast<unsigned>(O_RDONLY);
+constexpr unsigned k_dir_open_flags = static_cast<unsigned>(O_DIRECTORY) |
+                                      static_cast<unsigned>(O_NOFOLLOW) |
+                                      static_cast<unsigned>(O_CLOEXEC);
+constexpr unsigned k_dir_root_open_flags =
+    static_cast<unsigned>(O_DIRECTORY) | static_cast<unsigned>(O_CLOEXEC);
 
 class UniqueDir {
  public:
@@ -82,12 +93,6 @@ class UniqueDir {
   return tmp_name;
 }
 
-[[nodiscard]] std::filesystem::path MakeSiblingTempPath(const std::filesystem::path& target_path) {
-  const std::string tmp_name = MakeSiblingTempName(target_path.filename().string());
-  const std::filesystem::path parent = target_path.parent_path();
-  return parent.empty() ? std::filesystem::path(tmp_name) : (parent / tmp_name);
-}
-
 [[nodiscard]] bool CopyFdContents(int src_fd, int dst_fd) noexcept {
   if (src_fd < 0 || dst_fd < 0) {
     return false;
@@ -132,25 +137,6 @@ class UniqueDir {
     if (fd >= 0) {
       if (out_temp_name != nullptr) {
         *out_temp_name = std::move(candidate);
-      }
-      return fd;
-    }
-    if (errno != EEXIST) {
-      return -1;
-    }
-  }
-  return -1;
-}
-
-[[nodiscard]] int OpenSiblingTempFile(const std::filesystem::path& target_path,
-                                      std::filesystem::path* out_temp_path) {
-  for (int attempt = 0; attempt < 32; ++attempt) {
-    std::filesystem::path candidate = MakeSiblingTempPath(target_path);
-    const int fd =
-        ::open(candidate.c_str(), O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0644);
-    if (fd >= 0) {
-      if (out_temp_path != nullptr) {
-        *out_temp_path = std::move(candidate);
       }
       return fd;
     }
@@ -214,37 +200,211 @@ class UniqueDir {
   return PathHasPrefixComponents(canonical_root, actual_path);
 }
 
-[[nodiscard]] bool VerifyPathContainedInRoot(const std::filesystem::path& candidate_path,
-                                             const std::filesystem::path& canonical_root) {
-  if (candidate_path.empty() || canonical_root.empty()) {
-    return false;
+[[nodiscard]] VfsStatus ClassifyOpenAtDirError(int parent_fd, const std::string& comp,
+                                               int err) noexcept {
+  if (err == ELOOP || err == EACCES || err == EPERM) {
+    return VfsStatus::kAccessDenied;
   }
-  std::error_code ec;
-  const std::filesystem::path resolved = std::filesystem::canonical(candidate_path, ec);
-  if (ec) {
-    return false;
+  if (err == ENOTDIR) {
+    struct stat st{};
+    if (parent_fd >= 0 && ::fstatat(parent_fd, comp.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0 &&
+        S_ISLNK(st.st_mode)) {
+      return VfsStatus::kAccessDenied;
+    }
+    return VfsStatus::kNotADirectory;
   }
-  return PathHasPrefixComponents(canonical_root, resolved);
+  if (err == ENOENT) {
+    return VfsStatus::kNotFound;
+  }
+  return VfsStatus::kIoError;
 }
 
-[[nodiscard]] bool OpenDirFdRelative(const HostPathDevice* device,
+// On macOS, /tmp -> private/tmp, /var -> private/var, and /etc -> private/etc are immutable root
+// system symlinks. When traversing an absolute host path that continues beneath one of these three
+// canonical system prefixes, step strictly through /private/<comp> with O_NOFOLLOW | O_DIRECTORY.
+[[nodiscard]] bool TryStepMacOsPrivateRootSymlink(int root_dir_fd, std::string_view comp,
+                                                  detail::UniqueFd* out_fd) {
+  if (comp != "tmp" && comp != "var" && comp != "etc") {
+    return false;
+  }
+  const std::string comp_str(comp);
+  struct stat st{};
+  if (::fstatat(root_dir_fd, comp_str.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0 ||
+      !S_ISLNK(st.st_mode)) {
+    return false;
+  }
+  std::array<char, 64> link_buf{};
+  const ssize_t link_len =
+      ::readlinkat(root_dir_fd, comp_str.c_str(), link_buf.data(), link_buf.size() - 1U);
+  if (link_len <= 0) {
+    return false;
+  }
+  const std::string_view target(link_buf.data(), static_cast<std::size_t>(link_len));
+  const std::string expected_target = "private/" + comp_str;
+  if (target != expected_target) {
+    return false;
+  }
+
+  detail::UniqueFd priv_fd(
+      ::openat(root_dir_fd, "private", static_cast<int>(k_dir_search_flag | k_dir_open_flags)));
+  if (!priv_fd) {
+    return false;
+  }
+  struct stat priv_st{};
+  if (::fstat(priv_fd.get(), &priv_st) != 0 || !S_ISDIR(priv_st.st_mode)) {
+    return false;
+  }
+
+  detail::UniqueFd target_fd(::openat(priv_fd.get(), comp_str.c_str(),
+                                      static_cast<int>(k_dir_search_flag | k_dir_open_flags)));
+  if (!target_fd) {
+    return false;
+  }
+  struct stat target_st{};
+  if (::fstat(target_fd.get(), &target_st) != 0 || !S_ISDIR(target_st.st_mode)) {
+    return false;
+  }
+  *out_fd = std::move(target_fd);
+  return true;
+}
+
+[[nodiscard]] bool OpenHostDirFdNoFollow(const std::filesystem::path& dir_path, bool create_missing,
+                                         detail::UniqueFd* out_dir_fd, VfsStatus* out_status) {
+  if (out_dir_fd != nullptr) {
+    out_dir_fd->Reset();
+  }
+  const std::string raw = dir_path.string();
+  if (raw.empty()) {
+    detail::UniqueFd dot_fd(::open(".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    if (!dot_fd) {
+      if (out_status != nullptr) {
+        *out_status = VfsStatus::kIoError;
+      }
+      return false;
+    }
+    struct stat st{};
+    if (::fstat(dot_fd.get(), &st) != 0 || !S_ISDIR(st.st_mode)) {
+      if (out_status != nullptr) {
+        *out_status = VfsStatus::kNotADirectory;
+      }
+      return false;
+    }
+    if (out_dir_fd != nullptr) {
+      *out_dir_fd = std::move(dot_fd);
+    }
+    if (out_status != nullptr) {
+      *out_status = VfsStatus::kSuccess;
+    }
+    return true;
+  }
+
+  const bool is_absolute = raw.front() == '/';
+  std::vector<std::string_view> components;
+  std::size_t pos = 0U;
+  while (pos < raw.size()) {
+    while (pos < raw.size() && raw[pos] == '/') {
+      ++pos;
+    }
+    if (pos >= raw.size()) {
+      break;
+    }
+    const std::size_t start = pos;
+    while (pos < raw.size() && raw[pos] != '/') {
+      ++pos;
+    }
+    const std::string_view comp(raw.data() + start, pos - start);
+    if (comp == ".") {
+      continue;
+    }
+    if (comp == "..") {
+      if (out_status != nullptr) {
+        *out_status = VfsStatus::kAccessDenied;
+      }
+      return false;
+    }
+    components.push_back(comp);
+  }
+
+  const unsigned base_mode = components.empty() ? k_dir_rdonly_flag : k_dir_search_flag;
+  const unsigned base_flags = base_mode | (is_absolute ? k_dir_root_open_flags : k_dir_open_flags);
+  detail::UniqueFd owned_fd(::open(is_absolute ? "/" : ".", static_cast<int>(base_flags)));
+  if (!owned_fd) {
+    if (out_status != nullptr) {
+      *out_status = (errno == ELOOP || errno == EACCES || errno == EPERM) ? VfsStatus::kAccessDenied
+                                                                          : VfsStatus::kIoError;
+    }
+    return false;
+  }
+
+  for (std::size_t i = 0U; i < components.size(); ++i) {
+    const std::string_view comp = components[i];
+    const bool is_final = (i + 1U == components.size());
+    if (is_absolute && i == 0U && !is_final) {
+      detail::UniqueFd macos_step;
+      if (TryStepMacOsPrivateRootSymlink(owned_fd.get(), comp, &macos_step)) {
+        owned_fd = std::move(macos_step);
+        continue;
+      }
+    }
+
+    const int step_flags =
+        static_cast<int>((is_final ? k_dir_rdonly_flag : k_dir_search_flag) | k_dir_open_flags);
+    const std::string comp_str(comp);
+    int next_fd = ::openat(owned_fd.get(), comp_str.c_str(), step_flags);
+    if (next_fd < 0 && create_missing && errno == ENOENT) {
+      if (::mkdirat(owned_fd.get(), comp_str.c_str(), 0755) == 0 || errno == EEXIST) {
+        next_fd = ::openat(owned_fd.get(), comp_str.c_str(), step_flags);
+      }
+    }
+    if (next_fd < 0) {
+      if (out_status != nullptr) {
+        *out_status = ClassifyOpenAtDirError(owned_fd.get(), comp_str, errno);
+      }
+      return false;
+    }
+
+    detail::UniqueFd candidate(next_fd);
+    struct stat st{};
+    if (::fstat(candidate.get(), &st) != 0 || !S_ISDIR(st.st_mode)) {
+      if (out_status != nullptr) {
+        *out_status = VfsStatus::kAccessDenied;
+      }
+      return false;
+    }
+    owned_fd = std::move(candidate);
+  }
+
+  if (out_dir_fd != nullptr) {
+    *out_dir_fd = std::move(owned_fd);
+  }
+  if (out_status != nullptr) {
+    *out_status = VfsStatus::kSuccess;
+  }
+  return true;
+}
+
+[[nodiscard]] bool OpenDirFdRelative(int root_fd, const std::filesystem::path& canonical_root,
                                      std::span<const std::string_view> components,
                                      detail::UniqueFd* out_dir_fd, VfsStatus* out_status) {
   if (out_dir_fd != nullptr) {
     out_dir_fd->Reset();
   }
-  if (device == nullptr || device->root_fd() < 0 || device->canonical_root().empty()) {
+  if (root_fd < 0) {
     if (out_status != nullptr) {
       *out_status = VfsStatus::kNotMounted;
     }
     return false;
   }
 
+  const auto check_contained = [&canonical_root](int fd) -> bool {
+    return canonical_root.empty() || VerifyFdContainedInRoot(fd, canonical_root);
+  };
+
   if (components.empty()) {
-    // Open "." relative to the pinned root_fd_ to get an independent open file description
-    // (fresh directory offset, safe for concurrent readdir without sharing root_fd_'s offset).
+    // Open "." relative to the pinned root_fd to get an independent open file description
+    // (fresh directory offset, safe for concurrent readdir without sharing root_fd's offset).
     const int independent_fd =
-        ::openat(device->root_fd(), ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        ::openat(root_fd, ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (independent_fd < 0) {
       if (out_status != nullptr) {
         *out_status = VfsStatus::kIoError;
@@ -252,7 +412,9 @@ class UniqueDir {
       return false;
     }
     detail::UniqueFd root_open(independent_fd);
-    if (!VerifyFdContainedInRoot(root_open.get(), device->canonical_root())) {
+    struct stat st{};
+    if (::fstat(root_open.get(), &st) != 0 || !S_ISDIR(st.st_mode) ||
+        !check_contained(root_open.get())) {
       if (out_status != nullptr) {
         *out_status = VfsStatus::kAccessDenied;
       }
@@ -267,7 +429,7 @@ class UniqueDir {
     return true;
   }
 
-  int cur_fd = device->root_fd();
+  int cur_fd = root_fd;
   detail::UniqueFd owned_fd;
   for (const std::string_view comp : components) {
     if (!IsValidHostEntryName(comp)) {
@@ -281,22 +443,14 @@ class UniqueDir {
         ::openat(cur_fd, comp_str.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (next_fd < 0) {
       if (out_status != nullptr) {
-        if (errno == ELOOP || errno == EACCES || errno == EPERM) {
-          *out_status = VfsStatus::kAccessDenied;
-        } else if (errno == ENOENT) {
-          *out_status = VfsStatus::kNotFound;
-        } else if (errno == ENOTDIR) {
-          *out_status = VfsStatus::kNotADirectory;
-        } else {
-          *out_status = VfsStatus::kIoError;
-        }
+        *out_status = ClassifyOpenAtDirError(cur_fd, comp_str, errno);
       }
       return false;
     }
     detail::UniqueFd candidate(next_fd);
     struct stat st{};
     if (::fstat(candidate.get(), &st) != 0 || !S_ISDIR(st.st_mode) ||
-        !VerifyFdContainedInRoot(candidate.get(), device->canonical_root())) {
+        !check_contained(candidate.get())) {
       if (out_status != nullptr) {
         *out_status = VfsStatus::kAccessDenied;
       }
@@ -315,13 +469,30 @@ class UniqueDir {
   return true;
 }
 
+[[nodiscard]] bool OpenDirFdRelative(const HostPathDevice* device,
+                                     std::span<const std::string_view> components,
+                                     detail::UniqueFd* out_dir_fd, VfsStatus* out_status) {
+  if (device == nullptr || device->root_fd() < 0 || device->canonical_root().empty()) {
+    if (out_dir_fd != nullptr) {
+      out_dir_fd->Reset();
+    }
+    if (out_status != nullptr) {
+      *out_status = VfsStatus::kNotMounted;
+    }
+    return false;
+  }
+  return OpenDirFdRelative(device->root_fd(), device->canonical_root(), components, out_dir_fd,
+                           out_status);
+}
+
 class HostPathEntry;
 
 class HostPathFile final : public VfsFile {
  public:
   HostPathFile(std::shared_ptr<VfsDevice> device_owner,
                std::shared_ptr<HostPathEntry> host_entry_owner, HostPathDevice* host_device,
-               HostPathEntry* host_entry, int fd, VfsFileAccess access, bool atomic_mode) noexcept;
+               HostPathEntry* host_entry, int fd, std::uint64_t fd_generation, VfsFileAccess access,
+               bool atomic_mode) noexcept;
 
   ~HostPathFile() override { Close(); }
 
@@ -335,42 +506,91 @@ class HostPathFile final : public VfsFile {
   void Close() noexcept override;
 
  private:
-  [[nodiscard]] VfsStatus EnsureAtomicStagingLocked();
-  [[nodiscard]] VfsStatus CommitAtomicLocked(bool reopen_after_commit);
+  [[nodiscard]] VfsStatus RefreshFdIfStaleLocked();
   [[nodiscard]] int OpenTargetFdLocked(int parent_fd, const std::string& leaf_name) const;
-  void UnlinkStagingBestEffortLocked() noexcept;
-  void SyncEntryFromFdLocked() noexcept;
-  void SyncEntryFromParentLocked(int parent_fd, const std::string& leaf_name) noexcept;
 
-  mutable std::mutex io_mutex_;
   std::shared_ptr<HostPathEntry> host_entry_owner_;
   HostPathDevice* host_device_ = nullptr;
   HostPathEntry* host_entry_ = nullptr;
   int fd_ = -1;
+  std::uint64_t fd_generation_ = 0U;
   bool atomic_mode_ = false;
-  bool using_staging_ = false;
-  bool dirty_ = false;
-  std::string staging_name_;
+  bool handle_registered_ = false;
+  bool has_uncommitted_write_ = false;
+  std::uint64_t dirty_generation_ = 0U;
 };
 
 class HostPathEntry final : public VfsEntry {
  public:
+  using VfsEntry::GetChild;
+  using VfsEntry::GetChildShared;
+
   HostPathEntry(HostPathDevice* device, VfsEntry* parent, std::string path,
                 std::filesystem::path host_path, VfsAttributes attributes, std::uint64_t size,
                 VfsTimestamps timestamps)
-      : VfsEntry(device, parent, std::move(path)),
-        host_device_(device),
-        host_path_(std::move(host_path)) {
+      : VfsEntry(device, parent, std::move(path)), host_path_(std::move(host_path)) {
     set_attributes(attributes);
     set_size(size);
     set_allocation_size((size + k_host_block_size - 1ULL) & ~(k_host_block_size - 1ULL));
     set_timestamps(timestamps);
   }
 
+  ~HostPathEntry() override {
+    try {
+      std::scoped_lock lock(io_mutex_);
+      if (staging_fd_ >= 0) {
+        ::close(staging_fd_);
+        staging_fd_ = -1;
+      }
+      if (!staging_name_.empty()) {
+        if (const LockedVfsDevice dev_lock = LockDevice()) {
+          UnlinkStagingBestEffortLocked(static_cast<const HostPathDevice*>(dev_lock.raw));
+        } else {
+          staging_name_.clear();
+        }
+      }
+      staging_dirty_ = false;
+    } catch (...) {
+      if (staging_fd_ >= 0) {
+        ::close(staging_fd_);
+        staging_fd_ = -1;
+      }
+      staging_name_.clear();
+      staging_dirty_ = false;
+    }
+  }
+
   [[nodiscard]] const std::filesystem::path& host_path() const noexcept { return host_path_; }
   [[nodiscard]] bool is_deleted() const noexcept {
     return deleted_.load(std::memory_order_acquire);
   }
+
+  [[nodiscard]] std::mutex& io_mutex() const noexcept { return io_mutex_; }
+  [[nodiscard]] int staging_fd() const noexcept { return staging_fd_; }
+  [[nodiscard]] bool staging_dirty() const noexcept { return staging_dirty_; }
+  [[nodiscard]] std::uint64_t commit_generation() const noexcept { return commit_generation_; }
+  [[nodiscard]] std::size_t active_open_handles() const noexcept { return active_open_handles_; }
+  [[nodiscard]] std::size_t active_writable_handles() const noexcept {
+    return active_writable_handles_;
+  }
+
+  void RegisterOpenHandleLocked(bool writable) noexcept {
+    ++active_open_handles_;
+    if (writable) {
+      ++active_writable_handles_;
+    }
+  }
+
+  void UnregisterOpenHandleLocked(bool writable) noexcept {
+    if (active_open_handles_ > 0U) {
+      --active_open_handles_;
+    }
+    if (writable && active_writable_handles_ > 0U) {
+      --active_writable_handles_;
+    }
+  }
+
+  void MarkStagingDirtyLocked() noexcept { staging_dirty_ = true; }
 
   void RefreshMetadataFromStat(const struct stat& st) noexcept {
     if (!is_directory()) {
@@ -381,9 +601,315 @@ class HostPathEntry final : public VfsEntry {
     set_timestamps(StatToTimestamps(st));
   }
 
+  void SyncFromFdLocked(int fd) noexcept {
+    if (fd < 0) {
+      return;
+    }
+    struct stat st{};
+    if (::fstat(fd, &st) == 0) {
+      RefreshMetadataFromStat(st);
+    }
+  }
+
+  void SyncFromParentLocked(int parent_fd, const std::string& leaf_name) noexcept {
+    if (parent_fd < 0 || !IsValidHostEntryName(leaf_name)) {
+      return;
+    }
+    struct stat st{};
+    if (::fstatat(parent_fd, leaf_name.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0 &&
+        !S_ISLNK(st.st_mode)) {
+      RefreshMetadataFromStat(st);
+    }
+  }
+
+  void UnlinkStagingBestEffortLocked(const HostPathDevice* host_dev) noexcept {
+    if (staging_name_.empty() || host_dev == nullptr) {
+      staging_name_.clear();
+      return;
+    }
+    try {
+      const std::vector<std::string_view> parts = detail::SplitPathComponents(path());
+      if (!parts.empty()) {
+        detail::UniqueFd parent_fd;
+        VfsStatus status = VfsStatus::kSuccess;
+        const std::span<const std::string_view> parent_parts(parts.data(), parts.size() - 1U);
+        if (OpenDirFdRelative(host_dev, parent_parts, &parent_fd, &status)) {
+          (void)::unlinkat(parent_fd.get(), staging_name_.c_str(), 0);
+        }
+      }
+    } catch (...) {
+      staging_name_.clear();
+      return;
+    }
+    staging_name_.clear();
+  }
+
+  void DiscardStagingLocked(const HostPathDevice* host_dev) noexcept {
+    if (staging_fd_ >= 0) {
+      ::close(staging_fd_);
+      staging_fd_ = -1;
+    }
+    if (!staging_name_.empty()) {
+      UnlinkStagingBestEffortLocked(host_dev);
+    }
+    staging_dirty_ = false;
+  }
+
+  // Ensures a single shared sibling temp staging file exists on this HostPathEntry so multiple
+  // simultaneous writable HostPathFile handles merge writes into the same staging inode.
+  [[nodiscard]] VfsStatus EnsureAtomicStagingLocked(const HostPathDevice* host_dev) {
+    if (staging_fd_ >= 0) {
+      return VfsStatus::kSuccess;
+    }
+    if (host_dev == nullptr) {
+      return VfsStatus::kNotMounted;
+    }
+    if (is_deleted()) {
+      return VfsStatus::kSuccess;
+    }
+
+    const std::vector<std::string_view> parts = detail::SplitPathComponents(path());
+    if (parts.empty()) {
+      return VfsStatus::kInvalidPath;
+    }
+    const std::string leaf_name(parts.back());
+    if (!IsValidHostEntryName(leaf_name)) {
+      return VfsStatus::kInvalidPath;
+    }
+
+    detail::UniqueFd parent_fd;
+    VfsStatus dir_status = VfsStatus::kSuccess;
+    const std::span<const std::string_view> parent_parts(parts.data(), parts.size() - 1U);
+    if (!OpenDirFdRelative(host_dev, parent_parts, &parent_fd, &dir_status)) {
+      return dir_status;
+    }
+
+    std::string temp_name;
+    const int new_staging_fd = OpenSiblingTempFileAt(parent_fd.get(), leaf_name, &temp_name);
+    if (new_staging_fd < 0) {
+      return VfsStatus::kIoError;
+    }
+
+    // Always seed the shared staging file from the latest committed on-disk target opened strictly
+    // relative to parent_fd with O_NOFOLLOW so stale handle FDs can never overwrite newer commits.
+    bool copied = false;
+    const int src_fd =
+        ::openat(parent_fd.get(), leaf_name.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (src_fd >= 0) {
+      struct stat src_st{};
+      copied = (::fstat(src_fd, &src_st) == 0 && S_ISREG(src_st.st_mode) &&
+                VerifyFdContainedInRoot(src_fd, host_dev->canonical_root()) &&
+                CopyFdContents(src_fd, new_staging_fd));
+      ::close(src_fd);
+    } else if (errno == ENOENT) {
+      copied = true;
+    } else {
+      const int err = errno;
+      ::close(new_staging_fd);
+      (void)::unlinkat(parent_fd.get(), temp_name.c_str(), 0);
+      return (err == ELOOP || err == EACCES || err == EPERM) ? VfsStatus::kAccessDenied
+                                                             : VfsStatus::kIoError;
+    }
+
+    if (!copied) {
+      ::close(new_staging_fd);
+      (void)::unlinkat(parent_fd.get(), temp_name.c_str(), 0);
+      return VfsStatus::kIoError;
+    }
+
+    staging_fd_ = new_staging_fd;
+    staging_name_ = std::move(temp_name);
+    staging_dirty_ = false;
+    return VfsStatus::kSuccess;
+  }
+
+  // Atomically commits this entry's shared staging file:
+  //   fsync(staging_fd) -> close -> renameat(parent_fd) -> fsync(parent_fd).
+  [[nodiscard]] VfsStatus CommitStagedAtomicLocked(const HostPathDevice* host_dev) {
+    if (staging_fd_ < 0) {
+      return VfsStatus::kSuccess;
+    }
+    if (host_dev == nullptr) {
+      return VfsStatus::kNotMounted;
+    }
+    if (is_deleted()) {
+      staging_dirty_ = false;
+      if (active_open_handles_ == 0U) {
+        ::close(staging_fd_);
+        staging_fd_ = -1;
+      }
+      return VfsStatus::kSuccess;
+    }
+
+    const std::vector<std::string_view> parts = detail::SplitPathComponents(path());
+    if (parts.empty()) {
+      return VfsStatus::kInvalidPath;
+    }
+    const std::string leaf_name(parts.back());
+    if (!IsValidHostEntryName(leaf_name)) {
+      return VfsStatus::kInvalidPath;
+    }
+
+    detail::UniqueFd parent_fd;
+    VfsStatus dir_status = VfsStatus::kSuccess;
+    const std::span<const std::string_view> parent_parts(parts.data(), parts.size() - 1U);
+    if (!OpenDirFdRelative(host_dev, parent_parts, &parent_fd, &dir_status)) {
+      return dir_status;
+    }
+
+    if (!staging_dirty_) {
+      if (active_writable_handles_ == 0U) {
+        ::close(staging_fd_);
+        staging_fd_ = -1;
+        if (!staging_name_.empty()) {
+          (void)::unlinkat(parent_fd.get(), staging_name_.c_str(), 0);
+          staging_name_.clear();
+        }
+      }
+      return VfsStatus::kSuccess;
+    }
+
+    if (!FsyncFdLoop(staging_fd_)) {
+      return VfsStatus::kIoError;
+    }
+    if (::close(staging_fd_) != 0) {
+      staging_fd_ = -1;
+      if (!staging_name_.empty()) {
+        (void)::unlinkat(parent_fd.get(), staging_name_.c_str(), 0);
+        staging_name_.clear();
+      }
+      staging_dirty_ = false;
+      return VfsStatus::kIoError;
+    }
+    staging_fd_ = -1;
+
+    // Never replace a symlink at the target location.
+    struct stat target_st{};
+    if (::fstatat(parent_fd.get(), leaf_name.c_str(), &target_st, AT_SYMLINK_NOFOLLOW) == 0 &&
+        S_ISLNK(target_st.st_mode)) {
+      if (!staging_name_.empty()) {
+        (void)::unlinkat(parent_fd.get(), staging_name_.c_str(), 0);
+        staging_name_.clear();
+      }
+      staging_dirty_ = false;
+      return VfsStatus::kAccessDenied;
+    }
+
+    if (::renameat(parent_fd.get(), staging_name_.c_str(), parent_fd.get(), leaf_name.c_str()) !=
+        0) {
+      if (!staging_name_.empty()) {
+        (void)::unlinkat(parent_fd.get(), staging_name_.c_str(), 0);
+        staging_name_.clear();
+      }
+      staging_dirty_ = false;
+      return VfsStatus::kIoError;
+    }
+
+    staging_name_.clear();
+    staging_dirty_ = false;
+    ++commit_generation_;
+
+    const VfsStatus dir_sync =
+        FsyncFdLoop(parent_fd.get()) ? VfsStatus::kSuccess : VfsStatus::kIoError;
+    SyncFromParentLocked(parent_fd.get(), leaf_name);
+    return dir_sync;
+  }
+
+  // Non-staged explicit CommitAtomic() snapshot:
+  //   fsync(handle_fd) -> copy to sibling temp -> fsync -> close -> renameat -> fsync(parent_fd).
+  [[nodiscard]] VfsStatus CommitDirectSnapshotAtomicLocked(const HostPathDevice* host_dev,
+                                                           int handle_fd) {
+    if (host_dev == nullptr) {
+      return VfsStatus::kNotMounted;
+    }
+    if (handle_fd < 0) {
+      return VfsStatus::kClosed;
+    }
+    if (!FsyncFdLoop(handle_fd)) {
+      return VfsStatus::kIoError;
+    }
+    if (is_deleted()) {
+      SyncFromFdLocked(handle_fd);
+      return VfsStatus::kSuccess;
+    }
+
+    const std::vector<std::string_view> parts = detail::SplitPathComponents(path());
+    if (parts.empty()) {
+      return VfsStatus::kInvalidPath;
+    }
+    const std::string leaf_name(parts.back());
+    if (!IsValidHostEntryName(leaf_name)) {
+      return VfsStatus::kInvalidPath;
+    }
+
+    detail::UniqueFd parent_fd;
+    VfsStatus dir_status = VfsStatus::kSuccess;
+    const std::span<const std::string_view> parent_parts(parts.data(), parts.size() - 1U);
+    if (!OpenDirFdRelative(host_dev, parent_parts, &parent_fd, &dir_status)) {
+      return dir_status;
+    }
+
+    struct stat target_st{};
+    if (::fstatat(parent_fd.get(), leaf_name.c_str(), &target_st, AT_SYMLINK_NOFOLLOW) == 0 &&
+        S_ISLNK(target_st.st_mode)) {
+      return VfsStatus::kAccessDenied;
+    }
+
+    std::string temp_name;
+    const int tmp_fd = OpenSiblingTempFileAt(parent_fd.get(), leaf_name, &temp_name);
+    if (tmp_fd < 0) {
+      return VfsStatus::kIoError;
+    }
+
+    const int src_fd =
+        ::openat(parent_fd.get(), leaf_name.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    bool copied = false;
+    if (src_fd >= 0) {
+      struct stat src_st{};
+      copied = (::fstat(src_fd, &src_st) == 0 && S_ISREG(src_st.st_mode) &&
+                VerifyFdContainedInRoot(src_fd, host_dev->canonical_root()) &&
+                CopyFdContents(src_fd, tmp_fd));
+      ::close(src_fd);
+    }
+    if (!copied || !FsyncFdLoop(tmp_fd)) {
+      ::close(tmp_fd);
+      (void)::unlinkat(parent_fd.get(), temp_name.c_str(), 0);
+      return VfsStatus::kIoError;
+    }
+    if (::close(tmp_fd) != 0) {
+      (void)::unlinkat(parent_fd.get(), temp_name.c_str(), 0);
+      return VfsStatus::kIoError;
+    }
+
+    if (::fstatat(parent_fd.get(), leaf_name.c_str(), &target_st, AT_SYMLINK_NOFOLLOW) == 0 &&
+        S_ISLNK(target_st.st_mode)) {
+      (void)::unlinkat(parent_fd.get(), temp_name.c_str(), 0);
+      return VfsStatus::kAccessDenied;
+    }
+
+    if (::renameat(parent_fd.get(), temp_name.c_str(), parent_fd.get(), leaf_name.c_str()) != 0) {
+      (void)::unlinkat(parent_fd.get(), temp_name.c_str(), 0);
+      return VfsStatus::kIoError;
+    }
+
+    ++commit_generation_;
+    const VfsStatus dir_sync =
+        FsyncFdLoop(parent_fd.get()) ? VfsStatus::kSuccess : VfsStatus::kIoError;
+    SyncFromParentLocked(parent_fd.get(), leaf_name);
+    return dir_sync;
+  }
+
   void PopulateRecursive(int dir_fd, std::size_t depth = 0U) {
     constexpr std::size_t k_max_depth = 64U;
-    if (!is_directory() || depth > k_max_depth || dir_fd < 0 || host_device_ == nullptr) {
+    if (!is_directory() || depth > k_max_depth || dir_fd < 0) {
+      return;
+    }
+    const LockedVfsDevice dev_lock = LockDevice();
+    if (!dev_lock) {
+      return;
+    }
+    auto* host_dev = static_cast<HostPathDevice*>(dev_lock.raw);
+    if (!VerifyFdContainedInRoot(dir_fd, host_dev->canonical_root())) {
       return;
     }
 
@@ -426,12 +952,8 @@ class HostPathEntry final : public VfsEntry {
         }
 
         const std::filesystem::path child_host = host_path_ / std::string(child_name);
-        if (!VerifyPathContainedInRoot(child_host, host_device_->canonical_root())) {
-          continue;
-        }
-
         VfsAttributes attrs = is_dir ? VfsAttributes::kDirectory : VfsAttributes::kNormal;
-        if (host_device_->IsReadOnly()) {
+        if (host_dev->IsReadOnly()) {
           attrs |= VfsAttributes::kReadOnly;
         }
         const std::uint64_t file_size =
@@ -439,8 +961,8 @@ class HostPathEntry final : public VfsEntry {
 
         std::string child_vfs_path = detail::JoinRelativePath(path(), child_name);
         auto child =
-            std::make_shared<HostPathEntry>(host_device_, this, std::move(child_vfs_path),
-                                            child_host, attrs, file_size, StatToTimestamps(st));
+            std::make_shared<HostPathEntry>(host_dev, this, std::move(child_vfs_path), child_host,
+                                            attrs, file_size, StatToTimestamps(st));
         bool inserted = false;
         std::shared_ptr<VfsEntry> stored = AddChildIfMissing(child, &inserted);
         if (is_dir && inserted && stored != nullptr) {
@@ -461,7 +983,7 @@ class HostPathEntry final : public VfsEntry {
       detail::UniqueFd owned_sub_fd(sub_fd);
       struct stat sub_st{};
       if (::fstat(owned_sub_fd.get(), &sub_st) != 0 || !S_ISDIR(sub_st.st_mode) ||
-          !VerifyFdContainedInRoot(owned_sub_fd.get(), host_device_->canonical_root())) {
+          !VerifyFdContainedInRoot(owned_sub_fd.get(), host_dev->canonical_root())) {
         continue;
       }
       sub.entry->PopulateRecursive(owned_sub_fd.get(), depth + 1U);
@@ -472,17 +994,21 @@ class HostPathEntry final : public VfsEntry {
     if (std::shared_ptr<VfsEntry> existing = VfsEntry::GetChildShared(name)) {
       return existing;
     }
-    if (!is_directory() || !IsValidHostEntryName(name) || IsAtomicTempFileName(name) ||
-        host_device_ == nullptr) {
+    if (!is_directory() || !IsValidHostEntryName(name) || IsAtomicTempFileName(name)) {
       return nullptr;
     }
+    const LockedVfsDevice dev_lock = LockDevice();
+    if (!dev_lock) {
+      return nullptr;
+    }
+    auto* host_dev = static_cast<HostPathDevice*>(dev_lock.raw);
 
     // Check host directory on disk via pinned root FD + O_NOFOLLOW in case files were added
     // externally after mount.
     const std::vector<std::string_view> dir_parts = detail::SplitPathComponents(path());
     detail::UniqueFd dir_fd;
     VfsStatus dir_status = VfsStatus::kSuccess;
-    if (!OpenDirFdRelative(host_device_, dir_parts, &dir_fd, &dir_status)) {
+    if (!OpenDirFdRelative(host_dev, dir_parts, &dir_fd, &dir_status)) {
       return nullptr;
     }
 
@@ -539,23 +1065,23 @@ class HostPathEntry final : public VfsEntry {
       sub_dir_fd.Reset(raw_sub);
       struct stat sub_st{};
       if (::fstat(sub_dir_fd.get(), &sub_st) != 0 || !S_ISDIR(sub_st.st_mode) ||
-          !VerifyFdContainedInRoot(sub_dir_fd.get(), host_device_->canonical_root())) {
+          !VerifyFdContainedInRoot(sub_dir_fd.get(), host_dev->canonical_root())) {
         return nullptr;
       }
       matched_st = sub_st;
-    } else if (!VerifyPathContainedInRoot(child_host, host_device_->canonical_root())) {
+    } else if (!VerifyFdContainedInRoot(dir_fd.get(), host_dev->canonical_root())) {
       return nullptr;
     }
 
     VfsAttributes attrs = is_dir ? VfsAttributes::kDirectory : VfsAttributes::kNormal;
-    if (host_device_->IsReadOnly()) {
+    if (host_dev->IsReadOnly()) {
       attrs |= VfsAttributes::kReadOnly;
     }
     const std::uint64_t file_size =
         is_dir ? 0ULL : static_cast<std::uint64_t>(std::max<off_t>(0, matched_st.st_size));
     std::string child_vfs_path = detail::JoinRelativePath(path(), matched_name);
     auto child =
-        std::make_shared<HostPathEntry>(host_device_, this, std::move(child_vfs_path), child_host,
+        std::make_shared<HostPathEntry>(host_dev, this, std::move(child_vfs_path), child_host,
                                         attrs, file_size, StatToTimestamps(matched_st));
     bool inserted = false;
     std::shared_ptr<VfsEntry> stored = AddChildIfMissing(child, &inserted);
@@ -574,11 +1100,16 @@ class HostPathEntry final : public VfsEntry {
     if (is_directory()) {
       return VfsStatus::kIsADirectory;
     }
-    if (host_device_ == nullptr) {
+    const LockedVfsDevice dev_lock = LockDevice();
+    if (!dev_lock) {
       return VfsStatus::kNotMounted;
     }
-    if (HasWriteAccess(access) && (host_device_->IsReadOnly() || is_read_only())) {
+    auto* host_dev = static_cast<HostPathDevice*>(dev_lock.raw);
+    if (HasWriteAccess(access) && (host_dev->IsReadOnly() || is_read_only())) {
       return VfsStatus::kReadOnly;
+    }
+    if (is_deleted()) {
+      return VfsStatus::kNotFound;
     }
 
     const std::vector<std::string_view> parts = detail::SplitPathComponents(path());
@@ -590,10 +1121,15 @@ class HostPathEntry final : public VfsEntry {
       return VfsStatus::kInvalidPath;
     }
 
+    std::scoped_lock io_lock(io_mutex_);
+    if (is_deleted()) {
+      return VfsStatus::kNotFound;
+    }
+
     detail::UniqueFd parent_fd;
     VfsStatus dir_status = VfsStatus::kSuccess;
     const std::span<const std::string_view> parent_parts(parts.data(), parts.size() - 1U);
-    if (!OpenDirFdRelative(host_device_, parent_parts, &parent_fd, &dir_status)) {
+    if (!OpenDirFdRelative(host_dev, parent_parts, &parent_fd, &dir_status)) {
       return dir_status;
     }
 
@@ -609,6 +1145,9 @@ class HostPathEntry final : public VfsEntry {
       if (errno == ELOOP || errno == EACCES || errno == EPERM) {
         return VfsStatus::kAccessDenied;
       }
+      if (errno == ENOENT) {
+        return VfsStatus::kNotFound;
+      }
       return VfsStatus::kIoError;
     }
     detail::UniqueFd fd(raw_fd);
@@ -620,34 +1159,42 @@ class HostPathEntry final : public VfsEntry {
     if (!S_ISREG(st.st_mode)) {
       return S_ISDIR(st.st_mode) ? VfsStatus::kIsADirectory : VfsStatus::kAccessDenied;
     }
-    if (!VerifyFdContainedInRoot(fd.get(), host_device_->canonical_root())) {
+    if (!VerifyFdContainedInRoot(fd.get(), host_dev->canonical_root())) {
       return VfsStatus::kAccessDenied;
     }
-    RefreshMetadataFromStat(st);
+    if (staging_fd_ >= 0) {
+      SyncFromFdLocked(staging_fd_);
+    } else {
+      RefreshMetadataFromStat(st);
+    }
 
     if (out_file != nullptr) {
-      std::shared_ptr<VfsDevice> dev_owner = host_device_->shared_self();
       std::shared_ptr<HostPathEntry> entry_owner =
           std::static_pointer_cast<HostPathEntry>(shared_self());
-      *out_file =
-          std::make_unique<HostPathFile>(std::move(dev_owner), std::move(entry_owner), host_device_,
-                                         this, fd.Release(), access, host_device_->atomic_writes());
+      auto file = std::make_unique<HostPathFile>(dev_lock.owner, std::move(entry_owner), host_dev,
+                                                 this, fd.get(), commit_generation_, access,
+                                                 host_dev->atomic_writes());
+      (void)fd.Release();
+      RegisterOpenHandleLocked(HasWriteAccess(access));
+      *out_file = std::move(file);
     }
     return VfsStatus::kSuccess;
   }
 
-  VfsStatus CreateEntry(std::string_view name, VfsAttributes attributes,
-                        VfsEntry** out_entry) override {
+  VfsStatus CreateEntryShared(std::string_view name, VfsAttributes attributes,
+                              std::shared_ptr<VfsEntry>* out_entry) override {
     if (out_entry != nullptr) {
-      *out_entry = nullptr;
+      out_entry->reset();
     }
     if (!is_directory()) {
       return VfsStatus::kNotADirectory;
     }
-    if (host_device_ == nullptr) {
+    const LockedVfsDevice dev_lock = LockDevice();
+    if (!dev_lock) {
       return VfsStatus::kNotMounted;
     }
-    if (host_device_->IsReadOnly()) {
+    auto* host_dev = static_cast<HostPathDevice*>(dev_lock.raw);
+    if (host_dev->IsReadOnly()) {
       return VfsStatus::kReadOnly;
     }
     if (!IsValidHostEntryName(name) || IsAtomicTempFileName(name)) {
@@ -660,7 +1207,7 @@ class HostPathEntry final : public VfsEntry {
     const std::vector<std::string_view> dir_parts = detail::SplitPathComponents(path());
     detail::UniqueFd dir_fd;
     VfsStatus dir_status = VfsStatus::kSuccess;
-    if (!OpenDirFdRelative(host_device_, dir_parts, &dir_fd, &dir_status)) {
+    if (!OpenDirFdRelative(host_dev, dir_parts, &dir_fd, &dir_status)) {
       return dir_status;
     }
 
@@ -672,43 +1219,45 @@ class HostPathEntry final : public VfsEntry {
 
     const std::filesystem::path new_host_path = host_path_ / name_str;
     const bool create_dir = HasAttribute(attributes, VfsAttributes::kDirectory);
+    struct stat st{};
     if (create_dir) {
       if (::mkdirat(dir_fd.get(), name_str.c_str(), 0755) != 0) {
         return (errno == EEXIST) ? VfsStatus::kAlreadyExists : VfsStatus::kIoError;
       }
+      detail::UniqueFd created_dir_fd(::openat(dir_fd.get(), name_str.c_str(),
+                                               O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+      if (!created_dir_fd || ::fstat(created_dir_fd.get(), &st) != 0 || !S_ISDIR(st.st_mode) ||
+          !VerifyFdContainedInRoot(created_dir_fd.get(), host_dev->canonical_root())) {
+        (void)::unlinkat(dir_fd.get(), name_str.c_str(), AT_REMOVEDIR);
+        return VfsStatus::kAccessDenied;
+      }
     } else {
-      const int fd = ::openat(dir_fd.get(), name_str.c_str(),
-                              O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0644);
-      if (fd < 0) {
+      detail::UniqueFd created_fd(::openat(dir_fd.get(), name_str.c_str(),
+                                           O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW | O_CLOEXEC,
+                                           0644));
+      if (!created_fd) {
         if (errno == ELOOP) {
           return VfsStatus::kAccessDenied;
         }
         return (errno == EEXIST) ? VfsStatus::kAlreadyExists : VfsStatus::kIoError;
       }
-      const bool contained = VerifyFdContainedInRoot(fd, host_device_->canonical_root());
-      ::close(fd);
-      if (!contained) {
+      if (::fstat(created_fd.get(), &st) != 0 || !S_ISREG(st.st_mode) ||
+          !VerifyFdContainedInRoot(created_fd.get(), host_dev->canonical_root())) {
+        created_fd.Reset();
         (void)::unlinkat(dir_fd.get(), name_str.c_str(), 0);
         return VfsStatus::kAccessDenied;
       }
-    }
-
-    struct stat st{};
-    if (::fstatat(dir_fd.get(), name_str.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0 ||
-        S_ISLNK(st.st_mode) ||
-        !VerifyPathContainedInRoot(new_host_path, host_device_->canonical_root())) {
-      return VfsStatus::kAccessDenied;
     }
 
     const VfsAttributes final_attrs = create_dir ? (attributes | VfsAttributes::kDirectory)
                                                  : (attributes | VfsAttributes::kNormal);
     std::string child_vfs_path = detail::JoinRelativePath(path(), name);
     auto child =
-        std::make_shared<HostPathEntry>(host_device_, this, std::move(child_vfs_path),
-                                        new_host_path, final_attrs, 0ULL, StatToTimestamps(st));
+        std::make_shared<HostPathEntry>(host_dev, this, std::move(child_vfs_path), new_host_path,
+                                        final_attrs, 0ULL, StatToTimestamps(st));
     std::shared_ptr<VfsEntry> stored = AddChildIfMissing(std::move(child));
     if (out_entry != nullptr) {
-      *out_entry = stored.get();
+      *out_entry = std::move(stored);
     }
     return VfsStatus::kSuccess;
   }
@@ -716,59 +1265,70 @@ class HostPathEntry final : public VfsEntry {
   VfsStatus Delete() override {
     // Keep `this` alive across parent detachment even if no HostPathFile currently references it.
     const std::shared_ptr<VfsEntry> self = shared_self();
-    if (host_device_ == nullptr) {
+    const LockedVfsDevice dev_lock = LockDevice();
+    if (!dev_lock) {
       return VfsStatus::kNotMounted;
     }
-    if (host_device_->IsReadOnly()) {
+    auto* host_dev = static_cast<HostPathDevice*>(dev_lock.raw);
+    if (host_dev->IsReadOnly()) {
       return VfsStatus::kReadOnly;
     }
     if (parent() == nullptr) {
       return VfsStatus::kAccessDenied;
     }
 
-    bool expected = false;
-    if (!deleted_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
-      return VfsStatus::kNotFound;
-    }
-
     const std::vector<std::string_view> parts = detail::SplitPathComponents(path());
     if (parts.empty()) {
-      deleted_.store(false, std::memory_order_release);
       return VfsStatus::kAccessDenied;
     }
     const std::string leaf_name(parts.back());
     if (!IsValidHostEntryName(leaf_name)) {
-      deleted_.store(false, std::memory_order_release);
       return VfsStatus::kInvalidPath;
     }
 
-    detail::UniqueFd parent_fd;
-    VfsStatus dir_status = VfsStatus::kSuccess;
-    const std::span<const std::string_view> parent_parts(parts.data(), parts.size() - 1U);
-    if (!OpenDirFdRelative(host_device_, parent_parts, &parent_fd, &dir_status)) {
-      deleted_.store(false, std::memory_order_release);
-      return dir_status;
+    {
+      std::scoped_lock io_lock(io_mutex_);
+      if (deleted_.load(std::memory_order_acquire)) {
+        return VfsStatus::kNotFound;
+      }
+
+      detail::UniqueFd parent_fd;
+      VfsStatus dir_status = VfsStatus::kSuccess;
+      const std::span<const std::string_view> parent_parts(parts.data(), parts.size() - 1U);
+      if (!OpenDirFdRelative(host_dev, parent_parts, &parent_fd, &dir_status)) {
+        return dir_status;
+      }
+
+      struct stat st{};
+      if (::fstatat(parent_fd.get(), leaf_name.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0) {
+        return (errno == ENOENT) ? VfsStatus::kNotFound : VfsStatus::kIoError;
+      }
+      if (S_ISLNK(st.st_mode)) {
+        return VfsStatus::kAccessDenied;
+      }
+
+      const int unlink_flags = S_ISDIR(st.st_mode) ? AT_REMOVEDIR : 0;
+      if (::unlinkat(parent_fd.get(), leaf_name.c_str(), unlink_flags) != 0) {
+        return VfsStatus::kIoError;
+      }
+
+      // Unlink any sibling staging temp file immediately so deleted entries leave no orphans on
+      // disk; keep staging_fd_ open if handles still reference it as an anonymous unlinked inode.
+      if (!staging_name_.empty()) {
+        (void)::unlinkat(parent_fd.get(), staging_name_.c_str(), 0);
+        staging_name_.clear();
+      }
+      staging_dirty_ = false;
+      if (staging_fd_ >= 0 && active_open_handles_ == 0U) {
+        ::close(staging_fd_);
+        staging_fd_ = -1;
+      }
+      deleted_.store(true, std::memory_order_release);
     }
 
-    struct stat st{};
-    if (::fstatat(parent_fd.get(), leaf_name.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0) {
-      const int err = errno;
-      deleted_.store(false, std::memory_order_release);
-      return (err == ENOENT) ? VfsStatus::kNotFound : VfsStatus::kIoError;
+    if (const std::shared_ptr<VfsEntry> parent_sp = parent_shared()) {
+      static_cast<HostPathEntry*>(parent_sp.get())->RemoveChildEntry(this);
     }
-    if (S_ISLNK(st.st_mode)) {
-      deleted_.store(false, std::memory_order_release);
-      return VfsStatus::kAccessDenied;
-    }
-
-    const int unlink_flags = S_ISDIR(st.st_mode) ? AT_REMOVEDIR : 0;
-    if (::unlinkat(parent_fd.get(), leaf_name.c_str(), unlink_flags) != 0) {
-      deleted_.store(false, std::memory_order_release);
-      return VfsStatus::kIoError;
-    }
-
-    auto* parent_host = static_cast<HostPathEntry*>(parent());
-    parent_host->RemoveChildEntry(this);
     (void)self;
     return VfsStatus::kSuccess;
   }
@@ -776,42 +1336,31 @@ class HostPathEntry final : public VfsEntry {
   void RemoveChildEntry(const VfsEntry* child) { (void)RemoveChild(child); }
 
  private:
-  HostPathDevice* host_device_ = nullptr;
   std::filesystem::path host_path_;
   std::atomic<bool> deleted_{false};
+
+  mutable std::mutex io_mutex_;
+  std::uint64_t commit_generation_ = 0U;
+  int staging_fd_ = -1;
+  std::string staging_name_;
+  bool staging_dirty_ = false;
+  std::size_t active_open_handles_ = 0U;
+  std::size_t active_writable_handles_ = 0U;
 };
 
 HostPathFile::HostPathFile(std::shared_ptr<VfsDevice> device_owner,
                            std::shared_ptr<HostPathEntry> host_entry_owner,
                            HostPathDevice* host_device, HostPathEntry* host_entry, int fd,
-                           VfsFileAccess access, bool atomic_mode) noexcept
+                           std::uint64_t fd_generation, VfsFileAccess access,
+                           bool atomic_mode) noexcept
     : VfsFile(host_entry, host_entry_owner, std::move(device_owner), access),
       host_entry_owner_(std::move(host_entry_owner)),
       host_device_(host_device),
       host_entry_(host_entry),
       fd_(fd),
-      atomic_mode_(atomic_mode && HasWriteAccess(access)) {}
-
-VfsStatus HostPathFile::ReadSync(std::span<std::byte> buffer, std::uint64_t byte_offset,
-                                 std::size_t* out_bytes_read) {
-  if (out_bytes_read != nullptr) {
-    *out_bytes_read = 0U;
-  }
-  std::scoped_lock lock(io_mutex_);
-  if (!is_open() || fd_ < 0) {
-    return VfsStatus::kClosed;
-  }
-  if (!HasReadAccess(access())) {
-    return VfsStatus::kAccessDenied;
-  }
-  if (buffer.empty()) {
-    return VfsStatus::kSuccess;
-  }
-  if (!detail::PreadLoop(fd_, byte_offset, buffer, out_bytes_read)) {
-    return VfsStatus::kIoError;
-  }
-  return VfsStatus::kSuccess;
-}
+      fd_generation_(fd_generation),
+      atomic_mode_(atomic_mode && HasWriteAccess(access)),
+      handle_registered_(true) {}
 
 int HostPathFile::OpenTargetFdLocked(int parent_fd, const std::string& leaf_name) const {
   if (parent_fd < 0 || host_device_ == nullptr || !IsValidHostEntryName(leaf_name)) {
@@ -836,37 +1385,15 @@ int HostPathFile::OpenTargetFdLocked(int parent_fd, const std::string& leaf_name
   return fd;
 }
 
-void HostPathFile::UnlinkStagingBestEffortLocked() noexcept {
-  if (staging_name_.empty() || host_entry_ == nullptr || host_device_ == nullptr) {
-    staging_name_.clear();
-    return;
-  }
-  try {
-    const std::vector<std::string_view> parts = detail::SplitPathComponents(host_entry_->path());
-    if (!parts.empty()) {
-      detail::UniqueFd parent_fd;
-      VfsStatus status = VfsStatus::kSuccess;
-      const std::span<const std::string_view> parent_parts(parts.data(), parts.size() - 1U);
-      if (OpenDirFdRelative(host_device_, parent_parts, &parent_fd, &status)) {
-        (void)::unlinkat(parent_fd.get(), staging_name_.c_str(), 0);
-      }
-    }
-  } catch (...) {
-    staging_name_.clear();
-    return;
-  }
-  staging_name_.clear();
-}
-
-VfsStatus HostPathFile::EnsureAtomicStagingLocked() {
-  if (using_staging_) {
-    return VfsStatus::kSuccess;
-  }
+VfsStatus HostPathFile::RefreshFdIfStaleLocked() {
   if (host_entry_ == nullptr || host_device_ == nullptr) {
-    return VfsStatus::kIoError;
+    return VfsStatus::kNotMounted;
   }
   if (host_entry_->is_deleted()) {
-    // Entry has already been unlinked; keep operating directly on the open unlinked fd.
+    return VfsStatus::kSuccess;
+  }
+  const std::uint64_t current_gen = host_entry_->commit_generation();
+  if (fd_ >= 0 && fd_generation_ == current_gen) {
     return VfsStatus::kSuccess;
   }
 
@@ -882,194 +1409,54 @@ VfsStatus HostPathFile::EnsureAtomicStagingLocked() {
     return dir_status;
   }
 
-  std::string temp_name;
-  const int staging_fd = OpenSiblingTempFileAt(parent_fd.get(), leaf_name, &temp_name);
-  if (staging_fd < 0) {
-    return VfsStatus::kIoError;
+  const int reopened = OpenTargetFdLocked(parent_fd.get(), leaf_name);
+  if (reopened < 0) {
+    return (errno == ELOOP || errno == EACCES || errno == EPERM) ? VfsStatus::kAccessDenied
+                                                                 : VfsStatus::kIoError;
   }
-
-  bool copied = false;
-  if (fd_ >= 0 && HasReadAccess(access())) {
-    copied = CopyFdContents(fd_, staging_fd);
-  } else {
-    const int src_fd =
-        ::openat(parent_fd.get(), leaf_name.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    if (src_fd >= 0) {
-      struct stat src_st{};
-      copied = (::fstat(src_fd, &src_st) == 0 && S_ISREG(src_st.st_mode) &&
-                VerifyFdContainedInRoot(src_fd, host_device_->canonical_root()) &&
-                CopyFdContents(src_fd, staging_fd));
-      ::close(src_fd);
-    } else if (errno == ENOENT) {
-      copied = true;
-    } else {
-      const int err = errno;
-      ::close(staging_fd);
-      (void)::unlinkat(parent_fd.get(), temp_name.c_str(), 0);
-      return (err == ELOOP) ? VfsStatus::kAccessDenied : VfsStatus::kIoError;
-    }
-  }
-
-  if (!copied) {
-    ::close(staging_fd);
-    (void)::unlinkat(parent_fd.get(), temp_name.c_str(), 0);
-    return VfsStatus::kIoError;
-  }
-
   if (fd_ >= 0) {
     ::close(fd_);
   }
-  fd_ = staging_fd;
-  staging_name_ = std::move(temp_name);
-  using_staging_ = true;
+  fd_ = reopened;
+  fd_generation_ = current_gen;
   return VfsStatus::kSuccess;
 }
 
-VfsStatus HostPathFile::CommitAtomicLocked(bool reopen_after_commit) {
-  if (host_entry_ == nullptr || host_device_ == nullptr) {
-    return VfsStatus::kIoError;
+VfsStatus HostPathFile::ReadSync(std::span<std::byte> buffer, std::uint64_t byte_offset,
+                                 std::size_t* out_bytes_read) {
+  if (out_bytes_read != nullptr) {
+    *out_bytes_read = 0U;
   }
-
-  const std::vector<std::string_view> parts = detail::SplitPathComponents(host_entry_->path());
-  if (parts.empty()) {
-    return VfsStatus::kInvalidPath;
-  }
-  const std::string leaf_name(parts.back());
-  detail::UniqueFd parent_fd;
-  VfsStatus dir_status = VfsStatus::kSuccess;
-  const std::span<const std::string_view> parent_parts(parts.data(), parts.size() - 1U);
-  if (!OpenDirFdRelative(host_device_, parent_parts, &parent_fd, &dir_status)) {
-    return dir_status;
-  }
-
-  if (using_staging_) {
-    if (!dirty_ || host_entry_->is_deleted()) {
-      if (!reopen_after_commit) {
-        if (fd_ >= 0) {
-          ::close(fd_);
-          fd_ = -1;
-        }
-        if (!staging_name_.empty()) {
-          (void)::unlinkat(parent_fd.get(), staging_name_.c_str(), 0);
-          staging_name_.clear();
-        }
-        using_staging_ = false;
-      }
-      return VfsStatus::kSuccess;
-    }
-
-    if (fd_ < 0 || !FsyncFdLoop(fd_)) {
-      return VfsStatus::kIoError;
-    }
-    if (::close(fd_) != 0) {
-      fd_ = -1;
-      (void)::unlinkat(parent_fd.get(), staging_name_.c_str(), 0);
-      staging_name_.clear();
-      using_staging_ = false;
-      return VfsStatus::kIoError;
-    }
-    fd_ = -1;
-
-    // Never replace a symlink at the target location.
-    struct stat target_st{};
-    if (::fstatat(parent_fd.get(), leaf_name.c_str(), &target_st, AT_SYMLINK_NOFOLLOW) == 0 &&
-        S_ISLNK(target_st.st_mode)) {
-      (void)::unlinkat(parent_fd.get(), staging_name_.c_str(), 0);
-      staging_name_.clear();
-      using_staging_ = false;
-      return VfsStatus::kAccessDenied;
-    }
-
-    if (::renameat(parent_fd.get(), staging_name_.c_str(), parent_fd.get(), leaf_name.c_str()) !=
-        0) {
-      (void)::unlinkat(parent_fd.get(), staging_name_.c_str(), 0);
-      staging_name_.clear();
-      using_staging_ = false;
-      return VfsStatus::kIoError;
-    }
-
-    staging_name_.clear();
-    using_staging_ = false;
-    dirty_ = false;
-
-    const VfsStatus dir_sync =
-        FsyncFdLoop(parent_fd.get()) ? VfsStatus::kSuccess : VfsStatus::kIoError;
-    SyncEntryFromParentLocked(parent_fd.get(), leaf_name);
-
-    if (reopen_after_commit) {
-      fd_ = OpenTargetFdLocked(parent_fd.get(), leaf_name);
-      if (fd_ < 0) {
-        return VfsStatus::kIoError;
-      }
-    }
-    return dir_sync;
-  }
-
-  // Non-staged writable file: snapshot through sibling temp -> fsync -> close -> rename -> fsync.
-  if (fd_ < 0) {
+  if (host_entry_ == nullptr) {
     return VfsStatus::kClosed;
   }
-  if (!HasWriteAccess(access())) {
-    return VfsStatus::kSuccess;
+  std::scoped_lock lock(host_entry_->io_mutex());
+  if (!is_open() || fd_ < 0) {
+    return VfsStatus::kClosed;
   }
-  if (!FsyncFdLoop(fd_)) {
-    return VfsStatus::kIoError;
-  }
-  if (host_entry_->is_deleted()) {
-    SyncEntryFromFdLocked();
-    dirty_ = false;
-    return VfsStatus::kSuccess;
-  }
-
-  struct stat target_st{};
-  if (::fstatat(parent_fd.get(), leaf_name.c_str(), &target_st, AT_SYMLINK_NOFOLLOW) == 0 &&
-      S_ISLNK(target_st.st_mode)) {
+  if (!HasReadAccess(access())) {
     return VfsStatus::kAccessDenied;
   }
-
-  std::string temp_name;
-  const int tmp_fd = OpenSiblingTempFileAt(parent_fd.get(), leaf_name, &temp_name);
-  if (tmp_fd < 0) {
-    return VfsStatus::kIoError;
-  }
-  const int src_fd =
-      ::openat(parent_fd.get(), leaf_name.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-  bool copied = false;
-  if (src_fd >= 0) {
-    struct stat src_st{};
-    copied = (::fstat(src_fd, &src_st) == 0 && S_ISREG(src_st.st_mode) &&
-              VerifyFdContainedInRoot(src_fd, host_device_->canonical_root()) &&
-              CopyFdContents(src_fd, tmp_fd));
-    ::close(src_fd);
-  }
-  if (!copied || !FsyncFdLoop(tmp_fd)) {
-    ::close(tmp_fd);
-    (void)::unlinkat(parent_fd.get(), temp_name.c_str(), 0);
-    return VfsStatus::kIoError;
-  }
-  if (::close(tmp_fd) != 0) {
-    (void)::unlinkat(parent_fd.get(), temp_name.c_str(), 0);
-    return VfsStatus::kIoError;
-  }
-  if (::renameat(parent_fd.get(), temp_name.c_str(), parent_fd.get(), leaf_name.c_str()) != 0) {
-    (void)::unlinkat(parent_fd.get(), temp_name.c_str(), 0);
-    return VfsStatus::kIoError;
+  if (buffer.empty()) {
+    return VfsStatus::kSuccess;
   }
 
-  const VfsStatus dir_sync =
-      FsyncFdLoop(parent_fd.get()) ? VfsStatus::kSuccess : VfsStatus::kIoError;
-  SyncEntryFromParentLocked(parent_fd.get(), leaf_name);
-  dirty_ = false;
-
-  if (reopen_after_commit) {
-    const int reopened = OpenTargetFdLocked(parent_fd.get(), leaf_name);
-    if (reopened < 0) {
+  const int staging_fd = host_entry_->staging_fd();
+  if (staging_fd >= 0) {
+    if (!detail::PreadLoop(staging_fd, byte_offset, buffer, out_bytes_read)) {
       return VfsStatus::kIoError;
     }
-    ::close(fd_);
-    fd_ = reopened;
+    return VfsStatus::kSuccess;
   }
-  return dir_sync;
+
+  const VfsStatus refresh_status = RefreshFdIfStaleLocked();
+  if (refresh_status != VfsStatus::kSuccess) {
+    return refresh_status;
+  }
+  if (!detail::PreadLoop(fd_, byte_offset, buffer, out_bytes_read)) {
+    return VfsStatus::kIoError;
+  }
+  return VfsStatus::kSuccess;
 }
 
 VfsStatus HostPathFile::WriteSync(std::span<const std::byte> buffer, std::uint64_t byte_offset,
@@ -1077,7 +1464,10 @@ VfsStatus HostPathFile::WriteSync(std::span<const std::byte> buffer, std::uint64
   if (out_bytes_written != nullptr) {
     *out_bytes_written = 0U;
   }
-  std::scoped_lock lock(io_mutex_);
+  if (host_entry_ == nullptr) {
+    return VfsStatus::kClosed;
+  }
+  std::scoped_lock lock(host_entry_->io_mutex());
   if (!is_open() || fd_ < 0) {
     return VfsStatus::kClosed;
   }
@@ -1087,139 +1477,244 @@ VfsStatus HostPathFile::WriteSync(std::span<const std::byte> buffer, std::uint64
   if (buffer.empty()) {
     return VfsStatus::kSuccess;
   }
-  if (atomic_mode_) {
-    const VfsStatus stage_status = EnsureAtomicStagingLocked();
+
+  if (atomic_mode_ && !host_entry_->is_deleted()) {
+    const VfsStatus stage_status = host_entry_->EnsureAtomicStagingLocked(host_device_);
     if (stage_status != VfsStatus::kSuccess) {
       return stage_status;
     }
   }
+
+  const int staging_fd = host_entry_->staging_fd();
+  if (staging_fd >= 0) {
+    if (!detail::PwriteLoop(staging_fd, byte_offset, buffer, out_bytes_written)) {
+      return VfsStatus::kIoError;
+    }
+    if (!host_entry_->is_deleted()) {
+      host_entry_->MarkStagingDirtyLocked();
+    }
+    has_uncommitted_write_ = true;
+    dirty_generation_ = host_entry_->commit_generation();
+    host_entry_->SyncFromFdLocked(staging_fd);
+    return VfsStatus::kSuccess;
+  }
+
+  const VfsStatus refresh_status = RefreshFdIfStaleLocked();
+  if (refresh_status != VfsStatus::kSuccess) {
+    return refresh_status;
+  }
   if (!detail::PwriteLoop(fd_, byte_offset, buffer, out_bytes_written)) {
     return VfsStatus::kIoError;
   }
-  dirty_ = true;
-  // Immediately synchronize host file size and timestamps back to the VfsEntry.
-  SyncEntryFromFdLocked();
+  has_uncommitted_write_ = true;
+  dirty_generation_ = host_entry_->commit_generation();
+  host_entry_->SyncFromFdLocked(fd_);
   return VfsStatus::kSuccess;
 }
 
 VfsStatus HostPathFile::SetLength(std::uint64_t new_length) {
-  std::scoped_lock lock(io_mutex_);
+  if (host_entry_ == nullptr) {
+    return VfsStatus::kClosed;
+  }
+  std::scoped_lock lock(host_entry_->io_mutex());
   if (!is_open() || fd_ < 0) {
     return VfsStatus::kClosed;
   }
   if (!HasWriteAccess(access())) {
     return VfsStatus::kReadOnly;
   }
-  if (atomic_mode_) {
-    const VfsStatus stage_status = EnsureAtomicStagingLocked();
+
+  if (atomic_mode_ && !host_entry_->is_deleted()) {
+    const VfsStatus stage_status = host_entry_->EnsureAtomicStagingLocked(host_device_);
     if (stage_status != VfsStatus::kSuccess) {
       return stage_status;
     }
   }
+
+  const int staging_fd = host_entry_->staging_fd();
+  if (staging_fd >= 0) {
+    if (::ftruncate(staging_fd, static_cast<off_t>(new_length)) != 0) {
+      return VfsStatus::kIoError;
+    }
+    if (!host_entry_->is_deleted()) {
+      host_entry_->MarkStagingDirtyLocked();
+    }
+    has_uncommitted_write_ = true;
+    dirty_generation_ = host_entry_->commit_generation();
+    host_entry_->SyncFromFdLocked(staging_fd);
+    return VfsStatus::kSuccess;
+  }
+
+  const VfsStatus refresh_status = RefreshFdIfStaleLocked();
+  if (refresh_status != VfsStatus::kSuccess) {
+    return refresh_status;
+  }
   if (::ftruncate(fd_, static_cast<off_t>(new_length)) != 0) {
     return VfsStatus::kIoError;
   }
-  dirty_ = true;
-  SyncEntryFromFdLocked();
+  has_uncommitted_write_ = true;
+  dirty_generation_ = host_entry_->commit_generation();
+  host_entry_->SyncFromFdLocked(fd_);
   return VfsStatus::kSuccess;
 }
 
 VfsStatus HostPathFile::Flush() {
-  std::scoped_lock lock(io_mutex_);
+  if (host_entry_ == nullptr) {
+    return VfsStatus::kClosed;
+  }
+  std::scoped_lock lock(host_entry_->io_mutex());
   if (!is_open() || fd_ < 0) {
     return VfsStatus::kClosed;
   }
   if (!HasWriteAccess(access())) {
     return VfsStatus::kSuccess;
   }
-  if (atomic_mode_) {
-    return CommitAtomicLocked(/*reopen_after_commit=*/true);
+
+  if (host_entry_->staging_fd() >= 0 && host_entry_->staging_dirty()) {
+    const VfsStatus commit_status = host_entry_->CommitStagedAtomicLocked(host_device_);
+    if (commit_status != VfsStatus::kSuccess) {
+      return commit_status;
+    }
+    has_uncommitted_write_ = false;
+    return RefreshFdIfStaleLocked();
+  }
+
+  const VfsStatus refresh_status = RefreshFdIfStaleLocked();
+  if (refresh_status != VfsStatus::kSuccess) {
+    return refresh_status;
   }
   if (!FsyncFdLoop(fd_)) {
     return VfsStatus::kIoError;
   }
-  SyncEntryFromFdLocked();
-  dirty_ = false;
+  host_entry_->SyncFromFdLocked(fd_);
+  has_uncommitted_write_ = false;
   return VfsStatus::kSuccess;
 }
 
 VfsStatus HostPathFile::CommitAtomic() {
-  std::scoped_lock lock(io_mutex_);
+  if (host_entry_ == nullptr) {
+    return VfsStatus::kClosed;
+  }
+  std::scoped_lock lock(host_entry_->io_mutex());
   if (!is_open() || fd_ < 0) {
     return VfsStatus::kClosed;
   }
   if (!HasWriteAccess(access())) {
     return VfsStatus::kSuccess;
   }
-  return CommitAtomicLocked(/*reopen_after_commit=*/true);
+
+  if (host_entry_->staging_fd() >= 0 && host_entry_->staging_dirty()) {
+    const VfsStatus commit_status = host_entry_->CommitStagedAtomicLocked(host_device_);
+    if (commit_status != VfsStatus::kSuccess) {
+      return commit_status;
+    }
+    has_uncommitted_write_ = false;
+    return RefreshFdIfStaleLocked();
+  }
+
+  const VfsStatus refresh_status = RefreshFdIfStaleLocked();
+  if (refresh_status != VfsStatus::kSuccess) {
+    return refresh_status;
+  }
+
+  if (!atomic_mode_) {
+    const VfsStatus snap_status = host_entry_->CommitDirectSnapshotAtomicLocked(host_device_, fd_);
+    if (snap_status != VfsStatus::kSuccess) {
+      return snap_status;
+    }
+    has_uncommitted_write_ = false;
+    return RefreshFdIfStaleLocked();
+  }
+
+  if (!FsyncFdLoop(fd_)) {
+    return VfsStatus::kIoError;
+  }
+  host_entry_->SyncFromFdLocked(fd_);
+  has_uncommitted_write_ = false;
+  return VfsStatus::kSuccess;
 }
 
 void HostPathFile::Close() noexcept {
-  try {
-    std::scoped_lock lock(io_mutex_);
-    if (using_staging_) {
-      if (dirty_) {
-        try {
-          (void)CommitAtomicLocked(/*reopen_after_commit=*/false);
-        } catch (...) {
-          dirty_ = false;
-        }
-      }
-      if (fd_ >= 0) {
-        ::close(fd_);
-        fd_ = -1;
-      }
-      if (!staging_name_.empty()) {
-        UnlinkStagingBestEffortLocked();
-      }
-      using_staging_ = false;
-    } else if (fd_ >= 0) {
-      if (dirty_ && HasWriteAccess(access())) {
-        (void)FsyncFdLoop(fd_);
-      }
-      SyncEntryFromFdLocked();
+  if (host_entry_ == nullptr) {
+    if (fd_ >= 0) {
       ::close(fd_);
       fd_ = -1;
     }
-    dirty_ = false;
+    MarkClosed();
+    return;
+  }
+  try {
+    std::scoped_lock lock(host_entry_->io_mutex());
+    if (!is_open() && !handle_registered_ && fd_ < 0) {
+      return;
+    }
+    const bool writable = HasWriteAccess(access());
+    if (handle_registered_) {
+      host_entry_->UnregisterOpenHandleLocked(writable);
+      handle_registered_ = false;
+    }
+
+    const bool this_handle_dirty =
+        has_uncommitted_write_ && (dirty_generation_ == host_entry_->commit_generation());
+
+    if (host_entry_->staging_fd() >= 0) {
+      if (host_entry_->staging_dirty() && !host_entry_->is_deleted() &&
+          (this_handle_dirty || host_entry_->active_writable_handles() == 0U)) {
+        try {
+          (void)host_entry_->CommitStagedAtomicLocked(host_device_);
+        } catch (...) {
+          host_entry_->DiscardStagingLocked(host_device_);
+        }
+      } else if (host_entry_->active_open_handles() == 0U) {
+        host_entry_->DiscardStagingLocked(host_device_);
+      }
+    } else if (fd_ >= 0 && this_handle_dirty && writable) {
+      (void)FsyncFdLoop(fd_);
+      host_entry_->SyncFromFdLocked(fd_);
+    }
+
+    if (fd_ >= 0) {
+      ::close(fd_);
+      fd_ = -1;
+    }
+    has_uncommitted_write_ = false;
     MarkClosed();
   } catch (...) {
+    if (fd_ >= 0) {
+      ::close(fd_);
+      fd_ = -1;
+    }
     MarkClosed();
-  }
-}
-
-void HostPathFile::SyncEntryFromFdLocked() noexcept {
-  if (fd_ < 0 || host_entry_ == nullptr) {
-    return;
-  }
-  struct stat st{};
-  if (::fstat(fd_, &st) == 0) {
-    host_entry_->RefreshMetadataFromStat(st);
-  }
-}
-
-void HostPathFile::SyncEntryFromParentLocked(int parent_fd, const std::string& leaf_name) noexcept {
-  if (parent_fd < 0 || host_entry_ == nullptr || !IsValidHostEntryName(leaf_name)) {
-    return;
-  }
-  struct stat st{};
-  if (::fstatat(parent_fd, leaf_name.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0 &&
-      !S_ISLNK(st.st_mode)) {
-    host_entry_->RefreshMetadataFromStat(st);
   }
 }
 
 }  // namespace
 
 VfsStatus FsyncHostDirectory(const std::filesystem::path& dir_path) noexcept {
-  const char* dir_cstr = dir_path.empty() ? "." : dir_path.c_str();
-  const int dir_fd = ::open(dir_cstr, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-  if (dir_fd < 0) {
+  try {
+    detail::UniqueFd dir_fd;
+    VfsStatus open_status = VfsStatus::kSuccess;
+    if (!OpenHostDirFdNoFollow(dir_path, /*create_missing=*/false, &dir_fd, &open_status)) {
+      return open_status;
+    }
+    return FsyncFdLoop(dir_fd.get()) ? VfsStatus::kSuccess : VfsStatus::kIoError;
+  } catch (...) {
     return VfsStatus::kIoError;
   }
-  const bool synced = FsyncFdLoop(dir_fd);
-  ::close(dir_fd);
-  return synced ? VfsStatus::kSuccess : VfsStatus::kIoError;
+}
+
+VfsStatus FsyncHostDirectory(int root_fd, std::string_view relative_path) noexcept {
+  try {
+    const std::vector<std::string_view> parts = detail::SplitPathComponents(relative_path);
+    detail::UniqueFd dir_fd;
+    VfsStatus open_status = VfsStatus::kSuccess;
+    if (!OpenDirFdRelative(root_fd, {}, parts, &dir_fd, &open_status)) {
+      return open_status;
+    }
+    return FsyncFdLoop(dir_fd.get()) ? VfsStatus::kSuccess : VfsStatus::kIoError;
+  } catch (...) {
+    return VfsStatus::kIoError;
+  }
 }
 
 VfsStatus WriteHostFileAtomic(const std::filesystem::path& target_path,
@@ -1227,22 +1722,30 @@ VfsStatus WriteHostFileAtomic(const std::filesystem::path& target_path,
   if (target_path.empty()) {
     return VfsStatus::kInvalidPath;
   }
-  struct stat target_st{};
-  if (::lstat(target_path.c_str(), &target_st) == 0 && S_ISLNK(target_st.st_mode)) {
-    return VfsStatus::kAccessDenied;
+  const std::string leaf_name = target_path.filename().string();
+  if (!IsValidHostEntryName(leaf_name)) {
+    return VfsStatus::kInvalidPath;
   }
 
   const std::filesystem::path parent_dir = target_path.parent_path();
-  if (!parent_dir.empty()) {
-    std::error_code ec;
-    std::filesystem::create_directories(parent_dir, ec);
-    if (ec) {
-      return VfsStatus::kIoError;
+  detail::UniqueFd parent_fd;
+  VfsStatus dir_status = VfsStatus::kSuccess;
+  if (!OpenHostDirFdNoFollow(parent_dir, /*create_missing=*/true, &parent_fd, &dir_status)) {
+    return dir_status;
+  }
+
+  struct stat target_st{};
+  if (::fstatat(parent_fd.get(), leaf_name.c_str(), &target_st, AT_SYMLINK_NOFOLLOW) == 0) {
+    if (S_ISLNK(target_st.st_mode)) {
+      return VfsStatus::kAccessDenied;
+    }
+    if (S_ISDIR(target_st.st_mode)) {
+      return VfsStatus::kIsADirectory;
     }
   }
 
-  std::filesystem::path temp_path;
-  const int tmp_fd = OpenSiblingTempFile(target_path, &temp_path);
+  std::string temp_name;
+  const int tmp_fd = OpenSiblingTempFileAt(parent_fd.get(), leaf_name, &temp_name);
   if (tmp_fd < 0) {
     return VfsStatus::kIoError;
   }
@@ -1251,27 +1754,33 @@ VfsStatus WriteHostFileAtomic(const std::filesystem::path& target_path,
   if (!data.empty() &&
       (!detail::PwriteLoop(tmp_fd, 0U, data, &written) || written != data.size())) {
     ::close(tmp_fd);
-    (void)::unlink(temp_path.c_str());
+    (void)::unlinkat(parent_fd.get(), temp_name.c_str(), 0);
     return VfsStatus::kIoError;
   }
 
   if (!FsyncFdLoop(tmp_fd)) {
     ::close(tmp_fd);
-    (void)::unlink(temp_path.c_str());
+    (void)::unlinkat(parent_fd.get(), temp_name.c_str(), 0);
     return VfsStatus::kIoError;
   }
 
   if (::close(tmp_fd) != 0) {
-    (void)::unlink(temp_path.c_str());
+    (void)::unlinkat(parent_fd.get(), temp_name.c_str(), 0);
     return VfsStatus::kIoError;
   }
 
-  if (::rename(temp_path.c_str(), target_path.c_str()) != 0) {
-    (void)::unlink(temp_path.c_str());
+  if (::fstatat(parent_fd.get(), leaf_name.c_str(), &target_st, AT_SYMLINK_NOFOLLOW) == 0 &&
+      S_ISLNK(target_st.st_mode)) {
+    (void)::unlinkat(parent_fd.get(), temp_name.c_str(), 0);
+    return VfsStatus::kAccessDenied;
+  }
+
+  if (::renameat(parent_fd.get(), temp_name.c_str(), parent_fd.get(), leaf_name.c_str()) != 0) {
+    (void)::unlinkat(parent_fd.get(), temp_name.c_str(), 0);
     return VfsStatus::kIoError;
   }
 
-  return FsyncHostDirectory(parent_dir);
+  return FsyncFdLoop(parent_fd.get()) ? VfsStatus::kSuccess : VfsStatus::kIoError;
 }
 
 HostPathDevice::HostPathDevice(std::string_view mount_path, std::filesystem::path host_root,
@@ -1292,6 +1801,20 @@ void HostPathDevice::CloseRootFd() noexcept {
   }
 }
 
+VfsStatus HostPathDevice::FsyncDirectory(std::string_view relative_path) const noexcept {
+  try {
+    const std::vector<std::string_view> parts = detail::SplitPathComponents(relative_path);
+    detail::UniqueFd dir_fd;
+    VfsStatus open_status = VfsStatus::kSuccess;
+    if (!OpenDirFdRelative(this, parts, &dir_fd, &open_status)) {
+      return open_status;
+    }
+    return FsyncFdLoop(dir_fd.get()) ? VfsStatus::kSuccess : VfsStatus::kIoError;
+  } catch (...) {
+    return VfsStatus::kIoError;
+  }
+}
+
 VfsStatus HostPathDevice::Mount() {
   set_mounted(false);
   set_root_entry(nullptr);
@@ -1303,27 +1826,14 @@ VfsStatus HostPathDevice::Mount() {
     return VfsStatus::kNotFound;
   }
 
-  struct stat lst{};
-  if (::lstat(root_no_trailing.c_str(), &lst) != 0) {
-    return (errno == ENOENT || errno == ENOTDIR) ? VfsStatus::kNotFound : VfsStatus::kIoError;
-  }
-  if (S_ISLNK(lst.st_mode)) {
-    return VfsStatus::kAccessDenied;
-  }
-  if (!S_ISDIR(lst.st_mode)) {
-    return VfsStatus::kNotFound;
-  }
-
-  std::error_code ec;
-  const std::filesystem::path resolved_root = std::filesystem::canonical(host_root_, ec);
-  if (ec) {
-    return VfsStatus::kIoError;
-  }
-
-  detail::UniqueFd root_fd(
-      ::open(resolved_root.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
-  if (!root_fd) {
-    return (errno == ELOOP) ? VfsStatus::kAccessDenied : VfsStatus::kIoError;
+  detail::UniqueFd root_fd;
+  VfsStatus open_status = VfsStatus::kSuccess;
+  if (!OpenHostDirFdNoFollow(std::filesystem::path(root_no_trailing), /*create_missing=*/false,
+                             &root_fd, &open_status)) {
+    if (open_status == VfsStatus::kNotADirectory) {
+      return VfsStatus::kNotFound;
+    }
+    return open_status;
   }
 
   struct stat st{};

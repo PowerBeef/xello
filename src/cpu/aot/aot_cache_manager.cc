@@ -97,12 +97,20 @@ bool AotCacheManager::Initialize(a64::A64Backend* backend, const AotCacheConfig&
   warm_loaded_count_.store(0U, std::memory_order_relaxed);
   bg_compiled_count_.store(0U, std::memory_order_relaxed);
   bg_failed_count_.store(0U, std::memory_order_relaxed);
+  smc_discarded_compiles_.store(0U, std::memory_order_relaxed);
 
   {
     std::scoped_lock lock(archive_mutex_);
     staged_functions_.clear();
+    archive_revision_ = 0U;
     archive_dirty_ = false;
   }
+
+  // Subscribe to A64Backend SMC invalidations (including guest `icbi` via
+  // ppc_internal_icbi_extern_id) so loaded Tier-2 blocks AND staged archive entries are
+  // invalidated atomically alongside Tier-1 (BUG-04).
+  smc_listener_guard_ = backend_->CreateSmcListenerGuard(
+      [this](std::uint32_t addr, std::uint32_t sz) { (void)this->InvalidateGuestRange(addr, sz); });
 
   if (config_.enabled && config_.enable_background_worker) {
     {
@@ -124,6 +132,8 @@ void AotCacheManager::Shutdown() {
   if (!initialized_) {
     return;
   }
+
+  smc_listener_guard_.Reset();
 
   if (worker_thread_.joinable()) {
     {
@@ -253,13 +263,29 @@ bool AotCacheManager::EnqueueCandidate(HotFunctionCandidate candidate) {
   }
   if (!worker_thread_.joinable()) {
     // Synchronous fallback when background worker is disabled.
+    const std::uint64_t smc_gen_before =
+        backend_ != nullptr ? backend_->code_cache().smc_generation() : 0ULL;
     const AotCompileResult compiled = CompileFunctionSync(
         candidate.guest_addr, candidate.guest_end_addr, candidate.indirect_sites);
     if (compiled.ok) {
-      StageCompiledFunction(compiled.function);
-      profiler_.MarkCompiled(candidate.guest_addr);
-      bg_compiled_count_.fetch_add(1U, std::memory_order_relaxed);
-      return true;
+      bool staged = false;
+      {
+        std::scoped_lock lock(archive_mutex_);
+        if (backend_ != nullptr && backend_->code_cache().smc_generation() == smc_gen_before) {
+          staged_functions_.insert_or_assign(compiled.function.guest_addr, compiled.function);
+          ++archive_revision_;
+          archive_dirty_ = true;
+          staged = true;
+        }
+      }
+      if (staged) {
+        profiler_.MarkCompiled(candidate.guest_addr);
+        bg_compiled_count_.fetch_add(1U, std::memory_order_relaxed);
+        return true;
+      }
+      profiler_.ClearCompiledMark(candidate.guest_addr);
+      smc_discarded_compiles_.fetch_add(1U, std::memory_order_relaxed);
+      return false;
     }
     bg_failed_count_.fetch_add(1U, std::memory_order_relaxed);
     return false;
@@ -287,28 +313,54 @@ AotFormatStatus AotCacheManager::FlushCacheToDisk() {
     return AotFormatStatus::kIoError;
   }
 
-  AotArchive archive{};
-  archive.xex_sha256 = active_xex_sha256_;
-  archive.cpu_feature_mask = cpu_feature_mask_;
-  archive.abi_version = aot_abi_version;
+  // Snapshot smc_generation() under archive_mutex_ before copying staged_functions_ and verify it
+  // did not advance during disk I/O so an SMC-invalidated function can never be persisted (BUG-04).
+  constexpr std::uint32_t k_max_flush_retries = 4U;
+  AotFormatStatus last_status = AotFormatStatus::kIoError;
+  for (std::uint32_t attempt = 0U; attempt < k_max_flush_retries; ++attempt) {
+    AotArchive archive{};
+    archive.xex_sha256 = active_xex_sha256_;
+    archive.cpu_feature_mask = cpu_feature_mask_;
+    archive.abi_version = aot_abi_version;
 
-  {
-    std::scoped_lock lock(archive_mutex_);
-    archive.functions.reserve(staged_functions_.size());
-    for (const auto& [_, fn] : staged_functions_) {
-      archive.functions.push_back(fn);
+    std::uint64_t smc_gen_snapshot = 0ULL;
+    std::uint64_t revision_snapshot = 0ULL;
+    {
+      std::scoped_lock lock(archive_mutex_);
+      smc_gen_snapshot = backend_ != nullptr ? backend_->code_cache().smc_generation() : 0ULL;
+      revision_snapshot = archive_revision_;
+      archive.functions.reserve(staged_functions_.size());
+      for (const auto& [_, fn] : staged_functions_) {
+        archive.functions.push_back(fn);
+      }
+    }
+
+    std::ranges::sort(archive.functions, {}, &AotCompiledFunction::guest_addr);
+
+    if (backend_ != nullptr && backend_->code_cache().smc_generation() != smc_gen_snapshot) {
+      continue;
+    }
+
+    last_status = WriteArchiveToFile(active_cache_path_, archive, config_.zstd_compression_level);
+    if (last_status != AotFormatStatus::kOk) {
+      return last_status;
+    }
+
+    bool raced_smc = false;
+    {
+      std::scoped_lock lock(archive_mutex_);
+      if (backend_ != nullptr && backend_->code_cache().smc_generation() != smc_gen_snapshot) {
+        archive_dirty_ = true;
+        raced_smc = true;
+      } else if (archive_revision_ == revision_snapshot) {
+        archive_dirty_ = false;
+      }
+    }
+    if (!raced_smc) {
+      return AotFormatStatus::kOk;
     }
   }
-
-  std::ranges::sort(archive.functions, {}, &AotCompiledFunction::guest_addr);
-
-  const AotFormatStatus st =
-      WriteArchiveToFile(active_cache_path_, archive, config_.zstd_compression_level);
-  if (st == AotFormatStatus::kOk) {
-    std::scoped_lock lock(archive_mutex_);
-    archive_dirty_ = false;
-  }
-  return st;
+  return last_status;
 }
 
 std::size_t AotCacheManager::InvalidateGuestRange(std::uint32_t guest_addr, std::uint32_t size) {
@@ -340,6 +392,7 @@ std::size_t AotCacheManager::InvalidateGuestRange(std::uint32_t guest_addr, std:
       if (touches) {
         profiler_.ClearCompiledMark(it->first);
         it = staged_functions_.erase(it);
+        ++archive_revision_;
         archive_dirty_ = true;
       } else {
         ++it;
@@ -367,6 +420,7 @@ void AotCacheManager::StageCompiledFunction(AotCompiledFunction fn) {
   }
   std::scoped_lock lock(archive_mutex_);
   staged_functions_.insert_or_assign(fn.guest_addr, std::move(fn));
+  ++archive_revision_;
   archive_dirty_ = true;
 }
 
@@ -382,6 +436,7 @@ AotCacheStats AotCacheManager::Stats() const {
   stats.warm_boot_wx_toggles = loader_.warm_boot_wx_toggles();
   stats.gameplay_wx_toggles = loader_.gameplay_wx_toggles();
   stats.smc_invalidations = loader_.smc_invalidations();
+  stats.smc_discarded_compiles = smc_discarded_compiles_.load(std::memory_order_relaxed);
   stats.warm_load_ms = loader_.last_warm_load_ms();
   stats.worker_qos_class = worker_qos_class_.load(std::memory_order_acquire);
   stats.active_cache_path = active_cache_path_;
@@ -403,6 +458,7 @@ void AotCacheManager::WorkerLoop() {
 
   for (;;) {
     HotFunctionCandidate job{};
+    std::uint64_t smc_gen_before = 0ULL;
     {
       std::unique_lock lock(queue_mutex_);
       queue_cv_.wait(lock, [this]() { return stop_worker_ || !compile_queue_.empty(); });
@@ -412,14 +468,31 @@ void AotCacheManager::WorkerLoop() {
       job = std::move(compile_queue_.front());
       compile_queue_.pop_front();
       worker_busy_ = true;
+      // Snapshot smc_generation() before releasing queue_mutex_ so any SMC invalidation during
+      // background compilation discards the stale pre-SMC Tier-2 image (BUG-04).
+      smc_gen_before = backend_ != nullptr ? backend_->code_cache().smc_generation() : 0ULL;
     }
 
     if (backend_ != nullptr && backend_->memory() != nullptr) {
       AotCompileResult res = worker_compiler.CompileGuestFunction(
           *backend_->memory(), job.guest_addr, job.guest_end_addr, job.indirect_sites);
       if (res.ok) {
-        StageCompiledFunction(std::move(res.function));
-        bg_compiled_count_.fetch_add(1U, std::memory_order_relaxed);
+        bool staged = false;
+        {
+          std::scoped_lock lock(archive_mutex_);
+          if (backend_->code_cache().smc_generation() == smc_gen_before) {
+            staged_functions_.insert_or_assign(res.function.guest_addr, std::move(res.function));
+            ++archive_revision_;
+            archive_dirty_ = true;
+            staged = true;
+          }
+        }
+        if (staged) {
+          bg_compiled_count_.fetch_add(1U, std::memory_order_relaxed);
+        } else {
+          profiler_.ClearCompiledMark(job.guest_addr);
+          smc_discarded_compiles_.fetch_add(1U, std::memory_order_relaxed);
+        }
       } else {
         profiler_.ClearCompiledMark(job.guest_addr);
         bg_failed_count_.fetch_add(1U, std::memory_order_relaxed);

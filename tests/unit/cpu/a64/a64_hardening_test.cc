@@ -951,3 +951,87 @@ TEST_CASE("Unregistered 0x7Fxxxxxx MMIO probe never SIGBUSes, while registered M
     CHECK(fx.mem.Read<std::uint32_t>(mapped_ram) == 0x13572468U);
   }
 }
+
+TEST_CASE(
+    "BUG-05: Tier-1 mtvscr & lazy FpcrMode flush VMX128 denormals while preserving scalar IEEE",
+    "[cpu][a64][hardening][bug05]") {
+  HardeningFixture fx;
+
+  // PPC sequence:
+  //   0: fmul   f3, f1, f2        (scalar DBL_MIN * 0.5 -> non-zero IEEE subnormal!)
+  //   1: mtvscr v0                (v0.u32[3] = 0x00010000 -> VSCR.NJ = 1, syncs VMX FPCR!)
+  //   2: vaddfp v3, v1, v2        (denormal 1e-40f + 0.0f -> flushed to 0.0f!)
+  //   3: vmaddfp v4, v5, v6, v2   (FLT_MIN * 0.5f + 0.0f -> denormal output flushed to 0.0f!)
+  //   4: fmul   f4, f1, f2        (transition VMX -> Scalar: DBL_MIN * 0.5 -> stays IEEE
+  //   subnormal!) 5: mtvscr v7                (v7.u32[3] = 0x00000000 -> VSCR.NJ = 0, Java IEEE
+  //   mode!) 6: vaddfp v8, v1, v2        (denormal 1e-40f + 0.0f -> preserved non-zero in NJ=0!) 7:
+  //   blr                      (restores scalar FPCR before returning!)
+  auto enc_vx = [](std::uint32_t vd, std::uint32_t va, std::uint32_t vb,
+                   std::uint32_t xo) -> std::uint32_t {
+    return (4U << 26U) | (vd << 21U) | (va << 16U) | (vb << 11U) | (xo & 0x7FFU);
+  };
+  auto enc_va = [](std::uint32_t vd, std::uint32_t va, std::uint32_t vb, std::uint32_t vc,
+                   std::uint32_t xo) -> std::uint32_t {
+    return (4U << 26U) | (vd << 21U) | (va << 16U) | (vb << 11U) | (vc << 6U) | (xo & 0x3FU);
+  };
+  auto enc_fmul = [](std::uint32_t fd, std::uint32_t fa, std::uint32_t fc) -> std::uint32_t {
+    return (63U << 26U) | (fd << 21U) | (fa << 16U) | (fc << 6U) | (25U << 1U);
+  };
+
+  const std::array<std::uint32_t, 8> code = {
+      enc_fmul(3U, 1U, 2U),         // fmul    f3, f1, f2
+      enc_vx(0U, 0U, 0U, 1604U),    // mtvscr  v0
+      enc_vx(3U, 1U, 2U, 10U),      // vaddfp  v3, v1, v2
+      enc_va(4U, 5U, 2U, 6U, 46U),  // vmaddfp v4, v5, v6, v2 (v5*v6 + v2; VA=5, VB=2, VC=6!)
+      enc_fmul(4U, 1U, 2U),         // fmul    f4, f1, f2
+      enc_vx(0U, 0U, 7U, 1604U),    // mtvscr  v7
+      enc_vx(8U, 1U, 2U, 10U),      // vaddfp  v8, v1, v2
+      k_ppc_blr,
+  };
+  constexpr std::uint32_t k_pc = 0x82180000U;
+  fx.CompilePpc(code, k_pc);
+
+  const std::uint64_t host_fpcr_before = PPCFPSCR::ReadHostFpcr();
+  PPCContext ctx = fx.MakeCtx();
+  ctx.fpscr = 0U;  // IEEE scalar mode (NI=0, RN)
+  ctx.vscr = 0U;
+
+  // Scalar subnormal test: DBL_MIN * 0.5 = 1.1125369292536007e-308 (non-zero IEEE subnormal).
+  ctx.f[1] = std::numeric_limits<double>::min();
+  ctx.f[2] = 0.5;
+
+  // v0 = VSCR.NJ=1 in lane 3; v7 = VSCR.NJ=0 in lane 3.
+  ctx.v[0].u32[3] = vscr_non_java_mask;
+  ctx.v[7].u32[3] = 0U;
+
+  // v1 = denormal float32 (0x00400000 = FLT_MIN * 0.5f), v2 = +0.0f.
+  const auto denorm_f32 = std::bit_cast<float>(0x00400000U);
+  for (int i = 0; i < 4; ++i) {
+    ctx.v[1].f32[i] = denorm_f32;
+    ctx.v[2].f32[i] = 0.0F;
+    ctx.v[5].f32[i] = std::numeric_limits<float>::min();
+    ctx.v[6].f32[i] = 0.5F;
+  }
+
+  REQUIRE(fx.backend.Execute(&ctx, k_pc));
+  const std::uint64_t host_fpcr_after = PPCFPSCR::ReadHostFpcr();
+  CHECK(host_fpcr_after == host_fpcr_before);
+  CHECK(fx.backend.stats().extern_calls == 0U);
+
+  const auto expected_scalar_bits =
+      std::bit_cast<std::uint64_t>(std::numeric_limits<double>::min() * 0.5);
+  CHECK(expected_scalar_bits != 0ULL);
+  // Scalar FPU BEFORE and AFTER VMX128 NJ=1 MUST remain exact IEEE subnormal!
+  CHECK(std::bit_cast<std::uint64_t>(ctx.f[3]) == expected_scalar_bits);
+  CHECK(std::bit_cast<std::uint64_t>(ctx.f[4]) == expected_scalar_bits);
+
+  // Under VSCR.NJ=1: denormal output (vmaddfp FLT_MIN*0.5) MUST flush to +0.0f!
+  for (int i = 0; i < 4; ++i) {
+    CHECK(ctx.v[4].u32[i] == 0U);
+    // Denormal input (vaddfp denorm + 0.0f) MUST ALSO flush to +0.0f under NJ=1 (FZ / FEAT_AFP)!
+    CHECK(ctx.v[3].u32[i] == 0U);
+    // After mtvscr NJ=0: denormal input/output MUST be preserved bit-exact!
+    CHECK(ctx.v[8].u32[i] == 0x00400000U);
+  }
+  CHECK(ctx.vscr == 0U);
+}

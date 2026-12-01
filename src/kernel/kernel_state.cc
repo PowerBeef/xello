@@ -581,6 +581,12 @@ void KernelState::QueueDpc(std::uint32_t routine, std::uint32_t context, std::ui
   dpc_dispatcher_.QueueDpc(routine, context, arg1, arg2, arg3);
 }
 
+void KernelState::QueueDpcOnCpu(std::uint32_t target_cpu, std::uint32_t routine,
+                                std::uint32_t context, std::uint32_t arg1, std::uint32_t arg2,
+                                std::uint32_t arg3) {
+  dpc_dispatcher_.QueueDpcOnCpu(target_cpu, routine, context, arg1, arg2, arg3);
+}
+
 void KernelState::QueueHostDpc(std::function<void()> callback) {
   dpc_dispatcher_.QueueHostDpc(std::move(callback));
 }

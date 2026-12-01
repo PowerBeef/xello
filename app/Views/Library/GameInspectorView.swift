@@ -343,54 +343,32 @@ struct GameInspectorView: View {
       expectedTitleID: game.titleID
     )
     saveConfirmation = nil
-    quickEdramMode = game.defaultEdramMode.isEmpty ? "inherit" : game.defaultEdramMode
-    quickUpscaler = "inherit"
-    quickEdrEnabled = !loaded.content.contains("edr_enabled = false")
-    quickProtectZero = !loaded.content.contains("protect_zero = false")
-    quickForceStereo = loaded.content.contains("force_stereo = true")
+    let parsed = ProfileTomlService.extractQuickOverrides(
+      from: loaded.content,
+      fallbackEdramMode: game.defaultEdramMode
+    )
+    quickEdramMode = parsed.edramMode
+    quickUpscaler = parsed.upscaler
+    quickEdrEnabled = parsed.hdrEdr
+    quickProtectZero = parsed.protectZero
+    quickForceStereo = parsed.forceStereo
   }
 
   private func applyQuickOverridesToToml() {
-    let escapedName =
-      game.titleName
-      .replacingOccurrences(of: "\\", with: "\\\\")
-      .replacingOccurrences(of: "\"", with: "\\\"")
-    var lines = [
-      "# Per-TitleID CVar overrides for \(game.titleIDHex)",
-      "title_name = \"\(escapedName)\"",
-      "title_id = \"\(game.titleIDHex)\"",
-    ]
-    let existingNotes = ProfileTomlService.extractNotes(from: tomlSource)
-    if let existingNotes, !existingNotes.isEmpty {
-      let safeNotes = existingNotes.replacingOccurrences(of: "\"\"\"", with: "\\\"\\\"\\\"")
-      lines.append("notes = \"\"\"\(safeNotes)\"\"\"")
-    }
-    if !game.engineFamily.isEmpty {
-      let escapedFamily =
-        game.engineFamily
-        .replacingOccurrences(of: "\\", with: "\\\\")
-        .replacingOccurrences(of: "\"", with: "\\\"")
-      lines.append("")
-      lines.append("[engine]")
-      lines.append("family = \"\(escapedFamily)\"")
-    }
-    lines.append("")
-    lines.append("[cvars.gpu]")
-    if quickEdramMode != "inherit" {
-      lines.append("edram_mode = \"\(quickEdramMode)\"")
-    }
-    if quickUpscaler != "inherit" {
-      lines.append("metalfx_mode = \"\(quickUpscaler)\"")
-    }
-    lines.append("edr_enabled = \(quickEdrEnabled ? "true" : "false")")
-    lines.append("")
-    lines.append("[cvars.memory]")
-    lines.append("protect_zero = \(quickProtectZero ? "true" : "false")")
-    lines.append("")
-    lines.append("[cvars.apu]")
-    lines.append("force_stereo = \(quickForceStereo ? "true" : "false")")
-
-    tomlSource = lines.joined(separator: "\n")
+    let overrides = ProfileQuickOverrides(
+      edramMode: quickEdramMode,
+      upscaler: quickUpscaler,
+      hdrEdr: quickEdrEnabled,
+      protectZero: quickProtectZero,
+      forceStereo: quickForceStereo
+    )
+    tomlSource = ProfileTomlService.mergingQuickOverrides(
+      overrides,
+      into: tomlSource,
+      titleName: game.titleName,
+      titleIDHex: game.titleIDHex,
+      engineFamily: game.engineFamily
+    )
     isEditorExpanded = true
     saveProfile()
   }

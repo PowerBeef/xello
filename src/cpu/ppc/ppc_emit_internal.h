@@ -19,14 +19,16 @@ class PpcEmitContext {
   PpcEmitContext(hir::HIRBuilder& builder,
                  const std::unordered_map<std::uint32_t, hir::HIRLabel*>& block_labels,
                  const std::unordered_map<std::uint32_t, const PpcSwitchTable*>& switch_tables,
-                 bool slice_mode) noexcept
+                 bool slice_mode, bool has_mtspr_lr = false) noexcept
       : builder_(builder),
         block_labels_(block_labels),
         switch_tables_(switch_tables),
-        slice_mode_(slice_mode) {}
+        slice_mode_(slice_mode),
+        has_mtspr_lr_(has_mtspr_lr) {}
 
   [[nodiscard]] hir::HIRBuilder& Builder() noexcept { return builder_; }
   [[nodiscard]] bool IsSliceMode() const noexcept { return slice_mode_; }
+  [[nodiscard]] bool HasMtsprLr() const noexcept { return has_mtspr_lr_; }
 
   [[nodiscard]] hir::HIRLabel* FindBlockLabel(std::uint32_t guest_addr) const noexcept {
     const auto it = block_labels_.find(guest_addr);
@@ -80,6 +82,15 @@ class PpcEmitContext {
 
   void StoreLr(hir::HIRValue* value) {
     builder_.StoreContext(static_cast<std::uint32_t>(OffsetOfLr()), value);
+  }
+
+  [[nodiscard]] hir::HIRValue* LoadHostReturnLr() {
+    return builder_.LoadContext(static_cast<std::uint32_t>(OffsetOfHostReturnLr()),
+                                hir::TypeName::kInt64);
+  }
+
+  void StoreHostReturnLr(hir::HIRValue* value) {
+    builder_.StoreContext(static_cast<std::uint32_t>(OffsetOfHostReturnLr()), value);
   }
 
   [[nodiscard]] hir::HIRValue* LoadCtr() {
@@ -252,6 +263,7 @@ class PpcEmitContext {
   const std::unordered_map<std::uint32_t, hir::HIRLabel*>& block_labels_;
   const std::unordered_map<std::uint32_t, const PpcSwitchTable*>& switch_tables_;
   bool slice_mode_ = false;
+  bool has_mtspr_lr_ = false;
 };
 
 // Modular instruction emitter entry points (return true if `instr` was emitted).

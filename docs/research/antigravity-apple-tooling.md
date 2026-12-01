@@ -36,7 +36,7 @@ All tools below were verified directly against the local macOS 27.2.1 host envir
 | `xcrun metal` / `xcrun metallib` | Xcode toolchain stub -> Cryptex mount `com.apple.MobileAsset.MetalToolchain-v27.2.47.0.*` | Installed via Cryptex; **blocked (`EPERM`) inside terminal sandbox** (see §4.1) | Offline `.metal` -> `.air` -> `.metallib` shader compilation; run via host-side `mobilebuildmcp` (`xcodebuild`) or unsandboxed |
 | `xctrace` | `/usr/bin/xctrace` | `27.2` (`27B52`); **crashes inside terminal sandbox** writing InstrumentsCLI cache (see §4.1) | Instruments trace recording/export; invoke via `axiom_xcprof_*` or `memorydetective` MCP servers |
 | `asc` | `/opt/homebrew/bin/asc` | `7.8.0` | Apple Notary API v2 (`asc notarization package|submit|staple|validate|status|log|list`), `asc xcode archive|doctor|version`, `asc signing run` |
-| `cua-driver` | `/Users/patricedery/.local/bin/cua-driver` | `0.68.0` | Background-safe native macOS GUI automation, AX + screenshot inspection, ScreenCaptureKit recording |
+| `cua-driver` | `~/.local/bin/cua-driver` | `0.68.0` | Background-safe native macOS GUI automation, AX + screenshot inspection, ScreenCaptureKit recording |
 | `swiftlint` / `xcrun swift-format` / Apple `clang-format` | `/opt/homebrew/bin/swiftlint`, Xcode toolchain | `0.65.1` / `6.4.4` / `21.0.0` | Automated Swift 6 and C++23 formatting and lint gates |
 | `lldb`, `atos`, `symbols`, `dsymutil`, `codesign`, `xcrun stapler`, `xcrun notarytool` | `/usr/bin/*`, Xcode toolchain | Installed | Native debugging, symbolication, signing verification, ticket stapling |
 | `brew` / `git` / `python3` / `pkg-config` | `/opt/homebrew/bin`, `/usr/bin` | Homebrew `7.0.17` · Git `2.54.0` · Python `3.15.2` | Dependency & script tooling |
@@ -54,7 +54,7 @@ Verified directly inside `/Applications/Xcode.app/Contents/Applications/Instrume
 
 ## 2. Installed Antigravity MCP Servers & Skills Audit
 
-### 2.1 Core Apple-Development MCP Servers (`/Users/patricedery/.gemini/antigravity/mcp/`)
+### 2.1 Core Apple-Development MCP Servers (`~/.gemini/antigravity/mcp/`)
 
 #### 1. `axiom` (`axiom-mcp` v27.8.1 · 19 tools · `instructions.md` present)
 - **Knowledge & Audit Tools (4):**
@@ -120,7 +120,7 @@ Verified directly inside `/Applications/Xcode.app/Contents/Applications/Instrume
 - **Rules:** Max 3 calls per tool per question; never pass proprietary code, keys, or secrets; prefer over web search for third-party C++23/Swift/CMake library APIs (CMake 4, Catch2/GoogleTest, FFmpeg `libavcodec`, Oaknut/AsmJit, Capstone, zstd/lz4, Swift Testing, Sparkle).
 
 #### 7. Bonus Pre-Installed Non-Apple-Exclusive MCPs Useful for Xello
-Inspection of `/Users/patricedery/.gemini/antigravity/mcp/` revealed three additional configured MCP servers that directly fill gaps in an Xbox 360 emulator workflow:
+Inspection of `~/.gemini/antigravity/mcp/` revealed three additional configured MCP servers that directly fill gaps in an Xbox 360 emulator workflow:
 - **`lldb-mcp`** (2 tools: `debugger_list`, `command`) — fills the **macOS native LLDB gap** left by MobileBuildMCP's simulator-only `debugging` workflow; essential for live inspection of ARM64 JIT code buffers, `SIGSEGV`/`EXC_BAD_ACCESS` writewatch traps, register state, and C++23/Swift mixed stacks.
 - **`pyghidra-mcp`** (20 tools: `import_binary`, `decompile_function`, `disassemble`, `list_imports`, `list_exports`, `list_xrefs`, `search_code`, `gen_callgraph`, etc.) — valuable for clean-room analysis of homebrew / test PPC64 XEX2 binaries, ABI/calling-convention verification, and kernel ordinal dispatch inspection.
 - **`perfetto-mcp`** (12 tools) — Android-oriented by default (`anr_*`, `binder_*`), **but** its generic `execute_sql_query` and `find_slices` work on standard Perfetto `.pftrace` files if Xello instruments its C++23 JIT/GPU scheduler with Perfetto SDK track events for cross-thread timeline SQL queries.
@@ -129,15 +129,15 @@ Inspection of `/Users/patricedery/.gemini/antigravity/mcp/` revealed three addit
 
 | Skill File | Version / Scope | Key Actionable Directives & Constraints |
 |---|---|---|
-| `/Users/patricedery/.gemini/config/skills/axiom/SKILL.md` | Axiom MCP companion | Token-lean lookup (`axiom_search_skills` -> sectioned `axiom_read_skill`); pair `mobilebuildmcp` for builds/tests with `axiom` for Apple guidance, audits, `xcsym`, `xcprof`, and `/opt/homebrew/bin/xcproject`. |
-| `/Users/patricedery/.gemini/config/skills/mobilebuildmcp/SKILL.md` | MobileBuildMCP companion | Prefer over raw `xcodebuild`/`xcrun`; always run `session_show_defaults` first; check `.mobilebuildmcp/config.yaml` when workflow tools are absent. |
-| `/Users/patricedery/.gemini/config/skills/swift-mlx/SKILL.md` (+ `wired-memory.md`, `custom-kernels.md`) | MLX Swift (`MLX`, `MLXNN`, `MLXFast`, `WiredMemoryManager`) | `MLXArray` is **not `Sendable`**, global `evalLock` serializes streams, lazy graphs require explicit `eval()`, encapsulate inside actors, use `WiredMemoryTicket.withWiredLimit` (never deprecated `GPU.withWiredLimit`/`Memory.withWiredLimit`). |
-| `/Users/patricedery/.gemini/config/skills/impeccable/SKILL.md` (+ `mode-operate.md`, `craft-floor.md`, `ios.md`, `audit.native.md`) | v4.12.0 (`PRODUCT.md`, `DESIGN.md`, 20+ commands) | Run `impeccable context` once per session; load `craft-floor.md` before any UI edit; select surface **Mode** (`Operate` for emulator library/settings/debugger, `Experience` for game viewport). **Gap:** ships `ios.md` and `android.md`, **no `macos.md`** — must pair with Axiom's macOS/Liquid Glass skills and Sosumi HIG. |
-| `/Users/patricedery/.gemini/config/plugins/asc/skills/asc-notarization/SKILL.md` | Developer ID signing & Notary API v2 | Preflight `security find-identity` + fix broken trust settings; archive -> `xcodebuild -exportArchive` (`method: developer-id`) -> verify chain & timestamp -> `asc notarization submit --wait` -> `asc notarization log` on failure -> `staple`. |
-| `/Users/patricedery/.gemini/config/plugins/asc/skills/asc-xcode-build/SKILL.md` | `asc xcode` build/archive/export/version | Prefer `asc xcode archive` & `asc xcode version edit/bump`; note `asc xcode export --method` only accepts `app-store-connect`, `release-testing`, `debugging`, `enterprise` — **use `xcodebuild -exportArchive` for `developer-id`**. |
-| `/Users/patricedery/.gemini/config/plugins/asc/skills/asc-signing-setup/SKILL.md` | Certs, profiles, `asc signing sync` / `asc signing run` | Developer ID certs cannot be created via ASC API (use Developer Portal); `asc signing sync push` rejects private-identity sync for `MAC_APP_DIRECT`; use `asc signing run` for ephemeral-keychain CI exports. |
-| `/Users/patricedery/.gemini/config/plugins/asc/rules/AGENTS.md` + `asc-cli-usage/SKILL.md` | `asc` safety & CLI conventions | Always run `asc auth status` / `asc doctor` first; API/Keychain calls require running outside terminal sandbox; prefer `--read-only` / `ASC_READ_ONLY=1` / `validate`; **always confirm with user before mutating/publishing/revoking**. |
-| `/Users/patricedery/.gemini/config/plugins/cua-driver/skills/cua-driver/SKILL.md` (+ `MACOS.md`, `RUNTIME.md`) | v0.68.0 macOS GUI automation | Strict no-foreground contract; `launch_app` + targeted `get_window_state` + `run_steps({observe:{}})` + `verify_state`; check TCC Accessibility + Screen Recording + macOS 26+ direct-capture consent via `cua-driver permissions status --json`. |
+| `~/.gemini/config/skills/axiom/SKILL.md` | Axiom MCP companion | Token-lean lookup (`axiom_search_skills` -> sectioned `axiom_read_skill`); pair `mobilebuildmcp` for builds/tests with `axiom` for Apple guidance, audits, `xcsym`, `xcprof`, and `/opt/homebrew/bin/xcproject`. |
+| `~/.gemini/config/skills/mobilebuildmcp/SKILL.md` | MobileBuildMCP companion | Prefer over raw `xcodebuild`/`xcrun`; always run `session_show_defaults` first; check `.mobilebuildmcp/config.yaml` when workflow tools are absent. |
+| `~/.gemini/config/skills/swift-mlx/SKILL.md` (+ `wired-memory.md`, `custom-kernels.md`) | MLX Swift (`MLX`, `MLXNN`, `MLXFast`, `WiredMemoryManager`) | `MLXArray` is **not `Sendable`**, global `evalLock` serializes streams, lazy graphs require explicit `eval()`, encapsulate inside actors, use `WiredMemoryTicket.withWiredLimit` (never deprecated `GPU.withWiredLimit`/`Memory.withWiredLimit`). |
+| `~/.gemini/config/skills/impeccable/SKILL.md` (+ `mode-operate.md`, `craft-floor.md`, `ios.md`, `audit.native.md`) | v4.12.0 (`PRODUCT.md`, `DESIGN.md`, 20+ commands) | Run `impeccable context` once per session; load `craft-floor.md` before any UI edit; select surface **Mode** (`Operate` for emulator library/settings/debugger, `Experience` for game viewport). **Gap:** ships `ios.md` and `android.md`, **no `macos.md`** — must pair with Axiom's macOS/Liquid Glass skills and Sosumi HIG. |
+| `~/.gemini/config/plugins/asc/skills/asc-notarization/SKILL.md` | Developer ID signing & Notary API v2 | Preflight `security find-identity` + fix broken trust settings; archive -> `xcodebuild -exportArchive` (`method: developer-id`) -> verify chain & timestamp -> `asc notarization submit --wait` -> `asc notarization log` on failure -> `staple`. |
+| `~/.gemini/config/plugins/asc/skills/asc-xcode-build/SKILL.md` | `asc xcode` build/archive/export/version | Prefer `asc xcode archive` & `asc xcode version edit/bump`; note `asc xcode export --method` only accepts `app-store-connect`, `release-testing`, `debugging`, `enterprise` — **use `xcodebuild -exportArchive` for `developer-id`**. |
+| `~/.gemini/config/plugins/asc/skills/asc-signing-setup/SKILL.md` | Certs, profiles, `asc signing sync` / `asc signing run` | Developer ID certs cannot be created via ASC API (use Developer Portal); `asc signing sync push` rejects private-identity sync for `MAC_APP_DIRECT`; use `asc signing run` for ephemeral-keychain CI exports. |
+| `~/.gemini/config/plugins/asc/rules/AGENTS.md` + `asc-cli-usage/SKILL.md` | `asc` safety & CLI conventions | Always run `asc auth status` / `asc doctor` first; API/Keychain calls require running outside terminal sandbox; prefer `--read-only` / `ASC_READ_ONLY=1` / `validate`; **always confirm with user before mutating/publishing/revoking**. |
+| `~/.gemini/config/plugins/cua-driver/skills/cua-driver/SKILL.md` (+ `MACOS.md`, `RUNTIME.md`) | v0.68.0 macOS GUI automation | Strict no-foreground contract; `launch_app` + targeted `get_window_state` + `run_steps({observe:{}})` + `verify_state`; check TCC Accessibility + Screen Recording + macOS 26+ direct-capture consent via `cua-driver permissions status --json`. |
 
 ---
 
@@ -207,7 +207,7 @@ xello/
    - Initialize `.mobilebuildmcp/config.yaml` via:
      ```json
      session_set_defaults({
-       "projectPath": "/Users/patricedery/Coding projects/x-metal/Xello.xcodeproj",
+       "projectPath": "<REPO_ROOT>/Xello.xcodeproj",
        "scheme": "Xello",
        "configuration": "Debug",
        "arch": "arm64",

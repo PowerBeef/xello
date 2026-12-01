@@ -62,6 +62,7 @@ static_assert(std::is_trivially_copyable_v<Vec128>);
 // (never forwarded to title HLE callbacks or counted in extern_calls stats).
 inline constexpr std::uint64_t ppc_internal_sync_fpcr_extern_id = 0xFFFF'FFFE'0000'0001ULL;
 inline constexpr std::uint64_t ppc_internal_icbi_extern_id = 0xFFFF'FFFE'0000'0002ULL;
+inline constexpr std::uint64_t ppc_internal_sync_vscr_extern_id = 0xFFFF'FFFE'0000'0003ULL;
 
 // Xenon PowerPC 64-bit + VMX128 per-hardware-thread architectural context.
 // Aligned to Apple Silicon & Xenon's exact 128-byte cache line size to eliminate
@@ -99,6 +100,9 @@ struct alignas(128) PPCContext {
   std::uint8_t* dirty_table_base = nullptr;  // 128 KiB 4 KiB dirty table (x22)
   void* kernel_state = nullptr;              // xello::kernel::KernelState*
   void* thread_state = nullptr;              // Owning XThread / execution state
+  // Expected guest LR matching the active ARM64 host x30 return address (BUG-03 dynamic blr).
+  // Fits in Cache Line 2 padding before alignas(128) reserve_addr (zero sizeof growth).
+  std::uint64_t host_return_lr = 0U;
 
   // ---- Cache Line 3: Hardened 128-byte LL/SC reservation granule state ----
   // Separated onto its own 128-byte cache line so reservation claims never false-share
@@ -279,6 +283,10 @@ static_assert(sizeof(PPCContext::v) == 2048U);
 
 [[nodiscard]] constexpr std::size_t OffsetOfThreadState() noexcept {
   return offsetof(PPCContext, thread_state);
+}
+
+[[nodiscard]] constexpr std::size_t OffsetOfHostReturnLr() noexcept {
+  return offsetof(PPCContext, host_return_lr);
 }
 
 [[nodiscard]] constexpr std::size_t OffsetOfReserveAddr() noexcept {

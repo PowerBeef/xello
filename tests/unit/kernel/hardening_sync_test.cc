@@ -48,6 +48,9 @@ constexpr std::uint32_t PpcOri(std::uint32_t ra, std::uint32_t rs, std::uint16_t
 constexpr std::uint32_t PpcLwz(std::uint32_t rd, std::uint32_t ra, std::int16_t d) noexcept {
   return (32U << 26U) | (rd << 21U) | (ra << 16U) | static_cast<std::uint16_t>(d);
 }
+constexpr std::uint32_t PpcLbz(std::uint32_t rd, std::uint32_t ra, std::int16_t d) noexcept {
+  return (34U << 26U) | (rd << 21U) | (ra << 16U) | static_cast<std::uint16_t>(d);
+}
 constexpr std::uint32_t PpcStw(std::uint32_t rs, std::uint32_t ra, std::int16_t d) noexcept {
   return (36U << 26U) | (rs << 21U) | (ra << 16U) | static_cast<std::uint16_t>(d);
 }
@@ -685,10 +688,10 @@ TEST_CASE("CRIT-11 & CRIT-03: XamTaskSchedule runs at PASSIVE_LEVEL off DPC and 
   fx.mem.Write<std::uint32_t>(out_va + 8U, 0U);           // done flag
 
   // Guest task callback(r3=param_ptr, r4=task_handle):
-  //   reads KPCR+0x150 (dpc_active) -> [r3+0], KPCR+0x154 (current_irql) -> [r3+4], writes 1 ->
-  //   [r3+8].
+  //   reads KPCR+0x150 (dpc_active) -> [r3+0], KPCR+0x10B (1-byte current_irql) -> [r3+4], writes
+  //   1 -> [r3+8].
   const std::uint32_t task_prog[] = {
-      PpcLwz(5U, 13U, 0x150), PpcLwz(6U, 13U, 0x154), PpcStw(5U, 3U, 0), PpcStw(6U, 3U, 4),
+      PpcLwz(5U, 13U, 0x150), PpcLbz(6U, 13U, 0x10B), PpcStw(5U, 3U, 0), PpcStw(6U, 3U, 4),
       PpcAddi(7U, 0U, 1),     PpcStw(7U, 3U, 8),      ppc_blr,
   };
   WriteGuestWords(fx.mem, code_va, task_prog);
@@ -773,4 +776,43 @@ TEST_CASE("CRIT-11 & CRIT-03: XamTaskSchedule runs at PASSIVE_LEVEL off DPC and 
   CHECK(actx.r[3] == SignExtendStatus(0x8007000EU));
 
   (void)fx.mem.Deallocate(code_va);
+}
+
+TEST_CASE("BUG-13: KeEnterCriticalRegion / KeLeaveCriticalRegion gates DeliverPendingApcs",
+          "[kernel][hardening][apc]") {
+  SyncHardeningFixture fx(/*init_backend=*/false, /*register_xam=*/false);
+
+  std::atomic<bool> apc_ran{false};
+  std::atomic<std::int32_t> depth_inside{-1};
+  std::atomic<std::int32_t> depth_after{-1};
+  std::atomic<std::size_t> delivered_inside{99U};
+  std::atomic<std::uint32_t> status_inside{0xDEADU};
+  std::atomic<std::uint32_t> status_after{0xDEADU};
+
+  auto worker = MakeObject<XHostThread>(
+      &fx.ks, "bug13-crit-region-apc", [&](XHostThread& self) -> std::uint32_t {
+        auto ctx = fx.MakeCtx({});
+        KeEnterCriticalRegion(fx.ks, ctx);
+        depth_inside.store(self.apc_disable_count(), std::memory_order_release);
+
+        self.EnqueueHostApc([&]() { apc_ran.store(true, std::memory_order_release); });
+        delivered_inside.store(self.DeliverPendingApcs(), std::memory_order_release);
+        status_inside.store(self.DelayExecution(/*alertable=*/true, 0), std::memory_order_release);
+        CHECK_FALSE(self.TestAlert());
+        CHECK_FALSE(apc_ran.load(std::memory_order_acquire));
+
+        KeLeaveCriticalRegion(fx.ks, ctx);
+        depth_after.store(self.apc_disable_count(), std::memory_order_release);
+        status_after.store(self.DelayExecution(/*alertable=*/true, 0), std::memory_order_release);
+        return 0U;
+      });
+  REQUIRE(worker->Create(/*register_in_kernel=*/true));
+  worker->Join();
+
+  CHECK(depth_inside.load() == 1);
+  CHECK(delivered_inside.load() == 0U);
+  CHECK(status_inside.load() == x_status_success);
+  CHECK(depth_after.load() == 0);
+  CHECK(status_after.load() == x_status_user_apc);
+  CHECK(apc_ran.load());
 }

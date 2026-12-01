@@ -651,14 +651,31 @@ void VdSetGraphicsInterruptCallback(KernelState& ks, cpu::ppc::PPCContext& ctx) 
       KernelState* ks_ptr = &ks;
       std::weak_ptr<XboxkrnlState> weak_state = state;
       gs->SetInterruptCallback([ks_ptr, weak_state = std::move(weak_state), callback_routine,
-                                user_data](std::uint32_t source, std::uint32_t /*cpu*/) {
+                                user_data](std::uint32_t source, std::uint32_t cpu) {
         const auto strong_state = weak_state.lock();
         if (!strong_state || !ks_ptr->IsInitialized() || ks_ptr->IsShuttingDown()) {
           return;
         }
         ks_ptr->RefreshKeTimeStampBundle();
-        // Route VBlank / swap interrupt into KernelState's DpcDispatcher -> XHostThread.
-        ks_ptr->QueueDpc(callback_routine, source, user_data);
+        // Route VBlank / PM4_INTERRUPT into KernelState's DpcDispatcher -> XHostThread.
+        // For PM4_INTERRUPT (source == 1), `cpu` carries the 6-bit Xenon hardware-thread mask
+        // from the packet payload; dispatch once per set bit with authentic KPCR->current_cpu
+        // (0..5) so d3d9.lib clears `SCRATCH_REG0 &= ~(1 << KPCR->current_cpu)` immediately.
+        if (source == gpu::swap_interrupt_source) {
+          const std::uint32_t cpu_mask = cpu & 0x3FU;
+          if (cpu_mask != 0U) {
+            for (std::uint32_t hw = 0U; hw < max_hardware_threads; ++hw) {
+              if ((cpu_mask & (1U << hw)) != 0U) {
+                ks_ptr->QueueDpcOnCpu(hw, callback_routine, source, user_data);
+              }
+            }
+          } else {
+            ks_ptr->QueueDpcOnCpu(0U, callback_routine, source, user_data);
+          }
+          return;
+        }
+        const std::uint32_t target_cpu = (cpu < max_hardware_threads) ? cpu : 0U;
+        ks_ptr->QueueDpcOnCpu(target_cpu, callback_routine, source, user_data);
       });
     }
   }

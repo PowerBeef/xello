@@ -60,12 +60,12 @@ inline constexpr std::uint8_t k_dispatcher_sync_timer = 9U;
   memory::Memory* mem = ks.memory();
   if (XThread* cur = XThread::GetCurrentThread();
       cur != nullptr && cur->kpcr_guest_addr() != 0U && mem != nullptr && mem->IsInitialized()) {
-    return mem->Read<std::uint32_t>(cur->kpcr_guest_addr() + offsetof(GuestKpcr, current_irql));
+    return mem->Read<std::uint8_t>(cur->kpcr_guest_addr() + offsetof(GuestKpcr, current_irql));
   }
   if (ctx.r[13] != 0ULL && mem != nullptr && mem->IsInitialized()) {
     const auto kpcr_va = static_cast<std::uint32_t>(ctx.r[13]);
     if (mem->shadow_page_table().LoadAddress(kpcr_va).IsAllocated()) {
-      return mem->Read<std::uint32_t>(kpcr_va + offsetof(GuestKpcr, current_irql));
+      return mem->Read<std::uint8_t>(kpcr_va + offsetof(GuestKpcr, current_irql));
     }
   }
   const auto state = GetXboxkrnlState(ks);
@@ -79,21 +79,22 @@ inline constexpr std::uint8_t k_dispatcher_sync_timer = 9U;
 
 void SetCurrentIrql(KernelState& ks, const cpu::ppc::PPCContext& ctx, std::uint32_t new_irql) {
   memory::Memory* mem = ks.memory();
+  const auto irql_byte = static_cast<std::uint8_t>(new_irql & 0xFFU);
   if (XThread* cur = XThread::GetCurrentThread();
       cur != nullptr && cur->kpcr_guest_addr() != 0U && mem != nullptr && mem->IsInitialized()) {
-    mem->Write<std::uint32_t>(cur->kpcr_guest_addr() + offsetof(GuestKpcr, current_irql), new_irql);
+    mem->Write<std::uint8_t>(cur->kpcr_guest_addr() + offsetof(GuestKpcr, current_irql), irql_byte);
     return;
   }
   if (ctx.r[13] != 0ULL && mem != nullptr && mem->IsInitialized()) {
     const auto kpcr_va = static_cast<std::uint32_t>(ctx.r[13]);
     if (mem->shadow_page_table().LoadAddress(kpcr_va).IsAllocated()) {
-      mem->Write<std::uint32_t>(kpcr_va + offsetof(GuestKpcr, current_irql), new_irql);
+      mem->Write<std::uint8_t>(kpcr_va + offsetof(GuestKpcr, current_irql), irql_byte);
       return;
     }
   }
   const auto state = GetXboxkrnlState(ks);
   std::scoped_lock lock(state->sync_mutex);
-  state->host_thread_irql[XObject::CurrentWaiterThreadId()] = new_irql;
+  state->host_thread_irql[XObject::CurrentWaiterThreadId()] = irql_byte;
 }
 
 [[nodiscard]] std::shared_ptr<CriticalSectionHostState> GetOrCreateCriticalSection(
@@ -1646,6 +1647,9 @@ void KeInsertQueueDpc(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 // ============================================================================
 
 void KeEnterCriticalRegion(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  if (XThread* cur = XThread::GetCurrentThread(); cur != nullptr) {
+    cur->EnterCriticalRegion();
+  }
   const auto state = GetXboxkrnlState(ks);
   std::scoped_lock lock(state->sync_mutex);
   ++state->thread_critical_region_depth[XObject::CurrentWaiterThreadId()];
@@ -1653,6 +1657,9 @@ void KeEnterCriticalRegion(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 }
 
 void KeLeaveCriticalRegion(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  if (XThread* cur = XThread::GetCurrentThread(); cur != nullptr) {
+    cur->LeaveCriticalRegion();
+  }
   const auto state = GetXboxkrnlState(ks);
   std::scoped_lock lock(state->sync_mutex);
   auto& depth = state->thread_critical_region_depth[XObject::CurrentWaiterThreadId()];
@@ -2024,11 +2031,21 @@ void KeTlsGetValue(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   }
   memory::Memory* mem = ks.memory();
   if (ctx.r[13] != 0ULL && slot < max_tls_slots && mem != nullptr && mem->IsInitialized()) {
+    // Non-XThread fallback: resolve dynamic TLS slot array via KPCR+0x100 -> KTHREAD+0x68
+    // (tls_address) so we NEVER read or corrupt static `.tls` data at KPCR+0x00!
     const auto kpcr_va = static_cast<std::uint32_t>(ctx.r[13]);
-    const auto tls_ptr = mem->Read<std::uint32_t>(kpcr_va);
-    if (tls_ptr != 0U) {
-      ReturnU32(ctx, mem->Read<std::uint32_t>(tls_ptr + (slot * 4U)));
-      return;
+    if (mem->shadow_page_table().LoadAddress(kpcr_va).IsAllocated()) {
+      const auto kthread_va =
+          mem->Read<std::uint32_t>(kpcr_va + offsetof(GuestKpcr, current_thread));
+      if (kthread_va != 0U && mem->shadow_page_table().LoadAddress(kthread_va).IsAllocated()) {
+        const auto tls_addr =
+            mem->Read<std::uint32_t>(kthread_va + offsetof(GuestKthread, tls_address));
+        if (tls_addr != 0U &&
+            mem->shadow_page_table().LoadAddress(tls_addr + (slot * 4U)).IsAllocated()) {
+          ReturnU32(ctx, mem->Read<std::uint32_t>(tls_addr + (slot * 4U)));
+          return;
+        }
+      }
     }
   }
   const auto state = GetXboxkrnlState(ks);
@@ -2055,12 +2072,22 @@ void KeTlsSetValue(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   }
   memory::Memory* mem = ks.memory();
   if (ctx.r[13] != 0ULL && mem != nullptr && mem->IsInitialized()) {
+    // Non-XThread fallback: resolve dynamic TLS slot array via KPCR+0x100 -> KTHREAD+0x68
+    // (tls_address) so we NEVER corrupt static `.tls` data at KPCR+0x00!
     const auto kpcr_va = static_cast<std::uint32_t>(ctx.r[13]);
-    const auto tls_ptr = mem->Read<std::uint32_t>(kpcr_va);
-    if (tls_ptr != 0U) {
-      mem->Write<std::uint32_t>(tls_ptr + (slot * 4U), value);
-      ReturnBool(ctx, true);
-      return;
+    if (mem->shadow_page_table().LoadAddress(kpcr_va).IsAllocated()) {
+      const auto kthread_va =
+          mem->Read<std::uint32_t>(kpcr_va + offsetof(GuestKpcr, current_thread));
+      if (kthread_va != 0U && mem->shadow_page_table().LoadAddress(kthread_va).IsAllocated()) {
+        const auto tls_addr =
+            mem->Read<std::uint32_t>(kthread_va + offsetof(GuestKthread, tls_address));
+        if (tls_addr != 0U &&
+            mem->shadow_page_table().LoadAddress(tls_addr + (slot * 4U)).IsAllocated()) {
+          mem->Write<std::uint32_t>(tls_addr + (slot * 4U), value);
+          ReturnBool(ctx, true);
+          return;
+        }
+      }
     }
   }
   const auto state = GetXboxkrnlState(ks);

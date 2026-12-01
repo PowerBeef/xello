@@ -618,6 +618,9 @@ bool A64Emitter::EmitVecInstr(const hir::HIRInstr* instr) {
 
       if (mode == hir::VecShiftMode::kByte128 || mode == hir::VecShiftMode::kBit128) {
         // 128-bit byte or bit shift via clean stack-marshaled runtime helper (zero aliasing).
+        if (ModuleHasVmxFp()) {
+          EnsureFpcrMode(FpcrMode::kScalar);
+        }
         const LiveSaveState live = ComputeLiveAcross(instr);
         {
           ScopedTempVec tv_src(*this, 0U, 0U);
@@ -1406,6 +1409,9 @@ bool A64Emitter::EmitVecInstr(const hir::HIRInstr* instr) {
 
     case hir::Opcode::kVecLog2:
     case hir::Opcode::kVecExp2: {
+      if (ModuleHasVmxFp()) {
+        EnsureFpcrMode(FpcrMode::kScalar);
+      }
       const LiveSaveState live = ComputeLiveAcross(instr);
       {
         ScopedTempVec tv_src(*this, 0U, 0U);
@@ -1539,6 +1545,9 @@ bool A64Emitter::EmitVecInstr(const hir::HIRInstr* instr) {
       }
 
       // Exotic D3D vertex packing formats (D3DCOLOR, FLOAT16_2/4, UINT/SINT_2101010, SHORT/USHORT).
+      if (ModuleHasVmxFp()) {
+        EnsureFpcrMode(FpcrMode::kScalar);
+      }
       const LiveSaveState live = ComputeLiveAcross(instr);
       {
         ScopedTempVec tv0(*this, 0U, 0U);
@@ -1608,6 +1617,9 @@ bool A64Emitter::EmitVecInstr(const hir::HIRInstr* instr) {
       }
 
       // Exotic D3D vertex unpacking formats.
+      if (ModuleHasVmxFp()) {
+        EnsureFpcrMode(FpcrMode::kScalar);
+      }
       const LiveSaveState live = ComputeLiveAcross(instr);
       {
         ScopedTempVec tv0(*this, 0U, 0U);

@@ -25,7 +25,7 @@ disc_labels = ["Disc 1 (Play Disc)", "Disc 2 (Car & Track Content Install)"]
 [cvars.gpu]
 edram_mode = "auto"
 readback_mode = "auto"
-edr_enabled = true
+hdr_edr = true
 
 [cvars.memory]
 protect_zero = true

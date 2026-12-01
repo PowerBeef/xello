@@ -58,8 +58,12 @@ TEST_CASE("DirtyTracker polarity, Memory store-before-dirty integration, and wra
   CHECK(count == 4U);
   CHECK(consumed_pages == std::vector<std::uint32_t>{0U, 1U, 5U, 10U});
 
-  // Consumed pages are now clean (1); re-consuming finds 0 dirty pages.
-  CHECK(tracker.RawTableData()[0] == xello::memory::DirtyTracker::clean_state);
+  // Consumed pages are now clean for default consumer (kTextureCache); re-consuming finds 0 pages,
+  // while other consumers (e.g. kVertexBufferCache) still see the page dirty until they consume!
+  CHECK((tracker.RawTableData()[0] &
+         xello::memory::DirtyConsumerBit(xello::memory::DirtyConsumer::kTextureCache)) != 0U);
+  CHECK(!tracker.IsPageDirty(0U, xello::memory::DirtyConsumer::kTextureCache));
+  CHECK(tracker.IsPageDirty(0U, xello::memory::DirtyConsumer::kVertexBufferCache));
   CHECK(tracker.ConsumeDirtyPagesInRange(0U, 16U * xello::memory::guest_page_size_4k,
                                          [](std::uint32_t) {}) == 0U);
 }
@@ -302,5 +306,118 @@ TEST_CASE("ShadowPageTable and DirtyTracker cover OOB, SMC clear, MarkAllDirty, 
     const std::uint32_t hw = xello::memory::DirtyTracker::HashBytes(sample.data(), len, 0U);
     const std::uint32_t sw = software_crc32c(sample.data(), len, 0U);
     REQUIRE(hw == sw);
+  }
+}
+
+TEST_CASE("BUG-06: DirtyTracker multi-consumer active-low bitmask never blinds sibling consumers",
+          "[memory][dirty][bug06]") {
+  using xello::memory::DirtyConsumer;
+  using xello::memory::DirtyConsumerBit;
+  using xello::memory::DirtyTracker;
+
+  auto tracker = std::make_unique<DirtyTracker>();
+  constexpr std::uint32_t k_page = 7U;
+  constexpr std::uint32_t k_phys_addr = k_page * xello::memory::guest_page_size_4k;
+
+  // Starts clean for ALL consumers (0xFF).
+  CHECK(tracker->RawTableData()[k_page] == DirtyTracker::clean_state);
+  CHECK(!tracker->IsPageDirty(k_page, DirtyConsumer::kTextureCache));
+  CHECK(!tracker->IsPageDirty(k_page, DirtyConsumer::kVertexBufferCache));
+  CHECK(!tracker->IsPageDirty(k_page, DirtyConsumer::kIndexBufferCache));
+
+  // Single 0x00 store (matching inline JIT STLRB WZR) marks ALL 8 consumers dirty simultaneously!
+  tracker->MarkPageDirty(k_page);
+  CHECK(tracker->RawTableData()[k_page] == DirtyTracker::dirty_state);
+  CHECK(tracker->IsPageDirty(k_page, DirtyConsumer::kTextureCache));
+  CHECK(tracker->IsPageDirty(k_page, DirtyConsumer::kVertexBufferCache));
+  CHECK(tracker->IsPageDirty(k_page, DirtyConsumer::kIndexBufferCache));
+  CHECK(tracker->HasDirtyPagesInRange(k_phys_addr, xello::memory::guest_page_size_4k,
+                                      DirtyConsumer::kVertexBufferCache));
+
+  // Consumer 1 (TextureCache) consumes the page: must NOT clear Consumer 2 (VertexBufferCache)!
+  CHECK(tracker->ConsumeDirtyPage(k_page, DirtyConsumer::kTextureCache));
+  CHECK(!tracker->ConsumeDirtyPage(k_page, DirtyConsumer::kTextureCache));
+  CHECK(!tracker->IsPageDirty(k_page, DirtyConsumer::kTextureCache));
+  CHECK(tracker->IsPageDirty(k_page, DirtyConsumer::kVertexBufferCache));
+  CHECK(tracker->IsPageDirty(k_page, DirtyConsumer::kIndexBufferCache));
+
+  // Consumer 2 (VertexBufferCache) independently observes and consumes the exact same write!
+  std::vector<std::uint32_t> vb_pages;
+  const std::uint32_t vb_count = tracker->ConsumeDirtyPagesInRange(
+      k_phys_addr, xello::memory::guest_page_size_4k,
+      [&vb_pages](std::uint32_t p) { vb_pages.push_back(p); }, DirtyConsumer::kVertexBufferCache);
+  CHECK(vb_count == 1U);
+  CHECK(vb_pages == std::vector<std::uint32_t>{k_page});
+  CHECK(!tracker->IsPageDirty(k_page, DirtyConsumer::kVertexBufferCache));
+  CHECK(tracker->IsPageDirty(k_page, DirtyConsumer::kIndexBufferCache));
+
+  // Verify exact active-low bitmask byte: bits 0 and 1 set, bits 2..7 still 0.
+  const auto expected_mask =
+      static_cast<std::uint8_t>(DirtyConsumerBit(DirtyConsumer::kTextureCache) |
+                                DirtyConsumerBit(DirtyConsumer::kVertexBufferCache));
+  CHECK(tracker->RawTableData()[k_page] == expected_mask);
+
+  // Subsequent CPU write (STLRB WZR -> 0x00) re-dirties ALL consumers atomically!
+  tracker->MarkPageDirty(k_page);
+  CHECK(tracker->IsPageDirty(k_page, DirtyConsumer::kTextureCache));
+  CHECK(tracker->IsPageDirty(k_page, DirtyConsumer::kVertexBufferCache));
+
+  // Concurrent two-consumer stress test: 4 CPU writer threads + 2 independent consumers polling
+  // the same 32 pages concurrently with zero lost final writes for EITHER consumer!
+  constexpr std::uint32_t k_writers = 4U;
+  constexpr std::uint32_t k_pages = 32U;
+  constexpr std::uint32_t k_iters = 10000U;
+  tracker->ResetAllClean();
+  std::vector<std::atomic<std::uint64_t>> page_versions(k_pages);
+  for (auto& v : page_versions) {
+    v.store(0ULL, std::memory_order_relaxed);
+  }
+  std::array<std::uint64_t, k_pages> seen_tex{};
+  std::array<std::uint64_t, k_pages> seen_vb{};
+  std::atomic<bool> done{false};
+
+  auto run_consumer = [&](DirtyConsumer consumer, std::array<std::uint64_t, k_pages>& seen) {
+    auto drain = [&]() {
+      tracker->ConsumeDirtyPagesInRange(
+          0U, k_pages * xello::memory::guest_page_size_4k,
+          [&](std::uint32_t p) {
+            const std::uint64_t v = page_versions[p].load(std::memory_order_acquire);
+            if (v > seen[p]) {
+              seen[p] = v;
+            }
+          },
+          consumer);
+    };
+    while (!done.load(std::memory_order_acquire)) {
+      drain();
+    }
+    drain();
+  };
+
+  std::thread t_tex(run_consumer, DirtyConsumer::kTextureCache, std::ref(seen_tex));
+  std::thread t_vb(run_consumer, DirtyConsumer::kVertexBufferCache, std::ref(seen_vb));
+
+  std::vector<std::thread> writers;
+  writers.reserve(k_writers);
+  for (std::uint32_t w = 0U; w < k_writers; ++w) {
+    writers.emplace_back([&, w]() {
+      for (std::uint32_t i = 0U; i < k_iters; ++i) {
+        const std::uint32_t p = (w * 7U + i) % k_pages;
+        page_versions[p].fetch_add(1ULL, std::memory_order_release);
+        tracker->MarkPageDirty(p);
+      }
+    });
+  }
+  for (auto& t : writers) {
+    t.join();
+  }
+  done.store(true, std::memory_order_release);
+  t_tex.join();
+  t_vb.join();
+
+  for (std::uint32_t p = 0U; p < k_pages; ++p) {
+    const std::uint64_t final_v = page_versions[p].load(std::memory_order_acquire);
+    REQUIRE(seen_tex[p] == final_v);
+    REQUIRE(seen_vb[p] == final_v);
   }
 }

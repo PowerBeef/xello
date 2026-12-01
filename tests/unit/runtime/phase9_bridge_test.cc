@@ -273,7 +273,7 @@ void WriteTextFile(const fs::path& path, std::string_view text) {
   align_hdr(4U);
   const auto imp_off = static_cast<std::uint32_t>(hdr.size());
   constexpr std::string_view k_lib_name = "xboxkrnl.exe";
-  const std::size_t str_tbl_sz = AlignUp<std::size_t>(k_lib_name.size() + 1U, 4U);
+  const auto str_tbl_sz = AlignUp<std::size_t>(k_lib_name.size() + 1U, 4U);
   const std::uint32_t ver_raw = (2U << 28U) | (17559U << 8U);
   const std::uint32_t entry_sz = 0x28U + (2U * 4U);
   const std::uint32_t imp_total = 12U + static_cast<std::uint32_t>(str_tbl_sz) + entry_sz;
@@ -1351,4 +1351,150 @@ TEST_CASE("Hardening Bridge: 4 newly wired Settings APIs & 3 playtest/capture ho
   }
 
   REQUIRE(xello_engine_stop(engine) == 0);
+}
+
+TEST_CASE("Audit BUG-16: Lazy xello_engine_create, cache-clear IDLE guard & RUNNING after main",
+          "[runtime][bridge][audit]") {
+  // 1. Lazy engine creation must stay instant (<50 ms even on debug builds) without allocating
+  //    512 MiB UMA / Metal / AUHAL while serving idle config & telemetry queries cleanly.
+  const auto t0 = std::chrono::steady_clock::now();
+  XelloEngine* engine = xello_engine_create();
+  const auto create_ms =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  REQUIRE(engine != nullptr);
+  CHECK(create_ms < 50.0);
+  CHECK(xello_engine_get_session_state(engine) == XELLO_SESSION_IDLE);
+
+  XelloAudioTelemetry audio_t{};
+  REQUIRE(xello_engine_get_audio_telemetry(engine, &audio_t) == 0);
+  CHECK(audio_t.hardware_buffer_frames > 0U);
+  REQUIRE(xello_engine_set_audio_muted(engine, 1U) == 0);
+  REQUIRE(xello_engine_get_audio_telemetry(engine, &audio_t) == 0);
+  CHECK(audio_t.muted == 1U);
+  REQUIRE(xello_engine_set_audio_muted(engine, 0U) == 0);
+
+  XelloPerformanceTelemetry perf_t{};
+  REQUIRE(xello_engine_get_performance_telemetry(engine, &perf_t) == 0);
+  CHECK(perf_t.aot_enabled == 1U);
+  REQUIRE(xello_engine_set_upscaler_mode(engine, XELLO_UPSCALER_MODE_TEMPORAL) == 0);
+  REQUIRE(xello_engine_set_hdr_edr(engine, 0U) == 0);
+  REQUIRE(xello_engine_get_performance_telemetry(engine, &perf_t) == 0);
+  CHECK(perf_t.upscaler_mode == static_cast<uint8_t>(XELLO_UPSCALER_MODE_TEMPORAL));
+  CHECK(perf_t.hdr_edr_enabled == 0U);
+  REQUIRE(xello_engine_set_upscaler_mode(engine, XELLO_UPSCALER_MODE_SPATIAL) == 0);
+  REQUIRE(xello_engine_set_hdr_edr(engine, 1U) == 0);
+
+  ScopedTempDir tmp("audit_bug16");
+  constexpr std::uint32_t k_tid_a = 0x584D00A1U;
+  constexpr std::uint32_t k_tid_b = 0x584D00B2U;
+  const fs::path loop_a = tmp.path() / "loop_a.xex";
+  const fs::path loop_b = tmp.path() / "loop_b.xex";
+  const fs::path corrupt_xex = tmp.path() / "corrupt.xex";
+  WriteBinaryFile(loop_a, BuildSyntheticPhase9Xex(/*loop_forever=*/true, k_tid_a));
+  WriteBinaryFile(loop_b, BuildSyntheticPhase9Xex(/*loop_forever=*/true, k_tid_b));
+  WriteTextFile(corrupt_xex, "NOT_A_VALID_XEX2");
+
+  // 2. Failing launch must transition LOADING -> FAULTED without ever entering RUNNING.
+  RecordedStates fail_states;
+  REQUIRE(xello_engine_set_state_change_callback(engine, &StateCallbackRecorder, &fail_states) ==
+          0);
+  REQUIRE(xello_engine_launch_title_async(engine, corrupt_xex.c_str(), nullptr, nullptr) == 0);
+  REQUIRE(WaitForState(engine, XELLO_SESSION_FAULTED, std::chrono::milliseconds(5000)));
+  {
+    std::scoped_lock lock(fail_states.mutex);
+    CHECK(std::ranges::find(fail_states.states, XELLO_SESSION_RUNNING) == fail_states.states.end());
+    CHECK(std::ranges::find(fail_states.states, XELLO_SESSION_FAULTED) != fail_states.states.end());
+  }
+  REQUIRE(xello_engine_set_state_change_callback(engine, nullptr, nullptr) == 0);
+
+  // 3. Configure isolated cache dirs and verify clear_caches is rejected during RUNNING & PAUSED
+  //    and only succeeds once session returns to IDLE.
+  const fs::path aot_dir = tmp.path() / "aot";
+  const fs::path shader_dir = tmp.path() / "shaders";
+  fs::create_directories(aot_dir);
+  fs::create_directories(shader_dir);
+  const fs::path sentinel_aot = aot_dir / "active.xlaot";
+  const fs::path sentinel_shader = shader_dir / "584D00A1_apple11.mtl4archive";
+  WriteTextFile(sentinel_aot, "live_aot");
+  WriteTextFile(sentinel_shader, "live_shader");
+
+  xello::cpu::aot::RegisterAotCVars();
+  xello::gpu::metal4::RegisterShaderCacheCVars();
+  auto& cvars = xello::base::CVarRegistry::Instance();
+  const std::string prev_aot_dir = cvars.Get<std::string>("cpu.aot_cache_dir").value_or("");
+  const std::string prev_shader_dir = cvars.Get<std::string>("gpu.shader_cache_dir").value_or("");
+  (void)cvars.Set<std::string>("cpu.aot_cache_dir", aot_dir.string(),
+                               xello::base::CVarSource::kRuntimeOverride);
+  (void)cvars.Set<std::string>("gpu.shader_cache_dir", shader_dir.string(),
+                               xello::base::CVarSource::kRuntimeOverride);
+
+  // Also test canonical upscaler / hdr_edr profile keys + live RUNTIME_OVERRIDE (BUG-15).
+  const fs::path prof_dir = tmp.path() / "profiles";
+  fs::create_directories(prof_dir);
+  WriteTextFile(prof_dir / "584D00A1.toml", R"(
+title_name = "Audit Title A"
+title_id = "584D00A1"
+
+[cvars.gpu]
+edram_mode = "tier_b"
+readback_mode = "full"
+upscaler = "temporal"
+hdr_edr = false
+)");
+
+  REQUIRE(xello_engine_launch_title_async(engine, loop_a.c_str(), prof_dir.c_str(), nullptr) == 0);
+  REQUIRE(WaitForState(engine, XELLO_SESSION_RUNNING, std::chrono::milliseconds(5000)));
+
+  // Once RUNNING is reached, guest main_thread must already exist (no early Pause race!).
+  XelloRuntimeSnapshot snap{};
+  REQUIRE(xello_engine_get_runtime_snapshot(engine, &snap) == 0);
+  CHECK(snap.state == XELLO_SESSION_RUNNING);
+  CHECK(snap.active_title_id == k_tid_a);
+  CHECK(snap.active_threads >= 1U);
+
+  // Canonical profile keys took effect and live RUNTIME_OVERRIDE updates active session
+  // immediately.
+  CHECK(cvars.Get<std::string>("gpu.upscaler").value_or("") == "temporal");
+  CHECK(cvars.Get<bool>("gpu.hdr_edr").value_or(true) == false);
+  REQUIRE(xello_engine_set_readback_mode_with_source(engine, XELLO_READBACK_MODE_FAST,
+                                                     XELLO_CVAR_SOURCE_RUNTIME_OVERRIDE) == 0);
+  CHECK(xello_engine_get_readback_mode(engine) == XELLO_READBACK_MODE_FAST);
+
+  // Cache clear MUST be rejected while RUNNING!
+  CHECK(xello_engine_clear_caches(engine, 1U, 1U) != 0);
+  CHECK(fs::exists(sentinel_aot));
+  CHECK(fs::exists(sentinel_shader));
+
+  // Immediate Pause right after RUNNING must succeed and still block cache clearing!
+  REQUIRE(xello_engine_pause(engine) == 0);
+  CHECK(xello_engine_get_session_state(engine) == XELLO_SESSION_PAUSED);
+  CHECK(xello_engine_clear_caches(engine, 1U, 1U) != 0);
+  CHECK(fs::exists(sentinel_aot));
+  CHECK(fs::exists(sentinel_shader));
+  REQUIRE(xello_engine_resume(engine) == 0);
+
+  // 4. Direct title switch (A -> B) destroys old_emu before initializing next_emu cleanly.
+  REQUIRE(xello_engine_launch_title_async(engine, loop_b.c_str(), nullptr, nullptr) == 0);
+  REQUIRE(WaitForState(engine, XELLO_SESSION_RUNNING, std::chrono::milliseconds(5000)));
+  REQUIRE(xello_engine_get_runtime_snapshot(engine, &snap) == 0);
+  CHECK(snap.active_title_id == k_tid_b);
+
+  // Stop returns cleanly to IDLE, where clear_caches now succeeds!
+  REQUIRE(xello_engine_stop(engine) == 0);
+  CHECK(xello_engine_get_session_state(engine) == XELLO_SESSION_IDLE);
+  REQUIRE(xello_engine_clear_caches(engine, 1U, 1U) == 0);
+  CHECK_FALSE(fs::exists(sentinel_aot));
+  CHECK_FALSE(fs::exists(sentinel_shader));
+
+  // Restore CVars cleanly.
+  (void)cvars.Set<std::string>("cpu.aot_cache_dir", prev_aot_dir,
+                               xello::base::CVarSource::kRuntimeOverride);
+  (void)cvars.Set<std::string>("gpu.shader_cache_dir", prev_shader_dir,
+                               xello::base::CVarSource::kRuntimeOverride);
+  REQUIRE(xello_engine_set_edram_mode(engine, XELLO_EDRAM_MODE_AUTO) == 0);
+  REQUIRE(xello_engine_set_readback_mode(engine, XELLO_READBACK_MODE_AUTO) == 0);
+  REQUIRE(xello_engine_set_upscaler_mode(engine, XELLO_UPSCALER_MODE_SPATIAL) == 0);
+  REQUIRE(xello_engine_set_hdr_edr(engine, 1U) == 0);
+
+  xello_engine_destroy(engine);
 }

@@ -220,34 +220,65 @@ else:
     ok(3, "Zero deprecated macOS 27 APIs & swift-mlx", f"{len(code_files)} files clean")
 
 # ---------------------------------------------------------------------------
-# [04/11] Zero hardcoded /Users/ or games/SystemUpdate asset paths
+# [04/11] Zero hardcoded /Users/ (code + docs) or games/SystemUpdate asset paths
 # ---------------------------------------------------------------------------
 path_hits: list[str] = []
-path_scan_files = walk_files(
-    ["include", "src", "app", "shaders", "tests/unit", "tests/integration", "tests/ui"],
-    exts={".h", ".hpp", ".c", ".cc", ".cpp", ".mm", ".swift", ".metal", ".sh", ".py"},
+user_path_scan_files = walk_files(
+    [
+        "README.md",
+        "AGENTS.md",
+        "IMPLEMENTATION_PLAN.md",
+        "CMakeLists.txt",
+        "CMakePresets.json",
+        "project.yml",
+        "include",
+        "src",
+        "app",
+        "shaders",
+        "scripts",
+        "cmake",
+        "tests",
+        "docs",
+        "config",
+        "profiles",
+        "patches",
+        "packaging",
+    ],
+    exts={
+        ".md", ".txt", ".h", ".hpp", ".c", ".cc", ".cpp", ".mm", ".swift",
+        ".metal", ".sh", ".py", ".cmake", ".toml", ".json", ".yml", ".yaml",
+        ".plist", ".entitlements", ".xcconfig", ".modulemap",
+    },
+    names={"CMakeLists.txt"},
 )
+corpus_scan_roots = ("include/", "src/", "app/", "shaders/", "tests/unit/", "tests/integration/", "tests/ui/", "scripts/")
 hardcoded_users_re = re.compile(r"/Users/[A-Za-z0-9_.-]+")
 hardcoded_corpus_re = re.compile(
     r'(?:"|\')(?:\.{0,2}/)?(?:games|SystemUpdate)/[^"\']+\.(?:iso|zar|god|svod|xtt|lex|xzp)(?:"|\')'
     r'|(?:"|\')\./(?:games|SystemUpdate)/[^"\']+\.xex(?:"|\')',
     re.I,
 )
-for fp in path_scan_files:
+for fp in user_path_scan_files:
     rel = fp.relative_to(repo_root).as_posix()
     text = fp.read_text(encoding="utf-8", errors="replace")
-    stripped = text if fp.suffix in (".sh", ".py") else strip_c_comments(text)
+    is_code = fp.suffix in (".h", ".hpp", ".c", ".cc", ".cpp", ".mm", ".swift", ".metal")
+    stripped = strip_c_comments(text) if is_code else text
+    check_corpus = rel.startswith(corpus_scan_roots) and fp.suffix in (
+        ".h", ".hpp", ".c", ".cc", ".cpp", ".mm", ".swift", ".metal", ".sh", ".py"
+    )
     for idx, line in enumerate(stripped.splitlines(), start=1):
         if fp.suffix in (".sh", ".py") and line.lstrip().startswith("#"):
+            if hardcoded_users_re.search(line):
+                path_hits.append(f"{rel}:{idx}: hardcoded /Users/ path")
             continue
         if hardcoded_users_re.search(line):
             path_hits.append(f"{rel}:{idx}: hardcoded /Users/ path")
-        if hardcoded_corpus_re.search(line):
+        if check_corpus and hardcoded_corpus_re.search(line):
             path_hits.append(f"{rel}:{idx}: hardcoded games/ or SystemUpdate/ asset path")
 if path_hits:
     fail(4, "Zero hardcoded /Users/ or corpus paths", path_hits)
 else:
-    ok(4, "Zero hardcoded /Users/ or corpus paths", f"{len(path_scan_files)} files clean")
+    ok(4, "Zero hardcoded /Users/ or corpus paths", f"{len(user_path_scan_files)} files clean")
 
 # ---------------------------------------------------------------------------
 # [05/11] 100% SPDX BSD-3-Clause headers on all Xello source/script files
@@ -273,7 +304,7 @@ else:
 # ---------------------------------------------------------------------------
 lgpl_hits: list[str] = []
 core_libs = sorted(repo_root.glob("build/macos-arm64-*/lib/libxello_core.a"))
-lgpl_sym_re = re.compile(r"\b_(?:mspack_|avcodec_|avutil_|av_frame_)")
+lgpl_sym_re = re.compile(r"\b_(?:mspack_|lzxd_|avcodec_|avutil_|av_frame_|av_packet_)")
 for lib in core_libs:
     proc = subprocess.run(["/usr/bin/nm", "-gU", str(lib)], capture_output=True, text=True, check=False)
     if proc.returncode != 0:
@@ -378,14 +409,16 @@ else:
     ok(8, "TOML manifests & default.config.toml CVar parity", f"{len(toml_files)} TOMLs valid, {len(default_keys)} config keys synced ({len(registered_cvars)} live CVars)")
 
 # ---------------------------------------------------------------------------
-# [09/11] Markdown file:// links & heading anchors
+# [09/11] Markdown repo-relative & file:// links + heading anchors
 # ---------------------------------------------------------------------------
 link_errors: list[str] = []
 md_files = walk_files(
-    ["AGENTS.md", "IMPLEMENTATION_PLAN.md", "docs", "tests", "packaging", "patches"],
+    ["README.md", "AGENTS.md", "IMPLEMENTATION_PLAN.md", "docs", "tests", "packaging", "patches"],
     exts={".md"},
 )
-link_re = re.compile(r"\[[^\]]*\]\((file://[^)\s]+)\)")
+link_re = re.compile(r"(?<!!)\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
+inline_code_re = re.compile(r"`[^`]*`")
+external_scheme_re = re.compile(r"^(?:https?|mailto|conversation|data|tel):", re.I)
 heading_re = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 anchor_cache: dict[Path, set[str]] = {}
 
@@ -439,15 +472,27 @@ for mf in md_files:
             continue
         if in_fence:
             continue
-        for m in link_re.finditer(line):
-            total_links += 1
+        scan_line = inline_code_re.sub("", line)
+        for m in link_re.finditer(scan_line):
             url = m.group(1)
-            parsed = urllib.parse.urlsplit(url)
-            target = Path(urllib.parse.unquote(parsed.path))
-            if not target.exists():
-                link_errors.append(f"{rel}:{line_no}: broken file:// target '{target}'")
+            if external_scheme_re.match(url):
                 continue
+            total_links += 1
+            parsed = urllib.parse.urlsplit(url)
             frag = urllib.parse.unquote(parsed.fragment)
+            if parsed.scheme == "file":
+                target = Path(urllib.parse.unquote(parsed.path))
+                if not target.exists():
+                    link_errors.append(f"{rel}:{line_no}: broken file:// target '{target}'")
+                    continue
+            elif not parsed.path:
+                target = mf
+            else:
+                decoded_path = urllib.parse.unquote(parsed.path)
+                target = (mf.parent / decoded_path).resolve()
+                if not target.exists():
+                    link_errors.append(f"{rel}:{line_no}: broken relative link '{url}'")
+                    continue
             if frag and target.is_file() and target.suffix == ".md":
                 if re.fullmatch(r"L\d+(?:-L\d+)?", frag):
                     continue
@@ -456,9 +501,9 @@ for mf in md_files:
                     link_errors.append(f"{rel}:{line_no}: broken anchor '#{frag}' in {target.name}")
 
 if link_errors:
-    fail(9, "Markdown file:// links & heading anchors", link_errors)
+    fail(9, "Markdown relative/file:// links & anchors", link_errors)
 else:
-    ok(9, "Markdown file:// links & heading anchors", f"{total_links} links across {len(md_files)} docs verified")
+    ok(9, "Markdown relative/file:// links & anchors", f"{total_links} links across {len(md_files)} docs verified")
 
 # ---------------------------------------------------------------------------
 # [10/11] Xcode .xcfilelist freshness (when build/xello_core_inputs.xcfilelist exists)

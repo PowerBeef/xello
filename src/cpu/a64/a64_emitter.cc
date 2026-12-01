@@ -10,6 +10,7 @@
 #include <cassert>
 #include <cstring>
 #include <limits>
+#include <utility>
 
 namespace xello::cpu::a64 {
 
@@ -1298,8 +1299,17 @@ void* A64Emitter::EmitHostToGuestThunk(A64CodeCache& cache) {
     cg_->blr(cg_->x16);
   }
 
+  // Save outer host_return_lr in callee-saved x25 and bind host_return_lr = ctx->lr for this
+  // host-to-guest frame so dynamic blr/bclr (BUG-03) returns cleanly to HostToGuestThunk on match.
+  cg_->ldr(cg_->x25, ptr(cg_->x19, static_cast<std::uint32_t>(ppc::OffsetOfHostReturnLr())));
+  cg_->ldr(cg_->x16, ptr(cg_->x19, static_cast<std::uint32_t>(ppc::OffsetOfLr())));
+  cg_->str(cg_->x16, ptr(cg_->x19, static_cast<std::uint32_t>(ppc::OffsetOfHostReturnLr())));
+
   // Enter guest code block!
   cg_->blr(cg_->x24);
+
+  // Restore outer host_return_lr before exiting to C++ host.
+  cg_->str(cg_->x25, ptr(cg_->x19, static_cast<std::uint32_t>(ppc::OffsetOfHostReturnLr())));
 
   // Restore host FPCR, callee-saved state, and Darwin frame chain (H-2).
   cg_->ldr(cg_->x16, ptr(cg_->sp, 160));
@@ -1429,13 +1439,19 @@ void A64Emitter::AnalyzeFrame(const hir::HIRModule& module) {
   all_values_.clear();
   flag_slots_.clear();
   block_labels_.clear();
+  block_exit_fpcr_mode_.clear();
   needs_helper_save_area_ = false;
+  module_has_vmx_fp_ = false;
+  fpcr_mode_ = FpcrMode::kScalar;
 
   std::uint32_t flag_slot_count = 0U;
 
   for (const hir::HIRBlock* b = module.EntryBlock(); b != nullptr; b = b->next) {
     block_labels_.try_emplace(b);
     for (const hir::HIRInstr* instr = b->instr_head; instr != nullptr; instr = instr->next) {
+      if (InstrUsesVmxFpcrSync(instr)) {
+        module_has_vmx_fp_ = true;
+      }
       if (OpcodeNeedsHelperSave(instr->opcode)) {
         needs_helper_save_area_ = true;
       }
@@ -1580,6 +1596,177 @@ void A64Emitter::EmitEpilogue() {
   cg_->ret();
 }
 
+// ============================================================================
+// Lazy Scalar <-> VMX128 FPCR Mode Tracking (BUG-05)
+// ============================================================================
+
+bool A64Emitter::InstrRequiresScalarFpcr(const hir::HIRInstr* instr) noexcept {
+  if (instr == nullptr) {
+    return false;
+  }
+  const hir::Opcode op = instr->opcode;
+  if (op == hir::Opcode::kRound) {
+    return true;
+  }
+  if (op == hir::Opcode::kConvert) {
+    const bool src_fp = instr->src1.value != nullptr && hir::IsFloatType(instr->src1.value->type);
+    const bool dst_fp = instr->dest != nullptr && hir::IsFloatType(instr->dest->type);
+    return src_fp || dst_fp;
+  }
+  const auto raw = static_cast<std::uint16_t>(op);
+  return raw >= static_cast<std::uint16_t>(hir::Opcode::kFpAdd) &&
+         raw <= static_cast<std::uint16_t>(hir::Opcode::kFpIsNan);
+}
+
+bool A64Emitter::InstrRequiresVmxFpcr(const hir::HIRInstr* instr) noexcept {
+  if (instr == nullptr) {
+    return false;
+  }
+  switch (instr->opcode) {
+    case hir::Opcode::kVecAdd:
+    case hir::Opcode::kVecSub:
+    case hir::Opcode::kVecMul:
+    case hir::Opcode::kVecMulAdd:
+    case hir::Opcode::kVecNeg:
+    case hir::Opcode::kVecAbs:
+    case hir::Opcode::kVecMin:
+    case hir::Opcode::kVecMax:
+    case hir::Opcode::kVecCompareEq:
+    case hir::Opcode::kVecCompareGt:
+    case hir::Opcode::kVecCompareGe: {
+      const hir::VecLaneType lane = hir::UnpackVecLaneType(instr->flags);
+      return lane == hir::VecLaneType::kFloat32 || lane == hir::VecLaneType::kFloat64;
+    }
+    case hir::Opcode::kVecDotProduct3:
+    case hir::Opcode::kVecDotProduct4:
+    case hir::Opcode::kVecFloor:
+    case hir::Opcode::kVecCeil:
+    case hir::Opcode::kVecTrunc:
+    case hir::Opcode::kVecRound:
+    case hir::Opcode::kVecRecip:
+    case hir::Opcode::kVecRsqrt:
+    case hir::Opcode::kVecConvertI2F:
+    case hir::Opcode::kVecConvertF2I:
+      return true;
+    case hir::Opcode::kVecUnpack:
+      return static_cast<hir::PackType>(instr->flags & 0xFFU) == hir::PackType::kFloat16_4;
+    default:
+      return false;
+  }
+}
+
+bool A64Emitter::InstrUsesVmxFpcrSync(const hir::HIRInstr* instr) noexcept {
+  if (instr == nullptr) {
+    return false;
+  }
+  if (InstrRequiresVmxFpcr(instr)) {
+    return true;
+  }
+  return instr->opcode == hir::Opcode::kCallExtern &&
+         instr->src1.offset == ppc::ppc_internal_sync_vscr_extern_id;
+}
+
+void A64Emitter::EmitSyncScalarFpcr() {
+  // Synchronizes ARM64 host FPCR to PPCFPSCR::ComputeHostScalarFpcr(ctx->fpscr).
+  // Clobbers only x16, x17, and NZCV; skips `msr fpcr` whenever target == current.
+  CodeGenerator& cg = *cg_;
+  Label non_default_fpscr;
+  Label apply_fpcr;
+  Label done;
+
+  EmitMrsFpcr(cg.x16);
+  cg.ldr(cg.w17, ptr(cg.x19, static_cast<std::uint32_t>(ppc::OffsetOfFpscr())));
+  cg.tst(cg.w17, 7U);  // bits [2:0] = NI | RN[1:0]
+  cg.b(NE, non_default_fpscr);
+
+  // Common fast path (fpscr[2:0] == 0: RN, IEEE, DN=1, FZ=0, AH=0, FIZ=0).
+  cg.and_(cg.x17, cg.x16, ~0x03C00000ULL);
+  cg.and_(cg.x17, cg.x17, ~0x00000003ULL);
+  cg.orr(cg.x17, cg.x17, 0x02000000ULL);
+  cg.b(apply_fpcr);
+
+  // General path: map PPC RN[1:0] -> ARM64 RMode[23:22] ({b0, b0^b1}) and NI -> FZ(24).
+  cg.L(non_default_fpscr);
+  cg.eor(cg.w16, cg.w17, cg.w17, LSR, 1U);  // w16[0] = b0 ^ b1 (ARM64 RMode[0])
+  cg.and_(cg.w16, cg.w16, 1U);
+  cg.bfi(cg.w16, cg.w17, 1U, 1U);         // w16[1] = b0 (ARM64 RMode[1])
+  cg.lsr(cg.w17, cg.w17, 2U);             // w17[0] = NI
+  cg.bfi(cg.w16, cg.w17, 2U, 1U);         // w16[2] = FZ
+  cg.lsl(cg.x16, cg.x16, 22U);            // x16[24:22] = {FZ, RMode[1:0]}
+  cg.orr(cg.x16, cg.x16, 0x02000000ULL);  // DN(25) = 1
+
+  EmitMrsFpcr(cg.x17);
+  cg.and_(cg.x17, cg.x17, ~0x03C00000ULL);
+  cg.and_(cg.x17, cg.x17, ~0x00000003ULL);
+  cg.orr(cg.x17, cg.x17, cg.x16);
+  EmitMrsFpcr(cg.x16);
+
+  cg.L(apply_fpcr);
+  cg.cmp(cg.x16, cg.x17);
+  cg.b(EQ, done);
+  EmitMsrFpcr(cg.x17);
+  cg.L(done);
+}
+
+void A64Emitter::EmitSyncVmxFpcr() {
+  // Synchronizes ARM64 host FPCR to PPCFPSCR::ComputeHostVmxFpcr(ctx->vscr, features_.feat_afp).
+  // Clobbers only x16, x17, and NZCV; skips `msr fpcr` whenever target == current.
+  CodeGenerator& cg = *cg_;
+  Label java_mode;
+  Label apply_fpcr;
+  Label done;
+
+  EmitMrsFpcr(cg.x16);
+  cg.ldr(cg.w17, ptr(cg.x19, static_cast<std::uint32_t>(ppc::OffsetOfVscr())));
+  cg.tbz(cg.w17, 16U, java_mode);  // bit 16 = vscr_non_java_mask (0x00010000)
+
+  // Non-Java mode (VSCR.NJ == 1): RMode=RN(0), DN=1, FZ=1 [+ AH|FIZ when FEAT_AFP supported].
+  cg.and_(cg.x17, cg.x16, ~0x03C00000ULL);
+  cg.orr(cg.x17, cg.x17, 0x03000000ULL);  // DN(25) | FZ(24), RMode=RN(0)
+  if (features_.feat_afp) {
+    cg.orr(cg.x17, cg.x17, 0x00000003ULL);  // AH(1) | FIZ(0)
+  } else {
+    cg.and_(cg.x17, cg.x17, ~0x00000003ULL);
+  }
+  cg.b(apply_fpcr);
+
+  // Java / IEEE mode (VSCR.NJ == 0): RMode=RN(0), DN=1, FZ=0, AH=0, FIZ=0.
+  cg.L(java_mode);
+  cg.and_(cg.x17, cg.x16, ~0x03C00000ULL);
+  cg.and_(cg.x17, cg.x17, ~0x00000003ULL);
+  cg.orr(cg.x17, cg.x17, 0x02000000ULL);
+
+  cg.L(apply_fpcr);
+  cg.cmp(cg.x16, cg.x17);
+  cg.b(EQ, done);
+  EmitMsrFpcr(cg.x17);
+  cg.L(done);
+}
+
+void A64Emitter::EnsureFpcrMode(FpcrMode required) {
+  if (required == FpcrMode::kUnknown || fpcr_mode_ == required) {
+    return;
+  }
+  if (required == FpcrMode::kScalar) {
+    EmitSyncScalarFpcr();
+  } else {
+    EmitSyncVmxFpcr();
+  }
+  fpcr_mode_ = required;
+}
+
+void A64Emitter::OnContextStoreFpcrCheck(std::int64_t offset) noexcept {
+  if (std::cmp_equal(offset, ppc::OffsetOfVscr())) {
+    if (fpcr_mode_ == FpcrMode::kVmx) {
+      fpcr_mode_ = FpcrMode::kUnknown;
+    }
+  } else if (std::cmp_equal(offset, ppc::OffsetOfFpscr())) {
+    if (fpcr_mode_ == FpcrMode::kScalar) {
+      fpcr_mode_ = FpcrMode::kUnknown;
+    }
+  }
+}
+
 A64EmitOutput A64Emitter::EmitModule(const hir::HIRModule& module) {
   if (module.EntryBlock() == nullptr) {
     return A64EmitOutput{};
@@ -1602,16 +1789,44 @@ A64EmitOutput A64Emitter::EmitModule(const hir::HIRModule& module) {
       ResetScratchBuffer(est_bytes);
 
       block_labels_.clear();
+      block_exit_fpcr_mode_.clear();
       for (const hir::HIRBlock* b = module.EntryBlock(); b != nullptr; b = b->next) {
         block_labels_.try_emplace(b);
       }
       epilogue_label_ = Label{};
+      fpcr_mode_ = FpcrMode::kScalar;
 
       EmitPrologue();
 
       for (const hir::HIRBlock* block = module.EntryBlock(); block != nullptr;
            block = block->next) {
         current_block_ = block;
+        if (!module_has_vmx_fp_ ||
+            (block == module.EntryBlock() && block->incoming_edge_count == 0U)) {
+          fpcr_mode_ = FpcrMode::kScalar;
+        } else if (module.IsCfgValid() && block->incoming_edge_count > 0U &&
+                   block != module.EntryBlock()) {
+          bool first = true;
+          FpcrMode joined = FpcrMode::kUnknown;
+          for (const hir::HIREdge* e = block->incoming_edge_head; e != nullptr; e = e->dst_next) {
+            const auto it = block_exit_fpcr_mode_.find(e->src);
+            if (it == block_exit_fpcr_mode_.end() || it->second == FpcrMode::kUnknown) {
+              joined = FpcrMode::kUnknown;
+              break;
+            }
+            if (first) {
+              joined = it->second;
+              first = false;
+            } else if (joined != it->second) {
+              joined = FpcrMode::kUnknown;
+              break;
+            }
+          }
+          fpcr_mode_ = joined;
+        } else {
+          fpcr_mode_ = FpcrMode::kUnknown;
+        }
+
         cg_->L(block_labels_[block]);
         if (block != module.EntryBlock() && block->incoming_edge_count > 0U) {
           EmitBtiJc();
@@ -1627,6 +1842,7 @@ A64EmitOutput A64Emitter::EmitModule(const hir::HIRModule& module) {
             return A64EmitOutput{};
           }
         }
+        block_exit_fpcr_mode_[block] = fpcr_mode_;
       }
 
       current_block_ = nullptr;
@@ -1680,6 +1896,14 @@ bool A64Emitter::EmitInstr(const hir::HIRInstr* instr) {
   mark_val(instr->GetSrcValue(1U));
   mark_val(instr->GetSrcValue(2U));
   mark_val(instr->GetSrcValue(3U));
+
+  if (module_has_vmx_fp_) {
+    if (InstrRequiresScalarFpcr(instr)) {
+      EnsureFpcrMode(FpcrMode::kScalar);
+    } else if (InstrRequiresVmxFpcr(instr)) {
+      EnsureFpcrMode(FpcrMode::kVmx);
+    }
+  }
 
   const auto idx = static_cast<std::size_t>(instr->opcode);
   if (idx >= k_opcode_dispatch_table.size()) {

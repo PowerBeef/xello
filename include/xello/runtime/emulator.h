@@ -215,6 +215,7 @@ class Emulator {
                                               std::uint32_t run_timeout_ms);
   void RegisterUnresolvedImportStubs();
   void UpdateLoadedImageKernelVariables(const xello::kernel::XexModule& mod);
+  void SyncRuntimeCVarsToSubsystems(bool sync_explicit_readback = false);
 
   mutable std::shared_mutex lifecycle_mutex_;
   mutable std::atomic<std::thread::id> lifecycle_owner_thread_{};

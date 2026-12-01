@@ -1595,16 +1595,44 @@ class AotRelocatableEmitter {
         ResetScratchBuffer(est_bytes);
         relocations_.clear();
         block_labels_.clear();
+        block_exit_fpcr_mode_.clear();
         for (const hir::HIRBlock* b = module.EntryBlock(); b != nullptr; b = b->next) {
           block_labels_.try_emplace(b);
         }
         epilogue_label_ = Label{};
+        fpcr_mode_ = a64::FpcrMode::kScalar;
 
         EmitPrologue();
 
         for (const hir::HIRBlock* block = module.EntryBlock(); block != nullptr;
              block = block->next) {
           current_block_ = block;
+          if (!module_has_vmx_fp_ ||
+              (block == module.EntryBlock() && block->incoming_edge_count == 0U)) {
+            fpcr_mode_ = a64::FpcrMode::kScalar;
+          } else if (module.IsCfgValid() && block->incoming_edge_count > 0U &&
+                     block != module.EntryBlock()) {
+            bool first = true;
+            a64::FpcrMode joined = a64::FpcrMode::kUnknown;
+            for (const hir::HIREdge* e = block->incoming_edge_head; e != nullptr; e = e->dst_next) {
+              const auto it = block_exit_fpcr_mode_.find(e->src);
+              if (it == block_exit_fpcr_mode_.end() || it->second == a64::FpcrMode::kUnknown) {
+                joined = a64::FpcrMode::kUnknown;
+                break;
+              }
+              if (first) {
+                joined = it->second;
+                first = false;
+              } else if (joined != it->second) {
+                joined = a64::FpcrMode::kUnknown;
+                break;
+              }
+            }
+            fpcr_mode_ = joined;
+          } else {
+            fpcr_mode_ = a64::FpcrMode::kUnknown;
+          }
+
           PrepareBlockPromotedAliases(block);
           cg_->L(block_labels_[block]);
           for (const hir::HIRInstr* instr = block->instr_head; instr != nullptr;
@@ -1619,6 +1647,7 @@ class AotRelocatableEmitter {
               return out;
             }
           }
+          block_exit_fpcr_mode_[block] = fpcr_mode_;
         }
 
         current_block_ = nullptr;
@@ -1762,6 +1791,108 @@ class AotRelocatableEmitter {
   }
   void EmitMrsFpsr(const XReg& rt) { cg_->dd(0xD53B4420U | (rt.getIdx() & 0x1FU)); }
   void EmitMsrFpsr(const XReg& rt) { cg_->dd(0xD51B4420U | (rt.getIdx() & 0x1FU)); }
+  void EmitMrsFpcr(const XReg& rt) {
+    assert(rt.getIdx() != a64::reg_idx_forbidden_x18);
+    cg_->dd(0xD53B4400U | (rt.getIdx() & 0x1FU));
+  }
+  void EmitMsrFpcr(const XReg& rt) {
+    assert(rt.getIdx() != a64::reg_idx_forbidden_x18);
+    cg_->dd(0xD51B4400U | (rt.getIdx() & 0x1FU));
+  }
+
+  // ---- Lazy Scalar <-> VMX128 FPCR mode tracking (BUG-05) ----
+  void EmitSyncScalarFpcr() {
+    CodeGenerator& cg = *cg_;
+    Label non_default_fpscr;
+    Label apply_fpcr;
+    Label done;
+
+    EmitMrsFpcr(cg.x16);
+    cg.ldr(cg.w17, ptr(cg.x19, static_cast<std::uint32_t>(ppc::OffsetOfFpscr())));
+    cg.tst(cg.w17, 7U);
+    cg.b(NE, non_default_fpscr);
+
+    cg.and_(cg.x17, cg.x16, ~0x03C00000ULL);
+    cg.and_(cg.x17, cg.x17, ~0x00000003ULL);
+    cg.orr(cg.x17, cg.x17, 0x02000000ULL);
+    cg.b(apply_fpcr);
+
+    cg.L(non_default_fpscr);
+    cg.eor(cg.w16, cg.w17, cg.w17, LSR, 1U);
+    cg.and_(cg.w16, cg.w16, 1U);
+    cg.bfi(cg.w16, cg.w17, 1U, 1U);
+    cg.lsr(cg.w17, cg.w17, 2U);
+    cg.bfi(cg.w16, cg.w17, 2U, 1U);
+    cg.lsl(cg.x16, cg.x16, 22U);
+    cg.orr(cg.x16, cg.x16, 0x02000000ULL);
+
+    EmitMrsFpcr(cg.x17);
+    cg.and_(cg.x17, cg.x17, ~0x03C00000ULL);
+    cg.and_(cg.x17, cg.x17, ~0x00000003ULL);
+    cg.orr(cg.x17, cg.x17, cg.x16);
+    EmitMrsFpcr(cg.x16);
+
+    cg.L(apply_fpcr);
+    cg.cmp(cg.x16, cg.x17);
+    cg.b(EQ, done);
+    EmitMsrFpcr(cg.x17);
+    cg.L(done);
+  }
+
+  void EmitSyncVmxFpcr() {
+    CodeGenerator& cg = *cg_;
+    Label java_mode;
+    Label apply_fpcr;
+    Label done;
+
+    EmitMrsFpcr(cg.x16);
+    cg.ldr(cg.w17, ptr(cg.x19, static_cast<std::uint32_t>(ppc::OffsetOfVscr())));
+    cg.tbz(cg.w17, 16U, java_mode);
+
+    cg.and_(cg.x17, cg.x16, ~0x03C00000ULL);
+    cg.orr(cg.x17, cg.x17, 0x03000000ULL);
+    if (features_.feat_afp) {
+      cg.orr(cg.x17, cg.x17, 0x00000003ULL);
+    } else {
+      cg.and_(cg.x17, cg.x17, ~0x00000003ULL);
+    }
+    cg.b(apply_fpcr);
+
+    cg.L(java_mode);
+    cg.and_(cg.x17, cg.x16, ~0x03C00000ULL);
+    cg.and_(cg.x17, cg.x17, ~0x00000003ULL);
+    cg.orr(cg.x17, cg.x17, 0x02000000ULL);
+
+    cg.L(apply_fpcr);
+    cg.cmp(cg.x16, cg.x17);
+    cg.b(EQ, done);
+    EmitMsrFpcr(cg.x17);
+    cg.L(done);
+  }
+
+  void EnsureFpcrMode(a64::FpcrMode required) {
+    if (required == a64::FpcrMode::kUnknown || fpcr_mode_ == required) {
+      return;
+    }
+    if (required == a64::FpcrMode::kScalar) {
+      EmitSyncScalarFpcr();
+    } else {
+      EmitSyncVmxFpcr();
+    }
+    fpcr_mode_ = required;
+  }
+
+  void OnContextStoreFpcrCheck(std::uint32_t offset) noexcept {
+    if (offset == static_cast<std::uint32_t>(ppc::OffsetOfVscr())) {
+      if (fpcr_mode_ == a64::FpcrMode::kVmx) {
+        fpcr_mode_ = a64::FpcrMode::kUnknown;
+      }
+    } else if (offset == static_cast<std::uint32_t>(ppc::OffsetOfFpscr())) {
+      if (fpcr_mode_ == a64::FpcrMode::kScalar) {
+        fpcr_mode_ = a64::FpcrMode::kUnknown;
+      }
+    }
+  }
 
   // ---- Stack, immediate, and operand helpers ----
   void EmitLoadImm64(const XReg& dst, std::uint64_t imm) {
@@ -2502,11 +2633,17 @@ class AotRelocatableEmitter {
     flag_slots_.clear();
     fused_compare_instrs_.clear();
     fused_branch_to_compare_.clear();
+    block_exit_fpcr_mode_.clear();
     needs_helper_save_ = false;
+    module_has_vmx_fp_ = false;
+    fpcr_mode_ = a64::FpcrMode::kScalar;
 
     std::uint32_t flag_count = 0U;
     for (const hir::HIRBlock* b = module.EntryBlock(); b != nullptr; b = b->next) {
       for (const hir::HIRInstr* instr = b->instr_head; instr != nullptr; instr = instr->next) {
+        if (a64::A64Emitter::InstrUsesVmxFpcrSync(instr)) {
+          module_has_vmx_fp_ = true;
+        }
         if (InstrNeedsHelperSave(instr)) {
           needs_helper_save_ = true;
         }
@@ -2676,7 +2813,12 @@ class AotRelocatableEmitter {
     }
     Label skip_dirty;
     if (!hir::HasMemFlag(flags, hir::MemFlags::kKnownPhysicalDirect)) {
-      cg_->lsr(cg_->x16, cg_->x17, 29U);
+      if (access_bytes > 1U) {
+        cg_->add(cg_->x16, cg_->x17, access_bytes - 1U);
+        cg_->lsr(cg_->x16, cg_->x16, 29U);
+      } else {
+        cg_->lsr(cg_->x16, cg_->x17, 29U);
+      }
       cg_->cmp(cg_->x16, 5U);
       cg_->b(LO, skip_dirty);
     }
@@ -2766,6 +2908,14 @@ class AotRelocatableEmitter {
     mark(instr->GetSrcValue(1U));
     mark(instr->GetSrcValue(2U));
     mark(instr->GetSrcValue(3U));
+
+    if (module_has_vmx_fp_) {
+      if (a64::A64Emitter::InstrRequiresScalarFpcr(instr)) {
+        EnsureFpcrMode(a64::FpcrMode::kScalar);
+      } else if (a64::A64Emitter::InstrRequiresVmxFpcr(instr)) {
+        EnsureFpcrMode(a64::FpcrMode::kVmx);
+      }
+    }
 
     const auto raw = static_cast<std::uint16_t>(instr->opcode);
     if (raw <= static_cast<std::uint16_t>(hir::Opcode::kSetBit)) {
@@ -4421,6 +4571,9 @@ class AotRelocatableEmitter {
         const hir::VecShiftMode mode = hir::UnpackVecShiftMode(instr->flags);
 
         if (mode == hir::VecShiftMode::kByte128 || mode == hir::VecShiftMode::kBit128) {
+          if (module_has_vmx_fp_) {
+            EnsureFpcrMode(a64::FpcrMode::kScalar);
+          }
           const LiveSaveState live = ComputeLiveAcross(instr, true);
           {
             ScopedTempVec tv0(*this, 0U, 0U);
@@ -5026,6 +5179,9 @@ class AotRelocatableEmitter {
 
       case hir::Opcode::kVecLog2:
       case hir::Opcode::kVecExp2: {
+        if (module_has_vmx_fp_) {
+          EnsureFpcrMode(a64::FpcrMode::kScalar);
+        }
         const LiveSaveState live = ComputeLiveAcross(instr, true);
         {
           ScopedTempVec tv0(*this, 0U, 0U);
@@ -5134,6 +5290,9 @@ class AotRelocatableEmitter {
           CommitVec(dst, d);
           return true;
         }
+        if (module_has_vmx_fp_) {
+          EnsureFpcrMode(a64::FpcrMode::kScalar);
+        }
         const LiveSaveState live = ComputeLiveAcross(instr, true);
         {
           ScopedTempVec tv0(*this, 0U, 0U);
@@ -5197,6 +5356,9 @@ class AotRelocatableEmitter {
           }
           CommitVec(dst, d);
           return true;
+        }
+        if (module_has_vmx_fp_) {
+          EnsureFpcrMode(a64::FpcrMode::kScalar);
         }
         const LiveSaveState live = ComputeLiveAcross(instr, true);
         {
@@ -5330,6 +5492,7 @@ class AotRelocatableEmitter {
           const VReg s = LoadVec(val, tv.V());
           EmitStoreContextRaw(offset, val->type, static_cast<std::uint8_t>(s.getIdx()));
         }
+        OnContextStoreFpcrCheck(offset);
         return true;
       }
 
@@ -5432,12 +5595,17 @@ class AotRelocatableEmitter {
         if (check_mmio) {
           cg.b(done_lbl);
           cg.L(mmio_slow);
+          const bool restore_fpcr_on_mmio =
+              module_has_vmx_fp_ && fpcr_mode_ != a64::FpcrMode::kScalar;
           const LiveSaveState live = ComputeLiveAcross(instr, true);
           if (ea_w.getIdx() != a64::reg_idx_scratch1) {
             cg.mov(cg.w17, ea_w);
           }
           EmitStoreStack64(cg.x17, helper_scalar_arg_base_);
           EmitSaveLiveRegs(live);
+          if (restore_fpcr_on_mmio) {
+            EmitSyncScalarFpcr();
+          }
           EmitRelocMov64(0U, AotRelocKind::kRelocHelperAddr,
                          static_cast<std::uint64_t>(AotHelperId::kBackendPtr));
           EmitLoadStack64(cg.x1, helper_scalar_arg_base_);
@@ -5449,6 +5617,9 @@ class AotRelocatableEmitter {
           }
           EmitStoreStack64(cg.x0, helper_scalar_arg_base_);
           EmitRestoreLiveRegs(live);
+          if (restore_fpcr_on_mmio && fpcr_mode_ == a64::FpcrMode::kVmx) {
+            EmitSyncVmxFpcr();
+          }
           EmitLoadStack64(cg.x16, helper_scalar_arg_base_);
           if (dst->type == hir::TypeName::kFloat32) {
             ScopedTempVec tv(*this, 0U, 0U);
@@ -5583,6 +5754,11 @@ class AotRelocatableEmitter {
           }
           EmitStoreStack64(cg.x16, helper_scalar_arg_base_ + 8);
           EmitSaveLiveRegs(live);
+          const bool restore_fpcr_on_mmio =
+              module_has_vmx_fp_ && fpcr_mode_ != a64::FpcrMode::kScalar;
+          if (restore_fpcr_on_mmio) {
+            EmitSyncScalarFpcr();
+          }
           EmitRelocMov64(0U, AotRelocKind::kRelocHelperAddr,
                          static_cast<std::uint64_t>(AotHelperId::kBackendPtr));
           EmitLoadStack64(cg.x1, helper_scalar_arg_base_);
@@ -5591,6 +5767,9 @@ class AotRelocatableEmitter {
                          static_cast<std::uint64_t>(AotHelperId::kMmioWrite32Fn));
           cg.blr(cg.x16);
           EmitRestoreLiveRegs(live);
+          if (restore_fpcr_on_mmio && fpcr_mode_ == a64::FpcrMode::kVmx) {
+            EmitSyncVmxFpcr();
+          }
           cg.L(done_lbl);
         }
         return true;
@@ -5622,6 +5801,9 @@ class AotRelocatableEmitter {
       }
 
       case hir::Opcode::kLoadAcquireReserve: {
+        if (module_has_vmx_fp_) {
+          EnsureFpcrMode(a64::FpcrMode::kScalar);
+        }
         const auto flags = static_cast<hir::MemFlags>(instr->flags);
         const bool be = hir::HasMemFlag(flags, hir::MemFlags::kBigEndian);
         const bool is_64 = (instr->dest->type == hir::TypeName::kInt64);
@@ -5649,6 +5831,9 @@ class AotRelocatableEmitter {
       }
 
       case hir::Opcode::kStoreReleaseConditional: {
+        if (module_has_vmx_fp_) {
+          EnsureFpcrMode(a64::FpcrMode::kScalar);
+        }
         const auto flags = static_cast<hir::MemFlags>(instr->flags);
         const bool be = hir::HasMemFlag(flags, hir::MemFlags::kBigEndian);
         const bool is_64 = (instr->src2.value->type == hir::TypeName::kInt64);
@@ -5863,6 +6048,9 @@ class AotRelocatableEmitter {
       }
 
       case hir::Opcode::kLoadClock: {
+        if (module_has_vmx_fp_) {
+          EnsureFpcrMode(a64::FpcrMode::kScalar);
+        }
         const LiveSaveState live = ComputeLiveAcross(instr, true);
         EmitSaveLiveRegs(live);
         EmitRelocMov64(16U, AotRelocKind::kRelocHelperAddr,
@@ -5968,6 +6156,9 @@ class AotRelocatableEmitter {
       }
 
       case hir::Opcode::kCall: {
+        if (module_has_vmx_fp_) {
+          EnsureFpcrMode(a64::FpcrMode::kScalar);
+        }
         const auto target_addr = static_cast<std::uint32_t>(instr->src1.offset);
         const bool is_tail_or_noreturn =
             hir::HasCallFlag(static_cast<hir::CallFlags>(instr->flags), hir::CallFlags::kTail) ||
@@ -6005,6 +6196,9 @@ class AotRelocatableEmitter {
       }
 
       case hir::Opcode::kCallIndirect: {
+        if (module_has_vmx_fp_) {
+          EnsureFpcrMode(a64::FpcrMode::kScalar);
+        }
         const bool is_tail_or_noreturn =
             hir::HasCallFlag(static_cast<hir::CallFlags>(instr->flags), hir::CallFlags::kTail) ||
             hir::HasCallFlag(static_cast<hir::CallFlags>(instr->flags), hir::CallFlags::kNoReturn);
@@ -6067,6 +6261,19 @@ class AotRelocatableEmitter {
       }
 
       case hir::Opcode::kCallExtern: {
+        if (instr->src1.offset == ppc::ppc_internal_sync_vscr_extern_id) {
+          EmitSyncVmxFpcr();
+          fpcr_mode_ = a64::FpcrMode::kVmx;
+          return true;
+        }
+        if (instr->src1.offset == ppc::ppc_internal_sync_fpcr_extern_id) {
+          EmitSyncScalarFpcr();
+          fpcr_mode_ = a64::FpcrMode::kScalar;
+          return true;
+        }
+        if (module_has_vmx_fp_) {
+          EnsureFpcrMode(a64::FpcrMode::kScalar);
+        }
         const bool is_tail_or_noreturn =
             hir::HasCallFlag(static_cast<hir::CallFlags>(instr->flags), hir::CallFlags::kTail) ||
             hir::HasCallFlag(static_cast<hir::CallFlags>(instr->flags), hir::CallFlags::kNoReturn);
@@ -6093,6 +6300,9 @@ class AotRelocatableEmitter {
       }
 
       case hir::Opcode::kReturn: {
+        if (module_has_vmx_fp_) {
+          EnsureFpcrMode(a64::FpcrMode::kScalar);
+        }
         if (current_block_ != nullptr && current_block_->next == nullptr &&
             instr->next == nullptr) {
           return true;
@@ -6102,6 +6312,9 @@ class AotRelocatableEmitter {
       }
 
       case hir::Opcode::kTrap: {
+        if (module_has_vmx_fp_) {
+          EnsureFpcrMode(a64::FpcrMode::kScalar);
+        }
         const auto trap_code = static_cast<std::uint32_t>(instr->src1.imm_u64);
         EmitFlushModifiedPromoted();
         if (options_.use_hardware_trap_instruction) {
@@ -6124,6 +6337,9 @@ class AotRelocatableEmitter {
       }
 
       case hir::Opcode::kDebugBreak: {
+        if (module_has_vmx_fp_) {
+          EnsureFpcrMode(a64::FpcrMode::kScalar);
+        }
         EmitFlushModifiedPromoted();
         if (options_.use_hardware_trap_instruction) {
           cg.brk(0xF000U);
@@ -6217,8 +6433,11 @@ class AotRelocatableEmitter {
   std::unordered_map<const hir::HIRValue*, std::uint8_t> direct_promoted_src_;
   std::unordered_map<const hir::HIRValue*, std::uint8_t> direct_promoted_dst_;
   std::unordered_map<const hir::HIRBlock*, Label> block_labels_;
+  std::unordered_map<const hir::HIRBlock*, a64::FpcrMode> block_exit_fpcr_mode_;
   Label epilogue_label_{};
   const hir::HIRBlock* current_block_ = nullptr;
+  bool module_has_vmx_fp_ = false;
+  a64::FpcrMode fpcr_mode_ = a64::FpcrMode::kScalar;
 };
 
 [[nodiscard]] std::vector<std::uint32_t> CollectCoveredGuestPages(const hir::HIRModule& module,
@@ -6264,8 +6483,8 @@ AotCompileResult AotCompiler::CompileHIR(
   }
 
   hir::CompilerOptions base_opts{};
+  // Register canonical PPCContext virtual-low base offsets (r1 SP, r13 KPCR/TLS; never r2; BUG-02).
   base_opts.AddKnownVirtualLowContextOffset(static_cast<std::uint32_t>(ppc::OffsetOfGpr(1U)));
-  base_opts.AddKnownVirtualLowContextOffset(static_cast<std::uint32_t>(ppc::OffsetOfGpr(2U)));
   base_opts.AddKnownVirtualLowContextOffset(static_cast<std::uint32_t>(ppc::OffsetOfGpr(13U)));
   base_opts.enable_register_allocation = false;
 

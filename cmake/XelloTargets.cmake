@@ -7,12 +7,61 @@
 
 include_guard(GLOBAL)
 
+# Optional sanitizer instrumentation scoped EXCLUSIVELY to xello-* targets so third_party/
+# submodules are never globally instrumented (BUG-17).
+set(XELLO_SANITIZER "" CACHE STRING
+  "Scoped sanitizer mode for xello-* targets only (empty, asan, or tsan)")
+set_property(CACHE XELLO_SANITIZER PROPERTY STRINGS "" "asan" "tsan")
+
 function(xello_apply_strict_warnings target_name)
   target_compile_options(${target_name} PRIVATE
     -Wall
     -Wextra
     -Werror
   )
+endfunction()
+
+function(xello_apply_sanitizers target_name)
+  string(TOLOWER "${XELLO_SANITIZER}" _xello_san)
+  if(_xello_san STREQUAL "")
+    return()
+  elseif(_xello_san STREQUAL "asan")
+    target_compile_options(${target_name} PRIVATE
+      -fno-omit-frame-pointer
+      -fsanitize=address,undefined
+      -fno-sanitize-recover=all
+    )
+    target_compile_definitions(${target_name} PRIVATE
+      XELLO_SANITIZER=1
+      # Disable libc++ ASan container-overflow annotations in xello-* targets so
+      # linking uninstrumented third_party/ static libs (Catch2, spdlog) does not
+      # trip false-positive container-overflow ODR checks.
+      __SANITIZER_DISABLE_CONTAINER_OVERFLOW__=1
+    )
+    set(_xello_san_link_flags -fsanitize=address,undefined)
+  elseif(_xello_san STREQUAL "tsan")
+    target_compile_options(${target_name} PRIVATE
+      -fno-omit-frame-pointer
+      -fsanitize=thread
+    )
+    target_compile_definitions(${target_name} PRIVATE XELLO_SANITIZER=1)
+    set(_xello_san_link_flags -fsanitize=thread)
+  else()
+    message(FATAL_ERROR
+      "Unsupported XELLO_SANITIZER='${XELLO_SANITIZER}' (expected '', 'asan', or 'tsan')")
+  endif()
+
+  get_target_property(_xello_target_type ${target_name} TYPE)
+  if(_xello_target_type STREQUAL "STATIC_LIBRARY")
+    target_link_options(${target_name} INTERFACE ${_xello_san_link_flags})
+  else()
+    target_link_options(${target_name} PRIVATE ${_xello_san_link_flags})
+  endif()
+endfunction()
+
+function(xello_apply_target_defaults target_name)
+  xello_apply_strict_warnings(${target_name})
+  xello_apply_sanitizers(${target_name})
 endfunction()
 
 function(xello_add_library target_name)
@@ -48,7 +97,7 @@ function(xello_add_library target_name)
   )
 
   target_compile_features(${target_name} PUBLIC cxx_std_23)
-  xello_apply_strict_warnings(${target_name})
+  xello_apply_target_defaults(${target_name})
 
   target_compile_definitions(${target_name} PRIVATE
     XELLO_VERSION_STRING="${PROJECT_VERSION}"
@@ -103,7 +152,7 @@ function(xello_add_executable target_name)
   )
 
   target_compile_features(${target_name} PRIVATE cxx_std_23)
-  xello_apply_strict_warnings(${target_name})
+  xello_apply_target_defaults(${target_name})
 
   target_compile_definitions(${target_name} PRIVATE
     XELLO_VERSION_STRING="${PROJECT_VERSION}"

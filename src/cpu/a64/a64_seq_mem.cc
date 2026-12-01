@@ -60,9 +60,15 @@ void A64Emitter::EmitDirtyMarkAfterStore(const WReg& /*ea_w*/, hir::MemFlags fla
 
   Label skip_dirty;
   if (!hir::HasMemFlag(flags, hir::MemFlags::kKnownPhysicalDirect)) {
-    // Guard unproven stores so virtual-heap / XEX writes (ea < 0xA0000000) never dirty RAM.
-    // x17 holds translated 64-bit offset; (x17 >> 29) >= 5 iff ea >= 0xA0000000.
-    cg.lsr(cg.x16, cg.x17, 29U);
+    // Guard unproven stores so virtual-heap / XEX writes strictly below 0xA0000000 never dirty RAM.
+    // Check the LAST touched byte (x17 + access_bytes - 1) so unaligned 4-16 B stores straddling
+    // 0x9FFFFFFC..0xA000000B still mark physical page 0 dirty (BUG-06).
+    if (access_bytes > 1U) {
+      EmitAddImmSafe(cg.x16, cg.x17, static_cast<std::int64_t>(access_bytes - 1U));
+      cg.lsr(cg.x16, cg.x16, 29U);
+    } else {
+      cg.lsr(cg.x16, cg.x17, 29U);
+    }
     cg.cmp(cg.x16, 5U);
     cg.b(LO, skip_dirty);
   }
@@ -70,7 +76,7 @@ void A64Emitter::EmitDirtyMarkAfterStore(const WReg& /*ea_w*/, hir::MemFlags fla
   // Strict store-before-dirty with release ordering (C-6): STLRB WZR, [x16] guarantees the
   // preceding guest STR / DC ZVA / LSE store is globally visible before GPU SWPALB can observe
   // dirty == 0 and flip the byte back to 1.
-  // Polarity: 0 = dirty, 1 = clean in x22 = dirty_pages[131072].
+  // Polarity: 0x00 = dirty (all 8 consumers), 0xFF = clean in x22 = dirty_pages[131072].
   cg.ubfx(cg.x16, cg.x17, 12U, 17U);
   cg.add(cg.x16, cg.x22, cg.x16);
   cg.stlrb(cg.wzr, ptr(cg.x16));
@@ -211,6 +217,7 @@ bool A64Emitter::EmitMemInstr(const hir::HIRInstr* instr) {
         default:
           return false;
       }
+      OnContextStoreFpcrCheck(offset);
       return true;
     }
 
@@ -317,13 +324,18 @@ bool A64Emitter::EmitMemInstr(const hir::HIRInstr* instr) {
         cg.b(done_label);
         cg.L(mmio_slow);
         const LiveSaveState live = ComputeLiveAcross(instr);
+        const bool restore_fpcr_on_mmio =
+            ModuleHasVmxFp() && CurrentFpcrMode() != FpcrMode::kScalar;
         // Save guest_addr into w17 before EmitSaveLiveRegs in case ea_w was caller-saved.
         if (ea_w.getIdx() != reg_idx_scratch1) {
           cg.mov(cg.w17, ea_w);
         }
         EmitSaveLiveRegs(live);
-        EmitLoadImm64(cg.x0, reinterpret_cast<std::uintptr_t>(env_.backend_ptr));
         cg.mov(cg.w1, cg.w17);
+        if (restore_fpcr_on_mmio) {
+          EmitSyncScalarFpcr();
+        }
+        EmitLoadImm64(cg.x0, reinterpret_cast<std::uintptr_t>(env_.backend_ptr));
         EmitLoadImm64(cg.x16, reinterpret_cast<std::uintptr_t>(env_.mmio_read32_fn));
         cg.blr(cg.x16);
         // Return value is host-endian 32-bit in w0. Move to w16 before restoring live regs!
@@ -340,6 +352,9 @@ bool A64Emitter::EmitMemInstr(const hir::HIRInstr* instr) {
           CommitVec(dst, d);
         } else {
           CommitGpr32(dst, cg.w16);
+        }
+        if (restore_fpcr_on_mmio && CurrentFpcrMode() == FpcrMode::kVmx) {
+          EmitSyncVmxFpcr();
         }
         cg.L(done_label);
       }
@@ -470,12 +485,20 @@ bool A64Emitter::EmitMemInstr(const hir::HIRInstr* instr) {
           cg.rev(cg.w16, cg.w16);
         }
         EmitSaveLiveRegs(live);
-        EmitLoadImm64(cg.x0, reinterpret_cast<std::uintptr_t>(env_.backend_ptr));
+        const bool restore_fpcr_on_mmio =
+            ModuleHasVmxFp() && CurrentFpcrMode() != FpcrMode::kScalar;
         cg.mov(cg.w1, cg.w17);
         cg.mov(cg.w2, cg.w16);
+        if (restore_fpcr_on_mmio) {
+          EmitSyncScalarFpcr();
+        }
+        EmitLoadImm64(cg.x0, reinterpret_cast<std::uintptr_t>(env_.backend_ptr));
         EmitLoadImm64(cg.x16, reinterpret_cast<std::uintptr_t>(env_.mmio_write32_fn));
         cg.blr(cg.x16);
         EmitRestoreLiveRegs(live);
+        if (restore_fpcr_on_mmio && CurrentFpcrMode() == FpcrMode::kVmx) {
+          EmitSyncVmxFpcr();
+        }
         cg.L(done_label);
       }
       return true;
@@ -514,6 +537,9 @@ bool A64Emitter::EmitMemInstr(const hir::HIRInstr* instr) {
     }
 
     case hir::Opcode::kLoadAcquireReserve: {
+      if (ModuleHasVmxFp()) {
+        EnsureFpcrMode(FpcrMode::kScalar);
+      }
       const hir::HIRValue* ea_val = instr->src1.value;
       const hir::HIRValue* dst = instr->dest;
       const auto flags = static_cast<hir::MemFlags>(instr->flags);
@@ -547,6 +573,9 @@ bool A64Emitter::EmitMemInstr(const hir::HIRInstr* instr) {
     }
 
     case hir::Opcode::kStoreReleaseConditional: {
+      if (ModuleHasVmxFp()) {
+        EnsureFpcrMode(FpcrMode::kScalar);
+      }
       const hir::HIRValue* ea_val = instr->src1.value;
       const hir::HIRValue* val = instr->src2.value;
       const hir::HIRValue* dst = instr->dest;
@@ -795,6 +824,9 @@ bool A64Emitter::EmitMemInstr(const hir::HIRInstr* instr) {
     }
 
     case hir::Opcode::kLoadClock: {
+      if (ModuleHasVmxFp()) {
+        EnsureFpcrMode(FpcrMode::kScalar);
+      }
       const LiveSaveState live = ComputeLiveAcross(instr);
       EmitSaveLiveRegs(live);
       EmitLoadImm64(cg.x16, reinterpret_cast<std::uintptr_t>(&XelloA64LoadClockHelper));

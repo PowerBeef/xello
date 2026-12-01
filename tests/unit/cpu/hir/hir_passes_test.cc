@@ -757,3 +757,78 @@ TEST_CASE("Full PassManager default pipeline validates after every pass and meet
   CHECK(us_per_block < 100.0);
 #endif
 }
+
+TEST_CASE("BUG-06: MemorySequenceCombinationPass rejects boundary-straddling 0x9FFFFFFC/0xDFFFFFFC",
+          "[hir][bug06]") {
+  HIRBuilder b;
+  HIRValue* v32 = b.LoadContext(0U, TypeName::kInt32);
+  HIRValue* v64 = b.LoadContext(8U, TypeName::kInt64);
+  HIRValue* v128 = b.LoadContext(16U, TypeName::kVec128);
+
+  // 0xA0000000 boundary (kKnownVirtualLow):
+  //   0: 4B store at 0x9FFFFFFC (bytes 0x9FFFFFFC..0x9FFFFFFF) -> SAFE kKnownVirtualLow
+  //   1: 4B store at 0x9FFFFFFD (straddles into 0xA0000000!)   -> MUST NOT be kKnownVirtualLow
+  //   2: 8B store at 0x9FFFFFFC (straddles into 0xA0000003!)   -> MUST NOT be kKnownVirtualLow
+  //   3: 16B store at 0x9FFFFFFC (straddles into 0xA000000B!)  -> MUST NOT be kKnownVirtualLow
+  //   4: 128B dcbz at 0x9FFFFF80 (bytes 0x9FFFFF80..0x9FFFFFFF)-> SAFE kKnownVirtualLow
+  //   5: 128B dcbz at 0x9FFFFFC0 (hi > 0xA0000000 - 128!)      -> MUST NOT be kKnownVirtualLow
+  b.Store(b.LoadConstantUint32(0x9FFFFFFCU), v32);
+  b.Store(b.LoadConstantUint32(0x9FFFFFFDU), v32);
+  b.Store(b.LoadConstantUint32(0x9FFFFFFCU), v64);
+  b.Store(b.LoadConstantUint32(0x9FFFFFFCU), v128);
+  b.MemsetZero128(b.LoadConstantUint32(0x9FFFFF80U));
+  b.MemsetZero128(b.LoadConstantUint32(0x9FFFFFC0U));
+
+  // 0xE0000000 boundary (kKnownPhysicalDirect):
+  //   6: 4B store at 0xDFFFFFFC (bytes 0xDFFFFFFC..0xDFFFFFFF) -> SAFE kKnownPhysicalDirect
+  //   7: 4B store at 0xDFFFFFFD (straddles into 0xE0000000!)   -> MUST NOT be kKnownPhysicalDirect
+  //   8: 8B store at 0xDFFFFFFC (straddles into 0xE0000003!)   -> MUST NOT be kKnownPhysicalDirect
+  //   9: 16B store at 0xDFFFFFFC (straddles into 0xE000000B!)  -> MUST NOT be kKnownPhysicalDirect
+  //  10: 128B dcbz at 0xDFFFFF80                               -> SAFE kKnownPhysicalDirect
+  //  11: 128B dcbz at 0xDFFFFFC0                               -> MUST NOT be kKnownPhysicalDirect
+  b.Store(b.LoadConstantUint32(0xDFFFFFFCU), v32);
+  b.Store(b.LoadConstantUint32(0xDFFFFFFDU), v32);
+  b.Store(b.LoadConstantUint32(0xDFFFFFFCU), v64);
+  b.Store(b.LoadConstantUint32(0xDFFFFFFCU), v128);
+  b.MemsetZero128(b.LoadConstantUint32(0xDFFFFF80U));
+  b.MemsetZero128(b.LoadConstantUint32(0xDFFFFFC0U));
+
+  // Unaligned 8B load at 0xDFFFFFFC must also NOT receive kKnownPhysicalDirect!
+  HIRValue* ld8_straddle = b.Load(b.LoadConstantUint32(0xDFFFFFFCU), TypeName::kInt64);
+  b.StoreContext(32U, ld8_straddle);
+  b.Return();
+  b.Finalize();
+
+  CompilerOptions opts{};
+  MemorySequenceCombinationPass pass;
+  CHECK(pass.Run(b.Module(), opts));
+  CHECK(HIRValidator::Validate(b.Module()).valid);
+
+  std::vector<MemFlags> mem_flags;
+  MemFlags load_flags = MemFlags::kNone;
+  for (const HIRInstr* i = b.Module().EntryBlock()->instr_head; i != nullptr; i = i->next) {
+    if (i->opcode == Opcode::kStore || i->opcode == Opcode::kMemsetZero128) {
+      mem_flags.push_back(static_cast<MemFlags>(i->flags));
+    } else if (i->opcode == Opcode::kLoad) {
+      load_flags = static_cast<MemFlags>(i->flags);
+    }
+  }
+  REQUIRE(mem_flags.size() == 12U);
+
+  CHECK(HasMemFlag(mem_flags[0], MemFlags::kKnownVirtualLow));
+  CHECK_FALSE(HasMemFlag(mem_flags[1], MemFlags::kKnownVirtualLow));
+  CHECK_FALSE(HasMemFlag(mem_flags[2], MemFlags::kKnownVirtualLow));
+  CHECK_FALSE(HasMemFlag(mem_flags[3], MemFlags::kKnownVirtualLow));
+  CHECK(HasMemFlag(mem_flags[4], MemFlags::kKnownVirtualLow));
+  CHECK_FALSE(HasMemFlag(mem_flags[5], MemFlags::kKnownVirtualLow));
+
+  CHECK(HasMemFlag(mem_flags[6], MemFlags::kKnownPhysicalDirect));
+  CHECK_FALSE(HasMemFlag(mem_flags[7], MemFlags::kKnownPhysicalDirect));
+  CHECK_FALSE(HasMemFlag(mem_flags[8], MemFlags::kKnownPhysicalDirect));
+  CHECK_FALSE(HasMemFlag(mem_flags[9], MemFlags::kKnownPhysicalDirect));
+  CHECK(HasMemFlag(mem_flags[10], MemFlags::kKnownPhysicalDirect));
+  CHECK_FALSE(HasMemFlag(mem_flags[11], MemFlags::kKnownPhysicalDirect));
+
+  CHECK_FALSE(HasMemFlag(load_flags, MemFlags::kKnownPhysicalDirect));
+  CHECK_FALSE(HasMemFlag(load_flags, MemFlags::kKnownVirtualLow));
+}

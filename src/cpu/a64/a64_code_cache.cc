@@ -378,6 +378,50 @@ void A64CodeCache::SetResolveThunk(void* thunk_ptr) noexcept {
   resolve_thunk_ = thunk_ptr;
 }
 
+void A64CodeCache::RegisterGuestEntryLocked(std::uint32_t guest_addr, std::uint32_t effective_size,
+                                            std::uint32_t first_page, std::uint32_t last_page,
+                                            void* host_code,
+                                            memory::ShadowPageTable* shadow_table) {
+  // If guest_addr was previously registered with a different page span, clean old sibling pages.
+  if (const auto prev_it = entry_page_ranges_.find(guest_addr);
+      prev_it != entry_page_ranges_.end()) {
+    const GuestPageRange prev = prev_it->second;
+    if (prev.first_page != first_page || prev.last_page != last_page) {
+      for (std::uint32_t page = prev.first_page; page <= prev.last_page; ++page) {
+        if (page >= first_page && page <= last_page) {
+          continue;
+        }
+        if (const auto pit = page_to_guest_entries_.find(page);
+            pit != page_to_guest_entries_.end()) {
+          std::erase(pit->second, guest_addr);
+          if (pit->second.empty()) {
+            page_to_guest_entries_.erase(pit);
+          }
+        }
+      }
+    }
+  }
+
+  entry_page_ranges_[guest_addr] = GuestPageRange{.first_page = first_page, .last_page = last_page};
+  for (std::uint32_t page = first_page; page <= last_page; ++page) {
+    auto& entries = page_to_guest_entries_[page];
+    if (std::ranges::find(entries, guest_addr) == entries.end()) {
+      entries.push_back(guest_addr);
+    }
+  }
+
+  if (IsInIndirectionRange(guest_addr)) {
+    indirection_table_[IndirectionSlotIndex(guest_addr)].store(host_code,
+                                                               std::memory_order_release);
+  } else {
+    fallback_entries_[guest_addr] = host_code;
+  }
+
+  if (shadow_table != nullptr) {
+    shadow_table->MarkTranslatedCode(guest_addr, effective_size);
+  }
+}
+
 void A64CodeCache::RegisterGuestEntry(std::uint32_t guest_addr, std::uint32_t guest_size,
                                       void* host_code, memory::ShadowPageTable* shadow_table) {
   if (!initialized_ || host_code == nullptr) {
@@ -391,52 +435,35 @@ void A64CodeCache::RegisterGuestEntry(std::uint32_t guest_addr, std::uint32_t gu
   const auto last_page =
       static_cast<std::uint32_t>((end_addr - 1ULL) >> memory::guest_page_shift_4k);
 
-  {
-    // Hold page_map_mutex_ across BOTH page tracking and indirection-table publication so a
-    // concurrent InvalidateGuestRange cannot miss the new function or have its resolve_thunk_
-    // store overwritten by a racing host_code store (C-14).
-    std::unique_lock lock(page_map_mutex_);
+  // Hold page_map_mutex_ across BOTH page tracking and indirection-table publication so a
+  // concurrent InvalidateGuestRange cannot miss the new function or have its resolve_thunk_
+  // store overwritten by a racing host_code store (C-14).
+  std::unique_lock lock(page_map_mutex_);
+  RegisterGuestEntryLocked(guest_addr, effective_size, first_page, last_page, host_code,
+                           shadow_table);
+}
 
-    // If guest_addr was previously registered with a different page span, clean old sibling pages.
-    if (const auto prev_it = entry_page_ranges_.find(guest_addr);
-        prev_it != entry_page_ranges_.end()) {
-      const GuestPageRange prev = prev_it->second;
-      if (prev.first_page != first_page || prev.last_page != last_page) {
-        for (std::uint32_t page = prev.first_page; page <= prev.last_page; ++page) {
-          if (page >= first_page && page <= last_page) {
-            continue;
-          }
-          if (const auto pit = page_to_guest_entries_.find(page);
-              pit != page_to_guest_entries_.end()) {
-            std::erase(pit->second, guest_addr);
-            if (pit->second.empty()) {
-              page_to_guest_entries_.erase(pit);
-            }
-          }
-        }
-      }
-    }
-
-    entry_page_ranges_[guest_addr] =
-        GuestPageRange{.first_page = first_page, .last_page = last_page};
-    for (std::uint32_t page = first_page; page <= last_page; ++page) {
-      auto& entries = page_to_guest_entries_[page];
-      if (std::ranges::find(entries, guest_addr) == entries.end()) {
-        entries.push_back(guest_addr);
-      }
-    }
-
-    if (IsInIndirectionRange(guest_addr)) {
-      indirection_table_[IndirectionSlotIndex(guest_addr)].store(host_code,
-                                                                 std::memory_order_release);
-    } else {
-      fallback_entries_[guest_addr] = host_code;
-    }
-
-    if (shadow_table != nullptr) {
-      shadow_table->MarkTranslatedCode(guest_addr, effective_size);
-    }
+bool A64CodeCache::TryRegisterGuestEntry(std::uint32_t guest_addr, std::uint32_t guest_size,
+                                         void* host_code, std::uint64_t expected_smc_generation,
+                                         memory::ShadowPageTable* shadow_table) {
+  if (!initialized_ || host_code == nullptr) {
+    return false;
   }
+
+  const std::uint32_t effective_size = guest_size > 0U ? guest_size : 4U;
+  const std::uint32_t first_page = guest_addr >> memory::guest_page_shift_4k;
+  const std::uint64_t end_addr = std::min<std::uint64_t>(
+      static_cast<std::uint64_t>(guest_addr) + effective_size, 0x1'0000'0000ULL);
+  const auto last_page =
+      static_cast<std::uint32_t>((end_addr - 1ULL) >> memory::guest_page_shift_4k);
+
+  std::unique_lock lock(page_map_mutex_);
+  if (smc_generation_.load(std::memory_order_acquire) != expected_smc_generation) {
+    return false;
+  }
+  RegisterGuestEntryLocked(guest_addr, effective_size, first_page, last_page, host_code,
+                           shadow_table);
+  return true;
 }
 
 void* A64CodeCache::LookupCompiledEntry(std::uint32_t guest_addr) const noexcept {

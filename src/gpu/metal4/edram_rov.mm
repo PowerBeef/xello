@@ -688,7 +688,8 @@ struct EdramRovEngine::Impl {
   id<MTLComputePipelineState> upload_color_pso = nil;
   id<MTLComputePipelineState> upload_depth_pso = nil;
 
-  // Pre-allocated reusable render pass descriptor & active multi-draw ROV pass state.
+  // Pre-allocated per-MSAA-count render pass descriptors (0=1x, 1=2x, 2=4x) & active ROV pass.
+  std::array<MTL4RenderPassDescriptor*, 3U> render_pass_descs{};
   MTL4RenderPassDescriptor* render_pass_desc = nil;
   id<MTL4RenderCommandEncoder> active_render_enc = nil;
   id<MTLRenderPipelineState> active_bound_pso = nil;
@@ -1055,8 +1056,11 @@ bool EdramRovEngine::Initialize(Metal4Context& context, Metal4BarrierTracker& ba
       return false;
     }
 
-    impl_->render_pass_desc = [[MTL4RenderPassDescriptor alloc] init];
-    impl_->render_pass_desc.supportColorAttachmentMapping = NO;
+    for (auto& rp_slot : impl_->render_pass_descs) {
+      rp_slot = [[MTL4RenderPassDescriptor alloc] init];
+      rp_slot.supportColorAttachmentMapping = NO;
+    }
+    impl_->render_pass_desc = impl_->render_pass_descs[0];
     impl_->initialized = true;
     return true;
   }
@@ -1087,6 +1091,7 @@ void EdramRovEngine::Shutdown() {
     impl_->upload_color_pso = nil;
     impl_->upload_depth_pso = nil;
     impl_->render_pass_desc = nil;
+    impl_->render_pass_descs.fill(nil);
     impl_->active_render_enc = nil;
     impl_->active_bound_pso = nil;
     impl_->rov_library = nil;
@@ -1265,7 +1270,9 @@ bool EdramRovEngine::BeginRovRenderPass(const EdramRovDrawRequest& pass_setup) {
     }
   }
 
-  MTL4RenderPassDescriptor* rp = impl_->render_pass_desc;
+  const std::size_t msaa_slot = (sc == 4U) ? 2U : ((sc == 2U) ? 1U : 0U);
+  MTL4RenderPassDescriptor* rp = impl_->render_pass_descs[msaa_slot];
+  impl_->render_pass_desc = rp;
   rp.renderTargetWidth = w;
   rp.renderTargetHeight = h;
   rp.defaultRasterSampleCount = sc;
@@ -1303,17 +1310,17 @@ bool EdramRovEngine::BeginRovRenderPass(const EdramRovDrawRequest& pass_setup) {
   rp.stencilAttachment.loadAction = MTLLoadActionDontCare;
   rp.stencilAttachment.storeAction = MTLStoreActionDontCare;
 
-  // Apply exact Xenos 2x / 4x MSAA sample positions.
-  const auto positions = GetXenosMsaaSamplePositions(pass_setup.msaa_samples);
-  if (positions.size() >= 2U && positions.size() <= 4U &&
-      impl_->context->impl()->device.areProgrammableSamplePositionsSupported) {
-    std::array<MTLSamplePosition, 4U> mtl_positions{};
-    for (std::size_t i = 0U; i < positions.size(); ++i) {
-      mtl_positions[i] = MTLSamplePositionMake(positions[i].x, positions[i].y);
+  // Apply exact Xenos 2x / 4x MSAA sample positions (slot 0 for 1x never programs custom
+  // positions).
+  if (sc >= 2U && impl_->context->impl()->device.areProgrammableSamplePositionsSupported) {
+    const auto positions = GetXenosMsaaSamplePositions(pass_setup.msaa_samples);
+    if (positions.size() == sc && positions.size() <= 4U) {
+      std::array<MTLSamplePosition, 4U> mtl_positions{};
+      for (std::size_t i = 0U; i < positions.size(); ++i) {
+        mtl_positions[i] = MTLSamplePositionMake(positions[i].x, positions[i].y);
+      }
+      [rp setSamplePositions:mtl_positions.data() count:positions.size()];
     }
-    [rp setSamplePositions:mtl_positions.data() count:positions.size()];
-  } else {
-    [rp setSamplePositions:nullptr count:0U];
   }
 
   // Allocate pass-level params before opening encoder when using Imageblock Tile Load/Store.

@@ -2,7 +2,7 @@
 
 > **Scope:** `xello-gpu-common`, `xello-gpu-ucode`, `xello-gpu-metal4`, and `shaders/` (`62,150` total LOC across `include/xello/gpu/**`, `src/gpu/**`, `shaders/**`, `tests/unit/gpu/**`).  
 > **Baseline:** Pure Metal 4.1 (`MTLLanguageVersion4_1`, `MTL4*`, `MTLGPUFamilyApple9`+ / `MTLGPUFamilyMetal4`, macOS `27.2.1`, `MacOSX27.2.sdk`).  
-> **Non-Duplication Note:** Known Xbox 360 D3D9 feature gaps (`D3D9-GAP-01..14`) already catalogued in [xbox360-d3d9-to-metal41.md](file:///Users/patricedery/Coding%20projects/x-metal/docs/research/xbox360-d3d9-to-metal41.md) are intentionally excluded except where they intersect structural bugs or Metal 4.1 safety defects in existing code.
+> **Non-Duplication Note:** Known Xbox 360 D3D9 feature gaps (`D3D9-GAP-01..14`) already catalogued in [xbox360-d3d9-to-metal41.md](../research/xbox360-d3d9-to-metal41.md) are intentionally excluded except where they intersect structural bugs or Metal 4.1 safety defects in existing code.
 
 ---
 
@@ -23,9 +23,9 @@
 
 #### CRIT-01 — Root Cause of `shader_archive_test.mm:643` Corrupt `0xDEADBEEF` Archive SIGSEGV (`FIX BEFORE SPRINT #2`)
 - **Anchors:**
-  - [pipeline_cache.mm#L675-L722](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/pipeline_cache.mm#L675-L722) (`InspectShaderArchiveFile`)
-  - [pipeline_cache.mm#L351-L361](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/pipeline_cache.mm#L351-L361) (`[device newArchiveWithURL:url error:&arch_err]`)
-  - [shader_archive_test.mm#L636-L654](file:///Users/patricedery/Coding%20projects/x-metal/tests/unit/gpu/metal4/shader_archive_test.mm#L636-L654)
+  - [pipeline_cache.mm#L675-L722](../../src/gpu/metal4/pipeline_cache.mm#L675-L722) (`InspectShaderArchiveFile`)
+  - [pipeline_cache.mm#L351-L361](../../src/gpu/metal4/pipeline_cache.mm#L351-L361) (`[device newArchiveWithURL:url error:&arch_err]`)
+  - [shader_archive_test.mm#L636-L654](../../tests/unit/gpu/metal4/shader_archive_test.mm#L636-L654)
 - **Concrete Failure Mode:** `InspectShaderArchiveFile` checks an allowlist (`is_mtl_prefix || is_known_binary_magic`, L694–L705) and returns `kValidCandidate`, then rejects all-printable-ASCII files (L707–L719), and then **unconditionally falls through to `return ArchiveHeaderStatus::kValidCandidate;` on line 721**. That fallthrough renders the magic-byte allowlist dead code. Any non-ASCII corrupt or truncated disk cache (including the test's 4,096-byte `0xDEADBEEF` pattern) bypasses validation and is passed directly to macOS 27.2.1 `[MTLDevice newArchiveWithURL:error:]`, which dereferences unvalidated archive offsets internally and crashes the process with `SIGSEGV`.
 - **Rework Recommendation:**
   1. Invert `InspectShaderArchiveFile` into a **strict magic allowlist** derived from an actual `MTL4PipelineDataSetSerializer` output on macOS 27 (reject anything whose magic bytes do not match).
@@ -35,13 +35,13 @@
 
 #### CRIT-02 — Systemic GPU Use-After-Free & Immediate Non-Residency Across `Metal4Context`, `TextureCache`, `EdramManager`, and `MetalFxPresenter` (`FIX BEFORE SPRINT #2`)
 - **Anchors:**
-  - [metal4_context.mm#L227-L233](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/metal4_context.mm#L227-L233) (`FreePersistentViewSlot` immediate reuse)
-  - [metal4_context.mm#L258-L268](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/metal4_context.mm#L258-L268) (`RemoveResidentAllocation` immediate `removeAllocation:` + `commit`)
-  - [texture_cache.mm#L398-L422](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/texture_cache.mm#L398-L422) (`EnsureStagingBuffer` immediate release on growth)
-  - [texture_cache.mm#L573-L627](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/texture_cache.mm#L573-L627) (`EvictToBudgetInternal` self-deadlock + UAF)
-  - [texture_cache.mm#L997-L1005](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/texture_cache.mm#L997-L1005), [L1236](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/texture_cache.mm#L1236), [L1367](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/texture_cache.mm#L1367)
-  - [edram_manager.mm#L785-L808](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/edram_manager.mm#L785-L808), [L1322-L1353](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/edram_manager.mm#L1322-L1353), [L1544-L1578](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/edram_manager.mm#L1544-L1578)
-  - [metalfx_presenter.mm#L1161](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/metalfx_presenter.mm#L1161), [L1221](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/metalfx_presenter.mm#L1221), [L1272](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/metalfx_presenter.mm#L1272)
+  - [metal4_context.mm#L227-L233](../../src/gpu/metal4/metal4_context.mm#L227-L233) (`FreePersistentViewSlot` immediate reuse)
+  - [metal4_context.mm#L258-L268](../../src/gpu/metal4/metal4_context.mm#L258-L268) (`RemoveResidentAllocation` immediate `removeAllocation:` + `commit`)
+  - [texture_cache.mm#L398-L422](../../src/gpu/metal4/texture_cache.mm#L398-L422) (`EnsureStagingBuffer` immediate release on growth)
+  - [texture_cache.mm#L573-L627](../../src/gpu/metal4/texture_cache.mm#L573-L627) (`EvictToBudgetInternal` self-deadlock + UAF)
+  - [texture_cache.mm#L997-L1005](../../src/gpu/metal4/texture_cache.mm#L997-L1005), [L1236](../../src/gpu/metal4/texture_cache.mm#L1236), [L1367](../../src/gpu/metal4/texture_cache.mm#L1367)
+  - [edram_manager.mm#L785-L808](../../src/gpu/metal4/edram_manager.mm#L785-L808), [L1322-L1353](../../src/gpu/metal4/edram_manager.mm#L1322-L1353), [L1544-L1578](../../src/gpu/metal4/edram_manager.mm#L1544-L1578)
+  - [metalfx_presenter.mm#L1161](../../src/gpu/metal4/metalfx_presenter.mm#L1161), [L1221](../../src/gpu/metal4/metalfx_presenter.mm#L1221), [L1272](../../src/gpu/metal4/metalfx_presenter.mm#L1272)
   - SDK Ground Truth: `MTLResidencySet.h:134` — committing a residency set after `removeAllocation:` makes the allocation **non-resident immediately** for in-flight GPU work!
 - **Concrete Failure Modes:**
   1. **`TextureCache` mid-frame self-deadlock + GPU page fault:** Active textures are stamped with `last_used_fence = LastSubmittedFenceValue() + 1U` (the **uncommitted** current frame). When the cache exceeds budget mid-frame (e.g., binding texture #12 of a 16-texture draw), `EvictToBudgetInternal` only protects `&key` (not textures #0–#11 already bound in `fs_tbl`!) and calls `(void)context->WaitForFence(candidate->second.last_used_fence, 2000U)` (`texture_cache.mm:608`). Waiting on an uncommitted fence **stalls for 2,000 ms**, ignores the `false` timeout return, and immediately executes `RemoveResidentAllocation`, `FreePersistentViewSlot` (overwriting an active `MTLTextureViewPool` descriptor in flight!), and `textures.erase(candidate)` -> AGX GPU MMU page fault / device hang.
@@ -60,13 +60,13 @@
 
 #### CRIT-03 — `Metal4BarrierTracker` Multi-Stage Mask Erasure, Missing Intra-Pass `MEMEXPORT` Barrier, and Staging Buffer WAR Races (`FIX BEFORE SPRINT #2`)
 - **Anchors:**
-  - [metal4_barrier_tracker.mm#L85-L115](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/metal4_barrier_tracker.mm#L85-L115) (`PlanReadBarrier`)
-  - [metal4_barrier_tracker.mm#L130-L152](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/metal4_barrier_tracker.mm#L130-L152) (`PlanProducerBarrier`)
-  - [metal4_graphics_system.mm#L2507-L2523](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/metal4_graphics_system.mm#L2507-L2523) (post-draw `MEMEXPORT` barrier)
-  - [texture_cache.mm#L732-L736](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/texture_cache.mm#L732-L736) (BC untile staging WAR)
-  - [edram_manager.mm#L1133-L1205](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/edram_manager.mm#L1133-L1205) (MRT Tier-B→Tier-A unpack `color_staging_buf` WAR)
-  - [edram_manager.mm#L2253-L2320](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/edram_manager.mm#L2253-L2320) (back-to-back depth resolve staging WAR)
-  - [edram_manager.mm#L2726-L2734](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/edram_manager.mm#L2726-L2734) (`DispatchEdramTileColorResolve` barrier skipped if `barrier_tracker == nullptr`)
+  - [metal4_barrier_tracker.mm#L85-L115](../../src/gpu/metal4/metal4_barrier_tracker.mm#L85-L115) (`PlanReadBarrier`)
+  - [metal4_barrier_tracker.mm#L130-L152](../../src/gpu/metal4/metal4_barrier_tracker.mm#L130-L152) (`PlanProducerBarrier`)
+  - [metal4_graphics_system.mm#L2507-L2523](../../src/gpu/metal4/metal4_graphics_system.mm#L2507-L2523) (post-draw `MEMEXPORT` barrier)
+  - [texture_cache.mm#L732-L736](../../src/gpu/metal4/texture_cache.mm#L732-L736) (BC untile staging WAR)
+  - [edram_manager.mm#L1133-L1205](../../src/gpu/metal4/edram_manager.mm#L1133-L1205) (MRT Tier-B→Tier-A unpack `color_staging_buf` WAR)
+  - [edram_manager.mm#L2253-L2320](../../src/gpu/metal4/edram_manager.mm#L2253-L2320) (back-to-back depth resolve staging WAR)
+  - [edram_manager.mm#L2726-L2734](../../src/gpu/metal4/edram_manager.mm#L2726-L2734) (`DispatchEdramTileColorResolve` barrier skipped if `barrier_tracker == nullptr`)
   - SDK Ground Truth: `MTL4CommandEncoder.h:76-90` (`barrierAfterStages:beforeQueueStages:` synchronizes **subsequent encoders**, NOT subsequent draws in the same render encoder; intra-encoder sync requires `barrierAfterStages:beforeStages:`).
 - **Concrete Failure Modes:**
   1. **Consumer stage-mask erasure:** When compute untiles `kGuestRam` or `kTextureCache`, `queue_dirty_stages = kDispatch`. If the next render encoder first requests `PlanReadBarrier(kGuestRam, kFragment, false)`, line 112 unconditionally sets `state.queue_dirty_stages = GpuStage::kNone`. Any subsequent `kVertex`, `kObject`, `kMesh`, or `kDispatch` reader (or an aliased reader with `aliased_read = true`) sees `kNone` and emits **no barrier and no `MTL4VisibilityOptionResourceAlias`** -> stale cache lines / corrupted vertices or textures! Likewise, Priority 1 (`L85-L104`) returns early after clearing `encoder_dirty_stages` without ever draining `queue_dirty_stages`, and `PlanProducerBarrier` (`L142-L149`) clears producer dirty bits globally even though it only protected `before_queue_stages`.
@@ -84,12 +84,12 @@
 
 #### CRIT-04 — Transient `MTLTextureViewPool` Slot Corruption on Draw 1 & Pool Exhaustion (`FIX BEFORE SPRINT #2`)
 - **Anchors:**
-  - [metal4_graphics_system.mm#L2238-L2244](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/metal4_graphics_system.mm#L2238-L2244) (`BindTexturesBeforeRenderPassLocked` called **before** `EnsureRenderEncoderLocked`)
-  - [metal4_graphics_system.mm#L2321](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/metal4_graphics_system.mm#L2321) (`BindRgbVFetchTextureBuffersLocked`)
-  - [metal4_context.mm#L235-L245](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/metal4_context.mm#L235-L245) (`AllocateTransientViewSlot` — unlocked, no `frame_active` check)
-  - [metal4_context.mm#L696-L705](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/metal4_context.mm#L696-L705) (`BeginFrame` resets `transient_view_slot_offset = 0U`)
-  - [metal4_context.mm#L738-L763](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/metal4_context.mm#L738-L763) (`AllocateConstants` — no `frame_active` check)
-  - [texture_cache.mm#L767](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/texture_cache.mm#L767), [L829](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/texture_cache.mm#L829) (1 transient view slot per mip × slice upload)
+  - [metal4_graphics_system.mm#L2238-L2244](../../src/gpu/metal4/metal4_graphics_system.mm#L2238-L2244) (`BindTexturesBeforeRenderPassLocked` called **before** `EnsureRenderEncoderLocked`)
+  - [metal4_graphics_system.mm#L2321](../../src/gpu/metal4/metal4_graphics_system.mm#L2321) (`BindRgbVFetchTextureBuffersLocked`)
+  - [metal4_context.mm#L235-L245](../../src/gpu/metal4/metal4_context.mm#L235-L245) (`AllocateTransientViewSlot` — unlocked, no `frame_active` check)
+  - [metal4_context.mm#L696-L705](../../src/gpu/metal4/metal4_context.mm#L696-L705) (`BeginFrame` resets `transient_view_slot_offset = 0U`)
+  - [metal4_context.mm#L738-L763](../../src/gpu/metal4/metal4_context.mm#L738-L763) (`AllocateConstants` — no `frame_active` check)
+  - [texture_cache.mm#L767](../../src/gpu/metal4/texture_cache.mm#L767), [L829](../../src/gpu/metal4/texture_cache.mm#L829) (1 transient view slot per mip × slice upload)
 - **Concrete Failure Mode:**
   1. **Draw-1 slot clobbering & in-flight frame overwrite:** On the first draw of a frame (`frame_active == false`), `OnDraw` calls `BindTexturesBeforeRenderPassLocked()` (`L2239`) *before* `EnsureRenderEncoderLocked()` (`L2242`, which calls `EnsureFrameActiveLocked()` -> `BeginFrame()`). If all textures are cache hits (so no compute upload triggered `BeginFrame()`), any texture requiring a custom `minLOD`/swizzle calls `AllocateTransientViewSlot()` **before** `BeginFrame()` has waited on `slot_fences[current_frame_slot]` — mutating a live GPU frame's view pool slot! Worse, three lines later `BeginFrame()` runs and resets `transient_view_slot_offset = 0U` (`metal4_context.mm:700`), causing `BindRgbVFetchTextureBuffersLocked()` (`L2321`) or Draw 2 to allocate the **exact same pool indices** already written into `fs_tbl` for Draw 1, corrupting Draw 1's texture bindings!
   2. **Transient pool exhaustion:** With `4096` total slots (`1` reserved + `2047` persistent + `2048` split across 3 frames = **only `682` transient slots/frame**), uploading ~12 mipmapped cubemaps (12 × 6 × 10 = 720 views) or ~70 mipmapped 2D textures in a single loading/streaming frame exhausts the transient ring and causes `EncodeUploadEntry` to return `false`, leaving missing/black textures!
@@ -101,10 +101,10 @@
 
 #### CRIT-05 — Async GPU Resolve / `MEMEXPORT` → `TextureCache` CPU `FEAT_CRC32` Stale-Texture Bug (`FIX BEFORE SPRINT #2`)
 - **Anchors:**
-  - [edram_manager.mm#L2365-L2374](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/edram_manager.mm#L2365-L2374) (`ResolveDepthToGuestRam`), [L2737-L2745](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/edram_manager.mm#L2737-L2745) (`DispatchEdramTileColorResolve`)
-  - [edram_rov.mm#L1681-L1690](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/edram_rov.mm#L1681-L1690), [L1784-L1792](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/edram_rov.mm#L1784-L1792)
-  - [metal4_graphics_system.mm#L861-L872](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/metal4_graphics_system.mm#L861-L872), [L2524](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/metal4_graphics_system.mm#L2524)
-  - [texture_cache.mm#L483-L527](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/texture_cache.mm#L483-L527) (`ValidateEntryNeedsUpload`)
+  - [edram_manager.mm#L2365-L2374](../../src/gpu/metal4/edram_manager.mm#L2365-L2374) (`ResolveDepthToGuestRam`), [L2737-L2745](../../src/gpu/metal4/edram_manager.mm#L2737-L2745) (`DispatchEdramTileColorResolve`)
+  - [edram_rov.mm#L1681-L1690](../../src/gpu/metal4/edram_rov.mm#L1681-L1690), [L1784-L1792](../../src/gpu/metal4/edram_rov.mm#L1784-L1792)
+  - [metal4_graphics_system.mm#L861-L872](../../src/gpu/metal4/metal4_graphics_system.mm#L861-L872), [L2524](../../src/gpu/metal4/metal4_graphics_system.mm#L2524)
+  - [texture_cache.mm#L483-L527](../../src/gpu/metal4/texture_cache.mm#L483-L527) (`ValidateEntryNeedsUpload`)
 - **Concrete Failure Mode:** Every GPU render-to-texture pass (shadow map, bloom, reflections, UI RT, `MEMEXPORT` procedural texture) marks the destination physical range dirty via `dirty_tracker().MarkRangeDirty(...)` **at command-encode time** — long before the GPU executes the resolve/memexport into `guestRAMBuffer`. When the very next draw in the same frame binds that resolved texture, `TextureCache::ValidateEntryNeedsUpload` atomically clears the dirty bits (`SWPALB 0->1`) and computes a **CPU `FEAT_CRC32`** over `guestRAMBuffer` (`texture_cache.mm:509-520`). Because the GPU has NOT written the new frame's pixels yet, the CPU hashes the **stale previous-frame bytes**, matches `new_base_crc == entry.base_crc32`, increments `crc_validated_skips`, and **skips re-uploading the texture entirely**! Even on frame 1 where CRCs differ, the CPU caches the *stale* CRC, causing frame 2 to desynchronize.
 - **Rework Recommendation:**
   - Maintain a separate GPU-side dirty tracking table (e.g., `gpu_written_epoch` per 4 KiB page or interval map of `(phys_range, write_fence_value)`) updated on GPU resolve/`MEMEXPORT`.
@@ -114,11 +114,11 @@
 
 #### CRIT-06 — `MTLStorageModeMemoryless` Frame Destruction on Pass Breaks, Silently Dropped Color Resolves & Missing Tier-B→Tier-A MSAA Unpack (`FIX BEFORE SPRINT #2`)
 - **Anchors:**
-  - [metal4_graphics_system.mm#L1124-L1125](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/metal4_graphics_system.mm#L1124-L1125) (`transient_color` / `transient_depth` forced memoryless whenever `msaa != k1X || !enable_readback_capture`)
-  - [metal4_graphics_system.mm#L941](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/metal4_graphics_system.mm#L941) (mid-frame texture upload ends active render pass), [L2327](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/metal4_graphics_system.mm#L2327) (constant ring flush ends pass)
-  - [metal4_graphics_system.mm#L2729-L2765](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/metal4_graphics_system.mm#L2729-L2765) (`OnResolve`: depth resolve closes render encoder -> color resolve silently dropped!)
-  - [edram_manager.mm#L901](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/edram_manager.mm#L901) (`MaterializeTierASurfacesToRov` skips `MTLStorageModeMemoryless`), [L1096-L1137](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/edram_manager.mm#L1096-L1137), [L1207-L1209](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/edram_manager.mm#L1207-L1209) (`UnpackRovToTierASurfaces` skips `sampleCount != 1U`)
-  - [metal4_graphics_system.mm#L266](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/metal4_graphics_system.mm#L266), [L801](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/metal4_graphics_system.mm#L801), [L1170](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/metal4_graphics_system.mm#L1170), [L2578](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/metal4_graphics_system.mm#L2578), [L2610](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/metal4_graphics_system.mm#L2610) (clamping `depth_base == 0` -> `1024U`)
+  - [metal4_graphics_system.mm#L1124-L1125](../../src/gpu/metal4/metal4_graphics_system.mm#L1124-L1125) (`transient_color` / `transient_depth` forced memoryless whenever `msaa != k1X || !enable_readback_capture`)
+  - [metal4_graphics_system.mm#L941](../../src/gpu/metal4/metal4_graphics_system.mm#L941) (mid-frame texture upload ends active render pass), [L2327](../../src/gpu/metal4/metal4_graphics_system.mm#L2327) (constant ring flush ends pass)
+  - [metal4_graphics_system.mm#L2729-L2765](../../src/gpu/metal4/metal4_graphics_system.mm#L2729-L2765) (`OnResolve`: depth resolve closes render encoder -> color resolve silently dropped!)
+  - [edram_manager.mm#L901](../../src/gpu/metal4/edram_manager.mm#L901) (`MaterializeTierASurfacesToRov` skips `MTLStorageModeMemoryless`), [L1096-L1137](../../src/gpu/metal4/edram_manager.mm#L1096-L1137), [L1207-L1209](../../src/gpu/metal4/edram_manager.mm#L1207-L1209) (`UnpackRovToTierASurfaces` skips `sampleCount != 1U`)
+  - [metal4_graphics_system.mm#L266](../../src/gpu/metal4/metal4_graphics_system.mm#L266), [L801](../../src/gpu/metal4/metal4_graphics_system.mm#L801), [L1170](../../src/gpu/metal4/metal4_graphics_system.mm#L1170), [L2578](../../src/gpu/metal4/metal4_graphics_system.mm#L2578), [L2610](../../src/gpu/metal4/metal4_graphics_system.mm#L2610) (clamping `depth_base == 0` -> `1024U`)
 - **Concrete Failure Modes:**
   1. **Destroyed framebuffer on any mid-frame pass split:** In default production mode (`enable_readback_capture == false`) or any 2×/4× MSAA render target, `EnsureRenderEncoderLocked` allocates `MTLStorageModeMemoryless` attachments (`MTLStoreActionDontCare`). Any mid-frame pass split — triggered routinely whenever a draw binds a newly dirtied/uncached texture (`L941`), flushes constants (`L2327`), resolves depth (`L2729`), or escalates Tier-A→Tier-B (`edram_manager.mm:901` skips memoryless textures!) — **permanently discards all previously drawn geometry and Z-buffer contents** in that eDRAM pass!
   2. **Silently dropped color resolves (`L2729-L2765`):** `OnResolve` executes `ResolveDepthToGuestRam` (which closes `active_render_encoder`) *before* `if (active_render_encoder != nil) DispatchEdramTileColorResolve(...)`. Whenever a guest resolves depth and color (or triggers a texture upload before resolving), `active_render_encoder` is `nil` and the color resolve + color clear is **silently skipped**!
@@ -134,9 +134,9 @@
 
 #### CRIT-07 — `Metal4DisplayLink` Delegate Use-After-Free & Unsynchronized Presentation Commit (`FIX BEFORE SPRINT #2`)
 - **Anchors:**
-  - [display_link.mm#L47-L62](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/display_link.mm#L47-L62) (`XelloDisplayLinkDelegateProxy::metalDisplayLink:needsUpdate:`)
-  - [display_link.mm#L290-L350](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/display_link.mm#L290-L350) (`PresentDrawable`)
-  - [display_link.mm#L488-L529](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/display_link.mm#L488-L529) (`AttachToMetalLayer`, `Detach`)
+  - [display_link.mm#L47-L62](../../src/gpu/metal4/display_link.mm#L47-L62) (`XelloDisplayLinkDelegateProxy::metalDisplayLink:needsUpdate:`)
+  - [display_link.mm#L290-L350](../../src/gpu/metal4/display_link.mm#L290-L350) (`PresentDrawable`)
+  - [display_link.mm#L488-L529](../../src/gpu/metal4/display_link.mm#L488-L529) (`AttachToMetalLayer`, `Detach`)
 - **Concrete Failure Mode:**
   1. **Use-After-Free in VSync callback:** `metalDisplayLink:needsUpdate:` locks `_owner_mutex`, copies raw pointer `target = _owner`, **unlocks `_owner_mutex`**, and then invokes `target->HandleDisplayLinkUpdate(update)` (`L56-L61`). If `Detach()` or `~Metal4DisplayLink()` runs concurrently on a background/session thread, `Detach()` clears `_owner = nullptr` and destroys `Impl` while the main RunLoop thread is executing inside `target->HandleDisplayLinkUpdate(...)` -> heap UAF crash!
   2. **Off-main-thread AppKit/CoreAnimation mutations & unsynchronized residency teardown:** `AttachToMetalLayer` and `Detach` mutate `CAMetalLayer` properties and add/invalidate `CAMetalDisplayLink` on `[NSRunLoop mainRunLoop]` from arbitrary calling threads, and `Detach` removes `attached_layer_residency_set` from `MTL4CommandQueue` without waiting for GPU idle.
@@ -149,10 +149,10 @@
 
 #### CRIT-08 — `CommandProcessor` Unflushed GPU Reads & `PM4_WAIT_REG_MEM` Permanent Deadlock (`FIX BEFORE SPRINT #2`)
 - **Anchors:**
-  - [command_processor.cc#L1112-L1159](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/common/command_processor.cc#L1112-L1159) (`HandleWaitRegMem`)
-  - [command_processor.cc#L858-L875](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/common/command_processor.cc#L858-L875) (`HandleSetPredication`)
-  - [command_processor.cc#L961-L971](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/common/command_processor.cc#L961-L971) (`HandleCondExec`)
-  - [command_processor.cc#L1395-L1410](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/common/command_processor.cc#L1395-L1410) (`PM4_DRAW_INDX` ignores `NormalizePhysicalAddress` failure)
+  - [command_processor.cc#L1112-L1159](../../src/gpu/common/command_processor.cc#L1112-L1159) (`HandleWaitRegMem`)
+  - [command_processor.cc#L858-L875](../../src/gpu/common/command_processor.cc#L858-L875) (`HandleSetPredication`)
+  - [command_processor.cc#L961-L971](../../src/gpu/common/command_processor.cc#L961-L971) (`HandleCondExec`)
+  - [command_processor.cc#L1395-L1410](../../src/gpu/common/command_processor.cc#L1395-L1410) (`PM4_DRAW_INDX` ignores `NormalizePhysicalAddress` failure)
 - **Concrete Failure Mode:**
   1. **Permanent CP worker deadlock in `PM4_WAIT_REG_MEM`:** When a retail title submits a GPU write (`MEMEXPORT`, eDRAM resolve, occlusion query, or GPU fence) followed by `PM4_WAIT_REG_MEM` (memory space) polling that address, `HandleWaitRegMem` spins in `while (!stop_requested_)` reading guest RAM directly on the CP thread **without ever calling `backend_->OnFlushPendingWork()`** and **with zero timeout**! Because `Metal4GraphicsSystem` batches draws into an uncommitted `MTL4CommandBuffer` until `Swap()` or explicit flush, the GPU never executes the write -> **permanent hang of the entire GPU command processor**.
   2. **Stale CPU predication reads (`PM4_SET_PREDICATION`, `PM4_COND_EXEC`):** Both read visibility/predicate memory directly on the CPU without flushing prior GPU occlusion/ZPD/memexport commands, causing flickering/culled geometry on predicated rendering (standard on Xbox 360 engines like Unreal Engine 3 and Halo's Blam!).
@@ -165,11 +165,11 @@
 
 #### CRIT-09 — `xello-gpu-ucode` Control-Flow Lowering & IR Optimizer Miscompilation Bugs (`FIX BEFORE SPRINT #2`)
 - **Anchors:**
-  - [ucode_analyzer.cc#L591-L596](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/ucode/ucode_analyzer.cc#L591-L596), [L620-L625](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/ucode/ucode_analyzer.cc#L620-L625), [L649-L654](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/ucode/ucode_analyzer.cc#L649-L654) (`kExecEnd` inside branches falls through!)
-  - [ucode_analyzer.cc#L641-L646](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/ucode/ucode_analyzer.cc#L641-L646) (unsound fusion of non-`Clean` `kCondExecPred` into `if/else`)
-  - [ucode_analyzer.cc#L670](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/ucode/ucode_analyzer.cc#L670), [L694-L736](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/ucode/ucode_analyzer.cc#L694-L736) (loop `break`/`continue` and backward `kCondJmp` silently dropped!)
-  - [ucode_ir.cc#L113-L153](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/ucode/ucode_ir.cc#L113-L153), [L246-L260](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/ucode/ucode_ir.cc#L246-L260) (constant folder zeroes live lanes of cross-lane ALU ops!)
-  - [msl4_emitter.cc#L1563-L1565](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/ucode/msl4_emitter.cc#L1563-L1565) (`setp_*_push` `.w` vs `.x` predicate stack corruption)
+  - [ucode_analyzer.cc#L591-L596](../../src/gpu/ucode/ucode_analyzer.cc#L591-L596), [L620-L625](../../src/gpu/ucode/ucode_analyzer.cc#L620-L625), [L649-L654](../../src/gpu/ucode/ucode_analyzer.cc#L649-L654) (`kExecEnd` inside branches falls through!)
+  - [ucode_analyzer.cc#L641-L646](../../src/gpu/ucode/ucode_analyzer.cc#L641-L646) (unsound fusion of non-`Clean` `kCondExecPred` into `if/else`)
+  - [ucode_analyzer.cc#L670](../../src/gpu/ucode/ucode_analyzer.cc#L670), [L694-L736](../../src/gpu/ucode/ucode_analyzer.cc#L694-L736) (loop `break`/`continue` and backward `kCondJmp` silently dropped!)
+  - [ucode_ir.cc#L113-L153](../../src/gpu/ucode/ucode_ir.cc#L113-L153), [L246-L260](../../src/gpu/ucode/ucode_ir.cc#L246-L260) (constant folder zeroes live lanes of cross-lane ALU ops!)
+  - [msl4_emitter.cc#L1563-L1565](../../src/gpu/ucode/msl4_emitter.cc#L1563-L1565) (`setp_*_push` `.w` vs `.x` predicate stack corruption)
 - **Concrete Failure Modes:**
   1. **Silent deletion of loop `break`, `continue`, and `while`-loops (`ucode_analyzer.cc:670, 706, 732`):** `kLoopStart` recurses with `end_cf = loop_end_idx`. Any conditional `break` (`kCondJmp` targeting `loop_end_idx + 1`) fails `target <= end_cf` and hits `"unstructured kCondJmp target ... ignored"`; any backward `kCondJmp` (`while` / `do-while` loops emitted by Xbox 360 FXC) fails `target > i + 1` and is silently dropped!
   2. **Fallthrough after `kExecEnd` inside `if`/`loop` (`ucode_analyzer.cc:591-596`):** Returning from recursive `LiftCfRange` stops lifting the inner branch *without* emitting an MSL shader exit (`return out;` / `goto epilogue`), so execution falls straight through into subsequent CF instructions after the `if` closes.
@@ -190,9 +190,9 @@
 
 #### HIGH-01 — Unsynchronized `RegisterFile` Data Race Between Guest CPU MMIO & CP Worker Thread (`FIX BEFORE SPRINT #2`)
 - **Anchors:**
-  - [metal4_graphics_system.mm#L1936-L1960](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/metal4_graphics_system.mm#L1936-L1960) (MMIO read/write handlers)
-  - [registers.h#L1400-L1444](file:///Users/patricedery/Coding%20projects/x-metal/include/xello/gpu/common/registers.h#L1400-L1444), [register_file.cc#L298-L342](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/common/register_file.cc#L298-L342)
-  - [command_processor.cc#L413-L488](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/common/command_processor.cc#L413-L488) (`ProcessRingBufferOnce` vs `InitializeRingBuffer`)
+  - [metal4_graphics_system.mm#L1936-L1960](../../src/gpu/metal4/metal4_graphics_system.mm#L1936-L1960) (MMIO read/write handlers)
+  - [registers.h#L1400-L1444](../../include/xello/gpu/common/registers.h#L1400-L1444), [register_file.cc#L298-L342](../../src/gpu/common/register_file.cc#L298-L342)
+  - [command_processor.cc#L413-L488](../../src/gpu/common/command_processor.cc#L413-L488) (`ProcessRingBufferOnce` vs `InitializeRingBuffer`)
 - **Concrete Failure Mode:** Guest PPC threads invoke MMIO read/write callbacks directly into `cp->register_file().Write(...)` (`values_`, `reg_dirty_bits_`, and `dirty_flags_` are all plain non-atomic integers/arrays!) concurrently with the CP worker thread executing Type-0 PM4 packets and `Metal4GraphicsSystem::OnDraw` calling `ConsumeDirtyFlags()`. Under C++23 / ARM64 this is undefined behavior and can silently lose dirty flags (`dirty_flags_ = 0U` racing a concurrent `dirty_flags_ |= flag`) or tear ring-buffer re-initialization (`rb_base_phys_`/`rb_size_dwords_` cached at top of `ProcessRingBufferOnce`, then `read_pointer_.store(next_rptr)` clobbering `0` after `InitializeRingBuffer`).
 - **Rework Recommendation:** Make `RegisterFile::values_` and `dirty_flags_` `std::atomic<uint32_t>` (or route MMIO writes through a dedicated CP register/control mutex), use `dirty_flags_.exchange(0U, std::memory_order_acq_rel)` in `ConsumeDirtyFlags()`, and synchronize `InitializeRingBuffer` with `ProcessRingBufferOnce` via a generation counter or CP state mutex.
 
@@ -200,12 +200,12 @@
 
 #### HIGH-02 — `PipelineCache` Correctness, Blending, Key-Collision & Teardown Races (`FIX BEFORE SPRINT #2`)
 - **Anchors:**
-  - [pipeline_cache.mm#L1512-L1524](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/pipeline_cache.mm#L1512-L1524), [L1662-L1686](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/pipeline_cache.mm#L1662-L1686), [L1760](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/pipeline_cache.mm#L1760) (`compat_lib` dropped on 2nd blend variant)
-  - [pipeline_cache.mm#L1694](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/pipeline_cache.mm#L1694), [L1740](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/pipeline_cache.mm#L1740) (`enable_async_specialization == false` leaves blending permanently disabled!)
-  - [pipeline_cache.mm#L904-L908](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/pipeline_cache.mm#L904-L908) (`MTL4BlendStateUnspecialized` ignores guest `write_mask`)
-  - [pipeline_cache.mm#L1118-L1127](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/pipeline_cache.mm#L1118-L1127) (`ShaderVariantKey` omits `rt_blend_modes`, `emit_all_interpolators`, `enable_memexport`, etc.)
-  - [pipeline_cache.mm#L2069-L2103](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/pipeline_cache.mm#L2069-L2103) (`CloseTitleArchive` never clears in-memory shader/PSO maps)
-  - [pipeline_cache.mm#L1018-L1020](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/pipeline_cache.mm#L1018-L1020), [L1329-L1334](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/pipeline_cache.mm#L1329-L1334), [L1360](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/pipeline_cache.mm#L1360), [L2166](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/pipeline_cache.mm#L2166) (raw pointer return + shutdown race)
+  - [pipeline_cache.mm#L1512-L1524](../../src/gpu/metal4/pipeline_cache.mm#L1512-L1524), [L1662-L1686](../../src/gpu/metal4/pipeline_cache.mm#L1662-L1686), [L1760](../../src/gpu/metal4/pipeline_cache.mm#L1760) (`compat_lib` dropped on 2nd blend variant)
+  - [pipeline_cache.mm#L1694](../../src/gpu/metal4/pipeline_cache.mm#L1694), [L1740](../../src/gpu/metal4/pipeline_cache.mm#L1740) (`enable_async_specialization == false` leaves blending permanently disabled!)
+  - [pipeline_cache.mm#L904-L908](../../src/gpu/metal4/pipeline_cache.mm#L904-L908) (`MTL4BlendStateUnspecialized` ignores guest `write_mask`)
+  - [pipeline_cache.mm#L1118-L1127](../../src/gpu/metal4/pipeline_cache.mm#L1118-L1127) (`ShaderVariantKey` omits `rt_blend_modes`, `emit_all_interpolators`, `enable_memexport`, etc.)
+  - [pipeline_cache.mm#L2069-L2103](../../src/gpu/metal4/pipeline_cache.mm#L2069-L2103) (`CloseTitleArchive` never clears in-memory shader/PSO maps)
+  - [pipeline_cache.mm#L1018-L1020](../../src/gpu/metal4/pipeline_cache.mm#L1018-L1020), [L1329-L1334](../../src/gpu/metal4/pipeline_cache.mm#L1329-L1334), [L1360](../../src/gpu/metal4/pipeline_cache.mm#L1360), [L2166](../../src/gpu/metal4/pipeline_cache.mm#L2166) (raw pointer return + shutdown race)
 - **Concrete Failure Modes:**
   1. **Broken VS/PS interpolator compat specialization:** When PS reads interpolators not emitted by VS, `GetOrCreateRenderPipeline` re-emits `compat_lib` with `emit_all_interpolators = true`, builds the unspecialized base PSO, and **discards `compat_lib`**. On a second blend-state draw sharing that base PSO, `base_pso != nil` skips L1662–L1686 and submits the **original incompatible `vs_copy`** to async specialization -> Metal compilation error!
   2. **Sync mode permanently disables HW blending:** When `enable_async_specialization == false`, `L1694` still sets `unspecialized = true` (`MTL4BlendStateUnspecialized` = blending off), and `L1740` never runs specialization -> alpha-blended UI/particles render permanently opaque!
@@ -221,13 +221,13 @@
 
 #### HIGH-03 — `xello-gpu-ucode` Semantic Bugs in `MetadataCollector`, Dual-Issue ALU, `tfetch` LOD, MRT Programmable Blending & `memexport` (`FOLD INTO SPRINT #2` — except `MetadataCollector` & `tfetch` LOD: `FIX BEFORE SPRINT #2`)
 - **Anchors:**
-  - [ucode_analyzer.cc#L786-L813](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/ucode/ucode_analyzer.cc#L786-L813), [L1078-L1082](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/ucode/ucode_analyzer.cc#L1078-L1082) (`MetadataCollector` `written_gprs` bugs)
-  - [msl4_emitter.cc#L2117-L2126](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/ucode/msl4_emitter.cc#L2117-L2126) (`use_register_lod` adds `src_gpr.w`)
-  - [msl4_emitter.cc#L2175-L2225](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/ucode/msl4_emitter.cc#L2175-L2225) (predicated ALU mutating `p0` before `kExport`/`kKill`; vector `maxa`/`setp` mutating `a0`/`p0` before scalar half evaluates)
-  - [msl4_emitter.cc#L2414-L2435](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/ucode/msl4_emitter.cc#L2414-L2435) (`kLoopStart::is_repeat` ignored; `kReturn` inside subroutine loop skips `aL = saved_aL`)
-  - [msl4_emitter.cc#L3008-L3045](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/ucode/msl4_emitter.cc#L3008-L3045) (all 4 MRTs share ONE `sys.edram_format_flags` blend control)
-  - [msl4_emitter.cc#L390-L391](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/ucode/msl4_emitter.cc#L390-L391) (`memexport` 32-bit `elem_idx * stride` overflow)
-  - [ucode.h#L15](file:///Users/patricedery/Coding%20projects/x-metal/include/xello/gpu/ucode/ucode.h#L15), [msl4_emitter.cc#L100-L107](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/ucode/msl4_emitter.cc#L100-L107) (hard 64-GPR cap vs 128-GPR Xenos dynamic addressing)
+  - [ucode_analyzer.cc#L786-L813](../../src/gpu/ucode/ucode_analyzer.cc#L786-L813), [L1078-L1082](../../src/gpu/ucode/ucode_analyzer.cc#L1078-L1082) (`MetadataCollector` `written_gprs` bugs)
+  - [msl4_emitter.cc#L2117-L2126](../../src/gpu/ucode/msl4_emitter.cc#L2117-L2126) (`use_register_lod` adds `src_gpr.w`)
+  - [msl4_emitter.cc#L2175-L2225](../../src/gpu/ucode/msl4_emitter.cc#L2175-L2225) (predicated ALU mutating `p0` before `kExport`/`kKill`; vector `maxa`/`setp` mutating `a0`/`p0` before scalar half evaluates)
+  - [msl4_emitter.cc#L2414-L2435](../../src/gpu/ucode/msl4_emitter.cc#L2414-L2435) (`kLoopStart::is_repeat` ignored; `kReturn` inside subroutine loop skips `aL = saved_aL`)
+  - [msl4_emitter.cc#L3008-L3045](../../src/gpu/ucode/msl4_emitter.cc#L3008-L3045) (all 4 MRTs share ONE `sys.edram_format_flags` blend control)
+  - [msl4_emitter.cc#L390-L391](../../src/gpu/ucode/msl4_emitter.cc#L390-L391) (`memexport` 32-bit `elem_idx * stride` overflow)
+  - [ucode.h#L15](../../include/xello/gpu/ucode/ucode.h#L15), [msl4_emitter.cc#L100-L107](../../src/gpu/ucode/msl4_emitter.cc#L100-L107) (hard 64-GPR cap vs 128-GPR Xenos dynamic addressing)
 - **Concrete Failure Modes:**
   1. **Missing pixel interpolators (`ucode_analyzer.cc:786-813, 1081`):** (a) `written_gprs` is NOT reset before visiting `subroutines` after `main_block`, so a subroutine reading interpolator `rN` that `main_block` overwrote later omits `rN` from `interpolator_mask`; (b) a partial lane write (`mov r0.w, c0.x`) sets the entire GPR bit in `written_gprs`, hiding subsequent reads of interpolated `r0.xyz`; (c) dynamic `r[0 + a0]` in a pixel shader never marks `0..15` live.
   2. **Corrupted explicit-LOD sampling (`msl4_emitter.cc:2118`):** Emits `level(tex_reg_lod + src_gpr.w)` instead of `level(tex_reg_lod + bias)` — whenever `src_gpr.zw` stores a second UV pair (ubiquitous in Xbox 360 D3D9 shaders), `src_gpr.w` adds bogus mip bias, turning sharp textures into blurry lowest-mip mud.
@@ -241,10 +241,10 @@
 
 #### HIGH-04 — Unlocked Cross-Thread Reads & Unsafe `MetalFxPresenter` State / Sync (`FIX BEFORE SPRINT #2`)
 - **Anchors:**
-  - [metal4_graphics_system.mm#L3313-L3368](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/metal4_graphics_system.mm#L3313-L3368) (`Stats()` reads sub-engines without `render_mutex`)
-  - [metal4_graphics_system.mm#L2094-L2095](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/metal4_graphics_system.mm#L2094-L2095) (`Swap()` reads `rt_width`/`rt_height` outside `render_mutex`)
-  - [metal4_context.mm#L790-L810](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/metal4_context.mm#L790-L810) (`WaitForFence` mutates non-atomic `stats.fence_waits` from `const`)
-  - [metalfx_presenter.mm#L475-L478](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/metalfx_presenter.mm#L475-L478), [L1008](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/metalfx_presenter.mm#L1008), [L1072](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/metalfx_presenter.mm#L1072), [L1554](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/metalfx_presenter.mm#L1554)
+  - [metal4_graphics_system.mm#L3313-L3368](../../src/gpu/metal4/metal4_graphics_system.mm#L3313-L3368) (`Stats()` reads sub-engines without `render_mutex`)
+  - [metal4_graphics_system.mm#L2094-L2095](../../src/gpu/metal4/metal4_graphics_system.mm#L2094-L2095) (`Swap()` reads `rt_width`/`rt_height` outside `render_mutex`)
+  - [metal4_context.mm#L790-L810](../../src/gpu/metal4/metal4_context.mm#L790-L810) (`WaitForFence` mutates non-atomic `stats.fence_waits` from `const`)
+  - [metalfx_presenter.mm#L475-L478](../../src/gpu/metal4/metalfx_presenter.mm#L475-L478), [L1008](../../src/gpu/metal4/metalfx_presenter.mm#L1008), [L1072](../../src/gpu/metal4/metalfx_presenter.mm#L1072), [L1554](../../src/gpu/metal4/metalfx_presenter.mm#L1554)
 - **Concrete Failure Mode:**
   1. `Metal4GraphicsSystem::Stats()` (polled every 250 ms by Swift UI) reads non-atomic counters/maps across `context`, `barrier_tracker`, `edram_manager`, `edram_rov_engine`, and `texture_cache` without locking `render_mutex`, causing TSan data races (and potential torn reads/crashes during `Shutdown()`).
   2. `MetalFxPresenter::Config()` (`L1072`) returns a direct `const&` to `impl_->config` without locking `mutex` while `SetConfig()` mutates it under `mutex`.
@@ -256,9 +256,9 @@
 
 #### HIGH-05 — Active Header Drift (`edram_rov_types.h` vs `edram_rov_om.metal`) & Imageblock `window_offset` Bug (`FIX BEFORE SPRINT #2`)
 - **Anchors:**
-  - [edram_rov_types.h#L94-L98](file:///Users/patricedery/Coding%20projects/x-metal/shaders/edram/edram_rov_types.h#L94-L98), [L186-L218](file:///Users/patricedery/Coding%20projects/x-metal/shaders/edram/edram_rov_types.h#L186-L218) vs [edram_rov_om.metal#L104-L111](file:///Users/patricedery/Coding%20projects/x-metal/shaders/edram/edram_rov_om.metal#L104-L111), [L184-L215](file:///Users/patricedery/Coding%20projects/x-metal/shaders/edram/edram_rov_om.metal#L184-L215)
-  - [edram_rov.mm#L371-L372](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/edram_rov.mm#L371-L372), [L1108-L1167](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/edram_rov.mm#L1108-L1167) (`CanUseImageblockCache`)
-  - [edram_rov_om.metal#L1280-L1318](file:///Users/patricedery/Coding%20projects/x-metal/shaders/edram/edram_rov_om.metal#L1280-L1318), [L1543-L1565](file:///Users/patricedery/Coding%20projects/x-metal/shaders/edram/edram_rov_om.metal#L1543-L1565), [L1680-L1695](file:///Users/patricedery/Coding%20projects/x-metal/shaders/edram/edram_rov_om.metal#L1680-L1695), [L1803-L1847](file:///Users/patricedery/Coding%20projects/x-metal/shaders/edram/edram_rov_om.metal#L1803-L1847)
+  - [edram_rov_types.h#L94-L98](../../shaders/edram/edram_rov_types.h#L94-L98), [L186-L218](../../shaders/edram/edram_rov_types.h#L186-L218) vs [edram_rov_om.metal#L104-L111](../../shaders/edram/edram_rov_om.metal#L104-L111), [L184-L215](../../shaders/edram/edram_rov_om.metal#L184-L215)
+  - [edram_rov.mm#L371-L372](../../src/gpu/metal4/edram_rov.mm#L371-L372), [L1108-L1167](../../src/gpu/metal4/edram_rov.mm#L1108-L1167) (`CanUseImageblockCache`)
+  - [edram_rov_om.metal#L1280-L1318](../../shaders/edram/edram_rov_om.metal#L1280-L1318), [L1543-L1565](../../shaders/edram/edram_rov_om.metal#L1543-L1565), [L1680-L1695](../../shaders/edram/edram_rov_om.metal#L1680-L1695), [L1803-L1847](../../shaders/edram/edram_rov_om.metal#L1803-L1847)
 - **Concrete Failure Mode:**
   1. **Already-drifted host/shader ABI:** `edram_rov_om.metal` added `kDepthFlagPolyOffsetFrontEnable`/`BackEnable`/`SeparateBack`, `EdramRovDepthParams::poly_offset_back_packed`, and `EdramRovDrawParams::poly_offset_scale`/`poly_offset_offset`, while `shaders/edram/edram_rov_types.h` (included by C++ `edram_rov.mm`) still defines those fields as `reserved` / `reserved_0` / `reserved_1` and lacks the flag constants! Polygon-offset decals in `EdramRovEngine` therefore cannot be populated by C++ (and silently stay `0.0f`).
   2. **Broken `PA_SC_WINDOW_OFFSET` in Imageblock ROV mode:** `CanUseImageblockCache` (`edram_rov.mm:1108-1167`) permits non-zero `window_offset_x/y` (even specializing `k_feat_window_offset`). However, `edram_rov_tile_load_1x` and `edram_rov_tile_store_1x` load/store at unshifted `gid.xy`, and `edram_rov_om_imageblock_*_fragment` writes back into `[[imageblock_data]]` at unshifted `in.position.xy` — so `window_offset` only clips against scissor instead of translating pixels in eDRAM!
@@ -272,8 +272,8 @@
 
 #### MED-01 — `CommandProcessor` Heap Churn, Uncoalesced `rptr` Writeback & Unbounded Branching IB Work (`FOLD INTO SPRINT #2`)
 - **Anchors:**
-  - [command_processor.cc#L164](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/common/command_processor.cc#L164), [L480-L488](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/common/command_processor.cc#L480-L488) (`rptr_writeback_block_log2_` stored but never used)
-  - [command_processor.cc#L502-L591](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/common/command_processor.cc#L502-L591) (`HandleIndirectBuffer` allocates `std::vector<uint32_t>` up to 4 MiB per IB; no total-packet cycle guard)
+  - [command_processor.cc#L164](../../src/gpu/common/command_processor.cc#L164), [L480-L488](../../src/gpu/common/command_processor.cc#L480-L488) (`rptr_writeback_block_log2_` stored but never used)
+  - [command_processor.cc#L502-L591](../../src/gpu/common/command_processor.cc#L502-L591) (`HandleIndirectBuffer` allocates `std::vector<uint32_t>` up to 4 MiB per IB; no total-packet cycle guard)
 - **Concrete Failure Mode:** Every `PM4_INDIRECT_BUFFER` call allocates a fresh heap vector (up to 4 MiB × 16 nesting levels = 64 MiB churn); `WriteBackReadPointer` writes guest RAM and triggers dirty-tracker writes on *every* single packet instead of coalescing per `rptr_writeback_block_log2_`; and while nesting depth is capped at 16, a DAG/branching IB tree can execute $O(2^{16})$ buffers without a per-kick packet budget.
 - **Rework Recommendation:** Reuse a pre-allocated per-depth scratch buffer pool (or read directly from `physical_ram` span when aligned/contiguous), coalesce `rptr` writeback per `1U << rptr_writeback_block_log2_` (flushing on idle), and enforce a per-submission packet budget (e.g., `1,000,000` packets) before yielding/logging an infinite-IB diagnostic.
 
@@ -281,9 +281,9 @@
 
 #### MED-02 — `vfetch` Ignores `size_in_dwords` Bounds & `kill_*` + `MEMEXPORT` Helper-Lane Write Hazard (`FOLD INTO SPRINT #2`)
 - **Anchors:**
-  - [msl4_emitter.cc#L1882-L1892](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/ucode/msl4_emitter.cc#L1882-L1892) (`fetch_consts.vertex_fetch[slot].y & 0x3FFFFFFFu` unused)
-  - [msl4_emitter.cc#L2383-L2391](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/ucode/msl4_emitter.cc#L2383-L2391) (non-ROV `discard_fragment()` without guarding subsequent `memexport`)
-  - [msl4_emitter.h#L403](file:///Users/patricedery/Coding%20projects/x-metal/include/xello/gpu/ucode/msl4_emitter.h#L403) (stray control-byte rename artifact `PROTECT_AGXELLO_U`)
+  - [msl4_emitter.cc#L1882-L1892](../../src/gpu/ucode/msl4_emitter.cc#L1882-L1892) (`fetch_consts.vertex_fetch[slot].y & 0x3FFFFFFFu` unused)
+  - [msl4_emitter.cc#L2383-L2391](../../src/gpu/ucode/msl4_emitter.cc#L2383-L2391) (non-ROV `discard_fragment()` without guarding subsequent `memexport`)
+  - [msl4_emitter.h#L403](../../include/xello/gpu/ucode/msl4_emitter.h#L403) (stray control-byte rename artifact `PROTECT_AGXELLO_U`)
 - **Concrete Failure Mode:** Out-of-bounds vertex fetches wrap around 512 MiB UMA (`& 0x07FFFFFFu`) instead of returning `0.0f` when `word_offset >= size_in_dwords`; in pixel shaders using both `kill_*` and `memexport` in Tier-A mode, demoted helper lanes after `discard_fragment()` can still execute `xenos_memexport_write` into `guest_ram`.
 - **Rework Recommendation:** Bounds-check `vfetch` against `vf_fc.y & 0x3FFFFFFFu` (returning `float4(0,0,0,1)` if out-of-bounds), track `bool killed = false;` in non-ROV memexport pixel shaders to skip `xenos_memexport_flush`, and clean up the comment artifact at `msl4_emitter.h:403`.
 
@@ -291,9 +291,9 @@
 
 #### MED-03 — `EdramManager::ResolveDepthToGuestRam` & `Metal4GraphicsSystem::OnDraw` Redundant `MTL4ArgumentTable` Limits & Production Binary Bloat (`FOLD INTO SPRINT #2`)
 - **Anchors:**
-  - [metalfx_presenter.mm#L1800-L2632](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/metalfx_presenter.mm#L1800-L2632) (~830 LOC of `Benchmark*`/`Verify*` test harness compiled into production `xello-gpu-metal4`)
-  - [mesh_pipeline.mm#L2600-L3522](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/mesh_pipeline.mm#L2600-L3522) (CPU reference math + verification routines compiled into production `xello-gpu-metal4`)
-  - [metal4_context.mm#L112-L127](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/metal4_context.mm#L112-L127) (`MTL4ArgumentTable` capacity: 16 buffers, 128 textures, 16 samplers — tight for `vfetch_texture_buffer_base = 32` + 96 slots = 128 exact!)
+  - [metalfx_presenter.mm#L1800-L2632](../../src/gpu/metal4/metalfx_presenter.mm#L1800-L2632) (~830 LOC of `Benchmark*`/`Verify*` test harness compiled into production `xello-gpu-metal4`)
+  - [mesh_pipeline.mm#L2600-L3522](../../src/gpu/metal4/mesh_pipeline.mm#L2600-L3522) (CPU reference math + verification routines compiled into production `xello-gpu-metal4`)
+  - [metal4_context.mm#L112-L127](../../src/gpu/metal4/metal4_context.mm#L112-L127) (`MTL4ArgumentTable` capacity: 16 buffers, 128 textures, 16 samplers — tight for `vfetch_texture_buffer_base = 32` + 96 slots = 128 exact!)
 - **Concrete Failure Mode:** ~1,500+ LOC of benchmark/golden-test harnesses live inside production `libxello-gpu-metal4.a`, increasing link time, binary footprint, and API surface area (e.g., `CommitAndWaitWithGpuTiming` mutating private context state). Meanwhile, `MTL4ArgumentTable` texture capacity (`128`) has zero headroom above `vfetch_texture_buffer_base (32) + max_vertex_fetch_slots (96) = 128`.
 - **Rework Recommendation:** Move all `Benchmark*` / `Verify*` test routines out of `src/gpu/metal4/` into `tests/unit/gpu/metal4/` test helpers, and assert slot bounds `< max_texture_bind_count` before every `setTexture:atIndex:` call.
 
@@ -305,9 +305,9 @@
 - **Anchors:**
   - Compilers instantiated independently in: `PipelineCache`, `TextureCache`, `EdramManager`, `EdramRovEngine`, `MeshPipelineManager`, `MetalFxPresenter`.
   - Inline MSL raw strings shadowing `shaders/`:
-    - [mesh_pipeline.mm#L113-L2084](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/mesh_pipeline.mm#L113-L2084) (**1,965 lines** shadowing `shaders/primitives/{prim_rect_quad_mesh,prim_point_sprite_mesh,tess_patch_mesh}.metal`)
-    - [edram_manager.mm#L55-L456](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/edram_manager.mm#L55-L456) (**401 lines** of Tier-A↔Tier-B sync kernels absent from `shaders/`)
-    - [metalfx_presenter.mm#L44-L269](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/metalfx_presenter.mm#L44-L269) (**225 lines** already drifted by **152 diff lines** from `shaders/presentation/present_blit.metal`!)
+    - [mesh_pipeline.mm#L113-L2084](../../src/gpu/metal4/mesh_pipeline.mm#L113-L2084) (**1,965 lines** shadowing `shaders/primitives/{prim_rect_quad_mesh,prim_point_sprite_mesh,tess_patch_mesh}.metal`)
+    - [edram_manager.mm#L55-L456](../../src/gpu/metal4/edram_manager.mm#L55-L456) (**401 lines** of Tier-A↔Tier-B sync kernels absent from `shaders/`)
+    - [metalfx_presenter.mm#L44-L269](../../src/gpu/metal4/metalfx_presenter.mm#L44-L269) (**225 lines** already drifted by **152 diff lines** from `shaders/presentation/present_blit.metal`!)
 - **Concrete Failure Mode:** Five subsystems bypass `PipelineCache`'s shared `MTL4Compiler` / `MTL4Archive` / `MTL4PipelineDataSetSerializer`, adding cold-start shader compile overhead and duplicating ~2.6k LOC of MSL inside C++ string literals (which already drifted in `metalfx_presenter.mm` and bypass `metal` offline compiler checks during `XelloShaders.metallib` builds).
 - **Rework Recommendation:**
   - Expose one shared `id<MTL4Compiler>` on `Metal4Context` (created once, optionally bound to the system builtin archive).
@@ -317,8 +317,8 @@
 
 #### ARCH-02 — Dual Divergent ROV Implementations: `msl4_emitter.cc` Inline ROV vs `shaders/edram/edram_rov_om.metal` (`FOLD INTO SPRINT #2`)
 - **Anchors:**
-  - [msl4_emitter.cc#L565-L999](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/ucode/msl4_emitter.cc#L565-L999) (435 lines inline ROV; `XelloRovOmParams` 112 B at `[[buffer(4)]]`, `edram_rov_buffer` at `[[buffer(5)]]`)
-  - [shaders/edram/edram_rov_om.metal#L161-L1235](file:///Users/patricedery/Coding%20projects/x-metal/shaders/edram/edram_rov_om.metal#L161-L1235) (`EdramRovDrawParams` 256 B at `[[buffer(0)]]`, `edram_buf` at `[[buffer(1)]]`)
+  - [msl4_emitter.cc#L565-L999](../../src/gpu/ucode/msl4_emitter.cc#L565-L999) (435 lines inline ROV; `XelloRovOmParams` 112 B at `[[buffer(4)]]`, `edram_rov_buffer` at `[[buffer(5)]]`)
+  - [shaders/edram/edram_rov_om.metal#L161-L1235](../../shaders/edram/edram_rov_om.metal#L161-L1235) (`EdramRovDrawParams` 256 B at `[[buffer(0)]]`, `edram_buf` at `[[buffer(1)]]`)
 - **Concrete Failure Mode:** There are currently **two incompatible Tier-B ROV output mergers** with divergent parameter ABIs (`112 B` vs `256 B`), divergent feature sets (`msl4_emitter.cc` lacks `exp_bias`, `subtile_offset_x/y`, `window_offset_x/y`, `scissor`, `alpha_to_coverage`, `dual_source` blending, float4 `blend_constant`, and Imageblock caching!), and divergent format math (`msl4_emitter.cc:752` allows `-32768 * (32/32767) = -32.001f` and `L811` allows `-32768`, while `edram_rov_om.metal:537, 548` clamps `[-32767, 32767]`; NaN handling differs in `xenos_clamp_16expand` and `xenos_rov_write_color`). Every future D3D9 OM fix (e.g., alpha-to-coverage, per-RT exp bias, dual-source blend) will have to be implemented twice and will inevitably drift.
 - **Architectural Verdict — Share a Single Canonical Generated/Included Header (Do NOT Stay Dual):**
   - **Extract a single canonical `shaders/edram/edram_rov_om_core.metal.inc` (pure helper functions + `EdramRovDrawParams` / `XelloRovOmParams` unified struct + 7e3/20e4/PWL/Expand16/tile-addressing/depth-stencil/blend OM commit).**
@@ -329,8 +329,8 @@
 
 #### ARCH-03 — God-Class Bottlenecks: `metal4_graphics_system.mm` (3,376 LOC) & `msl4_emitter.cc` (3,096 LOC) (`FOLD INTO SPRINT #2`)
 - **Anchors:**
-  - [metal4_graphics_system.mm#L1-L3376](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/metal4/metal4_graphics_system.mm#L1-L3376) (single `Impl` struct managing MMIO, register decoding, viewport/scissor/raster state, texture/sampler binding, vertex/index upload, primitive conversion, Tier-A/Tier-B pass lifecycle, `MEMEXPORT`, resolves, `Swap()` presentation, readback capture, and telemetry)
-  - [msl4_emitter.cc#L1-L3096](file:///Users/patricedery/Coding%20projects/x-metal/src/gpu/ucode/msl4_emitter.cc#L1-L3096) (single translation unit mixing 1,330 LOC of embedded MSL library templates with ALU/VFetch/TFetch/CF emission and 5 entry-point ABI modes)
+  - [metal4_graphics_system.mm#L1-L3376](../../src/gpu/metal4/metal4_graphics_system.mm#L1-L3376) (single `Impl` struct managing MMIO, register decoding, viewport/scissor/raster state, texture/sampler binding, vertex/index upload, primitive conversion, Tier-A/Tier-B pass lifecycle, `MEMEXPORT`, resolves, `Swap()` presentation, readback capture, and telemetry)
+  - [msl4_emitter.cc#L1-L3096](../../src/gpu/ucode/msl4_emitter.cc#L1-L3096) (single translation unit mixing 1,330 LOC of embedded MSL library templates with ALU/VFetch/TFetch/CF emission and 5 entry-point ABI modes)
 - **Assessment & Concrete Decomposition Plan:**
   - **`metal4_graphics_system.mm` — YES, warrants targeted decomposition in Sprint #2 (highest ROI):** At 3,376 LOC, every Sprint #2–#4 D3D9 feature (`D3D9-GAP-01..14`: VPOS/VFACE, instancing, point sprites/rect lists via `MeshPipelineManager`, `Swap()`/`MetalFxPresenter` live wiring, dynamic state) will collide in the same monolithic file and `render_mutex` lock scope. Split cleanly into **4 cohesive internal TUs** sharing a small `Metal4RenderState` header (no public API churn):
     1. `metal4_graphics_system.mm` (~900 LOC): lifecycle, `CommandProcessor` callbacks (`OnDraw`, `OnResolve`, `Swap`), lock boundary, stats snapshot.

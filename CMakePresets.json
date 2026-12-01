@@ -69,33 +69,31 @@
     {
       "name": "macos-arm64-asan",
       "displayName": "macOS 27 arm64 ASan + UBSan",
-      "description": "Apple Clang 21 AddressSanitizer + UndefinedBehaviorSanitizer build (-O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined)",
+      "description": "Apple Clang 21 AddressSanitizer + UndefinedBehaviorSanitizer build scoped to xello-* targets (-O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined)",
       "inherits": "macos-arm64-base",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug",
         "XELLO_BUILD_CONFIG": "Debug",
-        "CMAKE_C_FLAGS_DEBUG": "-O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all -DXELLO_DEBUG=1 -DXELLO_SANITIZER=1",
-        "CMAKE_CXX_FLAGS_DEBUG": "-O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all -DXELLO_DEBUG=1 -DXELLO_SANITIZER=1",
-        "CMAKE_OBJC_FLAGS_DEBUG": "-O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all -DXELLO_DEBUG=1 -DXELLO_SANITIZER=1",
-        "CMAKE_OBJCXX_FLAGS_DEBUG": "-O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all -DXELLO_DEBUG=1 -DXELLO_SANITIZER=1",
-        "CMAKE_EXE_LINKER_FLAGS_DEBUG": "-fsanitize=address,undefined",
-        "CMAKE_SHARED_LINKER_FLAGS_DEBUG": "-fsanitize=address,undefined"
+        "XELLO_SANITIZER": "asan",
+        "CMAKE_C_FLAGS_DEBUG": "-O1 -g -fno-omit-frame-pointer -DXELLO_DEBUG=1",
+        "CMAKE_CXX_FLAGS_DEBUG": "-O1 -g -fno-omit-frame-pointer -DXELLO_DEBUG=1",
+        "CMAKE_OBJC_FLAGS_DEBUG": "-O1 -g -fno-omit-frame-pointer -DXELLO_DEBUG=1",
+        "CMAKE_OBJCXX_FLAGS_DEBUG": "-O1 -g -fno-omit-frame-pointer -DXELLO_DEBUG=1"
       }
     },
     {
       "name": "macos-arm64-tsan",
       "displayName": "macOS 27 arm64 TSan",
-      "description": "Apple Clang 21 ThreadSanitizer build (-O1 -g -fno-omit-frame-pointer -fsanitize=thread)",
+      "description": "Apple Clang 21 ThreadSanitizer build scoped to xello-* targets (-O1 -g -fno-omit-frame-pointer -fsanitize=thread)",
       "inherits": "macos-arm64-base",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug",
         "XELLO_BUILD_CONFIG": "Debug",
-        "CMAKE_C_FLAGS_DEBUG": "-O1 -g -fno-omit-frame-pointer -fsanitize=thread -DXELLO_DEBUG=1 -DXELLO_SANITIZER=1",
-        "CMAKE_CXX_FLAGS_DEBUG": "-O1 -g -fno-omit-frame-pointer -fsanitize=thread -DXELLO_DEBUG=1 -DXELLO_SANITIZER=1",
-        "CMAKE_OBJC_FLAGS_DEBUG": "-O1 -g -fno-omit-frame-pointer -fsanitize=thread -DXELLO_DEBUG=1 -DXELLO_SANITIZER=1",
-        "CMAKE_OBJCXX_FLAGS_DEBUG": "-O1 -g -fno-omit-frame-pointer -fsanitize=thread -DXELLO_DEBUG=1 -DXELLO_SANITIZER=1",
-        "CMAKE_EXE_LINKER_FLAGS_DEBUG": "-fsanitize=thread",
-        "CMAKE_SHARED_LINKER_FLAGS_DEBUG": "-fsanitize=thread"
+        "XELLO_SANITIZER": "tsan",
+        "CMAKE_C_FLAGS_DEBUG": "-O1 -g -fno-omit-frame-pointer -DXELLO_DEBUG=1",
+        "CMAKE_CXX_FLAGS_DEBUG": "-O1 -g -fno-omit-frame-pointer -DXELLO_DEBUG=1",
+        "CMAKE_OBJC_FLAGS_DEBUG": "-O1 -g -fno-omit-frame-pointer -DXELLO_DEBUG=1",
+        "CMAKE_OBJCXX_FLAGS_DEBUG": "-O1 -g -fno-omit-frame-pointer -DXELLO_DEBUG=1"
       }
     },
     {
@@ -171,7 +169,7 @@
       "name": "macos-arm64-asan",
       "configurePreset": "macos-arm64-asan",
       "environment": {
-        "ASAN_OPTIONS": "detect_leaks=0:abort_on_error=1",
+        "ASAN_OPTIONS": "detect_leaks=0:abort_on_error=1:handle_segv=0:allow_user_segv_handler=1",
         "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1"
       },
       "output": {

@@ -198,10 +198,10 @@ class CommandProcessor {
   void ResetStats() noexcept;
   void Reset() noexcept;
 
-  [[nodiscard]] std::uint64_t bin_mask() const noexcept { return bin_mask_; }
-  [[nodiscard]] std::uint64_t bin_select() const noexcept { return bin_select_; }
-  [[nodiscard]] bool predication_active() const noexcept { return predication_active_; }
-  [[nodiscard]] bool predication_skip() const noexcept { return predication_skip_; }
+  [[nodiscard]] std::uint64_t bin_mask() const noexcept;
+  [[nodiscard]] std::uint64_t bin_select() const noexcept;
+  [[nodiscard]] bool predication_active() const noexcept;
+  [[nodiscard]] bool predication_skip() const noexcept;
 
   // Normalizes a guest physical mirror address (0xA/0xC/0xE) or raw 29-bit physical address
   // into a 0..512 MiB physical byte offset. Returns false for non-physical/out-of-range inputs.
@@ -215,6 +215,7 @@ class CommandProcessor {
                         std::uint32_t* out_value) const noexcept;
   bool WritePhysicalWord(std::uint32_t phys_addr, std::uint32_t value, Endian endian) noexcept;
   void WriteBackReadPointer(std::uint32_t rptr) noexcept;
+  void WriteBackReadPointerLocked(std::uint32_t rptr) noexcept;
   void MaybeWriteBackScratchRegister(std::uint32_t reg_index, std::uint32_t value,
                                      bool notify_backend) noexcept;
 
@@ -248,7 +249,7 @@ class CommandProcessor {
 
   void DispatchDrawOrResolve(const DrawCallInfo& draw_info);
   [[nodiscard]] ResolveInfo BuildResolveInfo() const noexcept;
-  [[nodiscard]] bool IsPredicatePassing() const noexcept { return (bin_mask_ & bin_select_) != 0U; }
+  [[nodiscard]] bool IsPredicatePassing() const noexcept;
 
   xello::memory::Memory* memory_ = nullptr;
   std::atomic<ICommandBackend*> backend_{nullptr};

@@ -163,33 +163,29 @@ bool CommandProcessor::InitializeRingBuffer(std::uint32_t rb_base, std::uint32_t
     ++rb_generation_;
     read_pointer_.store(0U, std::memory_order_release);
     write_pointer_.store(0U, std::memory_order_release);
+    bin_mask_ = 0xFFFFFFFFFFFFFFFFULL;
+    bin_select_ = 0xFFFFFFFFFFFFFFFFULL;
+    predication_active_ = false;
+    predication_skip_ = false;
+    active_viz_query_id_ = 0U;
+    viz_query_active_ = false;
+    event_write_shd_counter_ = 0U;
+    register_file_.Write(Register::kCpRbBase, phys_base);
+    register_file_.Write(Register::kCpRbCntl, rb_log2_size);
+    register_file_.Write(Register::kCpRbRptr, 0U);
+    register_file_.Write(Register::kCpRbWptr, 0U);
+    WriteBackReadPointerLocked(0U);
   }
-
-  bin_mask_ = 0xFFFFFFFFFFFFFFFFULL;
-  bin_select_ = 0xFFFFFFFFFFFFFFFFULL;
-  predication_active_ = false;
-  predication_skip_ = false;
-  active_viz_query_id_ = 0U;
-  viz_query_active_ = false;
-  event_write_shd_counter_ = 0U;
-
-  register_file_.Write(Register::kCpRbBase, phys_base);
-  register_file_.Write(Register::kCpRbCntl, rb_log2_size);
-  register_file_.Write(Register::kCpRbRptr, 0U);
-  register_file_.Write(Register::kCpRbWptr, 0U);
-  WriteBackReadPointer(0U);
   idle_cv_.notify_all();
   return true;
 }
 
 void CommandProcessor::EnableReadPointerWriteBack(std::uint32_t ptr,
                                                   std::uint32_t block_size_log2) {
-  {
-    std::scoped_lock lock(ring_mutex_);
-    rptr_writeback_ptr_ = ptr;
-    rptr_writeback_block_log2_ = block_size_log2;
-  }
-  WriteBackReadPointer(read_pointer_.load(std::memory_order_acquire));
+  std::scoped_lock lock(ring_mutex_);
+  rptr_writeback_ptr_ = ptr;
+  rptr_writeback_block_log2_ = block_size_log2;
+  WriteBackReadPointerLocked(read_pointer_.load(std::memory_order_acquire));
 }
 
 void CommandProcessor::UpdateWritePointer(std::uint32_t wptr) {
@@ -293,6 +289,31 @@ void CommandProcessor::ResetStats() noexcept {
   stats_ = CommandProcessorStats{};
 }
 
+std::uint64_t CommandProcessor::bin_mask() const noexcept {
+  std::scoped_lock lock(ring_mutex_);
+  return bin_mask_;
+}
+
+std::uint64_t CommandProcessor::bin_select() const noexcept {
+  std::scoped_lock lock(ring_mutex_);
+  return bin_select_;
+}
+
+bool CommandProcessor::predication_active() const noexcept {
+  std::scoped_lock lock(ring_mutex_);
+  return predication_active_;
+}
+
+bool CommandProcessor::predication_skip() const noexcept {
+  std::scoped_lock lock(ring_mutex_);
+  return predication_skip_;
+}
+
+bool CommandProcessor::IsPredicatePassing() const noexcept {
+  std::scoped_lock lock(ring_mutex_);
+  return (bin_mask_ & bin_select_) != 0U;
+}
+
 void CommandProcessor::Reset() noexcept {
   {
     std::scoped_lock lock(ring_mutex_);
@@ -306,15 +327,15 @@ void CommandProcessor::Reset() noexcept {
     rptr_writeback_block_log2_ = 0U;
     read_pointer_.store(0U, std::memory_order_release);
     write_pointer_.store(0U, std::memory_order_release);
+    bin_mask_ = 0xFFFFFFFFFFFFFFFFULL;
+    bin_select_ = 0xFFFFFFFFFFFFFFFFULL;
+    predication_active_ = false;
+    predication_skip_ = false;
+    active_viz_query_id_ = 0U;
+    viz_query_active_ = false;
+    event_write_shd_counter_ = 0U;
+    register_file_.Reset();
   }
-  register_file_.Reset();
-  bin_mask_ = 0xFFFFFFFFFFFFFFFFULL;
-  bin_select_ = 0xFFFFFFFFFFFFFFFFULL;
-  predication_active_ = false;
-  predication_skip_ = false;
-  active_viz_query_id_ = 0U;
-  viz_query_active_ = false;
-  event_write_shd_counter_ = 0U;
   ResetStats();
   idle_cv_.notify_all();
 }
@@ -391,11 +412,12 @@ bool CommandProcessor::WritePhysicalWord(std::uint32_t phys_addr, std::uint32_t 
 }
 
 void CommandProcessor::WriteBackReadPointer(std::uint32_t rptr) noexcept {
-  std::uint32_t wb_ptr = 0U;
-  {
-    std::scoped_lock lock(ring_mutex_);
-    wb_ptr = rptr_writeback_ptr_;
-  }
+  std::scoped_lock lock(ring_mutex_);
+  WriteBackReadPointerLocked(rptr);
+}
+
+void CommandProcessor::WriteBackReadPointerLocked(std::uint32_t rptr) noexcept {
+  const std::uint32_t wb_ptr = rptr_writeback_ptr_;
   if (memory_ == nullptr || wb_ptr == 0U) {
     return;
   }
@@ -462,21 +484,13 @@ std::size_t CommandProcessor::ProcessRingBufferOnce() {
   }
 
   auto try_advance_read_pointer = [this, observed_gen](std::uint32_t next_rptr) -> bool {
-    {
-      std::scoped_lock lock(ring_mutex_);
-      if (!rb_initialized_ || rb_generation_ != observed_gen) {
-        return false;
-      }
+    std::scoped_lock lock(ring_mutex_);
+    if (!rb_initialized_ || rb_generation_ != observed_gen) {
+      return false;
     }
     register_file_.Write(Register::kCpRbRptr, next_rptr);
-    WriteBackReadPointer(next_rptr);
-    {
-      std::scoped_lock lock(ring_mutex_);
-      if (!rb_initialized_ || rb_generation_ != observed_gen) {
-        return false;
-      }
-      read_pointer_.store(next_rptr, std::memory_order_release);
-    }
+    WriteBackReadPointerLocked(next_rptr);
+    read_pointer_.store(next_rptr, std::memory_order_release);
     return true;
   };
 
@@ -875,6 +889,7 @@ std::uint32_t CommandProcessor::ExecutePacketType3(std::uint32_t header,
 
     case Pm4Opcode::kSetBinMask:
       if (payload.size() >= 2U) {
+        std::scoped_lock lock(ring_mutex_);
         bin_mask_ = (static_cast<std::uint64_t>(payload[0]) << 32U) |
                     static_cast<std::uint64_t>(payload[1]);
       }
@@ -882,6 +897,7 @@ std::uint32_t CommandProcessor::ExecutePacketType3(std::uint32_t header,
 
     case Pm4Opcode::kSetBinSelect:
       if (payload.size() >= 2U) {
+        std::scoped_lock lock(ring_mutex_);
         bin_select_ = (static_cast<std::uint64_t>(payload[0]) << 32U) |
                       static_cast<std::uint64_t>(payload[1]);
       }
@@ -889,12 +905,14 @@ std::uint32_t CommandProcessor::ExecutePacketType3(std::uint32_t header,
 
     case Pm4Opcode::kSetBinMaskLo:
       if (!payload.empty()) {
+        std::scoped_lock lock(ring_mutex_);
         bin_mask_ = (bin_mask_ & 0xFFFFFFFF00000000ULL) | static_cast<std::uint64_t>(payload[0]);
       }
       break;
 
     case Pm4Opcode::kSetBinMaskHi:
       if (!payload.empty()) {
+        std::scoped_lock lock(ring_mutex_);
         bin_mask_ =
             (bin_mask_ & 0x00000000FFFFFFFFULL) | (static_cast<std::uint64_t>(payload[0]) << 32U);
       }
@@ -902,6 +920,7 @@ std::uint32_t CommandProcessor::ExecutePacketType3(std::uint32_t header,
 
     case Pm4Opcode::kSetBinSelectLo:
       if (!payload.empty()) {
+        std::scoped_lock lock(ring_mutex_);
         bin_select_ =
             (bin_select_ & 0xFFFFFFFF00000000ULL) | static_cast<std::uint64_t>(payload[0]);
       }
@@ -909,6 +928,7 @@ std::uint32_t CommandProcessor::ExecutePacketType3(std::uint32_t header,
 
     case Pm4Opcode::kSetBinSelectHi:
       if (!payload.empty()) {
+        std::scoped_lock lock(ring_mutex_);
         bin_select_ =
             (bin_select_ & 0x00000000FFFFFFFFULL) | (static_cast<std::uint64_t>(payload[0]) << 32U);
       }
@@ -935,10 +955,14 @@ void CommandProcessor::ExecuteSetPredication(std::span<const std::uint32_t> payl
   if (payload.empty()) {
     return;
   }
+  auto clear_predication = [this]() noexcept {
+    std::scoped_lock lock(ring_mutex_);
+    predication_active_ = false;
+    predication_skip_ = false;
+  };
   if (payload.size() == 1U) {
     if (payload[0] == 0U) {
-      predication_active_ = false;
-      predication_skip_ = false;
+      clear_predication();
     }
     return;
   }
@@ -949,8 +973,7 @@ void CommandProcessor::ExecuteSetPredication(std::span<const std::uint32_t> payl
   const bool continue_pred = Pm4GetPredicationContinue(control);
 
   if (op == Pm4PredicationOp::kClear || (addr_word == 0U && !continue_pred)) {
-    predication_active_ = false;
-    predication_skip_ = false;
+    clear_predication();
     return;
   }
 
@@ -961,8 +984,7 @@ void CommandProcessor::ExecuteSetPredication(std::span<const std::uint32_t> payl
     XELLO_LOG_WARN(xello::base::LogCategory::kGpu,
                    "CommandProcessor: PM4_SET_PREDICATION invalid memory address 0x{:08X}",
                    addr_word);
-    predication_active_ = false;
-    predication_skip_ = false;
+    clear_predication();
     return;
   }
   if (ICommandBackend* backend = backend_.load(std::memory_order_acquire); backend != nullptr) {
@@ -972,8 +994,7 @@ void CommandProcessor::ExecuteSetPredication(std::span<const std::uint32_t> payl
     XELLO_LOG_WARN(xello::base::LogCategory::kGpu,
                    "CommandProcessor: PM4_SET_PREDICATION invalid memory address 0x{:08X}",
                    addr_word);
-    predication_active_ = false;
-    predication_skip_ = false;
+    clear_predication();
     return;
   }
 
@@ -982,6 +1003,7 @@ void CommandProcessor::ExecuteSetPredication(std::span<const std::uint32_t> payl
   const bool draw_visible = Pm4GetPredicationDrawVisible(control);
   const bool skip = draw_visible ? !visible : visible;
 
+  std::scoped_lock lock(ring_mutex_);
   if (continue_pred && predication_active_) {
     predication_skip_ = predication_skip_ && skip;
   } else {
@@ -1010,8 +1032,11 @@ void CommandProcessor::ExecuteVizQuery(std::span<const std::uint32_t> payload) {
       (guest_addr != 0U) && NormalizePhysicalAddress(guest_addr, &phys_addr) &&
       (phys_addr <= (static_cast<std::uint32_t>(xello::memory::physical_ram_size) - 4U));
 
-  active_viz_query_id_ = query_id;
-  viz_query_active_ = !is_end;
+  {
+    std::scoped_lock lock(ring_mutex_);
+    active_viz_query_id_ = query_id;
+    viz_query_active_ = !is_end;
+  }
   {
     std::scoped_lock lock(stats_mutex_);
     ++stats_.viz_queries_executed;
@@ -1205,7 +1230,7 @@ void CommandProcessor::ExecuteCondWrite(std::span<const std::uint32_t> payload) 
 
   std::uint32_t polled_val = 0U;
   if (poll_memory) {
-    const auto endian = static_cast<Endian>(payload[1] & 0x3U);
+    const Endian endian = ResolveConditionEndian(payload[1]);
     std::uint32_t phys_addr = 0U;
     if (!NormalizePhysicalAddress(payload[1] & ~0x3U, &phys_addr)) {
       return;
@@ -1228,7 +1253,7 @@ void CommandProcessor::ExecuteCondWrite(std::span<const std::uint32_t> payload) 
 
   const std::uint32_t write_data = payload[5];
   if (write_memory) {
-    const auto endian = static_cast<Endian>(payload[4] & 0x3U);
+    const Endian endian = ResolveConditionEndian(payload[4]);
     std::uint32_t phys_addr = 0U;
     if (NormalizePhysicalAddress(payload[4] & ~0x3U, &phys_addr)) {
       if (ICommandBackend* backend = backend_.load(std::memory_order_acquire); backend != nullptr) {
@@ -1257,10 +1282,10 @@ void CommandProcessor::ExecuteWaitRegMem(std::span<const std::uint32_t> payload)
   const std::uint32_t mask = payload[3];
 
   std::uint32_t poll_phys_addr = 0U;
-  Endian poll_endian = Endian::kNone;
+  Endian poll_endian = Endian::k8in32;
   const std::uint32_t poll_reg = payload[1] & 0xFFFFU;
   if (poll_memory) {
-    poll_endian = static_cast<Endian>(payload[1] & 0x3U);
+    poll_endian = ResolveConditionEndian(payload[1]);
     if (!NormalizePhysicalAddress(payload[1] & ~0x3U, &poll_phys_addr)) {
       XELLO_LOG_WARN(xello::base::LogCategory::kGpu,
                      "CommandProcessor: PM4_WAIT_REG_MEM invalid memory address 0x{:08X}",
@@ -1270,14 +1295,20 @@ void CommandProcessor::ExecuteWaitRegMem(std::span<const std::uint32_t> payload)
   }
 
   bool flushed_pending_gpu_work = false;
-  if (poll_memory) {
+  {
     std::uint32_t initial_value = 0U;
-    if (!ReadPhysicalWord(poll_phys_addr, poll_endian, &initial_value)) {
-      return;
+    if (poll_memory) {
+      if (!ReadPhysicalWord(poll_phys_addr, poll_endian, &initial_value)) {
+        return;
+      }
+    } else {
+      initial_value = register_file_.Read(poll_reg);
     }
     if (Pm4EvaluateCompare(func, initial_value & mask, reference)) {
       return;
     }
+    // Flush pending GPU work for both WAIT_MEM and WAIT_REG before entering the poll loop
+    // (invoked without holding ring_mutex_ to avoid lock-order inversions with the backend).
     if (ICommandBackend* backend = backend_.load(std::memory_order_acquire); backend != nullptr) {
       backend->OnFlushPendingWork();
       flushed_pending_gpu_work = true;
@@ -1373,6 +1404,7 @@ void CommandProcessor::ExecuteEventWriteShd(std::span<const std::uint32_t> paylo
   const Endian endian = ResolveConditionEndian(payload[1]);
   std::uint32_t value = payload[2];
   if (write_counter) {
+    std::scoped_lock lock(ring_mutex_);
     ++event_write_shd_counter_;
     if (event_write_shd_counter_ == 0U) {
       event_write_shd_counter_ = 1U;
@@ -1711,7 +1743,12 @@ void CommandProcessor::DispatchDrawOrResolve(const DrawCallInfo& draw_info) {
     return;
   }
 
-  if (predication_active_ && predication_skip_) {
+  bool skip_predicated = false;
+  {
+    std::scoped_lock lock(ring_mutex_);
+    skip_predicated = predication_active_ && predication_skip_;
+  }
+  if (skip_predicated) {
     std::scoped_lock lock(stats_mutex_);
     ++stats_.predicated_packets_skipped;
     ++stats_.bin_predicated_draws_skipped;

@@ -1457,9 +1457,11 @@ TEST_CASE(
     CHECK(fx.mem.Read<std::uint64_t>(0xC0001000U) == 0x0123456789ABCDEFULL);
     CHECK(fx.mem.Read<std::uint32_t>(0xBFFFF000U) == 0x12345678U);
     CHECK(!fx.mem.dirty_tracker().IsPageDirty(0U));
-    CHECK(fx.mem.dirty_tracker().RawTableData()[0] == 1U);  // 1 = clean
+    CHECK(fx.mem.dirty_tracker().RawTableData()[0] ==
+          DirtyTracker::clean_state);  // 0xFF = clean for all consumers
     CHECK(fx.mem.dirty_tracker().IsPageDirty(1U));
-    CHECK(fx.mem.dirty_tracker().RawTableData()[1] == 0U);  // 0 = dirty
+    CHECK(fx.mem.dirty_tracker().RawTableData()[1] ==
+          DirtyTracker::dirty_state);  // 0x00 = dirty for all consumers
     CHECK(fx.mem.dirty_tracker().IsPageDirty(8U));
     CHECK(fx.mem.dirty_tracker().RawTableData()[8] == 0U);
     CHECK(fx.mem.dirty_tracker().IsPageDirty(131071U));
@@ -2918,6 +2920,192 @@ TEST_CASE("PPC64->A64 E2E P0-4: vupkd3d128 & vpkd3d128 3.0-bias, d3d_pack, NaN, 
         CHECK(ctx.v[41].u32[w] == exp64);
       }
     }
+  }
+
+  CHECK(fx.backend.code_cache().AuditAllCommittedCode().IsClean());
+}
+
+TEST_CASE("BUG-03: dynamic LR blr/bclr dispatches computed jumps, unwinders, and real __restgprlr",
+          "[ppc][a64][bug03]") {
+  PpcE2eHarness fx;
+
+  constexpr std::uint32_t stack_base = 0x10040000U;
+  REQUIRE(fx.mem.AllocateAt(0x10030000U, 0x00010000U, PageAccess::kReadWrite));
+
+  // 1. Leaf function with NO `mtlr` must emit zero-overhead `kReturn` (no `kCallIndirect`).
+  {
+    const std::array<std::uint32_t, 2> leaf = {EncD(14U, 3U, 3U, 1), k_blr};
+    HIRBuilder b;
+    PpcFrontendOptions opts{};
+    opts.optimize = true;
+    opts.validate_hir = true;
+    REQUIRE(PpcFrontend::TranslateInstructionSlice(leaf, 0x820E0000U, b, opts).ok);
+    bool saw_call_indirect = false;
+    bool saw_return = false;
+    for (const HIRBlock* blk = b.Module().EntryBlock(); blk != nullptr; blk = blk->next) {
+      for (const HIRInstr* ins = blk->instr_head; ins != nullptr; ins = ins->next) {
+        if (ins->opcode == Opcode::kCallIndirect) {
+          saw_call_indirect = true;
+        }
+        if (ins->opcode == Opcode::kReturn) {
+          saw_return = true;
+        }
+      }
+    }
+    CHECK(saw_return);
+    CHECK_FALSE(saw_call_indirect);
+  }
+
+  // 2. Computed jump thunk: `mtlr r4; blr` must tail-dispatch to target in r4!
+  constexpr std::uint32_t target_pc = 0x820E1000U;
+  const std::vector<std::uint32_t> target_fn = {
+      EncD(14U, 3U, 3U, 55),  // addi r3, r3, 55
+      k_blr,
+  };
+  REQUIRE(fx.CompilePpc(target_fn, target_pc) == target_pc);
+
+  constexpr std::uint32_t thunk_pc = 0x820E1100U;
+  const std::vector<std::uint32_t> thunk_fn = {
+      EncX(31U, 4U, 8U, 0U, 467U),  // mtlr r4
+      k_blr,                        // dynamic blr -> tail-jumps to target_pc!
+  };
+  REQUIRE(fx.CompilePpc(thunk_fn, thunk_pc) == thunk_pc);
+
+  {
+    PPCContext ctx{};
+    ctx.r[3] = 100ULL;
+    ctx.r[4] = target_pc;
+    REQUIRE(fx.backend.Execute(&ctx, thunk_pc));
+    CHECK(ctx.r[3] == 155ULL);
+  }
+
+  // 3. Conditional `beqlr` with dynamic `mtlr`: taken jumps to target_pc, not-taken falls through!
+  constexpr std::uint32_t cond_thunk_pc = 0x820E1200U;
+  const std::vector<std::uint32_t> cond_thunk_fn = {
+      EncD(11U, 0U, 5U, 0),         // cmpwi cr0, r5, 0
+      EncX(31U, 4U, 8U, 0U, 467U),  // mtlr r4
+      0x4D820020U,                  // beqlr (bclr 12, 2) -> if r5 == 0, jump to target_pc!
+      EncD(14U, 3U, 3U, 7),         // fallthrough: addi r3, r3, 7
+      EncX(31U, 6U, 8U, 0U, 467U),  // mtlr r6 (restore caller LR)
+      k_blr,
+  };
+  REQUIRE(fx.CompilePpc(cond_thunk_fn, cond_thunk_pc) == cond_thunk_pc);
+
+  {
+    PPCContext ctx{};
+    ctx.r[3] = 10ULL;
+    ctx.r[4] = target_pc;
+    ctx.r[5] = 0ULL;  // eq -> beqlr taken -> target_pc (+55)
+    ctx.r[6] = 0ULL;
+    REQUIRE(fx.backend.Execute(&ctx, cond_thunk_pc));
+    CHECK(ctx.r[3] == 65ULL);
+  }
+  {
+    PPCContext ctx{};
+    ctx.r[3] = 10ULL;
+    ctx.r[4] = target_pc;
+    ctx.r[5] = 1ULL;  // ne -> beqlr not taken -> fallthrough (+7)
+    ctx.r[6] = 0ULL;  // restores entry LR (0) -> host RET!
+    REQUIRE(fx.backend.Execute(&ctx, cond_thunk_pc));
+    CHECK(ctx.r[3] == 17ULL);
+  }
+
+  // 4. Full Xbox 360 call chain: main -> bl func -> (save LR + bl helper + b __restgprlr_30)!
+  //    Proves __restgprlr_30 sees func's caller return LR (main+8), returns via host RET, and
+  //    executes main's post-call code EXACTLY ONCE (zero double execution!).
+  constexpr std::uint32_t helper_pc = 0x820E2000U;
+  const std::vector<std::uint32_t> helper_fn = {
+      EncD(14U, 3U, 3U, 10),  // addi r3, r3, 10
+      k_blr,
+  };
+  REQUIRE(fx.CompilePpc(helper_fn, helper_pc) == helper_pc);
+
+  constexpr std::uint32_t restgprlr_pc = 0x820E2100U;
+  const std::vector<std::uint32_t> restgprlr_fn = {
+      EncDs(58U, 30U, 1U, -24, 0U),  // ld r30, -24(r1)
+      EncDs(58U, 31U, 1U, -16, 0U),  // ld r31, -16(r1)
+      EncD(32U, 12U, 1U, -8),        // lwz r12, -8(r1)
+      EncX(31U, 12U, 8U, 0U, 467U),  // mtlr r12
+      k_blr,
+  };
+  REQUIRE(fx.CompilePpc(restgprlr_fn, restgprlr_pc) == restgprlr_pc);
+
+  constexpr std::uint32_t mid_pc = 0x820E2200U;
+  const std::vector<std::uint32_t> mid_fn = {
+      EncX(31U, 12U, 8U, 0U, 339U),  // 0x00: mflr r12
+      EncD(36U, 12U, 1U, -8),        // 0x04: stw r12, -8(r1)
+      EncDs(62U, 30U, 1U, -24, 0U),  // 0x08: std r30, -24(r1)
+      EncDs(62U, 31U, 1U, -16, 0U),  // 0x0C: std r31, -16(r1)
+      EncD(37U, 1U, 1U, -128),       // 0x10: stwu r1, -128(r1)
+      EncD(14U, 30U, 0U, 0x77),      // 0x14: li r30, 0x77
+      EncB(static_cast<std::int32_t>(helper_pc - (mid_pc + 0x18U)), false,
+           true),              // 0x18: bl helper
+      EncD(14U, 1U, 1U, 128),  // 0x1C: addi r1, r1, 128
+      EncB(static_cast<std::int32_t>(restgprlr_pc - (mid_pc + 0x20U)), false,
+           false),  // 0x20: b __restgprlr
+  };
+  REQUIRE(fx.CompilePpc(mid_fn, mid_pc) == mid_pc);
+
+  constexpr std::uint32_t main_pc = 0x820E2300U;
+  const std::vector<std::uint32_t> main_fn = {
+      EncX(31U, 20U, 8U, 0U, 339U),                                              // 0x00: mflr r20
+      EncB(static_cast<std::int32_t>(mid_pc - (main_pc + 0x04U)), false, true),  // 0x04: bl mid_fn
+      EncD(14U, 3U, 3U, 1),          // 0x08: addi r3, r3, 1 (MUST run ONCE!)
+      EncD(14U, 8U, 8U, 1),          // 0x0C: addi r8, r8, 1 (post-call counter!)
+      EncX(31U, 20U, 8U, 0U, 467U),  // 0x10: mtlr r20
+      k_blr,                         // 0x14: blr
+  };
+  REQUIRE(fx.CompilePpc(main_fn, main_pc) == main_pc);
+
+  {
+    PPCContext ctx{};
+    ctx.r[1] = stack_base - 0x80U;
+    ctx.r[3] = 5ULL;
+    ctx.r[8] = 0ULL;
+    ctx.r[30] = 0x1122334455667788ULL;
+    ctx.r[31] = 0xAABBCCDDEEFF0011ULL;
+    REQUIRE(fx.backend.Execute(&ctx, main_pc));
+    CHECK(ctx.r[3] == 16ULL);  // 5 + 10 (helper) + 1 (main post-call ONCE!)
+    CHECK(ctx.r[8] == 1ULL);   // Proves main post-call ran exactly once!
+    CHECK(ctx.r[1] == stack_base - 0x80U);
+    CHECK(ctx.r[30] == 0x1122334455667788ULL);
+    CHECK(ctx.r[31] == 0xAABBCCDDEEFF0011ULL);
+  }
+
+  // 5. C++ unwinder / longjmp-style dynamic LR transfer from nested frame directly to handler_pc!
+  constexpr std::uint32_t unwind_handler_pc = 0x820E3000U;
+  const std::vector<std::uint32_t> unwind_handler_fn = {
+      EncD(14U, 9U, 0U, 0x1234),  // li r9, 0x1234
+      k_blr,
+  };
+  REQUIRE(fx.CompilePpc(unwind_handler_fn, unwind_handler_pc) == unwind_handler_pc);
+
+  constexpr std::uint32_t unwinder_pc = 0x820E3100U;
+  const std::vector<std::uint32_t> unwinder_fn = {
+      EncX(31U, 4U, 8U, 0U, 467U),  // mtlr r4 (unwind_handler_pc)
+      k_blr,
+  };
+  REQUIRE(fx.CompilePpc(unwinder_fn, unwinder_pc) == unwinder_pc);
+
+  constexpr std::uint32_t outer_pc = 0x820E3200U;
+  const std::vector<std::uint32_t> outer_fn = {
+      EncX(31U, 21U, 8U, 0U, 339U),  // mflr r21
+      EncB(static_cast<std::int32_t>(unwinder_pc - (outer_pc + 0x04U)), false,
+           true),                    // bl unwinder
+      EncD(14U, 10U, 0U, 0x0042),    // li r10, 0x42
+      EncX(31U, 21U, 8U, 0U, 467U),  // mtlr r21
+      k_blr,
+  };
+  REQUIRE(fx.CompilePpc(outer_fn, outer_pc) == outer_pc);
+
+  {
+    PPCContext ctx{};
+    ctx.r[4] = unwind_handler_pc;
+    ctx.r[9] = 0ULL;
+    ctx.r[10] = 0ULL;
+    REQUIRE(fx.backend.Execute(&ctx, outer_pc));
+    CHECK(ctx.r[9] == 0x1234ULL);   // Unwind handler ran via dynamic LR tail dispatch!
+    CHECK(ctx.r[10] == 0x0042ULL);  // Unwind handler returned cleanly to outer_pc!
   }
 
   CHECK(fx.backend.code_cache().AuditAllCommittedCode().IsClean());
