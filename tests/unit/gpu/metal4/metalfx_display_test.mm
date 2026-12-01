@@ -12,6 +12,7 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 
+#include <atomic>
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <cmath>
@@ -21,6 +22,7 @@
 #include <limits>
 #include <string>
 #include <string_view>
+#include <thread>
 
 namespace xello::gpu::metal4 {
 namespace {
@@ -554,6 +556,54 @@ TEST_CASE("Live EDR present_blit preserves linear RGBA16Float and Xenos 7e3 peak
 
   presenter.Shutdown();
   ctx.Shutdown();
+}
+
+TEST_CASE("Track 4 hardening: CRIT-07 DisplayLink lifecycle & HIGH-04 Presenter Config() locking",
+          "[gpu][metal4][metalfx][hardening]") {
+  // HIGH-04: MetalFxPresenter::Config() returns a by-value snapshot safely under concurrent writes.
+  {
+    MetalFxPresenter presenter;
+    std::atomic<bool> stop{false};
+    std::thread writer([&]() {
+      for (std::uint32_t i = 0U; i < 400U; ++i) {
+        MetalFxPresenterConfig cfg{};
+        cfg.upscaler_mode = (i % 2U == 0U) ? UpscalerMode::kSpatial : UpscalerMode::kTemporal;
+        cfg.enable_hdr_edr = (i % 3U != 0U);
+        presenter.SetConfig(cfg);
+      }
+      stop.store(true, std::memory_order_release);
+    });
+
+    std::uint32_t reads = 0U;
+    while (!stop.load(std::memory_order_acquire)) {
+      const MetalFxPresenterConfig snap = presenter.Config();
+      CHECK((snap.upscaler_mode == UpscalerMode::kSpatial ||
+             snap.upscaler_mode == UpscalerMode::kTemporal));
+      ++reads;
+    }
+    writer.join();
+    CHECK(reads > 0U);
+  }
+
+  // CRIT-07: Rapid attach/callback/detach/destroy cycles with synchronized shared/weak bridge
+  // guard must never UAF or deadlock.
+  {
+    std::atomic<std::uint32_t> callbacks{0U};
+    for (int cycle = 0; cycle < 8; ++cycle) {
+      Metal4DisplayLink link;
+      REQUIRE(link.AttachToMetalLayer(nullptr, nullptr));
+      link.SetCallback([&](const DisplayLinkUpdate& /*u*/) {
+        callbacks.fetch_add(1U, std::memory_order_relaxed);
+      });
+      DisplayLinkUpdate upd{};
+      upd.target_timestamp_s = 1.0 + static_cast<double>(cycle) * 0.016;
+      upd.target_presentation_timestamp_s = upd.target_timestamp_s + 0.008;
+      link.DispatchSyntheticUpdateForTesting(upd);
+      link.SetPaused(true);
+      link.Detach();
+    }
+    CHECK(callbacks.load(std::memory_order_acquire) == 8U);
+  }
 }
 
 }  // namespace xello::gpu::metal4

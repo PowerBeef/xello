@@ -2133,4 +2133,208 @@ TEST_CASE("Phase 5 Coverage 2: EdramManager MRT/Eviction/DepthResolve, TextureCa
   }
 }
 
+TEST_CASE("Track 4 hardening: CRIT-04 view pool, CRIT-05 GPU-write CRC bypass, CRIT-06 dual "
+          "depth+color resolve & depth_base=0",
+          "[gpu][metal4][edram][texture][hardening]") {
+  if (!RequireLiveMetal4Device()) {
+    SKIP("Metal GPU device unavailable in sandboxed environment.");
+  }
+
+  xello::memory::Memory memory;
+  REQUIRE(memory.Initialize());
+
+  Metal4GraphicsConfig cfg{};
+  cfg.default_width = 64U;
+  cfg.default_height = 64U;
+  cfg.enable_readback_capture = true;
+  cfg.enable_async_specialization = false;
+  cfg.enable_vblank_thread = false;
+  cfg.start_command_processor_thread = false;
+
+  Metal4GraphicsSystem gpu(cfg);
+  REQUIRE(gpu.Initialize(&memory));
+
+  // CRIT-04: Transient + persistent view pool expanded to >= 16384 slots.
+  CHECK(gpu.context()->TextureViewPoolCapacity() >= 16384U);
+
+  // CRIT-05: MarkGpuWrittenRange() must invalidate TextureCache entries overlapping GPU-written
+  // guest pages and bypass CPU FEAT_CRC32 skip without touching CPU RAM or dirty table.
+  {
+    constexpr std::uint32_t k_tex_w = 32U;
+    constexpr std::uint32_t k_tex_h = 32U;
+    constexpr std::uint32_t k_tex_phys = 0x00800000U;
+    auto* tex_ram = reinterpret_cast<std::uint32_t*>(memory.TranslatePhysical(k_tex_phys));
+    for (std::uint32_t i = 0U; i < k_tex_w * k_tex_h; ++i) {
+      tex_ram[i] = GpuEndianSwap32(0xFF336699U, Endian::k8in32);
+    }
+
+    const TextureFetchConstant tfc = MakeTexFetchConst2D(
+        k_tex_phys, k_tex_w, k_tex_h, TextureFormat::k_8_8_8_8, Endian::k8in32, /*tiled=*/false);
+    auto* ctx = gpu.context();
+    auto* tc = gpu.texture_cache();
+    auto* bt = gpu.barrier_tracker();
+    REQUIRE(ctx != nullptr);
+    REQUIRE(tc != nullptr);
+    REQUIRE(bt != nullptr);
+
+    REQUIRE(ctx->BeginFrame());
+    bt->BeginCommandBuffer();
+    const auto first = tc->ResolveTexture(tfc, bt);
+    REQUIRE(first.ok);
+    CHECK(first.uploaded_or_updated);
+    CHECK_FALSE(first.crc_skipped);
+
+    const auto second = tc->ResolveTexture(tfc, bt);
+    REQUIRE(second.ok);
+    CHECK(second.cache_hit);
+    CHECK_FALSE(second.uploaded_or_updated);
+
+    // Simulate an asynchronous GPU resolve or MEMEXPORT writing [k_tex_phys, +4096) directly.
+    tc->MarkGpuWrittenRange(k_tex_phys, k_tex_w * k_tex_h * 4U);
+    CHECK(tc->NeedsComputeUpload(tfc));
+    const auto third = tc->ResolveTexture(tfc, bt);
+    REQUIRE(third.ok);
+    CHECK(third.uploaded_or_updated);
+    CHECK_FALSE(third.crc_skipped);
+    CHECK(tc->Stats().gpu_write_invalidations >= 1U);
+
+    bt->EndCommandBuffer();
+    const std::uint64_t fence = ctx->EndAndCommitFrame();
+    REQUIRE(ctx->WaitForFence(fence, 5000U));
+  }
+
+  // CRIT-04 + CRIT-06:
+  // - Draw 1 textured quad on a fresh frame (verifying EnsureFrameActiveLocked runs BEFORE
+  //   BindTexturesBeforeRenderPassLocked so Draw 1 view slot is NOT clobbered!).
+  // - Explicit depth_base = 0 with color_base = 32 (verifying depth_base == 0 is preserved!).
+  // - Immediate depth OnResolve followed by color OnResolve (verifying depth resolve closing
+  //   active_render_encoder does NOT silently drop the subsequent color resolve!).
+  {
+    constexpr std::uint32_t k_w = 64U;
+    constexpr std::uint32_t k_h = 64U;
+    constexpr std::uint32_t k_vb_phys = 0x00820000U;
+    constexpr std::uint32_t k_tex_phys = 0x00830000U;
+    constexpr std::uint32_t k_depth_dst_phys = 0x00840000U;
+    constexpr std::uint32_t k_color_dst_phys = 0x00860000U;
+
+    const auto vs_ucode = BuildPosAttr4VsUcode();
+    const auto ps_ucode = BuildTexturedPsUcode();
+    gpu.OnShaderLoad(ShaderType::kVertex, 0x00120000U, vs_ucode);
+    gpu.OnShaderLoad(ShaderType::kPixel, 0x00121000U, ps_ucode);
+
+    // Solid bright green RGBA8 texture (R=0x20, G=0xE0, B=0x40, A=0xFF).
+    auto* tex_ram = reinterpret_cast<std::uint32_t*>(memory.TranslatePhysical(k_tex_phys));
+    for (std::uint32_t i = 0U; i < 32U * 32U; ++i) {
+      tex_ram[i] = GpuEndianSwap32(0xFF40E020U, Endian::k8in32);
+    }
+
+    const std::array<VertexPosColor4, 6U> quad = {{
+        {-1.0F, -1.0F, 0.5F, 1.0F, 0.0F, 1.0F, 0.0F, 1.0F},
+        {1.0F, -1.0F, 0.5F, 1.0F, 1.0F, 1.0F, 0.0F, 1.0F},
+        {1.0F, 1.0F, 0.5F, 1.0F, 1.0F, 0.0F, 0.0F, 1.0F},
+        {-1.0F, -1.0F, 0.5F, 1.0F, 0.0F, 1.0F, 0.0F, 1.0F},
+        {1.0F, 1.0F, 0.5F, 1.0F, 1.0F, 0.0F, 0.0F, 1.0F},
+        {-1.0F, 1.0F, 0.5F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F},
+    }};
+    WriteBeVertices4(memory, k_vb_phys, quad);
+
+    auto& regs = gpu.command_processor()->register_file();
+    RbModeControl mc{};
+    mc.set_edram_mode(EdramMode::kColorDepth);
+    regs.Write(Register::kRbModeControl, mc.raw);
+
+    RbSurfaceInfo si{};
+    si.set_surface_pitch(k_w);
+    si.set_msaa_samples(MsaaSamples::k1X);
+    regs.Write(Register::kRbSurfaceInfo, si.raw);
+
+    RbColorInfo ci{};
+    ci.set_color_base(32U);
+    ci.set_color_format(ColorRenderTargetFormat::k_8_8_8_8);
+    regs.Write(Register::kRbColorInfo, ci.raw);
+
+    RbDepthInfo di{};
+    di.set_depth_base(0U);  // Valid guest depth_base == 0 (MUST NOT be rewritten to 1024!)
+    di.set_depth_format(DepthRenderTargetFormat::kD24FS8);
+    regs.Write(Register::kRbDepthInfo, di.raw);
+
+    RbDepthControl dc{};
+    dc.set_z_enable(true);
+    dc.set_z_write_enable(true);
+    dc.set_z_func(CompareFunction::kAlways);
+    regs.Write(Register::kRbDepthControl, dc.raw);
+
+    regs.Write(Register::kRbColorMask, 0xFU);
+    ConfigureVfc(regs, 0U, k_vb_phys, static_cast<std::uint32_t>(quad.size() * 8U), Endian::k8in32);
+    regs.SetTextureFetchConstant(
+        1U,
+        MakeTexFetchConst2D(k_tex_phys, 32U, 32U, TextureFormat::k_8_8_8_8, Endian::k8in32, false));
+
+    std::memset(memory.TranslatePhysical(k_depth_dst_phys), 0, k_w * k_h * 4U);
+    std::memset(memory.TranslatePhysical(k_color_dst_phys), 0, k_w * k_h * 4U);
+
+    DrawCallInfo draw{};
+    draw.primitive_type = PrimitiveType::kTriangleList;
+    draw.index_source = IndexSource::kAutoIndex;
+    draw.index_count = 6U;
+    gpu.OnDraw(draw);
+
+    // 1. Depth resolve first (closes active Tier-A render encoder!).
+    ResolveInfo depth_res{};
+    depth_res.copy_control.set_copy_src_select(4U);  // Depth/Stencil
+    depth_res.copy_dest_base_phys = k_depth_dst_phys;
+    depth_res.copy_dest_pitch.set_copy_dest_pitch(k_w);
+    depth_res.copy_dest_pitch.set_copy_dest_height(k_h);
+    depth_res.copy_dest_info.set_copy_dest_endian(Endian::k8in32);
+    depth_res.copy_dest_info.set_copy_dest_array(false);
+    depth_res.surface_info = si;
+    depth_res.source_color_info = ci;
+    depth_res.source_depth_info = di;
+    depth_res.window_scissor = ScissorRect{.left = 0U, .top = 0U, .right = k_w, .bottom = k_h};
+    gpu.OnResolve(depth_res);
+
+    // 2. Color resolve immediately after depth resolve (MUST NOT be silently dropped!).
+    ResolveInfo color_res{};
+    color_res.copy_control.set_copy_src_select(0U);  // RT0
+    color_res.copy_dest_base_phys = k_color_dst_phys;
+    color_res.copy_dest_pitch.set_copy_dest_pitch(k_w);
+    color_res.copy_dest_pitch.set_copy_dest_height(k_h);
+    color_res.copy_dest_info.set_copy_dest_format(ColorFormat::k_8_8_8_8);
+    color_res.copy_dest_info.set_copy_dest_endian(Endian::k8in32);
+    color_res.copy_dest_info.set_copy_dest_array(false);
+    color_res.surface_info = si;
+    color_res.source_color_info = ci;
+    color_res.source_depth_info = di;
+    color_res.window_scissor = ScissorRect{.left = 0U, .top = 0U, .right = k_w, .bottom = k_h};
+    gpu.OnResolve(color_res);
+
+    gpu.OnFlushPendingWork();
+
+    const EdramManagerStats estats = gpu.edram_manager()->Stats();
+    CHECK(estats.depth_resolves_dispatched >= 1U);
+    CHECK(estats.tile_resolves_dispatched >= 1U);
+
+    // Verify resolved depth at center pixel is non-zero (z ~= 0.5 in 20e4).
+    const auto* depth_words =
+        reinterpret_cast<const std::uint32_t*>(memory.TranslatePhysical(k_depth_dst_phys));
+    const std::uint32_t center_depth =
+        GpuEndianSwap32(depth_words[(k_h / 2U) * k_w + (k_w / 2U)], Endian::k8in32);
+    CHECK(center_depth != 0U);
+
+    // Verify resolved color at center pixel carries the sampled green texture (CRIT-04 + CRIT-06)!
+    const auto* color_words =
+        reinterpret_cast<const std::uint32_t*>(memory.TranslatePhysical(k_color_dst_phys));
+    const std::uint32_t center_color =
+        GpuEndianSwap32(color_words[(k_h / 2U) * k_w + (k_w / 2U)], Endian::k8in32);
+    const std::uint32_t r = center_color & 0xFFU;
+    const std::uint32_t g = (center_color >> 8U) & 0xFFU;
+    const std::uint32_t b = (center_color >> 16U) & 0xFFU;
+    CHECK(g >= 0xC0U);
+    CHECK(g > r);
+    CHECK(g > b);
+  }
+
+  gpu.Shutdown();
+}
+
 }  // namespace xello::gpu::metal4

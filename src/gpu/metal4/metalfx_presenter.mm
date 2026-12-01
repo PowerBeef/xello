@@ -741,7 +741,8 @@ MetalFxCapabilities ProbeMetalFxCapabilities() noexcept {
       }
       caps.has_device = true;
       caps.supports_spatial_mtl4fx = [MTLFXSpatialScalerDescriptor supportsMetal4FX:device] == YES;
-      caps.supports_temporal_mtl4fx = [MTLFXTemporalScalerDescriptor supportsMetal4FX:device] == YES;
+      caps.supports_temporal_mtl4fx =
+          [MTLFXTemporalScalerDescriptor supportsMetal4FX:device] == YES;
       caps.supports_frame_interpolator_mtl4fx =
           [MTLFXFrameInterpolatorDescriptor supportsMetal4FX:device] == YES;
       caps.supports_apple10 = [device supportsFamily:MTLGPUFamilyApple10] == YES;
@@ -1015,11 +1016,10 @@ bool MetalFxPresenter::Initialize(Metal4Context* context, const MetalFxPresenter
 
     impl_->present_params_stride = AlignUp256(sizeof(shaders::PresentBlitParams));
     impl_->present_params_slot = 0U;
-    impl_->present_params_buf =
-        [impl_->device newBufferWithLength:(impl_->present_params_stride *
-                                            Metal4Context::max_frames_in_flight)
-                                   options:(MTLResourceStorageModeShared |
-                                            MTLResourceHazardTrackingModeUntracked)];
+    impl_->present_params_buf = [impl_->device
+        newBufferWithLength:(impl_->present_params_stride * Metal4Context::max_frames_in_flight)
+                    options:(MTLResourceStorageModeShared |
+                             MTLResourceHazardTrackingModeUntracked)];
     if (impl_->present_params_buf != nil) {
       impl_->present_params_buf.label = @"Xello-PresentBlitParams";
       impl_->present_params_resident =
@@ -1593,7 +1593,8 @@ bool MetalFxPresenter::EncodePresentBlit(void* mtl4_command_buffer, void* src_co
       const std::size_t slot_offset = impl_->present_params_slot * impl_->present_params_stride;
       impl_->present_params_slot =
           (impl_->present_params_slot + 1U) % Metal4Context::max_frames_in_flight;
-      auto* dst_bytes = static_cast<std::uint8_t*>(impl_->present_params_buf.contents) + slot_offset;
+      auto* dst_bytes =
+          static_cast<std::uint8_t*>(impl_->present_params_buf.contents) + slot_offset;
       std::memcpy(dst_bytes, &params, sizeof(params));
       params_gpu_addr = impl_->present_params_buf.gpuAddress + slot_offset;
     }

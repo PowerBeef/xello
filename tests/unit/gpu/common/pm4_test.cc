@@ -128,7 +128,17 @@ class RecordingCommandBackend final : public ICommandBackend {
     });
   }
 
-  void OnFlushPendingWork() override { flush_count_.fetch_add(1U, std::memory_order_acq_rel); }
+  void OnFlushPendingWork() override {
+    flush_count_.fetch_add(1U, std::memory_order_acq_rel);
+    std::function<void()> hook;
+    {
+      std::scoped_lock lock(mutex_);
+      hook = flush_hook_;
+    }
+    if (hook) {
+      hook();
+    }
+  }
 
   void OnInterrupt(std::uint32_t cpu_mask) override {
     std::scoped_lock lock(mutex_);
@@ -172,6 +182,11 @@ class RecordingCommandBackend final : public ICommandBackend {
   void SetZpdHook(std::function<void(std::uint32_t, std::uint32_t)> hook) {
     std::scoped_lock lock(mutex_);
     zpd_hook_ = std::move(hook);
+  }
+
+  void SetFlushHook(std::function<void()> hook) {
+    std::scoped_lock lock(mutex_);
+    flush_hook_ = std::move(hook);
   }
 
   std::vector<RecordedShaderLoad> Shaders() const {
@@ -230,6 +245,7 @@ class RecordingCommandBackend final : public ICommandBackend {
   std::vector<RecordedZpdEvent> zpd_events_;
   std::function<void(const VizQueryInfo&)> viz_query_hook_;
   std::function<void(std::uint32_t, std::uint32_t)> zpd_hook_;
+  std::function<void()> flush_hook_;
   std::atomic<std::uint32_t> flush_count_{0U};
 };
 
@@ -1954,6 +1970,177 @@ TEST_CASE("PM4_VIZ_QUERY, PM4_EVENT_WRITE_ZPD, and PM4_SET_PREDICATION guest RAM
   CHECK(stats.draws_dispatched == 2U);
   CHECK(stats.resolves_dispatched == 1U);
   CHECK(stats.bin_predicated_draws_skipped == 2U);
+}
+
+TEST_CASE("Track 4 hardening: CRIT-08 PM4 flush/timeout/DMA safety & HIGH-01 RegisterFile atomics",
+          "[gpu][pm4][hardening]") {
+  xello::memory::Memory mem;
+  REQUIRE(mem.Initialize());
+
+  RecordingCommandBackend backend;
+  CommandProcessor cp(&mem, &backend);
+
+  constexpr std::uint32_t k_ib_phys = 0x00440000U;
+  constexpr std::uint32_t k_ib_addr = 0xA0000000U | k_ib_phys;
+  constexpr std::uint32_t k_sync_phys = 0x00450000U;
+  constexpr std::uint32_t k_sync_addr = 0xA0000000U | k_sync_phys;
+
+  SECTION("CRIT-08: PM4_WAIT_REG_MEM flushes pending GPU work and honors bounded timeout") {
+    mem.Write<std::uint32_t>(k_sync_addr + 0x00U, 0U);
+    backend.SetFlushHook([&]() {
+      // Simulate GPU completing a pending fence write when OnFlushPendingWork() runs.
+      mem.Write<std::uint32_t>(k_sync_addr + 0x00U, 0x13579BDFU);
+    });
+
+    const std::vector<std::uint32_t> wait_ok{
+        Pm4MakeType3Header(Pm4Opcode::kWaitRegMem, 5U),
+        (1U << 4U) | static_cast<std::uint32_t>(Pm4WaitCompareFunc::kEqual),
+        k_sync_phys | static_cast<std::uint32_t>(Endian::k8in32),
+        0x13579BDFU,
+        0xFFFFFFFFU,
+        0x04U,
+    };
+    WriteBufferWords(mem, k_ib_addr, wait_ok);
+    const std::uint32_t flushes_before = backend.FlushCount();
+    REQUIRE(cp.ExecuteIndirectBuffer(k_ib_addr, static_cast<std::uint32_t>(wait_ok.size())));
+    CHECK(backend.FlushCount() > flushes_before);
+
+    // Unsatisfiable WAIT_REG_MEM must exit cleanly after bounded watchdog timeout (never hang).
+    backend.SetFlushHook(nullptr);
+    mem.Write<std::uint32_t>(k_sync_addr + 0x04U, 0U);
+    cp.SetWaitRegMemTimeoutMs(25U);
+    const std::vector<std::uint32_t> wait_timeout{
+        Pm4MakeType3Header(Pm4Opcode::kWaitRegMem, 5U),
+        (1U << 4U) | static_cast<std::uint32_t>(Pm4WaitCompareFunc::kEqual),
+        (k_sync_phys + 0x04U) | static_cast<std::uint32_t>(Endian::k8in32),
+        0xDEADCAFEU,
+        0xFFFFFFFFU,
+        0x04U,
+    };
+    WriteBufferWords(mem, k_ib_addr, wait_timeout);
+    const auto t0 = std::chrono::steady_clock::now();
+    REQUIRE(cp.ExecuteIndirectBuffer(k_ib_addr, static_cast<std::uint32_t>(wait_timeout.size())));
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
+            .count();
+    CHECK(elapsed_ms >= 20);
+    CHECK(elapsed_ms < 2000);
+    cp.SetWaitRegMemTimeoutMs(5000U);
+  }
+
+  SECTION("CRIT-08: PM4_SET_PREDICATION and PM4_COND_EXEC flush GPU work before reading RAM") {
+    mem.Write<std::uint32_t>(k_sync_addr + 0x10U, 0U);
+    mem.Write<std::uint32_t>(k_sync_addr + 0x14U, 0U);
+    backend.SetFlushHook([&]() {
+      // GPU query/predicate values become visible only after OnFlushPendingWork().
+      mem.Write<std::uint32_t>(k_sync_addr + 0x10U, pm4_viz_query_done_bit | 7U);
+      mem.Write<std::uint32_t>(k_sync_addr + 0x14U, 1U);
+    });
+
+    RbModeControl draw_mode{};
+    draw_mode.set_edram_mode(EdramMode::kColorDepth);
+    VgtDrawInitiator auto_init{};
+    auto_init.set_prim_type(PrimitiveType::kTriangleList);
+    auto_init.set_source_select(IndexSource::kAutoIndex);
+
+    const std::vector<std::uint32_t> cmds{
+        Pm4MakeType0Header(RegIndex(Register::kRbModeControl), 1U),
+        draw_mode.raw,
+        // SET_PREDICATION reads +0x10 after flushing -> visible (count=7) -> draw executes!
+        Pm4MakeType3Header(Pm4Opcode::kSetPredication, 2U),
+        k_sync_phys + 0x10U,
+        Pm4MakePredicationControl(Pm4PredicationOp::kZPass, /*draw_visible=*/true, false),
+        Pm4MakeType3Header(Pm4Opcode::kDrawIndx2, 2U),
+        auto_init.raw,
+        6U,
+        Pm4MakeType3Header(Pm4Opcode::kSetPredication, 2U),
+        0U,
+        Pm4MakePredicationControl(Pm4PredicationOp::kClear, false, false),
+        // COND_EXEC reads +0x14 after flushing -> non-zero -> does NOT skip next packet!
+        Pm4MakeType3Header(Pm4Opcode::kCondExec, 4U),
+        (k_sync_phys + 0x14U) | static_cast<std::uint32_t>(Endian::k8in32),
+        0U,
+        0U,
+        3U,
+        Pm4MakeType3Header(Pm4Opcode::kDrawIndx2, 2U),
+        auto_init.raw,
+        9U,
+    };
+    WriteBufferWords(mem, k_ib_addr, cmds);
+    const std::uint32_t flushes_before = backend.FlushCount();
+    REQUIRE(cp.ExecuteIndirectBuffer(k_ib_addr, static_cast<std::uint32_t>(cmds.size())));
+    CHECK(backend.FlushCount() >= flushes_before + 2U);
+    const auto draws = backend.Draws();
+    REQUIRE(draws.size() == 2U);
+    CHECK(draws[0].index_count == 6U);
+    CHECK(draws[1].index_count == 9U);
+  }
+
+  SECTION("CRIT-08: PM4_DRAW_INDX rejects invalid DMA index address instead of aliasing phys 0") {
+    RbModeControl draw_mode{};
+    draw_mode.set_edram_mode(EdramMode::kColorDepth);
+    VgtDrawInitiator dma_init{};
+    dma_init.set_prim_type(PrimitiveType::kTriangleList);
+    dma_init.set_source_select(IndexSource::kDma);
+    dma_init.set_index_size(IndexFormat::kInt16);
+
+    const std::vector<std::uint32_t> bad_dma{
+        Pm4MakeType0Header(RegIndex(Register::kRbModeControl), 1U),
+        draw_mode.raw,
+        Pm4MakeType3Header(Pm4Opcode::kDrawIndx, 5U),
+        0U,
+        dma_init.raw,
+        6U,
+        0x50000000U,  // Invalid non-physical DMA index address
+        3U,
+    };
+    WriteBufferWords(mem, k_ib_addr, bad_dma);
+    REQUIRE(cp.ExecuteIndirectBuffer(k_ib_addr, static_cast<std::uint32_t>(bad_dma.size())));
+    CHECK(backend.Draws().empty());
+  }
+
+  SECTION("HIGH-01: RegisterFile concurrent atomic writes/snapshots and rptr writeback ordering") {
+    RegisterFile& rf = cp.register_file();
+    rf.Reset();
+    std::atomic<bool> done{false};
+    std::uint32_t observed_dirty = 0U;
+
+    std::thread writer([&]() {
+      for (std::uint32_t i = 0U; i < 500U; ++i) {
+        rf.Write(alu_const_base, i);
+        rf.Write(Register::kRbColorInfo, i);
+        rf.Write(Register::kSqProgramCntl, i);
+      }
+      done.store(true, std::memory_order_release);
+    });
+
+    std::uint32_t snapshot_checks = 0U;
+    while (!done.load(std::memory_order_acquire)) {
+      observed_dirty |= static_cast<std::uint32_t>(rf.ConsumeDirtyFlags());
+      const auto alu_snap = rf.AluConstantsRaw();
+      CHECK(alu_snap.size() == 2048U);
+      ++snapshot_checks;
+    }
+    writer.join();
+    observed_dirty |= static_cast<std::uint32_t>(rf.ConsumeDirtyFlags());
+    CHECK(snapshot_checks > 0U);
+    CHECK((observed_dirty & static_cast<std::uint32_t>(RegisterDirtyFlag::kAluConstants)) != 0U);
+    CHECK((observed_dirty & static_cast<std::uint32_t>(RegisterDirtyFlag::kRenderTargets)) != 0U);
+    CHECK((observed_dirty & static_cast<std::uint32_t>(RegisterDirtyFlag::kShaderConfig)) != 0U);
+    CHECK(rf.AluConstantsRaw()[0] == 499U);
+
+    // Ring buffer rptr writeback must be committed to guest RAM before read_pointer() advances.
+    constexpr std::uint32_t k_rb_phys = 0x00460000U;
+    constexpr std::uint32_t k_wb_phys = 0x00462000U;
+    REQUIRE(cp.InitializeRingBuffer(0xA0000000U | k_rb_phys, 4U));
+    cp.EnableReadPointerWriteBack(0xA0000000U | k_wb_phys, 0U);
+    const std::vector<std::uint32_t> nops{Pm4MakeType2Nop(), Pm4MakeType2Nop()};
+    const std::uint32_t wptr = WriteRingWords(mem, 0xA0000000U | k_rb_phys, 32U, 0U, nops);
+    cp.UpdateWritePointer(wptr);
+    CHECK(cp.ProcessRingBufferOnce() == 2U);
+    CHECK(cp.read_pointer() == wptr);
+    CHECK(mem.Read<std::uint32_t>(0xA0000000U | k_wb_phys) == wptr);
+  }
 }
 
 }  // namespace xello::gpu

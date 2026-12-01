@@ -11,7 +11,9 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <deque>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -97,10 +99,19 @@ struct MacInputSystem::Impl {
   }
 };
 
-MacInputSystem::MacInputSystem(MacInputConfig config)
-    : impl_(std::make_shared<Impl>(std::move(config))) {}
+MacInputSystem::MacInputSystem(MacInputConfig config) : impl_(std::make_shared<Impl>(config)) {}
 
-MacInputSystem::~MacInputSystem() { Shutdown(); }
+MacInputSystem::~MacInputSystem() {
+  try {
+    Shutdown();
+  } catch (const std::exception& err) {
+    (void)std::fputs("MacInputSystem::~MacInputSystem suppressed exception: ", stderr);
+    (void)std::fputs(err.what(), stderr);
+    (void)std::fputc('\n', stderr);
+  } catch (...) {
+    (void)std::fputs("MacInputSystem::~MacInputSystem suppressed unknown exception\n", stderr);
+  }
+}
 
 bool MacInputSystem::Initialize() {
   if (impl_->initialized.exchange(true, std::memory_order_acq_rel)) {
@@ -354,7 +365,7 @@ void MacInputSystem::SetVirtualState(std::uint32_t user_index, const XInputGamep
 
   const std::uint16_t prev =
       impl_->virtual_last_buttons[user_index].exchange(gamepad.buttons, std::memory_order_acq_rel);
-  const std::uint16_t diff = static_cast<std::uint16_t>(prev ^ gamepad.buttons);
+  const auto diff = static_cast<std::uint16_t>(prev ^ gamepad.buttons);
   if (diff != 0U) {
     for (std::uint32_t bit = 0U; bit < 16U; ++bit) {
       const auto mask = static_cast<std::uint16_t>(1U << bit);

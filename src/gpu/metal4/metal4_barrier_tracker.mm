@@ -126,8 +126,8 @@ BarrierRecord Metal4BarrierTracker::PlanReadBarrier(ResourceDomain domain, GpuSt
     const GpuStage after = state.encoder_dirty_stages & valid_mask;
     const GpuStage before = consumer_stage & valid_mask;
     const bool need_alias = state.encoder_aliased || aliased_read;
-    const GpuStage already_satisfied = need_alias ? state.encoder_satisfied_alias_consumers
-                                                  : state.encoder_satisfied_consumers;
+    const GpuStage already_satisfied =
+        need_alias ? state.encoder_satisfied_alias_consumers : state.encoder_satisfied_consumers;
     const GpuStage unsatisfied = before & ~already_satisfied;
     if (after != GpuStage::kNone && unsatisfied != GpuStage::kNone) {
       const BarrierVisibility vis =
@@ -220,8 +220,8 @@ std::size_t Metal4BarrierTracker::PlanReadBarriers(
     const GpuStage after = state.encoder_dirty_stages & valid_mask;
     const GpuStage before = consumer_stage & valid_mask;
     const bool need_alias = state.encoder_aliased || aliased_read;
-    const GpuStage already_satisfied = need_alias ? state.encoder_satisfied_alias_consumers
-                                                  : state.encoder_satisfied_consumers;
+    const GpuStage already_satisfied =
+        need_alias ? state.encoder_satisfied_alias_consumers : state.encoder_satisfied_consumers;
     const GpuStage unsatisfied = before & ~already_satisfied;
     if (after != GpuStage::kNone && unsatisfied != GpuStage::kNone) {
       const BarrierVisibility vis =

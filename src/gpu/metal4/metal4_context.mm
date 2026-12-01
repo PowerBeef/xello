@@ -616,9 +616,9 @@ bool Metal4Context::Initialize(xello::memory::Memory* memory, const Metal4Contex
     //                          (at default 16,384: 4,096 transient slots per frame!)
     //   small pools (< 8192):  half persistent + half split across 3 transient frames
     const std::uint32_t usable_slots = pool_capacity - 1U;
-    const std::uint32_t persistent_count =
-        (pool_capacity >= 8192U) ? std::min<std::uint32_t>(usable_slots / 4U, 4095U)
-                                 : std::max<std::uint32_t>(usable_slots / 2U, 64U);
+    const std::uint32_t persistent_count = (pool_capacity >= 8192U)
+                                               ? std::min<std::uint32_t>(usable_slots / 4U, 4095U)
+                                               : std::max<std::uint32_t>(usable_slots / 2U, 64U);
     impl_->persistent_view_base = 1U;
     impl_->persistent_view_limit = std::min(pool_capacity, 1U + persistent_count);
     impl_->persistent_view_next = impl_->persistent_view_base;

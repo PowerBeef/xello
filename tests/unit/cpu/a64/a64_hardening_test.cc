@@ -883,3 +883,71 @@ TEST_CASE("H-1, H-2, H-3, H-5: FPCR isolation & mtfsfi sync, 32-bit CTR bdnz, an
     CHECK(fx.backend.stats().extern_calls == 0U);
   }
 }
+
+TEST_CASE("Unregistered 0x7Fxxxxxx MMIO probe never SIGBUSes, while registered MMIO still works",
+          "[cpu][a64][hardening]") {
+  HardeningFixture fx;
+
+  // PPC function:
+  //   stw r4, 0(r3)   ; write 32-bit value to [r3] (0x7Fxxxxxx hits MmioWrite32Trampoline)
+  //   lwz r5, 0(r3)   ; read 32-bit value from [r3] (0x7Fxxxxxx hits MmioRead32Trampoline)
+  //   blr
+  const std::array<std::uint32_t, 3> code = {
+      EncD(36U, 4U, 3U, 0),  // stw r4, 0(r3)
+      EncD(32U, 5U, 3U, 0),  // lwz r5, 0(r3)
+      k_ppc_blr,
+  };
+  constexpr std::uint32_t probe_pc = 0x82170000U;
+  fx.CompilePpc(code, probe_pc);
+
+  // 1. Unregistered & unmapped 0x7FEA1800 (XMA2 MMIO under NullAudioSystem): must return 0 and
+  //    ignore write cleanly without SIGBUS!
+  {
+    PPCContext ctx = fx.MakeCtx();
+    ctx.r[3] = 0x7FEA1800U;
+    ctx.r[4] = 0xCAFEBABEULL;
+    ctx.r[5] = 0xDEADBEEFULL;
+    REQUIRE(fx.backend.Execute(&ctx, probe_pc));
+    CHECK(ctx.r[5] == 0ULL);
+  }
+
+  // 2. Unmapped cross-page 32-bit access straddling 0x7FEA1FFE..0x7FEA2001: also returns 0 cleanly.
+  {
+    PPCContext ctx = fx.MakeCtx();
+    ctx.r[3] = 0x7FEA1FFEU;
+    ctx.r[4] = 0x11223344ULL;
+    ctx.r[5] = 0x55667788ULL;
+    REQUIRE(fx.backend.Execute(&ctx, probe_pc));
+    CHECK(ctx.r[5] == 0ULL);
+  }
+
+  // 3. Registered MMIO handler in 0x7Fxxxxxx continues to dispatch both reads and writes!
+  std::uint32_t mmio_reg = 0U;
+  REQUIRE(fx.mem.mmio_registry().RegisterRange(
+      0x7FEA2000U, 0x1000U,
+      [&](std::uint32_t /*addr*/) -> std::uint32_t { return mmio_reg ^ 0xA5A50000U; },
+      [&](std::uint32_t /*addr*/, std::uint32_t val) { mmio_reg = val; }));
+  {
+    PPCContext ctx = fx.MakeCtx();
+    ctx.r[3] = 0x7FEA2004U;
+    ctx.r[4] = 0x00001234ULL;
+    ctx.r[5] = 0ULL;
+    REQUIRE(fx.backend.Execute(&ctx, probe_pc));
+    CHECK(mmio_reg == 0x00001234U);
+    CHECK(ctx.r[5] == (0x00001234U ^ 0xA5A50000U));
+  }
+  fx.mem.mmio_registry().UnregisterRange(0x7FEA2000U);
+
+  // 4. Normal mapped guest RAM adjacent to the 0x7Fxxxxxx MMIO window still reads/writes RAM.
+  constexpr std::uint32_t mapped_ram = 0x7E004000U;
+  REQUIRE(fx.mem.AllocateAt(mapped_ram, 0x4000U, PageAccess::kReadWrite));
+  {
+    PPCContext ctx = fx.MakeCtx();
+    ctx.r[3] = mapped_ram;
+    ctx.r[4] = 0x13572468ULL;
+    ctx.r[5] = 0ULL;
+    REQUIRE(fx.backend.Execute(&ctx, probe_pc));
+    CHECK(ctx.r[5] == 0x13572468ULL);
+    CHECK(fx.mem.Read<std::uint32_t>(mapped_ram) == 0x13572468U);
+  }
+}

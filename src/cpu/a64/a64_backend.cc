@@ -25,6 +25,34 @@ namespace {
   return (static_cast<std::uint64_t>(h1) << 32U) | static_cast<std::uint64_t>(h2);
 }
 
+[[nodiscard]] bool IsGuestRange32Readable(const memory::Memory* mem,
+                                          std::uint32_t guest_addr) noexcept {
+  if (mem == nullptr || !mem->IsInitialized() || guest_addr > 0xFFFFFFFCU) {
+    return false;
+  }
+  const auto& shadow = mem->shadow_page_table();
+  const std::uint32_t first_page = guest_addr >> memory::guest_page_shift_4k;
+  const std::uint32_t last_page = (guest_addr + 3U) >> memory::guest_page_shift_4k;
+  if (!shadow.Load(first_page).IsReadable()) {
+    return false;
+  }
+  return last_page == first_page || shadow.Load(last_page).IsReadable();
+}
+
+[[nodiscard]] bool IsGuestRange32Writable(const memory::Memory* mem,
+                                          std::uint32_t guest_addr) noexcept {
+  if (mem == nullptr || !mem->IsInitialized() || guest_addr > 0xFFFFFFFCU) {
+    return false;
+  }
+  const auto& shadow = mem->shadow_page_table();
+  const std::uint32_t first_page = guest_addr >> memory::guest_page_shift_4k;
+  const std::uint32_t last_page = (guest_addr + 3U) >> memory::guest_page_shift_4k;
+  if (!shadow.Load(first_page).IsWritable()) {
+    return false;
+  }
+  return last_page == first_page || shadow.Load(last_page).IsWritable();
+}
+
 }  // namespace
 
 A64Backend::A64Backend() = default;
@@ -445,7 +473,12 @@ std::uint32_t A64Backend::MmioRead32Trampoline(void* backend_ptr,
     backend->stat_mmio_reads_.fetch_add(1U, std::memory_order_relaxed);
     return value;
   }
-  // Address in 0x7Fxxxxxx without a registered MMIO device: fall back to normal guest RAM read.
+  // Unregistered address in 0x7Fxxxxxx (e.g. XMA2 0x7FEA1800 under NullAudioSystem): ONLY fall
+  // back to guest RAM if all covered 4 KiB pages are readable in ShadowPageTable; never touch
+  // unmapped VM_PROT_NONE pages from C++ host context.
+  if (!IsGuestRange32Readable(backend->memory_, guest_addr)) {
+    return 0U;
+  }
   return backend->memory_->Read<std::uint32_t>(guest_addr);
 }
 
@@ -457,6 +490,9 @@ void A64Backend::MmioWrite32Trampoline(void* backend_ptr, std::uint32_t guest_ad
   }
   if (backend->memory_->mmio_registry().Write32(guest_addr, host_value)) {
     backend->stat_mmio_writes_.fetch_add(1U, std::memory_order_relaxed);
+    return;
+  }
+  if (!IsGuestRange32Writable(backend->memory_, guest_addr)) {
     return;
   }
   backend->memory_->Write<std::uint32_t>(guest_addr, host_value);

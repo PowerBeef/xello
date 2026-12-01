@@ -28,8 +28,7 @@ struct DisplayLinkDelegateBridge {
 }  // namespace xello::gpu::metal4
 
 @interface XelloDisplayLinkDelegateProxy : NSObject <CAMetalDisplayLinkDelegate>
-- (instancetype)initWithOwner:
-    (std::weak_ptr<xello::gpu::metal4::DisplayLinkDelegateBridge>)owner;
+- (instancetype)initWithOwner:(std::weak_ptr<xello::gpu::metal4::DisplayLinkDelegateBridge>)owner;
 - (void)clearOwner;
 @end
 
@@ -38,8 +37,7 @@ struct DisplayLinkDelegateBridge {
   std::weak_ptr<xello::gpu::metal4::DisplayLinkDelegateBridge> _owner;
 }
 
-- (instancetype)initWithOwner:
-    (std::weak_ptr<xello::gpu::metal4::DisplayLinkDelegateBridge>)owner {
+- (instancetype)initWithOwner:(std::weak_ptr<xello::gpu::metal4::DisplayLinkDelegateBridge>)owner {
   self = [super init];
   if (self != nil) {
     _owner = std::move(owner);
@@ -377,7 +375,8 @@ PresentResult PresentDrawable(Metal4Context* context, void* mtl4_command_buffer,
     // Synchronize the presented commit through Metal4Context's MTLSharedEvent & slot fence state
     // machine so BeginFrame never resets an in-flight command allocator.
     const std::uint64_t fence = context->SignalFence();
-    if (ctx_impl->frame_active && cmd_buf == ctx_impl->command_buffers[ctx_impl->current_frame_slot]) {
+    if (ctx_impl->frame_active &&
+        cmd_buf == ctx_impl->command_buffers[ctx_impl->current_frame_slot]) {
       const std::uint32_t slot = ctx_impl->current_frame_slot;
       ctx_impl->slot_fences[slot] = fence;
       ctx_impl->frame_active = false;
@@ -538,9 +537,8 @@ bool Metal4DisplayLink::AttachToMetalLayer(void* ca_metal_layer, Metal4Context* 
       }
       proxy = [[XelloDisplayLinkDelegateProxy alloc] initWithOwner:weak_owner];
       link.delegate = proxy;
-      link.preferredFrameRateRange =
-          CAFrameRateRangeMake(rate_range.minimum_hz, rate_range.maximum_hz,
-                               rate_range.preferred_hz);
+      link.preferredFrameRateRange = CAFrameRateRangeMake(
+          rate_range.minimum_hz, rate_range.maximum_hz, rate_range.preferred_hz);
       link.preferredFrameLatency = pref_latency;
       link.paused = start_paused ? YES : NO;
 

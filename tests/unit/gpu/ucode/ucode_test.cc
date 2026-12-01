@@ -3898,4 +3898,276 @@ TEST_CASE("Sprint 1 P0-7: Tier-B ROV decal polygon-offset & Tier-A/Tier-B native
   }
 }
 
+TEST_CASE("Track 4 hardening: CRIT-09 & HIGH-03 ucode IR/CFG/MSL4 correctness",
+          "[gpu][ucode][hardening]") {
+  SECTION("CRIT-09: FoldBlockConstants preserves all live source lanes on cross-lane ALU ops") {
+    // Write r1.x = 1.0 (constant) while keeping r1.yzw live from interpolator r0.
+    // Then feed r1 into kMax4, kCube, and kDp2Add; FoldBlockConstants MUST NOT fold r1 into
+    // float4(1.0, 0.0, 0.0, 0.0) or drop live y/z/w lanes!
+    UcodeProgramBuilder b;
+    const std::uint32_t s0 = b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMax,
+        .vector_dest = 1U,
+        .vector_write_mask = 0xEU,  // yzw from dynamic r0
+        .src_reg = {0U, 0U, 0U},
+    });
+    (void)b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMax,
+        .vector_dest = 1U,
+        .vector_write_mask = 0x1U,  // constant x=1.0 via swizzle kOne while yzw stay dynamic
+        .src_reg = {0U, 0U, 0U},
+        .src_swiz = {EncodeAluSwizzle({SwizzleChannel::kOne, SwizzleChannel::kZero,
+                                       SwizzleChannel::kZero, SwizzleChannel::kZero}),
+                     EncodeAluSwizzle({SwizzleChannel::kOne, SwizzleChannel::kZero,
+                                       SwizzleChannel::kZero, SwizzleChannel::kZero}),
+                     0U},
+    });
+    // Cross-lane kMax4(r1) -> r2.x, kCube(r1, r0) -> r3, kDp2Add(r1, r0, r1) -> oC0
+    (void)b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMax4,
+        .vector_dest = 2U,
+        .vector_write_mask = 0x1U,
+        .src_reg = {1U, 0U, 0U},
+    });
+    (void)b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kCube,
+        .vector_dest = 3U,
+        .vector_write_mask = 0xFU,
+        .src_reg = {1U, 0U, 0U},
+    });
+    (void)b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kDot2Add,
+        .vector_dest = 0U,
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {1U, 3U, 2U},
+    });
+
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kAlloc,
+        .alloc_type = AllocType::kInterpolators,
+        .alloc_size = 0U,
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExecEnd,
+        .address = s0,
+        .count = 5U,
+    });
+
+    const CompiledShader res = CompileUcodeToMsl4(b.Build(), ShaderType::kPixel);
+    REQUIRE(res.ok);
+    // r[1] has constant .x but dynamic .yzw, so kMax4/kCube/kDot2Add MUST still read r[1]!
+    CHECK(res.msl_source.find("xenos_cube(r[1]") != std::string::npos);
+    CHECK(res.msl_source.find("_m = r[1];") != std::string::npos);
+    CHECK(res.msl_source.find("xenos_mul(r[1], r[3])") != std::string::npos);
+  }
+
+  SECTION("CRIT-09: Non-Clean kCondExecPred never fuses into else when predicate may mutate") {
+    UcodeProgramBuilder b;
+    const std::uint32_t s_then = b.AddAluSlot(AluInstruction{
+        .scalar_opc = AluScalarOpcode::kPredSetGt,
+        .scalar_dest = 1U,
+        .scalar_write_mask = 0x1U,
+        .src_reg = {0U, 0U, 0U},
+    });
+    const std::uint32_t s_else = b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMax,
+        .vector_dest = 0U,
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {1U, 1U, 0U},
+    });
+
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kAlloc,
+        .alloc_type = AllocType::kInterpolators,
+        .alloc_size = 0U,
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kCondExecPred,
+        .address = s_then,
+        .count = 1U,
+        .condition = true,
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kCondExecPredEnd,
+        .address = s_else,
+        .count = 1U,
+        .condition = false,
+    });
+
+    const CompiledShader res = CompileUcodeToMsl4(b.Build(), ShaderType::kPixel);
+    REQUIRE(res.ok);
+    CHECK(res.msl_source.find("if (p0) {") != std::string::npos);
+    CHECK(res.msl_source.find("if (!p0) {") != std::string::npos);
+    CHECK(res.msl_source.find("} else {") == std::string::npos);
+  }
+
+  SECTION("CRIT-09: kExecEnd inside branch emits shader epilogue and loop break/continue lower") {
+    // 1. kExecEnd inside a conditional branch must return early instead of falling through.
+    {
+      UcodeProgramBuilder b;
+      const std::uint32_t s_early = b.AddAluSlot(AluInstruction{
+          .vector_opc = AluVectorOpcode::kMax,
+          .vector_dest = 0U,
+          .vector_write_mask = 0xFU,
+          .export_data = true,
+          .src_reg = {0U, 0U, 0U},
+      });
+      const std::uint32_t s_late = b.AddAluSlot(AluInstruction{
+          .vector_opc = AluVectorOpcode::kAdd,
+          .vector_dest = 0U,
+          .vector_write_mask = 0xFU,
+          .export_data = true,
+          .src_reg = {0U, 0U, 0U},
+      });
+      b.AddCf(ControlFlowInstruction{
+          .opcode = ControlFlowOpcode::kAlloc,
+          .alloc_type = AllocType::kInterpolators,
+          .alloc_size = 0U,
+      });  // CF 0
+      b.AddCf(ControlFlowInstruction{
+          .opcode = ControlFlowOpcode::kCondJmp,
+          .address = 3U,  // skip CF 2 when b[0] == false
+          .bool_addr = 0U,
+          .condition = false,
+      });  // CF 1
+      b.AddCf(ControlFlowInstruction{
+          .opcode = ControlFlowOpcode::kExecEnd,
+          .address = s_early,
+          .count = 1U,
+      });  // CF 2 (inside branch!)
+      b.AddCf(ControlFlowInstruction{
+          .opcode = ControlFlowOpcode::kExecEnd,
+          .address = s_late,
+          .count = 1U,
+      });  // CF 3
+
+      const CompiledShader res = CompileUcodeToMsl4(b.Build(), ShaderType::kPixel);
+      REQUIRE(res.ok);
+      // Must emit two `return out;` statements (one inside the branch + final epilogue).
+      const std::size_t first_ret = res.msl_source.find("return out;");
+      REQUIRE(first_ret != std::string::npos);
+      CHECK(res.msl_source.find("return out;", first_ret + 1U) != std::string::npos);
+    }
+
+    // 2. Loop break (target == loop_end + 1) and continue (target == loop_end).
+    {
+      UcodeProgramBuilder b;
+      const std::uint32_t s_body = b.AddAluSlot(AluInstruction{
+          .vector_opc = AluVectorOpcode::kAdd,
+          .vector_dest = 0U,
+          .vector_write_mask = 0xFU,
+          .src_reg = {0U, 0U, 0U},
+      });
+      const std::uint32_t s_out = b.AddAluSlot(AluInstruction{
+          .vector_opc = AluVectorOpcode::kMax,
+          .vector_dest = 0U,
+          .vector_write_mask = 0xFU,
+          .export_data = true,
+          .src_reg = {0U, 0U, 0U},
+      });
+      b.AddCf(ControlFlowInstruction{
+          .opcode = ControlFlowOpcode::kAlloc,
+          .alloc_type = AllocType::kInterpolators,
+          .alloc_size = 0U,
+      });  // CF 0
+      b.AddCf(ControlFlowInstruction{
+          .opcode = ControlFlowOpcode::kLoopStart,
+          .address = 5U,  // matching kLoopEnd at CF 5
+          .loop_id = 0U,
+      });  // CF 1
+      b.AddCf(ControlFlowInstruction{
+          .opcode = ControlFlowOpcode::kCondJmp,
+          .address = 5U,  // target == loop_end -> continue
+          .bool_addr = 1U,
+          .condition = true,
+      });  // CF 2
+      b.AddCf(ControlFlowInstruction{
+          .opcode = ControlFlowOpcode::kCondJmp,
+          .address = 6U,  // target == loop_end + 1 -> break
+          .bool_addr = 2U,
+          .condition = true,
+      });  // CF 3
+      b.AddCf(ControlFlowInstruction{
+          .opcode = ControlFlowOpcode::kExec,
+          .address = s_body,
+          .count = 1U,
+      });  // CF 4
+      b.AddCf(ControlFlowInstruction{
+          .opcode = ControlFlowOpcode::kLoopEnd,
+          .address = 2U,
+          .loop_id = 0U,
+      });  // CF 5
+      b.AddCf(ControlFlowInstruction{
+          .opcode = ControlFlowOpcode::kExecEnd,
+          .address = s_out,
+          .count = 1U,
+      });  // CF 6
+
+      const CompiledShader res = CompileUcodeToMsl4(b.Build(), ShaderType::kPixel);
+      REQUIRE(res.ok);
+      CHECK(res.warnings.empty());
+      CHECK(res.msl_source.find("continue;") != std::string::npos);
+      CHECK(res.msl_source.find("break;") != std::string::npos);
+    }
+  }
+
+  SECTION("HIGH-03: setp_*_push .w consistency, use_register_lod & partial-channel interpolator") {
+    UcodeProgramBuilder b;
+    // Partial-channel write to r0.xy before reading r0.z -> r0 must STILL be an interpolator!
+    const std::uint32_t s0 = b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMax,
+        .vector_dest = 0U,
+        .vector_write_mask = 0x3U,  // xy only
+        .src_reg = {0U, 0U, 0U},
+        .src_is_const = {true, true, false},
+    });
+    // setp_gt_push reading r0 (including unwritten z/w) -> r1
+    (void)b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kPredSetGtPush,
+        .vector_dest = 1U,
+        .vector_write_mask = 0xFU,
+        .src_reg = {0U, 0U, 0U},
+    });
+    // tfetch2D with use_register_lod = true -> level(tex_reg_lod), NOT tex_reg_lod + src.w!
+    (void)b.AddTFetchSlot(TextureFetchInstruction{
+        .opcode = FetchOpcode::kTextureFetch,
+        .src_reg = 1U,
+        .dst_reg = 2U,
+        .dst_swiz = 0x688U,
+        .const_index = 0U,
+        .dimension = TextureDimension::k2D,
+        .use_register_lod = true,
+    });
+    (void)b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMax,
+        .vector_dest = 0U,
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {2U, 2U, 0U},
+    });
+
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kAlloc,
+        .alloc_type = AllocType::kInterpolators,
+        .alloc_size = 0U,
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExecEnd,
+        .address = s0,
+        .count = 4U,
+        .serialize = 0x10U,  // slot 2 is tfetch
+    });
+
+    const CompiledShader res = CompileUcodeToMsl4(b.Build(), ShaderType::kPixel);
+    REQUIRE(res.ok);
+    CHECK((res.ir_module.metadata.interpolator_mask & 0x1U) != 0U);
+    CHECK(res.msl_source.find("_a.w + 1.0f") != std::string::npos);
+    CHECK(res.msl_source.find("_a.x + 1.0f") == std::string::npos);
+    CHECK(res.msl_source.find("level(tex_reg_lod)") != std::string::npos);
+    CHECK(res.msl_source.find("tex_reg_lod + ") == std::string::npos);
+  }
+}
+
 }  // namespace xello::gpu::ucode

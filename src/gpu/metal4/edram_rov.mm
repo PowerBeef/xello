@@ -400,9 +400,9 @@ void RegisterEdramModeCVar() {
   std::scoped_lock lock(g_edram_mode_cvar_mutex);
   auto& reg = xello::base::CVarRegistry::Instance();
   const bool already_present = reg.Find(k_edram_mode_cvar_name).has_value();
-  auto cvar = reg.Register<std::string>(
-      "gpu", "edram_mode", std::string("auto"),
-      "Two-Tier 10 MiB eDRAM execution mode: auto | tier_a | tier_b");
+  auto cvar =
+      reg.Register<std::string>("gpu", "edram_mode", std::string("auto"),
+                                "Two-Tier 10 MiB eDRAM execution mode: auto | tier_a | tier_b");
   g_cached_edram_mode.store(static_cast<std::uint8_t>(ParseEdramModeOverride(cvar.Get())),
                             std::memory_order_relaxed);
   if (!already_present || !g_edram_mode_cvar_registered.load(std::memory_order_acquire)) {

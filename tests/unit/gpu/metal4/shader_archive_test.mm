@@ -696,4 +696,142 @@ TEST_CASE("Phase 8 Wave 8A: Persistent MTL4Archive harvest, atomic flush, warm r
   ctx.Shutdown();
 }
 
+TEST_CASE("Track 4 hardening: CRIT-01 strict magic allowlist and .xmeta integrity verification",
+          "[gpu][metal4][shader_archive][hardening]") {
+  ScopedShaderCacheCVarReset cvar_guard;
+  ScopedTempDir tmp("xello_crit01_archive");
+
+  // 1. Pre-flight allowlist (deterministic, runs both sandboxed and live):
+  //    Arbitrary binary payloads (0xDEADBEEF, random bytes) MUST be rejected pre-flight as
+  //    kInvalidHeader; only genuine Apple Metal / Mach-O binary headers pass pre-flight.
+  {
+    const auto deadbeef_path = tmp.path / "deadbeef.mtl4archive";
+    {
+      std::vector<std::uint8_t> payload(256U);
+      for (std::size_t i = 0U; i < payload.size(); i += 4U) {
+        payload[i + 0U] = 0xDEU;
+        payload[i + 1U] = 0xADU;
+        payload[i + 2U] = 0xBEU;
+        payload[i + 3U] = 0xEFU;
+      }
+      std::ofstream out(deadbeef_path, std::ios::binary | std::ios::trunc);
+      out.write(reinterpret_cast<const char*>(payload.data()),
+                static_cast<std::streamsize>(payload.size()));
+    }
+    const auto insp_deadbeef = InspectShaderArchiveFile(deadbeef_path);
+    CHECK(insp_deadbeef.status == ShaderArchiveFileStatus::kInvalidHeader);
+
+    const auto mtlb_path = tmp.path / "valid_magic.mtl4archive";
+    {
+      std::vector<std::uint8_t> payload(128U, 0x42U);
+      payload[0] = 'M';
+      payload[1] = 'T';
+      payload[2] = 'L';
+      payload[3] = 'B';
+      std::ofstream out(mtlb_path, std::ios::binary | std::ios::trunc);
+      out.write(reinterpret_cast<const char*>(payload.data()),
+                static_cast<std::streamsize>(payload.size()));
+    }
+    const auto insp_mtlb = InspectShaderArchiveFile(mtlb_path);
+    CHECK(insp_mtlb.status == ShaderArchiveFileStatus::kValidCandidate);
+  }
+
+  // 2. Live GPU .xmeta sidecar SHA-256 / GPU-family / macOS-build tampering verification:
+  if (!RequireLiveMetal4Device()) {
+    SKIP("Metal GPU device unavailable in sandboxed environment.");
+  }
+
+  Metal4Context ctx;
+  REQUIRE(ctx.Initialize(nullptr));
+  constexpr std::uint32_t k_title_id = 0x54524B34U;
+  const std::string_view family_tag = DetectRuntimeGpuFamilyTag();
+  const std::filesystem::path archive_path =
+      BuildShaderArchivePath(tmp.path, k_title_id, family_tag);
+  const std::filesystem::path meta_path = BuildShaderArchiveMetaPath(archive_path);
+
+  const auto vs_ucode = BuildVariantVertexShaderUcode(11);
+  const auto ps_ucode = BuildVariantPixelShaderUcode(11);
+
+  auto build_fresh_archive = [&]() {
+    PipelineCache cache;
+    REQUIRE(cache.Initialize(&ctx));
+    REQUIRE(cache.OpenTitleArchive(k_title_id, tmp.path));
+    const auto vs = cache.GetOrCompileShader(vs_ucode, ShaderType::kVertex);
+    const auto ps = cache.GetOrCompileShader(ps_ucode, ShaderType::kPixel);
+    REQUIRE(vs.ok);
+    REQUIRE(ps.ok);
+    RenderPipelineKey key{};
+    key.vs_hash = vs.ucode_hash;
+    key.ps_hash = ps.ucode_hash;
+    REQUIRE(cache.GetOrCreateRenderPipeline(key).ok);
+    cache.WaitForPendingSpecializations();
+    REQUIRE(cache.FlushTitleArchiveSync());
+    cache.Shutdown();
+    REQUIRE(std::filesystem::is_regular_file(archive_path));
+    REQUIRE(std::filesystem::is_regular_file(meta_path));
+  };
+
+  // 2A. Flip a byte inside the valid MTLB body -> .xmeta SHA-256 mismatch quarantines cleanly.
+  build_fresh_archive();
+  {
+    std::fstream f(archive_path, std::ios::binary | std::ios::in | std::ios::out);
+    REQUIRE(f.is_open());
+    f.seekg(64);
+    char byte = 0;
+    REQUIRE(f.read(&byte, 1));
+    byte = static_cast<char>(byte ^ 0x5AU);
+    f.seekp(64);
+    f.write(&byte, 1);
+  }
+  {
+    PipelineCache tampered;
+    REQUIRE(tampered.Initialize(&ctx));
+    REQUIRE(tampered.OpenTitleArchive(k_title_id, tmp.path));
+    CHECK_FALSE(tampered.HasLoadedArchive());
+    CHECK_FALSE(std::filesystem::exists(archive_path));
+    CHECK_FALSE(std::filesystem::exists(meta_path));
+    CHECK(tampered.Stats().archive_corrupt_recoveries == 1U);
+    tampered.Shutdown();
+  }
+
+  // 2B. Corrupt macos_build inside .xmeta -> OS-upgrade ABI mismatch quarantines cleanly.
+  build_fresh_archive();
+  {
+    std::ifstream in(meta_path);
+    std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    const std::size_t pos = content.find("macos_build=");
+    REQUIRE(pos != std::string::npos);
+    content.replace(pos, std::string::npos, "macos_build=00A000\n");
+    std::ofstream out(meta_path, std::ios::binary | std::ios::trunc);
+    out << content;
+  }
+  {
+    PipelineCache os_mismatch;
+    REQUIRE(os_mismatch.Initialize(&ctx));
+    REQUIRE(os_mismatch.OpenTitleArchive(k_title_id, tmp.path));
+    CHECK_FALSE(os_mismatch.HasLoadedArchive());
+    CHECK_FALSE(std::filesystem::exists(archive_path));
+    CHECK(os_mismatch.Stats().archive_corrupt_recoveries == 1U);
+    os_mismatch.Shutdown();
+  }
+
+  // 2C. Missing .xmeta sidecar quarantines cleanly.
+  build_fresh_archive();
+  {
+    std::error_code ec;
+    REQUIRE(std::filesystem::remove(meta_path, ec));
+  }
+  {
+    PipelineCache missing_meta;
+    REQUIRE(missing_meta.Initialize(&ctx));
+    REQUIRE(missing_meta.OpenTitleArchive(k_title_id, tmp.path));
+    CHECK_FALSE(missing_meta.HasLoadedArchive());
+    CHECK_FALSE(std::filesystem::exists(archive_path));
+    CHECK(missing_meta.Stats().archive_corrupt_recoveries == 1U);
+    missing_meta.Shutdown();
+  }
+
+  ctx.Shutdown();
+}
+
 }  // namespace xello::gpu::metal4

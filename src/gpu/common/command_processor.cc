@@ -1215,12 +1215,12 @@ void CommandProcessor::ExecuteWaitRegMem(std::span<const std::uint32_t> payload)
     }
 
     if (timeout_ms > 0U && std::chrono::steady_clock::now() >= deadline) {
-      XELLO_LOG_WARN(
-          xello::base::LogCategory::kGpu,
-          "CommandProcessor: PM4_WAIT_REG_MEM timed out after {} ms ({} 0x{:08X}, "
-          "observed=0x{:08X}, mask=0x{:08X}, ref=0x{:08X}, func={}, flushed_gpu={})",
-          timeout_ms, poll_memory ? "phys" : "reg", poll_memory ? poll_phys_addr : poll_reg,
-          last_value, mask, reference, static_cast<std::uint32_t>(func), flushed_pending_gpu_work);
+      XELLO_LOG_WARN(xello::base::LogCategory::kGpu,
+                     "CommandProcessor: PM4_WAIT_REG_MEM timed out after {} ms ({} 0x{:08X}, "
+                     "observed=0x{:08X}, mask=0x{:08X}, ref=0x{:08X}, func={}, flushed_gpu={})",
+                     timeout_ms, poll_memory ? "phys" : "reg",
+                     poll_memory ? poll_phys_addr : poll_reg, last_value, mask, reference,
+                     static_cast<std::uint32_t>(func), flushed_pending_gpu_work);
       return;
     }
 

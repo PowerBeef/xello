@@ -421,6 +421,7 @@ constexpr OrdinalSeed xam_ordinals[] = {
     {0x01EAU, "XamAlloc", ExportType::kFunction},
     {0x01ECU, "XamFree", ExportType::kFunction},
     {0x01F7U, "XMsgStartIORequest", ExportType::kFunction},
+    {0x01F8U, "XMsgStartIORequestEx", ExportType::kFunction},
     {0x01FBU, "XamGetOverlappedResult", ExportType::kFunction},
 
     // Users, Profiles & Settings

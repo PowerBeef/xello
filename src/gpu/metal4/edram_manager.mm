@@ -2385,9 +2385,8 @@ bool EdramManager::ResolveDepthToGuestRam(const EdramDepthTransferRequest& reque
     [comp_enc setComputePipelineState:impl_->depth_resolve_buf_pso];
     [comp_enc dispatchThreads:MTLSizeMake(request.rect_width, request.rect_height, 1)
         threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
-    impl_->depth_staging_last_used_fence =
-        std::max(impl_->depth_staging_last_used_fence,
-                 impl_->context->LastSubmittedFenceValue() + 1U);
+    impl_->depth_staging_last_used_fence = std::max(impl_->depth_staging_last_used_fence,
+                                                    impl_->context->LastSubmittedFenceValue() + 1U);
   } else {
     // 2x / 4x MSAA depth path: read texture2d_ms<float> + X32_Stencil8 view via MTLTextureViewPool.
     if (barrier_tracker != nullptr) {
@@ -2579,9 +2578,8 @@ bool EdramManager::UploadDepthFromGuestRam(const EdramDepthTransferRequest& requ
   if (barrier_tracker != nullptr) {
     barrier_tracker->RecordWrite(ResourceDomain::kRenderTarget, GpuStage::kBlit);
   }
-  impl_->depth_staging_last_used_fence =
-      std::max(impl_->depth_staging_last_used_fence,
-               impl_->context->LastSubmittedFenceValue() + 1U);
+  impl_->depth_staging_last_used_fence = std::max(impl_->depth_staging_last_used_fence,
+                                                  impl_->context->LastSubmittedFenceValue() + 1U);
   [comp_enc endEncoding];
   if (barrier_tracker != nullptr) {
     barrier_tracker->EndEncoder();

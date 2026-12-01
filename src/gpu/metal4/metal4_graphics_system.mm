@@ -1138,11 +1138,10 @@ struct Metal4GraphicsSystem::Impl {
     // Tier-B transitions) never destroy framebuffer or Z-buffer contents. Opt into zero-RAM
     // MTLStorageModeMemoryless only when readback capture is explicitly disabled AND this is a
     // fresh untextured single-pass clear with no persistent depth surface.
-    const bool allow_transient_memoryless = !config.enable_readback_capture &&
-                                            config.edram_config.prefer_memoryless_transient &&
-                                            !frame_cleared_color && !frame_cleared_depth &&
-                                            ((active_vs_texture_mask | active_ps_texture_mask) == 0U) &&
-                                            !depth_active;
+    const bool allow_transient_memoryless =
+        !config.enable_readback_capture && config.edram_config.prefer_memoryless_transient &&
+        !frame_cleared_color && !frame_cleared_depth &&
+        ((active_vs_texture_mask | active_ps_texture_mask) == 0U) && !depth_active;
 
     EdramRenderPassRequest pass_req{};
     pass_req.width = rt_width;
@@ -2645,8 +2644,7 @@ void Metal4GraphicsSystem::OnDraw(const DrawCallInfo& info) {
         barrierAfterEncoderStages:ToMtlStages(prod_stages)
               beforeEncoderStages:(MTLStageVertex | MTLStageFragment | MTLStageObject |
                                    MTLStageMesh)
-                visibilityOptions:(MTL4VisibilityOptionDevice |
-                                   MTL4VisibilityOptionResourceAlias)];
+                visibilityOptions:(MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias)];
     if (impl_->active_vs_memexport_info.requires_device_alias_barrier ||
         impl_->active_ps_memexport_info.requires_device_alias_barrier) {
       const BarrierRecord prod = impl_->barrier_tracker.PlanProducerBarrier(

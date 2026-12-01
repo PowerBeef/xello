@@ -2406,8 +2406,9 @@ void EmitBlock(const ShaderBlock& block, EmitterContext& ctx, std::ostringstream
         const bool predicated = ex.pred_select == AluPredicateSelect::kEqual ||
                                 ex.pred_select == AluPredicateSelect::kNotEqual;
         const std::string pred_expr =
-            (snapshot_p0_slot.has_value() && *snapshot_p0_slot == ex.slot_index) ? snapshot_p0_var
-                                                                                 : std::string("p0");
+            (snapshot_p0_slot.has_value() && *snapshot_p0_slot == ex.slot_index)
+                ? snapshot_p0_var
+                : std::string("p0");
         std::uint32_t inner = indent;
         if (predicated) {
           out << pad << std::format("if ({}{}) {{\n", ex.pred_condition ? "" : "!", pred_expr);

@@ -558,3 +558,104 @@ TEST_CASE("CRIT-10, HIGH-04, HIGH-06 & HIGH-07: Timestamp tick, VirtualMemory, P
   fx.ks.FreeKernelMemory(valid_ptr);
   fx.ks.FreeKernelMemory(valid_ptr);  // Safe double-free ignored.
 }
+
+TEST_CASE("XMsgStartIORequest(Ex) arg-2 ABI and overlapped shadow-page bounds",
+          "[kernel][hardening]") {
+  KernelHardeningFixture fx;
+
+  const auto* xmsg_503 = fx.ks.export_resolver().FindExport("xam.xex", 0x01F7U);
+  REQUIRE(xmsg_503 != nullptr);
+  REQUIRE(xmsg_503->implemented);
+  REQUIRE(xmsg_503->hle_id != 0U);
+  const auto* xmsg_504 = fx.ks.export_resolver().FindExport("xam.xex", 0x01F8U);
+  REQUIRE(xmsg_504 != nullptr);
+  REQUIRE(xmsg_504->implemented);
+  REQUIRE(xmsg_504->hle_id != 0U);
+  CHECK(xmsg_504->name == "XMsgStartIORequestEx");
+  const auto* ov_res_exp = fx.ks.export_resolver().FindExport("xam.xex", 0x01FBU);
+  REQUIRE(ov_res_exp != nullptr);
+  REQUIRE(ov_res_exp->implemented);
+  REQUIRE(ov_res_exp->hle_id != 0U);
+
+  const auto dispatch = [&](const ExportEntry* entry, xello::cpu::ppc::PPCContext& ctx) {
+    fx.ks.hle_dispatcher().DispatchExternCall(
+        &ctx, HleThunkDispatcher::hle_extern_id_base | static_cast<std::uint64_t>(entry->hle_id));
+    return ctx.r[3];
+  };
+
+  // 1. Synchronous RE5 call shape: overlapped_ptr = 0 (arg 2), buffer_len = 0x18 (arg 4).
+  //    Must NOT treat arg 4 (0x18) as an overlapped pointer (which previously caused host SIGBUS).
+  const std::uint32_t payload_buf = fx.scratch + 0x100U;
+  auto ctx = fx.MakeCtx({0x000000FEU, 0x00020001U, 0U, payload_buf, 0x18U});
+  CHECK(dispatch(xmsg_503, ctx) == xam::x_error_success);
+
+  // 2. Async call via XMsgStartIORequest: arg 2 is valid mapped GuestXamOverlapped, arg 4 is 0x18.
+  const std::uint32_t ov_ptr = fx.scratch + 0x200U;
+  xam::GuestXamOverlapped init_ov{};
+  init_ov.result = x_status_pending;
+  init_ov.length = 0xDEADBEEFU;
+  init_ov.extended_error = 0xCAFEBABEU;
+  fx.mem.CopyToGuest(ov_ptr, &init_ov, sizeof(init_ov));
+
+  ctx = fx.MakeCtx({0x000000FEU, 0x00020001U, ov_ptr, payload_buf, 0x18U});
+  CHECK(dispatch(xmsg_503, ctx) == xam::x_error_io_pending);
+
+  xam::GuestXamOverlapped done_ov{};
+  fx.mem.CopyFromGuest(&done_ov, ov_ptr, sizeof(done_ov));
+  CHECK(done_ov.result.Value() == xam::x_error_success);
+  CHECK(done_ov.length.Value() == 0U);
+  CHECK(done_ov.extended_error.Value() == 0U);
+
+  // 3. Async call via XMsgStartIORequestEx (ordinal 0x01F8 / 504) with optional 6th arg.
+  fx.mem.CopyToGuest(ov_ptr, &init_ov, sizeof(init_ov));
+  ctx = fx.MakeCtx({0x000000FEU, 0x00020002U, ov_ptr, payload_buf, 0x18U, fx.scratch + 0x300U});
+  CHECK(dispatch(xmsg_504, ctx) == xam::x_error_io_pending);
+  fx.mem.CopyFromGuest(&done_ov, ov_ptr, sizeof(done_ov));
+  CHECK(done_ov.result.Value() == xam::x_error_success);
+
+  // 4. Unmapped guest pointer (0x00000018) safely rejected by XMsgStartIORequest,
+  //    CompleteOverlapped, and XamGetOverlappedResult without host SIGBUS.
+  ctx = fx.MakeCtx({0x000000FEU, 0x00020001U, 0x00000018U, payload_buf, 0x18U});
+  CHECK(dispatch(xmsg_503, ctx) == xam::x_error_invalid_parameter);
+
+  xam::CompleteOverlapped(fx.ks, 0x00000018U, xam::x_error_success, 0U, 0U);
+
+  ctx = fx.MakeCtx({0x00000018U, fx.scratch + 0x240U, 0U});
+  CHECK(dispatch(ov_res_exp, ctx) == xam::x_error_invalid_parameter);
+
+  // Valid overlapped_ptr with unmapped out_length_ptr (0x00000018) must also fail cleanly.
+  ctx = fx.MakeCtx({ov_ptr, 0x00000018U, 0U});
+  CHECK(dispatch(ov_res_exp, ctx) == xam::x_error_invalid_parameter);
+
+  // 5. Read-only guest page must be readable by XamGetOverlappedResult but rejected for writes
+  //    by CompleteOverlapped / XMsgStartIORequest.
+  const std::uint32_t ro_page =
+      fx.mem.AllocateVirtual(0x1000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
+  REQUIRE(ro_page != 0U);
+  xam::GuestXamOverlapped ro_ov{};
+  ro_ov.result = xam::x_error_success;
+  ro_ov.length = 42U;
+  fx.mem.CopyToGuest(ro_page, &ro_ov, sizeof(ro_ov));
+  REQUIRE(fx.mem.Protect(ro_page, 0x1000U, xello::memory::PageAccess::kReadOnly));
+
+  xam::CompleteOverlapped(fx.ks, ro_page, xam::x_error_cancelled, 0x1234U, 99U);
+  xam::GuestXamOverlapped ro_after{};
+  fx.mem.CopyFromGuest(&ro_after, ro_page, sizeof(ro_after));
+  CHECK(ro_after.result.Value() == xam::x_error_success);
+  CHECK(ro_after.length.Value() == 42U);
+
+  const std::uint32_t out_len_ptr = fx.scratch + 0x260U;
+  fx.mem.Write<std::uint32_t>(out_len_ptr, 0U);
+  ctx = fx.MakeCtx({ro_page, out_len_ptr, 0U});
+  CHECK(dispatch(ov_res_exp, ctx) == xam::x_error_success);
+  CHECK(fx.mem.Read<std::uint32_t>(out_len_ptr) == 42U);
+
+  // 6. Struct straddling the end of a single 4 KiB mapped page into an unmapped next page.
+  const std::uint32_t straddle_ptr = ro_page + 0x1000U - 8U;
+  if (!fx.mem.shadow_page_table().LoadAddress(ro_page + 0x1000U).IsReadable()) {
+    ctx = fx.MakeCtx({straddle_ptr, out_len_ptr, 0U});
+    CHECK(dispatch(ov_res_exp, ctx) == xam::x_error_invalid_parameter);
+    xam::CompleteOverlapped(fx.ks, straddle_ptr, xam::x_error_success, 0U, 0U);
+  }
+  REQUIRE(fx.mem.Deallocate(ro_page));
+}

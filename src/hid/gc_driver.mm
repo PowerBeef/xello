@@ -15,6 +15,8 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -553,8 +555,8 @@ class HapticMotorChannel {
 
 // Unique queue-specific keys used with dispatch_queue_set_specific / dispatch_get_specific
 // (context value = Impl*) to avoid self-deadlock when Shutdown() is invoked from a callback.
-const char kHandlerQueueSpecificKey = 0;
-const char kHapticsQueueSpecificKey = 0;
+const char k_handler_queue_specific_key = 0;
+const char k_haptics_queue_specific_key = 0;
 
 struct ControllerHapticsBundle {
   mutable std::mutex mutex;
@@ -1017,7 +1019,17 @@ struct GCInputDriver::Impl : public std::enable_shared_from_this<GCInputDriver::
 
 GCInputDriver::GCInputDriver(GCDriverConfig config) : impl_(std::make_shared<Impl>(config)) {}
 
-GCInputDriver::~GCInputDriver() { Shutdown(); }
+GCInputDriver::~GCInputDriver() {
+  try {
+    Shutdown();
+  } catch (const std::exception& err) {
+    (void)std::fputs("GCInputDriver::~GCInputDriver suppressed exception: ", stderr);
+    (void)std::fputs(err.what(), stderr);
+    (void)std::fputc('\n', stderr);
+  } catch (...) {
+    (void)std::fputs("GCInputDriver::~GCInputDriver suppressed unknown exception\n", stderr);
+  }
+}
 
 GuideButtonAction GCInputDriver::MapRawInAppHomeAction(std::int64_t raw_action) noexcept {
   if (raw_action == static_cast<std::int64_t>(GCControllerHomeButtonSettingInAppActionDefault)) {
@@ -1139,12 +1151,12 @@ bool GCInputDriver::Initialize() {
     dispatch_queue_attr_t input_attr = dispatch_queue_attr_make_with_qos_class(
         DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
     dispatch_queue_t handler_q = dispatch_queue_create("com.xello.hid.gamecontroller", input_attr);
-    dispatch_queue_set_specific(handler_q, &kHandlerQueueSpecificKey, impl_.get(), nullptr);
+    dispatch_queue_set_specific(handler_q, &k_handler_queue_specific_key, impl_.get(), nullptr);
 
     dispatch_queue_attr_t haptics_attr =
         dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
     dispatch_queue_t haptics_q = dispatch_queue_create("com.xello.hid.haptics", haptics_attr);
-    dispatch_queue_set_specific(haptics_q, &kHapticsQueueSpecificKey, impl_.get(), nullptr);
+    dispatch_queue_set_specific(haptics_q, &k_haptics_queue_specific_key, impl_.get(), nullptr);
 
     NSOperationQueue* notif_q = [[NSOperationQueue alloc] init];
     notif_q.maxConcurrentOperationCount = 1;
@@ -1320,11 +1332,11 @@ void GCInputDriver::Shutdown() {
 
     // Drain any in-flight blocks on handler and haptics queues before releasing them, skipping
     // dispatch_sync if Shutdown() is already executing on that queue (prevents self-deadlock).
-    if (handler_q != nil && dispatch_get_specific(&kHandlerQueueSpecificKey) != impl_.get()) {
+    if (handler_q != nil && dispatch_get_specific(&k_handler_queue_specific_key) != impl_.get()) {
       dispatch_sync(handler_q, ^{
                     });
     }
-    if (haptics_q != nil && dispatch_get_specific(&kHapticsQueueSpecificKey) != impl_.get()) {
+    if (haptics_q != nil && dispatch_get_specific(&k_haptics_queue_specific_key) != impl_.get()) {
       dispatch_sync(haptics_q, ^{
                     });
     }
@@ -1811,7 +1823,7 @@ bool GCInputDriver::UpdateSyntheticSnapshotForTesting(std::uint32_t user_index,
       std::scoped_lock lock(impl_->mutex);
       handler_q = impl_->handler_queue;
     }
-    if (handler_q != nil && dispatch_get_specific(&kHandlerQueueSpecificKey) != impl_.get()) {
+    if (handler_q != nil && dispatch_get_specific(&k_handler_queue_specific_key) != impl_.get()) {
       dispatch_sync(handler_q, ^{
                     });
     }
@@ -1839,7 +1851,7 @@ bool GCInputDriver::DispatchGuideButtonOnHandlerQueueForTesting(std::uint32_t us
   if (handler_q == nil) {
     return false;
   }
-  if (dispatch_get_specific(&kHandlerQueueSpecificKey) == impl_.get()) {
+  if (dispatch_get_specific(&k_handler_queue_specific_key) == impl_.get()) {
     impl_->HandleGuideButtonEdge(user_index, pressed);
     return true;
   }
@@ -1903,7 +1915,7 @@ bool GCInputDriver::ExerciseNotificationLifecycleForTesting() {
       [home_btn setValue:1.0f];
       [home_btn setValue:0.0f];
     }
-    if (handler_q != nil && dispatch_get_specific(&kHandlerQueueSpecificKey) != impl_.get()) {
+    if (handler_q != nil && dispatch_get_specific(&k_handler_queue_specific_key) != impl_.get()) {
       dispatch_sync(handler_q, run_handlers);
     } else {
       run_handlers();
@@ -1915,7 +1927,7 @@ bool GCInputDriver::ExerciseNotificationLifecycleForTesting() {
     if (notif_q != nil && [NSOperationQueue currentQueue] != notif_q) {
       [notif_q waitUntilAllOperationsAreFinished];
     }
-    if (handler_q != nil && dispatch_get_specific(&kHandlerQueueSpecificKey) != impl_.get()) {
+    if (handler_q != nil && dispatch_get_specific(&k_handler_queue_specific_key) != impl_.get()) {
       dispatch_sync(handler_q, ^{
                     });
     }
@@ -1967,7 +1979,7 @@ bool GCInputDriver::TriggerSyntheticHapticsResetForTesting(std::uint32_t user_in
     std::scoped_lock lock(impl_->mutex);
     haptics_q = impl_->haptics_queue;
   }
-  if (haptics_q != nil && dispatch_get_specific(&kHapticsQueueSpecificKey) != impl_.get()) {
+  if (haptics_q != nil && dispatch_get_specific(&k_haptics_queue_specific_key) != impl_.get()) {
     dispatch_sync(haptics_q, ^{
                   });
   }
@@ -2002,7 +2014,7 @@ GCInputDriver::SyntheticHapticsMetrics GCInputDriver::QuerySyntheticHapticsMetri
     std::scoped_lock lock(impl_->mutex);
     haptics_q = impl_->haptics_queue;
   }
-  if (haptics_q != nil && dispatch_get_specific(&kHapticsQueueSpecificKey) != impl_.get()) {
+  if (haptics_q != nil && dispatch_get_specific(&k_haptics_queue_specific_key) != impl_.get()) {
     dispatch_sync(haptics_q, ^{
                   });
   }

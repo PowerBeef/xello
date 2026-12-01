@@ -532,11 +532,50 @@ void XamShowDirtyDiscErrorUI_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 // Overlapped Result, Memory, ExecutionId, Locale/Language, Loader & Tasks
 // ============================================================================
 
-// Ordinal 0x01F7 (503): XMsgStartIORequest(app, message, buffer_ptr, buffer_len, overlapped_ptr)
+[[nodiscard]] bool IsGuestRangeAccessible(const memory::Memory& memory, std::uint32_t guest_addr,
+                                          std::size_t byte_size, bool require_write) noexcept {
+  if (!memory.IsInitialized() || guest_addr == 0U || byte_size == 0U) {
+    return false;
+  }
+  const std::uint64_t end =
+      static_cast<std::uint64_t>(guest_addr) + static_cast<std::uint64_t>(byte_size);
+  if (end > 0x100000000ULL) {
+    return false;
+  }
+  constexpr std::uint64_t guest_page_size = 0x1000ULL;
+  constexpr std::uint64_t guest_page_mask = ~(guest_page_size - 1ULL);
+  const std::uint64_t first_page = static_cast<std::uint64_t>(guest_addr) & guest_page_mask;
+  const std::uint64_t last_page = (end - 1ULL) & guest_page_mask;
+  const auto& spt = memory.shadow_page_table();
+  for (std::uint64_t page = first_page; page <= last_page; page += guest_page_size) {
+    const auto entry = spt.LoadAddress(static_cast<std::uint32_t>(page));
+    if (!entry.IsReadable()) {
+      return false;
+    }
+    if (require_write && !entry.IsWritable()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Ordinal 0x01F7 (503):
+//   XMsgStartIORequest(app_id, message, overlapped_ptr, buffer_ptr, buffer_len)
+// Ordinal 0x01F8 (504):
+//   XMsgStartIORequestEx(app_id, message, overlapped_ptr, buffer_ptr, buffer_len, unknown_ptr)
 void XMsgStartIORequest_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
-  const std::uint32_t overlapped_ptr = ArgGuestAddr(ctx, 4U);
+  const std::uint32_t overlapped_ptr = ArgGuestAddr(ctx, 2U);
   if (overlapped_ptr != 0U) {
-    CompleteOverlapped(ks, overlapped_ptr, x_error_success, 0U);
+    if (ks.memory() == nullptr ||
+        !IsGuestRangeAccessible(*ks.memory(), overlapped_ptr, sizeof(GuestXamOverlapped),
+                                /*require_write=*/true)) {
+      XELLO_LOG_WARN(base::LogCategory::kKernel,
+                     "XMsgStartIORequest: unmapped or read-only overlapped_ptr 0x{:08X}",
+                     overlapped_ptr);
+      ReturnU32(ctx, x_error_invalid_parameter);
+      return;
+    }
+    CompleteOverlapped(ks, overlapped_ptr, x_error_success, 0U, 0U);
     ReturnU32(ctx, x_error_io_pending);
     return;
   }
@@ -549,7 +588,9 @@ void XamGetOverlappedResult_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t out_length_ptr = ArgGuestAddr(ctx, 1U);
   const bool wait = (ArgU32(ctx, 2U) != 0U);
 
-  if (overlapped_ptr == 0U || ks.memory() == nullptr || !ks.memory()->IsInitialized()) {
+  if (overlapped_ptr == 0U || ks.memory() == nullptr ||
+      !IsGuestRangeAccessible(*ks.memory(), overlapped_ptr, sizeof(GuestXamOverlapped),
+                              /*require_write=*/false)) {
     ReturnU32(ctx, x_error_invalid_parameter);
     return;
   }
@@ -567,6 +608,11 @@ void XamGetOverlappedResult_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     if (event_handle != 0U && event_handle != x_invalid_handle_value) {
       if (ObjectRef<XEvent> ev = ks.object_table().LookupObject<XEvent>(event_handle); ev) {
         (void)ev->Wait(std::nullopt, false);
+        if (!IsGuestRangeAccessible(*ks.memory(), overlapped_ptr, sizeof(GuestXamOverlapped),
+                                    /*require_write=*/false)) {
+          ReturnU32(ctx, x_error_invalid_parameter);
+          return;
+        }
         ks.memory()->CopyFromGuest(&ov, overlapped_ptr, sizeof(ov));
         res = ov.result.Value();
       }
@@ -578,6 +624,11 @@ void XamGetOverlappedResult_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   }
 
   if (out_length_ptr != 0U) {
+    if (!IsGuestRangeAccessible(*ks.memory(), out_length_ptr, sizeof(std::uint32_t),
+                                /*require_write=*/true)) {
+      ReturnU32(ctx, x_error_invalid_parameter);
+      return;
+    }
     ks.memory()->Write<std::uint32_t>(out_length_ptr, ov.length.Value());
   }
   ReturnU32(ctx, res);
@@ -588,6 +639,11 @@ void XGetOverlappedExtendedError_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx
   const std::uint32_t overlapped_ptr = ArgGuestAddr(ctx, 0U);
   if (overlapped_ptr == 0U || ks.memory() == nullptr || !ks.memory()->IsInitialized()) {
     ReturnU32(ctx, x_error_success);
+    return;
+  }
+  if (!IsGuestRangeAccessible(*ks.memory(), overlapped_ptr, sizeof(GuestXamOverlapped),
+                              /*require_write=*/false)) {
+    ReturnU32(ctx, x_error_invalid_parameter);
     return;
   }
   GuestXamOverlapped ov{};
@@ -1021,6 +1077,13 @@ void CompleteOverlapped(KernelState& ks, std::uint32_t overlapped_guest_ptr, std
   if (overlapped_guest_ptr == 0U || ks.memory() == nullptr || !ks.memory()->IsInitialized()) {
     return;
   }
+  if (!IsGuestRangeAccessible(*ks.memory(), overlapped_guest_ptr, sizeof(GuestXamOverlapped),
+                              /*require_write=*/true)) {
+    XELLO_LOG_WARN(base::LogCategory::kKernel,
+                   "CompleteOverlapped: ignoring unmapped or read-only guest ptr 0x{:08X}",
+                   overlapped_guest_ptr);
+    return;
+  }
 
   GuestXamOverlapped ov{};
   ks.memory()->CopyFromGuest(&ov, overlapped_guest_ptr, sizeof(ov));
@@ -1126,6 +1189,7 @@ std::size_t RegisterXamMiscExports(KernelState& ks) {
   detail::RegisterHleOrdinal(ks, lib, 0x01EAU, "XamAlloc", &XamAlloc_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x01ECU, "XamFree", &XamFree_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x01F7U, "XMsgStartIORequest", &XMsgStartIORequest_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x01F8U, "XMsgStartIORequestEx", &XMsgStartIORequest_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x01FBU, "XamGetOverlappedResult",
                              &XamGetOverlappedResult_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x0280U, "XamGetExecutionId", &XamGetExecutionId_Shim);
@@ -1163,7 +1227,7 @@ std::size_t RegisterXamMiscExports(KernelState& ks) {
   detail::RegisterHleOrdinal(ks, lib, 0x043BU, "XGetOverlappedResult",
                              &XamGetOverlappedResult_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x04A9U, "XamGetLocale", &XamGetLocale_Shim);
-  return 41U;
+  return 42U;
 }
 
 std::size_t RegisterXamExports(KernelState& ks, const XamConfig& config) {

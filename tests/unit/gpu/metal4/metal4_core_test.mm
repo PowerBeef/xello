@@ -10,6 +10,7 @@
 #include "xello/gpu/metal4/metal4_context.h"
 #include "xello/gpu/metal4/metal4_graphics_system.h"
 #include "xello/gpu/metal4/pipeline_cache.h"
+#include "xello/gpu/metal4/texture_cache.h"
 #include "xello/gpu/ucode/msl4_emitter.h"
 #include "xello/gpu/ucode/ucode.h"
 #include "xello/gpu/ucode/ucode_decoder.h"
@@ -850,10 +851,9 @@ TEST_CASE("PipelineCache MTL4Compiler cold unspecialized PSO < 8 ms & async spec
   const char* mtl_sv = std::getenv("MTL_SHADER_VALIDATION");
   const char* mtl_cap = std::getenv("METAL_CAPTURE_ENABLED");
   const char* skip_kpis = std::getenv("XELLO_SKIP_TIMING_KPIS");
-  const bool mtl_instrumented = (mtl_dbg != nullptr && mtl_dbg[0] == '1') ||
-                                (mtl_sv != nullptr && mtl_sv[0] == '1') ||
-                                (mtl_cap != nullptr && mtl_cap[0] == '1') ||
-                                (skip_kpis != nullptr && skip_kpis[0] == '1');
+  const bool mtl_instrumented =
+      (mtl_dbg != nullptr && mtl_dbg[0] == '1') || (mtl_sv != nullptr && mtl_sv[0] == '1') ||
+      (mtl_cap != nullptr && mtl_cap[0] == '1') || (skip_kpis != nullptr && skip_kpis[0] == '1');
   INFO("Measured cold unspecialized PSO median = "
        << stats.median_cold_pso_ms << " ms (p95 = " << stats.p95_cold_pso_ms
        << " ms, instrumented=" << mtl_instrumented << ")");
@@ -1722,4 +1722,199 @@ vertex void custom_void_vs(uint vid [[vertex_id]]) { (void)vid; }
 
     gpu.Shutdown();
   }
+}
+
+TEST_CASE("Track 4 hardening: CRIT-03 BarrierTracker per-stage and alias hazard preservation",
+          "[gpu][metal4][hardening]") {
+  Metal4BarrierTracker tracker;
+  tracker.BeginCommandBuffer();
+
+  // Compute encoder writes guest RAM (e.g., tile resolve or texture untile).
+  tracker.BeginEncoder(EncoderDomain::kCompute);
+  tracker.RecordWrite(ResourceDomain::kGuestRam, GpuStage::kDispatch, /*resource_aliased=*/false);
+  tracker.EndEncoder();
+
+  // Render encoder: satisfying kVertex (non-aliased) MUST NOT wipe kFragment or aliased reads!
+  tracker.BeginEncoder(EncoderDomain::kRender);
+  const BarrierRecord b_vtx =
+      tracker.PlanReadBarrier(ResourceDomain::kGuestRam, GpuStage::kVertex, false);
+  CHECK(b_vtx.kind == BarrierKind::kConsumerQueue);
+  CHECK(b_vtx.after_stages == GpuStage::kDispatch);
+  CHECK(b_vtx.before_stages == GpuStage::kVertex);
+  CHECK(b_vtx.visibility == BarrierVisibility::kDevice);
+
+  // Duplicate kVertex non-aliased read is elided.
+  const BarrierRecord b_vtx_dup =
+      tracker.PlanReadBarrier(ResourceDomain::kGuestRam, GpuStage::kVertex, false);
+  CHECK(b_vtx_dup.IsNoOp());
+
+  // kFragment still requires a queue consumer barrier!
+  const BarrierRecord b_frag =
+      tracker.PlanReadBarrier(ResourceDomain::kGuestRam, GpuStage::kFragment, false);
+  CHECK(b_frag.kind == BarrierKind::kConsumerQueue);
+  CHECK(b_frag.before_stages == GpuStage::kFragment);
+
+  // An aliased read by kVertex MUST still emit a ResourceAlias flush!
+  const BarrierRecord b_vtx_alias =
+      tracker.PlanReadBarrier(ResourceDomain::kGuestRam, GpuStage::kVertex, true);
+  CHECK(b_vtx_alias.kind == BarrierKind::kConsumerQueue);
+  CHECK(HasVisibility(b_vtx_alias.visibility, BarrierVisibility::kResourceAlias));
+
+  // Repeat aliased read by kVertex is now elided.
+  CHECK(tracker.PlanReadBarrier(ResourceDomain::kGuestRam, GpuStage::kVertex, true).IsNoOp());
+
+  // Intra-pass write on top of earlier queue write: PlanReadBarriers returns BOTH barriers!
+  tracker.RecordWrite(ResourceDomain::kGuestRam, GpuStage::kVertex, /*resource_aliased=*/true);
+  std::array<BarrierRecord, 2U> dual{};
+  const std::size_t dual_count =
+      tracker.PlanReadBarriers(ResourceDomain::kGuestRam, GpuStage::kMesh, false, dual);
+  REQUIRE(dual_count == 2U);
+  CHECK(dual[0].kind == BarrierKind::kConsumerQueue);
+  CHECK(dual[1].kind == BarrierKind::kIntraPass);
+  CHECK(dual[1].after_stages == GpuStage::kVertex);
+  CHECK(dual[1].before_stages == GpuStage::kMesh);
+
+  // PlanProducerBarrier records downstream queue satisfaction for a domain written in the active
+  // encoder while preserving intra-pass dirty bits for subsequent draws in the same encoder.
+  tracker.RecordWrite(ResourceDomain::kEdramBuffer, GpuStage::kFragment, false);
+  const BarrierRecord prod =
+      tracker.PlanProducerBarrier(ResourceDomain::kEdramBuffer, GpuStage::kFragment,
+                                  GpuStage::kDispatch, BarrierVisibility::kDeviceAndAlias);
+  CHECK(prod.kind == BarrierKind::kProducerQueue);
+  // Intra-pass reader in the SAME render encoder still sees the fragment write!
+  const BarrierRecord same_pass =
+      tracker.PlanReadBarrier(ResourceDomain::kEdramBuffer, GpuStage::kTile, false);
+  CHECK(same_pass.kind == BarrierKind::kIntraPass);
+  tracker.EndEncoder();
+
+  // Next compute encoder: kDispatch (covered by producer barrier) is elided on kEdramBuffer,
+  // while kBlit (not in producer's before_queue_stages) still gets a queue consumer barrier!
+  tracker.BeginEncoder(EncoderDomain::kCompute);
+  CHECK(tracker.PlanReadBarrier(ResourceDomain::kEdramBuffer, GpuStage::kDispatch, false).IsNoOp());
+  const BarrierRecord b_blit =
+      tracker.PlanReadBarrier(ResourceDomain::kEdramBuffer, GpuStage::kBlit, false);
+  CHECK(b_blit.kind == BarrierKind::kConsumerQueue);
+  CHECK(b_blit.before_stages == GpuStage::kBlit);
+  tracker.EndEncoder();
+  tracker.EndCommandBuffer();
+}
+
+TEST_CASE("Track 4 hardening: CRIT-02 DeferredRetirementQueue & HIGH-02 PipelineCache",
+          "[gpu][metal4][hardening]") {
+  if (!RequireLiveMetal4Device()) {
+    SKIP("Metal GPU device unavailable in sandboxed environment.");
+  }
+
+  xello::memory::Memory memory;
+  REQUIRE(memory.Initialize());
+  Metal4Context ctx;
+  REQUIRE(ctx.Initialize(&memory));
+
+  // CRIT-02: Evicting active-frame textures inside an uncommitted frame MUST queue fence-tagged
+  // retirements (never stalling 2000 ms for an uncommitted fence or causing GPU UAF), and drain
+  // cleanly once the GPU completes that frame's fence.
+  {
+    TextureCacheConfig tc_cfg{};
+    tc_cfg.max_cache_bytes = 256U * 1024U;
+    TextureCache tc;
+    REQUIRE(tc.Initialize(&ctx, &memory, tc_cfg));
+    Metal4BarrierTracker bt;
+
+    REQUIRE(ctx.BeginFrame());
+    bt.BeginCommandBuffer();
+    const std::uint64_t next_fence = ctx.LastSubmittedFenceValue() + 1U;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (std::uint32_t i = 0U; i < 6U; ++i) {
+      TextureFetchConstant tfc{};
+      const std::uint32_t phys = 0x00480000U + i * 0x00020000U;
+      tfc.words[0] = (1U << 0U) | (static_cast<std::uint32_t>(Endian::k8in32) << 2U) | (2U << 22U);
+      tfc.words[1] = static_cast<std::uint32_t>(TextureFormat::k_8_8_8_8) | (phys & ~0xFFFU);
+      tfc.words[2] = (127U & 0x1FFFU) | ((127U & 0x1FFFU) << 13U);
+      tfc.words[3] = (0U << 1U) | (1U << 4U) | (2U << 7U) | (3U << 10U);
+      tfc.words[4] = 0U;
+      tfc.words[5] = (1U << 9U);  // 2D
+      REQUIRE(tc.ResolveTexture(tfc, &bt, next_fence).ok);
+    }
+    const auto evict_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
+            .count();
+    CHECK(evict_ms < 1000);
+    CHECK(tc.Stats().lru_evictions >= 1U);
+    CHECK(ctx.PendingRetirementCount() >= 1U);
+
+    bt.EndCommandBuffer();
+    const std::uint64_t committed = ctx.EndAndCommitFrame();
+    REQUIRE(ctx.WaitForFence(committed, 5000U));
+    (void)ctx.DrainCompletedRetirements();
+    CHECK(ctx.PendingRetirementCount() == 0U);
+    tc.Shutdown();
+  }
+
+  // HIGH-02: Synchronous direct specialization, partial write_mask direct specialization, and
+  // full EmitOptions ShaderVariantKey isolation.
+  {
+    const auto vs_ucode = BuildTriangleVertexShaderUcode(42);
+    const auto ps_ucode = BuildTrianglePixelShaderUcode(42);
+
+    // 1. enable_async_specialization = false builds directly specialized PSOs immediately.
+    {
+      PipelineCacheConfig sync_cfg{};
+      sync_cfg.enable_async_specialization = false;
+      sync_cfg.enable_pipeline_serializer = false;
+      PipelineCache sync_cache;
+      REQUIRE(sync_cache.Initialize(&ctx, sync_cfg));
+      const auto vs = sync_cache.GetOrCompileShader(vs_ucode, ShaderType::kVertex);
+      const auto ps = sync_cache.GetOrCompileShader(ps_ucode, ShaderType::kPixel);
+      REQUIRE(vs.ok);
+      REQUIRE(ps.ok);
+
+      RenderPipelineKey key{};
+      key.vs_hash = vs.ucode_hash;
+      key.ps_hash = ps.ucode_hash;
+      key.color_target_mask = 0x1U;
+      key.attachments[0].blend_enabled = true;
+      const auto lookup = sync_cache.GetOrCreateRenderPipeline(key);
+      REQUIRE(lookup.ok);
+      CHECK(lookup.is_specialized);
+      CHECK_FALSE(lookup.specialization_scheduled);
+
+      // Variant key isolation: changing enable_invariant_position produces a distinct cache entry.
+      ucode::EmitOptions alt_opts{};
+      alt_opts.enable_invariant_position = false;
+      const auto vs_alt = sync_cache.GetOrCompileShader(vs_ucode, ShaderType::kVertex, alt_opts);
+      REQUIRE(vs_alt.ok);
+      CHECK_FALSE(vs_alt.cache_hit);
+      const auto vs_alt_hit =
+          sync_cache.GetOrCompileShader(vs_ucode, ShaderType::kVertex, alt_opts);
+      REQUIRE(vs_alt_hit.ok);
+      CHECK(vs_alt_hit.cache_hit);
+      sync_cache.Shutdown();
+    }
+
+    // 2. Partial write_mask != 0xF compiles directly specialized even when async spec is enabled.
+    {
+      PipelineCacheConfig async_cfg{};
+      async_cfg.enable_async_specialization = true;
+      async_cfg.enable_pipeline_serializer = false;
+      PipelineCache async_cache;
+      REQUIRE(async_cache.Initialize(&ctx, async_cfg));
+      const auto vs = async_cache.GetOrCompileShader(vs_ucode, ShaderType::kVertex);
+      const auto ps = async_cache.GetOrCompileShader(ps_ucode, ShaderType::kPixel);
+      REQUIRE(vs.ok);
+      REQUIRE(ps.ok);
+
+      RenderPipelineKey partial_key{};
+      partial_key.vs_hash = vs.ucode_hash;
+      partial_key.ps_hash = ps.ucode_hash;
+      partial_key.color_target_mask = 0x1U;
+      partial_key.attachments[0].write_mask = 0x5U;  // R+B only (partial mask!)
+      const auto lookup = async_cache.GetOrCreateRenderPipeline(partial_key);
+      REQUIRE(lookup.ok);
+      CHECK(lookup.is_specialized);
+      CHECK_FALSE(lookup.specialization_scheduled);
+      async_cache.Shutdown();
+    }
+  }
+
+  ctx.Shutdown();
 }

@@ -411,8 +411,8 @@ constexpr std::size_t k_max_latency_samples = 256U;
   const std::string current_build = QueryMacOsBuildVersion();
   if (macos_build != current_build) {
     if (out_reason != nullptr) {
-      *out_reason = "archive macOS build mismatch ('" + macos_build + "' != '" + current_build +
-                    "')";
+      *out_reason =
+          "archive macOS build mismatch ('" + macos_build + "' != '" + current_build + "')";
     }
     return false;
   }
@@ -777,7 +777,8 @@ struct ShaderVariantKey {
   return opts.entry_point_name.empty() &&
          opts.use_rgb_texture_buffers_vfetch == default_rgb_vfetch &&
          opts.enable_invariant_position && !opts.emit_all_interpolators &&
-         opts.edram_blend_mode == ucode::EdramBlendMode::kNone && opts.edram_blend_rt_mask == 0xFU &&
+         opts.edram_blend_mode == ucode::EdramBlendMode::kNone &&
+         opts.edram_blend_rt_mask == 0xFU &&
          opts.rt_blend_modes[0] == ucode::EdramBlendMode::kNone &&
          opts.rt_blend_modes[1] == ucode::EdramBlendMode::kNone &&
          opts.rt_blend_modes[2] == ucode::EdramBlendMode::kNone &&
@@ -790,22 +791,21 @@ struct ShaderVariantKey {
 struct ShaderVariantKeyHash {
   [[nodiscard]] std::size_t operator()(const ShaderVariantKey& k) const noexcept {
     std::uint64_t h = Fnv1aMix(14695981039346656037ULL, k.ucode_hash);
-    const std::uint64_t flags =
-        (k.use_rgb_texture_buffers_vfetch ? (1ULL << 0U) : 0ULL) |
-        (k.enable_invariant_position ? (1ULL << 1U) : 0ULL) |
-        (k.emit_all_interpolators ? (1ULL << 2U) : 0ULL) |
-        (k.enable_programmable_blend_read ? (1ULL << 3U) : 0ULL) |
-        (k.enable_memexport ? (1ULL << 4U) : 0ULL) |
-        (k.rov_edram_mode ? (1ULL << 5U) : 0ULL) |
-        (k.compute_memexport_mode ? (1ULL << 6U) : 0ULL) |
-        (k.tessellation_domain_mode ? (1ULL << 7U) : 0ULL) |
-        (k.rasterization_disabled_memexport ? (1ULL << 8U) : 0ULL) |
-        (static_cast<std::uint64_t>(k.edram_blend_mode) << 12U) |
-        (static_cast<std::uint64_t>(k.edram_blend_rt_mask) << 16U) |
-        (static_cast<std::uint64_t>(k.rt_blend_modes[0]) << 24U) |
-        (static_cast<std::uint64_t>(k.rt_blend_modes[1]) << 28U) |
-        (static_cast<std::uint64_t>(k.rt_blend_modes[2]) << 32U) |
-        (static_cast<std::uint64_t>(k.rt_blend_modes[3]) << 36U);
+    const std::uint64_t flags = (k.use_rgb_texture_buffers_vfetch ? (1ULL << 0U) : 0ULL) |
+                                (k.enable_invariant_position ? (1ULL << 1U) : 0ULL) |
+                                (k.emit_all_interpolators ? (1ULL << 2U) : 0ULL) |
+                                (k.enable_programmable_blend_read ? (1ULL << 3U) : 0ULL) |
+                                (k.enable_memexport ? (1ULL << 4U) : 0ULL) |
+                                (k.rov_edram_mode ? (1ULL << 5U) : 0ULL) |
+                                (k.compute_memexport_mode ? (1ULL << 6U) : 0ULL) |
+                                (k.tessellation_domain_mode ? (1ULL << 7U) : 0ULL) |
+                                (k.rasterization_disabled_memexport ? (1ULL << 8U) : 0ULL) |
+                                (static_cast<std::uint64_t>(k.edram_blend_mode) << 12U) |
+                                (static_cast<std::uint64_t>(k.edram_blend_rt_mask) << 16U) |
+                                (static_cast<std::uint64_t>(k.rt_blend_modes[0]) << 24U) |
+                                (static_cast<std::uint64_t>(k.rt_blend_modes[1]) << 28U) |
+                                (static_cast<std::uint64_t>(k.rt_blend_modes[2]) << 32U) |
+                                (static_cast<std::uint64_t>(k.rt_blend_modes[3]) << 36U);
     h = Fnv1aMix(h, flags);
     if (!k.entry_point_name.empty()) {
       h = Fnv1aMix(h, std::hash<std::string>{}(k.entry_point_name));
@@ -1896,8 +1896,8 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
         if (impl_->config.enable_async_specialization && key.rasterization_enabled &&
             !key.rov_edram_mode && has_any_hw_blend_rt &&
             !impl_->in_flight_specializations.contains(key) &&
-            !impl_->shutting_down.load(std::memory_order_acquire) &&
-            impl_->utility_queue != nil && impl_->spec_group != nil) {
+            !impl_->shutting_down.load(std::memory_order_acquire) && impl_->utility_queue != nil &&
+            impl_->spec_group != nil) {
           impl_->in_flight_specializations.insert(key);
           spec_queue = impl_->utility_queue;
           spec_group = impl_->spec_group;
@@ -2105,10 +2105,9 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
           ++impl_->archive_lookup_enabled_compiles;
         }
         ++impl_->compile_failures;
-        result.error_message =
-            (error != nil && error.localizedDescription != nil)
-                ? std::string([error.localizedDescription UTF8String])
-                : std::string("MTL4Compiler failed to build render pipeline");
+        result.error_message = (error != nil && error.localizedDescription != nil)
+                                   ? std::string([error.localizedDescription UTF8String])
+                                   : std::string("MTL4Compiler failed to build render pipeline");
         XELLO_LOG_ERROR(xello::base::LogCategory::kGpu,
                         "PipelineCache: PSO compile failed (VS={:016X} PS={:016X}): {}",
                         key.vs_hash, key.ps_hash, result.error_message);
@@ -2236,13 +2235,12 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
                 ++raw_impl->pipelines_harvested_in_serializer;
               }
               const std::uint64_t handle = raw_impl->RegisterPipelineHandleLocked(spec_pso);
-              raw_impl->specialized_psos.emplace(captured_key,
-                                                 CachedPipelineEntry{
-                                                     .handle = handle,
-                                                     .pso = spec_pso,
-                                                     .vs_compat_library = nil,
-                                                     .vs_compat_entry_point = {},
-                                                 });
+              raw_impl->specialized_psos.emplace(captured_key, CachedPipelineEntry{
+                                                                   .handle = handle,
+                                                                   .pso = spec_pso,
+                                                                   .vs_compat_library = nil,
+                                                                   .vs_compat_entry_point = {},
+                                                               });
               ++raw_impl->specialized_pso_count;
               raw_impl->specialization_generation.fetch_add(1U, std::memory_order_release);
             } else {
@@ -2485,8 +2483,7 @@ bool PipelineCache::OpenTitleArchive(std::uint32_t title_id,
       }
     }
 
-    const LoadedArchiveOutcome loaded =
-        LoadLookupArchiveFromDisk(device, target_path, family_tag);
+    const LoadedArchiveOutcome loaded = LoadLookupArchiveFromDisk(device, target_path, family_tag);
 
     std::scoped_lock lock(impl_->mutex);
     if (need_fresh_compiler) {
@@ -2645,9 +2642,9 @@ bool PipelineCache::FlushTitleArchiveAsync() {
   {
     std::scoped_lock lock(impl_->mutex);
     if (impl_->shutting_down.load(std::memory_order_acquire) || !impl_->initialized ||
-        !impl_->archive_enabled || impl_->serializer == nil ||
-        impl_->active_archive_path.empty() || impl_->flush_queue == nil ||
-        impl_->flush_group == nil || impl_->pipelines_harvested_in_serializer == 0U) {
+        !impl_->archive_enabled || impl_->serializer == nil || impl_->active_archive_path.empty() ||
+        impl_->flush_queue == nil || impl_->flush_group == nil ||
+        impl_->pipelines_harvested_in_serializer == 0U) {
       return false;
     }
     captured_ser = impl_->serializer;

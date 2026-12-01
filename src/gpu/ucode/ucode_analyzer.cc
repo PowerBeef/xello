@@ -680,7 +680,8 @@ bool RangeNeedsStateMachine(const std::vector<ControlFlowInstruction>& cfs, std:
 void LiftCfStateMachine(LiftContext& ctx, std::uint32_t start_cf, std::uint32_t end_cf,
                         ShaderBlock& out_block, bool stop_on_return) {
   const auto& cfs = ctx.decoded.cf_instructions;
-  const std::uint32_t limit = std::min<std::uint32_t>(end_cf, static_cast<std::uint32_t>(cfs.size()));
+  const std::uint32_t limit =
+      std::min<std::uint32_t>(end_cf, static_cast<std::uint32_t>(cfs.size()));
   if (start_cf >= limit) {
     return;
   }
@@ -1204,8 +1205,7 @@ struct MetadataCollector {
       if (meta.shader_type == ShaderType::kPixel) {
         for (std::uint32_t r = 0U; r < max_interpolators; ++r) {
           if (written_gpr_masks[r] != 0xFU) {
-            meta.interpolator_mask =
-                static_cast<std::uint16_t>(meta.interpolator_mask | (1U << r));
+            meta.interpolator_mask = static_cast<std::uint16_t>(meta.interpolator_mask | (1U << r));
           }
         }
       }
@@ -1484,10 +1484,10 @@ struct MetadataCollector {
           written_gpr_masks = saved_written;
           VisitBlock(i.else_stmts);
           for (std::uint32_t r = 0U; r < max_gpr_count; ++r) {
-            written_gpr_masks[r] = static_cast<std::uint8_t>(
-                static_cast<std::uint32_t>(saved_written[r]) |
-                (static_cast<std::uint32_t>(then_written[r]) &
-                 static_cast<std::uint32_t>(written_gpr_masks[r])));
+            written_gpr_masks[r] =
+                static_cast<std::uint8_t>(static_cast<std::uint32_t>(saved_written[r]) |
+                                          (static_cast<std::uint32_t>(then_written[r]) &
+                                           static_cast<std::uint32_t>(written_gpr_masks[r])));
           }
           break;
         }

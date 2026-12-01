@@ -32,6 +32,34 @@ namespace {
 // Relocatable C++ Runtime Helpers (ASLR-safe via kRelocHelperAddr)
 // ============================================================================
 
+[[nodiscard]] bool IsGuestRange32Readable(const memory::Memory* mem,
+                                          std::uint32_t guest_addr) noexcept {
+  if (mem == nullptr || !mem->IsInitialized() || guest_addr > 0xFFFFFFFCU) {
+    return false;
+  }
+  const auto& shadow = mem->shadow_page_table();
+  const std::uint32_t first_page = guest_addr >> memory::guest_page_shift_4k;
+  const std::uint32_t last_page = (guest_addr + 3U) >> memory::guest_page_shift_4k;
+  if (!shadow.Load(first_page).IsReadable()) {
+    return false;
+  }
+  return last_page == first_page || shadow.Load(last_page).IsReadable();
+}
+
+[[nodiscard]] bool IsGuestRange32Writable(const memory::Memory* mem,
+                                          std::uint32_t guest_addr) noexcept {
+  if (mem == nullptr || !mem->IsInitialized() || guest_addr > 0xFFFFFFFCU) {
+    return false;
+  }
+  const auto& shadow = mem->shadow_page_table();
+  const std::uint32_t first_page = guest_addr >> memory::guest_page_shift_4k;
+  const std::uint32_t last_page = (guest_addr + 3U) >> memory::guest_page_shift_4k;
+  if (!shadow.Load(first_page).IsWritable()) {
+    return false;
+  }
+  return last_page == first_page || shadow.Load(last_page).IsWritable();
+}
+
 extern "C" std::uint32_t XelloAotMmioRead32(void* backend_ptr, std::uint32_t guest_addr) noexcept {
   auto* backend = static_cast<a64::A64Backend*>(backend_ptr);
   if (backend == nullptr || backend->memory() == nullptr) {
@@ -40,6 +68,9 @@ extern "C" std::uint32_t XelloAotMmioRead32(void* backend_ptr, std::uint32_t gue
   std::uint32_t value = 0U;
   if (backend->memory()->mmio_registry().Read32(guest_addr, &value)) {
     return value;
+  }
+  if (!IsGuestRange32Readable(backend->memory(), guest_addr)) {
+    return 0U;
   }
   return backend->memory()->Read<std::uint32_t>(guest_addr);
 }
@@ -51,6 +82,9 @@ extern "C" void XelloAotMmioWrite32(void* backend_ptr, std::uint32_t guest_addr,
     return;
   }
   if (backend->memory()->mmio_registry().Write32(guest_addr, host_value)) {
+    return;
+  }
+  if (!IsGuestRange32Writable(backend->memory(), guest_addr)) {
     return;
   }
   backend->memory()->Write<std::uint32_t>(guest_addr, host_value);

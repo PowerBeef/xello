@@ -15,6 +15,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <utility>
@@ -32,37 +34,37 @@ constexpr float inv_sqrt2 = 0.7071067811865475f;
     std::uint16_t mac_vk;
   };
   static const std::array<GCKeyMapping, 31U> table{{
-      {GCKeyCodeKeyW, mac_vk_w},
-      {GCKeyCodeKeyA, mac_vk_a},
-      {GCKeyCodeKeyS, mac_vk_s},
-      {GCKeyCodeKeyD, mac_vk_d},
-      {GCKeyCodeKeyF, mac_vk_f},
-      {GCKeyCodeKeyZ, mac_vk_z},
-      {GCKeyCodeKeyX, mac_vk_x},
-      {GCKeyCodeKeyC, mac_vk_c},
-      {GCKeyCodeKeyV, mac_vk_v},
-      {GCKeyCodeKeyQ, mac_vk_q},
-      {GCKeyCodeKeyE, mac_vk_e},
-      {GCKeyCodeKeyR, mac_vk_r},
-      {GCKeyCodeKeyI, mac_vk_i},
-      {GCKeyCodeKeyJ, mac_vk_j},
-      {GCKeyCodeKeyK, mac_vk_k},
-      {GCKeyCodeKeyL, mac_vk_l},
-      {GCKeyCodeOne, mac_vk_1},
-      {GCKeyCodeTwo, mac_vk_2},
-      {GCKeyCodeThree, mac_vk_3},
-      {GCKeyCodeFour, mac_vk_4},
-      {GCKeyCodeSpacebar, mac_vk_space},
-      {GCKeyCodeReturnOrEnter, mac_vk_return},
-      {GCKeyCodeTab, mac_vk_tab},
-      {GCKeyCodeDeleteOrBackspace, mac_vk_delete},
-      {GCKeyCodeEscape, mac_vk_escape},
-      {GCKeyCodeLeftShift, mac_vk_left_shift},
-      {GCKeyCodeLeftControl, mac_vk_left_control},
-      {GCKeyCodeUpArrow, mac_vk_up_arrow},
-      {GCKeyCodeDownArrow, mac_vk_down_arrow},
-      {GCKeyCodeLeftArrow, mac_vk_left_arrow},
-      {GCKeyCodeRightArrow, mac_vk_right_arrow},
+      {.gc_code = GCKeyCodeKeyW, .mac_vk = mac_vk_w},
+      {.gc_code = GCKeyCodeKeyA, .mac_vk = mac_vk_a},
+      {.gc_code = GCKeyCodeKeyS, .mac_vk = mac_vk_s},
+      {.gc_code = GCKeyCodeKeyD, .mac_vk = mac_vk_d},
+      {.gc_code = GCKeyCodeKeyF, .mac_vk = mac_vk_f},
+      {.gc_code = GCKeyCodeKeyZ, .mac_vk = mac_vk_z},
+      {.gc_code = GCKeyCodeKeyX, .mac_vk = mac_vk_x},
+      {.gc_code = GCKeyCodeKeyC, .mac_vk = mac_vk_c},
+      {.gc_code = GCKeyCodeKeyV, .mac_vk = mac_vk_v},
+      {.gc_code = GCKeyCodeKeyQ, .mac_vk = mac_vk_q},
+      {.gc_code = GCKeyCodeKeyE, .mac_vk = mac_vk_e},
+      {.gc_code = GCKeyCodeKeyR, .mac_vk = mac_vk_r},
+      {.gc_code = GCKeyCodeKeyI, .mac_vk = mac_vk_i},
+      {.gc_code = GCKeyCodeKeyJ, .mac_vk = mac_vk_j},
+      {.gc_code = GCKeyCodeKeyK, .mac_vk = mac_vk_k},
+      {.gc_code = GCKeyCodeKeyL, .mac_vk = mac_vk_l},
+      {.gc_code = GCKeyCodeOne, .mac_vk = mac_vk_1},
+      {.gc_code = GCKeyCodeTwo, .mac_vk = mac_vk_2},
+      {.gc_code = GCKeyCodeThree, .mac_vk = mac_vk_3},
+      {.gc_code = GCKeyCodeFour, .mac_vk = mac_vk_4},
+      {.gc_code = GCKeyCodeSpacebar, .mac_vk = mac_vk_space},
+      {.gc_code = GCKeyCodeReturnOrEnter, .mac_vk = mac_vk_return},
+      {.gc_code = GCKeyCodeTab, .mac_vk = mac_vk_tab},
+      {.gc_code = GCKeyCodeDeleteOrBackspace, .mac_vk = mac_vk_delete},
+      {.gc_code = GCKeyCodeEscape, .mac_vk = mac_vk_escape},
+      {.gc_code = GCKeyCodeLeftShift, .mac_vk = mac_vk_left_shift},
+      {.gc_code = GCKeyCodeLeftControl, .mac_vk = mac_vk_left_control},
+      {.gc_code = GCKeyCodeUpArrow, .mac_vk = mac_vk_up_arrow},
+      {.gc_code = GCKeyCodeDownArrow, .mac_vk = mac_vk_down_arrow},
+      {.gc_code = GCKeyCodeLeftArrow, .mac_vk = mac_vk_left_arrow},
+      {.gc_code = GCKeyCodeRightArrow, .mac_vk = mac_vk_right_arrow},
   }};
   for (const auto& entry : table) {
     if (entry.gc_code == code) {
@@ -77,7 +79,7 @@ void EmitButtonKeystrokeDiff(std::uint16_t prev_buttons, std::uint16_t new_butto
   if (!cb || prev_buttons == new_buttons) {
     return;
   }
-  const std::uint16_t changed = static_cast<std::uint16_t>(prev_buttons ^ new_buttons);
+  const auto changed = static_cast<std::uint16_t>(prev_buttons ^ new_buttons);
   for (std::uint32_t bit = 0U; bit < 16U; ++bit) {
     const auto mask = static_cast<std::uint16_t>(1U << bit);
     if ((changed & mask) == 0U) {
@@ -362,7 +364,17 @@ struct KeyboardDriver::Impl : public std::enable_shared_from_this<KeyboardDriver
 KeyboardDriver::KeyboardDriver(KeyboardDriverConfig config)
     : impl_(std::make_shared<Impl>(config)) {}
 
-KeyboardDriver::~KeyboardDriver() { Shutdown(); }
+KeyboardDriver::~KeyboardDriver() {
+  try {
+    Shutdown();
+  } catch (const std::exception& err) {
+    (void)std::fputs("KeyboardDriver::~KeyboardDriver suppressed exception: ", stderr);
+    (void)std::fputs(err.what(), stderr);
+    (void)std::fputc('\n', stderr);
+  } catch (...) {
+    (void)std::fputs("KeyboardDriver::~KeyboardDriver suppressed unknown exception\n", stderr);
+  }
+}
 
 bool KeyboardDriver::Initialize() {
   if (impl_->initialized.exchange(true, std::memory_order_acq_rel)) {
@@ -536,7 +548,7 @@ bool KeyboardDriver::HandleAppKitKeyEvent(const void* ns_event) {
     return false;
   }
   @autoreleasepool {
-    NSEvent* event = (__bridge NSEvent*)ns_event;
+    auto* event = (__bridge NSEvent*)ns_event;
     return impl_->HandleNSEvent(event);
   }
 }
@@ -585,7 +597,15 @@ InputResult KeyboardDriver::GetState(XInputState* out_state,
 
 void KeyboardDriver::SetEnabled(bool enabled) noexcept {
   impl_->enabled.store(enabled, std::memory_order_release);
-  impl_->RecomputeAndPublish();
+  try {
+    impl_->RecomputeAndPublish();
+  } catch (const std::exception& err) {
+    (void)std::fputs("KeyboardDriver::SetEnabled suppressed exception: ", stderr);
+    (void)std::fputs(err.what(), stderr);
+    (void)std::fputc('\n', stderr);
+  } catch (...) {
+    (void)std::fputs("KeyboardDriver::SetEnabled suppressed unknown exception\n", stderr);
+  }
 }
 
 bool KeyboardDriver::IsEnabled() const noexcept {

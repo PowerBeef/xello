@@ -1128,4 +1128,41 @@ TEST_CASE("EdramRovEngine Tier-B ROV vs Tier-A TBDR frame-time overhead benchmar
   ctx.Shutdown();
 }
 
+TEST_CASE("Track 4 hardening: HIGH-05 ROV poly_offset ABI sync & Imageblock window_offset guard",
+          "[gpu][metal4][rov][hardening]") {
+  // 1. Verify C++/MSL ABI parity for EdramRovDepthParams & EdramRovDrawParams poly_offset fields.
+  static_assert(sizeof(shaders::EdramRovDepthParams) == 48U);
+  static_assert(sizeof(shaders::EdramRovDrawParams) == 256U);
+  CHECK(shaders::k_edram_rov_depth_flag_poly_offset_front_enable == (1U << 3U));
+  CHECK(shaders::k_edram_rov_depth_flag_poly_offset_back_enable == (1U << 4U));
+  CHECK(shaders::k_edram_rov_depth_flag_poly_offset_separate_back == (1U << 5U));
+
+  shaders::EdramRovDrawParams params{};
+  params.poly_offset_scale = 1.5F;
+  params.poly_offset_offset = -0.001F;
+  params.depth.poly_offset_back_packed = 0x3C00BC00U;
+  CHECK(params.poly_offset_scale == Catch::Approx(1.5F));
+  CHECK(params.poly_offset_offset == Catch::Approx(-0.001F));
+  CHECK(params.depth.poly_offset_back_packed == 0x3C00BC00U);
+
+  // 2. Verify CanUseImageblockCache rejects non-zero window_offset (which shifts pixel coords
+  //    outside the current 32x32 Imageblock tile!).
+  EdramRovDrawRequest req{};
+  req.surface_width = 160U;
+  req.surface_height = 64U;
+  req.msaa_samples = MsaaSamples::k1X;
+  req.rt[0].active = true;
+  req.rt[0].edram_base = 0U;
+  req.rt[0].color_format = ColorRenderTargetFormat::k_8_8_8_8;
+  CHECK(EdramRovEngine::CanUseImageblockCache(req));
+
+  EdramRovDrawRequest req_off_x = req;
+  req_off_x.window_offset_x = 16;
+  CHECK_FALSE(EdramRovEngine::CanUseImageblockCache(req_off_x));
+
+  EdramRovDrawRequest req_off_y = req;
+  req_off_y.window_offset_y = -8;
+  CHECK_FALSE(EdramRovEngine::CanUseImageblockCache(req_off_y));
+}
+
 }  // namespace xello::gpu::metal4

@@ -443,8 +443,7 @@ struct TextureCache::Impl {
     if (start >= end) {
       return 0U;
     }
-    const auto first_page =
-        static_cast<std::uint32_t>(start >> xello::memory::guest_page_shift_4k);
+    const auto first_page = static_cast<std::uint32_t>(start >> xello::memory::guest_page_shift_4k);
     const auto last_page =
         static_cast<std::uint32_t>((end - 1ULL) >> xello::memory::guest_page_shift_4k);
     std::uint64_t sum = 0U;
@@ -473,8 +472,7 @@ struct TextureCache::Impl {
         [&](std::uint32_t page_idx) noexcept { ++page_write_epochs[page_idx]; });
     stats.dirty_pages_consumed += consumed;
 
-    const auto first_page =
-        static_cast<std::uint32_t>(start >> xello::memory::guest_page_shift_4k);
+    const auto first_page = static_cast<std::uint32_t>(start >> xello::memory::guest_page_shift_4k);
     const auto last_page =
         static_cast<std::uint32_t>((end - 1ULL) >> xello::memory::guest_page_shift_4k);
     std::uint64_t sum = 0U;
