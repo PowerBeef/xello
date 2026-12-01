@@ -235,20 +235,92 @@ struct MemExportEmitInfo {
   [[nodiscard]] constexpr bool operator==(const MemExportEmitInfo&) const noexcept = default;
 };
 
+// Bitmask flags for XelloRovOmParamsLayout::flags (Tier-B Bit-Exact ROV Output-Merger).
+inline constexpr std::uint32_t rov_om_flag_depth_column_swap = 1U << 0U;
+inline constexpr std::uint32_t rov_om_flag_raw_depth_control = 1U << 1U;
+inline constexpr std::uint32_t rov_om_flag_depth_format_20e4 = 1U << 2U;
+inline constexpr std::uint32_t rov_om_flag_round_20e4_nearest_even = 1U << 3U;
+inline constexpr std::uint32_t rov_om_flag_depth_bounds_enable = 1U << 4U;
+inline constexpr std::uint32_t rov_om_flag_alpha_test_enable = 1U << 5U;
+inline constexpr std::uint32_t rov_om_flag_alpha_func_shift = 6U;
+inline constexpr std::uint32_t rov_om_flag_alpha_func_mask = 0x7U << 6U;
+inline constexpr std::uint32_t rov_om_flag_poly_offset_front_enable = 1U << 9U;
+inline constexpr std::uint32_t rov_om_flag_poly_offset_back_enable = 1U << 10U;
+inline constexpr std::uint32_t rov_om_flag_poly_offset_separate_back = 1U << 11U;
+
 // Host/GPU shared layout for [[buffer(4)]] XelloRovOmParams (Tier-B Bit-Exact ROV Output-Merger).
 struct alignas(16) XelloRovOmParamsLayout {
   std::uint32_t edram_pitch_tiles = 16U;
-  std::uint32_t msaa_samples = 0U;        // 0=1x, 1=2x, 2=4x
-  std::uint32_t color_rt_mask = 0x1U;     // 4-bit active RT mask
-  std::uint32_t depth_control = 0U;       // b0=test, b1=write, b[4:2]=cmp_func, b5=is_d24fs8
+  std::uint32_t msaa_samples = 0U;     // 0=1x, 1=2x, 2=4x
+  std::uint32_t color_rt_mask = 0x1U;  // 4-bit active RT mask
+  // When rov_om_flag_raw_depth_control is set, holds raw 32-bit Xenos RB_DEPTHCONTROL
+  // (b0=stencil_en, b1=z_en, b2=z_wr, b[6:4]=z_func, b7=bf_en, b[19:8]=front stencil,
+  // b[31:20]=back stencil). Otherwise legacy compact: b0=test, b1=write, b[4:2]=cmp, b5=is_d24fs8.
+  std::uint32_t depth_control = 0U;
   std::uint32_t depth_edram_base = 720U;  // Tile base for depth/stencil
   std::array<std::uint32_t, max_color_targets> color_edram_base = {0U, 0U, 0U, 0U};
   std::array<std::uint32_t, max_color_targets> color_formats = {0U, 0U, 0U, 0U};
   std::array<std::uint32_t, max_color_targets> color_write_masks = {0xFU, 0xFU, 0xFU, 0xFU};
   std::array<std::uint32_t, max_color_targets> blend_controls = {0U, 0U, 0U, 0U};
   std::uint32_t blend_constant_rgba8 = 0U;
-  std::uint32_t flags = 1U;  // bit 0 = enable Xenos depth column swap (0..39 <-> 40..79)
-  std::array<std::uint32_t, 5U> reserved = {0U, 0U, 0U, 0U, 0U};
+  std::uint32_t flags = rov_om_flag_depth_column_swap;  // rov_om_flag_* bitmask
+  // Bits [23:0] = raw RB_STENCILREFMASK (ref[7:0], read_mask[15:8], write_mask[23:16]).
+  // Bits [31:24] = top 8 bits of 24-bit depth_bounds_min (20e4 or UNORM24).
+  std::uint32_t stencil_ref_mask = 0U;
+  // Bits [23:0] = raw RB_STENCILREFMASK_BF (ref[7:0], read_mask[15:8], write_mask[23:16]).
+  // Bits [31:24] = top 8 bits of 24-bit depth_bounds_max (20e4 or UNORM24).
+  std::uint32_t stencil_ref_mask_bf = 0U;
+  // Bits [15:0] = low 16 bits of 24-bit depth_bounds_min; [31:16] = low 16 bits of max.
+  std::uint32_t depth_bounds_lo16 = 0U;
+  // Full IEEE FP32 PA_SU_POLY_OFFSET_{FRONT,BACK}_SCALE (or half2(front, back) when
+  // rov_om_flag_poly_offset_separate_back is set).
+  float poly_offset_scale = 0.0F;
+  // Full IEEE FP32 PA_SU_POLY_OFFSET_{FRONT,BACK}_OFFSET (or half2(front, back) when
+  // rov_om_flag_poly_offset_separate_back is set).
+  float poly_offset_offset = 0.0F;
+
+  constexpr void SetStencilRefMask(std::uint32_t front_raw, std::uint32_t back_raw) noexcept {
+    stencil_ref_mask = (stencil_ref_mask & 0xFF000000U) | (front_raw & 0x00FFFFFFU);
+    stencil_ref_mask_bf = (stencil_ref_mask_bf & 0xFF000000U) | (back_raw & 0x00FFFFFFU);
+  }
+
+  constexpr void SetDepthBoundsD24(std::uint32_t min_d24, std::uint32_t max_d24) noexcept {
+    const std::uint32_t min_clamped = min_d24 & 0x00FFFFFFU;
+    const std::uint32_t max_clamped = max_d24 & 0x00FFFFFFU;
+    stencil_ref_mask = (stencil_ref_mask & 0x00FFFFFFU) | ((min_clamped >> 16U) << 24U);
+    stencil_ref_mask_bf = (stencil_ref_mask_bf & 0x00FFFFFFU) | ((max_clamped >> 16U) << 24U);
+    depth_bounds_lo16 = (min_clamped & 0xFFFFU) | ((max_clamped & 0xFFFFU) << 16U);
+  }
+
+  [[nodiscard]] constexpr std::uint32_t DepthBoundsMinD24() const noexcept {
+    return ((stencil_ref_mask >> 24U) << 16U) | (depth_bounds_lo16 & 0xFFFFU);
+  }
+
+  [[nodiscard]] constexpr std::uint32_t DepthBoundsMaxD24() const noexcept {
+    return ((stencil_ref_mask_bf >> 24U) << 16U) | (depth_bounds_lo16 >> 16U);
+  }
+
+  constexpr void SetAlphaTest(bool enable, std::uint8_t compare_func) noexcept {
+    flags &= ~(rov_om_flag_alpha_test_enable | rov_om_flag_alpha_func_mask);
+    if (enable) {
+      flags |= rov_om_flag_alpha_test_enable |
+               ((static_cast<std::uint32_t>(compare_func) & 0x7U) << rov_om_flag_alpha_func_shift);
+    }
+  }
+
+  constexpr void SetPolygonOffset(bool front_enable, bool back_enable, float scale,
+                                  float offset) noexcept {
+    flags &= ~(rov_om_flag_poly_offset_front_enable | rov_om_flag_poly_offset_back_enable |
+               rov_om_flag_poly_offset_separate_back);
+    if (front_enable) {
+      flags |= rov_om_flag_poly_offset_front_enable;
+    }
+    if (back_enable) {
+      flags |= rov_om_flag_poly_offset_back_enable;
+    }
+    poly_offset_scale = scale;
+    poly_offset_offset = offset;
+  }
 };
 
 static_assert(sizeof(XelloRovOmParamsLayout) == 112U,

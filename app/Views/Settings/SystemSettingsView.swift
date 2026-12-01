@@ -97,6 +97,30 @@ struct SystemSettingsView: View {
         }
       }
 
+      Section("Content & DLC Licensing") {
+        Picker(
+          "Content & DLC License Mask",
+          selection: Binding(
+            get: { session.preferences.licenseMask },
+            set: { session.updateLicenseMask($0) }
+          )
+        ) {
+          ForEach(LicenseMaskOption.allCases) { option in
+            Text(option.displayLabel).tag(option)
+          }
+        }
+        .accessibilityIdentifier(AccessibilityID.settingsLicenseMaskPicker)
+        .accessibilityValue(session.preferences.licenseMask.displayLabel)
+
+        Text(
+          "Sets the offline Xbox 360 XAM license bitmask (xam.license_mask). "
+            + "Full Retail (-1) unlocks full titles and local DLC; Trial (0) emulates "
+            + "unlicensed trial mode."
+        )
+        .font(.caption)
+        .foregroundStyle(.secondary)
+      }
+
       Section("Clean-Room & Local Storage") {
         LabeledContent("Core HLE Kernel Status") {
           Label("Clean-Room BSD-3-Clause (Zero Firmware Required)", systemImage: "checkmark.shield")

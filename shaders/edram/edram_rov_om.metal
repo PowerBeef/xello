@@ -105,6 +105,9 @@ constant uint kFmt2_10_10_10_Float = 0x3Fu;
 constant uint kDepthFlagBoundsEnable = 1u << 0u;
 constant uint kDepthFlagRoundNearestEven = 1u << 1u;
 constant uint kDepthFlagPsExportZ = 1u << 2u;
+constant uint kDepthFlagPolyOffsetFrontEnable = 1u << 3u;
+constant uint kDepthFlagPolyOffsetBackEnable = 1u << 4u;
+constant uint kDepthFlagPolyOffsetSeparateBack = 1u << 5u;
 
 constant uint kDrawFlagDepthActive = 1u << 0u;
 constant uint kDrawFlagScissorEnable = 1u << 1u;
@@ -181,7 +184,7 @@ struct alignas(16) EdramRovDepthParams {
   float depth_bounds_min;
   float depth_bounds_max;
   uint flags;
-  uint reserved;
+  uint poly_offset_back_packed;  // Optional half2(back_scale, back_offset) when SeparateBack set
 };
 
 struct alignas(16) EdramRovDrawParams {
@@ -204,8 +207,8 @@ struct alignas(16) EdramRovDrawParams {
 
   uint scissor_right;
   uint scissor_bottom;
-  uint reserved_0;
-  uint reserved_1;
+  float poly_offset_scale;   // PA_SU_POLY_OFFSET_{FRONT,BACK}_SCALE
+  float poly_offset_offset;  // PA_SU_POLY_OFFSET_{FRONT,BACK}_OFFSET
 
   EdramRovRenderTargetParams rt[4];
   EdramRovDepthParams depth;
@@ -1055,6 +1058,26 @@ inline float2 xenos_rov_msaa_sample_offset(uint msaa, uint sample_idx) {
   return float2(0.0f, 0.0f);
 }
 
+// Exact Xenos PA_SU_POLY_OFFSET_* decal polygon-offset calculation (front/back-face aware).
+inline float xenos_rov_compute_poly_offset(float dz_dx, float dz_dy, bool front_facing,
+                                           constant EdramRovDrawParams& params) {
+  const uint dflags = params.depth.flags;
+  const bool enabled = front_facing ? ((dflags & kDepthFlagPolyOffsetFrontEnable) != 0u)
+                                    : ((dflags & kDepthFlagPolyOffsetBackEnable) != 0u);
+  if (!enabled) {
+    return 0.0f;
+  }
+  float scale = params.poly_offset_scale;
+  float offset = params.poly_offset_offset;
+  if (!front_facing && ((dflags & kDepthFlagPolyOffsetSeparateBack) != 0u)) {
+    const half2 back_so = as_type<half2>(params.depth.poly_offset_back_packed);
+    scale = float(back_so.x);
+    offset = float(back_so.y);
+  }
+  const float max_slope = max(fabs(dz_dx), fabs(dz_dy));
+  return max_slope * scale + offset;
+}
+
 // =============================================================================
 // Vertex Shader & Direct 10 MiB ROV Software Output-Merger ([[raster_order_group(0)]])
 // =============================================================================
@@ -1105,6 +1128,9 @@ fragment void edram_rov_om_fragment(
   // Compute screen-space depth derivatives in uniform quad control flow before early returns.
   const float dz_dx = dfdx(in.position.z);
   const float dz_dy = dfdy(in.position.z);
+  const bool ps_export_z = (params.depth.flags & kDepthFlagPsExportZ) != 0u;
+  const float poly_offset =
+      ps_export_z ? 0.0f : xenos_rov_compute_poly_offset(dz_dx, dz_dy, front_facing, params);
 
   const int sx_i = int(in.position.x) + params.window_offset_x;
   const int sy_i = int(in.position.y) + params.window_offset_y;
@@ -1146,7 +1172,6 @@ fragment void edram_rov_om_fragment(
 
   const float4 src_colors[4] = {in.color0, in.color1, in.color2, in.color3};
   const bool depth_active = (params.draw_flags & kDrawFlagDepthActive) != 0u;
-  const bool ps_export_z = (params.depth.flags & kDepthFlagPsExportZ) != 0u;
 
   for (uint s = 0u; s < num_samples; ++s) {
     if ((cov_mask & (1u << s)) == 0u) {
@@ -1157,7 +1182,7 @@ fragment void edram_rov_om_fragment(
     if (depth_active) {
       const float2 off =
           ps_export_z ? float2(0.0f) : xenos_rov_msaa_sample_offset(params.msaa_samples, s);
-      const float frag_z = in.position.z + dz_dx * off.x + dz_dy * off.y;
+      const float frag_z = in.position.z + dz_dx * off.x + dz_dy * off.y + poly_offset;
       const uint d_word_idx = xenos_rov_sample_word_index(
           params.depth.edram_base, params.depth.pitch_tiles, px + params.depth.subtile_offset_x,
           py + params.depth.subtile_offset_y, s, params.msaa_samples, false, true);
@@ -1505,8 +1530,8 @@ inline float4 xenos_rov_apply_rt0_blend_and_mask_spec(float4 src0, float4 src1, 
 }
 
 inline EdramRovImageblockSample xenos_rov_execute_imageblock_spec_sample(
-    EdramRovStageIn in, bool front_facing, uint sample_id, EdramRovImageblockSample cur,
-    constant EdramRovDrawParams& params) {
+    EdramRovStageIn in, bool front_facing, uint sample_id, float poly_offset,
+    EdramRovImageblockSample cur, constant EdramRovDrawParams& params) {
   EdramRovImageblockSample out = cur;
 
   const bool need_window_or_scissor =
@@ -1557,11 +1582,10 @@ inline EdramRovImageblockSample xenos_rov_execute_imageblock_spec_sample(
     }
   }
 
-  // 3. Compile-time-specialized Depth / Stencil Test.
+  // 3. Compile-time-specialized Depth / Stencil Test (including PA_SU_POLY_OFFSET_* decal bias).
   if (kSpecDepthFormat != kSpecAttachmentInactive) {
-    const RovDepthStencilResult ds_res =
-        xenos_rov_depth_stencil_test_spec(cur.depth_stencil, in.position.z, front_facing,
-                                          params.depth);
+    const RovDepthStencilResult ds_res = xenos_rov_depth_stencil_test_spec(
+        cur.depth_stencil, in.position.z + poly_offset, front_facing, params.depth);
     if (ds_res.write_ds) {
       out.depth_stencil = ds_res.new_ds_word;
     }
@@ -1612,8 +1636,18 @@ fragment EdramRovImageblockOut edram_rov_om_imageblock_1x_spec_fragment(
     bool front_facing [[front_facing]],
     EdramRovImageblockSample cur [[imageblock_data]],
     constant EdramRovDrawParams& params [[buffer(0)]]) {
+  float poly_offset = 0.0f;
+  if (kSpecDepthFormat != kSpecAttachmentInactive &&
+      (params.depth.flags & kDepthFlagPsExportZ) == 0u &&
+      (params.depth.flags & (kDepthFlagPolyOffsetFrontEnable | kDepthFlagPolyOffsetBackEnable)) !=
+          0u) {
+    const float dz_dx = dfdx(in.position.z);
+    const float dz_dy = dfdy(in.position.z);
+    poly_offset = xenos_rov_compute_poly_offset(dz_dx, dz_dy, front_facing, params);
+  }
   EdramRovImageblockOut out;
-  out.sample = xenos_rov_execute_imageblock_spec_sample(in, front_facing, 0u, cur, params);
+  out.sample =
+      xenos_rov_execute_imageblock_spec_sample(in, front_facing, 0u, poly_offset, cur, params);
   return out;
 }
 
@@ -1623,14 +1657,24 @@ fragment EdramRovImageblockOut edram_rov_om_imageblock_msaa_spec_fragment(
     uint sample_id [[sample_id]],
     EdramRovImageblockSample cur [[imageblock_data]],
     constant EdramRovDrawParams& params [[buffer(0)]]) {
+  float poly_offset = 0.0f;
+  if (kSpecDepthFormat != kSpecAttachmentInactive &&
+      (params.depth.flags & kDepthFlagPsExportZ) == 0u &&
+      (params.depth.flags & (kDepthFlagPolyOffsetFrontEnable | kDepthFlagPolyOffsetBackEnable)) !=
+          0u) {
+    const float dz_dx = dfdx(in.position.z);
+    const float dz_dy = dfdy(in.position.z);
+    poly_offset = xenos_rov_compute_poly_offset(dz_dx, dz_dy, front_facing, params);
+  }
   EdramRovImageblockOut out;
-  out.sample = xenos_rov_execute_imageblock_spec_sample(in, front_facing, sample_id, cur, params);
+  out.sample = xenos_rov_execute_imageblock_spec_sample(in, front_facing, sample_id, poly_offset,
+                                                        cur, params);
   return out;
 }
 
 inline EdramRovImageblockSample xenos_rov_execute_imageblock_sample(
-    EdramRovStageIn in, bool front_facing, uint sample_id, EdramRovImageblockSample cur,
-    constant EdramRovDrawParams& params) {
+    EdramRovStageIn in, bool front_facing, uint sample_id, float poly_offset,
+    EdramRovImageblockSample cur, constant EdramRovDrawParams& params) {
   EdramRovImageblockSample out = cur;
 
   const int sx_i = int(in.position.x) + params.window_offset_x;
@@ -1668,10 +1712,10 @@ inline EdramRovImageblockSample xenos_rov_execute_imageblock_sample(
     }
   }
 
-  // 3. Depth Bounds + 20e4 / D24S8 Depth & Front/Back Stencil Test.
+  // 3. Depth Bounds + 20e4 / D24S8 Depth & Front/Back Stencil Test (+ PA_SU_POLY_OFFSET_*).
   if ((params.draw_flags & kDrawFlagDepthActive) != 0u) {
-    const RovDepthStencilResult ds_res =
-        xenos_rov_depth_stencil_test(cur.depth_stencil, in.position.z, front_facing, params.depth);
+    const RovDepthStencilResult ds_res = xenos_rov_depth_stencil_test(
+        cur.depth_stencil, in.position.z + poly_offset, front_facing, params.depth);
     if (ds_res.write_ds) {
       out.depth_stencil = ds_res.new_ds_word;
     }
@@ -1719,8 +1763,17 @@ fragment EdramRovImageblockOut edram_rov_om_imageblock_1x_fragment(
     bool front_facing [[front_facing]],
     EdramRovImageblockSample cur [[imageblock_data]],
     constant EdramRovDrawParams& params [[buffer(0)]]) {
+  float poly_offset = 0.0f;
+  if ((params.draw_flags & kDrawFlagDepthActive) != 0u &&
+      (params.depth.flags & kDepthFlagPsExportZ) == 0u &&
+      (params.depth.flags & (kDepthFlagPolyOffsetFrontEnable | kDepthFlagPolyOffsetBackEnable)) !=
+          0u) {
+    const float dz_dx = dfdx(in.position.z);
+    const float dz_dy = dfdy(in.position.z);
+    poly_offset = xenos_rov_compute_poly_offset(dz_dx, dz_dy, front_facing, params);
+  }
   EdramRovImageblockOut out;
-  out.sample = xenos_rov_execute_imageblock_sample(in, front_facing, 0u, cur, params);
+  out.sample = xenos_rov_execute_imageblock_sample(in, front_facing, 0u, poly_offset, cur, params);
   return out;
 }
 
@@ -1730,8 +1783,18 @@ fragment EdramRovImageblockOut edram_rov_om_imageblock_msaa_fragment(
     uint sample_id [[sample_id]],
     EdramRovImageblockSample cur [[imageblock_data]],
     constant EdramRovDrawParams& params [[buffer(0)]]) {
+  float poly_offset = 0.0f;
+  if ((params.draw_flags & kDrawFlagDepthActive) != 0u &&
+      (params.depth.flags & kDepthFlagPsExportZ) == 0u &&
+      (params.depth.flags & (kDepthFlagPolyOffsetFrontEnable | kDepthFlagPolyOffsetBackEnable)) !=
+          0u) {
+    const float dz_dx = dfdx(in.position.z);
+    const float dz_dy = dfdy(in.position.z);
+    poly_offset = xenos_rov_compute_poly_offset(dz_dx, dz_dy, front_facing, params);
+  }
   EdramRovImageblockOut out;
-  out.sample = xenos_rov_execute_imageblock_sample(in, front_facing, sample_id, cur, params);
+  out.sample =
+      xenos_rov_execute_imageblock_sample(in, front_facing, sample_id, poly_offset, cur, params);
   return out;
 }
 

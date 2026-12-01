@@ -5,6 +5,8 @@
 
 #include "xello/base/cvar.h"
 #include "xello/base/endian.h"
+#include "xello/gpu/common/edram_math.h"
+#include "xello/gpu/metal4/edram_rov.h"
 #include "xello/gpu/ucode/module_info.h"
 #include "xello/gpu/ucode/msl4_emitter.h"
 #include "xello/gpu/ucode/ucode_analyzer.h"
@@ -17,14 +19,20 @@
 #include "xello/vfs/disc_image_device.h"
 #include "xello/vfs/virtual_file_system.h"
 
+#include <algorithm>
 #include <array>
+#include <bit>
 #include <catch2/catch_test_macros.hpp>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
+#include <limits>
 #include <memory>
 #include <span>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -3302,6 +3310,590 @@ TEST_CASE("Phase 7: AAA TitleID profiles/ & patches/ database validation",
     for (const auto& p : pf.patches) {
       CHECK_FALSE(p.is_enabled);
     }
+  }
+}
+
+namespace {
+
+// Exact C++ mirror of emitted MSL `xenos_cube(a, b)` for round-trip verification.
+std::array<float, 4U> RefXenosCube(const std::array<float, 4U>& a,
+                                   const std::array<float, 4U>& b) noexcept {
+  const float ax = std::fabs(a[2]);
+  const float ay = std::fabs(a[3]);
+  const float az = std::fabs(a[0]);
+  if (az >= ax && az >= ay) {
+    const float face = (a[0] < 0.0F) ? 5.0F : 4.0F;
+    const float sc = (a[0] < 0.0F) ? -b[1] : b[1];
+    return {-b[0], sc, 2.0F * a[0], face};
+  }
+  if (ay >= ax) {
+    const float face = (a[3] < 0.0F) ? 3.0F : 2.0F;
+    const float tc = (a[3] < 0.0F) ? -b[2] : b[2];
+    return {tc, b[1], 2.0F * a[3], face};
+  }
+  const float face = (a[2] < 0.0F) ? 1.0F : 0.0F;
+  const float sc = (a[2] < 0.0F) ? b[2] : -b[2];
+  return {-b[0], sc, 2.0F * a[2], face};
+}
+
+// Exact C++ mirror of emitted MSL `xenos_cube_face_uv_to_dir(s_biased, t_biased, face_id)`.
+std::array<float, 3U> RefXenosCubeFaceUvToDir(float s_biased, float t_biased,
+                                              float face_id) noexcept {
+  const float u = (s_biased - 1.5F) * 2.0F;
+  const float v = (t_biased - 1.5F) * 2.0F;
+  const float safe_face = std::isfinite(face_id) ? face_id : 0.0F;
+  const auto face =
+      static_cast<std::uint32_t>(std::clamp(std::floor(safe_face + 0.5F), 0.0F, 5.0F));
+  switch (face) {
+    case 0U:
+      return {1.0F, -v, -u};
+    case 1U:
+      return {-1.0F, -v, u};
+    case 2U:
+      return {u, 1.0F, v};
+    case 3U:
+      return {u, -1.0F, -v};
+    case 4U:
+      return {u, -v, 1.0F};
+    default:
+      return {-u, -v, -1.0F};
+  }
+}
+
+// Exact C++ mirror of emitted inline ROV `xenos_rov_float32_to_20e4` / `xenos_rov_20e4_to_float32`.
+std::uint32_t RefInlineRovFloat32To20e4(float x, bool round_nearest_even) noexcept {
+  const float pos = (x > 0.0F) ? x : 0.0F;
+  const float c = std::clamp(pos, 0.0F, std::bit_cast<float>(0x3FFFFFF8U));
+  const auto bits = std::bit_cast<std::uint32_t>(c);
+  const float scaled = c * std::bit_cast<float>(0x50800000U);
+  const auto sub_res =
+      static_cast<std::uint32_t>(round_nearest_even ? std::nearbyint(scaled) : std::trunc(scaled));
+  const std::uint32_t shifted = bits - 0x38000000U;
+  const std::uint32_t norm_res =
+      round_nearest_even ? ((shifted + 3U + ((shifted >> 3U) & 1U)) >> 3U) : (shifted >> 3U);
+  return (bits < 0x38800000U) ? sub_res : norm_res;
+}
+
+float RefInlineRov20e4ToFloat32(std::uint32_t bits24) noexcept {
+  const std::uint32_t d24 = bits24 & 0xFFFFFFU;
+  const float sub_val = static_cast<float>(d24) * std::bit_cast<float>(0x2E800000U);
+  const float norm_val = std::bit_cast<float>((d24 + 0x07000000U) << 3U);
+  return (d24 < 0x100000U) ? sub_val : norm_val;
+}
+
+// Exact C++ mirror of emitted inline ROV `xenos_rov_sample_word_offset`.
+std::uint32_t RefInlineRovSampleWordOffset(std::uint32_t px, std::uint32_t py,
+                                           std::uint32_t sample_idx, std::uint32_t edram_base,
+                                           std::uint32_t pitch_tiles, std::uint32_t msaa_samples,
+                                           bool is_64bpp, bool swap_depth_columns) noexcept {
+  const std::uint32_t msaa = std::min(msaa_samples, 2U);
+  const std::uint32_t w_shift = 2U - ((msaa == 2U) ? 1U : 0U) - (is_64bpp ? 1U : 0U);
+  const std::uint32_t tile_w = 20U << w_shift;
+  const std::uint32_t tile_x = (px / 20U) >> w_shift;
+  const std::uint32_t local_px = px - (tile_x * tile_w);
+  const std::uint32_t h_shift = (msaa == 0U) ? 4U : 3U;
+  const std::uint32_t tile_y = py >> h_shift;
+  const std::uint32_t local_py = py & ((1U << h_shift) - 1U);
+  const std::uint32_t tile_idx = (edram_base + tile_y * pitch_tiles + tile_x) & 0x7FFU;
+  const std::uint32_t msaa_x_scale = (msaa == 2U) ? 2U : 1U;
+  const std::uint32_t msaa_y_scale = (msaa == 0U) ? 1U : 2U;
+  const std::uint32_t sub_x = (msaa == 2U) ? ((sample_idx >> 1U) & 1U) : 0U;
+  const std::uint32_t sub_y = (msaa == 0U) ? 0U : (sample_idx & 1U);
+  const std::uint32_t sx = (local_px * msaa_x_scale + sub_x) * (is_64bpp ? 2U : 1U);
+  const std::uint32_t sy = local_py * msaa_y_scale + sub_y;
+  const std::uint32_t final_sx = swap_depth_columns ? ((sx < 40U) ? (sx + 40U) : (sx - 40U)) : sx;
+  return tile_idx * 1280U + sy * 80U + final_sx;
+}
+
+}  // namespace
+
+TEST_CASE("Sprint 1 P0-1: tfetchCube coordinate-space decode across all 6 cube faces",
+          "[gpu][ucode][p0]") {
+  SECTION("Exact mathematical round-trip of xenos_cube -> +1.5 bias -> xenos_cube_face_uv_to_dir") {
+    constexpr std::array<float, 7U> k_uv_samples = {-0.95F, -0.5F, -0.15F, 0.0F,
+                                                    0.2F,   0.65F, 0.95F};
+    // Test all 6 cube faces (+X, -X, +Y, -Y, +Z, -Z) at scale factors > 1 to verify division by
+    // 2*|ma|.
+    for (std::uint32_t expected_face = 0U; expected_face < 6U; ++expected_face) {
+      for (const float s : k_uv_samples) {
+        for (const float t : k_uv_samples) {
+          constexpr float k_scale = 2.5F;
+          float x = 0.0F;
+          float y = 0.0F;
+          float z = 0.0F;
+          switch (expected_face) {
+            case 0U:  // +X
+              x = k_scale;
+              y = -t * k_scale;
+              z = -s * k_scale;
+              break;
+            case 1U:  // -X
+              x = -k_scale;
+              y = -t * k_scale;
+              z = s * k_scale;
+              break;
+            case 2U:  // +Y
+              x = s * k_scale;
+              y = k_scale;
+              z = t * k_scale;
+              break;
+            case 3U:  // -Y
+              x = s * k_scale;
+              y = -k_scale;
+              z = -t * k_scale;
+              break;
+            case 4U:  // +Z
+              x = s * k_scale;
+              y = -t * k_scale;
+              z = k_scale;
+              break;
+            case 5U:  // -Z
+              x = -s * k_scale;
+              y = -t * k_scale;
+              z = -k_scale;
+              break;
+            default:
+              break;
+          }
+
+          // Standard Xenos HLSL sequence: cube r1, r0.zzxy, r0.yxzz
+          const std::array<float, 4U> a = {z, z, x, y};
+          const std::array<float, 4U> b = {y, x, z, z};
+          const auto cube_out = RefXenosCube(a, b);
+          REQUIRE(cube_out[3] == static_cast<float>(expected_face));
+
+          const float inv_2ma = 1.0F / std::fabs(cube_out[2]);
+          const float t_biased = cube_out[0] * inv_2ma + 1.5F;
+          const float s_biased = cube_out[1] * inv_2ma + 1.5F;
+          REQUIRE(s_biased >= 1.0F);
+          REQUIRE(s_biased <= 2.0F);
+          REQUIRE(t_biased >= 1.0F);
+          REQUIRE(t_biased <= 2.0F);
+
+          const auto dir = RefXenosCubeFaceUvToDir(s_biased, t_biased, cube_out[3]);
+          const float ma = std::max({std::fabs(x), std::fabs(y), std::fabs(z)});
+          CHECK(std::fabs(dir[0] - (x / ma)) < 1.0e-5F);
+          CHECK(std::fabs(dir[1] - (y / ma)) < 1.0e-5F);
+          CHECK(std::fabs(dir[2] - (z / ma)) < 1.0e-5F);
+
+          const float norm_in = std::sqrt(x * x + y * y + z * z);
+          const float norm_out = std::sqrt(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
+          const float cos_angle = (x * dir[0] + y * dir[1] + z * dir[2]) / (norm_in * norm_out);
+          CHECK(cos_angle > 0.999999F);
+        }
+      }
+    }
+
+    // Degenerate / out-of-range / NaN face_id values clamp deterministically into [0..5].
+    const auto nan_dir =
+        RefXenosCubeFaceUvToDir(1.5F, 1.5F, std::numeric_limits<float>::quiet_NaN());
+    CHECK(nan_dir == std::array<float, 3U>{1.0F, 0.0F, 0.0F});
+    const auto neg_dir = RefXenosCubeFaceUvToDir(1.5F, 1.5F, -3.0F);
+    CHECK(neg_dir == std::array<float, 3U>{1.0F, 0.0F, 0.0F});
+    const auto hi_dir = RefXenosCubeFaceUvToDir(1.5F, 1.5F, 9.0F);
+    CHECK(hi_dir == std::array<float, 3U>{0.0F, 0.0F, -1.0F});
+  }
+
+  SECTION(
+      "Emitted MSL 4.1 routes tfetchCube through xenos_cube_face_uv_to_dir (with & without CUBE)") {
+    // 1. Standard CUBE -> tfetchCube sequence with .yxw swizzle (s_biased, t_biased, face_id).
+    UcodeProgramBuilder b;
+    const std::uint8_t swiz_zzxy = EncodeAluSwizzle(
+        {SwizzleChannel::kZ, SwizzleChannel::kZ, SwizzleChannel::kX, SwizzleChannel::kY});
+    const std::uint8_t swiz_yxzz = EncodeAluSwizzle(
+        {SwizzleChannel::kY, SwizzleChannel::kX, SwizzleChannel::kZ, SwizzleChannel::kZ});
+    const std::uint32_t s_cube = b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kCube,
+        .vector_dest = 1U,
+        .vector_write_mask = 0xFU,
+        .src_reg = {0U, 0U, 0U},
+        .src_swiz = {swiz_zzxy, swiz_yxzz, 0U},
+    });
+    TextureFetchInstruction tf_cube{};
+    tf_cube.opcode = FetchOpcode::kTextureFetch;
+    tf_cube.src_reg = 1U;
+    tf_cube.src_swiz =
+        EncodeTextureSrcSwizzle({SwizzleChannel::kY, SwizzleChannel::kX, SwizzleChannel::kW});
+    tf_cube.dst_reg = 2U;
+    tf_cube.const_index = 0U;
+    tf_cube.dimension = TextureDimension::kCube;
+    const std::uint32_t s_tf = b.AddTFetchSlot(tf_cube);
+    const std::uint32_t s_out = b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMax,
+        .vector_dest = 0U,
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {2U, 2U, 0U},
+    });
+
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExec,
+        .address = s_cube,
+        .count = 1U,
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExec,
+        .address = s_tf,
+        .count = 1U,
+        .serialize = MakeFetchSequence(1U, true),
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kAlloc,
+        .alloc_type = AllocType::kInterpolators,
+        .alloc_size = 0U,
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExecEnd,
+        .address = s_out,
+        .count = 1U,
+    });
+
+    const CompiledShader res = CompileUcodeToMsl4(b.Build(), ShaderType::kPixel);
+    REQUIRE(res.ok);
+    CHECK(res.msl_source.find("inline float4 xenos_cube(float4 a, float4 b)") != std::string::npos);
+    CHECK(res.msl_source.find(
+              "inline float3 xenos_cube_face_uv_to_dir(float s_biased, float t_biased, float "
+              "face_id)") != std::string::npos);
+    CHECK(res.msl_source.find("tex_0.sample(smp_0, xenos_cube_face_uv_to_dir(r[1].y, r[1].x, "
+                              "r[1].w)") != std::string::npos);
+
+    // 2. tfetchCube WITHOUT any CUBEv ALU op (e.g. face UV computed in VS) still emits helper!
+    UcodeProgramBuilder b_no_cube;
+    TextureFetchInstruction tf_only = tf_cube;
+    tf_only.src_reg = 0U;
+    tf_only.src_swiz =
+        EncodeTextureSrcSwizzle({SwizzleChannel::kX, SwizzleChannel::kY, SwizzleChannel::kZ});
+    tf_only.dst_reg = 1U;
+    const std::uint32_t s_tf_only = b_no_cube.AddTFetchSlot(tf_only);
+    const std::uint32_t s_out_only = b_no_cube.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMax,
+        .vector_dest = 0U,
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {1U, 1U, 0U},
+    });
+    b_no_cube.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExec,
+        .address = s_tf_only,
+        .count = 1U,
+        .serialize = MakeFetchSequence(1U, true),
+    });
+    b_no_cube.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kAlloc,
+        .alloc_type = AllocType::kInterpolators,
+        .alloc_size = 0U,
+    });
+    b_no_cube.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExecEnd,
+        .address = s_out_only,
+        .count = 1U,
+    });
+
+    const CompiledShader res_no_cube = CompileUcodeToMsl4(b_no_cube.Build(), ShaderType::kPixel);
+    REQUIRE(res_no_cube.ok);
+    CHECK(res_no_cube.msl_source.find("inline float4 xenos_cube(") == std::string::npos);
+    CHECK(res_no_cube.msl_source.find("inline float3 xenos_cube_face_uv_to_dir(") !=
+          std::string::npos);
+    CHECK(res_no_cube.msl_source.find(
+              "tex_0.sample(smp_0, xenos_cube_face_uv_to_dir(r[0].x, r[0].y, r[0].z)") !=
+          std::string::npos);
+  }
+}
+
+TEST_CASE("Sprint 1 P0-2: Inline ROV 20e4 subnormals, 4x MSAA sample order & stencil/bounds/alpha",
+          "[gpu][ucode][p0]") {
+  SECTION("20e4 subnormals [2^-34, 2^-14) & normals exact bit parity with edram_math.cc") {
+    // Regression check for the 1024x reversed-Z subnormal bug:
+    // 2^-34 (0x2E800000) -> 0x000001; 2^-24 (0x33800000) -> 0x000400 (1024, NOT 1!);
+    // 2^-15 (0x38000000) -> 0x080000 (subnormal, NOT normal!); 2^-14 (0x38800000) -> 0x100000.
+    CHECK(RefInlineRovFloat32To20e4(std::bit_cast<float>(0x2E800000U), false) == 0x000001U);
+    CHECK(RefInlineRovFloat32To20e4(std::bit_cast<float>(0x33800000U), false) == 0x000400U);
+    CHECK(RefInlineRovFloat32To20e4(std::bit_cast<float>(0x38000000U), false) == 0x080000U);
+    CHECK(RefInlineRovFloat32To20e4(std::bit_cast<float>(0x38800000U), false) == 0x100000U);
+    CHECK(std::bit_cast<std::uint32_t>(RefInlineRov20e4ToFloat32(0x000001U)) == 0x2E800000U);
+    CHECK(std::bit_cast<std::uint32_t>(RefInlineRov20e4ToFloat32(0x000400U)) == 0x33800000U);
+    CHECK(std::bit_cast<std::uint32_t>(RefInlineRov20e4ToFloat32(0x080000U)) == 0x38000000U);
+    CHECK(std::bit_cast<std::uint32_t>(RefInlineRov20e4ToFloat32(0x100000U)) == 0x38800000U);
+
+    // Edge cases: NaN, negative, zero, underflow, max subnormal, carry into normal, max 20e4, +Inf.
+    const std::array<float, 16U> edge_vals = {
+        std::numeric_limits<float>::quiet_NaN(),
+        -1.0F,
+        -0.0F,
+        0.0F,
+        std::bit_cast<float>(0x2DF00000U),  // < 2^-35 -> 0
+        std::bit_cast<float>(0x2E000000U),  // 2^-35 (exact half step -> 0 RNE / 0 trunc)
+        std::bit_cast<float>(0x2E400000U),  // 1.5 * 2^-35 -> 1 RNE / 0 trunc
+        std::bit_cast<float>(0x2E800000U),  // 2^-34 (min subnormal)
+        std::bit_cast<float>(0x387FFFF0U),  // max subnormal (0xFFFFF * 2^-34)
+        std::bit_cast<float>(0x387FFFF8U),  // (0xFFFFF + 0.5) * 2^-34 (RNE carry -> 0x100000)
+        std::bit_cast<float>(0x38800000U),  // 2^-14 (min normal)
+        0.25F,
+        0.5F,
+        1.0F,
+        std::bit_cast<float>(0x3FFFFFF8U),  // 2.0 - 2^-20 (max 20e4)
+        std::numeric_limits<float>::infinity(),
+    };
+    for (const float v : edge_vals) {
+      for (const bool rne : {false, true}) {
+        const std::uint32_t got = RefInlineRovFloat32To20e4(v, rne);
+        const std::uint32_t expected = xello::gpu::Float32To20e4(v, rne);
+        CHECK(got == expected);
+      }
+    }
+
+    // Sweep subnormals [0..0xFFFFF] & normals [0x100000..0xFFFFFF] for exact round-trip parity.
+    for (std::uint32_t i = 0U; i <= 0xFFFFFU; i += 257U) {
+      const float f_inline = RefInlineRov20e4ToFloat32(i);
+      const float f_ref = xello::gpu::Float20e4To32(i);
+      REQUIRE(std::bit_cast<std::uint32_t>(f_inline) == std::bit_cast<std::uint32_t>(f_ref));
+      CHECK(RefInlineRovFloat32To20e4(f_inline, false) == i);
+      CHECK(RefInlineRovFloat32To20e4(f_inline, true) == i);
+    }
+    for (std::uint32_t i = 0x100000U; i <= 0xFFFFFFU; i += 4093U) {
+      const float f_inline = RefInlineRov20e4ToFloat32(i);
+      const float f_ref = xello::gpu::Float20e4To32(i);
+      REQUIRE(std::bit_cast<std::uint32_t>(f_inline) == std::bit_cast<std::uint32_t>(f_ref));
+      CHECK(RefInlineRovFloat32To20e4(f_inline, false) == i);
+      CHECK(RefInlineRovFloat32To20e4(f_inline, true) == i);
+    }
+  }
+
+  SECTION("4x MSAA (plus 1x/2x, 32/64bpp, depth column swap) sample word index parity") {
+    // Explicit 4x MSAA sub_x / sub_y order check at pixel (0, 0) in 32bpp color:
+    //   sample 0: (sub_x=0, sub_y=0) -> word 0
+    //   sample 1: (sub_x=0, sub_y=1) -> word 80 (row 1, col 0)
+    //   sample 2: (sub_x=1, sub_y=0) -> word 1  (row 0, col 1)
+    //   sample 3: (sub_x=1, sub_y=1) -> word 81 (row 1, col 1)
+    CHECK(RefInlineRovSampleWordOffset(0U, 0U, 0U, 0U, 16U, 2U, false, false) == 0U);
+    CHECK(RefInlineRovSampleWordOffset(0U, 0U, 1U, 0U, 16U, 2U, false, false) == 80U);
+    CHECK(RefInlineRovSampleWordOffset(0U, 0U, 2U, 0U, 16U, 2U, false, false) == 1U);
+    CHECK(RefInlineRovSampleWordOffset(0U, 0U, 3U, 0U, 16U, 2U, false, false) == 81U);
+
+    constexpr std::array<std::uint32_t, 9U> k_xs = {0U, 1U, 19U, 20U, 39U, 40U, 79U, 80U, 127U};
+    constexpr std::array<std::uint32_t, 7U> k_ys = {0U, 1U, 7U, 8U, 15U, 16U, 31U};
+    for (const auto msaa : {MsaaSamples::k1X, MsaaSamples::k2X, MsaaSamples::k4X}) {
+      const std::uint32_t msaa_u = static_cast<std::uint32_t>(msaa);
+      const std::uint32_t num_samples =
+          (msaa == MsaaSamples::k4X) ? 4U : ((msaa == MsaaSamples::k2X) ? 2U : 1U);
+      for (const bool is_64bpp : {false, true}) {
+        for (const bool is_depth : {false, true}) {
+          if (is_depth && is_64bpp) {
+            continue;
+          }
+          for (const std::uint32_t px : k_xs) {
+            for (const std::uint32_t py : k_ys) {
+              for (std::uint32_t s = 0U; s < num_samples; ++s) {
+                const std::uint32_t inline_bytes =
+                    RefInlineRovSampleWordOffset(px, py, s, 720U, 16U, msaa_u, is_64bpp, is_depth) *
+                    4U;
+                const std::uint32_t ref_bytes = xello::gpu::metal4::EdramSampleOffsetBytes(
+                    720U, 16U, px, py, s, msaa, is_64bpp, is_depth);
+                REQUIRE(inline_bytes == ref_bytes);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  SECTION(
+      "XelloRovOmParamsLayout 112 B ABI + stencil, depth-bounds, alpha-test & poly-offset MSL") {
+    STATIC_REQUIRE(sizeof(XelloRovOmParamsLayout) == 112U);
+    STATIC_REQUIRE(alignof(XelloRovOmParamsLayout) == 16U);
+
+    XelloRovOmParamsLayout rov_params{};
+    rov_params.SetStencilRefMask(0x00A5FF12U, 0x005A0F34U);
+    rov_params.SetDepthBoundsD24(0x000001U, 0x0FFFFFU);
+    CHECK((rov_params.stencil_ref_mask & 0x00FFFFFFU) == 0x00A5FF12U);
+    CHECK((rov_params.stencil_ref_mask_bf & 0x00FFFFFFU) == 0x005A0F34U);
+    CHECK(rov_params.DepthBoundsMinD24() == 0x000001U);
+    CHECK(rov_params.DepthBoundsMaxD24() == 0x0FFFFFU);
+
+    // Updating stencil masks must not clobber packed 24-bit depth bounds and vice versa.
+    rov_params.SetStencilRefMask(0x00112233U, 0x00445566U);
+    CHECK(rov_params.DepthBoundsMinD24() == 0x000001U);
+    CHECK(rov_params.DepthBoundsMaxD24() == 0x0FFFFFU);
+    rov_params.SetDepthBoundsD24(0x123456U, 0xFEDCBAU);
+    CHECK((rov_params.stencil_ref_mask & 0x00FFFFFFU) == 0x00112233U);
+    CHECK((rov_params.stencil_ref_mask_bf & 0x00FFFFFFU) == 0x00445566U);
+    CHECK(rov_params.DepthBoundsMinD24() == 0x123456U);
+    CHECK(rov_params.DepthBoundsMaxD24() == 0xFEDCBAU);
+
+    rov_params.SetAlphaTest(true, 6U);  // kGreaterEqual
+    CHECK((rov_params.flags & rov_om_flag_alpha_test_enable) != 0U);
+    CHECK(((rov_params.flags & rov_om_flag_alpha_func_mask) >> rov_om_flag_alpha_func_shift) == 6U);
+
+    rov_params.SetPolygonOffset(true, false, -1.5F, -0.0001F);
+    CHECK((rov_params.flags & rov_om_flag_poly_offset_front_enable) != 0U);
+    CHECK((rov_params.flags & rov_om_flag_poly_offset_back_enable) == 0U);
+    CHECK(rov_params.poly_offset_scale == -1.5F);
+    CHECK(rov_params.poly_offset_offset == -0.0001F);
+
+    // Emit a ROV pixel shader and verify every unified helper & OM stage in MSL 4.1 output.
+    UcodeProgramBuilder ps_b;
+    const std::uint32_t s_col = ps_b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMax,
+        .vector_dest = 0U,
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {0U, 0U, 0U},
+    });
+    ps_b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kAlloc,
+        .alloc_type = AllocType::kInterpolators,
+        .alloc_size = 0U,
+    });
+    ps_b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExecEnd,
+        .address = s_col,
+        .count = 1U,
+    });
+
+    MslEmitOptions rov_opts{};
+    rov_opts.rov_edram_mode = true;
+    const CompiledShader rov = CompileUcodeToMsl4(ps_b.Build(), ShaderType::kPixel, rov_opts);
+    REQUIRE(rov.ok);
+
+    // 20e4 subnormal threshold (0x38800000) and 2^34 / 2^-34 scale (0x50800000 / 0x2E800000).
+    CHECK(rov.msl_source.find("0x38800000u") != std::string::npos);
+    CHECK(rov.msl_source.find("0x50800000u") != std::string::npos);
+    CHECK(rov.msl_source.find("0x2E800000u") != std::string::npos);
+    CHECK(rov.msl_source.find("16777216.0f") == std::string::npos);
+
+    // Exact 4x MSAA sample tile ordering matching EdramSampleOffsetBytes.
+    CHECK(
+        rov.msl_source.find("const uint sub_x = (msaa == 2u) ? ((sample_idx >> 1u) & 1u) : 0u;") !=
+        std::string::npos);
+    CHECK(rov.msl_source.find("const uint sub_y = (msaa == 0u) ? 0u : (sample_idx & 1u);") !=
+          std::string::npos);
+
+    // Full front/back stencil, depth-bounds, alpha-test, and ZERO `(void)is_front_facing;`.
+    CHECK(rov.msl_source.find("(void)is_front_facing;") == std::string::npos);
+    CHECK(rov.msl_source.find("const bool use_bf = (!is_front_facing) && backface_en;") !=
+          std::string::npos);
+    CHECK(rov.msl_source.find("xenos_rov_apply_stencil_op(") != std::string::npos);
+    CHECK(rov.msl_source.find("st_fail_op") != std::string::npos);
+    CHECK(rov.msl_source.find("st_zfail_op") != std::string::npos);
+    CHECK(rov.msl_source.find("st_zpass_op") != std::string::npos);
+    CHECK(rov.msl_source.find("depth_bounds_en && (old_d24 < min_bound_d24 || old_d24 > "
+                              "max_bound_d24)") != std::string::npos);
+    CHECK(rov.msl_source.find("xenos_rov_compare_f32(out.color0.a, sys.alpha_test_ref, "
+                              "alpha_func)") != std::string::npos);
+    CHECK(rov.msl_source.find("static_assert(sizeof(XelloRovOmParams) == 112u") !=
+          std::string::npos);
+  }
+}
+
+TEST_CASE("Sprint 1 P0-7: Tier-B ROV decal polygon-offset & Tier-A/Tier-B native oDepth routing",
+          "[gpu][ucode][p0]") {
+  SECTION(
+      "Pixel shader with predicated oDepth: Tier-A [[depth(any)]] & Tier-B ROV "
+      "oDepth/poly-offset") {
+    UcodeProgramBuilder ps_b;
+
+    // Slot 0: set predicate p0 = (r0.w > 0.0f) and export color0 = r0.
+    const std::uint32_t s_start = ps_b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMax,
+        .scalar_opc = AluScalarOpcode::kPredSetGt,
+        .vector_dest = 0U,
+        .vector_write_mask = 0xFU,
+        .scalar_dest = 1U,
+        .scalar_write_mask = 0x1U,
+        .export_data = true,
+        .src_reg = {0U, 0U, 0U},
+        .src_swiz = {0U, 0U,
+                     EncodeAluSwizzle({SwizzleChannel::kW, SwizzleChannel::kW, SwizzleChannel::kW,
+                                       SwizzleChannel::kW})},
+    });
+    // Slot 1: predicated scalar export oDepth = c[0].x when p0 is true.
+    ps_b.AddAluSlot(AluInstruction{
+        .scalar_opc = AluScalarOpcode::kAdds,
+        .scalar_dest = static_cast<std::uint8_t>(export_depth),
+        .scalar_write_mask = 0x1U,
+        .export_data = true,
+        .src_reg = {0U, 0U, 0U},
+        .src_is_const = {false, false, true},
+        .pred_select = AluPredicateSelect::kEqual,
+        .pred_condition = true,
+    });
+
+    ps_b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kAlloc,
+        .alloc_type = AllocType::kInterpolators,
+        .alloc_size = 0U,
+    });
+    ps_b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExecEnd,
+        .address = s_start,
+        .count = 2U,
+    });
+
+    const std::vector<std::uint32_t> dwords = ps_b.Build();
+
+    // 1. Tier-A Native TBDR: [[depth(any)]], default initialized to stage_in.position.z, overridden
+    //    on predicated oDepth export.
+    const CompiledShader tier_a = CompileUcodeToMsl4(dwords, ShaderType::kPixel);
+    REQUIRE(tier_a.ok);
+    CHECK(tier_a.ir_module.metadata.writes_depth);
+    CHECK(tier_a.msl_source.find("float depth [[depth(any)]];") != std::string::npos);
+    CHECK(tier_a.msl_source.find("out.depth = stage_in.position.z;") != std::string::npos);
+    CHECK(tier_a.msl_source.find("if (p0) {\n    out.depth = s_") != std::string::npos);
+
+    // 2. Tier-B Bit-Exact ROV: uniform-flow dfdx/dfdy before shader body, front/back polygon offset
+    //    bypassed when out.writes_depth == true, and native oDepth override of stage_in.position.z.
+    MslEmitOptions rov_opts{};
+    rov_opts.rov_edram_mode = true;
+    const CompiledShader tier_b = CompileUcodeToMsl4(dwords, ShaderType::kPixel, rov_opts);
+    REQUIRE(tier_b.ok);
+    CHECK(tier_b.uses_rov_edram);
+
+    const std::size_t pos_dz =
+        tier_b.msl_source.find("const float rov_dz_dx = dfdx(stage_in.position.z);");
+    const std::size_t pos_dy =
+        tier_b.msl_source.find("const float rov_dz_dy = dfdy(stage_in.position.z);");
+    const std::size_t pos_odepth = tier_b.msl_source.find("out.writes_depth = true;");
+    REQUIRE(pos_dz != std::string::npos);
+    REQUIRE(pos_dy != std::string::npos);
+    REQUIRE(pos_odepth != std::string::npos);
+    // Derivatives MUST be evaluated in uniform quad control flow BEFORE the shader body!
+    CHECK(pos_dz < pos_odepth);
+    CHECK(pos_dy < pos_odepth);
+
+    CHECK(tier_b.msl_source.find("xenos_rov_compute_poly_offset(") != std::string::npos);
+    CHECK(tier_b.msl_source.find("const float max_slope = max(fabs(dz_dx), fabs(dz_dy));") !=
+          std::string::npos);
+    CHECK(tier_b.msl_source.find("return max_slope * scale + offset;") != std::string::npos);
+    CHECK(tier_b.msl_source.find("float base_frag_z = out.writes_depth ? out.depth : "
+                                 "stage_in.position.z;") != std::string::npos);
+    CHECK(tier_b.msl_source.find("out.writes_depth ? 0.0f\n") != std::string::npos);
+  }
+
+  SECTION("shaders/edram/edram_rov_om.metal decal polygon-offset & ps_export_z parity") {
+    const std::filesystem::path repo_root = std::filesystem::path(__FILE__)
+                                                .parent_path()
+                                                .parent_path()
+                                                .parent_path()
+                                                .parent_path()
+                                                .parent_path();
+    const std::filesystem::path rov_metal = repo_root / "shaders" / "edram" / "edram_rov_om.metal";
+    REQUIRE(std::filesystem::exists(rov_metal));
+    std::ifstream ifs(rov_metal);
+    REQUIRE(ifs.good());
+    std::ostringstream ss;
+    ss << ifs.rdbuf();
+    const std::string msl = ss.str();
+
+    CHECK(msl.find("kDepthFlagPolyOffsetFrontEnable") != std::string::npos);
+    CHECK(msl.find("kDepthFlagPolyOffsetBackEnable") != std::string::npos);
+    CHECK(msl.find("xenos_rov_compute_poly_offset(") != std::string::npos);
+    CHECK(msl.find("max(fabs(dz_dx), fabs(dz_dy))") != std::string::npos);
+    CHECK(msl.find("float poly_offset_scale;") != std::string::npos);
+    CHECK(msl.find("float poly_offset_offset;") != std::string::npos);
+    CHECK(msl.find("ps_export_z ? 0.0f : xenos_rov_compute_poly_offset(") != std::string::npos);
+    CHECK(msl.find("static_assert(sizeof(EdramRovDepthParams) == 48u") != std::string::npos);
+    CHECK(msl.find("static_assert(sizeof(EdramRovDrawParams) == 256u") != std::string::npos);
   }
 }
 

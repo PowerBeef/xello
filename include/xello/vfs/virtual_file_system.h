@@ -23,6 +23,7 @@ namespace xello::vfs {
 inline constexpr std::string_view kCdromDevicePath = R"(\Device\Cdrom0)";
 inline constexpr std::string_view kHarddiskPartition1Path = R"(\Device\Harddisk0\Partition1)";
 inline constexpr std::string_view kCacheDevicePath = R"(\Device\Harddisk0\Cache0)";
+inline constexpr std::string_view kScratchDevicePath = R"(\Device\Harddisk0\SystemAuxPartition)";
 inline constexpr std::string_view kContentDevicePath = R"(\Device\Content0)";
 inline constexpr std::string_view kUpdateDevicePath = R"(\Device\Update0)";
 

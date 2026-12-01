@@ -8,6 +8,7 @@
 #include "xello/kernel/hle_abi.h"
 #include "xello/kernel/xboxkrnl.h"
 #include "xello/memory/memory.h"
+#include "xello/memory/mmio.h"
 
 #include "xboxkrnl_internal.h"
 
@@ -100,7 +101,54 @@ void MutateLiveXmaContextDataLocked(memory::Memory& mem, apu::XmaDecoder& decode
   }
 }
 
+void EnsureFallbackXmaMmioRegisteredLocked(KernelState& ks, XboxkrnlState& state) {
+  memory::Memory* mem = ks.memory();
+  if (mem == nullptr || !mem->IsInitialized() || state.fallback_xma_mmio_registered) {
+    return;
+  }
+  if (mem->mmio_registry().IsMmioAddress(memory::xma_mmio_base)) {
+    return;
+  }
+  auto regs = std::make_shared<FallbackXmaMmioRegs>();
+  const bool ok = mem->mmio_registry().RegisterRange(
+      memory::xma_mmio_base, memory::xma_mmio_size,
+      [regs](std::uint32_t guest_addr) -> std::uint32_t {
+        const std::uint32_t reg_idx = (guest_addr - memory::xma_mmio_base) >> 2U;
+        return (reg_idx < regs->words.size()) ? regs->words[reg_idx].load(std::memory_order_relaxed)
+                                              : 0U;
+      },
+      [regs](std::uint32_t guest_addr, std::uint32_t value) {
+        const std::uint32_t reg_idx = (guest_addr - memory::xma_mmio_base) >> 2U;
+        if (reg_idx < regs->words.size()) {
+          regs->words[reg_idx].store(value, std::memory_order_relaxed);
+        }
+      },
+      "xma-mmio-fallback");
+  if (ok) {
+    state.fallback_xma_mmio_regs = std::move(regs);
+    state.fallback_xma_mmio_registered = true;
+  }
+}
+
 }  // namespace
+
+void UnregisterFallbackXmaMmio(KernelState& ks, const std::shared_ptr<XboxkrnlState>& state) {
+  if (!state) {
+    return;
+  }
+  bool should_unregister = false;
+  {
+    std::scoped_lock lock(state->audio_mutex);
+    should_unregister = state->fallback_xma_mmio_registered;
+    state->fallback_xma_mmio_registered = false;
+    state->fallback_xma_mmio_regs.reset();
+  }
+  if (should_unregister) {
+    if (memory::Memory* mem = ks.memory(); mem != nullptr && mem->IsInitialized()) {
+      (void)mem->mmio_registry().UnregisterRange(memory::xma_mmio_base);
+    }
+  }
+}
 
 // ============================================================================
 // XAudio Render Driver & Volume Ordinals
@@ -187,6 +235,12 @@ void XAudioRegisterRenderDriverClient(KernelState& ks, cpu::ppc::PPCContext& ctx
     return;
   }
 
+  {
+    const auto state = GetXboxkrnlState(ks);
+    std::scoped_lock lock(state->audio_mutex);
+    EnsureFallbackXmaMmioRegisteredLocked(ks, *state);
+  }
+
   mem->Write<std::uint32_t>(out_index_ptr, client_index);
   ReturnStatus(ctx, x_status_success);
 }
@@ -243,6 +297,7 @@ void XMACreateContext(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   apu::XmaDecoder* decoder = GetLiveXmaDecoder(ks);
   const auto state = GetXboxkrnlState(ks);
   std::scoped_lock lock(state->audio_mutex);
+  EnsureFallbackXmaMmioRegisteredLocked(ks, *state);
   for (std::uint32_t idx = 0U; idx < xma_context_count; ++idx) {
     XmaContextRecord& rec = state->xma_contexts[idx];
     if (!rec.allocated) {

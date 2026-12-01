@@ -16,6 +16,8 @@ struct GameInspectorView: View {
   @State private var isEditorExpanded = false
   @State private var validationIssue: TomlValidationIssue?
   @State private var saveConfirmation: String?
+  @State private var discoveredExecutables: [PackageExecutableEntry] = []
+  @State private var selectedXexRelativePath = ""
 
   // Scoped quick override pickers synchronized to TOML source
   @State private var quickEdramMode = "inherit"
@@ -46,6 +48,12 @@ struct GameInspectorView: View {
     }
     .onChange(of: game.id) {
       loadProfileState()
+    }
+    .task(id: game.id) {
+      let entries = await EmulatorSession.discoverExecutables(at: game.primaryPath)
+      guard !Task.isCancelled else { return }
+      discoveredExecutables = entries
+      selectedXexRelativePath = entries.first?.relativePath ?? ""
     }
   }
 
@@ -88,8 +96,28 @@ struct GameInspectorView: View {
         }
       }
 
+      if discoveredExecutables.count > 1 {
+        VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+          Text("Executable (.xex)")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+          Picker("Executable (.xex)", selection: $selectedXexRelativePath) {
+            ForEach(discoveredExecutables) { entry in
+              Text(entry.displayLabel).tag(entry.relativePath)
+            }
+          }
+          .labelsHidden()
+          .frame(maxWidth: .infinity)
+          .accessibilityIdentifier(AccessibilityID.libraryXexPicker)
+        }
+      }
+
       Button {
-        session.launch(game: game)
+        let chosenXex =
+          discoveredExecutables.count > 1 && !selectedXexRelativePath.isEmpty
+          ? selectedXexRelativePath
+          : nil
+        session.launch(game: game, xexRelativePath: chosenXex)
       } label: {
         Label("Play Title", systemImage: "play.fill")
           .frame(maxWidth: .infinity)

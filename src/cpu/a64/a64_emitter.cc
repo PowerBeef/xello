@@ -9,6 +9,7 @@
 #include <bit>
 #include <cassert>
 #include <cstring>
+#include <limits>
 
 namespace xello::cpu::a64 {
 
@@ -18,42 +19,201 @@ using namespace Xbyak_aarch64;
 
 // Custom xbyak_aarch64 allocator disabling mprotect on our plain-RAM scratch buffer.
 // W^X protection and sys_icache_invalidate are managed exclusively by A64CodeCache::CommitCode.
+// Accessed via function-local static to eliminate any global static initialization order fiasco.
 struct NoProtectAllocator final : public Allocator {
   [[nodiscard]] bool useProtect() const override { return false; }
 };
 
-NoProtectAllocator g_no_protect_allocator;
-
-[[nodiscard]] bool InstrNeedsHelperSave(const hir::HIRInstr* instr) noexcept {
-  switch (instr->opcode) {
-    case hir::Opcode::kCall:
-    case hir::Opcode::kCallIndirect:
-    case hir::Opcode::kCallExtern:
-    case hir::Opcode::kLoad:
-    case hir::Opcode::kStore:
-    case hir::Opcode::kLoadAcquireReserve:
-    case hir::Opcode::kStoreReleaseConditional:
-    case hir::Opcode::kLoadClock:
-    case hir::Opcode::kVecLog2:
-    case hir::Opcode::kVecExp2:
-    case hir::Opcode::kVecPack:
-    case hir::Opcode::kVecUnpack:
-    case hir::Opcode::kVecShiftLeft:
-    case hir::Opcode::kVecShiftRight:
-    case hir::Opcode::kVecShiftArithRight:
-    case hir::Opcode::kTrap:
-    case hir::Opcode::kDebugBreak:
-      return true;
-    default:
-      return false;
-  }
+[[nodiscard]] NoProtectAllocator& GetNoProtectAllocator() noexcept {
+  static NoProtectAllocator allocator;
+  return allocator;
 }
+
+// Compile-time consteval builder for the deterministic constinit opcode dispatch table.
+// Every hir::Opcode [0 .. hir::opcode_count - 1] is explicitly bound and validated via
+// static_assert so enum additions/reorders can NEVER misroute or depend on global ctors.
+consteval std::array<A64Emitter::OpcodeDispatchEntry, hir::opcode_count>
+BuildOpcodeDispatchTable() noexcept {
+  std::array<A64Emitter::OpcodeDispatchEntry, hir::opcode_count> table{};
+
+  auto bind = [&](hir::Opcode op, A64Emitter::OpcodeEmitFn fn,
+                  bool needs_helper_save = false) constexpr noexcept {
+    table[static_cast<std::size_t>(op)] = A64Emitter::OpcodeDispatchEntry{
+        .emit_fn = fn,
+        .needs_helper_save = needs_helper_save,
+    };
+  };
+
+  // ---- Constants, Conversions & Integer ALU (a64_seq_alu.cc) ----
+  bind(hir::Opcode::kComment, &A64Emitter::EmitAluInstr);
+  bind(hir::Opcode::kNop, &A64Emitter::EmitAluInstr);
+  bind(hir::Opcode::kAssign, &A64Emitter::EmitAluInstr);
+  bind(hir::Opcode::kCast, &A64Emitter::EmitAluInstr);
+  bind(hir::Opcode::kZeroExtend, &A64Emitter::EmitAluInstr);
+  bind(hir::Opcode::kSignExtend, &A64Emitter::EmitAluInstr);
+  bind(hir::Opcode::kTruncate, &A64Emitter::EmitAluInstr);
+  bind(hir::Opcode::kConvert, &A64Emitter::EmitAluInstr);
+  bind(hir::Opcode::kRound, &A64Emitter::EmitAluInstr);
+  bind(hir::Opcode::kByteSwap, &A64Emitter::EmitAluInstr);
+  bind(hir::Opcode::kAdd, &A64Emitter::EmitAluInstr);
+  bind(hir::Opcode::kAddWithCarry, &A64Emitter::EmitAluInstr);
+  bind(hir::Opcode::kSub, &A64Emitter::EmitAluInstr);
+  bind(hir::Opcode::kMul, &A64Emitter::EmitAluInstr);
+  bind(hir::Opcode::kMulHi, &A64Emitter::EmitAluInstr);
+  bind(hir::Opcode::kDiv, &A64Emitter::EmitAluInstr);
+  bind(hir::Opcode::kNeg, &A64Emitter::EmitAluInstr);
+  bind(hir::Opcode::kAbs, &A64Emitter::EmitAluInstr);
+  bind(hir::Opcode::kAnd, &A64Emitter::EmitAluInstr);
+  bind(hir::Opcode::kOr, &A64Emitter::EmitAluInstr);
+  bind(hir::Opcode::kXor, &A64Emitter::EmitAluInstr);
+  bind(hir::Opcode::kNot, &A64Emitter::EmitAluInstr);
+  bind(hir::Opcode::kShl, &A64Emitter::EmitAluInstr);
+  bind(hir::Opcode::kShr, &A64Emitter::EmitAluInstr);
+  bind(hir::Opcode::kSha, &A64Emitter::EmitAluInstr);
+  bind(hir::Opcode::kRotateLeft, &A64Emitter::EmitAluInstr);
+  bind(hir::Opcode::kCountLeadingZeros, &A64Emitter::EmitAluInstr);
+  bind(hir::Opcode::kPopCount, &A64Emitter::EmitAluInstr);
+  bind(hir::Opcode::kSelect, &A64Emitter::EmitAluInstr);
+  bind(hir::Opcode::kCompareEq, &A64Emitter::EmitAluInstr);
+  bind(hir::Opcode::kCompareNe, &A64Emitter::EmitAluInstr);
+  bind(hir::Opcode::kCompareSlt, &A64Emitter::EmitAluInstr);
+  bind(hir::Opcode::kCompareSle, &A64Emitter::EmitAluInstr);
+  bind(hir::Opcode::kCompareSgt, &A64Emitter::EmitAluInstr);
+  bind(hir::Opcode::kCompareSge, &A64Emitter::EmitAluInstr);
+  bind(hir::Opcode::kCompareUlt, &A64Emitter::EmitAluInstr);
+  bind(hir::Opcode::kCompareUle, &A64Emitter::EmitAluInstr);
+  bind(hir::Opcode::kCompareUgt, &A64Emitter::EmitAluInstr);
+  bind(hir::Opcode::kCompareUge, &A64Emitter::EmitAluInstr);
+  bind(hir::Opcode::kDidCarry, &A64Emitter::EmitAluInstr);
+  bind(hir::Opcode::kDidSaturate, &A64Emitter::EmitAluInstr);
+  bind(hir::Opcode::kExtractBit, &A64Emitter::EmitAluInstr);
+  bind(hir::Opcode::kSetBit, &A64Emitter::EmitAluInstr);
+
+  // ---- Scalar FPU (a64_seq_fpu.cc) ----
+  bind(hir::Opcode::kFpAdd, &A64Emitter::EmitFpuInstr);
+  bind(hir::Opcode::kFpSub, &A64Emitter::EmitFpuInstr);
+  bind(hir::Opcode::kFpMul, &A64Emitter::EmitFpuInstr);
+  bind(hir::Opcode::kFpDiv, &A64Emitter::EmitFpuInstr);
+  bind(hir::Opcode::kFpMulAdd, &A64Emitter::EmitFpuInstr);
+  bind(hir::Opcode::kFpMulSub, &A64Emitter::EmitFpuInstr);
+  bind(hir::Opcode::kFpNeg, &A64Emitter::EmitFpuInstr);
+  bind(hir::Opcode::kFpAbs, &A64Emitter::EmitFpuInstr);
+  bind(hir::Opcode::kFpSqrt, &A64Emitter::EmitFpuInstr);
+  bind(hir::Opcode::kFpRecip, &A64Emitter::EmitFpuInstr);
+  bind(hir::Opcode::kFpRsqrt, &A64Emitter::EmitFpuInstr);
+  bind(hir::Opcode::kFpMin, &A64Emitter::EmitFpuInstr);
+  bind(hir::Opcode::kFpMax, &A64Emitter::EmitFpuInstr);
+  bind(hir::Opcode::kFpCompareEq, &A64Emitter::EmitFpuInstr);
+  bind(hir::Opcode::kFpCompareLt, &A64Emitter::EmitFpuInstr);
+  bind(hir::Opcode::kFpCompareLe, &A64Emitter::EmitFpuInstr);
+  bind(hir::Opcode::kFpCompareGt, &A64Emitter::EmitFpuInstr);
+  bind(hir::Opcode::kFpCompareGe, &A64Emitter::EmitFpuInstr);
+  bind(hir::Opcode::kFpCompareUnordered, &A64Emitter::EmitFpuInstr);
+  bind(hir::Opcode::kFpSelect, &A64Emitter::EmitFpuInstr);
+  bind(hir::Opcode::kFpIsNan, &A64Emitter::EmitFpuInstr);
+
+  // ---- 128-bit SIMD / VMX128 (a64_seq_vec.cc) ----
+  bind(hir::Opcode::kVecLoadConst, &A64Emitter::EmitVecInstr);
+  bind(hir::Opcode::kVecSplat, &A64Emitter::EmitVecInstr);
+  bind(hir::Opcode::kVecExtract, &A64Emitter::EmitVecInstr);
+  bind(hir::Opcode::kVecInsert, &A64Emitter::EmitVecInstr);
+  bind(hir::Opcode::kVecPermute, &A64Emitter::EmitVecInstr);
+  bind(hir::Opcode::kVecSwizzle, &A64Emitter::EmitVecInstr);
+  bind(hir::Opcode::kVecShiftLeft, &A64Emitter::EmitVecInstr, true);
+  bind(hir::Opcode::kVecShiftRight, &A64Emitter::EmitVecInstr, true);
+  bind(hir::Opcode::kVecShiftArithRight, &A64Emitter::EmitVecInstr, true);
+  bind(hir::Opcode::kVecAdd, &A64Emitter::EmitVecInstr);
+  bind(hir::Opcode::kVecSub, &A64Emitter::EmitVecInstr);
+  bind(hir::Opcode::kVecMul, &A64Emitter::EmitVecInstr);
+  bind(hir::Opcode::kVecMulAdd, &A64Emitter::EmitVecInstr);
+  bind(hir::Opcode::kVecNeg, &A64Emitter::EmitVecInstr);
+  bind(hir::Opcode::kVecAbs, &A64Emitter::EmitVecInstr);
+  bind(hir::Opcode::kVecMin, &A64Emitter::EmitVecInstr);
+  bind(hir::Opcode::kVecMax, &A64Emitter::EmitVecInstr);
+  bind(hir::Opcode::kVecAnd, &A64Emitter::EmitVecInstr);
+  bind(hir::Opcode::kVecAndNot, &A64Emitter::EmitVecInstr);
+  bind(hir::Opcode::kVecOr, &A64Emitter::EmitVecInstr);
+  bind(hir::Opcode::kVecXor, &A64Emitter::EmitVecInstr);
+  bind(hir::Opcode::kVecNot, &A64Emitter::EmitVecInstr);
+  bind(hir::Opcode::kVecSelect, &A64Emitter::EmitVecInstr);
+  bind(hir::Opcode::kVecCompareEq, &A64Emitter::EmitVecInstr);
+  bind(hir::Opcode::kVecCompareGt, &A64Emitter::EmitVecInstr);
+  bind(hir::Opcode::kVecCompareGe, &A64Emitter::EmitVecInstr);
+  bind(hir::Opcode::kVecCompareCr6, &A64Emitter::EmitVecInstr);
+  bind(hir::Opcode::kVecDotProduct3, &A64Emitter::EmitVecInstr);
+  bind(hir::Opcode::kVecDotProduct4, &A64Emitter::EmitVecInstr);
+  bind(hir::Opcode::kVecFloor, &A64Emitter::EmitVecInstr);
+  bind(hir::Opcode::kVecCeil, &A64Emitter::EmitVecInstr);
+  bind(hir::Opcode::kVecTrunc, &A64Emitter::EmitVecInstr);
+  bind(hir::Opcode::kVecRound, &A64Emitter::EmitVecInstr);
+  bind(hir::Opcode::kVecRecip, &A64Emitter::EmitVecInstr);
+  bind(hir::Opcode::kVecRsqrt, &A64Emitter::EmitVecInstr);
+  bind(hir::Opcode::kVecLog2, &A64Emitter::EmitVecInstr, true);
+  bind(hir::Opcode::kVecExp2, &A64Emitter::EmitVecInstr, true);
+  bind(hir::Opcode::kVecConvertI2F, &A64Emitter::EmitVecInstr);
+  bind(hir::Opcode::kVecConvertF2I, &A64Emitter::EmitVecInstr);
+  bind(hir::Opcode::kVecPack, &A64Emitter::EmitVecInstr, true);
+  bind(hir::Opcode::kVecUnpack, &A64Emitter::EmitVecInstr, true);
+
+  // ---- Context, Guest Memory & Synchronization (a64_seq_mem.cc) ----
+  bind(hir::Opcode::kLoadContext, &A64Emitter::EmitMemInstr);
+  bind(hir::Opcode::kStoreContext, &A64Emitter::EmitMemInstr);
+  bind(hir::Opcode::kLoad, &A64Emitter::EmitMemInstr, true);
+  bind(hir::Opcode::kStore, &A64Emitter::EmitMemInstr, true);
+  bind(hir::Opcode::kMemsetZero128, &A64Emitter::EmitMemInstr);
+  bind(hir::Opcode::kLoadAcquireReserve, &A64Emitter::EmitMemInstr, true);
+  bind(hir::Opcode::kStoreReleaseConditional, &A64Emitter::EmitMemInstr, true);
+  bind(hir::Opcode::kAtomicCompareExchange, &A64Emitter::EmitMemInstr);
+  bind(hir::Opcode::kAtomicAdd, &A64Emitter::EmitMemInstr);
+  bind(hir::Opcode::kAtomicExchange, &A64Emitter::EmitMemInstr);
+  bind(hir::Opcode::kFence, &A64Emitter::EmitMemInstr);
+  bind(hir::Opcode::kLoadClock, &A64Emitter::EmitMemInstr, true);
+
+  // ---- Control Flow (a64_seq_ctrl.cc) ----
+  bind(hir::Opcode::kBranch, &A64Emitter::EmitCtrlInstr);
+  bind(hir::Opcode::kBranchTrue, &A64Emitter::EmitCtrlInstr);
+  bind(hir::Opcode::kBranchFalse, &A64Emitter::EmitCtrlInstr);
+  bind(hir::Opcode::kCall, &A64Emitter::EmitCtrlInstr, true);
+  bind(hir::Opcode::kCallIndirect, &A64Emitter::EmitCtrlInstr, true);
+  bind(hir::Opcode::kCallExtern, &A64Emitter::EmitCtrlInstr, true);
+  bind(hir::Opcode::kReturn, &A64Emitter::EmitCtrlInstr);
+  bind(hir::Opcode::kTrap, &A64Emitter::EmitCtrlInstr, true);
+  bind(hir::Opcode::kDebugBreak, &A64Emitter::EmitCtrlInstr, true);
+
+  return table;
+}
+
+consteval bool ValidateOpcodeDispatchTable(
+    const std::array<A64Emitter::OpcodeDispatchEntry, hir::opcode_count>& table) noexcept {
+  for (const auto& entry : table) {
+    if (entry.emit_fn == nullptr) {
+      return false;
+    }
+  }
+  return true;
+}
+
+constinit const std::array<A64Emitter::OpcodeDispatchEntry, hir::opcode_count>
+    k_opcode_dispatch_table = BuildOpcodeDispatchTable();
+
+static_assert(ValidateOpcodeDispatchTable(BuildOpcodeDispatchTable()),
+              "Every hir::Opcode must have a deterministic constinit A64Emitter handler");
 
 [[nodiscard]] std::uint32_t CountBits(std::uint32_t mask) noexcept {
   return static_cast<std::uint32_t>(std::popcount(mask));
 }
 
 }  // namespace
+
+const std::array<A64Emitter::OpcodeDispatchEntry, hir::opcode_count>&
+A64Emitter::OpcodeDispatchTable() noexcept {
+  return k_opcode_dispatch_table;
+}
+
+bool A64Emitter::OpcodeNeedsHelperSave(hir::Opcode opcode) noexcept {
+  const auto idx = static_cast<std::size_t>(opcode);
+  return (idx < k_opcode_dispatch_table.size()) && k_opcode_dispatch_table[idx].needs_helper_save;
+}
 
 A64Emitter::A64Emitter(const A64CpuFeatures& features, std::size_t initial_buffer_bytes)
     : features_(features) {
@@ -66,10 +226,10 @@ void A64Emitter::ResetScratchBuffer(std::size_t min_bytes) {
   if (code_buffer_.size() < words) {
     code_buffer_.resize(words);
     cg_ = std::make_unique<CodeGenerator>(code_buffer_.size() * sizeof(std::uint32_t),
-                                          code_buffer_.data(), &g_no_protect_allocator);
+                                          code_buffer_.data(), &GetNoProtectAllocator());
   } else if (cg_ == nullptr) {
     cg_ = std::make_unique<CodeGenerator>(code_buffer_.size() * sizeof(std::uint32_t),
-                                          code_buffer_.data(), &g_no_protect_allocator);
+                                          code_buffer_.data(), &GetNoProtectAllocator());
   } else {
     cg_->reset();
   }
@@ -189,52 +349,528 @@ void A64Emitter::EmitMsrFpcr(const XReg& rt) {
 }
 
 // ============================================================================
+// Immediate-Range-Guarded ARM64 ALU & Load/Store Helpers (x18-Free!)
+// ============================================================================
+
+void A64Emitter::EmitAddImmSafe(const XReg& dst, const XReg& src, std::int64_t imm) {
+  assert(dst.getIdx() != reg_idx_forbidden_x18 && src.getIdx() != reg_idx_forbidden_x18);
+  if (imm == 0) {
+    if (dst.getIdx() != src.getIdx()) {
+      cg_->mov(dst, src);
+    }
+    return;
+  }
+  const bool is_neg = imm < 0;
+  const std::uint64_t mag =
+      is_neg ? (0ULL - static_cast<std::uint64_t>(imm)) : static_cast<std::uint64_t>(imm);
+  if (mag <= 0xFFFULL) {
+    if (is_neg) {
+      cg_->sub(dst, src, static_cast<std::uint32_t>(mag));
+    } else {
+      cg_->add(dst, src, static_cast<std::uint32_t>(mag));
+    }
+    return;
+  }
+  if ((mag & 0xFFFULL) == 0ULL && (mag >> 12U) <= 0xFFFULL) {
+    if (is_neg) {
+      cg_->sub(dst, src, static_cast<std::uint32_t>(mag >> 12U), 12U);
+    } else {
+      cg_->add(dst, src, static_cast<std::uint32_t>(mag >> 12U), 12U);
+    }
+    return;
+  }
+  const XReg scratch = (src.getIdx() == reg_idx_scratch0) ? cg_->x17 : cg_->x16;
+  EmitLoadImm64(scratch, mag);
+  const bool uses_sp = (dst.getIdx() == 31U || src.getIdx() == 31U);
+  if (is_neg) {
+    if (uses_sp) {
+      cg_->sub(dst, src, scratch, Xbyak_aarch64::UXTX);
+    } else {
+      cg_->sub(dst, src, scratch);
+    }
+  } else {
+    if (uses_sp) {
+      cg_->add(dst, src, scratch, Xbyak_aarch64::UXTX);
+    } else {
+      cg_->add(dst, src, scratch);
+    }
+  }
+}
+
+void A64Emitter::EmitAddImmSafe(const WReg& dst, const WReg& src, std::int64_t imm) {
+  assert(dst.getIdx() != reg_idx_forbidden_x18 && src.getIdx() != reg_idx_forbidden_x18);
+  const auto imm32 = static_cast<std::int32_t>(static_cast<std::uint32_t>(imm));
+  if (imm32 == 0) {
+    if (dst.getIdx() != src.getIdx()) {
+      cg_->mov(dst, src);
+    }
+    return;
+  }
+  const bool is_neg = imm32 < 0;
+  const std::uint32_t mag =
+      is_neg ? (0U - static_cast<std::uint32_t>(imm32)) : static_cast<std::uint32_t>(imm32);
+  if (mag <= 0xFFFU) {
+    if (is_neg) {
+      cg_->sub(dst, src, mag);
+    } else {
+      cg_->add(dst, src, mag);
+    }
+    return;
+  }
+  if ((mag & 0xFFFU) == 0U && (mag >> 12U) <= 0xFFFU) {
+    if (is_neg) {
+      cg_->sub(dst, src, mag >> 12U, 12U);
+    } else {
+      cg_->add(dst, src, mag >> 12U, 12U);
+    }
+    return;
+  }
+  const WReg scratch = (src.getIdx() == reg_idx_scratch0) ? cg_->w17 : cg_->w16;
+  EmitLoadImm32(scratch, mag);
+  const bool uses_sp = (dst.getIdx() == 31U || src.getIdx() == 31U);
+  if (is_neg) {
+    if (uses_sp) {
+      cg_->sub(dst, src, scratch, Xbyak_aarch64::UXTW);
+    } else {
+      cg_->sub(dst, src, scratch);
+    }
+  } else {
+    if (uses_sp) {
+      cg_->add(dst, src, scratch, Xbyak_aarch64::UXTW);
+    } else {
+      cg_->add(dst, src, scratch);
+    }
+  }
+}
+
+void A64Emitter::EmitSubImmSafe(const XReg& dst, const XReg& src, std::int64_t imm) {
+  assert(dst.getIdx() != reg_idx_forbidden_x18 && src.getIdx() != reg_idx_forbidden_x18);
+  if (imm == std::numeric_limits<std::int64_t>::min()) {
+    const XReg scratch = (src.getIdx() == reg_idx_scratch0) ? cg_->x17 : cg_->x16;
+    EmitLoadImm64(scratch, 0x8000000000000000ULL);
+    if (dst.getIdx() == 31U || src.getIdx() == 31U) {
+      cg_->add(dst, src, scratch, Xbyak_aarch64::UXTX);
+    } else {
+      cg_->add(dst, src, scratch);
+    }
+    return;
+  }
+  EmitAddImmSafe(dst, src, -imm);
+}
+
+void A64Emitter::EmitSubImmSafe(const WReg& dst, const WReg& src, std::int64_t imm) {
+  assert(dst.getIdx() != reg_idx_forbidden_x18 && src.getIdx() != reg_idx_forbidden_x18);
+  const auto neg_u32 = 0U - static_cast<std::uint32_t>(imm);
+  EmitAddImmSafe(dst, src, static_cast<std::int64_t>(static_cast<std::int32_t>(neg_u32)));
+}
+
+void A64Emitter::EmitAndImmSafe(const XReg& dst, const XReg& src, std::uint64_t imm) {
+  assert(dst.getIdx() != reg_idx_forbidden_x18 && src.getIdx() != reg_idx_forbidden_x18);
+  if (imm == 0ULL) {
+    cg_->movz(dst, 0U);
+    return;
+  }
+  if (imm == ~0ULL) {
+    if (dst.getIdx() != src.getIdx()) {
+      cg_->mov(dst, src);
+    }
+    return;
+  }
+  if (IsArm64BitmaskImm(imm, 64U)) {
+    cg_->and_(dst, src, imm);
+    return;
+  }
+  const XReg scratch = (src.getIdx() == reg_idx_scratch0) ? cg_->x17 : cg_->x16;
+  EmitLoadImm64(scratch, imm);
+  cg_->and_(dst, src, scratch);
+}
+
+void A64Emitter::EmitAndImmSafe(const WReg& dst, const WReg& src, std::uint32_t imm) {
+  assert(dst.getIdx() != reg_idx_forbidden_x18 && src.getIdx() != reg_idx_forbidden_x18);
+  if (imm == 0U) {
+    cg_->movz(dst, 0U);
+    return;
+  }
+  if (imm == 0xFFFFFFFFU) {
+    if (dst.getIdx() != src.getIdx()) {
+      cg_->mov(dst, src);
+    }
+    return;
+  }
+  if (IsArm64BitmaskImm(imm, 32U)) {
+    cg_->and_(dst, src, imm);
+    return;
+  }
+  const WReg scratch = (src.getIdx() == reg_idx_scratch0) ? cg_->w17 : cg_->w16;
+  EmitLoadImm32(scratch, imm);
+  cg_->and_(dst, src, scratch);
+}
+
+void A64Emitter::EmitOrrImmSafe(const XReg& dst, const XReg& src, std::uint64_t imm) {
+  assert(dst.getIdx() != reg_idx_forbidden_x18 && src.getIdx() != reg_idx_forbidden_x18);
+  if (imm == 0ULL) {
+    if (dst.getIdx() != src.getIdx()) {
+      cg_->mov(dst, src);
+    }
+    return;
+  }
+  if (imm == ~0ULL) {
+    EmitLoadImm64(dst, ~0ULL);
+    return;
+  }
+  if (IsArm64BitmaskImm(imm, 64U)) {
+    cg_->orr(dst, src, imm);
+    return;
+  }
+  const XReg scratch = (src.getIdx() == reg_idx_scratch0) ? cg_->x17 : cg_->x16;
+  EmitLoadImm64(scratch, imm);
+  cg_->orr(dst, src, scratch);
+}
+
+void A64Emitter::EmitOrrImmSafe(const WReg& dst, const WReg& src, std::uint32_t imm) {
+  assert(dst.getIdx() != reg_idx_forbidden_x18 && src.getIdx() != reg_idx_forbidden_x18);
+  if (imm == 0U) {
+    if (dst.getIdx() != src.getIdx()) {
+      cg_->mov(dst, src);
+    }
+    return;
+  }
+  if (imm == 0xFFFFFFFFU) {
+    EmitLoadImm32(dst, 0xFFFFFFFFU);
+    return;
+  }
+  if (IsArm64BitmaskImm(imm, 32U)) {
+    cg_->orr(dst, src, imm);
+    return;
+  }
+  const WReg scratch = (src.getIdx() == reg_idx_scratch0) ? cg_->w17 : cg_->w16;
+  EmitLoadImm32(scratch, imm);
+  cg_->orr(dst, src, scratch);
+}
+
+void A64Emitter::EmitEorImmSafe(const XReg& dst, const XReg& src, std::uint64_t imm) {
+  assert(dst.getIdx() != reg_idx_forbidden_x18 && src.getIdx() != reg_idx_forbidden_x18);
+  if (imm == 0ULL) {
+    if (dst.getIdx() != src.getIdx()) {
+      cg_->mov(dst, src);
+    }
+    return;
+  }
+  if (imm == ~0ULL) {
+    cg_->mvn(dst, src);
+    return;
+  }
+  if (IsArm64BitmaskImm(imm, 64U)) {
+    cg_->eor(dst, src, imm);
+    return;
+  }
+  const XReg scratch = (src.getIdx() == reg_idx_scratch0) ? cg_->x17 : cg_->x16;
+  EmitLoadImm64(scratch, imm);
+  cg_->eor(dst, src, scratch);
+}
+
+void A64Emitter::EmitEorImmSafe(const WReg& dst, const WReg& src, std::uint32_t imm) {
+  assert(dst.getIdx() != reg_idx_forbidden_x18 && src.getIdx() != reg_idx_forbidden_x18);
+  if (imm == 0U) {
+    if (dst.getIdx() != src.getIdx()) {
+      cg_->mov(dst, src);
+    }
+    return;
+  }
+  if (imm == 0xFFFFFFFFU) {
+    cg_->mvn(dst, src);
+    return;
+  }
+  if (IsArm64BitmaskImm(imm, 32U)) {
+    cg_->eor(dst, src, imm);
+    return;
+  }
+  const WReg scratch = (src.getIdx() == reg_idx_scratch0) ? cg_->w17 : cg_->w16;
+  EmitLoadImm32(scratch, imm);
+  cg_->eor(dst, src, scratch);
+}
+
+void A64Emitter::EmitLdrOffsetSafe(const WReg& dst, const XReg& base, std::int64_t offset,
+                                   std::uint32_t byte_width) {
+  assert(dst.getIdx() != reg_idx_forbidden_x18 && base.getIdx() != reg_idx_forbidden_x18);
+  assert(byte_width == 1U || byte_width == 2U || byte_width == 4U);
+  const auto max_scaled = std::int64_t{4095} * static_cast<std::int64_t>(byte_width);
+  const auto align_mask = static_cast<std::uint64_t>(byte_width) - 1ULL;
+  if (offset >= 0 && offset <= max_scaled &&
+      (static_cast<std::uint64_t>(offset) & align_mask) == 0ULL) {
+    const auto imm = static_cast<std::uint32_t>(offset);
+    if (byte_width == 1U) {
+      cg_->ldrb(dst, ptr(base, imm));
+    } else if (byte_width == 2U) {
+      cg_->ldrh(dst, ptr(base, imm));
+    } else {
+      cg_->ldr(dst, ptr(base, imm));
+    }
+    return;
+  }
+  if (offset >= -256 && offset <= 255) {
+    const auto imm = static_cast<std::int32_t>(offset);
+    if (byte_width == 1U) {
+      cg_->ldurb(dst, ptr(base, imm));
+    } else if (byte_width == 2U) {
+      cg_->ldurh(dst, ptr(base, imm));
+    } else {
+      cg_->ldur(dst, ptr(base, imm));
+    }
+    return;
+  }
+  const XReg addr = (base.getIdx() == reg_idx_scratch0) ? cg_->x17 : cg_->x16;
+  EmitAddImmSafe(addr, base, offset);
+  if (byte_width == 1U) {
+    cg_->ldrb(dst, ptr(addr));
+  } else if (byte_width == 2U) {
+    cg_->ldrh(dst, ptr(addr));
+  } else {
+    cg_->ldr(dst, ptr(addr));
+  }
+}
+
+void A64Emitter::EmitLdrOffsetSafe(const XReg& dst, const XReg& base, std::int64_t offset) {
+  assert(dst.getIdx() != reg_idx_forbidden_x18 && base.getIdx() != reg_idx_forbidden_x18);
+  if (offset >= 0 && offset <= 32760 && (static_cast<std::uint64_t>(offset) & 7ULL) == 0ULL) {
+    cg_->ldr(dst, ptr(base, static_cast<std::uint32_t>(offset)));
+    return;
+  }
+  if (offset >= -256 && offset <= 255) {
+    cg_->ldur(dst, ptr(base, static_cast<std::int32_t>(offset)));
+    return;
+  }
+  const XReg addr = (base.getIdx() == reg_idx_scratch0) ? cg_->x17 : cg_->x16;
+  EmitAddImmSafe(addr, base, offset);
+  cg_->ldr(dst, ptr(addr));
+}
+
+void A64Emitter::EmitLdrOffsetSafe(const SReg& dst, const XReg& base, std::int64_t offset) {
+  assert(base.getIdx() != reg_idx_forbidden_x18);
+  if (offset >= 0 && offset <= 16380 && (static_cast<std::uint64_t>(offset) & 3ULL) == 0ULL) {
+    cg_->ldr(dst, ptr(base, static_cast<std::uint32_t>(offset)));
+    return;
+  }
+  if (offset >= -256 && offset <= 255) {
+    cg_->ldur(dst, ptr(base, static_cast<std::int32_t>(offset)));
+    return;
+  }
+  const XReg addr = (base.getIdx() == reg_idx_scratch0) ? cg_->x17 : cg_->x16;
+  EmitAddImmSafe(addr, base, offset);
+  cg_->ldr(dst, ptr(addr));
+}
+
+void A64Emitter::EmitLdrOffsetSafe(const DReg& dst, const XReg& base, std::int64_t offset) {
+  assert(base.getIdx() != reg_idx_forbidden_x18);
+  if (offset >= 0 && offset <= 32760 && (static_cast<std::uint64_t>(offset) & 7ULL) == 0ULL) {
+    cg_->ldr(dst, ptr(base, static_cast<std::uint32_t>(offset)));
+    return;
+  }
+  if (offset >= -256 && offset <= 255) {
+    cg_->ldur(dst, ptr(base, static_cast<std::int32_t>(offset)));
+    return;
+  }
+  const XReg addr = (base.getIdx() == reg_idx_scratch0) ? cg_->x17 : cg_->x16;
+  EmitAddImmSafe(addr, base, offset);
+  cg_->ldr(dst, ptr(addr));
+}
+
+void A64Emitter::EmitLdrOffsetSafe(const QReg& dst, const XReg& base, std::int64_t offset) {
+  assert(base.getIdx() != reg_idx_forbidden_x18);
+  if (offset >= 0 && offset <= 65520 && (static_cast<std::uint64_t>(offset) & 15ULL) == 0ULL) {
+    cg_->ldr(dst, ptr(base, static_cast<std::uint32_t>(offset)));
+    return;
+  }
+  if (offset >= -256 && offset <= 255) {
+    cg_->ldur(dst, ptr(base, static_cast<std::int32_t>(offset)));
+    return;
+  }
+  const XReg addr = (base.getIdx() == reg_idx_scratch0) ? cg_->x17 : cg_->x16;
+  EmitAddImmSafe(addr, base, offset);
+  cg_->ldr(dst, ptr(addr));
+}
+
+void A64Emitter::EmitStrOffsetSafe(const WReg& src, const XReg& base, std::int64_t offset,
+                                   std::uint32_t byte_width) {
+  assert(src.getIdx() != reg_idx_forbidden_x18 && base.getIdx() != reg_idx_forbidden_x18);
+  assert(byte_width == 1U || byte_width == 2U || byte_width == 4U);
+  const auto max_scaled = std::int64_t{4095} * static_cast<std::int64_t>(byte_width);
+  const auto align_mask = static_cast<std::uint64_t>(byte_width) - 1ULL;
+  if (offset >= 0 && offset <= max_scaled &&
+      (static_cast<std::uint64_t>(offset) & align_mask) == 0ULL) {
+    const auto imm = static_cast<std::uint32_t>(offset);
+    if (byte_width == 1U) {
+      cg_->strb(src, ptr(base, imm));
+    } else if (byte_width == 2U) {
+      cg_->strh(src, ptr(base, imm));
+    } else {
+      cg_->str(src, ptr(base, imm));
+    }
+    return;
+  }
+  if (offset >= -256 && offset <= 255) {
+    const auto imm = static_cast<std::int32_t>(offset);
+    if (byte_width == 1U) {
+      cg_->sturb(src, ptr(base, imm));
+    } else if (byte_width == 2U) {
+      cg_->sturh(src, ptr(base, imm));
+    } else {
+      cg_->stur(src, ptr(base, imm));
+    }
+    return;
+  }
+  auto store_at = [&](const XReg& addr) {
+    if (byte_width == 1U) {
+      cg_->strb(src, ptr(addr));
+    } else if (byte_width == 2U) {
+      cg_->strh(src, ptr(addr));
+    } else {
+      cg_->str(src, ptr(addr));
+    }
+  };
+  auto add_base_offset = [&](const XReg& addr) {
+    const bool is_neg = offset < 0;
+    const std::uint64_t mag =
+        is_neg ? (0ULL - static_cast<std::uint64_t>(offset)) : static_cast<std::uint64_t>(offset);
+    EmitLoadImm64(addr, mag);
+    const bool uses_sp = (base.getIdx() == 31U);
+    if (is_neg) {
+      if (uses_sp) {
+        cg_->sub(addr, base, addr, Xbyak_aarch64::UXTX);
+      } else {
+        cg_->sub(addr, base, addr);
+      }
+    } else {
+      if (uses_sp) {
+        cg_->add(addr, base, addr, Xbyak_aarch64::UXTX);
+      } else {
+        cg_->add(addr, base, addr);
+      }
+    }
+  };
+  if (src.getIdx() != reg_idx_scratch0 && base.getIdx() != reg_idx_scratch0) {
+    add_base_offset(cg_->x16);
+    store_at(cg_->x16);
+  } else if (src.getIdx() != reg_idx_scratch1 && base.getIdx() != reg_idx_scratch1) {
+    add_base_offset(cg_->x17);
+    store_at(cg_->x17);
+  } else {
+    ScopedTempGpr tg(*this, 0U, 0U);
+    add_base_offset(tg.X());
+    store_at(tg.X());
+  }
+}
+
+void A64Emitter::EmitStrOffsetSafe(const XReg& src, const XReg& base, std::int64_t offset) {
+  assert(src.getIdx() != reg_idx_forbidden_x18 && base.getIdx() != reg_idx_forbidden_x18);
+  if (offset >= 0 && offset <= 32760 && (static_cast<std::uint64_t>(offset) & 7ULL) == 0ULL) {
+    cg_->str(src, ptr(base, static_cast<std::uint32_t>(offset)));
+    return;
+  }
+  if (offset >= -256 && offset <= 255) {
+    cg_->stur(src, ptr(base, static_cast<std::int32_t>(offset)));
+    return;
+  }
+  auto add_base_offset = [&](const XReg& addr) {
+    const bool is_neg = offset < 0;
+    const std::uint64_t mag =
+        is_neg ? (0ULL - static_cast<std::uint64_t>(offset)) : static_cast<std::uint64_t>(offset);
+    EmitLoadImm64(addr, mag);
+    const bool uses_sp = (base.getIdx() == 31U);
+    if (is_neg) {
+      if (uses_sp) {
+        cg_->sub(addr, base, addr, Xbyak_aarch64::UXTX);
+      } else {
+        cg_->sub(addr, base, addr);
+      }
+    } else {
+      if (uses_sp) {
+        cg_->add(addr, base, addr, Xbyak_aarch64::UXTX);
+      } else {
+        cg_->add(addr, base, addr);
+      }
+    }
+  };
+  if (src.getIdx() != reg_idx_scratch0 && base.getIdx() != reg_idx_scratch0) {
+    add_base_offset(cg_->x16);
+    cg_->str(src, ptr(cg_->x16));
+  } else if (src.getIdx() != reg_idx_scratch1 && base.getIdx() != reg_idx_scratch1) {
+    add_base_offset(cg_->x17);
+    cg_->str(src, ptr(cg_->x17));
+  } else {
+    ScopedTempGpr tg(*this, 0U, 0U);
+    add_base_offset(tg.X());
+    cg_->str(src, ptr(tg.X()));
+  }
+}
+
+void A64Emitter::EmitStrOffsetSafe(const SReg& src, const XReg& base, std::int64_t offset) {
+  assert(base.getIdx() != reg_idx_forbidden_x18);
+  if (offset >= 0 && offset <= 16380 && (static_cast<std::uint64_t>(offset) & 3ULL) == 0ULL) {
+    cg_->str(src, ptr(base, static_cast<std::uint32_t>(offset)));
+    return;
+  }
+  if (offset >= -256 && offset <= 255) {
+    cg_->stur(src, ptr(base, static_cast<std::int32_t>(offset)));
+    return;
+  }
+  const XReg addr = (base.getIdx() == reg_idx_scratch0) ? cg_->x17 : cg_->x16;
+  EmitAddImmSafe(addr, base, offset);
+  cg_->str(src, ptr(addr));
+}
+
+void A64Emitter::EmitStrOffsetSafe(const DReg& src, const XReg& base, std::int64_t offset) {
+  assert(base.getIdx() != reg_idx_forbidden_x18);
+  if (offset >= 0 && offset <= 32760 && (static_cast<std::uint64_t>(offset) & 7ULL) == 0ULL) {
+    cg_->str(src, ptr(base, static_cast<std::uint32_t>(offset)));
+    return;
+  }
+  if (offset >= -256 && offset <= 255) {
+    cg_->stur(src, ptr(base, static_cast<std::int32_t>(offset)));
+    return;
+  }
+  const XReg addr = (base.getIdx() == reg_idx_scratch0) ? cg_->x17 : cg_->x16;
+  EmitAddImmSafe(addr, base, offset);
+  cg_->str(src, ptr(addr));
+}
+
+void A64Emitter::EmitStrOffsetSafe(const QReg& src, const XReg& base, std::int64_t offset) {
+  assert(base.getIdx() != reg_idx_forbidden_x18);
+  if (offset >= 0 && offset <= 65520 && (static_cast<std::uint64_t>(offset) & 15ULL) == 0ULL) {
+    cg_->str(src, ptr(base, static_cast<std::uint32_t>(offset)));
+    return;
+  }
+  if (offset >= -256 && offset <= 255) {
+    cg_->stur(src, ptr(base, static_cast<std::int32_t>(offset)));
+    return;
+  }
+  const XReg addr = (base.getIdx() == reg_idx_scratch0) ? cg_->x17 : cg_->x16;
+  EmitAddImmSafe(addr, base, offset);
+  cg_->str(src, ptr(addr));
+}
+
+// ============================================================================
 // Stack & Operand Materialization Helpers
 // ============================================================================
 
 void A64Emitter::EmitLoadStack64(const XReg& dst, std::int32_t sp_offset) {
   assert(sp_offset >= 0 && (static_cast<std::uint32_t>(sp_offset) & 7U) == 0U);
-  if (sp_offset <= 32760) {
-    cg_->ldr(dst, ptr(cg_->sp, static_cast<std::uint32_t>(sp_offset)));
-  } else {
-    EmitLoadImm64(cg_->x16, static_cast<std::uint64_t>(sp_offset));
-    cg_->add(cg_->x16, cg_->sp, cg_->x16);
-    cg_->ldr(dst, ptr(cg_->x16));
-  }
+  EmitLdrOffsetSafe(dst, cg_->sp, static_cast<std::int64_t>(sp_offset));
 }
 
 void A64Emitter::EmitStoreStack64(const XReg& src, std::int32_t sp_offset) {
   assert(sp_offset >= 0 && (static_cast<std::uint32_t>(sp_offset) & 7U) == 0U);
-  if (sp_offset <= 32760) {
-    cg_->str(src, ptr(cg_->sp, static_cast<std::uint32_t>(sp_offset)));
-  } else {
-    const XReg addr = (src.getIdx() == reg_idx_scratch0) ? cg_->x17 : cg_->x16;
-    EmitLoadImm64(addr, static_cast<std::uint64_t>(sp_offset));
-    cg_->add(addr, cg_->sp, addr);
-    cg_->str(src, ptr(addr));
-  }
+  EmitStrOffsetSafe(src, cg_->sp, static_cast<std::int64_t>(sp_offset));
 }
 
 void A64Emitter::EmitLoadStack128(const QReg& dst, std::int32_t sp_offset) {
   assert(sp_offset >= 0 && (static_cast<std::uint32_t>(sp_offset) & 15U) == 0U);
-  if (sp_offset <= 65520) {
-    cg_->ldr(dst, ptr(cg_->sp, static_cast<std::uint32_t>(sp_offset)));
-  } else {
-    EmitLoadImm64(cg_->x16, static_cast<std::uint64_t>(sp_offset));
-    cg_->add(cg_->x16, cg_->sp, cg_->x16);
-    cg_->ldr(dst, ptr(cg_->x16));
-  }
+  EmitLdrOffsetSafe(dst, cg_->sp, static_cast<std::int64_t>(sp_offset));
 }
 
 void A64Emitter::EmitStoreStack128(const QReg& src, std::int32_t sp_offset) {
   assert(sp_offset >= 0 && (static_cast<std::uint32_t>(sp_offset) & 15U) == 0U);
-  if (sp_offset <= 65520) {
-    cg_->str(src, ptr(cg_->sp, static_cast<std::uint32_t>(sp_offset)));
-  } else {
-    EmitLoadImm64(cg_->x16, static_cast<std::uint64_t>(sp_offset));
-    cg_->add(cg_->x16, cg_->sp, cg_->x16);
-    cg_->str(src, ptr(cg_->x16));
-  }
+  EmitStrOffsetSafe(src, cg_->sp, static_cast<std::int64_t>(sp_offset));
 }
 
 void A64Emitter::EmitLoadImm64(const XReg& dst, std::uint64_t imm) {
@@ -771,7 +1407,7 @@ void A64Emitter::AnalyzeFrame(const hir::HIRModule& module) {
   for (const hir::HIRBlock* b = module.EntryBlock(); b != nullptr; b = b->next) {
     block_labels_.try_emplace(b);
     for (const hir::HIRInstr* instr = b->instr_head; instr != nullptr; instr = instr->next) {
-      if (InstrNeedsHelperSave(instr)) {
+      if (OpcodeNeedsHelperSave(instr->opcode)) {
         needs_helper_save_area_ = true;
       }
       if (instr->dest != nullptr && !instr->dest->IsConstant()) {
@@ -811,6 +1447,13 @@ void A64Emitter::AnalyzeFrame(const hir::HIRModule& module) {
   temp_vec_base_offset_ = cursor;
   cursor += 64;
 
+  // Dedicated 48 B (3x16 B) Vec128 helper argument/output staging buffer disjoint from
+  // ScopedTempVec save slots so full 32-NEON-register pressure never aliases helper I/O!
+  helper_vec_arg_offset_ = cursor;
+  if (needs_helper_save_area_) {
+    cursor += 48;
+  }
+
   helper_save_base_offset_ = cursor;
   if (needs_helper_save_area_) {
     // Worst-case live caller-saved save space: 16 GPRs (128 B) + align pad (8 B) + 32 QRegs (512
@@ -827,12 +1470,8 @@ void A64Emitter::EmitPrologue() {
 
   if (frame_size_ <= 504) {
     cg_->stp(cg_->x29, cg_->x30, pre_ptr(cg_->sp, -frame_size_));
-  } else if (frame_size_ <= 4095) {
-    cg_->sub(cg_->sp, cg_->sp, static_cast<std::uint32_t>(frame_size_));
-    cg_->stp(cg_->x29, cg_->x30, ptr(cg_->sp));
   } else {
-    EmitLoadImm64(cg_->x16, static_cast<std::uint64_t>(frame_size_));
-    cg_->sub(cg_->sp, cg_->sp, cg_->x16);
+    EmitSubImmSafe(cg_->sp, cg_->sp, static_cast<std::int64_t>(frame_size_));
     cg_->stp(cg_->x29, cg_->x30, ptr(cg_->sp));
   }
   cg_->mov(cg_->x29, cg_->sp);
@@ -862,13 +1501,9 @@ void A64Emitter::EmitEpilogue() {
 
   if (frame_size_ <= 504) {
     cg_->ldp(cg_->x29, cg_->x30, post_ptr(cg_->sp, frame_size_));
-  } else if (frame_size_ <= 4095) {
-    cg_->ldp(cg_->x29, cg_->x30, ptr(cg_->sp));
-    cg_->add(cg_->sp, cg_->sp, static_cast<std::uint32_t>(frame_size_));
   } else {
     cg_->ldp(cg_->x29, cg_->x30, ptr(cg_->sp));
-    EmitLoadImm64(cg_->x16, static_cast<std::uint64_t>(frame_size_));
-    cg_->add(cg_->sp, cg_->sp, cg_->x16);
+    EmitAddImmSafe(cg_->sp, cg_->sp, static_cast<std::int64_t>(frame_size_));
   }
   cg_->ret();
 }
@@ -974,22 +1609,12 @@ bool A64Emitter::EmitInstr(const hir::HIRInstr* instr) {
   mark_val(instr->GetSrcValue(2U));
   mark_val(instr->GetSrcValue(3U));
 
-  const auto op = instr->opcode;
-  const auto raw = static_cast<std::uint16_t>(op);
-
-  if (raw <= static_cast<std::uint16_t>(hir::Opcode::kSetBit)) {
-    return EmitAluInstr(instr);
+  const auto idx = static_cast<std::size_t>(instr->opcode);
+  if (idx >= k_opcode_dispatch_table.size()) {
+    return false;
   }
-  if (raw <= static_cast<std::uint16_t>(hir::Opcode::kFpIsNan)) {
-    return EmitFpuInstr(instr);
-  }
-  if (raw <= static_cast<std::uint16_t>(hir::Opcode::kVecUnpack)) {
-    return EmitVecInstr(instr);
-  }
-  if (raw <= static_cast<std::uint16_t>(hir::Opcode::kLoadClock)) {
-    return EmitMemInstr(instr);
-  }
-  return EmitCtrlInstr(instr);
+  const OpcodeEmitFn emit_fn = k_opcode_dispatch_table[idx].emit_fn;
+  return (emit_fn != nullptr) && (this->*emit_fn)(instr);
 }
 
 }  // namespace xello::cpu::a64

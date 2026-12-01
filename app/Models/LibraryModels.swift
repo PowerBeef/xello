@@ -18,6 +18,21 @@ nonisolated struct GameDiscEntry: Identifiable, Equatable, Hashable, Sendable {
   }
 }
 
+nonisolated struct PackageExecutableEntry: Identifiable, Equatable, Hashable, Sendable {
+  var id: String { relativePath }
+  let relativePath: String
+  let titleID: UInt32
+  let isDefault: Bool
+
+  var titleIDHex: String {
+    String(format: "%08X", titleID)
+  }
+
+  var displayLabel: String {
+    isDefault ? "\(relativePath) (Default)" : relativePath
+  }
+}
+
 nonisolated struct LibraryGameItem: Identifiable, Equatable, Hashable, Sendable {
   let id: String
   let titleID: UInt32

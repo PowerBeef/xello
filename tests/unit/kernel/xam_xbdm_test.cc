@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
+#include "xello/base/cvar.h"
 #include "xello/base/endian.h"
 #include "xello/base/logging.h"
 #include "xello/cpu/ppc/ppc_context.h"
@@ -12,8 +13,10 @@
 #include "xello/kernel/profile_manager.h"
 #include "xello/kernel/xam.h"
 #include "xello/kernel/xbdm.h"
+#include "xello/kernel/xboxkrnl.h"
 #include "xello/kernel/xevent.h"
 #include "xello/kernel/xex_headers.h"
+#include "xello/kernel/xfile.h"
 #include "xello/kernel/xnotify_listener.h"
 #include "xello/memory/memory.h"
 #include "xello/vfs/host_path_device.h"
@@ -2490,7 +2493,7 @@ TEST_CASE("ProfileManager, ContentManager, and xbdm edge cases and error branche
 
     // Corrupt GPD file is ignored cleanly without crashing.
     const std::filesystem::path bad_gpd =
-        tmp.path() / "profiles" / "E000000000000001" / "profile.xmgpd";
+        tmp.path() / "profiles" / "0009000000000001" / "profile.xmgpd";
     {
       std::ofstream bad(bad_gpd, std::ios::binary | std::ios::trunc);
       bad << "NOT_A_VALID_XMGPD_HEADER";
@@ -2703,5 +2706,157 @@ TEST_CASE("ProfileManager, ContentManager, and xbdm edge cases and error branche
     }
 
     ks.Shutdown();
+  }
+}
+
+TEST_CASE("P0-10 xam.license_mask CVar, offline Live XUID, atomic content flush, and @970..@977",
+          "[kernel][xam][p0]") {
+  // Restore xam.license_mask CVar cleanly even if assertions fail.
+  struct LicenseMaskGuard {
+    ~LicenseMaskGuard() {
+      (void)xello::base::CVarRegistry::Instance().SetFromString("xam.license_mask", "-1");
+    }
+  } license_guard;
+
+  TempDirGuard tmp("xello_p0_10_xam_test");
+  XamConfig cfg{};
+  cfg.content_root = tmp.path() / "saves";
+
+  XamTestHarness h;
+  h.Init(cfg, 0x394F07D4U);
+
+  // 1. P0-10: xam.license_mask CVar defaults to -1 (0xFFFFFFFFU full retail/DLC license mask)
+  // and dynamically reflects runtime/profile overrides via XamContentGetLicenseMask.
+  const std::uint32_t mask_ptr = h.scratch_base + 0x000U;
+  auto query_mask = [&]() -> std::uint32_t {
+    auto ctx = h.MakeContext();
+    ctx.r[3] = mask_ptr;
+    ctx.r[4] = 0U;
+    CHECK(h.CallByName("xam.xex", "XamContentGetLicenseMask", ctx) == x_error_success);
+    return h.memory.Read<std::uint32_t>(mask_ptr);
+  };
+  CHECK(query_mask() == 0xFFFFFFFFU);
+
+  REQUIRE(xello::base::CVarRegistry::Instance().SetFromString("xam.license_mask", "0"));
+  CHECK(query_mask() == 0U);
+
+  REQUIRE(xello::base::CVarRegistry::Instance().SetFromString("xam.license_mask", "1"));
+  CHECK(query_mask() == 1U);
+
+  REQUIRE(xello::base::CVarRegistry::Instance().SetFromString("xam.license_mask", "-1"));
+  CHECK(query_mask() == 0xFFFFFFFFU);
+
+  // 2. P0-10: Default offline local profile carries an offline Live-capable XUID
+  // (0x0009000000000001ULL) and XamUserGetSigninInfo reports live-enabled flags.
+  const std::optional<UserProfile> prof = GetXamState(h.ks).profile_manager().GetProfile(0U);
+  REQUIRE(prof.has_value());
+  CHECK(prof->xuid == 0x0009000000000001ULL);
+  CHECK(IsOnlineCapableXuid(prof->xuid));
+
+  const std::uint32_t signin_ptr = h.scratch_base + 0x040U;
+  {
+    auto ctx = h.MakeContext();
+    ctx.r[3] = 0U;
+    ctx.r[4] = 0U;
+    ctx.r[5] = signin_ptr;
+    CHECK(h.CallByName("xam.xex", "XamUserGetSigninInfo", ctx) == x_error_success);
+    GuestXUserSigninInfo info{};
+    h.memory.CopyFromGuest(&info, signin_ptr, sizeof(info));
+    CHECK(info.xuid.Value() == 0x0009000000000001ULL);
+    CHECK((info.unk08.Value() & x_user_info_flag_live_enabled) != 0U);
+  }
+
+  // 3. P0-9: ContentManager mounts writable cache: and scratch: under content_root and
+  // XamContentFlush atomically commits staged writes on open XFiles inside a save package.
+  CHECK(h.vfs.ResolvePath("cache:") != nullptr);
+  CHECK(h.vfs.ResolvePath("scratch:") != nullptr);
+  {
+    const std::uint32_t root_name = h.scratch_base + 0x100U;
+    const std::uint32_t cdata_addr = h.scratch_base + 0x140U;
+    (void)WriteGuestString(h.memory, root_name, "atmsave", 32U);
+
+    GuestXContentData cdata{};
+    cdata.device_id = storage_device_id_hdd;
+    cdata.content_type = content_type_saved_game;
+    std::memcpy(cdata.file_name, "atomic_slot", 12U);
+    h.memory.CopyToGuest(cdata_addr, &cdata, sizeof(cdata));
+
+    auto ctx = h.MakeContext();
+    ctx.r[3] = 0U;
+    ctx.r[4] = root_name;
+    ctx.r[5] = cdata_addr;
+    ctx.r[6] = content_flag_create_always;
+    ctx.r[7] = 0U;
+    ctx.r[8] = 0U;
+    ctx.r[9] = 0U;
+    CHECK(h.CallByName("xam.xex", "XamContentCreate", ctx) == x_error_success);
+
+    // Open an XFile inside the save package, write staged bytes, then invoke XamContentFlush.
+    xello::vfs::VfsEntry* pkg_root = h.vfs.ResolvePath(R"(atmsave:\)");
+    REQUIRE(pkg_root != nullptr);
+    xello::vfs::VfsEntry* entry = nullptr;
+    REQUIRE(pkg_root->CreateEntry("account.dat", xello::vfs::VfsAttributes::kNormal, &entry) ==
+            xello::vfs::VfsStatus::kSuccess);
+    REQUIRE(entry != nullptr);
+    std::unique_ptr<xello::vfs::VfsFile> vf;
+    REQUIRE(entry->Open(xello::vfs::VfsFileAccess::kReadWrite, &vf) ==
+            xello::vfs::VfsStatus::kSuccess);
+    auto xf = MakeObject<XFile>(&h.ks);
+    REQUIRE(xf->Initialize(std::move(vf), xboxkrnl::x_generic_read | xboxkrnl::x_generic_write, 3U,
+                           /*is_sync=*/true));
+    std::uint32_t fh = 0U;
+    REQUIRE(h.ks.object_table().AddHandle(xf, &fh) == x_status_success);
+    const std::string save_bytes = "CRASH_SAFE_ACCOUNT_DATA";
+    std::size_t nwritten = 0U;
+    REQUIRE(xf->Write(std::as_bytes(std::span<const char>(save_bytes.data(), save_bytes.size())),
+                      0U, &nwritten) == x_status_success);
+
+    ctx = h.MakeContext();
+    ctx.r[3] = root_name;
+    ctx.r[4] = 0U;
+    CHECK(h.CallByName("xam.xex", "XamContentFlush", ctx) == x_error_success);
+    CHECK(h.ks.object_table().RemoveHandle(fh) == x_status_success);
+
+    ctx = h.MakeContext();
+    ctx.r[3] = root_name;
+    ctx.r[4] = 0U;
+    CHECK(h.CallByName("xam.xex", "XamContentClose", ctx) == x_error_success);
+  }
+
+  // 4. Retail AV/video/region xam.xex ordinals @970..@977.
+  {
+    auto ctx = h.MakeContext();
+    CHECK(h.CallByOrdinal("xam.xex", 970U, ctx) == 0x00010001ULL);  // XGetAudioFlags
+
+    ctx = h.MakeContext();
+    CHECK(h.CallByOrdinal("xam.xex", 971U, ctx) == 0x00030000ULL);  // XGetAVPack (HDMI)
+
+    ctx = h.MakeContext();
+    CHECK(h.CallByOrdinal("xam.xex", 972U, ctx) == 0x000000FFULL);  // XGetGameRegion (NTSC-U)
+
+    ctx = h.MakeContext();
+    CHECK(h.CallByOrdinal("xam.xex", 975U, ctx) == 0x00050000ULL);  // XGetVideoFlags
+
+    ctx = h.MakeContext();
+    CHECK(h.CallByOrdinal("xam.xex", 976U, ctx) == 1ULL);  // XGetVideoStandard (NTSC)
+
+    const std::uint32_t vmode_ptr = h.scratch_base + 0x300U;
+    h.memory.ZeroGuest(vmode_ptr, sizeof(xboxkrnl::GuestVideoMode));
+    ctx = h.MakeContext();
+    ctx.r[3] = vmode_ptr;
+    CHECK(h.CallByOrdinal("xam.xex", 977U, ctx) == 0ULL);  // XGetVideoMode
+    xboxkrnl::GuestVideoMode vm{};
+    h.memory.CopyFromGuest(&vm, vmode_ptr, sizeof(vm));
+    CHECK(vm.display_width.Value() == 1280U);
+    CHECK(vm.display_height.Value() == 720U);
+
+    // XMsgStartIORequest (ordinal 0x01F7 / 503): sync & async overlapped completion.
+    ctx = h.MakeContext();
+    ctx.r[3] = 0xFEU;
+    ctx.r[4] = 0x100U;
+    ctx.r[5] = 0U;
+    ctx.r[6] = 0U;
+    ctx.r[7] = 0U;
+    CHECK(h.CallByOrdinal("xam.xex", 503U, ctx) == x_error_success);
   }
 }

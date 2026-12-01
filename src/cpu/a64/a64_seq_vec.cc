@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
+#include "xello/cpu/a64/a64_backend.h"
 #include "xello/cpu/a64/a64_emitter.h"
 #include "xello/cpu/ppc/ppc_fpscr.h"
 
@@ -26,7 +27,27 @@ using namespace Xbyak_aarch64;
 // VMX128 C++ Runtime Helpers (ScopedVmxFpcr: FEAT_AFP FPCR.AH / M3 FZ|DN)
 // ============================================================================
 
+// Xenon VMX128 3.0f (0x40400000) IEEE-754 mantissa bias used by vpkd3d128 / vupkd3d128.
+// Between 2.0f (0x40000000) and 4.0f (0x40800000), every float has exponent 0x80 and uniform
+// 2^-22 ULP spacing, so 3.0f + n * 2^-22 encodes signed/unsigned integers directly in the low
+// mantissa bits (0x40400000 + n).
+constexpr std::uint32_t k_xenon_d3d_bias_bits = 0x40400000U;  // 3.0f
+constexpr std::uint32_t k_float32_zero_bits = 0x00000000U;    // 0.0f
+constexpr std::uint32_t k_float32_one_bits = 0x3F800000U;     // 1.0f
+
 [[nodiscard]] std::uint16_t Float32ToFloat16Bits(float v) noexcept {
+  // Xenon vpkd3d128 FLOAT16_2 / FLOAT16_4 saturates overflow/Inf to +/-65504.0f (0x7BFF / 0xFBFF)
+  // rather than emitting IEEE +/-Inf (0x7C00 / 0xFC00), and maps NaN to 0.
+  constexpr float k_max_fp16 = 65504.0F;
+  if (std::isnan(v)) {
+    return 0x0000U;
+  }
+  if (v >= k_max_fp16) {
+    return 0x7BFFU;
+  }
+  if (v <= -k_max_fp16) {
+    return 0xFBFFU;
+  }
   const auto f = static_cast<__fp16>(v);
   return std::bit_cast<std::uint16_t>(f);
 }
@@ -36,53 +57,39 @@ using namespace Xbyak_aarch64;
   return static_cast<float>(f);
 }
 
-[[nodiscard]] std::uint8_t ClampUnorm8FromFloat(float f) noexcept {
-  // Supports both Xbox 360 vpkd3d128 3.0-biased mantissa encoding ([3.0, 4.0)) and
-  // normalized [0.0, 1.0] float inputs cleanly.
-  const auto bits = std::bit_cast<std::uint32_t>(f);
-  if ((bits & 0xFFC00000U) == 0x40400000U) {
-    return static_cast<std::uint8_t>(bits & 0xFFU);
-  }
-  if (std::isnan(f) || f <= 0.0F) {
-    return 0U;
-  }
-  if (f >= 1.0F) {
-    return 255U;
-  }
-  return static_cast<std::uint8_t>(std::lround(f * 255.0F));
-}
-
-[[nodiscard]] std::uint32_t ClampBitsUnsigned(float f, std::uint32_t bit_width) noexcept {
+[[nodiscard]] std::uint32_t ClampBiasedUnsigned(float f, std::uint32_t bit_width) noexcept {
+  // Exact Xenon vpkd3d128 unsigned 3.0-biased clamp:
+  //   Range [3.0f, 3.0f + mask * 2^-22] -> low `bit_width` mantissa bits [0 .. mask].
+  //   NaN (including 0xFFFFFFFF) or <= 3.0f saturates to 0; >= max saturates to mask.
   const std::uint32_t mask = (1U << bit_width) - 1U;
-  const auto bits = std::bit_cast<std::uint32_t>(f);
-  if ((bits & 0xFFC00000U) == 0x40400000U) {
-    return bits & mask;
-  }
-  if (std::isnan(f) || f <= 0.0F) {
+  const auto min_f = std::bit_cast<float>(k_xenon_d3d_bias_bits);
+  const auto max_f = std::bit_cast<float>(k_xenon_d3d_bias_bits | mask);
+  if (std::isnan(f) || f <= min_f) {
     return 0U;
   }
-  const auto max_f = static_cast<float>(mask);
   if (f >= max_f) {
     return mask;
   }
-  return static_cast<std::uint32_t>(std::lround(f)) & mask;
+  return std::bit_cast<std::uint32_t>(f) & mask;
 }
 
-[[nodiscard]] std::uint32_t ClampBitsSigned(float f, std::uint32_t bit_width) noexcept {
+[[nodiscard]] std::uint32_t ClampBiasedSigned(float f, std::uint32_t bit_width) noexcept {
+  // Exact Xenon vpkd3d128 signed 3.0-biased clamp:
+  //   Range [3.0f - half * 2^-22, 3.0f + (half - 1) * 2^-22] (spans [2.0, 4.0)) ->
+  //   2's complement low `bit_width` mantissa bits.
+  //   NaN (including 0xFFFFFFFF) or <= min_f saturates to -half (bit pattern `half`);
+  //   >= max_f saturates to +(half - 1).
   const std::uint32_t mask = (1U << bit_width) - 1U;
-  const auto bits = std::bit_cast<std::uint32_t>(f);
-  if ((bits & 0xFFC00000U) == 0x40400000U) {
-    return bits & mask;
-  }
   const std::uint32_t half = 1U << (bit_width - 1U);
-  const auto min_v = -static_cast<std::int32_t>(half);
-  const auto max_v = static_cast<std::int32_t>(half - 1U);
-  if (std::isnan(f)) {
-    return static_cast<std::uint32_t>(min_v) & mask;
+  const auto min_f = std::bit_cast<float>(k_xenon_d3d_bias_bits - half);
+  const auto max_f = std::bit_cast<float>(k_xenon_d3d_bias_bits + (half - 1U));
+  if (std::isnan(f) || f <= min_f) {
+    return half;
   }
-  const std::int32_t clamped =
-      std::clamp<std::int32_t>(static_cast<std::int32_t>(std::lround(f)), min_v, max_v);
-  return static_cast<std::uint32_t>(clamped) & mask;
+  if (f >= max_f) {
+    return half - 1U;
+  }
+  return std::bit_cast<std::uint32_t>(f) & mask;
 }
 
 [[nodiscard]] std::int32_t SignExtendBits(std::uint32_t raw, std::uint32_t bit_width) noexcept {
@@ -91,6 +98,18 @@ using namespace Xbyak_aarch64;
   const std::uint32_t masked = raw & mask;
   return ((masked & sign_bit) != 0U) ? static_cast<std::int32_t>(masked | ~mask)
                                      : static_cast<std::int32_t>(masked);
+}
+
+[[nodiscard]] std::uint32_t EncodeBiasedUnsigned(std::uint32_t raw,
+                                                 std::uint32_t bit_width) noexcept {
+  const std::uint32_t mask = (1U << bit_width) - 1U;
+  return k_xenon_d3d_bias_bits | (raw & mask);
+}
+
+[[nodiscard]] std::uint32_t EncodeBiasedSigned(std::uint32_t raw,
+                                               std::uint32_t bit_width) noexcept {
+  const std::int32_t s = SignExtendBits(raw, bit_width);
+  return k_xenon_d3d_bias_bits + static_cast<std::uint32_t>(s);
 }
 
 extern "C" void XelloA64VecLog2Helper(const ppc::PPCContext* ctx, const hir::Vec128* src,
@@ -164,10 +183,11 @@ extern "C" void XelloA64VecShift128Helper(const hir::Vec128* src, hir::Vec128* d
   *dst = hir::Vec128::FromBytes(out);
 }
 
-extern "C" void XelloA64VecPackD3dHelper(const ppc::PPCContext* ctx, const hir::Vec128* lhs,
-                                         const hir::Vec128* rhs, hir::Vec128* dst,
-                                         std::uint32_t pack_type_raw,
-                                         std::uint32_t use_afp) noexcept {
+}  // namespace
+
+extern "C" void XelloA64VecPackD3d(const ppc::PPCContext* ctx, const hir::Vec128* lhs,
+                                   const hir::Vec128* rhs, hir::Vec128* dst,
+                                   std::uint32_t pack_type_raw, std::uint32_t use_afp) noexcept {
   const ppc::ScopedVmxFpcr guard(ctx->vscr, use_afp == 0U);
   const auto pack_type = static_cast<hir::PackType>(pack_type_raw);
   const auto in_f = lhs->AsF32();
@@ -177,11 +197,11 @@ extern "C" void XelloA64VecPackD3dHelper(const ppc::PPCContext* ctx, const hir::
 
   switch (pack_type) {
     case hir::PackType::kD3dColor: {
-      // ARGB8888 packed in word 0: (A << 24) | (R << 16) | (G << 8) | B
-      const std::uint32_t r = ClampUnorm8FromFloat(in_f[0]);
-      const std::uint32_t g = ClampUnorm8FromFloat(in_f[1]);
-      const std::uint32_t b = ClampUnorm8FromFloat(in_f[2]);
-      const std::uint32_t a = ClampUnorm8FromFloat(in_f[3]);
+      // ARGB8888 packed in word 0: (A << 24) | (R << 16) | (G << 8) | B (3.0-biased [0..255]).
+      const std::uint32_t r = ClampBiasedUnsigned(in_f[0], 8U);
+      const std::uint32_t g = ClampBiasedUnsigned(in_f[1], 8U);
+      const std::uint32_t b = ClampBiasedUnsigned(in_f[2], 8U);
+      const std::uint32_t a = ClampBiasedUnsigned(in_f[3], 8U);
       out[0] = (a << 24U) | (r << 16U) | (g << 8U) | b;
       break;
     }
@@ -191,48 +211,58 @@ extern "C" void XelloA64VecPackD3dHelper(const ppc::PPCContext* ctx, const hir::
       out[0] = h0 | (h1 << 16U);
       break;
     }
+    case hir::PackType::kFloat16_4: {
+      const std::uint32_t h0 = Float32ToFloat16Bits(in_f[0]);
+      const std::uint32_t h1 = Float32ToFloat16Bits(in_f[1]);
+      const std::uint32_t h2 = Float32ToFloat16Bits(in_f[2]);
+      const std::uint32_t h3 = Float32ToFloat16Bits(in_f[3]);
+      out[0] = h0 | (h1 << 16U);
+      out[1] = h2 | (h3 << 16U);
+      break;
+    }
     case hir::PackType::kUint2101010: {
-      const std::uint32_t x = ClampBitsUnsigned(in_f[0], 10U);
-      const std::uint32_t y = ClampBitsUnsigned(in_f[1], 10U);
-      const std::uint32_t z = ClampBitsUnsigned(in_f[2], 10U);
-      const std::uint32_t w = ClampBitsUnsigned(in_f[3], 2U);
+      const std::uint32_t x = ClampBiasedUnsigned(in_f[0], 10U);
+      const std::uint32_t y = ClampBiasedUnsigned(in_f[1], 10U);
+      const std::uint32_t z = ClampBiasedUnsigned(in_f[2], 10U);
+      const std::uint32_t w = ClampBiasedUnsigned(in_f[3], 2U);
       out[0] = x | (y << 10U) | (z << 20U) | (w << 30U);
       break;
     }
     case hir::PackType::kSint2101010: {
-      const std::uint32_t x = ClampBitsSigned(in_f[0], 10U);
-      const std::uint32_t y = ClampBitsSigned(in_f[1], 10U);
-      const std::uint32_t z = ClampBitsSigned(in_f[2], 10U);
-      const std::uint32_t w = ClampBitsSigned(in_f[3], 2U);
+      // Xenon NORMPACKED32: signed 10-bit X/Y/Z ([-512..511]), unsigned 2-bit W ([0..3]).
+      const std::uint32_t x = ClampBiasedSigned(in_f[0], 10U);
+      const std::uint32_t y = ClampBiasedSigned(in_f[1], 10U);
+      const std::uint32_t z = ClampBiasedSigned(in_f[2], 10U);
+      const std::uint32_t w = ClampBiasedUnsigned(in_f[3], 2U);
       out[0] = x | (y << 10U) | (z << 20U) | (w << 30U);
       break;
     }
     case hir::PackType::kShort2: {
-      const auto s0 = static_cast<std::uint16_t>(ClampBitsSigned(in_f[0], 16U));
-      const auto s1 = static_cast<std::uint16_t>(ClampBitsSigned(in_f[1], 16U));
+      const auto s0 = static_cast<std::uint16_t>(ClampBiasedSigned(in_f[0], 16U));
+      const auto s1 = static_cast<std::uint16_t>(ClampBiasedSigned(in_f[1], 16U));
       out[0] = static_cast<std::uint32_t>(s0) | (static_cast<std::uint32_t>(s1) << 16U);
       break;
     }
     case hir::PackType::kShort4: {
-      const auto s0 = static_cast<std::uint16_t>(ClampBitsSigned(in_f[0], 16U));
-      const auto s1 = static_cast<std::uint16_t>(ClampBitsSigned(in_f[1], 16U));
-      const auto s2 = static_cast<std::uint16_t>(ClampBitsSigned(in_f[2], 16U));
-      const auto s3 = static_cast<std::uint16_t>(ClampBitsSigned(in_f[3], 16U));
+      const auto s0 = static_cast<std::uint16_t>(ClampBiasedSigned(in_f[0], 16U));
+      const auto s1 = static_cast<std::uint16_t>(ClampBiasedSigned(in_f[1], 16U));
+      const auto s2 = static_cast<std::uint16_t>(ClampBiasedSigned(in_f[2], 16U));
+      const auto s3 = static_cast<std::uint16_t>(ClampBiasedSigned(in_f[3], 16U));
       out[0] = static_cast<std::uint32_t>(s0) | (static_cast<std::uint32_t>(s1) << 16U);
       out[1] = static_cast<std::uint32_t>(s2) | (static_cast<std::uint32_t>(s3) << 16U);
       break;
     }
     case hir::PackType::kUShort2: {
-      const auto u0 = static_cast<std::uint16_t>(ClampBitsUnsigned(in_f[0], 16U));
-      const auto u1 = static_cast<std::uint16_t>(ClampBitsUnsigned(in_f[1], 16U));
+      const auto u0 = static_cast<std::uint16_t>(ClampBiasedUnsigned(in_f[0], 16U));
+      const auto u1 = static_cast<std::uint16_t>(ClampBiasedUnsigned(in_f[1], 16U));
       out[0] = static_cast<std::uint32_t>(u0) | (static_cast<std::uint32_t>(u1) << 16U);
       break;
     }
     case hir::PackType::kUShort4: {
-      const auto u0 = static_cast<std::uint16_t>(ClampBitsUnsigned(in_f[0], 16U));
-      const auto u1 = static_cast<std::uint16_t>(ClampBitsUnsigned(in_f[1], 16U));
-      const auto u2 = static_cast<std::uint16_t>(ClampBitsUnsigned(in_f[2], 16U));
-      const auto u3 = static_cast<std::uint16_t>(ClampBitsUnsigned(in_f[3], 16U));
+      const auto u0 = static_cast<std::uint16_t>(ClampBiasedUnsigned(in_f[0], 16U));
+      const auto u1 = static_cast<std::uint16_t>(ClampBiasedUnsigned(in_f[1], 16U));
+      const auto u2 = static_cast<std::uint16_t>(ClampBiasedUnsigned(in_f[2], 16U));
+      const auto u3 = static_cast<std::uint16_t>(ClampBiasedUnsigned(in_f[3], 16U));
       out[0] = static_cast<std::uint32_t>(u0) | (static_cast<std::uint32_t>(u1) << 16U);
       out[1] = static_cast<std::uint32_t>(u2) | (static_cast<std::uint32_t>(u3) << 16U);
       break;
@@ -246,9 +276,9 @@ extern "C" void XelloA64VecPackD3dHelper(const ppc::PPCContext* ctx, const hir::
   *dst = hir::Vec128::FromU32(out[0], out[1], out[2], out[3]);
 }
 
-extern "C" void XelloA64VecUnpackD3dHelper(const ppc::PPCContext* ctx, const hir::Vec128* src,
-                                           hir::Vec128* dst, std::uint32_t pack_type_raw,
-                                           std::uint32_t use_afp) noexcept {
+extern "C" void XelloA64VecUnpackD3d(const ppc::PPCContext* ctx, const hir::Vec128* src,
+                                     hir::Vec128* dst, std::uint32_t pack_type_raw,
+                                     std::uint32_t use_afp) noexcept {
   const ppc::ScopedVmxFpcr guard(ctx->vscr, use_afp == 0U);
   const auto pack_type = static_cast<hir::PackType>(pack_type_raw);
   const auto in_u = src->AsU32();
@@ -257,12 +287,12 @@ extern "C" void XelloA64VecUnpackD3dHelper(const ppc::PPCContext* ctx, const hir
 
   switch (pack_type) {
     case hir::PackType::kD3dColor: {
-      // Unpack ARGB8888 word 0 into normalized [0.0, 1.0] RGBA floats.
-      const float r = static_cast<float>((w0 >> 16U) & 0xFFU) / 255.0F;
-      const float g = static_cast<float>((w0 >> 8U) & 0xFFU) / 255.0F;
-      const float b = static_cast<float>(w0 & 0xFFU) / 255.0F;
-      const float a = static_cast<float>((w0 >> 24U) & 0xFFU) / 255.0F;
-      *dst = hir::Vec128::FromF32(r, g, b, a);
+      // Unpack ARGB8888 word 0 into Xenon 3.0-biased floats (0x40400000 | byte).
+      const std::uint32_t r = EncodeBiasedUnsigned((w0 >> 16U) & 0xFFU, 8U);
+      const std::uint32_t g = EncodeBiasedUnsigned((w0 >> 8U) & 0xFFU, 8U);
+      const std::uint32_t b = EncodeBiasedUnsigned(w0 & 0xFFU, 8U);
+      const std::uint32_t a = EncodeBiasedUnsigned((w0 >> 24U) & 0xFFU, 8U);
+      *dst = hir::Vec128::FromU32(r, g, b, a);
       break;
     }
     case hir::PackType::kFloat16_2: {
@@ -272,47 +302,51 @@ extern "C" void XelloA64VecUnpackD3dHelper(const ppc::PPCContext* ctx, const hir
       break;
     }
     case hir::PackType::kUint2101010: {
-      const auto x = static_cast<float>(w0 & 0x3FFU);
-      const auto y = static_cast<float>((w0 >> 10U) & 0x3FFU);
-      const auto z = static_cast<float>((w0 >> 20U) & 0x3FFU);
-      const auto w = static_cast<float>((w0 >> 30U) & 0x3U);
-      *dst = hir::Vec128::FromF32(x, y, z, w);
+      const std::uint32_t x = EncodeBiasedUnsigned(w0 & 0x3FFU, 10U);
+      const std::uint32_t y = EncodeBiasedUnsigned((w0 >> 10U) & 0x3FFU, 10U);
+      const std::uint32_t z = EncodeBiasedUnsigned((w0 >> 20U) & 0x3FFU, 10U);
+      const std::uint32_t w = EncodeBiasedUnsigned((w0 >> 30U) & 0x3U, 2U);
+      *dst = hir::Vec128::FromU32(x, y, z, w);
       break;
     }
     case hir::PackType::kSint2101010: {
-      const auto x = static_cast<float>(SignExtendBits(w0 & 0x3FFU, 10U));
-      const auto y = static_cast<float>(SignExtendBits((w0 >> 10U) & 0x3FFU, 10U));
-      const auto z = static_cast<float>(SignExtendBits((w0 >> 20U) & 0x3FFU, 10U));
-      const auto w = static_cast<float>(SignExtendBits((w0 >> 30U) & 0x3U, 2U));
-      *dst = hir::Vec128::FromF32(x, y, z, w);
+      // Xenon NORMPACKED32: 10-bit signed X/Y/Z + 2-bit unsigned W, all 3.0-biased (0x40400000 +
+      // n).
+      const std::uint32_t x = EncodeBiasedSigned(w0 & 0x3FFU, 10U);
+      const std::uint32_t y = EncodeBiasedSigned((w0 >> 10U) & 0x3FFU, 10U);
+      const std::uint32_t z = EncodeBiasedSigned((w0 >> 20U) & 0x3FFU, 10U);
+      const std::uint32_t w = EncodeBiasedUnsigned((w0 >> 30U) & 0x3U, 2U);
+      *dst = hir::Vec128::FromU32(x, y, z, w);
       break;
     }
     case hir::PackType::kShort2: {
-      const auto s0 = static_cast<float>(static_cast<std::int16_t>(w0 & 0xFFFFU));
-      const auto s1 = static_cast<float>(static_cast<std::int16_t>((w0 >> 16U) & 0xFFFFU));
-      *dst = hir::Vec128::FromF32(s0, s1, 0.0F, 1.0F);
+      // Xenon NORMSHORT2: 2x signed 16-bit 3.0-biased + Z=0.0f, W=1.0f.
+      const std::uint32_t s0 = EncodeBiasedSigned(w0 & 0xFFFFU, 16U);
+      const std::uint32_t s1 = EncodeBiasedSigned((w0 >> 16U) & 0xFFFFU, 16U);
+      *dst = hir::Vec128::FromU32(s0, s1, k_float32_zero_bits, k_float32_one_bits);
       break;
     }
     case hir::PackType::kShort4: {
-      const auto s0 = static_cast<float>(static_cast<std::int16_t>(w0 & 0xFFFFU));
-      const auto s1 = static_cast<float>(static_cast<std::int16_t>((w0 >> 16U) & 0xFFFFU));
-      const auto s2 = static_cast<float>(static_cast<std::int16_t>(w1 & 0xFFFFU));
-      const auto s3 = static_cast<float>(static_cast<std::int16_t>((w1 >> 16U) & 0xFFFFU));
-      *dst = hir::Vec128::FromF32(s0, s1, s2, s3);
+      // Xenon NORMSHORT4: 4x signed 16-bit 3.0-biased.
+      const std::uint32_t s0 = EncodeBiasedSigned(w0 & 0xFFFFU, 16U);
+      const std::uint32_t s1 = EncodeBiasedSigned((w0 >> 16U) & 0xFFFFU, 16U);
+      const std::uint32_t s2 = EncodeBiasedSigned(w1 & 0xFFFFU, 16U);
+      const std::uint32_t s3 = EncodeBiasedSigned((w1 >> 16U) & 0xFFFFU, 16U);
+      *dst = hir::Vec128::FromU32(s0, s1, s2, s3);
       break;
     }
     case hir::PackType::kUShort2: {
-      const auto u0 = static_cast<float>(static_cast<std::uint16_t>(w0 & 0xFFFFU));
-      const auto u1 = static_cast<float>(static_cast<std::uint16_t>((w0 >> 16U) & 0xFFFFU));
-      *dst = hir::Vec128::FromF32(u0, u1, 0.0F, 1.0F);
+      const std::uint32_t u0 = EncodeBiasedUnsigned(w0 & 0xFFFFU, 16U);
+      const std::uint32_t u1 = EncodeBiasedUnsigned((w0 >> 16U) & 0xFFFFU, 16U);
+      *dst = hir::Vec128::FromU32(u0, u1, k_float32_zero_bits, k_float32_one_bits);
       break;
     }
     case hir::PackType::kUShort4: {
-      const auto u0 = static_cast<float>(static_cast<std::uint16_t>(w0 & 0xFFFFU));
-      const auto u1 = static_cast<float>(static_cast<std::uint16_t>((w0 >> 16U) & 0xFFFFU));
-      const auto u2 = static_cast<float>(static_cast<std::uint16_t>(w1 & 0xFFFFU));
-      const auto u3 = static_cast<float>(static_cast<std::uint16_t>((w1 >> 16U) & 0xFFFFU));
-      *dst = hir::Vec128::FromF32(u0, u1, u2, u3);
+      const std::uint32_t u0 = EncodeBiasedUnsigned(w0 & 0xFFFFU, 16U);
+      const std::uint32_t u1 = EncodeBiasedUnsigned((w0 >> 16U) & 0xFFFFU, 16U);
+      const std::uint32_t u2 = EncodeBiasedUnsigned(w1 & 0xFFFFU, 16U);
+      const std::uint32_t u3 = EncodeBiasedUnsigned((w1 >> 16U) & 0xFFFFU, 16U);
+      *dst = hir::Vec128::FromU32(u0, u1, u2, u3);
       break;
     }
     default:
@@ -320,8 +354,6 @@ extern "C" void XelloA64VecUnpackD3dHelper(const ppc::PPCContext* ctx, const hir
       break;
   }
 }
-
-}  // namespace
 
 bool A64Emitter::EmitVecInstr(const hir::HIRInstr* instr) {
   CodeGenerator& cg = Asm();
@@ -587,26 +619,30 @@ bool A64Emitter::EmitVecInstr(const hir::HIRInstr* instr) {
       if (mode == hir::VecShiftMode::kByte128 || mode == hir::VecShiftMode::kBit128) {
         // 128-bit byte or bit shift via clean stack-marshaled runtime helper (zero aliasing).
         const LiveSaveState live = ComputeLiveAcross(instr);
-        ScopedTempVec tv_src(*this, 0U, 0U);
-        const VReg s = LoadVec(instr->src1.value, tv_src.V());
-        // Extract shift amount (supports both scalar i8/i32 and v128 low byte).
-        if (instr->src2.value->type == hir::TypeName::kVec128) {
-          ScopedTempVec tv_sh(*this, RegBit(s), 1U);
-          const VReg shv = LoadVec(instr->src2.value, tv_sh.V());
-          cg.umov(cg.w17, shv.b[0]);
-        } else {
-          const WReg shw = LoadGpr32(instr->src2.value, cg.w17);
-          if (shw.getIdx() != reg_idx_scratch1) {
-            cg.mov(cg.w17, shw);
+        {
+          ScopedTempVec tv_src(*this, 0U, 0U);
+          const VReg s = LoadVec(instr->src1.value, tv_src.V());
+          // Extract shift amount (supports both scalar i8/i32 and v128 low byte).
+          if (instr->src2.value->type == hir::TypeName::kVec128) {
+            ScopedTempVec tv_sh(*this, RegBit(s), 1U);
+            const VReg shv = LoadVec(instr->src2.value, tv_sh.V());
+            cg.umov(cg.w17, shv.b[0]);
+          } else {
+            const WReg shw = LoadGpr32(instr->src2.value, cg.w17);
+            if (shw.getIdx() != reg_idx_scratch1) {
+              cg.mov(cg.w17, shw);
+            }
           }
+          // Stash input Vec128 in dedicated helper staging slot before releasing temp vecs.
+          EmitStoreStack128(QRegFor(s.getIdx()), helper_vec_arg_offset_);
         }
-        // Stash input Vec128 at temp_vec slot 0 on stack before saving live regs.
-        EmitStoreStack128(QRegFor(s.getIdx()), temp_vec_base_offset_);
         EmitSaveLiveRegs(live);
 
-        cg.add(cg.x0, cg.sp, static_cast<std::uint32_t>(temp_vec_base_offset_));
-        cg.add(cg.x1, cg.sp, static_cast<std::uint32_t>(temp_vec_base_offset_ + 16));
+        // Note: w17 holds the shift amount! Move to w2 BEFORE EmitAddImmSafe (which uses x16/x17
+        // for huge stack frames > 4 KiB).
         cg.mov(cg.w2, cg.w17);
+        EmitAddImmSafe(cg.x0, cg.sp, static_cast<std::int64_t>(helper_vec_arg_offset_));
+        EmitAddImmSafe(cg.x1, cg.sp, static_cast<std::int64_t>(helper_vec_arg_offset_) + 16);
         const std::uint32_t dir = (op == hir::Opcode::kVecShiftLeft)
                                       ? 0U
                                       : ((op == hir::Opcode::kVecShiftRight) ? 1U : 2U);
@@ -618,7 +654,7 @@ bool A64Emitter::EmitVecInstr(const hir::HIRInstr* instr) {
         EmitRestoreLiveRegs(live);
         ScopedTempVec tv_out(*this, 0U, 2U);
         const VReg d = DestVec(dst, tv_out.V());
-        EmitLoadStack128(QRegFor(d.getIdx()), temp_vec_base_offset_ + 16);
+        EmitLoadStack128(QRegFor(d.getIdx()), helper_vec_arg_offset_ + 16);
         CommitVec(dst, d);
         return true;
       }
@@ -1371,14 +1407,16 @@ bool A64Emitter::EmitVecInstr(const hir::HIRInstr* instr) {
     case hir::Opcode::kVecLog2:
     case hir::Opcode::kVecExp2: {
       const LiveSaveState live = ComputeLiveAcross(instr);
-      ScopedTempVec tv_src(*this, 0U, 0U);
-      const VReg s = LoadVec(instr->src1.value, tv_src.V());
-      EmitStoreStack128(QRegFor(s.getIdx()), temp_vec_base_offset_);
+      {
+        ScopedTempVec tv_src(*this, 0U, 0U);
+        const VReg s = LoadVec(instr->src1.value, tv_src.V());
+        EmitStoreStack128(QRegFor(s.getIdx()), helper_vec_arg_offset_);
+      }
       EmitSaveLiveRegs(live);
 
       cg.mov(cg.x0, cg.x19);
-      cg.add(cg.x1, cg.sp, static_cast<std::uint32_t>(temp_vec_base_offset_));
-      cg.add(cg.x2, cg.sp, static_cast<std::uint32_t>(temp_vec_base_offset_ + 16));
+      EmitAddImmSafe(cg.x1, cg.sp, static_cast<std::int64_t>(helper_vec_arg_offset_));
+      EmitAddImmSafe(cg.x2, cg.sp, static_cast<std::int64_t>(helper_vec_arg_offset_) + 16);
       cg.mov(cg.w3, features_.feat_afp ? 1U : 0U);
       const auto fn = (op == hir::Opcode::kVecLog2)
                           ? reinterpret_cast<std::uintptr_t>(&XelloA64VecLog2Helper)
@@ -1389,7 +1427,7 @@ bool A64Emitter::EmitVecInstr(const hir::HIRInstr* instr) {
       EmitRestoreLiveRegs(live);
       ScopedTempVec tv_d(*this, 0U, 2U);
       const VReg d = DestVec(dst, tv_d.V());
-      EmitLoadStack128(QRegFor(d.getIdx()), temp_vec_base_offset_ + 16);
+      EmitLoadStack128(QRegFor(d.getIdx()), helper_vec_arg_offset_ + 16);
       CommitVec(dst, d);
       return true;
     }
@@ -1441,11 +1479,13 @@ bool A64Emitter::EmitVecInstr(const hir::HIRInstr* instr) {
       const auto pack_type = static_cast<hir::PackType>(instr->flags & 0xFFU);
       const bool track_sat = HasFlagConsumer(dst, hir::Opcode::kDidSaturate);
 
-      // Native NEON single-pass paths for integer narrow packs & FLOAT16_4 (FEAT_FP16 FCVTN)!
+      // Native NEON single-pass paths for integer narrow packs.
+      // FLOAT16_4 routes through XelloA64VecPackD3dHelper so +/-65504.0f Xenon saturation,
+      // NaN handling, ScopedVmxFpcr, and raw rhs word 2..3 preservation are exact!
       if (pack_type == hir::PackType::kInt8Saturate || pack_type == hir::PackType::kUint8Saturate ||
           pack_type == hir::PackType::kInt16Saturate ||
           pack_type == hir::PackType::kUint16Saturate || pack_type == hir::PackType::kUint8Wrap ||
-          pack_type == hir::PackType::kUint16Wrap || pack_type == hir::PackType::kFloat16_4) {
+          pack_type == hir::PackType::kUint16Wrap) {
         ScopedTempVec tv0(*this, 0U, 0U);
         const VReg s1 = LoadVec(instr->src1.value, tv0.V());
         ScopedTempVec tv1(*this, RegBit(s1), 1U);
@@ -1485,10 +1525,6 @@ bool A64Emitter::EmitVecInstr(const hir::HIRInstr* instr) {
             cg.xtn(d.h4, s1.s4);
             cg.xtn2(d.h8, s2.s4);
             break;
-          case hir::PackType::kFloat16_4:
-            cg.fcvtn(d.h4, s1.s4);
-            cg.fcvtn2(d.h8, s2.s4);
-            break;
           default:
             break;
         }
@@ -1502,29 +1538,36 @@ bool A64Emitter::EmitVecInstr(const hir::HIRInstr* instr) {
         return true;
       }
 
-      // Exotic D3D vertex packing formats (D3DCOLOR, FLOAT16_2, UINT/SINT_2101010, SHORT/USHORT).
+      // Exotic D3D vertex packing formats (D3DCOLOR, FLOAT16_2/4, UINT/SINT_2101010, SHORT/USHORT).
       const LiveSaveState live = ComputeLiveAcross(instr);
-      ScopedTempVec tv0(*this, 0U, 0U);
-      const VReg s1 = LoadVec(instr->src1.value, tv0.V());
-      ScopedTempVec tv1(*this, RegBit(s1), 1U);
-      const VReg s2 = LoadVec(instr->src2.value, tv1.V());
-      EmitStoreStack128(QRegFor(s1.getIdx()), temp_vec_base_offset_);
-      EmitStoreStack128(QRegFor(s2.getIdx()), temp_vec_base_offset_ + 16);
+      {
+        ScopedTempVec tv0(*this, 0U, 0U);
+        const VReg s1 = LoadVec(instr->src1.value, tv0.V());
+        ScopedTempVec tv1(*this, RegBit(s1), 1U);
+        const VReg s2 = LoadVec(instr->src2.value, tv1.V());
+        EmitStoreStack128(QRegFor(s1.getIdx()), helper_vec_arg_offset_);
+        EmitStoreStack128(QRegFor(s2.getIdx()), helper_vec_arg_offset_ + 16);
+      }
       EmitSaveLiveRegs(live);
 
       cg.mov(cg.x0, cg.x19);
-      cg.add(cg.x1, cg.sp, static_cast<std::uint32_t>(temp_vec_base_offset_));
-      cg.add(cg.x2, cg.sp, static_cast<std::uint32_t>(temp_vec_base_offset_ + 16));
-      cg.add(cg.x3, cg.sp, static_cast<std::uint32_t>(temp_vec_base_offset_ + 32));
+      EmitAddImmSafe(cg.x1, cg.sp, static_cast<std::int64_t>(helper_vec_arg_offset_));
+      EmitAddImmSafe(cg.x2, cg.sp, static_cast<std::int64_t>(helper_vec_arg_offset_) + 16);
+      EmitAddImmSafe(cg.x3, cg.sp, static_cast<std::int64_t>(helper_vec_arg_offset_) + 32);
       cg.mov(cg.w4, static_cast<std::uint32_t>(pack_type));
       cg.mov(cg.w5, features_.feat_afp ? 1U : 0U);
-      EmitLoadImm64(cg.x16, reinterpret_cast<std::uintptr_t>(&XelloA64VecPackD3dHelper));
+      EmitLoadImm64(cg.x16, reinterpret_cast<std::uintptr_t>(&XelloA64VecPackD3d));
       cg.blr(cg.x16);
 
       EmitRestoreLiveRegs(live);
+      if (track_sat) {
+        // Xenon VMX128 D3D packs (vpkd3d128) do not modify VSCR.SAT.
+        cg.movz(cg.w16, 0U);
+        StoreFlagSlot(dst, cg.w16);
+      }
       ScopedTempVec tv_d(*this, 0U, 2U);
       const VReg d = DestVec(dst, tv_d.V());
-      EmitLoadStack128(QRegFor(d.getIdx()), temp_vec_base_offset_ + 32);
+      EmitLoadStack128(QRegFor(d.getIdx()), helper_vec_arg_offset_ + 32);
       CommitVec(dst, d);
       return true;
     }
@@ -1566,23 +1609,25 @@ bool A64Emitter::EmitVecInstr(const hir::HIRInstr* instr) {
 
       // Exotic D3D vertex unpacking formats.
       const LiveSaveState live = ComputeLiveAcross(instr);
-      ScopedTempVec tv0(*this, 0U, 0U);
-      const VReg s = LoadVec(instr->src1.value, tv0.V());
-      EmitStoreStack128(QRegFor(s.getIdx()), temp_vec_base_offset_);
+      {
+        ScopedTempVec tv0(*this, 0U, 0U);
+        const VReg s = LoadVec(instr->src1.value, tv0.V());
+        EmitStoreStack128(QRegFor(s.getIdx()), helper_vec_arg_offset_);
+      }
       EmitSaveLiveRegs(live);
 
       cg.mov(cg.x0, cg.x19);
-      cg.add(cg.x1, cg.sp, static_cast<std::uint32_t>(temp_vec_base_offset_));
-      cg.add(cg.x2, cg.sp, static_cast<std::uint32_t>(temp_vec_base_offset_ + 16));
+      EmitAddImmSafe(cg.x1, cg.sp, static_cast<std::int64_t>(helper_vec_arg_offset_));
+      EmitAddImmSafe(cg.x2, cg.sp, static_cast<std::int64_t>(helper_vec_arg_offset_) + 16);
       cg.mov(cg.w3, static_cast<std::uint32_t>(pack_type));
       cg.mov(cg.w4, features_.feat_afp ? 1U : 0U);
-      EmitLoadImm64(cg.x16, reinterpret_cast<std::uintptr_t>(&XelloA64VecUnpackD3dHelper));
+      EmitLoadImm64(cg.x16, reinterpret_cast<std::uintptr_t>(&XelloA64VecUnpackD3d));
       cg.blr(cg.x16);
 
       EmitRestoreLiveRegs(live);
       ScopedTempVec tv_d(*this, 0U, 2U);
       const VReg d = DestVec(dst, tv_d.V());
-      EmitLoadStack128(QRegFor(d.getIdx()), temp_vec_base_offset_ + 16);
+      EmitLoadStack128(QRegFor(d.getIdx()), helper_vec_arg_offset_ + 16);
       CommitVec(dst, d);
       return true;
     }

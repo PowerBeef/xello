@@ -146,6 +146,20 @@ typedef enum XelloEdramMode {
   XELLO_EDRAM_MODE_TIER_B = 2,
 } XelloEdramMode;
 
+typedef enum XelloReadbackMode {
+  XELLO_READBACK_MODE_AUTO = 0,
+  XELLO_READBACK_MODE_NONE = 1,
+  XELLO_READBACK_MODE_FAST = 2,
+  XELLO_READBACK_MODE_FULL = 3,
+} XelloReadbackMode;
+
+typedef struct XelloExecutableEntry {
+  char relative_path[256];
+  uint32_t title_id;
+  uint8_t is_default;
+  uint8_t reserved[3];
+} XelloExecutableEntry;
+
 typedef struct XelloGameMetadata {
   uint32_t title_id;
   uint32_t media_id;

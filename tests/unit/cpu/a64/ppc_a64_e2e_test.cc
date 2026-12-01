@@ -1196,14 +1196,14 @@ TEST_CASE("PPC64->A64 E2E: Exhaustive VMX128 (7-bit v0..v127, permutes, FMA, D3D
         EncVx128P6Unary(120U, 2U, 99U, 9U),    // vcfpuxws128 v120, v99, uimm=2 (*4 -> u32)
         EncVx128P6Unary(121U, 0U, 119U, 10U),  // vcsxwfp128  v121, v119, uimm=0
         EncVx128P6Unary(122U, 2U, 120U, 11U),  // vcuxwfp128  v122, v120, uimm=2 (/4 -> f32)
-        // vpkd3d128 & vupkd3d128: D3DCOLOR (type=0, pack=0, rot=0), FLOAT16_4 (type=5, pack=2,
-        // rot=0), D3DCOLOR rotated (type=0, pack=0, rot=2 -> lands in word 2 preserving words
-        // 0,1,3!)
-        EncVpkd3d128(123U, 100U, 0U, 0U, 0U),
+        // vpkd3d128 & vupkd3d128: D3DCOLOR (type=0, pack=2 merge, rot=0), FLOAT16_4 (type=5,
+        // pack=2 merge, rot=0), D3DCOLOR rotated (type=0, pack=2 merge, rot=2 -> lands in word 2
+        // preserving words 0,1,3!)
+        EncVpkd3d128(123U, 100U, 0U, 2U, 0U),
         EncVx128P6Unary(124U, 0U, 123U, 31U),  // vupkd3d128 D3DCOLOR
         EncVpkd3d128(125U, 96U, 5U, 2U, 0U),   // vpkd3d128 FLOAT16_4
         EncVx128P6Unary(126U, 5U, 125U, 31U),  // vupkd3d128 FLOAT16_4
-        EncVpkd3d128(127U, 100U, 0U, 0U, 2U),  // vpkd3d128 D3DCOLOR rot=2 -> word 2!
+        EncVpkd3d128(127U, 100U, 0U, 2U, 2U),  // vpkd3d128 D3DCOLOR rot=2 -> word 2!
         // Denormal FTZ test (v101 + v102 where v101 holds 1.0e-40F)
         EncVx128P5(103U, 101U, 102U, 16U),  // vaddfp128 v103, v101, v102
         k_blr,
@@ -1216,14 +1216,15 @@ TEST_CASE("PPC64->A64 E2E: Exhaustive VMX128 (7-bit v0..v127, permutes, FMA, D3D
     const std::array<float, 4> b = {5.0F, 6.0F, 7.0F, 8.0F};
     const std::array<float, 4> c = {0.5F, 1.5F, 2.5F, 3.5F};
     const std::array<float, 4> r_in = {1.6F, -1.6F, 2.4F, -2.4F};
-    const std::array<float, 4> col = {1.0F, 0.5F, 0.0F, 1.0F};
+    const std::array<std::uint32_t, 4> col_biased = {0x404000FFU, 0x40400080U, 0x40400000U,
+                                                     0x404000FFU};
     for (std::size_t i = 0U; i < 4U; ++i) {
       ctx.v[0].f32[i] = ctx.v[96].f32[i] = a[i];
       ctx.v[1].f32[i] = ctx.v[97].f32[i] = b[i];
       ctx.v[2].f32[i] = ctx.v[110].f32[i] = ctx.v[111].f32[i] = ctx.v[112].f32[i] = c[i];
       ctx.v[98].f32[i] = r_in[i];
       ctx.v[99].f32[i] = static_cast<float>(i + 1U) + 0.25F;
-      ctx.v[100].f32[i] = col[i];
+      ctx.v[100].u32[i] = col_biased[i];
       ctx.v[101].f32[i] = 1.0e-40F;  // subnormal float32
       ctx.v[102].f32[i] = 0.0F;
     }
@@ -1260,14 +1261,14 @@ TEST_CASE("PPC64->A64 E2E: Exhaustive VMX128 (7-bit v0..v127, permutes, FMA, D3D
     CHECK(ctx.v[120].u32[0] == 5U);  // 1.25 * 4 = 5
     CHECK(ctx.v[121].f32[0] == 1.0F);
     CHECK(ctx.v[122].f32[0] == 1.25F);
-    // Verified fixed vpkd3d128 + vupkd3d128!
+    // Verified fixed vpkd3d128 + vupkd3d128 (Xenon 3.0-biased 0x40400000 unpack & merge)!
     CHECK(ctx.v[123].u32[0] == 0xFFFF8000U);
     CHECK(ctx.v[123].u32[1] == 0x11111111U);
     CHECK(ctx.v[123].u32[3] == 0x33333333U);
-    CHECK(ctx.v[124].f32[0] == Catch::Approx(1.0F));
-    CHECK(ctx.v[124].f32[1] == Catch::Approx(128.0F / 255.0F).epsilon(0.01));
-    CHECK(ctx.v[124].f32[2] == Catch::Approx(0.0F));
-    CHECK(ctx.v[124].f32[3] == Catch::Approx(1.0F));
+    CHECK(ctx.v[124].u32[0] == 0x404000FFU);
+    CHECK(ctx.v[124].u32[1] == 0x40400080U);
+    CHECK(ctx.v[124].u32[2] == 0x40400000U);
+    CHECK(ctx.v[124].u32[3] == 0x404000FFU);
     CHECK(ctx.v[125].u32[2] == 0x44444444U);
     CHECK(ctx.v[125].u32[3] == 0x55555555U);
     CHECK(ctx.v[126].f32[0] == Catch::Approx(1.0F));
@@ -2700,6 +2701,223 @@ TEST_CASE("PPC b __restgprlr_N and tail bctr return cleanly without falling into
     CHECK(ctx.r[1] == stack_base - 0x80U);
     CHECK(ctx.r[30] == 0xABCDEF01ULL);
     CHECK(ctx.r[31] == 0x23456789ULL);
+  }
+
+  CHECK(fx.backend.code_cache().AuditAllCommittedCode().IsClean());
+}
+
+// ============================================================================
+// P0-4: Exhaustive Xenon VMX128 vupkd3d128 / vpkd3d128 3.0-Bias & d3d_pack E2E
+// ============================================================================
+
+TEST_CASE("PPC64->A64 E2E P0-4: vupkd3d128 & vpkd3d128 3.0-bias, d3d_pack, NaN, FLOAT16 clamp",
+          "[cpu][ppc][a64][e2e][p0-4]") {
+  PpcE2eHarness fx;
+
+  // 1. Exact 3.0-biased unpack bit-patterns & round-trip identity across ALL d3d_type 0..5!
+  {
+    const std::vector<std::uint32_t> code = {
+        // type 0: D3DCOLOR (v1 -> v10 unpack -> v20 repack clear pack=1)
+        EncVx128P6Unary(10U, 0U, 1U, 31U),
+        EncVpkd3d128(20U, 10U, 0U, 1U, 0U),
+        // type 1: NORMSHORT2 (v2 -> v11 unpack -> v21 repack clear pack=0)
+        EncVx128P6Unary(11U, 1U, 2U, 31U),
+        EncVpkd3d128(21U, 11U, 1U, 0U, 0U),
+        // type 2: NORMPACKED32 (v3 -> v12 unpack -> v22 repack clear pack=1)
+        EncVx128P6Unary(12U, 2U, 3U, 31U),
+        EncVpkd3d128(22U, 12U, 2U, 1U, 0U),
+        // type 3: FLOAT16_2 (v4 -> v13 unpack -> v23 repack clear pack=1)
+        EncVx128P6Unary(13U, 3U, 4U, 31U),
+        EncVpkd3d128(23U, 13U, 3U, 1U, 0U),
+        // type 4: NORMSHORT4 (v5 -> v14 unpack -> v24 repack clear pack=0)
+        EncVx128P6Unary(14U, 4U, 5U, 31U),
+        EncVpkd3d128(24U, 14U, 4U, 0U, 0U),
+        // type 5: FLOAT16_4 (v6 -> v15 unpack -> v25 repack clear pack=1)
+        EncVx128P6Unary(15U, 5U, 6U, 31U),
+        EncVpkd3d128(25U, 15U, 5U, 1U, 0U),
+        k_blr,
+    };
+
+    PPCContext ctx{};
+    // Pre-fill destinations with sentinel words to prove pack=0/1 CLEAR untouched lanes to 0!
+    for (std::uint32_t r = 20U; r <= 25U; ++r) {
+      ctx.v[r].u32[0] = 0xDEADBEEFU;
+      ctx.v[r].u32[1] = 0xCAFEBABEU;
+      ctx.v[r].u32[2] = 0x11223344U;
+      ctx.v[r].u32[3] = 0x55667788U;
+    }
+
+    // D3DCOLOR: A=0xFE, R=0xAB, G=0x56, B=0x12
+    ctx.v[1].u32[0] = 0xFEAB5612U;
+    // NORMSHORT2: s0 = -32768 (0x8000), s1 = +32767 (0x7FFF)
+    ctx.v[2].u32[0] = 0x7FFF8000U;
+    // NORMPACKED32: x = -512 (0x200), y = -1 (0x3FF), z = +511 (0x1FF), w = 3 (0b11)
+    ctx.v[3].u32[0] = (3U << 30U) | (0x1FFU << 20U) | (0x3FFU << 10U) | 0x200U;
+    // FLOAT16_2: h0 = 1.5 (0x3E00), h1 = -65504.0 (0xFBFF)
+    ctx.v[4].u32[0] = (0xFBFFU << 16U) | 0x3E00U;
+    // NORMSHORT4: [-32768, -1, 0, +32767]
+    ctx.v[5].u32[0] = 0xFFFF8000U;
+    ctx.v[5].u32[1] = 0x7FFF0000U;
+    // FLOAT16_4: [0.0 (0x0000), 1.0 (0x3C00), -2.5 (0xC100), +65504.0 (0x7BFF)]
+    ctx.v[6].u32[0] = (0x3C00U << 16U) | 0x0000U;
+    ctx.v[6].u32[1] = (0x7BFFU << 16U) | 0xC100U;
+
+    fx.RunPpc(code, ctx);
+
+    // Check D3DCOLOR (type 0) exact 3.0-bias bits + clear + round-trip
+    CHECK(ctx.v[10].u32[0] == 0x404000ABU);
+    CHECK(ctx.v[10].u32[1] == 0x40400056U);
+    CHECK(ctx.v[10].u32[2] == 0x40400012U);
+    CHECK(ctx.v[10].u32[3] == 0x404000FEU);
+    CHECK(ctx.v[20].u32[0] == 0xFEAB5612U);
+    CHECK(ctx.v[20].u32[1] == 0U);
+    CHECK(ctx.v[20].u32[2] == 0U);
+    CHECK(ctx.v[20].u32[3] == 0U);
+
+    // Check NORMSHORT2 (type 1) exact 3.0-bias bits ([-32768, +32767], Z=0.0f, W=1.0f) + round-trip
+    CHECK(ctx.v[11].u32[0] == 0x403F8000U);  // 3.0 - 32768 * 2^-22
+    CHECK(ctx.v[11].u32[1] == 0x40407FFFU);  // 3.0 + 32767 * 2^-22
+    CHECK(ctx.v[11].u32[2] == 0x00000000U);  // 0.0f
+    CHECK(ctx.v[11].u32[3] == 0x3F800000U);  // 1.0f
+    CHECK(ctx.v[21].u32[0] == 0x7FFF8000U);
+    CHECK(ctx.v[21].u32[1] == 0U);
+    CHECK(ctx.v[21].u32[2] == 0U);
+    CHECK(ctx.v[21].u32[3] == 0U);
+
+    // Check NORMPACKED32 (type 2) exact 3.0-bias bits + round-trip
+    CHECK(ctx.v[12].u32[0] == 0x403FFE00U);  // 3.0 - 512 * 2^-22
+    CHECK(ctx.v[12].u32[1] == 0x403FFFFFU);  // 3.0 -   1 * 2^-22
+    CHECK(ctx.v[12].u32[2] == 0x404001FFU);  // 3.0 + 511 * 2^-22
+    CHECK(ctx.v[12].u32[3] == 0x40400003U);  // 3.0 +   3 * 2^-22
+    CHECK(ctx.v[22].u32[0] == ctx.v[3].u32[0]);
+    CHECK(ctx.v[22].u32[1] == 0U);
+    CHECK(ctx.v[22].u32[2] == 0U);
+    CHECK(ctx.v[22].u32[3] == 0U);
+
+    // Check FLOAT16_2 (type 3) exact float32 + Z=0.0f, W=1.0f + round-trip
+    CHECK(ctx.v[13].f32[0] == 1.5F);
+    CHECK(ctx.v[13].f32[1] == -65504.0F);
+    CHECK(ctx.v[13].f32[2] == 0.0F);
+    CHECK(ctx.v[13].f32[3] == 1.0F);
+    CHECK(ctx.v[23].u32[0] == ctx.v[4].u32[0]);
+    CHECK(ctx.v[23].u32[1] == 0U);
+    CHECK(ctx.v[23].u32[2] == 0U);
+    CHECK(ctx.v[23].u32[3] == 0U);
+
+    // Check NORMSHORT4 (type 4) exact 3.0-bias bits + round-trip
+    CHECK(ctx.v[14].u32[0] == 0x403F8000U);
+    CHECK(ctx.v[14].u32[1] == 0x403FFFFFU);
+    CHECK(ctx.v[14].u32[2] == 0x40400000U);
+    CHECK(ctx.v[14].u32[3] == 0x40407FFFU);
+    CHECK(ctx.v[24].u32[0] == 0xFFFF8000U);
+    CHECK(ctx.v[24].u32[1] == 0x7FFF0000U);
+    CHECK(ctx.v[24].u32[2] == 0U);
+    CHECK(ctx.v[24].u32[3] == 0U);
+
+    // Check FLOAT16_4 (type 5) exact float32 + round-trip
+    CHECK(ctx.v[15].f32[0] == 0.0F);
+    CHECK(ctx.v[15].f32[1] == 1.0F);
+    CHECK(ctx.v[15].f32[2] == -2.5F);
+    CHECK(ctx.v[15].f32[3] == 65504.0F);
+    CHECK(ctx.v[25].u32[0] == ctx.v[6].u32[0]);
+    CHECK(ctx.v[25].u32[1] == ctx.v[6].u32[1]);
+    CHECK(ctx.v[25].u32[2] == 0U);
+    CHECK(ctx.v[25].u32[3] == 0U);
+  }
+
+  // 2. NaN / 0xFFFFFFFF / underflow / overflow saturation & FLOAT16 +/-65504.0 clamp!
+  {
+    const std::vector<std::uint32_t> code = {
+        EncVpkd3d128(30U, 1U, 0U, 0U, 0U),  // D3DCOLOR: [NaN(0xFFFFFFFF), 1.0f(<3.0), 4.0f, +Inf]
+        EncVpkd3d128(31U, 2U, 1U, 0U, 0U),  // NORMSHORT2: [NaN(0xFFFFFFFF), +Inf]
+        EncVpkd3d128(32U, 3U, 2U, 0U, 0U),  // NORMPACKED32: [NaN, -Inf, +Inf, NaN]
+        EncVpkd3d128(33U, 4U, 3U, 0U, 0U),  // FLOAT16_2: [+70000.0f, -70000.0f] -> 0x7BFF / 0xFBFF
+        EncVpkd3d128(34U, 5U, 5U, 0U, 0U),  // FLOAT16_4: [+Inf, -Inf, 65520.0f, NaN]
+        k_blr,
+    };
+
+    PPCContext ctx{};
+    ctx.v[1].u32[0] = 0xFFFFFFFFU;                             // negative qNaN -> 0
+    ctx.v[1].f32[1] = 1.0F;                                    // < 3.0f -> 0 (NOT 255!)
+    ctx.v[1].f32[2] = 4.0F;                                    // > max -> 255
+    ctx.v[1].f32[3] = std::numeric_limits<float>::infinity();  // +Inf -> 255
+
+    ctx.v[2].u32[0] = 0xFFFFFFFFU;                             // NaN -> -32768 (0x8000)
+    ctx.v[2].f32[1] = std::numeric_limits<float>::infinity();  // +Inf -> +32767 (0x7FFF)
+
+    ctx.v[3].u32[0] = 0x7FC00000U;                              // qNaN -> -512 (0x200)
+    ctx.v[3].f32[1] = -std::numeric_limits<float>::infinity();  // -Inf -> -512 (0x200)
+    ctx.v[3].f32[2] = std::numeric_limits<float>::infinity();   // +Inf -> +511 (0x1FF)
+    ctx.v[3].u32[3] = 0xFFFFFFFFU;                              // NaN -> 0 (unsigned 2-bit W)
+
+    ctx.v[4].f32[0] = 70000.0F;
+    ctx.v[4].f32[1] = -70000.0F;
+
+    ctx.v[5].f32[0] = std::numeric_limits<float>::infinity();
+    ctx.v[5].f32[1] = -std::numeric_limits<float>::infinity();
+    ctx.v[5].f32[2] = 65520.0F;     // would round to +Inf without clamp; MUST clamp to 0x7BFF!
+    ctx.v[5].u32[3] = 0x7FC00000U;  // NaN -> 0x0000
+
+    fx.RunPpc(code, ctx);
+
+    // D3DCOLOR: A=0xFF, R=0x00, G=0x00, B=0xFF -> 0xFF0000FF
+    CHECK(ctx.v[30].u32[0] == 0xFF0000FFU);
+    // NORMSHORT2: s0=0x8000, s1=0x7FFF
+    CHECK(ctx.v[31].u32[0] == 0x7FFF8000U);
+    // NORMPACKED32: x=0x200, y=0x200, z=0x1FF, w=0
+    CHECK(ctx.v[32].u32[0] == ((0U << 30U) | (0x1FFU << 20U) | (0x200U << 10U) | 0x200U));
+    // FLOAT16_2: +/-65504.0f (0x7BFF / 0xFBFF), NEVER +/-Inf (0x7C00 / 0xFC00)!
+    CHECK(ctx.v[33].u32[0] == ((0xFBFFU << 16U) | 0x7BFFU));
+    // FLOAT16_4: [+65504 (0x7BFF), -65504 (0xFBFF), +65504 (0x7BFF), 0 (0x0000)]
+    CHECK(ctx.v[34].u32[0] == ((0xFBFFU << 16U) | 0x7BFFU));
+    CHECK(ctx.v[34].u32[1] == ((0x0000U << 16U) | 0x7BFFU));
+  }
+
+  // 3. Exhaustive d3d_pack (0/1 clear vs 2/3 merge) x d3d_rot (0..3) sweep for 32-bit & 64-bit!
+  for (std::uint32_t pack = 0U; pack < 4U; ++pack) {
+    for (std::uint32_t rot = 0U; rot < 4U; ++rot) {
+      const std::vector<std::uint32_t> code = {
+          EncVpkd3d128(40U, 1U, 0U, pack, rot),  // 32-bit D3DCOLOR
+          EncVpkd3d128(41U, 2U, 4U, pack, rot),  // 64-bit NORMSHORT4
+          k_blr,
+      };
+      PPCContext ctx{};
+      ctx.v[1].u32[0] = 0x40400011U;
+      ctx.v[1].u32[1] = 0x40400022U;
+      ctx.v[1].u32[2] = 0x40400033U;
+      ctx.v[1].u32[3] = 0x40400044U;
+
+      ctx.v[2].u32[0] = 0x403FFFF0U;  // -16 (0xFFF0)
+      ctx.v[2].u32[1] = 0x40400020U;  // +32 (0x0020)
+      ctx.v[2].u32[2] = 0x403FFF00U;  // -256 (0xFF00)
+      ctx.v[2].u32[3] = 0x40400100U;  // +256 (0x0100)
+
+      const std::array<std::uint32_t, 4> sentinel{0xAAAA0001U, 0xBBBB0002U, 0xCCCC0003U,
+                                                  0xDDDD0004U};
+      for (std::size_t w = 0U; w < 4U; ++w) {
+        ctx.v[40].u32[w] = sentinel[w];
+        ctx.v[41].u32[w] = sentinel[w];
+      }
+
+      fx.RunPpc(code, ctx);
+
+      const bool is_merge = (pack & 2U) != 0U;
+      const std::uint32_t slot0 = (0U - rot) & 3U;
+      const std::uint32_t slot1 = (1U - rot) & 3U;
+
+      for (std::uint32_t w = 0U; w < 4U; ++w) {
+        const std::uint32_t exp32 = (w == slot0) ? 0x44112233U : (is_merge ? sentinel[w] : 0U);
+        CHECK(ctx.v[40].u32[w] == exp32);
+
+        std::uint32_t exp64 = is_merge ? sentinel[w] : 0U;
+        if (w == slot0) {
+          exp64 = 0x0020FFF0U;
+        } else if (w == slot1) {
+          exp64 = 0x0100FF00U;
+        }
+        CHECK(ctx.v[41].u32[w] == exp64);
+      }
+    }
   }
 
   CHECK(fx.backend.code_cache().AuditAllCommittedCode().IsClean());

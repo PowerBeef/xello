@@ -30,7 +30,11 @@ clear_memory_page_state = false
 backend = "metal4"
 # Two-Tier 10 MiB eDRAM mode: "auto" (Tier-A TBDR + per-pass Tier-B ROV), "tier_a", "tier_b"
 edram_mode = "auto"
-# GPU-to-CPU memory readback policy: "auto", "none", "fast", "exact"
+# GPU-to-CPU zero-copy UMA memory readback policy:
+#   "auto" -> resolves per-TitleID profile (defaults to "fast" zero-stall UMA resolve)
+#   "none" -> skip CPU-visible guest RAM resolve synchronization (fastest when no CPU readback)
+#   "fast" -> resolve directly into shared guestRAMBuffer with zero CPU stall (async MTLSharedEvent)
+#   "full" -> resolve into shared guestRAMBuffer and await MTLSharedEvent immediately (exact CPU bytes)
 readback_mode = "auto"
 # Internal resolution multiplier (1 = native 720p, 2 = 1440p, 3 = 2160p)
 resolution_scale = 1

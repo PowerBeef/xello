@@ -206,7 +206,7 @@ void HleThunkDispatcher::SeedMetadataFromResolver() {
     return;
   }
 
-  constexpr std::uint16_t max_builtin_ordinal = 1024U;
+  constexpr std::uint16_t max_builtin_ordinal = 2048U;
   for (const std::string& lib : resolver_->KnownLibraries()) {
     if (!ExportResolver::IsBuiltinHleLibrary(lib)) {
       continue;

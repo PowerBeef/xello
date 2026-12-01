@@ -45,8 +45,14 @@ int32_t xello_engine_detach_metal_layer(XelloEngine* engine);
 
 int32_t xello_inspect_game_package(const char* path, const char* profiles_dir,
                                    XelloGameMetadata* out_meta);
+int32_t xello_inspect_package_executables(const char* container_path,
+                                          XelloExecutableEntry* out_entries, uint32_t max_entries,
+                                          uint32_t* out_count);
 int32_t xello_engine_launch_title_async(XelloEngine* engine, const char* path,
                                         const char* profiles_dir, const char* patches_dir);
+int32_t xello_engine_launch_executable_async(XelloEngine* engine, const char* container_path,
+                                             const char* xex_relative_path,
+                                             const char* profiles_dir, const char* patches_dir);
 int32_t xello_engine_pause(XelloEngine* engine);
 int32_t xello_engine_resume(XelloEngine* engine);
 int32_t xello_engine_reset(XelloEngine* engine);
@@ -58,6 +64,10 @@ int32_t xello_engine_set_state_change_callback(XelloEngine* engine,
                                                XelloStateChangeCallback callback, void* user_data);
 int32_t xello_engine_set_edram_mode(XelloEngine* engine, XelloEdramMode mode);
 XelloEdramMode xello_engine_get_edram_mode(const XelloEngine* engine);
+int32_t xello_engine_set_readback_mode(XelloEngine* engine, XelloReadbackMode mode);
+XelloReadbackMode xello_engine_get_readback_mode(const XelloEngine* engine);
+int32_t xello_engine_set_license_mask(XelloEngine* engine, uint32_t mask);
+uint32_t xello_engine_get_license_mask(const XelloEngine* engine);
 int32_t xello_engine_read_profile_toml(const char* profiles_dir, uint32_t title_id, char* out_buf,
                                        uint32_t buf_size);
 int32_t xello_engine_write_profile_toml(const char* profiles_dir, uint32_t title_id,

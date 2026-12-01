@@ -38,6 +38,27 @@ namespace xello::gpu::metal4 {
 [[nodiscard]] std::array<std::uint32_t, 4U> DecodeXenosMemExportStreamConstant(
     const std::array<std::uint32_t, 4U>& raw_const) noexcept;
 
+// P0-6: 3-Mode Zero-Copy Apple Silicon UMA GPU-to-CPU readback policy (`gpu.readback_mode`).
+enum class ReadbackMode : std::uint8_t {
+  kAuto = 0U,  // Resolve per-TitleID profile (defaults to kFast zero-stall UMA resolve)
+  kNone = 1U,  // Skip CPU-visible guest RAM resolve sync (fastest when title never reads back)
+  kFast =
+      2U,  // Resolve straight into shared guestRAMBuffer with 0 CPU stall (async MTLSharedEvent)
+  kFull = 3U,  // Resolve into shared guestRAMBuffer + await MTLSharedEvent immediately
+};
+
+// Registers CVar `gpu.readback_mode` (default "auto") in CVarRegistry::Instance() (idempotent).
+void RegisterReadbackModeCVar();
+
+[[nodiscard]] ReadbackMode ParseReadbackMode(std::string_view value) noexcept;
+[[nodiscard]] std::string_view ReadbackModeName(ReadbackMode mode) noexcept;
+[[nodiscard]] ReadbackMode GetConfiguredReadbackMode() noexcept;
+
+// Resolves ReadbackMode::kAuto into a concrete execution mode (kFull for titles requiring
+// immediate CPU visibility such as Forza 4, RE5, Halo 4; kFast zero-stall UMA otherwise).
+[[nodiscard]] ReadbackMode ResolveEffectiveReadbackMode(ReadbackMode configured,
+                                                        std::uint32_t title_id = 0U) noexcept;
+
 // Configuration for Metal4GraphicsSystem.
 struct Metal4GraphicsConfig {
   std::uint32_t default_width = 1280U;
@@ -51,6 +72,7 @@ struct Metal4GraphicsConfig {
   bool enable_rgb_vfetch_texture_buffers = true;
   bool enable_tier_b_rov = true;
   bool enable_mesh_pipelines = true;
+  ReadbackMode readback_mode = ReadbackMode::kAuto;
   EdramManagerConfig edram_config{};
   EdramRovConfig edram_rov_config{};
   MeshPipelineManagerConfig mesh_pipeline_config{};
@@ -90,6 +112,11 @@ struct Metal4GraphicsStats {
   std::uint64_t memexport_draws = 0U;
   std::uint64_t memexport_barriers = 0U;
   std::uint64_t memexport_shared_events = 0U;
+  // P0-6: 3-Mode Zero-Copy UMA `gpu.readback_mode` telemetry
+  std::uint64_t readback_fast_resolves = 0U;
+  std::uint64_t readback_full_resolves = 0U;
+  std::uint64_t readback_skipped_resolves = 0U;
+  ReadbackMode effective_readback_mode = ReadbackMode::kFast;
   Metal4ContextStats context{};
   BarrierTrackerStats barriers{};
   PipelineCacheStats pipelines{};
@@ -209,6 +236,12 @@ class Metal4GraphicsSystem final : public xello::gpu::IGraphicsSystem,
   [[nodiscard]] bool IsHdrEdrEnabled() const noexcept;
   void SetTargetFps(std::uint32_t target_fps);
   [[nodiscard]] std::uint32_t GetTargetFps() const noexcept;
+
+  // P0-6: 3-Mode Zero-Copy UMA `gpu.readback_mode` runtime controls.
+  // Passing ReadbackMode::kAuto clears any explicit override and follows CVar `gpu.readback_mode`.
+  void SetReadbackMode(ReadbackMode mode) noexcept;
+  [[nodiscard]] ReadbackMode GetReadbackMode() const noexcept;
+  [[nodiscard]] ReadbackMode GetEffectiveReadbackMode() const noexcept;
 
   // Phase 7 Two-Tier eDRAM & zero-copy UMA memexport controls:
   // Evaluates/commits render-pass tier selection through EdramTierPolicy and records

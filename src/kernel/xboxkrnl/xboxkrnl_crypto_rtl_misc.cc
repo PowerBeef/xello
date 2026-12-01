@@ -5,11 +5,14 @@
 #include "xello/base/clock.h"
 #include "xello/base/endian.h"
 #include "xello/base/logging.h"
+#include "xello/cpu/a64/a64_backend.h"
+#include "xello/cpu/ppc/ppc_fpscr.h"
 #include "xello/kernel/export_resolver.h"
 #include "xello/kernel/hle_abi.h"
 #include "xello/kernel/xboxkrnl.h"
 #include "xello/kernel/xex_headers.h"
 #include "xello/kernel/xex_module.h"
+#include "xello/kernel/xthread.h"
 #include "xello/memory/memory.h"
 
 #include "xboxkrnl_internal.h"
@@ -431,6 +434,13 @@ void CivilFromDays(std::int64_t z, std::int32_t* out_y, std::uint32_t* out_m,
   const auto state = GetXboxkrnlState(ks);
   if (module_handle == state->vars.xex_executable_module_handle) {
     return ks.executable_module();
+  }
+  if (state->vars.xex_executable_module_handle != 0U && ks.memory() != nullptr &&
+      ks.memory()->IsInitialized()) {
+    const auto ldr_ptr = ks.memory()->Read<std::uint32_t>(state->vars.xex_executable_module_handle);
+    if (ldr_ptr != 0U && module_handle == ldr_ptr) {
+      return ks.executable_module();
+    }
   }
   if (ks.executable_module() != nullptr &&
       module_handle == ks.executable_module()->base_address()) {
@@ -1922,30 +1932,263 @@ void RtlUpcaseUnicodeChar(KernelState& /*ks*/, cpu::ppc::PPCContext& ctx) {
   ReturnU32(ctx, upper);
 }
 
+namespace {
+
+constexpr std::uint32_t k_exception_unwinding = 0x00000002U;
+constexpr std::uint32_t k_exception_exit_unwind = 0x00000004U;
+constexpr std::uint32_t k_exception_target_unwind = 0x00000020U;
+constexpr std::uint32_t k_status_unwind = 0xC0000027U;
+constexpr std::uint32_t k_max_unwind_frames = 256U;
+constexpr std::uint32_t k_max_single_frame_bytes = 16U * 1024U * 1024U;
+constexpr std::uint32_t k_guest_ppc_context_bytes = 0x220U;
+constexpr std::uint32_t k_guest_exception_record_bytes = 0x50U;
+constexpr std::uint32_t k_guest_dispatcher_context_bytes = 0x20U;
+
+[[nodiscard]] bool IsValidGuestStackAddress(const memory::Memory& mem,
+                                            std::uint32_t addr) noexcept {
+  if (addr < 0x10000U || (addr & 3U) != 0U) {
+    return false;
+  }
+  return mem.shadow_page_table().LoadAddress(addr).IsAllocated();
+}
+
+[[nodiscard]] bool IsValidGuestCodeAddress(const KernelState& ks, const memory::Memory& mem,
+                                           std::uint32_t addr) noexcept {
+  if (addr < 0x10000U || (addr & 3U) != 0U) {
+    return false;
+  }
+  if (ks.hle_dispatcher().IsThunkAddress(addr)) {
+    return true;
+  }
+  for (const auto& mod : ks.module_manager().modules()) {
+    if (mod->ContainsGuestAddress(addr)) {
+      return true;
+    }
+  }
+  if (const XexModule* exe = ks.executable_module();
+      exe != nullptr && exe->ContainsGuestAddress(addr)) {
+    return true;
+  }
+  return mem.shadow_page_table().LoadAddress(addr).IsAllocated();
+}
+
+[[nodiscard]] const PdataFunction* FindPdataEntry(const KernelState& ks, std::uint32_t pc,
+                                                  const XexModule** out_module) noexcept {
+  if (out_module != nullptr) {
+    *out_module = nullptr;
+  }
+  const auto search_mod = [&](const XexModule* mod) noexcept -> const PdataFunction* {
+    if (mod == nullptr) {
+      return nullptr;
+    }
+    for (const PdataFunction& fn : mod->pdata_functions()) {
+      if (fn.begin_address <= pc && pc < fn.end_address) {
+        if (out_module != nullptr) {
+          *out_module = mod;
+        }
+        return &fn;
+      }
+    }
+    return nullptr;
+  };
+
+  for (const auto& mod : ks.module_manager().modules()) {
+    if (const PdataFunction* hit = search_mod(mod.get()); hit != nullptr) {
+      return hit;
+    }
+  }
+  return search_mod(ks.executable_module());
+}
+
+[[nodiscard]] std::uint32_t ReadSavedLrFromGuestFrame(const KernelState& ks,
+                                                      const memory::Memory& mem,
+                                                      std::uint32_t caller_sp) noexcept {
+  if (caller_sp >= 8U && IsValidGuestStackAddress(mem, caller_sp - 8U)) {
+    const auto hi32 = mem.Read<std::uint32_t>(caller_sp - 8U);
+    const auto lo32 = mem.Read<std::uint32_t>(caller_sp - 4U);
+    // Xenon 32-bit `stw r12, -8(r1)` places the 32-bit PC at caller_sp - 8;
+    // 64-bit `std r12, -8(r1)` stores zero in the high word and the 32-bit PC at caller_sp - 4.
+    if (hi32 != 0U && IsValidGuestCodeAddress(ks, mem, hi32)) {
+      return hi32;
+    }
+    if (hi32 == 0U && lo32 != 0U && IsValidGuestCodeAddress(ks, mem, lo32)) {
+      return lo32;
+    }
+  }
+  if (IsValidGuestStackAddress(mem, caller_sp + 4U)) {
+    const auto lr4 = mem.Read<std::uint32_t>(caller_sp + 4U);
+    if (lr4 != 0U && IsValidGuestCodeAddress(ks, mem, lr4)) {
+      return lr4;
+    }
+  }
+  if (IsValidGuestStackAddress(mem, caller_sp + 8U)) {
+    const auto lr8 = mem.Read<std::uint32_t>(caller_sp + 8U);
+    if (lr8 != 0U && IsValidGuestCodeAddress(ks, mem, lr8)) {
+      return lr8;
+    }
+  }
+  return 0U;
+}
+
+void RestoreCalleeSavedRegistersFromProlog(const memory::Memory& mem, const PdataFunction& fn,
+                                           std::uint32_t frame_sp, std::uint32_t caller_sp,
+                                           cpu::ppc::PPCContext& ctx) noexcept {
+  const std::uint32_t max_insns = std::min<std::uint32_t>(fn.prolog_length_insns, 64U);
+  bool sp_adjusted = false;
+  for (std::uint32_t i = 0U; i < max_insns; ++i) {
+    const std::uint32_t insn_addr = fn.begin_address + (i * 4U);
+    if (insn_addr >= fn.end_address ||
+        !mem.shadow_page_table().LoadAddress(insn_addr).IsAllocated()) {
+      break;
+    }
+    const auto word = mem.Read<std::uint32_t>(insn_addr);
+    const std::uint32_t op = (word >> 26U) & 0x3FU;
+    const std::uint32_t rs = (word >> 21U) & 0x1FU;
+    const std::uint32_t ra = (word >> 16U) & 0x1FU;
+    const auto disp16 = static_cast<std::int16_t>(word & 0xFFFFU);
+
+    // Track `stwu r1, -frame(r1)` or `stdu r1, -frame(r1)` stack frame allocation.
+    if ((op == 37U && rs == 1U && ra == 1U) ||
+        (op == 62U && (word & 3U) == 1U && rs == 1U && ra == 1U)) {
+      sp_adjusted = true;
+      continue;
+    }
+
+    if (ra != 1U) {
+      continue;
+    }
+    const std::uint32_t base_sp = sp_adjusted ? frame_sp : caller_sp;
+
+    if (op == 62U && (word & 3U) == 0U && rs >= 14U) {
+      // std rS, ds(r1)
+      const auto ds = static_cast<std::int16_t>(word & 0xFFFCU);
+      const auto save_addr = static_cast<std::uint32_t>(static_cast<std::int32_t>(base_sp) + ds);
+      if (IsValidGuestStackAddress(mem, save_addr)) {
+        ctx.r[rs] = mem.Read<std::uint64_t>(save_addr);
+      }
+    } else if (op == 36U && rs >= 14U) {
+      // stw rS, d(r1)
+      const auto save_addr =
+          static_cast<std::uint32_t>(static_cast<std::int32_t>(base_sp) + disp16);
+      if (IsValidGuestStackAddress(mem, save_addr)) {
+        ctx.r[rs] = static_cast<std::uint64_t>(mem.Read<std::uint32_t>(save_addr));
+      }
+    } else if (op == 54U && rs >= 14U) {
+      // stfd fS, d(r1)
+      const auto save_addr =
+          static_cast<std::uint32_t>(static_cast<std::int32_t>(base_sp) + disp16);
+      if (IsValidGuestStackAddress(mem, save_addr)) {
+        ctx.f[rs] = std::bit_cast<double>(mem.Read<std::uint64_t>(save_addr));
+      }
+    }
+  }
+}
+
+void WriteGuestPpcContextRecord(memory::Memory& mem, std::uint32_t dst_ptr,
+                                const cpu::ppc::PPCContext& ctx, std::uint32_t pc) {
+  // Xbox 360 PPC CONTEXT layout: flags (+0x00), msr (+0x04), iar (+0x08), lr (+0x0C),
+  // ctr (+0x10), cr (+0x14), xer (+0x18), gpr[0..31] (+0x20, 8 bytes each), fpr[0..31] (+0x120).
+  mem.Write<std::uint32_t>(dst_ptr + 0x00U, 0x00000007U);
+  mem.Write<std::uint32_t>(dst_ptr + 0x08U, pc);
+  mem.Write<std::uint32_t>(dst_ptr + 0x0CU, static_cast<std::uint32_t>(ctx.lr));
+  mem.Write<std::uint32_t>(dst_ptr + 0x10U, static_cast<std::uint32_t>(ctx.ctr));
+  std::uint32_t cr_packed = 0U;
+  for (std::uint32_t i = 0U; i < cpu::ppc::num_cr_fields; ++i) {
+    cr_packed |= (ctx.cr_fields[i] & cpu::ppc::cr_field_mask) << ((7U - i) * 4U);
+  }
+  const std::uint32_t xer_packed =
+      (ctx.xer_so != 0U ? cpu::ppc::xer_so_bit : 0U) |
+      (ctx.xer_ov != 0U ? cpu::ppc::xer_ov_bit : 0U) |
+      (ctx.xer_ca != 0U ? cpu::ppc::xer_ca_bit : 0U) |
+      (static_cast<std::uint32_t>(ctx.xer_byte_count) & cpu::ppc::xer_byte_count_mask);
+  mem.Write<std::uint32_t>(dst_ptr + 0x14U, cr_packed);
+  mem.Write<std::uint32_t>(dst_ptr + 0x18U, xer_packed);
+  for (std::uint32_t i = 0U; i < 32U; ++i) {
+    mem.Write<std::uint64_t>(dst_ptr + 0x20U + (i * 8U), ctx.r[i]);
+  }
+  for (std::uint32_t i = 0U; i < 32U; ++i) {
+    mem.Write<std::uint64_t>(dst_ptr + 0x120U + (i * 8U), std::bit_cast<std::uint64_t>(ctx.f[i]));
+  }
+}
+
+[[nodiscard]] std::uint32_t InvokeGuestUnwindHandler(
+    KernelState& ks, const cpu::ppc::PPCContext& caller_ctx, std::uint32_t handler_addr,
+    std::uint32_t exc_rec_ptr, std::uint32_t establisher_frame, std::uint32_t guest_ctx_ptr,
+    std::uint32_t disp_ctx_ptr) {
+  if (XThread* cur = XThread::GetCurrentThread();
+      cur != nullptr && ks.a64_backend() != nullptr && ks.a64_backend()->IsInitialized()) {
+    return static_cast<std::uint32_t>(cur->ExecuteGuestCallback(
+        handler_addr, exc_rec_ptr, establisher_frame, guest_ctx_ptr, disp_ctx_ptr));
+  }
+
+  if (ks.a64_backend() != nullptr && ks.a64_backend()->IsInitialized()) {
+    const std::uint32_t cb_stack = ks.AllocateKernelMemory(0x4000U, 16U);
+    if (cb_stack != 0U) {
+      cpu::ppc::PPCContext cb_ctx{};
+      cb_ctx.r[1] = static_cast<std::uint64_t>((cb_stack + 0x3F80U) & ~0xFU);
+      cb_ctx.r[3] = exc_rec_ptr;
+      cb_ctx.r[4] = establisher_frame;
+      cb_ctx.r[5] = guest_ctx_ptr;
+      cb_ctx.r[6] = disp_ctx_ptr;
+      cb_ctx.r[13] = caller_ctx.r[13];
+      cb_ctx.lr = 0ULL;
+      cb_ctx.virtual_membase = ks.memory()->virtual_membase();
+      cb_ctx.physical_membase = ks.memory()->physical_ram_backing_rw();
+      cb_ctx.dirty_table_base = ks.memory()->dirty_table_base();
+      cb_ctx.kernel_state = &ks;
+      cpu::ppc::PPCFPSCR::InitHost(cb_ctx.fpscr);
+      cpu::a64::GuestFaultRecord fault{};
+      const bool ok = ks.a64_backend()->ExecuteGuarded(&cb_ctx, handler_addr, &fault);
+      ks.FreeKernelMemory(cb_stack);
+      return ok ? static_cast<std::uint32_t>(cb_ctx.r[3]) : 1U;
+    }
+  }
+
+  // Fallback for direct HLE thunk handlers in unit tests without an active A64Backend.
+  if (ks.hle_dispatcher().IsThunkAddress(handler_addr) && ks.memory() != nullptr &&
+      ks.memory()->IsInitialized()) {
+    const auto w0 = ks.memory()->Read<std::uint32_t>(handler_addr);
+    if ((w0 & 0xFFFF0000U) == 0x38000000U) {
+      const std::uint32_t hle_id = w0 & 0xFFFFU;
+      cpu::ppc::PPCContext cb_ctx{};
+      cb_ctx.r[1] = caller_ctx.r[1];
+      cb_ctx.r[3] = exc_rec_ptr;
+      cb_ctx.r[4] = establisher_frame;
+      cb_ctx.r[5] = guest_ctx_ptr;
+      cb_ctx.r[6] = disp_ctx_ptr;
+      cb_ctx.r[13] = caller_ctx.r[13];
+      cb_ctx.virtual_membase = ks.memory()->virtual_membase();
+      ks.hle_dispatcher().DispatchExternCall(
+          &cb_ctx, HleThunkDispatcher::hle_extern_id_base | static_cast<std::uint64_t>(hle_id));
+      return static_cast<std::uint32_t>(cb_ctx.r[3]);
+    }
+  }
+  return 1U;  // ExceptionContinueSearch
+}
+
+struct ScopedKernelAlloc {
+  KernelState* ks = nullptr;
+  std::uint32_t addr = 0U;
+
+  ScopedKernelAlloc(KernelState* k, std::size_t bytes, std::size_t align = 16U)
+      : ks(k), addr((k != nullptr) ? k->AllocateKernelMemory(bytes, align) : 0U) {}
+  ~ScopedKernelAlloc() {
+    if (ks != nullptr && addr != 0U) {
+      ks->FreeKernelMemory(addr);
+    }
+  }
+
+  ScopedKernelAlloc(const ScopedKernelAlloc&) = delete;
+  ScopedKernelAlloc& operator=(const ScopedKernelAlloc&) = delete;
+};
+
+}  // namespace
+
 void RtlCaptureContext(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   memory::Memory* mem = ks.memory();
   const std::uint32_t out_ctx_ptr = ArgGuestAddr(ctx, 0U);
   if (mem != nullptr && mem->IsInitialized() && out_ctx_ptr != 0U) {
-    // Xbox 360 PPC CONTEXT layout: flags (+0x00), msr (+0x04), iar (+0x08), lr (+0x0C),
-    // ctr (+0x10), cr (+0x14), xer (+0x18), gpr[0..31] (+0x20, 8 bytes each).
-    mem->Write<std::uint32_t>(out_ctx_ptr + 0x00U, 0x00000007U);
-    mem->Write<std::uint32_t>(out_ctx_ptr + 0x08U, static_cast<std::uint32_t>(ctx.lr));
-    mem->Write<std::uint32_t>(out_ctx_ptr + 0x0CU, static_cast<std::uint32_t>(ctx.lr));
-    mem->Write<std::uint32_t>(out_ctx_ptr + 0x10U, static_cast<std::uint32_t>(ctx.ctr));
-    std::uint32_t cr_packed = 0U;
-    for (std::uint32_t i = 0U; i < cpu::ppc::num_cr_fields; ++i) {
-      cr_packed |= (ctx.cr_fields[i] & cpu::ppc::cr_field_mask) << ((7U - i) * 4U);
-    }
-    const std::uint32_t xer_packed =
-        (ctx.xer_so != 0U ? cpu::ppc::xer_so_bit : 0U) |
-        (ctx.xer_ov != 0U ? cpu::ppc::xer_ov_bit : 0U) |
-        (ctx.xer_ca != 0U ? cpu::ppc::xer_ca_bit : 0U) |
-        (static_cast<std::uint32_t>(ctx.xer_byte_count) & cpu::ppc::xer_byte_count_mask);
-    mem->Write<std::uint32_t>(out_ctx_ptr + 0x14U, cr_packed);
-    mem->Write<std::uint32_t>(out_ctx_ptr + 0x18U, xer_packed);
-    for (std::uint32_t i = 0U; i < 32U; ++i) {
-      mem->Write<std::uint64_t>(out_ctx_ptr + 0x20U + (i * 8U), ctx.r[i]);
-    }
+    WriteGuestPpcContextRecord(*mem, out_ctx_ptr, ctx, static_cast<std::uint32_t>(ctx.lr));
   }
   ReturnU32(ctx, 0U);
 }
@@ -1961,8 +2204,133 @@ void RtlRaiseException(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   ReturnU32(ctx, 0U);
 }
 
-void RtlUnwind(KernelState& /*ks*/, cpu::ppc::PPCContext& ctx) {
-  ReturnU32(ctx, 0U);
+void RtlUnwind(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  memory::Memory* mem = ks.memory();
+  const std::uint32_t target_frame = ArgGuestAddr(ctx, 0U);
+  const std::uint32_t target_ip = ArgGuestAddr(ctx, 1U);
+  const std::uint32_t supplied_exc_ptr = ArgGuestAddr(ctx, 2U);
+  const std::uint64_t return_value = ArgU64(ctx, 3U);
+
+  if (mem == nullptr || !mem->IsInitialized()) {
+    ctx.r[3] = return_value;
+    if (target_frame != 0U) {
+      ctx.r[1] = static_cast<std::uint64_t>(target_frame);
+    }
+    if (target_ip != 0U) {
+      ctx.lr = static_cast<std::uint64_t>(target_ip);
+    }
+    return;
+  }
+
+  // Allocate temporary guest structures for SEH handler callbacks.
+  ScopedKernelAlloc synth_exc_alloc(&ks,
+                                    (supplied_exc_ptr == 0U) ? k_guest_exception_record_bytes : 0U);
+  ScopedKernelAlloc guest_ctx_alloc(&ks, k_guest_ppc_context_bytes);
+  ScopedKernelAlloc disp_ctx_alloc(&ks, k_guest_dispatcher_context_bytes);
+  ScopedKernelAlloc rt_fn_alloc(&ks, 8U, 4U);
+
+  const std::uint32_t exc_rec_ptr =
+      (supplied_exc_ptr != 0U) ? supplied_exc_ptr : synth_exc_alloc.addr;
+  std::uint32_t base_exc_flags = k_exception_unwinding;
+  if (target_frame == 0U) {
+    base_exc_flags |= k_exception_exit_unwind;
+  }
+
+  if (exc_rec_ptr != 0U) {
+    if (supplied_exc_ptr == 0U) {
+      mem->Write<std::uint32_t>(exc_rec_ptr + 0x00U, k_status_unwind);
+      mem->Write<std::uint32_t>(exc_rec_ptr + 0x04U, base_exc_flags);
+      mem->Write<std::uint32_t>(exc_rec_ptr + 0x08U, 0U);
+      mem->Write<std::uint32_t>(exc_rec_ptr + 0x0CU, static_cast<std::uint32_t>(ctx.lr));
+      mem->Write<std::uint32_t>(exc_rec_ptr + 0x10U, 0U);
+    } else {
+      const auto prev_flags = mem->Read<std::uint32_t>(exc_rec_ptr + 0x04U);
+      base_exc_flags |= prev_flags;
+      mem->Write<std::uint32_t>(exc_rec_ptr + 0x04U, base_exc_flags);
+    }
+  }
+
+  auto frame_sp = static_cast<std::uint32_t>(ctx.r[1]);
+  auto control_pc = static_cast<std::uint32_t>(ctx.lr);
+  std::uint32_t frames_unwound = 0U;
+
+  while (frames_unwound < k_max_unwind_frames && IsValidGuestStackAddress(*mem, frame_sp)) {
+    if (target_frame != 0U && frame_sp >= target_frame) {
+      break;
+    }
+
+    const auto caller_sp = mem->Read<std::uint32_t>(frame_sp);
+    if (caller_sp <= frame_sp || (caller_sp - frame_sp) > k_max_single_frame_bytes ||
+        !IsValidGuestStackAddress(*mem, caller_sp)) {
+      break;
+    }
+
+    const std::uint32_t saved_lr = ReadSavedLrFromGuestFrame(ks, *mem, caller_sp);
+    const XexModule* owning_mod = nullptr;
+    const PdataFunction* fn =
+        (control_pc != 0U) ? FindPdataEntry(ks, control_pc, &owning_mod) : nullptr;
+
+    if (fn != nullptr && fn->has_exception_handler && fn->begin_address >= 8U &&
+        mem->shadow_page_table().LoadAddress(fn->begin_address - 8U).IsAllocated()) {
+      const auto handler_addr = mem->Read<std::uint32_t>(fn->begin_address - 8U);
+      const auto handler_data = mem->Read<std::uint32_t>(fn->begin_address - 4U);
+      if (handler_addr != 0U && IsValidGuestCodeAddress(ks, *mem, handler_addr)) {
+        const bool is_target = (target_frame != 0U && caller_sp >= target_frame);
+        if (exc_rec_ptr != 0U) {
+          mem->Write<std::uint32_t>(
+              exc_rec_ptr + 0x04U,
+              is_target ? (base_exc_flags | k_exception_target_unwind) : base_exc_flags);
+        }
+        if (guest_ctx_alloc.addr != 0U) {
+          WriteGuestPpcContextRecord(*mem, guest_ctx_alloc.addr, ctx, control_pc);
+        }
+        if (rt_fn_alloc.addr != 0U) {
+          mem->Write<std::uint32_t>(rt_fn_alloc.addr + 0x00U, fn->begin_address);
+          const std::uint32_t packed_meta =
+              (static_cast<std::uint32_t>(fn->prolog_length_insns) & 0xFFU) |
+              ((fn->function_length_insns & 0x3FFFFFU) << 8U) | (fn->is_32bit ? (1U << 30U) : 0U) |
+              (fn->has_exception_handler ? (1U << 31U) : 0U);
+          mem->Write<std::uint32_t>(rt_fn_alloc.addr + 0x04U, packed_meta);
+        }
+        if (disp_ctx_alloc.addr != 0U) {
+          mem->Write<std::uint32_t>(disp_ctx_alloc.addr + 0x00U, control_pc);
+          mem->Write<std::uint32_t>(disp_ctx_alloc.addr + 0x04U, rt_fn_alloc.addr);
+          mem->Write<std::uint32_t>(disp_ctx_alloc.addr + 0x08U, frame_sp);
+          mem->Write<std::uint32_t>(disp_ctx_alloc.addr + 0x0CU, guest_ctx_alloc.addr);
+          mem->Write<std::uint32_t>(disp_ctx_alloc.addr + 0x10U, handler_data);
+          mem->Write<std::uint32_t>(disp_ctx_alloc.addr + 0x14U,
+                                    (owning_mod != nullptr) ? owning_mod->base_address() : 0U);
+        }
+        (void)InvokeGuestUnwindHandler(ks, ctx, handler_addr, exc_rec_ptr, frame_sp,
+                                       guest_ctx_alloc.addr, disp_ctx_alloc.addr);
+      }
+    }
+
+    if (fn != nullptr) {
+      RestoreCalleeSavedRegistersFromProlog(*mem, *fn, frame_sp, caller_sp, ctx);
+    }
+
+    frame_sp = caller_sp;
+    if (saved_lr != 0U) {
+      control_pc = saved_lr;
+    }
+    ++frames_unwound;
+  }
+
+  // Restore target stack pointer, return value (r3), and resume PC (LR -> thunk `blr`).
+  if (target_frame != 0U) {
+    ctx.r[1] = static_cast<std::uint64_t>(target_frame);
+  } else if (frames_unwound > 0U && frame_sp != 0U) {
+    ctx.r[1] = static_cast<std::uint64_t>(frame_sp);
+  }
+
+  if (target_ip != 0U) {
+    ctx.lr = static_cast<std::uint64_t>(target_ip);
+  } else if (frames_unwound > 0U && control_pc != 0U) {
+    ctx.lr = static_cast<std::uint64_t>(control_pc);
+  }
+
+  ctx.r[3] = return_value;
 }
 
 void CSpecificHandler(KernelState& /*ks*/, cpu::ppc::PPCContext& ctx) {

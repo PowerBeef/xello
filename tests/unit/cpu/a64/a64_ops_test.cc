@@ -5,6 +5,8 @@
 #include "xello/cpu/a64/a64_backend.h"
 #include "xello/cpu/a64/a64_code_cache.h"
 #include "xello/cpu/a64/a64_cpu_features.h"
+#include "xello/cpu/a64/a64_emitter.h"
+#include "xello/cpu/a64/a64_exception_handler.h"
 #include "xello/cpu/a64/module_info.h"
 #include "xello/cpu/hir/hir_builder.h"
 #include "xello/cpu/ppc/ppc_context.h"
@@ -347,7 +349,9 @@ TEST_CASE("A64 executes NEON VMX128 (vperm TBL, FMLA, dot3/4, CR6, D3D pack/unpa
   std::memcpy(&ctx.v[5], ctrl.data(), 16U);
 
   // Normalized color in v6 for D3DCOLOR pack/unpack
-  const auto col_init = xello::cpu::hir::Vec128::FromF32(1.0F, 0.5F, 0.0F, 1.0F);
+  // D3DCOLOR Xenon 3.0-biased input in v6: R=0xFF, G=0x80, B=0x00, A=0xFF
+  const auto col_init =
+      xello::cpu::hir::Vec128::FromU32(0x404000FFU, 0x40400080U, 0x40400000U, 0x404000FFU);
   std::memcpy(&ctx.v[6], &col_init, 16U);
 
   // Saturating u8 vectors in v7 & v8 (200 + 100 -> 255, DidSaturate = 1)
@@ -436,10 +440,10 @@ TEST_CASE("A64 executes NEON VMX128 (vperm TBL, FMLA, dot3/4, CR6, D3D pack/unpa
   CHECK(ctx.cr_fields[7] == 0x2U);
 
   CHECK(ctx.v[15].u32[0] == 0xFFFF8000U);  // A=255, R=255, G=128, B=0
-  CHECK(ctx.v[16].f32[0] == Catch::Approx(1.0F));
-  CHECK(ctx.v[16].f32[1] == Catch::Approx(128.0F / 255.0F).epsilon(0.01));
-  CHECK(ctx.v[16].f32[2] == Catch::Approx(0.0F));
-  CHECK(ctx.v[16].f32[3] == Catch::Approx(1.0F));
+  CHECK(ctx.v[16].u32[0] == 0x404000FFU);  // Xenon 3.0 + 255 * 2^-22
+  CHECK(ctx.v[16].u32[1] == 0x40400080U);  // Xenon 3.0 + 128 * 2^-22
+  CHECK(ctx.v[16].u32[2] == 0x40400000U);  // Xenon 3.0 +   0 * 2^-22
+  CHECK(ctx.v[16].u32[3] == 0x404000FFU);  // Xenon 3.0 + 255 * 2^-22
 
   CHECK(ctx.v[17].f32[0] == Catch::Approx(1.0F));
   CHECK(ctx.v[17].f32[1] == Catch::Approx(2.0F));
@@ -810,4 +814,284 @@ TEST_CASE("A64 tail/noreturn kCall, kCallIndirect, and kCallExtern exit via epil
   }
 
   CHECK(fx.backend.code_cache().AuditAllCommittedCode().IsClean());
+}
+
+// ============================================================================
+// P0-11: Deterministic constinit Dispatch, Immediate Range Guards & SEH Unwind
+// ============================================================================
+
+TEST_CASE("A64Emitter P0-11: constinit dispatch table, huge immediates, and huge stack frames",
+          "[cpu][a64][p0-11]") {
+  // 1. Verify deterministic constinit opcode dispatch table completeness (zero SIOF).
+  const auto& table = A64Emitter::OpcodeDispatchTable();
+  REQUIRE(table.size() == xello::cpu::hir::opcode_count);
+  for (std::size_t i = 0U; i < table.size(); ++i) {
+    CHECK(table[i].emit_fn != nullptr);
+  }
+  CHECK(A64Emitter::OpcodeNeedsHelperSave(Opcode::kCall));
+  CHECK(A64Emitter::OpcodeNeedsHelperSave(Opcode::kVecPack));
+  CHECK(A64Emitter::OpcodeNeedsHelperSave(Opcode::kVecUnpack));
+  CHECK(A64Emitter::OpcodeNeedsHelperSave(Opcode::kLoad));
+  CHECK(!A64Emitter::OpcodeNeedsHelperSave(Opcode::kAdd));
+  CHECK(!A64Emitter::OpcodeNeedsHelperSave(Opcode::kBranch));
+
+  // Verify IsArm64BitmaskImm on known valid & invalid bitmask patterns.
+  CHECK(A64Emitter::IsArm64BitmaskImm(0xFFULL, 32U));
+  CHECK(A64Emitter::IsArm64BitmaskImm(0xFFFFULL, 32U));
+  CHECK(A64Emitter::IsArm64BitmaskImm(0xFFFFFF80ULL, 32U));
+  CHECK(A64Emitter::IsArm64BitmaskImm(~(1ULL << 27U), 64U));
+  CHECK(A64Emitter::IsArm64BitmaskImm(0x5555555555555555ULL, 64U));
+  CHECK(!A64Emitter::IsArm64BitmaskImm(0ULL, 64U));
+  CHECK(!A64Emitter::IsArm64BitmaskImm(~0ULL, 64U));
+  CHECK(!A64Emitter::IsArm64BitmaskImm(0x123456789ABCDEF0ULL, 64U));
+  CHECK(!A64Emitter::IsArm64BitmaskImm(0x123456U, 32U));
+
+  // 2. Direct MAP_JIT execution of EmitAddImmSafe, EmitSubImmSafe, EmitAnd/Orr/EorImmSafe,
+  //    and EmitLdrOffsetSafe / EmitStrOffsetSafe with huge positive & negative immediates/offsets!
+  {
+    A64CodeCache cache;
+    A64CodeCacheConfig cfg{};
+    cfg.pool_size_bytes = 2ULL * 1024ULL * 1024ULL;
+    REQUIRE(cache.Initialize(cfg));
+
+    A64Emitter emitter(A64CpuFeatures::DetectHost(), 64U * 1024U);
+    auto& cg = emitter.Asm();
+
+    // Signature: uint64_t TestFn(uint8_t* mid_buf, uint64_t base_val)
+    //   Tests +0x123456, -0x123456, INT64_MIN, non-bitmask logicals, and +/-0x20000 load/store!
+    emitter.EmitBtiJc();
+    cg.stp(cg.x29, cg.x30, Xbyak_aarch64::pre_ptr(cg.sp, -16));
+    cg.mov(cg.x29, cg.sp);
+
+    // ALU huge immediates (64-bit & 32-bit)
+    emitter.EmitAddImmSafe(cg.x2, cg.x1, 0x123456LL);
+    emitter.EmitSubImmSafe(cg.x3, cg.x2, 0x123456LL);   // restores base_val
+    emitter.EmitAddImmSafe(cg.x4, cg.x3, -0x123456LL);  // negative huge add
+    emitter.EmitSubImmSafe(cg.x4, cg.x4, -0x123456LL);  // negative huge sub -> restores base_val
+    emitter.EmitAndImmSafe(cg.x5, cg.x4, 0x123456789ABCDEF0ULL);
+    emitter.EmitOrrImmSafe(cg.x5, cg.x5, 0x0F0E0D0C0B0A0908ULL);
+    emitter.EmitEorImmSafe(cg.x5, cg.x5, 0x13579BDF2468ACE0ULL);
+
+    // Huge positive (+0x20000), huge negative (-0x20000), unaligned (+0x1003, -17) load/store!
+    emitter.EmitStrOffsetSafe(cg.x5, cg.x0, 0x20000LL);
+    emitter.EmitLdrOffsetSafe(cg.x6, cg.x0, 0x20000LL);
+    emitter.EmitStrOffsetSafe(cg.x6, cg.x0, -0x20000LL);
+    emitter.EmitLdrOffsetSafe(cg.x7, cg.x0, -0x20000LL);
+
+    emitter.EmitAddImmSafe(cg.w8, cg.w1, 0x123456LL);
+    emitter.EmitSubImmSafe(cg.w8, cg.w8, 0x123456LL);
+    emitter.EmitStrOffsetSafe(cg.w8, cg.x0, 0x1003LL, 4U);
+    emitter.EmitLdrOffsetSafe(cg.w9, cg.x0, 0x1003LL, 4U);
+    emitter.EmitStrOffsetSafe(cg.w9, cg.x0, -17LL, 4U);
+    emitter.EmitLdrOffsetSafe(cg.w10, cg.x0, -17LL, 4U);
+
+    // Combine x7 and w10 so every single store/load & ALU step is verified!
+    cg.eor(cg.x0, cg.x7, cg.x10);
+
+    cg.ldp(cg.x29, cg.x30, Xbyak_aarch64::post_ptr(cg.sp, 16));
+    cg.ret();
+    cg.ready();
+
+    const std::span<const std::uint32_t> words{
+        reinterpret_cast<const std::uint32_t*>(cg.getCode()),
+        cg.getSize() / sizeof(std::uint32_t),
+    };
+    CHECK(AuditArm64Instructions(words).IsClean());
+
+    void* entry = cache.CommitCode(words);
+    REQUIRE(entry != nullptr);
+
+    std::vector<std::uint8_t> arena(0x50000U, 0U);
+    std::uint8_t* mid = arena.data() + 0x28000U;
+    using HugeImmFn = std::uint64_t (*)(std::uint8_t*, std::uint64_t);
+    auto fn = reinterpret_cast<HugeImmFn>(entry);
+
+    constexpr std::uint64_t k_input = 0xCAFEBABE11223344ULL;
+    const std::uint64_t got = fn(mid, k_input);
+    const std::uint64_t exp_x5 =
+        ((k_input & 0x123456789ABCDEF0ULL) | 0x0F0E0D0C0B0A0908ULL) ^ 0x13579BDF2468ACE0ULL;
+    const std::uint64_t exp_w10 = static_cast<std::uint32_t>(k_input);
+    CHECK(got == (exp_x5 ^ exp_w10));
+    cache.Shutdown();
+  }
+
+  // 3. Huge HIR function (> 4 KiB stack frame: > 260 live spilled vectors across
+  // kVecPack/kVecUnpack
+  //    so temp_vec_base_offset_ > 4095!) plus huge constant Add/Sub/And/Or/Xor in HIR!
+  {
+    A64TestFixture fx;
+    HIRBuilder b;
+    auto* x_in = b.LoadContext(static_cast<std::uint32_t>(OffsetOfGpr(3U)), TypeName::kInt64);
+    auto* x_add = b.Add(x_in, b.LoadConstantUint64(0x123456ULL));
+    auto* x_sub = b.Sub(x_add, b.LoadConstantUint64(0x123456ULL));
+    auto* x_neg = b.Add(x_sub, b.LoadConstantUint64(static_cast<std::uint64_t>(-0x123456LL)));
+    auto* x_restored = b.Sub(x_neg, b.LoadConstantUint64(static_cast<std::uint64_t>(-0x123456LL)));
+    auto* x_mask = b.Xor(b.Or(b.And(x_restored, b.LoadConstantUint64(0x123456789ABCDEF0ULL)),
+                              b.LoadConstantUint64(0x0F0E0D0C0B0A0908ULL)),
+                         b.LoadConstantUint64(0x13579BDF2468ACE0ULL));
+
+    // Create 280 simultaneously-live Vec128 values (> 4,480 bytes of spill slots!) so
+    // temp_vec_base_offset_ strictly exceeds ARM64's 12-bit 4095 immediate limit!
+    std::vector<HIRValue*> live_vecs;
+    live_vecs.reserve(280U);
+    auto* v_seed = b.LoadContext(static_cast<std::uint32_t>(OffsetOfVr(0U)), TypeName::kVec128);
+    auto* v_one = b.VecLoadConst(xello::cpu::hir::Vec128::SplatU32(1U));
+    HIRValue* cur = v_seed;
+    for (std::uint32_t i = 0U; i < 280U; ++i) {
+      cur = b.VecAdd(cur, v_one, VecLaneType::kUint32);
+      live_vecs.push_back(cur);
+    }
+    // Invoke helper-backed D3D pack + unpack while all 280 vectors are live (huge frame!).
+    auto* biased = b.VecLoadConst(
+        xello::cpu::hir::Vec128::FromU32(0x404000AAU, 0x40400055U, 0x40400033U, 0x404000FFU));
+    auto* packed = b.VecPack(biased, b.LoadZero(TypeName::kVec128), PackType::kD3dColor);
+    auto* unpacked = b.VecUnpack(packed, PackType::kD3dColor);
+
+    HIRValue* acc = unpacked;
+    for (HIRValue* v : live_vecs) {
+      acc = b.VecXor(acc, v);
+    }
+    b.StoreContext(static_cast<std::uint32_t>(OffsetOfGpr(4U)), x_mask);
+    b.StoreContext(static_cast<std::uint32_t>(OffsetOfVr(1U)), packed);
+    b.StoreContext(static_cast<std::uint32_t>(OffsetOfVr(2U)), unpacked);
+    b.StoreContext(static_cast<std::uint32_t>(OffsetOfVr(3U)), acc);
+    b.Return();
+
+    PPCContext ctx{};
+    ctx.r[3] = 0xDEADBEEFCAFE1234ULL;
+    ctx.v[0].u32[0] = 0x10U;
+    fx.RunBuilder(b, ctx, 0x82009000U);
+
+    const std::uint64_t expected_x =
+        ((ctx.r[3] & 0x123456789ABCDEF0ULL) | 0x0F0E0D0C0B0A0908ULL) ^ 0x13579BDF2468ACE0ULL;
+    CHECK(ctx.r[4] == expected_x);
+    CHECK(ctx.v[1].u32[0] == 0xFFAA5533U);
+    CHECK(ctx.v[2].u32[0] == 0x404000AAU);
+    CHECK(ctx.v[2].u32[1] == 0x40400055U);
+    CHECK(ctx.v[2].u32[2] == 0x40400033U);
+    CHECK(ctx.v[2].u32[3] == 0x404000FFU);
+    CHECK(fx.backend.code_cache().AuditAllCommittedCode().IsClean());
+  }
+}
+
+TEST_CASE("A64ExceptionHandler P0-11: ComputeGuestUnwindState Darwin frame chain & guest .pdata",
+          "[cpu][a64][p0-11]") {
+  Memory mem;
+  REQUIRE(mem.Initialize());
+  A64CodeCache cache;
+  A64CodeCacheConfig cfg{};
+  cfg.pool_size_bytes = 2ULL * 1024ULL * 1024ULL;
+  REQUIRE(cache.Initialize(cfg));
+  JitSymbolTable sym_table;
+
+  // Commit two tiny dummy NOP blocks into MAP_JIT so ContainsHostPc & JitSymbolTable resolve!
+  const std::array<std::uint32_t, 4> dummy_words{0xD503201FU, 0xD503201FU, 0xD503201FU,
+                                                 0xD65F03C0U};
+  void* blk_a = cache.CommitCode(dummy_words);
+  void* blk_b = cache.CommitCode(dummy_words);
+  REQUIRE(blk_a != nullptr);
+  REQUIRE(blk_b != nullptr);
+  const auto pc_a = reinterpret_cast<std::uintptr_t>(blk_a);
+  const auto pc_b = reinterpret_cast<std::uintptr_t>(blk_b);
+
+  sym_table.Register(JitSymbolEntry{
+      .host_pc_start = pc_a,
+      .host_pc_end = pc_a + 16U,
+      .guest_addr = 0x82010000U,
+      .guest_size = 0x100U,
+      .block_hash = 1ULL,
+      .module_name = "test.xex",
+  });
+  sym_table.Register(JitSymbolEntry{
+      .host_pc_start = pc_b,
+      .host_pc_end = pc_b + 16U,
+      .guest_addr = 0x82020000U,
+      .guest_size = 0x200U,
+      .block_hash = 2ULL,
+      .module_name = "test.xex",
+  });
+
+  const std::array<GuestPdataEntry, 2> pdata{
+      GuestPdataEntry{0x82010000U, 0x82010100U, 0x00000001U, 0x82090000U},
+      GuestPdataEntry{0x82020000U, 0x82020200U, 0x00000002U, 0x82091000U},
+  };
+
+  // 1. Walk a synthetic 16-byte-aligned Darwin arm64 x29/x30 frame chain in host memory.
+  alignas(16) std::array<std::uintptr_t, 8> host_stack{};
+  // Frame 0 at &host_stack[0] -> next_fp = &host_stack[4], saved_lr = pc_b + 8 (call site pc_b + 4)
+  // Frame 1 at &host_stack[4] -> next_fp = 0, saved_lr = 0 (chain terminator)
+  host_stack[0] = reinterpret_cast<std::uintptr_t>(&host_stack[4]);
+  host_stack[1] = pc_b + 8U;
+  host_stack[4] = 0U;
+  host_stack[5] = 0U;
+
+  A64GuestUnwindRequest host_req{};
+  host_req.code_cache = &cache;
+  host_req.symbol_table = &sym_table;
+  host_req.pdata_entries = pdata;
+  host_req.start_host_pc = pc_a + 4U;
+  host_req.start_host_fp = reinterpret_cast<std::uintptr_t>(&host_stack[0]);
+
+  const A64GuestFrameUnwindResult host_res = ComputeGuestUnwindState(host_req);
+  REQUIRE(host_res.valid);
+  REQUIRE(host_res.frames.size() == 2U);
+  CHECK(host_res.faulting_host_pc == pc_a + 4U);
+  CHECK(host_res.faulting_guest_pc == 0x82010000U);
+  CHECK(host_res.frames[0].in_jit_code);
+  CHECK(host_res.frames[0].guest_pc == 0x82010000U);
+  CHECK(host_res.frames[1].in_jit_code);
+  CHECK(host_res.frames[1].guest_pc == 0x82020000U);
+  CHECK(host_res.matched_pdata_begin == 0x82010000U);
+  CHECK(host_res.matched_pdata_end == 0x82010100U);
+  CHECK(host_res.matched_handler_addr == 0x82090000U);
+
+  // 2. Walk a 3-frame guest PPC64 r1 backchain in guest RAM to TargetFrame + TargetIp!
+  const std::uint32_t stack_region = mem.AllocateVirtual(0x4000U, 0x1000U, PageAccess::kReadWrite);
+  REQUIRE(stack_region != 0U);
+  const std::uint32_t sp0 = stack_region + 0x1000U;
+  const std::uint32_t sp1 = stack_region + 0x1080U;
+  const std::uint32_t sp2 = stack_region + 0x1100U;
+
+  // Xbox 360 PPC ABI: [sp] = prev_sp (BE u32), [prev_sp - 8] = saved caller LR (BE u32).
+  mem.Write<std::uint32_t>(sp0, sp1);
+  mem.Write<std::uint32_t>(sp1 - 8U, 0x82020040U);
+  mem.Write<std::uint32_t>(sp1, sp2);
+  mem.Write<std::uint32_t>(sp2 - 8U, 0x82010080U);
+  mem.Write<std::uint32_t>(sp2, 0U);
+
+  PPCContext ctx{};
+  ctx.r[1] = sp0;
+  ctx.lr = 0x82010020U;
+
+  A64GuestUnwindRequest guest_req{};
+  guest_req.ctx = &ctx;
+  guest_req.memory = &mem;
+  guest_req.pdata_entries = pdata;
+  guest_req.target_guest_sp = sp2;
+  guest_req.target_guest_ip = 0x82010090U;
+
+  const A64GuestFrameUnwindResult guest_res = ComputeGuestUnwindState(guest_req);
+  REQUIRE(guest_res.valid);
+  CHECK(guest_res.reached_target_frame);
+  CHECK(guest_res.unwound_guest_sp == sp2);
+  CHECK(guest_res.unwound_guest_lr == 0x82010090U);
+  CHECK(guest_res.matched_pdata_begin == 0x82010000U);
+  CHECK(guest_res.matched_handler_addr == 0x82090000U);
+  REQUIRE(guest_res.frames.size() == 2U);
+  CHECK(guest_res.frames[0].guest_sp == sp0);
+  CHECK(guest_res.frames[0].guest_pc == 0x82010020U);
+  CHECK(guest_res.frames[1].guest_sp == sp1);
+  CHECK(guest_res.frames[1].guest_pc == 0x82020040U);
+  CHECK(guest_res.frames[1].guest_func_start == 0x82020000U);
+
+  // 3. Defensive check: corrupt/unmapped guest r1 terminates cleanly without faulting!
+  ctx.r[1] = 0x00001000U;  // unmapped low virtual address
+  A64GuestUnwindRequest bad_req{};
+  bad_req.ctx = &ctx;
+  bad_req.memory = &mem;
+  bad_req.target_guest_sp = sp2;
+  const A64GuestFrameUnwindResult bad_res = ComputeGuestUnwindState(bad_req);
+  CHECK(!bad_res.reached_target_frame);
+
+  cache.Shutdown();
 }

@@ -65,6 +65,16 @@ struct ResolveInfo {
   }
 };
 
+// Visibility/occlusion query descriptor delivered to ICommandBackend::OnVizQuery.
+struct VizQueryInfo {
+  std::uint32_t query_id = 0U;
+  bool is_end = false;
+  std::uint32_t raw_word0 = 0U;
+  std::uint32_t guest_addr = 0U;
+  Endian endian = Endian::k8in32;
+  std::uint32_t default_sample_count = 1U;
+};
+
 // Pure C++23 graphics command execution backend implemented by Metal4GraphicsSystem (and mocks).
 // Zero Metal or Objective-C headers are exposed across this boundary.
 class ICommandBackend {
@@ -93,6 +103,11 @@ class ICommandBackend {
   }
   virtual void OnInterrupt(std::uint32_t cpu_mask) { (void)cpu_mask; }
   virtual void OnInvalidateState(std::uint32_t state_mask) { (void)state_mask; }
+  virtual void OnVizQuery(const VizQueryInfo& info) { (void)info; }
+  virtual void OnEventWriteZpd(std::uint32_t event_type, std::uint32_t guest_addr) {
+    (void)event_type;
+    (void)guest_addr;
+  }
 };
 
 // Counters exposed by CommandProcessor for diagnostics, profiling, and unit verification.
@@ -105,6 +120,10 @@ struct CommandProcessorStats {
   std::uint64_t swaps_executed = 0U;
   std::uint64_t unknown_packets = 0U;
   std::uint64_t predicated_packets_skipped = 0U;
+  std::uint64_t cond_exec_skipped = 0U;
+  std::uint64_t bin_predicated_draws_skipped = 0U;
+  std::uint64_t viz_queries_executed = 0U;
+  std::uint64_t zpd_events_written = 0U;
 
   [[nodiscard]] constexpr bool operator==(const CommandProcessorStats&) const noexcept = default;
 };
@@ -162,6 +181,12 @@ class CommandProcessor {
 
   [[nodiscard]] CommandProcessorStats Stats() const noexcept;
   void ResetStats() noexcept;
+  void Reset() noexcept;
+
+  [[nodiscard]] std::uint64_t bin_mask() const noexcept { return bin_mask_; }
+  [[nodiscard]] std::uint64_t bin_select() const noexcept { return bin_select_; }
+  [[nodiscard]] bool predication_active() const noexcept { return predication_active_; }
+  [[nodiscard]] bool predication_skip() const noexcept { return predication_skip_; }
 
   // Normalizes a guest physical mirror address (0xA/0xC/0xE) or raw 29-bit physical address
   // into a 0..512 MiB physical byte offset. Returns false for non-physical/out-of-range inputs.
@@ -178,12 +203,15 @@ class CommandProcessor {
 
   bool ExecuteIndirectBufferInternal(std::uint32_t ib_addr, std::uint32_t ib_size_words,
                                      std::uint32_t depth);
-  void ExecutePacket(std::uint32_t header, std::span<const std::uint32_t> payload,
-                     std::uint32_t depth);
+  std::uint32_t ExecutePacket(std::uint32_t header, std::span<const std::uint32_t> payload,
+                              std::uint32_t depth);
   void ExecutePacketType0(std::uint32_t header, std::span<const std::uint32_t> payload);
-  void ExecutePacketType3(std::uint32_t header, std::span<const std::uint32_t> payload,
-                          std::uint32_t depth);
+  std::uint32_t ExecutePacketType3(std::uint32_t header, std::span<const std::uint32_t> payload,
+                                   std::uint32_t depth);
 
+  void ExecuteSetPredication(std::span<const std::uint32_t> payload);
+  void ExecuteVizQuery(std::span<const std::uint32_t> payload);
+  std::uint32_t ExecuteCondExec(std::span<const std::uint32_t> payload);
   void ExecuteSetConstant(std::span<const std::uint32_t> payload);
   void ExecuteSetConstant2(std::span<const std::uint32_t> payload);
   void ExecuteLoadAluConstant(std::span<const std::uint32_t> payload);
@@ -194,6 +222,7 @@ class CommandProcessor {
   void ExecuteEventWrite(std::span<const std::uint32_t> payload);
   void ExecuteEventWriteShd(std::span<const std::uint32_t> payload);
   void ExecuteEventWriteExt(std::span<const std::uint32_t> payload);
+  void ExecuteEventWriteZpd(std::span<const std::uint32_t> payload);
   void ExecuteImLoad(std::span<const std::uint32_t> payload);
   void ExecuteImLoadImmediate(std::span<const std::uint32_t> payload);
   void ExecuteDrawIndx(std::span<const std::uint32_t> payload);
@@ -227,9 +256,14 @@ class CommandProcessor {
   bool worker_running_ = false;
   std::thread worker_thread_;
 
-  // Predicated tiling masks (default all-ones so predicated packets execute unless masked).
+  // Predicated tiling masks (default all-ones so predicated packets execute unless masked) and
+  // conditional rendering / visibility query tracking state.
   std::uint64_t bin_mask_ = 0xFFFFFFFFFFFFFFFFULL;
   std::uint64_t bin_select_ = 0xFFFFFFFFFFFFFFFFULL;
+  bool predication_active_ = false;
+  bool predication_skip_ = false;
+  std::uint32_t active_viz_query_id_ = 0U;
+  bool viz_query_active_ = false;
 
   // Reusable scratch buffers (zero per-packet heap churn in steady state).
   std::vector<std::uint32_t> packet_scratch_;

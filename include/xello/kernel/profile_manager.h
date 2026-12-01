@@ -29,9 +29,17 @@ inline constexpr std::uint32_t max_user_slots = 4U;
 inline constexpr std::uint32_t user_index_any = 0x000000FFU;
 inline constexpr std::uint32_t user_index_none = 0x000000FEU;
 
-inline constexpr std::uint64_t default_offline_xuid_base = 0xE000000000000001ULL;
+// Offline Xbox Live-capable XUID base (0x0009... online-compatible XUID namespace so retail
+// titles requiring Live-capable XUIDs for DLC/car packs — e.g. Forza 4 Disc 2 & Halo 4 Disc 2 —
+// unlock cleanly in offline play).
+inline constexpr std::uint64_t default_offline_xuid_base = 0x0009000000000001ULL;
+inline constexpr std::uint32_t x_user_info_flag_live_enabled = 0x00000001U;
 inline constexpr std::string_view default_gamertag = "XelloPlayer";
 inline constexpr std::size_t max_gamertag_chars = 15U;
+
+[[nodiscard]] constexpr bool IsOnlineCapableXuid(std::uint64_t xuid) noexcept {
+  return (xuid >> 48U) == 0x0009ULL;
+}
 
 inline constexpr std::uint32_t default_country_us = 103U;
 inline constexpr std::uint32_t default_language_english = 1U;

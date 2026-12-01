@@ -266,8 +266,10 @@ bool XThread::AllocateGuestResources() {
   }
 
   const std::uint32_t dynamic_tls_bytes = tls_slot_count_ * sizeof(std::uint32_t);
-  const std::uint32_t total_tls_bytes = static_tls_size + dynamic_tls_bytes;
-  tls_alloc_base_ = kernel_state_->AllocateKernelMemory(total_tls_bytes, 16U);
+  const auto total_tls_bytes =
+      base::AlignUp<std::uint32_t>(static_tls_size + dynamic_tls_bytes, memory::host_page_size_16k);
+  tls_alloc_base_ = mem.AllocateVirtual(total_tls_bytes, memory::host_page_size_16k,
+                                        memory::PageAccess::kReadWrite);
   if (tls_alloc_base_ == 0U) {
     CleanupGuestResources();
     return false;
@@ -280,8 +282,13 @@ bool XThread::AllocateGuestResources() {
   tls_guest_addr_ = tls_alloc_base_ + static_tls_size;
 
   // 3. Allocate guest stack in 4 KiB VirtualHeap (< 0x40000000 -> kKnownVirtualLow for r1).
-  std::uint32_t requested_stack =
-      (params_.stack_size == 0U) ? default_thread_stack_size : params_.stack_size;
+  // Honor XEX_HEADER_DEFAULT_STACK_SIZE whenever the caller passes stack_size == 0.
+  std::uint32_t default_stack = default_thread_stack_size;
+  if (const XexModule* exe = kernel_state_->executable_module();
+      exe != nullptr && exe->headers().default_stack_size != 0U) {
+    default_stack = std::max(default_stack, exe->headers().default_stack_size);
+  }
+  std::uint32_t requested_stack = (params_.stack_size == 0U) ? default_stack : params_.stack_size;
   requested_stack = std::clamp(requested_stack, min_thread_stack_size, max_thread_stack_size);
   stack_alloc_size_ = base::AlignUp<std::uint32_t>(requested_stack, memory::host_page_size_16k);
 
@@ -369,8 +376,9 @@ void XThread::CleanupGuestResources() {
     if (kpcr_guest_addr_ != 0U) {
       kernel_state_->FreeKernelMemory(kpcr_guest_addr_);
     }
-    if (tls_alloc_base_ != 0U) {
-      kernel_state_->FreeKernelMemory(tls_alloc_base_);
+    if (tls_alloc_base_ != 0U && kernel_state_->memory() != nullptr &&
+        kernel_state_->memory()->IsInitialized()) {
+      (void)kernel_state_->memory()->Deallocate(tls_alloc_base_);
     }
     if (stack_limit_ != 0U && kernel_state_->memory() != nullptr &&
         kernel_state_->memory()->IsInitialized()) {
@@ -1044,7 +1052,7 @@ bool DpcDispatcher::Start(KernelState* kernel_state) {
         WorkerLoop(self);
         return 0U;
       },
-      default_thread_stack_size, 0U);
+      256U * 1024U, 0U);
 
   if (!worker_thread_->Create(/*register_in_kernel=*/false)) {
     worker_thread_.Reset();

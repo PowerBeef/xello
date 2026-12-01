@@ -650,26 +650,37 @@ bool A64Emitter::EmitAluInstr(const hir::HIRInstr* instr) {
       const bool track_carry = HasFlagConsumer(dst, hir::Opcode::kDidCarry);
       if (dst->type == hir::TypeName::kInt64) {
         const XReg s1 = LoadGpr64(instr->src1.value, cg.x16);
-        const XReg s2 = LoadGpr64(instr->src2.value, cg.x17);
         const XReg d = DestGpr64(dst, cg.x16);
-        if (track_carry) {
-          cg.adds(d, s1, s2);
-          cg.cset(cg.w16, CS);
-          StoreFlagSlot(dst, cg.w16);
+        if (!track_carry && instr->src2.value->IsConstant()) {
+          EmitAddImmSafe(d, s1,
+                         static_cast<std::int64_t>(instr->src2.value->ConstantMaskedUint64()));
         } else {
-          cg.add(d, s1, s2);
+          const XReg s2 = LoadGpr64(instr->src2.value, cg.x17);
+          if (track_carry) {
+            cg.adds(d, s1, s2);
+            cg.cset(cg.w16, CS);
+            StoreFlagSlot(dst, cg.w16);
+          } else {
+            cg.add(d, s1, s2);
+          }
         }
         CommitGpr(dst, d);
       } else if (dst->type == hir::TypeName::kInt32) {
         const WReg s1 = LoadGpr32(instr->src1.value, cg.w16);
-        const WReg s2 = LoadGpr32(instr->src2.value, cg.w17);
         const WReg d = DestGpr32(dst, cg.w16);
-        if (track_carry) {
-          cg.adds(d, s1, s2);
-          cg.cset(cg.w16, CS);
-          StoreFlagSlot(dst, cg.w16);
+        if (!track_carry && instr->src2.value->IsConstant()) {
+          const auto imm32 = static_cast<std::int32_t>(
+              static_cast<std::uint32_t>(instr->src2.value->ConstantMaskedUint64()));
+          EmitAddImmSafe(d, s1, static_cast<std::int64_t>(imm32));
         } else {
-          cg.add(d, s1, s2);
+          const WReg s2 = LoadGpr32(instr->src2.value, cg.w17);
+          if (track_carry) {
+            cg.adds(d, s1, s2);
+            cg.cset(cg.w16, CS);
+            StoreFlagSlot(dst, cg.w16);
+          } else {
+            cg.add(d, s1, s2);
+          }
         }
         CommitGpr32(dst, d);
       } else {
@@ -748,26 +759,37 @@ bool A64Emitter::EmitAluInstr(const hir::HIRInstr* instr) {
       const bool track_carry = HasFlagConsumer(dst, hir::Opcode::kDidCarry);
       if (dst->type == hir::TypeName::kInt64) {
         const XReg s1 = LoadGpr64(instr->src1.value, cg.x16);
-        const XReg s2 = LoadGpr64(instr->src2.value, cg.x17);
         const XReg d = DestGpr64(dst, cg.x16);
-        if (track_carry) {
-          cg.subs(d, s1, s2);  // C=1 iff s1 >= s2 (no borrow, matches PowerPC subfc!)
-          cg.cset(cg.w16, CS);
-          StoreFlagSlot(dst, cg.w16);
+        if (!track_carry && instr->src2.value->IsConstant()) {
+          EmitSubImmSafe(d, s1,
+                         static_cast<std::int64_t>(instr->src2.value->ConstantMaskedUint64()));
         } else {
-          cg.sub(d, s1, s2);
+          const XReg s2 = LoadGpr64(instr->src2.value, cg.x17);
+          if (track_carry) {
+            cg.subs(d, s1, s2);  // C=1 iff s1 >= s2 (no borrow, matches PowerPC subfc!)
+            cg.cset(cg.w16, CS);
+            StoreFlagSlot(dst, cg.w16);
+          } else {
+            cg.sub(d, s1, s2);
+          }
         }
         CommitGpr(dst, d);
       } else if (dst->type == hir::TypeName::kInt32) {
         const WReg s1 = LoadGpr32(instr->src1.value, cg.w16);
-        const WReg s2 = LoadGpr32(instr->src2.value, cg.w17);
         const WReg d = DestGpr32(dst, cg.w16);
-        if (track_carry) {
-          cg.subs(d, s1, s2);
-          cg.cset(cg.w16, CS);
-          StoreFlagSlot(dst, cg.w16);
+        if (!track_carry && instr->src2.value->IsConstant()) {
+          const auto imm32 = static_cast<std::int32_t>(
+              static_cast<std::uint32_t>(instr->src2.value->ConstantMaskedUint64()));
+          EmitSubImmSafe(d, s1, static_cast<std::int64_t>(imm32));
         } else {
-          cg.sub(d, s1, s2);
+          const WReg s2 = LoadGpr32(instr->src2.value, cg.w17);
+          if (track_carry) {
+            cg.subs(d, s1, s2);
+            cg.cset(cg.w16, CS);
+            StoreFlagSlot(dst, cg.w16);
+          } else {
+            cg.sub(d, s1, s2);
+          }
         }
         CommitGpr32(dst, d);
       } else {
@@ -944,26 +966,48 @@ bool A64Emitter::EmitAluInstr(const hir::HIRInstr* instr) {
       const hir::HIRValue* dst = instr->dest;
       if (dst->type == hir::TypeName::kInt64) {
         const XReg s1 = LoadGpr64(instr->src1.value, cg.x16);
-        const XReg s2 = LoadGpr64(instr->src2.value, cg.x17);
         const XReg d = DestGpr64(dst, cg.x16);
-        if (op == hir::Opcode::kAnd) {
-          cg.and_(d, s1, s2);
-        } else if (op == hir::Opcode::kOr) {
-          cg.orr(d, s1, s2);
+        if (instr->src2.value->IsConstant()) {
+          const std::uint64_t imm = instr->src2.value->ConstantMaskedUint64();
+          if (op == hir::Opcode::kAnd) {
+            EmitAndImmSafe(d, s1, imm);
+          } else if (op == hir::Opcode::kOr) {
+            EmitOrrImmSafe(d, s1, imm);
+          } else {
+            EmitEorImmSafe(d, s1, imm);
+          }
         } else {
-          cg.eor(d, s1, s2);
+          const XReg s2 = LoadGpr64(instr->src2.value, cg.x17);
+          if (op == hir::Opcode::kAnd) {
+            cg.and_(d, s1, s2);
+          } else if (op == hir::Opcode::kOr) {
+            cg.orr(d, s1, s2);
+          } else {
+            cg.eor(d, s1, s2);
+          }
         }
         CommitGpr(dst, d);
       } else {
         const WReg s1 = LoadGpr32(instr->src1.value, cg.w16);
-        const WReg s2 = LoadGpr32(instr->src2.value, cg.w17);
         const WReg d = DestGpr32(dst, cg.w16);
-        if (op == hir::Opcode::kAnd) {
-          cg.and_(d, s1, s2);
-        } else if (op == hir::Opcode::kOr) {
-          cg.orr(d, s1, s2);
+        if (instr->src2.value->IsConstant()) {
+          const auto imm = static_cast<std::uint32_t>(instr->src2.value->ConstantMaskedUint64());
+          if (op == hir::Opcode::kAnd) {
+            EmitAndImmSafe(d, s1, imm);
+          } else if (op == hir::Opcode::kOr) {
+            EmitOrrImmSafe(d, s1, imm);
+          } else {
+            EmitEorImmSafe(d, s1, imm);
+          }
         } else {
-          cg.eor(d, s1, s2);
+          const WReg s2 = LoadGpr32(instr->src2.value, cg.w17);
+          if (op == hir::Opcode::kAnd) {
+            cg.and_(d, s1, s2);
+          } else if (op == hir::Opcode::kOr) {
+            cg.orr(d, s1, s2);
+          } else {
+            cg.eor(d, s1, s2);
+          }
         }
         MaskSmallInt(cg, dst->type, d);
         CommitGpr32(dst, d);

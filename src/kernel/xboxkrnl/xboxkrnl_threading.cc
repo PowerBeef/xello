@@ -255,6 +255,13 @@ ObjectRef<XObject> ResolveKernelDispatcherObject(KernelState& ks, std::uint32_t 
   if (mem == nullptr || !mem->IsInitialized()) {
     return {};
   }
+  // Never dereference unmapped guest pointers inside host CopyFromGuest/memcpy.
+  if (!mem->shadow_page_table().LoadAddress(guest_ptr).IsAllocated() ||
+      !mem->shadow_page_table()
+           .LoadAddress(guest_ptr + static_cast<std::uint32_t>(sizeof(GuestDispatcherHeader)) - 1U)
+           .IsAllocated()) {
+    return {};
+  }
 
   // Lazy materialization for guest-inline-initialized NT DISPATCHER_HEADER structs.
   GuestDispatcherHeader hdr{};

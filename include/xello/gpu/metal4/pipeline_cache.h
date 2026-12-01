@@ -92,6 +92,25 @@ struct Msl4CompileReport {
   std::string error_message;
 };
 
+// Pure C++23 snapshot of the live MTLCompileOptions applied across all Metal 4.1 runtime shader
+// compile paths (MTLLanguageVersion4_1, MTLMathModeSafe, TowardZero, preserveInvariance = YES).
+struct Msl41CompileOptionsSummary {
+  std::uint32_t language_version = 0U;
+  std::int32_t math_mode = -1;
+  std::int32_t fp_conversion_rounding_mode = -1;
+  bool preserve_invariance = false;
+  bool is_metal_4_1 = false;
+  bool is_math_mode_safe = false;
+  bool is_rounding_toward_zero = false;
+
+  [[nodiscard]] constexpr bool operator==(const Msl41CompileOptionsSummary&) const noexcept =
+      default;
+};
+
+// Inspects the exact MTLCompileOptions constructed by MakeMsl41CompileOptions() for runtime shader
+// compilation (pure C++23 return type; safe to invoke headlessly in unit tests).
+[[nodiscard]] Msl41CompileOptionsSummary InspectMsl41CompileOptions() noexcept;
+
 // Result of compiling a single Xenos shader (UCODE -> SSA IR -> MSL 4.1 -> MTL4Compiler).
 struct ShaderCompileResult {
   bool ok = false;
@@ -218,7 +237,7 @@ class PipelineCache {
   [[nodiscard]] bool IsInitialized() const noexcept;
 
   // Compiles raw MSL 4.1 source directly through MTL4Compiler (MTLLanguageVersion4_1,
-  // MTLMathModeSafe, MTLFloatingPointConversionRoundingModeToNearestEven, preserveInvariance=YES).
+  // MTLMathModeSafe, MTLFloatingPointConversionRoundingModeTowardZero, preserveInvariance=YES).
   [[nodiscard]] Msl4CompileReport CompileMsl4Source(std::string_view msl_source,
                                                     std::string_view label = {}) const;
 

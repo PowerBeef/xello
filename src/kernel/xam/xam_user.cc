@@ -548,7 +548,7 @@ void XamUserGetSigninInfo_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   }
 
   info.xuid = profile->xuid;
-  info.unk08 = 0U;
+  info.unk08 = IsOnlineCapableXuid(profile->xuid) ? x_user_info_flag_live_enabled : 0U;
   info.signin_state = static_cast<std::uint32_t>(profile->sign_in_state);
   info.unk10 = 0U;
   info.unk14 = 0U;

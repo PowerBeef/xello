@@ -4818,7 +4818,7 @@ class AotRelocatableEmitter {
             pack_type == hir::PackType::kUint8Saturate ||
             pack_type == hir::PackType::kInt16Saturate ||
             pack_type == hir::PackType::kUint16Saturate || pack_type == hir::PackType::kUint8Wrap ||
-            pack_type == hir::PackType::kUint16Wrap || pack_type == hir::PackType::kFloat16_4) {
+            pack_type == hir::PackType::kUint16Wrap) {
           ScopedTempVec tv0(*this, 0U, 0U);
           const VReg s1 = LoadVec(instr->src1.value, tv0.V());
           ScopedTempVec tv1(*this, RegBit(s1), 1U);
@@ -4856,10 +4856,6 @@ class AotRelocatableEmitter {
               cg.xtn(d.h4, s1.s4);
               cg.xtn2(d.h8, s2.s4);
               break;
-            case hir::PackType::kFloat16_4:
-              cg.fcvtn(d.h4, s1.s4);
-              cg.fcvtn2(d.h8, s2.s4);
-              break;
             default:
               break;
           }
@@ -4889,6 +4885,10 @@ class AotRelocatableEmitter {
                        static_cast<std::uint64_t>(AotHelperId::kVecPackD3dFn));
         cg.blr(cg.x16);
         EmitRestoreLiveRegs(live);
+        if (track_sat) {
+          cg.movz(cg.w16, 0U);
+          StoreFlagSlot(dst, cg.w16);
+        }
         ScopedTempVec tvd(*this, 0U, 2U);
         const VReg d = DestVec(dst, tvd.V());
         EmitLoadStack128(QRegFor(d.getIdx()), temp_vec_base_ + 32);

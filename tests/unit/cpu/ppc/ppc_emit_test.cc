@@ -655,26 +655,42 @@ TEST_CASE("PPC VMX128 emitter: 7-bit registers, D3D pack/unpack modes, CR6 compa
   CHECK(CountHirOpcode(builder.Module(), hir::Opcode::kVecPack) == 8U);
   CHECK(CountHirOpcode(builder.Module(), hir::Opcode::kVecUnpack) == 8U);
 
-  // Verify vpkd3d128 slot-mask placement matches A64 VecPack out[0] / out[0..1] convention.
+  // Verify vpkd3d128 slot-mask placement matches Xenon d3d_pack clear (0/1) vs merge (2/3)
+  // semantics and A64 VecPack out[0] / out[0..1] convention.
   PpcFrontendOptions raw_opts{};
   raw_opts.optimize = false;
   raw_opts.validate_hir = true;
 
-  // 32-bit pack (kD3dColor, d3d_pack=0, rot=0) -> select mask targets word 0.
-  const std::array<std::uint32_t, 2> pk32_rot0{
+  // 32-bit pack clear mode (kD3dColor, d3d_pack=0, rot=0) -> zero rhs, NO VecSelect.
+  const std::array<std::uint32_t, 2> pk32_clear0{
       (6U << 26U) | EncVd128(10U) | (0U << 16U) | EncVb128(11U) | (0U << 6U) | 0x610U,
       k_blr,
   };
-  REQUIRE(PpcFrontend::TranslateInstructionSlice(pk32_rot0, 0x82006100U, builder, raw_opts).ok);
+  REQUIRE(PpcFrontend::TranslateInstructionSlice(pk32_clear0, 0x82006100U, builder, raw_opts).ok);
+  const hir::HIRInstr* pack_clr0 = FindFirstHirOpcode(builder.Module(), hir::Opcode::kVecPack);
+  REQUIRE(pack_clr0 != nullptr);
+  CHECK(static_cast<hir::PackType>(pack_clr0->flags & 0xFFU) == hir::PackType::kD3dColor);
+  CHECK(pack_clr0->src2.value->IsConstant());
+  CHECK(pack_clr0->src2.value->ConstantVec128().IsZero());
+  CHECK(FindFirstHirOpcode(builder.Module(), hir::Opcode::kVecSelect) == nullptr);
+
+  // 32-bit pack merge mode (kD3dColor, d3d_pack=2, rot=0) -> select mask targets word 0.
+  const std::array<std::uint32_t, 2> pk32_merge_rot0{
+      (6U << 26U) | EncVd128(10U) | (2U << 16U) | EncVb128(11U) | (0U << 6U) | 0x610U,
+      k_blr,
+  };
+  REQUIRE(
+      PpcFrontend::TranslateInstructionSlice(pk32_merge_rot0, 0x82006140U, builder, raw_opts).ok);
   const hir::HIRInstr* sel32 = FindFirstHirOpcode(builder.Module(), hir::Opcode::kVecSelect);
   REQUIRE(sel32 != nullptr);
   REQUIRE(sel32->src1.value->IsConstant());
   CHECK(sel32->src1.value->ConstantVec128().AsU32() ==
         std::array<std::uint32_t, 4>{0xFFFFFFFFU, 0U, 0U, 0U});
 
-  // 64-bit pack (kFloat16_4: d3d_type=5, d3d_pack=0, rot=1) -> select mask targets words 3 & 0.
+  // 64-bit pack merge mode (kFloat16_4: d3d_type=5, d3d_pack=3, rot=1) -> select mask words 3 & 0.
   const std::array<std::uint32_t, 2> pk64_rot1{
-      (6U << 26U) | EncVd128(10U) | ((5U << 2U) << 16U) | EncVb128(11U) | (1U << 6U) | 0x610U,
+      (6U << 26U) | EncVd128(10U) | (((5U << 2U) | 3U) << 16U) | EncVb128(11U) | (1U << 6U) |
+          0x610U,
       k_blr,
   };
   REQUIRE(PpcFrontend::TranslateInstructionSlice(pk64_rot1, 0x82006200U, builder, raw_opts).ok);
@@ -697,6 +713,23 @@ TEST_CASE("PPC VMX128 emitter: 7-bit registers, D3D pack/unpack modes, CR6 compa
   CHECK(pack_ow->src2.value->IsConstant());
   CHECK(pack_ow->src2.value->ConstantVec128().IsZero());
   CHECK(FindFirstHirOpcode(builder.Module(), hir::Opcode::kVecSelect) == nullptr);
+
+  // Verify d3d_pack NEVER alters signedness of d3d_type (NORMSHORT2 = kShort2 for ALL pack 0..3!).
+  for (std::uint32_t pack = 0U; pack < 4U; ++pack) {
+    const std::array<std::uint32_t, 2> pk_s2{
+        (6U << 26U) | EncVd128(10U) | (((1U << 2U) | pack) << 16U) | EncVb128(11U) | (0U << 6U) |
+            0x610U,
+        k_blr,
+    };
+    REQUIRE(
+        PpcFrontend::TranslateInstructionSlice(pk_s2, 0x82006340U + (pack * 8U), builder, raw_opts)
+            .ok);
+    const hir::HIRInstr* pk = FindFirstHirOpcode(builder.Module(), hir::Opcode::kVecPack);
+    REQUIRE(pk != nullptr);
+    CHECK(static_cast<hir::PackType>(pk->flags & 0xFFU) == hir::PackType::kShort2);
+    const hir::HIRInstr* sel = FindFirstHirOpcode(builder.Module(), hir::Opcode::kVecSelect);
+    CHECK((sel != nullptr) == ((pack & 2U) != 0U));
+  }
 
   // Verify REV32 post-pack halfword swap on ALL integer AltiVec/VMX128 packs & vpkpx.
   constexpr std::array<std::uint8_t, 16> k_expected_swap_h16{2U,  3U,  0U, 1U, 6U,  7U,  4U,  5U,

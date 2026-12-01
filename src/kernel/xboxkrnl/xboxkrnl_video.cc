@@ -6,6 +6,7 @@
 #include "xello/kernel/hle_abi.h"
 #include "xello/kernel/xboxkrnl.h"
 #include "xello/memory/memory.h"
+#include "xello/memory/mmio.h"
 
 #include "xboxkrnl_internal.h"
 
@@ -44,7 +45,86 @@ void WriteGuestVideoMode(memory::Memory& mem, std::uint32_t video_mode_ptr,
   mem.CopyToGuest(video_mode_ptr, &guest_mode, sizeof(guest_mode));
 }
 
+// Xenos CP ring-buffer register dword indices inside [0x7FC80000, 0x7FCA0000).
+inline constexpr std::uint32_t reg_cp_rb_base = 0x01C0U;
+inline constexpr std::uint32_t reg_cp_rb_cntl = 0x01C1U;
+inline constexpr std::uint32_t reg_cp_rb_rptr = 0x01C4U;
+inline constexpr std::uint32_t reg_cp_rb_wptr = 0x01C5U;
+
+void EnsureFallbackXenosMmioRegistered(KernelState& ks,
+                                       const std::shared_ptr<XboxkrnlState>& state) {
+  memory::Memory* mem = ks.memory();
+  if (mem == nullptr || !mem->IsInitialized()) {
+    return;
+  }
+
+  std::scoped_lock lock(state->video_mutex);
+  if (state->fallback_xenos_mmio_registered) {
+    return;
+  }
+  // If a real graphics backend (e.g. Metal4GraphicsSystem) already owns the Xenos MMIO window,
+  // leave its callbacks untouched.
+  if (mem->mmio_registry().IsMmioAddress(memory::xenos_gpu_mmio_base)) {
+    return;
+  }
+
+  auto regs = std::make_shared<FallbackXenosMmioRegs>();
+  regs->words[reg_cp_rb_base].store(state->ring_buffer_base, std::memory_order_relaxed);
+  regs->words[reg_cp_rb_cntl].store(state->ring_buffer_log2_size, std::memory_order_relaxed);
+
+  KernelState* ks_ptr = &ks;
+  std::weak_ptr<XboxkrnlState> weak_state = state;
+  const bool ok = mem->mmio_registry().RegisterRange(
+      memory::xenos_gpu_mmio_base, memory::xenos_gpu_mmio_size,
+      [regs, ks_ptr, weak_state](std::uint32_t guest_addr) -> std::uint32_t {
+        const std::uint32_t reg_idx = (guest_addr - memory::xenos_gpu_mmio_base) >> 2U;
+        if (reg_idx == reg_cp_rb_rptr && !weak_state.expired() && ks_ptr->IsInitialized() &&
+            !ks_ptr->IsShuttingDown()) {
+          if (gpu::IGraphicsSystem* gs = ks_ptr->graphics_system(); gs != nullptr) {
+            return gs->GetReadPointer();
+          }
+        }
+        return (reg_idx < regs->words.size()) ? regs->words[reg_idx].load(std::memory_order_relaxed)
+                                              : 0U;
+      },
+      [regs, ks_ptr, weak_state](std::uint32_t guest_addr, std::uint32_t value) {
+        const std::uint32_t reg_idx = (guest_addr - memory::xenos_gpu_mmio_base) >> 2U;
+        if (reg_idx < regs->words.size()) {
+          regs->words[reg_idx].store(value, std::memory_order_relaxed);
+        }
+        if (reg_idx == reg_cp_rb_wptr && !weak_state.expired() && ks_ptr->IsInitialized() &&
+            !ks_ptr->IsShuttingDown()) {
+          if (gpu::IGraphicsSystem* gs = ks_ptr->graphics_system(); gs != nullptr) {
+            gs->UpdateWritePointer(value);
+          }
+        }
+      },
+      "xenos-gpu-mmio-fallback");
+  if (ok) {
+    state->fallback_xenos_mmio_regs = std::move(regs);
+    state->fallback_xenos_mmio_registered = true;
+  }
+}
+
 }  // namespace
+
+void UnregisterFallbackXenosMmio(KernelState& ks, const std::shared_ptr<XboxkrnlState>& state) {
+  if (!state) {
+    return;
+  }
+  bool should_unregister = false;
+  {
+    std::scoped_lock lock(state->video_mutex);
+    should_unregister = state->fallback_xenos_mmio_registered;
+    state->fallback_xenos_mmio_registered = false;
+    state->fallback_xenos_mmio_regs.reset();
+  }
+  if (should_unregister) {
+    if (memory::Memory* mem = ks.memory(); mem != nullptr && mem->IsInitialized()) {
+      (void)mem->mmio_registry().UnregisterRange(memory::xenos_gpu_mmio_base);
+    }
+  }
+}
 
 void VdInitializeEngines(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t gpu_write_back_ptr = ArgGuestAddr(ctx, 0U);
@@ -57,16 +137,20 @@ void VdInitializeEngines(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     rb_log2_size = state->ring_buffer_log2_size;
   }
 
+  EnsureFallbackXenosMmioRegistered(ks, state);
+
   if (gpu::IGraphicsSystem* gs = ks.graphics_system(); gs != nullptr) {
     if (!gs->InitializeEngines(gpu_write_back_ptr, rb_base, rb_log2_size)) {
-      ReturnStatus(ctx, x_status_unsuccessful);
+      ReturnU32(ctx, 0U);
       return;
     }
   }
-  ReturnStatus(ctx, x_status_success);
+  // Xbox 360 VdInitializeEngines returns BOOL TRUE (1) on success.
+  ReturnU32(ctx, 1U);
 }
 
 void VdShutdownEngines(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  UnregisterFallbackXenosMmio(ks, GetXboxkrnlState(ks));
   if (gpu::IGraphicsSystem* gs = ks.graphics_system(); gs != nullptr) {
     gs->SetInterruptCallback({});
   }
@@ -82,7 +166,15 @@ void VdInitializeRingBuffer(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     std::scoped_lock lock(state->video_mutex);
     state->ring_buffer_base = rb_base;
     state->ring_buffer_log2_size = rb_log2_size;
+    if (state->fallback_xenos_mmio_regs) {
+      state->fallback_xenos_mmio_regs->words[reg_cp_rb_base].store(rb_base,
+                                                                   std::memory_order_relaxed);
+      state->fallback_xenos_mmio_regs->words[reg_cp_rb_cntl].store(rb_log2_size,
+                                                                   std::memory_order_relaxed);
+    }
   }
+
+  EnsureFallbackXenosMmioRegistered(ks, state);
 
   if (gpu::IGraphicsSystem* gs = ks.graphics_system(); gs != nullptr) {
     (void)gs->InitializeRingBuffer(rb_base, rb_log2_size);
@@ -399,6 +491,10 @@ void VdRetrainEDRAM(KernelState& /*ks*/, cpu::ppc::PPCContext& ctx) {
 }
 
 void VdRetrainEDRAMWorker(KernelState& /*ks*/, cpu::ppc::PPCContext& ctx) {
+  ReturnStatus(ctx, x_status_success);
+}
+
+void VdSet3dVideoFormat(KernelState& /*ks*/, cpu::ppc::PPCContext& ctx) {
   ReturnStatus(ctx, x_status_success);
 }
 

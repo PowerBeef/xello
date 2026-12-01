@@ -645,7 +645,7 @@ TEST_CASE("Phase 5 Golden 1: 7e3 HDR Programmable Blending + 4x MSAA Memoryless 
   REQUIRE(gpu.edram_manager()->PrepareRenderPass(alias_req, &pass_a));
   CHECK(pass_a.evaluated_tier == EdramTier::kTierA_NativeTBDR);
 
-  // Reinterpret same tile 0 without clearing as depth -> logs Tier-B escalation candidate!
+  // Reinterpret same tile 0 without clearing as depth -> live P0-3 Tier-B ROV escalation!
   EdramRenderPassRequest alias_depth = alias_req;
   alias_depth.clear_color[0] = false;
   alias_depth.pass_desc.color_targets[0].active = false;
@@ -662,10 +662,14 @@ TEST_CASE("Phase 5 Golden 1: 7e3 HDR Programmable Blending + 4x MSAA Memoryless 
   EdramActivePassInfo pass_b{};
   REQUIRE(gpu.edram_manager()->PrepareRenderPass(alias_depth, &pass_b));
   CHECK(pass_b.evaluated_tier == EdramTier::kTierB_BitExactROV);
-  CHECK(pass_b.executed_tier == EdramTier::kTierA_NativeTBDR);
+  CHECK(pass_b.executed_tier == EdramTier::kTierB_BitExactROV);
+  CHECK(pass_b.tier_transition == EdramTierTransition::kMaterializeTierAToTierB);
+  CHECK(pass_b.tier_transition_barrier.visibility == BarrierVisibility::kDeviceAndAlias);
   CHECK(
       HasEscalationReason(pass_b.escalation_reason, EdramEscalationReason::kColorDepthTileOverlap));
   CHECK(gpu.edram_manager()->Stats().tier_b_escalation_candidates >= 1U);
+  CHECK(gpu.edram_manager()->Stats().tier_b_passes >= 1U);
+  CHECK(gpu.edram_manager()->Stats().tier_escalations >= 1U);
 
   gpu.edram_manager()->ClearSurface(alias_depth.pass_desc.depth_target);
   CHECK(gpu.edram_manager()->Stats().tracker.deescalation_clears >= 1U);

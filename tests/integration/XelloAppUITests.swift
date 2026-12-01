@@ -359,11 +359,39 @@ nonisolated final class XelloAppUITests: XCTestCase {
     XCTAssertTrue(validGuideStates.contains(session.guideButtonAction))
   }
 
+  @MainActor
+  func testSprint1ReadbackModeAndLicenseMaskRoundTrips() throws {
+    let capabilities = try HardwareCheck.probe()
+    let prefs = makeIsolatedPreferences()
+    let session = EmulatorSession(
+      probeResult: .success(capabilities),
+      preferences: prefs,
+      autoStartTelemetry: false
+    )
+    defer { session.shutdown() }
+
+    for mode in [ReadbackMode.none, .fast, .full, .auto] {
+      session.updateReadbackMode(mode)
+      XCTAssertEqual(session.preferences.readbackMode, mode)
+    }
+
+    session.updateLicenseMask(.trial)
+    XCTAssertEqual(session.preferences.licenseMask, .trial)
+    session.updateLicenseMask(.fullRetail)
+    XCTAssertEqual(session.preferences.licenseMask, .fullRetail)
+
+    let empty = XelloEngineHandle.inspectPackageExecutables(at: "/nonexistent/package")
+    XCTAssertTrue(empty.isEmpty)
+  }
+
   func testMandatoryAccessibilityIdentifierContractCompleteness() {
     XCTAssertEqual(AccessibilityID.allMandatory.count, 20)
     XCTAssertEqual(Set(AccessibilityID.allMandatory).count, 20)
     for identifier in AccessibilityID.allMandatory {
       XCTAssertFalse(identifier.isEmpty)
     }
+    XCTAssertEqual(AccessibilityID.settingsReadbackModePicker, "settings.readbackModePicker")
+    XCTAssertEqual(AccessibilityID.settingsLicenseMaskPicker, "settings.licenseMaskPicker")
+    XCTAssertEqual(AccessibilityID.libraryXexPicker, "library.xexPicker")
   }
 }

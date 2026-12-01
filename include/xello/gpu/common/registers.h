@@ -113,6 +113,7 @@ enum class Register : std::uint32_t {
   kVgtHosMaxTessLevel = 0x21F1U,
   kVgtHosMinTessLevel = 0x21F2U,
   kVgtHosReuseDepth = 0x21F3U,
+  kVgtEventInitiator = 0x21F9U,
   kVgtDrawInitiator = 0x21FCU,
 
   // Depth / Blend / Clip / Rasterizer / Mode Control (0x2200..0x22FF)
@@ -132,8 +133,9 @@ enum class Register : std::uint32_t {
   kPaSuPointMinMax = 0x2281U,
   kPaSuLineCntl = 0x2282U,
   kPaSuVtxCntl = 0x2293U,
+  kPaScVizQuery = 0x2293U,
 
-  // Render Backend Copy / Resolve & Clear (0x2300..0x23FF)
+  // Render Backend Copy / Resolve, Sample Counts & Polygon Offset (0x2300..0x23FF)
   kRbCopyControl = 0x2318U,
   kRbCopyDestBase = 0x2319U,
   kRbCopyDestPitch = 0x231AU,
@@ -142,6 +144,11 @@ enum class Register : std::uint32_t {
   kRbDepthClearValue = 0x231DU,
   kRbClearColor = 0x231EU,
   kRbColorClearHi = 0x231FU,
+  kRbSampleCountAddr = 0x2325U,
+  kPaSuPolyOffsetFrontScale = 0x2380U,
+  kPaSuPolyOffsetFrontOffset = 0x2381U,
+  kPaSuPolyOffsetBackScale = 0x2382U,
+  kPaSuPolyOffsetBackOffset = 0x2383U,
 
   // Shader Constant Banks (0x4000..0x4927)
   kSqAluConstBase = alu_const_base,
@@ -426,6 +433,36 @@ struct PaScWindowOffset {
   }
   constexpr void set_window_y_offset(std::int32_t value) noexcept {
     raw = xello::base::InsertBits(raw, static_cast<std::uint32_t>(value), 16U, 15U);
+  }
+};
+
+// PA_SC_VIZ_QUERY (0x2293)
+struct PaScVizQuery {
+  std::uint32_t raw = 0U;
+
+  [[nodiscard]] constexpr bool viz_query_ena() const noexcept {
+    return xello::base::ExtractBits(raw, 0U, 1U) != 0U;
+  }
+  constexpr void set_viz_query_ena(bool value) noexcept {
+    raw = xello::base::InsertBits(raw, value ? 1U : 0U, 0U, 1U);
+  }
+  [[nodiscard]] constexpr std::uint32_t viz_query_id() const noexcept {
+    return xello::base::ExtractBits(raw, 1U, 6U);
+  }
+  constexpr void set_viz_query_id(std::uint32_t value) noexcept {
+    raw = xello::base::InsertBits(raw, value, 1U, 6U);
+  }
+  [[nodiscard]] constexpr bool kill_pix_post_hi_z() const noexcept {
+    return xello::base::ExtractBits(raw, 7U, 1U) != 0U;
+  }
+  constexpr void set_kill_pix_post_hi_z(bool value) noexcept {
+    raw = xello::base::InsertBits(raw, value ? 1U : 0U, 7U, 1U);
+  }
+  [[nodiscard]] constexpr bool kill_pix_post_detail_z() const noexcept {
+    return xello::base::ExtractBits(raw, 8U, 1U) != 0U;
+  }
+  constexpr void set_kill_pix_post_detail_z(bool value) noexcept {
+    raw = xello::base::InsertBits(raw, value ? 1U : 0U, 8U, 1U);
   }
 };
 
@@ -1253,6 +1290,9 @@ class RegisterFile {
   [[nodiscard]] SqContextMisc sq_context_misc() const noexcept {
     return SqContextMisc{.raw = Read(Register::kSqContextMisc)};
   }
+  [[nodiscard]] std::uint32_t vgt_event_initiator() const noexcept {
+    return Read(Register::kVgtEventInitiator);
+  }
   [[nodiscard]] VgtDrawInitiator vgt_draw_initiator() const noexcept {
     return VgtDrawInitiator{.raw = Read(Register::kVgtDrawInitiator)};
   }
@@ -1337,6 +1377,24 @@ class RegisterFile {
   }
   [[nodiscard]] RbDepthClearValue rb_depth_clear_value() const noexcept {
     return RbDepthClearValue{.raw = Read(Register::kRbDepthClearValue)};
+  }
+  [[nodiscard]] std::uint32_t rb_sample_count_addr() const noexcept {
+    return Read(Register::kRbSampleCountAddr);
+  }
+  [[nodiscard]] PaScVizQuery pa_sc_viz_query() const noexcept {
+    return PaScVizQuery{.raw = Read(Register::kPaScVizQuery)};
+  }
+  [[nodiscard]] float pa_su_poly_offset_front_scale() const noexcept {
+    return ReadFloat(Register::kPaSuPolyOffsetFrontScale);
+  }
+  [[nodiscard]] float pa_su_poly_offset_front_offset() const noexcept {
+    return ReadFloat(Register::kPaSuPolyOffsetFrontOffset);
+  }
+  [[nodiscard]] float pa_su_poly_offset_back_scale() const noexcept {
+    return ReadFloat(Register::kPaSuPolyOffsetBackScale);
+  }
+  [[nodiscard]] float pa_su_poly_offset_back_offset() const noexcept {
+    return ReadFloat(Register::kPaSuPolyOffsetBackOffset);
   }
 
   // Dirty-state tracking.

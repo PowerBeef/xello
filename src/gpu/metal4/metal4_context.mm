@@ -80,7 +80,7 @@ MTLCompileOptions* MakeMsl41CompileOptions() {
   MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
   opts.languageVersion = MTLLanguageVersion4_1;
   opts.mathMode = MTLMathModeSafe;
-  opts.floatingPointConversionRoundingMode = MTLFloatingPointConversionRoundingModeToNearestEven;
+  opts.floatingPointConversionRoundingMode = MTLFloatingPointConversionRoundingModeTowardZero;
   opts.preserveInvariance = YES;
   return opts;
 }

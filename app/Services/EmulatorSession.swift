@@ -30,6 +30,7 @@ final class EmulatorSession {
   var activeGameTitle = ""
   var activeTitleIDHex = "00000000"
   var activePackagePath: String?
+  var activeXexRelativePath: String?
   var pausedAtDate: Date?
 
   /// Strictly true ONLY when emulation is paused; false in idle and active unpaused gameplay.
@@ -205,26 +206,37 @@ final class EmulatorSession {
     engine?.setHdrEdr(preferences.hdrEdrEnabled)
     engine?.setTargetFps(preferences.targetFps.rawValue)
     engine?.setEdramMode(preferences.edramMode)
+    engine?.setReadbackMode(preferences.readbackMode)
+    engine?.setLicenseMask(preferences.licenseMask.rawValue)
     engine?.setAudioForceStereo(preferences.audioForceStereo)
     engine?.setAudioMuted(preferences.audioMuted)
   }
 
   // MARK: - Emulation Session Controls
 
-  func launch(game: LibraryGameItem) {
+  func launch(game: LibraryGameItem, xexRelativePath: String? = nil) {
     activeGameTitle = game.titleName
     activeTitleIDHex = game.titleIDHex
     preferences.recordPlay(key: game.titleIDHex)
-    launchPackage(at: game.primaryPath, fallbackTitle: game.titleName)
+    launchPackage(
+      at: game.primaryPath,
+      xexRelativePath: xexRelativePath,
+      fallbackTitle: game.titleName
+    )
   }
 
-  func launchPackage(at path: String, fallbackTitle: String? = nil) {
+  func launchPackage(
+    at path: String,
+    xexRelativePath: String? = nil,
+    fallbackTitle: String? = nil
+  ) {
     guard isHardwareSupported else { return }
     if engine == nil {
       initializeEngine()
     }
     errorBannerMessage = nil
     activePackagePath = path
+    activeXexRelativePath = xexRelativePath
     if let fallbackTitle, !fallbackTitle.isEmpty {
       activeGameTitle = fallbackTitle
     } else if activeGameTitle.isEmpty {
@@ -234,18 +246,30 @@ final class EmulatorSession {
     pausedAtDate = nil
 
     let profilesDir = resolveEffectiveProfilesDirectory(forTitleID: nil)
-    let started =
-      engine?.launchTitleAsync(
-        path: path,
-        profilesDir: profilesDir,
-        patchesDir: bundledPatchesDir
-      ) ?? false
+    let started: Bool
+    if let xexRelativePath, !xexRelativePath.isEmpty {
+      started =
+        engine?.launchExecutableAsync(
+          containerPath: path,
+          xexRelativePath: xexRelativePath,
+          profilesDir: profilesDir,
+          patchesDir: bundledPatchesDir
+        ) ?? false
+    } else {
+      started =
+        engine?.launchTitleAsync(
+          path: path,
+          profilesDir: profilesDir,
+          patchesDir: bundledPatchesDir
+        ) ?? false
+    }
     if !started {
       let name = URL(fileURLWithPath: path).lastPathComponent
       errorBannerMessage =
         "Could not boot '\(name)' — verify the package exists and is readable."
       sessionState = .idle
       activePackagePath = nil
+      activeXexRelativePath = nil
       return
     }
     sessionState = .loading
@@ -291,7 +315,11 @@ final class EmulatorSession {
     pausedAtDate = nil
     let resetOK = engine?.reset() ?? false
     if !resetOK, let activePackagePath {
-      launchPackage(at: activePackagePath, fallbackTitle: activeGameTitle)
+      launchPackage(
+        at: activePackagePath,
+        xexRelativePath: activeXexRelativePath,
+        fallbackTitle: activeGameTitle
+      )
       return
     }
     refreshTelemetry()
@@ -305,6 +333,7 @@ final class EmulatorSession {
     _ = engine?.stop()
     sessionState = .idle
     activePackagePath = nil
+    activeXexRelativePath = nil
     refreshTelemetry()
   }
 

@@ -141,6 +141,22 @@ std::uint32_t XFile::SetLength(std::uint64_t new_length) {
   return VfsStatusToNtStatus(status);
 }
 
+std::uint32_t XFile::Flush() {
+  std::scoped_lock lock(io_mutex_);
+  if (!vfs_file_ || !vfs_file_->is_open()) {
+    return x_status_invalid_handle;
+  }
+  return VfsStatusToNtStatus(vfs_file_->Flush());
+}
+
+std::uint32_t XFile::CommitAtomic() {
+  std::scoped_lock lock(io_mutex_);
+  if (!vfs_file_ || !vfs_file_->is_open()) {
+    return x_status_invalid_handle;
+  }
+  return VfsStatusToNtStatus(vfs_file_->CommitAtomic());
+}
+
 std::uint32_t XFile::QueryInfo(FileInfo* out_info) const {
   if (out_info == nullptr) {
     return x_status_invalid_parameter;

@@ -13,12 +13,14 @@ final class AppPreferences {
     static let hdrEdr = "xello.graphics.hdrEdr"
     static let targetFps = "xello.graphics.targetFps"
     static let edramMode = "xello.graphics.edramMode"
+    static let readbackMode = "xello.graphics.readbackMode"
     static let resolutionScale = "xello.graphics.resolutionScale"
     static let audioForceStereo = "xello.audio.forceStereo"
     static let audioMuted = "xello.audio.muted"
     static let rumbleEnabled = "xello.input.rumbleEnabled"
     static let aotCacheEnabled = "xello.system.aotCacheEnabled"
     static let shaderCacheEnabled = "xello.system.shaderCacheEnabled"
+    static let licenseMask = "xello.system.licenseMask"
     static let libraryFolders = "xello.library.folderPaths"
     static let recentPlayDates = "xello.library.recentPlayDates"
   }
@@ -45,6 +47,10 @@ final class AppPreferences {
     didSet { defaults.set(edramMode.rawValue, forKey: Key.edramMode) }
   }
 
+  var readbackMode: ReadbackMode {
+    didSet { defaults.set(readbackMode.rawValue, forKey: Key.readbackMode) }
+  }
+
   var resolutionScale: ResolutionScaleOption {
     didSet { defaults.set(resolutionScale.rawValue, forKey: Key.resolutionScale) }
   }
@@ -69,6 +75,12 @@ final class AppPreferences {
     didSet { defaults.set(shaderCacheEnabled, forKey: Key.shaderCacheEnabled) }
   }
 
+  var licenseMask: LicenseMaskOption {
+    didSet {
+      defaults.set(Int(Int32(bitPattern: licenseMask.rawValue)), forKey: Key.licenseMask)
+    }
+  }
+
   var libraryFolderPaths: [String] {
     didSet { defaults.set(libraryFolderPaths, forKey: Key.libraryFolders) }
   }
@@ -91,6 +103,8 @@ final class AppPreferences {
       rawFps.flatMap { TargetFpsOption(rawValue: UInt32(max($0, 0))) } ?? .fps120
     edramMode =
       defaults.string(forKey: Key.edramMode).flatMap(EdramMode.init(rawValue:)) ?? .auto
+    readbackMode =
+      defaults.string(forKey: Key.readbackMode).flatMap(ReadbackMode.init(rawValue:)) ?? .auto
     let rawScale = defaults.object(forKey: Key.resolutionScale) as? Int
     resolutionScale = rawScale.flatMap(ResolutionScaleOption.init(rawValue:)) ?? .scale1x
     audioForceStereo = defaults.bool(forKey: Key.audioForceStereo)
@@ -98,6 +112,11 @@ final class AppPreferences {
     rumbleEnabled = defaults.object(forKey: Key.rumbleEnabled) as? Bool ?? true
     aotCacheEnabled = defaults.object(forKey: Key.aotCacheEnabled) as? Bool ?? true
     shaderCacheEnabled = defaults.object(forKey: Key.shaderCacheEnabled) as? Bool ?? true
+    if let rawMask = defaults.object(forKey: Key.licenseMask) as? Int {
+      licenseMask = LicenseMaskOption(mask: UInt32(bitPattern: Int32(truncatingIfNeeded: rawMask)))
+    } else {
+      licenseMask = .fullRetail
+    }
     libraryFolderPaths = defaults.stringArray(forKey: Key.libraryFolders) ?? []
 
     if let rawDates = defaults.dictionary(forKey: Key.recentPlayDates) as? [String: Double] {

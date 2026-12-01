@@ -19,7 +19,9 @@
 #include "xello/gpu/metal4/metalfx_presenter.h"
 #include "xello/gpu/metal4/pipeline_cache.h"
 #include "xello/hid/mac_input_system.h"
+#include "xello/kernel/content_manager.h"
 #include "xello/kernel/kernel_state.h"
+#include "xello/kernel/xam.h"
 #include "xello/kernel/xex_module.h"
 #include "xello/kernel/xthread.h"
 #include "xello/runtime/emulator.h"
@@ -74,6 +76,7 @@ struct XelloEngine {
 
   mutable std::mutex meta_mutex;
   std::string last_title_path;
+  std::string last_xex_relative_path;
   std::string last_profiles_dir;
   std::string last_patches_dir;
   std::string active_title_name;
@@ -87,6 +90,9 @@ struct XelloEngine {
   bool audio_muted = false;
   bool audio_force_stereo = false;
   xello::gpu::metal4::UpscalerMode upscaler_mode = xello::gpu::metal4::UpscalerMode::kSpatial;
+  xello::gpu::metal4::ReadbackMode readback_mode = xello::gpu::metal4::ReadbackMode::kAuto;
+  bool has_explicit_license_mask = false;
+  std::uint32_t license_mask = xello::kernel::xam::default_offline_license_mask;
   bool frame_interpolation_enabled = false;
   bool hdr_edr_enabled = true;
   std::uint32_t target_fps = 120U;
@@ -142,6 +148,119 @@ namespace fs = std::filesystem;
   const auto raw = static_cast<uint8_t>(mode);
   return (raw <= static_cast<uint8_t>(XELLO_EDRAM_MODE_TIER_B)) ? static_cast<XelloEdramMode>(raw)
                                                                 : XELLO_EDRAM_MODE_AUTO;
+}
+
+[[nodiscard]] XelloReadbackMode ToBridgeReadbackMode(
+    xello::gpu::metal4::ReadbackMode mode) noexcept {
+  static_assert(static_cast<uint8_t>(xello::gpu::metal4::ReadbackMode::kAuto) ==
+                static_cast<uint8_t>(XELLO_READBACK_MODE_AUTO));
+  static_assert(static_cast<uint8_t>(xello::gpu::metal4::ReadbackMode::kNone) ==
+                static_cast<uint8_t>(XELLO_READBACK_MODE_NONE));
+  static_assert(static_cast<uint8_t>(xello::gpu::metal4::ReadbackMode::kFast) ==
+                static_cast<uint8_t>(XELLO_READBACK_MODE_FAST));
+  static_assert(static_cast<uint8_t>(xello::gpu::metal4::ReadbackMode::kFull) ==
+                static_cast<uint8_t>(XELLO_READBACK_MODE_FULL));
+  const auto raw = static_cast<uint8_t>(mode);
+  return (raw <= static_cast<uint8_t>(XELLO_READBACK_MODE_FULL))
+             ? static_cast<XelloReadbackMode>(raw)
+             : XELLO_READBACK_MODE_AUTO;
+}
+
+[[nodiscard]] std::string NormalizeRelativeXexPath(std::string_view raw) {
+  while (!raw.empty() && std::isspace(static_cast<unsigned char>(raw.front())) != 0) {
+    raw.remove_prefix(1U);
+  }
+  while (!raw.empty() && std::isspace(static_cast<unsigned char>(raw.back())) != 0) {
+    raw.remove_suffix(1U);
+  }
+  if (raw.empty()) {
+    return {};
+  }
+  std::string out;
+  out.reserve(raw.size());
+  for (const char ch : raw) {
+    out.push_back((ch == '\\') ? '/' : ch);
+  }
+  const std::string lower = ToLowerAscii(out);
+  if (lower.starts_with("game:/")) {
+    out.erase(0U, 6U);
+  } else if (lower.starts_with("game:")) {
+    out.erase(0U, 5U);
+  }
+  while (!out.empty() && out.front() == '/') {
+    out.erase(out.begin());
+  }
+  while (!out.empty() && out.back() == '/') {
+    out.pop_back();
+  }
+  std::string cleaned;
+  cleaned.reserve(out.size());
+  std::size_t pos = 0U;
+  while (pos < out.size()) {
+    const std::size_t slash = out.find('/', pos);
+    const std::string_view seg = (slash == std::string::npos)
+                                     ? std::string_view(out).substr(pos)
+                                     : std::string_view(out).substr(pos, slash - pos);
+    if (seg == "..") {
+      return {};
+    }
+    if (!seg.empty() && seg != ".") {
+      if (!cleaned.empty()) {
+        cleaned.push_back('/');
+      }
+      cleaned.append(seg);
+    }
+    if (slash == std::string::npos) {
+      break;
+    }
+    pos = slash + 1U;
+  }
+  return cleaned;
+}
+
+[[nodiscard]] std::string BuildGameVfsPath(std::string_view normalized_rel_path) {
+  std::string vfs_path = "game:\\";
+  vfs_path.reserve(vfs_path.size() + normalized_rel_path.size());
+  for (const char ch : normalized_rel_path) {
+    vfs_path.push_back((ch == '/') ? '\\' : ch);
+  }
+  return vfs_path;
+}
+
+struct DiscoveredExecutable {
+  std::string relative_path;
+  std::uint32_t title_id = 0U;
+  std::size_t depth = 0U;
+  bool is_root_default = false;
+};
+
+void CollectVfsExecutables(const xello::vfs::VfsEntry* entry, const std::string& prefix,
+                           std::size_t depth, std::size_t* visited_count,
+                           std::vector<DiscoveredExecutable>* out) {
+  constexpr std::size_t k_max_depth = 6U;
+  constexpr std::size_t k_max_visited = 8192U;
+  if (entry == nullptr || depth > k_max_depth || *visited_count >= k_max_visited) {
+    return;
+  }
+  for (const auto& child : entry->children()) {
+    if (*visited_count >= k_max_visited) {
+      break;
+    }
+    ++(*visited_count);
+    const std::string rel = prefix.empty() ? child->name() : (prefix + "/" + child->name());
+    if (child->is_directory()) {
+      CollectVfsExecutables(child.get(), rel, depth + 1U, visited_count, out);
+    } else {
+      const std::string lower = ToLowerAscii(child->name());
+      if (lower.ends_with(".xex")) {
+        DiscoveredExecutable item{};
+        item.relative_path = rel;
+        item.depth = depth;
+        item.is_root_default = (depth == 0U && lower == "default.xex");
+        out->push_back(std::move(item));
+      }
+    }
+  }
 }
 
 void CopyCStringBounded(char* dst, std::size_t dst_size, std::string_view src) noexcept {
@@ -303,6 +422,9 @@ void ReapplyPreferencesLocked(XelloEngine* engine) {
     return;
   }
   xello::gpu::metal4::UpscalerMode upscaler = xello::gpu::metal4::UpscalerMode::kSpatial;
+  xello::gpu::metal4::ReadbackMode readback = xello::gpu::metal4::ReadbackMode::kAuto;
+  bool has_license_override = false;
+  std::uint32_t license_mask = xello::kernel::xam::default_offline_license_mask;
   bool frame_interp = false;
   bool hdr_edr = true;
   std::uint32_t target_fps = 120U;
@@ -312,6 +434,9 @@ void ReapplyPreferencesLocked(XelloEngine* engine) {
   {
     std::scoped_lock lock(engine->meta_mutex);
     upscaler = engine->upscaler_mode;
+    readback = engine->readback_mode;
+    has_license_override = engine->has_explicit_license_mask;
+    license_mask = engine->license_mask;
     frame_interp = engine->frame_interpolation_enabled;
     hdr_edr = engine->hdr_edr_enabled;
     target_fps = engine->target_fps;
@@ -323,6 +448,20 @@ void ReapplyPreferencesLocked(XelloEngine* engine) {
   emu->SetFrameInterpolationEnabled(frame_interp);
   emu->SetHdrEdrEnabled(hdr_edr);
   emu->SetTargetFps(target_fps);
+  if (readback != xello::gpu::metal4::ReadbackMode::kAuto) {
+    if (auto* m4 = dynamic_cast<xello::gpu::metal4::Metal4GraphicsSystem*>(emu->graphics_system());
+        m4 != nullptr) {
+      m4->SetReadbackMode(readback);
+    }
+  }
+  if (has_license_override) {
+    if (xello::kernel::KernelState* ks = emu->kernel_state(); ks != nullptr) {
+      if (xello::kernel::xam::XamState* xam = xello::kernel::xam::FindXamState(*ks);
+          xam != nullptr) {
+        xam->content_manager().SetLicenseMask(license_mask);
+      }
+    }
+  }
   if (metal_layer != nullptr) {
     (void)emu->AttachPresentationLayer(metal_layer);
   }
@@ -431,7 +570,8 @@ void ResumePausedResourcesLocked(XelloEngine* engine) {
 [[nodiscard]] int32_t InspectGamePackageInternal(const fs::path& pkg_path,
                                                  const fs::path& profiles_dir,
                                                  XelloGameMetadata* out_meta,
-                                                 std::string* out_error) {
+                                                 std::string* out_error,
+                                                 std::string_view xex_relative_path = {}) {
   std::memset(out_meta, 0, sizeof(*out_meta));
   CopyCStringBounded(out_meta->default_edram_mode, sizeof(out_meta->default_edram_mode), "auto");
 
@@ -455,10 +595,18 @@ void ResumePausedResourcesLocked(XelloEngine* engine) {
   xello::kernel::XexModule xex_mod;
   xello::kernel::XexLoadResult load_res{};
 
+  const std::string normalized_rel = NormalizeRelativeXexPath(xex_relative_path);
   const bool is_direct_xex =
       fs::is_regular_file(pkg_path, ec) && ToLowerAscii(pkg_path.extension().string()) == ".xex";
 
   if (is_direct_xex) {
+    if (!normalized_rel.empty() &&
+        ToLowerAscii(normalized_rel) != ToLowerAscii(pkg_path.filename().string())) {
+      if (out_error != nullptr) {
+        *out_error = "xex_not_found";
+      }
+      return -1;
+    }
     package_format = "xex2";
     load_res = xex_mod.LoadFromHostFile(pkg_path, /*memory=*/nullptr, key_ring);
   } else {
@@ -488,12 +636,24 @@ void ResumePausedResourcesLocked(XelloEngine* engine) {
       file_size_bytes += svod->header_info().data_file_combined_size;
     }
 
-    const std::string xex_vfs_path = FindPrimaryXexVfsPath(local_vfs, mount.device);
-    if (xex_vfs_path.empty()) {
-      if (out_error != nullptr) {
-        *out_error = "no_primary_xex_found";
+    std::string xex_vfs_path;
+    if (!normalized_rel.empty()) {
+      xex_vfs_path = BuildGameVfsPath(normalized_rel);
+      const xello::vfs::VfsEntry* target_entry = local_vfs.ResolvePath(xex_vfs_path);
+      if (target_entry == nullptr || target_entry->is_directory()) {
+        if (out_error != nullptr) {
+          *out_error = "xex_not_found";
+        }
+        return -1;
       }
-      return -1;
+    } else {
+      xex_vfs_path = FindPrimaryXexVfsPath(local_vfs, mount.device);
+      if (xex_vfs_path.empty()) {
+        if (out_error != nullptr) {
+          *out_error = "no_primary_xex_found";
+        }
+        return -1;
+      }
     }
     load_res = xex_mod.LoadFromVfs(xex_vfs_path, local_vfs, /*memory=*/nullptr, key_ring);
   }
@@ -586,18 +746,21 @@ void StopActiveSessionLocked(XelloEngine* engine) {
 
 void RunTitleSession(XelloEngine* engine) {
   fs::path title_path;
+  std::string xex_relative_path;
   fs::path profiles_dir;
   fs::path patches_dir;
   {
     std::scoped_lock lock(engine->meta_mutex);
     title_path = engine->last_title_path;
+    xex_relative_path = engine->last_xex_relative_path;
     profiles_dir = engine->last_profiles_dir;
     patches_dir = engine->last_patches_dir;
   }
 
   XelloGameMetadata meta{};
   std::string inspect_err;
-  if (InspectGamePackageInternal(title_path, profiles_dir, &meta, &inspect_err) != 0) {
+  if (InspectGamePackageInternal(title_path, profiles_dir, &meta, &inspect_err,
+                                 xex_relative_path) != 0) {
     {
       std::scoped_lock lock(engine->meta_mutex);
       engine->last_error = inspect_err;
@@ -666,7 +829,31 @@ void RunTitleSession(XelloEngine* engine) {
       TransitionSessionState(engine, XELLO_SESSION_IDLE);
       return;
     }
-    report = engine->emulator->LaunchTitle(title_path, /*run_timeout_ms=*/0U);
+    std::error_code ec;
+    const bool is_direct_xex = fs::is_regular_file(title_path, ec) &&
+                               ToLowerAscii(title_path.extension().string()) == ".xex";
+    if (!xex_relative_path.empty() && !is_direct_xex) {
+      const xello::vfs::AutoMountResult mount = engine->emulator->vfs()->AutoMountPackage(
+          title_path, xello::vfs::kCdromDevicePath, /*host_dir_read_only=*/true);
+      if (mount.status != xello::vfs::VfsStatus::kSuccess || mount.device == nullptr) {
+        report.stop_reason = "mount_failed:" + std::string(xello::vfs::ToString(mount.status));
+      } else {
+        std::vector<std::byte> xex_bytes;
+        const std::string vfs_path = BuildGameVfsPath(xex_relative_path);
+        const xello::vfs::VfsStatus read_status =
+            engine->emulator->vfs()->ReadFileAll(vfs_path, &xex_bytes);
+        if (read_status != xello::vfs::VfsStatus::kSuccess || xex_bytes.empty()) {
+          report.stop_reason = "xex_read_failed:" + std::string(xello::vfs::ToString(read_status));
+        } else {
+          std::string module_name = xex_relative_path;
+          std::ranges::replace(module_name, '/', '\\');
+          report = engine->emulator->LaunchXexBuffer(module_name, xex_bytes,
+                                                     /*run_timeout_ms=*/0U);
+        }
+      }
+    } else {
+      report = engine->emulator->LaunchTitle(title_path, /*run_timeout_ms=*/0U);
+    }
     ResumePausedResourcesLocked(engine);
   }
 
@@ -685,6 +872,7 @@ void RunTitleSession(XelloEngine* engine) {
 }
 
 [[nodiscard]] int32_t StartTitleSessionLocked(XelloEngine* engine, const fs::path& title_path,
+                                              std::string_view xex_relative_path,
                                               const fs::path& profiles_dir,
                                               const fs::path& patches_dir) {
   std::error_code ec;
@@ -694,11 +882,29 @@ void RunTitleSession(XelloEngine* engine) {
     return -1;
   }
 
+  const std::string normalized_xex = NormalizeRelativeXexPath(xex_relative_path);
+  if (!xex_relative_path.empty() && normalized_xex.empty()) {
+    // Caller supplied a non-empty path containing invalid traversal (`..`) or whitespace only.
+    bool has_non_space = false;
+    for (const char ch : xex_relative_path) {
+      if (std::isspace(static_cast<unsigned char>(ch)) == 0) {
+        has_non_space = true;
+        break;
+      }
+    }
+    if (has_non_space) {
+      std::scoped_lock lock(engine->meta_mutex);
+      engine->last_error = "invalid_xex_path";
+      return -1;
+    }
+  }
+
   StopActiveSessionLocked(engine);
 
   {
     std::scoped_lock lock(engine->meta_mutex);
     engine->last_title_path = title_path.string();
+    engine->last_xex_relative_path = normalized_xex;
     engine->last_profiles_dir = profiles_dir.string();
     engine->last_patches_dir = patches_dir.string();
     engine->active_title_id = 0U;
@@ -784,6 +990,8 @@ int32_t xello_query_host_telemetry(XelloHostTelemetry* out_telemetry) {
 
 XelloEngine* xello_engine_create(void) {
   xello::gpu::metal4::RegisterEdramModeCVar();
+  xello::gpu::metal4::RegisterReadbackModeCVar();
+  (void)xello::kernel::xam::QueryLicenseMaskCVar();
 
   auto emulator = std::make_unique<xello::runtime::Emulator>();
   xello::runtime::EmulatorConfig cfg{};
@@ -1218,6 +1426,108 @@ int32_t xello_inspect_game_package(const char* path, const char* profiles_dir,
   return InspectGamePackageInternal(fs::path(path), prof_path, out_meta, nullptr);
 }
 
+int32_t xello_inspect_package_executables(const char* container_path,
+                                          XelloExecutableEntry* out_entries, uint32_t max_entries,
+                                          uint32_t* out_count) {
+  if (out_count != nullptr) {
+    *out_count = 0U;
+  }
+  if (container_path == nullptr || container_path[0] == '\0' || out_count == nullptr) {
+    return -1;
+  }
+  if (max_entries > 0U && out_entries == nullptr) {
+    return -1;
+  }
+
+  const fs::path pkg_path(container_path);
+  std::error_code ec;
+  if (!fs::exists(pkg_path, ec)) {
+    return -1;
+  }
+
+  xello::kernel::XexKeyRing key_ring;
+  (void)key_ring.LoadFromDefaultLocations();
+
+  std::vector<DiscoveredExecutable> valid_entries;
+  const bool is_direct_xex =
+      fs::is_regular_file(pkg_path, ec) && ToLowerAscii(pkg_path.extension().string()) == ".xex";
+
+  if (is_direct_xex) {
+    xello::kernel::XexModule xex_mod;
+    const xello::kernel::XexLoadResult load_res =
+        xex_mod.LoadFromHostFile(pkg_path, /*memory=*/nullptr, key_ring);
+    if (!load_res.headers_parsed) {
+      return -1;
+    }
+    valid_entries.push_back(DiscoveredExecutable{
+        .relative_path = pkg_path.filename().string(),
+        .title_id = xex_mod.title_id(),
+        .depth = 0U,
+        .is_root_default = true,
+    });
+  } else {
+    xello::vfs::VirtualFileSystem local_vfs;
+    const xello::vfs::AutoMountResult mount =
+        local_vfs.AutoMountPackage(pkg_path, xello::vfs::kCdromDevicePath,
+                                   /*host_dir_read_only=*/true);
+    if (mount.status != xello::vfs::VfsStatus::kSuccess || mount.device == nullptr) {
+      return -1;
+    }
+
+    std::uint32_t fallback_title_id = 0U;
+    if (const auto* stfs = dynamic_cast<const xello::vfs::StfsContainerDevice*>(mount.device);
+        stfs != nullptr) {
+      fallback_title_id = stfs->header_info().title_id;
+    } else if (const auto* svod =
+                   dynamic_cast<const xello::vfs::XContentContainerDevice*>(mount.device);
+               svod != nullptr) {
+      fallback_title_id = svod->header_info().title_id;
+    }
+
+    std::vector<DiscoveredExecutable> discovered;
+    std::size_t visited = 0U;
+    CollectVfsExecutables(mount.device->root_entry(), "", 0U, &visited, &discovered);
+
+    std::ranges::sort(discovered, [](const DiscoveredExecutable& a, const DiscoveredExecutable& b) {
+      if (a.is_root_default != b.is_root_default) {
+        return a.is_root_default;
+      }
+      if (a.depth != b.depth) {
+        return a.depth < b.depth;
+      }
+      return ToLowerAscii(a.relative_path) < ToLowerAscii(b.relative_path);
+    });
+
+    valid_entries.reserve(discovered.size());
+    for (DiscoveredExecutable& candidate : discovered) {
+      xello::kernel::XexModule xex_mod;
+      const xello::kernel::XexLoadResult load_res = xex_mod.LoadFromVfs(
+          BuildGameVfsPath(candidate.relative_path), local_vfs, /*memory=*/nullptr, key_ring);
+      if (!load_res.headers_parsed) {
+        continue;
+      }
+      candidate.title_id = (xex_mod.title_id() != 0U) ? xex_mod.title_id() : fallback_title_id;
+      valid_entries.push_back(std::move(candidate));
+    }
+  }
+
+  if (max_entries == 0U && out_entries == nullptr) {
+    *out_count = static_cast<uint32_t>(valid_entries.size());
+    return 0;
+  }
+
+  const std::size_t to_copy = std::min<std::size_t>(valid_entries.size(), max_entries);
+  for (std::size_t i = 0U; i < to_copy; ++i) {
+    std::memset(&out_entries[i], 0, sizeof(out_entries[i]));
+    CopyCStringBounded(out_entries[i].relative_path, sizeof(out_entries[i].relative_path),
+                       valid_entries[i].relative_path);
+    out_entries[i].title_id = valid_entries[i].title_id;
+    out_entries[i].is_default = (i == 0U) ? 1U : 0U;
+  }
+  *out_count = static_cast<uint32_t>(to_copy);
+  return 0;
+}
+
 int32_t xello_engine_launch_title_async(XelloEngine* engine, const char* path,
                                         const char* profiles_dir, const char* patches_dir) {
   if (engine == nullptr || path == nullptr || path[0] == '\0') {
@@ -1229,7 +1539,24 @@ int32_t xello_engine_launch_title_async(XelloEngine* engine, const char* path,
       (patches_dir != nullptr && patches_dir[0] != '\0') ? fs::path(patches_dir) : fs::path{};
 
   std::scoped_lock lifecycle_lock(engine->lifecycle_mutex);
-  return StartTitleSessionLocked(engine, fs::path(path), prof_path, patch_path);
+  return StartTitleSessionLocked(engine, fs::path(path), {}, prof_path, patch_path);
+}
+
+int32_t xello_engine_launch_executable_async(XelloEngine* engine, const char* container_path,
+                                             const char* xex_relative_path,
+                                             const char* profiles_dir, const char* patches_dir) {
+  if (engine == nullptr || container_path == nullptr || container_path[0] == '\0') {
+    return -1;
+  }
+  const std::string_view rel =
+      (xex_relative_path != nullptr && xex_relative_path[0] != '\0') ? xex_relative_path : "";
+  const fs::path prof_path =
+      (profiles_dir != nullptr && profiles_dir[0] != '\0') ? fs::path(profiles_dir) : fs::path{};
+  const fs::path patch_path =
+      (patches_dir != nullptr && patches_dir[0] != '\0') ? fs::path(patches_dir) : fs::path{};
+
+  std::scoped_lock lifecycle_lock(engine->lifecycle_mutex);
+  return StartTitleSessionLocked(engine, fs::path(container_path), rel, prof_path, patch_path);
 }
 
 int32_t xello_engine_pause(XelloEngine* engine) {
@@ -1303,18 +1630,20 @@ int32_t xello_engine_reset(XelloEngine* engine) {
   }
   std::scoped_lock lifecycle_lock(engine->lifecycle_mutex);
   fs::path title_path;
+  std::string xex_relative_path;
   fs::path profiles_dir;
   fs::path patches_dir;
   {
     std::scoped_lock meta_lock(engine->meta_mutex);
     title_path = engine->last_title_path;
+    xex_relative_path = engine->last_xex_relative_path;
     profiles_dir = engine->last_profiles_dir;
     patches_dir = engine->last_patches_dir;
   }
   if (title_path.empty()) {
     return -1;
   }
-  return StartTitleSessionLocked(engine, title_path, profiles_dir, patches_dir);
+  return StartTitleSessionLocked(engine, title_path, xex_relative_path, profiles_dir, patches_dir);
 }
 
 int32_t xello_engine_stop(XelloEngine* engine) {
@@ -1456,6 +1785,96 @@ XelloEdramMode xello_engine_get_edram_mode(const XelloEngine* engine) {
     return XELLO_EDRAM_MODE_AUTO;
   }
   return ToBridgeEdramMode(xello::gpu::metal4::GetConfiguredEdramModeOverride());
+}
+
+int32_t xello_engine_set_readback_mode(XelloEngine* engine, XelloReadbackMode mode) {
+  if (engine == nullptr) {
+    return -1;
+  }
+  xello::gpu::metal4::ReadbackMode cpp_mode = xello::gpu::metal4::ReadbackMode::kAuto;
+  switch (mode) {
+    case XELLO_READBACK_MODE_AUTO:
+      cpp_mode = xello::gpu::metal4::ReadbackMode::kAuto;
+      break;
+    case XELLO_READBACK_MODE_NONE:
+      cpp_mode = xello::gpu::metal4::ReadbackMode::kNone;
+      break;
+    case XELLO_READBACK_MODE_FAST:
+      cpp_mode = xello::gpu::metal4::ReadbackMode::kFast;
+      break;
+    case XELLO_READBACK_MODE_FULL:
+      cpp_mode = xello::gpu::metal4::ReadbackMode::kFull;
+      break;
+    default:
+      return -1;
+  }
+  xello::gpu::metal4::RegisterReadbackModeCVar();
+  const std::string mode_str(xello::gpu::metal4::ReadbackModeName(cpp_mode));
+  if (!xello::base::CVarRegistry::Instance().Set<std::string>(
+          "gpu.readback_mode", mode_str, xello::base::CVarSource::kRuntimeOverride)) {
+    return -1;
+  }
+  {
+    std::scoped_lock meta_lock(engine->meta_mutex);
+    engine->readback_mode = cpp_mode;
+  }
+  std::shared_lock emu_lock(engine->emulator_rw_mutex);
+  if (xello::runtime::Emulator* emu = ActiveEmulatorLocked(engine); emu != nullptr) {
+    if (auto* m4 = dynamic_cast<xello::gpu::metal4::Metal4GraphicsSystem*>(emu->graphics_system());
+        m4 != nullptr) {
+      m4->SetReadbackMode(cpp_mode);
+    }
+  }
+  return 0;
+}
+
+XelloReadbackMode xello_engine_get_readback_mode(const XelloEngine* engine) {
+  if (engine == nullptr) {
+    return XELLO_READBACK_MODE_AUTO;
+  }
+  std::shared_lock emu_lock(engine->emulator_rw_mutex);
+  if (const xello::runtime::Emulator* emu = ActiveEmulatorLocked(engine); emu != nullptr) {
+    if (const auto* m4 =
+            dynamic_cast<const xello::gpu::metal4::Metal4GraphicsSystem*>(emu->graphics_system());
+        m4 != nullptr) {
+      return ToBridgeReadbackMode(m4->GetReadbackMode());
+    }
+  }
+  return ToBridgeReadbackMode(xello::gpu::metal4::GetConfiguredReadbackMode());
+}
+
+int32_t xello_engine_set_license_mask(XelloEngine* engine, uint32_t mask) {
+  if (engine == nullptr) {
+    return -1;
+  }
+  (void)xello::kernel::xam::QueryLicenseMaskCVar();
+  const auto signed_mask = static_cast<std::int64_t>(static_cast<std::int32_t>(mask));
+  if (!xello::base::CVarRegistry::Instance().Set<std::int64_t>(
+          "xam.license_mask", signed_mask, xello::base::CVarSource::kRuntimeOverride)) {
+    return -1;
+  }
+  {
+    std::scoped_lock meta_lock(engine->meta_mutex);
+    engine->has_explicit_license_mask = true;
+    engine->license_mask = mask;
+  }
+  std::shared_lock emu_lock(engine->emulator_rw_mutex);
+  if (xello::runtime::Emulator* emu = ActiveEmulatorLocked(engine); emu != nullptr) {
+    if (xello::kernel::KernelState* ks = emu->kernel_state(); ks != nullptr) {
+      if (xello::kernel::xam::XamState* xam = xello::kernel::xam::FindXamState(*ks);
+          xam != nullptr) {
+        xam->content_manager().SetLicenseMask(mask);
+      }
+    }
+  }
+  return 0;
+}
+
+uint32_t xello_engine_get_license_mask(const XelloEngine* engine) {
+  if (engine == nullptr) {
+    return xello::kernel::xam::default_offline_license_mask;
+  }
+  return xello::kernel::xam::QueryLicenseMaskCVar();
 }
 
 int32_t xello_engine_read_profile_toml(const char* profiles_dir, uint32_t title_id, char* out_buf,

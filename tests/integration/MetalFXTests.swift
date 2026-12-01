@@ -293,6 +293,10 @@ nonisolated final class MetalFXTests: XCTestCase {
     scaler.inputContentWidth = 1_280
     scaler.inputContentHeight = 720
 
+    // Warm up GPU batch so Apple M6 DVFS reaches active gaming P-state before timing.
+    _ = try harness.runEncoder([srcTex, dstTex]) { cmdBuf in
+      for _ in 0..<4 { scaler.encode(commandBuffer: cmdBuf) }
+    }
     var durations: [Double] = []
     for iter in 0..<14 {
       let gpuMs = try harness.runEncoder([srcTex, dstTex]) { cmdBuf in
@@ -441,18 +445,12 @@ nonisolated final class MetalFXTests: XCTestCase {
     scaler.motionTexture = textures[2]
     scaler.reactiveMaskTexture = textures[3]
     scaler.outputTexture = textures[4]
-    scaler.inputContentWidth = 576
-    scaler.inputContentHeight = 320
-    scaler.colorContentOffsetX = 32
-    scaler.colorContentOffsetY = 16
-    scaler.depthContentOffsetX = 32
-    scaler.depthContentOffsetY = 16
-    scaler.motionContentOffsetX = 64
-    scaler.motionContentOffsetY = 32
-    scaler.reactiveMaskContentOffsetX = 32
-    scaler.reactiveMaskContentOffsetY = 16
-    scaler.outputOffsetX = 64
-    scaler.outputOffsetY = 32
+    (scaler.inputContentWidth, scaler.inputContentHeight) = (576, 320)
+    (scaler.colorContentOffsetX, scaler.colorContentOffsetY) = (32, 16)
+    (scaler.depthContentOffsetX, scaler.depthContentOffsetY) = (32, 16)
+    (scaler.motionContentOffsetX, scaler.motionContentOffsetY) = (64, 32)
+    (scaler.reactiveMaskContentOffsetX, scaler.reactiveMaskContentOffsetY) = (32, 16)
+    (scaler.outputOffsetX, scaler.outputOffsetY) = (64, 32)
     scaler.isDepthReversed = true
   }
 

@@ -6,6 +6,7 @@
 #include "xello/gpu/common/edram_math.h"
 #include "xello/gpu/common/registers.h"
 #include "xello/gpu/common/xenos.h"
+#include "xello/gpu/metal4/edram_manager.h"
 #include "xello/gpu/metal4/edram_rov.h"
 #include "xello/gpu/metal4/mesh_pipeline.h"
 #include "xello/gpu/metal4/metal4_barrier_tracker.h"
@@ -24,10 +25,12 @@
 #include <bit>
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <span>
 #include <string>
 #include <string_view>
@@ -839,6 +842,650 @@ TEST_CASE("Phase 7 Live Metal 4.1: Zero-copy UMA memexport VS 4x4 skinning, Comp
   CHECK(final_stats.tier_b_passes >= 1U);
   CHECK(final_stats.pipelines.compiled_rov_psos >= 1U);
   CHECK(final_stats.pipelines.compiled_compute_memexport_psos >= 1U);
+
+  gpu.Shutdown();
+}
+
+namespace {
+
+struct ScopedReadbackModeReset {
+  ScopedReadbackModeReset() { RegisterReadbackModeCVar(); }
+  ~ScopedReadbackModeReset() {
+    (void)xello::base::CVarRegistry::Instance().Set<std::string>(
+        "gpu.readback_mode", "auto", xello::base::CVarSource::kRuntimeOverride);
+  }
+};
+
+}  // namespace
+
+// =============================================================================
+// Sprint 1 Wave 1A — P0-8: MTLCompileOptions TowardZero + Safe Math + Invariance
+// =============================================================================
+TEST_CASE("Sprint 1 P0-8: Metal 4.1 Compile Options Enforce TowardZero, Safe Math, and Invariance",
+          "[gpu][metal4][p0][p0_8]") {
+  const Msl41CompileOptionsSummary opts = InspectMsl41CompileOptions();
+  CHECK(opts.is_metal_4_1);
+  CHECK(opts.is_math_mode_safe);
+  CHECK(opts.is_rounding_toward_zero);
+  CHECK(opts.preserve_invariance);
+
+  if (!RequireLiveMetal4Device()) {
+    return;
+  }
+
+  Metal4Context ctx;
+  REQUIRE(ctx.Initialize(nullptr));
+  PipelineCache cache;
+  REQUIRE(cache.Initialize(&ctx));
+
+  const std::string msl_src = R"MSL(
+#include <metal_stdlib>
+using namespace metal;
+
+struct P08Out {
+  float4 pos [[position, invariant]];
+  float4 col;
+};
+
+vertex P08Out p08_vs_main(uint vid [[vertex_id]]) {
+  P08Out o;
+  o.pos = float4(0.0f, 0.0f, 0.5f, 1.0f);
+  o.col = float4(static_cast<float>(vid), 1.0f, 0.0f, 1.0f);
+  return o;
+}
+)MSL";
+
+  const Msl4CompileReport report = cache.CompileMsl4Source(msl_src, "p08_vs_main");
+  CHECK(report.ok);
+  CHECK(report.error_message.empty());
+
+  cache.Shutdown();
+  ctx.Shutdown();
+}
+
+// =============================================================================
+// Sprint 1 Wave 1A — P0-7: Tier-A PA_SU_POLY_OFFSET Depth Bias Parity
+// =============================================================================
+TEST_CASE("Sprint 1 P0-7: Tier-A PA_SU_POLY_OFFSET Depth Bias Math and Live Metal 4.1 Decal Pass",
+          "[gpu][metal4][p0][p0_7]") {
+  // --- Pure headless math verification ---
+  {
+    RegisterFile regs;
+    regs.Reset();
+
+    // Default disabled state.
+    const TierADepthBiasParams disabled = ComputeTierADepthBias(regs);
+    CHECK_FALSE(disabled.enabled);
+    CHECK(disabled.depth_bias == 0.0F);
+    CHECK(disabled.slope_scale == 0.0F);
+    CHECK(disabled.clamp == 0.0F);
+
+    // Front polygon offset enabled with D24S8 (24-bit UNORM -> 2^24 scale, 1/16 slope scale).
+    PaSuScModeCntl mode{};
+    mode.set_poly_offset_front_enable(true);
+    mode.set_cull_mode(CullMode::kBack);
+    regs.Write(Register::kPaSuScModeCntl, mode.raw);
+
+    RbDepthInfo d24{};
+    d24.set_depth_format(DepthRenderTargetFormat::kD24S8);
+    regs.Write(Register::kRbDepthInfo, d24.raw);
+
+    regs.WriteFloat(k_reg_pa_su_poly_offset_front_scale, 32.0F);
+    regs.WriteFloat(k_reg_pa_su_poly_offset_front_offset, 2.0F / 16777216.0F);
+
+    const TierADepthBiasParams front_d24 = ComputeTierADepthBias(regs);
+    CHECK(front_d24.enabled);
+    CHECK(front_d24.slope_scale == Approx(2.0F).margin(1e-6F));
+    CHECK(front_d24.depth_bias == Approx(2.0F).margin(1e-5F));
+    CHECK(front_d24.clamp == 0.0F);
+
+    // Switch to D24FS8 (20e4 float depth -> 2^23 scale onto Depth32Float_Stencil8 mantissa).
+    RbDepthInfo d24f{};
+    d24f.set_depth_format(DepthRenderTargetFormat::kD24FS8);
+    regs.Write(Register::kRbDepthInfo, d24f.raw);
+    regs.WriteFloat(k_reg_pa_su_poly_offset_front_offset, -3.0F / 8388608.0F);
+
+    const TierADepthBiasParams front_20e4 = ComputeTierADepthBias(regs);
+    CHECK(front_20e4.enabled);
+    CHECK(front_20e4.depth_bias == Approx(-3.0F).margin(1e-5F));
+    CHECK(front_20e4.slope_scale == Approx(2.0F).margin(1e-6F));
+
+    // Back-face selection when culling front faces (both front & back enabled).
+    mode.set_poly_offset_back_enable(true);
+    mode.set_cull_mode(CullMode::kFront);
+    regs.Write(Register::kPaSuScModeCntl, mode.raw);
+    regs.WriteFloat(k_reg_pa_su_poly_offset_back_scale, -16.0F);
+    regs.WriteFloat(k_reg_pa_su_poly_offset_back_offset, 4.0F / 8388608.0F);
+
+    const TierADepthBiasParams back_selected = ComputeTierADepthBias(regs);
+    CHECK(back_selected.enabled);
+    CHECK(back_selected.slope_scale == Approx(-1.0F).margin(1e-6F));
+    CHECK(back_selected.depth_bias == Approx(4.0F).margin(1e-5F));
+
+    // Back-only enabled with CullMode::kNone selects back params.
+    mode.set_poly_offset_front_enable(false);
+    mode.set_poly_offset_back_enable(true);
+    mode.set_cull_mode(CullMode::kNone);
+    regs.Write(Register::kPaSuScModeCntl, mode.raw);
+    const TierADepthBiasParams back_only = ComputeTierADepthBias(regs);
+    CHECK(back_only.enabled);
+    CHECK(back_only.slope_scale == Approx(-1.0F).margin(1e-6F));
+
+    // CullMode::kFrontAndBack disables bias cleanly.
+    mode.set_cull_mode(CullMode::kFrontAndBack);
+    regs.Write(Register::kPaSuScModeCntl, mode.raw);
+    CHECK_FALSE(ComputeTierADepthBias(regs).enabled);
+
+    // Non-finite inputs sanitize to 0.0F without NaN propagation.
+    mode.set_poly_offset_front_enable(true);
+    mode.set_cull_mode(CullMode::kNone);
+    regs.Write(Register::kPaSuScModeCntl, mode.raw);
+    regs.WriteFloat(k_reg_pa_su_poly_offset_front_scale, std::numeric_limits<float>::quiet_NaN());
+    regs.WriteFloat(k_reg_pa_su_poly_offset_front_offset, std::numeric_limits<float>::infinity());
+    const TierADepthBiasParams sanitized = ComputeTierADepthBias(regs);
+    CHECK(sanitized.enabled);
+    CHECK(sanitized.slope_scale == 0.0F);
+    CHECK(sanitized.depth_bias == 0.0F);
+  }
+
+  // --- Live Metal 4.1 coplanar decal draw verification ---
+  if (!RequireLiveMetal4Device()) {
+    return;
+  }
+
+  ScopedEdramModeReset mode_guard;
+  xello::memory::Memory memory;
+  REQUIRE(memory.Initialize());
+
+  Metal4GraphicsConfig cfg{};
+  cfg.default_width = 64U;
+  cfg.default_height = 64U;
+  cfg.enable_vblank_thread = false;
+  cfg.start_command_processor_thread = false;
+  cfg.enable_mmio_hooks = false;
+  cfg.enable_readback_capture = true;
+  cfg.enable_tier_b_rov = false;  // Keep strictly on Tier-A for P0-7 hardware setDepthBias test.
+
+  Metal4GraphicsSystem gpu(cfg);
+  REQUIRE(gpu.Initialize(&memory));
+
+  RegisterFile& regs = gpu.command_processor()->register_file();
+  gpu.OnShaderLoad(ShaderType::kVertex, 0x00106000U, BuildSimplePosColorVsUcode());
+  gpu.OnShaderLoad(ShaderType::kPixel, 0x00107000U, BuildPassThroughPsUcode());
+
+  constexpr std::uint32_t k_base_vb_phys = 0x00480000U;
+  constexpr std::uint32_t k_decal_vb_phys = 0x00481000U;
+
+  // Base red triangle at Z = 0.5F.
+  WriteBeFloat4ToPhysical(memory, k_base_vb_phys + 0U, {-1.0F, -1.0F, 0.5F, 1.0F});
+  WriteBeFloat4ToPhysical(memory, k_base_vb_phys + 16U, {1.0F, 0.0F, 0.0F, 1.0F});
+  WriteBeFloat4ToPhysical(memory, k_base_vb_phys + 32U, {3.0F, -1.0F, 0.5F, 1.0F});
+  WriteBeFloat4ToPhysical(memory, k_base_vb_phys + 48U, {1.0F, 0.0F, 0.0F, 1.0F});
+  WriteBeFloat4ToPhysical(memory, k_base_vb_phys + 64U, {-1.0F, 3.0F, 0.5F, 1.0F});
+  WriteBeFloat4ToPhysical(memory, k_base_vb_phys + 80U, {1.0F, 0.0F, 0.0F, 1.0F});
+
+  // Coplanar green decal triangle at exact same Z = 0.5F.
+  WriteBeFloat4ToPhysical(memory, k_decal_vb_phys + 0U, {-1.0F, -1.0F, 0.5F, 1.0F});
+  WriteBeFloat4ToPhysical(memory, k_decal_vb_phys + 16U, {0.0F, 1.0F, 0.0F, 1.0F});
+  WriteBeFloat4ToPhysical(memory, k_decal_vb_phys + 32U, {3.0F, -1.0F, 0.5F, 1.0F});
+  WriteBeFloat4ToPhysical(memory, k_decal_vb_phys + 48U, {0.0F, 1.0F, 0.0F, 1.0F});
+  WriteBeFloat4ToPhysical(memory, k_decal_vb_phys + 64U, {-1.0F, 3.0F, 0.5F, 1.0F});
+  WriteBeFloat4ToPhysical(memory, k_decal_vb_phys + 80U, {0.0F, 1.0F, 0.0F, 1.0F});
+
+  RbModeControl mc{};
+  mc.set_edram_mode(EdramMode::kColorDepth);
+  regs.Write(Register::kRbModeControl, mc.raw);
+
+  RbColorInfo ci{};
+  ci.set_color_base(0U);
+  ci.set_color_format(ColorRenderTargetFormat::k_8_8_8_8);
+  regs.Write(Register::kRbColorInfo, ci.raw);
+
+  RbDepthInfo di{};
+  di.set_depth_base(1024U);
+  di.set_depth_format(DepthRenderTargetFormat::kD24FS8);
+  regs.Write(Register::kRbDepthInfo, di.raw);
+
+  // Draw 1: Base red surface at Z = 0.5 with standard Z-test (kLessEqual) and bias disabled.
+  RbDepthControl dc{};
+  dc.set_z_enable(true);
+  dc.set_z_write_enable(true);
+  dc.set_z_func(CompareFunction::kLessEqual);
+  regs.Write(Register::kRbDepthControl, dc.raw);
+  ConfigureVfc0(regs, k_base_vb_phys, 24U, Endian::k8in32);
+
+  DrawCallInfo draw{};
+  draw.primitive_type = PrimitiveType::kTriangleList;
+  draw.index_source = IndexSource::kAutoIndex;
+  draw.index_count = 3U;
+  gpu.OnDraw(draw);
+
+  // Draw 2: Coplanar green decal at exact Z = 0.5 with STRICT kLess Z-test + negative depth bias.
+  // Without setDepthBias, Z = 0.5 < 0.5 would FAIL and pixels would remain red!
+  dc.set_z_func(CompareFunction::kLess);
+  dc.set_z_write_enable(false);
+  regs.Write(Register::kRbDepthControl, dc.raw);
+
+  PaSuScModeCntl decal_mode{};
+  decal_mode.set_poly_offset_front_enable(true);
+  decal_mode.set_cull_mode(CullMode::kNone);
+  regs.Write(Register::kPaSuScModeCntl, decal_mode.raw);
+  regs.WriteFloat(k_reg_pa_su_poly_offset_front_scale, 0.0F);
+  regs.WriteFloat(k_reg_pa_su_poly_offset_front_offset, -16.0F / 8388608.0F);
+  ConfigureVfc0(regs, k_decal_vb_phys, 24U, Endian::k8in32);
+  gpu.OnDraw(draw);
+
+  gpu.OnSwap(0U, 64U, 64U);
+
+  std::vector<std::uint8_t> rgba;
+  std::uint32_t out_w = 0U;
+  std::uint32_t out_h = 0U;
+  REQUIRE(gpu.ReadbackLastFrameRGBA8(&rgba, &out_w, &out_h));
+  REQUIRE(out_w == 64U);
+  REQUIRE(out_h == 64U);
+  const std::size_t center_off = (32U * 64U + 32U) * 4U;
+  CHECK(rgba[center_off + 0U] <= 5U);
+  CHECK(rgba[center_off + 1U] >= 250U);
+  CHECK(rgba[center_off + 2U] <= 5U);
+  CHECK(gpu.Stats().edram.depth_bias_applications >= 2U);
+
+  gpu.Shutdown();
+}
+
+// =============================================================================
+// Sprint 1 Wave 1A — P0-6: 3-Mode Zero-Copy UMA gpu.readback_mode
+// =============================================================================
+TEST_CASE("Sprint 1 P0-6: Zero-Copy UMA gpu.readback_mode (none / fast / full / auto)",
+          "[gpu][metal4][p0][p0_6]") {
+  ScopedReadbackModeReset rb_guard;
+
+  // --- CVar parsing & TitleID auto-selection ---
+  CHECK(GetConfiguredReadbackMode() == ReadbackMode::kAuto);
+  CHECK(ParseReadbackMode("none") == ReadbackMode::kNone);
+  CHECK(ParseReadbackMode(" NONE ") == ReadbackMode::kNone);
+  CHECK(ParseReadbackMode("off") == ReadbackMode::kNone);
+  CHECK(ParseReadbackMode("fast") == ReadbackMode::kFast);
+  CHECK(ParseReadbackMode("async") == ReadbackMode::kFast);
+  CHECK(ParseReadbackMode("full") == ReadbackMode::kFull);
+  CHECK(ParseReadbackMode("exact") == ReadbackMode::kFull);
+  CHECK(ParseReadbackMode("sync") == ReadbackMode::kFull);
+  CHECK(ParseReadbackMode("auto") == ReadbackMode::kAuto);
+  CHECK(ParseReadbackMode("unknown_val") == ReadbackMode::kAuto);
+  CHECK(ReadbackModeName(ReadbackMode::kAuto) == "auto");
+  CHECK(ReadbackModeName(ReadbackMode::kNone) == "none");
+  CHECK(ReadbackModeName(ReadbackMode::kFast) == "fast");
+  CHECK(ReadbackModeName(ReadbackMode::kFull) == "full");
+
+  // Auto-resolution: Forza 4 / RE5 / Halo 4 -> kFull; generic titles -> kFast.
+  CHECK(ResolveEffectiveReadbackMode(ReadbackMode::kAuto, 0x4D530910U) == ReadbackMode::kFull);
+  CHECK(ResolveEffectiveReadbackMode(ReadbackMode::kAuto, 0x434307D4U) == ReadbackMode::kFull);
+  CHECK(ResolveEffectiveReadbackMode(ReadbackMode::kAuto, 0x4D530919U) == ReadbackMode::kFull);
+  CHECK(ResolveEffectiveReadbackMode(ReadbackMode::kAuto, 0x584107D1U) == ReadbackMode::kFast);
+  CHECK(ResolveEffectiveReadbackMode(ReadbackMode::kNone, 0x4D530910U) == ReadbackMode::kNone);
+  CHECK(ResolveEffectiveReadbackMode(ReadbackMode::kFast, 0x4D530910U) == ReadbackMode::kFast);
+  CHECK(ResolveEffectiveReadbackMode(ReadbackMode::kFull, 0x00000000U) == ReadbackMode::kFull);
+
+  REQUIRE(xello::base::CVarRegistry::Instance().Set<std::string>(
+      "gpu.readback_mode", "full", xello::base::CVarSource::kRuntimeOverride));
+  CHECK(GetConfiguredReadbackMode() == ReadbackMode::kFull);
+  REQUIRE(xello::base::CVarRegistry::Instance().Set<std::string>(
+      "gpu.readback_mode", "auto", xello::base::CVarSource::kRuntimeOverride));
+
+  if (!RequireLiveMetal4Device()) {
+    return;
+  }
+
+  ScopedEdramModeReset mode_guard;
+  xello::memory::Memory memory;
+  REQUIRE(memory.Initialize());
+
+  constexpr std::uint32_t k_w = 64U;
+  constexpr std::uint32_t k_h = 64U;
+  constexpr std::uint32_t k_vb_phys = 0x00490000U;
+  constexpr std::uint32_t k_resolve_phys = 0x00500000U;
+
+  // Solid blue-cyan fullscreen triangle: RGBA = (0, 64, 255, 255).
+  WriteBeFloat4ToPhysical(memory, k_vb_phys + 0U, {-1.0F, -1.0F, 0.5F, 1.0F});
+  WriteBeFloat4ToPhysical(memory, k_vb_phys + 16U, {0.0F, 64.0F / 255.0F, 1.0F, 1.0F});
+  WriteBeFloat4ToPhysical(memory, k_vb_phys + 32U, {3.0F, -1.0F, 0.5F, 1.0F});
+  WriteBeFloat4ToPhysical(memory, k_vb_phys + 48U, {0.0F, 64.0F / 255.0F, 1.0F, 1.0F});
+  WriteBeFloat4ToPhysical(memory, k_vb_phys + 64U, {-1.0F, 3.0F, 0.5F, 1.0F});
+  WriteBeFloat4ToPhysical(memory, k_vb_phys + 80U, {0.0F, 64.0F / 255.0F, 1.0F, 1.0F});
+
+  Metal4GraphicsConfig cfg{};
+  cfg.default_width = k_w;
+  cfg.default_height = k_h;
+  cfg.enable_vblank_thread = false;
+  cfg.start_command_processor_thread = false;
+  cfg.enable_mmio_hooks = false;
+  cfg.enable_readback_capture = true;
+  cfg.enable_tier_b_rov = true;
+
+  Metal4GraphicsSystem gpu(cfg);
+  REQUIRE(gpu.Initialize(&memory));
+
+  RegisterFile& regs = gpu.command_processor()->register_file();
+  gpu.OnShaderLoad(ShaderType::kVertex, 0x00108000U, BuildSimplePosColorVsUcode());
+  gpu.OnShaderLoad(ShaderType::kPixel, 0x00109000U, BuildPassThroughPsUcode());
+  ConfigureVfc0(regs, k_vb_phys, 24U, Endian::k8in32);
+
+  RbModeControl mc{};
+  mc.set_edram_mode(EdramMode::kColorDepth);
+  regs.Write(Register::kRbModeControl, mc.raw);
+
+  RbColorInfo ci{};
+  ci.set_color_base(0U);
+  ci.set_color_format(ColorRenderTargetFormat::k_8_8_8_8);
+  regs.Write(Register::kRbColorInfo, ci.raw);
+
+  auto make_resolve = [&]() {
+    ResolveInfo r{};
+    r.copy_control.set_copy_src_select(0U);
+    r.copy_control.set_copy_command(CopyCommand::kRaw);
+    r.copy_dest_base_phys = k_resolve_phys;
+    r.copy_dest_pitch.set_copy_dest_pitch(k_w);
+    r.copy_dest_pitch.set_copy_dest_height(k_h);
+    r.copy_dest_info.set_copy_dest_format(ColorFormat::k_8_8_8_8);
+    r.copy_dest_info.set_copy_dest_endian(Endian::kNone);
+    r.copy_dest_info.set_copy_dest_array(0U);
+    r.surface_info.set_surface_pitch(k_w);
+    r.surface_info.set_msaa_samples(MsaaSamples::k1X);
+    r.source_color_info = ci;
+    r.window_scissor = ScissorRect{.left = 0U, .top = 0U, .right = k_w, .bottom = k_h};
+    return r;
+  };
+
+  auto fill_sentinel = [&](std::uint32_t sentinel) {
+    auto* dst = reinterpret_cast<std::uint32_t*>(memory.TranslatePhysical(k_resolve_phys));
+    for (std::uint32_t i = 0U; i < k_w * k_h; ++i) {
+      dst[i] = sentinel;
+    }
+  };
+
+  auto read_pixel_center = [&]() {
+    const auto* dst = memory.TranslatePhysical(k_resolve_phys);
+    std::uint32_t word = 0U;
+    std::memcpy(&word, dst + ((32U * k_w + 32U) * 4U), sizeof(word));
+    return word;
+  };
+
+  DrawCallInfo draw{};
+  draw.primitive_type = PrimitiveType::kTriangleList;
+  draw.index_source = IndexSource::kAutoIndex;
+  draw.index_count = 3U;
+
+  // --- Mode 1: kNone skips guest RAM resolve write ---
+  gpu.SetReadbackMode(ReadbackMode::kNone);
+  CHECK(gpu.GetEffectiveReadbackMode() == ReadbackMode::kNone);
+  fill_sentinel(0xDEADBEEFU);
+  gpu.OnDraw(draw);
+  gpu.OnResolve(make_resolve());
+  gpu.OnFlushPendingWork();
+  CHECK(read_pixel_center() == 0xDEADBEEFU);
+  CHECK(gpu.Stats().readback_skipped_resolves == 1U);
+
+  // --- Mode 2: kFull awaits MTLSharedEvent immediately (zero extra flush needed!) ---
+  gpu.SetReadbackMode(ReadbackMode::kFull);
+  CHECK(gpu.GetEffectiveReadbackMode() == ReadbackMode::kFull);
+  fill_sentinel(0xCAFEBABEU);
+  gpu.OnDraw(draw);
+  gpu.OnResolve(make_resolve());
+  // Immediately observe GPU-resolved pixels in zero-copy shared guestRAMBuffer without flushing!
+  const std::uint32_t full_px = read_pixel_center();
+  CHECK((full_px & 0xFFU) <= 2U);
+  CHECK(((full_px >> 8U) & 0xFFU) >= 62U);
+  CHECK(((full_px >> 8U) & 0xFFU) <= 66U);
+  CHECK(((full_px >> 16U) & 0xFFU) >= 253U);
+  CHECK(((full_px >> 24U) & 0xFFU) == 255U);
+  CHECK(gpu.Stats().readback_full_resolves == 1U);
+
+  // --- Mode 3: kFast resolves zero-copy asynchronously with ZERO CPU stall ---
+  gpu.SetReadbackMode(ReadbackMode::kFast);
+  CHECK(gpu.GetEffectiveReadbackMode() == ReadbackMode::kFast);
+  fill_sentinel(0x11223344U);
+  gpu.OnDraw(draw);
+  gpu.OnResolve(make_resolve());
+  // Frame remains active (not force-flushed/stalled) on kFast!
+  CHECK(gpu.context()->IsFrameActive());
+  CHECK(gpu.Stats().readback_fast_resolves == 1U);
+  // Once frame commits & retires, guest RAM holds exact resolved pixels.
+  gpu.OnFlushPendingWork();
+  const std::uint32_t fast_px = read_pixel_center();
+  CHECK((fast_px & 0xFFU) <= 2U);
+  CHECK(((fast_px >> 8U) & 0xFFU) >= 62U);
+  CHECK(((fast_px >> 8U) & 0xFFU) <= 66U);
+  CHECK(((fast_px >> 16U) & 0xFFU) >= 253U);
+  CHECK(((fast_px >> 24U) & 0xFFU) == 255U);
+  CHECK(gpu.Stats().effective_readback_mode == ReadbackMode::kFast);
+
+  gpu.Shutdown();
+}
+
+// =============================================================================
+// Sprint 1 Wave 1A — P0-3: Live Tier-B ROV Escalation Dispatch & Sync
+// =============================================================================
+TEST_CASE("Sprint 1 P0-3: Live Tier-B ROV Escalation, Materialization, Depth Swap & De-Escalation",
+          "[gpu][metal4][p0][p0_3]") {
+  if (!RequireLiveMetal4Device()) {
+    SKIP("Metal GPU device unavailable in sandboxed environment.");
+  }
+
+  ScopedEdramModeReset mode_guard;
+  xello::memory::Memory memory;
+  REQUIRE(memory.Initialize());
+
+  constexpr std::uint32_t k_w =
+      80U;  // Exactly 1 eDRAM tile wide (80x16) for clean column-swap check
+  constexpr std::uint32_t k_h = 32U;
+
+  Metal4GraphicsConfig cfg{};
+  cfg.default_width = k_w;
+  cfg.default_height = k_h;
+  cfg.enable_vblank_thread = false;
+  cfg.start_command_processor_thread = false;
+  cfg.enable_mmio_hooks = false;
+  cfg.enable_readback_capture = true;
+  cfg.enable_tier_b_rov = true;
+  cfg.edram_rov_config.enable_cpu_readback = true;
+
+  Metal4GraphicsSystem gpu(cfg);
+  REQUIRE(gpu.Initialize(&memory));
+  REQUIRE(gpu.edram_manager()->rov_engine() == gpu.edram_rov_engine());
+
+  // --- Subtest A: Live Tier-A -> Tier-B Materialization (Color + Swapped Depth) & De-Escalation
+  // ---
+  {
+    REQUIRE(gpu.context()->BeginFrame());
+    gpu.barrier_tracker()->BeginCommandBuffer();
+
+    // Pass 1 (Tier-A Native TBDR): clear color tile 0 to (51, 153, 204, 255) and depth tile 64 to
+    // D24S8 depth=0.25F, stencil=0x5AU.
+    EdramRenderPassRequest pass1_req{};
+    pass1_req.width = k_w;
+    pass1_req.height = k_h;
+    pass1_req.msaa_samples = MsaaSamples::k1X;
+    pass1_req.transient_color = false;
+    pass1_req.transient_depth = false;
+    pass1_req.enable_depth_stencil = true;
+    pass1_req.clear_color[0] = true;
+    pass1_req.clear_color_values[0] = {51.0F / 255.0F, 153.0F / 255.0F, 204.0F / 255.0F, 1.0F};
+    pass1_req.clear_depth = true;
+    pass1_req.clear_depth_value = 0.25F;
+    pass1_req.clear_stencil = true;
+    pass1_req.clear_stencil_value = 0x5AU;
+    pass1_req.pass_desc.color_targets[0] = EdramSurfaceDesc{
+        .active = true,
+        .is_depth = false,
+        .cleared_before_load = true,
+        .edram_base = 0U,
+        .pitch_pixels = k_w,
+        .height_pixels = k_h,
+        .msaa_samples = MsaaSamples::k1X,
+        .color_format = ColorRenderTargetFormat::k_8_8_8_8,
+    };
+    pass1_req.pass_desc.depth_target = EdramSurfaceDesc{
+        .active = true,
+        .is_depth = true,
+        .cleared_before_load = true,
+        .edram_base = 64U,
+        .pitch_pixels = k_w,
+        .height_pixels = k_h,
+        .msaa_samples = MsaaSamples::k1X,
+        .depth_format = DepthRenderTargetFormat::kD24S8,
+    };
+
+    EdramActivePassInfo pass1_info{};
+    REQUIRE(gpu.edram_manager()->PrepareRenderPass(pass1_req, &pass1_info));
+    CHECK(pass1_info.executed_tier == EdramTier::kTierA_NativeTBDR);
+
+    // Execute Pass 1 render encoder so the clear actually lands in Tier-A textures.
+    // (End it immediately before Pass 2 escalation.)
+    gpu.OnFlushPendingWork();
+
+    // Actually render a Tier-A draw via OnDraw so Pass 1 executes cleanly on the GPU, then alias!
+    gpu.NotifyEdramFullClear();
+    RegisterFile& regs = gpu.command_processor()->register_file();
+    gpu.OnShaderLoad(ShaderType::kVertex, 0x0010A000U, BuildSimplePosColorVsUcode());
+    gpu.OnShaderLoad(ShaderType::kPixel, 0x0010B000U, BuildPassThroughPsUcode());
+
+    constexpr std::uint32_t k_p03_vb_phys = 0x004A0000U;
+    WriteBeFloat4ToPhysical(memory, k_p03_vb_phys + 0U, {-1.0F, -1.0F, 0.25F, 1.0F});
+    WriteBeFloat4ToPhysical(memory, k_p03_vb_phys + 16U,
+                            {51.0F / 255.0F, 153.0F / 255.0F, 204.0F / 255.0F, 1.0F});
+    WriteBeFloat4ToPhysical(memory, k_p03_vb_phys + 32U, {3.0F, -1.0F, 0.25F, 1.0F});
+    WriteBeFloat4ToPhysical(memory, k_p03_vb_phys + 48U,
+                            {51.0F / 255.0F, 153.0F / 255.0F, 204.0F / 255.0F, 1.0F});
+    WriteBeFloat4ToPhysical(memory, k_p03_vb_phys + 64U, {-1.0F, 3.0F, 0.25F, 1.0F});
+    WriteBeFloat4ToPhysical(memory, k_p03_vb_phys + 80U,
+                            {51.0F / 255.0F, 153.0F / 255.0F, 204.0F / 255.0F, 1.0F});
+    ConfigureVfc0(regs, k_p03_vb_phys, 24U, Endian::k8in32);
+
+    RbModeControl mc{};
+    mc.set_edram_mode(EdramMode::kColorDepth);
+    regs.Write(Register::kRbModeControl, mc.raw);
+
+    RbColorInfo ci{};
+    ci.set_color_base(0U);
+    ci.set_color_format(ColorRenderTargetFormat::k_8_8_8_8);
+    regs.Write(Register::kRbColorInfo, ci.raw);
+
+    RbDepthInfo di{};
+    di.set_depth_base(64U);
+    di.set_depth_format(DepthRenderTargetFormat::kD24S8);
+    regs.Write(Register::kRbDepthInfo, di.raw);
+
+    RbDepthControl dc{};
+    dc.set_z_enable(true);
+    dc.set_z_write_enable(true);
+    dc.set_z_func(CompareFunction::kAlways);
+    regs.Write(Register::kRbDepthControl, dc.raw);
+
+    RbDepthClearValue dcv{};
+    dcv.set_depth_clear(0xFFFFFFU);
+    dcv.set_stencil_clear(0x5AU);
+    regs.Write(Register::kRbDepthClearValue, dcv.raw);
+
+    DrawCallInfo draw{};
+    draw.primitive_type = PrimitiveType::kTriangleList;
+    draw.index_source = IndexSource::kAutoIndex;
+    draw.index_count = 3U;
+    gpu.OnDraw(draw);
+
+    // Mid-frame live aliasing: bind color at depth's tile 64 and depth at color's tile 0!
+    // Under gpu.edram_mode="auto", Metal4GraphicsSystem closes Tier-A, escalates LIVE to Tier-B
+    // ROV, materializes Tier-A color & depth into the 10 MiB raw eDRAM buffer with explicit
+    // MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias barriers, and executes the
+    // ROV shader!
+    RbColorInfo alias_ci{};
+    alias_ci.set_color_base(64U);
+    alias_ci.set_color_format(ColorRenderTargetFormat::k_8_8_8_8);
+    regs.Write(Register::kRbColorInfo, alias_ci.raw);
+
+    RbDepthInfo alias_di{};
+    alias_di.set_depth_base(0U);
+    alias_di.set_depth_format(DepthRenderTargetFormat::kD24S8);
+    regs.Write(Register::kRbDepthInfo, alias_di.raw);
+
+    // Disable depth write on Pass 2 so we can inspect the materialized Tier-A color bytes at tile 0
+    // AND verify the Tier-B ROV write at tile 64!
+    dc.set_z_enable(false);
+    dc.set_z_write_enable(false);
+    regs.Write(Register::kRbDepthControl, dc.raw);
+
+    // Restrict Pass 2 ROV green write to columns [0..39] (x < 40) so column 50 (hardware-swapped
+    // depth for pixel (10, 4) from Pass 1!) remains untouched for exact column-swap verification!
+    PaScScissorCoord sc_tl{};
+    sc_tl.set_x(0U);
+    sc_tl.set_y(0U);
+    PaScScissorCoord sc_br{};
+    sc_br.set_x(40U);
+    sc_br.set_y(k_h);
+    regs.Write(Register::kPaScWindowScissorTl, sc_tl.raw);
+    regs.Write(Register::kPaScWindowScissorBr, sc_br.raw);
+
+    // Draw a solid green quad into aliased color tile 64 via Tier-B ROV.
+    constexpr std::uint32_t k_p03_vb2_phys = 0x004A1000U;
+    WriteBeFloat4ToPhysical(memory, k_p03_vb2_phys + 0U, {-1.0F, -1.0F, 0.5F, 1.0F});
+    WriteBeFloat4ToPhysical(memory, k_p03_vb2_phys + 16U, {0.0F, 1.0F, 0.0F, 1.0F});
+    WriteBeFloat4ToPhysical(memory, k_p03_vb2_phys + 32U, {3.0F, -1.0F, 0.5F, 1.0F});
+    WriteBeFloat4ToPhysical(memory, k_p03_vb2_phys + 48U, {0.0F, 1.0F, 0.0F, 1.0F});
+    WriteBeFloat4ToPhysical(memory, k_p03_vb2_phys + 64U, {-1.0F, 3.0F, 0.5F, 1.0F});
+    WriteBeFloat4ToPhysical(memory, k_p03_vb2_phys + 80U, {0.0F, 1.0F, 0.0F, 1.0F});
+    ConfigureVfc0(regs, k_p03_vb2_phys, 24U, Endian::k8in32);
+    gpu.OnDraw(draw);
+    gpu.OnFlushPendingWork();
+
+    const Metal4GraphicsStats escalated_stats = gpu.Stats();
+    CHECK(escalated_stats.tier_a_passes >= 1U);
+    CHECK(escalated_stats.tier_b_passes >= 1U);
+    CHECK(escalated_stats.tier_escalations >= 1U);
+    CHECK(escalated_stats.edram.tier_b_passes >= 1U);
+    CHECK(escalated_stats.edram.tier_escalations >= 1U);
+    CHECK(escalated_stats.edram.tier_a_to_b_materializations >= 1U);
+    CHECK(escalated_stats.edram.tier_transition_barriers >= 1U);
+
+    // Verify Pass 1's Tier-A color pixel (10, 4) at tile 0 materialized bit-identically into the
+    // 10 MiB raw eDRAM buffer!
+    const std::uint32_t tile0_color_off =
+        EdramSampleOffsetBytes(0U, 1U, 10U, 4U, 0U, MsaaSamples::k1X, false, false);
+    const std::uint32_t mat_color = gpu.edram_rov_engine()->ReadRawEdramWord(tile0_color_off);
+    CHECK((mat_color & 0xFFU) == 51U);
+    CHECK(((mat_color >> 8U) & 0xFFU) == 153U);
+    CHECK(((mat_color >> 16U) & 0xFFU) == 204U);
+    CHECK(((mat_color >> 24U) & 0xFFU) == 255U);
+
+    // Verify Pass 1's Tier-A depth pixel (10, 4) at tile 64 materialized into 10 MiB raw eDRAM at
+    // the hardware-swapped depth column (10 + 40 = 50) with D24S8 depth ~= 0.25F and stencil 0x5A!
+    const std::uint32_t tile64_depth_off =
+        EdramSampleOffsetBytes(64U, 1U, 10U, 4U, 0U, MsaaSamples::k1X, false, /*is_depth=*/true);
+    const std::uint32_t mat_depth = gpu.edram_rov_engine()->ReadRawEdramWord(tile64_depth_off);
+    const float got_z = static_cast<float>(mat_depth >> 8U) / 16777215.0F;
+    const std::uint8_t got_stencil = static_cast<std::uint8_t>(mat_depth & 0xFFU);
+    CHECK(got_z == Approx(0.25F).margin(1e-4F));
+    CHECK(got_stencil == 0x5AU);
+
+    // Verify Pass 2's live Tier-B ROV draw wrote green (0, 255, 0, 255) into aliased tile 64!
+    const std::uint32_t tile64_color_off =
+        EdramSampleOffsetBytes(64U, 1U, 10U, 4U, 0U, MsaaSamples::k1X, false, false);
+    const std::uint32_t rov_green = gpu.edram_rov_engine()->ReadRawEdramWord(tile64_color_off);
+    CHECK((rov_green & 0xFFU) == 0U);
+    CHECK(((rov_green >> 8U) & 0xFFU) == 255U);
+    CHECK(((rov_green >> 16U) & 0xFFU) == 0U);
+    CHECK(((rov_green >> 24U) & 0xFFU) == 255U);
+
+    // --- Subtest B: Full Clear De-Escalation back to Tier-A Native TBDR ---
+    gpu.NotifyEdramFullClear();
+    ci.set_color_base(0U);
+    regs.Write(Register::kRbColorInfo, ci.raw);
+    di.set_depth_base(64U);
+    regs.Write(Register::kRbDepthInfo, di.raw);
+    gpu.OnDraw(draw);
+    gpu.OnFlushPendingWork();
+
+    const Metal4GraphicsStats deesc_stats = gpu.Stats();
+    CHECK(deesc_stats.tier_deescalations >= 1U);
+    CHECK(deesc_stats.edram.tier_deescalations >= 1U);
+  }
 
   gpu.Shutdown();
 }

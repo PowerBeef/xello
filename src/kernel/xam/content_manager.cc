@@ -7,6 +7,7 @@
 #include "xello/base/logging.h"
 #include "xello/kernel/kernel_state.h"
 #include "xello/kernel/xam.h"
+#include "xello/kernel/xfile.h"
 #include "xello/kernel/xnotify_listener.h"
 #include "xello/vfs/host_path_device.h"
 #include "xello/vfs/stfs_container_device.h"
@@ -18,11 +19,33 @@
 #include <cctype>
 #include <fstream>
 #include <iomanip>
+#include <span>
 #include <sstream>
 #include <unordered_set>
 #include <utility>
 
 namespace xello::kernel::xam {
+
+void RegisterXamLicenseMaskCVar() {
+  (void)base::CVarRegistry::Instance().Register<std::int64_t>(
+      "xam", "license_mask", -1LL,
+      "Xbox 360 XAM content license mask (-1 = 0xFFFFFFFF full license, 0 = trial).");
+}
+
+std::uint32_t QueryLicenseMaskCVar() noexcept {
+  try {
+    auto& reg = base::CVarRegistry::Instance();
+    if (!reg.Find("xam.license_mask").has_value()) {
+      RegisterXamLicenseMaskCVar();
+    }
+    if (const auto val = reg.Get<std::int64_t>("xam.license_mask"); val.has_value()) {
+      return static_cast<std::uint32_t>(*val);
+    }
+  } catch (...) {
+    return 0xFFFFFFFFU;
+  }
+  return 0xFFFFFFFFU;
+}
 
 namespace {
 
@@ -170,6 +193,7 @@ OptionalSystemAssetsResult MountOptionalSystemAssets(
 ContentManager::ContentManager(KernelState* kernel_state, vfs::VirtualFileSystem* vfs,
                                std::filesystem::path content_root)
     : kernel_state_(kernel_state), vfs_(vfs) {
+  RegisterXamLicenseMaskCVar();
   if (!content_root.empty()) {
     (void)SetContentRoot(std::move(content_root));
   }
@@ -187,12 +211,18 @@ void ContentManager::Shutdown() {
 
   std::unordered_map<std::string, OpenPackage> to_close;
   bool unmount_root = false;
+  bool unmount_cache = false;
+  bool unmount_scratch = false;
   {
     std::scoped_lock lock(mutex_);
     to_close = std::move(open_packages_);
     open_packages_.clear();
     unmount_root = content_root_mounted_;
     content_root_mounted_ = false;
+    unmount_cache = cache_root_mounted_;
+    cache_root_mounted_ = false;
+    unmount_scratch = scratch_root_mounted_;
+    scratch_root_mounted_ = false;
   }
 
   if (vfs_ != nullptr) {
@@ -203,6 +233,12 @@ void ContentManager::Shutdown() {
     }
     if (unmount_root) {
       (void)vfs_->UnmountDevice(content_root_device_path);
+    }
+    if (unmount_cache) {
+      (void)vfs_->UnmountDevice(vfs::kCacheDevicePath);
+    }
+    if (unmount_scratch) {
+      (void)vfs_->UnmountDevice(vfs::kScratchDevicePath);
     }
   }
 }
@@ -254,15 +290,47 @@ bool ContentManager::SetContentRoot(std::filesystem::path content_root) {
   }
 
   if (vfs_ != nullptr) {
+    const std::filesystem::path root_copy = this->content_root();
     auto host_dev = std::make_unique<vfs::HostPathDevice>(
-        content_root_device_path, this->content_root(), /*read_only=*/false);
+        content_root_device_path, root_copy, /*read_only=*/false, /*atomic_writes=*/true);
     if (vfs_->MountDevice(content_root_device_path, std::move(host_dev)) !=
         vfs::VfsStatus::kSuccess) {
       return false;
     }
     (void)vfs_->RegisterSymbolicLink("content:", content_root_device_path);
+
+    // Mount dedicated writable cache: (\Device\Harddisk0\Cache0) and scratch:
+    // (\Device\Harddisk0\SystemAuxPartition) subdirectories under content_root (never games/).
+    const std::filesystem::path cache_dir = root_copy / "cache";
+    const std::filesystem::path scratch_dir = root_copy / "scratch";
+    std::error_code dir_ec;
+    std::filesystem::create_directories(cache_dir, dir_ec);
+    bool cache_ok = false;
+    if (!dir_ec) {
+      auto cache_dev = std::make_unique<vfs::HostPathDevice>(
+          vfs::kCacheDevicePath, cache_dir, /*read_only=*/false, /*atomic_writes=*/false);
+      cache_ok = (vfs_->MountDevice(vfs::kCacheDevicePath, std::move(cache_dev)) ==
+                  vfs::VfsStatus::kSuccess);
+      (void)vfs_->RegisterSymbolicLink("cache:", vfs::kCacheDevicePath);
+      (void)vfs_->RegisterSymbolicLink("cache0:", vfs::kCacheDevicePath);
+    }
+
+    dir_ec.clear();
+    std::filesystem::create_directories(scratch_dir, dir_ec);
+    bool scratch_ok = false;
+    if (!dir_ec) {
+      auto scratch_dev = std::make_unique<vfs::HostPathDevice>(
+          vfs::kScratchDevicePath, scratch_dir, /*read_only=*/false, /*atomic_writes=*/false);
+      scratch_ok = (vfs_->MountDevice(vfs::kScratchDevicePath, std::move(scratch_dev)) ==
+                    vfs::VfsStatus::kSuccess);
+      (void)vfs_->RegisterSymbolicLink("scratch:", vfs::kScratchDevicePath);
+      (void)vfs_->RegisterSymbolicLink("aux:", vfs::kScratchDevicePath);
+    }
+
     std::scoped_lock lock(mutex_);
     content_root_mounted_ = true;
+    cache_root_mounted_ = cache_ok;
+    scratch_root_mounted_ = scratch_ok;
   }
   return true;
 }
@@ -484,12 +552,13 @@ void ContentManager::WriteMetadataSidecarLocked(std::uint64_t xuid, std::uint32_
   if (ec) {
     return;
   }
-  std::ofstream os(meta_path, std::ios::trunc);
-  if (!os) {
-    return;
-  }
-  os << FormatHex64(info.creator_xuid != 0U ? info.creator_xuid : xuid) << '\n';
-  os << (info.display_name.empty() ? info.file_name : info.display_name) << '\n';
+  std::ostringstream oss;
+  oss << FormatHex64(info.creator_xuid != 0U ? info.creator_xuid : xuid) << '\n';
+  oss << (info.display_name.empty() ? info.file_name : info.display_name) << '\n';
+  const std::string payload = oss.str();
+  (void)vfs::WriteHostFileAtomic(
+      meta_path, std::span<const std::byte>(reinterpret_cast<const std::byte*>(payload.data()),
+                                            payload.size()));
 }
 
 bool ContentManager::ReadMetadataSidecarLocked(std::uint64_t xuid, std::uint32_t title_id,
@@ -653,7 +722,8 @@ std::uint32_t ContentManager::CreateContent(std::uint32_t user_index, std::uint6
       WriteMetadataSidecarLocked(user_xuid, title_id, stored);
 
       device_to_mount = std::make_unique<vfs::HostPathDevice>(mount_path, pkg_dir,
-                                                              /*read_only=*/false);
+                                                              /*read_only=*/false,
+                                                              /*atomic_writes=*/true);
       open_record.normalized_root = norm_root;
       open_record.symlink_name = symlink_name;
       open_record.device_mount_path = mount_path;
@@ -713,9 +783,43 @@ std::uint32_t ContentManager::FlushContent(std::string_view root_name) {
   if (norm_root.empty()) {
     return x_error_invalid_parameter;
   }
-  std::scoped_lock lock(mutex_);
-  if (!open_packages_.contains(norm_root)) {
-    return x_error_invalid_handle;
+
+  std::string device_mount_path;
+  std::filesystem::path host_dir;
+  bool read_only = false;
+  {
+    std::scoped_lock lock(mutex_);
+    const auto it = open_packages_.find(norm_root);
+    if (it == open_packages_.end()) {
+      return x_error_invalid_handle;
+    }
+    device_mount_path = it->second.device_mount_path;
+    host_dir = it->second.info.host_path;
+    read_only = it->second.read_only;
+  }
+
+  if (read_only) {
+    return x_error_success;
+  }
+
+  // Atomically commit every open writable XFile belonging to this content package's device.
+  if (kernel_state_ != nullptr && vfs_ != nullptr) {
+    const vfs::VfsDevice* pkg_dev = vfs_->FindDevice(device_mount_path);
+    if (pkg_dev != nullptr) {
+      const std::vector<ObjectRef<XFile>> open_files =
+          kernel_state_->object_table().GetObjectsByType<XFile>();
+      for (const ObjectRef<XFile>& xf : open_files) {
+        if (xf && xf->is_open() && xf->entry() != nullptr && xf->entry()->device() == pkg_dev) {
+          if (xf->CommitAtomic() != x_status_success) {
+            return x_error_function_failed;
+          }
+        }
+      }
+    }
+  }
+
+  if (!host_dir.empty()) {
+    (void)vfs::FsyncHostDirectory(host_dir);
   }
   return x_error_success;
 }

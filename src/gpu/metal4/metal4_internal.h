@@ -31,6 +31,7 @@ namespace xello::gpu::metal4 {
 class EdramManager;
 class TextureCache;
 struct EdramColorResolveRequest;
+struct TierADepthBiasParams;
 
 struct Metal4Context::Impl {
   bool initialized = false;
@@ -157,6 +158,8 @@ void EmitBarrierOnEncoder(id<MTL4CommandEncoder> encoder, const BarrierRecord& r
                                                  Metal4BarrierTracker* barrier_tracker);
 void ApplyEdramDepthBounds(EdramManager& mgr, id<MTL4RenderCommandEncoder> render_enc,
                            float min_bound, float max_bound) noexcept;
+void ApplyEdramDepthBias(EdramManager& mgr, id<MTL4RenderCommandEncoder> render_enc,
+                         const TierADepthBiasParams& bias) noexcept;
 
 // Internal Obj-C++23 helpers for TextureCache (texture_cache.mm).
 struct BoundTextureHandle {

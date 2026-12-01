@@ -115,6 +115,30 @@ struct GraphicsSettingsView: View {
         .font(.caption)
         .foregroundStyle(.secondary)
       }
+
+      Section("Apple Silicon UMA GPU Readback") {
+        Picker(
+          "GPU Readback Mode",
+          selection: Binding(
+            get: { session.preferences.readbackMode },
+            set: { session.updateReadbackMode($0) }
+          )
+        ) {
+          ForEach(ReadbackMode.allCases) { mode in
+            Text(mode.displayLabel).tag(mode)
+          }
+        }
+        .accessibilityIdentifier(AccessibilityID.settingsReadbackModePicker)
+        .accessibilityValue(session.preferences.readbackMode.displayLabel)
+
+        Text(
+          "Controls GPU-to-CPU synchronization over zero-copy Apple Silicon unified memory. "
+            + "Fast resolves directly into shared guest RAM with zero CPU stall; Full waits "
+            + "immediately for CPU readback accuracy; None skips CPU sync for maximum speed."
+        )
+        .font(.caption)
+        .foregroundStyle(.secondary)
+      }
     }
     .formStyle(.grouped)
     .accessibilityIdentifier(AccessibilityID.settingsTabGraphics)

@@ -487,26 +487,27 @@ void EmitVupkpx(PpcEmitContext& ctx, const DecodedInstr& instr, bool high_half) 
   ctx.StoreVr(instr.vd, b.VecOr(b.VecOr(a, r), b.VecOr(g, blue)));
 }
 
-[[nodiscard]] hir::PackType MapD3dPackType(std::uint8_t d3d_type, std::uint8_t d3d_pack) noexcept {
-  const bool is_unsigned = (d3d_pack == 0U);
+[[nodiscard]] hir::PackType MapD3dPackType(std::uint8_t d3d_type) noexcept {
+  // Xenon VMX128 d3d_type (VD3D0, 3 bits) solely determines the packed D3D vertex format;
+  // d3d_pack (VD3D1, 2 bits) controls destination word clear vs. merge (NEVER signedness!).
   switch (d3d_type & 7U) {
     case 0U:
-      return hir::PackType::kD3dColor;
+      return hir::PackType::kD3dColor;  // D3DCOLOR: 4x unsigned 8-bit ARGB8888 (32-bit)
     case 1U:
-      return is_unsigned ? hir::PackType::kUShort2 : hir::PackType::kShort2;
+      return hir::PackType::kShort2;  // NORMSHORT2: 2x signed 16-bit (32-bit)
     case 2U:
-      return is_unsigned ? hir::PackType::kUint2101010 : hir::PackType::kSint2101010;
+      return hir::PackType::kSint2101010;  // NORMPACKED32: 3x signed 10-bit + 2-bit W (32-bit)
     case 3U:
-      return hir::PackType::kFloat16_2;
+      return hir::PackType::kFloat16_2;  // FLOAT16_2: 2x IEEE fp16 (32-bit)
     case 4U:
-      return is_unsigned ? hir::PackType::kUShort4 : hir::PackType::kShort4;
+      return hir::PackType::kShort4;  // NORMSHORT4: 4x signed 16-bit (64-bit)
     case 5U:
-      return hir::PackType::kFloat16_4;
+      return hir::PackType::kFloat16_4;  // FLOAT16_4: 4x IEEE fp16 (64-bit)
     case 6U:
-      return is_unsigned ? hir::PackType::kUShort4 : hir::PackType::kShort4;
+      return hir::PackType::kUShort4;  // NORMPACKED64 / USHORT4: 4x unsigned 16-bit (64-bit)
     case 7U:
     default:
-      return hir::PackType::kUint2101010;
+      return hir::PackType::kUint2101010;  // UINT_2_10_10_10: 3x u10 + 1x u2 (32-bit)
   }
 }
 
@@ -517,11 +518,9 @@ void EmitVupkpx(PpcEmitContext& ctx, const DecodedInstr& instr, bool high_half) 
 
 void EmitVpkd3d128(PpcEmitContext& ctx, const DecodedInstr& instr) {
   auto& b = ctx.Builder();
-  const hir::PackType pack_type = MapD3dPackType(instr.d3d_type, instr.d3d_pack);
-  hir::HIRValue* old_vd = ctx.LoadVr(instr.vd);
+  const hir::PackType pack_type = MapD3dPackType(instr.d3d_type);
   hir::HIRValue* vb = ctx.LoadVr(instr.vb);
-  hir::HIRValue* pack_rhs = (instr.d3d_pack == 1U) ? b.LoadZero(hir::TypeName::kVec128) : old_vd;
-  hir::HIRValue* packed = b.VecPack(vb, pack_rhs, pack_type);
+  hir::HIRValue* packed = b.VecPack(vb, b.LoadZero(hir::TypeName::kVec128), pack_type);
 
   const std::uint8_t rot = instr.d3d_rot & 3U;
   if (rot != 0U) {
@@ -533,8 +532,11 @@ void EmitVpkd3d128(PpcEmitContext& ctx, const DecodedInstr& instr) {
     packed = b.VecSwizzle(packed, swiz);
   }
 
-  // Insert packed slot(s) into old_vd unless d3d_pack selects full overwrite (d3d_pack == 1).
-  if (instr.d3d_pack != 1U) {
+  // Xenon d3d_pack (2 bits): 0/1 = clear untouched destination words to 0;
+  // 2/3 = merge packed slot(s) into existing vd while preserving untouched words.
+  const bool merge_vd = (instr.d3d_pack & 2U) != 0U;
+  if (merge_vd) {
+    hir::HIRValue* old_vd = ctx.LoadVr(instr.vd);
     std::array<std::uint32_t, 4> mask_words{0U, 0U, 0U, 0U};
     mask_words[(0U - rot) & 3U] = 0xFFFFFFFFU;
     if (IsD3d64BitPack(pack_type)) {
@@ -549,34 +551,7 @@ void EmitVpkd3d128(PpcEmitContext& ctx, const DecodedInstr& instr) {
 
 void EmitVupkd3d128(PpcEmitContext& ctx, const DecodedInstr& instr) {
   auto& b = ctx.Builder();
-  hir::PackType pt = hir::PackType::kD3dColor;
-  switch (instr.d3d_type & 7U) {
-    case 0U:
-      pt = hir::PackType::kD3dColor;
-      break;
-    case 1U:
-      pt = hir::PackType::kShort2;
-      break;
-    case 2U:
-      pt = hir::PackType::kSint2101010;
-      break;
-    case 3U:
-      pt = hir::PackType::kFloat16_2;
-      break;
-    case 4U:
-      pt = hir::PackType::kShort4;
-      break;
-    case 5U:
-      pt = hir::PackType::kFloat16_4;
-      break;
-    case 6U:
-      pt = hir::PackType::kUShort4;
-      break;
-    case 7U:
-    default:
-      pt = hir::PackType::kUint2101010;
-      break;
-  }
+  const hir::PackType pt = MapD3dPackType(instr.d3d_type);
   ctx.StoreVr(instr.vd, b.VecUnpack(ctx.LoadVr(instr.vb), pt));
 }
 

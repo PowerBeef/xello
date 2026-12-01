@@ -38,6 +38,25 @@ extension EmulatorSession {
     refreshTelemetry()
   }
 
+  func updateReadbackMode(_ mode: ReadbackMode) {
+    preferences.readbackMode = mode
+    _ = engine?.setReadbackMode(mode)
+    refreshTelemetry()
+  }
+
+  func updateLicenseMask(_ option: LicenseMaskOption) {
+    preferences.licenseMask = option
+    _ = engine?.setLicenseMask(option.rawValue)
+    refreshTelemetry()
+  }
+
+  @concurrent
+  nonisolated static func discoverExecutables(
+    at containerPath: String
+  ) async -> [PackageExecutableEntry] {
+    XelloEngineHandle.inspectPackageExecutables(at: containerPath)
+  }
+
   func updateResolutionScale(_ scale: ResolutionScaleOption) {
     preferences.resolutionScale = scale
   }

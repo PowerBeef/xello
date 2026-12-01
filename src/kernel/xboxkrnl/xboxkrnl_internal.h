@@ -66,6 +66,14 @@ struct XmaContextRecord {
   std::uint8_t loop_subframe_skip = 0U;
 };
 
+struct FallbackXenosMmioRegs {
+  std::array<std::atomic<std::uint32_t>, 0x20000U / 4U> words{};
+};
+
+struct FallbackXmaMmioRegs {
+  std::array<std::atomic<std::uint32_t>, 0x10000U / 4U> words{};
+};
+
 // Exported kernel variable guest addresses allocated inside KernelState's TLSF heap.
 struct ExportedKernelVariables {
   std::uint32_t xbox_krnl_version = 0U;
@@ -125,6 +133,8 @@ struct XboxkrnlState {
   std::uint32_t vblank_callback_routine = 0U;
   std::uint32_t vblank_callback_user_data = 0U;
   std::vector<std::uint32_t> graphics_notifications;
+  bool fallback_xenos_mmio_registered = false;
+  std::shared_ptr<FallbackXenosMmioRegs> fallback_xenos_mmio_regs;
 
   // Audio & XMA state.
   std::mutex audio_mutex;
@@ -137,6 +147,8 @@ struct XboxkrnlState {
   std::uint16_t audio_ducker_hold_time_ms = 100U;
   std::array<XmaContextRecord, xma_context_count> xma_contexts{};
   std::unordered_map<std::uint32_t, std::uint32_t> xma_ptr_to_index;
+  bool fallback_xma_mmio_registered = false;
+  std::shared_ptr<FallbackXmaMmioRegs> fallback_xma_mmio_regs;
 
   // IO completion packet queues keyed by event handle (pure POD, no ObjectRef retained).
   struct IoCompletionPacket {
@@ -184,5 +196,7 @@ struct XboxkrnlState {
                                             std::uint32_t first_vararg_index);
 void WriteGuestIoStatus(memory::Memory& mem, std::uint32_t io_status_ptr, std::uint32_t status,
                         std::uint32_t information);
+void UnregisterFallbackXenosMmio(KernelState& ks, const std::shared_ptr<XboxkrnlState>& state);
+void UnregisterFallbackXmaMmio(KernelState& ks, const std::shared_ptr<XboxkrnlState>& state);
 
 }  // namespace xello::kernel::xboxkrnl

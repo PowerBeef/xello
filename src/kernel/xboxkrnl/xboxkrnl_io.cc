@@ -16,6 +16,7 @@
 #include "xboxkrnl_internal.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
@@ -123,8 +124,19 @@ class DirectoryVfsFile final : public vfs::VfsFile {
   return vfs::VfsFileAccess::kReadOnly;
 }
 
+void ResetAsyncIoEvent(KernelState& ks, std::uint32_t event_handle) {
+  if (event_handle != 0U && event_handle != x_invalid_handle_value) {
+    if (ObjectRef<XEvent> ev = ks.object_table().LookupObject<XEvent>(event_handle); ev) {
+      (void)ev->Reset();
+    }
+  }
+}
+
 void CompleteAsyncIo(KernelState& ks, std::uint32_t event_handle, std::uint32_t apc_routine,
                      std::uint32_t apc_context, std::uint32_t io_status_ptr) {
+  // Release fence guarantees guest data buffer + IO_STATUS_BLOCK stores are globally visible
+  // before the completion event is signaled or user APC is queued (Xbox 360 async I/O contract).
+  std::atomic_thread_fence(std::memory_order_release);
   if (event_handle != 0U && event_handle != x_invalid_handle_value) {
     if (ObjectRef<XEvent> ev = ks.object_table().LookupObject<XEvent>(event_handle); ev) {
       (void)ev->Set();
@@ -354,6 +366,9 @@ void NtReadFile(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     return;
   }
 
+  // NT async I/O contract: clear event before I/O, write IO_STATUS_BLOCK before signaling event.
+  ResetAsyncIoEvent(ks, event_handle);
+
   if (length == 0U) {
     WriteGuestIoStatus(*mem, io_status_ptr, x_status_success, 0U);
     CompleteAsyncIo(ks, event_handle, apc_routine, apc_context, io_status_ptr);
@@ -403,6 +418,8 @@ void NtReadFileScatter(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     ReturnStatus(ctx, x_status_invalid_handle);
     return;
   }
+
+  ResetAsyncIoEvent(ks, event_handle);
 
   const std::optional<std::uint64_t> byte_offset = ReadOptionalFileOffset(*mem, byte_offset_ptr);
   std::vector<std::byte> staging(length);
@@ -457,6 +474,9 @@ void NtWriteFile(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     return;
   }
 
+  // NT async I/O contract: clear event before I/O, write IO_STATUS_BLOCK before signaling event.
+  ResetAsyncIoEvent(ks, event_handle);
+
   if (length == 0U) {
     WriteGuestIoStatus(*mem, io_status_ptr, x_status_success, 0U);
     CompleteAsyncIo(ks, event_handle, apc_routine, apc_context, io_status_ptr);
@@ -504,6 +524,8 @@ void NtWriteFileGather(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     ReturnStatus(ctx, x_status_invalid_handle);
     return;
   }
+
+  ResetAsyncIoEvent(ks, event_handle);
 
   std::vector<std::byte> staging(length);
   std::size_t gathered = 0U;
@@ -1038,10 +1060,11 @@ void NtFlushBuffersFile(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     return;
   }
 
+  const std::uint32_t status = xfile->Flush();
   if (mem != nullptr && mem->IsInitialized()) {
-    WriteGuestIoStatus(*mem, io_status_ptr, x_status_success, 0U);
+    WriteGuestIoStatus(*mem, io_status_ptr, status, 0U);
   }
-  ReturnStatus(ctx, x_status_success);
+  ReturnStatus(ctx, status);
 }
 
 void NtDeleteFile(KernelState& ks, cpu::ppc::PPCContext& ctx) {

@@ -110,6 +110,74 @@ nonisolated enum EdramMode: String, CaseIterable, Identifiable, Equatable, Senda
   }
 }
 
+nonisolated enum ReadbackMode: String, CaseIterable, Identifiable, Equatable, Sendable {
+  case auto
+  case none
+  case fast
+  case full
+
+  var id: String { rawValue }
+
+  init(bridgeValue: XelloReadbackMode) {
+    switch bridgeValue {
+    case XELLO_READBACK_MODE_NONE:
+      self = .none
+    case XELLO_READBACK_MODE_FAST:
+      self = .fast
+    case XELLO_READBACK_MODE_FULL:
+      self = .full
+    default:
+      self = .auto
+    }
+  }
+
+  var bridgeValue: XelloReadbackMode {
+    switch self {
+    case .auto:
+      return XELLO_READBACK_MODE_AUTO
+    case .none:
+      return XELLO_READBACK_MODE_NONE
+    case .fast:
+      return XELLO_READBACK_MODE_FAST
+    case .full:
+      return XELLO_READBACK_MODE_FULL
+    }
+  }
+
+  var displayLabel: String {
+    switch self {
+    case .auto:
+      return "Auto (Per-Title)"
+    case .none:
+      return "None (Fastest)"
+    case .fast:
+      return "Fast (Zero-Stall UMA)"
+    case .full:
+      return "Full (Immediate CPU Sync)"
+    }
+  }
+}
+
+nonisolated enum LicenseMaskOption: UInt32, CaseIterable, Identifiable, Equatable, Sendable {
+  case fullRetail = 0xFFFF_FFFF
+  case trial = 0
+
+  var id: UInt32 { rawValue }
+
+  init(mask: UInt32) {
+    self = (mask == 0) ? .trial : .fullRetail
+  }
+
+  var displayLabel: String {
+    switch self {
+    case .fullRetail:
+      return "Full Retail / All DLC (-1)"
+    case .trial:
+      return "Trial / Unlicensed (0)"
+    }
+  }
+}
+
 nonisolated enum UpscalerMode: String, CaseIterable, Identifiable, Equatable, Sendable {
   case off = "none"
   case spatial = "spatial"

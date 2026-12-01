@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstring>
 #include <system_error>
@@ -21,6 +22,25 @@ namespace {
 
 constexpr std::uint32_t wait_poll_sleep_us = 100U;
 constexpr std::uint32_t wait_spin_iterations = 32U;
+
+[[nodiscard]] constexpr Endian ResolveConditionEndian(std::uint32_t addr_word) noexcept {
+  const std::uint32_t raw_endian = addr_word & 0x3U;
+  return (raw_endian != 0U) ? static_cast<Endian>(raw_endian) : Endian::k8in32;
+}
+
+[[nodiscard]] constexpr std::uint32_t ExtractCondExecSkipCount(
+    std::span<const std::uint32_t> payload) noexcept {
+  if (payload.size() == 2U) {
+    return payload[1];
+  }
+  if (payload.size() == 3U) {
+    return payload[2];
+  }
+  if (payload.size() >= 4U) {
+    return payload[3];
+  }
+  return 0U;
+}
 
 bool ResolveWriteBackAddress(const xello::memory::Memory& memory, std::uint32_t guest_addr,
                              std::uint32_t* out_virtual_addr, bool* out_is_raw_physical) noexcept {
@@ -119,6 +139,13 @@ bool CommandProcessor::InitializeRingBuffer(std::uint32_t rb_base, std::uint32_t
     read_pointer_.store(0U, std::memory_order_release);
     write_pointer_.store(0U, std::memory_order_release);
   }
+
+  bin_mask_ = 0xFFFFFFFFFFFFFFFFULL;
+  bin_select_ = 0xFFFFFFFFFFFFFFFFULL;
+  predication_active_ = false;
+  predication_skip_ = false;
+  active_viz_query_id_ = 0U;
+  viz_query_active_ = false;
 
   register_file_.Write(Register::kCpRbBase, phys_base);
   register_file_.Write(Register::kCpRbCntl, rb_log2_size);
@@ -238,6 +265,30 @@ CommandProcessorStats CommandProcessor::Stats() const noexcept {
 void CommandProcessor::ResetStats() noexcept {
   std::scoped_lock lock(stats_mutex_);
   stats_ = CommandProcessorStats{};
+}
+
+void CommandProcessor::Reset() noexcept {
+  {
+    std::scoped_lock lock(ring_mutex_);
+    rb_base_raw_ = 0U;
+    rb_base_phys_ = 0U;
+    rb_log2_size_ = 0U;
+    rb_size_dwords_ = 0U;
+    rb_initialized_ = false;
+    rptr_writeback_ptr_ = 0U;
+    rptr_writeback_block_log2_ = 0U;
+    read_pointer_.store(0U, std::memory_order_release);
+    write_pointer_.store(0U, std::memory_order_release);
+  }
+  register_file_.Reset();
+  bin_mask_ = 0xFFFFFFFFFFFFFFFFULL;
+  bin_select_ = 0xFFFFFFFFFFFFFFFFULL;
+  predication_active_ = false;
+  predication_skip_ = false;
+  active_viz_query_id_ = 0U;
+  viz_query_active_ = false;
+  ResetStats();
+  idle_cv_.notify_all();
 }
 
 void CommandProcessor::WorkerThreadMain() {
@@ -417,10 +468,20 @@ std::size_t CommandProcessor::ProcessRingBufferOnce() {
       packet_scratch_[i] = word;
     }
 
-    ExecutePacket(header, std::span<const std::uint32_t>(packet_scratch_.data(), payload_words),
-                  0U);
+    const std::uint32_t skip_words = ExecutePacket(
+        header, std::span<const std::uint32_t>(packet_scratch_.data(), payload_words), 0U);
 
-    const std::uint32_t next_rptr = (rptr + total_words) & mask;
+    const std::uint32_t remaining_after_packet = available - total_words;
+    std::uint32_t clamped_skip = skip_words;
+    if (clamped_skip > remaining_after_packet) {
+      XELLO_LOG_WARN(xello::base::LogCategory::kGpu,
+                     "CommandProcessor: PM4_COND_EXEC skip {} exceeds remaining ring dwords {} "
+                     "(clamping)",
+                     skip_words, remaining_after_packet);
+      clamped_skip = remaining_after_packet;
+    }
+
+    const std::uint32_t next_rptr = (rptr + total_words + clamped_skip) & mask;
     read_pointer_.store(next_rptr, std::memory_order_release);
     register_file_.Write(Register::kCpRbRptr, next_rptr);
     WriteBackReadPointer(next_rptr);
@@ -514,14 +575,24 @@ bool CommandProcessor::ExecuteIndirectBufferInternal(std::uint32_t ib_addr,
     }
 
     const auto payload = std::span<const std::uint32_t>(words.data() + cursor + 1U, payload_words);
-    ExecutePacket(header, payload, depth + 1U);
-    cursor += total_words;
+    const std::uint32_t skip_words = ExecutePacket(header, payload, depth + 1U);
+    const std::uint32_t remaining_after_packet = ib_size_words - (cursor + total_words);
+    std::uint32_t clamped_skip = skip_words;
+    if (clamped_skip > remaining_after_packet) {
+      XELLO_LOG_WARN(xello::base::LogCategory::kGpu,
+                     "CommandProcessor: PM4_COND_EXEC skip {} exceeds remaining IB dwords {} at "
+                     "0x{:08X} (clamping)",
+                     skip_words, remaining_after_packet, ib_addr);
+      clamped_skip = remaining_after_packet;
+    }
+    cursor += total_words + clamped_skip;
   }
   return true;
 }
 
-void CommandProcessor::ExecutePacket(std::uint32_t header, std::span<const std::uint32_t> payload,
-                                     std::uint32_t depth) {
+std::uint32_t CommandProcessor::ExecutePacket(std::uint32_t header,
+                                              std::span<const std::uint32_t> payload,
+                                              std::uint32_t depth) {
   {
     std::scoped_lock lock(stats_mutex_);
     ++stats_.packets_processed;
@@ -530,15 +601,15 @@ void CommandProcessor::ExecutePacket(std::uint32_t header, std::span<const std::
   switch (Pm4GetPacketType(header)) {
     case Pm4PacketType::kType0:
       ExecutePacketType0(header, payload);
-      break;
+      return 0U;
     case Pm4PacketType::kType2:
-      break;
+      return 0U;
     case Pm4PacketType::kType3:
-      ExecutePacketType3(header, payload, depth);
-      break;
+      return ExecutePacketType3(header, payload, depth);
     case Pm4PacketType::kType1:
-      break;
+      return 0U;
   }
+  return 0U;
 }
 
 void CommandProcessor::ExecutePacketType0(std::uint32_t header,
@@ -548,25 +619,44 @@ void CommandProcessor::ExecutePacketType0(std::uint32_t header,
   register_file_.WriteRange(base_index, payload, one_reg_write);
 }
 
-void CommandProcessor::ExecutePacketType3(std::uint32_t header,
-                                          std::span<const std::uint32_t> payload,
-                                          std::uint32_t depth) {
+std::uint32_t CommandProcessor::ExecutePacketType3(std::uint32_t header,
+                                                   std::span<const std::uint32_t> payload,
+                                                   std::uint32_t depth) {
+  const Pm4Opcode opcode = Pm4GetType3Opcode(header);
   const bool predicate = Pm4GetType3Predicate(header);
   if (predicate && !IsPredicatePassing()) {
-    std::scoped_lock lock(stats_mutex_);
-    ++stats_.predicated_packets_skipped;
-    return;
+    {
+      std::scoped_lock lock(stats_mutex_);
+      ++stats_.predicated_packets_skipped;
+      if (opcode == Pm4Opcode::kDrawIndx || opcode == Pm4Opcode::kDrawIndx2) {
+        ++stats_.bin_predicated_draws_skipped;
+      } else if (opcode == Pm4Opcode::kCondExec) {
+        ++stats_.cond_exec_skipped;
+      }
+    }
+    if (opcode == Pm4Opcode::kCondExec) {
+      return ExtractCondExecSkipCount(payload);
+    }
+    return 0U;
   }
 
-  const Pm4Opcode opcode = Pm4GetType3Opcode(header);
   switch (opcode) {
     case Pm4Opcode::kNop:
     case Pm4Opcode::kMeInit:
     case Pm4Opcode::kContextUpdate:
     case Pm4Opcode::kSetProtectedMode:
-    case Pm4Opcode::kVizQuery:
-    case Pm4Opcode::kEventWriteZpd:
       break;
+
+    case Pm4Opcode::kSetPredication:
+      ExecuteSetPredication(payload);
+      break;
+
+    case Pm4Opcode::kVizQuery:
+      ExecuteVizQuery(payload);
+      break;
+
+    case Pm4Opcode::kCondExec:
+      return ExecuteCondExec(payload);
 
     case Pm4Opcode::kWaitForIdle: {
       if (ICommandBackend* backend = backend_.load(std::memory_order_acquire); backend != nullptr) {
@@ -664,6 +754,10 @@ void CommandProcessor::ExecutePacketType3(std::uint32_t header,
       ExecuteEventWriteExt(payload);
       break;
 
+    case Pm4Opcode::kEventWriteZpd:
+      ExecuteEventWriteZpd(payload);
+      break;
+
     case Pm4Opcode::kImLoad:
       ExecuteImLoad(payload);
       break;
@@ -678,6 +772,20 @@ void CommandProcessor::ExecutePacketType3(std::uint32_t header,
 
     case Pm4Opcode::kDrawIndx2:
       ExecuteDrawIndx2(payload);
+      break;
+
+    case Pm4Opcode::kSetBinMask:
+      if (payload.size() >= 2U) {
+        bin_mask_ = (static_cast<std::uint64_t>(payload[0]) << 32U) |
+                    static_cast<std::uint64_t>(payload[1]);
+      }
+      break;
+
+    case Pm4Opcode::kSetBinSelect:
+      if (payload.size() >= 2U) {
+        bin_select_ = (static_cast<std::uint64_t>(payload[0]) << 32U) |
+                      static_cast<std::uint64_t>(payload[1]);
+      }
       break;
 
     case Pm4Opcode::kSetBinMaskLo:
@@ -721,6 +829,152 @@ void CommandProcessor::ExecutePacketType3(std::uint32_t header,
       }
       break;
   }
+  return 0U;
+}
+
+void CommandProcessor::ExecuteSetPredication(std::span<const std::uint32_t> payload) {
+  if (payload.empty()) {
+    return;
+  }
+  if (payload.size() == 1U) {
+    if (payload[0] == 0U) {
+      predication_active_ = false;
+      predication_skip_ = false;
+    }
+    return;
+  }
+
+  const std::uint32_t addr_word = payload[0];
+  const std::uint32_t control = payload[1];
+  const Pm4PredicationOp op = Pm4GetPredicationOp(control);
+  const bool continue_pred = Pm4GetPredicationContinue(control);
+
+  if (op == Pm4PredicationOp::kClear || (addr_word == 0U && !continue_pred)) {
+    predication_active_ = false;
+    predication_skip_ = false;
+    return;
+  }
+
+  const Endian endian = ResolveConditionEndian(addr_word);
+  std::uint32_t phys_addr = 0U;
+  std::uint32_t query_word = 0U;
+  if (!NormalizePhysicalAddress(addr_word & ~0x3U, &phys_addr) ||
+      !ReadPhysicalWord(phys_addr, endian, &query_word)) {
+    XELLO_LOG_WARN(xello::base::LogCategory::kGpu,
+                   "CommandProcessor: PM4_SET_PREDICATION invalid memory address 0x{:08X}",
+                   addr_word);
+    predication_active_ = false;
+    predication_skip_ = false;
+    return;
+  }
+
+  const bool visible = (query_word != 0U) && (query_word != pm4_viz_query_done_bit) &&
+                       (query_word != pm4_zpd_sentinel);
+  const bool draw_visible = Pm4GetPredicationDrawVisible(control);
+  const bool skip = draw_visible ? !visible : visible;
+
+  if (continue_pred && predication_active_) {
+    predication_skip_ = predication_skip_ && skip;
+  } else {
+    predication_active_ = true;
+    predication_skip_ = skip;
+  }
+}
+
+void CommandProcessor::ExecuteVizQuery(std::span<const std::uint32_t> payload) {
+  if (payload.empty()) {
+    return;
+  }
+
+  const std::uint32_t word0 = payload[0];
+  const std::uint32_t query_id = Pm4GetVizQueryId(word0);
+  const bool is_end = Pm4GetVizQueryEnd(word0);
+
+  const std::uint32_t raw_addr = (payload.size() >= 2U && payload[1] != 0U)
+                                     ? payload[1]
+                                     : register_file_.rb_sample_count_addr();
+  const Endian endian = ResolveConditionEndian(raw_addr);
+  const std::uint32_t guest_addr = raw_addr & ~0x3U;
+
+  std::uint32_t phys_addr = 0U;
+  const bool has_valid_addr =
+      (guest_addr != 0U) && NormalizePhysicalAddress(guest_addr, &phys_addr) &&
+      (phys_addr <= (static_cast<std::uint32_t>(xello::memory::physical_ram_size) - 4U));
+
+  active_viz_query_id_ = query_id;
+  viz_query_active_ = !is_end;
+  {
+    std::scoped_lock lock(stats_mutex_);
+    ++stats_.viz_queries_executed;
+  }
+
+  const VizQueryInfo info{
+      .query_id = query_id,
+      .is_end = is_end,
+      .raw_word0 = word0,
+      .guest_addr = guest_addr,
+      .endian = endian,
+      .default_sample_count = 1U,
+  };
+
+  std::uint32_t before_word = 0U;
+  const bool have_before =
+      is_end && has_valid_addr && ReadPhysicalWord(phys_addr, endian, &before_word);
+
+  if (ICommandBackend* backend = backend_.load(std::memory_order_acquire); backend != nullptr) {
+    backend->OnVizQuery(info);
+  }
+
+  if (is_end && has_valid_addr) {
+    std::uint32_t after_word = 0U;
+    const bool have_after = ReadPhysicalWord(phys_addr, endian, &after_word);
+    const bool backend_wrote = have_before && have_after && (after_word != before_word);
+    if (!backend_wrote) {
+      const std::uint32_t fallback_result = pm4_viz_query_done_bit | info.default_sample_count;
+      (void)WritePhysicalWord(phys_addr, fallback_result, endian);
+    }
+  }
+}
+
+std::uint32_t CommandProcessor::ExecuteCondExec(std::span<const std::uint32_t> payload) {
+  if (payload.size() < 2U) {
+    return 0U;
+  }
+
+  const std::uint32_t addr_word = payload[0];
+  std::uint32_t mask = 0xFFFFFFFFU;
+  const std::uint32_t skip_count = ExtractCondExecSkipCount(payload);
+  if (payload.size() == 3U) {
+    mask = payload[1];
+  } else if (payload.size() >= 4U && payload[2] != 0U) {
+    mask = payload[2];
+  }
+
+  const Endian endian = ResolveConditionEndian(addr_word);
+  std::uint32_t phys_addr = 0U;
+  if (!NormalizePhysicalAddress(addr_word & ~0x3U, &phys_addr)) {
+    XELLO_LOG_WARN(xello::base::LogCategory::kGpu,
+                   "CommandProcessor: PM4_COND_EXEC invalid condition address 0x{:08X}", addr_word);
+    return 0U;
+  }
+
+  std::uint32_t cond_value = 0U;
+  if (!ReadPhysicalWord(phys_addr, endian, &cond_value)) {
+    XELLO_LOG_WARN(xello::base::LogCategory::kGpu,
+                   "CommandProcessor: PM4_COND_EXEC failed reading condition word at 0x{:08X}",
+                   phys_addr);
+    return 0U;
+  }
+
+  if ((cond_value & mask) != 0U) {
+    return 0U;
+  }
+
+  {
+    std::scoped_lock lock(stats_mutex_);
+    ++stats_.cond_exec_skipped;
+  }
+  return skip_count;
 }
 
 void CommandProcessor::ExecuteSetConstant(std::span<const std::uint32_t> payload) {
@@ -991,6 +1245,79 @@ void CommandProcessor::ExecuteEventWriteExt(std::span<const std::uint32_t> paylo
   }
 }
 
+void CommandProcessor::ExecuteEventWriteZpd(std::span<const std::uint32_t> payload) {
+  if (payload.empty()) {
+    return;
+  }
+
+  const std::uint32_t event_type = payload[0] & 0x3FU;
+  register_file_.Write(Register::kVgtEventInitiator, event_type);
+
+  const std::uint32_t raw_addr = (payload.size() >= 2U && payload[1] != 0U)
+                                     ? payload[1]
+                                     : register_file_.rb_sample_count_addr();
+  const Endian endian = ResolveConditionEndian(raw_addr);
+  const std::uint32_t guest_addr = raw_addr & ~0x3U;
+
+  std::uint32_t phys_addr = 0U;
+  const bool has_valid_addr =
+      (guest_addr != 0U) && NormalizePhysicalAddress(guest_addr, &phys_addr) &&
+      (phys_addr <= (static_cast<std::uint32_t>(xello::memory::physical_ram_size) - 4U));
+  const bool has_full_block =
+      has_valid_addr &&
+      (phys_addr <= (static_cast<std::uint32_t>(xello::memory::physical_ram_size) - 32U));
+
+  std::uint32_t before_word0 = 0U;
+  std::uint32_t before_zpass = 0U;
+  const bool have_before_word0 =
+      has_valid_addr && ReadPhysicalWord(phys_addr, endian, &before_word0);
+  const bool have_before_zpass =
+      has_full_block && ReadPhysicalWord(phys_addr + 16U, endian, &before_zpass);
+
+  if (ICommandBackend* backend = backend_.load(std::memory_order_acquire); backend != nullptr) {
+    backend->OnEventWriteZpd(event_type, guest_addr);
+  }
+
+  if (!has_valid_addr) {
+    return;
+  }
+
+  std::uint32_t after_word0 = 0U;
+  std::uint32_t after_zpass = 0U;
+  const bool have_after_word0 = ReadPhysicalWord(phys_addr, endian, &after_word0);
+  const bool have_after_zpass =
+      has_full_block && ReadPhysicalWord(phys_addr + 16U, endian, &after_zpass);
+  const bool backend_wrote =
+      (have_before_word0 && have_after_word0 && after_word0 != before_word0) ||
+      (have_before_zpass && have_after_zpass && after_zpass != before_zpass);
+
+  if (!backend_wrote) {
+    constexpr std::uint32_t fallback_result = pm4_viz_query_done_bit | 1U;
+    (void)WritePhysicalWord(phys_addr, fallback_result, endian);
+
+    // If guest initialized an 8-dword Xenos depth sample count block with the D3D9 0xFFFFFEED
+    // sentinel at ZPass_A (+16 bytes), replace sentinels so occlusion-query loops never deadlock.
+    if (have_before_zpass &&
+        (before_zpass == pm4_zpd_sentinel || std::byteswap(before_zpass) == pm4_zpd_sentinel)) {
+      const Endian sentinel_endian = (before_zpass == pm4_zpd_sentinel) ? endian : Endian::kNone;
+      for (std::uint32_t dword_idx = 1U; dword_idx < 8U; ++dword_idx) {
+        const std::uint32_t slot_addr = phys_addr + (dword_idx * 4U);
+        std::uint32_t slot_val = 0U;
+        if (ReadPhysicalWord(slot_addr, sentinel_endian, &slot_val) &&
+            slot_val == pm4_zpd_sentinel) {
+          const std::uint32_t replacement = (dword_idx == 4U) ? 1U : 0U;
+          (void)WritePhysicalWord(slot_addr, replacement, sentinel_endian);
+        }
+      }
+    }
+  }
+
+  {
+    std::scoped_lock lock(stats_mutex_);
+    ++stats_.zpd_events_written;
+  }
+}
+
 void CommandProcessor::ExecuteImLoad(std::span<const std::uint32_t> payload) {
   if (payload.size() < 2U) {
     return;
@@ -1147,6 +1474,13 @@ void CommandProcessor::DispatchDrawOrResolve(const DrawCallInfo& draw_info) {
       const ResolveInfo resolve = BuildResolveInfo();
       backend->OnResolve(resolve);
     }
+    return;
+  }
+
+  if (predication_active_ && predication_skip_) {
+    std::scoped_lock lock(stats_mutex_);
+    ++stats_.predicated_packets_skipped;
+    ++stats_.bin_predicated_draws_skipped;
     return;
   }
 

@@ -190,4 +190,14 @@ class A64Backend {
   std::atomic<std::uint64_t> stat_mmio_writes_{0U};
 };
 
+// Shared P0-4 Xenon VMX128 D3D pack/unpack runtime helpers (used by both Tier-1 A64 JIT and
+// Tier-2 AOT loader so 3.0-biased integer formats, d3d_pack merge, and FLOAT16 +/-65504.0f
+// saturation remain a single bit-exact source of truth).
+extern "C" void XelloA64VecPackD3d(const ppc::PPCContext* ctx, const hir::Vec128* lhs,
+                                   const hir::Vec128* rhs, hir::Vec128* dst,
+                                   std::uint32_t pack_type_raw, std::uint32_t use_afp) noexcept;
+extern "C" void XelloA64VecUnpackD3d(const ppc::PPCContext* ctx, const hir::Vec128* src,
+                                     hir::Vec128* dst, std::uint32_t pack_type_raw,
+                                     std::uint32_t use_afp) noexcept;
+
 }  // namespace xello::cpu::a64

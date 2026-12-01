@@ -11,9 +11,13 @@
 #include "xello/kernel/xmutant.h"
 #include "xello/kernel/xnotify_listener.h"
 #include "xello/memory/dirty_tracker.h"
+#include "xello/vfs/host_path_device.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
+#include <unistd.h>
 #include <utility>
 
 namespace xello::kernel {
@@ -104,7 +108,62 @@ bool KernelState::Initialize(const KernelConfig& config) {
 
   initialized_.store(true, std::memory_order_release);
 
-  // 3. Start TimerWheel and DpcDispatcher (cleanly joined on Shutdown()).
+  // 3. Ensure writable cache: (\Device\Harddisk0\Cache0) and scratch:
+  // (\Device\Harddisk0\SystemAuxPartition) host partitions are mounted whenever VFS is present.
+  mounted_cache_device_ = false;
+  mounted_scratch_device_ = false;
+  ephemeral_mount_root_.clear();
+  if (vfs_ != nullptr) {
+    const bool need_cache = (vfs_->FindDevice(vfs::kCacheDevicePath) == nullptr);
+    const bool need_scratch = (vfs_->FindDevice(vfs::kScratchDevicePath) == nullptr);
+    if ((need_cache && config.cache_root.empty()) ||
+        (need_scratch && config.scratch_root.empty())) {
+      static std::atomic<std::uint64_t> mount_seq{0U};
+      const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+      const std::uint64_t seq = mount_seq.fetch_add(1U, std::memory_order_relaxed);
+      ephemeral_mount_root_ =
+          std::filesystem::temp_directory_path() /
+          ("xello_kernel_mounts_" + std::to_string(static_cast<long long>(::getpid())) + "_" +
+           std::to_string(now) + "_" + std::to_string(seq));
+    }
+
+    if (need_cache) {
+      const std::filesystem::path cache_dir =
+          config.cache_root.empty() ? (ephemeral_mount_root_ / "cache") : config.cache_root;
+      std::error_code ec;
+      std::filesystem::create_directories(cache_dir, ec);
+      if (!ec) {
+        auto dev = std::make_unique<vfs::HostPathDevice>(vfs::kCacheDevicePath, cache_dir,
+                                                         /*read_only=*/false,
+                                                         /*atomic_writes=*/false);
+        if (vfs_->MountDevice(vfs::kCacheDevicePath, std::move(dev)) == vfs::VfsStatus::kSuccess) {
+          mounted_cache_device_ = true;
+        }
+      }
+    }
+    (void)vfs_->RegisterSymbolicLink("cache:", vfs::kCacheDevicePath);
+    (void)vfs_->RegisterSymbolicLink("cache0:", vfs::kCacheDevicePath);
+
+    if (need_scratch) {
+      const std::filesystem::path scratch_dir =
+          config.scratch_root.empty() ? (ephemeral_mount_root_ / "scratch") : config.scratch_root;
+      std::error_code ec;
+      std::filesystem::create_directories(scratch_dir, ec);
+      if (!ec) {
+        auto dev = std::make_unique<vfs::HostPathDevice>(vfs::kScratchDevicePath, scratch_dir,
+                                                         /*read_only=*/false,
+                                                         /*atomic_writes=*/false);
+        if (vfs_->MountDevice(vfs::kScratchDevicePath, std::move(dev)) ==
+            vfs::VfsStatus::kSuccess) {
+          mounted_scratch_device_ = true;
+        }
+      }
+    }
+    (void)vfs_->RegisterSymbolicLink("scratch:", vfs::kScratchDevicePath);
+    (void)vfs_->RegisterSymbolicLink("aux:", vfs::kScratchDevicePath);
+  }
+
+  // 4. Start TimerWheel and DpcDispatcher (cleanly joined on Shutdown()).
   timer_wheel_.Start();
   if (!dpc_dispatcher_.Start(this)) {
     Shutdown();
@@ -180,7 +239,24 @@ void KernelState::Shutdown() {
   installed_resolve_callback_ = false;
   hle_dispatcher_.Shutdown();
 
-  // 8. Tear down TLSF kernel heap and return its virtual region to Memory.
+  // 8. Unmount ephemeral cache:/scratch: devices mounted by KernelState and remove temp dirs.
+  if (vfs_ != nullptr) {
+    if (mounted_cache_device_) {
+      (void)vfs_->UnmountDevice(vfs::kCacheDevicePath);
+    }
+    if (mounted_scratch_device_) {
+      (void)vfs_->UnmountDevice(vfs::kScratchDevicePath);
+    }
+  }
+  mounted_cache_device_ = false;
+  mounted_scratch_device_ = false;
+  if (!ephemeral_mount_root_.empty()) {
+    std::error_code ec;
+    std::filesystem::remove_all(ephemeral_mount_root_, ec);
+    ephemeral_mount_root_.clear();
+  }
+
+  // 9. Tear down TLSF kernel heap and return its virtual region to Memory.
   kernel_heap_.Shutdown();
   if (kernel_heap_base_ != 0U && memory_ != nullptr && memory_->IsInitialized()) {
     (void)memory_->Deallocate(kernel_heap_base_);

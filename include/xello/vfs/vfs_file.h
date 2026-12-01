@@ -111,6 +111,12 @@ class VfsFile {
     return VfsStatus::kReadOnly;
   }
 
+  // Flushes buffered writes to durable storage (e.g. fsync / atomic commit for save files).
+  virtual VfsStatus Flush() { return VfsStatus::kSuccess; }
+
+  // Atomically commits staged writes (temp file -> fsync -> close -> rename -> fsync parent dir).
+  virtual VfsStatus CommitAtomic() { return Flush(); }
+
   virtual void Close() noexcept { is_open_ = false; }
 
  protected:

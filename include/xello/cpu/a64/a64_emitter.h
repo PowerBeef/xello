@@ -10,6 +10,8 @@
 #include "xello/cpu/ppc/ppc_context.h"
 #include "xello/memory/memory.h"
 
+#include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -127,6 +129,93 @@ class A64Emitter {
   void EmitMsrFpsr(const Xbyak_aarch64::XReg& rt);
   void EmitMrsFpcr(const Xbyak_aarch64::XReg& rt);
   void EmitMsrFpcr(const Xbyak_aarch64::XReg& rt);
+
+  // ---- Deterministic compile-time HIR opcode dispatch table (zero SIOF) ----
+  using OpcodeEmitFn = bool (A64Emitter::*)(const hir::HIRInstr*);
+
+  struct OpcodeDispatchEntry {
+    OpcodeEmitFn emit_fn = nullptr;
+    bool needs_helper_save = false;
+  };
+
+  [[nodiscard]] static const std::array<OpcodeDispatchEntry, hir::opcode_count>&
+  OpcodeDispatchTable() noexcept;
+  [[nodiscard]] static bool OpcodeNeedsHelperSave(hir::Opcode opcode) noexcept;
+
+  // Returns true iff `value` is a valid ARM64 N:immr:imms logical bitmask immediate for
+  // `reg_bits` (32 or 64) so AND/ORR/EOR immediate forms never throw in xbyak_aarch64.
+  [[nodiscard]] static constexpr bool IsArm64BitmaskImm(std::uint64_t value,
+                                                        std::uint32_t reg_bits) noexcept {
+    if (reg_bits != 32U && reg_bits != 64U) {
+      return false;
+    }
+    if (reg_bits == 32U) {
+      value &= 0xFFFFFFFFULL;
+      if (value == 0ULL || value == 0xFFFFFFFFULL) {
+        return false;
+      }
+      value |= (value << 32U);
+    } else if (value == 0ULL || value == ~0ULL) {
+      return false;
+    }
+    // Find smallest repeating element size in {2, 4, 8, 16, 32, 64}.
+    std::uint32_t size = 64U;
+    for (const std::uint32_t cand : {2U, 4U, 8U, 16U, 32U}) {
+      if (value == std::rotl(value, static_cast<int>(cand))) {
+        size = cand;
+        break;
+      }
+    }
+    const std::uint64_t elem_mask = (size == 64U) ? ~0ULL : ((1ULL << size) - 1ULL);
+    const std::uint64_t elem = value & elem_mask;
+    const std::uint64_t rot = ((elem >> 1U) | ((elem & 1ULL) << (size - 1U))) & elem_mask;
+    return std::popcount(elem ^ rot) == 2;
+  }
+
+  // ---- Immediate-range-guarded ARM64 ALU & load/store helpers (NEVER touch x18!) ----
+  void EmitAddImmSafe(const Xbyak_aarch64::XReg& dst, const Xbyak_aarch64::XReg& src,
+                      std::int64_t imm);
+  void EmitAddImmSafe(const Xbyak_aarch64::WReg& dst, const Xbyak_aarch64::WReg& src,
+                      std::int64_t imm);
+  void EmitSubImmSafe(const Xbyak_aarch64::XReg& dst, const Xbyak_aarch64::XReg& src,
+                      std::int64_t imm);
+  void EmitSubImmSafe(const Xbyak_aarch64::WReg& dst, const Xbyak_aarch64::WReg& src,
+                      std::int64_t imm);
+
+  void EmitAndImmSafe(const Xbyak_aarch64::XReg& dst, const Xbyak_aarch64::XReg& src,
+                      std::uint64_t imm);
+  void EmitAndImmSafe(const Xbyak_aarch64::WReg& dst, const Xbyak_aarch64::WReg& src,
+                      std::uint32_t imm);
+  void EmitOrrImmSafe(const Xbyak_aarch64::XReg& dst, const Xbyak_aarch64::XReg& src,
+                      std::uint64_t imm);
+  void EmitOrrImmSafe(const Xbyak_aarch64::WReg& dst, const Xbyak_aarch64::WReg& src,
+                      std::uint32_t imm);
+  void EmitEorImmSafe(const Xbyak_aarch64::XReg& dst, const Xbyak_aarch64::XReg& src,
+                      std::uint64_t imm);
+  void EmitEorImmSafe(const Xbyak_aarch64::WReg& dst, const Xbyak_aarch64::WReg& src,
+                      std::uint32_t imm);
+
+  void EmitLdrOffsetSafe(const Xbyak_aarch64::WReg& dst, const Xbyak_aarch64::XReg& base,
+                         std::int64_t offset, std::uint32_t byte_width = 4U);
+  void EmitLdrOffsetSafe(const Xbyak_aarch64::XReg& dst, const Xbyak_aarch64::XReg& base,
+                         std::int64_t offset);
+  void EmitLdrOffsetSafe(const Xbyak_aarch64::SReg& dst, const Xbyak_aarch64::XReg& base,
+                         std::int64_t offset);
+  void EmitLdrOffsetSafe(const Xbyak_aarch64::DReg& dst, const Xbyak_aarch64::XReg& base,
+                         std::int64_t offset);
+  void EmitLdrOffsetSafe(const Xbyak_aarch64::QReg& dst, const Xbyak_aarch64::XReg& base,
+                         std::int64_t offset);
+
+  void EmitStrOffsetSafe(const Xbyak_aarch64::WReg& src, const Xbyak_aarch64::XReg& base,
+                         std::int64_t offset, std::uint32_t byte_width = 4U);
+  void EmitStrOffsetSafe(const Xbyak_aarch64::XReg& src, const Xbyak_aarch64::XReg& base,
+                         std::int64_t offset);
+  void EmitStrOffsetSafe(const Xbyak_aarch64::SReg& src, const Xbyak_aarch64::XReg& base,
+                         std::int64_t offset);
+  void EmitStrOffsetSafe(const Xbyak_aarch64::DReg& src, const Xbyak_aarch64::XReg& base,
+                         std::int64_t offset);
+  void EmitStrOffsetSafe(const Xbyak_aarch64::QReg& src, const Xbyak_aarch64::XReg& base,
+                         std::int64_t offset);
 
   // ---- Stack & operand materialization helpers used by a64_seq_*.cc ----
   void EmitLoadStack64(const Xbyak_aarch64::XReg& dst, std::int32_t sp_offset);
@@ -288,6 +377,7 @@ class A64Emitter {
   std::int32_t flag_slot_base_offset_ = 16;
   std::int32_t temp_gpr_base_offset_ = 16;
   std::int32_t temp_vec_base_offset_ = 16;
+  std::int32_t helper_vec_arg_offset_ = 16;
   std::int32_t helper_save_base_offset_ = 16;
 
   std::vector<const hir::HIRValue*> all_values_;

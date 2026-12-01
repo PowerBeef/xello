@@ -64,17 +64,20 @@ namespace {
 
 [[nodiscard]] std::uint32_t MmAllocatePhysicalMemoryExImpl(
     KernelState& ks, std::uint32_t /*flags*/, std::uint32_t region_size, std::uint32_t protect_bits,
-    std::uint32_t /*min_addr*/, std::uint32_t /*max_addr*/, std::uint32_t alignment) {
+    std::uint32_t min_addr, std::uint32_t max_addr, std::uint32_t alignment) {
   memory::Memory* mem = ks.memory();
   if (mem == nullptr || !mem->IsInitialized() || region_size == 0U) {
     return 0U;
   }
 
   memory::PhysicalMirror mirror = memory::PhysicalMirror::kMirror4K;
+  std::uint32_t mirror_page = memory::guest_page_size_4k;
   if ((protect_bits & x_mem_16mb_pages) != 0U) {
     mirror = memory::PhysicalMirror::kMirror16M;
+    mirror_page = 16U * 1024U * 1024U;
   } else if ((protect_bits & x_mem_large_pages) != 0U || alignment >= memory::guest_page_size_64k) {
     mirror = memory::PhysicalMirror::kMirror64K;
+    mirror_page = memory::guest_page_size_64k;
   }
 
   std::uint32_t effective_align = alignment;
@@ -87,6 +90,89 @@ namespace {
   alloc_flags.top_down = (protect_bits & x_mem_top_down) != 0U;
   alloc_flags.align_to_host_16k = true;
   alloc_flags.zero_initialize = (protect_bits & x_mem_nozero) == 0U;
+
+  // Retail Xbox 360 reserves the low 64 KiB null physical page and top 4 MiB [0x1FC00000,
+  // 0x20000000) for kernel/hypervisor/XAM; cap title physical allocations to [0x00010000,
+  // 0x1FC00000) so title physical-memory binary probes (e.g. Halo 4) see authentic retail RAM
+  // ceilings rather than mistaking 512 MiB for a 1 GiB devkit.
+  constexpr std::uint32_t phys_title_floor = memory::guest_page_size_64k;
+  constexpr std::uint32_t phys_title_limit_excl = 0x1FC00000U;
+  if (region_size >= phys_title_limit_excl) {
+    return 0U;
+  }
+  const std::uint64_t eff_max_excl = (max_addr == 0U || max_addr >= (phys_title_limit_excl - 1U))
+                                         ? static_cast<std::uint64_t>(phys_title_limit_excl)
+                                         : (static_cast<std::uint64_t>(max_addr) + 1ULL);
+  const auto aligned_size = base::AlignUp<std::uint32_t>(region_size, mirror_page);
+  if (aligned_size == 0U || aligned_size > (phys_title_limit_excl - phys_title_floor)) {
+    return 0U;
+  }
+
+  if (min_addr > 0U || eff_max_excl < static_cast<std::uint64_t>(phys_title_limit_excl) ||
+      (max_addr != 0U && max_addr != 0xFFFFFFFFU)) {
+    const auto step =
+        std::max<std::uint32_t>({effective_align, mirror_page, memory::host_page_size_16k});
+    const auto range_lo =
+        base::AlignUp<std::uint64_t>(std::max<std::uint64_t>(min_addr, phys_title_floor), step);
+    if (range_lo + aligned_size > eff_max_excl) {
+      return 0U;
+    }
+    const std::uint64_t range_hi = ((eff_max_excl - aligned_size) / step) * step;
+    if (range_hi < range_lo) {
+      return 0U;
+    }
+
+    auto is_span_free = [&](std::uint32_t cand_phys, std::uint32_t* out_busy_off) -> bool {
+      const std::uint32_t cand_va = memory::Memory::PhysicalToVirtualMirror(cand_phys, mirror);
+      for (std::uint32_t off = 0U; off < aligned_size; off += memory::guest_page_size_4k) {
+        if (mem->shadow_page_table().LoadAddress(cand_va + off).IsAllocated()) {
+          if (out_busy_off != nullptr) {
+            *out_busy_off = off;
+          }
+          return false;
+        }
+      }
+      return true;
+    };
+
+    if (alloc_flags.top_down) {
+      const auto lo_i64 = static_cast<std::int64_t>(range_lo);
+      for (auto cand = static_cast<std::int64_t>(range_hi); cand >= lo_i64;) {
+        std::uint32_t busy_off = 0U;
+        if (is_span_free(static_cast<std::uint32_t>(cand), &busy_off)) {
+          const std::uint32_t cand_va =
+              memory::Memory::PhysicalToVirtualMirror(static_cast<std::uint32_t>(cand), mirror);
+          if (mem->AllocateAt(cand_va, aligned_size, access)) {
+            if (alloc_flags.zero_initialize) {
+              mem->ZeroGuest(cand_va, aligned_size);
+            }
+            return cand_va;
+          }
+        }
+        cand -= static_cast<std::int64_t>(step);
+      }
+    } else {
+      for (std::uint64_t cand = range_lo; cand <= range_hi;) {
+        std::uint32_t busy_off = 0U;
+        if (is_span_free(static_cast<std::uint32_t>(cand), &busy_off)) {
+          const std::uint32_t cand_va =
+              memory::Memory::PhysicalToVirtualMirror(static_cast<std::uint32_t>(cand), mirror);
+          if (mem->AllocateAt(cand_va, aligned_size, access)) {
+            if (alloc_flags.zero_initialize) {
+              mem->ZeroGuest(cand_va, aligned_size);
+            }
+            return cand_va;
+          }
+          cand += step;
+        } else {
+          const auto skip = base::AlignUp<std::uint64_t>(
+              static_cast<std::uint64_t>(busy_off) + memory::guest_page_size_4k, step);
+          cand += std::max<std::uint64_t>(step, skip);
+        }
+      }
+    }
+    return 0U;
+  }
 
   return mem->AllocatePhysical(region_size, effective_align, access, mirror, alloc_flags);
 }

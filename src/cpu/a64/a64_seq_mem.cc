@@ -72,7 +72,7 @@ void A64Emitter::EmitDirtyMarkAfterStore(const WReg& /*ea_w*/, hir::MemFlags fla
   cg.ubfx(cg.x16, cg.x17, 12U, 17U);
   cg.strb(cg.wzr, ptr(cg.x22, cg.x16));
   if (access_bytes > 1U) {
-    cg.add(cg.x16, cg.x17, access_bytes - 1U);
+    EmitAddImmSafe(cg.x16, cg.x17, static_cast<std::int64_t>(access_bytes - 1U));
     cg.ubfx(cg.x16, cg.x16, 12U, 17U);
     cg.strb(cg.wzr, ptr(cg.x22, cg.x16));
   }
@@ -88,69 +88,52 @@ bool A64Emitter::EmitMemInstr(const hir::HIRInstr* instr) {
 
   switch (op) {
     case hir::Opcode::kLoadContext: {
-      const auto offset = static_cast<std::uint32_t>(instr->src1.offset);
+      const auto offset = static_cast<std::int64_t>(instr->src1.offset);
       const hir::HIRValue* dst = instr->dest;
-
-      auto addr_for = [&](std::uint32_t scale) -> std::pair<XReg, std::uint32_t> {
-        const std::uint32_t max_imm = 4095U * scale;
-        if (offset <= max_imm && (offset & (scale - 1U)) == 0U) {
-          return {cg.x19, offset};
-        }
-        EmitLoadImm64(cg.x16, offset);
-        cg.add(cg.x16, cg.x19, cg.x16);
-        return {cg.x16, 0U};
-      };
 
       switch (dst->type) {
         case hir::TypeName::kInt8: {
           const WReg d = DestGpr32(dst, cg.w16);
-          const auto [base, imm] = addr_for(1U);
-          cg.ldrb(d, ptr(base, imm));
+          EmitLdrOffsetSafe(d, cg.x19, offset, 1U);
           CommitGpr32(dst, d);
           break;
         }
         case hir::TypeName::kInt16: {
           const WReg d = DestGpr32(dst, cg.w16);
-          const auto [base, imm] = addr_for(2U);
-          cg.ldrh(d, ptr(base, imm));
+          EmitLdrOffsetSafe(d, cg.x19, offset, 2U);
           CommitGpr32(dst, d);
           break;
         }
         case hir::TypeName::kInt32: {
           const WReg d = DestGpr32(dst, cg.w16);
-          const auto [base, imm] = addr_for(4U);
-          cg.ldr(d, ptr(base, imm));
+          EmitLdrOffsetSafe(d, cg.x19, offset, 4U);
           CommitGpr32(dst, d);
           break;
         }
         case hir::TypeName::kInt64: {
           const XReg d = DestGpr64(dst, cg.x16);
-          const auto [base, imm] = addr_for(8U);
-          cg.ldr(d, ptr(base, imm));
+          EmitLdrOffsetSafe(d, cg.x19, offset);
           CommitGpr(dst, d);
           break;
         }
         case hir::TypeName::kFloat32: {
           ScopedTempVec tv(*this, 0U, 0U);
           const VReg d = DestVec(dst, tv.V());
-          const auto [base, imm] = addr_for(4U);
-          cg.ldr(SRegFor(d.getIdx()), ptr(base, imm));
+          EmitLdrOffsetSafe(SRegFor(d.getIdx()), cg.x19, offset);
           CommitVec(dst, d);
           break;
         }
         case hir::TypeName::kFloat64: {
           ScopedTempVec tv(*this, 0U, 0U);
           const VReg d = DestVec(dst, tv.V());
-          const auto [base, imm] = addr_for(8U);
-          cg.ldr(DRegFor(d.getIdx()), ptr(base, imm));
+          EmitLdrOffsetSafe(DRegFor(d.getIdx()), cg.x19, offset);
           CommitVec(dst, d);
           break;
         }
         case hir::TypeName::kVec128: {
           ScopedTempVec tv(*this, 0U, 0U);
           const VReg d = DestVec(dst, tv.V());
-          const auto [base, imm] = addr_for(16U);
-          cg.ldr(QRegFor(d.getIdx()), ptr(base, imm));
+          EmitLdrOffsetSafe(QRegFor(d.getIdx()), cg.x19, offset);
           CommitVec(dst, d);
           break;
         }
@@ -161,64 +144,46 @@ bool A64Emitter::EmitMemInstr(const hir::HIRInstr* instr) {
     }
 
     case hir::Opcode::kStoreContext: {
-      const auto offset = static_cast<std::uint32_t>(instr->src1.offset);
+      const auto offset = static_cast<std::int64_t>(instr->src1.offset);
       const hir::HIRValue* val = instr->src2.value;
-
-      auto addr_for = [&](std::uint32_t scale,
-                          const XReg& addr_tmp) -> std::pair<XReg, std::uint32_t> {
-        const std::uint32_t max_imm = 4095U * scale;
-        if (offset <= max_imm && (offset & (scale - 1U)) == 0U) {
-          return {cg.x19, offset};
-        }
-        EmitLoadImm64(addr_tmp, offset);
-        cg.add(addr_tmp, cg.x19, addr_tmp);
-        return {addr_tmp, 0U};
-      };
 
       switch (val->type) {
         case hir::TypeName::kInt8: {
           const WReg s = LoadGpr32(val, cg.w16);
-          const auto [base, imm] = addr_for(1U, cg.x17);
-          cg.strb(s, ptr(base, imm));
+          EmitStrOffsetSafe(s, cg.x19, offset, 1U);
           break;
         }
         case hir::TypeName::kInt16: {
           const WReg s = LoadGpr32(val, cg.w16);
-          const auto [base, imm] = addr_for(2U, cg.x17);
-          cg.strh(s, ptr(base, imm));
+          EmitStrOffsetSafe(s, cg.x19, offset, 2U);
           break;
         }
         case hir::TypeName::kInt32: {
           const WReg s = LoadGpr32(val, cg.w16);
-          const auto [base, imm] = addr_for(4U, cg.x17);
-          cg.str(s, ptr(base, imm));
+          EmitStrOffsetSafe(s, cg.x19, offset, 4U);
           break;
         }
         case hir::TypeName::kInt64: {
           const XReg s = LoadGpr64(val, cg.x16);
-          const auto [base, imm] = addr_for(8U, cg.x17);
-          cg.str(s, ptr(base, imm));
+          EmitStrOffsetSafe(s, cg.x19, offset);
           break;
         }
         case hir::TypeName::kFloat32: {
           ScopedTempVec tv(*this, 0U, 0U);
           const VReg s = LoadVec(val, tv.V());
-          const auto [base, imm] = addr_for(4U, cg.x17);
-          cg.str(SRegFor(s.getIdx()), ptr(base, imm));
+          EmitStrOffsetSafe(SRegFor(s.getIdx()), cg.x19, offset);
           break;
         }
         case hir::TypeName::kFloat64: {
           ScopedTempVec tv(*this, 0U, 0U);
           const VReg s = LoadVec(val, tv.V());
-          const auto [base, imm] = addr_for(8U, cg.x17);
-          cg.str(DRegFor(s.getIdx()), ptr(base, imm));
+          EmitStrOffsetSafe(DRegFor(s.getIdx()), cg.x19, offset);
           break;
         }
         case hir::TypeName::kVec128: {
           ScopedTempVec tv(*this, 0U, 0U);
           const VReg s = LoadVec(val, tv.V());
-          const auto [base, imm] = addr_for(16U, cg.x17);
-          cg.str(QRegFor(s.getIdx()), ptr(base, imm));
+          EmitStrOffsetSafe(QRegFor(s.getIdx()), cg.x19, offset);
           break;
         }
         default:
@@ -501,7 +466,7 @@ bool A64Emitter::EmitMemInstr(const hir::HIRInstr* instr) {
       const auto flags = static_cast<hir::MemFlags>(instr->flags);
       const WReg ea_w = LoadGpr32(ea_val, cg.w17);
       // Align guest EA down to 128-byte cache line boundary.
-      cg.and_(cg.w17, ea_w, ~0x7FU);
+      EmitAndImmSafe(cg.w17, ea_w, ~0x7FU);
       EmitTranslateEaToX17(cg.w17, flags);
       cg.add(cg.x16, cg.x20, cg.x17);
 
@@ -511,7 +476,7 @@ bool A64Emitter::EmitMemInstr(const hir::HIRInstr* instr) {
         const std::uint32_t count = 128U / zva_block;
         for (std::uint32_t i = 0U; i < count; ++i) {
           if (i > 0U) {
-            cg.add(cg.x16, cg.x16, zva_block);
+            EmitAddImmSafe(cg.x16, cg.x16, static_cast<std::int64_t>(zva_block));
           }
           EmitDcZva(cg.x16);
         }

@@ -4,14 +4,20 @@
 #pragma once
 
 #include "xello/cpu/a64/a64_code_cache.h"
+#include "xello/cpu/a64/jit_symbol_table.h"
 #include "xello/cpu/ppc/ppc_context.h"
 #include "xello/memory/memory.h"
 
 #include <csetjmp>
 #include <csignal>
+#include <cstddef>
 #include <cstdint>
+#include <span>
+#include <vector>
 
 namespace xello::cpu::a64 {
+
+inline constexpr std::size_t max_guest_unwind_frames = 64U;
 
 enum class GuestFaultKind : std::uint8_t {
   kNone = 0,
@@ -30,7 +36,67 @@ struct GuestFaultRecord {
   std::uint32_t guest_addr = 0U;
   bool reservation_released = false;
   bool handled = false;
+  std::uintptr_t host_fp = 0U;
 };
+
+// Lightweight Xbox 360 PE/COFF .pdata RUNTIME_FUNCTION descriptor passed by callers (such as
+// xello-kernel RtlUnwind) without introducing a cpu->kernel dependency edge.
+struct GuestPdataEntry {
+  std::uint32_t begin_address = 0U;
+  std::uint32_t end_address = 0U;
+  std::uint32_t unwind_data = 0U;
+  std::uint32_t handler_address = 0U;
+};
+
+// Single frame resolved while unwinding Darwin arm64 x29/x30 chains and/or guest PPC r1 backchains.
+struct A64GuestUnwindFrame {
+  std::uintptr_t host_pc = 0U;
+  std::uintptr_t host_fp = 0U;
+  std::uint32_t guest_pc = 0U;
+  std::uint32_t guest_func_start = 0U;
+  std::uint32_t guest_func_end = 0U;
+  std::uint32_t guest_sp = 0U;
+  bool in_jit_code = false;
+};
+
+// Inputs for ComputeGuestUnwindState(); opaque `darwin_ucontext` keeps <sys/ucontext.h> and
+// Darwin arm64 thread-state macros strictly encapsulated inside a64_exception_handler.cc.
+struct A64GuestUnwindRequest {
+  const ppc::PPCContext* ctx = nullptr;
+  const memory::Memory* memory = nullptr;
+  const A64CodeCache* code_cache = nullptr;
+  const JitSymbolTable* symbol_table = nullptr;
+  std::span<const GuestPdataEntry> pdata_entries{};
+  const void* darwin_ucontext = nullptr;
+  std::uintptr_t start_host_pc = 0U;
+  std::uintptr_t start_host_fp = 0U;
+  std::uint32_t target_guest_sp = 0U;
+  std::uint32_t target_guest_ip = 0U;
+  std::size_t max_frames = max_guest_unwind_frames;
+};
+
+// Darwin-encapsulated unwind snapshot assisting guest .pdata SEH / RtlUnwind delivery.
+struct A64GuestFrameUnwindResult {
+  bool valid = false;
+  bool reached_target_frame = false;
+  std::uintptr_t faulting_host_pc = 0U;
+  std::uintptr_t faulting_host_fp = 0U;
+  std::uint32_t faulting_guest_pc = 0U;
+  std::uint32_t target_guest_sp = 0U;
+  std::uint32_t target_guest_ip = 0U;
+  std::uint32_t unwound_guest_sp = 0U;
+  std::uint32_t unwound_guest_lr = 0U;
+  std::uint32_t matched_pdata_begin = 0U;
+  std::uint32_t matched_pdata_end = 0U;
+  std::uint32_t matched_handler_addr = 0U;
+  std::vector<A64GuestUnwindFrame> frames;
+};
+
+// Walks host Darwin arm64 x29/x30 JIT frames (via A64CodeCache + JitSymbolTable) and/or guest
+// PowerPC r1 stack backchains against optional .pdata entries to compute target unwind state
+// without exposing Darwin arm64 ucontext internals to callers.
+[[nodiscard]] A64GuestFrameUnwindResult ComputeGuestUnwindState(
+    const A64GuestUnwindRequest& request);
 
 // Per-thread active guest execution context inspected by the POSIX/Mach signal handler.
 struct ActiveGuestThreadState {

@@ -14,6 +14,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <span>
 #include <thread>
@@ -57,6 +58,11 @@ struct RecordedSwap {
   std::uint32_t frontbuffer_ptr = 0U;
   std::uint32_t width = 0U;
   std::uint32_t height = 0U;
+};
+
+struct RecordedZpdEvent {
+  std::uint32_t event_type = 0U;
+  std::uint32_t guest_addr = 0U;
 };
 
 class RecordingCommandBackend final : public ICommandBackend {
@@ -134,6 +140,40 @@ class RecordingCommandBackend final : public ICommandBackend {
     invalidates_.push_back(state_mask);
   }
 
+  void OnVizQuery(const VizQueryInfo& info) override {
+    std::function<void(const VizQueryInfo&)> hook;
+    {
+      std::scoped_lock lock(mutex_);
+      viz_queries_.push_back(info);
+      hook = viz_query_hook_;
+    }
+    if (hook) {
+      hook(info);
+    }
+  }
+
+  void OnEventWriteZpd(std::uint32_t event_type, std::uint32_t guest_addr) override {
+    std::function<void(std::uint32_t, std::uint32_t)> hook;
+    {
+      std::scoped_lock lock(mutex_);
+      zpd_events_.push_back(RecordedZpdEvent{.event_type = event_type, .guest_addr = guest_addr});
+      hook = zpd_hook_;
+    }
+    if (hook) {
+      hook(event_type, guest_addr);
+    }
+  }
+
+  void SetVizQueryHook(std::function<void(const VizQueryInfo&)> hook) {
+    std::scoped_lock lock(mutex_);
+    viz_query_hook_ = std::move(hook);
+  }
+
+  void SetZpdHook(std::function<void(std::uint32_t, std::uint32_t)> hook) {
+    std::scoped_lock lock(mutex_);
+    zpd_hook_ = std::move(hook);
+  }
+
   std::vector<RecordedShaderLoad> Shaders() const {
     std::scoped_lock lock(mutex_);
     return shaders_;
@@ -166,6 +206,14 @@ class RecordingCommandBackend final : public ICommandBackend {
     std::scoped_lock lock(mutex_);
     return invalidates_;
   }
+  std::vector<VizQueryInfo> VizQueries() const {
+    std::scoped_lock lock(mutex_);
+    return viz_queries_;
+  }
+  std::vector<RecordedZpdEvent> ZpdEvents() const {
+    std::scoped_lock lock(mutex_);
+    return zpd_events_;
+  }
   std::uint32_t FlushCount() const noexcept { return flush_count_.load(std::memory_order_acquire); }
 
  private:
@@ -178,6 +226,10 @@ class RecordingCommandBackend final : public ICommandBackend {
   std::vector<RecordedSwap> swaps_;
   std::vector<std::uint32_t> interrupts_;
   std::vector<std::uint32_t> invalidates_;
+  std::vector<VizQueryInfo> viz_queries_;
+  std::vector<RecordedZpdEvent> zpd_events_;
+  std::function<void(const VizQueryInfo&)> viz_query_hook_;
+  std::function<void(std::uint32_t, std::uint32_t)> zpd_hook_;
   std::atomic<std::uint32_t> flush_count_{0U};
 };
 
@@ -1508,6 +1560,400 @@ TEST_CASE("RegisterName exhaustive coverage and CommandProcessor defensive error
   REQUIRE(cp.WaitUntilIdle(2000U));
   CHECK(cp.register_file().Read(Register::kScratchReg6) == 0x99887766U);
   cp.StopWorkerThread();
+}
+
+TEST_CASE("PM4 predicated tiling 64-bit SET_BIN_MASK/SELECT and Reset semantics",
+          "[gpu][pm4][command_processor]") {
+  CHECK(Pm4OpcodeName(Pm4Opcode::kSetPredication) == "PM4_SET_PREDICATION");
+  CHECK(Pm4OpcodeName(Pm4Opcode::kCondExec) == "PM4_COND_EXEC");
+  CHECK(Pm4OpcodeName(Pm4Opcode::kSetBinMask) == "PM4_SET_BIN_MASK");
+  CHECK(Pm4OpcodeName(Pm4Opcode::kSetBinSelect) == "PM4_SET_BIN_SELECT");
+  CHECK(Pm4OpcodeName(Pm4Opcode::kVizQuery) == "PM4_VIZ_QUERY");
+  CHECK(Pm4OpcodeName(Pm4Opcode::kEventWriteZpd) == "PM4_EVENT_WRITE_ZPD");
+
+  xello::memory::Memory mem;
+  REQUIRE(mem.Initialize());
+  RecordingCommandBackend backend;
+  CommandProcessor cp(&mem, &backend);
+
+  CHECK(cp.bin_mask() == 0xFFFFFFFFFFFFFFFFULL);
+  CHECK(cp.bin_select() == 0xFFFFFFFFFFFFFFFFULL);
+  CHECK_FALSE(cp.predication_active());
+  CHECK_FALSE(cp.predication_skip());
+
+  const std::uint32_t rb_base =
+      mem.AllocatePhysical(0x4000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
+  const std::uint32_t ib_addr =
+      mem.AllocatePhysical(0x4000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
+  REQUIRE(cp.InitializeRingBuffer(rb_base, 8U));  // 512 dwords
+
+  RbModeControl draw_mode{};
+  draw_mode.set_edram_mode(EdramMode::kColorDepth);
+  VgtDrawInitiator draw_init{};
+  draw_init.set_prim_type(PrimitiveType::kTriangleList);
+  draw_init.set_source_select(IndexSource::kAutoIndex);
+
+  // Indirect buffer runs inside the 64-bit bin state established in the primary ring buffer:
+  // bin_mask = 0x00010000_00000000, bin_select = 0x00020000_00000000 -> disjoint upper bits!
+  std::vector<std::uint32_t> ib_cmds;
+  auto push_ib = [&](std::initializer_list<std::uint32_t> words) {
+    ib_cmds.insert(ib_cmds.end(), words.begin(), words.end());
+  };
+  // Draw #1: predicated -> skipped because (bin_mask & bin_select) == 0.
+  push_ib({Pm4MakeType3Header(Pm4Opcode::kDrawIndx2, 2U, /*predicate=*/true), draw_init.raw, 3U});
+  // Unpredicated register write still executes.
+  push_ib({Pm4MakeType0Header(RegIndex(Register::kScratchReg0), 1U), 0xABCD1234U});
+  // Switch bin_select to 0x00010000_00000000 (big-endian word 0 = hi, word 1 = lo) -> matches!
+  push_ib({Pm4MakeType3Header(Pm4Opcode::kSetBinSelect, 2U), 0x00010000U, 0x00000000U});
+  // Draw #2: predicated -> executes!
+  push_ib({Pm4MakeType3Header(Pm4Opcode::kDrawIndx2, 2U, /*predicate=*/true), draw_init.raw, 6U});
+  // Switch bin_mask low bits off & high bits off -> disjoint again!
+  push_ib({Pm4MakeType3Header(Pm4Opcode::kSetBinMask, 2U), 0x00000000U, 0x00000008U});
+  // Draw #3 (PM4_DRAW_INDX): predicated -> skipped!
+  push_ib(
+      {Pm4MakeType3Header(Pm4Opcode::kDrawIndx, 3U, /*predicate=*/true), 0U, draw_init.raw, 9U});
+  WriteBufferWords(mem, ib_addr, ib_cmds);
+
+  std::vector<std::uint32_t> ring_cmds;
+  auto push_ring = [&](std::initializer_list<std::uint32_t> words) {
+    ring_cmds.insert(ring_cmds.end(), words.begin(), words.end());
+  };
+  push_ring({Pm4MakeType0Header(RegIndex(Register::kRbModeControl), 1U), draw_mode.raw});
+  // Set 64-bit bin_mask = 0x00010000_00000000 and bin_select = 0x00020000_00000000 in ring buffer.
+  push_ring({Pm4MakeType3Header(Pm4Opcode::kSetBinMask, 2U), 0x00010000U, 0x00000000U});
+  push_ring({Pm4MakeType3Header(Pm4Opcode::kSetBinSelect, 2U), 0x00020000U, 0x00000000U});
+  push_ring({Pm4MakeType3Header(Pm4Opcode::kIndirectBuffer, 2U), ib_addr,
+             static_cast<std::uint32_t>(ib_cmds.size())});
+
+  const std::uint32_t wptr =
+      WriteRingWords(mem, rb_base, cp.ring_buffer_size_dwords(), 0U, ring_cmds);
+  cp.UpdateWritePointer(wptr);
+  CHECK(cp.ProcessRingBufferOnce() == 4U);
+
+  CHECK(cp.bin_mask() == 0x0000000000000008ULL);
+  CHECK(cp.bin_select() == 0x0001000000000000ULL);
+  CHECK(cp.register_file().Read(Register::kScratchReg0) == 0xABCD1234U);
+
+  const auto draws = backend.Draws();
+  REQUIRE(draws.size() == 1U);
+  CHECK(draws[0].index_count == 6U);
+
+  const CommandProcessorStats stats = cp.Stats();
+  CHECK(stats.draws_dispatched == 1U);
+  CHECK(stats.bin_predicated_draws_skipped == 2U);
+  CHECK(stats.predicated_packets_skipped == 2U);
+
+  // Verify Reset() restores default all-ones bin masks, clears predication, stats, and registers.
+  cp.Reset();
+  CHECK(cp.bin_mask() == 0xFFFFFFFFFFFFFFFFULL);
+  CHECK(cp.bin_select() == 0xFFFFFFFFFFFFFFFFULL);
+  CHECK_FALSE(cp.predication_active());
+  CHECK_FALSE(cp.predication_skip());
+  CHECK(cp.Stats() == CommandProcessorStats{});
+  CHECK(cp.register_file().Read(Register::kScratchReg0) == 0U);
+}
+
+TEST_CASE("PM4_COND_EXEC executes and skips accurately in ring buffer and indirect buffer",
+          "[gpu][pm4][command_processor]") {
+  xello::memory::Memory mem;
+  REQUIRE(mem.Initialize());
+  RecordingCommandBackend backend;
+  CommandProcessor cp(&mem, &backend);
+
+  const std::uint32_t rb_base =
+      mem.AllocatePhysical(0x4000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
+  const std::uint32_t ib_addr =
+      mem.AllocatePhysical(0x4000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
+  const std::uint32_t cond_mem =
+      mem.AllocatePhysical(0x1000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
+  const std::uint32_t cond_phys = xello::memory::Memory::PhysicalMirrorToPhysical(cond_mem);
+
+  // Guest RAM condition words (written in Xbox 360 big-endian via mem.Write<uint32_t>).
+  mem.Write<std::uint32_t>(cond_mem + 0U, 0x00000000U);  // false
+  mem.Write<std::uint32_t>(cond_mem + 4U, 0x00000001U);  // true
+  mem.Write<std::uint32_t>(cond_mem + 8U, 0x000000A0U);  // bitmask test (bits 7 & 5 set)
+
+  // 1. Indirect buffer tests: 2-word false skip, 2-word true execute, 3-word masked skip/execute,
+  //    4-word Adreno/Xenos form, bin-predicated COND_EXEC skip, and malformed OOB skip clamp!
+  std::vector<std::uint32_t> ib_cmds;
+  auto push_ib = [&](std::initializer_list<std::uint32_t> words) {
+    ib_cmds.insert(ib_cmds.end(), words.begin(), words.end());
+  };
+
+  // False 2-word COND_EXEC skips 2 dwords (Type-0 write to SCRATCH_REG0).
+  push_ib({Pm4MakeType3Header(Pm4Opcode::kCondExec, 2U), cond_phys, 2U});
+  push_ib({Pm4MakeType0Header(RegIndex(Register::kScratchReg0), 1U), 0xBAD00000U});
+
+  // True 2-word COND_EXEC executes following Type-0 write to SCRATCH_REG1.
+  push_ib({Pm4MakeType3Header(Pm4Opcode::kCondExec, 2U), (cond_phys + 4U), 2U});
+  push_ib({Pm4MakeType0Header(RegIndex(Register::kScratchReg1), 1U), 0x11112222U});
+
+  // 3-word masked COND_EXEC: (0xA0 & 0x01) == 0 -> skips SCRATCH_REG2 write.
+  push_ib({Pm4MakeType3Header(Pm4Opcode::kCondExec, 3U),
+           (cond_phys + 8U) | static_cast<std::uint32_t>(Endian::k8in32), 0x00000001U, 2U});
+  push_ib({Pm4MakeType0Header(RegIndex(Register::kScratchReg2), 1U), 0xBAD00002U});
+
+  // 3-word masked COND_EXEC: (0xA0 & 0x20) != 0 -> executes SCRATCH_REG3 write.
+  push_ib({Pm4MakeType3Header(Pm4Opcode::kCondExec, 3U), cond_phys + 8U, 0x00000020U, 2U});
+  push_ib({Pm4MakeType0Header(RegIndex(Register::kScratchReg3), 1U), 0x33334444U});
+
+  // 4-word Adreno/Xenos CP_COND_EXEC form: false -> skips SCRATCH_REG4 write.
+  push_ib({Pm4MakeType3Header(Pm4Opcode::kCondExec, 4U), cond_phys, cond_phys, 0xFFFFFFFFU, 2U});
+  push_ib({Pm4MakeType0Header(RegIndex(Register::kScratchReg4), 1U), 0xBAD00004U});
+
+  // Bin-predicated COND_EXEC with disjoint bin_mask & bin_select skips its body even though
+  // condition word in guest RAM is non-zero!
+  push_ib({Pm4MakeType3Header(Pm4Opcode::kSetBinMask, 2U), 0U, 0x1U});
+  push_ib({Pm4MakeType3Header(Pm4Opcode::kSetBinSelect, 2U), 0U, 0x2U});
+  push_ib({Pm4MakeType3Header(Pm4Opcode::kCondExec, 2U, /*predicate=*/true), cond_phys + 4U, 2U});
+  push_ib({Pm4MakeType0Header(RegIndex(Register::kScratchReg5), 1U), 0xBAD00005U});
+  push_ib({Pm4MakeType3Header(Pm4Opcode::kSetBinMask, 2U), 0xFFFFFFFFU, 0xFFFFFFFFU});
+  push_ib({Pm4MakeType3Header(Pm4Opcode::kSetBinSelect, 2U), 0xFFFFFFFFU, 0xFFFFFFFFU});
+
+  // Sentinel write after all valid COND_EXEC blocks to prove exact cursor alignment.
+  push_ib({Pm4MakeType0Header(RegIndex(Register::kScratchReg6), 1U), 0x55556666U});
+
+  // Invalid address COND_EXEC must safely no-op without OOB read, followed by malformed huge
+  // skip_count that clamps cleanly to end of IB without OOB access.
+  push_ib({Pm4MakeType3Header(Pm4Opcode::kCondExec, 2U), 0x50000000U, 2U});
+  push_ib({Pm4MakeType3Header(Pm4Opcode::kCondExec, 2U), cond_phys, 0xFFFFFFFFU});
+  push_ib({Pm4MakeType0Header(RegIndex(Register::kScratchReg7), 1U), 0xBAD00007U});
+
+  WriteBufferWords(mem, ib_addr, ib_cmds);
+  REQUIRE(cp.ExecuteIndirectBuffer(ib_addr, static_cast<std::uint32_t>(ib_cmds.size())));
+
+  CHECK(cp.register_file().Read(Register::kScratchReg0) == 0U);
+  CHECK(cp.register_file().Read(Register::kScratchReg1) == 0x11112222U);
+  CHECK(cp.register_file().Read(Register::kScratchReg2) == 0U);
+  CHECK(cp.register_file().Read(Register::kScratchReg3) == 0x33334444U);
+  CHECK(cp.register_file().Read(Register::kScratchReg4) == 0U);
+  CHECK(cp.register_file().Read(Register::kScratchReg5) == 0U);
+  CHECK(cp.register_file().Read(Register::kScratchReg6) == 0x55556666U);
+  CHECK(cp.register_file().Read(Register::kScratchReg7) == 0U);
+  CHECK(cp.Stats().cond_exec_skipped == 5U);
+
+  // 2. Primary ring buffer test with wrap-around across a tiny 16-dword ring!
+  cp.Reset();
+  REQUIRE(cp.InitializeRingBuffer(rb_base, 3U));  // 16 dwords
+
+  // Advance rptr to dword 12 so the COND_EXEC + skipped body wraps across dword 15 -> 0!
+  std::vector<std::uint32_t> nops(12U, Pm4MakeType2Nop());
+  std::uint32_t wptr = WriteRingWords(mem, rb_base, 16U, 0U, nops);
+  cp.UpdateWritePointer(wptr);
+  CHECK(cp.ProcessRingBufferOnce() == 12U);
+  CHECK(cp.read_pointer() == 12U);
+
+  // Place COND_EXEC (3 dwords: 12,13,14) + skipped write (2 dwords: 15,0) + live write (2 dwords:
+  // 1,2) = 7 dwords total wrapping across the ring boundary!
+  const std::array<std::uint32_t, 7> wrapped_cond{
+      Pm4MakeType3Header(Pm4Opcode::kCondExec, 2U),
+      cond_phys,  // 0 -> skip 2 dwords across wrap boundary (15, 0)
+      2U,
+      Pm4MakeType0Header(RegIndex(Register::kScratchReg0), 1U),
+      0xDEAD0000U,
+      Pm4MakeType0Header(RegIndex(Register::kScratchReg1), 1U),
+      0xCAFE9999U,
+  };
+  wptr = WriteRingWords(mem, rb_base, 16U, 12U, wrapped_cond);
+  cp.UpdateWritePointer(wptr);
+  CHECK(cp.ProcessRingBufferOnce() == 2U);
+  CHECK(cp.read_pointer() == wptr);
+  CHECK(cp.register_file().Read(Register::kScratchReg0) == 0U);
+  CHECK(cp.register_file().Read(Register::kScratchReg1) == 0xCAFE9999U);
+  CHECK(cp.Stats().cond_exec_skipped == 1U);
+
+  // Malformed oversized skip_count inside ring buffer clamps safely to wptr without overshooting.
+  const std::array<std::uint32_t, 5> oob_ring_cond{
+      Pm4MakeType3Header(Pm4Opcode::kCondExec, 2U),
+      cond_phys,
+      500U,
+      Pm4MakeType0Header(RegIndex(Register::kScratchReg2), 1U),
+      0xDEAD2222U,
+  };
+  wptr = WriteRingWords(mem, rb_base, 16U, wptr, oob_ring_cond);
+  cp.UpdateWritePointer(wptr);
+  CHECK(cp.ProcessRingBufferOnce() == 1U);
+  CHECK(cp.read_pointer() == wptr);
+  CHECK(cp.register_file().Read(Register::kScratchReg2) == 0U);
+  CHECK(cp.Stats().cond_exec_skipped == 2U);
+}
+
+TEST_CASE("PM4_VIZ_QUERY, PM4_EVENT_WRITE_ZPD, and PM4_SET_PREDICATION guest RAM writeback",
+          "[gpu][pm4][command_processor]") {
+  // Verify minimal ICommandBackend subclass without OnVizQuery/OnEventWriteZpd overrides compiles.
+  class MinimalBackend final : public ICommandBackend {
+   public:
+    void OnShaderLoad(ShaderType, std::uint32_t, std::span<const std::uint32_t>) override {}
+    void OnDraw(const DrawCallInfo&) override {}
+    void OnResolve(const ResolveInfo&) override {}
+    void OnMemoryWrite(std::uint32_t, std::uint64_t, bool, Endian) override {}
+    void OnEventWrite(std::uint32_t) override {}
+    void OnSwap(std::uint32_t, std::uint32_t, std::uint32_t) override {}
+  };
+  MinimalBackend minimal_backend;
+  minimal_backend.OnVizQuery(VizQueryInfo{});
+  minimal_backend.OnEventWriteZpd(0x15U, 0U);
+
+  xello::memory::Memory mem;
+  REQUIRE(mem.Initialize());
+  RecordingCommandBackend backend;
+  CommandProcessor cp(&mem, &backend);
+
+  const std::uint32_t ib_addr =
+      mem.AllocatePhysical(0x4000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
+  const std::uint32_t query_mem =
+      mem.AllocatePhysical(0x1000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
+  const std::uint32_t query_phys = xello::memory::Memory::PhysicalMirrorToPhysical(query_mem);
+
+  // Verify additive registers (VGT_EVENT_INITIATOR, PA_SC_VIZ_QUERY, RB_SAMPLE_COUNT_ADDR,
+  // PA_SU_POLY_OFFSET_*) work cleanly in RegisterFile.
+  PaScVizQuery viz_reg{};
+  viz_reg.set_viz_query_ena(true);
+  viz_reg.set_viz_query_id(19U);
+  viz_reg.set_kill_pix_post_hi_z(true);
+  viz_reg.set_kill_pix_post_detail_z(false);
+  cp.register_file().Write(Register::kPaScVizQuery, viz_reg.raw);
+  CHECK(cp.register_file().pa_sc_viz_query().viz_query_ena());
+  CHECK(cp.register_file().pa_sc_viz_query().viz_query_id() == 19U);
+  CHECK(cp.register_file().pa_sc_viz_query().kill_pix_post_hi_z());
+  CHECK_FALSE(cp.register_file().pa_sc_viz_query().kill_pix_post_detail_z());
+
+  cp.register_file().WriteFloat(Register::kPaSuPolyOffsetFrontScale, 1.5F);
+  cp.register_file().WriteFloat(Register::kPaSuPolyOffsetFrontOffset, -0.0005F);
+  cp.register_file().WriteFloat(Register::kPaSuPolyOffsetBackScale, 2.0F);
+  cp.register_file().WriteFloat(Register::kPaSuPolyOffsetBackOffset, 0.001F);
+  CHECK(cp.register_file().pa_su_poly_offset_front_scale() == Catch::Approx(1.5F));
+  CHECK(cp.register_file().pa_su_poly_offset_front_offset() == Catch::Approx(-0.0005F));
+  CHECK(cp.register_file().pa_su_poly_offset_back_scale() == Catch::Approx(2.0F));
+  CHECK(cp.register_file().pa_su_poly_offset_back_offset() == Catch::Approx(0.001F));
+
+  // Slot layout inside query_mem:
+  //   +0x00: PM4_VIZ_QUERY default fallback writeback slot (initialized to 0)
+  //   +0x04: PM4_VIZ_QUERY custom backend override slot (initialized to 0)
+  //   +0x20: PM4_EVENT_WRITE_ZPD 8-dword D3D9 sentinel block (0xFFFFFEED) via RB_SAMPLE_COUNT_ADDR
+  //   +0x60: PM4_EVENT_WRITE_ZPD explicit 2-word backend override slot
+  //   +0x80: PM4_SET_PREDICATION occluded slot (0)
+  //   +0x84: PM4_SET_PREDICATION visible slot (0x80000001)
+  mem.Write<std::uint32_t>(query_mem + 0x00U, 0U);
+  mem.Write<std::uint32_t>(query_mem + 0x04U, 0U);
+  for (std::uint32_t i = 0U; i < 8U; ++i) {
+    mem.Write<std::uint32_t>(query_mem + 0x20U + (i * 4U), pm4_zpd_sentinel);
+  }
+  mem.Write<std::uint32_t>(query_mem + 0x60U, 0U);
+  mem.Write<std::uint32_t>(query_mem + 0x80U, 0U);
+  mem.Write<std::uint32_t>(query_mem + 0x84U, pm4_viz_query_done_bit | 1U);
+
+  // Configure hooks that overwrite ONLY the dedicated override slots (+0x04 and +0x60).
+  backend.SetVizQueryHook([&](const VizQueryInfo& info) {
+    if (info.is_end && info.guest_addr == (query_phys + 0x04U)) {
+      mem.Write<std::uint32_t>(query_mem + 0x04U, pm4_viz_query_done_bit | 0x77U);
+    }
+  });
+  backend.SetZpdHook([&](std::uint32_t /*event_type*/, std::uint32_t guest_addr) {
+    if (guest_addr == (query_phys + 0x60U)) {
+      mem.Write<std::uint32_t>(query_mem + 0x60U, pm4_viz_query_done_bit | 0x200U);
+    }
+  });
+
+  RbModeControl draw_mode{};
+  draw_mode.set_edram_mode(EdramMode::kColorDepth);
+  RbModeControl copy_mode{};
+  copy_mode.set_edram_mode(EdramMode::kCopy);
+  VgtDrawInitiator draw_init{};
+  draw_init.set_prim_type(PrimitiveType::kTriangleList);
+  draw_init.set_source_select(IndexSource::kAutoIndex);
+
+  std::vector<std::uint32_t> cmds;
+  auto push = [&](std::initializer_list<std::uint32_t> words) {
+    cmds.insert(cmds.end(), words.begin(), words.end());
+  };
+
+  // 1. PM4_VIZ_QUERY begin + end on default slot (+0x00) -> fallback writes 0x80000001 BE!
+  push({Pm4MakeType3Header(Pm4Opcode::kVizQuery, 2U), Pm4MakeVizQueryWord(5U, false),
+        query_phys + 0x00U});
+  push({Pm4MakeType3Header(Pm4Opcode::kVizQuery, 2U), Pm4MakeVizQueryWord(5U, true),
+        query_phys + 0x00U});
+
+  // 2. PM4_VIZ_QUERY end on backend-handled slot (+0x04) -> backend's 0x80000077 preserved!
+  push({Pm4MakeType3Header(Pm4Opcode::kVizQuery, 2U), Pm4MakeVizQueryWord(6U, true),
+        query_phys + 0x04U});
+
+  // 3. PM4_EVENT_WRITE_ZPD 1-word form targeting RB_SAMPLE_COUNT_ADDR (+0x20, 8-dword sentinel
+  //    block) -> updates VGT_EVENT_INITIATOR, writes 0x80000001 at +0x20, replaces 0xFFFFFEED
+  //    sentinels so guest occlusion polls never deadlock!
+  push({Pm4MakeType0Header(RegIndex(Register::kRbSampleCountAddr), 1U), query_phys + 0x20U});
+  push({Pm4MakeType3Header(Pm4Opcode::kEventWriteZpd, 1U), 0x15U});
+
+  // 4. PM4_EVENT_WRITE_ZPD 2-word explicit address on backend-handled slot (+0x60).
+  push({Pm4MakeType3Header(Pm4Opcode::kEventWriteZpd, 2U), 0x16U,
+        (query_phys + 0x60U) | static_cast<std::uint32_t>(Endian::k8in32)});
+
+  // 5. PM4_SET_PREDICATION (DRAW_VISIBLE): occluded slot (+0x80 == 0) skips scene draw,
+  //    while eDRAM resolve (kCopy) still runs; CONTINUE with visible slot (+0x84) unskips;
+  //    DRAW_NOT_VISIBLE with visible slot (+0x84) skips; kClear restores normal drawing.
+  push({Pm4MakeType0Header(RegIndex(Register::kRbModeControl), 1U), draw_mode.raw});
+  push({Pm4MakeType3Header(Pm4Opcode::kSetPredication, 2U), query_phys + 0x80U,
+        Pm4MakePredicationControl(Pm4PredicationOp::kZPass, /*draw_visible=*/true, false)});
+  push({Pm4MakeType3Header(Pm4Opcode::kDrawIndx2, 2U), draw_init.raw, 3U});  // skipped!
+  push({Pm4MakeType0Header(RegIndex(Register::kRbModeControl), 1U), copy_mode.raw});
+  push({Pm4MakeType3Header(Pm4Opcode::kDrawIndx2, 2U), draw_init.raw, 3U});  // resolve runs!
+  push({Pm4MakeType0Header(RegIndex(Register::kRbModeControl), 1U), draw_mode.raw});
+  // CONTINUE with visible result (+0x84) -> visible, draw #1 executes!
+  push({Pm4MakeType3Header(Pm4Opcode::kSetPredication, 2U), query_phys + 0x84U,
+        Pm4MakePredicationControl(Pm4PredicationOp::kZPass, /*draw_visible=*/true, true)});
+  push({Pm4MakeType3Header(Pm4Opcode::kDrawIndx2, 2U), draw_init.raw, 12U});  // executes!
+  // DRAW_NOT_VISIBLE against visible result (+0x84) -> skipped!
+  push({Pm4MakeType3Header(Pm4Opcode::kSetPredication, 2U), query_phys + 0x84U,
+        Pm4MakePredicationControl(Pm4PredicationOp::kZPass, /*draw_visible=*/false, false)});
+  push({Pm4MakeType3Header(Pm4Opcode::kDrawIndx2, 2U), draw_init.raw, 15U});  // skipped!
+  // Clear predication -> draw #2 executes!
+  push({Pm4MakeType3Header(Pm4Opcode::kSetPredication, 2U), 0U,
+        Pm4MakePredicationControl(Pm4PredicationOp::kClear, false, false)});
+  push({Pm4MakeType3Header(Pm4Opcode::kDrawIndx2, 2U), draw_init.raw, 18U});  // executes!
+
+  WriteBufferWords(mem, ib_addr, cmds);
+  REQUIRE(cp.ExecuteIndirectBuffer(ib_addr, static_cast<std::uint32_t>(cmds.size())));
+
+  // Verify VIZ_QUERY writebacks & callbacks.
+  CHECK(mem.Read<std::uint32_t>(query_mem + 0x00U) == (pm4_viz_query_done_bit | 1U));
+  CHECK(mem.Read<std::uint32_t>(query_mem + 0x04U) == (pm4_viz_query_done_bit | 0x77U));
+  const auto viz_calls = backend.VizQueries();
+  REQUIRE(viz_calls.size() == 3U);
+  CHECK(viz_calls[0].query_id == 5U);
+  CHECK_FALSE(viz_calls[0].is_end);
+  CHECK(viz_calls[1].query_id == 5U);
+  CHECK(viz_calls[1].is_end);
+  CHECK(viz_calls[2].query_id == 6U);
+  CHECK(viz_calls[2].is_end);
+
+  // Verify EVENT_WRITE_ZPD writebacks, sentinel clearing, and callbacks.
+  CHECK(cp.register_file().vgt_event_initiator() == 0x16U);
+  CHECK(mem.Read<std::uint32_t>(query_mem + 0x20U) == (pm4_viz_query_done_bit | 1U));
+  CHECK(mem.Read<std::uint32_t>(query_mem + 0x20U + 16U) == 1U);  // ZPass_A sentinel replaced!
+  CHECK(mem.Read<std::uint32_t>(query_mem + 0x20U + 4U) == 0U);   // Other sentinels cleared!
+  CHECK(mem.Read<std::uint32_t>(query_mem + 0x60U) == (pm4_viz_query_done_bit | 0x200U));
+  const auto zpd_calls = backend.ZpdEvents();
+  REQUIRE(zpd_calls.size() == 2U);
+  CHECK(zpd_calls[0].event_type == 0x15U);
+  CHECK(zpd_calls[0].guest_addr == query_phys + 0x20U);
+  CHECK(zpd_calls[1].event_type == 0x16U);
+  CHECK(zpd_calls[1].guest_addr == query_phys + 0x60U);
+
+  // Verify SET_PREDICATION draws, resolves, and telemetry stats.
+  const auto draws = backend.Draws();
+  REQUIRE(draws.size() == 2U);
+  CHECK(draws[0].index_count == 12U);
+  CHECK(draws[1].index_count == 18U);
+  CHECK(backend.Resolves().size() == 1U);
+  CHECK_FALSE(cp.predication_active());
+  CHECK_FALSE(cp.predication_skip());
+
+  const CommandProcessorStats stats = cp.Stats();
+  CHECK(stats.viz_queries_executed == 3U);
+  CHECK(stats.zpd_events_written == 2U);
+  CHECK(stats.draws_dispatched == 2U);
+  CHECK(stats.resolves_dispatched == 1U);
+  CHECK(stats.bin_predicated_draws_skipped == 2U);
 }
 
 }  // namespace xello::gpu

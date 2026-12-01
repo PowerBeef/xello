@@ -59,6 +59,8 @@ class XFile final : public XObject {
 
   [[nodiscard]] std::uint32_t SetPosition(std::uint64_t new_position);
   [[nodiscard]] std::uint32_t SetLength(std::uint64_t new_length);
+  [[nodiscard]] std::uint32_t Flush();
+  [[nodiscard]] std::uint32_t CommitAtomic();
   [[nodiscard]] std::uint32_t QueryInfo(FileInfo* out_info) const;
 
   void Close();

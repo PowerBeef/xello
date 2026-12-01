@@ -9,12 +9,14 @@
 #include "xello/kernel/kernel_state.h"
 #include "xello/kernel/xam.h"
 #include "xello/kernel/xnotify_listener.h"
+#include "xello/vfs/host_path_device.h"
 
 #include <algorithm>
 #include <array>
 #include <cstdio>
 #include <fstream>
 #include <iomanip>
+#include <span>
 #include <sstream>
 #include <utility>
 
@@ -537,11 +539,7 @@ bool ProfileManager::SaveSlotLocked(const SlotState& slot) const {
     return false;
   }
 
-  std::ofstream os(path, std::ios::binary | std::ios::trunc);
-  if (!os) {
-    return false;
-  }
-
+  std::ostringstream os(std::ios::binary);
   WriteLeU32(os, gpd_file_magic);
   WriteLeU32(os, gpd_file_version);
   WriteLeU64(os, slot.profile.xuid);
@@ -584,7 +582,13 @@ bool ProfileManager::SaveSlotLocked(const SlotState& slot) const {
     WriteLeString(os, ach.unachieved_description);
   }
 
-  return static_cast<bool>(os);
+  if (!os) {
+    return false;
+  }
+  const std::string blob = os.str();
+  return vfs::WriteHostFileAtomic(
+             path, std::span<const std::byte>(reinterpret_cast<const std::byte*>(blob.data()),
+                                              blob.size())) == vfs::VfsStatus::kSuccess;
 }
 
 bool ProfileManager::LoadSlotLocked(SlotState& slot) const {

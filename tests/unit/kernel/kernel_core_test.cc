@@ -954,7 +954,7 @@ TEST_CASE("WaitMultiple WaitAny/WaitAll and alertable-wait APC delivery",
   CHECK(tls.AllocateSlot() == invalid_tls_slot);
   CHECK(tls.FreeSlot(42U));
   CHECK_FALSE(tls.FreeSlot(42U));
-  CHECK_FALSE(tls.FreeSlot(999U));
+  CHECK_FALSE(tls.FreeSlot(max_tls_slots + 1U));
   CHECK(tls.AllocateSlot() == 42U);
 
   ks.FreeKernelMemory(apc_out_addr);

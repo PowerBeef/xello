@@ -490,3 +490,70 @@ nonisolated struct XelloEngineHandle: ~Copyable {
     return string.withCString { body($0) }
   }
 }
+
+nonisolated extension XelloEngineHandle {
+  static func inspectPackageExecutables(
+    at containerPath: String,
+    maxEntries: Int = 32
+  ) -> [PackageExecutableEntry] {
+    guard !containerPath.isEmpty, maxEntries > 0 else { return [] }
+    var rawEntries = [XelloExecutableEntry](
+      repeating: XelloExecutableEntry(),
+      count: maxEntries
+    )
+    var count: UInt32 = 0
+    let status: Int32 = containerPath.withCString { pathPtr in
+      rawEntries.withUnsafeMutableBufferPointer { bufPtr in
+        guard let base = bufPtr.baseAddress else { return -1 }
+        return xello_inspect_package_executables(pathPtr, base, UInt32(bufPtr.count), &count)
+      }
+    }
+    guard status == 0, count > 0 else { return [] }
+    let validCount = min(Int(count), rawEntries.count)
+    return (0..<validCount).map { idx in
+      let entry = rawEntries[idx]
+      let relPath = Self.extractCString(from: entry.relative_path)
+      return PackageExecutableEntry(
+        relativePath: relPath,
+        titleID: entry.title_id,
+        isDefault: entry.is_default != 0
+      )
+    }
+  }
+
+  func launchExecutableAsync(
+    containerPath: String,
+    xexRelativePath: String?,
+    profilesDir: String?,
+    patchesDir: String?
+  ) -> Bool {
+    let status: Int32 = containerPath.withCString { pathPtr in
+      Self.withOptionalCString(xexRelativePath) { xexPtr in
+        Self.withOptionalCString(profilesDir) { profPtr in
+          Self.withOptionalCString(patchesDir) { patchPtr in
+            xello_engine_launch_executable_async(rawPointer, pathPtr, xexPtr, profPtr, patchPtr)
+          }
+        }
+      }
+    }
+    return status == 0
+  }
+
+  var readbackMode: ReadbackMode {
+    ReadbackMode(bridgeValue: xello_engine_get_readback_mode(rawPointer))
+  }
+
+  @discardableResult
+  func setReadbackMode(_ mode: ReadbackMode) -> Bool {
+    xello_engine_set_readback_mode(rawPointer, mode.bridgeValue) == 0
+  }
+
+  var licenseMask: UInt32 {
+    xello_engine_get_license_mask(rawPointer)
+  }
+
+  @discardableResult
+  func setLicenseMask(_ mask: UInt32) -> Bool {
+    xello_engine_set_license_mask(rawPointer, mask) == 0
+  }
+}

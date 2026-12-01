@@ -36,10 +36,13 @@ nonisolated enum AccessibilityID {
 
   static let libraryInspector = "library.inspector"
   static let libraryTomlEditor = "library.tomlEditor"
+  static let libraryXexPicker = "library.xexPicker"
   static let viewportPerfHud = "viewport.perfHud"
   static let settingsFrameInterpToggle = "settings.frameInterpToggle"
   static let settingsTargetFpsPicker = "settings.targetFpsPicker"
   static let settingsResolutionScalePicker = "settings.resolutionScalePicker"
+  static let settingsReadbackModePicker = "settings.readbackModePicker"
+  static let settingsLicenseMaskPicker = "settings.licenseMaskPicker"
   static let settingsAudioForceStereoToggle = "settings.audioForceStereoToggle"
   static let settingsAudioMuteToggle = "settings.audioMuteToggle"
   static let settingsRumbleToggle = "settings.rumbleToggle"

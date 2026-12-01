@@ -16,6 +16,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -56,6 +57,12 @@ struct KernelConfig {
   std::uint32_t kernel_heap_size = 16U * 1024U * 1024U;
   bool register_default_metadata = true;
   bool install_default_resolve_callback = true;
+
+  // Optional writable host directories backing \Device\Harddisk0\Cache0 (cache:) and
+  // \Device\Harddisk0\SystemAuxPartition (scratch:). When empty, KernelState mounts dedicated
+  // ephemeral host temp directories (never inside games/) and cleans them up on Shutdown().
+  std::filesystem::path cache_root;
+  std::filesystem::path scratch_root;
 };
 
 // Header-clean summary of the first guarded guest fault/trap recorded on any XThread.
@@ -255,6 +262,12 @@ class KernelState {
   std::atomic<std::uint32_t> process_type_{1U};  // 1 = User/Title process
   std::atomic<bool> title_termination_requested_{false};
   std::atomic<std::uint32_t> title_exit_code_{0U};
+
+  // Writable host mount tracking for cache: (\Device\Harddisk0\Cache0) and
+  // scratch: (\Device\Harddisk0\SystemAuxPartition).
+  bool mounted_cache_device_ = false;
+  bool mounted_scratch_device_ = false;
+  std::filesystem::path ephemeral_mount_root_;
 };
 
 }  // namespace xello::kernel

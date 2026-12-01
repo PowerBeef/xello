@@ -7,6 +7,7 @@
 #include "xello/gpu/common/edram_math.h"
 #include "xello/gpu/common/registers.h"
 #include "xello/gpu/common/xenos.h"
+#include "xello/gpu/metal4/edram_rov.h"
 #include "xello/gpu/metal4/metal4_barrier_tracker.h"
 
 #include <array>
@@ -22,7 +23,31 @@ namespace xello::gpu::metal4 {
 
 class Metal4Context;
 
-// Configuration for the 10 MiB Xenos eDRAM Tier-A Native TBDR engine.
+// Exact Xenos R500 / Adreno a2xx Primitive Assembly Polygon-Offset register indices (IEEE float32).
+inline constexpr std::uint32_t k_reg_pa_su_poly_offset_front_scale = 0x2380U;
+inline constexpr std::uint32_t k_reg_pa_su_poly_offset_front_offset = 0x2381U;
+inline constexpr std::uint32_t k_reg_pa_su_poly_offset_back_scale = 0x2382U;
+inline constexpr std::uint32_t k_reg_pa_su_poly_offset_back_offset = 0x2383U;
+
+// P0-7: Tier-A hardware decal depth-bias parameters mapped from Xenos PA_SU_POLY_OFFSET_*
+// registers, PA_SU_SC_MODE_CNTL, and RB_DEPTH_INFO (D24S8 / D24FS8 20e4) onto Metal's
+// MTL4RenderCommandEncoder::setDepthBias:slopeScale:clamp: (Depth32Float_Stencil8).
+struct TierADepthBiasParams {
+  bool enabled = false;
+  bool using_back_face = false;
+  DepthRenderTargetFormat depth_format = DepthRenderTargetFormat::kD24S8;
+  float depth_bias = 0.0F;
+  float slope_scale = 0.0F;
+  float clamp = 0.0F;
+
+  [[nodiscard]] constexpr bool operator==(const TierADepthBiasParams&) const noexcept = default;
+};
+
+// Pure C++23 helper computing exact Tier-A hardware depth bias parameters for Metal's
+// Depth32Float_Stencil8 attachment from Xenos GPU register state (safe to invoke headlessly).
+[[nodiscard]] TierADepthBiasParams ComputeTierADepthBias(const RegisterFile& regs) noexcept;
+
+// Configuration for the 10 MiB Xenos eDRAM Two-Tier (Tier-A TBDR + Tier-B ROV) engine.
 struct EdramManagerConfig {
   bool prefer_memoryless_transient = true;
   bool force_tier_b_telemetry = false;
@@ -50,6 +75,7 @@ struct EdramRenderPassRequest {
   std::uint8_t clear_stencil_value = 0U;
   bool enable_depth_stencil = true;
   bool enable_multisample_resolve_target = false;
+  bool force_tier_a = false;  // True -> force Tier-A TBDR (e.g. mesh/tess passes)
 };
 
 // Resolved metadata for the active prepared render pass.
@@ -57,6 +83,9 @@ struct EdramActivePassInfo {
   EdramTier evaluated_tier = EdramTier::kTierA_NativeTBDR;
   EdramTier executed_tier = EdramTier::kTierA_NativeTBDR;
   EdramEscalationReason escalation_reason = EdramEscalationReason::kNone;
+  EdramTierTransition tier_transition = EdramTierTransition::kNone;
+  BarrierRecord tier_transition_barrier{};
+  std::uint32_t sync_tile_count = 0U;
   std::uint32_t width = 0U;
   std::uint32_t height = 0U;
   std::uint8_t sample_count = 1U;
@@ -120,9 +149,16 @@ struct EdramDepthTransferRequest {
   bool clear_after_resolve = false;
 };
 
-// Telemetry counters for Phase 5 Tier-A Native TBDR and Phase 7 Tier-B ROV escalation planning.
+// Telemetry counters for Two-Tier 10 MiB eDRAM (Tier-A Native TBDR + Tier-B Bit-Exact ROV).
 struct EdramManagerStats {
   EdramTrackerStats tracker{};
+  std::uint64_t tier_a_passes = 0U;
+  std::uint64_t tier_b_passes = 0U;
+  std::uint64_t tier_escalations = 0U;
+  std::uint64_t tier_deescalations = 0U;
+  std::uint64_t tier_a_to_b_materializations = 0U;
+  std::uint64_t tier_b_to_a_unpacks = 0U;
+  std::uint64_t tier_transition_barriers = 0U;
   std::uint64_t tier_b_escalation_candidates = 0U;
   std::uint32_t seen_escalation_reasons_mask = 0U;
   std::uint64_t memoryless_color_allocations = 0U;
@@ -136,6 +172,7 @@ struct EdramManagerStats {
   std::uint64_t depth_uploads_dispatched = 0U;
   std::uint64_t msaa_custom_position_passes = 0U;
   std::uint64_t depth_bounds_applications = 0U;
+  std::uint64_t depth_bias_applications = 0U;
   std::uint64_t tile_pso_compilations = 0U;
   std::uint64_t compute_pso_compilations = 0U;
 
@@ -168,6 +205,16 @@ class EdramManager {
   void Shutdown();
 
   [[nodiscard]] bool IsInitialized() const noexcept;
+
+  // Attaches the live Tier-B EdramRovEngine and Metal4BarrierTracker so PrepareRenderPass()
+  // executes real Tier-A <-> Tier-B escalations, tile materializations/unpacks, and explicit
+  // MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias barriers.
+  void AttachRovEngine(EdramRovEngine* rov_engine,
+                       Metal4BarrierTracker* barrier_tracker = nullptr) noexcept;
+  [[nodiscard]] EdramRovEngine* rov_engine() noexcept;
+  [[nodiscard]] const EdramRovEngine* rov_engine() const noexcept;
+  [[nodiscard]] EdramTierPolicy& tier_policy() noexcept;
+  [[nodiscard]] const EdramTierPolicy& tier_policy() const noexcept;
 
   // Evaluates EdramTileTracker, allocates/acquires Memoryless or Private+Lossless attachments,
   // configures exact Xenos MSAA sample positions, and prepares the MTL4RenderPassDescriptor.

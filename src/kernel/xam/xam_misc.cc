@@ -5,6 +5,7 @@
 #include "xello/kernel/hle_abi.h"
 #include "xello/kernel/kernel_state.h"
 #include "xello/kernel/xam.h"
+#include "xello/kernel/xboxkrnl.h"
 #include "xello/kernel/xevent.h"
 #include "xello/kernel/xex_headers.h"
 #include "xello/kernel/xnotify_listener.h"
@@ -12,6 +13,7 @@
 #include "xam_internal.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -354,6 +356,17 @@ void XamShowDirtyDiscErrorUI_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 // Overlapped Result, Memory, ExecutionId, Locale/Language, Loader & Tasks
 // ============================================================================
 
+// Ordinal 0x01F7 (503): XMsgStartIORequest(app, message, buffer_ptr, buffer_len, overlapped_ptr)
+void XMsgStartIORequest_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t overlapped_ptr = ArgGuestAddr(ctx, 4U);
+  if (overlapped_ptr != 0U) {
+    CompleteOverlapped(ks, overlapped_ptr, x_error_success, 0U);
+    ReturnU32(ctx, x_error_io_pending);
+    return;
+  }
+  ReturnU32(ctx, x_error_success);
+}
+
 // Ordinal 0x01FB (507) & 0x043B (1083): XamGetOverlappedResult / XGetOverlappedResult
 void XamGetOverlappedResult_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t overlapped_ptr = ArgGuestAddr(ctx, 0U);
@@ -490,6 +503,41 @@ void XamGetExecutionId_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   ks.memory()->CopyToGuest(exec_addr, &raw, sizeof(raw));
   ks.memory()->Write<std::uint32_t>(out_ptr, exec_addr);
   ReturnU32(ctx, x_error_success);
+}
+
+// Ordinal 0x03CA (970): XGetAudioFlags()
+void XGetAudioFlags_Shim(KernelState& /*ks*/, cpu::ppc::PPCContext& ctx) {
+  // Stereo + Dolby Digital (AC3) enabled (matches XCONFIG_USER_AUDIO_FLAGS = 0x00010001).
+  ReturnU32(ctx, 0x00010001U);
+}
+
+// Ordinal 0x03CB (971): XGetAVPack()
+void XGetAVPack_Shim(KernelState& /*ks*/, cpu::ppc::PPCContext& ctx) {
+  // Report HDTV / HDMI AV pack connected (0x00030000 = XC_VIDEO_AV_PACK_HDTV / HDMI).
+  ReturnU32(ctx, 0x00030000U);
+}
+
+// Ordinal 0x03CC (972): XGetGameRegion()
+void XGetGameRegion_Shim(KernelState& /*ks*/, cpu::ppc::PPCContext& ctx) {
+  // North America / NTSC-U (0x00FF, matching ExConsoleGameRegion).
+  ReturnU32(ctx, 0x000000FFU);
+}
+
+// Ordinal 0x03CF (975): XGetVideoFlags()
+void XGetVideoFlags_Shim(KernelState& /*ks*/, cpu::ppc::PPCContext& ctx) {
+  // Widescreen + 720p HDTV enabled (0x00050000).
+  ReturnU32(ctx, 0x00050000U);
+}
+
+// Ordinal 0x03D0 (976): XGetVideoStandard()
+void XGetVideoStandard_Shim(KernelState& /*ks*/, cpu::ppc::PPCContext& ctx) {
+  // NTSC-M (1).
+  ReturnU32(ctx, 1U);
+}
+
+// Ordinal 0x03D1 (977): XGetVideoMode(XVIDEO_MODE* mode)
+void XGetVideoMode_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  xboxkrnl::VdQueryVideoMode(ks, ctx);
 }
 
 // Ordinal 0x03CE (974) & 0x04A9 (1193): XapipGetLocale / XamGetLocale
@@ -690,7 +738,10 @@ XamState::XamState(KernelState* kernel_state, const XamConfig& config)
       ui_callback_(config.ui_callback),
       language_(config.language),
       locale_(config.locale) {
-  content_manager_.SetLicenseMask(config.license_mask);
+  // Only override the dynamic `xam.license_mask` CVar when the caller specified a custom mask.
+  if (config.license_mask != default_offline_license_mask) {
+    content_manager_.SetLicenseMask(config.license_mask);
+  }
   for (const std::filesystem::path& dlc_dir : config.dlc_search_dirs) {
     (void)content_manager_.RegisterDlcSearchDirectory(dlc_dir);
   }
@@ -781,6 +832,7 @@ void CompleteOverlapped(KernelState& ks, std::uint32_t overlapped_guest_ptr, std
   ov.length = length;
   ov.extended_error = extended_error;
   ks.memory()->CopyToGuest(overlapped_guest_ptr, &ov, sizeof(ov));
+  std::atomic_thread_fence(std::memory_order_release);
 
   const std::uint32_t event_handle = ov.event.Value();
   if (event_handle != 0U && event_handle != x_invalid_handle_value) {
@@ -847,6 +899,7 @@ std::size_t RegisterXamMiscExports(KernelState& ks) {
   detail::RegisterHleOrdinal(ks, lib, 0x01CFU, "XamGetCurrentTitleId", &XamGetCurrentTitleId_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x01EAU, "XamAlloc", &XamAlloc_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x01ECU, "XamFree", &XamFree_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x01F7U, "XMsgStartIORequest", &XMsgStartIORequest_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x01FBU, "XamGetOverlappedResult",
                              &XamGetOverlappedResult_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x0280U, "XamGetExecutionId", &XamGetExecutionId_Shim);
@@ -870,15 +923,21 @@ std::size_t RegisterXamMiscExports(KernelState& ks) {
   detail::RegisterHleOrdinal(ks, lib, 0x02D9U, "XamShowDirtyDiscErrorUI",
                              &XamShowDirtyDiscErrorUI_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x02DCU, "XamShowMessageBoxUIEx", &XamShowMessageBoxUI_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x03CAU, "XGetAudioFlags", &XGetAudioFlags_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x03CBU, "XGetAVPack", &XGetAVPack_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x03CCU, "XGetGameRegion", &XGetGameRegion_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x03CDU, "XGetLanguage", &XamGetLanguage_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x03CEU, "XapipGetLocale", &XamGetLocale_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x03CFU, "XGetVideoFlags", &XGetVideoFlags_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x03D0U, "XGetVideoStandard", &XGetVideoStandard_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x03D1U, "XGetVideoMode", &XGetVideoMode_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x03D2U, "XamGetLanguage", &XamGetLanguage_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x043AU, "XGetOverlappedExtendedError",
                              &XGetOverlappedExtendedError_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x043BU, "XGetOverlappedResult",
                              &XamGetOverlappedResult_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x04A9U, "XamGetLocale", &XamGetLocale_Shim);
-  return 35U;
+  return 41U;
 }
 
 std::size_t RegisterXamExports(KernelState& ks, const XamConfig& config) {

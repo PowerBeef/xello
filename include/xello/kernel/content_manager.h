@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "xello/base/cvar.h"
 #include "xello/vfs/virtual_file_system.h"
 
 #include <atomic>
@@ -21,6 +22,13 @@ class KernelState;
 }  // namespace xello::kernel
 
 namespace xello::kernel::xam {
+
+// Registers the global CVar `xam.license_mask` (default -1 = 0xFFFFFFFFU full offline license,
+// 0 = trial) idempotently without static-initialization throw risk.
+void RegisterXamLicenseMaskCVar();
+
+// Returns the active `xam.license_mask` CVar value cast to a 32-bit Xbox 360 license bitmask.
+[[nodiscard]] std::uint32_t QueryLicenseMaskCVar() noexcept;
 
 // ============================================================================
 // Xbox 360 Content Types, Storage Devices & Creation Flags
@@ -150,12 +158,19 @@ class ContentManager {
     return disc_swap_notifications_sent_.load(std::memory_order_acquire);
   }
 
-  // Offline license mask (default 0xFFFFFFFF = full offline license unlocked).
+  // Offline license mask (defaults to `xam.license_mask` CVar = -1 / 0xFFFFFFFF full license).
   void SetLicenseMask(std::uint32_t mask) noexcept {
     license_mask_.store(mask, std::memory_order_release);
+    has_explicit_license_override_.store(true, std::memory_order_release);
+  }
+  void ResetLicenseMaskToCVar() noexcept {
+    has_explicit_license_override_.store(false, std::memory_order_release);
   }
   [[nodiscard]] std::uint32_t license_mask() const noexcept {
-    return license_mask_.load(std::memory_order_acquire);
+    if (has_explicit_license_override_.load(std::memory_order_acquire)) {
+      return license_mask_.load(std::memory_order_acquire);
+    }
+    return QueryLicenseMaskCVar();
   }
 
   // Content lifecycle operations (returning Win32/Xbox X_ERROR_* codes).
@@ -225,10 +240,13 @@ class ContentManager {
   std::uint64_t disc_callback_token_ = 0U;
   std::atomic<std::uint64_t> disc_swap_notifications_sent_{0U};
   std::atomic<std::uint32_t> license_mask_{default_offline_license_mask};
+  std::atomic<bool> has_explicit_license_override_{false};
 
   mutable std::mutex mutex_;
   std::filesystem::path content_root_;
   bool content_root_mounted_ = false;
+  bool cache_root_mounted_ = false;
+  bool scratch_root_mounted_ = false;
   std::unordered_map<std::string, OpenPackage> open_packages_;
   std::vector<ContentPackageInfo> dlc_packages_;
 };

@@ -2105,4 +2105,118 @@ TEST_CASE("Live read-only verification against user-supplied games and SystemUpd
   }
 }
 
+TEST_CASE("HostPathDevice P0-9 atomic fsync save commits preserve intact target until commit",
+          "[vfs][atomic]") {
+  ScopedTempDir tmp;
+  const std::filesystem::path save_dir = tmp.path() / "save_pkg";
+  std::filesystem::create_directories(save_dir);
+
+  // 1. Direct WriteHostFileAtomic + FsyncHostDirectory round-trip.
+  const std::filesystem::path direct_file = save_dir / "direct.dat";
+  const std::string direct_v1 = "ATOMIC_DIRECT_V1";
+  REQUIRE(WriteHostFileAtomic(direct_file, std::as_bytes(std::span<const char>(
+                                               direct_v1.data(), direct_v1.size()))) ==
+          VfsStatus::kSuccess);
+  CHECK(FsyncHostDirectory(save_dir) == VfsStatus::kSuccess);
+  {
+    std::ifstream in(direct_file, std::ios::binary);
+    const std::string got((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    CHECK(got == direct_v1);
+  }
+
+  // 2. HostPathDevice with atomic_writes = true keeps previous on-disk target intact until
+  // CommitAtomic() / Flush() / Close() and hides .xello_tmp.* staging siblings.
+  VirtualFileSystem vfs;
+  auto atomic_dev = std::make_unique<HostPathDevice>(R"(\Device\AtomicSave)", save_dir,
+                                                     /*read_only=*/false, /*atomic_writes=*/true);
+  REQUIRE(atomic_dev->atomic_writes());
+  REQUIRE(vfs.MountDevice(std::move(atomic_dev)) == VfsStatus::kSuccess);
+  REQUIRE(vfs.RegisterSymbolicLink("asave:", R"(\Device\AtomicSave)"));
+
+  const std::filesystem::path account_host = save_dir / "account.dat";
+  {
+    VfsEntry* root = vfs.ResolvePath(R"(asave:\)");
+    REQUIRE(root != nullptr);
+    VfsEntry* entry = nullptr;
+    REQUIRE(root->CreateEntry("account.dat", VfsAttributes::kNormal, &entry) ==
+            VfsStatus::kSuccess);
+    REQUIRE(entry != nullptr);
+    std::unique_ptr<VfsFile> f;
+    REQUIRE(entry->Open(VfsFileAccess::kReadWrite, &f) == VfsStatus::kSuccess);
+    const std::string v1 = "DIABLO3_ACCOUNT_V1_INTACT";
+    std::size_t written = 0U;
+    REQUIRE(f->WriteSync(std::as_bytes(std::span<const char>(v1.data(), v1.size())), 0U,
+                         &written) == VfsStatus::kSuccess);
+    CHECK(written == v1.size());
+    f->Close();
+  }
+
+  // Re-open for atomic modification: stage V2, verify on-disk file STILL has exact V1!
+  {
+    VfsEntry* entry = vfs.ResolvePath(R"(asave:\account.dat)");
+    REQUIRE(entry != nullptr);
+    std::unique_ptr<VfsFile> f;
+    REQUIRE(entry->Open(VfsFileAccess::kReadWrite, &f) == VfsStatus::kSuccess);
+    const std::string v2 = "DIABLO3_ACCOUNT_V2_COMMITTED_SAFELY";
+    std::size_t written = 0U;
+    REQUIRE(f->WriteSync(std::as_bytes(std::span<const char>(v2.data(), v2.size())), 0U,
+                         &written) == VfsStatus::kSuccess);
+    CHECK(written == v2.size());
+
+    // Simulate inspecting disk before commit (as if power were lost mid-save).
+    {
+      std::ifstream in(account_host, std::ios::binary);
+      const std::string on_disk((std::istreambuf_iterator<char>(in)),
+                                std::istreambuf_iterator<char>());
+      CHECK(on_disk == "DIABLO3_ACCOUNT_V1_INTACT");
+    }
+
+    // Directory enumeration must not expose internal .xello_tmp.* staging siblings.
+    VfsEntry* root = vfs.ResolvePath(R"(asave:\)");
+    REQUIRE(root != nullptr);
+    for (const auto& child : root->children()) {
+      CHECK(child->name().find(".xello_tmp.") == std::string::npos);
+    }
+
+    // Explicit CommitAtomic atomically fsyncs + renames + fsyncs parent dir.
+    REQUIRE(f->CommitAtomic() == VfsStatus::kSuccess);
+    {
+      std::ifstream in(account_host, std::ios::binary);
+      const std::string on_disk((std::istreambuf_iterator<char>(in)),
+                                std::istreambuf_iterator<char>());
+      CHECK(on_disk == v2);
+    }
+    f->Close();
+  }
+
+  // Verify zero leftover .xello_tmp.* sibling files remain in save_dir.
+  for (const auto& dir_ent : std::filesystem::directory_iterator(save_dir)) {
+    CHECK(dir_ent.path().filename().string().find(".xello_tmp.") == std::string::npos);
+  }
+
+  // 3. Non-atomic HostPathDevice also supports explicit CommitAtomic() cleanly.
+  const std::filesystem::path plain_dir = tmp.path() / "plain_save";
+  std::filesystem::create_directories(plain_dir);
+  auto plain_dev = std::make_unique<HostPathDevice>(R"(\Device\PlainSave)", plain_dir,
+                                                    /*read_only=*/false, /*atomic_writes=*/false);
+  REQUIRE(vfs.MountDevice(std::move(plain_dev)) == VfsStatus::kSuccess);
+  REQUIRE(vfs.RegisterSymbolicLink("psave:", R"(\Device\PlainSave)"));
+  {
+    VfsEntry* root = vfs.ResolvePath(R"(psave:\)");
+    REQUIRE(root != nullptr);
+    VfsEntry* entry = nullptr;
+    REQUIRE(root->CreateEntry("snapshot.bin", VfsAttributes::kNormal, &entry) ==
+            VfsStatus::kSuccess);
+    REQUIRE(entry != nullptr);
+    std::unique_ptr<VfsFile> f;
+    REQUIRE(entry->Open(VfsFileAccess::kReadWrite, &f) == VfsStatus::kSuccess);
+    const std::string payload = "SNAPSHOT_OK";
+    std::size_t written = 0U;
+    REQUIRE(f->WriteSync(std::as_bytes(std::span<const char>(payload.data(), payload.size())), 0U,
+                         &written) == VfsStatus::kSuccess);
+    CHECK(f->CommitAtomic() == VfsStatus::kSuccess);
+    f->Close();
+  }
+}
+
 }  // namespace xello::vfs::testing

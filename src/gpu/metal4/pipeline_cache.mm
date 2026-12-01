@@ -527,6 +527,26 @@ struct CachedComputePipelineEntry {
 // Phase 8 Wave 8A: Persistent Metal 4.1 Shader Archive Helpers & CVars
 // =============================================================================
 
+Msl41CompileOptionsSummary InspectMsl41CompileOptions() noexcept {
+  Msl41CompileOptionsSummary summary{};
+  @autoreleasepool {
+    MTLCompileOptions* opts = MakeMsl41CompileOptions();
+    if (opts == nil) {
+      return summary;
+    }
+    summary.language_version = static_cast<std::uint32_t>(opts.languageVersion);
+    summary.math_mode = static_cast<std::int32_t>(opts.mathMode);
+    summary.fp_conversion_rounding_mode =
+        static_cast<std::int32_t>(opts.floatingPointConversionRoundingMode);
+    summary.preserve_invariance = (opts.preserveInvariance == YES);
+    summary.is_metal_4_1 = (opts.languageVersion == MTLLanguageVersion4_1);
+    summary.is_math_mode_safe = (opts.mathMode == MTLMathModeSafe);
+    summary.is_rounding_toward_zero = (opts.floatingPointConversionRoundingMode ==
+                                       MTLFloatingPointConversionRoundingModeTowardZero);
+  }
+  return summary;
+}
+
 void RegisterShaderCacheCVars() {
   auto& reg = xello::base::CVarRegistry::Instance();
   (void)reg.Register<bool>("gpu", "shader_cache_enabled", true,

@@ -573,6 +573,7 @@ void VdIsHSIOTrainingSucceeded(KernelState& ks, cpu::ppc::PPCContext& ctx);
 void VdGetGraphicsAsicID(KernelState& ks, cpu::ppc::PPCContext& ctx);
 void VdRetrainEDRAM(KernelState& ks, cpu::ppc::PPCContext& ctx);
 void VdRetrainEDRAMWorker(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void VdSet3dVideoFormat(KernelState& ks, cpu::ppc::PPCContext& ctx);
 
 // Audio & XMA Bridge (xboxkrnl_audio.cc — strictly via IAudioSystem*)
 void XAudioGetVoiceCategoryVolumeChangeMask(KernelState& ks, cpu::ppc::PPCContext& ctx);

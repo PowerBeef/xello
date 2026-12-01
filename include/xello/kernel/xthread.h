@@ -31,7 +31,7 @@ inline constexpr std::uint32_t all_hardware_threads_mask = 0x3FU;
 inline constexpr std::uint32_t default_thread_stack_size = 64U * 1024U;
 inline constexpr std::uint32_t min_thread_stack_size = 16U * 1024U;
 inline constexpr std::uint32_t max_thread_stack_size = 16U * 1024U * 1024U;
-inline constexpr std::uint32_t max_tls_slots = 256U;
+inline constexpr std::uint32_t max_tls_slots = 1024U;
 inline constexpr std::uint32_t invalid_tls_slot = 0xFFFFFFFFU;
 
 inline constexpr std::uint32_t x_create_suspended = 0x00000001U;

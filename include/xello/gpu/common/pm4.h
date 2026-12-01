@@ -17,8 +17,11 @@ enum class Pm4PacketType : std::uint8_t {
 };
 
 // Xenos R500 PM4 Type-3 command opcodes (header bits [8..15]).
+// Note: 0x45 is PM4_COND_WRITE on Xenos/a2xx (predicated execution uses Type-3 header bit 0 +
+// PM4_SET_BIN_MASK/SELECT, PM4_SET_PREDICATION 0x20, and PM4_COND_EXEC 0x44).
 enum class Pm4Opcode : std::uint8_t {
   kNop = 0x10U,
+  kSetPredication = 0x20U,
   kRegRmw = 0x21U,
   kDrawIndx = 0x22U,
   kVizQuery = 0x23U,
@@ -35,9 +38,12 @@ enum class Pm4Opcode : std::uint8_t {
   kRegToMem = 0x3EU,
   kIndirectBuffer = 0x3FU,
   kInterrupt = 0x40U,
+  kCondExec = 0x44U,
   kCondWrite = 0x45U,
   kEventWrite = 0x46U,
   kMeInit = 0x48U,
+  kSetBinMask = 0x50U,
+  kSetBinSelect = 0x51U,
   kSetConstant2 = 0x55U,
   kSetShaderConstants = 0x56U,
   kEventWriteShd = 0x58U,
@@ -50,6 +56,14 @@ enum class Pm4Opcode : std::uint8_t {
   kSetBinSelectLo = 0x62U,
   kSetBinSelectHi = 0x63U,
   kXeSwap = 0x64U,
+};
+
+// PM4_SET_PREDICATION (0x20) predicate operation selector (word 1 bits [19..16]).
+enum class Pm4PredicationOp : std::uint8_t {
+  kClear = 0U,      // Disable predication
+  kZPass = 1U,      // Occlusion / Z-pass sample count predication
+  kPrimCount = 2U,  // Stream-out / primitive count predication
+  kBool = 3U,       // Boolean non-zero memory predication
 };
 
 // PM4_SET_CONSTANT target bank selector (word 0 bits [16..23]).
@@ -76,6 +90,16 @@ enum class Pm4WaitCompareFunc : std::uint8_t {
 // Optional magic tag ('SWAP') in PM4_XE_SWAP word 0.
 inline constexpr std::uint32_t pm4_xe_swap_magic = 0x53574150U;
 inline constexpr std::uint32_t pm4_type2_nop_word = 0x80000000U;
+
+// PM4_SET_PREDICATION word 1 control bits (R500/R600/Xenos convention).
+inline constexpr std::uint32_t pm4_predication_draw_visible = 1U << 8U;
+inline constexpr std::uint32_t pm4_predication_continue = 1U << 31U;
+
+// PM4_VIZ_QUERY (0x23) & PM4_EVENT_WRITE_ZPD (0x5B) visibility query bitfields & sentinels.
+inline constexpr std::uint32_t pm4_viz_query_id_mask = 0x3FU;
+inline constexpr std::uint32_t pm4_viz_query_end_bit = 1U << 8U;
+inline constexpr std::uint32_t pm4_viz_query_done_bit = 1U << 31U;
+inline constexpr std::uint32_t pm4_zpd_sentinel = 0xFFFFFEEDU;
 
 // Packet header decoding helpers.
 [[nodiscard]] constexpr Pm4PacketType Pm4GetPacketType(std::uint32_t header) noexcept {
@@ -125,6 +149,40 @@ inline constexpr std::uint32_t pm4_type2_nop_word = 0x80000000U;
          (predicate ? 1U : 0U);
 }
 
+// PM4_VIZ_QUERY word 0 encoding/decoding helpers.
+[[nodiscard]] constexpr std::uint32_t Pm4GetVizQueryId(std::uint32_t word0) noexcept {
+  return word0 & pm4_viz_query_id_mask;
+}
+
+[[nodiscard]] constexpr bool Pm4GetVizQueryEnd(std::uint32_t word0) noexcept {
+  return (word0 & pm4_viz_query_end_bit) != 0U;
+}
+
+[[nodiscard]] constexpr std::uint32_t Pm4MakeVizQueryWord(std::uint32_t query_id,
+                                                          bool is_end) noexcept {
+  return (query_id & pm4_viz_query_id_mask) | (is_end ? pm4_viz_query_end_bit : 0U);
+}
+
+// PM4_SET_PREDICATION word 1 encoding/decoding helpers.
+[[nodiscard]] constexpr Pm4PredicationOp Pm4GetPredicationOp(std::uint32_t control) noexcept {
+  return static_cast<Pm4PredicationOp>((control >> 16U) & 0xFU);
+}
+
+[[nodiscard]] constexpr bool Pm4GetPredicationDrawVisible(std::uint32_t control) noexcept {
+  return (control & pm4_predication_draw_visible) != 0U;
+}
+
+[[nodiscard]] constexpr bool Pm4GetPredicationContinue(std::uint32_t control) noexcept {
+  return (control & pm4_predication_continue) != 0U;
+}
+
+[[nodiscard]] constexpr std::uint32_t Pm4MakePredicationControl(
+    Pm4PredicationOp op, bool draw_visible = true, bool continue_predication = false) noexcept {
+  return (static_cast<std::uint32_t>(op) << 16U) |
+         (draw_visible ? pm4_predication_draw_visible : 0U) |
+         (continue_predication ? pm4_predication_continue : 0U);
+}
+
 [[nodiscard]] constexpr bool Pm4EvaluateCompare(Pm4WaitCompareFunc func, std::uint32_t masked_value,
                                                 std::uint32_t reference) noexcept {
   switch (func) {
@@ -152,6 +210,8 @@ inline constexpr std::uint32_t pm4_type2_nop_word = 0x80000000U;
   switch (opcode) {
     case Pm4Opcode::kNop:
       return "PM4_NOP";
+    case Pm4Opcode::kSetPredication:
+      return "PM4_SET_PREDICATION";
     case Pm4Opcode::kRegRmw:
       return "PM4_REG_RMW";
     case Pm4Opcode::kDrawIndx:
@@ -184,12 +244,18 @@ inline constexpr std::uint32_t pm4_type2_nop_word = 0x80000000U;
       return "PM4_INDIRECT_BUFFER";
     case Pm4Opcode::kInterrupt:
       return "PM4_INTERRUPT";
+    case Pm4Opcode::kCondExec:
+      return "PM4_COND_EXEC";
     case Pm4Opcode::kCondWrite:
       return "PM4_COND_WRITE";
     case Pm4Opcode::kEventWrite:
       return "PM4_EVENT_WRITE";
     case Pm4Opcode::kMeInit:
       return "PM4_ME_INIT";
+    case Pm4Opcode::kSetBinMask:
+      return "PM4_SET_BIN_MASK";
+    case Pm4Opcode::kSetBinSelect:
+      return "PM4_SET_BIN_SELECT";
     case Pm4Opcode::kSetConstant2:
       return "PM4_SET_CONSTANT2";
     case Pm4Opcode::kSetShaderConstants:

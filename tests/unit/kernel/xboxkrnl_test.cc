@@ -21,6 +21,7 @@
 #include "xello/kernel/xthread.h"
 #include "xello/kernel/xtimer.h"
 #include "xello/memory/memory.h"
+#include "xello/memory/mmio.h"
 #include "xello/vfs/host_path_device.h"
 #include "xello/vfs/virtual_file_system.h"
 
@@ -1120,7 +1121,8 @@ TEST_CASE("xboxkrnl video ordinals route cleanly through IGraphicsSystem and VBl
 
   ctx = fx.MakeCtx({fx.scratch + 0x020U, 0U, 0U, 0U, 0U});
   VdInitializeEngines(fx.ks, ctx);
-  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  // Xbox 360 VdInitializeEngines returns BOOL TRUE (1) on success.
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == 1U);
 
   ctx = fx.MakeCtx({rptr_wb, 4U});
   VdEnableRingBufferRPtrWriteBack(fx.ks, ctx);
@@ -3313,4 +3315,390 @@ TEST_CASE("xboxkrnl retail corpus import coverage audit (env-gated)",
               << ") var=" << missing_is_var[ord] << " titles=" << count << "\n";
   }
   CHECK(covered_krnl_imports > 0U);
+}
+
+TEST_CASE("P0-9 KernelState mounts cache:/scratch: and preserves NtReadFile/NtWriteFile ordering",
+          "[kernel][xboxkrnl][io]") {
+  XboxkrnlFixture fx;
+
+  // 1. Verify cache: (\Device\Harddisk0\Cache0) and scratch: (\Device\Harddisk0\SystemAuxPartition)
+  // are automatically mounted writable and support NtCreateFile / NtWriteFile / NtFlushBuffersFile
+  // / NtReadFile round-trips.
+  const std::uint32_t h_ptr = fx.scratch + 0x000U;
+  const std::uint32_t iosb_ptr = fx.scratch + 0x010U;
+  const std::uint32_t write_buf = fx.scratch + 0x100U;
+  const std::uint32_t read_buf = fx.scratch + 0x200U;
+  const std::uint32_t offset_ptr = fx.scratch + 0x300U;
+  const std::uint32_t ev_ptr = fx.scratch + 0x310U;
+
+  for (const char* mount_path : {R"(cache:\shader_blob.bin)", R"(scratch:\temp_aux.dat)"}) {
+    const std::uint32_t name_ansi =
+        fx.WriteAnsiString(fx.scratch + 0x400U, fx.scratch + 0x420U, mount_path);
+    const std::uint32_t obj_attr = fx.WriteObjectAttr(fx.scratch + 0x480U, name_ansi);
+
+    auto ctx = fx.MakeCtx({h_ptr, x_generic_read | x_generic_write, obj_attr, iosb_ptr, 0U, 0x80U,
+                           3U, x_file_overwrite_if, x_file_synchronous_io_nonalert});
+    NtCreateFile(fx.ks, ctx);
+    REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+    const auto fh = fx.mem.Read<std::uint32_t>(h_ptr);
+    REQUIRE(fh != 0U);
+
+    // Create a pre-signaled notification event to verify NtWriteFile / NtReadFile reset it on
+    // entry, write IO_STATUS_BLOCK + buffer BEFORE signaling the event.
+    ctx = fx.MakeCtx({ev_ptr, 0U, 0U, 1U});
+    NtCreateEvent(fx.ks, ctx);
+    REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+    const auto ev_h = fx.mem.Read<std::uint32_t>(ev_ptr);
+    auto ev_obj = fx.ks.object_table().LookupObject<XEvent>(ev_h);
+    REQUIRE(ev_obj);
+    CHECK(ev_obj->IsSignaled());
+
+    const std::string msg = "XELLO_P0_9_ORDERING_PAYLOAD";
+    fx.mem.CopyToGuest(write_buf, msg.data(), msg.size());
+    fx.mem.Write<std::uint64_t>(offset_ptr, 0ULL);
+    fx.mem.Write<std::uint32_t>(iosb_ptr + 0U, 0xDEADBEEFU);
+    fx.mem.Write<std::uint32_t>(iosb_ptr + 4U, 0xDEADBEEFU);
+
+    ctx = fx.MakeCtx({fh, ev_h, 0U, 0U, iosb_ptr, write_buf, static_cast<std::uint32_t>(msg.size()),
+                      offset_ptr});
+    NtWriteFile(fx.ks, ctx);
+    REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+    CHECK(ev_obj->IsSignaled());
+    CHECK(fx.mem.Read<std::uint32_t>(iosb_ptr + 0U) == x_status_success);
+    CHECK(fx.mem.Read<std::uint32_t>(iosb_ptr + 4U) == msg.size());
+
+    ctx = fx.MakeCtx({fh, iosb_ptr});
+    NtFlushBuffersFile(fx.ks, ctx);
+    CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+
+    // Read back with async event & check IO_STATUS_BLOCK + payload visibility.
+    ev_obj->Reset();
+    fx.mem.ZeroGuest(read_buf, 64U);
+    fx.mem.Write<std::uint32_t>(iosb_ptr + 0U, 0xBAADF00DU);
+    fx.mem.Write<std::uint32_t>(iosb_ptr + 4U, 0U);
+    ctx = fx.MakeCtx(
+        {fh, ev_h, 0U, 0U, iosb_ptr, read_buf, static_cast<std::uint32_t>(msg.size()), offset_ptr});
+    NtReadFile(fx.ks, ctx);
+    REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+    CHECK(ev_obj->IsSignaled());
+    CHECK(fx.mem.Read<std::uint32_t>(iosb_ptr + 0U) == x_status_success);
+    CHECK(fx.mem.Read<std::uint32_t>(iosb_ptr + 4U) == msg.size());
+    std::string roundtrip(msg.size(), '\0');
+    fx.mem.CopyFromGuest(roundtrip.data(), read_buf, msg.size());
+    CHECK(roundtrip == msg);
+
+    ctx = fx.MakeCtx({ev_h});
+    NtClose(fx.ks, ctx);
+    ctx = fx.MakeCtx({fh});
+    NtClose(fx.ks, ctx);
+  }
+}
+
+TEST_CASE("P0-11 RtlUnwind walks PPC stack frames, invokes .pdata handler, and restores GPRs",
+          "[kernel][xboxkrnl][seh]") {
+  XboxkrnlFixture fx(/*init_backend=*/false);
+
+  // Build a minimal unencrypted raw PE32 XEX2 image at 0x82100000 with a real .pdata section:
+  //   - Image base: 0x82100000, image size: 0x3000 (.text at RVA 0x1000, .pdata at RVA 0x2000)
+  //   - Function 0 at 0x82101010..0x82101050 (prolog = 4 insns, has_exception_handler = true)
+  //     with [0x82101008] = HLE unwind handler thunk, [0x8210100C] = 0x1337BEEFU handler data.
+  constexpr std::uint32_t kImageBase = 0x82100000U;
+  constexpr std::uint32_t kImageSize = 0x3000U;
+  constexpr std::uint32_t kFnBegin = kImageBase + 0x1010U;
+  constexpr std::uint32_t kFnControlPc = kFnBegin + 0x18U;
+  constexpr std::uint32_t kTargetResumeIp = kImageBase + 0x1100U;
+  constexpr std::uint32_t kHandlerData = 0x1337BEEFU;
+
+  // Register a test HLE handler thunk so RtlUnwind dispatches directly into it and we can inspect
+  // EXCEPTION_RECORD, EstablisherFrame, CONTEXT, and DISPATCHER_CONTEXT.
+  std::atomic<std::uint32_t> unwind_handler_calls{0U};
+  std::uint32_t seen_exc_flags = 0U;
+  std::uint32_t seen_establisher_frame = 0U;
+  std::uint32_t seen_handler_data = 0U;
+  std::uint32_t seen_image_base = 0U;
+  std::uint32_t seen_control_pc = 0U;
+
+  struct UnwindTestCapture {
+    std::atomic<std::uint32_t>* calls = nullptr;
+    std::uint32_t* exc_flags = nullptr;
+    std::uint32_t* establisher = nullptr;
+    std::uint32_t* handler_data = nullptr;
+    std::uint32_t* image_base = nullptr;
+    std::uint32_t* control_pc = nullptr;
+  };
+  static UnwindTestCapture* g_capture = nullptr;
+  UnwindTestCapture cap{&unwind_handler_calls, &seen_exc_flags,  &seen_establisher_frame,
+                        &seen_handler_data,    &seen_image_base, &seen_control_pc};
+  g_capture = &cap;
+
+  const std::uint32_t handler_thunk = fx.ks.hle_dispatcher().RegisterHandler(
+      "test_seh.xex", 1U, "TestSehUnwindHandler",
+      [](KernelState& ks, xello::cpu::ppc::PPCContext& hctx) {
+        if (g_capture != nullptr && ks.memory() != nullptr) {
+          g_capture->calls->fetch_add(1U, std::memory_order_relaxed);
+          const std::uint32_t exc_ptr = ArgGuestAddr(hctx, 0U);
+          *g_capture->establisher = ArgGuestAddr(hctx, 1U);
+          const std::uint32_t disp_ptr = ArgGuestAddr(hctx, 3U);
+          if (exc_ptr != 0U) {
+            *g_capture->exc_flags = ks.memory()->Read<std::uint32_t>(exc_ptr + 0x04U);
+          }
+          if (disp_ptr != 0U) {
+            *g_capture->control_pc = ks.memory()->Read<std::uint32_t>(disp_ptr + 0x00U);
+            *g_capture->handler_data = ks.memory()->Read<std::uint32_t>(disp_ptr + 0x10U);
+            *g_capture->image_base = ks.memory()->Read<std::uint32_t>(disp_ptr + 0x14U);
+          }
+        }
+        ReturnU32(hctx, 1U);  // ExceptionContinueSearch
+      });
+  REQUIRE(handler_thunk != 0U);
+
+  auto write_be32 = [](std::vector<std::byte>& buf, std::size_t off, std::uint32_t v) {
+    buf[off + 0U] = static_cast<std::byte>((v >> 24U) & 0xFFU);
+    buf[off + 1U] = static_cast<std::byte>((v >> 16U) & 0xFFU);
+    buf[off + 2U] = static_cast<std::byte>((v >> 8U) & 0xFFU);
+    buf[off + 3U] = static_cast<std::byte>(v & 0xFFU);
+  };
+  auto write_le16 = [](std::vector<std::byte>& buf, std::size_t off, std::uint16_t v) {
+    buf[off + 0U] = static_cast<std::byte>(v & 0xFFU);
+    buf[off + 1U] = static_cast<std::byte>((v >> 8U) & 0xFFU);
+  };
+  auto write_le32 = [](std::vector<std::byte>& buf, std::size_t off, std::uint32_t v) {
+    buf[off + 0U] = static_cast<std::byte>(v & 0xFFU);
+    buf[off + 1U] = static_cast<std::byte>((v >> 8U) & 0xFFU);
+    buf[off + 2U] = static_cast<std::byte>((v >> 16U) & 0xFFU);
+    buf[off + 3U] = static_cast<std::byte>((v >> 24U) & 0xFFU);
+  };
+
+  // Build minimal PE32 image (size = kImageSize).
+  std::vector<std::byte> pe(kImageSize, std::byte{0});
+  pe[0] = std::byte{'M'};
+  pe[1] = std::byte{'Z'};
+  write_le32(pe, 0x3CU, 0x80U);  // e_lfanew
+  pe[0x80U] = std::byte{'P'};
+  pe[0x81U] = std::byte{'E'};
+  write_le16(pe, 0x84U, 0x01F2U);  // IMAGE_FILE_MACHINE_POWERPCBE
+  write_le16(pe, 0x86U, 2U);       // NumberOfSections = 2 (.text, .pdata)
+  write_le16(pe, 0x94U, 0xE0U);    // SizeOfOptionalHeader
+  // Optional header at 0x98:
+  write_le16(pe, 0x98U, 0x010BU);             // PE32 magic
+  write_le32(pe, 0x98U + 0x10U, 0x1010U);     // AddressOfEntryPoint
+  write_le32(pe, 0x98U + 0x1CU, kImageBase);  // ImageBase
+  write_le32(pe, 0x98U + 0x38U, kImageSize);  // SizeOfImage
+  write_le32(pe, 0x98U + 0x5CU, 16U);         // NumberOfRvaAndSizes
+  // Exception directory (index 3 -> +0x60 + 3*8 = +0x78):
+  write_le32(pe, 0x98U + 0x78U, 0x2000U);  // .pdata RVA
+  write_le32(pe, 0x98U + 0x7CU, 8U);       // 1 entry = 8 bytes
+  // Section 0 (.text) at 0x98 + 0xE0 = 0x178:
+  std::memcpy(pe.data() + 0x178U, ".text\0\0\0", 8U);
+  write_le32(pe, 0x178U + 0x08U, 0x1000U);  // VirtualSize
+  write_le32(pe, 0x178U + 0x0CU, 0x1000U);  // VirtualAddress
+  write_le32(pe, 0x178U + 0x10U, 0x1000U);  // SizeOfRawData
+  write_le32(pe, 0x178U + 0x14U, 0x1000U);  // PointerToRawData
+  write_le32(pe, 0x178U + 0x24U, 0x60000020U);
+  // Section 1 (.pdata) at 0x1A0:
+  std::memcpy(pe.data() + 0x1A0U, ".pdata\0\0", 8U);
+  write_le32(pe, 0x1A0U + 0x08U, 0x1000U);
+  write_le32(pe, 0x1A0U + 0x0CU, 0x2000U);
+  write_le32(pe, 0x1A0U + 0x10U, 0x1000U);
+  write_le32(pe, 0x1A0U + 0x14U, 0x2000U);
+  write_le32(pe, 0x1A0U + 0x24U, 0x40000040U);
+
+  // Place SEH handler address & data at [kFnBegin - 8] and [kFnBegin - 4], and PPC64 prolog at
+  // kFnBegin saving r30 at caller_sp - 16 (`std r30, -16(r1)`) and r31 at caller_sp - 8
+  // (`std r31, -8(r1)`) plus `stdu r1, -0x40(r1)` + `nop`.
+  write_be32(pe, 0x1008U, handler_thunk);
+  write_be32(pe, 0x100CU, kHandlerData);
+  // std r30, -16(r1): op=62, rs=30, ra=1, ds=-16 (0xFFF0), xo=0
+  write_be32(pe, 0x1010U, (62U << 26U) | (30U << 21U) | (1U << 16U) | 0xFFF0U);
+  // std r31, -8(r1): op=62, rs=31, ra=1, ds=-8 (0xFFF8), xo=0
+  write_be32(pe, 0x1014U, (62U << 26U) | (31U << 21U) | (1U << 16U) | 0xFFF8U);
+  // stdu r1, -0x40(r1): op=62, rs=1, ra=1, ds=-0x40 (0xFFC0), xo=1
+  write_be32(pe, 0x1018U, (62U << 26U) | (1U << 21U) | (1U << 16U) | 0xFFC1U);
+  write_be32(pe, 0x101CU, 0x60000000U);  // nop
+
+  // .pdata entry at RVA 0x2000 (big-endian begin_address + packed unwind word):
+  write_be32(pe, 0x2000U, kFnBegin);
+  // prolog_len=4, func_len=16, is_32bit=1, has_exception_handler=1
+  const std::uint32_t pdata_word = 4U | (16U << 8U) | (1U << 30U) | (1U << 31U);
+  write_be32(pe, 0x2004U, pdata_word);
+
+  // Wrap PE inside a minimal unencrypted, uncompressed XEX2 container.
+  constexpr std::uint32_t kDataOffset = 0x400U;
+  constexpr std::uint32_t kSecOffset = 0x100U;
+  std::vector<std::byte> xex(kDataOffset + pe.size(), std::byte{0});
+  xex[0] = std::byte{'X'};
+  xex[1] = std::byte{'E'};
+  xex[2] = std::byte{'X'};
+  xex[3] = std::byte{'2'};
+  write_be32(xex, 0x04U, 0x00000001U);  // title module
+  write_be32(xex, 0x08U, kDataOffset);  // pe_data_offset
+  write_be32(xex, 0x10U, kSecOffset);   // security_info_offset
+  write_be32(xex, 0x14U, 3U);           // 3 optional headers: ImageBase, EntryPoint, BaseFileFormat
+  // Opt 0: kImageBaseAddress (0x00010201) -> inline value kImageBase
+  write_be32(xex, 0x18U, static_cast<std::uint32_t>(Xex2OptHeaderKey::kImageBaseAddress));
+  write_be32(xex, 0x1CU, kImageBase);
+  // Opt 1: kEntryPoint (0x00010100) -> inline value kFnBegin
+  write_be32(xex, 0x20U, static_cast<std::uint32_t>(Xex2OptHeaderKey::kEntryPoint));
+  write_be32(xex, 0x24U, kFnBegin);
+  // Opt 2: kBaseFileFormat (0x000003FF) -> offset 0x40
+  write_be32(xex, 0x28U, static_cast<std::uint32_t>(Xex2OptHeaderKey::kBaseFileFormat));
+  write_be32(xex, 0x2CU, 0x40U);
+  // BaseFileFormat descriptor at 0x40: size=8, enc=0 (none), comp=0 (none)
+  write_be32(xex, 0x40U, 8U);
+  write_be32(xex, 0x44U, 0U);
+  // Security info at 0x100: header_size=0x184, image_size=kImageSize
+  write_be32(xex, kSecOffset + 0x00U, 0x184U);
+  write_be32(xex, kSecOffset + 0x04U, kImageSize);
+  std::memcpy(xex.data() + kDataOffset, pe.data(), pe.size());
+
+  XexLoadResult load_res{};
+  XexModule* mod =
+      fx.ks.module_manager().LoadModuleFromBuffer("seh_test.xex", xex, XexKeyRing{}, &load_res);
+  REQUIRE(mod != nullptr);
+  REQUIRE(load_res.ok());
+  REQUIRE(mod->pdata_functions().size() == 1U);
+  REQUIRE(mod->pdata_functions()[0].has_exception_handler);
+
+  // Construct 2-frame PPC64 guest stack inside scratch RAM:
+  //   frame0_sp -> backchain = frame1_sp; saved r30/r31 at frame1_sp - 16 / -8
+  //   frame1_sp -> backchain = frame2_sp; saved LR at frame1_sp - 8 / +8
+  const std::uint32_t frame0_sp = fx.scratch + 0x500U;
+  const std::uint32_t frame1_sp = frame0_sp + 0x40U;
+  const std::uint32_t frame2_sp = frame1_sp + 0x40U;
+  const std::uint32_t exc_rec_va = fx.scratch + 0x700U;
+
+  fx.mem.Write<std::uint32_t>(frame0_sp, frame1_sp);
+  fx.mem.Write<std::uint32_t>(frame1_sp, frame2_sp);
+  fx.mem.Write<std::uint32_t>(frame2_sp, 0U);
+  fx.mem.Write<std::uint64_t>(frame1_sp - 16U, 0xCAFEBABE11223344ULL);  // saved r30
+  fx.mem.Write<std::uint64_t>(frame1_sp - 8U, 0xDEADBEEF55667788ULL);   // saved r31
+  fx.mem.Write<std::uint32_t>(frame1_sp + 8U, kTargetResumeIp);
+  fx.mem.ZeroGuest(exc_rec_va, 0x50U);
+  fx.mem.Write<std::uint32_t>(exc_rec_va + 0x00U, 0xE06D7363U);  // MSVC C++ EH code
+
+  auto ctx = fx.MakeCtx({frame1_sp, kTargetResumeIp, exc_rec_va, 0x42424242U});
+  ctx.r[1] = frame0_sp;
+  ctx.lr = kFnControlPc;
+  ctx.r[30] = 0x1111111111111111ULL;
+  ctx.r[31] = 0x2222222222222222ULL;
+
+  RtlUnwind(fx.ks, ctx);
+
+  g_capture = nullptr;
+  CHECK(unwind_handler_calls.load() == 1U);
+  CHECK((seen_exc_flags & 0x00000002U) != 0U);  // EXCEPTION_UNWINDING
+  CHECK((seen_exc_flags & 0x00000020U) != 0U);  // EXCEPTION_TARGET_UNWIND
+  CHECK(seen_establisher_frame == frame0_sp);
+  CHECK(seen_control_pc == kFnControlPc);
+  CHECK(seen_handler_data == kHandlerData);
+  CHECK(seen_image_base == kImageBase);
+  CHECK(ctx.r[1] == frame1_sp);
+  CHECK(ctx.lr == kTargetResumeIp);
+  CHECK(ctx.r[3] == 0x42424242ULL);
+  CHECK(ctx.r[30] == 0xCAFEBABE11223344ULL);
+  CHECK(ctx.r[31] == 0xDEADBEEF55667788ULL);
+}
+
+TEST_CASE("xboxkrnl retail bring-up: fallback GPU/XMA MMIO, physical bounds, XConfig & VdSet3d",
+          "[kernel][xboxkrnl][bringup]") {
+  XboxkrnlFixture fx;
+
+  // 1. VdInitializeEngines returns 1 (TRUE) and registers fallback Xenos MMIO when no GPU backend
+  // owns [0x7FC80000, 0x7FCA0000), forwarding CP_RB_WPTR (0x7FC80714) to NullGraphicsSystem.
+  const std::uint32_t rptr_wb = fx.scratch + 0x040U;
+  auto ctx = fx.MakeCtx({0xA0200000U, 14U});
+  VdInitializeRingBuffer(fx.ks, ctx);
+  ctx = fx.MakeCtx({rptr_wb, 4U});
+  VdEnableRingBufferRPtrWriteBack(fx.ks, ctx);
+  ctx = fx.MakeCtx({fx.scratch + 0x080U, 0U, 0U, 0U, 0U});
+  VdInitializeEngines(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == 1U);
+  REQUIRE(fx.mem.mmio_registry().IsMmioAddress(xello::memory::xenos_gpu_mmio_base));
+
+  // Arbitrary Xenos GPU register write/read + CP_RB_WPTR -> NullGraphicsSystem rptr advance.
+  fx.mem.Write<std::uint32_t>(xello::memory::xenos_gpu_mmio_base + 0x112CU, 0x12345678U);
+  CHECK(fx.mem.Read<std::uint32_t>(xello::memory::xenos_gpu_mmio_base + 0x112CU) == 0x12345678U);
+  fx.mem.Write<std::uint32_t>(xello::memory::xenos_gpu_mmio_base + 0x0714U, 0x40U);
+  CHECK(fx.gpu.GetReadPointer() == 0x40U);
+  CHECK(fx.mem.Read<std::uint32_t>(xello::memory::xenos_gpu_mmio_base + 0x0710U) == 0x40U);
+
+  // VdSet3dVideoFormat (ordinal 0x0369) succeeds cleanly.
+  ctx = fx.MakeCtx({0U});
+  VdSet3dVideoFormat(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+
+  ctx = fx.MakeCtx({});
+  VdShutdownEngines(fx.ks, ctx);
+  CHECK(!fx.mem.mmio_registry().IsMmioAddress(xello::memory::xenos_gpu_mmio_base));
+
+  // 2. XMACreateContext registers fallback XMA MMIO [0x7FEA0000, 0x7FEB0000) when no XmaDecoder
+  // owns it (NullAudioSystem).
+  const std::uint32_t xma_ctx_out = fx.scratch + 0x0C0U;
+  ctx = fx.MakeCtx({xma_ctx_out});
+  XMACreateContext(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  CHECK(fx.mem.mmio_registry().IsMmioAddress(xello::memory::xma_mmio_base));
+  fx.mem.Write<std::uint32_t>(xello::memory::xma_mmio_base + 0x1804U, 0xA5A55A5AU);
+  CHECK(fx.mem.Read<std::uint32_t>(xello::memory::xma_mmio_base + 0x1804U) == 0xA5A55A5AU);
+
+  // 3. MmAllocatePhysicalMemoryEx enforces explicit [min_addr, max_addr] bounds.
+  ctx = fx.MakeCtx({0U, 0x10000U, 0x00000004U, 0x00000000U, 0x0FFFFFFFU, 0x10000U});
+  MmAllocatePhysicalMemoryEx(fx.ks, ctx);
+  const auto phys_va = static_cast<std::uint32_t>(ctx.r[3]);
+  REQUIRE(phys_va != 0U);
+  ctx = fx.MakeCtx({phys_va});
+  MmGetPhysicalAddress(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) <= 0x0FFFFFFFU);
+  ctx = fx.MakeCtx({0U, phys_va});
+  MmFreePhysicalMemory(fx.ks, ctx);
+
+  // Unsatisfiable range [min > max] and oversized > 508 MiB retail ceiling probes return 0.
+  ctx = fx.MakeCtx({0U, 0x10000U, 0x00000004U, 0x10000000U, 0x00010000U, 0x10000U});
+  MmAllocatePhysicalMemoryEx(fx.ks, ctx);
+  CHECK(ctx.r[3] == 0ULL);
+
+  ctx = fx.MakeCtx({0U, 0x1FC00000U, 0x20000004U, 0x00000000U, 0x1FBFFFFFU, 0x0U});
+  MmAllocatePhysicalMemoryEx(fx.ks, ctx);
+  CHECK(ctx.r[3] == 0ULL);
+
+  // Top-down bounded physical allocation succeeds cleanly inside [0x01000000, 0x0FFFFFFF].
+  ctx = fx.MakeCtx({0U, 0x20000U, 0x00100004U, 0x01000000U, 0x0FFFFFFFU, 0x10000U});
+  MmAllocatePhysicalMemoryEx(fx.ks, ctx);
+  const auto td_va = static_cast<std::uint32_t>(ctx.r[3]);
+  REQUIRE(td_va != 0U);
+  ctx = fx.MakeCtx({td_va});
+  MmGetPhysicalAddress(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) >= 0x01000000U);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) <= 0x0FFFFFFFU);
+  ctx = fx.MakeCtx({0U, td_va});
+  MmFreePhysicalMemory(fx.ks, ctx);
+
+  // 4. Unmapped guest dispatcher pointers (e.g. 0x38000000) fail cleanly without host SIGBUS.
+  ctx = fx.MakeCtx({0x38000000U, 1U, 0U});
+  KeSetEvent(fx.ks, ctx);
+  CHECK(ctx.r[3] == 0ULL);
+
+  // 5. XThread allocates 1024-slot TLS isolated outside TLSF kernel heap (< 0x40000000).
+  auto tls_thread = MakeObject<XHostThread>(&fx.ks, "tls-iso-test", [](XHostThread& self) {
+    CHECK(self.tls_guest_addr() < 0x40000000U);
+    CHECK(self.SetTlsValue(512U, 0x1234ABCDU));
+    CHECK(self.GetTlsValue(512U) == 0x1234ABCDU);
+    return 0U;
+  });
+  REQUIRE(tls_thread->Create(/*register_in_kernel=*/false));
+  tls_thread->Join();
+  tls_thread->CleanupGuestResources();
+
+  // 6. Authentic XConfig categories: (0x0002, 0x0002) = 4-byte AV region; (0x0003, 0x000A) = audio.
+  const std::uint32_t cfg_buf = fx.scratch + 0x100U;
+  const std::uint32_t cfg_req = fx.scratch + 0x110U;
+  ctx = fx.MakeCtx({0x0002U, 0x0002U, cfg_buf, 4U, cfg_req});
+  ExGetXConfigSetting(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  CHECK(fx.mem.Read<std::uint32_t>(cfg_buf) == 0x00001000U);
+
+  ctx = fx.MakeCtx({0x0003U, 0x000AU, cfg_buf, 4U, cfg_req});
+  ExGetXConfigSetting(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  CHECK(fx.mem.Read<std::uint32_t>(cfg_buf) == 0x00010001U);
 }

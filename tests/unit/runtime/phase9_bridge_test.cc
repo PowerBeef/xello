@@ -7,7 +7,9 @@
 #include "xello/bridge/xello_bridge.h"
 #include "xello/cpu/aot/aot_cache_manager.h"
 #include "xello/gpu/metal4/edram_rov.h"
+#include "xello/gpu/metal4/metal4_graphics_system.h"
 #include "xello/gpu/metal4/pipeline_cache.h"
+#include "xello/kernel/content_manager.h"
 #include "xello/kernel/xex_headers.h"
 
 #include <algorithm>
@@ -124,7 +126,8 @@ void WriteTextFile(const fs::path& path, std::string_view text) {
 // When `loop_forever` is true, main repeatedly invokes VdSwap with a short spin delay
 // so async lifecycle tests can deterministically observe RUNNING, live frame times,
 // PAUSED, RESUMED, RESET, and STOPPED states.
-[[nodiscard]] std::vector<std::byte> BuildSyntheticPhase9Xex(bool loop_forever) {
+[[nodiscard]] std::vector<std::byte> BuildSyntheticPhase9Xex(
+    bool loop_forever, std::uint32_t title_id = k_phase9_title_id) {
   std::vector<std::byte> pe(k_img_size, std::byte{0});
   auto* pe_u8 = reinterpret_cast<std::uint8_t*>(pe.data());
 
@@ -250,7 +253,7 @@ void WriteTextFile(const fs::path& path, std::string_view text) {
   const auto exec_off = static_cast<std::uint32_t>(append_zeros(sizeof(Xex2RawExecutionInfo)));
   auto* exec_raw = reinterpret_cast<Xex2RawExecutionInfo*>(hdr.data() + exec_off);
   exec_raw->media_id = k_phase9_media_id;
-  exec_raw->title_id = k_phase9_title_id;
+  exec_raw->title_id = title_id;
   exec_raw->disc_number = k_phase9_disc_num;
   exec_raw->disc_count = 2U;
   add_opt(Xex2OptHeaderKey::kExecutionInfo, exec_off);
@@ -813,4 +816,155 @@ TEST_CASE("Phase 9 Bridge: 5 consecutive create/launch/pause/resume/stop/destroy
     CHECK(xello_engine_get_session_state(engine) == XELLO_SESSION_IDLE);
     xello_engine_destroy(engine);
   }
+}
+
+TEST_CASE("Sprint 1 Bridge: Readback mode, license mask, multi-XEX discovery & launch",
+          "[runtime][bridge][sprint1]") {
+  // 1. Null and invalid argument guards for Sprint 1 P0-6 & P0-10 APIs.
+  XelloExecutableEntry entries[4]{};
+  uint32_t count = 99U;
+  CHECK(xello_engine_set_readback_mode(nullptr, XELLO_READBACK_MODE_FAST) != 0);
+  CHECK(xello_engine_get_readback_mode(nullptr) == XELLO_READBACK_MODE_AUTO);
+  CHECK(xello_engine_set_license_mask(nullptr, 0U) != 0);
+  CHECK(xello_engine_get_license_mask(nullptr) == 0xFFFFFFFFU);
+  CHECK(xello_inspect_package_executables(nullptr, entries, 4U, &count) != 0);
+  CHECK(count == 0U);
+  CHECK(xello_inspect_package_executables("", entries, 4U, &count) != 0);
+  CHECK(xello_inspect_package_executables("/nonexistent/dir", entries, 4U, &count) != 0);
+  CHECK(xello_inspect_package_executables("/tmp", nullptr, 4U, &count) != 0);
+  CHECK(xello_inspect_package_executables("/tmp", entries, 4U, nullptr) != 0);
+  CHECK(xello_engine_launch_executable_async(nullptr, "/tmp/x.xex", "default.xex", nullptr,
+                                             nullptr) != 0);
+
+  XelloEngine* engine = xello_engine_create();
+  REQUIRE(engine != nullptr);
+
+  // 2. P0-6: Readback mode round-trip synchronized with gpu.readback_mode CVar.
+  CHECK(xello_engine_set_readback_mode(engine, static_cast<XelloReadbackMode>(99)) != 0);
+
+  REQUIRE(xello_engine_set_readback_mode(engine, XELLO_READBACK_MODE_NONE) == 0);
+  CHECK(xello_engine_get_readback_mode(engine) == XELLO_READBACK_MODE_NONE);
+  CHECK(xello::gpu::metal4::GetConfiguredReadbackMode() == xello::gpu::metal4::ReadbackMode::kNone);
+
+  REQUIRE(xello_engine_set_readback_mode(engine, XELLO_READBACK_MODE_FAST) == 0);
+  CHECK(xello_engine_get_readback_mode(engine) == XELLO_READBACK_MODE_FAST);
+  CHECK(xello::gpu::metal4::GetConfiguredReadbackMode() == xello::gpu::metal4::ReadbackMode::kFast);
+
+  REQUIRE(xello_engine_set_readback_mode(engine, XELLO_READBACK_MODE_FULL) == 0);
+  CHECK(xello_engine_get_readback_mode(engine) == XELLO_READBACK_MODE_FULL);
+  CHECK(xello::gpu::metal4::GetConfiguredReadbackMode() == xello::gpu::metal4::ReadbackMode::kFull);
+
+  REQUIRE(xello_engine_set_readback_mode(engine, XELLO_READBACK_MODE_AUTO) == 0);
+  CHECK(xello_engine_get_readback_mode(engine) == XELLO_READBACK_MODE_AUTO);
+  CHECK(xello::gpu::metal4::GetConfiguredReadbackMode() == xello::gpu::metal4::ReadbackMode::kAuto);
+
+  // 3. P0-10: License mask round-trip synchronized with xam.license_mask CVar.
+  CHECK(xello_engine_get_license_mask(engine) == 0xFFFFFFFFU);
+  REQUIRE(xello_engine_set_license_mask(engine, 0U) == 0);
+  CHECK(xello_engine_get_license_mask(engine) == 0U);
+  CHECK(xello::kernel::xam::QueryLicenseMaskCVar() == 0U);
+
+  REQUIRE(xello_engine_set_license_mask(engine, 0x00000003U) == 0);
+  CHECK(xello_engine_get_license_mask(engine) == 0x00000003U);
+  CHECK(xello::kernel::xam::QueryLicenseMaskCVar() == 0x00000003U);
+
+  REQUIRE(xello_engine_set_license_mask(engine, 0xFFFFFFFFU) == 0);
+  CHECK(xello_engine_get_license_mask(engine) == 0xFFFFFFFFU);
+  CHECK(xello::kernel::xam::QueryLicenseMaskCVar() == 0xFFFFFFFFU);
+
+  // 4. P0-10: Multi-.xex directory enumeration (default.xex always first) & launch.
+  ScopedTempDir tmp("sprint1_multi_xex");
+  const fs::path multi_dir = tmp.path() / "MultiXexTitle";
+  const fs::path sub_dir = multi_dir / "modes";
+  fs::create_directories(sub_dir);
+
+  constexpr std::uint32_t k_tid_default = 0x584D0009U;
+  constexpr std::uint32_t k_tid_mp = 0x584D0010U;
+  constexpr std::uint32_t k_tid_coop = 0x584D0011U;
+
+  WriteBinaryFile(multi_dir / "default.xex", BuildSyntheticPhase9Xex(true, k_tid_default));
+  WriteBinaryFile(multi_dir / "arena.xex", BuildSyntheticPhase9Xex(true, k_tid_mp));
+  WriteBinaryFile(sub_dir / "coop.xex", BuildSyntheticPhase9Xex(true, k_tid_coop));
+  WriteTextFile(multi_dir / "broken.xex", "CORRUPT_NOT_XEX2");
+
+  // Count-only query.
+  uint32_t total_count = 0U;
+  REQUIRE(xello_inspect_package_executables(multi_dir.c_str(), nullptr, 0U, &total_count) == 0);
+  REQUIRE(total_count == 3U);
+
+  // Full enumeration: default.xex first, then root arena.xex, then nested modes/coop.xex.
+  std::array<XelloExecutableEntry, 8U> found{};
+  uint32_t found_count = 0U;
+  REQUIRE(xello_inspect_package_executables(multi_dir.c_str(), found.data(),
+                                            static_cast<uint32_t>(found.size()),
+                                            &found_count) == 0);
+  REQUIRE(found_count == 3U);
+  CHECK(std::string_view(found[0].relative_path) == "default.xex");
+  CHECK(found[0].title_id == k_tid_default);
+  CHECK(found[0].is_default == 1U);
+  CHECK(std::string_view(found[1].relative_path) == "arena.xex");
+  CHECK(found[1].title_id == k_tid_mp);
+  CHECK(found[1].is_default == 0U);
+  CHECK(std::string_view(found[2].relative_path) == "modes/coop.xex");
+  CHECK(found[2].title_id == k_tid_coop);
+  CHECK(found[2].is_default == 0U);
+
+  // Bounded copy returns only max_entries items.
+  XelloExecutableEntry single{};
+  uint32_t single_count = 0U;
+  REQUIRE(xello_inspect_package_executables(multi_dir.c_str(), &single, 1U, &single_count) == 0);
+  REQUIRE(single_count == 1U);
+  CHECK(std::string_view(single.relative_path) == "default.xex");
+  CHECK(single.is_default == 1U);
+
+  // Direct .xex inspection returns single default entry.
+  const fs::path direct_xex = multi_dir / "arena.xex";
+  REQUIRE(xello_inspect_package_executables(direct_xex.c_str(), &single, 1U, &single_count) == 0);
+  REQUIRE(single_count == 1U);
+  CHECK(std::string_view(single.relative_path) == "arena.xex");
+  CHECK(single.title_id == k_tid_mp);
+  CHECK(single.is_default == 1U);
+
+  // Path traversal rejected synchronously.
+  CHECK(xello_engine_launch_executable_async(engine, multi_dir.c_str(), "../escape.xex", nullptr,
+                                             nullptr) != 0);
+
+  // Launch explicit secondary executable (`arena.xex`) and verify its TitleID + reset persistence.
+  REQUIRE(xello_engine_launch_executable_async(engine, multi_dir.c_str(), "arena.xex", nullptr,
+                                               nullptr) == 0);
+  REQUIRE(WaitForState(engine, XELLO_SESSION_RUNNING, std::chrono::milliseconds(5000)));
+  XelloRuntimeSnapshot snap{};
+  REQUIRE(xello_engine_get_runtime_snapshot(engine, &snap) == 0);
+  CHECK(snap.active_title_id == k_tid_mp);
+
+  REQUIRE(xello_engine_reset(engine) == 0);
+  REQUIRE(WaitForState(engine, XELLO_SESSION_RUNNING, std::chrono::milliseconds(5000)));
+  REQUIRE(xello_engine_get_runtime_snapshot(engine, &snap) == 0);
+  CHECK(snap.active_title_id == k_tid_mp);
+  REQUIRE(xello_engine_stop(engine) == 0);
+
+  // Launch nested executable (`modes/coop.xex`).
+  REQUIRE(xello_engine_launch_executable_async(engine, multi_dir.c_str(), "modes/coop.xex", nullptr,
+                                               nullptr) == 0);
+  REQUIRE(WaitForState(engine, XELLO_SESSION_RUNNING, std::chrono::milliseconds(5000)));
+  REQUIRE(xello_engine_get_runtime_snapshot(engine, &snap) == 0);
+  CHECK(snap.active_title_id == k_tid_coop);
+  REQUIRE(xello_engine_stop(engine) == 0);
+
+  // Null / empty relative path falls back cleanly to default.xex.
+  REQUIRE(xello_engine_launch_executable_async(engine, multi_dir.c_str(), nullptr, nullptr,
+                                               nullptr) == 0);
+  REQUIRE(WaitForState(engine, XELLO_SESSION_RUNNING, std::chrono::milliseconds(5000)));
+  REQUIRE(xello_engine_get_runtime_snapshot(engine, &snap) == 0);
+  CHECK(snap.active_title_id == k_tid_default);
+  REQUIRE(xello_engine_stop(engine) == 0);
+
+  // Missing executable inside valid container transitions to FAULTED cleanly.
+  REQUIRE(xello_engine_launch_executable_async(engine, multi_dir.c_str(), "nonexistent.xex",
+                                               nullptr, nullptr) == 0);
+  REQUIRE(WaitForState(engine, XELLO_SESSION_FAULTED, std::chrono::milliseconds(5000)));
+  REQUIRE(xello_engine_get_runtime_snapshot(engine, &snap) == 0);
+  CHECK(std::string_view(snap.last_error) == "xex_not_found");
+
+  xello_engine_destroy(engine);
 }
