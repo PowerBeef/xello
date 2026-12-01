@@ -6,6 +6,7 @@
 #include "xello/base/cvar.h"
 #include "xello/base/endian.h"
 #include "xello/gpu/common/edram_math.h"
+#include "xello/gpu/common/registers.h"
 #include "xello/gpu/metal4/edram_rov.h"
 #include "xello/gpu/ucode/module_info.h"
 #include "xello/gpu/ucode/msl4_emitter.h"
@@ -4167,6 +4168,369 @@ TEST_CASE("Track 4 hardening: CRIT-09 & HIGH-03 ucode IR/CFG/MSL4 correctness",
     CHECK(res.msl_source.find("_a.x + 1.0f") == std::string::npos);
     CHECK(res.msl_source.find("level(tex_reg_lod)") != std::string::npos);
     CHECK(res.msl_source.find("tex_reg_lod + ") == std::string::npos);
+  }
+}
+
+TEST_CASE("Sprint #2 D3D9 MSL 4.1 emitter gaps (GAP-02/03/05/06/07)",
+          "[gpu][ucode][msl4][sprint2]") {
+  SECTION("D3D9-GAP-02: VGT_INDX_OFFSET applied once in VS prologue, never doubled in vfetch") {
+    UcodeProgramBuilder b;
+    // Slot 0: raw UMA vfetch (4x float32) from vf0
+    const std::uint32_t s_vf = b.AddVFetchSlot(VertexFetchInstruction{
+        .opcode = FetchOpcode::kVertexFetch,
+        .src_reg = 0U,
+        .dst_reg = 1U,
+        .dst_swiz = 0x688U,
+        .const_index = 0U,
+        .format = VertexFormat::k32_32_32_32Float,
+        .stride = 4U,
+        .offset = 0,
+    });
+    // Slot 1: RGB texture-buffer-eligible vfetch (3x float32, stride 3) from vf1
+    (void)b.AddVFetchSlot(VertexFetchInstruction{
+        .opcode = FetchOpcode::kVertexFetch,
+        .src_reg = 0U,
+        .dst_reg = 2U,
+        .dst_swiz = 0x688U,
+        .const_index = 1U,
+        .format = VertexFormat::k32_32_32Float,
+        .stride = 3U,
+        .offset = 0,
+    });
+    // Slot 2: export oPos = r1
+    (void)b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMax,
+        .vector_dest = 62U,  // oPos
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {1U, 1U, 0U},
+    });
+    // Slot 3: export interp0 = r2
+    (void)b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMax,
+        .vector_dest = 0U,
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {2U, 2U, 0U},
+    });
+
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kAlloc,
+        .alloc_type = AllocType::kPosition,
+        .alloc_size = 0U,
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kAlloc,
+        .alloc_type = AllocType::kInterpolators,
+        .alloc_size = 0U,
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExecEnd,
+        .address = s_vf,
+        .count = 4U,
+        .serialize = 0x05U,  // slots 0 & 1 are fetch
+    });
+
+    EmitOptions opts{};
+    opts.use_rgb_texture_buffers_vfetch = true;
+    const CompiledShader res = CompileUcodeToMsl4(b.Build(), ShaderType::kVertex, opts);
+    REQUIRE(res.ok);
+    CHECK(res.msl_source.find("r[0].x = float(int(vertex_id) + sys.vfetch_base_vertex);") !=
+          std::string::npos);
+    // Count occurrences of sys.vfetch_base_vertex in the generated MSL: must appear ONLY ONCE
+    // (in the VS prologue; never in EmitVFetchStmt for either UMA or RGB texture_buffer!).
+    std::size_t count = 0U;
+    std::size_t pos = 0U;
+    while ((pos = res.msl_source.find("sys.vfetch_base_vertex", pos)) != std::string::npos) {
+      ++count;
+      pos += 22U;
+    }
+    CHECK(count == 1U);
+    CHECK(res.msl_source.find("int vf_") != std::string::npos);
+    CHECK(res.msl_source.find("+ sys.vfetch_base_vertex;\n") == std::string::npos);
+  }
+
+  SECTION(
+      "D3D9-GAP-03 & GAP-06: XelloSystemConstantsLayout, PackD3D9StateFlags, VS epilogue, "
+      "PS param_gen VPOS/VFACE") {
+    STATIC_CHECK(sizeof(XelloSystemConstantsLayout) == 256U);
+    STATIC_CHECK(sizeof(XelloMeshDrawParamsLayout) == 64U);
+
+    RegisterFile regs;
+    RbColorControl cc{};
+    cc.set_alpha_test_enable(true);
+    cc.set_alpha_func(CompareFunction::kGreaterEqual);
+    regs.Write(Register::kRbColorControl, cc.raw);
+
+    PaSuVtxCntl vtx{};
+    vtx.set_pix_center(true);
+    regs.Write(Register::kPaSuVtxCntl, vtx.raw);
+
+    PaClVteCntl vte{};
+    vte.set_vtx_xy_fmt(true);
+    vte.set_vtx_z_fmt(true);
+    vte.set_vtx_w0_fmt(false);
+    regs.Write(Register::kPaClVteCntl, vte.raw);
+
+    PaClClipCntl clip{};
+    clip.set_dx_clip_space_def(true);
+    regs.Write(Register::kPaClClipCntl, clip.raw);
+
+    const std::uint32_t packed = PackD3D9StateFlags(regs, /*half_pixel_offset_enable=*/true);
+    CHECK((packed & d3d9_flag_alpha_test_enable) != 0U);
+    CHECK(((packed & d3d9_flag_alpha_func_mask) >> d3d9_flag_alpha_func_shift) ==
+          static_cast<std::uint32_t>(CompareFunction::kGreaterEqual));
+    CHECK((packed & d3d9_flag_pix_center_ogl) != 0U);
+    CHECK((packed & d3d9_flag_vtx_xy_fmt) != 0U);
+    CHECK((packed & d3d9_flag_vtx_z_fmt) != 0U);
+    CHECK((packed & d3d9_flag_vtx_w_reciprocal) != 0U);
+    CHECK((packed & d3d9_flag_dx_clip_space_def) != 0U);
+    CHECK((packed & d3d9_flag_half_pixel_offset_enable) != 0U);
+
+    // Simple VS checking folded epilogue contract.
+    UcodeProgramBuilder vb;
+    const std::uint32_t vs0 = vb.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMax,
+        .vector_dest = 62U,
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {0U, 0U, 0U},
+    });
+    vb.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kAlloc,
+        .alloc_type = AllocType::kPosition,
+        .alloc_size = 0U,
+    });
+    vb.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExecEnd,
+        .address = vs0,
+        .count = 1U,
+    });
+    const CompiledShader vs = CompileUcodeToMsl4(vb.Build(), ShaderType::kVertex);
+    REQUIRE(vs.ok);
+    CHECK(vs.msl_source.find("uint d3d9_state_flags;") != std::string::npos);
+    CHECK(vs.msl_source.find("float2 ndc_xy_scale;") != std::string::npos);
+    CHECK(vs.msl_source.find("float2 ndc_xy_offset;") != std::string::npos);
+    CHECK(vs.msl_source.find("float2 window_offset;") != std::string::npos);
+    CHECK(vs.msl_source.find("if ((sys.d3d9_state_flags & 0x80u) != 0u)") != std::string::npos);
+    CHECK(vs.msl_source.find("if ((sys.d3d9_state_flags & 0x20u) != 0u)") != std::string::npos);
+    CHECK(vs.msl_source.find("if ((sys.d3d9_state_flags & 0x40u) != 0u)") != std::string::npos);
+    CHECK(vs.msl_source.find(
+              "out.position.xy = out.position.xy * sys.ndc_xy_scale + sys.ndc_xy_offset * "
+              "out.position.w;") != std::string::npos);
+
+    // PS with param_gen_enable + param_gen_pos = 17 (forces GPR array resize to 18) + sprite input.
+    UcodeProgramBuilder pb;
+    const std::uint32_t ps0 = pb.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMax,
+        .vector_dest = 0U,
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {17U, 17U, 0U},
+    });
+    pb.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kAlloc,
+        .alloc_type = AllocType::kInterpolators,
+        .alloc_size = 0U,
+    });
+    pb.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExecEnd,
+        .address = ps0,
+        .count = 1U,
+    });
+
+    Msl4EmitOptions ps_opts{};
+    ps_opts.param_gen_enable = true;
+    ps_opts.param_gen_pos = 17U;
+    ps_opts.ps_point_sprite_coord_input = true;
+    const CompiledShader ps = CompileUcodeToMsl4(pb.Build(), ShaderType::kPixel, ps_opts);
+    REQUIRE(ps.ok);
+    CHECK(ps.uses_param_gen);
+    CHECK(ps.msl_source.find("float4 r[18];") != std::string::npos);
+    CHECK(ps.msl_source.find("float2 point_coord [[user(xello_point_coord)]];") !=
+          std::string::npos);
+    CHECK(ps.msl_source.find("(void)is_front_facing;") == std::string::npos);
+    CHECK(ps.msl_source.find("sys.window_offset") != std::string::npos);
+    CHECK(ps.msl_source.find("0x80000000u") != std::string::npos);
+    CHECK(ps.msl_source.find("r[17] = float4(pg_x, pg_vpos.y, stage_in.point_coord.x, "
+                             "stage_in.point_coord.y);") != std::string::npos);
+
+    // Also verify param_gen works on Tier-B ROV pixel shaders.
+    Msl4EmitOptions rov_opts = ps_opts;
+    rov_opts.rov_edram_mode = true;
+    rov_opts.ps_point_sprite_coord_input = false;
+    const CompiledShader ps_rov = CompileUcodeToMsl4(pb.Build(), ShaderType::kPixel, rov_opts);
+    REQUIRE(ps_rov.ok);
+    CHECK(ps_rov.uses_param_gen);
+    CHECK(ps_rov.msl_source.find("r[17] = float4(pg_x, pg_vpos.y, 0.0f, 0.0f);") !=
+          std::string::npos);
+  }
+
+  SECTION("D3D9-GAP-05: Tier-A fixed-function alpha test epilogue (RT0, RT1-only, disabled)") {
+    UcodeProgramBuilder pb;
+    const std::uint32_t s0 = pb.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMax,
+        .vector_dest = 0U,  // oC0
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {0U, 0U, 0U},
+    });
+    pb.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kAlloc,
+        .alloc_type = AllocType::kInterpolators,
+        .alloc_size = 0U,
+    });
+    pb.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExecEnd,
+        .address = s0,
+        .count = 1U,
+    });
+
+    // Default emit_alpha_test == true on Tier-A (with programmable blend to verify ordering!).
+    EmitOptions blend_opts{};
+    blend_opts.edram_blend_mode = EdramBlendMode::k7e3ClampQuantize;
+    const CompiledShader ps = CompileUcodeToMsl4(pb.Build(), ShaderType::kPixel, blend_opts);
+    REQUIRE(ps.ok);
+    CHECK(ps.msl_source.find("inline bool xenos_compare(") != std::string::npos);
+    const std::size_t alpha_pos =
+        ps.msl_source.find("if (!xenos_compare(out.color0.a, sys.alpha_test_ref, alpha_func))");
+    const std::size_t blend_pos =
+        ps.msl_source.find("out.color0 = xenos_quantize_7e3(xenos_programmable_blend(");
+    REQUIRE(alpha_pos != std::string::npos);
+    REQUIRE(blend_pos != std::string::npos);
+    CHECK(alpha_pos < blend_pos);
+
+    // Disabled emit_alpha_test == false omits helper and check.
+    EmitOptions no_alpha{};
+    no_alpha.emit_alpha_test = false;
+    const CompiledShader ps_off = CompileUcodeToMsl4(pb.Build(), ShaderType::kPixel, no_alpha);
+    REQUIRE(ps_off.ok);
+    CHECK(ps_off.msl_source.find("inline bool xenos_compare(") == std::string::npos);
+
+    // RT1-only pixel shader (no color0 in PixelOut) must not reference non-existent out.color0.
+    UcodeProgramBuilder pb1;
+    const std::uint32_t s1 = pb1.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMax,
+        .vector_dest = 1U,  // oC1 only
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {0U, 0U, 0U},
+    });
+    pb1.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kAlloc,
+        .alloc_type = AllocType::kInterpolators,
+        .alloc_size = 0U,
+    });
+    pb1.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExecEnd,
+        .address = s1,
+        .count = 1U,
+    });
+    const CompiledShader ps_rt1 = CompileUcodeToMsl4(pb1.Build(), ShaderType::kPixel);
+    REQUIRE(ps_rt1.ok);
+    CHECK(ps_rt1.msl_source.find("out.color0.a") == std::string::npos);
+    CHECK(ps_rt1.msl_source.find("if (!xenos_compare(0.0f, sys.alpha_test_ref, alpha_func))") !=
+          std::string::npos);
+  }
+
+  SECTION("D3D9-GAP-07: Guest VS callable + MTL4MeshRenderPipelineDescriptor mesh entry point") {
+    UcodeProgramBuilder vb;
+    // Slot 0: vfetch pos from vf0 -> r1
+    const std::uint32_t s0 = vb.AddVFetchSlot(VertexFetchInstruction{
+        .opcode = FetchOpcode::kVertexFetch,
+        .src_reg = 0U,
+        .dst_reg = 1U,
+        .dst_swiz = 0x688U,
+        .const_index = 0U,
+        .format = VertexFormat::k32_32_32_32Float,
+        .stride = 4U,
+        .offset = 0,
+    });
+    // Slot 1: vertex texture fetch from tf2 -> r2 (verifies texture/sampler forwarding into mesh)
+    (void)vb.AddTFetchSlot(TextureFetchInstruction{
+        .opcode = FetchOpcode::kTextureFetch,
+        .src_reg = 1U,
+        .dst_reg = 2U,
+        .dst_swiz = 0x688U,
+        .const_index = 2U,
+        .dimension = TextureDimension::k2D,
+    });
+    // Slot 2: export oPos = r1, scalar oPts = r2.x
+    (void)vb.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMax,
+        .scalar_opc = AluScalarOpcode::kMaxs,
+        .vector_dest = 62U,
+        .vector_write_mask = 0xFU,
+        .scalar_dest = 63U,  // oPts
+        .scalar_write_mask = 0x1U,
+        .export_data = true,
+        .src_reg = {1U, 1U, 2U},
+    });
+    // Slot 3: export interp0 = r2
+    (void)vb.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMax,
+        .vector_dest = 0U,
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {2U, 2U, 0U},
+    });
+
+    vb.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kAlloc,
+        .alloc_type = AllocType::kPosition,
+        .alloc_size = 0U,
+    });
+    vb.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kAlloc,
+        .alloc_type = AllocType::kInterpolators,
+        .alloc_size = 0U,
+    });
+    vb.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExecEnd,
+        .address = s0,
+        .count = 4U,
+        .serialize = 0x05U,  // slots 0 & 1 are fetch
+    });
+
+    const auto dwords = vb.Build();
+    EmitOptions mesh_opts{};
+    mesh_opts.emit_mesh_callable_vs = true;
+    const CompiledShader mesh = CompileUcodeToMsl4(dwords, ShaderType::kVertex, mesh_opts);
+    REQUIRE(mesh.ok);
+    CHECK(mesh.is_mesh_callable_vs);
+    CHECK(mesh.entry_point_name == mesh_vs_entry_point_name);
+    CHECK(mesh.msl_source.find("struct XelloVsEvalOut {") != std::string::npos);
+    CHECK(mesh.msl_source.find("struct XelloMeshDrawParams {") != std::string::npos);
+    CHECK(mesh.msl_source.find("using XelloMeshOutput = metal::mesh<StageInOut, void, 4, 2, "
+                               "metal::topology::triangle>;") != std::string::npos);
+    CHECK(mesh.msl_source.find("[[invariant]]") == std::string::npos);
+    CHECK(mesh.msl_source.find("[[point_size]]") == std::string::npos);
+    CHECK(mesh.msl_source.find("float4 interp15 [[user(interp15)]];") != std::string::npos);
+    CHECK(mesh.msl_source.find("float2 point_coord [[user(xello_point_coord)]];") !=
+          std::string::npos);
+    CHECK(mesh.msl_source.find("inline XelloVsEvalOut xenos_vs_eval_vertex(") != std::string::npos);
+    CHECK(mesh.msl_source.find("[[mesh]] void xenos_vs_mesh_main(") != std::string::npos);
+    CHECK(mesh.msl_source.find("constant XelloMeshDrawParams& mesh_params [[buffer(6)]]") !=
+          std::string::npos);
+    CHECK(mesh.msl_source.find("tex_2 [[texture(2)]]") != std::string::npos);
+    CHECK(mesh.msl_source.find("sampler smp_2 [[sampler(2)]]") != std::string::npos);
+    CHECK(mesh.msl_source.find("xenos_mesh_extrapolate_vertex(") != std::string::npos);
+    CHECK(mesh.msl_source.find("v.interp15 = (a.interp15 + b.interp15) - c.interp15;") !=
+          std::string::npos);
+    CHECK(mesh.msl_source.find("ev.point_size > 0.0f") != std::string::npos);
+    CHECK(mesh.msl_source.find("m.set_primitive_count(0u);") != std::string::npos);
+    CHECK(mesh.msl_source.find("m.set_primitive_count(2u);") != std::string::npos);
+
+    // Invalid mode combinations must fail cleanly.
+    const CompiledShader bad_ps = CompileUcodeToMsl4(dwords, ShaderType::kPixel, mesh_opts);
+    CHECK_FALSE(bad_ps.ok);
+    CHECK_FALSE(bad_ps.error.empty());
+
+    EmitOptions bad_combo = mesh_opts;
+    bad_combo.tessellation_domain_mode = true;
+    const CompiledShader bad_dom = CompileUcodeToMsl4(dwords, ShaderType::kVertex, bad_combo);
+    CHECK_FALSE(bad_dom.ok);
+    CHECK_FALSE(bad_dom.error.empty());
   }
 }
 

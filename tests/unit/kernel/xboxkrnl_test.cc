@@ -9,7 +9,10 @@
 #include "xello/base/endian.h"
 #include "xello/base/logging.h"
 #include "xello/cpu/a64/a64_backend.h"
+#include "xello/gpu/common/command_processor.h"
 #include "xello/gpu/common/graphics_system.h"
+#include "xello/gpu/common/pm4.h"
+#include "xello/gpu/common/registers.h"
 #include "xello/kernel/hle_abi.h"
 #include "xello/kernel/kernel_state.h"
 #include "xello/kernel/xevent.h"
@@ -3701,4 +3704,252 @@ TEST_CASE("xboxkrnl retail bring-up: fallback GPU/XMA MMIO, physical bounds, XCo
   ExGetXConfigSetting(fx.ks, ctx);
   CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
   CHECK(fx.mem.Read<std::uint32_t>(cfg_buf) == 0x00010001U);
+}
+
+TEST_CASE("Authentic ring-buffer VdSwap PM4_XE_SWAP injection, SQ_TEX parse & CP stream order",
+          "[kernel][xboxkrnl][video][vdswap]") {
+  using namespace xello::gpu;
+
+  // Custom CP-backed graphics system mock simulating Metal4's async ring-buffer execution:
+  // BackendName() != "null" so VdSwap injects PM4_XE_SWAP without calling synchronous SwapSurface,
+  // and CommandProcessor executes Draw -> Resolve -> PM4_XE_SWAP -> PM4_INTERRUPT strictly in
+  // order.
+  class RecordingRingGraphicsSystem final : public IGraphicsSystem, public ICommandBackend {
+   public:
+    explicit RecordingRingGraphicsSystem(xello::memory::Memory* mem) : cp_(mem, this) {}
+
+    bool InitializeRingBuffer(std::uint32_t rb_base, std::uint32_t rb_log2_size) override {
+      return cp_.InitializeRingBuffer(rb_base, rb_log2_size);
+    }
+    void EnableReadPointerWriteBack(std::uint32_t ptr, std::uint32_t block_size_log2) override {
+      cp_.EnableReadPointerWriteBack(ptr, block_size_log2);
+    }
+    void UpdateWritePointer(std::uint32_t wptr) override { cp_.UpdateWritePointer(wptr); }
+    [[nodiscard]] std::uint32_t GetReadPointer() const noexcept override {
+      return cp_.read_pointer();
+    }
+    SwapEventInfo Swap(std::uint32_t ptr, std::uint32_t w, std::uint32_t h) override {
+      ++direct_swap_calls;
+      SwapEventInfo ev{.frontbuffer_ptr = ptr,
+                       .frontbuffer_width = w,
+                       .frontbuffer_height = h,
+                       .swap_count = direct_swap_calls};
+      return ev;
+    }
+    SwapEventInfo SwapSurface(const SwapSurfaceInfo& info) override {
+      last_direct_surface = info;
+      return Swap(info.frontbuffer_ptr, info.width, info.height);
+    }
+    void SetInterruptCallback(VBlankCallback cb) override { interrupt_cb_ = std::move(cb); }
+    [[nodiscard]] std::string_view BackendName() const noexcept override { return "metal4"; }
+
+    void FireInterrupt(std::uint32_t source, std::uint32_t cpu = 0U) {
+      if (interrupt_cb_) {
+        interrupt_cb_(source, cpu);
+      }
+    }
+
+    // ICommandBackend overrides.
+    void OnShaderLoad(ShaderType, std::uint32_t, std::span<const std::uint32_t>) override {}
+    void OnDraw(const DrawCallInfo&) override { events.emplace_back("draw"); }
+    void OnResolve(const ResolveInfo&) override { events.emplace_back("resolve"); }
+    void OnMemoryWrite(std::uint32_t, std::uint64_t, bool, Endian) override {}
+    void OnEventWrite(std::uint32_t) override {}
+    void OnSwap(std::uint32_t ptr, std::uint32_t w, std::uint32_t h) override {
+      events.emplace_back("swap_legacy");
+      last_cp_surface.frontbuffer_ptr = ptr;
+      last_cp_surface.width = w;
+      last_cp_surface.height = h;
+    }
+    void OnSwapSurface(const SwapSurfaceInfo& info) override {
+      events.emplace_back("swap");
+      last_cp_surface = info;
+    }
+    void OnInterrupt(std::uint32_t cpu_mask) override {
+      events.emplace_back("interrupt");
+      FireInterrupt(swap_interrupt_source, cpu_mask);
+    }
+
+    CommandProcessor cp_;
+    VBlankCallback interrupt_cb_;
+    std::vector<std::string> events;
+    SwapSurfaceInfo last_cp_surface{};
+    SwapSurfaceInfo last_direct_surface{};
+    std::uint64_t direct_swap_calls = 0U;
+  };
+
+  XboxkrnlFixture fx(/*init_backend=*/true);
+  RecordingRingGraphicsSystem ring_gpu(&fx.mem);
+  fx.ks.SetGraphicsSystem(&ring_gpu);
+
+  // 1. Initialize a 32 KiB physical ring buffer at 0xA0200000 (log2_size = 12 -> 8192 dwords).
+  constexpr std::uint32_t rb_base = 0xA0200000U;
+  constexpr std::uint32_t rb_log2 = 12U;
+  fx.mem.ZeroGuest(rb_base, 0x8000U);
+  auto ctx = fx.MakeCtx({rb_base, rb_log2});
+  VdInitializeRingBuffer(fx.ks, ctx);
+
+  // 2. Populate an authentic 1280x720 tiled 8_8_8_8 SQ_TEX frontbuffer fetch constant at scratch.
+  const std::uint32_t fetch_va = fx.scratch + 0x400U;
+  const std::array<std::uint32_t, 6U> retail_fetch = {
+      0x8A000002U, 0xE0240006U, 0x0059E4FFU, 0x00001414U, 0x00000000U, 0x00000200U,
+  };
+  for (std::uint32_t i = 0U; i < retail_fetch.size(); ++i) {
+    fx.mem.Write<std::uint32_t>(fetch_va + (i * 4U), retail_fetch[i]);
+  }
+
+  // 3. Emit Draw -> Resolve -> VdSwap(256-byte slot) -> PM4_INTERRUPT (0x54) into the ring buffer.
+  std::uint32_t wptr = 0U;
+  const auto emit = [&](std::uint32_t word) {
+    fx.mem.Write<std::uint32_t>(rb_base + (wptr * 4U), word);
+    ++wptr;
+  };
+
+  // Draw: RB_MODECONTROL = kColorDepth (4) + compact 1-dword PM4_DRAW_INDX_2 (3 indices, tri list).
+  emit(Pm4MakeType0Header(static_cast<std::uint32_t>(Register::kRbModeControl), 1U));
+  emit(static_cast<std::uint32_t>(EdramMode::kColorDepth));
+  emit(Pm4MakeType3Header(Pm4Opcode::kDrawIndx2, 1U));
+  emit((3U << 16U) | static_cast<std::uint32_t>(PrimitiveType::kTriangleList));
+
+  // Resolve: RB_MODECONTROL = kCopy (6) + compact 1-dword PM4_DRAW_INDX_2.
+  emit(Pm4MakeType0Header(static_cast<std::uint32_t>(Register::kRbModeControl), 1U));
+  emit(static_cast<std::uint32_t>(EdramMode::kCopy));
+  emit(Pm4MakeType3Header(Pm4Opcode::kDrawIndx2, 1U));
+  emit((3U << 16U) | static_cast<std::uint32_t>(PrimitiveType::kRectangleList));
+
+  // Reserve a 64-dword (256-byte) retail VdSwap slot in the ring buffer and invoke VdSwap!
+  const std::uint32_t swap_slot_va = rb_base + (wptr * 4U);
+  fx.mem.ZeroGuest(swap_slot_va, 64U * 4U);
+  ctx = fx.MakeCtx({swap_slot_va, fetch_va, 0U, 0U, 0U, 0U, 0U, 0U});
+  VdSwap(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  // Must NOT call synchronous SwapSurface on a CP-backed backend!
+  CHECK(ring_gpu.direct_swap_calls == 0U);
+
+  // Verify the exact 16-dword PM4_XE_SWAP packet + 48 trailing PM4_NOP filler dwords in guest RAM.
+  const auto expected_pkt = Pm4MakeXeSwapPacket(0xE0240000U, 1280U, 720U, retail_fetch);
+  for (std::uint32_t i = 0U; i < pm4_xe_swap_packet_dwords; ++i) {
+    CHECK(fx.mem.Read<std::uint32_t>(swap_slot_va + (i * 4U)) == expected_pkt[i]);
+  }
+  for (std::uint32_t i = pm4_xe_swap_packet_dwords; i < 64U; ++i) {
+    CHECK(fx.mem.Read<std::uint32_t>(swap_slot_va + (i * 4U)) == pm4_type2_nop_word);
+  }
+  wptr += 64U;
+
+  // Append authentic Xenos PM4_INTERRUPT (0x54) after the swap slot.
+  emit(Pm4MakeType3Header(Pm4Opcode::kInterrupt, 1U));
+  emit(0x00000001U);
+
+  // Register a live PPC64 VBlank/Swap interrupt callback recording both source=0 and source=1!
+  const std::uint32_t cb_va =
+      fx.mem.AllocateVirtual(0x4000U, 0x4000U, xello::memory::PageAccess::kExecuteReadWrite);
+  REQUIRE(cb_va != 0U);
+  const std::uint32_t log_va = fx.scratch + 0x500U;
+  fx.mem.ZeroGuest(log_va, 16U);
+  // PPC64 callback(r3=source, r4=user_data):
+  //   base = log_va; *(uint32_t*)(base + (r3 * 4)) = r4; blr
+  const std::array<std::uint32_t, 6> int_cb_prog = {
+      PpcAddis(6U, 0U, static_cast<std::int16_t>((log_va >> 16U) & 0xFFFFU)),
+      PpcOri(6U, 6U, static_cast<std::uint16_t>(log_va & 0xFFFFU)),
+      0x5467103AU,  // rlwinm r7, r3, 2, 0, 29  (source * 4)
+      0x7C86392EU,  // stwx r4, r6, r7
+      ppc_blr,
+      0U,
+  };
+  WriteGuestWords(fx.mem, cb_va, std::span<const std::uint32_t>(int_cb_prog.data(), 5U));
+
+  ctx = fx.MakeCtx({cb_va, 0x494E5431U});
+  VdSetGraphicsInterruptCallback(fx.ks, ctx);
+
+  // 4. Advance CP wptr and process the ring buffer: must execute Draw -> Resolve -> Swap ->
+  // Interrupt!
+  ring_gpu.UpdateWritePointer(wptr);
+  (void)ring_gpu.cp_.ProcessRingBufferOnce();
+  REQUIRE(ring_gpu.events == std::vector<std::string>{"draw", "resolve", "swap", "interrupt"});
+  CHECK(ring_gpu.last_cp_surface.frontbuffer_ptr == 0xE0240000U);
+  CHECK(ring_gpu.last_cp_surface.width == 1280U);
+  CHECK(ring_gpu.last_cp_surface.height == 720U);
+  CHECK(ring_gpu.last_cp_surface.has_fetch);
+  CHECK(ring_gpu.last_cp_surface.fetch_words == retail_fetch);
+
+  // Also fire a VBlank interrupt (source=0) and verify BOTH source=0 and source=1 ran via DPC!
+  ring_gpu.FireInterrupt(vblank_interrupt_source, 0U);
+  for (int i = 0; i < 100 && (fx.mem.Read<std::uint32_t>(log_va + 0U) == 0U ||
+                              fx.mem.Read<std::uint32_t>(log_va + 4U) == 0U);
+       ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  CHECK(fx.mem.Read<std::uint32_t>(log_va + 0U) == 0x494E5431U);  // source=0 (VBlank)
+  CHECK(fx.mem.Read<std::uint32_t>(log_va + 4U) == 0x494E5431U);  // source=1 (Swap/CP)
+
+  // 5. Tight 64-byte slot with non-zero following packet at +0x40 must NOT overwrite +0x40!
+  const std::uint32_t tight_slot_va = rb_base + 0x2000U;
+  fx.mem.ZeroGuest(tight_slot_va, 64U);
+  fx.mem.Write<std::uint32_t>(tight_slot_va + 64U, 0xC0001000U);
+  const std::uint32_t w_va = fx.scratch + 0x540U;
+  const std::uint32_t h_va = fx.scratch + 0x544U;
+  const std::uint32_t fb_va = fx.scratch + 0x548U;
+  fx.mem.Write<std::uint32_t>(w_va, 1920U);
+  fx.mem.Write<std::uint32_t>(h_va, 1080U);
+  fx.mem.Write<std::uint32_t>(fb_va, 0xA0500000U);
+  ctx = fx.MakeCtx({tight_slot_va, 0U, 0U, 0U, 0U, fb_va, w_va, h_va});
+  VdSwap(fx.ks, ctx);
+  CHECK(fx.mem.Read<std::uint32_t>(tight_slot_va + 8U) == 0xA0500000U);
+  CHECK(fx.mem.Read<std::uint32_t>(tight_slot_va + 12U) == 1920U);
+  CHECK(fx.mem.Read<std::uint32_t>(tight_slot_va + 16U) == 1080U);
+  CHECK(fx.mem.Read<std::uint32_t>(tight_slot_va + 64U) == 0xC0001000U);
+
+  // 6. Fallback when buffer_ptr == 0 calls gs->SwapSurface directly.
+  ctx = fx.MakeCtx({0U, fetch_va, 0U, 0U, 0U, fb_va, 0U, 0U});
+  VdSwap(fx.ks, ctx);
+  CHECK(ring_gpu.direct_swap_calls == 1U);
+  CHECK(ring_gpu.last_direct_surface.frontbuffer_ptr == 0xE0240000U);
+  CHECK(ring_gpu.last_direct_surface.has_fetch);
+
+  // Restore NullGraphicsSystem before fixture teardown.
+  VdShutdownEngines(fx.ks, ctx);
+  fx.ks.SetGraphicsSystem(&fx.gpu);
+  (void)fx.mem.Deallocate(cb_va);
+}
+
+TEST_CASE("KernelState::EnsureFunctionCompiled trims dead 0x00000000 alignment padding",
+          "[kernel][jit][padding]") {
+  XboxkrnlFixture fx(/*init_backend=*/true);
+
+  const std::uint32_t code_va =
+      fx.mem.AllocateVirtual(0x4000U, 0x4000U, xello::memory::PageAccess::kExecuteReadWrite);
+  REQUIRE(code_va != 0U);
+
+  // Function 1: `li r3, 0x42; blr` followed by 3 words of 0x00000000 alignment padding (like
+  // Xbox 360 MSVC 16-byte-aligned .pdata ranges after noreturn/tail sites).
+  const std::array<std::uint32_t, 5> padded_fn = {
+      0x38600042U,  // li r3, 0x42
+      ppc_blr,     0x00000000U, 0x00000000U, 0x00000000U,
+  };
+  WriteGuestWords(fx.mem, code_va, padded_fn);
+
+  // Function 2: `bl +8; 0x00000000` (simulates a noreturn call followed by interior zero padding).
+  const std::uint32_t noreturn_va = code_va + 0x100U;
+  const std::array<std::uint32_t, 5> noreturn_fn = {
+      0x38600077U,  // li r3, 0x77
+      0x4BFFFF01U,  // bl code_va (-0x100 from noreturn_va+4 => 0x4BFFFEFD; test simple call)
+      0x00000000U,  // interior dead padding word after noreturn call
+      0x00000000U, 0x00000000U,
+  };
+  // Compute exact relative bl from noreturn_va + 4 to code_va.
+  std::array<std::uint32_t, 5> nr_words = noreturn_fn;
+  const std::int32_t rel =
+      static_cast<std::int32_t>(code_va) - static_cast<std::int32_t>(noreturn_va + 4U);
+  nr_words[1] = 0x48000001U | (static_cast<std::uint32_t>(rel) & 0x03FFFFFCU);
+  WriteGuestWords(fx.mem, noreturn_va, nr_words);
+
+  CHECK(fx.ks.a64_backend()->LookupOrCompile(code_va) != nullptr);
+  CHECK(fx.ks.a64_backend()->LookupOrCompile(noreturn_va) != nullptr);
+
+  // A function starting directly at 0x00000000 must still fail cleanly (returns nullptr).
+  const std::uint32_t zero_entry_va = code_va + 0x200U;
+  fx.mem.ZeroGuest(zero_entry_va, 16U);
+  CHECK(fx.ks.a64_backend()->LookupOrCompile(zero_entry_va) == nullptr);
+
+  (void)fx.mem.Deallocate(code_va);
 }

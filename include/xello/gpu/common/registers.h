@@ -50,6 +50,14 @@ inline constexpr std::uint32_t bool_const_bit_count = bool_const_word_count * 32
 inline constexpr std::uint32_t loop_const_base = 0x4908U;
 inline constexpr std::uint32_t loop_const_count = 32U;
 
+// Power-on defaults applied by RegisterFile::Reset() matching the state Direct3D 9 always
+// programs on Xbox 360: all color channels writable (an explicit 0 written later is preserved
+// for Z-prepass / stencil-only passes), viewport X/Y/Z scale+offset enabled with VTX_W0_FMT
+// (shader exports W, not 1/W), and Direct3D [0, w] clip-space Z.
+inline constexpr std::uint32_t reset_rb_color_mask = 0x0000FFFFU;
+inline constexpr std::uint32_t reset_pa_cl_vte_cntl = 0x0000043FU;
+inline constexpr std::uint32_t reset_pa_cl_clip_cntl = 1U << 19U;
+
 // Canonical Xenos R500 register indices (dword indices in [0x0000..0x4FFF]).
 enum class Register : std::uint16_t {
   // Command Processor (CP) & Scratch MMIO (0x0000..0x0FFF)
@@ -60,8 +68,11 @@ enum class Register : std::uint16_t {
   kCpRbWptr = 0x01C5U,
   kCpRbWptrDelay = 0x01C6U,
   kCpRbRptrWr = 0x01C7U,
-  kScratchUmsk = 0x0570U,
-  kScratchAddr = 0x0571U,
+  // Xenos scratch-register writeback control (verified live in retail d3d9.lib PM4 streams:
+  // SCRATCH_UMSK bits[7:0] = reg0..7 writeback mask, bits[17:16] = endian swap mode;
+  // SCRATCH_ADDR = physical base of 8-dword writeback block for SCRATCH_REG0..7).
+  kScratchUmsk = 0x01DCU,
+  kScratchAddr = 0x01DDU,
   kScratchReg0 = 0x0578U,
   kScratchReg1 = 0x0579U,
   kScratchReg2 = 0x057AU,
@@ -134,8 +145,19 @@ enum class Register : std::uint16_t {
   kPaSuPointSize = 0x2280U,
   kPaSuPointMinMax = 0x2281U,
   kPaSuLineCntl = 0x2282U,
-  kPaSuVtxCntl = 0x2293U,
+  kPaScLineStipple = 0x2283U,
+  // PA_SC_VIZ_QUERY and PA_SU_VTX_CNTL are distinct registers on Xenos / Adreno 2xx:
+  // PA_SC_VIZ_QUERY lives at 0x2293 while PA_SU_VTX_CNTL follows PA_SC_LINE_CNTL (0x2300) and
+  // PA_SC_AA_CONFIG (0x2301) at 0x2302.
   kPaScVizQuery = 0x2293U,
+  kPaScLineCntl = 0x2300U,
+  kPaScAaConfig = 0x2301U,
+  kPaSuVtxCntl = 0x2302U,
+  kPaClGbVertClipAdj = 0x2303U,
+  kPaClGbVertDiscAdj = 0x2304U,
+  kPaClGbHorzClipAdj = 0x2305U,
+  kPaClGbHorzDiscAdj = 0x2306U,
+  kPaScAaMask = 0x2312U,
 
   // Render Backend Copy / Resolve, Sample Counts & Polygon Offset (0x2300..0x23FF)
   kRbCopyControl = 0x2318U,
@@ -468,6 +490,86 @@ struct PaScVizQuery {
   }
 };
 
+// PA_SU_VTX_CNTL (0x2302) — rasterizer vertex quantization & pixel-center convention.
+struct PaSuVtxCntl {
+  std::uint32_t raw = 0U;
+
+  // 0 = D3D9 convention (pixel centers at integer coordinates, the host must shift geometry by
+  // +0.5 px to land on Metal's half-integer pixel centers); 1 = OpenGL convention (centers at
+  // +0.5, identical to Metal).
+  [[nodiscard]] constexpr bool pix_center() const noexcept {
+    return xello::base::ExtractBits(raw, 0U, 1U) != 0U;
+  }
+  constexpr void set_pix_center(bool value) noexcept {
+    raw = xello::base::InsertBits(raw, value ? 1U : 0U, 0U, 1U);
+  }
+  [[nodiscard]] constexpr bool is_d3d_pixel_center() const noexcept { return !pix_center(); }
+  // 0 = truncate, 1 = round, 2 = round to even, 3 = round to odd.
+  [[nodiscard]] constexpr std::uint32_t round_mode() const noexcept {
+    return xello::base::ExtractBits(raw, 1U, 2U);
+  }
+  constexpr void set_round_mode(std::uint32_t value) noexcept {
+    raw = xello::base::InsertBits(raw, value, 1U, 2U);
+  }
+  // Sub-pixel quantization: 0 = 1/16, 1 = 1/8, 2 = 1/4, 3 = 1/2, 4 = 1 px, 5 = 1/256 ...
+  [[nodiscard]] constexpr std::uint32_t quant_mode() const noexcept {
+    return xello::base::ExtractBits(raw, 3U, 3U);
+  }
+  constexpr void set_quant_mode(std::uint32_t value) noexcept {
+    raw = xello::base::InsertBits(raw, value, 3U, 3U);
+  }
+};
+
+// PA_SU_POINT_SIZE (0x2280) — 12.4 fixed-point point-sprite *half* extents.
+struct PaSuPointSize {
+  std::uint32_t raw = 0U;
+
+  [[nodiscard]] constexpr std::uint32_t height() const noexcept {
+    return xello::base::ExtractBits(raw, 0U, 16U);
+  }
+  constexpr void set_height(std::uint32_t value) noexcept {
+    raw = xello::base::InsertBits(raw, value, 0U, 16U);
+  }
+  [[nodiscard]] constexpr std::uint32_t width() const noexcept {
+    return xello::base::ExtractBits(raw, 16U, 16U);
+  }
+  constexpr void set_width(std::uint32_t value) noexcept {
+    raw = xello::base::InsertBits(raw, value, 16U, 16U);
+  }
+  // Full sprite diameter in pixels (half-extent 12.4 fixed point * 2).
+  [[nodiscard]] constexpr float width_px() const noexcept {
+    return static_cast<float>(width()) * (2.0F / 16.0F);
+  }
+  [[nodiscard]] constexpr float height_px() const noexcept {
+    return static_cast<float>(height()) * (2.0F / 16.0F);
+  }
+};
+
+// PA_SU_POINT_MINMAX (0x2281) — 12.4 fixed-point point-sprite half-extent clamp range.
+struct PaSuPointMinMax {
+  std::uint32_t raw = 0U;
+
+  [[nodiscard]] constexpr std::uint32_t min_size() const noexcept {
+    return xello::base::ExtractBits(raw, 0U, 16U);
+  }
+  constexpr void set_min_size(std::uint32_t value) noexcept {
+    raw = xello::base::InsertBits(raw, value, 0U, 16U);
+  }
+  [[nodiscard]] constexpr std::uint32_t max_size() const noexcept {
+    return xello::base::ExtractBits(raw, 16U, 16U);
+  }
+  constexpr void set_max_size(std::uint32_t value) noexcept {
+    raw = xello::base::InsertBits(raw, value, 16U, 16U);
+  }
+  // Full sprite diameter clamp in pixels.
+  [[nodiscard]] constexpr float min_size_px() const noexcept {
+    return static_cast<float>(min_size()) * (2.0F / 16.0F);
+  }
+  [[nodiscard]] constexpr float max_size_px() const noexcept {
+    return static_cast<float>(max_size()) * (2.0F / 16.0F);
+  }
+};
+
 // PA_SU_SC_MODE_CNTL (0x2205)
 struct PaSuScModeCntl {
   std::uint32_t raw = 0U;
@@ -581,11 +683,24 @@ struct PaClClipCntl {
   constexpr void set_ucp_cull_only_ena(bool value) noexcept {
     raw = xello::base::InsertBits(raw, value ? 1U : 0U, 17U, 1U);
   }
+  [[nodiscard]] constexpr bool boundary_edge_flag_ena() const noexcept {
+    return xello::base::ExtractBits(raw, 18U, 1U) != 0U;
+  }
+  constexpr void set_boundary_edge_flag_ena(bool value) noexcept {
+    raw = xello::base::InsertBits(raw, value ? 1U : 0U, 18U, 1U);
+  }
+  // 1 = Direct3D clip space (0 <= z <= w); 0 = OpenGL clip space (-w <= z <= w).
   [[nodiscard]] constexpr bool dx_clip_space_def() const noexcept {
     return xello::base::ExtractBits(raw, 19U, 1U) != 0U;
   }
   constexpr void set_dx_clip_space_def(bool value) noexcept {
     raw = xello::base::InsertBits(raw, value ? 1U : 0U, 19U, 1U);
+  }
+  [[nodiscard]] constexpr bool dis_clip_err_detect() const noexcept {
+    return xello::base::ExtractBits(raw, 20U, 1U) != 0U;
+  }
+  constexpr void set_dis_clip_err_detect(bool value) noexcept {
+    raw = xello::base::InsertBits(raw, value ? 1U : 0U, 20U, 1U);
   }
   [[nodiscard]] constexpr bool vtx_kill_or() const noexcept {
     return xello::base::ExtractBits(raw, 21U, 1U) != 0U;
@@ -611,6 +726,10 @@ struct PaClClipCntl {
   constexpr void set_w_nan_retain(bool value) noexcept {
     raw = xello::base::InsertBits(raw, value ? 1U : 0U, 24U, 1U);
   }
+  // Xenos has no separate ZCLIP_NEAR/FAR_DISABLE or DX_LINEAR_ATTR_CLIP_ENA fields (bits 22..24
+  // hold the NaN-retain controls instead of the later R6xx encoding); CLIP_DISABLE bypasses the
+  // whole clipper, including near/far Z clipping. Map to MTLDepthClipModeClamp when false.
+  [[nodiscard]] constexpr bool depth_clip_enable() const noexcept { return !clip_disable(); }
 };
 
 // PA_CL_VTE_CNTL (0x2206)
@@ -1394,6 +1513,15 @@ class RegisterFile {
   }
   [[nodiscard]] PaScVizQuery pa_sc_viz_query() const noexcept {
     return PaScVizQuery{.raw = Read(Register::kPaScVizQuery)};
+  }
+  [[nodiscard]] PaSuVtxCntl pa_su_vtx_cntl() const noexcept {
+    return PaSuVtxCntl{.raw = Read(Register::kPaSuVtxCntl)};
+  }
+  [[nodiscard]] PaSuPointSize pa_su_point_size() const noexcept {
+    return PaSuPointSize{.raw = Read(Register::kPaSuPointSize)};
+  }
+  [[nodiscard]] PaSuPointMinMax pa_su_point_minmax() const noexcept {
+    return PaSuPointMinMax{.raw = Read(Register::kPaSuPointMinMax)};
   }
   [[nodiscard]] float pa_su_poly_offset_front_scale() const noexcept {
     return ReadFloat(Register::kPaSuPolyOffsetFrontScale);

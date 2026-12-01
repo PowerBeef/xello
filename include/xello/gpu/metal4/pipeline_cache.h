@@ -160,6 +160,13 @@ struct RenderPipelineKey {
   std::uint8_t sample_count = 1U;
   bool rasterization_enabled = true;
   bool rov_edram_mode = false;
+  // D3D9-GAP-05: RB_COLORCONTROL::alpha_to_mask_enable -> MTL4AlphaToCoverageStateEnabled.
+  bool alpha_to_coverage = false;
+  // D3D9-GAP-03: Pixel shader VPOS/VFACE generation (SQ_PROGRAM_CNTL::param_gen /
+  // SQ_CONTEXT_MISC::param_gen_pos) & GAP-07 point-sprite coordinate input.
+  bool param_gen_enable = false;
+  std::uint8_t param_gen_pos = 0U;
+  bool ps_point_sprite_coord_input = false;
   std::array<ColorAttachmentBlendKey, 4U> attachments{};
 
   [[nodiscard]] constexpr bool operator==(const RenderPipelineKey&) const noexcept = default;
@@ -203,6 +210,7 @@ struct PipelineCacheStats {
   std::uint64_t specialized_psos = 0U;
   std::uint64_t compiled_rov_psos = 0U;
   std::uint64_t compiled_compute_memexport_psos = 0U;
+  std::uint64_t compiled_guest_mesh_psos = 0U;
   std::uint64_t pending_specializations = 0U;
   std::uint64_t cache_hits = 0U;
   std::uint64_t compile_failures = 0U;
@@ -279,6 +287,13 @@ class PipelineCache {
   // MTL4ComputeCommandEncoder).
   [[nodiscard]] ComputePipelineLookupResult GetOrCreateComputeMemExportPipeline(
       std::uint64_t vs_hash);
+
+  // D3D9-GAP-07: Builds and caches an MTL4MeshRenderPipelineDescriptor PSO executing the guest's
+  // translated vertex shader (`xenos_vs_mesh_main` / `xenos_vs_eval_vertex`) and the guest's
+  // translated fragment shader (`key.ps_hash`) for kRectangleList, kQuadList, and sized
+  // kPointList draws.
+  [[nodiscard]] RenderPipelineLookupResult GetOrCreateGuestMeshPipeline(
+      const RenderPipelineKey& key);
 
   // Blocks until all queued background specialization tasks complete.
   void WaitForPendingSpecializations();

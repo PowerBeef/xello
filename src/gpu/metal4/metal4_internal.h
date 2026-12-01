@@ -16,6 +16,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <MetalFX/MetalFX.h>
+#import <QuartzCore/CAMetalLayer.h>
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -29,6 +30,7 @@
 namespace xello::gpu::metal4 {
 
 class EdramManager;
+class Metal4DisplayLink;
 class TextureCache;
 struct EdramColorResolveRequest;
 struct TierADepthBiasParams;
@@ -181,6 +183,17 @@ void EmitBarrierOnEncoder(id<MTL4CommandEncoder> encoder, const BarrierRecord& r
 [[nodiscard]] id<MTLComputePipelineState> LookupComputePipelineStateObject(
     const PipelineCache& cache, std::uint64_t compute_handle) noexcept;
 
+struct ResolvedGuestFragmentFunction {
+  id<MTLLibrary> library = nil;
+  std::string entry_point_name;
+  std::uint16_t interpolator_mask = 0U;
+  bool valid = false;
+};
+
+[[nodiscard]] ResolvedGuestFragmentFunction LookupGuestFragmentFunctionInternal(
+    PipelineCache& cache, std::uint64_t ps_hash, bool param_gen_enable = false,
+    std::uint8_t param_gen_pos = 0U);
+
 // Internal Obj-C++23 helpers for EdramManager (edram_manager.mm).
 [[nodiscard]] MTL4RenderPassDescriptor* GetEdramRenderPassDescriptor(
     const EdramManager& mgr) noexcept;
@@ -208,5 +221,23 @@ struct BoundTextureHandle {
     TextureCache& cache, const TextureFetchConstant& tfc,
     id<MTL4ComputeCommandEncoder> compute_encoder, Metal4BarrierTracker* barrier_tracker,
     std::uint64_t current_fence, bool* out_needs_compute_encoder = nullptr);
+
+// D3D9-GAP-01: Resolves & GPU-untiles a guest VdSwap frontbuffer surface from zero-copy
+// guestRAMBuffer into a 2D MTLTexture (with tfc.swizzle() applied when non-identity).
+struct ResolvedFrontbufferTexture {
+  id<MTLTexture> texture = nil;
+  std::uint32_t width = 0U;
+  std::uint32_t height = 0U;
+  bool is_hdr = false;
+  bool valid = false;
+};
+
+[[nodiscard]] ResolvedFrontbufferTexture ResolveFrontbufferTextureInternal(
+    TextureCache& cache, const TextureFetchConstant& tfc, id<MTL4CommandBuffer> command_buffer,
+    Metal4BarrierTracker* barrier_tracker, std::uint64_t current_fence);
+
+// D3D9-GAP-01: Acquires the next CAMetalDrawable from an attached CAMetalLayer.
+[[nodiscard]] id<CAMetalDrawable> AcquireNextDrawableInternal(
+    Metal4DisplayLink& display_link, double* out_target_presentation_ts = nullptr);
 
 }  // namespace xello::gpu::metal4

@@ -403,6 +403,11 @@ class XamState {
     return optional_system_assets_;
   }
 
+  // Tracked XamVoiceCreate guest context pointers (released via XamVoiceClose / kernel heap).
+  void TrackVoiceContext(std::uint32_t guest_ptr);
+  [[nodiscard]] bool ReleaseVoiceContext(std::uint32_t guest_ptr);
+  [[nodiscard]] bool HasVoiceContext(std::uint32_t guest_ptr) const;
+
  private:
   ProfileManager profile_manager_;
   ContentManager content_manager_;
@@ -412,6 +417,7 @@ class XamState {
   std::vector<std::uint8_t> launch_data_;
   LaunchTitleRequest launch_title_request_{};
   OptionalSystemAssetsResult optional_system_assets_{};
+  std::vector<std::uint32_t> voice_contexts_;
 
   std::atomic<std::uint32_t> language_{default_language_english};
   std::atomic<std::uint32_t> locale_{default_country_us};

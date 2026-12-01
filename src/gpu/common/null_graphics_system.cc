@@ -81,6 +81,7 @@ bool NullGraphicsSystem::Initialize(xello::memory::Memory* memory) {
     write_pointer_.store(0U, std::memory_order_relaxed);
     read_pointer_.store(0U, std::memory_order_relaxed);
     last_swap_info_ = SwapEventInfo{};
+    last_swap_surface_ = SwapSurfaceInfo{};
     swap_count_.store(0U, std::memory_order_relaxed);
     vblank_count_.store(0U, std::memory_order_relaxed);
   }
@@ -156,11 +157,21 @@ std::uint32_t NullGraphicsSystem::GetReadPointer() const noexcept {
 
 SwapEventInfo NullGraphicsSystem::Swap(std::uint32_t frontbuffer_ptr, std::uint32_t width,
                                        std::uint32_t height) {
+  return SwapSurface(SwapSurfaceInfo{
+      .frontbuffer_ptr = frontbuffer_ptr,
+      .width = width,
+      .height = height,
+      .fetch_words = {},
+      .has_fetch = false,
+  });
+}
+
+SwapEventInfo NullGraphicsSystem::SwapSurface(const SwapSurfaceInfo& surface) {
   const std::uint64_t next_count = swap_count_.fetch_add(1U, std::memory_order_acq_rel) + 1U;
   const SwapEventInfo info{
-      .frontbuffer_ptr = frontbuffer_ptr,
-      .frontbuffer_width = width,
-      .frontbuffer_height = height,
+      .frontbuffer_ptr = surface.frontbuffer_ptr,
+      .frontbuffer_width = surface.width,
+      .frontbuffer_height = surface.height,
       .swap_count = next_count,
       .timestamp_ns = xello::base::QueryHostUptimeNs(),
   };
@@ -168,6 +179,7 @@ SwapEventInfo NullGraphicsSystem::Swap(std::uint32_t frontbuffer_ptr, std::uint3
   {
     std::scoped_lock lock(state_mutex_);
     last_swap_info_ = info;
+    last_swap_surface_ = surface;
   }
   return info;
 }
@@ -175,6 +187,11 @@ SwapEventInfo NullGraphicsSystem::Swap(std::uint32_t frontbuffer_ptr, std::uint3
 SwapEventInfo NullGraphicsSystem::LastSwapInfo() const noexcept {
   std::scoped_lock lock(state_mutex_);
   return last_swap_info_;
+}
+
+SwapSurfaceInfo NullGraphicsSystem::LastSwapSurfaceInfo() const noexcept {
+  std::scoped_lock lock(state_mutex_);
+  return last_swap_surface_;
 }
 
 DisplayMode NullGraphicsSystem::GetCurrentDisplayMode() const noexcept {

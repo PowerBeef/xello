@@ -12,7 +12,9 @@
 #include "xello/kernel/xthread.h"
 
 #include <algorithm>
+#include <array>
 #include <csetjmp>
+#include <cstdlib>
 #include <cstring>
 #include <utility>
 
@@ -30,6 +32,51 @@ namespace {
 }
 
 }  // namespace
+
+// Opt-in bring-up diagnostics: `XELLO_HLE_TRACE=1` logs every dispatched HLE call (guest thread,
+// LR, r3..r8 in, r3 out). Read once per process; zero cost on the hot path when unset.
+bool HleThunkDispatcher::IsHleTraceEnabled() noexcept {
+  static const bool enabled = []() noexcept {
+    const char* env = std::getenv("XELLO_HLE_TRACE");
+    return env != nullptr && env[0] != '\0' && env[0] != '0';
+  }();
+  return enabled;
+}
+
+void HleThunkDispatcher::TraceHleCall(std::uint32_t hle_id, cpu::ppc::PPCContext& ctx) {
+  HleHandler handler = nullptr;
+  std::string lib;
+  std::string name;
+  {
+    std::shared_lock lock(dispatch_mutex_);
+    if (hle_id < records_by_hle_id_.size()) {
+      const HandlerRecord& rec = records_by_hle_id_[hle_id];
+      handler = rec.handler;
+      lib = rec.library;
+      name = rec.name;
+    }
+  }
+  if (handler == nullptr || kernel_state_ == nullptr) {
+    return;
+  }
+  const XThread* thread = XThread::GetCurrentThread();
+  const std::uint32_t tid = (thread != nullptr) ? thread->thread_id() : 0U;
+  const auto lr = static_cast<std::uint32_t>(ctx.lr);
+  const std::array<std::uint32_t, 6> args = {
+      static_cast<std::uint32_t>(ctx.r[3]), static_cast<std::uint32_t>(ctx.r[4]),
+      static_cast<std::uint32_t>(ctx.r[5]), static_cast<std::uint32_t>(ctx.r[6]),
+      static_cast<std::uint32_t>(ctx.r[7]), static_cast<std::uint32_t>(ctx.r[8])};
+  XELLO_LOG_INFO(base::LogCategory::kKernel,
+                 "HLE> tid={} lr=0x{:08X} {}!{}(0x{:08X}, 0x{:08X}, 0x{:08X}, 0x{:08X}, 0x{:08X}, "
+                 "0x{:08X})",
+                 tid, lr, lib, name, args[0], args[1], args[2], args[3], args[4], args[5]);
+  handler(*kernel_state_, ctx);
+  XELLO_LOG_INFO(base::LogCategory::kKernel,
+                 "HLE< tid={} lr=0x{:08X} {}!{}(0x{:08X}, 0x{:08X}, 0x{:08X}, 0x{:08X}, 0x{:08X}, "
+                 "0x{:08X}) -> 0x{:08X}",
+                 tid, lr, lib, name, args[0], args[1], args[2], args[3], args[4], args[5],
+                 static_cast<std::uint32_t>(ctx.r[3]));
+}
 
 // ============================================================================
 // Guest String Helpers
@@ -498,6 +545,10 @@ void HleThunkDispatcher::DispatchExternCallImpl(cpu::ppc::PPCContext* ctx,
   if (found && handler != nullptr && kernel_state_ != nullptr) {
     total_dispatched_calls_.fetch_add(1U, std::memory_order_relaxed);
     kernel_state_->RefreshKeTimeStampBundle();
+    if (IsHleTraceEnabled()) [[unlikely]] {
+      TraceHleCall(hle_id, *ctx);
+      return;
+    }
     handler(*kernel_state_, *ctx);
     return;
   }

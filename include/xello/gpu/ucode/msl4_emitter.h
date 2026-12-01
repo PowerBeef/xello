@@ -8,10 +8,16 @@
 #include "xello/gpu/ucode/ucode_ir.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
+
+namespace xello::gpu {
+class RegisterFile;
+}  // namespace xello::gpu
 
 namespace xello::gpu::ucode {
 
@@ -20,7 +26,7 @@ namespace xello::gpu::ucode {
 // =============================================================================
 //
 // Buffer bindings in MTL4ArgumentTable (vertex, fragment, mesh & compute stages):
-//   [[buffer(0)]] constant XelloSystemConstants& sys    (224 bytes, 16-byte aligned)
+//   [[buffer(0)]] constant XelloSystemConstants& sys    (256 bytes, 16-byte aligned)
 //   [[buffer(1)]] constant float4* float_consts          (256 x float4 per stage)
 //   [[buffer(2)]] constant XelloFetchConstants& fetch_consts (1344 bytes: vfetch + tfetch +
 //   memexport)
@@ -30,6 +36,7 @@ namespace xello::gpu::ucode {
 //   [[buffer(4)]] constant XelloRovOmParams& rov_params (Tier-B ROV fragment shaders only, 112 B)
 //   [[buffer(5)]] device uint32_t* edram_rov_buffer [[raster_order_group(0)]]
 //                                                        (Tier-B ROV 10 MiB raw eDRAM buffer)
+//   [[buffer(6)]] constant XelloMeshDrawParams& mesh_params (GAP-07 mesh VS entry only, 64 B)
 //
 // Texture & Sampler bindings in MTL4ArgumentTable / MTLTextureViewPool:
 //   [[texture(0..31)]]   texture1d / texture2d / texture3d / texturecube
@@ -95,24 +102,133 @@ struct RgbVFetchBinding {
 };
 
 // Host/GPU shared layout for [[buffer(0)]] XelloSystemConstants (16-byte aligned).
+//
+// VS epilogue contract (applied by every translated vertex shader / mesh callable, in order,
+// after the guest writes oPos; ALL viewport, window-offset, half-pixel, dx_clip_space_def and
+// reversed-Z math is folded by the host into ndc_xy_* / ndc_z_*):
+//   if (d3d9_state_flags & d3d9_flag_vtx_w_reciprocal) pos.w   = 1 / pos.w;  // VTX_W0_FMT == 0
+//   if (d3d9_state_flags & d3d9_flag_vtx_xy_fmt)       pos.xy *= pos.w;      // XY pre-divided
+//   if (d3d9_state_flags & d3d9_flag_vtx_z_fmt)        pos.z  *= pos.w;      // Z pre-divided
+//   pos.xy = pos.xy * ndc_xy_scale + ndc_xy_offset * pos.w;
+//   pos.z  = pos.z  * ndc_z_scale  + ndc_z_offset  * pos.w;
+// PS prologue (param_gen): r[param_gen_pos] = { VPOS.x | facing sign bit, VPOS.y, sprite.s,
+// sprite.t } with VPOS = stage_in.position.xy - (pix_center == D3D ? 0.5 : 0.0) - window_offset.
+// PS epilogue (Tier-A): alpha test of color0.a vs alpha_test_ref when d3d9_flag_alpha_test_enable.
 struct alignas(16) XelloSystemConstantsLayout {
+  // Raw signed PA_CL_VPORT_{X,Y,Z}{SCALE,OFFSET} (informational; not applied by the emitter).
   std::array<float, 4U> viewport_scale = {1.0F, 1.0F, 1.0F, 1.0F};
   std::array<float, 4U> viewport_offset = {0.0F, 0.0F, 0.0F, 0.0F};
   float ndc_z_scale = 1.0F;
   float ndc_z_offset = 0.0F;
+  // VGT_INDX_OFFSET (D3D BaseVertexIndex); applied exactly once in the VS prologue (r0.x).
+  // Metal draws MUST pass baseVertex:0 / vertexStart:0.
   std::int32_t vfetch_base_vertex = 0;
   float alpha_test_ref = 0.0F;
+  // Host-defined (legacy) per-draw pixel offset; not consumed by emitted MSL.
   std::array<float, 2U> pixel_pos_offset = {0.0F, 0.0F};
   std::uint32_t edram_format_flags = 0U;
+  // Programmable-blend constant color (RGBA8) when edram_format_flags has a blend mode.
   std::uint32_t padding_0 = 0U;
   // 256 bool constants packed into 8 x uint32_t (bit i => bool constant i).
   std::array<std::uint32_t, 8U> bool_constants = {};
   // 32 loop constants (bits[7:0]=count, bits[15:8]=start, bits[23:16]=step [signed]).
   std::array<std::uint32_t, 32U> loop_constants = {};
+  // ---- D3D9 / Xenos fixed-function state (offset 224) ----
+  // d3d9_flag_* bitmask (see PackD3D9StateFlags). 0 = alpha test off, D3D pixel center,
+  // XY/Z divided by W in hardware, shader exports W (not 1/W).
+  std::uint32_t d3d9_state_flags = 0U;
+  std::uint32_t padding_1 = 0U;
+  // Signed clip-space XY transform folded by the host (viewport sign flips, VTE enables, window
+  // offset, half-pixel, screen-space -> NDC for pre-transformed vertices).
+  std::array<float, 2U> ndc_xy_scale = {1.0F, 1.0F};
+  std::array<float, 2U> ndc_xy_offset = {0.0F, 0.0F};
+  // Pixels subtracted from the fragment position to recover guest VPOS (= window offset the
+  // host actually applied to geometry, else 0).
+  std::array<float, 2U> window_offset = {0.0F, 0.0F};
 };
 
-static_assert(sizeof(XelloSystemConstantsLayout) == 224U,
+static_assert(sizeof(XelloSystemConstantsLayout) == 256U,
               "XelloSystemConstantsLayout size must match MSL struct layout.");
+static_assert(offsetof(XelloSystemConstantsLayout, bool_constants) == 64U);
+static_assert(offsetof(XelloSystemConstantsLayout, loop_constants) == 96U);
+static_assert(offsetof(XelloSystemConstantsLayout, d3d9_state_flags) == 224U);
+static_assert(offsetof(XelloSystemConstantsLayout, ndc_xy_scale) == 232U);
+static_assert(offsetof(XelloSystemConstantsLayout, ndc_xy_offset) == 240U);
+static_assert(offsetof(XelloSystemConstantsLayout, window_offset) == 248U);
+
+// XelloSystemConstantsLayout::d3d9_state_flags bits.
+inline constexpr std::uint32_t d3d9_flag_alpha_test_enable = 1U << 0U;  // RB_COLORCONTROL b3
+inline constexpr std::uint32_t d3d9_flag_alpha_func_shift = 1U;         // RB_COLORCONTROL [2:0]
+inline constexpr std::uint32_t d3d9_flag_alpha_func_mask = 0x7U << 1U;  // Xenos CompareFunction
+inline constexpr std::uint32_t d3d9_flag_pix_center_ogl = 1U << 4U;     // PA_SU_VTX_CNTL b0
+inline constexpr std::uint32_t d3d9_flag_vtx_xy_fmt = 1U << 5U;         // PA_CL_VTE_CNTL b8
+inline constexpr std::uint32_t d3d9_flag_vtx_z_fmt = 1U << 6U;          // PA_CL_VTE_CNTL b9
+inline constexpr std::uint32_t d3d9_flag_vtx_w_reciprocal = 1U << 7U;   // !PA_CL_VTE_CNTL b10
+// Informational (already folded into ndc_z_* / ndc_xy_offset by the host; never re-applied).
+inline constexpr std::uint32_t d3d9_flag_dx_clip_space_def = 1U << 8U;         // PA_CL_CLIP_CNTL
+inline constexpr std::uint32_t d3d9_flag_half_pixel_offset_enable = 1U << 9U;  // gpu CVar
+
+[[nodiscard]] constexpr std::uint32_t PackD3D9StateFlags(bool alpha_test_enable,
+                                                         std::uint32_t alpha_func,
+                                                         bool pix_center_ogl, bool vtx_xy_fmt,
+                                                         bool vtx_z_fmt, bool vtx_w0_fmt,
+                                                         bool dx_clip_space_def,
+                                                         bool half_pixel_offset_enable) noexcept {
+  return (alpha_test_enable ? d3d9_flag_alpha_test_enable : 0U) |
+         ((alpha_func & 0x7U) << d3d9_flag_alpha_func_shift) |
+         (pix_center_ogl ? d3d9_flag_pix_center_ogl : 0U) |
+         (vtx_xy_fmt ? d3d9_flag_vtx_xy_fmt : 0U) | (vtx_z_fmt ? d3d9_flag_vtx_z_fmt : 0U) |
+         (vtx_w0_fmt ? 0U : d3d9_flag_vtx_w_reciprocal) |
+         (dx_clip_space_def ? d3d9_flag_dx_clip_space_def : 0U) |
+         (half_pixel_offset_enable ? d3d9_flag_half_pixel_offset_enable : 0U);
+}
+
+// Packs d3d9_state_flags straight from the guest register file (RB_COLORCONTROL alpha test,
+// PA_SU_VTX_CNTL pixel center, PA_CL_VTE_CNTL vertex formats, PA_CL_CLIP_CNTL clip space).
+[[nodiscard]] std::uint32_t PackD3D9StateFlags(const RegisterFile& regs,
+                                               bool half_pixel_offset_enable) noexcept;
+
+// =============================================================================
+// GAP-07 Mesh Callable VS Contract ([[buffer(6)]] XelloMeshDrawParams)
+// =============================================================================
+// EmitOptions::emit_mesh_callable_vs emits `inline XelloVsEvalOut xenos_vs_eval_vertex(...)`
+// (the complete guest VS + epilogue) plus
+//   [[mesh]] void xenos_vs_mesh_main(XelloMeshOutput m,
+//       uint lid [[thread_index_in_threadgroup]], uint prim_id [[threadgroup_position_in_grid]],
+//       buffers 0..3 (as the VS), constant XelloMeshDrawParams& mesh_params [[buffer(6)]],
+//       <same texture/sampler bindings as the VS>)
+// Dispatch: drawMeshThreadgroups:(primitive_count,1,1) threadsPerObjectThreadgroup:(1,1,1)
+// threadsPerMeshThreadgroup:(4,1,1), no object stage, maxTotalThreadsPerMeshThreadgroup = 4.
+// Output vertices carry [[position]], every VS interpolator (`[[user(interpN)]]`) and
+// `float2 point_coord [[user(xello_point_coord)]]` (point-sprite (s,t), else 0).
+inline constexpr std::uint32_t mesh_draw_params_buffer_index = 6U;
+inline constexpr std::uint32_t mesh_threads_per_threadgroup = 4U;
+
+inline constexpr std::uint32_t mesh_kind_rectangle_list = 0U;  // 3 verts/prim, v3 extrapolated
+inline constexpr std::uint32_t mesh_kind_quad_list = 1U;       // 4 verts/prim
+inline constexpr std::uint32_t mesh_kind_point_list = 2U;      // 1 vert/prim, sprite expansion
+
+inline constexpr std::uint32_t mesh_flag_indexed = 1U << 0U;
+inline constexpr std::uint32_t mesh_flag_index32 = 1U << 1U;
+inline constexpr std::uint32_t mesh_flag_reset_enabled = 1U << 2U;
+
+struct alignas(16) XelloMeshDrawParamsLayout {
+  std::uint32_t primitive_kind = mesh_kind_rectangle_list;  // mesh_kind_*
+  std::uint32_t flags = 0U;                                 // mesh_flag_*
+  std::uint32_t index_base_bytes = 0U;  // Guest physical byte address of the index buffer
+  std::uint32_t index_endian = 0U;      // Xenos Endian of the index buffer (0..3)
+  std::uint32_t index_count = 0U;       // Valid indices (guards OOB primitive fetch)
+  std::uint32_t primitive_count = 0U;
+  std::uint32_t reset_index = 0xFFFFFFFFU;  // Primitive containing it is skipped when enabled
+  std::uint32_t padding0 = 0U;
+  std::array<float, 2U> point_size_px = {1.0F, 1.0F};       // PA_SU_POINT_SIZE (diameter, w/h)
+  std::array<float, 2U> point_minmax_px = {0.0F, 4096.0F};  // PA_SU_POINT_MINMAX (diameter)
+  std::array<float, 2U> viewport_size_px = {1.0F, 1.0F};    // Bound MTLViewport extent
+  std::array<std::uint32_t, 2U> padding1 = {0U, 0U};
+};
+
+static_assert(sizeof(XelloMeshDrawParamsLayout) == 64U,
+              "XelloMeshDrawParamsLayout size must match MSL struct layout (64 bytes).");
 
 // 6-bit Xenos memexport element formats (matching Xenos ColorFormat / VertexFormat codes).
 enum class MemExportFormat : std::uint8_t {
@@ -416,6 +532,29 @@ struct EmitOptions {
   // via `xenos_rov_edram_om_commit(...)` instead of hardware `[[color(n)]]` attachments.
   bool rov_edram_mode = false;
 
+  // GAP-07: For vertex shaders, emit the guest VS as a callable `xenos_vs_eval_vertex(...)` plus a
+  // complete `[[mesh]] void xenos_vs_mesh_main(...)` entry point that expands Xenos rectangle
+  // lists (v3 = va + vb - vc across position and all interpolators), quad lists and sized point
+  // sprites (oPts or PA_SU_POINT_SIZE clamped to PA_SU_POINT_MINMAX) for
+  // MTL4MeshRenderPipelineDescriptor, linking directly with the guest's translated PS.
+  // Implies emit_all_interpolators for the mesh vertex output.
+  bool emit_mesh_callable_vs = false;
+
+  // D3D9-GAP-03: Pixel shader VPOS/VFACE generation (SQ_PROGRAM_CNTL::param_gen). When true,
+  // the PS prologue writes r[param_gen_pos] (SQ_CONTEXT_MISC::param_gen_pos) =
+  //   x = |VPOS.x| with the sign bit set for back faces (VFACE), y = VPOS.y,
+  //   z/w = point-sprite (s, t) when ps_point_sprite_coord_input, else 0.
+  bool param_gen_enable = false;
+  std::uint8_t param_gen_pos = 0U;
+
+  // Pixel shaders: declare `float2 point_coord [[user(xello_point_coord)]]` in StageInOut (fed by
+  // the GAP-07 mesh point-sprite path) and route it into the param_gen z/w channels.
+  bool ps_point_sprite_coord_input = false;
+
+  // D3D9-GAP-05: Tier-A fixed-function alpha test epilogue on non-ROV pixel shaders, gated at
+  // runtime by sys.d3d9_state_flags (alpha_test_enable + 3-bit alpha_func vs alpha_test_ref).
+  bool emit_alpha_test = true;
+
   [[nodiscard]] constexpr EdramBlendMode EffectiveEdramBlendMode(
       std::uint32_t rt_index) const noexcept {
     if (rt_index >= max_color_targets) {
@@ -433,6 +572,10 @@ struct EmitOptions {
 };
 
 using MslEmitOptions = EmitOptions;
+using Msl4EmitOptions = EmitOptions;
+
+inline constexpr std::string_view mesh_vs_entry_point_name = "xenos_vs_mesh_main";
+inline constexpr std::string_view mesh_vs_eval_function_name = "xenos_vs_eval_vertex";
 
 struct EmitResult {
   bool ok = false;
@@ -445,6 +588,8 @@ struct EmitResult {
   bool is_tessellation_domain = false;
   bool is_compute_memexport = false;
   bool is_rasterization_disabled_memexport = false;
+  bool is_mesh_callable_vs = false;  // entry_point_name == xenos_vs_mesh_main (or override)
+  bool uses_param_gen = false;
   std::vector<std::string> warnings;
   std::string error;
 };
@@ -462,6 +607,8 @@ struct CompiledShader {
   bool is_tessellation_domain = false;
   bool is_compute_memexport = false;
   bool is_rasterization_disabled_memexport = false;
+  bool is_mesh_callable_vs = false;
+  bool uses_param_gen = false;
   std::vector<std::string> warnings;
   std::string error;
 };

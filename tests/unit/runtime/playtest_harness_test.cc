@@ -1373,3 +1373,59 @@ golden_file = "gameplay_golden.png"
 
   fs::remove_all(scratch_root, ec);
 }
+
+TEST_CASE("PlaytestHarness extended bring-up honors max_ms until swaps/draws or deadline",
+          "[runtime][playtest]") {
+  namespace fs = std::filesystem;
+
+  const fs::path scratch_root = fs::temp_directory_path() / "xello_playtest_extended_bringup_test";
+  std::error_code ec;
+  fs::remove_all(scratch_root, ec);
+  fs::create_directories(scratch_root, ec);
+
+  const std::vector<std::byte> guest_xex = BuildInteractivePlaytestGuestXex2();
+
+  EmulatorConfig emu_cfg{};
+  emu_cfg.gpu_backend = GpuBackendKind::kNull;
+  emu_cfg.audio_backend = AudioBackendKind::kNull;
+  emu_cfg.input_backend = InputBackendKind::kNull;
+  emu_cfg.enable_aot_cache = false;
+  emu_cfg.enable_vblank_thread = true;
+  emu_cfg.enable_audio_pump = false;
+
+  // Short script with 10 ms wait + extended bring-up enabled on a title that renders swaps fast:
+  // must reach swaps promptly and complete well before the 2000 ms budget.
+  PlaytestScript script{};
+  script.name = "short_probe";
+  script.default_max_ms = 2000U;
+  script.sample_interval_ms = 4U;
+  {
+    PlaytestStep s{};
+    s.action = PlaytestAction::kWait;
+    s.label = "boot_settle";
+    s.duration_ms = 10U;
+    s.wait_swaps = 1U;
+    script.steps.push_back(std::move(s));
+  }
+  {
+    PlaytestStep s{};
+    s.action = PlaytestAction::kCapture;
+    s.label = "title_boot";
+    script.steps.push_back(std::move(s));
+  }
+
+  PlaytestRunConfig run_cfg{};
+  run_cfg.output_dir = scratch_root / "run_ext";
+  run_cfg.max_ms = 2000U;
+  run_cfg.extend_until_draw_or_deadline = true;
+  run_cfg.emit_auto_issues = false;
+
+  const PlaytestReport rep =
+      PlaytestHarness::RunXexBuffer("playtest_ext.xex", guest_xex, emu_cfg, script, run_cfg);
+  REQUIRE(rep.boot.ok);
+  CHECK(rep.gpu.swaps_committed >= 1U);
+  CHECK(rep.elapsed_ms < 1800.0);
+  REQUIRE(rep.frames.size() >= 1U);
+
+  fs::remove_all(scratch_root, ec);
+}

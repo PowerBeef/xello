@@ -1090,6 +1090,12 @@ struct PlaytestLaunchTarget {
                                    ? run_config.max_ms
                                    : ((script.default_max_ms > 0U) ? script.default_max_ms : 8000U);
   const std::uint32_t sample_ms = std::clamp(script.sample_interval_ms, 1U, 50U);
+  // When a long bring-up budget (> 8 s) is explicitly requested on the built-in default_menu_probe
+  // (or via extend_until_draw_or_deadline), keep executing until draws/swaps happen or `max_ms`
+  // expires instead of stopping after ~1.8 s of short probe sleeps.
+  const bool extended_bringup = run_config.extend_until_draw_or_deadline ||
+                                (script.name == "default_menu_probe" &&
+                                 script.source_path.empty() && run_config.max_ms > 8000U);
 
   VisualAnalyzerThresholds effective_thresholds = run_config.thresholds;
   if (run_config.reference_spec.has_value()) {
@@ -1247,25 +1253,48 @@ struct PlaytestLaunchTarget {
     gputrace_scheduled = true;
   };
 
+  const auto observed_swap_count = [&]() -> std::uint64_t {
+    std::uint64_t swaps =
+        (emulator.graphics_system() != nullptr) ? emulator.graphics_system()->swap_count() : 0U;
+    if (metal4_gfx != nullptr) {
+      swaps = std::max(swaps, metal4_gfx->Stats().swaps_committed);
+    }
+    return swaps;
+  };
+
+  const auto has_render_activity = [&]() -> bool {
+    if (metal4_gfx != nullptr) {
+      const auto st = metal4_gfx->Stats();
+      return st.draws_executed > 0U && std::max(metal4_gfx->swap_count(), st.swaps_committed) > 0U;
+    }
+    return observed_swap_count() > 0U;
+  };
+
   const auto wait_loop = [&](std::uint32_t wait_ms, std::uint32_t wait_swaps,
-                             std::uint64_t start_swaps) {
+                             std::uint64_t start_swaps, bool require_render_activity = false) {
     const auto step_t0 = std::chrono::steady_clock::now();
     const auto step_deadline =
         (wait_ms > 0U) ? std::min(session_deadline, step_t0 + std::chrono::milliseconds(wait_ms))
                        : session_deadline;
     while (!launch_finished.load(std::memory_order_acquire)) {
       tracker->SampleFromEmulator(emulator);
-      const std::uint64_t cur_swaps =
-          (emulator.graphics_system() != nullptr) ? emulator.graphics_system()->swap_count() : 0U;
+      const std::uint64_t cur_swaps = observed_swap_count();
       const bool swaps_satisfied = (wait_swaps == 0U) || (cur_swaps >= start_swaps + wait_swaps);
+      const bool render_satisfied = !require_render_activity || has_render_activity();
       const bool time_satisfied =
           (wait_ms == 0U) || (std::chrono::steady_clock::now() >= step_deadline);
       if (wait_swaps > 0U && wait_ms > 0U) {
-        if (swaps_satisfied || std::chrono::steady_clock::now() >= step_deadline) {
+        if ((swaps_satisfied && render_satisfied) ||
+            std::chrono::steady_clock::now() >= step_deadline) {
           break;
         }
       } else if (wait_swaps > 0U) {
-        if (swaps_satisfied || std::chrono::steady_clock::now() >= session_deadline) {
+        if ((swaps_satisfied && render_satisfied) ||
+            std::chrono::steady_clock::now() >= session_deadline) {
+          break;
+        }
+      } else if (require_render_activity) {
+        if (render_satisfied || time_satisfied) {
           break;
         }
       } else {
@@ -1578,9 +1607,15 @@ struct PlaytestLaunchTarget {
       }
 
       case PlaytestAction::kWait: {
-        const std::uint32_t wait_ms =
+        std::uint32_t wait_ms =
             (step.duration_ms > 0U || step.wait_swaps > 0U) ? step.duration_ms : 100U;
-        wait_loop(wait_ms, step.wait_swaps, rec.swaps_at_start);
+        const bool expand_boot_wait =
+            extended_bringup && step.label == "boot_settle" && step.wait_swaps > 0U;
+        if (expand_boot_wait) {
+          const std::uint32_t reserve_ms = (max_ms > 2000U) ? 1500U : 0U;
+          wait_ms = std::max(wait_ms, max_ms - reserve_ms);
+        }
+        wait_loop(wait_ms, step.wait_swaps, rec.swaps_at_start, expand_boot_wait);
         rec.detail = "waited " + std::to_string(wait_ms) + " ms / " +
                      std::to_string(step.wait_swaps) + " swaps";
         break;
@@ -1731,13 +1766,37 @@ struct PlaytestLaunchTarget {
       }
     }
 
-    rec.swaps_at_end =
-        (emulator.graphics_system() != nullptr) ? emulator.graphics_system()->swap_count() : 0U;
+    rec.swaps_at_end = observed_swap_count();
     rec.duration_ms = elapsed_since_start_ms() - rec.started_ms;
     if (!rec.passed) {
       all_steps_passed = false;
     }
     report.steps.push_back(std::move(rec));
+  }
+
+  // Extended bring-up tail: when a caller requests a long budget and the title is still booting
+  // without observed draw/swap activity after the probe steps finish, continue executing until
+  // draws+swaps land or `session_deadline` is reached, then take one final capture.
+  if (extended_bringup && !launch_finished.load(std::memory_order_acquire) &&
+      std::chrono::steady_clock::now() < session_deadline && !has_render_activity()) {
+    PlaytestStepRecord tail_rec{};
+    tail_rec.step_index = script.steps.size();
+    tail_rec.action = PlaytestAction::kWait;
+    tail_rec.label = "bringup_extend";
+    tail_rec.started_ms = elapsed_since_start_ms();
+    tail_rec.swaps_at_start = observed_swap_count();
+    wait_loop(0U, 0U, tail_rec.swaps_at_start, /*require_render_activity=*/true);
+    if (has_render_activity() && !launch_finished.load(std::memory_order_acquire) &&
+        std::chrono::steady_clock::now() < session_deadline) {
+      wait_loop(250U, 1U, observed_swap_count(), /*require_render_activity=*/false);
+    }
+    tail_rec.swaps_at_end = observed_swap_count();
+    tail_rec.duration_ms = elapsed_since_start_ms() - tail_rec.started_ms;
+    tail_rec.detail = has_render_activity() ? "extended bring-up reached render activity"
+                                            : "extended bring-up reached max_ms budget";
+    report.steps.push_back(std::move(tail_rec));
+    (void)perform_capture(script.steps.size() + 1U, "bringup_final", {},
+                          /*check_frozen_anomaly=*/false);
   }
 
   // Cleanly release all virtual inputs and terminate the title so guest threads join promptly.

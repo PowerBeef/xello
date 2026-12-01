@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "xello/gpu/common/graphics_system.h"
 #include "xello/gpu/common/pm4.h"
 #include "xello/gpu/common/registers.h"
 #include "xello/gpu/common/xenos.h"
@@ -94,6 +95,11 @@ class ICommandBackend {
                              Endian endian) = 0;
   virtual void OnEventWrite(std::uint32_t event_type) = 0;
   virtual void OnSwap(std::uint32_t frontbuffer_ptr, std::uint32_t width, std::uint32_t height) = 0;
+  // Full-fidelity PM4_XE_SWAP delivery (frontbuffer + optional SQ_TEX fetch constant). Defaults to
+  // the legacy OnSwap(ptr, w, h) so existing backends/mocks stay source-compatible.
+  virtual void OnSwapSurface(const SwapSurfaceInfo& info) {
+    OnSwap(info.frontbuffer_ptr, info.width, info.height);
+  }
 
   virtual void OnFlushPendingWork() {}
   virtual bool WaitForFence(std::uint64_t fence_value, std::uint64_t timeout_ns = 0U) {
@@ -184,6 +190,10 @@ class CommandProcessor {
   [[nodiscard]] RegisterFile& register_file() noexcept { return register_file_; }
   [[nodiscard]] const RegisterFile& register_file() const noexcept { return register_file_; }
 
+  // Writes a GPU register (e.g., from guest Xenos MMIO) with full side effects including
+  // SCRATCH_REG0..7 memory writeback and WAIT_REG_MEM wakeup.
+  void WriteRegister(std::uint32_t reg_index, std::uint32_t value);
+
   [[nodiscard]] CommandProcessorStats Stats() const noexcept;
   void ResetStats() noexcept;
   void Reset() noexcept;
@@ -205,6 +215,8 @@ class CommandProcessor {
                         std::uint32_t* out_value) const noexcept;
   bool WritePhysicalWord(std::uint32_t phys_addr, std::uint32_t value, Endian endian) noexcept;
   void WriteBackReadPointer(std::uint32_t rptr) noexcept;
+  void MaybeWriteBackScratchRegister(std::uint32_t reg_index, std::uint32_t value,
+                                     bool notify_backend) noexcept;
 
   bool ExecuteIndirectBufferInternal(std::uint32_t ib_addr, std::uint32_t ib_size_words,
                                      std::uint32_t depth);
@@ -271,10 +283,12 @@ class CommandProcessor {
   bool predication_skip_ = false;
   std::uint32_t active_viz_query_id_ = 0U;
   bool viz_query_active_ = false;
+  std::uint32_t event_write_shd_counter_ = 0U;
 
-  // Reusable scratch buffers (zero per-packet heap churn in steady state).
+  // Reusable scratch buffers (zero per-packet / per-IB heap churn in steady state).
   std::vector<std::uint32_t> packet_scratch_;
   std::vector<std::uint32_t> shader_scratch_;
+  std::array<std::vector<std::uint32_t>, max_indirect_buffer_depth> ib_scratch_{};
 
   mutable std::mutex stats_mutex_;
   CommandProcessorStats stats_{};

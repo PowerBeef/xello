@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <string_view>
 
@@ -30,6 +31,8 @@ enum class Pm4Opcode : std::uint8_t {
   kImLoadImmediate = 0x2BU,
   kSetConstant = 0x2DU,
   kLoadAluConstant = 0x2FU,
+  kDrawIndxBin = 0x34U,
+  kDrawIndx2Bin = 0x35U,
   kDrawIndx2 = 0x36U,
   kIndirectBufferPfd = 0x37U,
   kInvalidateState = 0x3BU,
@@ -37,16 +40,17 @@ enum class Pm4Opcode : std::uint8_t {
   kMemWrite = 0x3DU,
   kRegToMem = 0x3EU,
   kIndirectBuffer = 0x3FU,
-  kInterrupt = 0x40U,
   kCondExec = 0x44U,
   kCondWrite = 0x45U,
   kEventWrite = 0x46U,
   kMeInit = 0x48U,
   kSetBinMask = 0x50U,
   kSetBinSelect = 0x51U,
+  kInterrupt = 0x54U,
   kSetConstant2 = 0x55U,
   kSetShaderConstants = 0x56U,
   kEventWriteShd = 0x58U,
+  kEventWriteCfl = 0x59U,
   kEventWriteExt = 0x5AU,
   kEventWriteZpd = 0x5BU,
   kContextUpdate = 0x5EU,
@@ -90,6 +94,19 @@ enum class Pm4WaitCompareFunc : std::uint8_t {
 // Optional magic tag ('SWAP') in PM4_XE_SWAP word 0.
 inline constexpr std::uint32_t pm4_xe_swap_magic = 0x53574150U;
 inline constexpr std::uint32_t pm4_type2_nop_word = 0x80000000U;
+
+// Canonical VdSwap ring-buffer packet (64 bytes = 16 dwords, host order before guest byte-swap):
+//   [0]     Type-3 header (PM4_XE_SWAP, 10 payload dwords)
+//   [1]     pm4_xe_swap_magic ('SWAP')
+//   [2]     frontbuffer_ptr (guest physical / mirror address of the resolved frontbuffer)
+//   [3]     frontbuffer width (pixels)
+//   [4]     frontbuffer height (pixels)
+//   [5..10] SQ_TEX 6-dword frontbuffer texture fetch constant (VdSwap arg 1)
+//   [11..15] Type-2 PM4_NOP filler (0x80000000)
+// CommandProcessor::ExecuteXeSwap also accepts legacy 1-, 3- and 4-dword payloads.
+inline constexpr std::uint32_t pm4_xe_swap_fetch_words = 6U;
+inline constexpr std::uint32_t pm4_xe_swap_payload_dwords = 4U + pm4_xe_swap_fetch_words;  // 10
+inline constexpr std::uint32_t pm4_xe_swap_packet_dwords = 16U;                            // 64 B
 
 // PM4_SET_PREDICATION word 1 control bits (R500/R600/Xenos convention).
 inline constexpr std::uint32_t pm4_predication_draw_visible = 1U << 8U;
@@ -147,6 +164,26 @@ inline constexpr std::uint32_t pm4_zpd_sentinel = 0xFFFFFEEDU;
   const std::uint32_t count_field = (count > 0U) ? ((count - 1U) & 0x3FFFU) : 0U;
   return (3U << 30U) | (count_field << 16U) | (static_cast<std::uint32_t>(opcode) << 8U) |
          (predicate ? 1U : 0U);
+}
+
+// Builds the canonical 16-dword VdSwap PM4_XE_SWAP packet (host order; the kernel writes each
+// dword big-endian into the guest ring-buffer slot handed to VdSwap).
+[[nodiscard]] constexpr std::array<std::uint32_t, pm4_xe_swap_packet_dwords> Pm4MakeXeSwapPacket(
+    std::uint32_t frontbuffer_ptr, std::uint32_t width, std::uint32_t height,
+    const std::array<std::uint32_t, pm4_xe_swap_fetch_words>& fetch_words) noexcept {
+  std::array<std::uint32_t, pm4_xe_swap_packet_dwords> packet{};
+  packet[0] = Pm4MakeType3Header(Pm4Opcode::kXeSwap, pm4_xe_swap_payload_dwords);
+  packet[1] = pm4_xe_swap_magic;
+  packet[2] = frontbuffer_ptr;
+  packet[3] = width;
+  packet[4] = height;
+  for (std::uint32_t i = 0U; i < pm4_xe_swap_fetch_words; ++i) {
+    packet[5U + i] = fetch_words[i];
+  }
+  for (std::uint32_t i = 1U + pm4_xe_swap_payload_dwords; i < pm4_xe_swap_packet_dwords; ++i) {
+    packet[i] = pm4_type2_nop_word;
+  }
+  return packet;
 }
 
 // PM4_VIZ_QUERY word 0 encoding/decoding helpers.
@@ -228,6 +265,10 @@ inline constexpr std::uint32_t pm4_zpd_sentinel = 0xFFFFFEEDU;
       return "PM4_SET_CONSTANT";
     case Pm4Opcode::kLoadAluConstant:
       return "PM4_LOAD_ALU_CONSTANT";
+    case Pm4Opcode::kDrawIndxBin:
+      return "PM4_DRAW_INDX_BIN";
+    case Pm4Opcode::kDrawIndx2Bin:
+      return "PM4_DRAW_INDX_2_BIN";
     case Pm4Opcode::kDrawIndx2:
       return "PM4_DRAW_INDX_2";
     case Pm4Opcode::kIndirectBufferPfd:
@@ -262,6 +303,8 @@ inline constexpr std::uint32_t pm4_zpd_sentinel = 0xFFFFFEEDU;
       return "PM4_SET_SHADER_CONSTANTS";
     case Pm4Opcode::kEventWriteShd:
       return "PM4_EVENT_WRITE_SHD";
+    case Pm4Opcode::kEventWriteCfl:
+      return "PM4_EVENT_WRITE_CFL";
     case Pm4Opcode::kEventWriteExt:
       return "PM4_EVENT_WRITE_EXT";
     case Pm4Opcode::kEventWriteZpd:

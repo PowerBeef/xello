@@ -34,6 +34,7 @@ namespace {
 // is automatically torn down during KernelState::Shutdown() while VFS and Memory are still live.
 constexpr std::uint32_t xam_state_anchor_key = 0xFFFFFFFCU;
 constexpr std::uint32_t x_e_out_of_memory = 0x8007000EU;
+constexpr std::uint32_t x_e_invalid_arg = 0x80070057U;
 constexpr std::size_t max_xam_task_workers = 4U;
 constexpr std::uint32_t xam_task_worker_stack_size = 128U * 1024U;
 
@@ -561,7 +562,7 @@ void XamShowDirtyDiscErrorUI_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 
 // Ordinal 0x01F7 (503):
 //   XMsgStartIORequest(app_id, message, overlapped_ptr, buffer_ptr, buffer_len)
-// Ordinal 0x01F8 (504):
+// Ordinal 0x01FC (508):
 //   XMsgStartIORequestEx(app_id, message, overlapped_ptr, buffer_ptr, buffer_len, unknown_ptr)
 void XMsgStartIORequest_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t overlapped_ptr = ArgGuestAddr(ctx, 2U);
@@ -578,6 +579,87 @@ void XMsgStartIORequest_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     CompleteOverlapped(ks, overlapped_ptr, x_error_success, 0U, 0U);
     ReturnU32(ctx, x_error_io_pending);
     return;
+  }
+  ReturnU32(ctx, x_error_success);
+}
+
+// Ordinal 0x01F8 (504): XMsgCancelIORequest(overlapped_ptr, wait)
+void XMsgCancelIORequest_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t overlapped_ptr = ArgGuestAddr(ctx, 0U);
+  if (overlapped_ptr == 0U || ks.memory() == nullptr ||
+      !IsGuestRangeAccessible(*ks.memory(), overlapped_ptr, sizeof(GuestXamOverlapped),
+                              /*require_write=*/true)) {
+    ReturnU32(ctx, x_error_invalid_parameter);
+    return;
+  }
+  GuestXamOverlapped ov{};
+  ks.memory()->CopyFromGuest(&ov, overlapped_ptr, sizeof(ov));
+  const std::uint32_t res = ov.result.Value();
+  if (res == x_status_pending || res == x_error_io_pending) {
+    CompleteOverlapped(ks, overlapped_ptr, x_error_cancelled, x_error_cancelled, 0U);
+  }
+  ReturnU32(ctx, x_error_success);
+}
+
+// Ordinal 0x030C (780):
+//   XamVoiceCreate(user_index, max_attached_packets, out_voice_ptr)
+// Allocates a tracked 64-byte guest voice context so titles polling XamVoiceHeadsetPresent /
+// XamVoiceSubmitPacket / XamVoiceClose observe a clean non-null handle with no headset attached.
+void XamVoiceCreate_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t user_index = ArgU32(ctx, 0U);
+  const std::uint32_t max_attached_packets = ArgU32(ctx, 1U);
+  const std::uint32_t out_voice_ptr = ArgGuestAddr(ctx, 2U);
+
+  if (out_voice_ptr == 0U || ks.memory() == nullptr || !ks.memory()->IsInitialized() ||
+      !IsGuestRangeAccessible(*ks.memory(), out_voice_ptr, sizeof(std::uint32_t),
+                              /*require_write=*/true)) {
+    ReturnHResult(ctx, x_e_invalid_arg);
+    return;
+  }
+  if (user_index >= 4U && user_index != 0xFFU) {
+    ks.memory()->Write<std::uint32_t>(out_voice_ptr, 0U);
+    ReturnHResult(ctx, x_e_invalid_arg);
+    return;
+  }
+
+  const std::uint32_t voice_ctx = ks.AllocateKernelMemory(0x40U, 0x10U);
+  if (voice_ctx == 0U) {
+    ks.memory()->Write<std::uint32_t>(out_voice_ptr, 0U);
+    ReturnHResult(ctx, x_e_out_of_memory);
+    return;
+  }
+  ks.memory()->Write<std::uint32_t>(voice_ctx + 0x00U, user_index);
+  ks.memory()->Write<std::uint32_t>(voice_ctx + 0x04U, max_attached_packets);
+  GetXamState(ks).TrackVoiceContext(voice_ctx);
+  ks.memory()->Write<std::uint32_t>(out_voice_ptr, voice_ctx);
+  ReturnU32(ctx, x_error_success);
+}
+
+// Ordinal 0x030D (781): BOOL XamVoiceHeadsetPresent(voice_ptr)
+void XamVoiceHeadsetPresent_Shim(KernelState& /*ks*/, cpu::ppc::PPCContext& ctx) {
+  // No Xbox 360 chat headset attached on host; return FALSE (0).
+  ReturnBool(ctx, false);
+}
+
+// Ordinal 0x030E (782): HRESULT XamVoiceSubmitPacket(voice_ptr, flags, packet_ptr)
+void XamVoiceSubmitPacket_Shim(KernelState& /*ks*/, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t voice_ptr = ArgGuestAddr(ctx, 0U);
+  if (voice_ptr == 0U) {
+    ReturnHResult(ctx, x_e_invalid_arg);
+    return;
+  }
+  ReturnU32(ctx, x_error_success);
+}
+
+// Ordinal 0x030F (783): HRESULT XamVoiceClose(voice_ptr)
+void XamVoiceClose_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t voice_ptr = ArgGuestAddr(ctx, 0U);
+  if (voice_ptr == 0U) {
+    ReturnHResult(ctx, x_e_invalid_arg);
+    return;
+  }
+  if (GetXamState(ks).ReleaseVoiceContext(voice_ptr)) {
+    ks.FreeKernelMemory(voice_ptr);
   }
   ReturnU32(ctx, x_error_success);
 }
@@ -1012,7 +1094,37 @@ void XamState::Shutdown() {
   if (task_pool) {
     task_pool->Shutdown();
   }
+  {
+    std::scoped_lock lock(mutex_);
+    voice_contexts_.clear();
+  }
   content_manager_.Shutdown();
+}
+
+void XamState::TrackVoiceContext(std::uint32_t guest_ptr) {
+  if (guest_ptr == 0U) {
+    return;
+  }
+  std::scoped_lock lock(mutex_);
+  if (std::ranges::find(voice_contexts_, guest_ptr) == voice_contexts_.end()) {
+    voice_contexts_.push_back(guest_ptr);
+  }
+}
+
+bool XamState::ReleaseVoiceContext(std::uint32_t guest_ptr) {
+  if (guest_ptr == 0U) {
+    return false;
+  }
+  std::scoped_lock lock(mutex_);
+  return std::erase(voice_contexts_, guest_ptr) > 0U;
+}
+
+bool XamState::HasVoiceContext(std::uint32_t guest_ptr) const {
+  if (guest_ptr == 0U) {
+    return false;
+  }
+  std::scoped_lock lock(mutex_);
+  return std::ranges::find(voice_contexts_, guest_ptr) != voice_contexts_.end();
 }
 
 void XamState::SetUiCallback(UiDialogCallback callback) {
@@ -1189,9 +1301,10 @@ std::size_t RegisterXamMiscExports(KernelState& ks) {
   detail::RegisterHleOrdinal(ks, lib, 0x01EAU, "XamAlloc", &XamAlloc_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x01ECU, "XamFree", &XamFree_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x01F7U, "XMsgStartIORequest", &XMsgStartIORequest_Shim);
-  detail::RegisterHleOrdinal(ks, lib, 0x01F8U, "XMsgStartIORequestEx", &XMsgStartIORequest_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x01F8U, "XMsgCancelIORequest", &XMsgCancelIORequest_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x01FBU, "XamGetOverlappedResult",
                              &XamGetOverlappedResult_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x01FCU, "XMsgStartIORequestEx", &XMsgStartIORequest_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x0280U, "XamGetExecutionId", &XamGetExecutionId_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x0282U, "XamGetSystemVersion", &XamGetSystemVersion_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x028AU, "XamNotifyCreateListener",
@@ -1213,6 +1326,11 @@ std::size_t RegisterXamMiscExports(KernelState& ks) {
   detail::RegisterHleOrdinal(ks, lib, 0x02D9U, "XamShowDirtyDiscErrorUI",
                              &XamShowDirtyDiscErrorUI_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x02DCU, "XamShowMessageBoxUIEx", &XamShowMessageBoxUI_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x030CU, "XamVoiceCreate", &XamVoiceCreate_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x030DU, "XamVoiceHeadsetPresent",
+                             &XamVoiceHeadsetPresent_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x030EU, "XamVoiceSubmitPacket", &XamVoiceSubmitPacket_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x030FU, "XamVoiceClose", &XamVoiceClose_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x03CAU, "XGetAudioFlags", &XGetAudioFlags_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x03CBU, "XGetAVPack", &XGetAVPack_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x03CCU, "XGetGameRegion", &XGetGameRegion_Shim);
@@ -1227,7 +1345,7 @@ std::size_t RegisterXamMiscExports(KernelState& ks) {
   detail::RegisterHleOrdinal(ks, lib, 0x043BU, "XGetOverlappedResult",
                              &XamGetOverlappedResult_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x04A9U, "XamGetLocale", &XamGetLocale_Shim);
-  return 42U;
+  return 47U;
 }
 
 std::size_t RegisterXamExports(KernelState& ks, const XamConfig& config) {

@@ -3,25 +3,89 @@
 
 #include "xello/base/logging.h"
 #include "xello/gpu/common/graphics_system.h"
+#include "xello/gpu/common/pm4.h"
+#include "xello/gpu/common/registers.h"
 #include "xello/kernel/hle_abi.h"
 #include "xello/kernel/xboxkrnl.h"
+#include "xello/kernel/xthread.h"
 #include "xello/memory/memory.h"
 #include "xello/memory/mmio.h"
 
 #include "xboxkrnl_internal.h"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <vector>
 
 namespace xello::kernel::xboxkrnl {
 
 namespace {
 
 // Strict subsystem boundary: xboxkrnl_video.cc interacts with the GPU exclusively via
-// xello::gpu::IGraphicsSystem (zero Metal / QuartzCore headers).
+// xello::gpu::IGraphicsSystem and pure C++ xello::gpu::common types (zero Metal / QuartzCore).
+
+inline constexpr std::uint32_t max_ring_buffer_log2_size = 24U;
+// Retail Xbox 360 d3d9.lib reserves 64 dwords (256 B) for VdSwap in the primary command buffer.
+inline constexpr std::uint32_t retail_vd_swap_slot_dwords = 64U;
+
+[[nodiscard]] bool IsGuestRangeAccessible(const memory::Memory& mem, std::uint32_t guest_addr,
+                                          std::size_t byte_size, bool require_write) noexcept {
+  if (!mem.IsInitialized() || guest_addr == 0U || byte_size == 0U) {
+    return false;
+  }
+  const std::uint64_t end =
+      static_cast<std::uint64_t>(guest_addr) + static_cast<std::uint64_t>(byte_size);
+  if (end > 0x100000000ULL) {
+    return false;
+  }
+  constexpr std::uint64_t page_size = memory::guest_page_size_4k;
+  constexpr std::uint64_t page_mask = ~(page_size - 1ULL);
+  const std::uint64_t first_page = static_cast<std::uint64_t>(guest_addr) & page_mask;
+  const std::uint64_t last_page = (end - 1ULL) & page_mask;
+  const auto& spt = mem.shadow_page_table();
+  for (std::uint64_t page = first_page; page <= last_page; page += page_size) {
+    const auto page_va = static_cast<std::uint32_t>(page);
+    const auto entry = spt.LoadAddress(page_va);
+    if (memory::Memory::IsPhysicalMirrorAddress(page_va)) {
+      // Physical mirrors (0xA0000000..0xFFFFFFFF) are always backed by permanently-RW 512 MiB
+      // physical RAM unless explicitly protected read-only / no-access in the shadow page table.
+      if (entry.IsAllocated()) {
+        if (!entry.IsReadable() || (require_write && !entry.IsWritable())) {
+          return false;
+        }
+      }
+      continue;
+    }
+    if (!entry.IsAllocated() || !entry.IsReadable() || (require_write && !entry.IsWritable())) {
+      return false;
+    }
+  }
+  return true;
+}
+
+[[nodiscard]] bool NormalizeToPhysical(std::uint32_t guest_or_phys,
+                                       std::uint32_t* out_phys) noexcept {
+  if (out_phys == nullptr) {
+    return false;
+  }
+  if (memory::Memory::IsPhysicalMirrorAddress(guest_or_phys)) {
+    *out_phys = memory::Memory::PhysicalMirrorToPhysical(guest_or_phys);
+    return true;
+  }
+  if (guest_or_phys < static_cast<std::uint32_t>(memory::physical_ram_size)) {
+    *out_phys = guest_or_phys;
+    return true;
+  }
+  return false;
+}
+
+[[nodiscard]] constexpr bool IsPlausibleSwapDimension(std::uint32_t dim) noexcept {
+  return dim >= 16U && dim <= 4096U;
+}
 
 [[nodiscard]] gpu::DisplayMode QueryEffectiveDisplayMode(const KernelState& ks) noexcept {
   if (gpu::IGraphicsSystem* gs = ks.graphics_system(); gs != nullptr) {
@@ -154,7 +218,16 @@ void VdInitializeEngines(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 }
 
 void VdShutdownEngines(KernelState& ks, cpu::ppc::PPCContext& ctx) {
-  UnregisterFallbackXenosMmio(ks, GetXboxkrnlState(ks));
+  const auto state = GetXboxkrnlState(ks);
+  {
+    std::scoped_lock lock(state->video_mutex);
+    state->ring_buffer_active = false;
+    state->ring_buffer_phys_base = 0U;
+    state->ring_buffer_size_bytes = 0U;
+    state->vblank_callback_routine = 0U;
+    state->vblank_callback_user_data = 0U;
+  }
+  UnregisterFallbackXenosMmio(ks, state);
   if (gpu::IGraphicsSystem* gs = ks.graphics_system(); gs != nullptr) {
     gs->SetInterruptCallback({});
   }
@@ -164,6 +237,14 @@ void VdShutdownEngines(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 void VdInitializeRingBuffer(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t rb_base = ArgGuestAddr(ctx, 0U);
   const std::uint32_t rb_log2_size = ArgU32(ctx, 1U);
+
+  std::uint32_t phys_base = 0U;
+  const bool valid_phys = NormalizeToPhysical(rb_base, &phys_base);
+  const bool valid_size = (rb_log2_size > 0U && rb_log2_size <= max_ring_buffer_log2_size);
+  const std::uint64_t rb_size_bytes = valid_size ? (1ULL << (rb_log2_size + 3U)) : 0ULL;
+  const bool fits_ram = valid_phys && valid_size &&
+                        (static_cast<std::uint64_t>(phys_base) + rb_size_bytes <=
+                         static_cast<std::uint64_t>(memory::physical_ram_size));
 
   const auto state = GetXboxkrnlState(ks);
   {
@@ -180,8 +261,16 @@ void VdInitializeRingBuffer(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 
   EnsureFallbackXenosMmioRegistered(ks, state);
 
+  bool gs_ok = true;
   if (gpu::IGraphicsSystem* gs = ks.graphics_system(); gs != nullptr) {
-    (void)gs->InitializeRingBuffer(rb_base, rb_log2_size);
+    gs_ok = gs->InitializeRingBuffer(rb_base, rb_log2_size);
+  }
+
+  {
+    std::scoped_lock lock(state->video_mutex);
+    state->ring_buffer_active = fits_ram && gs_ok;
+    state->ring_buffer_phys_base = fits_ram ? phys_base : 0U;
+    state->ring_buffer_size_bytes = fits_ram ? rb_size_bytes : 0ULL;
   }
   ReturnU32(ctx, 0U);
 }
@@ -247,21 +336,165 @@ void VdQuerySystemCommandBuffer(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 
 void VdSwap(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   memory::Memory* mem = ks.memory();
-  const std::uint32_t buffer_ptr = ArgGuestAddr(ctx, 0U);
-  const std::uint32_t frontbuffer_ptr_ptr = ArgGuestAddr(ctx, 5U);
+  const bool mem_ready = (mem != nullptr && mem->IsInitialized());
 
-  std::uint32_t frontbuffer_ptr = buffer_ptr;
-  if (frontbuffer_ptr_ptr != 0U && mem != nullptr && mem->IsInitialized()) {
-    const auto indirect_fb = mem->Read<std::uint32_t>(frontbuffer_ptr_ptr);
-    if (indirect_fb != 0U) {
-      frontbuffer_ptr = indirect_fb;
+  const std::uint32_t buffer_ptr = ArgGuestAddr(ctx, 0U);
+  const std::uint32_t fetch_ptr = ArgGuestAddr(ctx, 1U);
+  const std::uint32_t unk2_ptr = ArgGuestAddr(ctx, 2U);
+  const std::uint32_t unk3_ptr = ArgGuestAddr(ctx, 3U);
+  const std::uint32_t frontbuffer_ptr_ptr = ArgGuestAddr(ctx, 5U);
+  const std::uint32_t arg6_ptr = ArgGuestAddr(ctx, 6U);
+  const std::uint32_t arg7_ptr = ArgGuestAddr(ctx, 7U);
+
+  const gpu::DisplayMode display_mode = QueryEffectiveDisplayMode(ks);
+  gpu::SwapSurfaceInfo surface{};
+  surface.width = display_mode.width;
+  surface.height = display_mode.height;
+
+  bool has_fetch_dims = false;
+  if (mem_ready && fetch_ptr != 0U &&
+      IsGuestRangeAccessible(*mem, fetch_ptr, gpu::swap_fetch_constant_words * 4U,
+                             /*require_write=*/false)) {
+    gpu::TextureFetchConstant tex_fetch{};
+    for (std::uint32_t i = 0U; i < gpu::swap_fetch_constant_words; ++i) {
+      tex_fetch.words[i] = mem->Read<std::uint32_t>(fetch_ptr + (i * 4U));
+    }
+    surface.fetch_words = tex_fetch.words;
+    surface.has_fetch = true;
+
+    const std::uint32_t fetch_base = tex_fetch.base_address();
+    if (fetch_base != 0U) {
+      surface.frontbuffer_ptr = fetch_base;
+    }
+    const std::uint32_t fetch_w = tex_fetch.width_2d();
+    const std::uint32_t fetch_h = tex_fetch.height_2d();
+    if (IsPlausibleSwapDimension(fetch_w) && IsPlausibleSwapDimension(fetch_h)) {
+      surface.width = fetch_w;
+      surface.height = fetch_h;
+      has_fetch_dims = true;
     }
   }
 
-  if (gpu::IGraphicsSystem* gs = ks.graphics_system(); gs != nullptr) {
-    const gpu::DisplayMode mode = gs->GetCurrentDisplayMode();
-    (void)gs->Swap(frontbuffer_ptr, mode.width, mode.height);
+  if (mem_ready && frontbuffer_ptr_ptr != 0U &&
+      IsGuestRangeAccessible(*mem, frontbuffer_ptr_ptr, sizeof(std::uint32_t),
+                             /*require_write=*/false)) {
+    const auto indirect_fb = mem->Read<std::uint32_t>(frontbuffer_ptr_ptr);
+    if (indirect_fb != 0U && surface.frontbuffer_ptr == 0U) {
+      surface.frontbuffer_ptr = indirect_fb;
+    }
   }
+
+  if (mem_ready && !has_fetch_dims) {
+    // Support both synthetic callers passing (width_ptr, height_ptr) in args 6..7 and retail
+    // Xbox 360 d3d9.lib passing (texture_format_ptr, color_space_ptr, width_ptr, height_ptr)
+    // in args 6..9 by checking for plausible pixel dimensions.
+    const auto try_read_dims = [&](std::uint32_t w_ptr, std::uint32_t h_ptr) -> bool {
+      if (w_ptr == 0U || h_ptr == 0U ||
+          !IsGuestRangeAccessible(*mem, w_ptr, sizeof(std::uint32_t), false) ||
+          !IsGuestRangeAccessible(*mem, h_ptr, sizeof(std::uint32_t), false)) {
+        return false;
+      }
+      const auto w = mem->Read<std::uint32_t>(w_ptr);
+      const auto h = mem->Read<std::uint32_t>(h_ptr);
+      if (IsPlausibleSwapDimension(w) && IsPlausibleSwapDimension(h)) {
+        surface.width = w;
+        surface.height = h;
+        return true;
+      }
+      return false;
+    };
+    if (!try_read_dims(arg6_ptr, arg7_ptr)) {
+      const std::uint32_t arg8_ptr = ArgU32(*mem, ctx, 8U);
+      const std::uint32_t arg9_ptr = ArgU32(*mem, ctx, 9U);
+      (void)try_read_dims(arg8_ptr, arg9_ptr);
+    }
+  }
+
+  const auto state = GetXboxkrnlState(ks);
+  bool rb_active = false;
+  std::uint32_t rb_phys_base = 0U;
+  std::uint64_t rb_size_bytes = 0U;
+  {
+    std::scoped_lock lock(state->video_mutex);
+    rb_active = state->ring_buffer_active;
+    rb_phys_base = state->ring_buffer_phys_base;
+    rb_size_bytes = state->ring_buffer_size_bytes;
+  }
+
+  bool in_ring_buffer = false;
+  if (rb_active && buffer_ptr != 0U) {
+    std::uint32_t buf_phys = 0U;
+    if (NormalizeToPhysical(buffer_ptr, &buf_phys)) {
+      in_ring_buffer = (buf_phys >= rb_phys_base) &&
+                       (static_cast<std::uint64_t>(buf_phys) +
+                            static_cast<std::uint64_t>(gpu::pm4_xe_swap_packet_dwords) * 4ULL <=
+                        static_cast<std::uint64_t>(rb_phys_base) + rb_size_bytes);
+    }
+  }
+
+  // Authentic Xbox 360 command-stream path: when a ring buffer is active and the caller passes a
+  // writable command-buffer slot (either inside the ring buffer itself or a primary command buffer
+  // accompanied by a fetch constant / frontbuffer / system cmd args), write the big-endian
+  // PM4_XE_SWAP + PM4_NOP packet sequence into `buffer_ptr` so CommandProcessor executes all
+  // preceding draws and eDRAM resolves strictly in order before presenting.
+  const bool has_cmd_stream_context = in_ring_buffer || surface.has_fetch ||
+                                      frontbuffer_ptr_ptr != 0U || unk2_ptr != 0U || unk3_ptr != 0U;
+  const bool inject_pm4 =
+      rb_active && mem_ready && buffer_ptr != 0U && (buffer_ptr & 3U) == 0U &&
+      has_cmd_stream_context &&
+      IsGuestRangeAccessible(*mem, buffer_ptr, gpu::pm4_xe_swap_packet_dwords * 4U,
+                             /*require_write=*/true);
+
+  if (inject_pm4) {
+    const auto packet = gpu::Pm4MakeXeSwapPacket(surface.frontbuffer_ptr, surface.width,
+                                                 surface.height, surface.fetch_words);
+    for (std::uint32_t i = 0U; i < gpu::pm4_xe_swap_packet_dwords; ++i) {
+      mem->Write<std::uint32_t>(buffer_ptr + (i * 4U), packet[i]);
+    }
+
+    // Retail d3d9.lib reserves 64 dwords (256 B) of zeros at `buffer_ptr`. If the trailing 48
+    // dwords (+0x40..+0x100) are writable and all zero, pad them with PM4 Type-2 NOPs so the
+    // CommandProcessor does not execute 24 spurious Type-0 writes to register 0.
+    constexpr std::uint32_t tail_offset_bytes = gpu::pm4_xe_swap_packet_dwords * 4U;
+    constexpr std::uint32_t tail_dwords =
+        retail_vd_swap_slot_dwords - gpu::pm4_xe_swap_packet_dwords;
+    constexpr std::uint32_t tail_bytes = tail_dwords * 4U;
+    if (IsGuestRangeAccessible(*mem, buffer_ptr + tail_offset_bytes, tail_bytes,
+                               /*require_write=*/true)) {
+      bool tail_all_zero = true;
+      for (std::uint32_t i = 0U; i < tail_dwords; ++i) {
+        if (mem->Read<std::uint32_t>(buffer_ptr + tail_offset_bytes + (i * 4U)) != 0U) {
+          tail_all_zero = false;
+          break;
+        }
+      }
+      if (tail_all_zero) {
+        for (std::uint32_t i = 0U; i < tail_dwords; ++i) {
+          mem->Write<std::uint32_t>(buffer_ptr + tail_offset_bytes + (i * 4U),
+                                    gpu::pm4_type2_nop_word);
+        }
+      }
+    }
+
+    // Backends with an active CommandProcessor (e.g. Metal4) execute PM4_XE_SWAP asynchronously
+    // in exact command-stream order via OnSwapSurface — never call synchronous gs->SwapSurface()
+    // here (which would run out-of-order and risk deadlocking CPU vs GPU PM4_WAIT_REG_MEM).
+    // Headless NullGraphicsSystem has no CommandProcessor, so record the swap directly there.
+    if (gpu::IGraphicsSystem* gs = ks.graphics_system();
+        gs != nullptr && gs->BackendName() == "null") {
+      (void)gs->SwapSurface(surface);
+    }
+  } else {
+    // Legacy/synthetic direct-swap fallback (buffer_ptr == 0, uninitialized ring buffer, or
+    // synthetic tests passing a raw guest RGBA8 framebuffer address in arg 0).
+    if (surface.frontbuffer_ptr == 0U && buffer_ptr != 0U) {
+      surface.frontbuffer_ptr = buffer_ptr;
+    }
+    if (gpu::IGraphicsSystem* gs = ks.graphics_system(); gs != nullptr) {
+      (void)gs->SwapSurface(surface);
+    }
+  }
+
   ks.RefreshKeTimeStampBundle();
   ReturnStatus(ctx, x_status_success);
 }
@@ -450,15 +683,36 @@ void VdInitializeScalerCommandBuffer(KernelState& ks, cpu::ppc::PPCContext& ctx)
   // On Xbox 360, VdInitializeScalerCommandBuffer takes 9 args; arg 8 (stack0) is cmd_buf_ptr.
   const std::uint32_t cmd_buf_ptr =
       (mem != nullptr && mem->IsInitialized()) ? ArgU32(*mem, ctx, 8U) : ArgU32(ctx, 8U);
-  if (cmd_buf_ptr != 0U && mem != nullptr && mem->IsInitialized()) {
+  if (cmd_buf_ptr != 0U && mem != nullptr && mem->IsInitialized() &&
+      IsGuestRangeAccessible(*mem, cmd_buf_ptr, sizeof(std::uint32_t), /*require_write=*/true)) {
     // Emit single PM4 Type-2 NOP packet (0x80000000) so scaler submission is always valid.
-    mem->Write<std::uint32_t>(cmd_buf_ptr, 0x80000000U);
+    mem->Write<std::uint32_t>(cmd_buf_ptr, gpu::pm4_type2_nop_word);
   }
   // Returns command buffer word count written (0 = no extra scaler packets required).
   ReturnU32(ctx, 0U);
 }
 
-void VdCallGraphicsNotificationRoutines(KernelState& /*ks*/, cpu::ppc::PPCContext& ctx) {
+void VdCallGraphicsNotificationRoutines(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t reason = ArgU32(ctx, 0U);
+  const std::uint32_t args_ptr = ArgGuestAddr(ctx, 1U);
+
+  std::vector<std::uint32_t> callbacks;
+  {
+    const auto state = GetXboxkrnlState(ks);
+    std::scoped_lock lock(state->video_mutex);
+    callbacks = state->graphics_notifications;
+  }
+
+  memory::Memory* mem = ks.memory();
+  XThread* cur_thread = XThread::GetCurrentThread();
+  if (mem != nullptr && mem->IsInitialized() && cur_thread != nullptr && !callbacks.empty()) {
+    for (const std::uint32_t cb_addr : callbacks) {
+      if (cb_addr != 0U && (cb_addr & 3U) == 0U &&
+          IsGuestRangeAccessible(*mem, cb_addr, sizeof(std::uint32_t), /*require_write=*/false)) {
+        (void)cur_thread->ExecuteGuestCallback(cb_addr, reason, args_ptr);
+      }
+    }
+  }
   ReturnU32(ctx, 0U);
 }
 

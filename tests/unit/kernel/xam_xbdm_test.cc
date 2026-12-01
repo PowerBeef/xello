@@ -2859,5 +2859,68 @@ TEST_CASE("P0-10 xam.license_mask CVar, offline Live XUID, atomic content flush,
     ctx.r[6] = 0U;
     ctx.r[7] = 0U;
     CHECK(h.CallByOrdinal("xam.xex", 503U, ctx) == x_error_success);
+
+    // XamVoiceCreate (0x030C / 780), XamVoiceHeadsetPresent (0x030D / 781),
+    // XamVoiceSubmitPacket (0x030E / 782), and XamVoiceClose (0x030F / 783).
+    const auto* exp_vc = h.ks.export_resolver().FindExport("xam.xex", 0x030CU);
+    const auto* exp_vh = h.ks.export_resolver().FindExport("xam.xex", 0x030DU);
+    const auto* exp_vs = h.ks.export_resolver().FindExport("xam.xex", 0x030EU);
+    const auto* exp_vx = h.ks.export_resolver().FindExport("xam.xex", 0x030FU);
+    REQUIRE(exp_vc != nullptr);
+    REQUIRE(exp_vh != nullptr);
+    REQUIRE(exp_vs != nullptr);
+    REQUIRE(exp_vx != nullptr);
+    CHECK(exp_vc->name == "XamVoiceCreate");
+    CHECK(exp_vh->name == "XamVoiceHeadsetPresent");
+    CHECK(exp_vs->name == "XamVoiceSubmitPacket");
+    CHECK(exp_vx->name == "XamVoiceClose");
+    CHECK(exp_vc->implemented);
+    CHECK(exp_vh->implemented);
+    CHECK(exp_vs->implemented);
+    CHECK(exp_vx->implemented);
+
+    const std::uint32_t out_voice_va = h.scratch_base + 0x380U;
+    h.memory.Write<std::uint32_t>(out_voice_va, 0U);
+    ctx = h.MakeContext();
+    ctx.r[3] = 0U;            // user_index = 0
+    ctx.r[4] = 15U;           // max_attached_packets
+    ctx.r[5] = out_voice_va;  // out_voice_ptr
+    CHECK(h.CallByOrdinal("xam.xex", 780U, ctx) == x_error_success);
+    const std::uint32_t voice_ctx = h.memory.Read<std::uint32_t>(out_voice_va);
+    REQUIRE(voice_ctx != 0U);
+    CHECK(GetXamState(h.ks).HasVoiceContext(voice_ctx));
+
+    // No chat headset connected on host -> FALSE (0).
+    ctx = h.MakeContext();
+    ctx.r[3] = voice_ctx;
+    CHECK(h.CallByOrdinal("xam.xex", 781U, ctx) == 0ULL);
+
+    // Submitting a voice packet returns S_OK for a valid context, E_INVALIDARG for null.
+    ctx = h.MakeContext();
+    ctx.r[3] = voice_ctx;
+    ctx.r[4] = 0U;
+    ctx.r[5] = h.scratch_base + 0x3C0U;
+    CHECK(h.CallByOrdinal("xam.xex", 782U, ctx) == x_error_success);
+    ctx = h.MakeContext();
+    ctx.r[3] = 0U;
+    CHECK(static_cast<std::uint32_t>(h.CallByOrdinal("xam.xex", 782U, ctx)) == 0x80070057U);
+
+    // Closing releases the tracked context.
+    ctx = h.MakeContext();
+    ctx.r[3] = voice_ctx;
+    CHECK(h.CallByOrdinal("xam.xex", 783U, ctx) == x_error_success);
+    CHECK_FALSE(GetXamState(h.ks).HasVoiceContext(voice_ctx));
+
+    // Invalid user_index and null out_voice_ptr return sign-extended E_INVALIDARG.
+    ctx = h.MakeContext();
+    ctx.r[3] = 9U;
+    ctx.r[4] = 4U;
+    ctx.r[5] = out_voice_va;
+    CHECK(h.CallByOrdinal("xam.xex", 780U, ctx) == 0xFFFFFFFF80070057ULL);
+    ctx = h.MakeContext();
+    ctx.r[3] = 0U;
+    ctx.r[4] = 4U;
+    ctx.r[5] = 0U;
+    CHECK(h.CallByOrdinal("xam.xex", 780U, ctx) == 0xFFFFFFFF80070057ULL);
   }
 }

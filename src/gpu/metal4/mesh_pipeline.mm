@@ -38,16 +38,21 @@ struct MeshPsoKey {
   MeshPipelineKind kind = MeshPipelineKind::kRectQuad;
   std::uint16_t color_pixel_format = 0U;
   std::uint8_t sample_count = 1U;
+  std::uint8_t write_mask = 0xFU;
+  bool alpha_to_coverage = false;
+  std::uint64_t guest_ps_hash = 0U;
 
   [[nodiscard]] constexpr bool operator==(const MeshPsoKey&) const noexcept = default;
 };
 
 struct MeshPsoKeyHash {
   [[nodiscard]] std::size_t operator()(const MeshPsoKey& k) const noexcept {
-    const std::uint32_t packed = static_cast<std::uint32_t>(k.kind) |
-                                 (static_cast<std::uint32_t>(k.sample_count) << 8U) |
-                                 (static_cast<std::uint32_t>(k.color_pixel_format) << 16U);
-    return std::hash<std::uint32_t>{}(packed);
+    const std::uint64_t packed = static_cast<std::uint64_t>(k.kind) |
+                                 (static_cast<std::uint64_t>(k.sample_count) << 8U) |
+                                 (static_cast<std::uint64_t>(k.color_pixel_format) << 16U) |
+                                 (static_cast<std::uint64_t>(k.write_mask & 0xFU) << 32U) |
+                                 (k.alpha_to_coverage ? (1ULL << 36U) : 0ULL);
+    return std::hash<std::uint64_t>{}(packed ^ (k.guest_ps_hash * 0x9E3779B97F4A7C15ULL));
   }
 };
 
@@ -2488,10 +2493,15 @@ struct MeshPipelineManager::Impl {
     const MTLPixelFormat color_fmt = MapXenosColorRenderTargetFormat(target.color_format);
     const std::uint8_t sc =
         (target.sample_count == 4U || target.sample_count == 2U) ? target.sample_count : 1U;
+    const bool has_guest_ps = (target.guest_ps_hash != 0U && target.guest_ps_library != nullptr &&
+                               target.guest_ps_entry_name != nullptr);
     const MeshPsoKey key{
         .kind = kind,
         .color_pixel_format = static_cast<std::uint16_t>(color_fmt),
         .sample_count = sc,
+        .write_mask = static_cast<std::uint8_t>(target.write_mask & 0xFU),
+        .alpha_to_coverage = target.alpha_to_coverage,
+        .guest_ps_hash = has_guest_ps ? target.guest_ps_hash : 0U,
     };
 
     {
@@ -2573,8 +2583,13 @@ struct MeshPipelineManager::Impl {
       mesh_fn.name = mesh_name;
 
       MTL4LibraryFunctionDescriptor* frag_fn = [[MTL4LibraryFunctionDescriptor alloc] init];
-      frag_fn.library = lib;
-      frag_fn.name = frag_name;
+      if (has_guest_ps) {
+        frag_fn.library = (__bridge id<MTLLibrary>)target.guest_ps_library;
+        frag_fn.name = [NSString stringWithUTF8String:target.guest_ps_entry_name];
+      } else {
+        frag_fn.library = lib;
+        frag_fn.name = frag_name;
+      }
 
       MTL4MeshRenderPipelineDescriptor* desc = [[MTL4MeshRenderPipelineDescriptor alloc] init];
       desc.label = label;
@@ -2587,10 +2602,25 @@ struct MeshPipelineManager::Impl {
       desc.maxTotalThreadgroupsPerMeshGrid = max_mesh_grid_tgs;
       desc.rasterSampleCount = static_cast<NSUInteger>(sc);
       desc.rasterizationEnabled = YES;
+      desc.alphaToCoverageState = target.alpha_to_coverage ? MTL4AlphaToCoverageStateEnabled
+                                                           : MTL4AlphaToCoverageStateDisabled;
       desc.colorAttachmentMappingState = MTL4LogicalToPhysicalColorAttachmentMappingStateInherited;
       desc.colorAttachments[0].pixelFormat = color_fmt;
       desc.colorAttachments[0].blendingState = MTL4BlendStateDisabled;
-      desc.colorAttachments[0].writeMask = MTLColorWriteMaskAll;
+      MTLColorWriteMask mtl_wm = MTLColorWriteMaskNone;
+      if ((target.write_mask & 0x1U) != 0U) {
+        mtl_wm |= MTLColorWriteMaskRed;
+      }
+      if ((target.write_mask & 0x2U) != 0U) {
+        mtl_wm |= MTLColorWriteMaskGreen;
+      }
+      if ((target.write_mask & 0x4U) != 0U) {
+        mtl_wm |= MTLColorWriteMaskBlue;
+      }
+      if ((target.write_mask & 0x8U) != 0U) {
+        mtl_wm |= MTLColorWriteMaskAlpha;
+      }
+      desc.colorAttachments[0].writeMask = mtl_wm;
 
       NSError* err = nil;
       id<MTLRenderPipelineState> pso = [compiler newRenderPipelineStateWithDescriptor:desc
@@ -2902,9 +2932,17 @@ bool MeshPipelineManager::EncodeRectQuadMeshDraw(void* mtl4_render_encoder,
   [impl_->mesh_arg_table setAddress:impl_->ResolveGuestRamGpuAddress() atIndex:1];
 
   [render_enc setRenderPipelineState:pso];
-  [render_enc
-      setArgumentTable:impl_->mesh_arg_table
-              atStages:(MTLRenderStageObject | MTLRenderStageMesh | MTLRenderStageFragment)];
+  if (request.target.guest_ps_hash != 0U && request.target.guest_ps_library != nullptr &&
+      request.target.guest_ps_entry_name != nullptr) {
+    [render_enc setArgumentTable:impl_->mesh_arg_table
+                        atStages:(MTLRenderStageObject | MTLRenderStageMesh)];
+    [render_enc setArgumentTable:impl_->context->impl()->fragment_argument_table
+                        atStages:MTLRenderStageFragment];
+  } else {
+    [render_enc
+        setArgumentTable:impl_->mesh_arg_table
+                atStages:(MTLRenderStageObject | MTLRenderStageMesh | MTLRenderStageFragment)];
+  }
 
   const std::uint32_t object_tgs = CeilDiv(prim_count, shaders::k_prim_mesh_prims_per_object_tg);
   [render_enc drawMeshThreadgroups:MTLSizeMake(object_tgs, 1, 1)
@@ -3000,9 +3038,17 @@ bool MeshPipelineManager::EncodePointSpriteMeshDraw(void* mtl4_render_encoder,
   [impl_->mesh_arg_table setAddress:impl_->ResolveGuestRamGpuAddress() atIndex:1];
 
   [render_enc setRenderPipelineState:pso];
-  [render_enc
-      setArgumentTable:impl_->mesh_arg_table
-              atStages:(MTLRenderStageObject | MTLRenderStageMesh | MTLRenderStageFragment)];
+  if (request.target.guest_ps_hash != 0U && request.target.guest_ps_library != nullptr &&
+      request.target.guest_ps_entry_name != nullptr) {
+    [render_enc setArgumentTable:impl_->mesh_arg_table
+                        atStages:(MTLRenderStageObject | MTLRenderStageMesh)];
+    [render_enc setArgumentTable:impl_->context->impl()->fragment_argument_table
+                        atStages:MTLRenderStageFragment];
+  } else {
+    [render_enc
+        setArgumentTable:impl_->mesh_arg_table
+                atStages:(MTLRenderStageObject | MTLRenderStageMesh | MTLRenderStageFragment)];
+  }
 
   const std::uint32_t object_tgs =
       CeilDiv(request.point_count, shaders::k_prim_mesh_prims_per_object_tg);
@@ -3117,9 +3163,17 @@ bool MeshPipelineManager::EncodeTessPatchMeshDraw(void* mtl4_render_encoder,
   [impl_->mesh_arg_table setAddress:float_consts_addr atIndex:2];
 
   [render_enc setRenderPipelineState:pso];
-  [render_enc
-      setArgumentTable:impl_->mesh_arg_table
-              atStages:(MTLRenderStageObject | MTLRenderStageMesh | MTLRenderStageFragment)];
+  if (request.target.guest_ps_hash != 0U && request.target.guest_ps_library != nullptr &&
+      request.target.guest_ps_entry_name != nullptr) {
+    [render_enc setArgumentTable:impl_->mesh_arg_table
+                        atStages:(MTLRenderStageObject | MTLRenderStageMesh)];
+    [render_enc setArgumentTable:impl_->context->impl()->fragment_argument_table
+                        atStages:MTLRenderStageFragment];
+  } else {
+    [render_enc
+        setArgumentTable:impl_->mesh_arg_table
+                atStages:(MTLRenderStageObject | MTLRenderStageMesh | MTLRenderStageFragment)];
+  }
 
   [render_enc drawMeshThreadgroups:MTLSizeMake(request.patch_count, 1, 1)
        threadsPerObjectThreadgroup:MTLSizeMake(32, 1, 1)

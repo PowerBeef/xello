@@ -866,11 +866,20 @@ struct MetalFxPresenter::Impl {
     sync_enc.label = @"Xello-MetalFX-PreSync";
     if (barrier_tracker != nullptr) {
       barrier_tracker->BeginEncoder(EncoderDomain::kCompute);
-      const BarrierRecord rec = barrier_tracker->PlanReadBarrier(
+      const BarrierRecord rt_rec = barrier_tracker->PlanReadBarrier(
           ResourceDomain::kRenderTarget, GpuStage::kDispatch, /*aliased_read=*/false);
-      if (!rec.IsNoOp()) {
-        EmitBarrierOnEncoder(sync_enc, rec);
-      } else {
+      const BarrierRecord tex_rec = barrier_tracker->PlanReadBarrier(
+          ResourceDomain::kTextureCache, GpuStage::kDispatch, /*aliased_read=*/false);
+      bool emitted_any = false;
+      if (!rt_rec.IsNoOp()) {
+        EmitBarrierOnEncoder(sync_enc, rt_rec);
+        emitted_any = true;
+      }
+      if (!tex_rec.IsNoOp()) {
+        EmitBarrierOnEncoder(sync_enc, tex_rec);
+        emitted_any = true;
+      }
+      if (!emitted_any) {
         [sync_enc barrierAfterQueueStages:(MTLStageFragment | MTLStageDispatch | MTLStageBlit)
                              beforeStages:MTLStageDispatch
                         visibilityOptions:MTL4VisibilityOptionDevice];
@@ -1617,10 +1626,17 @@ bool MetalFxPresenter::EncodePresentBlit(void* mtl4_command_buffer, void* src_co
 
     if (barrier_tracker != nullptr) {
       barrier_tracker->BeginEncoder(EncoderDomain::kRender);
-      const BarrierRecord rec = barrier_tracker->PlanReadBarrier(
-          ResourceDomain::kRenderTarget, GpuStage::kFragment, /*aliased_read=*/false);
-      if (!rec.IsNoOp()) {
-        EmitBarrierOnEncoder(enc, rec);
+      std::array<BarrierRecord, 2U> rt_recs{};
+      const std::size_t rt_cnt = barrier_tracker->PlanReadBarriers(
+          ResourceDomain::kRenderTarget, GpuStage::kFragment, /*aliased_read=*/false, rt_recs);
+      for (std::size_t bi = 0U; bi < rt_cnt; ++bi) {
+        EmitBarrierOnEncoder(enc, rt_recs[bi]);
+      }
+      std::array<BarrierRecord, 2U> tex_recs{};
+      const std::size_t tex_cnt = barrier_tracker->PlanReadBarriers(
+          ResourceDomain::kTextureCache, GpuStage::kFragment, /*aliased_read=*/false, tex_recs);
+      for (std::size_t bi = 0U; bi < tex_cnt; ++bi) {
+        EmitBarrierOnEncoder(enc, tex_recs[bi]);
       }
     } else {
       [enc barrierAfterQueueStages:(MTLStageDispatch | MTLStageFragment | MTLStageBlit)

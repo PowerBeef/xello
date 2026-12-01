@@ -50,6 +50,11 @@ enum class ReadbackMode : std::uint8_t {
 // Registers CVar `gpu.readback_mode` (default "auto") in CVarRegistry::Instance() (idempotent).
 void RegisterReadbackModeCVar();
 
+// D3D9-GAP-03: Registers CVar `gpu.half_pixel_offset` (default true) controlling D3D9 (0,0) ->
+// Metal (0.5,0.5) half-pixel alignment when PA_SU_VTX_CNTL::pix_center == 0 (idempotent).
+void RegisterHalfPixelOffsetCVar();
+[[nodiscard]] bool GetConfiguredHalfPixelOffset() noexcept;
+
 [[nodiscard]] ReadbackMode ParseReadbackMode(std::string_view value) noexcept;
 [[nodiscard]] std::string_view ReadbackModeName(ReadbackMode mode) noexcept;
 [[nodiscard]] ReadbackMode GetConfiguredReadbackMode() noexcept;
@@ -108,7 +113,9 @@ struct Metal4GraphicsStats {
   std::uint64_t tier_escalations = 0U;
   std::uint64_t tier_deescalations = 0U;
   std::uint64_t mesh_shader_draws = 0U;
+  std::uint64_t guest_mesh_shader_draws = 0U;
   std::uint64_t tess_draws = 0U;
+  std::uint64_t frontbuffer_swaps_presented = 0U;
   std::uint64_t memexport_draws = 0U;
   std::uint64_t memexport_barriers = 0U;
   std::uint64_t memexport_shared_events = 0U;
@@ -168,7 +175,9 @@ class Metal4GraphicsSystem final : public xello::gpu::IGraphicsSystem,
 
   SwapEventInfo Swap(std::uint32_t frontbuffer_ptr, std::uint32_t width,
                      std::uint32_t height) override;
+  SwapEventInfo SwapSurface(const SwapSurfaceInfo& info) override;
   [[nodiscard]] SwapEventInfo LastSwapInfo() const noexcept override;
+  [[nodiscard]] SwapSurfaceInfo LastSwapSurfaceInfo() const noexcept override;
 
   [[nodiscard]] DisplayMode GetCurrentDisplayMode() const noexcept override;
   void SetDisplayMode(const DisplayMode& mode) override;
@@ -187,6 +196,7 @@ class Metal4GraphicsSystem final : public xello::gpu::IGraphicsSystem,
                      Endian endian) override;
   void OnEventWrite(std::uint32_t event_type) override;
   void OnSwap(std::uint32_t frontbuffer_ptr, std::uint32_t width, std::uint32_t height) override;
+  void OnSwapSurface(const SwapSurfaceInfo& info) override;
   void OnFlushPendingWork() override;
   bool WaitForFence(std::uint64_t fence_value, std::uint64_t timeout_ns = 0U) override;
   void OnInterrupt(std::uint32_t cpu_mask) override;

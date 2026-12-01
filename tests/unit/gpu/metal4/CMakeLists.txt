@@ -11,6 +11,7 @@ target_sources(xello-tests PRIVATE
   metalfx_display_test.mm
   phase7_memexport_test.mm
   shader_archive_test.mm
+  sprint2_d3d9_test.mm
 )
 
 target_include_directories(xello-tests PRIVATE

@@ -406,6 +406,7 @@ struct PlaytestRunConfig {
   std::filesystem::path golden_dir;
   std::optional<ReferenceSpec> reference_spec;
   std::uint32_t max_ms = 8000U;
+  bool extend_until_draw_or_deadline = false;
   bool capture_gputrace_on_error = false;
   bool emit_auto_issues = true;
   bool write_report_json = true;

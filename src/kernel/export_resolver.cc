@@ -421,8 +421,9 @@ constexpr OrdinalSeed xam_ordinals[] = {
     {0x01EAU, "XamAlloc", ExportType::kFunction},
     {0x01ECU, "XamFree", ExportType::kFunction},
     {0x01F7U, "XMsgStartIORequest", ExportType::kFunction},
-    {0x01F8U, "XMsgStartIORequestEx", ExportType::kFunction},
+    {0x01F8U, "XMsgCancelIORequest", ExportType::kFunction},
     {0x01FBU, "XamGetOverlappedResult", ExportType::kFunction},
+    {0x01FCU, "XMsgStartIORequestEx", ExportType::kFunction},
 
     // Users, Profiles & Settings
     {0x020AU, "XamUserGetXUID", ExportType::kFunction},
@@ -475,6 +476,10 @@ constexpr OrdinalSeed xam_ordinals[] = {
     {0x02EEU, "XamUserCreateAchievementEnumerator", ExportType::kFunction},
     {0x02F3U, "XamUserCreateTitlesPlayedEnumerator", ExportType::kFunction},
     {0x02F7U, "XamUserCreateStatsEnumerator", ExportType::kFunction},
+    {0x030CU, "XamVoiceCreate", ExportType::kFunction},
+    {0x030DU, "XamVoiceHeadsetPresent", ExportType::kFunction},
+    {0x030EU, "XamVoiceSubmitPacket", ExportType::kFunction},
+    {0x030FU, "XamVoiceClose", ExportType::kFunction},
     {0x03CAU, "XGetAudioFlags", ExportType::kFunction},
     {0x03CBU, "XGetAVPack", ExportType::kFunction},
     {0x03CCU, "XGetGameRegion", ExportType::kFunction},

@@ -571,7 +571,12 @@ TEST_CASE("XMsgStartIORequest(Ex) arg-2 ABI and overlapped shadow-page bounds",
   REQUIRE(xmsg_504 != nullptr);
   REQUIRE(xmsg_504->implemented);
   REQUIRE(xmsg_504->hle_id != 0U);
-  CHECK(xmsg_504->name == "XMsgStartIORequestEx");
+  CHECK(xmsg_504->name == "XMsgCancelIORequest");
+  const auto* xmsg_508 = fx.ks.export_resolver().FindExport("xam.xex", 0x01FCU);
+  REQUIRE(xmsg_508 != nullptr);
+  REQUIRE(xmsg_508->implemented);
+  REQUIRE(xmsg_508->hle_id != 0U);
+  CHECK(xmsg_508->name == "XMsgStartIORequestEx");
   const auto* ov_res_exp = fx.ks.export_resolver().FindExport("xam.xex", 0x01FBU);
   REQUIRE(ov_res_exp != nullptr);
   REQUIRE(ov_res_exp->implemented);
@@ -606,12 +611,22 @@ TEST_CASE("XMsgStartIORequest(Ex) arg-2 ABI and overlapped shadow-page bounds",
   CHECK(done_ov.length.Value() == 0U);
   CHECK(done_ov.extended_error.Value() == 0U);
 
-  // 3. Async call via XMsgStartIORequestEx (ordinal 0x01F8 / 504) with optional 6th arg.
+  // 3. Async call via XMsgStartIORequestEx (ordinal 0x01FC / 508) with optional 6th arg.
   fx.mem.CopyToGuest(ov_ptr, &init_ov, sizeof(init_ov));
   ctx = fx.MakeCtx({0x000000FEU, 0x00020002U, ov_ptr, payload_buf, 0x18U, fx.scratch + 0x300U});
-  CHECK(dispatch(xmsg_504, ctx) == xam::x_error_io_pending);
+  CHECK(dispatch(xmsg_508, ctx) == xam::x_error_io_pending);
   fx.mem.CopyFromGuest(&done_ov, ov_ptr, sizeof(done_ov));
   CHECK(done_ov.result.Value() == xam::x_error_success);
+
+  // 3b. XMsgCancelIORequest (ordinal 0x01F8 / 504): arg 0 is overlapped_ptr, arg 1 is wait flag.
+  fx.mem.CopyToGuest(ov_ptr, &init_ov, sizeof(init_ov));
+  ctx = fx.MakeCtx({ov_ptr, 1U});
+  CHECK(dispatch(xmsg_504, ctx) == xam::x_error_success);
+  fx.mem.CopyFromGuest(&done_ov, ov_ptr, sizeof(done_ov));
+  CHECK(done_ov.result.Value() == xam::x_error_cancelled);
+  // Invalid overlapped_ptr rejected safely.
+  ctx = fx.MakeCtx({0x00000018U, 1U});
+  CHECK(dispatch(xmsg_504, ctx) == xam::x_error_invalid_parameter);
 
   // 4. Unmapped guest pointer (0x00000018) safely rejected by XMsgStartIORequest,
   //    CompleteOverlapped, and XamGetOverlappedResult without host SIGBUS.

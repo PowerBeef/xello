@@ -333,6 +333,8 @@ class HleThunkDispatcher {
   void WriteGuestThunkStub(std::uint32_t thunk_guest_addr, std::uint32_t hle_id);
   [[nodiscard]] void* CompileThunkIntoBackendLocked(const HandlerRecord& record);
   void DispatchExternCallImpl(cpu::ppc::PPCContext* ctx, std::uint64_t extern_symbol_id);
+  [[nodiscard]] static bool IsHleTraceEnabled() noexcept;
+  void TraceHleCall(std::uint32_t hle_id, cpu::ppc::PPCContext& ctx);
 
   KernelState* kernel_state_ = nullptr;
   memory::Memory* memory_ = nullptr;

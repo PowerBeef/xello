@@ -702,4 +702,34 @@ void Metal4DisplayLink::DispatchSyntheticUpdateForTesting(const DisplayLinkUpdat
   impl_->DeliverUpdate(update);
 }
 
+id<CAMetalDrawable> AcquireNextDrawableInternal(Metal4DisplayLink& display_link,
+                                                double* out_target_presentation_ts) {
+  if (out_target_presentation_ts != nullptr) {
+    *out_target_presentation_ts = 0.0;
+  }
+  auto* impl = display_link.impl();
+  if (impl == nullptr || !impl->attached || impl->layer == nil || impl->context == nullptr ||
+      !impl->context->IsInitialized()) {
+    return nil;
+  }
+
+  // macOS 27 strictly forbids calling -[CAMetalLayer nextDrawable] while a CAMetalDisplayLink is
+  // attached (throws CAMetalLayerInvalidOperation). Drawables are delivered exclusively through
+  // CAMetalDisplayLinkDelegate -> DisplayLinkCallback when display_link != nil.
+  if (impl->display_link != nil) {
+    return nil;
+  }
+
+  CAMetalLayer* layer = impl->layer;
+  if (layer.device == nil) {
+    return nil;
+  }
+  const CGSize sz = layer.drawableSize;
+  if (sz.width < 1.0 || sz.height < 1.0) {
+    return nil;
+  }
+
+  return [layer nextDrawable];
+}
+
 }  // namespace xello::gpu::metal4

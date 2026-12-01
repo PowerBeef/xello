@@ -201,7 +201,13 @@ constexpr std::uint64_t k_min_shader_archive_bytes = 64U;
                             (static_cast<std::uint64_t>(key.sample_count) << 8U) |
                             (key.rasterization_enabled ? (1ULL << 16U) : 0ULL) |
                             (key.rov_edram_mode ? (1ULL << 17U) : 0ULL) |
-                            (unspecialized ? (1ULL << 18U) : 0ULL);
+                            (unspecialized ? (1ULL << 18U) : 0ULL) |
+                            (key.alpha_to_coverage ? (1ULL << 19U) : 0ULL) |
+                            (key.param_gen_enable ? (1ULL << 20U) : 0ULL) |
+                            (key.ps_point_sprite_coord_input ? (1ULL << 21U) : 0ULL) |
+                            (static_cast<std::uint64_t>(key.param_gen_enable ? key.param_gen_pos
+                                                                             : 0U)
+                             << 24U);
   h = Fnv1aMix(h, top);
   const std::uint8_t mask = key.rasterization_enabled
                                 ? ((key.color_target_mask != 0U) ? key.color_target_mask : 0x1U)
@@ -660,6 +666,10 @@ struct BasePipelineKey {
   std::uint8_t sample_count = 1U;
   bool rasterization_enabled = true;
   bool rov_edram_mode = false;
+  bool alpha_to_coverage = false;
+  bool param_gen_enable = false;
+  std::uint8_t param_gen_pos = 0U;
+  bool ps_point_sprite_coord_input = false;
   std::uint16_t packed_blend_modes = 0U;
   std::array<ColorRenderTargetFormat, 4U> color_formats{
       ColorRenderTargetFormat::k_8_8_8_8,
@@ -683,9 +693,12 @@ struct BasePipelineKeyHash {
                                  (static_cast<std::uint32_t>(k.color_formats[2]) << 25U) |
                                  (static_cast<std::uint32_t>(k.color_formats[3]) << 29U);
     h ^= std::hash<std::uint32_t>{}(packed) + 0x9E3779B97F4A7C15ULL + (h << 6U) + (h >> 2U);
-    h ^=
-        (static_cast<std::size_t>(k.packed_blend_modes) | (k.rov_edram_mode ? (1ULL << 16U) : 0U)) *
-        0x9E3779B97F4A7C15ULL;
+    h ^= (static_cast<std::size_t>(k.packed_blend_modes) | (k.rov_edram_mode ? (1ULL << 16U) : 0U) |
+          (k.alpha_to_coverage ? (1ULL << 17U) : 0U) |
+          (k.param_gen_enable ? (1ULL << 18U) : 0U) |
+          (k.ps_point_sprite_coord_input ? (1ULL << 19U) : 0U) |
+          (static_cast<std::size_t>(k.param_gen_enable ? k.param_gen_pos : 0U) << 20U)) *
+         0x9E3779B97F4A7C15ULL;
     return h;
   }
 };
@@ -696,7 +709,10 @@ struct RenderPipelineKeyHash {
     h ^= std::hash<std::uint64_t>{}(k.ps_hash) + 0x9E3779B97F4A7C15ULL + (h << 6U) + (h >> 2U);
     h ^= (static_cast<std::size_t>(k.color_target_mask) << 1U) ^
          (static_cast<std::size_t>(k.sample_count) << 9U) ^ (k.rasterization_enabled ? 1U : 0U) ^
-         (k.rov_edram_mode ? (1ULL << 17U) : 0ULL);
+         (k.rov_edram_mode ? (1ULL << 17U) : 0ULL) ^ (k.alpha_to_coverage ? (1ULL << 18U) : 0ULL) ^
+         (k.param_gen_enable ? (1ULL << 19U) : 0ULL) ^
+         (k.ps_point_sprite_coord_input ? (1ULL << 20U) : 0ULL) ^
+         (static_cast<std::size_t>(k.param_gen_enable ? k.param_gen_pos : 0U) << 21U);
     for (const auto& att : k.attachments) {
       const std::uint64_t bits = static_cast<std::uint64_t>(att.format) |
                                  (static_cast<std::uint64_t>(att.edram_blend_mode) << 5U) |
@@ -717,14 +733,22 @@ struct RenderPipelineKeyHash {
 struct PsVariantKey {
   std::uint64_t ps_hash = 0U;
   std::uint16_t packed_blend_modes = 0U;
+  bool param_gen_enable = false;
+  std::uint8_t param_gen_pos = 0U;
+  bool ps_point_sprite_coord_input = false;
 
   [[nodiscard]] constexpr bool operator==(const PsVariantKey&) const noexcept = default;
 };
 
 struct PsVariantKeyHash {
   [[nodiscard]] std::size_t operator()(const PsVariantKey& k) const noexcept {
-    return std::hash<std::uint64_t>{}(
-        k.ps_hash ^ (static_cast<std::uint64_t>(k.packed_blend_modes) * 0x9E3779B97F4A7C15ULL));
+    const std::uint64_t extra = static_cast<std::uint64_t>(k.packed_blend_modes) |
+                                (k.param_gen_enable ? (1ULL << 16U) : 0ULL) |
+                                (k.ps_point_sprite_coord_input ? (1ULL << 17U) : 0ULL) |
+                                (static_cast<std::uint64_t>(k.param_gen_enable ? k.param_gen_pos
+                                                                               : 0U)
+                                 << 24U);
+    return std::hash<std::uint64_t>{}(k.ps_hash ^ (extra * 0x9E3779B97F4A7C15ULL));
   }
 };
 
@@ -748,6 +772,11 @@ struct ShaderVariantKey {
   bool compute_memexport_mode = false;
   bool tessellation_domain_mode = false;
   bool rasterization_disabled_memexport = false;
+  bool emit_mesh_callable_vs = false;
+  bool param_gen_enable = false;
+  std::uint8_t param_gen_pos = 0U;
+  bool ps_point_sprite_coord_input = false;
+  bool emit_alpha_test = true;
 
   [[nodiscard]] bool operator==(const ShaderVariantKey&) const noexcept = default;
 };
@@ -769,6 +798,11 @@ struct ShaderVariantKey {
       .compute_memexport_mode = opts.compute_memexport_mode,
       .tessellation_domain_mode = opts.tessellation_domain_mode,
       .rasterization_disabled_memexport = opts.rasterization_disabled_memexport,
+      .emit_mesh_callable_vs = opts.emit_mesh_callable_vs,
+      .param_gen_enable = opts.param_gen_enable,
+      .param_gen_pos = opts.param_gen_enable ? opts.param_gen_pos : static_cast<std::uint8_t>(0U),
+      .ps_point_sprite_coord_input = opts.ps_point_sprite_coord_input,
+      .emit_alpha_test = opts.emit_alpha_test,
   };
 }
 
@@ -785,7 +819,8 @@ struct ShaderVariantKey {
          opts.rt_blend_modes[3] == ucode::EdramBlendMode::kNone &&
          opts.enable_programmable_blend_read && opts.enable_memexport && !opts.rov_edram_mode &&
          !opts.compute_memexport_mode && !opts.tessellation_domain_mode &&
-         !opts.rasterization_disabled_memexport;
+         !opts.rasterization_disabled_memexport && !opts.emit_mesh_callable_vs &&
+         !opts.param_gen_enable && !opts.ps_point_sprite_coord_input && opts.emit_alpha_test;
 }
 
 struct ShaderVariantKeyHash {
@@ -800,12 +835,17 @@ struct ShaderVariantKeyHash {
                                 (k.compute_memexport_mode ? (1ULL << 6U) : 0ULL) |
                                 (k.tessellation_domain_mode ? (1ULL << 7U) : 0ULL) |
                                 (k.rasterization_disabled_memexport ? (1ULL << 8U) : 0ULL) |
+                                (k.emit_mesh_callable_vs ? (1ULL << 9U) : 0ULL) |
+                                (k.param_gen_enable ? (1ULL << 10U) : 0ULL) |
+                                (k.ps_point_sprite_coord_input ? (1ULL << 11U) : 0ULL) |
                                 (static_cast<std::uint64_t>(k.edram_blend_mode) << 12U) |
                                 (static_cast<std::uint64_t>(k.edram_blend_rt_mask) << 16U) |
                                 (static_cast<std::uint64_t>(k.rt_blend_modes[0]) << 24U) |
                                 (static_cast<std::uint64_t>(k.rt_blend_modes[1]) << 28U) |
                                 (static_cast<std::uint64_t>(k.rt_blend_modes[2]) << 32U) |
-                                (static_cast<std::uint64_t>(k.rt_blend_modes[3]) << 36U);
+                                (static_cast<std::uint64_t>(k.rt_blend_modes[3]) << 36U) |
+                                (k.emit_alpha_test ? (1ULL << 40U) : 0ULL) |
+                                (static_cast<std::uint64_t>(k.param_gen_pos) << 48U);
     h = Fnv1aMix(h, flags);
     if (!k.entry_point_name.empty()) {
       h = Fnv1aMix(h, std::hash<std::string>{}(k.entry_point_name));
@@ -1129,6 +1169,7 @@ struct PipelineCache::Impl {
   std::unordered_map<BasePipelineKey, CachedPipelineEntry, BasePipelineKeyHash> unspecialized_psos;
   std::unordered_map<RenderPipelineKey, CachedPipelineEntry, RenderPipelineKeyHash>
       specialized_psos;
+  std::unordered_map<RenderPipelineKey, CachedPipelineEntry, RenderPipelineKeyHash> guest_mesh_psos;
   std::unordered_set<RenderPipelineKey, RenderPipelineKeyHash> in_flight_specializations;
   std::unordered_map<std::uint64_t, CachedComputePipelineEntry> compute_memexport_psos;
 
@@ -1157,6 +1198,7 @@ struct PipelineCache::Impl {
   std::uint64_t specialized_pso_count = 0U;
   std::uint64_t compiled_rov_psos = 0U;
   std::uint64_t compiled_compute_memexport_psos = 0U;
+  std::uint64_t compiled_guest_mesh_psos = 0U;
   std::uint64_t cache_hits = 0U;
   std::uint64_t compile_failures = 0U;
   std::vector<double> library_compile_ms;
@@ -1236,6 +1278,11 @@ struct PipelineCache::Impl {
     }
 
     desc.rasterSampleCount = std::max<NSUInteger>(1U, key.sample_count);
+    // D3D9-GAP-05: Xenos RB_COLORCONTROL::alpha_to_mask_enable (D3DRS_ALPHATOMASKENABLE) maps to
+    // native Metal 4.1 alpha-to-coverage on the Tier-A hardware color path.
+    desc.alphaToCoverageState = (key.alpha_to_coverage && key.rasterization_enabled)
+                                    ? MTL4AlphaToCoverageStateEnabled
+                                    : MTL4AlphaToCoverageStateDisabled;
 
     if (key.rov_edram_mode) {
       // Tier-B ROV fragment shaders return void and write directly to 10 MiB raw eDRAM
@@ -1388,6 +1435,7 @@ void PipelineCache::Shutdown() {
     impl_->ps_blend_variants.clear();
     impl_->unspecialized_psos.clear();
     impl_->specialized_psos.clear();
+    impl_->guest_mesh_psos.clear();
     impl_->in_flight_specializations.clear();
     impl_->compute_memexport_psos.clear();
     impl_->handle_table.clear();
@@ -1740,6 +1788,10 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
       .sample_count = key.sample_count,
       .rasterization_enabled = key.rasterization_enabled,
       .rov_edram_mode = key.rov_edram_mode,
+      .alpha_to_coverage = key.alpha_to_coverage,
+      .param_gen_enable = key.param_gen_enable,
+      .param_gen_pos = key.param_gen_enable ? key.param_gen_pos : static_cast<std::uint8_t>(0U),
+      .ps_point_sprite_coord_input = key.ps_point_sprite_coord_input,
       .packed_blend_modes = packed_modes,
       .color_formats =
           {
@@ -1823,6 +1875,10 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
       if (key.rov_edram_mode) {
         ucode::EmitOptions rov_opts{};
         rov_opts.rov_edram_mode = true;
+        rov_opts.param_gen_enable = key.param_gen_enable;
+        rov_opts.param_gen_pos =
+            key.param_gen_enable ? key.param_gen_pos : static_cast<std::uint8_t>(0U);
+        rov_opts.ps_point_sprite_coord_input = key.ps_point_sprite_coord_input;
         const ShaderVariantKey rov_vkey = MakeShaderVariantKey(key.ps_hash, rov_opts);
         if (const auto rvit = impl_->shader_variants.find(rov_vkey);
             rvit != impl_->shader_variants.end()) {
@@ -1832,7 +1888,10 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
                    ps_it != impl_->shaders.end()) {
           ps_copy = ps_it->second;
           has_ps = true;
-          need_ps_rov_variant = !ps_copy.uses_rov_edram && !ps_copy.raw_dwords.empty();
+          need_ps_rov_variant =
+              (!ps_copy.uses_rov_edram || key.param_gen_enable ||
+               key.ps_point_sprite_coord_input) &&
+              !ps_copy.raw_dwords.empty();
         } else {
           result.error_message = "Pixel shader not compiled in PipelineCache";
           return result;
@@ -1846,8 +1905,17 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
         ps_copy = ps_it->second;
         has_ps = true;
 
-        if (packed_modes != 0U && !ps_copy.raw_dwords.empty()) {
-          const PsVariantKey pv_key{.ps_hash = key.ps_hash, .packed_blend_modes = packed_modes};
+        const bool needs_custom_ps_variant =
+            (packed_modes != 0U || key.param_gen_enable || key.ps_point_sprite_coord_input);
+        if (needs_custom_ps_variant && !ps_copy.raw_dwords.empty()) {
+          const PsVariantKey pv_key{
+              .ps_hash = key.ps_hash,
+              .packed_blend_modes = packed_modes,
+              .param_gen_enable = key.param_gen_enable,
+              .param_gen_pos =
+                  key.param_gen_enable ? key.param_gen_pos : static_cast<std::uint8_t>(0U),
+              .ps_point_sprite_coord_input = key.ps_point_sprite_coord_input,
+          };
           if (const auto pv_it = impl_->ps_blend_variants.find(pv_key);
               pv_it != impl_->ps_blend_variants.end()) {
             ps_copy = pv_it->second;
@@ -1954,6 +2022,10 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
   if (base_pso == nil && has_ps && need_ps_rov_variant) {
     ucode::EmitOptions rov_opts{};
     rov_opts.rov_edram_mode = true;
+    rov_opts.param_gen_enable = key.param_gen_enable;
+    rov_opts.param_gen_pos =
+        key.param_gen_enable ? key.param_gen_pos : static_cast<std::uint8_t>(0U);
+    rov_opts.ps_point_sprite_coord_input = key.ps_point_sprite_coord_input;
     const ucode::CompiledShader rebuilt_ps =
         ucode::CompileUcodeToMsl4(ps_copy.raw_dwords, ucode::ShaderType::kPixel, rov_opts);
     if (!rebuilt_ps.ok) {
@@ -1988,12 +2060,16 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
     }
   }
 
-  // Synthesize & cache Programmable Blending PS variant when RT uses 7e3 / PWL / 16_EXPAND.
+  // Synthesize & cache Programmable Blending / param_gen / point-sprite PS variant.
   if (base_pso == nil && has_ps && need_ps_blend_variant) {
     ucode::EmitOptions prog_opts{};
     prog_opts.rt_blend_modes = effective_blend_modes;
     prog_opts.edram_blend_rt_mask = active_mask;
     prog_opts.enable_programmable_blend_read = true;
+    prog_opts.param_gen_enable = key.param_gen_enable;
+    prog_opts.param_gen_pos =
+        key.param_gen_enable ? key.param_gen_pos : static_cast<std::uint8_t>(0U);
+    prog_opts.ps_point_sprite_coord_input = key.ps_point_sprite_coord_input;
     const ucode::CompiledShader rebuilt_ps =
         ucode::CompileUcodeToMsl4(ps_copy.raw_dwords, ucode::ShaderType::kPixel, prog_opts);
     if (rebuilt_ps.ok) {
@@ -2002,8 +2078,10 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
         lib_desc.source = [NSString stringWithUTF8String:rebuilt_ps.msl_source.c_str()];
         lib_desc.options = MakeMsl41CompileOptions();
         lib_desc.name =
-            [NSString stringWithFormat:@"Xello-PSProgBlend-%016llX-%04X",
-                                       static_cast<unsigned long long>(key.ps_hash), packed_modes];
+            [NSString stringWithFormat:@"Xello-PSVariant-%016llX-%04X-P%u",
+                                       static_cast<unsigned long long>(key.ps_hash), packed_modes,
+                                       key.param_gen_enable ? static_cast<unsigned>(key.param_gen_pos)
+                                                            : 0U];
         NSError* err = nil;
         id<MTLLibrary> prog_lib = [active_compiler newLibraryWithDescriptor:lib_desc error:&err];
         if (prog_lib != nil) {
@@ -2012,7 +2090,15 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
           ps_copy.programmable_blend_rt_mask = rebuilt_ps.programmable_blend_rt_mask;
           std::scoped_lock lock(impl_->mutex);
           impl_->ps_blend_variants.emplace(
-              PsVariantKey{.ps_hash = key.ps_hash, .packed_blend_modes = packed_modes}, ps_copy);
+              PsVariantKey{
+                  .ps_hash = key.ps_hash,
+                  .packed_blend_modes = packed_modes,
+                  .param_gen_enable = key.param_gen_enable,
+                  .param_gen_pos =
+                      key.param_gen_enable ? key.param_gen_pos : static_cast<std::uint8_t>(0U),
+                  .ps_point_sprite_coord_input = key.ps_point_sprite_coord_input,
+              },
+              ps_copy);
         }
       }
     }
@@ -2417,6 +2503,299 @@ ComputePipelineLookupResult PipelineCache::GetOrCreateComputeMemExportPipeline(
   }
 }
 
+RenderPipelineLookupResult PipelineCache::GetOrCreateGuestMeshPipeline(
+    const RenderPipelineKey& key) {
+  RenderPipelineLookupResult result{};
+  if (!impl_->initialized || impl_->compiler == nil) {
+    result.error_message = "PipelineCache is not initialized";
+    return result;
+  }
+
+  const std::uint8_t active_mask =
+      key.rasterization_enabled ? ((key.color_target_mask != 0U) ? key.color_target_mask : 0x1U)
+                                : 0U;
+  const std::array<ucode::EdramBlendMode, 4U> effective_blend_modes = {
+      EffectiveAttachmentBlendMode(key.attachments[0]),
+      EffectiveAttachmentBlendMode(key.attachments[1]),
+      EffectiveAttachmentBlendMode(key.attachments[2]),
+      EffectiveAttachmentBlendMode(key.attachments[3]),
+  };
+  const std::uint16_t packed_modes =
+      key.rov_edram_mode ? 0U : PackBlendModesKey(effective_blend_modes, active_mask);
+
+  ucode::EmitOptions mesh_vs_opts{};
+  mesh_vs_opts.emit_mesh_callable_vs = true;
+  mesh_vs_opts.emit_all_interpolators = true;
+  mesh_vs_opts.use_rgb_texture_buffers_vfetch = impl_->config.enable_rgb_vfetch_texture_buffers;
+  const ShaderVariantKey mesh_vs_vkey = MakeShaderVariantKey(key.vs_hash, mesh_vs_opts);
+
+  id<MTL4Compiler> active_compiler = nil;
+  MTL4CompilerTaskOptions* active_task_options = nil;
+  CompiledShaderEntry vs_mesh{};
+  CompiledShaderEntry ps_copy{};
+  std::vector<std::uint32_t> vs_raw_dwords;
+  bool have_vs_mesh = false;
+  bool has_ps = false;
+  bool need_ps_variant = false;
+
+  {
+    std::scoped_lock lock(impl_->mutex);
+    if (!impl_->initialized || impl_->compiler == nil) {
+      result.error_message = "PipelineCache is not initialized";
+      return result;
+    }
+    active_compiler = impl_->compiler;
+    active_task_options = impl_->task_options;
+
+    if (const auto pit = impl_->guest_mesh_psos.find(key); pit != impl_->guest_mesh_psos.end()) {
+      ++impl_->cache_hits;
+      result.ok = true;
+      result.cache_hit = true;
+      result.is_specialized = true;
+      result.pipeline_handle = pit->second.handle;
+      return result;
+    }
+
+    if (const auto vit = impl_->shader_variants.find(mesh_vs_vkey);
+        vit != impl_->shader_variants.end() && vit->second.library != nil) {
+      vs_mesh = vit->second;
+      have_vs_mesh = true;
+    } else if (const auto vs_it = impl_->shaders.find(key.vs_hash);
+               vs_it != impl_->shaders.end() && !vs_it->second.raw_dwords.empty()) {
+      vs_raw_dwords = vs_it->second.raw_dwords;
+    } else {
+      result.error_message = "Guest vertex shader microcode not available for mesh PSO";
+      return result;
+    }
+
+    if (key.rasterization_enabled) {
+      const auto ps_it = impl_->shaders.find(key.ps_hash);
+      if (ps_it == impl_->shaders.end()) {
+        result.error_message = "Guest pixel shader not compiled in PipelineCache";
+        return result;
+      }
+      ps_copy = ps_it->second;
+      has_ps = true;
+
+      const bool wants_ps_variant =
+          (packed_modes != 0U || key.param_gen_enable || key.ps_point_sprite_coord_input);
+      if (wants_ps_variant && !ps_copy.raw_dwords.empty()) {
+        const PsVariantKey pv_key{
+            .ps_hash = key.ps_hash,
+            .packed_blend_modes = packed_modes,
+            .param_gen_enable = key.param_gen_enable,
+            .param_gen_pos =
+                key.param_gen_enable ? key.param_gen_pos : static_cast<std::uint8_t>(0U),
+            .ps_point_sprite_coord_input = key.ps_point_sprite_coord_input,
+        };
+        if (const auto pv_it = impl_->ps_blend_variants.find(pv_key);
+            pv_it != impl_->ps_blend_variants.end()) {
+          ps_copy = pv_it->second;
+        } else {
+          need_ps_variant = true;
+        }
+      }
+    }
+  }
+
+  const auto t0 = std::chrono::steady_clock::now();
+  if (!have_vs_mesh) {
+    const ucode::CompiledShader rebuilt_vs =
+        ucode::CompileUcodeToMsl4(vs_raw_dwords, ucode::ShaderType::kVertex, mesh_vs_opts);
+    if (!rebuilt_vs.ok) {
+      std::scoped_lock lock(impl_->mutex);
+      ++impl_->compile_failures;
+      result.error_message = "Failed to emit emit_mesh_callable_vs shader: " + rebuilt_vs.error;
+      return result;
+    }
+
+    @autoreleasepool {
+      MTL4LibraryDescriptor* lib_desc = [[MTL4LibraryDescriptor alloc] init];
+      lib_desc.source = [NSString stringWithUTF8String:rebuilt_vs.msl_source.c_str()];
+      lib_desc.options = MakeMsl41CompileOptions();
+      lib_desc.name = [NSString stringWithFormat:@"Xello-VSMesh-%016llX",
+                                                 static_cast<unsigned long long>(key.vs_hash)];
+      NSError* lib_err = nil;
+      id<MTLLibrary> mesh_lib = [active_compiler newLibraryWithDescriptor:lib_desc error:&lib_err];
+      if (mesh_lib == nil) {
+        std::scoped_lock lock(impl_->mutex);
+        ++impl_->compile_failures;
+        result.error_message =
+            (lib_err != nil && lib_err.localizedDescription != nil)
+                ? std::string([lib_err.localizedDescription UTF8String])
+                : std::string("MTL4Compiler failed to compile guest mesh VS library");
+        XELLO_LOG_ERROR(xello::base::LogCategory::kGpu,
+                        "PipelineCache: guest mesh VS compile failed (VS={:016X}): {}", key.vs_hash,
+                        result.error_message);
+        return result;
+      }
+
+      vs_mesh.hash = key.vs_hash;
+      vs_mesh.type = ShaderType::kVertex;
+      vs_mesh.entry_point_name = rebuilt_vs.entry_point_name;
+      vs_mesh.metadata = rebuilt_vs.ir_module.metadata;
+      vs_mesh.metadata.interpolator_mask = 0xFFFFU;
+      vs_mesh.rgb_vfetch_bindings = rebuilt_vs.rgb_vfetch_bindings;
+      vs_mesh.memexport_info = rebuilt_vs.memexport_info;
+      vs_mesh.raw_dwords = std::move(vs_raw_dwords);
+      vs_mesh.library = mesh_lib;
+
+      std::scoped_lock lock(impl_->mutex);
+      impl_->shader_variants.emplace(mesh_vs_vkey, vs_mesh);
+    }
+  }
+
+  if (has_ps && need_ps_variant) {
+    ucode::EmitOptions ps_opts{};
+    ps_opts.rt_blend_modes = effective_blend_modes;
+    ps_opts.edram_blend_rt_mask = active_mask;
+    ps_opts.enable_programmable_blend_read = true;
+    ps_opts.param_gen_enable = key.param_gen_enable;
+    ps_opts.param_gen_pos =
+        key.param_gen_enable ? key.param_gen_pos : static_cast<std::uint8_t>(0U);
+    ps_opts.ps_point_sprite_coord_input = key.ps_point_sprite_coord_input;
+    const ucode::CompiledShader rebuilt_ps =
+        ucode::CompileUcodeToMsl4(ps_copy.raw_dwords, ucode::ShaderType::kPixel, ps_opts);
+    if (rebuilt_ps.ok) {
+      @autoreleasepool {
+        MTL4LibraryDescriptor* lib_desc = [[MTL4LibraryDescriptor alloc] init];
+        lib_desc.source = [NSString stringWithUTF8String:rebuilt_ps.msl_source.c_str()];
+        lib_desc.options = MakeMsl41CompileOptions();
+        lib_desc.name =
+            [NSString stringWithFormat:@"Xello-PSMeshVar-%016llX-%04X-P%u",
+                                       static_cast<unsigned long long>(key.ps_hash), packed_modes,
+                                       key.param_gen_enable ? static_cast<unsigned>(key.param_gen_pos)
+                                                            : 0U];
+        NSError* err = nil;
+        id<MTLLibrary> ps_lib = [active_compiler newLibraryWithDescriptor:lib_desc error:&err];
+        if (ps_lib != nil) {
+          ps_copy.library = ps_lib;
+          ps_copy.entry_point_name = rebuilt_ps.entry_point_name;
+          ps_copy.programmable_blend_rt_mask = rebuilt_ps.programmable_blend_rt_mask;
+          std::scoped_lock lock(impl_->mutex);
+          impl_->ps_blend_variants.emplace(
+              PsVariantKey{
+                  .ps_hash = key.ps_hash,
+                  .packed_blend_modes = packed_modes,
+                  .param_gen_enable = key.param_gen_enable,
+                  .param_gen_pos =
+                      key.param_gen_enable ? key.param_gen_pos : static_cast<std::uint8_t>(0U),
+                  .ps_point_sprite_coord_input = key.ps_point_sprite_coord_input,
+              },
+              ps_copy);
+        }
+      }
+    }
+  }
+
+  @autoreleasepool {
+    MTL4MeshRenderPipelineDescriptor* desc = [[MTL4MeshRenderPipelineDescriptor alloc] init];
+
+    MTL4LibraryFunctionDescriptor* mesh_fn = [[MTL4LibraryFunctionDescriptor alloc] init];
+    mesh_fn.library = vs_mesh.library;
+    mesh_fn.name = [NSString stringWithUTF8String:vs_mesh.entry_point_name.c_str()];
+    desc.objectFunctionDescriptor = nil;
+    desc.meshFunctionDescriptor = mesh_fn;
+    desc.maxTotalThreadsPerMeshThreadgroup = ucode::mesh_threads_per_threadgroup;
+
+    if (key.rasterization_enabled && has_ps && ps_copy.library != nil) {
+      MTL4LibraryFunctionDescriptor* ps_fn = [[MTL4LibraryFunctionDescriptor alloc] init];
+      ps_fn.library = ps_copy.library;
+      ps_fn.name = [NSString stringWithUTF8String:ps_copy.entry_point_name.c_str()];
+      desc.fragmentFunctionDescriptor = ps_fn;
+      desc.rasterizationEnabled = YES;
+    } else {
+      desc.fragmentFunctionDescriptor = nil;
+      desc.rasterizationEnabled = NO;
+    }
+
+    desc.rasterSampleCount = std::max<NSUInteger>(1U, key.sample_count);
+    desc.alphaToCoverageState = (key.alpha_to_coverage && key.rasterization_enabled)
+                                    ? MTL4AlphaToCoverageStateEnabled
+                                    : MTL4AlphaToCoverageStateDisabled;
+    desc.colorAttachmentMappingState = MTL4LogicalToPhysicalColorAttachmentMappingStateInherited;
+
+    if (key.rasterization_enabled) {
+      for (std::uint32_t i = 0U; i < 4U; ++i) {
+        if ((active_mask & (1U << i)) == 0U) {
+          continue;
+        }
+        MTL4RenderPipelineColorAttachmentDescriptor* att = desc.colorAttachments[i];
+        const ColorAttachmentBlendKey& cfg = key.attachments[i];
+        att.pixelFormat = MapXenosColorRenderTargetFormat(cfg.format);
+        const bool prog_blend = ((ps_copy.programmable_blend_rt_mask & (1U << i)) != 0U);
+        if (prog_blend) {
+          att.blendingState = MTL4BlendStateDisabled;
+          att.writeMask = MapWriteMask(cfg.write_mask);
+        } else {
+          att.blendingState = cfg.blend_enabled ? MTL4BlendStateEnabled : MTL4BlendStateDisabled;
+          att.sourceRGBBlendFactor = MapBlendFactor(cfg.src_rgb);
+          att.destinationRGBBlendFactor = MapBlendFactor(cfg.dst_rgb);
+          att.rgbBlendOperation = MapBlendOp(cfg.rgb_op);
+          att.sourceAlphaBlendFactor = MapBlendFactor(cfg.src_alpha);
+          att.destinationAlphaBlendFactor = MapBlendFactor(cfg.dst_alpha);
+          att.alphaBlendOperation = MapBlendOp(cfg.alpha_op);
+          att.writeMask = MapWriteMask(cfg.write_mask);
+        }
+      }
+    }
+
+    const std::uint64_t state_hash = ComputeDeterministicPipelineStateHash(key, false);
+    desc.label = [NSString stringWithFormat:@"Xello-GuestMeshPSO-VS%016llX-PS%016llX-S%016llX",
+                                            static_cast<unsigned long long>(key.vs_hash),
+                                            static_cast<unsigned long long>(key.ps_hash),
+                                            static_cast<unsigned long long>(state_hash)];
+
+    const bool used_lookup_archive = (active_task_options != nil);
+    NSError* pso_err = nil;
+    id<MTLRenderPipelineState> pso =
+        [active_compiler newRenderPipelineStateWithDescriptor:desc
+                                          compilerTaskOptions:active_task_options
+                                                        error:&pso_err];
+    const auto t1 = std::chrono::steady_clock::now();
+    result.cold_compile_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+    if (pso == nil) {
+      std::scoped_lock lock(impl_->mutex);
+      if (used_lookup_archive) {
+        ++impl_->archive_lookup_enabled_compiles;
+      }
+      ++impl_->compile_failures;
+      result.error_message =
+          (pso_err != nil && pso_err.localizedDescription != nil)
+              ? std::string([pso_err.localizedDescription UTF8String])
+              : std::string("MTL4Compiler failed to build guest mesh render pipeline");
+      XELLO_LOG_ERROR(xello::base::LogCategory::kGpu,
+                      "PipelineCache: guest mesh PSO failed (VS={:016X} PS={:016X}): {}",
+                      key.vs_hash, key.ps_hash, result.error_message);
+      return result;
+    }
+
+    std::scoped_lock lock(impl_->mutex);
+    if (used_lookup_archive) {
+      ++impl_->archive_lookup_enabled_compiles;
+    }
+    if (active_compiler == impl_->compiler) {
+      ++impl_->pipelines_harvested_in_serializer;
+    }
+    const auto [it, inserted] = impl_->guest_mesh_psos.try_emplace(key);
+    if (inserted) {
+      const std::uint64_t handle = impl_->RegisterPipelineHandleLocked(pso);
+      it->second = CachedPipelineEntry{
+          .handle = handle,
+          .pso = pso,
+      };
+      ++impl_->compiled_guest_mesh_psos;
+      PushLatencySample(impl_->cold_pso_compile_ms, impl_->cold_pso_compile_cursor,
+                        result.cold_compile_ms);
+    }
+    result.ok = true;
+    result.is_specialized = true;
+    result.pipeline_handle = it->second.handle;
+    return result;
+  }
+}
+
 void PipelineCache::WaitForPendingSpecializations() {
   if (impl_ && impl_->spec_group != nil) {
     dispatch_group_wait(impl_->spec_group, DISPATCH_TIME_FOREVER);
@@ -2551,6 +2930,7 @@ void PipelineCache::CloseTitleArchive(bool flush_before_close) {
     impl_->ps_blend_variants.clear();
     impl_->unspecialized_psos.clear();
     impl_->specialized_psos.clear();
+    impl_->guest_mesh_psos.clear();
     impl_->in_flight_specializations.clear();
     impl_->compute_memexport_psos.clear();
     impl_->handle_table.clear();
@@ -2760,6 +3140,7 @@ PipelineCacheStats PipelineCache::Stats() const noexcept {
     stats.specialized_psos = impl_->specialized_pso_count;
     stats.compiled_rov_psos = impl_->compiled_rov_psos;
     stats.compiled_compute_memexport_psos = impl_->compiled_compute_memexport_psos;
+    stats.compiled_guest_mesh_psos = impl_->compiled_guest_mesh_psos;
     stats.pending_specializations = impl_->pending_specializations.load(std::memory_order_acquire);
     stats.cache_hits = impl_->cache_hits;
     stats.compile_failures = impl_->compile_failures;
@@ -2788,6 +3169,7 @@ void PipelineCache::ResetStats() noexcept {
   impl_->specialized_pso_count = 0U;
   impl_->compiled_rov_psos = 0U;
   impl_->compiled_compute_memexport_psos = 0U;
+  impl_->compiled_guest_mesh_psos = 0U;
   impl_->cache_hits = 0U;
   impl_->compile_failures = 0U;
   impl_->library_compile_ms.clear();
@@ -2825,6 +3207,81 @@ id<MTLComputePipelineState> LookupComputePipelineStateObject(
     return nil;
   }
   return impl->compute_handle_table[idx];
+}
+
+ResolvedGuestFragmentFunction LookupGuestFragmentFunctionInternal(PipelineCache& cache,
+                                                                  std::uint64_t ps_hash,
+                                                                  bool param_gen_enable,
+                                                                  std::uint8_t param_gen_pos) {
+  ResolvedGuestFragmentFunction out{};
+  auto* impl = cache.impl();
+  if (impl == nullptr || !impl->initialized || ps_hash == 0U) {
+    return out;
+  }
+
+  id<MTL4Compiler> active_compiler = nil;
+  CompiledShaderEntry ps_copy{};
+  bool need_variant = false;
+  const PsVariantKey pv_key{
+      .ps_hash = ps_hash,
+      .packed_blend_modes = 0U,
+      .param_gen_enable = param_gen_enable,
+      .param_gen_pos = param_gen_enable ? param_gen_pos : static_cast<std::uint8_t>(0U),
+      .ps_point_sprite_coord_input = false,
+  };
+
+  {
+    std::scoped_lock lock(impl->mutex);
+    if (!impl->initialized || impl->compiler == nil) {
+      return out;
+    }
+    active_compiler = impl->compiler;
+    const auto it = impl->shaders.find(ps_hash);
+    if (it == impl->shaders.end() || it->second.library == nil) {
+      return out;
+    }
+    ps_copy = it->second;
+    if (param_gen_enable && !ps_copy.raw_dwords.empty()) {
+      if (const auto pv_it = impl->ps_blend_variants.find(pv_key);
+          pv_it != impl->ps_blend_variants.end() && pv_it->second.library != nil) {
+        ps_copy = pv_it->second;
+      } else {
+        need_variant = true;
+      }
+    }
+  }
+
+  if (need_variant) {
+    ucode::EmitOptions ps_opts{};
+    ps_opts.param_gen_enable = true;
+    ps_opts.param_gen_pos = param_gen_pos;
+    const ucode::CompiledShader rebuilt =
+        ucode::CompileUcodeToMsl4(ps_copy.raw_dwords, ucode::ShaderType::kPixel, ps_opts);
+    if (rebuilt.ok) {
+      @autoreleasepool {
+        MTL4LibraryDescriptor* lib_desc = [[MTL4LibraryDescriptor alloc] init];
+        lib_desc.source = [NSString stringWithUTF8String:rebuilt.msl_source.c_str()];
+        lib_desc.options = MakeMsl41CompileOptions();
+        lib_desc.name = [NSString stringWithFormat:@"Xello-PSTessVar-%016llX-P%u",
+                                                   static_cast<unsigned long long>(ps_hash),
+                                                   static_cast<unsigned>(param_gen_pos)];
+        NSError* err = nil;
+        id<MTLLibrary> lib = [active_compiler newLibraryWithDescriptor:lib_desc error:&err];
+        if (lib != nil) {
+          ps_copy.library = lib;
+          ps_copy.entry_point_name = rebuilt.entry_point_name;
+          std::scoped_lock lock(impl->mutex);
+          impl->ps_blend_variants.emplace(pv_key, ps_copy);
+        }
+      }
+    }
+  }
+
+  out.library = ps_copy.library;
+  out.entry_point_name = ps_copy.entry_point_name;
+  out.interpolator_mask = ps_copy.metadata.interpolator_mask;
+  out.valid = (out.library != nil && !out.entry_point_name.empty());
+  return out;
 }
 
 }  // namespace xello::gpu::metal4

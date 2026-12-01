@@ -139,6 +139,9 @@ struct XboxkrnlState {
   std::mutex video_mutex;
   std::uint32_t ring_buffer_base = 0U;
   std::uint32_t ring_buffer_log2_size = 0U;
+  bool ring_buffer_active = false;
+  std::uint32_t ring_buffer_phys_base = 0U;
+  std::uint64_t ring_buffer_size_bytes = 0U;
   std::uint32_t system_cmd_buffer_ptr = 0U;
   std::uint32_t system_cmd_buffer_gpu_id_addr = 0U;
   std::uint32_t vblank_callback_routine = 0U;

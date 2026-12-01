@@ -128,6 +128,14 @@ class RecordingCommandBackend final : public ICommandBackend {
     });
   }
 
+  void OnSwapSurface(const SwapSurfaceInfo& info) override {
+    {
+      std::scoped_lock lock(mutex_);
+      swap_surfaces_.push_back(info);
+    }
+    OnSwap(info.frontbuffer_ptr, info.width, info.height);
+  }
+
   void OnFlushPendingWork() override {
     flush_count_.fetch_add(1U, std::memory_order_acq_rel);
     std::function<void()> hook;
@@ -213,6 +221,10 @@ class RecordingCommandBackend final : public ICommandBackend {
     std::scoped_lock lock(mutex_);
     return swaps_;
   }
+  std::vector<SwapSurfaceInfo> SwapSurfaces() const {
+    std::scoped_lock lock(mutex_);
+    return swap_surfaces_;
+  }
   std::vector<std::uint32_t> Interrupts() const {
     std::scoped_lock lock(mutex_);
     return interrupts_;
@@ -239,6 +251,7 @@ class RecordingCommandBackend final : public ICommandBackend {
   std::vector<RecordedMemWrite> mem_writes_;
   std::vector<std::uint32_t> events_;
   std::vector<RecordedSwap> swaps_;
+  std::vector<SwapSurfaceInfo> swap_surfaces_;
   std::vector<std::uint32_t> interrupts_;
   std::vector<std::uint32_t> invalidates_;
   std::vector<VizQueryInfo> viz_queries_;
@@ -2140,6 +2153,343 @@ TEST_CASE("Track 4 hardening: CRIT-08 PM4 flush/timeout/DMA safety & HIGH-01 Reg
     CHECK(cp.ProcessRingBufferOnce() == 2U);
     CHECK(cp.read_pointer() == wptr);
     CHECK(mem.Read<std::uint32_t>(0xA0000000U | k_wb_phys) == wptr);
+  }
+}
+
+TEST_CASE("Sprint #2 D3D9 register fixes, defaults, and retail PM4 packet semantics",
+          "[gpu][common][pm4][sprint2]") {
+  SECTION("D3D9-GAP-03 & GAP-05/06: PA_SU_VTX_CNTL (0x2302) vs PA_SC_VIZ_QUERY (0x2293) & Reset") {
+    STATIC_CHECK(RegIndex(Register::kPaScVizQuery) == 0x2293U);
+    STATIC_CHECK(RegIndex(Register::kPaScLineCntl) == 0x2300U);
+    STATIC_CHECK(RegIndex(Register::kPaScAaConfig) == 0x2301U);
+    STATIC_CHECK(RegIndex(Register::kPaSuVtxCntl) == 0x2302U);
+    CHECK(RegisterName(RegIndex(Register::kPaScVizQuery)) == "PA_SC_VIZ_QUERY");
+    CHECK(RegisterName(RegIndex(Register::kPaSuVtxCntl)) == "PA_SU_VTX_CNTL");
+    CHECK(RegisterName(RegIndex(Register::kPaScLineCntl)) == "PA_SC_LINE_CNTL");
+    CHECK(ClassifyRegisterDirtyFlag(RegIndex(Register::kPaSuVtxCntl)) ==
+          RegisterDirtyFlag::kRasterizer);
+
+    RegisterFile regs;
+    // Reset() D3D9 power-on defaults.
+    CHECK(regs.Read(Register::kRbColorMask) == reset_rb_color_mask);
+    for (std::uint32_t rt = 0U; rt < 4U; ++rt) {
+      CHECK(regs.rb_color_mask().write_mask(rt) == 0xFU);
+    }
+    CHECK(regs.Read(Register::kPaClVteCntl) == reset_pa_cl_vte_cntl);
+    CHECK(regs.pa_cl_vte_cntl().vport_x_scale_ena());
+    CHECK(regs.pa_cl_vte_cntl().vport_x_offset_ena());
+    CHECK(regs.pa_cl_vte_cntl().vport_y_scale_ena());
+    CHECK(regs.pa_cl_vte_cntl().vport_y_offset_ena());
+    CHECK(regs.pa_cl_vte_cntl().vport_z_scale_ena());
+    CHECK(regs.pa_cl_vte_cntl().vport_z_offset_ena());
+    CHECK_FALSE(regs.pa_cl_vte_cntl().vtx_xy_fmt());
+    CHECK_FALSE(regs.pa_cl_vte_cntl().vtx_z_fmt());
+    CHECK(regs.pa_cl_vte_cntl().vtx_w0_fmt());
+    CHECK(regs.Read(Register::kPaClClipCntl) == reset_pa_cl_clip_cntl);
+    CHECK(regs.pa_cl_clip_cntl().dx_clip_space_def());
+    CHECK(regs.pa_cl_clip_cntl().depth_clip_enable());
+
+    // Explicit RB_COLOR_MASK == 0x0 must be preserved (Z-prepass / stencil-only pass).
+    regs.Write(Register::kRbColorMask, 0U);
+    CHECK(regs.rb_color_mask().write_mask(0U) == 0U);
+
+    // Non-collision between PA_SU_VTX_CNTL and PA_SC_VIZ_QUERY.
+    PaScVizQuery viz{};
+    viz.set_viz_query_ena(true);
+    viz.set_viz_query_id(19U);
+    viz.set_kill_pix_post_hi_z(true);
+    PaSuVtxCntl vtx_cntl{};
+    vtx_cntl.set_pix_center(true);
+    vtx_cntl.set_round_mode(2U);
+    vtx_cntl.set_quant_mode(5U);
+    regs.Write(Register::kPaScVizQuery, viz.raw);
+    regs.Write(Register::kPaSuVtxCntl, vtx_cntl.raw);
+    CHECK(regs.pa_sc_viz_query().viz_query_ena());
+    CHECK(regs.pa_sc_viz_query().viz_query_id() == 19U);
+    CHECK(regs.pa_sc_viz_query().kill_pix_post_hi_z());
+    CHECK(regs.pa_su_vtx_cntl().pix_center());
+    CHECK_FALSE(regs.pa_su_vtx_cntl().is_d3d_pixel_center());
+    CHECK(regs.pa_su_vtx_cntl().round_mode() == 2U);
+    CHECK(regs.pa_su_vtx_cntl().quant_mode() == 5U);
+
+    // Point size & clip control helpers.
+    PaSuPointSize pts{};
+    pts.set_width(8U * 16U);   // half-extent 8.0 px -> diameter 16.0 px
+    pts.set_height(4U * 16U);  // half-extent 4.0 px -> diameter 8.0 px
+    regs.Write(Register::kPaSuPointSize, pts.raw);
+    CHECK(regs.pa_su_point_size().width_px() == Catch::Approx(16.0F));
+    CHECK(regs.pa_su_point_size().height_px() == Catch::Approx(8.0F));
+
+    PaSuPointMinMax pmm{};
+    pmm.set_min_size(8U);         // 0.5 half-extent -> 1.0 px min diameter
+    pmm.set_max_size(32U * 16U);  // 32.0 half-extent -> 64.0 px max diameter
+    regs.Write(Register::kPaSuPointMinMax, pmm.raw);
+    CHECK(regs.pa_su_point_minmax().min_size_px() == Catch::Approx(1.0F));
+    CHECK(regs.pa_su_point_minmax().max_size_px() == Catch::Approx(64.0F));
+
+    PaClClipCntl clip{};
+    clip.set_clip_disable(true);
+    clip.set_boundary_edge_flag_ena(true);
+    clip.set_dis_clip_err_detect(true);
+    regs.Write(Register::kPaClClipCntl, clip.raw);
+    CHECK_FALSE(regs.pa_cl_clip_cntl().depth_clip_enable());
+    CHECK(regs.pa_cl_clip_cntl().boundary_edge_flag_ena());
+    CHECK(regs.pa_cl_clip_cntl().dis_clip_err_detect());
+  }
+
+  SECTION("D3D9-GAP-01: PM4_XE_SWAP 10-dword SQ_TEX fetch payload + NullGraphicsSystem") {
+    xello::memory::Memory mem;
+    REQUIRE(mem.Initialize());
+
+    constexpr std::uint32_t k_rb_phys = 0x00480000U;
+    constexpr std::uint32_t k_rb_addr = 0xA0000000U | k_rb_phys;
+    RecordingCommandBackend backend;
+    CommandProcessor cp(&mem, &backend);
+    REQUIRE(cp.InitializeRingBuffer(k_rb_addr, 6U));  // 128 dwords
+
+    const std::array<std::uint32_t, pm4_xe_swap_fetch_words> fetch_words{
+        0x80280002U,  // tiled=1, pitch=10 tiles (1280px), type=2
+        0x01E00086U,  // base=0x01E00000, endian=k8in32, format=k_8_8_8_8 (0x06)
+        (719U << 13U) | 1279U, 0x00000688U, 0x00000000U,
+        0x00000200U,  // 2D
+    };
+    const auto swap_pkt = Pm4MakeXeSwapPacket(0xA1E00000U, 1280U, 720U, fetch_words);
+    CHECK(swap_pkt.size() == pm4_xe_swap_packet_dwords);
+    CHECK(Pm4GetType3Opcode(swap_pkt[0]) == Pm4Opcode::kXeSwap);
+    CHECK(Pm4GetType3Count(swap_pkt[0]) == pm4_xe_swap_payload_dwords);
+    CHECK(swap_pkt[1] == pm4_xe_swap_magic);
+    CHECK(swap_pkt[15] == pm4_type2_nop_word);
+
+    const std::vector<std::uint32_t> stream(swap_pkt.begin(), swap_pkt.end());
+    const std::uint32_t wptr = WriteRingWords(mem, k_rb_addr, 128U, 0U, stream);
+    cp.UpdateWritePointer(wptr);
+    CHECK(cp.ProcessRingBufferOnce() == 6U);  // 1 PM4_XE_SWAP + 5 PM4_NOP
+
+    const auto surfaces = backend.SwapSurfaces();
+    REQUIRE(surfaces.size() == 1U);
+    CHECK(surfaces[0].frontbuffer_ptr == 0xA1E00000U);
+    CHECK(surfaces[0].width == 1280U);
+    CHECK(surfaces[0].height == 720U);
+    CHECK(surfaces[0].has_fetch);
+    CHECK(surfaces[0].fetch_words == fetch_words);
+
+    // NullGraphicsSystem::SwapSurface preserves full SwapSurfaceInfo and legacy LastSwapInfo.
+    NullGraphicsSystem null_gs(NullGraphicsConfig{.enable_vblank_thread = false});
+    REQUIRE(null_gs.Initialize(&mem));
+    const SwapEventInfo ev = null_gs.SwapSurface(surfaces[0]);
+    CHECK(ev.frontbuffer_ptr == 0xA1E00000U);
+    CHECK(ev.frontbuffer_width == 1280U);
+    CHECK(ev.frontbuffer_height == 720U);
+    CHECK(ev.swap_count == 1U);
+    CHECK(null_gs.LastSwapSurfaceInfo() == surfaces[0]);
+    null_gs.Shutdown();
+  }
+
+  SECTION("Retail PM4 fixes: kInterrupt=0x54, EVENT_WRITE_SHD counter, compact DRAW_INDX/2") {
+    STATIC_CHECK(static_cast<std::uint8_t>(Pm4Opcode::kInterrupt) == 0x54U);
+    STATIC_CHECK(static_cast<std::uint8_t>(Pm4Opcode::kEventWriteCfl) == 0x59U);
+    STATIC_CHECK(static_cast<std::uint8_t>(Pm4Opcode::kDrawIndxBin) == 0x34U);
+    STATIC_CHECK(static_cast<std::uint8_t>(Pm4Opcode::kDrawIndx2Bin) == 0x35U);
+
+    xello::memory::Memory mem;
+    REQUIRE(mem.Initialize());
+
+    constexpr std::uint32_t k_ib_phys = 0x00490000U;
+    constexpr std::uint32_t k_ib_addr = 0xA0000000U | k_ib_phys;
+    constexpr std::uint32_t k_shd_phys = 0x00492000U;
+    constexpr std::uint32_t k_shd_addr = 0xA0000000U | k_shd_phys;
+    mem.Write<std::uint32_t>(k_shd_addr, 0xDEADBEEFU);
+
+    RecordingCommandBackend backend;
+    CommandProcessor cp(&mem, &backend);
+
+    RbModeControl draw_mode{};
+    draw_mode.set_edram_mode(EdramMode::kColorDepth);
+
+    // Compact authentic Xenos 1-dword PM4_DRAW_INDX_2 (kAutoIndex, num_indices=3).
+    VgtDrawInitiator auto_1w{};
+    auto_1w.set_prim_type(PrimitiveType::kRectangleList);
+    auto_1w.set_source_select(IndexSource::kAutoIndex);
+    auto_1w.set_num_indices(3U);
+
+    // Authentic Xenos PM4_DRAW_INDX_2 inline immediate (num_indices=3, payload[1..3]=indices).
+    VgtDrawInitiator imm_compact{};
+    imm_compact.set_prim_type(PrimitiveType::kTriangleList);
+    imm_compact.set_source_select(IndexSource::kImmediate);
+    imm_compact.set_index_size(IndexFormat::kInt32);
+    imm_compact.set_num_indices(3U);
+
+    // Authentic Xenos 2-dword PM4_DRAW_INDX (kAutoIndex) & 4-dword PM4_DRAW_INDX (kDma).
+    VgtDrawInitiator auto_2w{};
+    auto_2w.set_prim_type(PrimitiveType::kQuadList);
+    auto_2w.set_source_select(IndexSource::kAutoIndex);
+    auto_2w.set_num_indices(8U);
+
+    VgtDrawInitiator dma_4w{};
+    dma_4w.set_prim_type(PrimitiveType::kTriangleList);
+    dma_4w.set_source_select(IndexSource::kDma);
+    dma_4w.set_index_size(IndexFormat::kInt16);
+    dma_4w.set_num_indices(12U);
+
+    const std::vector<std::uint32_t> cmds{
+        Pm4MakeType0Header(RegIndex(Register::kRbModeControl), 1U),
+        draw_mode.raw,
+        Pm4MakeType3Header(Pm4Opcode::kDrawIndx2, 1U),
+        auto_1w.raw,
+        Pm4MakeType3Header(Pm4Opcode::kDrawIndx2, 4U),
+        imm_compact.raw,
+        10U,
+        11U,
+        12U,
+        Pm4MakeType3Header(Pm4Opcode::kDrawIndx, 2U),
+        0U,
+        auto_2w.raw,
+        Pm4MakeType3Header(Pm4Opcode::kDrawIndx, 4U),
+        0U,
+        dma_4w.raw,
+        0xA0300000U,
+        (static_cast<std::uint32_t>(Endian::k8in16) << 30U) | 6U,
+        Pm4MakeType3Header(Pm4Opcode::kEventWriteCfl, 1U),
+        0x04U,
+        Pm4MakeType3Header(Pm4Opcode::kInterrupt, 1U),
+        0x00000002U,
+        // Retail PM4_EVENT_WRITE_SHD with bit 31 set: writes counter (1, then 2), NOT 0xDEADBEEF!
+        Pm4MakeType3Header(Pm4Opcode::kEventWriteShd, 3U),
+        0x80000003U,
+        k_shd_phys,
+        0xDEADBEEFU,
+        Pm4MakeType3Header(Pm4Opcode::kEventWriteShd, 3U),
+        0x80000003U,
+        k_shd_phys + 4U,
+        0xDEADBEEFU,
+    };
+
+    WriteBufferWords(mem, k_ib_addr, cmds);
+    REQUIRE(cp.ExecuteIndirectBuffer(k_ib_addr, static_cast<std::uint32_t>(cmds.size())));
+
+    const auto draws = backend.Draws();
+    REQUIRE(draws.size() == 4U);
+    CHECK(draws[0].primitive_type == PrimitiveType::kRectangleList);
+    CHECK(draws[0].index_count == 3U);
+    CHECK(draws[1].primitive_type == PrimitiveType::kTriangleList);
+    CHECK(draws[1].index_count == 3U);
+    CHECK(draws[1].inline_indices == std::vector<std::uint32_t>{10U, 11U, 12U});
+    CHECK(draws[2].primitive_type == PrimitiveType::kQuadList);
+    CHECK(draws[2].index_count == 8U);
+    CHECK(draws[3].primitive_type == PrimitiveType::kTriangleList);
+    CHECK(draws[3].index_count == 12U);
+    CHECK(draws[3].index_buffer_phys_addr == 0x00300000U);
+    CHECK(draws[3].index_buffer_size_words == 6U);
+    CHECK(draws[3].index_endian == Endian::k8in16);
+
+    REQUIRE(backend.Interrupts().size() == 1U);
+    CHECK(backend.Interrupts()[0] == 0x00000002U);
+    CHECK(mem.Read<std::uint32_t>(k_shd_addr) == 1U);
+    CHECK(mem.Read<std::uint32_t>(k_shd_addr + 4U) == 2U);
+    CHECK(cp.Stats().unknown_packets == 0U);
+  }
+
+  SECTION("Retail PM4 SCRATCH_REG0..7 writeback unblocks d3d9.lib PM4_WAIT_REG_MEM before VdSwap") {
+    STATIC_CHECK(RegIndex(Register::kScratchUmsk) == 0x01DCU);
+    STATIC_CHECK(RegIndex(Register::kScratchAddr) == 0x01DDU);
+    CHECK(RegisterName(RegIndex(Register::kScratchUmsk)) == "SCRATCH_UMSK");
+    CHECK(RegisterName(RegIndex(Register::kScratchAddr)) == "SCRATCH_ADDR");
+
+    xello::memory::Memory mem;
+    REQUIRE(mem.Initialize());
+
+    constexpr std::uint32_t k_ib_phys = 0x004A0000U;
+    constexpr std::uint32_t k_ib_addr = 0xA0000000U | k_ib_phys;
+    constexpr std::uint32_t k_scratch_phys = 0x00019000U;
+    constexpr std::uint32_t k_scratch_addr = 0xA0000000U | k_scratch_phys;
+    for (std::uint32_t i = 0U; i < 8U; ++i) {
+      mem.Write<std::uint32_t>(k_scratch_addr + (i * 4U), 0U);
+    }
+
+    RecordingCommandBackend backend;
+    CommandProcessor cp(&mem, &backend);
+    cp.SetWaitRegMemTimeoutMs(250U);
+
+    // Exact live retail d3d9.lib sequence: SCRATCH_UMSK=0x00020037 (mask bits 0,1,2,4,5; k8in32),
+    // SCRATCH_ADDR=0x00019000, SCRATCH_REG1=1 -> WAIT_REG_MEM(0x00019006 == 1),
+    // SCRATCH_REG0=4 -> WAIT_REG_MEM(0x00019002 == 4), masked-off SCRATCH_REG3 ignored,
+    // PM4_REG_RMW on SCRATCH_REG2 also writes back!
+    const std::vector<std::uint32_t> cmds{
+        Pm4MakeType0Header(RegIndex(Register::kScratchUmsk), 2U),
+        0x00020037U,
+        k_scratch_phys,
+        Pm4MakeType0Header(RegIndex(Register::kScratchReg1), 1U),
+        1U,
+        Pm4MakeType3Header(Pm4Opcode::kWaitRegMem, 5U),
+        (1U << 4U) | static_cast<std::uint32_t>(Pm4WaitCompareFunc::kEqual),
+        (k_scratch_phys + 4U) | static_cast<std::uint32_t>(Endian::k8in32),
+        1U,
+        0xFFFFFFFFU,
+        0x10U,
+        Pm4MakeType0Header(RegIndex(Register::kScratchReg0), 1U),
+        4U,
+        Pm4MakeType3Header(Pm4Opcode::kWaitRegMem, 5U),
+        (1U << 4U) | static_cast<std::uint32_t>(Pm4WaitCompareFunc::kEqual),
+        k_scratch_phys | static_cast<std::uint32_t>(Endian::k8in32),
+        4U,
+        0xFFFFFFFFU,
+        0x10U,
+        // Bit 3 is NOT set in 0x37 -> register updates, guest memory stays 0.
+        Pm4MakeType0Header(RegIndex(Register::kScratchReg3), 1U),
+        0xDEAD0003U,
+        // Bit 2 IS set in 0x37 -> PM4_REG_RMW writes back to k_scratch_phys + 8.
+        Pm4MakeType3Header(Pm4Opcode::kRegRmw, 3U),
+        RegIndex(Register::kScratchReg2),
+        0U,
+        0xCAFE0002U,
+    };
+
+    WriteBufferWords(mem, k_ib_addr, cmds);
+    const auto start = std::chrono::steady_clock::now();
+    REQUIRE(cp.ExecuteIndirectBuffer(k_ib_addr, static_cast<std::uint32_t>(cmds.size())));
+    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - start)
+                                .count();
+    // Must complete immediately without hitting the 250ms WAIT_REG_MEM watchdog!
+    CHECK(elapsed_ms < 200);
+    CHECK(mem.Read<std::uint32_t>(k_scratch_addr + 0U) == 4U);
+    CHECK(mem.Read<std::uint32_t>(k_scratch_addr + 4U) == 1U);
+    CHECK(mem.Read<std::uint32_t>(k_scratch_addr + 8U) == 0xCAFE0002U);
+    CHECK(mem.Read<std::uint32_t>(k_scratch_addr + 12U) == 0U);
+    CHECK(cp.register_file().Read(Register::kScratchReg3) == 0xDEAD0003U);
+
+    // Also verify guest Xenos MMIO write (via WriteRegister / register_file().Write) clears
+    // SCRATCH_REG0/1 and immediately wakes PM4_WAIT_REG_MEM waiting for == 0 (d3d9.lib post-IRQ!).
+    const std::vector<std::uint32_t> wait_clear_cmds{
+        Pm4MakeType3Header(Pm4Opcode::kWaitRegMem, 5U),
+        (1U << 4U) | static_cast<std::uint32_t>(Pm4WaitCompareFunc::kEqual),
+        k_scratch_phys | static_cast<std::uint32_t>(Endian::k8in32),
+        0U,
+        0xFFFFFFFFU,
+        0x10U,
+        Pm4MakeType3Header(Pm4Opcode::kWaitRegMem, 5U),
+        (1U << 4U) | static_cast<std::uint32_t>(Pm4WaitCompareFunc::kEqual),
+        (k_scratch_phys + 4U) | static_cast<std::uint32_t>(Endian::k8in32),
+        0U,
+        0xFFFFFFFFU,
+        0x10U,
+    };
+    WriteBufferWords(mem, k_ib_addr, wait_clear_cmds);
+    std::thread mmio_clearer([&]() {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      cp.WriteRegister(RegIndex(Register::kScratchReg0), 0U);
+      cp.register_file().Write(Register::kScratchReg1, 0U);
+    });
+    const auto wait_start = std::chrono::steady_clock::now();
+    REQUIRE(
+        cp.ExecuteIndirectBuffer(k_ib_addr, static_cast<std::uint32_t>(wait_clear_cmds.size())));
+    mmio_clearer.join();
+    const auto wait_elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     std::chrono::steady_clock::now() - wait_start)
+                                     .count();
+    CHECK(wait_elapsed_ms < 200);
+    CHECK(mem.Read<std::uint32_t>(k_scratch_addr + 0U) == 0U);
+    CHECK(mem.Read<std::uint32_t>(k_scratch_addr + 4U) == 0U);
   }
 }
 

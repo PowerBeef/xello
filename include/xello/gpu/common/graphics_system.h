@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -40,6 +41,23 @@ struct SwapEventInfo {
   std::uint64_t timestamp_ns = 0U;
 
   [[nodiscard]] constexpr bool operator==(const SwapEventInfo&) const noexcept = default;
+};
+
+// Number of dwords in the Xenos SQ_TEX frontbuffer texture fetch constant passed to VdSwap.
+inline constexpr std::uint32_t swap_fetch_constant_words = 6U;
+
+// Complete VdSwap frontbuffer description: guest frontbuffer pointer + dimensions and, when the
+// title supplied one (VdSwap arg 1 / PM4_XE_SWAP payload [4..9]), the raw host-order 6-dword
+// SQ_TEX texture fetch constant describing the resolved frontbuffer (base address, format,
+// tiling, endian, pitch, width/height) so presenters can untile it exactly like a texture.
+struct SwapSurfaceInfo {
+  std::uint32_t frontbuffer_ptr = 0U;
+  std::uint32_t width = 0U;
+  std::uint32_t height = 0U;
+  std::array<std::uint32_t, swap_fetch_constant_words> fetch_words = {};
+  bool has_fetch = false;
+
+  [[nodiscard]] constexpr bool operator==(const SwapSurfaceInfo&) const noexcept = default;
 };
 
 // Callback fired on VBlank or GPU interrupt events (matches VdSetGraphicsInterruptCallback).
@@ -89,7 +107,15 @@ class IGraphicsSystem {
     (void)height;
     return SwapEventInfo{};
   }
+  // Full-fidelity swap entry point carrying the optional SQ_TEX frontbuffer fetch constant.
+  // Defaults to the legacy Swap(ptr, w, h) so existing backends keep working unchanged.
+  virtual SwapEventInfo SwapSurface(const SwapSurfaceInfo& info) {
+    return Swap(info.frontbuffer_ptr, info.width, info.height);
+  }
   [[nodiscard]] virtual SwapEventInfo LastSwapInfo() const noexcept { return SwapEventInfo{}; }
+  [[nodiscard]] virtual SwapSurfaceInfo LastSwapSurfaceInfo() const noexcept {
+    return SwapSurfaceInfo{};
+  }
 
   [[nodiscard]] virtual DisplayMode GetCurrentDisplayMode() const noexcept { return DisplayMode{}; }
   virtual void SetDisplayMode(const DisplayMode& mode) { (void)mode; }
@@ -130,7 +156,9 @@ class NullGraphicsSystem final : public IGraphicsSystem {
 
   SwapEventInfo Swap(std::uint32_t frontbuffer_ptr, std::uint32_t width,
                      std::uint32_t height) override;
+  SwapEventInfo SwapSurface(const SwapSurfaceInfo& info) override;
   [[nodiscard]] SwapEventInfo LastSwapInfo() const noexcept override;
+  [[nodiscard]] SwapSurfaceInfo LastSwapSurfaceInfo() const noexcept override;
 
   [[nodiscard]] DisplayMode GetCurrentDisplayMode() const noexcept override;
   void SetDisplayMode(const DisplayMode& mode) override;
@@ -172,6 +200,7 @@ class NullGraphicsSystem final : public IGraphicsSystem {
   std::atomic<std::uint32_t> read_pointer_{0U};
   DisplayMode display_mode_{};
   SwapEventInfo last_swap_info_{};
+  SwapSurfaceInfo last_swap_surface_{};
   std::atomic<std::uint64_t> swap_count_{0U};
   std::atomic<std::uint64_t> vblank_count_{0U};
 

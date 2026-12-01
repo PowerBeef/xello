@@ -8,6 +8,7 @@
 #include "xello/base/logging.h"
 #include "xello/cpu/a64/a64_backend.h"
 #include "xello/cpu/hir/hir_builder.h"
+#include "xello/cpu/ppc/ppc_cfg.h"
 #include "xello/cpu/ppc/ppc_frontend.h"
 #include "xello/kernel/xboxkrnl.h"
 #include "xello/kernel/xmutant.h"
@@ -19,6 +20,8 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <format>
+#include <string>
 #include <unistd.h>
 #include <utility>
 
@@ -368,20 +371,73 @@ void* KernelState::ResolveAndCompileGuestFunction(std::uint32_t guest_addr) {
     end_addr = guest_addr + scan_span;
   }
 
-  cpu::hir::HIRBuilder builder;
+  cpu::hir::HIRBuilder initial_builder;
   cpu::ppc::PpcFrontendOptions opts{};
   opts.optimize = true;
   opts.validate_hir = false;
-  const cpu::ppc::PpcTranslateResult trans =
-      cpu::ppc::PpcFrontend::TranslateFunction(*memory_, guest_addr, end_addr, builder, opts);
+  cpu::ppc::PpcTranslateResult trans = cpu::ppc::PpcFrontend::TranslateFunction(
+      *memory_, guest_addr, end_addr, initial_builder, opts);
+
+  std::optional<cpu::hir::HIRBuilder> retry_builder;
+  // Xbox 360 MSVC 16-byte-aligned .pdata function ranges frequently place 1-3 words of 0x00000000
+  // padding immediately after a noreturn call (bl/bctrl) or trap (tw/twi/td/tdi). When translation
+  // fails solely on 0x00000000 words preceded by a call/trap/branch instruction, trim `end_addr`
+  // to the earliest dead padding PC and retry cleanly (still failing when ordinary code falls off
+  // into zeroed RAM or enters at 0x00000000).
+  if (!trans.ok && !trans.unimplemented_opcodes.empty() &&
+      std::ranges::all_of(trans.unimplemented_opcodes, [](std::uint32_t w) { return w == 0U; })) {
+    const cpu::ppc::PpcFunctionCfg cfg =
+        cpu::ppc::ScanFunction(*memory_, guest_addr, end_addr, opts.scan_options);
+    std::uint32_t min_zero_pc = end_addr;
+    for (const auto& unk : cfg.unknown_opcodes) {
+      if (unk.raw == 0U && unk.pc < min_zero_pc) {
+        min_zero_pc = unk.pc;
+      }
+    }
+    const auto is_dead_pad_predecessor = [](std::uint32_t word) noexcept -> bool {
+      const std::uint32_t op = word >> 26U;
+      // Direct call/branch (`b`/`bl`, op 18), conditional branch (op 16), `blr`/`bctr`/`bctrl`
+      // (op 19), or trap (`twi` op 3, `tdi` op 2, `tw`/`td` op 31 xo 4/68).
+      if (op == 18U || op == 16U || op == 19U || op == 2U || op == 3U) {
+        return true;
+      }
+      if (op == 31U) {
+        const std::uint32_t xo = (word >> 1U) & 0x3FFU;
+        return xo == 4U || xo == 68U;
+      }
+      return false;
+    };
+    if (min_zero_pc > guest_addr && min_zero_pc < end_addr &&
+        memory_->shadow_page_table().LoadAddress(min_zero_pc - 4U).IsAllocated() &&
+        is_dead_pad_predecessor(memory_->Read<std::uint32_t>(min_zero_pc - 4U))) {
+      retry_builder.emplace();
+      cpu::ppc::PpcTranslateResult retry = cpu::ppc::PpcFrontend::TranslateFunction(
+          *memory_, guest_addr, min_zero_pc, *retry_builder, opts);
+      if (retry.ok) {
+        trans = std::move(retry);
+      } else {
+        retry_builder.reset();
+      }
+    }
+  }
+
   if (!trans.ok) {
-    XELLO_LOG_WARN(base::LogCategory::kKernel, "Lazy PPC translate failed at 0x{:08X}: {}",
-                   guest_addr, trans.error);
+    // Surface the exact raw instruction words so retail bring-up logs pinpoint the missing
+    // Xenon opcode(s) without a separate ppc-scan pass.
+    std::string raw_words;
+    const std::size_t shown = std::min<std::size_t>(trans.unimplemented_opcodes.size(), 8U);
+    for (std::size_t i = 0U; i < shown; ++i) {
+      raw_words += std::format("{}0x{:08X}", (i == 0U) ? "" : ",", trans.unimplemented_opcodes[i]);
+    }
+    XELLO_LOG_WARN(base::LogCategory::kKernel, "Lazy PPC translate failed at 0x{:08X}: {} [{}]",
+                   guest_addr, trans.error, raw_words);
     return nullptr;
   }
 
+  cpu::hir::HIRModule& hir_module =
+      retry_builder.has_value() ? retry_builder->Module() : initial_builder.Module();
   const cpu::a64::A64CompileResult compiled =
-      a64_backend_->CompileHIR(builder.Module(), guest_addr, module_name);
+      a64_backend_->CompileHIR(hir_module, guest_addr, module_name);
   if (!compiled.ok) {
     XELLO_LOG_WARN(base::LogCategory::kKernel, "Lazy A64 compile failed at 0x{:08X}: {}",
                    guest_addr, compiled.error);

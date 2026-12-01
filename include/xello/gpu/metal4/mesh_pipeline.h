@@ -97,6 +97,13 @@ struct MeshPipelineTargetDesc {
   ColorRenderTargetFormat color_format = ColorRenderTargetFormat::k_8_8_8_8;
   std::uint8_t sample_count = 1U;
   bool output_uv_as_color = false;
+  std::uint8_t write_mask = 0xFU;
+  bool alpha_to_coverage = false;
+  // Optional guest-translated fragment shader (non-owning bridged id<MTLLibrary>, entry point,
+  // and unique PS hash) for D3D9-GAP-07 tessellation draws with active guest PS.
+  std::uint64_t guest_ps_hash = 0U;
+  void* guest_ps_library = nullptr;
+  const char* guest_ps_entry_name = nullptr;
 
   [[nodiscard]] constexpr bool operator==(const MeshPipelineTargetDesc&) const noexcept = default;
 };

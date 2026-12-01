@@ -94,6 +94,8 @@ struct CachedTextureEntry {
   TextureCacheKey key{};
   TextureMipLayout layout{};
   id<MTLTexture> texture = nil;
+  id<MTLTexture> swizzled_view = nil;
+  std::uint32_t swizzled_view_word = 0xFFFFFFFFU;
   MTLPixelFormat host_format = MTLPixelFormatRGBA8Unorm;
   MTLTextureType host_type = MTLTextureType2D;
   std::uint32_t persistent_view_slot = 0U;
@@ -679,6 +681,9 @@ struct TextureCache::Impl {
       }
 
       const std::uint64_t retire_fence = candidate->second.last_used_fence;
+      if (candidate->second.swizzled_view != nil) {
+        context->impl()->RetireAllocation(candidate->second.swizzled_view, retire_fence);
+      }
       if (candidate->second.texture != nil) {
         context->impl()->RetireAllocation(candidate->second.texture, retire_fence);
       }
@@ -1231,6 +1236,9 @@ void TextureCache::Shutdown() {
       impl_->context->WaitForIdle(5000U);
       for (auto& [key, entry] : impl_->textures) {
         (void)key;
+        if (entry.swizzled_view != nil) {
+          impl_->context->impl()->RetireAllocation(entry.swizzled_view, entry.last_used_fence);
+        }
         if (entry.texture != nil) {
           impl_->context->impl()->RetireAllocation(entry.texture, entry.last_used_fence);
         }
@@ -1388,6 +1396,9 @@ void TextureCache::ClearAll() {
   impl_->context->WaitForIdle(5000U);
   for (auto& [key, entry] : impl_->textures) {
     (void)key;
+    if (entry.swizzled_view != nil) {
+      impl_->context->impl()->RetireAllocation(entry.swizzled_view, entry.last_used_fence);
+    }
     if (entry.texture != nil) {
       impl_->context->impl()->RetireAllocation(entry.texture, entry.last_used_fence);
     }
@@ -1494,6 +1505,108 @@ BoundTextureHandle ResolveTextureBindingInternal(TextureCache& cache,
   entry->last_used_seq = ++impl->lru_seq;
   entry->last_used_fence =
       (current_fence != 0U) ? current_fence : (impl->context->LastSubmittedFenceValue() + 1U);
+  return out;
+}
+
+ResolvedFrontbufferTexture ResolveFrontbufferTextureInternal(TextureCache& cache,
+                                                             const TextureFetchConstant& tfc,
+                                                             id<MTL4CommandBuffer> command_buffer,
+                                                             Metal4BarrierTracker* barrier_tracker,
+                                                             std::uint64_t current_fence) {
+  ResolvedFrontbufferTexture out{};
+  auto* impl = cache.impl();
+  if (impl == nullptr || !impl->initialized || impl->context == nullptr || command_buffer == nil) {
+    return out;
+  }
+
+  TextureCacheKey key = BuildCacheKey(tfc);
+  key.dimension = TextureDimension::k2D;
+  key.depth = 1U;
+  key.mip_levels = 1U;
+
+  const std::uint32_t swizzle_word = tfc.swizzle();
+  auto it = impl->textures.find(key);
+  bool need_upload = false;
+  bool crc_skipped = false;
+  CachedTextureEntry* entry = nullptr;
+
+  if (it != impl->textures.end()) {
+    entry = &it->second;
+    ++impl->stats.cache_hits;
+    need_upload = impl->ValidateEntryNeedsUpload(*entry, &crc_skipped);
+    if (need_upload) {
+      ++impl->stats.dirty_reuploads;
+    }
+  } else {
+    ++impl->stats.cache_misses;
+    entry = impl->CreateCachedEntry(key, swizzle_word, 0.0F);
+    if (entry == nullptr) {
+      return out;
+    }
+    need_upload = true;
+  }
+
+  if (need_upload) {
+    id<MTL4ComputeCommandEncoder> comp_enc = [command_buffer computeCommandEncoder];
+    if (comp_enc == nil) {
+      return out;
+    }
+    comp_enc.label = @"Xello-Frontbuffer-Untile";
+    if (barrier_tracker != nullptr) {
+      barrier_tracker->BeginEncoder(EncoderDomain::kCompute);
+    }
+    const bool ok = impl->EncodeUploadEntry(*entry, comp_enc, barrier_tracker);
+    [comp_enc endEncoding];
+    if (barrier_tracker != nullptr) {
+      barrier_tracker->EndEncoder();
+    }
+    if (!ok) {
+      return out;
+    }
+  }
+
+  id<MTLTexture> resolved_tex = entry->texture;
+  const TextureFormatInfo& fmt_info = GetTextureFormatInfo(key.format);
+  const MTLTextureSwizzleChannels swz = ComposeMtlSwizzle(fmt_info.default_swizzle, swizzle_word);
+  const bool is_identity_swizzle =
+      (swz.red == MTLTextureSwizzleRed && swz.green == MTLTextureSwizzleGreen &&
+       swz.blue == MTLTextureSwizzleBlue && swz.alpha == MTLTextureSwizzleAlpha);
+  if (!is_identity_swizzle && entry->texture != nil) {
+    if (entry->swizzled_view != nil && entry->swizzled_view_word == swizzle_word) {
+      resolved_tex = entry->swizzled_view;
+    } else {
+      @autoreleasepool {
+        id<MTLTexture> view = [entry->texture newTextureViewWithPixelFormat:entry->host_format
+                                                                textureType:MTLTextureType2D
+                                                                     levels:NSMakeRange(0, 1)
+                                                                     slices:NSMakeRange(0, 1)
+                                                                    swizzle:swz];
+        if (view != nil) {
+          view.label = @"Xello-Frontbuffer-SwizzleView";
+          impl->context->impl()->AddResidentAllocation(view);
+          if (entry->swizzled_view != nil) {
+            impl->context->impl()->RetireAllocation(entry->swizzled_view, entry->last_used_fence);
+          }
+          entry->swizzled_view = view;
+          entry->swizzled_view_word = swizzle_word;
+          resolved_tex = view;
+        }
+      }
+    }
+  }
+
+  entry->last_used_seq = ++impl->lru_seq;
+  entry->last_used_fence =
+      (current_fence != 0U) ? current_fence : (impl->context->LastSubmittedFenceValue() + 1U);
+
+  out.texture = resolved_tex;
+  out.width = entry->key.width;
+  out.height = entry->key.height;
+  out.is_hdr = (key.format == TextureFormat::k_2_10_10_10_FLOAT_EDRAM ||
+                key.format == TextureFormat::k_16_16_16_16_FLOAT ||
+                key.format == TextureFormat::k_16_16_16_16_EXPAND ||
+                key.format == TextureFormat::k_32_32_32_32_FLOAT);
+  out.valid = (resolved_tex != nil);
   return out;
 }
 

@@ -23,6 +23,16 @@ namespace {
 constexpr std::uint32_t wait_poll_sleep_us = 100U;
 constexpr std::uint32_t wait_spin_iterations = 32U;
 
+thread_local bool g_in_cp_pm4_reg_write = false;
+
+struct ScopedCpPm4RegWrite {
+  bool prev = false;
+  ScopedCpPm4RegWrite() noexcept : prev(g_in_cp_pm4_reg_write) { g_in_cp_pm4_reg_write = true; }
+  ~ScopedCpPm4RegWrite() noexcept { g_in_cp_pm4_reg_write = prev; }
+  ScopedCpPm4RegWrite(const ScopedCpPm4RegWrite&) = delete;
+  ScopedCpPm4RegWrite& operator=(const ScopedCpPm4RegWrite&) = delete;
+};
+
 [[nodiscard]] constexpr Endian ResolveConditionEndian(std::uint32_t addr_word) noexcept {
   const std::uint32_t raw_endian = addr_word & 0x3U;
   return (raw_endian != 0U) ? static_cast<Endian>(raw_endian) : Endian::k8in32;
@@ -79,6 +89,20 @@ CommandProcessor::CommandProcessor(xello::memory::Memory* memory, ICommandBacken
     : memory_(memory), backend_(backend) {
   packet_scratch_.reserve(256U);
   shader_scratch_.reserve(512U);
+  constexpr std::uint32_t k_scratch_base = RegIndex(Register::kScratchReg0);
+  for (std::uint32_t i = 0U; i < 8U; ++i) {
+    register_file_.SetWriteHook(
+        k_scratch_base + i,
+        [this](std::uint32_t reg_index, std::uint32_t /*old_value*/, std::uint32_t new_value) {
+          if (!g_in_cp_pm4_reg_write) {
+            MaybeWriteBackScratchRegister(reg_index, new_value, /*notify_backend=*/false);
+          }
+        });
+  }
+}
+
+void CommandProcessor::WriteRegister(std::uint32_t reg_index, std::uint32_t value) {
+  register_file_.Write(reg_index, value);
 }
 
 CommandProcessor::~CommandProcessor() {
@@ -147,6 +171,7 @@ bool CommandProcessor::InitializeRingBuffer(std::uint32_t rb_base, std::uint32_t
   predication_skip_ = false;
   active_viz_query_id_ = 0U;
   viz_query_active_ = false;
+  event_write_shd_counter_ = 0U;
 
   register_file_.Write(Register::kCpRbBase, phys_base);
   register_file_.Write(Register::kCpRbCntl, rb_log2_size);
@@ -289,6 +314,7 @@ void CommandProcessor::Reset() noexcept {
   predication_skip_ = false;
   active_viz_query_id_ = 0U;
   viz_query_active_ = false;
+  event_write_shd_counter_ = 0U;
   ResetStats();
   idle_cv_.notify_all();
 }
@@ -384,6 +410,37 @@ void CommandProcessor::WriteBackReadPointer(std::uint32_t rptr) noexcept {
     (void)WritePhysicalWord(resolved_addr, rptr, Endian::k8in32);
   } else {
     memory_->Write<std::uint32_t>(resolved_addr, rptr);
+  }
+}
+
+void CommandProcessor::MaybeWriteBackScratchRegister(std::uint32_t reg_index, std::uint32_t value,
+                                                     bool notify_backend) noexcept {
+  constexpr std::uint32_t k_scratch_base = RegIndex(Register::kScratchReg0);
+  if (reg_index < k_scratch_base || reg_index >= k_scratch_base + 8U) {
+    return;
+  }
+  const std::uint32_t idx = reg_index - k_scratch_base;
+  const std::uint32_t umsk = register_file_.Read(Register::kScratchUmsk);
+  if ((umsk & (1U << idx)) == 0U) {
+    return;
+  }
+  const std::uint32_t scratch_addr_raw = register_file_.Read(Register::kScratchAddr);
+  if (scratch_addr_raw == 0U) {
+    return;
+  }
+  std::uint32_t phys_base = 0U;
+  if (!NormalizePhysicalAddress(scratch_addr_raw & ~0x3U, &phys_base)) {
+    return;
+  }
+  const auto endian = static_cast<Endian>((umsk >> 16U) & 0x3U);
+  const std::uint32_t target_phys = phys_base + (idx * 4U);
+  if (notify_backend) {
+    if (ICommandBackend* backend = backend_.load(std::memory_order_acquire); backend != nullptr) {
+      backend->OnMemoryWrite(target_phys, value, false, endian);
+    }
+  }
+  if (WritePhysicalWord(target_phys, value, endian)) {
+    ring_cv_.notify_all();
   }
 }
 
@@ -565,7 +622,8 @@ bool CommandProcessor::ExecuteIndirectBufferInternal(std::uint32_t ib_addr,
     ++stats_.indirect_buffers_executed;
   }
 
-  std::vector<std::uint32_t> words(ib_size_words);
+  std::vector<std::uint32_t>& words = ib_scratch_[depth];
+  words.resize(ib_size_words);
   for (std::uint32_t i = 0U; i < ib_size_words; ++i) {
     (void)ReadPhysicalWord(phys_base + (i * 4U), Endian::k8in32, &words[i]);
   }
@@ -645,7 +703,18 @@ void CommandProcessor::ExecutePacketType0(std::uint32_t header,
                                           std::span<const std::uint32_t> payload) {
   const std::uint32_t base_index = Pm4GetType0BaseIndex(header);
   const bool one_reg_write = Pm4GetType0OneRegWrite(header);
-  register_file_.WriteRange(base_index, payload, one_reg_write);
+  {
+    const ScopedCpPm4RegWrite guard;
+    register_file_.WriteRange(base_index, payload, one_reg_write);
+  }
+  for (std::size_t i = 0U; i < payload.size(); ++i) {
+    const std::uint32_t target =
+        one_reg_write ? base_index : (base_index + static_cast<std::uint32_t>(i));
+    if (target >= register_file_size) {
+      break;
+    }
+    MaybeWriteBackScratchRegister(target, payload[i], /*notify_backend=*/true);
+  }
 }
 
 std::uint32_t CommandProcessor::ExecutePacketType3(std::uint32_t header,
@@ -772,6 +841,7 @@ std::uint32_t CommandProcessor::ExecutePacketType3(std::uint32_t header,
     }
 
     case Pm4Opcode::kEventWrite:
+    case Pm4Opcode::kEventWriteCfl:
       ExecuteEventWrite(payload);
       break;
 
@@ -1059,7 +1129,18 @@ void CommandProcessor::ExecuteSetConstant2(std::span<const std::uint32_t> payloa
     return;
   }
   const std::uint32_t base_reg = payload[0] & 0xFFFFU;
-  register_file_.WriteRange(base_reg, payload.subspan(1U), false);
+  const auto values = payload.subspan(1U);
+  {
+    const ScopedCpPm4RegWrite guard;
+    register_file_.WriteRange(base_reg, values, false);
+  }
+  for (std::size_t i = 0U; i < values.size(); ++i) {
+    const std::uint32_t target = base_reg + static_cast<std::uint32_t>(i);
+    if (target >= register_file_size) {
+      break;
+    }
+    MaybeWriteBackScratchRegister(target, values[i], /*notify_backend=*/true);
+  }
 }
 
 void CommandProcessor::ExecuteLoadAluConstant(std::span<const std::uint32_t> payload) {
@@ -1106,7 +1187,11 @@ void CommandProcessor::ExecuteRegRmw(std::span<const std::uint32_t> payload) {
   } else {
     new_val |= or_val;
   }
-  register_file_.Write(reg_index, new_val);
+  {
+    const ScopedCpPm4RegWrite guard;
+    register_file_.Write(reg_index, new_val);
+  }
+  MaybeWriteBackScratchRegister(reg_index, new_val, /*notify_backend=*/true);
 }
 
 void CommandProcessor::ExecuteCondWrite(std::span<const std::uint32_t> payload) {
@@ -1152,7 +1237,12 @@ void CommandProcessor::ExecuteCondWrite(std::span<const std::uint32_t> payload) 
       (void)WritePhysicalWord(phys_addr, write_data, endian);
     }
   } else {
-    register_file_.Write(payload[4] & 0xFFFFU, write_data);
+    const std::uint32_t reg_index = payload[4] & 0xFFFFU;
+    {
+      const ScopedCpPm4RegWrite guard;
+      register_file_.Write(reg_index, write_data);
+    }
+    MaybeWriteBackScratchRegister(reg_index, write_data, /*notify_backend=*/true);
   }
 }
 
@@ -1277,8 +1367,18 @@ void CommandProcessor::ExecuteEventWriteShd(std::span<const std::uint32_t> paylo
     return;
   }
   const std::uint32_t event_type = payload[0] & 0x3FU;
-  const auto endian = static_cast<Endian>(payload[1] & 0x3U);
-  const std::uint32_t value = payload[2];
+  // Bit 31 (write_counter): Xenos writes a monotonic non-zero GPU completion counter instead of
+  // payload[2] (retail d3d9.lib places 0xDEADBEEF in payload[2] as a stale-write sentinel).
+  const bool write_counter = ((payload[0] >> 31U) & 0x1U) != 0U;
+  const Endian endian = ResolveConditionEndian(payload[1]);
+  std::uint32_t value = payload[2];
+  if (write_counter) {
+    ++event_write_shd_counter_;
+    if (event_write_shd_counter_ == 0U) {
+      event_write_shd_counter_ = 1U;
+    }
+    value = event_write_shd_counter_;
+  }
 
   ICommandBackend* backend = backend_.load(std::memory_order_acquire);
   if (backend != nullptr) {
@@ -1453,85 +1553,137 @@ void CommandProcessor::ExecuteImLoadImmediate(std::span<const std::uint32_t> pay
 }
 
 void CommandProcessor::ExecuteDrawIndx(std::span<const std::uint32_t> payload) {
-  if (payload.size() < 3U) {
+  if (payload.size() < 2U) {
     return;
   }
   const std::uint32_t viz_query_info = payload[0];
   const std::uint32_t initiator_raw = payload[1];
-  const std::uint32_t index_count = payload[2];
+  const VgtDrawInitiator initiator{.raw = initiator_raw};
+
+  // Authentic Xenos PM4_DRAW_INDX packs the 16-bit index count into VGT_DRAW_INITIATOR[31:16]
+  // (2 dwords for kAutoIndex, 4 dwords for kDma [viz, init, base, size]); 3/5-dword packets carry
+  // an explicit 32-bit index_count at payload[2]. Ignore degenerate 2-word zero packets.
+  if (payload.size() == 2U && initiator.prim_type() == PrimitiveType::kNone &&
+      initiator.num_indices() == 0U) {
+    return;
+  }
 
   register_file_.Write(Register::kVgtDrawInitiator, initiator_raw);
-  const VgtDrawInitiator initiator{.raw = initiator_raw};
 
   DrawCallInfo info{};
   info.primitive_type = initiator.prim_type();
   info.major_mode = initiator.major_mode();
   info.index_source = initiator.source_select();
   info.index_format = initiator.index_size();
-  info.index_count = index_count;
   info.base_vertex = register_file_.vgt_indx_offset();
   info.min_vertex_index = register_file_.vgt_min_vtx_indx();
   info.max_vertex_index = register_file_.vgt_max_vtx_indx();
   info.viz_query_info = viz_query_info;
 
-  if (initiator.source_select() == IndexSource::kDma && payload.size() >= 5U) {
-    std::uint32_t phys_addr = 0U;
-    if (!NormalizePhysicalAddress(payload[3], &phys_addr)) {
-      XELLO_LOG_WARN(xello::base::LogCategory::kGpu,
-                     "CommandProcessor: PM4_DRAW_INDX invalid DMA index buffer address 0x{:08X}",
-                     payload[3]);
-      return;
+  if (payload.size() == 2U) {
+    info.index_count = initiator.num_indices();
+  } else if (initiator.source_select() == IndexSource::kDma) {
+    const std::size_t dma_idx = (payload.size() >= 5U) ? 3U : 2U;
+    if (payload.size() == 4U) {
+      info.index_count =
+          (initiator.num_indices() != 0U) ? initiator.num_indices() : (payload[3] & 0x00FFFFFFU);
+    } else {
+      info.index_count = (payload[2] != 0U) ? payload[2] : initiator.num_indices();
     }
-    info.index_buffer_phys_addr = phys_addr;
-    info.index_buffer_size_words = payload[4] & 0x00FFFFFFU;
-    info.index_endian = static_cast<Endian>((payload[4] >> 30U) & 0x3U);
+    if (payload.size() >= 4U) {
+      std::uint32_t phys_addr = 0U;
+      if (!NormalizePhysicalAddress(payload[dma_idx], &phys_addr)) {
+        XELLO_LOG_WARN(xello::base::LogCategory::kGpu,
+                       "CommandProcessor: PM4_DRAW_INDX invalid DMA index buffer address 0x{:08X}",
+                       payload[dma_idx]);
+        return;
+      }
+      info.index_buffer_phys_addr = phys_addr;
+      info.index_buffer_size_words = payload[dma_idx + 1U] & 0x00FFFFFFU;
+      info.index_endian = static_cast<Endian>((payload[dma_idx + 1U] >> 30U) & 0x3U);
+    }
+  } else if (initiator.source_select() == IndexSource::kImmediate) {
+    if (initiator.num_indices() != 0U) {
+      info.index_count = initiator.num_indices();
+      info.inline_indices = payload.subspan(2U);
+    } else {
+      info.index_count = payload[2];
+      if (payload.size() > 3U) {
+        info.inline_indices = payload.subspan(3U);
+      }
+    }
+  } else {
+    info.index_count = (payload[2] != 0U) ? payload[2] : initiator.num_indices();
   }
 
   DispatchDrawOrResolve(info);
 }
 
 void CommandProcessor::ExecuteDrawIndx2(std::span<const std::uint32_t> payload) {
-  if (payload.size() < 2U) {
+  if (payload.empty()) {
     return;
   }
   const std::uint32_t initiator_raw = payload[0];
-  const std::uint32_t index_count = payload[1];
+  const VgtDrawInitiator initiator{.raw = initiator_raw};
+
+  // Authentic Xenos PM4_DRAW_INDX_2 emits 1 dword [initiator] for kAutoIndex / resolves and
+  // [initiator, inline_indices...] for kImmediate with num_indices in bits[31:16]. Legacy 2+
+  // dword synthetic packets set initiator.num_indices() == 0 and pass index_count in payload[1].
+  if (payload.size() == 1U && initiator.prim_type() == PrimitiveType::kNone &&
+      initiator.num_indices() == 0U) {
+    return;
+  }
 
   register_file_.Write(Register::kVgtDrawInitiator, initiator_raw);
-  const VgtDrawInitiator initiator{.raw = initiator_raw};
 
   DrawCallInfo info{};
   info.primitive_type = initiator.prim_type();
   info.major_mode = initiator.major_mode();
   info.index_source = initiator.source_select();
   info.index_format = initiator.index_size();
-  info.index_count = index_count;
   info.base_vertex = register_file_.vgt_indx_offset();
   info.min_vertex_index = register_file_.vgt_min_vtx_indx();
   info.max_vertex_index = register_file_.vgt_max_vtx_indx();
 
-  if (payload.size() > 2U) {
-    info.inline_indices = payload.subspan(2U);
+  if (payload.size() == 1U) {
+    info.index_count = initiator.num_indices();
+  } else if (initiator.num_indices() != 0U) {
+    info.index_count = initiator.num_indices();
+    if (initiator.source_select() == IndexSource::kImmediate) {
+      info.inline_indices = payload.subspan(1U);
+    }
+  } else {
+    info.index_count = payload[1];
+    if (payload.size() > 2U) {
+      info.inline_indices = payload.subspan(2U);
+    }
   }
 
   DispatchDrawOrResolve(info);
 }
 
 void CommandProcessor::ExecuteXeSwap(std::span<const std::uint32_t> payload) {
-  std::uint32_t frontbuffer_ptr = 0U;
-  std::uint32_t width = 0U;
-  std::uint32_t height = 0U;
+  SwapSurfaceInfo surface{};
 
-  if (payload.size() >= 4U && payload[0] == pm4_xe_swap_magic) {
-    frontbuffer_ptr = payload[1];
-    width = payload[2];
-    height = payload[3];
+  if (payload.size() >= pm4_xe_swap_payload_dwords && payload[0] == pm4_xe_swap_magic) {
+    // Canonical VdSwap packet: 'SWAP', frontbuffer, width, height, SQ_TEX fetch[0..5].
+    surface.frontbuffer_ptr = payload[1];
+    surface.width = payload[2];
+    surface.height = payload[3];
+    for (std::uint32_t i = 0U; i < pm4_xe_swap_fetch_words; ++i) {
+      surface.fetch_words[i] = payload[4U + i];
+    }
+    surface.has_fetch = true;
+  } else if (payload.size() >= 4U && payload[0] == pm4_xe_swap_magic) {
+    surface.frontbuffer_ptr = payload[1];
+    surface.width = payload[2];
+    surface.height = payload[3];
   } else if (payload.size() >= 3U) {
-    frontbuffer_ptr = payload[0];
-    width = payload[1];
-    height = payload[2];
+    surface.frontbuffer_ptr = payload[0];
+    surface.width = payload[1];
+    surface.height = payload[2];
   } else if (!payload.empty()) {
-    frontbuffer_ptr = payload[0];
+    surface.frontbuffer_ptr = payload[0];
   }
 
   {
@@ -1539,7 +1691,7 @@ void CommandProcessor::ExecuteXeSwap(std::span<const std::uint32_t> payload) {
     ++stats_.swaps_executed;
   }
   if (ICommandBackend* backend = backend_.load(std::memory_order_acquire); backend != nullptr) {
-    backend->OnSwap(frontbuffer_ptr, width, height);
+    backend->OnSwapSurface(surface);
   }
 }
 

@@ -519,6 +519,10 @@ TEST_CASE("Phase 5 Golden 1: 7e3 HDR Programmable Blending + 4x MSAA Memoryless 
   WriteBeVertices4(memory, k_vb_overlay, overlay_verts);
 
   auto& regs = gpu.command_processor()->register_file();
+  // Reference geometry uses OpenGL/Metal (x+0.5, y+0.5) pixel centers (D3DRS_HALFPIXELOFFSET=TRUE).
+  PaSuVtxCntl vtx_cntl{};
+  vtx_cntl.set_pix_center(true);
+  regs.Write(Register::kPaSuVtxCntl, vtx_cntl.raw);
   RbModeControl mc{};
   mc.set_edram_mode(EdramMode::kColorDepth);
   regs.Write(Register::kRbModeControl, mc.raw);
@@ -875,6 +879,10 @@ TEST_CASE("Phase 5 Golden 2: D24FS8 20e4 Reversed-Z + Depth Bounds + Compute Upl
   WriteBeVertices4(memory, k_vb_ramp, ramp_verts);
 
   RbModeControl mc{};
+  // Reference ramp uses OpenGL/Metal (x+0.5, y+0.5) pixel centers (D3DRS_HALFPIXELOFFSET=TRUE).
+  PaSuVtxCntl vtx_cntl{};
+  vtx_cntl.set_pix_center(true);
+  regs.Write(Register::kPaSuVtxCntl, vtx_cntl.raw);
   mc.set_edram_mode(EdramMode::kColorDepth);
   regs.Write(Register::kRbModeControl, mc.raw);
   RbSurfaceInfo si{};
@@ -998,6 +1006,10 @@ TEST_CASE("Phase 5 Golden 3: 4x MSAA Custom Xenos Sample Positions", "[gpu][meta
   WriteBeVertices4(memory, k_vb_phys, verts);
 
   auto& regs = gpu.command_processor()->register_file();
+  // Reference geometry uses OpenGL/Metal (x+0.5, y+0.5) pixel centers (D3DRS_HALFPIXELOFFSET=TRUE).
+  PaSuVtxCntl vtx_cntl{};
+  vtx_cntl.set_pix_center(true);
+  regs.Write(Register::kPaSuVtxCntl, vtx_cntl.raw);
   RbModeControl mc{};
   mc.set_edram_mode(EdramMode::kColorDepth);
   regs.Write(Register::kRbModeControl, mc.raw);
@@ -1129,6 +1141,10 @@ TEST_CASE("Phase 5 Golden 4: CTX1/DXT3A/BC5 Untile + minLOD + Dirty-Table CRC32 
   WriteBeVertices4(memory, k_vb_phys, uv_quad);
 
   auto& regs = gpu.command_processor()->register_file();
+  // Reference geometry uses OpenGL/Metal (x+0.5, y+0.5) pixel centers (D3DRS_HALFPIXELOFFSET=TRUE).
+  PaSuVtxCntl vtx_cntl{};
+  vtx_cntl.set_pix_center(true);
+  regs.Write(Register::kPaSuVtxCntl, vtx_cntl.raw);
   RbModeControl mc{};
   mc.set_edram_mode(EdramMode::kColorDepth);
   regs.Write(Register::kRbModeControl, mc.raw);
@@ -1521,6 +1537,10 @@ TEST_CASE("Phase 5 Golden 5: Metal 4.1 Read-Only RGB32Float texture_buffer vfetc
               packed_rgb_quad.size() * sizeof(float));
 
   auto& regs = gpu.command_processor()->register_file();
+  // Reference geometry uses OpenGL/Metal (x+0.5, y+0.5) pixel centers (D3DRS_HALFPIXELOFFSET=TRUE).
+  PaSuVtxCntl vtx_cntl{};
+  vtx_cntl.set_pix_center(true);
+  regs.Write(Register::kPaSuVtxCntl, vtx_cntl.raw);
   RbModeControl mc{};
   mc.set_edram_mode(EdramMode::kColorDepth);
   regs.Write(Register::kRbModeControl, mc.raw);

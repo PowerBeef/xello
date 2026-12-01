@@ -157,8 +157,26 @@ std::string_view RegisterName(std::uint32_t reg_index) noexcept {
       return "PA_SU_POINT_MINMAX";
     case Register::kPaSuLineCntl:
       return "PA_SU_LINE_CNTL";
+    case Register::kPaScLineStipple:
+      return "PA_SC_LINE_STIPPLE";
+    case Register::kPaScVizQuery:
+      return "PA_SC_VIZ_QUERY";
+    case Register::kPaScLineCntl:
+      return "PA_SC_LINE_CNTL";
+    case Register::kPaScAaConfig:
+      return "PA_SC_AA_CONFIG";
     case Register::kPaSuVtxCntl:
       return "PA_SU_VTX_CNTL";
+    case Register::kPaClGbVertClipAdj:
+      return "PA_CL_GB_VERT_CLIP_ADJ";
+    case Register::kPaClGbVertDiscAdj:
+      return "PA_CL_GB_VERT_DISC_ADJ";
+    case Register::kPaClGbHorzClipAdj:
+      return "PA_CL_GB_HORZ_CLIP_ADJ";
+    case Register::kPaClGbHorzDiscAdj:
+      return "PA_CL_GB_HORZ_DISC_ADJ";
+    case Register::kPaScAaMask:
+      return "PA_SC_AA_MASK";
     case Register::kRbCopyControl:
       return "RB_COPY_CONTROL";
     case Register::kRbCopyDestBase:
@@ -231,6 +249,14 @@ RegisterDirtyFlag ClassifyRegisterDirtyFlag(std::uint32_t reg_index) noexcept {
     case Register::kPaSuPointMinMax:
     case Register::kPaSuLineCntl:
     case Register::kPaSuVtxCntl:
+    case Register::kPaScLineStipple:
+    case Register::kPaScLineCntl:
+    case Register::kPaScAaConfig:
+    case Register::kPaScAaMask:
+    case Register::kPaClGbVertClipAdj:
+    case Register::kPaClGbVertDiscAdj:
+    case Register::kPaClGbHorzClipAdj:
+    case Register::kPaClGbHorzDiscAdj:
       return RegisterDirtyFlag::kRasterizer;
 
     case Register::kRbDepthControl:
@@ -299,6 +325,12 @@ void RegisterFile::Reset() noexcept {
   for (auto& value : values_) {
     value.store(0U, std::memory_order_release);
   }
+  // Direct3D 9 power-on state (see reset_* in registers.h). Stored directly (no hooks/dirty bits)
+  // because Reset() re-marks every subsystem dirty below.
+  values_[RegIndex(Register::kRbColorMask)].store(reset_rb_color_mask, std::memory_order_release);
+  values_[RegIndex(Register::kPaClVteCntl)].store(reset_pa_cl_vte_cntl, std::memory_order_release);
+  values_[RegIndex(Register::kPaClClipCntl)].store(reset_pa_cl_clip_cntl,
+                                                   std::memory_order_release);
   for (auto& word : reg_dirty_bits_) {
     word.store(0ULL, std::memory_order_release);
   }
