@@ -40,10 +40,11 @@ Modes:
                      -> full parallel lint.sh --include-mm --check-shaders
                      -> package_dmg.sh --dry-run -> run_cua_qa.sh --dry-run
                      -> optional read-only games/ smoke.
-  --host-gpu         Live host Metal 4.1 GPU unit test suite (run outside sandbox):
+  --host-gpu         Live host Metal 4.1 GPU, ASan & Network suite (run outside sandbox):
                      prints Apple Silicon SoC tier capabilities (xello-cli --host-info),
-                     runs XELLO_REQUIRE_GPU=1 xello-tests "[gpu][metal4]",
-                     and runs xello-cli --headless --verify-golden --gpu=metal4.
+                     runs Debug + ASan/UBSan XELLO_REQUIRE_GPU=1 xello-tests "[gpu][metal4]",
+                     runs xello-cli --headless --verify-golden --gpu=metal4,
+                     and runs XELLO_REQUIRE_HOST_NET=1 (+ leaks --atExit) "[net],[bridge]".
 
 Options:
   --skip-games       Skip optional read-only games/ playtest smoke during --full.
@@ -112,7 +113,26 @@ if [[ "${MODE}" == "host-gpu" ]]; then
     step "Host Metal 4.1 Hardware Micro-ROM Goldens (--verify-golden --gpu=metal4)"
     "${CLI_BIN}" --headless --verify-golden --gpu=metal4
   fi
-  echo "[verify] HOST-GPU SUITE PASSED."
+  step "Host Metal 4.1 Obj-C++ AddressSanitizer + UBSan ([gpu][metal4])"
+  ASAN_TEST_BIN="${REPO_ROOT}/build/macos-arm64-asan/bin/xello-tests"
+  if [[ ! -f "${REPO_ROOT}/build/macos-arm64-asan/build.ninja" ]]; then
+    cmake --preset macos-arm64-asan
+  fi
+  cmake --build --preset macos-arm64-asan --target xello-tests
+  ASAN_OPTIONS=detect_leaks=0 XELLO_REQUIRE_GPU=1 "${ASAN_TEST_BIN}" "[gpu][metal4]"
+
+  step "Host Network (Bonjour System Link) & Bridge Leak Gate ([net],[bridge])"
+  if [[ -x /usr/bin/leaks ]]; then
+    if /usr/bin/leaks --atExit -- /usr/bin/true >/dev/null 2>&1; then
+      XELLO_REQUIRE_HOST_NET=1 /usr/bin/leaks --atExit -- "${TEST_BIN}" "[net],[bridge]"
+    else
+      echo "[verify] /usr/bin/leaks taskport unavailable; running XELLO_REQUIRE_HOST_NET=1 directly."
+      XELLO_REQUIRE_HOST_NET=1 "${TEST_BIN}" "[net],[bridge]"
+    fi
+  else
+    XELLO_REQUIRE_HOST_NET=1 "${TEST_BIN}" "[net],[bridge]"
+  fi
+  echo "[verify] HOST-GPU + ASAN + HOST-NET SUITE PASSED."
   exit 0
 fi
 

@@ -3040,3 +3040,1064 @@ TEST_CASE(
     }
   }
 }
+
+// ============================================================================
+// 12. Pre-Sprint #9 Playtest Harness Upgrade:
+//     settle_non_black_swaps, [[steps.roi]] Assertions & kGeometryExplosionSuspect
+// ============================================================================
+
+namespace {
+
+[[nodiscard]] std::vector<std::byte> WrapMinimalPlaytestPpcXex2(
+    const std::vector<std::uint32_t>& code_words, const std::vector<SynthImport>& imports,
+    std::int64_t relative_delay_100ns = -60000LL) {
+  std::vector<std::byte> pe(k_pt_img_size, std::byte{0});
+  auto* pe_u8 = reinterpret_cast<std::uint8_t*>(pe.data());
+  for (std::size_t i = 0U; i < code_words.size(); ++i) {
+    StoreBigEndian<std::uint32_t>(pe_u8 + k_pt_main_rva + (i * 4U), code_words[i]);
+  }
+  StoreBigEndian<std::int64_t>(pe_u8 + (k_pt_delay_va - k_pt_img_base), relative_delay_100ns);
+
+  StoreLittleEndian<std::uint16_t>(pe_u8 + 0x00U, 0x5A4DU);
+  constexpr std::uint32_t k_pe_off = 0x80U;
+  StoreLittleEndian<std::uint32_t>(pe_u8 + 0x3CU, k_pe_off);
+  StoreLittleEndian<std::uint32_t>(pe_u8 + k_pe_off, 0x00004550U);
+  StoreLittleEndian<std::uint16_t>(pe_u8 + k_pe_off + 4U, 0x01F2U);
+  StoreLittleEndian<std::uint16_t>(pe_u8 + k_pe_off + 6U, 4U);
+  StoreLittleEndian<std::uint16_t>(pe_u8 + k_pe_off + 20U, 0xE0U);
+  StoreLittleEndian<std::uint16_t>(pe_u8 + k_pe_off + 22U, 0x0102U);
+  const std::size_t opt_off = k_pe_off + 24U;
+  StoreLittleEndian<std::uint16_t>(pe_u8 + opt_off + 0U, 0x010BU);
+  StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 16U, k_pt_main_rva);
+  StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 28U, k_pt_img_base);
+  StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 56U, k_pt_img_size);
+  StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 92U, 16U);
+  StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 96U + (3U * 8U) + 0U, 0x5000U);
+  StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 96U + (3U * 8U) + 4U, 8U);
+
+  const auto write_sec = [&](std::size_t idx, std::string_view name, std::uint32_t va,
+                             std::uint32_t sz, std::uint32_t chars) {
+    std::uint8_t* s = pe_u8 + opt_off + 0xE0U + (idx * 40U);
+    std::copy_n(reinterpret_cast<const std::uint8_t*>(name.data()),
+                std::min<std::size_t>(name.size(), 8U), s);
+    StoreLittleEndian<std::uint32_t>(s + 8U, sz);
+    StoreLittleEndian<std::uint32_t>(s + 12U, va);
+    StoreLittleEndian<std::uint32_t>(s + 16U, sz);
+    StoreLittleEndian<std::uint32_t>(s + 20U, va);
+    StoreLittleEndian<std::uint32_t>(s + 36U, chars);
+  };
+  write_sec(0U, ".text", 0x1000U, 0x2000U, 0x60000020U);
+  write_sec(1U, ".rdata", 0x3000U, 0x1000U, 0x40000040U);
+  write_sec(2U, ".data", 0x4000U, 0x1000U, 0xC0000040U);
+  write_sec(3U, ".pdata", 0x5000U, 0x1000U, 0x40000040U);
+  StoreBigEndian<std::uint32_t>(pe_u8 + 0x5000U, k_pt_main_va);
+  StoreBigEndian<std::uint32_t>(
+      pe_u8 + 0x5004U,
+      1U | ((static_cast<std::uint32_t>(code_words.size()) & 0x3FFFFFU) << 8U) | (1U << 30U));
+
+  std::vector<std::string> unique_libs;
+  const auto get_lib_idx = [&](const std::string& lib) -> std::uint16_t {
+    for (std::size_t i = 0U; i < unique_libs.size(); ++i) {
+      if (unique_libs[i] == lib) {
+        return static_cast<std::uint16_t>(i);
+      }
+    }
+    unique_libs.push_back(lib);
+    return static_cast<std::uint16_t>(unique_libs.size() - 1U);
+  };
+  std::vector<std::vector<std::uint32_t>> records_by_lib;
+  std::uint32_t next_iat_rva = 0x3000U;
+  std::uint32_t next_thunk_rva = 0x2000U;
+  for (const SynthImport& imp : imports) {
+    const std::uint16_t lib_idx = get_lib_idx(imp.library);
+    if (records_by_lib.size() <= lib_idx) {
+      records_by_lib.resize(static_cast<std::size_t>(lib_idx) + 1U);
+    }
+    StoreBigEndian<std::uint32_t>(
+        pe_u8 + next_iat_rva,
+        (0x00U << 24U) | (static_cast<std::uint32_t>(lib_idx) << 16U) | imp.ordinal);
+    StoreBigEndian<std::uint32_t>(
+        pe_u8 + next_thunk_rva,
+        (0x01U << 24U) | (static_cast<std::uint32_t>(lib_idx) << 16U) | imp.ordinal);
+    records_by_lib[lib_idx].push_back(k_pt_img_base + next_iat_rva);
+    records_by_lib[lib_idx].push_back(k_pt_img_base + next_thunk_rva);
+    next_iat_rva += 4U;
+    next_thunk_rva += 16U;
+  }
+
+  std::vector<std::byte> xex;
+  const auto append_zeros = [&](std::size_t n) -> std::size_t {
+    const std::size_t off = xex.size();
+    xex.resize(off + n, std::byte{0});
+    return off;
+  };
+  const auto align_hdr = [&](std::size_t align) {
+    xex.resize(AlignUp<std::size_t>(xex.size(), align), std::byte{0});
+  };
+  constexpr std::uint32_t k_opt_count = 7U;
+  (void)append_zeros(sizeof(Xex2RawHeader) + (k_opt_count * sizeof(Xex2RawOptHeader)));
+  std::vector<Xex2OptHeader> opts;
+  const auto add_opt = [&](Xex2OptHeaderKey key, std::uint32_t val) {
+    opts.push_back(Xex2OptHeader{.key = static_cast<std::uint32_t>(key), .value = val});
+  };
+  align_hdr(4U);
+  const auto fmt_off = static_cast<std::uint32_t>(xex.size());
+  (void)append_zeros(8U);
+  StoreBigEndian<std::uint32_t>(xex.data() + fmt_off + 0U, 8U);
+  StoreBigEndian<std::uint16_t>(xex.data() + fmt_off + 4U,
+                                static_cast<std::uint16_t>(Xex2EncryptionType::kNotEncrypted));
+  StoreBigEndian<std::uint16_t>(xex.data() + fmt_off + 6U,
+                                static_cast<std::uint16_t>(Xex2CompressionType::kNone));
+  add_opt(Xex2OptHeaderKey::kBaseFileFormat, fmt_off);
+  add_opt(Xex2OptHeaderKey::kEntryPoint, k_pt_main_va);
+  add_opt(Xex2OptHeaderKey::kImageBaseAddress, k_pt_img_base);
+  add_opt(Xex2OptHeaderKey::kDefaultStackSize, 0x20000U);
+
+  align_hdr(4U);
+  const auto exec_off = static_cast<std::uint32_t>(xex.size());
+  (void)append_zeros(sizeof(Xex2RawExecutionInfo));
+  const std::uint32_t ver_raw = (2U << 28U) | (17559U << 8U);
+  StoreBigEndian<std::uint32_t>(xex.data() + exec_off + 0x00U, k_pt_media_id);
+  StoreBigEndian<std::uint32_t>(xex.data() + exec_off + 0x04U, ver_raw);
+  StoreBigEndian<std::uint32_t>(xex.data() + exec_off + 0x08U, ver_raw);
+  StoreBigEndian<std::uint32_t>(xex.data() + exec_off + 0x0CU, k_pt_title_id);
+  StoreBigEndian<std::uint32_t>(xex.data() + exec_off + 0x14U, k_pt_title_id);
+  add_opt(Xex2OptHeaderKey::kExecutionInfo, exec_off);
+
+  align_hdr(4U);
+  const auto pe_name_off = static_cast<std::uint32_t>(xex.size());
+  constexpr std::string_view pe_name = "xello_s85_playtest.exe";
+  const auto pe_name_sz =
+      AlignUp<std::uint32_t>(static_cast<std::uint32_t>(4U + pe_name.size() + 1U), 4U);
+  (void)append_zeros(pe_name_sz);
+  StoreBigEndian<std::uint32_t>(xex.data() + pe_name_off, pe_name_sz);
+  std::memcpy(xex.data() + pe_name_off + 4U, pe_name.data(), pe_name.size());
+  add_opt(Xex2OptHeaderKey::kOriginalPeName, pe_name_off);
+
+  align_hdr(4U);
+  const auto imp_off = static_cast<std::uint32_t>(xex.size());
+  std::vector<std::byte> str_tbl;
+  for (const std::string& lib : unique_libs) {
+    const std::size_t off = str_tbl.size();
+    str_tbl.resize(off + AlignUp<std::size_t>(lib.size() + 1U, 4U), std::byte{0});
+    std::memcpy(str_tbl.data() + off, lib.c_str(), lib.size() + 1U);
+  }
+  std::vector<std::byte> lib_entries;
+  for (std::size_t li = 0U; li < unique_libs.size(); ++li) {
+    const auto& recs = records_by_lib[li];
+    const auto entry_sz = static_cast<std::uint32_t>(0x28U + (recs.size() * 4U));
+    const std::size_t off = lib_entries.size();
+    lib_entries.resize(off + entry_sz, std::byte{0});
+    StoreBigEndian<std::uint32_t>(lib_entries.data() + off + 0x00U, entry_sz);
+    StoreBigEndian<std::uint32_t>(lib_entries.data() + off + 0x18U, static_cast<std::uint32_t>(li));
+    StoreBigEndian<std::uint32_t>(lib_entries.data() + off + 0x1CU, ver_raw);
+    StoreBigEndian<std::uint32_t>(lib_entries.data() + off + 0x20U, ver_raw);
+    StoreBigEndian<std::uint16_t>(lib_entries.data() + off + 0x24U, static_cast<std::uint16_t>(li));
+    StoreBigEndian<std::uint16_t>(lib_entries.data() + off + 0x26U,
+                                  static_cast<std::uint16_t>(recs.size()));
+    for (std::size_t r = 0U; r < recs.size(); ++r) {
+      StoreBigEndian<std::uint32_t>(lib_entries.data() + off + 0x28U + (r * 4U), recs[r]);
+    }
+  }
+  const auto imp_total = static_cast<std::uint32_t>(12U + str_tbl.size() + lib_entries.size());
+  (void)append_zeros(imp_total);
+  StoreBigEndian<std::uint32_t>(xex.data() + imp_off + 0U, imp_total);
+  StoreBigEndian<std::uint32_t>(xex.data() + imp_off + 4U,
+                                static_cast<std::uint32_t>(str_tbl.size()));
+  StoreBigEndian<std::uint32_t>(xex.data() + imp_off + 8U,
+                                static_cast<std::uint32_t>(unique_libs.size()));
+  std::memcpy(xex.data() + imp_off + 12U, str_tbl.data(), str_tbl.size());
+  std::memcpy(xex.data() + imp_off + 12U + str_tbl.size(), lib_entries.data(), lib_entries.size());
+  add_opt(Xex2OptHeaderKey::kImportLibraries, imp_off);
+
+  align_hdr(16U);
+  const auto sec_off = static_cast<std::uint32_t>(xex.size());
+  (void)append_zeros(sizeof(Xex2RawSecurityInfo));
+  StoreBigEndian<std::uint32_t>(xex.data() + sec_off + 0x000U, sizeof(Xex2RawSecurityInfo));
+  StoreBigEndian<std::uint32_t>(xex.data() + sec_off + 0x004U, k_pt_img_size);
+  StoreBigEndian<std::uint32_t>(xex.data() + sec_off + 0x10CU,
+                                static_cast<std::uint32_t>(Xex2ImageFlags::kPageSize4KB));
+  StoreBigEndian<std::uint32_t>(xex.data() + sec_off + 0x110U, k_pt_img_base);
+  StoreBigEndian<std::uint32_t>(xex.data() + sec_off + 0x128U,
+                                static_cast<std::uint32_t>(unique_libs.size()));
+  StoreBigEndian<std::uint32_t>(xex.data() + sec_off + 0x178U, 0xFFFFFFFFU);
+  StoreBigEndian<std::uint32_t>(xex.data() + sec_off + 0x17CU, 0x000000FFU);
+
+  align_hdr(0x100U);
+  const auto pe_data_offset = static_cast<std::uint32_t>(xex.size());
+  StoreBigEndian<std::uint32_t>(xex.data() + 0x00U, kXex2Magic);
+  StoreBigEndian<std::uint32_t>(
+      xex.data() + 0x04U,
+      static_cast<std::uint32_t>(Xex2ModuleFlags::kTitle | Xex2ModuleFlags::kUserMode));
+  StoreBigEndian<std::uint32_t>(xex.data() + 0x08U, pe_data_offset);
+  StoreBigEndian<std::uint32_t>(xex.data() + 0x10U, sec_off);
+  StoreBigEndian<std::uint32_t>(xex.data() + 0x14U, k_opt_count);
+  for (std::size_t i = 0U; i < opts.size(); ++i) {
+    const std::size_t off = sizeof(Xex2RawHeader) + (i * sizeof(Xex2RawOptHeader));
+    StoreBigEndian<std::uint32_t>(xex.data() + off + 0U, opts[i].key);
+    StoreBigEndian<std::uint32_t>(xex.data() + off + 4U, opts[i].value);
+  }
+  xex.insert(xex.end(), pe.begin(), pe.end());
+  return xex;
+}
+
+// Double-buffered PPC64 guest that presents pure black frames for swaps 1..black_until_swap
+// (simulating an inter-logo fade-to-black) and renders a bright multi-color scene on subsequent
+// swaps (or exploded diagonal 3D triangle wedges when render_exploded_wedge == true).
+[[nodiscard]] std::vector<std::byte> BuildFadeOrWedgePlaytestGuestXex2(
+    std::int16_t black_until_swap, bool render_exploded_wedge = false) {
+  const std::vector<SynthImport> imports = {
+      {.library = "xboxkrnl.exe", .ordinal = 0x025BU},  // 0: VdSwap
+      {.library = "xboxkrnl.exe", .ordinal = 0x005AU},  // 1: KeDelayExecutionThread
+  };
+  const auto thunk = [](std::size_t idx) -> std::uint32_t {
+    return k_pt_img_base + 0x2000U + static_cast<std::uint32_t>(idx * 16U);
+  };
+
+  constexpr std::uint32_t k_fb0_va = 0xA1000000U;
+
+  PpcAsm m{.base_va = k_pt_main_va, .words = {}};
+  m.Emit(PpcMflr(0U));
+  m.Emit(PpcStdu(1U, 1U, -0x80));
+  m.Emit(PpcStd(0U, 1U, 0x70));
+  m.Emit(PpcAddi(26U, 0U, 0));  // r26 = swap_idx
+
+  const std::uint32_t loop_pc = m.Pc();
+  m.Emit(PpcAddi(26U, 26U, 1));
+
+  // 4-slot ring of frontbuffers (0xA1000000 + ((swap_idx & 3) << 22)) so completed frames stay
+  // immutable for >= 4 swaps while host readback inspects them.
+  m.LoadU32(16U, k_fb0_va);
+  m.Emit(PpcRlwinm(10U, 26U, 22U, 8U, 9U));  // ((r26 & 3) << 22) = {0, 4, 8, 12} MiB
+  m.Emit(PpcAdd(16U, 16U, 10U));
+
+  // r17 = write cursor (fb_base - 4 for stwu)
+  m.Emit(PpcAddi(17U, 16U, -4));
+
+  // Check swap_idx <= black_until_swap -> fill pure black (0x000000FF).
+  m.Emit(PpcCmpwi(26U, black_until_swap));
+  const std::size_t br_non_black = m.words.size();
+  m.Emit(0U);
+
+  m.LoadU32(20U, 0x000000FFU);
+  m.LoadU32(19U, 1280U * 720U);
+  const std::uint32_t black_loop_pc = m.Pc();
+  m.Emit(PpcStwu(20U, 17U, 4));
+  m.Emit(PpcAddi(19U, 19U, -1));
+  m.Emit(PpcCmpwi(19U, 0));
+  m.Emit(PpcBne(m.Pc(), black_loop_pc));
+  const std::size_t br_present = m.words.size();
+  m.Emit(0U);
+
+  const std::uint32_t non_black_pc = m.Pc();
+  m.words[br_non_black] =
+      PpcBle(k_pt_main_va + static_cast<std::uint32_t>(br_non_black * 4U),
+             k_pt_main_va + static_cast<std::uint32_t>((br_non_black + 1U) * 4U));
+  // Fix branch above: branch to non_black_pc when NOT <= (i.e. GT: BO=12, BI=1).
+  m.words[br_non_black] =
+      (16U << 26U) | (12U << 21U) | (1U << 16U) |
+      ((non_black_pc - (k_pt_main_va + static_cast<std::uint32_t>(br_non_black * 4U))) & 0xFFFCU);
+
+  if (!render_exploded_wedge) {
+    m.LoadU32(14U, 0x2498D8FFU);
+    m.LoadU32(15U, 0x01010000U);
+    m.Emit(PpcAddi(18U, 0U, 0));
+    const std::uint32_t row_pc = m.Pc();
+    m.Emit(PpcRlwinm(21U, 18U, 14U, 10U, 15U));
+    m.Emit(PpcAdd(20U, 14U, 21U));
+    m.Emit(PpcAddi(19U, 0U, 1280));
+    m.Emit(PpcAddi(22U, 0U, 19));
+    const std::uint32_t col_pc = m.Pc();
+    m.Emit(PpcStwu(20U, 17U, 4));
+    m.Emit(PpcAddi(22U, 22U, -1));
+    m.Emit(PpcCmpwi(22U, 0));
+    const std::size_t skip_bump = m.words.size();
+    m.Emit(0U);
+    m.Emit(PpcAddi(22U, 0U, 19));
+    m.Emit(PpcAdd(20U, 20U, 15U));
+    m.words[skip_bump] = PpcBne(k_pt_main_va + static_cast<std::uint32_t>(skip_bump * 4U), m.Pc());
+    m.Emit(PpcAddi(19U, 19U, -1));
+    m.Emit(PpcCmpwi(19U, 0));
+    m.Emit(PpcBne(m.Pc(), col_pc));
+    m.Emit(PpcAddi(18U, 18U, 1));
+    m.Emit(PpcCmpwi(18U, 720));
+    m.Emit(PpcBne(m.Pc(), row_pc));
+  } else {
+    // Render two giant diagonal exploded 3D wedges across 1280x720:
+    //   x > y + 200  -> warm orange wedge (0xDC6828FF)
+    //   x + y > 960  -> cyan-blue wedge   (0x28A8E0FF)
+    //   else         -> black             (0x000000FF)
+    m.LoadU32(14U, 0xDC6828FFU);
+    m.LoadU32(15U, 0x28A8E0FFU);
+    m.LoadU32(23U, 0x000000FFU);
+    m.Emit(PpcAddi(18U, 0U, 0));  // y = 0..719
+    const std::uint32_t row_pc = m.Pc();
+    m.Emit(PpcAddi(19U, 0U, 0));  // x = 0..1279
+    const std::uint32_t col_pc = m.Pc();
+
+    // Default black -> r20
+    m.Emit(PpcAddi(20U, 23U, 0));
+    // r21 = y + 200; if x > r21 -> r20 = orange (subf r22, r21, r19 = x - (y+200); cmpwi r22, 0)
+    m.Emit(PpcAddi(21U, 18U, 200));
+    // subf r22, r21, r19: opcode 31, xo=40 -> r22 = r19 - r21
+    m.Emit((31U << 26U) | (22U << 21U) | (21U << 16U) | (19U << 11U) | (40U << 1U));
+    m.Emit(PpcCmpwi(22U, 0));
+    const std::size_t skip_w1 = m.words.size();
+    m.Emit(0U);
+    m.Emit(PpcAddi(20U, 14U, 0));
+    const std::size_t done_px = m.words.size();
+    m.Emit(0U);
+
+    const std::uint32_t check_w2_pc = m.Pc();
+    m.words[skip_w1] = PpcBle(k_pt_main_va + static_cast<std::uint32_t>(skip_w1 * 4U), check_w2_pc);
+    m.Emit(PpcAdd(22U, 18U, 19U));
+    m.Emit(PpcCmpwi(22U, 960));
+    const std::size_t skip_w2 = m.words.size();
+    m.Emit(0U);
+    m.Emit(PpcAddi(20U, 15U, 0));
+
+    const std::uint32_t store_px_pc = m.Pc();
+    m.words[done_px] = PpcB(k_pt_main_va + static_cast<std::uint32_t>(done_px * 4U), store_px_pc);
+    m.words[skip_w2] = PpcBle(k_pt_main_va + static_cast<std::uint32_t>(skip_w2 * 4U), store_px_pc);
+
+    m.Emit(PpcStwu(20U, 17U, 4));
+    m.Emit(PpcAddi(19U, 19U, 1));
+    m.Emit(PpcCmpwi(19U, 1280));
+    m.Emit(PpcBne(m.Pc(), col_pc));
+    m.Emit(PpcAddi(18U, 18U, 1));
+    m.Emit(PpcCmpwi(18U, 720));
+    m.Emit(PpcBne(m.Pc(), row_pc));
+  }
+
+  const std::uint32_t present_pc = m.Pc();
+  m.words[br_present] =
+      PpcB(k_pt_main_va + static_cast<std::uint32_t>(br_present * 4U), present_pc);
+
+  // VdSwap(fb_base, 0, 0, 0, 0, 0)
+  m.Emit(PpcAddi(3U, 16U, 0));
+  m.Emit(PpcAddi(4U, 0U, 0));
+  m.Emit(PpcAddi(5U, 0U, 0));
+  m.Emit(PpcAddi(6U, 0U, 0));
+  m.Emit(PpcAddi(7U, 0U, 0));
+  m.Emit(PpcAddi(8U, 0U, 0));
+  m.Call(thunk(0U));
+
+  // KeDelayExecutionThread(0, 0, k_pt_delay_va)
+  m.Emit(PpcAddi(3U, 0U, 0));
+  m.Emit(PpcAddi(4U, 0U, 0));
+  m.LoadU32(5U, k_pt_delay_va);
+  m.Call(thunk(1U));
+  m.Emit(PpcB(m.Pc(), loop_pc));
+
+  return WrapMinimalPlaytestPpcXex2(m.words, imports, -120000LL);  // 12 ms per swap
+}
+
+// Synthetic exploded 3D triangle wedge image (flat or Gouraud-shaded wedges fanning across the
+// viewport over a dark/sky background).
+[[nodiscard]] RgbaImage MakeExplodedWedgeImage(std::uint32_t w, std::uint32_t h,
+                                               bool gouraud_shaded) {
+  RgbaImage img = MakeSolidImage(w, h, 8U, 10U, 14U, 255U);
+  const auto edge_fn = [](double px, double py, double x0, double y0, double x1,
+                          double y1) noexcept {
+    return (px - x0) * (y1 - y0) - (py - y0) * (x1 - x0);
+  };
+
+  struct TriWedge {
+    double x0, y0, x1, y1, x2, y2;
+    double r0, g0, b0;
+    double r1, g1, b1;
+    double r2, g2, b2;
+  };
+  const std::array<TriWedge, 3U> tris = {{
+      // Giant stretched wedge 1 shooting from top-left across bottom-right
+      {0.05, 0.02, 0.96, 0.28, 0.58, 0.96, 225.0, 75.0, 45.0, 180.0, 145.0, 60.0, 95.0, 55.0,
+       190.0},
+      // Giant stretched wedge 2 slicing from bottom-left across upper-middle
+      {0.02, 0.92, 0.48, 0.06, 0.88, 0.78, 40.0, 185.0, 215.0, 85.0, 220.0, 130.0, 35.0, 95.0,
+       185.0},
+      // Overlapping folded wedge 3 across center-right
+      {0.28, 0.18, 0.98, 0.62, 0.34, 0.88, 210.0, 195.0, 65.0, 155.0, 90.0, 50.0, 70.0, 140.0,
+       95.0},
+  }};
+
+  for (std::uint32_t y = 0U; y < h; ++y) {
+    const double py = (static_cast<double>(y) + 0.5) / static_cast<double>(h);
+    for (std::uint32_t x = 0U; x < w; ++x) {
+      const double px = (static_cast<double>(x) + 0.5) / static_cast<double>(w);
+      for (const auto& t : tris) {
+        const double area = edge_fn(t.x2, t.y2, t.x0, t.y0, t.x1, t.y1);
+        const double w0 = edge_fn(px, py, t.x1, t.y1, t.x2, t.y2) / area;
+        const double w1 = edge_fn(px, py, t.x2, t.y2, t.x0, t.y0) / area;
+        const double w2 = 1.0 - w0 - w1;
+        if (w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0) {
+          const double r = gouraud_shaded ? (w0 * t.r0 + w1 * t.r1 + w2 * t.r2) : t.r0;
+          const double g = gouraud_shaded ? (w0 * t.g0 + w1 * t.g1 + w2 * t.g2) : t.g0;
+          const double b = gouraud_shaded ? (w0 * t.b0 + w1 * t.b1 + w2 * t.b2) : t.b0;
+          const std::size_t off = (static_cast<std::size_t>(y) * w + x) * 4U;
+          img.rgba[off + 0U] = static_cast<std::uint8_t>(std::clamp(std::lround(r), 0L, 255L));
+          img.rgba[off + 1U] = static_cast<std::uint8_t>(std::clamp(std::lround(g), 0L, 255L));
+          img.rgba[off + 2U] = static_cast<std::uint8_t>(std::clamp(std::lround(b), 0L, 255L));
+        }
+      }
+    }
+  }
+  return img;
+}
+
+// Clean perspective-textured 3D road + horizon scene (contains straight diagonal road curb edges
+// AND a sky gradient, but rich per-texel asphalt/grass surface detail).
+[[nodiscard]] RgbaImage MakeTextured3dRoadSceneImage(std::uint32_t w, std::uint32_t h) {
+  RgbaImage img = MakeSolidImage(w, h, 0U, 0U, 0U, 255U);
+  for (std::uint32_t y = 0U; y < h; ++y) {
+    const double v = static_cast<double>(y) / static_cast<double>(h);
+    for (std::uint32_t x = 0U; x < w; ++x) {
+      const double u = static_cast<double>(x) / static_cast<double>(w);
+      double r = 0.0;
+      double g = 0.0;
+      double b = 0.0;
+      if (v < 0.36) {
+        // Sky with subtle procedural cloud detail.
+        const double cloud = 14.0 * std::sin(u * 29.0 + v * 17.0) * std::cos(u * 19.0 - v * 23.0);
+        r = 65.0 + 70.0 * (v / 0.36) + cloud;
+        g = 115.0 + 65.0 * (v / 0.36) + cloud;
+        b = 195.0 + 30.0 * (1.0 - v / 0.36) + cloud * 0.6;
+      } else {
+        const double depth = (v - 0.36) / 0.64;
+        const double half_road = 0.06 + 0.38 * depth;
+        const std::uint32_t hash =
+            ((x * 73856093U) ^ (y * 19349663U) ^ ((x / 3U) * 83492791U)) & 0xFFU;
+        const double tex_noise = (static_cast<double>(hash) / 255.0 - 0.5) * 34.0;
+        if (std::fabs(u - 0.5) < half_road) {
+          // Textured asphalt + crisp perspective curb lines.
+          const bool curb = std::fabs(std::fabs(u - 0.5) - half_road) < 0.015;
+          r = (curb ? 215.0 : 72.0) + tex_noise;
+          g = (curb ? 210.0 : 74.0) + tex_noise;
+          b = (curb ? 195.0 : 78.0) + tex_noise;
+        } else {
+          // Textured grass/foliage terrain.
+          r = 48.0 + 28.0 * depth + tex_noise;
+          g = 112.0 + 36.0 * (1.0 - depth) + tex_noise * 1.2;
+          b = 42.0 + 18.0 * depth + tex_noise * 0.7;
+        }
+      }
+      const std::size_t off = (static_cast<std::size_t>(y) * w + x) * 4U;
+      img.rgba[off + 0U] = static_cast<std::uint8_t>(std::clamp(std::lround(r), 0L, 255L));
+      img.rgba[off + 1U] = static_cast<std::uint8_t>(std::clamp(std::lround(g), 0L, 255L));
+      img.rgba[off + 2U] = static_cast<std::uint8_t>(std::clamp(std::lround(b), 0L, 255L));
+    }
+  }
+  return img;
+}
+
+}  // namespace
+
+TEST_CASE(
+    "PlaytestScript parses and validates settle_non_black_swaps, [[steps.roi]], and "
+    "forbid_geometry_explosion",
+    "[runtime][playtest][toml][sprint85]") {
+  // 1. Verify deep_boot_progression.playtest.toml enables settle_non_black_swaps = 15 on
+  //    swap_45, swap_95, and swap_145.
+  const fs::path template_path = fs::path(__FILE__).parent_path().parent_path().parent_path() /
+                                 "playtest" / "templates" / "deep_boot_progression.playtest.toml";
+  const auto deep_boot = PlaytestScript::LoadFromFile(template_path);
+  REQUIRE(deep_boot.ok);
+  REQUIRE(deep_boot.script != nullptr);
+  std::size_t settled_captures = 0U;
+  for (const auto& step : deep_boot.script->steps) {
+    if (step.action == PlaytestAction::kCapture &&
+        (step.label == "swap_45" || step.label == "swap_95" || step.label == "swap_145")) {
+      CHECK(step.settle_non_black_swaps == 15U);
+      ++settled_captures;
+    }
+  }
+  CHECK(settled_captures == 3U);
+
+  // 2. Parse full TOML schema for settle_*, forbid_geometry_explosion, and [[steps.roi]].
+  constexpr std::string_view k_toml = R"(
+name = "s85_schema_test"
+default_max_ms = 12000
+
+[[steps]]
+action = "capture"
+label = "splash_capture"
+settle_non_black_swaps = 15
+settle_min_non_black_ratio = 0.02
+forbid_geometry_explosion = true
+max_geometry_explosion_span_ratio = 0.55
+
+  [[steps.roi]]
+  name = "press_start_bar"
+  x0 = 0.25
+  y0 = 0.75
+  x1 = 0.75
+  y1 = 0.88
+  min_non_black_ratio = 0.08
+  max_non_black_ratio = 0.90
+  min_edge_energy = 0.015
+  max_edge_energy = 0.65
+  max_dominant_color_ratio = 0.92
+  min_unique_colors_5bit = 4
+  min_mean_luma = 0.05
+  max_mean_luma = 0.85
+
+  [[steps.roi]]
+  name = "letterbox_top"
+  x0 = 0.0
+  y0 = 0.0
+  x1 = 1.0
+  y1 = 0.10
+  max_non_black_ratio = 0.01
+  max_mean_luma = 0.02
+
+[[steps]]
+action = "assert_visual"
+label = "verify_menu_rois"
+detect_geometry_explosion = true
+
+  [[steps.roi]]
+  name = "hud_corner"
+  x0 = 0.05
+  y0 = 0.05
+  x1 = 0.30
+  y1 = 0.20
+  min_non_black_ratio = 0.10
+)";
+
+  const auto parsed = PlaytestScript::LoadFromString(k_toml);
+  INFO("err=" << parsed.error_message);
+  REQUIRE(parsed.ok);
+  REQUIRE(parsed.script != nullptr);
+  REQUIRE(parsed.script->steps.size() == 2U);
+
+  const PlaytestStep& c = parsed.script->steps[0];
+  CHECK(c.settle_non_black_swaps == 15U);
+  REQUIRE(c.settle_min_non_black_ratio.has_value());
+  CHECK(*c.settle_min_non_black_ratio == Catch::Approx(0.02));
+  CHECK(c.forbid_geometry_explosion == true);
+  REQUIRE(c.max_geometry_explosion_span_ratio.has_value());
+  CHECK(*c.max_geometry_explosion_span_ratio == Catch::Approx(0.55));
+  REQUIRE(c.rois.size() == 2U);
+  CHECK(c.rois[0].name == "press_start_bar");
+  CHECK(c.rois[0].x0 == Catch::Approx(0.25));
+  CHECK(c.rois[0].y0 == Catch::Approx(0.75));
+  CHECK(c.rois[0].x1 == Catch::Approx(0.75));
+  CHECK(c.rois[0].y1 == Catch::Approx(0.88));
+  CHECK(*c.rois[0].min_non_black_ratio == Catch::Approx(0.08));
+  CHECK(*c.rois[0].max_non_black_ratio == Catch::Approx(0.90));
+  CHECK(*c.rois[0].min_edge_energy == Catch::Approx(0.015));
+  CHECK(*c.rois[0].max_edge_energy == Catch::Approx(0.65));
+  CHECK(*c.rois[0].max_dominant_color_ratio == Catch::Approx(0.92));
+  CHECK(*c.rois[0].min_unique_colors_5bit == 4U);
+  CHECK(*c.rois[0].min_mean_luma == Catch::Approx(0.05));
+  CHECK(*c.rois[0].max_mean_luma == Catch::Approx(0.85));
+  CHECK(c.rois[1].name == "letterbox_top");
+
+  const PlaytestStep& av = parsed.script->steps[1];
+  CHECK(av.forbid_geometry_explosion == true);
+  REQUIRE(av.rois.size() == 1U);
+  CHECK(av.rois[0].name == "hud_corner");
+
+  // 3. Reject malformed settle & ROI configurations.
+  CHECK_FALSE(
+      PlaytestScript::LoadFromString("[[steps]]\naction = 'capture'\nsettle_non_black_swaps = -3\n")
+          .ok);
+  CHECK_FALSE(PlaytestScript::LoadFromString(
+                  "[[steps]]\naction = 'capture'\nsettle_min_non_black_ratio = 1.5\n")
+                  .ok);
+  CHECK_FALSE(
+      PlaytestScript::LoadFromString(
+          "[[steps]]\naction = 'wait'\nduration_ms = 50\n[[steps.roi]]\nx0 = 0.1\nx1 = 0.5\n")
+          .ok);
+  CHECK_FALSE(PlaytestScript::LoadFromString(
+                  "[[steps]]\naction = 'capture'\n[[steps.roi]]\nx0 = 0.6\nx1 = 0.6\n")
+                  .ok);
+  CHECK_FALSE(PlaytestScript::LoadFromString(
+                  "[[steps]]\naction = 'capture'\n[[steps.roi]]\nx0 = -0.1\nx1 = 0.5\n")
+                  .ok);
+  CHECK_FALSE(PlaytestScript::LoadFromString(
+                  "[[steps]]\naction = 'capture'\n[[steps.roi]]\ny0 = 0.4\ny1 = 1.1\n")
+                  .ok);
+  CHECK_FALSE(PlaytestScript::LoadFromString(
+                  "[[steps]]\naction = 'capture'\n[[steps.roi]]\nmin_non_black_ratio = 0.8\n"
+                  "max_non_black_ratio = 0.2\n")
+                  .ok);
+  CHECK_FALSE(PlaytestScript::LoadFromString(
+                  "[[steps]]\naction = 'capture'\n[[steps.roi]]\nmin_mean_luma = 0.7\n"
+                  "max_mean_luma = 0.3\n")
+                  .ok);
+}
+
+TEST_CASE("PlaytestHarness settle_non_black_swaps rides through inter-logo black fades cleanly",
+          "[runtime][playtest][settle][sprint85]") {
+  const fs::path scratch_root = fs::temp_directory_path() / "xello_s85_settle_test";
+  std::error_code ec;
+  fs::remove_all(scratch_root, ec);
+  fs::create_directories(scratch_root, ec);
+
+  EmulatorConfig emu_cfg{};
+  emu_cfg.gpu_backend = GpuBackendKind::kNull;
+  emu_cfg.audio_backend = AudioBackendKind::kNull;
+  emu_cfg.input_backend = InputBackendKind::kNull;
+  emu_cfg.enable_aot_cache = false;
+  emu_cfg.enable_vblank_thread = true;
+  emu_cfg.enable_audio_pump = false;
+
+  // Case A: Guest presents black frames on swaps 1..5 and bright logo on swap 6+.
+  // Capture step lands around swap 2 (mid-fade) with settle_non_black_swaps = 10 -> advances to
+  // swap >= 6 cleanly with settled_swaps > 0, zero black_screen/flicker_spike errors!
+  {
+    const std::vector<std::byte> fade_xex =
+        BuildFadeOrWedgePlaytestGuestXex2(/*black_until_swap=*/5);
+    const auto script = PlaytestScript::LoadFromString(R"(
+name = "fade_settle_pass"
+default_max_ms = 4000
+sample_interval_ms = 2
+
+[[steps]]
+action = "wait"
+label = "initial_swaps_in_fade"
+duration_ms = 1000
+wait_swaps = 2
+
+[[steps]]
+action = "capture"
+label = "settled_logo"
+settle_non_black_swaps = 10
+settle_min_non_black_ratio = 0.20
+
+[[steps]]
+action = "capture"
+label = "already_settled_logo"
+settle_non_black_swaps = 10
+)");
+    REQUIRE(script.ok);
+
+    PlaytestRunConfig run_cfg{};
+    run_cfg.output_dir = scratch_root / "fade_pass";
+    run_cfg.max_ms = 4000U;
+    run_cfg.emit_auto_issues = true;
+
+    const PlaytestReport rep =
+        PlaytestHarness::RunXexBuffer("fade_guest.xex", fade_xex, emu_cfg, *script.script, run_cfg);
+    INFO("summary=" << rep.summary
+                    << " detail1=" << (rep.steps.size() > 1U ? rep.steps[1].detail : ""));
+    REQUIRE(rep.boot.ok);
+    CHECK(rep.passed);
+    CHECK(rep.error_count == 0U);
+    CHECK_FALSE(HasIssueCategory(rep.issues, IssueCategory::kBlackScreen));
+    CHECK_FALSE(HasIssueCategory(rep.issues, IssueCategory::kFlickerSpike));
+    REQUIRE(rep.frames.size() == 2U);
+    CHECK(rep.frames[0].swap_count >= 6U);
+    CHECK(rep.frames[0].metrics.non_black_ratio > 0.90);
+    REQUIRE(rep.steps.size() == 3U);
+    CHECK(rep.steps[1].detail.find("settled_swaps=") != std::string::npos);
+    CHECK(rep.steps[1].detail.find("settled_swaps=0") == std::string::npos);
+    CHECK(rep.steps[2].detail.find("settled_swaps=0") != std::string::npos);
+  }
+
+  // Case B: Persistent black screen exceeding settle_non_black_swaps = 3 stops at budget and
+  // still reports [error/black_screen].
+  {
+    const std::vector<std::byte> stuck_black_xex =
+        BuildFadeOrWedgePlaytestGuestXex2(/*black_until_swap=*/500);
+    const auto script = PlaytestScript::LoadFromString(R"(
+name = "fade_settle_exhausted"
+default_max_ms = 3000
+sample_interval_ms = 2
+
+[[steps]]
+action = "wait"
+label = "boot_wait"
+duration_ms = 800
+wait_swaps = 2
+
+[[steps]]
+action = "capture"
+label = "still_black"
+settle_non_black_swaps = 3
+)");
+    REQUIRE(script.ok);
+
+    PlaytestRunConfig run_cfg{};
+    run_cfg.output_dir = scratch_root / "fade_exhausted";
+    run_cfg.max_ms = 3000U;
+    run_cfg.emit_auto_issues = true;
+
+    const PlaytestReport rep = PlaytestHarness::RunXexBuffer("stuck_black.xex", stuck_black_xex,
+                                                             emu_cfg, *script.script, run_cfg);
+    REQUIRE(rep.boot.ok);
+    CHECK_FALSE(rep.passed);
+    CHECK(HasIssueCategory(rep.issues, IssueCategory::kBlackScreen));
+    REQUIRE(rep.steps.size() == 2U);
+    CHECK(rep.steps[1].detail.find("settled_swaps=3") != std::string::npos);
+    REQUIRE(rep.frames.size() == 1U);
+    CHECK(rep.frames[0].swap_count >= 5U);
+  }
+
+  fs::remove_all(scratch_root, ec);
+}
+
+TEST_CASE(
+    "FrameQualityAnalyzer CropNormalizedRoi and EvaluateRoiAssertions catch blank/scrambled "
+    "HUD bars vs clean margins",
+    "[runtime][playtest][roi][sprint85]") {
+  // Build a 320x180 letterboxed title screen with:
+  //   - Clean black top/bottom letterbox margins: y in [0.00, 0.10] and [0.90, 1.00]
+  //   - Shaded colorful central scene: y in [0.12, 0.72]
+  //   - Crisp "PRESS START" glyph bar: x in [0.25, 0.75], y in [0.76, 0.86]
+  RgbaImage menu_img = MakeSolidImage(320U, 180U, 0U, 0U, 0U, 255U);
+  for (std::uint32_t y = 22U; y < 130U; ++y) {
+    for (std::uint32_t x = 0U; x < 320U; ++x) {
+      const std::size_t off = (static_cast<std::size_t>(y) * 320U + x) * 4U;
+      menu_img.rgba[off + 0U] = static_cast<std::uint8_t>(35U + (x % 97U));
+      menu_img.rgba[off + 1U] = static_cast<std::uint8_t>(80U + (y % 83U));
+      menu_img.rgba[off + 2U] = 155U;
+    }
+  }
+  // Draw crisp anti-aliased glyph blocks inside [80..240, 138..154] ("PRESS START" bar).
+  for (std::uint32_t y = 138U; y < 154U; ++y) {
+    for (std::uint32_t x = 84U; x < 236U; ++x) {
+      const bool char_cell = (((x - 84U) / 10U) % 2U) == 0U;
+      const bool stroke = char_cell && ((((x + y) % 4U) != 0U) || ((y - 138U) % 5U == 0U));
+      const std::size_t off = (static_cast<std::size_t>(y) * 320U + x) * 4U;
+      if (stroke) {
+        menu_img.rgba[off + 0U] = 240U;
+        menu_img.rgba[off + 1U] = 225U;
+        menu_img.rgba[off + 2U] = 95U;
+      } else {
+        menu_img.rgba[off + 0U] = 18U;
+        menu_img.rgba[off + 1U] = 24U;
+        menu_img.rgba[off + 2U] = 36U;
+      }
+    }
+  }
+
+  // 1. CropNormalizedRoi geometry & invalid-input safety.
+  CHECK(FrameQualityAnalyzer::CropNormalizedRoi(menu_img, 0.7, 0.2, 0.3, 0.8).empty());
+  CHECK(FrameQualityAnalyzer::CropNormalizedRoi(RgbaImage{}, 0.0, 0.0, 1.0, 1.0).empty());
+  const RgbaImage bar_crop =
+      FrameQualityAnalyzer::CropNormalizedRoi(menu_img, 0.25, 0.75, 0.75, 0.87);
+  CHECK(bar_crop.width == 160U);
+  CHECK(bar_crop.height >= 21U);
+
+  const std::vector<PlaytestRoiAssertion> rois = {
+      PlaytestRoiAssertion{
+          .name = "press_start_bar",
+          .x0 = 0.25,
+          .y0 = 0.75,
+          .x1 = 0.75,
+          .y1 = 0.87,
+          .min_non_black_ratio = 0.35,
+          .min_edge_energy = 0.05,
+          .max_edge_energy = 0.45,
+          .max_dominant_color_ratio = 0.85,
+          .min_unique_colors_5bit = 2U,
+          .min_mean_luma = 0.15,
+          .max_mean_luma = 0.85,
+      },
+      PlaytestRoiAssertion{
+          .name = "top_letterbox_margin",
+          .x0 = 0.0,
+          .y0 = 0.0,
+          .x1 = 1.0,
+          .y1 = 0.10,
+          .max_non_black_ratio = 0.005,
+          .max_mean_luma = 0.01,
+      },
+  };
+
+  // 2. Clean menu image passes all ROI assertions.
+  const auto pass_issues = FrameQualityAnalyzer::EvaluateRoiAssertions(menu_img, rois, 1U, 1U);
+  CHECK(pass_issues.empty());
+
+  // 3. Blanked-out text bar fails min_non_black_ratio, min_edge_energy, min_unique_colors_5bit,
+  //    and min_mean_luma while top_letterbox_margin still passes!
+  RgbaImage blank_bar = menu_img;
+  for (std::uint32_t y = 135U; y < 160U; ++y) {
+    for (std::uint32_t x = 80U; x < 240U; ++x) {
+      const std::size_t off = (static_cast<std::size_t>(y) * 320U + x) * 4U;
+      blank_bar.rgba[off + 0U] = 0U;
+      blank_bar.rgba[off + 1U] = 0U;
+      blank_bar.rgba[off + 2U] = 0U;
+    }
+  }
+  const auto blank_issues = FrameQualityAnalyzer::EvaluateRoiAssertions(blank_bar, rois, 2U, 2U);
+  REQUIRE_FALSE(blank_issues.empty());
+  for (const auto& iss : blank_issues) {
+    CHECK(iss.severity == IssueSeverity::kError);
+    CHECK(iss.category == IssueCategory::kAssertionFailed);
+    CHECK(iss.diagnosis.find("roi 'press_start_bar'") != std::string::npos);
+    CHECK(iss.diagnosis.find("actual=") != std::string::npos);
+    CHECK(iss.diagnosis.find("expected=") != std::string::npos);
+  }
+
+  // 4. Scrambled 2px white/black block noise in text bar + garbage bleed in top margin fails
+  //    max_edge_energy on press_start_bar and max_non_black_ratio on top_letterbox_margin!
+  RgbaImage scrambled = menu_img;
+  for (std::uint32_t y = 135U; y < 157U; ++y) {
+    for (std::uint32_t x = 80U; x < 240U; ++x) {
+      const std::uint8_t c = ((((x / 2U) + (y / 2U)) & 1U) != 0U) ? 255U : 0U;
+      const std::size_t off = (static_cast<std::size_t>(y) * 320U + x) * 4U;
+      scrambled.rgba[off + 0U] = c;
+      scrambled.rgba[off + 1U] = c;
+      scrambled.rgba[off + 2U] = c;
+    }
+  }
+  for (std::uint32_t y = 0U; y < 12U; ++y) {
+    for (std::uint32_t x = 0U; x < 160U; ++x) {
+      const std::size_t off = (static_cast<std::size_t>(y) * 320U + x) * 4U;
+      scrambled.rgba[off + 0U] = 200U;
+      scrambled.rgba[off + 1U] = 40U;
+      scrambled.rgba[off + 2U] = 200U;
+    }
+  }
+  const auto scram_issues = FrameQualityAnalyzer::EvaluateRoiAssertions(scrambled, rois, 3U, 3U);
+  bool saw_bar_scramble = false;
+  bool saw_margin_bleed = false;
+  for (const auto& iss : scram_issues) {
+    if (iss.diagnosis.find("roi 'press_start_bar' max_edge_energy") != std::string::npos) {
+      saw_bar_scramble = true;
+    }
+    if (iss.diagnosis.find("roi 'top_letterbox_margin' max_non_black_ratio") != std::string::npos) {
+      saw_margin_bleed = true;
+    }
+  }
+  CHECK(saw_bar_scramble);
+  CHECK(saw_margin_bleed);
+
+  // 5. End-to-end live PlaytestHarness ROI wiring on both `capture` and `assert_visual` steps.
+  const fs::path scratch_root = fs::temp_directory_path() / "xello_s85_roi_e2e_test";
+  std::error_code ec;
+  fs::remove_all(scratch_root, ec);
+  const std::vector<std::byte> guest_xex = BuildInteractivePlaytestGuestXex2();
+  EmulatorConfig emu_cfg{};
+  emu_cfg.gpu_backend = GpuBackendKind::kNull;
+  emu_cfg.audio_backend = AudioBackendKind::kNull;
+  emu_cfg.input_backend = InputBackendKind::kNull;
+  emu_cfg.enable_aot_cache = false;
+  emu_cfg.enable_vblank_thread = true;
+  emu_cfg.enable_audio_pump = false;
+
+  const auto fail_roi_script = PlaytestScript::LoadFromString(R"(
+name = "roi_live_fail_check"
+default_max_ms = 3000
+
+[[steps]]
+action = "wait"
+duration_ms = 600
+wait_swaps = 2
+
+[[steps]]
+action = "capture"
+label = "boot_cap"
+  [[steps.roi]]
+  name = "center_patch"
+  x0 = 0.25
+  y0 = 0.25
+  x1 = 0.75
+  y1 = 0.75
+  min_non_black_ratio = 0.90
+
+[[steps]]
+action = "assert_visual"
+label = "expect_margin_black_fail"
+  [[steps.roi]]
+  name = "top_bar_should_be_black"
+  x0 = 0.0
+  y0 = 0.0
+  x1 = 1.0
+  y1 = 0.12
+  max_non_black_ratio = 0.01
+)");
+  REQUIRE(fail_roi_script.ok);
+
+  PlaytestRunConfig run_cfg{};
+  run_cfg.output_dir = scratch_root;
+  run_cfg.max_ms = 3000U;
+  run_cfg.emit_auto_issues = false;
+
+  const PlaytestReport rep = PlaytestHarness::RunXexBuffer("roi_e2e.xex", guest_xex, emu_cfg,
+                                                           *fail_roi_script.script, run_cfg);
+  REQUIRE(rep.boot.ok);
+  CHECK_FALSE(rep.passed);
+  REQUIRE(rep.steps.size() == 3U);
+  CHECK(rep.steps[1].passed);        // capture center_patch passed
+  CHECK_FALSE(rep.steps[2].passed);  // assert_visual top_bar_should_be_black failed
+  REQUIRE(rep.issues.size() == 1U);
+  CHECK(rep.issues[0].category == IssueCategory::kAssertionFailed);
+  CHECK(rep.issues[0].diagnosis.find("roi 'top_bar_should_be_black'") != std::string::npos);
+
+  fs::remove_all(scratch_root, ec);
+}
+
+TEST_CASE(
+    "FrameQualityAnalyzer detects kGeometryExplosionSuspect on flat/Gouraud 3D wedges with "
+    "zero false positives",
+    "[runtime][playtest][visual][geometry_explosion][sprint85]") {
+  const VisualAnalyzerThresholds thr{};
+  CHECK(ToString(IssueCategory::kGeometryExplosionSuspect) == "geometry_explosion_suspect");
+  CHECK(static_cast<std::uint8_t>(IssueCategory::kGeometryExplosionSuspect) == 14U);
+
+  // 1. POSITIVE: Screen-filling flat-shaded & Gouraud-shaded exploded 3D triangle wedges trigger!
+  for (const bool gouraud : {false, true}) {
+    for (const auto [w, h] :
+         std::array<std::pair<std::uint32_t, std::uint32_t>, 2U>{{{320U, 180U}, {1280U, 720U}}}) {
+      const RgbaImage wedge = MakeExplodedWedgeImage(w, h, gouraud);
+      const FrameVisualMetrics wm = FrameQualityAnalyzer::Analyze(wedge);
+      INFO("gouraud=" << gouraud << " res=" << w << "x" << h
+                      << " span_ratio=" << wm.geometry_explosion_flat_span_ratio
+                      << " non_black=" << wm.non_black_ratio << " dom=" << wm.dominant_color_ratio);
+      CHECK(wm.non_black_ratio >= 0.35);
+      CHECK(wm.dominant_color_ratio < 0.90);
+      CHECK(wm.geometry_explosion_flat_span_ratio > thr.max_geometry_explosion_span_ratio);
+      const auto issues =
+          FrameQualityAnalyzer::DetectVisualAnomalies(wm, 0U, 1U, "wedge.png", "", thr);
+      REQUIRE(HasIssueCategory(issues, IssueCategory::kGeometryExplosionSuspect));
+      for (const auto& iss : issues) {
+        if (iss.category == IssueCategory::kGeometryExplosionSuspect) {
+          CHECK(iss.severity == IssueSeverity::kWarning);
+          CHECK(iss.suggested_subsystem == "cpu-a64 (vupkd3d128) / gpu-ucode (vfetch)");
+        }
+      }
+    }
+  }
+
+  // 2. NEGATIVE A: Clean textured 3D road/landscape scene (even with straight diagonal curb edges
+  //    and a 36% sky gradient!) has zero false positives.
+  const RgbaImage road_3d = MakeTextured3dRoadSceneImage(640U, 360U);
+  const FrameVisualMetrics road_m = FrameQualityAnalyzer::Analyze(road_3d);
+  INFO("road_3d span_ratio=" << road_m.geometry_explosion_flat_span_ratio);
+  CHECK(road_m.geometry_explosion_flat_span_ratio < thr.max_geometry_explosion_span_ratio);
+  CHECK_FALSE(HasIssueCategory(
+      FrameQualityAnalyzer::DetectVisualAnomalies(road_m, 0U, 1U, "road.png", "", thr),
+      IssueCategory::kGeometryExplosionSuspect));
+
+  // 3. NEGATIVE B: Clean smooth 2D horizontal/vertical/diagonal gradients have zero false
+  //    positives.
+  RgbaImage smooth_grad = MakeSolidImage(320U, 180U, 0U, 0U, 0U, 255U);
+  for (std::uint32_t y = 0U; y < 180U; ++y) {
+    for (std::uint32_t x = 0U; x < 320U; ++x) {
+      const std::size_t off = (static_cast<std::size_t>(y) * 320U + x) * 4U;
+      smooth_grad.rgba[off + 0U] = static_cast<std::uint8_t>((x * 220U) / 320U + 20U);
+      smooth_grad.rgba[off + 1U] = static_cast<std::uint8_t>((y * 200U) / 180U + 25U);
+      smooth_grad.rgba[off + 2U] = static_cast<std::uint8_t>(230U - ((x + y) * 160U) / 500U);
+    }
+  }
+  const FrameVisualMetrics grad_m = FrameQualityAnalyzer::Analyze(smooth_grad);
+  CHECK(grad_m.geometry_explosion_flat_span_ratio == Catch::Approx(0.0));
+  CHECK_FALSE(HasIssueCategory(
+      FrameQualityAnalyzer::DetectVisualAnomalies(grad_m, 0U, 1U, "grad.png", "", thr),
+      IssueCategory::kGeometryExplosionSuspect));
+
+  // 4. NEGATIVE C: Legal / disclaimer text screen on dark background has zero false positives.
+  RgbaImage text_screen = MakeSolidImage(640U, 360U, 4U, 4U, 6U, 255U);
+  for (std::uint32_t line = 0U; line < 10U; ++line) {
+    const std::uint32_t y_base = 50U + line * 26U;
+    for (std::uint32_t y = y_base; y < y_base + 12U; ++y) {
+      for (std::uint32_t x = 70U; x < 570U; ++x) {
+        if (((x / 7U + line) % 3U != 0U) && (((x + y * 3U) % 4U) != 0U)) {
+          const std::size_t off = (static_cast<std::size_t>(y) * 640U + x) * 4U;
+          text_screen.rgba[off + 0U] = 225U;
+          text_screen.rgba[off + 1U] = 225U;
+          text_screen.rgba[off + 2U] = 230U;
+        }
+      }
+    }
+  }
+  const FrameVisualMetrics text_m = FrameQualityAnalyzer::Analyze(text_screen);
+  CHECK(text_m.geometry_explosion_flat_span_ratio == Catch::Approx(0.0));
+  CHECK_FALSE(HasIssueCategory(
+      FrameQualityAnalyzer::DetectVisualAnomalies(text_m, 0U, 1U, "text.png", "", thr),
+      IssueCategory::kGeometryExplosionSuspect));
+
+  // 5. NEGATIVE D: Letterboxed & pillarboxed widescreen splash logo has zero false positives.
+  RgbaImage letterbox_splash = MakeSolidImage(640U, 360U, 0U, 0U, 0U, 255U);
+  for (std::uint32_t y = 54U; y < 306U; ++y) {
+    for (std::uint32_t x = 96U; x < 544U; ++x) {
+      const std::size_t off = (static_cast<std::size_t>(y) * 640U + x) * 4U;
+      // Smooth studio backdrop inside 15%..85% viewport + centered circular emblem.
+      double r = 24.0 + 0.12 * static_cast<double>(y - 54U);
+      double g = 34.0 + 0.16 * static_cast<double>(y - 54U);
+      double b = 68.0 + 0.20 * static_cast<double>(x - 96U) * 0.4;
+      const double dx = static_cast<double>(x) - 320.0;
+      const double dy = static_cast<double>(y) - 180.0;
+      if (dx * dx + dy * dy < 52.0 * 52.0) {
+        r = 235.0;
+        g = 185.0;
+        b = 55.0;
+      }
+      letterbox_splash.rgba[off + 0U] = static_cast<std::uint8_t>(std::clamp(r, 0.0, 255.0));
+      letterbox_splash.rgba[off + 1U] = static_cast<std::uint8_t>(std::clamp(g, 0.0, 255.0));
+      letterbox_splash.rgba[off + 2U] = static_cast<std::uint8_t>(std::clamp(b, 0.0, 255.0));
+    }
+  }
+  const FrameVisualMetrics splash_m = FrameQualityAnalyzer::Analyze(letterbox_splash);
+  CHECK(splash_m.geometry_explosion_flat_span_ratio < thr.max_geometry_explosion_span_ratio);
+  CHECK_FALSE(HasIssueCategory(
+      FrameQualityAnalyzer::DetectVisualAnomalies(splash_m, 0U, 1U, "splash.png", "", thr),
+      IssueCategory::kGeometryExplosionSuspect));
+
+  // 6. Live E2E `forbid_geometry_explosion = true` + JSON serialization check.
+  const fs::path scratch_root = fs::temp_directory_path() / "xello_s85_geo_explosion_e2e";
+  std::error_code ec;
+  fs::remove_all(scratch_root, ec);
+
+  const std::vector<std::byte> wedge_xex =
+      BuildFadeOrWedgePlaytestGuestXex2(/*black_until_swap=*/0, /*render_exploded_wedge=*/true);
+  EmulatorConfig emu_cfg{};
+  emu_cfg.gpu_backend = GpuBackendKind::kNull;
+  emu_cfg.audio_backend = AudioBackendKind::kNull;
+  emu_cfg.input_backend = InputBackendKind::kNull;
+  emu_cfg.enable_aot_cache = false;
+  emu_cfg.enable_vblank_thread = true;
+  emu_cfg.enable_audio_pump = false;
+
+  const auto wedge_script = PlaytestScript::LoadFromString(R"(
+name = "forbid_wedge_e2e"
+default_max_ms = 3000
+
+[[steps]]
+action = "wait"
+duration_ms = 800
+wait_swaps = 2
+
+[[steps]]
+action = "capture"
+label = "exploded_frame"
+
+[[steps]]
+action = "assert_visual"
+label = "reject_geometry_explosion"
+forbid_geometry_explosion = true
+)");
+  REQUIRE(wedge_script.ok);
+
+  PlaytestRunConfig run_cfg{};
+  run_cfg.output_dir = scratch_root;
+  run_cfg.max_ms = 3000U;
+  run_cfg.emit_auto_issues = true;
+
+  const PlaytestReport rep = PlaytestHarness::RunXexBuffer("wedge_guest.xex", wedge_xex, emu_cfg,
+                                                           *wedge_script.script, run_cfg);
+  REQUIRE(rep.boot.ok);
+  CHECK_FALSE(rep.passed);
+  REQUIRE(rep.steps.size() == 3U);
+  CHECK_FALSE(rep.steps[2].passed);
+  CHECK(HasIssueCategory(rep.issues, IssueCategory::kGeometryExplosionSuspect));
+
+  bool saw_error_wedge = false;
+  for (const auto& iss : rep.issues) {
+    if (iss.category == IssueCategory::kGeometryExplosionSuspect &&
+        iss.severity == IssueSeverity::kError) {
+      saw_error_wedge = true;
+      CHECK(iss.suggested_subsystem == "cpu-a64 (vupkd3d128) / gpu-ucode (vfetch)");
+    }
+  }
+  CHECK(saw_error_wedge);
+
+  const std::string json = PlaytestHarness::SerializeReportJson(rep);
+  CHECK(json.find(R"("geometry_explosion_flat_span_ratio": )") != std::string::npos);
+  CHECK(json.find(R"("code": "geometry_explosion_suspect")") != std::string::npos);
+
+  fs::remove_all(scratch_root, ec);
+}

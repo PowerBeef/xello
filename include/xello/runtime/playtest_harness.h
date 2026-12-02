@@ -84,6 +84,23 @@ enum class PlaytestAction : std::uint8_t {
 [[nodiscard]] std::int16_t NormalizedStickToInt16(double value) noexcept;
 [[nodiscard]] std::uint8_t NormalizedTriggerToUint8(double value) noexcept;
 
+struct PlaytestRoiAssertion {
+  std::string name;
+  double x0 = 0.0;
+  double y0 = 0.0;
+  double x1 = 1.0;
+  double y1 = 1.0;
+
+  std::optional<double> min_non_black_ratio;
+  std::optional<double> max_non_black_ratio;
+  std::optional<double> min_edge_energy;
+  std::optional<double> max_edge_energy;
+  std::optional<double> max_dominant_color_ratio;
+  std::optional<std::uint32_t> min_unique_colors_5bit;
+  std::optional<double> min_mean_luma;
+  std::optional<double> max_mean_luma;
+};
+
 struct PlaytestStep {
   PlaytestAction action = PlaytestAction::kWait;
   std::string label;
@@ -107,6 +124,8 @@ struct PlaytestStep {
   std::uint32_t release_after_ms = 0U;
   std::uint32_t ramp_ms = 0U;
   std::uint32_t wait_swaps = 0U;
+  std::uint32_t settle_non_black_swaps = 0U;
+  std::optional<double> settle_min_non_black_ratio;
 
   // Capture & visual assertions.
   std::string golden_file;
@@ -116,6 +135,9 @@ struct PlaytestStep {
   std::optional<double> max_tile_seam_score;
   std::optional<double> max_magenta_ratio;
   std::optional<double> min_golden_ssim;
+  std::optional<bool> forbid_geometry_explosion;
+  std::optional<double> max_geometry_explosion_span_ratio;
+  std::vector<PlaytestRoiAssertion> rois;
 
   // Performance assertions.
   std::optional<double> min_fps;
@@ -172,6 +194,7 @@ struct FrameVisualMetrics {
   double edge_energy = 0.0;
   double magenta_missing_shader_ratio = 0.0;
   double tile_seam_score = 0.0;
+  double geometry_explosion_flat_span_ratio = 0.0;
 
   bool has_prev_comparison = false;
   double frame_diff_mad = 0.0;
@@ -274,6 +297,7 @@ struct VisualAnalyzerThresholds {
   double flicker_max_ssim = 0.70;
   double max_tile_seam_score = 1.25;
   double max_magenta_ratio = 0.02;
+  double max_geometry_explosion_span_ratio = 0.58;
   double default_min_golden_ssim = 0.95;
   double min_ref_structural_ssim = 0.0;
   double max_ref_color_hist_distance = 1.0;
@@ -306,6 +330,7 @@ enum class IssueCategory : std::uint8_t {
   kUnimplementedKernelOrdinal = 11U,
   kAssertionFailed = 12U,
   kDeadColorChannel = 13U,
+  kGeometryExplosionSuspect = 14U,
 };
 
 [[nodiscard]] std::string_view ToString(IssueSeverity severity) noexcept;
@@ -348,6 +373,14 @@ class FrameQualityAnalyzer {
       std::span<const std::uint8_t> tier_a_rgba, std::span<const std::uint8_t> tier_b_rgba,
       std::uint32_t width, std::uint32_t height, double min_ssim = 0.98,
       double max_color_hist_distance = 0.05, std::uint8_t pixel_tolerance = 2U);
+
+  [[nodiscard]] static RgbaImage CropNormalizedRoi(const RgbaImage& image, double x0, double y0,
+                                                   double x1, double y1);
+
+  [[nodiscard]] static std::vector<PlaytestIssue> EvaluateRoiAssertions(
+      const RgbaImage& image, std::span<const PlaytestRoiAssertion> rois,
+      std::size_t step_index = 0U, std::uint64_t frame_index = 0U,
+      std::string_view screenshot_path = {}, std::string_view diff_path = {});
 
   [[nodiscard]] static std::vector<PlaytestIssue> DetectVisualAnomalies(
       const FrameVisualMetrics& metrics, std::size_t step_index, std::uint64_t frame_index,

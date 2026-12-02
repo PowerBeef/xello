@@ -204,6 +204,14 @@ deprecated_tokens = [
 ]
 dep_hits: list[str] = []
 jit_wx_re = re.compile(r"\bpthread_jit_write_protect_np\b")
+internal_anchor_handle_re = re.compile(
+    r"\bAddHandle\s*\(\s*[A-Za-z0-9_]*(?:lifetime|anchor|hub|singleton)[A-Za-z0-9_]*",
+    re.I,
+)
+reg_exports_fn_re = re.compile(
+    r"\bRegister[A-Za-z0-9_]*Exports\s*\([^)]*\)\s*\{(.*?)\n\}",
+    re.S,
+)
 code_files = walk_files(
     ["include", "src", "app", "shaders"],
     exts={".h", ".hpp", ".c", ".cc", ".cpp", ".mm", ".swift", ".metal"},
@@ -212,6 +220,15 @@ for fp in code_files:
     rel = fp.relative_to(repo_root).as_posix()
     stripped = strip_c_comments(fp.read_text(encoding="utf-8", errors="replace"))
     check_jit_wx = rel.startswith(("include/", "src/")) and rel != "src/cpu/a64/jit_code_writer.cc"
+    check_kernel_anchor = rel.startswith("src/kernel/")
+    if check_kernel_anchor:
+        for m_exp in reg_exports_fn_re.finditer(stripped):
+            if "AddHandle(" in m_exp.group(1):
+                line_no = stripped[: m_exp.start()].count("\n") + 1
+                dep_hits.append(
+                    f"{rel}:{line_no}: Register*Exports must not call AddHandle() "
+                    "(use RegisterGuestObject with a 0xFFFFFFF* sentinel so ActiveHandleCount() stays 0)"
+                )
     for idx, line in enumerate(stripped.splitlines(), start=1):
         # Also ignore comment lines inside embedded R"MSL(...)MSL" shader string literals.
         if line.lstrip().startswith("//"):
@@ -224,10 +241,15 @@ for fp in code_files:
                 f"{rel}:{idx}: direct 'pthread_jit_write_protect_np' forbidden outside "
                 "src/cpu/a64/jit_code_writer.cc (use xello::cpu::a64::JitCodeWriter)"
             )
+        if check_kernel_anchor and internal_anchor_handle_re.search(line):
+            dep_hits.append(
+                f"{rel}:{idx}: internal HLE lifetime/anchor/hub object passed to AddHandle() "
+                "(use RegisterGuestObject so ActiveHandleCount() == 0 across boot/shutdown)"
+            )
 if dep_hits:
-    fail(3, "Zero deprecated macOS 27 APIs, swift-mlx & raw JIT W^X", dep_hits)
+    fail(3, "Zero deprecated macOS 27 APIs, swift-mlx, raw JIT W^X & anchor AddHandle", dep_hits)
 else:
-    ok(3, "Zero deprecated macOS 27 APIs, swift-mlx & raw JIT W^X", f"{len(code_files)} files clean")
+    ok(3, "Zero deprecated macOS 27 APIs, swift-mlx, raw JIT W^X & anchor AddHandle", f"{len(code_files)} files clean")
 
 # ---------------------------------------------------------------------------
 # [04/11] Zero hardcoded /Users/ (code + docs) or games/SystemUpdate asset paths
@@ -494,20 +516,62 @@ for tf in toml_files:
         toml_errors.append(f"{rel}: TOML parse error: {exc}")
 
 registered_cvars: set[str] = set()
-reg_two_arg_re = re.compile(r'Register\s*<[^>]+>\s*\(\s*"([^"]+)"\s*,\s*"([^"]+)"', re.S)
-reg_one_arg_re = re.compile(r'Register\s*<[^>]+>\s*\(\s*"([A-Za-z0-9_]+\.[A-Za-z0-9_]+)"', re.S)
+captured_cvars: set[str] = set()
+reg_two_arg_re = re.compile(
+    r"([=]|(?:\(\s*void\s*\)\s*)?)[A-Za-z0-9_:().>\-\s]*?\bRegister\s*<[^>]+>\s*\(\s*\"([^\"]+)\"\s*,\s*\"([^\"]+)\"",
+    re.S,
+)
+reg_one_arg_re = re.compile(
+    r"([=]|(?:\(\s*void\s*\)\s*)?)[A-Za-z0-9_:().>\-\s]*?\bRegister\s*<[^>]+>\s*\(\s*\"([A-Za-z0-9_]+\.[A-Za-z0-9_]+)\"",
+    re.S,
+)
 reg_macro_re = re.compile(
     r'XELLO_DEFINE_CVAR(?:_BOOL|_INT64|_UINT64|_DOUBLE|_STRING)?\s*\(\s*(?:[^,"]+\s*,\s*)?([A-Za-z0-9_]+)\s*,\s*([A-Za-z0-9_]+)\s*,',
     re.S,
 )
-for sf in walk_files(["src"], exts={".cc", ".cpp", ".mm", ".h", ".hpp"}):
+cvar_scan_texts: dict[str, str] = {}
+for sf in walk_files(["src", "include"], exts={".cc", ".cpp", ".mm", ".h", ".hpp"}):
+    rel_sf = sf.relative_to(repo_root).as_posix()
     txt = strip_c_comments(sf.read_text(encoding="utf-8", errors="replace"))
+    cvar_scan_texts[rel_sf] = txt
+    if not rel_sf.startswith("src/"):
+        continue
     for m in reg_two_arg_re.finditer(txt):
-        registered_cvars.add(f"{m.group(1)}.{m.group(2)}".replace("-", "_").lower())
+        full = f"{m.group(2)}.{m.group(3)}".replace("-", "_").lower()
+        registered_cvars.add(full)
+        if "=" in m.group(1):
+            captured_cvars.add(full)
     for m in reg_one_arg_re.finditer(txt):
-        registered_cvars.add(m.group(1).replace("-", "_").lower())
+        full = m.group(2).replace("-", "_").lower()
+        registered_cvars.add(full)
+        if "=" in m.group(1):
+            captured_cvars.add(full)
     for m in reg_macro_re.finditer(txt):
-        registered_cvars.add(f"{m.group(1)}.{m.group(2)}".replace("-", "_").lower())
+        full = f"{m.group(1)}.{m.group(2)}".replace("-", "_").lower()
+        registered_cvars.add(full)
+        captured_cvars.add(full)
+
+# Verify every non-handle-captured CVar has >= 1 runtime read/lookup callsite in src/ or include/
+# (ignoring registration-guard `!reg.Find("cat.name").has_value()` checks and `--cat.name=` CLI help strings).
+for full_cvar in sorted(registered_cvars - captured_cvars):
+    cat_part, name_part = full_cvar.split(".", 1)
+    guard_re = re.compile(
+        r"!\s*[A-Za-z0-9_.()>\-]*Find\s*\(\s*\"" + re.escape(full_cvar) + r"\"\s*\)\s*\.has_value\(\)",
+        re.I,
+    )
+    set_bridge_re = re.compile(
+        r"SetBridgeCVar\s*<[^>]+>\s*\(\s*\"" + re.escape(cat_part) + r"\"\s*,\s*\"" + re.escape(name_part) + r"\"",
+        re.I,
+    )
+    consumer_hits = 0
+    for rel_sf, txt in cvar_scan_texts.items():
+        cleaned = guard_re.sub("", txt)
+        cleaned = set_bridge_re.sub("", cleaned)
+        consumer_hits += cleaned.lower().count(f'"{full_cvar}"')
+    if consumer_hits == 0:
+        toml_errors.append(
+            f"Registered CVar '{full_cvar}' has 0 runtime read/lookup callsites in src/ or include/ (dead consumer)"
+        )
 
 def flatten_toml_keys(tbl: dict, prefix: str = "") -> list[str]:
     keys: list[str] = []
@@ -635,10 +699,16 @@ for mf in md_files:
                 if frag not in anchors:
                     link_errors.append(f"{rel}:{line_no}: broken anchor '#{frag}' in {target.name}")
 
+readme_path = repo_root / "README.md"
+if readme_path.is_file():
+    for idx_rm, line_rm in enumerate(readme_path.read_text(encoding="utf-8", errors="replace").splitlines(), start=1):
+        if "\u2014" in line_rm or "\u2013" in line_rm:
+            link_errors.append(f"README.md:{idx_rm}: forbidden em-dash or en-dash (use clean human punctuation)")
+
 if link_errors:
-    fail(9, "Markdown relative/file:// links & anchors", link_errors)
+    fail(9, "Markdown relative/file:// links, anchors & README prose", link_errors)
 else:
-    ok(9, "Markdown relative/file:// links & anchors", f"{total_links} links across {len(md_files)} docs verified")
+    ok(9, "Markdown relative/file:// links, anchors & README prose", f"{total_links} links across {len(md_files)} docs verified")
 
 # ---------------------------------------------------------------------------
 # [10/11] Xcode .xcfilelist freshness (when build/xello_core_inputs.xcfilelist exists)

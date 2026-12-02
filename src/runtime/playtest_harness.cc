@@ -707,6 +707,348 @@ constexpr double k_stall_min_duration_ms = 3000.0;
          0.0722 * static_cast<double>(b);
 }
 
+constexpr double k_black_luma_threshold = 4.0 / 255.0;
+
+[[nodiscard]] double ComputeNonBlackRatio(const RgbaImage& image) noexcept {
+  if (image.empty()) {
+    return 0.0;
+  }
+  const std::size_t pixels = image.pixel_count();
+  std::uint64_t non_black = 0U;
+  for (std::size_t i = 0U; i < pixels; ++i) {
+    const std::size_t off = i * 4U;
+    if (PixelLuma01(image.rgba[off + 0U], image.rgba[off + 1U], image.rgba[off + 2U]) >
+        k_black_luma_threshold) {
+      ++non_black;
+    }
+  }
+  return static_cast<double>(non_black) / static_cast<double>(pixels);
+}
+
+[[nodiscard]] int MaxRgbAbsDiff(const RgbaImage& img, std::size_t idx_a,
+                                std::size_t idx_b) noexcept {
+  const std::size_t oa = idx_a * 4U;
+  const std::size_t ob = idx_b * 4U;
+  const int dr =
+      std::abs(static_cast<int>(img.rgba[oa + 0U]) - static_cast<int>(img.rgba[ob + 0U]));
+  const int dg =
+      std::abs(static_cast<int>(img.rgba[oa + 1U]) - static_cast<int>(img.rgba[ob + 1U]));
+  const int db =
+      std::abs(static_cast<int>(img.rgba[oa + 2U]) - static_cast<int>(img.rgba[ob + 2U]));
+  return std::max({dr, dg, db});
+}
+
+// Measures the fraction of non-black interior scanline and diagonal spans in the central active
+// viewport ([0.15..0.85, 0.15..0.85], excluding letterbox/pillarbox bars) covered by long
+// (>= 64px scaled to width) smooth/flat linear ramps (|second_derivative| <= 1 per RGB channel),
+// gated on elevated global non_black_ratio (>= 0.35), non-uniform global palette
+// (dominant_color_ratio < 0.90), and straight oblique (non-axis-aligned, non-circular) polygon
+// wedge boundaries so clean gradients, curved shading, text screens, and letterboxed logos have
+// zero false positives.
+[[nodiscard]] double ComputeGeometryExplosionFlatSpanRatio(const RgbaImage& image,
+                                                           std::span<const float> luma,
+                                                           double non_black_ratio,
+                                                           double dominant_color_ratio) {
+  if (image.empty() || non_black_ratio < 0.35 || dominant_color_ratio >= 0.90) {
+    return 0.0;
+  }
+  const std::uint32_t w = image.width;
+  const std::uint32_t h = image.height;
+  if (w < 32U || h < 32U || luma.size() != image.pixel_count()) {
+    return 0.0;
+  }
+
+  const auto x0 = static_cast<std::uint32_t>(std::floor(0.15 * static_cast<double>(w)));
+  const auto y0 = static_cast<std::uint32_t>(std::floor(0.15 * static_cast<double>(h)));
+  const auto x1 = std::min<std::uint32_t>(
+      w, static_cast<std::uint32_t>(std::ceil(0.85 * static_cast<double>(w))));
+  const auto y1 = std::min<std::uint32_t>(
+      h, static_cast<std::uint32_t>(std::ceil(0.85 * static_cast<double>(h))));
+  if (x1 <= x0 + 20U || y1 <= y0 + 20U) {
+    return 0.0;
+  }
+  const std::uint32_t cw = x1 - x0;
+  const std::uint32_t ch = y1 - y0;
+  const int cw_i = static_cast<int>(cw);
+  const int ch_i = static_cast<int>(ch);
+
+  // 1. Detect local-peak contrast edges in the central region and verify continuous, collinear
+  //    oblique (non-horizontal, non-vertical, non-curved) polygon wedge boundaries.
+  constexpr int k_edge_step_min = 20;
+  std::vector<std::uint8_t> h_edge(static_cast<std::size_t>(cw) * ch, 0U);
+  std::vector<std::uint8_t> v_edge(static_cast<std::size_t>(cw) * ch, 0U);
+
+  const auto h_grad = [&](std::uint32_t gx, std::uint32_t gy) noexcept -> int {
+    if (gx < 1U || gx + 1U >= w) {
+      return 0;
+    }
+    const std::size_t row = static_cast<std::size_t>(gy) * w;
+    return MaxRgbAbsDiff(image, row + gx - 1U, row + gx + 1U);
+  };
+  const auto v_grad = [&](std::uint32_t gx, std::uint32_t gy) noexcept -> int {
+    if (gy < 1U || gy + 1U >= h) {
+      return 0;
+    }
+    return MaxRgbAbsDiff(image, static_cast<std::size_t>(gy - 1U) * w + gx,
+                         static_cast<std::size_t>(gy + 1U) * w + gx);
+  };
+
+  for (std::uint32_t ry = 0U; ry < ch; ++ry) {
+    const std::uint32_t gy = y0 + ry;
+    const std::size_t crow = static_cast<std::size_t>(ry) * cw;
+    for (std::uint32_t rx = 0U; rx < cw; ++rx) {
+      const std::uint32_t gx = x0 + rx;
+      const int hg = h_grad(gx, gy);
+      if (hg >= k_edge_step_min && hg > h_grad(gx > 0U ? gx - 1U : gx, gy) &&
+          hg >= h_grad(gx + 1U < w ? gx + 1U : gx, gy)) {
+        h_edge[crow + rx] = 1U;
+      }
+      const int vg = v_grad(gx, gy);
+      if (vg >= k_edge_step_min && vg > v_grad(gx, gy > 0U ? gy - 1U : gy) &&
+          vg >= v_grad(gx, gy + 1U < h ? gy + 1U : gy)) {
+        v_edge[crow + rx] = 1U;
+      }
+    }
+  }
+
+  const int raw_ky2 = std::clamp<int>(
+      static_cast<int>(std::lround(48.0 * static_cast<double>(h) / 720.0)), 8, ch_i / 3);
+  const int ky2 = std::max(8, (raw_ky2 / 4) * 4);
+  const int ky_q = ky2 / 4;
+
+  const int raw_kx2 = std::clamp<int>(
+      static_cast<int>(std::lround(48.0 * static_cast<double>(w) / 1280.0)), 8, cw_i / 3);
+  const int kx2 = std::max(8, (raw_kx2 / 4) * 4);
+  const int kx_q = kx2 / 4;
+
+  const auto has_h_edge_near = [&](int ry, int rx_lo, int rx_hi) noexcept -> bool {
+    if (ry < 0 || ry >= ch_i) {
+      return false;
+    }
+    const int lo = std::max(0, rx_lo);
+    const int hi = std::min(cw_i - 1, rx_hi);
+    const std::size_t row = static_cast<std::size_t>(ry) * cw;
+    for (int x = lo; x <= hi; ++x) {
+      if (h_edge[row + static_cast<std::size_t>(x)] != 0U) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const auto has_v_edge_near = [&](int rx, int ry_lo, int ry_hi) noexcept -> bool {
+    if (rx < 0 || rx >= cw_i) {
+      return false;
+    }
+    const int lo = std::max(0, ry_lo);
+    const int hi = std::min(ch_i - 1, ry_hi);
+    for (int y = lo; y <= hi; ++y) {
+      if (v_edge[static_cast<std::size_t>(y) * cw + static_cast<std::size_t>(rx)] != 0U) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  std::uint32_t oblique_collinear_edges = 0U;
+  for (int ry = ky2; ry + ky2 < ch_i; ++ry) {
+    const std::size_t crow = static_cast<std::size_t>(ry) * cw;
+    const std::size_t up_row = static_cast<std::size_t>(ry - ky2) * cw;
+    for (int rx = 0; rx < cw_i; ++rx) {
+      if (h_edge[crow + static_cast<std::size_t>(rx)] == 0U) {
+        continue;
+      }
+      const int up_lo = std::max(0, rx - 2 * ky2);
+      const int up_hi = std::min(cw_i - 1, rx + 2 * ky2);
+      bool matched = false;
+      for (int rx_up = up_lo; rx_up <= up_hi; ++rx_up) {
+        if (h_edge[up_row + static_cast<std::size_t>(rx_up)] == 0U) {
+          continue;
+        }
+        const int dx = rx - rx_up;
+        if (std::abs(dx) < 2) {
+          continue;  // Strictly vertical edge — not an oblique 3D triangle wedge.
+        }
+        const int rx_dn = rx + dx;
+        if (!has_h_edge_near(ry + ky2, rx_dn - 1, rx_dn + 1)) {
+          continue;
+        }
+        // Verify continuous collinear edge across intermediate steps so disconnected rows of text
+        // separated by blank inter-line spacing never match as a continuous triangle edge.
+        bool all_steps_ok = true;
+        for (const int dy_step : {-3 * ky_q, -2 * ky_q, -ky_q, -2, 2, ky_q, 2 * ky_q, 3 * ky_q}) {
+          const int pred_x = rx + static_cast<int>(std::lround(
+                                      (static_cast<double>(dy_step) * static_cast<double>(dx)) /
+                                      static_cast<double>(ky2)));
+          if (!has_h_edge_near(ry + dy_step, pred_x - 2, pred_x + 2)) {
+            all_steps_ok = false;
+            break;
+          }
+        }
+        if (all_steps_ok) {
+          matched = true;
+          break;
+        }
+      }
+      if (matched) {
+        ++oblique_collinear_edges;
+      }
+    }
+  }
+
+  for (int rx = kx2; rx + kx2 < cw_i; ++rx) {
+    for (int ry = 0; ry < ch_i; ++ry) {
+      if (v_edge[static_cast<std::size_t>(ry) * cw + static_cast<std::size_t>(rx)] == 0U) {
+        continue;
+      }
+      const int left_lo = std::max(0, ry - 2 * kx2);
+      const int left_hi = std::min(ch_i - 1, ry + 2 * kx2);
+      bool matched = false;
+      for (int ry_l = left_lo; ry_l <= left_hi; ++ry_l) {
+        if (v_edge[static_cast<std::size_t>(ry_l) * cw + static_cast<std::size_t>(rx - kx2)] ==
+            0U) {
+          continue;
+        }
+        const int dy = ry - ry_l;
+        if (std::abs(dy) < 2) {
+          continue;  // Strictly horizontal edge — not an oblique 3D triangle wedge.
+        }
+        const int ry_r = ry + dy;
+        if (!has_v_edge_near(rx + kx2, ry_r - 1, ry_r + 1)) {
+          continue;
+        }
+        bool all_steps_ok = true;
+        for (const int dx_step : {-3 * kx_q, -2 * kx_q, -kx_q, -2, 2, kx_q, 2 * kx_q, 3 * kx_q}) {
+          const int pred_y = ry + static_cast<int>(std::lround(
+                                      (static_cast<double>(dx_step) * static_cast<double>(dy)) /
+                                      static_cast<double>(kx2)));
+          if (!has_v_edge_near(rx + dx_step, pred_y - 2, pred_y + 2)) {
+            all_steps_ok = false;
+            break;
+          }
+        }
+        if (all_steps_ok) {
+          matched = true;
+          break;
+        }
+      }
+      if (matched) {
+        ++oblique_collinear_edges;
+      }
+    }
+  }
+
+  const std::uint32_t min_oblique_edges =
+      std::max<std::uint32_t>(8U, (std::min(cw, ch) * 12U) / 100U);
+  if (oblique_collinear_edges < min_oblique_edges) {
+    return 0.0;
+  }
+
+  // 2. Measure the fraction of non-black central scanline + diagonal visits covered by long
+  //    (>= 64px scaled to width) smooth/flat linear ramps (|second_derivative| <= 1 per channel).
+  const std::uint32_t min_h_span = std::max<std::uint32_t>(8U, (64U * w + 640U) / 1280U);
+  const std::uint32_t min_d_span = std::max<std::uint32_t>(6U, (45U * w + 640U) / 1280U);
+
+  std::uint64_t total_non_black_visits = 0U;
+  std::uint64_t long_ramp_visits = 0U;
+
+  const auto accumulate_line = [&](std::uint32_t sx, std::uint32_t sy, int dx, int dy,
+                                   std::uint32_t len, std::uint32_t min_span) noexcept {
+    if (len < min_span) {
+      return;
+    }
+    for (std::uint32_t k = 0U; k < len; ++k) {
+      const auto gx = static_cast<std::uint32_t>(static_cast<int>(sx) + static_cast<int>(k) * dx);
+      const auto gy = static_cast<std::uint32_t>(static_cast<int>(sy) + static_cast<int>(k) * dy);
+      if (luma[static_cast<std::size_t>(gy) * w + gx] > k_black_luma_threshold) {
+        ++total_non_black_visits;
+      }
+    }
+
+    std::uint32_t last_counted_plus_one = 0U;
+    std::uint32_t run_start = 0U;
+    bool in_run = false;
+    const auto flush_run = [&](std::uint32_t run_end_exclusive) noexcept {
+      const std::uint32_t seg_first = run_start - 1U;
+      const std::uint32_t seg_last = run_end_exclusive;
+      const std::uint32_t seg_len = seg_last - seg_first + 1U;
+      if (seg_len >= min_span) {
+        const std::uint32_t count_from = std::max(seg_first, last_counted_plus_one);
+        if (seg_last >= count_from) {
+          long_ramp_visits += (seg_last - count_from + 1U);
+          last_counted_plus_one = seg_last + 1U;
+        }
+      }
+    };
+
+    for (std::uint32_t k = 1U; k + 1U < len; ++k) {
+      const auto gx0 =
+          static_cast<std::uint32_t>(static_cast<int>(sx) + static_cast<int>(k - 1U) * dx);
+      const auto gy0 =
+          static_cast<std::uint32_t>(static_cast<int>(sy) + static_cast<int>(k - 1U) * dy);
+      const auto gx1 = static_cast<std::uint32_t>(static_cast<int>(sx) + static_cast<int>(k) * dx);
+      const auto gy1 = static_cast<std::uint32_t>(static_cast<int>(sy) + static_cast<int>(k) * dy);
+      const auto gx2 =
+          static_cast<std::uint32_t>(static_cast<int>(sx) + static_cast<int>(k + 1U) * dx);
+      const auto gy2 =
+          static_cast<std::uint32_t>(static_cast<int>(sy) + static_cast<int>(k + 1U) * dy);
+
+      const std::size_t i0 = static_cast<std::size_t>(gy0) * w + gx0;
+      const std::size_t i1 = static_cast<std::size_t>(gy1) * w + gx1;
+      const std::size_t i2 = static_cast<std::size_t>(gy2) * w + gx2;
+
+      bool smooth = false;
+      if (luma[i0] > k_black_luma_threshold && luma[i1] > k_black_luma_threshold &&
+          luma[i2] > k_black_luma_threshold && MaxRgbAbsDiff(image, i0, i1) <= 16 &&
+          MaxRgbAbsDiff(image, i1, i2) <= 16) {
+        const int r0 = image.rgba[i0 * 4U + 0U];
+        const int g0 = image.rgba[i0 * 4U + 1U];
+        const int b0 = image.rgba[i0 * 4U + 2U];
+        const int r1 = image.rgba[i1 * 4U + 0U];
+        const int g1 = image.rgba[i1 * 4U + 1U];
+        const int b1 = image.rgba[i1 * 4U + 2U];
+        const int r2 = image.rgba[i2 * 4U + 0U];
+        const int g2 = image.rgba[i2 * 4U + 1U];
+        const int b2 = image.rgba[i2 * 4U + 2U];
+        smooth = (std::abs(r2 - 2 * r1 + r0) <= 1) && (std::abs(g2 - 2 * g1 + g0) <= 1) &&
+                 (std::abs(b2 - 2 * b1 + b0) <= 1);
+      }
+
+      if (smooth) {
+        if (!in_run) {
+          run_start = k;
+          in_run = true;
+        }
+      } else if (in_run) {
+        flush_run(k);
+        in_run = false;
+      }
+    }
+    if (in_run) {
+      flush_run(len - 1U);
+    }
+  };
+
+  for (std::uint32_t ry = 0U; ry < ch; ++ry) {
+    accumulate_line(x0, y0 + ry, 1, 0, cw, min_h_span);
+  }
+  for (std::uint32_t rx = 0U; rx < cw; ++rx) {
+    accumulate_line(x0 + rx, y0, 1, 1, std::min(cw - rx, ch), min_d_span);
+    accumulate_line(x0 + rx, y0, -1, 1, std::min(rx + 1U, ch), min_d_span);
+  }
+  for (std::uint32_t ry = 1U; ry < ch; ++ry) {
+    accumulate_line(x0, y0 + ry, 1, 1, std::min(cw, ch - ry), min_d_span);
+    accumulate_line(x0 + cw - 1U, y0 + ry, -1, 1, std::min(cw, ch - ry), min_d_span);
+  }
+
+  if (total_non_black_visits == 0U) {
+    return 0.0;
+  }
+  return std::clamp(
+      static_cast<double>(long_ramp_visits) / static_cast<double>(total_non_black_visits), 0.0,
+      1.0);
+}
+
 [[nodiscard]] double ComputeMeanSsim(const RgbaImage& a, const RgbaImage& b) noexcept {
   if (a.empty() || b.empty() || a.width != b.width || a.height != b.height) {
     return 0.0;
@@ -1606,9 +1948,14 @@ struct PlaytestLaunchTarget {
     }
   };
 
-  const auto perform_capture = [&](std::size_t step_idx, std::string_view raw_label,
-                                   const std::string& golden_file,
-                                   bool check_frozen_anomaly) -> PlaytestCapturedFrame {
+  const auto perform_capture =
+      [&](std::size_t step_idx, std::string_view raw_label, const std::string& golden_file,
+          bool check_frozen_anomaly, std::uint32_t settle_non_black_swaps = 0U,
+          std::optional<double> settle_min_non_black_ratio = std::nullopt,
+          std::uint64_t* out_settled_swaps = nullptr) -> PlaytestCapturedFrame {
+    if (out_settled_swaps != nullptr) {
+      *out_settled_swaps = 0U;
+    }
     PlaytestCapturedFrame cf{};
     cf.capture_index = next_capture_index++;
     cf.step_index = step_idx;
@@ -1617,7 +1964,57 @@ struct PlaytestLaunchTarget {
     cf.timestamp_ms = elapsed_since_start_ms();
 
     RgbaImage captured{};
-    const bool got_frame = CaptureFrameFromEmulator(emulator, &captured, &cf.source);
+    bool got_frame = CaptureFrameFromEmulator(emulator, &captured, &cf.source);
+    cf.swap_count = std::max(cf.swap_count, observed_swap_count());
+
+    if (settle_non_black_swaps > 0U) {
+      const double min_ratio =
+          settle_min_non_black_ratio.value_or(run_config.thresholds.black_screen_non_black_ratio);
+      std::uint64_t settled_swaps = 0U;
+      std::uint64_t cur_swap = cf.swap_count;
+      double cur_ratio = (got_frame && !captured.empty()) ? ComputeNonBlackRatio(captured) : 0.0;
+
+      while (cur_ratio < min_ratio && settled_swaps < settle_non_black_swaps &&
+             !launch_finished.load(std::memory_order_acquire) &&
+             std::chrono::steady_clock::now() < session_deadline) {
+        std::uint64_t next_swap = cur_swap;
+        while (!launch_finished.load(std::memory_order_acquire) &&
+               std::chrono::steady_clock::now() < session_deadline) {
+          frame_callback_guard.RebindIfNeeded();
+          tracker->SampleFromEmulator(emulator);
+          next_swap = observed_swap_count();
+          if (next_swap != cur_swap) {
+            break;
+          }
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        if (next_swap == cur_swap) {
+          break;
+        }
+
+        RgbaImage retry_img{};
+        std::string retry_source;
+        const bool retry_ok = CaptureFrameFromEmulator(emulator, &retry_img, &retry_source);
+        next_swap = std::max(next_swap, observed_swap_count());
+        const std::uint64_t advance = (next_swap > cur_swap) ? (next_swap - cur_swap) : 1U;
+        settled_swaps = std::min<std::uint64_t>(static_cast<std::uint64_t>(settle_non_black_swaps),
+                                                settled_swaps + advance);
+        cur_swap = next_swap;
+        cf.swap_count = cur_swap;
+        cf.timestamp_ms = elapsed_since_start_ms();
+
+        if (retry_ok && !retry_img.empty()) {
+          captured = std::move(retry_img);
+          cf.source = std::move(retry_source);
+          got_frame = true;
+          cur_ratio = ComputeNonBlackRatio(captured);
+        }
+      }
+      if (out_settled_swaps != nullptr) {
+        *out_settled_swaps = settled_swaps;
+      }
+    }
+
     if (!got_frame || captured.empty()) {
       report.frames.push_back(cf);
       return cf;
@@ -1935,10 +2332,66 @@ struct PlaytestLaunchTarget {
       }
 
       case PlaytestAction::kCapture: {
-        const PlaytestCapturedFrame cf =
-            perform_capture(step_idx, step.label, step.golden_file, /*check_frozen_anomaly=*/true);
+        std::uint64_t settled_swaps = 0U;
+        const PlaytestCapturedFrame cf = perform_capture(
+            step_idx, step.label, step.golden_file, /*check_frozen_anomaly=*/true,
+            step.settle_non_black_swaps, step.settle_min_non_black_ratio, &settled_swaps);
         rec.detail = "captured via " + cf.source +
                      (cf.screenshot_path.empty() ? "" : (" -> " + cf.screenshot_path));
+        if (step.settle_non_black_swaps > 0U) {
+          rec.detail += " (settled_swaps=" + std::to_string(settled_swaps) + ")";
+        }
+        if (step.forbid_geometry_explosion.value_or(false)) {
+          const double max_geo = step.max_geometry_explosion_span_ratio.value_or(
+              effective_thresholds.max_geometry_explosion_span_ratio);
+          if (cf.source == "unavailable") {
+            rec.passed = false;
+            schedule_gputrace_if_requested();
+            report.issues.push_back(MakeIssue(
+                IssueSeverity::kError, IssueCategory::kAssertionFailed, step_idx, cf.capture_index,
+                "capture forbid_geometry_explosion failed: no rendered frame available",
+                "xello-gpu-metal4 (VdSwap / readback)"));
+          } else if (cf.metrics.geometry_explosion_flat_span_ratio > max_geo) {
+            rec.passed = false;
+            schedule_gputrace_if_requested();
+            report.issues.push_back(PlaytestIssue{
+                .severity = IssueSeverity::kError,
+                .category = IssueCategory::kGeometryExplosionSuspect,
+                .step_index = step_idx,
+                .frame_index = cf.capture_index,
+                .screenshot_path = cf.screenshot_path,
+                .diff_path = cf.diff_path,
+                .metric_value = cf.metrics.geometry_explosion_flat_span_ratio,
+                .threshold = max_geo,
+                .diagnosis = "capture forbid_geometry_explosion failed: central viewport "
+                             "flat/Gouraud wedge span ratio exceeded threshold",
+                .suggested_subsystem = "cpu-a64 (vupkd3d128) / gpu-ucode (vfetch)",
+            });
+          }
+        }
+        if (!step.rois.empty()) {
+          if (!prev_captured_image.has_value() || prev_captured_image->empty() ||
+              cf.source == "unavailable") {
+            rec.passed = false;
+            schedule_gputrace_if_requested();
+            report.issues.push_back(MakeIssue(
+                IssueSeverity::kError, IssueCategory::kAssertionFailed, step_idx, cf.capture_index,
+                "capture roi assertions failed: no rendered frame available",
+                "xello-gpu-metal4 (VdSwap / readback)"));
+          } else {
+            auto roi_issues = FrameQualityAnalyzer::EvaluateRoiAssertions(
+                *prev_captured_image, step.rois, step_idx, cf.capture_index, cf.screenshot_path,
+                cf.diff_path);
+            if (!roi_issues.empty()) {
+              rec.passed = false;
+              schedule_gputrace_if_requested();
+              rec.detail += " [roi failed: " + std::to_string(roi_issues.size()) + "]";
+              for (auto& iss : roi_issues) {
+                report.issues.push_back(std::move(iss));
+              }
+            }
+          }
+        }
         break;
       }
 
@@ -2026,6 +2479,35 @@ struct PlaytestLaunchTarget {
             fail_assert(IssueCategory::kGoldenSsimRegression, m.golden_ssim, *step.min_golden_ssim,
                         "assert_visual min_golden_ssim failed: SSIM below golden threshold",
                         "xello-gpu-metal4 (visual regression)");
+          }
+        }
+        if (step.forbid_geometry_explosion.value_or(false)) {
+          const double max_geo = step.max_geometry_explosion_span_ratio.value_or(
+              effective_thresholds.max_geometry_explosion_span_ratio);
+          if (m.geometry_explosion_flat_span_ratio > max_geo) {
+            fail_assert(IssueCategory::kGeometryExplosionSuspect,
+                        m.geometry_explosion_flat_span_ratio, max_geo,
+                        "assert_visual forbid_geometry_explosion failed: central viewport "
+                        "flat/Gouraud wedge span ratio exceeded threshold",
+                        "cpu-a64 (vupkd3d128) / gpu-ucode (vfetch)");
+          }
+        }
+        if (!step.rois.empty()) {
+          if (!prev_captured_image.has_value() || prev_captured_image->empty()) {
+            fail_assert(IssueCategory::kAssertionFailed, 0.0, 1.0,
+                        "assert_visual roi assertions failed: no captured RGBA image available",
+                        "xello-gpu-metal4 (VdSwap / readback)");
+          } else {
+            auto roi_issues = FrameQualityAnalyzer::EvaluateRoiAssertions(
+                *prev_captured_image, step.rois, step_idx, cf.capture_index, cf.screenshot_path,
+                cf.diff_path);
+            if (!roi_issues.empty()) {
+              rec.passed = false;
+              schedule_gputrace_if_requested();
+              for (auto& iss : roi_issues) {
+                report.issues.push_back(std::move(iss));
+              }
+            }
           }
         }
         rec.detail = rec.passed ? "visual assertions passed" : "visual assertion(s) failed";
@@ -3002,6 +3484,22 @@ PlaytestScriptLoadResult PlaytestScript::LoadFromString(std::string_view toml_te
         return result;
       }
     }
+    if (const auto* sns = tbl->get("settle_non_black_swaps")) {
+      if (!ReadTomlUint32(sns, &step.settle_non_black_swaps)) {
+        result.error_message = "Step #" + std::to_string(idx) +
+                               " 'settle_non_black_swaps' must be a non-negative integer";
+        return result;
+      }
+    }
+    if (const auto* smr = tbl->get("settle_min_non_black_ratio")) {
+      double v = 0.0;
+      if (!ReadTomlDouble(smr, &v) || !std::isfinite(v) || v < 0.0 || v > 1.0) {
+        result.error_message = "Step #" + std::to_string(idx) +
+                               " 'settle_min_non_black_ratio' must be a number in [0.0, 1.0]";
+        return result;
+      }
+      step.settle_min_non_black_ratio = v;
+    }
 
     if (const auto* gf = tbl->get("golden_file")) {
       const auto* s = gf->as_string();
@@ -3051,16 +3549,150 @@ PlaytestScriptLoadResult PlaytestScript::LoadFromString(std::string_view toml_te
 
     if (!parse_opt_bool("expect_not_black", &step.expect_not_black) ||
         !parse_opt_bool("expect_changed_from_prev", &step.expect_changed_from_prev) ||
+        !parse_opt_bool("detect_geometry_explosion", &step.forbid_geometry_explosion) ||
+        !parse_opt_bool("forbid_geometry_explosion", &step.forbid_geometry_explosion) ||
         !parse_opt_nonneg_double("min_non_black_ratio", &step.min_non_black_ratio) ||
         !parse_opt_nonneg_double("max_tile_seam_score", &step.max_tile_seam_score) ||
         !parse_opt_nonneg_double("max_magenta_ratio", &step.max_magenta_ratio) ||
         !parse_opt_nonneg_double("min_golden_ssim", &step.min_golden_ssim) ||
+        !parse_opt_nonneg_double("max_geometry_explosion_span_ratio",
+                                 &step.max_geometry_explosion_span_ratio) ||
         !parse_opt_nonneg_double("min_fps", &step.min_fps) ||
         !parse_opt_nonneg_double("max_p99_frame_ms", &step.max_p99_frame_ms) ||
         !parse_opt_u64("max_hitches_100ms", &step.max_hitches_100ms) ||
         !parse_opt_u64("max_audio_underruns", &step.max_audio_underruns) ||
         !parse_opt_nonneg_double("max_rss_mib", &step.max_rss_mib)) {
       return result;
+    }
+    if (step.max_geometry_explosion_span_ratio.has_value() &&
+        (*step.max_geometry_explosion_span_ratio > 1.0 ||
+         !std::isfinite(*step.max_geometry_explosion_span_ratio))) {
+      result.error_message = "Step #" + std::to_string(idx) +
+                             " 'max_geometry_explosion_span_ratio' must be in [0.0, 1.0]";
+      return result;
+    }
+
+    if (const auto* roi_node = tbl->get("roi")) {
+      if (step.action != PlaytestAction::kCapture && step.action != PlaytestAction::kAssertVisual) {
+        result.error_message = "Step #" + std::to_string(idx) +
+                               " '[[steps.roi]]' is only supported on 'capture' and "
+                               "'assert_visual' steps";
+        return result;
+      }
+      const auto* roi_arr = roi_node->as_array();
+      if (roi_arr == nullptr) {
+        result.error_message =
+            "Step #" + std::to_string(idx) + " 'roi' must be an array of tables ([[steps.roi]])";
+        return result;
+      }
+      step.rois.reserve(roi_arr->size());
+      for (std::size_t r_idx = 0U; r_idx < roi_arr->size(); ++r_idx) {
+        const auto* r_tbl = (*roi_arr)[r_idx].as_table();
+        if (r_tbl == nullptr) {
+          result.error_message = "Step #" + std::to_string(idx) + " roi #" + std::to_string(r_idx) +
+                                 " must be a TOML table";
+          return result;
+        }
+        PlaytestRoiAssertion roi{};
+        if (const auto* rn = r_tbl->get("name")) {
+          const auto* s = rn->as_string();
+          if (s == nullptr) {
+            result.error_message = "Step #" + std::to_string(idx) + " roi #" +
+                                   std::to_string(r_idx) + " 'name' must be a string";
+            return result;
+          }
+          roi.name = s->get();
+        }
+        if (roi.name.empty()) {
+          roi.name = "roi_" + std::to_string(r_idx);
+        }
+
+        const auto parse_roi_coord = [&](const char* key, double* dst) -> bool {
+          if (const auto* node = r_tbl->get(key)) {
+            double v = 0.0;
+            if (!ReadTomlDouble(node, &v) || !std::isfinite(v)) {
+              result.error_message = "Step #" + std::to_string(idx) + " roi '" + roi.name + "' '" +
+                                     std::string(key) + "' must be a finite number";
+              return false;
+            }
+            *dst = v;
+          }
+          return true;
+        };
+        if (!parse_roi_coord("x0", &roi.x0) || !parse_roi_coord("y0", &roi.y0) ||
+            !parse_roi_coord("x1", &roi.x1) || !parse_roi_coord("y1", &roi.y1)) {
+          return result;
+        }
+        if (roi.x0 < 0.0 || roi.x0 >= roi.x1 || roi.x1 > 1.0 || roi.y0 < 0.0 || roi.y0 >= roi.y1 ||
+            roi.y1 > 1.0) {
+          result.error_message = "Step #" + std::to_string(idx) + " roi '" + roi.name +
+                                 "' requires 0.0 <= x0 < x1 <= 1.0 and 0.0 <= y0 < y1 <= 1.0";
+          return result;
+        }
+
+        const auto parse_roi_unit = [&](const char* key, std::optional<double>* dst) -> bool {
+          if (const auto* node = r_tbl->get(key)) {
+            double v = 0.0;
+            if (!ReadTomlDouble(node, &v) || !std::isfinite(v) || v < 0.0 || v > 1.0) {
+              result.error_message = "Step #" + std::to_string(idx) + " roi '" + roi.name + "' '" +
+                                     std::string(key) + "' must be in [0.0, 1.0]";
+              return false;
+            }
+            *dst = v;
+          }
+          return true;
+        };
+        const auto parse_roi_nonneg = [&](const char* key, std::optional<double>* dst) -> bool {
+          if (const auto* node = r_tbl->get(key)) {
+            double v = 0.0;
+            if (!ReadTomlDouble(node, &v) || !std::isfinite(v) || v < 0.0) {
+              result.error_message = "Step #" + std::to_string(idx) + " roi '" + roi.name + "' '" +
+                                     std::string(key) + "' must be a non-negative number";
+              return false;
+            }
+            *dst = v;
+          }
+          return true;
+        };
+
+        if (!parse_roi_unit("min_non_black_ratio", &roi.min_non_black_ratio) ||
+            !parse_roi_unit("max_non_black_ratio", &roi.max_non_black_ratio) ||
+            !parse_roi_nonneg("min_edge_energy", &roi.min_edge_energy) ||
+            !parse_roi_nonneg("max_edge_energy", &roi.max_edge_energy) ||
+            !parse_roi_unit("max_dominant_color_ratio", &roi.max_dominant_color_ratio) ||
+            !parse_roi_unit("min_mean_luma", &roi.min_mean_luma) ||
+            !parse_roi_unit("max_mean_luma", &roi.max_mean_luma)) {
+          return result;
+        }
+        if (const auto* uc = r_tbl->get("min_unique_colors_5bit")) {
+          std::uint32_t v = 0U;
+          if (!ReadTomlUint32(uc, &v)) {
+            result.error_message = "Step #" + std::to_string(idx) + " roi '" + roi.name +
+                                   "' 'min_unique_colors_5bit' must be a non-negative integer";
+            return result;
+          }
+          roi.min_unique_colors_5bit = v;
+        }
+        if (roi.min_non_black_ratio && roi.max_non_black_ratio &&
+            *roi.min_non_black_ratio > *roi.max_non_black_ratio) {
+          result.error_message = "Step #" + std::to_string(idx) + " roi '" + roi.name +
+                                 "' min_non_black_ratio exceeds max_non_black_ratio";
+          return result;
+        }
+        if (roi.min_edge_energy && roi.max_edge_energy &&
+            *roi.min_edge_energy > *roi.max_edge_energy) {
+          result.error_message = "Step #" + std::to_string(idx) + " roi '" + roi.name +
+                                 "' min_edge_energy exceeds max_edge_energy";
+          return result;
+        }
+        if (roi.min_mean_luma && roi.max_mean_luma && *roi.min_mean_luma > *roi.max_mean_luma) {
+          result.error_message = "Step #" + std::to_string(idx) + " roi '" + roi.name +
+                                 "' min_mean_luma exceeds max_mean_luma";
+          return result;
+        }
+
+        step.rois.push_back(std::move(roi));
+      }
     }
 
     script->steps.push_back(std::move(step));
@@ -3281,6 +3913,8 @@ std::string_view ToString(IssueCategory category) noexcept {
       return "assertion_failed";
     case IssueCategory::kDeadColorChannel:
       return "dead_color_channel";
+    case IssueCategory::kGeometryExplosionSuspect:
+      return "geometry_explosion_suspect";
   }
   return "assertion_failed";
 }
@@ -3314,8 +3948,6 @@ FrameVisualMetrics FrameQualityAnalyzer::Analyze(const RgbaImage& image,
   std::uint8_t a_max = 0U;
   double luma_sum = 0.0;
   double luma_sq_sum = 0.0;
-
-  constexpr double k_black_luma_threshold = 4.0 / 255.0;
 
   for (std::size_t i = 0U; i < pixels; ++i) {
     const std::size_t off = i * 4U;
@@ -3499,6 +4131,8 @@ FrameVisualMetrics FrameQualityAnalyzer::Analyze(const RgbaImage& image,
                                 seam_excess(bx32_sum, bx32_cnt, ix_sum, ix_cnt),
                                 seam_excess(by16_sum, by16_cnt, iy_sum, iy_cnt),
                                 seam_excess(by32_sum, by32_cnt, iy_sum, iy_cnt)});
+  m.geometry_explosion_flat_span_ratio =
+      ComputeGeometryExplosionFlatSpanRatio(image, luma, m.non_black_ratio, m.dominant_color_ratio);
 
   if (prev_image != nullptr && !prev_image->empty() && prev_image->width == w &&
       prev_image->height == h) {
@@ -3876,6 +4510,152 @@ ReferenceSpecLoadResult LoadReferenceSpecFromFile(const std::filesystem::path& p
   return res;
 }
 
+RgbaImage FrameQualityAnalyzer::CropNormalizedRoi(const RgbaImage& image, double x0, double y0,
+                                                  double x1, double y1) {
+  if (image.empty() || !std::isfinite(x0) || !std::isfinite(y0) || !std::isfinite(x1) ||
+      !std::isfinite(y1)) {
+    return {};
+  }
+  const double cx0 = std::clamp(x0, 0.0, 1.0);
+  const double cy0 = std::clamp(y0, 0.0, 1.0);
+  const double cx1 = std::clamp(x1, 0.0, 1.0);
+  const double cy1 = std::clamp(y1, 0.0, 1.0);
+  if (cx0 >= cx1 || cy0 >= cy1) {
+    return {};
+  }
+
+  const auto px0 = std::min<std::uint32_t>(
+      image.width - 1U,
+      static_cast<std::uint32_t>(std::floor(cx0 * static_cast<double>(image.width))));
+  const auto py0 = std::min<std::uint32_t>(
+      image.height - 1U,
+      static_cast<std::uint32_t>(std::floor(cy0 * static_cast<double>(image.height))));
+  const auto px1 = std::clamp<std::uint32_t>(
+      static_cast<std::uint32_t>(std::ceil(cx1 * static_cast<double>(image.width))), px0 + 1U,
+      image.width);
+  const auto py1 = std::clamp<std::uint32_t>(
+      static_cast<std::uint32_t>(std::ceil(cy1 * static_cast<double>(image.height))), py0 + 1U,
+      image.height);
+
+  const std::uint32_t crop_w = px1 - px0;
+  const std::uint32_t crop_h = py1 - py0;
+  RgbaImage out{};
+  out.width = crop_w;
+  out.height = crop_h;
+  out.rgba.resize(static_cast<std::size_t>(crop_w) * static_cast<std::size_t>(crop_h) * 4U);
+
+  const std::size_t row_bytes = static_cast<std::size_t>(crop_w) * 4U;
+  for (std::uint32_t ry = 0U; ry < crop_h; ++ry) {
+    const std::size_t src_off = (static_cast<std::size_t>(py0 + ry) * image.width + px0) * 4U;
+    const std::size_t dst_off = static_cast<std::size_t>(ry) * row_bytes;
+    std::memcpy(out.rgba.data() + dst_off, image.rgba.data() + src_off, row_bytes);
+  }
+  return out;
+}
+
+std::vector<PlaytestIssue> FrameQualityAnalyzer::EvaluateRoiAssertions(
+    const RgbaImage& image, std::span<const PlaytestRoiAssertion> rois, std::size_t step_index,
+    std::uint64_t frame_index, std::string_view screenshot_path, std::string_view diff_path) {
+  std::vector<PlaytestIssue> issues;
+  if (rois.empty()) {
+    return issues;
+  }
+
+  const auto fmt_num = [](double v) {
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(4) << v;
+    return oss.str();
+  };
+
+  for (std::size_t i = 0U; i < rois.size(); ++i) {
+    const PlaytestRoiAssertion& roi = rois[i];
+    const std::string roi_name = roi.name.empty() ? ("roi_" + std::to_string(i)) : roi.name;
+    const RgbaImage cropped = CropNormalizedRoi(image, roi.x0, roi.y0, roi.x1, roi.y1);
+    if (cropped.empty()) {
+      issues.push_back(PlaytestIssue{
+          .severity = IssueSeverity::kError,
+          .category = IssueCategory::kAssertionFailed,
+          .step_index = step_index,
+          .frame_index = frame_index,
+          .screenshot_path = std::string(screenshot_path),
+          .diff_path = std::string(diff_path),
+          .metric_value = 0.0,
+          .threshold = 1.0,
+          .diagnosis = "roi '" + roi_name + "' failed: empty source image or invalid ROI bounds",
+          .suggested_subsystem = "tests/playtest (roi configuration)",
+      });
+      continue;
+    }
+
+    const FrameVisualMetrics rm = Analyze(cropped);
+    const auto fail_roi = [&](double actual, double expected, const char* cmp_op,
+                              std::string_view metric_name, std::string subsys) {
+      issues.push_back(PlaytestIssue{
+          .severity = IssueSeverity::kError,
+          .category = IssueCategory::kAssertionFailed,
+          .step_index = step_index,
+          .frame_index = frame_index,
+          .screenshot_path = std::string(screenshot_path),
+          .diff_path = std::string(diff_path),
+          .metric_value = actual,
+          .threshold = expected,
+          .diagnosis = "roi '" + roi_name + "' " + std::string(metric_name) + " failed: actual=" +
+                       fmt_num(actual) + " " + cmp_op + " expected=" + fmt_num(expected),
+          .suggested_subsystem = std::move(subsys),
+      });
+    };
+
+    if (roi.min_non_black_ratio.has_value() && rm.non_black_ratio < *roi.min_non_black_ratio) {
+      fail_roi(rm.non_black_ratio, *roi.min_non_black_ratio, "<", "min_non_black_ratio",
+               "xello-gpu-metal4 / xello-gpu-ucode (ROI missing draw or text/HUD visibility)");
+    }
+    if (roi.max_non_black_ratio.has_value() && rm.non_black_ratio > *roi.max_non_black_ratio) {
+      fail_roi(rm.non_black_ratio, *roi.max_non_black_ratio, ">", "max_non_black_ratio",
+               "xello-gpu-metal4 (ROI unexpected non-black bleed / margin artifact)");
+    }
+    if (roi.min_edge_energy.has_value() && rm.edge_energy < *roi.min_edge_energy) {
+      fail_roi(rm.edge_energy, *roi.min_edge_energy, "<", "min_edge_energy",
+               "xello-cpu-a64 / xello-gpu-ucode (ROI missing glyph/HUD detail)");
+    }
+    if (roi.max_edge_energy.has_value() && rm.edge_energy > *roi.max_edge_energy) {
+      fail_roi(rm.edge_energy, *roi.max_edge_energy, ">", "max_edge_energy",
+               "xello-gpu-metal4 / xello-gpu-ucode (ROI high-frequency noise / glyph scramble)");
+    }
+    if (roi.max_dominant_color_ratio.has_value() &&
+        rm.dominant_color_ratio > *roi.max_dominant_color_ratio) {
+      fail_roi(rm.dominant_color_ratio, *roi.max_dominant_color_ratio, ">",
+               "max_dominant_color_ratio",
+               "xello-gpu-metal4 (ROI flat fill / missing texture detail)");
+    }
+    if (roi.min_unique_colors_5bit.has_value() &&
+        rm.unique_colors_5bit < *roi.min_unique_colors_5bit) {
+      issues.push_back(PlaytestIssue{
+          .severity = IssueSeverity::kError,
+          .category = IssueCategory::kAssertionFailed,
+          .step_index = step_index,
+          .frame_index = frame_index,
+          .screenshot_path = std::string(screenshot_path),
+          .diff_path = std::string(diff_path),
+          .metric_value = static_cast<double>(rm.unique_colors_5bit),
+          .threshold = static_cast<double>(*roi.min_unique_colors_5bit),
+          .diagnosis = "roi '" + roi_name + "' min_unique_colors_5bit failed: actual=" +
+                       std::to_string(rm.unique_colors_5bit) +
+                       " < expected=" + std::to_string(*roi.min_unique_colors_5bit),
+          .suggested_subsystem = "xello-gpu-metal4 (ROI palette collapse / missing shading)",
+      });
+    }
+    if (roi.min_mean_luma.has_value() && rm.mean_luma < *roi.min_mean_luma) {
+      fail_roi(rm.mean_luma, *roi.min_mean_luma, "<", "min_mean_luma",
+               "xello-gpu-metal4 (ROI crushed luminance / gamma)");
+    }
+    if (roi.max_mean_luma.has_value() && rm.mean_luma > *roi.max_mean_luma) {
+      fail_roi(rm.mean_luma, *roi.max_mean_luma, ">", "max_mean_luma",
+               "xello-gpu-metal4 (ROI blown-out luminance / double-gamma)");
+    }
+  }
+  return issues;
+}
+
 std::vector<PlaytestIssue> FrameQualityAnalyzer::DetectVisualAnomalies(
     const FrameVisualMetrics& metrics, std::size_t step_index, std::uint64_t frame_index,
     std::string_view screenshot_path, std::string_view diff_path,
@@ -3991,6 +4771,22 @@ std::vector<PlaytestIssue> FrameQualityAnalyzer::DetectVisualAnomalies(
         .diagnosis = "Periodic discontinuity detected on Xenos 80x16 eDRAM or 32x32 texture tile "
                      "boundaries",
         .suggested_subsystem = "xello-gpu-metal4 (TextureCache untiling / eDRAM resolve stride)",
+    });
+  }
+
+  if (metrics.geometry_explosion_flat_span_ratio > thresholds.max_geometry_explosion_span_ratio) {
+    issues.push_back(PlaytestIssue{
+        .severity = IssueSeverity::kWarning,
+        .category = IssueCategory::kGeometryExplosionSuspect,
+        .step_index = step_index,
+        .frame_index = frame_index,
+        .screenshot_path = std::string(screenshot_path),
+        .diff_path = std::string(diff_path),
+        .metric_value = metrics.geometry_explosion_flat_span_ratio,
+        .threshold = thresholds.max_geometry_explosion_span_ratio,
+        .diagnosis = "Suspected 3D geometry vertex explosion: central active viewport dominated by "
+                     "long flat/Gouraud polygon wedge spans",
+        .suggested_subsystem = "cpu-a64 (vupkd3d128) / gpu-ucode (vfetch)",
     });
   }
 
@@ -4295,7 +5091,8 @@ AbTierComparisonSummary PlaytestHarness::CompareAbTierReports(
       if (iss.category == IssueCategory::kBlackScreen ||
           iss.category == IssueCategory::kFlatSolidFrame ||
           iss.category == IssueCategory::kMagentaErrorFill ||
-          iss.category == IssueCategory::kDeadColorChannel) {
+          iss.category == IssueCategory::kDeadColorChannel ||
+          iss.category == IssueCategory::kGeometryExplosionSuspect) {
         return true;
       }
     }
@@ -4708,6 +5505,8 @@ std::string PlaytestHarness::SerializeReportJson(const PlaytestReport& report) {
        << R"(        "edge_energy": )" << std::setprecision(5) << m.edge_energy << ",\n"
        << R"(        "magenta_missing_shader_ratio": )" << m.magenta_missing_shader_ratio << ",\n"
        << R"(        "tile_seam_score": )" << m.tile_seam_score << ",\n"
+       << R"(        "geometry_explosion_flat_span_ratio": )"
+       << m.geometry_explosion_flat_span_ratio << ",\n"
        << R"(        "has_prev_comparison": )" << (m.has_prev_comparison ? "true" : "false")
        << ",\n"
        << R"(        "frame_diff_mad": )" << m.frame_diff_mad << ",\n"

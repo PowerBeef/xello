@@ -22,6 +22,7 @@ wait_swaps = 45
 [[steps]]
 action = "capture"
 label = "swap_45"
+settle_non_black_swaps = 15
 
 [[steps]]
 action = "assert_visual"
@@ -47,6 +48,7 @@ wait_swaps = 50
 [[steps]]
 action = "capture"
 label = "swap_95"
+settle_non_black_swaps = 15
 
 [[steps]]
 action = "assert_visual"
@@ -72,6 +74,7 @@ wait_swaps = 50
 [[steps]]
 action = "capture"
 label = "swap_145"
+settle_non_black_swaps = 15
 
 [[steps]]
 action = "assert_visual"
