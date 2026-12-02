@@ -342,12 +342,22 @@ struct GuestXboxHardwareInfo {
 static_assert(sizeof(GuestXboxHardwareInfo) == 16U);
 static_assert(std::is_trivially_copyable_v<GuestXboxHardwareInfo>);
 
+// Authentic Xbox 360 KeTimeStampBundle (24 bytes, big-endian):
+//   +0x00: interrupt_time (100ns monotonic ticks since boot)
+//   +0x08: system_time    (100ns FILETIME ticks since 1601-01-01 UTC)
+//   +0x10: tick_count     (milliseconds since boot; read inline by XDK GetTickCount())
+//   +0x14: padding        (reserved alignment padding)
 struct GuestTimestampBundle {
+  base::be<std::uint64_t> interrupt_time;
   base::be<std::uint64_t> system_time;
-  base::be<std::uint32_t> interrupt_time;
+  base::be<std::uint32_t> tick_count;
   base::be<std::uint32_t> padding;
 };
-static_assert(sizeof(GuestTimestampBundle) == 16U);
+static_assert(sizeof(GuestTimestampBundle) == 24U);
+static_assert(offsetof(GuestTimestampBundle, interrupt_time) == 0x00U);
+static_assert(offsetof(GuestTimestampBundle, system_time) == 0x08U);
+static_assert(offsetof(GuestTimestampBundle, tick_count) == 0x10U);
+static_assert(offsetof(GuestTimestampBundle, padding) == 0x14U);
 static_assert(std::is_trivially_copyable_v<GuestTimestampBundle>);
 
 struct GuestXeCryptShaState {
@@ -727,6 +737,10 @@ void XeCryptRc4Ecb(KernelState& ks, cpu::ppc::PPCContext& ctx);
 void XeCryptRc4(KernelState& ks, cpu::ppc::PPCContext& ctx);
 void XeCryptRandom(KernelState& ks, cpu::ppc::PPCContext& ctx);
 void XeCryptHmacSha(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void XeCryptBnDwLePkcs1Format(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void XeCryptBnDwLePkcs1Verify(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void XeCryptBnQwNeRsaPubCrypt(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void XeCryptBnQw_SwapDwQwLeBe(KernelState& ks, cpu::ppc::PPCContext& ctx);
 void XeKeysGetConsoleID(KernelState& ks, cpu::ppc::PPCContext& ctx);
 void XeKeysConsolePrivateKeySign(KernelState& ks, cpu::ppc::PPCContext& ctx);
 void XeKeysConsoleSignatureVerification(KernelState& ks, cpu::ppc::PPCContext& ctx);

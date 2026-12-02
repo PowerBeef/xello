@@ -773,8 +773,10 @@ void ExtractXexImports(std::span<const std::byte> pe_image, std::uint32_t base_a
 }
 
 void ApplySectionProtections(xello::memory::Memory& memory, std::uint32_t base_address,
-                             std::uint32_t mapped_size,
-                             const std::vector<PeSectionInfo>& sections) {
+                             std::uint32_t mapped_size, const std::vector<PeSectionInfo>& sections,
+                             const std::vector<Xex2PageDescriptor>& page_descriptors,
+                             std::uint32_t xex_page_size,
+                             const std::vector<Xex2ResourceEntry>& resources) {
   const std::uint32_t page_count = mapped_size / xello::memory::guest_page_size_4k;
   if (page_count == 0U) {
     return;
@@ -786,17 +788,17 @@ void ApplySectionProtections(xello::memory::Memory& memory, std::uint32_t base_a
                                                      xello::memory::PageAccess::kReadOnly);
   std::vector<bool> page_touched(page_count, false);
 
-  for (const auto& sec : sections) {
-    const std::uint32_t sec_size = std::max(sec.virtual_size, sec.raw_data_size);
-    if (sec_size == 0U || sec.guest_address < base_address) {
-      continue;
+  const auto apply_range = [&](std::uint32_t range_va, std::uint64_t range_size,
+                               xello::memory::PageAccess access) {
+    if (range_size == 0ULL || range_va < base_address) {
+      return;
     }
-    const auto rel_start = static_cast<std::uint64_t>(sec.guest_address - base_address);
+    const auto rel_start = static_cast<std::uint64_t>(range_va - base_address);
     if (rel_start >= mapped_size) {
-      continue;
+      return;
     }
     const std::uint64_t rel_end =
-        std::min<std::uint64_t>(rel_start + sec_size, static_cast<std::uint64_t>(mapped_size));
+        std::min<std::uint64_t>(rel_start + range_size, static_cast<std::uint64_t>(mapped_size));
     const auto first_page =
         static_cast<std::uint32_t>(rel_start / xello::memory::guest_page_size_4k);
     const auto last_page =
@@ -804,11 +806,64 @@ void ApplySectionProtections(xello::memory::Memory& memory, std::uint32_t base_a
 
     for (std::uint32_t p = first_page; p <= last_page && p < page_count; ++p) {
       if (!page_touched[p]) {
-        page_access[p] = sec.page_access;
+        page_access[p] = access;
         page_touched[p] = true;
       } else {
-        page_access[p] = xello::memory::CombinePageAccess(page_access[p], sec.page_access);
+        page_access[p] = xello::memory::CombinePageAccess(page_access[p], access);
       }
+    }
+  };
+
+  constexpr std::uint32_t k_image_scn_mem_discardable = 0x02000000U;
+  const auto overlaps_resource = [&](std::uint32_t va, std::uint32_t sz) -> bool {
+    const std::uint64_t end = static_cast<std::uint64_t>(va) + static_cast<std::uint64_t>(sz);
+    for (const auto& res : resources) {
+      const std::uint64_t res_end =
+          static_cast<std::uint64_t>(res.address) + static_cast<std::uint64_t>(res.size);
+      if (res.size > 0U && static_cast<std::uint64_t>(va) < res_end &&
+          static_cast<std::uint64_t>(res.address) < end) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  for (const auto& sec : sections) {
+    const std::uint32_t sec_size = std::max(sec.virtual_size, sec.raw_data_size);
+    if (sec_size == 0U || sec.guest_address < base_address) {
+      continue;
+    }
+    // imagexex strips/overwrites IMAGE_SCN_MEM_DISCARDABLE sections (.XBLD, .reloc) with XEX2
+    // resource/data sections (e.g., Halo 4's writable "01" resource at 0x84E20000..0x84E40000).
+    // Never let stale discardable PE headers clamp overlapping XEX2 pages to ReadOnly.
+    if ((sec.characteristics & k_image_scn_mem_discardable) != 0U &&
+        (!page_descriptors.empty() || overlaps_resource(sec.guest_address, sec_size))) {
+      continue;
+    }
+    apply_range(sec.guest_address, sec_size, sec.page_access);
+  }
+
+  // Apply authentic Xbox 360 XEX2 security page descriptors (low 2 bits of info:
+  // 1 = Code, 2 = ReadWrite Data/Resource, 3 = ReadOnly Data; bit 3 = section/resource flag).
+  if (!page_descriptors.empty() && xex_page_size > 0U) {
+    auto cursor_va = static_cast<std::uint64_t>(base_address);
+    for (const auto& pd : page_descriptors) {
+      const std::uint64_t desc_bytes =
+          static_cast<std::uint64_t>(pd.page_count) * static_cast<std::uint64_t>(xex_page_size);
+      if (desc_bytes > 0ULL && cursor_va < 0x100000000ULL) {
+        const auto raw_info = static_cast<std::uint8_t>(pd.info) & 0x3U;
+        if (raw_info == 2U) {
+          apply_range(static_cast<std::uint32_t>(cursor_va), desc_bytes,
+                      xello::memory::PageAccess::kReadWrite);
+        } else if (raw_info == 1U) {
+          apply_range(static_cast<std::uint32_t>(cursor_va), desc_bytes,
+                      xello::memory::PageAccess::kExecuteRead);
+        } else if (raw_info == 3U) {
+          apply_range(static_cast<std::uint32_t>(cursor_va), desc_bytes,
+                      xello::memory::PageAccess::kReadOnly);
+        }
+      }
+      cursor_va += desc_bytes;
     }
   }
 
@@ -1067,7 +1122,9 @@ XexLoadResult XexModule::LoadFromBuffer(std::string_view module_name,
     }
     memory->ZeroGuest(base_address_, mapped_size_);
     memory->CopyToGuest(base_address_, pe_image.data(), pe_image.size());
-    ApplySectionProtections(*memory, base_address_, mapped_size_, sections_);
+    ApplySectionProtections(*memory, base_address_, mapped_size_, sections_,
+                            headers_.security_info.page_descriptors, headers_.EffectivePageSize(),
+                            headers_.resources);
     mapped_in_memory_ = true;
 
     // Populate TLS raw_data_address from mapped .tls PE section if XEX header omitted it.

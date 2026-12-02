@@ -21,8 +21,9 @@ aot_hot_threshold = 64
 aot_cache_dir = ""
 # Debug flag: disable HIR ContextPromotionPass so every guest context store writes to memory
 store_all_context_values = false
-# Reserved / test-compatibility defaults (validated by tests/unit/base/cvar_test.cc)
+# ARM64 MAP_JIT code cache budget in MiB (16..128; Apple Silicon direct-branch range)
 jit_code_cache_mb = 128
+# Guest Xenon timebase scale multiplier (0.1..10.0; 1.0 = real-time)
 clock_scale = 1.0
 
 [memory]
@@ -106,5 +107,5 @@ license_mask = -1
 retail_key = ""
 
 [telemetry]
-# Legacy alias retained for tests/unit/base/cvar_test.cc; live GPU capture CVar is gpu.capture_frame
+# Legacy alias for gpu.capture_frame (-1 = disabled, >=0 = capture frame index)
 capture_frame = -1

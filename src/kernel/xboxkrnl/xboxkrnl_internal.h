@@ -19,6 +19,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace xello::kernel::xboxkrnl {
@@ -204,6 +205,7 @@ struct XboxkrnlState {
   std::uint32_t next_module_handle = 0x80000400U;
   std::unordered_map<const XexModule*, std::uint32_t> cached_xex_exec_info_ptrs;
   std::unordered_map<const XexModule*, std::uint32_t> cached_xex_tls_info_ptrs;
+  std::unordered_set<const XexModule*> dll_main_initialized_modules;
 };
 
 // Returns (or creates) the XboxkrnlState associated with `ks`.

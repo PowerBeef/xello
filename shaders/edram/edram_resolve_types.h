@@ -55,6 +55,7 @@ inline constexpr std::uint32_t k_edram_resolve_flag_dst_pwl_gamma = 1U << 3U;
 inline constexpr std::uint32_t k_edram_resolve_flag_clear_edram = 1U << 4U;
 inline constexpr std::uint32_t k_edram_resolve_flag_signed_dest = 1U << 5U;
 inline constexpr std::uint32_t k_edram_resolve_flag_edram_expand_32 = 1U << 6U;
+inline constexpr std::uint32_t k_edram_resolve_flag_integer_dest = 1U << 7U;
 
 struct alignas(16) EdramTileResolveParams {
   std::uint32_t dest_base_bytes = 0U;

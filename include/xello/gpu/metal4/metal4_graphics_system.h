@@ -74,8 +74,9 @@ void RegisterResolutionScaleCVar();
 [[nodiscard]] std::string_view ReadbackModeName(ReadbackMode mode) noexcept;
 [[nodiscard]] ReadbackMode GetConfiguredReadbackMode() noexcept;
 
-// Resolves ReadbackMode::kAuto into a concrete execution mode (kFull for titles requiring
-// immediate CPU visibility such as Forza 4, RE5, Halo 4; kFast zero-stall UMA otherwise).
+// Resolves ReadbackMode::kAuto into a concrete baseline execution mode (100% title-agnostic kFast
+// zero-stall UMA; under kAuto, OnResolve additionally retires small <= 512x320 non-depth color
+// resolves synchronously via MTLSharedEvent for immediate CPU readback visibility).
 [[nodiscard]] ReadbackMode ResolveEffectiveReadbackMode(ReadbackMode configured,
                                                         std::uint32_t title_id = 0U) noexcept;
 

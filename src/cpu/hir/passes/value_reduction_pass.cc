@@ -501,17 +501,22 @@ bool ValueReductionPass::Run(HIRModule& module, const CompilerOptions& /*options
           const RoundingMode rm = UnpackConvertRounding(instr->flags);
           const bool default_or_dyn_rm =
               (rm == RoundingMode::kDynamic || rm == RoundingMode::kToNearest);
+          // [S6-CPU-06]: Commuting FpNeg across rounding (`round(-fma) -> -round(fma)`) is ONLY
+          // valid under symmetric (non-directed) rounding modes — NEVER RP (+Inf), RM (-Inf), or
+          // kDynamic (which may select RP/RM at runtime via FPSCR.RN)!
+          const bool symmetric_non_directed_rm =
+              (rm == RoundingMode::kToNearest || rm == RoundingMode::kToZero);
 
           // Sign-bit ops (fneg / fabs) are rounding-mode independent.
           if (prod->opcode == Opcode::kFpNeg || prod->opcode == Opcode::kFpAbs) {
             if (HIRValue* a32 = UnwrapExactFloat32(module, prod->src1.value); a32 != nullptr) {
               narrowed32 = EmitUnaryF32Before(module, b, instr, prod->opcode, a32, prod->guest_pc);
-            } else if (prod->opcode == Opcode::kFpNeg && default_or_dyn_rm &&
+            } else if (prod->opcode == Opcode::kFpNeg && symmetric_non_directed_rm &&
                        prod->src1.value != nullptr && prod->src1.value->def != nullptr &&
                        prod->src1.value->HasSingleUse() && !HasFlagConsumer(prod->src1.value) &&
                        (prod->src1.value->def->opcode == Opcode::kFpMulAdd ||
                         prod->src1.value->def->opcode == Opcode::kFpMulSub)) {
-              // PowerPC fnmadds / fnmsubs: RoundToSingle(FpNeg(FpMulAdd/Sub(a, c, b))).
+              // Symmetric rounding only: RoundToSingle(FpNeg(FpMulAdd/Sub(a, c, b))).
               HIRInstr* fma_def = prod->src1.value->def;
               HIRValue* a32 = UnwrapExactFloat32(module, fma_def->src1.value);
               HIRValue* b32 = UnwrapExactFloat32(module, fma_def->src2.value);
@@ -573,17 +578,10 @@ bool ValueReductionPass::Run(HIRModule& module, const CompilerOptions& /*options
         case Opcode::kFpCompareGt:
         case Opcode::kFpCompareGe:
         case Opcode::kFpCompareUnordered: {
-          HIRValue* s1 = instr->src1.value;
-          HIRValue* s2 = instr->src2.value;
-          if (s1->type == TypeName::kFloat64 && (!s1->IsConstant() || !s2->IsConstant())) {
-            HIRValue* a32 = UnwrapExactFloat32(module, s1);
-            HIRValue* b32 = UnwrapExactFloat32(module, s2);
-            if (a32 != nullptr && b32 != nullptr) {
-              instr->SetSrc1(a32);
-              instr->SetSrc2(b32);
-              changed = true;
-            }
-          }
+          // [S6-CPU-06]: Do NOT narrow f64 comparisons (`fcmpu`/`fcmpo`) to f32! On Xenon PPC,
+          // FPRs always hold f64 values, so an f32 subnormal (e.g. 1e-40f) is a normal f64 and
+          // compares non-zero even when FPSCR.NI=1; narrowing to ARM64 `fcmp s, s` under FPCR.FZ=1
+          // would flush valid f32 subnormals to 0.0f and invert comparisons!
           break;
         }
         case Opcode::kZeroExtend: {

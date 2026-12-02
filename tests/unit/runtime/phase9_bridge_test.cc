@@ -1,7 +1,9 @@
 // Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
+#include "xello/apu/audio_system.h"
 #include "xello/base/bit_ops.h"
+#include "xello/base/clock.h"
 #include "xello/base/cvar.h"
 #include "xello/base/endian.h"
 #include "xello/bridge/xello_bridge.h"
@@ -10,8 +12,12 @@
 #include "xello/gpu/metal4/metal4_graphics_system.h"
 #include "xello/gpu/metal4/pipeline_cache.h"
 #include "xello/kernel/content_manager.h"
+#include "xello/kernel/kernel_state.h"
+#include "xello/kernel/xam.h"
 #include "xello/kernel/xex_headers.h"
+#include "xello/runtime/emulator.h"
 #include "xello/runtime/playtest_harness.h"
+#include "xello/runtime/title_profile.h"
 
 #include <algorithm>
 #include <array>
@@ -1500,4 +1506,378 @@ hdr_edr = false
   REQUIRE(xello_engine_set_hdr_edr(engine, 1U) == 0);
 
   xello_engine_destroy(engine);
+}
+
+TEST_CASE(
+    "S6-KRN-04: Toggled load-time code patches mix into .xlaot cache key and are never overwritten "
+    "by unpatched warm cache",
+    "[runtime][aot][patcher][sprint7]") {
+  ScopedTempDir tmp("s6_krn_04_aot_patch");
+  const fs::path aot_dir = tmp.path() / "aot";
+  const fs::path patches_dir = tmp.path() / "patches";
+  fs::create_directories(aot_dir);
+  fs::create_directories(patches_dir);
+
+  constexpr std::uint32_t k_tid = 0x584D0074U;
+  const std::vector<std::byte> xex_bytes = BuildSyntheticPhase9Xex(/*loop_forever=*/false, k_tid);
+  const fs::path xex_path = tmp.path() / "default.xex";
+  WriteBinaryFile(xex_path, xex_bytes);
+
+  // Patch target: instruction 7 of k_main_va (0x8200101C) is `li r3, 0` (0x38600000).
+  // Patched value: `li r3, 0x42` (0x38600042), causing main to return exit_code 0x42!
+  const auto write_patch_file = [&](bool enabled) {
+    const std::string text = std::string(R"(
+title_name = "S6-KRN-04 AOT Patch Isolation"
+title_id = "584D0074"
+
+[[patch]]
+name = "Return 0x42 Exit Code"
+is_enabled = )") + (enabled ? "true" : "false") +
+                             R"(
+
+[[patch.be32]]
+address = 0x8200101C
+value = 0x38600042
+)";
+    WriteTextFile(patches_dir / "584D0074.patch.toml", text);
+  };
+
+  auto& cvars = xello::base::CVarRegistry::Instance();
+  xello::cpu::aot::RegisterAotCVars();
+  auto aot_en_cvar = cvars.Register<bool>("cpu", "aot_enabled", true);
+  const bool prev_aot_en = aot_en_cvar.Get();
+  (void)aot_en_cvar.Set(true, xello::base::CVarSource::kRuntimeOverride);
+  struct AotRestoreGuard {
+    xello::base::CVar<bool> cvar;
+    bool prev;
+    ~AotRestoreGuard() {
+      cvar.ResetToDefault();
+      if (!prev) {
+        (void)cvar.Set(prev, xello::base::CVarSource::kGlobalToml);
+      }
+    }
+  } aot_guard{.cvar = aot_en_cvar, .prev = prev_aot_en};
+
+  const auto run_once = [&](bool patch_enabled, bool persist_main_aot) {
+    write_patch_file(patch_enabled);
+    xello::runtime::Emulator emu;
+    xello::runtime::EmulatorConfig cfg{};
+    cfg.gpu_backend = xello::runtime::GpuBackendKind::kNull;
+    cfg.audio_backend = xello::runtime::AudioBackendKind::kNull;
+    cfg.input_backend = xello::runtime::InputBackendKind::kNull;
+    cfg.network_backend = xello::runtime::NetworkBackendKind::kNull;
+    cfg.enable_vblank_thread = false;
+    cfg.enable_audio_pump = false;
+    cfg.enable_aot_cache = true;
+    cfg.aot_cache_dir = aot_dir;
+    cfg.patches_dir = patches_dir;
+    REQUIRE(emu.Initialize(cfg));
+    const xello::runtime::BootReport rep = emu.LaunchTitle(xex_path, /*run_timeout_ms=*/5000U);
+    REQUIRE(rep.ok);
+    REQUIRE_FALSE(rep.crashed);
+    if (persist_main_aot) {
+      REQUIRE(emu.aot_cache() != nullptr);
+      const auto comp = emu.aot_cache()->CompileFunctionSync(k_main_va);
+      REQUIRE(comp.ok);
+      emu.aot_cache()->StageCompiledFunction(comp.function);
+      REQUIRE(emu.aot_cache()->FlushCacheToDisk() == xello::cpu::aot::AotFormatStatus::kOk);
+    }
+    emu.Shutdown();
+    return rep;
+  };
+
+  // 1. Cold unpatched run: returns 0x00 and persists unpatched .xlaot warm cache.
+  const auto r1 = run_once(/*patch_enabled=*/false, /*persist_main_aot=*/true);
+  CHECK(r1.applied_patches == 0U);
+  CHECK_FALSE(r1.aot_warm_cache_loaded);
+  CHECK(r1.exit_code == 0U);
+
+  // 2. Patch toggled ON: MUST NOT warm-load unpatched .xlaot; MUST execute patched 0x42!
+  const auto r2 = run_once(/*patch_enabled=*/true, /*persist_main_aot=*/true);
+  CHECK(r2.applied_patches == 1U);
+  CHECK_FALSE(r2.aot_warm_cache_loaded);
+  CHECK(r2.exit_code == 0x42U);
+
+  // 3. Patch still ON: warms from the patched .xlaot cache and still returns 0x42!
+  const auto r3 = run_once(/*patch_enabled=*/true, /*persist_main_aot=*/false);
+  CHECK(r3.applied_patches == 1U);
+  CHECK(r3.aot_warm_cache_loaded);
+  CHECK(r3.aot_warm_loaded_functions >= 1U);
+  CHECK(r3.exit_code == 0x42U);
+
+  // 4. Patch toggled back OFF: cleanly hits original unpatched .xlaot and returns 0x00!
+  const auto r4 = run_once(/*patch_enabled=*/false, /*persist_main_aot=*/false);
+  CHECK(r4.applied_patches == 0U);
+  CHECK(r4.aot_warm_cache_loaded);
+  CHECK(r4.aot_warm_loaded_functions >= 1U);
+  CHECK(r4.exit_code == 0U);
+}
+
+TEST_CASE(
+    "S6-APP-01 & S6-APP-02: Per-title profile syncs memory.*/apu.force_stereo/cpu.aot_enabled and "
+    "off-main presentation/bridge shutdown never deadlocks",
+    "[runtime][bridge][profile][sprint7]") {
+  ScopedTempDir tmp("s6_app_01_02");
+  const fs::path prof_dir = tmp.path() / "profiles";
+  fs::create_directories(prof_dir);
+
+  constexpr std::uint32_t k_tid = 0x584D0075U;
+  const fs::path xex_path = tmp.path() / "default.xex";
+  WriteBinaryFile(xex_path, BuildSyntheticPhase9Xex(/*loop_forever=*/false, k_tid));
+
+  WriteTextFile(prof_dir / "584D0075.toml", R"(
+title_name = "S6-APP-01 Profile Sync"
+title_id = "584D0075"
+
+[cvars.memory]
+protect_zero = false
+scribble_heap = true
+
+[cvars.apu]
+force_stereo = true
+
+[cvars.cpu]
+aot_enabled = false
+clock_scale = 2.0
+
+[cvars.gpu]
+hdr_edr = false
+target_fps = 60
+)");
+
+  auto& cvars = xello::base::CVarRegistry::Instance();
+  struct CVarCleanupGuard {
+    ~CVarCleanupGuard() {
+      auto& r = xello::base::CVarRegistry::Instance();
+      r.Register<bool>("memory", "protect_zero", true).ResetToDefault();
+      r.Register<bool>("memory", "scribble_heap", false).ResetToDefault();
+      r.Register<bool>("apu", "force_stereo", false).ResetToDefault();
+      r.Register<bool>("cpu", "aot_enabled", true).ResetToDefault();
+      r.Register<double>("cpu", "clock_scale", 1.0).ResetToDefault();
+      r.Register<bool>("gpu", "hdr_edr", true).ResetToDefault();
+      r.Register<std::int64_t>("gpu", "target_fps", 120).ResetToDefault();
+      xello::base::GuestClock::Global().SetScale(1.0);
+    }
+  } cleanup;
+
+  // 1. Run Emulator off-main thread to prove SyncRuntimeCVarsToSubsystems, SetHdrEdrEnabled,
+  //    SetTargetFps, and PostProfileAppliedCallback work cleanly off-main without dispatch_sync!
+  std::atomic<bool> callback_saw_profile{false};
+  std::thread worker([&]() {
+    xello::runtime::Emulator emu;
+    xello::runtime::EmulatorConfig cfg{};
+    cfg.gpu_backend = xello::runtime::GpuBackendKind::kNull;
+    cfg.audio_backend = xello::runtime::AudioBackendKind::kAuhal;
+    cfg.input_backend = xello::runtime::InputBackendKind::kNull;
+    cfg.network_backend = xello::runtime::NetworkBackendKind::kNull;
+    cfg.enable_vblank_thread = false;
+    cfg.enable_audio_pump = false;
+    cfg.enable_aot_cache = true;
+    cfg.profiles_dir = prof_dir;
+    REQUIRE(emu.Initialize(cfg));
+
+    emu.SetPostProfileAppliedCallback([&]() {
+      const bool pz_off = !emu.memory()->Config().protect_zero;
+      const bool sh_on = emu.memory()->Config().scribble_heap;
+      const bool stereo_on = emu.audio_system()->IsForceStereo();
+      const bool aot_off = (emu.aot_cache() == nullptr) || !emu.aot_cache()->Stats().enabled;
+      const bool hdr_off = !emu.IsHdrEdrEnabled();
+      const bool fps_60 = (emu.GetTargetFps() == 60U);
+      callback_saw_profile.store(pz_off && sh_on && stereo_on && aot_off && hdr_off && fps_60,
+                                 std::memory_order_release);
+    });
+
+    const xello::runtime::BootReport rep = emu.LaunchTitle(xex_path, /*run_timeout_ms=*/5000U);
+    REQUIRE(rep.ok);
+    REQUIRE_FALSE(rep.crashed);
+
+    // Verify off-main SetHdrEdrEnabled & SetTargetFps update immediately without deadlock.
+    emu.SetHdrEdrEnabled(true);
+    emu.SetTargetFps(120U);
+    CHECK(emu.IsHdrEdrEnabled());
+    CHECK(emu.GetTargetFps() == 120U);
+    const auto snap = emu.CaptureTelemetry();
+    CHECK(snap.hdr_edr_enabled);
+    CHECK(snap.target_fps == 120U);
+
+    emu.Shutdown();
+  });
+  worker.join();
+
+  CHECK(callback_saw_profile.load(std::memory_order_acquire));
+  CHECK(xello::base::GuestClock::Global().GetScale() == 2.0);
+  CHECK(cvars.Get<bool>("memory.protect_zero").value_or(true) == false);
+  CHECK(cvars.Get<bool>("memory.scribble_heap").value_or(false) == true);
+  CHECK(cvars.Get<bool>("apu.force_stereo").value_or(false) == true);
+  CHECK(cvars.Get<bool>("cpu.aot_enabled").value_or(true) == false);
+
+  // 2. Unconfigured XelloEngine leaves untouched CVars at kDefault (never promoted to kGlobalToml)
+  //    across title launch and destroys cleanly without deadlock.
+  cvars.Register<bool>("memory", "protect_zero", true).ResetToDefault();
+  cvars.Register<bool>("memory", "scribble_heap", false).ResetToDefault();
+  cvars.Register<bool>("apu", "force_stereo", false).ResetToDefault();
+  cvars.Register<bool>("cpu", "aot_enabled", true).ResetToDefault();
+  cvars.Register<double>("cpu", "clock_scale", 1.0).ResetToDefault();
+  cvars.Register<bool>("gpu", "hdr_edr", true).ResetToDefault();
+  cvars.Register<std::int64_t>("gpu", "target_fps", 120).ResetToDefault();
+  cvars.Register<std::string>("gpu", "upscaler", std::string("spatial"), "").ResetToDefault();
+
+  const fs::path loop_xex = tmp.path() / "loop.xex";
+  WriteBinaryFile(loop_xex, BuildSyntheticPhase9Xex(/*loop_forever=*/true, 0x584D0076U));
+
+  XelloEngine* engine = xello_engine_create();
+  REQUIRE(engine != nullptr);
+  REQUIRE(xello_engine_launch_title_async(engine, loop_xex.c_str(), nullptr, nullptr) == 0);
+  REQUIRE(WaitForState(engine, XELLO_SESSION_RUNNING, std::chrono::milliseconds(5000)));
+  const auto up_snap = cvars.Find("gpu.upscaler");
+  REQUIRE(up_snap.has_value());
+  if (up_snap.has_value()) {
+    CHECK(up_snap->source == xello::base::CVarSource::kDefault);
+  }
+  const auto fps_snap = cvars.Find("gpu.target_fps");
+  REQUIRE(fps_snap.has_value());
+  if (fps_snap.has_value()) {
+    CHECK(fps_snap->source == xello::base::CVarSource::kDefault);
+  }
+
+  // Off-main presentation setter + immediate destroy must never deadlock.
+  std::thread setter([engine]() {
+    (void)xello_engine_set_hdr_edr_with_source(engine, 0U, XELLO_CVAR_SOURCE_RUNTIME_OVERRIDE);
+    (void)xello_engine_set_target_fps_with_source(engine, 60U, XELLO_CVAR_SOURCE_RUNTIME_OVERRIDE);
+  });
+  setter.join();
+  xello_engine_destroy(engine);
+}
+
+TEST_CASE(
+    "Guest BREAKPOINT_PRINT (0x0FE00014 OutputDebugStringA) and debug-service traps return "
+    "normally without terminating the guest thread",
+    "[runtime][kernel][sprint7]") {
+  // Patch the helper leaf at k_helper_va (0x82001200) to the exact Xbox 360 XDK DebugPrint leaf:
+  //   0x82001200: 0x0FE00014  twi 31, r0, 0x14  (BREAKPOINT_PRINT: r3=buf, r4=len)
+  //   0x82001204: 0x4E800020  blr
+  // And patch main's exit code instruction (0x8200101C) to `li r3, 0x55` (0x38600055).
+  // Main calls `bl k_helper_va` BEFORE returning 0x55, so if 0x0FE00014 erroneously terminates
+  // the thread, exit_code would be x_status_unsuccessful (0xC0000001) instead of 0x55!
+  ScopedTempDir tmp("breakpoint_print_trap");
+  const fs::path patches_dir = tmp.path() / "patches";
+  fs::create_directories(patches_dir);
+
+  constexpr std::uint32_t k_tid = 0x584D0077U;
+  const fs::path xex_path = tmp.path() / "default.xex";
+  WriteBinaryFile(xex_path, BuildSyntheticPhase9Xex(/*loop_forever=*/false, k_tid));
+
+  WriteTextFile(patches_dir / "584D0077.patch.toml", R"(
+title_name = "BREAKPOINT_PRINT Non-Fatal Leaf Test"
+title_id = "584D0077"
+
+[[patch]]
+name = "Inject BREAKPOINT_PRINT leaf and 0x55 exit code"
+is_enabled = true
+
+[[patch.be32]]
+address = 0x82001200
+value = 0x0FE00014
+
+[[patch.be32]]
+address = 0x82001204
+value = 0x4E800020
+
+[[patch.be32]]
+address = 0x8200101C
+value = 0x38600055
+)");
+
+  xello::runtime::Emulator emu;
+  xello::runtime::EmulatorConfig cfg{};
+  cfg.gpu_backend = xello::runtime::GpuBackendKind::kNull;
+  cfg.audio_backend = xello::runtime::AudioBackendKind::kNull;
+  cfg.input_backend = xello::runtime::InputBackendKind::kNull;
+  cfg.network_backend = xello::runtime::NetworkBackendKind::kNull;
+  cfg.enable_vblank_thread = false;
+  cfg.enable_audio_pump = false;
+  cfg.enable_aot_cache = false;
+  cfg.patches_dir = patches_dir;
+
+  REQUIRE(emu.Initialize(cfg));
+  const xello::runtime::BootReport rep = emu.LaunchTitle(xex_path, /*run_timeout_ms=*/5000U);
+  REQUIRE(rep.ok);
+  CHECK_FALSE(rep.crashed);
+  CHECK(rep.applied_patches == 1U);
+  CHECK(rep.stop_reason == "main_thread_exit");
+  CHECK(rep.exit_code == 0x55U);
+  emu.Shutdown();
+}
+
+TEST_CASE(
+    "Emulator initializes writable default XAM content_root and profile_root when config leaves "
+    "content_root empty",
+    "[runtime][xam][sprint7]") {
+  // 1. Default empty EmulatorConfig::content_root resolves to a writable host directory so
+  //    retail saves (e.g. XamContentCreate with OPEN_ALWAYS) succeed out of the box!
+  {
+    xello::runtime::Emulator emu;
+    xello::runtime::EmulatorConfig cfg{};
+    cfg.gpu_backend = xello::runtime::GpuBackendKind::kNull;
+    cfg.audio_backend = xello::runtime::AudioBackendKind::kNull;
+    cfg.input_backend = xello::runtime::InputBackendKind::kNull;
+    cfg.network_backend = xello::runtime::NetworkBackendKind::kNull;
+    cfg.enable_vblank_thread = false;
+    cfg.enable_audio_pump = false;
+    cfg.enable_aot_cache = false;
+    REQUIRE(cfg.content_root.empty());
+    REQUIRE(cfg.profile_root.empty());
+
+    REQUIRE(emu.Initialize(cfg));
+    REQUIRE(emu.kernel_state() != nullptr);
+    auto* xam = xello::kernel::xam::FindXamState(*emu.kernel_state());
+    REQUIRE(xam != nullptr);
+
+    const fs::path resolved_content = xam->content_manager().content_root();
+    const fs::path resolved_profiles = xam->profile_manager().profile_root();
+    CHECK_FALSE(resolved_content.empty());
+    CHECK_FALSE(resolved_profiles.empty());
+    CHECK(fs::is_directory(resolved_content));
+    CHECK(fs::is_directory(resolved_profiles));
+
+    xello::kernel::xam::ContentPackageInfo save_info{};
+    save_info.device_id = xello::kernel::xam::storage_device_id_hdd;
+    save_info.content_type = xello::kernel::xam::content_type_saved_game;
+    save_info.title_id = 0x394F07D4U;
+    save_info.display_name = "Default Root Save";
+    save_info.file_name = "xello_default_root_test_save";
+
+    std::uint32_t disposition = 0U;
+    const std::uint32_t create_err = xam->content_manager().CreateContent(
+        /*user_index=*/0U, xello::kernel::xam::default_offline_xuid_base, 0x394F07D4U, "save0",
+        save_info, xello::kernel::xam::content_flag_open_always, &disposition);
+    CHECK(create_err == xello::kernel::xam::x_error_success);
+    CHECK(xam->content_manager().CloseContent("save0") == xello::kernel::xam::x_error_success);
+    CHECK(xam->content_manager().DeleteContent(xello::kernel::xam::default_offline_xuid_base,
+                                               0x394F07D4U,
+                                               save_info) == xello::kernel::xam::x_error_success);
+    emu.Shutdown();
+  }
+
+  // 2. Explicit config.content_root uses content_root / "profiles" by default.
+  {
+    ScopedTempDir tmp("explicit_content_root");
+    xello::runtime::Emulator emu;
+    xello::runtime::EmulatorConfig cfg{};
+    cfg.gpu_backend = xello::runtime::GpuBackendKind::kNull;
+    cfg.audio_backend = xello::runtime::AudioBackendKind::kNull;
+    cfg.input_backend = xello::runtime::InputBackendKind::kNull;
+    cfg.network_backend = xello::runtime::NetworkBackendKind::kNull;
+    cfg.enable_vblank_thread = false;
+    cfg.enable_audio_pump = false;
+    cfg.enable_aot_cache = false;
+    cfg.content_root = tmp.path() / "custom_content";
+
+    REQUIRE(emu.Initialize(cfg));
+    auto* xam = xello::kernel::xam::FindXamState(*emu.kernel_state());
+    REQUIRE(xam != nullptr);
+    CHECK(xam->content_manager().content_root() == cfg.content_root);
+    CHECK(xam->profile_manager().profile_root() == (cfg.content_root / "profiles"));
+    emu.Shutdown();
+  }
 }

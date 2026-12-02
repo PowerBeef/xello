@@ -9,13 +9,17 @@
 #include "xello/runtime/emulator.h"
 
 #include <array>
+#include <atomic>
 #include <catch2/catch_test_macros.hpp>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -455,4 +459,281 @@ TEST_CASE("Emulator wires INetworkSystem into SubsystemSnapshot and KernelState 
 
   emu.Shutdown();
   CHECK(emu.network_system() == nullptr);
+}
+
+TEST_CASE(
+    "S6-NET-01: Two MacNetworkSystem instances exchange real POSIX UDP datagrams without "
+    "SystemLinkLoopbackBus, waking blocking RecvFrom promptly with virtual 10.36.x.y mapping",
+    "[net][macos][sprint7]") {
+  // Verify default host LAN resolution produces a valid non-virtual IPv4 address.
+  {
+    MacNetworkConfig probe_cfg{};
+    probe_cfg.apply_cvar_overrides = false;
+    probe_cfg.mode = NetworkMode::kSystemLink;
+    probe_cfg.bonjour_enabled = false;
+    probe_cfg.enable_host_sockets = true;
+    MacNetworkSystem probe(probe_cfg);
+    REQUIRE(probe.Initialize());
+    const std::uint32_t host_ip = probe.local_host_ipv4();
+    CHECK(host_ip != 0U);
+    CHECK((host_ip & virtual_subnet_mask) != virtual_subnet_prefix);
+    probe.Shutdown();
+  }
+
+  constexpr std::uint32_t k_vip_a = 0x0A240011U;  // 10.36.0.17
+  constexpr std::uint32_t k_vip_b = 0x0A240022U;  // 10.36.0.34
+
+  MacNetworkConfig cfg_a{};
+  cfg_a.apply_cvar_overrides = false;
+  cfg_a.mode = NetworkMode::kSystemLink;
+  cfg_a.bonjour_enabled = false;
+  cfg_a.enable_host_sockets = true;
+  cfg_a.system_link_port = 0U;
+  cfg_a.local_virtual_ipv4 = k_vip_a;
+  cfg_a.host_lan_ipv4 = inaddr_loopback;
+  cfg_a.mac_address = {0x00U, 0x50U, 0xF2U, 0xA0U, 0x01U, 0x01U};
+
+  MacNetworkConfig cfg_b{};
+  cfg_b.apply_cvar_overrides = false;
+  cfg_b.mode = NetworkMode::kSystemLink;
+  cfg_b.bonjour_enabled = false;
+  cfg_b.enable_host_sockets = true;
+  cfg_b.system_link_port = 0U;
+  cfg_b.local_virtual_ipv4 = k_vip_b;
+  cfg_b.host_lan_ipv4 = inaddr_loopback;
+  cfg_b.mac_address = {0x00U, 0x50U, 0xF2U, 0xB0U, 0x02U, 0x02U};
+
+  // Deliberately NO SystemLinkLoopbackBus attached — 100% real OS POSIX UDP sockets on 127.0.0.1!
+  MacNetworkSystem peer_a(cfg_a);
+  MacNetworkSystem peer_b(cfg_b);
+  REQUIRE(peer_a.Initialize());
+  REQUIRE(peer_b.Initialize());
+  CHECK(peer_a.local_host_ipv4() == inaddr_loopback);
+  CHECK(peer_b.local_host_ipv4() == inaddr_loopback);
+
+  const std::uint32_t sock_a = peer_a.Socket(af_inet, sock_dgram, ipproto_udp);
+  const std::uint32_t sock_b = peer_b.Socket(af_inet, sock_dgram, ipproto_udp);
+  REQUIRE(sock_a != invalid_socket);
+  REQUIRE(sock_b != invalid_socket);
+
+  // Enable SO_BROADCAST on both sockets and bind ephemeral OS ports.
+  const std::array<std::uint8_t, 4> one_le = {1U, 0U, 0U, 0U};
+  REQUIRE(peer_a.SetSockOpt(sock_a, sol_socket, so_broadcast, one_le) == 0);
+  REQUIRE(peer_b.SetSockOpt(sock_b, sol_socket, so_broadcast, one_le) == 0);
+
+  REQUIRE(peer_a.Bind(sock_a, SocketAddress{
+                                  .family = static_cast<std::uint16_t>(af_inet),
+                                  .port = 0U,
+                                  .ipv4 = inaddr_any,
+                              }) == 0);
+  REQUIRE(peer_b.Bind(sock_b, SocketAddress{
+                                  .family = static_cast<std::uint16_t>(af_inet),
+                                  .port = 0U,
+                                  .ipv4 = inaddr_any,
+                              }) == 0);
+
+  SocketAddress bound_a{};
+  SocketAddress bound_b{};
+  REQUIRE(peer_a.GetSockName(sock_a, &bound_a) == 0);
+  REQUIRE(peer_b.GetSockName(sock_b, &bound_b) == 0);
+  REQUIRE(bound_a.port != 0U);
+  REQUIRE(bound_b.port != 0U);
+  CHECK(bound_a.port != bound_b.port);
+
+  // Register each peer's real host LAN IP ("127.0.0.1") + virtual 10.36.x.y (as Bonjour TXT
+  // `"lan"` + `"vip"` does across Macs on a LAN).
+  XnAddr xn_a{};
+  XnAddr xn_b{};
+  CHECK((peer_a.GetTitleXnAddr(&xn_a) & xnet_get_xnaddr_static) != 0U);
+  CHECK((peer_b.GetTitleXnAddr(&xn_b) & xnet_get_xnaddr_static) != 0U);
+  peer_a.RegisterSystemLinkPeer(SystemLinkPeer{
+      .service_name = "PeerB-RealUDP",
+      .host_address = "127.0.0.1",
+      .port = bound_b.port,
+      .virtual_ipv4 = k_vip_b,
+      .xnaddr = xn_b,
+      .title_id = 0x4D530877U,
+      .is_local_loopback = false,
+  });
+  peer_b.RegisterSystemLinkPeer(SystemLinkPeer{
+      .service_name = "PeerA-RealUDP",
+      .host_address = "127.0.0.1",
+      .port = bound_a.port,
+      .virtual_ipv4 = k_vip_a,
+      .xnaddr = xn_a,
+      .title_id = 0x4D530877U,
+      .is_local_loopback = false,
+  });
+
+  // Verify WSAEventSelect-compatible callback fires on host_fd read pump arrival.
+  std::atomic<std::uint32_t> read_events_fired{0U};
+  REQUIRE(
+      peer_b.RegisterSocketEventCallback(
+          sock_b, fd_read_event, [&read_events_fired, sock_b](std::uint32_t s, std::uint32_t ev) {
+            if (s == sock_b && (ev & fd_read_event) != 0U) {
+              read_events_fired.fetch_add(1U, std::memory_order_acq_rel);
+            }
+          }) == 0);
+
+  // Probe host AF_INET UDP loopback send permission first: restricted macOS sandboxes block
+  // AF_INET sendto() with EPERM (wsa_eacces). Skip cleanly inside sandboxed ctest unless
+  // XELLO_REQUIRE_HOST_NET=1 forces a hard assertion (mirroring XELLO_REQUIRE_GPU=1).
+  {
+    const std::array<std::uint8_t, 4> probe_pkt = {'P', 'I', 'N', 'G'};
+    const std::int32_t probe_sent = peer_a.SendTo(sock_a, probe_pkt, 0,
+                                                  SocketAddress{
+                                                      .family = static_cast<std::uint16_t>(af_inet),
+                                                      .port = bound_b.port,
+                                                      .ipv4 = k_vip_b,
+                                                  });
+    if (probe_sent < 0 && peer_a.GetLastError() == wsa_eacces) {
+      const char* req = std::getenv("XELLO_REQUIRE_HOST_NET");
+      if (req != nullptr && std::string_view(req) == "1") {
+        FAIL("XELLO_REQUIRE_HOST_NET=1 set, but POSIX UDP sendto(127.0.0.1) returned EPERM.");
+      }
+      CHECK(peer_a.CloseSocket(sock_a) == 0);
+      CHECK(peer_b.CloseSocket(sock_b) == 0);
+      peer_a.Shutdown();
+      peer_b.Shutdown();
+      return;
+    }
+    REQUIRE(probe_sent == static_cast<std::int32_t>(probe_pkt.size()));
+    std::array<std::uint8_t, 16> drain_buf{};
+    SocketAddress drain_from{};
+    REQUIRE(peer_b.RecvFrom(sock_b, drain_buf, 0, &drain_from) ==
+            static_cast<std::int32_t>(probe_pkt.size()));
+    CHECK(drain_from.ipv4 == k_vip_a);
+    CHECK(drain_from.port == bound_a.port);
+    read_events_fired.store(0U, std::memory_order_release);
+  }
+
+  // Park a worker thread in BLOCKING RecvFrom on peer_b BEFORE peer_a sends.
+  std::array<std::uint8_t, 128> rx_buf{};
+  SocketAddress rx_from{};
+  std::atomic<std::int32_t> rx_len{-1};
+  std::atomic<bool> receiver_started{false};
+  std::chrono::steady_clock::time_point send_time{};
+  std::chrono::steady_clock::time_point wake_time{};
+
+  std::thread rx_thread([&]() {
+    receiver_started.store(true, std::memory_order_release);
+    const std::int32_t n = peer_b.RecvFrom(sock_b, rx_buf, 0, &rx_from);
+    wake_time = std::chrono::steady_clock::now();
+    rx_len.store(n, std::memory_order_release);
+  });
+  struct ThreadJoinGuard {
+    std::thread& t;
+    MacNetworkSystem& net;
+    std::uint32_t sock;
+    ~ThreadJoinGuard() {
+      if (t.joinable()) {
+        (void)net.CloseSocket(sock);
+        t.join();
+      }
+    }
+  } rx_join_guard{.t = rx_thread, .net = peer_b, .sock = sock_b};
+
+  while (!receiver_started.load(std::memory_order_acquire)) {
+    std::this_thread::yield();
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(15));
+
+  const std::string ping_msg = "REAL_POSIX_UDP_SYSLINK_PING";
+  send_time = std::chrono::steady_clock::now();
+  const std::int32_t sent =
+      peer_a.SendTo(sock_a,
+                    std::span<const std::uint8_t>(
+                        reinterpret_cast<const std::uint8_t*>(ping_msg.data()), ping_msg.size()),
+                    0,
+                    SocketAddress{
+                        .family = static_cast<std::uint16_t>(af_inet),
+                        .port = bound_b.port,
+                        .ipv4 = k_vip_b,
+                    });
+  REQUIRE(sent == static_cast<std::int32_t>(ping_msg.size()));
+
+  rx_thread.join();
+  const auto wakeup_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(wake_time - send_time).count();
+  INFO("Blocking RecvFrom wakeup latency (ms): " << wakeup_ms);
+  CHECK(wakeup_ms < 100);
+  REQUIRE(rx_len.load(std::memory_order_acquire) == static_cast<std::int32_t>(ping_msg.size()));
+  CHECK(std::string_view(reinterpret_cast<const char*>(rx_buf.data()), ping_msg.size()) ==
+        ping_msg);
+  // Real OS sender (127.0.0.1:bound_a.port) MUST reverse-map cleanly back to virtual 10.36.0.17!
+  CHECK(rx_from.ipv4 == k_vip_a);
+  CHECK(rx_from.port == bound_a.port);
+  CHECK(read_events_fired.load(std::memory_order_acquire) >= 1U);
+
+  // Bidirectional reply targeting reverse-mapped `rx_from` (10.36.0.17:bound_a.port).
+  const std::string pong_msg = "REAL_POSIX_UDP_SYSLINK_PONG";
+  REQUIRE(
+      peer_b.SendTo(sock_b,
+                    std::span<const std::uint8_t>(
+                        reinterpret_cast<const std::uint8_t*>(pong_msg.data()), pong_msg.size()),
+                    0, rx_from) == static_cast<std::int32_t>(pong_msg.size()));
+
+  std::array<std::uint8_t, 128> reply_buf{};
+  SocketAddress reply_from{};
+  const std::int32_t reply_n = peer_a.RecvFrom(sock_a, reply_buf, 0, &reply_from);
+  REQUIRE(reply_n == static_cast<std::int32_t>(pong_msg.size()));
+  CHECK(std::string_view(reinterpret_cast<const char*>(reply_buf.data()), pong_msg.size()) ==
+        pong_msg);
+  CHECK(reply_from.ipv4 == k_vip_b);
+  CHECK(reply_from.port == bound_b.port);
+
+  // Real UDP broadcast fanout (255.255.255.255 -> peer_b's registered host LAN IP & port).
+  const std::string bcast_msg = "REAL_POSIX_UDP_SYSLINK_BCAST";
+  REQUIRE(
+      peer_a.SendTo(sock_a,
+                    std::span<const std::uint8_t>(
+                        reinterpret_cast<const std::uint8_t*>(bcast_msg.data()), bcast_msg.size()),
+                    0,
+                    SocketAddress{
+                        .family = static_cast<std::uint16_t>(af_inet),
+                        .port = bound_b.port,
+                        .ipv4 = inaddr_broadcast,
+                    }) == static_cast<std::int32_t>(bcast_msg.size()));
+
+  std::array<std::uint8_t, 128> bcast_buf{};
+  SocketAddress bcast_from{};
+  const std::int32_t bcast_n = peer_b.RecvFrom(sock_b, bcast_buf, 0, &bcast_from);
+  REQUIRE(bcast_n == static_cast<std::int32_t>(bcast_msg.size()));
+  CHECK(std::string_view(reinterpret_cast<const char*>(bcast_buf.data()), bcast_msg.size()) ==
+        bcast_msg);
+  CHECK(bcast_from.ipv4 == k_vip_a);
+
+  CHECK(peer_a.CloseSocket(sock_a) == 0);
+  CHECK(peer_b.CloseSocket(sock_b) == 0);
+  peer_a.Shutdown();
+  peer_b.Shutdown();
+}
+
+TEST_CASE("S6-NET-01: Emulator::Initialize wires live net.* CVars into MacNetworkConfig",
+          "[net][runtime][sprint7]") {
+  NetCVarGuard guard;
+  RegisterNetworkCVars();
+  auto& reg = xello::base::CVarRegistry::Instance();
+  REQUIRE(reg.Set<std::string>("net.mode", std::string("system_link"),
+                               xello::base::CVarSource::kRuntimeOverride));
+  REQUIRE(reg.Set<std::int64_t>("net.system_link_port", 4074,
+                                xello::base::CVarSource::kRuntimeOverride));
+  REQUIRE(reg.Set<bool>("net.bonjour_enabled", false, xello::base::CVarSource::kRuntimeOverride));
+  REQUIRE(reg.Set<std::string>("net.rest_endpoint", std::string("https://match.example.invalid/v1"),
+                               xello::base::CVarSource::kRuntimeOverride));
+
+  xello::runtime::Emulator emu;
+  xello::runtime::EmulatorConfig cfg{};
+  cfg.enable_aot_cache = false;
+  cfg.enable_vblank_thread = false;
+  cfg.enable_audio_pump = false;
+  cfg.network_backend = xello::runtime::NetworkBackendKind::kMac;
+
+  REQUIRE(emu.Initialize(cfg));
+  REQUIRE(emu.network_system() != nullptr);
+  CHECK(emu.network_system()->BackendName() == "macos");
+  CHECK(emu.network_system()->mode() == NetworkMode::kSystemLink);
+  CHECK(emu.network_system()->IsRestConfigured());
+  CHECK(emu.network_system()->RestEndpoint() == "https://match.example.invalid/v1");
+  emu.Shutdown();
 }

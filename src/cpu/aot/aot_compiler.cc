@@ -4,6 +4,7 @@
 #include "xello/cpu/aot/aot_compiler.h"
 
 #include "xello/base/bit_ops.h"
+#include "xello/base/clock.h"
 #include "xello/base/logging.h"
 #include "xello/cpu/a64/a64_emitter.h"
 #include "xello/cpu/a64/a64_reservation.h"
@@ -800,19 +801,26 @@ void RunGlobalContextOptimization(hir::HIRModule& module, AotOptimizeStats& stat
   }
 
   // Helper: check if any intermediate block strictly between dominator D and B modifies [off, sz).
+  // Reuses a generational visited array and flat worklist across queries (O(B) one-time alloc).
+  std::vector<std::uint32_t> path_visited_gen(num_blocks, 0U);
+  std::uint32_t path_gen = 0U;
+  std::vector<const hir::HIRBlock*> path_worklist;
   auto path_is_clean = [&](const hir::HIRBlock* dom, const hir::HIRBlock* target, std::uint32_t off,
                            std::uint32_t sz) -> bool {
-    std::vector<bool> visited(num_blocks, false);
-    std::queue<const hir::HIRBlock*> q;
+    ++path_gen;
+    if (path_gen == 0U) {
+      std::ranges::fill(path_visited_gen, 0U);
+      path_gen = 1U;
+    }
+    path_worklist.clear();
     for (const hir::HIREdge* e = target->incoming_edge_head; e != nullptr; e = e->dst_next) {
-      if (e->src != nullptr && e->src != dom && !visited[e->src->ordinal]) {
-        visited[e->src->ordinal] = true;
-        q.push(e->src);
+      if (e->src != nullptr && e->src != dom && path_visited_gen[e->src->ordinal] != path_gen) {
+        path_visited_gen[e->src->ordinal] = path_gen;
+        path_worklist.push_back(e->src);
       }
     }
-    while (!q.empty()) {
-      const hir::HIRBlock* cur = q.front();
-      q.pop();
+    for (std::size_t head = 0U; head < path_worklist.size(); ++head) {
+      const hir::HIRBlock* cur = path_worklist[head];
       const auto& s = summaries[cur->ordinal];
       if (s.clobbers_all) {
         return false;
@@ -823,9 +831,9 @@ void RunGlobalContextOptimization(hir::HIRModule& module, AotOptimizeStats& stat
         }
       }
       for (const hir::HIREdge* e = cur->incoming_edge_head; e != nullptr; e = e->dst_next) {
-        if (e->src != nullptr && e->src != dom && !visited[e->src->ordinal]) {
-          visited[e->src->ordinal] = true;
-          q.push(e->src);
+        if (e->src != nullptr && e->src != dom && path_visited_gen[e->src->ordinal] != path_gen) {
+          path_visited_gen[e->src->ordinal] = path_gen;
+          path_worklist.push_back(e->src);
         }
       }
     }
@@ -1512,6 +1520,8 @@ struct PromotionPlan {
     case hir::PackType::kShort4:
     case hir::PackType::kUShort2:
     case hir::PackType::kUShort4:
+    case hir::PackType::kUint2101010:
+    case hir::PackType::kSint2101010:
       return true;
     default:
       return false;
@@ -1531,26 +1541,31 @@ struct PromotionPlan {
     case hir::PackType::kShort4:
     case hir::PackType::kUShort2:
     case hir::PackType::kUShort4:
+    case hir::PackType::kUint2101010:
+    case hir::PackType::kSint2101010:
       return true;
     default:
       return false;
   }
 }
 
-[[nodiscard]] bool InstrNeedsHelperSave(const hir::HIRInstr* instr) noexcept {
+[[nodiscard]] bool InstrNeedsHelperSave(const hir::HIRInstr* instr,
+                                        bool fastmem_mmio_enabled) noexcept {
   switch (instr->opcode) {
     case hir::Opcode::kCall:
     case hir::Opcode::kCallIndirect:
     case hir::Opcode::kCallExtern:
     case hir::Opcode::kLoadAcquireReserve:
     case hir::Opcode::kStoreReleaseConditional:
-    case hir::Opcode::kLoadClock:
     case hir::Opcode::kVecLog2:
     case hir::Opcode::kVecExp2:
     case hir::Opcode::kTrap:
     case hir::Opcode::kDebugBreak:
       return true;
     case hir::Opcode::kLoad: {
+      if (fastmem_mmio_enabled) {
+        return false;
+      }
       const auto flags = static_cast<hir::MemFlags>(instr->flags);
       return instr->dest != nullptr &&
              (instr->dest->type == hir::TypeName::kInt32 ||
@@ -1558,6 +1573,9 @@ struct PromotionPlan {
              !hir::HasMemFlag(flags, hir::MemFlags::kKnownPhysicalDirect);
     }
     case hir::Opcode::kStore: {
+      if (fastmem_mmio_enabled) {
+        return false;
+      }
       const auto flags = static_cast<hir::MemFlags>(instr->flags);
       return instr->src2.value != nullptr &&
              (instr->src2.value->type == hir::TypeName::kInt32 ||
@@ -1568,11 +1586,8 @@ struct PromotionPlan {
       return !IsInlinedVecPackType(static_cast<hir::PackType>(instr->flags & 0xFFU));
     case hir::Opcode::kVecUnpack:
       return !IsInlinedVecUnpackType(static_cast<hir::PackType>(instr->flags & 0xFFU));
-    case hir::Opcode::kVecShiftLeft:
-    case hir::Opcode::kVecShiftRight:
-    case hir::Opcode::kVecShiftArithRight:
-      return hir::UnpackVecShiftMode(instr->flags) == hir::VecShiftMode::kBit128;
     default:
+      // Includes kLoadClock (post-epilogue self-saving stub) and inlined kVecShift* (kBit128).
       return false;
   }
 }
@@ -1650,6 +1665,7 @@ class AotRelocatableEmitter {
     bool ok = false;
     std::vector<std::uint32_t> words;
     std::vector<AotRelocation> relocations;
+    std::vector<std::uint32_t> summary_callees;
     std::size_t cross_call_flushes_elided = 0U;
     std::size_t cross_call_reloads_elided = 0U;
     std::size_t helper_d8_d15_saves_elided = 0U;
@@ -1681,6 +1697,7 @@ class AotRelocatableEmitter {
         AnalyzeFrame(module);
         ResetScratchBuffer(est_bytes);
         relocations_.clear();
+        summary_callees_used_.clear();
         block_labels_.clear();
         block_byte_offsets_.clear();
         vmx_entry_stub_labels_.clear();
@@ -1800,6 +1817,10 @@ class AotRelocatableEmitter {
         const auto* raw = reinterpret_cast<const std::uint32_t*>(cg_->getCode());
         out.words.assign(raw, raw + word_count);
         out.relocations = relocations_;
+        std::ranges::sort(summary_callees_used_);
+        const auto [sc_first, sc_last] = std::ranges::unique(summary_callees_used_);
+        summary_callees_used_.erase(sc_first, sc_last);
+        out.summary_callees = summary_callees_used_;
         out.cross_call_flushes_elided = stat_flushes_elided_;
         out.cross_call_reloads_elided = stat_reloads_elided_;
         out.helper_d8_d15_saves_elided = stat_d8_d15_saves_elided_;
@@ -1914,6 +1935,16 @@ class AotRelocatableEmitter {
   void EmitDcZva(const XReg& rt) {
     assert(rt.getIdx() != a64::reg_idx_forbidden_x18);
     cg_->dd(0xD50B7420U | (rt.getIdx() & 0x1FU));
+  }
+  void EmitMrsCntvct(const XReg& rt) {
+    assert(rt.getIdx() != a64::reg_idx_forbidden_x18);
+    // MRS Xt, CNTVCT_EL0 (S3_3_C14_C0_2) = 0xD53BE040 | Rt
+    cg_->dd(0xD53BE040U | (rt.getIdx() & 0x1FU));
+  }
+  void EmitMrsCntfrq(const XReg& rt) {
+    assert(rt.getIdx() != a64::reg_idx_forbidden_x18);
+    // MRS Xt, CNTFRQ_EL0 (S3_3_C14_C0_0) = 0xD53BE000 | Rt
+    cg_->dd(0xD53BE000U | (rt.getIdx() & 0x1FU));
   }
   void EmitFrint32z(const SReg& rd, const SReg& rn) {
     cg_->dd(0x1E284000U | ((rn.getIdx() & 0x1FU) << 5U) | (rd.getIdx() & 0x1FU));
@@ -2720,6 +2751,63 @@ class AotRelocatableEmitter {
     }
   }
 
+  // Stack-local live-register save/restore for rare post-epilogue cold stubs (e.g. paused/scaled
+  // or non-24 MHz kLoadClock fallback) so functions avoid the 656 B helper_save_base_ area!
+  [[nodiscard]] static std::int32_t ComputePushLiveBytes(const LiveSaveState& state) noexcept {
+    const std::size_t gpr_bytes =
+        base::AlignUp(static_cast<std::size_t>(CountBits(state.gpr_mask)) * 8U, std::size_t{16});
+    const std::size_t vec_bytes = static_cast<std::size_t>(CountBits(state.vec_mask)) * 16U;
+    return static_cast<std::int32_t>(base::AlignUp(gpr_bytes + vec_bytes, std::size_t{16}));
+  }
+
+  void EmitPushLiveRegs(const LiveSaveState& state) {
+    const std::int32_t save_bytes = ComputePushLiveBytes(state);
+    if (save_bytes <= 0) {
+      return;
+    }
+    cg_->sub(cg_->sp, cg_->sp, static_cast<std::uint32_t>(save_bytes));
+    std::int32_t off = 0;
+    std::uint32_t g = state.gpr_mask;
+    while (g != 0U) {
+      const auto idx = static_cast<std::uint32_t>(std::countr_zero(g));
+      g &= (g - 1U);
+      cg_->str(XRegFor(idx), ptr(cg_->sp, static_cast<std::uint32_t>(off)));
+      off += 8;
+    }
+    off = static_cast<std::int32_t>(base::AlignUp(static_cast<std::size_t>(off), std::size_t{16}));
+    std::uint32_t v = state.vec_mask;
+    while (v != 0U) {
+      const auto idx = static_cast<std::uint32_t>(std::countr_zero(v));
+      v &= (v - 1U);
+      cg_->str(QRegFor(idx), ptr(cg_->sp, static_cast<std::uint32_t>(off)));
+      off += 16;
+    }
+  }
+
+  void EmitPopLiveRegs(const LiveSaveState& state) {
+    const std::int32_t save_bytes = ComputePushLiveBytes(state);
+    if (save_bytes <= 0) {
+      return;
+    }
+    std::int32_t off = 0;
+    std::uint32_t g = state.gpr_mask;
+    while (g != 0U) {
+      const auto idx = static_cast<std::uint32_t>(std::countr_zero(g));
+      g &= (g - 1U);
+      cg_->ldr(XRegFor(idx), ptr(cg_->sp, static_cast<std::uint32_t>(off)));
+      off += 8;
+    }
+    off = static_cast<std::int32_t>(base::AlignUp(static_cast<std::size_t>(off), std::size_t{16}));
+    std::uint32_t v = state.vec_mask;
+    while (v != 0U) {
+      const auto idx = static_cast<std::uint32_t>(std::countr_zero(v));
+      v &= (v - 1U);
+      cg_->ldr(QRegFor(idx), ptr(cg_->sp, static_cast<std::uint32_t>(off)));
+      off += 16;
+    }
+    cg_->add(cg_->sp, cg_->sp, static_cast<std::uint32_t>(save_bytes));
+  }
+
   // ---- Promoted PPCContext Load / Flush Helpers ----
   void EmitLoadContextRaw(std::uint32_t offset, hir::TypeName type, std::uint8_t host_reg) {
     auto addr_for = [&](std::uint32_t scale) -> std::pair<XReg, std::uint32_t> {
@@ -2860,7 +2948,8 @@ class AotRelocatableEmitter {
 
   // CPU-OPT-8: Selective pre-call flush & post-call reload guided by interprocedural summary.
   void EmitFlushPromotedForDirectCall(const AotContextSummary* callee_sum) {
-    if (callee_sum == nullptr || (callee_sum->reads_all && callee_sum->clobbers_all)) {
+    if (callee_sum == nullptr || callee_sum->may_dynamic_blr ||
+        (callee_sum->reads_all && callee_sum->clobbers_all)) {
       EmitFlushModifiedPromoted();
       return;
     }
@@ -2880,7 +2969,7 @@ class AotRelocatableEmitter {
   }
 
   void EmitReloadPromotedAfterDirectCall(const AotContextSummary* callee_sum) {
-    if (callee_sum == nullptr || callee_sum->clobbers_all) {
+    if (callee_sum == nullptr || callee_sum->may_dynamic_blr || callee_sum->clobbers_all) {
       EmitLoadAllPromoted();
       return;
     }
@@ -3262,6 +3351,8 @@ class AotRelocatableEmitter {
     fused_branch_to_compare_.clear();
     fused_branch_to_extract_bit_.clear();
     vmx_entry_stub_labels_.clear();
+    local_unwind_pcs_.clear();
+    local_unwind_labels_.clear();
     fpcr_plan_ = a64::ModuleFpcrPlan{};
     needs_helper_save_ = false;
     module_has_vmx_fp_ = false;
@@ -3273,11 +3364,17 @@ class AotRelocatableEmitter {
         if (a64::A64Emitter::InstrUsesVmxFpcrSync(instr)) {
           module_has_vmx_fp_ = true;
         }
-        if (InstrNeedsHelperSave(instr)) {
+        if (InstrNeedsHelperSave(instr, options_.fastmem_mmio_enabled)) {
           needs_helper_save_ = true;
         }
         if (instr->dest != nullptr && !instr->dest->IsConstant()) {
           all_values_.push_back(instr->dest);
+        }
+        if (instr->opcode == hir::Opcode::kLocalUnwindTarget) {
+          const auto ret_pc = static_cast<std::uint32_t>(instr->src1.offset);
+          if (local_unwind_labels_.try_emplace(ret_pc).second) {
+            local_unwind_pcs_.push_back(ret_pc);
+          }
         }
         if (instr->opcode == hir::Opcode::kDidCarry || instr->opcode == hir::Opcode::kDidSaturate) {
           const hir::HIRValue* prod = instr->src1.value;
@@ -5480,50 +5577,71 @@ class AotRelocatableEmitter {
         }
 
         if (mode == hir::VecShiftMode::kBit128) {
-          const bool restore_vmx_fpcr = module_has_vmx_fp_ && fpcr_mode_ != a64::FpcrMode::kScalar;
-          const LiveSaveState live = ComputeLiveAcross(instr, true);
-          {
-            ScopedTempVec tv0(*this, 0U, 0U);
-            const VReg s = LoadVec(instr->src1.value, tv0.V());
-            EmitStoreStack128(QRegFor(s.getIdx()), helper_vec_arg_base_);
-            if (instr->src2.value->type == hir::TypeName::kVec128) {
-              ScopedTempVec tv1(*this, RegBit(s), 1U);
-              cg.umov(cg.w17, LoadVec(instr->src2.value, tv1.V()).b[0]);
-            } else {
-              const WReg sh = LoadGpr32(instr->src2.value, cg.w17);
-              if (sh.getIdx() != a64::reg_idx_scratch1) {
-                cg.mov(cg.w17, sh);
-              }
+          // CPU-OPT-9 / S6-CPU-06: Branchless inline 128-bit bit shift in GPRs (zero C++ helper!).
+          ScopedTempVec tv_src(*this, 0U, 0U);
+          const VReg s = LoadVec(instr->src1.value, tv_src.V());
+          ScopedTempVec tv_d(*this, RegBit(s), 1U);
+          const VReg d = DestVec(dst, tv_d.V());
+
+          if (instr->src2.value->type == hir::TypeName::kVec128) {
+            ScopedTempVec tv_sh(*this, RegBit(s) | RegBit(d), 2U);
+            const VReg shv = LoadVec(instr->src2.value, tv_sh.V());
+            cg.umov(cg.w17, shv.b[0]);
+          } else {
+            const WReg shw = LoadGpr32(instr->src2.value, cg.w17);
+            if (shw.getIdx() != a64::reg_idx_scratch1) {
+              cg.mov(cg.w17, shw);
             }
-            EmitStoreStack64(cg.x17, helper_scalar_arg_base_);
-          }
-          EmitSaveLiveRegs(live);
-          if (restore_vmx_fpcr) {
-            EmitSyncScalarFpcr();
           }
 
-          EmitAddSpOffsetSafe(cg.x0, helper_vec_arg_base_);
-          EmitAddSpOffsetSafe(cg.x1, helper_vec_arg_base_ + 16);
-          EmitLoadStack64(cg.x2, helper_scalar_arg_base_);
-          const std::uint32_t dir = (op == hir::Opcode::kVecShiftLeft)
-                                        ? 0U
-                                        : (op == hir::Opcode::kVecShiftRight ? 1U : 2U);
-          cg.mov(cg.w3, dir);
-          cg.mov(cg.w4, mode == hir::VecShiftMode::kBit128 ? 1U : 0U);
-          EmitRelocMov64(16U, AotRelocKind::kRelocHelperAddr,
-                         static_cast<std::uint64_t>(AotHelperId::kVecShift128Fn));
-          cg.blr(cg.x16);
+          ScopedTempGpr t_lo(*this, 0U, 0U);
+          ScopedTempGpr t_hi(*this, RegBit(t_lo.X()), 1U);
+          ScopedTempGpr t_a(*this, RegBit(t_lo.X()) | RegBit(t_hi.X()), 2U);
+          ScopedTempGpr t_b(*this, RegBit(t_lo.X()) | RegBit(t_hi.X()) | RegBit(t_a.X()), 3U);
 
-          EmitRestoreLiveRegs(live);
-          if (restore_vmx_fpcr && fpcr_mode_ == a64::FpcrMode::kVmx) {
-            EmitSyncVmxFpcr();
+          cg.umov(t_lo.X(), s.d[0]);
+          cg.umov(t_hi.X(), s.d[1]);
+
+          if (op == hir::Opcode::kVecShiftLeft) {
+            cg.lsl(t_a.X(), t_lo.X(), cg.x17);   // sh < 64: out_lo, 64 <= sh < 128: out_hi
+            cg.lsl(t_b.X(), t_hi.X(), cg.x17);   // sh < 64: hi << sh
+            cg.eor(cg.w16, cg.w17, 63U);         // 63 - (sh & 63)
+            cg.lsr(t_lo.X(), t_lo.X(), 1U);      // lo >> 1 (safe when sh == 0: >> 63 zeroes!)
+            cg.lsr(t_lo.X(), t_lo.X(), cg.x16);  // lo >> (64 - sh)
+            cg.orr(t_b.X(), t_b.X(), t_lo.X());  // sh < 64: full out_hi
+
+            cg.cmp(cg.w17, 64U);
+            cg.csel(t_lo.X(), t_a.X(), cg.xzr, LO);
+            cg.csel(t_hi.X(), t_b.X(), t_a.X(), LO);
+            cg.cmp(cg.w17, 128U);
+            cg.csel(t_hi.X(), t_hi.X(), cg.xzr, LO);
+          } else {
+            const bool is_arith = (op == hir::Opcode::kVecShiftArithRight);
+            cg.lsr(t_a.X(), t_lo.X(), cg.x17);  // lo >>u (sh & 63)
+            cg.eor(cg.w16, cg.w17, 63U);
+            cg.lsl(t_b.X(), t_hi.X(), 1U);  // hi << 1 (bit 0 == 0, so << 63 when sh == 0 is 0!)
+            cg.lsl(t_b.X(), t_b.X(), cg.x16);
+            cg.orr(t_a.X(), t_a.X(), t_b.X());  // sh < 64: full out_lo
+
+            if (is_arith) {
+              cg.asr(t_b.X(), t_hi.X(), cg.x17);  // sh < 64: out_hi, 64 <= sh < 128: out_lo
+              cg.asr(cg.x16, t_hi.X(), 63U);      // sign_fill
+            } else {
+              cg.lsr(t_b.X(), t_hi.X(), cg.x17);
+              cg.movz(cg.x16, 0U);
+            }
+
+            cg.cmp(cg.w17, 64U);
+            cg.csel(t_lo.X(), t_a.X(), t_b.X(), LO);
+            cg.csel(t_hi.X(), t_b.X(), cg.x16, LO);
+            cg.cmp(cg.w17, 128U);
+            cg.csel(t_lo.X(), t_lo.X(), cg.x16, LO);
+            cg.csel(t_hi.X(), t_hi.X(), cg.x16, LO);
           }
-          {
-            ScopedTempVec tvd(*this, 0U, 0U);
-            const VReg d = DestVec(dst, tvd.V());
-            EmitLoadStack128(QRegFor(d.getIdx()), helper_vec_arg_base_ + 16);
-            CommitVec(dst, d);
-          }
+
+          cg.ins(d.d[0], t_lo.X());
+          cg.ins(d.d[1], t_hi.X());
+          CommitVec(dst, d);
           return true;
         }
 
@@ -6234,14 +6352,16 @@ class AotRelocatableEmitter {
           return true;
         }
 
-        // CPU-OPT-9: Inline hot Xenon D3D vertex packing formats in NEON:
+        // CPU-OPT-9 / S6-CPU-06: Inline ALL Xenon D3D vertex packing formats in NEON:
         //   - kFloat16_2 / kFloat16_4: NaN->0, clamp [-65504.0f, +65504.0f], FCVTN + BE halfwords
         //   - kD3dColor / kUShort2 / kUShort4: exact 3.0f-biased unsigned clamp
         //   - kShort2 / kShort4: exact 3.0f-biased signed clamp
+        //   - kUint2101010 / kSint2101010: exact 3.0f-biased 10-bit XYZ + unsigned 2-bit W
         if (pack_type == hir::PackType::kFloat16_2 || pack_type == hir::PackType::kFloat16_4 ||
             pack_type == hir::PackType::kD3dColor || pack_type == hir::PackType::kUShort2 ||
             pack_type == hir::PackType::kUShort4 || pack_type == hir::PackType::kShort2 ||
-            pack_type == hir::PackType::kShort4) {
+            pack_type == hir::PackType::kShort4 || pack_type == hir::PackType::kUint2101010 ||
+            pack_type == hir::PackType::kSint2101010) {
           ScopedTempVec tv_packed(*this, 0U, 2U);
           {
             ScopedTempVec tv0(*this, RegBit(tv_packed.V()), 0U);
@@ -6277,6 +6397,54 @@ class AotRelocatableEmitter {
                 cg.xtn(tv_packed.V().h4, tv_packed.V().s4);
                 cg.rev32(tv_packed.V().h8, tv_packed.V().h8);
               }
+            } else if (pack_type == hir::PackType::kUint2101010 ||
+                       pack_type == hir::PackType::kSint2101010) {
+              constexpr std::uint32_t k_xenon_d3d_bias_bits = 0x40400000U;
+              constexpr std::uint32_t k_mask10 = 0x3FFU;
+              if (pack_type == hir::PackType::kUint2101010) {
+                EmitLoadVec128Const(tv1.V(), hir::Vec128::SplatU32(k_xenon_d3d_bias_bits));
+                cg.sub(tv3.V().s4, s1.s4, tv1.V().s4);
+                EmitLoadVec128Const(tv1.V(),
+                                    hir::Vec128::SplatU32(0x7F800000U - k_xenon_d3d_bias_bits));
+                cg.cmhs(tv1.V().s4, tv1.V().s4, tv3.V().s4);
+                cg.and_(tv3.V().b16, tv3.V().b16, tv1.V().b16);
+                EmitLoadVec128Const(tv1.V(), hir::Vec128::SplatU32(k_mask10));
+                cg.umin(tv3.V().s4, tv3.V().s4, tv1.V().s4);
+              } else {
+                constexpr std::uint32_t k_half10 = 0x200U;
+                constexpr std::uint32_t k_min_u = k_xenon_d3d_bias_bits - k_half10;
+                EmitLoadVec128Const(tv1.V(), hir::Vec128::SplatU32(k_min_u));
+                cg.sub(tv3.V().s4, s1.s4, tv1.V().s4);
+                EmitLoadVec128Const(tv1.V(), hir::Vec128::SplatU32(0x7F800000U - k_min_u));
+                cg.cmhs(tv1.V().s4, tv1.V().s4, tv3.V().s4);
+                cg.and_(tv3.V().b16, tv3.V().b16, tv1.V().b16);
+                EmitLoadVec128Const(tv1.V(), hir::Vec128::SplatU32(k_mask10));
+                cg.umin(tv3.V().s4, tv3.V().s4, tv1.V().s4);
+                EmitLoadVec128Const(tv1.V(), hir::Vec128::SplatU32(k_half10));
+                cg.add(tv3.V().s4, tv3.V().s4, tv1.V().s4);
+                EmitLoadVec128Const(tv1.V(), hir::Vec128::SplatU32(k_mask10));
+                cg.and_(tv3.V().b16, tv3.V().b16, tv1.V().b16);
+              }
+              // Unsigned 2-bit W clamp on original lane 3 (s1.s[3]):
+              ScopedTempGpr t_pack(*this, 0U, 0U);
+              cg.umov(cg.w16, s1.s[3]);
+              EmitLoadImm32(cg.w17, k_xenon_d3d_bias_bits);
+              cg.sub(cg.w16, cg.w16, cg.w17);
+              EmitLoadImm32(cg.w17, 0x7F800000U - k_xenon_d3d_bias_bits);
+              cg.cmp(cg.w16, cg.w17);
+              cg.csel(cg.w16, cg.w16, cg.wzr, LS);
+              cg.cmp(cg.w16, 3U);
+              cg.movz(cg.w17, 3U);
+              cg.csel(t_pack.W(), cg.w16, cg.w17, LO);
+              cg.lsl(t_pack.W(), t_pack.W(), 30U);
+
+              cg.umov(cg.w16, tv3.V().s[0]);
+              cg.bfi(t_pack.W(), cg.w16, 0U, 10U);
+              cg.umov(cg.w16, tv3.V().s[1]);
+              cg.bfi(t_pack.W(), cg.w16, 10U, 10U);
+              cg.umov(cg.w16, tv3.V().s[2]);
+              cg.bfi(t_pack.W(), cg.w16, 20U, 10U);
+              cg.ins(tv_packed.V().s[0], t_pack.W());
             } else {
               // kShort2 / kShort4: 3.0f-biased signed [-32768 .. +32767]
               EmitLoadVec128Const(tv1.V(), hir::Vec128::SplatU32(0x403F8000U));  // low16 == 0x8000
@@ -6357,7 +6525,8 @@ class AotRelocatableEmitter {
             pack_type == hir::PackType::kFloat16_4 || pack_type == hir::PackType::kFloat16_2 ||
             pack_type == hir::PackType::kD3dColor || pack_type == hir::PackType::kShort2 ||
             pack_type == hir::PackType::kShort4 || pack_type == hir::PackType::kUShort2 ||
-            pack_type == hir::PackType::kUShort4) {
+            pack_type == hir::PackType::kUShort4 || pack_type == hir::PackType::kUint2101010 ||
+            pack_type == hir::PackType::kSint2101010) {
           ScopedTempVec tv0(*this, 0U, 0U);
           const VReg s = LoadVec(instr->src1.value, tv0.V());
           ScopedTempVec tv1(*this, RegBit(s), 1U);
@@ -6426,6 +6595,46 @@ class AotRelocatableEmitter {
                 cg.ins(d.s[3], cg.w16);
               }
               break;
+            case hir::PackType::kUint2101010: {
+              // Unsigned 10:10:10:2 unpacks all 4 lanes with 1.0f (0x3F800000) bias!
+              ScopedTempGpr t_bias1(*this, 0U, 0U);
+              cg.umov(cg.w17, s.s[3]);
+              EmitLoadImm32(t_bias1.W(), 0x3F800000U);
+              cg.and_(cg.w16, cg.w17, 0x3FFU);
+              cg.orr(cg.w16, cg.w16, t_bias1.W());
+              cg.ins(d.s[0], cg.w16);
+              cg.ubfx(cg.w16, cg.w17, 10U, 10U);
+              cg.orr(cg.w16, cg.w16, t_bias1.W());
+              cg.ins(d.s[1], cg.w16);
+              cg.ubfx(cg.w16, cg.w17, 20U, 10U);
+              cg.orr(cg.w16, cg.w16, t_bias1.W());
+              cg.ins(d.s[2], cg.w16);
+              cg.lsr(cg.w16, cg.w17, 30U);
+              cg.orr(cg.w16, cg.w16, t_bias1.W());
+              cg.ins(d.s[3], cg.w16);
+              break;
+            }
+            case hir::PackType::kSint2101010: {
+              // Signed 10:10:10 XYZ with 3.0f (0x40400000) bias + unsigned 2-bit W with 1.0f bias!
+              ScopedTempGpr t_bias3(*this, 0U, 0U);
+              ScopedTempGpr t_bias1(*this, RegBit(t_bias3.X()), 1U);
+              cg.umov(cg.w17, s.s[3]);
+              EmitLoadImm32(t_bias3.W(), 0x40400000U);
+              EmitLoadImm32(t_bias1.W(), 0x3F800000U);
+              cg.sbfx(cg.w16, cg.w17, 0U, 10U);
+              cg.add(cg.w16, cg.w16, t_bias3.W());
+              cg.ins(d.s[0], cg.w16);
+              cg.sbfx(cg.w16, cg.w17, 10U, 10U);
+              cg.add(cg.w16, cg.w16, t_bias3.W());
+              cg.ins(d.s[1], cg.w16);
+              cg.sbfx(cg.w16, cg.w17, 20U, 10U);
+              cg.add(cg.w16, cg.w16, t_bias3.W());
+              cg.ins(d.s[2], cg.w16);
+              cg.lsr(cg.w16, cg.w17, 30U);
+              cg.orr(cg.w16, cg.w16, t_bias1.W());
+              cg.ins(d.s[3], cg.w16);
+              break;
+            }
             default:
               break;
           }
@@ -6581,6 +6790,7 @@ class AotRelocatableEmitter {
         const auto flags = static_cast<hir::MemFlags>(instr->flags);
         const bool be = hir::HasMemFlag(flags, hir::MemFlags::kBigEndian);
         const bool check_mmio =
+            !options_.fastmem_mmio_enabled &&
             (dst->type == hir::TypeName::kInt32 || dst->type == hir::TypeName::kFloat32) &&
             !hir::HasMemFlag(flags, hir::MemFlags::kKnownPhysicalDirect);
 
@@ -6724,6 +6934,7 @@ class AotRelocatableEmitter {
         const auto flags = static_cast<hir::MemFlags>(instr->flags);
         const bool be = hir::HasMemFlag(flags, hir::MemFlags::kBigEndian);
         const bool check_mmio =
+            !options_.fastmem_mmio_enabled &&
             (val->type == hir::TypeName::kInt32 || val->type == hir::TypeName::kFloat32) &&
             !hir::HasMemFlag(flags, hir::MemFlags::kKnownPhysicalDirect);
 
@@ -7077,8 +7288,10 @@ class AotRelocatableEmitter {
           Label retry;
           if (is_64) {
             const XReg delta = LoadGpr64(instr->src2.value, t_delta.X());
-            EmitEnterLseInFlightFromX17();
+            // [S6-CPU-03]: Speculative initial LDR BEFORE EmitEnterLseInFlightFromX17 so a fault
+            // or 0x7F fastmem trap on the plain load happens with lse_in_flight == 0!
             cg.ldr(t_old.X(), ptr(t_ptr.X()));
+            EmitEnterLseInFlightFromX17();
             cg.L(retry);
             cg.rev(cg.x16, t_old.X());
             cg.add(t_new.X(), cg.x16, delta);
@@ -7093,8 +7306,10 @@ class AotRelocatableEmitter {
             CommitGpr(instr->dest, t_old.X());
           } else {
             const WReg delta = LoadGpr32(instr->src2.value, t_delta.W());
-            EmitEnterLseInFlightFromX17();
+            // [S6-CPU-03]: Speculative initial LDR BEFORE EmitEnterLseInFlightFromX17 so a fault
+            // or 0x7F fastmem trap on the plain load happens with lse_in_flight == 0!
             cg.ldr(t_old.W(), ptr(t_ptr.X()));
+            EmitEnterLseInFlightFromX17();
             cg.L(retry);
             cg.rev(cg.w16, t_old.W());
             cg.add(t_new.W(), cg.w16, delta);
@@ -7246,21 +7461,81 @@ class AotRelocatableEmitter {
       }
 
       case hir::Opcode::kLoadClock: {
-        const bool restore_vmx_fpcr = module_has_vmx_fp_ && fpcr_mode_ != a64::FpcrMode::kScalar;
-        if (restore_vmx_fpcr) {
-          EmitSyncScalarFpcr();
+        // CPU-OPT-9 / S6-CPU-06: Relocatable lock-free inline CNTVCT_EL0 -> 49.875 MHz Xenon mftb!
+        // Dynamically checks CNTFRQ_EL0 == 24 MHz (relocatable across Apple Silicon generations)
+        // and falls back to a self-saving post-epilogue cold stub only when non-24 MHz, paused,
+        // time-scaled (!= 1.0x), or contended (ZERO 656 B helper_save_base_ bloat!).
+        has_runtime_cpp_helper_ = true;
+        auto cold_clock = std::make_shared<Label>();
+        auto join_commit = std::make_shared<Label>();
+
+        std::uint32_t temp_mask = 0U;
+        {
+          ScopedTempGpr t0(*this, 0U, 0U);
+          ScopedTempGpr t1(*this, RegBit(t0.X()), 1U);
+          ScopedTempGpr t2(*this, RegBit(t0.X()) | RegBit(t1.X()), 2U);
+          temp_mask = RegBit(t0.X()) | RegBit(t1.X()) | RegBit(t2.X());
+
+          EmitMrsCntfrq(cg.x16);
+          EmitLoadImm64(cg.x17, base::apple_silicon_cntfrq_hz);
+          cg.cmp(cg.x16, cg.x17);
+          EmitBranchNeToFarStub(*cold_clock);
+
+          EmitRelocMov64(static_cast<std::uint8_t>(t0.Idx()), AotRelocKind::kRelocHelperAddr,
+                         static_cast<std::uint64_t>(AotHelperId::kClockFastStatePtr));
+          cg.ldar(t1.X(), ptr(t0.X()));  // seq1 (even == uncontended)
+          cg.tst(t1.X(), 1U);
+          EmitBranchNeToFarStub(*cold_clock);
+
+          cg.ldr(cg.w16, ptr(t0.X(), 8U));  // fast_inline_ok
+          cg.cmp(cg.w16, 0U);
+          EmitBranchEqToFarStub(*cold_clock);
+
+          cg.isb(SY);
+          EmitMrsCntvct(cg.x17);             // host_now
+          cg.ldr(cg.x16, ptr(t0.X(), 16U));  // base_host_counter
+          cg.subs(cg.x17, cg.x17, cg.x16);
+          cg.csel(cg.x17, cg.x17, cg.xzr, HI);      // delta = max(host_now - base, 0)
+          cg.ldp(cg.x16, t2.X(), ptr(t0.X(), 24));  // x16 = acc_133_lo, t2 = acc_133_hi
+
+          cg.dmb(ISHLD);
+          cg.ldr(t0.X(), ptr(t0.X()));  // seq2
+          cg.cmp(t1.X(), t0.X());
+          EmitBranchNeToFarStub(*cold_clock);
+
+          // 128-bit overflow-free (acc_133 + delta * 133) >> 6:
+          EmitLoadImm64(t0.X(), base::guest_tick_ratio_num);  // 133
+          cg.mul(t1.X(), cg.x17, t0.X());
+          cg.umulh(t0.X(), cg.x17, t0.X());
+          cg.adds(t1.X(), t1.X(), cg.x16);
+          cg.adc(t0.X(), t0.X(), t2.X());
+          cg.extr(cg.x16, t0.X(), t1.X(), base::guest_tick_ratio_shift);  // >> 6
+
+          // Monotonic floor against GuestClock::last_guest_ticks_ via FEAT_LSE LDUMAXAL:
+          EmitRelocMov64(static_cast<std::uint8_t>(t0.Idx()), AotRelocKind::kRelocHelperAddr,
+                         static_cast<std::uint64_t>(AotHelperId::kClockLastTicksPtr));
+          cg.ldumaxal(cg.x16, t1.X(), ptr(t0.X()));
+          cg.cmp(cg.x16, t1.X());
+          cg.csel(cg.x16, cg.x16, t1.X(), HI);
+
+          cg.L(*join_commit);
         }
-        const LiveSaveState live = ComputeLiveAcross(instr, true);
-        EmitSaveLiveRegs(live);
-        EmitRelocMov64(16U, AotRelocKind::kRelocHelperAddr,
-                       static_cast<std::uint64_t>(AotHelperId::kLoadClockFn));
-        cg.blr(cg.x16);
-        EmitStoreStack64(cg.x0, helper_scalar_arg_base_);
-        EmitRestoreLiveRegs(live);
-        if (restore_vmx_fpcr && fpcr_mode_ == a64::FpcrMode::kVmx) {
-          EmitSyncVmxFpcr();
-        }
-        EmitLoadStack64(cg.x16, helper_scalar_arg_base_);
+
+        LiveSaveState live = ComputeLiveAcross(instr, true);
+        live.gpr_mask &= ~temp_mask;
+        EnqueueFarCodeStub([this, cold_clock, join_commit, live]() {
+          CodeGenerator& fc = *cg_;
+          fc.L(*cold_clock);
+          // XelloA64LoadClockHelper is 100% integer (__uint128_t), so guest FPCR stays untouched.
+          EmitPushLiveRegs(live);
+          EmitRelocMov64(16U, AotRelocKind::kRelocHelperAddr,
+                         static_cast<std::uint64_t>(AotHelperId::kLoadClockFn));
+          fc.blr(fc.x16);
+          fc.mov(fc.x16, fc.x0);
+          EmitPopLiveRegs(live);
+          fc.b(*join_commit);
+        });
+
         CommitGpr(instr->dest, cg.x16);
         return true;
       }
@@ -7408,6 +7683,7 @@ class AotRelocatableEmitter {
         if (callee_sum == nullptr) {
           has_guest_call_ = true;
         } else {
+          summary_callees_used_.push_back(target_addr);
           ever_touched_vec_mask_ |=
               (callee_sum->host_q_clobber_mask | callee_sum->host_d_clobber_mask);
           if (callee_sum->host_q_clobber_mask == 0xFFFFFFFFU &&
@@ -7565,6 +7841,92 @@ class AotRelocatableEmitter {
           return true;
         }
         cg.b(epilogue_label_);
+        return true;
+      }
+
+      case hir::Opcode::kLocalUnwindTarget: {
+        cg.L(local_unwind_labels_[static_cast<std::uint32_t>(instr->src1.offset)]);
+        return true;
+      }
+
+      case hir::Opcode::kLocalUnwindDispatch: {
+        if (module_has_vmx_fp_) {
+          EnsureFpcrMode(a64::FpcrMode::kScalar);
+        }
+        if (local_unwind_pcs_.empty()) {
+          cg.b(epilogue_label_);
+          return true;
+        }
+        std::vector<std::uint32_t> sorted_pcs = local_unwind_pcs_;
+        std::ranges::sort(sorted_pcs);
+        const auto off = static_cast<std::uint32_t>(ppc::OffsetOfDynamicBlrTargetPc());
+        cg.ldr(cg.w16, ptr(cg.x19, off));
+        // Defense-in-depth (#500 / S6-CPU-02): reload ALL globally promoted PPCContext registers
+        // (x24..x28, v8..v23) from [x19] on every matched local-unwind resume so intra-frame
+        // `longjmp` restorations are ALWAYS observed at `P_setjmp + 4`, while unmatched exits
+        // branch directly to `epilogue_label_` (flushing modified promoted regs before RET).
+        const bool use_shared_reload = !use_long_branches_ && !promotion_.slots.empty();
+        Label shared_reload_and_resume;
+        auto emit_cond = [&](Cond cc, Label& dst) {
+          if (use_long_branches_) {
+            Label skip;
+            cg.b((cc == HI) ? LS : HS, skip);
+            cg.b(dst);
+            cg.L(skip);
+          } else {
+            cg.b(cc, dst);
+          }
+        };
+        auto emit_bsearch = [&](auto& self, std::size_t lo, std::size_t hi) -> void {
+          if (lo >= hi) {
+            cg.b(epilogue_label_);
+            return;
+          }
+          const std::size_t mid = lo + ((hi - lo) / 2U);
+          const std::uint32_t pivot = sorted_pcs[mid];
+          EmitLoadImm32(cg.w17, pivot);
+          cg.cmp(cg.w16, cg.w17);
+          Label not_match;
+          cg.b(NE, not_match);
+          if (use_shared_reload) {
+            cg.adr(cg.x17, local_unwind_labels_[pivot]);
+            cg.b(shared_reload_and_resume);
+          } else {
+            cg.str(cg.wzr, ptr(cg.x19, off));
+            EmitLoadAllPromoted();
+            cg.b(local_unwind_labels_[pivot]);
+          }
+          cg.L(not_match);
+          if (mid > lo && (mid + 1U) < hi) {
+            Label right_lbl;
+            emit_cond(HI, right_lbl);
+            self(self, lo, mid);
+            cg.L(right_lbl);
+            self(self, mid + 1U, hi);
+          } else if (mid > lo) {
+            Label miss;
+            emit_cond(HI, miss);
+            self(self, lo, mid);
+            cg.L(miss);
+            cg.b(epilogue_label_);
+          } else if ((mid + 1U) < hi) {
+            Label miss;
+            emit_cond(LO, miss);
+            self(self, mid + 1U, hi);
+            cg.L(miss);
+            cg.b(epilogue_label_);
+          } else {
+            cg.b(epilogue_label_);
+          }
+        };
+        emit_bsearch(emit_bsearch, 0U, sorted_pcs.size());
+        if (use_shared_reload) {
+          cg.L(shared_reload_and_resume);
+          cg.str(cg.wzr, ptr(cg.x19, off));
+          // EmitLoadAllPromoted() uses x16/x19 only (never x17); RET x17 is BTI-safe!
+          EmitLoadAllPromoted();
+          cg.ret(cg.x17);
+        }
         return true;
       }
 
@@ -7741,6 +8103,7 @@ class AotRelocatableEmitter {
   std::vector<std::uint32_t> code_buffer_;
   std::unique_ptr<CodeGenerator> cg_;
   std::vector<AotRelocation> relocations_;
+  std::vector<std::uint32_t> summary_callees_used_;
 
   std::uint32_t used_gpr_mask_ = 0U;
   std::uint32_t used_vec_mask_ = 0U;
@@ -7783,6 +8146,8 @@ class AotRelocatableEmitter {
   std::unordered_map<const hir::HIRBlock*, Label> block_labels_;
   std::unordered_map<const hir::HIRBlock*, std::size_t> block_byte_offsets_;
   std::unordered_map<const hir::HIRBlock*, Label> vmx_entry_stub_labels_;
+  std::vector<std::uint32_t> local_unwind_pcs_;
+  std::unordered_map<std::uint32_t, Label> local_unwind_labels_;
   std::unordered_map<std::size_t, Label> jump_table_labels_;
   std::vector<FarCodeStub> far_code_stubs_;
   std::vector<PreparedJumpTable> active_jump_tables_;
@@ -7831,6 +8196,7 @@ struct LocalFunctionSummaryInfo {
   std::uint32_t preserved_gpr_nv_mask = 0U;  // Xbox 360 ABI r14..r31 saved & restored on stack
   std::uint32_t preserved_vr_nv_mask = 0U;   // Xbox 360 ABI vr14..vr31 saved & restored on stack
   bool preserves_sp = false;
+  bool preserves_lr = false;
   std::vector<std::uint32_t> direct_callees;
 };
 
@@ -8004,12 +8370,114 @@ void MarkContextOffsetInSummary(AotContextSummary& sum, std::uint32_t offset, st
   }
 }
 
+[[nodiscard]] bool IsDynamicBlrTargetPcLoad(const hir::HIRValue* val,
+                                            std::uint32_t depth = 0U) noexcept {
+  if (val == nullptr || val->def == nullptr || depth > 4U) {
+    return false;
+  }
+  const hir::HIRInstr* def = val->def;
+  switch (def->opcode) {
+    case hir::Opcode::kLoadContext:
+      return static_cast<std::uint32_t>(def->src1.offset) ==
+             static_cast<std::uint32_t>(ppc::OffsetOfDynamicBlrTargetPc());
+    case hir::Opcode::kAssign:
+    case hir::Opcode::kTruncate:
+    case hir::Opcode::kZeroExtend:
+    case hir::Opcode::kSignExtend:
+      return IsDynamicBlrTargetPcLoad(def->src1.value, depth + 1U);
+    default:
+      return false;
+  }
+}
+
+// Identifies the outgoing edge taken exclusively when `dynamic_blr_target_pc != 0` in
+// `EmitLinkedCall`'s post-call unwind check (`BranchTrue(CompareNe(unwind_pc, 0), handle_dyn)`).
+[[nodiscard]] const hir::HIRBlock* FindDynamicBlrUnwindEdgeTarget(
+    const hir::HIRBlock* block) noexcept {
+  if (block == nullptr) {
+    return nullptr;
+  }
+  const hir::HIRInstr* cond_branch = nullptr;
+  for (const hir::HIRInstr* ins = block->instr_head; ins != nullptr; ins = ins->next) {
+    if (ins->opcode == hir::Opcode::kBranchTrue || ins->opcode == hir::Opcode::kBranchFalse) {
+      if (cond_branch != nullptr) {
+        return nullptr;  // Multiple conditional branches in block; stay conservative.
+      }
+      cond_branch = ins;
+    }
+  }
+  if (cond_branch == nullptr || cond_branch->src1.value == nullptr ||
+      cond_branch->src2.label == nullptr || cond_branch->src2.label->block == nullptr) {
+    return nullptr;
+  }
+
+  const hir::HIRValue* cond = cond_branch->src1.value;
+  bool true_means_nonzero = false;
+  bool false_means_nonzero = false;
+  if (IsDynamicBlrTargetPcLoad(cond)) {
+    true_means_nonzero = true;
+  } else if (cond->def != nullptr) {
+    const hir::HIRInstr* cdef = cond->def;
+    if (cdef->opcode == hir::Opcode::kCompareNe && cdef->src1.value != nullptr &&
+        cdef->src2.value != nullptr) {
+      if ((IsDynamicBlrTargetPcLoad(cdef->src1.value) && cdef->src2.value->IsConstantZero()) ||
+          (IsDynamicBlrTargetPcLoad(cdef->src2.value) && cdef->src1.value->IsConstantZero())) {
+        true_means_nonzero = true;
+      }
+    } else if (cdef->opcode == hir::Opcode::kCompareEq && cdef->src1.value != nullptr &&
+               cdef->src2.value != nullptr) {
+      if ((IsDynamicBlrTargetPcLoad(cdef->src1.value) && cdef->src2.value->IsConstantZero()) ||
+          (IsDynamicBlrTargetPcLoad(cdef->src2.value) && cdef->src1.value->IsConstantZero())) {
+        false_means_nonzero = true;
+      }
+    }
+  }
+  if (!true_means_nonzero && !false_means_nonzero) {
+    return nullptr;
+  }
+
+  const hir::HIRBlock* taken_target = cond_branch->src2.label->block;
+  const bool taken_is_nonzero =
+      (cond_branch->opcode == hir::Opcode::kBranchTrue) ? true_means_nonzero : false_means_nonzero;
+  if (taken_is_nonzero) {
+    return taken_target;
+  }
+
+  const hir::HIRBlock* other_target = nullptr;
+  for (const hir::HIREdge* e = block->outgoing_edge_head; e != nullptr; e = e->src_next) {
+    if (e->dst != nullptr && e->dst != taken_target) {
+      if (other_target != nullptr && other_target != e->dst) {
+        return nullptr;
+      }
+      other_target = e->dst;
+    }
+  }
+  return other_target;
+}
+
+[[nodiscard]] bool IsStoreAliasingHazardOpcode(hir::Opcode op) noexcept {
+  switch (op) {
+    case hir::Opcode::kMemsetZero128:
+    case hir::Opcode::kStoreReleaseConditional:
+    case hir::Opcode::kAtomicExchange:
+    case hir::Opcode::kAtomicCompareExchange:
+    case hir::Opcode::kAtomicAdd:
+    case hir::Opcode::kAtomicAnd:
+    case hir::Opcode::kAtomicOr:
+    case hir::Opcode::kAtomicXor:
+      return true;
+    default:
+      return false;
+  }
+}
+
 [[nodiscard]] LocalFunctionSummaryInfo ComputeLocalFunctionSummary(
     const hir::HIRModule& module, const AotCompileOptions& options) {
   LocalFunctionSummaryInfo info{};
   AotContextSummary& sum = info.local;
   sum.reads_all = false;
   sum.clobbers_all = false;
+  sum.may_dynamic_blr = true;
   sum.gpr_read_mask = 0U;
   sum.gpr_write_mask = 0U;
   sum.fpr_read_mask = 0U;
@@ -8028,8 +8496,6 @@ void MarkContextOffsetInSummary(AotContextSummary& sum, std::uint32_t offset, st
   sum.host_d_clobber_mask = 0xFFFFFFFFU;
 
   bool has_tail_or_nonreturn_exit = false;
-  std::vector<const hir::HIRBlock*> return_blocks;
-
   for (const hir::HIRBlock* b = module.EntryBlock(); b != nullptr; b = b->next) {
     if (!b->reachable) {
       continue;
@@ -8080,9 +8546,6 @@ void MarkContextOffsetInSummary(AotContextSummary& sum, std::uint32_t offset, st
             sum.clobbers_all = true;
           }
           break;
-        case hir::Opcode::kReturn:
-          return_blocks.push_back(b);
-          break;
         default:
           break;
       }
@@ -8093,13 +8556,78 @@ void MarkContextOffsetInSummary(AotContextSummary& sum, std::uint32_t offset, st
   const auto [c_first, c_last] = std::ranges::unique(info.direct_callees);
   info.direct_callees.erase(c_first, c_last);
 
-  if (sum.clobbers_all || has_tail_or_nonreturn_exit || return_blocks.empty() ||
+  // Identify normal-execution blocks by BFS from entry, excluding cold `dynamic_blr_target_pc != 0`
+  // post-call unwind branches (which are dead whenever all direct callees have `!may_dynamic_blr`).
+  std::vector<const hir::HIRBlock*> normal_blocks_ordered;
+  std::vector<const hir::HIRBlock*> normal_return_blocks;
+  if (module.EntryBlock() != nullptr && module.EntryBlock()->reachable) {
+    std::unordered_set<const hir::HIRBlock*> visited_normal;
+    normal_blocks_ordered.push_back(module.EntryBlock());
+    visited_normal.insert(module.EntryBlock());
+    for (std::size_t wi = 0U; wi < normal_blocks_ordered.size(); ++wi) {
+      const hir::HIRBlock* cur = normal_blocks_ordered[wi];
+      const hir::HIRBlock* unwind_skip = FindDynamicBlrUnwindEdgeTarget(cur);
+      for (const hir::HIREdge* e = cur->outgoing_edge_head; e != nullptr; e = e->src_next) {
+        if (e->dst != nullptr && e->dst->reachable && e->dst != unwind_skip &&
+            visited_normal.insert(e->dst).second) {
+          normal_blocks_ordered.push_back(e->dst);
+        }
+      }
+    }
+    for (const hir::HIRBlock* b : normal_blocks_ordered) {
+      for (const hir::HIRInstr* instr = b->instr_head; instr != nullptr; instr = instr->next) {
+        if (instr->opcode == hir::Opcode::kReturn) {
+          normal_return_blocks.push_back(b);
+          break;
+        }
+      }
+    }
+  }
+
+  if (sum.clobbers_all || has_tail_or_nonreturn_exit || normal_return_blocks.empty() ||
       module.EntryBlock() == nullptr) {
     return info;
   }
 
-  // Recognize Xbox 360 ABI non-volatile GPR (r14..r31) & VR (vr14..vr31) prologue stack saves
-  // paired with epilogue restores across ALL return blocks!
+  // Verify no normal-path instruction writes an arbitrary non-zero `dynamic_blr_target_pc`
+  // (only constant 0 or `EmitBlrDispatch`'s `Select(lr == host_return_lr, 0, lr)` is permitted).
+  const auto dyn_blr_off = static_cast<std::uint32_t>(ppc::OffsetOfDynamicBlrTargetPc());
+  bool has_unrecognized_dyn_blr_write = false;
+  for (const hir::HIRBlock* b : normal_blocks_ordered) {
+    for (const hir::HIRInstr* ins = b->instr_head; ins != nullptr; ins = ins->next) {
+      if (ins->opcode == hir::Opcode::kStoreContext &&
+          static_cast<std::uint32_t>(ins->src1.offset) == dyn_blr_off) {
+        const hir::HIRValue* v = ins->src2.value;
+        if (v == nullptr) {
+          has_unrecognized_dyn_blr_write = true;
+          break;
+        }
+        if (v->IsConstantZero()) {
+          continue;
+        }
+        if (v->def != nullptr && v->def->opcode == hir::Opcode::kSelect &&
+            v->def->src2.value != nullptr && v->def->src3.value != nullptr &&
+            (v->def->src2.value->IsConstantZero() || v->def->src3.value->IsConstantZero())) {
+          continue;
+        }
+        has_unrecognized_dyn_blr_write = true;
+        break;
+      }
+    }
+    if (has_unrecognized_dyn_blr_write) {
+      break;
+    }
+  }
+
+  // Leaf functions that never write LR and never synthesize a dynamic BLR always return to their
+  // exact caller (`LR == host_return_lr`), even if they never read r1 (`sp_init == nullptr`).
+  if (!sum.lr_write && info.direct_callees.empty() && !has_unrecognized_dyn_blr_write) {
+    info.preserves_lr = true;
+    sum.may_dynamic_blr = false;
+  }
+
+  // Recognize Xbox 360 ABI non-volatile GPR (r14..r31), VR (vr14..vr31), and LR prologue stack
+  // saves paired with epilogue restores across ALL normal return blocks!
   const hir::HIRBlock* entry = module.EntryBlock();
   const auto sp_off = static_cast<std::uint32_t>(ppc::OffsetOfGpr(1U));
   const hir::HIRValue* sp_init = nullptr;
@@ -8148,7 +8676,7 @@ void MarkContextOffsetInSummary(AotContextSummary& sum, std::uint32_t offset, st
     if (!saw_frame_alloc) {
       frame_delta_valid = false;
     }
-    for (const hir::HIRBlock* rb : return_blocks) {
+    for (const hir::HIRBlock* rb : normal_return_blocks) {
       const hir::HIRInstr* last_sp_store = nullptr;
       for (const hir::HIRInstr* ins = rb->instr_head; ins != nullptr; ins = ins->next) {
         if (ins->opcode == hir::Opcode::kStoreContext &&
@@ -8179,6 +8707,40 @@ void MarkContextOffsetInSummary(AotContextSummary& sum, std::uint32_t offset, st
   if (!frame_delta_valid) {
     return info;
   }
+
+  // Returns true iff NO store/atomic/dcbz in the function (other than `save_store_mem`) can
+  // alias `[save_disp, save_disp + slot_bytes)`. Strictly rejects ANY non-SP-relative kStore!
+  auto stack_slot_unclobbered_locally = [&](const hir::HIRInstr* save_store_mem,
+                                            std::int64_t save_disp,
+                                            std::uint32_t slot_bytes) -> bool {
+    for (const hir::HIRBlock* b = module.EntryBlock(); b != nullptr; b = b->next) {
+      if (!b->reachable) {
+        continue;
+      }
+      for (const hir::HIRInstr* ins = b->instr_head; ins != nullptr; ins = ins->next) {
+        if (ins == save_store_mem) {
+          continue;
+        }
+        if (IsStoreAliasingHazardOpcode(ins->opcode)) {
+          return false;
+        }
+        if (ins->opcode != hir::Opcode::kStore) {
+          continue;
+        }
+        std::int64_t other_d = 0;
+        if (!TryMatchSpRelativeOffset(ins->src1.value, sp_init, frame_delta, true, other_d)) {
+          // [S6-CPU-05]: Indexed/indirect/escaped store may alias the saved stack slot!
+          return false;
+        }
+        const auto other_sz = static_cast<std::int64_t>(hir::TypeByteSize(ins->src2.value->type));
+        if (other_d < (save_disp + static_cast<std::int64_t>(slot_bytes)) &&
+            save_disp < (other_d + other_sz)) {
+          return false;
+        }
+      }
+    }
+    return true;
+  };
 
   auto check_nv_slot_preserved = [&](std::uint32_t ctx_off, hir::TypeName slot_ty) -> bool {
     const std::uint32_t slot_bytes = hir::TypeByteSize(slot_ty);
@@ -8231,7 +8793,7 @@ void MarkContextOffsetInSummary(AotContextSummary& sum, std::uint32_t offset, st
     }
 
     // Ensure no other LoadContext reads the caller's incoming value before it is first overwritten,
-    // and no other Store in this function overlaps [save_disp, save_disp + slot_bytes).
+    // and no other Store in this function can alias [save_disp, save_disp + slot_bytes).
     bool overwritten_in_entry = false;
     for (const hir::HIRInstr* ins = entry->instr_head; ins != nullptr; ins = ins->next) {
       if (ins == save_load_ctx) {
@@ -8272,27 +8834,13 @@ void MarkContextOffsetInSummary(AotContextSummary& sum, std::uint32_t offset, st
       }
     }
 
-    for (const hir::HIRBlock* b = module.EntryBlock(); b != nullptr; b = b->next) {
-      if (!b->reachable) {
-        continue;
-      }
-      for (const hir::HIRInstr* ins = b->instr_head; ins != nullptr; ins = ins->next) {
-        if (ins == save_store_mem || ins->opcode != hir::Opcode::kStore) {
-          continue;
-        }
-        std::int64_t other_d = 0;
-        if (TryMatchSpRelativeOffset(ins->src1.value, sp_init, frame_delta, true, other_d)) {
-          const auto other_sz = static_cast<std::int64_t>(hir::TypeByteSize(ins->src2.value->type));
-          if (other_d < (save_disp + static_cast<std::int64_t>(slot_bytes)) &&
-              save_disp < (other_d + other_sz)) {
-            return false;
-          }
-        }
-      }
+    if (!stack_slot_unclobbered_locally(save_store_mem, save_disp, slot_bytes)) {
+      return false;
     }
 
-    // Verify EVERY return block ends with a StoreContext(ctx_off, Load(sp_init + save_disp)).
-    for (const hir::HIRBlock* rb : return_blocks) {
+    // Verify EVERY normal return block ends with a StoreContext(ctx_off, Load(sp_init +
+    // save_disp)).
+    for (const hir::HIRBlock* rb : normal_return_blocks) {
       const hir::HIRInstr* last_ctx_write = nullptr;
       for (const hir::HIRInstr* ins = rb->instr_head; ins != nullptr; ins = ins->next) {
         if (ins->Info().IsCall() && last_ctx_write != nullptr) {
@@ -8330,6 +8878,115 @@ void MarkContextOffsetInSummary(AotContextSummary& sum, std::uint32_t offset, st
     return true;
   };
 
+  // Recognize standard PowerPC prologue LR save (`mflr r0; stw/std r0, disp(r1)`) paired with
+  // epilogue LR restore (`lwz/ld r0, disp(r1); mtlr r0; blr`) across ALL normal return blocks.
+  if (!info.preserves_lr && !has_unrecognized_dyn_blr_write) {
+    const auto lr_off = static_cast<std::uint32_t>(ppc::OffsetOfLr());
+    const hir::HIRInstr* lr_save_store = nullptr;
+    std::int64_t lr_save_disp = 0;
+    std::uint32_t lr_save_bytes = 0U;
+    bool lr_save_be = false;
+
+    auto find_lr_store = [&](const hir::HIRValue* lr_val) {
+      std::vector<const hir::HIRValue*> stack_vals = {lr_val};
+      for (std::size_t idx = 0U; idx < stack_vals.size() && lr_save_store == nullptr; ++idx) {
+        const hir::HIRValue* cur = stack_vals[idx];
+        for (const hir::Use* u = cur->use_head; u != nullptr; u = u->next) {
+          const hir::HIRInstr* ui = u->instr;
+          if (ui == nullptr || ui->block != entry) {
+            continue;
+          }
+          if (ui->opcode == hir::Opcode::kStore && u->operand_index == 2U &&
+              (cur->type == hir::TypeName::kInt64 || cur->type == hir::TypeName::kInt32)) {
+            const auto sf = static_cast<hir::MemFlags>(ui->flags);
+            std::int64_t disp = 0;
+            if (!hir::HasMemFlag(sf, hir::MemFlags::kVolatile) &&
+                TryMatchSpRelativeOffset(ui->src1.value, sp_init, frame_delta, false, disp) &&
+                (info.direct_callees.empty() || disp >= frame_delta)) {
+              lr_save_store = ui;
+              lr_save_disp = disp;
+              lr_save_bytes = hir::TypeByteSize(cur->type);
+              lr_save_be = hir::HasMemFlag(sf, hir::MemFlags::kBigEndian);
+              break;
+            }
+          } else if ((ui->opcode == hir::Opcode::kAssign ||
+                      (ui->opcode == hir::Opcode::kTruncate && ui->dest != nullptr &&
+                       ui->dest->type == hir::TypeName::kInt32)) &&
+                     ui->dest != nullptr && stack_vals.size() < 8U) {
+            stack_vals.push_back(ui->dest);
+          }
+        }
+      }
+    };
+
+    for (const hir::HIRInstr* ins = entry->instr_head; ins != nullptr; ins = ins->next) {
+      if (ins->Info().IsCall()) {
+        break;
+      }
+      if (ins->opcode == hir::Opcode::kStoreContext &&
+          static_cast<std::uint32_t>(ins->src1.offset) == lr_off) {
+        break;
+      }
+      if (ins->opcode == hir::Opcode::kLoadContext &&
+          static_cast<std::uint32_t>(ins->src1.offset) == lr_off &&
+          ins->dest->type == hir::TypeName::kInt64) {
+        find_lr_store(ins->dest);
+        break;
+      }
+    }
+
+    if (lr_save_store != nullptr &&
+        stack_slot_unclobbered_locally(lr_save_store, lr_save_disp, lr_save_bytes)) {
+      bool all_returns_restore_lr = true;
+      for (const hir::HIRBlock* rb : normal_return_blocks) {
+        const hir::HIRInstr* last_lr_write = nullptr;
+        for (const hir::HIRInstr* ins = rb->instr_head; ins != nullptr; ins = ins->next) {
+          if (ins->Info().IsCall() && last_lr_write != nullptr) {
+            last_lr_write = nullptr;
+          }
+          if (ins->opcode == hir::Opcode::kStoreContext &&
+              static_cast<std::uint32_t>(ins->src1.offset) == lr_off) {
+            last_lr_write = ins;
+          }
+        }
+        if (last_lr_write == nullptr || last_lr_write->src2.value == nullptr) {
+          all_returns_restore_lr = false;
+          break;
+        }
+        const hir::HIRValue* rv = last_lr_write->src2.value;
+        std::uint32_t unwrap_depth = 0U;
+        while (rv != nullptr && rv->def != nullptr && unwrap_depth < 4U &&
+               (rv->def->opcode == hir::Opcode::kAssign ||
+                rv->def->opcode == hir::Opcode::kZeroExtend ||
+                rv->def->opcode == hir::Opcode::kSignExtend)) {
+          rv = rv->def->src1.value;
+          ++unwrap_depth;
+        }
+        if (rv == nullptr || rv->def == nullptr || rv->def->opcode != hir::Opcode::kLoad ||
+            hir::TypeByteSize(rv->type) != lr_save_bytes) {
+          all_returns_restore_lr = false;
+          break;
+        }
+        const auto lf = static_cast<hir::MemFlags>(rv->def->flags);
+        std::int64_t restore_disp = 0;
+        if (hir::HasMemFlag(lf, hir::MemFlags::kVolatile) ||
+            hir::HasMemFlag(lf, hir::MemFlags::kBigEndian) != lr_save_be ||
+            !TryMatchSpRelativeOffset(rv->def->src1.value, sp_init, frame_delta, true,
+                                      restore_disp) ||
+            restore_disp != lr_save_disp) {
+          all_returns_restore_lr = false;
+          break;
+        }
+      }
+      if (all_returns_restore_lr) {
+        info.preserves_lr = true;
+        if (info.direct_callees.empty()) {
+          sum.may_dynamic_blr = false;
+        }
+      }
+    }
+  }
+
   for (std::uint32_t r = 14U; r < 32U; ++r) {
     if (((sum.gpr_read_mask | sum.gpr_write_mask) & (1U << r)) != 0U) {
       if (check_nv_slot_preserved(static_cast<std::uint32_t>(ppc::OffsetOfGpr(r)),
@@ -8348,8 +9005,9 @@ void MarkContextOffsetInSummary(AotContextSummary& sum, std::uint32_t offset, st
   }
 
   // Apply local ABI preservation immediately for leaf functions (re-applied during batch fixed
-  // point for non-leaf functions once all callees are verified to preserve r1 and not clobber_all).
-  if (info.direct_callees.empty()) {
+  // point for non-leaf functions once all callees are verified to preserve r1, not clobber_all,
+  // and never perform dynamic BLR unwinds).
+  if (info.direct_callees.empty() && !sum.may_dynamic_blr) {
     sum.gpr_read_mask &= ~info.preserved_gpr_nv_mask;
     sum.gpr_write_mask &= ~info.preserved_gpr_nv_mask;
     sum.vr_read_mask[0] &= ~static_cast<std::uint64_t>(info.preserved_vr_nv_mask);
@@ -8507,6 +9165,7 @@ bool RunTier2HirOptimizationPipeline(hir::HIRModule& module, const AotCompileOpt
   result.function.covered_guest_pages = CollectCoveredGuestPages(module, guest_addr, eff_size);
   result.function.code_words = std::move(emitted.words);
   result.function.relocations = std::move(emitted.relocations);
+  result.function.summary_callees = std::move(emitted.summary_callees);
 
   const auto t_end = std::chrono::steady_clock::now();
   result.compile_time_us =
@@ -8638,6 +9297,7 @@ AotCompileResult AotCompiler::CompileHIR(
   if (result.ok && out_summary != nullptr) {
     AotContextSummary eff = local_info.local;
     bool all_callees_preserve_sp = local_info.preserves_sp;
+    bool any_callee_may_dynamic_blr = false;
     for (const std::uint32_t callee_addr : local_info.direct_callees) {
       if (callee_addr == guest_addr) {
         continue;
@@ -8646,6 +9306,7 @@ AotCompileResult AotCompiler::CompileHIR(
         eff.reads_all = true;
         eff.clobbers_all = true;
         all_callees_preserve_sp = false;
+        any_callee_may_dynamic_blr = true;
         break;
       }
       const AotContextSummary& cs = callee_summaries->at(callee_addr);
@@ -8655,6 +9316,9 @@ AotCompileResult AotCompiler::CompileHIR(
       if (cs.clobbers_all) {
         eff.clobbers_all = true;
         all_callees_preserve_sp = false;
+      }
+      if (cs.may_dynamic_blr) {
+        any_callee_may_dynamic_blr = true;
       }
       if ((cs.gpr_write_mask & (1U << 1U)) != 0U) {
         all_callees_preserve_sp = false;
@@ -8676,7 +9340,9 @@ AotCompileResult AotCompiler::CompileHIR(
       eff.xer_read = eff.xer_read || cs.xer_read;
       eff.xer_write = eff.xer_write || cs.xer_write;
     }
-    if (!eff.clobbers_all && all_callees_preserve_sp) {
+    eff.may_dynamic_blr = !local_info.preserves_lr || eff.clobbers_all ||
+                          !all_callees_preserve_sp || any_callee_may_dynamic_blr;
+    if (!eff.clobbers_all && all_callees_preserve_sp && !eff.may_dynamic_blr) {
       eff.gpr_read_mask &= ~local_info.preserved_gpr_nv_mask;
       eff.gpr_write_mask &= ~local_info.preserved_gpr_nv_mask;
       eff.vr_read_mask[0] &= ~static_cast<std::uint64_t>(local_info.preserved_vr_nv_mask);
@@ -8786,14 +9452,18 @@ AotBatchCompileResult AotCompiler::CompileGuestFunctionBatch(
       continue;
     }
     AotContextSummary init = u.local_info.local;
+    init.may_dynamic_blr =
+        !u.local_info.preserves_lr || init.clobbers_all || !u.local_info.preserves_sp;
     for (const std::uint32_t callee : u.local_info.direct_callees) {
       if (!addr_to_unit.contains(callee)) {
         init.reads_all = true;
         init.clobbers_all = true;
+        init.may_dynamic_blr = true;
         break;
       }
     }
-    if (!init.clobbers_all && u.local_info.preserves_sp && u.local_info.direct_callees.empty()) {
+    if (!init.clobbers_all && u.local_info.preserves_sp && u.local_info.direct_callees.empty() &&
+        !init.may_dynamic_blr) {
       init.gpr_read_mask &= ~u.local_info.preserved_gpr_nv_mask;
       init.gpr_write_mask &= ~u.local_info.preserved_gpr_nv_mask;
       init.vr_read_mask[0] &= ~static_cast<std::uint64_t>(u.local_info.preserved_vr_nv_mask);
@@ -8805,12 +9475,13 @@ AotBatchCompileResult AotCompiler::CompileGuestFunctionBatch(
 
   auto summary_equals = [](const AotContextSummary& a, const AotContextSummary& b) noexcept {
     return a.reads_all == b.reads_all && a.clobbers_all == b.clobbers_all &&
-           a.gpr_read_mask == b.gpr_read_mask && a.gpr_write_mask == b.gpr_write_mask &&
-           a.fpr_read_mask == b.fpr_read_mask && a.fpr_write_mask == b.fpr_write_mask &&
-           a.vr_read_mask == b.vr_read_mask && a.vr_write_mask == b.vr_write_mask &&
-           a.cr_read_mask == b.cr_read_mask && a.cr_write_mask == b.cr_write_mask &&
-           a.lr_read == b.lr_read && a.lr_write == b.lr_write && a.ctr_read == b.ctr_read &&
-           a.ctr_write == b.ctr_write && a.xer_read == b.xer_read && a.xer_write == b.xer_write;
+           a.may_dynamic_blr == b.may_dynamic_blr && a.gpr_read_mask == b.gpr_read_mask &&
+           a.gpr_write_mask == b.gpr_write_mask && a.fpr_read_mask == b.fpr_read_mask &&
+           a.fpr_write_mask == b.fpr_write_mask && a.vr_read_mask == b.vr_read_mask &&
+           a.vr_write_mask == b.vr_write_mask && a.cr_read_mask == b.cr_read_mask &&
+           a.cr_write_mask == b.cr_write_mask && a.lr_read == b.lr_read &&
+           a.lr_write == b.lr_write && a.ctr_read == b.ctr_read && a.ctr_write == b.ctr_write &&
+           a.xer_read == b.xer_read && a.xer_write == b.xer_write;
   };
 
   bool changed = true;
@@ -8822,12 +9493,14 @@ AotBatchCompileResult AotCompiler::CompileGuestFunctionBatch(
       }
       AotContextSummary next = u.local_info.local;
       bool all_callees_preserve_sp = u.local_info.preserves_sp;
+      bool any_callee_may_dynamic_blr = false;
       for (const std::uint32_t callee : u.local_info.direct_callees) {
         const auto it = batch.summaries.find(callee);
         if (it == batch.summaries.end()) {
           next.reads_all = true;
           next.clobbers_all = true;
           all_callees_preserve_sp = false;
+          any_callee_may_dynamic_blr = true;
           break;
         }
         const AotContextSummary& cs = it->second;
@@ -8837,6 +9510,9 @@ AotBatchCompileResult AotCompiler::CompileGuestFunctionBatch(
         if (cs.clobbers_all) {
           next.clobbers_all = true;
           all_callees_preserve_sp = false;
+        }
+        if (cs.may_dynamic_blr) {
+          any_callee_may_dynamic_blr = true;
         }
         if ((cs.gpr_write_mask & (1U << 1U)) != 0U) {
           all_callees_preserve_sp = false;
@@ -8859,7 +9535,10 @@ AotBatchCompileResult AotCompiler::CompileGuestFunctionBatch(
         next.xer_write = next.xer_write || cs.xer_write;
       }
 
-      if (!next.clobbers_all && all_callees_preserve_sp) {
+      next.may_dynamic_blr = !u.local_info.preserves_lr || next.clobbers_all ||
+                             !all_callees_preserve_sp || any_callee_may_dynamic_blr;
+
+      if (!next.clobbers_all && all_callees_preserve_sp && !next.may_dynamic_blr) {
         next.gpr_read_mask &= ~u.local_info.preserved_gpr_nv_mask;
         next.gpr_write_mask &= ~u.local_info.preserved_gpr_nv_mask;
         next.vr_read_mask[0] &= ~static_cast<std::uint64_t>(u.local_info.preserved_vr_nv_mask);

@@ -393,18 +393,24 @@ std::vector<void*> A64CodeCache::CommitCodeBatch(
     return results;
   }
 
-  (void)JitCodeWriter::WriteWithCallback(
-      [&]() noexcept {
-        for (std::size_t i = 0U; i < code_blocks.size(); ++i) {
-          if (code_blocks[i].empty()) {
-            continue;
-          }
-          std::uint8_t* dst = pool_base_ + offsets[i];
-          std::memcpy(dst, code_blocks[i].data(), code_blocks[i].size() * sizeof(std::uint32_t));
-          results[i] = dst;
-        }
-      },
-      pool_base_ + first_offset, cursor - first_offset);
+  std::vector<JitCodeWriter::WriteSpan> write_spans;
+  write_spans.reserve(non_empty_count);
+  for (std::size_t i = 0U; i < code_blocks.size(); ++i) {
+    if (code_blocks[i].empty()) {
+      continue;
+    }
+    std::uint8_t* dst = pool_base_ + offsets[i];
+    write_spans.push_back(JitCodeWriter::WriteSpan{
+        .dst = dst,
+        .src = code_blocks[i].data(),
+        .bytes = code_blocks[i].size() * sizeof(std::uint32_t),
+    });
+    results[i] = dst;
+  }
+  if (!JitCodeWriter::WriteSpans(write_spans, /*flush_icache=*/true, pool_base_ + first_offset,
+                                 cursor - first_offset)) {
+    return {};
+  }
 
   for (std::size_t i = 0U; i < code_blocks.size(); ++i) {
     if (!code_blocks[i].empty()) {

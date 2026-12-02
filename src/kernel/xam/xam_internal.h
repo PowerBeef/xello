@@ -129,6 +129,56 @@ inline std::size_t EncodeUtf16BeBuffer(base::be<std::uint16_t>* dst, std::size_t
   return written;
 }
 
+// Validates that `[guest_addr, guest_addr + byte_size)` is mapped readable (and writable when
+// `require_write == true`) across every covered 4 KiB guest page in the shadow page table.
+[[nodiscard]] inline bool IsGuestRangeAccessible(const memory::Memory& memory,
+                                                 std::uint32_t guest_addr, std::size_t byte_size,
+                                                 bool require_write) noexcept {
+  if (!memory.IsInitialized() || guest_addr == 0U || byte_size == 0U) {
+    return false;
+  }
+  const std::uint64_t end =
+      static_cast<std::uint64_t>(guest_addr) + static_cast<std::uint64_t>(byte_size);
+  if (end > 0x100000000ULL) {
+    return false;
+  }
+  constexpr std::uint64_t guest_page_size = 0x1000ULL;
+  constexpr std::uint64_t guest_page_mask = ~(guest_page_size - 1ULL);
+  const std::uint64_t first_page = static_cast<std::uint64_t>(guest_addr) & guest_page_mask;
+  const std::uint64_t last_page = (end - 1ULL) & guest_page_mask;
+  const auto& spt = memory.shadow_page_table();
+  for (std::uint64_t page = first_page; page <= last_page; page += guest_page_size) {
+    const auto entry = spt.LoadAddress(static_cast<std::uint32_t>(page));
+    if (!entry.IsReadable()) {
+      return false;
+    }
+    if (require_write && !entry.IsWritable()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Counts the number of non-NUL BMP UTF-16 code units EncodeUtf16BeBuffer will produce for `text`.
+[[nodiscard]] inline std::size_t CountUtf16BeCodeUnits(std::string_view text) noexcept {
+  std::size_t count = 0U;
+  std::size_t i = 0U;
+  while (i < text.size()) {
+    const auto b0 = static_cast<std::uint8_t>(text[i]);
+    if ((b0 & 0x80U) == 0U) {
+      i += 1U;
+    } else if ((b0 & 0xE0U) == 0xC0U && (i + 1U) < text.size()) {
+      i += 2U;
+    } else if ((b0 & 0xF0U) == 0xE0U && (i + 2U) < text.size()) {
+      i += 3U;
+    } else {
+      i += 1U;
+    }
+    ++count;
+  }
+  return count;
+}
+
 // Writes UTF-8 text as NUL-terminated UTF-16BE into guest RAM.
 inline std::size_t WriteGuestUtf16BeString(memory::Memory& memory, std::uint32_t guest_addr,
                                            std::string_view text, std::size_t max_chars) {
@@ -169,6 +219,7 @@ class XEnumerator : public XObject {
   [[nodiscard]] Kind kind() const noexcept { return kind_; }
   [[nodiscard]] std::uint32_t items_per_enumerate() const noexcept { return items_per_enumerate_; }
   [[nodiscard]] std::uint32_t item_size() const noexcept { return item_size_; }
+  [[nodiscard]] std::uint32_t extra_size() const noexcept { return extra_size_; }
 
   [[nodiscard]] std::uint32_t EnsurePrivateBuffer() {
     std::scoped_lock lock(enum_mutex_);

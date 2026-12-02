@@ -25,6 +25,8 @@ constant uint kTexUntileFlagExpand32 = 1u << 4u;
 constant uint kTexUntileFlagSwapRB = 1u << 5u;
 constant uint kTexUntileFlagPerChannelSign = 1u << 14u;
 constant uint kTexUntileFlagLinearRowBytes = 1u << 15u;
+constant uint kTexUntileFlagInteger = 1u << 16u;
+constant uint kTexUntileExpAdjustShift = 17u;
 
 constant uint kTexSignUnsigned = 0u;
 constant uint kTexSignSigned = 1u;
@@ -144,15 +146,19 @@ inline uint xenos_tiled_offset_2d_inner(uint x, uint y, uint log2_bpb, uint oute
 inline uint xenos_tiled_offset_3d(uint x, uint y, uint z, uint width_blocks_aligned,
                                   uint height_blocks_aligned, uint log2_bpb) {
   const uint macro_outer =
-      ((z >> 2u) * (height_blocks_aligned >> 4u) + (y >> 4u)) * (width_blocks_aligned >> 5u);
-  const uint macro = ((x >> 5u) + macro_outer) << (log2_bpb + 8u);
+      ((z >> 2u) * (height_blocks_aligned >> 4u) + (y >> 4u)) * (width_blocks_aligned >> 5u) +
+      (x >> 5u);
   const uint micro = (((x & 7u) + ((y & 6u) << 2u)) << log2_bpb);
-  const uint offset = macro + ((micro & ~15u) << 1u) + (micro & 15u) +
-                      ((y & 8u) << (3u + log2_bpb)) + ((y & 1u) << 4u) +
-                      ((z & 1u) << (7u + log2_bpb));
-  const uint bank = ((((y & 8u) >> 2u) + (x >> 3u) + ((z & 1u) << 1u)) & 3u) << 6u;
-  const uint byte_off = ((offset & ~511u) << 3u) + ((offset & 448u) << 2u) + (offset & 63u) +
-                        ((z & 2u) << 10u) + bank;
+  const uint yz = ((y >> 3u) ^ (z >> 2u)) & 1u;
+  const uint bank = (((x >> 3u) + (yz << 1u)) & 3u) << 6u;
+  if (log2_bpb == 0u) {
+    return (macro_outer << 11u) + (yz << 10u) + ((z & 3u) << 8u) + bank + ((micro & ~15u) << 1u) +
+           ((y & 1u) << 4u) + (micro & 15u);
+  }
+  const uint offset = (macro_outer << (log2_bpb + 8u)) + ((micro & ~15u) << 1u) + (micro & 15u) +
+                      ((y & 1u) << 4u) + ((z & 3u) << (log2_bpb + 6u));
+  const uint byte_off =
+      ((offset & ~511u) << 3u) + ((offset & 448u) << 2u) + (offset & 63u) + (yz << 11u) + bank;
   return byte_off >> log2_bpb;
 }
 
@@ -354,11 +360,24 @@ inline void xenos_unpack_yuv422_pair(device const uint* guest_ram, uint byte_off
   }
 }
 
+inline float xenos_decode_channel(uint raw, uint bits, float inv_umax, float inv_smax,
+                                  uint sign_mode, bool is_integer) {
+  if (is_integer) {
+    if (sign_mode == kTexSignSigned) {
+      const uint shift = 32u - bits;
+      return float(int(raw << shift) >> int(shift));
+    }
+    return float(raw);
+  }
+  return xenos_decode_norm_channel(raw, bits, inv_umax, inv_smax, sign_mode);
+}
+
 inline float4 xenos_unpack_texel(device const uint* guest_ram, uint byte_off,
                                  constant TexUntileParams& params) {
   const bool is_expand32 = (params.flags & kTexUntileFlagExpand32) != 0u;
   const bool decode_pwl = (params.flags & kTexUntileFlagDecodePwl) != 0u;
   const bool swap_rb = (params.flags & kTexUntileFlagSwapRB) != 0u;
+  const bool is_integer = (params.flags & kTexUntileFlagInteger) != 0u;
   const uint sx = xenos_channel_sign(params, 0u);
   const uint sy = xenos_channel_sign(params, 1u);
   const uint sz = xenos_channel_sign(params, 2u);
@@ -371,7 +390,7 @@ inline float4 xenos_unpack_texel(device const uint* guest_ram, uint byte_off,
     case kTexFmt8_A:
     case kTexFmt8_B: {
       const uint b = uint(xenos_load_u8(guest_ram, byte_off, params.endian));
-      const float v = xenos_decode_norm_channel(b, 8u, 1.0f / 255.0f, 1.0f / 127.0f, sx);
+      const float v = xenos_decode_channel(b, 8u, 1.0f / 255.0f, 1.0f / 127.0f, sx, is_integer);
       c = float4(v, v, v, v);
       pwl_already_applied = true;
       break;
@@ -379,8 +398,10 @@ inline float4 xenos_unpack_texel(device const uint* guest_ram, uint byte_off,
 
     case kTexFmt8_8: {
       const uint w = uint(xenos_load_u16(guest_ram, byte_off, params.endian));
-      const float r = xenos_decode_norm_channel(w & 0xFFu, 8u, 1.0f / 255.0f, 1.0f / 127.0f, sx);
-      const float g = xenos_decode_norm_channel(w >> 8u, 8u, 1.0f / 255.0f, 1.0f / 127.0f, sy);
+      const float r =
+          xenos_decode_channel(w & 0xFFu, 8u, 1.0f / 255.0f, 1.0f / 127.0f, sx, is_integer);
+      const float g =
+          xenos_decode_channel(w >> 8u, 8u, 1.0f / 255.0f, 1.0f / 127.0f, sy, is_integer);
       c = float4(r, g, 0.0f, 1.0f);
       pwl_already_applied = true;
       break;
@@ -388,39 +409,55 @@ inline float4 xenos_unpack_texel(device const uint* guest_ram, uint byte_off,
 
     case kTexFmt5_6_5: {
       const uint w = uint(xenos_load_u16(guest_ram, byte_off, params.endian));
-      c = float4(float(w & 0x1Fu) / 31.0f, float((w >> 5u) & 0x3Fu) / 63.0f,
-                 float((w >> 11u) & 0x1Fu) / 31.0f, 1.0f);
+      c = float4(
+          xenos_decode_channel(w & 0x1Fu, 5u, 1.0f / 31.0f, 1.0f / 15.0f, sx, is_integer),
+          xenos_decode_channel((w >> 5u) & 0x3Fu, 6u, 1.0f / 63.0f, 1.0f / 31.0f, sy, is_integer),
+          xenos_decode_channel((w >> 11u) & 0x1Fu, 5u, 1.0f / 31.0f, 1.0f / 15.0f, sz, is_integer),
+          1.0f);
+      pwl_already_applied = true;
       break;
     }
 
     case kTexFmt6_5_5: {
       const uint w = uint(xenos_load_u16(guest_ram, byte_off, params.endian));
-      c = float4(float(w & 0x3Fu) / 63.0f, float((w >> 6u) & 0x1Fu) / 31.0f,
-                 float((w >> 11u) & 0x1Fu) / 31.0f, 1.0f);
+      c = float4(
+          xenos_decode_channel(w & 0x3Fu, 6u, 1.0f / 63.0f, 1.0f / 31.0f, sx, is_integer),
+          xenos_decode_channel((w >> 6u) & 0x1Fu, 5u, 1.0f / 31.0f, 1.0f / 15.0f, sy, is_integer),
+          xenos_decode_channel((w >> 11u) & 0x1Fu, 5u, 1.0f / 31.0f, 1.0f / 15.0f, sz, is_integer),
+          1.0f);
+      pwl_already_applied = true;
       break;
     }
 
     case kTexFmt1_5_5_5: {
       const uint w = uint(xenos_load_u16(guest_ram, byte_off, params.endian));
-      c = float4(float(w & 0x1Fu) / 31.0f, float((w >> 5u) & 0x1Fu) / 31.0f,
-                 float((w >> 10u) & 0x1Fu) / 31.0f, float((w >> 15u) & 1u));
+      c = float4(
+          xenos_decode_channel(w & 0x1Fu, 5u, 1.0f / 31.0f, 1.0f / 15.0f, sx, is_integer),
+          xenos_decode_channel((w >> 5u) & 0x1Fu, 5u, 1.0f / 31.0f, 1.0f / 15.0f, sy, is_integer),
+          xenos_decode_channel((w >> 10u) & 0x1Fu, 5u, 1.0f / 31.0f, 1.0f / 15.0f, sz, is_integer),
+          float((w >> 15u) & 1u));
+      pwl_already_applied = true;
       break;
     }
 
     case kTexFmt4_4_4_4: {
       const uint w = uint(xenos_load_u16(guest_ram, byte_off, params.endian));
-      c = float4(float(w & 0xFu) / 15.0f, float((w >> 4u) & 0xFu) / 15.0f,
-                 float((w >> 8u) & 0xFu) / 15.0f, float((w >> 12u) & 0xFu) / 15.0f);
+      c = float4(
+          xenos_decode_channel(w & 0xFu, 4u, 1.0f / 15.0f, 1.0f / 7.0f, sx, is_integer),
+          xenos_decode_channel((w >> 4u) & 0xFu, 4u, 1.0f / 15.0f, 1.0f / 7.0f, sy, is_integer),
+          xenos_decode_channel((w >> 8u) & 0xFu, 4u, 1.0f / 15.0f, 1.0f / 7.0f, sz, is_integer),
+          xenos_decode_channel((w >> 12u) & 0xFu, 4u, 1.0f / 15.0f, 1.0f / 7.0f, sw, is_integer));
+      pwl_already_applied = true;
       break;
     }
 
     case kTexFmt16:
     case kTexFmt16_Expand: {
       const ushort h = xenos_load_u16(guest_ram, byte_off, params.endian);
-      const float v =
-          (params.xenos_format == kTexFmt16_Expand || is_expand32)
-              ? xenos_unpack_expand16(h)
-              : xenos_decode_norm_channel(uint(h), 16u, 1.0f / 65535.0f, 1.0f / 32767.0f, sx);
+      const float v = (params.xenos_format == kTexFmt16_Expand || is_expand32)
+                          ? xenos_unpack_expand16(h)
+                          : xenos_decode_channel(uint(h), 16u, 1.0f / 65535.0f, 1.0f / 32767.0f, sx,
+                                                 is_integer);
       c = float4(v, 0.0f, 0.0f, 1.0f);
       pwl_already_applied = true;
       break;
@@ -441,15 +478,16 @@ inline float4 xenos_unpack_texel(device const uint* guest_ram, uint byte_off,
 
     case kTexFmt2_10_10_10:
     case kTexFmt2_10_10_10_As16: {
+      // S6-GPU-01: *_AS_16_16_16_16 specifies high-precision texture filtering only; PWL gamma is
+      // controlled exclusively by SQ_TEX_0 per-channel TextureSign::kGamma (sx/sy/sz).
       const uint w = xenos_load_u32(guest_ram, byte_off, params.endian);
-      const bool force_pwl = (params.xenos_format == kTexFmt2_10_10_10_As16);
-      c = float4(xenos_decode_norm_channel(w & 0x3FFu, 10u, 1.0f / 1023.0f, 1.0f / 511.0f,
-                                           force_pwl ? kTexSignGamma : sx),
-                 xenos_decode_norm_channel((w >> 10u) & 0x3FFu, 10u, 1.0f / 1023.0f, 1.0f / 511.0f,
-                                           force_pwl ? kTexSignGamma : sy),
-                 xenos_decode_norm_channel((w >> 20u) & 0x3FFu, 10u, 1.0f / 1023.0f, 1.0f / 511.0f,
-                                           force_pwl ? kTexSignGamma : sz),
-                 xenos_decode_norm_channel(w >> 30u, 2u, 1.0f / 3.0f, 1.0f, sw));
+      c = float4(
+          xenos_decode_channel(w & 0x3FFu, 10u, 1.0f / 1023.0f, 1.0f / 511.0f, sx, is_integer),
+          xenos_decode_channel((w >> 10u) & 0x3FFu, 10u, 1.0f / 1023.0f, 1.0f / 511.0f, sy,
+                               is_integer),
+          xenos_decode_channel((w >> 20u) & 0x3FFu, 10u, 1.0f / 1023.0f, 1.0f / 511.0f, sz,
+                               is_integer),
+          xenos_decode_channel(w >> 30u, 2u, 1.0f / 3.0f, 1.0f, sw, is_integer));
       pwl_already_applied = true;
       break;
     }
@@ -457,14 +495,11 @@ inline float4 xenos_unpack_texel(device const uint* guest_ram, uint byte_off,
     case kTexFmt10_11_11:
     case kTexFmt10_11_11_As16: {
       const uint w = xenos_load_u32(guest_ram, byte_off, params.endian);
-      const bool force_pwl = (params.xenos_format == kTexFmt10_11_11_As16);
-      c = float4(xenos_decode_norm_channel(w & 0x7FFu, 11u, 1.0f / 2047.0f, 1.0f / 1023.0f,
-                                           force_pwl ? kTexSignGamma : sx),
-                 xenos_decode_norm_channel((w >> 11u) & 0x7FFu, 11u, 1.0f / 2047.0f, 1.0f / 1023.0f,
-                                           force_pwl ? kTexSignGamma : sy),
-                 xenos_decode_norm_channel(w >> 22u, 10u, 1.0f / 1023.0f, 1.0f / 511.0f,
-                                           force_pwl ? kTexSignGamma : sz),
-                 1.0f);
+      c = float4(
+          xenos_decode_channel(w & 0x7FFu, 11u, 1.0f / 2047.0f, 1.0f / 1023.0f, sx, is_integer),
+          xenos_decode_channel((w >> 11u) & 0x7FFu, 11u, 1.0f / 2047.0f, 1.0f / 1023.0f, sy,
+                               is_integer),
+          xenos_decode_channel(w >> 22u, 10u, 1.0f / 1023.0f, 1.0f / 511.0f, sz, is_integer), 1.0f);
       pwl_already_applied = true;
       break;
     }
@@ -472,14 +507,12 @@ inline float4 xenos_unpack_texel(device const uint* guest_ram, uint byte_off,
     case kTexFmt11_11_10:
     case kTexFmt11_11_10_As16: {
       const uint w = xenos_load_u32(guest_ram, byte_off, params.endian);
-      const bool force_pwl = (params.xenos_format == kTexFmt11_11_10_As16);
-      c = float4(xenos_decode_norm_channel(w & 0x3FFu, 10u, 1.0f / 1023.0f, 1.0f / 511.0f,
-                                           force_pwl ? kTexSignGamma : sx),
-                 xenos_decode_norm_channel((w >> 10u) & 0x7FFu, 11u, 1.0f / 2047.0f, 1.0f / 1023.0f,
-                                           force_pwl ? kTexSignGamma : sy),
-                 xenos_decode_norm_channel(w >> 21u, 11u, 1.0f / 2047.0f, 1.0f / 1023.0f,
-                                           force_pwl ? kTexSignGamma : sz),
-                 1.0f);
+      c = float4(
+          xenos_decode_channel(w & 0x3FFu, 10u, 1.0f / 1023.0f, 1.0f / 511.0f, sx, is_integer),
+          xenos_decode_channel((w >> 10u) & 0x7FFu, 11u, 1.0f / 2047.0f, 1.0f / 1023.0f, sy,
+                               is_integer),
+          xenos_decode_channel(w >> 21u, 11u, 1.0f / 2047.0f, 1.0f / 1023.0f, sz, is_integer),
+          1.0f);
       pwl_already_applied = true;
       break;
     }
@@ -506,12 +539,12 @@ inline float4 xenos_unpack_texel(device const uint* guest_ram, uint byte_off,
       const uint w = xenos_load_u32(guest_ram, byte_off, params.endian);
       const bool exp32 = (params.xenos_format == kTexFmt16_16_Expand ||
                           params.xenos_format == kTexFmt16_16_Edram || is_expand32);
-      const float r =
-          exp32 ? xenos_unpack_expand16(ushort(w & 0xFFFFu))
-                : xenos_decode_norm_channel(w & 0xFFFFu, 16u, 1.0f / 65535.0f, 1.0f / 32767.0f, sx);
-      const float g =
-          exp32 ? xenos_unpack_expand16(ushort(w >> 16u))
-                : xenos_decode_norm_channel(w >> 16u, 16u, 1.0f / 65535.0f, 1.0f / 32767.0f, sy);
+      const float r = exp32 ? xenos_unpack_expand16(ushort(w & 0xFFFFu))
+                            : xenos_decode_channel(w & 0xFFFFu, 16u, 1.0f / 65535.0f,
+                                                   1.0f / 32767.0f, sx, is_integer);
+      const float g = exp32 ? xenos_unpack_expand16(ushort(w >> 16u))
+                            : xenos_decode_channel(w >> 16u, 16u, 1.0f / 65535.0f, 1.0f / 32767.0f,
+                                                   sy, is_integer);
       c = float4(r, g, 0.0f, 1.0f);
       pwl_already_applied = true;
       break;
@@ -537,10 +570,13 @@ inline float4 xenos_unpack_texel(device const uint* guest_ram, uint byte_off,
                    xenos_unpack_expand16(ushort(w.y >> 16u)));
       } else {
         c = float4(
-            xenos_decode_norm_channel(w.x & 0xFFFFu, 16u, 1.0f / 65535.0f, 1.0f / 32767.0f, sx),
-            xenos_decode_norm_channel(w.x >> 16u, 16u, 1.0f / 65535.0f, 1.0f / 32767.0f, sy),
-            xenos_decode_norm_channel(w.y & 0xFFFFu, 16u, 1.0f / 65535.0f, 1.0f / 32767.0f, sz),
-            xenos_decode_norm_channel(w.y >> 16u, 16u, 1.0f / 65535.0f, 1.0f / 32767.0f, sw));
+            xenos_decode_channel(w.x & 0xFFFFu, 16u, 1.0f / 65535.0f, 1.0f / 32767.0f, sx,
+                                 is_integer),
+            xenos_decode_channel(w.x >> 16u, 16u, 1.0f / 65535.0f, 1.0f / 32767.0f, sy, is_integer),
+            xenos_decode_channel(w.y & 0xFFFFu, 16u, 1.0f / 65535.0f, 1.0f / 32767.0f, sz,
+                                 is_integer),
+            xenos_decode_channel(w.y >> 16u, 16u, 1.0f / 65535.0f, 1.0f / 32767.0f, sw,
+                                 is_integer));
       }
       pwl_already_applied = true;
       break;
@@ -556,32 +592,39 @@ inline float4 xenos_unpack_texel(device const uint* guest_ram, uint byte_off,
 
     case kTexFmt32: {
       const uint w = xenos_load_u32(guest_ram, byte_off, params.endian);
-      const float r =
-          (sx == kTexSignSigned) ? (float(int(w)) / 2147483647.0f) : (float(w) / 4294967295.0f);
+      const float r = is_integer ? ((sx == kTexSignSigned) ? float(int(w)) : float(w))
+                                 : ((sx == kTexSignSigned) ? (float(int(w)) / 2147483647.0f)
+                                                           : (float(w) / 4294967295.0f));
       c = float4(r, 0.0f, 0.0f, 1.0f);
       break;
     }
 
     case kTexFmt32_32: {
       const uint2 w = xenos_load_u64(guest_ram, byte_off, params.endian);
-      const float r =
-          (sx == kTexSignSigned) ? (float(int(w.x)) / 2147483647.0f) : (float(w.x) / 4294967295.0f);
-      const float g =
-          (sy == kTexSignSigned) ? (float(int(w.y)) / 2147483647.0f) : (float(w.y) / 4294967295.0f);
+      const float r = is_integer ? ((sx == kTexSignSigned) ? float(int(w.x)) : float(w.x))
+                                 : ((sx == kTexSignSigned) ? (float(int(w.x)) / 2147483647.0f)
+                                                           : (float(w.x) / 4294967295.0f));
+      const float g = is_integer ? ((sy == kTexSignSigned) ? float(int(w.y)) : float(w.y))
+                                 : ((sy == kTexSignSigned) ? (float(int(w.y)) / 2147483647.0f)
+                                                           : (float(w.y) / 4294967295.0f));
       c = float4(r, g, 0.0f, 1.0f);
       break;
     }
 
     case kTexFmt32_32_32_32: {
       const uint4 w = xenos_load_u128(guest_ram, byte_off, params.endian);
-      const float r =
-          (sx == kTexSignSigned) ? (float(int(w.x)) / 2147483647.0f) : (float(w.x) / 4294967295.0f);
-      const float g =
-          (sy == kTexSignSigned) ? (float(int(w.y)) / 2147483647.0f) : (float(w.y) / 4294967295.0f);
-      const float b =
-          (sz == kTexSignSigned) ? (float(int(w.z)) / 2147483647.0f) : (float(w.z) / 4294967295.0f);
-      const float a =
-          (sw == kTexSignSigned) ? (float(int(w.w)) / 2147483647.0f) : (float(w.w) / 4294967295.0f);
+      const float r = is_integer ? ((sx == kTexSignSigned) ? float(int(w.x)) : float(w.x))
+                                 : ((sx == kTexSignSigned) ? (float(int(w.x)) / 2147483647.0f)
+                                                           : (float(w.x) / 4294967295.0f));
+      const float g = is_integer ? ((sy == kTexSignSigned) ? float(int(w.y)) : float(w.y))
+                                 : ((sy == kTexSignSigned) ? (float(int(w.y)) / 2147483647.0f)
+                                                           : (float(w.y) / 4294967295.0f));
+      const float b = is_integer ? ((sz == kTexSignSigned) ? float(int(w.z)) : float(w.z))
+                                 : ((sz == kTexSignSigned) ? (float(int(w.z)) / 2147483647.0f)
+                                                           : (float(w.z) / 4294967295.0f));
+      const float a = is_integer ? ((sw == kTexSignSigned) ? float(int(w.w)) : float(w.w))
+                                 : ((sw == kTexSignSigned) ? (float(int(w.w)) / 2147483647.0f)
+                                                           : (float(w.w) / 4294967295.0f));
       c = float4(r, g, b, a);
       break;
     }
@@ -619,15 +662,14 @@ inline float4 xenos_unpack_texel(device const uint* guest_ram, uint byte_off,
     case kTexFmt8_8_8_8_GammaEdram:
     default: {
       const uint w = xenos_load_u32(guest_ram, byte_off, params.endian);
-      const bool force_pwl = (params.xenos_format == kTexFmt8_8_8_8_GammaEdram ||
-                              params.xenos_format == kTexFmt8_8_8_8_As16);
-      c = float4(xenos_decode_norm_channel(w & 0xFFu, 8u, 1.0f / 255.0f, 1.0f / 127.0f,
-                                           force_pwl ? kTexSignGamma : sx),
-                 xenos_decode_norm_channel((w >> 8u) & 0xFFu, 8u, 1.0f / 255.0f, 1.0f / 127.0f,
-                                           force_pwl ? kTexSignGamma : sy),
-                 xenos_decode_norm_channel((w >> 16u) & 0xFFu, 8u, 1.0f / 255.0f, 1.0f / 127.0f,
-                                           force_pwl ? kTexSignGamma : sz),
-                 xenos_decode_norm_channel(w >> 24u, 8u, 1.0f / 255.0f, 1.0f / 127.0f, sw));
+      const bool force_pwl = (params.xenos_format == kTexFmt8_8_8_8_GammaEdram);
+      c = float4(xenos_decode_channel(w & 0xFFu, 8u, 1.0f / 255.0f, 1.0f / 127.0f,
+                                      force_pwl ? kTexSignGamma : sx, is_integer),
+                 xenos_decode_channel((w >> 8u) & 0xFFu, 8u, 1.0f / 255.0f, 1.0f / 127.0f,
+                                      force_pwl ? kTexSignGamma : sy, is_integer),
+                 xenos_decode_channel((w >> 16u) & 0xFFu, 8u, 1.0f / 255.0f, 1.0f / 127.0f,
+                                      force_pwl ? kTexSignGamma : sz, is_integer),
+                 xenos_decode_channel(w >> 24u, 8u, 1.0f / 255.0f, 1.0f / 127.0f, sw, is_integer));
       pwl_already_applied = true;
       break;
     }
@@ -646,6 +688,11 @@ inline float4 xenos_unpack_texel(device const uint* guest_ram, uint byte_off,
     if (sw == kTexSignGamma) {
       c.a = xenos_pwl_gamma_to_linear_scalar(c.a);
     }
+  }
+  const int tex_exp_adjust =
+      int(params.flags << (32u - (kTexUntileExpAdjustShift + 6u))) >> (32 - 6);
+  if (tex_exp_adjust != 0) {
+    c = ldexp(c, int4(tex_exp_adjust));
   }
   if (swap_rb) {
     c = float4(c.b, c.g, c.r, c.a);

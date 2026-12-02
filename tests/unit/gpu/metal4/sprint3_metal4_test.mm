@@ -1685,15 +1685,15 @@ TEST_CASE("Sprint 4 Track 4: Killed-pixel memexport suppression, retail const010
     Metal4GraphicsSystem gpu(cfg);
     REQUIRE(gpu.Initialize(&mem));
 
-    // 1. SetActiveTitleId propagates into EffectiveReadbackMode (Forza 4 = 0x4D530910 -> kFull)
-    //    and OpenTitleShaderArchive updates ActiveTitleId (RE5 = 0x434307D4 -> kFull).
+    // 1. SetActiveTitleId and OpenTitleShaderArchive update ActiveTitleId while
+    //    GetEffectiveReadbackMode stays title-agnostic ReadbackMode::kFast under kAuto.
     CHECK(gpu.GetEffectiveReadbackMode() == ReadbackMode::kFast);
     gpu.SetActiveTitleId(0x4D530910U);
     CHECK(gpu.ActiveTitleId() == 0x4D530910U);
-    CHECK(gpu.GetEffectiveReadbackMode() == ReadbackMode::kFull);
+    CHECK(gpu.GetEffectiveReadbackMode() == ReadbackMode::kFast);
     REQUIRE(gpu.OpenTitleShaderArchive(0x434307D4U, tmp_cache_dir));
     CHECK(gpu.ActiveTitleId() == 0x434307D4U);
-    CHECK(gpu.GetEffectiveReadbackMode() == ReadbackMode::kFull);
+    CHECK(gpu.GetEffectiveReadbackMode() == ReadbackMode::kFast);
 
     // 2. Idle OnEventWrite + OnMemoryWrite must NOT emit empty SignalFence or GPU waits!
     const std::uint64_t fences_0 = gpu.context()->Stats().fence_signals;
@@ -2098,7 +2098,8 @@ TEST_CASE("Sprint 5 Wave 2: PWL/sRGB present [SHOT-01/02], mid-frame VRR snapsho
       try {
         (void)reg.Set<std::int64_t>("gpu.resolution_scale", 1,
                                     xello::base::CVarSource::kRuntimeOverride);
-      } catch (...) {
+      } catch (...) {  // NOLINT(bugprone-empty-catch)
+        // Best-effort CVar restoration during test teardown.
       }
     }
   } restore_scale{cvars};
@@ -2122,9 +2123,11 @@ TEST_CASE("Sprint 5 Wave 2: PWL/sRGB present [SHOT-01/02], mid-frame VRR snapsho
     Metal4GraphicsSystem uninit_gpu(uninit_cfg);
     uninit_gpu.SetResolutionScale(2U);
     CHECK(uninit_gpu.GetResolutionScale() == 2U);
-    CHECK(uninit_gpu.RenderTargetWidth() == 2560U);
-    CHECK(uninit_gpu.RenderTargetHeight() == 1440U);
-    // SetDisplayMode(1280x720) must preserve 2x internal render scale while reporting 1280x720!
+    // [S6-GPU-03]: Internal eDRAM RTs stay at native 1x guest dimensions; MetalFX scales to 2x/3x
+    // at presentation time without inflating eDRAM pitch or breaking sub-pixel offsets.
+    CHECK(uninit_gpu.RenderTargetWidth() == 1280U);
+    CHECK(uninit_gpu.RenderTargetHeight() == 720U);
+    // SetDisplayMode(1280x720) must preserve 2x presentation scale while reporting 1280x720!
     DisplayMode dm{.width = 1280U, .height = 720U};
     uninit_gpu.SetDisplayMode(dm);
     CHECK(uninit_gpu.GetCurrentDisplayMode().width == 1280U);
@@ -2152,28 +2155,33 @@ TEST_CASE("Sprint 5 Wave 2: PWL/sRGB present [SHOT-01/02], mid-frame VRR snapsho
   Metal4GraphicsSystem gpu(cfg);
   REQUIRE(gpu.Initialize(&mem));
 
-  // 2. Live SetResolutionScale(2U) + SetDisplayMode({64, 64}) preserves 128x128 RT dimensions!
+  // 2. [S6-GPU-03] Live SetResolutionScale(2U) + SetDisplayMode({64, 64}) keeps native 1x
+  //    internal eDRAM RT dimensions (64x64) while preserving 2x MetalFX presentation scale!
   gpu.SetResolutionScale(2U);
-  CHECK(gpu.RenderTargetWidth() == 128U);
-  CHECK(gpu.RenderTargetHeight() == 128U);
+  CHECK(gpu.GetResolutionScale() == 2U);
+  CHECK(gpu.RenderTargetWidth() == k_w);
+  CHECK(gpu.RenderTargetHeight() == k_h);
   gpu.SetDisplayMode(DisplayMode{.width = k_w, .height = k_h});
-  CHECK(gpu.RenderTargetWidth() == 128U);
-  CHECK(gpu.RenderTargetHeight() == 128U);
+  CHECK(gpu.GetResolutionScale() == 2U);
+  CHECK(gpu.RenderTargetWidth() == k_w);
+  CHECK(gpu.RenderTargetHeight() == k_h);
   gpu.SetResolutionScale(1U);
   CHECK(gpu.RenderTargetWidth() == k_w);
   CHECK(gpu.RenderTargetHeight() == k_h);
 
-  // 3. [SHOT-01] RE: Revelations 2 linear-SDR RGBA16Float (k_8_8_8_8 + kGamma) -> sRGB readback
-  //    & sub-LSB PWL code 2 black-floor clamp -> exact RGB(0, 0, 0)!
+  // 3. [S6-GPU-01] RE: Revelations 2 linear-SDR RGBA16Float (k_8_8_8_8 + kGamma) -> sRGB readback:
+  //    true black (0,0,0) -> RGB(0,0,0); dark PWL code 2 -> preserved dark sRGB ~RGB(6,6,6)
+  //    (NOT crushed to black by an overly aggressive 1/255 linear floor!); midtone PWL -> sRGB.
   constexpr std::uint32_t k_fb_rev2 = 0x00600000U;
   auto* rev2_ram = reinterpret_cast<std::uint32_t*>(mem.TranslatePhysical(k_fb_rev2));
   for (std::uint32_t y = 0U; y < k_h; ++y) {
     for (std::uint32_t x = 0U; x < k_w; ++x) {
-      // Top half: PWL dither code 2 (2, 2, 2, 255) -> must clamp to exact RGB(0, 0, 0)!
-      // Bottom half: PWL codes (32, 52, 155, 255) -> linear ~(8/255, 13/255, 92/255) -> sRGB
-      // ~(50, 62, 169) (NOT darkened linear RGB(8, 13, 92)!).
-      const std::uint32_t word =
-          (y < 32U) ? 0xFF020202U : (32U | (52U << 8U) | (155U << 16U) | (255U << 24U));
+      std::uint32_t word = 0xFF000000U;
+      if (y >= 16U && y < 32U) {
+        word = 0xFF020202U;  // PWL code 2 -> linear ~0.00196 -> sRGB ~6
+      } else if (y >= 32U) {
+        word = 32U | (52U << 8U) | (155U << 16U) | (255U << 24U);
+      }
       rev2_ram[y * k_w + x] = word;
     }
   }
@@ -2192,16 +2200,20 @@ TEST_CASE("Sprint 5 Wave 2: PWL/sRGB present [SHOT-01/02], mid-frame VRR snapsho
   std::vector<std::uint8_t> rgba;
   REQUIRE(gpu.ReadbackLastFrameRGBA8(&rgba));
   const auto p_rev2_black = SampleRgba8(rgba, k_w, 16U, 8U);
+  const auto p_rev2_dark = SampleRgba8(rgba, k_w, 16U, 24U);
   const auto p_rev2_logo = SampleRgba8(rgba, k_w, 16U, 48U);
   CHECK(p_rev2_black[0] == 0U);
   CHECK(p_rev2_black[1] == 0U);
   CHECK(p_rev2_black[2] == 0U);
+  CHECK(p_rev2_dark[0] >= 5U);
+  CHECK(p_rev2_dark[0] <= 8U);
   CHECK(p_rev2_logo[0] >= 44U);
   CHECK(p_rev2_logo[1] >= 55U);
   CHECK(p_rev2_logo[2] >= 160U);
 
-  // 4. [SHOT-02] Forza Motorsport 4 unlinearized PWL frontbuffer (sign=kUnsigned + pwl_gamma_ramp):
-  //    PWL code 2 letterbox hits exact RGB(0,0,0), while PWL(32,52,155) decodes PWL -> sRGB!
+  // 4. [S6-GPU-01] Forza Motorsport 4 unlinearized PWL frontbuffer (sign=kUnsigned +
+  //    pwl_gamma_ramp): true black hits RGB(0,0,0), dark PWL code 2 preserves sRGB ~6, and
+  //    PWL(32,52,155) decodes PWL -> sRGB without double-gamma darkening!
   const TextureFetchConstant tfc_fm4 = MakeTexFetch2D(k_fb_rev2, k_w, k_h, TextureFormat::k_8_8_8_8,
                                                       Endian::kNone, /*tiled=*/false, 0x688U);
   SwapSurfaceInfo swap_fm4{};
@@ -2214,11 +2226,37 @@ TEST_CASE("Sprint 5 Wave 2: PWL/sRGB present [SHOT-01/02], mid-frame VRR snapsho
   (void)gpu.SwapSurface(swap_fm4);
   REQUIRE(gpu.ReadbackLastFrameRGBA8(&rgba));
   const auto p_fm4_letterbox = SampleRgba8(rgba, k_w, 16U, 8U);
+  const auto p_fm4_dark = SampleRgba8(rgba, k_w, 16U, 24U);
   const auto p_fm4_mid = SampleRgba8(rgba, k_w, 16U, 48U);
   CHECK(p_fm4_letterbox[0] == 0U);
   CHECK(p_fm4_letterbox[1] == 0U);
   CHECK(p_fm4_letterbox[2] == 0U);
+  CHECK(p_fm4_dark[0] >= 5U);
+  CHECK(p_fm4_dark[0] <= 8U);
   CHECK(p_fm4_mid[2] >= 160U);
+
+  // 4b. [S6-GPU-01] k_2_10_10_10_AS_16_16_16_16 with sign=kUnsigned MUST NOT apply forced PWL
+  //     (no double-gamma darkening on mid-grey 512/1023 ~= 0.50 -> RGB ~128, NOT ~64!).
+  constexpr std::uint32_t k_fb_as16 = 0x00620000U;
+  auto* as16_ram = reinterpret_cast<std::uint32_t*>(mem.TranslatePhysical(k_fb_as16));
+  // Packed 2_10_10_10: R=512, G=512, B=512, A=3
+  const std::uint32_t mid_2101010 = 512U | (512U << 10U) | (512U << 20U) | (3U << 30U);
+  std::fill_n(as16_ram, k_w * k_h, mid_2101010);
+  mem.dirty_tracker().MarkRangeDirty(k_fb_as16, k_w * k_h * 4U);
+  const TextureFetchConstant tfc_as16 =
+      MakeTexFetch2D(k_fb_as16, k_w, k_h, TextureFormat::k_2_10_10_10_AS_16_16_16_16, Endian::kNone,
+                     /*tiled=*/false, 0x688U);
+  SwapSurfaceInfo swap_as16{};
+  swap_as16.frontbuffer_ptr = k_fb_as16;
+  swap_as16.width = k_w;
+  swap_as16.height = k_h;
+  swap_as16.fetch_words = tfc_as16.words;
+  swap_as16.has_fetch = true;
+  (void)gpu.SwapSurface(swap_as16);
+  REQUIRE(gpu.ReadbackLastFrameRGBA8(&rgba));
+  const auto p_as16 = SampleRgba8(rgba, k_w, 16U, 16U);
+  CHECK(p_as16[0] >= 120U);
+  CHECK(p_as16[0] <= 136U);
 
   // 5. [GPU-NEW-02] VRR DisplayLink tick succeeds via standalone command buffer + snapshot texture
   //    EVEN WHILE context()->IsFrameActive() == true!
@@ -2340,6 +2378,275 @@ TEST_CASE("Sprint 5 Wave 2: PWL/sRGB present [SHOT-01/02], mid-frame VRR snapsho
                                                      [](std::uint32_t) noexcept {}) == 1U);
 
   (void)cvars.Set<std::string>("gpu.edram_mode", "auto", xello::base::CVarSource::kRuntimeOverride);
+  gpu.Shutdown();
+}
+
+TEST_CASE("Sprint 7 Live Metal 4.1: RE:Rev2 clear-resolve coherence, Diablo III SInt bloom "
+          "exp_bias identity & cross-encoder TextureCache WAR barrier",
+          "[gpu][metal4]") {
+  if (!RequireLiveMetal4Device()) {
+    SKIP("Live Metal 4.1 device unavailable in sandboxed ctest.");
+  }
+
+  xello::memory::Memory mem;
+  REQUIRE(mem.Initialize());
+
+  constexpr std::uint32_t k_w = 64U;
+  constexpr std::uint32_t k_h = 64U;
+  Metal4GraphicsConfig cfg{};
+  cfg.default_width = k_w;
+  cfg.default_height = k_h;
+  cfg.enable_vblank_thread = false;
+  cfg.start_command_processor_thread = false;
+  cfg.enable_readback_capture = true;
+  cfg.enable_tier_b_rov = true;
+  Metal4GraphicsSystem gpu(cfg);
+  REQUIRE(gpu.Initialize(&mem));
+
+  auto& cvars = xello::base::CVarRegistry::Instance();
+  RegisterEdramModeCVar();
+  REQUIRE(
+      cvars.Set<std::string>("gpu.edram_mode", "auto", xello::base::CVarSource::kRuntimeOverride));
+
+  RegisterFile& regs = gpu.command_processor()->register_file();
+  ConfigureStandardPassState(regs, k_w, k_h, /*color_base=*/0U, /*depth_base=*/512U);
+
+  const auto vs = BuildPosColorVsUcode(0U);
+  const auto ps_plain = BuildPassThroughPsUcode();
+  const auto ps_tex = BuildSampleTex2DPsUcode(1U);
+  gpu.OnShaderLoad(ShaderType::kVertex, 0x71000U, vs);
+  gpu.OnShaderLoad(ShaderType::kPixel, 0x72000U, ps_plain);
+
+  // 1. RE:Rev2 pure-white screen regression:
+  //    First draw bright white (1,1,1,1) into RT0, then issue a kNull clear-only resolve with
+  //    dark clear color (0x10, 0x20, 0x30, 0xFF) followed IMMEDIATELY by a kColor resolve to
+  //    guest RAM without an intervening draw. ReopenTierARenderEncoderForResolveLocked MUST
+  //    consume pending_color_clears so resolved guest RAM gets dark (0x10,0x20,0x30), NOT white!
+  constexpr std::uint32_t k_vb_white = 0x00700000U;
+  const std::array<VertexPosColor4, 6U> white_quad = {{
+      {-1.0F, 1.0F, 0.5F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F},
+      {1.0F, 1.0F, 0.5F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F},
+      {-1.0F, -1.0F, 0.5F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F},
+      {1.0F, 1.0F, 0.5F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F},
+      {1.0F, -1.0F, 0.5F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F},
+      {-1.0F, -1.0F, 0.5F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F},
+  }};
+  WriteBeVertices(mem, k_vb_white, white_quad);
+  ConfigureVfc(regs, 0U, k_vb_white, static_cast<std::uint32_t>(white_quad.size() * 8U),
+               Endian::k8in32);
+  DrawCallInfo full_quad{.primitive_type = PrimitiveType::kTriangleList,
+                         .index_source = IndexSource::kAutoIndex,
+                         .index_count = 6U,
+                         .base_vertex = 0};
+  gpu.OnDraw(full_quad);
+
+  // Issue dark clear-only resolve (0xFF102030 -> R=0x10, G=0x20, B=0x30, A=0xFF)
+  ResolveInfo dark_clear{};
+  dark_clear.copy_control.set_copy_command(CopyCommand::kNull);
+  dark_clear.copy_control.set_color_clear_enable(true);
+  dark_clear.clear_color = 0xFF102030U;
+  dark_clear.surface_info = regs.rb_surface_info();
+  dark_clear.source_color_info = regs.rb_color_info(0U);
+  dark_clear.source_depth_info = regs.rb_depth_info();
+  dark_clear.window_scissor = ScissorRect{.left = 0U, .top = 0U, .right = k_w, .bottom = k_h};
+  gpu.OnResolve(dark_clear);
+
+  constexpr std::uint32_t k_clear_dest = 0x00710000U;
+  std::memset(mem.TranslatePhysical(k_clear_dest), 0xFF, k_w * k_h * 4U);
+  ResolveInfo copy_after_clear{};
+  copy_after_clear.copy_control.set_copy_command(CopyCommand::kRaw);
+  copy_after_clear.copy_control.set_copy_src_select(0U);
+  copy_after_clear.copy_control.set_copy_sample_select(CopySampleSelect::kSample0);
+  copy_after_clear.copy_dest_base_phys = k_clear_dest;
+  copy_after_clear.copy_dest_pitch.set_copy_dest_pitch(k_w);
+  copy_after_clear.copy_dest_pitch.set_copy_dest_height(k_h);
+  copy_after_clear.copy_dest_info.set_copy_dest_format(ColorFormat::k_8_8_8_8);
+  copy_after_clear.copy_dest_info.set_copy_dest_endian(Endian::kNone);
+  copy_after_clear.copy_dest_info.set_copy_dest_array(false);  // linear
+  copy_after_clear.surface_info = regs.rb_surface_info();
+  copy_after_clear.source_color_info = regs.rb_color_info(0U);
+  copy_after_clear.source_depth_info = regs.rb_depth_info();
+  copy_after_clear.window_scissor = ScissorRect{.left = 0U, .top = 0U, .right = k_w, .bottom = k_h};
+  gpu.OnResolve(copy_after_clear);
+  // Swap + ReadbackLastFrameRGBA8 waits for GPU completion of the frame containing the resolve.
+  SwapSurfaceInfo swap_clear{};
+  swap_clear.frontbuffer_ptr = k_clear_dest;
+  swap_clear.width = k_w;
+  swap_clear.height = k_h;
+  swap_clear.fetch_words = MakeTexFetch2D(k_clear_dest, k_w, k_h, TextureFormat::k_8_8_8_8,
+                                          Endian::kNone, /*tiled=*/true, 0x688U)
+                               .words;
+  swap_clear.has_fetch = true;
+  (void)gpu.SwapSurface(swap_clear);
+  std::vector<std::uint8_t> rgba;
+  REQUIRE(gpu.ReadbackLastFrameRGBA8(&rgba));
+  const auto p_clear = SampleRgba8(rgba, k_w, 32U, 32U);
+  CHECK(p_clear[0] < 0x40U);
+  CHECK(p_clear[1] < 0x40U);
+  CHECK(p_clear[2] < 0x40U);
+
+  std::uint32_t resolved_px = 0U;
+  std::memcpy(&resolved_px,
+              static_cast<const std::uint8_t*>(mem.TranslatePhysical(k_clear_dest)) +
+                  TiledOffset2D(32U, 32U, k_w, 4U),
+              4U);
+  const auto res_r = static_cast<std::uint8_t>(resolved_px & 0xFFU);
+  const auto res_g = static_cast<std::uint8_t>((resolved_px >> 8U) & 0xFFU);
+  const auto res_b = static_cast<std::uint8_t>((resolved_px >> 16U) & 0xFFU);
+  CHECK(res_r < 0x40U);
+  CHECK(res_g < 0x40U);
+  CHECK(res_b < 0x40U);
+
+  // 2. Diablo III 4-stage HDR bloom identity:
+  //    Stage 1: Draw RGB(0.50, 0.25, 0.75) into k_16_16_16_16 eDRAM with color_exp_bias = +5
+  //             (scaled by 2^5 = 32 -> (16, 8, 24) inside [-32, +32] signed eDRAM range).
+  //    Stage 2: Resolve to k_16_16_16_16 with dnum = 3 (kSInt) + copy_dest_exp_bias = +10
+  //             (scaled by 2^10 = 1024 -> int16 (16384, 8192, 24576)).
+  //    Stage 3: Sample back with num_format = 1 (INTEGER) + sign = kSigned + exp_adjust = -15
+  //             (scaled by 2^-15 -> recovers exact (0.50, 0.25, 0.75), NO cyan-white blowout!).
+  RbColorInfo ci16{};
+  ci16.set_color_base(0U);
+  ci16.set_color_format(ColorRenderTargetFormat::k_16_16_16_16);
+  ci16.set_color_exp_bias(5);
+  regs.Write(Register::kRbColorInfo, ci16.raw);
+
+  constexpr std::uint32_t k_vb_bloom = 0x00720000U;
+  const std::array<VertexPosColor4, 6U> bloom_quad = {{
+      {-1.0F, 1.0F, 0.5F, 1.0F, 0.50F, 0.25F, 0.75F, 1.0F},
+      {1.0F, 1.0F, 0.5F, 1.0F, 0.50F, 0.25F, 0.75F, 1.0F},
+      {-1.0F, -1.0F, 0.5F, 1.0F, 0.50F, 0.25F, 0.75F, 1.0F},
+      {1.0F, 1.0F, 0.5F, 1.0F, 0.50F, 0.25F, 0.75F, 1.0F},
+      {1.0F, -1.0F, 0.5F, 1.0F, 0.50F, 0.25F, 0.75F, 1.0F},
+      {-1.0F, -1.0F, 0.5F, 1.0F, 0.50F, 0.25F, 0.75F, 1.0F},
+  }};
+  WriteBeVertices(mem, k_vb_bloom, bloom_quad);
+  ConfigureVfc(regs, 0U, k_vb_bloom, static_cast<std::uint32_t>(bloom_quad.size() * 8U),
+               Endian::k8in32);
+  gpu.OnDraw(full_quad);
+
+  constexpr std::uint32_t k_bloom_dest = 0x00730000U;
+  std::memset(mem.TranslatePhysical(k_bloom_dest), 0, k_w * k_h * 8U);
+  ResolveInfo bloom_res{};
+  bloom_res.copy_control.set_copy_command(CopyCommand::kRaw);
+  bloom_res.copy_control.set_copy_src_select(0U);
+  bloom_res.copy_control.set_copy_sample_select(CopySampleSelect::kSample0);
+  bloom_res.copy_dest_base_phys = k_bloom_dest;
+  bloom_res.copy_dest_pitch.set_copy_dest_pitch(k_w);
+  bloom_res.copy_dest_pitch.set_copy_dest_height(k_h);
+  bloom_res.copy_dest_info.set_copy_dest_format(ColorFormat::k_16_16_16_16);
+  bloom_res.copy_dest_info.set_copy_dest_endian(Endian::kNone);
+  bloom_res.copy_dest_info.set_copy_dest_array(false);  // linear
+  bloom_res.copy_dest_info.set_copy_dest_number(3U);    // kSInt
+  bloom_res.copy_dest_info.set_copy_dest_exp_bias(10);  // +10 -> * 1024
+  bloom_res.surface_info = regs.rb_surface_info();
+  bloom_res.source_color_info = regs.rb_color_info(0U);
+  bloom_res.source_depth_info = regs.rb_depth_info();
+  bloom_res.window_scissor = ScissorRect{.left = 0U, .top = 0U, .right = k_w, .bottom = k_h};
+  gpu.OnResolve(bloom_res);
+
+  // Reset RT0 to standard 8_8_8_8 (exp_bias = 0) and sample the resolved 16_16_16_16 integer bloom!
+  ConfigureStandardPassState(regs, k_w, k_h, /*color_base=*/0U, /*depth_base=*/512U);
+  gpu.OnShaderLoad(ShaderType::kPixel, 0x73000U, ps_tex);
+  TextureFetchConstant tfc_bloom = MakeTexFetch2D(
+      k_bloom_dest, k_w, k_h, TextureFormat::k_16_16_16_16, Endian::kNone, /*tiled=*/true, 0x688U,
+      TextureSign::kSigned, TextureSign::kSigned, TextureSign::kSigned, TextureSign::kSigned);
+  // Set SQ_TEX_3 bit 0 = 1 (num_format = INTEGER) and bits [18:13] = -15 (6-bit signed = 0x31)!
+  tfc_bloom.words[3] |= 1U;
+  tfc_bloom.words[3] =
+      (tfc_bloom.words[3] & ~(0x3FU << 13U)) | ((static_cast<std::uint32_t>(-15) & 0x3FU) << 13U);
+  regs.SetTextureFetchConstant(1U, tfc_bloom);
+  constexpr std::uint32_t k_vb_uv = 0x00740000U;
+  const std::array<VertexPosColor4, 6U> uv_quad = {{
+      {-1.0F, 1.0F, 0.5F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F},
+      {1.0F, 1.0F, 0.5F, 1.0F, 1.0F, 0.0F, 0.0F, 1.0F},
+      {-1.0F, -1.0F, 0.5F, 1.0F, 0.0F, 1.0F, 0.0F, 1.0F},
+      {1.0F, 1.0F, 0.5F, 1.0F, 1.0F, 0.0F, 0.0F, 1.0F},
+      {1.0F, -1.0F, 0.5F, 1.0F, 1.0F, 1.0F, 0.0F, 1.0F},
+      {-1.0F, -1.0F, 0.5F, 1.0F, 0.0F, 1.0F, 0.0F, 1.0F},
+  }};
+  WriteBeVertices(mem, k_vb_uv, uv_quad);
+  ConfigureVfc(regs, 0U, k_vb_uv, static_cast<std::uint32_t>(uv_quad.size() * 8U), Endian::k8in32);
+  gpu.OnDraw(full_quad);
+
+  constexpr std::uint32_t k_bloom_fb = 0x00750000U;
+  ResolveInfo bloom_out = copy_after_clear;
+  bloom_out.copy_dest_base_phys = k_bloom_fb;
+  bloom_out.source_color_info = regs.rb_color_info(0U);
+  gpu.OnResolve(bloom_out);
+  SwapSurfaceInfo swap_bloom{};
+  swap_bloom.frontbuffer_ptr = k_bloom_fb;
+  swap_bloom.width = k_w;
+  swap_bloom.height = k_h;
+  swap_bloom.fetch_words = MakeTexFetch2D(k_bloom_fb, k_w, k_h, TextureFormat::k_8_8_8_8,
+                                          Endian::kNone, /*tiled=*/true, 0x688U)
+                               .words;
+  swap_bloom.has_fetch = true;
+  (void)gpu.SwapSurface(swap_bloom);
+  REQUIRE(gpu.ReadbackLastFrameRGBA8(&rgba));
+  const auto p_bloom = SampleRgba8(rgba, k_w, 32U, 32U);
+  // Expect ~(128, 64, 191) — NOT saturated cyan-white (255, 255, 255)!
+  CHECK(p_bloom[0] >= 112U);
+  CHECK(p_bloom[0] <= 144U);
+  CHECK(p_bloom[1] >= 48U);
+  CHECK(p_bloom[1] <= 80U);
+  CHECK(p_bloom[2] >= 175U);
+  CHECK(p_bloom[2] <= 207U);
+
+  // 3. MCLA / RE:Rev2 cross-encoder TextureCache WAR barrier regression:
+  //    Upload two distinct uncompressed textures back-to-back into separate draws within the same
+  //    frame (reusing TextureCache's shared linear_staging_buf across separate compute encoders).
+  //    64x64 k_8_8_8_8 matches the Xenos 256-byte linear row stride exactly (64 px/row).
+  constexpr std::uint32_t k_tex_red = 0x00760000U;
+  constexpr std::uint32_t k_tex_blue = 0x00770000U;
+  std::fill_n(reinterpret_cast<std::uint32_t*>(mem.TranslatePhysical(k_tex_red)), 64U * 64U,
+              0xFF0000FFU);  // R=255, G=0, B=0, A=255
+  std::fill_n(reinterpret_cast<std::uint32_t*>(mem.TranslatePhysical(k_tex_blue)), 64U * 64U,
+              0xFFFF0000U);  // R=0, G=0, B=255, A=255
+  mem.dirty_tracker().MarkRangeDirty(k_tex_red, 64U * 64U * 4U);
+  mem.dirty_tracker().MarkRangeDirty(k_tex_blue, 64U * 64U * 4U);
+
+  const TextureFetchConstant tfc_red =
+      MakeTexFetch2D(k_tex_red, 64U, 64U, TextureFormat::k_8_8_8_8, Endian::kNone, false, 0x688U);
+  const TextureFetchConstant tfc_blue =
+      MakeTexFetch2D(k_tex_blue, 64U, 64U, TextureFormat::k_8_8_8_8, Endian::kNone, false, 0x688U);
+  // Left half = red texture, right half = blue texture (2 back-to-back draws & uploads).
+  constexpr std::uint32_t k_vb_lr = 0x00780000U;
+  const std::array<VertexPosColor4, 12U> lr_quads = {{
+      {-1.0F, 1.0F, 0.5F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F},
+      {0.0F, 1.0F, 0.5F, 1.0F, 1.0F, 0.0F, 0.0F, 1.0F},
+      {-1.0F, -1.0F, 0.5F, 1.0F, 0.0F, 1.0F, 0.0F, 1.0F},
+      {0.0F, 1.0F, 0.5F, 1.0F, 1.0F, 0.0F, 0.0F, 1.0F},
+      {0.0F, -1.0F, 0.5F, 1.0F, 1.0F, 1.0F, 0.0F, 1.0F},
+      {-1.0F, -1.0F, 0.5F, 1.0F, 0.0F, 1.0F, 0.0F, 1.0F},
+      {0.0F, 1.0F, 0.5F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F},
+      {1.0F, 1.0F, 0.5F, 1.0F, 1.0F, 0.0F, 0.0F, 1.0F},
+      {0.0F, -1.0F, 0.5F, 1.0F, 0.0F, 1.0F, 0.0F, 1.0F},
+      {1.0F, 1.0F, 0.5F, 1.0F, 1.0F, 0.0F, 0.0F, 1.0F},
+      {1.0F, -1.0F, 0.5F, 1.0F, 1.0F, 1.0F, 0.0F, 1.0F},
+      {0.0F, -1.0F, 0.5F, 1.0F, 0.0F, 1.0F, 0.0F, 1.0F},
+  }};
+  WriteBeVertices(mem, k_vb_lr, lr_quads);
+  ConfigureVfc(regs, 0U, k_vb_lr, static_cast<std::uint32_t>(lr_quads.size() * 8U), Endian::k8in32);
+  regs.SetTextureFetchConstant(1U, tfc_red);
+  gpu.OnDraw(DrawCallInfo{.primitive_type = PrimitiveType::kTriangleList,
+                          .index_source = IndexSource::kAutoIndex,
+                          .index_count = 6U,
+                          .base_vertex = 0});
+  regs.SetTextureFetchConstant(1U, tfc_blue);
+  gpu.OnDraw(DrawCallInfo{.primitive_type = PrimitiveType::kTriangleList,
+                          .index_source = IndexSource::kAutoIndex,
+                          .index_count = 6U,
+                          .base_vertex = 6});
+  gpu.OnResolve(bloom_out);
+  (void)gpu.SwapSurface(swap_bloom);
+  REQUIRE(gpu.ReadbackLastFrameRGBA8(&rgba));
+  const auto p_left = SampleRgba8(rgba, k_w, 16U, 32U);
+  const auto p_right = SampleRgba8(rgba, k_w, 48U, 32U);
+  CHECK(p_left[0] >= 240U);
+  CHECK(p_left[2] <= 15U);
+  CHECK(p_right[0] <= 15U);
+  CHECK(p_right[2] >= 240U);
+
   gpu.Shutdown();
 }
 

@@ -134,4 +134,10 @@ struct HostTierDefaults {
 std::size_t ApplyHostTierDefaults(xello::base::CVarRegistry& registry,
                                   const HostTierDefaults& defaults);
 
+// Loads factory default TOML (e.g. config/default.config.toml) strictly at CVarSource::kDefault
+// without elevating untouched keys to kGlobalToml, so ApplyHostTierDefaults() still applies to
+// unedited keys while explicit user configs (kGlobalToml+), profiles, Env, and CLI always win.
+xello::base::TomlLoadResult LoadFactoryDefaultsToml(xello::base::CVarRegistry& registry,
+                                                    const std::filesystem::path& path);
+
 }  // namespace xello::runtime

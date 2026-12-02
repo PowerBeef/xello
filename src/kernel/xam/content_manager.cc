@@ -695,6 +695,10 @@ std::uint32_t ContentManager::CreateContent(std::uint32_t user_index, std::uint6
   if (norm_root.empty() || clean_file.empty()) {
     return x_error_invalid_parameter;
   }
+  if (info.device_id != storage_device_id_any && info.device_id != storage_device_id_hdd &&
+      info.device_id != storage_device_id_mu) {
+    return x_error_device_not_connected;
+  }
 
   const std::uint32_t action = flags & content_flag_action_mask;
   const std::string symlink_name = norm_root + ":";
@@ -877,6 +881,28 @@ std::uint32_t ContentManager::CloseContent(std::string_view root_name) {
     }
     closed = std::move(it->second);
     open_packages_.erase(it);
+  }
+
+  // Commit any still-open atomic XFiles and fsync the save directory before unmounting so saves
+  // remain crash-safe even when titles close a package without an explicit XamContentFlush.
+  if (!closed.read_only) {
+    if (kernel_state_ != nullptr && vfs_ != nullptr) {
+      const std::shared_ptr<vfs::VfsDevice> pkg_dev =
+          vfs_->FindDeviceShared(closed.device_mount_path);
+      if (pkg_dev != nullptr) {
+        const std::vector<ObjectRef<XFile>> open_files =
+            kernel_state_->object_table().GetObjectsByType<XFile>();
+        for (const ObjectRef<XFile>& xf : open_files) {
+          if (xf && xf->is_open() && xf->entry() != nullptr &&
+              xf->entry()->device() == pkg_dev.get()) {
+            (void)xf->CommitAtomic();
+          }
+        }
+      }
+    }
+    if (!closed.info.host_path.empty()) {
+      (void)vfs::FsyncHostDirectory(closed.info.host_path);
+    }
   }
 
   if (vfs_ != nullptr) {
@@ -1151,11 +1177,12 @@ std::vector<ContentPackageInfo> ContentManager::ListContent(std::uint64_t user_x
 
   // 1. Enumerate local save/content directories under content_root_.
   if (!content_root_.empty()) {
-    const std::filesystem::path type_dir =
-        content_root_ / FormatHex64(user_xuid) / FormatHex32(title_id) /
-        FormatHex32((content_type != 0U) ? content_type : content_type_saved_game);
-    std::error_code ec;
-    if (std::filesystem::is_directory(type_dir, ec)) {
+    const auto scan_type_dir = [&](const std::filesystem::path& type_dir,
+                                   std::uint32_t dir_content_type) {
+      std::error_code ec;
+      if (!std::filesystem::is_directory(type_dir, ec)) {
+        return;
+      }
       for (const auto& entry : std::filesystem::directory_iterator(type_dir, ec)) {
         if (ec) {
           break;
@@ -1165,7 +1192,7 @@ std::vector<ContentPackageInfo> ContentManager::ListContent(std::uint64_t user_x
         }
         ContentPackageInfo pkg{};
         pkg.device_id = storage_device_id_hdd;
-        pkg.content_type = (content_type != 0U) ? content_type : content_type_saved_game;
+        pkg.content_type = dir_content_type;
         pkg.title_id = title_id;
         pkg.file_name = entry.path().filename().string();
         pkg.display_name = pkg.file_name;
@@ -1175,6 +1202,47 @@ std::vector<ContentPackageInfo> ContentManager::ListContent(std::uint64_t user_x
         (void)ReadMetadataSidecarLocked(user_xuid, title_id, pkg.content_type, pkg.file_name,
                                         &pkg.display_name, &pkg.creator_xuid);
         results.push_back(std::move(pkg));
+      }
+    };
+
+    const std::filesystem::path title_dir =
+        content_root_ / FormatHex64(user_xuid) / FormatHex32(title_id);
+    if (content_type != 0U) {
+      scan_type_dir(title_dir / FormatHex32(content_type), content_type);
+    } else {
+      // content_type == 0U is a wildcard: scan every valid 8-hex-digit type subdir under title_dir.
+      std::error_code ec;
+      if (std::filesystem::is_directory(title_dir, ec)) {
+        for (const auto& type_entry : std::filesystem::directory_iterator(title_dir, ec)) {
+          if (ec) {
+            break;
+          }
+          if (!type_entry.is_directory(ec)) {
+            continue;
+          }
+          const std::string name = type_entry.path().filename().string();
+          if (name.size() != 8U) {
+            continue;
+          }
+          std::uint32_t parsed_type = 0U;
+          bool valid_hex = true;
+          for (const char ch : name) {
+            parsed_type <<= 4U;
+            if (ch >= '0' && ch <= '9') {
+              parsed_type |= static_cast<std::uint32_t>(ch - '0');
+            } else if (ch >= 'A' && ch <= 'F') {
+              parsed_type |= static_cast<std::uint32_t>(ch - 'A' + 10);
+            } else if (ch >= 'a' && ch <= 'f') {
+              parsed_type |= static_cast<std::uint32_t>(ch - 'a' + 10);
+            } else {
+              valid_hex = false;
+              break;
+            }
+          }
+          if (valid_hex && parsed_type != 0U) {
+            scan_type_dir(type_entry.path(), parsed_type);
+          }
+        }
       }
     }
   }

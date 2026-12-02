@@ -574,4 +574,108 @@ std::size_t ApplyHostTierDefaults(xello::base::CVarRegistry& registry,
   return applied;
 }
 
+xello::base::TomlLoadResult LoadFactoryDefaultsToml(xello::base::CVarRegistry& registry,
+                                                    const std::filesystem::path& path) {
+  xello::base::TomlLoadResult result{};
+  std::ifstream file(path, std::ios::in | std::ios::binary);
+  if (!file.is_open()) {
+    result.ok = false;
+    result.error_message = "Failed to open factory defaults TOML file: " + path.string();
+    return result;
+  }
+  std::ostringstream buffer;
+  buffer << file.rdbuf();
+
+  toml::table root;
+  try {
+    root = toml::parse(buffer.str());
+  } catch (const toml::parse_error& err) {
+    result.ok = false;
+    result.error_message = std::string(err.description());
+    return result;
+  }
+
+  std::vector<std::pair<std::string, xello::base::CVarValue>> flattened;
+  const auto flatten = [&](auto& self, const toml::table& tbl, const std::string& prefix) -> void {
+    for (const auto& [key, node] : tbl) {
+      const std::string norm = NormalizeCVarKey(key.str());
+      std::string full;
+      if (prefix.empty()) {
+        full = norm;
+      } else {
+        full.reserve(prefix.size() + 1U + norm.size());
+        full.append(prefix);
+        full.push_back('.');
+        full.append(norm);
+      }
+      if (const auto* sub = node.as_table()) {
+        self(self, *sub, full);
+      } else if (const auto* bval = node.as_boolean()) {
+        flattened.emplace_back(full, xello::base::CVarValue{bval->get()});
+      } else if (const auto* ival = node.as_integer()) {
+        flattened.emplace_back(full,
+                               xello::base::CVarValue{static_cast<std::int64_t>(ival->get())});
+      } else if (const auto* dval = node.as_floating_point()) {
+        flattened.emplace_back(full, xello::base::CVarValue{dval->get()});
+      } else if (const auto* sval = node.as_string()) {
+        flattened.emplace_back(full, xello::base::CVarValue{sval->get()});
+      }
+    }
+  };
+  flatten(flatten, root, {});
+  result.entries_loaded = flattened.size();
+
+  for (const auto& [full_key, raw_val] : flattened) {
+    const auto snap = registry.Find(full_key);
+    if (!snap.has_value()) {
+      ++result.pending_count;
+      continue;
+    }
+    if (snap->source != xello::base::CVarSource::kDefault) {
+      continue;
+    }
+    bool applied = false;
+    switch (snap->type) {
+      case xello::base::CVarType::kBool:
+        if (const auto* bval = std::get_if<bool>(&raw_val)) {
+          applied = registry.Set<bool>(full_key, *bval, xello::base::CVarSource::kDefault);
+        }
+        break;
+      case xello::base::CVarType::kInt64:
+        if (const auto* ival = std::get_if<std::int64_t>(&raw_val)) {
+          applied = registry.Set<std::int64_t>(full_key, *ival, xello::base::CVarSource::kDefault);
+        }
+        break;
+      case xello::base::CVarType::kUint64:
+        if (const auto* uval = std::get_if<std::uint64_t>(&raw_val)) {
+          applied = registry.Set<std::uint64_t>(full_key, *uval, xello::base::CVarSource::kDefault);
+        } else if (const auto* ival = std::get_if<std::int64_t>(&raw_val);
+                   ival != nullptr && *ival >= 0) {
+          applied = registry.Set<std::uint64_t>(full_key, static_cast<std::uint64_t>(*ival),
+                                                xello::base::CVarSource::kDefault);
+        }
+        break;
+      case xello::base::CVarType::kDouble:
+        if (const auto* dval = std::get_if<double>(&raw_val)) {
+          applied = registry.Set<double>(full_key, *dval, xello::base::CVarSource::kDefault);
+        } else if (const auto* ival = std::get_if<std::int64_t>(&raw_val)) {
+          applied = registry.Set<double>(full_key, static_cast<double>(*ival),
+                                         xello::base::CVarSource::kDefault);
+        }
+        break;
+      case xello::base::CVarType::kString:
+        if (const auto* sval = std::get_if<std::string>(&raw_val)) {
+          applied = registry.Set<std::string>(full_key, *sval, xello::base::CVarSource::kDefault);
+        }
+        break;
+    }
+    if (applied) {
+      ++result.applied_count;
+    }
+  }
+
+  result.ok = true;
+  return result;
+}
+
 }  // namespace xello::runtime

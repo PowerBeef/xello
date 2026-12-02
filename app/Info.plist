@@ -26,8 +26,14 @@
     <string>27.0</string>
     <key>LSSupportsGameMode</key>
     <true/>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_xello-syslink._udp</string>
+    </array>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Xello uses the local network and Bonjour to discover and connect with nearby Xbox 360 System Link players on your LAN.</string>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
 </dict>

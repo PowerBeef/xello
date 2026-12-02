@@ -320,6 +320,48 @@ PageAccess VirtualHeap::QueryProtect(std::uint32_t guest_address) const {
   return shadow_table_->LoadAddress(guest_address).Access();
 }
 
+bool VirtualHeap::IsZeroPageProtected() const noexcept {
+  std::scoped_lock lock(mutex_);
+  return protect_zero_;
+}
+
+void VirtualHeap::SetProtectZero(bool enabled) noexcept {
+  if (heap_base_ != 0U || total_pages_ == 0U || shadow_table_ == nullptr ||
+      virtual_membase_ == nullptr) {
+    return;
+  }
+  std::scoped_lock lock(mutex_);
+  const bool was_protected = protect_zero_;
+  protect_zero_ = enabled;
+
+  ShadowPageEntry zero_entry{};
+  zero_entry.SetAllocated(true);
+  if (protect_zero_) {
+    zero_entry.SetGuard(true);
+    zero_entry.SetAccess(PageAccess::kNoAccess);
+  } else {
+    zero_entry.SetGuard(false);
+    zero_entry.SetAccess(PageAccess::kReadWrite);
+  }
+
+  const std::uint32_t sub_pages = page_size_ >> guest_page_shift_4k;
+  shadow_table_->SetRange(0U, sub_pages, zero_entry);
+  SyncHostProtectionRangeLocked(0U, page_size_);
+  if (was_protected && !protect_zero_) {
+    std::memset(virtual_membase_, 0, page_size_);
+  }
+}
+
+void VirtualHeap::SetScribbleHeap(bool enabled) noexcept {
+  std::scoped_lock lock(mutex_);
+  scribble_heap_ = enabled;
+}
+
+bool VirtualHeap::IsScribbleHeapEnabled() const noexcept {
+  std::scoped_lock lock(mutex_);
+  return scribble_heap_;
+}
+
 bool VirtualHeap::IsRangeFreeLocked(std::uint32_t first_page,
                                     std::uint32_t page_count) const noexcept {
   if (page_count == 0U || first_page > total_pages_ || page_count > (total_pages_ - first_page)) {
@@ -772,6 +814,16 @@ PageAccess PhysicalHeap::QueryProtect(std::uint32_t guest_address) const {
     return PageAccess::kNoAccess;
   }
   return shadow_table_->LoadAddress(guest_address).Access();
+}
+
+void PhysicalHeap::SetScribbleHeap(bool enabled) noexcept {
+  std::scoped_lock lock(mutex_);
+  scribble_heap_ = enabled;
+}
+
+bool PhysicalHeap::IsScribbleHeapEnabled() const noexcept {
+  std::scoped_lock lock(mutex_);
+  return scribble_heap_;
 }
 
 bool PhysicalHeap::IsRangeFreeLocked(std::uint32_t first_page,

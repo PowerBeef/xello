@@ -8,6 +8,7 @@
 #include "xello/cpu/ppc/ppc_context.h"
 #include "xello/memory/memory.h"
 
+#include <array>
 #include <atomic>
 #include <csetjmp>
 #include <csignal>
@@ -101,12 +102,57 @@ struct A64GuestFrameUnwindResult {
 [[nodiscard]] A64GuestFrameUnwindResult ComputeGuestUnwindState(
     const A64GuestUnwindRequest& request);
 
-// Async-signal-safe MMIO 32-bit read/write dispatchers invoked during CPU-OPT-6 fastmem trap
-// recovery when MAP_JIT guest code (Tier-1 JIT or Tier-2 .xlaot) faults inside
-// [virtual_membase + 0x7F000000, +16 MiB).
+// MMIO 32-bit read/write dispatchers invoked in normal thread context via FastmemMmioTrampoline
+// when MAP_JIT guest code (Tier-1 JIT or Tier-2 .xlaot) faults touching
+// [virtual_membase + 0x7F000000, +16 MiB) (CPU-OPT-6 / S6-CPU-04).
 using FastmemMmioRead32Fn = std::uint32_t (*)(void* backend, std::uint32_t guest_addr) noexcept;
 using FastmemMmioWrite32Fn = void (*)(void* backend, std::uint32_t guest_addr,
                                       std::uint32_t host_value) noexcept;
+
+enum class FastmemMmioOpKind : std::uint8_t {
+  kNone = 0U,
+  kGprLoadUnsigned = 1U,    // LDRB / LDRH / LDR Wt / LDR Xt
+  kGprLoadSigned64 = 2U,    // LDRSB Xt / LDRSH Xt / LDRSW Xt
+  kGprLoadSigned32 = 3U,    // LDRSB Wt / LDRSH Wt
+  kGprStore = 4U,           // STRB / STRH / STR Wt / STR Xt
+  kSimdLoad = 5U,           // LDR Bt / Ht / St / Dt / Qt
+  kSimdStore = 6U,          // STR Bt / Ht / St / Dt / Qt
+  kGprPairLoad = 7U,        // LDP Wt / Xt
+  kGprPairLoadSigned = 8U,  // LDPSW Xt
+  kGprPairStore = 9U,       // STP Wt / Xt (incl. STP XZR, XZR for dcbz fallback)
+  kSimdPairLoad = 10U,      // LDP St / Dt / Qt
+  kSimdPairStore = 11U,     // STP St / Dt / Qt
+  kDcZva = 12U,             // DC ZVA, Xt (dcbz128)
+};
+
+// Lock-free per-thread register + instruction snapshot populated inside SignalHandler and consumed
+// in normal thread context by the MAP_JIT FastmemMmioTrampoline ([S6-CPU-04]).
+struct alignas(16) FastmemMmioTrapContext {
+  std::array<std::uint64_t, 32> gpr{};                    // x0..x30 (x18 untouched, [31] pad)
+  alignas(16) std::array<std::uint8_t, 32U * 16U> vec{};  // q0..q31 (512 bytes)
+  std::uint64_t resume_pc = 0ULL;
+  std::uint64_t cpsr_nzcv = 0ULL;
+  std::uint64_t saved_fpcr = 0ULL;
+  std::uint64_t saved_fpsr = 0ULL;
+  std::uint64_t writeback_val = 0ULL;
+  std::uint32_t guest_ea = 0U;
+  std::uint32_t byte_width = 0U;  // Per-element width (or DC ZVA block bytes)
+  FastmemMmioOpKind op = FastmemMmioOpKind::kNone;
+  std::uint8_t rt = 0U;
+  std::uint8_t rt2 = 0U;
+  std::uint8_t wb_rn = 0xFFU;  // 0..30 if GPR writeback active, 0xFF otherwise
+  std::uint8_t jump_reg = 0U;  // 0 = x30 (JIT/AOT frames), 1 = x16, 2 = x17 (raw stubs)
+  std::uint8_t active = 0U;
+  std::array<std::uint8_t, 2> pad{};
+};
+
+static_assert(offsetof(FastmemMmioTrapContext, gpr) == 0U);
+static_assert(offsetof(FastmemMmioTrapContext, vec) == 256U);
+static_assert(offsetof(FastmemMmioTrapContext, resume_pc) == 768U);
+static_assert(offsetof(FastmemMmioTrapContext, cpsr_nzcv) == 776U);
+static_assert(offsetof(FastmemMmioTrapContext, saved_fpcr) == 784U);
+static_assert(offsetof(FastmemMmioTrapContext, saved_fpsr) == 792U);
+static_assert(offsetof(FastmemMmioTrapContext, jump_reg) == 820U);
 
 // Per-thread active guest execution context inspected by the POSIX/Mach signal handler and
 // cooperative HLE termination unwinders (`[CPU-NEW-02]`, `[KRN-NEW-02]`).
@@ -122,6 +168,7 @@ struct ActiveGuestThreadState {
   std::atomic<bool> termination_requested{false};
   bool unwinding_for_termination = false;
   GuestFaultRecord last_fault{};
+  FastmemMmioTrapContext fastmem_mmio_trap{};
 
   ActiveGuestThreadState() noexcept = default;
 
@@ -136,7 +183,8 @@ struct ActiveGuestThreadState {
         mmio_write32_fn(other.mmio_write32_fn),
         termination_requested(other.termination_requested.load(std::memory_order_acquire)),
         unwinding_for_termination(other.unwinding_for_termination),
-        last_fault(other.last_fault) {}
+        last_fault(other.last_fault),
+        fastmem_mmio_trap(other.fastmem_mmio_trap) {}
 
   ActiveGuestThreadState& operator=(const ActiveGuestThreadState& other) noexcept {
     if (this != &other) {
@@ -152,6 +200,7 @@ struct ActiveGuestThreadState {
                                   std::memory_order_release);
       unwinding_for_termination = other.unwinding_for_termination;
       last_fault = other.last_fault;
+      fastmem_mmio_trap = other.fastmem_mmio_trap;
     }
     return *this;
   }

@@ -425,6 +425,15 @@ AluInstruction DecodeAlu(const RawInstructionSlot& slot) noexcept {
   const std::array<bool, 3U> src_active = AluActiveSourceMask(alu);
   bool has_c0 = false;
   std::uint32_t c0_reg = 0U;
+  // S6-GPU-04: Xenos scalar-const ops targeting port c0 (addsc0/subsc0/mulsc0/etc.) always own
+  // constant read port c0 at operand slot i == 2 (regardless of src3_sel, which is bit 1 of the
+  // scalar temp GPR). Pre-scan slot 2 so vector constant operands at i == 0..1 with a distinct
+  // register index route to port c1 (`const_1_rel_abs`).
+  if (src_active[2] && alu.has_scalar_op() && IsAluScalarConstOp(alu.scalar_opc) &&
+      !AluScalarConstUsesSlot1(alu.scalar_opc)) {
+    has_c0 = true;
+    c0_reg = raw_regs[2];
+  }
   for (std::uint32_t i = 0U; i < 3U; ++i) {
     alu.src_is_const[i] = is_const[i];
     if (is_const[i]) {
@@ -506,6 +515,15 @@ RawInstructionSlot EncodeAlu(const AluInstruction& alu) noexcept {
   bool c1_rel_abs = alu.const_1_rel_abs;
   bool has_c0 = false;
   std::uint32_t c0_reg = 0U;
+  // Mirror DecodeAlu c0 reservation for scalar-const ops targeting port c0 (mulsc0/addsc0/subsc0).
+  if (src_active[2] && alu.has_scalar_op() && IsAluScalarConstOp(alu.scalar_opc) &&
+      !AluScalarConstUsesSlot1(alu.scalar_opc)) {
+    has_c0 = true;
+    c0_reg = alu.src_is_const[2]
+                 ? static_cast<std::uint32_t>(alu.src_reg[2])
+                 : (static_cast<std::uint32_t>(alu.src_reg[2] & 0x3FU) |
+                    (alu.src_rel_addr[2] ? (1U << 6U) : 0U) | (alu.src_abs[2] ? (1U << 7U) : 0U));
+  }
   std::array<std::uint32_t, 3U> raw_regs = {0U, 0U, 0U};
   for (std::uint32_t i = 0U; i < 3U; ++i) {
     if (alu.src_is_const[i]) {

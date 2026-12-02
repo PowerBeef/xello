@@ -33,6 +33,10 @@ struct AotCompileOptions {
   bool devirtualize_direct_calls = true;
   // Emit hardware BRK trap instruction instead of runtime trap handler helper.
   bool use_hardware_trap_instruction = false;
+  // Elide inline 0x7F MMIO branches and 656 B helper_save_area_ using VM_PROT_NONE fastmem traps.
+  // Enabled automatically by AotCacheManager::Initialize when the fastmem guard & exception handler
+  // are active (matching A64EmitEnv::fastmem_mmio_enabled's safe default of false).
+  bool fastmem_mmio_enabled = false;
   // Validate HIR after Tier-2 passes (diagnostic / test check).
   bool validate_hir = false;
   // Guest code window for indirection-table bounds checks emitted on indirect calls.
@@ -75,6 +79,9 @@ struct AotContextSummary {
   bool ctr_write = true;
   bool xer_read = true;
   bool xer_write = true;
+  // True if this function (or any callee) may return with dynamic_blr_target_pc != 0
+  // (e.g. longjmp, mtlr Target; blr, or unanalyzed callee).
+  bool may_dynamic_blr = true;
 
   // Host NEON registers (v0..v31) potentially modified during execution of this callee:
   //   - host_q_clobber_mask: full 128-bit Q0..Q31 clobber mask

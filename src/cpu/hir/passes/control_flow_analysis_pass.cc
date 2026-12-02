@@ -40,6 +40,8 @@ bool ControlFlowAnalysisPass::Run(HIRModule& module, const CompilerOptions& /*op
   for (HIRBlock* b = module.EntryBlock(); b != nullptr; b = b->next) {
     b->reachable = false;
     b->rpo_index = n;
+    b->dom_tin = 0U;
+    b->dom_tout = 0U;
     b->idom = nullptr;
     b->is_loop_header = false;
     blocks.PushBack(b);
@@ -67,8 +69,9 @@ bool ControlFlowAnalysisPass::Run(HIRModule& module, const CompilerOptions& /*op
                                          : EdgeFlags::kConditionalFalse;
         (void)module.AddEdge(b, term->src2.label->block, taken_flag);
       }
-    } else if (term != nullptr && (term->opcode == Opcode::kReturn ||
-                                   term->opcode == Opcode::kTrap || IsNoReturnCall(term))) {
+    } else if (term != nullptr &&
+               (term->opcode == Opcode::kReturn || term->opcode == Opcode::kLocalUnwindDispatch ||
+                term->opcode == Opcode::kTrap || IsNoReturnCall(term))) {
       // Exit block — no outgoing edges.
     } else if (b->next != nullptr) {
       (void)module.AddEdge(b, b->next, EdgeFlags::kFallthrough);
@@ -159,6 +162,47 @@ bool ControlFlowAnalysisPass::Run(HIRModule& module, const CompilerOptions& /*op
     const std::uint32_t b_ord = rpo[i];
     if (idom[b_ord] != k_unassigned) {
       blocks[b_ord]->idom = blocks[idom[b_ord]];
+    }
+  }
+
+  // 4b. Compute O(1) dominator-tree Euler-tour timestamps [dom_tin, dom_tout] via iterative DFS
+  //     (eliminates O(B^2) idom-chain walks on deep linear CFGs like Halo 4's static constructors).
+  if (reachable_count > 0U) {
+    constexpr std::uint32_t k_no_child = 0xFFFFFFFFU;
+    detail::SmallBuffer<std::uint32_t, 64U> first_child;
+    detail::SmallBuffer<std::uint32_t, 64U> next_sibling;
+    first_child.Resize(n, k_no_child);
+    next_sibling.Resize(n, k_no_child);
+
+    for (std::uint32_t i = 1U; i < reachable_count; ++i) {
+      const std::uint32_t b_ord = rpo[i];
+      const std::uint32_t parent = idom[b_ord];
+      if (parent != k_unassigned && parent != b_ord) {
+        next_sibling[b_ord] = first_child[parent];
+        first_child[parent] = b_ord;
+      }
+    }
+
+    struct DomDfsFrame {
+      std::uint32_t node = 0U;
+      std::uint32_t next_child = k_no_child;
+    };
+    detail::SmallBuffer<DomDfsFrame, 64U> dom_stack;
+    dom_stack.Reserve(reachable_count);
+    std::uint32_t timer = 0U;
+    blocks[0U]->dom_tin = ++timer;
+    dom_stack.PushBack(DomDfsFrame{.node = 0U, .next_child = first_child[0U]});
+    while (!dom_stack.Empty()) {
+      auto& frame = dom_stack.Back();
+      if (frame.next_child != k_no_child) {
+        const std::uint32_t child = frame.next_child;
+        frame.next_child = next_sibling[child];
+        blocks[child]->dom_tin = ++timer;
+        dom_stack.PushBack(DomDfsFrame{.node = child, .next_child = first_child[child]});
+      } else {
+        blocks[frame.node]->dom_tout = timer;
+        dom_stack.PopBack();
+      }
     }
   }
 

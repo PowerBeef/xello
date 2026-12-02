@@ -816,6 +816,16 @@ void HIRBuilder::Return() {
   EndCurrentBlock();
 }
 
+void HIRBuilder::LocalUnwindTarget(std::uint32_t return_pc) {
+  HIRInstr* instr = Emit(Opcode::kLocalUnwindTarget);
+  instr->src1.offset = return_pc;
+}
+
+void HIRBuilder::LocalUnwindDispatch() {
+  (void)Emit(Opcode::kLocalUnwindDispatch);
+  EndCurrentBlock();
+}
+
 void HIRBuilder::Trap(std::uint32_t trap_code) {
   HIRInstr* instr = Emit(Opcode::kTrap);
   instr->src1.imm_u64 = trap_code;

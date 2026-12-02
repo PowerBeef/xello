@@ -43,9 +43,9 @@ struct AllowlistWriteInstructionContext {
   std::uint32_t word = 0U;
 };
 
-struct AllowlistInvokeContext {
-  JitCodeWriter::RawWriteCallback callback = nullptr;
-  void* ctx = nullptr;
+struct AllowlistWriteSpansContext {
+  const JitCodeWriter::WriteSpan* spans = nullptr;
+  std::size_t count = 0U;
 };
 
 struct ScopedAllowlistFlag {
@@ -73,16 +73,28 @@ int AllowlistWriteInstructionCallback(void* raw_ctx) {
   return 0;
 }
 
-int AllowlistInvokeCallback(void* raw_ctx) {
-  const auto* ctx = static_cast<const AllowlistInvokeContext*>(raw_ctx);
-  if (ctx == nullptr || ctx->callback == nullptr) {
+// [S6-CPU-06]: Concrete span-array memcpy allowlist callback — strictly copies pre-validated
+// `(dst, src, bytes)` buffers with ZERO arbitrary function-pointer invocation!
+int AllowlistWriteSpansCallback(void* raw_ctx) {
+  const auto* ctx = static_cast<const AllowlistWriteSpansContext*>(raw_ctx);
+  if (ctx == nullptr || (ctx->count > 0U && ctx->spans == nullptr)) {
     return -1;
   }
-  return ctx->callback(ctx->ctx);
+  for (std::size_t i = 0U; i < ctx->count; ++i) {
+    const JitCodeWriter::WriteSpan& span = ctx->spans[i];
+    if (span.bytes == 0U) {
+      continue;
+    }
+    if (span.dst == nullptr || span.src == nullptr) {
+      return -1;
+    }
+    std::memcpy(span.dst, span.src, span.bytes);
+  }
+  return 0;
 }
 
 PTHREAD_JIT_WRITE_ALLOW_CALLBACKS_NP(AllowlistWriteBytesCallback, AllowlistWriteInstructionCallback,
-                                     AllowlistInvokeCallback);
+                                     AllowlistWriteSpansCallback);
 
 #endif  // defined(XELLO_USE_JIT_WRITE_ALLOWLIST)
 
@@ -227,6 +239,85 @@ bool JitCodeWriter::WriteBytes(void* dst, const void* src, std::size_t bytes,
 #endif
 }
 
+bool JitCodeWriter::WriteSpans(std::span<const WriteSpan> spans, bool flush_icache,
+                               void* flush_start, std::size_t flush_bytes) noexcept {
+  if (spans.empty()) {
+    return true;
+  }
+  bool has_non_empty = false;
+  for (const WriteSpan& span : spans) {
+    if (span.bytes == 0U) {
+      continue;
+    }
+    if (span.dst == nullptr || span.src == nullptr) {
+      return false;
+    }
+    has_non_empty = true;
+  }
+  if (!has_non_empty) {
+    return true;
+  }
+
+#if defined(XELLO_USE_JIT_WRITE_ALLOWLIST)
+  if (IsSupported() && !tls_in_allowlist_callback) {
+    AllowlistWriteSpansContext ctx{.spans = spans.data(), .count = spans.size()};
+    int rc = -1;
+    {
+      ScopedAllowlistFlag guard;
+      rc = ::pthread_jit_write_with_callback_np(&AllowlistWriteSpansCallback, &ctx);
+    }
+    g_wx_toggle_count.fetch_add(1ULL, std::memory_order_relaxed);
+    if (rc != 0) {
+      return false;
+    }
+  } else {
+    for (const WriteSpan& span : spans) {
+      if (span.bytes > 0U) {
+        std::memcpy(span.dst, span.src, span.bytes);
+      }
+    }
+  }
+  if (flush_icache) {
+    auto flush_one = [](void* start, std::size_t len) noexcept {
+      if (tls_jit_write_depth > 0U) {
+        QueueOrMergeFlushRange(start, len);
+      } else {
+        FlushICache(start, len);
+      }
+    };
+    if (flush_start != nullptr && flush_bytes > 0U) {
+      flush_one(flush_start, flush_bytes);
+    } else {
+      for (const WriteSpan& span : spans) {
+        if (span.bytes > 0U) {
+          flush_one(span.dst, span.bytes);
+        }
+      }
+    }
+  }
+  return true;
+#else
+  ScopedWriteSession session;
+  for (const WriteSpan& span : spans) {
+    if (span.bytes > 0U) {
+      std::memcpy(span.dst, span.src, span.bytes);
+    }
+  }
+  if (flush_icache) {
+    if (flush_start != nullptr && flush_bytes > 0U) {
+      session.RegisterFlushRange(flush_start, flush_bytes);
+    } else {
+      for (const WriteSpan& span : spans) {
+        if (span.bytes > 0U) {
+          session.RegisterFlushRange(span.dst, span.bytes);
+        }
+      }
+    }
+  }
+  return true;
+#endif
+}
+
 bool JitCodeWriter::WriteInstruction(std::uint32_t* dst, std::uint32_t word,
                                      bool flush_icache) noexcept {
   if (dst == nullptr) {
@@ -271,25 +362,12 @@ int JitCodeWriter::WriteWithRawCallback(RawWriteCallback callback, void* ctx, vo
     return -1;
   }
 #if defined(XELLO_USE_JIT_WRITE_ALLOWLIST)
-  int rc = 0;
-  if (IsSupported() && !tls_in_allowlist_callback) {
-    AllowlistInvokeContext invoke_ctx{.callback = callback, .ctx = ctx};
-    {
-      ScopedAllowlistFlag guard;
-      rc = ::pthread_jit_write_with_callback_np(&AllowlistInvokeCallback, &invoke_ctx);
-    }
-    g_wx_toggle_count.fetch_add(1ULL, std::memory_order_relaxed);
-  } else {
-    rc = callback(ctx);
-  }
-  if (flush_start != nullptr && flush_bytes > 0U) {
-    if (tls_jit_write_depth > 0U) {
-      QueueOrMergeFlushRange(flush_start, flush_bytes);
-    } else {
-      FlushICache(flush_start, flush_bytes);
-    }
-  }
-  return rc;
+  // [S6-CPU-06]: Arbitrary function-pointer callbacks are strictly forbidden under
+  // `XELLO_USE_JIT_WRITE_ALLOWLIST`! Callers must use WriteBytes / WriteInstruction / WriteSpans.
+  (void)ctx;
+  (void)flush_start;
+  (void)flush_bytes;
+  return -1;
 #else
   ScopedWriteSession session;
   const int rc = callback(ctx);

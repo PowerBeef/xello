@@ -187,14 +187,16 @@ bool XObject::IsSignaled() const noexcept {
   return IsSignaledLocked(CurrentWaiterThreadId(), /*entered_wait=*/false, 0U);
 }
 
-std::uint32_t XObject::Wait(std::optional<std::uint64_t> timeout_ns, bool alertable) {
+std::uint32_t XObject::Wait(std::optional<std::uint64_t> timeout_ns, bool alertable,
+                            std::uint8_t wait_mode) {
   XObject* single = this;
   return WaitMultiple(std::span<XObject* const>(&single, 1U), /*wait_all=*/false, timeout_ns,
-                      alertable);
+                      alertable, wait_mode);
 }
 
 std::uint32_t XObject::WaitMultiple(std::span<XObject* const> objects, bool wait_all,
-                                    std::optional<std::uint64_t> timeout_ns, bool alertable) {
+                                    std::optional<std::uint64_t> timeout_ns, bool alertable,
+                                    std::uint8_t wait_mode) {
   if (objects.empty() || objects.size() > max_wait_objects) {
     return x_status_invalid_parameter;
   }
@@ -214,11 +216,12 @@ std::uint32_t XObject::WaitMultiple(std::span<XObject* const> objects, bool wait
 
   WaitCoordinator& coord = objects[0]->wait_coordinator();
   std::unique_lock lock(coord.mutex());
-  return WaitMultipleLocked(lock, coord, objects, wait_all, timeout_ns, alertable);
+  return WaitMultipleLocked(lock, coord, objects, wait_all, timeout_ns, alertable, wait_mode);
 }
 
 std::uint32_t XObject::SignalAndWait(XObject* signal_object, XObject* wait_object,
-                                     std::optional<std::uint64_t> timeout_ns, bool alertable) {
+                                     std::optional<std::uint64_t> timeout_ns, bool alertable,
+                                     std::uint8_t wait_mode) {
   if (signal_object == nullptr || wait_object == nullptr || !wait_object->IsWaitable()) {
     return x_status_invalid_parameter;
   }
@@ -241,7 +244,7 @@ std::uint32_t XObject::SignalAndWait(XObject* signal_object, XObject* wait_objec
       return sig_status;
     }
     return WaitMultipleLocked(lock, wait_coord, wait_span, /*wait_all=*/false, timeout_ns,
-                              alertable, &reg);
+                              alertable, wait_mode, &reg);
   }
 
   std::unique_lock wait_lock(wait_coord.mutex());
@@ -261,15 +264,17 @@ std::uint32_t XObject::SignalAndWait(XObject* signal_object, XObject* wait_objec
     return sig_status;
   }
   return WaitMultipleLocked(wait_lock, wait_coord, wait_span, /*wait_all=*/false, timeout_ns,
-                            alertable, &reg);
+                            alertable, wait_mode, &reg);
 }
 
 std::uint32_t XObject::WaitMultipleLocked(std::unique_lock<std::mutex>& lock,
                                           WaitCoordinator& coord, std::span<XObject* const> objects,
                                           bool wait_all, std::optional<std::uint64_t> timeout_ns,
-                                          bool alertable, WaitRegistration* pre_registered) {
+                                          bool alertable, std::uint8_t wait_mode,
+                                          WaitRegistration* pre_registered) {
   XThread* current_thread = XThread::GetCurrentThread();
   const std::uint32_t waiter_id = CurrentWaiterThreadId();
+  const bool deliver_user_apcs = alertable && (wait_mode != 0U);
 
   const bool has_timeout = timeout_ns.has_value();
   const bool poll_only = has_timeout && (*timeout_ns == 0ULL);
@@ -314,7 +319,7 @@ std::uint32_t XObject::WaitMultipleLocked(std::unique_lock<std::mutex>& lock,
         }
         continue;
       }
-      if (alertable && current_thread->HasDeliverableUserApcsLocked()) {
+      if (deliver_user_apcs && current_thread->HasDeliverableUserApcsLocked()) {
         reg.EndLocked();
         lock.unlock();
         (void)current_thread->DeliverPendingApcs(/*include_user_apcs=*/true);

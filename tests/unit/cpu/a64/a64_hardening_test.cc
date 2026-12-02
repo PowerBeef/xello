@@ -26,6 +26,7 @@
 #include <cstring>
 #include <libkern/OSCacheControl.h>
 #include <limits>
+#include <mutex>
 #include <pthread.h>
 #include <sys/mman.h>
 #include <thread>
@@ -2440,4 +2441,420 @@ TEST_CASE("P2-6: Centralized JitCodeWriter W^X batching, patching, icache flush,
   const std::uint64_t ic_before_direct = JitCodeWriter::ICacheFlushCount();
   JitCodeWriter::FlushICache(code_base, 64U);
   CHECK(JitCodeWriter::ICacheFlushCount() - ic_before_direct == 1ULL);
+
+  // 5. [S6-CPU-06] Concrete multi-span WriteSpans batches disjoint writes with 1 W^X transition!
+  auto* span_fn_a = code_base + 64U;
+  auto* span_fn_b = code_base + 128U;
+  constexpr std::array<std::uint32_t, 2> k_ret_314 = {
+      0xD2800000U | (314U << 5U),
+      0xD65F03C0U,
+  };
+  constexpr std::array<std::uint32_t, 2> k_ret_628 = {
+      0xD2800000U | (628U << 5U),
+      0xD65F03C0U,
+  };
+  const std::array<JitCodeWriter::WriteSpan, 2> spans = {{
+      {.dst = span_fn_a,
+       .src = k_ret_314.data(),
+       .bytes = k_ret_314.size() * sizeof(std::uint32_t)},
+      {.dst = span_fn_b,
+       .src = k_ret_628.data(),
+       .bytes = k_ret_628.size() * sizeof(std::uint32_t)},
+  }};
+  const std::uint64_t wx_before_spans = JitCodeWriter::WxToggleCount();
+  REQUIRE(JitCodeWriter::WriteSpans(spans, /*flush_icache=*/true));
+  CHECK(JitCodeWriter::WxToggleCount() - wx_before_spans == 1ULL);
+  CHECK(reinterpret_cast<RetU64Fn>(span_fn_a)() == 314ULL);
+  CHECK(reinterpret_cast<RetU64Fn>(span_fn_b)() == 628ULL);
+}
+
+TEST_CASE("S6-CPU-03: Tier-1 LSE BE atomic fault rolls back lse_in_flight from Rn (no deadlock)",
+          "[cpu][a64][hardening][sprint7]") {
+  HardeningFixture fx;
+
+  // 1. Speculative initial `ldr` BEFORE `EmitBeginLseInFlight`: faulting on an unmapped guest
+  //    address during BE kAtomicAdd must NEVER leave `granule.lse_in_flight > 0`!
+  {
+    HIRBuilder b;
+    auto* ea = b.LoadContext(static_cast<std::uint32_t>(OffsetOfGpr(3U)), TypeName::kInt32);
+    auto* delta = b.LoadContext(static_cast<std::uint32_t>(OffsetOfGpr(4U)), TypeName::kInt32);
+    auto* old_v = b.AtomicAdd(ea, delta, MemFlags::kBigEndian);
+    b.StoreContext(static_cast<std::uint32_t>(OffsetOfGpr(5U)),
+                   b.ZeroExtend(old_v, TypeName::kInt64));
+    b.Return();
+    b.Finalize();
+    constexpr std::uint32_t k_fn = 0x821E0000U;
+    REQUIRE(fx.backend.CompileHIR(b.Module(), k_fn, "s6_cpu03_be_add").ok);
+
+    constexpr std::uint32_t k_unmapped = 0x00030000U;
+    PPCContext ctx = fx.MakeCtx();
+    ctx.r[3] = k_unmapped;
+    ctx.r[4] = 1ULL;
+    GuestFaultRecord fault{};
+    CHECK_FALSE(fx.backend.ExecuteGuarded(&ctx, k_fn, &fault));
+    CHECK(fault.handled);
+    const auto& granule = fx.backend.reservation_table().GranuleFor(k_unmapped);
+    CHECK(granule.lse_in_flight.load(std::memory_order_acquire) == 0U);
+    // Sibling thread waiting on lse_in_flight must return immediately (0 deadlock!).
+    std::atomic<bool> waiter_done{false};
+    std::thread sibling([&]() {
+      granule.WaitForLseInFlight();
+      waiter_done.store(true, std::memory_order_release);
+    });
+    sibling.join();
+    CHECK(waiter_done.load(std::memory_order_acquire));
+  }
+
+  // 2. Unaligned page-straddling CASAL fault where Rn is in mapped page N (0x..FFC) and
+  //    info->si_addr lands in unmapped page N+1 (0x..000, DIFFERENT 128-byte granule!):
+  //    RollbackFaultingLseInFlight MUST derive the granule from `fault_insn`'s Rn register!
+  {
+    const std::uint32_t mapped_page =
+        fx.mem.AllocateVirtual(0x1000U, 0x1000U, PageAccess::kReadWrite);
+    REQUIRE(mapped_page != 0U);
+    // Ensure the immediately following page is unmapped / NoAccess so [mapped_page+0xFFC, +8)
+    // faults on page N+1 (mapped_page + 0x1000) while Rn points to mapped_page + 0xFFC!
+    const std::uint32_t next_page = mapped_page + 0x1000U;
+    REQUIRE(fx.mem.QueryProtect(next_page) == PageAccess::kNoAccess);
+    const std::uint32_t straddle_ea = mapped_page + 0xFFCU;
+    // Verify Rn's granule stripe != next_page's granule stripe!
+    REQUIRE(ReservationTable::StripeIndex(straddle_ea) != ReservationTable::StripeIndex(next_page));
+
+    HIRBuilder b;
+    auto* ea = b.LoadContext(static_cast<std::uint32_t>(OffsetOfGpr(3U)), TypeName::kInt32);
+    auto* exp = b.LoadContext(static_cast<std::uint32_t>(OffsetOfGpr(4U)), TypeName::kInt64);
+    auto* des = b.LoadContext(static_cast<std::uint32_t>(OffsetOfGpr(5U)), TypeName::kInt64);
+    auto* res = b.AtomicCompareExchange(ea, exp, des, MemFlags::kBigEndian);
+    b.StoreContext(static_cast<std::uint32_t>(OffsetOfGpr(6U)), res);
+    b.Return();
+    b.Finalize();
+    constexpr std::uint32_t k_cas_fn = 0x821E0200U;
+    REQUIRE(fx.backend.CompileHIR(b.Module(), k_cas_fn, "s6_cpu03_straddle_cas64").ok);
+
+    PPCContext ctx = fx.MakeCtx();
+    ctx.r[3] = straddle_ea;
+    ctx.r[4] = 0ULL;
+    ctx.r[5] = 0x123456789ABCDEF0ULL;
+    GuestFaultRecord fault{};
+    CHECK_FALSE(fx.backend.ExecuteGuarded(&ctx, k_cas_fn, &fault));
+    CHECK(fault.handled);
+
+    // Rn's granule (mapped_page + 0xFFC) MUST be rolled back to 0!
+    const auto& rn_granule = fx.backend.reservation_table().GranuleFor(straddle_ea);
+    const auto& next_granule = fx.backend.reservation_table().GranuleFor(next_page);
+    CHECK(rn_granule.lse_in_flight.load(std::memory_order_acquire) == 0U);
+    CHECK(next_granule.lse_in_flight.load(std::memory_order_acquire) == 0U);
+  }
+}
+
+TEST_CASE("S6-CPU-04: FastmemMmioTrampoline runs MMIO in normal thread context, dcbz, & boundaries",
+          "[cpu][a64][hardening][sprint7]") {
+  HardeningFixture fx;
+
+  // 1. Verify MMIO callback runs in NORMAL thread context (not signal stack!): acquires a host
+  //    std::mutex, registers/unregisters another MMIO range, and runs a NESTED guest Execute()
+  //    that ITSELF triggers a fastmem MMIO trap, while preserving NZCV, FPCR, and Q0..Q31!
+  {
+    constexpr std::uint32_t k_outer_mmio = 0x7FC81000U;
+    constexpr std::uint32_t k_inner_mmio = 0x7FC82000U;
+    constexpr std::uint32_t k_nested_guest_fn = 0x821F0000U;
+    constexpr std::uint32_t k_outer_guest_fn = 0x821F0100U;
+
+    // Nested guest function: lwz r3, 0(r3); blr (hits k_inner_mmio via fastmem trampoline!)
+    {
+      HIRBuilder b;
+      auto* ea = b.LoadContext(static_cast<std::uint32_t>(OffsetOfGpr(3U)), TypeName::kInt32);
+      auto* v = b.Load(ea, TypeName::kInt32, MemFlags::kBigEndian);
+      b.StoreContext(static_cast<std::uint32_t>(OffsetOfGpr(3U)),
+                     b.ZeroExtend(v, TypeName::kInt64));
+      b.Return();
+      b.Finalize();
+      REQUIRE(fx.backend.CompileHIR(b.Module(), k_nested_guest_fn, "s6_cpu04_nested").ok);
+    }
+
+    // Outer guest function: reads MMIO while keeping Vec128 & scalar FP live across the fault!
+    {
+      HIRBuilder b;
+      auto* ea = b.LoadContext(static_cast<std::uint32_t>(OffsetOfGpr(3U)), TypeName::kInt32);
+      auto* v_live = b.LoadContext(static_cast<std::uint32_t>(OffsetOfVr(1U)), TypeName::kVec128);
+      auto* v_two = b.LoadContext(static_cast<std::uint32_t>(OffsetOfVr(2U)), TypeName::kVec128);
+      auto* pre_v = b.VecAdd(v_live, v_two, VecLaneType::kFloat32);
+      auto* mmio_val = b.Load(ea, TypeName::kInt32, MemFlags::kBigEndian);
+      auto* post_v = b.VecAdd(pre_v, v_two, VecLaneType::kFloat32);
+      b.StoreContext(static_cast<std::uint32_t>(OffsetOfGpr(4U)),
+                     b.ZeroExtend(mmio_val, TypeName::kInt64));
+      b.StoreContext(static_cast<std::uint32_t>(OffsetOfVr(3U)), post_v);
+      b.Return();
+      b.Finalize();
+      REQUIRE(fx.backend.CompileHIR(b.Module(), k_outer_guest_fn, "s6_cpu04_outer").ok);
+    }
+
+    std::mutex normal_ctx_mutex;
+    bool nested_ran_ok = false;
+    std::uint32_t nested_observed = 0U;
+
+    REQUIRE(fx.mem.mmio_registry().RegisterRange(
+        k_outer_mmio, 0x1000U,
+        [&](std::uint32_t addr) -> std::uint32_t {
+          std::scoped_lock lk(normal_ctx_mutex);
+          // Dynamically register a brand-new MMIO range inside the callback (would deadlock if
+          // MmioRegistry's shared_lock were held or signal-unsafe!).
+          std::uint32_t inner_val = 0xCAFEBABEU;
+          const bool reg_ok = fx.mem.mmio_registry().RegisterRange(
+              k_inner_mmio, 0x1000U, [&](std::uint32_t) -> std::uint32_t { return inner_val; },
+              [&](std::uint32_t, std::uint32_t) {});
+          if (reg_ok) {
+            PPCContext nested_ctx = fx.MakeCtx();
+            nested_ctx.r[3] = k_inner_mmio;
+            nested_ran_ok = fx.backend.Execute(&nested_ctx, k_nested_guest_fn);
+            nested_observed = static_cast<std::uint32_t>(nested_ctx.r[3]);
+            (void)fx.mem.mmio_registry().UnregisterRange(k_inner_mmio);
+          }
+          return (addr == k_outer_mmio) ? 0x13572468U : 0U;
+        },
+        [](std::uint32_t, std::uint32_t) {}));
+
+    PPCContext ctx = fx.MakeCtx();
+    ctx.r[3] = k_outer_mmio;
+    ctx.v[1] = xello::cpu::ppc::Vec128{.f32 = {1.0F, 2.0F, 3.0F, 4.0F}};
+    ctx.v[2] = xello::cpu::ppc::Vec128{.f32 = {10.0F, 20.0F, 30.0F, 40.0F}};
+    REQUIRE(fx.backend.Execute(&ctx, k_outer_guest_fn));
+    CHECK(nested_ran_ok);
+    CHECK(nested_observed == 0xCAFEBABEU);
+    CHECK(ctx.r[4] == 0x13572468ULL);
+    CHECK(ctx.v[3].f32[0] == 21.0F);
+    CHECK(ctx.v[3].f32[3] == 84.0F);
+    fx.mem.mmio_registry().UnregisterRange(k_outer_mmio);
+  }
+
+  // 2. Guest `dcbz` (`kMemsetZero128` -> DC ZVA / STP XZR, XZR) hitting MMIO window cleanly zeroes
+  //    all 32 32-bit MMIO registers (128 bytes) via FastmemMmioTrampoline!
+  {
+    constexpr std::uint32_t k_dcbz_mmio = 0x7FC83000U;
+    std::array<std::uint32_t, 32> regs{};
+    regs.fill(0xDEADBEEFU);
+    REQUIRE(fx.mem.mmio_registry().RegisterRange(
+        k_dcbz_mmio, 0x1000U,
+        [&](std::uint32_t addr) -> std::uint32_t {
+          const std::uint32_t idx = (addr - k_dcbz_mmio) >> 2U;
+          return (idx < regs.size()) ? regs[idx] : 0U;
+        },
+        [&](std::uint32_t addr, std::uint32_t val) {
+          const std::uint32_t idx = (addr - k_dcbz_mmio) >> 2U;
+          if (idx < regs.size()) {
+            regs[idx] = val;
+          }
+        }));
+
+    HIRBuilder b;
+    auto* ea = b.LoadContext(static_cast<std::uint32_t>(OffsetOfGpr(3U)), TypeName::kInt32);
+    b.MemsetZero128(ea);
+    b.Return();
+    b.Finalize();
+    constexpr std::uint32_t k_dcbz_fn = 0x821F0200U;
+    REQUIRE(fx.backend.CompileHIR(b.Module(), k_dcbz_fn, "s6_cpu04_dcbz").ok);
+
+    PPCContext ctx = fx.MakeCtx();
+    ctx.r[3] = k_dcbz_mmio + 0x10U;  // dcbz aligns down to 128-byte granule k_dcbz_mmio!
+    REQUIRE(fx.backend.Execute(&ctx, k_dcbz_fn));
+    for (const std::uint32_t r : regs) {
+      CHECK(r == 0U);
+    }
+    fx.mem.mmio_registry().UnregisterRange(k_dcbz_mmio);
+  }
+
+  // 3. Boundary-straddling 4-byte loads & stores at `0x7EFFFFFE` (RAM + MMIO) and `0x7FFFFFFE`
+  //    (MMIO + RAM) preserve exact big-endian bytes across both sides of the boundary!
+  {
+    // Map the 4 KiB pages immediately before 0x7F000000 and immediately at 0x80000000!
+    REQUIRE(fx.mem.AllocateAt(0x7EFFF000U, 0x1000U, PageAccess::kReadWrite));
+    REQUIRE(fx.mem.AllocateAt(0x80000000U, 0x1000U, PageAccess::kReadWrite));
+
+    std::uint32_t lo_mmio_word = 0x33445566U;  // at 0x7F000000 (bytes: 33 44 55 66)
+    std::uint32_t hi_mmio_word = 0xAABBCCDDU;  // at 0x7FFFFFFC (bytes: AA BB CC DD)
+    REQUIRE(fx.mem.mmio_registry().RegisterRange(
+        0x7F000000U, 0x1000U,
+        [&](std::uint32_t addr) -> std::uint32_t {
+          return (addr == 0x7F000000U) ? lo_mmio_word : 0U;
+        },
+        [&](std::uint32_t addr, std::uint32_t val) {
+          if (addr == 0x7F000000U) {
+            lo_mmio_word = val;
+          }
+        }));
+    REQUIRE(fx.mem.mmio_registry().RegisterRange(
+        0x7FFFF000U, 0x1000U,
+        [&](std::uint32_t addr) -> std::uint32_t {
+          return (addr == 0x7FFFFFFCU) ? hi_mmio_word : 0U;
+        },
+        [&](std::uint32_t addr, std::uint32_t val) {
+          if (addr == 0x7FFFFFFCU) {
+            hi_mmio_word = val;
+          }
+        }));
+
+    fx.mem.Write<std::uint16_t>(0x7EFFFFFEU, 0x1122U);  // RAM bytes at 7EFFFFFE..7EFFFFFF
+    fx.mem.Write<std::uint16_t>(0x80000000U, 0xEEFFU);  // RAM bytes at 80000000..80000001
+
+    HIRBuilder b;
+    auto* ea_r = b.LoadContext(static_cast<std::uint32_t>(OffsetOfGpr(3U)), TypeName::kInt32);
+    auto* ea_w = b.LoadContext(static_cast<std::uint32_t>(OffsetOfGpr(4U)), TypeName::kInt32);
+    auto* wval = b.LoadContext(static_cast<std::uint32_t>(OffsetOfGpr(5U)), TypeName::kInt32);
+    auto* rval = b.Load(ea_r, TypeName::kInt32, MemFlags::kBigEndian);
+    b.Store(ea_w, wval, MemFlags::kBigEndian);
+    b.StoreContext(static_cast<std::uint32_t>(OffsetOfGpr(6U)),
+                   b.ZeroExtend(rval, TypeName::kInt64));
+    b.Return();
+    b.Finalize();
+    constexpr std::uint32_t k_straddle_fn = 0x821F0400U;
+    REQUIRE(fx.backend.CompileHIR(b.Module(), k_straddle_fn, "s6_cpu04_straddle").ok);
+
+    // Test low boundary 0x7EFFFFFE: read [11 22 | 33 44], write [77 88 | 99 AA]
+    PPCContext ctx = fx.MakeCtx();
+    ctx.r[3] = 0x7EFFFFFEU;
+    ctx.r[4] = 0x7EFFFFFEU;
+    ctx.r[5] = 0x778899AAULL;
+    REQUIRE(fx.backend.Execute(&ctx, k_straddle_fn));
+    CHECK(ctx.r[6] == 0x11223344ULL);
+    CHECK(fx.mem.Read<std::uint16_t>(0x7EFFFFFEU) == 0x7788U);
+    CHECK(lo_mmio_word == 0x99AA5566U);
+
+    // Test high boundary 0x7FFFFFFE: read [CC DD | EE FF], write [55 66 | 12 34]
+    ctx = fx.MakeCtx();
+    ctx.r[3] = 0x7FFFFFFEU;
+    ctx.r[4] = 0x7FFFFFFEU;
+    ctx.r[5] = 0x55661234ULL;
+    REQUIRE(fx.backend.Execute(&ctx, k_straddle_fn));
+    CHECK(ctx.r[6] == 0xCCDDEEFFULL);
+    CHECK(hi_mmio_word == 0xAABB5566U);
+    CHECK(fx.mem.Read<std::uint16_t>(0x80000000U) == 0x1234U);
+
+    fx.mem.mmio_registry().UnregisterRange(0x7F000000U);
+    fx.mem.mmio_registry().UnregisterRange(0x7FFFF000U);
+  }
+}
+
+TEST_CASE("S6-CPU-06: PPC fnmadds/fnmsubs directed rounding & fcmpu with FPSCR.NI=1 subnormals",
+          "[cpu][a64][ppc][hardening][sprint7]") {
+  HardeningFixture fx;
+  const std::uint32_t ram = fx.mem.AllocateVirtual(0x4000U, 0x4000U, PageAccess::kReadWrite);
+  REQUIRE(ram != 0U);
+  REQUIRE(fx.mem.AllocateAt(0x821F2000U, 0x4000U, PageAccess::kExecuteReadWrite));
+
+  auto enc_a = [](std::uint32_t op, std::uint32_t frt, std::uint32_t fra, std::uint32_t frb,
+                  std::uint32_t frc, std::uint32_t xo) -> std::uint32_t {
+    return (op << 26U) | ((frt & 0x1FU) << 21U) | ((fra & 0x1FU) << 16U) | ((frb & 0x1FU) << 11U) |
+           ((frc & 0x1FU) << 6U) | ((xo & 0x1FU) << 1U);
+  };
+  auto enc_d = [](std::uint32_t op, std::uint32_t rt, std::uint32_t ra,
+                  std::int32_t imm) -> std::uint32_t {
+    return (op << 26U) | ((rt & 0x1FU) << 21U) | ((ra & 0x1FU) << 16U) |
+           (static_cast<std::uint32_t>(imm) & 0xFFFFU);
+  };
+  // mtfsfi bf, u (opcode 63, xo 134): sets FPSCR nibble bf = u. Nibble 7 holds RN[1:0] + NI(bit 2).
+  auto enc_mtfsfi = [](std::uint32_t bf, std::uint32_t u) -> std::uint32_t {
+    return (63U << 26U) | ((bf & 7U) << 23U) | ((u & 0xFU) << 12U) | (134U << 1U);
+  };
+  constexpr std::uint32_t k_blr = 0x4E800020U;
+
+  // 1. fnmadds / fnmsubs under RP (+Inf, RN=2) and RM (-Inf, RN=3):
+  //    PowerISA 2.02 §4.6.6: round `a*c + b` in active rounding mode FIRST, THEN negate!
+  //    Take a = 1.0f, c = 1.0f, b = 2^-25 (exact f32, half-ULP below 1.0f + 2^-23):
+  //    - In RP (+Inf): round_RP(1.0 + 2^-25) = 1.0 + 2^-23 (0x3F800001), negated -> -0x3F800001
+  //    (0xBF800001)!
+  //      (Buggy FNEG-before-round computes round_RP(-(1.0 + 2^-25)) = -1.0 = 0xBF800000 — WRONG!)
+  //    - In RM (-Inf): round_RM(1.0 + 2^-25) = 1.0 (0x3F800000), negated -> -1.0 (0xBF800000)!
+  //      (Buggy FNEG-before-round computes round_RM(-(1.0 + 2^-25)) = -0x3F800001 — WRONG!)
+  {
+    constexpr std::uint32_t k_fn_rp = 0x821F2000U;
+    constexpr std::uint32_t k_fn_rm = 0x821F2100U;
+    const std::array<std::uint32_t, 8> prog_rp = {
+        enc_mtfsfi(7U, 2U),               // FPSCR.RN = 2 (+Inf)
+        enc_d(48U, 1U, 3U, 0),            // lfs f1, 0(r3)
+        enc_d(48U, 2U, 3U, 4),            // lfs f2, 4(r3)
+        enc_d(48U, 3U, 3U, 8),            // lfs f3, 8(r3)
+        enc_a(59U, 4U, 1U, 3U, 2U, 31U),  // fnmadds f4, f1, f2, f3  (= -round_RP(f1*f2 + f3))
+        enc_d(52U, 4U, 3U, 12),           // stfs f4, 12(r3)
+        enc_mtfsfi(7U, 0U),               // restore FPSCR.RN = 0 (RN)
+        k_blr,
+    };
+    const std::array<std::uint32_t, 8> prog_rm = {
+        enc_mtfsfi(7U, 3U),               // FPSCR.RN = 3 (-Inf)
+        enc_d(48U, 1U, 3U, 0),            // lfs f1, 0(r3)
+        enc_d(48U, 2U, 3U, 4),            // lfs f2, 4(r3)
+        enc_d(48U, 3U, 3U, 8),            // lfs f3, 8(r3)
+        enc_a(59U, 4U, 1U, 3U, 2U, 31U),  // fnmadds f4, f1, f2, f3  (= -round_RM(f1*f2 + f3))
+        enc_d(52U, 4U, 3U, 16),           // stfs f4, 16(r3)
+        enc_mtfsfi(7U, 0U),               // restore FPSCR.RN = 0 (RN)
+        k_blr,
+    };
+    for (std::size_t i = 0U; i < prog_rp.size(); ++i) {
+      fx.mem.Write<std::uint32_t>(k_fn_rp + static_cast<std::uint32_t>(i * 4U), prog_rp[i]);
+      fx.mem.Write<std::uint32_t>(k_fn_rm + static_cast<std::uint32_t>(i * 4U), prog_rm[i]);
+    }
+    fx.mem.Write<std::uint32_t>(ram + 0U, 0x3F800000U);  // 1.0f
+    fx.mem.Write<std::uint32_t>(ram + 4U, 0x3F800000U);  // 1.0f
+    fx.mem.Write<std::uint32_t>(ram + 8U, 0x33000000U);  // 2^-25 (exact f32)
+
+    auto compile_ppc = [&](std::uint32_t start_pc, std::size_t word_count) {
+      HIRBuilder b;
+      PpcFrontendOptions fe_opts{};
+      fe_opts.optimize = true;
+      fe_opts.validate_hir = true;
+      REQUIRE(PpcFrontend::TranslateFunction(fx.mem, start_pc,
+                                             start_pc + static_cast<std::uint32_t>(word_count * 4U),
+                                             b, fe_opts)
+                  .ok);
+      REQUIRE(fx.backend.CompileHIR(b.Module(), start_pc).ok);
+    };
+    compile_ppc(k_fn_rp, prog_rp.size());
+    compile_ppc(k_fn_rm, prog_rm.size());
+
+    PPCContext ctx = fx.MakeCtx();
+    ctx.r[3] = ram;
+    REQUIRE(fx.backend.Execute(&ctx, k_fn_rp));
+    CHECK(fx.mem.Read<std::uint32_t>(ram + 12U) == 0xBF800001U);
+
+    ctx = fx.MakeCtx();
+    ctx.r[3] = ram;
+    REQUIRE(fx.backend.Execute(&ctx, k_fn_rm));
+    CHECK(fx.mem.Read<std::uint32_t>(ram + 16U) == 0xBF800000U);
+  }
+
+  // 2. fcmpu with FPSCR.NI=1 (ARM64 FPCR.FZ=1) comparing an f32 subnormal (`1.4e-45f` = 0x00000001,
+  //    which is a NORMAL double in PPC FPR!) against `0.0f` MUST report GT (CR0 == 0x4), NOT EQ!
+  {
+    constexpr std::uint32_t k_fn_fcmpu = 0x821F2200U;
+    const std::uint32_t enc_fcmpu_cr0_f1_f2 = (63U << 26U) | (1U << 16U) | (2U << 11U) | (0U << 1U);
+    const std::array<std::uint32_t, 6> prog_cmp = {
+        enc_d(48U, 1U, 3U, 0),  // lfs f1, 0(r3)  (widens f32 subnormal 0x00000001 -> normal f64)
+        enc_d(48U, 2U, 3U, 4),  // lfs f2, 4(r3)  (loads +0.0f)
+        enc_mtfsfi(7U, 4U),     // FPSCR.NI = 1 (nibble 7 bit 2 -> FPCR.FZ = 1!)
+        enc_fcmpu_cr0_f1_f2,    // fcmpu cr0, f1, f2 (MUST stay f64 so FPCR.FZ never flushes f1!)
+        enc_mtfsfi(7U, 0U),     // restore FPSCR.NI = 0
+        k_blr,
+    };
+    for (std::size_t i = 0U; i < prog_cmp.size(); ++i) {
+      fx.mem.Write<std::uint32_t>(k_fn_fcmpu + static_cast<std::uint32_t>(i * 4U), prog_cmp[i]);
+    }
+    {
+      HIRBuilder b;
+      PpcFrontendOptions fe_opts{};
+      fe_opts.optimize = true;
+      fe_opts.validate_hir = true;
+      REQUIRE(PpcFrontend::TranslateFunction(
+                  fx.mem, k_fn_fcmpu, k_fn_fcmpu + static_cast<std::uint32_t>(prog_cmp.size() * 4U),
+                  b, fe_opts)
+                  .ok);
+      REQUIRE(fx.backend.CompileHIR(b.Module(), k_fn_fcmpu).ok);
+    }
+    fx.mem.Write<std::uint32_t>(ram + 0U, 0x00000001U);  // smallest positive f32 subnormal
+    fx.mem.Write<std::uint32_t>(ram + 4U, 0x00000000U);  // +0.0f
+
+    PPCContext ctx = fx.MakeCtx();
+    ctx.r[3] = ram;
+    REQUIRE(fx.backend.Execute(&ctx, k_fn_fcmpu));
+    // CR0 bits: LT=8, GT=4, EQ=2, SO=1 -> subnormal > 0.0 MUST produce GT (4), never flushed EQ!
+    CHECK(ctx.cr_fields[0] == 4U);
+  }
 }

@@ -69,6 +69,11 @@ class Memory {
   }
   [[nodiscard]] const MemoryConfig& Config() const noexcept { return config_; }
 
+  // Runtime CVar sync helpers (S6-APP-01): update zero-page guard and heap scribble flags cleanly
+  // post-initialization (e.g. after applying per-title profiles).
+  void SetProtectZero(bool enabled);
+  void SetScribbleHeap(bool enabled);
+
   // Contiguous 4 GiB + 16 KiB guest virtual reservation base (ARM64 JIT pinned x20).
   [[nodiscard]] std::uint8_t* virtual_membase() const noexcept { return virtual_membase_; }
 

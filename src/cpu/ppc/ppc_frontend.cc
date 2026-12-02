@@ -190,6 +190,9 @@ PpcTranslateResult TranslateCfgImpl(const PpcFunctionCfg& cfg, ReadWordFn&& read
     }
   }
 
+  builder.SetGuestPc(cfg.start_addr);
+  detail::EmitLocalUnwindDispatch(ctx);
+
   builder.Finalize();
   result.instruction_count = emitted_insns;
   result.block_count = builder.Module().BlockCount();

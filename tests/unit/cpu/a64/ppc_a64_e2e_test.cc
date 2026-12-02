@@ -3234,8 +3234,11 @@ TEST_CASE("BUG-03: dynamic LR blr/bclr dispatches computed jumps, unwinders, and
     ctx.r[9] = 0ULL;
     ctx.r[10] = 0ULL;
     REQUIRE(fx.backend.Execute(&ctx, outer_pc));
-    CHECK(ctx.r[9] == 0x1234ULL);   // Unwind handler ran via dynamic LR tail dispatch!
-    CHECK(ctx.r[10] == 0x0042ULL);  // Unwind handler returned cleanly to outer_pc!
+    CHECK(ctx.r[9] == 0x1234ULL);  // Unwind handler ran via dynamic LR tail dispatch!
+    // S6-CPU-02: `unwinder` overwrote LR with `unwind_handler_pc` and unwound `outer_pc` cleanly
+    // (popping `outer_pc`'s Darwin frame back to HostToGuestThunk without returning to
+    // `outer_pc + 8`), so `li r10, 0x42` is skipped just as on real PowerPC hardware.
+    CHECK(ctx.r[10] == 0ULL);
   }
 
   CHECK(fx.backend.code_cache().AuditAllCommittedCode().IsClean());

@@ -3,7 +3,9 @@
 
 #include "xello/cpu/a64/a64_exception_handler.h"
 
+#include "xello/cpu/a64/a64_cpu_features.h"
 #include "xello/cpu/a64/a64_reservation.h"
+#include "xello/cpu/a64/jit_code_writer.h"
 #include "xello/memory/dirty_tracker.h"
 
 #include <algorithm>
@@ -13,7 +15,13 @@
 #include <cstring>
 #include <mutex>
 #include <pthread.h>
+#include <sys/mman.h>
 #include <sys/ucontext.h>
+#include <vector>
+
+#if defined(__arm64__)
+#include <xbyak_aarch64.h>
+#endif
 
 namespace xello::cpu::a64 {
 
@@ -76,6 +84,12 @@ constinit struct sigaction g_prev_sigtrap{};
 constinit std::atomic<SmcFaultHandler> g_smc_handler{nullptr};
 constinit std::atomic<void*> g_smc_user_data{nullptr};
 constinit std::atomic<ReservationTable*> g_reservation_table{nullptr};
+
+#if defined(__arm64__)
+constinit std::atomic<void*> g_fastmem_mmio_trampoline{nullptr};
+constinit std::atomic<std::uint32_t> g_host_dczid_block_bytes{64U};
+constinit std::once_flag g_trampoline_once{};
+#endif
 
 [[nodiscard]] std::uintptr_t ExtractHostPc(const void* ucontext_ptr) noexcept {
   if (ucontext_ptr == nullptr) {
@@ -302,7 +316,7 @@ void ReadFastmemMmioRawBytes(const ActiveGuestThreadState& state, std::uint32_t 
       return;
     }
   }
-  if (byte_width == 4U) {
+  if (byte_width == 4U && (guest_addr & 3U) == 0U) {
     const std::uint32_t hv = DispatchFastmemMmioRead32(state, guest_addr);
     const std::uint32_t raw_le = std::byteswap(hv);
     std::memcpy(raw_out, &raw_le, 4U);
@@ -353,7 +367,7 @@ void WriteFastmemMmioRawBytes(const ActiveGuestThreadState& state, std::uint32_t
       return;
     }
   }
-  if (byte_width == 4U) {
+  if (byte_width == 4U && (guest_addr & 3U) == 0U) {
     std::uint32_t raw_le = 0U;
     std::memcpy(&raw_le, raw_in, 4U);
     DispatchFastmemMmioWrite32(state, guest_addr, std::byteswap(raw_le));
@@ -381,14 +395,388 @@ void WriteFastmemMmioRawBytes(const ActiveGuestThreadState& state, std::uint32_t
   }
 }
 
-// Decodes a faulting ARM64 load/store instruction in Tier-1 JIT or Tier-2 .xlaot MAP_JIT code
-// hitting [virtual_membase + 0x7F000000, +16 MiB), emulates the raw guest-memory byte layout via
-// MmioRegistry / custom MMIO callbacks (so subsequent REV on BE load or preceding REV on BE store
-// works identically to LE!), advances PC += 4, and resumes with zero register corruption.
-[[nodiscard]] bool TryRecoverFastmemMmio(const ActiveGuestThreadState& state,
-                                         std::uintptr_t host_pc, void* ucontext_ptr) noexcept {
+void ReadGuestOrMmioRawBytes(const ActiveGuestThreadState& state, std::uint32_t guest_addr,
+                             std::uint8_t* raw_out, std::uint32_t byte_width) noexcept {
+  if (state.memory == nullptr || state.memory->virtual_membase() == nullptr || byte_width == 0U) {
+    return;
+  }
+  std::uint64_t cur = guest_addr;
+  std::uint32_t rem = byte_width;
+  std::uint32_t dst_off = 0U;
+  std::uint8_t* const vmem = state.memory->virtual_membase();
+  constexpr std::uint64_t k_mmio_begin = memory::mmio_region_base;
+  constexpr std::uint64_t k_mmio_end =
+      static_cast<std::uint64_t>(memory::mmio_region_base) + memory::mmio_region_size;
+
+  if (rem > 0U && cur < k_mmio_begin) {
+    const auto chunk = static_cast<std::uint32_t>(std::min<std::uint64_t>(rem, k_mmio_begin - cur));
+    std::memcpy(raw_out + dst_off, vmem + cur, chunk);
+    cur += chunk;
+    dst_off += chunk;
+    rem -= chunk;
+  }
+  if (rem > 0U && cur < k_mmio_end) {
+    const auto chunk = static_cast<std::uint32_t>(std::min<std::uint64_t>(rem, k_mmio_end - cur));
+    ReadFastmemMmioRawBytes(state, static_cast<std::uint32_t>(cur), raw_out + dst_off, chunk);
+    cur += chunk;
+    dst_off += chunk;
+    rem -= chunk;
+  }
+  if (rem > 0U) {
+    std::memcpy(raw_out + dst_off, vmem + cur, rem);
+  }
+}
+
+void WriteGuestOrMmioRawBytes(const ActiveGuestThreadState& state, std::uint32_t guest_addr,
+                              const std::uint8_t* raw_in, std::uint32_t byte_width) noexcept {
+  if (state.memory == nullptr || state.memory->virtual_membase() == nullptr || byte_width == 0U) {
+    return;
+  }
+  std::uint64_t cur = guest_addr;
+  std::uint32_t rem = byte_width;
+  std::uint32_t src_off = 0U;
+  std::uint8_t* const vmem = state.memory->virtual_membase();
+  constexpr std::uint64_t k_mmio_begin = memory::mmio_region_base;
+  constexpr std::uint64_t k_mmio_end =
+      static_cast<std::uint64_t>(memory::mmio_region_base) + memory::mmio_region_size;
+
+  if (rem > 0U && cur < k_mmio_begin) {
+    const auto chunk = static_cast<std::uint32_t>(std::min<std::uint64_t>(rem, k_mmio_begin - cur));
+    std::memcpy(vmem + cur, raw_in + src_off, chunk);
+    cur += chunk;
+    src_off += chunk;
+    rem -= chunk;
+  }
+  if (rem > 0U && cur < k_mmio_end) {
+    const auto chunk = static_cast<std::uint32_t>(std::min<std::uint64_t>(rem, k_mmio_end - cur));
+    WriteFastmemMmioRawBytes(state, static_cast<std::uint32_t>(cur), raw_in + src_off, chunk);
+    cur += chunk;
+    src_off += chunk;
+    rem -= chunk;
+  }
+  if (rem > 0U) {
+    std::memcpy(vmem + cur, raw_in + src_off, rem);
+  }
+}
+
+[[nodiscard]] std::uint64_t DecodeSignExtendedLoad(const std::uint8_t* raw_buf,
+                                                   std::uint32_t byte_width,
+                                                   bool sign_ext_to_64) noexcept {
+  if (sign_ext_to_64) {
+    if (byte_width == 1U) {
+      std::int8_t s8 = 0;
+      std::memcpy(&s8, raw_buf, 1U);
+      return static_cast<std::uint64_t>(static_cast<std::int64_t>(s8));
+    }
+    if (byte_width == 2U) {
+      std::int16_t s16 = 0;
+      std::memcpy(&s16, raw_buf, 2U);
+      return static_cast<std::uint64_t>(static_cast<std::int64_t>(s16));
+    }
+    std::int32_t s32 = 0;
+    std::memcpy(&s32, raw_buf, 4U);
+    return static_cast<std::uint64_t>(static_cast<std::int64_t>(s32));
+  }
+  if (byte_width == 1U) {
+    std::int8_t s8 = 0;
+    std::memcpy(&s8, raw_buf, 1U);
+    return static_cast<std::uint32_t>(static_cast<std::int32_t>(s8));
+  }
+  std::int16_t s16 = 0;
+  std::memcpy(&s16, raw_buf, 2U);
+  return static_cast<std::uint32_t>(static_cast<std::int32_t>(s16));
+}
+
+// Executed in NORMAL thread context via the MAP_JIT FastmemMmioTrampoline (NEVER on the signal
+// stack!), so acquiring MmioRegistry's shared_lock, touching ActiveMmioScope, and running
+// GPU/APU callbacks are 100% async-signal-safe ([S6-CPU-04]).
+extern "C" void XelloExecuteFastmemMmioTrap(ActiveGuestThreadState* state) noexcept {
+  if (state == nullptr) {
+    return;
+  }
+  FastmemMmioTrapContext& trap = state->fastmem_mmio_trap;
+  const FastmemMmioOpKind op = trap.op;
+  const std::uint32_t ea = trap.guest_ea;
+  const std::uint32_t width = trap.byte_width;
+  const std::uint8_t rt = trap.rt;
+  const std::uint8_t rt2 = trap.rt2;
+  const std::uint8_t wb_rn = trap.wb_rn;
+  const std::uint64_t wb_val = trap.writeback_val;
+
+  // Clear active guard BEFORE invoking device callbacks so nested guest callbacks can cleanly
+  // handle their own fastmem MMIO traps if needed.
+  trap.active = 0U;
+  std::atomic_signal_fence(std::memory_order_release);
+
+  std::array<std::uint8_t, 32U> raw_buf{};
+
+  switch (op) {
+    case FastmemMmioOpKind::kGprLoadUnsigned:
+    case FastmemMmioOpKind::kGprLoadSigned64:
+    case FastmemMmioOpKind::kGprLoadSigned32: {
+      ReadGuestOrMmioRawBytes(*state, ea, raw_buf.data(), width);
+      if (rt < 31U && rt != 18U) {
+        std::uint64_t loaded = 0ULL;
+        if (op == FastmemMmioOpKind::kGprLoadUnsigned) {
+          std::memcpy(&loaded, raw_buf.data(), width);
+        } else {
+          loaded = DecodeSignExtendedLoad(raw_buf.data(), width,
+                                          op == FastmemMmioOpKind::kGprLoadSigned64);
+        }
+        trap.gpr[rt] = loaded;
+      }
+      break;
+    }
+    case FastmemMmioOpKind::kGprStore: {
+      const std::uint64_t src_val = (rt < 31U && rt != 18U) ? trap.gpr[rt] : 0ULL;
+      std::memcpy(raw_buf.data(), &src_val, width);
+      WriteGuestOrMmioRawBytes(*state, ea, raw_buf.data(), width);
+      break;
+    }
+    case FastmemMmioOpKind::kSimdLoad: {
+      ReadGuestOrMmioRawBytes(*state, ea, raw_buf.data(), width);
+      if (rt < 32U) {
+        std::uint8_t* dst_q = trap.vec.data() + (static_cast<std::size_t>(rt) * 16U);
+        std::memset(dst_q, 0, 16U);
+        std::memcpy(dst_q, raw_buf.data(), width);
+      }
+      break;
+    }
+    case FastmemMmioOpKind::kSimdStore: {
+      if (rt < 32U) {
+        const std::uint8_t* src_q = trap.vec.data() + (static_cast<std::size_t>(rt) * 16U);
+        std::memcpy(raw_buf.data(), src_q, width);
+      }
+      WriteGuestOrMmioRawBytes(*state, ea, raw_buf.data(), width);
+      break;
+    }
+    case FastmemMmioOpKind::kGprPairLoad:
+    case FastmemMmioOpKind::kGprPairLoadSigned: {
+      ReadGuestOrMmioRawBytes(*state, ea, raw_buf.data(), width * 2U);
+      const bool sign_ext = (op == FastmemMmioOpKind::kGprPairLoadSigned);
+      if (rt < 31U && rt != 18U) {
+        std::uint64_t v0 = 0ULL;
+        if (sign_ext) {
+          v0 = DecodeSignExtendedLoad(raw_buf.data(), width, /*sign_ext_to_64=*/true);
+        } else {
+          std::memcpy(&v0, raw_buf.data(), width);
+        }
+        trap.gpr[rt] = v0;
+      }
+      if (rt2 < 31U && rt2 != 18U) {
+        std::uint64_t v1 = 0ULL;
+        if (sign_ext) {
+          v1 = DecodeSignExtendedLoad(raw_buf.data() + width, width, /*sign_ext_to_64=*/true);
+        } else {
+          std::memcpy(&v1, raw_buf.data() + width, width);
+        }
+        trap.gpr[rt2] = v1;
+      }
+      break;
+    }
+    case FastmemMmioOpKind::kGprPairStore: {
+      const std::uint64_t v0 = (rt < 31U && rt != 18U) ? trap.gpr[rt] : 0ULL;
+      const std::uint64_t v1 = (rt2 < 31U && rt2 != 18U) ? trap.gpr[rt2] : 0ULL;
+      std::memcpy(raw_buf.data(), &v0, width);
+      std::memcpy(raw_buf.data() + width, &v1, width);
+      WriteGuestOrMmioRawBytes(*state, ea, raw_buf.data(), width * 2U);
+      break;
+    }
+    case FastmemMmioOpKind::kSimdPairLoad: {
+      ReadGuestOrMmioRawBytes(*state, ea, raw_buf.data(), width * 2U);
+      if (rt < 32U) {
+        std::uint8_t* dst_q0 = trap.vec.data() + (static_cast<std::size_t>(rt) * 16U);
+        std::memset(dst_q0, 0, 16U);
+        std::memcpy(dst_q0, raw_buf.data(), width);
+      }
+      if (rt2 < 32U) {
+        std::uint8_t* dst_q1 = trap.vec.data() + (static_cast<std::size_t>(rt2) * 16U);
+        std::memset(dst_q1, 0, 16U);
+        std::memcpy(dst_q1, raw_buf.data() + width, width);
+      }
+      break;
+    }
+    case FastmemMmioOpKind::kSimdPairStore: {
+      if (rt < 32U) {
+        std::memcpy(raw_buf.data(), trap.vec.data() + (static_cast<std::size_t>(rt) * 16U), width);
+      }
+      if (rt2 < 32U) {
+        std::memcpy(raw_buf.data() + width, trap.vec.data() + (static_cast<std::size_t>(rt2) * 16U),
+                    width);
+      }
+      WriteGuestOrMmioRawBytes(*state, ea, raw_buf.data(), width * 2U);
+      break;
+    }
+    case FastmemMmioOpKind::kDcZva: {
+      std::array<std::uint8_t, 128U> zeros{};
+      std::uint32_t pos = 0U;
+      while (pos < width) {
+        const std::uint32_t chunk = std::min<std::uint32_t>(width - pos, 128U);
+        WriteGuestOrMmioRawBytes(*state, ea + pos, zeros.data(), chunk);
+        pos += chunk;
+      }
+      break;
+    }
+    case FastmemMmioOpKind::kNone:
+      break;
+  }
+
+  if (wb_rn < 31U && wb_rn != 18U) {
+    trap.gpr[wb_rn] = wb_val;
+  }
+}
+
+void EmitTrampolineMov64(Xbyak_aarch64::CodeGenerator& cg, const Xbyak_aarch64::XReg& dst,
+                         std::uint64_t val) {
+  cg.movz(dst, static_cast<std::uint32_t>(val & 0xFFFFULL), 0U);
+  cg.movk(dst, static_cast<std::uint32_t>((val >> 16U) & 0xFFFFULL), 16U);
+  cg.movk(dst, static_cast<std::uint32_t>((val >> 32U) & 0xFFFFULL), 32U);
+  cg.movk(dst, static_cast<std::uint32_t>((val >> 48U) & 0xFFFFULL), 48U);
+}
+
+void EnsureFastmemMmioTrampoline() noexcept {
+  std::call_once(g_trampoline_once, []() noexcept {
+    try {
+      const A64CpuFeatures feats = A64CpuFeatures::DetectHost();
+      const std::uint32_t zva_bytes =
+          (feats.dczid_block_bytes >= 4U && std::has_single_bit(feats.dczid_block_bytes))
+              ? feats.dczid_block_bytes
+              : 64U;
+      g_host_dczid_block_bytes.store(zva_bytes, std::memory_order_release);
+
+      using namespace Xbyak_aarch64;
+      struct TrampolineNoProtectAllocator final : Xbyak_aarch64::Allocator {
+        [[nodiscard]] bool useProtect() const override { return false; }
+      };
+      TrampolineNoProtectAllocator no_protect_alloc;
+      std::vector<std::uint32_t> scratch_words(256U, 0U);
+      CodeGenerator cg(scratch_words.size() * sizeof(std::uint32_t), scratch_words.data(),
+                       &no_protect_alloc);
+
+      // BTI jc landing pad
+      cg.dd(0xD50324DFU);
+
+      // Build 32-byte Darwin ARM64 stack frame for C++ call.
+      // Entry: x0 = ActiveGuestThreadState*, x1 = FastmemMmioTrapContext*.
+      cg.stp(cg.x29, cg.x30, pre_ptr(cg.sp, -32));
+      cg.mov(cg.x29, cg.sp);
+      cg.mov(cg.x19, cg.x1);
+
+      // Clear guest managed FPCR bits (DN/FZ/RMode/AH/FIZ = 0x03C00003) before entering C++.
+      cg.dd(0xD53B4410U);  // MRS X16, FPCR
+      cg.and_(cg.x16, cg.x16, ~0x03C00000ULL);
+      cg.and_(cg.x16, cg.x16, ~0x00000003ULL);
+      cg.dd(0xD51B4410U);  // MSR FPCR, X16
+
+      // Call C++ MMIO handler in normal thread context!
+      EmitTrampolineMov64(cg, cg.x16,
+                          reinterpret_cast<std::uintptr_t>(&XelloExecuteFastmemMmioTrap));
+      cg.blr(cg.x16);
+
+      // Pop trampoline frame so SP equals exact guest SP before restoring registers!
+      cg.add(cg.sp, cg.sp, 32U);
+
+      // Restore guest FPCR, FPSR, and NZCV flags from FastmemMmioTrapContext (x19).
+      cg.ldr(cg.x16,
+             ptr(cg.x19, static_cast<std::int32_t>(offsetof(FastmemMmioTrapContext, saved_fpcr))));
+      cg.dd(0xD51B4410U);  // MSR FPCR, X16
+      cg.ldr(cg.x16,
+             ptr(cg.x19, static_cast<std::int32_t>(offsetof(FastmemMmioTrapContext, saved_fpsr))));
+      cg.dd(0xD51B4430U);  // MSR FPSR, X16
+      cg.ldr(cg.x16,
+             ptr(cg.x19, static_cast<std::int32_t>(offsetof(FastmemMmioTrapContext, cpsr_nzcv))));
+      cg.dd(0xD51B4210U);  // MSR NZCV, X16
+
+      // Restore all 32 128-bit NEON registers q0..q31.
+      for (std::uint32_t v = 0U; v < 32U; v += 2U) {
+        const auto off =
+            static_cast<std::int32_t>(offsetof(FastmemMmioTrapContext, vec) + (v * 16U));
+        cg.ldp(QReg(v), QReg(v + 1U), ptr(cg.x19, off));
+      }
+
+      // Restore GPRs x0..x15 and x20..x29 (STRICTLY never touch x18!).
+      for (std::uint32_t r = 0U; r < 16U; r += 2U) {
+        cg.ldp(XReg(r), XReg(r + 1U), ptr(cg.x19, static_cast<std::int32_t>(r * 8U)));
+      }
+      for (std::uint32_t r = 20U; r < 30U; r += 2U) {
+        cg.ldp(XReg(r), XReg(r + 1U), ptr(cg.x19, static_cast<std::int32_t>(r * 8U)));
+      }
+
+      // Branch on jump_reg WITHOUT modifying NZCV (use TBNZ only!).
+      Label exit_via_x16;
+      Label exit_via_x17;
+      cg.ldrb(cg.w16,
+              ptr(cg.x19, static_cast<std::int32_t>(offsetof(FastmemMmioTrapContext, jump_reg))));
+      cg.tbnz(cg.w16, 0U, exit_via_x16);
+      cg.tbnz(cg.w16, 1U, exit_via_x17);
+
+      // Exit 0 (default for all compiled JIT/AOT frames where x30 is saved on [sp + 8]):
+      cg.ldp(cg.x16, cg.x17, ptr(cg.x19, 16 * 8));
+      cg.ldr(cg.x30,
+             ptr(cg.x19, static_cast<std::int32_t>(offsetof(FastmemMmioTrapContext, resume_pc))));
+      cg.ldr(cg.x19, ptr(cg.x19, 19 * 8));
+      cg.ret();
+
+      // Exit 1 (raw hand-assembled leaf stub where x30 is live & x16 is dead):
+      cg.L(exit_via_x16);
+      cg.ldr(cg.x17, ptr(cg.x19, 17 * 8));
+      cg.ldr(cg.x30, ptr(cg.x19, 30 * 8));
+      cg.ldr(cg.x16,
+             ptr(cg.x19, static_cast<std::int32_t>(offsetof(FastmemMmioTrapContext, resume_pc))));
+      cg.ldr(cg.x19, ptr(cg.x19, 19 * 8));
+      cg.ret(cg.x16);
+
+      // Exit 2 (raw hand-assembled leaf stub where x30 & x16 are live & x17 is dead):
+      cg.L(exit_via_x17);
+      cg.ldr(cg.x16, ptr(cg.x19, 16 * 8));
+      cg.ldr(cg.x30, ptr(cg.x19, 30 * 8));
+      cg.ldr(cg.x17,
+             ptr(cg.x19, static_cast<std::int32_t>(offsetof(FastmemMmioTrapContext, resume_pc))));
+      cg.ldr(cg.x19, ptr(cg.x19, 19 * 8));
+      cg.ret(cg.x17);
+
+      cg.ready();
+      const std::size_t byte_len = cg.getSize();
+      if (byte_len == 0U || (byte_len % sizeof(std::uint32_t)) != 0U ||
+          byte_len > memory::host_page_size_16k) {
+        return;
+      }
+      const std::span<const std::uint32_t> words(
+          reinterpret_cast<const std::uint32_t*>(cg.getCode()), byte_len / sizeof(std::uint32_t));
+      if (!AuditArm64Instructions(words).IsClean()) {
+        return;
+      }
+
+      void* page = ::mmap(nullptr, memory::host_page_size_16k, PROT_READ | PROT_WRITE | PROT_EXEC,
+                          MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0);
+      if (page == MAP_FAILED) {
+        return;
+      }
+      if (!JitCodeWriter::WriteBytes(page, words.data(), byte_len, /*flush_icache=*/true)) {
+        (void)::munmap(page, memory::host_page_size_16k);
+        return;
+      }
+      g_fastmem_mmio_trampoline.store(page, std::memory_order_release);
+    } catch (...) {
+      g_fastmem_mmio_trampoline.store(nullptr, std::memory_order_release);
+    }
+  });
+}
+
+// Async-signal-safe fastmem MMIO trap decoder ([S6-CPU-04]):
+// Runs inside SignalHandler with ZERO host locks, ZERO C++ thread_local (_tlv_get_addr), ZERO
+// allocations, and ZERO device callbacks! Decodes the faulting ARM64 load/store/LDP/STP/DC ZVA
+// instruction (including boundary-straddling 0x7EFFFFFE/0x7FFFFFFE accesses), snapshots guest
+// registers into `state.fastmem_mmio_trap`, and redirects Darwin `uc_mcontext->__ss.__pc` to the
+// MAP_JIT FastmemMmioTrampoline so C++ MmioRegistry executes strictly in normal thread context!
+[[nodiscard]] bool TryPrepareFastmemMmioTrap(ActiveGuestThreadState& state, std::uintptr_t host_pc,
+                                             void* ucontext_ptr) noexcept {
   if (ucontext_ptr == nullptr || host_pc == 0U || (host_pc & 3U) != 0U || state.memory == nullptr ||
-      state.memory->virtual_membase() == nullptr) {
+      state.memory->virtual_membase() == nullptr || state.fastmem_mmio_trap.active != 0U) {
+    return false;
+  }
+  void* const trampoline = g_fastmem_mmio_trampoline.load(std::memory_order_acquire);
+  if (trampoline == nullptr) {
     return false;
   }
   auto* uc = static_cast<ucontext_t*>(ucontext_ptr);
@@ -401,152 +789,311 @@ void WriteFastmemMmioRawBytes(const ActiveGuestThreadState& state, std::uint32_t
   std::uint32_t insn = 0U;
   std::memcpy(&insn, std::bit_cast<const void*>(host_pc), sizeof(insn));
 
-  const std::uint32_t size_bits = (insn >> 30U) & 3U;
-  const bool is_simd_fp = ((insn >> 26U) & 1U) != 0U;
-  const std::uint32_t opc = (insn >> 22U) & 3U;
-  const std::uint32_t rn = (insn >> 5U) & 0x1FU;
-  const std::uint32_t rt = insn & 0x1FU;
-
-  std::uint32_t scale = size_bits;
-  if (is_simd_fp) {
-    if (opc >= 2U && size_bits != 0U) {
-      return false;
-    }
-    scale = ((opc & 2U) << 1U) | size_bits;  // 0..4 -> 1, 2, 4, 8, 16 bytes
-  } else {
-    if (opc == 3U && size_bits >= 2U) {
-      return false;
-    }
-  }
-
-  const std::uint64_t base_val = ReadDarwinGpr64(ss, rn, /*sp_for_31=*/true);
+  FastmemMmioOpKind op = FastmemMmioOpKind::kNone;
   std::uint64_t host_ea = 0ULL;
+  std::uint32_t elem_bytes = 0U;
+  std::uint32_t total_bytes = 0U;
+  std::uint8_t rt = 0U;
+  std::uint8_t rt2 = 0U;
+  bool is_store = false;
   bool writeback_rn = false;
+  std::uint32_t base_rn = 0xFFU;
+  std::uint32_t wb_rn = 0xFFU;
   std::uint64_t writeback_val = 0ULL;
 
-  if ((insn & 0x3B200C00U) == 0x38200800U) {
-    // Register offset: [Xn, Xm{, extend {#amount}}]
-    const std::uint32_t rm = (insn >> 16U) & 0x1FU;
-    const std::uint32_t option = (insn >> 13U) & 7U;
-    const std::uint32_t s_bit = (insn >> 12U) & 1U;
-    const std::uint32_t shift = (s_bit != 0U) ? scale : 0U;
-    const std::uint64_t rm_val = ReadDarwinGpr64(ss, rm, /*sp_for_31=*/false);
-    std::uint64_t ext_off = 0ULL;
-    switch (option) {
-      case 0b010U:  // UXTW
-        ext_off = static_cast<std::uint64_t>(static_cast<std::uint32_t>(rm_val)) << shift;
-        break;
-      case 0b011U:  // LSL / UXTX
-        ext_off = rm_val << shift;
-        break;
-      case 0b110U:  // SXTW
-        ext_off =
-            static_cast<std::uint64_t>(static_cast<std::int64_t>(static_cast<std::int32_t>(rm_val)))
-            << shift;
-        break;
-      case 0b111U:  // SXTX
-        ext_off = rm_val << shift;
-        break;
-      default:
-        return false;
+  if ((insn & 0xFFFFFFE0U) == 0xD50B7420U) {
+    // DC ZVA, Xt (Xenon dcbz128): zeroes `dczid_block_bytes` aligned down to block boundary.
+    rt = static_cast<std::uint8_t>(insn & 0x1FU);
+    base_rn = rt;
+    const std::uint32_t zva_bytes = g_host_dczid_block_bytes.load(std::memory_order_acquire);
+    if (zva_bytes == 0U || !std::has_single_bit(zva_bytes)) {
+      return false;
     }
-    host_ea = base_val + ext_off;
-  } else if ((insn & 0x3B000000U) == 0x39000000U) {
-    // Unsigned scaled 12-bit immediate: [Xn, #pimm]
-    const std::uint64_t imm12 = (insn >> 10U) & 0xFFFU;
-    host_ea = base_val + (imm12 << scale);
-  } else if ((insn & 0x3B200000U) == 0x38000000U) {
-    // Unscaled 9-bit signed / post-index / pre-index
-    const std::uint32_t idx_mode = (insn >> 10U) & 3U;
-    if (idx_mode == 2U) {
-      return false;  // LDTR/STTR unprivileged
+    const std::uint64_t raw_ea = ReadDarwinGpr64(ss, rt, /*sp_for_31=*/false);
+    host_ea = raw_ea & ~static_cast<std::uint64_t>(zva_bytes - 1U);
+    op = FastmemMmioOpKind::kDcZva;
+    elem_bytes = zva_bytes;
+    total_bytes = zva_bytes;
+    is_store = true;
+  } else if ((insn & 0x38000000U) == 0x28000000U && (((insn >> 23U) & 7U) <= 3U)) {
+    // Load/Store Register Pair (LDP / STP / LDNP / STNP — incl. STP XZR, XZR for dcbz fallback).
+    const std::uint32_t opc = (insn >> 30U) & 3U;
+    const bool is_simd_fp = ((insn >> 26U) & 1U) != 0U;
+    const std::uint32_t pair_mode = (insn >> 23U) & 7U;
+    const bool is_load = ((insn >> 22U) & 1U) != 0U;
+    const std::uint32_t imm7 = (insn >> 15U) & 0x7FU;
+    rt2 = static_cast<std::uint8_t>((insn >> 10U) & 0x1FU);
+    const std::uint32_t rn = (insn >> 5U) & 0x1FU;
+    base_rn = rn;
+    rt = static_cast<std::uint8_t>(insn & 0x1FU);
+
+    if (opc == 3U) {
+      return false;
     }
-    const std::uint64_t imm9 = (insn >> 12U) & 0x1FFU;
-    const std::uint64_t simm9_u64 = (imm9 ^ 0x100ULL) - 0x100ULL;
-    const std::uint64_t next_base = base_val + simm9_u64;
-    host_ea = (idx_mode == 1U) ? base_val : next_base;
-    if (idx_mode == 1U || idx_mode == 3U) {
+    std::uint32_t scale = 0U;
+    if (is_simd_fp) {
+      scale = 2U + opc;  // 2=S(4B), 3=D(8B), 4=Q(16B)
+      op = is_load ? FastmemMmioOpKind::kSimdPairLoad : FastmemMmioOpKind::kSimdPairStore;
+    } else {
+      if (opc == 1U) {
+        if (!is_load) {
+          return false;  // STGP (MTE) not supported
+        }
+        scale = 2U;  // LDPSW (signed 32 -> 64)
+        op = FastmemMmioOpKind::kGprPairLoadSigned;
+      } else {
+        scale = (opc == 2U) ? 3U : 2U;
+        op = is_load ? FastmemMmioOpKind::kGprPairLoad : FastmemMmioOpKind::kGprPairStore;
+      }
+    }
+    const std::uint64_t base_val = ReadDarwinGpr64(ss, rn, /*sp_for_31=*/true);
+    const std::uint64_t simm7_u64 = (static_cast<std::uint64_t>(imm7) ^ 0x40ULL) - 0x40ULL;
+    const std::uint64_t next_base = base_val + (simm7_u64 << scale);
+    host_ea = (pair_mode == 1U) ? base_val : next_base;
+    if (pair_mode == 1U || pair_mode == 3U) {
       writeback_rn = true;
+      wb_rn = rn;
       writeback_val = next_base;
     }
+    elem_bytes = 1U << scale;
+    total_bytes = elem_bytes * 2U;
+    is_store = !is_load;
   } else {
-    return false;
+    // Single-register Load/Store (register offset, scaled imm12, unscaled/pre/post imm9).
+    const std::uint32_t size_bits = (insn >> 30U) & 3U;
+    const bool is_simd_fp = ((insn >> 26U) & 1U) != 0U;
+    const std::uint32_t opc = (insn >> 22U) & 3U;
+    const std::uint32_t rn = (insn >> 5U) & 0x1FU;
+    base_rn = rn;
+    rt = static_cast<std::uint8_t>(insn & 0x1FU);
+
+    std::uint32_t scale = size_bits;
+    if (is_simd_fp) {
+      if (opc >= 2U && size_bits != 0U) {
+        return false;
+      }
+      scale = ((opc & 2U) << 1U) | size_bits;  // 0..4 -> 1, 2, 4, 8, 16 bytes
+    } else {
+      if (opc == 3U && size_bits >= 2U) {
+        return false;
+      }
+    }
+
+    const std::uint64_t base_val = ReadDarwinGpr64(ss, rn, /*sp_for_31=*/true);
+    if ((insn & 0x3B200C00U) == 0x38200800U) {
+      const std::uint32_t rm = (insn >> 16U) & 0x1FU;
+      const std::uint32_t option = (insn >> 13U) & 7U;
+      const std::uint32_t s_bit = (insn >> 12U) & 1U;
+      const std::uint32_t shift = (s_bit != 0U) ? scale : 0U;
+      const std::uint64_t rm_val = ReadDarwinGpr64(ss, rm, /*sp_for_31=*/false);
+      std::uint64_t ext_off = 0ULL;
+      switch (option) {
+        case 0b010U:  // UXTW
+          ext_off = static_cast<std::uint64_t>(static_cast<std::uint32_t>(rm_val)) << shift;
+          break;
+        case 0b011U:  // LSL / UXTX
+          ext_off = rm_val << shift;
+          break;
+        case 0b110U:  // SXTW
+          ext_off = static_cast<std::uint64_t>(
+                        static_cast<std::int64_t>(static_cast<std::int32_t>(rm_val)))
+                    << shift;
+          break;
+        case 0b111U:  // SXTX
+          ext_off = rm_val << shift;
+          break;
+        default:
+          return false;
+      }
+      host_ea = base_val + ext_off;
+    } else if ((insn & 0x3B000000U) == 0x39000000U) {
+      const std::uint64_t imm12 = (insn >> 10U) & 0xFFFU;
+      host_ea = base_val + (imm12 << scale);
+    } else if ((insn & 0x3B200000U) == 0x38000000U) {
+      const std::uint32_t idx_mode = (insn >> 10U) & 3U;
+      if (idx_mode == 2U) {
+        return false;  // LDTR/STTR unprivileged
+      }
+      const std::uint64_t imm9 = (insn >> 12U) & 0x1FFU;
+      const std::uint64_t simm9_u64 = (imm9 ^ 0x100ULL) - 0x100ULL;
+      const std::uint64_t next_base = base_val + simm9_u64;
+      host_ea = (idx_mode == 1U) ? base_val : next_base;
+      if (idx_mode == 1U || idx_mode == 3U) {
+        writeback_rn = true;
+        wb_rn = rn;
+        writeback_val = next_base;
+      }
+    } else {
+      return false;
+    }
+
+    // PRFM prefetch touching MMIO window: architectural no-op, advance PC += 4 immediately.
+    if (!is_simd_fp && opc == 2U && size_bits == 3U) {
+      std::uint32_t prfm_ea = 0U;
+      if (!TryTranslateFaultAddress(state.memory, static_cast<std::uintptr_t>(host_ea), &prfm_ea) ||
+          !memory::Memory::IsMmioWindowAddress(prfm_ea)) {
+        return false;
+      }
+      AdvanceDarwinPc(ss, host_pc + 4U);
+      return true;
+    }
+
+    elem_bytes = 1U << scale;
+    total_bytes = elem_bytes;
+    if (is_simd_fp) {
+      const bool is_load = (opc & 1U) != 0U;
+      op = is_load ? FastmemMmioOpKind::kSimdLoad : FastmemMmioOpKind::kSimdStore;
+      is_store = !is_load;
+    } else if (opc == 0U) {
+      op = FastmemMmioOpKind::kGprStore;
+      is_store = true;
+    } else if (opc == 1U) {
+      op = FastmemMmioOpKind::kGprLoadUnsigned;
+      is_store = false;
+    } else if (opc == 2U) {
+      op = FastmemMmioOpKind::kGprLoadSigned64;
+      is_store = false;
+    } else {
+      op = FastmemMmioOpKind::kGprLoadSigned32;
+      is_store = false;
+    }
+
+    if (writeback_rn && !is_simd_fp && opc != 0U && wb_rn == rt) {
+      writeback_rn = false;
+    }
   }
 
   std::uint32_t ea_guest_addr = 0U;
   if (!TryTranslateFaultAddress(state.memory, static_cast<std::uintptr_t>(host_ea),
                                 &ea_guest_addr) ||
-      !memory::Memory::IsMmioWindowAddress(ea_guest_addr)) {
+      !memory::Memory::OverlapsMmioWindow(ea_guest_addr, total_bytes)) {
     return false;
   }
 
-  // PRFM prefetch to MMIO window: architectural no-op, advance PC += 4.
-  if (!is_simd_fp && opc == 2U && size_bits == 3U) {
-    AdvanceDarwinPc(ss, host_pc + 4U);
-    return true;
+  // Verify any non-MMIO pages straddled by [ea_guest_addr, ea_guest_addr + total_bytes) (e.g.
+  // 0x7EFFFFFE or 0x7FFFFFFE) have valid read/write permissions in ShadowPageTable (lock-free!).
+  const std::uint64_t ea_end = static_cast<std::uint64_t>(ea_guest_addr) + total_bytes;
+  if (ea_end > 0x1'0000'0000ULL) {
+    return false;
   }
-
-  const std::uint32_t byte_width = 1U << scale;
-  std::array<std::uint8_t, 16U> raw_buf{};
-
-  if (is_simd_fp) {
-    const bool is_load = (opc & 1U) != 0U;
-    if (is_load) {
-      ReadFastmemMmioRawBytes(state, ea_guest_addr, raw_buf.data(), byte_width);
-      __uint128_t vec_val = 0;
-      std::memcpy(&vec_val, raw_buf.data(), byte_width);
-      ns.__v[rt] = vec_val;
-    } else {
-      const __uint128_t vec_val = ns.__v[rt];
-      std::memcpy(raw_buf.data(), &vec_val, byte_width);
-      WriteFastmemMmioRawBytes(state, ea_guest_addr, raw_buf.data(), byte_width);
+  const std::uint32_t first_page = ea_guest_addr >> memory::guest_page_shift_4k;
+  const auto last_page = static_cast<std::uint32_t>((ea_end - 1ULL) >> memory::guest_page_shift_4k);
+  constexpr std::uint32_t k_mmio_first_page =
+      memory::mmio_region_base >> memory::guest_page_shift_4k;
+  constexpr std::uint32_t k_mmio_end_page =
+      (memory::mmio_region_base + memory::mmio_region_size) >> memory::guest_page_shift_4k;
+  for (std::uint32_t p = first_page; p <= last_page; ++p) {
+    if (p >= k_mmio_first_page && p < k_mmio_end_page) {
+      continue;
     }
-  } else if (opc == 0U) {
-    // GPR store: STRB / STRH / STR Wt / STR Xt
-    const std::uint64_t src_val = ReadDarwinGpr64(ss, rt, /*sp_for_31=*/false);
-    std::memcpy(raw_buf.data(), &src_val, byte_width);
-    WriteFastmemMmioRawBytes(state, ea_guest_addr, raw_buf.data(), byte_width);
-  } else {
-    // GPR load: LDRB / LDRH / LDR Wt / LDR Xt / LDRSB / LDRSH / LDRSW
-    ReadFastmemMmioRawBytes(state, ea_guest_addr, raw_buf.data(), byte_width);
-    std::uint64_t loaded = 0ULL;
-    if (opc == 1U) {
-      std::memcpy(&loaded, raw_buf.data(), byte_width);
-    } else if (opc == 2U) {
-      // Signed load to 64-bit Xt (size_bits in {0, 1, 2})
-      if (size_bits == 0U) {
-        std::int8_t s8 = 0;
-        std::memcpy(&s8, raw_buf.data(), 1U);
-        loaded = static_cast<std::uint64_t>(static_cast<std::int64_t>(s8));
-      } else if (size_bits == 1U) {
-        std::int16_t s16 = 0;
-        std::memcpy(&s16, raw_buf.data(), 2U);
-        loaded = static_cast<std::uint64_t>(static_cast<std::int64_t>(s16));
-      } else {
-        std::int32_t s32 = 0;
-        std::memcpy(&s32, raw_buf.data(), 4U);
-        loaded = static_cast<std::uint64_t>(static_cast<std::int64_t>(s32));
-      }
-    } else {
-      // opc == 3U: Signed load to 32-bit Wt (upper 32 bits zeroed!)
-      if (size_bits == 0U) {
-        std::int8_t s8 = 0;
-        std::memcpy(&s8, raw_buf.data(), 1U);
-        loaded = static_cast<std::uint32_t>(static_cast<std::int32_t>(s8));
-      } else {
-        std::int16_t s16 = 0;
-        std::memcpy(&s16, raw_buf.data(), 2U);
-        loaded = static_cast<std::uint32_t>(static_cast<std::int32_t>(s16));
-      }
+    const memory::ShadowPageEntry entry = state.memory->shadow_page_table().Load(p);
+    if (is_store ? !entry.IsWritable() : !entry.IsReadable()) {
+      return false;
     }
-    WriteDarwinGpr64(ss, rt, loaded, /*sp_for_31=*/false);
   }
 
-  if (writeback_rn && (is_simd_fp || opc == 0U || rn != rt)) {
-    WriteDarwinGpr64(ss, rn, writeback_val, /*sp_for_31=*/true);
+  // Determine trampoline jump register: compiled Tier-1/Tier-2 frames always save x29/x30 at
+  // [sp + 0..15] with x29 == sp and saved_lr inside guest code (x30 is 100% dead!). Raw
+  // hand-assembled leaf stubs without a prologue preserve x30 and exit via dead x16 or x17.
+  const std::uint64_t host_sp = ReadDarwinGpr64(ss, 31U, /*sp_for_31=*/true);
+  const std::uint64_t host_fp = ReadDarwinGpr64(ss, 29U, /*sp_for_31=*/false);
+  bool x30_is_dead = false;
+  if (host_sp != 0ULL && (host_sp & 0xFULL) == 0ULL && host_sp == host_fp) {
+    std::uintptr_t saved_lr = 0U;
+    std::memcpy(&saved_lr, std::bit_cast<const void*>(static_cast<std::uintptr_t>(host_sp + 8ULL)),
+                sizeof(saved_lr));
+    x30_is_dead = A64ExceptionHandler::IsGuestCodePc(state.code_cache, saved_lr);
   }
-  AdvanceDarwinPc(ss, host_pc + 4U);
+  std::uint8_t jump_reg = 0U;  // x30
+  if (!x30_is_dead) {
+    const bool x16_live =
+        (base_rn == 16U) ||
+        (!is_store &&
+         (op == FastmemMmioOpKind::kGprLoadUnsigned || op == FastmemMmioOpKind::kGprLoadSigned64 ||
+          op == FastmemMmioOpKind::kGprLoadSigned32) &&
+         rt == 16U) ||
+        (!is_store &&
+         (op == FastmemMmioOpKind::kGprPairLoad || op == FastmemMmioOpKind::kGprPairLoadSigned) &&
+         (rt == 16U || rt2 == 16U)) ||
+        (writeback_rn && wb_rn == 16U);
+    jump_reg = x16_live ? 2U : 1U;
+  }
+
+  // Populate FastmemMmioTrapContext strictly from Darwin ucontext (0 locks, 0 callbacks!).
+  FastmemMmioTrapContext& trap = state.fastmem_mmio_trap;
+  for (std::uint32_t r = 0U; r <= 28U; ++r) {
+    trap.gpr[r] = (r == 18U) ? 0ULL : ss.__x[r];
+  }
+  trap.gpr[29] = host_fp;
+  trap.gpr[30] = ReadDarwinGpr64(ss, 30U, /*sp_for_31=*/false);
+  trap.gpr[31] = 0ULL;
+  std::memcpy(trap.vec.data(), ns.__v, sizeof(trap.vec));
+  trap.resume_pc = static_cast<std::uint64_t>(host_pc) + 4ULL;
+  trap.cpsr_nzcv = static_cast<std::uint64_t>(ss.__cpsr & 0xF0000000U);
+  trap.saved_fpcr = static_cast<std::uint64_t>(ns.__fpcr);
+  trap.saved_fpsr = static_cast<std::uint64_t>(ns.__fpsr);
+  trap.guest_ea = ea_guest_addr;
+  trap.byte_width = elem_bytes;
+  trap.op = op;
+  trap.rt = rt;
+  trap.rt2 = rt2;
+  trap.wb_rn = (writeback_rn && wb_rn < 31U) ? static_cast<std::uint8_t>(wb_rn) : 0xFFU;
+  trap.writeback_val = writeback_val;
+  trap.jump_reg = jump_reg;
+  trap.active = 1U;
+  std::atomic_signal_fence(std::memory_order_release);
+
+  // If writeback targeted SP (r31), update SP in ucontext directly before trampoline entry.
+  if (writeback_rn && wb_rn == 31U) {
+    WriteDarwinGpr64(ss, 31U, writeback_val, /*sp_for_31=*/true);
+  }
+
+  // Redirect execution out of signal context into MAP_JIT FastmemMmioTrampoline!
+  ss.__x[0] = reinterpret_cast<std::uintptr_t>(&state);
+  ss.__x[1] = reinterpret_cast<std::uintptr_t>(&trap);
+  AdvanceDarwinPc(ss, reinterpret_cast<std::uintptr_t>(trampoline));
   return true;
+}
+
+// [CPU-NEW-03] / [S6-CPU-03]: If a JIT/AOT inline FEAT_LSE atomic RMW/CAS faulted after
+// incrementing `granule.lse_in_flight` (+1) and is NOT resuming, balance it with `-1` using the
+// faulting instruction's `Rn` register address (not `info->si_addr`, which may point to a second
+// straddling page on unaligned ops!).
+void RollbackFaultingLseInFlight(const ActiveGuestThreadState& state, std::uintptr_t host_pc,
+                                 const void* ucontext_ptr,
+                                 std::uint32_t fallback_guest_addr) noexcept {
+  if (host_pc == 0U || (host_pc & 3U) != 0U) {
+    return;
+  }
+  ReservationTable* const rsv_table = g_reservation_table.load(std::memory_order_acquire);
+  if (rsv_table == nullptr) {
+    return;
+  }
+  std::uint32_t fault_insn = 0U;
+  std::memcpy(&fault_insn, std::bit_cast<const void*>(host_pc), sizeof(fault_insn));
+  const bool is_lse_cas = (fault_insn & 0xBFA07C00U) == 0x88A07C00U;
+  const bool is_lse_rmw = (fault_insn & 0xBB200C00U) == 0xB8200000U;
+  if (!is_lse_cas && !is_lse_rmw) {
+    return;
+  }
+  std::uint32_t rollback_guest_addr = fallback_guest_addr;
+  if (ucontext_ptr != nullptr) {
+    const auto* uc = static_cast<const ucontext_t*>(ucontext_ptr);
+    if (uc->uc_mcontext != nullptr) {
+      const std::uint32_t rn = (fault_insn >> 5U) & 0x1FU;
+      const std::uint64_t host_rn = ReadDarwinGpr64(uc->uc_mcontext->__ss, rn, /*sp_for_31=*/true);
+      std::uint32_t guest_ea_from_rn = 0U;
+      if (TryTranslateFaultAddress(state.memory, static_cast<std::uintptr_t>(host_rn),
+                                   &guest_ea_from_rn)) {
+        rollback_guest_addr = guest_ea_from_rn;
+      }
+    }
+  }
+  ReservationGranule& gran = rsv_table->GranuleFor(rollback_guest_addr);
+  std::uint32_t cur = gran.lse_in_flight.load(std::memory_order_acquire);
+  while (cur > 0U && !gran.lse_in_flight.compare_exchange_weak(
+                         cur, cur - 1U, std::memory_order_acq_rel, std::memory_order_acquire)) {
+  }
 }
 
 #endif  // defined(__arm64__)
@@ -578,6 +1125,7 @@ ScopedActiveGuestContext::ScopedActiveGuestContext(ppc::PPCContext* ctx, memory:
     tls_active_guest.unwinding_for_termination = false;
   }
   tls_active_guest.last_fault = GuestFaultRecord{};
+  tls_active_guest.fastmem_mmio_trap.active = 0U;
   std::atomic_signal_fence(std::memory_order_release);
 }
 
@@ -617,6 +1165,9 @@ bool A64ExceptionHandler::Install() {
   }
 
   EnsureStateKey();
+#if defined(__arm64__)
+  EnsureFastmemMmioTrampoline();
+#endif
   std::unique_lock lock(g_handler_mutex);
   if (g_install_refcount.load(std::memory_order_relaxed) == 0U) {
     struct sigaction sa{};
@@ -853,10 +1404,11 @@ void A64ExceptionHandler::SignalHandler(int sig, siginfo_t* info, void* ucontext
 
   if (addr_in_guest_mem && (pc_in_jit || pc_in_safe_helper)) {
 #if defined(__arm64__)
-    // CPU-OPT-6: Fastmem 0x7F000000..0x7FFFFFFF MMIO trap recovery for both Tier-1 A64Emitter
-    // and Tier-2 .xlaot MAP_JIT code!
-    if (pc_in_jit && memory::Memory::IsMmioWindowAddress(guest_addr) &&
-        TryRecoverFastmemMmio(state, host_pc, ucontext_ptr)) {
+    // CPU-OPT-6 / S6-CPU-04: Fastmem [0x7F000000, 0x7FFFFFFF] MMIO trap recovery (including
+    // boundary-straddling 0x7EFFFFFE/0x7FFFFFFE accesses and dcbz DC ZVA / STP) via async-signal-
+    // safe ucontext redirect to MAP_JIT FastmemMmioTrampoline (normal thread context!).
+    if (pc_in_jit && memory::Memory::OverlapsMmioWindow(guest_addr, 128U) &&
+        TryPrepareFastmemMmioTrap(state, host_pc, ucontext_ptr)) {
       return;
     }
 #endif
@@ -884,26 +1436,11 @@ void A64ExceptionHandler::SignalHandler(int sig, siginfo_t* info, void* ucontext
       }
     }
 
-    // [CPU-NEW-03]: If a JIT/AOT inline FEAT_LSE atomic RMW/CAS faulted after incrementing
-    // `granule.lse_in_flight` (+1) and is NOT resuming, balance it with `-1` before unwinding so
-    // sibling threads on the same 128 B granule stripe never spin waiting on an aborted LSE op.
-    if (pc_in_jit && host_pc != 0U && (host_pc & 3U) == 0U) {
-      if (ReservationTable* const rsv_table = g_reservation_table.load(std::memory_order_acquire);
-          rsv_table != nullptr) {
-        std::uint32_t fault_insn = 0U;
-        std::memcpy(&fault_insn, std::bit_cast<const void*>(host_pc), sizeof(fault_insn));
-        const bool is_lse_cas = (fault_insn & 0xBFA07C00U) == 0x88A07C00U;
-        const bool is_lse_rmw = (fault_insn & 0xBB200C00U) == 0xB8200000U;
-        if (is_lse_cas || is_lse_rmw) {
-          ReservationGranule& gran = rsv_table->GranuleFor(guest_addr);
-          std::uint32_t cur = gran.lse_in_flight.load(std::memory_order_acquire);
-          while (cur > 0U &&
-                 !gran.lse_in_flight.compare_exchange_weak(cur, cur - 1U, std::memory_order_acq_rel,
-                                                           std::memory_order_acquire)) {
-          }
-        }
-      }
+#if defined(__arm64__)
+    if (pc_in_jit) {
+      RollbackFaultingLseInFlight(state, host_pc, ucontext_ptr, guest_addr);
     }
+#endif
 
     state.last_fault = GuestFaultRecord{
         .signal_number = sig,
@@ -923,6 +1460,9 @@ void A64ExceptionHandler::SignalHandler(int sig, siginfo_t* info, void* ucontext
       ::siglongjmp(*state.recovery_jmp, sig);
     }
   } else if (pc_in_jit && can_recover) {
+#if defined(__arm64__)
+    RollbackFaultingLseInFlight(state, host_pc, ucontext_ptr, 0U);
+#endif
     state.last_fault = GuestFaultRecord{
         .signal_number = sig,
         .kind = GuestFaultKind::kUnknownHostFault,

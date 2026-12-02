@@ -236,10 +236,13 @@ void LiftAluInstruction(const ClauseInstruction& ci, LiftContext& ctx, ShaderBlo
       (alu.export_data && alu.scalar_dest_rel) ? (~(vm | sm) & 0xFU) : 0U);
 
   const bool has_vec = alu.has_vector_op();
-  // When export_data overlaps vm & sm for constant 1.0f with retain_prev, no scalar op is needed.
+  // When export_data overlaps vm & sm for constant 1.0f with retain_prev or reserved scalar
+  // opcode, no scalar op is needed.
   const bool has_sca =
       alu.has_scalar_op() &&
-      (!alu.export_data || alu.scalar_opc != AluScalarOpcode::kRetainPrev || sca_export_mask != 0U);
+      (!alu.export_data ||
+       (alu.scalar_opc != AluScalarOpcode::kRetainPrev && !IsAluScalarReserved(alu.scalar_opc)) ||
+       sca_export_mask != 0U);
   if (!has_vec && !has_sca && const0_export_mask == 0U && const1_export_mask == 0U) {
     return;
   }
@@ -299,7 +302,6 @@ void LiftAluInstruction(const ClauseInstruction& ci, LiftContext& ctx, ShaderBlo
   };
 
   // Lift vector half.
-  bool vec_uses_const = false;
   if (has_vec) {
     ir.has_vector = true;
     ir.vector_ssa_id = ctx.module.AllocateSsaId();
@@ -307,9 +309,6 @@ void LiftAluInstruction(const ClauseInstruction& ci, LiftContext& ctx, ShaderBlo
     ir.vector_operand_count = static_cast<std::uint8_t>(AluVectorOperandCount(alu.vector_opc));
     for (std::uint32_t i = 0U; i < ir.vector_operand_count; ++i) {
       ir.vector_operands[i] = BuildAluOperand(alu, i);
-      if (alu.src_is_const[i]) {
-        vec_uses_const = true;
-      }
     }
     ir.vector_write_mask = alu.vector_write_mask;
     ir.vector_clamp = alu.vector_clamp;
@@ -363,7 +362,8 @@ void LiftAluInstruction(const ClauseInstruction& ci, LiftContext& ctx, ShaderBlo
       IrOperand c_op{};
       c_op.kind = IrOperandKind::kFloatConst;
       c_op.index = RawScalarConstIndex(alu);
-      const bool const_flag = vec_uses_const ? alu.const_1_rel_abs : alu.const_0_rel_abs;
+      const bool uses_c1 = (static_cast<std::uint32_t>(alu.scalar_opc) & 1U) != 0U;
+      const bool const_flag = uses_c1 ? alu.const_1_rel_abs : alu.const_0_rel_abs;
       c_op.is_relative = alu.abs_constants ? false : const_flag;
       c_op.rel_reg = alu.relative_addressing;
       c_op.abs = alu.abs_constants ? const_flag : false;

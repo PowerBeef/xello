@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -67,6 +68,14 @@ inline constexpr std::uint32_t fionread = 0x4004667FU;
 inline constexpr std::int32_t sd_receive = 0;
 inline constexpr std::int32_t sd_send = 1;
 inline constexpr std::int32_t sd_both = 2;
+
+// Winsock WSAEventSelect network event bitmask constants.
+inline constexpr std::uint32_t fd_read_event = 0x00000001U;
+inline constexpr std::uint32_t fd_write_event = 0x00000002U;
+inline constexpr std::uint32_t fd_accept_event = 0x00000008U;
+inline constexpr std::uint32_t fd_close_event = 0x00000020U;
+
+using SocketEventCallback = std::function<void(std::uint32_t sock, std::uint32_t network_events)>;
 
 // Standard Winsock WSA* error codes.
 inline constexpr std::int32_t wsa_eintr = 10004;
@@ -237,6 +246,14 @@ class INetworkSystem {
   virtual std::uint32_t Accept(std::uint32_t sock, SocketAddress* out_addr) = 0;
   virtual std::int32_t Select(SelectFdSet* readfds, SelectFdSet* writefds, SelectFdSet* exceptfds,
                               std::int64_t timeout_us) = 0;
+  // Optional WSAEventSelect-style readiness notification hook invoked outside internal locks.
+  virtual std::int32_t RegisterSocketEventCallback(std::uint32_t sock, std::uint32_t network_events,
+                                                   SocketEventCallback callback) {
+    (void)sock;
+    (void)network_events;
+    (void)callback;
+    return 0;
+  }
   virtual std::int32_t Recv(std::uint32_t sock, std::span<std::uint8_t> buf,
                             std::int32_t flags) = 0;
   virtual std::int32_t RecvFrom(std::uint32_t sock, std::span<std::uint8_t> buf, std::int32_t flags,

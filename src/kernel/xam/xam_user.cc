@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 #include "xello/base/bit_ops.h"
+#include "xello/base/logging.h"
 #include "xello/kernel/hle_abi.h"
 #include "xello/kernel/kernel_state.h"
 #include "xello/kernel/profile_manager.h"
@@ -125,18 +126,25 @@ class XEmptyStatsEnumerator final : public detail::XEnumerator {
   return user_index;
 }
 
-[[nodiscard]] std::uint32_t ComputeSettingExtraBytes(const ProfileSetting& s) noexcept {
-  if (s.source == SettingSource::kNoValue) {
-    return 0U;
+[[nodiscard]] std::uint32_t ComputeSettingExtraBytes(const ProfileSetting& s,
+                                                     bool reserve_max_from_id) noexcept {
+  const std::uint32_t encoded_max = (s.setting_id >> 16U) & 0x0FFFU;
+  std::uint32_t actual = 0U;
+  if (s.source != SettingSource::kNoValue) {
+    if (s.type == SettingDataType::kUnicode) {
+      const std::size_t units = detail::CountUtf16BeCodeUnits(s.unicode_value) + 1U;
+      actual = base::AlignUp<std::uint32_t>(
+          static_cast<std::uint32_t>(units * sizeof(std::uint16_t)), 4U);
+    } else if (s.type == SettingDataType::kBinary) {
+      actual = base::AlignUp<std::uint32_t>(static_cast<std::uint32_t>(s.binary_value.size()), 4U);
+    }
   }
-  if (s.type == SettingDataType::kUnicode) {
-    const std::size_t bytes = (s.unicode_value.size() + 1U) * sizeof(std::uint16_t);
-    return base::AlignUp<std::uint32_t>(static_cast<std::uint32_t>(bytes), 4U);
+  if (reserve_max_from_id &&
+      (s.type == SettingDataType::kUnicode || s.type == SettingDataType::kBinary)) {
+    const auto max_aligned = base::AlignUp<std::uint32_t>(encoded_max, 4U);
+    return std::max(actual, max_aligned);
   }
-  if (s.type == SettingDataType::kBinary) {
-    return base::AlignUp<std::uint32_t>(static_cast<std::uint32_t>(s.binary_value.size()), 4U);
-  }
-  return 0U;
+  return actual;
 }
 
 void HandleReadProfileSettingsCommon(KernelState& ks, cpu::ppc::PPCContext& ctx,
@@ -147,7 +155,13 @@ void HandleReadProfileSettingsCommon(KernelState& ks, cpu::ppc::PPCContext& ctx,
                                      std::uint32_t overlapped_ptr) {
   const auto finish = [&](std::uint32_t err) {
     if (overlapped_ptr != 0U) {
-      CompleteOverlapped(ks, overlapped_ptr, err, err, 0U);
+      if (ks.memory() == nullptr ||
+          !detail::IsGuestRangeAccessible(*ks.memory(), overlapped_ptr, sizeof(GuestXamOverlapped),
+                                          /*require_write=*/true)) {
+        ReturnU32(ctx, x_error_invalid_parameter);
+        return;
+      }
+      CompleteOverlapped(ks, overlapped_ptr, err, (err == x_error_success) ? 0U : err, 0U);
       ReturnU32(ctx, x_error_io_pending);
     } else {
       ReturnU32(ctx, err);
@@ -155,125 +169,193 @@ void HandleReadProfileSettingsCommon(KernelState& ks, cpu::ppc::PPCContext& ctx,
   };
 
   if (ks.memory() == nullptr || !ks.memory()->IsInitialized() || setting_count == 0U ||
-      setting_ids_ptr == 0U || buffer_size_ptr == 0U) {
+      setting_count > 1024U || setting_ids_ptr == 0U || buffer_size_ptr == 0U ||
+      !detail::IsGuestRangeAccessible(*ks.memory(), setting_ids_ptr,
+                                      static_cast<std::size_t>(setting_count) * 4U,
+                                      /*require_write=*/false) ||
+      !detail::IsGuestRangeAccessible(*ks.memory(), buffer_size_ptr, sizeof(std::uint32_t),
+                                      /*require_write=*/true)) {
+    finish(x_error_invalid_parameter);
+    return;
+  }
+
+  if (xuid_count > 0U &&
+      (xuids_ptr == 0U || xuid_count > 64U ||
+       !detail::IsGuestRangeAccessible(*ks.memory(), xuids_ptr,
+                                       static_cast<std::size_t>(xuid_count) * sizeof(std::uint64_t),
+                                       /*require_write=*/false))) {
     finish(x_error_invalid_parameter);
     return;
   }
 
   ProfileManager& pm = GetXamState(ks).profile_manager();
   const std::uint32_t eff_title_id = (title_id != 0U) ? title_id : ks.title_id();
+  const bool is_size_query = (buffer_ptr == 0U);
 
-  std::uint32_t target_user = user_index;
-  std::uint64_t target_xuid = 0U;
-  if (xuid_count > 0U && xuids_ptr != 0U) {
-    target_xuid = ks.memory()->Read<std::uint64_t>(xuids_ptr);
-    if (const auto idx = pm.FindUserIndexByXuid(target_xuid); idx.has_value()) {
-      target_user = *idx;
-    } else {
-      finish(x_error_no_such_user);
-      return;
+  struct TargetUserEntry {
+    bool signed_in = false;
+    std::uint32_t user_index = 0U;
+    std::uint64_t xuid = 0U;
+  };
+  std::vector<TargetUserEntry> targets;
+  if (xuid_count > 0U) {
+    targets.reserve(xuid_count);
+    for (std::uint32_t u = 0U; u < xuid_count; ++u) {
+      const auto req_xuid = ks.memory()->Read<std::uint64_t>(
+          xuids_ptr + (u * static_cast<std::uint32_t>(sizeof(std::uint64_t))));
+      TargetUserEntry entry{};
+      entry.xuid = req_xuid;
+      if (const auto idx = pm.FindUserIndexByXuid(req_xuid); idx.has_value()) {
+        entry.signed_in = true;
+        entry.user_index = *idx;
+      } else if (xuid_count == 1U && !is_size_query) {
+        finish(x_error_no_such_user);
+        return;
+      }
+      targets.push_back(entry);
     }
   } else {
-    target_user = ResolveEffectiveUserIndex(pm, user_index);
+    const std::uint32_t target_user = ResolveEffectiveUserIndex(pm, user_index);
     const auto prof = pm.GetProfile(target_user);
-    if (!prof.has_value()) {
+    if (!prof.has_value() && (!is_size_query || user_index != user_index_any)) {
       finish(x_error_no_such_user);
       return;
     }
-    target_xuid = prof->xuid;
+    TargetUserEntry entry{};
+    entry.signed_in = prof.has_value();
+    entry.user_index = target_user;
+    entry.xuid = prof.has_value() ? prof->xuid : 0U;
+    targets.push_back(entry);
   }
 
-  std::vector<ProfileSetting> settings;
-  settings.reserve(setting_count);
-  std::uint32_t extra_bytes = 0U;
+  std::vector<std::uint32_t> setting_ids(setting_count);
   for (std::uint32_t i = 0U; i < setting_count; ++i) {
-    const auto id = ks.memory()->Read<std::uint32_t>(setting_ids_ptr + (i * 4U));
-    ProfileSetting s{};
-    (void)pm.ReadSetting(target_user, eff_title_id, id, &s);
-    extra_bytes += ComputeSettingExtraBytes(s);
-    settings.push_back(std::move(s));
+    setting_ids[i] = ks.memory()->Read<std::uint32_t>(setting_ids_ptr + (i * 4U));
+  }
+
+  const std::uint32_t total_entries = static_cast<std::uint32_t>(targets.size()) * setting_count;
+  std::vector<ProfileSetting> settings;
+  settings.reserve(total_entries);
+  std::uint32_t actual_extra_bytes = 0U;
+  std::uint32_t size_query_extra_bytes = 0U;
+
+  for (const TargetUserEntry& target : targets) {
+    for (const std::uint32_t id : setting_ids) {
+      ProfileSetting s{};
+      if (target.signed_in) {
+        (void)pm.ReadSetting(target.user_index, eff_title_id, id, &s);
+      } else {
+        s.setting_id = id;
+        s.type = DataTypeFromSettingId(id);
+        s.source = SettingSource::kNoValue;
+      }
+      actual_extra_bytes += ComputeSettingExtraBytes(s, /*reserve_max_from_id=*/false);
+      size_query_extra_bytes += ComputeSettingExtraBytes(s, /*reserve_max_from_id=*/true);
+      settings.push_back(std::move(s));
+    }
   }
 
   const std::uint32_t header_and_array_size =
       static_cast<std::uint32_t>(sizeof(GuestXUserReadProfileSettingsResult)) +
-      (setting_count * static_cast<std::uint32_t>(sizeof(GuestXUserProfileSetting)));
-  const std::uint32_t required_size = header_and_array_size + extra_bytes;
+      (total_entries * static_cast<std::uint32_t>(sizeof(GuestXUserProfileSetting)));
+  const std::uint32_t actual_required_size = header_and_array_size + actual_extra_bytes;
+  const std::uint32_t query_required_size = header_and_array_size + size_query_extra_bytes;
 
   const auto provided_size = ks.memory()->Read<std::uint32_t>(buffer_size_ptr);
-  ks.memory()->Write<std::uint32_t>(buffer_size_ptr, required_size);
 
-  if (buffer_ptr == 0U || provided_size < required_size) {
+  XELLO_LOG_DEBUG(base::LogCategory::kKernel,
+                  "XamUserReadProfileSettings(title=0x{:08X}, user={}, xuids={}, settings={}, "
+                  "provided={}, actual_req={}, query_req={}, buf=0x{:08X}, ov=0x{:08X})",
+                  eff_title_id, user_index, xuid_count, setting_count, provided_size,
+                  actual_required_size, query_required_size, buffer_ptr, overlapped_ptr);
+
+  if (is_size_query || provided_size < actual_required_size) {
+    ks.memory()->Write<std::uint32_t>(buffer_size_ptr,
+                                      is_size_query ? query_required_size : actual_required_size);
     // Size-query / insufficient-buffer must return ERROR_INSUFFICIENT_BUFFER synchronously
     // even when an overlapped pointer is provided.
     ReturnU32(ctx, x_error_insufficient_buffer);
     return;
   }
 
-  ks.memory()->ZeroGuest(buffer_ptr, required_size);
+  if (!detail::IsGuestRangeAccessible(*ks.memory(), buffer_ptr, actual_required_size,
+                                      /*require_write=*/true)) {
+    finish(x_error_invalid_parameter);
+    return;
+  }
+
+  ks.memory()->Write<std::uint32_t>(buffer_size_ptr, actual_required_size);
+  ks.memory()->ZeroGuest(buffer_ptr, actual_required_size);
 
   const std::uint32_t settings_array_ptr =
       buffer_ptr + static_cast<std::uint32_t>(sizeof(GuestXUserReadProfileSettingsResult));
   GuestXUserReadProfileSettingsResult header{};
-  header.settings_count = setting_count;
+  header.settings_count = total_entries;
   header.settings_ptr = settings_array_ptr;
   ks.memory()->CopyToGuest(buffer_ptr, &header, sizeof(header));
 
   std::uint32_t extra_cursor = buffer_ptr + header_and_array_size;
-  for (std::uint32_t i = 0U; i < setting_count; ++i) {
-    const ProfileSetting& s = settings[i];
-    GuestXUserProfileSetting out{};
-    out.source = static_cast<std::uint32_t>(s.source);
-    if (xuid_count > 0U) {
-      out.user.xuid = target_xuid;
-    } else {
-      out.user.user_index = target_user;
-    }
-    out.setting_id = s.setting_id;
-    out.data.type = static_cast<std::uint8_t>(s.type);
-
-    if (s.source != SettingSource::kNoValue) {
-      switch (s.type) {
-        case SettingDataType::kContext:
-        case SettingDataType::kInt32:
-          out.data.value.s32 = s.int32_value;
-          break;
-        case SettingDataType::kInt64:
-        case SettingDataType::kDateTime:
-          out.data.value.s64 = s.int64_value;
-          break;
-        case SettingDataType::kFloat:
-          out.data.value.f32 = s.float_value;
-          break;
-        case SettingDataType::kDouble:
-          out.data.value.f64 = s.double_value;
-          break;
-        case SettingDataType::kUnicode: {
-          const std::size_t units = s.unicode_value.size() + 1U;
-          const auto byte_size = static_cast<std::uint32_t>(units * sizeof(std::uint16_t));
-          (void)detail::WriteGuestUtf16BeString(*ks.memory(), extra_cursor, s.unicode_value, units);
-          out.data.value.unicode.size = byte_size;
-          out.data.value.unicode.ptr = extra_cursor;
-          extra_cursor += base::AlignUp<std::uint32_t>(byte_size, 4U);
-          break;
-        }
-        case SettingDataType::kBinary: {
-          const auto byte_size = static_cast<std::uint32_t>(s.binary_value.size());
-          if (byte_size > 0U) {
-            ks.memory()->CopyToGuest(extra_cursor, s.binary_value.data(), byte_size);
-          }
-          out.data.value.binary.size = byte_size;
-          out.data.value.binary.ptr = (byte_size > 0U) ? extra_cursor : 0U;
-          extra_cursor += base::AlignUp<std::uint32_t>(byte_size, 4U);
-          break;
-        }
-        case SettingDataType::kNull:
-          break;
+  std::uint32_t out_index = 0U;
+  for (const TargetUserEntry& target : targets) {
+    for (std::uint32_t i = 0U; i < setting_count; ++i, ++out_index) {
+      const ProfileSetting& s = settings[out_index];
+      GuestXUserProfileSetting out{};
+      out.source = static_cast<std::uint32_t>(s.source);
+      if (xuid_count > 0U) {
+        out.user.xuid = target.xuid;
+      } else {
+        out.user.user_index = target.user_index;
       }
-    }
+      out.setting_id = s.setting_id;
+      out.data.type = static_cast<std::uint8_t>(s.type);
 
-    const std::uint32_t entry_addr =
-        settings_array_ptr + (i * static_cast<std::uint32_t>(sizeof(GuestXUserProfileSetting)));
-    ks.memory()->CopyToGuest(entry_addr, &out, sizeof(out));
+      if (s.source != SettingSource::kNoValue) {
+        switch (s.type) {
+          case SettingDataType::kContext:
+          case SettingDataType::kInt32:
+            out.data.value.s32 = s.int32_value;
+            break;
+          case SettingDataType::kInt64:
+          case SettingDataType::kDateTime:
+            out.data.value.s64 = s.int64_value;
+            break;
+          case SettingDataType::kFloat:
+            out.data.value.f32 = s.float_value;
+            break;
+          case SettingDataType::kDouble:
+            out.data.value.f64 = s.double_value;
+            break;
+          case SettingDataType::kUnicode: {
+            const std::size_t max_units = detail::CountUtf16BeCodeUnits(s.unicode_value) + 1U;
+            const std::size_t written = detail::WriteGuestUtf16BeString(*ks.memory(), extra_cursor,
+                                                                        s.unicode_value, max_units);
+            const auto byte_size =
+                static_cast<std::uint32_t>((written + 1U) * sizeof(std::uint16_t));
+            out.data.value.unicode.size = byte_size;
+            out.data.value.unicode.ptr = extra_cursor;
+            extra_cursor += base::AlignUp<std::uint32_t>(byte_size, 4U);
+            break;
+          }
+          case SettingDataType::kBinary: {
+            const auto byte_size = static_cast<std::uint32_t>(s.binary_value.size());
+            if (byte_size > 0U) {
+              ks.memory()->CopyToGuest(extra_cursor, s.binary_value.data(), byte_size);
+            }
+            out.data.value.binary.size = byte_size;
+            out.data.value.binary.ptr = (byte_size > 0U) ? extra_cursor : 0U;
+            extra_cursor += base::AlignUp<std::uint32_t>(byte_size, 4U);
+            break;
+          }
+          case SettingDataType::kNull:
+            break;
+        }
+      }
+
+      const std::uint32_t entry_addr =
+          settings_array_ptr +
+          (out_index * static_cast<std::uint32_t>(sizeof(GuestXUserProfileSetting)));
+      ks.memory()->CopyToGuest(entry_addr, &out, sizeof(out));
+    }
   }
 
   finish(x_error_success);
@@ -455,15 +537,25 @@ void XamUserWriteProfileSettings_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx
 
   const auto finish = [&](std::uint32_t err) {
     if (overlapped_ptr != 0U) {
-      CompleteOverlapped(ks, overlapped_ptr, err, err, 0U);
+      if (ks.memory() == nullptr ||
+          !detail::IsGuestRangeAccessible(*ks.memory(), overlapped_ptr, sizeof(GuestXamOverlapped),
+                                          /*require_write=*/true)) {
+        ReturnU32(ctx, x_error_invalid_parameter);
+        return;
+      }
+      CompleteOverlapped(ks, overlapped_ptr, err, (err == x_error_success) ? 0U : err, 0U);
       ReturnU32(ctx, x_error_io_pending);
     } else {
       ReturnU32(ctx, err);
     }
   };
 
-  if (ks.memory() == nullptr || !ks.memory()->IsInitialized() || count == 0U ||
-      settings_ptr == 0U) {
+  if (ks.memory() == nullptr || !ks.memory()->IsInitialized() || count == 0U || count > 1024U ||
+      settings_ptr == 0U ||
+      !detail::IsGuestRangeAccessible(
+          *ks.memory(), settings_ptr,
+          static_cast<std::size_t>(count) * sizeof(GuestXUserProfileSetting),
+          /*require_write=*/false)) {
     finish(x_error_invalid_parameter);
     return;
   }
@@ -476,6 +568,9 @@ void XamUserWriteProfileSettings_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx
   }
 
   const std::uint32_t eff_title_id = (title_id != 0U) ? title_id : ks.title_id();
+  XELLO_LOG_DEBUG(base::LogCategory::kKernel,
+                  "XamUserWriteProfileSettings(title=0x{:08X}, user={}, count={}, ov=0x{:08X})",
+                  eff_title_id, target_user, count, overlapped_ptr);
   for (std::uint32_t i = 0U; i < count; ++i) {
     GuestXUserProfileSetting raw{};
     const std::uint32_t addr =
@@ -506,9 +601,11 @@ void XamUserWriteProfileSettings_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx
         setting.double_value = raw.data.value.f64.Value();
         break;
       case SettingDataType::kUnicode: {
-        const std::uint32_t byte_len = raw.data.value.unicode.size.Value();
+        const std::uint32_t byte_len = std::min(raw.data.value.unicode.size.Value(), 8192U);
         const std::uint32_t str_ptr = raw.data.value.unicode.ptr.Value();
-        if (str_ptr != 0U && byte_len >= 2U) {
+        if (str_ptr != 0U && byte_len >= 2U &&
+            detail::IsGuestRangeAccessible(*ks.memory(), str_ptr, byte_len,
+                                           /*require_write=*/false)) {
           setting.unicode_value =
               detail::ReadGuestUtf16BeString(*ks.memory(), str_ptr, byte_len / 2U);
         }
@@ -517,7 +614,9 @@ void XamUserWriteProfileSettings_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx
       case SettingDataType::kBinary: {
         const std::uint32_t byte_len = std::min(raw.data.value.binary.size.Value(), 65536U);
         const std::uint32_t bin_ptr = raw.data.value.binary.ptr.Value();
-        if (bin_ptr != 0U && byte_len > 0U) {
+        if (bin_ptr != 0U && byte_len > 0U &&
+            detail::IsGuestRangeAccessible(*ks.memory(), bin_ptr, byte_len,
+                                           /*require_write=*/false)) {
           setting.binary_value.resize(byte_len);
           ks.memory()->CopyFromGuest(setting.binary_value.data(), bin_ptr, byte_len);
         }

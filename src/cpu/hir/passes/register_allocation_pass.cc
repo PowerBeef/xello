@@ -266,11 +266,15 @@ bool RegisterAllocationPass::Run(HIRModule& module, const CompilerOptions& optio
     }
   }
 
-  // 3. Full fixed-point backward CFG liveness across ALL edges (handles irreducible loops,
-  //    multi-entry loops, and arbitrarily nested back-edges cleanly; C-3).
+  // 3. Exact sparse per-value backward CFG liveness across ALL reachable edges (handles
+  //    irreducible loops, multi-entry loops, and arbitrarily nested back-edges in O(B + V) memory
+  //    instead of an O(B * V) dense bitset; C-3).
   const std::size_t num_vals = all_values.Size();
   if (num_vals > 0U) {
     constexpr std::uint32_t k_no_dense_idx = 0xFFFFFFFFU;
+    constexpr std::uint32_t k_no_def = 0xFFFFFFFFU;
+    constexpr std::uint32_t k_multi_def = 0xFFFFFFFEU;
+
     detail::SmallBuffer<std::uint32_t, 128U> val_to_dense;
     val_to_dense.Resize(module.ValueCount(), k_no_dense_idx);
     for (std::size_t i = 0U; i < num_vals; ++i) {
@@ -284,20 +288,38 @@ bool RegisterAllocationPass::Run(HIRModule& module, const CompilerOptions& optio
       ++reachable_count;
     }
 
-    const std::size_t words = (num_vals + 63U) / 64U;
-    const std::size_t total_words = static_cast<std::size_t>(num_blocks) * words;
-    detail::SmallBuffer<std::uint64_t, 256U> use_bits;
-    detail::SmallBuffer<std::uint64_t, 256U> def_bits;
-    detail::SmallBuffer<std::uint64_t, 256U> live_in;
-    detail::SmallBuffer<std::uint64_t, 256U> live_out;
-    use_bits.Resize(total_words, 0ULL);
-    def_bits.Resize(total_words, 0ULL);
-    live_in.Resize(total_words, 0ULL);
-    live_out.Resize(total_words, 0ULL);
+    detail::SmallBuffer<const HIRBlock*, 64U> block_by_ordinal;
+    block_by_ordinal.Resize(num_blocks, nullptr);
+    for (std::size_t ri = 0U; ri < reachable_count; ++ri) {
+      const HIRBlock* b = order[ri];
+      if (b->ordinal < num_blocks) {
+        block_by_ordinal[b->ordinal] = b;
+      }
+    }
+
+    struct ValBlockPair {
+      std::uint32_t dense = 0U;
+      std::uint32_t block_ord = 0U;
+    };
+
+    // Single pass over reachable blocks:
+    //  - Record each value's defining block (single-def fast path; k_multi_def + fallback list if
+    //    synthetic non-SSA IR defines a value in >1 reachable block).
+    //  - Collect deduplicated upward-exposed (value, block) uses. Strictly block-local SSA values
+    //    (>99% of values) emit zero upward-exposed entries and skip backward traversal completely.
+    detail::SmallBuffer<std::uint32_t, 128U> def_block;
+    detail::SmallBuffer<std::uint32_t, 128U> last_def_block;
+    detail::SmallBuffer<std::uint32_t, 128U> last_use_block;
+    def_block.Resize(num_vals, k_no_def);
+    last_def_block.Resize(num_vals, k_no_def);
+    last_use_block.Resize(num_vals, k_no_def);
+
+    detail::SmallBuffer<ValBlockPair, 128U> upward_uses;
+    detail::SmallBuffer<ValBlockPair, 16U> multi_defs;
 
     for (std::size_t ri = 0U; ri < reachable_count; ++ri) {
       const HIRBlock* b = order[ri];
-      const std::size_t row = static_cast<std::size_t>(b->ordinal) * words;
+      const std::uint32_t b_ord = b->ordinal;
       for (const HIRInstr* instr = b->instr_head; instr != nullptr; instr = instr->next) {
         const auto& info = instr->Info();
         auto record_use = [&](OperandKind kind, const Operand& op) {
@@ -309,10 +331,9 @@ bool RegisterAllocationPass::Run(HIRModule& module, const CompilerOptions& optio
           if (dense == k_no_dense_idx) {
             return;
           }
-          const std::size_t w = dense >> 6U;
-          const std::uint64_t bit = 1ULL << (dense & 63U);
-          if ((def_bits[row + w] & bit) == 0ULL) {
-            use_bits[row + w] |= bit;
+          if (last_def_block[dense] != b_ord && last_use_block[dense] != b_ord) {
+            last_use_block[dense] = b_ord;
+            upward_uses.PushBack(ValBlockPair{.dense = dense, .block_ord = b_ord});
           }
         };
         record_use(info.src1, instr->src1);
@@ -322,75 +343,152 @@ bool RegisterAllocationPass::Run(HIRModule& module, const CompilerOptions& optio
         if (instr->dest != nullptr && !instr->dest->IsConstant() &&
             instr->dest->ordinal < val_to_dense.Size()) {
           const std::uint32_t dense = val_to_dense[instr->dest->ordinal];
-          if (dense != k_no_dense_idx) {
-            def_bits[row + (dense >> 6U)] |= (1ULL << (dense & 63U));
+          if (dense != k_no_dense_idx && last_def_block[dense] != b_ord) {
+            if (def_block[dense] == k_no_def) {
+              def_block[dense] = b_ord;
+            } else {
+              if (def_block[dense] != k_multi_def) {
+                multi_defs.PushBack(ValBlockPair{.dense = dense, .block_ord = def_block[dense]});
+                def_block[dense] = k_multi_def;
+              }
+              multi_defs.PushBack(ValBlockPair{.dense = dense, .block_ord = b_ord});
+            }
+            last_def_block[dense] = b_ord;
           }
         }
       }
-      for (std::size_t w = 0U; w < words; ++w) {
-        live_in[row + w] = use_bits[row + w];
-      }
     }
 
-    bool changed = true;
-    while (changed) {
-      changed = false;
-      for (std::size_t ri = reachable_count; ri > 0U; --ri) {
-        const HIRBlock* b = order[ri - 1U];
-        const std::size_t row = static_cast<std::size_t>(b->ordinal) * words;
+    if (!upward_uses.Empty()) {
+      // Group upward-exposed uses by dense value via 2-pass counting sort (CSR; zero hash maps).
+      detail::SmallBuffer<std::uint32_t, 128U> use_offsets;
+      use_offsets.Resize(num_vals + 1U, 0U);
+      for (const ValBlockPair& p : upward_uses) {
+        ++use_offsets[p.dense + 1U];
+      }
+      for (std::size_t i = 0U; i < num_vals; ++i) {
+        use_offsets[i + 1U] += use_offsets[i];
+      }
 
-        for (const HIREdge* e = b->outgoing_edge_head; e != nullptr; e = e->src_next) {
-          if (e->dst == nullptr || !e->dst->reachable) {
+      detail::SmallBuffer<std::uint32_t, 128U> use_blocks;
+      use_blocks.Resize(upward_uses.Size(), 0U);
+      detail::SmallBuffer<std::uint32_t, 128U> cursor;
+      cursor.Resize(num_vals, 0U);
+      for (std::size_t i = 0U; i < num_vals; ++i) {
+        cursor[i] = use_offsets[i];
+      }
+      for (const ValBlockPair& p : upward_uses) {
+        use_blocks[cursor[p.dense]++] = p.block_ord;
+      }
+
+      // Optional CSR for rare synthetic multi-def values (empty on valid SSA IR).
+      detail::SmallBuffer<std::uint32_t, 16U> mdef_offsets;
+      detail::SmallBuffer<std::uint32_t, 16U> mdef_blocks;
+      detail::SmallBuffer<std::uint32_t, 16U> mdef_gen;
+      if (!multi_defs.Empty()) {
+        mdef_offsets.Resize(num_vals + 1U, 0U);
+        for (const ValBlockPair& p : multi_defs) {
+          ++mdef_offsets[p.dense + 1U];
+        }
+        for (std::size_t i = 0U; i < num_vals; ++i) {
+          mdef_offsets[i + 1U] += mdef_offsets[i];
+        }
+        mdef_blocks.Resize(multi_defs.Size(), 0U);
+        for (std::size_t i = 0U; i < num_vals; ++i) {
+          cursor[i] = mdef_offsets[i];
+        }
+        for (const ValBlockPair& p : multi_defs) {
+          mdef_blocks[cursor[p.dense]++] = p.block_ord;
+        }
+        mdef_gen.Resize(num_blocks, 0U);
+      }
+
+      // Per-value generational backward CFG walk (O(B) working memory total).
+      detail::SmallBuffer<std::uint32_t, 64U> in_gen;
+      detail::SmallBuffer<std::uint32_t, 64U> out_gen;
+      detail::SmallBuffer<std::uint32_t, 64U> worklist;
+      in_gen.Resize(num_blocks, 0U);
+      out_gen.Resize(num_blocks, 0U);
+      worklist.Reserve(reachable_count);
+
+      std::uint32_t gen = 0U;
+      for (std::size_t d = 0U; d < num_vals; ++d) {
+        const std::uint32_t u_begin = use_offsets[d];
+        const std::uint32_t u_end = use_offsets[d + 1U];
+        if (u_begin == u_end) {
+          continue;
+        }
+
+        ++gen;
+        if (gen == 0U) {
+          std::ranges::fill(in_gen.Span(), 0U);
+          std::ranges::fill(out_gen.Span(), 0U);
+          if (!mdef_gen.Empty()) {
+            std::ranges::fill(mdef_gen.Span(), 0U);
+          }
+          gen = 1U;
+        }
+
+        const std::uint32_t single_def = def_block[d];
+        const bool is_multi_def = (single_def == k_multi_def);
+        if (is_multi_def) {
+          const std::uint32_t md_begin = mdef_offsets[d];
+          const std::uint32_t md_end = mdef_offsets[d + 1U];
+          for (std::uint32_t mi = md_begin; mi < md_end; ++mi) {
+            mdef_gen[mdef_blocks[mi]] = gen;
+          }
+        }
+
+        HIRValue* v = all_values[d];
+        worklist.Clear();
+        for (std::uint32_t ui = u_begin; ui < u_end; ++ui) {
+          const std::uint32_t u_ord = use_blocks[ui];
+          if (in_gen[u_ord] != gen) {
+            in_gen[u_ord] = gen;
+            const std::uint32_t b_start = block_start[u_ord];
+            if (b_start < v->live_start) {
+              v->live_start = b_start;
+            }
+            if (b_start > v->live_end) {
+              v->live_end = b_start;
+            }
+            worklist.PushBack(u_ord);
+          }
+        }
+
+        while (!worklist.Empty()) {
+          const std::uint32_t cur_ord = worklist.Back();
+          worklist.PopBack();
+          const HIRBlock* cur = block_by_ordinal[cur_ord];
+          if (cur == nullptr) {
             continue;
           }
-          const std::size_t succ_row = static_cast<std::size_t>(e->dst->ordinal) * words;
-          for (std::size_t w = 0U; w < words; ++w) {
-            const std::uint64_t merged = live_out[row + w] | live_in[succ_row + w];
-            if (merged != live_out[row + w]) {
-              live_out[row + w] = merged;
-              changed = true;
+          for (const HIREdge* e = cur->incoming_edge_head; e != nullptr; e = e->dst_next) {
+            const HIRBlock* pred = e->src;
+            if (pred == nullptr || !pred->reachable) {
+              continue;
             }
-          }
-        }
-
-        for (std::size_t w = 0U; w < words; ++w) {
-          const std::uint64_t next_in =
-              use_bits[row + w] | (live_out[row + w] & ~def_bits[row + w]);
-          if (next_in != live_in[row + w]) {
-            live_in[row + w] = next_in;
-            changed = true;
-          }
-        }
-      }
-    }
-
-    for (std::size_t ri = 0U; ri < reachable_count; ++ri) {
-      const HIRBlock* b = order[ri];
-      const std::uint32_t b_start = block_start[b->ordinal];
-      const std::uint32_t b_end = block_end[b->ordinal];
-      const std::size_t row = static_cast<std::size_t>(b->ordinal) * words;
-
-      for (std::size_t w = 0U; w < words; ++w) {
-        std::uint64_t in_mask = live_in[row + w];
-        while (in_mask != 0ULL) {
-          const auto bit = static_cast<std::uint32_t>(std::countr_zero(in_mask));
-          in_mask &= (in_mask - 1ULL);
-          HIRValue* v = all_values[(w << 6U) + bit];
-          if (b_start < v->live_start) {
-            v->live_start = b_start;
-          }
-          if (b_start > v->live_end) {
-            v->live_end = b_start;
-          }
-        }
-
-        std::uint64_t out_mask = live_out[row + w];
-        while (out_mask != 0ULL) {
-          const auto bit = static_cast<std::uint32_t>(std::countr_zero(out_mask));
-          out_mask &= (out_mask - 1ULL);
-          HIRValue* v = all_values[(w << 6U) + bit];
-          if (b_end > v->live_end) {
-            v->live_end = b_end;
+            const std::uint32_t p_ord = pred->ordinal;
+            if (out_gen[p_ord] != gen) {
+              out_gen[p_ord] = gen;
+              const std::uint32_t p_end = block_end[p_ord];
+              if (p_end > v->live_end) {
+                v->live_end = p_end;
+              }
+            }
+            const bool defined_in_pred =
+                is_multi_def ? (mdef_gen[p_ord] == gen) : (p_ord == single_def);
+            if (!defined_in_pred && in_gen[p_ord] != gen) {
+              in_gen[p_ord] = gen;
+              const std::uint32_t p_start = block_start[p_ord];
+              if (p_start < v->live_start) {
+                v->live_start = p_start;
+              }
+              if (p_start > v->live_end) {
+                v->live_end = p_start;
+              }
+              worklist.PushBack(p_ord);
+            }
           }
         }
       }

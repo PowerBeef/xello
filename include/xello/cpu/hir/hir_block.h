@@ -60,6 +60,8 @@ static_assert(std::is_trivially_destructible_v<HIREdge>);
 struct HIRBlock {
   std::uint32_t ordinal = 0U;
   std::uint32_t rpo_index = 0U;
+  std::uint32_t dom_tin = 0U;
+  std::uint32_t dom_tout = 0U;
   std::uint32_t guest_pc_start = 0U;
   std::uint32_t guest_pc_end = 0U;
   bool reachable = true;
@@ -191,10 +193,17 @@ struct HIRBlock {
     outgoing_edge_count = 0U;
   }
 
-  // Returns true iff `this` dominates `other` using computed `idom` pointers.
+  // Returns true iff `this` dominates `other`. Uses O(1) dominator-tree Euler-tour timestamps
+  // when populated by ControlFlowAnalysisPass, with an `idom`-chain fallback for synthetic CFGs.
   [[nodiscard]] bool Dominates(const HIRBlock* other) const noexcept {
     if (other == nullptr) {
       return false;
+    }
+    if (this == other) {
+      return true;
+    }
+    if (dom_tout != 0U && other->dom_tout != 0U) {
+      return dom_tin <= other->dom_tin && other->dom_tout <= dom_tout;
     }
     const HIRBlock* cur = other;
     while (cur != nullptr) {

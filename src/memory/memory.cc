@@ -229,6 +229,32 @@ bool Memory::Initialize(const MemoryConfig& config) {
   return true;
 }
 
+void Memory::SetProtectZero(bool enabled) {
+  config_.protect_zero = enabled;
+  if (initialized_ && virtual_heap_4k_) {
+    virtual_heap_4k_->SetProtectZero(enabled);
+  }
+}
+
+void Memory::SetScribbleHeap(bool enabled) {
+  config_.scribble_heap = enabled;
+  if (!initialized_) {
+    return;
+  }
+  if (virtual_heap_4k_) {
+    virtual_heap_4k_->SetScribbleHeap(enabled);
+  }
+  if (virtual_heap_64k_) {
+    virtual_heap_64k_->SetScribbleHeap(enabled);
+  }
+  if (title_heap_) {
+    title_heap_->SetScribbleHeap(enabled);
+  }
+  if (physical_heap_) {
+    physical_heap_->SetScribbleHeap(enabled);
+  }
+}
+
 void Memory::Shutdown() {
   initialized_ = false;
   fastmem_mmio_guard_active_ = false;

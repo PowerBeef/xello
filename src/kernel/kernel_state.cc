@@ -197,8 +197,10 @@ void KernelState::Shutdown() {
 
   shutting_down_.store(true, std::memory_order_release);
 
-  // 1. Stop timer wheel first so no new timer DPCs are queued during teardown.
+  // 1. Stop timer wheel and async overlapped I/O worker before thread/memory teardown so no
+  //    background worker touches guest RAM or leaves a guest thread blocked on a full I/O queue.
   timer_wheel_.Shutdown();
+  ShutdownAsyncIoWorker();
 
   // 2. Terminate and join every registered guest XThread cleanly, looping until threads_by_id_
   //    is empty so no child thread racing the start of Shutdown() can escape join/cleanup.
@@ -229,8 +231,7 @@ void KernelState::Shutdown() {
     }
   }
 
-  // 2b. Stop and join bounded async overlapped file I/O worker before ObjectTable/VFS/Memory
-  //     teardown so no worker task touches closed files or unmapped guest RAM.
+  // 2b. Ensure async I/O worker remains drained in case any thread raced Shutdown() start.
   ShutdownAsyncIoWorker();
 
   // 3. Stop and join DPC worker thread cleanly before releasing kernel heap / object table.
@@ -691,7 +692,7 @@ void KernelState::AsyncIoWorkerMain() {
       async_io_queue_.pop_front();
     }
     async_io_space_cv_.notify_one();
-    if (!IsShuttingDown() && task) {
+    if (!IsShuttingDown() && !IsTitleTerminationRequested() && task) {
       task();
     }
   }
@@ -774,12 +775,14 @@ std::uint16_t KernelState::GetOrAssignModuleTlsIndex(const XexModule* module) {
   if (module == nullptr) {
     return 0xFFFFU;
   }
-  if (module == executable_module_) {
+  if (module == executable_module_ && !module->is_dll()) {
     return 0U;
   }
   const bool has_tls =
-      module->headers().tls_info.has_value() &&
-      (module->headers().tls_info->data_size > 0U || module->headers().tls_info->slot_count > 0U);
+      (module->headers().tls_info.has_value() && (module->headers().tls_info->data_size > 0U ||
+                                                  module->headers().tls_info->raw_data_size > 0U ||
+                                                  module->headers().tls_info->slot_count > 0U)) ||
+      (module->tls_index_guest_addr() != 0U);
   if (!has_tls) {
     return 0xFFFFU;
   }
@@ -822,11 +825,19 @@ void KernelState::RefreshKeTimeStampBundle() noexcept {
   if (bundle_addr == 0U || memory_ == nullptr || !memory_->IsInitialized() || IsShuttingDown()) {
     return;
   }
-  xboxkrnl::GuestTimestampBundle bundle{};
-  bundle.system_time = base::QueryGuestSystemTime();
-  bundle.interrupt_time = static_cast<std::uint32_t>(base::QueryHostUptimeNs() / 1'000'000ULL);
-  bundle.padding = 0U;
-  memory_->CopyToGuest(bundle_addr, &bundle, sizeof(bundle));
+  const std::uint64_t uptime_ns = base::QueryHostUptimeNs();
+  const std::uint64_t interrupt_time_100ns = uptime_ns / 100ULL;
+  const std::uint64_t system_time_100ns = base::QueryGuestSystemTime();
+  const auto tick_count_ms = static_cast<std::uint32_t>(uptime_ns / 1'000'000ULL);
+  // Write aligned 64-bit / 32-bit fields individually to avoid torn guest reads.
+  memory_->Write<std::uint64_t>(
+      bundle_addr + offsetof(xboxkrnl::GuestTimestampBundle, interrupt_time), interrupt_time_100ns);
+  memory_->Write<std::uint64_t>(bundle_addr + offsetof(xboxkrnl::GuestTimestampBundle, system_time),
+                                system_time_100ns);
+  memory_->Write<std::uint32_t>(bundle_addr + offsetof(xboxkrnl::GuestTimestampBundle, tick_count),
+                                tick_count_ms);
+  memory_->Write<std::uint32_t>(bundle_addr + offsetof(xboxkrnl::GuestTimestampBundle, padding),
+                                0U);
 }
 
 void KernelState::RequestTitleTermination(std::uint32_t exit_code) {
@@ -841,6 +852,11 @@ void KernelState::RequestTitleTermination(std::uint32_t exit_code) {
       thread->Terminate(exit_code);
     }
   }
+  {
+    std::scoped_lock io_lock(async_io_mutex_);
+  }
+  async_io_space_cv_.notify_all();
+  async_io_cv_.notify_all();
   wait_coordinator_.NotifyAll();
 }
 

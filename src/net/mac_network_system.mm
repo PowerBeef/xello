@@ -11,6 +11,8 @@
 #include <arpa/inet.h>
 #include <dispatch/dispatch.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -129,6 +131,68 @@ constexpr std::int64_t max_unbounded_wait_ms = 5000;
   return ipv4 == inaddr_broadcast || ipv4 == virtual_subnet_broadcast;
 }
 
+[[nodiscard]] bool IsVirtualSubnetIpv4(std::uint32_t ipv4) noexcept {
+  return (ipv4 & virtual_subnet_mask) == virtual_subnet_prefix;
+}
+
+// Resolves a real host LAN IPv4 address via getifaddrs() for physical System Link UDP transport
+// (preferring active non-loopback en* interfaces, skipping 127.x.x.x / virtual 10.36.x.x, and
+// falling back to 127.0.0.1 for same-host testing or offline/sandboxed environments).
+[[nodiscard]] std::uint32_t ResolveLocalHostLanIpv4() noexcept {
+  struct ifaddrs* if_list = nullptr;
+  if (::getifaddrs(&if_list) != 0 || if_list == nullptr) {
+    return inaddr_loopback;
+  }
+
+  std::uint32_t preferred_en = 0U;
+  std::uint32_t fallback_lan = 0U;
+  std::uint32_t fallback_link_local = 0U;
+
+  for (const struct ifaddrs* ifa = if_list; ifa != nullptr; ifa = ifa->ifa_next) {
+    if (ifa->ifa_addr == nullptr || ifa->ifa_addr->sa_family != AF_INET) {
+      continue;
+    }
+    const unsigned int flags = ifa->ifa_flags;
+    if ((flags & static_cast<unsigned int>(IFF_UP)) == 0U ||
+        (flags & static_cast<unsigned int>(IFF_RUNNING)) == 0U ||
+        (flags & static_cast<unsigned int>(IFF_LOOPBACK)) != 0U) {
+      continue;
+    }
+    const auto* sin = reinterpret_cast<const struct sockaddr_in*>(ifa->ifa_addr);
+    const std::uint32_t ip = ntohl(sin->sin_addr.s_addr);
+    if (ip == inaddr_any || ip == inaddr_none || ((ip >> 24U) == 127U) || IsVirtualSubnetIpv4(ip)) {
+      continue;
+    }
+    const bool is_link_local = ((ip & 0xFFFF0000U) == 0xA9FE0000U);  // 169.254.0.0/16
+    if (is_link_local) {
+      if (fallback_link_local == 0U) {
+        fallback_link_local = ip;
+      }
+      continue;
+    }
+    if (ifa->ifa_name != nullptr && std::strncmp(ifa->ifa_name, "en", 2U) == 0) {
+      if (preferred_en == 0U) {
+        preferred_en = ip;
+      }
+    } else if (fallback_lan == 0U) {
+      fallback_lan = ip;
+    }
+  }
+
+  ::freeifaddrs(if_list);
+
+  if (preferred_en != 0U) {
+    return preferred_en;
+  }
+  if (fallback_lan != 0U) {
+    return fallback_lan;
+  }
+  if (fallback_link_local != 0U) {
+    return fallback_link_local;
+  }
+  return inaddr_loopback;
+}
+
 [[nodiscard]] std::int32_t PosixErrnoToWsa(int err) noexcept {
   switch (err) {
     case 0:
@@ -137,6 +201,7 @@ constexpr std::int64_t max_unbounded_wait_ms = 5000;
       return wsa_eintr;
     case EBADF:
       return wsa_ebadf;
+    case EPERM:
     case EACCES:
       return wsa_eacces;
     case EFAULT:
@@ -314,9 +379,23 @@ struct MacNetworkSystem::Impl : public std::enable_shared_from_this<MacNetworkSy
     std::uint32_t client_sock = invalid_socket;
   };
 
+  struct PendingEventNotification {
+    SocketEventCallback callback;
+    std::uint32_t sock = invalid_socket;
+    std::uint32_t events = 0U;
+  };
+
+  struct SocketPumpCleanup {
+    int host_fd = -1;
+    dispatch_source_t read_source = nil;
+    dispatch_semaphore_t read_cancel_sem = nil;
+  };
+
   struct GuestSocket {
     std::uint32_t handle = invalid_socket;
     int host_fd = -1;
+    dispatch_source_t read_source = nil;
+    dispatch_semaphore_t read_cancel_sem = nil;
     std::int32_t type = sock_dgram;
     std::int32_t protocol = ipproto_udp;
     bool bound = false;
@@ -343,6 +422,8 @@ struct MacNetworkSystem::Impl : public std::enable_shared_from_this<MacNetworkSy
     std::deque<PendingAccept> pending_accepts;
     std::weak_ptr<Impl> loopback_peer_impl;
     std::uint32_t loopback_peer_sock = invalid_socket;
+    std::uint32_t event_mask = 0U;
+    SocketEventCallback event_callback;
   };
 
   MacNetworkConfig config{};
@@ -359,6 +440,7 @@ struct MacNetworkSystem::Impl : public std::enable_shared_from_this<MacNetworkSy
 
   XnAddr local_xnaddr{};
   std::uint32_t local_virtual_ipv4 = 0U;
+  std::atomic<std::uint32_t> local_host_ipv4{inaddr_loopback};
   std::string local_service_name;
   std::uint32_t published_title_id = 0U;
   std::uint16_t published_port = default_system_link_port;
@@ -370,6 +452,7 @@ struct MacNetworkSystem::Impl : public std::enable_shared_from_this<MacNetworkSy
   std::unordered_map<std::uint32_t, GuestSocket> sockets;
   std::uint32_t next_socket_handle = 1U;
   std::uint16_t next_ephemeral_offset = 0U;
+  std::vector<std::uint8_t> recv_scratch;
 
   std::unordered_map<std::uint64_t, XnKey> registered_keys;
   std::unordered_map<std::uint32_t, InAddrMapping> inaddr_table;
@@ -377,7 +460,8 @@ struct MacNetworkSystem::Impl : public std::enable_shared_from_this<MacNetworkSy
   std::unordered_map<std::uint64_t, QosEntry> qos_listeners;
   std::unordered_map<std::string, SystemLinkPeer> bonjour_peers;
 
-  // Native macOS Network.framework Bonjour objects (ARC-managed, drained on Shutdown).
+  // Native macOS GCD socket read-pump queue & Network.framework Bonjour objects (ARC-managed).
+  dispatch_queue_t io_queue = nil;
   dispatch_queue_t nw_queue = nil;
   nw_browser_t nw_browser = nil;
   nw_listener_t nw_listener = nil;
@@ -414,10 +498,175 @@ struct MacNetworkSystem::Impl : public std::enable_shared_from_this<MacNetworkSy
                                       (next_ephemeral_offset++ % ephemeral_port_span));
   }
 
+  static void DispatchEventNotifications(const std::vector<PendingEventNotification>& notes) {
+    for (const auto& note : notes) {
+      if (note.callback && note.events != 0U) {
+        note.callback(note.sock, note.events);
+      }
+    }
+  }
+
+  static void CancelAndCloseSocketPump(SocketPumpCleanup& cleanup) noexcept {
+    if (cleanup.read_source != nil) {
+      dispatch_source_cancel(cleanup.read_source);
+      if (cleanup.read_cancel_sem != nil) {
+        (void)dispatch_semaphore_wait(cleanup.read_cancel_sem, DISPATCH_TIME_FOREVER);
+      }
+      dispatch_source_set_event_handler(cleanup.read_source, nil);
+      dispatch_source_set_cancel_handler(cleanup.read_source, nil);
+      cleanup.read_source = nil;
+      cleanup.read_cancel_sem = nil;
+      cleanup.host_fd = -1;
+      return;
+    }
+    if (cleanup.host_fd >= 0) {
+      (void)::close(cleanup.host_fd);
+      cleanup.host_fd = -1;
+    }
+  }
+
+  [[nodiscard]] SocketAddress MapHostSenderLocked(
+      const struct sockaddr_in& from_sin) const noexcept {
+    SocketAddress addr = FromHostSockAddr(from_sin);
+    const std::uint32_t from_host_ip = addr.ipv4;
+
+    // Pass 1: Exact match on (host LAN IP, port) — disambiguates same-host multi-instance peers.
+    for (const auto& [name, peer] : bonjour_peers) {
+      (void)name;
+      if (peer.virtual_ipv4 == 0U || peer.host_address.empty()) {
+        continue;
+      }
+      if (ParseIpv4Address(peer.host_address) == from_host_ip && peer.port == addr.port) {
+        addr.ipv4 = peer.virtual_ipv4;
+        return addr;
+      }
+    }
+
+    // Pass 2: Match on host LAN IP alone (real multi-Mac LAN where sender may use ephemeral port).
+    for (const auto& [name, peer] : bonjour_peers) {
+      (void)name;
+      if (peer.virtual_ipv4 == 0U || peer.host_address.empty()) {
+        continue;
+      }
+      if (ParseIpv4Address(peer.host_address) == from_host_ip) {
+        addr.ipv4 = peer.virtual_ipv4;
+        return addr;
+      }
+    }
+
+    // Pass 3: Reverse lookup via registered XNet InAddr table if raw host IP was mapped.
+    for (const auto& [vip, mapping] : inaddr_table) {
+      if (mapping.xnaddr.ina == from_host_ip) {
+        addr.ipv4 = vip;
+        return addr;
+      }
+    }
+    return addr;
+  }
+
+  bool DrainHostDatagramsLocked(GuestSocket& gs,
+                                std::vector<PendingEventNotification>* pending_events) {
+    if (gs.host_fd < 0 || gs.type != sock_dgram) {
+      return false;
+    }
+    if (recv_scratch.size() < 65536U) {
+      recv_scratch.resize(65536U);
+    }
+    bool received_any = false;
+    for (std::size_t iter = 0U; iter < 256U; ++iter) {
+      struct sockaddr_in from_sin{};
+      socklen_t from_len = sizeof(from_sin);
+      const ssize_t n =
+          ::recvfrom(gs.host_fd, recv_scratch.data(), recv_scratch.size(), MSG_DONTWAIT,
+                     reinterpret_cast<struct sockaddr*>(&from_sin), &from_len);
+      if (n < 0) {
+        if (errno == EINTR) {
+          continue;
+        }
+        break;
+      }
+      if (gs.shut_rd) {
+        continue;
+      }
+      if (gs.rx_datagrams.size() >= max_datagram_queue) {
+        gs.rx_datagrams.pop_front();
+      }
+      Datagram dg{};
+      dg.from = MapHostSenderLocked(from_sin);
+      dg.payload.assign(recv_scratch.begin(), recv_scratch.begin() + n);
+      gs.rx_datagrams.push_back(std::move(dg));
+      received_any = true;
+    }
+    if (received_any && pending_events != nullptr && (gs.event_mask & fd_read_event) != 0U &&
+        gs.event_callback) {
+      pending_events->push_back(PendingEventNotification{
+          .callback = gs.event_callback,
+          .sock = gs.handle,
+          .events = fd_read_event,
+      });
+    }
+    return received_any;
+  }
+
+  void DrainHostDatagramsForSocket(std::uint32_t handle, int expected_fd) {
+    bool received_any = false;
+    std::vector<PendingEventNotification> pending_events;
+    {
+      std::scoped_lock lock(state_mutex);
+      if (!initialized.load(std::memory_order_acquire)) {
+        return;
+      }
+      const auto it = sockets.find(handle);
+      if (it == sockets.end() || it->second.host_fd != expected_fd) {
+        return;
+      }
+      received_any = DrainHostDatagramsLocked(it->second, &pending_events);
+    }
+    if (received_any) {
+      select_cv.notify_all();
+      DispatchEventNotifications(pending_events);
+    }
+  }
+
+  void AttachHostReadPumpLocked(GuestSocket& gs) {
+    if (gs.host_fd < 0 || gs.type != sock_dgram || gs.read_source != nil || gs.shut_rd) {
+      return;
+    }
+    if (io_queue == nil) {
+      io_queue = dispatch_queue_create("com.xello.emulator.net.io", DISPATCH_QUEUE_SERIAL);
+    }
+    const int fd = gs.host_fd;
+    const std::uint32_t handle = gs.handle;
+    dispatch_source_t src =
+        dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, static_cast<uintptr_t>(fd), 0U, io_queue);
+    if (src == nil) {
+      return;
+    }
+    dispatch_semaphore_t cancel_sem = dispatch_semaphore_create(0);
+    std::weak_ptr<Impl> weak_self = weak_from_this();
+
+    dispatch_source_set_event_handler(src, ^{
+      if (auto self = weak_self.lock();
+          self != nullptr && self->initialized.load(std::memory_order_acquire)) {
+        self->DrainHostDatagramsForSocket(handle, fd);
+      }
+    });
+    dispatch_source_set_cancel_handler(src, ^{
+      (void)::close(fd);
+      dispatch_semaphore_signal(cancel_sem);
+    });
+
+    gs.read_source = src;
+    gs.read_cancel_sem = cancel_sem;
+    dispatch_resume(src);
+  }
+
   [[nodiscard]] SystemLinkPeer BuildLocalPeerDescriptorLocked() const {
     SystemLinkPeer peer{};
     peer.service_name = local_service_name;
-    peer.host_address = FormatIpv4Address(local_virtual_ipv4);
+    peer.host_address = FormatIpv4Address(config.enable_host_sockets
+                                              ? local_host_ipv4.load(std::memory_order_acquire)
+                                              : local_virtual_ipv4);
     peer.port = service_published ? published_port : syslink_port.load(std::memory_order_acquire);
     peer.virtual_ipv4 = local_virtual_ipv4;
     peer.xnaddr = local_xnaddr;
@@ -431,6 +680,7 @@ struct MacNetworkSystem::Impl : public std::enable_shared_from_this<MacNetworkSy
   bool DeliverLoopbackDatagram(std::uint16_t dest_port, const SocketAddress& from,
                                std::span<const std::uint8_t> payload) {
     bool delivered = false;
+    std::vector<PendingEventNotification> pending_events;
     {
       std::scoped_lock lock(state_mutex);
       if (!initialized.load(std::memory_order_acquire)) {
@@ -452,10 +702,18 @@ struct MacNetworkSystem::Impl : public std::enable_shared_from_this<MacNetworkSy
         dg.payload.assign(payload.begin(), payload.end());
         sock.rx_datagrams.push_back(std::move(dg));
         delivered = true;
+        if ((sock.event_mask & fd_read_event) != 0U && sock.event_callback) {
+          pending_events.push_back(PendingEventNotification{
+              .callback = sock.event_callback,
+              .sock = sock.handle,
+              .events = fd_read_event,
+          });
+        }
       }
     }
     if (delivered) {
       select_cv.notify_all();
+      DispatchEventNotifications(pending_events);
     }
     return delivered;
   }
@@ -463,6 +721,7 @@ struct MacNetworkSystem::Impl : public std::enable_shared_from_this<MacNetworkSy
   // Delivers stream bytes to a specific connected loopback TCP socket on this instance.
   bool DeliverLoopbackStreamBytes(std::uint32_t target_sock, std::span<const std::uint8_t> data) {
     bool delivered = false;
+    std::vector<PendingEventNotification> pending_events;
     {
       std::scoped_lock lock(state_mutex);
       const auto it = sockets.find(target_sock);
@@ -475,26 +734,44 @@ struct MacNetworkSystem::Impl : public std::enable_shared_from_this<MacNetworkSy
       const std::size_t to_copy = std::min(room, data.size());
       q.insert(q.end(), data.begin(), data.begin() + static_cast<std::ptrdiff_t>(to_copy));
       delivered = (to_copy > 0U || data.empty());
+      if (delivered && (it->second.event_mask & fd_read_event) != 0U && it->second.event_callback) {
+        pending_events.push_back(PendingEventNotification{
+            .callback = it->second.event_callback,
+            .sock = it->second.handle,
+            .events = fd_read_event,
+        });
+      }
     }
     if (delivered) {
       select_cv.notify_all();
+      DispatchEventNotifications(pending_events);
     }
     return delivered;
   }
 
   void NotifyLoopbackStreamClosed(std::uint32_t target_sock) {
+    std::vector<PendingEventNotification> pending_events;
     {
       std::scoped_lock lock(state_mutex);
       if (const auto it = sockets.find(target_sock); it != sockets.end()) {
         it->second.peer_closed = true;
+        if ((it->second.event_mask & fd_close_event) != 0U && it->second.event_callback) {
+          pending_events.push_back(PendingEventNotification{
+              .callback = it->second.event_callback,
+              .sock = it->second.handle,
+              .events = fd_close_event,
+          });
+        }
       }
     }
     select_cv.notify_all();
+    DispatchEventNotifications(pending_events);
   }
 
   bool EnqueueLoopbackAccept(std::uint16_t listen_port, const SocketAddress& from,
                              const std::shared_ptr<Impl>& client_impl, std::uint32_t client_sock) {
     bool accepted = false;
+    std::vector<PendingEventNotification> pending_events;
     {
       std::scoped_lock lock(state_mutex);
       for (auto& [h, sock] : sockets) {
@@ -511,11 +788,19 @@ struct MacNetworkSystem::Impl : public std::enable_shared_from_this<MacNetworkSy
             .client_sock = client_sock,
         });
         accepted = true;
+        if ((sock.event_mask & fd_accept_event) != 0U && sock.event_callback) {
+          pending_events.push_back(PendingEventNotification{
+              .callback = sock.event_callback,
+              .sock = sock.handle,
+              .events = fd_accept_event,
+          });
+        }
         break;
       }
     }
     if (accepted) {
       select_cv.notify_all();
+      DispatchEventNotifications(pending_events);
     }
     return accepted;
   }
@@ -613,7 +898,10 @@ struct MacNetworkSystem::Impl : public std::enable_shared_from_this<MacNetworkSy
         }
         const std::string svc_name(raw_name);
         nw_txt_record_t txt = nw_browse_result_copy_txt_record_object(new_result);
-        const std::string ip_str = ReadTxtValue(txt, "ip");
+        const std::string vip_txt = ReadTxtValue(txt, "vip");
+        const std::string legacy_ip_txt = ReadTxtValue(txt, "ip");
+        const std::string lan_txt = ReadTxtValue(txt, "lan");
+        const std::string vip_str = !vip_txt.empty() ? vip_txt : legacy_ip_txt;
         const std::string port_str = ReadTxtValue(txt, "port");
         const std::string mac_str = ReadTxtValue(txt, "mac");
         const std::string tid_str = ReadTxtValue(txt, "tid");
@@ -624,7 +912,15 @@ struct MacNetworkSystem::Impl : public std::enable_shared_from_this<MacNetworkSy
         }
         SystemLinkPeer peer{};
         peer.service_name = svc_name;
-        peer.host_address = ip_str;
+        const std::uint32_t parsed_lan = ParseIpv4Address(lan_txt);
+        if (parsed_lan != inaddr_none && !IsVirtualSubnetIpv4(parsed_lan)) {
+          peer.host_address = lan_txt;
+        } else {
+          const std::uint32_t parsed_legacy = ParseIpv4Address(legacy_ip_txt);
+          if (parsed_legacy != inaddr_none && !IsVirtualSubnetIpv4(parsed_legacy)) {
+            peer.host_address = legacy_ip_txt;
+          }
+        }
         peer.port = self->syslink_port.load(std::memory_order_acquire);
         if (!port_str.empty()) {
           const unsigned long parsed_port = std::strtoul(port_str.c_str(), nullptr, 10);
@@ -635,9 +931,10 @@ struct MacNetworkSystem::Impl : public std::enable_shared_from_this<MacNetworkSy
         if (!mac_str.empty()) {
           (void)ParseMacHex(mac_str, &peer.xnaddr.ab_enet);
         }
-        const std::uint32_t parsed_ip = ParseIpv4Address(ip_str);
-        peer.virtual_ipv4 =
-            (parsed_ip != inaddr_none) ? parsed_ip : DeriveVirtualIpv4(peer.xnaddr.ab_enet);
+        const std::uint32_t parsed_vip = ParseIpv4Address(vip_str);
+        peer.virtual_ipv4 = (parsed_vip != inaddr_none && IsVirtualSubnetIpv4(parsed_vip))
+                                ? parsed_vip
+                                : DeriveVirtualIpv4(peer.xnaddr.ab_enet);
         peer.xnaddr.ina = peer.virtual_ipv4;
         if (!tid_str.empty()) {
           peer.title_id = static_cast<std::uint32_t>(std::strtoul(tid_str.c_str(), nullptr, 16));
@@ -670,15 +967,20 @@ struct MacNetworkSystem::Impl : public std::enable_shared_from_this<MacNetworkSy
     }
 
     nw_txt_record_t txt = nw_txt_record_create_dictionary();
-    const std::string ip_str = FormatIpv4Address(local_virtual_ipv4);
+    const std::string vip_str = FormatIpv4Address(local_virtual_ipv4);
+    const std::string lan_str = FormatIpv4Address(local_host_ipv4.load(std::memory_order_acquire));
     const std::string port_str = std::to_string(port);
     const std::string mac_str = FormatMacHex(local_xnaddr.ab_enet);
     char tid_buf[12];
     std::snprintf(tid_buf, sizeof(tid_buf), "%08X", title_id);
     const char* ver = "1";
     (void)nw_txt_record_set_key(txt, "ver", reinterpret_cast<const uint8_t*>(ver), 1U);
-    (void)nw_txt_record_set_key(txt, "ip", reinterpret_cast<const uint8_t*>(ip_str.data()),
-                                ip_str.size());
+    (void)nw_txt_record_set_key(txt, "vip", reinterpret_cast<const uint8_t*>(vip_str.data()),
+                                vip_str.size());
+    (void)nw_txt_record_set_key(txt, "lan", reinterpret_cast<const uint8_t*>(lan_str.data()),
+                                lan_str.size());
+    (void)nw_txt_record_set_key(txt, "ip", reinterpret_cast<const uint8_t*>(vip_str.data()),
+                                vip_str.size());
     (void)nw_txt_record_set_key(txt, "port", reinterpret_cast<const uint8_t*>(port_str.data()),
                                 port_str.size());
     (void)nw_txt_record_set_key(txt, "mac", reinterpret_cast<const uint8_t*>(mac_str.data()),
@@ -819,6 +1121,12 @@ bool MacNetworkSystem::Initialize() {
   impl_->bonjour_enabled.store(resolved_bonjour, std::memory_order_release);
   impl_->SetError(0);
 
+  const std::uint32_t resolved_host_lan =
+      (impl_->config.host_lan_ipv4 != 0U)
+          ? impl_->config.host_lan_ipv4
+          : (impl_->config.enable_host_sockets ? ResolveLocalHostLanIpv4() : inaddr_loopback);
+  impl_->local_host_ipv4.store(resolved_host_lan, std::memory_order_release);
+
   std::shared_ptr<SystemLinkLoopbackBus> bus_to_join;
   {
     std::scoped_lock lock(impl_->state_mutex);
@@ -855,9 +1163,9 @@ bool MacNetworkSystem::Initialize() {
   }
 
   XELLO_LOG_INFO(base::LogCategory::kRuntime,
-                 "MacNetworkSystem initialized (mode={}, ip={}, port={}, bonjour={})",
+                 "MacNetworkSystem initialized (mode={}, vip={}, lan={}, port={}, bonjour={})",
                  ToString(resolved_mode), FormatIpv4Address(impl_->local_virtual_ipv4),
-                 resolved_port, resolved_bonjour);
+                 FormatIpv4Address(resolved_host_lan), resolved_port, resolved_bonjour);
   return true;
 }
 
@@ -865,16 +1173,23 @@ void MacNetworkSystem::Shutdown() {
   const bool was_init = impl_->initialized.exchange(false, std::memory_order_acq_rel);
 
   std::shared_ptr<SystemLinkLoopbackBus> bus;
-  std::vector<int> fds_to_close;
+  std::vector<Impl::SocketPumpCleanup> pumps_to_close;
   std::vector<std::pair<std::shared_ptr<Impl>, std::uint32_t>> peer_streams_to_notify;
+  dispatch_queue_t io_queue_to_drain = nil;
   {
     std::scoped_lock lock(impl_->state_mutex);
     bus = impl_->peer_bus;
     for (auto& [h, sock] : impl_->sockets) {
       (void)h;
-      if (sock.host_fd >= 0) {
-        fds_to_close.push_back(sock.host_fd);
+      if (sock.host_fd >= 0 || sock.read_source != nil) {
+        pumps_to_close.push_back(Impl::SocketPumpCleanup{
+            .host_fd = sock.host_fd,
+            .read_source = sock.read_source,
+            .read_cancel_sem = sock.read_cancel_sem,
+        });
         sock.host_fd = -1;
+        sock.read_source = nil;
+        sock.read_cancel_sem = nil;
       }
       if (auto peer = sock.loopback_peer_impl.lock();
           peer != nullptr && sock.loopback_peer_sock != invalid_socket) {
@@ -886,6 +1201,8 @@ void MacNetworkSystem::Shutdown() {
     impl_->inaddr_table.clear();
     impl_->qos_listeners.clear();
     impl_->service_published = false;
+    io_queue_to_drain = impl_->io_queue;
+    impl_->io_queue = nil;
   }
 
   impl_->select_cv.notify_all();
@@ -896,8 +1213,12 @@ void MacNetworkSystem::Shutdown() {
   for (const auto& [peer, peer_sock] : peer_streams_to_notify) {
     peer->NotifyLoopbackStreamClosed(peer_sock);
   }
-  for (const int fd : fds_to_close) {
-    (void)::close(fd);
+  for (auto& pump : pumps_to_close) {
+    Impl::CancelAndCloseSocketPump(pump);
+  }
+  if (io_queue_to_drain != nil) {
+    dispatch_sync(io_queue_to_drain, ^{
+                  });
   }
 
   impl_->StopBonjour();
@@ -945,8 +1266,38 @@ void MacNetworkSystem::DetachPeerBus() {
   }
 }
 
+void MacNetworkSystem::RegisterSystemLinkPeer(const SystemLinkPeer& peer) {
+  if (peer.service_name.empty()) {
+    return;
+  }
+  std::scoped_lock lock(impl_->state_mutex);
+  SystemLinkPeer normalized = peer;
+  if (normalized.last_seen_ms == 0U) {
+    normalized.last_seen_ms = NowMonotonicMs();
+  }
+  if (normalized.virtual_ipv4 == 0U && normalized.xnaddr.ina != 0U) {
+    normalized.virtual_ipv4 = normalized.xnaddr.ina;
+  }
+  if (normalized.xnaddr.ina == 0U && normalized.virtual_ipv4 != 0U) {
+    normalized.xnaddr.ina = normalized.virtual_ipv4;
+  }
+  impl_->bonjour_peers[normalized.service_name] = std::move(normalized);
+}
+
+void MacNetworkSystem::UnregisterSystemLinkPeer(std::string_view service_name) {
+  if (service_name.empty()) {
+    return;
+  }
+  std::scoped_lock lock(impl_->state_mutex);
+  impl_->bonjour_peers.erase(std::string(service_name));
+}
+
 std::uint16_t MacNetworkSystem::system_link_port() const noexcept {
   return impl_->syslink_port.load(std::memory_order_acquire);
+}
+
+std::uint32_t MacNetworkSystem::local_host_ipv4() const noexcept {
+  return impl_->local_host_ipv4.load(std::memory_order_acquire);
 }
 
 bool MacNetworkSystem::is_bonjour_active() const noexcept {
@@ -1059,7 +1410,7 @@ std::int32_t MacNetworkSystem::CloseSocket(std::uint32_t sock) {
     impl_->SetError(wsa_enotsock);
     return socket_error;
   }
-  int fd_to_close = -1;
+  Impl::SocketPumpCleanup pump_cleanup{};
   std::shared_ptr<Impl> peer_impl;
   std::uint32_t peer_sock = invalid_socket;
   {
@@ -1069,7 +1420,9 @@ std::int32_t MacNetworkSystem::CloseSocket(std::uint32_t sock) {
       impl_->SetError(wsa_enotsock);
       return socket_error;
     }
-    fd_to_close = it->second.host_fd;
+    pump_cleanup.host_fd = it->second.host_fd;
+    pump_cleanup.read_source = it->second.read_source;
+    pump_cleanup.read_cancel_sem = it->second.read_cancel_sem;
     peer_impl = it->second.loopback_peer_impl.lock();
     peer_sock = it->second.loopback_peer_sock;
     impl_->sockets.erase(it);
@@ -1078,9 +1431,7 @@ std::int32_t MacNetworkSystem::CloseSocket(std::uint32_t sock) {
   if (peer_impl != nullptr && peer_sock != invalid_socket) {
     peer_impl->NotifyLoopbackStreamClosed(peer_sock);
   }
-  if (fd_to_close >= 0) {
-    (void)::close(fd_to_close);
-  }
+  Impl::CancelAndCloseSocketPump(pump_cleanup);
   impl_->SetError(0);
   return 0;
 }
@@ -1137,6 +1488,9 @@ std::int32_t MacNetworkSystem::IoctlSocket(std::uint32_t sock, std::uint32_t cmd
   }
   if (cmd == fionread) {
     if (it->second.type == sock_dgram) {
+      if (it->second.rx_datagrams.empty() && it->second.host_fd >= 0) {
+        (void)impl_->DrainHostDatagramsLocked(it->second, nullptr);
+      }
       *arg = it->second.rx_datagrams.empty()
                  ? 0U
                  : static_cast<std::uint32_t>(it->second.rx_datagrams.front().payload.size());
@@ -1358,6 +1712,7 @@ std::int32_t MacNetworkSystem::Bind(std::uint32_t sock, const SocketAddress& add
   it->second.local_addr.ipv4 = (addr.ipv4 == inaddr_any) ? impl_->local_virtual_ipv4 : addr.ipv4;
   it->second.local_addr.port = bind_port;
   it->second.bound = true;
+  impl_->AttachHostReadPumpLocked(it->second);
   impl_->SetError(0);
   return 0;
 }
@@ -1614,7 +1969,10 @@ std::int32_t MacNetworkSystem::Select(SelectFdSet* readfds, SelectFdSet* writefd
       if (it == impl_->sockets.end()) {
         continue;
       }
-      const auto& gs = it->second;
+      auto& gs = it->second;
+      if (gs.type == sock_dgram && gs.rx_datagrams.empty() && gs.host_fd >= 0) {
+        (void)impl_->DrainHostDatagramsLocked(gs, nullptr);
+      }
       bool is_ready = !gs.rx_datagrams.empty() || !gs.rx_stream.empty() ||
                       !gs.pending_accepts.empty() || gs.peer_closed;
       if (!is_ready && gs.host_fd >= 0) {
@@ -1688,6 +2046,43 @@ std::int32_t MacNetworkSystem::Select(SelectFdSet* readfds, SelectFdSet* writefd
   }
   impl_->SetError(0);
   return total;
+}
+
+std::int32_t MacNetworkSystem::RegisterSocketEventCallback(std::uint32_t sock,
+                                                           std::uint32_t network_events,
+                                                           SocketEventCallback callback) {
+  std::uint32_t immediate_events = 0U;
+  SocketEventCallback immediate_cb;
+  {
+    std::scoped_lock lock(impl_->state_mutex);
+    const auto it = impl_->sockets.find(sock);
+    if (it == impl_->sockets.end()) {
+      impl_->SetError(wsa_enotsock);
+      return socket_error;
+    }
+    it->second.event_mask = callback ? network_events : 0U;
+    it->second.event_callback = std::move(callback);
+    if (it->second.event_callback && it->second.event_mask != 0U) {
+      if ((it->second.event_mask & fd_read_event) != 0U &&
+          (!it->second.rx_datagrams.empty() || !it->second.rx_stream.empty())) {
+        immediate_events |= fd_read_event;
+      }
+      if ((it->second.event_mask & fd_accept_event) != 0U && !it->second.pending_accepts.empty()) {
+        immediate_events |= fd_accept_event;
+      }
+      if ((it->second.event_mask & fd_close_event) != 0U && it->second.peer_closed) {
+        immediate_events |= fd_close_event;
+      }
+      if (immediate_events != 0U) {
+        immediate_cb = it->second.event_callback;
+      }
+    }
+  }
+  if (immediate_cb && immediate_events != 0U) {
+    immediate_cb(sock, immediate_events);
+  }
+  impl_->SetError(0);
+  return 0;
 }
 
 std::int32_t MacNetworkSystem::Recv(std::uint32_t sock, std::span<std::uint8_t> buf,
@@ -1767,17 +2162,7 @@ std::int32_t MacNetworkSystem::RecvFrom(std::uint32_t sock, std::span<std::uint8
   }
 
   if (it->second.rx_datagrams.empty() && it->second.host_fd >= 0) {
-    struct sockaddr_in from_sin{};
-    socklen_t from_len = sizeof(from_sin);
-    const ssize_t n = ::recvfrom(it->second.host_fd, buf.data(), buf.size(), 0,
-                                 reinterpret_cast<struct sockaddr*>(&from_sin), &from_len);
-    if (n >= 0) {
-      if (out_from != nullptr) {
-        *out_from = FromHostSockAddr(from_sin);
-      }
-      impl_->SetError(0);
-      return static_cast<std::int32_t>(n);
-    }
+    (void)impl_->DrainHostDatagramsLocked(it->second, nullptr);
   }
 
   if (it->second.rx_datagrams.empty() && !it->second.non_blocking) {
@@ -1796,6 +2181,9 @@ std::int32_t MacNetworkSystem::RecvFrom(std::uint32_t sock, std::span<std::uint8
     if (it == impl_->sockets.end()) {
       impl_->SetError(wsa_enotsock);
       return socket_error;
+    }
+    if (it->second.rx_datagrams.empty() && it->second.host_fd >= 0) {
+      (void)impl_->DrainHostDatagramsLocked(it->second, nullptr);
     }
   }
 
@@ -1938,19 +2326,28 @@ std::int32_t MacNetworkSystem::SendTo(std::uint32_t sock, std::span<const std::u
       }
     }
     if (host_fd >= 0) {
+      const std::uint16_t default_port = impl_->syslink_port.load(std::memory_order_acquire);
       for (const SystemLinkPeer& lan_peer : lan_peers) {
         const std::uint32_t host_ip = ParseIpv4Address(lan_peer.host_address);
-        if (host_ip == inaddr_none) {
+        if (host_ip == inaddr_none || IsVirtualSubnetIpv4(host_ip)) {
           continue;
         }
+        const std::uint16_t dst_port =
+            (lan_peer.port != 0U && to.port == default_port) ? lan_peer.port : to.port;
         const SocketAddress dst{
             .family = static_cast<std::uint16_t>(af_inet),
-            .port = to.port,
+            .port = dst_port,
             .ipv4 = host_ip,
         };
         const struct sockaddr_in sin = ToHostSockAddr(dst);
         (void)::sendto(host_fd, data.data(), data.size(), 0,
                        reinterpret_cast<const struct sockaddr*>(&sin), sizeof(sin));
+      }
+      {
+        std::scoped_lock lock(impl_->state_mutex);
+        if (const auto cur = impl_->sockets.find(sock); cur != impl_->sockets.end()) {
+          impl_->AttachHostReadPumpLocked(cur->second);
+        }
       }
     }
     impl_->SetError(0);
@@ -1985,33 +2382,41 @@ std::int32_t MacNetworkSystem::SendTo(std::uint32_t sock, std::span<const std::u
     }
   }
 
-  // 4. Host POSIX UDP unicast (resolving virtual IP -> Bonjour LAN host IP when mapped).
+  // 4. Host POSIX UDP unicast (resolving virtual 10.36.x.y -> real host LAN IPv4 when mapped).
   if (host_fd >= 0) {
     std::uint32_t dest_ip = to.ipv4;
     for (const SystemLinkPeer& lan_peer : lan_peers) {
       if (lan_peer.virtual_ipv4 == to.ipv4 ||
           (has_target_mac && lan_peer.xnaddr.ab_enet == target_mac)) {
         const std::uint32_t host_ip = ParseIpv4Address(lan_peer.host_address);
-        if (host_ip != inaddr_none) {
+        if (host_ip != inaddr_none && !IsVirtualSubnetIpv4(host_ip)) {
           dest_ip = host_ip;
         }
         break;
       }
     }
-    const SocketAddress resolved{
-        .family = static_cast<std::uint16_t>(af_inet),
-        .port = to.port,
-        .ipv4 = dest_ip,
-    };
-    const struct sockaddr_in sin = ToHostSockAddr(resolved);
-    const ssize_t n = ::sendto(host_fd, data.data(), data.size(), 0,
-                               reinterpret_cast<const struct sockaddr*>(&sin), sizeof(sin));
-    if (n >= 0) {
-      impl_->SetError(0);
-      return static_cast<std::int32_t>(n);
+    if (!IsVirtualSubnetIpv4(dest_ip)) {
+      const SocketAddress resolved{
+          .family = static_cast<std::uint16_t>(af_inet),
+          .port = to.port,
+          .ipv4 = dest_ip,
+      };
+      const struct sockaddr_in sin = ToHostSockAddr(resolved);
+      const ssize_t n = ::sendto(host_fd, data.data(), data.size(), 0,
+                                 reinterpret_cast<const struct sockaddr*>(&sin), sizeof(sin));
+      if (n >= 0) {
+        {
+          std::scoped_lock lock(impl_->state_mutex);
+          if (const auto cur = impl_->sockets.find(sock); cur != impl_->sockets.end()) {
+            impl_->AttachHostReadPumpLocked(cur->second);
+          }
+        }
+        impl_->SetError(0);
+        return static_cast<std::int32_t>(n);
+      }
+      impl_->SetError(PosixErrnoToWsa(errno));
+      return socket_error;
     }
-    impl_->SetError(PosixErrnoToWsa(errno));
-    return socket_error;
   }
 
   // Unroutable peer in pure loopback mode still drops UDP datagram silently like real Ethernet.

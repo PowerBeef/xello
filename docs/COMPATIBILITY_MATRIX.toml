@@ -1,0 +1,508 @@
+# Copyright (c) 2026 Xello Contributors
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Xello Phase II Commercial Compatibility Matrix — Falsifiable >= 80% Playable v1.0 Gate
+#
+# Policy (IMPLEMENTATION_PLAN.md Section 7):
+#   - v1.0 public release (signed & notarized Xello.dmg) unlocks ONLY when >= 40 of the 50
+#     representative commercial titles below (>= 80.0%) pass the objective `playable` rubric
+#     across 12 major Xbox 360 engine families and 7 genres with ZERO proprietary firmware dumps.
+#   - Status enum: "untested" | "none" | "booting" | "menus" | "in_game" | "playable"
+#   - `playable` requires: sustained 30/60 FPS target pacing on Apple Silicon (M3-M6), faithful
+#     real-hardware 3D visuals (ref_structural_ssim >= 0.72, zero severe ROV/HDR/clipping bugs),
+#     clean multi-voice XMA/XMA2 audio (0 AUHAL dropouts), persistent saves/DLC/multi-disc swaps,
+#     and <= 3.5 GiB peak RSS across >= 15-minute multi-level gameplay without softlocks/crashes.
+
+[meta]
+schema_version = 1
+target_playable_count = 40
+total_titles = 50
+target_playable_ratio = 0.80
+v1_release_gate_active = true
+last_updated_sprint = 7
+
+# ----------------------------------------------------------------------------
+# Family 1: Blam! Engine (Bungie / 343 Industries — 4 titles)
+# ----------------------------------------------------------------------------
+[[titles]]
+title_id = "4D530919"
+name = "Halo 4"
+engine = "Blam!"
+genre = "shooter"
+local_anchor = true
+status = "booting"
+stressors = ["7e3_hdr", "depth_as_color_rov", "predicated_tiling", "memexport", "6_thread_llsc", "multi_disc"]
+
+[[titles]]
+title_id = "4D5307E6"
+name = "Halo 3"
+engine = "Blam!"
+genre = "shooter"
+local_anchor = false
+status = "untested"
+stressors = ["sub_hd_1152x640", "dual_7e3_hdr", "depth_as_color_rov", "6_thread_llsc"]
+
+[[titles]]
+title_id = "4D53085B"
+name = "Halo: Reach"
+engine = "Blam!"
+genre = "shooter"
+local_anchor = false
+status = "untested"
+stressors = ["temporal_aa", "7e3_hdr", "depth_as_color_rov", "memexport"]
+
+[[titles]]
+title_id = "4D530877"
+name = "Halo 3: ODST"
+engine = "Blam!"
+genre = "shooter"
+local_anchor = false
+status = "untested"
+stressors = ["sub_hd_1152x640", "night_visor_postfx", "depth_as_color_rov"]
+
+# ----------------------------------------------------------------------------
+# Family 2: ForzaTech Engine (Turn 10 / Playground — 4 titles)
+# ----------------------------------------------------------------------------
+[[titles]]
+title_id = "4D530910"
+name = "Forza Motorsport 4"
+engine = "ForzaTech"
+genre = "racer"
+local_anchor = true
+status = "booting"
+stressors = ["4x_msaa_predicated_tiling", "dynamic_cubemaps", "readback_mode_fast", "60fps_lock", "multi_disc_dlc", "xma2_engine_loops"]
+
+[[titles]]
+title_id = "4D53084D"
+name = "Forza Motorsport 3"
+engine = "ForzaTech"
+genre = "racer"
+local_anchor = false
+status = "untested"
+stressors = ["4x_msaa_predicated_tiling", "dynamic_cubemaps", "readback_mode_fast", "60fps_lock"]
+
+[[titles]]
+title_id = "4D5309C9"
+name = "Forza Horizon"
+engine = "ForzaTech"
+genre = "racer"
+local_anchor = false
+status = "untested"
+stressors = ["open_world_streaming", "4x_msaa_predicated_tiling", "7e3_hdr", "xma2_radio_engine"]
+
+[[titles]]
+title_id = "4D5307EA"
+name = "Forza Motorsport 2"
+engine = "ForzaTech"
+genre = "racer"
+local_anchor = false
+status = "untested"
+stressors = ["2x_msaa", "dynamic_cubemaps", "xma1_audio", "60fps_lock"]
+
+# ----------------------------------------------------------------------------
+# Family 3: Unreal Engine 3 (Epic Games & Licensees — 7 titles)
+# ----------------------------------------------------------------------------
+[[titles]]
+title_id = "4D53082D"
+name = "Gears of War 2"
+engine = "Unreal Engine 3"
+genre = "shooter"
+local_anchor = true
+status = "booting"
+stressors = ["2x_msaa_predicated_tiling", "20e4_depth_alias", "7e3_hdr", "bink_fmv", "rtl_critical_section"]
+
+[[titles]]
+title_id = "4D5308AB"
+name = "Gears of War 3"
+engine = "Unreal Engine 3"
+genre = "shooter"
+local_anchor = false
+status = "untested"
+stressors = ["ue3_deferred_lighting", "7e3_hdr", "memexport_particles", "system_link"]
+
+[[titles]]
+title_id = "454108CE"
+name = "Mass Effect 2"
+engine = "Unreal Engine 3"
+genre = "rpg"
+local_anchor = false
+status = "untested"
+stressors = ["multi_disc", "ue3_msaa_shadows", "xam_save_import", "bink_fmv"]
+
+[[titles]]
+title_id = "57520802"
+name = "Batman: Arkham City"
+engine = "Unreal Engine 3"
+genre = "action_adventure"
+local_anchor = false
+status = "untested"
+stressors = ["open_world_streaming", "ue3_deferred_lighting", "physx_vmx128", "xma2_voice"]
+
+[[titles]]
+title_id = "54540861"
+name = "BioShock Infinite"
+engine = "Unreal Engine 3"
+genre = "shooter"
+local_anchor = false
+status = "untested"
+stressors = ["ue3_hdr_bloom", "dynamic_shadows", "heavy_streaming", "xma2_music"]
+
+[[titles]]
+title_id = "5454087C"
+name = "Borderlands 2"
+engine = "Unreal Engine 3"
+genre = "shooter"
+local_anchor = false
+status = "untested"
+stressors = ["cel_outline_depth_read", "ue3_msaa", "split_screen_coop", "system_link"]
+
+[[titles]]
+title_id = "4D5307FA"
+name = "Lost Odyssey"
+engine = "Unreal Engine 3"
+genre = "rpg"
+local_anchor = false
+status = "untested"
+stressors = ["multi_disc_4", "early_ue3", "xma1_xma2_music", "long_bink_cutscenes"]
+
+# ----------------------------------------------------------------------------
+# Family 4: RAGE Engine (Rockstar Games — 4 titles)
+# ----------------------------------------------------------------------------
+[[titles]]
+title_id = "545407F8"
+name = "Midnight Club: Los Angeles"
+engine = "RAGE"
+genre = "racer"
+local_anchor = true
+status = "booting"
+stressors = ["open_world_streaming", "256b_linear_bink", "depth_as_color_rov", "dynamic_cubemaps", "memexport_decals"]
+
+[[titles]]
+title_id = "5454082B"
+name = "Red Dead Redemption"
+engine = "RAGE"
+genre = "open_world"
+local_anchor = false
+status = "untested"
+stressors = ["extreme_edram_aliasing", "pwl_gamma", "open_world_streaming", "readback_mode_fast"]
+
+[[titles]]
+title_id = "545407F2"
+name = "Grand Theft Auto IV"
+engine = "RAGE"
+genre = "open_world"
+local_anchor = false
+status = "untested"
+stressors = ["sub_hd_1152x640", "depth_as_color_rov", "heavy_vmx128_physics", "xma2_radio"]
+
+[[titles]]
+title_id = "545408A7"
+name = "Grand Theft Auto V"
+engine = "RAGE"
+genre = "open_world"
+local_anchor = false
+status = "untested"
+stressors = ["multi_disc_install", "512mb_uma_pressure", "deferred_mrt", "heavy_streaming"]
+
+# ----------------------------------------------------------------------------
+# Family 5: MT Framework 1.x / 2.x (Capcom — 5 titles)
+# ----------------------------------------------------------------------------
+[[titles]]
+title_id = "434307D4"
+name = "Resident Evil 5"
+engine = "MT Framework 1.4"
+genre = "action_adventure"
+local_anchor = true
+status = "booting"
+stressors = ["7e3_hdr_bloom", "3d_lut_kijuju", "readback_mode_ch4", "dynamic_msaa", "memexport"]
+
+[[titles]]
+title_id = "43430840"
+name = "Resident Evil: Revelations 2"
+engine = "MT Framework 2.x"
+genre = "action_adventure"
+local_anchor = true
+status = "menus"
+stressors = ["pirs_stfs_relaunch", "deferred_mrt", "20e4_reversed_z", "volumetric_rectlist", "seh_unwind"]
+
+[[titles]]
+title_id = "434307DF"
+name = "Devil May Cry 4"
+engine = "MT Framework 1.x"
+genre = "action_adventure"
+local_anchor = false
+status = "untested"
+stressors = ["60fps_lock", "memexport_particles", "7e3_hdr", "xma2_music"]
+
+[[titles]]
+title_id = "43430814"
+name = "Dragon's Dogma: Dark Arisen"
+engine = "MT Framework 2.x"
+genre = "rpg"
+local_anchor = false
+status = "untested"
+stressors = ["letterboxed_deferred", "heavy_particles", "open_world_streaming", "xam_content_dlc"]
+
+[[titles]]
+title_id = "434307E1"
+name = "Street Fighter IV"
+engine = "MT Framework / Dimps"
+genre = "fighter"
+local_anchor = false
+status = "untested"
+stressors = ["60fps_frame_exact", "ink_postfx", "low_latency_hid", "2_player_xinput"]
+
+# ----------------------------------------------------------------------------
+# Family 6: Blizzard Console Engine (1 title)
+# ----------------------------------------------------------------------------
+[[titles]]
+title_id = "394F07D4"
+name = "Diablo III: Reaper of Souls - UEE"
+engine = "Blizzard Console"
+genre = "rpg"
+local_anchor = true
+status = "menus"
+stressors = ["sub_hd_1120x584", "atomic_account_dat", "dense_point_rect_mesh", "6_thread_sync", "multi_voice_xma2"]
+
+# ----------------------------------------------------------------------------
+# Family 7: Gamebryo / Creation Engine (Bethesda / Obsidian — 3 titles)
+# ----------------------------------------------------------------------------
+[[titles]]
+title_id = "425307E6"
+name = "The Elder Scrolls V: Skyrim"
+engine = "Creation Engine"
+genre = "rpg"
+local_anchor = false
+status = "untested"
+stressors = ["open_world_streaming", "shadow_cascades_20e4", "large_save_files", "xma2_dialogue"]
+
+[[titles]]
+title_id = "425307E0"
+name = "Fallout: New Vegas"
+engine = "Gamebryo"
+genre = "rpg"
+local_anchor = false
+status = "untested"
+stressors = ["open_world_streaming", "vats_postfx", "xam_dlc_enumeration", "xma2_radio"]
+
+[[titles]]
+title_id = "425307D1"
+name = "The Elder Scrolls IV: Oblivion"
+engine = "Gamebryo"
+genre = "rpg"
+local_anchor = false
+status = "untested"
+stressors = ["early_360_xma1", "7e3_hdr_bloom", "cache_partition_streaming", "4_3_16_9_video"]
+
+# ----------------------------------------------------------------------------
+# Family 8: Frostbite & CryEngine (EA DICE / Crytek — 3 titles)
+# ----------------------------------------------------------------------------
+[[titles]]
+title_id = "45410950"
+name = "Battlefield 3"
+engine = "Frostbite 2"
+genre = "shooter"
+local_anchor = false
+status = "untested"
+stressors = ["deferred_tile_lighting", "multi_disc_hd_pack", "memexport", "heavy_6_thread_jobs"]
+
+[[titles]]
+title_id = "454108A8"
+name = "Battlefield: Bad Company 2"
+engine = "Frostbite 1.5"
+genre = "shooter"
+local_anchor = false
+status = "untested"
+stressors = ["destruction_physics_vmx128", "7e3_hdr", "xma2_war_tapes"]
+
+[[titles]]
+title_id = "4541098E"
+name = "Crysis 3"
+engine = "CryEngine 3"
+genre = "shooter"
+local_anchor = false
+status = "untested"
+stressors = ["extreme_shader_permutations", "deferred_mrt", "20e4_depth_alias", "memexport"]
+
+# ----------------------------------------------------------------------------
+# Family 9: Source Engine (Valve — 3 titles)
+# ----------------------------------------------------------------------------
+[[titles]]
+title_id = "4541080F"
+name = "The Orange Box"
+engine = "Source"
+genre = "shooter"
+local_anchor = false
+status = "untested"
+stressors = ["multi_xex_launcher", "pwl_gamma_textures", "portal_clip_planes_ucp", "multi_module_dll_tls"]
+
+[[titles]]
+title_id = "45410912"
+name = "Portal 2"
+engine = "Source"
+genre = "action_adventure"
+local_anchor = false
+status = "untested"
+stressors = ["portal_clip_planes_ucp", "pwl_gamma", "multi_module_dll_tls", "xma2_dialogue"]
+
+[[titles]]
+title_id = "454108D4"
+name = "Left 4 Dead 2"
+engine = "Source"
+genre = "shooter"
+local_anchor = false
+status = "untested"
+stressors = ["multi_module_dll_tls", "horde_skinning", "system_link", "pwl_gamma"]
+
+# ----------------------------------------------------------------------------
+# Family 10: Rare / Remedy / Bizarre / Ensemble First-Party Tech (5 titles)
+# ----------------------------------------------------------------------------
+[[titles]]
+title_id = "4D5307F2"
+name = "Viva Pinata"
+engine = "Rare Engine"
+genre = "action_adventure"
+local_anchor = false
+status = "untested"
+stressors = ["hw_tessellation_mesh", "memory_protect_zero", "fur_alpha_test", "xma1_audio"]
+
+[[titles]]
+title_id = "4D5307ED"
+name = "Banjo-Kazooie: Nuts & Bolts"
+engine = "Rare Engine"
+genre = "action_adventure"
+local_anchor = false
+status = "untested"
+stressors = ["hw_tessellation_mesh", "physics_vmx128", "7e3_hdr"]
+
+[[titles]]
+title_id = "4D530805"
+name = "Alan Wake"
+engine = "Remedy Engine"
+genre = "action_adventure"
+local_anchor = false
+status = "untested"
+stressors = ["4x_msaa_predicated_tiling", "volumetric_flashlight_7e3", "edr_hdr_showcase", "sub_hd_960x540"]
+
+[[titles]]
+title_id = "4D5307F9"
+name = "Project Gotham Racing 4"
+engine = "Bizarre Engine"
+genre = "racer"
+local_anchor = false
+status = "untested"
+stressors = ["edram_aliasing_rov", "dynamic_weather_reflections", "readback_mode_fast"]
+
+[[titles]]
+title_id = "4D530808"
+name = "Halo Wars"
+engine = "Ensemble Engine"
+genre = "action_adventure"
+local_anchor = false
+status = "untested"
+stressors = ["hw_tessellation_terrain", "instanced_units", "bink_fmv", "xma2_music"]
+
+# ----------------------------------------------------------------------------
+# Family 11: Japanese & Third-Party AAA Action / RPG / Fighters (6 titles)
+# ----------------------------------------------------------------------------
+[[titles]]
+title_id = "53450813"
+name = "Bayonetta"
+engine = "Platinum Engine"
+genre = "action_adventure"
+local_anchor = false
+status = "untested"
+stressors = ["60fps_action", "heavy_alpha_particles", "7e3_hdr", "xma2_sync"]
+
+[[titles]]
+title_id = "4E4D083A"
+name = "Dark Souls"
+engine = "FromSoftware Engine"
+genre = "rpg"
+local_anchor = false
+status = "untested"
+stressors = ["depth_of_field_20e4", "readback_mode_fast", "atomic_saves", "30fps_physics_lock"]
+
+[[titles]]
+title_id = "4B4E0840"
+name = "Metal Gear Solid HD Collection"
+engine = "Konami / Bluepoint"
+genre = "action_adventure"
+local_anchor = false
+status = "untested"
+stressors = ["multi_xex_launcher", "60fps_lock", "alpha_test_foliage", "xma2_dialogue"]
+
+[[titles]]
+title_id = "4E4D0859"
+name = "Tekken Tag Tournament 2"
+engine = "Namco Fighting Engine"
+genre = "fighter"
+local_anchor = false
+status = "untested"
+stressors = ["60fps_frame_exact", "dynamic_resolution", "low_latency_hid", "2_player_xinput"]
+
+[[titles]]
+title_id = "535107E4"
+name = "Final Fantasy XIII"
+engine = "Crystal Tools"
+genre = "rpg"
+local_anchor = false
+status = "untested"
+stressors = ["multi_disc_3", "bink_1080p_fmv", "heavy_shader_permutations", "xma2_music"]
+
+[[titles]]
+title_id = "425307EC"
+name = "RAGE"
+engine = "id Tech 5"
+genre = "shooter"
+local_anchor = false
+status = "untested"
+stressors = ["megatexture_streaming", "60fps_lock", "multi_disc_3", "dynamic_resolution"]
+
+# ----------------------------------------------------------------------------
+# Family 12: XBLA / XNA / STFS Digital Catalog (5 titles)
+# ----------------------------------------------------------------------------
+[[titles]]
+title_id = "584108FF"
+name = "Geometry Wars: Retro Evolved 2"
+engine = "XBLA Custom"
+genre = "xbla"
+local_anchor = false
+status = "untested"
+stressors = ["stfs_license_mask", "60fps_lock", "bloom_7e3", "low_latency_hid"]
+
+[[titles]]
+title_id = "584108CE"
+name = "Braid"
+engine = "XBLA Custom"
+genre = "xbla"
+local_anchor = false
+status = "untested"
+stressors = ["stfs_license_mask", "60fps_lock", "custom_time_rewind", "xma2_music"]
+
+[[titles]]
+title_id = "584108B7"
+name = "Castle Crashers"
+engine = "XBLA Custom"
+genre = "xbla"
+local_anchor = false
+status = "untested"
+stressors = ["stfs_license_mask", "4_player_xinput", "60fps_lock", "atomic_saves"]
+
+[[titles]]
+title_id = "58410B1F"
+name = "Super Meat Boy"
+engine = "XBLA Custom"
+genre = "xbla"
+local_anchor = false
+status = "untested"
+stressors = ["stfs_license_mask", "60fps_frame_exact", "low_latency_hid", "rapid_restarts"]
+
+[[titles]]
+title_id = "584109C0"
+name = "Shadow Complex"
+engine = "XBLA UE3"
+genre = "xbla"
+local_anchor = false
+status = "untested"
+stressors = ["stfs_license_mask", "ue3_2_5d_lighting", "7e3_hdr", "xam_save_slots"]

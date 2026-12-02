@@ -732,6 +732,8 @@ bool VerifyInstructionTypes(const HIRInstr* instr, ValidationResult& result) {
     case Opcode::kNop:
     case Opcode::kFence:
     case Opcode::kReturn:
+    case Opcode::kLocalUnwindTarget:
+    case Opcode::kLocalUnwindDispatch:
     case Opcode::kTrap:
     case Opcode::kDebugBreak:
     case Opcode::kBranch:
@@ -1239,8 +1241,9 @@ ValidationResult HIRValidator::Validate(const HIRModule& module, const Validatio
         result.AddError("Conditional branch in last block b" + std::to_string(b->ordinal) +
                         " has no fallthrough block");
       }
-    } else if (term != nullptr && (term->opcode == Opcode::kReturn ||
-                                   term->opcode == Opcode::kTrap || IsNoReturnCall(term))) {
+    } else if (term != nullptr &&
+               (term->opcode == Opcode::kReturn || term->opcode == Opcode::kLocalUnwindDispatch ||
+                term->opcode == Opcode::kTrap || IsNoReturnCall(term))) {
       // No outgoing edges.
     } else {
       if (b->next != nullptr) {

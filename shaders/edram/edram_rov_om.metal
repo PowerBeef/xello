@@ -146,6 +146,7 @@ constant uint kResolveFlagClearEdram = 1u << 4u;
 constant uint kResolveFlagSignedDest = 1u << 5u;
 constant uint kResolveFlagEdramExpand32 = 1u << 6u;
 constant uint kResolveFlagRawCopy = 1u << 7u;
+constant uint kResolveFlagIntegerDest = 1u << 8u;
 
 constant uint kDepthXferFlagGuestTiled = 1u << 0u;
 constant uint kDepthXferFlagIncludeStencil = 1u << 1u;
@@ -1239,7 +1240,9 @@ fragment void edram_rov_om_fragment(EdramRovStageIn in [[stage_in]],
   }
   if (!any_sample_passed) {
     if (wrote_ds_on_fail) {
+      // S6-GPU-04: Preserve zfail_op / fail_op stencil writes to edram_buf without discarding.
       atomic_thread_fence(mem_flags::mem_device, memory_order_relaxed, thread_scope_device);
+      return;
     }
     discard_fragment();
   }
@@ -2148,6 +2151,24 @@ inline float4 xenos_rov_resolve_read_sample(device const uint* edram_buf,
   return xenos_rov_unpack_rt_color(params.src_rt_format, lo, hi);
 }
 
+inline uint xenos_rov_pack_uint(float v, uint max_val) {
+  const float f = isnan(v) ? 0.0f : clamp(v, 0.0f, float(max_val));
+  return uint(rint(f));
+}
+
+inline uint xenos_rov_pack_sint(float v, int min_val, int max_val, uint mask) {
+  const float f = isnan(v) ? 0.0f : clamp(v, float(min_val), float(max_val));
+  return uint(int(rint(f))) & mask;
+}
+
+inline uint xenos_rov_pack_channel(float v, uint umax, int smin, int smax, uint mask,
+                                   bool is_signed, bool is_integer) {
+  if (is_integer) {
+    return is_signed ? xenos_rov_pack_sint(v, smin, smax, mask) : xenos_rov_pack_uint(v, umax);
+  }
+  return is_signed ? xenos_rov_pack_snorm(v, smax, mask) : xenos_rov_pack_unorm(v, umax);
+}
+
 inline void xenos_rov_store_resolved_color(float4 color, uint dest_x, uint dest_y,
                                            constant EdramRovColorResolveParams& params,
                                            device uint* guest_ram) {
@@ -2157,6 +2178,7 @@ inline void xenos_rov_store_resolved_color(float4 color, uint dest_x, uint dest_
   const bool dst_pwl = (params.flags & kResolveFlagDstPwlGamma) != 0u;
   const bool is_signed = (params.flags & kResolveFlagSignedDest) != 0u;
   const bool is_expand32 = (params.flags & kResolveFlagEdramExpand32) != 0u;
+  const bool is_integer = (params.flags & kResolveFlagIntegerDest) != 0u;
 
   float4 c = color;
   // Note: kRtFmt8_8_8_8_Gamma already unpacked PWL -> linear in xenos_rov_unpack_rt_color.
@@ -2166,8 +2188,8 @@ inline void xenos_rov_store_resolved_color(float4 color, uint dest_x, uint dest_
   if (params.exp_bias != 0) {
     c = ldexp(c, int4(params.exp_bias));
   }
-  if (dst_pwl || params.dest_format == kFmt8_8_8_8_Gamma ||
-      params.dest_format == kFmt8_8_8_8_As16 || params.dest_format == kFmt2_10_10_10_As16) {
+  // S6-GPU-01: *_As16 formats are not implicitly PWL-encoded unless dst_pwl or kFmt8_8_8_8_Gamma.
+  if (dst_pwl || params.dest_format == kFmt8_8_8_8_Gamma) {
     c = xenos_rov_linear_to_pwl(c);
   }
   if (swap_rb) {
@@ -2184,16 +2206,14 @@ inline void xenos_rov_store_resolved_color(float4 color, uint dest_x, uint dest_
     case kFmt8_A:
     case kFmt8_B: {
       const float ch = (params.dest_format == kFmt8_A) ? c.a : c.r;
-      const uchar b = is_signed ? uchar(xenos_rov_pack_snorm(ch, 127, 0xFFu))
-                                : uchar(xenos_rov_pack_unorm(ch, 255u));
+      const uchar b =
+          uchar(xenos_rov_pack_channel(ch, 255u, -128, 127, 0xFFu, is_signed, is_integer));
       xenos_rov_store_u8(guest_ram, byte_off, b, params.endian);
       break;
     }
     case kFmt8_8: {
-      const uint r =
-          is_signed ? xenos_rov_pack_snorm(c.r, 127, 0xFFu) : xenos_rov_pack_unorm(c.r, 255u);
-      const uint g =
-          is_signed ? xenos_rov_pack_snorm(c.g, 127, 0xFFu) : xenos_rov_pack_unorm(c.g, 255u);
+      const uint r = xenos_rov_pack_channel(c.r, 255u, -128, 127, 0xFFu, is_signed, is_integer);
+      const uint g = xenos_rov_pack_channel(c.g, 255u, -128, 127, 0xFFu, is_signed, is_integer);
       xenos_rov_store_u16(guest_ram, byte_off, ushort(r | (g << 8u)), params.endian);
       break;
     }
@@ -2231,10 +2251,10 @@ inline void xenos_rov_store_resolved_color(float4 color, uint dest_x, uint dest_
     }
     case kFmt16:
     case kFmt16_Expand: {
-      const ushort h = (params.dest_format == kFmt16_Expand || is_expand32)
-                           ? xenos_rov_float_to_expand16(c.r)
-                           : (is_signed ? ushort(xenos_rov_pack_snorm(c.r, 32767, 0xFFFFu))
-                                        : ushort(xenos_rov_pack_unorm(c.r, 65535u)));
+      const bool exp32 = (params.dest_format == kFmt16_Expand || is_expand32);
+      const ushort h = exp32 ? xenos_rov_float_to_expand16(c.r)
+                             : ushort(xenos_rov_pack_channel(c.r, 65535u, -32768, 32767, 0xFFFFu,
+                                                             is_signed, is_integer));
       xenos_rov_store_u16(guest_ram, byte_off, h, params.endian);
       break;
     }
@@ -2253,34 +2273,25 @@ inline void xenos_rov_store_resolved_color(float4 color, uint dest_x, uint dest_
     }
     case kFmt2_10_10_10:
     case kFmt2_10_10_10_As16: {
-      const uint r =
-          is_signed ? xenos_rov_pack_snorm(c.r, 511, 0x3FFu) : xenos_rov_pack_unorm(c.r, 1023u);
-      const uint g =
-          is_signed ? xenos_rov_pack_snorm(c.g, 511, 0x3FFu) : xenos_rov_pack_unorm(c.g, 1023u);
-      const uint b =
-          is_signed ? xenos_rov_pack_snorm(c.b, 511, 0x3FFu) : xenos_rov_pack_unorm(c.b, 1023u);
-      const uint a = is_signed ? xenos_rov_pack_snorm(c.a, 1, 0x3u) : xenos_rov_pack_unorm(c.a, 3u);
+      const uint r = xenos_rov_pack_channel(c.r, 1023u, -512, 511, 0x3FFu, is_signed, is_integer);
+      const uint g = xenos_rov_pack_channel(c.g, 1023u, -512, 511, 0x3FFu, is_signed, is_integer);
+      const uint b = xenos_rov_pack_channel(c.b, 1023u, -512, 511, 0x3FFu, is_signed, is_integer);
+      const uint a = xenos_rov_pack_channel(c.a, 3u, -2, 1, 0x3u, is_signed, is_integer);
       xenos_rov_store_u32(guest_ram, byte_off, r | (g << 10u) | (b << 20u) | (a << 30u),
                           params.endian);
       break;
     }
     case kFmt10_11_11: {
-      const uint r =
-          is_signed ? xenos_rov_pack_snorm(c.r, 1023, 0x7FFu) : xenos_rov_pack_unorm(c.r, 2047u);
-      const uint g =
-          is_signed ? xenos_rov_pack_snorm(c.g, 1023, 0x7FFu) : xenos_rov_pack_unorm(c.g, 2047u);
-      const uint b =
-          is_signed ? xenos_rov_pack_snorm(c.b, 511, 0x3FFu) : xenos_rov_pack_unorm(c.b, 1023u);
+      const uint r = xenos_rov_pack_channel(c.r, 2047u, -1024, 1023, 0x7FFu, is_signed, is_integer);
+      const uint g = xenos_rov_pack_channel(c.g, 2047u, -1024, 1023, 0x7FFu, is_signed, is_integer);
+      const uint b = xenos_rov_pack_channel(c.b, 1023u, -512, 511, 0x3FFu, is_signed, is_integer);
       xenos_rov_store_u32(guest_ram, byte_off, r | (g << 11u) | (b << 22u), params.endian);
       break;
     }
     case kFmt11_11_10: {
-      const uint r =
-          is_signed ? xenos_rov_pack_snorm(c.r, 511, 0x3FFu) : xenos_rov_pack_unorm(c.r, 1023u);
-      const uint g =
-          is_signed ? xenos_rov_pack_snorm(c.g, 1023, 0x7FFu) : xenos_rov_pack_unorm(c.g, 2047u);
-      const uint b =
-          is_signed ? xenos_rov_pack_snorm(c.b, 1023, 0x7FFu) : xenos_rov_pack_unorm(c.b, 2047u);
+      const uint r = xenos_rov_pack_channel(c.r, 1023u, -512, 511, 0x3FFu, is_signed, is_integer);
+      const uint g = xenos_rov_pack_channel(c.g, 2047u, -1024, 1023, 0x7FFu, is_signed, is_integer);
+      const uint b = xenos_rov_pack_channel(c.b, 2047u, -1024, 1023, 0x7FFu, is_signed, is_integer);
       xenos_rov_store_u32(guest_ram, byte_off, r | (g << 10u) | (b << 21u), params.endian);
       break;
     }
@@ -2288,11 +2299,11 @@ inline void xenos_rov_store_resolved_color(float4 color, uint dest_x, uint dest_
     case kFmt16_16_Expand: {
       const bool exp32 = (params.dest_format == kFmt16_16_Expand || is_expand32);
       const uint r = exp32 ? uint(xenos_rov_float_to_expand16(c.r))
-                           : (is_signed ? xenos_rov_pack_snorm(c.r, 32767, 0xFFFFu)
-                                        : xenos_rov_pack_unorm(c.r, 65535u));
+                           : xenos_rov_pack_channel(c.r, 65535u, -32768, 32767, 0xFFFFu, is_signed,
+                                                    is_integer);
       const uint g = exp32 ? uint(xenos_rov_float_to_expand16(c.g))
-                           : (is_signed ? xenos_rov_pack_snorm(c.g, 32767, 0xFFFFu)
-                                        : xenos_rov_pack_unorm(c.g, 65535u));
+                           : xenos_rov_pack_channel(c.g, 65535u, -32768, 32767, 0xFFFFu, is_signed,
+                                                    is_integer);
       xenos_rov_store_u32(guest_ram, byte_off, r | (g << 16u), params.endian);
       break;
     }
@@ -2306,17 +2317,17 @@ inline void xenos_rov_store_resolved_color(float4 color, uint dest_x, uint dest_
     case kFmt16_16_16_16_Expand: {
       const bool exp32 = (params.dest_format == kFmt16_16_16_16_Expand || is_expand32);
       const uint r = exp32 ? uint(xenos_rov_float_to_expand16(c.r))
-                           : (is_signed ? xenos_rov_pack_snorm(c.r, 32767, 0xFFFFu)
-                                        : xenos_rov_pack_unorm(c.r, 65535u));
+                           : xenos_rov_pack_channel(c.r, 65535u, -32768, 32767, 0xFFFFu, is_signed,
+                                                    is_integer);
       const uint g = exp32 ? uint(xenos_rov_float_to_expand16(c.g))
-                           : (is_signed ? xenos_rov_pack_snorm(c.g, 32767, 0xFFFFu)
-                                        : xenos_rov_pack_unorm(c.g, 65535u));
+                           : xenos_rov_pack_channel(c.g, 65535u, -32768, 32767, 0xFFFFu, is_signed,
+                                                    is_integer);
       const uint b = exp32 ? uint(xenos_rov_float_to_expand16(c.b))
-                           : (is_signed ? xenos_rov_pack_snorm(c.b, 32767, 0xFFFFu)
-                                        : xenos_rov_pack_unorm(c.b, 65535u));
+                           : xenos_rov_pack_channel(c.b, 65535u, -32768, 32767, 0xFFFFu, is_signed,
+                                                    is_integer);
       const uint a = exp32 ? uint(xenos_rov_float_to_expand16(c.a))
-                           : (is_signed ? xenos_rov_pack_snorm(c.a, 32767, 0xFFFFu)
-                                        : xenos_rov_pack_unorm(c.a, 65535u));
+                           : xenos_rov_pack_channel(c.a, 65535u, -32768, 32767, 0xFFFFu, is_signed,
+                                                    is_integer);
       xenos_rov_store_u64(guest_ram, byte_off, uint2(r | (g << 16u), b | (a << 16u)),
                           params.endian);
       break;
@@ -2348,14 +2359,10 @@ inline void xenos_rov_store_resolved_color(float4 color, uint dest_x, uint dest_
     case kFmt8_8_8_8_Gamma:
     case kFmt8_8_8_8_As16:
     default: {
-      const uint r =
-          is_signed ? xenos_rov_pack_snorm(c.r, 127, 0xFFu) : xenos_rov_pack_unorm(c.r, 255u);
-      const uint g =
-          is_signed ? xenos_rov_pack_snorm(c.g, 127, 0xFFu) : xenos_rov_pack_unorm(c.g, 255u);
-      const uint b =
-          is_signed ? xenos_rov_pack_snorm(c.b, 127, 0xFFu) : xenos_rov_pack_unorm(c.b, 255u);
-      const uint a =
-          is_signed ? xenos_rov_pack_snorm(c.a, 127, 0xFFu) : xenos_rov_pack_unorm(c.a, 255u);
+      const uint r = xenos_rov_pack_channel(c.r, 255u, -128, 127, 0xFFu, is_signed, is_integer);
+      const uint g = xenos_rov_pack_channel(c.g, 255u, -128, 127, 0xFFu, is_signed, is_integer);
+      const uint b = xenos_rov_pack_channel(c.b, 255u, -128, 127, 0xFFu, is_signed, is_integer);
+      const uint a = xenos_rov_pack_channel(c.a, 255u, -128, 127, 0xFFu, is_signed, is_integer);
       xenos_rov_store_u32(guest_ram, byte_off, r | (g << 8u) | (b << 16u) | (a << 24u),
                           params.endian);
       break;

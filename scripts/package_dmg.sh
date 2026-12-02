@@ -126,13 +126,52 @@ DMG_STAGE_DIR="${OUT_DIR}/dmg_stage"
 DMG_PATH="${OUT_DIR}/Xello.dmg"
 RESOLVED_PLIST="${OUT_DIR}/ExportOptions.resolved.plist"
 
+lint_plist() {
+  local plist_file="$1"
+  if [[ -x "/usr/bin/plutil" ]]; then
+    /usr/bin/plutil -lint "${plist_file}" >/dev/null
+  else
+    python3 -c 'import pathlib, plistlib, sys; plistlib.loads(pathlib.Path(sys.argv[1]).read_bytes())' "${plist_file}"
+  fi
+}
+
+extract_plist_key() {
+  local plist_file="$1"
+  local key="$2"
+  if [[ -x "/usr/bin/plutil" ]]; then
+    /usr/bin/plutil -extract "${key}" raw -o - "${plist_file}"
+  else
+    python3 -c 'import pathlib, plistlib, sys
+data = plistlib.loads(pathlib.Path(sys.argv[1]).read_bytes())
+val = data.get(sys.argv[2])
+if val is None:
+    sys.exit(1)
+print(val)' "${plist_file}" "${key}"
+  fi
+}
+
+replace_plist_string() {
+  local plist_file="$1"
+  local key="$2"
+  local val="$3"
+  if [[ -x "/usr/bin/plutil" ]]; then
+    /usr/bin/plutil -replace "${key}" -string "${val}" "${plist_file}"
+  else
+    python3 -c 'import pathlib, plistlib, sys
+p = pathlib.Path(sys.argv[1])
+data = plistlib.loads(p.read_bytes())
+data[sys.argv[2]] = sys.argv[3]
+p.write_bytes(plistlib.dumps(data, fmt=plistlib.FMT_XML))' "${plist_file}" "${key}" "${val}"
+  fi
+}
+
 validate_static_packaging_inputs() {
   echo "[package_dmg] Validating static packaging inputs..."
   if [[ ! -f "${EXPORT_PLIST_TEMPLATE}" ]]; then
     echo "[package_dmg] Error: Missing ${EXPORT_PLIST_TEMPLATE}" >&2
     exit 1
   fi
-  /usr/bin/plutil -lint "${EXPORT_PLIST_TEMPLATE}" >/dev/null
+  lint_plist "${EXPORT_PLIST_TEMPLATE}"
   if [[ ! -f "${LICENSES_FILE}" ]]; then
     echo "[package_dmg] Error: Missing ${LICENSES_FILE}" >&2
     exit 1
@@ -149,7 +188,7 @@ validate_static_packaging_inputs() {
     echo "[package_dmg] Error: Missing app/Xello.entitlements" >&2
     exit 1
   fi
-  /usr/bin/plutil -lint "${REPO_ROOT}/app/Xello.entitlements" >/dev/null
+  lint_plist "${REPO_ROOT}/app/Xello.entitlements"
 
   # Verify entitlements template grants ONLY allow-jit and never disables Library Validation.
   if grep -q "disable-library-validation" "${REPO_ROOT}/app/Xello.entitlements"; then
@@ -163,7 +202,7 @@ validate_static_packaging_inputs() {
 
   # Confirm ExportOptions template specifies method=developer-id.
   local method_val
-  method_val="$(/usr/bin/plutil -extract method raw -o - "${EXPORT_PLIST_TEMPLATE}")"
+  method_val="$(extract_plist_key "${EXPORT_PLIST_TEMPLATE}" method)"
   if [[ "${method_val}" != "developer-id" ]]; then
     echo "[package_dmg] Error: Expected method=developer-id in ${EXPORT_PLIST_TEMPLATE}, got '${method_val}'." >&2
     exit 1
@@ -439,8 +478,8 @@ rm -rf "${ARCHIVE_PATH}" "${EXPORT_DIR}" "${DMG_STAGE_DIR}" "${DMG_PATH}" "${RES
 
 # Render resolved ExportOptions plist with explicit teamID (never mutates tracked template).
 cp -f "${EXPORT_PLIST_TEMPLATE}" "${RESOLVED_PLIST}"
-/usr/bin/plutil -replace teamID -string "${TEAM_ID}" "${RESOLVED_PLIST}"
-/usr/bin/plutil -lint "${RESOLVED_PLIST}" >/dev/null
+replace_plist_string "${RESOLVED_PLIST}" teamID "${TEAM_ID}"
+lint_plist "${RESOLVED_PLIST}"
 
 echo "[package_dmg] [1/6] Archiving XelloApp (Release) -> ${ARCHIVE_PATH}..."
 asc xcode archive \

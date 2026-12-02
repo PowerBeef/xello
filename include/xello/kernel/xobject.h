@@ -210,18 +210,21 @@ class XObject {
 
   // Waitable interface.
   // timeout_ns == std::nullopt -> infinite wait; 0ULL -> non-blocking poll.
+  // wait_mode: 0 = KernelMode (suppresses UserMode APCs even when alertable), 1 = UserMode.
   [[nodiscard]] std::uint32_t Wait(std::optional<std::uint64_t> timeout_ns = std::nullopt,
-                                   bool alertable = false);
+                                   bool alertable = false, std::uint8_t wait_mode = 1U);
 
   [[nodiscard]] static std::uint32_t WaitMultiple(
       std::span<XObject* const> objects, bool wait_all,
-      std::optional<std::uint64_t> timeout_ns = std::nullopt, bool alertable = false);
+      std::optional<std::uint64_t> timeout_ns = std::nullopt, bool alertable = false,
+      std::uint8_t wait_mode = 1U);
 
   // Atomically signals `signal_object` and waits on `wait_object` under a single
   // WaitCoordinator::mutex() hold so no pulse or state transition is lost between signal and wait.
   [[nodiscard]] static std::uint32_t SignalAndWait(
       XObject* signal_object, XObject* wait_object,
-      std::optional<std::uint64_t> timeout_ns = std::nullopt, bool alertable = false);
+      std::optional<std::uint64_t> timeout_ns = std::nullopt, bool alertable = false,
+      std::uint8_t wait_mode = 1U);
 
   [[nodiscard]] bool IsSignaled() const noexcept;
   [[nodiscard]] virtual bool IsWaitable() const noexcept { return true; }
@@ -259,7 +262,7 @@ class XObject {
   [[nodiscard]] static std::uint32_t WaitMultipleLocked(
       std::unique_lock<std::mutex>& lock, WaitCoordinator& coord, std::span<XObject* const> objects,
       bool wait_all, std::optional<std::uint64_t> timeout_ns, bool alertable,
-      WaitRegistration* pre_registered = nullptr);
+      std::uint8_t wait_mode = 1U, WaitRegistration* pre_registered = nullptr);
 
   mutable std::mutex name_mutex_;
   std::string name_;

@@ -25,6 +25,7 @@
 #include <cstring>
 #include <fstream>
 #include <mutex>
+#include <shared_mutex>
 #include <sstream>
 #include <system_error>
 #include <unordered_map>
@@ -238,7 +239,9 @@ constexpr std::uint64_t k_min_shader_archive_bytes = 64U;
 }
 
 constexpr std::string_view k_archive_meta_magic = "XLM4META";
-constexpr std::uint32_t k_archive_meta_schema = 1U;
+// Bumped 1 -> 2 for Sprint #7 ROV OM/system-constant ABI (packed edram_pitch_tiles,
+// rt_color_exp_bias_packed, atomic rov_occlusion_counter [[buffer(6)]], texture exp_adjust).
+constexpr std::uint32_t k_archive_meta_schema = 2U;
 constexpr std::size_t k_max_latency_samples = 256U;
 
 [[nodiscard]] std::string QueryMacOsBuildVersion() {
@@ -1235,8 +1238,13 @@ struct PipelineCache::Impl {
   mutable std::atomic<std::uint64_t> flush_tmp_seq{0U};
   std::uint64_t cache_generation = 0U;
 
-  // Lock ordering invariant: if both are acquired, ALWAYS acquire flush_mutex before mutex.
+  // Lock ordering invariant: flush_mutex -> compiler_serializer_mutex -> mutex.
+  // Apple Metal 4.1's MTL4PipelineDataSetSerializer mutates internal _MTLBinaryArchive state
+  // unsafely if serializeAsArchiveAndFlushToURL: runs concurrently with any MTL4Compiler call
+  // harvesting into that serializer. Compiles take shared_lock (preserving parallel compilation
+  // across E-core/P-core threads) while archive flushes take unique_lock to quiesce compiles.
   mutable std::mutex flush_mutex;
+  mutable std::shared_mutex compiler_serializer_mutex;
   mutable std::mutex mutex;
   std::unordered_map<std::uint64_t, CompiledShaderEntry> shaders;
   std::unordered_map<ShaderVariantKey, CompiledShaderEntry, ShaderVariantKeyHash> shader_variants;
@@ -1618,7 +1626,11 @@ Msl4CompileReport PipelineCache::CompileMsl4Source(std::string_view msl_source,
     }
 
     NSError* error = nil;
-    id<MTLLibrary> lib = [compiler newLibraryWithDescriptor:lib_desc error:&error];
+    id<MTLLibrary> lib = nil;
+    {
+      std::shared_lock compiler_lock(impl_->compiler_serializer_mutex);
+      lib = [compiler newLibraryWithDescriptor:lib_desc error:&error];
+    }
     const auto t1 = std::chrono::steady_clock::now();
     report.compile_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
@@ -1723,7 +1735,11 @@ ShaderCompileResult PipelineCache::GetOrCompileShader(std::span<const std::uint3
     lib_desc.name = [NSString
         stringWithFormat:@"Xello-%s-%016llX", stage_tag, static_cast<unsigned long long>(hash)];
     NSError* error = nil;
-    id<MTLLibrary> lib = [compiler newLibraryWithDescriptor:lib_desc error:&error];
+    id<MTLLibrary> lib = nil;
+    {
+      std::shared_lock compiler_lock(impl_->compiler_serializer_mutex);
+      lib = [compiler newLibraryWithDescriptor:lib_desc error:&error];
+    }
     const auto t_mtl_1 = std::chrono::steady_clock::now();
     res.mtl4_compile_ms = std::chrono::duration<double, std::milli>(t_mtl_1 - t_mtl_0).count();
 
@@ -1816,7 +1832,11 @@ ShaderCompileResult PipelineCache::RegisterMsl4Shader(std::uint64_t shader_hash,
     lib_desc.name = [NSString
         stringWithFormat:@"Xello-Custom-%016llX", static_cast<unsigned long long>(shader_hash)];
     NSError* error = nil;
-    id<MTLLibrary> lib = [compiler newLibraryWithDescriptor:lib_desc error:&error];
+    id<MTLLibrary> lib = nil;
+    {
+      std::shared_lock compiler_lock(impl_->compiler_serializer_mutex);
+      lib = [compiler newLibraryWithDescriptor:lib_desc error:&error];
+    }
     const auto t1 = std::chrono::steady_clock::now();
     res.mtl4_compile_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
@@ -2176,7 +2196,11 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
       lib_desc.name = [NSString stringWithFormat:@"Xello-VSMemExpVoid-%016llX",
                                                  static_cast<unsigned long long>(key.vs_hash)];
       NSError* err = nil;
-      id<MTLLibrary> void_lib = [active_compiler newLibraryWithDescriptor:lib_desc error:&err];
+      id<MTLLibrary> void_lib = nil;
+      {
+        std::shared_lock compiler_lock(impl_->compiler_serializer_mutex);
+        void_lib = [active_compiler newLibraryWithDescriptor:lib_desc error:&err];
+      }
       if (void_lib == nil) {
         std::scoped_lock lock(impl_->mutex);
         ++impl_->compile_failures;
@@ -2210,7 +2234,11 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
         lib_desc.name = [NSString stringWithFormat:@"Xello-VSCustom-%016llX",
                                                    static_cast<unsigned long long>(key.vs_hash)];
         NSError* err = nil;
-        id<MTLLibrary> custom_lib = [active_compiler newLibraryWithDescriptor:lib_desc error:&err];
+        id<MTLLibrary> custom_lib = nil;
+        {
+          std::shared_lock compiler_lock(impl_->compiler_serializer_mutex);
+          custom_lib = [active_compiler newLibraryWithDescriptor:lib_desc error:&err];
+        }
         if (custom_lib != nil) {
           vs_copy.library = custom_lib;
           vs_copy.entry_point_name = rebuilt_vs.entry_point_name;
@@ -2250,7 +2278,11 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
       lib_desc.name = [NSString
           stringWithFormat:@"Xello-PSRov-%016llX", static_cast<unsigned long long>(key.ps_hash)];
       NSError* err = nil;
-      id<MTLLibrary> rov_lib = [active_compiler newLibraryWithDescriptor:lib_desc error:&err];
+      id<MTLLibrary> rov_lib = nil;
+      {
+        std::shared_lock compiler_lock(impl_->compiler_serializer_mutex);
+        rov_lib = [active_compiler newLibraryWithDescriptor:lib_desc error:&err];
+      }
       if (rov_lib == nil) {
         std::scoped_lock lock(impl_->mutex);
         ++impl_->compile_failures;
@@ -2293,7 +2325,11 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
                              static_cast<unsigned long long>(key.ps_hash), packed_modes,
                              key.param_gen_enable ? static_cast<unsigned>(key.param_gen_pos) : 0U];
         NSError* err = nil;
-        id<MTLLibrary> prog_lib = [active_compiler newLibraryWithDescriptor:lib_desc error:&err];
+        id<MTLLibrary> prog_lib = nil;
+        {
+          std::shared_lock compiler_lock(impl_->compiler_serializer_mutex);
+          prog_lib = [active_compiler newLibraryWithDescriptor:lib_desc error:&err];
+        }
         if (prog_lib != nil) {
           ps_copy.library = prog_lib;
           ps_copy.entry_point_name = rebuilt_ps.entry_point_name;
@@ -2364,8 +2400,11 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
           lib_desc.name = [NSString stringWithFormat:@"Xello-VSCompat-%016llX",
                                                      static_cast<unsigned long long>(key.vs_hash)];
           NSError* err = nil;
-          id<MTLLibrary> compat_lib = [active_compiler newLibraryWithDescriptor:lib_desc
-                                                                          error:&err];
+          id<MTLLibrary> compat_lib = nil;
+          {
+            std::shared_lock compiler_lock(impl_->compiler_serializer_mutex);
+            compat_lib = [active_compiler newLibraryWithDescriptor:lib_desc error:&err];
+          }
           if (compat_lib != nil) {
             vs_copy.library = compat_lib;
             vs_copy.entry_point_name = rebuilt.entry_point_name;
@@ -2392,9 +2431,12 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
                                          /*unspecialized=*/compile_unspecialized);
       const bool used_lookup_archive = (active_task_options != nil);
       NSError* error = nil;
-      base_pso = [active_compiler newRenderPipelineStateWithDescriptor:desc
-                                                   compilerTaskOptions:active_task_options
-                                                                 error:&error];
+      {
+        std::shared_lock compiler_lock(impl_->compiler_serializer_mutex);
+        base_pso = [active_compiler newRenderPipelineStateWithDescriptor:desc
+                                                     compilerTaskOptions:active_task_options
+                                                                   error:&error];
+      }
       const auto t1 = std::chrono::steady_clock::now();
       result.cold_compile_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
@@ -2508,20 +2550,24 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
           NSError* spec_err = nil;
           id<MTLRenderPipelineState> spec_pso = nil;
           const bool used_archive_lookup = (captured_task_options != nil);
-          if (used_archive_lookup) {
-            // When a warm MTL4Archive is loaded, resolve the specialized PSO through
-            // lookupArchives first (preserving serializer capture) and fall back to
-            // specialization from captured_base if needed.
-            spec_pso = [captured_compiler newRenderPipelineStateWithDescriptor:spec_desc
-                                                           compilerTaskOptions:captured_task_options
-                                                                         error:&spec_err];
-          }
-          if (spec_pso == nil) {
-            spec_err = nil;
-            spec_pso = [captured_compiler
-                newRenderPipelineStateBySpecializationWithDescriptor:spec_desc
-                                                            pipeline:captured_base
-                                                               error:&spec_err];
+          {
+            std::shared_lock compiler_lock(raw_impl->compiler_serializer_mutex);
+            if (used_archive_lookup) {
+              // When a warm MTL4Archive is loaded, resolve the specialized PSO through
+              // lookupArchives first (preserving serializer capture) and fall back to
+              // specialization from captured_base if needed.
+              spec_pso =
+                  [captured_compiler newRenderPipelineStateWithDescriptor:spec_desc
+                                                      compilerTaskOptions:captured_task_options
+                                                                    error:&spec_err];
+            }
+            if (spec_pso == nil) {
+              spec_err = nil;
+              spec_pso = [captured_compiler
+                  newRenderPipelineStateBySpecializationWithDescriptor:spec_desc
+                                                              pipeline:captured_base
+                                                                 error:&spec_err];
+            }
           }
           std::scoped_lock lock(raw_impl->mutex);
           if (used_archive_lookup) {
@@ -2635,7 +2681,11 @@ ComputePipelineLookupResult PipelineCache::GetOrCreateComputeMemExportPipeline(
       lib_desc.name = [NSString
           stringWithFormat:@"Xello-CSMemExp-%016llX", static_cast<unsigned long long>(vs_hash)];
       NSError* lib_err = nil;
-      id<MTLLibrary> lib = [active_compiler newLibraryWithDescriptor:lib_desc error:&lib_err];
+      id<MTLLibrary> lib = nil;
+      {
+        std::shared_lock compiler_lock(impl_->compiler_serializer_mutex);
+        lib = [active_compiler newLibraryWithDescriptor:lib_desc error:&lib_err];
+      }
       if (lib == nil) {
         std::scoped_lock lock(impl_->mutex);
         ++impl_->compile_failures;
@@ -2672,10 +2722,13 @@ ComputePipelineLookupResult PipelineCache::GetOrCreateComputeMemExportPipeline(
 
     const bool used_lookup_archive = (active_task_options != nil);
     NSError* pso_err = nil;
-    id<MTLComputePipelineState> pso =
-        [active_compiler newComputePipelineStateWithDescriptor:comp_desc
-                                           compilerTaskOptions:active_task_options
-                                                         error:&pso_err];
+    id<MTLComputePipelineState> pso = nil;
+    {
+      std::shared_lock compiler_lock(impl_->compiler_serializer_mutex);
+      pso = [active_compiler newComputePipelineStateWithDescriptor:comp_desc
+                                               compilerTaskOptions:active_task_options
+                                                             error:&pso_err];
+    }
     const auto t1 = std::chrono::steady_clock::now();
     result.compile_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
@@ -2860,7 +2913,11 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateGuestMeshPipeline(
       lib_desc.name = [NSString
           stringWithFormat:@"Xello-VSMesh-%016llX", static_cast<unsigned long long>(key.vs_hash)];
       NSError* lib_err = nil;
-      id<MTLLibrary> mesh_lib = [active_compiler newLibraryWithDescriptor:lib_desc error:&lib_err];
+      id<MTLLibrary> mesh_lib = nil;
+      {
+        std::shared_lock compiler_lock(impl_->compiler_serializer_mutex);
+        mesh_lib = [active_compiler newLibraryWithDescriptor:lib_desc error:&lib_err];
+      }
       if (mesh_lib == nil) {
         std::scoped_lock lock(impl_->mutex);
         ++impl_->compile_failures;
@@ -2913,7 +2970,11 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateGuestMeshPipeline(
       lib_desc.name = [NSString stringWithFormat:@"Xello-PSMeshRov-%016llX",
                                                  static_cast<unsigned long long>(key.ps_hash)];
       NSError* err = nil;
-      id<MTLLibrary> rov_lib = [active_compiler newLibraryWithDescriptor:lib_desc error:&err];
+      id<MTLLibrary> rov_lib = nil;
+      {
+        std::shared_lock compiler_lock(impl_->compiler_serializer_mutex);
+        rov_lib = [active_compiler newLibraryWithDescriptor:lib_desc error:&err];
+      }
       if (rov_lib == nil) {
         std::scoped_lock lock(impl_->mutex);
         ++impl_->compile_failures;
@@ -2954,7 +3015,11 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateGuestMeshPipeline(
                              static_cast<unsigned long long>(key.ps_hash), packed_modes,
                              key.param_gen_enable ? static_cast<unsigned>(key.param_gen_pos) : 0U];
         NSError* err = nil;
-        id<MTLLibrary> ps_lib = [active_compiler newLibraryWithDescriptor:lib_desc error:&err];
+        id<MTLLibrary> ps_lib = nil;
+        {
+          std::shared_lock compiler_lock(impl_->compiler_serializer_mutex);
+          ps_lib = [active_compiler newLibraryWithDescriptor:lib_desc error:&err];
+        }
         if (ps_lib != nil) {
           ps_copy.library = ps_lib;
           ps_copy.entry_point_name = rebuilt_ps.entry_point_name;
@@ -3052,10 +3117,13 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateGuestMeshPipeline(
 
     const bool used_lookup_archive = (active_task_options != nil);
     NSError* pso_err = nil;
-    id<MTLRenderPipelineState> pso =
-        [active_compiler newRenderPipelineStateWithDescriptor:desc
-                                          compilerTaskOptions:active_task_options
-                                                        error:&pso_err];
+    id<MTLRenderPipelineState> pso = nil;
+    {
+      std::shared_lock compiler_lock(impl_->compiler_serializer_mutex);
+      pso = [active_compiler newRenderPipelineStateWithDescriptor:desc
+                                              compilerTaskOptions:active_task_options
+                                                            error:&pso_err];
+    }
     const auto t1 = std::chrono::steady_clock::now();
     result.cold_compile_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
@@ -3300,9 +3368,12 @@ bool PipelineCache::FlushTitleArchiveSync(std::string* error_out) {
   }
 
   std::uint64_t bytes_written = 0U;
-  if (!FlushSerializerToPathAtomic(ser, target_path, family_tag, impl_->flush_tmp_seq,
-                                   &bytes_written, error_out)) {
-    return false;
+  {
+    std::unique_lock serializer_lock(impl_->compiler_serializer_mutex);
+    if (!FlushSerializerToPathAtomic(ser, target_path, family_tag, impl_->flush_tmp_seq,
+                                     &bytes_written, error_out)) {
+      return false;
+    }
   }
 
   {
@@ -3353,8 +3424,13 @@ bool PipelineCache::FlushTitleArchiveAsync() {
       std::scoped_lock flush_lock(raw_impl->flush_mutex);
       std::uint64_t bytes_written = 0U;
       std::string err;
-      if (FlushSerializerToPathAtomic(captured_ser, captured_path, captured_family,
-                                      raw_impl->flush_tmp_seq, &bytes_written, &err)) {
+      bool flushed = false;
+      {
+        std::unique_lock serializer_lock(raw_impl->compiler_serializer_mutex);
+        flushed = FlushSerializerToPathAtomic(captured_ser, captured_path, captured_family,
+                                              raw_impl->flush_tmp_seq, &bytes_written, &err);
+      }
+      if (flushed) {
         std::scoped_lock lock(raw_impl->mutex);
         ++raw_impl->archive_flush_count;
         if (raw_impl->active_archive_path == captured_path) {
@@ -3423,9 +3499,12 @@ bool PipelineCache::FlushArchiveToPath(const std::filesystem::path& output_path,
   }
 
   std::uint64_t bytes_written = 0U;
-  if (!FlushSerializerToPathAtomic(ser, output_path, family_tag, impl_->flush_tmp_seq,
-                                   &bytes_written, error_out)) {
-    return false;
+  {
+    std::unique_lock serializer_lock(impl_->compiler_serializer_mutex);
+    if (!FlushSerializerToPathAtomic(ser, output_path, family_tag, impl_->flush_tmp_seq,
+                                     &bytes_written, error_out)) {
+      return false;
+    }
   }
 
   {
@@ -3628,7 +3707,11 @@ ResolvedGuestFragmentFunction LookupGuestFragmentFunctionInternal(
                                        static_cast<unsigned>(interpolator_flat_mask),
                                        static_cast<unsigned>(interpolator_centroid_mask)];
         NSError* err = nil;
-        id<MTLLibrary> lib = [active_compiler newLibraryWithDescriptor:lib_desc error:&err];
+        id<MTLLibrary> lib = nil;
+        {
+          std::shared_lock compiler_lock(impl->compiler_serializer_mutex);
+          lib = [active_compiler newLibraryWithDescriptor:lib_desc error:&err];
+        }
         if (lib != nil) {
           ps_copy.library = lib;
           ps_copy.entry_point_name = rebuilt.entry_point_name;

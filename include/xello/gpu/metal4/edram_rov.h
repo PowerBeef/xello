@@ -408,6 +408,7 @@ struct EdramRovColorResolveRequest {
   bool dst_pwl_gamma = false;
   bool signed_dest = false;
   bool edram_expand_32 = false;
+  bool integer_dest = false;
   bool raw_copy = false;  // Copy exact 32b/64b eDRAM sample words without format conversion
 
   bool clear_edram_after_resolve = false;

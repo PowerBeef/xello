@@ -4,6 +4,7 @@
 #include "xello/base/cvar.h"
 #include "xello/base/endian.h"
 #include "xello/base/logging.h"
+#include "xello/cpu/a64/a64_backend.h"
 #include "xello/cpu/ppc/ppc_context.h"
 #include "xello/hid/input_system.h"
 #include "xello/hid/xinput_state.h"
@@ -18,6 +19,7 @@
 #include "xello/kernel/xex_headers.h"
 #include "xello/kernel/xfile.h"
 #include "xello/kernel/xnotify_listener.h"
+#include "xello/kernel/xthread.h"
 #include "xello/memory/memory.h"
 #include "xello/net/mac_network_system.h"
 #include "xello/net/network_system.h"
@@ -41,6 +43,7 @@
 #include <spdlog/sinks/base_sink.h>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -2368,8 +2371,9 @@ TEST_CASE("xam.xex extended ordinals, async overlapped paths, UTF-16BE, and erro
     ctx.r[7] = 0U;
     ctx.r[8] = 0U;
     ctx.r[9] = 0U;
-    ctx.r[10] = 0U;
-    h.WriteStackArg32(ctx, 8U, ov_addr);
+    ctx.r[10] = 0U;  // arg 7: unk_arg (10-arg XamShowMessageBoxUIEx ABI)
+    h.WriteStackArg32(ctx, 8U, 0U);
+    h.WriteStackArg32(ctx, 9U, ov_addr);
     CHECK(h.CallByName("xam.xex", "XamShowMessageBoxUIEx", ctx) == x_error_io_pending);
     auto octx = h.MakeContext();
     octx.r[3] = ov_addr;
@@ -3770,5 +3774,846 @@ TEST_CASE(
     hb.ks.SetNetworkSystem(nullptr);
     net_a->Shutdown();
     net_b->Shutdown();
+  }
+}
+
+// ============================================================================
+// 12. Sprint 7 XAM ABI Fixes, [S6-KRN-03] Overlapped APC & Storage/Profile Hardening
+// ============================================================================
+
+TEST_CASE(
+    "Sprint 7 XAM ABI fixes: GuestXDeviceData 80B canary, XamGetSystemVersion, "
+    "XamShowMessageBoxUIEx 10-arg, XMsgCompleteIORequest, XCustom*, and ANY_USER input",
+    "[kernel][xam]") {
+  static_assert(sizeof(GuestXDeviceData) == 0x50U);
+
+  XamTestHarness h;
+  h.Init();
+
+  // 1. GuestXDeviceData must write strictly 0x50 (80) bytes — zero bytes overwritten past +0x50!
+  //    Guards against Diablo III 0x82538C40 (r29 smash -> 0x00000624 fault) and Forza 4 callers.
+  constexpr std::size_t k_canary_region = 0x120U;
+  const std::uint32_t dev_va = h.scratch_base + 0x100U;
+  std::vector<std::uint8_t> canary(k_canary_region, 0xCCU);
+  h.memory.CopyToGuest(dev_va, canary.data(), canary.size());
+
+  auto ctx = h.MakeContext();
+  ctx.r[3] = storage_device_id_hdd;
+  ctx.r[4] = dev_va;
+  REQUIRE(h.CallByName("xam.xex", "XamContentGetDeviceData", ctx) == x_error_success);
+
+  GuestXDeviceData dev_data{};
+  h.memory.CopyFromGuest(&dev_data, dev_va, sizeof(dev_data));
+  CHECK(dev_data.device_id.Value() == storage_device_id_hdd);
+  CHECK(dev_data.device_type.Value() == 1U);
+  CHECK(dev_data.total_bytes.Value() > 0ULL);
+  CHECK(dev_data.free_bytes.Value() > 0ULL);
+  CHECK(h.ReadUtf16Guest(dev_va + static_cast<std::uint32_t>(
+                                      offsetof(GuestXDeviceData, friendly_name))) == "Hard Drive");
+
+  std::vector<std::uint8_t> after_bytes(k_canary_region, 0U);
+  h.memory.CopyFromGuest(after_bytes.data(), dev_va, after_bytes.size());
+  for (std::size_t i = sizeof(GuestXDeviceData); i < k_canary_region; ++i) {
+    REQUIRE(after_bytes[i] == 0xCCU);
+  }
+
+  // Same 80-byte canary check via XamContentCreateDeviceEnumerator + XamEnumerate.
+  const std::uint32_t dev_buf_sz_va = h.scratch_base + 0x300U;
+  const std::uint32_t dev_enum_h_va = h.scratch_base + 0x304U;
+  const std::uint32_t dev_ov_va = h.scratch_base + 0x320U;
+  h.memory.CopyToGuest(dev_va, canary.data(), canary.size());
+
+  ctx = h.MakeContext();
+  ctx.r[3] = 0U;
+  ctx.r[4] = 0U;
+  ctx.r[5] = 1U;
+  ctx.r[6] = dev_buf_sz_va;
+  ctx.r[7] = dev_enum_h_va;
+  REQUIRE(h.CallByName("xam.xex", "XamContentCreateDeviceEnumerator", ctx) == x_error_success);
+  CHECK(h.memory.Read<std::uint32_t>(dev_buf_sz_va) == sizeof(GuestXDeviceData));
+  const auto dev_enum_h = h.memory.Read<std::uint32_t>(dev_enum_h_va);
+
+  h.memory.ZeroGuest(dev_ov_va, sizeof(GuestXamOverlapped));
+  ctx = h.MakeContext();
+  ctx.r[3] = dev_enum_h;
+  ctx.r[4] = 0U;
+  ctx.r[5] = dev_va;
+  ctx.r[6] = sizeof(GuestXDeviceData);
+  ctx.r[7] = 0U;
+  ctx.r[8] = dev_ov_va;
+  REQUIRE(h.CallByName("xam.xex", "XamEnumerate", ctx) == x_error_io_pending);
+  GuestXamOverlapped ov_out{};
+  h.memory.CopyFromGuest(&ov_out, dev_ov_va, sizeof(ov_out));
+  CHECK(ov_out.result.Value() == x_error_success);
+  CHECK(ov_out.length.Value() == 1U);
+
+  h.memory.CopyFromGuest(after_bytes.data(), dev_va, after_bytes.size());
+  for (std::size_t i = sizeof(GuestXDeviceData); i < k_canary_region; ++i) {
+    REQUIRE(after_bytes[i] == 0xCCU);
+  }
+  CHECK(h.ks.object_table().RemoveHandle(dev_enum_h) == x_status_success);
+
+  // Unmapped guest destination pointer in XamContentGetDeviceData returns INVALID_PARAMETER.
+  ctx = h.MakeContext();
+  ctx.r[3] = storage_device_id_hdd;
+  ctx.r[4] = 0x00001000U;
+  CHECK(h.CallByName("xam.xex", "XamContentGetDeviceData", ctx) == x_error_invalid_parameter);
+
+  // 2. XamGetSystemVersion (0x0282) returns packed retail dashboard version 2.0.17559.0
+  //    (0x20449700), passing Diablo III & Forza 4 >= 0x20096B00 / >= 0x200CE900 checks.
+  ctx = h.MakeContext();
+  const auto sys_ver =
+      static_cast<std::uint32_t>(h.CallByName("xam.xex", "XamGetSystemVersion", ctx));
+  CHECK(sys_ver == 0x20449700U);
+  CHECK(sys_ver >= 0x20096B00U);
+  CHECK(sys_ver >= 0x200CE900U);
+
+  // 3. XamShowMessageBoxUIEx (0x02DC) authentic 10-arg ABI:
+  //    arg 7 (r10) is unk_arg (must NOT be written!), arg 8 (SP+0x54) = result_ptr,
+  //    arg 9 (SP+0x5C) = overlapped_ptr.
+  GetXamState(h.ks).SetUiCallback([](const UiDialogRequest& /*req*/) {
+    UiDialogResponse resp{};
+    resp.result_code = x_error_success;
+    resp.selected_button = 2U;
+    return resp;
+  });
+  const std::uint32_t unk_canary_va = h.scratch_base + 0x400U;
+  const std::uint32_t msg_res_va = h.scratch_base + 0x440U;
+  const std::uint32_t msg_ov_va = h.scratch_base + 0x480U;
+  h.memory.Write<std::uint32_t>(unk_canary_va, 0xAAAAAAAAU);
+  h.memory.Write<std::uint32_t>(msg_res_va, 0xDEADBEEFU);
+  h.memory.ZeroGuest(msg_ov_va, sizeof(GuestXamOverlapped));
+
+  ctx = h.MakeContext();
+  ctx.r[3] = 0U;
+  ctx.r[4] = 0U;
+  ctx.r[5] = 0U;
+  ctx.r[6] = 0U;
+  ctx.r[7] = 0U;
+  ctx.r[8] = 0U;
+  ctx.r[9] = 0U;
+  ctx.r[10] = unk_canary_va;  // arg 7: unk_arg
+  h.WriteStackArg32(ctx, 8U, msg_res_va);
+  h.WriteStackArg32(ctx, 9U, msg_ov_va);
+  CHECK(h.CallByName("xam.xex", "XamShowMessageBoxUIEx", ctx) == x_error_io_pending);
+  CHECK(h.memory.Read<std::uint32_t>(unk_canary_va) == 0xAAAAAAAAU);
+  CHECK(h.memory.Read<std::uint32_t>(msg_res_va) == 2U);
+  h.memory.CopyFromGuest(&ov_out, msg_ov_va, sizeof(ov_out));
+  CHECK(ov_out.result.Value() == x_error_success);
+  GetXamState(h.ks).SetUiCallback({});
+
+  // 4. XMsgCompleteIORequest (0x01F5) completes XOVERLAPPED and signals tagged hEvent.
+  const ExportEntry* msg_complete_exp = h.ks.export_resolver().FindExport("xam.xex", 0x01F5U);
+  REQUIRE(msg_complete_exp != nullptr);
+  CHECK(msg_complete_exp->name == "XMsgCompleteIORequest");
+  CHECK(msg_complete_exp->implemented);
+
+  auto ev = MakeObject<XEvent>(&h.ks);
+  REQUIRE(ev->Initialize(EventType::kNotificationEvent, /*initial_state=*/false));
+  std::uint32_t ev_handle = x_invalid_handle_value;
+  REQUIRE(h.ks.object_table().AddHandle(ev, &ev_handle) == x_status_success);
+
+  GuestXamOverlapped msg_ov{};
+  msg_ov.result = x_error_io_pending;
+  msg_ov.event = ev_handle | 1U;
+  h.memory.CopyToGuest(msg_ov_va, &msg_ov, sizeof(msg_ov));
+
+  ctx = h.MakeContext();
+  ctx.r[3] = msg_ov_va;
+  ctx.r[4] = x_error_success;
+  ctx.r[5] = 0U;
+  ctx.r[6] = 0x123U;
+  CHECK(h.CallByOrdinal("xam.xex", 0x01F5U, ctx) == x_error_success);
+  CHECK(ev->IsSignaled());
+
+  const std::uint32_t ov_len_va = h.scratch_base + 0x4C0U;
+  auto octx = h.MakeContext();
+  octx.r[3] = msg_ov_va;
+  octx.r[4] = ov_len_va;
+  octx.r[5] = 0U;
+  CHECK(h.CallByName("xam.xex", "XamGetOverlappedResult", octx) == x_error_success);
+  CHECK(h.memory.Read<std::uint32_t>(ov_len_va) == 0x123U);
+
+  // Null overlapped pointer returns ERROR_INVALID_PARAMETER.
+  ctx = h.MakeContext();
+  ctx.r[3] = 0U;
+  CHECK(h.CallByOrdinal("xam.xex", 0x01F5U, ctx) == x_error_invalid_parameter);
+  CHECK(h.ks.object_table().RemoveHandle(ev_handle) == x_status_success);
+
+  // 5. XCustom* dynamic action family (0x01DA..0x01DF, incl. Halo 4 @477 / 0x01DD).
+  for (const std::pair<std::uint16_t, std::string_view> exp_entry : {
+           std::pair<std::uint16_t, std::string_view>{0x01DAU, "XCustomSetDynamicActions"},
+           std::pair<std::uint16_t, std::string_view>{0x01DBU, "XCustomGetLastActionPress"},
+           std::pair<std::uint16_t, std::string_view>{0x01DCU, "XCustomGetLastActionPressEx"},
+           std::pair<std::uint16_t, std::string_view>{0x01DDU, "XCustomRegisterDynamicActions"},
+           std::pair<std::uint16_t, std::string_view>{0x01DEU, "XCustomUnregisterDynamicActions"},
+           std::pair<std::uint16_t, std::string_view>{0x01DFU, "XCustomGetCurrentGamercard"},
+       }) {
+    const ExportEntry* e = h.ks.export_resolver().FindExport("xam.xex", exp_entry.first);
+    REQUIRE(e != nullptr);
+    CHECK(e->name == exp_entry.second);
+    CHECK(e->implemented);
+  }
+
+  ctx = h.MakeContext();
+  CHECK(h.CallByOrdinal("xam.xex", 0x01DDU, ctx) == x_error_success);
+  ctx = h.MakeContext();
+  CHECK(h.CallByOrdinal("xam.xex", 0x01DEU, ctx) == x_error_success);
+  ctx = h.MakeContext();
+  ctx.r[3] = 0U;
+  ctx.r[4] = default_offline_xuid_base;
+  ctx.r[5] = 0U;
+  ctx.r[6] = 0U;
+  CHECK(h.CallByOrdinal("xam.xex", 0x01DAU, ctx) == x_error_success);
+
+  const std::uint32_t out_a_va = h.scratch_base + 0x500U;
+  const std::uint32_t out_b_va = h.scratch_base + 0x508U;
+  const std::uint32_t out_c_va = h.scratch_base + 0x510U;
+  h.memory.Write<std::uint32_t>(out_a_va, 0xDEADBEEFU);
+  h.memory.Write<std::uint32_t>(out_b_va, 0xCAFEBABEU);
+  h.memory.Write<std::uint64_t>(out_c_va, 0x1122334455667788ULL);
+
+  ctx = h.MakeContext();
+  ctx.r[3] = out_a_va;
+  ctx.r[4] = out_b_va;
+  CHECK(h.CallByOrdinal("xam.xex", 0x01DBU, ctx) == x_error_not_found);
+  CHECK(h.memory.Read<std::uint32_t>(out_a_va) == 0U);
+  CHECK(h.memory.Read<std::uint32_t>(out_b_va) == 0U);
+
+  h.memory.Write<std::uint32_t>(out_a_va, 0x1234U);
+  h.memory.Write<std::uint32_t>(out_b_va, 0x5678U);
+  ctx = h.MakeContext();
+  ctx.r[3] = out_a_va;
+  ctx.r[4] = out_b_va;
+  ctx.r[5] = out_c_va;
+  CHECK(h.CallByOrdinal("xam.xex", 0x01DCU, ctx) == x_error_not_found);
+  CHECK(h.memory.Read<std::uint32_t>(out_a_va) == 0U);
+  CHECK(h.memory.Read<std::uint32_t>(out_b_va) == 0U);
+  CHECK(h.memory.Read<std::uint64_t>(out_c_va) == 0ULL);
+
+  h.memory.Write<std::uint32_t>(out_a_va, 0x99U);
+  h.memory.Write<std::uint64_t>(out_c_va, 0xFFEEDDCCBBAA9988ULL);
+  ctx = h.MakeContext();
+  ctx.r[3] = out_a_va;
+  ctx.r[4] = out_c_va;
+  CHECK(h.CallByOrdinal("xam.xex", 0x01DFU, ctx) == 0ULL);
+  CHECK(h.memory.Read<std::uint32_t>(out_a_va) == 0U);
+  CHECK(h.memory.Read<std::uint64_t>(out_c_va) == 0ULL);
+
+  // 6. XamInputGetState / XamInputSetState honor XINPUT_FLAG_ANY_USER (0x01000000).
+  const std::uint32_t pad_state_va = h.scratch_base + 0x540U;
+  const std::uint32_t pad_vib_va = h.scratch_base + 0x580U;
+  h.memory.ZeroGuest(pad_vib_va, 8U);
+
+  ctx = h.MakeContext();
+  ctx.r[3] = 3U;  // disconnected slot without ANY_USER
+  ctx.r[4] = 0U;
+  ctx.r[5] = pad_state_va;
+  CHECK(h.CallByName("xam.xex", "XamInputGetState", ctx) == x_error_device_not_connected);
+
+  ctx = h.MakeContext();
+  ctx.r[3] = 3U;
+  ctx.r[4] = 0x01000000U;  // XINPUT_FLAG_ANY_USER resolves slot 0!
+  ctx.r[5] = pad_state_va;
+  CHECK(h.CallByName("xam.xex", "XamInputGetState", ctx) == x_error_success);
+
+  ctx = h.MakeContext();
+  ctx.r[3] = 3U;
+  ctx.r[4] = 0x01000000U;
+  ctx.r[5] = pad_vib_va;
+  CHECK(h.CallByName("xam.xex", "XamInputSetState", ctx) == x_error_success);
+}
+
+TEST_CASE(
+    "Sprint 7 [S6-KRN-03]: CompleteOverlapped passes pCompletionContext (r5) to APC and worker",
+    "[kernel][xam]") {
+  xello::memory::Memory mem;
+  xello::vfs::VirtualFileSystem vfs;
+  KernelState ks;
+  xello::cpu::a64::A64Backend backend;
+
+  REQUIRE(mem.Initialize());
+  xello::cpu::a64::A64BackendConfig bcfg{};
+  bcfg.code_cache_size = 8U * 1024U * 1024U;
+  REQUIRE(backend.Initialize(&mem, bcfg));
+
+  KernelConfig kcfg{};
+  kcfg.memory = &mem;
+  kcfg.vfs = &vfs;
+  kcfg.a64_backend = &backend;
+  REQUIRE(ks.Initialize(kcfg));
+  xello::kernel::xboxkrnl::RegisterXboxkrnlExports(ks);
+  REQUIRE(RegisterXamExports(ks) > 0U);
+
+  const std::uint32_t code_va =
+      mem.AllocateVirtual(0x10000U, 0x1000U, xello::memory::PageAccess::kExecuteReadWrite);
+  const std::uint32_t scratch_va =
+      mem.AllocateVirtual(0x10000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
+  REQUIRE(code_va != 0U);
+  REQUIRE(scratch_va != 0U);
+
+  const std::uint32_t ov_va = scratch_va + 0x100U;
+  const std::uint32_t out_va = scratch_va + 0x200U;
+  mem.ZeroGuest(out_va, 16U);
+
+  // PPC completion routine(r3=result, r4=length, r5=pCompletionContext):
+  //   lis r7, hi(out_va); ori r7, r7, lo(out_va)
+  //   stw r3, 0(r7); stw r4, 4(r7); stw r5, 8(r7); blr
+  constexpr auto ppc_addis = [](std::uint32_t rd, std::uint32_t ra, std::int16_t simm) noexcept {
+    return (15U << 26U) | (rd << 21U) | (ra << 16U) | static_cast<std::uint16_t>(simm);
+  };
+  constexpr auto ppc_ori = [](std::uint32_t ra, std::uint32_t rs, std::uint16_t uimm) noexcept {
+    return (24U << 26U) | (rs << 21U) | (ra << 16U) | uimm;
+  };
+  constexpr auto ppc_stw = [](std::uint32_t rs, std::uint32_t ra, std::int16_t d) noexcept {
+    return (36U << 26U) | (rs << 21U) | (ra << 16U) | static_cast<std::uint16_t>(d);
+  };
+  const std::array<std::uint32_t, 6U> comp_prog = {{
+      ppc_addis(7U, 0U, static_cast<std::int16_t>(out_va >> 16U)),
+      ppc_ori(7U, 7U, static_cast<std::uint16_t>(out_va & 0xFFFFU)),
+      ppc_stw(3U, 7U, 0),
+      ppc_stw(4U, 7U, 4),
+      ppc_stw(5U, 7U, 8),
+      0x4E800020U,  // blr
+  }};
+  for (std::size_t i = 0U; i < comp_prog.size(); ++i) {
+    mem.Write<std::uint32_t>(code_va + static_cast<std::uint32_t>(i * 4U), comp_prog[i]);
+  }
+
+  // Path A: Active XThread -> EnqueueApc passes ov.completion_context (NOT ov_va) as r5!
+  constexpr std::uint32_t k_apc_context = 0xCAFE1234U;
+  GuestXamOverlapped ov{};
+  ov.completion_routine = code_va;
+  ov.completion_context = k_apc_context;
+  mem.CopyToGuest(ov_va, &ov, sizeof(ov));
+
+  std::atomic<std::uint32_t> delay_status{0xDEADU};
+  auto submitter =
+      MakeObject<XHostThread>(&ks, "test-ov-ctx-apc", [&](XHostThread& self) -> std::uint32_t {
+        CompleteOverlapped(ks, ov_va, x_error_success, 0U, 0x555U);
+        CHECK(mem.Read<std::uint32_t>(out_va + 8U) == 0U);
+        delay_status.store(self.DelayExecution(/*alertable=*/true, 0), std::memory_order_release);
+        return 0U;
+      });
+  REQUIRE(submitter->Create(/*register_in_kernel=*/true));
+  submitter->Join();
+  CHECK(delay_status.load() == x_status_user_apc);
+  CHECK(mem.Read<std::uint32_t>(out_va + 0U) == x_error_success);
+  CHECK(mem.Read<std::uint32_t>(out_va + 4U) == 0x555U);
+  CHECK(mem.Read<std::uint32_t>(out_va + 8U) == k_apc_context);
+  CHECK(mem.Read<std::uint32_t>(out_va + 8U) != ov_va);
+
+  // Path B: Non-XThread host call -> XamTaskWorkerPool fallback ALSO passes ov.completion_context!
+  constexpr std::uint32_t k_worker_context = 0xBEEF5678U;
+  mem.ZeroGuest(out_va, 16U);
+  ov.completion_context = k_worker_context;
+  mem.CopyToGuest(ov_va, &ov, sizeof(ov));
+
+  CompleteOverlapped(ks, ov_va, x_error_cancelled, x_error_cancelled, 0x99U);
+  for (int i = 0; i < 200 && mem.Read<std::uint32_t>(out_va + 8U) == 0U; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  CHECK(mem.Read<std::uint32_t>(out_va + 0U) == x_error_cancelled);
+  CHECK(mem.Read<std::uint32_t>(out_va + 4U) == 0x99U);
+  CHECK(mem.Read<std::uint32_t>(out_va + 8U) == k_worker_context);
+  CHECK(mem.Read<std::uint32_t>(out_va + 8U) != ov_va);
+
+  ks.Shutdown();
+  backend.Shutdown();
+  mem.Shutdown();
+}
+
+TEST_CASE(
+    "Sprint 7 XAM UI & Overlapped hardening: hEvent==0 wait, DeviceSelector fields, headless "
+    "auto-signin",
+    "[kernel][xam]") {
+  TempDirGuard tmp("xello_s7_ui_ov");
+  XamConfig xam_cfg{};
+  xam_cfg.content_root = tmp.path() / "content";
+  xam_cfg.profile_root = tmp.path() / "profiles";
+
+  XamTestHarness h;
+  h.Init(xam_cfg);
+  GetXamState(h.ks).set_force_async_ui_completion(true);
+
+  const std::uint32_t ov_va = h.scratch_base + 0x100U;
+  const std::uint32_t dev_out_va = h.scratch_base + 0x140U;
+  const std::uint32_t out_len_va = h.scratch_base + 0x144U;
+  const std::uint32_t nid_va = h.scratch_base + 0x148U;
+  const std::uint32_t nparam_va = h.scratch_base + 0x14CU;
+
+  // 1. Blocking XamGetOverlappedResult(wait=TRUE) with hEvent == 0 waits cleanly on deferred UI!
+  h.memory.ZeroGuest(ov_va, sizeof(GuestXamOverlapped));
+  h.memory.Write<std::uint32_t>(dev_out_va, 0U);
+  auto ctx = h.MakeContext();
+  ctx.r[3] = 0U;
+  ctx.r[4] = content_type_saved_game;
+  ctx.r[5] = 0U;
+  ctx.r[6] = 8192ULL;
+  ctx.r[7] = dev_out_va;
+  ctx.r[8] = ov_va;
+  REQUIRE(h.CallByName("xam.xex", "XamShowDeviceSelectorUI", ctx) == x_error_io_pending);
+
+  auto poll = h.MakeContext();
+  poll.r[3] = ov_va;
+  poll.r[4] = out_len_va;
+  poll.r[5] = 0U;
+  CHECK(h.CallByName("xam.xex", "XamGetOverlappedResult", poll) == x_error_io_incomplete);
+
+  auto wait_ctx = h.MakeContext();
+  wait_ctx.r[3] = ov_va;
+  wait_ctx.r[4] = out_len_va;
+  wait_ctx.r[5] = 1U;  // bWait = TRUE with hEvent == 0!
+  CHECK(h.CallByName("xam.xex", "XamGetOverlappedResult", wait_ctx) == x_error_success);
+  CHECK(h.memory.Read<std::uint32_t>(dev_out_va) == storage_device_id_hdd);
+
+  // 2. XamShowDeviceSelectorUI populates content_type & total_requested and rejects null out ptr.
+  std::uint32_t captured_type = 0U;
+  std::uint64_t captured_bytes = 0ULL;
+  GetXamState(h.ks).SetUiCallback([&](const UiDialogRequest& req) {
+    captured_type = req.content_type;
+    captured_bytes = req.total_requested;
+    UiDialogResponse resp{};
+    resp.result_code = x_error_success;
+    resp.selected_device_id = 0U;  // should default to storage_device_id_hdd
+    return resp;
+  });
+
+  h.memory.ZeroGuest(ov_va, sizeof(GuestXamOverlapped));
+  h.memory.Write<std::uint32_t>(dev_out_va, 0U);
+  ctx = h.MakeContext();
+  ctx.r[3] = 0U;
+  ctx.r[4] = content_type_saved_game;
+  ctx.r[5] = 0U;
+  ctx.r[6] = 0x123456ULL;
+  ctx.r[7] = dev_out_va;
+  ctx.r[8] = ov_va;
+  REQUIRE(h.CallByName("xam.xex", "XamShowDeviceSelectorUI", ctx) == x_error_io_pending);
+  wait_ctx = h.MakeContext();
+  wait_ctx.r[3] = ov_va;
+  wait_ctx.r[4] = out_len_va;
+  wait_ctx.r[5] = 1U;
+  CHECK(h.CallByName("xam.xex", "XamGetOverlappedResult", wait_ctx) == x_error_success);
+  CHECK(captured_type == content_type_saved_game);
+  CHECK(captured_bytes == 0x123456ULL);
+  CHECK(h.memory.Read<std::uint32_t>(dev_out_va) == storage_device_id_hdd);
+  GetXamState(h.ks).SetUiCallback({});
+
+  // Reject null output buffer in DeviceSelectorUI and KeyboardUI.
+  ctx = h.MakeContext();
+  ctx.r[7] = 0U;
+  CHECK(h.CallByName("xam.xex", "XamShowDeviceSelectorUI", ctx) == x_error_invalid_parameter);
+
+  ctx = h.MakeContext();
+  ctx.r[8] = 0U;
+  ctx.r[9] = 32U;
+  CHECK(h.CallByName("xam.xex", "XamShowKeyboardUI", ctx) == x_error_invalid_parameter);
+
+  // 3. Headless XamShowSigninUI auto-signs-in slot 0 when signed_in_mask == 0 with clean
+  //    deferred ordering: XN_SYS_UI(1) -> XN_SYS_SIGNINCHANGED(1) (once) -> XN_SYS_UI(0).
+  auto lctx = h.MakeContext();
+  lctx.r[3] = 0xFFFFFFFFFFFFFFFFULL;
+  const auto listener_h =
+      static_cast<std::uint32_t>(h.CallByName("xam.xex", "XamNotifyCreateListener", lctx));
+  REQUIRE(listener_h != 0U);
+  const auto dequeue_notify = [&]() -> std::uint64_t {
+    auto nctx = h.MakeContext();
+    nctx.r[3] = listener_h;
+    nctx.r[4] = 0U;
+    nctx.r[5] = nid_va;
+    nctx.r[6] = nparam_va;
+    return h.CallByName("xam.xex", "XNotifyGetNext", nctx);
+  };
+
+  CHECK(GetXamState(h.ks).profile_manager().SignOut(0U));
+  REQUIRE(GetXamState(h.ks).profile_manager().GetSignedInMask() == 0U);
+  while (dequeue_notify() == 1ULL) {
+  }
+
+  ctx = h.MakeContext();
+  ctx.r[3] = 1U;
+  ctx.r[4] = 0U;
+  CHECK(h.CallByName("xam.xex", "XamShowSigninUI", ctx) == x_error_success);
+
+  REQUIRE(dequeue_notify() == 1ULL);
+  CHECK(h.memory.Read<std::uint32_t>(nid_va) == x_notify_sys_ui);
+  CHECK(h.memory.Read<std::uint32_t>(nparam_va) == 1U);
+  CHECK(dequeue_notify() == 0ULL);
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  CHECK(GetXamState(h.ks).profile_manager().GetSignedInMask() == 1U);
+  REQUIRE(dequeue_notify() == 1ULL);
+  CHECK(h.memory.Read<std::uint32_t>(nid_va) == x_notify_sys_signin_changed);
+  CHECK(h.memory.Read<std::uint32_t>(nparam_va) == 1U);
+  REQUIRE(dequeue_notify() == 1ULL);
+  CHECK(h.memory.Read<std::uint32_t>(nid_va) == x_notify_sys_ui);
+  CHECK(h.memory.Read<std::uint32_t>(nparam_va) == 0U);
+  CHECK(dequeue_notify() == 0ULL);
+
+  CHECK(h.ks.object_table().RemoveHandle(listener_h) == x_status_success);
+}
+
+TEST_CASE(
+    "Sprint 7 XAM profile settings & content storage hardening: multi-XUID, UTF-16BE bytes, "
+    "persistence, wildcard enum, private buffer & atomic close",
+    "[kernel][xam]") {
+  TempDirGuard tmp("xello_s7_storage_profile");
+  XamConfig xam_cfg{};
+  xam_cfg.content_root = tmp.path() / "content";
+  xam_cfg.profile_root = tmp.path() / "profiles";
+
+  // 1. Multi-XUID profile settings read, multi-byte UTF-8 -> exact UTF-16BE byte size,
+  //    user_index_any size query when signed out, and cross-session disk persistence.
+  constexpr std::uint32_t k_unicode_setting_id = 0x40400001U;  // type=4 (kUnicode), size=0x40
+  const std::string utf8_val = "A\xC3\xA9\xE2\x82\xAC";        // "Aé€": 3 UTF-16 units + NUL = 8 B
+  const std::array<std::uint8_t, 6U> bin_val = {0xDEU, 0xADU, 0xBEU, 0xEFU, 0x42U, 0x99U};
+
+  {
+    XamTestHarness h;
+    h.Init(xam_cfg, 0x394F07D4U);
+
+    // Write unicode + binary settings via XamUserWriteProfileSettings (with XOVERLAPPED).
+    const std::uint32_t write_arr_va = h.scratch_base + 0x100U;
+    const std::uint32_t str_payload_va = h.scratch_base + 0x200U;
+    const std::uint32_t bin_payload_va = h.scratch_base + 0x280U;
+    const std::uint32_t ov_va = h.scratch_base + 0x300U;
+
+    // Encode "Aé€\0" as UTF-16BE directly in guest RAM.
+    h.memory.Write<std::uint16_t>(str_payload_va + 0U, 0x0041U);
+    h.memory.Write<std::uint16_t>(str_payload_va + 2U, 0x00E9U);
+    h.memory.Write<std::uint16_t>(str_payload_va + 4U, 0x20ACU);
+    h.memory.Write<std::uint16_t>(str_payload_va + 6U, 0x0000U);
+    h.memory.CopyToGuest(bin_payload_va, bin_val.data(), bin_val.size());
+
+    std::array<GuestXUserProfileSetting, 2U> to_write{};
+    to_write[0].source = 2U;
+    to_write[0].setting_id = k_unicode_setting_id;
+    to_write[0].data.type = static_cast<std::uint8_t>(SettingDataType::kUnicode);
+    to_write[0].data.value.unicode.size = 8U;  // cbData = 8 bytes (3 units + NUL)
+    to_write[0].data.value.unicode.ptr = str_payload_va;
+
+    to_write[1].source = 2U;
+    to_write[1].setting_id = setting_id_title_specific1;
+    to_write[1].data.type = static_cast<std::uint8_t>(SettingDataType::kBinary);
+    to_write[1].data.value.binary.size = static_cast<std::uint32_t>(bin_val.size());
+    to_write[1].data.value.binary.ptr = bin_payload_va;
+
+    h.memory.CopyToGuest(write_arr_va, to_write.data(), sizeof(to_write));
+    h.memory.ZeroGuest(ov_va, sizeof(GuestXamOverlapped));
+
+    auto wctx = h.MakeContext();
+    wctx.r[3] = 0U;  // title_id (0 = current title)
+    wctx.r[4] = 0U;  // user_index
+    wctx.r[5] = 2U;  // count
+    wctx.r[6] = write_arr_va;
+    wctx.r[7] = ov_va;
+    REQUIRE(h.CallByName("xam.xex", "XamUserWriteProfileSettings", wctx) == x_error_io_pending);
+    GuestXamOverlapped ov_res{};
+    h.memory.CopyFromGuest(&ov_res, ov_va, sizeof(ov_res));
+    CHECK(ov_res.result.Value() == x_error_success);
+
+    // Multi-XUID read: [signed_in_xuid, unknown_remote_xuid] x 2 settings = 4 returned settings!
+    const std::uint32_t xuids_va = h.scratch_base + 0x400U;
+    const std::uint32_t ids_va = h.scratch_base + 0x420U;
+    const std::uint32_t size_va = h.scratch_base + 0x440U;
+    const std::uint32_t result_va = h.scratch_base + 0x500U;
+
+    const auto local_prof = GetXamState(h.ks).profile_manager().GetProfile(0U);
+    REQUIRE(local_prof.has_value());
+    const std::uint64_t local_xuid = local_prof.has_value() ? local_prof->xuid : 0ULL;
+    h.memory.Write<std::uint64_t>(xuids_va + 0U, local_xuid);
+    h.memory.Write<std::uint64_t>(xuids_va + 8U, 0xE000999988887777ULL);
+    h.memory.Write<std::uint32_t>(ids_va + 0U, k_unicode_setting_id);
+    h.memory.Write<std::uint32_t>(ids_va + 4U, setting_id_title_specific1);
+    h.memory.Write<std::uint32_t>(size_va, 0U);
+
+    // Size query (buffer_ptr == 0) returns ERROR_INSUFFICIENT_BUFFER synchronously.
+    auto rctx = h.MakeContext();
+    rctx.r[3] = 0U;
+    rctx.r[4] = 0U;
+    rctx.r[5] = 2U;
+    rctx.r[6] = xuids_va;
+    rctx.r[7] = 2U;
+    rctx.r[8] = ids_va;
+    rctx.r[9] = size_va;
+    rctx.r[10] = 0U;
+    h.WriteStackArg32(rctx, 8U, 0U);
+    CHECK(h.CallByName("xam.xex", "XamUserReadProfileSettings", rctx) ==
+          x_error_insufficient_buffer);
+    const auto req_bytes = h.memory.Read<std::uint32_t>(size_va);
+    REQUIRE(req_bytes >= sizeof(GuestXUserReadProfileSettingsResult) +
+                             (4U * sizeof(GuestXUserProfileSetting)) + 8U + bin_val.size());
+
+    // Full read populates 4 entries: first 2 with values, next 2 for unknown XUID as kNoValue.
+    h.memory.ZeroGuest(ov_va, sizeof(GuestXamOverlapped));
+    rctx = h.MakeContext();
+    rctx.r[3] = 0U;
+    rctx.r[4] = 0U;
+    rctx.r[5] = 2U;
+    rctx.r[6] = xuids_va;
+    rctx.r[7] = 2U;
+    rctx.r[8] = ids_va;
+    rctx.r[9] = size_va;
+    rctx.r[10] = result_va;
+    h.WriteStackArg32(rctx, 8U, ov_va);
+    REQUIRE(h.CallByName("xam.xex", "XamUserReadProfileSettings", rctx) == x_error_io_pending);
+    h.memory.CopyFromGuest(&ov_res, ov_va, sizeof(ov_res));
+    CHECK(ov_res.result.Value() == x_error_success);
+
+    GuestXUserReadProfileSettingsResult hdr{};
+    h.memory.CopyFromGuest(&hdr, result_va, sizeof(hdr));
+    REQUIRE(hdr.settings_count.Value() == 4U);
+    REQUIRE(hdr.settings_ptr.Value() != 0U);
+
+    std::array<GuestXUserProfileSetting, 4U> out_settings{};
+    h.memory.CopyFromGuest(out_settings.data(), hdr.settings_ptr.Value(), sizeof(out_settings));
+
+    CHECK(out_settings[0].setting_id.Value() == k_unicode_setting_id);
+    CHECK(out_settings[0].data.type == static_cast<std::uint8_t>(SettingDataType::kUnicode));
+    CHECK(out_settings[0].data.value.unicode.size.Value() == 8U);
+    const auto out_str_va = out_settings[0].data.value.unicode.ptr.Value();
+    REQUIRE(out_str_va != 0U);
+    CHECK(h.memory.Read<std::uint16_t>(out_str_va + 0U) == 0x0041U);
+    CHECK(h.memory.Read<std::uint16_t>(out_str_va + 2U) == 0x00E9U);
+    CHECK(h.memory.Read<std::uint16_t>(out_str_va + 4U) == 0x20ACU);
+    CHECK(h.memory.Read<std::uint16_t>(out_str_va + 6U) == 0x0000U);
+
+    CHECK(out_settings[1].setting_id.Value() == setting_id_title_specific1);
+    CHECK(out_settings[1].data.type == static_cast<std::uint8_t>(SettingDataType::kBinary));
+    CHECK(out_settings[1].data.value.binary.size.Value() == bin_val.size());
+    std::array<std::uint8_t, 6U> read_bin{};
+    h.memory.CopyFromGuest(read_bin.data(), out_settings[1].data.value.binary.ptr.Value(),
+                           read_bin.size());
+    CHECK(read_bin == bin_val);
+
+    CHECK(out_settings[2].source.Value() == static_cast<std::uint32_t>(SettingSource::kNoValue));
+    CHECK(out_settings[2].data.value.unicode.size.Value() == 0U);
+    CHECK(out_settings[2].data.value.unicode.ptr.Value() == 0U);
+    CHECK(out_settings[3].source.Value() == static_cast<std::uint32_t>(SettingSource::kNoValue));
+    CHECK(out_settings[3].data.value.binary.size.Value() == 0U);
+    CHECK(out_settings[3].data.value.binary.ptr.Value() == 0U);
+
+    // Size query with user_index_any (0xFF) while ALL slots are signed out still succeeds and
+    // reserves max payload size (0x3E8 = 1000 B) for title_specific1!
+    CHECK(GetXamState(h.ks).profile_manager().SignOut(0U));
+    h.memory.Write<std::uint32_t>(ids_va, setting_id_title_specific1);
+    h.memory.Write<std::uint32_t>(size_va, 0U);
+    rctx = h.MakeContext();
+    rctx.r[3] = 0U;
+    rctx.r[4] = user_index_any;
+    rctx.r[5] = 0U;
+    rctx.r[6] = 0U;
+    rctx.r[7] = 1U;
+    rctx.r[8] = ids_va;
+    rctx.r[9] = size_va;
+    rctx.r[10] = 0U;
+    h.WriteStackArg32(rctx, 8U, 0U);
+    CHECK(h.CallByName("xam.xex", "XamUserReadProfileSettings", rctx) ==
+          x_error_insufficient_buffer);
+    CHECK(h.memory.Read<std::uint32_t>(size_va) >=
+          sizeof(GuestXUserReadProfileSettingsResult) + sizeof(GuestXUserProfileSetting) + 1000U);
+  }
+
+  // Re-open fresh harness on same profile_root and verify disk persistence of both settings!
+  {
+    XamTestHarness h2;
+    h2.Init(xam_cfg, 0x394F07D4U);
+    ProfileSetting u_setting{};
+    REQUIRE(GetXamState(h2.ks).profile_manager().ReadSetting(0U, 0x394F07D4U, k_unicode_setting_id,
+                                                             &u_setting));
+    CHECK(u_setting.type == SettingDataType::kUnicode);
+    CHECK(u_setting.unicode_value == utf8_val);
+
+    ProfileSetting b_setting{};
+    REQUIRE(GetXamState(h2.ks).profile_manager().ReadSetting(
+        0U, 0x394F07D4U, setting_id_title_specific1, &b_setting));
+    CHECK(b_setting.type == SettingDataType::kBinary);
+    CHECK(b_setting.binary_value == std::vector<std::uint8_t>(bin_val.begin(), bin_val.end()));
+  }
+
+  // 2. Content storage hardening: atomic commit on XamContentClose, wildcard content_type == 0
+  //    enumeration (saved_game + publisher + STFS DLC), private buffer fallback, invalid device_id.
+  {
+    XamTestHarness h;
+    h.Init(xam_cfg, 0x4D530910U);
+
+    // Reject unknown non-zero device_id on XamContentCreateEx.
+    const std::uint32_t root_va = h.scratch_base + 0x100U;
+    const std::uint32_t cdata_va = h.scratch_base + 0x140U;
+    (void)WriteGuestString(h.memory, root_va, "baddev", 32U);
+    GuestXContentData bad_cd{};
+    bad_cd.device_id = 0x99U;
+    bad_cd.content_type = content_type_saved_game;
+    std::memcpy(bad_cd.file_name, "bad_slot", 8U);
+    h.memory.CopyToGuest(cdata_va, &bad_cd, sizeof(bad_cd));
+
+    auto cctx = h.MakeContext();
+    cctx.r[3] = 0U;
+    cctx.r[4] = root_va;
+    cctx.r[5] = cdata_va;
+    cctx.r[6] = content_flag_create_always;
+    cctx.r[7] = 0U;
+    cctx.r[8] = 0U;
+    cctx.r[9] = 0U;
+    cctx.r[10] = 0U;
+    h.WriteStackArg32(cctx, 8U, 0U);
+    CHECK(h.CallByName("xam.xex", "XamContentCreateEx", cctx) == x_error_device_not_connected);
+
+    // Create saved_game package, open an XFile inside it, write WITHOUT closing/flushing, then
+    // call XamContentClose -> must commit staged atomic write to host disk!
+    (void)WriteGuestString(h.memory, root_va, "s7save", 32U);
+    GuestXContentData save_cd{};
+    save_cd.device_id = storage_device_id_hdd;
+    save_cd.content_type = content_type_saved_game;
+    std::memcpy(save_cd.file_name, "hero_slot", 9U);
+    h.memory.CopyToGuest(cdata_va, &save_cd, sizeof(save_cd));
+
+    cctx = h.MakeContext();
+    cctx.r[3] = 0U;
+    cctx.r[4] = root_va;
+    cctx.r[5] = cdata_va;
+    cctx.r[6] = content_flag_create_always;
+    cctx.r[7] = 0U;
+    cctx.r[8] = 0U;
+    cctx.r[9] = 0U;
+    cctx.r[10] = 0U;
+    h.WriteStackArg32(cctx, 8U, 0U);
+    REQUIRE(h.CallByName("xam.xex", "XamContentCreateEx", cctx) == x_error_success);
+
+    xello::vfs::VfsEntry* created_entry = nullptr;
+    REQUIRE(h.vfs.CreateEntry("s7save:\\hero.dat", xello::vfs::VfsAttributes::kNormal,
+                              &created_entry) == xello::vfs::VfsStatus::kSuccess);
+    std::unique_ptr<xello::vfs::VfsFile> vfs_file;
+    REQUIRE(h.vfs.OpenFile("s7save:\\hero.dat", xello::vfs::VfsFileAccess::kReadWrite, &vfs_file) ==
+            xello::vfs::VfsStatus::kSuccess);
+    auto xf = MakeObject<XFile>(&h.ks);
+    REQUIRE(xf->Initialize(std::move(vfs_file), /*access=*/0xC0000000U, /*share_access=*/3U));
+    std::uint32_t xfile_h = x_invalid_handle_value;
+    REQUIRE(h.ks.object_table().AddHandle(xf, &xfile_h) == x_status_success);
+    const std::string save_payload = "DIABLO_HERO_ATOMIC_V1";
+    std::size_t written = 0U;
+    REQUIRE(xf->Write(std::as_bytes(std::span(save_payload.data(), save_payload.size())),
+                      std::nullopt, &written) == x_status_success);
+    REQUIRE(written == save_payload.size());
+
+    // Deliberately close content BEFORE closing xf or flushing!
+    auto close_ctx = h.MakeContext();
+    close_ctx.r[3] = root_va;
+    close_ctx.r[4] = 0U;
+    REQUIRE(h.CallByName("xam.xex", "XamContentClose", close_ctx) == x_error_success);
+    CHECK(h.ks.object_table().RemoveHandle(xfile_h) == x_status_success);
+
+    const std::filesystem::path committed_path = xam_cfg.content_root / "0009000000000001" /
+                                                 "4D530910" / "00000001" / "hero_slot" / "hero.dat";
+    REQUIRE(std::filesystem::exists(committed_path));
+    {
+      std::ifstream in(committed_path, std::ios::binary);
+      const std::string on_disk((std::istreambuf_iterator<char>(in)),
+                                std::istreambuf_iterator<char>());
+      CHECK(on_disk == save_payload);
+    }
+
+    // Create a second package with content_type_publisher (3) + drop an STFS marketplace DLC (2).
+    (void)WriteGuestString(h.memory, root_va, "s7pub", 32U);
+    GuestXContentData pub_cd{};
+    pub_cd.device_id = storage_device_id_hdd;
+    pub_cd.content_type = content_type_publisher;
+    std::memcpy(pub_cd.file_name, "pub_cfg", 7U);
+    h.memory.CopyToGuest(cdata_va, &pub_cd, sizeof(pub_cd));
+    cctx = h.MakeContext();
+    cctx.r[3] = 0U;
+    cctx.r[4] = root_va;
+    cctx.r[5] = cdata_va;
+    cctx.r[6] = content_flag_create_always;
+    cctx.r[7] = 0U;
+    cctx.r[8] = 0U;
+    cctx.r[9] = 0U;
+    cctx.r[10] = 0U;
+    h.WriteStackArg32(cctx, 8U, 0U);
+    REQUIRE(h.CallByName("xam.xex", "XamContentCreateEx", cctx) == x_error_success);
+    close_ctx = h.MakeContext();
+    close_ctx.r[3] = root_va;
+    close_ctx.r[4] = 0U;
+    REQUIRE(h.CallByName("xam.xex", "XamContentClose", close_ctx) == x_error_success);
+
+    const std::filesystem::path dlc_path =
+        xam_cfg.content_root / "0000000000000000" / "4D530910" / "00000002" / "forza_carpack.con";
+    WriteMinimalSyntheticStfs(dlc_path, xello::vfs::StfsMagic::kCon, 0x4D530910U,
+                              content_type_marketplace_content, "Forza Car Pack", "cars.bin",
+                              "CAR1");
+    REQUIRE(GetXamState(h.ks).content_manager().RegisterDlcSearchDirectory(
+                xam_cfg.content_root / "0000000000000000") == 1U);
+
+    // Wildcard content_type == 0 enumerates ALL 3 items (saved_game + publisher + marketplace DLC)!
+    const std::uint32_t buf_sz_va = h.scratch_base + 0x300U;
+    const std::uint32_t enum_h_va = h.scratch_base + 0x304U;
+    const std::uint32_t ov_va = h.scratch_base + 0x320U;
+    const std::uint32_t items_buf_va = h.scratch_base + 0x400U;
+
+    auto ectx = h.MakeContext();
+    ectx.r[3] = 0U;
+    ectx.r[4] = storage_device_id_hdd;
+    ectx.r[5] = 0U;  // content_type == 0 wildcard!
+    ectx.r[6] = 0U;
+    ectx.r[7] = 8U;
+    ectx.r[8] = buf_sz_va;
+    ectx.r[9] = enum_h_va;
+    REQUIRE(h.CallByName("xam.xex", "XamContentCreateEnumerator", ectx) == x_error_success);
+    const auto enum_h = h.memory.Read<std::uint32_t>(enum_h_va);
+
+    h.memory.ZeroGuest(ov_va, sizeof(GuestXamOverlapped));
+    ectx = h.MakeContext();
+    ectx.r[3] = enum_h;
+    ectx.r[4] = 0U;
+    ectx.r[5] = items_buf_va;
+    ectx.r[6] = static_cast<std::uint32_t>(8U * sizeof(GuestXContentData));
+    ectx.r[7] = 0U;
+    ectx.r[8] = ov_va;
+    REQUIRE(h.CallByName("xam.xex", "XamEnumerate", ectx) == x_error_io_pending);
+    GuestXamOverlapped ov_out{};
+    h.memory.CopyFromGuest(&ov_out, ov_va, sizeof(ov_out));
+    CHECK(ov_out.result.Value() == x_error_success);
+    CHECK(ov_out.length.Value() == 3U);
+
+    // Exhausted second XamEnumerate returns ERROR_NO_MORE_FILES with InternalHigh == 0.
+    h.memory.ZeroGuest(ov_va, sizeof(GuestXamOverlapped));
+    ectx = h.MakeContext();
+    ectx.r[3] = enum_h;
+    ectx.r[4] = 0U;
+    ectx.r[5] = items_buf_va;
+    ectx.r[6] = static_cast<std::uint32_t>(8U * sizeof(GuestXContentData));
+    ectx.r[7] = 0U;
+    ectx.r[8] = ov_va;
+    REQUIRE(h.CallByName("xam.xex", "XamEnumerate", ectx) == x_error_io_pending);
+    h.memory.CopyFromGuest(&ov_out, ov_va, sizeof(ov_out));
+    CHECK(ov_out.result.Value() == x_error_no_more_files);
+    CHECK(ov_out.length.Value() == 0U);
+    CHECK(h.ks.object_table().RemoveHandle(enum_h) == x_status_success);
+
+    // XamCreateEnumeratorHandle with extra_size > 0 supports buffer_ptr == 0 private fallback.
+    auto pctx = h.MakeContext();
+    pctx.r[3] = 0U;
+    pctx.r[4] = 0xFEU;
+    pctx.r[5] = 0x100U;
+    pctx.r[6] = 0x101U;
+    pctx.r[7] = 4U;
+    pctx.r[8] = 128U;  // extra_size
+    pctx.r[9] = 0U;
+    pctx.r[10] = enum_h_va;
+    REQUIRE(h.CallByName("xam.xex", "XamCreateEnumeratorHandle", pctx) == x_error_success);
+    const auto priv_h = h.memory.Read<std::uint32_t>(enum_h_va);
+
+    const std::uint32_t items_ret_va = h.scratch_base + 0x310U;
+    h.memory.Write<std::uint32_t>(items_ret_va, 99U);
+    pctx = h.MakeContext();
+    pctx.r[3] = priv_h;
+    pctx.r[4] = 0U;
+    pctx.r[5] = 0U;  // buffer_ptr == 0 -> private buffer fallback!
+    pctx.r[6] = 0U;  // buffer_size == 0 -> uses extra_size!
+    pctx.r[7] = items_ret_va;
+    pctx.r[8] = 0U;
+    CHECK(h.CallByName("xam.xex", "XamEnumerate", pctx) == x_error_no_more_files);
+    CHECK(h.memory.Read<std::uint32_t>(items_ret_va) == 0U);
+    CHECK(h.ks.object_table().RemoveHandle(priv_h) == x_status_success);
   }
 }

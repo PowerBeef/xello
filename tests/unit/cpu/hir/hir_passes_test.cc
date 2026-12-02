@@ -5,6 +5,7 @@
 #include "xello/cpu/hir/hir_builder.h"
 #include "xello/cpu/hir/hir_pass.h"
 
+#include <array>
 #include <bit>
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -1493,5 +1494,306 @@ TEST_CASE("CPU-OPT-10: f32-exact scalar FPU tracking narrows chains and preserve
     REQUIRE(add != nullptr);
     CHECK(add->dest->type == TypeName::kFloat64);
     CHECK(CountOpcode(b.Module(), Opcode::kConvert) == 1U);
+  }
+
+  SECTION("S6-CPU-06: Directed rounding blocks FNEG(FMA) fusion; symmetric rounding permits it") {
+    auto run_fneg_fma = [&](RoundingMode rm) -> bool {
+      HIRBuilder b;
+      HIRValue* ptr = b.LoadContext(0U, TypeName::kInt32);
+      HIRValue* a = widen_exact_f32(b, b.Load(ptr, TypeName::kFloat32, MemFlags::kBigEndian));
+      HIRValue* c = widen_exact_f32(b, b.Load(b.Add(ptr, b.LoadConstantUint32(4U)),
+                                              TypeName::kFloat32, MemFlags::kBigEndian));
+      HIRValue* d = widen_exact_f32(b, b.Load(b.Add(ptr, b.LoadConstantUint32(8U)),
+                                              TypeName::kFloat32, MemFlags::kBigEndian));
+      HIRValue* fma = b.FpMulAdd(a, c, d);
+      HIRValue* neg = b.FpNeg(fma);
+      HIRValue* narrowed = b.Convert(neg, TypeName::kFloat32, rm);
+      b.Store(b.Add(ptr, b.LoadConstantUint32(12U)), narrowed, MemFlags::kBigEndian);
+      b.Return();
+      b.Finalize();
+
+      CompilerOptions opts;
+      opts.validate_after_each_pass = true;
+      REQUIRE(PassManager::RunDefaultPipeline(b.Module(), opts).ok);
+      for (const HIRInstr* i = b.Module().EntryBlock()->instr_head; i != nullptr; i = i->next) {
+        if (i->opcode == Opcode::kFpMulAdd) {
+          return i->dest->type == TypeName::kFloat32;
+        }
+      }
+      return false;
+    };
+
+    // Symmetric rounding modes (RN / RZ) safely commute FNEG across FMA rounding:
+    CHECK(run_fneg_fma(RoundingMode::kToNearest));
+    CHECK(run_fneg_fma(RoundingMode::kToZero));
+    // Directed & dynamic rounding modes (RP / RM / Dynamic) MUST NOT commute FNEG(FMA) ->
+    // FNEG(FMA32)!
+    CHECK_FALSE(run_fneg_fma(RoundingMode::kToPosInf));
+    CHECK_FALSE(run_fneg_fma(RoundingMode::kToNegInf));
+    CHECK_FALSE(run_fneg_fma(RoundingMode::kDynamic));
+  }
+
+  SECTION("S6-CPU-06: fcmpu kFpCompare* stays f64 so FPCR.FZ (NI=1) never flushes f32 subnormals") {
+    HIRBuilder b;
+    HIRValue* ptr = b.LoadContext(0U, TypeName::kInt32);
+    HIRValue* a = widen_exact_f32(b, b.Load(ptr, TypeName::kFloat32, MemFlags::kBigEndian));
+    HIRValue* zero = widen_exact_f32(b, b.LoadConstantFloat32(0.0F));
+    HIRValue* eq = b.FpCompareEq(a, zero);
+    HIRValue* gt = b.FpCompareGt(a, zero);
+    b.StoreContext(16U, eq);
+    b.StoreContext(20U, gt);
+    b.Return();
+    b.Finalize();
+
+    CompilerOptions opts;
+    opts.validate_after_each_pass = true;
+    REQUIRE(PassManager::RunDefaultPipeline(b.Module(), opts).ok);
+
+    bool saw_eq = false;
+    bool saw_gt = false;
+    for (const HIRInstr* i = b.Module().EntryBlock()->instr_head; i != nullptr; i = i->next) {
+      if (i->opcode == Opcode::kFpCompareEq) {
+        saw_eq = true;
+        CHECK(i->src1.value->type == TypeName::kFloat64);
+        CHECK(i->src2.value->type == TypeName::kFloat64);
+      } else if (i->opcode == Opcode::kFpCompareGt) {
+        saw_gt = true;
+        CHECK(i->src1.value->type == TypeName::kFloat64);
+        CHECK(i->src2.value->type == TypeName::kFloat64);
+      }
+    }
+    CHECK(saw_eq);
+    CHECK(saw_gt);
+  }
+}
+
+TEST_CASE("RegisterAllocationPass sparse backward CFG liveness handles irreducible & 4k-block CFGs",
+          "[cpu][hir][regalloc]") {
+  SECTION("Irreducible 2-entry loop extends live intervals into non-using peer block") {
+    HIRBuilder b;
+    HIRLabel* loop_a = b.NewLabel("loop_a");
+    HIRLabel* loop_b = b.NewLabel("loop_b");
+    HIRLabel* exit_lbl = b.NewLabel("exit");
+
+    HIRValue* v_entry = b.LoadContext(0U, TypeName::kInt32);
+    HIRValue* cond_entry = b.CompareNe(b.LoadContext(4U, TypeName::kInt32), b.LoadConstantInt32(0));
+    b.BranchTrue(cond_entry, loop_b);
+
+    // Block loop_a: uses v_entry directly, can jump to loop_b or exit.
+    b.MarkLabel(loop_a);
+    HIRValue* a_sum = b.Add(v_entry, b.LoadContext(8U, TypeName::kInt32));
+    b.StoreContext(8U, a_sum);
+    HIRValue* cond_a = b.CompareNe(a_sum, b.LoadConstantInt32(0));
+    b.BranchTrue(cond_a, exit_lbl);
+
+    // Block loop_b: NEVER mentions v_entry, yet can branch back to loop_a (irreducible 2-entry
+    // loop {loop_a, loop_b}), so v_entry MUST be live across all of loop_b!
+    b.MarkLabel(loop_b);
+    HIRValue* b_tmp = b.Add(b.LoadContext(12U, TypeName::kInt32), b.LoadConstantInt32(1));
+    b.StoreContext(12U, b_tmp);
+    HIRValue* cond_b = b.CompareSlt(b_tmp, b.LoadConstantInt32(10));
+    b.BranchTrue(cond_b, loop_a);
+
+    b.MarkLabel(exit_lbl);
+    b.Return();
+    b.Finalize();
+
+    CompilerOptions opts;
+    RegisterAllocationPass ra;
+    REQUIRE(ra.Run(b.Module(), opts));
+    CHECK(HIRValidator::Validate(b.Module()).valid);
+
+    const HIRInstr* b_tail = loop_b->block->instr_tail;
+    REQUIRE(b_tail != nullptr);
+    CHECK(v_entry->live_end >= b_tail->ordinal);
+    CHECK(v_entry->assigned_reg.IsValid());
+    CHECK(b_tmp->assigned_reg.IsValid());
+    if (v_entry->assigned_reg.IsAllocated() && b_tmp->assigned_reg.IsAllocated()) {
+      CHECK(v_entry->assigned_reg.reg_index != b_tmp->assigned_reg.reg_index);
+    }
+  }
+
+  SECTION("Synthetic multi-def value exercises k_multi_def fallback accurately") {
+    HIRBuilder b;
+    HIRLabel* left = b.NewLabel("left");
+    HIRLabel* right = b.NewLabel("right");
+    HIRLabel* merge = b.NewLabel("merge");
+
+    // Entry instruction at ordinal 0 must NOT have multi_v live-in when both left & right define
+    // multi_v before merge uses it.
+    HIRValue* entry_cond = b.CompareNe(b.LoadContext(0U, TypeName::kInt32), b.LoadConstantInt32(0));
+    b.BranchTrue(entry_cond, right);
+
+    b.MarkLabel(left);
+    HIRValue* multi_v = b.LoadContext(8U, TypeName::kInt32);
+    b.Branch(merge);
+
+    b.MarkLabel(right);
+    HIRValue* right_placeholder = b.LoadContext(12U, TypeName::kInt32);
+    b.Branch(merge);
+
+    b.MarkLabel(merge);
+    HIRValue* out = b.Add(multi_v, b.LoadConstantInt32(7));
+    b.StoreContext(16U, out);
+    b.Return();
+    b.Finalize();
+
+    // Synthesize non-SSA second definition of `multi_v` in `right`.
+    REQUIRE(right_placeholder->def != nullptr);
+    right_placeholder->def->dest = multi_v;
+
+    CompilerOptions opts;
+    RegisterAllocationPass ra;
+    REQUIRE(ra.Run(b.Module(), opts));
+
+    // Both `left` and `right` kill backward liveness from `merge`, so `multi_v` is NOT live-in at
+    // entry (ordinal 0), while it IS live through the end of both `left` and `right` and into
+    // `merge`.
+    CHECK(multi_v->live_start > 0U);
+    CHECK(multi_v->live_end >= out->def->ordinal);
+    CHECK(multi_v->live_end >= right->block->instr_tail->ordinal);
+    CHECK(multi_v->live_end >= left->block->instr_tail->ordinal);
+  }
+
+  SECTION("Stress: 4,000+ blocks & 40,000+ values with irreducible loops stay exact and fast") {
+    constexpr std::uint32_t k_gadgets = 1050U;  // 4 blocks/gadget -> 4,202 blocks, >40k values.
+    HIRBuilder b;
+
+    HIRValue* v_global_0 = b.LoadContext(0U, TypeName::kInt32);
+    HIRValue* v_global_1 = b.LoadContext(4U, TypeName::kInt32);
+    HIRValue* v_global_2 = b.LoadContext(8U, TypeName::kInt32);
+    HIRValue* c1 = b.LoadConstantInt32(1);
+    HIRValue* c0 = b.LoadConstantInt32(0);
+
+    std::vector<HIRLabel*> gate_lbls;
+    gate_lbls.reserve(k_gadgets + 1U);
+    for (std::uint32_t g = 0U; g <= k_gadgets; ++g) {
+      gate_lbls.push_back(b.NewLabel("gate"));
+    }
+
+    HIRLabel* last_b_lbl = nullptr;
+    HIRValue* last_b_local = nullptr;
+
+    b.Branch(gate_lbls[0]);
+    for (std::uint32_t g = 0U; g < k_gadgets; ++g) {
+      HIRLabel* a_lbl = b.NewLabel("irr_a");
+      HIRLabel* b_lbl = b.NewLabel("irr_b");
+      HIRLabel* next_gate = gate_lbls[g + 1U];
+
+      // Block 1 (gate_g): 2-way entry into irreducible loop {a_g, b_g}.
+      b.MarkLabel(gate_lbls[g]);
+      HIRValue* g_in = b.LoadContext(16U, TypeName::kInt32);
+      HIRValue* g_x1 = b.Add(g_in, c1);
+      HIRValue* g_x2 = b.Xor(g_x1, c1);
+      HIRValue* g_x3 = b.Add(g_x2, c1);
+      HIRValue* g_x4 = b.Sub(g_x3, c1);
+      HIRValue* g_x5 = b.Or(g_x4, c1);
+      HIRValue* g_x6 = b.And(g_x5, g_in);
+      HIRValue* g_x7 = b.Add(g_x6, g_x1);
+      HIRValue* g_x8 = b.Xor(g_x7, g_x2);
+      HIRValue* g_cond = b.CompareNe(g_x8, c0);
+      b.BranchTrue(g_cond, b_lbl);
+
+      // Block 2 (a_g): uses v_global_0 (and v_global_1/2 on the final gadget), jumps to b_g or
+      // next_gate.
+      b.MarkLabel(a_lbl);
+      HIRValue* a0 = b.Add(v_global_0, c1);
+      if (g + 1U == k_gadgets) {
+        a0 = b.Add(a0, v_global_1);
+        a0 = b.Add(a0, v_global_2);
+      }
+      HIRValue* a1 = b.Xor(a0, c1);
+      HIRValue* a2 = b.Add(a1, c1);
+      HIRValue* a3 = b.Sub(a2, c1);
+      HIRValue* a4 = b.Add(a3, a0);
+      HIRValue* a5 = b.Or(a4, c1);
+      HIRValue* a6 = b.And(a5, a1);
+      HIRValue* a7 = b.Add(a6, a2);
+      b.StoreContext(20U, a7);
+      HIRValue* a_cond = b.CompareNe(a7, c0);
+      b.BranchTrue(a_cond, next_gate);
+
+      // Block 3 (b_g): does NOT mention v_global_0..2, branches back to a_g (irreducible cycle!).
+      b.MarkLabel(b_lbl);
+      HIRValue* b0 = b.LoadContext(24U, TypeName::kInt32);
+      HIRValue* b1 = b.Add(b0, c1);
+      HIRValue* b2 = b.Xor(b1, c1);
+      HIRValue* b3 = b.Add(b2, c1);
+      HIRValue* b4 = b.Sub(b3, c1);
+      HIRValue* b5 = b.Add(b4, b0);
+      HIRValue* b6 = b.Or(b5, c1);
+      HIRValue* b7 = b.And(b6, b1);
+      HIRValue* b8 = b.Add(b7, b2);
+      b.StoreContext(24U, b8);
+      HIRValue* b_cond = b.CompareNe(b8, c0);
+      b.BranchTrue(b_cond, a_lbl);
+
+      // Block 4 (join_g): fallthrough bridge to next_gate.
+      HIRValue* j0 = b.LoadContext(28U, TypeName::kInt32);
+      HIRValue* j1 = b.Add(j0, c1);
+      HIRValue* j2 = b.Xor(j1, c1);
+      HIRValue* j3 = b.Add(j2, c1);
+      HIRValue* j4 = b.Sub(j3, c1);
+      HIRValue* j5 = b.Add(j4, j0);
+      HIRValue* j6 = b.Or(j5, c1);
+      HIRValue* j7 = b.And(j6, j1);
+      HIRValue* j8 = b.Add(j7, j2);
+      HIRValue* j9 = b.Xor(j8, j3);
+      b.StoreContext(28U, j9);
+      b.Branch(next_gate);
+
+      if (g + 1U == k_gadgets) {
+        last_b_lbl = b_lbl;
+        last_b_local = b8;
+      }
+    }
+
+    b.MarkLabel(gate_lbls[k_gadgets]);
+    b.Return();
+    b.Finalize();
+
+    REQUIRE(b.Module().BlockCount() >= 4000U);
+    REQUIRE(b.Module().ValueCount() >= 40000U);
+
+    CompilerOptions opts;
+    RegisterAllocationPass ra;
+    const auto t0 = std::chrono::steady_clock::now();
+    REQUIRE(ra.Run(b.Module(), opts));
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
+            .count();
+
+    CHECK(HIRValidator::Validate(b.Module()).valid);
+    CHECK(b.Module().HasRegisterAllocation());
+    // Must complete far faster than the dense O(B*V) bitset blowup (even under Debug + ASan).
+    CHECK(elapsed_ms < 5000);
+
+    // All three entry globals are live across the final irreducible loop's peer block `last_b_lbl`
+    // via back-edge `b_999 -> a_999`!
+    REQUIRE(last_b_lbl != nullptr);
+    REQUIRE(last_b_lbl->block != nullptr);
+    REQUIRE(last_b_lbl->block->instr_tail != nullptr);
+    const std::uint32_t last_b_tail_ord = last_b_lbl->block->instr_tail->ordinal;
+    CHECK(v_global_0->live_end >= last_b_tail_ord);
+    CHECK(v_global_1->live_end >= last_b_tail_ord);
+    CHECK(v_global_2->live_end >= last_b_tail_ord);
+
+    // Verify pairwise non-interference among v_global_0..2 and last_b_local.
+    const std::array<const HIRValue*, 4U> live_set = {v_global_0, v_global_1, v_global_2,
+                                                      last_b_local};
+    for (std::size_t i = 0U; i < live_set.size(); ++i) {
+      REQUIRE(live_set[i] != nullptr);
+      CHECK(live_set[i]->assigned_reg.IsValid());
+      for (std::size_t j = i + 1U; j < live_set.size(); ++j) {
+        const auto& ra_i = live_set[i]->assigned_reg;
+        const auto& ra_j = live_set[j]->assigned_reg;
+        if (ra_i.IsAllocated() && ra_j.IsAllocated()) {
+          CHECK(ra_i.reg_index != ra_j.reg_index);
+        }
+        if (ra_i.IsSpilled() && ra_j.IsSpilled()) {
+          CHECK(ra_i.spill_slot != ra_j.spill_slot);
+        }
+      }
+    }
   }
 }

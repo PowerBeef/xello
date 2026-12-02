@@ -143,7 +143,18 @@ void PrintPlaytestSummary(std::string_view label, const xello::runtime::Playtest
             << " | RSS=" << std::setprecision(1) << rep.perf.peak_rss_mib << " MiB"
             << " | Elapsed=" << rep.elapsed_ms << " ms\n"
             << "      Issues:  errors=" << rep.error_count << " warnings=" << rep.warning_count
-            << " info=" << rep.info_count << " | Stop=" << rep.boot.stop_reason << "\n";
+            << " info=" << rep.info_count << " | Stop=" << rep.boot.stop_reason << "\n"
+            << "      Diag:    tier="
+            << xello::runtime::ToString(rep.diagnostics.compatibility_tier)
+            << " | HLE=" << rep.diagnostics.hle_calls_total
+            << " (unimpl_hits=" << rep.diagnostics.unimplemented_ordinals_hit << ")"
+            << " | active_threads=" << rep.diagnostics.active_thread_count
+            << " | timeline=" << rep.diagnostics.swap_timeline.size() << " pts";
+  if (rep.diagnostics.stalled) {
+    std::cout << " | STALLED@swap=" << rep.diagnostics.stall_swap << " (since " << std::fixed
+              << std::setprecision(1) << rep.diagnostics.stall_since_ms << " ms)";
+  }
+  std::cout << "\n";
   if (!rep.report_json_path.empty()) {
     std::cout << "      Report:  " << rep.report_json_path << "\n";
   }
@@ -378,6 +389,10 @@ int RunPlaytestStage(const PlaytestCliOptions& options) {
          << R"(      "title_id": ")" << xello::runtime::TitleProfile::FormatTitleId(r.title_id)
          << "\",\n"
          << R"(      "passed": )" << (r.passed ? "true" : "false") << ",\n"
+         << R"(      "compatibility_tier": ")"
+         << xello::runtime::ToString(r.diagnostics.compatibility_tier) << "\",\n"
+         << R"(      "stalled": )" << (r.diagnostics.stalled ? "true" : "false") << ",\n"
+         << R"(      "stall_swap": )" << r.diagnostics.stall_swap << ",\n"
          << R"(      "errors": )" << r.error_count << ",\n"
          << R"(      "warnings": )" << r.warning_count << ",\n"
          << R"(      "swaps": )" << r.boot.swaps << ",\n"

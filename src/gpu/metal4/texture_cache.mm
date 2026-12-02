@@ -42,6 +42,8 @@ struct TextureCacheKey {
   bool tiled = true;
   bool packed_mips = true;
   bool is_2d_array = false;
+  bool is_integer = false;
+  std::int8_t int_exp_adjust = 0;
   std::uint8_t sign_bits = 0U;
   std::uint16_t pitch_tiles = 0U;
 
@@ -59,9 +61,10 @@ struct TextureCacheKeyHash {
     const std::uint64_t meta =
         static_cast<std::uint64_t>(k.format) | (static_cast<std::uint64_t>(k.endian) << 8U) |
         (k.tiled ? (1ULL << 10U) : 0ULL) | (k.packed_mips ? (1ULL << 11U) : 0ULL) |
-        (k.is_2d_array ? (1ULL << 12U) : 0ULL) |
+        (k.is_2d_array ? (1ULL << 12U) : 0ULL) | (k.is_integer ? (1ULL << 13U) : 0ULL) |
         (static_cast<std::uint64_t>(k.pitch_tiles) << 16U) |
-        (static_cast<std::uint64_t>(k.sign_bits) << 32U);
+        (static_cast<std::uint64_t>(k.sign_bits) << 32U) |
+        (static_cast<std::uint64_t>(static_cast<std::uint8_t>(k.int_exp_adjust)) << 40U);
     h ^= meta * 0x9E3779B97F4A7C15ULL;
     return std::hash<std::uint64_t>{}(h);
   }
@@ -184,6 +187,7 @@ struct CachedTextureEntry {
 }
 
 [[nodiscard]] MTLPixelFormat MapHostTexturePixelFormat(TextureFormat fmt, std::uint8_t sign_bits,
+                                                       bool is_integer, std::int8_t int_exp_adjust,
                                                        bool supports_bc) noexcept {
   const TextureFormatInfo& info = GetTextureFormatInfo(fmt);
   switch (info.decode_mode) {
@@ -220,6 +224,41 @@ struct CachedTextureEntry {
       return MTLPixelFormatR8Unorm;
     case DecodeMode::kDirectCopy:
     case DecodeMode::kComputeConvert:
+      if (is_integer) {
+        // Uncompressed SQ_TEX_3::num_format == 1 (integer) textures are decoded & scaled by
+        // `ldexp(val, int_exp_adjust)` in tex_untile.metal into float storage so values outside
+        // [-1, 1] are never clamped. Use FP16 when `int_exp_adjust < 0` (65535 * 2^-1 <= 32768
+        // fits cleanly in FP16 with native filtering) and FP32 otherwise.
+        const bool use_fp16 = (int_exp_adjust < 0);
+        switch (fmt) {
+          case TextureFormat::k_32:
+          case TextureFormat::k_32_FLOAT:
+            return MTLPixelFormatR32Float;
+          case TextureFormat::k_32_32:
+          case TextureFormat::k_32_32_FLOAT:
+            return MTLPixelFormatRG32Float;
+          case TextureFormat::k_32_32_32_FLOAT:
+          case TextureFormat::k_32_32_32_32:
+          case TextureFormat::k_32_32_32_32_FLOAT:
+            return MTLPixelFormatRGBA32Float;
+          case TextureFormat::k_8:
+          case TextureFormat::k_8_A:
+          case TextureFormat::k_8_B:
+          case TextureFormat::k_8_INTERLACED:
+          case TextureFormat::k_16:
+          case TextureFormat::k_16_MPEG:
+          case TextureFormat::k_16_INTERLACED:
+          case TextureFormat::k_16_MPEG_INTERLACED:
+            return use_fp16 ? MTLPixelFormatR16Float : MTLPixelFormatR32Float;
+          case TextureFormat::k_8_8:
+          case TextureFormat::k_16_16:
+          case TextureFormat::k_16_16_MPEG:
+          case TextureFormat::k_16_16_MPEG_INTERLACED:
+            return use_fp16 ? MTLPixelFormatRG16Float : MTLPixelFormatRG32Float;
+          default:
+            return use_fp16 ? MTLPixelFormatRGBA16Float : MTLPixelFormatRGBA32Float;
+        }
+      }
       switch (fmt) {
         case TextureFormat::k_24_8:
         case TextureFormat::k_24_8_FLOAT:
@@ -394,6 +433,10 @@ struct CachedTextureEntry {
   key.packed_mips = tfc.packed_mips();
   key.pitch_tiles = static_cast<std::uint16_t>(tfc.pitch_tiles());
   key.sign_bits = PackTextureSignBits(tfc);
+  const TextureFormatInfo& fmt_info = GetTextureFormatInfo(key.format);
+  key.is_integer = TextureUsesPreappliedIntegerExpAdjust(fmt_info.is_block_compressed,
+                                                         key.dimension, tfc.num_format());
+  key.int_exp_adjust = key.is_integer ? static_cast<std::int8_t>(tfc.exp_adjust()) : 0;
   key.is_2d_array = false;
 
   switch (key.dimension) {
@@ -868,6 +911,7 @@ struct TextureCache::Impl {
     }
 
     bool used_blit = false;
+    bool staging_queue_war_emitted = false;
 
     for (std::uint32_t level = 0U; level < entry.layout.mip_count; ++level) {
       const TextureMipLevelLayout& lv = entry.layout.levels[level];
@@ -888,6 +932,16 @@ struct TextureCache::Impl {
               static_cast<std::size_t>(dst_slice_bytes) * static_cast<std::size_t>(depth_count);
           if (!EnsureStagingBuffer(total_staging)) {
             return false;
+          }
+
+          if (!staging_queue_war_emitted) {
+            // Cross-encoder WAR barrier on linear_staging_buf: consecutive compute encoders
+            // reuse offset 0 of linear_staging_buf; wait for any prior encoder's blit read
+            // (and dispatch) before this encoder overwrites it!
+            [comp_enc barrierAfterQueueStages:(MTLStageBlit | MTLStageDispatch)
+                                 beforeStages:MTLStageDispatch
+                            visibilityOptions:MTL4VisibilityOptionNone];
+            staging_queue_war_emitted = true;
           }
 
           shaders::TexUntileParams params{};
@@ -1050,11 +1104,15 @@ struct TextureCache::Impl {
           const std::uint32_t eff_sx = fmt_info.is_pwl_gamma ? 3U : sx;
           const std::uint32_t eff_sy = fmt_info.is_pwl_gamma ? 3U : sy;
           const std::uint32_t eff_sz = fmt_info.is_pwl_gamma ? 3U : sz;
-          params.flags = (entry.key.tiled ? shaders::k_tex_untile_flag_tiled : 0U) |
-                         (is_3d ? shaders::k_tex_untile_flag_is_3d : 0U) |
-                         (fmt_info.is_pwl_gamma ? shaders::k_tex_untile_flag_decode_pwl : 0U) |
-                         (linear_row_bytes ? shaders::k_tex_untile_flag_linear_row_bytes : 0U) |
-                         shaders::PackTexUntileChannelSigns(eff_sx, eff_sy, eff_sz, sw);
+          params.flags =
+              (entry.key.tiled ? shaders::k_tex_untile_flag_tiled : 0U) |
+              (is_3d ? shaders::k_tex_untile_flag_is_3d : 0U) |
+              (fmt_info.is_pwl_gamma ? shaders::k_tex_untile_flag_decode_pwl : 0U) |
+              (linear_row_bytes ? shaders::k_tex_untile_flag_linear_row_bytes : 0U) |
+              (entry.key.is_integer ? shaders::k_tex_untile_flag_integer : 0U) |
+              (entry.key.is_integer ? shaders::PackTexUntileExpAdjust(entry.key.int_exp_adjust)
+                                    : 0U) |
+              shaders::PackTexUntileChannelSigns(eff_sx, eff_sy, eff_sz, sw);
           params.packed_mip_offset_x = lv.packed_offset.x_blocks;
           params.packed_mip_offset_y = lv.packed_offset.y_blocks;
           params.packed_mip_offset_z = lv.packed_offset.z_slices;
@@ -1132,8 +1190,8 @@ struct TextureCache::Impl {
     const TextureFormatInfo& fmt_info = GetTextureFormatInfo(key.format);
 
     const bool supports_bc = context->Capabilities().supports_bc_compression;
-    const MTLPixelFormat host_fmt =
-        MapHostTexturePixelFormat(key.format, key.sign_bits, supports_bc);
+    const MTLPixelFormat host_fmt = MapHostTexturePixelFormat(
+        key.format, key.sign_bits, key.is_integer, key.int_exp_adjust, supports_bc);
     const MTLTextureType host_type = MapHostTextureType(key.dimension, key.is_2d_array);
     const bool is_bc = (fmt_info.decode_mode == DecodeMode::kNativeBC && supports_bc);
     const bool is_1d = (key.dimension == TextureDimension::k1D);
@@ -1768,8 +1826,11 @@ ResolvedFrontbufferTexture ResolveFrontbufferTextureInternal(TextureCache& cache
                 key.format == TextureFormat::k_16_16_16_16_EXPAND ||
                 key.format == TextureFormat::k_32_32_32_32_FLOAT);
   const bool untiled_pwl = fmt_info.is_pwl_gamma || tfc.has_gamma_sign();
-  out.is_linear_sdr = (!out.is_hdr && entry->host_format == MTLPixelFormatRGBA16Float);
-  out.has_pwl_dither_floor = out.is_linear_sdr && untiled_pwl;
+  // S6-GPU-01: Non-PWL *_AS_16_16_16_16 frontbuffers (e.g., Forza 4 & RE:Rev2 2_10_10_10_AS_16
+  // with sign=0) hold gamma-encoded values in RGBA16Float storage; only PWL-decoded frontbuffers
+  // are linear SDR requiring sRGB re-encoding in the presentation shader.
+  out.is_linear_sdr = (!out.is_hdr && untiled_pwl);
+  out.has_pwl_dither_floor = out.is_linear_sdr;
   out.valid = (resolved_tex != nil);
   return out;
 }

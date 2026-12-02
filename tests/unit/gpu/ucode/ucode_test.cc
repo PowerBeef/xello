@@ -3261,7 +3261,9 @@ TEST_CASE("Phase 7: Tessellation domain-evaluation mode & Tier-B ROV fragment mo
     CHECK(rov.msl_source.find("return fmt == 5u || fmt == 7u || fmt == 15u;") != std::string::npos);
     CHECK(rov.msl_source.find("case 2u:\n    case 10u:") != std::string::npos);
     CHECK(rov.msl_source.find("case 3u:\n    case 12u:") != std::string::npos);
-    CHECK(rov.msl_source.find("rov_params.edram_pitch_tiles * (rt_64bpp ? 2u : 1u)") !=
+    CHECK(rov.msl_source.find("const uint pitch_32 = rov_params.edram_pitch_tiles & 0xFFFFu;") !=
+          std::string::npos);
+    CHECK(rov.msl_source.find("const uint pitch_64_raw = rov_params.edram_pitch_tiles >> 16u;") !=
           std::string::npos);
 
     // Invalid: tessellation_domain_mode on pixel shader fails cleanly.
@@ -3287,7 +3289,7 @@ TEST_CASE("Phase 7: AAA TitleID profiles/ & patches/ database validation",
   REQUIRE(std::filesystem::exists(profiles_dir));
   REQUIRE(std::filesystem::is_directory(profiles_dir));
 
-  const std::array<std::uint32_t, 10U> expected_title_ids = {
+  const std::array<std::uint32_t, 11U> expected_title_ids = {
       0x4D530919U,  // Halo 4
       0x4D530910U,  // Forza Motorsport 4
       0x394F07D4U,  // Diablo III: Reaper of Souls
@@ -3296,6 +3298,7 @@ TEST_CASE("Phase 7: AAA TitleID profiles/ & patches/ database validation",
       0x545407F8U,  // Midnight Club: Los Angeles
       0x4D5307E6U,  // Halo 3
       0x4D5307D5U,  // Gears of War
+      0x4D53082DU,  // Gears of War 2
       0x5454082BU,  // Red Dead Redemption
       0x4D5307F2U,  // Viva Pinata
   };
@@ -5957,13 +5960,20 @@ TEST_CASE(
     REQUIRE(pos_epilogue_flush != std::string::npos);
     CHECK(pos_alpha < pos_epilogue_flush);
 
-    // 2. Tier-B ROV pixel shader with memexport:
+    // 2. Tier-B ROV pixel shader with memexport ([S6-GPU-04]): memexport commits AFTER
+    //    xenos_rov_edram_om_commit() and ONLY when rov_passed_samples > 0u (never on depth/stencil
+    //    rejected fragments!).
     EmitOptions rov_opts{};
     rov_opts.rov_edram_mode = true;
     const CompiledShader tier_b = CompileUcodeToMsl4(dwords, ShaderType::kPixel, rov_opts);
     REQUIRE(tier_b.ok);
-    CHECK(tier_b.msl_source.find("if (!memexport_killed && !out.killed)") != std::string::npos);
-    CHECK(tier_b.msl_source.find("if (!rov_alpha_killed)") != std::string::npos);
+    const std::size_t rov_om_call = tier_b.msl_source.find("xenos_rov_edram_om_commit(");
+    const std::size_t rov_memexp_call = tier_b.msl_source.rfind("xenos_ps_memexport_commit_all(");
+    REQUIRE(rov_om_call != std::string::npos);
+    REQUIRE(rov_memexp_call != std::string::npos);
+    CHECK(rov_om_call < rov_memexp_call);
+    CHECK(tier_b.msl_source.find("if (rov_passed_samples != 0u) {") != std::string::npos);
+    CHECK(tier_b.msl_source.find("if (!memexport_killed) {") != std::string::npos);
   }
 
   SECTION("P1-1: Fragment StageInOut [[flat]] and [[centroid_perspective]] qualifiers") {
@@ -6399,9 +6409,14 @@ TEST_CASE(
     REQUIRE(commit_pos != std::string::npos);
     const std::string stage_body = ps_rov.msl_source.substr(stage_pos, commit_pos - stage_pos);
     CHECK(stage_body.find("xenos_memexport_flush(") == std::string::npos);
-    // [GPU-NEW-06]: ROV OM returns bool and discards rejected fragments for VizQuery accuracy.
-    CHECK(ps_rov.msl_source.find("inline bool xenos_rov_edram_om_commit(") != std::string::npos);
-    CHECK(ps_rov.msl_source.find("if (!xenos_rov_edram_om_commit(") != std::string::npos);
+    // [S6-GPU-04]: ROV OM returns exact passed sample count, updates [[buffer(6)]] atomic
+    // occlusion counter, and preserves zfail_op != KEEP stencil writes without early discard.
+    CHECK(ps_rov.msl_source.find("inline uint xenos_rov_edram_om_commit(") != std::string::npos);
+    CHECK(ps_rov.msl_source.find("device atomic_uint* rov_occlusion_counter [[buffer(6)]]") !=
+          std::string::npos);
+    CHECK(ps_rov.msl_source.find("uint rov_passed_samples = xenos_rov_edram_om_commit(") !=
+          std::string::npos);
+    CHECK(ps_rov.msl_source.find("} else if (!rov_wrote_ds_on_fail) {") != std::string::npos);
   }
 
   // 4. [GPU-NEW-01] RGB32Float vfetch_full + vfetch_mini on same vf0 merges max offset_dwords, and
@@ -6448,6 +6463,167 @@ TEST_CASE(
     CHECK(lvs.msl_source.find("vf_2_vidx * 8 + (4)") != std::string::npos);
     CHECK(lps.ir_module.metadata.interpolator_mask == 0x1U);
     CHECK(lps.ir_module.metadata.color_target_mask == 0x1U);
+  }
+}
+
+TEST_CASE("Sprint 7: Raw-XDK reserved scalar clamp, addsc0 c0/c1, exp_bias, tex_ea & ROV OM",
+          "[gpu][ucode]") {
+  // 1. Diablo III Hero Creation VS (0x6C5797C1D193ECAB): reserved scalar_opc (51..63) with
+  //    scalar_clamp = true must NEVER emit invalid `saturate()` — emits valid `saturate(0.0f)`
+  //    when scalar_write_mask != 0 and elides no-op reserved scalar slots when write_mask == 0.
+  {
+    // Raw ALU slot with scalar_opc=55 (0x37 in d0[31:26]), scalar_clamp=1 (bit 25),
+    // scalar_write_mask=0x1 (d0[23:20]), scalar_dest=2 (d0[13:8]), plus vector add oPos.
+    constexpr std::uint32_t k_reserved_scalar_written_d0 =
+        (55U << 26U) | (1U << 25U) | (0x1U << 20U) | (2U << 8U);
+    // Raw ALU slot with scalar_opc=63 (0x3F), scalar_clamp=1, scalar_write_mask=0, vector export
+    // oPos = max(r0, r2).
+    constexpr std::uint32_t k_reserved_scalar_nop_d0 =
+        (63U << 26U) | (1U << 25U) | (0xFU << 16U) | (1U << 15U) | 62U;
+    // Raw ALU slot with reserved vector_opc=31 (0x1F in d2[28:24]), vector_clamp=1, write_mask=0xF.
+    constexpr std::uint32_t k_reserved_vec_d0 =
+        (static_cast<std::uint32_t>(AluScalarOpcode::kRetainPrev) << 26U) | (1U << 24U) |
+        (0xFU << 16U) | 1U;
+    constexpr std::uint32_t k_reserved_vec_d2 = (31U << 24U) | (1U << 31U) | (1U << 30U);
+
+    // CF0: Alloc(pos, size=0), CF1: ExecEnd(addr=1, cnt=3, alu*3)
+    constexpr std::array<std::uint32_t, 4U * 3U> k_reserved_vs = {
+        0x00000000U,
+        0x3001C200U,
+        0x20000000U,  // Alloc(pos) + ExecEnd(1, cnt=3)
+        k_reserved_scalar_written_d0,
+        0x00000000U,
+        0xE0000000U,  // reserved scalar_opc=55 clamp
+        k_reserved_vec_d0,
+        0x00000000U,
+        k_reserved_vec_d2,  // reserved vector_opc=31 clamp
+        k_reserved_scalar_nop_d0,
+        0x00000000U,
+        0xC2010200U,  // export oPos = max(r1, r2)
+    };
+    const AluInstruction dec_nop = DecodeAlu(RawInstructionSlot{
+        .dword_0 = k_reserved_scalar_nop_d0, .dword_1 = 0x00000000U, .dword_2 = 0xC2010200U});
+    CHECK_FALSE(dec_nop.has_scalar_op());
+    CHECK(AluScalarOperandCount(static_cast<AluScalarOpcode>(55U)) == 0U);
+    CHECK(AluVectorOperandCount(static_cast<AluVectorOpcode>(31U)) == 0U);
+
+    const CompiledShader vs = CompileUcodeToMsl4(k_reserved_vs, ShaderType::kVertex);
+    REQUIRE(vs.ok);
+    CHECK(vs.msl_source.find("saturate()") == std::string::npos);
+    CHECK(vs.msl_source.find("saturate(0.0f)") != std::string::npos);
+    CHECK(vs.msl_source.find("saturate(float4(0.0f))") != std::string::npos);
+  }
+
+  // 2. [S6-GPU-04] Raw-XDK DecodeAlu & EncodeAlu symmetry for addsc0 + distinct vector const:
+  //    addsc0 owns constant port c0 (const_0_rel_abs) regardless of src3_sel, while vector const
+  //    at src2 with a distinct register index routes to port c1 (const_1_rel_abs).
+  {
+    AluInstruction alu{};
+    alu.vector_opc = AluVectorOpcode::kAdd;
+    alu.scalar_opc = AluScalarOpcode::kAddConst0;
+    alu.vector_dest = 1U;
+    alu.vector_write_mask = 0xFU;
+    alu.scalar_dest = 2U;
+    alu.scalar_write_mask = 0x1U;
+    alu.abs_constants = true;
+    alu.src_reg = {0U, 5U, 62U};  // src2=c5 (distinct from raw src3=0xFE), src3_sel=1 (GPR bit1)
+    alu.src_is_const = {false, true, false};
+    alu.src_rel_addr = {false, false, true};
+    alu.src_abs = {false, true, true};  // src2 wants abs=true on c1!
+    alu.src_swiz = {0x00U, 0x00U, 0xC1U};
+    alu.const_0_rel_abs = false;
+    alu.const_1_rel_abs = false;
+
+    const RawInstructionSlot raw = EncodeAlu(alu);
+    // Encoding src2 abs=true when addsc0 holds c0 must set const_1_rel_abs (bit 30), NOT bit 31!
+    CHECK(((raw.dword_1 >> 30U) & 1U) == 1U);
+    CHECK(((raw.dword_1 >> 31U) & 1U) == 0U);
+
+    const AluInstruction decoded = DecodeAlu(raw);
+    CHECK_FALSE(decoded.const_0_rel_abs);
+    CHECK(decoded.const_1_rel_abs);
+    CHECK(decoded.src_abs[1]);
+
+    // Compile full shader and verify vector c[5] receives abs() while scalar addsc0 c[254] does
+    // not!
+    UcodeProgramBuilder b;
+    const std::uint32_t s0 = b.AddAluSlot(decoded);
+    (void)b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kAdd,
+        .vector_dest = 0U,
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {1U, 2U, 0U},
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kAlloc,
+        .alloc_type = AllocType::kInterpolators,
+        .alloc_size = 0U,
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExecEnd,
+        .address = s0,
+        .count = 2U,
+    });
+    const CompiledShader ps = CompileUcodeToMsl4(b.Build(), ShaderType::kPixel);
+    REQUIRE(ps.ok);
+    CHECK(ps.msl_source.find("fabs(float_consts[5])") != std::string::npos);
+    CHECK(ps.msl_source.find("fabs(float_consts[254]") == std::string::npos);
+    CHECK(ps.msl_source.find("float_consts[254].z") != std::string::npos);
+  }
+
+  // 3. Diablo III HDR bloom: rt_color_exp_bias_packed (`ldexp`) in Tier-A & Tier-B ROV PS epilogues
+  //    plus texture_fetch_z exp_adjust (`ldexp`) on tfetch2D, with valid C++14/MSL block syntax!
+  {
+    UcodeProgramBuilder b;
+    TextureFetchInstruction tf{};
+    tf.opcode = FetchOpcode::kTextureFetch;
+    tf.dimension = TextureDimension::k2D;
+    tf.src_reg = 0U;
+    tf.dst_reg = 1U;
+    tf.dst_swiz = 0x688U;
+    tf.const_index = 0U;
+    tf.src_swiz = 0x00U;
+    const std::uint32_t f0 = b.AddTFetchSlot(tf);
+    (void)b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMax,
+        .vector_dest = 0U,
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {1U, 1U, 0U},
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kAlloc,
+        .alloc_type = AllocType::kInterpolators,
+        .alloc_size = 0U,
+    });
+    b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExecEnd,
+        .address = f0,
+        .count = 2U,
+        .serialize = 0x0001U,  // slot 0 = fetch, slot 1 = alu
+    });
+    const auto dwords = b.Build();
+
+    const CompiledShader tier_a = CompileUcodeToMsl4(dwords, ShaderType::kPixel);
+    REQUIRE(tier_a.ok);
+    CHECK(tier_a.msl_source.find("int(fetch_consts.texture_fetch[0u].z << 9u) >> 26") !=
+          std::string::npos);
+    CHECK(tier_a.msl_source.find("ldexp(tf_") != std::string::npos);
+    CHECK(tier_a.msl_source.find("sys.rt_color_exp_bias_packed") != std::string::npos);
+    CHECK(tier_a.msl_source.find("ldexp(out.color0, int4(rt_eb))") != std::string::npos);
+    // MSL 4.1 is C++14-based: must NOT emit C++17 if-init statements!
+    CHECK(tier_a.msl_source.find("if (const int ") == std::string::npos);
+
+    EmitOptions rov_opts{};
+    rov_opts.rov_edram_mode = true;
+    const CompiledShader tier_b = CompileUcodeToMsl4(dwords, ShaderType::kPixel, rov_opts);
+    REQUIRE(tier_b.ok);
+    CHECK(tier_b.msl_source.find("sys.rt_color_exp_bias_packed") != std::string::npos);
+    CHECK(tier_b.msl_source.find("ldexp(rt_colors[rt_eb_i], int4(rt_eb))") != std::string::npos);
+    CHECK(tier_b.msl_source.find("((rov_params.flags & (1u << 12u)) != 0u)") != std::string::npos);
+    CHECK(tier_b.msl_source.find("atomic_fetch_add_explicit(rov_occlusion_counter") !=
+          std::string::npos);
   }
 }
 

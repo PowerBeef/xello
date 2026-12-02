@@ -3,7 +3,9 @@
 
 #include "xello/cpu/a64/a64_emitter.h"
 
+#include <algorithm>
 #include <cstdint>
+#include <vector>
 
 namespace xello::cpu::a64 {
 
@@ -297,6 +299,69 @@ bool A64Emitter::EmitCtrlInstr(const hir::HIRInstr* instr) {
         return true;
       }
       cg.b(EpilogueLabel());
+      return true;
+    }
+
+    case hir::Opcode::kLocalUnwindTarget: {
+      // Zero-instruction ARM64 label marker bound right after a local `bl` site's unwind check.
+      cg.L(LocalUnwindLabel(static_cast<std::uint32_t>(instr->src1.offset)));
+      return true;
+    }
+
+    case hir::Opcode::kLocalUnwindDispatch: {
+      if (ModuleHasVmxFp()) {
+        EnsureFpcrMode(FpcrMode::kScalar);
+      }
+      const auto& pcs = LocalUnwindPcs();
+      if (pcs.empty()) {
+        cg.b(EpilogueLabel());
+        return true;
+      }
+      // Sort once into a local view for O(log K) binary search over all local post-`bl` return
+      // PCs in this function (ZERO HIR CFG back-edges!). Every target jump is an unconditional
+      // 26-bit `B` (±128 MiB range); unmatched targets fall through to EpilogueLabel() (`RET`),
+      // preserving `dynamic_blr_target_pc` for ancestor frames or `HostToGuestThunk` ([S6-CPU-02]).
+      std::vector<std::uint32_t> sorted_pcs = pcs;
+      std::ranges::sort(sorted_pcs);
+      const auto off = static_cast<std::uint32_t>(ppc::OffsetOfDynamicBlrTargetPc());
+      cg.ldr(cg.w16, ptr(cg.x19, off));
+      auto emit_bsearch = [&](auto& self, std::size_t lo, std::size_t hi) -> void {
+        if (lo >= hi) {
+          cg.b(EpilogueLabel());
+          return;
+        }
+        const std::size_t mid = lo + ((hi - lo) / 2U);
+        const std::uint32_t pivot = sorted_pcs[mid];
+        EmitLoadImm32(cg.w17, pivot);
+        cg.cmp(cg.w16, cg.w17);
+        Label not_match;
+        cg.b(NE, not_match);
+        cg.str(cg.wzr, ptr(cg.x19, off));
+        cg.b(LocalUnwindLabel(pivot));
+        cg.L(not_match);
+        if (mid > lo && (mid + 1U) < hi) {
+          Label right_lbl;
+          EmitCondBranch(HI, right_lbl);
+          self(self, lo, mid);
+          cg.L(right_lbl);
+          self(self, mid + 1U, hi);
+        } else if (mid > lo) {
+          Label miss;
+          EmitCondBranch(HI, miss);
+          self(self, lo, mid);
+          cg.L(miss);
+          cg.b(EpilogueLabel());
+        } else if ((mid + 1U) < hi) {
+          Label miss;
+          EmitCondBranch(LO, miss);
+          self(self, mid + 1U, hi);
+          cg.L(miss);
+          cg.b(EpilogueLabel());
+        } else {
+          cg.b(EpilogueLabel());
+        }
+      };
+      emit_bsearch(emit_bsearch, 0U, sorted_pcs.size());
       return true;
     }
 

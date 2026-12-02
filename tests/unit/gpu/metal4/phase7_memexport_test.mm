@@ -1117,11 +1117,13 @@ TEST_CASE("Sprint 1 P0-6: Zero-Copy UMA gpu.readback_mode (none / fast / full / 
   CHECK(ReadbackModeName(ReadbackMode::kFast) == "fast");
   CHECK(ReadbackModeName(ReadbackMode::kFull) == "full");
 
-  // Auto-resolution: Forza 4 / RE5 / Halo 4 -> kFull; generic titles -> kFast.
-  CHECK(ResolveEffectiveReadbackMode(ReadbackMode::kAuto, 0x4D530910U) == ReadbackMode::kFull);
-  CHECK(ResolveEffectiveReadbackMode(ReadbackMode::kAuto, 0x434307D4U) == ReadbackMode::kFull);
-  CHECK(ResolveEffectiveReadbackMode(ReadbackMode::kAuto, 0x4D530919U) == ReadbackMode::kFull);
+  // Title-agnostic hardware-behavioral auto-resolution: kAuto always resolves to kFast baseline
+  // regardless of TitleID (small <= 512x320 color resolves retire synchronously in OnResolve).
+  CHECK(ResolveEffectiveReadbackMode(ReadbackMode::kAuto, 0x4D530910U) == ReadbackMode::kFast);
+  CHECK(ResolveEffectiveReadbackMode(ReadbackMode::kAuto, 0x434307D4U) == ReadbackMode::kFast);
+  CHECK(ResolveEffectiveReadbackMode(ReadbackMode::kAuto, 0x4D530919U) == ReadbackMode::kFast);
   CHECK(ResolveEffectiveReadbackMode(ReadbackMode::kAuto, 0x584107D1U) == ReadbackMode::kFast);
+  CHECK(ResolveEffectiveReadbackMode(ReadbackMode::kAuto, 0x00000000U) == ReadbackMode::kFast);
   CHECK(ResolveEffectiveReadbackMode(ReadbackMode::kNone, 0x4D530910U) == ReadbackMode::kNone);
   CHECK(ResolveEffectiveReadbackMode(ReadbackMode::kFast, 0x4D530910U) == ReadbackMode::kFast);
   CHECK(ResolveEffectiveReadbackMode(ReadbackMode::kFull, 0x00000000U) == ReadbackMode::kFull);
@@ -1259,6 +1261,22 @@ TEST_CASE("Sprint 1 P0-6: Zero-Copy UMA gpu.readback_mode (none / fast / full / 
   CHECK(((fast_px >> 16U) & 0xFFU) >= 253U);
   CHECK(((fast_px >> 24U) & 0xFFU) == 255U);
   CHECK(gpu.Stats().effective_readback_mode == ReadbackMode::kFast);
+
+  // --- Mode 4: kAuto immediately retires small non-depth color resolves (<= 512x320) for ANY
+  //     title (100% title-agnostic hardware-behavioral UMA sync; zero TitleID special cases!) ---
+  gpu.SetActiveTitleId(0x584107D1U);
+  gpu.SetReadbackMode(ReadbackMode::kAuto);
+  CHECK(gpu.GetEffectiveReadbackMode() == ReadbackMode::kFast);
+  fill_sentinel(0x55667788U);
+  gpu.OnDraw(draw);
+  gpu.OnResolve(make_resolve());
+  const std::uint32_t auto_px = read_pixel_center();
+  CHECK((auto_px & 0xFFU) <= 2U);
+  CHECK(((auto_px >> 8U) & 0xFFU) >= 62U);
+  CHECK(((auto_px >> 8U) & 0xFFU) <= 66U);
+  CHECK(((auto_px >> 16U) & 0xFFU) >= 253U);
+  CHECK(((auto_px >> 24U) & 0xFFU) == 255U);
+  CHECK(gpu.Stats().readback_full_resolves == 2U);
 
   gpu.Shutdown();
 }

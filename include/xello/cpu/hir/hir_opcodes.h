@@ -152,6 +152,8 @@ enum class Opcode : std::uint16_t {
   kCallIndirect,
   kCallExtern,
   kReturn,
+  kLocalUnwindTarget,
+  kLocalUnwindDispatch,
   kTrap,
   kDebugBreak,
 

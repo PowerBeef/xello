@@ -12,6 +12,7 @@
 #import <Metal/Metal.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <catch2/catch_test_macros.hpp>
 #include <chrono>
@@ -22,6 +23,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <vector>
 
 namespace xello::gpu::metal4 {
@@ -171,7 +173,8 @@ std::vector<std::uint32_t> BuildVariantVertexShaderUcode(int variant_idx) {
   col_alu.vector_dest = 0U;
   col_alu.vector_write_mask = 0xFU;
   col_alu.export_data = true;
-  col_alu.src_reg = {2U, static_cast<std::uint8_t>((variant_idx + 1) & 0xFF), 0U};
+  col_alu.src_reg = {
+      2U, static_cast<std::uint8_t>(static_cast<std::uint32_t>(variant_idx + 1) & 0xFFU), 0U};
   col_alu.src_is_const = {false, true, false};
   const std::uint32_t col_slot = b.AddAlu(col_alu);
 
@@ -211,7 +214,8 @@ std::vector<std::uint32_t> BuildVariantPixelShaderUcode(int variant_idx) {
   out_alu.vector_dest = 0U;
   out_alu.vector_write_mask = 0xFU;
   out_alu.export_data = true;
-  out_alu.src_reg = {0U, static_cast<std::uint8_t>((variant_idx + 2) & 0xFF), 0U};
+  out_alu.src_reg = {
+      0U, static_cast<std::uint8_t>(static_cast<std::uint32_t>(variant_idx + 2) & 0xFFU), 0U};
   out_alu.src_is_const = {false, true, false};
   const std::uint32_t out_slot = b.AddAlu(out_alu);
 
@@ -398,7 +402,7 @@ TEST_CASE("Phase 8 Wave 8A: Corrupt archive inspection, recovery, and stats inva
   const auto check_valid_magic = [&](std::string_view fname, std::array<std::uint8_t, 4U> magic) {
     const auto p = tmp.path / fname;
     std::vector<std::uint8_t> bytes(128U, 0x11U);
-    std::copy(magic.begin(), magic.end(), bytes.begin());
+    std::ranges::copy(magic, bytes.begin());
     {
       std::ofstream out(p, std::ios::binary);
       out.write(reinterpret_cast<const char*>(bytes.data()),
@@ -789,7 +793,7 @@ TEST_CASE("Track 4 hardening: CRIT-01 strict magic allowlist and .xmeta integrit
     f.seekg(64);
     char byte = 0;
     REQUIRE(f.read(&byte, 1));
-    byte = static_cast<char>(byte ^ 0x5AU);
+    byte = static_cast<char>(static_cast<std::uint8_t>(byte) ^ 0x5AU);
     f.seekp(64);
     f.write(&byte, 1);
   }
@@ -841,6 +845,66 @@ TEST_CASE("Track 4 hardening: CRIT-01 strict magic allowlist and .xmeta integrit
     missing_meta.Shutdown();
   }
 
+  ctx.Shutdown();
+}
+
+TEST_CASE("Sprint 7: PipelineCache concurrent MTL4Compiler & FlushTitleArchiveAsync safety",
+          "[gpu][metal4][archive]") {
+  if (!RequireLiveMetal4Device()) {
+    SKIP("Metal GPU device unavailable in sandboxed environment.");
+  }
+
+  ScopedShaderCacheCVarReset cvar_guard;
+  ScopedTempDir tmp("xello_s7_serializer_race");
+  REQUIRE(std::filesystem::is_directory(tmp.path));
+
+  Metal4Context ctx;
+  REQUIRE(ctx.Initialize(nullptr));
+
+  PipelineCache cache;
+  REQUIRE(cache.Initialize(&ctx));
+  constexpr std::uint32_t k_title_id = 0x4D53082DU;  // Gears of War 2
+  REQUIRE(cache.OpenTitleArchive(k_title_id, tmp.path));
+
+  // Stress concurrent MTL4Compiler compiles (with serializer harvesting) + repeated
+  // FlushTitleArchiveAsync() calls across threads to guard against _MTLBinaryArchive races.
+  std::atomic<bool> stop_flushing{false};
+  std::thread flusher([&]() {
+    while (!stop_flushing.load(std::memory_order_acquire)) {
+      (void)cache.FlushTitleArchiveAsync();
+      std::this_thread::yield();
+    }
+  });
+
+  for (int i = 0; i < 12; ++i) {
+    const auto vs_ucode = BuildVariantVertexShaderUcode(100 + i);
+    const auto ps_ucode = BuildVariantPixelShaderUcode(100 + i);
+    const auto vs = cache.GetOrCompileShader(vs_ucode, ShaderType::kVertex);
+    const auto ps = cache.GetOrCompileShader(ps_ucode, ShaderType::kPixel);
+    REQUIRE(vs.ok);
+    REQUIRE(ps.ok);
+
+    RenderPipelineKey key{};
+    key.vs_hash = vs.ucode_hash;
+    key.ps_hash = ps.ucode_hash;
+    key.attachments[0].blend_enabled = (i % 2 == 1);
+    const auto pso = cache.GetOrCreateRenderPipeline(key);
+    REQUIRE(pso.ok);
+    if (i % 3 == 0) {
+      (void)cache.FlushTitleArchiveAsync();
+    }
+  }
+
+  stop_flushing.store(true, std::memory_order_release);
+  flusher.join();
+  cache.WaitForPendingSpecializations();
+  cache.WaitForPendingArchiveFlushes();
+  if (std::getenv("MTL_SHADER_VALIDATION") == nullptr) {
+    REQUIRE(cache.FlushTitleArchiveSync());
+    CHECK(std::filesystem::is_regular_file(cache.ActiveArchivePath()));
+  }
+
+  cache.Shutdown();
   ctx.Shutdown();
 }
 

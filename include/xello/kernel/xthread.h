@@ -251,9 +251,14 @@ class XThread : public XObject {
   std::int32_t SetPriority(std::int32_t new_priority);
 
   // Sleeps for NT `interval_100ns` (<0 relative, >0 absolute FILETIME, 0 yield).
-  // When `alertable` is true, wakes immediately on APC delivery (x_status_user_apc) or Alert()
-  // (x_status_alerted).
-  [[nodiscard]] std::uint32_t DelayExecution(bool alertable, std::int64_t interval_100ns);
+  // When `alertable` is true and `wait_mode != 0` (UserMode), wakes immediately on UserMode APC
+  // delivery (x_status_user_apc) or Alert() (x_status_alerted).
+  [[nodiscard]] std::uint32_t DelayExecution(bool alertable, std::int64_t interval_100ns,
+                                             std::uint8_t wait_mode = 1U);
+
+  // Marks this thread as detached (no guest handle retained) so its guest stack, TLS, KPCR, and
+  // KTHREAD are reaped automatically upon thread exit (`[S6-KRN-05]`).
+  void MarkDetached();
 
   // Executes a guest PPC64 callback on this thread's PPCContext, preserving caller state and
   // unconditionally calling PPCFPSCR::InitHost() on host-to-guest re-entry!
@@ -418,6 +423,7 @@ class XThread : public XObject {
   [[nodiscard]] WaitAcquireResult TryAcquireLocked(
       std::uint32_t waiter_thread_id, bool entered_wait,
       std::uint64_t wait_start_pulse_epoch) noexcept override;
+  void OnAllHandlesClosed() override;
 
   XThreadCreateParams params_;
   std::unique_ptr<cpu::ppc::PPCContext> context_;
@@ -426,6 +432,7 @@ class XThread : public XObject {
   bool AllocateGuestResources();
   void SyncGuestControlBlocks() noexcept;
   void ThreadMain();
+  void TryReapExitedResources();
 
   std::uint32_t thread_id_ = 0U;
   std::atomic<std::uint32_t> processor_number_{0U};
@@ -442,6 +449,7 @@ class XThread : public XObject {
   std::uint32_t tls_directory_addr_ = 0U;
   std::uint32_t tls_static_addr_ = 0U;
   std::uint32_t tls_static_size_ = 0U;
+  const XexModule* tls_static_initialized_module_ = nullptr;
   std::uint32_t tls_guest_addr_ = 0U;
   std::uint32_t tls_slot_count_ = max_tls_slots;
   std::vector<std::uint32_t> extra_tls_allocs_;
@@ -469,6 +477,9 @@ class XThread : public XObject {
   std::atomic<bool> running_{false};
   std::atomic<bool> terminated_{false};
   std::atomic<bool> termination_requested_{false};
+  std::atomic<bool> reap_on_exit_{false};
+  std::atomic<bool> thread_exited_for_reap_{false};
+  std::atomic<bool> reaped_{false};
   mutable std::mutex active_guest_state_mutex_;
   cpu::a64::ActiveGuestThreadState* active_guest_state_ = nullptr;
   std::atomic<std::int32_t> kernel_apc_disable_{0};

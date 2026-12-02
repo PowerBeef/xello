@@ -185,6 +185,8 @@ BuildOpcodeDispatchTable() noexcept {
   bind(hir::Opcode::kCallIndirect, &A64Emitter::EmitCtrlInstr, true);
   bind(hir::Opcode::kCallExtern, &A64Emitter::EmitCtrlInstr, true);
   bind(hir::Opcode::kReturn, &A64Emitter::EmitCtrlInstr);
+  bind(hir::Opcode::kLocalUnwindTarget, &A64Emitter::EmitCtrlInstr);
+  bind(hir::Opcode::kLocalUnwindDispatch, &A64Emitter::EmitCtrlInstr);
   bind(hir::Opcode::kTrap, &A64Emitter::EmitCtrlInstr);
   bind(hir::Opcode::kDebugBreak, &A64Emitter::EmitCtrlInstr);
 
@@ -1892,6 +1894,8 @@ void A64Emitter::AnalyzeFrame(const hir::HIRModule& module) {
   fused_branch_to_extract_bit_.clear();
   block_labels_.clear();
   vmx_entry_stub_labels_.clear();
+  local_unwind_pcs_.clear();
+  local_unwind_labels_.clear();
   fpcr_plan_ = ModuleFpcrPlan{};
   needs_helper_save_area_ = false;
   module_has_vmx_fp_ = false;
@@ -1910,6 +1914,12 @@ void A64Emitter::AnalyzeFrame(const hir::HIRModule& module) {
       }
       if (instr->dest != nullptr && !instr->dest->IsConstant()) {
         all_values_.push_back(instr->dest);
+      }
+      if (instr->opcode == hir::Opcode::kLocalUnwindTarget) {
+        const auto ret_pc = static_cast<std::uint32_t>(instr->src1.offset);
+        if (local_unwind_labels_.try_emplace(ret_pc).second) {
+          local_unwind_pcs_.push_back(ret_pc);
+        }
       }
       if (instr->opcode == hir::Opcode::kDidCarry || instr->opcode == hir::Opcode::kDidSaturate) {
         const hir::HIRValue* producer = instr->src1.value;
@@ -2294,6 +2304,7 @@ FpcrMode A64Emitter::StepInstrFpcrMode(const hir::HIRInstr* instr, FpcrMode cur_
     case hir::Opcode::kCall:
     case hir::Opcode::kCallIndirect:
     case hir::Opcode::kReturn:
+    case hir::Opcode::kLocalUnwindDispatch:
     case hir::Opcode::kTrap:
     case hir::Opcode::kDebugBreak:
       return FpcrMode::kScalar;
@@ -2354,6 +2365,7 @@ ModuleFpcrPlan A64Emitter::ComputeModuleFpcrPlan(const hir::HIRModule& module) {
     switch (instr->opcode) {
       case hir::Opcode::kBranch:
       case hir::Opcode::kReturn:
+      case hir::Opcode::kLocalUnwindDispatch:
       case hir::Opcode::kTrap:
         return true;
       case hir::Opcode::kCall:

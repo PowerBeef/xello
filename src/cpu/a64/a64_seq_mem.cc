@@ -793,9 +793,11 @@ bool A64Emitter::EmitMemInstr(const hir::HIRInstr* instr) {
         Label retry;
         if (is_64) {
           const XReg delta = LoadGpr64(delta_val, t_delta.X());
+          // [S6-CPU-03]: Speculative initial LDR BEFORE EmitBeginLseInFlight so any fault or
+          // 0x7F fastmem trap on the plain load happens with lse_in_flight == 0!
+          cg.ldr(t_old.X(), ptr(cg.x20, cg.x17));
           EmitBeginLseInFlight(t_ptr.X());
           cg.add(t_ptr.X(), cg.x20, cg.x17);
-          cg.ldr(t_old.X(), ptr(t_ptr.X()));
           cg.L(retry);
           cg.rev(cg.x16, t_old.X());
           cg.add(t_new.X(), cg.x16, delta);
@@ -810,9 +812,11 @@ bool A64Emitter::EmitMemInstr(const hir::HIRInstr* instr) {
           CommitGpr(dst, t_old.X());
         } else {
           const WReg delta = LoadGpr32(delta_val, t_delta.W());
+          // [S6-CPU-03]: Speculative initial LDR BEFORE EmitBeginLseInFlight so any fault or
+          // 0x7F fastmem trap on the plain load happens with lse_in_flight == 0!
+          cg.ldr(t_old.W(), ptr(cg.x20, cg.x17));
           EmitBeginLseInFlight(t_ptr.X());
           cg.add(t_ptr.X(), cg.x20, cg.x17);
-          cg.ldr(t_old.W(), ptr(t_ptr.X()));
           cg.L(retry);
           cg.rev(cg.w16, t_old.W());
           cg.add(t_new.W(), cg.w16, delta);

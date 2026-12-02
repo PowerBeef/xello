@@ -10,7 +10,9 @@
 #include <algorithm>
 #include <cstdio>
 #include <pthread/qos.h>
+#include <queue>
 #include <ranges>
+#include <unordered_set>
 
 namespace xello::cpu::aot {
 
@@ -87,6 +89,9 @@ bool AotCacheManager::Initialize(a64::A64Backend* backend, const AotCacheConfig&
   }
   config_.compile_options.guest_code_base = backend->code_cache().guest_code_base();
   config_.compile_options.guest_code_size = backend->code_cache().guest_code_size();
+  config_.compile_options.fastmem_mmio_enabled = backend->memory() != nullptr &&
+                                                 backend->memory()->IsFastmemMmioGuardActive() &&
+                                                 a64::A64ExceptionHandler::IsInstalledProcessWide();
 
   cpu_feature_mask_ = ComputeCpuFeatureMask(backend->features());
   profiler_.Reset();
@@ -381,26 +386,66 @@ std::size_t AotCacheManager::InvalidateGuestRange(std::uint32_t guest_addr, std:
 
   {
     std::scoped_lock lock(archive_mutex_);
-    for (auto it = staged_functions_.begin(); it != staged_functions_.end();) {
-      bool touches = false;
-      for (const std::uint32_t p : it->second.covered_guest_pages) {
-        if (p >= first_page && p <= last_page) {
-          touches = true;
-          break;
+
+    // [S6-CPU-05]: Transitively evict both directly modified functions AND any staged callers
+    // whose codegen baked an invalidated callee's AotContextSummary or direct AOT call edge!
+    std::unordered_set<std::uint32_t> evicted_addrs;
+    std::queue<std::uint32_t> worklist;
+    std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> dependent_callers;
+
+    for (const auto& [fn_addr, fn] : staged_functions_) {
+      bool touches = (fn_addr >= guest_addr && static_cast<std::uint64_t>(fn_addr) < end_addr);
+      if (!touches) {
+        for (const std::uint32_t p : fn.covered_guest_pages) {
+          if (p >= first_page && p <= last_page) {
+            touches = true;
+            break;
+          }
         }
       }
       if (touches) {
-        profiler_.ClearCompiledMark(it->first);
-        it = staged_functions_.erase(it);
-        ++archive_revision_;
-        archive_dirty_ = true;
-      } else {
-        ++it;
+        if (evicted_addrs.insert(fn_addr).second) {
+          worklist.push(fn_addr);
+        }
+      }
+      for (const std::uint32_t callee : fn.summary_callees) {
+        if (callee != 0U && callee != fn_addr) {
+          dependent_callers[callee].push_back(fn_addr);
+        }
+      }
+      for (const AotRelocation& reloc : fn.relocations) {
+        if (reloc.kind == AotRelocKind::kRelocDirectAotTarget) {
+          const auto target = static_cast<std::uint32_t>(reloc.target);
+          if (target != 0U && target != fn_addr) {
+            dependent_callers[target].push_back(fn_addr);
+          }
+        }
       }
     }
-  }
 
-  return invalidated;
+    while (!worklist.empty()) {
+      const std::uint32_t callee = worklist.front();
+      worklist.pop();
+      const auto dep_it = dependent_callers.find(callee);
+      if (dep_it == dependent_callers.end()) {
+        continue;
+      }
+      for (const std::uint32_t caller : dep_it->second) {
+        if (evicted_addrs.insert(caller).second) {
+          worklist.push(caller);
+        }
+      }
+    }
+
+    std::size_t evicted_staged = 0U;
+    for (const std::uint32_t addr : evicted_addrs) {
+      profiler_.ClearCompiledMark(addr);
+      evicted_staged += staged_functions_.erase(addr);
+      ++archive_revision_;
+      archive_dirty_ = true;
+    }
+    return std::max(invalidated, evicted_staged);
+  }
 }
 
 AotCompileResult AotCacheManager::CompileFunctionSync(

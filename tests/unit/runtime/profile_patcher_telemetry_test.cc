@@ -833,8 +833,7 @@ namespace {
   return {};
 }
 
-void CloneRealSubsystemRegistrationsInto(xello::base::CVarRegistry* dst,
-                                         bool include_cvar_test_compat) {
+void CloneRealSubsystemRegistrationsInto(xello::base::CVarRegistry* dst) {
   using namespace xello::base;
   const std::vector<CVarSnapshot> snapshots = CVarRegistry::Instance().ListAll();
   for (const CVarSnapshot& snap : snapshots) {
@@ -844,12 +843,6 @@ void CloneRealSubsystemRegistrationsInto(xello::base::CVarRegistry* dst,
           (void)dst->Register<ValT>(snap.section, snap.name, def_val, snap.description);
         },
         snap.default_value);
-  }
-  if (include_cvar_test_compat) {
-    // Legacy compatibility keys exercised by tests/unit/base/cvar_test.cc.
-    (void)dst->Register<std::int64_t>("cpu", "jit_code_cache_mb", 128);
-    (void)dst->Register<double>("cpu", "clock_scale", 1.0);
-    (void)dst->Register<std::int64_t>("telemetry", "capture_frame", -1);
   }
 }
 
@@ -870,10 +863,11 @@ TEST_CASE(
   const std::filesystem::path repo_root = LocateRepositoryRoot();
   REQUIRE(!repo_root.empty());
 
-  // 1. Validate config/default.config.toml against cloned real subsystem CVarRegistry.
+  // 1. Validate config/default.config.toml against cloned real subsystem CVarRegistry (zero
+  //    synthetic compat CVars — all 43 keys are registered live!).
   {
     CVarRegistry cfg_reg;
-    CloneRealSubsystemRegistrationsInto(&cfg_reg, /*include_cvar_test_compat=*/true);
+    CloneRealSubsystemRegistrationsInto(&cfg_reg);
     const TomlLoadResult cfg_res =
         cfg_reg.LoadTomlFile(repo_root / "config" / "default.config.toml", CVarSource::kGlobalToml);
     INFO("default.config.toml error: " << cfg_res.error_message);
@@ -881,6 +875,58 @@ TEST_CASE(
     CHECK(cfg_res.entries_loaded >= 35U);
     CHECK(cfg_res.pending_count == 0U);
     CHECK(cfg_res.applied_count == cfg_res.entries_loaded);
+  }
+
+  // 1b. S6-APP-01: LoadFactoryDefaultsToml keeps untouched keys at kDefault so
+  //     ApplyHostTierDefaults takes effect on Apple Silicon tiers, while explicit kGlobalToml
+  //     user overrides still win!
+  {
+    CVarRegistry tier_reg;
+    CloneRealSubsystemRegistrationsInto(&tier_reg);
+    const TomlLoadResult factory_res =
+        LoadFactoryDefaultsToml(tier_reg, repo_root / "config" / "default.config.toml");
+    REQUIRE(factory_res.ok);
+    CHECK(factory_res.pending_count == 0U);
+    const auto up_snap = tier_reg.Find("gpu.upscaler");
+    REQUIRE(up_snap.has_value());
+    if (up_snap.has_value()) {
+      CHECK(up_snap->source == CVarSource::kDefault);
+    }
+    const auto aot_snap = tier_reg.Find("cpu.aot_hot_threshold");
+    REQUIRE(aot_snap.has_value());
+    if (aot_snap.has_value()) {
+      CHECK(aot_snap->source == CVarSource::kDefault);
+    }
+
+    // Explicit user Global TOML override on gpu.target_fps wins over host tier default.
+    REQUIRE(tier_reg.LoadTomlString("[gpu]\ntarget_fps = 60\n", CVarSource::kGlobalToml).ok);
+
+    HostCapabilityProbe m6_32g{};
+    m6_32g.has_metal4_gpu = true;
+    m6_32g.supports_apple9 = true;
+    m6_32g.supports_apple10 = true;
+    m6_32g.supports_apple11 = true;
+    m6_32g.supports_metal4 = true;
+    m6_32g.supports_metalfx4 = true;
+    m6_32g.feat_rpres = true;
+    m6_32g.feat_afp = true;
+    m6_32g.feat_cssc = true;
+    m6_32g.total_physical_cpus = 12U;
+    m6_32g.super_cores = 2U;
+    m6_32g.performance_cores = 4U;
+    m6_32g.efficiency_cores = 6U;
+    m6_32g.unified_memory_bytes = 32ULL * 1024ULL * 1024ULL * 1024ULL;
+
+    const HostTierDefaults rec = RecommendHostTierDefaults(m6_32g, &tier_reg);
+    CHECK(ApplyHostTierDefaults(tier_reg, rec) == 6U);
+    CHECK(tier_reg.Get<std::string>("gpu.upscaler").value_or("") == "temporal");
+    CHECK(tier_reg.Get<std::uint64_t>("cpu.aot_hot_threshold").value_or(0ULL) == 48ULL);
+    CHECK(tier_reg.Get<std::int64_t>("gpu.target_fps").value_or(0) == 60);
+    const auto fps_snap = tier_reg.Find("gpu.target_fps");
+    REQUIRE(fps_snap.has_value());
+    if (fps_snap.has_value()) {
+      CHECK(fps_snap->source == CVarSource::kGlobalToml);
+    }
   }
 
   // 2. Validate Gears of War 2 (4D53082D) profile specifically.
@@ -915,7 +961,7 @@ TEST_CASE(
     CHECK(loaded.profile.FindCVar("memory.clear_memory_page_state") == nullptr);
 
     CVarRegistry prof_reg;
-    CloneRealSubsystemRegistrationsInto(&prof_reg, /*include_cvar_test_compat=*/false);
+    CloneRealSubsystemRegistrationsInto(&prof_reg);
     const TomlLoadResult applied = loaded.profile.ApplyTo(prof_reg);
     CHECK(applied.pending_count == 0U);
     CHECK(applied.applied_count == loaded.profile.cvars.size());

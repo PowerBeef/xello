@@ -144,7 +144,9 @@ void XamInputGetState_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     return;
   }
 
-  const std::uint32_t resolved_user = ResolveInputUserIndex(*hid, user_index);
+  const std::uint32_t requested_user =
+      ((flags & input_flag_any_user) != 0U) ? hid::user_index_any : user_index;
+  const std::uint32_t resolved_user = ResolveInputUserIndex(*hid, requested_user);
   hid::XInputState host_state{};
   const hid::InputResult res = hid->GetState(resolved_user, &host_state);
   if (res != hid::InputResult::kSuccess) {
@@ -163,7 +165,6 @@ void XamInputGetState_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 void XamInputSetState_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t user_index = ArgU32(ctx, 0U);
   const std::uint32_t flags = ArgU32(ctx, 1U);
-  (void)flags;
   const std::uint32_t vib_ptr = ArgGuestAddr(ctx, 2U);
   const std::uint32_t overlapped_ptr = ArgGuestAddr(ctx, 3U);
 
@@ -196,7 +197,9 @@ void XamInputSetState_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
       .right_motor_speed = guest_vib.right_motor_speed.Value(),
   };
 
-  const std::uint32_t resolved_user = ResolveInputUserIndex(*hid, user_index);
+  const std::uint32_t requested_user =
+      ((flags & input_flag_any_user) != 0U) ? hid::user_index_any : user_index;
+  const std::uint32_t resolved_user = ResolveInputUserIndex(*hid, requested_user);
   const auto res = static_cast<std::uint32_t>(hid->SetState(resolved_user, host_vib));
   if (overlapped_ptr != 0U) {
     CompleteOverlapped(ks, overlapped_ptr, res, res);

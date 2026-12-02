@@ -236,7 +236,9 @@ XThread::XThread(KernelState* kernel_state, XThreadCreateParams params)
 }
 
 XThread::~XThread() {
-  Terminate(exit_code_.load(std::memory_order_acquire));
+  if (!terminated_.load(std::memory_order_acquire)) {
+    Terminate(exit_code_.load(std::memory_order_acquire));
+  }
   bool self_destruct = false;
   {
     std::scoped_lock lock(lifecycle_mutex_);
@@ -315,21 +317,27 @@ bool XThread::AllocateGuestResources() {
   std::vector<DllTlsInit> dll_tls_inits;
   std::uint32_t total_dll_static_bytes = 0U;
   for (XexModule* mod : kernel_state_->module_manager().SnapshotModules()) {
-    if (mod == nullptr || mod == exe || !mod->headers().tls_info.has_value()) {
+    if (mod == nullptr || mod == exe) {
       continue;
     }
     const std::uint16_t slot = kernel_state_->GetOrAssignModuleTlsIndex(mod);
     if (slot == 0U || slot >= max_tls_modules) {
       continue;
     }
-    const Xex2TlsInfo& d_tls = *mod->headers().tls_info;
-    const std::uint32_t d_size =
-        std::max<std::uint32_t>(16U, base::AlignUp<std::uint32_t>(d_tls.data_size, 16U));
+    std::uint32_t d_size = 16U;
+    std::uint32_t d_raw_addr = 0U;
+    std::uint32_t d_raw_size = 0U;
+    if (mod->headers().tls_info.has_value()) {
+      const Xex2TlsInfo& d_tls = *mod->headers().tls_info;
+      d_size = std::max<std::uint32_t>(16U, base::AlignUp<std::uint32_t>(d_tls.data_size, 16U));
+      d_raw_addr = d_tls.raw_data_address;
+      d_raw_size = std::min(d_tls.raw_data_size, d_size);
+    }
     dll_tls_inits.push_back(DllTlsInit{
         .slot = slot,
         .static_size = d_size,
-        .raw_addr = d_tls.raw_data_address,
-        .raw_size = std::min(d_tls.raw_data_size, d_size),
+        .raw_addr = d_raw_addr,
+        .raw_size = d_raw_size,
     });
     total_dll_static_bytes += d_size;
   }
@@ -349,6 +357,7 @@ bool XThread::AllocateGuestResources() {
   tls_directory_addr_ = tls_alloc_base_;
   tls_static_addr_ = tls_alloc_base_ + directory_bytes;
   tls_static_size_ = static_tls_size;
+  tls_static_initialized_module_ = exe;
   if (static_tls_raw_addr != 0U && static_tls_raw_size > 0U) {
     if (IsGuestRangeReadable(mem, static_tls_raw_addr, static_tls_raw_size)) {
       std::memcpy(mem.TranslateVirtual(tls_static_addr_), mem.TranslateVirtual(static_tls_raw_addr),
@@ -433,10 +442,12 @@ void XThread::SyncGuestControlBlocks() noexcept {
 
   const auto cpu_idx = static_cast<std::uint8_t>(processor_number_.load(std::memory_order_acquire));
 
-  // KPCR::tls_ptr (r13[0]) points to the per-thread module TLS pointer directory
-  // (`tls_directory_addr_`), while KTHREAD::tls_address points to the separate non-overlapping
-  // dynamic KeTlsAlloc slot array (`[KRN-NEW-01]`).
-  kpcr->tls_ptr = (tls_directory_addr_ != 0U) ? tls_directory_addr_ : tls_guest_addr_;
+  // Authentic Xbox 360 Xenon KPCR+0x00 ABI: `KPCR::tls_ptr` (`0(r13)`) points DIRECTLY to the
+  // thread's static `.tls` copy (`tls_static_addr_`), NOT an indirect module pointer table!
+  // Verified empirically across all 4 retail Xbox 360 discs with static `.tls` (14,045 callsites:
+  // Halo 4 11,773, RE5 1,493, MCLA 742, Forza 4 37 — all emit single-deref `lwz rX, 0(r13);
+  // lwzx rY, rX, offset`). KTHREAD::tls_address holds the separate dynamic KeTlsAlloc slot array.
+  kpcr->tls_ptr = (tls_static_addr_ != 0U) ? tls_static_addr_ : tls_guest_addr_;
   kpcr->pcr_ptr = kpcr_guest_addr_;
   kpcr->stack_base_ptr = stack_base_;
   kpcr->stack_end_ptr = stack_limit_;
@@ -480,6 +491,7 @@ void XThread::CleanupGuestResources() {
     tls_directory_addr_ = 0U;
     tls_static_addr_ = 0U;
     tls_static_size_ = 0U;
+    tls_static_initialized_module_ = nullptr;
     tls_guest_addr_ = 0U;
     extra_tls = std::move(extra_tls_allocs_);
     extra_tls_allocs_.clear();
@@ -669,11 +681,49 @@ void XThread::ThreadMain() {
     coord.NotifyAllLocked();
   }
 
+  // `[S6-KRN-05]`: Dekker handshake with OnAllHandlesClosed() / MarkDetached() so an exited
+  // thread with zero open guest handles immediately reaps its guest stack, TLS block, KPCR, and
+  // KTHREAD before unblocking Join() or letting self_guard destroy `this`.
+  thread_exited_for_reap_.store(true, std::memory_order_seq_cst);
+  if (reap_on_exit_.load(std::memory_order_seq_cst)) {
+    TryReapExitedResources();
+  }
+
   {
     std::scoped_lock exit_lock(exit_mutex_);
     host_thread_exited_ = true;
   }
   exit_cv_.notify_all();
+}
+
+void XThread::MarkDetached() {
+  reap_on_exit_.store(true, std::memory_order_seq_cst);
+  if (thread_exited_for_reap_.load(std::memory_order_seq_cst)) {
+    TryReapExitedResources();
+  }
+}
+
+void XThread::OnAllHandlesClosed() {
+  reap_on_exit_.store(true, std::memory_order_seq_cst);
+  if (thread_exited_for_reap_.load(std::memory_order_seq_cst)) {
+    TryReapExitedResources();
+  }
+}
+
+void XThread::TryReapExitedResources() {
+  if (handle_ref_count() > 0) {
+    return;
+  }
+  if (reaped_.exchange(true, std::memory_order_acq_rel)) {
+    return;
+  }
+  // Keep `this` alive across CleanupGuestResources() and UnregisterThread() so dropping the
+  // KernelState map reference cannot destroy `this` before cleanup completes.
+  const ObjectRef<XThread> keep_alive = RetainObject(this);
+  CleanupGuestResources();
+  if (registered_in_kernel_ && kernel_state_ != nullptr) {
+    kernel_state_->UnregisterThread(thread_id_);
+  }
 }
 
 cpu::a64::ActiveGuestThreadState* XThread::SwapActiveGuestState(
@@ -1065,8 +1115,10 @@ void XThread::set_last_error(std::uint32_t error) noexcept {
   SyncGuestControlBlocks();
 }
 
-std::uint32_t XThread::DelayExecution(bool alertable, std::int64_t interval_100ns) {
+std::uint32_t XThread::DelayExecution(bool alertable, std::int64_t interval_100ns,
+                                      std::uint8_t wait_mode) {
   WaitIfSuspended();
+  const bool deliver_user_apcs = alertable && (wait_mode != 0U);
 
   const auto is_stopping = [this]() noexcept {
     return termination_requested_.load(std::memory_order_acquire) ||
@@ -1106,7 +1158,7 @@ std::uint32_t XThread::DelayExecution(bool alertable, std::int64_t interval_100n
         (void)DeliverPendingApcs(/*include_user_apcs=*/false);
         lock.lock();
       }
-      if (alertable && HasDeliverableUserApcsLocked()) {
+      if (deliver_user_apcs && HasDeliverableUserApcsLocked()) {
         lock.unlock();
         (void)DeliverPendingApcs(/*include_user_apcs=*/true);
         return x_status_user_apc;
@@ -1130,7 +1182,7 @@ std::uint32_t XThread::DelayExecution(bool alertable, std::int64_t interval_100n
       lock.lock();
       continue;
     }
-    if (alertable && HasDeliverableUserApcsLocked()) {
+    if (deliver_user_apcs && HasDeliverableUserApcsLocked()) {
       lock.unlock();
       (void)DeliverPendingApcs(/*include_user_apcs=*/true);
       return x_status_user_apc;
@@ -1193,12 +1245,24 @@ void XThread::EnsureModuleTlsSlot(std::uint16_t module_tls_index, const XexModul
     raw_size = std::min(tls_info.raw_data_size, req_size);
   }
 
+  // Never clobber an already-initialized slot-0 static `.tls` block on live threads (e.g. when a
+  // title calls `XexGetModuleHandle(NULL)` or `XexLoadImage` on the main executable).
+  if (module_tls_index == 0U && tls_static_initialized_module_ == &module &&
+      tls_static_addr_ != 0U) {
+    return;
+  }
+
   if (module_tls_index == 0U && tls_static_addr_ != 0U && req_size <= tls_static_size_) {
     mem.ZeroGuest(tls_static_addr_, tls_static_size_);
     if (raw_addr != 0U && raw_size > 0U && IsGuestRangeReadable(mem, raw_addr, raw_size)) {
       std::memcpy(mem.TranslateVirtual(tls_static_addr_), mem.TranslateVirtual(raw_addr), raw_size);
     }
     mem.Write<std::uint32_t>(slot_addr, tls_static_addr_);
+    tls_static_initialized_module_ = &module;
+    if (kpcr_guest_addr_ != 0U) {
+      auto* kpcr = reinterpret_cast<GuestKpcr*>(mem.TranslateVirtual(kpcr_guest_addr_));
+      kpcr->tls_ptr = tls_static_addr_;
+    }
     return;
   }
 
@@ -1220,6 +1284,11 @@ void XThread::EnsureModuleTlsSlot(std::uint16_t module_tls_index, const XexModul
   if (module_tls_index == 0U) {
     tls_static_addr_ = block_va;
     tls_static_size_ = req_size;
+    tls_static_initialized_module_ = &module;
+    if (kpcr_guest_addr_ != 0U) {
+      auto* kpcr = reinterpret_cast<GuestKpcr*>(mem.TranslateVirtual(kpcr_guest_addr_));
+      kpcr->tls_ptr = tls_static_addr_;
+    }
   }
   mem.Write<std::uint32_t>(slot_addr, block_va);
 }

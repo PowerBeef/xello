@@ -62,6 +62,7 @@ inline constexpr std::uint32_t content_disposition_existing = 0x00000002U;
 inline constexpr std::uint32_t default_offline_license_mask = 0xFFFFFFFFU;
 inline constexpr std::size_t content_max_display_name_chars = 128U;
 inline constexpr std::size_t content_max_file_name_chars = 42U;
+inline constexpr std::size_t content_max_friendly_name_chars = 27U;
 
 // Standard Win32/Xbox error codes returned by XAM content APIs.
 inline constexpr std::uint32_t x_error_success = 0x00000000U;

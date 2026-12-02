@@ -1,9 +1,11 @@
 // Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
+#include "xello/base/clock.h"
 #include "xello/cpu/a64/a64_backend.h"
 #include "xello/cpu/a64/a64_code_cache.h"
 #include "xello/cpu/a64/a64_cpu_features.h"
+#include "xello/cpu/aot/aot_cache_manager.h"
 #include "xello/cpu/aot/aot_compiler.h"
 #include "xello/cpu/aot/aot_format.h"
 #include "xello/cpu/aot/aot_loader.h"
@@ -20,9 +22,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <limits>
 #include <pthread.h>
 #include <span>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -135,13 +139,13 @@ struct Sprint5AotEnv {
   Memory mem;
   A64Backend backend;
 
-  Sprint5AotEnv() {
+  explicit Sprint5AotEnv(bool install_handler = false) {
     REQUIRE(mem.Initialize());
     REQUIRE(mem.AllocateAt(0x82000000U, 0x00400000U, PageAccess::kExecuteReadWrite));
     REQUIRE(mem.AllocateAt(0x70000000U, 0x00080000U, PageAccess::kReadWrite));
     A64BackendConfig cfg{};
     cfg.code_cache_size = 16ULL * 1024ULL * 1024ULL;
-    cfg.install_exception_handler = false;
+    cfg.install_exception_handler = install_handler;
     REQUIRE(backend.Initialize(&mem, cfg));
   }
 };
@@ -839,7 +843,9 @@ TEST_CASE("CPU-OPT-9 & CPU-OPT-6: NEON cmpb, inline vpkd3d/vupkd3d, TBL shifts, 
   SECTION("!feat_cssc inline CNT V.8B popcount and CPU-OPT-6 post-RET far-code MMIO stubs") {
     A64CpuFeatures no_cssc = env.backend.features();
     no_cssc.feat_cssc = false;
-    AotCompiler no_cssc_compiler(no_cssc, MakeOpts(env.backend));
+    AotCompileOptions no_cssc_opts = MakeOpts(env.backend);
+    no_cssc_opts.fastmem_mmio_enabled = false;
+    AotCompiler no_cssc_compiler(no_cssc, no_cssc_opts);
 
     constexpr std::uint32_t k_fn = 0x82040400U;
     HIRBuilder b;
@@ -1363,8 +1369,31 @@ TEST_CASE("CPU-NEW-01: Outlined __restgprlr dynamic blr, multi-frame unwind & O(
     REQUIRE(pthread_join(tid, nullptr) == 0);
     pthread_attr_destroy(&attr);
 
+    // Verify Caller's translated HIR has ZERO kCallIndirect (removed sibling_thunk [S6-CPU-02]).
+    {
+      HIRBuilder chk_b;
+      PpcFrontendOptions fe_opts{};
+      fe_opts.optimize = false;
+      REQUIRE(PpcFrontend::TranslateFunction(
+                  env.mem, k_caller, k_caller + static_cast<std::uint32_t>(caller_code.size() * 4U),
+                  chk_b, fe_opts)
+                  .ok);
+      std::size_t indirect_calls = 0U;
+      for (const HIRBlock* blk = chk_b.Module().EntryBlock(); blk != nullptr; blk = blk->next) {
+        for (const HIRInstr* ins = blk->instr_head; ins != nullptr; ins = ins->next) {
+          if (ins->opcode == Opcode::kCallIndirect) {
+            ++indirect_calls;
+          }
+        }
+      }
+      CHECK(indirect_calls == 0U);
+    }
+
     REQUIRE(args.ok);
-    CHECK(args.out_r3 == 20107ULL);
+    // ThunkA overwrote LR (`mtlr ThunkB; blr`) destroying Caller's return address, so Caller pops
+    // its Darwin frame cleanly via RET -> HostToGuestThunk runs all 20,000 hops in O(1) stack ->
+    // Leaf (`addi r3, r3, 7; blr`) exits with 20,007 (never executing Caller's unreachable +100!).
+    CHECK(args.out_r3 == 20007ULL);
     CHECK(args.out_dyn_blr == 0U);
   }
 }
@@ -1648,5 +1677,743 @@ TEST_CASE("CPU-NEW-04: Tier-2 VMX Java mode clears FPCR.AH=0 & preserves VMX FPC
     CHECK(ctx.v[4].u32[1] == 0x00000000U);
     CHECK((ctx.v[4].u32[2] & 0x7FFFFFFFU) == 0x00000000U);
     CHECK(ctx.v[4].u32[3] == 0x3F800000U);
+  }
+}
+
+// ============================================================================
+// 8. Sprint #7 Audit Closure Tests (S6-CPU-02, S6-CPU-03, S6-CPU-05, S6-CPU-06)
+// ============================================================================
+
+TEST_CASE(
+    "S6-CPU-02: Intra-frame, recursive, & frameless setjmp/longjmp unwind without CallIndirect",
+    "[cpu][aot][ppc][sprint7]") {
+  Sprint5AotEnv env;
+  AotCompiler compiler(env.backend.features(), MakeOpts(env.backend));
+
+  // Helpers:
+  //   k_setjmp (0x82090000): saves r1 at 0(r3), LR at 4(r3), r14 at 8(r3); returns r3 = 0.
+  //   k_longjmp (0x82090100): restores r14 from 8(r3), r1 from 0(r3), LR from 4(r3), r3 = r4; blr!
+  constexpr std::uint32_t k_setjmp = 0x82090000U;
+  constexpr std::uint32_t k_longjmp = 0x82090100U;
+  constexpr std::uint32_t k_jmp_buf = 0x70020000U;
+  constexpr std::uint32_t k_stack_top = 0x70028000U;
+
+  const std::array<std::uint32_t, 7> setjmp_code = {
+      EncD(36U, 1U, 3U, 0),   // stw r1, 0(r3)
+      EncMflr(0U),            // mflr r0
+      EncD(36U, 0U, 3U, 4),   // stw r0, 4(r3)
+      EncD(36U, 14U, 3U, 8),  // stw r14, 8(r3)
+      EncD(14U, 3U, 0U, 0),   // li r3, 0
+      k_ppc_blr,
+      k_ppc_nop,
+  };
+  const std::array<std::uint32_t, 8> longjmp_code = {
+      EncD(32U, 14U, 3U, 8),        // lwz r14, 8(r3)
+      EncD(32U, 0U, 3U, 4),         // lwz r0, 4(r3)
+      EncD(32U, 1U, 3U, 0),         // lwz r1, 0(r3)
+      EncX(31U, 4U, 3U, 4U, 444U),  // mr r3, r4 (or r3, r4, r4: rS=4, rA=3, rB=4)
+      EncMtlr(0U),                  // mtlr r0
+      k_ppc_blr,
+      k_ppc_nop,
+      k_ppc_nop,
+  };
+  WriteGuestWords(env.mem, k_setjmp, setjmp_code);
+  WriteGuestWords(env.mem, k_longjmp, longjmp_code);
+
+  SECTION("Intra-frame setjmp/longjmp resumes done_call with 0 phantom compiles & O(1) stack") {
+    constexpr std::uint32_t k_driver = 0x82090200U;
+    constexpr std::uint32_t k_setjmp_ret_pc = k_driver + 0x1CU;  // PC immediately after `bl setjmp`
+
+    // Driver (0x82090200):
+    //   0x00: mflr r0; stw r0, 4(r1); stwu r1, -48(r1);
+    //   0x0C: mr r15, r3 (jmp_buf); li r14, 0x1111;
+    //   0x14: mr r3, r15;
+    //   0x18: bl setjmp   -> return PC = 0x8209021C!
+    //   0x1C: cmpwi cr0, r3, 0; bne +0x18 (0x38: resumed!)
+    //   0x24: li r14, 0x2222 (clobber r14 before longjmp);
+    //   0x28: mr r3, r15; li r4, 42;
+    //   0x30: bl longjmp  -> unwinds straight back to 0x8209021C (`done_call`)!
+    //   0x34: li r3, 0xBAD (unreachable!)
+    //   0x38: add r3, r3, r14  (42 + 0x1111 = 0x113B);
+    //   0x3C: lwz r0, 52(r1); addi r1, r1, 48; mtlr r0; blr
+    const std::array<std::uint32_t, 19> driver_code = {
+        EncMflr(0U),                                                            // 0x00
+        EncD(36U, 0U, 1U, 4),                                                   // 0x04
+        EncD(37U, 1U, 1U, -48),                                                 // 0x08
+        EncX(31U, 3U, 15U, 3U, 444U),                                           // 0x0C: mr r15, r3
+        EncD(14U, 14U, 0U, 0x1111),                                             // 0x10: li r14
+        EncX(31U, 15U, 3U, 15U, 444U),                                          // 0x14: mr r3, r15
+        EncB(static_cast<std::int32_t>(k_setjmp - (k_driver + 0x18U)), true),   // 0x18: bl setjmp
+        EncD(11U, 0U, 3U, 0),                                                   // 0x1C: cmpwi r3, 0
+        EncBc(4U, 2U, 0x18),                                                    // 0x20: bne -> 0x38
+        EncD(14U, 14U, 0U, 0x2222),                                             // 0x24: li r14
+        EncX(31U, 15U, 3U, 15U, 444U),                                          // 0x28: mr r3, r15
+        EncD(14U, 4U, 0U, 42),                                                  // 0x2C: li r4, 42
+        EncB(static_cast<std::int32_t>(k_longjmp - (k_driver + 0x30U)), true),  // 0x30: bl longjmp
+        EncD(14U, 3U, 0U, 0x0BAD),                                              // 0x34: unreachable
+        EncX(31U, 3U, 3U, 14U, 266U),  // 0x38: add r3,r3,r14
+        EncD(32U, 0U, 1U, 52),         // 0x3C: lwz r0, 52(r1)
+        EncD(14U, 1U, 1U, 48),         // 0x40: addi r1,r1,48
+        EncMtlr(0U),                   // 0x44
+        k_ppc_blr,                     // 0x48
+    };
+    WriteGuestWords(env.mem, k_driver, driver_code);
+
+    // Run both Tier-1 JIT AND Tier-2 AOT!
+    for (const bool use_aot : {false, true}) {
+      AotLoader loader;
+      std::atomic<std::uint32_t> phantom_resolve_calls{0U};
+      env.backend.SetResolveCallback([&](std::uint32_t addr) -> void* {
+        if (addr == k_setjmp_ret_pc) {
+          phantom_resolve_calls.fetch_add(1U, std::memory_order_relaxed);
+        }
+        return nullptr;
+      });
+      if (!use_aot) {
+        auto compile_t1 = [&](std::uint32_t start_pc, std::size_t words) {
+          HIRBuilder b;
+          PpcFrontendOptions fe_opts{};
+          fe_opts.optimize = true;
+          fe_opts.validate_hir = true;
+          REQUIRE(PpcFrontend::TranslateFunction(env.mem, start_pc,
+                                                 start_pc + static_cast<std::uint32_t>(words * 4U),
+                                                 b, fe_opts)
+                      .ok);
+          REQUIRE(env.backend.CompileHIR(b.Module(), start_pc).ok);
+        };
+        compile_t1(k_setjmp, setjmp_code.size());
+        compile_t1(k_longjmp, longjmp_code.size());
+        compile_t1(k_driver, driver_code.size());
+      } else {
+        const std::array<AotBatchFunctionInput, 3> inputs = {{
+            {k_setjmp, k_setjmp + static_cast<std::uint32_t>(setjmp_code.size() * 4U), {}},
+            {k_longjmp, k_longjmp + static_cast<std::uint32_t>(longjmp_code.size() * 4U), {}},
+            {k_driver, k_driver + static_cast<std::uint32_t>(driver_code.size() * 4U), {}},
+        }};
+        const AotBatchCompileResult batch = compiler.CompileGuestFunctionBatch(env.mem, inputs);
+        std::vector<AotCompiledFunction> fns;
+        for (const auto& r : batch.results) {
+          REQUIRE(r.ok);
+          fns.push_back(r.function);
+        }
+        REQUIRE(LoadArchiveFuncs(loader, env, std::move(fns)).ok);
+      }
+
+      // 1,000 intra-frame setjmp/longjmp cycles on a 512 KiB pthread -> 0 Darwin stack leak!
+      struct LoopArgs {
+        A64Backend* backend = nullptr;
+        std::uint32_t entry = 0U;
+        bool ok = true;
+        std::uint64_t last_r3 = 0ULL;
+        std::uint64_t last_r1 = 0ULL;
+        std::uint32_t last_dyn = 1U;
+      } args{.backend = &env.backend, .entry = k_driver};
+
+      pthread_attr_t attr{};
+      REQUIRE(pthread_attr_init(&attr) == 0);
+      REQUIRE(pthread_attr_setstacksize(&attr, 512ULL * 1024ULL) == 0);
+      pthread_t tid{};
+      auto runner = +[](void* raw) -> void* {
+        auto* a = static_cast<LoopArgs*>(raw);
+        for (int iter = 0; iter < 1000; ++iter) {
+          PPCContext ctx{};
+          ctx.r[1] = k_stack_top;
+          ctx.r[3] = k_jmp_buf;
+          if (!a->backend->Execute(&ctx, a->entry)) {
+            a->ok = false;
+            break;
+          }
+          a->last_r3 = ctx.r[3];
+          a->last_r1 = ctx.r[1];
+          a->last_dyn = ctx.dynamic_blr_target_pc;
+        }
+        return nullptr;
+      };
+      REQUIRE(pthread_create(&tid, &attr, runner, &args) == 0);
+      REQUIRE(pthread_join(tid, nullptr) == 0);
+      pthread_attr_destroy(&attr);
+
+      REQUIRE(args.ok);
+      CHECK(args.last_r3 == (42ULL + 0x1111ULL));
+      CHECK(args.last_r1 == k_stack_top);
+      CHECK(args.last_dyn == 0U);
+      // Mid-function return PC `k_setjmp_ret_pc` must NEVER be compiled as a phantom function!
+      CHECK(phantom_resolve_calls.load(std::memory_order_relaxed) == 0U);
+      CHECK(env.backend.code_cache().LookupCompiledEntry(k_setjmp_ret_pc) == nullptr);
+      env.backend.SetResolveCallback({});
+    }
+  }
+
+  SECTION("Recursive setjmp/longjmp skips inner frames via cur_sp == caller_sp guard") {
+    constexpr std::uint32_t k_rec = 0x82090400U;
+    // Rec(r3 = jmp_buf, r4 = depth):
+    //   0x00: mflr r0; stw r0, 4(r1); stwu r1, -64(r1);
+    //   0x0C: stw r14, 16(r1); stw r15, 20(r1); stw r16, 24(r1);
+    //   0x18: mr r15, r3 (jmp_buf); mr r16, r4 (depth);
+    //   0x20: cmpwi cr0, r16, 3; bne +0x20 (0x44: not top frame)
+    //   0x28: li r14, 0x333;
+    //   0x2C: mr r3, r15;
+    //   0x30: bl setjmp
+    //   0x34: cmpwi cr0, r3, 0; bne +0x34 (0x6C: unwound back to depth==3!)
+    //   0x3C: addi r14, r14, 1  (0x334 in depth==3 before recursing!)
+    //   0x40: b +0x04 (0x44)
+    //   0x44: cmpwi cr0, r16, 0; bne +0x14 (0x5C: recurse)
+    //   0x4C: mr r3, r15; li r4, 77;
+    //   0x54: bl longjmp  (jumps from depth 0 -> depth 3, skipping depths 1 & 2!)
+    //   0x58: li r3, 0xBAD (unreachable)
+    //   0x5C: mr r3, r15; addi r4, r16, -1;
+    //   0x64: bl Rec
+    //   0x68: li r3, 0xBAD2 (unreachable for inner frames)
+    //   0x6C: add r3, r3, r14 (77 + 0x333 = 0x380!)
+    //   0x70: lwz r16, 24(r1); lwz r15, 20(r1); lwz r14, 16(r1);
+    //   0x7C: lwz r0, 68(r1); addi r1, r1, 64; mtlr r0; blr
+    const std::array<std::uint32_t, 35> rec_code = {
+        EncMflr(0U),                                                         // 0x00
+        EncD(36U, 0U, 1U, 4),                                                // 0x04
+        EncD(37U, 1U, 1U, -64),                                              // 0x08
+        EncD(36U, 14U, 1U, 16),                                              // 0x0C
+        EncD(36U, 15U, 1U, 20),                                              // 0x10
+        EncD(36U, 16U, 1U, 24),                                              // 0x14
+        EncX(31U, 3U, 15U, 3U, 444U),                                        // 0x18: mr r15, r3
+        EncX(31U, 4U, 16U, 4U, 444U),                                        // 0x1C: mr r16, r4
+        EncD(11U, 0U, 16U, 3),                                               // 0x20: cmpwi r16, 3
+        EncBc(4U, 2U, 0x20),                                                 // 0x24: bne -> 0x44
+        EncD(14U, 14U, 0U, 0x333),                                           // 0x28: li r14, 0x333
+        EncX(31U, 15U, 3U, 15U, 444U),                                       // 0x2C: mr r3, r15
+        EncB(static_cast<std::int32_t>(k_setjmp - (k_rec + 0x30U)), true),   // 0x30: bl setjmp
+        EncD(11U, 0U, 3U, 0),                                                // 0x34: cmpwi r3, 0
+        EncBc(4U, 2U, 0x34),                                                 // 0x38: bne -> 0x6C
+        EncD(14U, 14U, 14U, 1),                                              // 0x3C: r14++
+        EncB(4, false),                                                      // 0x40: b -> 0x44
+        EncD(11U, 0U, 16U, 0),                                               // 0x44: cmpwi r16, 0
+        EncBc(4U, 2U, 0x14),                                                 // 0x48: bne -> 0x5C
+        EncX(31U, 15U, 3U, 15U, 444U),                                       // 0x4C: mr r3, r15
+        EncD(14U, 4U, 0U, 77),                                               // 0x50: li r4, 77
+        EncB(static_cast<std::int32_t>(k_longjmp - (k_rec + 0x54U)), true),  // 0x54: bl longjmp
+        EncD(14U, 3U, 0U, 0x0BAD),                                           // 0x58
+        EncX(31U, 15U, 3U, 15U, 444U),                                       // 0x5C: mr r3, r15
+        EncD(14U, 4U, 16U, -1),                                          // 0x60: addi r4, r16,-1
+        EncB(static_cast<std::int32_t>(k_rec - (k_rec + 0x64U)), true),  // 0x64: bl Rec
+        EncD(14U, 3U, 0U, 0x0BAD),                                       // 0x68
+        EncX(31U, 3U, 3U, 14U, 266U),                                    // 0x6C: add r3,r3,r14
+        EncD(32U, 16U, 1U, 24),                                          // 0x70
+        EncD(32U, 15U, 1U, 20),                                          // 0x74
+        EncD(32U, 14U, 1U, 16),                                          // 0x78
+        EncD(32U, 0U, 1U, 68),                                           // 0x7C
+        EncD(14U, 1U, 1U, 64),                                           // 0x80
+        EncMtlr(0U),                                                     // 0x84
+        k_ppc_blr,                                                       // 0x88
+    };
+    WriteGuestWords(env.mem, k_rec, rec_code);
+
+    const std::array<AotBatchFunctionInput, 3> inputs = {{
+        {k_setjmp, k_setjmp + static_cast<std::uint32_t>(setjmp_code.size() * 4U), {}},
+        {k_longjmp, k_longjmp + static_cast<std::uint32_t>(longjmp_code.size() * 4U), {}},
+        {k_rec, k_rec + static_cast<std::uint32_t>(rec_code.size() * 4U), {}},
+    }};
+    const AotBatchCompileResult batch = compiler.CompileGuestFunctionBatch(env.mem, inputs);
+    std::vector<AotCompiledFunction> fns;
+    for (const auto& r : batch.results) {
+      REQUIRE(r.ok);
+      fns.push_back(r.function);
+    }
+    AotLoader loader;
+    REQUIRE(LoadArchiveFuncs(loader, env, std::move(fns)).ok);
+
+    PPCContext ctx{};
+    ctx.r[1] = k_stack_top;
+    ctx.r[3] = k_jmp_buf;
+    ctx.r[4] = 3ULL;
+    REQUIRE(env.backend.Execute(&ctx, k_rec));
+    CHECK(ctx.r[3] == (77ULL + 0x333ULL));
+    CHECK(ctx.r[1] == k_stack_top);
+    CHECK(ctx.dynamic_blr_target_pc == 0U);
+  }
+
+  SECTION("Tier-2 .xlaot intra-frame setjmp/longjmp reloads promoted NV r14..r17 at P_setjmp+4") {
+    constexpr std::uint32_t k_setjmp4 = 0x82090600U;
+    constexpr std::uint32_t k_longjmp4 = 0x82090700U;
+    constexpr std::uint32_t k_driver4 = 0x82090800U;
+
+    // setjmp4: saves r1, LR, and all 4 NV regs r14..r17 into jmp_buf (r3); returns 0.
+    const std::array<std::uint32_t, 10> setjmp4_code = {
+        EncD(36U, 1U, 3U, 0),    // stw r1, 0(r3)
+        EncMflr(0U),             // mflr r0
+        EncD(36U, 0U, 3U, 4),    // stw r0, 4(r3)
+        EncD(36U, 14U, 3U, 8),   // stw r14, 8(r3)
+        EncD(36U, 15U, 3U, 12),  // stw r15, 12(r3)
+        EncD(36U, 16U, 3U, 16),  // stw r16, 16(r3)
+        EncD(36U, 17U, 3U, 20),  // stw r17, 20(r3)
+        EncD(14U, 3U, 0U, 0),    // li r3, 0
+        k_ppc_blr,
+        k_ppc_nop,
+    };
+    // longjmp4: restores r14..r17, r1, LR from jmp_buf (r3), returns r3 = r4 via blr!
+    const std::array<std::uint32_t, 10> longjmp4_code = {
+        EncD(32U, 14U, 3U, 8),        // lwz r14, 8(r3)
+        EncD(32U, 15U, 3U, 12),       // lwz r15, 12(r3)
+        EncD(32U, 16U, 3U, 16),       // lwz r16, 16(r3)
+        EncD(32U, 17U, 3U, 20),       // lwz r17, 20(r3)
+        EncD(32U, 0U, 3U, 4),         // lwz r0, 4(r3)
+        EncD(32U, 1U, 3U, 0),         // lwz r1, 0(r3)
+        EncX(31U, 4U, 3U, 4U, 444U),  // mr r3, r4
+        EncMtlr(0U),                  // mtlr r0
+        k_ppc_blr,
+        k_ppc_nop,
+    };
+    // driver4: heavily uses & mutates promoted NV r14..r17 across `bl setjmp4` & `bl longjmp4`,
+    // then sums `r3 + r14 + r15 + r16 + r17` at `P_setjmp+4` so any stale host x24..x27 fails!
+    const std::array<std::uint32_t, 30> driver4_code = {
+        EncMflr(0U),                                                             // 0x00
+        EncD(36U, 0U, 1U, 4),                                                    // 0x04
+        EncD(37U, 1U, 1U, -64),                                                  // 0x08
+        EncX(31U, 3U, 18U, 3U, 444U),                                            // 0x0C: mr r18, r3
+        EncD(14U, 14U, 0U, 0x100),                                               // 0x10
+        EncD(14U, 15U, 0U, 0x200),                                               // 0x14
+        EncD(14U, 16U, 0U, 0x300),                                               // 0x18
+        EncD(14U, 17U, 0U, 0x400),                                               // 0x1C
+        EncX(31U, 18U, 3U, 18U, 444U),                                           // 0x20: mr r3, r18
+        EncB(static_cast<std::int32_t>(k_setjmp4 - (k_driver4 + 0x24U)), true),  // 0x24: bl setjmp4
+        EncD(11U, 0U, 3U, 0),           // 0x28: cmpwi r3, 0
+        EncBc(4U, 2U, 0x24),            // 0x2C: bne -> 0x50
+        EncD(14U, 14U, 14U, 0x11),      // 0x30: mutate r14
+        EncD(14U, 15U, 15U, 0x22),      // 0x34: mutate r15
+        EncD(14U, 16U, 16U, 0x33),      // 0x38: mutate r16
+        EncD(14U, 17U, 17U, 0x44),      // 0x3C: mutate r17
+        EncX(31U, 18U, 3U, 18U, 444U),  // 0x40: mr r3, r18
+        EncD(14U, 4U, 0U, 99),          // 0x44: li r4, 99
+        EncB(static_cast<std::int32_t>(k_longjmp4 - (k_driver4 + 0x48U)),
+             true),                    // 0x48: bl longjmp4
+        EncD(14U, 3U, 0U, 0x0BAD),     // 0x4C: unreachable
+        EncX(31U, 3U, 3U, 14U, 266U),  // 0x50: r3 += r14
+        EncX(31U, 3U, 3U, 15U, 266U),  // 0x54: r3 += r15
+        EncX(31U, 3U, 3U, 16U, 266U),  // 0x58: r3 += r16
+        EncX(31U, 3U, 3U, 17U, 266U),  // 0x5C: r3 += r17
+        EncD(32U, 0U, 1U, 68),         // 0x60
+        EncD(14U, 1U, 1U, 64),         // 0x64
+        EncMtlr(0U),                   // 0x68
+        k_ppc_blr,                     // 0x6C
+        k_ppc_nop,                     // 0x70
+        k_ppc_nop,                     // 0x74
+    };
+    WriteGuestWords(env.mem, k_setjmp4, setjmp4_code);
+    WriteGuestWords(env.mem, k_longjmp4, longjmp4_code);
+    WriteGuestWords(env.mem, k_driver4, driver4_code);
+
+    const std::array<AotBatchFunctionInput, 3> inputs = {{
+        {k_setjmp4, k_setjmp4 + static_cast<std::uint32_t>(setjmp4_code.size() * 4U), {}},
+        {k_longjmp4, k_longjmp4 + static_cast<std::uint32_t>(longjmp4_code.size() * 4U), {}},
+        {k_driver4, k_driver4 + static_cast<std::uint32_t>(driver4_code.size() * 4U), {}},
+    }};
+    const AotBatchCompileResult batch = compiler.CompileGuestFunctionBatch(env.mem, inputs);
+    std::vector<AotCompiledFunction> fns;
+    for (const auto& r : batch.results) {
+      REQUIRE(r.ok);
+      fns.push_back(r.function);
+    }
+    // Verify Tier-2 actually promoted GPRs in `driver4`!
+    CHECK(batch.results[2].optimize_stats.promoted_gpr_slots >= 4U);
+
+    AotLoader loader;
+    REQUIRE(LoadArchiveFuncs(loader, env, std::move(fns)).ok);
+
+    PPCContext ctx{};
+    ctx.r[1] = k_stack_top;
+    ctx.r[3] = k_jmp_buf;
+    REQUIRE(env.backend.Execute(&ctx, k_driver4));
+    CHECK(ctx.r[14] == 0x100ULL);
+    CHECK(ctx.r[15] == 0x200ULL);
+    CHECK(ctx.r[16] == 0x300ULL);
+    CHECK(ctx.r[17] == 0x400ULL);
+    CHECK(ctx.r[3] == (99ULL + 0x100ULL + 0x200ULL + 0x300ULL + 0x400ULL));
+    CHECK(ctx.r[1] == k_stack_top);
+    CHECK(ctx.dynamic_blr_target_pc == 0U);
+  }
+}
+
+TEST_CASE("S6-CPU-05: Non-leaf AotContextSummary, cold unwind flush, indexed store & SMC eviction",
+          "[cpu][aot][sprint7]") {
+  Sprint5AotEnv env;
+  AotCompiler compiler(env.backend.features(), MakeOpts(env.backend));
+
+  SECTION("Non-leaf function summary elides grandparent cross-call flushes/reloads") {
+    constexpr std::uint32_t k_leaf = 0x820A0000U;
+    constexpr std::uint32_t k_mid = 0x820A0100U;
+    constexpr std::uint32_t k_grand = 0x820A0200U;
+
+    // leaf: r3 = r3 + 5; blr
+    const std::array<std::uint32_t, 2> leaf_code = {
+        EncD(14U, 3U, 3U, 5),
+        k_ppc_blr,
+    };
+    // non-leaf mid: saves LR & r14 on stack, calls leaf, adds r14, restores r14 & LR, blr!
+    const std::array<std::uint32_t, 12> mid_code = {
+        EncMflr(0U),
+        EncDs(62U, 0U, 1U, 16, 0U),
+        EncD(14U, 1U, 1U, -64),
+        EncDs(62U, 14U, 1U, 48, 0U),
+        EncD(14U, 14U, 0U, 100),
+        EncB(static_cast<std::int32_t>(k_leaf - (k_mid + 0x14U)), true),
+        EncX(31U, 3U, 3U, 14U, 266U),
+        EncDs(58U, 14U, 1U, 48, 0U),
+        EncD(14U, 1U, 1U, 64),
+        EncDs(58U, 0U, 1U, 16, 0U),
+        EncMtlr(0U),
+        k_ppc_blr,
+    };
+    // grandparent: promotes r4, r14 across two `bl mid` calls!
+    const std::array<std::uint32_t, 15> grand_code = {
+        EncMflr(0U),
+        EncDs(62U, 0U, 1U, 16, 0U),
+        EncD(14U, 1U, 1U, -64),
+        EncD(14U, 4U, 4U, 1),
+        EncD(14U, 14U, 14U, 2),
+        EncB(static_cast<std::int32_t>(k_mid - (k_grand + 0x14U)), true),
+        EncD(14U, 4U, 4U, 3),
+        EncB(static_cast<std::int32_t>(k_mid - (k_grand + 0x1CU)), true),
+        EncX(31U, 6U, 4U, 14U, 266U),
+        EncX(31U, 6U, 6U, 3U, 266U),
+        EncD(14U, 1U, 1U, 64),
+        EncDs(58U, 0U, 1U, 16, 0U),
+        EncMtlr(0U),
+        k_ppc_blr,
+        k_ppc_nop,
+    };
+    WriteGuestWords(env.mem, k_leaf, leaf_code);
+    WriteGuestWords(env.mem, k_mid, mid_code);
+    WriteGuestWords(env.mem, k_grand, grand_code);
+
+    const std::array<AotBatchFunctionInput, 3> inputs = {{
+        {k_leaf, k_leaf + 8U, {}},
+        {k_mid, k_mid + static_cast<std::uint32_t>(mid_code.size() * 4U), {}},
+        {k_grand, k_grand + static_cast<std::uint32_t>(grand_code.size() * 4U), {}},
+    }};
+    const AotBatchCompileResult batch = compiler.CompileGuestFunctionBatch(env.mem, inputs);
+    for (const auto& r : batch.results) {
+      REQUIRE(r.ok);
+    }
+
+    // Non-leaf `mid` MUST now have a clean summary (`!reads_all && !clobbers_all &&
+    // !may_dynamic_blr`) with r14 preserved and r4 untouched!
+    const auto mid_it = batch.summaries.find(k_mid);
+    REQUIRE(mid_it != batch.summaries.end());
+    CHECK_FALSE(mid_it->second.reads_all);
+    CHECK_FALSE(mid_it->second.clobbers_all);
+    CHECK_FALSE(mid_it->second.may_dynamic_blr);
+    CHECK(((mid_it->second.gpr_write_mask >> 14U) & 1U) == 0U);
+    CHECK(((mid_it->second.gpr_write_mask >> 4U) & 1U) == 0U);
+
+    // Grandparent must elide cross-call flushes/reloads across non-leaf `mid` AND record `k_mid`
+    // in `summary_callees`!
+    const AotCompileResult& grand_res = batch.results[2];
+    CHECK(grand_res.optimize_stats.cross_call_flushes_elided > 0U);
+    CHECK(grand_res.optimize_stats.cross_call_reloads_elided > 0U);
+    CHECK(std::ranges::find(grand_res.function.summary_callees, k_mid) !=
+          grand_res.function.summary_callees.end());
+
+    // Verify `.xlaot` archive serialize/deserialize round-trip preserves `summary_callees` AND
+    // `AotCacheManager::InvalidateGuestRange(k_leaf)` transitively evicts `k_leaf`, `k_mid`, AND
+    // `k_grand` from `staged_functions_`!
+    const std::array<std::uint8_t, 32> fake_sha{};
+    const std::uint64_t cpu_mask = ComputeCpuFeatureMask(env.backend.features());
+    AotArchive archive{};
+    archive.xex_sha256 = fake_sha;
+    archive.cpu_feature_mask = cpu_mask;
+    archive.functions = {batch.results[0].function, batch.results[1].function, grand_res.function};
+    std::vector<std::uint8_t> bytes;
+    REQUIRE(SerializeArchive(archive, bytes) == AotFormatStatus::kOk);
+    AotArchive roundtrip{};
+    REQUIRE(DeserializeArchive(bytes, fake_sha, cpu_mask, roundtrip) == AotFormatStatus::kOk);
+    REQUIRE(roundtrip.functions.size() == 3U);
+    CHECK(roundtrip.functions[2].summary_callees == grand_res.function.summary_callees);
+
+    const std::filesystem::path tmp_dir =
+        std::filesystem::temp_directory_path() / "xello_s7_summary_evict_test";
+    std::filesystem::remove_all(tmp_dir);
+    AotCacheConfig cache_cfg{};
+    cache_cfg.cache_dir = tmp_dir;
+    cache_cfg.enable_background_worker = false;
+    cache_cfg.auto_save_on_shutdown = false;
+    AotCacheManager mgr;
+    REQUIRE(mgr.Initialize(&env.backend, cache_cfg));
+    for (const auto& fn : roundtrip.functions) {
+      mgr.StageCompiledFunction(fn);
+    }
+    (void)mgr.TryLoadWarmCache(fake_sha);
+    // Invalidate `k_leaf` -> transitively evicts `k_mid` (calls k_leaf) AND `k_grand` (calls
+    // k_mid)!
+    const std::size_t evicted = mgr.InvalidateGuestRange(k_leaf, 4U);
+    CHECK(evicted >= 3U);
+    // Flushing to disk now must write 0 functions (all 3 were evicted!).
+    REQUIRE(mgr.FlushCacheToDisk() == AotFormatStatus::kOk);
+    AotArchive after_evict{};
+    REQUIRE(ReadArchiveFromFile(mgr.active_cache_path(), fake_sha, cpu_mask, after_evict) ==
+            AotFormatStatus::kOk);
+    CHECK(after_evict.functions.empty());
+    mgr.Shutdown();
+    std::filesystem::remove_all(tmp_dir);
+  }
+
+  SECTION("check_nv_slot_preserved rejects indexed/escaped stack stores") {
+    constexpr std::uint32_t k_aliasing_callee = 0x820A0400U;
+    // Callee saves r14 at 48(r1), then executes `std r3, 0(r4)` (unknown pointer `r4` which at
+    // runtime equals `r1 + 48` — clobbering the saved r14 slot!), then restores r14 from 48(r1)!
+    const std::array<std::uint32_t, 7> aliasing_code = {
+        EncD(14U, 1U, 1U, -64),       // addi r1, r1, -64
+        EncDs(62U, 14U, 1U, 48, 0U),  // std r14, 48(r1)
+        EncD(14U, 14U, 0U, 999),      // li r14, 999
+        EncDs(62U, 3U, 4U, 0, 0U),    // std r3, 0(r4)   <-- UNKNOWN POINTER STORE!
+        EncDs(58U, 14U, 1U, 48, 0U),  // ld r14, 48(r1)  <-- reads clobbered r3, NOT caller's r14!
+        EncD(14U, 1U, 1U, 64),        // addi r1, r1, 64
+        k_ppc_blr,
+    };
+    WriteGuestWords(env.mem, k_aliasing_callee, aliasing_code);
+
+    const std::array<AotBatchFunctionInput, 1> inputs = {{
+        {k_aliasing_callee,
+         k_aliasing_callee + static_cast<std::uint32_t>(aliasing_code.size() * 4U),
+         {}},
+    }};
+    const AotBatchCompileResult batch = compiler.CompileGuestFunctionBatch(env.mem, inputs);
+    REQUIRE(batch.results[0].ok);
+    const auto it = batch.summaries.find(k_aliasing_callee);
+    REQUIRE(it != batch.summaries.end());
+    // MUST NOT strip r14 from gpr_write_mask because `std r3, 0(r4)` could alias `48(r1)`!
+    CHECK(((it->second.gpr_write_mask >> 14U) & 1U) == 1U);
+  }
+
+  SECTION("Cold unwind b.Return() flushes modified promoted registers back to PPCContext") {
+    constexpr std::uint32_t k_unwinder = 0x820A0600U;
+    constexpr std::uint32_t k_exit_target = 0x820A0680U;
+    constexpr std::uint32_t k_caller = 0x820A0700U;
+
+    // exit_target: returns cleanly leaving r20 untouched.
+    const std::array<std::uint32_t, 2> exit_code = {
+        EncD(14U, 3U, 0U, 0x55),
+        k_ppc_blr,
+    };
+    // unwinder: redirects LR -> exit_target and executes blr (forces Caller down cold unwind!).
+    const std::array<std::uint32_t, 4> unwinder_code = {
+        EncD(15U, 12U, 0U, -0x7DF6),  // lis r12, 0x820A
+        EncD(24U, 12U, 12U, 0x0680),  // ori r12, r12, 0x0680 (k_exit_target)
+        EncMtlr(12U),
+        k_ppc_blr,
+    };
+    // caller: promotes r20 (score >= 2), mutates r20 = 0x1234 BEFORE calling unwinder!
+    const std::array<std::uint32_t, 12> caller_code = {
+        EncMflr(0U),
+        EncDs(62U, 0U, 1U, 16, 0U),
+        EncD(14U, 1U, 1U, -64),
+        EncD(14U, 20U, 20U, 10),
+        EncD(14U, 20U, 20U, 20),
+        EncB(static_cast<std::int32_t>(k_unwinder - (k_caller + 0x14U)), true),
+        EncD(14U, 20U, 20U, 999),  // unreachable on unwind
+        EncD(14U, 1U, 1U, 64),
+        EncDs(58U, 0U, 1U, 16, 0U),
+        EncMtlr(0U),
+        k_ppc_blr,
+        k_ppc_nop,
+    };
+    WriteGuestWords(env.mem, k_exit_target, exit_code);
+    WriteGuestWords(env.mem, k_unwinder, unwinder_code);
+    WriteGuestWords(env.mem, k_caller, caller_code);
+
+    const std::array<AotBatchFunctionInput, 3> inputs = {{
+        {k_exit_target, k_exit_target + 8U, {}},
+        {k_unwinder, k_unwinder + 16U, {}},
+        {k_caller, k_caller + static_cast<std::uint32_t>(caller_code.size() * 4U), {}},
+    }};
+    const AotBatchCompileResult batch = compiler.CompileGuestFunctionBatch(env.mem, inputs);
+    std::vector<AotCompiledFunction> fns;
+    for (const auto& r : batch.results) {
+      REQUIRE(r.ok);
+      fns.push_back(r.function);
+    }
+    AotLoader loader;
+    REQUIRE(LoadArchiveFuncs(loader, env, std::move(fns)).ok);
+
+    PPCContext ctx{};
+    ctx.r[1] = 0x70040000ULL;
+    ctx.r[20] = 100ULL;
+    REQUIRE(env.backend.Execute(&ctx, k_caller));
+    CHECK(ctx.r[3] == 0x55ULL);
+    // Modified promoted r20 (100 + 10 + 20 = 130) MUST have been flushed on the cold unwind path!
+    CHECK(ctx.r[20] == 130ULL);
+  }
+}
+
+TEST_CASE(
+    "S6-CPU-06 & S6-CPU-03: Tier-2 fastmem elision, inline mftb, 2101010/kBit128, & LSE fault",
+    "[cpu][aot][sprint7]") {
+  Sprint5AotEnv env(/*install_handler=*/true);
+  AotCompileOptions fastmem_opts = MakeOpts(env.backend);
+  fastmem_opts.fastmem_mmio_enabled = true;
+  AotCompiler compiler(env.backend.features(), fastmem_opts);
+
+  SECTION("CPU-OPT-6 Tier-2 fastmem elides 0x7F checks/far stubs and routes MMIO via trampoline") {
+    constexpr std::uint32_t k_fn = 0x820B0000U;
+    HIRBuilder b;
+    b.SetGuestRange(k_fn, k_fn + 32U);
+    HIRValue* ea = b.LoadContext(GprOff(3U), TypeName::kInt32);
+    HIRValue* v = b.Load(ea, TypeName::kInt32, MemFlags::kBigEndian);
+    b.Store(b.Add(ea, b.LoadConstantUint32(4U)), b.Add(v, b.LoadConstantUint32(1U)),
+            MemFlags::kBigEndian);
+    b.StoreContext(GprOff(4U), b.ZeroExtend(v, TypeName::kInt64));
+    b.Return();
+
+    const AotCompileResult fast_res = compiler.CompileHIR(b.Module(), k_fn, 32U);
+    REQUIRE(fast_res.ok);
+    CHECK(fast_res.optimize_stats.far_stubs_emitted == 0U);
+    CHECK(fast_res.function.relocations.empty());
+
+    AotLoader loader;
+    REQUIRE(LoadArchiveFuncs(loader, env, {fast_res.function}).ok);
+
+    std::uint32_t reg0 = 0x22334455U;
+    std::uint32_t reg1 = 0U;
+    REQUIRE(env.mem.mmio_registry().RegisterRange(
+        0x7FC85000U, 0x1000U,
+        [&](std::uint32_t addr) -> std::uint32_t { return (addr == 0x7FC85000U) ? reg0 : reg1; },
+        [&](std::uint32_t addr, std::uint32_t val) {
+          if (addr == 0x7FC85004U) {
+            reg1 = val;
+          }
+        }));
+    PPCContext ctx{};
+    ctx.r[3] = 0x7FC85000ULL;
+    REQUIRE(env.backend.Execute(&ctx, k_fn));
+    CHECK(ctx.r[4] == 0x22334455ULL);
+    CHECK(reg1 == 0x22334456ULL);
+    env.mem.mmio_registry().UnregisterRange(0x7FC85000U);
+  }
+
+  SECTION("Tier-2 inline CNTVCT_EL0 mftb checks CNTFRQ_EL0 dynamically & handles pause/scale") {
+    struct ClockGuard {
+      ~ClockGuard() {
+        xello::base::SetGuestClockPaused(false);
+        xello::base::SetGuestClockScale(1.0);
+      }
+    } guard;
+
+    constexpr std::uint32_t k_clk = 0x820B0200U;
+    HIRBuilder b;
+    b.SetGuestRange(k_clk, k_clk + 32U);
+    HIRValue* t0 = b.LoadClock();
+    HIRValue* t1 = b.LoadClock();
+    b.StoreContext(GprOff(3U), t0);
+    b.StoreContext(GprOff(4U), t1);
+    b.Return();
+
+    const AotCompileResult res = compiler.CompileHIR(b.Module(), k_clk, 32U);
+    REQUIRE(res.ok);
+    bool has_cntfrq = false;
+    bool has_cntvct = false;
+    for (const std::uint32_t w : res.function.code_words) {
+      if ((w & 0xFFFFFFE0U) == 0xD53BE000U) {
+        has_cntfrq = true;
+      }
+      if ((w & 0xFFFFFFE0U) == 0xD53BE040U) {
+        has_cntvct = true;
+      }
+    }
+    CHECK(has_cntfrq);
+    CHECK(has_cntvct);
+
+    AotLoader loader;
+    REQUIRE(LoadArchiveFuncs(loader, env, {res.function}).ok);
+
+    PPCContext ctx{};
+    REQUIRE(env.backend.Execute(&ctx, k_clk));
+    CHECK(ctx.r[3] > 0ULL);
+    CHECK(ctx.r[4] >= ctx.r[3]);
+
+    // Paused clock MUST fall back cleanly to cold stub and freeze ticks!
+    xello::base::SetGuestClockPaused(true);
+    PPCContext paused_a{};
+    PPCContext paused_b{};
+    REQUIRE(env.backend.Execute(&paused_a, k_clk));
+    REQUIRE(env.backend.Execute(&paused_b, k_clk));
+    CHECK(paused_a.r[3] == paused_a.r[4]);
+    CHECK(paused_a.r[3] == paused_b.r[3]);
+  }
+
+  SECTION("Tier-2 inline 2101010 pack/unpack & kBit128 shifts emit 0 helper relocations") {
+    constexpr std::uint32_t k_vec = 0x820B0400U;
+    HIRBuilder b;
+    b.SetGuestRange(k_vec, k_vec + 64U);
+    HIRValue* v1 = b.LoadContext(VrOff(1U), TypeName::kVec128);
+    HIRValue* v2 = b.LoadContext(VrOff(2U), TypeName::kVec128);
+    HIRValue* v3 = b.LoadContext(VrOff(3U), TypeName::kVec128);
+    HIRValue* sh = b.LoadContext(GprOff(3U), TypeName::kInt32);
+    HIRValue* pk_u = b.VecPack(v1, v2, PackType::kUint2101010);
+    HIRValue* pk_s = b.VecPack(v3, v2, PackType::kSint2101010);
+    HIRValue* up_u = b.VecUnpack(pk_u, PackType::kUint2101010);
+    HIRValue* up_s = b.VecUnpack(pk_s, PackType::kSint2101010);
+    HIRValue* sl128 = b.VecShiftLeft(v2, sh, VecLaneType::kUint8, VecShiftMode::kBit128);
+    HIRValue* sr128 = b.VecShiftRight(sl128, sh, VecLaneType::kUint8, VecShiftMode::kBit128);
+    b.StoreContext(VrOff(4U), pk_u);
+    b.StoreContext(VrOff(5U), pk_s);
+    b.StoreContext(VrOff(6U), up_u);
+    b.StoreContext(VrOff(7U), up_s);
+    b.StoreContext(VrOff(8U), sl128);
+    b.StoreContext(VrOff(9U), sr128);
+    b.Return();
+
+    const AotCompileResult res = compiler.CompileHIR(b.Module(), k_vec, 64U);
+    REQUIRE(res.ok);
+    // ZERO helper relocations (fully inlined in NEON/GPRs!).
+    CHECK(res.function.relocations.empty());
+
+    AotLoader loader;
+    REQUIRE(LoadArchiveFuncs(loader, env, {res.function}).ok);
+
+    PPCContext ctx{};
+    // Unsigned 2_10_10_10: X=0x155, Y=0x2AA, Z=0x3FF, W=3 (all 3.0f-biased!)
+    ctx.v[1] = PpcVecU32(0x40400155U, 0x404002AAU, 0x404003FFU, 0x40400003U);
+    ctx.v[2] = PpcVecU32(0x11223344U, 0x55667788U, 0x99AABBCCU, 0x00000000U);
+    // Signed 2_10_10_10: X=-1 (0x403FFFFF), Y=+511 (0x404001FF), Z=-512 (0x403FFE00), W=2
+    ctx.v[3] = PpcVecU32(0x403FFFFFU, 0x404001FFU, 0x403FFE00U, 0x40400002U);
+    ctx.r[3] = 5ULL;
+    REQUIRE(env.backend.Execute(&ctx, k_vec));
+
+    const std::uint32_t exp_u = (3U << 30U) | (0x3FFU << 20U) | (0x2AAU << 10U) | 0x155U;
+    const std::uint32_t exp_s = (2U << 30U) | (0x200U << 20U) | (0x1FFU << 10U) | 0x3FFU;
+    CHECK(ctx.v[4].u32[3] == exp_u);
+    CHECK(ctx.v[5].u32[3] == exp_s);
+    // Unpacked unsigned uses 1.0f bias (0x3F800000) across all 4 lanes!
+    CHECK(VecU32Equals(ctx.v[6], 0x3F800155U, 0x3F8002AAU, 0x3F8003FFU, 0x3F800003U));
+    // Unpacked signed uses 3.0f bias (0x40400000) on XYZ and 1.0f bias (0x3F800000) on W!
+    CHECK(VecU32Equals(ctx.v[7], 0x403FFFFFU, 0x404001FFU, 0x403FFE00U, 0x3F800002U));
+    // kBit128 left shift by 5 then logical right shift by 5 preserves low 123 bits!
+    CHECK(ctx.v[9].u32[0] == ctx.v[2].u32[0]);
+    CHECK(ctx.v[9].u32[1] == ctx.v[2].u32[1]);
+    CHECK(ctx.v[9].u32[2] == ctx.v[2].u32[2]);
+    CHECK(ctx.v[9].u32[3] == 0U);
+  }
+
+  SECTION("S6-CPU-03: Tier-2 BE kAtomicAdd fault leaves lse_in_flight == 0 (no deadlock)") {
+    constexpr std::uint32_t k_atom = 0x820B0600U;
+    HIRBuilder b;
+    b.SetGuestRange(k_atom, k_atom + 32U);
+    HIRValue* ea = b.LoadContext(GprOff(3U), TypeName::kInt32);
+    HIRValue* delta = b.LoadContext(GprOff(4U), TypeName::kInt32);
+    HIRValue* old_v = b.AtomicAdd(ea, delta, MemFlags::kBigEndian);
+    b.StoreContext(GprOff(5U), b.ZeroExtend(old_v, TypeName::kInt64));
+    b.Return();
+
+    const AotCompileResult res = compiler.CompileHIR(b.Module(), k_atom, 32U);
+    REQUIRE(res.ok);
+    AotLoader loader;
+    REQUIRE(LoadArchiveFuncs(loader, env, {res.function}).ok);
+
+    constexpr std::uint32_t k_unmapped = 0x00040000U;
+    PPCContext ctx{};
+    ctx.r[3] = k_unmapped;
+    ctx.r[4] = 1ULL;
+    GuestFaultRecord fault{};
+    CHECK_FALSE(env.backend.ExecuteGuarded(&ctx, k_atom, &fault));
+    CHECK(fault.handled);
+    const auto& granule = env.backend.reservation_table().GranuleFor(k_unmapped);
+    CHECK(granule.lse_in_flight.load(std::memory_order_acquire) == 0U);
   }
 }

@@ -1697,7 +1697,8 @@ bool EdramRovEngine::EncodeRovResolveColorToGuest(const EdramRovColorResolveRequ
       (request.clear_edram_after_resolve ? shaders::k_edram_rov_resolve_flag_clear_edram : 0U) |
       (request.signed_dest ? shaders::k_edram_rov_resolve_flag_signed_dest : 0U) |
       (request.edram_expand_32 ? shaders::k_edram_rov_resolve_flag_edram_expand_32 : 0U) |
-      (request.raw_copy ? shaders::k_edram_rov_resolve_flag_raw_copy : 0U);
+      (request.raw_copy ? shaders::k_edram_rov_resolve_flag_raw_copy : 0U) |
+      (request.integer_dest ? shaders::k_edram_rov_resolve_flag_integer_dest : 0U);
   params.clear_write_mask = request.clear_write_mask & 0xFU;
   params.subtile_offset_x = request.subtile_offset_x;
   params.subtile_offset_y = request.subtile_offset_y;

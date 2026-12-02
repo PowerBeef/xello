@@ -182,15 +182,9 @@ void EmitLinkedCall(PpcEmitContext& ctx, std::uint32_t next_pc, EmitCallFn&& emi
   ctx.StoreHostReturnLr(next_pc_val);
   emit_call();
 
-  hir::HIRLabel* check_unwind = b.NewLabel("call_chk_blr");
   hir::HIRLabel* handle_dyn = b.NewLabel("call_dyn_blr");
-  hir::HIRLabel* clear_and_cont = b.NewLabel("call_clr_blr");
-  hir::HIRLabel* clear_and_ret = b.NewLabel("call_ret_blr");
-  hir::HIRLabel* sibling_thunk = b.NewLabel("call_sib_blr");
   hir::HIRLabel* done_call = b.NewLabel("call_done");
 
-  b.Branch(check_unwind);
-  b.MarkLabel(check_unwind);
   ctx.StoreHostReturnLr(prev_host_ret_lr);
   hir::HIRValue* unwind_pc = ctx.LoadDynamicBlrTargetPc();
   hir::HIRValue* has_unwind = b.CompareNe(unwind_pc, b.LoadConstantUint32(0U));
@@ -198,37 +192,22 @@ void EmitLinkedCall(PpcEmitContext& ctx, std::uint32_t next_pc, EmitCallFn&& emi
   b.Branch(done_call);
 
   b.MarkLabel(handle_dyn);
-  hir::HIRValue* is_next_pc = b.CompareEq(unwind_pc, b.LoadConstantUint32(next_pc));
-  b.BranchTrue(is_next_pc, clear_and_cont);
-
-  // If unwind_pc matches our own caller's return PC (frameless epilogue unwind), clear & RET!
+  // 1. If unwind_pc matches our own caller's return PC (outlined __restgprlr / frameless unwind),
+  //    clear dynamic_blr_target_pc & RET cleanly to our caller via shared `fn_clear_ret`.
   hir::HIRValue* is_prev_ret = b.CompareEq(unwind_pc, prev_ret_pc32);
-  b.BranchTrue(is_prev_ret, clear_and_ret);
+  b.BranchTrue(is_prev_ret, ctx.GetOrCreateClearAndRetLabel());
 
-  // If guest SP (r1) unwound UP past this caller's SP (longjmp / C++ / SEH multi-frame unwind),
-  // pop this caller's Darwin frame via host RET while keeping dynamic_blr_target_pc intact!
+  // 2. If guest SP (r1) still belongs to THIS frame (`cur_sp == caller_sp`), jump to backend-level
+  //    `fn_local_unwind` (`kLocalUnwindDispatch`) which matches ANY local post-`bl` return PC in
+  //    this function (O(log K) binary search, ZERO HIR CFG back-edges -> O(N) compile time even
+  //    on huge megafunctions with 500+ call sites!) and otherwise pops via host RET ([S6-CPU-02]).
   hir::HIRValue* cur_sp = b.Truncate(ctx.LoadGpr(1U), hir::TypeName::kInt32);
-  hir::HIRValue* unwound_past_caller = b.CompareUgt(cur_sp, caller_sp);
-  b.BranchFalse(unwound_past_caller, sibling_thunk);
-  b.Return();
-
-  // Sibling `mtlr Target; blr` thunk at same/deeper stack depth (r1 <= caller_sp):
-  // dispatch Target iteratively in O(1) Darwin stack space and re-check dynamic_blr_target_pc!
-  b.MarkLabel(sibling_thunk);
-  ctx.StoreDynamicBlrTargetPc(b.LoadConstantUint32(0U));
-  ctx.StoreHostReturnLr(ctx.LoadLr());
-  b.CallIndirect(unwind_pc, hir::CallFlags::kNone);
-  b.Branch(check_unwind);
-
-  b.MarkLabel(clear_and_ret);
-  ctx.StoreDynamicBlrTargetPc(b.LoadConstantUint32(0U));
-  b.Return();
-
-  b.MarkLabel(clear_and_cont);
-  ctx.StoreDynamicBlrTargetPc(b.LoadConstantUint32(0U));
-  b.Branch(done_call);
+  hir::HIRValue* same_sp = b.CompareEq(cur_sp, caller_sp);
+  b.BranchTrue(same_sp, ctx.GetOrCreateLocalUnwindDispatchLabel());
+  b.Branch(ctx.GetOrCreateUnwindPopLabel());
 
   b.MarkLabel(done_call);
+  b.LocalUnwindTarget(next_pc);
 }
 
 void EmitBlrDispatch(PpcEmitContext& ctx) {
@@ -475,6 +454,26 @@ bool EmitControlInstruction(PpcEmitContext& ctx, const DecodedInstr& instr) {
       return true;
     default:
       return false;
+  }
+}
+
+void EmitLocalUnwindDispatch(PpcEmitContext& ctx) {
+  auto& b = ctx.Builder();
+  if (hir::HIRLabel* clear_lbl = ctx.ClearAndRetLabel(); clear_lbl != nullptr) {
+    b.MarkLabel(clear_lbl);
+    ctx.StoreDynamicBlrTargetPc(b.LoadConstantUint32(0U));
+    b.Return();
+  }
+  if (hir::HIRLabel* pop_lbl = ctx.UnwindPopLabel(); pop_lbl != nullptr) {
+    b.MarkLabel(pop_lbl);
+    b.Return();
+  }
+  if (hir::HIRLabel* dispatch_lbl = ctx.LocalUnwindDispatchLabel(); dispatch_lbl != nullptr) {
+    b.MarkLabel(dispatch_lbl);
+    // Backend-level O(log K) local post-`bl` return PC dispatch (`kLocalUnwindTarget` table);
+    // unmatched targets pop this Darwin frame cleanly via host RET preserving
+    // `dynamic_blr_target_pc` for ancestor frames or `HostToGuestThunk`!
+    b.LocalUnwindDispatch();
   }
 }
 

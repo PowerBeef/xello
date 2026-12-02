@@ -53,6 +53,8 @@ inline constexpr std::uint32_t fetch_constants_buffer_index = 2U;
 inline constexpr std::uint32_t guest_ram_buffer_index = 3U;
 inline constexpr std::uint32_t rov_om_params_buffer_index = 4U;
 inline constexpr std::uint32_t rov_edram_buffer_index = 5U;
+// Tier-B ROV fragment-stage atomic occlusion sample counter (uint64 slot; unused in VS/Mesh).
+inline constexpr std::uint32_t rov_occlusion_buffer_index = 6U;
 
 inline constexpr std::uint32_t texture_binding_base = 0U;
 inline constexpr std::uint32_t max_texture_bindings = 32U;
@@ -155,8 +157,20 @@ struct alignas(16) XelloSystemConstantsLayout {
   // Per-texture-slot (bits [31:0]) post-sample Xenos 4-segment PWL gamma-to-linear decode mask
   // for BC1-BC3 textures with SQ_TEX_0 sign_x/y/z == TextureSign::kGamma (3).
   std::uint32_t texture_pwl_gamma_mask = 0U;
-  std::array<std::uint32_t, 2U> padding_2 = {0U, 0U};
+  // Signed 8-bit RB_COLOR_INFO::color_exp_bias per RT (byte N = RT N, range [-32, +31]),
+  // applied via ldexp(out.colorN, int4(eb)) in the PS epilogue AFTER alpha test & PS memexport.
+  std::uint32_t rt_color_exp_bias_packed = 0U;
+  std::uint32_t padding_2 = 0U;
 };
+
+[[nodiscard]] constexpr std::uint32_t PackRtColorExpBiases(std::int32_t eb0, std::int32_t eb1 = 0,
+                                                           std::int32_t eb2 = 0,
+                                                           std::int32_t eb3 = 0) noexcept {
+  const auto pack1 = [](std::int32_t v) noexcept -> std::uint32_t {
+    return static_cast<std::uint32_t>(static_cast<std::uint8_t>(v));
+  };
+  return pack1(eb0) | (pack1(eb1) << 8U) | (pack1(eb2) << 16U) | (pack1(eb3) << 24U);
+}
 
 static_assert(sizeof(XelloSystemConstantsLayout) == 368U,
               "XelloSystemConstantsLayout size must match MSL struct layout (368 bytes).");
@@ -169,6 +183,7 @@ static_assert(offsetof(XelloSystemConstantsLayout, window_offset) == 248U);
 static_assert(offsetof(XelloSystemConstantsLayout, user_clip_planes) == 256U);
 static_assert(offsetof(XelloSystemConstantsLayout, user_clip_plane_mask) == 352U);
 static_assert(offsetof(XelloSystemConstantsLayout, texture_pwl_gamma_mask) == 356U);
+static_assert(offsetof(XelloSystemConstantsLayout, rt_color_exp_bias_packed) == 360U);
 
 // XelloSystemConstantsLayout::d3d9_state_flags bits.
 inline constexpr std::uint32_t d3d9_flag_alpha_test_enable = 1U << 0U;  // RB_COLORCONTROL b3
@@ -394,9 +409,12 @@ inline constexpr std::uint32_t rov_om_flag_alpha_func_mask = 0x7U << 6U;
 inline constexpr std::uint32_t rov_om_flag_poly_offset_front_enable = 1U << 9U;
 inline constexpr std::uint32_t rov_om_flag_poly_offset_back_enable = 1U << 10U;
 inline constexpr std::uint32_t rov_om_flag_poly_offset_separate_back = 1U << 11U;
+// S6-GPU-04: Increment [[buffer(6)]] atomic occlusion sample counter by passed MSAA samples.
+inline constexpr std::uint32_t rov_om_flag_occlusion_query_enable = 1U << 12U;
 
 // Host/GPU shared layout for [[buffer(4)]] XelloRovOmParams (Tier-B Bit-Exact ROV Output-Merger).
 struct alignas(16) XelloRovOmParamsLayout {
+  // Bits [15:0] = 32-bpp tile pitch; bits [31:16] = optional exact 64-bpp tile pitch (0 => 2x).
   std::uint32_t edram_pitch_tiles = 16U;
   std::uint32_t msaa_samples = 0U;     // 0=1x, 1=2x, 2=4x
   std::uint32_t color_rt_mask = 0x1U;  // 4-bit active RT mask
@@ -468,6 +486,10 @@ struct alignas(16) XelloRovOmParamsLayout {
     poly_offset_scale = scale;
     poly_offset_offset = offset;
   }
+
+  constexpr void SetEdramPitchTiles(std::uint32_t pitch_32bpp, std::uint32_t pitch_64bpp) noexcept {
+    edram_pitch_tiles = (pitch_32bpp & 0xFFFFU) | ((pitch_64bpp & 0xFFFFU) << 16U);
+  }
 };
 
 static_assert(sizeof(XelloRovOmParamsLayout) == 112U,
@@ -481,6 +503,7 @@ static_assert(sizeof(XelloRovOmParamsLayout) == 112U,
 //   x: width | (height << 16)
 //   y: depth | (mip_levels << 16)
 //   z: format_flags | (endian << 8) | (vol_point_override ? texture_fetch_z_vol_point_bit : 0)
+//      | PackTextureFetchZExpAdjust(shader_exp_adjust) (bits [22:17] = signed 6-bit exp_adjust)
 //   w: PackTextureFetchMetaWord(swizzle12, lod_bias_raw_10bit, clamp_x, clamp_y, clamp_z,
 //                               post_sample_pwl_gamma):
 //        bits [11:0]  = 12-bit swizzle (TextureFetchConstant::swizzle())
@@ -491,7 +514,12 @@ static_assert(sizeof(XelloRovOmParamsLayout) == 112U,
 //        bit  [31]    = post-sample Xenos 4-segment PWL gamma-to-linear decode flag (OR'd with
 //                       XelloSystemConstantsLayout::texture_pwl_gamma_mask bit slot)
 inline constexpr std::uint32_t texture_fetch_z_vol_point_bit = 1U << 16U;
+inline constexpr std::uint32_t texture_fetch_z_exp_adjust_shift = 17U;
 inline constexpr std::uint32_t texture_fetch_meta_pwl_gamma_bit = 1U << 31U;
+
+[[nodiscard]] constexpr std::uint32_t PackTextureFetchZExpAdjust(std::int32_t exp_adjust) noexcept {
+  return (static_cast<std::uint32_t>(exp_adjust) & 0x3FU) << texture_fetch_z_exp_adjust_shift;
+}
 
 [[nodiscard]] constexpr std::uint32_t PackTextureFetchMetaWord(
     std::uint32_t swizzle12, std::int32_t lod_bias_raw_10bit = 0, std::uint32_t clamp_x = 0U,

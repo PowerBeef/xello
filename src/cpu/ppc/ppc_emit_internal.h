@@ -10,6 +10,8 @@
 
 #include <cstdint>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 namespace xello::cpu::ppc::detail {
 
@@ -36,6 +38,37 @@ class PpcEmitContext {
   [[nodiscard]] const PpcSwitchTable* FindSwitchTable(std::uint32_t bctr_addr) const noexcept {
     const auto it = switch_tables_.find(bctr_addr);
     return it != switch_tables_.end() ? it->second : nullptr;
+  }
+
+  // Records a local post-`bl`/`bcl`/`bclrl`/`bcctrl` return PC -> `done_call` label so
+  // intra-frame `setjmp`/`longjmp` resumes directly inside this function without a phantom
+  [[nodiscard]] hir::HIRLabel* GetOrCreateUnwindPopLabel() {
+    if (unwind_pop_label_ == nullptr) {
+      unwind_pop_label_ = builder_.NewLabel("fn_unwind_pop");
+    }
+    return unwind_pop_label_;
+  }
+
+  [[nodiscard]] hir::HIRLabel* UnwindPopLabel() const noexcept { return unwind_pop_label_; }
+
+  [[nodiscard]] hir::HIRLabel* GetOrCreateClearAndRetLabel() {
+    if (clear_and_ret_label_ == nullptr) {
+      clear_and_ret_label_ = builder_.NewLabel("fn_clear_ret");
+    }
+    return clear_and_ret_label_;
+  }
+
+  [[nodiscard]] hir::HIRLabel* ClearAndRetLabel() const noexcept { return clear_and_ret_label_; }
+
+  [[nodiscard]] hir::HIRLabel* GetOrCreateLocalUnwindDispatchLabel() {
+    if (local_unwind_dispatch_label_ == nullptr) {
+      local_unwind_dispatch_label_ = builder_.NewLabel("fn_local_unwind");
+    }
+    return local_unwind_dispatch_label_;
+  }
+
+  [[nodiscard]] hir::HIRLabel* LocalUnwindDispatchLabel() const noexcept {
+    return local_unwind_dispatch_label_;
   }
 
   // ---- Typed context register accessors ----
@@ -275,6 +308,9 @@ class PpcEmitContext {
   const std::unordered_map<std::uint32_t, hir::HIRLabel*>& block_labels_;
   const std::unordered_map<std::uint32_t, const PpcSwitchTable*>& switch_tables_;
   bool slice_mode_ = false;
+  hir::HIRLabel* unwind_pop_label_ = nullptr;
+  hir::HIRLabel* clear_and_ret_label_ = nullptr;
+  hir::HIRLabel* local_unwind_dispatch_label_ = nullptr;
 };
 
 // Modular instruction emitter entry points (return true if `instr` was emitted).
@@ -283,5 +319,6 @@ class PpcEmitContext {
 [[nodiscard]] bool EmitVmx128Instruction(PpcEmitContext& ctx, const DecodedInstr& instr);
 [[nodiscard]] bool EmitMemoryInstruction(PpcEmitContext& ctx, const DecodedInstr& instr);
 [[nodiscard]] bool EmitControlInstruction(PpcEmitContext& ctx, const DecodedInstr& instr);
+void EmitLocalUnwindDispatch(PpcEmitContext& ctx);
 
 }  // namespace xello::cpu::ppc::detail

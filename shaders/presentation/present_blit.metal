@@ -133,9 +133,9 @@ inline float3 decode_xenos_pwl_rgb(float3 rgb) {
 }
 
 inline float3 clamp_sub_lsb_black_rgb(float3 rgb) {
-  // Xenos PWL codes 1..3/255 decode to 0.25..0.75/255 (< 1/255 linear), which are 10-bit->8-bit
-  // PWL dither residuals on true black (e.g., Forza Motorsport 4 letterbox bars).
-  constexpr float kSubLsbFloor = (1.0f / 255.0f) - 1e-6f;
+  // S6-GPU-01: Clamp only true sub-0.5-LSB linear black (< 0.5 / (12.92 * 255) ~= 0.00015176)
+  // to exact 0.0 while preserving genuine dark sRGB codes 1..12 (e.g. PWL code 2 -> sRGB ~6).
+  constexpr float kSubLsbFloor = 0.5f / (12.92f * 255.0f);
   return select(rgb, float3(0.0f), rgb < float3(kSubLsbFloor));
 }
 

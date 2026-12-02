@@ -78,15 +78,19 @@ inline uint xenos_tiled_offset_2d_inner(uint x, uint y, uint log2_bpb, uint oute
 inline uint xenos_tiled_offset_3d(uint x, uint y, uint z, uint width_blocks_aligned,
                                   uint height_blocks_aligned, uint log2_bpb) {
   const uint macro_outer =
-      ((z >> 2u) * (height_blocks_aligned >> 4u) + (y >> 4u)) * (width_blocks_aligned >> 5u);
-  const uint macro = ((x >> 5u) + macro_outer) << (log2_bpb + 8u);
+      ((z >> 2u) * (height_blocks_aligned >> 4u) + (y >> 4u)) * (width_blocks_aligned >> 5u) +
+      (x >> 5u);
   const uint micro = (((x & 7u) + ((y & 6u) << 2u)) << log2_bpb);
-  const uint offset = macro + ((micro & ~15u) << 1u) + (micro & 15u) +
-                      ((y & 8u) << (3u + log2_bpb)) + ((y & 1u) << 4u) +
-                      ((z & 1u) << (7u + log2_bpb));
-  const uint bank = ((((y & 8u) >> 2u) + (x >> 3u) + ((z & 1u) << 1u)) & 3u) << 6u;
-  const uint byte_off = ((offset & ~511u) << 3u) + ((offset & 448u) << 2u) + (offset & 63u) +
-                        ((z & 2u) << 10u) + bank;
+  const uint yz = ((y >> 3u) ^ (z >> 2u)) & 1u;
+  const uint bank = (((x >> 3u) + (yz << 1u)) & 3u) << 6u;
+  if (log2_bpb == 0u) {
+    return (macro_outer << 11u) + (yz << 10u) + ((z & 3u) << 8u) + bank + ((micro & ~15u) << 1u) +
+           ((y & 1u) << 4u) + (micro & 15u);
+  }
+  const uint offset = (macro_outer << (log2_bpb + 8u)) + ((micro & ~15u) << 1u) + (micro & 15u) +
+                      ((y & 1u) << 4u) + ((z & 3u) << (log2_bpb + 6u));
+  const uint byte_off =
+      ((offset & ~511u) << 3u) + ((offset & 448u) << 2u) + (offset & 63u) + (yz << 11u) + bank;
   return byte_off >> log2_bpb;
 }
 

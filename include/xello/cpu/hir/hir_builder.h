@@ -233,6 +233,8 @@ class HIRBuilder {
   void CallIndirect(HIRValue* target, CallFlags flags = CallFlags::kNone);
   void CallExtern(std::uint64_t extern_symbol_id, CallFlags flags = CallFlags::kNone);
   void Return();
+  void LocalUnwindTarget(std::uint32_t return_pc);
+  void LocalUnwindDispatch();
   void Trap(std::uint32_t trap_code = 0U);
   void DebugBreak();
 

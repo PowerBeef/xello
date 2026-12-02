@@ -629,3 +629,58 @@ TEST_CASE("CPU-OPT-6: [0x7F000000, +16 MiB) fastmem MMIO guard stays VM_PROT_NON
   CHECK(cvars.Get<bool>("memory.protect_zero").value_or(false));
   CHECK(!cvars.Get<bool>("memory.scribble_heap").value_or(true));
 }
+
+TEST_CASE("S6-APP-01: Memory::SetProtectZero and SetScribbleHeap toggle live heaps post-init",
+          "[memory][sprint7]") {
+  xello::memory::MemoryConfig cfg{};
+  cfg.protect_zero = true;
+  cfg.scribble_heap = false;
+
+  xello::memory::Memory mem;
+  REQUIRE(mem.Initialize(cfg));
+  CHECK(mem.Config().protect_zero);
+  CHECK(!mem.Config().scribble_heap);
+  CHECK(mem.QueryProtect(0x00000000U) == xello::memory::PageAccess::kNoAccess);
+
+  // Baseline allocation with scribble_heap = false must be zero-filled.
+  const std::uint32_t va_zero =
+      mem.AllocateVirtual(0x1000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
+  REQUIRE(va_zero != 0U);
+  CHECK(mem.Read<std::uint32_t>(va_zero) == 0U);
+
+  // Toggle scribble_heap ON at runtime -> subsequent virtual & physical allocations fill 0xCD!
+  mem.SetScribbleHeap(true);
+  CHECK(mem.Config().scribble_heap);
+  const std::uint32_t va_4k =
+      mem.AllocateVirtual(0x1000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
+  REQUIRE(va_4k != 0U);
+  CHECK(mem.Read<std::uint32_t>(va_4k) == 0xCDCDCDCDU);
+
+  const std::uint32_t va_64k =
+      mem.AllocateVirtual(0x10000U, 0x10000U, xello::memory::PageAccess::kReadWrite, true);
+  REQUIRE(va_64k != 0U);
+  CHECK(mem.Read<std::uint32_t>(va_64k) == 0xCDCDCDCDU);
+
+  const std::uint32_t phys_scrib =
+      mem.AllocatePhysical(0x10000U, 0x10000U, xello::memory::PageAccess::kReadWrite,
+                           xello::memory::PhysicalMirror::kMirror64K);
+  REQUIRE(phys_scrib != 0U);
+  CHECK(mem.Read<std::uint32_t>(phys_scrib) == 0xCDCDCDCDU);
+
+  // Toggle scribble_heap back OFF -> new allocations are zero-filled again.
+  mem.SetScribbleHeap(false);
+  CHECK(!mem.Config().scribble_heap);
+  const std::uint32_t va_zero2 =
+      mem.AllocateVirtual(0x1000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
+  REQUIRE(va_zero2 != 0U);
+  CHECK(mem.Read<std::uint32_t>(va_zero2) == 0U);
+
+  // Toggle protect_zero OFF -> zero page becomes ReadWrite, then ON -> back to NoAccess.
+  mem.SetProtectZero(false);
+  CHECK(!mem.Config().protect_zero);
+  CHECK(mem.QueryProtect(0x00000000U) == xello::memory::PageAccess::kReadWrite);
+
+  mem.SetProtectZero(true);
+  CHECK(mem.Config().protect_zero);
+  CHECK(mem.QueryProtect(0x00000000U) == xello::memory::PageAccess::kNoAccess);
+}

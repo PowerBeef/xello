@@ -144,7 +144,7 @@ inline float3 decode_xenos_pwl_rgb(float3 rgb) {
 }
 
 inline float3 clamp_sub_lsb_black_rgb(float3 rgb) {
-  constexpr float kSubLsbFloor = (1.0f / 255.0f) - 1e-6f;
+  constexpr float kSubLsbFloor = 0.5f / (12.92f * 255.0f);
   return select(rgb, float3(0.0f), rgb < float3(kSubLsbFloor));
 }
 
@@ -1623,9 +1623,12 @@ bool MetalFxPresenter::EncodePresentBlit(void* mtl4_command_buffer, void* src_co
       return false;
     }
 
-    // Upload params via active frame's constant ring if frame is active, else dedicated buffer.
+    // S6-GPU-02: Upload params via active frame's constant ring ONLY when encoding into the
+    // main frame's active command buffer; standalone VRR command buffers MUST use
+    // present_params_buf.
     std::uint64_t params_gpu_addr = 0U;
-    if (impl_->context != nullptr && impl_->context->IsFrameActive()) {
+    if (impl_->context != nullptr && impl_->context->IsFrameActive() &&
+        cmd_buf == impl_->context->impl()->ActiveCommandBuffer()) {
       const ConstantRingSlice slice =
           impl_->context->AllocateConstants(sizeof(shaders::PresentBlitParams), 256U);
       if (slice.valid()) {

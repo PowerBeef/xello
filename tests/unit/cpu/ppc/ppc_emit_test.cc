@@ -1282,7 +1282,11 @@ struct MiniHirState {
               std::fma(EvalF64(i->src1.value), EvalF64(i->src2.value), -EvalF64(i->src3.value)));
           break;
         case hir::Opcode::kFpNeg:
-          values[i->dest->ordinal] = std::bit_cast<std::uint64_t>(-EvalF64(i->src1.value));
+          if (i->dest->type == hir::TypeName::kFloat32) {
+            values[i->dest->ordinal] = std::bit_cast<std::uint32_t>(-EvalF32(i->src1.value));
+          } else {
+            values[i->dest->ordinal] = std::bit_cast<std::uint64_t>(-EvalF64(i->src1.value));
+          }
           break;
         case hir::Opcode::kFpSqrt:
           values[i->dest->ordinal] =

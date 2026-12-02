@@ -415,6 +415,51 @@ struct PlaytestStepRecord {
   std::string detail;
 };
 
+// Automated objective compatibility tier aligned with IMPLEMENTATION_PLAN.md §7.1.
+enum class CompatibilityTier : std::uint8_t {
+  kNone = 0U,
+  kBooting = 1U,
+  kMenus = 2U,
+  kInGame = 3U,
+};
+
+[[nodiscard]] std::string_view ToString(CompatibilityTier tier) noexcept;
+
+// Compact GPU/swap progress checkpoint captured at each playtest step boundary to pinpoint
+// exact stall timestamps and swap counts with zero runtime overhead.
+struct PlaytestSwapTimelinePoint {
+  std::size_t step_index = 0U;
+  std::string step_label;
+  double elapsed_ms = 0.0;
+  std::uint64_t swaps = 0U;
+  std::uint64_t draws = 0U;
+  std::uint64_t resolves = 0U;
+  std::uint64_t tier_a = 0U;
+  std::uint64_t tier_b = 0U;
+};
+
+// Lightweight snapshot of a registered guest XThread captured immediately before shutdown.
+struct PlaytestActiveThreadInfo {
+  std::uint32_t thread_id = 0U;
+  std::string name;
+  std::string state;
+  std::uint32_t start_address = 0U;
+  std::uint32_t last_pc = 0U;
+};
+
+// Built-in stall & menu-progression diagnostics attached to every PlaytestReport.
+struct PlaytestDiagnostics {
+  CompatibilityTier compatibility_tier = CompatibilityTier::kNone;
+  std::uint64_t hle_calls_total = 0U;
+  std::uint64_t unimplemented_ordinals_hit = 0U;
+  std::uint32_t active_thread_count = 0U;
+  bool stalled = false;
+  std::uint64_t stall_swap = 0U;
+  double stall_since_ms = 0.0;
+  std::vector<PlaytestActiveThreadInfo> active_threads;
+  std::vector<PlaytestSwapTimelinePoint> swap_timeline;
+};
+
 struct PlaytestRunConfig {
   std::filesystem::path output_dir = std::filesystem::path(".local-baselines") / "playtest";
   std::filesystem::path golden_dir;
@@ -495,6 +540,7 @@ struct PlaytestReport {
   std::vector<PlaytestStepRecord> steps;
   std::vector<PlaytestCapturedFrame> frames;
   std::vector<PlaytestIssue> issues;
+  PlaytestDiagnostics diagnostics{};
   std::optional<AbTierComparisonSummary> ab_tier_comparison;
   std::uint32_t error_count = 0U;
   std::uint32_t warning_count = 0U;
@@ -533,6 +579,9 @@ class PlaytestHarness {
       const PlaytestReport& auto_report, const PlaytestReport& tier_a_report,
       const std::filesystem::path& diff_output_dir = {}, std::uint8_t pixel_tolerance = 2U);
 
+  [[nodiscard]] static CompatibilityTier ClassifyCompatibilityTier(
+      const PlaytestReport& report) noexcept;
+
   [[nodiscard]] static std::string SerializeReportJson(const PlaytestReport& report);
   [[nodiscard]] static bool WriteReportJson(const PlaytestReport& report,
                                             const std::filesystem::path& path);
@@ -557,8 +606,11 @@ struct HwGoldenSuiteResult {
   std::string description;
   bool ok = false;
   bool passed = false;
+  bool tier2_aot_parity_checked = false;
+  bool tier2_aot_parity_passed = true;
   bool live_gpu_parity_checked = false;
   bool live_gpu_parity_passed = true;
+  std::uint32_t live_gpu_crc32 = 0U;
   std::uint32_t output_word_count = 0U;
   std::uint32_t expected_crc32 = 0U;
   std::uint32_t computed_crc32 = 0U;

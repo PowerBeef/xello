@@ -49,6 +49,9 @@ struct MacNetworkConfig {
   std::string rest_endpoint;
   std::array<std::uint8_t, 6> mac_address{};
   std::uint32_t local_virtual_ipv4 = 0U;
+  // Real host LAN IPv4 advertised in Bonjour TXT `"lan"` and used for physical UDP transport.
+  // When 0, resolved via getifaddrs() (active non-loopback IPv4, falling back to 127.0.0.1).
+  std::uint32_t host_lan_ipv4 = 0U;
 };
 
 // Native macOS 27 INetworkSystem combining POSIX UDP/TCP sockets, macOS Network.framework Bonjour
@@ -92,6 +95,8 @@ class MacNetworkSystem final : public INetworkSystem {
   std::uint32_t Accept(std::uint32_t sock, SocketAddress* out_addr) override;
   std::int32_t Select(SelectFdSet* readfds, SelectFdSet* writefds, SelectFdSet* exceptfds,
                       std::int64_t timeout_us) override;
+  std::int32_t RegisterSocketEventCallback(std::uint32_t sock, std::uint32_t network_events,
+                                           SocketEventCallback callback) override;
   std::int32_t Recv(std::uint32_t sock, std::span<std::uint8_t> buf, std::int32_t flags) override;
   std::int32_t RecvFrom(std::uint32_t sock, std::span<std::uint8_t> buf, std::int32_t flags,
                         SocketAddress* out_from) override;
@@ -130,10 +135,13 @@ class MacNetworkSystem final : public INetworkSystem {
   [[nodiscard]] std::string RestEndpoint() const override;
   [[nodiscard]] bool IsRestConfigured() const noexcept override;
 
-  // Deterministic in-process System Link loopback peer bus controls.
+  // Deterministic in-process System Link loopback peer bus & explicit LAN peer mapping controls.
   void AttachPeerBus(const std::shared_ptr<SystemLinkLoopbackBus>& bus);
   void DetachPeerBus();
+  void RegisterSystemLinkPeer(const SystemLinkPeer& peer);
+  void UnregisterSystemLinkPeer(std::string_view service_name);
   [[nodiscard]] std::uint16_t system_link_port() const noexcept;
+  [[nodiscard]] std::uint32_t local_host_ipv4() const noexcept;
   [[nodiscard]] bool is_bonjour_active() const noexcept;
 
   // Creates two initialized System Link MacNetworkSystem peers joined on a shared

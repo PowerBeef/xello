@@ -396,7 +396,13 @@ struct AluInstruction {
   }
 
   [[nodiscard]] constexpr bool has_scalar_op() const noexcept {
-    return scalar_opc != AluScalarOpcode::kRetainPrev || scalar_write_mask != 0U;
+    if (scalar_write_mask != 0U) {
+      return true;
+    }
+    const auto raw_opc = static_cast<std::uint8_t>(scalar_opc);
+    return scalar_opc != AluScalarOpcode::kRetainPrev &&
+           scalar_opc != AluScalarOpcode::kReserved41 &&
+           raw_opc <= static_cast<std::uint8_t>(AluScalarOpcode::kRetainPrev);
   }
 
   [[nodiscard]] constexpr bool operator==(const AluInstruction&) const noexcept = default;
@@ -564,7 +570,16 @@ struct FetchInstruction {
          opc == AluScalarOpcode::kSubConst0 || opc == AluScalarOpcode::kSubConst1;
 }
 
+[[nodiscard]] constexpr bool IsAluScalarReserved(AluScalarOpcode opc) noexcept {
+  const auto raw_opc = static_cast<std::uint8_t>(opc);
+  return opc == AluScalarOpcode::kReserved41 ||
+         raw_opc > static_cast<std::uint8_t>(AluScalarOpcode::kRetainPrev);
+}
+
 [[nodiscard]] constexpr std::uint32_t AluVectorOperandCount(AluVectorOpcode opc) noexcept {
+  if (static_cast<std::uint8_t>(opc) > static_cast<std::uint8_t>(AluVectorOpcode::kMovA)) {
+    return 0U;
+  }
   switch (opc) {
     case AluVectorOpcode::kFrac:
     case AluVectorOpcode::kTrunc:
@@ -583,6 +598,9 @@ struct FetchInstruction {
 }
 
 [[nodiscard]] constexpr std::uint32_t AluScalarOperandCount(AluScalarOpcode opc) noexcept {
+  if (IsAluScalarReserved(opc)) {
+    return 0U;
+  }
   switch (opc) {
     case AluScalarOpcode::kPredSetClr:
     case AluScalarOpcode::kRetainPrev:

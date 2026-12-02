@@ -13,6 +13,7 @@ This directory hosts reusable, generic `.playtest.toml` scripts and real-hardwar
 | [title_boot_and_press_start.playtest.toml](templates/title_boot_and_press_start.playtest.toml) | `10,000 ms` | Fast menu-navigation smoke probe (`boot → capture → START → DPAD_DOWN + A → capture`). |
 | [deep_boot_progression.playtest.toml](templates/deep_boot_progression.playtest.toml) | `26,000 ms` | **Deep retail boot probe (`45 / 95 / 145` swaps):** waits for ~45, ~95 (`+50`), and ~145 (`+50`) `VdSwap`s interspersed with `START` & `A` presses, capturing `swap_45`, `swap_95`, and `swap_145` PNGs and checking non-magenta / tile-seam invariants past initial MPQ/package loads and splash transitions. |
 | [extended_bink_and_menu.playtest.toml](templates/extended_bink_and_menu.playtest.toml) | `40,000 ms` | **Extended Bink FMV & 3D menu probe (`45 / 120 / 240 / 400` swaps):** advances past multi-screen legal/trademark sequences into Bink intro FMVs (e.g., *Midnight Club: LA* Rockstar `R★` FMV at `swap_400`) and 3D title menus. |
+| [menu_to_gameplay.playtest.toml](templates/menu_to_gameplay.playtest.toml) | `60,000 ms` | **Interactive Menu-to-Gameplay probe (`45 / 120 / 240 / 320 / 420 / 560` swaps + live analog probe):** drives retail titles from boot splash (`START`), legal/autosave (`A`), title screen (`START`), storage/profile confirm (`A`), and main menu (`A`) into live 3D gameplay (`swap_560` + stick/trigger probe → `early_gameplay` checkpoint auto-matched against `.reference.toml`). |
 | [gameplay_input_sweep.playtest.toml](templates/gameplay_input_sweep.playtest.toml) | `12,000 ms` | Analog stick (`LX/LY`, `RX/RY`), trigger (`LT/RT`), bumper, and face-button sweep with frametime, RSS & AUHAL underrun gates. |
 
 ---
@@ -26,6 +27,14 @@ xello-cli --stage=playtest \
   --playtest-script=tests/playtest/templates/deep_boot_progression.playtest.toml \
   --playtest-ref-spec=tests/playtest/reference_specs/<TITLE_ID>.reference.toml \
   --playtest-out=.local-baselines/playtest/deep_probe \
+  --playtest-capture-gputrace-on-error
+
+# 1b. Interactive menu-to-gameplay progression probe (45 / 120 / 240 / 320 / 420 / 560 swaps + stick/trigger probe)
+xello-cli --stage=playtest \
+  --title="./games/<TITLE_ISO_OR_DIR>" \
+  --playtest-script=tests/playtest/templates/menu_to_gameplay.playtest.toml \
+  --playtest-ref-spec=tests/playtest/reference_specs/<TITLE_ID>.reference.toml \
+  --playtest-out=.local-baselines/playtest/menu_to_gameplay \
   --playtest-capture-gputrace-on-error
 
 # 2. Automated 10s Tier-A vs. Auto eDRAM A/B bisect (isolates ROV/clear vs. upstream CPU/UCODE bugs)
@@ -89,9 +98,25 @@ Supported Xbox 360 buttons: `A`, `B`, `X`, `Y`, `START`, `BACK`, `GUIDE`, `DPAD_
 
 ---
 
+## Built-In Stall & Menu-Progression Diagnostics (`playtest_report.json`)
+
+Every `playtest_report.json` includes a zero-runtime-overhead `"diagnostics"` object collected at step boundaries and immediately before guest shutdown so menu/loading stalls can be triaged without re-running under heavy tracing:
+
+| Field | Type | Description |
+| :--- | :---: | :--- |
+| `compatibility_tier` | string | Automated objective classification aligned with [IMPLEMENTATION_PLAN.md §7.1](../../IMPLEMENTATION_PLAN.md#71-compatibility-tier-rubric--master-phase-ii-sprint-sequence): `"none"`, `"booting"`, `"menus"`, or `"in_game"` (based on 0 faults, 0 unimplemented ordinals, non-black swaps, accepted input steps with visual transitions, stall absence, and 3D GPU shader/draw complexity). |
+| `hle_calls_total` | uint64 | Total HLE kernel/XAM ordinal dispatches executed during the run. |
+| `unimplemented_ordinals_hit` | uint64 | Cumulative calls to unimplemented kernel/XAM ordinals across the run (`unimplemented_ordinals[]` lists top hits as `{library, ordinal, name, calls}`). |
+| `active_thread_count` | uint32 | Number of live/registered guest `XThread`s immediately before harness shutdown. |
+| `stalled` / `stall_swap` / `stall_since_ms` | bool / uint64 / float | Flags runs that stopped advancing both `swaps` and `draws` for `>= 3000 ms` prior to shutdown (excluding clean `title_terminated` exits), recording the exact swap count and timestamp where progress ceased. |
+| `active_threads` | array | Pre-shutdown guest thread snapshot (`{thread_id, name, state, start_address, last_pc}`) pinpointing where stalled threads were executing or blocked. |
+| `swap_timeline` | array | Step-boundary GPU progress checkpoints (`{step_index, step_label, elapsed_ms, swaps, draws, resolves, tier_a, tier_b}`) revealing exact stall boundaries across multi-stage menu progressions. |
+
+---
+
 ## Automated Visual Diagnostics & Triage Workflow
 
-1. **Probe Deep Boot (`45 / 95 / 145` Swaps) & Extended Bink/Menus (`45 / 120 / 240 / 400`):** Run `xello-cli --stage=playtest` with [deep_boot_progression.playtest.toml](templates/deep_boot_progression.playtest.toml), [extended_bink_and_menu.playtest.toml](templates/extended_bink_and_menu.playtest.toml), or `--playtest-swap-checkpoints=45,95,145,240,400`. Short 2-swap probes miss post-load logos, PIRS relaunches, and Bink intro movies.
+1. **Probe Deep Boot (`45 / 95 / 145`), Extended Bink/Menus (`45 / 120 / 240 / 400`), & Menu-to-Gameplay (`45 / 120 / 240 / 320 / 420 / 560`):** Run `xello-cli --stage=playtest` with [deep_boot_progression.playtest.toml](templates/deep_boot_progression.playtest.toml), [extended_bink_and_menu.playtest.toml](templates/extended_bink_and_menu.playtest.toml), [menu_to_gameplay.playtest.toml](templates/menu_to_gameplay.playtest.toml), or `--playtest-swap-checkpoints=45,95,145,240,400`. Short 2-swap probes miss post-load logos, PIRS relaunches, Bink intro movies, and interactive storage/menu transitions.
 2. **Inspect Per-Channel RGBA, Black-Floor Pedestal & Gamma/sRGB Fidelity:** Every captured frame in `playtest_report.json` records `r_mean`/`g_mean`/`b_mean`/`a_mean`, `r_max`/`g_max`/`b_max`/`a_max`, and `unique_colors_5bit`. Check both `[warning/dead_color_channel]` (catches `SQ_TEX_3` `[12:1]` swizzle / `RB_COLOR_MASK` / `vupkd3d128` defects) AND dark-scene RGB minima/midtone luminance (catches lifted PWL `RGB(3,3,3)` pedestals `SHOT-01` or linear-in-sRGB ~3× crushed logos `SHOT-02`!).
 3. **Visually Inspect Captured PNGs Directly:** Always view `<playtest-out>/frames/frame_NNNNNN_swap_*.png` directly (e.g. via `read_file` or macOS Preview) alongside numeric metrics—never trust `non_black_ratio` alone without visual confirmation.
 4. **Verify Offline Clean-Room Hardware Micro-ROMs First (`--verify-golden`):** Before debugging retail visual regressions, run `xello-cli --headless --verify-golden` (`7/7` BSD-3-Clause hardware fixtures in [tests/hw_fixtures/README.md](../hw_fixtures/README.md), `< 15 ms` on Profile) to rule out VMX128, LL/SC, eDRAM, UCODE, or XMA2 regressions instantly.

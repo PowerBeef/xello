@@ -57,7 +57,7 @@ void WriteGuestDeviceData(memory::Memory& memory, std::uint32_t dst_addr,
   raw.device_type = info.device_type;
   raw.total_bytes = info.total_bytes;
   raw.free_bytes = info.free_bytes;
-  (void)detail::EncodeUtf16BeBuffer(raw.friendly_name, content_max_display_name_chars,
+  (void)detail::EncodeUtf16BeBuffer(raw.friendly_name, content_max_friendly_name_chars,
                                     info.friendly_name);
   memory.CopyToGuest(dst_addr, &raw, sizeof(raw));
 }
@@ -169,6 +169,12 @@ void HandleContentCreateCommon(KernelState& ks, cpu::ppc::PPCContext& ctx, std::
                                std::uint32_t license_mask_ptr, std::uint32_t overlapped_ptr) {
   const auto finish = [&](std::uint32_t err, std::uint32_t disp_out) {
     if (overlapped_ptr != 0U) {
+      if (ks.memory() == nullptr ||
+          !detail::IsGuestRangeAccessible(*ks.memory(), overlapped_ptr, sizeof(GuestXamOverlapped),
+                                          /*require_write=*/true)) {
+        ReturnU32(ctx, x_error_invalid_parameter);
+        return;
+      }
       const std::uint32_t ext_err = (err == x_error_success) ? 0U : err;
       CompleteOverlapped(ks, overlapped_ptr, err, ext_err,
                          (err == x_error_success) ? disp_out : 0U);
@@ -179,7 +185,9 @@ void HandleContentCreateCommon(KernelState& ks, cpu::ppc::PPCContext& ctx, std::
   };
 
   if (root_name_ptr == 0U || content_data_ptr == 0U || ks.memory() == nullptr ||
-      !ks.memory()->IsInitialized()) {
+      !ks.memory()->IsInitialized() ||
+      !detail::IsGuestRangeAccessible(*ks.memory(), content_data_ptr, sizeof(GuestXContentData),
+                                      /*require_write=*/false)) {
     finish(x_error_invalid_parameter, 0U);
     return;
   }
@@ -193,11 +201,21 @@ void HandleContentCreateCommon(KernelState& ks, cpu::ppc::PPCContext& ctx, std::
   const std::uint32_t err = xam.content_manager().CreateContent(
       user_index, user_xuid, ks.title_id(), root_name, info, flags, &disposition);
 
+  XELLO_LOG_DEBUG(base::LogCategory::kKernel,
+                  "XamContentCreate(user={}, root='{}', file='{}', dev={}, type=0x{:X}, "
+                  "flags=0x{:X}, ov=0x{:08X}) -> err=0x{:X} disp={}",
+                  user_index, root_name, info.file_name, info.device_id, info.content_type, flags,
+                  overlapped_ptr, err, disposition);
+
   if (err == x_error_success) {
-    if (disposition_ptr != 0U) {
+    if (disposition_ptr != 0U &&
+        detail::IsGuestRangeAccessible(*ks.memory(), disposition_ptr, sizeof(std::uint32_t),
+                                       /*require_write=*/true)) {
       ks.memory()->Write<std::uint32_t>(disposition_ptr, disposition);
     }
-    if (license_mask_ptr != 0U) {
+    if (license_mask_ptr != 0U &&
+        detail::IsGuestRangeAccessible(*ks.memory(), license_mask_ptr, sizeof(std::uint32_t),
+                                       /*require_write=*/true)) {
       ks.memory()->Write<std::uint32_t>(license_mask_ptr, xam.content_manager().license_mask());
     }
   }
@@ -259,17 +277,28 @@ void XamGetPrivateEnumStructureFromHandle_Shim(KernelState& ks, cpu::ppc::PPCCon
 void XamEnumerate_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t handle = ArgU32(ctx, 0U);
   const std::uint32_t flags = ArgU32(ctx, 1U);
-  (void)flags;
-  const std::uint32_t buffer_ptr = ArgGuestAddr(ctx, 2U);
-  const std::uint32_t buffer_size = ArgU32(ctx, 3U);
+  std::uint32_t buffer_ptr = ArgGuestAddr(ctx, 2U);
+  std::uint32_t buffer_size = ArgU32(ctx, 3U);
   const std::uint32_t items_returned_ptr = ArgGuestAddr(ctx, 4U);
   const std::uint32_t overlapped_ptr = ArgGuestAddr(ctx, 5U);
 
   const auto finish = [&](std::uint32_t err, std::uint32_t items_written) {
-    if (items_returned_ptr != 0U && ks.memory() != nullptr && ks.memory()->IsInitialized()) {
+    XELLO_LOG_DEBUG(base::LogCategory::kKernel,
+                    "XamEnumerate(h=0x{:08X}, flags=0x{:X}, buf=0x{:08X}, sz={}, ov=0x{:08X}) -> "
+                    "err=0x{:X} items={}",
+                    handle, flags, buffer_ptr, buffer_size, overlapped_ptr, err, items_written);
+    if (items_returned_ptr != 0U && ks.memory() != nullptr &&
+        detail::IsGuestRangeAccessible(*ks.memory(), items_returned_ptr, sizeof(std::uint32_t),
+                                       /*require_write=*/true)) {
       ks.memory()->Write<std::uint32_t>(items_returned_ptr, items_written);
     }
     if (overlapped_ptr != 0U) {
+      if (ks.memory() == nullptr ||
+          !detail::IsGuestRangeAccessible(*ks.memory(), overlapped_ptr, sizeof(GuestXamOverlapped),
+                                          /*require_write=*/true)) {
+        ReturnU32(ctx, x_error_invalid_parameter);
+        return;
+      }
       CompleteOverlapped(ks, overlapped_ptr, err, (err == x_error_success) ? 0U : err,
                          items_written);
       ReturnU32(ctx, x_error_io_pending);
@@ -287,6 +316,24 @@ void XamEnumerate_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   auto* enumerator = dynamic_cast<detail::XEnumerator*>(obj.Get());
   if (enumerator == nullptr) {
     finish(x_error_invalid_handle, 0U);
+    return;
+  }
+
+  // Private buffer fallback when guest passes buffer_ptr == 0 on an enumerator with private
+  // storage.
+  if (buffer_ptr == 0U) {
+    const std::uint32_t private_buf = enumerator->EnsurePrivateBuffer();
+    if (private_buf != 0U) {
+      buffer_ptr = private_buf;
+      if (buffer_size == 0U) {
+        buffer_size = enumerator->extra_size();
+      }
+    }
+  }
+  if (buffer_ptr != 0U && buffer_size > 0U &&
+      !detail::IsGuestRangeAccessible(*ks.memory(), buffer_ptr, buffer_size,
+                                      /*require_write=*/true)) {
+    finish(x_error_invalid_parameter, 0U);
     return;
   }
 
@@ -319,12 +366,21 @@ void XamContentClose_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t overlapped_ptr = ArgGuestAddr(ctx, 1U);
 
   std::uint32_t err = x_error_invalid_parameter;
+  std::string root_name;
   if (root_name_ptr != 0U && ks.memory() != nullptr && ks.memory()->IsInitialized()) {
-    const std::string root_name = ReadGuestString(*ks.memory(), root_name_ptr, 128U);
+    root_name = ReadGuestString(*ks.memory(), root_name_ptr, 128U);
     err = GetXamState(ks).content_manager().CloseContent(root_name);
   }
+  XELLO_LOG_DEBUG(base::LogCategory::kKernel, "XamContentClose(root='{}', ov=0x{:08X}) -> 0x{:X}",
+                  root_name, overlapped_ptr, err);
   if (overlapped_ptr != 0U) {
-    CompleteOverlapped(ks, overlapped_ptr, err, err, 0U);
+    if (ks.memory() == nullptr ||
+        !detail::IsGuestRangeAccessible(*ks.memory(), overlapped_ptr, sizeof(GuestXamOverlapped),
+                                        /*require_write=*/true)) {
+      ReturnU32(ctx, x_error_invalid_parameter);
+      return;
+    }
+    CompleteOverlapped(ks, overlapped_ptr, err, (err == x_error_success) ? 0U : err, 0U);
     ReturnU32(ctx, x_error_io_pending);
     return;
   }
@@ -338,13 +394,21 @@ void XamContentDelete_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t overlapped_ptr = ArgGuestAddr(ctx, 2U);
 
   std::uint32_t err = x_error_invalid_parameter;
-  if (content_data_ptr != 0U && ks.memory() != nullptr && ks.memory()->IsInitialized()) {
+  if (content_data_ptr != 0U && ks.memory() != nullptr &&
+      detail::IsGuestRangeAccessible(*ks.memory(), content_data_ptr, sizeof(GuestXContentData),
+                                     /*require_write=*/false)) {
     const ContentPackageInfo info = ReadGuestContentData(*ks.memory(), content_data_ptr);
     const std::uint64_t xuid = ResolveUserXuid(ks, user_index);
     err = GetXamState(ks).content_manager().DeleteContent(xuid, ks.title_id(), info);
   }
   if (overlapped_ptr != 0U) {
-    CompleteOverlapped(ks, overlapped_ptr, err, err, 0U);
+    if (ks.memory() == nullptr ||
+        !detail::IsGuestRangeAccessible(*ks.memory(), overlapped_ptr, sizeof(GuestXamOverlapped),
+                                        /*require_write=*/true)) {
+      ReturnU32(ctx, x_error_invalid_parameter);
+      return;
+    }
+    CompleteOverlapped(ks, overlapped_ptr, err, (err == x_error_success) ? 0U : err, 0U);
     ReturnU32(ctx, x_error_io_pending);
     return;
   }
@@ -385,6 +449,10 @@ void XamContentCreateEnumerator_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx)
         out_buf_size_ptr, max_items * static_cast<std::uint32_t>(sizeof(GuestXContentData)));
   }
   ks.memory()->Write<std::uint32_t>(out_handle_ptr, handle);
+  XELLO_LOG_DEBUG(base::LogCategory::kKernel,
+                  "XamContentCreateEnumerator(user={}, dev={}, type=0x{:X}, flags=0x{:X}, max={}) "
+                  "-> handle=0x{:08X}",
+                  user_index, device_id, content_type, content_flags, max_items, handle);
   ReturnU32(ctx, x_error_success);
 }
 
@@ -426,7 +494,9 @@ void XamContentGetDeviceData_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t device_id = ArgU32(ctx, 0U);
   const std::uint32_t out_ptr = ArgGuestAddr(ctx, 1U);
 
-  if (out_ptr == 0U || ks.memory() == nullptr || !ks.memory()->IsInitialized()) {
+  if (out_ptr == 0U || ks.memory() == nullptr ||
+      !detail::IsGuestRangeAccessible(*ks.memory(), out_ptr, sizeof(GuestXDeviceData),
+                                      /*require_write=*/true)) {
     ReturnU32(ctx, x_error_invalid_parameter);
     return;
   }
@@ -436,6 +506,9 @@ void XamContentGetDeviceData_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     return;
   }
   WriteGuestDeviceData(*ks.memory(), out_ptr, *info);
+  XELLO_LOG_DEBUG(base::LogCategory::kKernel,
+                  "XamContentGetDeviceData(dev={}, out=0x{:08X}) -> OK (free={} B)", device_id,
+                  out_ptr, info->free_bytes);
   ReturnU32(ctx, x_error_success);
 }
 
@@ -561,7 +634,13 @@ void XamContentGetCreator_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     }
   }
   if (overlapped_ptr != 0U) {
-    CompleteOverlapped(ks, overlapped_ptr, err, err, 0U);
+    if (ks.memory() == nullptr ||
+        !detail::IsGuestRangeAccessible(*ks.memory(), overlapped_ptr, sizeof(GuestXamOverlapped),
+                                        /*require_write=*/true)) {
+      ReturnU32(ctx, x_error_invalid_parameter);
+      return;
+    }
+    CompleteOverlapped(ks, overlapped_ptr, err, (err == x_error_success) ? 0U : err, 0U);
     ReturnU32(ctx, x_error_io_pending);
     return;
   }
@@ -575,8 +654,17 @@ void XamContentGetDeviceState_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 
   const bool connected = GetXamState(ks).content_manager().GetDeviceInfo(device_id).has_value();
   const std::uint32_t err = connected ? x_error_success : x_error_device_not_connected;
+  XELLO_LOG_DEBUG(base::LogCategory::kKernel,
+                  "XamContentGetDeviceState(dev={}, ov=0x{:08X}) -> 0x{:X}", device_id,
+                  overlapped_ptr, err);
   if (overlapped_ptr != 0U) {
-    CompleteOverlapped(ks, overlapped_ptr, err, err, 0U);
+    if (ks.memory() == nullptr ||
+        !detail::IsGuestRangeAccessible(*ks.memory(), overlapped_ptr, sizeof(GuestXamOverlapped),
+                                        /*require_write=*/true)) {
+      ReturnU32(ctx, x_error_invalid_parameter);
+      return;
+    }
+    CompleteOverlapped(ks, overlapped_ptr, err, (err == x_error_success) ? 0U : err, 0U);
     ReturnU32(ctx, x_error_io_pending);
     return;
   }
@@ -588,8 +676,12 @@ void XamContentGetLicenseMask_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t out_mask_ptr = ArgGuestAddr(ctx, 0U);
   const std::uint32_t overlapped_ptr = ArgGuestAddr(ctx, 1U);
 
-  if (out_mask_ptr == 0U || ks.memory() == nullptr || !ks.memory()->IsInitialized()) {
-    if (overlapped_ptr != 0U) {
+  if (out_mask_ptr == 0U || ks.memory() == nullptr ||
+      !detail::IsGuestRangeAccessible(*ks.memory(), out_mask_ptr, sizeof(std::uint32_t),
+                                      /*require_write=*/true)) {
+    if (overlapped_ptr != 0U && ks.memory() != nullptr &&
+        detail::IsGuestRangeAccessible(*ks.memory(), overlapped_ptr, sizeof(GuestXamOverlapped),
+                                       /*require_write=*/true)) {
       CompleteOverlapped(ks, overlapped_ptr, x_error_invalid_parameter, x_error_invalid_parameter);
       ReturnU32(ctx, x_error_io_pending);
     } else {
@@ -600,7 +692,12 @@ void XamContentGetLicenseMask_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 
   ks.memory()->Write<std::uint32_t>(out_mask_ptr, GetXamState(ks).content_manager().license_mask());
   if (overlapped_ptr != 0U) {
-    CompleteOverlapped(ks, overlapped_ptr, x_error_success, x_error_success, 0U);
+    if (!detail::IsGuestRangeAccessible(*ks.memory(), overlapped_ptr, sizeof(GuestXamOverlapped),
+                                        /*require_write=*/true)) {
+      ReturnU32(ctx, x_error_invalid_parameter);
+      return;
+    }
+    CompleteOverlapped(ks, overlapped_ptr, x_error_success, 0U, 0U);
     ReturnU32(ctx, x_error_io_pending);
     return;
   }
@@ -613,12 +710,21 @@ void XamContentFlush_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t overlapped_ptr = ArgGuestAddr(ctx, 1U);
 
   std::uint32_t err = x_error_invalid_parameter;
+  std::string root_name;
   if (root_name_ptr != 0U && ks.memory() != nullptr && ks.memory()->IsInitialized()) {
-    const std::string root_name = ReadGuestString(*ks.memory(), root_name_ptr, 128U);
+    root_name = ReadGuestString(*ks.memory(), root_name_ptr, 128U);
     err = GetXamState(ks).content_manager().FlushContent(root_name);
   }
+  XELLO_LOG_DEBUG(base::LogCategory::kKernel, "XamContentFlush(root='{}', ov=0x{:08X}) -> 0x{:X}",
+                  root_name, overlapped_ptr, err);
   if (overlapped_ptr != 0U) {
-    CompleteOverlapped(ks, overlapped_ptr, err, err, 0U);
+    if (ks.memory() == nullptr ||
+        !detail::IsGuestRangeAccessible(*ks.memory(), overlapped_ptr, sizeof(GuestXamOverlapped),
+                                        /*require_write=*/true)) {
+      ReturnU32(ctx, x_error_invalid_parameter);
+      return;
+    }
+    CompleteOverlapped(ks, overlapped_ptr, err, (err == x_error_success) ? 0U : err, 0U);
     ReturnU32(ctx, x_error_io_pending);
     return;
   }

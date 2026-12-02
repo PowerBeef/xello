@@ -127,6 +127,7 @@ struct EdramColorResolveRequest {
   bool dst_pwl_gamma = false;
   bool signed_dest = false;
   bool edram_expand_32 = false;
+  bool integer_dest = false;
   bool clear_edram_after_resolve = false;
   std::uint8_t clear_write_mask = 0xFU;
   std::array<float, 4U> clear_color = {0.0F, 0.0F, 0.0F, 0.0F};

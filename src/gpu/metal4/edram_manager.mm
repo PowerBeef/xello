@@ -2682,9 +2682,12 @@ EdramColorResolveRequest EdramManager::BuildColorResolveRequest(const ResolveInf
   req.dest_swap_rb = info.copy_dest_info.copy_dest_swap();
   req.src_pwl_gamma = (req.src_rt_format == ColorRenderTargetFormat::k_8_8_8_8_GAMMA);
   req.dst_pwl_gamma = (req.dest_format == ColorFormat::k_8_8_8_8_GAMMA);
-  req.signed_dest = (info.copy_dest_info.copy_dest_number() == 1U);
-  req.edram_expand_32 = (req.src_rt_format == ColorRenderTargetFormat::k_16_16 ||
-                         req.src_rt_format == ColorRenderTargetFormat::k_16_16_16_16);
+  const std::uint32_t dest_num = info.copy_dest_info.copy_dest_number();
+  req.signed_dest = (dest_num == 1U || dest_num == 3U);
+  req.integer_dest = (dest_num == 2U || dest_num == 3U);
+  req.edram_expand_32 = (req.dest_format == ColorFormat::k_16_EXPAND ||
+                         req.dest_format == ColorFormat::k_16_16_EXPAND ||
+                         req.dest_format == ColorFormat::k_16_16_16_16_EXPAND);
   req.clear_edram_after_resolve = info.copy_control.color_clear_enable();
   const std::uint32_t clear_mask = info.copy_control.clear_mask();
   req.clear_write_mask = (clear_mask != 0U) ? static_cast<std::uint8_t>(clear_mask) : 0xFU;
@@ -2841,7 +2844,8 @@ bool DispatchEdramTileColorResolve(EdramManager& mgr, id<MTL4RenderCommandEncode
       (request.dst_pwl_gamma ? shaders::k_edram_resolve_flag_dst_pwl_gamma : 0U) |
       (request.clear_edram_after_resolve ? shaders::k_edram_resolve_flag_clear_edram : 0U) |
       (request.signed_dest ? shaders::k_edram_resolve_flag_signed_dest : 0U) |
-      (request.edram_expand_32 ? shaders::k_edram_resolve_flag_edram_expand_32 : 0U);
+      (request.edram_expand_32 ? shaders::k_edram_resolve_flag_edram_expand_32 : 0U) |
+      (request.integer_dest ? shaders::k_edram_resolve_flag_integer_dest : 0U);
   params.src_rt_format = static_cast<std::uint32_t>(request.src_rt_format);
   params.clear_write_mask = request.clear_write_mask & 0xFU;
   params.reserved = 0U;

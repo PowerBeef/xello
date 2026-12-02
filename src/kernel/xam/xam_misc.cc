@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -339,6 +340,9 @@ void XNotifyGetNext_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   if (out_param_ptr != 0U) {
     ks.memory()->Write<std::uint32_t>(out_param_ptr, param);
   }
+  XELLO_LOG_DEBUG(base::LogCategory::kKernel,
+                  "XNotifyGetNext(h=0x{:08X}, match=0x{:08X}) -> id=0x{:08X} param=0x{:08X}",
+                  handle, match_id, id, param);
   ReturnBool(ctx, true);
 }
 
@@ -364,6 +368,8 @@ struct XamState::AsyncUiHub {
   };
 
   std::mutex mutex;
+  std::condition_variable completed_cv;
+  std::uint64_t completion_epoch = 0U;
   KernelState* kernel_state = nullptr;
   std::uint64_t next_id = 1U;
   bool shut_down = false;
@@ -378,42 +384,22 @@ constexpr std::uint32_t default_async_ui_delay_ms = 24U;  // ~1.5-2 VBlanks at 6
   return (handle >= x_current_thread_handle) ? handle : (handle & ~1U);
 }
 
-[[nodiscard]] bool IsGuestRangeAccessible(const memory::Memory& memory, std::uint32_t guest_addr,
-                                          std::size_t byte_size, bool require_write) noexcept {
-  if (!memory.IsInitialized() || guest_addr == 0U || byte_size == 0U) {
-    return false;
-  }
-  const std::uint64_t end =
-      static_cast<std::uint64_t>(guest_addr) + static_cast<std::uint64_t>(byte_size);
-  if (end > 0x100000000ULL) {
-    return false;
-  }
-  constexpr std::uint64_t guest_page_size = 0x1000ULL;
-  constexpr std::uint64_t guest_page_mask = ~(guest_page_size - 1ULL);
-  const std::uint64_t first_page = static_cast<std::uint64_t>(guest_addr) & guest_page_mask;
-  const std::uint64_t last_page = (end - 1ULL) & guest_page_mask;
-  const auto& spt = memory.shadow_page_table();
-  for (std::uint64_t page = first_page; page <= last_page; page += guest_page_size) {
-    const auto entry = spt.LoadAddress(static_cast<std::uint32_t>(page));
-    if (!entry.IsReadable()) {
-      return false;
-    }
-    if (require_write && !entry.IsWritable()) {
-      return false;
-    }
-  }
-  return true;
-}
-
 void EmitUiResultNotifications(KernelState& ks, XamState& xam, UiDialogKind kind,
                                const UiDialogResponse& resp) {
   if (resp.result_code != x_error_success) {
     return;
   }
   if (kind == UiDialogKind::kSignin) {
-    const std::uint32_t signed_in_mask = xam.profile_manager().GetSignedInMask();
-    if (xam.ShouldBroadcastSigninChanged(signed_in_mask)) {
-      (void)ks.BroadcastNotification(x_notify_sys_signin_changed, signed_in_mask);
+    if (!xam.HasCustomUiCallback() && xam.profile_manager().GetSignedInMask() == 0U) {
+      (void)xam.profile_manager().SignIn(0U, ProfileManager::MakeDefaultProfile(0U));
+      // ProfileManager::SignIn already broadcast XN_SYS_SIGNINCHANGED; record the mask so
+      // we do not emit a duplicate notification in the same completion.
+      (void)xam.ShouldBroadcastSigninChanged(xam.profile_manager().GetSignedInMask());
+    } else {
+      const std::uint32_t signed_in_mask = xam.profile_manager().GetSignedInMask();
+      if (xam.ShouldBroadcastSigninChanged(signed_in_mask)) {
+        (void)ks.BroadcastNotification(x_notify_sys_signin_changed, signed_in_mask);
+      }
     }
   } else if (kind == UiDialogKind::kDeviceSelector) {
     if (xam.ShouldBroadcastStorageChanged(resp.selected_device_id)) {
@@ -436,11 +422,18 @@ void ExecuteSystemUiDialog(
 
   if (overlapped_ptr != 0U &&
       (ks.memory() == nullptr ||
-       !IsGuestRangeAccessible(*ks.memory(), overlapped_ptr, sizeof(GuestXamOverlapped),
-                               /*require_write=*/true))) {
+       !detail::IsGuestRangeAccessible(*ks.memory(), overlapped_ptr, sizeof(GuestXamOverlapped),
+                                       /*require_write=*/true))) {
     ReturnU32(ctx, x_error_invalid_parameter);
     return;
   }
+
+  XELLO_LOG_DEBUG(base::LogCategory::kKernel,
+                  "ExecuteSystemUiDialog(kind={}, user={}, flags=0x{:X}, ov=0x{:08X}, defer={}) "
+                  "-> res=0x{:X} dev={} btn={}",
+                  static_cast<std::uint32_t>(dialog_kind), req.user_index, req.flags,
+                  overlapped_ptr, defer_ui, result_code, resp.selected_device_id,
+                  resp.selected_button);
 
   (void)ks.BroadcastNotification(x_notify_sys_ui, 1U);
 
@@ -518,8 +511,8 @@ void XamShowSigninUIEx_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t candidate_ov = ArgGuestAddr(ctx, 5U);
   const std::uint32_t overlapped_ptr =
       (candidate_ov != 0U && ks.memory() != nullptr &&
-       IsGuestRangeAccessible(*ks.memory(), candidate_ov, sizeof(GuestXamOverlapped),
-                              /*require_write=*/true))
+       detail::IsGuestRangeAccessible(*ks.memory(), candidate_ov, sizeof(GuestXamOverlapped),
+                                      /*require_write=*/true))
           ? candidate_ov
           : 0U;
 
@@ -530,8 +523,8 @@ void XamShowSigninUIEx_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
       ks, ctx, req, overlapped_ptr,
       [panes_ptr, pane_count](KernelState& live_ks, const UiDialogResponse& resp) {
         if (resp.result_code == x_error_success && panes_ptr != 0U && live_ks.memory() != nullptr &&
-            IsGuestRangeAccessible(*live_ks.memory(), panes_ptr, sizeof(std::uint32_t),
-                                   /*require_write=*/true)) {
+            detail::IsGuestRangeAccessible(*live_ks.memory(), panes_ptr, sizeof(std::uint32_t),
+                                           /*require_write=*/true)) {
           live_ks.memory()->Write<std::uint32_t>(panes_ptr, std::max(1U, pane_count));
         }
       });
@@ -550,20 +543,27 @@ void XamShowKeyboardUI_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t result_chars = ArgU32(ctx, 6U);
   const std::uint32_t overlapped_ptr = ArgGuestAddr(ctx, 7U);
 
+  if (result_buf_ptr == 0U || result_chars == 0U || ks.memory() == nullptr ||
+      !detail::IsGuestRangeAccessible(
+          *ks.memory(), result_buf_ptr,
+          static_cast<std::size_t>(result_chars) * sizeof(std::uint16_t),
+          /*require_write=*/true)) {
+    ReturnU32(ctx, x_error_invalid_parameter);
+    return;
+  }
+
   UiDialogRequest req{};
   req.kind = UiDialogKind::kKeyboard;
   req.user_index = user_index;
   req.flags = flags;
-  if (ks.memory() != nullptr && ks.memory()->IsInitialized()) {
-    if (default_text_ptr != 0U) {
-      req.default_input = detail::ReadGuestUtf16BeString(*ks.memory(), default_text_ptr, 512U);
-    }
-    if (title_ptr != 0U) {
-      req.title = detail::ReadGuestUtf16BeString(*ks.memory(), title_ptr, 256U);
-    }
-    if (desc_ptr != 0U) {
-      req.text = detail::ReadGuestUtf16BeString(*ks.memory(), desc_ptr, 512U);
-    }
+  if (default_text_ptr != 0U) {
+    req.default_input = detail::ReadGuestUtf16BeString(*ks.memory(), default_text_ptr, 512U);
+  }
+  if (title_ptr != 0U) {
+    req.title = detail::ReadGuestUtf16BeString(*ks.memory(), title_ptr, 256U);
+  }
+  if (desc_ptr != 0U) {
+    req.text = detail::ReadGuestUtf16BeString(*ks.memory(), desc_ptr, 512U);
   }
 
   ExecuteSystemUiDialog(
@@ -585,8 +585,8 @@ void XamShowAchievementsUI_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   ExecuteSystemUiDialog(ks, ctx, req, /*overlapped_ptr=*/0U);
 }
 
-// Ordinal 0x02CA (714) & 0x02DC (732): XamShowMessageBoxUI / XamShowMessageBoxUIEx
-void XamShowMessageBoxUI_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+void HandleShowMessageBoxUiCommon(KernelState& ks, cpu::ppc::PPCContext& ctx,
+                                  std::uint32_t result_ptr, std::uint32_t overlapped_ptr) {
   const std::uint32_t user_index = ArgU32(ctx, 0U);
   const std::uint32_t title_ptr = ArgGuestAddr(ctx, 1U);
   const std::uint32_t text_ptr = ArgGuestAddr(ctx, 2U);
@@ -594,9 +594,6 @@ void XamShowMessageBoxUI_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t buttons_ptr = ArgGuestAddr(ctx, 4U);
   const std::uint32_t focus_button = ArgU32(ctx, 5U);
   const std::uint32_t flags = ArgU32(ctx, 6U);
-  const std::uint32_t result_ptr = ArgGuestAddr(ctx, 7U);
-  const std::uint32_t overlapped_ptr =
-      (ks.memory() != nullptr) ? ArgU32(*ks.memory(), ctx, 8U) : ArgGuestAddr(ctx, 8U);
 
   UiDialogRequest req{};
   req.kind = UiDialogKind::kMessageBox;
@@ -610,7 +607,10 @@ void XamShowMessageBoxUI_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     if (text_ptr != 0U) {
       req.text = detail::ReadGuestUtf16BeString(*ks.memory(), text_ptr, 1024U);
     }
-    if (buttons_ptr != 0U) {
+    if (buttons_ptr != 0U &&
+        detail::IsGuestRangeAccessible(*ks.memory(), buttons_ptr,
+                                       static_cast<std::size_t>(button_count) * 4U,
+                                       /*require_write=*/false)) {
       for (std::uint32_t i = 0U; i < button_count; ++i) {
         const auto btn_str_ptr = ks.memory()->Read<std::uint32_t>(buttons_ptr + (i * 4U));
         req.buttons.push_back(detail::ReadGuestUtf16BeString(*ks.memory(), btn_str_ptr, 128U));
@@ -618,41 +618,80 @@ void XamShowMessageBoxUI_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     }
   }
 
-  ExecuteSystemUiDialog(
-      ks, ctx, req, overlapped_ptr,
-      [result_ptr](KernelState& live_ks, const UiDialogResponse& resp) {
-        if (result_ptr != 0U && live_ks.memory() != nullptr &&
-            IsGuestRangeAccessible(*live_ks.memory(), result_ptr, sizeof(GuestMessageBoxResult),
-                                   /*require_write=*/true)) {
-          GuestMessageBoxResult res{};
-          res.button_pressed = resp.selected_button;
-          live_ks.memory()->CopyToGuest(result_ptr, &res, sizeof(res));
-        }
-      });
+  ExecuteSystemUiDialog(ks, ctx, req, overlapped_ptr,
+                        [result_ptr](KernelState& live_ks, const UiDialogResponse& resp) {
+                          if (result_ptr != 0U && live_ks.memory() != nullptr &&
+                              detail::IsGuestRangeAccessible(*live_ks.memory(), result_ptr,
+                                                             sizeof(GuestMessageBoxResult),
+                                                             /*require_write=*/true)) {
+                            GuestMessageBoxResult res{};
+                            res.button_pressed = resp.selected_button;
+                            live_ks.memory()->CopyToGuest(result_ptr, &res, sizeof(res));
+                          }
+                        });
+}
+
+// Ordinal 0x02CA (714): XamShowMessageBoxUI(user_index, title_ptr, text_ptr, button_count,
+//                                           buttons_ptr, focus_button, flags, result_ptr,
+//                                           overlapped_ptr)
+void XamShowMessageBoxUI_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t result_ptr = ArgGuestAddr(ctx, 7U);
+  const std::uint32_t overlapped_ptr =
+      (ks.memory() != nullptr) ? ArgU32(*ks.memory(), ctx, 8U) : ArgGuestAddr(ctx, 8U);
+  HandleShowMessageBoxUiCommon(ks, ctx, result_ptr, overlapped_ptr);
+}
+
+// Ordinal 0x02DC (732): XamShowMessageBoxUIEx(user_index, title_ptr, text_ptr, button_count,
+//                                             buttons_ptr, focus_button, flags, unk_arg,
+//                                             result_ptr, overlapped_ptr)
+// Retail 10-arg ABI verified in Forza 4 (0x8275F758) & Diablo III (0x823B1818):
+// arg 7 (r10) is an extra Ex parameter, arg 8 (SP+0x54) is result_ptr, arg 9 (SP+0x5C) is
+// overlapped_ptr.
+void XamShowMessageBoxUIEx_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t result_ptr =
+      (ks.memory() != nullptr) ? ArgU32(*ks.memory(), ctx, 8U) : ArgGuestAddr(ctx, 8U);
+  const std::uint32_t overlapped_ptr =
+      (ks.memory() != nullptr) ? ArgU32(*ks.memory(), ctx, 9U) : ArgGuestAddr(ctx, 9U);
+  HandleShowMessageBoxUiCommon(ks, ctx, result_ptr, overlapped_ptr);
 }
 
 // Ordinal 0x02CB (715): XamShowDeviceSelectorUI(user_index, content_type, content_flags,
 //                                               total_requested, out_device_id_ptr, overlapped_ptr)
 void XamShowDeviceSelectorUI_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t user_index = ArgU32(ctx, 0U);
+  const std::uint32_t content_type = ArgU32(ctx, 1U);
   const std::uint32_t content_flags = ArgU32(ctx, 2U);
+  const std::uint64_t total_requested = ArgU64(ctx, 3U);
   const std::uint32_t out_device_id_ptr = ArgGuestAddr(ctx, 4U);
   const std::uint32_t overlapped_ptr = ArgGuestAddr(ctx, 5U);
+
+  if (out_device_id_ptr == 0U || ks.memory() == nullptr ||
+      !detail::IsGuestRangeAccessible(*ks.memory(), out_device_id_ptr, sizeof(std::uint32_t),
+                                      /*require_write=*/true)) {
+    ReturnU32(ctx, x_error_invalid_parameter);
+    return;
+  }
 
   UiDialogRequest req{};
   req.kind = UiDialogKind::kDeviceSelector;
   req.user_index = user_index;
   req.flags = content_flags;
+  req.content_type = content_type;
+  req.total_requested = total_requested;
 
-  ExecuteSystemUiDialog(
-      ks, ctx, req, overlapped_ptr,
-      [out_device_id_ptr](KernelState& live_ks, const UiDialogResponse& resp) {
-        if (out_device_id_ptr != 0U && live_ks.memory() != nullptr &&
-            IsGuestRangeAccessible(*live_ks.memory(), out_device_id_ptr, sizeof(std::uint32_t),
-                                   /*require_write=*/true)) {
-          live_ks.memory()->Write<std::uint32_t>(out_device_id_ptr, resp.selected_device_id);
-        }
-      });
+  ExecuteSystemUiDialog(ks, ctx, req, overlapped_ptr,
+                        [out_device_id_ptr](KernelState& live_ks, const UiDialogResponse& resp) {
+                          if (out_device_id_ptr != 0U && live_ks.memory() != nullptr &&
+                              detail::IsGuestRangeAccessible(*live_ks.memory(), out_device_id_ptr,
+                                                             sizeof(std::uint32_t),
+                                                             /*require_write=*/true)) {
+                            const std::uint32_t selected = (resp.result_code == x_error_success &&
+                                                            resp.selected_device_id == 0U)
+                                                               ? storage_device_id_hdd
+                                                               : resp.selected_device_id;
+                            live_ks.memory()->Write<std::uint32_t>(out_device_id_ptr, selected);
+                          }
+                        });
 }
 
 // Ordinal 0x02C8 (712) & 0x02D5 (725): XamShowGamerCardUI / XamShowGamerCardUIForXUID
@@ -695,10 +734,10 @@ void XMsgInProcessCall_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
       case xmp_msg_get_status: {
         // arg1 -> struct { uint32_t client; uint32_t out_state_ptr; }
         if (mem != nullptr && mem->IsInitialized() && arg1 != 0U &&
-            IsGuestRangeAccessible(*mem, arg1, 8U, /*require_write=*/false)) {
+            detail::IsGuestRangeAccessible(*mem, arg1, 8U, /*require_write=*/false)) {
           const auto out_state_ptr = mem->Read<std::uint32_t>(arg1 + 4U);
           if (out_state_ptr != 0U &&
-              IsGuestRangeAccessible(*mem, out_state_ptr, 4U, /*require_write=*/true)) {
+              detail::IsGuestRangeAccessible(*mem, out_state_ptr, 4U, /*require_write=*/true)) {
             mem->Write<std::uint32_t>(out_state_ptr, xmp_state_idle);
           }
         }
@@ -708,10 +747,10 @@ void XMsgInProcessCall_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
       case xmp_msg_get_volume: {
         // arg1 -> struct { uint32_t client; uint32_t out_volume_ptr; }
         if (mem != nullptr && mem->IsInitialized() && arg1 != 0U &&
-            IsGuestRangeAccessible(*mem, arg1, 8U, /*require_write=*/false)) {
+            detail::IsGuestRangeAccessible(*mem, arg1, 8U, /*require_write=*/false)) {
           const auto out_volume_ptr = mem->Read<std::uint32_t>(arg1 + 4U);
           if (out_volume_ptr != 0U &&
-              IsGuestRangeAccessible(*mem, out_volume_ptr, 4U, /*require_write=*/true)) {
+              detail::IsGuestRangeAccessible(*mem, out_volume_ptr, 4U, /*require_write=*/true)) {
             mem->Write<std::uint32_t>(out_volume_ptr, xmp_volume_one_bits);
           }
         }
@@ -722,15 +761,16 @@ void XMsgInProcessCall_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
         // arg1 -> struct { uint32_t client; uint32_t out_controller_ptr; uint32_t out_locked_ptr; }
         // Title owns playback control (controller = 0, locked = 0) when no guide music is active.
         if (mem != nullptr && mem->IsInitialized() && arg1 != 0U &&
-            IsGuestRangeAccessible(*mem, arg1, 12U, /*require_write=*/false)) {
+            detail::IsGuestRangeAccessible(*mem, arg1, 12U, /*require_write=*/false)) {
           const auto out_controller_ptr = mem->Read<std::uint32_t>(arg1 + 4U);
           const auto out_locked_ptr = mem->Read<std::uint32_t>(arg1 + 8U);
           if (out_controller_ptr != 0U &&
-              IsGuestRangeAccessible(*mem, out_controller_ptr, 4U, /*require_write=*/true)) {
+              detail::IsGuestRangeAccessible(*mem, out_controller_ptr, 4U,
+                                             /*require_write=*/true)) {
             mem->Write<std::uint32_t>(out_controller_ptr, xmp_controller_title);
           }
           if (out_locked_ptr != 0U &&
-              IsGuestRangeAccessible(*mem, out_locked_ptr, 4U, /*require_write=*/true)) {
+              detail::IsGuestRangeAccessible(*mem, out_locked_ptr, 4U, /*require_write=*/true)) {
             mem->Write<std::uint32_t>(out_locked_ptr, 0U);
           }
         }
@@ -754,7 +794,31 @@ void XMsgInProcessCall_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     }
   }
 
+  XELLO_LOG_DEBUG(base::LogCategory::kKernel,
+                  "XMsgInProcessCall(app=0x{:X}, msg=0x{:08X}, arg1=0x{:08X}) -> E_NOTIMPL", app_id,
+                  message, arg1);
   ReturnHResult(ctx, x_e_not_impl);
+}
+
+// Ordinal 0x01F5 (501):
+//   XMsgCompleteIORequest(overlapped_ptr, status, extended_error, bytes_transferred)
+void XMsgCompleteIORequest_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t overlapped_ptr = ArgGuestAddr(ctx, 0U);
+  const std::uint32_t status = ArgU32(ctx, 1U);
+  const std::uint32_t extended_error = ArgU32(ctx, 2U);
+  const std::uint32_t bytes_transferred = ArgU32(ctx, 3U);
+
+  if (overlapped_ptr == 0U || ks.memory() == nullptr ||
+      !detail::IsGuestRangeAccessible(*ks.memory(), overlapped_ptr, sizeof(GuestXamOverlapped),
+                                      /*require_write=*/true)) {
+    ReturnU32(ctx, x_error_invalid_parameter);
+    return;
+  }
+  XELLO_LOG_DEBUG(base::LogCategory::kKernel,
+                  "XMsgCompleteIORequest(ov=0x{:08X}, status=0x{:X}, ext=0x{:08X}, bytes={})",
+                  overlapped_ptr, status, extended_error, bytes_transferred);
+  CompleteOverlapped(ks, overlapped_ptr, status, extended_error, bytes_transferred);
+  ReturnU32(ctx, x_error_success);
 }
 
 // Ordinal 0x01F7 (503):
@@ -762,11 +826,17 @@ void XMsgInProcessCall_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 // Ordinal 0x01FC (508):
 //   XMsgStartIORequestEx(app_id, message, overlapped_ptr, buffer_ptr, buffer_len, unknown_ptr)
 void XMsgStartIORequest_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t app_id = ArgU32(ctx, 0U);
+  const std::uint32_t message = ArgU32(ctx, 1U);
   const std::uint32_t overlapped_ptr = ArgGuestAddr(ctx, 2U);
+  const std::uint32_t buffer_len = ArgU32(ctx, 4U);
+  XELLO_LOG_DEBUG(base::LogCategory::kKernel,
+                  "XMsgStartIORequest(app=0x{:X}, msg=0x{:08X}, ov=0x{:08X}, len={})", app_id,
+                  message, overlapped_ptr, buffer_len);
   if (overlapped_ptr != 0U) {
     if (ks.memory() == nullptr ||
-        !IsGuestRangeAccessible(*ks.memory(), overlapped_ptr, sizeof(GuestXamOverlapped),
-                                /*require_write=*/true)) {
+        !detail::IsGuestRangeAccessible(*ks.memory(), overlapped_ptr, sizeof(GuestXamOverlapped),
+                                        /*require_write=*/true)) {
       XELLO_LOG_WARN(base::LogCategory::kKernel,
                      "XMsgStartIORequest: unmapped or read-only overlapped_ptr 0x{:08X}",
                      overlapped_ptr);
@@ -784,8 +854,8 @@ void XMsgStartIORequest_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 void XMsgCancelIORequest_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t overlapped_ptr = ArgGuestAddr(ctx, 0U);
   if (overlapped_ptr == 0U || ks.memory() == nullptr ||
-      !IsGuestRangeAccessible(*ks.memory(), overlapped_ptr, sizeof(GuestXamOverlapped),
-                              /*require_write=*/true)) {
+      !detail::IsGuestRangeAccessible(*ks.memory(), overlapped_ptr, sizeof(GuestXamOverlapped),
+                                      /*require_write=*/true)) {
     ReturnU32(ctx, x_error_invalid_parameter);
     return;
   }
@@ -801,6 +871,71 @@ void XMsgCancelIORequest_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   ReturnU32(ctx, x_error_success);
 }
 
+// ============================================================================
+// XCustom Guide Dynamic Action Ordinals (0x01DA..0x01DF — Halo 4 / Forza 4)
+// ============================================================================
+
+// Ordinal 0x01DA (474): XCustomSetDynamicActions(user_index, xuid, actions_ptr, action_count)
+void XCustomSetDynamicActions_Shim(KernelState& /*ks*/, cpu::ppc::PPCContext& ctx) {
+  ReturnU32(ctx, x_error_success);
+}
+
+// Ordinal 0x01DB (475): XCustomGetLastActionPress(out_user_ptr, out_action_id_ptr, out_xuid_ptr)
+void XCustomGetLastActionPress_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t out_user_ptr = ArgGuestAddr(ctx, 0U);
+  const std::uint32_t out_action_ptr = ArgGuestAddr(ctx, 1U);
+  const std::uint32_t out_xuid_ptr = ArgGuestAddr(ctx, 2U);
+  if (ks.memory() != nullptr && ks.memory()->IsInitialized()) {
+    if (out_user_ptr != 0U &&
+        detail::IsGuestRangeAccessible(*ks.memory(), out_user_ptr, sizeof(std::uint32_t),
+                                       /*require_write=*/true)) {
+      ks.memory()->Write<std::uint32_t>(out_user_ptr, 0U);
+    }
+    if (out_action_ptr != 0U &&
+        detail::IsGuestRangeAccessible(*ks.memory(), out_action_ptr, sizeof(std::uint32_t),
+                                       /*require_write=*/true)) {
+      ks.memory()->Write<std::uint32_t>(out_action_ptr, 0U);
+    }
+    if (out_xuid_ptr != 0U &&
+        detail::IsGuestRangeAccessible(*ks.memory(), out_xuid_ptr, sizeof(std::uint64_t),
+                                       /*require_write=*/true)) {
+      ks.memory()->Write<std::uint64_t>(out_xuid_ptr, 0ULL);
+    }
+  }
+  // No pending Xbox Guide custom gamercard action pressed in offline mode.
+  ReturnU32(ctx, x_error_not_found);
+}
+
+// Ordinal 0x01DD (477): XCustomRegisterDynamicActions()
+void XCustomRegisterDynamicActions_Shim(KernelState& /*ks*/, cpu::ppc::PPCContext& ctx) {
+  ReturnU32(ctx, x_error_success);
+}
+
+// Ordinal 0x01DE (478): XCustomUnregisterDynamicActions()
+void XCustomUnregisterDynamicActions_Shim(KernelState& /*ks*/, cpu::ppc::PPCContext& ctx) {
+  ReturnU32(ctx, x_error_success);
+}
+
+// Ordinal 0x01DF (479): BOOL XCustomGetCurrentGamercard(out_user_index_ptr, out_xuid_ptr)
+void XCustomGetCurrentGamercard_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t out_user_ptr = ArgGuestAddr(ctx, 0U);
+  const std::uint32_t out_xuid_ptr = ArgGuestAddr(ctx, 1U);
+  if (ks.memory() != nullptr && ks.memory()->IsInitialized()) {
+    if (out_user_ptr != 0U &&
+        detail::IsGuestRangeAccessible(*ks.memory(), out_user_ptr, sizeof(std::uint32_t),
+                                       /*require_write=*/true)) {
+      ks.memory()->Write<std::uint32_t>(out_user_ptr, 0U);
+    }
+    if (out_xuid_ptr != 0U &&
+        detail::IsGuestRangeAccessible(*ks.memory(), out_xuid_ptr, sizeof(std::uint64_t),
+                                       /*require_write=*/true)) {
+      ks.memory()->Write<std::uint64_t>(out_xuid_ptr, 0ULL);
+    }
+  }
+  // No active Xbox Guide gamercard overlay is open.
+  ReturnBool(ctx, false);
+}
+
 // Ordinal 0x030C (780):
 //   XamVoiceCreate(user_index, max_attached_packets, out_voice_ptr)
 // Allocates a tracked 64-byte guest voice context so titles polling XamVoiceHeadsetPresent /
@@ -811,8 +946,8 @@ void XamVoiceCreate_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t out_voice_ptr = ArgGuestAddr(ctx, 2U);
 
   if (out_voice_ptr == 0U || ks.memory() == nullptr || !ks.memory()->IsInitialized() ||
-      !IsGuestRangeAccessible(*ks.memory(), out_voice_ptr, sizeof(std::uint32_t),
-                              /*require_write=*/true)) {
+      !detail::IsGuestRangeAccessible(*ks.memory(), out_voice_ptr, sizeof(std::uint32_t),
+                                      /*require_write=*/true)) {
     ReturnHResult(ctx, x_e_invalid_arg);
     return;
   }
@@ -877,8 +1012,8 @@ void XamGetOverlappedResult_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const bool wait = (ArgU32(ctx, 2U) != 0U);
 
   if (overlapped_ptr == 0U || ks.memory() == nullptr ||
-      !IsGuestRangeAccessible(*ks.memory(), overlapped_ptr, sizeof(GuestXamOverlapped),
-                              /*require_write=*/false)) {
+      !detail::IsGuestRangeAccessible(*ks.memory(), overlapped_ptr, sizeof(GuestXamOverlapped),
+                                      /*require_write=*/false)) {
     ReturnU32(ctx, x_error_invalid_parameter);
     return;
   }
@@ -893,11 +1028,28 @@ void XamGetOverlappedResult_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
       return;
     }
     const std::uint32_t event_handle = NormalizeEventHandle(ov.event.Value());
+    bool waited_event = false;
     if (event_handle != 0U && event_handle != x_invalid_handle_value) {
       if (ObjectRef<XEvent> ev = ks.object_table().LookupObject<XEvent>(event_handle); ev) {
+        waited_event = true;
         (void)ev->Wait(std::nullopt, false);
-        if (!IsGuestRangeAccessible(*ks.memory(), overlapped_ptr, sizeof(GuestXamOverlapped),
-                                    /*require_write=*/false)) {
+        if (!detail::IsGuestRangeAccessible(*ks.memory(), overlapped_ptr,
+                                            sizeof(GuestXamOverlapped),
+                                            /*require_write=*/false)) {
+          ReturnU32(ctx, x_error_invalid_parameter);
+          return;
+        }
+        ks.memory()->CopyFromGuest(&ov, overlapped_ptr, sizeof(ov));
+        res = ov.result.Value();
+      }
+    }
+    if (!waited_event && (res == x_status_pending || res == x_error_io_pending)) {
+      if (XamState* xam = FindXamState(ks);
+          xam != nullptr && xam->HasPendingUiOverlapped(overlapped_ptr)) {
+        xam->WaitForPendingOverlapped(overlapped_ptr, 5000U);
+        if (!detail::IsGuestRangeAccessible(*ks.memory(), overlapped_ptr,
+                                            sizeof(GuestXamOverlapped),
+                                            /*require_write=*/false)) {
           ReturnU32(ctx, x_error_invalid_parameter);
           return;
         }
@@ -912,8 +1064,8 @@ void XamGetOverlappedResult_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   }
 
   if (out_length_ptr != 0U) {
-    if (!IsGuestRangeAccessible(*ks.memory(), out_length_ptr, sizeof(std::uint32_t),
-                                /*require_write=*/true)) {
+    if (!detail::IsGuestRangeAccessible(*ks.memory(), out_length_ptr, sizeof(std::uint32_t),
+                                        /*require_write=*/true)) {
       ReturnU32(ctx, x_error_invalid_parameter);
       return;
     }
@@ -929,8 +1081,8 @@ void XGetOverlappedExtendedError_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx
     ReturnU32(ctx, x_error_success);
     return;
   }
-  if (!IsGuestRangeAccessible(*ks.memory(), overlapped_ptr, sizeof(GuestXamOverlapped),
-                              /*require_write=*/false)) {
+  if (!detail::IsGuestRangeAccessible(*ks.memory(), overlapped_ptr, sizeof(GuestXamOverlapped),
+                                      /*require_write=*/false)) {
     ReturnU32(ctx, x_error_invalid_parameter);
     return;
   }
@@ -972,8 +1124,9 @@ void XamFree_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 
 // Ordinal 0x0282 (642): XamGetSystemVersion()
 void XamGetSystemVersion_Shim(KernelState& /*ks*/, cpu::ppc::PPCContext& ctx) {
-  // Standard retail kernel/dashboard version (2.0.17559.0 encoded as Xbox 360 version word).
-  ReturnU32(ctx, 0x20004497U);
+  // Standard retail kernel/dashboard version 2.0.17559.0 encoded as Xbox 360 version word:
+  // (major << 28) | (minor << 24) | (build << 8) | qfe = 0x20449700U.
+  ReturnU32(ctx, (2U << 28U) | (0U << 24U) | (17559U << 8U) | 0U);
 }
 
 // Ordinal 0x0280 (640): XamGetExecutionId(out_exec_id_ptr)
@@ -1204,6 +1357,9 @@ void XamTaskSchedule_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   if (out_handle_ptr != 0U && ks.memory() != nullptr && ks.memory()->IsInitialized()) {
     ks.memory()->Write<std::uint32_t>(out_handle_ptr, handle);
   }
+  XELLO_LOG_DEBUG(base::LogCategory::kKernel,
+                  "XamTaskSchedule(cb=0x{:08X}, param=0x{:08X}) -> handle=0x{:08X}", callback_ptr,
+                  param_ptr, handle);
   if (callback_ptr != 0U && ks.a64_backend() != nullptr) {
     if (const auto pool = GetOrCreateXamTaskPool(ks); pool) {
       (void)pool->Enqueue(XamTaskWorkerPool::TaskItem{
@@ -1304,8 +1460,10 @@ void XamState::Shutdown() {
       std::scoped_lock lock(async_ui_hub_->mutex);
       async_ui_hub_->shut_down = true;
       async_ui_hub_->kernel_state = nullptr;
+      ++async_ui_hub_->completion_epoch;
       pending_to_cancel.swap(async_ui_hub_->pending);
     }
+    async_ui_hub_->completed_cv.notify_all();
     for (const auto& item : pending_to_cancel) {
       if (item.timer) {
         (void)item.timer->Cancel();
@@ -1359,6 +1517,11 @@ bool XamState::HasVoiceContext(std::uint32_t guest_ptr) const {
 void XamState::SetUiCallback(UiDialogCallback callback) {
   std::scoped_lock lock(mutex_);
   ui_callback_ = std::move(callback);
+}
+
+bool XamState::HasCustomUiCallback() const noexcept {
+  std::scoped_lock lock(mutex_);
+  return static_cast<bool>(ui_callback_);
 }
 
 UiDialogResponse XamState::DispatchUiDialog(const UiDialogRequest& request) const {
@@ -1520,6 +1683,12 @@ bool XamState::CancelPendingUiOverlapped(std::uint32_t overlapped_guest_ptr) {
         ++it;
       }
     }
+    if (!cancelled.empty()) {
+      ++async_ui_hub_->completion_epoch;
+    }
+  }
+  if (!cancelled.empty()) {
+    async_ui_hub_->completed_cv.notify_all();
   }
   for (const auto& t : cancelled) {
     if (t) {
@@ -1527,6 +1696,63 @@ bool XamState::CancelPendingUiOverlapped(std::uint32_t overlapped_guest_ptr) {
     }
   }
   return !cancelled.empty();
+}
+
+bool XamState::HasPendingUiOverlapped(std::uint32_t overlapped_guest_ptr) const {
+  if (overlapped_guest_ptr == 0U || !async_ui_hub_) {
+    return false;
+  }
+  std::scoped_lock lock(async_ui_hub_->mutex);
+  if (async_ui_hub_->shut_down) {
+    return false;
+  }
+  return std::ranges::any_of(async_ui_hub_->pending,
+                             [overlapped_guest_ptr](const AsyncUiHub::PendingItem& item) {
+                               return item.overlapped_ptr == overlapped_guest_ptr;
+                             });
+}
+
+void XamState::NotifyOverlappedCompleted() noexcept {
+  if (!async_ui_hub_) {
+    return;
+  }
+  {
+    std::scoped_lock lock(async_ui_hub_->mutex);
+    ++async_ui_hub_->completion_epoch;
+  }
+  async_ui_hub_->completed_cv.notify_all();
+}
+
+void XamState::WaitForPendingOverlapped(std::uint32_t overlapped_guest_ptr,
+                                        std::uint32_t timeout_ms) {
+  if (overlapped_guest_ptr == 0U || !async_ui_hub_ || kernel_state_ == nullptr ||
+      kernel_state_->memory() == nullptr) {
+    return;
+  }
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(1U, timeout_ms));
+  std::unique_lock lock(async_ui_hub_->mutex);
+  while (!async_ui_hub_->shut_down && !kernel_state_->IsShuttingDown() &&
+         !kernel_state_->IsTitleTerminationRequested()) {
+    if (detail::IsGuestRangeAccessible(*kernel_state_->memory(), overlapped_guest_ptr,
+                                       sizeof(GuestXamOverlapped), /*require_write=*/false)) {
+      GuestXamOverlapped ov{};
+      kernel_state_->memory()->CopyFromGuest(&ov, overlapped_guest_ptr, sizeof(ov));
+      const std::uint32_t res = ov.result.Value();
+      if (res != x_status_pending && res != x_error_io_pending) {
+        return;
+      }
+    } else {
+      return;
+    }
+    const std::uint64_t seen_epoch = async_ui_hub_->completion_epoch;
+    if (std::chrono::steady_clock::now() >= deadline) {
+      return;
+    }
+    (void)async_ui_hub_->completed_cv.wait_until(lock, deadline, [&]() {
+      return async_ui_hub_->shut_down || async_ui_hub_->completion_epoch != seen_epoch;
+    });
+  }
 }
 
 // ============================================================================
@@ -1537,8 +1763,9 @@ bool BeginOverlapped(KernelState& ks, std::uint32_t overlapped_guest_ptr) {
   if (overlapped_guest_ptr == 0U || ks.memory() == nullptr || !ks.memory()->IsInitialized()) {
     return false;
   }
-  if (!IsGuestRangeAccessible(*ks.memory(), overlapped_guest_ptr, sizeof(GuestXamOverlapped),
-                              /*require_write=*/true)) {
+  if (!detail::IsGuestRangeAccessible(*ks.memory(), overlapped_guest_ptr,
+                                      sizeof(GuestXamOverlapped),
+                                      /*require_write=*/true)) {
     return false;
   }
   GuestXamOverlapped ov{};
@@ -1564,8 +1791,9 @@ void CompleteOverlapped(KernelState& ks, std::uint32_t overlapped_guest_ptr, std
   if (overlapped_guest_ptr == 0U || ks.memory() == nullptr || !ks.memory()->IsInitialized()) {
     return;
   }
-  if (!IsGuestRangeAccessible(*ks.memory(), overlapped_guest_ptr, sizeof(GuestXamOverlapped),
-                              /*require_write=*/true)) {
+  if (!detail::IsGuestRangeAccessible(*ks.memory(), overlapped_guest_ptr,
+                                      sizeof(GuestXamOverlapped),
+                                      /*require_write=*/true)) {
     XELLO_LOG_WARN(base::LogCategory::kKernel,
                    "CompleteOverlapped: ignoring unmapped or read-only guest ptr 0x{:08X}",
                    overlapped_guest_ptr);
@@ -1587,7 +1815,12 @@ void CompleteOverlapped(KernelState& ks, std::uint32_t overlapped_guest_ptr, std
     }
   }
 
+  if (XamState* xam = FindXamState(ks); xam != nullptr) {
+    xam->NotifyOverlappedCompleted();
+  }
+
   const std::uint32_t completion_routine = ov.completion_routine.Value();
+  const std::uint32_t completion_context = ov.completion_context.Value();
   if (completion_routine != 0U && ks.a64_backend() != nullptr) {
     ObjectRef<XThread> target_thread;
     if (submitting_thread_id != 0U) {
@@ -1596,16 +1829,17 @@ void CompleteOverlapped(KernelState& ks, std::uint32_t overlapped_guest_ptr, std
       target_thread = RetainObject(cur);
     }
     if (target_thread && !target_thread->is_terminated()) {
-      // Queue XOVERLAPPED_COMPLETION_ROUTINE as a user APC on the submitting XThread.
-      target_thread->EnqueueApc(completion_routine, result, length, overlapped_guest_ptr);
+      // Queue PXOVERLAPPED_COMPLETION_ROUTINE(dwErrorCode, dwNumberOfBytesTransferred,
+      // pCompletionContext) as a user APC on the submitting XThread.
+      target_thread->EnqueueApc(completion_routine, result, length, completion_context);
     } else if (const auto pool = GetOrCreateXamTaskPool(ks); pool) {
       // Non-XThread fallback: dispatch on PASSIVE_LEVEL XAM worker instead of DpcDispatcher.
       (void)pool->Enqueue(XamTaskWorkerPool::TaskItem{
           .callback = completion_routine,
           .arg1 = result,
           .arg2 = length,
-          .arg3 = overlapped_guest_ptr,
-          .arg4 = ov.completion_context.Value(),
+          .arg3 = completion_context,
+          .arg4 = 0U,
           .task_obj = {},
       });
     }
@@ -1679,9 +1913,23 @@ std::size_t RegisterXamMiscExports(KernelState& ks) {
   detail::RegisterHleOrdinal(ks, lib, 0x01B2U, "XamTaskCancel", &XamTaskCancel_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x01B3U, "XamTaskShouldExit", &XamTaskShouldExit_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x01CFU, "XamGetCurrentTitleId", &XamGetCurrentTitleId_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x01DAU, "XCustomSetDynamicActions",
+                             &XCustomSetDynamicActions_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x01DBU, "XCustomGetLastActionPress",
+                             &XCustomGetLastActionPress_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x01DCU, "XCustomGetLastActionPressEx",
+                             &XCustomGetLastActionPress_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x01DDU, "XCustomRegisterDynamicActions",
+                             &XCustomRegisterDynamicActions_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x01DEU, "XCustomUnregisterDynamicActions",
+                             &XCustomUnregisterDynamicActions_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x01DFU, "XCustomGetCurrentGamercard",
+                             &XCustomGetCurrentGamercard_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x01EAU, "XamAlloc", &XamAlloc_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x01ECU, "XamFree", &XamFree_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x01F4U, "XMsgInProcessCall", &XMsgInProcessCall_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x01F5U, "XMsgCompleteIORequest",
+                             &XMsgCompleteIORequest_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x01F7U, "XMsgStartIORequest", &XMsgStartIORequest_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x01F8U, "XMsgCancelIORequest", &XMsgCancelIORequest_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x01FBU, "XamGetOverlappedResult",
@@ -1710,7 +1958,8 @@ std::size_t RegisterXamMiscExports(KernelState& ks) {
                              &XamShowGamerCardUIForXUID_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x02D9U, "XamShowDirtyDiscErrorUI",
                              &XamShowDirtyDiscErrorUI_Shim);
-  detail::RegisterHleOrdinal(ks, lib, 0x02DCU, "XamShowMessageBoxUIEx", &XamShowMessageBoxUI_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x02DCU, "XamShowMessageBoxUIEx",
+                             &XamShowMessageBoxUIEx_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x030CU, "XamVoiceCreate", &XamVoiceCreate_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x030DU, "XamVoiceHeadsetPresent",
                              &XamVoiceHeadsetPresent_Shim);
@@ -1733,7 +1982,7 @@ std::size_t RegisterXamMiscExports(KernelState& ks) {
                              &XamVoiceIsActiveProcess_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x04A9U, "XamGetLocale", &XamGetLocale_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x05D7U, "XGetLocale", &XGetLocale_Shim);
-  return 52U;
+  return 59U;
 }
 
 std::size_t RegisterXamExports(KernelState& ks, const XamConfig& config) {

@@ -350,19 +350,7 @@ void UpdateGuestDispatcherSignalState(memory::Memory* mem, std::uint32_t guest_p
 }
 
 void UpdateGuestTimestampBundle(KernelState& ks) {
-  memory::Memory* mem = ks.memory();
-  if (mem == nullptr || !mem->IsInitialized()) {
-    return;
-  }
-  const auto state = GetXboxkrnlState(ks);
-  if (state->vars.ke_timestamp_bundle == 0U) {
-    return;
-  }
-  GuestTimestampBundle bundle{};
-  bundle.system_time = base::QueryGuestSystemTime();
-  bundle.interrupt_time = static_cast<std::uint32_t>(base::QueryHostUptimeNs() / 1'000'000ULL);
-  bundle.padding = 0U;
-  mem->CopyToGuest(state->vars.ke_timestamp_bundle, &bundle, sizeof(bundle));
+  ks.RefreshKeTimeStampBundle();
 }
 
 }  // namespace
@@ -546,22 +534,27 @@ void ExCreateThread(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     thread->context()->r[4] = static_cast<std::uint64_t>(start_context);
   }
 
-  std::uint32_t handle = x_invalid_handle_value;
-  const std::uint32_t add_status = ks.object_table().AddHandle(thread, &handle);
-  if (add_status != x_status_success) {
-    thread->Terminate(0U);
-    thread->Join();
-    ReturnStatus(ctx, add_status);
-    return;
-  }
-
-  if (mem != nullptr && mem->IsInitialized()) {
-    if (handle_ptr != 0U) {
+  if (handle_ptr != 0U) {
+    std::uint32_t handle = x_invalid_handle_value;
+    const std::uint32_t add_status = ks.object_table().AddHandle(thread, &handle);
+    if (add_status != x_status_success) {
+      thread->Terminate(0U);
+      thread->Join();
+      thread->MarkDetached();
+      ReturnStatus(ctx, add_status);
+      return;
+    }
+    if (mem != nullptr && mem->IsInitialized()) {
       mem->Write<std::uint32_t>(handle_ptr, handle);
     }
-    if (thread_id_ptr != 0U) {
-      mem->Write<std::uint32_t>(thread_id_ptr, thread->thread_id());
-    }
+  }
+  if (mem != nullptr && mem->IsInitialized() && thread_id_ptr != 0U) {
+    mem->Write<std::uint32_t>(thread_id_ptr, thread->thread_id());
+  }
+  if (handle_ptr == 0U) {
+    // `[S6-KRN-05]`: Detached thread (caller requested no handle) — reap guest stack, TLS, KPCR,
+    // and KTHREAD automatically on exit without leaking an unreachable ObjectTable handle.
+    thread->MarkDetached();
   }
 
   if (use_xapi_startup && !caller_suspended) {
@@ -771,6 +764,7 @@ void KeTestAlertThread(KernelState& /*ks*/, cpu::ppc::PPCContext& ctx) {
 void KeWaitForSingleObject(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   memory::Memory* mem = ks.memory();
   const std::uint32_t object_ptr = ArgGuestAddr(ctx, 0U);
+  const auto wait_mode = static_cast<std::uint8_t>(ArgU32(ctx, 2U) & 0xFFU);
   const bool alertable = ArgU32(ctx, 3U) != 0U;
   const std::uint32_t timeout_ptr = ArgGuestAddr(ctx, 4U);
 
@@ -782,7 +776,7 @@ void KeWaitForSingleObject(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 
   const std::optional<std::uint64_t> timeout_ns =
       (mem != nullptr && mem->IsInitialized()) ? ReadNtTimeoutNs(*mem, timeout_ptr) : std::nullopt;
-  ReturnStatus(ctx, obj->Wait(timeout_ns, alertable));
+  ReturnStatus(ctx, obj->Wait(timeout_ns, alertable, wait_mode));
 }
 
 void KeWaitForMultipleObjects(KernelState& ks, cpu::ppc::PPCContext& ctx) {
@@ -790,6 +784,7 @@ void KeWaitForMultipleObjects(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t count = ArgU32(ctx, 0U);
   const std::uint32_t objects_ptr = ArgGuestAddr(ctx, 1U);
   const std::uint32_t wait_type = ArgU32(ctx, 2U);  // 0 = WaitAll, 1 = WaitAny
+  const auto wait_mode = static_cast<std::uint8_t>(ArgU32(ctx, 4U) & 0xFFU);
   const bool alertable = ArgU32(ctx, 5U) != 0U;
   const std::uint32_t timeout_ptr = ArgGuestAddr(ctx, 6U);
 
@@ -816,13 +811,14 @@ void KeWaitForMultipleObjects(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   }
 
   const std::optional<std::uint64_t> timeout_ns = ReadNtTimeoutNs(*mem, timeout_ptr);
-  ReturnStatus(
-      ctx, XObject::WaitMultiple(raw_ptrs, /*wait_all=*/wait_type == 0U, timeout_ns, alertable));
+  ReturnStatus(ctx, XObject::WaitMultiple(raw_ptrs, /*wait_all=*/wait_type == 0U, timeout_ns,
+                                          alertable, wait_mode));
 }
 
 void NtWaitForSingleObjectEx(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   memory::Memory* mem = ks.memory();
   const std::uint32_t handle = ArgU32(ctx, 0U);
+  const auto wait_mode = static_cast<std::uint8_t>(ArgU32(ctx, 1U) & 0xFFU);
   const bool alertable = ArgU32(ctx, 2U) != 0U;
   const std::uint32_t timeout_ptr = ArgGuestAddr(ctx, 3U);
 
@@ -834,7 +830,7 @@ void NtWaitForSingleObjectEx(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 
   const std::optional<std::uint64_t> timeout_ns =
       (mem != nullptr && mem->IsInitialized()) ? ReadNtTimeoutNs(*mem, timeout_ptr) : std::nullopt;
-  ReturnStatus(ctx, obj->Wait(timeout_ns, alertable));
+  ReturnStatus(ctx, obj->Wait(timeout_ns, alertable, wait_mode));
 }
 
 void NtWaitForMultipleObjectsEx(KernelState& ks, cpu::ppc::PPCContext& ctx) {
@@ -842,6 +838,7 @@ void NtWaitForMultipleObjectsEx(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t count = ArgU32(ctx, 0U);
   const std::uint32_t handles_ptr = ArgGuestAddr(ctx, 1U);
   const std::uint32_t wait_type = ArgU32(ctx, 2U);  // 0 = WaitAll, 1 = WaitAny
+  const auto wait_mode = static_cast<std::uint8_t>(ArgU32(ctx, 3U) & 0xFFU);
   const bool alertable = ArgU32(ctx, 4U) != 0U;
   const std::uint32_t timeout_ptr = ArgGuestAddr(ctx, 5U);
 
@@ -868,8 +865,8 @@ void NtWaitForMultipleObjectsEx(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   }
 
   const std::optional<std::uint64_t> timeout_ns = ReadNtTimeoutNs(*mem, timeout_ptr);
-  ReturnStatus(
-      ctx, XObject::WaitMultiple(raw_ptrs, /*wait_all=*/wait_type == 0U, timeout_ns, alertable));
+  ReturnStatus(ctx, XObject::WaitMultiple(raw_ptrs, /*wait_all=*/wait_type == 0U, timeout_ns,
+                                          alertable, wait_mode));
 }
 
 void NtSignalAndWaitForSingleObjectEx(KernelState& ks, cpu::ppc::PPCContext& ctx) {
@@ -880,6 +877,7 @@ void NtSignalAndWaitForSingleObjectEx(KernelState& ks, cpu::ppc::PPCContext& ctx
   const std::uint32_t signal_handle = normalize_handle(ArgU32(ctx, 0U));
   const std::uint32_t wait_handle = normalize_handle(ArgU32(ctx, 1U));
   // arg 2 is KPROCESSOR_MODE WaitMode; arg 3 is BOOLEAN Alertable.
+  const auto wait_mode = static_cast<std::uint8_t>(ArgU32(ctx, 2U) & 0xFFU);
   const bool alertable = ArgU32(ctx, 3U) != 0U;
   const std::uint32_t timeout_ptr = ArgGuestAddr(ctx, 4U);
 
@@ -893,7 +891,7 @@ void NtSignalAndWaitForSingleObjectEx(KernelState& ks, cpu::ppc::PPCContext& ctx
   const std::optional<std::uint64_t> timeout_ns =
       (mem != nullptr && mem->IsInitialized()) ? ReadNtTimeoutNs(*mem, timeout_ptr) : std::nullopt;
   const std::uint32_t status =
-      XObject::SignalAndWait(signal_obj.Get(), wait_obj.Get(), timeout_ns, alertable);
+      XObject::SignalAndWait(signal_obj.Get(), wait_obj.Get(), timeout_ns, alertable, wait_mode);
 
   const auto sync_guest_hdr = [&](XObject* obj) {
     const std::uint32_t gptr = obj->guest_object_ptr();
@@ -918,6 +916,7 @@ void NtSignalAndWaitForSingleObjectEx(KernelState& ks, cpu::ppc::PPCContext& ctx
 
 void KeDelayExecutionThread(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   memory::Memory* mem = ks.memory();
+  const auto wait_mode = static_cast<std::uint8_t>(ArgU32(ctx, 0U) & 0xFFU);
   const bool alertable = ArgU32(ctx, 1U) != 0U;
   const std::uint32_t interval_ptr = ArgGuestAddr(ctx, 2U);
 
@@ -928,7 +927,7 @@ void KeDelayExecutionThread(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 
   const auto interval_100ns = static_cast<std::int64_t>(mem->Read<std::uint64_t>(interval_ptr));
   if (XThread* cur = XThread::GetCurrentThread(); cur != nullptr) {
-    ReturnStatus(ctx, cur->DelayExecution(alertable, interval_100ns));
+    ReturnStatus(ctx, cur->DelayExecution(alertable, interval_100ns, wait_mode));
     return;
   }
 
@@ -1890,6 +1889,18 @@ void RtlInitializeCriticalSectionAndSpinCount(KernelState& ks, cpu::ppc::PPCCont
   RtlInitializeCriticalSection(ks, ctx);
 }
 
+[[nodiscard]] std::uint32_t CurrentCriticalSectionOwnerId() noexcept {
+  // On retail Xbox 360, RTL_CRITICAL_SECTION::OwningThread (+0x18) stores guest PKTHREAD
+  // (KPCR+0x100 == XThread::kthread_guest_addr()), NOT the numeric thread ID. Guest code
+  // that checks `cs.OwningThread == KeGetCurrentThread()` or mixes inline EnterCriticalSection
+  // with HLE RtlEnterCriticalSection relies on this exact guest pointer.
+  if (XThread* cur = XThread::GetCurrentThread();
+      cur != nullptr && cur->kthread_guest_addr() != 0U) {
+    return cur->kthread_guest_addr();
+  }
+  return XObject::CurrentWaiterThreadId();
+}
+
 void RtlEnterCriticalSection(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t cs_ptr = ArgGuestAddr(ctx, 0U);
   if (cs_ptr == 0U) {
@@ -1897,7 +1908,7 @@ void RtlEnterCriticalSection(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     return;
   }
 
-  const std::uint32_t caller_id = XObject::CurrentWaiterThreadId();
+  const std::uint32_t caller_id = CurrentCriticalSectionOwnerId();
   if (FastGuestCsView view{}; TryGetFastGuestCs(ks.memory(), cs_ptr, &view)) {
     const std::uint32_t caller_be = EncodeBeU32(caller_id);
 
@@ -2064,7 +2075,7 @@ void RtlTryEnterCriticalSection(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     return;
   }
 
-  const std::uint32_t caller_id = XObject::CurrentWaiterThreadId();
+  const std::uint32_t caller_id = CurrentCriticalSectionOwnerId();
   if (FastGuestCsView view{}; TryGetFastGuestCs(ks.memory(), cs_ptr, &view)) {
     const std::uint32_t caller_be = EncodeBeU32(caller_id);
 
@@ -2155,7 +2166,7 @@ void RtlLeaveCriticalSection(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     return;
   }
 
-  const std::uint32_t caller_id = XObject::CurrentWaiterThreadId();
+  const std::uint32_t caller_id = CurrentCriticalSectionOwnerId();
   if (FastGuestCsView view{}; TryGetFastGuestCs(ks.memory(), cs_ptr, &view)) {
     const std::uint32_t caller_be = EncodeBeU32(caller_id);
     if (view.OwningThread().load(std::memory_order_relaxed) != caller_be) {

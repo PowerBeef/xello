@@ -129,4 +129,65 @@ final class AppPreferences {
   func recordPlay(key: String, at date: Date = Date()) {
     recentlyPlayedDates[key] = date
   }
+
+  // MARK: - Explicit Override Tracking (preserves Apple Silicon HostTierDefaults for unedited keys)
+
+  var hasExplicitUpscalerMode: Bool { defaults.object(forKey: Key.upscalerMode) != nil }
+  var hasExplicitFrameInterpolation: Bool { defaults.object(forKey: Key.frameInterpolation) != nil }
+  var hasExplicitHdrEdr: Bool { defaults.object(forKey: Key.hdrEdr) != nil }
+  var hasExplicitTargetFps: Bool { defaults.object(forKey: Key.targetFps) != nil }
+  var hasExplicitEdramMode: Bool { defaults.object(forKey: Key.edramMode) != nil }
+  var hasExplicitReadbackMode: Bool { defaults.object(forKey: Key.readbackMode) != nil }
+  var hasExplicitResolutionScale: Bool { defaults.object(forKey: Key.resolutionScale) != nil }
+  var hasExplicitAudioForceStereo: Bool { defaults.object(forKey: Key.audioForceStereo) != nil }
+  var hasExplicitAudioMuted: Bool { defaults.object(forKey: Key.audioMuted) != nil }
+  var hasExplicitRumbleEnabled: Bool { defaults.object(forKey: Key.rumbleEnabled) != nil }
+  var hasExplicitAotCacheEnabled: Bool { defaults.object(forKey: Key.aotCacheEnabled) != nil }
+  var hasExplicitShaderCacheEnabled: Bool { defaults.object(forKey: Key.shaderCacheEnabled) != nil }
+  var hasExplicitLicenseMask: Bool { defaults.object(forKey: Key.licenseMask) != nil }
+
+  func applyGraphicsOverrides(to handle: borrowing XelloEngineHandle, isRuntime: Bool) {
+    if hasExplicitUpscalerMode {
+      handle.setUpscalerMode(upscalerMode, isRuntimeOverride: isRuntime)
+    }
+    if hasExplicitFrameInterpolation {
+      handle.setFrameInterpolation(frameInterpolationEnabled, isRuntimeOverride: isRuntime)
+    }
+    if hasExplicitHdrEdr {
+      handle.setHdrEdr(hdrEdrEnabled, isRuntimeOverride: isRuntime)
+    }
+    if hasExplicitTargetFps {
+      handle.setTargetFps(targetFps.rawValue, isRuntimeOverride: isRuntime)
+    }
+    if hasExplicitResolutionScale {
+      handle.setResolutionScale(resolutionScale, isRuntimeOverride: isRuntime)
+    }
+    if hasExplicitEdramMode {
+      handle.setEdramMode(edramMode, isRuntimeOverride: isRuntime)
+    }
+    if hasExplicitReadbackMode {
+      handle.setReadbackMode(readbackMode, isRuntimeOverride: isRuntime)
+    }
+  }
+
+  func applySystemOverrides(to handle: borrowing XelloEngineHandle, isRuntime: Bool) {
+    if hasExplicitLicenseMask {
+      handle.setLicenseMask(licenseMask.rawValue, isRuntimeOverride: isRuntime)
+    }
+    if hasExplicitAudioForceStereo {
+      handle.setAudioForceStereo(audioForceStereo, isRuntimeOverride: isRuntime)
+    }
+    if hasExplicitAudioMuted {
+      handle.setAudioMuted(audioMuted, isRuntimeOverride: isRuntime)
+    }
+    if hasExplicitRumbleEnabled {
+      handle.setRumbleEnabled(rumbleEnabled, isRuntimeOverride: isRuntime)
+    }
+    if hasExplicitAotCacheEnabled {
+      handle.setAotCacheEnabled(aotCacheEnabled, isRuntimeOverride: isRuntime)
+    }
+    if hasExplicitShaderCacheEnabled {
+      handle.setShaderCacheEnabled(shaderCacheEnabled, isRuntimeOverride: isRuntime)
+    }
+  }
 }

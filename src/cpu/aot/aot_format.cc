@@ -257,6 +257,15 @@ AotFormatStatus SerializeArchive(const AotArchive& archive, std::vector<std::uin
   out_bytes.clear();
 
   // 1. Serialize uncompressed function table payload.
+  bool any_summary_callees = false;
+  for (const auto& fn : archive.functions) {
+    if (!fn.summary_callees.empty()) {
+      any_summary_callees = true;
+      break;
+    }
+  }
+  const std::uint32_t header_flags = any_summary_callees ? aot_flag_has_summary_callees : 0U;
+
   std::vector<std::uint8_t> payload;
   payload.reserve(archive.functions.size() * 256U + 64U);
 
@@ -281,6 +290,12 @@ AotFormatStatus SerializeArchive(const AotArchive& archive, std::vector<std::uin
     for (const std::uint32_t page : fn.covered_guest_pages) {
       AppendU32Le(payload, page);
     }
+    if (any_summary_callees) {
+      AppendU32Le(payload, static_cast<std::uint32_t>(fn.summary_callees.size()));
+      for (const std::uint32_t callee : fn.summary_callees) {
+        AppendU32Le(payload, callee);
+      }
+    }
   }
 
   if (payload.size() > aot_max_uncompressed_bytes) {
@@ -302,7 +317,7 @@ AotFormatStatus SerializeArchive(const AotArchive& archive, std::vector<std::uin
   out_bytes.reserve(aot_file_header_bytes + compressed.size());
   AppendBytes(out_bytes, aot_file_magic);                                        // [0..8)
   AppendU32Le(out_bytes, archive.abi_version);                                   // [8..12)
-  AppendU32Le(out_bytes, 0U);                                                    // [12..16)
+  AppendU32Le(out_bytes, header_flags);                                          // [12..16)
   AppendBytes(out_bytes, archive.xex_sha256);                                    // [16..48)
   AppendU64Le(out_bytes, archive.cpu_feature_mask);                              // [48..56)
   AppendU32Le(out_bytes, static_cast<std::uint32_t>(archive.functions.size()));  // [56..60)
@@ -456,6 +471,22 @@ AotFormatStatus DeserializeArchive(std::span<const std::uint8_t> bytes,
       if (!reader.ReadU32Le(fn.covered_guest_pages[pi])) {
         out_archive = AotArchive{};
         return AotFormatStatus::kCorruptPayload;
+      }
+    }
+
+    if ((hdr.flags & aot_flag_has_summary_callees) != 0U) {
+      std::uint32_t summary_callee_count = 0U;
+      if (!reader.ReadU32Le(summary_callee_count) ||
+          static_cast<std::size_t>(summary_callee_count) > reader.Remaining() / 4U) {
+        out_archive = AotArchive{};
+        return AotFormatStatus::kCorruptPayload;
+      }
+      fn.summary_callees.resize(summary_callee_count);
+      for (std::uint32_t si = 0U; si < summary_callee_count; ++si) {
+        if (!reader.ReadU32Le(fn.summary_callees[si])) {
+          out_archive = AotArchive{};
+          return AotFormatStatus::kCorruptPayload;
+        }
       }
     }
 

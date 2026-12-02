@@ -157,12 +157,15 @@ void CompleteFileIoOperation(KernelState& ks, XboxkrnlState& krnl_state, XFile& 
                              std::uint32_t apc_routine, std::uint32_t apc_context,
                              std::uint32_t io_status_ptr, std::uint32_t status,
                              std::uint32_t bytes_transferred) {
+  if (ks.IsShuttingDown() || ks.IsTitleTerminationRequested()) {
+    return;
+  }
   memory::Memory* mem = ks.memory();
   if (mem != nullptr && mem->IsInitialized()) {
     WriteGuestIoStatus(*mem, io_status_ptr, status, bytes_transferred);
   }
   // Release fence guarantees guest data buffer + IO_STATUS_BLOCK stores are globally visible
-  // before FILE_OBJECT.Event, hEvent, user APC, or IoCompletion port packets wake waiters.
+  // before FILE_OBJECT.Event, hEvent, I/O APC, or IoCompletion port packets wake waiters.
   std::atomic_thread_fence(std::memory_order_release);
 
   xfile.SignalIoEvent();
@@ -177,13 +180,23 @@ void CompleteFileIoOperation(KernelState& ks, XboxkrnlState& krnl_state, XFile& 
   }
 
   if (apc_routine != 0U && submitting_thread != nullptr) {
-    submitting_thread->EnqueueApc(apc_routine, apc_context, io_status_ptr, 0U);
+    // Authentic NT / Xbox 360 (`IopCompleteRequest`): user-supplied `PIO_APC_ROUTINE` (e.g.,
+    // `ReadFileEx` / `NtReadFile` completion callback) is queued as a **UserMode APC**
+    // (`apc_mode = 1U`) so it executes ONLY during alertable UserMode waits (`SleepEx(..., TRUE)`
+    // / `NtWaitForSingleObjectEx(..., UserMode, TRUE)`) and wakes the caller with
+    // `STATUS_USER_APC` (`0x000000C0` = `WAIT_IO_COMPLETION`) instead of sleeping forever.
+    submitting_thread->EnqueueApc(apc_routine, apc_context, io_status_ptr, 0U,
+                                  /*kernel_routine=*/0U, /*guest_apc_ptr=*/0U, /*apc_mode=*/1U);
   }
 
   std::uint32_t port_handle = 0U;
   std::uint32_t completion_key = 0U;
   xfile.GetIoCompletion(&port_handle, &completion_key);
-  const bool suppress_port = (apc_routine != 0U) || ((event_handle & 1U) != 0U);
+  // `[S6-KRN-03]`: NT suppresses IOCP packet delivery when an explicit APC routine is supplied,
+  // when ApcContext == NULL, or when bit 0 is set on a valid Event handle (never on
+  // INVALID_HANDLE_VALUE = 0xFFFFFFFF).
+  const bool suppress_port = (apc_routine != 0U) || (apc_context == 0U) ||
+                             (event_handle != x_invalid_handle_value && (event_handle & 1U) != 0U);
   if (port_handle != 0U && !suppress_port) {
     if (ObjectRef<XEvent> port_ev = ks.object_table().LookupObject<XEvent>(port_handle); port_ev) {
       std::scoped_lock lock(krnl_state.io_completion_mutex);
@@ -365,7 +378,8 @@ void CreateOrOpenFileImpl(KernelState& ks, cpu::ppc::PPCContext& ctx, std::uint3
 }
 
 [[nodiscard]] bool IsGuestIoBufferMapped(const memory::Memory& mem, std::uint32_t guest_addr,
-                                         std::uint32_t length) noexcept {
+                                         std::uint32_t length,
+                                         bool require_write = false) noexcept {
   if (!mem.IsInitialized() || guest_addr == 0U || length == 0U) {
     return false;
   }
@@ -376,8 +390,9 @@ void CreateOrOpenFileImpl(KernelState& ks, cpu::ppc::PPCContext& ctx, std::uint3
   }
   std::uint64_t page = static_cast<std::uint64_t>(guest_addr) & ~0xFFFULL;
   while (page < end) {
-    if (mem.shadow_page_table().LoadAddress(static_cast<std::uint32_t>(page)).Access() ==
-        memory::PageAccess::kNoAccess) {
+    const memory::ShadowPageEntry entry =
+        mem.shadow_page_table().LoadAddress(static_cast<std::uint32_t>(page));
+    if (require_write ? !entry.IsWritable() : (entry.Access() == memory::PageAccess::kNoAccess)) {
       return false;
     }
     page += memory::guest_page_size_4k;
@@ -448,7 +463,9 @@ void CreateOrOpenFileImpl(KernelState& ks, cpu::ppc::PPCContext& ctx, std::uint3
 
 void WriteGuestIoStatus(memory::Memory& mem, std::uint32_t io_status_ptr, std::uint32_t status,
                         std::uint32_t information) {
-  if (io_status_ptr == 0U || !mem.IsInitialized()) {
+  if (io_status_ptr == 0U || !mem.IsInitialized() ||
+      !IsGuestIoBufferMapped(mem, io_status_ptr, sizeof(GuestIoStatusBlock),
+                             /*require_write=*/true)) {
     return;
   }
   GuestIoStatusBlock iosb{};
@@ -520,7 +537,8 @@ void NtReadFile(KernelState& ks, cpu::ppc::PPCContext& ctx) {
                                                     apc_routine, apc_context));
     return;
   }
-  if (buffer_ptr == 0U || !IsGuestIoBufferMapped(*mem, buffer_ptr, length)) {
+  if (buffer_ptr == 0U ||
+      !IsGuestIoBufferMapped(*mem, buffer_ptr, length, /*require_write=*/true)) {
     WriteGuestIoStatus(*mem, io_status_ptr, x_status_invalid_parameter, 0U);
     ReturnStatus(ctx, x_status_invalid_parameter);
     return;
@@ -541,7 +559,8 @@ void NtReadFile(KernelState& ks, cpu::ppc::PPCContext& ctx) {
                    length, event_handle, apc_routine, apc_context,
                    io_status_ptr](XThread* target_thread) -> std::uint32_t {
     memory::Memory* m = ks.memory();
-    if (m == nullptr || !m->IsInitialized() || ks.IsShuttingDown()) {
+    if (m == nullptr || !m->IsInitialized() || ks.IsShuttingDown() ||
+        ks.IsTitleTerminationRequested()) {
       return x_status_cancelled;
     }
     constexpr std::size_t k_max_io_chunk = 1024U * 1024U;
@@ -549,7 +568,7 @@ void NtReadFile(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     std::size_t total_read = 0U;
     std::uint32_t status = x_status_success;
     while (total_read < length) {
-      if (ks.IsShuttingDown()) {
+      if (ks.IsShuttingDown() || ks.IsTitleTerminationRequested()) {
         return x_status_cancelled;
       }
       const std::size_t step = std::min<std::size_t>(staging.size(), length - total_read);
@@ -557,11 +576,14 @@ void NtReadFile(KernelState& ks, cpu::ppc::PPCContext& ctx) {
       status = xfile->ReadAtOffset(std::span<std::byte>(staging.data(), step),
                                    start_offset + total_read, update_pos, &chunk_read);
       if (chunk_read > 0U) {
-        if (IsGuestIoBufferMapped(*m, buffer_ptr + static_cast<std::uint32_t>(total_read),
-                                  static_cast<std::uint32_t>(chunk_read))) {
-          m->CopyToGuest(buffer_ptr + static_cast<std::uint32_t>(total_read), staging.data(),
-                         chunk_read);
+        if (!IsGuestIoBufferMapped(*m, buffer_ptr + static_cast<std::uint32_t>(total_read),
+                                   static_cast<std::uint32_t>(chunk_read),
+                                   /*require_write=*/true)) {
+          status = x_status_invalid_parameter;
+          break;
         }
+        m->CopyToGuest(buffer_ptr + static_cast<std::uint32_t>(total_read), staging.data(),
+                       chunk_read);
         total_read += chunk_read;
       }
       if (!NtSucceeded(status) || chunk_read < step) {
@@ -572,6 +594,9 @@ void NtReadFile(KernelState& ks, cpu::ppc::PPCContext& ctx) {
       }
     }
 
+    if (ks.IsShuttingDown() || ks.IsTitleTerminationRequested()) {
+      return x_status_cancelled;
+    }
     CompleteFileIoOperation(ks, *krnl_state, *xfile, target_thread, event_handle, apc_routine,
                             apc_context, io_status_ptr, status,
                             static_cast<std::uint32_t>(total_read));
@@ -654,7 +679,7 @@ void NtReadFileScatter(KernelState& ks, cpu::ppc::PPCContext& ctx) {
       }
       const auto step =
           static_cast<std::uint32_t>(std::min<std::size_t>(memory::guest_page_size_4k, rem));
-      if (!IsGuestIoBufferMapped(*mem, page_va, step)) {
+      if (!IsGuestIoBufferMapped(*mem, page_va, step, /*require_write=*/true)) {
         WriteGuestIoStatus(*mem, io_status_ptr, x_status_invalid_parameter, 0U);
         ReturnStatus(ctx, x_status_invalid_parameter);
         return;
@@ -681,23 +706,27 @@ void NtReadFileScatter(KernelState& ks, cpu::ppc::PPCContext& ctx) {
                       segments_ptr, event_handle, apc_routine, apc_context,
                       io_status_ptr](XThread* target_thread) -> std::uint32_t {
     memory::Memory* m = ks.memory();
-    if (m == nullptr || !m->IsInitialized() || ks.IsShuttingDown()) {
+    if (m == nullptr || !m->IsInitialized() || ks.IsShuttingDown() ||
+        ks.IsTitleTerminationRequested()) {
       return x_status_cancelled;
     }
     std::array<std::byte, memory::guest_page_size_4k> page_buf{};
     std::size_t copied = 0U;
     std::uint32_t status = x_status_success;
     for (const ScatterSegment& seg : *segments_ptr) {
-      if (ks.IsShuttingDown()) {
+      if (ks.IsShuttingDown() || ks.IsTitleTerminationRequested()) {
         return x_status_cancelled;
       }
       std::size_t chunk_read = 0U;
       status = xfile->ReadAtOffset(std::span<std::byte>(page_buf.data(), seg.bytes),
                                    start_offset + copied, update_pos, &chunk_read);
       if (chunk_read > 0U) {
-        if (IsGuestIoBufferMapped(*m, seg.page_va, static_cast<std::uint32_t>(chunk_read))) {
-          m->CopyToGuest(seg.page_va, page_buf.data(), chunk_read);
+        if (!IsGuestIoBufferMapped(*m, seg.page_va, static_cast<std::uint32_t>(chunk_read),
+                                   /*require_write=*/true)) {
+          status = x_status_invalid_parameter;
+          break;
         }
+        m->CopyToGuest(seg.page_va, page_buf.data(), chunk_read);
         copied += chunk_read;
       }
       if (!NtSucceeded(status) || chunk_read < seg.bytes) {
@@ -708,6 +737,9 @@ void NtReadFileScatter(KernelState& ks, cpu::ppc::PPCContext& ctx) {
       }
     }
 
+    if (ks.IsShuttingDown() || ks.IsTitleTerminationRequested()) {
+      return x_status_cancelled;
+    }
     CompleteFileIoOperation(ks, *krnl_state, *xfile, target_thread, event_handle, apc_routine,
                             apc_context, io_status_ptr, status, static_cast<std::uint32_t>(copied));
     return status;
@@ -784,7 +816,8 @@ void NtWriteFile(KernelState& ks, cpu::ppc::PPCContext& ctx) {
                     length, event_handle, apc_routine, apc_context,
                     io_status_ptr](XThread* target_thread) -> std::uint32_t {
     memory::Memory* m = ks.memory();
-    if (m == nullptr || !m->IsInitialized() || ks.IsShuttingDown()) {
+    if (m == nullptr || !m->IsInitialized() || ks.IsShuttingDown() ||
+        ks.IsTitleTerminationRequested()) {
       return x_status_cancelled;
     }
     constexpr std::size_t k_max_io_chunk = 1024U * 1024U;
@@ -792,7 +825,7 @@ void NtWriteFile(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     std::size_t total_written = 0U;
     std::uint32_t status = x_status_success;
     while (total_written < length) {
-      if (ks.IsShuttingDown()) {
+      if (ks.IsShuttingDown() || ks.IsTitleTerminationRequested()) {
         return x_status_cancelled;
       }
       const std::size_t step = std::min<std::size_t>(staging.size(), length - total_written);
@@ -812,6 +845,9 @@ void NtWriteFile(KernelState& ks, cpu::ppc::PPCContext& ctx) {
       }
     }
 
+    if (ks.IsShuttingDown() || ks.IsTitleTerminationRequested()) {
+      return x_status_cancelled;
+    }
     CompleteFileIoOperation(ks, *krnl_state, *xfile, target_thread, event_handle, apc_routine,
                             apc_context, io_status_ptr, status,
                             static_cast<std::uint32_t>(total_written));
@@ -919,14 +955,15 @@ void NtWriteFileGather(KernelState& ks, cpu::ppc::PPCContext& ctx) {
                      segments_ptr, event_handle, apc_routine, apc_context,
                      io_status_ptr](XThread* target_thread) -> std::uint32_t {
     memory::Memory* m = ks.memory();
-    if (m == nullptr || !m->IsInitialized() || ks.IsShuttingDown()) {
+    if (m == nullptr || !m->IsInitialized() || ks.IsShuttingDown() ||
+        ks.IsTitleTerminationRequested()) {
       return x_status_cancelled;
     }
     std::array<std::byte, memory::guest_page_size_4k> page_buf{};
     std::size_t total_written = 0U;
     std::uint32_t status = x_status_success;
     for (const GatherSegment& seg : *segments_ptr) {
-      if (ks.IsShuttingDown()) {
+      if (ks.IsShuttingDown() || ks.IsTitleTerminationRequested()) {
         return x_status_cancelled;
       }
       if (!IsGuestIoBufferMapped(*m, seg.page_va, seg.bytes)) {
@@ -943,6 +980,9 @@ void NtWriteFileGather(KernelState& ks, cpu::ppc::PPCContext& ctx) {
       }
     }
 
+    if (ks.IsShuttingDown() || ks.IsTitleTerminationRequested()) {
+      return x_status_cancelled;
+    }
     CompleteFileIoOperation(ks, *krnl_state, *xfile, target_thread, event_handle, apc_routine,
                             apc_context, io_status_ptr, status,
                             static_cast<std::uint32_t>(total_written));

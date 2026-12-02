@@ -6913,6 +6913,7 @@ int RunCli(int argc, char* argv[]) {
       "gpu", "capture_frame", -1, "Optional frame index to capture into a .gputrace document");
   auto cvar_capture_output = cvars.Register<std::string>(
       "gpu", "capture_output", "", "Optional output path for .gputrace frame capture");
+  xello::runtime::RegisterRuntimeCVars();
   xello::gpu::metal4::RegisterEdramModeCVar();
   xello::cpu::aot::RegisterAotCVars();
   xello::gpu::metal4::RegisterShaderCacheCVars();
@@ -6920,7 +6921,6 @@ int RunCli(int argc, char* argv[]) {
   (void)xello::apu::RegisterApuCVars();
   xello::hid::EnsureHidCVarsRegistered();
   xello::net::RegisterNetworkCVars();
-  (void)xello::runtime::ApplyHostTierDefaults(cvars, xello::runtime::RecommendHostTierDefaults());
 
   // Load config/default.config.toml (if present), then environment variables (XELLO_*).
   std::optional<fs::path> config_override;
@@ -6939,6 +6939,7 @@ int RunCli(int argc, char* argv[]) {
   bool gpu_backend_explicit = false;
   std::string audio_backend_arg = "null";
   std::string input_backend_arg = "null";
+  bool input_backend_explicit = false;
   std::optional<std::int64_t> capture_frame_opt;
   std::optional<fs::path> capture_output_opt;
   std::optional<std::uint32_t> timeout_ms_opt;
@@ -7053,6 +7054,7 @@ int RunCli(int argc, char* argv[]) {
         return 1;
       }
       input_backend_arg = val;
+      input_backend_explicit = true;
     } else if (take_value(i, arg, "--capture-frame", &val)) {
       try {
         capture_frame_opt = std::stoll(val);
@@ -7188,11 +7190,15 @@ int RunCli(int argc, char* argv[]) {
     return 0;
   }
 
-  // Load Global TOML -> Env -> CLI CVars (strict precedence enforced by CVarRegistry).
+  // Load Factory defaults (kDefault) -> optional user --config (kGlobalToml) -> Env -> CLI ->
+  // HostTierDefaults (strictly for unedited kDefault keys, never clobbering user/Env/CLI).
   std::error_code ec;
-  const fs::path toml_path = config_override.value_or(fs::path("config") / "default.config.toml");
-  if (fs::is_regular_file(toml_path, ec)) {
-    (void)cvars.LoadTomlFile(toml_path, xello::base::CVarSource::kGlobalToml);
+  const fs::path factory_toml = fs::path("config") / "default.config.toml";
+  if (fs::is_regular_file(factory_toml, ec)) {
+    (void)xello::runtime::LoadFactoryDefaultsToml(cvars, factory_toml);
+  }
+  if (config_override.has_value() && fs::is_regular_file(*config_override, ec)) {
+    (void)cvars.LoadTomlFile(*config_override, xello::base::CVarSource::kGlobalToml);
   }
   (void)cvars.LoadFromEnvironment("XELLO_");
   if (!cvar_cli_args.empty()) {
@@ -7210,6 +7216,8 @@ int RunCli(int argc, char* argv[]) {
   if (capture_output_opt.has_value()) {
     (void)cvar_capture_output.Set(capture_output_opt->string(), xello::base::CVarSource::kCli);
   }
+  (void)xello::runtime::ApplyHostTierDefaults(cvars,
+                                              xello::runtime::RecommendHostTierDefaults(&cvars));
 
   // Initialize Unified Logging (com.xello.emulator) + spdlog.
   // Keep CLI stdout clean by routing logs at info+ to os_log while keeping console logs at warn+
@@ -7230,6 +7238,17 @@ int RunCli(int argc, char* argv[]) {
     cfg.gpu_backend = ParseGpuBackend(gpu_backend_arg);
     cfg.audio_backend = ParseAudioBackend(audio_backend_arg);
     cfg.input_backend = ParseInputBackend(input_backend_arg);
+    if (!input_backend_explicit) {
+      if (const auto hid_snap = cvars.Find("hid.backend");
+          hid_snap.has_value() && hid_snap->type == xello::base::CVarType::kString &&
+          hid_snap->source >= xello::base::CVarSource::kGlobalToml) {
+        cfg.input_backend = ParseInputBackend(std::get<std::string>(hid_snap->value));
+      }
+    }
+    const xello::net::NetworkCVarSettings net_cvars = xello::net::GetNetworkCVarSettings();
+    if (xello::net::ParseNetworkMode(net_cvars.mode) != xello::net::NetworkMode::kOffline) {
+      cfg.network_backend = xello::runtime::NetworkBackendKind::kMac;
+    }
     cfg.memory_config.protect_zero = get_protect_zero();
     cfg.memory_config.scribble_heap = get_scribble_heap();
     cfg.retail_key_hex = cvar_retail_key.Get();

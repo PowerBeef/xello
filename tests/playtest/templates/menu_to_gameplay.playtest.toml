@@ -1,0 +1,190 @@
+# Copyright (c) 2026 Xello Contributors
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Generic Xello Playtest Template: Interactive Menu-to-Gameplay Progression
+# Drives retail titles past splash, legal/autosave notices, title screen, storage/profile
+# confirmation, and main menu into first live 3D gameplay frames (swap_45 / swap_120 /
+# swap_240 / swap_320 / swap_420 / swap_560 + live analog stick/trigger probe -> early_gameplay),
+# checking non-magenta, tile-seam, AUHAL underrun, and memory invariants at each checkpoint.
+
+name = "menu_to_gameplay"
+description = "Drives retail titles through splash (swap_45), legal/autosave (swap_120), title screen (swap_240), storage/profile confirm (swap_320), and main menu (swap_420) into live 3D gameplay (swap_560 + stick/trigger probe -> early_gameplay)."
+default_max_ms = 60000
+sample_interval_ms = 4
+
+# Stage 1: Boot splash / publisher logos (~45 cumulative VdSwaps) -> START
+[[steps]]
+action = "wait"
+label = "wait_to_swap_45"
+duration_ms = 11000
+wait_swaps = 45
+
+[[steps]]
+action = "capture"
+label = "swap_45"
+
+[[steps]]
+action = "assert_visual"
+label = "verify_swap_45_clean"
+max_tile_seam_score = 1.25
+max_magenta_ratio = 0.02
+
+[[steps]]
+action = "press"
+label = "press_start_splash"
+button = "START"
+user_index = 0
+duration_ms = 140
+release_after_ms = 250
+
+# Stage 2: Legal / trademark / autosave notice (+75 swaps -> ~120 cumulative VdSwaps) -> A
+[[steps]]
+action = "wait"
+label = "wait_to_swap_120"
+duration_ms = 8000
+wait_swaps = 75
+
+[[steps]]
+action = "capture"
+label = "swap_120"
+
+[[steps]]
+action = "assert_visual"
+label = "verify_swap_120_clean"
+max_tile_seam_score = 1.25
+max_magenta_ratio = 0.02
+
+[[steps]]
+action = "press"
+label = "press_a_legal_autosave"
+button = "A"
+user_index = 0
+duration_ms = 140
+release_after_ms = 250
+
+# Stage 3: Title screen / Press Start (+120 swaps -> ~240 cumulative VdSwaps) -> START
+[[steps]]
+action = "wait"
+label = "wait_to_swap_240"
+duration_ms = 9000
+wait_swaps = 120
+
+[[steps]]
+action = "capture"
+label = "swap_240"
+
+[[steps]]
+action = "assert_visual"
+label = "verify_swap_240_clean"
+max_tile_seam_score = 1.25
+max_magenta_ratio = 0.02
+
+[[steps]]
+action = "press"
+label = "press_start_title_screen"
+button = "START"
+user_index = 0
+duration_ms = 140
+release_after_ms = 300
+
+# Stage 4: Storage device / profile selection confirm (+80 swaps -> ~320 cumulative VdSwaps) -> A
+[[steps]]
+action = "wait"
+label = "wait_to_swap_320"
+duration_ms = 8000
+wait_swaps = 80
+
+[[steps]]
+action = "capture"
+label = "swap_320"
+
+[[steps]]
+action = "assert_visual"
+label = "verify_swap_320_clean"
+max_tile_seam_score = 1.25
+max_magenta_ratio = 0.02
+
+[[steps]]
+action = "press"
+label = "press_a_storage_profile"
+button = "A"
+user_index = 0
+duration_ms = 140
+release_after_ms = 300
+
+# Stage 5: Main menu navigation (+100 swaps -> ~420 cumulative VdSwaps) -> A (New Game / Quick Race)
+[[steps]]
+action = "wait"
+label = "wait_to_swap_420"
+duration_ms = 8000
+wait_swaps = 100
+
+[[steps]]
+action = "capture"
+label = "swap_420"
+
+[[steps]]
+action = "assert_visual"
+label = "verify_swap_420_clean"
+max_tile_seam_score = 1.25
+max_magenta_ratio = 0.02
+
+[[steps]]
+action = "press"
+label = "press_a_main_menu"
+button = "A"
+user_index = 0
+duration_ms = 140
+release_after_ms = 300
+
+# Stage 6: New Game / Quick Race load into first live 3D gameplay frames (+140 swaps -> ~560)
+[[steps]]
+action = "wait"
+label = "wait_to_swap_560"
+duration_ms = 10000
+wait_swaps = 140
+
+[[steps]]
+action = "capture"
+label = "swap_560"
+
+[[steps]]
+action = "assert_visual"
+label = "verify_swap_560_clean"
+max_tile_seam_score = 1.25
+max_magenta_ratio = 0.02
+
+# Stage 7: Live 3D gameplay analog stick & trigger probe -> early_gameplay capture
+[[steps]]
+action = "analog"
+label = "gameplay_stick_trigger_probe"
+user_index = 0
+lx = 0.0
+ly = 0.85
+rx = 0.45
+ry = 0.0
+rt = 0.90
+ramp_ms = 120
+duration_ms = 450
+
+[[steps]]
+action = "wait"
+label = "settle_after_gameplay_probe"
+duration_ms = 500
+wait_swaps = 4
+
+[[steps]]
+action = "capture"
+label = "early_gameplay"
+
+[[steps]]
+action = "assert_visual"
+label = "verify_early_gameplay_clean"
+max_tile_seam_score = 1.25
+max_magenta_ratio = 0.02
+
+[[steps]]
+action = "assert_perf"
+label = "verify_menu_to_gameplay_perf"
+max_audio_underruns = 0
+max_rss_mib = 4096.0

@@ -231,24 +231,26 @@ TEST_CASE("CRIT-01 & CRIT-02: KPCR static/dynamic TLS isolation and GuestKthread
     REQUIRE(kpcr_va != 0U);
     REQUIRE(kthread_va != 0U);
 
-    // CRIT-01 + [KRN-NEW-01]: KPCR::tls_ptr (r13[0]) MUST point to the per-thread module TLS
-    // pointer directory (`tls_directory[0] == tls_static_addr()`), separate from dynamic slots!
+    // CRIT-01 + authentic Xbox 360 Xenon ABI: KPCR::tls_ptr (0(r13)) points DIRECTLY to the
+    // thread's private static `.tls` copy (`tls_static_addr_`) for single-deref PPC codegen
+    // (`lwz rX, 0(r13); lwzx rY, rX, offset`), while `tls_directory_addr_` holds slot 0..N
+    // pointers for multi-module DLL TLS and `KTHREAD+0x68` holds dynamic KeTlsAlloc slots.
     const auto kpcr_tls_ptr = fx.mem.Read<std::uint32_t>(kpcr_va + 0x00U);
-    CHECK(kpcr_tls_ptr == self.tls_directory_addr());
-    const auto slot0_static_va = fx.mem.Read<std::uint32_t>(kpcr_tls_ptr + 0U);
+    CHECK(kpcr_tls_ptr == self.tls_static_addr());
+    const auto slot0_static_va = fx.mem.Read<std::uint32_t>(self.tls_directory_addr() + 0U);
     CHECK(slot0_static_va == self.tls_static_addr());
     CHECK(self.tls_static_addr() >= self.tls_directory_addr() + (max_tls_modules * 4U));
     CHECK(self.tls_static_size() >= 64U);
     CHECK(self.tls_guest_addr() >= self.tls_static_addr() + self.tls_static_size());
-    CHECK(fx.mem.Read<std::uint32_t>(slot0_static_va + 0U) == 0xDEADBEEFU);
-    CHECK(fx.mem.Read<std::uint32_t>(slot0_static_va + 4U) == 0xCAFEBABEU);
+    CHECK(fx.mem.Read<std::uint32_t>(kpcr_tls_ptr + 0U) == 0xDEADBEEFU);
+    CHECK(fx.mem.Read<std::uint32_t>(kpcr_tls_ptr + 4U) == 0xCAFEBABEU);
 
     // Dynamic KeTlsAlloc slot writes must never clobber static TLS or directory and vice versa.
     REQUIRE(self.SetTlsValue(0U, 0x11223344U));
-    fx.mem.Write<std::uint32_t>(slot0_static_va + 0U, 0x55667788U);
+    fx.mem.Write<std::uint32_t>(kpcr_tls_ptr + 0U, 0x55667788U);
     CHECK(self.GetTlsValue(0U) == 0x11223344U);
-    CHECK(fx.mem.Read<std::uint32_t>(kpcr_tls_ptr + 0U) == slot0_static_va);
-    CHECK(fx.mem.Read<std::uint32_t>(slot0_static_va + 0U) == 0x55667788U);
+    CHECK(fx.mem.Read<std::uint32_t>(self.tls_directory_addr() + 0U) == self.tls_static_addr());
+    CHECK(fx.mem.Read<std::uint32_t>(kpcr_tls_ptr + 0U) == 0x55667788U);
 
     // CRIT-02: Inline Xbox 360 GetCurrentThreadId() (+0x14C) and GetLastError() (+0x160).
     CHECK(fx.mem.Read<std::uint32_t>(kpcr_va + 0x100U) == kthread_va);
@@ -730,21 +732,30 @@ TEST_CASE("KRN-NEW-01: Multi-module KPCR+0x00 TLS directory isolates EXE and DLL
 
   auto worker = MakeObject<XHostThread>(&fx.ks, "tls-dir-worker", [&](XHostThread& self) {
     const std::uint32_t kpcr_va = self.kpcr_guest_addr();
-    const std::uint32_t tls_dir_va = fx.mem.Read<std::uint32_t>(kpcr_va + 0x00U);
+    const std::uint32_t kpcr_tls_va = fx.mem.Read<std::uint32_t>(kpcr_va + 0x00U);
+    const std::uint32_t tls_dir_va = self.tls_directory_addr();
+    REQUIRE(kpcr_tls_va != 0U);
     REQUIRE(tls_dir_va != 0U);
 
-    // Slot 0 points to this thread's private copy of default.xex's .tls template.
+    // Authentic Xbox 360 KPCR+0x00 points directly to this thread's private copy of default.xex's
+    // `.tls` template (matching `tls_directory[0]`), and re-syncing default.xex must never wipe
+    // live thread TLS mutations!
+    CHECK(kpcr_tls_va == self.tls_static_addr());
     const std::uint32_t slot0_va = fx.mem.Read<std::uint32_t>(tls_dir_va + 0U);
-    REQUIRE(slot0_va != 0U);
+    REQUIRE(slot0_va == kpcr_tls_va);
     CHECK(slot0_va != 0x82001800U);
     CHECK(fx.mem.Read<std::uint32_t>(slot0_va + 0U) == 0xDEADBEEFU);
     CHECK(fx.mem.Read<std::uint32_t>(slot0_va + 4U) == 0xCAFEBABEU);
+    fx.mem.Write<std::uint32_t>(slot0_va + 8U, 0xA1B2C3D4U);
 
     thread_ready.set_value();
     dll_loaded_f.wait();
 
-    // Read DLL's _tls_index written into 0x83001620, then double-deref KPCR+0x00 just like PPC
-    // `lwz r11, 0(r13); slwi r10, idx, 2; lwzx r11, r11, r10`.
+    // Live slot-0 mutations survive repeated SyncModuleTlsAcrossThreads(exe_mod) AND DLL loads.
+    CHECK(fx.mem.Read<std::uint32_t>(slot0_va + 8U) == 0xA1B2C3D4U);
+
+    // DLL's _tls_index written into 0x83001620 indexes its disjoint per-thread slot in
+    // `tls_directory_addr_`, isolated from default.xex slot 0.
     const std::uint32_t dll_slot = fx.mem.Read<std::uint32_t>(0x83001620U);
     CHECK(dll_slot == 1U);
     const std::uint32_t slot1_va = fx.mem.Read<std::uint32_t>(tls_dir_va + (dll_slot * 4U));
@@ -763,6 +774,9 @@ TEST_CASE("KRN-NEW-01: Multi-module KPCR+0x00 TLS directory isolates EXE and DLL
   REQUIRE(worker->Create(/*register_in_kernel=*/true));
   thread_ready.get_future().wait();
 
+  // Re-syncing default.xex while live threads are running must never wipe their slot-0 TLS.
+  fx.ks.SyncModuleTlsAcrossThreads(exe_mod);
+
   XexLoadResult dll_res{};
   XexModule* dll_mod =
       fx.ks.module_manager().LoadModuleFromBuffer("helper.dll", dll_xex, XexKeyRing{}, &dll_res);
@@ -772,6 +786,24 @@ TEST_CASE("KRN-NEW-01: Multi-module KPCR+0x00 TLS directory isolates EXE and DLL
   fx.ks.SyncModuleTlsAcrossThreads(dll_mod);
   CHECK(fx.ks.GetOrAssignModuleTlsIndex(dll_mod) == 1U);
   CHECK(fx.mem.Read<std::uint32_t>(0x83001620U) == 1U);
+
+  // `[S6-KRN-05]`: A second DLL with stripped PE DataDirectory[9] (`tls_index_guest_addr() == 0`)
+  // still receives a fresh non-zero module TLS slot (2) instead of clobbering slot 0!
+  auto stripped_dll_xex =
+      BuildSyntheticXexWithTlsAndLanKey(0x83100000U, 0x83101000U, 0x83101900U, 8U, 32U, zero_key);
+  StoreBigEndian<std::uint32_t>(reinterpret_cast<std::uint8_t*>(stripped_dll_xex.data()) + 0x04U,
+                                static_cast<std::uint32_t>(Xex2ModuleFlags::kDllModule));
+  XexLoadResult stripped_res{};
+  XexModule* stripped_mod = fx.ks.module_manager().LoadModuleFromBuffer(
+      "stripped_tls.dll", stripped_dll_xex, XexKeyRing{}, &stripped_res);
+  REQUIRE(stripped_mod != nullptr);
+  REQUIRE(stripped_res.image_loaded);
+  CHECK(stripped_mod->tls_index_guest_addr() == 0U);
+  fx.ks.SyncModuleTlsAcrossThreads(stripped_mod);
+  CHECK(fx.ks.GetOrAssignModuleTlsIndex(stripped_mod) == 2U);
+  CHECK(fx.mem.Read<std::uint32_t>(worker->tls_directory_addr() + (2U * 4U)) != 0U);
+  CHECK(fx.mem.Read<std::uint32_t>(worker->tls_directory_addr() + (2U * 4U)) !=
+        worker->tls_static_addr());
 
   dll_loaded.set_value();
   worker->Join();

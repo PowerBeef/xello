@@ -7,6 +7,8 @@
 #include "xello/base/cvar.h"
 #include "xello/base/endian.h"
 #include "xello/gpu/common/graphics_system.h"
+#include "xello/gpu/metal4/metal4_context.h"
+#include "xello/hid/gamepad_mapping.h"
 #include "xello/hid/xinput_state.h"
 #include "xello/kernel/kernel_state.h"
 #include "xello/kernel/xex_headers.h"
@@ -833,6 +835,20 @@ TEST_CASE("PlaytestScript rejects malformed scripts and loads built-in templates
   const auto t2 = PlaytestScript::LoadFromFile(template_dir / "gameplay_input_sweep.playtest.toml");
   REQUIRE(t2.ok);
   CHECK(t2.script->steps.size() >= 8U);
+
+  const auto t3 =
+      PlaytestScript::LoadFromFile(template_dir / "deep_boot_progression.playtest.toml");
+  REQUIRE(t3.ok);
+  CHECK(t3.script->steps.size() >= 10U);
+
+  const auto t4 =
+      PlaytestScript::LoadFromFile(template_dir / "extended_bink_and_menu.playtest.toml");
+  REQUIRE(t4.ok);
+  CHECK(t4.script->steps.size() >= 14U);
+
+  const auto t5 = PlaytestScript::LoadFromFile(template_dir / "menu_to_gameplay.playtest.toml");
+  REQUIRE(t5.ok);
+  CHECK(t5.script->steps.size() >= 25U);
 }
 
 // ============================================================================
@@ -2121,14 +2137,23 @@ TEST_CASE("HwGoldenVerifier passes all 7 clean-room hardware ROM suites and dete
     CHECK(s.checks_passed == s.checks_total);
     CHECK(s.computed_crc32 != 0U);
     CHECK(s.computed_crc32 == s.expected_crc32);
+    if (s.suite_id == "hw_vmx128_d3d_pack" || s.suite_id == "hw_ppc_llsc_mem") {
+      CHECK(s.tier2_aot_parity_checked);
+      CHECK(s.tier2_aot_parity_passed);
+    } else {
+      CHECK_FALSE(s.live_gpu_parity_checked);
+    }
   }
 
   // Verify table & JSON report formatters.
   const std::string table_txt = HwGoldenVerifier::FormatTableReport(summary);
   CHECK(table_txt.find("7/7 suites PASSED") != std::string::npos);
+  CHECK(table_txt.find("Tier-2 .xlaot AOT 2/2 PASS") != std::string::npos);
   const std::string json_txt = HwGoldenVerifier::SerializeJsonReport(summary);
   CHECK(json_txt.find(R"("passed": true)") != std::string::npos);
   CHECK(json_txt.find(R"("suites_passed": 7)") != std::string::npos);
+  CHECK(json_txt.find(R"("tier2_aot_parity_checked": true)") != std::string::npos);
+  CHECK(json_txt.find(R"("tier2_aot_parity_passed": true)") != std::string::npos);
 
   // 2. Single-suite filter + unknown suite error handling.
   HwGoldenVerifyOptions single_opts{};
@@ -2197,6 +2222,817 @@ TEST_CASE("HwGoldenVerifier passes all 7 clean-room hardware ROM suites and dete
         CHECK(cli_out.find(R"("passed": true)") != std::string::npos);
         CHECK(cli_out.find(R"("suites_passed": 7)") != std::string::npos);
       }
+    }
+  }
+}
+
+// ============================================================================
+// 11. Sprint #7 Track 4: menu_to_gameplay Template, Diagnostics & Edge Delivery
+// ============================================================================
+
+TEST_CASE("menu_to_gameplay.playtest.toml parses multi-stage menu-to-gameplay progression",
+          "[runtime][playtest][toml][sprint7]") {
+  const fs::path template_path = fs::path(__FILE__).parent_path().parent_path().parent_path() /
+                                 "playtest" / "templates" / "menu_to_gameplay.playtest.toml";
+  const PlaytestScriptLoadResult loaded = PlaytestScript::LoadFromFile(template_path);
+  INFO("error=" << loaded.error_message);
+  REQUIRE(loaded.ok);
+  REQUIRE(loaded.script != nullptr);
+
+  const PlaytestScript& script = *loaded.script;
+  CHECK(script.name == "menu_to_gameplay");
+  CHECK(script.default_max_ms == 60000U);
+  CHECK(script.sample_interval_ms == 4U);
+
+  std::vector<std::uint32_t> cumulative_wait_swaps;
+  std::vector<std::string> capture_labels;
+  std::vector<std::uint16_t> press_masks;
+  std::size_t analog_steps = 0U;
+  std::size_t visual_asserts = 0U;
+  std::size_t perf_asserts = 0U;
+  std::uint32_t running_swaps = 0U;
+
+  for (const PlaytestStep& step : script.steps) {
+    if (step.action == PlaytestAction::kWait && step.wait_swaps > 0U) {
+      running_swaps += step.wait_swaps;
+      cumulative_wait_swaps.push_back(running_swaps);
+    } else if (step.action == PlaytestAction::kCapture) {
+      capture_labels.push_back(step.label);
+    } else if (step.action == PlaytestAction::kPress) {
+      press_masks.push_back(step.button_mask);
+      CHECK(step.duration_ms > 0U);
+      CHECK(step.release_after_ms > 0U);
+    } else if (step.action == PlaytestAction::kAnalog) {
+      ++analog_steps;
+      CHECK(step.ly.has_value());
+      CHECK(step.rt.has_value());
+    } else if (step.action == PlaytestAction::kAssertVisual) {
+      ++visual_asserts;
+      CHECK(step.max_tile_seam_score.has_value());
+      CHECK(step.max_magenta_ratio.has_value());
+    } else if (step.action == PlaytestAction::kAssertPerf) {
+      ++perf_asserts;
+      CHECK(step.max_audio_underruns == 0U);
+      CHECK(step.max_rss_mib.has_value());
+    }
+  }
+
+  REQUIRE(cumulative_wait_swaps ==
+          std::vector<std::uint32_t>{45U, 120U, 240U, 320U, 420U, 560U, 564U});
+  REQUIRE(capture_labels == std::vector<std::string>{"swap_45", "swap_120", "swap_240", "swap_320",
+                                                     "swap_420", "swap_560", "early_gameplay"});
+  REQUIRE(press_masks ==
+          std::vector<std::uint16_t>{xello::hid::xinput_button_start, xello::hid::xinput_button_a,
+                                     xello::hid::xinput_button_start, xello::hid::xinput_button_a,
+                                     xello::hid::xinput_button_a});
+  CHECK(analog_steps == 1U);
+  CHECK(visual_asserts == 7U);
+  CHECK(perf_asserts == 1U);
+}
+
+TEST_CASE("PlaytestHarness classifies compatibility tiers and serializes diagnostics JSON",
+          "[runtime][playtest][diagnostics][sprint7]") {
+  const auto make_frame = [](std::size_t step_idx, std::string label, double non_black,
+                             bool has_prev, double mad, std::uint32_t colors_5bit,
+                             double edge) -> PlaytestCapturedFrame {
+    PlaytestCapturedFrame f{};
+    f.capture_index = step_idx + 1U;
+    f.step_index = step_idx;
+    f.label = std::move(label);
+    f.source = "metal4_readback";
+    f.metrics.width = 1280U;
+    f.metrics.height = 720U;
+    f.metrics.non_black_ratio = non_black;
+    f.metrics.has_prev_comparison = has_prev;
+    f.metrics.frame_diff_mad = mad;
+    f.metrics.unique_colors_5bit = colors_5bit;
+    f.metrics.edge_energy = edge;
+    return f;
+  };
+
+  const auto make_step = [](std::size_t step_idx, PlaytestAction action, std::uint64_t swaps_start,
+                            std::uint64_t swaps_end) -> PlaytestStepRecord {
+    PlaytestStepRecord s{};
+    s.step_index = step_idx;
+    s.action = action;
+    s.swaps_at_start = swaps_start;
+    s.swaps_at_end = swaps_end;
+    return s;
+  };
+
+  // 1. None: boot failure, crash, 0 swaps, all-black frames, or unimplemented ordinal.
+  {
+    PlaytestReport rep{};
+    rep.boot.ok = false;
+    CHECK(PlaytestHarness::ClassifyCompatibilityTier(rep) == CompatibilityTier::kNone);
+    CHECK(ToString(CompatibilityTier::kNone) == "none");
+
+    rep.boot.ok = true;
+    rep.boot.swaps = 150U;
+    rep.frames.push_back(make_frame(0U, "black_fade", 0.0, false, 0.0, 1U, 0.0));
+    CHECK(PlaytestHarness::ClassifyCompatibilityTier(rep) == CompatibilityTier::kNone);
+
+    rep.frames.front().metrics.non_black_ratio = 0.40;
+    rep.boot.crashed = true;
+    CHECK(PlaytestHarness::ClassifyCompatibilityTier(rep) == CompatibilityTier::kNone);
+
+    rep.boot.crashed = false;
+    rep.boot.unimplemented_ordinals.push_back(UnimplementedOrdinalStat{
+        .library = "xam.xex", .ordinal = 999U, .name = "XamFakeStub", .hit_count = 3U});
+    CHECK(PlaytestHarness::ClassifyCompatibilityTier(rep) == CompatibilityTier::kNone);
+  }
+
+  // 2. Booting: non-black swaps with 0 faults and 0 unimpl ordinals, but no menu inputs or stalled.
+  {
+    PlaytestReport rep{};
+    rep.boot.ok = true;
+    rep.boot.swaps = 105U;
+    rep.gpu.swaps_committed = 105U;
+    rep.gpu.draws_executed = 800U;
+    rep.frames.push_back(make_frame(1U, "swap_45", 0.25, false, 0.0, 24U, 0.02));
+    CHECK(PlaytestHarness::ClassifyCompatibilityTier(rep) == CompatibilityTier::kBooting);
+    CHECK(ToString(CompatibilityTier::kBooting) == "booting");
+
+    // Adding inputs that stall at swap=105 for > 3000 ms stays at Booting (never false Menus).
+    rep.steps.push_back(make_step(2U, PlaytestAction::kPress, 45U, 50U));
+    rep.steps.push_back(make_step(4U, PlaytestAction::kPress, 105U, 105U));
+    rep.frames.push_back(make_frame(3U, "swap_120", 0.30, true, 0.12, 30U, 0.02));
+    rep.diagnostics.swap_timeline = {
+        PlaytestSwapTimelinePoint{.step_index = 0U,
+                                  .step_label = "wait_45",
+                                  .elapsed_ms = 2000.0,
+                                  .swaps = 45U,
+                                  .draws = 300U,
+                                  .resolves = 45U,
+                                  .tier_a = 45U,
+                                  .tier_b = 0U},
+        PlaytestSwapTimelinePoint{.step_index = 3U,
+                                  .step_label = "wait_120",
+                                  .elapsed_ms = 8000.0,
+                                  .swaps = 105U,
+                                  .draws = 800U,
+                                  .resolves = 105U,
+                                  .tier_a = 105U,
+                                  .tier_b = 0U},
+        PlaytestSwapTimelinePoint{.step_index = 5U,
+                                  .step_label = "wait_240",
+                                  .elapsed_ms = 16000.0,
+                                  .swaps = 105U,
+                                  .draws = 800U,
+                                  .resolves = 105U,
+                                  .tier_a = 105U,
+                                  .tier_b = 0U},
+    };
+    CHECK(PlaytestHarness::ClassifyCompatibilityTier(rep) == CompatibilityTier::kBooting);
+  }
+
+  // 3. Menus: responsive multi-input progression with visual transitions, 0 stalls, 2D GPU counts.
+  PlaytestReport menus_rep{};
+  menus_rep.boot.ok = true;
+  menus_rep.boot.swaps = 240U;
+  menus_rep.gpu.swaps_committed = 240U;
+  menus_rep.gpu.draws_executed = 180U;
+  menus_rep.gpu.resolves_executed = 240U;
+  menus_rep.gpu.shader_compiles = 6U;
+  menus_rep.gpu.tier_a_passes = 240U;
+  menus_rep.steps = {
+      make_step(0U, PlaytestAction::kWait, 0U, 45U),
+      make_step(1U, PlaytestAction::kCapture, 45U, 45U),
+      make_step(2U, PlaytestAction::kPress, 45U, 52U),
+      make_step(3U, PlaytestAction::kWait, 52U, 120U),
+      make_step(4U, PlaytestAction::kCapture, 120U, 120U),
+      make_step(5U, PlaytestAction::kPress, 120U, 128U),
+      make_step(6U, PlaytestAction::kWait, 128U, 240U),
+      make_step(7U, PlaytestAction::kCapture, 240U, 240U),
+  };
+  menus_rep.frames = {
+      make_frame(1U, "swap_45", 0.20, false, 0.0, 20U, 0.02),
+      make_frame(4U, "swap_120", 0.35, true, 0.14, 48U, 0.03),
+      make_frame(7U, "swap_240", 0.55, true, 0.22, 64U, 0.04),
+  };
+  CHECK(PlaytestHarness::ClassifyCompatibilityTier(menus_rep) == CompatibilityTier::kMenus);
+  CHECK(ToString(CompatibilityTier::kMenus) == "menus");
+
+  // 4. In-Game: Menus + >=3 responsive inputs + analog probe + rich 3D visual & GPU complexity.
+  PlaytestReport ingame_rep = menus_rep;
+  ingame_rep.boot.swaps = 564U;
+  ingame_rep.gpu.swaps_committed = 564U;
+  ingame_rep.gpu.draws_executed = 18500U;
+  ingame_rep.gpu.resolves_executed = 564U;
+  ingame_rep.gpu.shader_compiles = 64U;
+  ingame_rep.gpu.pipeline_compiles = 96U;
+  ingame_rep.gpu.tier_a_passes = 520U;
+  ingame_rep.gpu.tier_b_passes = 44U;
+  ingame_rep.steps.push_back(make_step(8U, PlaytestAction::kAnalog, 560U, 564U));
+  ingame_rep.frames.push_back(make_frame(9U, "early_gameplay", 0.85, true, 0.18, 180U, 0.06));
+  CHECK(PlaytestHarness::ClassifyCompatibilityTier(ingame_rep) == CompatibilityTier::kInGame);
+  CHECK(ToString(CompatibilityTier::kInGame) == "in_game");
+
+  // 5. Verify complete "diagnostics" JSON serialization payload.
+  ingame_rep.diagnostics.compatibility_tier = CompatibilityTier::kInGame;
+  ingame_rep.diagnostics.hle_calls_total = 420000U;
+  ingame_rep.diagnostics.unimplemented_ordinals_hit = 0U;
+  ingame_rep.diagnostics.active_thread_count = 1U;
+  ingame_rep.diagnostics.stalled = false;
+  ingame_rep.diagnostics.stall_swap = 0U;
+  ingame_rep.diagnostics.stall_since_ms = 0.0;
+  ingame_rep.diagnostics.active_threads.push_back(PlaytestActiveThreadInfo{
+      .thread_id = 16U,
+      .name = "main_thread",
+      .state = "running",
+      .start_address = 0x82001000U,
+      .last_pc = 0x82001234U,
+  });
+  ingame_rep.diagnostics.swap_timeline.push_back(PlaytestSwapTimelinePoint{
+      .step_index = 8U,
+      .step_label = "gameplay_stick_trigger_probe",
+      .elapsed_ms = 14250.50,
+      .swaps = 564U,
+      .draws = 18500U,
+      .resolves = 564U,
+      .tier_a = 520U,
+      .tier_b = 44U,
+  });
+
+  const std::string json = PlaytestHarness::SerializeReportJson(ingame_rep);
+  CHECK(json.find(R"("diagnostics": {)") != std::string::npos);
+  CHECK(json.find(R"("compatibility_tier": "in_game")") != std::string::npos);
+  CHECK(json.find(R"("hle_calls_total": 420000)") != std::string::npos);
+  CHECK(json.find(R"("unimplemented_ordinals_hit": 0)") != std::string::npos);
+  CHECK(json.find(R"("active_thread_count": 1)") != std::string::npos);
+  CHECK(json.find(R"("stalled": false)") != std::string::npos);
+  CHECK(json.find(R"("active_threads": [)") != std::string::npos);
+  CHECK(json.find(R"("thread_id": 16)") != std::string::npos);
+  CHECK(json.find(R"("name": "main_thread")") != std::string::npos);
+  CHECK(json.find(R"("state": "running")") != std::string::npos);
+  CHECK(json.find(R"("start_address": "0x82001000")") != std::string::npos);
+  CHECK(json.find(R"("last_pc": "0x82001234")") != std::string::npos);
+  CHECK(json.find(R"("swap_timeline": [)") != std::string::npos);
+  CHECK(json.find(R"("step_label": "gameplay_stick_trigger_probe")") != std::string::npos);
+  CHECK(json.find(R"("elapsed_ms": 14250.50)") != std::string::npos);
+  CHECK(json.find(R"("swaps": 564)") != std::string::npos);
+  CHECK(json.find(R"("draws": 18500)") != std::string::npos);
+  CHECK(json.find(R"("resolves": 564)") != std::string::npos);
+  CHECK(json.find(R"("tier_a": 520)") != std::string::npos);
+  CHECK(json.find(R"("tier_b": 44)") != std::string::npos);
+}
+
+TEST_CASE("PlaytestHarness populates live diagnostics and delivers overlapping hold->press edges",
+          "[runtime][playtest][diagnostics][sprint7]") {
+  const fs::path scratch_root = fs::temp_directory_path() / "xello_s7_playtest_diag_edge_test";
+  std::error_code ec;
+  fs::remove_all(scratch_root, ec);
+  fs::create_directories(scratch_root, ec);
+
+  EmulatorConfig emu_cfg{};
+  emu_cfg.gpu_backend = GpuBackendKind::kNull;
+  emu_cfg.audio_backend = AudioBackendKind::kNull;
+  emu_cfg.input_backend = InputBackendKind::kNull;
+  emu_cfg.enable_aot_cache = false;
+  emu_cfg.enable_vblank_thread = false;
+  emu_cfg.enable_audio_pump = false;
+
+  // Part A: Live interactive guest verifies swap_timeline, active_threads snapshot, HLE counters,
+  // compatibility_tier == kMenus, and on-disk playtest_report.json diagnostics payload.
+  {
+    const std::vector<std::byte> xex = BuildInteractivePlaytestGuestXex2();
+    const auto loaded = PlaytestScript::LoadFromString(R"(
+name = "diag_menu_check"
+default_max_ms = 3000
+sample_interval_ms = 4
+
+[[steps]]
+action = "wait"
+label = "boot_wait"
+duration_ms = 800
+wait_swaps = 4
+
+[[steps]]
+action = "capture"
+label = "splash"
+
+[[steps]]
+action = "press"
+label = "press_start"
+button = "START"
+duration_ms = 60
+release_after_ms = 40
+
+[[steps]]
+action = "wait"
+label = "wait_after_start"
+duration_ms = 600
+wait_swaps = 3
+
+[[steps]]
+action = "capture"
+label = "title_menu"
+
+[[steps]]
+action = "press"
+label = "press_a"
+button = "A"
+duration_ms = 60
+release_after_ms = 40
+
+[[steps]]
+action = "wait"
+label = "wait_after_a"
+duration_ms = 600
+wait_swaps = 3
+
+[[steps]]
+action = "capture"
+label = "main_menu"
+)");
+    REQUIRE(loaded.ok);
+
+    PlaytestRunConfig run_cfg{};
+    run_cfg.output_dir = scratch_root / "diag_run";
+    run_cfg.max_ms = 3000U;
+    run_cfg.emit_auto_issues = false;
+
+    const PlaytestReport rep =
+        PlaytestHarness::RunXexBuffer("diag_guest.xex", xex, emu_cfg, *loaded.script, run_cfg);
+    INFO("summary=" << rep.summary);
+    REQUIRE(rep.boot.ok);
+    REQUIRE(rep.passed);
+    CHECK(rep.diagnostics.hle_calls_total > 0U);
+    CHECK(rep.diagnostics.unimplemented_ordinals_hit == 0U);
+    CHECK_FALSE(rep.diagnostics.stalled);
+    CHECK(rep.diagnostics.swap_timeline.size() == rep.steps.size());
+    REQUIRE(!rep.diagnostics.swap_timeline.empty());
+    for (std::size_t i = 1U; i < rep.diagnostics.swap_timeline.size(); ++i) {
+      CHECK(rep.diagnostics.swap_timeline[i].elapsed_ms >=
+            rep.diagnostics.swap_timeline[i - 1U].elapsed_ms);
+      CHECK(rep.diagnostics.swap_timeline[i].swaps >= rep.diagnostics.swap_timeline[i - 1U].swaps);
+    }
+    CHECK(rep.diagnostics.swap_timeline.back().swaps >= 10U);
+    CHECK(rep.diagnostics.active_thread_count >= 1U);
+    REQUIRE(!rep.diagnostics.active_threads.empty());
+    CHECK(rep.diagnostics.active_threads.front().thread_id >= 16U);
+    CHECK_FALSE(rep.diagnostics.active_threads.front().name.empty());
+    CHECK(rep.diagnostics.active_threads.front().start_address == k_pt_main_va);
+    CHECK(rep.diagnostics.active_threads.front().last_pc >= k_pt_img_base);
+    CHECK(rep.diagnostics.compatibility_tier == CompatibilityTier::kMenus);
+
+    REQUIRE(!rep.report_json_path.empty());
+    std::ifstream in(rep.report_json_path);
+    const std::string json_disk((std::istreambuf_iterator<char>(in)),
+                                std::istreambuf_iterator<char>());
+    CHECK(json_disk.find(R"("diagnostics": {)") != std::string::npos);
+    CHECK(json_disk.find(R"("compatibility_tier": "menus")") != std::string::npos);
+    CHECK(json_disk.find(R"("swap_timeline": [)") != std::string::npos);
+    CHECK(json_disk.find(R"("active_threads": [)") != std::string::npos);
+  }
+
+  // Part B: Verify `hold A` followed immediately by `press A` delivers BOTH two rising edges on
+  // `XamInputGetState` (0->A, then release->re-press 0->A) AND two VK_PAD_A KEYDOWN + two KEYUP
+  // events via `XamInputGetKeystrokeEx` without dropping the overlapping press edge.
+  {
+    const std::vector<SynthImport> imports = {
+        {.library = "xam.xex", .ordinal = 0x0191U},       // 0: XamInputGetState
+        {.library = "xam.xex", .ordinal = 0x0198U},       // 1: XamInputGetKeystrokeEx
+        {.library = "xboxkrnl.exe", .ordinal = 0x005AU},  // 2: KeDelayExecutionThread
+        {.library = "xboxkrnl.exe", .ordinal = 0x001AU},  // 3: ExTerminateTitleProcess
+    };
+    const auto thunk = [](std::size_t idx) -> std::uint32_t {
+      return k_pt_img_base + 0x2000U + static_cast<std::uint32_t>(idx * 16U);
+    };
+
+    constexpr std::uint32_t k_user_idx_va = k_pt_data_va + 0x040U;
+    constexpr std::uint32_t k_ks_buf_va = k_pt_data_va + 0x048U;
+
+    PpcAsm m{.base_va = k_pt_main_va, .words = {}};
+    m.Emit(PpcMflr(0U));
+    m.Emit(PpcStdu(1U, 1U, -0x80));
+    m.Emit(PpcStd(0U, 1U, 0x70));
+    // r24 = prev A-button state (0 or 1), r25 = state rising-edge count,
+    // r26 = VK_PAD_A keydown count, r27 = VK_PAD_A keyup count.
+    m.Emit(PpcAddi(24U, 0U, 0));
+    m.Emit(PpcAddi(25U, 0U, 0));
+    m.Emit(PpcAddi(26U, 0U, 0));
+    m.Emit(PpcAddi(27U, 0U, 0));
+
+    const std::uint32_t poll_pc = m.Pc();
+
+    // 1) Poll XamInputGetState(0, 0, &input_state) and detect 0 -> 1 rising edges on A (0x1000).
+    m.Emit(PpcAddi(3U, 0U, 0));
+    m.Emit(PpcAddi(4U, 0U, 0));
+    m.LoadU32(5U, k_pt_input_state_va);
+    m.Call(thunk(0U));
+    m.Emit(PpcCmpwi(3U, 0));
+    const std::size_t br_state_fail = m.words.size();
+    m.Emit(0U);
+
+    m.LoadU32(10U, k_pt_input_state_va);
+    m.Emit(PpcLhz(11U, 10U, 4));
+    m.Emit(PpcAndiDot(11U, 11U, xello::hid::xinput_button_a));
+    const std::size_t br_a_not_pressed = m.words.size();
+    m.Emit(0U);
+
+    // A is currently pressed: increment r25 iff prev (r24) == 0, then set r24 = 1.
+    m.Emit(PpcCmpwi(24U, 0));
+    const std::size_t br_already_pressed = m.words.size();
+    m.Emit(0U);
+    m.Emit(PpcAddi(25U, 25U, 1));
+    const std::uint32_t set_prev_one_pc = m.Pc();
+    m.words[br_already_pressed] =
+        PpcBne(k_pt_main_va + static_cast<std::uint32_t>(br_already_pressed * 4U), set_prev_one_pc);
+    m.Emit(PpcAddi(24U, 0U, 1));
+    const std::size_t br_after_state = m.words.size();
+    m.Emit(0U);
+
+    const std::uint32_t a_released_pc = m.Pc();
+    m.words[br_a_not_pressed] =
+        PpcBeq(k_pt_main_va + static_cast<std::uint32_t>(br_a_not_pressed * 4U), a_released_pc);
+    m.Emit(PpcAddi(24U, 0U, 0));
+
+    // 2) Drain all queued keystrokes via XamInputGetKeystrokeEx and count VK_PAD_A (0x5800) edges.
+    const std::uint32_t ks_loop_pc = m.Pc();
+    m.words[br_state_fail] =
+        PpcBne(k_pt_main_va + static_cast<std::uint32_t>(br_state_fail * 4U), ks_loop_pc);
+    m.words[br_after_state] =
+        PpcB(k_pt_main_va + static_cast<std::uint32_t>(br_after_state * 4U), ks_loop_pc);
+
+    m.LoadU32(10U, k_user_idx_va);
+    m.Emit(PpcAddi(11U, 0U, 0xFF));
+    m.Emit(PpcStw(11U, 10U, 0));
+    m.LoadU32(3U, k_user_idx_va);
+    m.Emit(PpcAddi(4U, 0U, 0));
+    m.LoadU32(5U, k_ks_buf_va);
+    m.Call(thunk(1U));
+    m.Emit(PpcCmpwi(3U, 0));
+    const std::size_t br_ks_empty = m.words.size();
+    m.Emit(0U);
+
+    m.LoadU32(10U, k_ks_buf_va);
+    m.Emit(PpcLhz(11U, 10U, 0));
+    m.Emit(PpcCmpwi(11U, static_cast<std::int16_t>(xello::hid::xinput_vk_pad_a)));
+    const std::size_t br_not_vk_a = m.words.size();
+    m.Emit(0U);
+
+    m.Emit(PpcLhz(12U, 10U, 4));
+    m.Emit(PpcAndiDot(13U, 12U, xello::hid::xinput_keystroke_keydown));
+    const std::size_t br_not_kd = m.words.size();
+    m.Emit(0U);
+    m.Emit(PpcAddi(26U, 26U, 1));
+    const std::uint32_t check_ku_pc = m.Pc();
+    m.words[br_not_kd] =
+        PpcBeq(k_pt_main_va + static_cast<std::uint32_t>(br_not_kd * 4U), check_ku_pc);
+
+    m.Emit(PpcAndiDot(13U, 12U, xello::hid::xinput_keystroke_keyup));
+    const std::size_t br_not_ku = m.words.size();
+    m.Emit(0U);
+    m.Emit(PpcAddi(27U, 27U, 1));
+    const std::uint32_t ks_next_pc = m.Pc();
+    m.words[br_not_vk_a] =
+        PpcBne(k_pt_main_va + static_cast<std::uint32_t>(br_not_vk_a * 4U), ks_next_pc);
+    m.words[br_not_ku] =
+        PpcBeq(k_pt_main_va + static_cast<std::uint32_t>(br_not_ku * 4U), ks_next_pc);
+    m.Emit(PpcB(m.Pc(), ks_loop_pc));
+
+    // 3) Exit cleanly with 0x00020202 once >=2 rising edges, >=2 keydowns, >=2 keyups observed.
+    const std::uint32_t check_done_pc = m.Pc();
+    m.words[br_ks_empty] =
+        PpcBne(k_pt_main_va + static_cast<std::uint32_t>(br_ks_empty * 4U), check_done_pc);
+
+    m.Emit(PpcCmpwi(25U, 1));
+    const std::size_t br_need_edges = m.words.size();
+    m.Emit(0U);
+    m.Emit(PpcCmpwi(26U, 1));
+    const std::size_t br_need_kd = m.words.size();
+    m.Emit(0U);
+    m.Emit(PpcCmpwi(27U, 1));
+    const std::size_t br_need_ku = m.words.size();
+    m.Emit(0U);
+
+    m.LoadU32(3U, 0x00020202U);
+    m.Call(thunk(3U));
+    m.Emit(0x4E800020U);  // blr
+
+    const std::uint32_t sleep_pc = m.Pc();
+    m.words[br_need_edges] =
+        PpcBle(k_pt_main_va + static_cast<std::uint32_t>(br_need_edges * 4U), sleep_pc);
+    m.words[br_need_kd] =
+        PpcBle(k_pt_main_va + static_cast<std::uint32_t>(br_need_kd * 4U), sleep_pc);
+    m.words[br_need_ku] =
+        PpcBle(k_pt_main_va + static_cast<std::uint32_t>(br_need_ku * 4U), sleep_pc);
+
+    m.Emit(PpcAddi(3U, 0U, 0));
+    m.Emit(PpcAddi(4U, 0U, 0));
+    m.LoadU32(5U, k_pt_delay_va);
+    m.Call(thunk(2U));
+    m.Emit(PpcB(m.Pc(), poll_pc));
+
+    std::vector<std::byte> pe(k_pt_img_size, std::byte{0});
+    auto* pe_u8 = reinterpret_cast<std::uint8_t*>(pe.data());
+    for (std::size_t i = 0U; i < m.words.size(); ++i) {
+      StoreBigEndian<std::uint32_t>(pe_u8 + k_pt_main_rva + (i * 4U), m.words[i]);
+    }
+    StoreBigEndian<std::int64_t>(pe_u8 + (k_pt_delay_va - k_pt_img_base), -10000LL);  // 1 ms
+
+    StoreLittleEndian<std::uint16_t>(pe_u8 + 0x00U, 0x5A4DU);
+    constexpr std::uint32_t k_pe_off = 0x80U;
+    StoreLittleEndian<std::uint32_t>(pe_u8 + 0x3CU, k_pe_off);
+    StoreLittleEndian<std::uint32_t>(pe_u8 + k_pe_off, 0x00004550U);
+    StoreLittleEndian<std::uint16_t>(pe_u8 + k_pe_off + 4U, 0x01F2U);
+    StoreLittleEndian<std::uint16_t>(pe_u8 + k_pe_off + 6U, 4U);
+    StoreLittleEndian<std::uint16_t>(pe_u8 + k_pe_off + 20U, 0xE0U);
+    StoreLittleEndian<std::uint16_t>(pe_u8 + k_pe_off + 22U, 0x0102U);
+    const std::size_t opt_off = k_pe_off + 24U;
+    StoreLittleEndian<std::uint16_t>(pe_u8 + opt_off + 0U, 0x010BU);
+    StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 16U, k_pt_main_rva);
+    StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 28U, k_pt_img_base);
+    StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 56U, k_pt_img_size);
+    StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 92U, 16U);
+    StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 96U + (3U * 8U) + 0U, 0x5000U);
+    StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 96U + (3U * 8U) + 4U, 8U);
+
+    const auto write_sec = [&](std::size_t idx, std::string_view name, std::uint32_t va,
+                               std::uint32_t sz, std::uint32_t chars) {
+      std::uint8_t* s = pe_u8 + opt_off + 0xE0U + (idx * 40U);
+      std::copy_n(reinterpret_cast<const std::uint8_t*>(name.data()),
+                  std::min<std::size_t>(name.size(), 8U), s);
+      StoreLittleEndian<std::uint32_t>(s + 8U, sz);
+      StoreLittleEndian<std::uint32_t>(s + 12U, va);
+      StoreLittleEndian<std::uint32_t>(s + 16U, sz);
+      StoreLittleEndian<std::uint32_t>(s + 20U, va);
+      StoreLittleEndian<std::uint32_t>(s + 36U, chars);
+    };
+    write_sec(0U, ".text", 0x1000U, 0x2000U, 0x60000020U);
+    write_sec(1U, ".rdata", 0x3000U, 0x1000U, 0x40000040U);
+    write_sec(2U, ".data", 0x4000U, 0x1000U, 0xC0000040U);
+    write_sec(3U, ".pdata", 0x5000U, 0x1000U, 0x40000040U);
+    StoreBigEndian<std::uint32_t>(pe_u8 + 0x5000U, k_pt_main_va);
+    StoreBigEndian<std::uint32_t>(
+        pe_u8 + 0x5004U,
+        1U | ((static_cast<std::uint32_t>(m.words.size()) & 0x3FFFFFU) << 8U) | (1U << 30U));
+
+    std::vector<std::string> unique_libs;
+    const auto get_lib_idx = [&](const std::string& lib) -> std::uint16_t {
+      for (std::size_t i = 0U; i < unique_libs.size(); ++i) {
+        if (unique_libs[i] == lib) {
+          return static_cast<std::uint16_t>(i);
+        }
+      }
+      unique_libs.push_back(lib);
+      return static_cast<std::uint16_t>(unique_libs.size() - 1U);
+    };
+    std::vector<std::vector<std::uint32_t>> records_by_lib;
+    std::uint32_t next_iat_rva = 0x3000U;
+    std::uint32_t next_thunk_rva = 0x2000U;
+    for (const SynthImport& imp : imports) {
+      const std::uint16_t lib_idx = get_lib_idx(imp.library);
+      if (records_by_lib.size() <= lib_idx) {
+        records_by_lib.resize(static_cast<std::size_t>(lib_idx) + 1U);
+      }
+      StoreBigEndian<std::uint32_t>(
+          pe_u8 + next_iat_rva,
+          (0x00U << 24U) | (static_cast<std::uint32_t>(lib_idx) << 16U) | imp.ordinal);
+      StoreBigEndian<std::uint32_t>(
+          pe_u8 + next_thunk_rva,
+          (0x01U << 24U) | (static_cast<std::uint32_t>(lib_idx) << 16U) | imp.ordinal);
+      records_by_lib[lib_idx].push_back(k_pt_img_base + next_iat_rva);
+      records_by_lib[lib_idx].push_back(k_pt_img_base + next_thunk_rva);
+      next_iat_rva += 4U;
+      next_thunk_rva += 16U;
+    }
+
+    std::vector<std::byte> xex;
+    const auto append_zeros = [&](std::size_t n) -> std::size_t {
+      const std::size_t off = xex.size();
+      xex.resize(off + n, std::byte{0});
+      return off;
+    };
+    const auto align_hdr = [&](std::size_t align) {
+      xex.resize(AlignUp<std::size_t>(xex.size(), align), std::byte{0});
+    };
+    constexpr std::uint32_t k_opt_count = 7U;
+    (void)append_zeros(sizeof(Xex2RawHeader) + (k_opt_count * sizeof(Xex2RawOptHeader)));
+    std::vector<Xex2OptHeader> opts;
+    const auto add_opt = [&](Xex2OptHeaderKey key, std::uint32_t val) {
+      opts.push_back(Xex2OptHeader{.key = static_cast<std::uint32_t>(key), .value = val});
+    };
+    align_hdr(4U);
+    const auto fmt_off = static_cast<std::uint32_t>(xex.size());
+    (void)append_zeros(8U);
+    StoreBigEndian<std::uint32_t>(xex.data() + fmt_off + 0U, 8U);
+    StoreBigEndian<std::uint16_t>(xex.data() + fmt_off + 4U,
+                                  static_cast<std::uint16_t>(Xex2EncryptionType::kNotEncrypted));
+    StoreBigEndian<std::uint16_t>(xex.data() + fmt_off + 6U,
+                                  static_cast<std::uint16_t>(Xex2CompressionType::kNone));
+    add_opt(Xex2OptHeaderKey::kBaseFileFormat, fmt_off);
+    add_opt(Xex2OptHeaderKey::kEntryPoint, k_pt_main_va);
+    add_opt(Xex2OptHeaderKey::kImageBaseAddress, k_pt_img_base);
+    add_opt(Xex2OptHeaderKey::kDefaultStackSize, 0x20000U);
+
+    align_hdr(4U);
+    const auto exec_off = static_cast<std::uint32_t>(xex.size());
+    (void)append_zeros(sizeof(Xex2RawExecutionInfo));
+    const std::uint32_t ver_raw = (2U << 28U) | (17559U << 8U);
+    StoreBigEndian<std::uint32_t>(xex.data() + exec_off + 0x00U, k_pt_media_id);
+    StoreBigEndian<std::uint32_t>(xex.data() + exec_off + 0x04U, ver_raw);
+    StoreBigEndian<std::uint32_t>(xex.data() + exec_off + 0x08U, ver_raw);
+    StoreBigEndian<std::uint32_t>(xex.data() + exec_off + 0x0CU, k_pt_title_id);
+    StoreBigEndian<std::uint32_t>(xex.data() + exec_off + 0x14U, k_pt_title_id);
+    add_opt(Xex2OptHeaderKey::kExecutionInfo, exec_off);
+
+    align_hdr(4U);
+    const auto pe_name_off = static_cast<std::uint32_t>(xex.size());
+    constexpr std::string_view pe_name = "xello_edge_probe.exe";
+    const auto pe_name_sz =
+        AlignUp<std::uint32_t>(static_cast<std::uint32_t>(4U + pe_name.size() + 1U), 4U);
+    (void)append_zeros(pe_name_sz);
+    StoreBigEndian<std::uint32_t>(xex.data() + pe_name_off, pe_name_sz);
+    std::memcpy(xex.data() + pe_name_off + 4U, pe_name.data(), pe_name.size());
+    add_opt(Xex2OptHeaderKey::kOriginalPeName, pe_name_off);
+
+    align_hdr(4U);
+    const auto imp_off = static_cast<std::uint32_t>(xex.size());
+    std::vector<std::byte> str_tbl;
+    for (const std::string& lib : unique_libs) {
+      const std::size_t off = str_tbl.size();
+      str_tbl.resize(off + AlignUp<std::size_t>(lib.size() + 1U, 4U), std::byte{0});
+      std::memcpy(str_tbl.data() + off, lib.c_str(), lib.size() + 1U);
+    }
+    std::vector<std::byte> lib_entries;
+    for (std::size_t li = 0U; li < unique_libs.size(); ++li) {
+      const auto& recs = records_by_lib[li];
+      const auto entry_sz = static_cast<std::uint32_t>(0x28U + (recs.size() * 4U));
+      const std::size_t off = lib_entries.size();
+      lib_entries.resize(off + entry_sz, std::byte{0});
+      StoreBigEndian<std::uint32_t>(lib_entries.data() + off + 0x00U, entry_sz);
+      StoreBigEndian<std::uint32_t>(lib_entries.data() + off + 0x18U,
+                                    static_cast<std::uint32_t>(li));
+      StoreBigEndian<std::uint32_t>(lib_entries.data() + off + 0x1CU, ver_raw);
+      StoreBigEndian<std::uint32_t>(lib_entries.data() + off + 0x20U, ver_raw);
+      StoreBigEndian<std::uint16_t>(lib_entries.data() + off + 0x24U,
+                                    static_cast<std::uint16_t>(li));
+      StoreBigEndian<std::uint16_t>(lib_entries.data() + off + 0x26U,
+                                    static_cast<std::uint16_t>(recs.size()));
+      for (std::size_t r = 0U; r < recs.size(); ++r) {
+        StoreBigEndian<std::uint32_t>(lib_entries.data() + off + 0x28U + (r * 4U), recs[r]);
+      }
+    }
+    const auto imp_total = static_cast<std::uint32_t>(12U + str_tbl.size() + lib_entries.size());
+    (void)append_zeros(imp_total);
+    StoreBigEndian<std::uint32_t>(xex.data() + imp_off + 0U, imp_total);
+    StoreBigEndian<std::uint32_t>(xex.data() + imp_off + 4U,
+                                  static_cast<std::uint32_t>(str_tbl.size()));
+    StoreBigEndian<std::uint32_t>(xex.data() + imp_off + 8U,
+                                  static_cast<std::uint32_t>(unique_libs.size()));
+    std::memcpy(xex.data() + imp_off + 12U, str_tbl.data(), str_tbl.size());
+    std::memcpy(xex.data() + imp_off + 12U + str_tbl.size(), lib_entries.data(),
+                lib_entries.size());
+    add_opt(Xex2OptHeaderKey::kImportLibraries, imp_off);
+
+    align_hdr(16U);
+    const auto sec_off = static_cast<std::uint32_t>(xex.size());
+    (void)append_zeros(sizeof(Xex2RawSecurityInfo));
+    StoreBigEndian<std::uint32_t>(xex.data() + sec_off + 0x000U, sizeof(Xex2RawSecurityInfo));
+    StoreBigEndian<std::uint32_t>(xex.data() + sec_off + 0x004U, k_pt_img_size);
+    StoreBigEndian<std::uint32_t>(xex.data() + sec_off + 0x10CU,
+                                  static_cast<std::uint32_t>(Xex2ImageFlags::kPageSize4KB));
+    StoreBigEndian<std::uint32_t>(xex.data() + sec_off + 0x110U, k_pt_img_base);
+    StoreBigEndian<std::uint32_t>(xex.data() + sec_off + 0x128U,
+                                  static_cast<std::uint32_t>(unique_libs.size()));
+    StoreBigEndian<std::uint32_t>(xex.data() + sec_off + 0x178U, 0xFFFFFFFFU);
+    StoreBigEndian<std::uint32_t>(xex.data() + sec_off + 0x17CU, 0x000000FFU);
+
+    align_hdr(0x100U);
+    const auto pe_data_offset = static_cast<std::uint32_t>(xex.size());
+    StoreBigEndian<std::uint32_t>(xex.data() + 0x00U, kXex2Magic);
+    StoreBigEndian<std::uint32_t>(
+        xex.data() + 0x04U,
+        static_cast<std::uint32_t>(Xex2ModuleFlags::kTitle | Xex2ModuleFlags::kUserMode));
+    StoreBigEndian<std::uint32_t>(xex.data() + 0x08U, pe_data_offset);
+    StoreBigEndian<std::uint32_t>(xex.data() + 0x10U, sec_off);
+    StoreBigEndian<std::uint32_t>(xex.data() + 0x14U, k_opt_count);
+    for (std::size_t i = 0U; i < opts.size(); ++i) {
+      const std::size_t off = sizeof(Xex2RawHeader) + (i * sizeof(Xex2RawOptHeader));
+      StoreBigEndian<std::uint32_t>(xex.data() + off + 0U, opts[i].key);
+      StoreBigEndian<std::uint32_t>(xex.data() + off + 4U, opts[i].value);
+    }
+    xex.insert(xex.end(), pe.begin(), pe.end());
+
+    const auto edge_script = PlaytestScript::LoadFromString(R"(
+name = "hold_then_press_edge_probe"
+default_max_ms = 2000
+sample_interval_ms = 4
+
+[[steps]]
+action = "wait"
+label = "boot_wait"
+duration_ms = 30
+
+[[steps]]
+action = "hold"
+label = "hold_a"
+button = "A"
+duration_ms = 40
+
+[[steps]]
+action = "press"
+label = "press_a_while_held"
+button = "A"
+duration_ms = 40
+release_after_ms = 60
+
+[[steps]]
+action = "wait"
+label = "settle"
+duration_ms = 200
+)");
+    REQUIRE(edge_script.ok);
+
+    PlaytestRunConfig run_cfg{};
+    run_cfg.output_dir = scratch_root / "edge_run";
+    run_cfg.max_ms = 2000U;
+    run_cfg.emit_auto_issues = false;
+
+    const PlaytestReport rep =
+        PlaytestHarness::RunXexBuffer("edge_probe.xex", xex, emu_cfg, *edge_script.script, run_cfg);
+    REQUIRE(rep.boot.ok);
+    CHECK_FALSE(rep.boot.crashed);
+    CHECK(rep.boot.stop_reason == "title_terminated");
+    CHECK(rep.boot.exit_code == 0x00020202U);
+    CHECK(fs::is_directory(run_cfg.output_dir / "content"));
+  }
+
+  fs::remove_all(scratch_root, ec);
+}
+
+TEST_CASE(
+    "HwGoldenVerifier enforces Tier-2 .xlaot AOT parity & real Metal 4.1 PM4 gating across Suites "
+    "3-6",
+    "[runtime][playtest][hw_golden][sprint7]") {
+  const fs::path repo_root =
+      fs::path(__FILE__).parent_path().parent_path().parent_path().parent_path();
+  const fs::path fixtures_dir = repo_root / "tests" / "hw_fixtures";
+  REQUIRE(fs::is_directory(fixtures_dir));
+
+  const bool has_live_metal4 = xello::gpu::metal4::ProbeMetal4Capabilities().MeetsMinimumFloor();
+  constexpr std::array<std::string_view, 4U> k_gpu_suites = {
+      "hw_xenos_edram_alias",
+      "hw_xenos_msaa_centroid",
+      "hw_xenos_alu_cube_kill",
+      "hw_xenos_memexport_tess",
+  };
+
+  // 1. Optional live GPU mode (try_live_metal4=true, require_live_metal4=false):
+  //    Passes 7/7 in both host Metal 4.1 (checking all 4 GPU suites live) and offline sandboxed CI
+  //    (cleanly skipping live GPU parity without fabricating fake Metal results).
+  HwGoldenVerifyOptions opt_gpu{};
+  opt_gpu.fixtures_dir = fixtures_dir;
+  opt_gpu.try_live_metal4 = true;
+  opt_gpu.require_live_metal4 = false;
+  const HwGoldenVerifySummary opt_summary = HwGoldenVerifier::Verify(opt_gpu);
+  INFO(HwGoldenVerifier::FormatTableReport(opt_summary));
+  REQUIRE(opt_summary.ok);
+  CHECK(opt_summary.passed);
+  CHECK(opt_summary.suites_passed == 7U);
+  for (const auto& s : opt_summary.suites) {
+    if (s.suite_id == "hw_vmx128_d3d_pack" || s.suite_id == "hw_ppc_llsc_mem") {
+      CHECK(s.tier2_aot_parity_checked);
+      CHECK(s.tier2_aot_parity_passed);
+    } else if (std::ranges::find(k_gpu_suites, s.suite_id) != k_gpu_suites.end()) {
+      CHECK(s.live_gpu_parity_checked == has_live_metal4);
+      CHECK(s.live_gpu_parity_passed);
+      if (has_live_metal4) {
+        CHECK(s.live_gpu_crc32 != 0U);
+      }
+    }
+  }
+
+  // 2. Strict live GPU mode (try_live_metal4=true, require_live_metal4=true):
+  //    On live Apple9 + Metal 4.1 hardware, all 4 GPU suites must execute real PM4 command buffers
+  //    against Metal4GraphicsSystem and produce non-zero resolved CRCs. In sandboxed CI without a
+  //    GPU, all 4 GPU suites must fail explicitly (never fake a Metal pass).
+  for (const std::string_view suite_id : k_gpu_suites) {
+    HwGoldenVerifyOptions req_gpu{};
+    req_gpu.fixtures_dir = fixtures_dir;
+    req_gpu.suite_filter = std::string(suite_id);
+    req_gpu.try_live_metal4 = true;
+    req_gpu.require_live_metal4 = true;
+    const HwGoldenVerifySummary req_sum = HwGoldenVerifier::Verify(req_gpu);
+    REQUIRE(req_sum.ok);
+    REQUIRE(req_sum.suites.size() == 1U);
+    const auto& s = req_sum.suites[0];
+    INFO("Strict Metal4 Suite=" << s.suite_id << " err=" << s.error_message);
+    CHECK(s.live_gpu_parity_checked);
+    if (has_live_metal4) {
+      CHECK(req_sum.passed);
+      CHECK(s.passed);
+      CHECK(s.live_gpu_parity_passed);
+      CHECK(s.live_gpu_crc32 != 0U);
+      const std::string json = HwGoldenVerifier::SerializeJsonReport(req_sum);
+      CHECK(json.find(R"("live_gpu_crc32": "0x)") != std::string::npos);
+    } else {
+      CHECK_FALSE(req_sum.passed);
+      CHECK_FALSE(s.passed);
+      CHECK_FALSE(s.live_gpu_parity_passed);
+      CHECK(s.error_message.find("Live Apple9 + Metal 4.1 GPU unavailable") != std::string::npos);
     }
   }
 }

@@ -122,6 +122,7 @@ XELLO_ROV_CONST XELLO_ROV_UINT32 k_edram_rov_resolve_flag_clear_edram = 1U << 4U
 XELLO_ROV_CONST XELLO_ROV_UINT32 k_edram_rov_resolve_flag_signed_dest = 1U << 5U;
 XELLO_ROV_CONST XELLO_ROV_UINT32 k_edram_rov_resolve_flag_edram_expand_32 = 1U << 6U;
 XELLO_ROV_CONST XELLO_ROV_UINT32 k_edram_rov_resolve_flag_raw_copy = 1U << 7U;
+XELLO_ROV_CONST XELLO_ROV_UINT32 k_edram_rov_resolve_flag_integer_dest = 1U << 8U;
 
 // EdramRovDepthTransferParams::flags bits.
 XELLO_ROV_CONST XELLO_ROV_UINT32 k_edram_rov_depth_xfer_flag_guest_tiled = 1U << 0U;

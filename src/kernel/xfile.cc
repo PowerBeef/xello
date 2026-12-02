@@ -343,7 +343,9 @@ void XFile::set_directory_enum_pattern(std::string pattern) {
 }
 
 void XFile::OnAllHandlesClosed() {
-  Close();
+  // `[S6-KRN-03]`: Keep `vfs_file_` open until `~XFile()` runs when the final `ObjectRef<XFile>`
+  // drops so in-flight overlapped async IRPs holding a pointer reference complete cleanly even if
+  // the guest closes the file handle immediately after issuing `NtReadFile` / `NtWriteFile`.
 }
 
 bool XFile::IsSignaledLocked(std::uint32_t /*waiter_thread_id*/, bool /*entered_wait*/,

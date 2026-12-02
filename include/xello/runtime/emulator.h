@@ -87,6 +87,7 @@ struct EmulatorConfig {
   std::filesystem::path dlc_dir;
   std::filesystem::path system_update_dir;
   std::filesystem::path content_root;
+  std::filesystem::path profile_root;
   std::filesystem::path aot_cache_dir;
   std::filesystem::path shader_cache_dir;
   bool enable_aot_cache = true;
@@ -237,6 +238,12 @@ class Emulator {
   std::size_t InvalidateGuestCodeRange(std::uint32_t guest_addr, std::uint32_t size);
 
   // Phase 8 MetalFX 4.1, 120 Hz ProMotion VRR & Native EDR/HDR presentation controls.
+  using PostProfileAppliedCallback = std::function<void()>;
+  void SetPostProfileAppliedCallback(PostProfileAppliedCallback callback);
+  // Applies any presentation settings (HDR/EDR headroom, VRR target FPS, layer config) deferred
+  // while SyncRuntimeCVarsToSubsystems/SetHdrEdrEnabled/SetTargetFps ran off the main thread.
+  void SyncPresentationSettingsOnMainThread();
+
   void SetUpscalerMode(xello::gpu::metal4::UpscalerMode mode);
   [[nodiscard]] xello::gpu::metal4::UpscalerMode GetUpscalerMode() const noexcept;
   void SetFrameInterpolationEnabled(bool enabled);
@@ -299,6 +306,7 @@ class Emulator {
   std::atomic<std::uint64_t> resolve_calls_since_enqueue_{0U};
 
   mutable std::mutex presentation_mutex_;
+  std::atomic<bool> presentation_sync_pending_{false};
   xello::gpu::metal4::UpscalerMode upscaler_mode_ = xello::gpu::metal4::UpscalerMode::kSpatial;
   bool frame_interpolation_enabled_ = false;
   bool hdr_edr_enabled_ = true;
@@ -308,10 +316,15 @@ class Emulator {
   std::uint32_t resolution_scale_ = 1U;
   float max_edr_headroom_ = 1.0F;
   void* attached_metal_layer_ = nullptr;
+  PostProfileAppliedCallback post_profile_applied_callback_;
 
   Patcher patcher_;
   TelemetryCollector telemetry_;
 };
+
+// Registers core runtime CVars (`cpu.jit_code_cache_mb`, `cpu.clock_scale`,
+// `telemetry.capture_frame`) idempotently in CVarRegistry::Instance().
+void RegisterRuntimeCVars();
 
 std::string_view ModuleName() noexcept;
 

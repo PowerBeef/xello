@@ -949,8 +949,9 @@ void EmitRovEdramHelpers(std::ostringstream& out) {
   out << "  }\n";
   out << "}\n\n";
 
-  out << "inline bool xenos_rov_edram_om_commit(\n";
+  out << "inline uint xenos_rov_edram_om_commit(\n";
   out << "    device uint* edram_rov_buffer,\n";
+  out << "    device atomic_uint* rov_occlusion_counter,\n";
   out << "    constant XelloRovOmParams& rov_params,\n";
   out << "    constant XelloSystemConstants& sys,\n";
   out << "    uint2 pixel_coord,\n";
@@ -959,14 +960,19 @@ void EmitRovEdramHelpers(std::ostringstream& out) {
   out << "    float base_frag_z,\n";
   out << "    float dz_dx,\n";
   out << "    float dz_dy,\n";
-  out << "    XelloRovPixelOut out) {\n";
+  out << "    XelloRovPixelOut out,\n";
+  out << "    thread bool& out_wrote_ds_on_fail) {\n";
+  out << "  out_wrote_ds_on_fail = false;\n";
   out << "  // 1. Alpha Test (RB_COLORCONTROL::alpha_test_enable against sys.alpha_test_ref).\n";
   out << "  if ((rov_params.flags & (1u << 5u)) != 0u) {\n";
   out << "    const uint alpha_func = (rov_params.flags >> 6u) & 7u;\n";
   out << "    if (!xenos_rov_compare_f32(out.color0.a, sys.alpha_test_ref, alpha_func)) {\n";
-  out << "      return false;\n";
+  out << "      return 0u;\n";
   out << "    }\n";
   out << "  }\n";
+  out << "  const uint pitch_32 = rov_params.edram_pitch_tiles & 0xFFFFu;\n";
+  out << "  const uint pitch_64_raw = rov_params.edram_pitch_tiles >> 16u;\n";
+  out << "  const uint pitch_64 = (pitch_64_raw != 0u) ? pitch_64_raw : (pitch_32 * 2u);\n";
   out << "  const uint sample_count = (rov_params.msaa_samples >= 2u) ? 4u\n";
   out << "                          : ((rov_params.msaa_samples == 1u) ? 2u : 1u);\n";
   out << "  const bool raw_dc = (rov_params.flags & (1u << 1u)) != 0u;\n";
@@ -1004,14 +1010,21 @@ void EmitRovEdramHelpers(std::ostringstream& out) {
   out << "                                                       rov_params);\n";
   out << "  const bool ds_active = depth_test_en || depth_write_en || stencil_en || "
          "depth_bounds_en;\n";
-  out << "  bool any_sample_passed = false;\n";
+  out << "  uint passed_samples = 0u;\n";
   out << "  bool wrote_ds_on_fail = false;\n";
   out << "  float4 rt_colors[4] = { out.color0, out.color1, out.color2, out.color3 };\n";
+  out << "  if (sys.rt_color_exp_bias_packed != 0u) {\n";
+  out << "    for (uint rt_eb_i = 0u; rt_eb_i < 4u; ++rt_eb_i) {\n";
+  out << "      const int rt_eb = int((sys.rt_color_exp_bias_packed >> (rt_eb_i * 8u)) << 24u) "
+         ">> 24;\n";
+  out << "      if (rt_eb != 0) { rt_colors[rt_eb_i] = ldexp(rt_colors[rt_eb_i], int4(rt_eb)); }\n";
+  out << "    }\n";
+  out << "  }\n";
   out << "  for (uint s = 0u; s < sample_count; ++s) {\n";
   out << "    if ((sample_mask_in & (1u << s)) == 0u) { continue; }\n";
   out << "    if (ds_active) {\n";
   out << "      const uint dw = xenos_rov_sample_word_offset(\n";
-  out << "          pixel_coord, s, rov_params.depth_edram_base, rov_params.edram_pitch_tiles,\n";
+  out << "          pixel_coord, s, rov_params.depth_edram_base, pitch_32,\n";
   out << "          rov_params.msaa_samples, false, swap_depth_cols);\n";
   out << "      const uint old_ds = edram_rov_buffer[dw];\n";
   out << "      const uint old_d24 = (old_ds >> 8u) & 0xFFFFFFu;\n";
@@ -1073,7 +1086,7 @@ void EmitRovEdramHelpers(std::ostringstream& out) {
   out << "      const uint new_ds = (out_d24 << 8u) | out_s8;\n";
   out << "      if (new_ds != old_ds) { edram_rov_buffer[dw] = new_ds; }\n";
   out << "    }\n";
-  out << "    any_sample_passed = true;\n";
+  out << "    ++passed_samples;\n";
   out << "    for (uint rt = 0u; rt < 4u; ++rt) {\n";
   out << "      if ((rov_params.color_rt_mask & (1u << rt)) == 0u) { continue; }\n";
   out << "      if ((out.color_written_mask & (1u << rt)) == 0u) { continue; }\n";
@@ -1083,8 +1096,7 @@ void EmitRovEdramHelpers(std::ostringstream& out) {
   out << "      const bool rt_64bpp = xenos_rov_is_64bpp(fmt);\n";
   out << "      uint cw = xenos_rov_sample_word_offset(pixel_coord, s,\n";
   out << "                                             rov_params.color_edram_base[rt],\n";
-  out << "                                             rov_params.edram_pitch_tiles * (rt_64bpp ? "
-         "2u : 1u),\n";
+  out << "                                             rt_64bpp ? pitch_64 : pitch_32,\n";
   out << "                                             rov_params.msaa_samples,\n";
   out << "                                             rt_64bpp, false);\n";
   out << "      const bool need_dst_read =\n";
@@ -1101,11 +1113,16 @@ void EmitRovEdramHelpers(std::ostringstream& out) {
   out << "      xenos_rov_write_color(edram_rov_buffer, cw, fmt, final_c);\n";
   out << "    }\n";
   out << "  }\n";
-  out << "  if (!any_sample_passed && wrote_ds_on_fail) {\n";
+  out << "  out_wrote_ds_on_fail = wrote_ds_on_fail;\n";
+  out << "  if (passed_samples != 0u && ((rov_params.flags & (1u << 12u)) != 0u)) {\n";
+  out << "    atomic_fetch_add_explicit(rov_occlusion_counter, passed_samples,\n";
+  out << "                              memory_order_relaxed);\n";
+  out << "  }\n";
+  out << "  if (passed_samples == 0u && wrote_ds_on_fail) {\n";
   out << "    atomic_thread_fence(mem_flags::mem_device, memory_order_relaxed, "
          "thread_scope_device);\n";
   out << "  }\n";
-  out << "  return any_sample_passed;\n";
+  out << "  return passed_samples;\n";
   out << "}\n\n";
 
   out << "#endif  // XELLO_ROV_OM_HELPER_DEFINED\n\n";
@@ -1142,7 +1159,8 @@ void EmitCommonPreamble(std::ostringstream& out, bool needs_vfetch_helpers, bool
   out << "  float4 user_clip_planes[6];\n";
   out << "  uint user_clip_plane_mask;\n";
   out << "  uint texture_pwl_gamma_mask;\n";
-  out << "  uint2 padding_2;\n";
+  out << "  uint rt_color_exp_bias_packed;\n";
+  out << "  uint padding_2;\n";
   out << "};\n\n";
 
   // Canonical [[buffer(2)]] XelloFetchConstants.
@@ -1568,6 +1586,7 @@ struct EmitterContext {
   bool mesh_vs_mode = false;
   bool emit_alpha_test = false;
   bool has_color0 = true;
+  std::uint8_t active_color_mask = 0x1U;
   bool uses_vfetch = false;
   bool uses_tex_state = false;
   std::array<EdramBlendMode, max_color_targets> active_rt_blend_modes = {
@@ -1868,6 +1887,9 @@ void EmitVectorAluExpr(const IrAluStmt& alu, const EmitterContext& ctx, std::ost
       rhs = std::format("xenos_max({}_a, {})", var, b);
       break;
     }
+    default:
+      rhs = "float4(0.0f)";
+      break;
   }
 
   if (alu.vector_clamp) {
@@ -2044,6 +2066,7 @@ void EmitScalarAluExpr(const IrAluStmt& alu, const EmitterContext& ctx, std::ost
       rhs = "ps";
       break;
     case AluScalarOpcode::kReserved41:
+    default:
       rhs = "0.0f";
       break;
   }
@@ -2511,6 +2534,12 @@ void EmitTFetchStmt(const IrTFetchStmt& tf, EmitterContext& ctx, std::ostringstr
                tex_slot_idx);
     out << ip << std::format("  {0}.rgb = xenos_pwl_decode_rgb({0}.rgb);\n", var);
     out << ip << "}\n";
+    out << ip << "{\n";
+    out << ip
+        << std::format("  const int tex_ea = int(fetch_consts.texture_fetch[{}u].z << 9u) >> 26;\n",
+                       tex_slot_idx);
+    out << ip << std::format("  if (tex_ea != 0) {{ {0} = ldexp({0}, int4(tex_ea)); }}\n", var);
+    out << ip << "}\n";
   }
 
   const std::string dst_expr =
@@ -2565,31 +2594,29 @@ void EmitShaderEpilogue(const EmitterContext& ctx, std::ostringstream& out, std:
            "sys.ndc_z_offset;\n";
     out << pad << "return out;\n";
   } else if (ctx.rov_mode) {
-    if (ctx.ps_memexport_guard) {
-      out << pad << "if (!memexport_killed && !out.killed) {\n";
-      out << pad << "  const bool rov_alpha_killed = ((rov_params.flags & (1u << 5u)) != 0u) &&\n";
-      out << pad
-          << "      !xenos_rov_compare_f32(out.color0.a, sys.alpha_test_ref, "
-             "(rov_params.flags >> 6u) & 7u);\n";
-      out << pad << "  if (!rov_alpha_killed) {\n";
-      out << pad
-          << "    xenos_ps_memexport_commit_all(guest_ram, fetch_consts, memexport_ps_q, "
-             "memexport_addr,\n";
-      out << pad
-          << "                                  memexport_addr_valid, memexport_stream_idx, "
-             "memexport_data,\n";
-      out << pad << "                                  memexport_written_mask);\n";
-      out << pad << "  }\n";
-      out << pad << "}\n";
-    }
     out << pad << "if (!out.killed) {\n";
     out << pad << "  uint2 pixel_coord = uint2(stage_in.position.xy);\n";
     out << pad << "  float base_frag_z = out.writes_depth ? out.depth : stage_in.position.z;\n";
+    out << pad << "  bool rov_wrote_ds_on_fail = false;\n";
+    out << pad << "  uint rov_passed_samples = xenos_rov_edram_om_commit(\n";
+    out << pad << "      edram_rov_buffer, rov_occlusion_counter, rov_params, sys, pixel_coord,\n";
     out << pad
-        << "  if (!xenos_rov_edram_om_commit(edram_rov_buffer, rov_params, sys, pixel_coord,\n";
-    out << pad
-        << "                                 sample_mask_in, is_front_facing, base_frag_z,\n";
-    out << pad << "                                 rov_dz_dx, rov_dz_dy, out)) {\n";
+        << "      sample_mask_in, is_front_facing, base_frag_z, rov_dz_dx, rov_dz_dy, out,\n";
+    out << pad << "      rov_wrote_ds_on_fail);\n";
+    out << pad << "  if (rov_passed_samples != 0u) {\n";
+    if (ctx.ps_memexport_guard) {
+      // S6-GPU-04: Commit PS memexport strictly AFTER ROV alpha/depth-bounds/stencil/Z pass.
+      out << pad << "    if (!memexport_killed) {\n";
+      out << pad
+          << "      xenos_ps_memexport_commit_all(guest_ram, fetch_consts, memexport_ps_q, "
+             "memexport_addr,\n";
+      out << pad
+          << "                                    memexport_addr_valid, memexport_stream_idx, "
+             "memexport_data,\n";
+      out << pad << "                                    memexport_written_mask);\n";
+      out << pad << "    }\n";
+    }
+    out << pad << "  } else if (!rov_wrote_ds_on_fail) {\n";
     out << pad << "    discard_fragment();\n";
     out << pad << "  }\n";
     out << pad << "} else {\n";
@@ -2624,6 +2651,24 @@ void EmitShaderEpilogue(const EmitterContext& ctx, std::ostringstream& out, std:
       out << pad << "                                memexport_written_mask);\n";
       out << pad << "}\n";
     }
+    out << pad << "// Per-RT RB_COLOR_INFO::color_exp_bias (after alpha test & PS memexport).\n";
+    out << pad << "if (sys.rt_color_exp_bias_packed != 0u) {\n";
+    for (std::uint32_t i = 0U; i < max_color_targets; ++i) {
+      if ((ctx.active_color_mask & (1U << i)) != 0U) {
+        out << pad << "  {\n";
+        out << pad
+            << std::format(
+                   "    const int rt_eb = int((sys.rt_color_exp_bias_packed >> {}u) << 24u) >> "
+                   "24;\n",
+                   i * 8U);
+        out << pad
+            << std::format(
+                   "    if (rt_eb != 0) {{ out.color{0} = ldexp(out.color{0}, int4(rt_eb)); }}\n",
+                   i);
+        out << pad << "  }\n";
+      }
+    }
+    out << pad << "}\n";
     for (std::uint32_t i = 0U; i < max_color_targets; ++i) {
       const EdramBlendMode mode = ctx.active_rt_blend_modes[i];
       if (mode == EdramBlendMode::kNone) {
@@ -3616,6 +3661,7 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
       .mesh_vs_mode = mesh_vs_mode,
       .emit_alpha_test = tier_a_alpha_test,
       .has_color0 = (active_color_mask & 0x1U) != 0U,
+      .active_color_mask = active_color_mask,
       .uses_tex_state = false,
       .active_rt_blend_modes = {},
       .prog_blend_read_mask = 0U,
@@ -3881,6 +3927,9 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
     extra_decls.push_back(
         std::format("    device uint* edram_rov_buffer [[buffer({}), raster_order_group(0)]]",
                     rov_edram_buffer_index));
+    extra_decls.push_back(
+        std::format("    device atomic_uint* rov_occlusion_counter [[buffer({})]]",
+                    rov_occlusion_buffer_index));
   }
   for (const auto& tb : meta.texture_bindings) {
     if (helper_callable_sig) {
@@ -3933,6 +3982,9 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
   out << "  (void)float_consts;\n";
   out << "  (void)fetch_consts;\n";
   out << "  (void)guest_ram;\n";
+  if (rov_mode) {
+    out << "  (void)rov_occlusion_counter;\n";
+  }
 
   // Initialize Xenos register file, previous vector/scalar results, address/loop/predicate state.
   out << std::format("  float4 r[{}];\n", ctx.gpr_array_size);

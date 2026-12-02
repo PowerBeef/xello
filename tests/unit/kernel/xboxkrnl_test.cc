@@ -4753,3 +4753,734 @@ TEST_CASE("xboxkrnl lock-free KeEnterCriticalRegion, SpinLock contention, and CS
   CHECK(static_cast<std::int32_t>(fx.mem.Read<std::uint32_t>(
             reinit_cs_va + offsetof(GuestRtlCriticalSection, lock_count))) == -1);
 }
+
+TEST_CASE(
+    "Sprint 7: KeTimeStampBundle 24B layout, XEX2 page descriptors, XexLoadImage DllMain, and "
+    "XeCrypt RSA/PKCS#1 v1.5",
+    "[kernel][xboxkrnl][sprint7]") {
+  // 1. Authentic 24-byte KeTimeStampBundle (+0x00 interrupt_time, +0x08 system_time,
+  //    +0x10 tick_count) refreshes monotonically in milliseconds.
+  {
+    XboxkrnlFixture fx;
+    const std::uint32_t bundle_va = fx.ks.ke_timestamp_bundle_guest_addr();
+    REQUIRE(bundle_va != 0U);
+    static_assert(sizeof(GuestTimestampBundle) == 24U);
+    static_assert(offsetof(GuestTimestampBundle, tick_count) == 0x10U);
+
+    fx.ks.RefreshKeTimeStampBundle();
+    GuestTimestampBundle b0{};
+    fx.mem.CopyFromGuest(&b0, bundle_va, sizeof(b0));
+    std::this_thread::sleep_for(std::chrono::milliseconds(6));
+    auto ctx = fx.MakeCtx({});
+    KeQueryInterruptTime(fx.ks, ctx);
+    GuestTimestampBundle b1{};
+    fx.mem.CopyFromGuest(&b1, bundle_va, sizeof(b1));
+
+    CHECK(b1.interrupt_time.Value() > b0.interrupt_time.Value());
+    CHECK(b1.system_time.Value() > b0.system_time.Value());
+    CHECK(b1.tick_count.Value() >= b0.tick_count.Value() + 1U);
+    CHECK(b1.tick_count.Value() ==
+          static_cast<std::uint32_t>(b1.interrupt_time.Value() / 10000ULL));
+  }
+
+  // 2. XEX2 ApplySectionProtections honors XEX2 page_descriptors over discardable PE sections
+  //    (Halo 4 `.XBLD`/`.reloc` overlapping writable data/resources).
+  {
+    using xello::base::AlignUp;
+    using xello::base::StoreBigEndian;
+    using xello::base::StoreLittleEndian;
+
+    XboxkrnlFixture fx;
+    constexpr std::uint32_t base_addr = 0x82400000U;
+    constexpr std::uint32_t image_size = 0x4000U;
+    std::vector<std::byte> pe(image_size, std::byte{0});
+    auto* pe_u8 = reinterpret_cast<std::uint8_t*>(pe.data());
+
+    StoreLittleEndian<std::uint16_t>(pe_u8 + 0x00U, 0x5A4DU);
+    constexpr std::uint32_t pe_off = 0x80U;
+    StoreLittleEndian<std::uint32_t>(pe_u8 + 0x3CU, pe_off);
+    StoreLittleEndian<std::uint32_t>(pe_u8 + pe_off, 0x00004550U);
+    StoreLittleEndian<std::uint16_t>(pe_u8 + pe_off + 4U, 0x01F2U);
+    StoreLittleEndian<std::uint16_t>(pe_u8 + pe_off + 6U, 3U);
+    StoreLittleEndian<std::uint16_t>(pe_u8 + pe_off + 20U, 0xE0U);
+    StoreLittleEndian<std::uint16_t>(pe_u8 + pe_off + 22U, 0x0102U);
+
+    const std::size_t opt_off = pe_off + 24U;
+    StoreLittleEndian<std::uint16_t>(pe_u8 + opt_off + 0U, 0x010BU);
+    StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 16U, 0x1000U);
+    StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 28U, base_addr);
+    StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 56U, image_size);
+    StoreLittleEndian<std::uint32_t>(pe_u8 + opt_off + 92U, 16U);
+
+    const auto write_sec = [&](std::size_t idx, std::string_view name, std::uint32_t rva,
+                               std::uint32_t vsize, std::uint32_t chars) {
+      std::uint8_t* s = pe_u8 + opt_off + 0xE0U + (idx * 40U);
+      for (std::size_t i = 0U; i < std::min<std::size_t>(name.size(), 8U); ++i) {
+        s[i] = static_cast<std::uint8_t>(name[i]);
+      }
+      StoreLittleEndian<std::uint32_t>(s + 8U, vsize);
+      StoreLittleEndian<std::uint32_t>(s + 12U, rva);
+      StoreLittleEndian<std::uint32_t>(s + 16U, vsize);
+      StoreLittleEndian<std::uint32_t>(s + 20U, rva);
+      StoreLittleEndian<std::uint32_t>(s + 36U, chars);
+    };
+    write_sec(0U, ".text", 0x1000U, 0x1000U, 0x60000020U);
+    write_sec(1U, ".rdata", 0x2000U, 0x1000U, 0x40000040U);
+    // Discardable read-only PE section at RVA 0x3000 overridden by RW XEX2 page descriptor.
+    write_sec(2U, ".XBLD", 0x3000U, 0x1000U, 0x42000040U);
+    StoreBigEndian<std::uint32_t>(pe_u8 + 0x1000U, ppc_blr);
+
+    std::vector<std::byte> hdr;
+    const auto append_zeros = [&](std::size_t n) -> std::size_t {
+      const std::size_t off = hdr.size();
+      hdr.resize(off + n, std::byte{0});
+      return off;
+    };
+    const auto align_hdr = [&](std::size_t align) {
+      hdr.resize(AlignUp<std::size_t>(hdr.size(), align), std::byte{0});
+    };
+
+    constexpr std::uint32_t opt_count = 3U;
+    (void)append_zeros(sizeof(Xex2RawHeader) + (opt_count * sizeof(Xex2RawOptHeader)));
+    std::vector<Xex2OptHeader> opts;
+    align_hdr(4U);
+    const auto fmt_off = static_cast<std::uint32_t>(hdr.size());
+    (void)append_zeros(8U);
+    StoreBigEndian<std::uint32_t>(hdr.data() + fmt_off + 0U, 8U);
+    StoreBigEndian<std::uint16_t>(hdr.data() + fmt_off + 4U,
+                                  static_cast<std::uint16_t>(Xex2EncryptionType::kNotEncrypted));
+    StoreBigEndian<std::uint16_t>(hdr.data() + fmt_off + 6U,
+                                  static_cast<std::uint16_t>(Xex2CompressionType::kNone));
+    opts.push_back(
+        {.key = static_cast<std::uint32_t>(Xex2OptHeaderKey::kBaseFileFormat), .value = fmt_off});
+    opts.push_back({.key = static_cast<std::uint32_t>(Xex2OptHeaderKey::kEntryPoint),
+                    .value = base_addr + 0x1000U});
+    opts.push_back({.key = static_cast<std::uint32_t>(Xex2OptHeaderKey::kImageBaseAddress),
+                    .value = base_addr});
+
+    align_hdr(16U);
+    const auto sec_off = static_cast<std::uint32_t>(hdr.size());
+    (void)append_zeros(sizeof(Xex2RawSecurityInfo) + (4U * sizeof(Xex2RawPageDescriptor)));
+    StoreBigEndian<std::uint32_t>(hdr.data() + sec_off + 0x000U, sizeof(Xex2RawSecurityInfo));
+    StoreBigEndian<std::uint32_t>(hdr.data() + sec_off + 0x004U, image_size);
+    StoreBigEndian<std::uint32_t>(hdr.data() + sec_off + 0x10CU,
+                                  static_cast<std::uint32_t>(Xex2ImageFlags::kPageSize4KB));
+    StoreBigEndian<std::uint32_t>(hdr.data() + sec_off + 0x110U, base_addr);
+    StoreBigEndian<std::uint32_t>(hdr.data() + sec_off + 0x180U, 4U);  // 4 page descriptors
+    // Page 0: RO (info=3), Page 1: RX (info=1), Page 2: RO (info=3), Page 3: RW (info=2)
+    const std::array<std::uint32_t, 4> pds = {(1U << 4U) | 3U, (1U << 4U) | 1U, (1U << 4U) | 3U,
+                                              (1U << 4U) | 2U};
+    for (std::size_t i = 0U; i < pds.size(); ++i) {
+      StoreBigEndian<std::uint32_t>(
+          hdr.data() + sec_off + sizeof(Xex2RawSecurityInfo) + (i * sizeof(Xex2RawPageDescriptor)),
+          pds[i]);
+    }
+
+    align_hdr(0x100U);
+    const auto pe_data_offset = static_cast<std::uint32_t>(hdr.size());
+    StoreBigEndian<std::uint32_t>(hdr.data() + 0x00U, kXex2Magic);
+    StoreBigEndian<std::uint32_t>(hdr.data() + 0x04U,
+                                  static_cast<std::uint32_t>(Xex2ModuleFlags::kTitle));
+    StoreBigEndian<std::uint32_t>(hdr.data() + 0x08U, pe_data_offset);
+    StoreBigEndian<std::uint32_t>(hdr.data() + 0x10U, sec_off);
+    StoreBigEndian<std::uint32_t>(hdr.data() + 0x14U, opt_count);
+    for (std::size_t i = 0U; i < opts.size(); ++i) {
+      const std::size_t off = sizeof(Xex2RawHeader) + (i * sizeof(Xex2RawOptHeader));
+      StoreBigEndian<std::uint32_t>(hdr.data() + off + 0U, opts[i].key);
+      StoreBigEndian<std::uint32_t>(hdr.data() + off + 4U, opts[i].value);
+    }
+    hdr.insert(hdr.end(), pe.begin(), pe.end());
+
+    XexModule mod;
+    const auto load_res = mod.LoadFromBuffer("pd_test.xex", hdr, &fx.mem, XexKeyRing{});
+    REQUIRE(load_res.ok());
+    const auto ro_entry = fx.mem.shadow_page_table().LoadAddress(base_addr + 0x2000U);
+    const auto rw_entry = fx.mem.shadow_page_table().LoadAddress(base_addr + 0x3000U);
+    CHECK(ro_entry.Access() != xello::memory::PageAccess::kNoAccess);
+    CHECK_FALSE(ro_entry.IsWritable());
+    CHECK(rw_entry.Access() != xello::memory::PageAccess::kNoAccess);
+    CHECK(rw_entry.IsWritable());
+    fx.mem.Write<std::uint32_t>(base_addr + 0x3000U, 0x12345678U);
+    CHECK(fx.mem.Read<std::uint32_t>(base_addr + 0x3000U) == 0x12345678U);
+  }
+
+  // 3. XexLoadImage invokes DllMain(handle, DLL_PROCESS_ATTACH=1, 0) strictly once per newly
+  //    loaded non-main executable XEX2 DLL (Forza Motorsport 4 XMediaFacade_default.xex fix).
+  {
+    using xello::base::StoreBigEndian;
+
+    XboxkrnlFixture fx(/*init_backend=*/true);
+    const std::uint32_t log_va = fx.scratch + 0x100U;
+    fx.mem.ZeroGuest(log_va, 0x40U);
+
+    constexpr std::uint32_t dll_base = 0x82600000U;
+    auto dll_bytes = BuildMinimalTestXex2(dll_base, 0x4D530910U, /*with_export=*/true);
+    // Locate PE offset from XEX header (+0x08) and emit DllMain at PE RVA 0x1000:
+    //   r8 = log_va; stw r3, 0(r8); stw r4, 4(r8); stw r5, 8(r8);
+    //   lwz r9, 12(r8); addi r9, r9, 1; stw r9, 12(r8); li r3, 1; blr
+    const auto pe_off = xello::base::LoadBigEndian<std::uint32_t>(dll_bytes.data() + 8U);
+    const std::array<std::uint32_t, 10> dll_main_code = {
+        PpcAddis(8U, 0U, static_cast<std::int16_t>(log_va >> 16U)),
+        PpcOri(8U, 8U, static_cast<std::uint16_t>(log_va & 0xFFFFU)),
+        PpcStw(3U, 8U, 0),
+        PpcStw(4U, 8U, 4),
+        PpcStw(5U, 8U, 8),
+        PpcLwz(9U, 8U, 12),
+        PpcAddi(9U, 9U, 1),
+        PpcStw(9U, 8U, 12),
+        PpcAddi(3U, 0U, 1),
+        ppc_blr,
+    };
+    for (std::size_t i = 0U; i < dll_main_code.size(); ++i) {
+      StoreBigEndian<std::uint32_t>(dll_bytes.data() + pe_off + 0x1000U + (i * 4U),
+                                    dll_main_code[i]);
+    }
+
+    const std::filesystem::path tmp_dir =
+        std::filesystem::temp_directory_path() / "xello_s7_dllmain_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+    {
+      std::ofstream out(tmp_dir / "helper_media.xex", std::ios::binary);
+      out.write(reinterpret_cast<const char*>(dll_bytes.data()),
+                static_cast<std::streamsize>(dll_bytes.size()));
+    }
+    auto dev = std::make_unique<xello::vfs::HostPathDevice>("\\Device\\Cdrom0", tmp_dir);
+    REQUIRE(dev->Mount() == xello::vfs::VfsStatus::kSuccess);
+    fx.vfs.MountDevice(std::move(dev));
+    fx.vfs.RegisterSymbolicLink("game:", "\\Device\\Cdrom0");
+
+    const std::uint32_t name_va = fx.scratch + 0x200U;
+    const std::uint32_t handle_va = fx.scratch + 0x280U;
+    (void)WriteGuestString(fx.mem, name_va, "game:\\helper_media.xex", 64U);
+
+    std::atomic<std::uint32_t> load_handle{0U};
+    auto loader_thr = MakeObject<XHostThread>(
+        &fx.ks, "test-xex-dllmain", [&](XHostThread& /*self*/) -> std::uint32_t {
+          auto ctx = fx.MakeCtx({name_va, 0x8U, 0U, handle_va});
+          XexLoadImage(fx.ks, ctx);
+          REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+          const auto h1 = fx.mem.Read<std::uint32_t>(handle_va);
+          load_handle.store(h1, std::memory_order_release);
+
+          // Second XexLoadImage on the same DLL must NOT double-invoke DllMain!
+          ctx = fx.MakeCtx({name_va, 0x8U, 0U, handle_va});
+          XexLoadImage(fx.ks, ctx);
+          CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+          CHECK(fx.mem.Read<std::uint32_t>(handle_va) == h1);
+          return 0U;
+        });
+    REQUIRE(loader_thr->Create(/*register_in_kernel=*/true));
+    loader_thr->Join();
+
+    CHECK(load_handle.load(std::memory_order_acquire) != 0U);
+    CHECK(fx.mem.Read<std::uint32_t>(log_va + 0U) == load_handle.load(std::memory_order_acquire));
+    CHECK(fx.mem.Read<std::uint32_t>(log_va + 4U) == 1U);   // DLL_PROCESS_ATTACH
+    CHECK(fx.mem.Read<std::uint32_t>(log_va + 8U) == 0U);   // lpReserved
+    CHECK(fx.mem.Read<std::uint32_t>(log_va + 12U) == 1U);  // Invoked strictly once!
+    std::filesystem::remove_all(tmp_dir, ec);
+  }
+
+  // 4. Clean-room XeCrypt RSA-512 / PKCS#1 v1.5 suite (@354, @355, @365, @368).
+  {
+    XboxkrnlFixture fx;
+    const std::array<std::uint8_t, 20> digest = {0x5DU, 0x2DU, 0xD6U, 0x41U, 0xCDU, 0xB0U, 0x29U,
+                                                 0xF8U, 0xD1U, 0xF1U, 0x6BU, 0xDBU, 0x81U, 0x17U,
+                                                 0x68U, 0xCBU, 0x60U, 0x82U, 0x1DU, 0x7EU};
+    const std::array<std::uint64_t, 8> mod_qws = {
+        0x94E29822779BD60DULL, 0x1700CF3C59467589ULL, 0x0E24AB940F48B1D0ULL, 0x8D1D8A6032A6CE4BULL,
+        0x1A26040B6E4581BBULL, 0x3D94FB3FB21C062AULL, 0xD8D21E18A6824B11ULL, 0xAF979CA099C591D6ULL};
+    const std::array<std::uint8_t, 64> sig_le = {
+        0x0EU, 0x8FU, 0xA1U, 0x9BU, 0xFAU, 0x02U, 0xF8U, 0x40U, 0xDFU, 0xE3U, 0x77U, 0x3BU, 0x41U,
+        0x17U, 0x98U, 0xE8U, 0xE6U, 0xB1U, 0xA8U, 0xFDU, 0x3AU, 0xD2U, 0x01U, 0x33U, 0x41U, 0xB6U,
+        0x32U, 0xA7U, 0x89U, 0x52U, 0xD6U, 0x3DU, 0xCEU, 0x7AU, 0xB3U, 0x63U, 0xAFU, 0x4CU, 0x4BU,
+        0x20U, 0x73U, 0x64U, 0xCDU, 0x10U, 0xE0U, 0xB0U, 0x19U, 0x0AU, 0x9EU, 0x53U, 0x7EU, 0x8DU,
+        0xF9U, 0x15U, 0x02U, 0xA9U, 0xD2U, 0x0DU, 0xF9U, 0xC8U, 0x60U, 0xBCU, 0x81U, 0x66U};
+
+    const std::uint32_t hash_va = fx.scratch + 0x400U;
+    const std::uint32_t sig_va = fx.scratch + 0x440U;
+    const std::uint32_t rsa_va = fx.scratch + 0x500U;
+    const std::uint32_t fmt_va = fx.scratch + 0x600U;
+
+    fx.mem.CopyToGuest(hash_va, digest.data(), digest.size());
+    fx.mem.CopyToGuest(sig_va, sig_le.data(), sig_le.size());
+    fx.mem.Write<std::uint32_t>(rsa_va + 0U, 8U);        // cqw = 8 (512-bit)
+    fx.mem.Write<std::uint32_t>(rsa_va + 4U, 0x10001U);  // e = 65537
+    fx.mem.Write<std::uint64_t>(rsa_va + 8U, 0ULL);
+    for (std::uint32_t i = 0U; i < 8U; ++i) {
+      fx.mem.Write<std::uint64_t>(rsa_va + 16U + (i * 8U), mod_qws[i]);
+    }
+
+    // Exact Xbox 360 verification pipeline: Swap -> RsaPubCrypt -> Swap -> Pkcs1Verify.
+    auto ctx = fx.MakeCtx({sig_va, sig_va, 8U});
+    XeCryptBnQw_SwapDwQwLeBe(fx.ks, ctx);
+    ctx = fx.MakeCtx({sig_va, sig_va, rsa_va});
+    XeCryptBnQwNeRsaPubCrypt(fx.ks, ctx);
+    REQUIRE(ctx.r[3] == 1ULL);
+    ctx = fx.MakeCtx({sig_va, sig_va, 8U});
+    XeCryptBnQw_SwapDwQwLeBe(fx.ks, ctx);
+    ctx = fx.MakeCtx({hash_va, sig_va, 64U});
+    XeCryptBnDwLePkcs1Verify(fx.ks, ctx);
+    CHECK(ctx.r[3] == 1ULL);
+
+    // Flipping a single bit in the decrypted PKCS#1 block must fail verification.
+    fx.mem.Write<std::uint8_t>(
+        sig_va, static_cast<std::uint8_t>(fx.mem.Read<std::uint8_t>(sig_va) ^ 0x01U));
+    ctx = fx.MakeCtx({hash_va, sig_va, 64U});
+    XeCryptBnDwLePkcs1Verify(fx.ks, ctx);
+    CHECK(ctx.r[3] == 0ULL);
+
+    // XeCryptBnDwLePkcs1Format round-trips cleanly across types 0, 1, and 2.
+    for (const std::uint32_t fmt_type : {0U, 1U, 2U}) {
+      ctx = fx.MakeCtx({hash_va, fmt_type, fmt_va, 64U});
+      XeCryptBnDwLePkcs1Format(fx.ks, ctx);
+      ctx = fx.MakeCtx({hash_va, fmt_va, 64U});
+      XeCryptBnDwLePkcs1Verify(fx.ks, ctx);
+      CHECK(ctx.r[3] == 1ULL);
+    }
+
+    // Input >= modulus and even modulus must cleanly return FALSE (0).
+    for (std::uint32_t i = 0U; i < 8U; ++i) {
+      fx.mem.Write<std::uint64_t>(sig_va + (i * 8U), mod_qws[i]);
+    }
+    ctx = fx.MakeCtx({sig_va, sig_va, rsa_va});
+    XeCryptBnQwNeRsaPubCrypt(fx.ks, ctx);
+    CHECK(ctx.r[3] == 0ULL);
+
+    fx.mem.Write<std::uint64_t>(rsa_va + 16U, mod_qws[0] & ~1ULL);  // even modulus
+    fx.mem.Write<std::uint64_t>(sig_va, 1ULL);
+    for (std::uint32_t i = 1U; i < 8U; ++i) {
+      fx.mem.Write<std::uint64_t>(sig_va + (i * 8U), 0ULL);
+    }
+    ctx = fx.MakeCtx({sig_va, sig_va, rsa_va});
+    XeCryptBnQwNeRsaPubCrypt(fx.ks, ctx);
+    CHECK(ctx.r[3] == 0ULL);
+  }
+}
+
+TEST_CASE(
+    "Sprint 7 Audit-Fold: S6-KRN-01/02/03/05 (RO IO guards, PKTHREAD CS owner, WaitMode APC/IOCP, "
+    "thread reaping) and S6-CPU-01 (live JIT RtlUnwind)",
+    "[kernel][xboxkrnl][sprint7][audit]") {
+  // 1. [S6-KRN-01] Read-only destination & IO_STATUS_BLOCK guards + NtReadFileScatter rejection.
+  {
+    XboxkrnlFixture fx;
+    const std::filesystem::path tmp_dir =
+        std::filesystem::temp_directory_path() / "xello_s7_krn01_io_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+    {
+      std::ofstream out(tmp_dir / "sample.bin", std::ios::binary);
+      const std::string payload(4096U, 'X');
+      out.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+    }
+    auto dev = std::make_unique<xello::vfs::HostPathDevice>("\\Device\\Cdrom0", tmp_dir);
+    REQUIRE(dev->Mount() == xello::vfs::VfsStatus::kSuccess);
+    fx.vfs.MountDevice(std::move(dev));
+    fx.vfs.RegisterSymbolicLink("game:", "\\Device\\Cdrom0");
+
+    const std::uint32_t ro_page =
+        fx.mem.AllocateVirtual(0x1000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
+    const std::uint32_t rw_page =
+        fx.mem.AllocateVirtual(0x1000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
+    REQUIRE(ro_page != 0U);
+    REQUIRE(rw_page != 0U);
+    fx.mem.ZeroGuest(ro_page, 0x1000U);
+    REQUIRE(fx.mem.Protect(ro_page, 0x1000U, xello::memory::PageAccess::kReadOnly));
+
+    const std::uint32_t handle_va = fx.scratch + 0x00U;
+    const std::uint32_t iosb_va = fx.scratch + 0x10U;
+    const std::uint32_t ansi_va = fx.scratch + 0x40U;
+    const std::uint32_t str_va = fx.scratch + 0x60U;
+    const std::uint32_t attr_va = fx.scratch + 0x100U;
+    (void)fx.WriteAnsiString(ansi_va, str_va, "game:\\sample.bin");
+    (void)fx.WriteObjectAttr(attr_va, ansi_va);
+
+    auto ctx = fx.MakeCtx({handle_va, 0x80100080U, attr_va, iosb_va, 0U, 0U, 1U, 1U, 0x20U});
+    NtCreateFile(fx.ks, ctx);
+    REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+    const auto file_h = fx.mem.Read<std::uint32_t>(handle_va);
+
+    // NtReadFile into read-only destination must return STATUS_INVALID_PARAMETER without faulting.
+    ctx = fx.MakeCtx({file_h, 0U, 0U, 0U, iosb_va, ro_page, 64U, 0U});
+    NtReadFile(fx.ks, ctx);
+    CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_invalid_parameter);
+
+    // NtReadFile with read-only IO_STATUS_BLOCK must not SIGBUS/fault.
+    ctx = fx.MakeCtx({file_h, 0U, 0U, 0U, ro_page, rw_page, 64U, 0U});
+    NtReadFile(fx.ks, ctx);
+    CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+    CHECK(fx.mem.Read<std::uint8_t>(rw_page) == static_cast<std::uint8_t>('X'));
+
+    // NtReadFileScatter with a read-only segment must return STATUS_INVALID_PARAMETER.
+    const std::uint32_t segs_va = fx.scratch + 0x200U;
+    fx.mem.Write<std::uint32_t>(segs_va + 0U, ro_page);
+    fx.mem.Write<std::uint32_t>(segs_va + 4U, 0U);
+    ctx = fx.MakeCtx({file_h, 0U, 0U, 0U, iosb_va, segs_va, 0x1000U, 0U});
+    NtReadFileScatter(fx.ks, ctx);
+    CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_invalid_parameter);
+
+    // [S6-KRN-03] IOCP: apc_context==0 suppresses packet; INVALID_HANDLE_VALUE does NOT suppress;
+    // real event_handle | 1 suppresses packet!
+    const std::uint32_t iocp_h_va = fx.scratch + 0x240U;
+    ctx = fx.MakeCtx({iocp_h_va, 0x1F0003U, 0U, 1U});
+    NtCreateIoCompletion(fx.ks, ctx);
+    REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+    const auto iocp_h = fx.mem.Read<std::uint32_t>(iocp_h_va);
+
+    // Associate file_h with iocp_h via FileCompletionInformation (class 30).
+    const std::uint32_t comp_info_va = fx.scratch + 0x260U;
+    fx.mem.Write<std::uint32_t>(comp_info_va + 0U, iocp_h);
+    fx.mem.Write<std::uint32_t>(comp_info_va + 4U, 0x11223344U);  // key_context
+    ctx = fx.MakeCtx({file_h, iosb_va, comp_info_va, 8U, 30U});
+    NtSetInformationFile(fx.ks, ctx);
+    REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+
+    const std::uint32_t key_out = fx.scratch + 0x280U;
+    const std::uint32_t apc_out = fx.scratch + 0x284U;
+    const std::uint32_t zero_to = fx.scratch + 0x290U;
+    fx.mem.Write<std::int64_t>(zero_to, 0LL);
+
+    // (a) apc_context == 0 -> suppressed!
+    ctx = fx.MakeCtx({file_h, 0U, 0U, 0U, iosb_va, rw_page, 32U, 0U});
+    NtReadFile(fx.ks, ctx);
+    ctx = fx.MakeCtx({iocp_h, key_out, apc_out, iosb_va, zero_to});
+    NtRemoveIoCompletion(fx.ks, ctx);
+    CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_timeout);
+
+    // (b) apc_context != 0 + event_handle == INVALID_HANDLE_VALUE (0xFFFFFFFF) -> MUST deliver!
+    ctx = fx.MakeCtx({file_h, x_invalid_handle_value, 0U, 0x55667788U, iosb_va, rw_page, 32U, 0U});
+    NtReadFile(fx.ks, ctx);
+    ctx = fx.MakeCtx({iocp_h, key_out, apc_out, iosb_va, zero_to});
+    NtRemoveIoCompletion(fx.ks, ctx);
+    CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+    CHECK(fx.mem.Read<std::uint32_t>(key_out) == 0x11223344U);
+    CHECK(fx.mem.Read<std::uint32_t>(apc_out) == 0x55667788U);
+
+    // (c) apc_context != 0 + (real_event_handle | 1) -> suppressed!
+    const std::uint32_t ev_h_va = fx.scratch + 0x2A0U;
+    ctx = fx.MakeCtx({ev_h_va, 0U, 1U, 0U});
+    NtCreateEvent(fx.ks, ctx);
+    REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+    const auto ev_h = fx.mem.Read<std::uint32_t>(ev_h_va);
+    ctx = fx.MakeCtx({file_h, ev_h | 1U, 0U, 0x99AABBCCU, iosb_va, rw_page, 32U, 0U});
+    NtReadFile(fx.ks, ctx);
+    ctx = fx.MakeCtx({iocp_h, key_out, apc_out, iosb_va, zero_to});
+    NtRemoveIoCompletion(fx.ks, ctx);
+    CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_timeout);
+
+    // Closing file handle cleans up cleanly; title termination aborts subsequent I/O cleanly.
+    ctx = fx.MakeCtx({file_h});
+    NtClose(fx.ks, ctx);
+    ctx = fx.MakeCtx({ev_h});
+    NtClose(fx.ks, ctx);
+    ctx = fx.MakeCtx({iocp_h});
+    NtClose(fx.ks, ctx);
+    fx.ks.RequestTitleTermination(0U);
+    (void)fx.mem.Deallocate(ro_page);
+    (void)fx.mem.Deallocate(rw_page);
+    std::filesystem::remove_all(tmp_dir, ec);
+  }
+
+  // 2. [S6-KRN-02] PKTHREAD OwningThread + [S6-KRN-03] WaitMode=0 UserMode APC suppression +
+  //    [S6-KRN-05] detached & closed ExCreateThread guest resource reaping +
+  //    [S6-CPU-01] live MAP_JIT RtlUnwind across bl chain.
+  {
+    XboxkrnlFixture fx(/*init_backend=*/true);
+    const std::uint32_t code_va =
+        fx.mem.AllocateVirtual(0x2000U, 0x1000U, xello::memory::PageAccess::kExecuteReadWrite);
+    REQUIRE(code_va != 0U);
+
+    // (A) [S6-KRN-02] & [S6-KRN-03] WaitMode APC gating + UserMode PIO_APC_ROUTINE on live
+    //     XHostThread (exact MT Framework ReadFileEx + SleepEx(INFINITE, TRUE) contract).
+    const std::filesystem::path apc_io_dir =
+        std::filesystem::temp_directory_path() / "xello_s7_pio_apc_test";
+    std::error_code apc_io_ec;
+    std::filesystem::remove_all(apc_io_dir, apc_io_ec);
+    std::filesystem::create_directories(apc_io_dir, apc_io_ec);
+    {
+      std::ofstream out(apc_io_dir / "async.bin", std::ios::binary);
+      const std::string payload(256U, 'A');
+      out.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+    }
+    auto apc_io_dev = std::make_unique<xello::vfs::HostPathDevice>("\\Device\\Cdrom0", apc_io_dir);
+    REQUIRE(apc_io_dev->Mount() == xello::vfs::VfsStatus::kSuccess);
+    fx.vfs.MountDevice(std::move(apc_io_dev));
+    fx.vfs.RegisterSymbolicLink("game:", "\\Device\\Cdrom0");
+
+    const std::uint32_t apc_count_va = fx.scratch + 0x300U;
+    fx.mem.ZeroGuest(apc_count_va, 16U);
+    const std::uint32_t apc_fn_va = code_va + 0x000U;
+    // Records r3 (apc_context) -> +4, r4 (io_status_ptr) -> +8, and increments counter at +0.
+    const std::array<std::uint32_t, 8> apc_prog = {
+        PpcAddis(8U, 0U, static_cast<std::int16_t>(apc_count_va >> 16U)),
+        PpcOri(8U, 8U, static_cast<std::uint16_t>(apc_count_va & 0xFFFFU)),
+        PpcStw(3U, 8U, 4),
+        PpcStw(4U, 8U, 8),
+        PpcLwz(9U, 8U, 0),
+        PpcAddi(9U, 9U, 1),
+        PpcStw(9U, 8U, 0),
+        ppc_blr,
+    };
+    WriteGuestWords(fx.mem, apc_fn_va, apc_prog);
+
+    auto apc_cs_thr = MakeObject<XHostThread>(
+        &fx.ks, "test-krn02-krn03", [&](XHostThread& self) -> std::uint32_t {
+          // [S6-KRN-02]: OwningThread == self.kthread_guest_addr() across Enter/TryEnter/Leave.
+          const std::uint32_t cs_va = fx.scratch + 0x340U;
+          auto ctx = fx.MakeCtx({cs_va});
+          RtlInitializeCriticalSection(fx.ks, ctx);
+          ctx = fx.MakeCtx({cs_va});
+          RtlTryEnterCriticalSection(fx.ks, ctx);
+          CHECK(ctx.r[3] == 1ULL);
+          CHECK(fx.mem.Read<std::uint32_t>(cs_va +
+                                           offsetof(GuestRtlCriticalSection, owning_thread)) ==
+                self.kthread_guest_addr());
+          ctx = fx.MakeCtx({cs_va});
+          RtlEnterCriticalSection(fx.ks, ctx);
+          CHECK(fx.mem.Read<std::uint32_t>(
+                    cs_va + offsetof(GuestRtlCriticalSection, recursion_count)) == 2U);
+          CHECK(fx.mem.Read<std::uint32_t>(cs_va +
+                                           offsetof(GuestRtlCriticalSection, owning_thread)) ==
+                self.kthread_guest_addr());
+          ctx = fx.MakeCtx({cs_va});
+          RtlLeaveCriticalSection(fx.ks, ctx);
+          ctx = fx.MakeCtx({cs_va});
+          RtlLeaveCriticalSection(fx.ks, ctx);
+          CHECK(fx.mem.Read<std::uint32_t>(cs_va +
+                                           offsetof(GuestRtlCriticalSection, owning_thread)) == 0U);
+
+          // [S6-KRN-03]: UserMode APC (apc_mode=1) MUST be suppressed when WaitMode=0 (KernelMode)
+          // even with alertable=1, and MUST fire when WaitMode=1 (UserMode) with alertable=1!
+          const std::uint32_t uapc_va = fx.scratch + 0x380U;
+          const std::uint32_t zero_to = fx.scratch + 0x3C0U;
+          fx.mem.Write<std::int64_t>(zero_to, 0LL);
+
+          ctx = fx.MakeCtx({uapc_va, self.kthread_guest_addr(), 0U, 0U, apc_fn_va, 1U, 0U});
+          KeInitializeApc(fx.ks, ctx);
+          ctx = fx.MakeCtx({uapc_va, 0U, 0U, 0U});
+          KeInsertQueueApc(fx.ks, ctx);
+          REQUIRE(ctx.r[3] == 1ULL);
+
+          // KernelMode (wait_mode=0) alertable delay -> MUST NOT deliver UserMode APC.
+          ctx = fx.MakeCtx({0U /*KernelMode*/, 1U /*alertable*/, zero_to});
+          KeDelayExecutionThread(fx.ks, ctx);
+          CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+          CHECK(fx.mem.Read<std::uint32_t>(apc_count_va) == 0U);
+
+          // KernelMode (wait_mode=0) alertable KeWaitForSingleObject -> MUST NOT deliver.
+          const std::uint32_t ev_va = fx.scratch + 0x3E0U;
+          ctx = fx.MakeCtx({ev_va, 1U, 0U});
+          KeInitializeEvent(fx.ks, ctx);
+          ctx = fx.MakeCtx({ev_va, 0U, 0U /*KernelMode*/, 1U /*alertable*/, zero_to});
+          KeWaitForSingleObject(fx.ks, ctx);
+          CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_timeout);
+          CHECK(fx.mem.Read<std::uint32_t>(apc_count_va) == 0U);
+
+          // UserMode (wait_mode=1) alertable delay -> MUST deliver UserMode APC!
+          ctx = fx.MakeCtx({1U /*UserMode*/, 1U /*alertable*/, zero_to});
+          KeDelayExecutionThread(fx.ks, ctx);
+          CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_user_apc);
+          CHECK(fx.mem.Read<std::uint32_t>(apc_count_va) == 1U);
+
+          // Authentic NT / Xbox 360 (`IopCompleteRequest`): NtReadFile `PIO_APC_ROUTINE` queues
+          // as a UserMode APC (`apc_mode = 1U`) so it NEVER fires inside non-alertable or
+          // KernelMode waits, and wakes `SleepEx(INFINITE, TRUE)` (`KeDelayExecutionThread(1, 1,
+          // INT64_MIN)`) immediately with `STATUS_USER_APC` (`0x000000C0` = WAIT_IO_COMPLETION)!
+          const std::uint32_t fh_va = fx.scratch + 0x500U;
+          const std::uint32_t iosb_va = fx.scratch + 0x510U;
+          const std::uint32_t ansi_va = fx.scratch + 0x520U;
+          const std::uint32_t str_va = fx.scratch + 0x540U;
+          const std::uint32_t attr_va = fx.scratch + 0x580U;
+          const std::uint32_t read_buf_va = fx.scratch + 0x600U;
+          const std::uint32_t inf_to_va = fx.scratch + 0x5C0U;
+          (void)fx.WriteAnsiString(ansi_va, str_va, "game:\\async.bin");
+          (void)fx.WriteObjectAttr(attr_va, ansi_va);
+          fx.mem.Write<std::uint64_t>(inf_to_va, 0x8000000000000000ULL);  // INT64_MIN (INFINITE)
+
+          // Open asynchronously (create_options = 0 -> no FILE_SYNCHRONOUS_IO_NONALERT).
+          fx.mem.Write<std::uint32_t>(iosb_va + 0U, 0xFFFFFFFFU);
+          fx.mem.Write<std::uint32_t>(iosb_va + 4U, 0U);
+          ctx = fx.MakeCtx({fh_va, 0x80100080U, attr_va, iosb_va, 0U, 0U, 1U, 1U, 0U});
+          NtCreateFile(fx.ks, ctx);
+          REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+          const auto async_fh = fx.mem.Read<std::uint32_t>(fh_va);
+
+          fx.mem.Write<std::uint32_t>(iosb_va + 0U, 0xFFFFFFFFU);
+          fx.mem.Write<std::uint32_t>(iosb_va + 4U, 0U);
+          constexpr std::uint32_t k_apc_ctx = 0xCAFE55AAU;
+          ctx = fx.MakeCtx({async_fh, 0U, apc_fn_va, k_apc_ctx, iosb_va, read_buf_va, 64U, 0U});
+          NtReadFile(fx.ks, ctx);
+          CHECK((static_cast<std::uint32_t>(ctx.r[3]) == x_status_pending ||
+                 static_cast<std::uint32_t>(ctx.r[3]) == x_status_success));
+
+          // Wait until background I/O worker finishes writing IO_STATUS_BLOCK (`STATUS_SUCCESS`)
+          // and completes `EnqueueApc` right after `WriteGuestIoStatus`.
+          for (int spin = 0; spin < 500; ++spin) {
+            if (fx.mem.Read<std::uint32_t>(iosb_va) == x_status_success &&
+                fx.mem.Read<std::uint32_t>(iosb_va + 4U) == 64U) {
+              break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+          }
+          std::this_thread::sleep_for(std::chrono::milliseconds(5));
+          CHECK(fx.mem.Read<std::uint32_t>(iosb_va) == x_status_success);
+          CHECK(fx.mem.Read<std::uint32_t>(iosb_va + 4U) == 64U);
+          CHECK(fx.mem.Read<std::uint8_t>(read_buf_va) == static_cast<std::uint8_t>('A'));
+
+          // Non-alertable UserMode wait MUST NOT fire PIO_APC_ROUTINE.
+          ctx = fx.MakeCtx({1U /*UserMode*/, 0U /*non-alertable*/, zero_to});
+          KeDelayExecutionThread(fx.ks, ctx);
+          CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+          CHECK(fx.mem.Read<std::uint32_t>(apc_count_va) == 1U);
+
+          // Alertable KernelMode delay & wait MUST NOT fire UserMode PIO_APC_ROUTINE.
+          ctx = fx.MakeCtx({0U /*KernelMode*/, 1U /*alertable*/, zero_to});
+          KeDelayExecutionThread(fx.ks, ctx);
+          CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+          CHECK(fx.mem.Read<std::uint32_t>(apc_count_va) == 1U);
+          ctx = fx.MakeCtx({ev_va, 0U, 0U /*KernelMode*/, 1U /*alertable*/, zero_to});
+          KeWaitForSingleObject(fx.ks, ctx);
+          CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_timeout);
+          CHECK(fx.mem.Read<std::uint32_t>(apc_count_va) == 1U);
+
+          // Alertable UserMode SleepEx(INFINITE, TRUE) MUST wake immediately with STATUS_USER_APC!
+          ctx = fx.MakeCtx({1U /*UserMode*/, 1U /*alertable*/, inf_to_va});
+          KeDelayExecutionThread(fx.ks, ctx);
+          CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_user_apc);
+          CHECK(fx.mem.Read<std::uint32_t>(apc_count_va + 0U) == 2U);
+          CHECK(fx.mem.Read<std::uint32_t>(apc_count_va + 4U) == k_apc_ctx);
+          CHECK(fx.mem.Read<std::uint32_t>(apc_count_va + 8U) == iosb_va);
+
+          ctx = fx.MakeCtx({async_fh});
+          NtClose(fx.ks, ctx);
+          return 0U;
+        });
+    REQUIRE(apc_cs_thr->Create(/*register_in_kernel=*/true));
+    apc_cs_thr->Join();
+    fx.ks.UnregisterThread(apc_cs_thr->thread_id());
+    std::filesystem::remove_all(apc_io_dir, apc_io_ec);
+
+    // (B) [S6-KRN-05] Detached (handle_ptr == 0) & closed-handle ExCreateThread reaping.
+    const std::uint32_t exit_entry_va = code_va + 0x100U;
+    const std::array<std::uint32_t, 2> exit_prog = {PpcAddi(3U, 0U, 0), ppc_blr};
+    WriteGuestWords(fx.mem, exit_entry_va, exit_prog);
+
+    const std::size_t baseline_threads = fx.ks.RegisteredThreadCount();
+    const std::uint32_t handle_out_va = fx.scratch + 0x420U;
+    const std::uint32_t tid_out_va = fx.scratch + 0x424U;
+    for (int i = 0; i < 4; ++i) {
+      // Detached spawn (handle_ptr == 0): must NOT leak a handle or guest resources.
+      auto ctx = fx.MakeCtx({0U, 0x10000U, tid_out_va, 0U, exit_entry_va, 0U, 0U});
+      ExCreateThread(fx.ks, ctx);
+      REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+
+      // Handle-returned spawn immediately closed via NtClose: must reap once exited.
+      ctx = fx.MakeCtx({handle_out_va, 0x10000U, tid_out_va, 0U, exit_entry_va, 0U, 0U});
+      ExCreateThread(fx.ks, ctx);
+      REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+      const auto th = fx.mem.Read<std::uint32_t>(handle_out_va);
+      REQUIRE(th != 0U);
+      ctx = fx.MakeCtx({th});
+      NtClose(fx.ks, ctx);
+      CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+    }
+
+    for (int spin = 0; spin < 500 && fx.ks.RegisteredThreadCount() > baseline_threads; ++spin) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK(fx.ks.RegisteredThreadCount() == baseline_threads);
+
+    // (C) [S6-CPU-01] Live MAP_JIT E2E RtlUnwind across 3-level call chain:
+    //   outer -> bl middle -> bl inner -> bl RtlUnwind(target_frame=outer_sp,
+    //                                                  target_ip=outer_resume, 0, 0x5E77CAFE)
+    const std::uint32_t rtl_unwind_thunk =
+        fx.ks.hle_dispatcher().FindThunkAddress("xboxkrnl.exe", 0x0147U);
+    REQUIRE(rtl_unwind_thunk != 0U);
+
+    constexpr auto ppc_bl = [](std::uint32_t from_pc, std::uint32_t target_pc) -> std::uint32_t {
+      const auto disp = static_cast<std::int32_t>(target_pc - from_pc);
+      return (18U << 26U) | (static_cast<std::uint32_t>(disp) & 0x03FFFFFCU) | 1U;
+    };
+    constexpr std::uint32_t ppc_mflr_r12 = 0x7D8802A6U;
+    constexpr std::uint32_t ppc_mtlr_r12 = 0x7D8803A6U;
+    constexpr auto ppc_stwu = [](std::uint32_t rs, std::uint32_t ra,
+                                 std::int16_t d) -> std::uint32_t {
+      return (37U << 26U) | (rs << 21U) | (ra << 16U) | static_cast<std::uint16_t>(d);
+    };
+
+    const std::uint32_t outer_va = code_va + 0x200U;
+    const std::uint32_t middle_va = code_va + 0x280U;
+    const std::uint32_t inner_va = code_va + 0x300U;
+    const std::uint32_t outer_resume_pc = outer_va + (7U * 4U);
+
+    // outer(): save lr, sp -= 0x40, r3 = r1 (target_frame), r4 = outer_resume_pc (target_ip),
+    //          bl middle; <outer_resume_pc>: sp += 0x40, restore lr, blr (returns r3!)
+    const std::array<std::uint32_t, 11> outer_final = {
+        ppc_mflr_r12,
+        PpcStw(12U, 1U, -8),
+        ppc_stwu(1U, 1U, -0x40),
+        PpcAddi(3U, 1U, 0),
+        PpcAddis(4U, 0U, static_cast<std::int16_t>(outer_resume_pc >> 16U)),
+        PpcOri(4U, 4U, static_cast<std::uint16_t>(outer_resume_pc & 0xFFFFU)),
+        ppc_bl(outer_va + (6U * 4U), middle_va),
+        PpcAddi(1U, 1U, 0x40),
+        PpcLwz(12U, 1U, -8),
+        ppc_mtlr_r12,
+        ppc_blr,
+    };
+    WriteGuestWords(fx.mem, outer_va, outer_final);
+
+    // middle(r3=target_frame, r4=target_ip): bl inner; li r3, 0x0BAD (must be SKIPPED!); blr
+    const std::array<std::uint32_t, 9> middle_prog = {
+        ppc_mflr_r12,
+        PpcStw(12U, 1U, -8),
+        ppc_stwu(1U, 1U, -0x40),
+        ppc_bl(middle_va + (3U * 4U), inner_va),
+        PpcAddi(3U, 0U, 0x0BAD),  // MUST NOT EXECUTE after RtlUnwind!
+        PpcAddi(1U, 1U, 0x40),
+        PpcLwz(12U, 1U, -8),
+        ppc_mtlr_r12,
+        ppc_blr,
+    };
+    WriteGuestWords(fx.mem, middle_va, middle_prog);
+
+    // inner(r3=target_frame, r4=target_ip): r5 = 0, r6 = 0x5E77CAFE,
+    //   mtctr rtl_unwind_thunk; bctrl; li r3, 0x0BEE (must be SKIPPED!)
+    constexpr std::uint32_t ppc_mtctr_r12 = 0x7D8903A6U;
+    constexpr std::uint32_t ppc_bctrl = 0x4E800421U;
+    const std::array<std::uint32_t, 15> inner_prog = {
+        ppc_mflr_r12,
+        PpcStw(12U, 1U, -8),
+        ppc_stwu(1U, 1U, -0x40),
+        PpcAddi(5U, 0U, 0),
+        PpcAddis(6U, 0U, static_cast<std::int16_t>(0x5E77U)),
+        PpcOri(6U, 6U, 0xCAFEU),
+        PpcAddis(12U, 0U, static_cast<std::int16_t>(rtl_unwind_thunk >> 16U)),
+        PpcOri(12U, 12U, static_cast<std::uint16_t>(rtl_unwind_thunk & 0xFFFFU)),
+        ppc_mtctr_r12,
+        ppc_bctrl,
+        PpcAddi(3U, 0U, 0x0BEE),  // MUST NOT EXECUTE after RtlUnwind!
+        PpcAddi(1U, 1U, 0x40),
+        PpcLwz(12U, 1U, -8),
+        ppc_mtlr_r12,
+        ppc_blr,
+    };
+    WriteGuestWords(fx.mem, inner_va, inner_prog);
+
+    std::atomic<std::uint32_t> unwind_result{0U};
+    auto unwind_thr = MakeObject<XHostThread>(
+        &fx.ks, "test-s6-cpu01-unwind", [&](XHostThread& self) -> std::uint32_t {
+          const std::uint64_t ret = self.ExecuteGuestCallback(outer_va);
+          unwind_result.store(static_cast<std::uint32_t>(ret), std::memory_order_release);
+          return 0U;
+        });
+    REQUIRE(unwind_thr->Create(/*register_in_kernel=*/true));
+    unwind_thr->Join();
+    CHECK(unwind_result.load(std::memory_order_acquire) == 0x5E77CAFEU);
+
+    (void)fx.mem.Deallocate(code_va);
+  }
+}

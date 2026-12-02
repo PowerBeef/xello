@@ -21,6 +21,7 @@ inline constexpr std::array<std::uint8_t, 8> aot_file_magic = {
     'X', 'L', 'A', 'O', 'T', '1', '\0', '\0',
 };
 inline constexpr std::uint32_t aot_abi_version = 1U;
+inline constexpr std::uint32_t aot_flag_has_summary_callees = 1U << 0U;
 inline constexpr std::size_t aot_file_header_bytes = 112U;
 inline constexpr std::size_t aot_max_uncompressed_bytes = 256ULL * 1024ULL * 1024ULL;
 inline constexpr std::size_t aot_max_file_bytes = 256ULL * 1024ULL * 1024ULL;
@@ -67,7 +68,9 @@ enum class AotHelperId : std::uint32_t {
   kVecShift128Fn = 12U,
   kVecPackD3dFn = 13U,
   kVecUnpackD3dFn = 14U,
-  kCount = 15U,
+  kClockFastStatePtr = 15U,
+  kClockLastTicksPtr = 16U,
+  kCount = 17U,
 };
 
 struct AotRelocation {
@@ -85,6 +88,8 @@ struct AotCompiledFunction {
   std::vector<std::uint32_t> code_words;
   std::vector<AotRelocation> relocations;
   std::vector<std::uint32_t> covered_guest_pages;  // Sorted unique 4 KiB page indices (addr >> 12).
+  std::vector<std::uint32_t> summary_callees;      // Sorted unique callees whose AotContextSummary
+                                                   // was baked into this function's codegen.
 };
 
 struct AotFileHeader {

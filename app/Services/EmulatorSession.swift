@@ -280,19 +280,8 @@ final class EmulatorSession {
   func applyPreferencesToEngine() {
     let isRuntime = sessionState.isActive
     engineBox?.withHandle { handle in
-      handle.setUpscalerMode(preferences.upscalerMode, isRuntimeOverride: isRuntime)
-      handle.setFrameInterpolation(preferences.frameInterpolationEnabled, isRuntimeOverride: isRuntime)
-      handle.setHdrEdr(preferences.hdrEdrEnabled, isRuntimeOverride: isRuntime)
-      handle.setTargetFps(preferences.targetFps.rawValue, isRuntimeOverride: isRuntime)
-      handle.setResolutionScale(preferences.resolutionScale, isRuntimeOverride: isRuntime)
-      handle.setEdramMode(preferences.edramMode, isRuntimeOverride: isRuntime)
-      handle.setReadbackMode(preferences.readbackMode, isRuntimeOverride: isRuntime)
-      handle.setLicenseMask(preferences.licenseMask.rawValue, isRuntimeOverride: isRuntime)
-      handle.setAudioForceStereo(preferences.audioForceStereo, isRuntimeOverride: isRuntime)
-      handle.setAudioMuted(preferences.audioMuted, isRuntimeOverride: isRuntime)
-      handle.setRumbleEnabled(preferences.rumbleEnabled, isRuntimeOverride: isRuntime)
-      handle.setAotCacheEnabled(preferences.aotCacheEnabled, isRuntimeOverride: isRuntime)
-      handle.setShaderCacheEnabled(preferences.shaderCacheEnabled, isRuntimeOverride: isRuntime)
+      preferences.applyGraphicsOverrides(to: handle, isRuntime: isRuntime)
+      preferences.applySystemOverrides(to: handle, isRuntime: isRuntime)
       handle.setPatchOverridesDir(userPatchOverridesDir)
     }
   }

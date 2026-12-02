@@ -30,6 +30,18 @@ void StoreFpResult(PpcEmitContext& ctx, const DecodedInstr& instr, hir::HIRValue
   return widened;
 }
 
+// PowerISA 2.02 fnmadds / fnmsubs: round (FRA*FRC +/- FRB) to single under FPSCR.RN FIRST, then
+// invert the sign bit (`-(round_f32(x))`), then widen to f64 in the FPR. Keeps directed rounding
+// (RP/RM) 100% exact while letting CPU-OPT-10 collapse contiguous single-precision chains!
+[[nodiscard]] hir::HIRValue* RoundNegatedToSingleAsDouble(hir::HIRBuilder& b,
+                                                          hir::HIRValue* val64) {
+  hir::HIRValue* f32 = b.Convert(val64, hir::TypeName::kFloat32, hir::RoundingMode::kDynamic);
+  hir::HIRValue* neg32 = b.FpNeg(f32);
+  hir::HIRValue* widened = b.Convert(neg32, hir::TypeName::kFloat64);
+  widened->SetFlag(hir::ValueFlags::kKnownExactFloat32);
+  return widened;
+}
+
 void EmitFpCompare(PpcEmitContext& ctx, const DecodedInstr& instr) {
   auto& b = ctx.Builder();
   hir::HIRValue* fa = ctx.LoadFpr(instr.ra);
@@ -123,14 +135,14 @@ bool EmitFpuInstruction(PpcEmitContext& ctx, const DecodedInstr& instr) {
     case PpcOpcode::kFnmadds:
       StoreFpResult(
           ctx, instr,
-          RoundToSingleAsDouble(b, b.FpNeg(b.FpMulAdd(ctx.LoadFpr(instr.ra), ctx.LoadFpr(instr.rc),
-                                                      ctx.LoadFpr(instr.rb)))));
+          RoundNegatedToSingleAsDouble(
+              b, b.FpMulAdd(ctx.LoadFpr(instr.ra), ctx.LoadFpr(instr.rc), ctx.LoadFpr(instr.rb))));
       return true;
     case PpcOpcode::kFnmsubs:
       StoreFpResult(
           ctx, instr,
-          RoundToSingleAsDouble(b, b.FpNeg(b.FpMulSub(ctx.LoadFpr(instr.ra), ctx.LoadFpr(instr.rc),
-                                                      ctx.LoadFpr(instr.rb)))));
+          RoundNegatedToSingleAsDouble(
+              b, b.FpMulSub(ctx.LoadFpr(instr.ra), ctx.LoadFpr(instr.rc), ctx.LoadFpr(instr.rb))));
       return true;
 
     // ---- Square Root, Reciprocal Estimates, Select, Moves & Rounding ----

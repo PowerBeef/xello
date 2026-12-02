@@ -1444,7 +1444,9 @@ TEST_CASE(
           cancel_cs_va + offsetof(GuestRtlCriticalSection, recursion_count)));
       const auto own = fx.mem.Read<std::uint32_t>(cancel_cs_va +
                                                   offsetof(GuestRtlCriticalSection, owning_thread));
-      w2_saw_clean_fields.store(lc == 0 && rec == 1 && own == self.thread_id(),
+      // `[S6-KRN-02]`: OwningThread holds guest PKTHREAD (`kthread_guest_addr()`), not numeric TID.
+      w2_saw_clean_fields.store(lc == 0 && rec == 1 && self.kthread_guest_addr() != 0U &&
+                                    own == self.kthread_guest_addr(),
                                 std::memory_order_release);
       wctx = fx.MakeCtx({cancel_cs_va});
       RtlLeaveCriticalSection(fx.ks, wctx);

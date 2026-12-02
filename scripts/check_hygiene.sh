@@ -363,6 +363,14 @@ if not plist_errors:
         plist_errors.append("Info.plist missing LSSupportsGameMode = true")
     if info.get("LSApplicationCategoryType") != "public.app-category.games":
         plist_errors.append("Info.plist LSApplicationCategoryType != public.app-category.games")
+    local_net_desc = info.get("NSLocalNetworkUsageDescription")
+    if not isinstance(local_net_desc, str) or not local_net_desc.strip():
+        plist_errors.append("Info.plist missing non-empty NSLocalNetworkUsageDescription")
+    bonjour_services = info.get("NSBonjourServices")
+    if not isinstance(bonjour_services, list) or "_xello-syslink._udp" not in bonjour_services:
+        plist_errors.append(
+            f"Info.plist NSBonjourServices must include '_xello-syslink._udp' (got {bonjour_services!r})"
+        )
     for bad in ("GCSupportsGameMode", "NSSupportsAutomaticGraphicsSwitching"):
         if bad in info:
             plist_errors.append(f"Info.plist contains forbidden deprecated key {bad}")
@@ -414,9 +422,6 @@ for sf in walk_files(["src"], exts={".cc", ".cpp", ".mm", ".h", ".hpp"}):
     for m in reg_macro_re.finditer(txt):
         registered_cvars.add(f"{m.group(1)}.{m.group(2)}".replace("-", "_").lower())
 
-# 3 explicit legacy/reserved compatibility keys asserted by tests/unit/base/cvar_test.cc
-test_compat_cvars = {"cpu.jit_code_cache_mb", "cpu.clock_scale", "telemetry.capture_frame"}
-
 def flatten_toml_keys(tbl: dict, prefix: str = "") -> list[str]:
     keys: list[str] = []
     for k, v in tbl.items():
@@ -429,7 +434,7 @@ def flatten_toml_keys(tbl: dict, prefix: str = "") -> list[str]:
 
 default_keys = [k.replace("-", "_").lower() for k in flatten_toml_keys(parsed_default_cfg)]
 for key in default_keys:
-    if key not in registered_cvars and key not in test_compat_cvars:
+    if key not in registered_cvars:
         toml_errors.append(f"config/default.config.toml key '{key}' is not registered in src/")
 
 profile_cvar_total = 0

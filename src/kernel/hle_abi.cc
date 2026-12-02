@@ -738,6 +738,7 @@ void HleThunkDispatcher::DispatchExternCall(cpu::ppc::PPCContext* ctx,
     current_thread->BindActiveGuestState(guest_state);
   }
 
+  const std::uint64_t entry_lr = ctx->lr;
   DispatchExternCallImpl(ctx, extern_symbol_id);
 
   // Never siglongjmp across C++ frames (A64Backend::DispatchExternTrampoline holds an
@@ -754,6 +755,14 @@ void HleThunkDispatcher::DispatchExternCall(cpu::ppc::PPCContext* ctx,
        (kernel_state_->IsTitleTerminationRequested() || kernel_state_->IsShuttingDown()));
   if (!thread_terminating && !title_terminating) {
     ctx->scratch_u32 = 0U;
+    // `[S6-CPU-01]`: If an HLE handler (e.g. `RtlUnwind`) mutated `ctx->lr` away from entry LR,
+    // or a tail-called thunk carries `lr != host_return_lr`, publish the target PC into
+    // `dynamic_blr_target_pc` so `EmitLinkedCall` / `HostToGuestThunk` unwinds cleanly instead of
+    // resuming sequentially after the HLE `bl` callsite.
+    if (ctx->dynamic_blr_target_pc == 0U &&
+        (ctx->lr != entry_lr || (ctx->host_return_lr != 0U && ctx->lr != ctx->host_return_lr))) {
+      ctx->dynamic_blr_target_pc = static_cast<std::uint32_t>(ctx->lr) & ~3U;
+    }
     return;
   }
 

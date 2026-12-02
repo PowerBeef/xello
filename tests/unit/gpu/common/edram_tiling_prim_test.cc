@@ -190,8 +190,8 @@ TEST_CASE("Xenos 20e4 D24FS8 reversed-Z float depth, D24S8, PWL gamma & Expand16
   CHECK(Float32To20e4(std::ldexp(1.0F, -40), true) == 0U);
 
   // Normal tie-to-even (bottom 3 bits of IEEE mantissa = 0b100).
-  const float tie_even_norm = std::bit_cast<float>(0x3F800004U);  // Between 0xF00000 (even) & +1
-  const float tie_odd_norm = std::bit_cast<float>(0x3F80000CU);   // Between 0xF00001 (odd) & +1
+  const auto tie_even_norm = std::bit_cast<float>(0x3F800004U);  // Between 0xF00000 (even) & +1
+  const auto tie_odd_norm = std::bit_cast<float>(0x3F80000CU);   // Between 0xF00001 (odd) & +1
   CHECK(Float32To20e4(tie_even_norm, true) == 0xF00000U);
   CHECK(Float32To20e4(tie_odd_norm, true) == 0xF00002U);
   CHECK(Float32To20e4(tie_odd_norm, false) == 0xF00001U);
@@ -526,11 +526,11 @@ TEST_CASE("Xenos 2D and 3D tiled addressing is 100% bijective across 1B/2B/4B/8B
     std::uint32_t depth_slices;
   };
   constexpr std::array<Case3D, 5> cases_3d = {{
-      {.bpp = 1U, .width_blocks = 64U, .height_blocks = 16U, .depth_slices = 4U},
-      {.bpp = 2U, .width_blocks = 32U, .height_blocks = 16U, .depth_slices = 4U},
-      {.bpp = 4U, .width_blocks = 32U, .height_blocks = 16U, .depth_slices = 4U},
-      {.bpp = 8U, .width_blocks = 32U, .height_blocks = 16U, .depth_slices = 4U},
-      {.bpp = 16U, .width_blocks = 32U, .height_blocks = 16U, .depth_slices = 4U},
+      {.bpp = 1U, .width_blocks = 64U, .height_blocks = 32U, .depth_slices = 8U},
+      {.bpp = 2U, .width_blocks = 64U, .height_blocks = 32U, .depth_slices = 8U},
+      {.bpp = 4U, .width_blocks = 64U, .height_blocks = 32U, .depth_slices = 8U},
+      {.bpp = 8U, .width_blocks = 32U, .height_blocks = 32U, .depth_slices = 8U},
+      {.bpp = 16U, .width_blocks = 32U, .height_blocks = 32U, .depth_slices = 8U},
   }};
 
   for (const Case3D& c : cases_3d) {
@@ -565,6 +565,35 @@ TEST_CASE("Xenos 2D and 3D tiled addressing is 100% bijective across 1B/2B/4B/8B
   CHECK(TiledBlockIndex3D(2U, 3U, 1U, 8U, 4U, 0U) == 0U);
   CHECK(TiledOffset3D(2U, 3U, 1U, 8U, 4U, 12U) == ((((1U * 4U) + 3U) * 8U) + 2U) * 12U);
   CHECK(TiledBlockIndex3D(2U, 3U, 1U, 8U, 4U, 12U) == (((1U * 4U) + 3U) * 8U) + 2U);
+
+  // Verify exact Xenos R500 3D LUT tiling bit layout (64x64x64 RGBA8 4B, proven 262,144/262,144
+  // against retail Xbox 360 3D color-grading LUT):
+  //   - x=1,y=0,z=0 -> 0x00004 (x[0] at bit 2)
+  //   - x=0,y=1,z=0 -> 0x00010 (y[0] at bit 4)
+  //   - x=0,y=0,z=1 -> 0x00400 (z[0] at bit 10)
+  //   - x=0,y=0,z=2 -> 0x01000 (z[1] at bit 12)
+  //   - x=0,y=8,z=0 -> 0x00880 (yz=1 -> bit 11 + bank_pipe 2 << 6)
+  //   - x=0,y=0,z=4 -> 0x10880 (macro_outer=8 << 13 + yz=1 -> bit 11 + bank_pipe 2 << 6)
+  //   - x=0,y=8,z=4 -> 0x10000 (macro_outer=8 << 13, yz = (1 ^ 1) = 0 -> no bit 11 or bank flip)
+  CHECK(TiledOffset3D(1U, 0U, 0U, 64U, 64U, 4U) == 0x00004U);
+  CHECK(TiledOffset3D(0U, 1U, 0U, 64U, 64U, 4U) == 0x00010U);
+  CHECK(TiledOffset3D(0U, 0U, 1U, 64U, 64U, 4U) == 0x00400U);
+  CHECK(TiledOffset3D(0U, 0U, 2U, 64U, 64U, 4U) == 0x01000U);
+  CHECK(TiledOffset3D(0U, 8U, 0U, 64U, 64U, 4U) == 0x00880U);
+  CHECK(TiledOffset3D(0U, 0U, 4U, 64U, 64U, 4U) == 0x10880U);
+  CHECK(TiledOffset3D(0U, 8U, 4U, 64U, 64U, 4U) == 0x10000U);
+
+  // Verify TextureUsesPreappliedIntegerExpAdjust (Diablo III 16_16_16_16 integer bloom):
+  CHECK(TextureUsesPreappliedIntegerExpAdjust(/*is_block_compressed=*/false, TextureDimension::k2D,
+                                              /*num_format=*/1U));
+  CHECK(TextureUsesPreappliedIntegerExpAdjust(/*is_block_compressed=*/false, TextureDimension::k3D,
+                                              /*num_format=*/1U));
+  CHECK_FALSE(TextureUsesPreappliedIntegerExpAdjust(/*is_block_compressed=*/false,
+                                                    TextureDimension::k2D, /*num_format=*/0U));
+  CHECK_FALSE(TextureUsesPreappliedIntegerExpAdjust(/*is_block_compressed=*/false,
+                                                    TextureDimension::k1D, /*num_format=*/1U));
+  CHECK_FALSE(TextureUsesPreappliedIntegerExpAdjust(/*is_block_compressed=*/true,
+                                                    TextureDimension::k2D, /*num_format=*/1U));
 }
 
 TEST_CASE("TextureFormatInfo covers all 64 Xenos formats and TextureMipLayout computes mip tails",

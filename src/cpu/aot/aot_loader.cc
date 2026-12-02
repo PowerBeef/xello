@@ -192,6 +192,10 @@ std::uintptr_t AotRuntimeSymbols::ResolveHelper(AotHelperId helper_id) const noe
       return reinterpret_cast<std::uintptr_t>(&a64::XelloA64VecPackD3d);
     case AotHelperId::kVecUnpackD3dFn:
       return reinterpret_cast<std::uintptr_t>(&a64::XelloA64VecUnpackD3d);
+    case AotHelperId::kClockFastStatePtr:
+      return reinterpret_cast<std::uintptr_t>(base::GuestClock::Global().fast_inline_state());
+    case AotHelperId::kClockLastTicksPtr:
+      return reinterpret_cast<std::uintptr_t>(base::GuestClock::Global().last_guest_ticks_atomic());
     case AotHelperId::kCount:
       break;
   }
@@ -317,6 +321,12 @@ AotLoadResult AotLoader::LoadArchive(const AotArchive& archive, const AotRuntime
     const std::size_t fn_word_base = func_word_offsets.at(fn.guest_addr);
     std::memcpy(staged_words.data() + fn_word_base, fn.code_words.data(),
                 fn.code_words.size() * sizeof(std::uint32_t));
+
+    for (const std::uint32_t summary_callee : fn.summary_callees) {
+      if (summary_callee != 0U && summary_callee != fn.guest_addr) {
+        direct_callers[summary_callee].push_back(fn.guest_addr);
+      }
+    }
 
     for (const auto& reloc : fn.relocations) {
       if (reloc.kind == AotRelocKind::kRelocDirectAotTarget) {

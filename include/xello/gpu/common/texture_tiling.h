@@ -176,16 +176,32 @@ struct TextureFormatInfo {
   const std::uint32_t macro_w = aligned_w >> 5U;
   const std::uint32_t macro_h = aligned_h >> 4U;
 
-  const std::uint32_t macro_idx = ((((z >> 2U) * macro_h) + (y >> 4U)) * macro_w) + (x >> 5U);
-  const std::uint32_t macro = macro_idx << (log2_bpp + 8U);
+  // Exact Xenos R500 32x16x4 volume macro-tile layout (verified 262,144/262,144 exact against
+  // retail 64x64x64 RGBA8 3D LUT + bijective across all bpp in {1, 2, 4, 8, 16}):
+  //   - yz = ((y >> 3) ^ (z >> 2)) & 1 flips byte bit 11 (bit 10 for 1B) and bank_pipe bit 1.
+  //   - bank_pipe = ((x >> 3) + (yz << 1)) & 3 occupies byte bits [7:6].
+  //   - z[1:0] occupies offset bits [(log2_bpp+7):(log2_bpp+6)] (byte bits 10 & 12 for 4B).
+  const std::uint32_t macro_outer = ((((z >> 2U) * macro_h) + (y >> 4U)) * macro_w) + (x >> 5U);
   const std::uint32_t micro = ((x & 7U) + ((y & 6U) << 2U)) << log2_bpp;
-  const std::uint32_t offset = macro + ((micro & ~15U) << 1U) + (micro & 15U) +
-                               ((y & 8U) << (3U + log2_bpp)) + ((y & 1U) << 4U) +
-                               ((z & 1U) << (7U + log2_bpp));
-
-  const std::uint32_t bank_pipe = (((y & 8U) >> 2U) + (x >> 3U) + ((z & 1U) << 1U)) & 3U;
-  return ((offset & ~511U) << 3U) + ((offset & 448U) << 2U) + (offset & 63U) + ((z & 2U) << 10U) +
+  const std::uint32_t yz = ((y >> 3U) ^ (z >> 2U)) & 1U;
+  const std::uint32_t bank_pipe = ((x >> 3U) + (yz << 1U)) & 3U;
+  if (log2_bpp == 0U) {
+    // 1 B/block: 32x16x4 macro-tile = 2048 B (bits [10:0]), yz at bit 10, macro_outer at bit 11+.
+    return (macro_outer << 11U) + (yz << 10U) + ((z & 3U) << 8U) + (bank_pipe << 6U) +
+           ((micro & ~15U) << 1U) + ((y & 1U) << 4U) + (micro & 15U);
+  }
+  const std::uint32_t offset = (macro_outer << (log2_bpp + 8U)) + ((micro & ~15U) << 1U) +
+                               (micro & 15U) + ((y & 1U) << 4U) + ((z & 3U) << (log2_bpp + 6U));
+  return ((offset & ~511U) << 3U) + ((offset & 448U) << 2U) + (offset & 63U) + (yz << 11U) +
          (bank_pipe << 6U);
+}
+
+// Returns true when an uncompressed non-1D integer texture (`SQ_TEX_3::num_format != 0`) applies
+// `SQ_TEX_3::exp_adjust` during GPU compute untile (before storing into a host float texture)
+// rather than in the sampling shader's `tfetch` post-scale.
+[[nodiscard]] constexpr bool TextureUsesPreappliedIntegerExpAdjust(
+    bool is_block_compressed, TextureDimension dimension, std::uint32_t num_format) noexcept {
+  return (num_format != 0U) && !is_block_compressed && (dimension != TextureDimension::k1D);
 }
 
 // Convenience helper returning the tiled 3D block index (TiledOffset3D(...) / bytes_per_block).

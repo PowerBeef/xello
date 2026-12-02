@@ -57,6 +57,10 @@ inline constexpr std::uint32_t k_tex_untile_flag_per_channel_sign = 1U << 14U;
 // When set on linear (!tiled) surfaces whose bytes_per_block does not divide 256 (12-byte
 // k_32_32_32_FLOAT), guest_pitch_blocks encodes exact 256B-aligned row_pitch_bytes.
 inline constexpr std::uint32_t k_tex_untile_flag_linear_row_bytes = 1U << 15U;
+// When set, SQ_TEX_3::num_format == 1 (integer unnormalized texel values scaled by exp_adjust).
+inline constexpr std::uint32_t k_tex_untile_flag_integer = 1U << 16U;
+// Signed 6-bit SQ_TEX_3::exp_adjust packed in flags[22:17] (applied via ldexp after unpack).
+inline constexpr std::uint32_t k_tex_untile_exp_adjust_shift = 17U;
 
 [[nodiscard]] constexpr std::uint32_t PackTexUntileChannelSigns(std::uint32_t sx, std::uint32_t sy,
                                                                 std::uint32_t sz,
@@ -64,6 +68,10 @@ inline constexpr std::uint32_t k_tex_untile_flag_linear_row_bytes = 1U << 15U;
   return k_tex_untile_flag_per_channel_sign | ((sx & 0x3U) << k_tex_untile_sign_x_shift) |
          ((sy & 0x3U) << k_tex_untile_sign_y_shift) | ((sz & 0x3U) << k_tex_untile_sign_z_shift) |
          ((sw & 0x3U) << k_tex_untile_sign_w_shift);
+}
+
+[[nodiscard]] constexpr std::uint32_t PackTexUntileExpAdjust(std::int32_t exp_adjust) noexcept {
+  return (static_cast<std::uint32_t>(exp_adjust) & 0x3FU) << k_tex_untile_exp_adjust_shift;
 }
 
 struct alignas(16) TexUntileParams {

@@ -100,7 +100,7 @@ if [[ "${MODE}" == "host-gpu" ]]; then
   echo "[verify] Tip:  For live retail eDRAM A/B bisect, run: xello-cli --stage=playtest --playtest-gpu=metal4 --playtest-ab-tier-a ..."
   TEST_BIN="${REPO_ROOT}/build/macos-arm64-debug/bin/xello-tests"
   CLI_BIN="${REPO_ROOT}/build/macos-arm64-debug/bin/xello-cli"
-  if [[ ! -x "${TEST_BIN}" ]]; then
+  if [[ ! -x "${TEST_BIN}" || ! -x "${CLI_BIN}" ]]; then
     cmake --preset macos-arm64-debug
     cmake --build --preset macos-arm64-debug --target xello-tests xello-cli
   fi
@@ -165,9 +165,18 @@ if [[ "${MODE}" == "full" && ${SKIP_GAMES} -eq 0 && -d "${REPO_ROOT}/games" ]]; 
   if [[ -x "${CLI_BIN}" ]]; then
     step "Read-Only games/ Smoke Harness (--stage=vfs-xex --smoke)"
     "${CLI_BIN}" --games-dir ./games --stage vfs-xex --smoke --baseline-dir ./.local-baselines
-    if [[ -n "${BASELINE_PATH}" && -d "${REPO_ROOT}/.local-baselines/playtest" ]]; then
+    if [[ -n "${BASELINE_PATH}" && -d "${BASELINE_PATH}" ]]; then
+      PLAYTEST_CURRENT_DIR="${REPO_ROOT}/.local-baselines/playtest_current"
+      mkdir -p "${PLAYTEST_CURRENT_DIR}"
+      if [[ "$(cd "${BASELINE_PATH}" && pwd -P)" == "$(cd "${PLAYTEST_CURRENT_DIR}" && pwd -P)" ]]; then
+        PLAYTEST_CURRENT_DIR="${REPO_ROOT}/.local-baselines/playtest_candidate"
+      fi
+      rm -rf "${PLAYTEST_CURRENT_DIR}"
+      mkdir -p "${PLAYTEST_CURRENT_DIR}"
+      step "Fresh Playtest Run -> ${PLAYTEST_CURRENT_DIR} (--stage=playtest --smoke)"
+      "${CLI_BIN}" --games-dir ./games --stage playtest --smoke --playtest-out "${PLAYTEST_CURRENT_DIR}"
       step "Playtest Regression Diff (diff_playtest.py)"
-      ./scripts/diff_playtest.py "${BASELINE_PATH}" "${REPO_ROOT}/.local-baselines/playtest" --fail-on-regression
+      ./scripts/diff_playtest.py "${BASELINE_PATH}" "${PLAYTEST_CURRENT_DIR}" --fail-on-regression
     fi
   fi
 fi

@@ -180,15 +180,19 @@ struct GuestXContentData {
 };
 static_assert(sizeof(GuestXContentData) == 0x134U);
 
-// Xbox 360 XDEVICE_DATA (280 bytes / 0x118).
+// Xbox 360 XDEVICE_DATA (80 bytes / 0x50: 27 UTF-16BE chars + 2 bytes tail pad).
 struct GuestXDeviceData {
   base::be<std::uint32_t> device_id;
   base::be<std::uint32_t> device_type;
   base::be<std::uint64_t> total_bytes;
   base::be<std::uint64_t> free_bytes;
-  base::be<std::uint16_t> friendly_name[content_max_display_name_chars];
+  base::be<std::uint16_t> friendly_name[content_max_friendly_name_chars];
+  std::uint8_t padding[2];
 };
-static_assert(sizeof(GuestXDeviceData) == 0x118U);
+static_assert(sizeof(GuestXDeviceData) == 0x50U);
+static_assert(offsetof(GuestXDeviceData, total_bytes) == 0x08U);
+static_assert(offsetof(GuestXDeviceData, free_bytes) == 0x10U);
+static_assert(offsetof(GuestXDeviceData, friendly_name) == 0x18U);
 
 // Xbox 360 MESSAGEBOX_RESULT (4 bytes).
 struct GuestMessageBoxResult {
@@ -243,6 +247,8 @@ struct UiDialogRequest {
   std::string text;
   std::string default_input;
   std::vector<std::string> buttons;
+  std::uint32_t content_type = 0U;
+  std::uint64_t total_requested = 0U;
 };
 
 struct UiDialogResponse {
@@ -432,6 +438,10 @@ class XamState {
   void ScheduleDeferredUiCompletion(std::uint32_t overlapped_guest_ptr, std::uint32_t delay_ms,
                                     std::function<void(KernelState&)> on_complete);
   bool CancelPendingUiOverlapped(std::uint32_t overlapped_guest_ptr);
+  [[nodiscard]] bool HasPendingUiOverlapped(std::uint32_t overlapped_guest_ptr) const;
+  void NotifyOverlappedCompleted() noexcept;
+  void WaitForPendingOverlapped(std::uint32_t overlapped_guest_ptr, std::uint32_t timeout_ms);
+  [[nodiscard]] bool HasCustomUiCallback() const noexcept;
 
  private:
   struct AsyncUiHub;

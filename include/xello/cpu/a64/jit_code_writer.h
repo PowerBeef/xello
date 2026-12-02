@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <type_traits>
 #include <utility>
 
@@ -44,6 +45,12 @@ class JitCodeWriter {
     bool active_ = false;
   };
 
+  struct WriteSpan {
+    void* dst = nullptr;
+    const void* src = nullptr;
+    std::size_t bytes = 0U;
+  };
+
   using RawWriteCallback = int (*)(void* ctx) noexcept;
 
   // Queries Apple Silicon hardware per-thread MAP_JIT W^X support.
@@ -68,12 +75,20 @@ class JitCodeWriter {
   static bool WriteBytes(void* dst, const void* src, std::size_t bytes,
                          bool flush_icache = true) noexcept;
 
+  // Copies a batch of `(dst, src, bytes)` spans into `MAP_JIT` inside a SINGLE W^X transition
+  // (using concrete `AllowlistWriteSpansCallback` under `XELLO_USE_JIT_WRITE_ALLOWLIST` with ZERO
+  // arbitrary function-pointer invocation!). When `flush_start != nullptr && flush_bytes > 0`,
+  // flushes that coalesced range; otherwise flushes each written span.
+  static bool WriteSpans(std::span<const WriteSpan> spans, bool flush_icache = true,
+                         void* flush_start = nullptr, std::size_t flush_bytes = 0U) noexcept;
+
   // Writes a single 32-bit ARM64 instruction word into `MAP_JIT` destination `dst`.
   static bool WriteInstruction(std::uint32_t* dst, std::uint32_t word,
                                bool flush_icache = true) noexcept;
 
-  // Executes a noexcept C callback inside a writable MAP_JIT window and optionally flushes
-  // `[flush_start, flush_start + flush_bytes)` before restoring execute mode.
+  // Executes a noexcept C callback inside a writable MAP_JIT window (default `allow-jit` mode
+  // only; refused with -1 under `XELLO_USE_JIT_WRITE_ALLOWLIST` so arbitrary callbacks can NEVER
+  // execute while MAP_JIT is writable!). Use WriteBytes / WriteInstruction / WriteSpans instead.
   static int WriteWithRawCallback(RawWriteCallback callback, void* ctx, void* flush_start = nullptr,
                                   std::size_t flush_bytes = 0U) noexcept;
 

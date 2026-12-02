@@ -385,6 +385,12 @@ class A64Emitter {
   // Block label lookup & epilogue target.
   [[nodiscard]] Xbyak_aarch64::Label& LabelForBlock(const hir::HIRBlock* block);
   [[nodiscard]] Xbyak_aarch64::Label& EpilogueLabel() noexcept { return epilogue_label_; }
+  [[nodiscard]] Xbyak_aarch64::Label& LocalUnwindLabel(std::uint32_t return_pc) {
+    return local_unwind_labels_[return_pc];
+  }
+  [[nodiscard]] const std::vector<std::uint32_t>& LocalUnwindPcs() const noexcept {
+    return local_unwind_pcs_;
+  }
 
   // Direct access to the underlying xbyak_aarch64 CodeGenerator.
   [[nodiscard]] Xbyak_aarch64::CodeGenerator& Asm() noexcept { return *cg_; }
@@ -513,6 +519,8 @@ class A64Emitter {
   std::unordered_map<const hir::HIRInstr*, const hir::HIRInstr*> fused_branch_to_extract_bit_;
   std::unordered_map<const hir::HIRBlock*, Xbyak_aarch64::Label> block_labels_;
   std::unordered_map<const hir::HIRBlock*, Xbyak_aarch64::Label> vmx_entry_stub_labels_;
+  std::vector<std::uint32_t> local_unwind_pcs_;
+  std::unordered_map<std::uint32_t, Xbyak_aarch64::Label> local_unwind_labels_;
   std::deque<Xbyak_aarch64::Label> cold_labels_;
   std::vector<std::function<void()>> deferred_cold_stubs_;
   ModuleFpcrPlan fpcr_plan_{};

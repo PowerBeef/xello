@@ -5,6 +5,7 @@
 
 #include "xello/apu/audio_system.h"
 #include "xello/apu/auhal_audio_system.h"
+#include "xello/base/clock.h"
 #include "xello/base/cvar.h"
 #include "xello/base/logging.h"
 #include "xello/base/profiling.h"
@@ -46,13 +47,20 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
 #include <filesystem>
+#include <pthread.h>
 #include <shared_mutex>
 #include <string>
 #include <thread>
+#include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -122,6 +130,260 @@ namespace fs = std::filesystem;
       reinterpret_cast<const std::uint8_t*>(fallback_words.data()), sizeof(fallback_words)));
 }
 
+void AppendLe32(std::vector<std::uint8_t>& buf, std::uint32_t value) {
+  buf.push_back(static_cast<std::uint8_t>(value & 0xFFU));
+  buf.push_back(static_cast<std::uint8_t>((value >> 8U) & 0xFFU));
+  buf.push_back(static_cast<std::uint8_t>((value >> 16U) & 0xFFU));
+  buf.push_back(static_cast<std::uint8_t>((value >> 24U) & 0xFFU));
+}
+
+void AppendBeBytes(std::vector<std::uint8_t>& buf, std::uint64_t value, std::size_t width) {
+  for (std::size_t i = width; i > 0U; --i) {
+    buf.push_back(static_cast<std::uint8_t>((value >> ((i - 1U) * 8U)) & 0xFFU));
+  }
+}
+
+void AppendCanonicalPatchEntry(std::vector<std::uint8_t>& buf, const PatchDataEntry& entry) {
+  AppendLe32(buf, entry.address);
+  buf.push_back(static_cast<std::uint8_t>(entry.type));
+  AppendLe32(buf, static_cast<std::uint32_t>(entry.ByteSize()));
+  switch (entry.type) {
+    case PatchValueType::kBe8:
+      buf.push_back(std::get<std::uint8_t>(entry.value));
+      break;
+    case PatchValueType::kBe16:
+      AppendBeBytes(buf, std::get<std::uint16_t>(entry.value), 2U);
+      break;
+    case PatchValueType::kBe32:
+      AppendBeBytes(buf, std::get<std::uint32_t>(entry.value), 4U);
+      break;
+    case PatchValueType::kBe64:
+      AppendBeBytes(buf, std::get<std::uint64_t>(entry.value), 8U);
+      break;
+    case PatchValueType::kF32:
+      AppendBeBytes(buf, std::bit_cast<std::uint32_t>(std::get<float>(entry.value)), 4U);
+      break;
+    case PatchValueType::kF64:
+      AppendBeBytes(buf, std::bit_cast<std::uint64_t>(std::get<double>(entry.value)), 8U);
+      break;
+    case PatchValueType::kString: {
+      const auto& text = std::get<std::string>(entry.value);
+      buf.insert(buf.end(), reinterpret_cast<const std::uint8_t*>(text.data()),
+                 reinterpret_cast<const std::uint8_t*>(text.data()) + text.size());
+      break;
+    }
+  }
+}
+
+// Mixes the canonical SHA-256 of all actually applied load-time PatchDataEntries into the base
+// XEX2 SHA-256 so toggled or edited code patches get an isolated .xlaot warm cache without
+// loading stale unpatched AOT code or clobbering the unpatched cache (S6-KRN-04).
+[[nodiscard]] std::array<std::uint8_t, 32> ComputePatchedModuleSha256(
+    const kernel::XexModule& mod, const Patcher& patcher, const PatchApplyResult& patch_res) {
+  const std::array<std::uint8_t, 32> base_sha = DeriveModuleSha256(mod);
+  if (patch_res.patches_applied == 0U || patch_res.entries_written == 0U) {
+    return base_sha;
+  }
+
+  std::unordered_map<std::string_view, std::size_t> remaining_applied;
+  for (const std::string& name : patch_res.applied_patch_names) {
+    ++remaining_applied[name];
+  }
+
+  constexpr std::string_view k_domain = "XELLO_PATCHED_AOT_V1";
+  std::vector<std::uint8_t> payload;
+  payload.reserve(k_domain.size() + base_sha.size() + (patch_res.entries_written * 16U));
+  payload.insert(payload.end(), reinterpret_cast<const std::uint8_t*>(k_domain.data()),
+                 reinterpret_cast<const std::uint8_t*>(k_domain.data()) + k_domain.size());
+  payload.insert(payload.end(), base_sha.begin(), base_sha.end());
+
+  bool hashed_any_entry = false;
+  for (const PatchFile& pf : patcher.patch_files()) {
+    if (!pf.MatchesTitle(mod.title_id(), mod.headers().sha256_hex)) {
+      continue;
+    }
+    for (const PatchEntry& patch : pf.patches) {
+      if (!patch.is_enabled) {
+        continue;
+      }
+      const auto it = remaining_applied.find(patch.name);
+      if (it == remaining_applied.end() || it->second == 0U) {
+        continue;
+      }
+      --it->second;
+      for (const PatchDataEntry& entry : patch.entries) {
+        if (entry.ByteSize() == 0U) {
+          continue;
+        }
+        AppendCanonicalPatchEntry(payload, entry);
+        hashed_any_entry = true;
+      }
+    }
+  }
+
+  if (!hashed_any_entry) {
+    return base_sha;
+  }
+  return cpu::aot::ComputeSha256(payload);
+}
+
+[[nodiscard]] bool IsOnMainThread() noexcept {
+  return ::pthread_main_np() != 0;
+}
+
+[[nodiscard]] std::size_t ResolveJitCodeCacheBytesFromCVar() {
+  constexpr std::uint64_t k_min_mb = 16ULL;
+  constexpr std::uint64_t k_max_mb = 128ULL;
+  const std::uint64_t mb =
+      base::CVarRegistry::Instance().Get<std::uint64_t>("cpu.jit_code_cache_mb").value_or(k_max_mb);
+  return static_cast<std::size_t>(std::clamp(mb, k_min_mb, k_max_mb)) * 1024ULL * 1024ULL;
+}
+
+void ApplyClockScaleFromCVar() {
+  const auto snap = base::CVarRegistry::Instance().Find("cpu.clock_scale");
+  if (!snap.has_value() || snap->type != base::CVarType::kDouble) {
+    return;
+  }
+  const double raw_scale = std::get<double>(snap->value);
+  if (!std::isfinite(raw_scale) || raw_scale <= 0.0) {
+    return;
+  }
+  const double clamped = std::clamp(raw_scale, 0.1, 10.0);
+  if (snap->source != base::CVarSource::kDefault ||
+      std::abs(clamped - base::GuestClock::Global().GetScale()) > 1e-6) {
+    base::GuestClock::Global().SetScale(clamped);
+  }
+}
+
+void HandleGuestPpcTrap(const std::weak_ptr<memory::Memory>& weak_memory, cpu::ppc::PPCContext* ctx,
+                        std::uint32_t trap_code) {
+  constexpr std::uint32_t k_trap_breakpoint_print = 0x0FE00014U;
+  constexpr std::uint32_t k_trap_debug_service_first = 0x0FE00015U;
+  constexpr std::uint32_t k_trap_debug_service_last = 0x0FE0001BU;
+  constexpr std::uint32_t k_trap_hir_debug_break = 0xF000U;
+
+  // Xbox 360 BREAKPOINT_PRINT (twi 31, r0, 0x14; r3 = ANSI char*, r4 = byte len) emitted by
+  // XDK OutputDebugStringA / DebugPrint is a non-fatal leaf debug print that returns normally.
+  if (trap_code == k_trap_breakpoint_print) {
+    std::string msg;
+    if (ctx != nullptr) {
+      const auto buf_va = static_cast<std::uint32_t>(ctx->r[3]);
+      const auto len = std::min<std::uint32_t>(static_cast<std::uint32_t>(ctx->r[4]), 1024U);
+      if (buf_va != 0U && len > 0U) {
+        if (const auto mem = weak_memory.lock(); mem != nullptr && mem->IsInitialized()) {
+          msg.reserve(len);
+          for (std::uint32_t i = 0U; i < len; ++i) {
+            const std::uint32_t va = buf_va + i;
+            if (!mem->shadow_page_table().LoadAddress(va).IsReadable()) {
+              break;
+            }
+            const auto ch = static_cast<char>(mem->Read<std::uint8_t>(va));
+            if (ch == '\0') {
+              break;
+            }
+            msg.push_back(ch);
+          }
+        }
+      }
+      while (!msg.empty() && (msg.back() == '\n' || msg.back() == '\r')) {
+        msg.pop_back();
+      }
+      ctx->r[3] = 0ULL;
+    }
+    XELLO_LOG_DEBUG(base::LogCategory::kKernel, "Guest OutputDebugStringA: {}", msg);
+    return;
+  }
+
+  // Non-fatal Xbox 360 debug-service traps (BREAKPOINT_PROMPT / BREAK / LOAD_SYMBOLS / etc.)
+  // and HIR kDebugBreak return cleanly when no kernel debugger is attached.
+  if ((trap_code >= k_trap_debug_service_first && trap_code <= k_trap_debug_service_last) ||
+      trap_code == k_trap_hir_debug_break) {
+    if (ctx != nullptr) {
+      ctx->r[3] = 0ULL;
+    }
+    XELLO_LOG_DEBUG(base::LogCategory::kKernel,
+                    "Guest PPC debug-service trap (word=0x{:08X}) ignored (no debugger attached)",
+                    trap_code);
+    return;
+  }
+
+  XELLO_LOG_WARN(base::LogCategory::kKernel, "Guest PPC trap instruction executed (word=0x{:08X})",
+                 trap_code);
+  if (kernel::XThread* cur = kernel::XThread::GetCurrentThread(); cur != nullptr) {
+    cur->Terminate(kernel::x_status_unsuccessful);
+  }
+}
+
+std::atomic<std::uint64_t> g_write_probe_seq{0U};
+
+[[nodiscard]] bool EnsureWritableDirectory(const fs::path& dir) {
+  if (dir.empty()) {
+    return false;
+  }
+  std::error_code ec;
+  (void)fs::create_directories(dir, ec);
+  if (ec || !fs::is_directory(dir, ec) || ec) {
+    return false;
+  }
+  const std::uint64_t seq = g_write_probe_seq.fetch_add(1U, std::memory_order_relaxed);
+  const fs::path probe =
+      dir / (".xello_write_probe_" + std::to_string(::getpid()) + "_" + std::to_string(seq));
+  const int fd = ::open(probe.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+  if (fd < 0) {
+    return false;
+  }
+  (void)::close(fd);
+  (void)fs::remove(probe, ec);
+  return true;
+}
+
+[[nodiscard]] kernel::xam::XamConfig BuildXamConfig(const EmulatorConfig& cfg) {
+  kernel::xam::XamConfig xam_cfg{};
+  if (!cfg.content_root.empty()) {
+    xam_cfg.content_root = cfg.content_root;
+    xam_cfg.profile_root =
+        cfg.profile_root.empty() ? (cfg.content_root / "profiles") : cfg.profile_root;
+  } else {
+    bool resolved_default = false;
+    if (const char* home_env = std::getenv("HOME"); home_env != nullptr && home_env[0] != '\0') {
+      const fs::path app_support = fs::path(home_env) / "Library" / "Application Support" / "Xello";
+      const fs::path default_content = app_support / "content";
+      const fs::path default_profiles =
+          cfg.profile_root.empty() ? (app_support / "profiles") : cfg.profile_root;
+      if (EnsureWritableDirectory(default_content) && EnsureWritableDirectory(default_profiles)) {
+        xam_cfg.content_root = default_content;
+        xam_cfg.profile_root = default_profiles;
+        resolved_default = true;
+      }
+    }
+    if (!resolved_default) {
+      std::error_code ec;
+      fs::path tmp_base = fs::temp_directory_path(ec);
+      if (ec || tmp_base.empty()) {
+        tmp_base = fs::path("/tmp");
+      }
+      xam_cfg.content_root = tmp_base / "xello_content";
+      xam_cfg.profile_root =
+          cfg.profile_root.empty() ? (xam_cfg.content_root / "profiles") : cfg.profile_root;
+      (void)EnsureWritableDirectory(xam_cfg.content_root);
+      (void)EnsureWritableDirectory(xam_cfg.profile_root);
+    }
+  }
+  if (!cfg.dlc_dir.empty()) {
+    std::error_code ec;
+    if (fs::is_directory(cfg.dlc_dir, ec)) {
+      xam_cfg.dlc_search_dirs.push_back(cfg.dlc_dir);
+    }
+  }
+  if (!cfg.system_update_dir.empty()) {
+    std::error_code ec;
+    if (fs::is_directory(cfg.system_update_dir, ec)) {
+      xam_cfg.optional_system_update_dir = cfg.system_update_dir;
+    }
+  }
+  return xam_cfg;
+}
+
 [[nodiscard]] std::string FindPrimaryXexVfsPath(const vfs::VirtualFileSystem& vfs,
                                                 const vfs::VfsDevice* device) {
   if (vfs.ResolvePath(R"(game:\default.xex)") != nullptr) {
@@ -168,6 +430,17 @@ void DrainAndJoinGuestThreads(kernel::KernelState& ks, std::uint32_t exit_code) 
 }
 
 }  // namespace
+
+void RegisterRuntimeCVars() {
+  auto& reg = base::CVarRegistry::Instance();
+  (void)reg.Register<std::uint64_t>("cpu", "jit_code_cache_mb", 128ULL,
+                                    "ARM64 MAP_JIT code cache budget in MiB (16..128)");
+  (void)reg.Register<double>("cpu", "clock_scale", 1.0,
+                             "Guest Xenon timebase scale multiplier (0.1..10.0, 1.0 = real-time)");
+  (void)reg.Register<std::int64_t>(
+      "telemetry", "capture_frame", -1,
+      "Legacy alias for gpu.capture_frame (-1 = disabled, >=0 = capture frame index)");
+}
 
 Emulator::ScopedSharedLifecycleLock::ScopedSharedLifecycleLock(const Emulator& emu) {
   if (emu.lifecycle_owner_thread_.load(std::memory_order_acquire) != std::this_thread::get_id()) {
@@ -239,17 +512,21 @@ bool Emulator::InitializeLocked(const EmulatorConfig& config) {
   telemetry_.Reset();
 
   // Register Phase 8 Tier-2 AOT, Persistent Shader Archive, eDRAM/Readback, MetalFX/VRR/EDR,
-  // and XAM license CVars so per-TitleID profiles can apply cleanly at launch time.
+  // APU, HID, Network, Runtime, and XAM license CVars so per-TitleID profiles apply cleanly.
+  RegisterRuntimeCVars();
   cpu::aot::RegisterAotCVars();
   memory::RegisterMemoryCVars();
   gpu::metal4::RegisterShaderCacheCVars();
   gpu::metal4::RegisterMetalFxCVars();
   gpu::metal4::RegisterEdramModeCVar();
   gpu::metal4::RegisterReadbackModeCVar();
+  (void)apu::RegisterApuCVars();
+  hid::EnsureHidCVarsRegistered();
   kernel::xam::RegisterXamLicenseMaskCVar();
   net::RegisterNetworkCVars();
   (void)ApplyHostTierDefaults(base::CVarRegistry::Instance(),
                               RecommendHostTierDefaults(&base::CVarRegistry::Instance()));
+  ApplyClockScaleFromCVar();
 
   {
     const gpu::metal4::MetalFxCVarSettings fx_cvars = gpu::metal4::GetMetalFxCVarSettings();
@@ -263,9 +540,10 @@ bool Emulator::InitializeLocked(const EmulatorConfig& config) {
     resolution_scale_ = static_cast<std::uint32_t>(std::clamp<std::int64_t>(res_scale, 1, 3));
     hdr_edr_active_ = false;
     layer_attached_ = false;
-    max_edr_headroom_ = gpu::metal4::QuerySystemMaxEdrHeadroom();
+    max_edr_headroom_ = IsOnMainThread() ? gpu::metal4::QuerySystemMaxEdrHeadroom() : 1.0F;
     attached_metal_layer_ = nullptr;
   }
+  presentation_sync_pending_.store(false, std::memory_order_release);
 
   // 1. Initialize 512 MiB UMA guest memory + 4 GiB VA layout.
   memory_ = std::make_shared<memory::Memory>();
@@ -281,6 +559,7 @@ bool Emulator::InitializeLocked(const EmulatorConfig& config) {
   // 3. Initialize Tier-1 ARM64 Dynamic JIT backend with active A64ExceptionHandler.
   a64_backend_ = std::make_shared<cpu::a64::A64Backend>();
   cpu::a64::A64BackendConfig a64_cfg{};
+  a64_cfg.code_cache_size = ResolveJitCodeCacheBytesFromCVar();
   a64_cfg.install_exception_handler = true;
   a64_cfg.run_hir_passes_if_needed = true;
   a64_cfg.use_hardware_trap_instruction = false;
@@ -303,12 +582,9 @@ bool Emulator::InitializeLocked(const EmulatorConfig& config) {
                    "Emulator failed to initialize AotCacheManager; continuing with Tier-1 JIT");
   }
 
-  a64_backend_->SetTrapHandler([](cpu::ppc::PPCContext* /*ctx*/, std::uint32_t trap_code) {
-    XELLO_LOG_WARN(base::LogCategory::kKernel,
-                   "Guest PPC trap instruction executed (word=0x{:08X})", trap_code);
-    if (kernel::XThread* cur = kernel::XThread::GetCurrentThread(); cur != nullptr) {
-      cur->Terminate(kernel::x_status_unsuccessful);
-    }
+  a64_backend_->SetTrapHandler([weak_mem = std::weak_ptr<memory::Memory>(memory_)](
+                                   cpu::ppc::PPCContext* ctx, std::uint32_t trap_code) {
+    HandleGuestPpcTrap(weak_mem, ctx, trap_code);
   });
 
   // 4. Initialize GPU, Audio, and Input backends (pure abstract interfaces).
@@ -331,6 +607,9 @@ bool Emulator::InitializeLocked(const EmulatorConfig& config) {
       if (const auto cap_frame = cvars.Get<std::int64_t>("gpu.capture_frame");
           cap_frame.has_value() && *cap_frame >= 0) {
         metal4_cfg.capture_frame = static_cast<std::uint64_t>(*cap_frame);
+      } else if (const auto legacy_cap = cvars.Get<std::int64_t>("telemetry.capture_frame");
+                 legacy_cap.has_value() && *legacy_cap >= 0) {
+        metal4_cfg.capture_frame = static_cast<std::uint64_t>(*legacy_cap);
       }
       if (const auto cap_out = cvars.Get<std::string>("gpu.capture_output");
           cap_out.has_value() && !cap_out->empty()) {
@@ -371,8 +650,20 @@ bool Emulator::InitializeLocked(const EmulatorConfig& config) {
     input_system_ = config_.input_factory();
   } else if (config_.input_backend == InputBackendKind::kGameController) {
     hid::EnsureHidCVarsRegistered();
-    hid::MacInputConfig mac_input_cfg{};
-    input_system_ = std::make_unique<hid::MacInputSystem>(mac_input_cfg);
+    const auto& cvars = base::CVarRegistry::Instance();
+    const std::string hid_backend =
+        ToLowerAscii(cvars.Get<std::string>("hid.backend").value_or("gamecontroller"));
+    if (hid_backend == "null" || hid_backend == "none") {
+      input_system_ = std::make_unique<hid::NullInputSystem>();
+    } else {
+      hid::MacInputConfig mac_input_cfg{};
+      mac_input_cfg.gc_config.enable_guide_button_capture =
+          cvars.Get<bool>("hid.guide_button_enabled").value_or(true);
+      if (hid_backend == "keyboard") {
+        mac_input_cfg.keyboard_enabled = true;
+      }
+      input_system_ = std::make_unique<hid::MacInputSystem>(mac_input_cfg);
+    }
   } else {
     input_system_ = std::make_unique<hid::NullInputSystem>();
   }
@@ -385,7 +676,13 @@ bool Emulator::InitializeLocked(const EmulatorConfig& config) {
   if (config_.network_factory) {
     network_system_ = config_.network_factory();
   } else if (config_.network_backend == NetworkBackendKind::kMac) {
+    const net::NetworkCVarSettings net_cvars = net::GetNetworkCVarSettings();
     net::MacNetworkConfig mac_net_cfg{};
+    mac_net_cfg.apply_cvar_overrides = true;
+    mac_net_cfg.mode = net::ParseNetworkMode(net_cvars.mode);
+    mac_net_cfg.system_link_port = net_cvars.system_link_port;
+    mac_net_cfg.bonjour_enabled = net_cvars.bonjour_enabled;
+    mac_net_cfg.rest_endpoint = net_cvars.rest_endpoint;
     network_system_ = std::make_unique<net::MacNetworkSystem>(mac_net_cfg);
   } else {
     network_system_ = std::make_unique<net::NullNetworkSystem>();
@@ -434,20 +731,7 @@ bool Emulator::InitializeLocked(const EmulatorConfig& config) {
   // 6. Register complete HLE export suites (xboxkrnl.exe, xam.xex, xbdm.xex).
   kernel::xboxkrnl::RegisterXboxkrnlExports(*kernel_state_);
 
-  kernel::xam::XamConfig xam_cfg{};
-  xam_cfg.content_root = config_.content_root;
-  if (!config_.dlc_dir.empty()) {
-    std::error_code ec;
-    if (fs::is_directory(config_.dlc_dir, ec)) {
-      xam_cfg.dlc_search_dirs.push_back(config_.dlc_dir);
-    }
-  }
-  if (!config_.system_update_dir.empty()) {
-    std::error_code ec;
-    if (fs::is_directory(config_.system_update_dir, ec)) {
-      xam_cfg.optional_system_update_dir = config_.system_update_dir;
-    }
-  }
+  const kernel::xam::XamConfig xam_cfg = BuildXamConfig(config_);
   (void)kernel::xam::RegisterXamExports(*kernel_state_, xam_cfg);
   (void)kernel::xbdm::RegisterXbdmExports(*kernel_state_);
 
@@ -483,8 +767,13 @@ bool Emulator::ResetForTitleRelaunchLocked(std::vector<std::uint8_t> preserved_l
         kernel_state_->IsTitleTerminationRequested() ? kernel_state_->title_exit_code() : 0U;
     kernel_state_->RequestTitleTermination(exit_code);
     kernel_state_->timer_wheel().Shutdown();
+    // Stop async I/O and XAM worker pools BEFORE joining guest threads so overlapped I/O
+    // completions and XAM tasks never touch guest stack allocations being torn down.
+    kernel_state_->ShutdownAsyncIoWorker();
+    kernel::xam::StopXamTasks(*kernel_state_);
     DrainAndJoinGuestThreads(*kernel_state_, exit_code);
     kernel_state_->dpc_dispatcher().Shutdown();
+    kernel_state_->ShutdownAsyncIoWorker();
     kernel::xam::StopXamTasks(*kernel_state_);
     DrainAndJoinGuestThreads(*kernel_state_, exit_code);
   }
@@ -547,6 +836,7 @@ bool Emulator::ResetForTitleRelaunchLocked(std::vector<std::uint8_t> preserved_l
 
   a64_backend_ = std::make_shared<cpu::a64::A64Backend>();
   cpu::a64::A64BackendConfig a64_cfg{};
+  a64_cfg.code_cache_size = ResolveJitCodeCacheBytesFromCVar();
   a64_cfg.install_exception_handler = true;
   a64_cfg.run_hir_passes_if_needed = true;
   a64_cfg.use_hardware_trap_instruction = false;
@@ -567,12 +857,9 @@ bool Emulator::ResetForTitleRelaunchLocked(std::vector<std::uint8_t> preserved_l
                    "Emulator relaunch failed to re-init AotCacheManager; continuing with JIT");
   }
 
-  a64_backend_->SetTrapHandler([](cpu::ppc::PPCContext* /*ctx*/, std::uint32_t trap_code) {
-    XELLO_LOG_WARN(base::LogCategory::kKernel,
-                   "Guest PPC trap instruction executed (word=0x{:08X})", trap_code);
-    if (kernel::XThread* cur = kernel::XThread::GetCurrentThread(); cur != nullptr) {
-      cur->Terminate(kernel::x_status_unsuccessful);
-    }
+  a64_backend_->SetTrapHandler([weak_mem = std::weak_ptr<memory::Memory>(memory_)](
+                                   cpu::ppc::PPCContext* ctx, std::uint32_t trap_code) {
+    HandleGuestPpcTrap(weak_mem, ctx, trap_code);
   });
 
   if (graphics_system_ == nullptr || !graphics_system_->Initialize(memory_.get())) {
@@ -581,14 +868,32 @@ bool Emulator::ResetForTitleRelaunchLocked(std::vector<std::uint8_t> preserved_l
     return false;
   }
   void* saved_layer = nullptr;
+  bool hdr_edr = true;
+  std::uint32_t target_fps = 120U;
   {
     std::scoped_lock lock(presentation_mutex_);
     saved_layer = attached_metal_layer_;
+    hdr_edr = hdr_edr_enabled_;
+    target_fps = target_fps_;
   }
   if (saved_layer != nullptr) {
     if (auto* metal4 = dynamic_cast<gpu::metal4::Metal4GraphicsSystem*>(graphics_system_.get());
         metal4 != nullptr) {
-      (void)metal4->AttachPresentationLayer(saved_layer);
+      if (IsOnMainThread()) {
+        metal4->SetHdrEdrEnabled(hdr_edr);
+        metal4->SetTargetFps(target_fps);
+        const bool ok = metal4->AttachPresentationLayer(saved_layer);
+        std::scoped_lock lock(presentation_mutex_);
+        layer_attached_ = ok && metal4->HasAttachedPresentationLayer();
+      } else {
+        // Off-main relaunch: NEVER invoke AttachPresentationLayer (or dispatch_sync(main)) while
+        // holding ExclusiveLifecycleLock; PostProfileAppliedCallback re-attaches async on main.
+        {
+          std::scoped_lock lock(presentation_mutex_);
+          layer_attached_ = false;
+        }
+        presentation_sync_pending_.store(true, std::memory_order_release);
+      }
     }
   }
 
@@ -631,20 +936,7 @@ bool Emulator::ResetForTitleRelaunchLocked(std::vector<std::uint8_t> preserved_l
   }
 
   kernel::xboxkrnl::RegisterXboxkrnlExports(*kernel_state_);
-  kernel::xam::XamConfig xam_cfg{};
-  xam_cfg.content_root = config_.content_root;
-  if (!config_.dlc_dir.empty()) {
-    std::error_code ec;
-    if (fs::is_directory(config_.dlc_dir, ec)) {
-      xam_cfg.dlc_search_dirs.push_back(config_.dlc_dir);
-    }
-  }
-  if (!config_.system_update_dir.empty()) {
-    std::error_code ec;
-    if (fs::is_directory(config_.system_update_dir, ec)) {
-      xam_cfg.optional_system_update_dir = config_.system_update_dir;
-    }
-  }
+  const kernel::xam::XamConfig xam_cfg = BuildXamConfig(config_);
   (void)kernel::xam::RegisterXamExports(*kernel_state_, xam_cfg);
   (void)kernel::xbdm::RegisterXbdmExports(*kernel_state_);
 
@@ -835,15 +1127,19 @@ void Emulator::ShutdownLocked() {
   initialized_.store(false, std::memory_order_release);
 
   // Deterministic strict reverse-dependency teardown guaranteeing 0 UAFs and 0 leaked threads:
-  // (1) Request title termination, stop timers, drain/join ALL guest threads (loop until
-  //     GetAllThreads() is empty), and stop DPC delivery while all subsystems remain live.
+  // (1) Request title termination, stop timers, drain async I/O + XAM workers BEFORE joining
+  //     guest threads (so overlapped I/O never touches guest stacks being unmapped), drain/join
+  //     ALL guest threads (loop until GetAllThreads() is empty), and stop DPC delivery.
   if (kernel_state_ != nullptr) {
     const std::uint32_t exit_code =
         kernel_state_->IsTitleTerminationRequested() ? kernel_state_->title_exit_code() : 0U;
     kernel_state_->RequestTitleTermination(exit_code);
     kernel_state_->timer_wheel().Shutdown();
+    kernel_state_->ShutdownAsyncIoWorker();
+    kernel::xam::StopXamTasks(*kernel_state_);
     DrainAndJoinGuestThreads(*kernel_state_, exit_code);
     kernel_state_->dpc_dispatcher().Shutdown();
+    kernel_state_->ShutdownAsyncIoWorker();
     kernel::xam::StopXamTasks(*kernel_state_);
     // Re-drain in case a final in-flight DPC/task spawned a guest thread before shutdown completed.
     DrainAndJoinGuestThreads(*kernel_state_, exit_code);
@@ -925,6 +1221,7 @@ void Emulator::ShutdownLocked() {
     hdr_edr_active_ = false;
     attached_metal_layer_ = nullptr;
   }
+  presentation_sync_pending_.store(false, std::memory_order_release);
 
   patcher_.Clear();
   dlc_packages_found_.store(0U, std::memory_order_release);
@@ -1212,6 +1509,17 @@ BootReport Emulator::ExecuteLoadedTitle(kernel::XexModule* primary_module, std::
     }
   }
 
+  // Notify bridge/host observers once per-TitleID profile CVars have settled so deferred
+  // CAMetalLayer attachment and main-thread EDR/VRR sync run with final profile settings.
+  PostProfileAppliedCallback post_profile_cb;
+  {
+    std::scoped_lock lock(presentation_mutex_);
+    post_profile_cb = post_profile_applied_callback_;
+  }
+  if (post_profile_cb) {
+    post_profile_cb();
+  }
+
   const PatchApplyResult patch_res = patcher_.ApplyPatchesForTitle(
       *memory_, primary_module->title_id(), primary_module->headers().sha256_hex);
   report.applied_patches = static_cast<std::uint32_t>(patch_res.patches_applied);
@@ -1220,8 +1528,9 @@ BootReport Emulator::ExecuteLoadedTitle(kernel::XexModule* primary_module, std::
   telemetry_.SetAppliedPatches(patch_res.patches_applied, patch_res.bytes_written);
 
   // 2b. Phase 8 Tier-2 AOT Cache (.pdata registration + single-shot MAP_JIT warm-boot load) &
-  //     Persistent Metal 4.1 Shader Archive open.
-  if (aot_cache_.IsInitialized()) {
+  //     Persistent Metal 4.1 Shader Archive open. Mix any applied load-time binary patches into
+  //     the .xlaot cache key so toggled/edited patches never collide with unpatched warm code.
+  if (aot_cache_.IsInitialized() && aot_cache_.Stats().enabled) {
     std::vector<cpu::aot::PdataFunctionRange> pdata_ranges;
     for (const auto& mod : kernel_state_->module_manager().modules()) {
       pdata_ranges.reserve(pdata_ranges.size() + mod->pdata_functions().size());
@@ -1238,7 +1547,8 @@ BootReport Emulator::ExecuteLoadedTitle(kernel::XexModule* primary_module, std::
       aot_cache_.RegisterPdataFunctions(pdata_ranges);
     }
 
-    const std::array<std::uint8_t, 32> xex_sha256 = DeriveModuleSha256(*primary_module);
+    const std::array<std::uint8_t, 32> xex_sha256 =
+        ComputePatchedModuleSha256(*primary_module, patcher_, patch_res);
     const cpu::aot::AotLoadResult warm_res = aot_cache_.TryLoadWarmCache(xex_sha256);
     report.aot_warm_cache_loaded = warm_res.ok;
     report.aot_warm_loaded_functions = warm_res.loaded_function_count;
@@ -1267,7 +1577,7 @@ BootReport Emulator::ExecuteLoadedTitle(kernel::XexModule* primary_module, std::
     return report;
   }
 
-  if (aot_cache_.IsInitialized()) {
+  if (aot_cache_.IsInitialized() && aot_cache_.Stats().enabled) {
     (void)aot_cache_.RecordFunctionEntry(primary_module->entry_point());
   }
 
@@ -1407,12 +1717,14 @@ BootReport Emulator::ExecuteLoadedTitle(kernel::XexModule* primary_module, std::
     kernel_state_->RequestTitleTermination(final_exit_code);
   }
 
+  kernel_state_->ShutdownAsyncIoWorker();
+  kernel::xam::StopXamTasks(*kernel_state_);
   DrainAndJoinGuestThreads(*kernel_state_, final_exit_code);
   main_thread->Join();
   main_thread->CleanupGuestResources();
   main_thread.Reset();
 
-  if (aot_cache_.IsInitialized()) {
+  if (aot_cache_.IsInitialized() && aot_cache_.Stats().enabled) {
     (void)aot_cache_.EnqueueHotFunctions(32U);
   }
   if (metal4_gfx != nullptr) {
@@ -1606,7 +1918,67 @@ void Emulator::SyncRuntimeCVarsToSubsystems(bool sync_explicit_readback) {
   const std::uint32_t res_scale = static_cast<std::uint32_t>(
       std::clamp<std::int64_t>(cvars.Get<std::int64_t>("gpu.resolution_scale").value_or(1), 1, 3));
 
+  ApplyClockScaleFromCVar();
+
+  if (memory_ != nullptr && memory_->IsInitialized()) {
+    if (const auto pz = cvars.Find("memory.protect_zero");
+        pz.has_value() && pz->type == base::CVarType::kBool &&
+        pz->source != base::CVarSource::kDefault) {
+      memory_->SetProtectZero(std::get<bool>(pz->value));
+    }
+    if (const auto sh = cvars.Find("memory.scribble_heap");
+        sh.has_value() && sh->type == base::CVarType::kBool &&
+        sh->source != base::CVarSource::kDefault) {
+      memory_->SetScribbleHeap(std::get<bool>(sh->value));
+    }
+  }
+
+  if (a64_backend_ != nullptr && a64_backend_->IsInitialized()) {
+    cpu::aot::AotCacheConfig desired_aot = cpu::aot::AotCacheConfig::FromCVars();
+    if (!config_.enable_aot_cache) {
+      desired_aot.enabled = false;
+    }
+    if (!config_.aot_cache_dir.empty()) {
+      desired_aot.cache_dir = config_.aot_cache_dir;
+    }
+    const bool cur_initialized = aot_cache_.IsInitialized();
+    const cpu::aot::AotCacheStats cur_stats = aot_cache_.Stats();
+    if (!cur_initialized || cur_stats.enabled != desired_aot.enabled) {
+      if (cur_initialized) {
+        aot_cache_.Shutdown();
+      }
+      if (aot_cache_.Initialize(a64_backend_.get(), desired_aot) && kernel_state_ != nullptr) {
+        if (desired_aot.enabled) {
+          a64_backend_->SetResolveCallback([this](std::uint32_t guest_addr) -> void* {
+            if (kernel_state_ == nullptr) {
+              return nullptr;
+            }
+            void* host_code = kernel_state_->ResolveAndCompileGuestFunction(guest_addr);
+            if (host_code != nullptr &&
+                !kernel_state_->hle_dispatcher().IsThunkAddress(guest_addr)) {
+              (void)aot_cache_.RecordFunctionEntry(guest_addr);
+              if ((resolve_calls_since_enqueue_.fetch_add(1U, std::memory_order_relaxed) & 15U) ==
+                  15U) {
+                (void)aot_cache_.EnqueueHotFunctions(16U);
+              }
+            }
+            return host_code;
+          });
+        } else {
+          a64_backend_->SetResolveCallback([this](std::uint32_t guest_addr) -> void* {
+            return (kernel_state_ != nullptr)
+                       ? kernel_state_->ResolveAndCompileGuestFunction(guest_addr)
+                       : nullptr;
+          });
+        }
+      }
+    } else if (cur_initialized) {
+      aot_cache_.profiler().SetHotThreshold(desired_aot.hot_threshold);
+    }
+  }
+
   void* attached_layer = nullptr;
+  float cached_headroom = 1.0F;
   {
     std::scoped_lock lock(presentation_mutex_);
     upscaler_mode_ = upscaler;
@@ -1615,23 +1987,90 @@ void Emulator::SyncRuntimeCVarsToSubsystems(bool sync_explicit_readback) {
     target_fps_ = target_fps;
     resolution_scale_ = res_scale;
     attached_layer = attached_metal_layer_;
+    cached_headroom = max_edr_headroom_;
   }
 
   if (graphics_system_ != nullptr) {
     graphics_system_->SetResolutionScale(res_scale);
   }
 
+  const bool on_main = IsOnMainThread();
   if (auto* metal4 = dynamic_cast<gpu::metal4::Metal4GraphicsSystem*>(graphics_system_.get());
       metal4 != nullptr) {
     metal4->SetUpscalerMode(upscaler);
     metal4->SetFrameInterpolationEnabled(frame_interp);
-    metal4->SetHdrEdrEnabled(hdr_edr);
-    metal4->SetTargetFps(target_fps);
+    if (on_main) {
+      metal4->SetHdrEdrEnabled(hdr_edr);
+      metal4->SetTargetFps(target_fps);
+      presentation_sync_pending_.store(false, std::memory_order_release);
+    } else {
+      // Never call SetHdrEdrEnabled/SetTargetFps off-main (which can invoke NSScreen or
+      // dispatch_sync(main) while lifecycle_mutex_ is held); defer to main-thread sync.
+      presentation_sync_pending_.store(true, std::memory_order_release);
+    }
     if (sync_explicit_readback) {
       if (const auto rb = cvars.Get<std::string>("gpu.readback_mode"); rb.has_value()) {
         metal4->SetReadbackMode(gpu::metal4::ParseReadbackMode(*rb));
       }
     }
+  } else {
+    gpu::metal4::DisplayLayerConfig cfg{};
+    cfg.request_hdr_edr = hdr_edr;
+    cfg.display_max_edr_headroom =
+        on_main ? gpu::metal4::QuerySystemMaxEdrHeadroom() : cached_headroom;
+    const gpu::metal4::ResolvedDisplayLayerConfig resolved =
+        (on_main && attached_layer != nullptr)
+            ? gpu::metal4::ConfigureMetalLayerForPresentation(attached_layer, nullptr, cfg)
+            : gpu::metal4::ResolveDisplayLayerConfig(cfg);
+    if (!on_main) {
+      presentation_sync_pending_.store(true, std::memory_order_release);
+    } else {
+      presentation_sync_pending_.store(false, std::memory_order_release);
+    }
+    std::scoped_lock lock(presentation_mutex_);
+    hdr_edr_active_ = resolved.edr_active;
+    max_edr_headroom_ = resolved.effective_max_edr_headroom;
+  }
+
+  if (audio_system_ != nullptr) {
+    if (const auto muted = cvars.Get<bool>("apu.mute"); muted.has_value()) {
+      audio_system_->SetMuted(*muted);
+    }
+    if (const auto force_stereo = cvars.Get<bool>("apu.force_stereo"); force_stereo.has_value()) {
+      audio_system_->SetForceStereo(*force_stereo);
+    }
+  }
+
+  if (auto* mac_hid = dynamic_cast<hid::MacInputSystem*>(input_system_.get()); mac_hid != nullptr) {
+    if (const auto rumble = cvars.Get<bool>("hid.rumble"); rumble.has_value()) {
+      mac_hid->SetRumbleEnabled(*rumble);
+    }
+  }
+}
+
+void Emulator::SetPostProfileAppliedCallback(PostProfileAppliedCallback callback) {
+  std::scoped_lock lock(presentation_mutex_);
+  post_profile_applied_callback_ = std::move(callback);
+}
+
+void Emulator::SyncPresentationSettingsOnMainThread() {
+  if (!IsOnMainThread()) {
+    return;
+  }
+  SharedLifecycleLock lifecycle_lock(*this);
+  bool hdr_edr = true;
+  std::uint32_t target_fps = 120U;
+  void* attached_layer = nullptr;
+  {
+    std::scoped_lock lock(presentation_mutex_);
+    hdr_edr = hdr_edr_enabled_;
+    target_fps = target_fps_;
+    attached_layer = attached_metal_layer_;
+  }
+  if (auto* metal4 = dynamic_cast<gpu::metal4::Metal4GraphicsSystem*>(graphics_system_.get());
+      metal4 != nullptr) {
+    metal4->SetHdrEdrEnabled(hdr_edr);
+    metal4->SetTargetFps(target_fps);
   } else {
     gpu::metal4::DisplayLayerConfig cfg{};
     cfg.request_hdr_edr = hdr_edr;
@@ -1644,18 +2083,7 @@ void Emulator::SyncRuntimeCVarsToSubsystems(bool sync_explicit_readback) {
     hdr_edr_active_ = resolved.edr_active;
     max_edr_headroom_ = resolved.effective_max_edr_headroom;
   }
-
-  if (audio_system_ != nullptr) {
-    if (const auto muted = cvars.Get<bool>("apu.mute"); muted.has_value()) {
-      audio_system_->SetMuted(*muted);
-    }
-  }
-
-  if (auto* mac_hid = dynamic_cast<hid::MacInputSystem*>(input_system_.get()); mac_hid != nullptr) {
-    if (const auto rumble = cvars.Get<bool>("hid.rumble"); rumble.has_value()) {
-      mac_hid->SetRumbleEnabled(*rumble);
-    }
-  }
+  presentation_sync_pending_.store(false, std::memory_order_release);
 }
 
 void Emulator::SetUpscalerMode(gpu::metal4::UpscalerMode mode) {
@@ -1707,23 +2135,34 @@ bool Emulator::IsFrameInterpolationEnabled() const noexcept {
 void Emulator::SetHdrEdrEnabled(bool enabled) {
   SharedLifecycleLock lifecycle_lock(*this);
   void* attached_layer = nullptr;
+  float cached_headroom = 1.0F;
   {
     std::scoped_lock lock(presentation_mutex_);
     hdr_edr_enabled_ = enabled;
     attached_layer = attached_metal_layer_;
+    cached_headroom = max_edr_headroom_;
   }
+  const bool on_main = IsOnMainThread();
   if (auto* metal4 = dynamic_cast<gpu::metal4::Metal4GraphicsSystem*>(graphics_system_.get());
       metal4 != nullptr) {
-    metal4->SetHdrEdrEnabled(enabled);
+    if (on_main) {
+      metal4->SetHdrEdrEnabled(enabled);
+    } else {
+      presentation_sync_pending_.store(true, std::memory_order_release);
+    }
     return;
   }
   gpu::metal4::DisplayLayerConfig cfg{};
   cfg.request_hdr_edr = enabled;
-  cfg.display_max_edr_headroom = gpu::metal4::QuerySystemMaxEdrHeadroom();
+  cfg.display_max_edr_headroom =
+      on_main ? gpu::metal4::QuerySystemMaxEdrHeadroom() : cached_headroom;
   const gpu::metal4::ResolvedDisplayLayerConfig resolved =
-      (attached_layer != nullptr)
+      (on_main && attached_layer != nullptr)
           ? gpu::metal4::ConfigureMetalLayerForPresentation(attached_layer, nullptr, cfg)
           : gpu::metal4::ResolveDisplayLayerConfig(cfg);
+  if (!on_main) {
+    presentation_sync_pending_.store(true, std::memory_order_release);
+  }
   std::scoped_lock lock(presentation_mutex_);
   hdr_edr_active_ = resolved.edr_active;
   max_edr_headroom_ = resolved.effective_max_edr_headroom;
@@ -1731,10 +2170,12 @@ void Emulator::SetHdrEdrEnabled(bool enabled) {
 
 bool Emulator::IsHdrEdrEnabled() const noexcept {
   SharedLifecycleLock lifecycle_lock(*this);
-  if (const auto* metal4 =
-          dynamic_cast<const gpu::metal4::Metal4GraphicsSystem*>(graphics_system_.get());
-      metal4 != nullptr) {
-    return metal4->IsHdrEdrEnabled();
+  if (!presentation_sync_pending_.load(std::memory_order_acquire)) {
+    if (const auto* metal4 =
+            dynamic_cast<const gpu::metal4::Metal4GraphicsSystem*>(graphics_system_.get());
+        metal4 != nullptr) {
+      return metal4->IsHdrEdrEnabled();
+    }
   }
   std::scoped_lock lock(presentation_mutex_);
   return hdr_edr_enabled_;
@@ -1748,16 +2189,22 @@ void Emulator::SetTargetFps(std::uint32_t target_fps) {
   }
   if (auto* metal4 = dynamic_cast<gpu::metal4::Metal4GraphicsSystem*>(graphics_system_.get());
       metal4 != nullptr) {
-    metal4->SetTargetFps(target_fps);
+    if (IsOnMainThread()) {
+      metal4->SetTargetFps(target_fps);
+    } else {
+      presentation_sync_pending_.store(true, std::memory_order_release);
+    }
   }
 }
 
 std::uint32_t Emulator::GetTargetFps() const noexcept {
   SharedLifecycleLock lifecycle_lock(*this);
-  if (const auto* metal4 =
-          dynamic_cast<const gpu::metal4::Metal4GraphicsSystem*>(graphics_system_.get());
-      metal4 != nullptr) {
-    return metal4->GetTargetFps();
+  if (!presentation_sync_pending_.load(std::memory_order_acquire)) {
+    if (const auto* metal4 =
+            dynamic_cast<const gpu::metal4::Metal4GraphicsSystem*>(graphics_system_.get());
+        metal4 != nullptr) {
+      return metal4->GetTargetFps();
+    }
   }
   std::scoped_lock lock(presentation_mutex_);
   return target_fps_;
@@ -1786,8 +2233,23 @@ std::uint32_t Emulator::GetResolutionScale() const noexcept {
 
 bool Emulator::AttachPresentationLayer(void* ca_metal_layer) {
   SharedLifecycleLock lifecycle_lock(*this);
+  const bool on_main = IsOnMainThread();
+  bool hdr_edr = true;
+  std::uint32_t target_fps = 120U;
+  float cached_headroom = 1.0F;
+  {
+    std::scoped_lock lock(presentation_mutex_);
+    hdr_edr = hdr_edr_enabled_;
+    target_fps = target_fps_;
+    cached_headroom = max_edr_headroom_;
+  }
   if (auto* metal4 = dynamic_cast<gpu::metal4::Metal4GraphicsSystem*>(graphics_system_.get());
       metal4 != nullptr) {
+    if (on_main) {
+      metal4->SetHdrEdrEnabled(hdr_edr);
+      metal4->SetTargetFps(target_fps);
+      presentation_sync_pending_.store(false, std::memory_order_release);
+    }
     const bool ok = metal4->AttachPresentationLayer(ca_metal_layer);
     std::scoped_lock lock(presentation_mutex_);
     attached_metal_layer_ = (ok && ca_metal_layer != nullptr) ? ca_metal_layer : nullptr;
@@ -1796,13 +2258,18 @@ bool Emulator::AttachPresentationLayer(void* ca_metal_layer) {
   }
 
   gpu::metal4::DisplayLayerConfig cfg{};
-  {
-    std::scoped_lock lock(presentation_mutex_);
-    cfg.request_hdr_edr = hdr_edr_enabled_;
-  }
-  cfg.display_max_edr_headroom = gpu::metal4::QuerySystemMaxEdrHeadroom();
+  cfg.request_hdr_edr = hdr_edr;
+  cfg.display_max_edr_headroom =
+      on_main ? gpu::metal4::QuerySystemMaxEdrHeadroom() : cached_headroom;
   const gpu::metal4::ResolvedDisplayLayerConfig resolved =
-      gpu::metal4::ConfigureMetalLayerForPresentation(ca_metal_layer, nullptr, cfg);
+      (on_main && ca_metal_layer != nullptr)
+          ? gpu::metal4::ConfigureMetalLayerForPresentation(ca_metal_layer, nullptr, cfg)
+          : gpu::metal4::ResolveDisplayLayerConfig(cfg);
+  if (on_main) {
+    presentation_sync_pending_.store(false, std::memory_order_release);
+  } else if (ca_metal_layer != nullptr) {
+    presentation_sync_pending_.store(true, std::memory_order_release);
+  }
   {
     std::scoped_lock lock(presentation_mutex_);
     attached_metal_layer_ = ca_metal_layer;
@@ -1851,6 +2318,10 @@ TelemetrySnapshot Emulator::CaptureTelemetry() const noexcept {
     snap.target_fps = target_fps_;
     snap.max_edr_headroom = max_edr_headroom_;
     snap.shader_archive_enabled = gpu::metal4::IsShaderCacheEnabled();
+  } else if (presentation_sync_pending_.load(std::memory_order_acquire)) {
+    std::scoped_lock lock(presentation_mutex_);
+    snap.hdr_edr_enabled = hdr_edr_enabled_;
+    snap.target_fps = target_fps_;
   }
   return snap;
 }

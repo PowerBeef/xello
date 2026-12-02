@@ -104,35 +104,39 @@ constexpr float k_max_frame_latency = 3.0F;
   return val;
 }
 
-// Executes AppKit/CoreAnimation mutations on the main thread when a main AppKit RunLoop is live,
-// without deadlocking headless CLI/unit-test threads that do not pump dispatch_get_main_queue().
-void RunOnMainThreadIfAppKitActive(dispatch_block_t block) {
-  if ([NSThread isMainThread]) {
+std::atomic<float> g_cached_max_edr_headroom{1.0F};
+
+[[nodiscard]] bool IsAppKitMainLoopRunning() noexcept {
+  Class ns_app_cls = NSClassFromString(@"NSApplication");
+  if (ns_app_cls == Nil) {
+    return false;
+  }
+  SEL shared_sel = NSSelectorFromString(@"sharedApplication");
+  if (![ns_app_cls respondsToSelector:shared_sel]) {
+    return false;
+  }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+  id shared_app = [ns_app_cls performSelector:shared_sel];
+#pragma clang diagnostic pop
+  if (shared_app == nil) {
+    return false;
+  }
+  id running_obj = [shared_app valueForKey:@"running"];
+  return [running_obj isKindOfClass:[NSNumber class]] &&
+         ([static_cast<NSNumber*>(running_obj) boolValue] == YES);
+}
+
+// S6-APP-02: Executes AppKit/CoreAnimation mutations inline when already on the main thread or in
+// headless CLI/unit-test runs (where no AppKit RunLoop is active), and dispatches asynchronously
+// onto dispatch_get_main_queue() from background threads while AppKit is live (zero dispatch_sync
+// deadlocks!).
+void DispatchOnMainThreadIfAppKitActive(dispatch_block_t block) {
+  if ([NSThread isMainThread] || !IsAppKitMainLoopRunning()) {
     block();
     return;
   }
-  bool app_running = false;
-  Class ns_app_cls = NSClassFromString(@"NSApplication");
-  if (ns_app_cls != Nil) {
-    SEL shared_sel = NSSelectorFromString(@"sharedApplication");
-    if ([ns_app_cls respondsToSelector:shared_sel]) {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
-      id shared_app = [ns_app_cls performSelector:shared_sel];
-#pragma clang diagnostic pop
-      if (shared_app != nil) {
-        id running_obj = [shared_app valueForKey:@"running"];
-        if ([running_obj isKindOfClass:[NSNumber class]]) {
-          app_running = [static_cast<NSNumber*>(running_obj) boolValue] == YES;
-        }
-      }
-    }
-  }
-  if (app_running) {
-    dispatch_sync(dispatch_get_main_queue(), block);
-  } else {
-    block();
-  }
+  dispatch_async(dispatch_get_main_queue(), block);
 }
 
 }  // namespace
@@ -194,6 +198,10 @@ FrameRateRangeConfig FrameRateRangeConfig::ClampedForTargetFps(std::uint32_t tar
 // =============================================================================
 
 float QuerySystemMaxEdrHeadroom() noexcept {
+  if (![NSThread isMainThread] && IsAppKitMainLoopRunning()) {
+    // S6-APP-02: Never touch AppKit NSScreen off-main-thread or block on dispatch_sync.
+    return g_cached_max_edr_headroom.load(std::memory_order_acquire);
+  }
   @autoreleasepool {
     // Dynamically probe NSScreen if AppKit is loaded (Xello.app), avoiding any hard AppKit link
     // dependency in headless xello-cli / xello-tests targets.
@@ -216,6 +224,7 @@ float QuerySystemMaxEdrHeadroom() noexcept {
     if ([headroom_obj isKindOfClass:[NSNumber class]]) {
       const float val = [static_cast<NSNumber*>(headroom_obj) floatValue];
       if (std::isfinite(val) && val >= 1.0F) {
+        g_cached_max_edr_headroom.store(val, std::memory_order_release);
         return val;
       }
     }
@@ -277,10 +286,13 @@ ResolvedDisplayLayerConfig ConfigureMetalLayerForPresentation(void* ca_metal_lay
 
   @autoreleasepool {
     auto* layer = (__bridge CAMetalLayer*)ca_metal_layer;
-    RunOnMainThreadIfAppKitActive(^{
-      if (context != nullptr && context->IsInitialized() && context->impl() != nullptr &&
-          context->impl()->device != nil) {
-        layer.device = context->impl()->device;
+    id<MTLDevice> device =
+        (context != nullptr && context->IsInitialized() && context->impl() != nullptr)
+            ? context->impl()->device
+            : nil;
+    DispatchOnMainThreadIfAppKitActive(^{
+      if (device != nil) {
+        layer.device = device;
       }
 
       layer.maximumDrawableCount = resolved.max_drawable_count;
@@ -531,20 +543,32 @@ bool Metal4DisplayLink::AttachToMetalLayer(void* ca_metal_layer, Metal4Context* 
       }
     }
 
-    __block CAMetalDisplayLink* link = nil;
-    __block XelloDisplayLinkDelegateProxy* proxy = nil;
+    CAMetalDisplayLink* link = [[CAMetalDisplayLink alloc] initWithMetalLayer:layer];
+    if (link == nil) {
+      XELLO_LOG_ERROR(xello::base::LogCategory::kGpu,
+                      "CAMetalDisplayLink initWithMetalLayer returned nil");
+      Detach();
+      return false;
+    }
+
     std::weak_ptr<DisplayLinkDelegateBridge> weak_owner = impl_;
+    XelloDisplayLinkDelegateProxy* proxy =
+        [[XelloDisplayLinkDelegateProxy alloc] initWithOwner:weak_owner];
     const FrameRateRangeConfig rate_range = impl_->link_config.frame_rate_range;
     const float pref_latency = impl_->link_config.preferred_frame_latency;
     const bool start_paused = impl_->paused;
     const bool use_common_modes = impl_->link_config.use_common_run_loop_modes;
+    std::weak_ptr<Impl> weak_impl = impl_;
 
-    RunOnMainThreadIfAppKitActive(^{
-      link = [[CAMetalDisplayLink alloc] initWithMetalLayer:layer];
-      if (link == nil) {
+    impl_->proxy = proxy;
+    impl_->display_link = link;
+    impl_->attached = true;
+
+    DispatchOnMainThreadIfAppKitActive(^{
+      const auto strong_impl = weak_impl.lock();
+      if (!strong_impl || strong_impl->display_link != link) {
         return;
       }
-      proxy = [[XelloDisplayLinkDelegateProxy alloc] initWithOwner:weak_owner];
       link.delegate = proxy;
       link.preferredFrameRateRange = CAFrameRateRangeMake(
           rate_range.minimum_hz, rate_range.maximum_hz, rate_range.preferred_hz);
@@ -554,17 +578,6 @@ bool Metal4DisplayLink::AttachToMetalLayer(void* ca_metal_layer, Metal4Context* 
       NSRunLoopMode mode = use_common_modes ? NSRunLoopCommonModes : NSDefaultRunLoopMode;
       [link addToRunLoop:[NSRunLoop mainRunLoop] forMode:mode];
     });
-
-    if (link == nil) {
-      XELLO_LOG_ERROR(xello::base::LogCategory::kGpu,
-                      "CAMetalDisplayLink initWithMetalLayer returned nil");
-      Detach();
-      return false;
-    }
-
-    impl_->proxy = proxy;
-    impl_->display_link = link;
-    impl_->attached = true;
 
     XELLO_LOG_INFO(xello::base::LogCategory::kGpu,
                    "Attached CAMetalDisplayLink (min={:.0f} Hz, max={:.0f} Hz, pref={:.0f} Hz, "
@@ -588,7 +601,7 @@ void Metal4DisplayLink::Detach() {
       [proxy_to_clear clearOwner];
     }
     if (link_to_invalidate != nil) {
-      RunOnMainThreadIfAppKitActive(^{
+      DispatchOnMainThreadIfAppKitActive(^{
         link_to_invalidate.paused = YES;
         link_to_invalidate.delegate = nil;
         [link_to_invalidate invalidate];
@@ -618,8 +631,11 @@ void Metal4DisplayLink::SetCallback(DisplayLinkCallback callback) {
 
 void Metal4DisplayLink::SetPaused(bool paused) {
   impl_->paused = paused;
-  if (impl_->display_link != nil) {
-    impl_->display_link.paused = paused ? YES : NO;
+  CAMetalDisplayLink* link = impl_->display_link;
+  if (link != nil) {
+    DispatchOnMainThreadIfAppKitActive(^{
+      link.paused = paused ? YES : NO;
+    });
   }
 }
 
@@ -629,9 +645,12 @@ void Metal4DisplayLink::SetFrameRateRange(const FrameRateRangeConfig& range) {
   const FrameRateRangeConfig sanitized =
       FrameRateRangeConfig::Sanitize(range.minimum_hz, range.maximum_hz, range.preferred_hz);
   impl_->link_config.frame_rate_range = sanitized;
-  if (impl_->display_link != nil) {
-    impl_->display_link.preferredFrameRateRange =
-        CAFrameRateRangeMake(sanitized.minimum_hz, sanitized.maximum_hz, sanitized.preferred_hz);
+  CAMetalDisplayLink* link = impl_->display_link;
+  if (link != nil) {
+    DispatchOnMainThreadIfAppKitActive(^{
+      link.preferredFrameRateRange =
+          CAFrameRateRangeMake(sanitized.minimum_hz, sanitized.maximum_hz, sanitized.preferred_hz);
+    });
   }
 }
 
@@ -649,8 +668,11 @@ void Metal4DisplayLink::SetPreferredFrameLatency(float latency) {
   const float clamped =
       std::clamp(SanitizePositiveFinite(latency, 2.0F), k_min_frame_latency, k_max_frame_latency);
   impl_->link_config.preferred_frame_latency = clamped;
-  if (impl_->display_link != nil) {
-    impl_->display_link.preferredFrameLatency = clamped;
+  CAMetalDisplayLink* link = impl_->display_link;
+  if (link != nil) {
+    DispatchOnMainThreadIfAppKitActive(^{
+      link.preferredFrameLatency = clamped;
+    });
   }
 }
 
@@ -756,7 +778,7 @@ void StopDisplayLinkRunLoopInternal(Metal4DisplayLink& display_link) {
       [proxy_to_clear clearOwner];
     }
     if (link_to_invalidate != nil) {
-      RunOnMainThreadIfAppKitActive(^{
+      DispatchOnMainThreadIfAppKitActive(^{
         link_to_invalidate.paused = YES;
         link_to_invalidate.delegate = nil;
         [link_to_invalidate invalidate];

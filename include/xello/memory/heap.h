@@ -109,7 +109,10 @@ class VirtualHeap final : public Heap {
   [[nodiscard]] std::uint32_t QuerySize(std::uint32_t guest_address) const override;
   [[nodiscard]] PageAccess QueryProtect(std::uint32_t guest_address) const override;
 
-  [[nodiscard]] bool IsZeroPageProtected() const noexcept { return protect_zero_; }
+  [[nodiscard]] bool IsZeroPageProtected() const noexcept;
+  void SetProtectZero(bool enabled) noexcept;
+  void SetScribbleHeap(bool enabled) noexcept;
+  [[nodiscard]] bool IsScribbleHeapEnabled() const noexcept;
 
  private:
   struct AllocationRecord {
@@ -186,6 +189,9 @@ class PhysicalHeap final : public Heap {
                PageAccess* out_old_access = nullptr) override;
   [[nodiscard]] std::uint32_t QuerySize(std::uint32_t guest_address) const override;
   [[nodiscard]] PageAccess QueryProtect(std::uint32_t guest_address) const override;
+
+  void SetScribbleHeap(bool enabled) noexcept;
+  [[nodiscard]] bool IsScribbleHeapEnabled() const noexcept;
 
   [[nodiscard]] static constexpr std::uint32_t MirrorAddressToPhysical(
       std::uint32_t guest_address) noexcept {
