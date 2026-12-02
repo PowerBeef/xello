@@ -36,6 +36,7 @@ inline constexpr std::uint32_t k_present_output_sdr_passthrough = 0U;
 inline constexpr std::uint32_t k_present_output_sdr_aces = 1U;
 inline constexpr std::uint32_t k_present_output_sdr_reinhard = 2U;
 inline constexpr std::uint32_t k_present_output_edr_linear = 3U;
+inline constexpr std::uint32_t k_present_output_linear_hdr_passthrough = 4U;
 
 // Source decode & destination encoding / gamut control flags.
 inline constexpr std::uint32_t k_present_flag_src_7e3_decode = 1U << 0U;

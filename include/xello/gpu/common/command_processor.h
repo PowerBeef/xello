@@ -60,6 +60,7 @@ struct ResolveInfo {
   std::uint32_t clear_color_hi = 0U;
   RbDepthClearValue depth_clear_value{};
   ScissorRect window_scissor{};
+  ScissorRect screen_scissor{};
   PaScWindowOffset window_offset{};
 
   [[nodiscard]] constexpr bool is_depth_source() const noexcept {

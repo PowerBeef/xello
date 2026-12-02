@@ -4,7 +4,7 @@
 
 Instead of porting an older x86-64 desktop emulator or routing graphics through translation layers like MoltenVK, SPIR-V, or DXIL, Xello is designed from scratch around how Apple Silicon actually works: unified memory, Tile-Based Deferred Rendering (TBDR), ARM64 NEON, Efficiency-core background compilation, and native `MTL4*` Metal 4.1 execution. It runs retail Xbox 360 software with zero proprietary firmware or BIOS dumps required.
 
-> **Early Development Status:** Xello is under active development. All 8 titles in our local retail test suite currently boot and render clean 1280x720 output on Apple Silicon, with interactive menus and persistent saves working on early titles. We are intentionally holding our first public `v1.0` macOS release until at least **80% (40 of 50 titles)** in our multi-engine compatibility manifest ([docs/COMPATIBILITY_MATRIX.toml](docs/COMPATIBILITY_MATRIX.toml)) reach playable status.
+> **Early Development Status:** Xello is under active development. All 8 discs (7 titles) in our local retail test suite currently boot and render clean 1280x720 output on Apple Silicon, with live 3D hero creation, interactive menus, and persistent saves working on early titles. We are intentionally holding our first public `v1.0` macOS release until at least **80% (40 of 50 titles)** in our multi-engine compatibility manifest ([docs/COMPATIBILITY_MATRIX.toml](docs/COMPATIBILITY_MATRIX.toml)) reach playable status.
 
 ---
 
@@ -12,17 +12,17 @@ Instead of porting an older x86-64 desktop emulator or routing graphics through 
 
 Every screenshot below is an unmodified retail Xbox 360 disc running live on an **Apple M6 Mac (`macOS 27.2.1`, pure Metal 4.1)** with zero proprietary firmware dumps and zero per-game hacks in the core emulator:
 
-| ![Diablo III: Reaper of Souls 3D Title Screen](docs/assets/screenshots/diablo3-title-3d.png) | ![Resident Evil: Revelations 2 Title Screen](docs/assets/screenshots/re-revelations2-title.png) |
+| ![Diablo III: Reaper of Souls 3D Hero Creation](docs/assets/screenshots/diablo3-hero-creation-3d.png) | ![Diablo III: Reaper of Souls 3D Main Menu](docs/assets/screenshots/diablo3-main-menu-3d.png) |
 | :---: | :---: |
-| ***Diablo III: Reaper of Souls (UEE)***<br>Live 3D cathedral title screen, interactive setup menus, and working save files | ***Resident Evil: Revelations 2***<br>Title screen running through automatic Tier-B ROV eDRAM emulation after in-place PIRS STFS launch |
-| ![Gears of War 2 Epic Games Intro](docs/assets/screenshots/gow2-epic-games.png) | ![Halo 4 Bootlogo](docs/assets/screenshots/halo4-bootlogo.png) |
-| ***Gears of War 2***<br>1280x720 HD Unreal Engine 3 intro mosaic and Microsoft Game Studios video | ***Halo 4***<br>Metallic bootlogo following clean-room RSA-2048/PKCS#1 verification |
-| ![Halo 4 343 Industries Intro](docs/assets/screenshots/halo4-343-industries.png) | ![Forza Motorsport 4 Disc 2](docs/assets/screenshots/forza4-disc2-ferrari.png) |
-| ***Halo 4***<br>343 Industries HD intro sequence rendered at 1280x720 | ***Forza Motorsport 4 (Disc 2)***<br>Smooth dark-shadow gradation with full-frame 2x MetalFX spatial scaling |
-| ![Forza Motorsport 4 Disc 1](docs/assets/screenshots/forza4-disc1-disclaimer.png) | ![Midnight Club: Los Angeles](docs/assets/screenshots/midnight-club-la-rockstar.png) |
-| ***Forza Motorsport 4 (Disc 1)***<br>Legal screen with accurate Xenos PWL-to-sRGB gamma tone mapping | ***Midnight Club: Los Angeles***<br>Live Rockstar Games Bink video intro using 256-byte linear video planes |
-| ![Resident Evil 5 Capcom Logo](docs/assets/screenshots/resident-evil5-capcom-logo.png) | ![Midnight Club: Los Angeles Trademarks](docs/assets/screenshots/mcla-trademarks.png) |
-| ***Resident Evil 5***<br>Full-resolution Capcom splash and menu transition sequence | ***Midnight Club: Los Angeles***<br>Crisp multi-brand trademark textures with cross-encoder staging synchronization |
+| ***Diablo III: Reaper of Souls (UEE)***<br>Live 3D Barbarian Hero Creation with animated character skinning and volumetric lighting | ***Diablo III: Reaper of Souls (UEE)***<br>Interactive 3D Main Menu, character banner, persistent saves, and Act I loading |
+| ![Resident Evil: Revelations 2 Title Screen](docs/assets/screenshots/re-revelations2-title.png) | ![Gears of War 2 Epic Games Intro](docs/assets/screenshots/gow2-epic-games.png) |
+| ***Resident Evil: Revelations 2***<br>Title screen running through automatic Tier-B ROV eDRAM emulation after in-place PIRS STFS launch | ***Gears of War 2***<br>1280x720 HD Unreal Engine 3 intro mosaic and Microsoft Game Studios video |
+| ![Halo 4 Bootlogo](docs/assets/screenshots/halo4-bootlogo.png) | ![Halo 4 343 Industries Intro](docs/assets/screenshots/halo4-343-industries.png) |
+| ***Halo 4***<br>Metallic bootlogo following clean-room RSA-2048/PKCS#1 verification | ***Halo 4***<br>343 Industries HD intro sequence rendered at 1280x720 with pure-black letterboxing |
+| ![Forza Motorsport 4 Disc 2](docs/assets/screenshots/forza4-disc2-ferrari.png) | ![Forza Motorsport 4 Disc 1](docs/assets/screenshots/forza4-disc1-disclaimer.png) |
+| ***Forza Motorsport 4 (Disc 2)***<br>Smooth dark-shadow gradation (1280x720 capture; full 2560x1440 2x MetalFX spatial scaling supported) | ***Forza Motorsport 4 (Disc 1)***<br>Legal screen with accurate Xenos PWL-to-sRGB gamma tone mapping |
+| ![Midnight Club: Los Angeles](docs/assets/screenshots/midnight-club-la-rockstar.png) | ![Resident Evil 5 Capcom Logo](docs/assets/screenshots/resident-evil5-capcom-logo.png) |
+| ***Midnight Club: Los Angeles***<br>Live Rockstar Games Bink video intro using 256-byte linear video planes | ***Resident Evil 5***<br>Full-resolution Capcom splash and menu transition sequence |
 
 ---
 
@@ -43,20 +43,19 @@ Most cross-platform console emulators treat macOS as a secondary target, layerin
 
 | Subsystem | Current Capabilities |
 | :--- | :--- |
-| **Xenon PPC64 CPU & JIT/AOT** | Full PPC64 + VMX128 frontend, SSA HIR optimizer (register-resident big-endian `REV` elimination, cross-call ABI register promotion, `f32` fusion, `O(1)` jump tables, loop-hoisted `FPCR` tracking), Tier-1 `MAP_JIT` ARM64 backend with `0x7F` fastmem MMIO trampoline, 128-byte LL/SC + `FEAT_LSE` atomics, `.pdata` SEH `RtlUnwind`, and persistent Tier-2 `.xlaot` AOT caching. |
-| **512 MiB UMA Memory** | Zero-copy 512 MiB shared RAM buffer, `mach_vm_remap` physical mirrors (`0xA0000000` / `0xC0000000`), branchless `+0x1000` `0xE0000000` mapping, 4 KiB shadow-page permissions, `O(1)` TLSF guest allocator, and 128 KiB dirty tracking with `FEAT_CRC32`. |
-| **Xenos GPU & Metal 4.1** | Pure `MTL4*` command queue, triple-buffered allocators, bindless `MTL4ArgumentTable` + `MTLTextureViewPool`, direct R500 UCODE -> MSL 4.1 compiler with `TowardZero` rounding, Two-Tier eDRAM (TBDR + bit-exact ROV), Object+Mesh shaders for `kRectangleList`/`kQuadList`/point sprites/tessellation, `MEMEXPORT`, 3D LUTs, Bink 256-byte linear planes, PWL-to-sRGB/EDR presentation, `MTL4FX*` upscaling (`1x`/`2x`/`3x`), and 120 Hz ProMotion VRR. |
-| **Kernel HLE, VFS & Storage** | Clean-room `xboxkrnl.exe`, `xam.xex`, and `xbdm.xex` implementation (430+ exports) with zero firmware required: XEX2 AES/LZX loading, multi-module DLL TLS, lock-free guest-RAM critical sections, async overlapped file I/O with APC/IOCP completion, clean-room RSA/SHA crypto, XAM profiles/storage/atomic saves, and five VFS backends (XGD3, XGD2, XISO, `.zar` ZArchive, STFS/PIRS in-place relaunch, GOD/SVOD). |
-| **Audio (APU)** | 320-context XMA/XMA2 hardware decoder with cross-buffer loop wrapping and 128-sample subframe trim, crystal-locked 48 kHz CoreAudio AUHAL output, `vDSP` 5.1-to-stereo downmix, and lock-free SPSC ring buffers. |
-| **Input & Networking** | 4-player `GameController` XInput support, `VK_PAD_*` menu keystrokes, dual-motor `GCDeviceHaptics`, macOS 27 Guide button routing, keyboard fallback, and native `Network.framework` + Bonjour (`_xello-syslink._udp`) System Link LAN discovery and UDP/TCP packet routing. |
-| **macOS App & Testing** | Native Swift 6.4.2 / macOS 27 Liquid Glass app (`XelloApp`) with game library, per-title settings and patch toggles, deterministic playtest harness (`xello-cli --stage=playtest`), and 7 clean-room hardware micro-test ROM goldens (`--verify-golden`). |
+| **Xenon PPC64 CPU & JIT/AOT** | Full PPC64 + VMX128 frontend, SSA HIR optimizer (register-resident big-endian `REV` elimination, cross-call ABI register promotion, `f32` fusion, `O(1)` jump tables, loop-hoisted `FPCR` tracking), unified `A64HirInstructionLowerer<RelocPolicy>` serving both Tier-1 `MAP_JIT` and persistent Tier-2 `.xlaot` AOT caches, `0x7F` fastmem MMIO trampoline, 128-byte LL/SC + `FEAT_LSE` atomics, and `.pdata` SEH `RtlUnwind`. |
+| **512 MiB UMA Memory** | Zero-copy 512 MiB shared RAM buffer, `mach_vm_remap` physical mirrors (`0xA0000000` / `0xC0000000`), branchless `+0x1000` `0xE0000000` mapping, 4 KiB shadow-page permissions, `O(1)` TLSF guest allocator, `MADV_FREE` virtual reclamation, and 128 KiB dirty tracking with `FEAT_CRC32`. |
+| **Xenos GPU & Metal 4.1** | Pure `MTL4*` command queue, triple-buffered allocators, bindless `MTL4ArgumentTable` + `MTLTextureViewPool`, direct R500 UCODE -> MSL 4.1 compiler with `TowardZero` rounding, Two-Tier eDRAM (TBDR + bit-exact ROV), multi-tile Predicated Tiling, FP32 HDR constant & dual-source `SRC1` blending, dynamic cubemaps, `20e4` depth-as-color ROV, Object+Mesh shaders for `kRectangleList`/`kQuadList`/point sprites/tessellation, `MEMEXPORT`, 3D LUTs, Bink 256-byte linear planes, PWL-to-sRGB/EDR presentation, `MTL4FX*` upscaling (`1x`/`2x`/`3x`), and 120 Hz ProMotion VRR. |
+| **Kernel HLE, VFS & Storage** | Clean-room `xboxkrnl.exe`, `xam.xex`, and `xbdm.xex` implementation (480+ exports) with zero firmware required: XEX2 AES/LZX loading, `DllMain` & PE TLS callbacks, unified negative-offset multi-module DLL TLS, lock-free guest-RAM critical sections, async overlapped file I/O with APC/IOCP completion, streaming RSA/SHA/AES/RC4 crypto, XAM profiles/storage/atomic STFS saves, and five VFS backends (XGD3, XGD2, XISO, `.zar` ZArchive, STFS/PIRS in-place relaunch, GOD/SVOD). |
+| **Audio (APU)** | 320-context XMA/XMA2 hardware decoder (stress-tested at 64 concurrent voices) with cross-buffer loop wrapping and 128-sample subframe trim, crystal-locked 48 kHz CoreAudio AUHAL output, `vDSP` multi-rate resampling and 5.1-to-stereo downmix, and lock-free SPSC ring buffers. |
+| **Input & Networking** | 4-player `GameController` XInput support with hot-plug and analog deadzone calibration, `VK_PAD_*` menu keystrokes, 60 Hz dual-motor `GCDeviceHaptics`, macOS 27 Guide button routing, keyboard fallback, and native `Network.framework` + Bonjour (`_xello-syslink._udp`) System Link LAN auto-discovery, directed subnet broadcast, QoS payloads, and UDP/TCP/WSA async packet routing. |
+| **macOS App & Testing** | Native Swift 6.4.2 / macOS 27 Liquid Glass app (`XelloApp`) with game library, per-title settings and patch toggles, non-glass gameplay HUD overlay (0% gameplay glass GPU overhead), deterministic playtest harness (`xello-cli --stage=playtest`), and 7 clean-room hardware micro-test ROM goldens (`--verify-golden` auto-selecting Metal 4.1 on supported Macs). |
 
 ### What Is Still Ahead
 
-We are actively working through Phase II to bring commercial 3D titles from intros and menus into full, sustained 30/60 FPS gameplay:
-- Unifying the Tier-1 JIT and Tier-2 AOT ARM64 emitters into one shared lowerer.
-- Completing multi-tile Xbox 360 Predicated Tiling, FP32 HDR blending, shadow-map depth aliasing, and dynamic cubemaps for full 3D scenes.
-- Adding bounded LRU residency eviction for long 30+ minute open-world streaming sessions on 16 GiB Macs, plus multi-disc runtime swapping.
+We are actively working through Phase II to graduate commercial 3D titles into full, sustained 30/60 FPS playable status:
+- Adding bounded 16 GiB UMA LRU residency eviction for long 30+ minute open-world streaming sessions, plus live multi-disc runtime swapping and full save round-trips.
+- Expanding sustained 30/60 FPS performance tuning across Apple M3 through M6 Macs and growing clean-room hardware micro-ROM goldens to 10 suites.
 - Broadening compatibility across all 12 engine families in [docs/COMPATIBILITY_MATRIX.toml](docs/COMPATIBILITY_MATRIX.toml) to hit our `>= 80%` playable v1.0 release bar.
 
 ---
@@ -123,7 +122,7 @@ xcodebuild -project Xello.xcodeproj -scheme XelloApp -configuration Debug build
 - [Clean-Room Research Corpus](docs/research/README.md): 8 technical dossiers covering Xbox 360 hardware, PPC-to-ARM64 translation, D3D9-to-Metal 4.1, and macOS 27 APIs
 - [Product & Liquid Glass Design Specs](docs/PRODUCT.md) ([DESIGN.md](docs/DESIGN.md)): macOS 27 `Operate` vs. `Experience` UI design contract
 - [Playtest Harness](tests/playtest/README.md), [Real-Hardware Reference Specs](tests/playtest/reference_specs/README.md), and [Hardware Micro-Test ROMs](tests/hw_fixtures/README.md)
-- [Engineering Audits](docs/audits/audit-sprint7-1f2b258.md) ([prior audit](docs/audits/audit-sprint5-5b79c46.md)) and [Contributor / Agent Handbook](AGENTS.md)
+- [Engineering Audits](docs/audits/audit-sprint8-6df75e7.md) ([Sprint 7](docs/audits/audit-sprint7-1f2b258.md), [Sprint 5](docs/audits/audit-sprint5-5b79c46.md)) and [Contributor / Agent Handbook](AGENTS.md)
 - [Third-Party Licenses](packaging/THIRD_PARTY_LICENSES.md)
 
 ---
@@ -132,6 +131,6 @@ xcodebuild -project Xello.xcodeproj -scheme XelloApp -configuration Debug build
 
 All clean-room Xello source code is licensed under the **BSD 3-Clause License**. See [LICENSE](LICENSE) for details.
 
-Permissive third-party dependencies (`xbyak_aarch64`, `tlsf`, `zarchive`, `zstd`, `spdlog`, `tomlplusplus`, and test-only `Catch2`) are pinned as Git submodules under `third_party/` and statically linked into `libxello_core.a`.
+Permissive third-party dependencies (`xbyak_aarch64`, `tlsf`, `zarchive`, `zstd`, `spdlog`, and `tomlplusplus`) are pinned as Git submodules under `third_party/` and statically linked into `libxello_core.a` (with `Catch2` linked strictly into `xello-tests`).
 
 LGPL-2.1 dependencies (`libmspack` for XEX2 LZX decompression and a minimal XMA/XMA2-only `ffmpeg-xma` build for audio decoding) are dynamically linked and packaged strictly as standalone, Team-ID-signed `.dylib` binaries inside `Xello.app/Contents/Frameworks/` (documented in [packaging/THIRD_PARTY_LICENSES.md](packaging/THIRD_PARTY_LICENSES.md)) to maintain LGPL-2.1 compliance alongside macOS Hardened Runtime Library Validation.

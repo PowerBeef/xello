@@ -279,8 +279,8 @@ TEST_CASE("HID dual-motor rumble math and CoreHaptics continuous pattern validat
   REQUIRE(silent.left_sharpness == Catch::Approx(0.15f));
   REQUIRE(silent.right_sharpness == Catch::Approx(0.85f));
 
-  const HapticRumbleCommand full =
-      xello::hid::MapXInputVibrationToHaptics(XInputVibration{65535U, 32768U});
+  const HapticRumbleCommand full = xello::hid::MapXInputVibrationToHaptics(
+      XInputVibration{.left_motor_speed = 65535U, .right_motor_speed = 32768U});
   REQUIRE(full.active);
   REQUIRE(full.left_heavy_intensity == Catch::Approx(1.0f));
   REQUIRE(full.right_light_intensity == Catch::Approx(0.5f).margin(0.001f));
@@ -291,8 +291,8 @@ TEST_CASE("HID dual-motor rumble math and CoreHaptics continuous pattern validat
   trigger_cfg.master_gain = 0.8f;
   trigger_cfg.synthesize_impulse_triggers = true;
   trigger_cfg.impulse_trigger_scale = 0.5f;
-  const HapticRumbleCommand with_triggers =
-      xello::hid::MapXInputVibrationToHaptics(XInputVibration{65535U, 65535U}, trigger_cfg);
+  const HapticRumbleCommand with_triggers = xello::hid::MapXInputVibrationToHaptics(
+      XInputVibration{.left_motor_speed = 65535U, .right_motor_speed = 65535U}, trigger_cfg);
   REQUIRE(with_triggers.left_heavy_intensity == Catch::Approx(0.8f));
   REQUIRE(with_triggers.right_light_intensity == Catch::Approx(0.8f));
   REQUIRE(with_triggers.left_trigger_intensity == Catch::Approx(0.4f));
@@ -300,8 +300,8 @@ TEST_CASE("HID dual-motor rumble math and CoreHaptics continuous pattern validat
 
   RumbleMappingConfig disabled_cfg{};
   disabled_cfg.enabled = false;
-  const HapticRumbleCommand muted =
-      xello::hid::MapXInputVibrationToHaptics(XInputVibration{65535U, 65535U}, disabled_cfg);
+  const HapticRumbleCommand muted = xello::hid::MapXInputVibrationToHaptics(
+      XInputVibration{.left_motor_speed = 65535U, .right_motor_speed = 65535U}, disabled_cfg);
   REQUIRE_FALSE(muted.active);
   REQUIRE(muted.left_heavy_intensity == 0.0f);
   REQUIRE(muted.right_light_intensity == 0.0f);
@@ -462,7 +462,7 @@ TEST_CASE("AtomicGamepadSlot is tear-free and achieves sub-millisecond multi-thr
     }
     last_packet = snap.state.packet_number;
 
-    const std::uint16_t b = snap.state.gamepad.buttons;
+    const std::uint32_t b = snap.state.gamepad.buttons;
     const bool coherent =
         (snap.state.gamepad.left_trigger == static_cast<std::uint8_t>(b & 0xFFU)) &&
         (snap.state.gamepad.right_trigger == static_cast<std::uint8_t>((~b) & 0xFFU)) &&
@@ -572,13 +572,19 @@ TEST_CASE("KeyboardDriver maps keys to XInput state, diagonal sticks, keystrokes
 
     XInputState st{};
     REQUIRE(driver.GetState(&st) == InputResult::kSuccess);
-    const std::uint16_t expected_buttons =
-        xello::hid::xinput_button_a | xello::hid::xinput_button_b | xello::hid::xinput_button_x |
-        xello::hid::xinput_button_y | xello::hid::xinput_button_left_shoulder |
-        xello::hid::xinput_button_right_shoulder | xello::hid::xinput_button_start |
-        xello::hid::xinput_button_back | xello::hid::xinput_button_dpad_up |
-        xello::hid::xinput_button_dpad_right | xello::hid::xinput_button_left_thumb |
-        xello::hid::xinput_button_right_thumb;
+    const auto expected_buttons = static_cast<std::uint16_t>(
+        static_cast<std::uint32_t>(xello::hid::xinput_button_a) |
+        static_cast<std::uint32_t>(xello::hid::xinput_button_b) |
+        static_cast<std::uint32_t>(xello::hid::xinput_button_x) |
+        static_cast<std::uint32_t>(xello::hid::xinput_button_y) |
+        static_cast<std::uint32_t>(xello::hid::xinput_button_left_shoulder) |
+        static_cast<std::uint32_t>(xello::hid::xinput_button_right_shoulder) |
+        static_cast<std::uint32_t>(xello::hid::xinput_button_start) |
+        static_cast<std::uint32_t>(xello::hid::xinput_button_back) |
+        static_cast<std::uint32_t>(xello::hid::xinput_button_dpad_up) |
+        static_cast<std::uint32_t>(xello::hid::xinput_button_dpad_right) |
+        static_cast<std::uint32_t>(xello::hid::xinput_button_left_thumb) |
+        static_cast<std::uint32_t>(xello::hid::xinput_button_right_thumb));
     REQUIRE(st.gamepad.buttons == expected_buttons);
     REQUIRE(st.gamepad.left_trigger == 255U);
     REQUIRE(st.gamepad.right_trigger == 255U);
@@ -799,9 +805,12 @@ TEST_CASE("GCInputDriver initializes live on macOS 27 and handles Guide settings
 
     RawGamepadSample sample{};
     sample.kind = ControllerKind::kXbox;
-    sample.buttons = xello::hid::xinput_button_a | xello::hid::xinput_button_right_shoulder |
-                     xello::hid::xinput_button_dpad_up | xello::hid::xinput_button_dpad_right |
-                     xello::hid::xinput_button_start;
+    sample.buttons = static_cast<std::uint16_t>(
+        static_cast<std::uint32_t>(xello::hid::xinput_button_a) |
+        static_cast<std::uint32_t>(xello::hid::xinput_button_right_shoulder) |
+        static_cast<std::uint32_t>(xello::hid::xinput_button_dpad_up) |
+        static_cast<std::uint32_t>(xello::hid::xinput_button_dpad_right) |
+        static_cast<std::uint32_t>(xello::hid::xinput_button_start));
     sample.left_stick_x = 1.0f;
     sample.left_stick_y = 0.0f;
     sample.right_stick_x = 0.0f;
@@ -824,11 +833,16 @@ TEST_CASE("GCInputDriver initializes live on macOS 27 and handles Guide settings
     // Down/Left, Guide).
     RawGamepadSample sample2{};
     sample2.kind = ControllerKind::kXbox;
-    sample2.buttons = xello::hid::xinput_button_b | xello::hid::xinput_button_x |
-                      xello::hid::xinput_button_y | xello::hid::xinput_button_left_shoulder |
-                      xello::hid::xinput_button_back | xello::hid::xinput_button_left_thumb |
-                      xello::hid::xinput_button_right_thumb | xello::hid::xinput_button_dpad_down |
-                      xello::hid::xinput_button_dpad_left;
+    sample2.buttons = static_cast<std::uint16_t>(
+        static_cast<std::uint32_t>(xello::hid::xinput_button_b) |
+        static_cast<std::uint32_t>(xello::hid::xinput_button_x) |
+        static_cast<std::uint32_t>(xello::hid::xinput_button_y) |
+        static_cast<std::uint32_t>(xello::hid::xinput_button_left_shoulder) |
+        static_cast<std::uint32_t>(xello::hid::xinput_button_back) |
+        static_cast<std::uint32_t>(xello::hid::xinput_button_left_thumb) |
+        static_cast<std::uint32_t>(xello::hid::xinput_button_right_thumb) |
+        static_cast<std::uint32_t>(xello::hid::xinput_button_dpad_down) |
+        static_cast<std::uint32_t>(xello::hid::xinput_button_dpad_left));
     sample2.guide_pressed = true;
     REQUIRE(driver.UpdateSyntheticSnapshotForTesting(u_slot, sample2));
     REQUIRE(driver.GetState(u_slot, &polled) == InputResult::kSuccess);
@@ -850,7 +864,7 @@ TEST_CASE("GCInputDriver initializes live on macOS 27 and handles Guide settings
     REQUIRE(caps.gamepad.buttons == xello::hid::xinput_button_standard_mask);
 
     // Rumble dispatches cleanly even on controllers without haptics hardware.
-    const XInputVibration vib{40000U, 20000U};
+    const XInputVibration vib{.left_motor_speed = 40000U, .right_motor_speed = 20000U};
     REQUIRE(driver.SetVibration(u_slot, vib) == InputResult::kSuccess);
     REQUIRE(driver.GetLastVibration(u_slot) == vib);
 
@@ -1014,7 +1028,7 @@ TEST_CASE("MacInputSystem integrates GameController, keyboard fallback, keystrok
               InputResult::kSuccess);
       REQUIRE(caps.flags == 0U);
 
-      const XInputVibration vib{12345U, 54321U};
+      const XInputVibration vib{.left_motor_speed = 12345U, .right_motor_speed = 54321U};
       REQUIRE(input.SetState(0U, vib) == InputResult::kSuccess);
       REQUIRE(input.GetLastVibration(0U) == vib);
 
@@ -1060,7 +1074,7 @@ TEST_CASE("MacInputSystem integrates GameController, keyboard fallback, keystrok
       XInputCapabilities phys_caps{};
       REQUIRE(input.GetCapabilities(0U, xello::hid::xinput_flag_gamepad, &phys_caps) ==
               InputResult::kSuccess);
-      const XInputVibration phys_vib{11111U, 22222U};
+      const XInputVibration phys_vib{.left_motor_speed = 11111U, .right_motor_speed = 22222U};
       REQUIRE(input.SetState(0U, phys_vib) == InputResult::kSuccess);
       REQUIRE(input.GetLastVibration(0U) == phys_vib);
 
@@ -1251,9 +1265,12 @@ TEST_CASE("GCInputDriver and MacInputSystem emit physical gamepad VK_PAD keystro
     // 1. Press A, Y, LB, Start, L3, LT, RT, LThumb Up-Left, RThumb Down-Right.
     RawGamepadSample s1{};
     s1.kind = ControllerKind::kXbox;
-    s1.buttons = xello::hid::xinput_button_a | xello::hid::xinput_button_y |
-                 xello::hid::xinput_button_left_shoulder | xello::hid::xinput_button_start |
-                 xello::hid::xinput_button_left_thumb;
+    s1.buttons = static_cast<std::uint16_t>(
+        static_cast<std::uint32_t>(xello::hid::xinput_button_a) |
+        static_cast<std::uint32_t>(xello::hid::xinput_button_y) |
+        static_cast<std::uint32_t>(xello::hid::xinput_button_left_shoulder) |
+        static_cast<std::uint32_t>(xello::hid::xinput_button_start) |
+        static_cast<std::uint32_t>(xello::hid::xinput_button_left_thumb));
     s1.left_trigger = 0.85f;
     s1.right_trigger = 0.90f;
     s1.left_stick_x = -0.9f;
@@ -1318,9 +1335,12 @@ TEST_CASE("GCInputDriver and MacInputSystem emit physical gamepad VK_PAD keystro
     //    and release buttons/triggers while pressing D-pad Up + B + RB + Back + R3.
     RawGamepadSample s2{};
     s2.kind = ControllerKind::kXbox;
-    s2.buttons = xello::hid::xinput_button_dpad_up | xello::hid::xinput_button_b |
-                 xello::hid::xinput_button_right_shoulder | xello::hid::xinput_button_back |
-                 xello::hid::xinput_button_right_thumb;
+    s2.buttons = static_cast<std::uint16_t>(
+        static_cast<std::uint32_t>(xello::hid::xinput_button_dpad_up) |
+        static_cast<std::uint32_t>(xello::hid::xinput_button_b) |
+        static_cast<std::uint32_t>(xello::hid::xinput_button_right_shoulder) |
+        static_cast<std::uint32_t>(xello::hid::xinput_button_back) |
+        static_cast<std::uint32_t>(xello::hid::xinput_button_right_thumb));
     s2.left_stick_x = 1.0f;
     s2.left_stick_y = 0.0f;
     s2.right_stick_x = 0.0f;
@@ -1367,6 +1387,407 @@ TEST_CASE("GCInputDriver and MacInputSystem emit physical gamepad VK_PAD keystro
   }
 
   input.Shutdown();
+}
+
+TEST_CASE(
+    "Scaled-radial thumbstick deadzone, response curve, outer saturation, and trigger calibration",
+    "[hid][mapping][sprint8]") {
+  SECTION(
+      "Scaled-radial deadzone eliminates hard-step jump at edge while keeping exact endpoints") {
+    constexpr std::int16_t dz = xello::hid::xinput_left_thumb_deadzone;  // 7849
+    const float dz_norm = static_cast<float>(dz) / 32767.0f;
+
+    // Exact 0 inside and right at the deadzone radius.
+    const auto inside =
+        ApplyStickDeadzone(dz_norm * 0.999f, 0.0f, dz, DeadzoneMode::kRadial, 1.0f, 0);
+    CHECK(inside.x == 0);
+    CHECK(inside.y == 0);
+
+    // Just outside the deadzone edge: tiny smooth deflection (NO hard jump of ~7849!).
+    const auto edge =
+        ApplyStickDeadzone(dz_norm + 0.001f, 0.0f, dz, DeadzoneMode::kRadial, 1.0f, 0);
+    CHECK(edge.x > 0);
+    CHECK(edge.x < 120);
+    CHECK(edge.y == 0);
+
+    // Strictly monotonic ramp from deadzone edge to 1.0 with bounded per-step delta.
+    std::int16_t prev_x = 0;
+    for (int step = 1; step <= 200; ++step) {
+      const float frac = static_cast<float>(step) / 200.0f;
+      const float raw_x = dz_norm + (frac * (1.0f - dz_norm));
+      const auto out = ApplyStickDeadzone(raw_x, 0.0f, dz, DeadzoneMode::kRadial, 1.0f, 0);
+      CHECK(out.x >= prev_x);
+      CHECK((out.x - prev_x) < 300);
+      prev_x = out.x;
+    }
+    CHECK(prev_x == xello::hid::xinput_thumb_max);
+
+    // Exact full saturation at all 4 cardinal extremes (+32767 / -32768).
+    CHECK(ApplyStickDeadzone(1.0f, 0.0f, dz, DeadzoneMode::kRadial, 1.0f, 0).x ==
+          xello::hid::xinput_thumb_max);
+    CHECK(ApplyStickDeadzone(-1.0f, 0.0f, dz, DeadzoneMode::kRadial, 1.0f, 0).x ==
+          xello::hid::xinput_thumb_min);
+    CHECK(ApplyStickDeadzone(0.0f, 1.0f, dz, DeadzoneMode::kRadial, 1.0f, 0).y ==
+          xello::hid::xinput_thumb_max);
+    CHECK(ApplyStickDeadzone(0.0f, -1.0f, dz, DeadzoneMode::kRadial, 1.0f, 0).y ==
+          xello::hid::xinput_thumb_min);
+
+    // Radial isotropy: 45-degree diagonal deflection produces equal output radius to cardinal.
+    constexpr float inv_sqrt2 = 0.70710678f;
+    const float test_mag = 0.65f;
+    const auto card = ApplyStickDeadzone(test_mag, 0.0f, dz, DeadzoneMode::kRadial, 1.0f, 0);
+    const auto diag = ApplyStickDeadzone(test_mag * inv_sqrt2, test_mag * inv_sqrt2, dz,
+                                         DeadzoneMode::kRadial, 1.0f, 0);
+    const double diag_mag = std::hypot(static_cast<double>(diag.x), static_cast<double>(diag.y));
+    CHECK(diag_mag == Catch::Approx(static_cast<double>(card.x)).margin(2.0));
+  }
+
+  SECTION("Response curve exponent and outer deadzone calibrate steering/aiming smoothly") {
+    constexpr std::int16_t dz = xello::hid::xinput_left_thumb_deadzone;
+    const auto linear_mid = ApplyStickDeadzone(0.6f, 0.0f, dz, DeadzoneMode::kRadial, 1.0f, 0);
+    const auto fine_mid = ApplyStickDeadzone(0.6f, 0.0f, dz, DeadzoneMode::kRadial, 1.8f, 0);
+    const auto fast_mid = ApplyStickDeadzone(0.6f, 0.0f, dz, DeadzoneMode::kRadial, 0.6f, 0);
+    CHECK(fine_mid.x > 0);
+    CHECK(fine_mid.x < linear_mid.x);
+    CHECK(fast_mid.x > linear_mid.x);
+    CHECK(fast_mid.x < xello::hid::xinput_thumb_max);
+
+    // Both curves still hit exact ±32767 / -32768 at full deflection.
+    CHECK(ApplyStickDeadzone(1.0f, 0.0f, dz, DeadzoneMode::kRadial, 1.8f, 0).x ==
+          xello::hid::xinput_thumb_max);
+    CHECK(ApplyStickDeadzone(-1.0f, 0.0f, dz, DeadzoneMode::kRadial, 1.8f, 0).x ==
+          xello::hid::xinput_thumb_min);
+
+    // Outer deadzone of 1639 (~5%) reaches exact full saturation at 0.95 deflection.
+    constexpr std::int16_t outer_5pct = 1639;
+    CHECK(ApplyStickDeadzone(0.95f, 0.0f, dz, DeadzoneMode::kRadial, 1.5f, outer_5pct).x ==
+          xello::hid::xinput_thumb_max);
+    CHECK(ApplyStickDeadzone(-0.95f, 0.0f, dz, DeadzoneMode::kRadial, 1.5f, outer_5pct).x ==
+          xello::hid::xinput_thumb_min);
+  }
+
+  SECTION("Analog trigger scaling maps smoothly into [0..255] with curve calibration") {
+    constexpr std::uint8_t thr = xello::hid::xinput_trigger_threshold;  // 30
+    CHECK(xello::hid::NormalizeTrigger(static_cast<float>(thr) / 255.0f, thr, 1.0f) == 0U);
+    // Just above threshold starts cleanly near 1..3 (no big jump of 30!).
+    const std::uint8_t edge =
+        xello::hid::NormalizeTrigger(static_cast<float>(thr + 1U) / 255.0f, thr, 1.0f);
+    CHECK(edge >= 1U);
+    CHECK(edge <= 3U);
+
+    // Monotonic progression to exact 255.
+    std::uint8_t prev = 0U;
+    for (int i = 0; i <= 255; ++i) {
+      const std::uint8_t val =
+          xello::hid::NormalizeTrigger(static_cast<float>(i) / 255.0f, thr, 1.0f);
+      CHECK(val >= prev);
+      CHECK(static_cast<int>(val - prev) <= 2);
+      prev = val;
+    }
+    CHECK(prev == 255U);
+
+    // Soft throttle curve (exponent 1.8) gives finer low-end control and still hits exact 255.
+    const std::uint8_t lin_half = xello::hid::NormalizeTrigger(0.5f, thr, 1.0f);
+    const std::uint8_t soft_half = xello::hid::NormalizeTrigger(0.5f, thr, 1.8f);
+    CHECK(soft_half > 0U);
+    CHECK(soft_half < lin_half);
+    CHECK(xello::hid::NormalizeTrigger(1.0f, thr, 1.8f) == 255U);
+  }
+}
+
+TEST_CASE("4-player GCController hot-plug churn, slot reuse, haptic teardown, and keystroke purge",
+          "[hid][gc_driver][mac_input][sprint8]") {
+  MacInputConfig cfg{};
+  cfg.apply_cvar_overrides = false;
+  cfg.keyboard_enabled = false;
+  cfg.keyboard_config.enabled = false;
+  cfg.keyboard_config.install_appkit_monitor = false;
+  cfg.keyboard_config.enable_gc_keyboard = false;
+
+  MacInputSystem input(cfg);
+  REQUIRE(input.Initialize());
+
+  std::vector<std::pair<std::uint32_t, bool>> conn_log;
+  input.SetConnectionCallback(
+      [&](std::uint32_t idx, bool connected, const ConnectedControllerInfo& /*info*/) {
+        conn_log.emplace_back(idx, connected);
+      });
+
+  std::vector<std::uint32_t> attached_slots;
+  while (input.gc_driver().ConnectedCount() < xello::hid::max_input_users) {
+    const std::int32_t s = input.gc_driver().AttachSyntheticSnapshotControllerForTesting();
+    REQUIRE(s >= 0);
+    attached_slots.push_back(static_cast<std::uint32_t>(s));
+  }
+  REQUIRE(input.gc_driver().ConnectedCount() == xello::hid::max_input_users);
+
+  // Attach synthetic haptics and drive rumble + unconsumed keystrokes across all 4 slots.
+  for (const std::uint32_t s : attached_slots) {
+    REQUIRE(input.gc_driver().AttachSyntheticHapticsForTesting(s, true, false));
+    REQUIRE(input.SetState(s, XInputVibration{24000U, 12000U}) == InputResult::kSuccess);
+    RawGamepadSample sample{};
+    sample.kind = ControllerKind::kXbox;
+    sample.buttons = xello::hid::xinput_button_a;
+    REQUIRE(input.gc_driver().UpdateSyntheticSnapshotForTesting(s, sample));
+    (void)input.gc_driver().QuerySyntheticHapticsMetricsForTesting(s);
+  }
+
+  // Disconnect middle slots (1 and 2 if synthetically attached) while leaving their keystrokes
+  // unread; verify clean teardown, kDeviceNotConnected, and stale keystroke purge.
+  std::vector<std::uint32_t> detached_mid;
+  for (const std::uint32_t s : attached_slots) {
+    if (s == 1U || s == 2U) {
+      REQUIRE(input.gc_driver().DetachSyntheticSnapshotControllerForTesting(s));
+      detached_mid.push_back(s);
+      CHECK_FALSE(input.IsUserConnected(s));
+      CHECK(input.SetState(s, XInputVibration{1000U, 1000U}) == InputResult::kDeviceNotConnected);
+      XInputState st{};
+      CHECK(input.GetState(s, &st) == InputResult::kDeviceNotConnected);
+    }
+  }
+
+  // Re-attach replacements -> freed slots MUST be reused cleanly with ZERO stale keystrokes!
+  for (const std::uint32_t expected_slot : detached_mid) {
+    const std::int32_t reused = input.gc_driver().AttachSyntheticSnapshotControllerForTesting();
+    REQUIRE(reused == static_cast<std::int32_t>(expected_slot));
+    const auto u_reused = static_cast<std::uint32_t>(reused);
+    REQUIRE(input.gc_driver().AttachSyntheticHapticsForTesting(u_reused, true, false));
+    XInputKeystroke ks{};
+    CHECK(input.GetKeystroke(u_reused, 0U, &ks) == InputResult::kEmpty);
+
+    // Fresh input & rumble work immediately on the reused slot.
+    RawGamepadSample fresh{};
+    fresh.kind = ControllerKind::kDualSense;
+    fresh.buttons = xello::hid::xinput_button_b;
+    REQUIRE(input.gc_driver().UpdateSyntheticSnapshotForTesting(u_reused, fresh));
+    CHECK(input.GetKeystroke(u_reused, 0U, &ks) == InputResult::kSuccess);
+    CHECK(ks.virtual_key == xello::hid::xinput_vk_pad_b);
+    CHECK(ks.flags == xello::hid::xinput_keystroke_keydown);
+    CHECK(input.SetState(u_reused, XInputVibration{32000U, 16000U}) == InputResult::kSuccess);
+    const auto m = input.gc_driver().QuerySyntheticHapticsMetricsForTesting(u_reused);
+    CHECK(m.last_left_intensity == Catch::Approx(32000.0f / 65535.0f).margin(0.002f));
+  }
+
+  // Multi-round rapid attach/detach stability churn across all synthetic slots.
+  for (int round = 0; round < 3; ++round) {
+    for (const std::uint32_t s : attached_slots) {
+      REQUIRE(input.gc_driver().DetachSyntheticSnapshotControllerForTesting(s));
+    }
+    for (std::uint32_t& slot_ref : attached_slots) {
+      const std::int32_t s = input.gc_driver().AttachSyntheticSnapshotControllerForTesting();
+      REQUIRE(s >= 0);
+      slot_ref = static_cast<std::uint32_t>(s);
+    }
+  }
+
+  for (const std::uint32_t s : attached_slots) {
+    REQUIRE(input.gc_driver().DetachSyntheticSnapshotControllerForTesting(s));
+  }
+  CHECK(conn_log.size() >= attached_slots.size() * 2U);
+
+  input.Shutdown();
+}
+
+TEST_CASE("60 Hz dual-motor rumble update coalescing and redundant-parameter suppression",
+          "[hid][gc_driver][haptics][sprint8]") {
+  SECTION("HapticMotorStateMachine suppresses redundant sub-epsilon updates but preserves 0 stop") {
+    HapticMotorStateMachine sm(0.25f);
+    const auto a1 = sm.PlanUpdate(0.5f, 0.25f, /*has_player=*/true);
+    REQUIRE(a1.should_send_params);
+    sm.MarkEngineStarted();
+    sm.MarkPlayerStarted();
+    sm.MarkParamsSent(0.5f, 0.25f);
+
+    // Identical or sub-epsilon update is suppressed (0 CoreHaptics IPC calls).
+    CHECK_FALSE(sm.PlanUpdate(0.5f, 0.25f, true).should_send_params);
+    CHECK_FALSE(sm.PlanUpdate(0.5002f, 0.25f, true).should_send_params);
+
+    // Meaningful intensity delta triggers a parameter update without restarting engine/player.
+    const auto a2 = sm.PlanUpdate(0.55f, 0.25f, true);
+    CHECK_FALSE(a2.should_start_engine);
+    CHECK_FALSE(a2.should_start_player);
+    CHECK(a2.should_send_params);
+    sm.MarkParamsSent(0.55f, 0.25f);
+
+    // Explicit silence from tiny non-zero value is NEVER suppressed.
+    sm.MarkParamsSent(0.001f, 0.25f);
+    const auto a_stop = sm.PlanUpdate(0.0f, 0.25f, true);
+    CHECK(a_stop.should_send_params);
+    CHECK(a_stop.intensity == 0.0f);
+    sm.MarkParamsSent(0.0f, 0.25f);
+    CHECK_FALSE(sm.PlanUpdate(0.0f, 0.25f, true).should_send_params);
+  }
+
+  SECTION("GCInputDriver coalesces rapid 60 Hz dual-motor updates without engine restarts") {
+    GCDriverConfig cfg{};
+    cfg.enable_haptics = true;
+    GCInputDriver driver(cfg);
+    REQUIRE(driver.Initialize());
+
+    const std::int32_t slot = driver.AttachSyntheticSnapshotControllerForTesting();
+    if (slot >= 0) {
+      const auto u_slot = static_cast<std::uint32_t>(slot);
+      REQUIRE(driver.AttachSyntheticHapticsForTesting(u_slot, true, false));
+
+      // Prime engines once.
+      REQUIRE(driver.SetVibration(u_slot, XInputVibration{16384U, 8192U}) == InputResult::kSuccess);
+      const auto after_prime = driver.QuerySyntheticHapticsMetricsForTesting(u_slot);
+      REQUIRE(after_prime.engine_starts == 2U);
+      REQUIRE(after_prime.player_starts == 2U);
+
+      // Fire 60 rapid consecutive 60 Hz motor updates back-to-back.
+      for (std::uint32_t frame = 1U; frame <= 60U; ++frame) {
+        const auto left = static_cast<std::uint16_t>(10000U + (frame * 800U));
+        const auto right = static_cast<std::uint16_t>(5000U + (frame * 500U));
+        REQUIRE(driver.SetVibration(u_slot, XInputVibration{left, right}) == InputResult::kSuccess);
+      }
+      const auto after_burst = driver.QuerySyntheticHapticsMetricsForTesting(u_slot);
+
+      // Zero engine or player restarts across the entire 60-update stream.
+      CHECK(after_burst.engine_starts == 2U);
+      CHECK(after_burst.player_starts == 2U);
+      // Final delivered intensities MUST exactly match frame 60 (58000 / 65535, 35000 / 65535).
+      CHECK(after_burst.last_left_intensity == Catch::Approx(58000.0f / 65535.0f).margin(0.002f));
+      CHECK(after_burst.last_right_intensity == Catch::Approx(35000.0f / 65535.0f).margin(0.002f));
+      CHECK((after_burst.scheduled_dispatches + after_burst.coalesced_updates) >= 60U);
+
+      // Repeated identical updates MUST emit zero extra CoreHaptics dynamic parameter sends.
+      const std::uint32_t dyn_before_dup = after_burst.dynamic_updates;
+      for (int i = 0; i < 20; ++i) {
+        REQUIRE(driver.SetVibration(u_slot, XInputVibration{58000U, 35000U}) ==
+                InputResult::kSuccess);
+      }
+      CHECK(driver.QuerySyntheticHapticsMetricsForTesting(u_slot).dynamic_updates ==
+            dyn_before_dup);
+
+      // Explicit zero vibration cleanly silences both motors.
+      REQUIRE(driver.SetVibration(u_slot, XInputVibration{0U, 0U}) == InputResult::kSuccess);
+      const auto after_zero = driver.QuerySyntheticHapticsMetricsForTesting(u_slot);
+      CHECK(after_zero.last_left_intensity == 0.0f);
+      CHECK(after_zero.last_right_intensity == 0.0f);
+
+      REQUIRE(driver.DetachSyntheticSnapshotControllerForTesting(u_slot));
+    }
+
+    driver.Shutdown();
+  }
+}
+
+TEST_CASE("VK_PAD keystroke synthesis, thumbstick hysteresis, and menu auto-repeat timing",
+          "[hid][keystroke][sprint8]") {
+  SECTION("Thumbstick virtual-key classifier enforces Schmitt-trigger hysteresis") {
+    // Neutral -> below engage threshold (16384) stays 0.
+    CHECK(xello::hid::ClassifyThumbstickVirtualKey(15000, 0, /*right_stick=*/false, 0U) == 0U);
+    // Above engage threshold engages Left Thumbstick Right.
+    const std::uint16_t engaged =
+        xello::hid::ClassifyThumbstickVirtualKey(17000, 0, /*right_stick=*/false, 0U);
+    CHECK(engaged == xello::hid::xinput_vk_pad_lthumb_right);
+    // Slight jitter back down to 14000 (> release 12288) stays engaged (no chatter!).
+    CHECK(xello::hid::ClassifyThumbstickVirtualKey(14000, 0, /*right_stick=*/false, engaged) ==
+          xello::hid::xinput_vk_pad_lthumb_right);
+    // Dropping below release threshold (12288) cleanly releases.
+    CHECK(xello::hid::ClassifyThumbstickVirtualKey(11000, 0, /*right_stick=*/false, engaged) == 0U);
+  }
+
+  SECTION("KeystrokeSynthesizer produces exact 400 ms delay + 100 ms interval auto-repeat") {
+    xello::hid::KeystrokeSynthesizer synth{};
+    std::array<XInputKeystroke, 16U> events{};
+    XInputGamepad gp{};
+    gp.buttons = xello::hid::xinput_button_dpad_down;
+
+    constexpr std::uint64_t ms_ns = 1'000'000ULL;
+    const std::size_t n0 =
+        synth.ProcessGamepadState(0U, gp, 30U, 1000ULL * ms_ns, events.data(), events.size(), true);
+    REQUIRE(n0 == 1U);
+    CHECK(events[0U].virtual_key == xello::hid::xinput_vk_pad_dpad_down);
+    CHECK(events[0U].flags == xello::hid::xinput_keystroke_keydown);
+
+    XInputKeystroke rep{};
+    // Before 400 ms initial delay: no repeat yet.
+    CHECK_FALSE(synth.PollRepeat(0U, 1399ULL * ms_ns, &rep));
+    // At exact 400 ms: first repeat fires with KEYDOWN | REPEAT.
+    REQUIRE(synth.PollRepeat(0U, 1400ULL * ms_ns, &rep));
+    CHECK(rep.virtual_key == xello::hid::xinput_vk_pad_dpad_down);
+    CHECK(rep.flags ==
+          (xello::hid::xinput_keystroke_keydown | xello::hid::xinput_keystroke_repeat));
+
+    // Before 100 ms repeat interval: no repeat yet.
+    CHECK_FALSE(synth.PollRepeat(0U, 1499ULL * ms_ns, &rep));
+    // At 500 ms: second repeat fires.
+    REQUIRE(synth.PollRepeat(0U, 1500ULL * ms_ns, &rep));
+    CHECK(rep.virtual_key == xello::hid::xinput_vk_pad_dpad_down);
+
+    // Long stall (e.g. 5000 ms) emits 1 repeat and clamps schedule (no backlog burst).
+    REQUIRE(synth.PollRepeat(0U, 5000ULL * ms_ns, &rep));
+    CHECK_FALSE(synth.PollRepeat(0U, 5050ULL * ms_ns, &rep));
+
+    // Release emits KEYUP and cancels auto-repeat.
+    gp.buttons = 0U;
+    const std::size_t n1 =
+        synth.ProcessGamepadState(0U, gp, 30U, 5060ULL * ms_ns, events.data(), events.size(), true);
+    REQUIRE(n1 == 1U);
+    CHECK(events[0U].virtual_key == xello::hid::xinput_vk_pad_dpad_down);
+    CHECK(events[0U].flags == xello::hid::xinput_keystroke_keyup);
+    CHECK_FALSE(synth.PollRepeat(0U, 6000ULL * ms_ns, &rep));
+  }
+
+  SECTION("MacInputSystem synthesizes live menu auto-repeat for held D-pad and thumbsticks") {
+    MacInputConfig cfg{};
+    cfg.apply_cvar_overrides = false;
+    cfg.keyboard_enabled = false;
+    cfg.keyboard_config.enabled = false;
+    cfg.keyboard_config.install_appkit_monitor = false;
+    cfg.keyboard_config.enable_gc_keyboard = false;
+
+    MacInputSystem input(cfg);
+    REQUIRE(input.Initialize());
+
+    xello::hid::KeystrokeRepeatConfig fast_rep{};
+    fast_rep.initial_delay_ns = 15'000'000ULL;    // 15 ms for fast deterministic test
+    fast_rep.repeat_interval_ns = 10'000'000ULL;  // 10 ms repeat interval
+    fast_rep.enabled = true;
+    input.SetKeystrokeRepeatConfig(fast_rep);
+    CHECK(input.GetKeystrokeRepeatConfig() == fast_rep);
+
+    const std::int32_t slot = input.gc_driver().AttachSyntheticSnapshotControllerForTesting();
+    if (slot >= 0) {
+      const auto u_slot = static_cast<std::uint32_t>(slot);
+
+      // Hold Left Thumbstick Down (classic Xbox 360 menu scrolling).
+      RawGamepadSample hold_stick{};
+      hold_stick.kind = ControllerKind::kXbox;
+      hold_stick.left_stick_y = -0.95f;
+      REQUIRE(input.gc_driver().UpdateSyntheticSnapshotForTesting(u_slot, hold_stick));
+
+      XInputKeystroke ks{};
+      REQUIRE(input.GetKeystroke(u_slot, 0U, &ks) == InputResult::kSuccess);
+      CHECK(ks.virtual_key == xello::hid::xinput_vk_pad_lthumb_down);
+      CHECK(ks.flags == xello::hid::xinput_keystroke_keydown);
+      CHECK(input.GetKeystroke(u_slot, 0U, &ks) == InputResult::kEmpty);
+
+      // Wait past initial delay and verify KEYDOWN | REPEAT fires automatically.
+      std::this_thread::sleep_for(std::chrono::milliseconds(25));
+      REQUIRE(input.GetKeystroke(u_slot, 0U, &ks) == InputResult::kSuccess);
+      CHECK(ks.virtual_key == xello::hid::xinput_vk_pad_lthumb_down);
+      CHECK(ks.flags ==
+            (xello::hid::xinput_keystroke_keydown | xello::hid::xinput_keystroke_repeat));
+
+      // Release stick -> KEYUP and no further repeats.
+      RawGamepadSample neutral{};
+      neutral.kind = ControllerKind::kXbox;
+      REQUIRE(input.gc_driver().UpdateSyntheticSnapshotForTesting(u_slot, neutral));
+      REQUIRE(input.GetKeystroke(u_slot, 0U, &ks) == InputResult::kSuccess);
+      CHECK(ks.virtual_key == xello::hid::xinput_vk_pad_lthumb_down);
+      CHECK(ks.flags == xello::hid::xinput_keystroke_keyup);
+
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      CHECK(input.GetKeystroke(u_slot, 0U, &ks) == InputResult::kEmpty);
+
+      REQUIRE(input.gc_driver().DetachSyntheticSnapshotControllerForTesting(u_slot));
+    }
+
+    input.Shutdown();
+  }
 }
 
 }  // namespace

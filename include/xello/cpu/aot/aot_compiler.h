@@ -127,6 +127,7 @@ class AotCompiler {
   AotCompiler& operator=(const AotCompiler&) = delete;
 
   [[nodiscard]] const a64::A64CpuFeatures& Features() const noexcept { return features_; }
+  void SetFeatures(const a64::A64CpuFeatures& features) noexcept { features_ = features; }
   [[nodiscard]] const AotCompileOptions& Options() const noexcept { return options_; }
   void SetOptions(const AotCompileOptions& options) noexcept { options_ = options; }
 

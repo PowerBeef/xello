@@ -20,6 +20,7 @@
 #include "xello/gpu/metal4/metal4_graphics_system.h"
 #include "xello/gpu/metal4/metalfx_presenter.h"
 #include "xello/gpu/metal4/pipeline_cache.h"
+#include "xello/gpu/metal4/texture_cache.h"
 #include "xello/hid/gamepad_mapping.h"
 #include "xello/hid/mac_input_system.h"
 #include "xello/kernel/content_manager.h"
@@ -332,6 +333,9 @@ struct XelloEngine {
   bool shader_cache_enabled = true;
   bool shader_cache_is_configured = false;
   bool shader_cache_is_runtime_override = false;
+  XelloNetworkMode network_mode = XELLO_NETWORK_MODE_OFFLINE;
+  bool network_mode_is_configured = false;
+  bool network_mode_is_runtime_override = false;
   std::filesystem::path pending_gpu_trace_path;
 };
 
@@ -421,11 +425,13 @@ void EnsureBridgeAndCoreCVarsRegistered() {
   xello::runtime::RegisterRuntimeCVars();
   xello::memory::RegisterMemoryCVars();
   xello::cpu::hir::RegisterHirCVars();
+  xello::cpu::a64::RegisterA64CVars();
   xello::cpu::aot::RegisterAotCVars();
   xello::gpu::metal4::RegisterEdramModeCVar();
   xello::gpu::metal4::RegisterReadbackModeCVar();
   xello::gpu::metal4::RegisterHalfPixelOffsetCVar();
   xello::gpu::metal4::RegisterMetalFxCVars();
+  xello::gpu::metal4::RegisterTextureCacheCVars();
   xello::gpu::metal4::RegisterShaderCacheCVars();
   RegisterResolutionScaleCVar();
   (void)xello::apu::RegisterApuCVars();
@@ -1169,6 +1175,9 @@ void SyncGlobalCVarsBeforeTitleLaunch(const XelloEngine* engine) {
   bool shader_cache = true;
   bool shader_cache_cfg = false;
   bool shader_cache_rt = false;
+  XelloNetworkMode net_mode = XELLO_NETWORK_MODE_OFFLINE;
+  bool net_mode_cfg = false;
+  bool net_mode_rt = false;
   {
     std::scoped_lock lock(engine->meta_mutex);
     edram = engine->edram_mode;
@@ -1210,6 +1219,9 @@ void SyncGlobalCVarsBeforeTitleLaunch(const XelloEngine* engine) {
     shader_cache = engine->shader_cache_enabled;
     shader_cache_cfg = engine->shader_cache_is_configured;
     shader_cache_rt = engine->shader_cache_is_runtime_override;
+    net_mode = engine->network_mode;
+    net_mode_cfg = engine->network_mode_is_configured;
+    net_mode_rt = engine->network_mode_is_runtime_override;
   }
 
   EnsureBridgeAndCoreCVarsRegistered();
@@ -1270,6 +1282,12 @@ void SyncGlobalCVarsBeforeTitleLaunch(const XelloEngine* engine) {
   if (shader_cache_cfg || shader_cache_rt) {
     (void)SetBridgeCVar<bool>("gpu", "shader_cache_enabled", true, shader_cache,
                               src_for(shader_cache_rt));
+  }
+  if (net_mode_cfg || net_mode_rt) {
+    const std::string mode_str =
+        (net_mode == XELLO_NETWORK_MODE_SYSTEM_LINK) ? "system_link" : "offline";
+    (void)SetBridgeCVar<std::string>("net", "mode", std::string("offline"), mode_str,
+                                     src_for(net_mode_rt));
   }
 }
 
@@ -1771,8 +1789,14 @@ void RunTitleSession(XelloEngine* engine) {
   cfg.gpu_backend = xello::runtime::GpuBackendKind::kMetal4;
   cfg.audio_backend = xello::runtime::AudioBackendKind::kAuhal;
   cfg.input_backend = xello::runtime::InputBackendKind::kGameController;
+  const xello::net::NetworkCVarSettings net_settings = xello::net::GetNetworkCVarSettings();
+  cfg.network_backend =
+      (xello::net::ParseNetworkMode(net_settings.mode) != xello::net::NetworkMode::kOffline)
+          ? xello::runtime::NetworkBackendKind::kMac
+          : xello::runtime::NetworkBackendKind::kNull;
   cfg.profiles_dir = std::move(profiles_dir);
   cfg.patches_dir = std::move(patches_dir);
+  cfg.patch_overrides_dir = patch_overrides_dir;
   cfg.enable_vblank_thread = true;
   cfg.enable_audio_pump = true;
   // Let cpu.aot_enabled CVar (HostTierDefault, GlobalToml, TitleProfile, or RuntimeOverride)
@@ -2823,6 +2847,9 @@ int32_t xello_engine_set_aot_cache_enabled_with_source(XelloEngine* engine, uint
     engine->aot_cache_is_configured = true;
     engine->aot_cache_is_runtime_override = is_rt;
   }
+  if (const auto emu = AcquireEmulator(engine); emu != nullptr && emu->IsInitialized()) {
+    emu->SyncRuntimeCVarsToSubsystems();
+  }
   return 0;
 }
 
@@ -3314,6 +3341,7 @@ int32_t xello_engine_stop(XelloEngine* engine) {
       engine->rumble_is_runtime_override = false;
       engine->aot_cache_is_runtime_override = false;
       engine->shader_cache_is_runtime_override = false;
+      engine->network_mode_is_runtime_override = false;
     }
     SyncGlobalCVarsBeforeTitleLaunch(engine);
   }
@@ -3958,6 +3986,55 @@ int32_t xello_engine_request_gpu_trace(XelloEngine* engine, const char* out_gput
   const std::uint64_t next_frame = m4->swap_count() + 1U;
   m4->ConfigureFrameCapture(next_frame, trace_path);
   return 0;
+}
+
+int32_t xello_engine_set_network_mode_with_source(XelloEngine* engine, XelloNetworkMode mode,
+                                                  XelloCVarSource source) {
+  if (engine == nullptr) {
+    return -1;
+  }
+  if (mode != XELLO_NETWORK_MODE_OFFLINE && mode != XELLO_NETWORK_MODE_SYSTEM_LINK) {
+    return -1;
+  }
+  const xello::base::CVarSource cpp_src = ToCppCVarSource(source);
+  const bool is_rt = (cpp_src == xello::base::CVarSource::kRuntimeOverride);
+  xello::net::RegisterNetworkCVars();
+  const std::string mode_str = (mode == XELLO_NETWORK_MODE_SYSTEM_LINK) ? "system_link" : "offline";
+  if (!SetBridgeCVar<std::string>("net", "mode", std::string("offline"), mode_str, cpp_src,
+                                  IsEngineSessionActive(engine))) {
+    return -1;
+  }
+  {
+    std::scoped_lock meta_lock(engine->meta_mutex);
+    engine->network_mode = mode;
+    engine->network_mode_is_configured = true;
+    engine->network_mode_is_runtime_override = is_rt;
+  }
+  if (const auto emu = AcquireEmulator(engine); emu != nullptr && emu->IsInitialized()) {
+    emu->SyncRuntimeCVarsToSubsystems();
+  }
+  return 0;
+}
+
+int32_t xello_engine_set_network_mode_ex(XelloEngine* engine, XelloNetworkMode mode,
+                                         uint8_t is_runtime_override) {
+  return xello_engine_set_network_mode_with_source(engine, mode,
+                                                   ToBridgeCVarSource(is_runtime_override));
+}
+
+int32_t xello_engine_set_network_mode(XelloEngine* engine, XelloNetworkMode mode) {
+  return xello_engine_set_network_mode_with_source(engine, mode, XELLO_CVAR_SOURCE_GLOBAL_CONFIG);
+}
+
+XelloNetworkMode xello_engine_get_network_mode(const XelloEngine* engine) {
+  if (engine == nullptr) {
+    return XELLO_NETWORK_MODE_OFFLINE;
+  }
+  xello::net::RegisterNetworkCVars();
+  const xello::net::NetworkCVarSettings settings = xello::net::GetNetworkCVarSettings();
+  return (xello::net::ParseNetworkMode(settings.mode) != xello::net::NetworkMode::kOffline)
+             ? XELLO_NETWORK_MODE_SYSTEM_LINK
+             : XELLO_NETWORK_MODE_OFFLINE;
 }
 
 }  // extern "C"

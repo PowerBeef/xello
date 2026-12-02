@@ -182,17 +182,21 @@ inline void write_guest_f32x4(device uint* guest_ram, uint byte_off, float4 v, u
 }
 
 inline uint read_guest_u16_const(device const uint* guest_ram, uint byte_off, uint endian) {
-  const uint masked = byte_off & kGuestRamByteMask;
+  const uint e = endian & 3u;
+  const uint raw_masked = byte_off & kGuestRamByteMask;
+  const uint masked = (e == 2u || e == 3u) ? (raw_masked ^ 2u) : raw_masked;
   const uint raw_word = guest_ram[(masked >> 2u) & kGuestRamDwordMask];
   const uint shift = ((masked & 2u) != 0u) ? 16u : 0u;
-  return uint(xenos_swap_u16(ushort((raw_word >> shift) & 0xFFFFu), endian));
+  return uint(xenos_swap_u16(ushort((raw_word >> shift) & 0xFFFFu), e));
 }
 
 inline uint read_guest_u16_rw(device uint* guest_ram, uint byte_off, uint endian) {
-  const uint masked = byte_off & kGuestRamByteMask;
+  const uint e = endian & 3u;
+  const uint raw_masked = byte_off & kGuestRamByteMask;
+  const uint masked = (e == 2u || e == 3u) ? (raw_masked ^ 2u) : raw_masked;
   const uint raw_word = guest_ram[(masked >> 2u) & kGuestRamDwordMask];
   const uint shift = ((masked & 2u) != 0u) ? 16u : 0u;
-  return uint(xenos_swap_u16(ushort((raw_word >> shift) & 0xFFFFu), endian));
+  return uint(xenos_swap_u16(ushort((raw_word >> shift) & 0xFFFFu), e));
 }
 
 inline float4 read_guest_f32x4_const(device const uint* guest_ram, uint byte_off, uint endian) {

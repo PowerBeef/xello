@@ -15,9 +15,14 @@
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include <mach/vm_region.h>
+#include <numbers>
 #include <vector>
 
 namespace {
+
+[[nodiscard]] std::uint32_t HostProtMask(vm_prot_t prot) noexcept {
+  return static_cast<std::uint32_t>(prot);
+}
 
 vm_prot_t QueryHostCurrentProt(const void* ptr) {
   auto addr = reinterpret_cast<mach_vm_address_t>(ptr);
@@ -50,62 +55,63 @@ TEST_CASE("Memory initializes 512 MiB RW backing and zero-copy mirrors cleanly",
          xello::memory::cache_line_bytes) == 0U);
 
   // Verify permanently-RW backing has VM_PROT_READ | VM_PROT_WRITE.
+  const std::uint32_t k_rw_mask = HostProtMask(VM_PROT_READ) | HostProtMask(VM_PROT_WRITE);
   const vm_prot_t backing_prot = QueryHostCurrentProt(mem.physical_ram_backing_rw());
-  CHECK((backing_prot & (VM_PROT_READ | VM_PROT_WRITE)) == (VM_PROT_READ | VM_PROT_WRITE));
+  CHECK((HostProtMask(backing_prot) & k_rw_mask) == k_rw_mask);
 
   // 1. Write via 0xA0000000 + offset and verify mirror coherence across 0xC, backing, and 0xE.
-  constexpr std::uint32_t kPhysOffset = 0x00123400U;
-  constexpr std::uint32_t kPatternA = 0x11223344U;
-  mem.Write<std::uint32_t>(xello::memory::physical_mirror_64k_base + kPhysOffset, kPatternA);
+  constexpr std::uint32_t k_phys_offset = 0x00123400U;
+  constexpr std::uint32_t k_pattern_a = 0x11223344U;
+  mem.Write<std::uint32_t>(xello::memory::physical_mirror_64k_base + k_phys_offset, k_pattern_a);
 
-  CHECK(mem.Read<std::uint32_t>(xello::memory::physical_mirror_16m_base + kPhysOffset) ==
-        kPatternA);
+  CHECK(mem.Read<std::uint32_t>(xello::memory::physical_mirror_16m_base + k_phys_offset) ==
+        k_pattern_a);
   CHECK(mem.Read<std::uint32_t>(xello::memory::physical_mirror_4k_base +
-                                (kPhysOffset - xello::memory::physical_mirror_4k_offset)) ==
-        kPatternA);
+                                (k_phys_offset - xello::memory::physical_mirror_4k_offset)) ==
+        k_pattern_a);
 
   // Verify raw big-endian byte layout in physical_ram_backing_rw().
-  const std::uint8_t* raw_backing = mem.physical_ram_backing_rw() + kPhysOffset;
+  const std::uint8_t* raw_backing = mem.physical_ram_backing_rw() + k_phys_offset;
   CHECK(raw_backing[0] == 0x11U);
   CHECK(raw_backing[1] == 0x22U);
   CHECK(raw_backing[2] == 0x33U);
   CHECK(raw_backing[3] == 0x44U);
 
   // 2. Write via 0xC0000000 and verify across 0xA, 0xE, and backing.
-  constexpr std::uint64_t kPatternC = 0x0123456789ABCDEFULL;
-  mem.Write<std::uint64_t>(xello::memory::physical_mirror_16m_base + 0x20000U, kPatternC);
-  CHECK(mem.Read<std::uint64_t>(xello::memory::physical_mirror_64k_base + 0x20000U) == kPatternC);
-  CHECK(mem.Read<std::uint64_t>(xello::memory::physical_mirror_4k_base + 0x1F000U) == kPatternC);
+  constexpr std::uint64_t k_pattern_c = 0x0123456789ABCDEFULL;
+  mem.Write<std::uint64_t>(xello::memory::physical_mirror_16m_base + 0x20000U, k_pattern_c);
+  CHECK(mem.Read<std::uint64_t>(xello::memory::physical_mirror_64k_base + 0x20000U) == k_pattern_c);
+  CHECK(mem.Read<std::uint64_t>(xello::memory::physical_mirror_4k_base + 0x1F000U) == k_pattern_c);
 
   // 3. Write via 0xE0000000 -> lands at physical 0x00001000 (+0x1000 offset).
-  constexpr std::uint32_t kPatternE = 0xCAFEBABEU;
-  mem.Write<std::uint32_t>(0xE0000000U, kPatternE);
-  CHECK(mem.Read<std::uint32_t>(0xA0001000U) == kPatternE);
-  CHECK(mem.Read<std::uint32_t>(0xC0001000U) == kPatternE);
+  constexpr std::uint32_t k_pattern_e = 0xCAFEBABEU;
+  mem.Write<std::uint32_t>(0xE0000000U, k_pattern_e);
+  CHECK(mem.Read<std::uint32_t>(0xA0001000U) == k_pattern_e);
+  CHECK(mem.Read<std::uint32_t>(0xC0001000U) == k_pattern_e);
   CHECK(mem.physical_ram_backing_rw()[0x1000U] == 0xCAU);
   CHECK(mem.physical_ram_backing_rw()[0x1003U] == 0xBEU);
 
   // 4. Wrap-around coherence: 0xFFFFF000 -> physical 0x00000000 via 16 KiB remapped guard tail!
-  constexpr std::uint32_t kWrapPattern0 = 0xDEADBEEFU;
-  mem.Write<std::uint32_t>(0xFFFFF000U, kWrapPattern0);
-  CHECK(mem.Read<std::uint32_t>(0xA0000000U) == kWrapPattern0);
-  CHECK(mem.Read<std::uint32_t>(0xC0000000U) == kWrapPattern0);
+  constexpr std::uint32_t k_wrap_pattern0 = 0xDEADBEEFU;
+  mem.Write<std::uint32_t>(0xFFFFF000U, k_wrap_pattern0);
+  CHECK(mem.Read<std::uint32_t>(0xA0000000U) == k_wrap_pattern0);
+  CHECK(mem.Read<std::uint32_t>(0xC0000000U) == k_wrap_pattern0);
   CHECK(mem.physical_ram_backing_rw()[0] == 0xDEU);
   CHECK(mem.physical_ram_backing_rw()[1] == 0xADU);
   CHECK(mem.physical_ram_backing_rw()[2] == 0xBEU);
   CHECK(mem.physical_ram_backing_rw()[3] == 0xEFU);
 
   // End of 32-bit guest VA: 0xFFFFFFFC -> physical 0x00000FFC.
-  constexpr std::uint32_t kWrapEndPattern = 0x55AA33CCU;
-  mem.Write<std::uint32_t>(0xFFFFFFFCU, kWrapEndPattern);
-  CHECK(mem.Read<std::uint32_t>(0xA0000FFCU) == kWrapEndPattern);
-  CHECK(mem.Read<std::uint32_t>(0xC0000FFCU) == kWrapEndPattern);
+  constexpr std::uint32_t k_wrap_end_pattern = 0x55AA33CCU;
+  mem.Write<std::uint32_t>(0xFFFFFFFCU, k_wrap_end_pattern);
+  CHECK(mem.Read<std::uint32_t>(0xA0000FFCU) == k_wrap_end_pattern);
+  CHECK(mem.Read<std::uint32_t>(0xC0000FFCU) == k_wrap_end_pattern);
 
   // Top physical page (0x1FFFF000) via 0xFFFFE000.
-  constexpr std::uint32_t kTopPagePattern = 0xFEEDFACEU;
-  mem.Write<std::uint32_t>(0xFFFFE000U, kTopPagePattern);
-  CHECK(mem.Read<std::uint32_t>(0xA0000000U + 0x1FFFF000U) == kTopPagePattern);
-  CHECK(mem.Read<std::uint32_t>(0xC0000000U + 0x1FFFF000U) == kTopPagePattern);
+  constexpr std::uint32_t k_top_page_pattern = 0xFEEDFACEU;
+  mem.Write<std::uint32_t>(0xFFFFE000U, k_top_page_pattern);
+  CHECK(mem.Read<std::uint32_t>(0xA0000000U + 0x1FFFF000U) == k_top_page_pattern);
+  CHECK(mem.Read<std::uint32_t>(0xC0000000U + 0x1FFFF000U) == k_top_page_pattern);
 
   // Bulk CopyToGuest / CopyFromGuest across the 0xFFFFF000 physical wrap boundary.
   std::array<std::uint8_t, 0x2000U> wrap_src{};
@@ -122,12 +128,12 @@ TEST_CASE("Memory initializes 512 MiB RW backing and zero-copy mirrors cleanly",
   CHECK(std::memcmp(mem.physical_ram_backing_rw(), wrap_src.data() + 0x800U, 0x1800U) == 0);
 
   // Typed big-endian floating-point round-trip.
-  constexpr float kFloatVal = 3.14159265F;
-  constexpr double kDoubleVal = -2.718281828459045;
-  mem.Write<float>(0xA0010000U, kFloatVal);
-  mem.Write<double>(0xA0010008U, kDoubleVal);
-  CHECK(mem.Read<float>(0xC0010000U) == kFloatVal);
-  CHECK(mem.Read<double>(0xE000F008U) == kDoubleVal);
+  constexpr float k_float_val = std::numbers::pi_v<float>;
+  constexpr double k_double_val = -std::numbers::e;
+  mem.Write<float>(0xA0010000U, k_float_val);
+  mem.Write<double>(0xA0010008U, k_double_val);
+  CHECK(mem.Read<float>(0xC0010000U) == k_float_val);
+  CHECK(mem.Read<double>(0xE000F008U) == k_double_val);
 
   mem.Shutdown();
   CHECK(!mem.IsInitialized());
@@ -210,9 +216,10 @@ TEST_CASE("16 KiB/4 KiB shadow pages, protect_zero, scribble_heap, and <= 8 MiB 
   CHECK(mem.shadow_page_table().HasMixedSubPageState(0x82000000U));
 
   // Host OS page must NEVER have VM_PROT_EXECUTE (guest PPC code executes in MAP_JIT).
+  const std::uint32_t k_rw_mask = HostProtMask(VM_PROT_READ) | HostProtMask(VM_PROT_WRITE);
   const vm_prot_t xex_host_prot = QueryHostCurrentProt(mem.TranslateVirtual(0x82000000U));
-  CHECK((xex_host_prot & VM_PROT_EXECUTE) == 0);
-  CHECK((xex_host_prot & (VM_PROT_READ | VM_PROT_WRITE)) == (VM_PROT_READ | VM_PROT_WRITE));
+  CHECK((HostProtMask(xex_host_prot) & HostProtMask(VM_PROT_EXECUTE)) == 0U);
+  CHECK((HostProtMask(xex_host_prot) & k_rw_mask) == k_rw_mask);
 
   // Mark translated code only on the 0x82000000 sub-page; writing sibling .data succeeds cleanly.
   mem.shadow_page_table().MarkTranslatedCode(0x82000000U, 0x1000U, 0xABCDEFU);
@@ -261,7 +268,7 @@ TEST_CASE("16 KiB/4 KiB shadow pages, protect_zero, scribble_heap, and <= 8 MiB 
   CHECK(mem.QueryProtect(phys_a) == xello::memory::PageAccess::kReadOnly);
   CHECK(mem.QueryProtect(phys_a_in_c) == xello::memory::PageAccess::kReadOnly);
   const vm_prot_t backing_prot_after = QueryHostCurrentProt(mem.physical_ram_backing_rw());
-  CHECK((backing_prot_after & (VM_PROT_READ | VM_PROT_WRITE)) == (VM_PROT_READ | VM_PROT_WRITE));
+  CHECK((HostProtMask(backing_prot_after) & k_rw_mask) == k_rw_mask);
 
   // 5. protect_zero = false allows null-page read/write (e.g. Saints Row 2006 compatibility).
   xello::memory::Memory mem_no_zero_guard;
@@ -556,8 +563,9 @@ TEST_CASE("CPU-OPT-6: [0x7F000000, +16 MiB) fastmem MMIO guard stays VM_PROT_NON
     CHECK(QueryHostCurrentProt(mem.TranslateVirtual(va)) == VM_PROT_NONE);
     CHECK(mem.TranslateVirtualSafe(va) == nullptr);
   }
+  const std::uint32_t k_rw_mask = HostProtMask(VM_PROT_READ) | HostProtMask(VM_PROT_WRITE);
   const vm_prot_t backing_prot = QueryHostCurrentProt(mem.physical_ram_backing_rw());
-  CHECK((backing_prot & (VM_PROT_READ | VM_PROT_WRITE)) == (VM_PROT_READ | VM_PROT_WRITE));
+  CHECK((HostProtMask(backing_prot) & k_rw_mask) == k_rw_mask);
   CHECK(mem.TranslateVirtualSafe(0xA0000000U) == mem.TranslateVirtual(0xA0000000U));
 
   // 2. Software Memory::Read*/Write*, FillGuest, CopyToGuest, CopyFromGuest never fault on
@@ -683,4 +691,50 @@ TEST_CASE("S6-APP-01: Memory::SetProtectZero and SetScribbleHeap toggle live hea
   mem.SetProtectZero(true);
   CHECK(mem.Config().protect_zero);
   CHECK(mem.QueryProtect(0x00000000U) == xello::memory::PageAccess::kNoAccess);
+}
+
+TEST_CASE("S7-CPU-06: VirtualHeap Deallocate MADV_FREE & SetProtectZero page-0 guard",
+          "[memory][sprint8]") {
+  xello::memory::MemoryConfig cfg{};
+  cfg.protect_zero = true;
+  cfg.scribble_heap = false;
+
+  xello::memory::Memory mem;
+  REQUIRE(mem.Initialize(cfg));
+
+  // 1. Deallocating one 4 KiB page inside a shared 16 KiB host page MUST NOT MADV_FREE its
+  //    live sibling 4 KiB page; deallocating a full 16 KiB-aligned allocation reclaims cleanly.
+  constexpr std::uint32_t k_sib_a = 0x00020000U;
+  constexpr std::uint32_t k_sib_b = 0x00021000U;
+  REQUIRE(mem.AllocateAt(k_sib_a, 0x1000U, xello::memory::PageAccess::kReadWrite));
+  REQUIRE(mem.AllocateAt(k_sib_b, 0x1000U, xello::memory::PageAccess::kReadWrite));
+  mem.Write<std::uint32_t>(k_sib_a, 0xAAAAAAAAU);
+  mem.Write<std::uint32_t>(k_sib_b, 0x55555555U);
+
+  REQUIRE(mem.Deallocate(k_sib_a));
+  CHECK(mem.Read<std::uint32_t>(k_sib_b) == 0x55555555U);
+  REQUIRE(mem.Deallocate(k_sib_b));
+
+  // Full 64 KiB aligned allocation -> write -> deallocate (exercises MADV_FREE path) -> re-alloc!
+  constexpr std::uint32_t k_big = 0x00040000U;
+  REQUIRE(mem.AllocateAt(k_big, 0x10000U, xello::memory::PageAccess::kReadWrite));
+  mem.Write<std::uint32_t>(k_big, 0xCAFEBABEU);
+  mem.Write<std::uint32_t>(k_big + 0xF000U, 0xDEADBEEFU);
+  REQUIRE(mem.Deallocate(k_big));
+  REQUIRE(mem.AllocateAt(k_big, 0x10000U, xello::memory::PageAccess::kReadWrite));
+  CHECK(mem.Read<std::uint32_t>(k_big) == 0U);
+  CHECK(mem.Read<std::uint32_t>(k_big + 0xF000U) == 0U);
+  REQUIRE(mem.Deallocate(k_big));
+
+  // 2. Once guest code explicitly protects page 0 (Protect(0, 0x1000, kReadWrite)) and
+  //    writes data there, subsequent SetProtectZero(true/false) calls MUST NOT strip permissions
+  //    or zero-wipe the live guest page!
+  REQUIRE(mem.Protect(0x00000000U, 0x1000U, xello::memory::PageAccess::kReadWrite));
+  mem.Write<std::uint32_t>(0x00000000U, 0x12345678U);
+  mem.SetProtectZero(false);
+  CHECK(mem.QueryProtect(0x00000000U) == xello::memory::PageAccess::kReadWrite);
+  CHECK(mem.Read<std::uint32_t>(0x00000000U) == 0x12345678U);
+  mem.SetProtectZero(true);
+  CHECK(mem.QueryProtect(0x00000000U) == xello::memory::PageAccess::kReadWrite);
+  CHECK(mem.Read<std::uint32_t>(0x00000000U) == 0x12345678U);
 }

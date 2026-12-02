@@ -26,13 +26,17 @@ struct Metal4HardwareCapabilities;
 // Phase 8 Wave 8A: Persistent Metal 4.1 Shader Archive Helpers & CVars (Pure C++23)
 // =============================================================================
 
-// Registers persistent shader cache CVars in CVarRegistry::Instance() (idempotent):
+// Registers persistent shader cache & compiler CVars in CVarRegistry::Instance() (idempotent):
 //   - gpu.shader_cache_enabled (bool, default true)
 //   - gpu.shader_cache_dir     (string, default "" -> ~/Library/Caches/com.xello.emulator/shaders)
+//   - gpu.compiler_threads     (uint64_t, default 2, clamped [1, 8])
 void RegisterShaderCacheCVars();
 
 // Returns true when `gpu.shader_cache_enabled` is enabled (defaults to true if unregistered).
 [[nodiscard]] bool IsShaderCacheEnabled() noexcept;
+
+// Returns the effective CVar-configured background MTL4Compiler worker thread count (clamped 1..8).
+[[nodiscard]] std::uint32_t GetConfiguredCompilerThreads() noexcept;
 
 // Returns the default macOS per-user shader cache directory:
 //   ~/Library/Caches/com.xello.emulator/shaders
@@ -177,6 +181,8 @@ struct RenderPipelineKey {
   // SQ_INTERPOLATOR_CNTL + SQ_CONTEXT_MISC per-interpolator [[flat]] / [[centroid_perspective]].
   std::uint16_t interpolator_flat_mask = 0U;
   std::uint16_t interpolator_centroid_mask = 0U;
+  // Tier-A Dual-Source SRC1 blending on RT0 (oC0 -> index(0), oC1 -> index(1)).
+  bool dual_source_rt0 = false;
   std::array<ColorAttachmentBlendKey, 4U> attachments{};
 
   [[nodiscard]] constexpr bool operator==(const RenderPipelineKey&) const noexcept = default;
@@ -342,6 +348,9 @@ class PipelineCache {
   [[nodiscard]] std::filesystem::path ActiveArchivePath() const;
   [[nodiscard]] std::string_view ActiveGpuFamilyTag() const noexcept;
   [[nodiscard]] bool HasLoadedArchive() const noexcept;
+
+  // Returns the live effective background MTL4Compiler worker thread cap (clamped 1..8).
+  [[nodiscard]] std::uint32_t EffectiveCompilerThreads() const noexcept;
 
   // Flushes captured pipeline binaries to an explicit on-disk MTL4Archive via atomic temp-file +
   // POSIX rename() (when serializer is enabled).

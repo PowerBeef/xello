@@ -42,6 +42,9 @@ struct Metal4Context::Impl {
 
   id<MTLDevice> device = nil;
   id<MTL4CommandQueue> command_queue = nil;
+  // Serializes concurrent MTL4CommandQueue submissions & event signals across the CP thread and
+  // main-thread VRR DisplayLink callbacks (short-hold ONLY; never held across CPU waits).
+  mutable std::mutex queue_submit_mutex;
   std::array<id<MTL4CommandAllocator>, Metal4Context::max_frames_in_flight> allocators{};
   std::array<id<MTL4CommandBuffer>, Metal4Context::max_frames_in_flight> command_buffers{};
   std::array<std::uint64_t, Metal4Context::max_frames_in_flight> slot_fences{};
@@ -111,8 +114,8 @@ struct Metal4Context::Impl {
   MTLResourceID default_sampler_id{};
 
   // Frame state.
-  std::uint32_t current_frame_slot = 0U;
-  bool frame_active = false;
+  std::atomic<std::uint32_t> current_frame_slot{0U};
+  std::atomic<bool> frame_active{false};
   std::uint64_t frame_counter = 0U;
 
   // Programmatic MTLCaptureManager state.
@@ -144,6 +147,13 @@ struct Metal4Context::Impl {
   void RetireObject(id object, std::uint64_t last_used_fence = 0U);
   void FlushResidencySetIfDirty();
   std::size_t DrainDeferredRetirements(std::uint64_t completed_fence, bool force_all = false);
+
+  // Queue-serialized helpers (must be called WITHOUT holding queue_submit_mutex except
+  // SignalFenceLocked which requires queue_submit_mutex to already be held).
+  [[nodiscard]] std::uint64_t SignalFenceLocked();
+  void WaitForFenceOnQueue(std::uint64_t fence_value);
+  void AddQueueResidencySet(id<MTLResidencySet> set);
+  void RemoveQueueResidencySet(id<MTLResidencySet> set);
 
   [[nodiscard]] id<MTL4CommandBuffer> ActiveCommandBuffer() const noexcept;
   [[nodiscard]] id<MTL4CommandAllocator> ActiveAllocator() const noexcept;

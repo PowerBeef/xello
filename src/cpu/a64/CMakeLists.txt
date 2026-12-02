@@ -23,7 +23,13 @@ xello_add_library(xello-cpu-a64
     ${PROJECT_SOURCE_DIR}/include/xello/cpu/a64/a64_cpu_features.h
     ${PROJECT_SOURCE_DIR}/include/xello/cpu/a64/a64_emitter.h
     ${PROJECT_SOURCE_DIR}/include/xello/cpu/a64/a64_exception_handler.h
+    ${PROJECT_SOURCE_DIR}/include/xello/cpu/a64/a64_hir_lowerer.h
     ${PROJECT_SOURCE_DIR}/include/xello/cpu/a64/a64_reservation.h
+    ${PROJECT_SOURCE_DIR}/include/xello/cpu/a64/detail/a64_lowerer_alu.h
+    ${PROJECT_SOURCE_DIR}/include/xello/cpu/a64/detail/a64_lowerer_ctrl.h
+    ${PROJECT_SOURCE_DIR}/include/xello/cpu/a64/detail/a64_lowerer_fpu.h
+    ${PROJECT_SOURCE_DIR}/include/xello/cpu/a64/detail/a64_lowerer_mem.h
+    ${PROJECT_SOURCE_DIR}/include/xello/cpu/a64/detail/a64_lowerer_vec.h
     ${PROJECT_SOURCE_DIR}/include/xello/cpu/a64/jit_code_writer.h
     ${PROJECT_SOURCE_DIR}/include/xello/cpu/a64/jit_symbol_table.h
     ${PROJECT_SOURCE_DIR}/include/xello/cpu/a64/module_info.h

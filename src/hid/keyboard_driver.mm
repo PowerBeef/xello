@@ -74,29 +74,6 @@ constexpr float inv_sqrt2 = 0.7071067811865475f;
   return mac_vk_unbound;
 }
 
-void EmitButtonKeystrokeDiff(std::uint16_t prev_buttons, std::uint16_t new_buttons,
-                             const KeystrokeEmitCallback& cb) {
-  if (!cb || prev_buttons == new_buttons) {
-    return;
-  }
-  const auto changed = static_cast<std::uint16_t>(prev_buttons ^ new_buttons);
-  for (std::uint32_t bit = 0U; bit < 16U; ++bit) {
-    const auto mask = static_cast<std::uint16_t>(1U << bit);
-    if ((changed & mask) == 0U) {
-      continue;
-    }
-    const std::uint16_t vk = XInputButtonBitToVirtualKey(mask);
-    if (vk == 0U) {
-      continue;
-    }
-    XInputKeystroke ks{};
-    ks.virtual_key = vk;
-    ks.flags = ((new_buttons & mask) != 0U) ? xinput_keystroke_keydown : xinput_keystroke_keyup;
-    ks.user_index = 0U;
-    cb(ks);
-  }
-}
-
 }  // namespace
 
 struct KeyboardDriver::Impl : public std::enable_shared_from_this<KeyboardDriver::Impl> {
@@ -104,7 +81,6 @@ struct KeyboardDriver::Impl : public std::enable_shared_from_this<KeyboardDriver
   std::atomic<bool> initialized{false};
   std::atomic<bool> enabled{true};
   std::atomic<bool> last_guide_pressed{false};
-  std::atomic<std::uint16_t> last_buttons{0U};
 
   // Lock-free 256-bit pressed-key bitset covering macOS virtual keycodes 0..255.
   std::array<std::atomic<std::uint64_t>, 4U> key_bits{};
@@ -112,6 +88,7 @@ struct KeyboardDriver::Impl : public std::enable_shared_from_this<KeyboardDriver
 
   mutable std::mutex mutex;
   KeyboardDriverConfig config{};
+  KeystrokeSynthesizer keystroke_synth{};
   GuideButtonCallback guide_callback;
   KeystrokeEmitCallback keystroke_callback;
 
@@ -256,10 +233,15 @@ struct KeyboardDriver::Impl : public std::enable_shared_from_this<KeyboardDriver
 
     const bool is_enabled = enabled.load(std::memory_order_acquire);
     const RawGamepadSample raw = BuildSampleLocked(bindings_copy);
-    // Keyboard stick inputs are exact digital unit vectors; bypass analog drift deadzone when
-    // mapping keyboard axes while preserving configured trigger & guide policies.
+    // Keyboard stick inputs are exact digital unit vectors; bypass analog drift deadzone and
+    // analog response curves while preserving configured trigger & guide policies.
     GamepadMappingConfig kb_mapping = mapping_copy;
     kb_mapping.deadzone_mode = DeadzoneMode::kNone;
+    kb_mapping.left_response_exponent = default_response_exponent;
+    kb_mapping.right_response_exponent = default_response_exponent;
+    kb_mapping.left_outer_deadzone = 0;
+    kb_mapping.right_outer_deadzone = 0;
+    kb_mapping.trigger_response_exponent = default_response_exponent;
     const XInputGamepad gamepad =
         is_enabled ? ConvertRawSampleToXInputGamepad(raw, kb_mapping) : XInputGamepad{};
     const std::uint64_t now_ns = xello::base::QueryHostUptimeNs();
@@ -267,10 +249,22 @@ struct KeyboardDriver::Impl : public std::enable_shared_from_this<KeyboardDriver
     (void)atomic_slot.Publish(gamepad, is_enabled, is_enabled && raw.guide_pressed,
                               ControllerKind::kKeyboard, now_ns);
 
-    const std::uint16_t prev_buttons =
-        last_buttons.exchange(gamepad.buttons, std::memory_order_acq_rel);
+    std::array<XInputKeystroke, 24U> emitted{};
+    std::size_t emitted_count = 0U;
+    {
+      std::scoped_lock lock(mutex);
+      if (is_enabled) {
+        emitted_count = keystroke_synth.ProcessGamepadState(
+            0U, gamepad, kb_mapping.trigger_threshold, now_ns, emitted.data(), emitted.size(),
+            /*include_triggers_and_sticks=*/false);
+      } else {
+        keystroke_synth.Reset();
+      }
+    }
     if (is_enabled && ks_cb) {
-      EmitButtonKeystrokeDiff(prev_buttons, gamepad.buttons, ks_cb);
+      for (std::size_t i = 0U; i < emitted_count; ++i) {
+        ks_cb(emitted[i]);
+      }
     }
 
     const bool guide_now = is_enabled && raw.guide_pressed;
@@ -531,7 +525,10 @@ void KeyboardDriver::Shutdown() {
     word.store(0U, std::memory_order_release);
   }
   impl_->last_guide_pressed.store(false, std::memory_order_release);
-  impl_->last_buttons.store(0U, std::memory_order_release);
+  {
+    std::scoped_lock lock(impl_->mutex);
+    impl_->keystroke_synth.Reset();
+  }
   impl_->atomic_slot.Reset();
 }
 
@@ -646,6 +643,24 @@ void KeyboardDriver::SetGuideButtonCallback(GuideButtonCallback callback) {
 void KeyboardDriver::SetKeystrokeCallback(KeystrokeEmitCallback callback) {
   std::scoped_lock lock(impl_->mutex);
   impl_->keystroke_callback = std::move(callback);
+}
+
+void KeyboardDriver::SetKeystrokeRepeatConfig(const KeystrokeRepeatConfig& config) {
+  std::scoped_lock lock(impl_->mutex);
+  impl_->keystroke_synth.SetRepeatConfig(config);
+}
+
+KeystrokeRepeatConfig KeyboardDriver::GetKeystrokeRepeatConfig() const {
+  std::scoped_lock lock(impl_->mutex);
+  return impl_->keystroke_synth.repeat_config();
+}
+
+bool KeyboardDriver::PollRepeatKeystroke(std::uint64_t now_ns, XInputKeystroke* out_keystroke) {
+  if (out_keystroke == nullptr || !impl_->enabled.load(std::memory_order_acquire)) {
+    return false;
+  }
+  std::scoped_lock lock(impl_->mutex);
+  return impl_->keystroke_synth.PollRepeat(0U, now_ns, out_keystroke);
 }
 
 RawGamepadSample KeyboardDriver::SampleCurrentState() const noexcept {

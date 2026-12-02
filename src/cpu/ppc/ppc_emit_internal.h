@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -69,6 +70,14 @@ class PpcEmitContext {
 
   [[nodiscard]] hir::HIRLabel* LocalUnwindDispatchLabel() const noexcept {
     return local_unwind_dispatch_label_;
+  }
+
+  // Emits at most one kLocalUnwindTarget per guest PC (prevents duplicate label redefinition when
+  // a post-`bl` next_pc coincides with a CFG basic-block start or .pdata extra unwind target).
+  void EmitLocalUnwindTarget(std::uint32_t guest_pc) {
+    if (emitted_unwind_target_pcs_.insert(guest_pc).second) {
+      builder_.LocalUnwindTarget(guest_pc);
+    }
   }
 
   // ---- Typed context register accessors ----
@@ -311,6 +320,7 @@ class PpcEmitContext {
   hir::HIRLabel* unwind_pop_label_ = nullptr;
   hir::HIRLabel* clear_and_ret_label_ = nullptr;
   hir::HIRLabel* local_unwind_dispatch_label_ = nullptr;
+  std::unordered_set<std::uint32_t> emitted_unwind_target_pcs_;
 };
 
 // Modular instruction emitter entry points (return true if `instr` was emitted).

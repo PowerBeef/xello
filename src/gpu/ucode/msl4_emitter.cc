@@ -272,7 +272,8 @@ void EmitEdramBlendHelpers(std::ostringstream& out, bool uses_7e3, bool uses_pwl
 
   if (uses_prog_blend_read) {
     out << "// Apple Silicon Tile Memory Programmable Blending (Xenos RB_BLENDCONTROL).\n";
-    out << "inline float4 xenos_blend_factor(uint factor, float4 src, float4 dst, float4 bc) {\n";
+    out << "inline float4 xenos_blend_factor(uint factor, float4 src, float4 src1, float4 dst,\n";
+    out << "                                 float4 bc) {\n";
     out << "  switch (factor & 0x1Fu) {\n";
     out << "    case 0u:  return float4(0.0f);\n";
     out << "    case 1u:  return float4(1.0f);\n";
@@ -289,6 +290,10 @@ void EmitEdramBlendHelpers(std::ostringstream& out, bool uses_7e3, bool uses_pwl
     out << "    case 14u: return float4(bc.a);\n";
     out << "    case 15u: return float4(1.0f - bc.a);\n";
     out << "    case 16u: return float4(float3(min(src.a, 1.0f - dst.a)), 1.0f);\n";
+    out << "    case 17u: return src1;\n";
+    out << "    case 18u: return float4(1.0f) - src1;\n";
+    out << "    case 19u: return float4(src1.a);\n";
+    out << "    case 20u: return float4(1.0f - src1.a);\n";
     out << "    default:  return float4(1.0f);\n";
     out << "  }\n";
     out << "}\n\n";
@@ -313,23 +318,20 @@ void EmitEdramBlendHelpers(std::ostringstream& out, bool uses_7e3, bool uses_pwl
     out << "  }\n";
     out << "}\n\n";
 
-    out << "inline float4 xenos_programmable_blend(float4 src, float4 dst, uint ctrl,\n";
-    out << "                                       uint blend_const_rgba8) {\n";
+    out << "inline float4 xenos_programmable_blend(float4 src, float4 src1, float4 dst, uint "
+           "ctrl,\n";
+    out << "                                       float4 bc) {\n";
     out << "  if ((ctrl & 0x8000u) == 0u) { return src; }\n";
-    out << "  float4 bc = float4(float(blend_const_rgba8 & 0xFFu),\n";
-    out << "                     float((blend_const_rgba8 >> 8u) & 0xFFu),\n";
-    out << "                     float((blend_const_rgba8 >> 16u) & 0xFFu),\n";
-    out << "                     float(blend_const_rgba8 >> 24u)) * (1.0f / 255.0f);\n";
-    out << "  float3 sf_rgb = xenos_blend_factor(ctrl & 0x1Fu, src, dst, bc).rgb;\n";
-    out << "  float3 df_rgb = xenos_blend_factor((ctrl >> 8u) & 0x1Fu, src, dst, bc).rgb;\n";
+    out << "  float3 sf_rgb = xenos_blend_factor(ctrl & 0x1Fu, src, src1, dst, bc).rgb;\n";
+    out << "  float3 df_rgb = xenos_blend_factor((ctrl >> 8u) & 0x1Fu, src, src1, dst, bc).rgb;\n";
     out << "  uint rgb_op = (ctrl >> 5u) & 7u;\n";
     out << "  float3 out_rgb = (rgb_op == 2u || rgb_op == 3u)\n";
     out << "      ? xenos_blend_op3(rgb_op, src.rgb, dst.rgb)\n";
     out << "      : xenos_blend_op3(rgb_op, xenos_mul(float4(src.rgb, 0.0f), float4(sf_rgb, "
            "0.0f)).rgb,\n";
     out << "                        xenos_mul(float4(dst.rgb, 0.0f), float4(df_rgb, 0.0f)).rgb);\n";
-    out << "  float sf_a = xenos_blend_factor((ctrl >> 16u) & 0x1Fu, src, dst, bc).a;\n";
-    out << "  float df_a = xenos_blend_factor((ctrl >> 24u) & 0x1Fu, src, dst, bc).a;\n";
+    out << "  float sf_a = xenos_blend_factor((ctrl >> 16u) & 0x1Fu, src, src1, dst, bc).a;\n";
+    out << "  float df_a = xenos_blend_factor((ctrl >> 24u) & 0x1Fu, src, src1, dst, bc).a;\n";
     out << "  uint a_op = (ctrl >> 21u) & 7u;\n";
     out << "  float out_a = (a_op == 2u || a_op == 3u)\n";
     out << "      ? xenos_blend_op1(a_op, src.a, dst.a)\n";
@@ -678,15 +680,16 @@ void EmitRovEdramHelpers(std::ostringstream& out) {
   out << "  uint color_formats[4];\n";
   out << "  uint color_write_masks[4];\n";
   out << "  uint blend_controls[4];\n";
-  out << "  uint blend_constant_rgba8;\n";
+  out << "  uint reserved_0;\n";
   out << "  uint flags;\n";
   out << "  uint stencil_ref_mask;\n";
   out << "  uint stencil_ref_mask_bf;\n";
   out << "  uint depth_bounds_lo16;\n";
   out << "  float poly_offset_scale;\n";
   out << "  float poly_offset_offset;\n";
+  out << "  float4 blend_constant;\n";
   out << "};\n";
-  out << "static_assert(sizeof(XelloRovOmParams) == 112u, \"XelloRovOmParams size\");\n\n";
+  out << "static_assert(sizeof(XelloRovOmParams) == 128u, \"XelloRovOmParams size\");\n\n";
 
   out << "struct XelloRovPixelOut {\n";
   out << "  float4 color0;\n";
@@ -1103,9 +1106,9 @@ void EmitRovEdramHelpers(std::ostringstream& out) {
   out << "          ((rov_params.blend_controls[rt] & 0x8000u) != 0u) || (wmask != 0xFu);\n";
   out << "      float4 dst_c = need_dst_read ? xenos_rov_read_color(edram_rov_buffer, cw, fmt)\n";
   out << "                                   : float4(0.0f);\n";
-  out << "      float4 blended = xenos_programmable_blend(rt_colors[rt], dst_c,\n";
+  out << "      float4 blended = xenos_programmable_blend(rt_colors[rt], rt_colors[1], dst_c,\n";
   out << "                                                rov_params.blend_controls[rt],\n";
-  out << "                                                rov_params.blend_constant_rgba8);\n";
+  out << "                                                rov_params.blend_constant);\n";
   out << "      float4 final_c = float4((wmask & 1u) != 0u ? blended.r : dst_c.r,\n";
   out << "                              (wmask & 2u) != 0u ? blended.g : dst_c.g,\n";
   out << "                              (wmask & 4u) != 0u ? blended.b : dst_c.b,\n";
@@ -1161,7 +1164,9 @@ void EmitCommonPreamble(std::ostringstream& out, bool needs_vfetch_helpers, bool
   out << "  uint texture_pwl_gamma_mask;\n";
   out << "  uint rt_color_exp_bias_packed;\n";
   out << "  uint padding_2;\n";
-  out << "};\n\n";
+  out << "  float4 blend_constant;\n";
+  out << "};\n";
+  out << "static_assert(sizeof(XelloSystemConstants) == 384u, \"XelloSystemConstants size\");\n\n";
 
   // Canonical [[buffer(2)]] XelloFetchConstants.
   out << "struct XelloFetchConstants {\n";
@@ -1585,6 +1590,8 @@ struct EmitterContext {
   bool void_vs_mode = false;
   bool mesh_vs_mode = false;
   bool emit_alpha_test = false;
+  bool dual_source_hw = false;
+  bool dual_source_prog = false;
   bool has_color0 = true;
   std::uint8_t active_color_mask = 0x1U;
   bool uses_vfetch = false;
@@ -1647,6 +1654,9 @@ std::string FormatSubroutineParams(const EmitterContext& ctx) {
           ",\n    thread bool& memexport_killed, thread XelloPsMemExportQueue& memexport_ps_q";
     }
   }
+  if (ctx.dual_source_prog) {
+    params += ",\n    thread float4& dual_src1";
+  }
   for (const auto& tb : meta.texture_bindings) {
     params += std::format(",\n    {} tex_{}", TextureTypeMsl(tb.dimension), tb.fetch_slot);
   }
@@ -1675,6 +1685,9 @@ std::string FormatSubroutineCallArgs(const EmitterContext& ctx) {
     if (ctx.ps_memexport_guard) {
       args += ", memexport_killed, memexport_ps_q";
     }
+  }
+  if (ctx.dual_source_prog) {
+    args += ", dual_src1";
   }
   for (const auto& tb : meta.texture_bindings) {
     args += std::format(", tex_{}", tb.fetch_slot);
@@ -2675,14 +2688,15 @@ void EmitShaderEpilogue(const EmitterContext& ctx, std::ostringstream& out, std:
         continue;
       }
       const bool read_dst = (ctx.prog_blend_read_mask & (1U << i)) != 0U;
+      const char* src1_expr = (i == 0U && ctx.dual_source_prog) ? "dual_src1" : "float4(0.0f)";
       if (mode == EdramBlendMode::k7e3ClampQuantize) {
         if (read_dst) {
           out << pad
               << std::format(
                      "out.color{0} = xenos_quantize_7e3(xenos_programmable_blend("
-                     "xenos_quantize_7e3(out.color{0}), xenos_quantize_7e3(dst_color{0}), "
-                     "sys.edram_format_flags, sys.padding_0));\n",
-                     i);
+                     "xenos_quantize_7e3(out.color{0}), {1}, xenos_quantize_7e3(dst_color{0}), "
+                     "sys.edram_format_flags, sys.blend_constant));\n",
+                     i, src1_expr);
         } else {
           out << pad << std::format("out.color{0} = xenos_quantize_7e3(out.color{0});\n", i);
         }
@@ -2691,9 +2705,9 @@ void EmitShaderEpilogue(const EmitterContext& ctx, std::ostringstream& out, std:
           out << pad
               << std::format(
                      "out.color{0} = xenos_pwl_encode(xenos_programmable_blend("
-                     "saturate(out.color{0}), xenos_pwl_decode(dst_color{0}), "
-                     "sys.edram_format_flags, sys.padding_0));\n",
-                     i);
+                     "saturate(out.color{0}), {1}, xenos_pwl_decode(dst_color{0}), "
+                     "sys.edram_format_flags, sys.blend_constant));\n",
+                     i, src1_expr);
         } else {
           out << pad << std::format("out.color{0} = xenos_pwl_encode(out.color{0});\n", i);
         }
@@ -2702,9 +2716,10 @@ void EmitShaderEpilogue(const EmitterContext& ctx, std::ostringstream& out, std:
           out << pad
               << std::format(
                      "out.color{0} = xenos_clamp_16expand(xenos_programmable_blend("
-                     "xenos_clamp_16expand(out.color{0}), xenos_clamp_16expand(dst_color{0}), "
-                     "sys.edram_format_flags, sys.padding_0));\n",
-                     i);
+                     "xenos_clamp_16expand(out.color{0}), {1}, "
+                     "xenos_clamp_16expand(dst_color{0}), "
+                     "sys.edram_format_flags, sys.blend_constant));\n",
+                     i, src1_expr);
         } else {
           out << pad << std::format("out.color{0} = xenos_clamp_16expand(out.color{0});\n", i);
         }
@@ -2902,15 +2917,31 @@ void EmitBlock(const ShaderBlock& block, EmitterContext& ctx, std::ostringstream
             break;
           case IrExportTarget::kColor:
             if (ctx.module.shader_type == ShaderType::kPixel) {
-              const std::string dst = std::format("out.color{}", ex.target_index);
-              if (scalar_src) {
-                EmitMaskedAssignScalar(dst, src, ex.write_mask, out, inner);
-              } else {
-                EmitMaskedAssignVector(dst, src, ex.write_mask, out, inner);
+              std::string dst;
+              if (ctx.dual_source_prog) {
+                if (ex.target_index == 0U) {
+                  dst = "out.color0";
+                } else if (ex.target_index == 1U) {
+                  dst = "dual_src1";
+                }
+              } else if (ctx.dual_source_hw) {
+                if (ex.target_index <= 1U) {
+                  dst = std::format("out.color{}", ex.target_index);
+                }
+              } else if (ctx.rov_mode ||
+                         ((ctx.active_color_mask & (1U << ex.target_index)) != 0U)) {
+                dst = std::format("out.color{}", ex.target_index);
               }
-              if (ctx.rov_mode && ex.target_index < max_color_targets) {
-                out << ip
-                    << std::format("out.color_written_mask |= {}u;\n", (1U << ex.target_index));
+              if (!dst.empty()) {
+                if (scalar_src) {
+                  EmitMaskedAssignScalar(dst, src, ex.write_mask, out, inner);
+                } else {
+                  EmitMaskedAssignVector(dst, src, ex.write_mask, out, inner);
+                }
+                if (ctx.rov_mode && ex.target_index < max_color_targets) {
+                  out << ip
+                      << std::format("out.color_written_mask |= {}u;\n", (1U << ex.target_index));
+                }
               }
             }
             break;
@@ -3351,12 +3382,13 @@ void EmitMeshCallableHelpers(std::ostringstream& out, bool emit_ucp) {
   out << "    return xenos_mesh_swap_u32(src[word_idx], mp.index_endian);\n";
   out << "  }\n";
   out << "  const uint raw_off = mp.index_base_bytes + elem_idx * 2u;\n";
-  out << "  const uint byte_off = use_imm ? raw_off : (raw_off & 0x1FFFFFFFu);\n";
+  out << "  const uint masked_off = use_imm ? raw_off : (raw_off & 0x1FFFFFFFu);\n";
+  out << "  const uint e = mp.index_endian & 3u;\n";
+  out << "  const uint byte_off = (e == 2u || e == 3u) ? (masked_off ^ 2u) : masked_off;\n";
   out << "  const uint word_idx = use_imm ? (byte_off >> 2u) : ((byte_off >> 2u) & 0x07FFFFFFu);\n";
   out << "  const uint raw_word = src[word_idx];\n";
   out << "  const uint shift = ((byte_off & 2u) != 0u) ? 16u : 0u;\n";
   out << "  const uint v16 = (raw_word >> shift) & 0xFFFFu;\n";
-  out << "  const uint e = mp.index_endian & 3u;\n";
   out << "  if (e == 1u || e == 2u) {\n";
   out << "    return ((v16 >> 8u) | ((v16 & 0xFFu) << 8u)) & 0xFFFFu;\n";
   out << "  }\n";
@@ -3369,8 +3401,9 @@ void EmitMeshCallableHelpers(std::ostringstream& out, bool emit_ucp) {
   out << "}\n\n";
 
   // Returns 0 for diagonal (v1,v2) [v3=v1+v2-v0], 1 for (v0,v2) [v3=v0+v2-v1],
-  // 2 for (v0,v1) [v3=v0+v1-v2]. Matches Xenos D3DPT_RECTLIST right-angle corner rules.
-  out << "inline uint xenos_mesh_resolve_rect_diag(float4 c0, float4 c1, float4 c2) {\n";
+  // 2 for (v0,v1) [v3=v0+v1-v2]. Matches authentic Xenos VGT D3DPT_RECTLIST rules.
+  out << "inline uint xenos_mesh_resolve_rect_diag(float4 c0, float4 c1, float4 c2,\n";
+  out << "                                         float2 viewport_scale) {\n";
   out << "  const float2 p0 = xenos_mesh_clip_to_ndc2(c0);\n";
   out << "  const float2 p1 = xenos_mesh_clip_to_ndc2(c1);\n";
   out << "  const float2 p2 = xenos_mesh_clip_to_ndc2(c2);\n";
@@ -3387,26 +3420,63 @@ void EmitMeshCallableHelpers(std::ostringstream& out, bool emit_ucp) {
   out << "      (fabs(p0.y - p2.y) <= kEps && fabs(p1.x - p2.x) <= kEps)) {\n";
   out << "    return 2u;\n";
   out << "  }\n";
-  out << "  const float2 e12 = p2 - p1;\n";
-  out << "  const float2 e02 = p2 - p0;\n";
-  out << "  const float2 e01 = p1 - p0;\n";
-  out << "  const float d12 = dot(e12, e12);\n";
-  out << "  const float d02 = dot(e02, e02);\n";
-  out << "  const float d01 = dot(e01, e01);\n";
-  out << "  if (d12 >= d02 && d12 >= d01) {\n";
-  out << "    return 0u;\n";
+  out << "  const float max_w = max(1.0f, max(fabs(c0.w), max(fabs(c1.w), fabs(c2.w))));\n";
+  out << "  const bool w_agrees =\n";
+  out << "      (fabs(c0.w - c1.w) <= 1e-4f * max_w) && (fabs(c0.w - c2.w) <= 1e-4f * max_w);\n";
+  out << "  if (w_agrees) {\n";
+  out << "    const float2 s0 = p0 * viewport_scale;\n";
+  out << "    const float2 s1 = p1 * viewport_scale;\n";
+  out << "    const float2 s2 = p2 * viewport_scale;\n";
+  out << "    const float2 e01 = s1 - s0;\n";
+  out << "    const float2 e02 = s2 - s0;\n";
+  out << "    const float2 e12 = s2 - s1;\n";
+  out << "    const float l01 = length(e01);\n";
+  out << "    const float l02 = length(e02);\n";
+  out << "    const float l12 = length(e12);\n";
+  out << "    if (l01 > 1e-6f && l02 > 1e-6f && l12 > 1e-6f) {\n";
+  out << "      const float cos0 = fabs(dot(e01, e02)) / (l01 * l02);\n";
+  out << "      const float cos1 = fabs(dot(-e01, e12)) / (l01 * l12);\n";
+  out << "      const float cos2 = fabs(dot(-e02, -e12)) / (l02 * l12);\n";
+  out << "      constexpr float kOrthoTol = 1e-3f;\n";
+  out << "      if (cos0 <= kOrthoTol && cos0 + kOrthoTol < min(cos1, cos2)) {\n";
+  out << "        return 0u;\n";
+  out << "      }\n";
+  out << "      if (cos1 <= kOrthoTol && cos1 + kOrthoTol < min(cos0, cos2)) {\n";
+  out << "        return 1u;\n";
+  out << "      }\n";
+  out << "      if (cos2 <= kOrthoTol && cos2 + kOrthoTol < min(cos0, cos1)) {\n";
+  out << "        return 2u;\n";
+  out << "      }\n";
+  out << "    }\n";
   out << "  }\n";
-  out << "  if (d02 >= d01) {\n";
-  out << "    return 1u;\n";
+  out << "  if (c0.w > 1e-6f && c1.w > 1e-6f && c2.w > 1e-6f) {\n";
+  out << "    if ((c1.w + c2.w - c0.w) > 1e-6f) {\n";
+  out << "      return 0u;\n";
+  out << "    }\n";
+  out << "    if ((c0.w + c2.w - c1.w) > 1e-6f) {\n";
+  out << "      return 1u;\n";
+  out << "    }\n";
+  out << "    if ((c0.w + c1.w - c2.w) > 1e-6f) {\n";
+  out << "      return 2u;\n";
+  out << "    }\n";
   out << "  }\n";
-  out << "  return 2u;\n";
+  out << "  return 0u;\n";
   out << "}\n\n";
 
   out << "inline XelloVsEvalOut xenos_mesh_extrapolate_vertex(XelloVsEvalOut a,\n";
   out << "                                                    XelloVsEvalOut b,\n";
   out << "                                                    XelloVsEvalOut c) {\n";
   out << "  XelloVsEvalOut v;\n";
-  out << "  v.position = (a.position + b.position) - c.position;\n";
+  out << "  float4 pos = (a.position + b.position) - c.position;\n";
+  out << "  if (a.position.w > 1e-6f && b.position.w > 1e-6f && c.position.w > 1e-6f &&\n";
+  out << "      pos.w <= 1e-6f) {\n";
+  out << "    const float safe_w = min(a.position.w, b.position.w);\n";
+  out << "    const float3 ndc3 = (a.position.xyz / a.position.w) +\n";
+  out << "                        (b.position.xyz / b.position.w) -\n";
+  out << "                        (c.position.xyz / c.position.w);\n";
+  out << "    pos = float4(ndc3 * safe_w, safe_w);\n";
+  out << "  }\n";
+  out << "  v.position = pos;\n";
   out << "  v.point_size = (a.point_size + b.point_size) - c.point_size;\n";
   for (std::uint32_t i = 0U; i < max_interpolators; ++i) {
     out << std::format("  v.interp{0} = (a.interp{0} + b.interp{0}) - c.interp{0};\n", i);
@@ -3435,8 +3505,8 @@ void EmitMeshCallableHelpers(std::ostringstream& out, bool emit_ucp) {
   out << "}\n\n";
 }
 
-void EmitStageStructs(const ShaderModule& module, const EmitOptions& options,
-                      std::ostringstream& out) {
+void EmitStageStructs(const ShaderModule& module, const EmitOptions& options, bool dual_source_hw,
+                      bool dual_source_prog, std::ostringstream& out) {
   const auto& meta = module.metadata;
   const bool domain_mode =
       options.tessellation_domain_mode && module.shader_type == ShaderType::kVertex;
@@ -3542,10 +3612,18 @@ void EmitStageStructs(const ShaderModule& module, const EmitOptions& options,
 
   if (module.shader_type == ShaderType::kPixel && !rov_mode) {
     out << "struct PixelOut {\n";
-    const std::uint8_t color_mask = (meta.color_target_mask != 0U) ? meta.color_target_mask : 0x1U;
-    for (std::uint32_t i = 0U; i < max_color_targets; ++i) {
-      if ((color_mask & (1U << i)) != 0U) {
-        out << std::format("  float4 color{0} [[color({0})]];\n", i);
+    if (dual_source_hw) {
+      out << "  float4 color0 [[color(0), index(0)]];\n";
+      out << "  float4 color1 [[color(0), index(1)]];\n";
+    } else if (dual_source_prog) {
+      out << "  float4 color0 [[color(0)]];\n";
+    } else {
+      const std::uint8_t color_mask =
+          (meta.color_target_mask != 0U) ? meta.color_target_mask : 0x1U;
+      for (std::uint32_t i = 0U; i < max_color_targets; ++i) {
+        if ((color_mask & (1U << i)) != 0U) {
+          out << std::format("  float4 color{0} [[color({0})]];\n", i);
+        }
       }
     }
     if (meta.writes_depth) {
@@ -3643,9 +3721,14 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
     gpr_needed =
         std::max<std::uint32_t>(gpr_needed, static_cast<std::uint32_t>(options.param_gen_pos) + 1U);
   }
+  const bool dual_source_rt0_req =
+      options.dual_source_blend_rt0 && module.shader_type == ShaderType::kPixel && !rov_mode;
   const std::uint8_t active_color_mask =
       (module.shader_type == ShaderType::kPixel)
-          ? ((meta.color_target_mask != 0U) ? meta.color_target_mask : 0x1U)
+          ? (dual_source_rt0_req
+                 ? static_cast<std::uint8_t>(0x1U)
+                 : ((meta.color_target_mask != 0U) ? meta.color_target_mask
+                                                   : static_cast<std::uint8_t>(0x1U)))
           : 0U;
 
   EmitterContext ctx{
@@ -3660,6 +3743,8 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
       .void_vs_mode = void_vs_mode,
       .mesh_vs_mode = mesh_vs_mode,
       .emit_alpha_test = tier_a_alpha_test,
+      .dual_source_hw = false,
+      .dual_source_prog = false,
       .has_color0 = (active_color_mask & 0x1U) != 0U,
       .active_color_mask = active_color_mask,
       .uses_tex_state = false,
@@ -3743,6 +3828,8 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
   }
   ctx.active_rt_blend_modes = active_rt_blend_modes;
   ctx.prog_blend_read_mask = prog_blend_read_mask;
+  ctx.dual_source_hw = dual_source_rt0_req && ((prog_blend_read_mask & 0x1U) == 0U);
+  ctx.dual_source_prog = dual_source_rt0_req && ((prog_blend_read_mask & 0x1U) != 0U);
   result.programmable_blend_rt_mask = prog_blend_read_mask;
 
   bool uses_cube_alu = false;
@@ -3817,7 +3904,7 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
   if (rov_mode) {
     EmitRovEdramHelpers(out);
   }
-  EmitStageStructs(module, options, out);
+  EmitStageStructs(module, options, ctx.dual_source_hw, ctx.dual_source_prog, out);
 
   // Forward-declare and emit subroutines (called via kCondCall).
   if (!module.subroutines.empty()) {
@@ -3830,6 +3917,9 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
       out << std::format("static void {}(\n    {}) {{\n", sub.name, sub_params);
       out << "  (void)r; (void)pv; (void)ps; (void)a0; (void)aL; (void)p0; (void)out;\n";
       out << "  (void)sys; (void)float_consts; (void)fetch_consts; (void)guest_ram;\n";
+      if (ctx.dual_source_prog) {
+        out << "  (void)dual_src1;\n";
+      }
       if (ctx.uses_vfetch) {
         out << "  (void)vfetch_latched_vidx;\n";
       }
@@ -4094,6 +4184,10 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
       out << "  XelloRovPixelOut out = {};\n";
     } else {
       out << "  PixelOut out = {};\n";
+      if (ctx.dual_source_prog) {
+        out << "  float4 dual_src1 = float4(0.0f);\n";
+        out << "  (void)dual_src1;\n";
+      }
       if (meta.writes_depth) {
         out << "  out.depth = stage_in.position.z;\n";
       }
@@ -4190,7 +4284,8 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
     out << "  threadgroup_barrier(mem_flags::mem_threadgroup);\n";
     out << "  if (kind == 0u) {\n";
     out << "    const uint diag = xenos_mesh_resolve_rect_diag(\n";
-    out << "        tg_verts[0].position, tg_verts[1].position, tg_verts[2].position);\n";
+    out << "        tg_verts[0].position, tg_verts[1].position, tg_verts[2].position,\n";
+    out << "        max(mesh_params.viewport_size_px, float2(1.0f)));\n";
     out << "    XelloVsEvalOut ev;\n";
     out << "    if (lane < 3u) {\n";
     out << "      ev = tg_verts[lane];\n";

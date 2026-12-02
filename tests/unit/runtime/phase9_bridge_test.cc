@@ -15,6 +15,7 @@
 #include "xello/kernel/kernel_state.h"
 #include "xello/kernel/xam.h"
 #include "xello/kernel/xex_headers.h"
+#include "xello/net/network_system.h"
 #include "xello/runtime/emulator.h"
 #include "xello/runtime/playtest_harness.h"
 #include "xello/runtime/title_profile.h"
@@ -1880,4 +1881,147 @@ TEST_CASE(
     CHECK(xam->profile_manager().profile_root() == (cfg.content_root / "profiles"));
     emu.Shutdown();
   }
+}
+
+TEST_CASE(
+    "Sprint 8 S7-RT-01 & S7-NET-01: DerivePatchedModuleSha256 folds PatchUserOverrideStore & "
+    "dependent XEX modules, and live AOT / NetworkMode toggles execute safely",
+    "[runtime][bridge][sprint8]") {
+  ScopedTempDir tmp("s8_rt_net_bridge");
+  const fs::path patches_dir = tmp.path() / "patches";
+  const fs::path overrides_dir = tmp.path() / "patch_overrides";
+  const fs::path profiles_dir = tmp.path() / "profiles";
+  const fs::path aot_dir = tmp.path() / "aot_cache";
+  fs::create_directories(patches_dir);
+  fs::create_directories(overrides_dir);
+  fs::create_directories(profiles_dir);
+  fs::create_directories(aot_dir);
+
+  constexpr std::uint32_t k_tid = 0x584D0088U;
+  constexpr std::uint32_t k_dll_tid = 0x584D0089U;
+  const std::vector<std::byte> main_xex_bytes = BuildSyntheticPhase9Xex(true, k_tid);
+  const std::vector<std::byte> dll_a_bytes = BuildSyntheticPhase9Xex(false, k_dll_tid);
+  const std::vector<std::byte> dll_b_bytes = BuildSyntheticPhase9Xex(true, k_dll_tid);
+
+  // 1. Verify DerivePatchedModuleSha256 folds PatchUserOverrideStore & dependent XEX modules.
+  {
+    xello::memory::Memory mem_a;
+    xello::memory::Memory mem_b;
+    REQUIRE(mem_a.Initialize());
+    REQUIRE(mem_b.Initialize());
+
+    auto mod_main = std::make_unique<xello::kernel::XexModule>();
+    auto mod_dep_a = std::make_unique<xello::kernel::XexModule>();
+    auto mod_dep_b = std::make_unique<xello::kernel::XexModule>();
+    REQUIRE(mod_main->LoadFromBuffer("default.xex", main_xex_bytes, &mem_a).ok());
+    REQUIRE(mod_dep_a->LoadFromBuffer("dep_a.xex", dll_a_bytes, &mem_b).ok());
+    mem_b.Shutdown();
+    REQUIRE(mem_b.Initialize());
+    REQUIRE(mod_dep_b->LoadFromBuffer("dep_b.xex", dll_b_bytes, &mem_b).ok());
+
+    WriteTextFile(patches_dir / "584D0088.patch.toml", R"(
+title_name = "S7-RT-01 Override Key Test"
+title_id = "584D0088"
+
+[[patch]]
+name = "Optional Perf Patch"
+is_enabled = false
+
+[[patch.be32]]
+address = 0x82001000
+value = 0x60000000
+
+[[patch]]
+name = "Default Active Fix"
+is_enabled = true
+
+[[patch.be32]]
+address = 0x82001004
+value = 0x60000000
+)");
+
+    xello::runtime::Patcher patcher_default;
+    REQUIRE(patcher_default.LoadDirectoryWithOverrides(patches_dir, overrides_dir).ok);
+    const auto sha_default = xello::runtime::Emulator::DerivePatchedModuleSha256(
+        *mod_main, patcher_default, overrides_dir);
+
+    REQUIRE(xello::runtime::PatchUserOverrideStore::SetPatchEnabled(overrides_dir, k_tid,
+                                                                    "Optional Perf Patch", true));
+    const auto sha_override_on = xello::runtime::Emulator::DerivePatchedModuleSha256(
+        *mod_main, patcher_default, overrides_dir);
+    CHECK(sha_override_on != sha_default);
+
+    REQUIRE(xello::runtime::PatchUserOverrideStore::SetPatchEnabled(overrides_dir, k_tid,
+                                                                    "Default Active Fix", false));
+    const auto sha_override_off = xello::runtime::Emulator::DerivePatchedModuleSha256(
+        *mod_main, patcher_default, overrides_dir);
+    CHECK(sha_override_off != sha_override_on);
+    CHECK(sha_override_off != sha_default);
+
+    std::vector<std::unique_ptr<xello::kernel::XexModule>> mods_with_a;
+    mods_with_a.push_back(std::move(mod_main));
+    mods_with_a.push_back(std::move(mod_dep_a));
+    const auto sha_with_dep_a = xello::runtime::Emulator::DerivePatchedModuleSha256(
+        *mods_with_a[0], patcher_default, overrides_dir, mods_with_a);
+    CHECK(sha_with_dep_a != sha_override_off);
+
+    mods_with_a[1] = std::move(mod_dep_b);
+    const auto sha_with_dep_b = xello::runtime::Emulator::DerivePatchedModuleSha256(
+        *mods_with_a[0], patcher_default, overrides_dir, mods_with_a);
+    CHECK(sha_with_dep_b != sha_with_dep_a);
+
+    REQUIRE(xello::runtime::PatchUserOverrideStore::ResetOverrides(overrides_dir, k_tid));
+  }
+
+  // 2. Live AOT true -> false -> true toggle and NetworkMode toggle during active RUNNING session!
+  auto& cvars = xello::base::CVarRegistry::Instance();
+  xello::cpu::aot::RegisterAotCVars();
+  xello::net::RegisterNetworkCVars();
+  const std::string prev_aot_dir = cvars.Get<std::string>("cpu.aot_cache_dir").value_or("");
+  (void)cvars.Set<std::string>("cpu.aot_cache_dir", aot_dir.string(),
+                               xello::base::CVarSource::kRuntimeOverride);
+  (void)cvars.Set<bool>("net.bonjour_enabled", false, xello::base::CVarSource::kRuntimeOverride);
+
+  const fs::path loop_xex = tmp.path() / "loop_s8.xex";
+  WriteBinaryFile(loop_xex, main_xex_bytes);
+
+  XelloEngine* engine = xello_engine_create();
+  REQUIRE(engine != nullptr);
+  CHECK(xello_engine_set_network_mode(nullptr, XELLO_NETWORK_MODE_SYSTEM_LINK) != 0);
+  CHECK(xello_engine_get_network_mode(nullptr) == XELLO_NETWORK_MODE_OFFLINE);
+  CHECK(xello_engine_set_network_mode(engine, static_cast<XelloNetworkMode>(99)) != 0);
+
+  REQUIRE(xello_engine_set_patch_overrides_dir(engine, overrides_dir.c_str()) == 0);
+  REQUIRE(xello_engine_set_aot_cache_enabled_ex(engine, 1U, 0U) == 0);
+  REQUIRE(xello_engine_set_network_mode_ex(engine, XELLO_NETWORK_MODE_OFFLINE, 0U) == 0);
+  CHECK(xello_engine_get_network_mode(engine) == XELLO_NETWORK_MODE_OFFLINE);
+
+  REQUIRE(xello_engine_launch_title_async(engine, loop_xex.c_str(), profiles_dir.c_str(),
+                                          patches_dir.c_str()) == 0);
+  REQUIRE(WaitForState(engine, XELLO_SESSION_RUNNING, std::chrono::milliseconds(5000)));
+
+  REQUIRE(xello_engine_set_aot_cache_enabled_ex(engine, 0U, 1U) == 0);
+  CHECK(xello_engine_get_aot_cache_enabled(engine) == 0U);
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  CHECK(xello_engine_get_session_state(engine) == XELLO_SESSION_RUNNING);
+
+  REQUIRE(xello_engine_set_aot_cache_enabled_ex(engine, 1U, 1U) == 0);
+  CHECK(xello_engine_get_aot_cache_enabled(engine) == 1U);
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  CHECK(xello_engine_get_session_state(engine) == XELLO_SESSION_RUNNING);
+
+  REQUIRE(xello_engine_set_network_mode_ex(engine, XELLO_NETWORK_MODE_SYSTEM_LINK, 1U) == 0);
+  CHECK(xello_engine_get_network_mode(engine) == XELLO_NETWORK_MODE_SYSTEM_LINK);
+  REQUIRE(xello_engine_set_network_mode_ex(engine, XELLO_NETWORK_MODE_OFFLINE, 1U) == 0);
+  CHECK(xello_engine_get_network_mode(engine) == XELLO_NETWORK_MODE_OFFLINE);
+
+  REQUIRE(xello_engine_stop(engine) == 0);
+  CHECK(xello_engine_get_session_state(engine) == XELLO_SESSION_IDLE);
+  xello_engine_destroy(engine);
+
+  (void)cvars.Set<std::string>("cpu.aot_cache_dir", prev_aot_dir,
+                               xello::base::CVarSource::kRuntimeOverride);
+  (void)cvars.Set<bool>("net.bonjour_enabled", true, xello::base::CVarSource::kRuntimeOverride);
+  (void)cvars.Set<std::string>("net.mode", std::string("offline"),
+                               xello::base::CVarSource::kRuntimeOverride);
 }

@@ -162,6 +162,25 @@ nonisolated enum ReadbackMode: String, CaseIterable, Identifiable, Equatable, Se
   }
 }
 
+nonisolated enum NetworkModeOption: String, CaseIterable, Identifiable, Equatable, Sendable {
+  case offline = "offline"
+  case systemLink = "system_link"
+
+  var id: String { rawValue }
+
+  init(bridgeValue: XelloNetworkMode) {
+    self = (bridgeValue == XELLO_NETWORK_MODE_SYSTEM_LINK) ? .systemLink : .offline
+  }
+
+  var bridgeValue: XelloNetworkMode {
+    self == .systemLink ? XELLO_NETWORK_MODE_SYSTEM_LINK : XELLO_NETWORK_MODE_OFFLINE
+  }
+
+  var displayLabel: String {
+    self == .systemLink ? "System Link (LAN & Bonjour)" : "Offline (Deterministic Local)"
+  }
+}
+
 nonisolated enum LicenseMaskOption: UInt32, CaseIterable, Identifiable, Equatable, Sendable {
   case fullRetail = 0xFFFF_FFFF
   case trial = 0

@@ -20,6 +20,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -91,6 +92,14 @@ namespace {
       return MTLBlendFactorOneMinusBlendAlpha;
     case BlendFactor::kSrcAlphaSaturate:
       return MTLBlendFactorSourceAlphaSaturated;
+    case BlendFactor::kSrc1Color:
+      return MTLBlendFactorSource1Color;
+    case BlendFactor::kOneMinusSrc1Color:
+      return MTLBlendFactorOneMinusSource1Color;
+    case BlendFactor::kSrc1Alpha:
+      return MTLBlendFactorSource1Alpha;
+    case BlendFactor::kOneMinusSrc1Alpha:
+      return MTLBlendFactorOneMinusSource1Alpha;
   }
   return MTLBlendFactorOne;
 }
@@ -130,7 +139,92 @@ namespace {
 
 constexpr std::string_view k_shader_cache_enabled_cvar = "gpu.shader_cache_enabled";
 constexpr std::string_view k_shader_cache_dir_cvar = "gpu.shader_cache_dir";
+constexpr std::uint64_t k_default_compiler_threads = 2ULL;
+constexpr std::uint64_t k_min_compiler_threads = 1ULL;
+constexpr std::uint64_t k_max_compiler_threads = 8ULL;
 constexpr std::uint64_t k_min_shader_archive_bytes = 64U;
+
+struct CompilerConcurrencyGate {
+  std::mutex mutex;
+  std::condition_variable cv;
+  std::uint32_t active_workers = 0U;
+  std::atomic<std::uint32_t> peak_active_workers{0U};
+};
+
+class ScopedCompilerWorkerSlot {
+ public:
+  ScopedCompilerWorkerSlot(std::shared_ptr<CompilerConcurrencyGate> gate,
+                           const std::atomic<bool>& shutting_down)
+      : gate_(std::move(gate)) {
+    if (!gate_) {
+      acquired_ = !shutting_down.load(std::memory_order_acquire);
+      return;
+    }
+    std::unique_lock lock(gate_->mutex);
+    gate_->cv.wait(lock, [&]() noexcept {
+      return shutting_down.load(std::memory_order_acquire) ||
+             gate_->active_workers < GetConfiguredCompilerThreads();
+    });
+    if (!shutting_down.load(std::memory_order_acquire)) {
+      ++gate_->active_workers;
+      acquired_ = true;
+      std::uint32_t prev = gate_->peak_active_workers.load(std::memory_order_relaxed);
+      while (gate_->active_workers > prev &&
+             !gate_->peak_active_workers.compare_exchange_weak(prev, gate_->active_workers,
+                                                               std::memory_order_relaxed)) {
+      }
+    }
+  }
+
+  ~ScopedCompilerWorkerSlot() {
+    if (acquired_ && gate_) {
+      {
+        std::scoped_lock lock(gate_->mutex);
+        if (gate_->active_workers > 0U) {
+          --gate_->active_workers;
+        }
+      }
+      gate_->cv.notify_all();
+    }
+  }
+
+  ScopedCompilerWorkerSlot(const ScopedCompilerWorkerSlot&) = delete;
+  ScopedCompilerWorkerSlot& operator=(const ScopedCompilerWorkerSlot&) = delete;
+
+  [[nodiscard]] bool acquired() const noexcept { return acquired_; }
+
+ private:
+  std::shared_ptr<CompilerConcurrencyGate> gate_;
+  bool acquired_ = false;
+};
+
+std::mutex g_compiler_cvar_mutex;
+std::atomic<bool> g_compiler_cvar_callback_registered{false};
+std::atomic<std::uint32_t> g_cached_compiler_threads{
+    static_cast<std::uint32_t>(k_default_compiler_threads)};
+std::vector<std::weak_ptr<CompilerConcurrencyGate>> g_registered_compiler_gates;
+
+[[nodiscard]] constexpr std::uint32_t ClampCompilerThreads(std::uint64_t raw) noexcept {
+  return static_cast<std::uint32_t>(
+      std::clamp<std::uint64_t>(raw, k_min_compiler_threads, k_max_compiler_threads));
+}
+
+void NotifyAllCompilerGates() {
+  std::vector<std::shared_ptr<CompilerConcurrencyGate>> live_gates;
+  {
+    std::scoped_lock lock(g_compiler_cvar_mutex);
+    std::erase_if(g_registered_compiler_gates, [](const auto& wp) { return wp.expired(); });
+    live_gates.reserve(g_registered_compiler_gates.size());
+    for (const auto& wp : g_registered_compiler_gates) {
+      if (auto sp = wp.lock()) {
+        live_gates.push_back(std::move(sp));
+      }
+    }
+  }
+  for (const auto& gate : live_gates) {
+    gate->cv.notify_all();
+  }
+}
 
 [[nodiscard]] std::filesystem::path ResolveUserHomeDirectory() {
   if (const char* env_home = std::getenv("HOME"); env_home != nullptr && env_home[0] != '\0') {
@@ -209,6 +303,7 @@ constexpr std::uint64_t k_min_shader_archive_bytes = 64U;
       (key.emit_user_clip_planes ? (1ULL << 22U) : 0ULL) |
       (key.depth_only_pass ? (1ULL << 23U) : 0ULL) |
       (static_cast<std::uint64_t>(key.param_gen_enable ? key.param_gen_pos : 0U) << 24U) |
+      (key.dual_source_rt0 ? (1ULL << 30U) : 0ULL) |
       (key.alpha_test_enable ? (1ULL << 31U) : 0ULL) |
       (static_cast<std::uint64_t>(key.interpolator_flat_mask) << 32U) |
       (static_cast<std::uint64_t>(key.interpolator_centroid_mask) << 48U);
@@ -239,9 +334,9 @@ constexpr std::uint64_t k_min_shader_archive_bytes = 64U;
 }
 
 constexpr std::string_view k_archive_meta_magic = "XLM4META";
-// Bumped 1 -> 2 for Sprint #7 ROV OM/system-constant ABI (packed edram_pitch_tiles,
-// rt_color_exp_bias_packed, atomic rov_occlusion_counter [[buffer(6)]], texture exp_adjust).
-constexpr std::uint32_t k_archive_meta_schema = 2U;
+// Bumped 2 -> 3 for Sprint #8 FP32 HDR blend_constant ABI in XelloSystemConstants (384 B) and
+// XelloRovOmParams (128 B) + Tier-A Dual-Source SRC1 [[color(0), index(1)]] PS variants.
+constexpr std::uint32_t k_archive_meta_schema = 3U;
 constexpr std::size_t k_max_latency_samples = 256U;
 
 [[nodiscard]] std::string QueryMacOsBuildVersion() {
@@ -712,6 +807,7 @@ struct BasePipelineKey {
   bool emit_user_clip_planes = false;
   std::uint16_t interpolator_flat_mask = 0U;
   std::uint16_t interpolator_centroid_mask = 0U;
+  bool dual_source_rt0 = false;
   std::uint16_t packed_blend_modes = 0U;
   std::array<ColorRenderTargetFormat, 4U> color_formats{
       ColorRenderTargetFormat::k_8_8_8_8,
@@ -735,15 +831,16 @@ struct BasePipelineKeyHash {
                                  (static_cast<std::uint32_t>(k.color_formats[2]) << 25U) |
                                  (static_cast<std::uint32_t>(k.color_formats[3]) << 29U);
     h ^= std::hash<std::uint32_t>{}(packed) + 0x9E3779B97F4A7C15ULL + (h << 6U) + (h >> 2U);
-    h ^= (static_cast<std::size_t>(k.packed_blend_modes) | (k.rov_edram_mode ? (1ULL << 16U) : 0U) |
-          (k.alpha_to_coverage ? (1ULL << 17U) : 0U) | (k.param_gen_enable ? (1ULL << 18U) : 0U) |
-          (k.ps_point_sprite_coord_input ? (1ULL << 19U) : 0U) |
-          (k.emit_user_clip_planes ? (1ULL << 20U) : 0U) |
-          (k.depth_only_pass ? (1ULL << 21U) : 0U) | (k.alpha_test_enable ? (1ULL << 22U) : 0U) |
-          (static_cast<std::size_t>(k.param_gen_enable ? k.param_gen_pos : 0U) << 24U) |
-          (static_cast<std::size_t>(k.interpolator_flat_mask) << 32U) |
-          (static_cast<std::size_t>(k.interpolator_centroid_mask) << 48U)) *
-         0x9E3779B97F4A7C15ULL;
+    h ^=
+        (static_cast<std::size_t>(k.packed_blend_modes) | (k.rov_edram_mode ? (1ULL << 16U) : 0U) |
+         (k.alpha_to_coverage ? (1ULL << 17U) : 0U) | (k.param_gen_enable ? (1ULL << 18U) : 0U) |
+         (k.ps_point_sprite_coord_input ? (1ULL << 19U) : 0U) |
+         (k.emit_user_clip_planes ? (1ULL << 20U) : 0U) | (k.depth_only_pass ? (1ULL << 21U) : 0U) |
+         (k.alpha_test_enable ? (1ULL << 22U) : 0U) | (k.dual_source_rt0 ? (1ULL << 23U) : 0U) |
+         (static_cast<std::size_t>(k.param_gen_enable ? k.param_gen_pos : 0U) << 24U) |
+         (static_cast<std::size_t>(k.interpolator_flat_mask) << 32U) |
+         (static_cast<std::size_t>(k.interpolator_centroid_mask) << 48U)) *
+        0x9E3779B97F4A7C15ULL;
     return h;
   }
 };
@@ -760,6 +857,7 @@ struct RenderPipelineKeyHash {
          (k.emit_user_clip_planes ? (1ULL << 21U) : 0ULL) ^
          (k.depth_only_pass ? (1ULL << 22U) : 0ULL) ^ (k.alpha_test_enable ? (1ULL << 23U) : 0ULL) ^
          (static_cast<std::size_t>(k.param_gen_enable ? k.param_gen_pos : 0U) << 24U) ^
+         (k.dual_source_rt0 ? (1ULL << 31U) : 0ULL) ^
          (static_cast<std::size_t>(k.interpolator_flat_mask) << 32U) ^
          (static_cast<std::size_t>(k.interpolator_centroid_mask) << 48U);
     for (const auto& att : k.attachments) {
@@ -787,6 +885,7 @@ struct PsVariantKey {
   bool ps_point_sprite_coord_input = false;
   std::uint16_t interpolator_flat_mask = 0U;
   std::uint16_t interpolator_centroid_mask = 0U;
+  bool dual_source_rt0 = false;
 
   [[nodiscard]] constexpr bool operator==(const PsVariantKey&) const noexcept = default;
 };
@@ -797,6 +896,7 @@ struct PsVariantKeyHash {
         static_cast<std::uint64_t>(k.packed_blend_modes) |
         (k.param_gen_enable ? (1ULL << 16U) : 0ULL) |
         (k.ps_point_sprite_coord_input ? (1ULL << 17U) : 0ULL) |
+        (k.dual_source_rt0 ? (1ULL << 18U) : 0ULL) |
         (static_cast<std::uint64_t>(k.param_gen_enable ? k.param_gen_pos : 0U) << 24U) |
         (static_cast<std::uint64_t>(k.interpolator_flat_mask) << 32U) |
         (static_cast<std::uint64_t>(k.interpolator_centroid_mask) << 48U);
@@ -832,6 +932,7 @@ struct ShaderVariantKey {
   bool emit_user_clip_planes = false;
   std::uint16_t interpolator_flat_mask = 0U;
   std::uint16_t interpolator_centroid_mask = 0U;
+  bool dual_source_blend_rt0 = false;
 
   [[nodiscard]] bool operator==(const ShaderVariantKey&) const noexcept = default;
 };
@@ -861,6 +962,7 @@ struct ShaderVariantKey {
       .emit_user_clip_planes = opts.emit_user_clip_planes,
       .interpolator_flat_mask = opts.interpolator_flat_mask,
       .interpolator_centroid_mask = opts.interpolator_centroid_mask,
+      .dual_source_blend_rt0 = opts.dual_source_blend_rt0,
   };
 }
 
@@ -880,7 +982,7 @@ struct ShaderVariantKey {
          !opts.rasterization_disabled_memexport && !opts.emit_mesh_callable_vs &&
          !opts.param_gen_enable && !opts.ps_point_sprite_coord_input && opts.emit_alpha_test &&
          !opts.emit_user_clip_planes && opts.interpolator_flat_mask == 0U &&
-         opts.interpolator_centroid_mask == 0U;
+         opts.interpolator_centroid_mask == 0U && !opts.dual_source_blend_rt0;
 }
 
 struct ShaderVariantKeyHash {
@@ -906,6 +1008,7 @@ struct ShaderVariantKeyHash {
                                 (static_cast<std::uint64_t>(k.rt_blend_modes[3]) << 36U) |
                                 (k.emit_alpha_test ? (1ULL << 40U) : 0ULL) |
                                 (k.emit_user_clip_planes ? (1ULL << 41U) : 0ULL) |
+                                (k.dual_source_blend_rt0 ? (1ULL << 42U) : 0ULL) |
                                 (static_cast<std::uint64_t>(k.param_gen_pos) << 48U);
     h = Fnv1aMix(h, flags);
     const std::uint64_t interp_masks =
@@ -996,6 +1099,22 @@ void RegisterShaderCacheCVars() {
   (void)reg.Register<std::string>("gpu", "shader_cache_dir", std::string{},
                                   "Override directory for per-TitleID .mtl4archive caches "
                                   "(empty => ~/Library/Caches/com.xello.emulator/shaders)");
+  std::scoped_lock lock(g_compiler_cvar_mutex);
+  const bool already_present = reg.Find("gpu.compiler_threads").has_value();
+  auto threads_cvar = reg.Register<std::uint64_t>(
+      "gpu", "compiler_threads", k_default_compiler_threads,
+      "Maximum concurrent background MTL4Compiler worker threads (1-8)");
+  g_cached_compiler_threads.store(ClampCompilerThreads(threads_cvar.Get()),
+                                  std::memory_order_relaxed);
+  if (!already_present || !g_compiler_cvar_callback_registered.load(std::memory_order_acquire)) {
+    threads_cvar.AddChangeCallback([](const xello::base::CVarSnapshot& snap) {
+      if (const auto* val = std::get_if<std::uint64_t>(&snap.value)) {
+        g_cached_compiler_threads.store(ClampCompilerThreads(*val), std::memory_order_relaxed);
+        NotifyAllCompilerGates();
+      }
+    });
+    g_compiler_cvar_callback_registered.store(true, std::memory_order_release);
+  }
 }
 
 bool IsShaderCacheEnabled() noexcept {
@@ -1005,6 +1124,22 @@ bool IsShaderCacheEnabled() noexcept {
   } catch (...) {
     return true;
   }
+}
+
+std::uint32_t GetConfiguredCompilerThreads() noexcept {
+  try {
+    const auto val =
+        xello::base::CVarRegistry::Instance().Get<std::uint64_t>("gpu.compiler_threads");
+    if (val.has_value()) {
+      const std::uint32_t clamped = ClampCompilerThreads(*val);
+      g_cached_compiler_threads.store(clamped, std::memory_order_relaxed);
+      return clamped;
+    }
+    RegisterShaderCacheCVars();
+  } catch (...) {
+    return ClampCompilerThreads(g_cached_compiler_threads.load(std::memory_order_relaxed));
+  }
+  return ClampCompilerThreads(g_cached_compiler_threads.load(std::memory_order_relaxed));
 }
 
 std::filesystem::path DefaultShaderCacheDirectory() {
@@ -1228,8 +1363,11 @@ struct PipelineCache::Impl {
   MTL4CompilerTaskOptions* task_options = nil;
 
   // Efficiency-core QOS_CLASS_UTILITY queues + dispatch groups for deterministic shutdown.
+  // `utility_queue` is concurrent and bounded dynamically by `gpu.compiler_threads` (1..8) via
+  // `compiler_gate`; `flush_queue` stays serial to keep archive serialization ordered.
   dispatch_queue_t utility_queue = nil;
   dispatch_group_t spec_group = nil;
+  std::shared_ptr<CompilerConcurrencyGate> compiler_gate;
   dispatch_queue_t flush_queue = nil;
   dispatch_group_t flush_group = nil;
   std::atomic<bool> shutting_down{false};
@@ -1491,13 +1629,21 @@ bool PipelineCache::Initialize(Metal4Context* context, const PipelineCacheConfig
     impl_->compiler = bundle.compiler;
     impl_->serializer = bundle.serializer;
 
-    // Serial QOS_CLASS_UTILITY queues so background specializations and async archive flushes
-    // execute politely on Efficiency cores without starving foreground cold PSO builds.
-    dispatch_queue_attr_t attr =
+    // Concurrent QOS_CLASS_UTILITY queue for background MTL4Compiler specializations (bounded by
+    // `gpu.compiler_threads` via `compiler_gate`) and a serial queue for atomic archive flushes.
+    dispatch_queue_attr_t spec_attr =
+        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_CONCURRENT, QOS_CLASS_UTILITY, 0);
+    dispatch_queue_attr_t flush_attr =
         dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
-    impl_->utility_queue = dispatch_queue_create("com.xello.pipeline.specialize", attr);
+    impl_->utility_queue = dispatch_queue_create("com.xello.pipeline.specialize", spec_attr);
     impl_->spec_group = dispatch_group_create();
-    impl_->flush_queue = dispatch_queue_create("com.xello.pipeline.archive_flush", attr);
+    impl_->compiler_gate = std::make_shared<CompilerConcurrencyGate>();
+    {
+      std::scoped_lock gate_lock(g_compiler_cvar_mutex);
+      std::erase_if(g_registered_compiler_gates, [](const auto& wp) { return wp.expired(); });
+      g_registered_compiler_gates.push_back(impl_->compiler_gate);
+    }
+    impl_->flush_queue = dispatch_queue_create("com.xello.pipeline.archive_flush", flush_attr);
     impl_->flush_group = dispatch_group_create();
 
     if (!config.archive_lookup_path.empty()) {
@@ -1550,12 +1696,18 @@ void PipelineCache::Shutdown() {
     std::scoped_lock lock(impl_->mutex);
     impl_->shutting_down.store(true, std::memory_order_release);
     ++impl_->cache_generation;
+    if (impl_->compiler_gate) {
+      impl_->compiler_gate->cv.notify_all();
+    }
   }
   WaitForPendingSpecializations();
   WaitForPendingArchiveFlushes();
 
   @autoreleasepool {
-    std::scoped_lock locks(impl_->flush_mutex, impl_->mutex);
+    // Enforce lock ordering invariant: flush_mutex -> compiler_serializer_mutex -> mutex.
+    std::unique_lock flush_lock(impl_->flush_mutex);
+    std::unique_lock serializer_lock(impl_->compiler_serializer_mutex);
+    std::scoped_lock lock(impl_->mutex);
     impl_->shaders.clear();
     impl_->shader_variants.clear();
     impl_->ps_blend_variants.clear();
@@ -1572,6 +1724,7 @@ void PipelineCache::Shutdown() {
     impl_->compiler = nil;
     impl_->utility_queue = nil;
     impl_->spec_group = nil;
+    impl_->compiler_gate.reset();
     impl_->flush_queue = nil;
     impl_->flush_group = nil;
     impl_->active_title_id = 0U;
@@ -1922,10 +2075,14 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
           ? ((key.color_target_mask != 0U) ? key.color_target_mask : 0x1U)
           : 0U;
   std::array<ucode::EdramBlendMode, 4U> effective_blend_modes = {
-      EffectiveAttachmentBlendMode(key.attachments[0]),
-      EffectiveAttachmentBlendMode(key.attachments[1]),
-      EffectiveAttachmentBlendMode(key.attachments[2]),
-      EffectiveAttachmentBlendMode(key.attachments[3]),
+      ((active_mask & 0x1U) != 0U) ? EffectiveAttachmentBlendMode(key.attachments[0])
+                                   : ucode::EdramBlendMode::kNone,
+      ((active_mask & 0x2U) != 0U) ? EffectiveAttachmentBlendMode(key.attachments[1])
+                                   : ucode::EdramBlendMode::kNone,
+      ((active_mask & 0x4U) != 0U) ? EffectiveAttachmentBlendMode(key.attachments[2])
+                                   : ucode::EdramBlendMode::kNone,
+      ((active_mask & 0x8U) != 0U) ? EffectiveAttachmentBlendMode(key.attachments[3])
+                                   : ucode::EdramBlendMode::kNone,
   };
   const std::uint16_t packed_modes =
       key.rov_edram_mode ? 0U : PackBlendModesKey(effective_blend_modes, active_mask);
@@ -1946,6 +2103,7 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
       .emit_user_clip_planes = key.emit_user_clip_planes,
       .interpolator_flat_mask = key.interpolator_flat_mask,
       .interpolator_centroid_mask = key.interpolator_centroid_mask,
+      .dual_source_rt0 = key.dual_source_rt0,
       .packed_blend_modes = packed_modes,
       .color_formats =
           {
@@ -1976,6 +2134,7 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
   MTL4CompilerTaskOptions* active_task_options = nil;
   dispatch_queue_t spec_queue = nil;
   dispatch_group_t spec_group = nil;
+  std::shared_ptr<CompilerConcurrencyGate> captured_spec_gate;
   std::uint64_t captured_gen = 0U;
 
   {
@@ -2084,7 +2243,8 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
 
         const bool needs_custom_ps_variant =
             (packed_modes != 0U || key.param_gen_enable || key.ps_point_sprite_coord_input ||
-             key.interpolator_flat_mask != 0U || key.interpolator_centroid_mask != 0U);
+             key.interpolator_flat_mask != 0U || key.interpolator_centroid_mask != 0U ||
+             key.dual_source_rt0);
         if (needs_custom_ps_variant && !ps_ptr->raw_dwords.empty()) {
           const PsVariantKey pv_key{
               .ps_hash = key.ps_hash,
@@ -2095,6 +2255,7 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
               .ps_point_sprite_coord_input = key.ps_point_sprite_coord_input,
               .interpolator_flat_mask = key.interpolator_flat_mask,
               .interpolator_centroid_mask = key.interpolator_centroid_mask,
+              .dual_source_rt0 = key.dual_source_rt0,
           };
           if (const auto pv_it = impl_->ps_blend_variants.find(pv_key);
               pv_it != impl_->ps_blend_variants.end()) {
@@ -2120,11 +2281,13 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
       }
     }
 
-    // Only use MTL4BlendStateUnspecialized when async specialization is enabled AND all HW-blend
-    // RTs use full write masks (MTL4BlendStateUnspecialized forces writeMask=All and blend=Off).
-    build_direct_specialized =
-        key.rasterization_enabled && !key.rov_edram_mode && has_any_hw_blend_rt &&
-        (!impl_->config.enable_async_specialization || !all_hw_blend_write_masks_full);
+    // Only use MTL4BlendStateUnspecialized when async specialization is enabled, dual-source SRC1
+    // is inactive, AND all HW-blend RTs use full write masks (MTL4BlendStateUnspecialized forces
+    // writeMask=All and blend=Off, which conflicts with dual-source [[color(0), index(1)]]).
+    build_direct_specialized = key.rasterization_enabled && !key.rov_edram_mode &&
+                               has_any_hw_blend_rt &&
+                               (!impl_->config.enable_async_specialization ||
+                                !all_hw_blend_write_masks_full || key.dual_source_rt0);
 
     // Fast path 2: unspecialized base PSO already cached (only valid when not requiring direct
     // specialized compilation for sync mode or partial write_mask).
@@ -2143,6 +2306,7 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
           impl_->in_flight_specializations.insert(key);
           spec_queue = impl_->utility_queue;
           spec_group = impl_->spec_group;
+          captured_spec_gate = impl_->compiler_gate;
           dispatch_group_enter(spec_group);
           need_schedule_spec = true;
         } else {
@@ -2313,6 +2477,7 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
     prog_opts.ps_point_sprite_coord_input = key.ps_point_sprite_coord_input;
     prog_opts.interpolator_flat_mask = key.interpolator_flat_mask;
     prog_opts.interpolator_centroid_mask = key.interpolator_centroid_mask;
+    prog_opts.dual_source_blend_rt0 = key.dual_source_rt0;
     const ucode::CompiledShader rebuilt_ps =
         ucode::CompileUcodeToMsl4(ps_copy.raw_dwords, ucode::ShaderType::kPixel, prog_opts);
     if (rebuilt_ps.ok) {
@@ -2321,9 +2486,10 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
         lib_desc.source = [NSString stringWithUTF8String:rebuilt_ps.msl_source.c_str()];
         lib_desc.options = MakeMsl41CompileOptions();
         lib_desc.name = [NSString
-            stringWithFormat:@"Xello-PSVariant-%016llX-%04X-P%u",
+            stringWithFormat:@"Xello-PSVariant-%016llX-%04X-P%u%s",
                              static_cast<unsigned long long>(key.ps_hash), packed_modes,
-                             key.param_gen_enable ? static_cast<unsigned>(key.param_gen_pos) : 0U];
+                             key.param_gen_enable ? static_cast<unsigned>(key.param_gen_pos) : 0U,
+                             key.dual_source_rt0 ? "-DS1" : ""];
         NSError* err = nil;
         id<MTLLibrary> prog_lib = nil;
         {
@@ -2345,6 +2511,7 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
                   .ps_point_sprite_coord_input = key.ps_point_sprite_coord_input,
                   .interpolator_flat_mask = key.interpolator_flat_mask,
                   .interpolator_centroid_mask = key.interpolator_centroid_mask,
+                  .dual_source_rt0 = key.dual_source_rt0,
               },
               ps_copy);
         }
@@ -2361,9 +2528,10 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
         }
       }
     }
-    build_direct_specialized =
-        key.rasterization_enabled && !key.rov_edram_mode && has_any_hw_blend_rt &&
-        (!impl_->config.enable_async_specialization || !all_hw_blend_write_masks_full);
+    build_direct_specialized = key.rasterization_enabled && !key.rov_edram_mode &&
+                               has_any_hw_blend_rt &&
+                               (!impl_->config.enable_async_specialization ||
+                                !all_hw_blend_write_masks_full || key.dual_source_rt0);
   }
 
   // Cold miss: if PS expects interpolators absent from VS, re-emit VS with all interpolators
@@ -2518,6 +2686,7 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
         impl_->in_flight_specializations.insert(key);
         spec_queue = impl_->utility_queue;
         spec_group = impl_->spec_group;
+        captured_spec_gate = impl_->compiler_gate;
         dispatch_group_enter(spec_group);
         need_schedule_spec = true;
       }
@@ -2536,6 +2705,7 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
     id<MTL4Compiler> captured_compiler = active_compiler;
     MTL4CompilerTaskOptions* captured_task_options = active_task_options;
     dispatch_group_t captured_group = spec_group;
+    std::shared_ptr<CompilerConcurrencyGate> captured_gate = std::move(captured_spec_gate);
     RenderPipelineKey captured_key = key;
     CompiledShaderEntry captured_vs = std::move(vs_copy);
     CompiledShaderEntry captured_ps = std::move(ps_copy);
@@ -2543,7 +2713,8 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
 
     dispatch_async(spec_queue, ^{
       @autoreleasepool {
-        if (!raw_impl->shutting_down.load(std::memory_order_acquire)) {
+        ScopedCompilerWorkerSlot worker_slot(captured_gate, raw_impl->shutting_down);
+        if (worker_slot.acquired() && !raw_impl->shutting_down.load(std::memory_order_acquire)) {
           MTL4RenderPipelineDescriptor* spec_desc = raw_impl->BuildPipelineDescriptor(
               captured_vs, captured_has_ps ? &captured_ps : nullptr, captured_key,
               /*unspecialized=*/false);
@@ -2778,10 +2949,14 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateGuestMeshPipeline(
           ? ((key.color_target_mask != 0U) ? key.color_target_mask : 0x1U)
           : 0U;
   const std::array<ucode::EdramBlendMode, 4U> effective_blend_modes = {
-      EffectiveAttachmentBlendMode(key.attachments[0]),
-      EffectiveAttachmentBlendMode(key.attachments[1]),
-      EffectiveAttachmentBlendMode(key.attachments[2]),
-      EffectiveAttachmentBlendMode(key.attachments[3]),
+      ((active_mask & 0x1U) != 0U) ? EffectiveAttachmentBlendMode(key.attachments[0])
+                                   : ucode::EdramBlendMode::kNone,
+      ((active_mask & 0x2U) != 0U) ? EffectiveAttachmentBlendMode(key.attachments[1])
+                                   : ucode::EdramBlendMode::kNone,
+      ((active_mask & 0x4U) != 0U) ? EffectiveAttachmentBlendMode(key.attachments[2])
+                                   : ucode::EdramBlendMode::kNone,
+      ((active_mask & 0x8U) != 0U) ? EffectiveAttachmentBlendMode(key.attachments[3])
+                                   : ucode::EdramBlendMode::kNone,
   };
   const std::uint16_t packed_modes =
       key.rov_edram_mode ? 0U : PackBlendModesKey(effective_blend_modes, active_mask);
@@ -2872,7 +3047,8 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateGuestMeshPipeline(
 
         const bool wants_ps_variant =
             (packed_modes != 0U || key.param_gen_enable || key.ps_point_sprite_coord_input ||
-             key.interpolator_flat_mask != 0U || key.interpolator_centroid_mask != 0U);
+             key.interpolator_flat_mask != 0U || key.interpolator_centroid_mask != 0U ||
+             key.dual_source_rt0);
         if (wants_ps_variant && !ps_copy.raw_dwords.empty()) {
           const PsVariantKey pv_key{
               .ps_hash = key.ps_hash,
@@ -2883,6 +3059,7 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateGuestMeshPipeline(
               .ps_point_sprite_coord_input = key.ps_point_sprite_coord_input,
               .interpolator_flat_mask = key.interpolator_flat_mask,
               .interpolator_centroid_mask = key.interpolator_centroid_mask,
+              .dual_source_rt0 = key.dual_source_rt0,
           };
           if (const auto pv_it = impl_->ps_blend_variants.find(pv_key);
               pv_it != impl_->ps_blend_variants.end()) {
@@ -3003,6 +3180,7 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateGuestMeshPipeline(
     ps_opts.ps_point_sprite_coord_input = key.ps_point_sprite_coord_input;
     ps_opts.interpolator_flat_mask = key.interpolator_flat_mask;
     ps_opts.interpolator_centroid_mask = key.interpolator_centroid_mask;
+    ps_opts.dual_source_blend_rt0 = key.dual_source_rt0;
     const ucode::CompiledShader rebuilt_ps =
         ucode::CompileUcodeToMsl4(ps_copy.raw_dwords, ucode::ShaderType::kPixel, ps_opts);
     if (rebuilt_ps.ok) {
@@ -3011,9 +3189,10 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateGuestMeshPipeline(
         lib_desc.source = [NSString stringWithUTF8String:rebuilt_ps.msl_source.c_str()];
         lib_desc.options = MakeMsl41CompileOptions();
         lib_desc.name = [NSString
-            stringWithFormat:@"Xello-PSMeshVar-%016llX-%04X-P%u",
+            stringWithFormat:@"Xello-PSMeshVar-%016llX-%04X-P%u%s",
                              static_cast<unsigned long long>(key.ps_hash), packed_modes,
-                             key.param_gen_enable ? static_cast<unsigned>(key.param_gen_pos) : 0U];
+                             key.param_gen_enable ? static_cast<unsigned>(key.param_gen_pos) : 0U,
+                             key.dual_source_rt0 ? "-DS1" : ""];
         NSError* err = nil;
         id<MTLLibrary> ps_lib = nil;
         {
@@ -3035,6 +3214,7 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateGuestMeshPipeline(
                   .ps_point_sprite_coord_input = key.ps_point_sprite_coord_input,
                   .interpolator_flat_mask = key.interpolator_flat_mask,
                   .interpolator_centroid_mask = key.interpolator_centroid_mask,
+                  .dual_source_rt0 = key.dual_source_rt0,
               },
               ps_copy);
         }
@@ -3241,6 +3421,9 @@ bool PipelineCache::OpenTitleArchive(std::uint32_t title_id,
 
     const LoadedArchiveOutcome loaded = LoadLookupArchiveFromDisk(device, target_path, family_tag);
 
+    // Enforce lock ordering invariant: flush_mutex -> compiler_serializer_mutex -> mutex.
+    std::unique_lock flush_lock(impl_->flush_mutex);
+    std::unique_lock serializer_lock(impl_->compiler_serializer_mutex);
     std::scoped_lock lock(impl_->mutex);
     if (need_fresh_compiler) {
       impl_->compiler = fresh_bundle.compiler;
@@ -3287,7 +3470,10 @@ void PipelineCache::CloseTitleArchive(bool flush_before_close) {
   }
 
   @autoreleasepool {
-    std::scoped_lock locks(impl_->flush_mutex, impl_->mutex);
+    // Enforce lock ordering invariant: flush_mutex -> compiler_serializer_mutex -> mutex.
+    std::unique_lock flush_lock(impl_->flush_mutex);
+    std::unique_lock serializer_lock(impl_->compiler_serializer_mutex);
+    std::scoped_lock lock(impl_->mutex);
     ++impl_->cache_generation;
     if (impl_->context != nullptr && impl_->context->impl() != nullptr) {
       auto* ctx_impl = impl_->context->impl();
@@ -3469,6 +3655,10 @@ std::string_view PipelineCache::ActiveGpuFamilyTag() const noexcept {
 bool PipelineCache::HasLoadedArchive() const noexcept {
   std::scoped_lock lock(impl_->mutex);
   return impl_->archive_loaded;
+}
+
+std::uint32_t PipelineCache::EffectiveCompilerThreads() const noexcept {
+  return GetConfiguredCompilerThreads();
 }
 
 bool PipelineCache::FlushArchiveToPath(const std::filesystem::path& output_path,

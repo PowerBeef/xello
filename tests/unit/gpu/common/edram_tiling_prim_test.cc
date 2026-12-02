@@ -3,6 +3,7 @@
 
 #include "xello/gpu/common/edram_math.h"
 #include "xello/gpu/common/primitive_processor.h"
+#include "xello/gpu/common/registers.h"
 #include "xello/gpu/common/texture_tiling.h"
 
 #include <array>
@@ -763,7 +764,8 @@ TEST_CASE("TextureFormatInfo covers all 64 Xenos formats and TextureMipLayout co
   CHECK(vol_layout.levels[0].storage_height_blocks == 16U);
   CHECK(vol_layout.levels[0].storage_depth == 32U);
   CHECK(vol_layout.levels[1].is_packed_tail);
-  CHECK(vol_layout.levels[1].packed_offset.z_slices == 4U);
+  CHECK(vol_layout.levels[1].packed_offset.z_slices == 16U);
+  CHECK(vol_layout.levels[1].storage_depth == 32U);
   CHECK(vol_layout.levels[4].packed_offset.x_blocks == 2U);
 
   const TextureMipLayout tex1d_layout = CalculateTextureMipLayout(TextureLayoutDesc{
@@ -1125,6 +1127,185 @@ TEST_CASE(
     });
     REQUIRE(lut3d.mip_count == 1U);
     CHECK(lut3d.levels[0].storage_depth >= 16U);
+  }
+}
+
+TEST_CASE("Sprint 8: Dual-Source SRC1 BlendFactor helpers & kDualSourceMrtConflict escalation",
+          "[gpu][edram][common][sprint8]") {
+  CHECK_FALSE(IsDualSourceBlendFactor(BlendFactor::kZero));
+  CHECK_FALSE(IsDualSourceBlendFactor(BlendFactor::kSrcAlphaSaturate));
+  CHECK(IsDualSourceBlendFactor(BlendFactor::kSrc1Color));
+  CHECK(IsDualSourceBlendFactor(BlendFactor::kOneMinusSrc1Color));
+  CHECK(IsDualSourceBlendFactor(BlendFactor::kSrc1Alpha));
+  CHECK(IsDualSourceBlendFactor(BlendFactor::kOneMinusSrc1Alpha));
+
+  RbBlendControl bc{};
+  bc.set_color_src_blend(BlendFactor::kOne);
+  bc.set_color_dest_blend(BlendFactor::kZero);
+  bc.set_alpha_src_blend(BlendFactor::kOne);
+  bc.set_alpha_dest_blend(BlendFactor::kZero);
+  CHECK_FALSE(bc.UsesDualSourceBlend());
+
+  bc.set_color_dest_blend(BlendFactor::kSrc1Color);
+  CHECK(bc.UsesDualSourceBlend());
+
+  bc.set_color_dest_blend(BlendFactor::kZero);
+  bc.set_alpha_src_blend(BlendFactor::kOneMinusSrc1Alpha);
+  CHECK(bc.UsesDualSourceBlend());
+
+  EdramTileTracker tracker;
+  EdramPassDesc pass{};
+  pass.color_targets[0] = MakeColorSurface(0U, 1280U, 720U, ColorRenderTargetFormat::k_8_8_8_8);
+  EdramEscalationReason reason = EdramEscalationReason::kNone;
+  CHECK(tracker.SelectRenderPassEdramTier(pass, &reason) == EdramTier::kTierA_NativeTBDR);
+  CHECK(reason == EdramEscalationReason::kNone);
+
+  pass.has_dual_source_mrt_conflict = true;
+  CHECK(tracker.SelectRenderPassEdramTier(pass, &reason) == EdramTier::kTierB_BitExactROV);
+  CHECK(HasEscalationReason(reason, EdramEscalationReason::kDualSourceMrtConflict));
+}
+
+TEST_CASE("S7-GPU-01: 16-bit index FetchGuestIndex16 & ConvertPrimitiveIndices halfword swap",
+          "[gpu][prim][s7]") {
+  // Raw 8-byte guest memory buffer representing two 32-bit words:
+  //   word 0 (bytes 0..3): {0x01, 0x02, 0x03, 0x04} -> LE u32 = 0x04030201
+  //   word 1 (bytes 4..7): {0x05, 0x06, 0x07, 0x08} -> LE u32 = 0x08070605
+  // Under each Xenos Endian mode (no round-trip helper; anchored to raw guest RAM bytes):
+  //   kNone   : hw0=0x0201, hw1=0x0403, hw2=0x0605, hw3=0x0807
+  //   k8in16  : hw0=0x0102, hw1=0x0304, hw2=0x0506, hw3=0x0708
+  //   k8in32  : swap32(word0)=0x01020304 -> hw0=0x0304, hw1=0x0102;
+  //             swap32(word1)=0x05060708 -> hw2=0x0708, hw3=0x0506
+  //   k16in32 : swap16in32(word0)=0x02010403 -> hw0=0x0403, hw1=0x0201;
+  //             swap16in32(word1)=0x06050807 -> hw2=0x0807, hw3=0x0605
+  const std::array<std::uint8_t, 8U> raw_mem = {0x01U, 0x02U, 0x03U, 0x04U,
+                                                0x05U, 0x06U, 0x07U, 0x08U};
+  const std::array<std::uint32_t, 2U> raw_words = {0x04030201U, 0x08070605U};
+
+  // 1. 4-byte aligned base_phys_addr = 0 across all 4 Endian modes.
+  CHECK(FetchGuestIndex16(raw_mem.data(), raw_mem.size(), 0U, 0U, Endian::kNone) == 0x0201U);
+  CHECK(FetchGuestIndex16(raw_mem.data(), raw_mem.size(), 0U, 1U, Endian::kNone) == 0x0403U);
+  CHECK(FetchGuestIndex16(raw_mem.data(), raw_mem.size(), 0U, 2U, Endian::kNone) == 0x0605U);
+  CHECK(FetchGuestIndex16(raw_mem.data(), raw_mem.size(), 0U, 3U, Endian::kNone) == 0x0807U);
+
+  CHECK(FetchGuestIndex16(raw_mem.data(), raw_mem.size(), 0U, 0U, Endian::k8in16) == 0x0102U);
+  CHECK(FetchGuestIndex16(raw_mem.data(), raw_mem.size(), 0U, 1U, Endian::k8in16) == 0x0304U);
+  CHECK(FetchGuestIndex16(raw_mem.data(), raw_mem.size(), 0U, 2U, Endian::k8in16) == 0x0506U);
+  CHECK(FetchGuestIndex16(raw_mem.data(), raw_mem.size(), 0U, 3U, Endian::k8in16) == 0x0708U);
+
+  CHECK(FetchGuestIndex16(raw_mem.data(), raw_mem.size(), 0U, 0U, Endian::k8in32) == 0x0304U);
+  CHECK(FetchGuestIndex16(raw_mem.data(), raw_mem.size(), 0U, 1U, Endian::k8in32) == 0x0102U);
+  CHECK(FetchGuestIndex16(raw_mem.data(), raw_mem.size(), 0U, 2U, Endian::k8in32) == 0x0708U);
+  CHECK(FetchGuestIndex16(raw_mem.data(), raw_mem.size(), 0U, 3U, Endian::k8in32) == 0x0506U);
+
+  CHECK(FetchGuestIndex16(raw_mem.data(), raw_mem.size(), 0U, 0U, Endian::k16in32) == 0x0403U);
+  CHECK(FetchGuestIndex16(raw_mem.data(), raw_mem.size(), 0U, 1U, Endian::k16in32) == 0x0201U);
+  CHECK(FetchGuestIndex16(raw_mem.data(), raw_mem.size(), 0U, 2U, Endian::k16in32) == 0x0807U);
+  CHECK(FetchGuestIndex16(raw_mem.data(), raw_mem.size(), 0U, 3U, Endian::k16in32) == 0x0605U);
+
+  // 2. 2-byte aligned base_phys_addr = 2 (phys_addr & 3 == 2):
+  //    index 0 sits at halfword 1 -> under k8in32/k16in32 XORs to halfword 0 (word 0 low half)!
+  //    index 1 sits at halfword 2 -> under k8in32/k16in32 XORs to halfword 3 (word 1 high half)!
+  //    index 2 sits at halfword 3 -> under k8in32/k16in32 XORs to halfword 2 (word 1 low half)!
+  CHECK(FetchGuestIndex16(raw_mem.data(), raw_mem.size(), 2U, 0U, Endian::k8in32) == 0x0102U);
+  CHECK(FetchGuestIndex16(raw_mem.data(), raw_mem.size(), 2U, 1U, Endian::k8in32) == 0x0708U);
+  CHECK(FetchGuestIndex16(raw_mem.data(), raw_mem.size(), 2U, 2U, Endian::k8in32) == 0x0506U);
+
+  CHECK(FetchGuestIndex16(raw_mem.data(), raw_mem.size(), 2U, 0U, Endian::k16in32) == 0x0201U);
+  CHECK(FetchGuestIndex16(raw_mem.data(), raw_mem.size(), 2U, 1U, Endian::k16in32) == 0x0807U);
+  CHECK(FetchGuestIndex16(raw_mem.data(), raw_mem.size(), 2U, 2U, Endian::k16in32) == 0x0605U);
+
+  // 3. FetchIndex16FromWords matches FetchGuestIndex16 for inline PM4 words.
+  for (std::uint32_t i = 0U; i < 4U; ++i) {
+    CHECK(FetchIndex16FromWords(raw_words, i, Endian::kNone) ==
+          FetchGuestIndex16(raw_mem.data(), raw_mem.size(), 0U, i, Endian::kNone));
+    CHECK(FetchIndex16FromWords(raw_words, i, Endian::k8in16) ==
+          FetchGuestIndex16(raw_mem.data(), raw_mem.size(), 0U, i, Endian::k8in16));
+    CHECK(FetchIndex16FromWords(raw_words, i, Endian::k8in32) ==
+          FetchGuestIndex16(raw_mem.data(), raw_mem.size(), 0U, i, Endian::k8in32));
+    CHECK(FetchIndex16FromWords(raw_words, i, Endian::k16in32) ==
+          FetchGuestIndex16(raw_mem.data(), raw_mem.size(), 0U, i, Endian::k16in32));
+  }
+
+  // 4. ConvertPrimitiveIndices on a 2-byte-aligned TriangleFan with k8in32 & k16in32.
+  std::vector<std::uint32_t> out;
+  PrimitiveType dst = PrimitiveType::kNone;
+  const PrimitiveConversionResult r_8in32 = ConvertPrimitiveIndices(
+      PrimitiveType::kTriangleFan, IndexFormat::kInt16, Endian::k8in32, raw_mem, 3U, false, 0xFFFFU,
+      out, &dst, nullptr, /*base_byte_offset=*/2U);
+  REQUIRE(dst == PrimitiveType::kTriangleList);
+  REQUIRE(r_8in32.output_index_count == 3U);
+  REQUIRE(out == std::vector<std::uint32_t>{0x0102U, 0x0708U, 0x0506U});
+
+  const PrimitiveConversionResult r_16in32 = ConvertPrimitiveIndices(
+      PrimitiveType::kTriangleFan, IndexFormat::kInt16, Endian::k16in32, raw_mem, 3U, false,
+      0xFFFFU, out, &dst, nullptr, /*base_byte_offset=*/2U);
+  REQUIRE(r_16in32.output_index_count == 3U);
+  REQUIRE(out == std::vector<std::uint32_t>{0x0201U, 0x0807U, 0x0605U});
+}
+
+TEST_CASE("S7-GPU-05: 3D packed mip-tail collision-free bijection & in-bounds storage sizing",
+          "[gpu][tiling][s7]") {
+  struct VolCase {
+    std::uint32_t w;
+    std::uint32_t h;
+    std::uint32_t d;
+    TextureFormat fmt;
+  };
+  const std::array<VolCase, 4U> cases = {{
+      {.w = 16U, .h = 16U, .d = 32U, .fmt = TextureFormat::k_8_8_8_8},
+      {.w = 4U, .h = 4U, .d = 64U, .fmt = TextureFormat::k_8_8_8_8},
+      {.w = 64U, .h = 64U, .d = 64U, .fmt = TextureFormat::k_8_8_8_8},
+      {.w = 32U, .h = 16U, .d = 16U, .fmt = TextureFormat::k_DXT1},
+  }};
+
+  for (const auto& c : cases) {
+    const TextureFormatInfo& info = GetTextureFormatInfo(c.fmt);
+    const TextureMipLayout layout = CalculateTextureMipLayout(TextureLayoutDesc{
+        .format = c.fmt,
+        .dimension = TextureDimension::k3D,
+        .width = c.w,
+        .height = c.h,
+        .depth = c.d,
+        .mip_levels = 8U,
+        .tiled = true,
+        .packed_mips = true,
+    });
+    REQUIRE(layout.packed_mip_level != texture_no_packed_mip);
+    REQUIRE(layout.packed_mip_level < layout.mip_count);
+
+    std::unordered_set<std::uint32_t> seen_offsets;
+    std::size_t total_packed_blocks = 0U;
+    const auto& tail_lv = layout.levels[layout.packed_mip_level];
+    for (std::uint32_t level = layout.packed_mip_level; level < layout.mip_count; ++level) {
+      const auto& lv = layout.levels[level];
+      REQUIRE(lv.is_packed_tail);
+      CHECK(lv.byte_offset == tail_lv.byte_offset);
+      CHECK(lv.byte_size == tail_lv.byte_size);
+      CHECK(lv.storage_width_blocks == tail_lv.storage_width_blocks);
+      CHECK(lv.storage_height_blocks == tail_lv.storage_height_blocks);
+      CHECK(lv.storage_depth == tail_lv.storage_depth);
+
+      for (std::uint32_t z = 0U; z < lv.depth_slices; ++z) {
+        const std::uint32_t gz = z + lv.packed_offset.z_slices;
+        REQUIRE(gz < lv.storage_depth);
+        for (std::uint32_t y = 0U; y < lv.height_blocks; ++y) {
+          const std::uint32_t gy = y + lv.packed_offset.y_blocks;
+          REQUIRE(gy < lv.storage_height_blocks);
+          for (std::uint32_t x = 0U; x < lv.width_blocks; ++x) {
+            const std::uint32_t gx = x + lv.packed_offset.x_blocks;
+            REQUIRE(gx < lv.storage_width_blocks);
+            const std::uint32_t byte_off =
+                TiledOffset3D(gx, gy, gz, lv.storage_width_blocks, lv.storage_height_blocks,
+                              info.bytes_per_block);
+            REQUIRE(byte_off + info.bytes_per_block <= lv.byte_size);
+            REQUIRE(seen_offsets.insert(byte_off).second);
+            ++total_packed_blocks;
+          }
+        }
+      }
+    }
+    CHECK(seen_offsets.size() == total_packed_blocks);
+    CHECK(total_packed_blocks > 0U);
   }
 }
 

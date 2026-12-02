@@ -521,8 +521,14 @@ nonisolated extension XelloEngineHandle {
     xello_engine_set_audio_force_stereo_with_source(rawPointer, forceStereo ? 1 : 0, Self.src(isRuntimeOverride)) == 0
   }
 
-  var readbackMode: ReadbackMode {
-    ReadbackMode(bridgeValue: xello_engine_get_readback_mode(rawPointer))
+  var readbackMode: ReadbackMode { ReadbackMode(bridgeValue: xello_engine_get_readback_mode(rawPointer)) }
+  var licenseMask: UInt32 { xello_engine_get_license_mask(rawPointer) }
+  var rumbleEnabled: Bool { xello_engine_get_rumble_enabled(rawPointer) != 0 }
+  var aotCacheEnabled: Bool { xello_engine_get_aot_cache_enabled(rawPointer) != 0 }
+  var shaderCacheEnabled: Bool { xello_engine_get_shader_cache_enabled(rawPointer) != 0 }
+  var networkMode: NetworkModeOption { NetworkModeOption(bridgeValue: xello_engine_get_network_mode(rawPointer)) }
+  var resolutionScale: ResolutionScaleOption {
+    ResolutionScaleOption(rawValue: Int(xello_engine_get_resolution_scale(rawPointer))) ?? .scale1x
   }
 
   @discardableResult
@@ -530,17 +536,9 @@ nonisolated extension XelloEngineHandle {
     xello_engine_set_readback_mode_with_source(rawPointer, mode.bridgeValue, Self.src(isRuntimeOverride)) == 0
   }
 
-  var licenseMask: UInt32 {
-    xello_engine_get_license_mask(rawPointer)
-  }
-
   @discardableResult
   func setLicenseMask(_ mask: UInt32, isRuntimeOverride: Bool = false) -> Bool {
     xello_engine_set_license_mask_with_source(rawPointer, mask, Self.src(isRuntimeOverride)) == 0
-  }
-
-  var resolutionScale: ResolutionScaleOption {
-    ResolutionScaleOption(rawValue: Int(xello_engine_get_resolution_scale(rawPointer))) ?? .scale1x
   }
 
   @discardableResult
@@ -548,17 +546,9 @@ nonisolated extension XelloEngineHandle {
     xello_engine_set_resolution_scale_with_source(rawPointer, UInt32(scale.rawValue), Self.src(isRuntimeOverride)) == 0
   }
 
-  var rumbleEnabled: Bool {
-    xello_engine_get_rumble_enabled(rawPointer) != 0
-  }
-
   @discardableResult
   func setRumbleEnabled(_ enabled: Bool, isRuntimeOverride: Bool = false) -> Bool {
     xello_engine_set_rumble_enabled_with_source(rawPointer, enabled ? 1 : 0, Self.src(isRuntimeOverride)) == 0
-  }
-
-  var aotCacheEnabled: Bool {
-    xello_engine_get_aot_cache_enabled(rawPointer) != 0
   }
 
   @discardableResult
@@ -566,13 +556,14 @@ nonisolated extension XelloEngineHandle {
     xello_engine_set_aot_cache_enabled_with_source(rawPointer, enabled ? 1 : 0, Self.src(isRuntimeOverride)) == 0
   }
 
-  var shaderCacheEnabled: Bool {
-    xello_engine_get_shader_cache_enabled(rawPointer) != 0
-  }
-
   @discardableResult
   func setShaderCacheEnabled(_ enabled: Bool, isRuntimeOverride: Bool = false) -> Bool {
     xello_engine_set_shader_cache_enabled_with_source(rawPointer, enabled ? 1 : 0, Self.src(isRuntimeOverride)) == 0
+  }
+
+  @discardableResult
+  func setNetworkMode(_ mode: NetworkModeOption, isRuntimeOverride: Bool = false) -> Bool {
+    xello_engine_set_network_mode_with_source(rawPointer, mode.bridgeValue, Self.src(isRuntimeOverride)) == 0
   }
 
   @discardableResult

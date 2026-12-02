@@ -231,25 +231,29 @@ TEST_CASE("CRIT-01 & CRIT-02: KPCR static/dynamic TLS isolation and GuestKthread
     REQUIRE(kpcr_va != 0U);
     REQUIRE(kthread_va != 0U);
 
-    // CRIT-01 + authentic Xbox 360 Xenon ABI: KPCR::tls_ptr (0(r13)) points DIRECTLY to the
-    // thread's private static `.tls` copy (`tls_static_addr_`) for single-deref PPC codegen
-    // (`lwz rX, 0(r13); lwzx rY, rX, offset`), while `tls_directory_addr_` holds slot 0..N
-    // pointers for multi-module DLL TLS and `KTHREAD+0x68` holds dynamic KeTlsAlloc slots.
+    // CRIT-01 + `[S7-KRN-01]` unified negative-offset Xenon TLS ABI:
+    //   KPCR+0x00 == KTHREAD+0x68 == tls_static_addr_ == tls_guest_addr_ == tls_directory_addr_
+    //   Positive offsets `[+0, +tls_static_size)` hold default.xex static `.tls` data;
+    //   Negative 32-bit slots `tls_static_addr_ - 4 * slot` (slot 1..tls_slot_count) hold
+    //   unified KeTlsAlloc slots & DLL module TLS pointers!
     const auto kpcr_tls_ptr = fx.mem.Read<std::uint32_t>(kpcr_va + 0x00U);
+    const auto kthread_tls_ptr = fx.mem.Read<std::uint32_t>(kthread_va + 0x68U);
     CHECK(kpcr_tls_ptr == self.tls_static_addr());
-    const auto slot0_static_va = fx.mem.Read<std::uint32_t>(self.tls_directory_addr() + 0U);
-    CHECK(slot0_static_va == self.tls_static_addr());
-    CHECK(self.tls_static_addr() >= self.tls_directory_addr() + (max_tls_modules * 4U));
+    CHECK(kthread_tls_ptr == self.tls_static_addr());
+    CHECK(self.tls_directory_addr() == self.tls_static_addr());
+    CHECK(self.tls_guest_addr() == self.tls_static_addr());
     CHECK(self.tls_static_size() >= 64U);
-    CHECK(self.tls_guest_addr() >= self.tls_static_addr() + self.tls_static_size());
     CHECK(fx.mem.Read<std::uint32_t>(kpcr_tls_ptr + 0U) == 0xDEADBEEFU);
     CHECK(fx.mem.Read<std::uint32_t>(kpcr_tls_ptr + 4U) == 0xCAFEBABEU);
 
-    // Dynamic KeTlsAlloc slot writes must never clobber static TLS or directory and vice versa.
-    REQUIRE(self.SetTlsValue(0U, 0x11223344U));
+    // Slot 0 is reserved (static default.xex TLS); dynamic 1-based slots live at negative offsets
+    // and never clobber static TLS at positive offsets or vice versa.
+    CHECK_FALSE(self.SetTlsValue(0U, 0xBAD00000U));
+    REQUIRE(self.SetTlsValue(1U, 0x11223344U));
+    CHECK(self.TlsSlotGuestAddr(1U) == self.tls_static_addr() - 4U);
+    CHECK(fx.mem.Read<std::uint32_t>(kpcr_tls_ptr - 4U) == 0x11223344U);
     fx.mem.Write<std::uint32_t>(kpcr_tls_ptr + 0U, 0x55667788U);
-    CHECK(self.GetTlsValue(0U) == 0x11223344U);
-    CHECK(fx.mem.Read<std::uint32_t>(self.tls_directory_addr() + 0U) == self.tls_static_addr());
+    CHECK(self.GetTlsValue(1U) == 0x11223344U);
     CHECK(fx.mem.Read<std::uint32_t>(kpcr_tls_ptr + 0U) == 0x55667788U);
 
     // CRIT-02: Inline Xbox 360 GetCurrentThreadId() (+0x14C) and GetLastError() (+0x160).
@@ -737,12 +741,12 @@ TEST_CASE("KRN-NEW-01: Multi-module KPCR+0x00 TLS directory isolates EXE and DLL
     REQUIRE(kpcr_tls_va != 0U);
     REQUIRE(tls_dir_va != 0U);
 
-    // Authentic Xbox 360 KPCR+0x00 points directly to this thread's private copy of default.xex's
-    // `.tls` template (matching `tls_directory[0]`), and re-syncing default.xex must never wipe
-    // live thread TLS mutations!
+    // Authentic Xbox 360 unified negative-offset Xenon TLS (`[S7-KRN-01]`):
+    //   KPCR+0x00 == KTHREAD+0x68 == tls_static_addr_ points directly to this thread's private
+    //   copy of default.xex's `.tls` template, and re-syncing default.xex never wipes live writes.
     CHECK(kpcr_tls_va == self.tls_static_addr());
-    const std::uint32_t slot0_va = fx.mem.Read<std::uint32_t>(tls_dir_va + 0U);
-    REQUIRE(slot0_va == kpcr_tls_va);
+    CHECK(tls_dir_va == kpcr_tls_va);
+    const std::uint32_t slot0_va = kpcr_tls_va;
     CHECK(slot0_va != 0x82001800U);
     CHECK(fx.mem.Read<std::uint32_t>(slot0_va + 0U) == 0xDEADBEEFU);
     CHECK(fx.mem.Read<std::uint32_t>(slot0_va + 4U) == 0xCAFEBABEU);
@@ -754,11 +758,11 @@ TEST_CASE("KRN-NEW-01: Multi-module KPCR+0x00 TLS directory isolates EXE and DLL
     // Live slot-0 mutations survive repeated SyncModuleTlsAcrossThreads(exe_mod) AND DLL loads.
     CHECK(fx.mem.Read<std::uint32_t>(slot0_va + 8U) == 0xA1B2C3D4U);
 
-    // DLL's _tls_index written into 0x83001620 indexes its disjoint per-thread slot in
-    // `tls_directory_addr_`, isolated from default.xex slot 0.
+    // DLL's _tls_index written into 0x83001620 indexes its negative-offset slot at
+    // `tls_static_addr_ - 4 * dll_slot`, isolated from default.xex `.tls` at `[+0, +size)`.
     const std::uint32_t dll_slot = fx.mem.Read<std::uint32_t>(0x83001620U);
     CHECK(dll_slot == 1U);
-    const std::uint32_t slot1_va = fx.mem.Read<std::uint32_t>(tls_dir_va + (dll_slot * 4U));
+    const std::uint32_t slot1_va = fx.mem.Read<std::uint32_t>(kpcr_tls_va - (dll_slot * 4U));
     REQUIRE(slot1_va != 0U);
     CHECK(slot1_va != slot0_va);
     CHECK(slot1_va != 0x83001900U);
@@ -787,8 +791,8 @@ TEST_CASE("KRN-NEW-01: Multi-module KPCR+0x00 TLS directory isolates EXE and DLL
   CHECK(fx.ks.GetOrAssignModuleTlsIndex(dll_mod) == 1U);
   CHECK(fx.mem.Read<std::uint32_t>(0x83001620U) == 1U);
 
-  // `[S6-KRN-05]`: A second DLL with stripped PE DataDirectory[9] (`tls_index_guest_addr() == 0`)
-  // still receives a fresh non-zero module TLS slot (2) instead of clobbering slot 0!
+  // `[S6-KRN-05]` + `[S7-KRN-01]`: A second DLL with stripped PE DataDirectory[9] still receives
+  // a fresh non-zero negative-offset slot (2), and dynamic KeTlsAlloc allocates slot 3 disjointly!
   auto stripped_dll_xex =
       BuildSyntheticXexWithTlsAndLanKey(0x83100000U, 0x83101000U, 0x83101900U, 8U, 32U, zero_key);
   StoreBigEndian<std::uint32_t>(reinterpret_cast<std::uint8_t*>(stripped_dll_xex.data()) + 0x04U,
@@ -801,11 +805,295 @@ TEST_CASE("KRN-NEW-01: Multi-module KPCR+0x00 TLS directory isolates EXE and DLL
   CHECK(stripped_mod->tls_index_guest_addr() == 0U);
   fx.ks.SyncModuleTlsAcrossThreads(stripped_mod);
   CHECK(fx.ks.GetOrAssignModuleTlsIndex(stripped_mod) == 2U);
-  CHECK(fx.mem.Read<std::uint32_t>(worker->tls_directory_addr() + (2U * 4U)) != 0U);
-  CHECK(fx.mem.Read<std::uint32_t>(worker->tls_directory_addr() + (2U * 4U)) !=
-        worker->tls_static_addr());
+  const auto slot2_va = fx.mem.Read<std::uint32_t>(worker->tls_static_addr() - (2U * 4U));
+  CHECK(slot2_va != 0U);
+  CHECK(slot2_va != worker->tls_static_addr());
+  CHECK(fx.ks.tls_allocator().AllocateSlot() == 3U);
 
   dll_loaded.set_value();
   worker->Join();
   CHECK(ok.load(std::memory_order_acquire));
+}
+
+TEST_CASE(
+    "S7-KRN-01 & S7-KRN-04: Real PPC64 ExecuteGuestCallback negative-offset Xenon TLS + RO "
+    "_tls_index patch",
+    "[kernel][hardening][sprint8][audit]") {
+  xello::memory::Memory mem;
+  REQUIRE(mem.Initialize());
+  xello::cpu::a64::A64Backend backend;
+  REQUIRE(backend.Initialize(&mem));
+
+  KernelState ks;
+  REQUIRE(ks.Initialize(KernelConfig{.memory = &mem, .a64_backend = &backend}));
+  RegisterXboxkrnlExports(ks);
+
+  const std::array<std::uint8_t, 16> zero_key{};
+  auto exe_xex =
+      BuildSyntheticXexWithTlsAndLanKey(0x82000000U, 0x82001000U, 0x82001800U, 8U, 32U, zero_key);
+  XexLoadResult exe_res{};
+  XexModule* exe_mod =
+      ks.module_manager().LoadModuleFromBuffer("default.xex", exe_xex, XexKeyRing{}, &exe_res);
+  REQUIRE(exe_mod != nullptr);
+  REQUIRE(exe_res.image_loaded);
+  ks.set_executable_module(exe_mod);
+
+  // Build DLL whose AddressOfIndex (0x83001620) lives in a read-only page to verify `[S7-KRN-04]`
+  // patches `_tls_index` cleanly AND restores `PageAccess::kReadOnly` afterwards!
+  auto dll_xex =
+      BuildSyntheticXexWithTlsAndLanKey(0x83000000U, 0x83001000U, 0x83001900U, 8U, 32U, zero_key);
+  {
+    auto* raw = reinterpret_cast<std::uint8_t*>(dll_xex.data());
+    StoreBigEndian<std::uint32_t>(raw + 0x04U,
+                                  static_cast<std::uint32_t>(Xex2ModuleFlags::kDllModule));
+    constexpr std::uint32_t pe_base = 0x400U;
+    constexpr std::uint32_t opt_off = pe_base + 0x80U + 24U;
+    const std::uint32_t num_dirs = 16U;
+    const std::uint32_t tls_dir_rva = 0x1600U;
+    const std::uint32_t tls_dir_sz = 24U;
+    std::memcpy(raw + opt_off + 92U, &num_dirs, 4U);
+    std::memcpy(raw + opt_off + 96U + (9U * 8U) + 0U, &tls_dir_rva, 4U);
+    std::memcpy(raw + opt_off + 96U + (9U * 8U) + 4U, &tls_dir_sz, 4U);
+    StoreBigEndian<std::uint32_t>(raw + pe_base + tls_dir_rva + 0x08U, 0x83001620U);
+    StoreBigEndian<std::uint32_t>(raw + pe_base + 0x1900U + 0U, 0x13572468U);
+    StoreBigEndian<std::uint32_t>(raw + pe_base + 0x1900U + 4U, 0xACE0B00CU);
+  }
+  XexLoadResult dll_res{};
+  XexModule* dll_mod =
+      ks.module_manager().LoadModuleFromBuffer("ro_tls_idx.dll", dll_xex, XexKeyRing{}, &dll_res);
+  REQUIRE(dll_mod != nullptr);
+  REQUIRE(dll_res.image_loaded);
+  REQUIRE(dll_mod->tls_index_guest_addr() == 0x83001620U);
+
+  // Mark the page containing `_tls_index` strictly read-only BEFORE SyncModuleTlsAcrossThreads.
+  REQUIRE(mem.Protect(0x83001000U, 0x1000U, xello::memory::PageAccess::kReadOnly));
+  REQUIRE_FALSE(mem.shadow_page_table().LoadAddress(0x83001620U).IsWritable());
+
+  ks.SyncModuleTlsAcrossThreads(dll_mod);
+  CHECK(mem.Read<std::uint32_t>(0x83001620U) == 1U);
+  // Original read-only protection must be restored after patching `_tls_index`!
+  CHECK(mem.shadow_page_table().LoadAddress(0x83001620U).Access() ==
+        xello::memory::PageAccess::kReadOnly);
+
+  // Allocate a dynamic KeTlsAlloc slot -> must get slot 2 (disjoint from DLL slot 1!).
+  const std::uint32_t dyn_slot = ks.tls_allocator().AllocateSlot();
+  REQUIRE(dyn_slot == 2U);
+
+  // Emit real PPC64 guest function at `code_va` that reads:
+  //   r10 = lwz 0(r13)            ; KPCR+0x00 == tls_static_addr_
+  //   r4  = lwz 0(r10)            ; default.xex static .tls[0]
+  //   r5  = lwz 4(r10)            ; default.xex static .tls[1]
+  //   r6  = lwz -8(r10)           ; dynamic KeTlsAlloc slot 2 (-(4 * 2))
+  //   r7  = lwz -4(r10)           ; DLL slot 1 pointer (-(4 * 1))
+  //   r8  = lwz 0(r7)             ; DLL .tls[0]
+  //   r9  = lwz 4(r7)             ; DLL .tls[1]
+  //   stw r4..r6,r8..r9 -> [r3 + 0..16], return 0x5701 in r3!
+  const auto ppc_lwz = [](std::uint32_t rt, std::uint32_t ra, std::int16_t d) -> std::uint32_t {
+    return (32U << 26U) | (rt << 21U) | (ra << 16U) | static_cast<std::uint16_t>(d);
+  };
+  const auto ppc_stw = [](std::uint32_t rs, std::uint32_t ra, std::int16_t d) -> std::uint32_t {
+    return (36U << 26U) | (rs << 21U) | (ra << 16U) | static_cast<std::uint16_t>(d);
+  };
+  const auto ppc_addi = [](std::uint32_t rt, std::uint32_t ra, std::int16_t si) -> std::uint32_t {
+    return (14U << 26U) | (rt << 21U) | (ra << 16U) | static_cast<std::uint16_t>(si);
+  };
+  constexpr std::uint32_t k_ppc_blr = 0x4E800020U;
+
+  const std::uint32_t code_va =
+      mem.AllocateVirtual(0x4000U, 0x4000U, xello::memory::PageAccess::kExecuteReadWrite);
+  const std::uint32_t out_va =
+      mem.AllocateVirtual(0x1000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
+  REQUIRE(code_va != 0U);
+  REQUIRE(out_va != 0U);
+  mem.ZeroGuest(out_va, 0x100U);
+
+  const std::array<std::uint32_t, 14> prog = {
+      ppc_lwz(10U, 13U, 0),  // r10 = KPCR+0x00 (tls_static_addr_)
+      ppc_lwz(4U, 10U, 0),   // r4 = static .tls[0]
+      ppc_lwz(5U, 10U, 4),   // r5 = static .tls[1]
+      ppc_lwz(6U, 10U, -8),  // r6 = dynamic slot 2 at -4*2
+      ppc_lwz(7U, 10U, -4),  // r7 = DLL slot 1 ptr at -4*1
+      ppc_lwz(8U, 7U, 0),    // r8 = DLL .tls[0]
+      ppc_lwz(9U, 7U, 4),    // r9 = DLL .tls[1]
+      ppc_stw(4U, 3U, 0),    // out[0] = static .tls[0]
+      ppc_stw(5U, 3U, 4),    // out[1] = static .tls[1]
+      ppc_stw(6U, 3U, 8),    // out[2] = dynamic slot 2
+      ppc_stw(8U, 3U, 12),   // out[3] = DLL .tls[0]
+      ppc_stw(9U, 3U, 16),   // out[4] = DLL .tls[1]
+      ppc_addi(3U, 0U, 0x5701), k_ppc_blr,
+  };
+  for (std::size_t i = 0U; i < prog.size(); ++i) {
+    mem.Write<std::uint32_t>(code_va + static_cast<std::uint32_t>(i * 4U), prog[i]);
+  }
+  (void)backend.InvalidateGuestRange(code_va, 0x100U);
+
+  std::atomic<std::uint64_t> cb_ret{0ULL};
+  auto thr = MakeObject<XHostThread>(&ks, "s7-krn-01-ppc64-tls", [&](XHostThread& self) {
+    REQUIRE(self.SetTlsValue(dyn_slot, 0x5701BEEFU));
+    cb_ret.store(self.ExecuteGuestCallback(code_va, out_va, 0ULL, 0ULL), std::memory_order_release);
+    return 0U;
+  });
+  REQUIRE(thr->Create(/*register_in_kernel=*/true));
+  thr->Join();
+
+  CHECK(cb_ret.load(std::memory_order_acquire) == 0x5701ULL);
+  CHECK(mem.Read<std::uint32_t>(out_va + 0U) == 0xDEADBEEFU);
+  CHECK(mem.Read<std::uint32_t>(out_va + 4U) == 0xCAFEBABEU);
+  CHECK(mem.Read<std::uint32_t>(out_va + 8U) == 0x5701BEEFU);
+  CHECK(mem.Read<std::uint32_t>(out_va + 12U) == 0x13572468U);
+  CHECK(mem.Read<std::uint32_t>(out_va + 16U) == 0xACE0B00CU);
+
+  ShutdownXboxkrnlExports(ks);
+  ks.Shutdown();
+  backend.Shutdown();
+  mem.Shutdown();
+}
+
+TEST_CASE(
+    "S7-KRN-02 & S7-KRN-04: Pointer-ref XThread reaping, abandoned CS recovery, and atomic "
+    "ObOpenObjectByPointer",
+    "[kernel][hardening][sprint8][audit]") {
+  KernelHardeningFixture fx;
+
+  // 1. `[S7-KRN-02]`: ObReferenceObjectByHandle + NtClose + exit must keep KTHREAD mapped until
+  //    ObDereferenceObject drops pointer_ref_count to 0, then reap guest resources immediately!
+  {
+    std::promise<void> release_worker;
+    auto release_f = release_worker.get_future();
+
+    auto worker = MakeObject<XHostThread>(&fx.ks, "s7-krn-02-reap", [&](XHostThread& /*self*/) {
+      release_f.wait();
+      return 0x42U;
+    });
+    REQUIRE(worker->Create(/*register_in_kernel=*/true));
+    const std::uint32_t tid = worker->thread_id();
+    const std::uint32_t kthread_va = worker->kthread_guest_addr();
+    REQUIRE(kthread_va != 0U);
+
+    std::uint32_t handle = x_invalid_handle_value;
+    REQUIRE(fx.ks.object_table().AddHandle(worker, &handle) == x_status_success);
+    CHECK(worker->handle_ref_count() == 1);
+    CHECK(worker->pointer_ref_count() == 0);
+
+    const std::uint32_t out_obj_va = fx.scratch + 0x100U;
+    auto ctx = fx.MakeCtx({handle, 0U, out_obj_va});
+    ObReferenceObjectByHandle(fx.ks, ctx);
+    REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+    REQUIRE(fx.mem.Read<std::uint32_t>(out_obj_va) == kthread_va);
+    CHECK(worker->pointer_ref_count() == 1);
+
+    // Close the handle while keeping the guest pointer reference alive.
+    ctx = fx.MakeCtx({handle});
+    NtClose(fx.ks, ctx);
+    REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+    CHECK(worker->handle_ref_count() == 0);
+    CHECK(worker->pointer_ref_count() == 1);
+
+    // Let the thread exit and confirm its guest KTHREAD stays alive for KeWaitForSingleObject!
+    release_worker.set_value();
+    worker->Join();
+    CHECK(worker->is_terminated());
+    CHECK(worker->kthread_guest_addr() == kthread_va);
+    CHECK(fx.ks.GetThreadById(tid) != nullptr);
+
+    ctx = fx.MakeCtx({kthread_va, 0U, 0U, 0U, 0U});
+    KeWaitForSingleObject(fx.ks, ctx);
+    CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_wait_0);
+
+    // Dropping the final pointer reference immediately triggers OnPointerReferencesZero -> reap!
+    ctx = fx.MakeCtx({kthread_va});
+    ObDereferenceObject(fx.ks, ctx);
+    CHECK(worker->pointer_ref_count() == 0);
+    CHECK(worker->kthread_guest_addr() == 0U);
+    CHECK(fx.ks.GetThreadById(tid) == nullptr);
+  }
+
+  // 2. `[S7-KRN-04]`: Exiting thread holding an RTL_CRITICAL_SECTION must scrub ownership and
+  //    wake peer waiters instead of deadlocking forever!
+  {
+    const std::uint32_t cs_va = fx.scratch + 0x200U;
+    auto init_ctx = fx.MakeCtx({cs_va});
+    RtlInitializeCriticalSection(fx.ks, init_ctx);
+    REQUIRE(static_cast<std::uint32_t>(init_ctx.r[3]) == x_status_success);
+
+    std::promise<void> owner_acquired;
+    std::promise<void> allow_owner_exit;
+    auto allow_exit_f = allow_owner_exit.get_future();
+
+    auto owner_thr = MakeObject<XHostThread>(&fx.ks, "s7-krn-04-cs-owner", [&](XHostThread& self) {
+      auto ctx = fx.MakeCtx({cs_va});
+      RtlEnterCriticalSection(fx.ks, ctx);
+      REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+      // Verify fast-path ownership recorded guest PKTHREAD.
+      CHECK(fx.mem.Read<std::uint32_t>(cs_va + offsetof(GuestRtlCriticalSection, owning_thread)) ==
+            self.kthread_guest_addr());
+      owner_acquired.set_value();
+      allow_exit_f.wait();
+      // Intentionally exit WITHOUT calling RtlLeaveCriticalSection!
+      return 0U;
+    });
+    REQUIRE(owner_thr->Create(/*register_in_kernel=*/true));
+    owner_acquired.get_future().wait();
+
+    std::atomic<bool> waiter_entered{false};
+    std::atomic<std::uint32_t> waiter_kthread{0U};
+    auto waiter_thr =
+        MakeObject<XHostThread>(&fx.ks, "s7-krn-04-cs-waiter", [&](XHostThread& self) {
+          waiter_kthread.store(self.kthread_guest_addr(), std::memory_order_release);
+          auto ctx = fx.MakeCtx({cs_va});
+          RtlEnterCriticalSection(fx.ks, ctx);
+          REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+          CHECK(fx.mem.Read<std::uint32_t>(cs_va +
+                                           offsetof(GuestRtlCriticalSection, owning_thread)) ==
+                self.kthread_guest_addr());
+          waiter_entered.store(true, std::memory_order_release);
+          ctx = fx.MakeCtx({cs_va});
+          RtlLeaveCriticalSection(fx.ks, ctx);
+          return 0U;
+        });
+    REQUIRE(waiter_thr->Create(/*register_in_kernel=*/true));
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    CHECK_FALSE(waiter_entered.load(std::memory_order_acquire));
+
+    // Owner exits without leaving CS -> AbandonCriticalSectionsOwnedBy wakes waiter!
+    allow_owner_exit.set_value();
+    owner_thr->Join();
+    waiter_thr->Join();
+    CHECK(waiter_entered.load(std::memory_order_acquire));
+    CHECK(waiter_kthread.load(std::memory_order_acquire) != 0U);
+    CHECK(fx.mem.Read<std::uint32_t>(cs_va + offsetof(GuestRtlCriticalSection, owning_thread)) ==
+          0U);
+    CHECK(static_cast<std::int32_t>(fx.mem.Read<std::uint32_t>(
+              cs_va + offsetof(GuestRtlCriticalSection, lock_count))) == -1);
+  }
+
+  // 3. `[S7-KRN-04]`: Atomic ObOpenObjectByPointer checks type + output writability without
+  //    leaking handles on failure.
+  {
+    auto ev = MakeObject<XEvent>(&fx.ks);
+    REQUIRE(ev->Initialize(EventType::kNotificationEvent, true));
+    const std::uint32_t ev_va = fx.scratch + 0x300U;
+    fx.ks.object_table().RegisterGuestObject(ev_va, ev.Get());
+
+    const std::uint32_t out_h_va = fx.scratch + 0x340U;
+    auto ctx = fx.MakeCtx({ev_va, 0U, out_h_va});
+    ObOpenObjectByPointer(fx.ks, ctx);
+    REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+    const auto opened_h = fx.mem.Read<std::uint32_t>(out_h_va);
+    REQUIRE(opened_h != x_invalid_handle_value);
+    CHECK(fx.ks.object_table().LookupObject<XEvent>(opened_h).Get() == ev.Get());
+    CHECK(fx.ks.object_table().RemoveHandle(opened_h) == x_status_success);
+
+    // Read-only out_handle_ptr must return STATUS_INVALID_PARAMETER and leak 0 handles.
+    const std::uint32_t ro_va =
+        fx.mem.AllocateVirtual(0x1000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
+    REQUIRE(ro_va != 0U);
+    REQUIRE(fx.mem.Protect(ro_va, 0x1000U, xello::memory::PageAccess::kReadOnly));
+    const std::size_t handles_before = fx.ks.object_table().ActiveHandleCount();
+    ctx = fx.MakeCtx({ev_va, 0U, ro_va});
+    ObOpenObjectByPointer(fx.ks, ctx);
+    CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_invalid_parameter);
+    CHECK(fx.ks.object_table().ActiveHandleCount() == handles_before);
+    REQUIRE(fx.mem.Deallocate(ro_va));
+  }
 }

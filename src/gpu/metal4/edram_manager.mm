@@ -2641,30 +2641,146 @@ bool EdramManager::UploadDepthFromGuestRam(const EdramDepthTransferRequest& requ
   return true;
 }
 
+namespace {
+
+struct ResolveSourceRect {
+  std::uint32_t x = 0U;
+  std::uint32_t y = 0U;
+  std::uint32_t width = 0U;
+  std::uint32_t height = 0U;
+};
+
+[[nodiscard]] ResolveSourceRect ComputeResolveSourceRect(const ResolveInfo& info,
+                                                         std::uint32_t rt_width,
+                                                         std::uint32_t rt_height,
+                                                         std::uint32_t dst_h) noexcept {
+  std::int64_t left = 0;
+  std::int64_t top = 0;
+  auto right = static_cast<std::int64_t>(rt_width);
+  auto bottom = static_cast<std::int64_t>(rt_height);
+
+  const bool has_win = (info.window_scissor.right > info.window_scissor.left) &&
+                       (info.window_scissor.bottom > info.window_scissor.top);
+  if (has_win) {
+    const std::int64_t ox = info.window_scissor.window_offset_disable
+                                ? 0
+                                : static_cast<std::int64_t>(info.window_offset.window_x_offset());
+    const std::int64_t oy = info.window_scissor.window_offset_disable
+                                ? 0
+                                : static_cast<std::int64_t>(info.window_offset.window_y_offset());
+    left = std::max<std::int64_t>(left, static_cast<std::int64_t>(info.window_scissor.left) + ox);
+    top = std::max<std::int64_t>(top, static_cast<std::int64_t>(info.window_scissor.top) + oy);
+    right =
+        std::min<std::int64_t>(right, static_cast<std::int64_t>(info.window_scissor.right) + ox);
+    bottom =
+        std::min<std::int64_t>(bottom, static_cast<std::int64_t>(info.window_scissor.bottom) + oy);
+  }
+
+  const bool has_screen = (info.screen_scissor.right > info.screen_scissor.left) &&
+                          (info.screen_scissor.bottom > info.screen_scissor.top);
+  if (has_screen) {
+    left = std::max<std::int64_t>(left, static_cast<std::int64_t>(info.screen_scissor.left));
+    top = std::max<std::int64_t>(top, static_cast<std::int64_t>(info.screen_scissor.top));
+    right = std::min<std::int64_t>(right, static_cast<std::int64_t>(info.screen_scissor.right));
+    bottom = std::min<std::int64_t>(bottom, static_cast<std::int64_t>(info.screen_scissor.bottom));
+  }
+
+  left = std::clamp<std::int64_t>(left, 0, static_cast<std::int64_t>(rt_width));
+  top = std::clamp<std::int64_t>(top, 0, static_cast<std::int64_t>(rt_height));
+  right = std::clamp<std::int64_t>(right, left, static_cast<std::int64_t>(rt_width));
+  bottom = std::clamp<std::int64_t>(bottom, top, static_cast<std::int64_t>(rt_height));
+
+  const auto w = static_cast<std::uint32_t>(right - left);
+  auto h = static_cast<std::uint32_t>(bottom - top);
+  if (dst_h != 0U && h > dst_h) {
+    h = dst_h;
+  }
+  return ResolveSourceRect{
+      .x = static_cast<std::uint32_t>(left),
+      .y = static_cast<std::uint32_t>(top),
+      .width = w,
+      .height = h,
+  };
+}
+
+[[nodiscard]] std::uint32_t ApplyCopyDestSliceOffset(std::uint32_t base_phys,
+                                                     const ResolveInfo& info,
+                                                     std::uint32_t dest_pitch_pixels,
+                                                     std::uint32_t slice_height_pixels,
+                                                     std::uint32_t bytes_per_pixel) noexcept {
+  if (!info.copy_dest_info.copy_dest_array()) {
+    return base_phys & xello::memory::physical_address_mask;
+  }
+  const std::uint32_t slice = info.copy_dest_info.copy_dest_slice();
+  if (slice == 0U || bytes_per_pixel == 0U) {
+    return base_phys & xello::memory::physical_address_mask;
+  }
+  const std::uint32_t aligned_w = xello::base::AlignUp(std::max(dest_pitch_pixels, 1U), 32U);
+  const std::uint32_t aligned_h = xello::base::AlignUp(std::max(slice_height_pixels, 1U), 32U);
+  const std::uint64_t slice_bytes = xello::base::AlignUp(
+      static_cast<std::uint64_t>(aligned_w) * static_cast<std::uint64_t>(aligned_h) *
+          static_cast<std::uint64_t>(bytes_per_pixel),
+      static_cast<std::uint64_t>(4096U));
+  return static_cast<std::uint32_t>(
+      (static_cast<std::uint64_t>(base_phys) + (static_cast<std::uint64_t>(slice) * slice_bytes)) &
+      static_cast<std::uint64_t>(xello::memory::physical_address_mask));
+}
+
+}  // namespace
+
+bool EdramManager::MaterializeLiveTierAToRovForResolve() {
+  if (!impl_->initialized || impl_->rov_engine == nullptr || !impl_->rov_engine->IsInitialized()) {
+    return false;
+  }
+  if (!impl_->MaterializeTierASurfacesToRov(EdramPassDesc{})) {
+    return false;
+  }
+  EdramTileTracker& tracker = impl_->ActiveTierPolicy().tile_tracker();
+  for (const auto& rec : impl_->sync_scratch) {
+    EdramPassDesc p{};
+    if (rec.is_depth) {
+      p.depth_target = EdramSurfaceDesc{
+          .active = true,
+          .is_depth = true,
+          .cleared_before_load = false,
+          .edram_base = rec.edram_base,
+          .pitch_pixels = rec.pitch_pixels,
+          .height_pixels = rec.height,
+          .msaa_samples = rec.msaa_samples,
+          .depth_format = rec.depth_format,
+      };
+    } else {
+      p.color_targets[0] = EdramSurfaceDesc{
+          .active = true,
+          .is_depth = false,
+          .cleared_before_load = false,
+          .edram_base = rec.edram_base,
+          .pitch_pixels = rec.pitch_pixels,
+          .height_pixels = rec.height,
+          .msaa_samples = rec.msaa_samples,
+          .color_format = rec.color_format,
+      };
+    }
+    tracker.CommitRenderPass(p, EdramTier::kTierB_BitExactROV);
+  }
+  return true;
+}
+
 EdramColorResolveRequest EdramManager::BuildColorResolveRequest(const ResolveInfo& info,
                                                                 std::uint32_t rt_width,
                                                                 std::uint32_t rt_height) noexcept {
   EdramColorResolveRequest req{};
   req.rt_index = std::min<std::uint32_t>(info.copy_control.copy_src_select(), 3U);
-  req.dest_base_bytes = info.copy_dest_base_phys & xello::memory::physical_address_mask;
 
   const std::uint32_t pitch = info.copy_dest_pitch.copy_dest_pitch();
   const std::uint32_t dst_h = info.copy_dest_pitch.copy_dest_height();
   req.dest_pitch_pixels = (pitch != 0U) ? pitch : rt_width;
 
-  const bool has_scissor = (info.window_scissor.right > info.window_scissor.left) &&
-                           (info.window_scissor.bottom > info.window_scissor.top);
-  req.rect_x = has_scissor ? std::min(info.window_scissor.left, rt_width) : 0U;
-  req.rect_y = has_scissor ? std::min(info.window_scissor.top, rt_height) : 0U;
-  const std::uint32_t sc_w =
-      has_scissor ? (info.window_scissor.right - info.window_scissor.left) : rt_width;
-  const std::uint32_t sc_h =
-      has_scissor ? (info.window_scissor.bottom - info.window_scissor.top) : rt_height;
-  req.rect_width = std::min(sc_w, (rt_width > req.rect_x) ? (rt_width - req.rect_x) : 0U);
-  req.rect_height = std::min(sc_h, (rt_height > req.rect_y) ? (rt_height - req.rect_y) : 0U);
-  if (dst_h != 0U && req.rect_height > dst_h) {
-    req.rect_height = dst_h;
-  }
+  const ResolveSourceRect src_rect = ComputeResolveSourceRect(info, rt_width, rt_height, dst_h);
+  req.rect_x = src_rect.x;
+  req.rect_y = src_rect.y;
+  req.rect_width = src_rect.width;
+  req.rect_height = src_rect.height;
 
   req.dest_offset_x = xello::base::ExtractBits(info.copy_dest_pixel_offset, 0U, 16U);
   req.dest_offset_y = xello::base::ExtractBits(info.copy_dest_pixel_offset, 16U, 16U);
@@ -2673,6 +2789,10 @@ EdramColorResolveRequest EdramManager::BuildColorResolveRequest(const ResolveInf
   }
   req.dest_format = info.copy_dest_info.copy_dest_format();
   req.src_rt_format = info.source_color_info.color_format();
+  const std::uint32_t slice_h = (dst_h != 0U) ? dst_h : std::max(rt_height, req.rect_height);
+  req.dest_base_bytes =
+      ApplyCopyDestSliceOffset(info.copy_dest_base_phys, info, req.dest_pitch_pixels, slice_h,
+                               ColorFormatBytesPerPixel(req.dest_format));
   req.endian = info.copy_dest_info.copy_dest_endian();
   req.sample_select = info.copy_control.copy_sample_select();
   req.exp_bias = info.copy_dest_info.copy_dest_exp_bias();
@@ -2700,20 +2820,18 @@ EdramDepthTransferRequest EdramManager::BuildDepthResolveRequest(const ResolveIn
                                                                  std::uint32_t rt_height) noexcept {
   EdramDepthTransferRequest req{};
   req.edram_base = info.source_depth_info.depth_base();
-  req.guest_base_bytes = info.copy_dest_base_phys & xello::memory::physical_address_mask;
   const std::uint32_t pitch = info.copy_dest_pitch.copy_dest_pitch();
+  const std::uint32_t dst_h = info.copy_dest_pitch.copy_dest_height();
   req.guest_pitch_pixels = (pitch != 0U) ? pitch : rt_width;
 
-  const bool has_scissor = (info.window_scissor.right > info.window_scissor.left) &&
-                           (info.window_scissor.bottom > info.window_scissor.top);
-  req.rect_x = has_scissor ? std::min(info.window_scissor.left, rt_width) : 0U;
-  req.rect_y = has_scissor ? std::min(info.window_scissor.top, rt_height) : 0U;
-  const std::uint32_t sc_w =
-      has_scissor ? (info.window_scissor.right - info.window_scissor.left) : rt_width;
-  const std::uint32_t sc_h =
-      has_scissor ? (info.window_scissor.bottom - info.window_scissor.top) : rt_height;
-  req.rect_width = std::min(sc_w, (rt_width > req.rect_x) ? (rt_width - req.rect_x) : 0U);
-  req.rect_height = std::min(sc_h, (rt_height > req.rect_y) ? (rt_height - req.rect_y) : 0U);
+  const ResolveSourceRect src_rect = ComputeResolveSourceRect(info, rt_width, rt_height, dst_h);
+  req.rect_x = src_rect.x;
+  req.rect_y = src_rect.y;
+  req.rect_width = src_rect.width;
+  req.rect_height = src_rect.height;
+  const std::uint32_t slice_h = (dst_h != 0U) ? dst_h : std::max(rt_height, req.rect_height);
+  req.guest_base_bytes =
+      ApplyCopyDestSliceOffset(info.copy_dest_base_phys, info, req.guest_pitch_pixels, slice_h, 4U);
   req.guest_offset_x = xello::base::ExtractBits(info.copy_dest_pixel_offset, 0U, 16U);
   req.guest_offset_y = xello::base::ExtractBits(info.copy_dest_pixel_offset, 16U, 16U);
   if (req.guest_offset_x >= req.guest_pitch_pixels) {

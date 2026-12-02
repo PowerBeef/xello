@@ -157,6 +157,8 @@ class GCInputDriver {
                               XInputCapabilities* out_caps) const;
   InputResult PollKeystroke(std::uint32_t user_index, std::uint32_t flags,
                             XInputKeystroke* out_keystroke);
+  [[nodiscard]] bool PollRepeatKeystroke(std::uint32_t user_index, std::uint64_t now_ns,
+                                         XInputKeystroke* out_keystroke);
 
   // macOS 27 Xbox Guide / Home button settings integration.
   [[nodiscard]] GuideButtonAction QueryGuideButtonSetting() const;
@@ -172,6 +174,8 @@ class GCInputDriver {
   [[nodiscard]] GamepadMappingConfig GetMappingConfig() const;
   void SetRumbleConfig(const RumbleMappingConfig& config);
   [[nodiscard]] RumbleMappingConfig GetRumbleConfig() const;
+  void SetKeystrokeRepeatConfig(const KeystrokeRepeatConfig& config);
+  [[nodiscard]] KeystrokeRepeatConfig GetKeystrokeRepeatConfig() const;
 
   // Pure helpers mapping macOS 27 Home action values, battery states, adaptive trigger bounds,
   // and controller classification metadata.
@@ -192,6 +196,8 @@ class GCInputDriver {
     std::uint32_t player_starts = 0U;
     std::uint32_t player_rebuilds = 0U;
     std::uint32_t dynamic_updates = 0U;
+    std::uint64_t coalesced_updates = 0U;
+    std::uint64_t scheduled_dispatches = 0U;
     float last_left_intensity = 0.0f;
     float last_right_intensity = 0.0f;
     float last_left_trigger_intensity = 0.0f;

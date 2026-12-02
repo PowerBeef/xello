@@ -180,11 +180,22 @@ class XObject {
   void RetainHandle() noexcept;
   void ReleaseHandle() noexcept;
 
+  // Guest NT pointer reference counting (ObReferenceObject*, ObLookupThreadByThreadId,
+  // ObDereferenceObject). Each guest pointer ref retains an intrusive C++ ref; when
+  // guest_pointer_ref_count_ transitions 1 -> 0, OnPointerReferencesZero() is invoked
+  // (`[S7-KRN-02]`).
+  void RetainPointerReference() noexcept;
+  bool ReleasePointerReference() noexcept;
+  void DrainGuestPointerReferencesForShutdown() noexcept;
+
   [[nodiscard]] std::int32_t ref_count() const noexcept {
     return pointer_ref_count_.load(std::memory_order_acquire);
   }
   [[nodiscard]] std::int32_t handle_ref_count() const noexcept {
-    return handle_ref_count_.load(std::memory_order_acquire);
+    return handle_ref_count_.load(std::memory_order_seq_cst);
+  }
+  [[nodiscard]] std::int32_t pointer_ref_count() const noexcept {
+    return guest_pointer_ref_count_.load(std::memory_order_seq_cst);
   }
 
   [[nodiscard]] ObjectType type() const noexcept { return type_; }
@@ -254,6 +265,8 @@ class XObject {
 
   // Invoked when handle_ref_count_ transitions 1 -> 0 (object still alive via pointer ref).
   virtual void OnAllHandlesClosed() {}
+  // Invoked when guest_pointer_ref_count_ transitions 1 -> 0 (object still alive via C++ ref).
+  virtual void OnPointerReferencesZero() {}
 
   KernelState* kernel_state_ = nullptr;
   ObjectType type_ = ObjectType::kUndefined;
@@ -268,6 +281,7 @@ class XObject {
   std::string name_;
   std::atomic<std::int32_t> pointer_ref_count_{1};
   std::atomic<std::int32_t> handle_ref_count_{0};
+  std::atomic<std::int32_t> guest_pointer_ref_count_{0};
   std::atomic<std::uint32_t> guest_object_ptr_{0U};
   std::atomic<std::uint32_t> primary_handle_{x_invalid_handle_value};
 };

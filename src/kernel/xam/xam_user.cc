@@ -473,15 +473,30 @@ void XamUserAreUsersFriends_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t out_result_ptr = ArgGuestAddr(ctx, 3U);
   const std::uint32_t overlapped_ptr = ArgGuestAddr(ctx, 4U);
 
-  if (out_result_ptr != 0U && ks.memory() != nullptr && ks.memory()->IsInitialized()) {
-    ks.memory()->Write<std::uint32_t>(out_result_ptr, 0U);  // Offline mode: not Live friends.
+  if (overlapped_ptr != 0U &&
+      (ks.memory() == nullptr ||
+       !detail::IsGuestRangeAccessible(*ks.memory(), overlapped_ptr, sizeof(GuestXamOverlapped),
+                                       /*require_write=*/true))) {
+    ReturnU32(ctx, x_error_invalid_parameter);
+    return;
+  }
+
+  std::uint32_t err = x_error_success;
+  if (out_result_ptr != 0U) {
+    if (ks.memory() == nullptr ||
+        !detail::IsGuestRangeAccessible(*ks.memory(), out_result_ptr, sizeof(std::uint32_t),
+                                        /*require_write=*/true)) {
+      err = x_error_invalid_parameter;
+    } else {
+      ks.memory()->Write<std::uint32_t>(out_result_ptr, 0U);  // Offline mode: not Live friends.
+    }
   }
   if (overlapped_ptr != 0U) {
-    CompleteOverlapped(ks, overlapped_ptr, x_error_success, x_error_success, 0U);
+    CompleteOverlapped(ks, overlapped_ptr, err, (err == x_error_success) ? 0U : err, 0U);
     ReturnU32(ctx, x_error_io_pending);
     return;
   }
-  ReturnU32(ctx, x_error_success);
+  ReturnU32(ctx, err);
 }
 
 // Ordinal 0x0217 (535): XamUserGetMembershipTierFromXUID(xuid)
@@ -535,14 +550,16 @@ void XamUserWriteProfileSettings_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx
   const std::uint32_t settings_ptr = ArgGuestAddr(ctx, 3U);
   const std::uint32_t overlapped_ptr = ArgGuestAddr(ctx, 4U);
 
+  if (overlapped_ptr != 0U &&
+      (ks.memory() == nullptr ||
+       !detail::IsGuestRangeAccessible(*ks.memory(), overlapped_ptr, sizeof(GuestXamOverlapped),
+                                       /*require_write=*/true))) {
+    ReturnU32(ctx, x_error_invalid_parameter);
+    return;
+  }
+
   const auto finish = [&](std::uint32_t err) {
     if (overlapped_ptr != 0U) {
-      if (ks.memory() == nullptr ||
-          !detail::IsGuestRangeAccessible(*ks.memory(), overlapped_ptr, sizeof(GuestXamOverlapped),
-                                          /*require_write=*/true)) {
-        ReturnU32(ctx, x_error_invalid_parameter);
-        return;
-      }
       CompleteOverlapped(ks, overlapped_ptr, err, (err == x_error_success) ? 0U : err, 0U);
       ReturnU32(ctx, x_error_io_pending);
     } else {

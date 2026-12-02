@@ -220,6 +220,9 @@ class XexModule {
   [[nodiscard]] std::uint32_t tls_index_guest_addr() const noexcept {
     return tls_index_guest_addr_;
   }
+  [[nodiscard]] const std::vector<std::uint32_t>& tls_callbacks() const noexcept {
+    return tls_callbacks_;
+  }
   [[nodiscard]] const std::vector<std::byte>& raw_xex_header() const noexcept {
     return raw_xex_header_;
   }
@@ -271,6 +274,7 @@ class XexModule {
   std::vector<PdataFunction> pdata_functions_;
   std::vector<XexImportEntry> imports_;
   std::vector<XexExportEntry> exports_;
+  std::vector<std::uint32_t> tls_callbacks_;
 };
 
 }  // namespace xello::kernel

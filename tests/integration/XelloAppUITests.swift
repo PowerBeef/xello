@@ -544,4 +544,36 @@ extension XelloAppUITests {
     }
     XCTAssertEqual(recorded.count, 12)
   }
+
+  @MainActor
+  func testSprint8TriStateBlankProfileAndNetworkModeBridgeRoundTrip() throws {
+    let blank = ProfileTomlService.loadProfile(
+      titleID: 0x584D_0001,
+      userProfilesDir: "/nonexistent/user_profiles",
+      bundledProfilesDir: nil
+    )
+    XCTAssertFalse(blank.isUserOverride)
+    XCTAssertEqual(
+      ProfileTomlService.extractQuickOverrides(from: blank.content),
+      ProfileQuickOverrides()
+    )
+
+    let capabilities = try HardwareCheck.probe()
+    let prefs = makeIsolatedPreferences()
+    let session = EmulatorSession(
+      probeResult: .success(capabilities),
+      preferences: prefs,
+      autoStartTelemetry: false
+    )
+    defer { session.shutdownSynchronously() }
+
+    XCTAssertEqual(session.preferences.networkMode, .offline)
+    XCTAssertEqual(session.bridgeNetworkMode, .offline)
+    session.updateNetworkMode(.systemLink)
+    XCTAssertEqual(session.preferences.networkMode, .systemLink)
+    XCTAssertEqual(session.bridgeNetworkMode, .systemLink)
+    session.updateNetworkMode(.offline)
+    XCTAssertEqual(session.preferences.networkMode, .offline)
+    XCTAssertEqual(session.bridgeNetworkMode, .offline)
+  }
 }

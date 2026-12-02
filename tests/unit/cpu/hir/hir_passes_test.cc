@@ -1443,7 +1443,7 @@ TEST_CASE("CPU-OPT-10: f32-exact scalar FPU tracking narrows chains and preserve
     }
   }
 
-  SECTION("Select, FpSelect, and SNaN constant quieting fold cleanly under f32-exact tracking") {
+  SECTION("Select folds under f32-exact tracking while FpSelect stays f64 (S7-CPU-05.3)") {
     HIRBuilder b;
     HIRValue* ptr = b.LoadContext(0U, TypeName::kInt32);
     HIRValue* cond = b.CompareNe(b.LoadContext(4U, TypeName::kInt32), b.LoadConstantUint32(0U));
@@ -1453,7 +1453,7 @@ TEST_CASE("CPU-OPT-10: f32-exact scalar FPU tracking narrows chains and preserve
 
     HIRValue* sel = b.Select(cond, x, y);
     HIRValue* fsel = b.FpSelect(x, y, b.LoadConstantFloat64(0.5));
-    const float snan_f32 = std::bit_cast<float>(0x7F800001U);
+    const auto snan_f32 = std::bit_cast<float>(0x7F800001U);
     HIRValue* snan_rt =
         b.Convert(widen_exact_f32(b, b.LoadConstantFloat32(snan_f32)), TypeName::kFloat32);
 
@@ -1467,7 +1467,15 @@ TEST_CASE("CPU-OPT-10: f32-exact scalar FPU tracking narrows chains and preserve
     CompilerOptions opts;
     opts.validate_after_each_pass = true;
     REQUIRE(PassManager::RunDefaultPipeline(b.Module(), opts).ok);
-    CHECK(CountOpcode(b.Module(), Opcode::kConvert) == 0U);
+
+    // Integer-predicate Select folds directly to f32, while FpSelect (`fsel`) stays f64 so
+    // FPCR.FZ=1 never flushes subnormal f32 inputs ([S7-CPU-05.3]).
+    const HIRInstr* sel_ins = FindFirstOpcode(b.Module(), Opcode::kSelect);
+    REQUIRE(sel_ins != nullptr);
+    CHECK(sel_ins->dest->type == TypeName::kFloat32);
+    const HIRInstr* fsel_ins = FindFirstOpcode(b.Module(), Opcode::kFpSelect);
+    REQUIRE(fsel_ins != nullptr);
+    CHECK(fsel_ins->dest->type == TypeName::kFloat64);
 
     const HIRInstr* sc = FindFirstOpcode(b.Module(), Opcode::kStoreContext);
     REQUIRE(sc != nullptr);
@@ -1795,5 +1803,130 @@ TEST_CASE("RegisterAllocationPass sparse backward CFG liveness handles irreducib
         }
       }
     }
+  }
+}
+
+TEST_CASE("S7-CPU-01 & S7-CPU-05.3: kLocalUnwindTarget safety, k_multi_def bounds, & CFG refresh",
+          "[hir][sprint8]") {
+  SECTION("S7-CPU-01: ContextPromotionPass treats kLocalUnwindTarget as context clobber") {
+    HIRBuilder b;
+    b.StoreContext(24U, b.LoadConstantUint64(0x1111ULL));
+    b.LocalUnwindTarget(0x82001010U);
+    HIRValue* reloaded = b.LoadContext(24U, TypeName::kInt64);
+    b.StoreContext(32U, reloaded);
+    b.Return();
+    b.Finalize();
+
+    CompilerOptions opts;
+    ContextPromotionPass cp;
+    (void)cp.Run(b.Module(), opts);
+    // Load after kLocalUnwindTarget MUST NOT be forwarded from the pre-target StoreContext!
+    CHECK(CountOpcode(b.Module(), Opcode::kLoadContext) == 1U);
+  }
+
+  SECTION(
+      "S7-CPU-01: Out-of-line kLocalUnwindTarget stays reachable & unmerged across CFG passes") {
+    HIRBuilder b;
+    HIRLabel* dispatch_lbl = b.NewLabel("unwind_disp");
+    HIRLabel* fallthrough_target = b.NewLabel("ft_target");
+    HIRLabel* pdata_catch = b.NewLabel("pdata_catch");
+
+    HIRValue* live_v = b.Add(b.LoadContext(24U, TypeName::kInt64), b.LoadConstantUint64(7ULL));
+    HIRValue* cond = b.CompareNe(b.LoadContext(32U, TypeName::kInt32), b.LoadConstantUint32(0U));
+    b.BranchTrue(cond, dispatch_lbl);
+    b.Branch(fallthrough_target);
+
+    b.MarkLabel(fallthrough_target);
+    b.LocalUnwindTarget(0x82002010U);
+    b.StoreContext(40U, live_v);
+    b.Return();
+
+    b.MarkLabel(dispatch_lbl);
+    b.Call(0x82009000U);
+    b.LocalUnwindDispatch();
+
+    // Unreachable via explicit CFG edges, reachable ONLY via kLocalUnwindDispatch (.pdata catch)!
+    b.MarkLabel(pdata_catch);
+    b.LocalUnwindTarget(0x82002080U);
+    b.StoreContext(48U, b.Add(live_v, b.LoadConstantUint64(1ULL)));
+    b.Return();
+    b.Finalize();
+
+    CompilerOptions opts;
+    opts.validate_after_each_pass = true;
+    REQUIRE(PassManager::RunDefaultPipeline(b.Module(), opts).ok);
+    CHECK(b.Module().IsCfgValid());
+    // Both kLocalUnwindTarget instructions must survive ControlFlowSimplificationPass!
+    CHECK(CountOpcode(b.Module(), Opcode::kLocalUnwindTarget) == 2U);
+    // live_v is used in pdata_catch (entered from dispatch_lbl after kCall), so RegisterAllocation
+    // MUST extend its live interval across the kCall and assign callee-saved reg or spill slot!
+    const bool safe_across_call =
+        live_v->assigned_reg.IsSpilled() ||
+        (live_v->assigned_reg.IsAllocated() &&
+         ((opts.callee_saved_gpr_mask & (1U << live_v->assigned_reg.reg_index)) != 0U));
+    CHECK(safe_across_call);
+  }
+
+  SECTION(
+      "S7-CPU-05.3: k_multi_def synthetic value widens interval across all defs without dupes") {
+    HIRBuilder b;
+    HIRLabel* b2 = b.NewLabel("b2");
+    HIRLabel* b3 = b.NewLabel("b3");
+    HIRValue* cond = b.CompareNe(b.LoadContext(0U, TypeName::kInt32), b.LoadConstantUint32(0U));
+    HIRValue* shared = b.Add(b.LoadContext(8U, TypeName::kInt32), b.LoadConstantUint32(1U));
+    b.BranchTrue(cond, b3);
+
+    b.MarkLabel(b2);
+    // Synthetic second definition targeting the same HIRValue* (non-SSA k_multi_def path).
+    HIRInstr* second_def = b.Module().AllocInstr(Opcode::kAdd, 0U, 0U);
+    second_def->dest = shared;
+    second_def->SetSrc1(b.LoadContext(16U, TypeName::kInt32));
+    second_def->SetSrc2(b.LoadConstantUint32(2U));
+    b.CurrentBlock()->AppendInstr(second_def);
+    b.Branch(b3);
+
+    b.MarkLabel(b3);
+    b.StoreContext(24U, shared);
+    b.Return();
+    b.Finalize();
+
+    CompilerOptions opts;
+    ControlFlowAnalysisPass cfa;
+    cfa.Run(b.Module(), opts);
+    RegisterAllocationPass ra;
+    REQUIRE(ra.Run(b.Module(), opts));
+
+    // Interval must cover BOTH the first def in entry AND the second def in b2 AND use in b3!
+    const std::uint32_t first_def_ord = shared->def->ordinal;
+    const std::uint32_t second_def_ord = second_def->ordinal;
+    CHECK(shared->live_start <= first_def_ord);
+    CHECK(shared->live_end >= second_def_ord);
+    CHECK(shared->assigned_reg.IsValid());
+  }
+
+  SECTION(
+      "S7-CPU-05.3: MemorySequenceCombinationPass + PassManager refresh CFG after InvalidateCfg") {
+    HIRBuilder b;
+    HIRLabel* loop = b.NewLabel("llsc_loop");
+    HIRValue* ea = b.LoadContext(24U, TypeName::kInt32);
+    HIRValue* delta = b.LoadContext(32U, TypeName::kInt32);
+    b.Branch(loop);
+
+    b.MarkLabel(loop);
+    HIRValue* old_v = b.LoadAcquireReserve(ea, TypeName::kInt32, MemFlags::kNone);
+    HIRValue* next_v = b.Add(old_v, delta);
+    HIRValue* ok = b.StoreReleaseConditional(ea, next_v, MemFlags::kNone);
+    b.BranchFalse(ok, loop);
+    b.StoreContext(40U, old_v);
+    b.Return();
+    b.Finalize();
+
+    PassManager pm;
+    pm.AddPass<ControlFlowAnalysisPass>();
+    pm.AddPass<MemorySequenceCombinationPass>();
+    const PassRunResult res = pm.Run(b.Module(), CompilerOptions{});
+    REQUIRE(res.ok);
+    CHECK(CountOpcode(b.Module(), Opcode::kAtomicAdd) == 1U);
+    CHECK(b.Module().IsCfgValid());
   }
 }

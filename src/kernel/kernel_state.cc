@@ -5,6 +5,7 @@
 
 #include "xello/base/bit_ops.h"
 #include "xello/base/clock.h"
+#include "xello/base/endian.h"
 #include "xello/base/logging.h"
 #include "xello/base/threading.h"
 #include "xello/cpu/a64/a64_backend.h"
@@ -71,7 +72,6 @@ bool KernelState::Initialize(const KernelConfig& config) {
   {
     std::scoped_lock tls_lock(module_tls_mutex_);
     module_tls_indices_.clear();
-    next_dll_tls_index_ = 1U;
   }
   title_id_ = 0U;
   media_id_ = 0U;
@@ -255,7 +255,6 @@ void KernelState::Shutdown() {
   {
     std::scoped_lock tls_lock(module_tls_mutex_);
     module_tls_indices_.clear();
-    next_dll_tls_index_ = 1U;
   }
   ke_timestamp_bundle_guest_addr_.store(0U, std::memory_order_release);
   {
@@ -791,10 +790,14 @@ std::uint16_t KernelState::GetOrAssignModuleTlsIndex(const XexModule* module) {
   if (const auto it = module_tls_indices_.find(key); it != module_tls_indices_.end()) {
     return it->second;
   }
-  if (next_dll_tls_index_ >= max_tls_modules) {
+  // Allocate DLL TLS index from the unified 1-based negative-offset TlsAllocator (`slot >= 1`) so
+  // DLL `.tls` block pointers at `tls_static_addr_ - 4 * slot` never collide with dynamic
+  // `KeTlsAlloc` slots (`[S7-KRN-01]`).
+  const std::uint32_t slot = tls_allocator_.AllocateSlot();
+  if (slot == invalid_tls_slot || slot == 0U || slot > max_tls_slots) {
     return 0xFFFFU;
   }
-  const std::uint16_t assigned = next_dll_tls_index_++;
+  const auto assigned = static_cast<std::uint16_t>(slot);
   module_tls_indices_[key] = assigned;
   return assigned;
 }
@@ -804,13 +807,61 @@ void KernelState::SyncModuleTlsAcrossThreads(XexModule* module) {
     return;
   }
   const std::uint16_t tls_idx = GetOrAssignModuleTlsIndex(module);
-  if (tls_idx >= max_tls_modules) {
+  if (tls_idx > max_tls_slots) {
     return;
   }
   const std::uint32_t idx_va = module->tls_index_guest_addr();
-  if (idx_va != 0U && memory_->shadow_page_table().LoadAddress(idx_va).IsWritable() &&
-      memory_->shadow_page_table().LoadAddress(idx_va + 3U).IsWritable()) {
-    memory_->Write<std::uint32_t>(idx_va, static_cast<std::uint32_t>(tls_idx));
+  if (idx_va != 0U && static_cast<std::uint64_t>(idx_va) + 4ULL <= 0x100000000ULL &&
+      !memory::Memory::OverlapsMmioWindow(idx_va, 4U)) {
+    const auto first_entry = memory_->shadow_page_table().LoadAddress(idx_va);
+    const auto last_entry = memory_->shadow_page_table().LoadAddress(idx_va + 3U);
+    if (first_entry.IsAllocated() && last_entry.IsAllocated()) {
+      const auto value = static_cast<std::uint32_t>(tls_idx);
+      if (first_entry.IsWritable() && last_entry.IsWritable()) {
+        memory_->Write<std::uint32_t>(idx_va, value);
+      } else if (memory::Memory::IsPhysicalMirrorAddress(idx_va) &&
+                 memory::Memory::IsPhysicalMirrorAddress(idx_va + 3U)) {
+        // `[S7-KRN-04]`: Patch read-only physical mirror pages directly via the permanently-RW
+        // 512 MiB `physical_ram_backing_rw_` alias without calling `mprotect` on physical backing.
+        std::array<std::uint8_t, 4> be_bytes{};
+        base::StoreBigEndian<std::uint32_t>(be_bytes.data(), value);
+        for (std::uint32_t i = 0U; i < 4U; ++i) {
+          const std::uint32_t phys = memory::Memory::PhysicalMirrorToPhysical(idx_va + i);
+          *memory_->TranslatePhysical(phys) = be_bytes[i];
+          memory_->dirty_tracker().MarkPhysicalAddressDirty(phys);
+        }
+      } else {
+        // `[S7-KRN-04]`: Patch read-only `.rdata`/`.data` pages in TitleHeap / VirtualHeap by
+        // temporarily elevating write permission (matching `ExportResolver::WritePatchedU32`).
+        const auto first_page = base::AlignDown<std::uint32_t>(idx_va, memory::guest_page_size_4k);
+        const auto last_page =
+            base::AlignDown<std::uint32_t>(idx_va + 3U, memory::guest_page_size_4k);
+        const memory::PageAccess prev0 = memory_->QueryProtect(first_page);
+        const bool rw0 = !memory::HasWriteAccess(prev0);
+        memory::PageAccess prev1 = prev0;
+        bool rw1 = false;
+        if (rw0) {
+          (void)memory_->Protect(first_page, memory::guest_page_size_4k,
+                                 memory::CombinePageAccess(prev0, memory::PageAccess::kReadWrite));
+        }
+        if (last_page != first_page) {
+          prev1 = memory_->QueryProtect(last_page);
+          rw1 = !memory::HasWriteAccess(prev1);
+          if (rw1) {
+            (void)memory_->Protect(
+                last_page, memory::guest_page_size_4k,
+                memory::CombinePageAccess(prev1, memory::PageAccess::kReadWrite));
+          }
+        }
+        memory_->Write<std::uint32_t>(idx_va, value);
+        if (rw1) {
+          (void)memory_->Protect(last_page, memory::guest_page_size_4k, prev1);
+        }
+        if (rw0) {
+          (void)memory_->Protect(first_page, memory::guest_page_size_4k, prev0);
+        }
+      }
+    }
   }
   const std::vector<ObjectRef<XThread>> threads = GetAllThreads();
   for (const auto& thread : threads) {

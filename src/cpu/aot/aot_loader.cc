@@ -418,11 +418,15 @@ AotLoadResult AotLoader::LoadArchive(const AotArchive& archive, const AotRuntime
     return result;
   }
 
-  // Swap out any previous arena cleanly (resets indirection slots + unregisters old arena first).
-  Unload();
-  arena_base_ = static_cast<std::uint8_t*>(new_arena);
-  arena_size_ = aligned_arena_bytes;
-  bound_code_cache_ = &code_cache;
+  // Retire any previous arena safely without unmapping (in case guest threads are executing inside
+  // it during a live reload) — Unload() unmaps both active and retired arenas after threads stop.
+  DeactivateDispatchOnly(&code_cache);
+  {
+    std::unique_lock lock(state_mutex_);
+    arena_base_ = static_cast<std::uint8_t*>(new_arena);
+    arena_size_ = aligned_arena_bytes;
+    bound_code_cache_ = &code_cache;
+  }
   (void)a64::A64ExceptionHandler::RegisterGuestCodeArena(arena_base_, arena_size_);
   warm_boot_wx_toggles_.store(1ULL, std::memory_order_release);
   gameplay_wx_toggles_.store(0ULL, std::memory_order_release);
@@ -530,7 +534,7 @@ AotLoadResult AotLoader::LoadArchive(const AotArchive& archive, const AotRuntime
   return result;
 }
 
-void AotLoader::Unload() {
+void AotLoader::DeactivateDispatchOnly(a64::A64CodeCache* code_cache) {
   smc_listener_guard_.Reset();
   std::uint8_t* old_base = nullptr;
   std::size_t old_size = 0U;
@@ -542,10 +546,39 @@ void AotLoader::Unload() {
     direct_callers_of_.clear();
     old_base = arena_base_;
     old_size = arena_size_;
+    old_cache = (code_cache != nullptr) ? code_cache : bound_code_cache_;
+    if (old_base != nullptr && old_size > 0U) {
+      retired_arenas_.push_back(RetiredArena{.base = old_base, .size = old_size});
+    }
+    arena_base_ = nullptr;
+    arena_size_ = 0U;
+    bound_code_cache_ = nullptr;
+  }
+  if (old_base != nullptr && old_size > 0U && old_cache != nullptr && old_cache->IsInitialized()) {
+    const auto host_begin = reinterpret_cast<std::uintptr_t>(old_base);
+    const auto host_end = host_begin + old_size;
+    (void)old_cache->ResetHostRangeToResolve(host_begin, host_end);
+  }
+}
+
+void AotLoader::Unload() {
+  smc_listener_guard_.Reset();
+  std::uint8_t* old_base = nullptr;
+  std::size_t old_size = 0U;
+  a64::A64CodeCache* old_cache = nullptr;
+  std::vector<RetiredArena> to_unmap;
+  {
+    std::unique_lock lock(state_mutex_);
+    loaded_functions_.clear();
+    page_to_functions_.clear();
+    direct_callers_of_.clear();
+    old_base = arena_base_;
+    old_size = arena_size_;
     old_cache = bound_code_cache_;
     arena_base_ = nullptr;
     arena_size_ = 0U;
     bound_code_cache_ = nullptr;
+    to_unmap.swap(retired_arenas_);
   }
   if (old_base != nullptr && old_size > 0U) {
     const auto host_begin = reinterpret_cast<std::uintptr_t>(old_base);
@@ -555,6 +588,12 @@ void AotLoader::Unload() {
     }
     a64::A64ExceptionHandler::UnregisterGuestCodeArena(old_base);
     ::munmap(old_base, old_size);
+  }
+  for (const RetiredArena& retired : to_unmap) {
+    if (retired.base != nullptr && retired.size > 0U) {
+      a64::A64ExceptionHandler::UnregisterGuestCodeArena(retired.base);
+      ::munmap(retired.base, retired.size);
+    }
   }
 }
 
@@ -663,6 +702,11 @@ std::size_t AotLoader::active_function_count() const {
     }
   }
   return count;
+}
+
+std::size_t AotLoader::retired_arena_count() const {
+  std::shared_lock lock(state_mutex_);
+  return retired_arenas_.size();
 }
 
 }  // namespace xello::cpu::aot

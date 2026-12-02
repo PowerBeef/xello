@@ -90,7 +90,12 @@ class AotLoader {
                                           memory::ShadowPageTable* shadow_table = nullptr,
                                           a64::JitSymbolTable* symbol_table = nullptr);
 
-  // Unmaps the MAP_JIT AOT arena and clears internal tracking tables.
+  // Unlinks all active AOT indirection slots back to Tier-1 JIT while retaining mapped MAP_JIT
+  // arena pages in `retired_arenas_` until Unload() (after all guest threads stop — S7-CPU-05.1).
+  void DeactivateDispatchOnly(a64::A64CodeCache* code_cache = nullptr);
+
+  // Unmaps the active and all retired MAP_JIT AOT arenas and clears internal tracking tables.
+  // Must only be called after all guest execution threads have stopped.
   void Unload();
 
   // 4 KiB SMC safety: atomically clears ONLY AOT functions covering any 4 KiB guest page in
@@ -115,6 +120,7 @@ class AotLoader {
   }
   [[nodiscard]] std::size_t arena_capacity_bytes() const noexcept { return arena_size_; }
   [[nodiscard]] std::size_t active_function_count() const;
+  [[nodiscard]] std::size_t retired_arena_count() const;
   [[nodiscard]] std::uint64_t warm_boot_wx_toggles() const noexcept {
     return warm_boot_wx_toggles_.load(std::memory_order_acquire);
   }
@@ -136,8 +142,14 @@ class AotLoader {
     bool active = true;
   };
 
+  struct RetiredArena {
+    std::uint8_t* base = nullptr;
+    std::size_t size = 0U;
+  };
+
   std::uint8_t* arena_base_ = nullptr;
   std::size_t arena_size_ = 0U;
+  std::vector<RetiredArena> retired_arenas_;
   a64::A64CodeCache* bound_code_cache_ = nullptr;
   a64::A64Backend::SmcListenerGuard smc_listener_guard_;
   double last_warm_load_ms_ = 0.0;

@@ -23,6 +23,7 @@
 #include "xello/gpu/metal4/metal4_graphics_system.h"
 #include "xello/gpu/metal4/metalfx_presenter.h"
 #include "xello/gpu/metal4/pipeline_cache.h"
+#include "xello/gpu/metal4/texture_cache.h"
 #include "xello/gpu/ucode/module_info.h"
 #include "xello/hid/gamepad_mapping.h"
 #include "xello/hid/input_system.h"
@@ -173,58 +174,6 @@ void AppendCanonicalPatchEntry(std::vector<std::uint8_t>& buf, const PatchDataEn
       break;
     }
   }
-}
-
-// Mixes the canonical SHA-256 of all actually applied load-time PatchDataEntries into the base
-// XEX2 SHA-256 so toggled or edited code patches get an isolated .xlaot warm cache without
-// loading stale unpatched AOT code or clobbering the unpatched cache (S6-KRN-04).
-[[nodiscard]] std::array<std::uint8_t, 32> ComputePatchedModuleSha256(
-    const kernel::XexModule& mod, const Patcher& patcher, const PatchApplyResult& patch_res) {
-  const std::array<std::uint8_t, 32> base_sha = DeriveModuleSha256(mod);
-  if (patch_res.patches_applied == 0U || patch_res.entries_written == 0U) {
-    return base_sha;
-  }
-
-  std::unordered_map<std::string_view, std::size_t> remaining_applied;
-  for (const std::string& name : patch_res.applied_patch_names) {
-    ++remaining_applied[name];
-  }
-
-  constexpr std::string_view k_domain = "XELLO_PATCHED_AOT_V1";
-  std::vector<std::uint8_t> payload;
-  payload.reserve(k_domain.size() + base_sha.size() + (patch_res.entries_written * 16U));
-  payload.insert(payload.end(), reinterpret_cast<const std::uint8_t*>(k_domain.data()),
-                 reinterpret_cast<const std::uint8_t*>(k_domain.data()) + k_domain.size());
-  payload.insert(payload.end(), base_sha.begin(), base_sha.end());
-
-  bool hashed_any_entry = false;
-  for (const PatchFile& pf : patcher.patch_files()) {
-    if (!pf.MatchesTitle(mod.title_id(), mod.headers().sha256_hex)) {
-      continue;
-    }
-    for (const PatchEntry& patch : pf.patches) {
-      if (!patch.is_enabled) {
-        continue;
-      }
-      const auto it = remaining_applied.find(patch.name);
-      if (it == remaining_applied.end() || it->second == 0U) {
-        continue;
-      }
-      --it->second;
-      for (const PatchDataEntry& entry : patch.entries) {
-        if (entry.ByteSize() == 0U) {
-          continue;
-        }
-        AppendCanonicalPatchEntry(payload, entry);
-        hashed_any_entry = true;
-      }
-    }
-  }
-
-  if (!hashed_any_entry) {
-    return base_sha;
-  }
-  return cpu::aot::ComputeSha256(payload);
 }
 
 [[nodiscard]] bool IsOnMainThread() noexcept {
@@ -440,6 +389,137 @@ void RegisterRuntimeCVars() {
   (void)reg.Register<std::int64_t>(
       "telemetry", "capture_frame", -1,
       "Legacy alias for gpu.capture_frame (-1 = disabled, >=0 = capture frame index)");
+
+  cpu::a64::RegisterA64CVars();
+  cpu::aot::RegisterAotCVars();
+  gpu::metal4::RegisterTextureCacheCVars();
+  gpu::metal4::RegisterShaderCacheCVars();
+  if (!reg.Find("cpu.rpres_12bit_recip").has_value()) {
+    (void)reg.Register<bool>(
+        "cpu", "rpres_12bit_recip", true,
+        "Enable ARMv8.7 FEAT_RPRES 12-bit FRECPE/FRSQRTE under VSCR.NJ=1 when supported by SoC");
+  }
+  if (!reg.Find("cpu.aot_worker_threads").has_value()) {
+    (void)reg.Register<std::uint64_t>(
+        "cpu", "aot_worker_threads", 2ULL,
+        "Background QOS_CLASS_UTILITY Tier-2 AOT compiler worker count");
+  }
+  if (!reg.Find("gpu.texture_cache_budget_mib").has_value()) {
+    (void)reg.Register<std::uint64_t>("gpu", "texture_cache_budget_mib", 1536ULL,
+                                      "Resident GPU texture cache LRU budget in MiB");
+  }
+  if (!reg.Find("gpu.compiler_threads").has_value()) {
+    (void)reg.Register<std::uint64_t>("gpu", "compiler_threads", 2ULL,
+                                      "Background QOS_CLASS_UTILITY MTL4Compiler worker count");
+  }
+}
+
+std::array<std::uint8_t, 32> Emulator::DerivePatchedModuleSha256(
+    const kernel::XexModule& primary_mod, const Patcher& patcher,
+    const std::filesystem::path& patch_overrides_dir,
+    std::span<const std::unique_ptr<kernel::XexModule>> loaded_modules) {
+  const std::array<std::uint8_t, 32> base_sha = DeriveModuleSha256(primary_mod);
+
+  struct DepModuleDigest {
+    std::string lower_name;
+    std::uint32_t base_addr = 0U;
+    std::uint32_t mapped_size = 0U;
+    std::array<std::uint8_t, 32> sha256{};
+  };
+  std::vector<DepModuleDigest> dep_modules;
+  for (const auto& mod : loaded_modules) {
+    if (mod == nullptr || mod.get() == &primary_mod) {
+      continue;
+    }
+    dep_modules.push_back(DepModuleDigest{
+        .lower_name = ToLowerAscii(mod->name()),
+        .base_addr = mod->base_address(),
+        .mapped_size = mod->mapped_size(),
+        .sha256 = DeriveModuleSha256(*mod),
+    });
+  }
+  std::ranges::sort(dep_modules, [](const DepModuleDigest& a, const DepModuleDigest& b) {
+    if (a.lower_name != b.lower_name) {
+      return a.lower_name < b.lower_name;
+    }
+    if (a.base_addr != b.base_addr) {
+      return a.base_addr < b.base_addr;
+    }
+    return a.mapped_size < b.mapped_size;
+  });
+
+  const PatchUserOverrideStore::OverrideMap user_overrides =
+      (!patch_overrides_dir.empty() && primary_mod.title_id() != 0U)
+          ? PatchUserOverrideStore::LoadOverrides(patch_overrides_dir, primary_mod.title_id())
+          : PatchUserOverrideStore::OverrideMap{};
+  std::vector<std::pair<std::string, bool>> sorted_overrides(user_overrides.begin(),
+                                                             user_overrides.end());
+  std::ranges::sort(sorted_overrides,
+                    [](const auto& a, const auto& b) { return a.first < b.first; });
+
+  constexpr std::string_view k_domain = "XELLO_PATCHED_AOT_V2";
+  std::vector<std::uint8_t> payload;
+  payload.reserve(k_domain.size() + base_sha.size() + (dep_modules.size() * 48U) + 128U);
+  payload.insert(payload.end(), reinterpret_cast<const std::uint8_t*>(k_domain.data()),
+                 reinterpret_cast<const std::uint8_t*>(k_domain.data()) + k_domain.size());
+  payload.insert(payload.end(), base_sha.begin(), base_sha.end());
+
+  AppendLe32(payload, static_cast<std::uint32_t>(dep_modules.size()));
+  for (const DepModuleDigest& dep : dep_modules) {
+    AppendLe32(payload, static_cast<std::uint32_t>(dep.lower_name.size()));
+    payload.insert(
+        payload.end(), reinterpret_cast<const std::uint8_t*>(dep.lower_name.data()),
+        reinterpret_cast<const std::uint8_t*>(dep.lower_name.data()) + dep.lower_name.size());
+    AppendLe32(payload, dep.base_addr);
+    AppendLe32(payload, dep.mapped_size);
+    payload.insert(payload.end(), dep.sha256.begin(), dep.sha256.end());
+  }
+
+  AppendLe32(payload, static_cast<std::uint32_t>(sorted_overrides.size()));
+  for (const auto& [name, enabled] : sorted_overrides) {
+    AppendLe32(payload, static_cast<std::uint32_t>(name.size()));
+    payload.insert(payload.end(), reinterpret_cast<const std::uint8_t*>(name.data()),
+                   reinterpret_cast<const std::uint8_t*>(name.data()) + name.size());
+    payload.push_back(enabled ? 1U : 0U);
+  }
+
+  bool hashed_any_patch_entry = false;
+  for (const PatchFile& pf : patcher.patch_files()) {
+    bool matches_loaded = pf.MatchesTitle(primary_mod.title_id(), primary_mod.headers().sha256_hex);
+    if (!matches_loaded) {
+      for (const auto& mod : loaded_modules) {
+        if (mod != nullptr && pf.MatchesTitle(mod->title_id(), mod->headers().sha256_hex)) {
+          matches_loaded = true;
+          break;
+        }
+      }
+    }
+    if (!matches_loaded) {
+      continue;
+    }
+    for (const PatchEntry& patch : pf.patches) {
+      const auto ov_it = user_overrides.find(patch.name);
+      const bool eff_enabled = (ov_it != user_overrides.end()) ? ov_it->second : patch.is_enabled;
+      if (!eff_enabled) {
+        continue;
+      }
+      AppendLe32(payload, static_cast<std::uint32_t>(patch.name.size()));
+      payload.insert(payload.end(), reinterpret_cast<const std::uint8_t*>(patch.name.data()),
+                     reinterpret_cast<const std::uint8_t*>(patch.name.data()) + patch.name.size());
+      for (const PatchDataEntry& entry : patch.entries) {
+        if (entry.ByteSize() == 0U) {
+          continue;
+        }
+        AppendCanonicalPatchEntry(payload, entry);
+        hashed_any_patch_entry = true;
+      }
+    }
+  }
+
+  if (dep_modules.empty() && sorted_overrides.empty() && !hashed_any_patch_entry) {
+    return base_sha;
+  }
+  return cpu::aot::ComputeSha256(payload);
 }
 
 Emulator::ScopedSharedLifecycleLock::ScopedSharedLifecycleLock(const Emulator& emu) {
@@ -514,8 +594,10 @@ bool Emulator::InitializeLocked(const EmulatorConfig& config) {
   // Register Phase 8 Tier-2 AOT, Persistent Shader Archive, eDRAM/Readback, MetalFX/VRR/EDR,
   // APU, HID, Network, Runtime, and XAM license CVars so per-TitleID profiles apply cleanly.
   RegisterRuntimeCVars();
+  cpu::a64::RegisterA64CVars();
   cpu::aot::RegisterAotCVars();
   memory::RegisterMemoryCVars();
+  gpu::metal4::RegisterTextureCacheCVars();
   gpu::metal4::RegisterShaderCacheCVars();
   gpu::metal4::RegisterMetalFxCVars();
   gpu::metal4::RegisterEdramModeCVar();
@@ -675,17 +757,21 @@ bool Emulator::InitializeLocked(const EmulatorConfig& config) {
 
   if (config_.network_factory) {
     network_system_ = config_.network_factory();
-  } else if (config_.network_backend == NetworkBackendKind::kMac) {
-    const net::NetworkCVarSettings net_cvars = net::GetNetworkCVarSettings();
-    net::MacNetworkConfig mac_net_cfg{};
-    mac_net_cfg.apply_cvar_overrides = true;
-    mac_net_cfg.mode = net::ParseNetworkMode(net_cvars.mode);
-    mac_net_cfg.system_link_port = net_cvars.system_link_port;
-    mac_net_cfg.bonjour_enabled = net_cvars.bonjour_enabled;
-    mac_net_cfg.rest_endpoint = net_cvars.rest_endpoint;
-    network_system_ = std::make_unique<net::MacNetworkSystem>(mac_net_cfg);
   } else {
-    network_system_ = std::make_unique<net::NullNetworkSystem>();
+    const net::NetworkCVarSettings net_cvars = net::GetNetworkCVarSettings();
+    const net::NetworkMode net_mode = net::ParseNetworkMode(net_cvars.mode);
+    if (config_.network_backend == NetworkBackendKind::kMac ||
+        net_mode != net::NetworkMode::kOffline) {
+      net::MacNetworkConfig mac_net_cfg{};
+      mac_net_cfg.apply_cvar_overrides = true;
+      mac_net_cfg.mode = net_mode;
+      mac_net_cfg.system_link_port = net_cvars.system_link_port;
+      mac_net_cfg.bonjour_enabled = net_cvars.bonjour_enabled;
+      mac_net_cfg.rest_endpoint = net_cvars.rest_endpoint;
+      network_system_ = std::make_shared<net::MacNetworkSystem>(mac_net_cfg);
+    } else {
+      network_system_ = std::make_shared<net::NullNetworkSystem>();
+    }
   }
   if (network_system_ == nullptr || !network_system_->Initialize()) {
     XELLO_LOG_ERROR(base::LogCategory::kRuntime, "Emulator failed to initialize INetworkSystem");
@@ -712,21 +798,7 @@ bool Emulator::InitializeLocked(const EmulatorConfig& config) {
   }
 
   // Wrap lazy JIT resolution to feed Tier-2 AOT CFG profiling (zero lock contention on hot path).
-  if (aot_cache_.IsInitialized()) {
-    a64_backend_->SetResolveCallback([this](std::uint32_t guest_addr) -> void* {
-      if (kernel_state_ == nullptr) {
-        return nullptr;
-      }
-      void* host_code = kernel_state_->ResolveAndCompileGuestFunction(guest_addr);
-      if (host_code != nullptr && !kernel_state_->hle_dispatcher().IsThunkAddress(guest_addr)) {
-        (void)aot_cache_.RecordFunctionEntry(guest_addr);
-        if ((resolve_calls_since_enqueue_.fetch_add(1U, std::memory_order_relaxed) & 15U) == 15U) {
-          (void)aot_cache_.EnqueueHotFunctions(16U);
-        }
-      }
-      return host_code;
-    });
-  }
+  InstallAotResolveCallbackLocked(aot_cache_.IsInitialized() && aot_cache_.Stats().enabled);
 
   // 6. Register complete HLE export suites (xboxkrnl.exe, xam.xex, xbdm.xex).
   kernel::xboxkrnl::RegisterXboxkrnlExports(*kernel_state_);
@@ -742,11 +814,14 @@ bool Emulator::InitializeLocked(const EmulatorConfig& config) {
         std::memory_order_release);
   }
 
-  // 7. Load optional load-time binary patches directory (*.patch.toml).
+  // 7. Load optional load-time binary patches directory (*.patch.toml) + user overrides.
   if (!config_.patches_dir.empty()) {
     std::error_code ec;
     if (fs::is_directory(config_.patches_dir, ec)) {
       const PatchDirectoryLoadResult patch_load = patcher_.LoadDirectory(config_.patches_dir);
+      if (!config_.patch_overrides_dir.empty()) {
+        (void)patcher_.ApplyUserOverrides(config_.patch_overrides_dir);
+      }
       XELLO_LOG_INFO(base::LogCategory::kRuntime, "Loaded {} patch(es) from {} file(s) in '{}'",
                      patch_load.patches_loaded, patch_load.files_loaded,
                      config_.patches_dir.string());
@@ -804,7 +879,8 @@ bool Emulator::ResetForTitleRelaunchLocked(std::vector<std::uint8_t> preserved_l
     a64_backend_->SetExternCallHandler({});
     a64_backend_->SetTrapHandler({});
   }
-  if (aot_cache_.IsInitialized()) {
+  {
+    std::scoped_lock aot_lock(aot_session_mutex_);
     aot_cache_.Shutdown();
   }
   if (a64_backend_ != nullptr) {
@@ -919,21 +995,7 @@ bool Emulator::ResetForTitleRelaunchLocked(std::vector<std::uint8_t> preserved_l
     return false;
   }
 
-  if (aot_cache_.IsInitialized()) {
-    a64_backend_->SetResolveCallback([this](std::uint32_t guest_addr) -> void* {
-      if (kernel_state_ == nullptr) {
-        return nullptr;
-      }
-      void* host_code = kernel_state_->ResolveAndCompileGuestFunction(guest_addr);
-      if (host_code != nullptr && !kernel_state_->hle_dispatcher().IsThunkAddress(guest_addr)) {
-        (void)aot_cache_.RecordFunctionEntry(guest_addr);
-        if ((resolve_calls_since_enqueue_.fetch_add(1U, std::memory_order_relaxed) & 15U) == 15U) {
-          (void)aot_cache_.EnqueueHotFunctions(16U);
-        }
-      }
-      return host_code;
-    });
-  }
+  InstallAotResolveCallbackLocked(aot_cache_.IsInitialized() && aot_cache_.Stats().enabled);
 
   kernel::xboxkrnl::RegisterXboxkrnlExports(*kernel_state_);
   const kernel::xam::XamConfig xam_cfg = BuildXamConfig(config_);
@@ -1175,7 +1237,8 @@ void Emulator::ShutdownLocked() {
     a64_backend_->SetExternCallHandler({});
     a64_backend_->SetTrapHandler({});
   }
-  if (aot_cache_.IsInitialized()) {
+  {
+    std::scoped_lock aot_lock(aot_session_mutex_);
     aot_cache_.Shutdown();
   }
   if (a64_backend_ != nullptr) {
@@ -1509,6 +1572,11 @@ BootReport Emulator::ExecuteLoadedTitle(kernel::XexModule* primary_module, std::
     }
   }
 
+  if (network_system_ != nullptr && network_system_->mode() != net::NetworkMode::kOffline &&
+      primary_module->title_id() != 0U) {
+    (void)network_system_->PublishSystemLinkService({}, primary_module->title_id(), 0U);
+  }
+
   // Notify bridge/host observers once per-TitleID profile CVars have settled so deferred
   // CAMetalLayer attachment and main-thread EDR/VRR sync run with final profile settings.
   PostProfileAppliedCallback post_profile_cb;
@@ -1528,31 +1596,13 @@ BootReport Emulator::ExecuteLoadedTitle(kernel::XexModule* primary_module, std::
   telemetry_.SetAppliedPatches(patch_res.patches_applied, patch_res.bytes_written);
 
   // 2b. Phase 8 Tier-2 AOT Cache (.pdata registration + single-shot MAP_JIT warm-boot load) &
-  //     Persistent Metal 4.1 Shader Archive open. Mix any applied load-time binary patches into
-  //     the .xlaot cache key so toggled/edited patches never collide with unpatched warm code.
-  if (aot_cache_.IsInitialized() && aot_cache_.Stats().enabled) {
-    std::vector<cpu::aot::PdataFunctionRange> pdata_ranges;
-    for (const auto& mod : kernel_state_->module_manager().modules()) {
-      pdata_ranges.reserve(pdata_ranges.size() + mod->pdata_functions().size());
-      for (const kernel::PdataFunction& fn : mod->pdata_functions()) {
-        if (fn.begin_address != 0U && fn.end_address > fn.begin_address) {
-          pdata_ranges.push_back(cpu::aot::PdataFunctionRange{
-              .start_addr = fn.begin_address,
-              .end_addr = fn.end_address,
-          });
-        }
-      }
+  //     Persistent Metal 4.1 Shader Archive open. Mix any applied load-time binary patches,
+  //     PatchUserOverrideStore toggles, and dependent loaded XEX modules into the .xlaot key.
+  {
+    std::scoped_lock aot_lock(aot_session_mutex_);
+    if (aot_cache_.IsInitialized() && aot_cache_.Stats().enabled) {
+      InitializeAndLoadAotCacheForActiveModule(*primary_module, &report);
     }
-    if (!pdata_ranges.empty()) {
-      aot_cache_.RegisterPdataFunctions(pdata_ranges);
-    }
-
-    const std::array<std::uint8_t, 32> xex_sha256 =
-        ComputePatchedModuleSha256(*primary_module, patcher_, patch_res);
-    const cpu::aot::AotLoadResult warm_res = aot_cache_.TryLoadWarmCache(xex_sha256);
-    report.aot_warm_cache_loaded = warm_res.ok;
-    report.aot_warm_loaded_functions = warm_res.loaded_function_count;
-    report.aot_warm_load_ms = warm_res.warm_load_ms;
   }
 
   if (graphics_system_ != nullptr && primary_module->title_id() != 0U) {
@@ -1577,8 +1627,11 @@ BootReport Emulator::ExecuteLoadedTitle(kernel::XexModule* primary_module, std::
     return report;
   }
 
-  if (aot_cache_.IsInitialized() && aot_cache_.Stats().enabled) {
-    (void)aot_cache_.RecordFunctionEntry(primary_module->entry_point());
+  {
+    std::scoped_lock aot_lock(aot_session_mutex_);
+    if (aot_cache_.IsInitialized() && aot_cache_.Stats().enabled) {
+      (void)aot_cache_.RecordFunctionEntry(primary_module->entry_point());
+    }
   }
 
   // Snapshot pre-launch compiled function count (excludes pre-compiled HLE stubs).
@@ -1898,8 +1951,11 @@ std::size_t Emulator::InvalidateGuestCodeRange(std::uint32_t guest_addr, std::ui
   }
   SharedLifecycleLock lifecycle_lock(*this);
   std::size_t invalidated = 0U;
-  if (aot_cache_.IsInitialized()) {
-    invalidated += aot_cache_.InvalidateGuestRange(guest_addr, size);
+  {
+    std::scoped_lock aot_lock(aot_session_mutex_);
+    if (aot_cache_.IsInitialized()) {
+      invalidated += aot_cache_.InvalidateGuestRange(guest_addr, size);
+    }
   }
   if (a64_backend_ != nullptr && a64_backend_->IsInitialized()) {
     invalidated += a64_backend_->InvalidateGuestRange(guest_addr, size);
@@ -1907,7 +1963,76 @@ std::size_t Emulator::InvalidateGuestCodeRange(std::uint32_t guest_addr, std::ui
   return invalidated;
 }
 
+void Emulator::InstallAotResolveCallbackLocked(bool aot_enabled) {
+  if (a64_backend_ == nullptr || !a64_backend_->IsInitialized() || kernel_state_ == nullptr) {
+    return;
+  }
+  if (aot_enabled) {
+    a64_backend_->SetResolveCallback([this](std::uint32_t guest_addr) -> void* {
+      if (kernel_state_ == nullptr) {
+        return nullptr;
+      }
+      void* host_code = kernel_state_->ResolveAndCompileGuestFunction(guest_addr);
+      if (host_code != nullptr && !kernel_state_->hle_dispatcher().IsThunkAddress(guest_addr)) {
+        std::scoped_lock aot_lock(aot_session_mutex_);
+        if (aot_cache_.IsInitialized() && aot_cache_.Stats().enabled) {
+          (void)aot_cache_.RecordFunctionEntry(guest_addr);
+          if ((resolve_calls_since_enqueue_.fetch_add(1U, std::memory_order_relaxed) & 15U) ==
+              15U) {
+            (void)aot_cache_.EnqueueHotFunctions(16U);
+          }
+        }
+      }
+      return host_code;
+    });
+  } else {
+    a64_backend_->SetResolveCallback([this](std::uint32_t guest_addr) -> void* {
+      return (kernel_state_ != nullptr) ? kernel_state_->ResolveAndCompileGuestFunction(guest_addr)
+                                        : nullptr;
+    });
+  }
+}
+
+void Emulator::InitializeAndLoadAotCacheForActiveModule(const kernel::XexModule& primary_mod,
+                                                        BootReport* out_report) {
+  if (!aot_cache_.IsInitialized() || !aot_cache_.Stats().enabled || kernel_state_ == nullptr) {
+    return;
+  }
+  const auto& loaded_mods = kernel_state_->module_manager().modules();
+  std::vector<cpu::aot::PdataFunctionRange> pdata_ranges;
+  for (const auto& mod : loaded_mods) {
+    if (mod == nullptr) {
+      continue;
+    }
+    pdata_ranges.reserve(pdata_ranges.size() + mod->pdata_functions().size());
+    for (const kernel::PdataFunction& fn : mod->pdata_functions()) {
+      if (fn.begin_address != 0U && fn.end_address > fn.begin_address) {
+        pdata_ranges.push_back(cpu::aot::PdataFunctionRange{
+            .start_addr = fn.begin_address,
+            .end_addr = fn.end_address,
+        });
+      }
+    }
+  }
+  if (!pdata_ranges.empty()) {
+    aot_cache_.RegisterPdataFunctions(pdata_ranges);
+  }
+
+  const std::array<std::uint8_t, 32> xex_sha256 =
+      DerivePatchedModuleSha256(primary_mod, patcher_, config_.patch_overrides_dir, loaded_mods);
+  const cpu::aot::AotLoadResult warm_res = aot_cache_.TryLoadWarmCache(xex_sha256);
+  if (out_report != nullptr) {
+    out_report->aot_warm_cache_loaded = warm_res.ok;
+    out_report->aot_warm_loaded_functions = warm_res.loaded_function_count;
+    out_report->aot_warm_load_ms = warm_res.warm_load_ms;
+  }
+  if (primary_mod.entry_point() != 0U) {
+    (void)aot_cache_.RecordFunctionEntry(primary_mod.entry_point());
+  }
+}
+
 void Emulator::SyncRuntimeCVarsToSubsystems(bool sync_explicit_readback) {
+  SharedLifecycleLock lifecycle_lock(*this);
   auto& cvars = base::CVarRegistry::Instance();
   const gpu::metal4::MetalFxCVarSettings fx_cvars = gpu::metal4::GetMetalFxCVarSettings();
   const gpu::metal4::UpscalerMode upscaler = gpu::metal4::ParseUpscalerMode(fx_cvars.upscaler);
@@ -1933,6 +2058,50 @@ void Emulator::SyncRuntimeCVarsToSubsystems(bool sync_explicit_readback) {
     }
   }
 
+  // Activate or reconfigure MacNetworkSystem when net.mode transitions (e.g. via TitleProfile or
+  // Settings) before guest threads begin active Winsock calls.
+  if (!config_.network_factory &&
+      (kernel_state_ == nullptr || kernel_state_->ActiveThreadCount() == 0U)) {
+    const net::NetworkCVarSettings net_cvars = net::GetNetworkCVarSettings();
+    const net::NetworkMode desired_net_mode = net::ParseNetworkMode(net_cvars.mode);
+    const bool need_mac_backend = (config_.network_backend == NetworkBackendKind::kMac) ||
+                                  (desired_net_mode != net::NetworkMode::kOffline);
+    const bool cur_is_mac =
+        (network_system_ != nullptr && network_system_->BackendName() == "macos");
+    const bool mode_mismatch =
+        (network_system_ == nullptr || network_system_->mode() != desired_net_mode ||
+         (need_mac_backend && !cur_is_mac));
+    if (mode_mismatch) {
+      std::shared_ptr<net::INetworkSystem> replacement;
+      if (need_mac_backend) {
+        net::MacNetworkConfig mac_net_cfg{};
+        mac_net_cfg.apply_cvar_overrides = true;
+        mac_net_cfg.mode = desired_net_mode;
+        mac_net_cfg.system_link_port = net_cvars.system_link_port;
+        mac_net_cfg.bonjour_enabled = net_cvars.bonjour_enabled;
+        mac_net_cfg.rest_endpoint = net_cvars.rest_endpoint;
+        replacement = std::make_shared<net::MacNetworkSystem>(mac_net_cfg);
+      } else {
+        replacement = std::make_shared<net::NullNetworkSystem>();
+      }
+      if (replacement != nullptr && replacement->Initialize()) {
+        if (kernel_state_ != nullptr) {
+          kernel_state_->SetNetworkSystem(nullptr);
+        }
+        if (network_system_ != nullptr) {
+          network_system_->Shutdown();
+        }
+        network_system_ = std::move(replacement);
+        if (kernel_state_ != nullptr) {
+          kernel_state_->SetNetworkSystem(network_system_.get());
+          if (desired_net_mode != net::NetworkMode::kOffline && kernel_state_->title_id() != 0U) {
+            (void)network_system_->PublishSystemLinkService({}, kernel_state_->title_id(), 0U);
+          }
+        }
+      }
+    }
+  }
+
   if (a64_backend_ != nullptr && a64_backend_->IsInitialized()) {
     cpu::aot::AotCacheConfig desired_aot = cpu::aot::AotCacheConfig::FromCVars();
     if (!config_.enable_aot_cache) {
@@ -1941,38 +2110,37 @@ void Emulator::SyncRuntimeCVarsToSubsystems(bool sync_explicit_readback) {
     if (!config_.aot_cache_dir.empty()) {
       desired_aot.cache_dir = config_.aot_cache_dir;
     }
+
+    std::unique_lock aot_lock(aot_session_mutex_);
     const bool cur_initialized = aot_cache_.IsInitialized();
     const cpu::aot::AotCacheStats cur_stats = aot_cache_.Stats();
-    if (!cur_initialized || cur_stats.enabled != desired_aot.enabled) {
+
+    if (!desired_aot.enabled) {
+      if (cur_initialized && cur_stats.enabled) {
+        aot_lock.unlock();
+        InstallAotResolveCallbackLocked(false);
+        aot_lock.lock();
+        // S7-RT-01: Unlink AOT dispatch slots & stop worker while keeping .xlaot MAP_JIT pages
+        // mapped until Shutdown() after guest threads join!
+        aot_cache_.DeactivateLiveSession();
+        (void)aot_cache_.Initialize(a64_backend_.get(), desired_aot);
+      } else if (!cur_initialized) {
+        (void)aot_cache_.Initialize(a64_backend_.get(), desired_aot);
+        aot_lock.unlock();
+        InstallAotResolveCallbackLocked(false);
+      }
+    } else if (!cur_initialized || !cur_stats.enabled) {
       if (cur_initialized) {
-        aot_cache_.Shutdown();
+        aot_cache_.DeactivateLiveSession();
       }
-      if (aot_cache_.Initialize(a64_backend_.get(), desired_aot) && kernel_state_ != nullptr) {
-        if (desired_aot.enabled) {
-          a64_backend_->SetResolveCallback([this](std::uint32_t guest_addr) -> void* {
-            if (kernel_state_ == nullptr) {
-              return nullptr;
-            }
-            void* host_code = kernel_state_->ResolveAndCompileGuestFunction(guest_addr);
-            if (host_code != nullptr &&
-                !kernel_state_->hle_dispatcher().IsThunkAddress(guest_addr)) {
-              (void)aot_cache_.RecordFunctionEntry(guest_addr);
-              if ((resolve_calls_since_enqueue_.fetch_add(1U, std::memory_order_relaxed) & 15U) ==
-                  15U) {
-                (void)aot_cache_.EnqueueHotFunctions(16U);
-              }
-            }
-            return host_code;
-          });
-        } else {
-          a64_backend_->SetResolveCallback([this](std::uint32_t guest_addr) -> void* {
-            return (kernel_state_ != nullptr)
-                       ? kernel_state_->ResolveAndCompileGuestFunction(guest_addr)
-                       : nullptr;
-          });
+      if (aot_cache_.Initialize(a64_backend_.get(), desired_aot)) {
+        if (kernel_state_ != nullptr && kernel_state_->executable_module() != nullptr) {
+          InitializeAndLoadAotCacheForActiveModule(*kernel_state_->executable_module(), nullptr);
         }
+        aot_lock.unlock();
+        InstallAotResolveCallbackLocked(true);
       }
-    } else if (cur_initialized) {
+    } else {
       aot_cache_.profiler().SetHotThreshold(desired_aot.hot_threshold);
     }
   }
@@ -2305,9 +2473,12 @@ bool Emulator::HasAttachedPresentationLayer() const noexcept {
 
 TelemetrySnapshot Emulator::CaptureTelemetry() const noexcept {
   SharedLifecycleLock lifecycle_lock(*this);
-  TelemetrySnapshot snap =
-      telemetry_.Capture(graphics_system_.get(), audio_system_.get(), input_system_.get(),
-                         aot_cache_.IsInitialized() ? &aot_cache_ : nullptr);
+  TelemetrySnapshot snap{};
+  {
+    std::scoped_lock aot_lock(aot_session_mutex_);
+    snap = telemetry_.Capture(graphics_system_.get(), audio_system_.get(), input_system_.get(),
+                              aot_cache_.IsInitialized() ? &aot_cache_ : nullptr);
+  }
   if (dynamic_cast<const gpu::metal4::Metal4GraphicsSystem*>(graphics_system_.get()) == nullptr) {
     std::scoped_lock lock(presentation_mutex_);
     snap.upscaler_mode = static_cast<std::uint8_t>(upscaler_mode_);

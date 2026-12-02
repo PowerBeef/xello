@@ -16,6 +16,7 @@
 #include <set>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace xello::cpu::ppc {
@@ -152,11 +153,69 @@ PpcTranslateResult TranslateCfgImpl(const PpcFunctionCfg& cfg, ReadWordFn&& read
     }
   }
 
+  std::unordered_set<std::uint32_t> switch_target_pcs;
+  for (const PpcSwitchTable& sw : cfg.switch_tables) {
+    for (const std::uint32_t target : sw.targets) {
+      switch_target_pcs.insert(target);
+    }
+  }
+
+  // [S7-CPU-04]: Identify linked calls and loop PC spans so non-loop interior branch targets
+  // (e.g. MSVC SEH __except / continuation labels) and explicit .pdata `extra_unwind_targets`
+  // register as kLocalUnwindTarget labels without inhibiting hot-loop FPCR/LICM optimizations.
+  bool has_linked_calls = false;
+  for (const PpcCfgEdge& e : cfg.edges) {
+    if (e.kind == PpcCfgEdgeKind::kExternalCall) {
+      has_linked_calls = true;
+      break;
+    }
+  }
+  std::vector<std::pair<std::uint32_t, std::uint32_t>> loop_spans;
+  for (const PpcCfgEdge& e : cfg.edges) {
+    if ((e.kind == PpcCfgEdgeKind::kUnconditionalBranch ||
+         e.kind == PpcCfgEdgeKind::kConditionalBranch) &&
+        e.from_block_start >= e.to_addr) {
+      loop_spans.emplace_back(e.to_addr, e.from_block_start);
+    }
+  }
+  if (!has_linked_calls || loop_spans.empty()) {
+    for (const PpcBasicBlock& blk : cfg.blocks) {
+      for (std::uint32_t pc = blk.start_addr; pc < blk.end_addr; pc += 4U) {
+        const DecodedInstr insn = DecodeInstruction(read_word(pc), pc);
+        if (insn.lk_bit && ((insn.opcode == PpcOpcode::kB && insn.branch_target != pc + 4U) ||
+                            insn.opcode == PpcOpcode::kBc || insn.opcode == PpcOpcode::kBclr ||
+                            insn.opcode == PpcOpcode::kBcctr)) {
+          has_linked_calls = true;
+        }
+        if (!insn.lk_bit && (insn.opcode == PpcOpcode::kB || insn.opcode == PpcOpcode::kBc) &&
+            insn.branch_target <= pc && block_labels.contains(insn.branch_target)) {
+          loop_spans.emplace_back(insn.branch_target, blk.start_addr);
+        }
+      }
+    }
+  }
+  auto is_in_loop_span = [&](std::uint32_t addr) noexcept -> bool {
+    for (const auto& [lo, hi] : loop_spans) {
+      if (addr >= lo && addr <= hi) {
+        return true;
+      }
+    }
+    return false;
+  };
+  std::unordered_set<std::uint32_t> extra_unwind_set(
+      options.scan_options.extra_unwind_targets.begin(),
+      options.scan_options.extra_unwind_targets.end());
+
   std::uint32_t emitted_insns = 0U;
   for (std::size_t bi = 0U; bi < ordered_blocks.size(); ++bi) {
     const PpcBasicBlock& blk = *ordered_blocks[bi];
     builder.SetGuestPc(blk.start_addr);
     builder.MarkLabel(block_labels.at(blk.start_addr));
+    if (extra_unwind_set.contains(blk.start_addr) ||
+        (has_linked_calls && bi > 0U && !switch_target_pcs.contains(blk.start_addr) &&
+         !is_in_loop_span(blk.start_addr))) {
+      ctx.EmitLocalUnwindTarget(blk.start_addr);
+    }
 
     for (std::uint32_t pc = blk.start_addr; pc < blk.end_addr; pc += 4U) {
       builder.SetGuestPc(pc);
@@ -242,8 +301,9 @@ PpcTranslateResult TranslateCfgImpl(const PpcFunctionCfg& cfg, ReadWordFn&& read
   return result;
 }
 
-[[nodiscard]] PpcFunctionCfg BuildSliceCfg(std::span<const std::uint32_t> instructions,
-                                           std::uint32_t base_pc) {
+[[nodiscard]] PpcFunctionCfg BuildSliceCfg(
+    std::span<const std::uint32_t> instructions, std::uint32_t base_pc,
+    std::span<const std::uint32_t> extra_unwind_targets = {}) {
   PpcFunctionCfg cfg{};
   cfg.start_addr = base_pc;
   const std::uint64_t span_bytes = static_cast<std::uint64_t>(instructions.size()) * 4ULL;
@@ -278,6 +338,9 @@ PpcTranslateResult TranslateCfgImpl(const PpcFunctionCfg& cfg, ReadWordFn&& read
   };
 
   enqueue(base_pc);
+  for (const std::uint32_t target : extra_unwind_targets) {
+    enqueue(target);
+  }
 
   while (!worklist.empty()) {
     std::uint32_t pc = worklist.front();
@@ -397,7 +460,8 @@ PpcTranslateResult PpcFrontend::TranslateFunction(const memory::Memory& memory,
 PpcTranslateResult PpcFrontend::TranslateInstructionSlice(
     std::span<const std::uint32_t> be_instructions, std::uint32_t base_pc, hir::HIRBuilder& builder,
     const PpcFrontendOptions& options) {
-  const PpcFunctionCfg cfg = BuildSliceCfg(be_instructions, base_pc);
+  const PpcFunctionCfg cfg =
+      BuildSliceCfg(be_instructions, base_pc, options.scan_options.extra_unwind_targets);
   return TranslateCfgImpl(
       cfg,
       [&](std::uint32_t pc) {

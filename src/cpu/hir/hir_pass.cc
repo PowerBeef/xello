@@ -104,6 +104,10 @@ PassRunResult PassManager::Run(HIRModule& module, const CompilerOptions& options
     if (modified) {
       ++result.passes_modified;
     }
+    if (!module.IsCfgValid()) {
+      ControlFlowAnalysisPass cfa;
+      cfa.Run(module, options);
+    }
     if (options.validate_after_each_pass) {
       auto vr = HIRValidator::Validate(module);
       if (!vr.valid) {

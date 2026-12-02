@@ -109,7 +109,8 @@ PrimitiveConversionResult ConvertPrimitiveIndices(
     PrimitiveType src_type, IndexFormat idx_fmt, Endian endian,
     std::span<const std::uint8_t> raw_indices, std::uint32_t index_count, bool reset_enabled,
     std::uint32_t reset_index, std::vector<std::uint32_t>& out_indices, PrimitiveType* out_dst_type,
-    std::vector<RectListSynthesisRecord>* out_rect_records = nullptr);
+    std::vector<RectListSynthesisRecord>* out_rect_records = nullptr,
+    std::uint32_t base_byte_offset = 0U);
 
 // Auto-indexed overload (no guest index buffer: synthesizes sequential indices starting at
 // `base_index`, converting non-Metal topologies identically to the indexed overload).

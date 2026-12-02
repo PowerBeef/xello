@@ -1880,7 +1880,10 @@ void RtlInitializeCriticalSection(KernelState& ks, cpu::ppc::PPCContext& ctx) {
       coord.NotifyAllLocked();
     }
   } else {
+    // Write unlocked guest fields BEFORE registering in state->critical_sections so thread-exit
+    // abandonment cleanup (`[S7-KRN-04]`) tracks every initialized CS with zero uninit race.
     write_init_fields(mem);
+    (void)GetOrCreateCriticalSection(ks, cs_ptr);
   }
   ReturnStatus(ctx, x_status_success);
 }
@@ -1997,6 +2000,21 @@ void RtlEnterCriticalSection(KernelState& ks, cpu::ppc::PPCContext& ctx) {
         view.OwningThread().store(caller_be, std::memory_order_release);
         ReturnStatus(ctx, x_status_success);
         return;
+      }
+
+      // Recover statically-initialized / untracked critical sections whose owning XThread already
+      // exited without releasing the lock (`[S7-KRN-04]`).
+      const std::uint32_t owner_id =
+          base::ByteSwap(view.OwningThread().load(std::memory_order_acquire));
+      if (owner_id != 0U && owner_id != caller_id) {
+        if (ObjectRef<XThread> owner_thr = ks.object_table().LookupByGuestPtr<XThread>(owner_id);
+            owner_thr && owner_thr->is_terminated()) {
+          view.LockCount().store(EncodeBeI32(host_cs->waiter_count), std::memory_order_release);
+          view.RecursionCount().store(k_be_one, std::memory_order_relaxed);
+          view.OwningThread().store(caller_be, std::memory_order_release);
+          ReturnStatus(ctx, x_status_success);
+          return;
+        }
       }
 
       ++host_cs->waiter_count;
@@ -2230,6 +2248,72 @@ void RtlLeaveCriticalSection(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     }
   }
   ReturnStatus(ctx, x_status_success);
+}
+
+void AbandonCriticalSectionsOwnedBy(KernelState& ks, std::uint32_t kthread_guest_addr,
+                                    std::uint32_t thread_id) {
+  if (kthread_guest_addr == 0U && thread_id == 0U) {
+    return;
+  }
+  const auto state = GetXboxkrnlState(ks);
+  if (state->critical_section_entry_count.load(std::memory_order_acquire) == 0U) {
+    return;
+  }
+
+  // Snapshot tracked critical sections under sync_mutex, then release sync_mutex BEFORE locking
+  // WaitCoordinator::mutex() so lock ordering stays strictly acyclic.
+  std::vector<std::pair<std::uint32_t, std::shared_ptr<CriticalSectionHostState>>> snapshot;
+  {
+    std::scoped_lock lock(state->sync_mutex);
+    snapshot.reserve(state->critical_sections.size());
+    for (const auto& [ptr, entry] : state->critical_sections) {
+      if (entry != nullptr) {
+        snapshot.emplace_back(ptr, entry);
+      }
+    }
+  }
+  if (snapshot.empty()) {
+    return;
+  }
+
+  const auto matches_owner = [&](std::uint32_t owner_id) noexcept {
+    return owner_id != 0U && ((kthread_guest_addr != 0U && owner_id == kthread_guest_addr) ||
+                              (thread_id != 0U && owner_id == thread_id));
+  };
+
+  WaitCoordinator& coord = ks.wait_coordinator();
+  std::scoped_lock lock(coord.mutex());
+  bool should_notify = false;
+
+  for (const auto& [cs_ptr, host_cs] : snapshot) {
+    if (FastGuestCsView view{}; TryGetFastGuestCs(ks.memory(), cs_ptr, &view)) {
+      const std::uint32_t owner_id =
+          base::ByteSwap(view.OwningThread().load(std::memory_order_acquire));
+      if (matches_owner(owner_id)) {
+        view.RecursionCount().store(0U, std::memory_order_relaxed);
+        view.OwningThread().store(0U, std::memory_order_release);
+        if (host_cs->waiter_count > 0) {
+          view.LockCount().store(EncodeBeI32(host_cs->waiter_count - 1), std::memory_order_release);
+          host_cs->released_for_waiter = true;
+          should_notify = true;
+        } else {
+          view.LockCount().store(k_be_unlocked_lock_count, std::memory_order_release);
+        }
+      }
+    }
+    if (matches_owner(host_cs->fallback_owner_thread_id)) {
+      host_cs->fallback_owner_thread_id = 0U;
+      host_cs->fallback_recursion_count = 0;
+      SyncGuestCriticalSectionFallbackFields(ks.memory(), cs_ptr, *host_cs);
+      if (host_cs->fallback_waiter_count > 0) {
+        should_notify = true;
+      }
+    }
+  }
+
+  if (should_notify) {
+    coord.NotifyAllLocked();
+  }
 }
 
 void KfAcquireSpinLock(KernelState& ks, cpu::ppc::PPCContext& ctx) {
@@ -2479,25 +2563,36 @@ void KeTlsFree(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 
 void KeTlsGetValue(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t slot = ArgU32(ctx, 0U);
+  if (slot == 0U || slot > max_tls_slots) {
+    ReturnU32(ctx, 0U);
+    return;
+  }
   if (XThread* cur = XThread::GetCurrentThread(); cur != nullptr) {
     ReturnU32(ctx, cur->GetTlsValue(slot));
     return;
   }
   memory::Memory* mem = ks.memory();
-  if (ctx.r[13] != 0ULL && slot < max_tls_slots && mem != nullptr && mem->IsInitialized()) {
-    // Non-XThread fallback: resolve dynamic TLS slot array via KPCR+0x100 -> KTHREAD+0x68
-    // (tls_address) so we NEVER read or corrupt static `.tls` data at KPCR+0x00!
+  if (ctx.r[13] != 0ULL && mem != nullptr && mem->IsInitialized()) {
+    // Non-XThread fallback: resolve unified Xenon negative-offset TLS slot `tls_base - 4 * slot`
+    // via KPCR+0x00 (falling back to KTHREAD+0x68 if KPCR+0x00 is unpopulated).
     const auto kpcr_va = static_cast<std::uint32_t>(ctx.r[13]);
+    const std::uint32_t byte_off = slot * static_cast<std::uint32_t>(sizeof(std::uint32_t));
     if (mem->shadow_page_table().LoadAddress(kpcr_va).IsAllocated()) {
+      const auto kpcr_tls = mem->Read<std::uint32_t>(kpcr_va + offsetof(GuestKpcr, tls_ptr));
+      std::uint32_t kthread_tls = 0U;
       const auto kthread_va =
           mem->Read<std::uint32_t>(kpcr_va + offsetof(GuestKpcr, current_thread));
       if (kthread_va != 0U && mem->shadow_page_table().LoadAddress(kthread_va).IsAllocated()) {
-        const auto tls_addr =
-            mem->Read<std::uint32_t>(kthread_va + offsetof(GuestKthread, tls_address));
-        if (tls_addr != 0U &&
-            mem->shadow_page_table().LoadAddress(tls_addr + (slot * 4U)).IsAllocated()) {
-          ReturnU32(ctx, mem->Read<std::uint32_t>(tls_addr + (slot * 4U)));
-          return;
+        kthread_tls = mem->Read<std::uint32_t>(kthread_va + offsetof(GuestKthread, tls_address));
+      }
+      const std::uint32_t candidates[2] = {kpcr_tls, kthread_tls};
+      for (const std::uint32_t tls_base : candidates) {
+        if (tls_base >= byte_off) {
+          const std::uint32_t slot_va = tls_base - byte_off;
+          if (IsGuestRangeAllocated(mem, slot_va, sizeof(std::uint32_t))) {
+            ReturnU32(ctx, mem->Read<std::uint32_t>(slot_va));
+            return;
+          }
         }
       }
     }
@@ -2516,7 +2611,7 @@ void KeTlsGetValue(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 void KeTlsSetValue(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t slot = ArgU32(ctx, 0U);
   const std::uint32_t value = ArgU32(ctx, 1U);
-  if (slot >= max_tls_slots) {
+  if (slot == 0U || slot > max_tls_slots) {
     ReturnBool(ctx, false);
     return;
   }
@@ -2526,20 +2621,27 @@ void KeTlsSetValue(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   }
   memory::Memory* mem = ks.memory();
   if (ctx.r[13] != 0ULL && mem != nullptr && mem->IsInitialized()) {
-    // Non-XThread fallback: resolve dynamic TLS slot array via KPCR+0x100 -> KTHREAD+0x68
-    // (tls_address) so we NEVER corrupt static `.tls` data at KPCR+0x00!
+    // Non-XThread fallback: resolve unified Xenon negative-offset TLS slot `tls_base - 4 * slot`
+    // via KPCR+0x00 (falling back to KTHREAD+0x68 if KPCR+0x00 is unpopulated).
     const auto kpcr_va = static_cast<std::uint32_t>(ctx.r[13]);
+    const std::uint32_t byte_off = slot * static_cast<std::uint32_t>(sizeof(std::uint32_t));
     if (mem->shadow_page_table().LoadAddress(kpcr_va).IsAllocated()) {
+      const auto kpcr_tls = mem->Read<std::uint32_t>(kpcr_va + offsetof(GuestKpcr, tls_ptr));
+      std::uint32_t kthread_tls = 0U;
       const auto kthread_va =
           mem->Read<std::uint32_t>(kpcr_va + offsetof(GuestKpcr, current_thread));
       if (kthread_va != 0U && mem->shadow_page_table().LoadAddress(kthread_va).IsAllocated()) {
-        const auto tls_addr =
-            mem->Read<std::uint32_t>(kthread_va + offsetof(GuestKthread, tls_address));
-        if (tls_addr != 0U &&
-            mem->shadow_page_table().LoadAddress(tls_addr + (slot * 4U)).IsAllocated()) {
-          mem->Write<std::uint32_t>(tls_addr + (slot * 4U), value);
-          ReturnBool(ctx, true);
-          return;
+        kthread_tls = mem->Read<std::uint32_t>(kthread_va + offsetof(GuestKthread, tls_address));
+      }
+      const std::uint32_t candidates[2] = {kpcr_tls, kthread_tls};
+      for (const std::uint32_t tls_base : candidates) {
+        if (tls_base >= byte_off) {
+          const std::uint32_t slot_va = tls_base - byte_off;
+          if (IsGuestRangeWritable(mem, slot_va, sizeof(std::uint32_t))) {
+            mem->Write<std::uint32_t>(slot_va, value);
+            ReturnBool(ctx, true);
+            return;
+          }
         }
       }
     }

@@ -948,10 +948,12 @@ TEST_CASE("WaitMultiple WaitAny/WaitAll and alertable-wait APC delivery",
   fiber_thread->Join();
   CHECK(fiber_thread->exit_code() == 77U);
 
-  // TlsAllocator full lifecycle.
+  // TlsAllocator full lifecycle (1-based negative-offset Xenon TLS slots 1..max_tls_slots).
   TlsAllocator& tls = ks.tls_allocator();
+  CHECK_FALSE(tls.IsSlotAllocated(0U));
+  CHECK_FALSE(tls.FreeSlot(0U));
   std::vector<std::uint32_t> slots;
-  for (std::uint32_t i = 0U; i < max_tls_slots; ++i) {
+  for (std::uint32_t i = 1U; i <= max_tls_slots; ++i) {
     const std::uint32_t s = tls.AllocateSlot();
     REQUIRE(s == i);
     CHECK(tls.IsSlotAllocated(s));
@@ -1147,8 +1149,8 @@ TEST_CASE("Live 6-thread MAP_JIT r13 KPCR/TLS + HLE thunk + FPCR + 10 zero-leak 
         PpcLwz(10U, 13U, 0x00),       // r10 = KPCR.tls_ptr (direct static `.tls` base)
         PpcStw(3U, 10U, 0x00),        // static_tls[0] = start_param (r3)
         PpcLwz(11U, 13U, 0x100),      // r11 = KPCR.current_thread (KTHREAD*)
-        PpcLwz(9U, 11U, 0x68),        // r9 = KTHREAD.tls_address (dynamic KeTlsAlloc slots)
-        PpcStw(3U, 9U, 0x10),         // dynamic TLS[4] = start_param (r3)
+        PpcLwz(9U, 11U, 0x68),        // r9 = KTHREAD.tls_address (unified Xenon TLS base)
+        PpcStw(3U, 9U, -0x10),        // dynamic TLS slot 4 at -(4 * 4) = -0x10(r9)
         PpcLwz(5U, 10U, 0x00),        // r5 = static_tls[0] (verifies direct KPCR+0x00!)
         PpcLbz(6U, 13U, 0x10C),       // r6 = KPCR.current_cpu (0..5)
         PpcLwz(7U, 11U, 0x14C),       // r7 = KTHREAD.thread_id (+0x14C)

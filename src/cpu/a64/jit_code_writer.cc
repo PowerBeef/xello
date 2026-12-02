@@ -69,7 +69,7 @@ int AllowlistWriteInstructionCallback(void* raw_ctx) {
   if (ctx == nullptr || ctx->dst == nullptr) {
     return -1;
   }
-  *ctx->dst = ctx->word;
+  __atomic_store_n(ctx->dst, ctx->word, __ATOMIC_RELEASE);
   return 0;
 }
 
@@ -166,13 +166,18 @@ JitCodeWriter::ScopedWriteSession::~ScopedWriteSession() noexcept {
     }
     --tls_jit_write_depth;
     if (tls_jit_write_depth == 0U) {
-      DrainPendingFlushRanges();
+      // [S7-CPU-06]: Flip W^X back to execute-only BEFORE flushing icache so the MAP_JIT page
+      // is non-writable on this thread before sys_icache_invalidate publishes the code stream!
 #if !defined(XELLO_USE_JIT_WRITE_ALLOWLIST)
       ::pthread_jit_write_protect_np(1);
 #endif
+      DrainPendingFlushRanges();
     }
-  } else if (flush_start_ != nullptr && flush_bytes_ > 0U) {
-    FlushICache(flush_start_, flush_bytes_);
+  } else {
+    if (flush_start_ != nullptr && flush_bytes_ > 0U) {
+      QueueOrMergeFlushRange(flush_start_, flush_bytes_);
+    }
+    DrainPendingFlushRanges();
   }
 }
 
@@ -181,12 +186,9 @@ void JitCodeWriter::ScopedWriteSession::RegisterFlushRange(void* start,
   if (start == nullptr || bytes == 0U) {
     return;
   }
-  if (active_) {
-    QueueOrMergeFlushRange(start, bytes);
-  } else {
-    flush_start_ = start;
-    flush_bytes_ = bytes;
-  }
+  // [S7-CPU-06]: Always queue/merge into tls_pending_flushes even when !active_ so multiple
+  // RegisterFlushRange calls never overwrite and drop earlier flush ranges!
+  QueueOrMergeFlushRange(start, bytes);
 }
 
 bool JitCodeWriter::IsSupported() noexcept {
@@ -336,7 +338,7 @@ bool JitCodeWriter::WriteInstruction(std::uint32_t* dst, std::uint32_t word,
       return false;
     }
   } else {
-    *dst = word;
+    __atomic_store_n(dst, word, __ATOMIC_RELEASE);
   }
   if (flush_icache) {
     if (tls_jit_write_depth > 0U) {
@@ -348,7 +350,7 @@ bool JitCodeWriter::WriteInstruction(std::uint32_t* dst, std::uint32_t word,
   return true;
 #else
   ScopedWriteSession session;
-  *dst = word;
+  __atomic_store_n(dst, word, __ATOMIC_RELEASE);
   if (flush_icache) {
     session.RegisterFlushRange(dst, sizeof(std::uint32_t));
   }

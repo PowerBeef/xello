@@ -81,26 +81,72 @@ bool ControlFlowAnalysisPass::Run(HIRModule& module, const CompilerOptions& /*op
   // 2. Iterative DFS from entry block to compute reachability and post-order.
   detail::SmallBuffer<std::uint32_t, 64U> postorder;
   postorder.Reserve(n);
+  detail::SmallBuffer<std::uint8_t, 64U> is_unwind_root;
+  is_unwind_root.Resize(n, 0U);
   {
     detail::SmallBuffer<DfsFrame, 64U> stack;
     stack.Reserve(n);
-    HIRBlock* entry = blocks[0U];
-    entry->reachable = true;
-    stack.PushBack(DfsFrame{.block = entry, .next_edge = entry->outgoing_edge_head});
-
-    while (!stack.Empty()) {
-      auto& frame = stack.Back();
-      if (frame.next_edge != nullptr) {
-        HIRBlock* dst = frame.next_edge->dst;
-        frame.next_edge = frame.next_edge->src_next;
-        if (dst != nullptr && !dst->reachable) {
-          dst->reachable = true;
-          stack.PushBack(DfsFrame{.block = dst, .next_edge = dst->outgoing_edge_head});
+    auto dfs_from = [&](HIRBlock* root) {
+      root->reachable = true;
+      stack.PushBack(DfsFrame{.block = root, .next_edge = root->outgoing_edge_head});
+      while (!stack.Empty()) {
+        auto& frame = stack.Back();
+        if (frame.next_edge != nullptr) {
+          HIRBlock* dst = frame.next_edge->dst;
+          frame.next_edge = frame.next_edge->src_next;
+          if (dst != nullptr && !dst->reachable) {
+            dst->reachable = true;
+            stack.PushBack(DfsFrame{.block = dst, .next_edge = dst->outgoing_edge_head});
+          }
+        } else {
+          postorder.PushBack(frame.block->ordinal);
+          stack.PopBack();
         }
-      } else {
-        postorder.PushBack(frame.block->ordinal);
-        stack.PopBack();
       }
+    };
+
+    HIRBlock* entry = blocks[0U];
+    dfs_from(entry);
+
+    // [S7-CPU-01 / S7-CPU-04]: If any reachable block executes kLocalUnwindDispatch, keep every
+    // out-of-line kLocalUnwindTarget block (e.g., .pdata SEH catch handlers) reachable so
+    // ControlFlowSimplificationPass never prunes them and dominator/liveness stay valid!
+    bool has_reachable_unwind_dispatch = false;
+    for (HIRBlock* b : blocks) {
+      if (!b->reachable) {
+        continue;
+      }
+      for (const HIRInstr* instr = b->instr_head; instr != nullptr; instr = instr->next) {
+        if (instr->opcode == Opcode::kLocalUnwindDispatch) {
+          has_reachable_unwind_dispatch = true;
+          break;
+        }
+      }
+      if (has_reachable_unwind_dispatch) {
+        break;
+      }
+    }
+
+    if (has_reachable_unwind_dispatch && !postorder.Empty() && postorder.Back() == 0U) {
+      // Keep entry (0) last in postorder so rpo[0] == 0 unconditionally.
+      postorder.PopBack();
+      for (HIRBlock* b : blocks) {
+        if (b->reachable) {
+          continue;
+        }
+        bool has_target = false;
+        for (const HIRInstr* instr = b->instr_head; instr != nullptr; instr = instr->next) {
+          if (instr->opcode == Opcode::kLocalUnwindTarget) {
+            has_target = true;
+            break;
+          }
+        }
+        if (has_target) {
+          is_unwind_root[b->ordinal] = 1U;
+          dfs_from(b);
+        }
+      }
+      postorder.PushBack(0U);
     }
   }
 
@@ -126,6 +172,12 @@ bool ControlFlowAnalysisPass::Run(HIRModule& module, const CompilerOptions& /*op
   detail::SmallBuffer<std::uint32_t, 64U> idom;
   idom.Resize(n, k_unassigned);
   idom[0U] = 0U;
+  for (std::uint32_t i = 1U; i < reachable_count; ++i) {
+    const std::uint32_t b_ord = rpo[i];
+    if (is_unwind_root[b_ord] != 0U) {
+      idom[b_ord] = 0U;
+    }
+  }
 
   auto intersect = [&](std::uint32_t b1, std::uint32_t b2) {
     while (b1 != b2) {
@@ -144,7 +196,7 @@ bool ControlFlowAnalysisPass::Run(HIRModule& module, const CompilerOptions& /*op
     changed = false;
     for (std::uint32_t i = 1U; i < reachable_count; ++i) {
       const std::uint32_t b_ord = rpo[i];
-      std::uint32_t new_idom = k_unassigned;
+      std::uint32_t new_idom = (is_unwind_root[b_ord] != 0U) ? 0U : k_unassigned;
       for (const HIREdge* e = blocks[b_ord]->incoming_edge_head; e != nullptr; e = e->dst_next) {
         const std::uint32_t p_ord = e->src->ordinal;
         if (idom[p_ord] != k_unassigned) {

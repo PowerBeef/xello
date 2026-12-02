@@ -55,6 +55,7 @@ inline constexpr std::uint32_t content_flag_open_existing = 0x00000003U;
 inline constexpr std::uint32_t content_flag_open_always = 0x00000004U;
 inline constexpr std::uint32_t content_flag_truncate_existing = 0x00000005U;
 inline constexpr std::uint32_t content_flag_action_mask = 0x0000000FU;
+inline constexpr std::uint32_t content_flag_enum_exclude_common = 0x00001000U;
 
 inline constexpr std::uint32_t content_disposition_new = 0x00000001U;
 inline constexpr std::uint32_t content_disposition_existing = 0x00000002U;
@@ -98,6 +99,7 @@ struct ContentPackageInfo {
   std::string display_name;
   std::string file_name;
   std::filesystem::path host_path;
+  std::shared_ptr<vfs::VfsEntry> vfs_entry;
   bool is_stfs_package = false;
 };
 
@@ -201,7 +203,8 @@ class ContentManager {
   [[nodiscard]] std::vector<ContentPackageInfo> ListContent(std::uint64_t user_xuid,
                                                             std::uint32_t title_id,
                                                             std::uint32_t content_type,
-                                                            std::uint32_t device_id) const;
+                                                            std::uint32_t device_id,
+                                                            bool include_common = true) const;
 
   [[nodiscard]] bool IsPackageOpen(std::string_view root_name) const;
   [[nodiscard]] std::size_t OpenPackageCount() const noexcept;
@@ -227,8 +230,15 @@ class ContentManager {
   [[nodiscard]] static std::string NormalizeRootName(std::string_view root_name);
   [[nodiscard]] static std::string FormatHex32(std::uint32_t value);
   [[nodiscard]] static std::string FormatHex64(std::uint64_t value);
+  [[nodiscard]] static std::optional<ContentPackageInfo> ProbeStfsPackageHeaderFromBytes(
+      std::span<const std::uint8_t> bytes, std::string_view raw_file_name,
+      std::uint32_t inferred_title_id, std::uint32_t inferred_content_type);
   [[nodiscard]] static std::optional<ContentPackageInfo> ProbeStfsPackageHeader(
       const std::filesystem::path& file_path);
+  [[nodiscard]] static std::optional<ContentPackageInfo> ProbeStfsPackageHeader(
+      const std::shared_ptr<vfs::VfsEntry>& entry, std::uint32_t inferred_title_id,
+      std::uint32_t inferred_content_type);
+  void RefreshDiscContentPackages() const;
 
   [[nodiscard]] std::filesystem::path SavePackagePathLocked(std::uint64_t xuid,
                                                             std::uint32_t title_id,
@@ -265,12 +275,17 @@ class ContentManager {
   std::atomic<bool> has_explicit_license_override_{false};
 
   mutable std::mutex mutex_;
+  bool shut_down_ = false;
   std::filesystem::path content_root_;
   bool content_root_mounted_ = false;
   bool cache_root_mounted_ = false;
   bool scratch_root_mounted_ = false;
   std::unordered_map<std::string, OpenPackage> open_packages_;
   std::vector<ContentPackageInfo> dlc_packages_;
+  mutable bool disc_content_scanned_ = false;
+  mutable std::uint64_t disc_content_generation_ = 0U;
+  mutable std::weak_ptr<vfs::VfsDevice> disc_content_device_;
+  mutable std::vector<ContentPackageInfo> disc_content_packages_;
 };
 
 }  // namespace xello::kernel::xam

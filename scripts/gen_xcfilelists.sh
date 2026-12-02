@@ -54,7 +54,9 @@ trap 'rm -f "${TMP_INPUTS}" "${TMP_OUTPUTS}"' EXIT
     CMakePresets.json \
     scripts/build_core_for_xcode.sh \
     scripts/build_ffmpeg_xma.sh \
-    scripts/gen_xcfilelists.sh; do
+    scripts/gen_xcfilelists.sh \
+    third_party/spdlog/CMakeLists.txt \
+    third_party/tomlplusplus/CMakeLists.txt; do
     if [[ -f "${REPO_ROOT}/${f}" ]]; then
       printf '$(SRCROOT)/%s\n' "${f}"
     fi
@@ -64,11 +66,18 @@ trap 'rm -f "${TMP_INPUTS}" "${TMP_OUTPUTS}"' EXIT
     cmake \
     include \
     src \
+    third_party/spdlog/cmake \
+    third_party/spdlog/include \
+    third_party/spdlog/src \
     third_party/tlsf \
+    third_party/tomlplusplus/cmake \
+    third_party/tomlplusplus/include \
     third_party/xbyak_aarch64/src \
     third_party/xbyak_aarch64/xbyak_aarch64 \
     third_party/zarchive/include \
     third_party/zarchive/src \
+    third_party/zstd/build/cmake \
+    third_party/zstd/lib \
     third_party/libmspack/libmspack/mspack; do
     if [[ -d "${REPO_ROOT}/${dir}" ]]; then
       find "${dir}" -type f \
@@ -90,6 +99,27 @@ trap 'rm -f "${TMP_INPUTS}" "${TMP_OUTPUTS}"' EXIT
 
 cat > "${TMP_OUTPUTS}" <<'EOF'
 $(SRCROOT)/build/$(XELLO_CMAKE_PRESET)/lib/libxello_core.a
+$(SRCROOT)/build/$(XELLO_CMAKE_PRESET)/lib/libspdlog.a
+$(SRCROOT)/build/$(XELLO_CMAKE_PRESET)/lib/libtlsf.a
+$(SRCROOT)/build/$(XELLO_CMAKE_PRESET)/lib/libxbyak_aarch64.a
+$(SRCROOT)/build/$(XELLO_CMAKE_PRESET)/lib/libzarchive.a
+$(SRCROOT)/build/$(XELLO_CMAKE_PRESET)/lib/libzstd.a
+$(SRCROOT)/build/$(XELLO_CMAKE_PRESET)/lib/libxello-apu.a
+$(SRCROOT)/build/$(XELLO_CMAKE_PRESET)/lib/libxello-base.a
+$(SRCROOT)/build/$(XELLO_CMAKE_PRESET)/lib/libxello-bridge.a
+$(SRCROOT)/build/$(XELLO_CMAKE_PRESET)/lib/libxello-cpu-a64.a
+$(SRCROOT)/build/$(XELLO_CMAKE_PRESET)/lib/libxello-cpu-aot.a
+$(SRCROOT)/build/$(XELLO_CMAKE_PRESET)/lib/libxello-cpu-hir.a
+$(SRCROOT)/build/$(XELLO_CMAKE_PRESET)/lib/libxello-cpu-ppc.a
+$(SRCROOT)/build/$(XELLO_CMAKE_PRESET)/lib/libxello-gpu-common.a
+$(SRCROOT)/build/$(XELLO_CMAKE_PRESET)/lib/libxello-gpu-metal4.a
+$(SRCROOT)/build/$(XELLO_CMAKE_PRESET)/lib/libxello-gpu-ucode.a
+$(SRCROOT)/build/$(XELLO_CMAKE_PRESET)/lib/libxello-hid.a
+$(SRCROOT)/build/$(XELLO_CMAKE_PRESET)/lib/libxello-kernel.a
+$(SRCROOT)/build/$(XELLO_CMAKE_PRESET)/lib/libxello-memory.a
+$(SRCROOT)/build/$(XELLO_CMAKE_PRESET)/lib/libxello-net.a
+$(SRCROOT)/build/$(XELLO_CMAKE_PRESET)/lib/libxello-runtime.a
+$(SRCROOT)/build/$(XELLO_CMAKE_PRESET)/lib/libxello-vfs.a
 $(SRCROOT)/build/$(XELLO_CMAKE_PRESET)/lib/libmspack.dylib
 $(SRCROOT)/build/$(XELLO_CMAKE_PRESET)/lib/libavutil.dylib
 $(SRCROOT)/build/$(XELLO_CMAKE_PRESET)/lib/libavcodec.dylib

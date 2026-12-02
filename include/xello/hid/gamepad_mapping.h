@@ -17,9 +17,19 @@ inline constexpr std::int16_t xinput_left_thumb_deadzone = 7849;
 inline constexpr std::int16_t xinput_right_thumb_deadzone = 8689;
 inline constexpr std::uint8_t xinput_trigger_threshold = 30U;
 
-// Signed 16-bit XInput thumbstick axis limits.
+// Signed 16-bit XInput thumbstick axis limits and calibration bounds.
 inline constexpr std::int16_t xinput_thumb_max = 32767;
 inline constexpr std::int16_t xinput_thumb_min = -32768;
+inline constexpr std::int16_t max_valid_outer_deadzone = 16383;
+inline constexpr float min_response_exponent = 0.25f;
+inline constexpr float max_response_exponent = 4.0f;
+inline constexpr float default_response_exponent = 1.0f;
+
+// Standard Xbox 360 XAM keystroke auto-repeat timing & thumbstick digital thresholds.
+inline constexpr std::uint64_t default_keystroke_initial_delay_ns = 400'000'000ULL;    // 400 ms
+inline constexpr std::uint64_t default_keystroke_repeat_interval_ns = 100'000'000ULL;  // 100 ms
+inline constexpr std::int16_t default_thumbstick_vk_engage = 16384;   // 50% deflection
+inline constexpr std::int16_t default_thumbstick_vk_release = 12288;  // 37.5% hysteresis
 
 // Default CoreHaptics sharpness profiles matching Xbox 360 dual eccentric motors:
 //   - Left handle: heavy low-frequency motor (low sharpness = deep rumble)
@@ -118,12 +128,22 @@ struct RawGamepadSample {
   [[nodiscard]] constexpr bool operator==(const RawGamepadSample&) const noexcept = default;
 };
 
-// Configurable deadzone, trigger threshold, and per-controller remapping policy.
+// Configurable deadzone, response curve, trigger threshold, and per-controller remapping policy.
 struct GamepadMappingConfig {
   std::int16_t left_deadzone = xinput_left_thumb_deadzone;
   std::int16_t right_deadzone = xinput_right_thumb_deadzone;
   std::uint8_t trigger_threshold = xinput_trigger_threshold;
   DeadzoneMode deadzone_mode = DeadzoneMode::kRadial;
+  // Smooth power-law response curve exponents (1.0 = linear scaled radial; >1.0 yields finer
+  // precision near the deadzone edge for racing steering & aiming while preserving exact 0 inside
+  // the deadzone and full +/-32767 saturation at deflection 1.0).
+  float left_response_exponent = default_response_exponent;
+  float right_response_exponent = default_response_exponent;
+  // Optional outer saturation deadzone margin (0..16383; 0 saturates at radial deflection 1.0).
+  std::int16_t left_outer_deadzone = 0;
+  std::int16_t right_outer_deadzone = 0;
+  // Smooth power-law response curve exponent for analog triggers (1.0 = linear [0..255]).
+  float trigger_response_exponent = default_response_exponent;
   // When true, Nintendo Switch Pro face buttons are transposed (A<->B, X<->Y) so physical
   // diamond positions match the Xbox 360 layout (bottom=A, right=B, left=X, top=Y).
   bool nintendo_positional_layout = true;
@@ -181,12 +201,15 @@ struct RumbleMappingConfig {
 // Registers all HID subsystem CVars (idempotent; safe to call after CVarRegistry::ResetForTesting).
 void EnsureHidCVarsRegistered();
 
-// Pure C++23 deadzone, trigger, button-remap, and rumble math functions.
+// Pure C++23 deadzone, response curve, trigger, button-remap, and rumble math functions.
 [[nodiscard]] StickResult ApplyStickDeadzone(float raw_x, float raw_y, std::int16_t deadzone,
-                                             DeadzoneMode mode = DeadzoneMode::kRadial) noexcept;
+                                             DeadzoneMode mode = DeadzoneMode::kRadial,
+                                             float response_exponent = default_response_exponent,
+                                             std::int16_t outer_deadzone = 0) noexcept;
 
 [[nodiscard]] std::uint8_t NormalizeTrigger(
-    float raw_value, std::uint8_t threshold = xinput_trigger_threshold) noexcept;
+    float raw_value, std::uint8_t threshold = xinput_trigger_threshold,
+    float response_exponent = default_response_exponent) noexcept;
 
 [[nodiscard]] std::uint16_t RemapButtonsForControllerKind(
     std::uint16_t buttons, ControllerKind kind, const GamepadMappingConfig& config = {}) noexcept;
@@ -222,6 +245,7 @@ class HapticMotorStateMachine {
   void MarkPlayerReady() noexcept;
   void MarkEngineStarted() noexcept;
   void MarkPlayerStarted() noexcept;
+  void MarkParamsSent(float intensity, float sharpness) noexcept;
   void MarkSendFailed() noexcept;
   void OnEngineStopped(bool permanent_disconnect) noexcept;
   void OnEngineReset() noexcept;
@@ -232,6 +256,9 @@ class HapticMotorStateMachine {
   [[nodiscard]] bool is_player_started() const noexcept { return player_started_; }
   [[nodiscard]] bool needs_rebuild() const noexcept { return needs_rebuild_; }
   [[nodiscard]] bool is_disconnected() const noexcept { return disconnected_; }
+  [[nodiscard]] bool has_sent_params() const noexcept { return has_sent_params_; }
+  [[nodiscard]] float last_sent_intensity() const noexcept { return last_sent_intensity_; }
+  [[nodiscard]] float last_sent_sharpness() const noexcept { return last_sent_sharpness_; }
 
  private:
   float base_sharpness_ = default_left_rumble_sharpness;
@@ -239,10 +266,74 @@ class HapticMotorStateMachine {
   bool player_started_ = false;
   bool needs_rebuild_ = false;
   bool disconnected_ = false;
+  bool has_sent_params_ = false;
+  float last_sent_intensity_ = 0.0f;
+  float last_sent_sharpness_ = default_left_rumble_sharpness;
 };
 
 // Maps a single XInput button mask bit to its Xbox 360 VK_PAD_* virtual key code (0 if unmapped).
 [[nodiscard]] std::uint16_t XInputButtonBitToVirtualKey(std::uint16_t button_bit) noexcept;
+
+// Classifies an XInput thumbstick position into its 8-way VK_PAD_LTHUMB_* / VK_PAD_RTHUMB_* code
+// with optional Schmitt-trigger hysteresis against `prev_vk` to prevent menu edge chatter.
+[[nodiscard]] std::uint16_t ClassifyThumbstickVirtualKey(
+    std::int16_t x, std::int16_t y, bool right_stick, std::uint16_t prev_vk = 0U,
+    std::int16_t engage_threshold = default_thumbstick_vk_engage,
+    std::int16_t release_threshold = default_thumbstick_vk_release) noexcept;
+
+// Auto-repeat cadence configuration for held Xbox 360 menu controls (D-pad, thumbsticks, buttons).
+struct KeystrokeRepeatConfig {
+  std::uint64_t initial_delay_ns = default_keystroke_initial_delay_ns;
+  std::uint64_t repeat_interval_ns = default_keystroke_repeat_interval_ns;
+  bool enabled = true;
+
+  [[nodiscard]] constexpr bool operator==(const KeystrokeRepeatConfig&) const noexcept = default;
+};
+
+// Zero-allocation per-player VK_PAD_* keystroke synthesizer with edge KEYDOWN/KEYUP detection,
+// thumbstick Schmitt-trigger hysteresis, and authentic Xbox 360 XAM auto-repeat timing
+// (XINPUT_KEYSTROKE_KEYDOWN | XINPUT_KEYSTROKE_REPEAT after 400 ms initial delay, 100 ms interval).
+class KeystrokeSynthesizer {
+ public:
+  KeystrokeSynthesizer() noexcept = default;
+  explicit KeystrokeSynthesizer(KeystrokeRepeatConfig config) noexcept;
+
+  // Diffs `gamepad` against the previously observed state for `user_index`, writing edge
+  // KEYDOWN/KEYUP events into `out_events` (up to `max_events`) and updating held-key repeat state.
+  // Returns the number of events written.
+  std::size_t ProcessGamepadState(std::uint8_t user_index, const XInputGamepad& gamepad,
+                                  std::uint8_t trigger_threshold, std::uint64_t now_ns,
+                                  XInputKeystroke* out_events, std::size_t max_events,
+                                  bool include_triggers_and_sticks = true) noexcept;
+
+  // Polls for a due auto-repeat keystroke (`KEYDOWN | REPEAT`) for the most recently held VK_PAD_*.
+  // Returns true and populates `out_keystroke` if a repeat fired at `now_ns`.
+  [[nodiscard]] bool PollRepeat(std::uint8_t user_index, std::uint64_t now_ns,
+                                XInputKeystroke* out_keystroke) noexcept;
+
+  void Reset() noexcept;
+  void SetRepeatConfig(const KeystrokeRepeatConfig& config) noexcept;
+  [[nodiscard]] KeystrokeRepeatConfig repeat_config() const noexcept { return config_; }
+  [[nodiscard]] std::uint16_t active_repeat_vk() const noexcept;
+  [[nodiscard]] std::size_t held_key_count() const noexcept { return held_count_; }
+
+ private:
+  static constexpr std::size_t max_held_vks = 24U;
+
+  void RecordKeyDown(std::uint16_t vk, std::uint64_t now_ns) noexcept;
+  void RecordKeyUp(std::uint16_t vk, std::uint64_t now_ns) noexcept;
+
+  KeystrokeRepeatConfig config_{};
+  std::uint16_t prev_buttons_ = 0U;
+  bool prev_left_trigger_down_ = false;
+  bool prev_right_trigger_down_ = false;
+  std::uint16_t prev_lthumb_vk_ = 0U;
+  std::uint16_t prev_rthumb_vk_ = 0U;
+
+  std::array<std::uint16_t, max_held_vks> held_vks_{};
+  std::size_t held_count_ = 0U;
+  std::uint64_t next_repeat_ns_ = 0U;
+};
 
 // Coherent snapshot returned by AtomicGamepadSlot::ReadSnapshot().
 struct GamepadSlotSnapshot {

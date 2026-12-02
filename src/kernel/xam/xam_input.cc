@@ -20,20 +20,6 @@ namespace {
 constexpr std::uint32_t input_flag_gamepad = 0x00000001U;
 constexpr std::uint32_t input_flag_any_user = 0x01000000U;
 
-[[nodiscard]] bool IsGuestWritable(const memory::Memory& memory, std::uint32_t guest_addr,
-                                   std::size_t size) noexcept {
-  if (!memory.IsInitialized() || guest_addr == 0U || size == 0U) {
-    return false;
-  }
-  const std::uint64_t end = static_cast<std::uint64_t>(guest_addr) + size;
-  if (end > 0x100000000ULL) {
-    return false;
-  }
-  const auto& spt = memory.shadow_page_table();
-  return spt.LoadAddress(guest_addr).IsWritable() &&
-         spt.LoadAddress(static_cast<std::uint32_t>(end - 1ULL)).IsWritable();
-}
-
 [[nodiscard]] GuestXInputGamepad ToGuestGamepad(const hid::XInputGamepad& src) noexcept {
   GuestXInputGamepad dst{};
   dst.buttons = src.buttons;
@@ -64,7 +50,8 @@ void HandleGetCapabilitiesCommon(KernelState& ks, cpu::ppc::PPCContext& ctx,
                                  std::uint32_t user_index, std::uint32_t flags,
                                  std::uint32_t caps_guest_ptr) {
   if (caps_guest_ptr == 0U || ks.memory() == nullptr ||
-      !IsGuestWritable(*ks.memory(), caps_guest_ptr, sizeof(GuestXInputCapabilities))) {
+      !detail::IsGuestRangeAccessible(*ks.memory(), caps_guest_ptr, sizeof(GuestXInputCapabilities),
+                                      /*require_write=*/true)) {
     ReturnU32(ctx, x_error_invalid_parameter);
     return;
   }
@@ -129,7 +116,9 @@ void XamInputGetState_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t user_index = ArgU32(ctx, 0U);
   const std::uint32_t flags = ArgU32(ctx, 1U);
   const std::uint32_t state_ptr = ArgGuestAddr(ctx, 2U);
-  if (state_ptr == 0U || ks.memory() == nullptr || !ks.memory()->IsInitialized()) {
+  if (state_ptr == 0U || ks.memory() == nullptr ||
+      !detail::IsGuestRangeAccessible(*ks.memory(), state_ptr, sizeof(GuestXInputState),
+                                      /*require_write=*/true)) {
     ReturnU32(ctx, x_error_invalid_parameter);
     return;
   }
@@ -168,7 +157,17 @@ void XamInputSetState_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t vib_ptr = ArgGuestAddr(ctx, 2U);
   const std::uint32_t overlapped_ptr = ArgGuestAddr(ctx, 3U);
 
-  if (vib_ptr == 0U || ks.memory() == nullptr || !ks.memory()->IsInitialized()) {
+  if (overlapped_ptr != 0U &&
+      (ks.memory() == nullptr ||
+       !detail::IsGuestRangeAccessible(*ks.memory(), overlapped_ptr, sizeof(GuestXamOverlapped),
+                                       /*require_write=*/true))) {
+    ReturnU32(ctx, x_error_invalid_parameter);
+    return;
+  }
+
+  if (vib_ptr == 0U || ks.memory() == nullptr ||
+      !detail::IsGuestRangeAccessible(*ks.memory(), vib_ptr, sizeof(GuestXInputVibration),
+                                      /*require_write=*/false)) {
     if (overlapped_ptr != 0U) {
       CompleteOverlapped(ks, overlapped_ptr, x_error_invalid_parameter, x_error_invalid_parameter);
       ReturnU32(ctx, x_error_io_pending);
@@ -215,7 +214,9 @@ void XamInputGetKeystroke_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t flags = ArgU32(ctx, 1U);
   const std::uint32_t keystroke_ptr = ArgGuestAddr(ctx, 2U);
 
-  if (keystroke_ptr == 0U || ks.memory() == nullptr || !ks.memory()->IsInitialized()) {
+  if (keystroke_ptr == 0U || ks.memory() == nullptr ||
+      !detail::IsGuestRangeAccessible(*ks.memory(), keystroke_ptr, sizeof(GuestXInputKeystroke),
+                                      /*require_write=*/true)) {
     ReturnU32(ctx, x_error_invalid_parameter);
     return;
   }
@@ -252,7 +253,9 @@ void XamInputEnableAutobind_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 void XamInputRawState_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t user_index = ArgU32(ctx, 0U);
   const std::uint32_t state_ptr = ArgGuestAddr(ctx, 1U);
-  if (state_ptr == 0U || ks.memory() == nullptr || !ks.memory()->IsInitialized()) {
+  if (state_ptr == 0U || ks.memory() == nullptr ||
+      !detail::IsGuestRangeAccessible(*ks.memory(), state_ptr, sizeof(GuestXInputState),
+                                      /*require_write=*/true)) {
     ReturnU32(ctx, x_error_invalid_parameter);
     return;
   }
@@ -282,7 +285,10 @@ void XamInputGetKeystrokeEx_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t keystroke_ptr = ArgGuestAddr(ctx, 2U);
 
   if (user_index_ptr == 0U || keystroke_ptr == 0U || ks.memory() == nullptr ||
-      !ks.memory()->IsInitialized()) {
+      !detail::IsGuestRangeAccessible(*ks.memory(), user_index_ptr, sizeof(std::uint32_t),
+                                      /*require_write=*/true) ||
+      !detail::IsGuestRangeAccessible(*ks.memory(), keystroke_ptr, sizeof(GuestXInputKeystroke),
+                                      /*require_write=*/true)) {
     ReturnU32(ctx, x_error_invalid_parameter);
     return;
   }

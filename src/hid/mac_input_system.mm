@@ -46,12 +46,14 @@ struct MacInputSystem::Impl {
   // Optional scripted/test virtual override slots (activated via IInputSystem::SetVirtualState).
   std::array<std::atomic<bool>, max_input_users> virtual_override_active{};
   std::array<AtomicGamepadSlot, max_input_users> virtual_slots{};
-  std::array<std::atomic<std::uint16_t>, max_input_users> virtual_last_buttons{};
 
   mutable std::mutex state_mutex;
+  std::array<KeystrokeSynthesizer, max_input_users> virtual_keystroke_synth{};
+  KeystrokeRepeatConfig repeat_config{};
   std::array<XInputVibration, max_input_users> virtual_last_vibration{};
   std::array<XInputVibration, max_input_users> fallback_last_vibration{};
   GuideButtonCallback guide_callback;
+  ControllerConnectionCallback connection_callback;
   std::deque<XInputKeystroke> keystroke_queue;
 
   // Lock-free synchronous poll latency telemetry.
@@ -68,9 +70,6 @@ struct MacInputSystem::Impl {
     for (auto& active : virtual_override_active) {
       active.store(false, std::memory_order_relaxed);
     }
-    for (auto& buttons : virtual_last_buttons) {
-      buttons.store(0U, std::memory_order_relaxed);
-    }
   }
 
   [[nodiscard]] bool IsSlotServedByKeyboard(std::uint32_t user_index) const noexcept {
@@ -79,12 +78,26 @@ struct MacInputSystem::Impl {
            !virtual_override_active[0U].load(std::memory_order_acquire);
   }
 
-  void EnqueueKeystroke(const XInputKeystroke& ks) {
-    std::scoped_lock lock(state_mutex);
+  void EnqueueKeystrokeLocked(const XInputKeystroke& ks) {
     if (keystroke_queue.size() >= max_queued_keystrokes) {
       keystroke_queue.pop_front();
     }
     keystroke_queue.push_back(ks);
+  }
+
+  void EnqueueKeystroke(const XInputKeystroke& ks) {
+    std::scoped_lock lock(state_mutex);
+    EnqueueKeystrokeLocked(ks);
+  }
+
+  void PurgeQueuedKeystrokesForUserLocked(std::uint32_t user_index) {
+    for (auto it = keystroke_queue.begin(); it != keystroke_queue.end();) {
+      if (it->user_index == user_index) {
+        it = keystroke_queue.erase(it);
+      } else {
+        ++it;
+      }
+    }
   }
 
   void DispatchGuideButton(std::uint32_t user_index, bool pressed) {
@@ -95,6 +108,22 @@ struct MacInputSystem::Impl {
     }
     if (cb) {
       cb(user_index, pressed);
+    }
+  }
+
+  void HandleConnectionEvent(std::uint32_t user_index, bool connected,
+                             const ConnectedControllerInfo& info) {
+    ControllerConnectionCallback cb;
+    {
+      std::scoped_lock lock(state_mutex);
+      if (!connected && user_index < max_input_users &&
+          !virtual_override_active[user_index].load(std::memory_order_acquire)) {
+        PurgeQueuedKeystrokesForUserLocked(user_index);
+      }
+      cb = connection_callback;
+    }
+    if (cb) {
+      cb(user_index, connected, info);
     }
   }
 };
@@ -125,6 +154,11 @@ bool MacInputSystem::Initialize() {
 
     GamepadMappingConfig mapping = GamepadMappingConfig::FromCVars();
     mapping.deadzone_mode = impl_->config.gc_config.mapping.deadzone_mode;
+    mapping.left_response_exponent = impl_->config.gc_config.mapping.left_response_exponent;
+    mapping.right_response_exponent = impl_->config.gc_config.mapping.right_response_exponent;
+    mapping.left_outer_deadzone = impl_->config.gc_config.mapping.left_outer_deadzone;
+    mapping.right_outer_deadzone = impl_->config.gc_config.mapping.right_outer_deadzone;
+    mapping.trigger_response_exponent = impl_->config.gc_config.mapping.trigger_response_exponent;
     mapping.forward_guide_button_to_guest =
         impl_->config.gc_config.mapping.forward_guide_button_to_guest;
     mapping.map_touchpad_to_back = impl_->config.gc_config.mapping.map_touchpad_to_back;
@@ -162,6 +196,13 @@ bool MacInputSystem::Initialize() {
       self->EnqueueKeystroke(ks);
     }
   });
+  impl_->gc_driver.SetConnectionCallback(
+      [weak_impl](std::uint32_t user_index, bool connected, const ConnectedControllerInfo& info) {
+        if (auto self = weak_impl.lock();
+            self != nullptr && self->initialized.load(std::memory_order_acquire)) {
+          self->HandleConnectionEvent(user_index, connected, info);
+        }
+      });
   impl_->keyboard_driver.SetGuideButtonCallback(
       [weak_impl](std::uint32_t user_index, bool pressed) {
         if (auto self = weak_impl.lock(); self != nullptr &&
@@ -183,6 +224,7 @@ bool MacInputSystem::Initialize() {
     impl_->keyboard_driver.SetKeystrokeCallback(nullptr);
     impl_->gc_driver.SetGuideButtonCallback(nullptr);
     impl_->gc_driver.SetKeystrokeCallback(nullptr);
+    impl_->gc_driver.SetConnectionCallback(nullptr);
     impl_->initialized.store(false, std::memory_order_release);
     return false;
   }
@@ -191,6 +233,7 @@ bool MacInputSystem::Initialize() {
     impl_->keyboard_driver.SetKeystrokeCallback(nullptr);
     impl_->gc_driver.SetGuideButtonCallback(nullptr);
     impl_->gc_driver.SetKeystrokeCallback(nullptr);
+    impl_->gc_driver.SetConnectionCallback(nullptr);
     impl_->gc_driver.Shutdown();
     impl_->initialized.store(false, std::memory_order_release);
     return false;
@@ -211,18 +254,21 @@ void MacInputSystem::Shutdown() {
   impl_->keyboard_driver.SetKeystrokeCallback(nullptr);
   impl_->gc_driver.SetGuideButtonCallback(nullptr);
   impl_->gc_driver.SetKeystrokeCallback(nullptr);
+  impl_->gc_driver.SetConnectionCallback(nullptr);
 
   impl_->keyboard_driver.Shutdown();
   impl_->gc_driver.Shutdown();
 
   for (std::uint32_t i = 0U; i < max_input_users; ++i) {
     impl_->virtual_override_active[i].store(false, std::memory_order_release);
-    impl_->virtual_last_buttons[i].store(0U, std::memory_order_release);
     impl_->virtual_slots[i].Reset();
   }
 
   {
     std::scoped_lock lock(impl_->state_mutex);
+    for (auto& synth : impl_->virtual_keystroke_synth) {
+      synth.Reset();
+    }
     impl_->virtual_last_vibration.fill(XInputVibration{});
     impl_->fallback_last_vibration.fill(XInputVibration{});
     impl_->keystroke_queue.clear();
@@ -350,15 +396,42 @@ InputResult MacInputSystem::GetKeystroke(std::uint32_t user_index, std::uint32_t
     return InputResult::kDeviceNotConnected;
   }
 
-  std::scoped_lock lock(impl_->state_mutex);
-  for (auto it = impl_->keystroke_queue.begin(); it != impl_->keystroke_queue.end(); ++it) {
-    const bool matches = (user_index == user_index_any)
-                             ? (it->user_index < max_input_users && IsUserConnected(it->user_index))
-                             : (it->user_index == user_index);
-    if (matches) {
-      *out_keystroke = *it;
-      impl_->keystroke_queue.erase(it);
-      return InputResult::kSuccess;
+  {
+    std::scoped_lock lock(impl_->state_mutex);
+    for (auto it = impl_->keystroke_queue.begin(); it != impl_->keystroke_queue.end(); ++it) {
+      const bool matches = (user_index == user_index_any) ? (it->user_index < max_input_users &&
+                                                             IsUserConnected(it->user_index))
+                                                          : (it->user_index == user_index);
+      if (matches) {
+        *out_keystroke = *it;
+        impl_->keystroke_queue.erase(it);
+        return InputResult::kSuccess;
+      }
+    }
+  }
+
+  // No edge keystroke queued: synthesize due auto-repeat events (KEYDOWN | REPEAT) for held
+  // buttons, D-pad directions, or thumbstick menu navigation directions.
+  const std::uint64_t now_ns = xello::base::QueryHostUptimeNs();
+  const std::uint32_t first_slot = (user_index == user_index_any) ? 0U : user_index;
+  const std::uint32_t last_slot =
+      (user_index == user_index_any) ? (max_input_users - 1U) : user_index;
+
+  for (std::uint32_t slot = first_slot; slot <= last_slot; ++slot) {
+    if (impl_->virtual_override_active[slot].load(std::memory_order_acquire)) {
+      std::scoped_lock lock(impl_->state_mutex);
+      if (impl_->virtual_keystroke_synth[slot].PollRepeat(static_cast<std::uint8_t>(slot), now_ns,
+                                                          out_keystroke)) {
+        return InputResult::kSuccess;
+      }
+    } else if (impl_->gc_driver.IsControllerConnected(slot)) {
+      if (impl_->gc_driver.PollRepeatKeystroke(slot, now_ns, out_keystroke)) {
+        return InputResult::kSuccess;
+      }
+    } else if (impl_->IsSlotServedByKeyboard(slot)) {
+      if (impl_->keyboard_driver.PollRepeatKeystroke(now_ns, out_keystroke)) {
+        return InputResult::kSuccess;
+      }
     }
   }
   return InputResult::kEmpty;
@@ -374,25 +447,15 @@ void MacInputSystem::SetVirtualState(std::uint32_t user_index, const XInputGamep
                                                  now_ns);
   impl_->virtual_override_active[user_index].store(true, std::memory_order_release);
 
-  const std::uint16_t prev =
-      impl_->virtual_last_buttons[user_index].exchange(gamepad.buttons, std::memory_order_acq_rel);
-  const auto diff = static_cast<std::uint16_t>(prev ^ gamepad.buttons);
-  if (diff != 0U) {
-    for (std::uint32_t bit = 0U; bit < 16U; ++bit) {
-      const auto mask = static_cast<std::uint16_t>(1U << bit);
-      if ((diff & mask) == 0U) {
-        continue;
-      }
-      const std::uint16_t vk = XInputButtonBitToVirtualKey(mask);
-      if (vk == 0U) {
-        continue;
-      }
-      XInputKeystroke ks{};
-      ks.virtual_key = vk;
-      ks.flags =
-          ((gamepad.buttons & mask) != 0U) ? xinput_keystroke_keydown : xinput_keystroke_keyup;
-      ks.user_index = static_cast<std::uint8_t>(user_index);
-      impl_->EnqueueKeystroke(ks);
+  std::array<XInputKeystroke, 24U> events{};
+  std::size_t count = 0U;
+  {
+    std::scoped_lock lock(impl_->state_mutex);
+    count = impl_->virtual_keystroke_synth[user_index].ProcessGamepadState(
+        static_cast<std::uint8_t>(user_index), gamepad, xinput_trigger_threshold, now_ns,
+        events.data(), events.size(), /*include_triggers_and_sticks=*/false);
+    for (std::size_t i = 0U; i < count; ++i) {
+      impl_->EnqueueKeystrokeLocked(events[i]);
     }
   }
 }
@@ -402,10 +465,11 @@ void MacInputSystem::ClearVirtualState(std::uint32_t user_index) {
     return;
   }
   impl_->virtual_override_active[user_index].store(false, std::memory_order_release);
-  impl_->virtual_last_buttons[user_index].store(0U, std::memory_order_release);
   impl_->virtual_slots[user_index].Reset();
   {
     std::scoped_lock lock(impl_->state_mutex);
+    impl_->virtual_keystroke_synth[user_index].Reset();
+    impl_->PurgeQueuedKeystrokesForUserLocked(user_index);
     impl_->virtual_last_vibration[user_index] = XInputVibration{};
   }
 }
@@ -566,11 +630,27 @@ void MacInputSystem::SetGuideSettingsChangedCallback(GuideSettingsChangedCallbac
 }
 
 void MacInputSystem::SetConnectionCallback(ControllerConnectionCallback callback) {
-  impl_->gc_driver.SetConnectionCallback(std::move(callback));
+  std::scoped_lock lock(impl_->state_mutex);
+  impl_->connection_callback = std::move(callback);
 }
 
 void MacInputSystem::PushKeystroke(const XInputKeystroke& keystroke) {
   impl_->EnqueueKeystroke(keystroke);
+}
+
+void MacInputSystem::SetKeystrokeRepeatConfig(const KeystrokeRepeatConfig& config) noexcept {
+  impl_->gc_driver.SetKeystrokeRepeatConfig(config);
+  impl_->keyboard_driver.SetKeystrokeRepeatConfig(config);
+  std::scoped_lock lock(impl_->state_mutex);
+  impl_->repeat_config = config;
+  for (auto& synth : impl_->virtual_keystroke_synth) {
+    synth.SetRepeatConfig(config);
+  }
+}
+
+KeystrokeRepeatConfig MacInputSystem::GetKeystrokeRepeatConfig() const noexcept {
+  std::scoped_lock lock(impl_->state_mutex);
+  return impl_->repeat_config;
 }
 
 InputLatencyStats MacInputSystem::GetLatencyStats() const noexcept {

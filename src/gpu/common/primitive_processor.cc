@@ -33,17 +33,20 @@ struct RawIndexReader {
   IndexFormat idx_fmt = IndexFormat::kInt16;
   Endian endian = Endian::kNone;
   std::uint32_t count = 0U;
+  std::uint32_t base_byte_offset = 0U;
 
   [[nodiscard]] std::uint32_t Read(std::uint32_t i) const noexcept {
     if (idx_fmt == IndexFormat::kInt16) {
-      std::uint16_t raw = 0U;
-      std::memcpy(&raw, raw_bytes.data() + (static_cast<std::size_t>(i) * sizeof(std::uint16_t)),
-                  sizeof(std::uint16_t));
-      return static_cast<std::uint32_t>(GpuEndianSwap16(raw, endian));
+      return static_cast<std::uint32_t>(
+          FetchIndex16FromBytes(raw_bytes, i, endian, base_byte_offset));
+    }
+    const std::size_t off = static_cast<std::size_t>(base_byte_offset) +
+                            (static_cast<std::size_t>(i) * sizeof(std::uint32_t));
+    if (off + sizeof(std::uint32_t) > raw_bytes.size()) {
+      return 0U;
     }
     std::uint32_t raw = 0U;
-    std::memcpy(&raw, raw_bytes.data() + (static_cast<std::size_t>(i) * sizeof(std::uint32_t)),
-                sizeof(std::uint32_t));
+    std::memcpy(&raw, raw_bytes.data() + off, sizeof(std::uint32_t));
     return GpuEndianSwap32(raw, endian);
   }
 };
@@ -380,10 +383,12 @@ PrimitiveConversionResult ConvertPrimitiveIndices(
     PrimitiveType src_type, IndexFormat idx_fmt, Endian endian,
     std::span<const std::uint8_t> raw_indices, std::uint32_t index_count, bool reset_enabled,
     std::uint32_t reset_index, std::vector<std::uint32_t>& out_indices, PrimitiveType* out_dst_type,
-    std::vector<RectListSynthesisRecord>* out_rect_records) {
+    std::vector<RectListSynthesisRecord>* out_rect_records, std::uint32_t base_byte_offset) {
   const std::size_t elem_size =
       (idx_fmt == IndexFormat::kInt16) ? sizeof(std::uint16_t) : sizeof(std::uint32_t);
-  const auto available_count = static_cast<std::uint32_t>(raw_indices.size() / elem_size);
+  const std::size_t usable_bytes =
+      (raw_indices.size() > base_byte_offset) ? (raw_indices.size() - base_byte_offset) : 0U;
+  const auto available_count = static_cast<std::uint32_t>(usable_bytes / elem_size);
   const std::uint32_t effective_count = std::min(index_count, available_count);
   const std::uint32_t effective_reset =
       (idx_fmt == IndexFormat::kInt16) ? (reset_index & 0xFFFFU) : reset_index;
@@ -393,6 +398,7 @@ PrimitiveConversionResult ConvertPrimitiveIndices(
       .idx_fmt = idx_fmt,
       .endian = endian,
       .count = effective_count,
+      .base_byte_offset = base_byte_offset,
   };
   return ConvertWithReader(src_type, reader, reset_enabled, effective_reset, out_indices,
                            out_dst_type, out_rect_records);

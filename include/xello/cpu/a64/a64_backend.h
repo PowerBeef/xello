@@ -29,6 +29,10 @@
 
 namespace xello::cpu::a64 {
 
+// Registers Tier-1 A64 CPU CVars in base::CVarRegistry:
+//   - cpu.rpres_12bit_recip (bool, default true)
+void RegisterA64CVars();
+
 class A64Emitter;
 
 struct A64BackendConfig {

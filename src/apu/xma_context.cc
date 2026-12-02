@@ -114,24 +114,9 @@ void AtomicUpdateGuestWord(xello::memory::Memory& memory, std::uint32_t word_gue
   }
 }
 
-[[nodiscard]] inline std::uint8_t ReadValidatedGuestByte(const xello::memory::Memory& memory,
-                                                         std::uint32_t guest_addr) noexcept {
-  const std::uint8_t* ptr = memory.TranslateVirtual(guest_addr);
-  return *ptr;
-}
-
 [[nodiscard]] inline std::uint32_t ReadValidatedGuestBe32(const xello::memory::Memory& memory,
                                                           std::uint32_t guest_addr) noexcept {
   return xello::base::LoadBigEndian<std::uint32_t>(memory.TranslateVirtual(guest_addr));
-}
-
-[[nodiscard]] inline std::uint32_t ReadBitFromValidatedPacket(
-    const xello::memory::Memory& memory, std::uint32_t packet_guest_addr,
-    std::uint32_t bit_in_packet) noexcept {
-  const std::uint32_t byte_idx = bit_in_packet >> 3U;
-  const std::uint32_t bit_shift = 7U - (bit_in_packet & 7U);
-  const std::uint8_t byte_val = ReadValidatedGuestByte(memory, packet_guest_addr + byte_idx);
-  return (static_cast<std::uint32_t>(byte_val) >> bit_shift) & 1U;
 }
 
 inline void WriteBitMsb(std::uint8_t* dst, std::uint32_t bit_index,
@@ -145,11 +130,37 @@ inline void WriteBitMsb(std::uint8_t* dst, std::uint32_t bit_index,
   }
 }
 
-[[nodiscard]] inline std::uint32_t ReadBitMsb(const std::uint8_t* src,
-                                              std::uint32_t bit_index) noexcept {
-  const std::uint32_t byte_idx = bit_index >> 3U;
-  const std::uint32_t bit_shift = 7U - (bit_index & 7U);
-  return (static_cast<std::uint32_t>(src[byte_idx]) >> bit_shift) & 1U;
+// Copies `bit_count` MSB-first bits from validated `src` to `dst` up to 8 bits per step (or bulk
+// memcpy when byte-aligned), strictly touching only the exact source/destination bytes in range.
+inline void CopyBitsMsb(const std::uint8_t* src, std::uint32_t src_bit, std::uint8_t* dst,
+                        std::uint32_t dst_bit, std::uint32_t bit_count) noexcept {
+  if (((src_bit | dst_bit) & 7U) == 0U && bit_count >= 8U) {
+    const std::uint32_t full_bytes = bit_count >> 3U;
+    std::memcpy(dst + (dst_bit >> 3U), src + (src_bit >> 3U), full_bytes);
+    const std::uint32_t copied_bits = full_bytes << 3U;
+    src_bit += copied_bits;
+    dst_bit += copied_bits;
+    bit_count -= copied_bits;
+  }
+
+  while (bit_count > 0U) {
+    const std::uint32_t src_off = src_bit & 7U;
+    const std::uint32_t dst_off = dst_bit & 7U;
+    const std::uint32_t chunk = std::min({bit_count, 8U - src_off, 8U - dst_off});
+    const std::uint32_t mask = (1U << chunk) - 1U;
+    const std::uint32_t src_shift = 8U - src_off - chunk;
+    const std::uint32_t dst_shift = 8U - dst_off - chunk;
+
+    const auto src_val = static_cast<std::uint32_t>(src[src_bit >> 3U]);
+    const std::uint32_t bits = (src_val >> src_shift) & mask;
+    const auto dst_val = static_cast<std::uint32_t>(dst[dst_bit >> 3U]);
+    const std::uint32_t clear_mask = ~(mask << dst_shift);
+    dst[dst_bit >> 3U] = static_cast<std::uint8_t>((dst_val & clear_mask) | (bits << dst_shift));
+
+    src_bit += chunk;
+    dst_bit += chunk;
+    bit_count -= chunk;
+  }
 }
 
 [[nodiscard]] inline std::int16_t FloatToPcm16(float sample) noexcept {
@@ -319,11 +330,8 @@ struct BitCursor {
     const std::uint32_t avail = xma_packet_size_bits - cursor->bit_in_pkt;
     const std::uint32_t take = std::min(remaining, avail);
 
-    for (std::uint32_t i = 0U; i < take; ++i) {
-      const std::uint32_t bit =
-          ReadBitFromValidatedPacket(memory, pkt_addr, cursor->bit_in_pkt + i);
-      WriteBitMsb(out_bits, dst_bit + i, bit);
-    }
+    const std::uint8_t* pkt_host = memory.TranslateVirtual(pkt_addr);
+    CopyBitsMsb(pkt_host, cursor->bit_in_pkt, out_bits, dst_bit, take);
 
     cursor->bit_in_pkt += take;
     dst_bit += take;
@@ -1192,12 +1200,21 @@ bool XmaContext::DecodeExtractedFrameLocked(const ExtractedFrame& frame, const X
     xello::base::StoreBigEndian<std::uint32_t>(scratch_->av_packet_scratch.data(), hdr_word);
   }
 
-  // Copy frame bits starting right after the 32-bit packet header, clearing the final
+  // Copy frame bits starting right after the 32-bit packet header (byte 4), clearing the final
   // `more_frames` trailer bit so FFmpeg completes the packet immediately after this 1 frame.
   const std::uint32_t bit_len = std::min(frame.bit_length, xma_packet_payload_bits);
-  for (std::uint32_t b = 0U; b < bit_len; ++b) {
-    const std::uint32_t bit_val = (b + 1U == bit_len) ? 0U : ReadBitMsb(frame.bits.data(), b);
-    WriteBitMsb(scratch_->av_packet_scratch.data(), xma_packet_header_bits + b, bit_val);
+  if (bit_len > 0U) {
+    const std::uint32_t full_bytes = bit_len >> 3U;
+    const std::uint32_t rem_bits = bit_len & 7U;
+    if (full_bytes > 0U) {
+      std::memcpy(scratch_->av_packet_scratch.data() + 4U, frame.bits.data(), full_bytes);
+    }
+    if (rem_bits > 0U) {
+      const auto tail_mask = static_cast<std::uint8_t>(0xFFU << (8U - rem_bits));
+      scratch_->av_packet_scratch[4U + full_bytes] =
+          static_cast<std::uint8_t>(frame.bits[full_bytes] & tail_mask);
+    }
+    WriteBitMsb(scratch_->av_packet_scratch.data(), xma_packet_header_bits + bit_len - 1U, 0U);
   }
 
   av_packet_unref(av_packet_);

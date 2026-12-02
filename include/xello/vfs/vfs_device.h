@@ -48,6 +48,8 @@ class VfsDevice : public std::enable_shared_from_this<VfsDevice> {
   virtual VfsStatus CreateEntry(std::string_view relative_path, VfsAttributes attributes,
                                 VfsEntry** out_entry);
   virtual VfsStatus DeleteEntry(std::string_view relative_path);
+  virtual VfsStatus RenameEntry(std::string_view src_relative_path,
+                                std::string_view dst_relative_path, bool replace_if_exists);
 
   virtual void DumpTree(std::ostream& out) const;
 

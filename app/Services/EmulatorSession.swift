@@ -158,6 +158,10 @@ final class EmulatorSession {
     engineBox?.withHandle { $0.shaderCacheEnabled } ?? true
   }
 
+  var bridgeNetworkMode: NetworkModeOption {
+    engineBox?.withHandle { $0.networkMode } ?? .offline
+  }
+
   // MARK: - Lifecycle
 
   init(

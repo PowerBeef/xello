@@ -17,7 +17,9 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -28,6 +30,19 @@ namespace {
 
 constexpr std::uint32_t k_max_texture_dim = 8192U;
 constexpr std::size_t k_min_staging_bytes = 256ULL * 1024ULL;
+constexpr std::uint64_t k_default_texture_cache_budget_mib = 1536ULL;
+constexpr std::uint64_t k_min_texture_cache_budget_mib = 64ULL;
+constexpr std::uint64_t k_max_texture_cache_budget_mib = 8192ULL;
+constexpr std::uint64_t k_bytes_per_mib = 1024ULL * 1024ULL;
+
+std::mutex g_texture_cache_cvar_mutex;
+std::atomic<bool> g_texture_cache_cvars_registered{false};
+std::atomic<std::uint64_t> g_cached_texture_cache_budget_mib{k_default_texture_cache_budget_mib};
+
+[[nodiscard]] constexpr std::uint64_t ClampTextureCacheBudgetMib(std::uint64_t mib) noexcept {
+  return std::clamp<std::uint64_t>(mib, k_min_texture_cache_budget_mib,
+                                   k_max_texture_cache_budget_mib);
+}
 
 struct TextureCacheKey {
   std::uint32_t base_address = 0U;
@@ -225,38 +240,47 @@ struct CachedTextureEntry {
     case DecodeMode::kDirectCopy:
     case DecodeMode::kComputeConvert:
       if (is_integer) {
-        // Uncompressed SQ_TEX_3::num_format == 1 (integer) textures are decoded & scaled by
-        // `ldexp(val, int_exp_adjust)` in tex_untile.metal into float storage so values outside
-        // [-1, 1] are never clamped. Use FP16 when `int_exp_adjust < 0` (65535 * 2^-1 <= 32768
-        // fits cleanly in FP16 with native filtering) and FP32 otherwise.
-        const bool use_fp16 = (int_exp_adjust < 0);
+        // S7-GPU-05: Uncompressed SQ_TEX_3::num_format == 1 (integer) textures are decoded &
+        // scaled by `ldexp(val, int_exp_adjust)` in tex_untile.metal into float storage so values
+        // outside [-1, 1] are never clamped. Keep ALL 16-bit and 32-bit integer formats in FP32
+        // (even when `int_exp_adjust < 0`) so 16-bit mantissas are never truncated by FP16's
+        // 11-bit significand or flushed to subnormal/zero when `int_exp_adjust < -14`. Only 8-bit
+        // integer textures with `-14 <= int_exp_adjust < 0` fit losslessly in FP16.
+        const bool use_fp16_for_8bit = (int_exp_adjust < 0 && int_exp_adjust >= -14);
         switch (fmt) {
           case TextureFormat::k_32:
           case TextureFormat::k_32_FLOAT:
+          case TextureFormat::k_16:
+          case TextureFormat::k_16_MPEG:
+          case TextureFormat::k_16_INTERLACED:
+          case TextureFormat::k_16_MPEG_INTERLACED:
+          case TextureFormat::k_16_EXPAND:
             return MTLPixelFormatR32Float;
           case TextureFormat::k_32_32:
           case TextureFormat::k_32_32_FLOAT:
+          case TextureFormat::k_16_16:
+          case TextureFormat::k_16_16_MPEG:
+          case TextureFormat::k_16_16_MPEG_INTERLACED:
+          case TextureFormat::k_16_16_EXPAND:
             return MTLPixelFormatRG32Float;
           case TextureFormat::k_32_32_32_FLOAT:
           case TextureFormat::k_32_32_32_32:
           case TextureFormat::k_32_32_32_32_FLOAT:
+          case TextureFormat::k_16_16_16_16:
+          case TextureFormat::k_16_16_16_16_EXPAND:
             return MTLPixelFormatRGBA32Float;
           case TextureFormat::k_8:
           case TextureFormat::k_8_A:
           case TextureFormat::k_8_B:
           case TextureFormat::k_8_INTERLACED:
-          case TextureFormat::k_16:
-          case TextureFormat::k_16_MPEG:
-          case TextureFormat::k_16_INTERLACED:
-          case TextureFormat::k_16_MPEG_INTERLACED:
-            return use_fp16 ? MTLPixelFormatR16Float : MTLPixelFormatR32Float;
+            return use_fp16_for_8bit ? MTLPixelFormatR16Float : MTLPixelFormatR32Float;
           case TextureFormat::k_8_8:
-          case TextureFormat::k_16_16:
-          case TextureFormat::k_16_16_MPEG:
-          case TextureFormat::k_16_16_MPEG_INTERLACED:
-            return use_fp16 ? MTLPixelFormatRG16Float : MTLPixelFormatRG32Float;
+            return use_fp16_for_8bit ? MTLPixelFormatRG16Float : MTLPixelFormatRG32Float;
+          case TextureFormat::k_8_8_8_8:
+          case TextureFormat::k_8_8_8_8_A:
+            return use_fp16_for_8bit ? MTLPixelFormatRGBA16Float : MTLPixelFormatRGBA32Float;
           default:
-            return use_fp16 ? MTLPixelFormatRGBA16Float : MTLPixelFormatRGBA32Float;
+            return MTLPixelFormatRGBA32Float;
         }
       }
       switch (fmt) {
@@ -510,6 +534,7 @@ struct TextureCache::Impl {
   xello::base::CVar<bool> cvar_clear_page_state;
   bool clear_page_state_override = false;
   bool has_clear_page_state_override = false;
+  bool has_explicit_budget_override = false;
 
   id<MTL4Compiler> compiler = nil;
   id<MTLLibrary> untile_library = nil;
@@ -556,6 +581,13 @@ struct TextureCache::Impl {
       return cvar_clear_page_state.Get();
     }
     return config.clear_memory_page_state;
+  }
+
+  [[nodiscard]] std::uint64_t EffectiveMaxCacheBytes() const noexcept {
+    if (has_explicit_budget_override) {
+      return config.max_cache_bytes;
+    }
+    return GetConfiguredTextureCacheBudgetBytes();
   }
 
   id<MTLComputePipelineState> BuildPso(id<MTLLibrary> lib, NSString* fn_name, NSString* label) {
@@ -1196,8 +1228,8 @@ struct TextureCache::Impl {
     const bool is_bc = (fmt_info.decode_mode == DecodeMode::kNativeBC && supports_bc);
     const bool is_1d = (key.dimension == TextureDimension::k1D);
 
-    // Ensure space within the <= 1.5 GiB LRU budget before allocating.
-    EvictToBudgetInternal(config.max_cache_bytes, nullptr);
+    // Ensure space within the effective resident GPU texture cache LRU budget before allocating.
+    EvictToBudgetInternal(EffectiveMaxCacheBytes(), nullptr);
 
     std::uint32_t view_slot = context->impl()->AllocatePersistentViewSlot();
     if (view_slot == 0U) {
@@ -1316,13 +1348,56 @@ struct TextureCache::Impl {
       resident_bytes += alloc_bytes;
       const auto [it, inserted] = textures.emplace(key, std::move(entry));
       (void)inserted;
-      EvictToBudgetInternal(config.max_cache_bytes, &key);
+      EvictToBudgetInternal(EffectiveMaxCacheBytes(), &key);
       stats.cached_texture_count = textures.size();
       stats.resident_bytes = resident_bytes;
       return &it->second;
     }
   }
 };
+
+void RegisterTextureCacheCVars() {
+  std::scoped_lock lock(g_texture_cache_cvar_mutex);
+  auto& reg = xello::base::CVarRegistry::Instance();
+  const bool already_present = reg.Find("gpu.texture_cache_budget_mib").has_value();
+  auto budget_cvar = reg.Register<std::uint64_t>(
+      "gpu", "texture_cache_budget_mib", k_default_texture_cache_budget_mib,
+      "Resident GPU texture cache LRU budget in MiB (64-8192)");
+  (void)reg.Register<bool>(
+      "gpu", "clear_memory_page_state", false,
+      "Force texture re-untile whenever guest 4 KiB pages are dirtied (bypass CRC32 skip)");
+  g_cached_texture_cache_budget_mib.store(ClampTextureCacheBudgetMib(budget_cvar.Get()),
+                                          std::memory_order_relaxed);
+  if (!already_present || !g_texture_cache_cvars_registered.load(std::memory_order_acquire)) {
+    budget_cvar.AddChangeCallback([](const xello::base::CVarSnapshot& snap) {
+      if (const auto* val = std::get_if<std::uint64_t>(&snap.value)) {
+        g_cached_texture_cache_budget_mib.store(ClampTextureCacheBudgetMib(*val),
+                                                std::memory_order_relaxed);
+      }
+    });
+    g_texture_cache_cvars_registered.store(true, std::memory_order_release);
+  }
+}
+
+std::uint64_t GetConfiguredTextureCacheBudgetBytes() noexcept {
+  try {
+    const auto val =
+        xello::base::CVarRegistry::Instance().Get<std::uint64_t>("gpu.texture_cache_budget_mib");
+    if (val.has_value()) {
+      const std::uint64_t clamped = ClampTextureCacheBudgetMib(*val);
+      g_cached_texture_cache_budget_mib.store(clamped, std::memory_order_relaxed);
+      return clamped * k_bytes_per_mib;
+    }
+    RegisterTextureCacheCVars();
+  } catch (...) {
+    return ClampTextureCacheBudgetMib(
+               g_cached_texture_cache_budget_mib.load(std::memory_order_relaxed)) *
+           k_bytes_per_mib;
+  }
+  return ClampTextureCacheBudgetMib(
+             g_cached_texture_cache_budget_mib.load(std::memory_order_relaxed)) *
+         k_bytes_per_mib;
+}
 
 TextureCache::TextureCache() : impl_(std::make_unique<Impl>()) {}
 
@@ -1331,6 +1406,8 @@ TextureCache::~TextureCache() { Shutdown(); }
 bool TextureCache::Initialize(Metal4Context* context, xello::memory::Memory* memory,
                               const TextureCacheConfig& config) {
   XELLO_SIGNPOST_SCOPE(xello::base::LogCategory::kGpu, "metal4_texture_cache_init");
+
+  RegisterTextureCacheCVars();
 
   if (impl_->initialized) {
     Shutdown();
@@ -1347,6 +1424,8 @@ bool TextureCache::Initialize(Metal4Context* context, xello::memory::Memory* mem
     impl_->context = context;
     impl_->memory = memory;
     impl_->config = config;
+    impl_->has_explicit_budget_override =
+        (config.max_cache_bytes != TextureCacheConfig{}.max_cache_bytes);
     impl_->stats = TextureCacheStats{};
     impl_->resident_bytes = 0U;
     impl_->lru_seq = 0U;
@@ -1584,6 +1663,10 @@ TextureResolveResult TextureCache::ResolveTexture(const TextureFetchConstant& tf
   entry->last_used_seq = ++impl_->lru_seq;
   entry->last_used_fence =
       (current_fence != 0U) ? current_fence : (impl_->context->LastSubmittedFenceValue() + 1U);
+  const std::uint64_t live_budget = impl_->EffectiveMaxCacheBytes();
+  if (impl_->resident_bytes > live_budget) {
+    (void)impl_->EvictToBudgetInternal(live_budget, &key);
+  }
 
   res.ok = true;
   res.crc_skipped = crc_skipped;
@@ -1639,7 +1722,9 @@ bool TextureCache::ClearMemoryPageState() const noexcept {
   return impl_->EffectiveClearMemoryPageState();
 }
 
-std::uint64_t TextureCache::MaxCacheBytes() const noexcept { return impl_->config.max_cache_bytes; }
+std::uint64_t TextureCache::MaxCacheBytes() const noexcept {
+  return impl_->EffectiveMaxCacheBytes();
+}
 
 std::uint64_t TextureCache::ResidentBytes() const noexcept { return impl_->resident_bytes; }
 
@@ -1723,6 +1808,10 @@ BoundTextureHandle ResolveTextureBindingInternal(TextureCache& cache,
   entry->last_used_seq = ++impl->lru_seq;
   entry->last_used_fence =
       (current_fence != 0U) ? current_fence : (impl->context->LastSubmittedFenceValue() + 1U);
+  const std::uint64_t live_budget = impl->EffectiveMaxCacheBytes();
+  if (impl->resident_bytes > live_budget) {
+    (void)impl->EvictToBudgetInternal(live_budget, &key);
+  }
   return out;
 }
 

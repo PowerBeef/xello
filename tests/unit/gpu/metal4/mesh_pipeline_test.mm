@@ -738,4 +738,55 @@ TEST_CASE("Live Metal 4.1 hardware tessellation Mesh shaders (discrete, continuo
   mem.Shutdown();
 }
 
+TEST_CASE("S7-GPU-01: SynthesizeRectangleListCorner perspective & aspect-ratio rectlist accuracy",
+          "[gpu][mesh][s7]") {
+  const Float4 uv0{.x = 0.0F, .y = 0.0F, .z = 0.0F, .w = 1.0F};
+  const Float4 uv1{.x = 1.0F, .y = 0.0F, .z = 0.0F, .w = 1.0F};
+  const Float4 uv2{.x = 0.0F, .y = 1.0F, .z = 0.0F, .w = 1.0F};
+
+  // 1. Strongly foreshortened perspective 3D quad where longest 2D NDC edge is v0-v1 (NOT v1-v2!):
+  //    In world space, v0 is origin corner, v1 = v0 + U, v2 = v0 + V, true v3 = v1 + v2 - v0.
+  //    With w0 = 1.0, w1 = 2.0, w2 = 4.0:
+  //      NDC(v0) = (-0.5, -0.5), NDC(v1) = (0.5, -0.25), NDC(v2) = (-0.1, 0.25).
+  //      |p1 - p0|^2 = 1.0625 (LONGEST 2D NDC edge!), |p2 - p1|^2 = 0.61, |p2 - p0|^2 = 0.7225.
+  //    Old longest-edge heuristic wrongly picked kDiagV0V1 and computed v3 = v0 + v1 - v2 (w=-1!).
+  //    S7-GPU-01 canonical Xenos VGT rule keeps kDiagV1V2 and exact 4D clip-space v3 = v1+v2-v0!
+  const Float4 p0{.x = -0.5F, .y = -0.5F, .z = 0.2F, .w = 1.0F};
+  const Float4 p1{.x = 1.0F, .y = -0.5F, .z = 0.8F, .w = 2.0F};
+  const Float4 p2{.x = -0.4F, .y = 1.0F, .z = 2.4F, .w = 4.0F};
+  const RectSynthesisResult persp = SynthesizeRectangleListCorner(
+      p0, p1, p2, uv0, uv1, uv2, RectDiagonalMode::kAuto, 1280.0F, 720.0F);
+  CHECK(persp.resolved_diagonal == RectDiagonalMode::kDiagV1V2);
+  CHECK(persp.v3_position.x == Approx((p1.x + p2.x) - p0.x));
+  CHECK(persp.v3_position.y == Approx((p1.y + p2.y) - p0.y));
+  CHECK(persp.v3_position.z == Approx((p1.z + p2.z) - p0.z));
+  CHECK(persp.v3_position.w == Approx((p1.w + p2.w) - p0.w));
+  CHECK(persp.v3_position.w == Approx(5.0F));
+  CHECK(persp.v3_attribute.x == Approx(1.0F));
+  CHECK(persp.v3_attribute.y == Approx(1.0F));
+
+  // 2. Rotated 2D right-angle quad on 16:9 viewport (1280x720) with right-angle at v1:
+  //    Screen-space square rotated 45 deg: s1=(0,0), s0=(100,100), s2=(-100,100).
+  //    In NDC (x /= 640, y /= 360), aspect distortion skews angle at v1 unless viewport_scale is
+  //    applied! Passing 1280x720 must detect right angle at v1 (kDiagV0V2).
+  const Float4 r0{.x = 100.0F / 640.0F, .y = 100.0F / 360.0F, .z = 0.5F, .w = 1.0F};
+  const Float4 r1{.x = 0.0F, .y = 0.0F, .z = 0.5F, .w = 1.0F};
+  const Float4 r2{.x = -100.0F / 640.0F, .y = 100.0F / 360.0F, .z = 0.5F, .w = 1.0F};
+  const RectSynthesisResult rot = SynthesizeRectangleListCorner(
+      r0, r1, r2, uv0, uv1, uv2, RectDiagonalMode::kAuto, 1280.0F, 720.0F);
+  CHECK(rot.resolved_diagonal == RectDiagonalMode::kDiagV0V2);
+  CHECK(rot.v3_position.x == Approx(0.0F).margin(1e-5F));
+  CHECK(rot.v3_position.y == Approx(200.0F / 360.0F).margin(1e-5F));
+
+  // 3. Near-horizon w <= 0 safety guard: explicit kDiagV1V2 where p1.w + p2.w - p0.w <= 0
+  //    must clamp v3.w positive instead of flipping the 4th corner behind the camera.
+  const Float4 h0{.x = 0.0F, .y = 0.0F, .z = 1.0F, .w = 5.0F};
+  const Float4 h1{.x = 1.0F, .y = 0.0F, .z = 0.5F, .w = 2.0F};
+  const Float4 h2{.x = 0.0F, .y = 1.0F, .z = 0.5F, .w = 2.0F};
+  const RectSynthesisResult guarded = SynthesizeRectangleListCorner(
+      h0, h1, h2, uv0, uv1, uv2, RectDiagonalMode::kDiagV1V2, 1280.0F, 720.0F);
+  CHECK(guarded.v3_position.w > 0.0F);
+  CHECK(guarded.v3_position.w == Approx(2.0F));
+}
+
 }  // namespace xello::gpu::metal4

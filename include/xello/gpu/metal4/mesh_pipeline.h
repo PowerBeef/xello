@@ -285,7 +285,8 @@ struct MeshPipelineStats {
 // across all 3 Xenos kRectangleList diagonal conventions (mirrors prim_rect_quad_mesh.metal).
 [[nodiscard]] RectSynthesisResult SynthesizeRectangleListCorner(
     const Float4& p0, const Float4& p1, const Float4& p2, const Float4& a0, const Float4& a1,
-    const Float4& a2, RectDiagonalMode mode = RectDiagonalMode::kAuto) noexcept;
+    const Float4& a2, RectDiagonalMode mode = RectDiagonalMode::kAuto, float viewport_width = 1.0F,
+    float viewport_height = 1.0F) noexcept;
 
 // Decodes Xenos PA_SU_POINT_SIZE (12.4 fixed-point half-height [15:0], half-width [31:16])
 // into full pixel diameter {width_px, height_px}.

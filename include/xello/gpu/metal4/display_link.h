@@ -175,6 +175,7 @@ struct PresentResult {
   bool used_present_at_time = false;
   double target_presentation_timestamp_s = 0.0;
   double gpu_duration_ms = 0.0;
+  std::uint64_t submitted_fence = 0U;
   std::array<PresentationStep, 4U> executed_steps{};
   std::string error_message;
 };
@@ -235,6 +236,12 @@ class Metal4DisplayLink {
 
   [[nodiscard]] ResolvedDisplayLayerConfig ReconfigureLayer(const DisplayLayerConfig& layer_config);
   [[nodiscard]] ResolvedDisplayLayerConfig LayerConfig() const noexcept;
+
+  // Updates the attached CAMetalLayer's drawableSize on the main thread when resolution_scale or
+  // base render target dimensions change (preserving Retina bounds * contentsScale at scale == 1
+  // unless an explicit >1x scale override is active).
+  void UpdateDrawableSize(std::uint32_t target_width, std::uint32_t target_height,
+                          bool keep_layer_backing_at_1x = true);
 
   [[nodiscard]] bool HasAttachedLayer() const noexcept;
   [[nodiscard]] bool IsRunning() const noexcept;

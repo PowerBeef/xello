@@ -20,6 +20,15 @@ namespace xello::gpu::metal4 {
 
 class Metal4Context;
 
+// Registers GPU texture cache CVars in CVarRegistry::Instance() (idempotent):
+//   - gpu.texture_cache_budget_mib (uint64_t, default 1536 -> 1.5 GiB, clamped [64, 8192] MiB)
+//   - gpu.clear_memory_page_state  (bool, default false)
+void RegisterTextureCacheCVars();
+
+// Returns the effective CVar-configured resident GPU texture cache budget in bytes
+// (clamped to [64 MiB, 8192 MiB], defaulting to 1536 MiB).
+[[nodiscard]] std::uint64_t GetConfiguredTextureCacheBudgetBytes() noexcept;
+
 // Configuration for the GPU compute TextureCache.
 struct TextureCacheConfig {
   // Hard resident GPU cache cap (default 1.5 GiB within Apple Silicon 16 GiB UMA budget).

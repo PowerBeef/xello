@@ -167,14 +167,16 @@ void HandleContentCreateCommon(KernelState& ks, cpu::ppc::PPCContext& ctx, std::
                                std::uint32_t root_name_ptr, std::uint32_t content_data_ptr,
                                std::uint32_t flags, std::uint32_t disposition_ptr,
                                std::uint32_t license_mask_ptr, std::uint32_t overlapped_ptr) {
+  if (overlapped_ptr != 0U &&
+      (ks.memory() == nullptr ||
+       !detail::IsGuestRangeAccessible(*ks.memory(), overlapped_ptr, sizeof(GuestXamOverlapped),
+                                       /*require_write=*/true))) {
+    ReturnU32(ctx, x_error_invalid_parameter);
+    return;
+  }
+
   const auto finish = [&](std::uint32_t err, std::uint32_t disp_out) {
     if (overlapped_ptr != 0U) {
-      if (ks.memory() == nullptr ||
-          !detail::IsGuestRangeAccessible(*ks.memory(), overlapped_ptr, sizeof(GuestXamOverlapped),
-                                          /*require_write=*/true)) {
-        ReturnU32(ctx, x_error_invalid_parameter);
-        return;
-      }
       const std::uint32_t ext_err = (err == x_error_success) ? 0U : err;
       CompleteOverlapped(ks, overlapped_ptr, err, ext_err,
                          (err == x_error_success) ? disp_out : 0U);
@@ -365,6 +367,14 @@ void XamContentClose_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t root_name_ptr = ArgGuestAddr(ctx, 0U);
   const std::uint32_t overlapped_ptr = ArgGuestAddr(ctx, 1U);
 
+  if (overlapped_ptr != 0U &&
+      (ks.memory() == nullptr ||
+       !detail::IsGuestRangeAccessible(*ks.memory(), overlapped_ptr, sizeof(GuestXamOverlapped),
+                                       /*require_write=*/true))) {
+    ReturnU32(ctx, x_error_invalid_parameter);
+    return;
+  }
+
   std::uint32_t err = x_error_invalid_parameter;
   std::string root_name;
   if (root_name_ptr != 0U && ks.memory() != nullptr && ks.memory()->IsInitialized()) {
@@ -374,12 +384,6 @@ void XamContentClose_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   XELLO_LOG_DEBUG(base::LogCategory::kKernel, "XamContentClose(root='{}', ov=0x{:08X}) -> 0x{:X}",
                   root_name, overlapped_ptr, err);
   if (overlapped_ptr != 0U) {
-    if (ks.memory() == nullptr ||
-        !detail::IsGuestRangeAccessible(*ks.memory(), overlapped_ptr, sizeof(GuestXamOverlapped),
-                                        /*require_write=*/true)) {
-      ReturnU32(ctx, x_error_invalid_parameter);
-      return;
-    }
     CompleteOverlapped(ks, overlapped_ptr, err, (err == x_error_success) ? 0U : err, 0U);
     ReturnU32(ctx, x_error_io_pending);
     return;
@@ -393,6 +397,14 @@ void XamContentDelete_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t content_data_ptr = ArgGuestAddr(ctx, 1U);
   const std::uint32_t overlapped_ptr = ArgGuestAddr(ctx, 2U);
 
+  if (overlapped_ptr != 0U &&
+      (ks.memory() == nullptr ||
+       !detail::IsGuestRangeAccessible(*ks.memory(), overlapped_ptr, sizeof(GuestXamOverlapped),
+                                       /*require_write=*/true))) {
+    ReturnU32(ctx, x_error_invalid_parameter);
+    return;
+  }
+
   std::uint32_t err = x_error_invalid_parameter;
   if (content_data_ptr != 0U && ks.memory() != nullptr &&
       detail::IsGuestRangeAccessible(*ks.memory(), content_data_ptr, sizeof(GuestXContentData),
@@ -402,12 +414,6 @@ void XamContentDelete_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     err = GetXamState(ks).content_manager().DeleteContent(xuid, ks.title_id(), info);
   }
   if (overlapped_ptr != 0U) {
-    if (ks.memory() == nullptr ||
-        !detail::IsGuestRangeAccessible(*ks.memory(), overlapped_ptr, sizeof(GuestXamOverlapped),
-                                        /*require_write=*/true)) {
-      ReturnU32(ctx, x_error_invalid_parameter);
-      return;
-    }
     CompleteOverlapped(ks, overlapped_ptr, err, (err == x_error_success) ? 0U : err, 0U);
     ReturnU32(ctx, x_error_io_pending);
     return;
@@ -423,7 +429,7 @@ void XamContentCreateEnumerator_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx)
   const std::uint32_t device_id = ArgU32(ctx, 1U);
   const std::uint32_t content_type = ArgU32(ctx, 2U);
   const std::uint32_t content_flags = ArgU32(ctx, 3U);
-  (void)content_flags;
+  const bool include_common = (content_flags & content_flag_enum_exclude_common) == 0U;
   const std::uint32_t max_items = std::max(1U, ArgU32(ctx, 4U));
   const std::uint32_t out_buf_size_ptr = ArgGuestAddr(ctx, 5U);
   const std::uint32_t out_handle_ptr = ArgGuestAddr(ctx, 6U);
@@ -434,8 +440,9 @@ void XamContentCreateEnumerator_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx)
   }
 
   const std::uint64_t xuid = ResolveUserXuid(ks, user_index);
-  std::vector<ContentPackageInfo> items =
-      GetXamState(ks).content_manager().ListContent(xuid, ks.title_id(), content_type, device_id);
+  std::vector<ContentPackageInfo> items = GetXamState(ks).content_manager().ListContent(
+      xuid, ks.title_id(), content_type, device_id, include_common);
+  const std::size_t item_count = items.size();
 
   auto enumerator = MakeObject<XContentEnumerator>(&ks, std::move(items), max_items);
   std::uint32_t handle = x_invalid_handle_value;
@@ -451,8 +458,9 @@ void XamContentCreateEnumerator_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx)
   ks.memory()->Write<std::uint32_t>(out_handle_ptr, handle);
   XELLO_LOG_DEBUG(base::LogCategory::kKernel,
                   "XamContentCreateEnumerator(user={}, dev={}, type=0x{:X}, flags=0x{:X}, max={}) "
-                  "-> handle=0x{:08X}",
-                  user_index, device_id, content_type, content_flags, max_items, handle);
+                  "-> handle=0x{:08X} items={}",
+                  user_index, device_id, content_type, content_flags, max_items, handle,
+                  item_count);
   ReturnU32(ctx, x_error_success);
 }
 
@@ -546,9 +554,23 @@ void XamContentSetThumbnail_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t thumb_bytes = ArgU32(ctx, 3U);
   const std::uint32_t overlapped_ptr = ArgGuestAddr(ctx, 4U);
 
+  if (overlapped_ptr != 0U &&
+      (ks.memory() == nullptr ||
+       !detail::IsGuestRangeAccessible(*ks.memory(), overlapped_ptr, sizeof(GuestXamOverlapped),
+                                       /*require_write=*/true))) {
+    ReturnU32(ctx, x_error_invalid_parameter);
+    return;
+  }
+
   std::uint32_t err = x_error_invalid_parameter;
-  if (content_data_ptr != 0U && (thumb_bytes == 0U || thumb_ptr != 0U) &&
-      thumb_bytes <= (256U * 1024U) && ks.memory() != nullptr && ks.memory()->IsInitialized()) {
+  const bool thumb_valid =
+      (thumb_bytes == 0U) || (thumb_ptr != 0U && ks.memory() != nullptr &&
+                              detail::IsGuestRangeAccessible(*ks.memory(), thumb_ptr, thumb_bytes,
+                                                             /*require_write=*/false));
+  if (content_data_ptr != 0U && thumb_bytes <= (256U * 1024U) && thumb_valid &&
+      ks.memory() != nullptr &&
+      detail::IsGuestRangeAccessible(*ks.memory(), content_data_ptr, sizeof(GuestXContentData),
+                                     /*require_write=*/false)) {
     const ContentPackageInfo info = ReadGuestContentData(*ks.memory(), content_data_ptr);
     const std::uint64_t xuid = ResolveUserXuid(ks, user_index);
     std::vector<std::uint8_t> bytes(thumb_bytes);
@@ -575,10 +597,21 @@ void XamContentGetThumbnail_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t inout_size_ptr = ArgGuestAddr(ctx, 3U);
   const std::uint32_t overlapped_ptr = ArgGuestAddr(ctx, 4U);
 
+  if (overlapped_ptr != 0U &&
+      (ks.memory() == nullptr ||
+       !detail::IsGuestRangeAccessible(*ks.memory(), overlapped_ptr, sizeof(GuestXamOverlapped),
+                                       /*require_write=*/true))) {
+    ReturnU32(ctx, x_error_invalid_parameter);
+    return;
+  }
+
   std::uint32_t err = x_error_invalid_parameter;
   std::uint32_t transferred = 0U;
   if (content_data_ptr != 0U && inout_size_ptr != 0U && ks.memory() != nullptr &&
-      ks.memory()->IsInitialized()) {
+      detail::IsGuestRangeAccessible(*ks.memory(), content_data_ptr, sizeof(GuestXContentData),
+                                     /*require_write=*/false) &&
+      detail::IsGuestRangeAccessible(*ks.memory(), inout_size_ptr, sizeof(std::uint32_t),
+                                     /*require_write=*/true)) {
     const auto cap = ks.memory()->Read<std::uint32_t>(inout_size_ptr);
     const ContentPackageInfo info = ReadGuestContentData(*ks.memory(), content_data_ptr);
     const std::uint64_t xuid = ResolveUserXuid(ks, user_index);
@@ -592,7 +625,13 @@ void XamContentGetThumbnail_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
         if (cap < actual_size) {
           err = x_error_insufficient_buffer;
         } else if (actual_size > 0U) {
-          ks.memory()->CopyToGuest(out_thumb_ptr, thumb.data(), actual_size);
+          if (!detail::IsGuestRangeAccessible(*ks.memory(), out_thumb_ptr, actual_size,
+                                              /*require_write=*/true)) {
+            err = x_error_invalid_parameter;
+            transferred = 0U;
+          } else {
+            ks.memory()->CopyToGuest(out_thumb_ptr, thumb.data(), actual_size);
+          }
         }
       }
     } else {
@@ -616,8 +655,18 @@ void XamContentGetCreator_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t out_creator_xuid_ptr = ArgGuestAddr(ctx, 3U);
   const std::uint32_t overlapped_ptr = ArgGuestAddr(ctx, 4U);
 
+  if (overlapped_ptr != 0U &&
+      (ks.memory() == nullptr ||
+       !detail::IsGuestRangeAccessible(*ks.memory(), overlapped_ptr, sizeof(GuestXamOverlapped),
+                                       /*require_write=*/true))) {
+    ReturnU32(ctx, x_error_invalid_parameter);
+    return;
+  }
+
   std::uint32_t err = x_error_invalid_parameter;
-  if (content_data_ptr != 0U && ks.memory() != nullptr && ks.memory()->IsInitialized()) {
+  if (content_data_ptr != 0U && ks.memory() != nullptr &&
+      detail::IsGuestRangeAccessible(*ks.memory(), content_data_ptr, sizeof(GuestXContentData),
+                                     /*require_write=*/false)) {
     const ContentPackageInfo info = ReadGuestContentData(*ks.memory(), content_data_ptr);
     const std::uint64_t xuid = ResolveUserXuid(ks, user_index);
     bool is_creator = false;
@@ -626,20 +675,24 @@ void XamContentGetCreator_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
                                                        &creator_xuid);
     if (err == x_error_success) {
       if (out_is_creator_ptr != 0U) {
-        ks.memory()->Write<std::uint32_t>(out_is_creator_ptr, is_creator ? 1U : 0U);
+        if (detail::IsGuestRangeAccessible(*ks.memory(), out_is_creator_ptr, sizeof(std::uint32_t),
+                                           /*require_write=*/true)) {
+          ks.memory()->Write<std::uint32_t>(out_is_creator_ptr, is_creator ? 1U : 0U);
+        } else {
+          err = x_error_invalid_parameter;
+        }
       }
-      if (out_creator_xuid_ptr != 0U) {
-        ks.memory()->Write<std::uint64_t>(out_creator_xuid_ptr, creator_xuid);
+      if (err == x_error_success && out_creator_xuid_ptr != 0U) {
+        if (detail::IsGuestRangeAccessible(*ks.memory(), out_creator_xuid_ptr,
+                                           sizeof(std::uint64_t), /*require_write=*/true)) {
+          ks.memory()->Write<std::uint64_t>(out_creator_xuid_ptr, creator_xuid);
+        } else {
+          err = x_error_invalid_parameter;
+        }
       }
     }
   }
   if (overlapped_ptr != 0U) {
-    if (ks.memory() == nullptr ||
-        !detail::IsGuestRangeAccessible(*ks.memory(), overlapped_ptr, sizeof(GuestXamOverlapped),
-                                        /*require_write=*/true)) {
-      ReturnU32(ctx, x_error_invalid_parameter);
-      return;
-    }
     CompleteOverlapped(ks, overlapped_ptr, err, (err == x_error_success) ? 0U : err, 0U);
     ReturnU32(ctx, x_error_io_pending);
     return;
@@ -709,6 +762,14 @@ void XamContentFlush_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t root_name_ptr = ArgGuestAddr(ctx, 0U);
   const std::uint32_t overlapped_ptr = ArgGuestAddr(ctx, 1U);
 
+  if (overlapped_ptr != 0U &&
+      (ks.memory() == nullptr ||
+       !detail::IsGuestRangeAccessible(*ks.memory(), overlapped_ptr, sizeof(GuestXamOverlapped),
+                                       /*require_write=*/true))) {
+    ReturnU32(ctx, x_error_invalid_parameter);
+    return;
+  }
+
   std::uint32_t err = x_error_invalid_parameter;
   std::string root_name;
   if (root_name_ptr != 0U && ks.memory() != nullptr && ks.memory()->IsInitialized()) {
@@ -718,12 +779,6 @@ void XamContentFlush_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   XELLO_LOG_DEBUG(base::LogCategory::kKernel, "XamContentFlush(root='{}', ov=0x{:08X}) -> 0x{:X}",
                   root_name, overlapped_ptr, err);
   if (overlapped_ptr != 0U) {
-    if (ks.memory() == nullptr ||
-        !detail::IsGuestRangeAccessible(*ks.memory(), overlapped_ptr, sizeof(GuestXamOverlapped),
-                                        /*require_write=*/true)) {
-      ReturnU32(ctx, x_error_invalid_parameter);
-      return;
-    }
     CompleteOverlapped(ks, overlapped_ptr, err, (err == x_error_success) ? 0U : err, 0U);
     ReturnU32(ctx, x_error_io_pending);
     return;

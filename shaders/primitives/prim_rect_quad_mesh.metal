@@ -118,11 +118,13 @@ inline uint read_guest_u32(device const uint* guest_ram, uint byte_off, uint end
 }
 
 inline uint read_guest_u16(device const uint* guest_ram, uint byte_off, uint endian) {
-  const uint masked = byte_off & kGuestRamByteMask;
+  const uint e = endian & 3u;
+  const uint raw_masked = byte_off & kGuestRamByteMask;
+  const uint masked = (e == 2u || e == 3u) ? (raw_masked ^ 2u) : raw_masked;
   const uint raw_word = guest_ram[(masked >> 2u) & kGuestRamDwordMask];
   const uint shift = ((masked & 2u) != 0u) ? 16u : 0u;
   const ushort val = ushort((raw_word >> shift) & 0xFFFFu);
-  return uint(xenos_swap_u16(val, endian));
+  return uint(xenos_swap_u16(val, e));
 }
 
 inline float read_guest_f32(device const uint* guest_ram, uint byte_off, uint endian) {
@@ -181,7 +183,8 @@ inline float2 clip_to_ndc2(float4 c) {
   return c.xy * inv_w;
 }
 
-inline uint resolve_rect_diagonal_convention(float4 c0, float4 c1, float4 c2, uint requested) {
+inline uint resolve_rect_diagonal_convention(float4 c0, float4 c1, float4 c2, uint requested,
+                                             float2 viewport_scale) {
   if (requested >= kRectDiagV1V2 && requested <= kRectDiagV0V1) {
     return requested;
   }
@@ -191,7 +194,7 @@ inline uint resolve_rect_diagonal_convention(float4 c0, float4 c1, float4 c2, ui
   const float2 p2 = clip_to_ndc2(c2);
   constexpr float kEps = 1e-5f;
 
-  // Axis-aligned right-angle corner test (exact Xenos hardware convention for screen quads).
+  // 1. Axis-aligned right-angle corner test (exact Xenos VGT hardware rule for screen quads).
   const bool ra0 = (fabs(p1.x - p0.x) <= kEps && fabs(p2.y - p0.y) <= kEps) ||
                    (fabs(p1.y - p0.y) <= kEps && fabs(p2.x - p0.x) <= kEps);
   if (ra0) {
@@ -208,26 +211,69 @@ inline uint resolve_rect_diagonal_convention(float4 c0, float4 c1, float4 c2, ui
     return kRectDiagV0V1;
   }
 
-  // Rotated / general rectangle fallback: diagonal is strictly the longest edge.
-  const float2 e12 = p2 - p1;
-  const float2 e02 = p2 - p0;
-  const float2 e01 = p1 - p0;
-  const float d12 = dot(e12, e12);
-  const float d02 = dot(e02, e02);
-  const float d01 = dot(e01, e01);
-  if (d12 >= d02 && d12 >= d01) {
-    return kRectDiagV1V2;
+  // 2. Rotated 2D right-angle rectangle (uniform w): pick the unique ~90-degree corner using
+  //    minimum |cos(theta)| in aspect-corrected screen space (never longest 2D NDC edge).
+  const float max_w = max(1.0f, max(fabs(c0.w), max(fabs(c1.w), fabs(c2.w))));
+  const bool w_agrees =
+      (fabs(c0.w - c1.w) <= 1e-4f * max_w) && (fabs(c0.w - c2.w) <= 1e-4f * max_w);
+  if (w_agrees) {
+    const float2 s0 = p0 * viewport_scale;
+    const float2 s1 = p1 * viewport_scale;
+    const float2 s2 = p2 * viewport_scale;
+    const float2 e01 = s1 - s0;
+    const float2 e02 = s2 - s0;
+    const float2 e12 = s2 - s1;
+    const float l01 = length(e01);
+    const float l02 = length(e02);
+    const float l12 = length(e12);
+    if (l01 > 1e-6f && l02 > 1e-6f && l12 > 1e-6f) {
+      const float cos0 = fabs(dot(e01, e02)) / (l01 * l02);
+      const float cos1 = fabs(dot(-e01, e12)) / (l01 * l12);
+      const float cos2 = fabs(dot(-e02, -e12)) / (l02 * l12);
+      constexpr float kOrthoTol = 1e-3f;
+      if (cos0 <= kOrthoTol && cos0 + kOrthoTol < min(cos1, cos2)) {
+        return kRectDiagV1V2;
+      }
+      if (cos1 <= kOrthoTol && cos1 + kOrthoTol < min(cos0, cos2)) {
+        return kRectDiagV0V2;
+      }
+      if (cos2 <= kOrthoTol && cos2 + kOrthoTol < min(cos0, cos1)) {
+        return kRectDiagV0V1;
+      }
+    }
   }
-  if (d02 >= d01) {
-    return kRectDiagV0V2;
+
+  // 3. General / sheared / perspective-projected D3DPT_RECTLIST fallback:
+  //    Authentic Xenos VGT canonical 3-corner rule places the origin corner at v0 (diagonal v1-v2,
+  //    v3 = v1 + v2 - v0), guarding against flipping behind w = 0 for positive-w quads.
+  if (c0.w > 1e-6f && c1.w > 1e-6f && c2.w > 1e-6f) {
+    if ((c1.w + c2.w - c0.w) > 1e-6f) {
+      return kRectDiagV1V2;
+    }
+    if ((c0.w + c2.w - c1.w) > 1e-6f) {
+      return kRectDiagV0V2;
+    }
+    if ((c0.w + c1.w - c2.w) > 1e-6f) {
+      return kRectDiagV0V1;
+    }
   }
-  return kRectDiagV0V1;
+  return kRectDiagV1V2;
+}
+
+inline float4 extrapolate_clip_position(float4 a, float4 b, float4 c) {
+  const float4 pos = (a + b) - c;
+  if (a.w > 1e-6f && b.w > 1e-6f && c.w > 1e-6f && pos.w <= 1e-6f) {
+    const float safe_w = min(a.w, b.w);
+    const float3 ndc3 = (a.xyz / a.w) + (b.xyz / b.w) - (c.xyz / c.w);
+    return float4(ndc3 * safe_w, safe_w);
+  }
+  return pos;
 }
 
 inline PrimMeshVertexOut extrapolate_vertex(PrimMeshVertexOut a, PrimMeshVertexOut b,
                                             PrimMeshVertexOut c) {
   PrimMeshVertexOut v3;
-  v3.position = (a.position + b.position) - c.position;
+  v3.position = extrapolate_clip_position(a.position, b.position, c.position);
   v3.interp0 = (a.interp0 + b.interp0) - c.interp0;
   v3.interp1 = (a.interp1 + b.interp1) - c.interp1;
   v3.interp2 = (a.interp2 + b.interp2) - c.interp2;
@@ -345,8 +391,9 @@ inline PrimMeshVertexOut extrapolate_vertex(PrimMeshVertexOut a, PrimMeshVertexO
     t1_b = 2u;
     t1_c = 3u;
   } else {
-    const uint diag = resolve_rect_diagonal_convention(v0.position, v1.position, v2.position,
-                                                       params.diag_convention);
+    const uint diag = resolve_rect_diagonal_convention(
+        v0.position, v1.position, v2.position, params.diag_convention,
+        float2(max(params.viewport_width, 1.0f), max(params.viewport_height, 1.0f)));
     if (diag == kRectDiagV0V2) {
       v3 = extrapolate_vertex(v0, v2, v1);
       t1_a = 0u;

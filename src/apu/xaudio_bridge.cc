@@ -349,28 +349,39 @@ void XAudioBridge::PumpThreadMain() {
   // inversion if joined to the hardware IOProc workgroup.
   workgroup_joined_.store(false, std::memory_order_release);
 
-  const bool live_hardware_pacing =
-      driver_ != nullptr && !driver_->IsHeadless() && driver_->IsRunning();
+  // Dynamically track hardware vs headless mode inside the loop so CoreAudio output hotplug
+  // transitions never stall guest audio pumping.
+  constexpr auto hw_poll_slice = std::chrono::milliseconds(1);
+  constexpr std::uint64_t max_catchup_samples =
+      static_cast<std::uint64_t>(xaudio_frame_samples) * 4U;
+  const auto interval = std::chrono::microseconds(config_.frame_interval_us);
 
-  if (live_hardware_pacing) {
-    // Crystal-lock the 256-sample (5.333 ms) XAudio2 pump cadence directly to CoreAudio's exact
-    // 48 kHz hardware sample counter (`driver_->frames_rendered()`), eliminating macOS timer
-    // coalescing drops and guest<->host clock drift while keeping steady-state latency <= 8.00 ms.
-    constexpr auto hw_poll_slice = std::chrono::milliseconds(1);
-    constexpr std::uint64_t max_catchup_samples =
-        static_cast<std::uint64_t>(xaudio_frame_samples) * 4U;
+  std::uint64_t next_hw_sample = 0U;
+  bool had_clients = false;
+  bool was_live_hw = false;
+  auto next_tick = std::chrono::steady_clock::now() + interval;
 
-    std::uint64_t next_hw_sample = 0U;
-    bool had_clients = false;
+  for (;;) {
+    {
+      std::unique_lock lock(pump_mutex_);
+      if (pump_stop_requested_) {
+        break;
+      }
+    }
 
-    for (;;) {
-      {
-        std::unique_lock lock(pump_mutex_);
-        if (pump_stop_requested_) {
-          break;
-        }
+    const bool live_hardware_pacing =
+        driver_ != nullptr && !driver_->IsHeadless() && driver_->IsRunning();
+
+    if (live_hardware_pacing) {
+      if (!was_live_hw) {
+        had_clients = false;
+        next_hw_sample = driver_->frames_rendered();
+        was_live_hw = true;
       }
 
+      // Crystal-lock the 256-sample (5.333 ms) XAudio2 pump cadence directly to CoreAudio's exact
+      // 48 kHz hardware sample counter (`driver_->frames_rendered()`), eliminating macOS timer
+      // coalescing drops and guest<->host clock drift while keeping steady-state latency <= 8 ms.
       const std::uint64_t hw_rendered = driver_->frames_rendered();
       if (hw_rendered == 0U) {
         std::unique_lock lock(pump_mutex_);
@@ -404,12 +415,12 @@ void XAudioBridge::PumpThreadMain() {
           break;
         }
       }
-    }
-  } else {
-    const auto interval = std::chrono::microseconds(config_.frame_interval_us);
-    auto next_tick = std::chrono::steady_clock::now() + interval;
+    } else {
+      if (was_live_hw) {
+        next_tick = std::chrono::steady_clock::now() + interval;
+        was_live_hw = false;
+      }
 
-    for (;;) {
       {
         std::unique_lock lock(pump_mutex_);
         if (pump_cv_.wait_until(lock, next_tick, [this]() { return pump_stop_requested_; })) {

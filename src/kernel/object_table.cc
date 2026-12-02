@@ -340,6 +340,52 @@ ObjectRef<XObject> ObjectTable::LookupByGuestPtr(std::uint32_t guest_ptr) const 
   return ObjectRef<XObject>(it->second);
 }
 
+std::uint32_t ObjectTable::OpenHandleByGuestPtr(std::uint32_t guest_ptr,
+                                                std::optional<ObjectType> expected_type,
+                                                std::uint32_t* out_handle) {
+  if (guest_ptr == 0U || out_handle == nullptr) {
+    return x_status_invalid_parameter;
+  }
+
+  std::uint32_t handle = x_invalid_handle_value;
+  {
+    std::scoped_lock lock(mutex_);
+    const auto it = guest_ptr_table_.find(guest_ptr);
+    if (it == guest_ptr_table_.end() || it->second == nullptr) {
+      return x_status_invalid_parameter;
+    }
+    XObject* object = it->second;
+    if (expected_type.has_value() && object->type() != *expected_type) {
+      return x_status_object_type_mismatch;
+    }
+
+    std::uint32_t slot_index = 0U;
+    if (!free_slots_.empty()) {
+      slot_index = free_slots_.back();
+      free_slots_.pop_back();
+    } else {
+      if (slots_.size() > max_slots) {
+        return x_status_no_memory;
+      }
+      slot_index = static_cast<std::uint32_t>(slots_.size());
+      slots_.emplace_back();
+    }
+
+    HandleSlot& slot = slots_[slot_index];
+    slot.object = object;
+    slot.ref_count = 1U;
+    handle = EncodeHandle(slot_index, slot.generation);
+    ++active_handle_count_;
+    object->RetainHandle();
+    if (object->handle() == x_invalid_handle_value) {
+      object->set_handle(handle);
+    }
+  }
+
+  *out_handle = handle;
+  return x_status_success;
+}
+
 std::vector<ObjectRef<XObject>> ObjectTable::GetObjectsByTypeRaw(ObjectType type) const {
   std::vector<ObjectRef<XObject>> result;
   std::unordered_set<const XObject*> seen;
@@ -398,6 +444,9 @@ void ObjectTable::Reset() {
     obj->ReleaseHandle();
   }
   for (XObject* obj : guest_releases) {
+    // Drain any guest-leaked ObReferenceObject* pointer references during process teardown so
+    // Shutdown() never leaks host XObjects (`[S7-KRN-02]`).
+    obj->DrainGuestPointerReferencesForShutdown();
     obj->Release();
   }
 }

@@ -3,15 +3,29 @@
 
 #include "xello/apu/xma_decoder.h"
 
+#include "xello/base/clock.h"
 #include "xello/base/logging.h"
 #include "xello/base/threading.h"
 #include "xello/memory/memory.h"
 #include "xello/memory/mmio.h"
 
+#include <bit>
 #include <chrono>
 #include <system_error>
 
 namespace xello::apu {
+
+namespace {
+
+void UpdateAtomicMax(std::atomic<std::uint64_t>& target, std::uint64_t candidate) noexcept {
+  std::uint64_t current = target.load(std::memory_order_relaxed);
+  while (candidate > current &&
+         !target.compare_exchange_weak(current, candidate, std::memory_order_relaxed,
+                                       std::memory_order_relaxed)) {
+  }
+}
+
+}  // namespace
 
 XmaDecoder::~XmaDecoder() {
   Shutdown();
@@ -34,8 +48,18 @@ bool XmaDecoder::Initialize(xello::memory::Memory* memory, const XmaDecoderConfi
   total_subframes_written_.store(0U, std::memory_order_relaxed);
   mmio_kicks_.store(0U, std::memory_order_relaxed);
   worker_cycles_.store(0U, std::memory_order_relaxed);
+  worker_lock_contention_skips_.store(0U, std::memory_order_relaxed);
+  notify_fast_paths_.store(0U, std::memory_order_relaxed);
+  last_cycle_duration_ns_.store(0U, std::memory_order_relaxed);
+  max_cycle_duration_ns_.store(0U, std::memory_order_relaxed);
   work_interval_active_.store(false, std::memory_order_release);
+  kick_pending_atomic_.store(false, std::memory_order_release);
+  worker_waiting_.store(false, std::memory_order_release);
+  stop_requested_atomic_.store(false, std::memory_order_release);
 
+  for (auto& word : enabled_mask_) {
+    word.store(0U, std::memory_order_relaxed);
+  }
   for (auto& word : kicked_mask_) {
     word.store(0U, std::memory_order_relaxed);
   }
@@ -71,7 +95,8 @@ void XmaDecoder::Shutdown() noexcept {
     UnregisterMmioHandlers(*memory_);
   }
 
-  // 2. Stop and join worker thread (leaves AudioWorkInterval cleanly before release).
+  // 2. Stop and join worker thread cleanly.
+  stop_requested_atomic_.store(true, std::memory_order_seq_cst);
   std::thread thread_to_join;
   {
     std::scoped_lock lock(worker_mutex_);
@@ -90,8 +115,16 @@ void XmaDecoder::Shutdown() noexcept {
   }
   worker_running_.store(false, std::memory_order_release);
   work_interval_active_.store(false, std::memory_order_release);
+  worker_waiting_.store(false, std::memory_order_release);
+  kick_pending_atomic_.store(false, std::memory_order_release);
 
   // 3. Clear all 320 contexts and release pre-allocated libavcodec/scratch resources.
+  for (auto& word : enabled_mask_) {
+    word.store(0U, std::memory_order_release);
+  }
+  for (auto& word : kicked_mask_) {
+    word.store(0U, std::memory_order_release);
+  }
   for (std::uint32_t i = 0U; i < max_xma_contexts; ++i) {
     contexts_[i].Initialize(i, nullptr, 0U);
   }
@@ -139,15 +172,34 @@ bool XmaDecoder::BindContextGuestPtr(std::uint32_t context_id, std::uint32_t gue
   return true;
 }
 
+void XmaDecoder::EnableContextNoNotify(std::uint32_t context_id) noexcept {
+  // Pre-open FFmpeg codec context on the non-RT caller thread before waking the decode worker
+  // (HIGH-12).
+  contexts_[context_id].PrepareCodec();
+  contexts_[context_id].Enable();
+  const std::uint32_t word_idx = context_id >> 5U;
+  const std::uint32_t bit_mask = 1U << (context_id & 31U);
+  enabled_mask_[word_idx].fetch_or(bit_mask, std::memory_order_release);
+  KickContextNoNotify(context_id);
+}
+
+void XmaDecoder::KickContextNoNotify(std::uint32_t context_id) noexcept {
+  if (!contexts_[context_id].is_codec_ready_atomic()) {
+    contexts_[context_id].PrepareCodec();
+  }
+  const std::uint32_t word_idx = context_id >> 5U;
+  const std::uint32_t bit_mask = 1U << (context_id & 31U);
+  kicked_mask_[word_idx].fetch_or(bit_mask, std::memory_order_release);
+  mmio_kicks_.fetch_add(1U, std::memory_order_relaxed);
+}
+
 bool XmaDecoder::EnableContext(std::uint32_t context_id) noexcept {
   if (context_id >= max_xma_contexts) {
     return false;
   }
-  // Pre-open FFmpeg codec context on the non-RT caller thread before waking the AudioWorkInterval
-  // decode worker (HIGH-12).
-  contexts_[context_id].PrepareCodec();
-  contexts_[context_id].Enable();
-  return KickContext(context_id);
+  EnableContextNoNotify(context_id);
+  NotifyWorker();
+  return true;
 }
 
 bool XmaDecoder::DisableContext(std::uint32_t context_id) noexcept {
@@ -155,6 +207,9 @@ bool XmaDecoder::DisableContext(std::uint32_t context_id) noexcept {
     return false;
   }
   contexts_[context_id].Disable();
+  const std::uint32_t word_idx = context_id >> 5U;
+  const std::uint32_t bit_mask = 1U << (context_id & 31U);
+  enabled_mask_[word_idx].fetch_and(~bit_mask, std::memory_order_release);
   return true;
 }
 
@@ -163,6 +218,9 @@ bool XmaDecoder::ClearContext(std::uint32_t context_id) noexcept {
     return false;
   }
   contexts_[context_id].Clear();
+  const std::uint32_t word_idx = context_id >> 5U;
+  const std::uint32_t bit_mask = 1U << (context_id & 31U);
+  enabled_mask_[word_idx].fetch_and(~bit_mask, std::memory_order_release);
   return true;
 }
 
@@ -209,18 +267,19 @@ bool XmaDecoder::KickContext(std::uint32_t context_id) noexcept {
   if (context_id >= max_xma_contexts) {
     return false;
   }
-  if (!contexts_[context_id].is_codec_ready_atomic()) {
-    contexts_[context_id].PrepareCodec();
-  }
-  const std::uint32_t word_idx = context_id >> 5U;
-  const std::uint32_t bit_mask = 1U << (context_id & 31U);
-  kicked_mask_[word_idx].fetch_or(bit_mask, std::memory_order_release);
-  mmio_kicks_.fetch_add(1U, std::memory_order_relaxed);
+  KickContextNoNotify(context_id);
   NotifyWorker();
   return true;
 }
 
 void XmaDecoder::NotifyWorker() noexcept {
+  // Dekker seq_cst fast path: when the worker thread is actively decoding 64+ voices, skip mutex
+  // acquisition and condition-variable syscalls completely.
+  kick_pending_atomic_.store(true, std::memory_order_seq_cst);
+  if (!worker_waiting_.load(std::memory_order_seq_cst)) {
+    notify_fast_paths_.fetch_add(1U, std::memory_order_relaxed);
+    return;
+  }
   {
     std::scoped_lock lock(worker_mutex_);
     kick_pending_ = true;
@@ -234,6 +293,7 @@ XmaWorkResult XmaDecoder::ProcessContextInternal(std::uint32_t context_id, bool 
   }
   const XmaWorkResult res = contexts_[context_id].Work(non_blocking);
   if (res.lock_contended) {
+    worker_lock_contention_skips_.fetch_add(1U, std::memory_order_relaxed);
     const std::uint32_t word_idx = context_id >> 5U;
     const std::uint32_t bit_mask = 1U << (context_id & 31U);
     kicked_mask_[word_idx].fetch_or(bit_mask, std::memory_order_release);
@@ -260,12 +320,18 @@ std::uint32_t XmaDecoder::TickOnceInternal(bool non_blocking) {
 
   for (std::uint32_t word_idx = 0U; word_idx < xma_mmio_mask_word_count; ++word_idx) {
     const std::uint32_t kicked = kicked_mask_[word_idx].exchange(0U, std::memory_order_acq_rel);
-    const std::uint32_t base_id = word_idx * 32U;
+    const std::uint32_t enabled = enabled_mask_[word_idx].load(std::memory_order_acquire);
+    std::uint32_t work_bits = kicked | enabled;
+    if (work_bits == 0U) {
+      continue;
+    }
 
-    for (std::uint32_t bit = 0U; bit < 32U; ++bit) {
+    const std::uint32_t base_id = word_idx * 32U;
+    while (work_bits != 0U) {
+      const auto bit = static_cast<std::uint32_t>(std::countr_zero(work_bits));
+      work_bits &= (work_bits - 1U);
       const std::uint32_t ctx_id = base_id + bit;
-      const bool was_kicked = ((kicked >> bit) & 1U) != 0U;
-      if ((was_kicked || contexts_[ctx_id].is_enabled_atomic()) && !contexts_[ctx_id].is_locked()) {
+      if (!contexts_[ctx_id].is_locked()) {
         const XmaWorkResult res = ProcessContextInternal(ctx_id, non_blocking);
         if (res.did_work) {
           ++contexts_processed;
@@ -300,14 +366,7 @@ std::uint32_t XmaDecoder::HandleMmioRead32(std::uint32_t guest_address) const no
   if (offset >= xma_mmio_status_mask_base &&
       offset < (xma_mmio_status_mask_base + (xma_mmio_mask_word_count * 4U))) {
     const std::uint32_t word_idx = (offset - xma_mmio_status_mask_base) >> 2U;
-    std::uint32_t mask = 0U;
-    const std::uint32_t base_id = word_idx * 32U;
-    for (std::uint32_t bit = 0U; bit < 32U; ++bit) {
-      if (contexts_[base_id + bit].is_enabled_atomic()) {
-        mask |= (1U << bit);
-      }
-    }
-    return mask;
+    return enabled_mask_[word_idx].load(std::memory_order_acquire);
   }
 
   return 0U;
@@ -355,12 +414,13 @@ void XmaDecoder::HandleMmioWrite32(std::uint32_t guest_address, std::uint32_t va
     return;
   }
 
-  // 320-bit bitmask register banks (10 words x 32 bits).
+  // 320-bit bitmask register banks (10 words x 32 bits): batch wakeups to 1 NotifyWorker() per
+  // 32-bit MMIO write instead of up to 32 mutex/condvar wakeups.
   const auto apply_mask_bank = [value](std::uint32_t word_idx, auto&& fn) {
     const std::uint32_t base_id = word_idx * 32U;
     std::uint32_t bits = value;
     while (bits != 0U) {
-      const auto bit = static_cast<std::uint32_t>(__builtin_ctz(bits));
+      const auto bit = static_cast<std::uint32_t>(std::countr_zero(bits));
       fn(base_id + bit);
       bits &= (bits - 1U);
     }
@@ -368,8 +428,11 @@ void XmaDecoder::HandleMmioWrite32(std::uint32_t guest_address, std::uint32_t va
 
   if (offset >= xma_mmio_enable_mask_base &&
       offset < (xma_mmio_enable_mask_base + (xma_mmio_mask_word_count * 4U))) {
-    apply_mask_bank((offset - xma_mmio_enable_mask_base) >> 2U,
-                    [this](std::uint32_t id) { (void)EnableContext(id); });
+    if (value != 0U) {
+      apply_mask_bank((offset - xma_mmio_enable_mask_base) >> 2U,
+                      [this](std::uint32_t id) { EnableContextNoNotify(id); });
+      NotifyWorker();
+    }
     return;
   }
   if (offset >= xma_mmio_disable_mask_base &&
@@ -386,8 +449,11 @@ void XmaDecoder::HandleMmioWrite32(std::uint32_t guest_address, std::uint32_t va
   }
   if (offset >= xma_mmio_kick_mask_base &&
       offset < (xma_mmio_kick_mask_base + (xma_mmio_mask_word_count * 4U))) {
-    apply_mask_bank((offset - xma_mmio_kick_mask_base) >> 2U,
-                    [this](std::uint32_t id) { (void)KickContext(id); });
+    if (value != 0U) {
+      apply_mask_bank((offset - xma_mmio_kick_mask_base) >> 2U,
+                      [this](std::uint32_t id) { KickContextNoNotify(id); });
+      NotifyWorker();
+    }
   }
 }
 
@@ -417,6 +483,11 @@ XmaDecoderStats XmaDecoder::CaptureStats() const noexcept {
   stats.subframes_written = total_subframes_written_.load(std::memory_order_relaxed);
   stats.mmio_kicks = mmio_kicks_.load(std::memory_order_relaxed);
   stats.worker_cycles = worker_cycles_.load(std::memory_order_relaxed);
+  stats.worker_lock_contention_skips =
+      worker_lock_contention_skips_.load(std::memory_order_relaxed);
+  stats.notify_fast_paths = notify_fast_paths_.load(std::memory_order_relaxed);
+  stats.last_cycle_duration_us = last_cycle_duration_ns_.load(std::memory_order_relaxed) / 1000U;
+  stats.max_cycle_duration_us = max_cycle_duration_ns_.load(std::memory_order_relaxed) / 1000U;
   stats.work_interval_active = work_interval_active_.load(std::memory_order_acquire);
   return stats;
 }
@@ -429,17 +500,35 @@ void XmaDecoder::WorkerThreadMain() {
   const auto wait_slice = std::chrono::microseconds(config_.worker_cadence_us);
 
   for (;;) {
-    {
+    if (stop_requested_atomic_.load(std::memory_order_acquire)) {
+      break;
+    }
+
+    if (!kick_pending_atomic_.exchange(false, std::memory_order_seq_cst)) {
       std::unique_lock lock(worker_mutex_);
-      (void)worker_cv_.wait_for(lock, wait_slice,
-                                [this]() { return stop_requested_ || kick_pending_; });
+      worker_waiting_.store(true, std::memory_order_seq_cst);
+      const bool already_kicked = kick_pending_atomic_.exchange(false, std::memory_order_seq_cst);
+      if (!stop_requested_ && !kick_pending_ && !already_kicked) {
+        (void)worker_cv_.wait_for(lock, wait_slice, [this]() {
+          return stop_requested_ || kick_pending_ ||
+                 kick_pending_atomic_.load(std::memory_order_acquire);
+        });
+      }
+      worker_waiting_.store(false, std::memory_order_release);
       if (stop_requested_) {
         break;
       }
       kick_pending_ = false;
+      kick_pending_atomic_.store(false, std::memory_order_release);
     }
 
+    const std::uint64_t cycle_start_ns = xello::base::QueryHostUptimeNs();
     (void)TickOnceInternal(/*non_blocking=*/true);
+    const std::uint64_t cycle_end_ns = xello::base::QueryHostUptimeNs();
+    const std::uint64_t cycle_ns =
+        (cycle_end_ns >= cycle_start_ns) ? (cycle_end_ns - cycle_start_ns) : 0U;
+    last_cycle_duration_ns_.store(cycle_ns, std::memory_order_relaxed);
+    UpdateAtomicMax(max_cycle_duration_ns_, cycle_ns);
     worker_cycles_.fetch_add(1U, std::memory_order_relaxed);
   }
 

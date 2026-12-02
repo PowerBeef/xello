@@ -21,10 +21,12 @@ namespace {
 constexpr std::string_view k_cvar_aot_enabled = "cpu.aot_enabled";
 constexpr std::string_view k_cvar_aot_hot_threshold = "cpu.aot_hot_threshold";
 constexpr std::string_view k_cvar_aot_cache_dir = "cpu.aot_cache_dir";
+constexpr std::string_view k_cvar_aot_worker_threads = "cpu.aot_worker_threads";
 
 }  // namespace
 
 void RegisterAotCVars() {
+  a64::RegisterA64CVars();
   auto& registry = base::CVarRegistry::Instance();
   if (!registry.Find(k_cvar_aot_enabled).has_value()) {
     (void)registry.Register<bool>(
@@ -41,6 +43,11 @@ void RegisterAotCVars() {
         "cpu", "aot_cache_dir", std::string{},
         "Override directory for .xlaot persistent cache files (empty uses ~/Library/Caches).");
   }
+  if (!registry.Find(k_cvar_aot_worker_threads).has_value()) {
+    (void)registry.Register<std::uint64_t>(
+        "cpu", "aot_worker_threads", 2ULL,
+        "Number of Efficiency-core background Tier-2 AOT compiler worker threads (1..8).");
+  }
 }
 
 AotCacheConfig AotCacheConfig::FromCVars() {
@@ -53,6 +60,10 @@ AotCacheConfig AotCacheConfig::FromCVars() {
   if (const auto threshold = reg.Get<std::uint64_t>(k_cvar_aot_hot_threshold);
       threshold.has_value()) {
     cfg.hot_threshold = *threshold;
+  }
+  if (const auto workers = reg.Get<std::uint64_t>(k_cvar_aot_worker_threads); workers.has_value()) {
+    cfg.worker_thread_count =
+        static_cast<std::uint32_t>(std::clamp<std::uint64_t>(*workers, 1ULL, 8ULL));
   }
   if (const auto dir = reg.Get<std::string>(k_cvar_aot_cache_dir);
       dir.has_value() && !dir->empty()) {
@@ -97,6 +108,7 @@ bool AotCacheManager::Initialize(a64::A64Backend* backend, const AotCacheConfig&
   profiler_.Reset();
   profiler_.SetHotThreshold(config_.hot_threshold);
 
+  compiler_.SetFeatures(backend->features());
   compiler_.SetOptions(config_.compile_options);
   warm_cache_loaded_.store(false, std::memory_order_relaxed);
   warm_loaded_count_.store(0U, std::memory_order_relaxed);
@@ -121,33 +133,51 @@ bool AotCacheManager::Initialize(a64::A64Backend* backend, const AotCacheConfig&
     {
       std::scoped_lock lock(queue_mutex_);
       stop_worker_ = false;
-      worker_busy_ = false;
+      active_workers_ = 0U;
       compile_queue_.clear();
     }
     worker_qos_class_.store(QOS_CLASS_UNSPECIFIED, std::memory_order_relaxed);
-    worker_thread_ = base::SpawnThread(base::ThreadRole::kBackgroundCompiler, "xello.aot.worker",
-                                       [this]() { WorkerLoop(); });
+    const std::uint32_t count = std::clamp<std::uint32_t>(config_.worker_thread_count, 1U, 8U);
+    worker_threads_.clear();
+    worker_threads_.reserve(count);
+    for (std::uint32_t i = 0U; i < count; ++i) {
+      const std::string name =
+          (count == 1U) ? "xello.aot.worker" : ("xello.aot.worker." + std::to_string(i));
+      worker_threads_.push_back(base::SpawnThread(base::ThreadRole::kBackgroundCompiler, name,
+                                                  [this]() { WorkerLoop(); }));
+    }
   }
 
   initialized_ = true;
   return true;
 }
 
-void AotCacheManager::Shutdown() {
+void AotCacheManager::StopWorkerThreads(bool discard_pending) {
+  if (!worker_threads_.empty()) {
+    {
+      std::scoped_lock lock(queue_mutex_);
+      stop_worker_ = true;
+      if (discard_pending) {
+        compile_queue_.clear();
+      }
+    }
+    queue_cv_.notify_all();
+    for (std::thread& t : worker_threads_) {
+      if (t.joinable()) {
+        t.join();
+      }
+    }
+    worker_threads_.clear();
+  }
+}
+
+void AotCacheManager::DeactivateLiveSession() {
   if (!initialized_) {
     return;
   }
 
   smc_listener_guard_.Reset();
-
-  if (worker_thread_.joinable()) {
-    {
-      std::scoped_lock lock(queue_mutex_);
-      stop_worker_ = true;
-    }
-    queue_cv_.notify_all();
-    worker_thread_.join();
-  }
+  StopWorkerThreads(/*discard_pending=*/true);
 
   if (config_.enabled && config_.auto_save_on_shutdown && !active_cache_path_.empty()) {
     bool should_flush = false;
@@ -159,13 +189,14 @@ void AotCacheManager::Shutdown() {
       const AotFormatStatus st = FlushCacheToDisk();
       if (st != AotFormatStatus::kOk) {
         XELLO_LOG_WARN(base::LogCategory::kJit,
-                       "AotCacheManager::Shutdown flush to '{}' returned {}",
+                       "AotCacheManager::DeactivateLiveSession flush to '{}' returned {}",
                        active_cache_path_.string(), AotFormatStatusName(st));
       }
     }
   }
 
-  loader_.Unload();
+  loader_.DeactivateDispatchOnly(backend_ != nullptr ? &backend_->code_cache() : nullptr);
+  warm_cache_loaded_.store(false, std::memory_order_release);
   {
     std::scoped_lock lock(archive_mutex_);
     staged_functions_.clear();
@@ -174,6 +205,42 @@ void AotCacheManager::Shutdown() {
   backend_ = nullptr;
   active_cache_path_.clear();
   initialized_ = false;
+}
+
+void AotCacheManager::Shutdown() {
+  if (initialized_) {
+    smc_listener_guard_.Reset();
+    StopWorkerThreads(/*discard_pending=*/false);
+
+    if (config_.enabled && config_.auto_save_on_shutdown && !active_cache_path_.empty()) {
+      bool should_flush = false;
+      {
+        std::scoped_lock lock(archive_mutex_);
+        should_flush = archive_dirty_ && !staged_functions_.empty();
+      }
+      if (should_flush) {
+        const AotFormatStatus st = FlushCacheToDisk();
+        if (st != AotFormatStatus::kOk) {
+          XELLO_LOG_WARN(base::LogCategory::kJit,
+                         "AotCacheManager::Shutdown flush to '{}' returned {}",
+                         active_cache_path_.string(), AotFormatStatusName(st));
+        }
+      }
+    }
+
+    {
+      std::scoped_lock lock(archive_mutex_);
+      staged_functions_.clear();
+      archive_dirty_ = false;
+    }
+    backend_ = nullptr;
+    active_cache_path_.clear();
+    initialized_ = false;
+  }
+
+  // Always reclaim both active and any live-retired MAP_JIT arenas on Shutdown (after guest
+  // threads have joined — S7-CPU-05.1).
+  loader_.Unload();
 }
 
 AotLoadResult AotCacheManager::TryLoadWarmCache(const std::array<std::uint8_t, 32>& xex_sha256) {
@@ -266,7 +333,7 @@ bool AotCacheManager::EnqueueCandidate(HotFunctionCandidate candidate) {
   if (!initialized_ || !config_.enabled || candidate.guest_addr == 0U) {
     return false;
   }
-  if (!worker_thread_.joinable()) {
+  if (worker_threads_.empty()) {
     // Synchronous fallback when background worker is disabled.
     const std::uint64_t smc_gen_before =
         backend_ != nullptr ? backend_->code_cache().smc_generation() : 0ULL;
@@ -277,7 +344,11 @@ bool AotCacheManager::EnqueueCandidate(HotFunctionCandidate candidate) {
       {
         std::scoped_lock lock(archive_mutex_);
         if (backend_ != nullptr && backend_->code_cache().smc_generation() == smc_gen_before) {
+          const bool was_present = staged_functions_.contains(compiled.function.guest_addr);
           staged_functions_.insert_or_assign(compiled.function.guest_addr, compiled.function);
+          if (was_present) {
+            InvalidateStagedSummaryDependentsLocked(compiled.function.guest_addr);
+          }
           ++archive_revision_;
           archive_dirty_ = true;
           staged = true;
@@ -306,11 +377,11 @@ bool AotCacheManager::EnqueueCandidate(HotFunctionCandidate candidate) {
 }
 
 void AotCacheManager::WaitForBackgroundIdle() {
-  if (!worker_thread_.joinable()) {
+  if (worker_threads_.empty()) {
     return;
   }
   std::unique_lock lock(queue_mutex_);
-  idle_cv_.wait(lock, [this]() { return compile_queue_.empty() && !worker_busy_; });
+  idle_cv_.wait(lock, [this]() { return compile_queue_.empty() && active_workers_ == 0U; });
 }
 
 AotFormatStatus AotCacheManager::FlushCacheToDisk() {
@@ -459,12 +530,51 @@ AotCompileResult AotCacheManager::CompileFunctionSync(
   return compiler_.CompileGuestFunction(*backend_->memory(), start_addr, end_addr, indirect_sites);
 }
 
+void AotCacheManager::InvalidateStagedSummaryDependentsLocked(std::uint32_t callee_addr) {
+  // [S7-CPU-05.2]: When a callee is re-staged, transitively evict any OTHER staged caller whose
+  // codegen baked the stale callee's AotContextSummary (`summary_callees`) so it recompiles
+  // cleanly rather than persisting mismatched cross-call clobber assumptions into `.xlaot`.
+  std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> rev_summary_edges;
+  for (const auto& [fn_addr, fn] : staged_functions_) {
+    for (const std::uint32_t sc : fn.summary_callees) {
+      if (sc != 0U && sc != fn_addr) {
+        rev_summary_edges[sc].push_back(fn_addr);
+      }
+    }
+  }
+  std::unordered_set<std::uint32_t> to_evict;
+  std::queue<std::uint32_t> worklist;
+  worklist.push(callee_addr);
+  while (!worklist.empty()) {
+    const std::uint32_t cur = worklist.front();
+    worklist.pop();
+    const auto it = rev_summary_edges.find(cur);
+    if (it == rev_summary_edges.end()) {
+      continue;
+    }
+    for (const std::uint32_t caller : it->second) {
+      if (caller != callee_addr && to_evict.insert(caller).second) {
+        worklist.push(caller);
+      }
+    }
+  }
+  for (const std::uint32_t caller : to_evict) {
+    profiler_.ClearCompiledMark(caller);
+    staged_functions_.erase(caller);
+  }
+}
+
 void AotCacheManager::StageCompiledFunction(AotCompiledFunction fn) {
   if (fn.guest_addr == 0U || fn.code_words.empty()) {
     return;
   }
   std::scoped_lock lock(archive_mutex_);
-  staged_functions_.insert_or_assign(fn.guest_addr, std::move(fn));
+  const std::uint32_t addr = fn.guest_addr;
+  const bool was_present = staged_functions_.contains(addr);
+  staged_functions_.insert_or_assign(addr, std::move(fn));
+  if (was_present) {
+    InvalidateStagedSummaryDependentsLocked(addr);
+  }
   ++archive_revision_;
   archive_dirty_ = true;
 }
@@ -515,7 +625,7 @@ void AotCacheManager::WorkerLoop() {
         batch_jobs.push_back(std::move(compile_queue_.front()));
         compile_queue_.pop_front();
       }
-      worker_busy_ = true;
+      ++active_workers_;
       // Snapshot smc_generation() before releasing queue_mutex_ so any SMC invalidation during
       // background compilation discards the stale pre-SMC Tier-2 image (BUG-04).
       smc_gen_before = backend_ != nullptr ? backend_->code_cache().smc_generation() : 0ULL;
@@ -551,7 +661,12 @@ void AotCacheManager::WorkerLoop() {
           {
             std::scoped_lock lock(archive_mutex_);
             if (backend_->code_cache().smc_generation() == smc_gen_before) {
-              staged_functions_.insert_or_assign(res.function.guest_addr, std::move(res.function));
+              const std::uint32_t addr = res.function.guest_addr;
+              const bool was_present = staged_functions_.contains(addr);
+              staged_functions_.insert_or_assign(addr, std::move(res.function));
+              if (was_present) {
+                InvalidateStagedSummaryDependentsLocked(addr);
+              }
               ++archive_revision_;
               archive_dirty_ = true;
               staged = true;
@@ -572,8 +687,8 @@ void AotCacheManager::WorkerLoop() {
 
     {
       std::scoped_lock lock(queue_mutex_);
-      worker_busy_ = false;
-      if (compile_queue_.empty()) {
+      --active_workers_;
+      if (compile_queue_.empty() && active_workers_ == 0U) {
         idle_cv_.notify_all();
       }
     }

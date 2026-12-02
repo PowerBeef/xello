@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
+#include "xello/base/cvar.h"
 #include "xello/cpu/a64/a64_backend.h"
 #include "xello/cpu/a64/a64_code_cache.h"
 #include "xello/cpu/a64/a64_cpu_features.h"
@@ -1708,17 +1709,23 @@ TEST_CASE(
   constexpr std::uint32_t k_blr = 0x4E800020U;
 
   auto decode_branch_rel_words = [](std::uint32_t w) -> std::int32_t {
+    auto sign_extend = [](std::uint32_t val, std::uint32_t bits) -> std::int32_t {
+      const std::uint32_t sign_bit = 1U << (bits - 1U);
+      const std::uint32_t mask = (1U << bits) - 1U;
+      const std::uint32_t masked = val & mask;
+      if ((masked & sign_bit) != 0U) {
+        return static_cast<std::int32_t>(masked | ~mask);
+      }
+      return static_cast<std::int32_t>(masked);
+    };
     if ((w & 0xFC000000U) == 0x14000000U) {
-      const std::uint32_t raw = w & 0x03FFFFFFU;
-      return static_cast<std::int32_t>(raw << 6U) >> 6;
+      return sign_extend(w, 26U);
     }
     if ((w & 0xFF000010U) == 0x54000000U || (w & 0x7E000000U) == 0x34000000U) {
-      const std::uint32_t raw = (w >> 5U) & 0x7FFFFU;
-      return static_cast<std::int32_t>(raw << 13U) >> 13;
+      return sign_extend(w >> 5U, 19U);
     }
     if ((w & 0x7E000000U) == 0x36000000U) {
-      const std::uint32_t raw = (w >> 5U) & 0x3FFFU;
-      return static_cast<std::int32_t>(raw << 18U) >> 18;
+      return sign_extend(w >> 5U, 14U);
     }
     return 0;
   };
@@ -1806,4 +1813,498 @@ TEST_CASE(
     CHECK(ctx.v[4].u32[i] == 0U);
     CHECK(std::abs(ctx.v[7].f32[i] - 0.25F) < (1.0F / 2048.0F));
   }
+}
+
+TEST_CASE("S7-CPU-01: End-to-end PPC64 Tier-1 & Tier-2 setjmp/longjmp with VMX FPCR re-sync",
+          "[cpu][aot][hardening][sprint8]") {
+  HardeningEnv env;
+  constexpr std::uint32_t k_code = 0x820D5000U;
+  constexpr std::uint32_t k_stack_top = 0x70018000U;
+
+  auto enc_d = [](std::uint32_t op, std::uint32_t rt, std::uint32_t ra,
+                  std::int16_t imm) -> std::uint32_t {
+    return (op << 26U) | ((rt & 0x1FU) << 21U) | ((ra & 0x1FU) << 16U) |
+           (static_cast<std::uint32_t>(imm) & 0xFFFFU);
+  };
+  auto enc_b = [](std::int32_t rel, bool lk) -> std::uint32_t {
+    return (18U << 26U) | (static_cast<std::uint32_t>(rel) & 0x03FFFFFCU) | (lk ? 1U : 0U);
+  };
+  auto enc_bc = [](std::uint32_t bo, std::uint32_t bi, std::int16_t rel) -> std::uint32_t {
+    return (16U << 26U) | (bo << 21U) | (bi << 16U) | (static_cast<std::uint32_t>(rel) & 0xFFFCU);
+  };
+  auto enc_vx = [](std::uint32_t vd, std::uint32_t va, std::uint32_t vb,
+                   std::uint32_t xo) -> std::uint32_t {
+    return (4U << 26U) | (vd << 21U) | (va << 16U) | (vb << 11U) | xo;
+  };
+  auto enc_fmul = [](std::uint32_t frt, std::uint32_t fra, std::uint32_t frc) -> std::uint32_t {
+    return (63U << 26U) | (frt << 21U) | (fra << 16U) | (frc << 6U) | (25U << 1U);
+  };
+  constexpr std::uint32_t k_mflr_r0 = (31U << 26U) | (0U << 21U) | (8U << 16U) | (339U << 1U);
+  constexpr std::uint32_t k_mtlr_r0 = (31U << 26U) | (0U << 21U) | (8U << 16U) | (467U << 1U);
+  constexpr std::uint32_t k_blr = 0x4E800020U;
+
+  // Main (0x820D5000):
+  //   - Saves LR & allocates 64 B stack frame
+  //   - Calls setjmp(buf = r10) at +0x0C (returns 0 first time, 1 on longjmp!)
+  //   - Post-setjmp (0x820D5010): cmpwi cr0, r3, 0; bne resumed (+0x18 -> 0x2C)
+  //   - First pass: runs VMX vaddfp (switches host FPCR to VMX NJ=1!), modifies promoted r14 = 77,
+  //     and calls bl LongjmpCaller (+0x1E0 -> 0x820D5200) which invokes longjmp back to 0x820D5010!
+  //   - Resumed pass (0x2C): runs scalar fmul on double subnormal (MUST re-sync FPCR to scalar
+  //     FPSCR.NI=0 so subnormal is NOT flushed!) AND VMX vaddfp (MUST re-sync FPCR to VMX NJ=1!),
+  //     then adds r14 (MUST observe 77 — flushed before bl LongjmpCaller!) into r3 and returns!
+  constexpr std::uint32_t k_main_pc = k_code;
+  constexpr std::uint32_t k_setjmp_pc = k_code + 0x100U;
+  constexpr std::uint32_t k_longjmp_pc = k_code + 0x200U;
+  constexpr std::uint64_t k_setjmp_ext = 0x53430031ULL;
+  constexpr std::uint64_t k_longjmp_ext = 0x53430032ULL;
+
+  const std::array<std::uint32_t, 16> main_words = {
+      k_mflr_r0,                  // 0x00
+      enc_d(36U, 0U, 1U, 16),     // 0x04: stw r0, 16(r1)
+      enc_d(37U, 1U, 1U, -64),    // 0x08: stwu r1, -64(r1)
+      enc_b(0xF4, /*lk=*/true),   // 0x0C: bl k_setjmp_pc (returns to 0x10!)
+      enc_d(11U, 0U, 3U, 0),      // 0x10: cmpwi cr0, r3, 0
+      enc_bc(4U, 2U, 0x18),       // 0x14: bne cr0, +0x18 -> 0x2C (resumed!)
+      enc_vx(3U, 1U, 2U, 10U),    // 0x18: vaddfp v3, v1, v2 (switches FPCR -> VMX!)
+      enc_d(14U, 14U, 0U, 77),    // 0x1C: li r14, 77
+      enc_d(14U, 14U, 14U, 3),    // 0x20: addi r14, r14, 3 (= 80; hot promoted slot!)
+      enc_b(0x1DC, /*lk=*/true),  // 0x24: bl k_longjmp_pc (unwinds to 0x10!)
+      enc_b(0x14, /*lk=*/false),  // 0x28: b Epilogue (0x3C)
+      enc_fmul(3U, 1U, 2U),       // 0x2C: fmul f3, f1(DBL_MIN), f2(0.5) -> subnormal f64!
+      enc_vx(4U, 5U, 6U, 10U),    // 0x30: vaddfp v4, v5(FLT_MIN*0.5), v6(0) -> flushed 0!
+      enc_d(14U, 3U, 14U, 100),   // 0x34: addi r3, r14, 100 (= 180!)
+      enc_d(14U, 1U, 1U, 64),     // 0x38: addi r1, r1, 64
+      k_blr,                      // 0x3C: (replaced below with epilogue)
+  };
+  const std::array<std::uint32_t, 18> full_main = {
+      main_words[0],
+      main_words[1],
+      main_words[2],
+      main_words[3],
+      main_words[4],
+      main_words[5],
+      main_words[6],
+      main_words[7],
+      main_words[8],
+      main_words[9],
+      enc_b(0x10, false),
+      main_words[11],
+      main_words[12],
+      main_words[13],
+      enc_d(14U, 1U, 1U, 64),  // 0x38: addi r1, r1, 64
+      enc_d(32U, 0U, 1U, 16),  // 0x3C: lwz r0, 16(r1)
+      k_mtlr_r0,               // 0x40: mtlr r0
+      k_blr,                   // 0x44: blr
+  };
+  for (std::size_t i = 0U; i < full_main.size(); ++i) {
+    env.mem.Write<std::uint32_t>(k_main_pc + static_cast<std::uint32_t>(i * 4U), full_main[i]);
+  }
+  env.mem.Write<std::uint32_t>(k_setjmp_pc + 0U, (17U << 26U) | (0x31U << 5U) | 2U);
+  env.mem.Write<std::uint32_t>(k_setjmp_pc + 4U, k_blr);
+  env.mem.Write<std::uint32_t>(k_longjmp_pc + 0U, (17U << 26U) | (0x32U << 5U) | 2U);
+  env.mem.Write<std::uint32_t>(k_longjmp_pc + 4U, k_blr);
+
+  std::uint32_t saved_sp = 0U;
+  std::uint32_t saved_pc = 0U;
+  env.backend.SetExternCallHandler([&](PPCContext* ctx, std::uint64_t extern_id) {
+    if (ctx == nullptr) {
+      return;
+    }
+    if (extern_id == k_setjmp_ext) {
+      saved_sp = static_cast<std::uint32_t>(ctx->r[1]);
+      saved_pc = static_cast<std::uint32_t>(ctx->lr) & ~3U;
+      ctx->r[3] = 0ULL;
+    } else if (extern_id == k_longjmp_ext) {
+      ctx->r[1] = saved_sp;
+      ctx->r[3] = 1ULL;
+      ctx->lr = saved_pc;
+      ctx->dynamic_blr_target_pc = saved_pc;
+    }
+  });
+
+  auto make_initial_ctx = [&]() {
+    PPCContext ctx{};
+    ctx.virtual_membase = env.mem.virtual_membase();
+    ctx.physical_membase = env.mem.physical_ram_backing_rw();
+    ctx.dirty_table_base = env.mem.dirty_table_base();
+    ctx.r[1] = k_stack_top;
+    ctx.r[14] = 999ULL;
+    ctx.lr = 0xDEADBEEFULL;
+    ctx.fpscr = 0U;
+    ctx.vscr = vscr_non_java_mask;
+    ctx.f[1] = std::numeric_limits<double>::min();
+    ctx.f[2] = 0.5;
+    for (int i = 0; i < 4; ++i) {
+      ctx.v[1].f32[i] = 1.0F;
+      ctx.v[2].f32[i] = 2.0F;
+      ctx.v[5].u32[i] = 0x00400000U;  // f32 subnormal -> flushed to 0 by VMX NJ=1!
+      ctx.v[6].f32[i] = 0.0F;
+    }
+    return ctx;
+  };
+
+  // Run Tier-1 JIT
+  for (const auto [pc, sz] : std::array<std::pair<std::uint32_t, std::uint32_t>, 3>{
+           {{k_main_pc, static_cast<std::uint32_t>(full_main.size() * 4U)},
+            {k_setjmp_pc, 8U},
+            {k_longjmp_pc, 8U}}}) {
+    HIRBuilder b;
+    PpcFrontendOptions fe_opts{};
+    fe_opts.optimize = true;
+    fe_opts.validate_hir = true;
+    REQUIRE(PpcFrontend::TranslateFunction(env.mem, pc, pc + sz, b, fe_opts).ok);
+    REQUIRE(env.backend.CompileHIR(b.Module(), pc).ok);
+  }
+  PPCContext t1_ctx = make_initial_ctx();
+  REQUIRE(env.backend.Execute(&t1_ctx, k_main_pc));
+
+  // Run Tier-2 AOT
+  AotCompiler compiler(env.backend.features(), DefaultTestOpts(env.backend));
+  const std::array<AotBatchFunctionInput, 3> batch_in = {{
+      {.start_addr = k_main_pc,
+       .end_addr = k_main_pc + static_cast<std::uint32_t>(full_main.size() * 4U),
+       .indirect_sites = {}},
+      {.start_addr = k_setjmp_pc, .end_addr = k_setjmp_pc + 8U, .indirect_sites = {}},
+      {.start_addr = k_longjmp_pc, .end_addr = k_longjmp_pc + 8U, .indirect_sites = {}},
+  }};
+  const AotBatchCompileResult batch = compiler.CompileGuestFunctionBatch(env.mem, batch_in);
+  REQUIRE(batch.results[0].ok);
+  REQUIRE(batch.results[1].ok);
+  REQUIRE(batch.results[2].ok);
+
+  AotArchive arch{};
+  arch.xex_sha256 = MakeSha(0x57U);
+  arch.cpu_feature_mask = ComputeCpuFeatureMask(env.backend.features());
+  arch.functions = {
+      batch.results[0].function,
+      batch.results[1].function,
+      batch.results[2].function,
+  };
+  AotLoader loader;
+  REQUIRE(loader
+              .LoadArchive(arch, AotRuntimeSymbols::FromBackend(env.backend),
+                           env.backend.code_cache(), &env.mem.shadow_page_table(),
+                           &env.backend.symbol_table())
+              .ok);
+
+  PPCContext t2_ctx = make_initial_ctx();
+  REQUIRE(env.backend.Execute(&t2_ctx, k_main_pc));
+
+  const auto expected_f64_subnorm =
+      std::bit_cast<std::uint64_t>(std::numeric_limits<double>::min() * 0.5);
+  CHECK(t1_ctx.r[3] == 180ULL);
+  CHECK(t2_ctx.r[3] == 180ULL);
+  CHECK(t1_ctx.r[14] == 80ULL);
+  CHECK(t2_ctx.r[14] == 80ULL);
+  CHECK(std::bit_cast<std::uint64_t>(t1_ctx.f[3]) == expected_f64_subnorm);
+  CHECK(std::bit_cast<std::uint64_t>(t2_ctx.f[3]) == expected_f64_subnorm);
+  CHECK(t1_ctx.v[4].u32[0] == 0U);
+  CHECK(t2_ctx.v[4].u32[0] == 0U);
+  loader.Unload();
+}
+
+TEST_CASE("S7-CPU-02: AotContextSummary preserves callee pre-overwrite reads & rejects mid-body r1",
+          "[cpu][aot][hardening][sprint8]") {
+  HardeningEnv env;
+  constexpr std::uint32_t k_code = 0x820D6000U;
+  constexpr std::uint32_t k_stack_top = 0x7001C000U;
+
+  auto enc_d = [](std::uint32_t op, std::uint32_t rt, std::uint32_t ra,
+                  std::int16_t imm) -> std::uint32_t {
+    return (op << 26U) | ((rt & 0x1FU) << 21U) | ((ra & 0x1FU) << 16U) |
+           (static_cast<std::uint32_t>(imm) & 0xFFFFU);
+  };
+  auto enc_std = [](std::uint32_t rs, std::uint32_t ra, std::int16_t ds) -> std::uint32_t {
+    return (62U << 26U) | ((rs & 0x1FU) << 21U) | ((ra & 0x1FU) << 16U) |
+           (static_cast<std::uint32_t>(ds) & 0xFFFCU);
+  };
+  auto enc_ld = [](std::uint32_t rt, std::uint32_t ra, std::int16_t ds) -> std::uint32_t {
+    return (58U << 26U) | ((rt & 0x1FU) << 21U) | ((ra & 0x1FU) << 16U) |
+           (static_cast<std::uint32_t>(ds) & 0xFFFCU);
+  };
+  auto enc_b = [](std::int32_t rel, bool lk) -> std::uint32_t {
+    return (18U << 26U) | (static_cast<std::uint32_t>(rel) & 0x03FFFFFCU) | (lk ? 1U : 0U);
+  };
+  auto enc_bc = [](std::uint32_t bo, std::uint32_t bi, std::int16_t rel) -> std::uint32_t {
+    return (16U << 26U) | (bo << 21U) | (bi << 16U) | (static_cast<std::uint32_t>(rel) & 0xFFFCU);
+  };
+  constexpr std::uint32_t k_mflr_r0 = (31U << 26U) | (0U << 21U) | (8U << 16U) | (339U << 1U);
+  constexpr std::uint32_t k_mtlr_r0 = (31U << 26U) | (0U << 21U) | (8U << 16U) | (467U << 1U);
+  constexpr std::uint32_t k_blr = 0x4E800020U;
+
+  // 1. Reader (0x820D6200): leaf returning r3 = r14 + 5 (reads incoming r14!).
+  //    Mid (0x820D6100): saves r14 to stack in prologue, calls `bl Reader` BEFORE overwriting r14,
+  //    then overwrites r14 = 99, then restores r14 from stack and returns!
+  //    Caller (0x820D6000): promotes r14 in hot register (`li r14, 42; addi r14, r14, 1`), calls
+  //    `bl Mid`, and returns r3 + r14 (= (43 + 5) + 43 = 91)!
+  constexpr std::uint32_t k_caller = k_code;
+  constexpr std::uint32_t k_mid = k_code + 0x100U;
+  constexpr std::uint32_t k_reader = k_code + 0x200U;
+
+  const std::array<std::uint32_t, 2> reader_words = {
+      enc_d(14U, 3U, 14U, 5),  // addi r3, r14, 5
+      k_blr,
+  };
+  const std::array<std::uint32_t, 11> mid_words = {
+      k_mflr_r0,
+      enc_d(36U, 0U, 1U, 16),    // stw r0, 16(r1)
+      enc_d(37U, 1U, 1U, -64),   // stwu r1, -64(r1)
+      enc_std(14U, 1U, 48),      // std r14, 48(r1)  (prologue spill)
+      enc_b(0xF0, /*lk=*/true),  // 0x10: bl k_reader (BEFORE overwriting r14!)
+      enc_d(14U, 14U, 0U, 99),   // li r14, 99
+      enc_ld(14U, 1U, 48),       // ld r14, 48(r1)   (epilogue restore)
+      enc_d(14U, 1U, 1U, 64),    // addi r1, r1, 64
+      enc_d(32U, 0U, 1U, 16),    // lwz r0, 16(r1)
+      k_mtlr_r0,
+      k_blr,
+  };
+  const std::array<std::uint32_t, 10> caller_words = {
+      k_mflr_r0,
+      enc_d(36U, 0U, 1U, 16),
+      enc_d(37U, 1U, 1U, -64),
+      enc_d(14U, 14U, 0U, 42),   // li r14, 42
+      enc_d(14U, 14U, 14U, 1),   // addi r14, r14, 1 (= 43, promoted!)
+      enc_b(0xEC, /*lk=*/true),  // 0x14: bl k_mid
+      (31U << 26U) | (3U << 21U) | (3U << 16U) | (14U << 11U) | (266U << 1U),  // add r3, r3, r14
+      enc_d(14U, 1U, 1U, 64),
+      enc_d(32U, 0U, 1U, 16),
+      k_blr,
+  };
+  const std::array<std::uint32_t, 11> caller_full = {
+      caller_words[0], caller_words[1], caller_words[2], caller_words[3],
+      caller_words[4], caller_words[5], caller_words[6], caller_words[7],
+      caller_words[8], k_mtlr_r0,       k_blr,
+  };
+  for (std::size_t i = 0U; i < reader_words.size(); ++i) {
+    env.mem.Write<std::uint32_t>(k_reader + static_cast<std::uint32_t>(i * 4U), reader_words[i]);
+  }
+  for (std::size_t i = 0U; i < mid_words.size(); ++i) {
+    env.mem.Write<std::uint32_t>(k_mid + static_cast<std::uint32_t>(i * 4U), mid_words[i]);
+  }
+  for (std::size_t i = 0U; i < caller_full.size(); ++i) {
+    env.mem.Write<std::uint32_t>(k_caller + static_cast<std::uint32_t>(i * 4U), caller_full[i]);
+  }
+
+  AotCompiler compiler(env.backend.features(), DefaultTestOpts(env.backend));
+  const std::array<AotBatchFunctionInput, 3> batch_in = {{
+      {.start_addr = k_caller,
+       .end_addr = k_caller + static_cast<std::uint32_t>(caller_full.size() * 4U),
+       .indirect_sites = {}},
+      {.start_addr = k_mid,
+       .end_addr = k_mid + static_cast<std::uint32_t>(mid_words.size() * 4U),
+       .indirect_sites = {}},
+      {.start_addr = k_reader,
+       .end_addr = k_reader + static_cast<std::uint32_t>(reader_words.size() * 4U),
+       .indirect_sites = {}},
+  }};
+  const AotBatchCompileResult batch = compiler.CompileGuestFunctionBatch(env.mem, batch_in);
+  REQUIRE(batch.results[0].ok);
+  REQUIRE(batch.results[1].ok);
+  REQUIRE(batch.results[2].ok);
+
+  const AotContextSummary& mid_sum = batch.summaries.at(k_mid);
+  // Mid preserves r14 on return (write mask cleared), MUST STILL report r14 in gpr_read_mask!
+  CHECK((mid_sum.gpr_read_mask & (1U << 14U)) != 0U);
+  CHECK((mid_sum.gpr_write_mask & (1U << 14U)) == 0U);
+
+  AotArchive arch{};
+  arch.xex_sha256 = MakeSha(0x58U);
+  arch.cpu_feature_mask = ComputeCpuFeatureMask(env.backend.features());
+  arch.functions = {
+      batch.results[0].function,
+      batch.results[1].function,
+      batch.results[2].function,
+  };
+  AotLoader loader;
+  REQUIRE(loader
+              .LoadArchive(arch, AotRuntimeSymbols::FromBackend(env.backend),
+                           env.backend.code_cache(), &env.mem.shadow_page_table(),
+                           &env.backend.symbol_table())
+              .ok);
+
+  PPCContext ctx{};
+  ctx.virtual_membase = env.mem.virtual_membase();
+  ctx.physical_membase = env.mem.physical_ram_backing_rw();
+  ctx.dirty_table_base = env.mem.dirty_table_base();
+  ctx.r[1] = k_stack_top;
+  ctx.r[14] = 0xBADULL;  // Must be overwritten by Caller's 43 and flushed before bl Mid!
+  REQUIRE(env.backend.Execute(&ctx, k_caller));
+  CHECK(ctx.r[3] == 91ULL);  // (43 + 5) + 43
+  CHECK(ctx.r[14] == 43ULL);
+  loader.Unload();
+
+  // 2. Mid-body r1 mutation in an interior block MUST invalidate preserves_sp!
+  constexpr std::uint32_t k_mid_sp = k_code + 0x400U;
+  const std::array<std::uint32_t, 9> mid_sp_words = {
+      enc_d(37U, 1U, 1U, -64),  // 0x00: stwu r1, -64(r1)
+      enc_d(11U, 0U, 3U, 0),    // 0x04: cmpwi cr0, r3, 0
+      enc_bc(12U, 2U, 0x0C),    // 0x08: beq +0x0C -> 0x14
+      enc_d(14U, 1U, 1U, -32),  // 0x0C: addi r1, r1, -32 (mid-body alloca!)
+      enc_d(14U, 1U, 1U, 32),   // 0x10: addi r1, r1, 32
+      enc_d(14U, 1U, 1U, 64),   // 0x14: addi r1, r1, 64
+      k_blr,                    // 0x18: blr
+  };
+  for (std::size_t i = 0U; i < 7U; ++i) {
+    env.mem.Write<std::uint32_t>(k_mid_sp + static_cast<std::uint32_t>(i * 4U), mid_sp_words[i]);
+  }
+  AotContextSummary mid_sp_sum{};
+  const AotCompileResult mid_sp_res =
+      compiler.CompileGuestFunction(env.mem, k_mid_sp, k_mid_sp + 28U, {}, nullptr, &mid_sp_sum);
+  REQUIRE(mid_sp_res.ok);
+  CHECK((mid_sp_sum.gpr_write_mask & (1U << 1U)) != 0U);
+}
+
+TEST_CASE("S7-CPU-05.1 & S7-CPU-05.2: DeactivateLiveSession, worker CVar, re-stage & mutual SCC",
+          "[cpu][aot][hardening][sprint8]") {
+  HardeningEnv env;
+  constexpr std::uint32_t k_code = 0x820D8000U;
+  constexpr std::uint32_t k_stack_top = 0x7001E000U;
+
+  auto enc_d = [](std::uint32_t op, std::uint32_t rt, std::uint32_t ra,
+                  std::int16_t imm) -> std::uint32_t {
+    return (op << 26U) | ((rt & 0x1FU) << 21U) | ((ra & 0x1FU) << 16U) |
+           (static_cast<std::uint32_t>(imm) & 0xFFFFU);
+  };
+  auto enc_b = [](std::int32_t rel, bool lk) -> std::uint32_t {
+    return (18U << 26U) | (static_cast<std::uint32_t>(rel) & 0x03FFFFFCU) | (lk ? 1U : 0U);
+  };
+  auto enc_bc = [](std::uint32_t bo, std::uint32_t bi, std::int16_t rel) -> std::uint32_t {
+    return (16U << 26U) | (bo << 21U) | (bi << 16U) | (static_cast<std::uint32_t>(rel) & 0xFFFCU);
+  };
+  constexpr std::uint32_t k_mflr_r0 = (31U << 26U) | (0U << 21U) | (8U << 16U) | (339U << 1U);
+  constexpr std::uint32_t k_mtlr_r0 = (31U << 26U) | (0U << 21U) | (8U << 16U) | (467U << 1U);
+  constexpr std::uint32_t k_blr = 0x4E800020U;
+
+  // 1. Mutual-recursion SCC (Even <-> Odd) in CompileGuestFunctionBatch!
+  //    Even(n): if (n == 0) return 1; else return Odd(n - 1);
+  //    Odd(n):  if (n == 0) return 0; else return Even(n - 1);
+  constexpr std::uint32_t k_even = k_code;
+  constexpr std::uint32_t k_odd = k_code + 0x100U;
+  const std::array<std::uint32_t, 12> even_words = {
+      k_mflr_r0,
+      enc_d(36U, 0U, 1U, 16),
+      enc_d(37U, 1U, 1U, -64),
+      enc_d(11U, 0U, 3U, 0),     // cmpwi cr0, r3, 0
+      enc_bc(4U, 2U, 0x0C),      // bne +0x0C -> recurse (0x1C)
+      enc_d(14U, 3U, 0U, 1),     // li r3, 1
+      enc_b(0x0C, false),        // b epilogue (0x24)
+      enc_d(14U, 3U, 3U, -1),    // 0x1C: addi r3, r3, -1
+      enc_b(0xE0, /*lk=*/true),  // 0x20: bl k_odd (0x820D8100)
+      enc_d(14U, 1U, 1U, 64),    // 0x24: addi r1, r1, 64
+      enc_d(32U, 0U, 1U, 16),
+      k_blr,
+  };
+  const std::array<std::uint32_t, 13> even_full = {
+      even_words[0],  even_words[1], even_words[2], even_words[3], even_words[4],
+      even_words[5],  even_words[6], even_words[7], even_words[8], even_words[9],
+      even_words[10], k_mtlr_r0,     k_blr,
+  };
+  const std::array<std::uint32_t, 13> odd_full = {
+      k_mflr_r0,
+      enc_d(36U, 0U, 1U, 16),
+      enc_d(37U, 1U, 1U, -64),
+      enc_d(11U, 0U, 3U, 0),       // cmpwi cr0, r3, 0
+      enc_bc(4U, 2U, 0x0C),        // bne +0x0C -> recurse (0x1C)
+      enc_d(14U, 3U, 0U, 0),       // li r3, 0
+      enc_b(0x0C, false),          // b epilogue (0x24)
+      enc_d(14U, 3U, 3U, -1),      // 0x1C: addi r3, r3, -1
+      enc_b(-0x120, /*lk=*/true),  // 0x20: bl k_even (0x820D8000)
+      enc_d(14U, 1U, 1U, 64),      // 0x24: addi r1, r1, 64
+      enc_d(32U, 0U, 1U, 16),
+      k_mtlr_r0,
+      k_blr,
+  };
+  for (std::size_t i = 0U; i < even_full.size(); ++i) {
+    env.mem.Write<std::uint32_t>(k_even + static_cast<std::uint32_t>(i * 4U), even_full[i]);
+    env.mem.Write<std::uint32_t>(k_odd + static_cast<std::uint32_t>(i * 4U), odd_full[i]);
+  }
+
+  AotCompiler compiler(env.backend.features(), DefaultTestOpts(env.backend));
+  const std::array<AotBatchFunctionInput, 2> scc_in = {{
+      {.start_addr = k_even,
+       .end_addr = k_even + static_cast<std::uint32_t>(even_full.size() * 4U),
+       .indirect_sites = {}},
+      {.start_addr = k_odd,
+       .end_addr = k_odd + static_cast<std::uint32_t>(odd_full.size() * 4U),
+       .indirect_sites = {}},
+  }};
+  const AotBatchCompileResult scc_batch = compiler.CompileGuestFunctionBatch(env.mem, scc_in);
+  REQUIRE(scc_batch.results[0].ok);
+  REQUIRE(scc_batch.results[1].ok);
+  CHECK_FALSE(scc_batch.summaries.at(k_even).may_dynamic_blr);
+  CHECK_FALSE(scc_batch.summaries.at(k_odd).may_dynamic_blr);
+
+  // 2. [S7-CPU-05.1 & S7-APP-01.1]: `cpu.aot_worker_threads` CVar, DeactivateLiveSession()
+  //    unlinking dispatch while retaining retired MAP_JIT arenas until Shutdown(), and re-stage
+  //    dependent summary_callees invalidation!
+  RegisterAotCVars();
+  auto& reg = xello::base::CVarRegistry::Instance();
+  REQUIRE(reg.Find("cpu.aot_worker_threads").has_value());
+  CHECK(reg.Get<std::uint64_t>("cpu.aot_worker_threads").value_or(0ULL) == 2ULL);
+  const AotCacheConfig from_cvars = AotCacheConfig::FromCVars();
+  CHECK(from_cvars.worker_thread_count == 2U);
+
+  const std::filesystem::path tmp_dir =
+      std::filesystem::temp_directory_path() / "xello_s7_cpu05_deactivate_test";
+  std::filesystem::remove_all(tmp_dir);
+  std::filesystem::create_directories(tmp_dir);
+
+  const std::array<std::uint8_t, 32> xex_sha = MakeSha(0x5AU);
+  AotCacheManager mgr;
+  AotCacheConfig mgr_cfg{};
+  mgr_cfg.cache_dir = tmp_dir;
+  mgr_cfg.enable_background_worker = true;
+  mgr_cfg.worker_thread_count = 2U;
+  mgr_cfg.hot_threshold = 2U;
+  mgr_cfg.compile_options = DefaultTestOpts(env.backend);
+  REQUIRE(mgr.Initialize(&env.backend, mgr_cfg));
+  (void)mgr.TryLoadWarmCache(xex_sha);
+
+  AotCompiledFunction callee_fn = scc_batch.results[1].function;
+  AotCompiledFunction caller_fn = scc_batch.results[0].function;
+  caller_fn.summary_callees = {k_odd};
+
+  mgr.StageCompiledFunction(callee_fn);
+  mgr.StageCompiledFunction(caller_fn);
+  REQUIRE(mgr.FlushCacheToDisk() == AotFormatStatus::kOk);
+
+  // Warm-load the persisted archive so both k_even and k_odd execute via Tier-2 AOT MAP_JIT!
+  const AotLoadResult warm = mgr.TryLoadWarmCache(xex_sha);
+  REQUIRE(warm.ok);
+  CHECK(warm.loaded_function_count == 2U);
+
+  // Execute Even(6) == 1 via Tier-2 AOT before deactivation!
+  {
+    PPCContext ctx{};
+    ctx.virtual_membase = env.mem.virtual_membase();
+    ctx.physical_membase = env.mem.physical_ram_backing_rw();
+    ctx.dirty_table_base = env.mem.dirty_table_base();
+    ctx.r[1] = k_stack_top;
+    ctx.r[3] = 6ULL;
+    REQUIRE(env.backend.Execute(&ctx, k_even));
+    CHECK(ctx.r[3] == 1ULL);
+  }
+
+  // [S7-CPU-05.2]: Re-staging `k_odd` MUST transitively invalidate staged caller `k_even`!
+  mgr.StageCompiledFunction(callee_fn);
+  REQUIRE(mgr.FlushCacheToDisk() == AotFormatStatus::kOk);
+  {
+    AotArchive reloaded{};
+    REQUIRE(ReadArchiveFromFile(mgr.active_cache_path(), xex_sha,
+                                ComputeCpuFeatureMask(env.backend.features()),
+                                reloaded) == AotFormatStatus::kOk);
+    CHECK(reloaded.functions.size() == 1U);
+    CHECK(reloaded.functions[0].guest_addr == k_odd);
+  }
+
+  // [S7-CPU-05.1]: DeactivateLiveSession() stops workers, flushes archive, unlinks dispatch slots,
+  //                and retains mapped MAP_JIT arenas in retired_arenas_ until Shutdown()!
+  mgr.DeactivateLiveSession();
+  CHECK_FALSE(mgr.IsInitialized());
+  CHECK(env.backend.code_cache().LookupCompiledEntry(k_odd) == nullptr);
+  CHECK(mgr.loader().retired_arena_count() >= 1U);
+
+  mgr.Shutdown();
+  CHECK(mgr.loader().retired_arena_count() == 0U);
+  std::filesystem::remove_all(tmp_dir);
 }

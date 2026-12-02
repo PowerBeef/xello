@@ -130,7 +130,8 @@ struct alignas(16) XelloSystemConstantsLayout {
   // Host-defined (legacy) per-draw pixel offset; not consumed by emitted MSL.
   std::array<float, 2U> pixel_pos_offset = {0.0F, 0.0F};
   std::uint32_t edram_format_flags = 0U;
-  // Programmable-blend constant color (RGBA8) when edram_format_flags has a blend mode.
+  // Reserved alignment padding (previously lossy RGBA8 blend color; replaced by FP32 blend_constant
+  // at offset 368).
   std::uint32_t padding_0 = 0U;
   // 256 bool constants packed into 8 x uint32_t (bit i => bool constant i).
   std::array<std::uint32_t, 8U> bool_constants = {};
@@ -161,6 +162,9 @@ struct alignas(16) XelloSystemConstantsLayout {
   // applied via ldexp(out.colorN, int4(eb)) in the PS epilogue AFTER alpha test & PS memexport.
   std::uint32_t rt_color_exp_bias_packed = 0U;
   std::uint32_t padding_2 = 0U;
+  // Unclamped IEEE FP32 RB_BLEND_{RED,GREEN,BLUE,ALPHA} constant blend color for HDR 7e3 /
+  // 16_16_16_16_FLOAT / 16_EXPAND programmable Tile Memory blending (offset 368).
+  std::array<float, 4U> blend_constant = {0.0F, 0.0F, 0.0F, 0.0F};
 };
 
 [[nodiscard]] constexpr std::uint32_t PackRtColorExpBiases(std::int32_t eb0, std::int32_t eb1 = 0,
@@ -172,8 +176,8 @@ struct alignas(16) XelloSystemConstantsLayout {
   return pack1(eb0) | (pack1(eb1) << 8U) | (pack1(eb2) << 16U) | (pack1(eb3) << 24U);
 }
 
-static_assert(sizeof(XelloSystemConstantsLayout) == 368U,
-              "XelloSystemConstantsLayout size must match MSL struct layout (368 bytes).");
+static_assert(sizeof(XelloSystemConstantsLayout) == 384U,
+              "XelloSystemConstantsLayout size must match MSL struct layout (384 bytes).");
 static_assert(offsetof(XelloSystemConstantsLayout, bool_constants) == 64U);
 static_assert(offsetof(XelloSystemConstantsLayout, loop_constants) == 96U);
 static_assert(offsetof(XelloSystemConstantsLayout, d3d9_state_flags) == 224U);
@@ -184,6 +188,7 @@ static_assert(offsetof(XelloSystemConstantsLayout, user_clip_planes) == 256U);
 static_assert(offsetof(XelloSystemConstantsLayout, user_clip_plane_mask) == 352U);
 static_assert(offsetof(XelloSystemConstantsLayout, texture_pwl_gamma_mask) == 356U);
 static_assert(offsetof(XelloSystemConstantsLayout, rt_color_exp_bias_packed) == 360U);
+static_assert(offsetof(XelloSystemConstantsLayout, blend_constant) == 368U);
 
 // XelloSystemConstantsLayout::d3d9_state_flags bits.
 inline constexpr std::uint32_t d3d9_flag_alpha_test_enable = 1U << 0U;  // RB_COLORCONTROL b3
@@ -427,7 +432,7 @@ struct alignas(16) XelloRovOmParamsLayout {
   std::array<std::uint32_t, max_color_targets> color_formats = {0U, 0U, 0U, 0U};
   std::array<std::uint32_t, max_color_targets> color_write_masks = {0xFU, 0xFU, 0xFU, 0xFU};
   std::array<std::uint32_t, max_color_targets> blend_controls = {0U, 0U, 0U, 0U};
-  std::uint32_t blend_constant_rgba8 = 0U;
+  std::uint32_t reserved_0 = 0U;
   std::uint32_t flags = rov_om_flag_depth_column_swap;  // rov_om_flag_* bitmask
   // Bits [23:0] = raw RB_STENCILREFMASK (ref[7:0], read_mask[15:8], write_mask[23:16]).
   // Bits [31:24] = top 8 bits of 24-bit depth_bounds_min (20e4 or UNORM24).
@@ -443,6 +448,8 @@ struct alignas(16) XelloRovOmParamsLayout {
   // Full IEEE FP32 PA_SU_POLY_OFFSET_{FRONT,BACK}_OFFSET (or half2(front, back) when
   // rov_om_flag_poly_offset_separate_back is set).
   float poly_offset_offset = 0.0F;
+  // Unclamped IEEE FP32 RB_BLEND_{RED,GREEN,BLUE,ALPHA} constant blend color (offset 112).
+  std::array<float, 4U> blend_constant = {0.0F, 0.0F, 0.0F, 0.0F};
 
   constexpr void SetStencilRefMask(std::uint32_t front_raw, std::uint32_t back_raw) noexcept {
     stencil_ref_mask = (stencil_ref_mask & 0xFF000000U) | (front_raw & 0x00FFFFFFU);
@@ -492,8 +499,9 @@ struct alignas(16) XelloRovOmParamsLayout {
   }
 };
 
-static_assert(sizeof(XelloRovOmParamsLayout) == 112U,
-              "XelloRovOmParamsLayout size must match MSL struct layout (112 bytes).");
+static_assert(sizeof(XelloRovOmParamsLayout) == 128U,
+              "XelloRovOmParamsLayout size must match MSL struct layout (128 bytes).");
+static_assert(offsetof(XelloRovOmParamsLayout, blend_constant) == 112U);
 
 // Host/GPU shared layout for [[buffer(2)]] XelloFetchConstants (16-byte aligned).
 // Each vertex fetch entry is a uint2 (offset 0, 768 bytes):
@@ -645,16 +653,19 @@ struct EmitOptions {
   std::uint16_t interpolator_flat_mask = 0U;
   std::uint16_t interpolator_centroid_mask = 0U;
 
+  // Tier-A Dual-Source SRC1 blending on RT0: routes guest oC0 -> [[color(0), index(0)]] and
+  // oC1 -> [[color(0), index(1)]] (or local src1 when RT0 uses programmable Tile Memory blending).
+  bool dual_source_blend_rt0 = false;
+
   [[nodiscard]] constexpr EdramBlendMode EffectiveEdramBlendMode(
       std::uint32_t rt_index) const noexcept {
-    if (rt_index >= max_color_targets) {
+    if (rt_index >= max_color_targets || ((edram_blend_rt_mask & (1U << rt_index)) == 0U)) {
       return EdramBlendMode::kNone;
     }
     if (rt_blend_modes[rt_index] != EdramBlendMode::kNone) {
       return rt_blend_modes[rt_index];
     }
-    if (((edram_blend_rt_mask & (1U << rt_index)) != 0U) &&
-        edram_blend_mode != EdramBlendMode::kNone) {
+    if (edram_blend_mode != EdramBlendMode::kNone) {
       return edram_blend_mode;
     }
     return EdramBlendMode::kNone;

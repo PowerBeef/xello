@@ -11,13 +11,19 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <memory>
+#include <mutex>
 #include <span>
 #include <string>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -47,6 +53,27 @@ struct GuestTimeval {
   base::be<std::int32_t> tv_usec;
 };
 static_assert(sizeof(GuestTimeval) == 8U);
+
+// Xbox 360 WSABUF (8 bytes).
+struct GuestWsaBuf {
+  base::be<std::uint32_t> len;
+  base::be<std::uint32_t> buf_ptr;
+};
+static_assert(sizeof(GuestWsaBuf) == 8U);
+static_assert(std::is_standard_layout_v<GuestWsaBuf>);
+static_assert(std::is_trivially_copyable_v<GuestWsaBuf>);
+
+// Xbox 360 WSAOVERLAPPED (20 bytes / 0x14).
+struct GuestWsaOverlapped {
+  base::be<std::uint32_t> internal;       // 0x00: 0 on completion, wsa_io_pending, or WSA error
+  base::be<std::uint32_t> internal_high;  // 0x04: bytes transferred
+  base::be<std::uint32_t> offset;         // 0x08: message flags / offset
+  base::be<std::uint32_t> offset_high;    // 0x0C: reserved
+  base::be<std::uint32_t> h_event;        // 0x10: optional WSAEVENT handle (low bit masked)
+};
+static_assert(sizeof(GuestWsaOverlapped) == 20U);
+static_assert(std::is_standard_layout_v<GuestWsaOverlapped>);
+static_assert(std::is_trivially_copyable_v<GuestWsaOverlapped>);
 
 // Xbox 360 XNQOSINFO (24 bytes / 0x18).
 struct GuestXnQosInfo {
@@ -171,6 +198,390 @@ void WriteGuestFdSet(memory::Memory& mem, std::uint32_t fd_set_ptr, const net::S
   }
 }
 
+struct GuestBufferSegment {
+  std::uint32_t ptr = 0U;
+  std::uint32_t len = 0U;
+};
+
+struct PendingOverlappedRecvOp {
+  std::vector<GuestBufferSegment> segments;
+  std::size_t total_capacity = 0U;
+  std::int32_t flags = 0;
+  std::uint32_t from_ptr = 0U;
+  std::uint32_t fromlen_ptr = 0U;
+  std::uint32_t overlapped_ptr = 0U;
+  ObjectRef<XEvent> event;
+};
+
+struct PendingOverlappedSendOp {
+  std::vector<std::uint8_t> payload;
+  std::int32_t flags = 0;
+  bool has_to = false;
+  net::SocketAddress to_addr{};
+  std::uint32_t overlapped_ptr = 0U;
+  ObjectRef<XEvent> event;
+};
+
+struct SocketAsyncEntry {
+  ObjectRef<XEvent> select_event;
+  std::uint32_t select_mask = 0U;
+  std::deque<PendingOverlappedRecvOp> pending_recvs;
+  std::deque<PendingOverlappedSendOp> pending_sends;
+};
+
+struct WsaAsyncHubState : public std::enable_shared_from_this<WsaAsyncHubState> {
+  std::mutex mutex;
+  std::condition_variable cv;
+  KernelState* ks = nullptr;
+  bool alive = true;
+  std::unordered_map<std::uint32_t, SocketAsyncEntry> sockets;
+
+  explicit WsaAsyncHubState(KernelState* kernel_state) noexcept : ks(kernel_state) {}
+
+  static void WriteOverlappedCompletion(memory::Memory& mem, std::uint32_t overlapped_ptr,
+                                        std::uint32_t status, std::uint32_t bytes_transferred,
+                                        std::uint32_t msg_flags = 0U) {
+    if (overlapped_ptr == 0U ||
+        !detail::IsGuestRangeAccessible(mem, overlapped_ptr, sizeof(GuestWsaOverlapped), true)) {
+      return;
+    }
+    GuestWsaOverlapped ov{};
+    mem.CopyFromGuest(&ov, overlapped_ptr, sizeof(ov));
+    ov.internal = status;
+    ov.internal_high = bytes_transferred;
+    ov.offset = msg_flags;
+    mem.CopyToGuest(overlapped_ptr, &ov, sizeof(ov));
+  }
+
+  static void ScatterToGuestBuffers(memory::Memory& mem,
+                                    std::span<const GuestBufferSegment> segments,
+                                    std::span<const std::uint8_t> data) {
+    std::size_t copied = 0U;
+    for (const GuestBufferSegment& seg : segments) {
+      if (copied >= data.size()) {
+        break;
+      }
+      if (seg.len == 0U || seg.ptr == 0U) {
+        continue;
+      }
+      const std::size_t chunk = std::min<std::size_t>(seg.len, data.size() - copied);
+      if (detail::IsGuestRangeAccessible(mem, seg.ptr, chunk, true)) {
+        mem.CopyToGuest(seg.ptr, data.data() + copied, chunk);
+      }
+      copied += chunk;
+    }
+  }
+
+  [[nodiscard]] static std::uint32_t ComputeCombinedMaskLocked(
+      const SocketAsyncEntry& entry) noexcept {
+    std::uint32_t mask = entry.select_mask;
+    if (!entry.pending_recvs.empty()) {
+      mask |= net::fd_read_event | net::fd_close_event;
+    }
+    if (!entry.pending_sends.empty()) {
+      mask |= net::fd_write_event | net::fd_connect_event | net::fd_close_event;
+    }
+    return mask;
+  }
+
+  void RefreshCallbackRegistration(std::uint32_t sock) {
+    net::INetworkSystem* net = nullptr;
+    std::uint32_t mask = 0U;
+    {
+      std::scoped_lock lock(mutex);
+      if (!alive || ks == nullptr || ks->IsShuttingDown()) {
+        return;
+      }
+      net = ks->network_system();
+      if (const auto it = sockets.find(sock); it != sockets.end()) {
+        mask = ComputeCombinedMaskLocked(it->second);
+        if (mask == 0U) {
+          sockets.erase(it);
+        }
+      }
+    }
+    if (net == nullptr) {
+      return;
+    }
+    if (mask == 0U) {
+      (void)net->RegisterSocketEventCallback(sock, 0U, {});
+      return;
+    }
+    std::weak_ptr<WsaAsyncHubState> weak_self = weak_from_this();
+    (void)net->RegisterSocketEventCallback(sock, mask,
+                                           [weak_self](std::uint32_t s, std::uint32_t events) {
+                                             if (auto self = weak_self.lock(); self != nullptr) {
+                                               self->OnSocketEvent(s, events);
+                                             }
+                                           });
+  }
+
+  void OnSocketEvent(std::uint32_t sock, std::uint32_t events) {
+    ObjectRef<XEvent> select_to_signal;
+    std::vector<ObjectRef<XEvent>> completed_events;
+    bool need_rearm = false;
+    {
+      std::scoped_lock lock(mutex);
+      if (!alive || ks == nullptr || ks->IsShuttingDown() || ks->memory() == nullptr ||
+          !ks->memory()->IsInitialized() || ks->network_system() == nullptr) {
+        return;
+      }
+      net::INetworkSystem* net = ks->network_system();
+      memory::Memory& mem = *ks->memory();
+      const auto it = sockets.find(sock);
+      if (it == sockets.end()) {
+        return;
+      }
+      SocketAsyncEntry& entry = it->second;
+      if (entry.select_event && (events & entry.select_mask) != 0U) {
+        select_to_signal = entry.select_event;
+      }
+
+      if ((events & (net::fd_read_event | net::fd_close_event)) != 0U) {
+        while (!entry.pending_recvs.empty()) {
+          net::SelectFdSet rset{.sockets = {sock}};
+          if (net->Select(&rset, nullptr, nullptr, 0) <= 0) {
+            break;
+          }
+          PendingOverlappedRecvOp op = std::move(entry.pending_recvs.front());
+          entry.pending_recvs.pop_front();
+
+          std::vector<std::uint8_t> rx_buf(op.total_capacity);
+          net::SocketAddress from_addr{};
+          const std::int32_t rc =
+              net->RecvFrom(sock, rx_buf, op.flags, (op.from_ptr != 0U) ? &from_addr : nullptr);
+          if (rc >= 0) {
+            if (rc > 0) {
+              ScatterToGuestBuffers(
+                  mem, op.segments,
+                  std::span<const std::uint8_t>(rx_buf.data(), static_cast<std::size_t>(rc)));
+            }
+            if (op.from_ptr != 0U &&
+                detail::IsGuestRangeAccessible(mem, op.from_ptr, sizeof(GuestSockAddrIn), true)) {
+              WriteGuestSockAddr(mem, op.from_ptr, op.fromlen_ptr, from_addr);
+            }
+            WriteOverlappedCompletion(mem, op.overlapped_ptr, 0U, static_cast<std::uint32_t>(rc));
+          } else {
+            const std::int32_t err = net->GetLastError();
+            if (err == net::wsa_ewouldblock) {
+              entry.pending_recvs.push_front(std::move(op));
+              break;
+            }
+            WriteOverlappedCompletion(mem, op.overlapped_ptr,
+                                      static_cast<std::uint32_t>(err != 0 ? err : net::wsa_eintr),
+                                      0U);
+          }
+          if (op.event) {
+            completed_events.push_back(std::move(op.event));
+          }
+          need_rearm = true;
+        }
+      }
+
+      if ((events & (net::fd_write_event | net::fd_connect_event | net::fd_close_event)) != 0U) {
+        while (!entry.pending_sends.empty()) {
+          PendingOverlappedSendOp& front = entry.pending_sends.front();
+          const std::int32_t rc = front.has_to
+                                      ? net->SendTo(sock, front.payload, front.flags, front.to_addr)
+                                      : net->Send(sock, front.payload, front.flags);
+          if (rc >= 0) {
+            WriteOverlappedCompletion(mem, front.overlapped_ptr, 0U,
+                                      static_cast<std::uint32_t>(rc));
+            if (front.event) {
+              completed_events.push_back(std::move(front.event));
+            }
+            entry.pending_sends.pop_front();
+            need_rearm = true;
+          } else {
+            const std::int32_t err = net->GetLastError();
+            if (err == net::wsa_ewouldblock) {
+              break;
+            }
+            WriteOverlappedCompletion(mem, front.overlapped_ptr,
+                                      static_cast<std::uint32_t>(err != 0 ? err : net::wsa_eintr),
+                                      0U);
+            if (front.event) {
+              completed_events.push_back(std::move(front.event));
+            }
+            entry.pending_sends.pop_front();
+            need_rearm = true;
+          }
+        }
+      }
+    }
+
+    if (select_to_signal) {
+      (void)select_to_signal->Set();
+    }
+    for (const auto& ev : completed_events) {
+      if (ev) {
+        (void)ev->Set();
+      }
+    }
+    if (!completed_events.empty() || need_rearm) {
+      cv.notify_all();
+    }
+  }
+
+  void CancelSocket(std::uint32_t sock) {
+    std::vector<ObjectRef<XEvent>> events_to_signal;
+    {
+      std::scoped_lock lock(mutex);
+      const auto it = sockets.find(sock);
+      if (it == sockets.end()) {
+        return;
+      }
+      if (alive && ks != nullptr && !ks->IsShuttingDown() && ks->memory() != nullptr &&
+          ks->memory()->IsInitialized()) {
+        memory::Memory& mem = *ks->memory();
+        for (auto& rx : it->second.pending_recvs) {
+          WriteOverlappedCompletion(mem, rx.overlapped_ptr,
+                                    static_cast<std::uint32_t>(net::wsa_eintr), 0U);
+          if (rx.event) {
+            events_to_signal.push_back(std::move(rx.event));
+          }
+        }
+        for (auto& tx : it->second.pending_sends) {
+          WriteOverlappedCompletion(mem, tx.overlapped_ptr,
+                                    static_cast<std::uint32_t>(net::wsa_eintr), 0U);
+          if (tx.event) {
+            events_to_signal.push_back(std::move(tx.event));
+          }
+        }
+      }
+      sockets.erase(it);
+    }
+    for (const auto& ev : events_to_signal) {
+      if (ev) {
+        (void)ev->Set();
+      }
+    }
+    cv.notify_all();
+  }
+
+  void Shutdown() {
+    {
+      std::scoped_lock lock(mutex);
+      alive = false;
+      sockets.clear();
+      ks = nullptr;
+    }
+    cv.notify_all();
+  }
+};
+
+// Sentinel key registered in KernelState::object_table() via RegisterGuestObject (disjoint from
+// xam_state_anchor_key = 0xFFFFFFFCU) so WsaAsyncHubState is automatically torn down during
+// KernelState::Shutdown() without consuming a guest ObjectTable handle slot.
+constexpr std::uint32_t wsa_async_hub_anchor_key = 0xFFFFFFF8U;
+
+std::mutex& WsaAsyncHubsMutex() noexcept {
+  static std::mutex m;
+  return m;
+}
+
+std::unordered_map<const KernelState*, std::weak_ptr<WsaAsyncHubState>>& WsaAsyncHubs() noexcept {
+  static std::unordered_map<const KernelState*, std::weak_ptr<WsaAsyncHubState>> map;
+  return map;
+}
+
+class WsaAsyncLifetimeObject final : public XObject {
+ public:
+  static constexpr ObjectType object_type = ObjectType::kUndefined;
+
+  WsaAsyncLifetimeObject(KernelState* ks, std::shared_ptr<WsaAsyncHubState> state) noexcept
+      : XObject(ks, object_type), state_(std::move(state)) {}
+
+  ~WsaAsyncLifetimeObject() override {
+    if (state_ != nullptr) {
+      state_->Shutdown();
+    }
+    if (kernel_state_ != nullptr) {
+      std::scoped_lock lock(WsaAsyncHubsMutex());
+      if (const auto it = WsaAsyncHubs().find(kernel_state_); it != WsaAsyncHubs().end()) {
+        const auto existing = it->second.lock();
+        if (existing == nullptr || existing == state_) {
+          WsaAsyncHubs().erase(it);
+        }
+      }
+    }
+  }
+
+  [[nodiscard]] bool IsWaitable() const noexcept override { return false; }
+
+ protected:
+  void OnAllHandlesClosed() override {
+    if (state_ != nullptr) {
+      state_->Shutdown();
+    }
+  }
+
+ private:
+  std::shared_ptr<WsaAsyncHubState> state_;
+};
+
+[[nodiscard]] std::shared_ptr<WsaAsyncHubState> FindExistingWsaAsyncHub(KernelState& ks) {
+  std::scoped_lock lock(WsaAsyncHubsMutex());
+  if (const auto it = WsaAsyncHubs().find(&ks); it != WsaAsyncHubs().end()) {
+    if (auto existing = it->second.lock(); existing != nullptr && existing->alive) {
+      return existing;
+    }
+  }
+  return {};
+}
+
+[[nodiscard]] std::shared_ptr<WsaAsyncHubState> GetOrCreateWsaAsyncHub(KernelState& ks) {
+  std::shared_ptr<WsaAsyncHubState> hub;
+  {
+    std::scoped_lock lock(WsaAsyncHubsMutex());
+    if (const auto it = WsaAsyncHubs().find(&ks); it != WsaAsyncHubs().end()) {
+      if (auto existing = it->second.lock(); existing != nullptr && existing->alive) {
+        return existing;
+      }
+    }
+    hub = std::make_shared<WsaAsyncHubState>(&ks);
+    WsaAsyncHubs()[&ks] = hub;
+  }
+  auto lifetime_obj = MakeObject<WsaAsyncLifetimeObject>(&ks, hub);
+  ks.object_table().RegisterGuestObject(wsa_async_hub_anchor_key, lifetime_obj.Get());
+  return hub;
+}
+
+[[nodiscard]] bool ReadAndValidateWsaBuffers(const memory::Memory& mem, std::uint32_t buffers_ptr,
+                                             std::uint32_t buffer_count, bool require_write,
+                                             std::vector<GuestBufferSegment>* out_segments,
+                                             std::size_t* out_total_bytes) {
+  if (out_segments == nullptr || out_total_bytes == nullptr || buffers_ptr == 0U ||
+      buffer_count == 0U || buffer_count > 64U) {
+    return false;
+  }
+  const std::size_t table_bytes = static_cast<std::size_t>(buffer_count) * sizeof(GuestWsaBuf);
+  if (!detail::IsGuestRangeAccessible(mem, buffers_ptr, table_bytes, /*require_write=*/false)) {
+    return false;
+  }
+  out_segments->clear();
+  out_segments->reserve(buffer_count);
+  std::size_t total = 0U;
+  for (std::uint32_t i = 0U; i < buffer_count; ++i) {
+    GuestWsaBuf wb{};
+    mem.CopyFromGuest(&wb, buffers_ptr + (i * static_cast<std::uint32_t>(sizeof(GuestWsaBuf))),
+                      sizeof(wb));
+    const std::uint32_t seg_len = wb.len.Value();
+    const std::uint32_t seg_ptr = wb.buf_ptr.Value();
+    if (seg_len > 0U) {
+      if (seg_ptr == 0U || !detail::IsGuestRangeAccessible(mem, seg_ptr, seg_len, require_write)) {
+        return false;
+      }
+    }
+    const std::size_t room = (total < max_guest_io_bytes) ? (max_guest_io_bytes - total) : 0U;
+    const auto clamped_len = static_cast<std::uint32_t>(std::min<std::size_t>(seg_len, room));
+    out_segments->push_back(GuestBufferSegment{.ptr = seg_ptr, .len = clamped_len});
+    total += clamped_len;
+  }
+  *out_total_bytes = total;
+  return true;
+}
+
 // ============================================================================
 // Winsock / BSD Socket Ordinals (0x0001..0x0020)
 // ============================================================================
@@ -229,6 +640,11 @@ void NetDll_socket_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 // Ordinal 0x0004 (4): NetDll_closesocket(caller, sock)
 void NetDll_closesocket_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t sock = ArgU32(ctx, 1U);
+  if (sock != net::invalid_socket) {
+    if (const auto hub = FindExistingWsaAsyncHub(ks); hub != nullptr) {
+      hub->CancelSocket(sock);
+    }
+  }
   if (net::INetworkSystem* net = ks.network_system(); net != nullptr) {
     const std::int32_t rc = net->CloseSocket(sock);
     SyncLastError(ks, net->GetLastError());
@@ -396,7 +812,22 @@ void NetDll_bind_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
       return;
     }
     const std::int32_t rc = net->Bind(sock, addr);
-    SyncLastError(ks, net->GetLastError());
+    const std::int32_t bind_err = net->GetLastError();
+    if (rc == 0) {
+      std::int32_t sock_type = 0;
+      std::uint32_t opt_len = sizeof(sock_type);
+      std::span<std::uint8_t> opt_span(reinterpret_cast<std::uint8_t*>(&sock_type),
+                                       sizeof(sock_type));
+      if (net->GetSockOpt(sock, net::sol_socket, net::so_type, opt_span, &opt_len) == 0 &&
+          sock_type == net::sock_dgram) {
+        net::SocketAddress bound_addr{};
+        if (net->GetSockName(sock, &bound_addr) == 0 && bound_addr.port != 0U) {
+          (void)net->PublishSystemLinkService({}, ks.title_id(), bound_addr.port);
+        }
+      }
+      net->SetLastError(bind_err);
+    }
+    SyncLastError(ks, bind_err);
     ReturnS32(ctx, rc);
     return;
   }
@@ -521,6 +952,128 @@ void NetDll_select_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   ReturnU32(ctx, 0U);
 }
 
+// Ordinal 0x0010 (16): NetDll_WSAEventSelect(caller, s, hEventObject, lNetworkEvents)
+void NetDll_WSAEventSelect_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t sock = ArgU32(ctx, 1U);
+  const std::uint32_t event_handle = ArgU32(ctx, 2U);
+  const std::uint32_t network_events = ArgU32(ctx, 3U);
+
+  net::INetworkSystem* net = ks.network_system();
+  if (net == nullptr || sock == net::invalid_socket) {
+    SyncLastError(ks, net::wsa_enotsock);
+    ReturnS32(ctx, net::socket_error);
+    return;
+  }
+
+  std::int32_t sock_type = 0;
+  std::uint32_t opt_len = sizeof(sock_type);
+  std::span<std::uint8_t> opt_span(reinterpret_cast<std::uint8_t*>(&sock_type), sizeof(sock_type));
+  if (net->GetSockOpt(sock, net::sol_socket, net::so_type, opt_span, &opt_len) != 0) {
+    SyncLastError(ks, net->GetLastError());
+    ReturnS32(ctx, net::socket_error);
+    return;
+  }
+
+  ObjectRef<XEvent> ev;
+  if (network_events != 0U) {
+    ev = ks.object_table().LookupObject<XEvent>(event_handle);
+    if (!ev) {
+      SyncLastError(ks, net::wsa_einval);
+      ReturnS32(ctx, net::socket_error);
+      return;
+    }
+    std::uint32_t nb = 1U;
+    (void)net->IoctlSocket(sock, net::fionbio, &nb);
+  }
+
+  const auto hub = GetOrCreateWsaAsyncHub(ks);
+  {
+    std::scoped_lock lock(hub->mutex);
+    SocketAsyncEntry& entry = hub->sockets[sock];
+    entry.select_event = std::move(ev);
+    entry.select_mask = network_events;
+  }
+  hub->RefreshCallbackRegistration(sock);
+  SyncLastError(ks, 0);
+  ReturnS32(ctx, 0);
+}
+
+// Ordinal 0x0011 (17): NetDll_WSAGetOverlappedResult(caller, s, lpOverlapped, lpcbTransfer, fWait,
+//                                                    lpdwFlags)
+void NetDll_WSAGetOverlappedResult_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t sock = ArgU32(ctx, 1U);
+  const std::uint32_t overlapped_ptr = ArgGuestAddr(ctx, 2U);
+  const std::uint32_t cb_transfer_ptr = ArgGuestAddr(ctx, 3U);
+  const std::uint32_t f_wait = ArgU32(ctx, 4U);
+  const std::uint32_t flags_ptr = ArgGuestAddr(ctx, 5U);
+
+  if (sock == net::invalid_socket) {
+    SyncLastError(ks, net::wsa_enotsock);
+    ReturnBool(ctx, false);
+    return;
+  }
+  if (ks.memory() == nullptr || !ks.memory()->IsInitialized() || overlapped_ptr == 0U ||
+      cb_transfer_ptr == 0U ||
+      !detail::IsGuestRangeAccessible(*ks.memory(), overlapped_ptr, sizeof(GuestWsaOverlapped),
+                                      /*require_write=*/false) ||
+      !detail::IsGuestRangeAccessible(*ks.memory(), cb_transfer_ptr, sizeof(std::uint32_t),
+                                      /*require_write=*/true) ||
+      (flags_ptr != 0U &&
+       !detail::IsGuestRangeAccessible(*ks.memory(), flags_ptr, sizeof(std::uint32_t),
+                                       /*require_write=*/true))) {
+    SyncLastError(ks, net::wsa_efault);
+    ReturnBool(ctx, false);
+    return;
+  }
+
+  memory::Memory& mem = *ks.memory();
+  const auto hub = GetOrCreateWsaAsyncHub(ks);
+  GuestWsaOverlapped ov{};
+  mem.CopyFromGuest(&ov, overlapped_ptr, sizeof(ov));
+
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
+  while (ov.internal.Value() == static_cast<std::uint32_t>(net::wsa_io_pending)) {
+    hub->OnSocketEvent(sock, net::fd_read_event | net::fd_write_event | net::fd_connect_event |
+                                 net::fd_close_event);
+    mem.CopyFromGuest(&ov, overlapped_ptr, sizeof(ov));
+    if (ov.internal.Value() != static_cast<std::uint32_t>(net::wsa_io_pending)) {
+      break;
+    }
+    if (f_wait == 0U) {
+      SyncLastError(ks, net::wsa_io_incomplete);
+      ReturnBool(ctx, false);
+      return;
+    }
+    if (!ks.IsInitialized() || ks.IsShuttingDown() ||
+        std::chrono::steady_clock::now() >= deadline) {
+      SyncLastError(ks, net::wsa_io_incomplete);
+      ReturnBool(ctx, false);
+      return;
+    }
+    const std::uint32_t ev_handle = ov.h_event.Value() & ~1U;
+    if (ObjectRef<XEvent> ev = ks.object_table().LookupObject<XEvent>(ev_handle); ev) {
+      (void)ev->Wait(50ULL * 1'000'000ULL);
+    } else {
+      std::unique_lock lock(hub->mutex);
+      (void)hub->cv.wait_for(lock, std::chrono::milliseconds(25));
+    }
+    mem.CopyFromGuest(&ov, overlapped_ptr, sizeof(ov));
+  }
+
+  const std::uint32_t status = ov.internal.Value();
+  if (status != 0U) {
+    SyncLastError(ks, static_cast<std::int32_t>(status));
+    ReturnBool(ctx, false);
+    return;
+  }
+  mem.Write<std::uint32_t>(cb_transfer_ptr, ov.internal_high.Value());
+  if (flags_ptr != 0U) {
+    mem.Write<std::uint32_t>(flags_ptr, ov.offset.Value());
+  }
+  SyncLastError(ks, 0);
+  ReturnBool(ctx, true);
+}
+
 // Ordinal 0x0012 (18): NetDll_recv(caller, sock, buf, len, flags)
 void NetDll_recv_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t sock = ArgU32(ctx, 1U);
@@ -586,6 +1139,142 @@ void NetDll_recvfrom_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   ReturnS32(ctx, net::socket_error);
 }
 
+// Ordinal 0x0015 (21): NetDll_WSARecvFrom(caller, s, lpBuffers, dwBufferCount,
+//                                         lpNumberOfBytesRecvd, lpFlags, lpFrom, lpFromlen,
+//                                         lpOverlapped, lpCompletionRoutine)
+void NetDll_WSARecvFrom_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t sock = ArgU32(ctx, 1U);
+  const std::uint32_t buffers_ptr = ArgGuestAddr(ctx, 2U);
+  const std::uint32_t buffer_count = ArgU32(ctx, 3U);
+  const std::uint32_t bytes_recvd_ptr = ArgGuestAddr(ctx, 4U);
+  const std::uint32_t flags_ptr = ArgGuestAddr(ctx, 5U);
+  const std::uint32_t from_ptr = ArgGuestAddr(ctx, 6U);
+  const std::uint32_t fromlen_ptr = ArgGuestAddr(ctx, 7U);
+  const std::uint32_t overlapped_ptr =
+      (ks.memory() != nullptr) ? ArgU32(*ks.memory(), ctx, 8U) : ArgU32(ctx, 8U);
+  const std::uint32_t completion_routine_ptr =
+      (ks.memory() != nullptr) ? ArgU32(*ks.memory(), ctx, 9U) : ArgU32(ctx, 9U);
+  (void)completion_routine_ptr;
+
+  net::INetworkSystem* net = ks.network_system();
+  if (net == nullptr || ks.memory() == nullptr || !ks.memory()->IsInitialized()) {
+    SyncLastError(ks, net::wsa_enetdown);
+    ReturnS32(ctx, net::socket_error);
+    return;
+  }
+  memory::Memory& mem = *ks.memory();
+
+  std::vector<GuestBufferSegment> segments;
+  std::size_t total_capacity = 0U;
+  if (!ReadAndValidateWsaBuffers(mem, buffers_ptr, buffer_count, /*require_write=*/true, &segments,
+                                 &total_capacity) ||
+      (bytes_recvd_ptr != 0U &&
+       !detail::IsGuestRangeAccessible(mem, bytes_recvd_ptr, sizeof(std::uint32_t), true)) ||
+      (flags_ptr != 0U &&
+       !detail::IsGuestRangeAccessible(mem, flags_ptr, sizeof(std::uint32_t), true)) ||
+      (from_ptr != 0U &&
+       !detail::IsGuestRangeAccessible(mem, from_ptr, sizeof(GuestSockAddrIn), true)) ||
+      (fromlen_ptr != 0U &&
+       !detail::IsGuestRangeAccessible(mem, fromlen_ptr, sizeof(std::uint32_t), true)) ||
+      (overlapped_ptr != 0U &&
+       !detail::IsGuestRangeAccessible(mem, overlapped_ptr, sizeof(GuestWsaOverlapped), true))) {
+    SyncLastError(ks, net::wsa_efault);
+    ReturnS32(ctx, net::socket_error);
+    return;
+  }
+
+  std::int32_t sock_type = 0;
+  std::uint32_t opt_len = sizeof(sock_type);
+  std::span<std::uint8_t> opt_span(reinterpret_cast<std::uint8_t*>(&sock_type), sizeof(sock_type));
+  if (net->GetSockOpt(sock, net::sol_socket, net::so_type, opt_span, &opt_len) != 0) {
+    SyncLastError(ks, net->GetLastError());
+    ReturnS32(ctx, net::socket_error);
+    return;
+  }
+
+  const std::int32_t flags =
+      (flags_ptr != 0U) ? static_cast<std::int32_t>(mem.Read<std::uint32_t>(flags_ptr)) : 0;
+
+  bool can_recv_now = true;
+  if (overlapped_ptr != 0U) {
+    net::SelectFdSet rset{.sockets = {sock}};
+    can_recv_now = (net->Select(&rset, nullptr, nullptr, 0) > 0);
+  }
+
+  if (can_recv_now) {
+    std::vector<std::uint8_t> rx_buf(total_capacity);
+    net::SocketAddress from_addr{};
+    const std::int32_t rc =
+        (sock_type == net::sock_stream && from_ptr == 0U)
+            ? net->Recv(sock, rx_buf, flags)
+            : net->RecvFrom(sock, rx_buf, flags, (from_ptr != 0U) ? &from_addr : nullptr);
+    if (rc >= 0) {
+      if (rc > 0) {
+        WsaAsyncHubState::ScatterToGuestBuffers(
+            mem, segments,
+            std::span<const std::uint8_t>(rx_buf.data(), static_cast<std::size_t>(rc)));
+      }
+      if (from_ptr != 0U) {
+        WriteGuestSockAddr(mem, from_ptr, fromlen_ptr, from_addr);
+      }
+      if (bytes_recvd_ptr != 0U) {
+        mem.Write<std::uint32_t>(bytes_recvd_ptr, static_cast<std::uint32_t>(rc));
+      }
+      if (flags_ptr != 0U) {
+        mem.Write<std::uint32_t>(flags_ptr, 0U);
+      }
+      if (overlapped_ptr != 0U) {
+        GuestWsaOverlapped ov{};
+        mem.CopyFromGuest(&ov, overlapped_ptr, sizeof(ov));
+        const std::uint32_t ev_handle = ov.h_event.Value() & ~1U;
+        WsaAsyncHubState::WriteOverlappedCompletion(mem, overlapped_ptr, 0U,
+                                                    static_cast<std::uint32_t>(rc));
+        if (ObjectRef<XEvent> ev = ks.object_table().LookupObject<XEvent>(ev_handle); ev) {
+          (void)ev->Set();
+        }
+      }
+      SyncLastError(ks, 0);
+      ReturnS32(ctx, 0);
+      return;
+    }
+
+    const std::int32_t err = net->GetLastError();
+    if (overlapped_ptr == 0U || err != net::wsa_ewouldblock) {
+      SyncLastError(ks, err);
+      ReturnS32(ctx, net::socket_error);
+      return;
+    }
+  }
+
+  // Defer overlapped receive onto WsaAsyncHubState and signal WSA_IO_PENDING immediately.
+  GuestWsaOverlapped ov{};
+  mem.CopyFromGuest(&ov, overlapped_ptr, sizeof(ov));
+  const std::uint32_t ev_handle = ov.h_event.Value() & ~1U;
+  ObjectRef<XEvent> ev = ks.object_table().LookupObject<XEvent>(ev_handle);
+  if (ev) {
+    (void)ev->Reset();
+  }
+  WsaAsyncHubState::WriteOverlappedCompletion(mem, overlapped_ptr,
+                                              static_cast<std::uint32_t>(net::wsa_io_pending), 0U);
+
+  const auto hub = GetOrCreateWsaAsyncHub(ks);
+  {
+    std::scoped_lock lock(hub->mutex);
+    hub->sockets[sock].pending_recvs.push_back(PendingOverlappedRecvOp{
+        .segments = std::move(segments),
+        .total_capacity = total_capacity,
+        .flags = flags,
+        .from_ptr = from_ptr,
+        .fromlen_ptr = fromlen_ptr,
+        .overlapped_ptr = overlapped_ptr,
+        .event = std::move(ev),
+    });
+  }
+  hub->RefreshCallbackRegistration(sock);
+  SyncLastError(ks, net::wsa_io_pending);
+  ReturnS32(ctx, net::socket_error);
+}
+
 // Ordinal 0x0016 (22): NetDll_send(caller, sock, buf, len, flags)
 void NetDll_send_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t sock = ArgU32(ctx, 1U);
@@ -647,6 +1336,119 @@ void NetDll_sendto_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     return;
   }
   SyncLastError(ks, net::wsa_enotconn);
+  ReturnS32(ctx, net::socket_error);
+}
+
+// Ordinal 0x0019 (25): NetDll_WSASendTo(caller, s, lpBuffers, dwBufferCount,
+//                                       lpNumberOfBytesSent, dwFlags, lpTo, iToLen,
+//                                       lpOverlapped, lpCompletionRoutine)
+void NetDll_WSASendTo_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t sock = ArgU32(ctx, 1U);
+  const std::uint32_t buffers_ptr = ArgGuestAddr(ctx, 2U);
+  const std::uint32_t buffer_count = ArgU32(ctx, 3U);
+  const std::uint32_t bytes_sent_ptr = ArgGuestAddr(ctx, 4U);
+  const std::int32_t flags = ArgS32(ctx, 5U);
+  const std::uint32_t to_ptr = ArgGuestAddr(ctx, 6U);
+  const std::int32_t to_len = ArgS32(ctx, 7U);
+  const std::uint32_t overlapped_ptr =
+      (ks.memory() != nullptr) ? ArgU32(*ks.memory(), ctx, 8U) : ArgU32(ctx, 8U);
+  const std::uint32_t completion_routine_ptr =
+      (ks.memory() != nullptr) ? ArgU32(*ks.memory(), ctx, 9U) : ArgU32(ctx, 9U);
+  (void)completion_routine_ptr;
+
+  net::INetworkSystem* net = ks.network_system();
+  if (net == nullptr || ks.memory() == nullptr || !ks.memory()->IsInitialized()) {
+    SyncLastError(ks, net::wsa_enetdown);
+    ReturnS32(ctx, net::socket_error);
+    return;
+  }
+  memory::Memory& mem = *ks.memory();
+
+  std::vector<GuestBufferSegment> segments;
+  std::size_t total_bytes = 0U;
+  if (!ReadAndValidateWsaBuffers(mem, buffers_ptr, buffer_count, /*require_write=*/false, &segments,
+                                 &total_bytes) ||
+      (bytes_sent_ptr != 0U &&
+       !detail::IsGuestRangeAccessible(mem, bytes_sent_ptr, sizeof(std::uint32_t), true)) ||
+      (overlapped_ptr != 0U &&
+       !detail::IsGuestRangeAccessible(mem, overlapped_ptr, sizeof(GuestWsaOverlapped), true))) {
+    SyncLastError(ks, net::wsa_efault);
+    ReturnS32(ctx, net::socket_error);
+    return;
+  }
+
+  net::SocketAddress to_addr{};
+  const bool has_to = (to_ptr != 0U);
+  if (has_to && (!detail::IsGuestRangeAccessible(mem, to_ptr, sizeof(GuestSockAddrIn), false) ||
+                 !ReadGuestSockAddr(mem, to_ptr, to_len, &to_addr))) {
+    SyncLastError(ks, net::wsa_efault);
+    ReturnS32(ctx, net::socket_error);
+    return;
+  }
+
+  std::vector<std::uint8_t> payload;
+  payload.reserve(total_bytes);
+  for (const GuestBufferSegment& seg : segments) {
+    if (seg.len == 0U || seg.ptr == 0U) {
+      continue;
+    }
+    const std::size_t off = payload.size();
+    payload.resize(off + seg.len);
+    mem.CopyFromGuest(payload.data() + off, seg.ptr, seg.len);
+  }
+
+  const std::int32_t rc =
+      has_to ? net->SendTo(sock, payload, flags, to_addr) : net->Send(sock, payload, flags);
+  if (rc >= 0) {
+    if (bytes_sent_ptr != 0U) {
+      mem.Write<std::uint32_t>(bytes_sent_ptr, static_cast<std::uint32_t>(rc));
+    }
+    if (overlapped_ptr != 0U) {
+      GuestWsaOverlapped ov{};
+      mem.CopyFromGuest(&ov, overlapped_ptr, sizeof(ov));
+      const std::uint32_t ev_handle = ov.h_event.Value() & ~1U;
+      WsaAsyncHubState::WriteOverlappedCompletion(mem, overlapped_ptr, 0U,
+                                                  static_cast<std::uint32_t>(rc));
+      if (ObjectRef<XEvent> ev = ks.object_table().LookupObject<XEvent>(ev_handle); ev) {
+        (void)ev->Set();
+      }
+    }
+    SyncLastError(ks, 0);
+    ReturnS32(ctx, 0);
+    return;
+  }
+
+  const std::int32_t err = net->GetLastError();
+  if (overlapped_ptr != 0U && err == net::wsa_ewouldblock) {
+    GuestWsaOverlapped ov{};
+    mem.CopyFromGuest(&ov, overlapped_ptr, sizeof(ov));
+    const std::uint32_t ev_handle = ov.h_event.Value() & ~1U;
+    ObjectRef<XEvent> ev = ks.object_table().LookupObject<XEvent>(ev_handle);
+    if (ev) {
+      (void)ev->Reset();
+    }
+    WsaAsyncHubState::WriteOverlappedCompletion(
+        mem, overlapped_ptr, static_cast<std::uint32_t>(net::wsa_io_pending), 0U);
+
+    const auto hub = GetOrCreateWsaAsyncHub(ks);
+    {
+      std::scoped_lock lock(hub->mutex);
+      hub->sockets[sock].pending_sends.push_back(PendingOverlappedSendOp{
+          .payload = std::move(payload),
+          .flags = flags,
+          .has_to = has_to,
+          .to_addr = to_addr,
+          .overlapped_ptr = overlapped_ptr,
+          .event = std::move(ev),
+      });
+    }
+    hub->RefreshCallbackRegistration(sock);
+    SyncLastError(ks, net::wsa_io_pending);
+    ReturnS32(ctx, net::socket_error);
+    return;
+  }
+
+  SyncLastError(ks, err);
   ReturnS32(ctx, net::socket_error);
 }
 
@@ -998,7 +1800,12 @@ void NetDll_XNetQosListen_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
       ks.memory()->CopyFromGuest(qos_data.data(), data_ptr, clamped);
     }
     const std::uint32_t rc = net->QosListen(kid, qos_data, bits_per_sec, flags);
-    SyncLastError(ks, net->GetLastError());
+    const std::int32_t qos_err = net->GetLastError();
+    if (rc == 0U) {
+      (void)net->PublishSystemLinkService({}, ks.title_id(), 0U);
+      net->SetLastError(qos_err);
+    }
+    SyncLastError(ks, qos_err);
     ReturnU32(ctx, rc);
     return;
   }
@@ -1187,10 +1994,16 @@ std::size_t RegisterXamNetExports(KernelState& ks) {
   detail::RegisterHleOrdinal(ks, lib, 0x000DU, "NetDll_listen", &NetDll_listen_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x000EU, "NetDll_accept", &NetDll_accept_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x000FU, "NetDll_select", &NetDll_select_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x0010U, "NetDll_WSAEventSelect",
+                             &NetDll_WSAEventSelect_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x0011U, "NetDll_WSAGetOverlappedResult",
+                             &NetDll_WSAGetOverlappedResult_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x0012U, "NetDll_recv", &NetDll_recv_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x0014U, "NetDll_recvfrom", &NetDll_recvfrom_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x0015U, "NetDll_WSARecvFrom", &NetDll_WSARecvFrom_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x0016U, "NetDll_send", &NetDll_send_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x0018U, "NetDll_sendto", &NetDll_sendto_Shim);
+  detail::RegisterHleOrdinal(ks, lib, 0x0019U, "NetDll_WSASendTo", &NetDll_WSASendTo_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x001AU, "NetDll_inet_addr", &NetDll_inet_addr_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x001BU, "NetDll_WSAGetLastError",
                              &NetDll_WSAGetLastError_Shim);
@@ -1227,7 +2040,26 @@ std::size_t RegisterXamNetExports(KernelState& ks) {
                              &NetDll_XNetGetEthernetLinkStatus_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x00C9U, "NetDll_XHttpStartup", &NetDll_XHttpStartup_Shim);
   detail::RegisterHleOrdinal(ks, lib, 0x00CAU, "NetDll_XHttpShutdown", &NetDll_XHttpShutdown_Shim);
-  return 42U;
+  return 46U;
 }
+
+namespace detail {
+
+void ShutdownXamNet(KernelState& ks) {
+  std::shared_ptr<WsaAsyncHubState> hub;
+  {
+    std::scoped_lock lock(WsaAsyncHubsMutex());
+    if (const auto it = WsaAsyncHubs().find(&ks); it != WsaAsyncHubs().end()) {
+      hub = it->second.lock();
+      WsaAsyncHubs().erase(it);
+    }
+  }
+  ks.object_table().UnregisterGuestObject(wsa_async_hub_anchor_key);
+  if (hub != nullptr) {
+    hub->Shutdown();
+  }
+}
+
+}  // namespace detail
 
 }  // namespace xello::kernel::xam

@@ -4,7 +4,15 @@
 #include "xello/net/network_system.h"
 
 #include "xello/base/cvar.h"
+#include "xello/base/endian.h"
+#include "xello/cpu/ppc/ppc_context.h"
+#include "xello/kernel/export_resolver.h"
+#include "xello/kernel/hle_abi.h"
 #include "xello/kernel/kernel_state.h"
+#include "xello/kernel/xam.h"
+#include "xello/kernel/xboxkrnl.h"
+#include "xello/kernel/xevent.h"
+#include "xello/memory/memory.h"
 #include "xello/net/mac_network_system.h"
 #include "xello/runtime/emulator.h"
 
@@ -17,6 +25,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <net/if.h>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -30,14 +39,12 @@ struct NetCVarGuard {
   ~NetCVarGuard() {
     try {
       auto& reg = xello::base::CVarRegistry::Instance();
-      (void)reg.Set<std::string>("net.mode", std::string("offline"),
-                                 xello::base::CVarSource::kRuntimeOverride);
-      (void)reg.Set<std::int64_t>("net.system_link_port",
-                                  static_cast<std::int64_t>(default_system_link_port),
-                                  xello::base::CVarSource::kRuntimeOverride);
-      (void)reg.Set<bool>("net.bonjour_enabled", true, xello::base::CVarSource::kRuntimeOverride);
-      (void)reg.Set<std::string>("net.rest_endpoint", std::string(""),
-                                 xello::base::CVarSource::kRuntimeOverride);
+      reg.Register<std::string>("net", "mode", std::string("offline")).ResetToDefault();
+      reg.Register<std::int64_t>("net", "system_link_port",
+                                 static_cast<std::int64_t>(default_system_link_port))
+          .ResetToDefault();
+      reg.Register<bool>("net", "bonjour_enabled", true).ResetToDefault();
+      reg.Register<std::string>("net", "rest_endpoint", std::string("")).ResetToDefault();
     } catch (...) {
       (void)std::fputs("NetCVarGuard suppressed unexpected exception\n", stderr);
     }
@@ -736,4 +743,859 @@ TEST_CASE("S6-NET-01: Emulator::Initialize wires live net.* CVars into MacNetwor
   CHECK(emu.network_system()->IsRestConfigured());
   CHECK(emu.network_system()->RestEndpoint() == "https://match.example.invalid/v1");
   emu.Shutdown();
+}
+
+TEST_CASE(
+    "Sprint 8 S7-NET-01 & S7-NET-03: NIC/Bonjour IPv4 validation, auto-Bonjour publish, "
+    "directed subnet broadcast, and live Emulator net.mode swap",
+    "[net][macos][sprint8]") {
+  NetCVarGuard guard;
+  RegisterNetworkCVars();
+
+  // 1. NIC & Bonjour TXT IPv4 validation filters VPN/AWDL/LLW/VM/bridge/loopback cleanly.
+  constexpr unsigned int k_up_bcast = IFF_UP | IFF_RUNNING | IFF_BROADCAST;
+  constexpr std::uint32_t k_lan_ip = 0xC0A8012AU;  // 192.168.1.42
+  CHECK(ShouldAcceptLanInterfaceForSystemLink("en0", k_up_bcast, k_lan_ip));
+  CHECK(ShouldAcceptLanInterfaceForSystemLink("en5", IFF_UP | IFF_RUNNING, k_lan_ip));
+  CHECK_FALSE(ShouldAcceptLanInterfaceForSystemLink("en0", IFF_UP | IFF_BROADCAST, k_lan_ip));
+  CHECK_FALSE(ShouldAcceptLanInterfaceForSystemLink("lo0", IFF_UP | IFF_RUNNING | IFF_LOOPBACK,
+                                                    inaddr_loopback));
+  CHECK_FALSE(ShouldAcceptLanInterfaceForSystemLink("en0", IFF_UP | IFF_RUNNING | IFF_POINTOPOINT,
+                                                    k_lan_ip));
+  CHECK_FALSE(ShouldAcceptLanInterfaceForSystemLink("utun0", k_up_bcast, k_lan_ip));
+  CHECK_FALSE(ShouldAcceptLanInterfaceForSystemLink("ipsec0", k_up_bcast, k_lan_ip));
+  CHECK_FALSE(ShouldAcceptLanInterfaceForSystemLink("ppp0", k_up_bcast, k_lan_ip));
+  CHECK_FALSE(ShouldAcceptLanInterfaceForSystemLink("awdl0", k_up_bcast, k_lan_ip));
+  CHECK_FALSE(ShouldAcceptLanInterfaceForSystemLink("llw0", k_up_bcast, k_lan_ip));
+  CHECK_FALSE(ShouldAcceptLanInterfaceForSystemLink("vmnet1", k_up_bcast, k_lan_ip));
+  CHECK_FALSE(ShouldAcceptLanInterfaceForSystemLink("vmenet0", k_up_bcast, k_lan_ip));
+  CHECK_FALSE(ShouldAcceptLanInterfaceForSystemLink("bridge0", k_up_bcast, k_lan_ip));
+  CHECK_FALSE(ShouldAcceptLanInterfaceForSystemLink("anpi0", k_up_bcast, k_lan_ip));
+  CHECK_FALSE(ShouldAcceptLanInterfaceForSystemLink("", k_up_bcast, k_lan_ip));
+
+  CHECK(IsValidBonjourLanIpv4(k_lan_ip));
+  CHECK(IsValidBonjourLanIpv4(0x0A000005U));  // 10.0.0.5
+  CHECK_FALSE(IsValidBonjourLanIpv4(inaddr_any));
+  CHECK_FALSE(IsValidBonjourLanIpv4(inaddr_broadcast));
+  CHECK_FALSE(IsValidBonjourLanIpv4(inaddr_loopback));
+  CHECK_FALSE(IsValidBonjourLanIpv4(0x7F010203U));  // 127.1.2.3
+
+  // 2. Auto-Bonjour advertising in MacNetworkSystem::Initialize + discovery_port binding.
+  {
+    MacNetworkConfig auto_bj_cfg{};
+    auto_bj_cfg.apply_cvar_overrides = false;
+    auto_bj_cfg.mode = NetworkMode::kSystemLink;
+    auto_bj_cfg.bonjour_enabled = true;
+    auto_bj_cfg.enable_host_sockets = true;
+    auto_bj_cfg.system_link_port = 0U;
+    MacNetworkSystem auto_bj(auto_bj_cfg);
+    REQUIRE(auto_bj.Initialize());
+    CHECK(auto_bj.is_bonjour_active());
+    CHECK(auto_bj.discovery_port() != 0U);
+    auto_bj.Shutdown();
+  }
+
+  // 3. Emulator::SyncRuntimeCVarsToSubsystems dynamically activates MacNetworkSystem when net.mode
+  //    changes from "offline" -> "system_link" post-Initialize (e.g. via TitleProfile).
+  {
+    auto& reg = xello::base::CVarRegistry::Instance();
+    reg.Register<std::string>("net", "mode", std::string("offline")).ResetToDefault();
+    REQUIRE(reg.Set<std::string>("net.mode", std::string("offline"),
+                                 xello::base::CVarSource::kGlobalToml));
+    REQUIRE(reg.Set<bool>("net.bonjour_enabled", false, xello::base::CVarSource::kRuntimeOverride));
+
+    xello::runtime::Emulator emu;
+    xello::runtime::EmulatorConfig cfg{};
+    cfg.enable_aot_cache = false;
+    cfg.enable_vblank_thread = false;
+    cfg.enable_audio_pump = false;
+    cfg.network_backend = xello::runtime::NetworkBackendKind::kNull;
+    REQUIRE(emu.Initialize(cfg));
+    CHECK(emu.network_system()->BackendName() == "null");
+
+    REQUIRE(reg.Set<std::string>("net.mode", std::string("system_link"),
+                                 xello::base::CVarSource::kProfileToml));
+    emu.SyncRuntimeCVarsToSubsystems();
+    REQUIRE(emu.network_system() != nullptr);
+    CHECK(emu.network_system()->BackendName() == "macos");
+    CHECK(emu.network_system()->mode() == NetworkMode::kSystemLink);
+    CHECK(emu.kernel_state()->network_system() == emu.network_system());
+
+    REQUIRE(reg.Set<std::string>("net.mode", std::string("offline"),
+                                 xello::base::CVarSource::kRuntimeOverride));
+    emu.SyncRuntimeCVarsToSubsystems();
+    CHECK(emu.network_system()->BackendName() == "null");
+    emu.Shutdown();
+  }
+
+  // 4. Directed subnet broadcast (ifa_dstaddr) delivers 255.255.255.255 BEFORE Bonjour peer
+  //    discovery populates bonjour_peers, and unbound SendTo auto-binds an ephemeral port!
+  {
+    constexpr std::uint32_t k_vip_a = 0x0A240051U;
+    constexpr std::uint32_t k_vip_b = 0x0A240052U;
+    MacNetworkConfig cfg_a{};
+    cfg_a.apply_cvar_overrides = false;
+    cfg_a.mode = NetworkMode::kSystemLink;
+    cfg_a.bonjour_enabled = false;
+    cfg_a.enable_host_sockets = true;
+    cfg_a.system_link_port = 0U;
+    cfg_a.local_virtual_ipv4 = k_vip_a;
+    cfg_a.host_lan_ipv4 = inaddr_loopback;
+    cfg_a.host_subnet_broadcast_ipv4 = inaddr_loopback;
+
+    MacNetworkConfig cfg_b = cfg_a;
+    cfg_b.local_virtual_ipv4 = k_vip_b;
+
+    MacNetworkSystem peer_a(cfg_a);
+    MacNetworkSystem peer_b(cfg_b);
+    REQUIRE(peer_a.Initialize());
+    REQUIRE(peer_b.Initialize());
+    CHECK(peer_a.DiscoverSystemLinkPeers().empty());
+
+    const std::uint32_t sock_a = peer_a.Socket(af_inet, sock_dgram, ipproto_udp);
+    const std::uint32_t sock_b = peer_b.Socket(af_inet, sock_dgram, ipproto_udp);
+    REQUIRE(sock_a != invalid_socket);
+    REQUIRE(sock_b != invalid_socket);
+
+    const std::array<std::uint8_t, 4> one_le = {1U, 0U, 0U, 0U};
+    REQUIRE(peer_a.SetSockOpt(sock_a, sol_socket, so_broadcast, one_le) == 0);
+    REQUIRE(peer_b.Bind(sock_b, SocketAddress{
+                                    .family = static_cast<std::uint16_t>(af_inet),
+                                    .port = 0U,
+                                    .ipv4 = inaddr_any,
+                                }) == 0);
+    SocketAddress bound_b{};
+    REQUIRE(peer_b.GetSockName(sock_b, &bound_b) == 0);
+    REQUIRE(bound_b.port != 0U);
+
+    // Note: sock_a is deliberately UNBOUND before SendTo!
+    const std::string msg = "SUBNET_DIRECTED_BCAST_NO_BONJOUR";
+    const std::int32_t sent =
+        peer_a.SendTo(sock_a,
+                      std::span<const std::uint8_t>(
+                          reinterpret_cast<const std::uint8_t*>(msg.data()), msg.size()),
+                      0,
+                      SocketAddress{
+                          .family = static_cast<std::uint16_t>(af_inet),
+                          .port = bound_b.port,
+                          .ipv4 = inaddr_broadcast,
+                      });
+    if (sent < 0 && peer_a.GetLastError() == wsa_eacces) {
+      const char* req = std::getenv("XELLO_REQUIRE_HOST_NET");
+      if (req != nullptr && std::string_view(req) == "1") {
+        FAIL("XELLO_REQUIRE_HOST_NET=1 set, but POSIX subnet broadcast returned EPERM.");
+      }
+      peer_a.Shutdown();
+      peer_b.Shutdown();
+      return;
+    }
+    REQUIRE(sent == static_cast<std::int32_t>(msg.size()));
+
+    SocketAddress ephemeral_a{};
+    REQUIRE(peer_a.GetSockName(sock_a, &ephemeral_a) == 0);
+    CHECK(ephemeral_a.port != 0U);
+
+    std::array<std::uint8_t, 64> rx_buf{};
+    SocketAddress rx_from{};
+    const std::int32_t rx_n = peer_b.RecvFrom(sock_b, rx_buf, 0, &rx_from);
+    REQUIRE(rx_n == static_cast<std::int32_t>(msg.size()));
+    CHECK(std::string_view(reinterpret_cast<const char*>(rx_buf.data()),
+                           static_cast<std::size_t>(rx_n)) == msg);
+    CHECK(rx_from.port == ephemeral_a.port);
+
+    peer_a.Shutdown();
+    peer_b.Shutdown();
+  }
+}
+
+TEST_CASE(
+    "Sprint 8 S7-NET-02 & S7-NET-03: Real POSIX SOCK_STREAM TCP, cross-host UDP QosLookup, "
+    "io_queue CloseSocket safety, inaddr_table sender priority, and XAM overlapped WSA*",
+    "[net][macos][xam][sprint8]") {
+  constexpr std::uint32_t k_vip_a = 0x0A240061U;
+  constexpr std::uint32_t k_vip_b = 0x0A240062U;
+
+  MacNetworkConfig cfg_a{};
+  cfg_a.apply_cvar_overrides = false;
+  cfg_a.mode = NetworkMode::kSystemLink;
+  cfg_a.bonjour_enabled = false;
+  cfg_a.enable_host_sockets = true;
+  cfg_a.system_link_port = 0U;
+  cfg_a.local_virtual_ipv4 = k_vip_a;
+  cfg_a.host_lan_ipv4 = inaddr_loopback;
+  cfg_a.mac_address = {0x00U, 0x50U, 0xF2U, 0x61U, 0x01U, 0x01U};
+
+  MacNetworkConfig cfg_b = cfg_a;
+  cfg_b.local_virtual_ipv4 = k_vip_b;
+  cfg_b.mac_address = {0x00U, 0x50U, 0xF2U, 0x62U, 0x02U, 0x02U};
+
+  MacNetworkSystem peer_a(cfg_a);
+  MacNetworkSystem peer_b(cfg_b);
+  REQUIRE(peer_a.Initialize());
+  REQUIRE(peer_b.Initialize());
+
+  XnAddr xn_a{};
+  XnAddr xn_b{};
+  (void)peer_a.GetTitleXnAddr(&xn_a);
+  (void)peer_b.GetTitleXnAddr(&xn_b);
+
+  // Probe host socket permission first (sandboxed ctest skips cleanly unless
+  // XELLO_REQUIRE_HOST_NET=1).
+  {
+    const std::uint32_t probe_s = peer_a.Socket(af_inet, sock_dgram, ipproto_udp);
+    REQUIRE(probe_s != invalid_socket);
+    const std::array<std::uint8_t, 1> b = {0x42U};
+    const std::int32_t rc = peer_a.SendTo(probe_s, b, 0,
+                                          SocketAddress{
+                                              .family = static_cast<std::uint16_t>(af_inet),
+                                              .port = peer_b.discovery_port(),
+                                              .ipv4 = inaddr_loopback,
+                                          });
+    const std::int32_t err = peer_a.GetLastError();
+    (void)peer_a.CloseSocket(probe_s);
+    if (rc < 0 && err == wsa_eacces) {
+      const char* req = std::getenv("XELLO_REQUIRE_HOST_NET");
+      if (req != nullptr && std::string_view(req) == "1") {
+        FAIL("XELLO_REQUIRE_HOST_NET=1 set, but POSIX socket send returned EPERM.");
+      }
+      peer_a.Shutdown();
+      peer_b.Shutdown();
+      return;
+    }
+  }
+
+  // 1. [S7-NET-03] Cross-host UDP QosLookup over discovery_port() returning live RTT + payload!
+  {
+    const XnKid kid = {0x10U, 0x20U, 0x30U, 0x40U, 0x50U, 0x60U, 0x70U, 0x80U};
+    const XnKey key{};
+    const std::string qos_payload = "S8_LIVE_UDP_QOS_PAYLOAD";
+    REQUIRE(peer_b.QosListen(
+                kid,
+                std::span<const std::uint8_t>(
+                    reinterpret_cast<const std::uint8_t*>(qos_payload.data()), qos_payload.size()),
+                384000U,
+                xnet_qos_listen_enable | xnet_qos_listen_set_data |
+                    xnet_qos_listen_set_bits_per_sec) == 0U);
+
+    peer_a.RegisterSystemLinkPeer(SystemLinkPeer{
+        .service_name = "PeerB-QoS",
+        .host_address = "127.0.0.1",
+        .port = peer_b.discovery_port(),
+        .qos_port = peer_b.discovery_port(),
+        .virtual_ipv4 = k_vip_b,
+        .xnaddr = xn_b,
+        .title_id = 0x4D530919U,
+        .is_local_loopback = false,
+    });
+
+    std::vector<QosProbeResult> qos_out;
+    const std::array<XnAddr, 1> addrs = {xn_b};
+    const std::array<XnKid, 1> kids = {kid};
+    const std::array<XnKey, 1> keys = {key};
+    REQUIRE(peer_a.QosLookup(addrs, kids, keys, 0U, &qos_out) == 0U);
+    REQUIRE(qos_out.size() == 1U);
+    CHECK(qos_out[0].probes_xmit >= 1U);
+    CHECK(qos_out[0].probes_recv >= 1U);
+    CHECK(qos_out[0].rtt_min_ms <= qos_out[0].rtt_med_ms);
+    constexpr std::uint32_t k_exp_flags = xnet_qos_flag_valid | xnet_qos_flag_available |
+                                          xnet_qos_flag_data_valid | xnet_xnqosinfo_data_received;
+    CHECK((static_cast<std::uint32_t>(qos_out[0].flags) & k_exp_flags) == k_exp_flags);
+    CHECK(qos_out[0].up_bits_per_sec == 384000U);
+    CHECK(std::string_view(reinterpret_cast<const char*>(qos_out[0].data.data()),
+                           qos_out[0].data.size()) == qos_payload);
+  }
+
+  // 2. [S7-NET-02] Real POSIX SOCK_STREAM TCP: blocking Accept/Recv <100ms wakeup, VIP mapping,
+  //    non-blocking Connect + Select, FIONREAD, and clean EOF!
+  {
+    const std::uint32_t listen_s = peer_b.Socket(af_inet, sock_stream, ipproto_tcp);
+    const std::uint32_t client_s = peer_a.Socket(af_inet, sock_stream, ipproto_tcp);
+    REQUIRE(listen_s != invalid_socket);
+    REQUIRE(client_s != invalid_socket);
+
+    REQUIRE(peer_b.Bind(listen_s, SocketAddress{
+                                      .family = static_cast<std::uint16_t>(af_inet),
+                                      .port = 0U,
+                                      .ipv4 = inaddr_any,
+                                  }) == 0);
+    SocketAddress listen_addr{};
+    REQUIRE(peer_b.GetSockName(listen_s, &listen_addr) == 0);
+    REQUIRE(listen_addr.port != 0U);
+    REQUIRE(peer_b.Listen(listen_s, 4) == 0);
+
+    peer_a.RegisterSystemLinkPeer(SystemLinkPeer{
+        .service_name = "PeerB-TCP",
+        .host_address = "127.0.0.1",
+        .port = listen_addr.port,
+        .qos_port = peer_b.discovery_port(),
+        .virtual_ipv4 = k_vip_b,
+        .xnaddr = xn_b,
+        .title_id = 0x4D530919U,
+        .is_local_loopback = false,
+    });
+    peer_b.RegisterSystemLinkPeer(SystemLinkPeer{
+        .service_name = "PeerA-TCP",
+        .host_address = "127.0.0.1",
+        .port = 3074U,
+        .qos_port = peer_a.discovery_port(),
+        .virtual_ipv4 = k_vip_a,
+        .xnaddr = xn_a,
+        .title_id = 0x4D530919U,
+        .is_local_loopback = false,
+    });
+
+    std::atomic<bool> accept_ready{false};
+    std::atomic<std::uint32_t> server_s{invalid_socket};
+    SocketAddress accepted_peer{};
+    std::chrono::steady_clock::time_point t_conn{};
+    std::chrono::steady_clock::time_point t_acc{};
+
+    std::thread accept_thread([&]() {
+      accept_ready.store(true, std::memory_order_release);
+      const std::uint32_t s = peer_b.Accept(listen_s, &accepted_peer);
+      t_acc = std::chrono::steady_clock::now();
+      server_s.store(s, std::memory_order_release);
+    });
+    while (!accept_ready.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+
+    std::uint32_t nb_on = 1U;
+    REQUIRE(peer_a.IoctlSocket(client_s, fionbio, &nb_on) == 0);
+    t_conn = std::chrono::steady_clock::now();
+    const std::int32_t c_rc =
+        peer_a.Connect(client_s, SocketAddress{
+                                     .family = static_cast<std::uint16_t>(af_inet),
+                                     .port = listen_addr.port,
+                                     .ipv4 = k_vip_b,
+                                 });
+    if (c_rc != 0) {
+      CHECK(peer_a.GetLastError() == wsa_ewouldblock);
+    }
+    SelectFdSet rfds{};
+    SelectFdSet wfds{.sockets = {client_s}};
+    SelectFdSet efds{};
+    REQUIRE(peer_a.Select(&rfds, &wfds, &efds, 1000000) >= 1);
+    CHECK(wfds.sockets.size() == 1U);
+    std::uint32_t nb_off = 0U;
+    REQUIRE(peer_a.IoctlSocket(client_s, fionbio, &nb_off) == 0);
+
+    accept_thread.join();
+    const std::uint32_t acc_s = server_s.load(std::memory_order_acquire);
+    REQUIRE(acc_s != invalid_socket);
+    const auto accept_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(t_acc - t_conn).count();
+    CHECK(accept_ms < 250);
+    CHECK(accepted_peer.ipv4 == k_vip_a);
+
+    std::array<std::uint8_t, 128> tcp_rx{};
+    std::atomic<bool> recv_ready{false};
+    std::atomic<std::int32_t> recv_n{-1};
+    std::chrono::steady_clock::time_point t_send{};
+    std::chrono::steady_clock::time_point t_recv{};
+    std::thread recv_thread([&]() {
+      recv_ready.store(true, std::memory_order_release);
+      const std::int32_t n = peer_b.Recv(acc_s, tcp_rx, 0);
+      t_recv = std::chrono::steady_clock::now();
+      recv_n.store(n, std::memory_order_release);
+    });
+    while (!recv_ready.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+
+    const std::string payload = "S8_REAL_POSIX_TCP_STREAM_PAYLOAD";
+    t_send = std::chrono::steady_clock::now();
+    REQUIRE(peer_a.Send(client_s,
+                        std::span<const std::uint8_t>(
+                            reinterpret_cast<const std::uint8_t*>(payload.data()), payload.size()),
+                        0) == static_cast<std::int32_t>(payload.size()));
+    recv_thread.join();
+    const auto recv_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(t_recv - t_send).count();
+    CHECK(recv_ms < 250);
+    REQUIRE(recv_n.load(std::memory_order_acquire) == static_cast<std::int32_t>(payload.size()));
+    CHECK(std::string_view(reinterpret_cast<const char*>(tcp_rx.data()), payload.size()) ==
+          payload);
+
+    const std::string reply = "S8_TCP_SERVER_ACK";
+    REQUIRE(peer_b.Send(acc_s,
+                        std::span<const std::uint8_t>(
+                            reinterpret_cast<const std::uint8_t*>(reply.data()), reply.size()),
+                        0) == static_cast<std::int32_t>(reply.size()));
+    SelectFdSet client_rfds{.sockets = {client_s}};
+    SelectFdSet empty_w{};
+    SelectFdSet empty_e{};
+    REQUIRE(peer_a.Select(&client_rfds, &empty_w, &empty_e, 1000000) == 1);
+    std::uint32_t avail_bytes = 0U;
+    REQUIRE(peer_a.IoctlSocket(client_s, fionread, &avail_bytes) == 0);
+    CHECK(avail_bytes == reply.size());
+
+    std::array<std::uint8_t, 64> ack_buf{};
+    REQUIRE(peer_a.Recv(client_s, ack_buf, 0) == static_cast<std::int32_t>(reply.size()));
+    CHECK(peer_b.ShutdownSocket(acc_s, sd_both) == 0);
+    CHECK(peer_b.CloseSocket(acc_s) == 0);
+    CHECK(peer_a.Recv(client_s, ack_buf, 0) == 0);
+
+    CHECK(peer_a.CloseSocket(client_s) == 0);
+    CHECK(peer_b.CloseSocket(listen_s) == 0);
+  }
+
+  // 3. [S7-NET-03] CloseSocket from inside io_queue callback (zero self-deadlock!) + inaddr_table
+  //    priority over bonjour_peers when two peers share 127.0.0.1 on distinct ports!
+  {
+    const std::uint32_t victim_s = peer_b.Socket(af_inet, sock_dgram, ipproto_udp);
+    const std::uint32_t sender_s = peer_a.Socket(af_inet, sock_dgram, ipproto_udp);
+    REQUIRE(victim_s != invalid_socket);
+    REQUIRE(sender_s != invalid_socket);
+    REQUIRE(peer_b.Bind(victim_s, SocketAddress{
+                                      .family = static_cast<std::uint16_t>(af_inet),
+                                      .port = 0U,
+                                      .ipv4 = inaddr_any,
+                                  }) == 0);
+    REQUIRE(peer_a.Bind(sender_s, SocketAddress{
+                                      .family = static_cast<std::uint16_t>(af_inet),
+                                      .port = 0U,
+                                      .ipv4 = inaddr_any,
+                                  }) == 0);
+    SocketAddress victim_addr{};
+    SocketAddress sender_addr{};
+    REQUIRE(peer_b.GetSockName(victim_s, &victim_addr) == 0);
+    REQUIRE(peer_a.GetSockName(sender_s, &sender_addr) == 0);
+
+    XnAddr xn_nat_peer = xn_a;
+    xn_nat_peer.ina = inaddr_loopback;
+    xn_nat_peer.ina_online = inaddr_loopback;
+    xn_nat_peer.port_online = sender_addr.port;
+    xn_nat_peer.ab_enet = {0x00U, 0x50U, 0xF2U, 0x99U, 0x88U, 0x77U};
+    const XnKid nat_kid = {1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U};
+    const XnKey nat_key{};
+    REQUIRE(peer_b.RegisterKey(nat_kid, nat_key) == 0U);
+    std::uint32_t mapped_nat_vip = 0U;
+    REQUIRE(peer_b.XnAddrToInAddr(xn_nat_peer, nat_kid, &mapped_nat_vip) == 0U);
+    CHECK(mapped_nat_vip != k_vip_a);
+
+    const std::array<std::uint8_t, 4> pkt = {'N', 'A', 'T', '!'};
+    REQUIRE(peer_a.SendTo(sender_s, pkt, 0,
+                          SocketAddress{
+                              .family = static_cast<std::uint16_t>(af_inet),
+                              .port = victim_addr.port,
+                              .ipv4 = inaddr_loopback,
+                          }) == 4);
+    std::array<std::uint8_t, 16> nat_rx{};
+    SocketAddress nat_from{};
+    REQUIRE(peer_b.RecvFrom(victim_s, nat_rx, 0, &nat_from) == 4);
+    CHECK(nat_from.ipv4 == mapped_nat_vip);
+
+    std::atomic<bool> closed_on_io_queue{false};
+    REQUIRE(peer_b.RegisterSocketEventCallback(
+                victim_s, fd_read_event, [&](std::uint32_t s, std::uint32_t) {
+                  (void)peer_b.CloseSocket(s);
+                  closed_on_io_queue.store(true, std::memory_order_release);
+                }) == 0);
+    REQUIRE(peer_a.SendTo(sender_s, pkt, 0,
+                          SocketAddress{
+                              .family = static_cast<std::uint16_t>(af_inet),
+                              .port = victim_addr.port,
+                              .ipv4 = inaddr_loopback,
+                          }) == 4);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!closed_on_io_queue.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK(closed_on_io_queue.load(std::memory_order_acquire));
+    CHECK(peer_a.CloseSocket(sender_s) == 0);
+  }
+
+  // 4. [S7-NET-03] Overlapped XAM NetDll_WSAEventSelect (0x0010), NetDll_WSARecvFrom (0x0015),
+  //    NetDll_WSASendTo (0x0019), and NetDll_WSAGetOverlappedResult (0x0011) end-to-end!
+  {
+    auto mem = std::make_shared<xello::memory::Memory>();
+    REQUIRE(mem->Initialize());
+
+    auto net_ks = std::make_shared<MacNetworkSystem>(cfg_b);
+    REQUIRE(net_ks->Initialize());
+
+    xello::kernel::KernelState ks;
+    xello::kernel::KernelConfig kcfg{};
+    kcfg.memory = mem.get();
+    kcfg.network_system = net_ks.get();
+    REQUIRE(ks.Initialize(kcfg));
+    xello::kernel::xboxkrnl::RegisterXboxkrnlExports(ks);
+    (void)xello::kernel::xam::RegisterXamExports(ks);
+
+    const auto invoke_xam = [&](std::uint16_t ordinal, xello::cpu::ppc::PPCContext& ctx) {
+      const auto* exp = ks.export_resolver().FindExport("xam.xex", ordinal);
+      REQUIRE(exp != nullptr);
+      REQUIRE(exp->implemented);
+      ks.hle_dispatcher().DispatchExternCall(&ctx,
+                                             xello::kernel::HleThunkDispatcher::hle_extern_id_base |
+                                                 static_cast<std::uint64_t>(exp->hle_id));
+    };
+
+    const std::uint32_t scratch =
+        mem->AllocateVirtual(0x10000U, 4096U, xello::memory::PageAccess::kReadWrite);
+    REQUIRE(scratch != 0U);
+    const std::uint32_t stack_base =
+        mem->AllocateVirtual(0x10000U, 4096U, xello::memory::PageAccess::kReadWrite);
+    REQUIRE(stack_base != 0U);
+
+    xello::cpu::ppc::PPCContext ctx{};
+    ctx.virtual_membase = mem->virtual_membase();
+    ctx.r[1] = stack_base + 0x8000U;
+
+    auto ev_sel = xello::kernel::MakeObject<xello::kernel::XEvent>(&ks);
+    REQUIRE(ev_sel->Initialize(xello::kernel::EventType::kNotificationEvent, false));
+    std::uint32_t h_ev_sel = xello::kernel::x_invalid_handle_value;
+    REQUIRE(ks.object_table().AddHandle(ev_sel, &h_ev_sel) == xello::kernel::x_status_success);
+    REQUIRE(h_ev_sel != xello::kernel::x_invalid_handle_value);
+
+    auto ev_ov = xello::kernel::MakeObject<xello::kernel::XEvent>(&ks);
+    REQUIRE(ev_ov->Initialize(xello::kernel::EventType::kNotificationEvent, false));
+    std::uint32_t h_ev_ov = xello::kernel::x_invalid_handle_value;
+    REQUIRE(ks.object_table().AddHandle(ev_ov, &h_ev_ov) == xello::kernel::x_status_success);
+    REQUIRE(h_ev_ov != xello::kernel::x_invalid_handle_value);
+
+    ctx.r[3] = 1U;
+    ctx.r[4] = af_inet;
+    ctx.r[5] = sock_dgram;
+    ctx.r[6] = ipproto_udp;
+    invoke_xam(0x0003U, ctx);
+    const auto guest_sock = static_cast<std::uint32_t>(ctx.r[3]);
+    REQUIRE(guest_sock != invalid_socket);
+
+    const std::uint32_t bind_sa = scratch + 0x100U;
+    mem->Write<std::uint16_t>(bind_sa + 0U, static_cast<std::uint16_t>(af_inet));
+    mem->Write<std::uint16_t>(bind_sa + 2U, 0U);
+    mem->Write<std::uint32_t>(bind_sa + 4U, inaddr_any);
+    ctx.r[3] = 1U;
+    ctx.r[4] = guest_sock;
+    ctx.r[5] = bind_sa;
+    ctx.r[6] = 16U;
+    invoke_xam(0x000BU, ctx);
+    REQUIRE(static_cast<std::int32_t>(ctx.r[3]) == 0);
+
+    SocketAddress bound_guest{};
+    REQUIRE(net_ks->GetSockName(guest_sock, &bound_guest) == 0);
+    REQUIRE(bound_guest.port != 0U);
+
+    ctx.r[3] = 1U;
+    ctx.r[4] = guest_sock;
+    ctx.r[5] = h_ev_sel;
+    ctx.r[6] = fd_read_event;
+    invoke_xam(0x0010U, ctx);
+    CHECK(static_cast<std::int32_t>(ctx.r[3]) == 0);
+    CHECK(ev_sel->QueryState() == 0);
+
+    const std::uint32_t wsabuf_va = scratch + 0x200U;
+    const std::uint32_t rx_data_va = scratch + 0x300U;
+    const std::uint32_t nrecv_va = scratch + 0x400U;
+    const std::uint32_t flags_va = scratch + 0x410U;
+    const std::uint32_t from_va = scratch + 0x420U;
+    const std::uint32_t fromlen_va = scratch + 0x440U;
+    const std::uint32_t ov_va = scratch + 0x500U;
+
+    mem->Write<std::uint32_t>(wsabuf_va + 0U, 64U);
+    mem->Write<std::uint32_t>(wsabuf_va + 4U, rx_data_va);
+    mem->Write<std::uint32_t>(flags_va, 0U);
+    mem->Write<std::uint32_t>(fromlen_va, 16U);
+    std::memset(mem->TranslateVirtual(ov_va), 0, 20U);
+    mem->Write<std::uint32_t>(ov_va + 16U, h_ev_ov);
+
+    const auto sp = static_cast<std::uint32_t>(ctx.r[1]);
+    mem->Write<std::uint32_t>(sp + xello::kernel::ppc_stack_arg32_offset + 0U, ov_va);
+    mem->Write<std::uint32_t>(sp + xello::kernel::ppc_stack_arg32_offset + 8U, 0U);
+
+    ctx.r[3] = 1U;
+    ctx.r[4] = guest_sock;
+    ctx.r[5] = wsabuf_va;
+    ctx.r[6] = 1U;
+    ctx.r[7] = nrecv_va;
+    ctx.r[8] = flags_va;
+    ctx.r[9] = from_va;
+    ctx.r[10] = fromlen_va;
+    invoke_xam(0x0015U, ctx);
+    CHECK(static_cast<std::int32_t>(ctx.r[3]) == socket_error);
+    invoke_xam(0x001BU, ctx);
+    CHECK(static_cast<std::int32_t>(ctx.r[3]) == wsa_io_pending);
+
+    const std::uint32_t xfer_va = scratch + 0x600U;
+    const std::uint32_t out_flags_va = scratch + 0x610U;
+    ctx.r[3] = 1U;
+    ctx.r[4] = guest_sock;
+    ctx.r[5] = ov_va;
+    ctx.r[6] = xfer_va;
+    ctx.r[7] = 0U;
+    ctx.r[8] = out_flags_va;
+    invoke_xam(0x0011U, ctx);
+    CHECK(ctx.r[3] == 0U);
+    invoke_xam(0x001BU, ctx);
+    CHECK(static_cast<std::int32_t>(ctx.r[3]) == wsa_io_incomplete);
+
+    const std::uint32_t tx_s = peer_a.Socket(af_inet, sock_dgram, ipproto_udp);
+    REQUIRE(tx_s != invalid_socket);
+    const std::string ov_msg = "WSA_OVERLAPPED_RECVFROM_OK";
+    REQUIRE(peer_a.SendTo(tx_s,
+                          std::span<const std::uint8_t>(
+                              reinterpret_cast<const std::uint8_t*>(ov_msg.data()), ov_msg.size()),
+                          0,
+                          SocketAddress{
+                              .family = static_cast<std::uint16_t>(af_inet),
+                              .port = bound_guest.port,
+                              .ipv4 = inaddr_loopback,
+                          }) == static_cast<std::int32_t>(ov_msg.size()));
+
+    ctx.r[3] = 1U;
+    ctx.r[4] = guest_sock;
+    ctx.r[5] = ov_va;
+    ctx.r[6] = xfer_va;
+    ctx.r[7] = 1U;
+    ctx.r[8] = out_flags_va;
+    invoke_xam(0x0011U, ctx);
+    CHECK(ctx.r[3] == 1U);
+    CHECK(mem->Read<std::uint32_t>(xfer_va) == ov_msg.size());
+    CHECK(ev_ov->QueryState() == 1);
+    CHECK(ev_sel->QueryState() == 1);
+    CHECK(std::string_view(reinterpret_cast<const char*>(mem->TranslateVirtual(rx_data_va)),
+                           ov_msg.size()) == ov_msg);
+
+    (void)ev_ov->Reset();
+    const std::uint32_t tx_wsabuf_va = scratch + 0x700U;
+    const std::uint32_t tx_data_va = scratch + 0x720U;
+    const std::uint32_t nsent_va = scratch + 0x780U;
+    const std::uint32_t to_va = scratch + 0x790U;
+    const std::string tx_payload = "WSA_SENDTO_OK";
+    std::memcpy(mem->TranslateVirtual(tx_data_va), tx_payload.data(), tx_payload.size());
+    mem->Write<std::uint32_t>(tx_wsabuf_va + 0U, static_cast<std::uint32_t>(tx_payload.size()));
+    mem->Write<std::uint32_t>(tx_wsabuf_va + 4U, tx_data_va);
+    mem->Write<std::uint16_t>(to_va + 0U, static_cast<std::uint16_t>(af_inet));
+    mem->Write<std::uint16_t>(to_va + 2U, bound_guest.port);
+    mem->Write<std::uint32_t>(to_va + 4U, inaddr_loopback);
+    std::memset(mem->TranslateVirtual(ov_va), 0, 20U);
+    mem->Write<std::uint32_t>(ov_va + 16U, h_ev_ov);
+    mem->Write<std::uint32_t>(sp + xello::kernel::ppc_stack_arg32_offset + 0U, ov_va);
+    mem->Write<std::uint32_t>(sp + xello::kernel::ppc_stack_arg32_offset + 8U, 0U);
+
+    ctx.r[3] = 1U;
+    ctx.r[4] = guest_sock;
+    ctx.r[5] = tx_wsabuf_va;
+    ctx.r[6] = 1U;
+    ctx.r[7] = nsent_va;
+    ctx.r[8] = 0U;
+    ctx.r[9] = to_va;
+    ctx.r[10] = 16U;
+    invoke_xam(0x0019U, ctx);
+    CHECK(static_cast<std::int32_t>(ctx.r[3]) == 0);
+    CHECK(mem->Read<std::uint32_t>(nsent_va) == tx_payload.size());
+    CHECK(ev_ov->QueryState() == 1);
+
+    CHECK(peer_a.CloseSocket(tx_s) == 0);
+    ks.Shutdown();
+    net_ks->Shutdown();
+    mem->Shutdown();
+  }
+
+  peer_a.Shutdown();
+  peer_b.Shutdown();
+}
+
+TEST_CASE(
+    "Sprint 8 S7-NET-03: Sandbox-safe XAM NetDll_WSAEventSelect, overlapped WSARecvFrom/WSASendTo, "
+    "and WSAGetOverlappedResult over SystemLinkLoopbackBus",
+    "[net][xam][sprint8]") {
+  auto [peer_a, peer_b] = MacNetworkSystem::CreateLocalLoopbackPair(3074U);
+  REQUIRE(peer_a != nullptr);
+  REQUIRE(peer_b != nullptr);
+
+  auto mem = std::make_shared<xello::memory::Memory>();
+  REQUIRE(mem->Initialize());
+
+  xello::kernel::KernelState ks;
+  xello::kernel::KernelConfig kcfg{};
+  kcfg.memory = mem.get();
+  kcfg.network_system = peer_b.get();
+  REQUIRE(ks.Initialize(kcfg));
+  xello::kernel::xboxkrnl::RegisterXboxkrnlExports(ks);
+  (void)xello::kernel::xam::RegisterXamExports(ks);
+
+  const auto invoke_xam = [&](std::uint16_t ordinal, xello::cpu::ppc::PPCContext& ctx) {
+    const auto* exp = ks.export_resolver().FindExport("xam.xex", ordinal);
+    REQUIRE(exp != nullptr);
+    REQUIRE(exp->implemented);
+    ks.hle_dispatcher().DispatchExternCall(&ctx,
+                                           xello::kernel::HleThunkDispatcher::hle_extern_id_base |
+                                               static_cast<std::uint64_t>(exp->hle_id));
+  };
+
+  const std::uint32_t scratch =
+      mem->AllocateVirtual(0x10000U, 4096U, xello::memory::PageAccess::kReadWrite);
+  const std::uint32_t stack_base =
+      mem->AllocateVirtual(0x10000U, 4096U, xello::memory::PageAccess::kReadWrite);
+  REQUIRE(scratch != 0U);
+  REQUIRE(stack_base != 0U);
+
+  xello::cpu::ppc::PPCContext ctx{};
+  ctx.virtual_membase = mem->virtual_membase();
+  ctx.r[1] = stack_base + 0x8000U;
+
+  auto ev_sel = xello::kernel::MakeObject<xello::kernel::XEvent>(&ks);
+  REQUIRE(ev_sel->Initialize(xello::kernel::EventType::kNotificationEvent, false));
+  std::uint32_t h_ev_sel = xello::kernel::x_invalid_handle_value;
+  REQUIRE(ks.object_table().AddHandle(ev_sel, &h_ev_sel) == xello::kernel::x_status_success);
+
+  auto ev_ov = xello::kernel::MakeObject<xello::kernel::XEvent>(&ks);
+  REQUIRE(ev_ov->Initialize(xello::kernel::EventType::kNotificationEvent, false));
+  std::uint32_t h_ev_ov = xello::kernel::x_invalid_handle_value;
+  REQUIRE(ks.object_table().AddHandle(ev_ov, &h_ev_ov) == xello::kernel::x_status_success);
+
+  ctx.r[3] = 1U;
+  ctx.r[4] = af_inet;
+  ctx.r[5] = sock_dgram;
+  ctx.r[6] = ipproto_udp;
+  invoke_xam(0x0003U, ctx);
+  const auto guest_sock = static_cast<std::uint32_t>(ctx.r[3]);
+  REQUIRE(guest_sock != invalid_socket);
+
+  const std::uint32_t bind_sa = scratch + 0x100U;
+  mem->Write<std::uint16_t>(bind_sa + 0U, static_cast<std::uint16_t>(af_inet));
+  mem->Write<std::uint16_t>(bind_sa + 2U, 3074U);
+  mem->Write<std::uint32_t>(bind_sa + 4U, inaddr_any);
+  ctx.r[3] = 1U;
+  ctx.r[4] = guest_sock;
+  ctx.r[5] = bind_sa;
+  ctx.r[6] = 16U;
+  invoke_xam(0x000BU, ctx);
+  REQUIRE(static_cast<std::int32_t>(ctx.r[3]) == 0);
+
+  // Verify NetDll_XNetQosListen (0x0045) refreshes service metadata cleanly.
+  const std::uint32_t kid_va = scratch + 0x140U;
+  const std::uint32_t qos_va = scratch + 0x160U;
+  mem->Write<std::uint64_t>(kid_va, 0x0102030405060708ULL);
+  mem->Write<std::uint32_t>(qos_va, 0xCAFEBABEU);
+  ctx.r[3] = 1U;
+  ctx.r[4] = kid_va;
+  ctx.r[5] = qos_va;
+  ctx.r[6] = 4U;
+  ctx.r[7] = 256000U;
+  ctx.r[8] = xnet_qos_listen_enable | xnet_qos_listen_set_data | xnet_qos_listen_set_bits_per_sec;
+  invoke_xam(0x0045U, ctx);
+  CHECK(ctx.r[3] == 0U);
+
+  ctx.r[3] = 1U;
+  ctx.r[4] = guest_sock;
+  ctx.r[5] = h_ev_sel;
+  ctx.r[6] = fd_read_event;
+  invoke_xam(0x0010U, ctx);
+  CHECK(static_cast<std::int32_t>(ctx.r[3]) == 0);
+  CHECK(ev_sel->QueryState() == 0);
+
+  const std::uint32_t wsabuf_va = scratch + 0x200U;
+  const std::uint32_t rx_data_va = scratch + 0x300U;
+  const std::uint32_t nrecv_va = scratch + 0x400U;
+  const std::uint32_t flags_va = scratch + 0x410U;
+  const std::uint32_t from_va = scratch + 0x420U;
+  const std::uint32_t fromlen_va = scratch + 0x440U;
+  const std::uint32_t ov_va = scratch + 0x500U;
+
+  mem->Write<std::uint32_t>(wsabuf_va + 0U, 64U);
+  mem->Write<std::uint32_t>(wsabuf_va + 4U, rx_data_va);
+  mem->Write<std::uint32_t>(flags_va, 0U);
+  mem->Write<std::uint32_t>(fromlen_va, 16U);
+  std::memset(mem->TranslateVirtual(ov_va), 0, 20U);
+  mem->Write<std::uint32_t>(ov_va + 16U, h_ev_ov);
+
+  const auto sp = static_cast<std::uint32_t>(ctx.r[1]);
+  mem->Write<std::uint32_t>(sp + xello::kernel::ppc_stack_arg32_offset + 0U, ov_va);
+  mem->Write<std::uint32_t>(sp + xello::kernel::ppc_stack_arg32_offset + 8U, 0U);
+
+  ctx.r[3] = 1U;
+  ctx.r[4] = guest_sock;
+  ctx.r[5] = wsabuf_va;
+  ctx.r[6] = 1U;
+  ctx.r[7] = nrecv_va;
+  ctx.r[8] = flags_va;
+  ctx.r[9] = from_va;
+  ctx.r[10] = fromlen_va;
+  invoke_xam(0x0015U, ctx);
+  CHECK(static_cast<std::int32_t>(ctx.r[3]) == socket_error);
+  invoke_xam(0x001BU, ctx);
+  CHECK(static_cast<std::int32_t>(ctx.r[3]) == wsa_io_pending);
+
+  const std::uint32_t xfer_va = scratch + 0x600U;
+  const std::uint32_t out_flags_va = scratch + 0x610U;
+  ctx.r[3] = 1U;
+  ctx.r[4] = guest_sock;
+  ctx.r[5] = ov_va;
+  ctx.r[6] = xfer_va;
+  ctx.r[7] = 0U;
+  ctx.r[8] = out_flags_va;
+  invoke_xam(0x0011U, ctx);
+  CHECK(ctx.r[3] == 0U);
+  invoke_xam(0x001BU, ctx);
+  CHECK(static_cast<std::int32_t>(ctx.r[3]) == wsa_io_incomplete);
+
+  const std::uint32_t tx_s = peer_a->Socket(af_inet, sock_dgram, ipproto_udp);
+  REQUIRE(tx_s != invalid_socket);
+  const std::string ov_msg = "LOOPBACK_OVERLAPPED_RECVFROM_OK";
+  REQUIRE(peer_a->SendTo(tx_s,
+                         std::span<const std::uint8_t>(
+                             reinterpret_cast<const std::uint8_t*>(ov_msg.data()), ov_msg.size()),
+                         0,
+                         SocketAddress{
+                             .family = static_cast<std::uint16_t>(af_inet),
+                             .port = 3074U,
+                             .ipv4 = inaddr_broadcast,
+                         }) == static_cast<std::int32_t>(ov_msg.size()));
+
+  ctx.r[3] = 1U;
+  ctx.r[4] = guest_sock;
+  ctx.r[5] = ov_va;
+  ctx.r[6] = xfer_va;
+  ctx.r[7] = 1U;
+  ctx.r[8] = out_flags_va;
+  invoke_xam(0x0011U, ctx);
+  CHECK(ctx.r[3] == 1U);
+  CHECK(mem->Read<std::uint32_t>(xfer_va) == ov_msg.size());
+  CHECK(ev_ov->QueryState() == 1);
+  CHECK(ev_sel->QueryState() == 1);
+  CHECK(std::string_view(reinterpret_cast<const char*>(mem->TranslateVirtual(rx_data_va)),
+                         ov_msg.size()) == ov_msg);
+
+  (void)ev_ov->Reset();
+  const std::uint32_t tx_wsabuf_va = scratch + 0x700U;
+  const std::uint32_t tx_data_va = scratch + 0x720U;
+  const std::uint32_t nsent_va = scratch + 0x780U;
+  const std::uint32_t to_va = scratch + 0x790U;
+  const std::string tx_payload = "LOOPBACK_WSA_SENDTO_OK";
+  std::memcpy(mem->TranslateVirtual(tx_data_va), tx_payload.data(), tx_payload.size());
+  mem->Write<std::uint32_t>(tx_wsabuf_va + 0U, static_cast<std::uint32_t>(tx_payload.size()));
+  mem->Write<std::uint32_t>(tx_wsabuf_va + 4U, tx_data_va);
+  mem->Write<std::uint16_t>(to_va + 0U, static_cast<std::uint16_t>(af_inet));
+  mem->Write<std::uint16_t>(to_va + 2U, 3074U);
+  mem->Write<std::uint32_t>(to_va + 4U, inaddr_broadcast);
+  std::memset(mem->TranslateVirtual(ov_va), 0, 20U);
+  mem->Write<std::uint32_t>(ov_va + 16U, h_ev_ov);
+  mem->Write<std::uint32_t>(sp + xello::kernel::ppc_stack_arg32_offset + 0U, ov_va);
+  mem->Write<std::uint32_t>(sp + xello::kernel::ppc_stack_arg32_offset + 8U, 0U);
+
+  ctx.r[3] = 1U;
+  ctx.r[4] = guest_sock;
+  ctx.r[5] = tx_wsabuf_va;
+  ctx.r[6] = 1U;
+  ctx.r[7] = nsent_va;
+  ctx.r[8] = 0U;
+  ctx.r[9] = to_va;
+  ctx.r[10] = 16U;
+  invoke_xam(0x0019U, ctx);
+  CHECK(static_cast<std::int32_t>(ctx.r[3]) == 0);
+  CHECK(mem->Read<std::uint32_t>(nsent_va) == tx_payload.size());
+  CHECK(ev_ov->QueryState() == 1);
+
+  CHECK(peer_a->CloseSocket(tx_s) == 0);
+  ks.Shutdown();
+  peer_a->Shutdown();
+  peer_b->Shutdown();
+  mem->Shutdown();
 }

@@ -73,11 +73,14 @@ inline constexpr std::int32_t sd_both = 2;
 inline constexpr std::uint32_t fd_read_event = 0x00000001U;
 inline constexpr std::uint32_t fd_write_event = 0x00000002U;
 inline constexpr std::uint32_t fd_accept_event = 0x00000008U;
+inline constexpr std::uint32_t fd_connect_event = 0x00000010U;
 inline constexpr std::uint32_t fd_close_event = 0x00000020U;
 
 using SocketEventCallback = std::function<void(std::uint32_t sock, std::uint32_t network_events)>;
 
 // Standard Winsock WSA* error codes.
+inline constexpr std::int32_t wsa_io_incomplete = 996;
+inline constexpr std::int32_t wsa_io_pending = 997;
 inline constexpr std::int32_t wsa_eintr = 10004;
 inline constexpr std::int32_t wsa_ebadf = 10009;
 inline constexpr std::int32_t wsa_eacces = 10013;
@@ -139,6 +142,7 @@ inline constexpr std::uint32_t xnet_qos_listen_release = 0x00000010U;
 inline constexpr std::uint32_t xnet_qos_flag_valid = 0x01U;
 inline constexpr std::uint32_t xnet_qos_flag_available = 0x02U;
 inline constexpr std::uint32_t xnet_qos_flag_data_valid = 0x04U;
+inline constexpr std::uint32_t xnet_xnqosinfo_data_received = xnet_qos_flag_data_valid;
 
 // ============================================================================
 // Pure C++23 Network Data Structures (Zero Host OS / Framework Headers)
@@ -181,6 +185,7 @@ struct SystemLinkPeer {
   std::string service_name;
   std::string host_address;
   std::uint16_t port = default_system_link_port;
+  std::uint16_t qos_port = 0U;
   std::uint32_t virtual_ipv4 = 0U;
   XnAddr xnaddr{};
   std::uint32_t title_id = 0U;

@@ -24,9 +24,9 @@ struct GameInspectorView: View {
   // Scoped quick override pickers synchronized to TOML source
   @State private var quickEdramMode = "inherit"
   @State private var quickUpscaler = "inherit"
-  @State private var quickEdrEnabled = true
-  @State private var quickProtectZero = true
-  @State private var quickForceStereo = false
+  @State private var quickEdrEnabled = "inherit"
+  @State private var quickProtectZero = "inherit"
+  @State private var quickForceStereo = "inherit"
 
   var body: some View {
     ScrollView {
@@ -246,15 +246,27 @@ struct GameInspectorView: View {
         .frame(width: 140)
       }
 
-      Toggle("Native EDR / HDR", isOn: $quickEdrEnabled)
-      Toggle("Protect Zero Page", isOn: $quickProtectZero)
-      Toggle("Force Stereo (5.1 → 2.0)", isOn: $quickForceStereo)
+      triStateBoolRow("Native EDR / HDR", selection: $quickEdrEnabled)
+      triStateBoolRow("Protect Zero Page", selection: $quickProtectZero)
+      triStateBoolRow("Force Stereo (5.1 → 2.0)", selection: $quickForceStereo)
 
       Button("Apply Quick Overrides to TOML") {
         applyQuickOverridesToToml()
       }
       .buttonStyle(.bordered)
       .controlSize(.small)
+    }
+  }
+
+  private func triStateBoolRow(_ label: String, selection: Binding<String>) -> some View {
+    LabeledContent(label) {
+      Picker(label, selection: selection) {
+        Text("Inherit Global").tag("inherit")
+        Text("Enabled").tag("true")
+        Text("Disabled").tag("false")
+      }
+      .labelsHidden()
+      .frame(width: 140)
     }
   }
 
@@ -576,11 +588,8 @@ private struct GameInspectorPatchesSection: View {
 
   private func patchRowMetadata(_ patch: TitlePatchInfo) -> some View {
     HStack(spacing: DesignTokens.Spacing.sm) {
-      if !patch.author.isEmpty {
-        Text("By \(patch.author)")
-      }
-      Text(patch.entryCount == 1 ? "1 entry" : "\(patch.entryCount) entries")
-        .monospacedDigit()
+      if !patch.author.isEmpty { Text("By \(patch.author)") }
+      Text(patch.entryCount == 1 ? "1 entry" : "\(patch.entryCount) entries").monospacedDigit()
       Text("Default: \(patch.defaultEnabled ? "On" : "Off")")
     }
     .font(.caption2)

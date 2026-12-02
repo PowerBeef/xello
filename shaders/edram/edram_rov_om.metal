@@ -2034,6 +2034,14 @@ inline void xenos_rov_store_u16(device uint* guest_ram, uint byte_offset, ushort
   ram16[dst_idx] = xenos_rov_swap_u16(value, e);
 }
 
+inline ushort xenos_rov_load_u16(device const uint* guest_ram, uint byte_offset, uint endian) {
+  const uint half_idx = (byte_offset & kGuestRamByteMask) >> 1u;
+  const uint e = endian & 3u;
+  const uint src_idx = (e == 2u || e == 3u) ? (half_idx ^ 1u) : half_idx;
+  device const ushort* ram16 = reinterpret_cast<device const ushort*>(guest_ram);
+  return xenos_rov_swap_u16(ram16[src_idx], e);
+}
+
 inline void xenos_rov_store_u32(device uint* guest_ram, uint byte_offset, uint value, uint endian) {
   const uint word_idx = (byte_offset >> 2u) & kGuestRamDwordMask;
   guest_ram[word_idx] = xenos_rov_swap_u32(value, endian);
@@ -2251,7 +2259,7 @@ inline void xenos_rov_store_resolved_color(float4 color, uint dest_x, uint dest_
     }
     case kFmt16:
     case kFmt16_Expand: {
-      const bool exp32 = (params.dest_format == kFmt16_Expand || is_expand32);
+      const bool exp32 = !is_integer && (params.dest_format == kFmt16_Expand || is_expand32);
       const ushort h = exp32 ? xenos_rov_float_to_expand16(c.r)
                              : ushort(xenos_rov_pack_channel(c.r, 65535u, -32768, 32767, 0xFFFFu,
                                                              is_signed, is_integer));
@@ -2297,7 +2305,7 @@ inline void xenos_rov_store_resolved_color(float4 color, uint dest_x, uint dest_
     }
     case kFmt16_16:
     case kFmt16_16_Expand: {
-      const bool exp32 = (params.dest_format == kFmt16_16_Expand || is_expand32);
+      const bool exp32 = !is_integer && (params.dest_format == kFmt16_16_Expand || is_expand32);
       const uint r = exp32 ? uint(xenos_rov_float_to_expand16(c.r))
                            : xenos_rov_pack_channel(c.r, 65535u, -32768, 32767, 0xFFFFu, is_signed,
                                                     is_integer);
@@ -2315,7 +2323,8 @@ inline void xenos_rov_store_resolved_color(float4 color, uint dest_x, uint dest_
     }
     case kFmt16_16_16_16:
     case kFmt16_16_16_16_Expand: {
-      const bool exp32 = (params.dest_format == kFmt16_16_16_16_Expand || is_expand32);
+      const bool exp32 =
+          !is_integer && (params.dest_format == kFmt16_16_16_16_Expand || is_expand32);
       const uint r = exp32 ? uint(xenos_rov_float_to_expand16(c.r))
                            : xenos_rov_pack_channel(c.r, 65535u, -32768, 32767, 0xFFFFu, is_signed,
                                                     is_integer);
@@ -2575,6 +2584,30 @@ inline float4 xenos_rov_load_guest_color(device const uint* guest_ram,
       return (params.src_format == kFmt8_A) ? float4(0.0f, 0.0f, 0.0f, v)
                                             : float4(v, 0.0f, 0.0f, 1.0f);
     }
+    case kFmt16: {
+      const uint h = uint(xenos_rov_load_u16(guest_ram, byte_off, params.endian));
+      const float r =
+          is_signed ? xenos_rov_unpack_snorm(h, 16u, 32767.0f) : (float(h) * (1.0f / 65535.0f));
+      return float4(r, 0.0f, 0.0f, 1.0f);
+    }
+    case kFmt16_Expand: {
+      const ushort h = xenos_rov_load_u16(guest_ram, byte_off, params.endian);
+      return float4(xenos_rov_expand16_to_float(h), 0.0f, 0.0f, 1.0f);
+    }
+    case kFmt16_Float: {
+      const ushort h = xenos_rov_load_u16(guest_ram, byte_off, params.endian);
+      return float4(float(as_type<half>(h)), 0.0f, 0.0f, 1.0f);
+    }
+    case kFmt16_16: {
+      const uint w = xenos_rov_load_u32(guest_ram, byte_off, params.endian);
+      const uint lo = w & 0xFFFFu;
+      const uint hi = w >> 16u;
+      const float r =
+          is_signed ? xenos_rov_unpack_snorm(lo, 16u, 32767.0f) : (float(lo) * (1.0f / 65535.0f));
+      const float g =
+          is_signed ? xenos_rov_unpack_snorm(hi, 16u, 32767.0f) : (float(hi) * (1.0f / 65535.0f));
+      return float4(r, g, 0.0f, 1.0f);
+    }
     case kFmt16_16_Expand: {
       const uint w = xenos_rov_load_u32(guest_ram, byte_off, params.endian);
       return float4(xenos_rov_expand16_to_float(ushort(w & 0xFFFFu)),
@@ -2584,6 +2617,19 @@ inline float4 xenos_rov_load_guest_color(device const uint* guest_ram,
       const uint w = xenos_rov_load_u32(guest_ram, byte_off, params.endian);
       return float4(float(as_type<half>(ushort(w & 0xFFFFu))),
                     float(as_type<half>(ushort(w >> 16u))), 0.0f, 1.0f);
+    }
+    case kFmt16_16_16_16: {
+      const uint2 q = xenos_rov_load_u64(guest_ram, byte_off, params.endian);
+      const uint c0 = q.x & 0xFFFFu;
+      const uint c1 = q.x >> 16u;
+      const uint c2 = q.y & 0xFFFFu;
+      const uint c3 = q.y >> 16u;
+      if (is_signed) {
+        return float4(
+            xenos_rov_unpack_snorm(c0, 16u, 32767.0f), xenos_rov_unpack_snorm(c1, 16u, 32767.0f),
+            xenos_rov_unpack_snorm(c2, 16u, 32767.0f), xenos_rov_unpack_snorm(c3, 16u, 32767.0f));
+      }
+      return float4(float(c0), float(c1), float(c2), float(c3)) * (1.0f / 65535.0f);
     }
     case kFmt16_16_16_16_Expand: {
       const uint2 q = xenos_rov_load_u64(guest_ram, byte_off, params.endian);

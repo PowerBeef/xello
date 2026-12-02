@@ -196,6 +196,7 @@ enum class EdramEscalationReason : std::uint16_t {
   kOverlappingMrtTiles = 1U << 6U,
   kExact20e4Equality = 1U << 7U,
   kCrossStripPartialClear = 1U << 8U,
+  kDualSourceMrtConflict = 1U << 9U,
 };
 
 [[nodiscard]] constexpr EdramEscalationReason operator|(EdramEscalationReason lhs,
@@ -305,6 +306,7 @@ struct EdramPassDesc {
   bool force_tier_b = false;
   bool requires_exact_20e4_equality = false;
   bool has_predicated_cross_strip_partial_clear = false;
+  bool has_dual_source_mrt_conflict = false;
 };
 
 // Telemetry counters for Phase 5/7 Tier-A vs Tier-B diagnostics.

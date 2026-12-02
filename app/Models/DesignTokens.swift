@@ -49,6 +49,7 @@ nonisolated enum AccessibilityID {
   static let settingsResolutionScalePicker = "settings.resolutionScalePicker"
   static let settingsReadbackModePicker = "settings.readbackModePicker"
   static let settingsLicenseMaskPicker = "settings.licenseMaskPicker"
+  static let settingsNetworkModePicker = "settings.networkModePicker"
   static let settingsAudioForceStereoToggle = "settings.audioForceStereoToggle"
   static let settingsAudioMuteToggle = "settings.audioMuteToggle"
   static let settingsRumbleToggle = "settings.rumbleToggle"

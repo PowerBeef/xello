@@ -125,7 +125,8 @@ std::uint32_t XFile::Write(std::span<const std::byte> buffer,
 std::uint32_t XFile::PrepareIoRange(std::optional<std::uint64_t> explicit_offset,
                                     std::size_t byte_length, bool is_write,
                                     std::uint64_t* out_effective_offset,
-                                    std::uint64_t* out_file_size, bool* out_is_directory) {
+                                    std::uint64_t* out_file_size, bool* out_is_directory,
+                                    bool append_to_eof) {
   std::scoped_lock lock(io_mutex_);
   if (!vfs_file_ || !vfs_file_->is_open()) {
     return x_status_invalid_handle;
@@ -143,7 +144,8 @@ std::uint32_t XFile::PrepareIoRange(std::optional<std::uint64_t> explicit_offset
     return x_status_unsuccessful;
   }
 
-  const std::uint64_t effective = explicit_offset.value_or(position_);
+  const bool use_eof = is_write && append_to_eof;
+  const std::uint64_t effective = use_eof ? cur_size : explicit_offset.value_or(position_);
   if (out_effective_offset != nullptr) {
     *out_effective_offset = effective;
   }
@@ -151,7 +153,9 @@ std::uint32_t XFile::PrepareIoRange(std::optional<std::uint64_t> explicit_offset
     return x_status_end_of_file;
   }
 
-  if (!explicit_offset.has_value()) {
+  if (use_eof) {
+    position_ = effective + byte_length;
+  } else if (!explicit_offset.has_value()) {
     if (is_write) {
       position_ = effective + byte_length;
     } else {
@@ -304,6 +308,23 @@ std::uint32_t XFile::QueryInfo(FileInfo* out_info) const {
   return x_status_success;
 }
 
+void XFile::RebindAfterRename(std::unique_ptr<vfs::VfsFile> new_file, std::string new_name) {
+  std::unique_ptr<vfs::VfsFile> old_file;
+  {
+    std::scoped_lock lock(io_mutex_);
+    if (new_file != nullptr) {
+      old_file = std::move(vfs_file_);
+      vfs_file_ = std::move(new_file);
+    }
+  }
+  if (!new_name.empty()) {
+    set_name(std::move(new_name));
+  }
+  if (old_file != nullptr) {
+    old_file->Close();
+  }
+}
+
 void XFile::Close() {
   std::scoped_lock lock(io_mutex_);
   if (vfs_file_ != nullptr) {
@@ -320,6 +341,11 @@ std::uint64_t XFile::position() const noexcept {
 bool XFile::is_open() const noexcept {
   std::scoped_lock lock(io_mutex_);
   return vfs_file_ != nullptr && vfs_file_->is_open();
+}
+
+vfs::VfsFileAccess XFile::vfs_access() const noexcept {
+  std::scoped_lock lock(io_mutex_);
+  return (vfs_file_ != nullptr) ? vfs_file_->access() : vfs::VfsFileAccess::kReadOnly;
 }
 
 std::size_t XFile::directory_enum_index() const noexcept {

@@ -497,11 +497,13 @@ TEST_CASE("Sprint 2 D3D9-GAP-01: Live VdSwap frontbuffer untile, MetalFxPresente
   swap_7e3.fetch_words = tfc_7e3.words;
   swap_7e3.has_fetch = true;
   (void)gpu.SwapSurface(swap_7e3);
+  // S7-GPU-03: HDR (7e3 / FP16) Step 2 RGBA8 readbacks route through ACES Filmic + sRGB encode:
+  //   linear (0.75, 0.25, 0.50) -> ACES+sRGB ~= (223, 165, 206).
   REQUIRE(gpu.ReadbackLastFrameRGBA8(&rgba, &out_w, &out_h));
   const auto p_hdr = SamplePixel(rgba, k_w, 32U, 32U);
-  CHECK(std::abs(static_cast<int>(p_hdr[0]) - 191) <= 8);
-  CHECK(std::abs(static_cast<int>(p_hdr[1]) - 64) <= 8);
-  CHECK(std::abs(static_cast<int>(p_hdr[2]) - 128) <= 8);
+  CHECK(std::abs(static_cast<int>(p_hdr[0]) - 223) <= 8);
+  CHECK(std::abs(static_cast<int>(p_hdr[1]) - 165) <= 8);
+  CHECK(std::abs(static_cast<int>(p_hdr[2]) - 206) <= 8);
 
   // 3. Tiled 16_16_16_16_FLOAT frontbuffer via SwapSurface.
   constexpr std::uint32_t k_fb_f16_phys = 0x00880000U;
@@ -527,11 +529,12 @@ TEST_CASE("Sprint 2 D3D9-GAP-01: Live VdSwap frontbuffer untile, MetalFxPresente
   swap_f16.fetch_words = tfc_f16.words;
   swap_f16.has_fetch = true;
   (void)gpu.SwapSurface(swap_f16);
+  // linear (0.25, 0.75, 1.00) -> ACES+sRGB ~= (165, 223, 232).
   REQUIRE(gpu.ReadbackLastFrameRGBA8(&rgba, &out_w, &out_h));
   const auto p_f16 = SamplePixel(rgba, k_w, 32U, 32U);
-  CHECK(std::abs(static_cast<int>(p_f16[0]) - 64) <= 6);
-  CHECK(std::abs(static_cast<int>(p_f16[1]) - 191) <= 6);
-  CHECK(p_f16[2] >= 250U);
+  CHECK(std::abs(static_cast<int>(p_f16[0]) - 165) <= 6);
+  CHECK(std::abs(static_cast<int>(p_f16[1]) - 223) <= 6);
+  CHECK(std::abs(static_cast<int>(p_f16[2]) - 232) <= 6);
 
   // 4. Live CAMetalLayer + CAMetalDisplayLink + MetalFxPresenter (MTL4FXSpatialScaler 64->128)!
   @autoreleasepool {
@@ -571,8 +574,8 @@ TEST_CASE("Sprint 2 D3D9-GAP-01: Live VdSwap frontbuffer untile, MetalFxPresente
 
     REQUIRE(gpu.ReadbackLastFrameRGBA8(&rgba, &out_w, &out_h));
     const auto p_pres = SamplePixel(rgba, k_w, 32U, 32U);
-    CHECK(std::abs(static_cast<int>(p_pres[1]) - 191) <= 6);
-    CHECK(p_pres[2] >= 250U);
+    CHECK(std::abs(static_cast<int>(p_pres[1]) - 223) <= 6);
+    CHECK(std::abs(static_cast<int>(p_pres[2]) - 232) <= 6);
 
     gpu.DetachPresentationLayer();
   }
@@ -604,11 +607,12 @@ TEST_CASE("Sprint 2 D3D9-GAP-01: Live VdSwap frontbuffer untile, MetalFxPresente
   gpu.OnDraw(draw);
   (void)gpu.Swap(0U, k_w, k_h);
 
+  // S7-GPU-03: RGBA16Float RT0 (0.8, 0.4, 0.2) -> ACES+sRGB ~= (225, 194, 149).
   REQUIRE(gpu.ReadbackLastFrameRGBA8(&rgba, &out_w, &out_h));
   const auto p_msaa = SamplePixel(rgba, k_w, 32U, 32U);
-  CHECK(std::abs(static_cast<int>(p_msaa[0]) - 204) <= 6);
-  CHECK(std::abs(static_cast<int>(p_msaa[1]) - 102) <= 6);
-  CHECK(std::abs(static_cast<int>(p_msaa[2]) - 51) <= 6);
+  CHECK(std::abs(static_cast<int>(p_msaa[0]) - 225) <= 6);
+  CHECK(std::abs(static_cast<int>(p_msaa[1]) - 194) <= 6);
+  CHECK(std::abs(static_cast<int>(p_msaa[2]) - 149) <= 6);
 
   // 6. OnResolve -> Swap(resolved_phys, w, h) (without explicit fetch_words) lookup test!
   constexpr std::uint32_t k_resolve_phys = 0x00940000U;

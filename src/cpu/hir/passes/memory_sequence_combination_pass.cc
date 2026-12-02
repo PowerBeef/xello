@@ -1577,6 +1577,9 @@ bool MemorySequenceCombinationPass::Run(HIRModule& module, const CompilerOptions
   if (HoistLoopInvariantBigEndianSwaps(module)) {
     changed = true;
   }
+  if (!module.IsCfgValid()) {
+    cfa.Run(module, options);
+  }
   return changed;
 }
 

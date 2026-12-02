@@ -170,7 +170,8 @@ struct XmaWorkResult {
 //    subframe skip rules.
 //  - Decodes real XMA1/XMA2 frames via embedded LGPL-2.1 libavcodec.dylib.
 //  - Clean silence/reset recovery prevents permanent muted contexts on malformed streams.
-class XmaContext {
+// Aligned to Apple Silicon 128-byte cache lines to eliminate false sharing across 320 contexts.
+class alignas(128) XmaContext {
  public:
   XmaContext() = default;
   ~XmaContext();

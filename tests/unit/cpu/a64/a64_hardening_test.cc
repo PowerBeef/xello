@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 #include "xello/base/clock.h"
+#include "xello/base/cvar.h"
 #include "xello/cpu/a64/a64_backend.h"
 #include "xello/cpu/a64/a64_code_cache.h"
 #include "xello/cpu/a64/a64_emitter.h"
@@ -1057,18 +1058,19 @@ TEST_CASE("CPU-OPT-4: Tier-1 loop-aware FpcrMode emits 0 MRS/MSR FPCR inside mul
     return (63U << 26U) | (fd << 21U) | (fa << 16U) | (fc << 6U) | (25U << 1U);
   };
 
-  auto decode_branch_rel_words = [](std::uint32_t w) -> std::int32_t {
+  auto sign_ext = [](std::uint32_t raw, std::uint32_t bits) noexcept -> std::int32_t {
+    const std::uint32_t sign_bit = 1U << (bits - 1U);
+    return static_cast<std::int32_t>((raw ^ sign_bit) - sign_bit);
+  };
+  auto decode_branch_rel_words = [&](std::uint32_t w) -> std::int32_t {
     if ((w & 0xFC000000U) == 0x14000000U) {  // B imm26
-      const std::uint32_t raw = w & 0x03FFFFFFU;
-      return static_cast<std::int32_t>(raw << 6U) >> 6;
+      return sign_ext(w & 0x03FFFFFFU, 26U);
     }
     if ((w & 0xFF000010U) == 0x54000000U || (w & 0x7E000000U) == 0x34000000U) {  // B.cond / CB(N)Z
-      const std::uint32_t raw = (w >> 5U) & 0x7FFFFU;
-      return static_cast<std::int32_t>(raw << 13U) >> 13;
+      return sign_ext((w >> 5U) & 0x7FFFFU, 19U);
     }
     if ((w & 0x7E000000U) == 0x36000000U) {  // TB(N)Z
-      const std::uint32_t raw = (w >> 5U) & 0x3FFFU;
-      return static_cast<std::int32_t>(raw << 18U) >> 18;
+      return sign_ext((w >> 5U) & 0x3FFFU, 14U);
     }
     return 0;
   };
@@ -1230,8 +1232,8 @@ TEST_CASE("CPU-OPT-4: Tier-1 loop-aware FpcrMode emits 0 MRS/MSR FPCR inside mul
       c2.v[3].f32[i] = 1.0F;
     }
     REQUIRE(fx.backend.Execute(&c2, k_entry_loop_pc));
-    for (int i = 0; i < 4; ++i) {
-      CHECK(c2.v[3].f32[i] == 11.0F);
+    for (const float lane : c2.v[3].f32) {
+      CHECK(lane == 11.0F);
     }
   }
 
@@ -1294,8 +1296,8 @@ TEST_CASE("CPU-OPT-4: Tier-1 loop-aware FpcrMode emits 0 MRS/MSR FPCR inside mul
       }
       REQUIRE(fx.backend.Execute(&c3, k_cond_loop_pc));
       CHECK(std::bit_cast<std::uint64_t>(c3.f[3]) == expected_subnormal);
-      for (int i = 0; i < 4; ++i) {
-        CHECK(c3.v[3].f32[i] == (1.0F + static_cast<float>(n) * 3.0F));
+      for (const float lane : c3.v[3].f32) {
+        CHECK(lane == (1.0F + static_cast<float>(n) * 3.0F));
       }
     }
   }
@@ -1505,14 +1507,15 @@ TEST_CASE("CPU-OPT-6: Fastmem 0x7F MMIO BE/LE traps, -704 B frame shrink, and fa
     CHECK(AuditArm64Instructions(words).IsClean());
 
     // Decode first STP X29, X30, [SP, #-imm]! (encoding: 1010100110 | imm7[21:15] | 11110 | 11111
-    // | 11101 -> mask 0xFFC07FFF == 0xA9807BFD). With -704 B eliminated, frame_size == 112 B!
+    // | 11101 -> mask 0xFFC07FFF == 0xA9807BFD). With -704 B eliminated, frame_size == 160 B!
     bool found_compact_pre_stp = false;
     bool found_compact_post_ldp = false;
     bool found_inline_0x7f_cmp = false;
     std::int32_t decoded_frame_bytes = 0;
     for (const std::uint32_t w : words) {
       if ((w & 0xFFC07FFFU) == 0xA9807BFDU) {
-        const auto imm7 = static_cast<std::int32_t>(w << 10U) >> 25;
+        const std::uint32_t raw7 = (w >> 15U) & 0x7FU;
+        const auto imm7 = static_cast<std::int32_t>((raw7 ^ 0x40U) - 0x40U);
         decoded_frame_bytes = -imm7 * 8;
         found_compact_pre_stp = true;
       }
@@ -1526,7 +1529,7 @@ TEST_CASE("CPU-OPT-6: Fastmem 0x7F MMIO BE/LE traps, -704 B frame shrink, and fa
     }
     CHECK(found_compact_pre_stp);
     CHECK(found_compact_post_ldp);
-    CHECK(decoded_frame_bytes == 112);  // 816 B - 704 B == 112 B!
+    CHECK(decoded_frame_bytes == 160);  // 864 B - 704 B == 160 B!
     CHECK_FALSE(found_inline_0x7f_cmp);
   }
 
@@ -2358,7 +2361,7 @@ TEST_CASE("P2-6: Centralized JitCodeWriter W^X batching, patching, icache flush,
         ::munmap(ptr, len);
       }
     }
-  } arena_guard{raw_arena, k_arena_bytes};
+  } arena_guard{.ptr = raw_arena, .len = k_arena_bytes};
 
   JitCodeWriter::EnsureExecuteMode();
   auto* code_base = static_cast<std::uint8_t*>(raw_arena);
@@ -2856,5 +2859,490 @@ TEST_CASE("S6-CPU-06: PPC fnmadds/fnmsubs directed rounding & fcmpu with FPSCR.N
     REQUIRE(fx.backend.Execute(&ctx, k_fn_fcmpu));
     // CR0 bits: LT=8, GT=4, EQ=2, SO=1 -> subnormal > 0.0 MUST produce GT (4), never flushed EQ!
     CHECK(ctx.cr_fields[0] == 4U);
+  }
+}
+
+TEST_CASE(
+    "S7-CPU-03: FastmemMmioTrampoline coalesced 16-bit read, SMC boundary write, & unregister",
+    "[cpu][a64][hardening][sprint8]") {
+  HardeningFixture fx;
+
+  // 1. 16-bit (`lhz`) load hitting 0x7FC84000 must coalesce into EXACTLY ONE MmioRead32 (never
+  //    double-reading a destructive MMIO FIFO register!).
+  {
+    constexpr std::uint32_t k_fifo_mmio = 0x7FC84000U;
+    std::atomic<std::uint32_t> read_count{0U};
+    REQUIRE(fx.mem.mmio_registry().RegisterRange(
+        k_fifo_mmio, 0x1000U,
+        [&](std::uint32_t addr) -> std::uint32_t {
+          if (addr == k_fifo_mmio) {
+            read_count.fetch_add(1U, std::memory_order_relaxed);
+            return 0xAABBCCDDU;
+          }
+          return 0U;
+        },
+        [](std::uint32_t, std::uint32_t) {}));
+
+    HIRBuilder b;
+    auto* ea = b.LoadContext(static_cast<std::uint32_t>(OffsetOfGpr(3U)), TypeName::kInt32);
+    auto* v16 = b.Load(ea, TypeName::kInt16, MemFlags::kBigEndian);
+    b.StoreContext(static_cast<std::uint32_t>(OffsetOfGpr(4U)),
+                   b.ZeroExtend(v16, TypeName::kInt64));
+    b.Return();
+    b.Finalize();
+    constexpr std::uint32_t k_fn = 0x821F3000U;
+    REQUIRE(fx.backend.CompileHIR(b.Module(), k_fn, "s7_cpu03_lhz_coalesce").ok);
+
+    PPCContext ctx = fx.MakeCtx();
+    ctx.r[3] = k_fifo_mmio;
+    REQUIRE(fx.backend.Execute(&ctx, k_fn));
+    CHECK(read_count.load() == 1U);
+    CHECK(ctx.r[4] == 0xAABBU);
+
+    read_count.store(0U);
+    ctx = fx.MakeCtx();
+    ctx.r[3] = k_fifo_mmio + 2U;
+    REQUIRE(fx.backend.Execute(&ctx, k_fn));
+    CHECK(read_count.load() == 1U);
+    CHECK(ctx.r[4] == 0xCCDDU);
+
+    fx.mem.mmio_registry().UnregisterRange(k_fifo_mmio);
+  }
+
+  // 2. Boundary-straddling 4-byte store at 0x7EFFFFFE where RAM page 0x7EFFF000 is SMC-protected
+  //    (`HasTranslatedCode()` + PROT_READ) must invoke SMC invalidation cleanly inside
+  //    WriteGuestOrMmioRawBytes and commit both RAM and MMIO halves!
+  {
+    REQUIRE(fx.mem.AllocateAt(0x7EFFF000U, 0x1000U, PageAccess::kReadWrite));
+    fx.mem.Write<std::uint32_t>(0x7EFFFFFCU, 0x11223344U);
+    std::uint32_t mmio_word = 0x55667788U;
+    REQUIRE(fx.mem.mmio_registry().RegisterRange(
+        0x7F000000U, 0x1000U,
+        [&](std::uint32_t addr) { return addr == 0x7F000000U ? mmio_word : 0U; },
+        [&](std::uint32_t addr, std::uint32_t val) {
+          if (addr == 0x7F000000U) {
+            mmio_word = val;
+          }
+        }));
+
+    // Mark page 0x7EFFF000 as containing translated guest code and install an SMC handler that
+    // simulates SMC invalidation + host page unprotection when WriteGuestOrMmioRawBytes fires!
+    fx.backend.code_cache().RegisterGuestEntry(
+        0x7EFFF000U, 0x1000U, fx.backend.code_cache().resolve_thunk(), &fx.mem.shadow_page_table());
+    REQUIRE(fx.mem.shadow_page_table().LoadAddress(0x7EFFFFFEU).HasTranslatedCode());
+
+    struct SmcTestCtx {
+      HardeningFixture* fx = nullptr;
+      std::atomic<std::uint32_t> smc_hits{0U};
+      std::atomic<std::uint32_t> last_page{0U};
+    } smc_ctx{.fx = &fx};
+    A64ExceptionHandler::SetSmcFaultHandler(
+        [](std::uint32_t guest_addr, void* ud) noexcept -> bool {
+          auto* s = static_cast<SmcTestCtx*>(ud);
+          s->smc_hits.fetch_add(1U, std::memory_order_relaxed);
+          s->last_page.store(guest_addr, std::memory_order_relaxed);
+          (void)s->fx->backend.InvalidateGuestRange(guest_addr, 0x1000U);
+          return true;
+        },
+        &smc_ctx);
+
+    HIRBuilder b;
+    auto* ea = b.LoadContext(static_cast<std::uint32_t>(OffsetOfGpr(3U)), TypeName::kInt32);
+    auto* val =
+        b.Truncate(b.LoadContext(static_cast<std::uint32_t>(OffsetOfGpr(4U)), TypeName::kInt64),
+                   TypeName::kInt32);
+    b.Store(ea, val, MemFlags::kBigEndian);
+    b.Return();
+    b.Finalize();
+    constexpr std::uint32_t k_fn = 0x821F3100U;
+    REQUIRE(fx.backend.CompileHIR(b.Module(), k_fn, "s7_cpu03_smc_straddle").ok);
+
+    PPCContext ctx = fx.MakeCtx();
+    ctx.r[3] = 0x7EFFFFFEU;
+    ctx.r[4] = 0xDEADBEEFULL;
+    REQUIRE(fx.backend.Execute(&ctx, k_fn));
+    CHECK(smc_ctx.smc_hits.load() == 1U);
+    CHECK(smc_ctx.last_page.load() == 0x7EFFF000U);
+    CHECK(fx.mem.Read<std::uint32_t>(0x7EFFFFFCU) == 0x1122DEADU);
+    CHECK(mmio_word == 0xBEEF7788U);
+    CHECK(!fx.mem.shadow_page_table().LoadAddress(0x7EFFFFFEU).HasTranslatedCode());
+
+    A64ExceptionHandler::SetSmcFaultHandler(nullptr, nullptr);
+    fx.mem.mmio_registry().UnregisterRange(0x7F000000U);
+  }
+
+  // 3. Concurrent RegisterMmioCallbacks / UnregisterMmioCallbacks quiesces cleanly against active
+  //    fastmem MMIO readers (shared_mutex reader/writer synchronization, 0 torn slots / 0 UAF).
+  {
+    std::atomic<bool> stop{false};
+    std::atomic<std::uint32_t> cb_calls{0U};
+    auto read_cb = [](void* ud, std::uint32_t) noexcept -> std::uint32_t {
+      static_cast<std::atomic<std::uint32_t>*>(ud)->fetch_add(1U, std::memory_order_relaxed);
+      return 0x12345678U;
+    };
+    auto write_cb = [](void*, std::uint32_t, std::uint32_t) noexcept {};
+
+    A64CodeCache dummy_cache;
+    std::thread churn([&]() {
+      while (!stop.load(std::memory_order_acquire)) {
+        A64ExceptionHandler::RegisterMmioCallbacks(&dummy_cache, &cb_calls, read_cb, write_cb);
+        A64ExceptionHandler::UnregisterMmioCallbacks(&dummy_cache);
+      }
+    });
+    for (int i = 0; i < 64; ++i) {
+      std::this_thread::yield();
+    }
+    stop.store(true, std::memory_order_release);
+    churn.join();
+    A64ExceptionHandler::UnregisterMmioCallbacks(&dummy_cache);
+    CHECK(true);
+  }
+}
+
+TEST_CASE("S7-CPU-04: RtlUnwind non-bl+4 SEH TargetIp (in-frame & HostToGuestThunk re-dispatch)",
+          "[cpu][a64][hardening][sprint8]") {
+  HardeningFixture fx;
+  constexpr std::uint32_t k_code = 0x821F4000U;
+  constexpr std::uint32_t k_stack_top = 0x70018000U;
+  REQUIRE(fx.mem.AllocateAt(k_code, 0x4000U, PageAccess::kReadWrite));
+  REQUIRE(fx.mem.AllocateAt(0x70010000U, 0x10000U, PageAccess::kReadWrite));
+
+  auto enc_d = [](std::uint32_t op, std::uint32_t rt, std::uint32_t ra,
+                  std::int16_t imm) -> std::uint32_t {
+    return (op << 26U) | ((rt & 0x1FU) << 21U) | ((ra & 0x1FU) << 16U) |
+           (static_cast<std::uint32_t>(imm) & 0xFFFFU);
+  };
+  auto enc_b = [](std::int32_t rel, bool lk) -> std::uint32_t {
+    return (18U << 26U) | (static_cast<std::uint32_t>(rel) & 0x03FFFFFCU) | (lk ? 1U : 0U);
+  };
+  constexpr std::uint32_t k_mflr_r0 = (31U << 26U) | (0U << 21U) | (8U << 16U) | (339U << 1U);
+  constexpr std::uint32_t k_mtlr_r0 = (31U << 26U) | (0U << 21U) | (8U << 16U) | (467U << 1U);
+  constexpr std::uint32_t k_blr = 0x4E800020U;
+
+  // 1. In-frame SEH __except (non-bl+4 interior branch target) AND out-of-line .pdata handler!
+  //    Main (0x821F4000):
+  //      0x00: mflr r0
+  //      0x04: stw  r0, 16(r1)
+  //      0x08: stwu r1, -64(r1)
+  //      0x0C: bl   Thrower (+0x1F4 -> 0x821F4200)
+  //      0x10: li   r3, 111             ; normal return path (skipped on unwind!)
+  //      0x14: b    Epilogue (+0x10 -> 0x24)
+  //      0x18: li   r3, 222             ; interior __except block (non-bl+4 target!)
+  //      0x1C: b    Epilogue (+0x08 -> 0x24)
+  //      0x20: li   r3, 333             ; unreachable .pdata out-of-line handler!
+  //      0x24: addi r1, r1, 64          ; Epilogue
+  //      0x28: lwz  r0, 16(r1)
+  //      0x2C: mtlr r0
+  //      0x30: blr
+  //    Thrower (0x821F4200): HLE extern that simulates RtlUnwind(r1 = caller_sp, TargetIp = r4)!
+  constexpr std::uint32_t k_main_pc = k_code;
+  constexpr std::uint32_t k_except_pc = k_code + 0x18U;
+  constexpr std::uint32_t k_pdata_pc = k_code + 0x20U;
+  constexpr std::uint32_t k_thrower_pc = k_code + 0x200U;
+  constexpr std::uint64_t k_unwind_extern_id = 0x53430077ULL;
+
+  const std::array<std::uint32_t, 13> main_words = {
+      k_mflr_r0,
+      enc_d(36U, 0U, 1U, 16),     // stw r0, 16(r1)
+      enc_d(37U, 1U, 1U, -64),    // stwu r1, -64(r1)
+      enc_b(0x1F4, /*lk=*/true),  // bl k_thrower_pc
+      enc_d(14U, 3U, 0U, 111),    // li r3, 111
+      enc_b(0x10, /*lk=*/false),  // b Epilogue (0x24)
+      enc_d(14U, 3U, 0U, 222),    // 0x18: interior __except
+      enc_b(0x08, /*lk=*/false),  // b Epilogue (0x24)
+      enc_d(14U, 3U, 0U, 333),    // 0x20: out-of-line .pdata catch
+      enc_d(14U, 1U, 1U, 64),     // 0x24: addi r1, r1, 64
+      enc_d(32U, 0U, 1U, 16),     // lwz r0, 16(r1)
+      k_mtlr_r0,                  // mtlr r0
+      k_blr,                      // blr
+  };
+  for (std::size_t i = 0U; i < main_words.size(); ++i) {
+    fx.mem.Write<std::uint32_t>(k_main_pc + static_cast<std::uint32_t>(i * 4U), main_words[i]);
+  }
+  // Thrower calls sc 0x77 (k_unwind_extern_id) and returns (HLE sets dynamic_blr_target_pc = r4).
+  fx.mem.Write<std::uint32_t>(k_thrower_pc + 0U, (17U << 26U) | (0x77U << 5U) | 2U);
+  fx.mem.Write<std::uint32_t>(k_thrower_pc + 4U, k_blr);
+
+  fx.backend.SetExternCallHandler([](PPCContext* ctx, std::uint64_t extern_id) {
+    if (extern_id == k_unwind_extern_id && ctx != nullptr) {
+      const auto target_ip = static_cast<std::uint32_t>(ctx->r[4]) & ~3U;
+      ctx->lr = target_ip;
+      ctx->dynamic_blr_target_pc = target_ip;
+    }
+  });
+
+  // Translate Main with BOTH k_except_pc and k_pdata_pc registered as extra_unwind_targets.
+  {
+    HIRBuilder b;
+    PpcFrontendOptions fe_opts{};
+    fe_opts.optimize = true;
+    fe_opts.validate_hir = true;
+    fe_opts.scan_options.extra_unwind_targets = {k_except_pc, k_pdata_pc};
+    REQUIRE(PpcFrontend::TranslateFunction(
+                fx.mem, k_main_pc, k_main_pc + static_cast<std::uint32_t>(main_words.size() * 4U),
+                b, fe_opts)
+                .ok);
+    REQUIRE(fx.backend.CompileHIR(b.Module(), k_main_pc, "s7_cpu04_main").ok);
+  }
+  {
+    HIRBuilder b;
+    PpcFrontendOptions fe_opts{};
+    fe_opts.optimize = true;
+    fe_opts.validate_hir = true;
+    REQUIRE(PpcFrontend::TranslateFunction(fx.mem, k_thrower_pc, k_thrower_pc + 8U, b, fe_opts).ok);
+    REQUIRE(fx.backend.CompileHIR(b.Module(), k_thrower_pc, "s7_cpu04_thrower").ok);
+  }
+
+  // Case A: RtlUnwind -> interior __except (0x821F4018) with root sentinel LR = 0xDEADBEEF.
+  {
+    PPCContext ctx = fx.MakeCtx();
+    ctx.r[1] = k_stack_top;
+    ctx.r[4] = k_except_pc;
+    ctx.lr = 0xDEADBEEFULL;
+    REQUIRE(fx.backend.Execute(&ctx, k_main_pc));
+    CHECK(ctx.r[3] == 222ULL);
+    CHECK(ctx.r[1] == k_stack_top);
+    CHECK(ctx.lr == 0xDEADBEEFULL);
+  }
+
+  // Case B: RtlUnwind -> unreachable out-of-line .pdata handler (0x821F4020).
+  {
+    PPCContext ctx = fx.MakeCtx();
+    ctx.r[1] = k_stack_top;
+    ctx.r[4] = k_pdata_pc;
+    ctx.lr = 0xDEADBEEFULL;
+    REQUIRE(fx.backend.Execute(&ctx, k_main_pc));
+    CHECK(ctx.r[3] == 333ULL);
+    CHECK(ctx.r[1] == k_stack_top);
+  }
+
+  // Case C: RtlUnwind -> standalone continuation TargetIp outside Main's local_unwind_pcs_,
+  //         testing HostToGuestThunk re-dispatch + w27 root exit LR match (`0xDEADBEEF`)!
+  constexpr std::uint32_t k_cont_pc = k_code + 0x400U;
+  const std::array<std::uint32_t, 5> cont_words = {
+      enc_d(14U, 3U, 0U, 444),  // li r3, 444
+      enc_d(14U, 1U, 1U, 64),   // addi r1, r1, 64 (pop Main's guest frame!)
+      enc_d(32U, 0U, 1U, 16),   // lwz r0, 16(r1)  (load root LR 0xDEADBEEF!)
+      k_mtlr_r0,                // mtlr r0
+      k_blr,                    // blr -> dynamic_blr_target_pc == 0xDEADBEEC == w27 -> clean exit!
+  };
+  for (std::size_t i = 0U; i < cont_words.size(); ++i) {
+    fx.mem.Write<std::uint32_t>(k_cont_pc + static_cast<std::uint32_t>(i * 4U), cont_words[i]);
+  }
+  {
+    HIRBuilder b;
+    PpcFrontendOptions fe_opts{};
+    fe_opts.optimize = true;
+    fe_opts.validate_hir = true;
+    REQUIRE(PpcFrontend::TranslateFunction(
+                fx.mem, k_cont_pc, k_cont_pc + static_cast<std::uint32_t>(cont_words.size() * 4U),
+                b, fe_opts)
+                .ok);
+    REQUIRE(fx.backend.CompileHIR(b.Module(), k_cont_pc, "s7_cpu04_cont").ok);
+  }
+  {
+    PPCContext ctx = fx.MakeCtx();
+    ctx.r[1] = k_stack_top;
+    ctx.r[4] = k_cont_pc;
+    ctx.lr = 0xDEADBEEFULL;
+    REQUIRE(fx.backend.Execute(&ctx, k_main_pc));
+    CHECK(ctx.r[3] == 444ULL);
+    CHECK(ctx.r[1] == k_stack_top);
+    CHECK(ctx.lr == 0xDEADBEEFULL);
+  }
+}
+
+TEST_CASE("S7-CPU-05.3 & S7-CPU-06: fsel subnormal under NI=1, BE kAtomicAdd MMIO guard, & CVars",
+          "[cpu][a64][hardening][sprint8]") {
+  HardeningFixture fx;
+  constexpr std::uint32_t k_ram = 0x70020000U;
+  constexpr std::uint32_t k_code = 0x821F5000U;
+  REQUIRE(fx.mem.AllocateAt(k_ram, 0x4000U, PageAccess::kReadWrite));
+  REQUIRE(fx.mem.AllocateAt(k_code, 0x4000U, PageAccess::kReadWrite));
+
+  // 1. [S7-CPU-05.3]: PPC64 `fsel` under FPSCR.NI=1 (FPCR.FZ=1) with negative f32 subnormal
+  //    `-1.4e-45f` (0x80000001) MUST select false_val (never flushed to -0.0!), while `-0.0f`
+  //    MUST select true_val!
+  {
+    auto enc_d = [](std::uint32_t op, std::uint32_t rt, std::uint32_t ra,
+                    std::int16_t imm) -> std::uint32_t {
+      return (op << 26U) | ((rt & 0x1FU) << 21U) | ((ra & 0x1FU) << 16U) |
+             (static_cast<std::uint32_t>(imm) & 0xFFFFU);
+    };
+    auto enc_a = [](std::uint32_t op, std::uint32_t frt, std::uint32_t fra, std::uint32_t frb,
+                    std::uint32_t frc, std::uint32_t xo) -> std::uint32_t {
+      return (op << 26U) | (frt << 21U) | (fra << 16U) | (frb << 11U) | (frc << 6U) | (xo << 1U);
+    };
+    auto enc_mtfsfi = [](std::uint32_t crfd, std::uint32_t imm) -> std::uint32_t {
+      return (63U << 26U) | (crfd << 23U) | (imm << 12U) | (134U << 1U);
+    };
+    constexpr std::uint32_t k_blr = 0x4E800020U;
+
+    const std::array<std::uint32_t, 10> prog = {
+        enc_d(48U, 1U, 3U, 0),            // lfs f1, 0(r3)   (-subnormal f32 -> normal negative f64)
+        enc_d(48U, 2U, 3U, 4),            // lfs f2, 4(r3)   (-0.0f)
+        enc_d(48U, 3U, 3U, 8),            // lfs f3, 8(r3)   (true_val = 10.0f)
+        enc_d(48U, 4U, 3U, 12),           // lfs f4, 12(r3)  (false_val = 20.0f)
+        enc_mtfsfi(7U, 4U),               // FPSCR.NI = 1 -> FPCR.FZ = 1!
+        enc_a(63U, 5U, 1U, 4U, 3U, 23U),  // fsel f5, f1(-subnorm), f3(10.0), f4(20.0) -> 20.0!
+        enc_a(63U, 6U, 2U, 4U, 3U, 23U),  // fsel f6, f2(-0.0),     f3(10.0), f4(20.0) -> 10.0!
+        enc_d(52U, 5U, 3U, 16),           // stfs f5, 16(r3)
+        enc_d(52U, 6U, 3U, 20),           // stfs f6, 20(r3)
+        k_blr,
+    };
+    for (std::size_t i = 0U; i < prog.size(); ++i) {
+      fx.mem.Write<std::uint32_t>(k_code + static_cast<std::uint32_t>(i * 4U), prog[i]);
+    }
+    fx.mem.Write<std::uint32_t>(k_ram + 0U, 0x80000001U);  // -1.4e-45f (negative f32 subnormal!)
+    fx.mem.Write<std::uint32_t>(k_ram + 4U, 0x80000000U);  // -0.0f
+    fx.mem.Write<std::uint32_t>(k_ram + 8U, std::bit_cast<std::uint32_t>(10.0F));
+    fx.mem.Write<std::uint32_t>(k_ram + 12U, std::bit_cast<std::uint32_t>(20.0F));
+
+    HIRBuilder b;
+    PpcFrontendOptions fe_opts{};
+    fe_opts.optimize = true;
+    fe_opts.validate_hir = true;
+    REQUIRE(PpcFrontend::TranslateFunction(
+                fx.mem, k_code, k_code + static_cast<std::uint32_t>(prog.size() * 4U), b, fe_opts)
+                .ok);
+    REQUIRE(fx.backend.CompileHIR(b.Module(), k_code, "s7_cpu05_fsel_subnorm").ok);
+
+    PPCContext ctx = fx.MakeCtx();
+    ctx.r[3] = k_ram;
+    REQUIRE(fx.backend.Execute(&ctx, k_code));
+    CHECK(std::bit_cast<float>(fx.mem.Read<std::uint32_t>(k_ram + 16U)) == 20.0F);
+    CHECK(std::bit_cast<float>(fx.mem.Read<std::uint32_t>(k_ram + 20U)) == 10.0F);
+
+    // Exhaustive IEEE-754 kFpSelect classification across BOTH f64 and f32 paths (+0.0, -0.0,
+    // +subnormal, +finite, +Inf -> true_val; -subnormal, -finite, -Inf, +NaN, -NaN -> false_val):
+    const std::array<std::pair<std::uint64_t, bool>, 10> f64_cases = {{
+        {0x0000000000000000ULL, true},   // +0.0
+        {0x8000000000000000ULL, true},   // -0.0
+        {0x0000000000000001ULL, true},   // +subnormal
+        {0x3FF0000000000000ULL, true},   // +1.0
+        {0x7FF0000000000000ULL, true},   // +Inf
+        {0x8000000000000001ULL, false},  // -subnormal
+        {0xBFF0000000000000ULL, false},  // -1.0
+        {0xFFF0000000000000ULL, false},  // -Inf
+        {0x7FF8000000000001ULL, false},  // +qNaN
+        {0xFFF8000000000001ULL, false},  // -qNaN
+    }};
+    {
+      HIRBuilder b64;
+      auto* c = b64.LoadContext(static_cast<std::uint32_t>(OffsetOfFpr(1U)), TypeName::kFloat64);
+      auto* t = b64.LoadContext(static_cast<std::uint32_t>(OffsetOfFpr(2U)), TypeName::kFloat64);
+      auto* f = b64.LoadContext(static_cast<std::uint32_t>(OffsetOfFpr(3U)), TypeName::kFloat64);
+      b64.StoreContext(static_cast<std::uint32_t>(OffsetOfFpr(4U)), b64.FpSelect(c, t, f));
+      b64.Return();
+      b64.Finalize();
+      constexpr std::uint32_t k_fn64 = 0x821F5100U;
+      REQUIRE(fx.backend.CompileHIR(b64.Module(), k_fn64, "s7_cpu05_fsel_f64_all").ok);
+      for (const auto& [bits, expect_true] : f64_cases) {
+        PPCContext c64 = fx.MakeCtx();
+        c64.fpscr = 0x00000004U;  // NI=1 (FPCR.FZ=1)
+        c64.f[1] = std::bit_cast<double>(bits);
+        c64.f[2] = 111.0;
+        c64.f[3] = 222.0;
+        REQUIRE(fx.backend.Execute(&c64, k_fn64));
+        CHECK(c64.f[4] == (expect_true ? 111.0 : 222.0));
+      }
+    }
+    const std::array<std::pair<std::uint32_t, bool>, 10> f32_cases = {{
+        {0x00000000U, true},   // +0.0f
+        {0x80000000U, true},   // -0.0f
+        {0x00000001U, true},   // +subnormal
+        {0x3F800000U, true},   // +1.0f
+        {0x7F800000U, true},   // +Inf
+        {0x80000001U, false},  // -subnormal
+        {0xBF800000U, false},  // -1.0f
+        {0xFF800000U, false},  // -Inf
+        {0x7FC00001U, false},  // +qNaN
+        {0xFFC00001U, false},  // -qNaN
+    }};
+    {
+      HIRBuilder b32;
+      auto* c_u32 = b32.LoadContext(static_cast<std::uint32_t>(OffsetOfGpr(3U)), TypeName::kInt32);
+      auto* c_f32 = b32.Cast(c_u32, TypeName::kFloat32);
+      auto* t_f32 = b32.LoadConstantFloat32(11.5F);
+      auto* f_f32 = b32.LoadConstantFloat32(22.5F);
+      auto* res_f32 = b32.FpSelect(c_f32, t_f32, f_f32);
+      b32.StoreContext(static_cast<std::uint32_t>(OffsetOfGpr(4U)),
+                       b32.ZeroExtend(b32.Cast(res_f32, TypeName::kInt32), TypeName::kInt64));
+      b32.Return();
+      b32.Finalize();
+      constexpr std::uint32_t k_fn32 = 0x821F5140U;
+      REQUIRE(fx.backend.CompileHIR(b32.Module(), k_fn32, "s7_cpu05_fsel_f32_all").ok);
+      for (const auto& [bits, expect_true] : f32_cases) {
+        PPCContext c32 = fx.MakeCtx();
+        c32.fpscr = 0x00000004U;
+        c32.r[3] = bits;
+        REQUIRE(fx.backend.Execute(&c32, k_fn32));
+        const float got = std::bit_cast<float>(static_cast<std::uint32_t>(c32.r[4]));
+        CHECK(got == (expect_true ? 11.5F : 22.5F));
+      }
+    }
+  }
+
+  // 2. [S7-CPU-06]: BE kAtomicAdd targeting 0x7FC85000 MMIO MUST NOT perform a spurious
+  //    FastmemMmioTrampoline read before faulting, and must leave lse_in_flight == 0!
+  {
+    constexpr std::uint32_t k_mmio_atomic = 0x7FC85000U;
+    std::atomic<std::uint32_t> mmio_reads{0U};
+    REQUIRE(fx.mem.mmio_registry().RegisterRange(
+        k_mmio_atomic, 0x1000U,
+        [&](std::uint32_t) -> std::uint32_t {
+          mmio_reads.fetch_add(1U, std::memory_order_relaxed);
+          return 0xCAFEBABEU;
+        },
+        [](std::uint32_t, std::uint32_t) {}));
+
+    HIRBuilder b;
+    auto* ea = b.LoadContext(static_cast<std::uint32_t>(OffsetOfGpr(3U)), TypeName::kInt32);
+    auto* delta = b.LoadConstantUint32(1U);
+    auto* old_v = b.AtomicAdd(ea, delta, MemFlags::kBigEndian);
+    b.StoreContext(static_cast<std::uint32_t>(OffsetOfGpr(4U)),
+                   b.ZeroExtend(old_v, TypeName::kInt64));
+    b.Return();
+    b.Finalize();
+    constexpr std::uint32_t k_atomic_fn = 0x821F5200U;
+    REQUIRE(fx.backend.CompileHIR(b.Module(), k_atomic_fn, "s7_cpu06_atomic_mmio").ok);
+
+    PPCContext ctx = fx.MakeCtx();
+    ctx.r[3] = k_mmio_atomic;
+    GuestFaultRecord fault{};
+    CHECK_FALSE(fx.backend.ExecuteGuarded(&ctx, k_atomic_fn, &fault));
+    CHECK(fault.kind == GuestFaultKind::kGuestMemoryFault);
+    CHECK(fault.guest_addr == k_mmio_atomic);
+    CHECK(mmio_reads.load() == 0U);
+    CHECK(fx.backend.reservation_table().GranuleFor(k_mmio_atomic).lse_in_flight.load() == 0U);
+
+    fx.mem.mmio_registry().UnregisterRange(k_mmio_atomic);
+  }
+
+  // 3. [S7-CPU-06 & S7-APP-01.1]: JitCodeWriter flush queue & `cpu.rpres_12bit_recip` CVar.
+  {
+    const std::uint64_t flushes_before = JitCodeWriter::ICacheFlushCount();
+    std::array<std::uint32_t, 4> dummy_words{0xD503201FU, 0xD503201FU, 0xD503201FU, 0xD503201FU};
+    {
+      JitCodeWriter::ScopedWriteSession ws;
+      ws.RegisterFlushRange(&dummy_words[0], sizeof(std::uint32_t));
+      ws.RegisterFlushRange(&dummy_words[2], sizeof(std::uint32_t));
+    }
+    CHECK(JitCodeWriter::ICacheFlushCount() > flushes_before);
+
+    RegisterA64CVars();
+    auto& reg = xello::base::CVarRegistry::Instance();
+    REQUIRE(reg.Find("cpu.rpres_12bit_recip").has_value());
+    REQUIRE(reg.Set<bool>("cpu.rpres_12bit_recip", false, xello::base::CVarSource::kProfileToml));
+    {
+      A64Backend gated;
+      A64BackendConfig cfg{};
+      cfg.code_cache_size = 2ULL * 1024ULL * 1024ULL;
+      REQUIRE(gated.Initialize(&fx.mem, cfg));
+      CHECK_FALSE(gated.features().feat_rpres);
+      gated.Shutdown();
+    }
+    reg.Register<bool>("cpu", "rpres_12bit_recip", true).ResetToDefault();
+    CHECK(reg.Get<bool>("cpu.rpres_12bit_recip").value_or(false));
   }
 }

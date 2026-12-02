@@ -132,16 +132,43 @@ void XObject::Release() noexcept {
 }
 
 void XObject::RetainHandle() noexcept {
-  handle_ref_count_.fetch_add(1, std::memory_order_relaxed);
+  handle_ref_count_.fetch_add(1, std::memory_order_seq_cst);
   Retain();
 }
 
 void XObject::ReleaseHandle() noexcept {
-  const std::int32_t prev = handle_ref_count_.fetch_sub(1, std::memory_order_acq_rel);
+  const std::int32_t prev = handle_ref_count_.fetch_sub(1, std::memory_order_seq_cst);
   if (prev == 1) {
     OnAllHandlesClosed();
   }
   Release();
+}
+
+void XObject::RetainPointerReference() noexcept {
+  guest_pointer_ref_count_.fetch_add(1, std::memory_order_seq_cst);
+  Retain();
+}
+
+bool XObject::ReleasePointerReference() noexcept {
+  std::int32_t cur = guest_pointer_ref_count_.load(std::memory_order_seq_cst);
+  while (cur > 0) {
+    if (guest_pointer_ref_count_.compare_exchange_weak(cur, cur - 1, std::memory_order_seq_cst,
+                                                       std::memory_order_seq_cst)) {
+      if (cur == 1) {
+        OnPointerReferencesZero();
+      }
+      Release();
+      return true;
+    }
+  }
+  return false;
+}
+
+void XObject::DrainGuestPointerReferencesForShutdown() noexcept {
+  const std::int32_t leaked = guest_pointer_ref_count_.exchange(0, std::memory_order_seq_cst);
+  for (std::int32_t i = 0; i < leaked; ++i) {
+    Release();
+  }
 }
 
 WaitCoordinator& XObject::wait_coordinator() const noexcept {

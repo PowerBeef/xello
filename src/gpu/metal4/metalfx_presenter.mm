@@ -48,6 +48,7 @@ using namespace metal;
 constant uint kPresentOutputSdrAces = 1u;
 constant uint kPresentOutputSdrReinhard = 2u;
 constant uint kPresentOutputEdrLinear = 3u;
+constant uint kPresentOutputLinearHdrPassthrough = 4u;
 
 constant uint kPresentFlagSrc7e3Decode = 1u << 0u;
 constant uint kPresentFlagSrcSrgbToLinear = 1u << 1u;
@@ -144,7 +145,7 @@ inline float3 decode_xenos_pwl_rgb(float3 rgb) {
 }
 
 inline float3 clamp_sub_lsb_black_rgb(float3 rgb) {
-  constexpr float kSubLsbFloor = 0.5f / (12.92f * 255.0f);
+  constexpr float kSubLsbFloor = 1.05f / (4.0f * 255.0f);
   return select(rgb, float3(0.0f), rgb < float3(kSubLsbFloor));
 }
 
@@ -243,6 +244,9 @@ fragment float4 present_edr_fragment(PresentBlitVertexOut in [[stage_in]],
   }
   const float out_alpha =
       ((params.flags & kPresentFlagForceOpaqueAlpha) != 0u) ? 1.0f : sample_rgba.a;
+  if (params.output_mode == kPresentOutputLinearHdrPassthrough) {
+    return float4(max(rgb, float3(0.0f)), out_alpha);
+  }
   if (params.output_mode == kPresentOutputEdrLinear) {
     const float paper_scale = (params.paper_white_scale > 0.0f) ? params.paper_white_scale : 1.0f;
     rgb *= paper_scale;
@@ -506,9 +510,13 @@ bool SetError(std::string* out, std::string_view msg) {
   }];
 
   const auto wall_start = std::chrono::steady_clock::now();
-  id<MTL4CommandBuffer> cbs[1] = {cmd_buf};
-  [queue commit:cbs count:1 options:opts];
-  const std::uint64_t fence_val = context->SignalFence();
+  std::uint64_t fence_val = 0U;
+  {
+    std::scoped_lock qlock(context->impl()->queue_submit_mutex);
+    id<MTL4CommandBuffer> cbs[1] = {cmd_buf};
+    [queue commit:cbs count:1 options:opts];
+    fence_val = context->impl()->SignalFenceLocked();
+  }
 
   const dispatch_time_t timeout = dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC);
   const long sem_res = dispatch_semaphore_wait(feedback_sem, timeout);
@@ -811,10 +819,18 @@ struct MetalFxPresenter::Impl {
   MetalFxPresenterConfig config{};
   MetalFxCapabilities capabilities{};
 
+  static constexpr std::size_t k_present_params_ring_slots = 16U;
+
+  struct CmdBufFenceState {
+    id<MTLFence> fence = nil;
+    bool primed_by_metalfx = false;
+  };
+
   id<MTLDevice> device = nil;
   id<MTL4Compiler> compiler = nil;
-  id<MTLFence> metalfx_fence = nil;
-  bool fence_primed_by_metalfx = false;
+  // S7-GPU-04: Per-MTL4CommandBuffer fence tracking so concurrent main-frame and VRR command
+  // buffers never wait on or clobber another command buffer's MetalFX fence state.
+  std::unordered_map<const void*, CmdBufFenceState> cmdbuf_fences;
 
   // Active MetalFX 4.1 scalers & cached descriptors.
   id<MTL4FXSpatialScaler> spatial_scaler = nil;
@@ -890,13 +906,53 @@ struct MetalFxPresenter::Impl {
     return pso;
   }
 
-  void PrimeFenceForMetalFx(id<MTL4CommandBuffer> cmd_buf, Metal4BarrierTracker* barrier_tracker) {
-    if (metalfx_fence == nil || cmd_buf == nil) {
-      return;
+  [[nodiscard]] CmdBufFenceState* GetOrCreateCmdBufFenceLocked(id<MTL4CommandBuffer> cmd_buf) {
+    if (cmd_buf == nil || device == nil) {
+      return nullptr;
+    }
+    const void* key = (__bridge const void*)cmd_buf;
+    if (const auto it = cmdbuf_fences.find(key); it != cmdbuf_fences.end()) {
+      return &it->second;
+    }
+    if (cmdbuf_fences.size() >= 32U) {
+      for (auto it = cmdbuf_fences.begin(); it != cmdbuf_fences.end();) {
+        if (!it->second.primed_by_metalfx) {
+          it = cmdbuf_fences.erase(it);
+        } else {
+          ++it;
+        }
+      }
+    }
+    id<MTLFence> fence = [device newFence];
+    if (fence != nil) {
+      fence.label = @"Xello-MetalFX-CmdBufFence";
+    }
+    auto [inserted, _] = cmdbuf_fences.emplace(key, CmdBufFenceState{.fence = fence});
+    return &inserted->second;
+  }
+
+  [[nodiscard]] id<MTLFence> ConsumePrimedFenceLocked(id<MTL4CommandBuffer> cmd_buf) {
+    if (cmd_buf == nil) {
+      return nil;
+    }
+    const void* key = (__bridge const void*)cmd_buf;
+    const auto it = cmdbuf_fences.find(key);
+    if (it == cmdbuf_fences.end() || !it->second.primed_by_metalfx || it->second.fence == nil) {
+      return nil;
+    }
+    it->second.primed_by_metalfx = false;
+    return it->second.fence;
+  }
+
+  id<MTLFence> PrimeFenceForMetalFx(id<MTL4CommandBuffer> cmd_buf,
+                                    Metal4BarrierTracker* barrier_tracker) {
+    CmdBufFenceState* state = GetOrCreateCmdBufFenceLocked(cmd_buf);
+    if (state == nullptr || state->fence == nil || cmd_buf == nil) {
+      return nil;
     }
     id<MTL4ComputeCommandEncoder> sync_enc = [cmd_buf computeCommandEncoder];
     if (sync_enc == nil) {
-      return;
+      return nil;
     }
     sync_enc.label = @"Xello-MetalFX-PreSync";
     if (barrier_tracker != nullptr) {
@@ -919,15 +975,16 @@ struct MetalFxPresenter::Impl {
                              beforeStages:MTLStageDispatch
                         visibilityOptions:MTL4VisibilityOptionDevice];
       }
-      [sync_enc updateFence:metalfx_fence afterEncoderStages:MTLStageDispatch];
+      [sync_enc updateFence:state->fence afterEncoderStages:MTLStageDispatch];
       barrier_tracker->EndEncoder();
     } else {
       [sync_enc barrierAfterQueueStages:(MTLStageFragment | MTLStageDispatch | MTLStageBlit)
                            beforeStages:MTLStageDispatch
                       visibilityOptions:MTL4VisibilityOptionDevice];
-      [sync_enc updateFence:metalfx_fence afterEncoderStages:MTLStageDispatch];
+      [sync_enc updateFence:state->fence afterEncoderStages:MTLStageDispatch];
     }
     [sync_enc endEncoding];
+    return state->fence;
   }
 };
 
@@ -997,11 +1054,9 @@ bool MetalFxPresenter::Initialize(Metal4Context* context, const MetalFxPresenter
       return false;
     }
 
-    // 2. Create MTLFence for untracked Metal 4 <-> MetalFX resource synchronization.
-    impl_->metalfx_fence = [impl_->device newFence];
-    if (impl_->metalfx_fence != nil) {
-      impl_->metalfx_fence.label = @"Xello-MetalFX-Fence";
-    }
+    // 2. Reserve per-command-buffer MetalFX fence map (populated lazily per MTL4CommandBuffer).
+    impl_->cmdbuf_fences.clear();
+    impl_->cmdbuf_fences.reserve(8U);
 
     // 3. Load presentation shader library (bundled metallib -> on-disk .metal -> embedded MSL).
     NSArray<NSString*>* required_fns = @[
@@ -1061,7 +1116,7 @@ bool MetalFxPresenter::Initialize(Metal4Context* context, const MetalFxPresenter
     impl_->present_params_stride = AlignUp256(sizeof(shaders::PresentBlitParams));
     impl_->present_params_slot = 0U;
     impl_->present_params_buf = [impl_->device
-        newBufferWithLength:(impl_->present_params_stride * Metal4Context::max_frames_in_flight)
+        newBufferWithLength:(impl_->present_params_stride * Impl::k_present_params_ring_slots)
                     options:(MTLResourceStorageModeShared |
                              MTLResourceHazardTrackingModeUntracked)];
     if (impl_->present_params_buf != nil) {
@@ -1123,8 +1178,7 @@ void MetalFxPresenter::Shutdown() {
   impl_->has_temporal_desc = false;
   impl_->spatial_scaler = nil;
   impl_->has_spatial_desc = false;
-  impl_->metalfx_fence = nil;
-  impl_->fence_primed_by_metalfx = false;
+  impl_->cmdbuf_fences.clear();
   impl_->compiler = nil;
   impl_->device = nil;
   impl_->context = nullptr;
@@ -1389,16 +1443,18 @@ bool MetalFxPresenter::EncodeSpatialUpscale(void* mtl4_command_buffer, void* src
     const std::uint32_t eff_h =
         (input_content_height != 0U) ? input_content_height : impl_->spatial_desc.input_height;
 
-    impl_->PrimeFenceForMetalFx(cmd_buf, barrier_tracker);
+    id<MTLFence> cb_fence = impl_->PrimeFenceForMetalFx(cmd_buf, barrier_tracker);
 
     impl_->spatial_scaler.colorTexture = src_tex;
     impl_->spatial_scaler.outputTexture = dst_tex;
     impl_->spatial_scaler.inputContentWidth = eff_w;
     impl_->spatial_scaler.inputContentHeight = eff_h;
-    impl_->spatial_scaler.fence = impl_->metalfx_fence;
+    impl_->spatial_scaler.fence = cb_fence;
 
     [impl_->spatial_scaler encodeToCommandBuffer:cmd_buf];
-    impl_->fence_primed_by_metalfx = (impl_->metalfx_fence != nil);
+    if (auto* state = impl_->GetOrCreateCmdBufFenceLocked(cmd_buf); state != nullptr) {
+      state->primed_by_metalfx = (cb_fence != nil);
+    }
 
     if (barrier_tracker != nullptr) {
       barrier_tracker->BeginEncoder(EncoderDomain::kCompute);
@@ -1449,7 +1505,7 @@ bool MetalFxPresenter::EncodeTemporalUpscale(void* mtl4_command_buffer, void* sr
                                         ? params.input_content_height
                                         : impl_->temporal_desc.input_height;
 
-    impl_->PrimeFenceForMetalFx(cmd_buf, barrier_tracker);
+    id<MTLFence> cb_fence = impl_->PrimeFenceForMetalFx(cmd_buf, barrier_tracker);
 
     id<MTL4FXTemporalScaler> scaler = impl_->temporal_scaler;
     scaler.colorTexture = color_tex;
@@ -1479,10 +1535,12 @@ bool MetalFxPresenter::EncodeTemporalUpscale(void* mtl4_command_buffer, void* sr
     scaler.preExposure = params.pre_exposure;
     scaler.depthReversed = params.depth_reversed ? YES : NO;
     scaler.reset = params.reset ? YES : NO;
-    scaler.fence = impl_->metalfx_fence;
+    scaler.fence = cb_fence;
 
     [scaler encodeToCommandBuffer:cmd_buf];
-    impl_->fence_primed_by_metalfx = (impl_->metalfx_fence != nil);
+    if (auto* state = impl_->GetOrCreateCmdBufFenceLocked(cmd_buf); state != nullptr) {
+      state->primed_by_metalfx = (cb_fence != nil);
+    }
 
     if (barrier_tracker != nullptr) {
       barrier_tracker->BeginEncoder(EncoderDomain::kCompute);
@@ -1543,7 +1601,7 @@ bool MetalFxPresenter::EncodeFrameInterpolation(
                                         ? params.content_height
                                         : impl_->interpolator_desc.input_height;
 
-    impl_->PrimeFenceForMetalFx(cmd_buf, barrier_tracker);
+    id<MTLFence> cb_fence = impl_->PrimeFenceForMetalFx(cmd_buf, barrier_tracker);
 
     id<MTL4FXFrameInterpolator> interp = impl_->frame_interpolator;
     interp.colorTexture = color_tex;
@@ -1581,10 +1639,12 @@ bool MetalFxPresenter::EncodeFrameInterpolation(
     interp.uiTextureComposited = params.ui_texture_composited ? YES : NO;
     interp.shouldResetHistory = params.should_reset_history ? YES : NO;
     interp.depthReversed = params.depth_reversed ? YES : NO;
-    interp.fence = impl_->metalfx_fence;
+    interp.fence = cb_fence;
 
     [interp encodeToCommandBuffer:cmd_buf];
-    impl_->fence_primed_by_metalfx = (impl_->metalfx_fence != nil);
+    if (auto* state = impl_->GetOrCreateCmdBufFenceLocked(cmd_buf); state != nullptr) {
+      state->primed_by_metalfx = (cb_fence != nil);
+    }
 
     if (barrier_tracker != nullptr) {
       barrier_tracker->BeginEncoder(EncoderDomain::kCompute);
@@ -1639,7 +1699,7 @@ bool MetalFxPresenter::EncodePresentBlit(void* mtl4_command_buffer, void* src_co
     if (params_gpu_addr == 0U) {
       const std::size_t slot_offset = impl_->present_params_slot * impl_->present_params_stride;
       impl_->present_params_slot =
-          (impl_->present_params_slot + 1U) % Metal4Context::max_frames_in_flight;
+          (impl_->present_params_slot + 1U) % Impl::k_present_params_ring_slots;
       auto* dst_bytes =
           static_cast<std::uint8_t*>(impl_->present_params_buf.contents) + slot_offset;
       std::memcpy(dst_bytes, &params, sizeof(params));
@@ -1657,9 +1717,8 @@ bool MetalFxPresenter::EncodePresentBlit(void* mtl4_command_buffer, void* src_co
     }
     enc.label = @"Xello-PresentEDR-Blit";
 
-    if (impl_->fence_primed_by_metalfx && impl_->metalfx_fence != nil) {
-      [enc waitForFence:impl_->metalfx_fence beforeEncoderStages:MTLStageFragment];
-      impl_->fence_primed_by_metalfx = false;
+    if (id<MTLFence> primed_fence = impl_->ConsumePrimedFenceLocked(cmd_buf); primed_fence != nil) {
+      [enc waitForFence:primed_fence beforeEncoderStages:MTLStageFragment];
     }
 
     if (barrier_tracker != nullptr) {
@@ -2012,9 +2071,13 @@ MetalFxVerifyResult MetalFxPresenter::VerifySpatialUpscale(std::uint32_t input_w
 
     // Readback center pixel with fence wait + device visibility barrier.
     id<MTL4ComputeCommandEncoder> rb_enc = [impl_->bench_cmd_buf computeCommandEncoder];
-    if (impl_->metalfx_fence != nil) {
-      [rb_enc waitForFence:impl_->metalfx_fence beforeEncoderStages:MTLStageBlit];
-      impl_->fence_primed_by_metalfx = false;
+    if (id<MTLFence> primed_fence =
+            [&]() {
+              std::scoped_lock lock(impl_->mutex);
+              return impl_->ConsumePrimedFenceLocked(impl_->bench_cmd_buf);
+            }();
+        primed_fence != nil) {
+      [rb_enc waitForFence:primed_fence beforeEncoderStages:MTLStageBlit];
     }
     [rb_enc barrierAfterQueueStages:(MTLStageDispatch | MTLStageFragment)
                        beforeStages:MTLStageBlit
@@ -2251,9 +2314,13 @@ MetalFxVerifyResult MetalFxPresenter::VerifyTemporalUpscale(const TemporalScaler
     const std::uint32_t sample_x = params.output_offset.x + (desc.output_width / 2U);
     const std::uint32_t sample_y = params.output_offset.y + (desc.output_height / 2U);
     id<MTL4ComputeCommandEncoder> rb_enc = [impl_->bench_cmd_buf computeCommandEncoder];
-    if (impl_->metalfx_fence != nil) {
-      [rb_enc waitForFence:impl_->metalfx_fence beforeEncoderStages:MTLStageBlit];
-      impl_->fence_primed_by_metalfx = false;
+    if (id<MTLFence> primed_fence =
+            [&]() {
+              std::scoped_lock lock(impl_->mutex);
+              return impl_->ConsumePrimedFenceLocked(impl_->bench_cmd_buf);
+            }();
+        primed_fence != nil) {
+      [rb_enc waitForFence:primed_fence beforeEncoderStages:MTLStageBlit];
     }
     [rb_enc barrierAfterQueueStages:(MTLStageDispatch | MTLStageFragment)
                        beforeStages:MTLStageBlit
@@ -2503,9 +2570,13 @@ MetalFxVerifyResult MetalFxPresenter::VerifyFrameInterpolation(
         const std::uint32_t sample_x = params.output_offset.x + (desc.output_width / 2U);
         const std::uint32_t sample_y = params.output_offset.y + (desc.output_height / 2U);
         id<MTL4ComputeCommandEncoder> rb_enc = [impl_->bench_cmd_buf computeCommandEncoder];
-        if (impl_->metalfx_fence != nil) {
-          [rb_enc waitForFence:impl_->metalfx_fence beforeEncoderStages:MTLStageBlit];
-          impl_->fence_primed_by_metalfx = false;
+        if (id<MTLFence> primed_fence =
+                [&]() {
+                  std::scoped_lock lock(impl_->mutex);
+                  return impl_->ConsumePrimedFenceLocked(impl_->bench_cmd_buf);
+                }();
+            primed_fence != nil) {
+          [rb_enc waitForFence:primed_fence beforeEncoderStages:MTLStageBlit];
         }
         [rb_enc barrierAfterQueueStages:(MTLStageDispatch | MTLStageFragment)
                            beforeStages:MTLStageBlit

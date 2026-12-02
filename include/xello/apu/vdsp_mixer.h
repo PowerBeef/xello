@@ -15,6 +15,13 @@ namespace xello::apu {
 
 inline constexpr double min_drift_resample_ratio = 0.995;
 inline constexpr double max_drift_resample_ratio = 1.005;
+inline constexpr double min_multirate_step_ratio = 0.125;
+inline constexpr double max_multirate_step_ratio = 4.0;
+inline constexpr std::uint32_t min_multirate_sample_rate_hz = 8000U;
+inline constexpr std::uint32_t max_multirate_sample_rate_hz = 192000U;
+inline constexpr std::uint32_t multirate_sinc_taps = 16U;
+inline constexpr std::uint32_t multirate_sinc_half_taps = multirate_sinc_taps / 2U;
+inline constexpr std::uint32_t multirate_buffer_capacity = 2048U;
 inline constexpr std::uint32_t mixer_max_block_frames = 1024U;
 inline constexpr std::uint32_t mixer_reservoir_capacity = 2048U;
 inline constexpr std::uint32_t mixer_history_samples = 3U;
@@ -118,8 +125,6 @@ class VdspMixer {
                           std::uint32_t out_channels) noexcept;
 
   // Pre-allocated fixed scratch buffers (zero heap allocations on RT path).
-  alignas(16) std::array<float, mixer_max_block_frames> const_inv_sqrt2_{};
-  alignas(16) std::array<float, mixer_max_block_frames> const_lfe_gain_{};
   alignas(16) std::array<float, mixer_max_block_frames> scratch_center_{};
   alignas(16) std::array<std::int16_t, xaudio_frame_floats> scratch_pcm16_{};
   alignas(
@@ -130,6 +135,7 @@ class VdspMixer {
       std::array<std::array<float, mixer_history_samples>, xaudio_channels> single_frame_history_{};
   double single_frame_phase_ = 1.0;
   bool single_frame_primed_ = false;
+  bool single_frame_unity_history_valid_ = false;
 
   // Continuous streaming reservoir for AUHAL variable-size RT render callbacks.
   // First 3 samples of each channel hold cubic-Hermite history (indices 0, 1, 2).
@@ -138,6 +144,96 @@ class VdspMixer {
   std::uint32_t reservoir_count_ = 0U;  // Valid new samples beyond the 3 history slots.
   double reservoir_phase_ = 1.0;        // Fractional index in [1.0, 1.0 + reservoir_count_).
   double current_ratio_ = 1.0;
+};
+
+struct MultiRateConfig {
+  std::uint32_t source_rate_hz = xaudio_sample_rate_hz;
+  std::uint32_t target_rate_hz = xaudio_sample_rate_hz;
+  std::uint32_t channels = 2U;  // 1..xaudio_channels
+  double pitch_ratio = 1.0;     // Voice pitch ratio (e.g. engine RPM, clamped to [0.125, 4.0]).
+  double drift_ratio = 1.0;     // Fractional crystal-drift ratio in [0.995, 1.005].
+};
+
+// Zero-allocation pure-C++23 polyphase windowed-sinc multi-rate resampler + Accelerate vDSP mixer
+// supporting 22.05 / 24 / 32 / 44.1 / 48 kHz (and arbitrary [8..192] kHz) streams with fractional
+// crystal-drift compensation, click-free mid-stream rate/pitch transitions, and seamless loop wrap.
+class MultiRateResampler {
+ public:
+  struct PolyphaseTable;
+
+  MultiRateResampler() noexcept;
+  explicit MultiRateResampler(const MultiRateConfig& config) noexcept;
+  ~MultiRateResampler() = default;
+
+  MultiRateResampler(const MultiRateResampler&) = delete;
+  MultiRateResampler& operator=(const MultiRateResampler&) = delete;
+  MultiRateResampler(MultiRateResampler&&) = delete;
+  MultiRateResampler& operator=(MultiRateResampler&&) = delete;
+
+  void Reset() noexcept;
+  void Configure(const MultiRateConfig& config) noexcept;
+  void SetSourceRateHz(std::uint32_t source_rate_hz) noexcept;
+  void SetPitchRatio(double pitch_ratio) noexcept;
+  void SetDriftRatio(double drift_ratio) noexcept;
+
+  [[nodiscard]] std::uint32_t source_rate_hz() const noexcept { return source_rate_hz_; }
+  [[nodiscard]] std::uint32_t target_rate_hz() const noexcept { return target_rate_hz_; }
+  [[nodiscard]] std::uint32_t channels() const noexcept { return channels_; }
+  [[nodiscard]] double current_step_ratio() const noexcept { return current_step_; }
+  [[nodiscard]] double target_step_ratio() const noexcept { return target_step_; }
+  [[nodiscard]] std::uint32_t AvailableInputFrames() const noexcept { return input_count_; }
+  [[nodiscard]] std::uint32_t FreeInputCapacity() const noexcept {
+    return (input_count_ < multirate_buffer_capacity) ? (multirate_buffer_capacity - input_count_)
+                                                      : 0U;
+  }
+
+  // Pushes planar float32 input samples into the streaming history buffer (zero heap allocations).
+  // Returns the number of input frames accepted.
+  [[nodiscard]] std::uint32_t PushPlanar(const float* const* channel_ptrs,
+                                         std::uint32_t num_channels,
+                                         std::uint32_t frame_count) noexcept;
+
+  // Pushes host-endian interleaved PCM16 (e.g. decoded XMA2 subframes) using Accelerate
+  // vDSP_vflt16 + vDSP_vsmul. Zero heap allocations. Returns input frames accepted.
+  [[nodiscard]] std::uint32_t PushInterleavedPcm16(const std::int16_t* pcm_interleaved,
+                                                   std::uint32_t num_channels,
+                                                   std::uint32_t frame_count) noexcept;
+
+  // Resamples up to `max_out_frames` into planar float32 output channels (zero heap allocations).
+  // Returns exact output frames written.
+  [[nodiscard]] std::uint32_t ProcessPlanar(float* const* out_channel_ptrs,
+                                            std::uint32_t out_channels,
+                                            std::uint32_t max_out_frames) noexcept;
+
+  // Resamples and mixes directly into a 256-sample 6ch AudioFrame with per-voice gain via
+  // Accelerate vDSP_vsma (zero heap allocations). Mono sources pan equally to FL/FR.
+  [[nodiscard]] std::uint32_t MixIntoFrame(AudioFrame* dst_frame, float gain,
+                                           std::uint32_t max_out_frames = xaudio_frame_samples,
+                                           bool clip_output = false) noexcept;
+
+ private:
+  void RecomputeTargetStep() noexcept;
+  void PrimeHistoryFromLeadingSamples(std::uint32_t appended_frames) noexcept;
+  [[nodiscard]] float EvaluateSincSample(std::uint32_t ch, std::uint32_t idx, double frac,
+                                         double step_ratio) const noexcept;
+
+  const PolyphaseTable* table_ = nullptr;
+  std::uint32_t source_rate_hz_ = xaudio_sample_rate_hz;
+  std::uint32_t target_rate_hz_ = xaudio_sample_rate_hz;
+  std::uint32_t channels_ = 2U;
+  double pitch_ratio_ = 1.0;
+  double drift_ratio_ = 1.0;
+  double target_step_ = 1.0;
+  double current_step_ = 1.0;
+  double phase_ = static_cast<double>(multirate_sinc_half_taps);
+  std::uint32_t input_count_ = 0U;
+  bool primed_ = false;
+
+  alignas(16) std::array<std::array<float, multirate_buffer_capacity + multirate_sinc_half_taps>,
+                         xaudio_channels> buffer_{};
+  alignas(16) std::array<std::int16_t, multirate_buffer_capacity> scratch_pcm16_{};
+  alignas(
+      16) std::array<std::array<float, xaudio_frame_samples>, xaudio_channels> scratch_mix_out_{};
 };
 
 }  // namespace xello::apu

@@ -36,8 +36,9 @@ namespace {
 
 class DirectoryVfsFile final : public vfs::VfsFile {
  public:
-  explicit DirectoryVfsFile(vfs::VfsEntry* entry) noexcept
-      : vfs::VfsFile(entry, vfs::VfsFileAccess::kReadOnly) {}
+  explicit DirectoryVfsFile(const std::shared_ptr<vfs::VfsEntry>& entry) noexcept
+      : vfs::VfsFile(entry.get(), entry, entry ? entry->device_shared() : nullptr,
+                     vfs::VfsFileAccess::kReadOnly) {}
 
   vfs::VfsStatus ReadSync(std::span<std::byte> /*buffer*/, std::uint64_t /*byte_offset*/,
                           std::size_t* out_bytes_read) override {
@@ -48,37 +49,107 @@ class DirectoryVfsFile final : public vfs::VfsFile {
   }
 };
 
-[[nodiscard]] bool WildcardMatchIgnoreCase(std::string_view pattern,
-                                           std::string_view text) noexcept {
-  if (pattern.empty() || pattern == "*" || pattern == "*.*") {
+// Authentic Xbox 360 / Windows NT wildcard matcher (FsRtlIsNameInExpression semantics).
+// Supports standard '*', '?' as well as NT/XDK DOS wildcards translated by FindFirstFileA:
+//   '<' (DOS_STAR): matches 0+ chars, not consuming the final '.' in text
+//   '>' (DOS_QM):   matches 1 char (not final '.'), or 0 chars at '.' or end-of-name
+//   '"' (DOS_DOT):  matches '.' or 0 chars at end-of-name
+// Also matches trailing ".*" against extensionless names (e.g. "save*.*" vs "save01").
+// Iterative O(|pattern| * |text|) DP with zero exponential backtracking.
+[[nodiscard]] bool WildcardMatchIgnoreCase(std::string_view pattern, std::string_view text) {
+  if (pattern.empty() || pattern == "*" || pattern == "*.*" || pattern == R"(<"<)") {
     return true;
   }
-  std::size_t p = 0U;
-  std::size_t t = 0U;
-  std::size_t star_idx = std::string_view::npos;
-  std::size_t match_idx = 0U;
 
-  while (t < text.size()) {
-    if (p < pattern.size() &&
-        (pattern[p] == '?' || std::tolower(static_cast<unsigned char>(pattern[p])) ==
-                                  std::tolower(static_cast<unsigned char>(text[t])))) {
-      ++p;
-      ++t;
-    } else if (p < pattern.size() && pattern[p] == '*') {
-      star_idx = p++;
-      match_idx = t;
-    } else if (star_idx != std::string_view::npos) {
-      p = star_idx + 1U;
-      t = ++match_idx;
+  const std::size_t text_len = text.size();
+  const std::size_t last_dot = text.rfind('.');
+  constexpr std::size_t k_stack_cap = 264U;
+  std::array<std::uint8_t, k_stack_cap> stack_curr{};
+  std::array<std::uint8_t, k_stack_cap> stack_next{};
+  std::vector<std::uint8_t> heap_curr;
+  std::vector<std::uint8_t> heap_next;
+
+  std::uint8_t* curr = stack_curr.data();
+  std::uint8_t* next = stack_next.data();
+  if (text_len + 1U > k_stack_cap) {
+    heap_curr.assign(text_len + 1U, 0U);
+    heap_next.assign(text_len + 1U, 0U);
+    curr = heap_curr.data();
+    next = heap_next.data();
+  }
+  curr[0] = 1U;
+
+  for (std::size_t p = 0U; p < pattern.size(); ++p) {
+    std::fill_n(next, text_len + 1U, static_cast<std::uint8_t>(0U));
+    const char pc = pattern[p];
+    if (pc == '*') {
+      bool active = false;
+      for (std::size_t t = 0U; t <= text_len; ++t) {
+        active = active || (curr[t] != 0U);
+        if (active) {
+          next[t] = 1U;
+        }
+      }
+    } else if (pc == '<') {
+      // DOS_STAR: 0+ characters, stopping before the final '.' in `text`.
+      bool active = false;
+      for (std::size_t t = 0U; t <= text_len; ++t) {
+        active = active || (curr[t] != 0U);
+        if (active) {
+          next[t] = 1U;
+        }
+        if (t < text_len && t == last_dot) {
+          active = false;
+        }
+      }
+    } else if (pc == '?') {
+      for (std::size_t t = 0U; t < text_len; ++t) {
+        if (curr[t] != 0U) {
+          next[t + 1U] = 1U;
+        }
+      }
+    } else if (pc == '>') {
+      // DOS_QM: 0 chars at '.' or end-of-name; 1 char otherwise (not final '.').
+      for (std::size_t t = 0U; t <= text_len; ++t) {
+        if (curr[t] == 0U) {
+          continue;
+        }
+        if (t == text_len || text[t] == '.') {
+          next[t] = 1U;
+        }
+        if (t < text_len && t != last_dot) {
+          next[t + 1U] = 1U;
+        }
+      }
+    } else if (pc == '"') {
+      // DOS_DOT: matches literal '.' or 0 chars at end-of-name.
+      for (std::size_t t = 0U; t <= text_len; ++t) {
+        if (curr[t] == 0U) {
+          continue;
+        }
+        if (t < text_len && text[t] == '.') {
+          next[t + 1U] = 1U;
+        } else if (t == text_len) {
+          next[t] = 1U;
+        }
+      }
     } else {
-      return false;
+      const int lower_p = std::tolower(static_cast<unsigned char>(pc));
+      for (std::size_t t = 0U; t < text_len; ++t) {
+        if (curr[t] != 0U && std::tolower(static_cast<unsigned char>(text[t])) == lower_p) {
+          next[t + 1U] = 1U;
+        }
+      }
+      // Match trailing ".*" against extensionless filenames (e.g. "save*.*" -> "save01").
+      if (pc == '.' && (p + 2U == pattern.size()) && pattern[p + 1U] == '*' &&
+          curr[text_len] != 0U) {
+        next[text_len] = 1U;
+      }
     }
+    std::swap(curr, next);
   }
 
-  while (p < pattern.size() && pattern[p] == '*') {
-    ++p;
-  }
-  return p == pattern.size();
+  return curr[text_len] != 0U;
 }
 
 [[nodiscard]] std::string ResolveObjectAttributesFullPath(KernelState& ks,
@@ -225,17 +296,89 @@ void CompleteFileIoOperation(KernelState& ks, XboxkrnlState& krnl_state, XFile& 
   return status;
 }
 
-[[nodiscard]] std::optional<std::uint64_t> ReadOptionalFileOffset(const memory::Memory& mem,
-                                                                  std::uint32_t byte_offset_ptr) {
+enum class ParsedFileOffsetKind : std::uint8_t {
+  kCurrentPosition = 0U,
+  kEndOfFile = 1U,
+  kExplicit = 2U,
+  kInvalid = 3U,
+};
+
+struct ParsedFileOffset {
+  ParsedFileOffsetKind kind = ParsedFileOffsetKind::kCurrentPosition;
+  std::uint64_t value = 0ULL;
+};
+
+[[nodiscard]] bool IsGuestIoBufferMapped(const memory::Memory& mem, std::uint32_t guest_addr,
+                                         std::uint32_t length, bool require_write = false) noexcept;
+
+[[nodiscard]] ParsedFileOffset ReadGuestFileOffset(const memory::Memory& mem,
+                                                   std::uint32_t byte_offset_ptr) {
   if (byte_offset_ptr == 0U) {
-    return std::nullopt;
+    return ParsedFileOffset{.kind = ParsedFileOffsetKind::kCurrentPosition, .value = 0ULL};
+  }
+  if (!IsGuestIoBufferMapped(mem, byte_offset_ptr, sizeof(std::uint64_t))) {
+    return ParsedFileOffset{.kind = ParsedFileOffsetKind::kInvalid, .value = 0ULL};
   }
   const auto raw = static_cast<std::int64_t>(mem.Read<std::uint64_t>(byte_offset_ptr));
-  // NT special values: -1 (FILE_WRITE_TO_END_OF_FILE) and -2 (FILE_USE_FILE_POINTER_POSITION).
-  if (raw < 0) {
-    return std::nullopt;
+  // NT special values:
+  //   -1 (0xFFFFFFFFFFFFFFFF): FILE_WRITE_TO_END_OF_FILE
+  //   -2 (0xFFFFFFFFFFFFFFFE): FILE_USE_FILE_POINTER_POSITION
+  if (raw == -1) {
+    return ParsedFileOffset{.kind = ParsedFileOffsetKind::kEndOfFile, .value = 0ULL};
   }
-  return static_cast<std::uint64_t>(raw);
+  if (raw == -2) {
+    return ParsedFileOffset{.kind = ParsedFileOffsetKind::kCurrentPosition, .value = 0ULL};
+  }
+  if (raw < 0) {
+    return ParsedFileOffset{.kind = ParsedFileOffsetKind::kInvalid, .value = 0ULL};
+  }
+  return ParsedFileOffset{
+      .kind = ParsedFileOffsetKind::kExplicit,
+      .value = static_cast<std::uint64_t>(raw),
+  };
+}
+
+[[nodiscard]] std::span<std::byte> AcquireThreadLocalIoStagingBuffer(std::size_t desired_size) {
+  constexpr std::size_t k_max_io_chunk = 1024U * 1024U;
+  const std::size_t target = std::min<std::size_t>(desired_size, k_max_io_chunk);
+  thread_local std::vector<std::byte> tls_staging;
+  if (tls_staging.size() < target) {
+    tls_staging.resize(target);
+  }
+  return {tls_staging.data(), target};
+}
+
+[[nodiscard]] bool HasPathDriveOrRootPrefix(std::string_view path) noexcept {
+  if (path.empty()) {
+    return false;
+  }
+  if (path.front() == '\\' || path.front() == '/') {
+    return true;
+  }
+  for (std::size_t i = 0U; i < path.size(); ++i) {
+    const char c = path[i];
+    if (c == '\\' || c == '/') {
+      return false;
+    }
+    if (c == ':') {
+      return i > 0U;
+    }
+  }
+  return false;
+}
+
+[[nodiscard]] bool StartsWithDevicePrefixIgnoreCase(std::string_view path) noexcept {
+  constexpr std::string_view k_device_prefix = R"(\device\)";
+  if (path.size() < k_device_prefix.size()) {
+    return false;
+  }
+  for (std::size_t i = 0U; i < k_device_prefix.size(); ++i) {
+    if (std::tolower(static_cast<unsigned char>(path[i])) !=
+        static_cast<unsigned char>(k_device_prefix[i])) {
+      return false;
+    }
+  }
+  return true;
 }
 
 void CreateOrOpenFileImpl(KernelState& ks, cpu::ppc::PPCContext& ctx, std::uint32_t handle_ptr,
@@ -263,12 +406,11 @@ void CreateOrOpenFileImpl(KernelState& ks, cpu::ppc::PPCContext& ctx, std::uint3
   const bool is_sync =
       (create_options & (x_file_synchronous_io_alert | x_file_synchronous_io_nonalert)) != 0U;
 
-  vfs::VfsEntry* entry = vfs->ResolvePath(path);
+  std::shared_ptr<vfs::VfsEntry> entry = vfs->ResolvePathShared(path);
   std::uint32_t disposition_info = x_file_opened;
   bool truncate_after_open = false;
 
-  if (entry == nullptr &&
-      (create_disposition == x_file_open || create_disposition == x_file_overwrite)) {
+  if (!entry && (create_disposition == x_file_open || create_disposition == x_file_overwrite)) {
     if (HleThunkDispatcher::IsHleTraceEnabled()) {
       XELLO_LOG_INFO(base::LogCategory::kKernel,
                      "HLE-IO tid={} open('{}', disp={}, sync={}) -> NO_SUCH_FILE",
@@ -316,8 +458,8 @@ void CreateOrOpenFileImpl(KernelState& ks, cpu::ppc::PPCContext& ctx, std::uint3
     if ((file_attributes & static_cast<std::uint32_t>(vfs::VfsAttributes::kReadOnly)) != 0U) {
       vfs_attrs |= vfs::VfsAttributes::kReadOnly;
     }
-    const vfs::VfsStatus create_status = vfs->CreateEntry(path, vfs_attrs, &entry);
-    if (create_status != vfs::VfsStatus::kSuccess || entry == nullptr) {
+    const vfs::VfsStatus create_status = vfs->CreateEntryShared(path, vfs_attrs, &entry);
+    if (create_status != vfs::VfsStatus::kSuccess || !entry) {
       const std::uint32_t nt_err = VfsStatusToNtStatus(create_status);
       WriteGuestIoStatus(*mem, io_status_ptr, nt_err, 0U);
       ReturnStatus(ctx, nt_err);
@@ -378,8 +520,7 @@ void CreateOrOpenFileImpl(KernelState& ks, cpu::ppc::PPCContext& ctx, std::uint3
 }
 
 [[nodiscard]] bool IsGuestIoBufferMapped(const memory::Memory& mem, std::uint32_t guest_addr,
-                                         std::uint32_t length,
-                                         bool require_write = false) noexcept {
+                                         std::uint32_t length, bool require_write) noexcept {
   if (!mem.IsInitialized() || guest_addr == 0U || length == 0U) {
     return false;
   }
@@ -544,8 +685,17 @@ void NtReadFile(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     return;
   }
 
+  const ParsedFileOffset parsed_offset = ReadGuestFileOffset(*mem, byte_offset_ptr);
+  if (parsed_offset.kind == ParsedFileOffsetKind::kInvalid ||
+      parsed_offset.kind == ParsedFileOffsetKind::kEndOfFile) {
+    WriteGuestIoStatus(*mem, io_status_ptr, x_status_invalid_parameter, 0U);
+    ReturnStatus(ctx, x_status_invalid_parameter);
+    return;
+  }
   const std::optional<std::uint64_t> explicit_offset =
-      ReadOptionalFileOffset(*mem, byte_offset_ptr);
+      (parsed_offset.kind == ParsedFileOffsetKind::kExplicit)
+          ? std::optional<std::uint64_t>(parsed_offset.value)
+          : std::nullopt;
   std::uint64_t start_offset = 0ULL;
   const std::uint32_t prep_status = xfile->PrepareIoRange(
       explicit_offset, length, /*is_write=*/false, &start_offset, nullptr, nullptr);
@@ -563,8 +713,7 @@ void NtReadFile(KernelState& ks, cpu::ppc::PPCContext& ctx) {
         ks.IsTitleTerminationRequested()) {
       return x_status_cancelled;
     }
-    constexpr std::size_t k_max_io_chunk = 1024U * 1024U;
-    std::vector<std::byte> staging(std::min<std::size_t>(length, k_max_io_chunk));
+    const std::span<std::byte> staging = AcquireThreadLocalIoStagingBuffer(length);
     std::size_t total_read = 0U;
     std::uint32_t status = x_status_success;
     while (total_read < length) {
@@ -670,11 +819,8 @@ void NtReadFileScatter(KernelState& ks, cpu::ppc::PPCContext& ctx) {
         ReturnStatus(ctx, x_status_invalid_parameter);
         return;
       }
-      auto page_va = mem->Read<std::uint32_t>(seg_entry_va);
-      if (page_va == 0U) {
-        page_va = mem->Read<std::uint32_t>(seg_entry_va + 4U);
-      }
-      if (page_va == 0U) {
+      const auto page_va = mem->Read<std::uint32_t>(seg_entry_va);
+      if ((page_va & ~0xFFFU) == 0U) {
         break;
       }
       const auto step =
@@ -690,8 +836,17 @@ void NtReadFileScatter(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     }
   }
 
+  const ParsedFileOffset parsed_offset = ReadGuestFileOffset(*mem, byte_offset_ptr);
+  if (parsed_offset.kind == ParsedFileOffsetKind::kInvalid ||
+      parsed_offset.kind == ParsedFileOffsetKind::kEndOfFile) {
+    WriteGuestIoStatus(*mem, io_status_ptr, x_status_invalid_parameter, 0U);
+    ReturnStatus(ctx, x_status_invalid_parameter);
+    return;
+  }
   const std::optional<std::uint64_t> explicit_offset =
-      ReadOptionalFileOffset(*mem, byte_offset_ptr);
+      (parsed_offset.kind == ParsedFileOffsetKind::kExplicit)
+          ? std::optional<std::uint64_t>(parsed_offset.value)
+          : std::nullopt;
   std::uint64_t start_offset = 0ULL;
   const std::uint32_t prep_status = xfile->PrepareIoRange(
       explicit_offset, length, /*is_write=*/false, &start_offset, nullptr, nullptr);
@@ -801,11 +956,20 @@ void NtWriteFile(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     return;
   }
 
+  const ParsedFileOffset parsed_offset = ReadGuestFileOffset(*mem, byte_offset_ptr);
+  if (parsed_offset.kind == ParsedFileOffsetKind::kInvalid) {
+    WriteGuestIoStatus(*mem, io_status_ptr, x_status_invalid_parameter, 0U);
+    ReturnStatus(ctx, x_status_invalid_parameter);
+    return;
+  }
+  const bool append_to_eof = (parsed_offset.kind == ParsedFileOffsetKind::kEndOfFile);
   const std::optional<std::uint64_t> explicit_offset =
-      ReadOptionalFileOffset(*mem, byte_offset_ptr);
+      (parsed_offset.kind == ParsedFileOffsetKind::kExplicit)
+          ? std::optional<std::uint64_t>(parsed_offset.value)
+          : std::nullopt;
   std::uint64_t start_offset = 0ULL;
   const std::uint32_t prep_status = xfile->PrepareIoRange(
-      explicit_offset, length, /*is_write=*/true, &start_offset, nullptr, nullptr);
+      explicit_offset, length, /*is_write=*/true, &start_offset, nullptr, nullptr, append_to_eof);
   if (prep_status != x_status_success) {
     WriteGuestIoStatus(*mem, io_status_ptr, prep_status, 0U);
     ReturnStatus(ctx, prep_status);
@@ -820,8 +984,7 @@ void NtWriteFile(KernelState& ks, cpu::ppc::PPCContext& ctx) {
         ks.IsTitleTerminationRequested()) {
       return x_status_cancelled;
     }
-    constexpr std::size_t k_max_io_chunk = 1024U * 1024U;
-    std::vector<std::byte> staging(std::min<std::size_t>(length, k_max_io_chunk));
+    const std::span<std::byte> staging = AcquireThreadLocalIoStagingBuffer(length);
     std::size_t total_written = 0U;
     std::uint32_t status = x_status_success;
     while (total_written < length) {
@@ -919,11 +1082,8 @@ void NtWriteFileGather(KernelState& ks, cpu::ppc::PPCContext& ctx) {
         ReturnStatus(ctx, x_status_invalid_parameter);
         return;
       }
-      auto page_va = mem->Read<std::uint32_t>(seg_entry_va);
-      if (page_va == 0U) {
-        page_va = mem->Read<std::uint32_t>(seg_entry_va + 4U);
-      }
-      if (page_va == 0U) {
+      const auto page_va = mem->Read<std::uint32_t>(seg_entry_va);
+      if ((page_va & ~0xFFFU) == 0U) {
         break;
       }
       const auto step =
@@ -939,11 +1099,20 @@ void NtWriteFileGather(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     }
   }
 
+  const ParsedFileOffset parsed_offset = ReadGuestFileOffset(*mem, byte_offset_ptr);
+  if (parsed_offset.kind == ParsedFileOffsetKind::kInvalid) {
+    WriteGuestIoStatus(*mem, io_status_ptr, x_status_invalid_parameter, 0U);
+    ReturnStatus(ctx, x_status_invalid_parameter);
+    return;
+  }
+  const bool append_to_eof = (parsed_offset.kind == ParsedFileOffsetKind::kEndOfFile);
   const std::optional<std::uint64_t> explicit_offset =
-      ReadOptionalFileOffset(*mem, byte_offset_ptr);
+      (parsed_offset.kind == ParsedFileOffsetKind::kExplicit)
+          ? std::optional<std::uint64_t>(parsed_offset.value)
+          : std::nullopt;
   std::uint64_t start_offset = 0ULL;
   const std::uint32_t prep_status = xfile->PrepareIoRange(
-      explicit_offset, length, /*is_write=*/true, &start_offset, nullptr, nullptr);
+      explicit_offset, length, /*is_write=*/true, &start_offset, nullptr, nullptr, append_to_eof);
   if (prep_status != x_status_success) {
     WriteGuestIoStatus(*mem, io_status_ptr, prep_status, 0U);
     ReturnStatus(ctx, prep_status);
@@ -1219,6 +1388,110 @@ void NtSetInformationFile(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     case x_file_basic_information: {
       if (length < 40U) {
         status = x_status_info_length_mismatch;
+      }
+      break;
+    }
+    case x_file_rename_information: {
+      if (length < sizeof(GuestFileRenameInfo)) {
+        status = x_status_info_length_mismatch;
+        break;
+      }
+      if (ks.vfs() == nullptr || xfile->name().empty() ||
+          !IsGuestIoBufferMapped(*mem, file_info_ptr, sizeof(GuestFileRenameInfo))) {
+        status = x_status_invalid_parameter;
+        break;
+      }
+      GuestFileRenameInfo rename_info{};
+      mem->CopyFromGuest(&rename_info, file_info_ptr, sizeof(rename_info));
+      const std::uint16_t name_len = rename_info.file_name.length.Value();
+      const std::uint32_t name_buf = rename_info.file_name.buffer.Value();
+      if (name_len == 0U || name_buf == 0U || !IsGuestIoBufferMapped(*mem, name_buf, name_len)) {
+        status = x_status_invalid_parameter;
+        break;
+      }
+      std::string new_name(name_len, '\0');
+      mem->CopyFromGuest(new_name.data(), name_buf, name_len);
+      while (!new_name.empty() && new_name.back() == '\0') {
+        new_name.pop_back();
+      }
+      if (new_name.empty()) {
+        status = x_status_invalid_parameter;
+        break;
+      }
+
+      const std::string src_path = xfile->name();
+      const std::shared_ptr<vfs::VfsDevice> src_dev = ks.vfs()->FindDeviceShared(src_path);
+      if (!src_dev) {
+        status = x_status_no_such_file;
+        break;
+      }
+
+      std::string dst_path;
+      const std::uint32_t root_handle = rename_info.root_directory.Value();
+      if (root_handle != 0U && root_handle != 0xFFFFFFFDU &&
+          root_handle != x_invalid_handle_value) {
+        ObjectRef<XFile> parent = ks.object_table().LookupObject<XFile>(root_handle);
+        if (!parent) {
+          status = x_status_invalid_handle;
+          break;
+        }
+        std::string combined = parent->name();
+        if (!combined.empty() && combined.back() != '\\') {
+          combined.push_back('\\');
+        }
+        combined.append(new_name);
+        dst_path = vfs::VirtualFileSystem::NormalizePath(combined);
+      } else if (HasPathDriveOrRootPrefix(new_name)) {
+        dst_path = vfs::VirtualFileSystem::NormalizePath(new_name);
+        // Handle volume-relative paths (e.g. "\save.dat") that do not name a device or symlink.
+        if (!dst_path.empty() && dst_path.front() == '\\' &&
+            !StartsWithDevicePrefixIgnoreCase(dst_path) && !ks.vfs()->FindDeviceShared(dst_path)) {
+          std::string combined = src_dev->MountPath();
+          combined.append(dst_path);
+          dst_path = vfs::VirtualFileSystem::NormalizePath(combined);
+        }
+      } else {
+        const std::size_t last_sep = src_path.find_last_of('\\');
+        std::string combined =
+            (last_sep == std::string::npos) ? std::string{} : src_path.substr(0U, last_sep);
+        if (!combined.empty() && combined.back() != '\\') {
+          combined.push_back('\\');
+        }
+        combined.append(new_name);
+        dst_path = vfs::VirtualFileSystem::NormalizePath(combined);
+      }
+
+      const std::shared_ptr<vfs::VfsDevice> dst_dev = ks.vfs()->FindDeviceShared(dst_path);
+      if (!dst_dev) {
+        status = x_status_object_path_not_found;
+        break;
+      }
+      if (dst_dev.get() != src_dev.get()) {
+        status = x_status_not_same_device;
+        break;
+      }
+
+      const vfs::VfsFileAccess prev_access = xfile->vfs_access();
+      if (vfs::HasWriteAccess(prev_access)) {
+        (void)xfile->Flush();
+      }
+
+      const vfs::VfsStatus rename_status =
+          ks.vfs()->RenameEntry(src_path, dst_path, rename_info.replace_if_exists != 0U);
+      status = VfsStatusToNtStatus(rename_status);
+      if (rename_status == vfs::VfsStatus::kSuccess) {
+        if (std::shared_ptr<vfs::VfsEntry> new_entry = ks.vfs()->ResolvePathShared(dst_path);
+            new_entry != nullptr) {
+          std::unique_ptr<vfs::VfsFile> rebound_file;
+          if (new_entry->is_directory()) {
+            rebound_file = std::make_unique<DirectoryVfsFile>(new_entry);
+          } else {
+            (void)new_entry->Open(prev_access, &rebound_file);
+          }
+          xfile->RebindAfterRename(std::move(rebound_file), new_entry->absolute_path());
+        } else {
+          xfile->set_name(dst_path);
+        }
       }
       break;
     }
@@ -1670,7 +1943,7 @@ void ObTranslateSymbolicLink(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 void ObReferenceObject(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t guest_obj_ptr = ArgGuestAddr(ctx, 0U);
   if (ObjectRef<XObject> obj = ks.object_table().LookupByGuestPtr(guest_obj_ptr); obj) {
-    obj->Retain();
+    obj->RetainPointerReference();
   }
   ReturnU32(ctx, 0U);
 }
@@ -1681,7 +1954,9 @@ void ObReferenceObjectByHandle(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t object_type_ptr = ArgGuestAddr(ctx, 1U);
   const std::uint32_t out_object_ptr = ArgGuestAddr(ctx, 2U);
 
-  if (mem == nullptr || !mem->IsInitialized() || out_object_ptr == 0U) {
+  if (mem == nullptr || !mem->IsInitialized() || out_object_ptr == 0U ||
+      !IsGuestIoBufferMapped(*mem, out_object_ptr, sizeof(std::uint32_t),
+                             /*require_write=*/true)) {
     ReturnStatus(ctx, x_status_invalid_parameter);
     return;
   }
@@ -1701,14 +1976,16 @@ void ObReferenceObjectByHandle(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     }
   }
 
+  // Acquire the guest pointer reference before publishing `guest_ptr` so concurrent handle
+  // closure + thread exit can never reap the guest control block out from under the caller.
+  obj->RetainPointerReference();
   const std::uint32_t guest_ptr = EnsureGuestObjectPtr(ks, obj.Get());
   if (guest_ptr == 0U) {
+    (void)obj->ReleasePointerReference();
     ReturnStatus(ctx, x_status_no_memory);
     return;
   }
 
-  // Acquire one caller reference (released by ObDereferenceObject).
-  obj->Retain();
   mem->Write<std::uint32_t>(out_object_ptr, guest_ptr);
   ReturnStatus(ctx, x_status_success);
 }
@@ -1719,7 +1996,9 @@ void ObReferenceObjectByName(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t object_type_ptr = ArgGuestAddr(ctx, 2U);
   const std::uint32_t out_object_ptr = ArgGuestAddr(ctx, 4U);
 
-  if (mem == nullptr || !mem->IsInitialized() || name_ansi_ptr == 0U || out_object_ptr == 0U) {
+  if (mem == nullptr || !mem->IsInitialized() || name_ansi_ptr == 0U || out_object_ptr == 0U ||
+      !IsGuestIoBufferMapped(*mem, out_object_ptr, sizeof(std::uint32_t),
+                             /*require_write=*/true)) {
     ReturnStatus(ctx, x_status_invalid_parameter);
     return;
   }
@@ -1747,12 +2026,13 @@ void ObReferenceObjectByName(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     }
   }
 
+  obj->RetainPointerReference();
   const std::uint32_t guest_ptr = EnsureGuestObjectPtr(ks, obj.Get());
   if (guest_ptr == 0U) {
+    (void)obj->ReleasePointerReference();
     ReturnStatus(ctx, x_status_no_memory);
     return;
   }
-  obj->Retain();
   mem->Write<std::uint32_t>(out_object_ptr, guest_ptr);
   ReturnStatus(ctx, x_status_success);
 }
@@ -1794,28 +2074,22 @@ void ObOpenObjectByPointer(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t object_type_ptr = ArgGuestAddr(ctx, 1U);
   const std::uint32_t out_handle_ptr = ArgGuestAddr(ctx, 2U);
 
-  if (mem == nullptr || !mem->IsInitialized() || guest_obj_ptr == 0U || out_handle_ptr == 0U) {
+  if (mem == nullptr || !mem->IsInitialized() || guest_obj_ptr == 0U || out_handle_ptr == 0U ||
+      !IsGuestIoBufferMapped(*mem, out_handle_ptr, sizeof(std::uint32_t),
+                             /*require_write=*/true)) {
     ReturnStatus(ctx, x_status_invalid_parameter);
     return;
   }
 
-  ObjectRef<XObject> obj = ks.object_table().LookupByGuestPtr(guest_obj_ptr);
-  if (!obj) {
-    ReturnStatus(ctx, x_status_invalid_parameter);
-    return;
-  }
-
+  std::optional<ObjectType> expected = std::nullopt;
   if (object_type_ptr != 0U) {
     const auto state = GetXboxkrnlState(ks);
-    const std::optional<ObjectType> expected = GuestTypePtrToObjectType(*state, object_type_ptr);
-    if (expected.has_value() && obj->type() != *expected) {
-      ReturnStatus(ctx, x_status_object_type_mismatch);
-      return;
-    }
+    expected = GuestTypePtrToObjectType(*state, object_type_ptr);
   }
 
   std::uint32_t handle = x_invalid_handle_value;
-  const std::uint32_t status = ks.object_table().AddHandle(obj, &handle);
+  const std::uint32_t status =
+      ks.object_table().OpenHandleByGuestPtr(guest_obj_ptr, expected, &handle);
   if (status != x_status_success) {
     ReturnStatus(ctx, status);
     return;
@@ -1827,10 +2101,7 @@ void ObOpenObjectByPointer(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 void ObDereferenceObject(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t guest_obj_ptr = ArgGuestAddr(ctx, 0U);
   if (ObjectRef<XObject> obj = ks.object_table().LookupByGuestPtr(guest_obj_ptr); obj) {
-    // Keep the guest_ptr_table_ reference + our local ObjectRef intact unless caller retained one.
-    if (obj->ref_count() > 2) {
-      obj->Release();
-    }
+    (void)obj->ReleasePointerReference();
   }
   ReturnU32(ctx, 0U);
 }
@@ -1840,7 +2111,9 @@ void ObLookupThreadByThreadId(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t thread_id = ArgU32(ctx, 0U);
   const std::uint32_t out_thread_ptr = ArgGuestAddr(ctx, 1U);
 
-  if (mem == nullptr || !mem->IsInitialized() || out_thread_ptr == 0U) {
+  if (mem == nullptr || !mem->IsInitialized() || out_thread_ptr == 0U ||
+      !IsGuestIoBufferMapped(*mem, out_thread_ptr, sizeof(std::uint32_t),
+                             /*require_write=*/true)) {
     ReturnStatus(ctx, x_status_invalid_parameter);
     return;
   }
@@ -1851,9 +2124,14 @@ void ObLookupThreadByThreadId(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     return;
   }
 
+  // Acquire pointer reference BEFORE reading kthread_guest_addr() so concurrent reaping cannot
+  // reclaim the guest KTHREAD block between lookup and return (`[S7-KRN-02]`).
+  thread->RetainPointerReference();
   const std::uint32_t kthread_ptr = thread->kthread_guest_addr();
-  if (kthread_ptr != 0U) {
-    thread->Retain();
+  if (kthread_ptr == 0U) {
+    (void)thread->ReleasePointerReference();
+    ReturnStatus(ctx, x_status_not_found);
+    return;
   }
   mem->Write<std::uint32_t>(out_thread_ptr, kthread_ptr);
   ReturnStatus(ctx, x_status_success);

@@ -15,9 +15,9 @@ nonisolated struct TomlValidationIssue: Error, LocalizedError, Equatable, Sendab
 nonisolated struct ProfileQuickOverrides: Equatable, Sendable {
   var edramMode = "inherit"
   var upscaler = "inherit"
-  var hdrEdr = true
-  var protectZero = true
-  var forceStereo = false
+  var hdrEdr = "inherit"
+  var protectZero = "inherit"
+  var forceStereo = "inherit"
 }
 
 /// Client-side line-numbered TOML validator & profile reader/writer for the Per-Game Inspector.
@@ -52,10 +52,6 @@ nonisolated enum ProfileTomlService {
     let template = """
       # Per-TitleID CVar overrides for \(hex)
       title_id = "\(hex)"
-
-      [cvars.gpu]
-      edram_mode = "auto"
-      hdr_edr = true
       """
     return (template, false)
   }
@@ -139,13 +135,13 @@ nonisolated enum ProfileTomlService {
     }
     let rawHdr = values["cvars.gpu.hdr_edr"] ?? values["cvars.gpu.edr_enabled"]
     if let rawHdr, let parsed = Self.parseBoolValue(rawHdr) {
-      overrides.hdrEdr = parsed
+      overrides.hdrEdr = parsed ? "true" : "false"
     }
     if let rawProtect = values["cvars.memory.protect_zero"], let parsed = Self.parseBoolValue(rawProtect) {
-      overrides.protectZero = parsed
+      overrides.protectZero = parsed ? "true" : "false"
     }
     if let rawStereo = values["cvars.apu.force_stereo"], let parsed = Self.parseBoolValue(rawStereo) {
-      overrides.forceStereo = parsed
+      overrides.forceStereo = parsed ? "true" : "false"
     }
     return overrides
   }
@@ -184,19 +180,19 @@ nonisolated enum ProfileTomlService {
         section: "cvars.gpu",
         key: "hdr_edr",
         legacyKeys: ["edr_enabled"],
-        renderedValue: overrides.hdrEdr ? "true" : "false"
+        renderedValue: Self.renderedTriStateBool(overrides.hdrEdr)
       ),
       KeyUpdate(
         section: "cvars.memory",
         key: "protect_zero",
         legacyKeys: [],
-        renderedValue: overrides.protectZero ? "true" : "false"
+        renderedValue: Self.renderedTriStateBool(overrides.protectZero)
       ),
       KeyUpdate(
         section: "cvars.apu",
         key: "force_stereo",
         legacyKeys: [],
-        renderedValue: overrides.forceStereo ? "true" : "false"
+        renderedValue: Self.renderedTriStateBool(overrides.forceStereo)
       ),
     ]
 
@@ -573,6 +569,17 @@ nonisolated extension ProfileTomlService {
       return true
     case "false":
       return false
+    default:
+      return nil
+    }
+  }
+
+  private static func renderedTriStateBool(_ value: String) -> String? {
+    switch value.trimmingCharacters(in: .whitespaces).lowercased() {
+    case "true":
+      return "true"
+    case "false":
+      return "false"
     default:
       return nil
     }

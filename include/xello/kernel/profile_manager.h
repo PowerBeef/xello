@@ -135,11 +135,12 @@ inline constexpr std::uint32_t achievement_flag_achieved = 0x00020000U;
   }
 }
 
-// Returns true if `setting_id` is one of the 3 title-specific binary slots
-// (0x63E83FFD..0x63E83FFF).
+// Returns true if `setting_id` is a title-specific profile setting (`[S7-KRN-06]`):
+// matches the 3 title-specific slots (`0x3FFD..0x3FFF`) across ANY XDK data-type nibble
+// (bits [31:28]) and max-size field (bits [27:16]), as well as the title-specific flag bit 14.
 [[nodiscard]] constexpr bool IsTitleSpecificSetting(std::uint32_t setting_id) noexcept {
-  return setting_id == setting_id_title_specific1 || setting_id == setting_id_title_specific2 ||
-         setting_id == setting_id_title_specific3;
+  const std::uint32_t low = setting_id & 0x3FFFU;
+  return (low >= 0x3FFDU && low <= 0x3FFFU) || ((setting_id & 0x00004000U) != 0U);
 }
 
 struct ProfileSetting {

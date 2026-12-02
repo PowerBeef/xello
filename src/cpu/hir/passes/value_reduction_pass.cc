@@ -461,7 +461,10 @@ bool ValueReductionPass::Run(HIRModule& module, const CompilerOptions& /*options
             break;
           }
 
-          // Propagate through Select / FpSelect if not yet folded.
+          // Propagate through integer-predicate Select if not yet folded.
+          // [S7-CPU-05.3]: Do NOT narrow kFpSelect (`fsel`) from f64 to f32 — under FPCR.FZ=1
+          // (FPSCR.NI=1), narrowing f64 condition/arms to f32 would flush valid f32 subnormals
+          // (which are normal f64 numbers inside Xenon FPRs) and invert `fsel`!
           if (s1->def->opcode == Opcode::kSelect) {
             HIRValue* cond = s1->def->src1.value;
             HIRValue* t32 = UnwrapExactFloat32(module, s1->def->src2.value);
@@ -469,18 +472,6 @@ bool ValueReductionPass::Run(HIRModule& module, const CompilerOptions& /*options
             if (t32 != nullptr && f32_arm != nullptr) {
               instr->ReplaceOpcode(Opcode::kSelect, 0U);
               instr->SetSrc1(cond);
-              instr->SetSrc2(t32);
-              instr->SetSrc3(f32_arm);
-              changed = true;
-              break;
-            }
-          } else if (s1->def->opcode == Opcode::kFpSelect) {
-            HIRValue* c32 = UnwrapExactFloat32(module, s1->def->src1.value);
-            HIRValue* t32 = UnwrapExactFloat32(module, s1->def->src2.value);
-            HIRValue* f32_arm = UnwrapExactFloat32(module, s1->def->src3.value);
-            if (c32 != nullptr && t32 != nullptr && f32_arm != nullptr) {
-              instr->ReplaceOpcode(Opcode::kFpSelect, 0U);
-              instr->SetSrc1(c32);
               instr->SetSrc2(t32);
               instr->SetSrc3(f32_arm);
               changed = true;

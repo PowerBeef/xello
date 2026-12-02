@@ -236,13 +236,26 @@ bool RegisterAllocationPass::Run(HIRModule& module, const CompilerOptions& optio
       }
       if (instr->dest != nullptr && !instr->dest->IsConstant()) {
         HIRValue* v = instr->dest;
-        v->assigned_reg = AssignedReg{};
-        v->live_start = instr->ordinal;
-        v->live_end = instr->ordinal;
-        if (v->ordinal < value_by_ordinal.Size()) {
-          value_by_ordinal[v->ordinal] = v;
+        const bool already_seen =
+            (v->ordinal < value_by_ordinal.Size() && value_by_ordinal[v->ordinal] == v);
+        if (!already_seen) {
+          v->assigned_reg = AssignedReg{};
+          v->live_start = instr->ordinal;
+          v->live_end = instr->ordinal;
+          if (v->ordinal < value_by_ordinal.Size()) {
+            value_by_ordinal[v->ordinal] = v;
+          }
+          all_values.PushBack(v);
+        } else {
+          // [S7-CPU-05.3]: Multi-def synthetic values must widen [live_start, live_end] across
+          // every definition without overwriting earlier live_start or duplicating intervals!
+          if (instr->ordinal < v->live_start) {
+            v->live_start = instr->ordinal;
+          }
+          if (instr->ordinal > v->live_end) {
+            v->live_end = instr->ordinal;
+          }
         }
-        all_values.PushBack(v);
       }
     }
     block_end[b->ordinal] =
@@ -255,6 +268,9 @@ bool RegisterAllocationPass::Run(HIRModule& module, const CompilerOptions& optio
       const auto& info = instr->Info();
       auto touch = [&](OperandKind kind, const Operand& op) {
         if (kind == OperandKind::kValue && op.value != nullptr && !op.value->IsConstant()) {
+          if (instr->ordinal < op.value->live_start) {
+            op.value->live_start = instr->ordinal;
+          }
           if (instr->ordinal > op.value->live_end) {
             op.value->live_end = instr->ordinal;
           }
@@ -290,10 +306,20 @@ bool RegisterAllocationPass::Run(HIRModule& module, const CompilerOptions& optio
 
     detail::SmallBuffer<const HIRBlock*, 64U> block_by_ordinal;
     block_by_ordinal.Resize(num_blocks, nullptr);
+    detail::SmallBuffer<std::uint8_t, 64U> has_unwind_target;
+    has_unwind_target.Resize(num_blocks, 0U);
+    detail::SmallBuffer<std::uint32_t, 8U> unwind_dispatch_blocks;
     for (std::size_t ri = 0U; ri < reachable_count; ++ri) {
       const HIRBlock* b = order[ri];
       if (b->ordinal < num_blocks) {
         block_by_ordinal[b->ordinal] = b;
+        for (const HIRInstr* instr = b->instr_head; instr != nullptr; instr = instr->next) {
+          if (instr->opcode == Opcode::kLocalUnwindTarget) {
+            has_unwind_target[b->ordinal] = 1U;
+          } else if (instr->opcode == Opcode::kLocalUnwindDispatch) {
+            unwind_dispatch_blocks.PushBack(b->ordinal);
+          }
+        }
       }
     }
 
@@ -456,6 +482,36 @@ bool RegisterAllocationPass::Run(HIRModule& module, const CompilerOptions& optio
           }
         }
 
+        auto visit_pred = [&](const HIRBlock* pred) {
+          if (pred == nullptr || !pred->reachable) {
+            return;
+          }
+          const std::uint32_t p_ord = pred->ordinal;
+          if (out_gen[p_ord] != gen) {
+            out_gen[p_ord] = gen;
+            const std::uint32_t p_end = block_end[p_ord];
+            if (p_end < v->live_start) {
+              v->live_start = p_end;
+            }
+            if (p_end > v->live_end) {
+              v->live_end = p_end;
+            }
+          }
+          const bool defined_in_pred =
+              is_multi_def ? (mdef_gen[p_ord] == gen) : (p_ord == single_def);
+          if (!defined_in_pred && in_gen[p_ord] != gen) {
+            in_gen[p_ord] = gen;
+            const std::uint32_t p_start = block_start[p_ord];
+            if (p_start < v->live_start) {
+              v->live_start = p_start;
+            }
+            if (p_start > v->live_end) {
+              v->live_end = p_start;
+            }
+            worklist.PushBack(p_ord);
+          }
+        };
+
         while (!worklist.Empty()) {
           const std::uint32_t cur_ord = worklist.Back();
           worklist.PopBack();
@@ -464,30 +520,14 @@ bool RegisterAllocationPass::Run(HIRModule& module, const CompilerOptions& optio
             continue;
           }
           for (const HIREdge* e = cur->incoming_edge_head; e != nullptr; e = e->dst_next) {
-            const HIRBlock* pred = e->src;
-            if (pred == nullptr || !pred->reachable) {
-              continue;
-            }
-            const std::uint32_t p_ord = pred->ordinal;
-            if (out_gen[p_ord] != gen) {
-              out_gen[p_ord] = gen;
-              const std::uint32_t p_end = block_end[p_ord];
-              if (p_end > v->live_end) {
-                v->live_end = p_end;
-              }
-            }
-            const bool defined_in_pred =
-                is_multi_def ? (mdef_gen[p_ord] == gen) : (p_ord == single_def);
-            if (!defined_in_pred && in_gen[p_ord] != gen) {
-              in_gen[p_ord] = gen;
-              const std::uint32_t p_start = block_start[p_ord];
-              if (p_start < v->live_start) {
-                v->live_start = p_start;
-              }
-              if (p_start > v->live_end) {
-                v->live_end = p_start;
-              }
-              worklist.PushBack(p_ord);
+            visit_pred(e->src);
+          }
+          // [S7-CPU-01]: Every reachable kLocalUnwindDispatch hub is an implicit predecessor of
+          // every kLocalUnwindTarget block, keeping SSA values live-in to unwind targets alive
+          // across calls and allocated to callee-saved registers or stack spill slots!
+          if (has_unwind_target[cur_ord] != 0U) {
+            for (const std::uint32_t disp_ord : unwind_dispatch_blocks) {
+              visit_pred(block_by_ordinal[disp_ord]);
             }
           }
         }

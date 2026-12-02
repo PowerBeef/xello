@@ -301,7 +301,6 @@ class KernelState {
 
   mutable std::mutex module_tls_mutex_;
   std::unordered_map<std::string, std::uint16_t> module_tls_indices_;
-  std::uint16_t next_dll_tls_index_ = 1U;
 
   XexModule* executable_module_ = nullptr;
   std::atomic<std::uint32_t> ke_timestamp_bundle_guest_addr_{0U};

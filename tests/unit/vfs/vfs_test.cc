@@ -2327,4 +2327,147 @@ TEST_CASE("StfsContainerDevice IStfsBackingReader and MakeVfsEntryStfsBackingRea
   CHECK(std::memcmp(got_vfs_chained.data(), chained_payload.data(), chained_payload.size()) == 0);
 }
 
+TEST_CASE("Sprint 8: HostPathDevice & VirtualFileSystem RenameEntry and >2 GiB sparse reads",
+          "[vfs]") {
+  ScopedTempDir tmp;
+  const std::filesystem::path root_rw = tmp.path() / "rw";
+  const std::filesystem::path root_other = tmp.path() / "other";
+  const std::filesystem::path root_ro = tmp.path() / "ro";
+  const std::filesystem::path outside_dir = tmp.path() / "outside";
+  std::filesystem::create_directories(root_rw / "dirA");
+  std::filesystem::create_directories(root_rw / "dirB");
+  std::filesystem::create_directories(root_other);
+  std::filesystem::create_directories(root_ro);
+  std::filesystem::create_directories(outside_dir);
+
+  {
+    std::ofstream f(root_rw / "save.tmp", std::ios::binary);
+    f << "FRESH_SAVE_V1";
+  }
+  {
+    std::ofstream f(root_rw / "existing.sav", std::ios::binary);
+    f << "OLD_SAVE_V0";
+  }
+  {
+    std::ofstream f(root_rw / "dirA" / "slot.bin", std::ios::binary);
+    f << "DIR_A_PAYLOAD";
+  }
+  {
+    std::ofstream f(root_ro / "readonly.bin", std::ios::binary);
+    f << "RO_DATA";
+  }
+  {
+    std::ofstream f(outside_dir / "secret.txt", std::ios::binary);
+    f << "SECRET";
+  }
+
+  std::error_code ec;
+  std::filesystem::create_symlink(outside_dir / "secret.txt", root_rw / "link_src.txt", ec);
+  std::filesystem::create_symlink(outside_dir / "secret.txt", root_rw / "link_dst.txt", ec);
+  std::filesystem::create_directory_symlink(outside_dir, root_rw / "link_dir", ec);
+
+  VirtualFileSystem vfs;
+  REQUIRE(vfs.MountDevice(std::make_unique<HostPathDevice>(R"(\Device\Rw0)", root_rw,
+                                                           /*read_only=*/false,
+                                                           /*atomic_writes=*/true)) ==
+          VfsStatus::kSuccess);
+  REQUIRE(vfs.MountDevice(std::make_unique<HostPathDevice>(R"(\Device\Rw1)", root_other,
+                                                           /*read_only=*/false)) ==
+          VfsStatus::kSuccess);
+  REQUIRE(vfs.MountDevice(std::make_unique<HostPathDevice>(R"(\Device\Ro0)", root_ro,
+                                                           /*read_only=*/true)) ==
+          VfsStatus::kSuccess);
+  REQUIRE(vfs.RegisterSymbolicLink("rw0:", R"(\Device\Rw0)"));
+  REQUIRE(vfs.RegisterSymbolicLink("rw1:", R"(\Device\Rw1)"));
+  REQUIRE(vfs.RegisterSymbolicLink("ro0:", R"(\Device\Ro0)"));
+
+  // 1. Collision when replace_if_exists == false preserves destination.
+  CHECK(vfs.RenameEntry(R"(rw0:\save.tmp)", R"(rw0:\existing.sav)",
+                        /*replace_if_exists=*/false) == VfsStatus::kAlreadyExists);
+  std::vector<std::byte> bytes;
+  REQUIRE(vfs.ReadFileAll(R"(rw0:\existing.sav)", &bytes) == VfsStatus::kSuccess);
+  CHECK(BytesToString(bytes) == "OLD_SAVE_V0");
+
+  // 2. Atomic replace when replace_if_exists == true overwrites destination and removes source.
+  REQUIRE(vfs.RenameEntry(R"(rw0:\save.tmp)", R"(rw0:\existing.sav)",
+                          /*replace_if_exists=*/true) == VfsStatus::kSuccess);
+  CHECK(vfs.ResolvePath(R"(rw0:\save.tmp)") == nullptr);
+  REQUIRE(vfs.ReadFileAll(R"(rw0:\existing.sav)", &bytes) == VfsStatus::kSuccess);
+  CHECK(BytesToString(bytes) == "FRESH_SAVE_V1");
+
+  // 3. Exact no-op & case-only rename succeed cleanly.
+  CHECK(vfs.RenameEntry(R"(rw0:\existing.sav)", R"(rw0:\existing.sav)", false) ==
+        VfsStatus::kSuccess);
+  CHECK(vfs.RenameEntry(R"(rw0:\existing.sav)", R"(rw0:\EXISTING.SAV)", false) ==
+        VfsStatus::kSuccess);
+  REQUIRE(vfs.ReadFileAll(R"(rw0:\existing.sav)", &bytes) == VfsStatus::kSuccess);
+  CHECK(BytesToString(bytes) == "FRESH_SAVE_V1");
+
+  // 4. Staged atomic write on an open file is committed before rename.
+  {
+    std::unique_ptr<VfsFile> f;
+    REQUIRE(vfs.OpenFile(R"(rw0:\EXISTING.SAV)", VfsFileAccess::kReadWrite, &f) ==
+            VfsStatus::kSuccess);
+    const std::string updated = "STAGED_COMMIT_V2";
+    std::size_t nwritten = 0U;
+    REQUIRE(f->WriteSync(std::as_bytes(std::span<const char>(updated.data(), updated.size())), 0U,
+                         &nwritten) == VfsStatus::kSuccess);
+    REQUIRE(vfs.RenameEntry(R"(rw0:\EXISTING.SAV)", R"(rw0:\committed.sav)", false) ==
+            VfsStatus::kSuccess);
+    f->Close();
+  }
+  REQUIRE(vfs.ReadFileAll(R"(rw0:\committed.sav)", &bytes) == VfsStatus::kSuccess);
+  CHECK(BytesToString(bytes) == "STAGED_COMMIT_V2");
+
+  // 5. Cross-directory file rename and directory subtree rename + descendant rejection.
+  REQUIRE(vfs.RenameEntry(R"(rw0:\dirA\slot.bin)", R"(rw0:\dirB\moved.bin)", false) ==
+          VfsStatus::kSuccess);
+  CHECK(vfs.ResolvePath(R"(rw0:\dirA\slot.bin)") == nullptr);
+  REQUIRE(vfs.ReadFileAll(R"(rw0:\dirB\moved.bin)", &bytes) == VfsStatus::kSuccess);
+  CHECK(BytesToString(bytes) == "DIR_A_PAYLOAD");
+
+  CHECK(vfs.RenameEntry(R"(rw0:\dirB)", R"(rw0:\dirB\nested)", false) == VfsStatus::kInvalidPath);
+  REQUIRE(vfs.RenameEntry(R"(rw0:\dirB)", R"(rw0:\dirC)", false) == VfsStatus::kSuccess);
+  CHECK(vfs.ResolvePath(R"(rw0:\dirB)") == nullptr);
+  REQUIRE(vfs.ReadFileAll(R"(rw0:\dirC\moved.bin)", &bytes) == VfsStatus::kSuccess);
+  CHECK(BytesToString(bytes) == "DIR_A_PAYLOAD");
+
+  // 6. Security & error paths: symlinks, type mismatch, read-only, cross-device, missing.
+  CHECK(vfs.RenameEntry(R"(rw0:\link_src.txt)", R"(rw0:\escaped.txt)", false) ==
+        VfsStatus::kAccessDenied);
+  CHECK(vfs.RenameEntry(R"(rw0:\committed.sav)", R"(rw0:\link_dst.txt)", true) ==
+        VfsStatus::kAccessDenied);
+  CHECK(vfs.RenameEntry(R"(rw0:\committed.sav)", R"(rw0:\link_dir\escape.sav)", true) ==
+        VfsStatus::kAccessDenied);
+  CHECK(vfs.RenameEntry(R"(rw0:\committed.sav)", R"(rw0:\dirC)", true) == VfsStatus::kAccessDenied);
+  CHECK(vfs.RenameEntry(R"(ro0:\readonly.bin)", R"(ro0:\moved.bin)", true) == VfsStatus::kReadOnly);
+  CHECK(vfs.RenameEntry(R"(rw0:\committed.sav)", R"(rw1:\cross.sav)", true) ==
+        VfsStatus::kNotSupported);
+  CHECK(vfs.RenameEntry(R"(rw0:\does_not_exist)", R"(rw0:\x.bin)", true) == VfsStatus::kNotFound);
+
+  // 7. Large >2 GiB sparse-file read verifies 64-bit offset integrity without 32-bit truncation.
+  constexpr std::uint64_t k_large_offset = 0x80010000ULL;  // 2 GiB + 64 KiB
+  const std::string marker = "SPARSE_64BIT_OFFSET_OK";
+  const std::filesystem::path sparse_path = root_rw / "sparse_2gib.bin";
+  {
+    const int fd = ::open(sparse_path.c_str(), O_CREAT | O_TRUNC | O_RDWR, 0644);
+    REQUIRE(fd >= 0);
+    REQUIRE(::ftruncate(fd, static_cast<off_t>(k_large_offset + marker.size())) == 0);
+    PwriteAll(fd, k_large_offset, reinterpret_cast<const std::uint8_t*>(marker.data()),
+              marker.size());
+    ::close(fd);
+  }
+  std::unique_ptr<VfsFile> large_file;
+  REQUIRE(vfs.OpenFile(R"(rw0:\sparse_2gib.bin)", VfsFileAccess::kReadOnly, &large_file) ==
+          VfsStatus::kSuccess);
+  REQUIRE(large_file->entry() != nullptr);
+  CHECK(large_file->entry()->size() == k_large_offset + marker.size());
+  std::vector<std::byte> read_back(marker.size());
+  std::size_t nread = 0U;
+  REQUIRE(large_file->ReadSync(read_back, k_large_offset, &nread) == VfsStatus::kSuccess);
+  CHECK(nread == marker.size());
+  CHECK(BytesToString(read_back) == marker);
+  large_file->Close();
+}
+
 }  // namespace xello::vfs::testing

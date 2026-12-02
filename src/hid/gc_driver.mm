@@ -507,11 +507,14 @@ class HapticMotorChannel {
       std::scoped_lock lock(state_->mutex);
       state_->fsm.MarkPlayerStarted();
     }
-    if (!adapter_->SendDynamicParameters(action.intensity, base_sharp + action.sharpness_delta,
-                                         base_sharp)) {
+    const float applied_sharpness = base_sharp + action.sharpness_delta;
+    if (!adapter_->SendDynamicParameters(action.intensity, applied_sharpness, base_sharp)) {
       std::scoped_lock lock(state_->mutex);
       state_->fsm.MarkSendFailed();
+      return;
     }
+    std::scoped_lock lock(state_->mutex);
+    state_->fsm.MarkParamsSent(action.intensity, applied_sharpness);
   }
 
   void Teardown() {
@@ -568,10 +571,88 @@ struct ControllerHapticsBundle {
   HapticMotorChannel left_trigger;
   HapticMotorChannel right_trigger;
 
+  // Latest-wins coalescing mailbox guarded strictly by `pending_mutex` (never held across
+  // CoreHaptics IPC) so rapid 60 Hz XamInputSetState bursts collapse onto a single queued drain.
+  mutable std::mutex pending_mutex;
+  bool rumble_dirty = false;
+  bool rumble_drain_scheduled = false;
+  HapticRumbleCommand pending_rumble{};
+  bool trigger_override_dirty = false;
+  float pending_left_trigger = 0.0f;
+  float pending_right_trigger = 0.0f;
+  std::uint64_t coalesced_updates = 0U;
+  std::uint64_t scheduled_dispatches = 0U;
+
   std::shared_ptr<SyntheticChannelLog> left_log;
   std::shared_ptr<SyntheticChannelLog> right_log;
   std::shared_ptr<SyntheticChannelLog> left_trigger_log;
   std::shared_ptr<SyntheticChannelLog> right_trigger_log;
+
+  [[nodiscard]] bool EnqueueRumbleUpdate(const HapticRumbleCommand& cmd) {
+    std::scoped_lock lock(pending_mutex);
+    pending_rumble = cmd;
+    rumble_dirty = true;
+    if (rumble_drain_scheduled) {
+      ++coalesced_updates;
+      return false;
+    }
+    rumble_drain_scheduled = true;
+    ++scheduled_dispatches;
+    return true;
+  }
+
+  [[nodiscard]] bool EnqueueImpulseTriggerUpdate(float left_intensity, float right_intensity) {
+    std::scoped_lock lock(pending_mutex);
+    pending_left_trigger = left_intensity;
+    pending_right_trigger = right_intensity;
+    trigger_override_dirty = true;
+    if (rumble_drain_scheduled) {
+      ++coalesced_updates;
+      return false;
+    }
+    rumble_drain_scheduled = true;
+    ++scheduled_dispatches;
+    return true;
+  }
+
+  void DrainPendingUpdates() {
+    for (;;) {
+      bool do_rumble = false;
+      HapticRumbleCommand rumble_cmd{};
+      bool do_triggers = false;
+      float lt = 0.0f;
+      float rt = 0.0f;
+      {
+        std::scoped_lock plock(pending_mutex);
+        if (!rumble_dirty && !trigger_override_dirty) {
+          rumble_drain_scheduled = false;
+          return;
+        }
+        do_rumble = rumble_dirty;
+        rumble_cmd = pending_rumble;
+        rumble_dirty = false;
+        do_triggers = trigger_override_dirty;
+        lt = pending_left_trigger;
+        rt = pending_right_trigger;
+        trigger_override_dirty = false;
+      }
+
+      std::scoped_lock haptics_lock(mutex);
+      if (torn_down) {
+        std::scoped_lock plock(pending_mutex);
+        rumble_dirty = false;
+        trigger_override_dirty = false;
+        rumble_drain_scheduled = false;
+        return;
+      }
+      if (do_rumble) {
+        ApplyRumbleLocked(rumble_cmd);
+      }
+      if (do_triggers) {
+        ApplyImpulseTriggersLocked(lt, rt);
+      }
+    }
+  }
 
   void Setup(GCController* controller, bool enable_haptics) {
     std::scoped_lock lock(mutex);
@@ -605,6 +686,13 @@ struct ControllerHapticsBundle {
 
   void SetupSyntheticLocked(bool dual, bool triggers) {
     TeardownLocked();
+    {
+      std::scoped_lock plock(pending_mutex);
+      rumble_dirty = false;
+      trigger_override_dirty = false;
+      coalesced_updates = 0U;
+      scheduled_dispatches = 0U;
+    }
     left_log = std::make_shared<SyntheticChannelLog>();
     (void)left_handle.SetupWithAdapter(std::make_unique<SyntheticHapticEngineAdapter>(left_log),
                                        default_left_rumble_sharpness);
@@ -652,6 +740,12 @@ struct ControllerHapticsBundle {
   }
 
   void Teardown() {
+    {
+      std::scoped_lock plock(pending_mutex);
+      rumble_dirty = false;
+      trigger_override_dirty = false;
+      rumble_drain_scheduled = false;
+    }
     std::scoped_lock lock(mutex);
     torn_down = true;
     TeardownLocked();
@@ -671,50 +765,11 @@ struct ControllerSlotMeta {
   ConnectedControllerInfo info{};
   XInputVibration last_vibration{};
   bool last_guide_pressed = false;
-  std::uint16_t prev_buttons = 0U;
-  bool prev_left_trigger_down = false;
-  bool prev_right_trigger_down = false;
-  std::uint16_t prev_lthumb_vk = 0U;
-  std::uint16_t prev_rthumb_vk = 0U;
+  KeystrokeSynthesizer keystroke_synth{};
   std::shared_ptr<ControllerHapticsBundle> haptics;
 };
 
 constexpr std::size_t k_max_driver_keystrokes = 128U;
-
-[[nodiscard]] std::uint16_t ClassifyThumbstickVirtualKey(std::int16_t x, std::int16_t y,
-                                                         bool right_stick) noexcept {
-  constexpr std::int16_t k_axis_threshold = 16384;
-  const bool left = (x <= -k_axis_threshold);
-  const bool right = (x >= k_axis_threshold);
-  const bool up = (y >= k_axis_threshold);
-  const bool down = (y <= -k_axis_threshold);
-  if (!left && !right && !up && !down) {
-    return 0U;
-  }
-  const std::uint16_t base = right_stick ? xinput_vk_pad_rthumb_up : xinput_vk_pad_lthumb_up;
-  if (up && left) {
-    return static_cast<std::uint16_t>(base + 4U);
-  }
-  if (up && right) {
-    return static_cast<std::uint16_t>(base + 5U);
-  }
-  if (down && right) {
-    return static_cast<std::uint16_t>(base + 6U);
-  }
-  if (down && left) {
-    return static_cast<std::uint16_t>(base + 7U);
-  }
-  if (up) {
-    return static_cast<std::uint16_t>(base + 0U);
-  }
-  if (down) {
-    return static_cast<std::uint16_t>(base + 1U);
-  }
-  if (right) {
-    return static_cast<std::uint16_t>(base + 2U);
-  }
-  return static_cast<std::uint16_t>(base + 3U);
-}
 
 }  // namespace
 
@@ -727,6 +782,7 @@ struct GCInputDriver::Impl : public std::enable_shared_from_this<GCInputDriver::
 
   mutable std::mutex mutex;
   GCDriverConfig config{};
+  KeystrokeRepeatConfig repeat_config{};
   std::array<ControllerSlotMeta, max_input_users> meta{};
   std::deque<XInputKeystroke> keystroke_queue;
   GuideButtonCallback guide_callback;
@@ -785,68 +841,14 @@ struct GCInputDriver::Impl : public std::enable_shared_from_this<GCInputDriver::
       std::scoped_lock lock(mutex);
       auto& slot_meta = meta[slot_index];
       if (slot_meta.controller == controller) {
-        const auto push_ks = [&](std::uint16_t vk, bool pressed) {
-          if (vk == 0U || emitted_count >= emitted.size()) {
-            return;
-          }
-          XInputKeystroke ks{};
-          ks.virtual_key = vk;
-          ks.flags = pressed ? xinput_keystroke_keydown : xinput_keystroke_keyup;
-          ks.user_index = static_cast<std::uint8_t>(slot_index);
-          emitted[emitted_count++] = ks;
+        emitted_count = slot_meta.keystroke_synth.ProcessGamepadState(
+            static_cast<std::uint8_t>(slot_index), xinput, mapping_copy.trigger_threshold, now_ns,
+            emitted.data(), emitted.size(), /*include_triggers_and_sticks=*/true);
+        for (std::size_t i = 0U; i < emitted_count; ++i) {
           if (keystroke_queue.size() >= k_max_driver_keystrokes) {
             keystroke_queue.pop_front();
           }
-          keystroke_queue.push_back(ks);
-        };
-
-        const auto changed_buttons =
-            static_cast<std::uint16_t>(slot_meta.prev_buttons ^ xinput.buttons);
-        if (changed_buttons != 0U) {
-          for (std::uint32_t bit = 0U; bit < 16U; ++bit) {
-            const auto mask = static_cast<std::uint16_t>(1U << bit);
-            if ((changed_buttons & mask) != 0U) {
-              push_ks(XInputButtonBitToVirtualKey(mask), (xinput.buttons & mask) != 0U);
-            }
-          }
-          slot_meta.prev_buttons = xinput.buttons;
-        }
-
-        const std::uint8_t trig_gate =
-            (mapping_copy.trigger_threshold > 0U) ? 0U : xinput_trigger_threshold;
-        const bool lt_down = xinput.left_trigger > trig_gate;
-        if (slot_meta.prev_left_trigger_down != lt_down) {
-          slot_meta.prev_left_trigger_down = lt_down;
-          push_ks(xinput_vk_pad_ltrigger, lt_down);
-        }
-        const bool rt_down = xinput.right_trigger > trig_gate;
-        if (slot_meta.prev_right_trigger_down != rt_down) {
-          slot_meta.prev_right_trigger_down = rt_down;
-          push_ks(xinput_vk_pad_rtrigger, rt_down);
-        }
-
-        const std::uint16_t lthumb_vk =
-            ClassifyThumbstickVirtualKey(xinput.thumb_lx, xinput.thumb_ly, false);
-        if (slot_meta.prev_lthumb_vk != lthumb_vk) {
-          if (slot_meta.prev_lthumb_vk != 0U) {
-            push_ks(slot_meta.prev_lthumb_vk, false);
-          }
-          if (lthumb_vk != 0U) {
-            push_ks(lthumb_vk, true);
-          }
-          slot_meta.prev_lthumb_vk = lthumb_vk;
-        }
-
-        const std::uint16_t rthumb_vk =
-            ClassifyThumbstickVirtualKey(xinput.thumb_rx, xinput.thumb_ry, true);
-        if (slot_meta.prev_rthumb_vk != rthumb_vk) {
-          if (slot_meta.prev_rthumb_vk != 0U) {
-            push_ks(slot_meta.prev_rthumb_vk, false);
-          }
-          if (rthumb_vk != 0U) {
-            push_ks(rthumb_vk, true);
-          }
-          slot_meta.prev_rthumb_vk = rthumb_vk;
+          keystroke_queue.push_back(emitted[i]);
         }
 
         if (emitted_count > 0U && keystroke_callback) {
@@ -873,7 +875,8 @@ struct GCInputDriver::Impl : public std::enable_shared_from_this<GCInputDriver::
     }
   }
 
-  void HandleGuideButtonEdge(std::uint32_t slot_index, bool pressed) {
+  void HandleGuideButtonEdge(std::uint32_t slot_index, bool pressed,
+                             GCController* expected_controller = nil) {
     if (!alive.load(std::memory_order_acquire) || slot_index >= max_input_users) {
       return;
     }
@@ -883,7 +886,8 @@ struct GCInputDriver::Impl : public std::enable_shared_from_this<GCInputDriver::
     {
       std::scoped_lock lock(mutex);
       auto& slot_meta = meta[slot_index];
-      if (!slot_meta.info.connected) {
+      if (!slot_meta.info.connected ||
+          (expected_controller != nil && slot_meta.controller != expected_controller)) {
         return;
       }
       if (slot_meta.last_guide_pressed != pressed) {
@@ -941,11 +945,8 @@ struct GCInputDriver::Impl : public std::enable_shared_from_this<GCInputDriver::
       slot_meta.controller = controller;
       slot_meta.last_vibration = XInputVibration{};
       slot_meta.last_guide_pressed = false;
-      slot_meta.prev_buttons = 0U;
-      slot_meta.prev_left_trigger_down = false;
-      slot_meta.prev_right_trigger_down = false;
-      slot_meta.prev_lthumb_vk = 0U;
-      slot_meta.prev_rthumb_vk = 0U;
+      slot_meta.keystroke_synth.Reset();
+      slot_meta.keystroke_synth.SetRepeatConfig(repeat_config);
 
       ConnectedControllerInfo info{};
       info.user_index = slot_idx;
@@ -1024,7 +1025,7 @@ struct GCInputDriver::Impl : public std::enable_shared_from_this<GCInputDriver::
             GCController* strong_ctrl = weak_controller;
             if (auto self = weak_impl.lock(); strong_ctrl != nil && self != nullptr) {
               self->PublishControllerState(slot_idx, strong_ctrl);
-              self->HandleGuideButtonEdge(slot_idx, pressed == YES);
+              self->HandleGuideButtonEdge(slot_idx, pressed == YES, strong_ctrl);
             }
           };
     }
@@ -1050,10 +1051,14 @@ struct GCInputDriver::Impl : public std::enable_shared_from_this<GCInputDriver::
             return;
           }
         }
-        std::scoped_lock haptics_lock(strong_bundle->mutex);
-        if (!strong_bundle->torn_down) {
-          strong_bundle->SetupLocked(controller, true);
+        {
+          std::scoped_lock haptics_lock(strong_bundle->mutex);
+          if (!strong_bundle->torn_down) {
+            strong_bundle->SetupLocked(controller, true);
+          }
         }
+        // Apply any coalesced rumble that raced in while async engine setup was running.
+        strong_bundle->DrainPendingUpdates();
       });
     }
 
@@ -1098,11 +1103,7 @@ struct GCInputDriver::Impl : public std::enable_shared_from_this<GCInputDriver::
       slot_meta.info.user_index = slot_index;
       slot_meta.last_vibration = XInputVibration{};
       slot_meta.last_guide_pressed = false;
-      slot_meta.prev_buttons = 0U;
-      slot_meta.prev_left_trigger_down = false;
-      slot_meta.prev_right_trigger_down = false;
-      slot_meta.prev_lthumb_vk = 0U;
-      slot_meta.prev_rthumb_vk = 0U;
+      slot_meta.keystroke_synth.Reset();
       std::erase_if(keystroke_queue, [slot_index](const XInputKeystroke& ks) noexcept {
         return ks.user_index == static_cast<std::uint8_t>(slot_index);
       });
@@ -1582,6 +1583,10 @@ InputResult GCInputDriver::SetVibration(std::uint32_t user_index,
   }
 
   const HapticRumbleCommand cmd = MapXInputVibrationToHaptics(vibration, rumble_cfg);
+  if (!haptics_bundle->EnqueueRumbleUpdate(cmd)) {
+    // Already coalesced into an in-flight drain block on haptics_queue.
+    return InputResult::kSuccess;
+  }
   std::weak_ptr<Impl> weak_impl = impl_;
   std::weak_ptr<ControllerHapticsBundle> weak_bundle = haptics_bundle;
   dispatch_async(haptics_q, ^{
@@ -1593,10 +1598,7 @@ InputResult GCInputDriver::SetVibration(std::uint32_t user_index,
     if (strong_bundle == nullptr) {
       return;
     }
-    std::scoped_lock haptics_lock(strong_bundle->mutex);
-    if (!strong_bundle->torn_down) {
-      strong_bundle->ApplyRumbleLocked(cmd);
-    }
+    strong_bundle->DrainPendingUpdates();
   });
   return InputResult::kSuccess;
 }
@@ -1635,6 +1637,9 @@ InputResult GCInputDriver::SetImpulseTriggerVibration(std::uint32_t user_index,
   const float right_clamped =
       std::isfinite(right_intensity) ? std::clamp(right_intensity, 0.0f, 1.0f) : 0.0f;
 
+  if (!haptics_bundle->EnqueueImpulseTriggerUpdate(left_clamped, right_clamped)) {
+    return InputResult::kSuccess;
+  }
   std::weak_ptr<Impl> weak_impl = impl_;
   std::weak_ptr<ControllerHapticsBundle> weak_bundle = haptics_bundle;
   dispatch_async(haptics_q, ^{
@@ -1646,10 +1651,7 @@ InputResult GCInputDriver::SetImpulseTriggerVibration(std::uint32_t user_index,
     if (strong_bundle == nullptr) {
       return;
     }
-    std::scoped_lock haptics_lock(strong_bundle->mutex);
-    if (!strong_bundle->torn_down) {
-      strong_bundle->ApplyImpulseTriggersLocked(left_clamped, right_clamped);
-    }
+    strong_bundle->DrainPendingUpdates();
   });
   return InputResult::kSuccess;
 }
@@ -1790,19 +1792,47 @@ InputResult GCInputDriver::PollKeystroke(std::uint32_t user_index, std::uint32_t
     return InputResult::kDeviceNotConnected;
   }
 
-  std::scoped_lock lock(impl_->mutex);
-  for (auto it = impl_->keystroke_queue.begin(); it != impl_->keystroke_queue.end(); ++it) {
-    const bool matches = (user_index == user_index_any)
-                             ? (it->user_index < max_input_users &&
-                                impl_->atomic_slots[it->user_index].IsConnected())
-                             : (it->user_index == user_index);
-    if (matches) {
-      *out_keystroke = *it;
-      impl_->keystroke_queue.erase(it);
-      return InputResult::kSuccess;
+  {
+    std::scoped_lock lock(impl_->mutex);
+    for (auto it = impl_->keystroke_queue.begin(); it != impl_->keystroke_queue.end(); ++it) {
+      const bool matches = (user_index == user_index_any)
+                               ? (it->user_index < max_input_users &&
+                                  impl_->atomic_slots[it->user_index].IsConnected())
+                               : (it->user_index == user_index);
+      if (matches) {
+        *out_keystroke = *it;
+        impl_->keystroke_queue.erase(it);
+        return InputResult::kSuccess;
+      }
     }
   }
+  if (PollRepeatKeystroke(user_index, xello::base::QueryHostUptimeNs(), out_keystroke)) {
+    return InputResult::kSuccess;
+  }
   return InputResult::kEmpty;
+}
+
+bool GCInputDriver::PollRepeatKeystroke(std::uint32_t user_index, std::uint64_t now_ns,
+                                        XInputKeystroke* out_keystroke) {
+  if (out_keystroke == nullptr) {
+    return false;
+  }
+  std::scoped_lock lock(impl_->mutex);
+  if (user_index == user_index_any) {
+    for (std::uint32_t i = 0U; i < max_input_users; ++i) {
+      if (impl_->meta[i].controller != nil &&
+          impl_->meta[i].keystroke_synth.PollRepeat(static_cast<std::uint8_t>(i), now_ns,
+                                                    out_keystroke)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (user_index >= max_input_users || impl_->meta[user_index].controller == nil) {
+    return false;
+  }
+  return impl_->meta[user_index].keystroke_synth.PollRepeat(static_cast<std::uint8_t>(user_index),
+                                                            now_ns, out_keystroke);
 }
 
 GuideButtonAction GCInputDriver::QueryGuideButtonSetting() const {
@@ -1922,6 +1952,19 @@ void GCInputDriver::SetRumbleConfig(const RumbleMappingConfig& config) {
 RumbleMappingConfig GCInputDriver::GetRumbleConfig() const {
   std::scoped_lock lock(impl_->mutex);
   return impl_->config.rumble;
+}
+
+void GCInputDriver::SetKeystrokeRepeatConfig(const KeystrokeRepeatConfig& config) {
+  std::scoped_lock lock(impl_->mutex);
+  impl_->repeat_config = config;
+  for (auto& slot_meta : impl_->meta) {
+    slot_meta.keystroke_synth.SetRepeatConfig(config);
+  }
+}
+
+KeystrokeRepeatConfig GCInputDriver::GetKeystrokeRepeatConfig() const {
+  std::scoped_lock lock(impl_->mutex);
+  return impl_->repeat_config;
 }
 
 std::int32_t GCInputDriver::AttachSyntheticSnapshotControllerForTesting() {
@@ -2201,6 +2244,11 @@ GCInputDriver::SyntheticHapticsMetrics GCInputDriver::QuerySyntheticHapticsMetri
     return out;
   }
   std::scoped_lock haptics_lock(haptics_bundle->mutex);
+  {
+    std::scoped_lock plock(haptics_bundle->pending_mutex);
+    out.coalesced_updates = haptics_bundle->coalesced_updates;
+    out.scheduled_dispatches = haptics_bundle->scheduled_dispatches;
+  }
   const auto accumulate = [&](const std::shared_ptr<SyntheticChannelLog>& log, float* out_last) {
     if (log == nullptr) {
       return;

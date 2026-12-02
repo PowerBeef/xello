@@ -918,15 +918,37 @@ TEST_CASE(
     m6_32g.unified_memory_bytes = 32ULL * 1024ULL * 1024ULL * 1024ULL;
 
     const HostTierDefaults rec = RecommendHostTierDefaults(m6_32g, &tier_reg);
-    CHECK(ApplyHostTierDefaults(tier_reg, rec) == 6U);
+    CHECK(ApplyHostTierDefaults(tier_reg, rec) == 10U);
     CHECK(tier_reg.Get<std::string>("gpu.upscaler").value_or("") == "temporal");
     CHECK(tier_reg.Get<std::uint64_t>("cpu.aot_hot_threshold").value_or(0ULL) == 48ULL);
+    CHECK(tier_reg.Get<bool>("cpu.rpres_12bit_recip").value_or(false));
+    CHECK(tier_reg.Get<std::uint64_t>("cpu.aot_worker_threads").value_or(0ULL) == 4ULL);
+    CHECK(tier_reg.Get<std::uint64_t>("gpu.texture_cache_budget_mib").value_or(0ULL) == 3072ULL);
+    CHECK(tier_reg.Get<std::uint64_t>("gpu.compiler_threads").value_or(0ULL) == 4ULL);
     CHECK(tier_reg.Get<std::int64_t>("gpu.target_fps").value_or(0) == 60);
     const auto fps_snap = tier_reg.Find("gpu.target_fps");
     REQUIRE(fps_snap.has_value());
     if (fps_snap.has_value()) {
       CHECK(fps_snap->source == CVarSource::kGlobalToml);
     }
+
+    // Verify M3 8 GiB HostTierDefaults also wire all 4 newly connected CVars at kDefault.
+    HostCapabilityProbe m3_8g{};
+    m3_8g.has_metal4_gpu = true;
+    m3_8g.supports_apple9 = true;
+    m3_8g.supports_metal4 = true;
+    m3_8g.supports_metalfx4 = true;
+    m3_8g.feat_rpres = false;
+    m3_8g.total_physical_cpus = 8U;
+    m3_8g.performance_cores = 4U;
+    m3_8g.efficiency_cores = 4U;
+    m3_8g.unified_memory_bytes = 8ULL * 1024ULL * 1024ULL * 1024ULL;
+    const HostTierDefaults rec_m3 = RecommendHostTierDefaults(m3_8g, &tier_reg);
+    CHECK(ApplyHostTierDefaults(tier_reg, rec_m3) == 10U);
+    CHECK_FALSE(tier_reg.Get<bool>("cpu.rpres_12bit_recip").value_or(true));
+    CHECK(tier_reg.Get<std::uint64_t>("cpu.aot_worker_threads").value_or(0ULL) == 2ULL);
+    CHECK(tier_reg.Get<std::uint64_t>("gpu.texture_cache_budget_mib").value_or(0ULL) == 768ULL);
+    CHECK(tier_reg.Get<std::uint64_t>("gpu.compiler_threads").value_or(0ULL) == 1ULL);
   }
 
   // 2. Validate Gears of War 2 (4D53082D) profile specifically.

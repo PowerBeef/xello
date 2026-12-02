@@ -3224,4 +3224,132 @@ TEST_CASE(
   }
 }
 
+TEST_CASE(
+    "Sprint 8: PM4 Predicated Tiling multi-tile replay (SET_BIN_MASK/SELECT_LO/HI, "
+    "DRAW_INDX_BIN/2_BIN, COND_EXEC & ResolveInfo screen_scissor/window_offset)",
+    "[gpu][pm4][command_processor][sprint8]") {
+  xello::memory::Memory mem;
+  REQUIRE(mem.Initialize());
+  RecordingCommandBackend backend;
+  CommandProcessor cp(&mem, &backend);
+
+  const std::uint32_t tile_ib_va =
+      mem.AllocatePhysical(0x2000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
+  const std::uint32_t main_ib_va =
+      mem.AllocatePhysical(0x2000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
+  const std::uint32_t cond_va =
+      mem.AllocatePhysical(0x1000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
+  REQUIRE(tile_ib_va != 0U);
+  REQUIRE(main_ib_va != 0U);
+  REQUIRE(cond_va != 0U);
+  const std::uint32_t cond_phys = xello::memory::Memory::PhysicalMirrorToPhysical(cond_va);
+  mem.Write<std::uint32_t>(cond_va, 1U);
+
+  VgtDrawInitiator draw_init{};
+  draw_init.set_prim_type(PrimitiveType::kTriangleList);
+  draw_init.set_source_select(IndexSource::kAutoIndex);
+
+  // Recorded scene IB replayed once per tile (tiles 0, 1, 2 = bits 0, 1, 2):
+  // - Draw A (bin 0 only via DRAW_INDX_BIN, index_count = 3)
+  // - Draw B (bins 1|2 via DRAW_INDX_2_BIN, index_count = 6)
+  // - Draw C (bin 2 only via SET_BIN_MASK_LO/HI + predicated DRAW_INDX_2, index_count = 9)
+  // - COND_EXEC gated by bin_mask (bit 0) -> only executes in tile 0 (writes SCRATCH_REG7 = 0x77)
+  std::vector<std::uint32_t> scene_ib;
+  auto push_scene = [&](std::initializer_list<std::uint32_t> w) {
+    scene_ib.insert(scene_ib.end(), w.begin(), w.end());
+  };
+  push_scene({Pm4MakeType3Header(Pm4Opcode::kDrawIndxBin, 5U), 0U, draw_init.raw, 0x1U, 0x0U, 3U});
+  push_scene({Pm4MakeType3Header(Pm4Opcode::kDrawIndx2Bin, 4U), draw_init.raw, 0x6U, 0x0U, 6U});
+  push_scene({Pm4MakeType3Header(Pm4Opcode::kSetBinMaskLo, 1U), 0x4U});
+  push_scene({Pm4MakeType3Header(Pm4Opcode::kSetBinMaskHi, 1U), 0x0U});
+  push_scene(
+      {Pm4MakeType3Header(Pm4Opcode::kDrawIndx2, 2U, /*predicate=*/true), draw_init.raw, 9U});
+  push_scene({Pm4MakeType3Header(Pm4Opcode::kSetBinMaskLo, 1U), 0x1U});
+  push_scene({Pm4MakeType3Header(Pm4Opcode::kCondExec, 4U, /*predicate=*/true),
+              cond_phys | static_cast<std::uint32_t>(Endian::k8in32), 0U, 1U, 2U});
+  push_scene({Pm4MakeType0Header(RegIndex(Register::kScratchReg7), 1U), 0x00000077U});
+  WriteBufferWords(mem, tile_ib_va, scene_ib);
+
+  RbModeControl draw_mode{};
+  draw_mode.set_edram_mode(EdramMode::kColorDepth);
+  RbModeControl copy_mode{};
+  copy_mode.set_edram_mode(EdramMode::kCopy);
+
+  const std::array<std::uint32_t, 3U> tile_tops = {0U, 256U, 512U};
+  const std::array<std::uint32_t, 3U> tile_heights = {256U, 256U, 208U};
+
+  std::vector<std::uint32_t> main_ib;
+  auto push_main = [&](std::initializer_list<std::uint32_t> w) {
+    main_ib.insert(main_ib.end(), w.begin(), w.end());
+  };
+
+  for (std::uint32_t t = 0U; t < 3U; ++t) {
+    PaScWindowOffset win_off{};
+    win_off.set_window_x_offset(0);
+    win_off.set_window_y_offset(-static_cast<std::int32_t>(tile_tops[t]));
+    PaScScissorCoord win_tl{};
+    win_tl.set_x(0U);
+    win_tl.set_y(tile_tops[t]);
+    PaScScissorCoord win_br{};
+    win_br.set_x(1280U);
+    win_br.set_y(tile_tops[t] + tile_heights[t]);
+    PaScScissorCoord scr_tl{};
+    scr_tl.set_x(0U);
+    scr_tl.set_y(0U);
+    PaScScissorCoord scr_br{};
+    scr_br.set_x(1280U);
+    scr_br.set_y(tile_heights[t]);
+
+    push_main({Pm4MakeType0Header(RegIndex(Register::kRbModeControl), 1U), draw_mode.raw});
+    push_main({Pm4MakeType0Header(RegIndex(Register::kPaScWindowOffset), 1U), win_off.raw});
+    push_main(
+        {Pm4MakeType0Header(RegIndex(Register::kPaScWindowScissorTl), 2U), win_tl.raw, win_br.raw});
+    push_main(
+        {Pm4MakeType0Header(RegIndex(Register::kPaScScreenScissorTl), 2U), scr_tl.raw, scr_br.raw});
+    push_main({Pm4MakeType3Header(Pm4Opcode::kSetBinSelectLo, 1U), 1U << t});
+    push_main({Pm4MakeType3Header(Pm4Opcode::kSetBinSelectHi, 1U), 0U});
+    push_main({Pm4MakeType3Header(Pm4Opcode::kIndirectBuffer, 2U), tile_ib_va,
+               static_cast<std::uint32_t>(scene_ib.size())});
+
+    // Resolve tile strip into shared 1280x720 destination surface.
+    RbCopyControl cc{};
+    cc.set_copy_command(CopyCommand::kConvert);
+    cc.set_copy_src_select(0U);
+    cc.set_color_clear_enable(true);
+    RbCopyDestPitch cdp{};
+    cdp.set_copy_dest_pitch(1280U);
+    cdp.set_copy_dest_height(720U);
+    push_main({Pm4MakeType0Header(RegIndex(Register::kRbModeControl), 1U), copy_mode.raw});
+    push_main({Pm4MakeType0Header(RegIndex(Register::kRbCopyControl), 1U), cc.raw});
+    push_main({Pm4MakeType0Header(RegIndex(Register::kRbCopyDestBase), 1U), 0x01000000U});
+    push_main({Pm4MakeType0Header(RegIndex(Register::kRbCopyDestPitch), 1U), cdp.raw});
+    push_main(
+        {Pm4MakeType0Header(RegIndex(Register::kRbCopyDestPixelOffset), 1U), tile_tops[t] << 16U});
+    push_main({Pm4MakeType3Header(Pm4Opcode::kDrawIndx2, 2U), draw_init.raw, 3U});
+  }
+
+  WriteBufferWords(mem, main_ib_va, main_ib);
+  REQUIRE(cp.ExecuteIndirectBuffer(main_ib_va, static_cast<std::uint32_t>(main_ib.size())));
+
+  // Tile 0: Draw A (3); Tile 1: Draw B (6); Tile 2: Draw B (6) + Draw C (9) -> 4 draws total!
+  const auto draws = backend.Draws();
+  REQUIRE(draws.size() == 4U);
+  CHECK(draws[0].index_count == 3U);
+  CHECK(draws[1].index_count == 6U);
+  CHECK(draws[2].index_count == 6U);
+  CHECK(draws[3].index_count == 9U);
+  CHECK(cp.register_file().Read(Register::kScratchReg7) == 0x00000077U);
+
+  const auto resolves = backend.Resolves();
+  REQUIRE(resolves.size() == 3U);
+  for (std::size_t t = 0U; t < 3U; ++t) {
+    CHECK(resolves[t].window_offset.window_y_offset() == -static_cast<std::int32_t>(tile_tops[t]));
+    CHECK(resolves[t].window_scissor.top == tile_tops[t]);
+    CHECK(resolves[t].window_scissor.bottom == tile_tops[t] + tile_heights[t]);
+    CHECK(resolves[t].screen_scissor.top == 0U);
+    CHECK(resolves[t].screen_scissor.bottom == tile_heights[t]);
+    CHECK((resolves[t].copy_dest_pixel_offset >> 16U) == tile_tops[t]);
+  }
+}
+
 }  // namespace xello::gpu

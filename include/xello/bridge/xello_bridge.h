@@ -134,6 +134,12 @@ int32_t xello_engine_set_license_mask_with_source(XelloEngine* engine, uint32_t 
 int32_t xello_engine_set_license_mask_ex(XelloEngine* engine, uint32_t mask,
                                          uint8_t is_runtime_override);
 uint32_t xello_engine_get_license_mask(const XelloEngine* engine);
+int32_t xello_engine_set_network_mode(XelloEngine* engine, XelloNetworkMode mode);
+int32_t xello_engine_set_network_mode_with_source(XelloEngine* engine, XelloNetworkMode mode,
+                                                  XelloCVarSource source);
+int32_t xello_engine_set_network_mode_ex(XelloEngine* engine, XelloNetworkMode mode,
+                                         uint8_t is_runtime_override);
+XelloNetworkMode xello_engine_get_network_mode(const XelloEngine* engine);
 int32_t xello_engine_read_profile_toml(const char* profiles_dir, uint32_t title_id, char* out_buf,
                                        uint32_t buf_size);
 int32_t xello_engine_write_profile_toml(const char* profiles_dir, uint32_t title_id,

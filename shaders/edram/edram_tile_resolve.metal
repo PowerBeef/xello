@@ -466,7 +466,7 @@ inline void xenos_pack_and_store_color(float4 color, uint dest_x, uint dest_y,
 
     case kFmt16:
     case kFmt16_Expand: {
-      const bool exp32 = (params.dest_format == kFmt16_Expand || is_expand32);
+      const bool exp32 = !is_integer && (params.dest_format == kFmt16_Expand || is_expand32);
       const ushort h = exp32 ? xenos_pack_expand16(c.r)
                              : ushort(xenos_pack_channel(c.r, 65535u, -32768, 32767, 0xFFFFu,
                                                          is_signed, is_integer));
@@ -518,7 +518,7 @@ inline void xenos_pack_and_store_color(float4 color, uint dest_x, uint dest_y,
 
     case kFmt16_16:
     case kFmt16_16_Expand: {
-      const bool exp32 = (params.dest_format == kFmt16_16_Expand || is_expand32);
+      const bool exp32 = !is_integer && (params.dest_format == kFmt16_16_Expand || is_expand32);
       const uint r =
           exp32 ? uint(xenos_pack_expand16(c.r))
                 : xenos_pack_channel(c.r, 65535u, -32768, 32767, 0xFFFFu, is_signed, is_integer);
@@ -538,7 +538,8 @@ inline void xenos_pack_and_store_color(float4 color, uint dest_x, uint dest_y,
 
     case kFmt16_16_16_16:
     case kFmt16_16_16_16_Expand: {
-      const bool exp32 = (params.dest_format == kFmt16_16_16_16_Expand || is_expand32);
+      const bool exp32 =
+          !is_integer && (params.dest_format == kFmt16_16_16_16_Expand || is_expand32);
       const uint r =
           exp32 ? uint(xenos_pack_expand16(c.r))
                 : xenos_pack_channel(c.r, 65535u, -32768, 32767, 0xFFFFu, is_signed, is_integer);

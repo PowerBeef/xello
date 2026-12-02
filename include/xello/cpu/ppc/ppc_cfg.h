@@ -66,6 +66,9 @@ struct PpcScanOptions {
   std::uint32_t max_switch_entries = 1024U;
   // Enable Xbox 360 MSVC switch / jump-table pattern recovery at bctr sites.
   bool detect_switch_tables = true;
+  // Additional intra-function entry PCs (e.g. .pdata SEH catch/finally handlers) to seed into
+  // CFG scanning and expose as kLocalUnwindTarget labels ([S7-CPU-04]).
+  std::vector<std::uint32_t> extra_unwind_targets;
 };
 
 // Scans a Xenon PowerPC function starting at `start_addr` bounded by `[start_addr, end_addr)`.

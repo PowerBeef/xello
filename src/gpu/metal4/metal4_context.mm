@@ -223,8 +223,8 @@ std::uint64_t Metal4Context::Impl::EffectiveRetirementFence(
     std::uint64_t last_used_fence) const noexcept {
   const std::uint64_t next_fence = next_fence_value.load(std::memory_order_acquire);
   const std::uint64_t submitted = last_submitted_fence.load(std::memory_order_acquire);
-  const std::uint64_t in_flight_floor =
-      frame_active ? std::max(submitted + 1U, next_fence) : submitted;
+  const bool active = frame_active.load(std::memory_order_acquire);
+  const std::uint64_t in_flight_floor = active ? std::max(submitted + 1U, next_fence) : submitted;
   return std::max(last_used_fence, in_flight_floor);
 }
 
@@ -250,9 +250,10 @@ void Metal4Context::Impl::RetirePersistentViewSlot(std::uint32_t slot,
   if (slot < persistent_view_base || slot >= persistent_view_limit) {
     return;
   }
+  const bool active = frame_active.load(std::memory_order_acquire);
   const std::uint64_t retire_fence = EffectiveRetirementFence(last_used_fence);
   if (!initialized ||
-      (!frame_active && (retire_fence == 0U || retire_fence <= CompletedFenceValueFast()))) {
+      (!active && (retire_fence == 0U || retire_fence <= CompletedFenceValueFast()))) {
     std::scoped_lock lock(view_pool_mutex);
     persistent_view_free_list.push_back(slot);
     return;
@@ -264,7 +265,7 @@ void Metal4Context::Impl::RetirePersistentViewSlot(std::uint32_t slot,
         .allocation = nil,
         .object = nil,
         .persistent_view_slot = slot,
-        .retire_after_active_frame = frame_active,
+        .retire_after_active_frame = active,
     });
   }
   stat_deferred_retirements_queued.fetch_add(1U, std::memory_order_relaxed);
@@ -272,13 +273,14 @@ void Metal4Context::Impl::RetirePersistentViewSlot(std::uint32_t slot,
 
 std::uint32_t Metal4Context::Impl::AllocateTransientViewSlot() noexcept {
   std::scoped_lock lock(view_pool_mutex);
-  if (!frame_active || transient_view_slot_capacity == 0U ||
+  if (!frame_active.load(std::memory_order_acquire) || transient_view_slot_capacity == 0U ||
       transient_view_slot_offset >= transient_view_slot_capacity) {
     return 0U;
   }
-  const std::uint32_t slot = transient_view_base +
-                             (current_frame_slot * transient_view_slot_capacity) +
-                             transient_view_slot_offset;
+  const std::uint32_t slot =
+      transient_view_base +
+      (current_frame_slot.load(std::memory_order_acquire) * transient_view_slot_capacity) +
+      transient_view_slot_offset;
   ++transient_view_slot_offset;
   return slot;
 }
@@ -297,7 +299,7 @@ bool Metal4Context::Impl::AddResidentAllocation(id<MTLAllocation> allocation) {
   std::scoped_lock lock(residency_mutex);
   if (![residency_set containsAllocation:allocation]) {
     [residency_set addAllocation:allocation];
-    if (!frame_active) {
+    if (!frame_active.load(std::memory_order_acquire)) {
       [residency_set commit];
       residency_dirty.store(false, std::memory_order_release);
       stat_resident_allocations.store(static_cast<std::uint64_t>(residency_set.allocationCount),
@@ -319,9 +321,10 @@ void Metal4Context::Impl::RetireAllocation(id<MTLAllocation> allocation,
   if (residency_set == nil || allocation == nil) {
     return;
   }
+  const bool active = frame_active.load(std::memory_order_acquire);
   const std::uint64_t retire_fence = EffectiveRetirementFence(last_used_fence);
   if (!initialized ||
-      (!frame_active && (retire_fence == 0U || retire_fence <= CompletedFenceValueFast()))) {
+      (!active && (retire_fence == 0U || retire_fence <= CompletedFenceValueFast()))) {
     std::scoped_lock lock(residency_mutex);
     if ([residency_set containsAllocation:allocation]) {
       [residency_set removeAllocation:allocation];
@@ -339,7 +342,7 @@ void Metal4Context::Impl::RetireAllocation(id<MTLAllocation> allocation,
         .allocation = allocation,
         .object = nil,
         .persistent_view_slot = 0U,
-        .retire_after_active_frame = frame_active,
+        .retire_after_active_frame = active,
     });
   }
   stat_deferred_retirements_queued.fetch_add(1U, std::memory_order_relaxed);
@@ -349,9 +352,10 @@ void Metal4Context::Impl::RetireObject(id object, std::uint64_t last_used_fence)
   if (object == nil) {
     return;
   }
+  const bool active = frame_active.load(std::memory_order_acquire);
   const std::uint64_t retire_fence = EffectiveRetirementFence(last_used_fence);
   if (!initialized ||
-      (!frame_active && (retire_fence == 0U || retire_fence <= CompletedFenceValueFast()))) {
+      (!active && (retire_fence == 0U || retire_fence <= CompletedFenceValueFast()))) {
     return;
   }
   {
@@ -361,20 +365,20 @@ void Metal4Context::Impl::RetireObject(id object, std::uint64_t last_used_fence)
         .allocation = nil,
         .object = object,
         .persistent_view_slot = 0U,
-        .retire_after_active_frame = frame_active,
+        .retire_after_active_frame = active,
     });
   }
   stat_deferred_retirements_queued.fetch_add(1U, std::memory_order_relaxed);
 }
 
 void Metal4Context::Impl::FlushResidencySetIfDirty() {
-  if (residency_set == nil) {
-    return;
-  }
-  if (!residency_dirty.exchange(false, std::memory_order_acq_rel)) {
+  if (residency_set == nil || !residency_dirty.load(std::memory_order_acquire)) {
     return;
   }
   std::scoped_lock lock(residency_mutex);
+  if (!residency_dirty.exchange(false, std::memory_order_acq_rel)) {
+    return;
+  }
   [residency_set commit];
   stat_resident_allocations.store(static_cast<std::uint64_t>(residency_set.allocationCount),
                                   std::memory_order_release);
@@ -441,12 +445,62 @@ std::size_t Metal4Context::Impl::DrainDeferredRetirements(std::uint64_t complete
   return retired_count;
 }
 
+std::uint64_t Metal4Context::Impl::SignalFenceLocked() {
+  if (!initialized || command_queue == nil || shared_event == nil) {
+    return 0U;
+  }
+  const std::uint64_t fence = next_fence_value.fetch_add(1U, std::memory_order_acq_rel);
+  [command_queue signalEvent:shared_event value:fence];
+  last_submitted_fence.store(fence, std::memory_order_release);
+  stat_fence_signals.fetch_add(1U, std::memory_order_relaxed);
+  return fence;
+}
+
+void Metal4Context::Impl::WaitForFenceOnQueue(std::uint64_t fence_value) {
+  if (fence_value == 0U || !initialized || command_queue == nil || shared_event == nil ||
+      fence_value <= CompletedFenceValueFast()) {
+    return;
+  }
+  std::scoped_lock lock(queue_submit_mutex);
+  if (command_queue != nil && shared_event != nil && fence_value > CompletedFenceValueFast()) {
+    [command_queue waitForEvent:shared_event value:fence_value];
+  }
+}
+
+void Metal4Context::Impl::AddQueueResidencySet(id<MTLResidencySet> set) {
+  if (set == nil) {
+    return;
+  }
+  std::scoped_lock lock(queue_submit_mutex);
+  if (command_queue != nil) {
+    [command_queue addResidencySet:set];
+  }
+}
+
+void Metal4Context::Impl::RemoveQueueResidencySet(id<MTLResidencySet> set) {
+  if (set == nil) {
+    return;
+  }
+  std::scoped_lock lock(queue_submit_mutex);
+  if (command_queue != nil) {
+    [command_queue removeResidencySet:set];
+  }
+}
+
 id<MTL4CommandBuffer> Metal4Context::Impl::ActiveCommandBuffer() const noexcept {
-  return frame_active ? command_buffers[current_frame_slot] : nil;
+  if (!frame_active.load(std::memory_order_acquire)) {
+    return nil;
+  }
+  const std::uint32_t slot = current_frame_slot.load(std::memory_order_acquire);
+  return (slot < Metal4Context::max_frames_in_flight) ? command_buffers[slot] : nil;
 }
 
 id<MTL4CommandAllocator> Metal4Context::Impl::ActiveAllocator() const noexcept {
-  return frame_active ? allocators[current_frame_slot] : nil;
+  if (!frame_active.load(std::memory_order_acquire)) {
+    return nil;
+  }
+  const std::uint32_t slot = current_frame_slot.load(std::memory_order_acquire);
+  return (slot < Metal4Context::max_frames_in_flight) ? allocators[slot] : nil;
 }
 
 Metal4HardwareCapabilities ProbeMetal4Capabilities() noexcept {
@@ -757,8 +811,8 @@ bool Metal4Context::Initialize(xello::memory::Memory* memory, const Metal4Contex
       impl_->capture_scope.label = @"Xello-FrameCaptureScope";
     }
 
-    impl_->current_frame_slot = 0U;
-    impl_->frame_active = false;
+    impl_->current_frame_slot.store(0U, std::memory_order_release);
+    impl_->frame_active.store(false, std::memory_order_release);
     impl_->frame_counter = 0U;
     impl_->capture_active = false;
     impl_->capture_triggered_for_current_frame = false;
@@ -787,9 +841,12 @@ void Metal4Context::Shutdown() {
       EndGpuTraceCapture();
     }
 
-    if (impl_->frame_active && impl_->command_buffers[impl_->current_frame_slot] != nil) {
-      [impl_->command_buffers[impl_->current_frame_slot] endCommandBuffer];
-      impl_->frame_active = false;
+    if (impl_->frame_active.load(std::memory_order_acquire)) {
+      const std::uint32_t slot = impl_->current_frame_slot.load(std::memory_order_acquire);
+      if (slot < max_frames_in_flight && impl_->command_buffers[slot] != nil) {
+        [impl_->command_buffers[slot] endCommandBuffer];
+      }
+      impl_->frame_active.store(false, std::memory_order_release);
     }
 
     if (impl_->initialized) {
@@ -868,11 +925,11 @@ std::size_t Metal4Context::GuestRamSizeBytes() const noexcept {
 const void* Metal4Context::GuestRamCpuPointer() const noexcept { return impl_->guest_ram_cpu_ptr; }
 
 bool Metal4Context::BeginFrame(std::uint64_t wait_timeout_ms) {
-  if (!impl_->initialized || impl_->frame_active) {
+  if (!impl_->initialized || impl_->frame_active.load(std::memory_order_acquire)) {
     return false;
   }
 
-  const std::uint32_t slot = impl_->current_frame_slot;
+  const std::uint32_t slot = impl_->current_frame_slot.load(std::memory_order_acquire);
   const std::uint64_t prev_fence = impl_->slot_fences[slot];
   if (prev_fence > 0U) {
     if (!WaitForFence(prev_fence, wait_timeout_ms)) {
@@ -908,30 +965,33 @@ bool Metal4Context::BeginFrame(std::uint64_t wait_timeout_ms) {
     impl_->transient_view_slot_offset = 0U;
   }
   [impl_->command_buffers[slot] beginCommandBufferWithAllocator:impl_->allocators[slot]];
-  impl_->frame_active = true;
+  impl_->frame_active.store(true, std::memory_order_release);
   impl_->stat_frames_begun.fetch_add(1U, std::memory_order_relaxed);
   return true;
 }
 
 std::uint64_t Metal4Context::EndAndCommitFrame() {
-  if (!impl_->initialized || !impl_->frame_active) {
+  if (!impl_->initialized || !impl_->frame_active.load(std::memory_order_acquire)) {
     return 0U;
   }
 
   // Commit any newly added resident allocations once per frame before submitting GPU work.
   impl_->FlushResidencySetIfDirty();
 
-  const std::uint32_t slot = impl_->current_frame_slot;
+  const std::uint32_t slot = impl_->current_frame_slot.load(std::memory_order_acquire);
   id<MTL4CommandBuffer> cmd_buf = impl_->command_buffers[slot];
   [cmd_buf endCommandBuffer];
 
-  id<MTL4CommandBuffer> batch[1] = {cmd_buf};
-  [impl_->command_queue commit:batch count:1];
-  impl_->stat_command_buffers_committed.fetch_add(1U, std::memory_order_relaxed);
-
-  const std::uint64_t fence = SignalFence();
+  std::uint64_t fence = 0U;
+  {
+    std::scoped_lock qlock(impl_->queue_submit_mutex);
+    id<MTL4CommandBuffer> batch[1] = {cmd_buf};
+    [impl_->command_queue commit:batch count:1];
+    impl_->stat_command_buffers_committed.fetch_add(1U, std::memory_order_relaxed);
+    fence = impl_->SignalFenceLocked();
+  }
   impl_->slot_fences[slot] = fence;
-  impl_->frame_active = false;
+  impl_->frame_active.store(false, std::memory_order_release);
   {
     std::scoped_lock lock(impl_->retirement_mutex);
     for (auto& entry : impl_->deferred_retirements) {
@@ -947,19 +1007,23 @@ std::uint64_t Metal4Context::EndAndCommitFrame() {
     impl_->capture_triggered_for_current_frame = false;
   }
 
-  impl_->current_frame_slot = (slot + 1U) % max_frames_in_flight;
+  impl_->current_frame_slot.store((slot + 1U) % max_frames_in_flight, std::memory_order_release);
   ++impl_->frame_counter;
   return fence;
 }
 
-bool Metal4Context::IsFrameActive() const noexcept { return impl_->frame_active; }
+bool Metal4Context::IsFrameActive() const noexcept {
+  return impl_->frame_active.load(std::memory_order_acquire);
+}
 
-std::uint32_t Metal4Context::CurrentFrameSlot() const noexcept { return impl_->current_frame_slot; }
+std::uint32_t Metal4Context::CurrentFrameSlot() const noexcept {
+  return impl_->current_frame_slot.load(std::memory_order_acquire);
+}
 
 ConstantRingSlice Metal4Context::AllocateConstants(std::size_t size_bytes,
                                                    std::size_t alignment) noexcept {
-  if (!impl_->initialized || !impl_->frame_active || impl_->constant_ring_cpu_base == nullptr ||
-      size_bytes == 0U) {
+  if (!impl_->initialized || !impl_->frame_active.load(std::memory_order_acquire) ||
+      impl_->constant_ring_cpu_base == nullptr || size_bytes == 0U) {
     return ConstantRingSlice{};
   }
   const std::size_t eff_align = std::max<std::size_t>(alignment, 16U);
@@ -970,7 +1034,8 @@ ConstantRingSlice Metal4Context::AllocateConstants(std::size_t size_bytes,
   }
 
   const std::size_t global_offset =
-      (static_cast<std::size_t>(impl_->current_frame_slot) * impl_->constant_ring_slot_size) +
+      (static_cast<std::size_t>(impl_->current_frame_slot.load(std::memory_order_acquire)) *
+       impl_->constant_ring_slot_size) +
       aligned_offset;
   impl_->constant_ring_slot_offset = aligned_offset + size_bytes;
   impl_->stat_constant_ring_allocations.fetch_add(1U, std::memory_order_relaxed);
@@ -996,11 +1061,8 @@ std::uint64_t Metal4Context::SignalFence() {
   if (!impl_->initialized || impl_->command_queue == nil || impl_->shared_event == nil) {
     return 0U;
   }
-  const std::uint64_t fence = impl_->next_fence_value.fetch_add(1U, std::memory_order_acq_rel);
-  [impl_->command_queue signalEvent:impl_->shared_event value:fence];
-  impl_->last_submitted_fence.store(fence, std::memory_order_release);
-  impl_->stat_fence_signals.fetch_add(1U, std::memory_order_relaxed);
-  return fence;
+  std::scoped_lock qlock(impl_->queue_submit_mutex);
+  return impl_->SignalFenceLocked();
 }
 
 bool Metal4Context::WaitForFence(std::uint64_t fence_value, std::uint64_t timeout_ms) const {

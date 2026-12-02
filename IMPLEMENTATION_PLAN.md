@@ -1218,7 +1218,7 @@ Closed **all 19 confirmed `1f2b258` external audit regressions** ([audit-sprint7
 
 #### Research Corpus Steering Anchors
 - **XAM Content / Profile / Storage Flows & Multi-Module DLL TLS:** [xenia-canary.md §5.2](docs/research/xenia-canary.md#L271-L276), [xbox360-ecosystem-survey.md §3 (P0-5, P0-6)](docs/research/xbox360-ecosystem-survey.md#L208-L210), and [xbox360-hardware-and-dev-docs.md §2.3](docs/research/xbox360-hardware-and-dev-docs.md#L127).
-- **Live 3D Scene Bring-Up & `1f2b258` Remediations:** [xbox360-d3d9-to-metal41.md §2.3–§2.7](docs/research/xbox360-d3d9-to-metal41.md#L120-L230), [ppc-to-arm64-translation.md §3](docs/research/ppc-to-arm64-translation.md#L225-L318), [REFERENCE_HANDBOOK.md §2 & §4.1](docs/REFERENCE_HANDBOOK.md#41-retail-8-disc-bring-up-status--priority-map-end-of-sprint-7-live-telemetry), and [docs/COMPATIBILITY_MATRIX.toml](docs/COMPATIBILITY_MATRIX.toml).
+- **Live 3D Scene Bring-Up & `1f2b258` Remediations:** [xbox360-d3d9-to-metal41.md §2.3–§2.7](docs/research/xbox360-d3d9-to-metal41.md#L120-L230), [ppc-to-arm64-translation.md §3](docs/research/ppc-to-arm64-translation.md#L225-L318), [REFERENCE_HANDBOOK.md §2 & §4.1](docs/REFERENCE_HANDBOOK.md#41-retail-8-disc-bring-up-status--priority-map-end-of-sprint-8-live-telemetry), and [docs/COMPATIBILITY_MATRIX.toml](docs/COMPATIBILITY_MATRIX.toml).
 
 #### Ordered Engineering Steps
 1. **`1f2b258` Full-Stack Stabilization (`S6-CPU-01..06`, `S6-GPU-01..04`, `S6-KRN-01..05`, `S6-NET-01`, `S6-APP-01..03`):**
@@ -1238,34 +1238,16 @@ Closed **all 19 confirmed `1f2b258` external audit regressions** ([audit-sprint7
 
 ---
 
-### Sprint #8 (NEXT / ACTIVE): Unified CPU Lowerer (`CPU-ARCH-NOTE`), Full 3D Scene Fidelity (incl. Predicated Tiling), Controls & Multi-Voice Audio
+### Sprint #8 (COMPLETE & VERIFIED): Unified CPU Lowerer (`CPU-ARCH-NOTE`), Full 3D Scene Fidelity (Predicated Tiling), 23/23 `6df75e7` Audit Closure, Controls & Multi-Voice Audio
 
-#### Goal
-Unify Tier-1 JIT & Tier-2 AOT into a single shared ARM64 lowerer BEFORE scaling across 50 commercial titles, close Xbox 360 Predicated Tiling & 3D scene rendering defects surfaced in Sprint #7, and harden physical gameplay controls, haptics, and multi-voice XMA2 audio.
-
-#### Research Corpus Steering Anchors
-- **Emitter Unification (`CPU-ARCH-NOTE`):** [ppc-to-arm64-translation.md §3](docs/research/ppc-to-arm64-translation.md#L225-L318) (unifying `src/cpu/a64/` + `aot_compiler.cc`, currently 17,151 LOC across 2 parallel backends!).
-- **3D Rendering, Predicated Tiling & eDRAM Aliasing:** [xbox360-d3d9-to-metal41.md §2.3–§2.7](docs/research/xbox360-d3d9-to-metal41.md#L120-L230), [xbox360-hardware-and-dev-docs.md §2.2 & §3.2](docs/research/xbox360-hardware-and-dev-docs.md#L107-L163), [xbox360-ecosystem-survey.md §3.1](docs/research/xbox360-ecosystem-survey.md#L229-L239).
-- **Apple Silicon Audio & HID:** [apple-macos27-metal41.md §3.1–§3.3](docs/research/apple-macos27-metal41.md#L283-L322).
-
-#### Ordered Engineering Steps
-1. **Shared `A64HirInstructionLowerer<RelocPolicy>` Unification (`src/cpu/a64/`, `src/cpu/aot/` — Pulled Forward from Sprint #10!):**
-   - Consolidate the ~17,151 duplicated LOC across `src/cpu/a64/a64_seq_*.cc` and `AotRelocatableEmitter` (`src/cpu/aot/aot_compiler.cc`) behind one policy-parameterized `A64HirInstructionLowerer<RelocPolicy>` so cold Tier-1 JIT and warm `.xlaot` share 100% identical PPC/VMX128/fastmem/LSE semantics permanently.
-2. **Xbox 360 Predicated Tiling & Full 3D Scene Xenos → Metal 4.1 Fidelity (`src/gpu/`, `shaders/`):**
-   - **Predicated Tiling Multi-Tile Accumulation:** Harden `PM4_SET_BIN_MASK*` / `PM4_SET_BIN_SELECT*` / `PM4_COND_EXEC` / `DRAW_INDX_BIN` + `PA_SC_WINDOW_OFFSET` multi-tile eDRAM strip resolves so 1280×720 2×/4× MSAA tiled passes (*Halo 4*, *Gears of War 2*, *Forza 4*, *Alan Wake*) composite seamlessly with zero strip boundaries.
-   - **HDR Constant Blend & Dual-Source Blending (Dossier #8 §2.7):** Upgrade programmable-blend and ROV `RB_BLEND_RED/GREEN/BLUE/ALPHA` from 8-bit `PackBlendColorRgba8` to full FP32 `float4` for `7e3` HDR targets, and wire `SRC1` dual-source blend factors on Tier-A.
-   - **Shadow Maps, Depth-as-Color ROV, Dynamic Cubemaps, `memexport` Skinning & UMA `readback_mode`:** Verify `20e4` shadow-map depth-as-color `0..39 ↔ 40..79` resolves, real-time car-paint cubemap reflections (*Forza 4*, *MCLA*), `kRectangleList` deferred lighting/SSAO (*RE:Rev2*, *RE5*), `memexport` GPU skinning/particles (*Halo 4*, *RE5*), `DISCRETE`/`CONTINUOUS`/`ADAPTIVE` Mesh-shader tessellation, and `readback_mode = "fast"` vs. `"full"` gameplay calibration.
-3. **Gameplay Controls, Haptics & Multi-Voice XMA2 Audio Hardening (`src/hid/`, `src/apu/`):**
-   - Calibrate analog stick deadzones, trigger response, 4-player `GCController` hot-plug, and dual-handle `GCDeviceHaptics` continuous rumble during active driving/combat.
-   - Stress-test 320-context XMA2 music + engine-loop pitch + dialogue + SFX mixing under real 3D gameplay loads (**0 AUHAL dropouts or loop clicks** across 5-minute runs).
-
-#### Exit Criteria (Sprint #8)
-- `A64HirInstructionLowerer<RelocPolicy>` removes `≥ 4,500` duplicated emitter lines with `100%` CTest/ASan pass and zero regression in `axiom_xcprof_compare` (`thresholdPct: 3.0`).
-- **≥ 5 / 7** anchor titles achieve clean, controller-playable 3D scenes matching `early_gameplay` checkpoints (`0` dead channels, `tile_seam_score ≤ 1.20`, `0` Metal validation errors, `0` AUHAL underruns).
+> **Completed & Verified on Live Apple M6 (`macOS 27.2.1`, pure `MTL4*` Metal 4.1 — full 23/23 audit remediation matrix in [docs/audits/audit-sprint8-6df75e7.md](docs/audits/audit-sprint8-6df75e7.md)):**
+> - **Unified `A64HirInstructionLowerer<RelocPolicy>` (`CPU-ARCH-NOTE`):** Consolidated Tier-1 `MAP_JIT` (`src/cpu/a64/a64_seq_*.cc`) and Tier-2 `.xlaot` (`src/cpu/aot/aot_compiler.cc`) behind one policy-parameterized lowerer (`include/xello/cpu/a64/a64_hir_lowerer.h` + `detail/a64_lowerer_{alu,ctrl,fpu,mem,vec}.h`), **eliminating `4,841` net duplicated emitter LOC** (`18,444 -> 13,603`, beating the `>= 4,500` exit bar) with `<= 2.55%` Profile benchmark variance (`265.21 Mverts/s`, `3,861.91 Kblocks/s`, `17.82 Mops/s`).
+> - **23 / 23 Post-Sprint #7 External Audit Items (`6df75e7`) Closed & Locked:** `S7-CPU-01..06` (incl. `fsel` pure-integer `ccmp #4` fix locked across all 20 `f64`/`f32` IEEE categories under `FPSCR.NI=1`), `S7-GPU-01..05` (`FetchGuestIndex16`, real `2560x1440` 2x MetalFX readbacks, HDR passthrough, main-thread VRR residency, pure-black `RGB(0,0,0)` letterbox bars), `S7-KRN-01..06` (unified negative-offset TLS at `tls_static_addr_ - 4 * slot`, `pointer_ref_count_` reap & `SIGUSR1` AOT unwind, 64 KiB streaming `XeCrypt*`, `DllMain`/PE TLS, `xboxkrnl.exe` -> `328` exports), `S7-NET-01..03` (production Bonjour `_xello-syslink._udp` + directed subnet broadcast + real TCP `SOCK_STREAM` + QoS payloads + zero-handle WSA anchor), `S7-RT-01` (live-safe `DeactivateLiveSession`), `S7-APP-01` (`47/47` live CVars, tri-state quick overrides, 0% gameplay Liquid Glass on `PerformanceHudOverlay`), and `S7-QA-01` (auto-GPU `--verify-golden` + Gate `[07/11]` 50-title matrix validation).
+> - **Predicated Tiling, FP32 HDR Blend, Dual-Source `SRC1`, Cubemaps, `20e4` ROV & 64-Voice XMA2/HID:** Full live Apple M6 verification (`78/78` `[gpu][metal4]`, `30/30` `[net],[bridge]` with `0` leaks across `182,920` nodes, `605/605` CTests across Debug/ASan/Release, `59/59` `XelloAppTests`, `7/7` auto-Metal-4.1 `--verify-golden`, `11/11` `check_hygiene.sh`, `0`-error full lint), plus live *Diablo III* 3D Barbarian Hero Creation, 3D Main Menu, Difficulty selector, & Act I loading (`873` swaps, `77,039` draws, `0` errors) and all 8/8 local retail discs verified with `0` hardcoded TitleID branches.
 
 ---
 
-### Sprint #9: Multi-Level Streaming, 16 GiB UMA Residency, Persistent Saves & Real-Hardware Parity
+### Sprint #9 (NEXT / ACTIVE): Multi-Level Streaming, 16 GiB UMA Residency, Persistent Saves & Real-Hardware Parity
 
 #### Goal
 Graduate titles from `In-Game` (first 3D scene) to **`Playable`** (multi-chapter / multi-race stability, persistent saves, multi-disc swaps, bounded 16 GiB UMA memory, and zero warm-cache stutter).

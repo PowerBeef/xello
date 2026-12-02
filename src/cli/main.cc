@@ -7286,7 +7286,9 @@ int RunCli(int argc, char* argv[]) {
 
   if (verify_golden) {
     const bool want_metal4 =
-        (ParseGpuBackend(gpu_backend_arg) == xello::runtime::GpuBackendKind::kMetal4);
+        gpu_backend_explicit
+            ? (ParseGpuBackend(gpu_backend_arg) == xello::runtime::GpuBackendKind::kMetal4)
+            : xello::gpu::metal4::ProbeMetal4Capabilities().MeetsMinimumFloor();
     xello::cli::HwGoldenCliOptions hg_opts{};
     hg_opts.fixtures_dir = std::move(fixtures_dir);
     hg_opts.suite_name = std::move(verify_suite_name);

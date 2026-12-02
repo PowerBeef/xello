@@ -19,7 +19,7 @@ target_playable_count = 40
 total_titles = 50
 target_playable_ratio = 0.80
 v1_release_gate_active = true
-last_updated_sprint = 7
+last_updated_sprint = 8
 
 # ----------------------------------------------------------------------------
 # Family 1: Blam! Engine (Bungie / 343 Industries — 4 titles)
@@ -112,13 +112,13 @@ status = "booting"
 stressors = ["2x_msaa_predicated_tiling", "20e4_depth_alias", "7e3_hdr", "bink_fmv", "rtl_critical_section"]
 
 [[titles]]
-title_id = "4D5308AB"
-name = "Gears of War 3"
+title_id = "4D5307D5"
+name = "Gears of War"
 engine = "Unreal Engine 3"
 genre = "shooter"
 local_anchor = false
 status = "untested"
-stressors = ["ue3_deferred_lighting", "7e3_hdr", "memexport_particles", "system_link"]
+stressors = ["krectanglelist_ui", "programmable_msaa_shadows", "7e3_hdr", "20e4_depth_alias", "system_link"]
 
 [[titles]]
 title_id = "454108CE"

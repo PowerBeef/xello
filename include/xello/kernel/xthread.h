@@ -52,10 +52,10 @@ inline constexpr std::uint32_t x_thread_flag_tls_alloc = 0x00000008U;
 
 // Xbox 360 Kernel Processor Control Region (4 KiB), pointed to by PPC register r13.
 struct GuestKpcr {
-  base::be<std::uint32_t> tls_ptr;         // +0x000: module TLS directory array (r13[0])
-  std::uint8_t pad_004[0x2C];              // +0x004
-  base::be<std::uint32_t> pcr_ptr;         // +0x030: self pointer to GuestKpcr
-  std::uint8_t pad_034[0x3C];              // +0x034
+  base::be<std::uint32_t> tls_ptr;  // +0x000: static `.tls` base (slots 1..N at tls_ptr - 4*slot)
+  std::uint8_t pad_004[0x2C];       // +0x004
+  base::be<std::uint32_t> pcr_ptr;  // +0x030: self pointer to GuestKpcr
+  std::uint8_t pad_034[0x3C];       // +0x034
   base::be<std::uint32_t> stack_base_ptr;  // +0x070: high end (top) of guest stack
   base::be<std::uint32_t> stack_end_ptr;   // +0x074: low end (limit) of guest stack
   std::uint8_t pad_078[0x88];              // +0x078
@@ -95,7 +95,7 @@ struct GuestKthread {
   base::be<std::uint32_t> stack_base;      // +0x05C: high end (top) of stack
   base::be<std::uint32_t> stack_limit;     // +0x060: low end (limit) of stack
   base::be<std::uint32_t> stack_kernel;    // +0x064: kernel stack pointer
-  base::be<std::uint32_t> tls_address;     // +0x068: dynamic TLS slot array address
+  base::be<std::uint32_t> tls_address;     // +0x068: unified Xenon TLS base (== KPCR::tls_ptr)
   std::uint8_t thread_state;               // +0x06C
   std::uint8_t alerted[2];                 // +0x06D
   std::uint8_t alertable;                  // +0x06F
@@ -266,12 +266,27 @@ class XThread : public XObject {
                                      std::uint64_t arg2 = 0ULL, std::uint64_t arg3 = 0ULL,
                                      std::uint64_t arg4 = 0ULL, std::uint64_t arg5 = 0ULL);
 
-  // Guest TLS value accessors backed directly by guest RAM at `tls_guest_addr_ + slot * 4`.
+  // Guest TLS value accessors backed directly by unified Xenon negative-offset slots at
+  // `tls_static_addr_ - 4 * slot` (for 1-based slots `1 .. tls_slot_count_`).
   [[nodiscard]] std::uint32_t GetTlsValue(std::uint32_t slot) const;
   bool SetTlsValue(std::uint32_t slot, std::uint32_t value);
 
-  // Populates `tls_directory_addr_[module_tls_index]` with a per-thread static `.tls` copy for
-  // `module` when not yet initialized (used both at thread startup and on dynamic XexLoadImage).
+  // Returns the guest virtual address of unified 1-based TLS slot `slot`
+  // (`tls_static_addr_ - 4 * slot`), or 0 if out of range / unallocated.
+  [[nodiscard]] std::uint32_t TlsSlotGuestAddr(std::uint32_t slot) const noexcept {
+    if (slot == 0U || slot > tls_slot_count_ || tls_static_addr_ == 0U) {
+      return 0U;
+    }
+    const std::uint32_t byte_off = slot * static_cast<std::uint32_t>(sizeof(std::uint32_t));
+    if (tls_static_addr_ < byte_off) {
+      return 0U;
+    }
+    return tls_static_addr_ - byte_off;
+  }
+
+  // Populates unified negative TLS slot `tls_static_addr_ - 4 * module_tls_index` (for DLL
+  // `module_tls_index >= 1`) with a per-thread static `.tls` copy, or initializes `default.xex`'s
+  // static `.tls` block at `[tls_static_addr_, +tls_static_size_)` when `module_tls_index == 0`.
   void EnsureModuleTlsSlot(std::uint16_t module_tls_index, const XexModule& module);
 
   // Binds or notifies the host-thread `ActiveGuestThreadState` for cooperative JIT termination.
@@ -380,6 +395,7 @@ class XThread : public XObject {
   [[nodiscard]] std::uint32_t tls_static_addr() const noexcept { return tls_static_addr_; }
   [[nodiscard]] std::uint32_t tls_static_size() const noexcept { return tls_static_size_; }
   [[nodiscard]] std::uint32_t tls_guest_addr() const noexcept { return tls_guest_addr_; }
+  [[nodiscard]] std::uint32_t tls_slot_count() const noexcept { return tls_slot_count_; }
   [[nodiscard]] std::uint32_t stack_base() const noexcept { return stack_base_; }
   [[nodiscard]] std::uint32_t stack_limit() const noexcept { return stack_limit_; }
   [[nodiscard]] std::uint32_t start_address() const noexcept { return params_.start_address; }
@@ -424,6 +440,7 @@ class XThread : public XObject {
       std::uint32_t waiter_thread_id, bool entered_wait,
       std::uint64_t wait_start_pulse_epoch) noexcept override;
   void OnAllHandlesClosed() override;
+  void OnPointerReferencesZero() override;
 
   XThreadCreateParams params_;
   std::unique_ptr<cpu::ppc::PPCContext> context_;

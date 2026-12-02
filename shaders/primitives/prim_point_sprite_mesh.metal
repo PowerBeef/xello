@@ -110,11 +110,13 @@ inline uint read_guest_u32(device const uint* guest_ram, uint byte_off, uint end
 }
 
 inline uint read_guest_u16(device const uint* guest_ram, uint byte_off, uint endian) {
-  const uint masked = byte_off & kGuestRamByteMask;
+  const uint e = endian & 3u;
+  const uint raw_masked = byte_off & kGuestRamByteMask;
+  const uint masked = (e == 2u || e == 3u) ? (raw_masked ^ 2u) : raw_masked;
   const uint raw_word = guest_ram[(masked >> 2u) & kGuestRamDwordMask];
   const uint shift = ((masked & 2u) != 0u) ? 16u : 0u;
   const ushort val = ushort((raw_word >> shift) & 0xFFFFu);
-  return uint(xenos_swap_u16(val, endian));
+  return uint(xenos_swap_u16(val, e));
 }
 
 inline float read_guest_f32(device const uint* guest_ram, uint byte_off, uint endian) {

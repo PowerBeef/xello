@@ -114,6 +114,10 @@ struct HostTierDefaults {
   bool aot_enabled_overridden = false;
   bool target_fps_overridden = false;
   bool aot_hot_threshold_overridden = false;
+  bool background_aot_threads_overridden = false;
+  bool mtl4_compiler_threads_overridden = false;
+  bool texture_cache_budget_mib_overridden = false;
+  bool enable_rpres_12bit_recip_overridden = false;
 };
 
 [[nodiscard]] AppleSiliconTier ClassifyAppleSiliconTier(const HostCapabilityProbe& probe) noexcept;

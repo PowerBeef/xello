@@ -1078,6 +1078,12 @@ struct RbBlendControl {
            color_dest_blend() != BlendFactor::kZero || alpha_comb_fcn() != BlendOp::kAdd ||
            alpha_src_blend() != BlendFactor::kOne || alpha_dest_blend() != BlendFactor::kZero;
   }
+  [[nodiscard]] constexpr bool UsesDualSourceBlend() const noexcept {
+    return IsBlendEnabled() && (IsDualSourceBlendFactor(color_src_blend()) ||
+                                IsDualSourceBlendFactor(color_dest_blend()) ||
+                                IsDualSourceBlendFactor(alpha_src_blend()) ||
+                                IsDualSourceBlendFactor(alpha_dest_blend()));
+  }
 };
 
 // RB_COLORCONTROL (0x2202)

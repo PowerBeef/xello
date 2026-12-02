@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -95,6 +96,12 @@ class ObjectTable {
                                                                XObject* object);
   void UnregisterGuestObject(std::uint32_t guest_ptr, const XObject* expected = nullptr);
   [[nodiscard]] ObjectRef<XObject> LookupByGuestPtr(std::uint32_t guest_ptr) const;
+
+  // Atomically resolves `guest_ptr`, validates optional `expected_type`, and allocates a fresh
+  // handle while holding `mutex_` throughout (`[S7-KRN-04]` ObOpenObjectByPointer).
+  [[nodiscard]] std::uint32_t OpenHandleByGuestPtr(std::uint32_t guest_ptr,
+                                                   std::optional<ObjectType> expected_type,
+                                                   std::uint32_t* out_handle);
 
   template <typename T>
   [[nodiscard]] ObjectRef<T> LookupByGuestPtr(std::uint32_t guest_ptr) const {

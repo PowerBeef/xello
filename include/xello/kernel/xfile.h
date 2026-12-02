@@ -58,14 +58,16 @@ class XFile final : public XObject {
                                     std::optional<std::uint64_t> byte_offset = std::nullopt,
                                     std::size_t* out_bytes_written = nullptr);
 
-  // Atomically resolves (and advances when `explicit_offset` is nullopt) the starting file offset
-  // for an overlapped async Read/Write so back-to-back submissions serialize their file pointer,
-  // while returning file size and directory state for fast synchronous validation.
+  // Atomically resolves (and advances when `explicit_offset` is nullopt or `append_to_eof` is set)
+  // the starting file offset for an overlapped async Read/Write so back-to-back submissions
+  // serialize their file pointer, while returning file size and directory state for fast
+  // synchronous validation.
   [[nodiscard]] std::uint32_t PrepareIoRange(std::optional<std::uint64_t> explicit_offset,
                                              std::size_t byte_length, bool is_write,
                                              std::uint64_t* out_effective_offset,
                                              std::uint64_t* out_file_size = nullptr,
-                                             bool* out_is_directory = nullptr);
+                                             bool* out_is_directory = nullptr,
+                                             bool append_to_eof = false);
 
   // Reads/writes at an already-resolved explicit offset without re-advancing `position_` unless
   // `advance_position_to_end` is true.
@@ -90,6 +92,7 @@ class XFile final : public XObject {
   [[nodiscard]] std::uint32_t Flush();
   [[nodiscard]] std::uint32_t CommitAtomic();
   [[nodiscard]] std::uint32_t QueryInfo(FileInfo* out_info) const;
+  void RebindAfterRename(std::unique_ptr<vfs::VfsFile> new_file, std::string new_name);
 
   void Close();
 
@@ -98,6 +101,7 @@ class XFile final : public XObject {
   [[nodiscard]] std::uint32_t share_access() const noexcept { return share_access_; }
   [[nodiscard]] bool is_sync() const noexcept { return is_sync_; }
   [[nodiscard]] bool is_open() const noexcept;
+  [[nodiscard]] vfs::VfsFileAccess vfs_access() const noexcept;
 
   [[nodiscard]] vfs::VfsFile* vfs_file() const noexcept { return vfs_file_.get(); }
   [[nodiscard]] vfs::VfsEntry* entry() const noexcept {

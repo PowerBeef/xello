@@ -124,12 +124,21 @@ bool ControlFlowSimplificationPass::Run(HIRModule& module, const CompilerOptions
       cfa.Run(module, options);
     }
 
-    // 3. Merge single-predecessor fallthrough/unconditional blocks.
+    // 3. Merge single-predecessor fallthrough/unconditional blocks (never merge a block that
+    //    contains kLocalUnwindTarget, since kLocalUnwindDispatch is an implicit predecessor).
+    auto has_local_unwind_target = [](const HIRBlock* blk) noexcept -> bool {
+      for (const HIRInstr* i = blk->instr_head; i != nullptr; i = i->next) {
+        if (i->opcode == Opcode::kLocalUnwindTarget) {
+          return true;
+        }
+      }
+      return false;
+    };
     for (HIRBlock* a = module.EntryBlock(); a != nullptr;) {
       if (a->outgoing_edge_count == 1U && a->outgoing_edge_head != nullptr) {
         HIRBlock* b = a->outgoing_edge_head->dst;
         if (b != nullptr && b != a && b != module.EntryBlock() && b->incoming_edge_count == 1U &&
-            b == a->next) {
+            b == a->next && !has_local_unwind_target(b)) {
           if (a->instr_tail != nullptr && a->instr_tail->opcode == Opcode::kBranch) {
             a->instr_tail->Remove();
           }

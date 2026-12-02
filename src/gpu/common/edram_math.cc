@@ -336,6 +336,9 @@ EdramTier SelectRenderPassEdramTier(const EdramPassDesc& pass,
   if (pass.has_predicated_cross_strip_partial_clear) {
     reasons |= EdramEscalationReason::kCrossStripPartialClear;
   }
+  if (pass.has_dual_source_mrt_conflict) {
+    reasons |= EdramEscalationReason::kDualSourceMrtConflict;
+  }
 
   // Track intra-pass tile occupancy to catch overlapping MRT targets or same-pass color/depth
   // tile overlap (which requires the Xenos 0-39 <-> 40-79 depth column swap).

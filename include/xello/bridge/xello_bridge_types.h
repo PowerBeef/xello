@@ -159,6 +159,11 @@ typedef enum XelloReadbackMode XELLO_ENUM_U32 {
   XELLO_READBACK_MODE_FULL = 3,
 } XelloReadbackMode;
 
+typedef enum XelloNetworkMode XELLO_ENUM_U32 {
+  XELLO_NETWORK_MODE_OFFLINE = 0,
+  XELLO_NETWORK_MODE_SYSTEM_LINK = 1,
+} XelloNetworkMode;
+
 typedef enum XelloCVarSource XELLO_ENUM_U32 {
   XELLO_CVAR_SOURCE_GLOBAL_CONFIG = 1,
   XELLO_CVAR_SOURCE_RUNTIME_OVERRIDE = 5,

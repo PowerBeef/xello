@@ -482,6 +482,42 @@ HostTierDefaults RecommendHostTierDefaults(const HostCapabilityProbe& probe,
         out.aot_hot_threshold_overridden = true;
       }
     }
+    if (const auto* prof_aot_threads = profile->FindCVar("cpu.aot_worker_threads")) {
+      if (const auto* uval = std::get_if<std::uint64_t>(prof_aot_threads)) {
+        out.background_aot_threads = static_cast<std::uint32_t>(*uval);
+        out.background_aot_threads_overridden = true;
+      } else if (const auto* ival = std::get_if<std::int64_t>(prof_aot_threads);
+                 ival != nullptr && *ival >= 0) {
+        out.background_aot_threads = static_cast<std::uint32_t>(*ival);
+        out.background_aot_threads_overridden = true;
+      }
+    }
+    if (const auto* prof_comp_threads = profile->FindCVar("gpu.compiler_threads")) {
+      if (const auto* uval = std::get_if<std::uint64_t>(prof_comp_threads)) {
+        out.mtl4_compiler_threads = static_cast<std::uint32_t>(*uval);
+        out.mtl4_compiler_threads_overridden = true;
+      } else if (const auto* ival = std::get_if<std::int64_t>(prof_comp_threads);
+                 ival != nullptr && *ival >= 0) {
+        out.mtl4_compiler_threads = static_cast<std::uint32_t>(*ival);
+        out.mtl4_compiler_threads_overridden = true;
+      }
+    }
+    if (const auto* prof_tex_budget = profile->FindCVar("gpu.texture_cache_budget_mib")) {
+      if (const auto* uval = std::get_if<std::uint64_t>(prof_tex_budget)) {
+        out.texture_cache_budget_mib = *uval;
+        out.texture_cache_budget_mib_overridden = true;
+      } else if (const auto* ival = std::get_if<std::int64_t>(prof_tex_budget);
+                 ival != nullptr && *ival >= 0) {
+        out.texture_cache_budget_mib = static_cast<std::uint64_t>(*ival);
+        out.texture_cache_budget_mib_overridden = true;
+      }
+    }
+    if (const auto* prof_rpres = profile->FindCVar("cpu.rpres_12bit_recip")) {
+      if (const auto* bval = std::get_if<bool>(prof_rpres)) {
+        out.enable_rpres_12bit_recip = *bval;
+        out.enable_rpres_12bit_recip_overridden = true;
+      }
+    }
   }
 
   if (registry != nullptr) {
@@ -536,6 +572,30 @@ HostTierDefaults RecommendHostTierDefaults(const HostCapabilityProbe& probe,
       out.aot_hot_threshold = std::get<std::uint64_t>(snap->value);
       out.aot_hot_threshold_overridden = true;
     }
+    if (const auto snap = registry->Find("cpu.aot_worker_threads");
+        snap.has_value() && snap->type == xello::base::CVarType::kUint64 &&
+        should_apply_reg(snap->source, out.background_aot_threads_overridden)) {
+      out.background_aot_threads = static_cast<std::uint32_t>(std::get<std::uint64_t>(snap->value));
+      out.background_aot_threads_overridden = true;
+    }
+    if (const auto snap = registry->Find("gpu.compiler_threads");
+        snap.has_value() && snap->type == xello::base::CVarType::kUint64 &&
+        should_apply_reg(snap->source, out.mtl4_compiler_threads_overridden)) {
+      out.mtl4_compiler_threads = static_cast<std::uint32_t>(std::get<std::uint64_t>(snap->value));
+      out.mtl4_compiler_threads_overridden = true;
+    }
+    if (const auto snap = registry->Find("gpu.texture_cache_budget_mib");
+        snap.has_value() && snap->type == xello::base::CVarType::kUint64 &&
+        should_apply_reg(snap->source, out.texture_cache_budget_mib_overridden)) {
+      out.texture_cache_budget_mib = std::get<std::uint64_t>(snap->value);
+      out.texture_cache_budget_mib_overridden = true;
+    }
+    if (const auto snap = registry->Find("cpu.rpres_12bit_recip");
+        snap.has_value() && snap->type == xello::base::CVarType::kBool &&
+        should_apply_reg(snap->source, out.enable_rpres_12bit_recip_overridden)) {
+      out.enable_rpres_12bit_recip = std::get<bool>(snap->value);
+      out.enable_rpres_12bit_recip_overridden = true;
+    }
   }
 
   return out;
@@ -571,6 +631,14 @@ std::size_t ApplyHostTierDefaults(xello::base::CVarRegistry& registry,
   apply_if_default("gpu.target_fps", defaults.target_fps_overridden, defaults.target_fps);
   apply_if_default("cpu.aot_hot_threshold", defaults.aot_hot_threshold_overridden,
                    defaults.aot_hot_threshold);
+  apply_if_default("cpu.aot_worker_threads", defaults.background_aot_threads_overridden,
+                   static_cast<std::uint64_t>(defaults.background_aot_threads));
+  apply_if_default("gpu.compiler_threads", defaults.mtl4_compiler_threads_overridden,
+                   static_cast<std::uint64_t>(defaults.mtl4_compiler_threads));
+  apply_if_default("gpu.texture_cache_budget_mib", defaults.texture_cache_budget_mib_overridden,
+                   defaults.texture_cache_budget_mib);
+  apply_if_default("cpu.rpres_12bit_recip", defaults.enable_rpres_12bit_recip_overridden,
+                   defaults.enable_rpres_12bit_recip);
   return applied;
 }
 

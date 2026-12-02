@@ -9,6 +9,7 @@
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include <mach/vm_prot.h>
+#include <sys/mman.h>
 
 namespace xello::memory {
 
@@ -242,6 +243,53 @@ bool VirtualHeap::Deallocate(std::uint32_t guest_address, std::uint32_t* out_siz
   const std::uint32_t first_4k = guest_address >> guest_page_shift_4k;
   const std::uint32_t count_4k = byte_size >> guest_page_shift_4k;
   shadow_table_->SetRange(first_4k, count_4k, ShadowPageEntry{});
+
+  // [S7-CPU-06]: Reclaim physical backing for completely unallocated 16 KiB host pages via
+  // MADV_FREE before SyncHostProtectionRangeLocked sets VM_PROT_NONE (XNU requires writable
+  // host protection on MADV_FREE; never discard a 16 KiB host page with live 4 KiB siblings!).
+  if (virtual_membase_ != nullptr) {
+    const std::uint64_t host_start = static_cast<std::uint64_t>(guest_address) &
+                                     ~static_cast<std::uint64_t>(host_page_size_16k - 1U);
+    const std::uint64_t host_end =
+        (static_cast<std::uint64_t>(guest_address) + byte_size + host_page_size_16k - 1ULL) &
+        ~static_cast<std::uint64_t>(host_page_size_16k - 1U);
+    constexpr std::uint32_t k_sub_pages_per_16k = host_page_size_16k >> guest_page_shift_4k;
+    auto is_host_page_completely_free = [&](std::uint64_t host_off) noexcept -> bool {
+      const auto base_4k = static_cast<std::uint32_t>(host_off >> guest_page_shift_4k);
+      for (std::uint32_t sp = 0U; sp < k_sub_pages_per_16k; ++sp) {
+        if (shadow_table_->Load(base_4k + sp).IsAllocated()) {
+          return false;
+        }
+      }
+      return true;
+    };
+
+    std::uint64_t run_start = 0ULL;
+    std::uint64_t run_bytes = 0ULL;
+    auto flush_madvise_run = [&]() noexcept {
+      if (run_bytes == 0ULL) {
+        return;
+      }
+      void* const host_ptr = virtual_membase_ + run_start;
+      (void)::mach_vm_protect(mach_task_self(), reinterpret_cast<mach_vm_address_t>(host_ptr),
+                              static_cast<mach_vm_size_t>(run_bytes), FALSE,
+                              VM_PROT_READ | VM_PROT_WRITE);
+      (void)::madvise(host_ptr, static_cast<std::size_t>(run_bytes), MADV_FREE);
+      run_bytes = 0ULL;
+    };
+    for (std::uint64_t off = host_start; off < host_end; off += host_page_size_16k) {
+      if (is_host_page_completely_free(off)) {
+        if (run_bytes == 0ULL) {
+          run_start = off;
+        }
+        run_bytes += host_page_size_16k;
+      } else {
+        flush_madvise_run();
+      }
+    }
+    flush_madvise_run();
+  }
+
   SyncHostProtectionRangeLocked(guest_address, byte_size);
 
   if (out_size != nullptr) {
@@ -278,6 +326,9 @@ bool VirtualHeap::Protect(std::uint32_t guest_address, std::uint32_t size, PageA
 
   for (std::uint32_t i = 0U; i < page_count_4k; ++i) {
     const std::uint32_t page = first_4k_page + i;
+    if (heap_base_ == 0U && page == 0U) {
+      page_zero_explicitly_protected_ = true;
+    }
     const ShadowPageEntry old_entry =
         shadow_table_->UpdateEntry(page, [this, page, new_access](ShadowPageEntry& entry) noexcept {
           entry.SetAccess(new_access);
@@ -334,20 +385,34 @@ void VirtualHeap::SetProtectZero(bool enabled) noexcept {
   const bool was_protected = protect_zero_;
   protect_zero_ = enabled;
 
-  ShadowPageEntry zero_entry{};
-  zero_entry.SetAllocated(true);
-  if (protect_zero_) {
-    zero_entry.SetGuard(true);
-    zero_entry.SetAccess(PageAccess::kNoAccess);
-  } else {
-    zero_entry.SetGuard(false);
-    zero_entry.SetAccess(PageAccess::kReadWrite);
+  // [S7-CPU-06]: Never clobber guest page 0 if it is owned by an explicit allocation, was
+  // explicitly re-protected by guest code via Protect(0, ...), carries translated code, or if
+  // the requested protect_zero state is already active!
+  if (enabled == was_protected || allocations_.contains(0U) || page_zero_explicitly_protected_) {
+    return;
+  }
+  const ShadowPageEntry cur0 = shadow_table_->Load(0U);
+  if (cur0.HasTranslatedCode()) {
+    return;
   }
 
+  const bool should_zero_clear =
+      was_protected && !protect_zero_ && cur0.IsGuard() && cur0.Access() == PageAccess::kNoAccess;
   const std::uint32_t sub_pages = page_size_ >> guest_page_shift_4k;
-  shadow_table_->SetRange(0U, sub_pages, zero_entry);
+  for (std::uint32_t p = 0U; p < sub_pages; ++p) {
+    (void)shadow_table_->UpdateEntry(p, [this](ShadowPageEntry& entry) noexcept {
+      entry.SetAllocated(true);
+      if (protect_zero_) {
+        entry.SetGuard(true);
+        entry.SetAccess(PageAccess::kNoAccess);
+      } else {
+        entry.SetGuard(false);
+        entry.SetAccess(PageAccess::kReadWrite);
+      }
+    });
+  }
   SyncHostProtectionRangeLocked(0U, page_size_);
-  if (was_protected && !protect_zero_) {
+  if (should_zero_clear) {
     std::memset(virtual_membase_, 0, page_size_);
   }
 }

@@ -254,18 +254,9 @@ bool SimplificationPass::Run(HIRModule& module, const CompilerOptions& /*options
                   instr->SetSrc3(f32_arm);
                   changed = true;
                 }
-              } else if (s1->def != nullptr && s1->def->opcode == Opcode::kFpSelect) {
-                HIRValue* c32 = UnwrapExactFloat32(module, s1->def->src1.value);
-                HIRValue* t32 = UnwrapExactFloat32(module, s1->def->src2.value);
-                HIRValue* f32_arm = UnwrapExactFloat32(module, s1->def->src3.value);
-                if (c32 != nullptr && t32 != nullptr && f32_arm != nullptr) {
-                  instr->ReplaceOpcode(Opcode::kFpSelect, 0U);
-                  instr->SetSrc1(c32);
-                  instr->SetSrc2(t32);
-                  instr->SetSrc3(f32_arm);
-                  changed = true;
-                }
               }
+              // [S7-CPU-05.3]: Keep kFpSelect (`fsel`) in f64 so FPCR.FZ=1 never flushes f32
+              // subnormals when testing `cond >= 0.0` or selecting bit patterns!
             }
           }
           break;
@@ -299,28 +290,8 @@ bool SimplificationPass::Run(HIRModule& module, const CompilerOptions& /*options
         case Opcode::kFpSelect:
           if (s2 == s3) {
             replacement = s2;
-          } else if (instr->dest->type == TypeName::kFloat64 &&
-                     (!s1->IsConstant() || !s2->IsConstant() || !s3->IsConstant())) {
-            HIRValue* c32 = UnwrapExactFloat32(module, s1);
-            HIRValue* t32 = UnwrapExactFloat32(module, s2);
-            HIRValue* f32_arm = UnwrapExactFloat32(module, s3);
-            if (c32 != nullptr && t32 != nullptr && f32_arm != nullptr) {
-              HIRInstr* sel32_ins = module.AllocInstr(Opcode::kFpSelect, 0U, instr->guest_pc);
-              HIRValue* sel32 = module.AllocValue(TypeName::kFloat32);
-              sel32->def = sel32_ins;
-              sel32_ins->dest = sel32;
-              sel32_ins->SetSrc1(c32);
-              sel32_ins->SetSrc2(t32);
-              sel32_ins->SetSrc3(f32_arm);
-              b->InsertBefore(instr, sel32_ins);
-
-              instr->ReplaceOpcode(Opcode::kConvert,
-                                   PackConvertFlags(RoundingMode::kToNearest, ConvertFlags::kNone));
-              instr->SetSrc1(sel32);
-              instr->dest->SetFlag(ValueFlags::kKnownExactFloat32);
-              changed = true;
-            }
           }
+          // [S7-CPU-05.3]: Do NOT narrow kFpSelect from f64 to f32 under FPCR.FZ=1.
           break;
         case Opcode::kCompareEq:
         case Opcode::kCompareSle:

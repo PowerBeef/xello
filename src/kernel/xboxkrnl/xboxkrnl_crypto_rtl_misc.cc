@@ -120,6 +120,46 @@ struct PrintfArgReader {
   return true;
 }
 
+[[nodiscard]] bool IsGuestRangeReadable(const memory::Memory& mem, std::uint32_t guest_addr,
+                                        std::uint32_t size) noexcept {
+  if (!mem.IsInitialized() || guest_addr == 0U || size == 0U) {
+    return false;
+  }
+  const std::uint64_t end =
+      static_cast<std::uint64_t>(guest_addr) + static_cast<std::uint64_t>(size);
+  if (end > 0x100000000ULL || memory::Memory::OverlapsMmioWindow(guest_addr, size)) {
+    return false;
+  }
+  std::uint64_t page = static_cast<std::uint64_t>(guest_addr) & ~0xFFFULL;
+  while (page < end) {
+    if (!mem.shadow_page_table().LoadAddress(static_cast<std::uint32_t>(page)).IsReadable()) {
+      return false;
+    }
+    page += memory::guest_page_size_4k;
+  }
+  return true;
+}
+
+[[nodiscard]] bool IsGuestRangeWritable(const memory::Memory& mem, std::uint32_t guest_addr,
+                                        std::uint32_t size) noexcept {
+  if (!mem.IsInitialized() || guest_addr == 0U || size == 0U) {
+    return false;
+  }
+  const std::uint64_t end =
+      static_cast<std::uint64_t>(guest_addr) + static_cast<std::uint64_t>(size);
+  if (end > 0x100000000ULL || memory::Memory::OverlapsMmioWindow(guest_addr, size)) {
+    return false;
+  }
+  std::uint64_t page = static_cast<std::uint64_t>(guest_addr) & ~0xFFFULL;
+  while (page < end) {
+    if (!mem.shadow_page_table().LoadAddress(static_cast<std::uint32_t>(page)).IsWritable()) {
+      return false;
+    }
+    page += memory::guest_page_size_4k;
+  }
+  return true;
+}
+
 [[nodiscard]] std::string ReadGuestUtf16AsNarrow(const memory::Memory& mem,
                                                  std::uint32_t guest_addr,
                                                  std::size_t max_chars = 1024U) {
@@ -589,6 +629,82 @@ void CivilFromDays(std::int64_t z, std::int32_t* out_y, std::uint32_t* out_m,
   return 0U;
 }
 
+// Invokes PE TLS callbacks (`AddressOfCallBacks`) followed by `DllMain(handle, 1, 0)` once for a
+// newly loaded executable DLL module (`[S7-KRN-04]`).
+void InvokeDllAttachCallbacks(KernelState& ks, XexModule* mod, std::uint32_t handle,
+                              std::uint32_t module_flags) {
+  constexpr std::uint32_t k_xex_load_flag_dll_no_init = 0x00000040U;
+  if (mod == nullptr || mod == ks.executable_module() || mod->is_resource_only() ||
+      (module_flags & k_xex_load_flag_dll_no_init) != 0U) {
+    return;
+  }
+  const bool has_entry = (mod->entry_point() != 0U);
+  const bool has_tls_callbacks = !mod->tls_callbacks().empty();
+  if (!has_entry && !has_tls_callbacks) {
+    return;
+  }
+
+  bool should_invoke = false;
+  {
+    const std::shared_ptr<XboxkrnlState> state = GetXboxkrnlState(ks);
+    std::scoped_lock lock(state->misc_mutex);
+    should_invoke = state->dll_main_initialized_modules.insert(mod).second;
+  }
+  if (!should_invoke) {
+    return;
+  }
+
+  XELLO_LOG_INFO(base::LogCategory::kKernel,
+                 "XexLoadImage('{}') -> handle=0x{:08X} base=0x{:08X} entry=0x{:08X} tls_cbs={} "
+                 "(DLL_PROCESS_ATTACH)",
+                 mod->name(), handle, mod->base_address(), mod->entry_point(),
+                 mod->tls_callbacks().size());
+  XThread* cur = XThread::GetCurrentThread();
+  if (cur == nullptr || ks.a64_backend() == nullptr || !ks.a64_backend()->IsInitialized()) {
+    return;
+  }
+
+  constexpr std::uint64_t k_dll_process_attach = 1ULL;
+  // Windows/Xbox 360 PE loader invokes IMAGE_TLS_DIRECTORY32 callbacks before DllMain.
+  for (const std::uint32_t cb_va : mod->tls_callbacks()) {
+    if (cb_va == 0U || ks.IsTitleTerminationRequested() || ks.IsShuttingDown()) {
+      break;
+    }
+    (void)cur->ExecuteGuestCallback(cb_va, mod->base_address(), k_dll_process_attach, 0ULL);
+  }
+  if (has_entry && !ks.IsTitleTerminationRequested() && !ks.IsShuttingDown()) {
+    const std::uint64_t dll_ok =
+        cur->ExecuteGuestCallback(mod->entry_point(), handle, k_dll_process_attach, 0ULL);
+    if (dll_ok == 0ULL && !ks.IsTitleTerminationRequested() && !ks.IsShuttingDown()) {
+      XELLO_LOG_WARN(base::LogCategory::kKernel,
+                     "XexLoadImage('{}'): DllMain(0x{:08X}) returned FALSE", mod->name(),
+                     mod->entry_point());
+    }
+  }
+}
+
+void InvokeDllDetachCallbacks(KernelState& ks, XexModule* mod, std::uint32_t handle) {
+  if (mod == nullptr || mod == ks.executable_module() || mod->is_resource_only()) {
+    return;
+  }
+  XThread* cur = XThread::GetCurrentThread();
+  if (cur == nullptr || ks.a64_backend() == nullptr || !ks.a64_backend()->IsInitialized()) {
+    return;
+  }
+
+  constexpr std::uint64_t k_dll_process_detach = 0ULL;
+  if (mod->entry_point() != 0U && !ks.IsTitleTerminationRequested() && !ks.IsShuttingDown()) {
+    (void)cur->ExecuteGuestCallback(mod->entry_point(), handle, k_dll_process_detach, 0ULL);
+  }
+  // Tear down PE TLS callbacks in reverse registration order after DllMain detaches.
+  for (auto it = mod->tls_callbacks().rbegin(); it != mod->tls_callbacks().rend(); ++it) {
+    if (*it == 0U || ks.IsTitleTerminationRequested() || ks.IsShuttingDown()) {
+      break;
+    }
+    (void)cur->ExecuteGuestCallback(*it, mod->base_address(), k_dll_process_detach, 0ULL);
+  }
+}
+
 }  // namespace
 
 std::string FormatGuestPrintf(const memory::Memory& mem, const cpu::ppc::PPCContext& ctx,
@@ -614,6 +730,10 @@ void XexLoadImage(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 
   if (mem == nullptr || !mem->IsInitialized() || name_ptr == 0U) {
     ReturnStatus(ctx, x_status_invalid_parameter);
+    return;
+  }
+  if (out_handle_ptr != 0U && !IsGuestRangeWritable(*mem, out_handle_ptr, sizeof(std::uint32_t))) {
+    ReturnStatus(ctx, x_status_access_violation);
     return;
   }
 
@@ -658,41 +778,86 @@ void XexLoadImage(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     mem->Write<std::uint32_t>(out_handle_ptr, handle);
   }
 
-  // Invoke DllMain(handle, DLL_PROCESS_ATTACH = 1, 0) once for newly loaded executable DLLs
-  // (e.g., XMediaFacade_default.xex / SpeechFacade_default.xex) so the DLL's C runtime initializes
-  // (_CRT_INIT -> _heap_init) before the title invokes its exported routines.
-  constexpr std::uint32_t k_xex_load_flag_dll_no_init = 0x00000040U;
-  if (mod != ks.executable_module() && mod->entry_point() != 0U && !mod->is_resource_only() &&
-      (module_flags & k_xex_load_flag_dll_no_init) == 0U) {
-    bool should_invoke_dll_main = false;
-    {
-      const std::shared_ptr<XboxkrnlState> state = GetXboxkrnlState(ks);
-      std::scoped_lock lock(state->misc_mutex);
-      should_invoke_dll_main = state->dll_main_initialized_modules.insert(mod).second;
-    }
-    if (should_invoke_dll_main) {
-      XELLO_LOG_INFO(
-          base::LogCategory::kKernel,
-          "XexLoadImage('{}') -> handle=0x{:08X} base=0x{:08X} entry=0x{:08X} (DLL_PROCESS_ATTACH)",
-          mod->name(), handle, mod->base_address(), mod->entry_point());
-      if (XThread* cur = XThread::GetCurrentThread();
-          cur != nullptr && ks.a64_backend() != nullptr && ks.a64_backend()->IsInitialized()) {
-        constexpr std::uint64_t k_dll_process_attach = 1ULL;
-        const std::uint64_t dll_ok =
-            cur->ExecuteGuestCallback(mod->entry_point(), handle, k_dll_process_attach, 0ULL);
-        if (dll_ok == 0ULL && !ks.IsTitleTerminationRequested() && !ks.IsShuttingDown()) {
-          XELLO_LOG_WARN(base::LogCategory::kKernel,
-                         "XexLoadImage('{}'): DllMain(0x{:08X}) returned FALSE", mod->name(),
-                         mod->entry_point());
-        }
-      }
-    }
-  }
-
+  InvokeDllAttachCallbacks(ks, mod, handle, module_flags);
   ReturnStatus(ctx, x_status_success);
 }
 
-void XexUnloadImage(KernelState& /*ks*/, cpu::ppc::PPCContext& ctx) {
+void XexLoadImageFromMemory(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  memory::Memory* mem = ks.memory();
+  const std::uint32_t buf_ptr = ArgGuestAddr(ctx, 0U);
+  const std::uint32_t buf_size = ArgU32(ctx, 1U);
+  const std::uint32_t name_ptr = ArgGuestAddr(ctx, 2U);
+  const std::uint32_t module_flags = ArgU32(ctx, 3U);
+  const std::uint32_t out_handle_ptr = ArgGuestAddr(ctx, 5U);
+
+  constexpr std::uint32_t k_max_memory_xex_bytes = 128U * 1024U * 1024U;
+  if (mem == nullptr || !mem->IsInitialized() || buf_ptr == 0U || buf_size == 0U ||
+      buf_size > k_max_memory_xex_bytes) {
+    ReturnStatus(ctx, x_status_invalid_parameter);
+    return;
+  }
+  if (!IsGuestRangeReadable(*mem, buf_ptr, buf_size) ||
+      (out_handle_ptr != 0U &&
+       !IsGuestRangeWritable(*mem, out_handle_ptr, sizeof(std::uint32_t)))) {
+    ReturnStatus(ctx, x_status_access_violation);
+    return;
+  }
+
+  std::string name;
+  if (name_ptr != 0U && IsGuestRangeReadable(*mem, name_ptr, 1U)) {
+    name = ReadGuestString(*mem, name_ptr, 512U);
+  }
+  if (name.empty()) {
+    name = "memory_module.xex";
+  }
+
+  XexModule* mod = ks.module_manager().FindModule(name);
+  if (mod == nullptr || !mod->is_loaded()) {
+    std::vector<std::byte> xex_bytes(buf_size);
+    mem->CopyFromGuest(xex_bytes.data(), buf_ptr, buf_size);
+    XexKeyRing keys;
+    XexLoadResult res{};
+    mod = ks.module_manager().LoadModuleFromBuffer(name, xex_bytes, keys, &res);
+    if (mod != nullptr && mod->is_loaded()) {
+      (void)ks.module_manager().ResolveImports(*mod, ks.vfs(), &keys);
+    }
+  }
+
+  if (mod == nullptr || !mod->is_loaded()) {
+    ReturnStatus(ctx, x_status_invalid_image_format);
+    return;
+  }
+
+  const std::uint32_t handle = EnsureModuleLdrEntry(ks, mod);
+  if (out_handle_ptr != 0U) {
+    mem->Write<std::uint32_t>(out_handle_ptr, handle);
+  }
+
+  InvokeDllAttachCallbacks(ks, mod, handle, module_flags);
+  ReturnStatus(ctx, x_status_success);
+}
+
+void XexUnloadImage(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  const std::uint32_t module_handle = ArgU32(ctx, 0U);
+  if (module_handle == 0U || module_handle == hle_module_handle_xboxkrnl ||
+      module_handle == hle_module_handle_xam || module_handle == hle_module_handle_xbdm) {
+    ReturnStatus(ctx, x_status_success);
+    return;
+  }
+
+  XexModule* mod = ResolveModuleByHandle(ks, module_handle);
+  if (mod != nullptr && mod != ks.executable_module()) {
+    bool was_initialized = false;
+    {
+      const std::shared_ptr<XboxkrnlState> state = GetXboxkrnlState(ks);
+      std::scoped_lock lock(state->misc_mutex);
+      was_initialized = (state->dll_main_initialized_modules.erase(mod) > 0U);
+    }
+    if (was_initialized) {
+      const std::uint32_t handle = EnsureModuleLdrEntry(ks, mod);
+      InvokeDllDetachCallbacks(ks, mod, handle);
+    }
+  }
   ReturnStatus(ctx, x_status_success);
 }
 
@@ -1691,13 +1856,75 @@ void RtlTimeFieldsToTime(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 }
 
 // ============================================================================
-// XeCrypt Cryptographic Suite (SHA-1, HMAC-SHA1, AES-128, RC4, CSPRNG)
+// XeCrypt Cryptographic Suite (SHA-1, HMAC-SHA1, RotSumSha, AES-128, RC4, CSPRNG, RSA/BigNum)
 // ============================================================================
+
+namespace {
+
+inline constexpr std::uint32_t k_xecrypt_chunk_bytes = 64U * 1024U;
+inline constexpr std::uint32_t k_max_bignum_cqw = 64U;
+inline constexpr std::uint32_t k_max_bignum_bytes = k_max_bignum_cqw * 8U;
+
+void Rc4InitState(std::array<std::uint8_t, 256>& s, const std::uint8_t* key,
+                  std::size_t key_len) noexcept {
+  for (std::size_t i = 0U; i < 256U; ++i) {
+    s[i] = static_cast<std::uint8_t>(i);
+  }
+  std::uint8_t j = 0U;
+  for (std::size_t i = 0U; i < 256U; ++i) {
+    j = static_cast<std::uint8_t>(j + s[i] + key[i % key_len]);
+    std::swap(s[i], s[j]);
+  }
+}
+
+void Rc4XorBytes(std::array<std::uint8_t, 256>& s, std::uint8_t& i_state, std::uint8_t& j_state,
+                 std::uint8_t* data, std::size_t len) noexcept {
+  std::uint8_t i = i_state;
+  std::uint8_t j = j_state;
+  for (std::size_t idx = 0U; idx < len; ++idx) {
+    i = static_cast<std::uint8_t>(i + 1U);
+    j = static_cast<std::uint8_t>(j + s[i]);
+    std::swap(s[i], s[j]);
+    data[idx] ^= s[static_cast<std::uint8_t>(s[i] + s[j])];
+  }
+  i_state = i;
+  j_state = j;
+}
+
+void RotSumUpdateQwords(std::array<std::uint64_t, 4>& state, const std::uint8_t* bytes,
+                        std::size_t byte_len) noexcept {
+  std::uint64_t qw1 = state[0];
+  std::uint64_t qw2 = state[1];
+  std::uint64_t qw3 = state[2];
+  std::uint64_t qw4 = state[3];
+  const std::size_t qwords = byte_len / 8U;
+  for (std::size_t i = 0U; i < qwords; ++i) {
+    const auto tqw = base::LoadBigEndian<std::uint64_t>(bytes + (i * 8U));
+    const std::uint64_t qw2_next = qw2 + tqw;
+    if (qw2_next < tqw) {
+      ++qw1;
+    }
+    qw2 = std::rotl(qw2_next, 29);
+
+    const std::uint64_t qw4_next = qw4 - tqw;
+    if (qw4 < tqw) {
+      --qw3;
+    }
+    qw4 = std::rotl(qw4_next, 31);
+  }
+  state[0] = qw1;
+  state[1] = qw2;
+  state[2] = qw3;
+  state[3] = qw4;
+}
+
+}  // namespace
 
 void XeCryptShaInit(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   memory::Memory* mem = ks.memory();
   const std::uint32_t state_ptr = ArgGuestAddr(ctx, 0U);
-  if (mem != nullptr && mem->IsInitialized() && state_ptr != 0U) {
+  if (mem != nullptr && mem->IsInitialized() &&
+      IsGuestRangeWritable(*mem, state_ptr, sizeof(GuestXeCryptShaState))) {
     GuestXeCryptShaState s{};
     Sha1InitGuest(s);
     mem->CopyToGuest(state_ptr, &s, sizeof(s));
@@ -1710,22 +1937,19 @@ void XeCryptShaUpdate(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t state_ptr = ArgGuestAddr(ctx, 0U);
   const std::uint32_t inp_ptr = ArgGuestAddr(ctx, 1U);
   const std::uint32_t inp_size = ArgU32(ctx, 2U);
-  if (mem == nullptr || !mem->IsInitialized() || state_ptr == 0U || inp_ptr == 0U ||
-      inp_size == 0U) {
+  if (mem == nullptr || !mem->IsInitialized() || inp_size == 0U ||
+      !IsGuestRangeWritable(*mem, state_ptr, sizeof(GuestXeCryptShaState)) ||
+      !IsGuestRangeReadable(*mem, inp_ptr, inp_size)) {
     ReturnU32(ctx, 0U);
     return;
   }
 
   GuestXeCryptShaState s{};
   mem->CopyFromGuest(&s, state_ptr, sizeof(s));
-  constexpr std::uint32_t k_chunk_bytes = 64U * 1024U;
-  std::array<std::uint8_t, k_chunk_bytes> chunk{};
+  std::array<std::uint8_t, k_xecrypt_chunk_bytes> chunk{};
   std::uint32_t offset = 0U;
   while (offset < inp_size) {
-    const std::uint32_t step = std::min(k_chunk_bytes, inp_size - offset);
-    if (!IsGuestRangeMapped(*mem, inp_ptr + offset, step)) {
-      break;
-    }
+    const std::uint32_t step = std::min(k_xecrypt_chunk_bytes, inp_size - offset);
     mem->CopyFromGuest(chunk.data(), inp_ptr + offset, step);
     Sha1UpdateGuest(s, chunk.data(), step);
     offset += step;
@@ -1739,7 +1963,14 @@ void XeCryptShaFinal(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t state_ptr = ArgGuestAddr(ctx, 0U);
   const std::uint32_t out_ptr = ArgGuestAddr(ctx, 1U);
   const std::uint32_t out_size = ArgU32(ctx, 2U);
-  if (mem == nullptr || !mem->IsInitialized() || state_ptr == 0U) {
+  if (mem == nullptr || !mem->IsInitialized() ||
+      !IsGuestRangeWritable(*mem, state_ptr, sizeof(GuestXeCryptShaState))) {
+    ReturnU32(ctx, 0U);
+    return;
+  }
+  const std::uint32_t copy_out =
+      (out_ptr != 0U && out_size > 0U) ? std::min<std::uint32_t>(out_size, 20U) : 0U;
+  if (copy_out > 0U && !IsGuestRangeWritable(*mem, out_ptr, copy_out)) {
     ReturnU32(ctx, 0U);
     return;
   }
@@ -1749,8 +1980,8 @@ void XeCryptShaFinal(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   std::uint8_t digest[20]{};
   Sha1FinalGuest(s, digest);
   mem->CopyToGuest(state_ptr, &s, sizeof(s));
-  if (out_ptr != 0U && out_size > 0U) {
-    mem->CopyToGuest(out_ptr, digest, std::min<std::uint32_t>(out_size, 20U));
+  if (copy_out > 0U) {
+    mem->CopyToGuest(out_ptr, digest, copy_out);
   }
   ReturnU32(ctx, 0U);
 }
@@ -1771,14 +2002,31 @@ void XeCryptSha(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t out_ptr = ArgGuestAddr(ctx, 6U);
   const std::uint32_t out_size = ArgU32(ctx, 7U);
 
+  const auto valid_in = [&](std::uint32_t ptr, std::uint32_t sz) noexcept {
+    return (sz == 0U || ptr == 0U) || IsGuestRangeReadable(*mem, ptr, sz);
+  };
+  const std::uint32_t copy_out =
+      (out_ptr != 0U && out_size > 0U) ? std::min<std::uint32_t>(out_size, 20U) : 0U;
+  if (!valid_in(inp1, inp1_size) || !valid_in(inp2, inp2_size) || !valid_in(inp3, inp3_size) ||
+      (copy_out > 0U && !IsGuestRangeWritable(*mem, out_ptr, copy_out))) {
+    ReturnU32(ctx, 0U);
+    return;
+  }
+
   GuestXeCryptShaState s{};
   Sha1InitGuest(s);
 
+  std::array<std::uint8_t, k_xecrypt_chunk_bytes> chunk{};
   const auto feed = [&](std::uint32_t ptr, std::uint32_t size) {
-    if (ptr != 0U && size > 0U) {
-      std::vector<std::uint8_t> tmp(size);
-      mem->CopyFromGuest(tmp.data(), ptr, size);
-      Sha1UpdateGuest(s, tmp.data(), tmp.size());
+    if (ptr == 0U || size == 0U) {
+      return;
+    }
+    std::uint32_t offset = 0U;
+    while (offset < size) {
+      const std::uint32_t step = std::min(k_xecrypt_chunk_bytes, size - offset);
+      mem->CopyFromGuest(chunk.data(), ptr + offset, step);
+      Sha1UpdateGuest(s, chunk.data(), step);
+      offset += step;
     }
   };
   feed(inp1, inp1_size);
@@ -1787,8 +2035,89 @@ void XeCryptSha(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 
   std::uint8_t digest[20]{};
   Sha1FinalGuest(s, digest);
-  if (out_ptr != 0U && out_size > 0U) {
-    mem->CopyToGuest(out_ptr, digest, std::min<std::uint32_t>(out_size, 20U));
+  if (copy_out > 0U) {
+    mem->CopyToGuest(out_ptr, digest, copy_out);
+  }
+  ReturnU32(ctx, 0U);
+}
+
+void XeCryptRotSumSha(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  memory::Memory* mem = ks.memory();
+  if (mem == nullptr || !mem->IsInitialized()) {
+    ReturnU32(ctx, 0U);
+    return;
+  }
+
+  const std::uint32_t inp1 = ArgGuestAddr(ctx, 0U);
+  const std::uint32_t inp1_size = ArgU32(ctx, 1U);
+  const std::uint32_t inp2 = ArgGuestAddr(ctx, 2U);
+  const std::uint32_t inp2_size = ArgU32(ctx, 3U);
+  const std::uint32_t out_ptr = ArgGuestAddr(ctx, 4U);
+  const std::uint32_t out_size = ArgU32(ctx, 5U);
+
+  const auto valid_in = [&](std::uint32_t ptr, std::uint32_t sz) noexcept {
+    return (sz == 0U || ptr == 0U) || IsGuestRangeReadable(*mem, ptr, sz);
+  };
+  const std::uint32_t copy_out =
+      (out_ptr != 0U && out_size > 0U) ? std::min<std::uint32_t>(out_size, 20U) : 0U;
+  if (!valid_in(inp1, inp1_size) || !valid_in(inp2, inp2_size) ||
+      (copy_out > 0U && !IsGuestRangeWritable(*mem, out_ptr, copy_out))) {
+    ReturnU32(ctx, 0U);
+    return;
+  }
+
+  // Pass 1: stream big-endian 64-bit qwords of inp1 then inp2 into the 4-qword rotating sum.
+  std::array<std::uint64_t, 4> rot_state{};
+  std::array<std::uint8_t, k_xecrypt_chunk_bytes> chunk{};
+  const auto feed_rotsum = [&](std::uint32_t ptr, std::uint32_t size) {
+    if (ptr == 0U || size < 8U) {
+      return;
+    }
+    const std::uint32_t qword_bytes = size & ~7U;
+    std::uint32_t offset = 0U;
+    while (offset < qword_bytes) {
+      const std::uint32_t step = std::min(k_xecrypt_chunk_bytes, qword_bytes - offset);
+      mem->CopyFromGuest(chunk.data(), ptr + offset, step);
+      RotSumUpdateQwords(rot_state, chunk.data(), step);
+      offset += step;
+    }
+  };
+  feed_rotsum(inp1, inp1_size);
+  feed_rotsum(inp2, inp2_size);
+
+  std::array<std::uint8_t, 32> rot_bytes{};
+  std::array<std::uint8_t, 32> comp_rot_bytes{};
+  for (std::size_t i = 0U; i < 4U; ++i) {
+    base::StoreBigEndian<std::uint64_t>(rot_bytes.data() + (i * 8U), rot_state[i]);
+    base::StoreBigEndian<std::uint64_t>(comp_rot_bytes.data() + (i * 8U), ~rot_state[i]);
+  }
+
+  // Pass 2: authentic Xbox 360 SHA-1(rot || rot || inp1 || inp2 || ~rot || ~rot).
+  GuestXeCryptShaState sha{};
+  Sha1InitGuest(sha);
+  Sha1UpdateGuest(sha, rot_bytes.data(), rot_bytes.size());
+  Sha1UpdateGuest(sha, rot_bytes.data(), rot_bytes.size());
+  const auto feed_sha = [&](std::uint32_t ptr, std::uint32_t size) {
+    if (ptr == 0U || size == 0U) {
+      return;
+    }
+    std::uint32_t offset = 0U;
+    while (offset < size) {
+      const std::uint32_t step = std::min(k_xecrypt_chunk_bytes, size - offset);
+      mem->CopyFromGuest(chunk.data(), ptr + offset, step);
+      Sha1UpdateGuest(sha, chunk.data(), step);
+      offset += step;
+    }
+  };
+  feed_sha(inp1, inp1_size);
+  feed_sha(inp2, inp2_size);
+  Sha1UpdateGuest(sha, comp_rot_bytes.data(), comp_rot_bytes.size());
+  Sha1UpdateGuest(sha, comp_rot_bytes.data(), comp_rot_bytes.size());
+
+  std::uint8_t digest[20]{};
+  Sha1FinalGuest(sha, digest);
+  if (copy_out > 0U) {
+    mem->CopyToGuest(out_ptr, digest, copy_out);
   }
   ReturnU32(ctx, 0U);
 }
@@ -1797,7 +2126,9 @@ void XeCryptAesKey(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   memory::Memory* mem = ks.memory();
   const std::uint32_t state_ptr = ArgGuestAddr(ctx, 0U);
   const std::uint32_t key_ptr = ArgGuestAddr(ctx, 1U);
-  if (mem == nullptr || !mem->IsInitialized() || state_ptr == 0U || key_ptr == 0U) {
+  if (mem == nullptr || !mem->IsInitialized() ||
+      !IsGuestRangeWritable(*mem, state_ptr, sizeof(GuestXeCryptAesState)) ||
+      !IsGuestRangeReadable(*mem, key_ptr, 16U)) {
     ReturnU32(ctx, 0U);
     return;
   }
@@ -1815,8 +2146,8 @@ void XeCryptAesEcb(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t out_ptr = ArgGuestAddr(ctx, 2U);
   const bool encrypt = ArgU32(ctx, 3U) != 0U;
 
-  if (mem == nullptr || !mem->IsInitialized() || state_ptr == 0U || inp_ptr == 0U ||
-      out_ptr == 0U) {
+  if (mem == nullptr || !mem->IsInitialized() || !IsGuestRangeReadable(*mem, state_ptr, 16U) ||
+      !IsGuestRangeReadable(*mem, inp_ptr, 16U) || !IsGuestRangeWritable(*mem, out_ptr, 16U)) {
     ReturnU32(ctx, 0U);
     return;
   }
@@ -1846,8 +2177,11 @@ void XeCryptAesCbc(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t feed_iv_ptr = ArgGuestAddr(ctx, 4U);
   const bool encrypt = ArgU32(ctx, 5U) != 0U;
 
-  if (mem == nullptr || !mem->IsInitialized() || state_ptr == 0U || inp_ptr == 0U ||
-      out_ptr == 0U || inp_size == 0U || (inp_size % 16U) != 0U) {
+  if (mem == nullptr || !mem->IsInitialized() || inp_size == 0U || (inp_size % 16U) != 0U ||
+      !IsGuestRangeReadable(*mem, state_ptr, 16U) ||
+      !IsGuestRangeReadable(*mem, inp_ptr, inp_size) ||
+      !IsGuestRangeWritable(*mem, out_ptr, inp_size) ||
+      (feed_iv_ptr != 0U && !IsGuestRangeWritable(*mem, feed_iv_ptr, 16U))) {
     ReturnU32(ctx, 0U);
     return;
   }
@@ -1859,17 +2193,25 @@ void XeCryptAesCbc(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     mem->CopyFromGuest(iv.data(), feed_iv_ptr, iv.size());
   }
 
-  std::vector<std::uint8_t> inp(inp_size);
-  std::vector<std::uint8_t> out(inp_size);
-  mem->CopyFromGuest(inp.data(), inp_ptr, inp_size);
-
-  const bool ok =
-      encrypt ? Aes128CbcEncrypt(key, iv, inp, out) : Aes128CbcDecrypt(key, iv, inp, out);
-  if (ok) {
-    mem->CopyToGuest(out_ptr, out.data(), out.size());
-    if (feed_iv_ptr != 0U) {
-      mem->CopyToGuest(feed_iv_ptr, iv.data(), iv.size());
+  // Stream in fixed 64 KiB chunks (an exact multiple of the 16-byte AES block size) with IV
+  // chained across chunks inside `Aes128CbcEncrypt`/`Aes128CbcDecrypt` (`[S7-KRN-03]`).
+  std::array<std::uint8_t, k_xecrypt_chunk_bytes> chunk{};
+  std::uint32_t offset = 0U;
+  bool ok = true;
+  while (offset < inp_size) {
+    const std::uint32_t step = std::min(k_xecrypt_chunk_bytes, inp_size - offset);
+    mem->CopyFromGuest(chunk.data(), inp_ptr + offset, step);
+    const auto slice = std::span<std::uint8_t>(chunk.data(), step);
+    ok =
+        encrypt ? Aes128CbcEncrypt(key, iv, slice, slice) : Aes128CbcDecrypt(key, iv, slice, slice);
+    if (!ok) {
+      break;
     }
+    mem->CopyToGuest(out_ptr + offset, chunk.data(), step);
+    offset += step;
+  }
+  if (ok && feed_iv_ptr != 0U) {
+    mem->CopyToGuest(feed_iv_ptr, iv.data(), iv.size());
   }
   ReturnU32(ctx, 0U);
 }
@@ -1880,24 +2222,24 @@ void XeCryptRc4Key(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t key_ptr = ArgGuestAddr(ctx, 1U);
   const std::uint32_t key_size = ArgU32(ctx, 2U);
 
-  if (mem == nullptr || !mem->IsInitialized() || state_ptr == 0U || key_ptr == 0U ||
-      key_size == 0U) {
+  if (mem == nullptr || !mem->IsInitialized() || key_size == 0U ||
+      !IsGuestRangeWritable(*mem, state_ptr, sizeof(GuestXeCryptRc4State)) ||
+      !IsGuestRangeReadable(*mem, key_ptr, key_size)) {
     ReturnU32(ctx, 0U);
     return;
   }
 
-  std::vector<std::uint8_t> key(key_size);
-  mem->CopyFromGuest(key.data(), key_ptr, key_size);
+  // RC4 KSA indexes `key[i % key_size]` strictly for `i in [0, 255]`, so at most 256 key bytes
+  // are ever consumed.
+  const std::uint32_t eff_key_len = std::min<std::uint32_t>(key_size, 256U);
+  std::array<std::uint8_t, 256> key{};
+  mem->CopyFromGuest(key.data(), key_ptr, eff_key_len);
+
+  std::array<std::uint8_t, 256> s{};
+  Rc4InitState(s, key.data(), eff_key_len);
 
   GuestXeCryptRc4State rc4{};
-  for (std::size_t i = 0U; i < 256U; ++i) {
-    rc4.s[i] = static_cast<std::uint8_t>(i);
-  }
-  std::uint8_t j = 0U;
-  for (std::size_t i = 0U; i < 256U; ++i) {
-    j = static_cast<std::uint8_t>(j + rc4.s[i] + key[i % key_size]);
-    std::swap(rc4.s[i], rc4.s[j]);
-  }
+  std::memcpy(rc4.s, s.data(), sizeof(rc4.s));
   rc4.i = 0U;
   rc4.j = 0U;
   mem->CopyToGuest(state_ptr, &rc4, sizeof(rc4));
@@ -1910,30 +2252,30 @@ void XeCryptRc4Ecb(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t buf_ptr = ArgGuestAddr(ctx, 1U);
   const std::uint32_t size = ArgU32(ctx, 2U);
 
-  if (mem == nullptr || !mem->IsInitialized() || state_ptr == 0U || buf_ptr == 0U || size == 0U) {
+  if (mem == nullptr || !mem->IsInitialized() || size == 0U ||
+      !IsGuestRangeWritable(*mem, state_ptr, sizeof(GuestXeCryptRc4State)) ||
+      !IsGuestRangeWritable(*mem, buf_ptr, size)) {
     ReturnU32(ctx, 0U);
     return;
   }
 
   GuestXeCryptRc4State rc4{};
   mem->CopyFromGuest(&rc4, state_ptr, sizeof(rc4));
-  std::vector<std::uint8_t> data(size);
-  mem->CopyFromGuest(data.data(), buf_ptr, size);
+  std::array<std::uint8_t, 256> s{};
+  std::memcpy(s.data(), rc4.s, sizeof(rc4.s));
 
-  std::uint8_t i = rc4.i;
-  std::uint8_t j = rc4.j;
-  for (std::uint8_t& byte : data) {
-    i = static_cast<std::uint8_t>(i + 1U);
-    j = static_cast<std::uint8_t>(j + rc4.s[i]);
-    std::swap(rc4.s[i], rc4.s[j]);
-    const std::uint8_t k = rc4.s[static_cast<std::uint8_t>(rc4.s[i] + rc4.s[j])];
-    byte ^= k;
+  std::array<std::uint8_t, k_xecrypt_chunk_bytes> chunk{};
+  std::uint32_t offset = 0U;
+  while (offset < size) {
+    const std::uint32_t step = std::min(k_xecrypt_chunk_bytes, size - offset);
+    mem->CopyFromGuest(chunk.data(), buf_ptr + offset, step);
+    Rc4XorBytes(s, rc4.i, rc4.j, chunk.data(), step);
+    mem->CopyToGuest(buf_ptr + offset, chunk.data(), step);
+    offset += step;
   }
-  rc4.i = i;
-  rc4.j = j;
 
+  std::memcpy(rc4.s, s.data(), sizeof(rc4.s));
   mem->CopyToGuest(state_ptr, &rc4, sizeof(rc4));
-  mem->CopyToGuest(buf_ptr, data.data(), data.size());
   ReturnU32(ctx, 0U);
 }
 
@@ -1944,35 +2286,31 @@ void XeCryptRc4(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t buf_ptr = ArgGuestAddr(ctx, 2U);
   const std::uint32_t size = ArgU32(ctx, 3U);
 
-  if (mem == nullptr || !mem->IsInitialized() || key_ptr == 0U || key_size == 0U || buf_ptr == 0U ||
-      size == 0U) {
+  if (mem == nullptr || !mem->IsInitialized() || key_size == 0U || size == 0U ||
+      !IsGuestRangeReadable(*mem, key_ptr, key_size) ||
+      !IsGuestRangeWritable(*mem, buf_ptr, size)) {
     ReturnU32(ctx, 0U);
     return;
   }
 
-  std::vector<std::uint8_t> key(key_size);
-  mem->CopyFromGuest(key.data(), key_ptr, key_size);
-  std::vector<std::uint8_t> data(size);
-  mem->CopyFromGuest(data.data(), buf_ptr, size);
+  const std::uint32_t eff_key_len = std::min<std::uint32_t>(key_size, 256U);
+  std::array<std::uint8_t, 256> key{};
+  mem->CopyFromGuest(key.data(), key_ptr, eff_key_len);
 
   std::array<std::uint8_t, 256> s{};
-  for (std::size_t i = 0U; i < 256U; ++i) {
-    s[i] = static_cast<std::uint8_t>(i);
+  Rc4InitState(s, key.data(), eff_key_len);
+  std::uint8_t i_state = 0U;
+  std::uint8_t j_state = 0U;
+
+  std::array<std::uint8_t, k_xecrypt_chunk_bytes> chunk{};
+  std::uint32_t offset = 0U;
+  while (offset < size) {
+    const std::uint32_t step = std::min(k_xecrypt_chunk_bytes, size - offset);
+    mem->CopyFromGuest(chunk.data(), buf_ptr + offset, step);
+    Rc4XorBytes(s, i_state, j_state, chunk.data(), step);
+    mem->CopyToGuest(buf_ptr + offset, chunk.data(), step);
+    offset += step;
   }
-  std::uint8_t j = 0U;
-  for (std::size_t i = 0U; i < 256U; ++i) {
-    j = static_cast<std::uint8_t>(j + s[i] + key[i % key_size]);
-    std::swap(s[i], s[j]);
-  }
-  std::uint8_t i = 0U;
-  j = 0U;
-  for (std::uint8_t& byte : data) {
-    i = static_cast<std::uint8_t>(i + 1U);
-    j = static_cast<std::uint8_t>(j + s[i]);
-    std::swap(s[i], s[j]);
-    byte ^= s[static_cast<std::uint8_t>(s[i] + s[j])];
-  }
-  mem->CopyToGuest(buf_ptr, data.data(), data.size());
   ReturnU32(ctx, 0U);
 }
 
@@ -1981,14 +2319,20 @@ void XeCryptRandom(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t out_ptr = ArgGuestAddr(ctx, 0U);
   const std::uint32_t size = ArgU32(ctx, 1U);
 
-  if (mem == nullptr || !mem->IsInitialized() || out_ptr == 0U || size == 0U) {
+  if (mem == nullptr || !mem->IsInitialized() || size == 0U ||
+      !IsGuestRangeWritable(*mem, out_ptr, size)) {
     ReturnU32(ctx, 0U);
     return;
   }
 
-  std::vector<std::uint8_t> rnd(size);
-  ::arc4random_buf(rnd.data(), rnd.size());
-  mem->CopyToGuest(out_ptr, rnd.data(), rnd.size());
+  std::array<std::uint8_t, k_xecrypt_chunk_bytes> chunk{};
+  std::uint32_t offset = 0U;
+  while (offset < size) {
+    const std::uint32_t step = std::min(k_xecrypt_chunk_bytes, size - offset);
+    ::arc4random_buf(chunk.data(), step);
+    mem->CopyToGuest(out_ptr + offset, chunk.data(), step);
+    offset += step;
+  }
   ReturnU32(ctx, 0U);
 }
 
@@ -2010,19 +2354,55 @@ void XeCryptHmacSha(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t out_ptr = ArgU32(*mem, ctx, 8U);
   const std::uint32_t out_size = ArgU32(*mem, ctx, 9U);
 
-  std::vector<std::uint8_t> key(key_size);
+  const auto valid_in = [&](std::uint32_t ptr, std::uint32_t sz) noexcept {
+    return (sz == 0U || ptr == 0U) || IsGuestRangeReadable(*mem, ptr, sz);
+  };
+  const std::uint32_t copy_out =
+      (out_ptr != 0U && out_size > 0U) ? std::min<std::uint32_t>(out_size, 20U) : 0U;
+  if (!valid_in(key_ptr, key_size) || !valid_in(inp1, inp1_size) || !valid_in(inp2, inp2_size) ||
+      !valid_in(inp3, inp3_size) ||
+      (copy_out > 0U && !IsGuestRangeWritable(*mem, out_ptr, copy_out))) {
+    ReturnU32(ctx, 0U);
+    return;
+  }
+
+  // RFC 2104 bounded HMAC-SHA1 key preparation: keys > 64 bytes are hashed down to 20 bytes via
+  // fixed 64 KiB chunk streaming so arbitrary guest key_size never allocates unbounded RAM.
+  std::array<std::uint8_t, k_xecrypt_chunk_bytes> chunk{};
+  std::array<std::uint8_t, 64> key_block{};
+  std::size_t key_len = 0U;
   if (key_ptr != 0U && key_size > 0U) {
-    mem->CopyFromGuest(key.data(), key_ptr, key_size);
+    if (key_size <= key_block.size()) {
+      mem->CopyFromGuest(key_block.data(), key_ptr, key_size);
+      key_len = key_size;
+    } else {
+      GuestXeCryptShaState key_sha{};
+      Sha1InitGuest(key_sha);
+      std::uint32_t offset = 0U;
+      while (offset < key_size) {
+        const std::uint32_t step = std::min(k_xecrypt_chunk_bytes, key_size - offset);
+        mem->CopyFromGuest(chunk.data(), key_ptr + offset, step);
+        Sha1UpdateGuest(key_sha, chunk.data(), step);
+        offset += step;
+      }
+      Sha1FinalGuest(key_sha, key_block.data());
+      key_len = 20U;
+    }
   }
 
   CCHmacContext hmac_ctx{};
-  CCHmacInit(&hmac_ctx, kCCHmacAlgSHA1, key.data(), key.size());
+  CCHmacInit(&hmac_ctx, kCCHmacAlgSHA1, key_block.data(), key_len);
 
   const auto feed = [&](std::uint32_t ptr, std::uint32_t size) {
-    if (ptr != 0U && size > 0U) {
-      std::vector<std::uint8_t> tmp(size);
-      mem->CopyFromGuest(tmp.data(), ptr, size);
-      CCHmacUpdate(&hmac_ctx, tmp.data(), tmp.size());
+    if (ptr == 0U || size == 0U) {
+      return;
+    }
+    std::uint32_t offset = 0U;
+    while (offset < size) {
+      const std::uint32_t step = std::min(k_xecrypt_chunk_bytes, size - offset);
+      mem->CopyFromGuest(chunk.data(), ptr + offset, step);
+      CCHmacUpdate(&hmac_ctx, chunk.data(), step);
+      offset += step;
     }
   };
   feed(inp1, inp1_size);
@@ -2031,8 +2411,8 @@ void XeCryptHmacSha(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 
   std::uint8_t mac[20]{};
   CCHmacFinal(&hmac_ctx, mac);
-  if (out_ptr != 0U && out_size > 0U) {
-    mem->CopyToGuest(out_ptr, mac, std::min<std::uint32_t>(out_size, 20U));
+  if (copy_out > 0U) {
+    mem->CopyToGuest(out_ptr, mac, copy_out);
   }
   ReturnU32(ctx, 0U);
 }
@@ -2051,7 +2431,7 @@ constexpr std::array<std::uint8_t, 13> k_pkcs1_sha1_prefix_type1 = {
 
 [[nodiscard]] bool BuildPkcs1Sha1BlockLe(const std::array<std::uint8_t, 20>& hash,
                                          std::uint32_t format_type, std::uint32_t sig_bytes,
-                                         std::vector<std::uint8_t>& out_le) {
+                                         std::array<std::uint8_t, k_max_bignum_bytes>& out_le) {
   std::span<const std::uint8_t> prefix{};
   if (format_type == 0U) {
     prefix = k_pkcs1_sha1_prefix_type0;
@@ -2061,13 +2441,15 @@ constexpr std::array<std::uint8_t, 13> k_pkcs1_sha1_prefix_type1 = {
     return false;
   }
 
-  // PKCS#1 v1.5 block (big-endian): 0x00 || 0x01 || PS (0xFF...) || 0x00 || prefix || hash(20).
+  // RFC 8017 §9.2 PKCS#1 v1.5 block (big-endian):
+  //   0x00 || 0x01 || PS (>= 8 bytes of 0xFF) || 0x00 || prefix || hash(20).
   const std::size_t suffix_len = prefix.size() + hash.size();
-  if (sig_bytes < suffix_len + 4U || sig_bytes > 512U) {
+  if (sig_bytes < suffix_len + 11U || sig_bytes > k_max_bignum_bytes) {
     return false;
   }
 
-  std::vector<std::uint8_t> be(sig_bytes, 0xFFU);
+  std::array<std::uint8_t, k_max_bignum_bytes> be{};
+  std::fill_n(be.begin(), sig_bytes, static_cast<std::uint8_t>(0xFFU));
   be[0] = 0x00U;
   be[1] = 0x01U;
   const std::size_t sep_pos = sig_bytes - suffix_len - 1U;
@@ -2078,8 +2460,8 @@ constexpr std::array<std::uint8_t, 13> k_pkcs1_sha1_prefix_type1 = {
   std::ranges::copy(hash, be.begin() + static_cast<std::ptrdiff_t>(sep_pos + 1U + prefix.size()));
 
   // XeCrypt DwLe representation stores the exact byte-reversed big-endian PKCS#1 block.
-  out_le.resize(sig_bytes);
-  std::ranges::reverse_copy(be, out_le.begin());
+  std::reverse_copy(be.begin(), be.begin() + static_cast<std::ptrdiff_t>(sig_bytes),
+                    out_le.begin());
   return true;
 }
 
@@ -2105,6 +2487,28 @@ void BigNumSubInPlace(std::uint64_t* a, const std::uint64_t* b, std::size_t coun
   }
 }
 
+void BigNumReduceModInPlace(std::uint64_t* a, const std::uint64_t* n, std::size_t count) noexcept {
+  if (!BigNumGe(a, n, count)) {
+    return;
+  }
+  std::array<std::uint64_t, k_max_bignum_cqw> rem{};
+  const std::size_t total_bits = count * 64U;
+  for (std::size_t bit_idx = total_bits; bit_idx > 0U; --bit_idx) {
+    const std::size_t b = bit_idx - 1U;
+    const std::uint64_t next_bit = (a[b / 64U] >> (b % 64U)) & 1ULL;
+    std::uint64_t carry = next_bit;
+    for (std::size_t i = 0U; i < count; ++i) {
+      const std::uint64_t next_carry = rem[i] >> 63U;
+      rem[i] = (rem[i] << 1U) | carry;
+      carry = next_carry;
+    }
+    if (carry != 0ULL || BigNumGe(rem.data(), n, count)) {
+      BigNumSubInPlace(rem.data(), n, count);
+    }
+  }
+  std::copy_n(rem.data(), count, a);
+}
+
 [[nodiscard]] std::uint64_t ComputeMontgomeryN0Prime(std::uint64_t n0) noexcept {
   // Newton-Raphson modular inverse mod 2^64 for odd n0: inv * n0 == 1 (mod 2^64).
   std::uint64_t inv = 1ULL;
@@ -2115,11 +2519,11 @@ void BigNumSubInPlace(std::uint64_t* a, const std::uint64_t* b, std::size_t coun
 }
 
 // CIOS Montgomery multiplication: computes (a * b * R^-1) mod n where R = 2^(64*k), n odd.
-void MontgomeryMultiply(const std::vector<std::uint64_t>& a, const std::vector<std::uint64_t>& b,
-                        const std::vector<std::uint64_t>& n, std::uint64_t n0_prime,
-                        std::vector<std::uint64_t>& scratch, std::vector<std::uint64_t>& out) {
-  const std::size_t k = n.size();
-  scratch.assign(k + 2U, 0ULL);
+void MontgomeryMultiplyFixed(const std::uint64_t* a, const std::uint64_t* b, const std::uint64_t* n,
+                             std::size_t k, std::uint64_t n0_prime,
+                             std::array<std::uint64_t, k_max_bignum_cqw + 2U>& scratch,
+                             std::uint64_t* out) noexcept {
+  std::fill_n(scratch.begin(), k + 2U, 0ULL);
 
   for (std::size_t i = 0U; i < k; ++i) {
     const auto ai = static_cast<unsigned __int128>(a[i]);
@@ -2151,10 +2555,92 @@ void MontgomeryMultiply(const std::vector<std::uint64_t>& a, const std::vector<s
     scratch[k + 1U] = 0ULL;
   }
 
-  if (scratch[k] != 0ULL || BigNumGe(scratch.data(), n.data(), k)) {
-    BigNumSubInPlace(scratch.data(), n.data(), k);
+  if (scratch[k] != 0ULL || BigNumGe(scratch.data(), n, k)) {
+    BigNumSubInPlace(scratch.data(), n, k);
   }
-  out.assign(scratch.begin(), scratch.begin() + static_cast<std::ptrdiff_t>(k));
+  std::copy_n(scratch.data(), k, out);
+}
+
+// Fixed-buffer modular exponentiation `out = base^exp mod n` in QwNe limb order (odd n > 1,
+// base < n, cqw <= 64). Zero heap allocations (`[S7-KRN-03]` / `[S7-KRN-05]`).
+void ModExpMontgomeryFixed(const std::uint64_t* base_limbs, const std::uint64_t* exp_limbs,
+                           std::size_t exp_count, const std::uint64_t* n_limbs, std::size_t cqw,
+                           std::uint64_t* out_limbs) noexcept {
+  std::fill_n(out_limbs, cqw, 0ULL);
+
+  // Locate the highest non-zero bit of the exponent.
+  std::size_t highest_bit = 0U;
+  bool exp_is_zero = true;
+  for (std::size_t idx = exp_count; idx > 0U; --idx) {
+    const std::uint64_t word = exp_limbs[idx - 1U];
+    if (word != 0ULL) {
+      highest_bit = ((idx - 1U) * 64U) + (63U - static_cast<std::size_t>(std::countl_zero(word)));
+      exp_is_zero = false;
+      break;
+    }
+  }
+  if (exp_is_zero) {
+    out_limbs[0] = 1ULL;
+    return;
+  }
+
+  const std::uint64_t n0_prime = ComputeMontgomeryN0Prime(n_limbs[0]);
+
+  // Compute R^2 mod n = 2^(128 * cqw) mod n via repeated modular doubling.
+  std::array<std::uint64_t, k_max_bignum_cqw> r2{};
+  r2[0] = 1ULL;
+  const std::size_t double_steps = cqw * 128U;
+  for (std::size_t step = 0U; step < double_steps; ++step) {
+    std::uint64_t carry = 0ULL;
+    for (std::size_t i = 0U; i < cqw; ++i) {
+      const std::uint64_t next_carry = r2[i] >> 63U;
+      r2[i] = (r2[i] << 1U) | carry;
+      carry = next_carry;
+    }
+    if (carry != 0ULL || BigNumGe(r2.data(), n_limbs, cqw)) {
+      BigNumSubInPlace(r2.data(), n_limbs, cqw);
+    }
+  }
+
+  std::array<std::uint64_t, k_max_bignum_cqw + 2U> scratch{};
+  std::array<std::uint64_t, k_max_bignum_cqw> one{};
+  one[0] = 1ULL;
+  std::array<std::uint64_t, k_max_bignum_cqw> base_m{};
+  std::array<std::uint64_t, k_max_bignum_cqw> acc_m{};
+  std::array<std::uint64_t, k_max_bignum_cqw> tmp{};
+
+  MontgomeryMultiplyFixed(base_limbs, r2.data(), n_limbs, cqw, n0_prime, scratch, base_m.data());
+  MontgomeryMultiplyFixed(one.data(), r2.data(), n_limbs, cqw, n0_prime, scratch, acc_m.data());
+
+  for (std::size_t bit = 0U; bit <= highest_bit; ++bit) {
+    if (((exp_limbs[bit / 64U] >> (bit % 64U)) & 1ULL) != 0ULL) {
+      MontgomeryMultiplyFixed(acc_m.data(), base_m.data(), n_limbs, cqw, n0_prime, scratch,
+                              tmp.data());
+      acc_m = tmp;
+    }
+    if (bit < highest_bit) {
+      MontgomeryMultiplyFixed(base_m.data(), base_m.data(), n_limbs, cqw, n0_prime, scratch,
+                              tmp.data());
+      base_m = tmp;
+    }
+  }
+
+  MontgomeryMultiplyFixed(acc_m.data(), one.data(), n_limbs, cqw, n0_prime, scratch, out_limbs);
+}
+
+[[nodiscard]] bool IsValidOddModulusGtOne(const std::uint64_t* n_limbs, std::size_t cqw) noexcept {
+  if (cqw == 0U || (n_limbs[0] & 1ULL) == 0ULL) {
+    return false;
+  }
+  if (n_limbs[0] > 1ULL) {
+    return true;
+  }
+  for (std::size_t i = 1U; i < cqw; ++i) {
+    if (n_limbs[i] != 0ULL) {
+      return true;
+    }
+  }
+  return false;
 }
 
 }  // namespace
@@ -2166,9 +2652,9 @@ void XeCryptBnDwLePkcs1Format(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t sig_ptr = ArgGuestAddr(ctx, 2U);
   const std::uint32_t sig_bytes = ArgU32(ctx, 3U);
 
-  if (mem == nullptr || !mem->IsInitialized() || hash_ptr == 0U || sig_ptr == 0U ||
-      sig_bytes == 0U || sig_bytes > 512U || !IsGuestRangeMapped(*mem, hash_ptr, 20U) ||
-      !IsGuestRangeMapped(*mem, sig_ptr, sig_bytes)) {
+  if (mem == nullptr || !mem->IsInitialized() || sig_bytes == 0U ||
+      sig_bytes > k_max_bignum_bytes || !IsGuestRangeReadable(*mem, hash_ptr, 20U) ||
+      !IsGuestRangeWritable(*mem, sig_ptr, sig_bytes)) {
     ReturnU32(ctx, 0U);
     return;
   }
@@ -2176,12 +2662,12 @@ void XeCryptBnDwLePkcs1Format(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   std::array<std::uint8_t, 20> hash{};
   mem->CopyFromGuest(hash.data(), hash_ptr, hash.size());
 
-  std::vector<std::uint8_t> block_le;
+  std::array<std::uint8_t, k_max_bignum_bytes> block_le{};
   if (!BuildPkcs1Sha1BlockLe(hash, format_type, sig_bytes, block_le)) {
     ReturnU32(ctx, 0U);
     return;
   }
-  mem->CopyToGuest(sig_ptr, block_le.data(), block_le.size());
+  mem->CopyToGuest(sig_ptr, block_le.data(), sig_bytes);
   ReturnU32(ctx, 0U);
 }
 
@@ -2191,9 +2677,9 @@ void XeCryptBnDwLePkcs1Verify(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t sig_ptr = ArgGuestAddr(ctx, 1U);
   const std::uint32_t sig_bytes = ArgU32(ctx, 2U);
 
-  if (mem == nullptr || !mem->IsInitialized() || hash_ptr == 0U || sig_ptr == 0U ||
-      sig_bytes < 24U || sig_bytes > 512U || !IsGuestRangeMapped(*mem, hash_ptr, 20U) ||
-      !IsGuestRangeMapped(*mem, sig_ptr, sig_bytes)) {
+  if (mem == nullptr || !mem->IsInitialized() || sig_bytes < 31U ||
+      sig_bytes > k_max_bignum_bytes || !IsGuestRangeReadable(*mem, hash_ptr, 20U) ||
+      !IsGuestRangeReadable(*mem, sig_ptr, sig_bytes)) {
     ReturnU32(ctx, 0U);
     return;
   }
@@ -2201,16 +2687,16 @@ void XeCryptBnDwLePkcs1Verify(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   std::array<std::uint8_t, 20> hash{};
   mem->CopyFromGuest(hash.data(), hash_ptr, hash.size());
 
-  std::vector<std::uint8_t> actual(sig_bytes);
-  mem->CopyFromGuest(actual.data(), sig_ptr, actual.size());
+  std::array<std::uint8_t, k_max_bignum_bytes> actual{};
+  mem->CopyFromGuest(actual.data(), sig_ptr, sig_bytes);
 
-  std::vector<std::uint8_t> expected;
+  std::array<std::uint8_t, k_max_bignum_bytes> expected{};
   for (std::uint32_t format_type = 0U; format_type <= 2U; ++format_type) {
     if (!BuildPkcs1Sha1BlockLe(hash, format_type, sig_bytes, expected)) {
       continue;
     }
     std::uint8_t diff = 0U;
-    for (std::size_t i = 0U; i < actual.size(); ++i) {
+    for (std::uint32_t i = 0U; i < sig_bytes; ++i) {
       diff |= static_cast<std::uint8_t>(actual[i] ^ expected[i]);
     }
     if (diff == 0U) {
@@ -2227,23 +2713,69 @@ void XeCryptBnQw_SwapDwQwLeBe(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t dst_ptr = ArgGuestAddr(ctx, 1U);
   const std::uint32_t cqw = ArgU32(ctx, 2U);
 
-  if (mem == nullptr || !mem->IsInitialized() || src_ptr == 0U || dst_ptr == 0U || cqw == 0U ||
-      cqw > 512U) {
+  if (mem == nullptr || !mem->IsInitialized() || cqw == 0U || cqw > k_max_bignum_cqw) {
     return;
   }
   const std::uint32_t byte_len = cqw * 8U;
-  if (!IsGuestRangeMapped(*mem, src_ptr, byte_len) ||
-      !IsGuestRangeMapped(*mem, dst_ptr, byte_len)) {
+  if (!IsGuestRangeReadable(*mem, src_ptr, byte_len) ||
+      !IsGuestRangeWritable(*mem, dst_ptr, byte_len)) {
     return;
   }
 
-  std::vector<std::uint8_t> buf(byte_len);
-  mem->CopyFromGuest(buf.data(), src_ptr, buf.size());
+  std::array<std::uint8_t, k_max_bignum_bytes> buf{};
+  mem->CopyFromGuest(buf.data(), src_ptr, byte_len);
   for (std::uint32_t i = 0U; i < cqw; ++i) {
     const std::ptrdiff_t off = static_cast<std::ptrdiff_t>(i) * 8;
     std::reverse(buf.begin() + off, buf.begin() + off + 8);
   }
-  mem->CopyToGuest(dst_ptr, buf.data(), buf.size());
+  mem->CopyToGuest(dst_ptr, buf.data(), byte_len);
+}
+
+void XeCryptBnQwNeModExp(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  memory::Memory* mem = ks.memory();
+  const std::uint32_t dst_ptr = ArgGuestAddr(ctx, 0U);
+  const std::uint32_t base_ptr = ArgGuestAddr(ctx, 1U);
+  const std::uint32_t exp_ptr = ArgGuestAddr(ctx, 2U);
+  const std::uint32_t mod_ptr = ArgGuestAddr(ctx, 3U);
+  const std::uint32_t cqw = ArgU32(ctx, 4U);
+
+  if (mem == nullptr || !mem->IsInitialized() || cqw == 0U || cqw > k_max_bignum_cqw) {
+    ReturnU32(ctx, 0U);
+    return;
+  }
+
+  const std::uint32_t byte_len = cqw * 8U;
+  if (!IsGuestRangeWritable(*mem, dst_ptr, byte_len) ||
+      !IsGuestRangeReadable(*mem, base_ptr, byte_len) ||
+      !IsGuestRangeReadable(*mem, exp_ptr, byte_len) ||
+      !IsGuestRangeReadable(*mem, mod_ptr, byte_len)) {
+    ReturnU32(ctx, 0U);
+    return;
+  }
+
+  std::array<std::uint64_t, k_max_bignum_cqw> b{};
+  std::array<std::uint64_t, k_max_bignum_cqw> e{};
+  std::array<std::uint64_t, k_max_bignum_cqw> m{};
+  for (std::uint32_t i = 0U; i < cqw; ++i) {
+    b[i] = mem->Read<std::uint64_t>(base_ptr + (i * 8U));
+    e[i] = mem->Read<std::uint64_t>(exp_ptr + (i * 8U));
+    m[i] = mem->Read<std::uint64_t>(mod_ptr + (i * 8U));
+  }
+
+  if (!IsValidOddModulusGtOne(m.data(), cqw)) {
+    ReturnU32(ctx, 0U);
+    return;
+  }
+
+  BigNumReduceModInPlace(b.data(), m.data(), cqw);
+
+  std::array<std::uint64_t, k_max_bignum_cqw> result{};
+  ModExpMontgomeryFixed(b.data(), e.data(), cqw, m.data(), cqw, result.data());
+
+  for (std::uint32_t i = 0U; i < cqw; ++i) {
+    mem->Write<std::uint64_t>(dst_ptr + (i * 8U), result[i]);
+  }
+  ReturnU32(ctx, 1U);
 }
 
 void XeCryptBnQwNeRsaPubCrypt(KernelState& ks, cpu::ppc::PPCContext& ctx) {
@@ -2252,95 +2784,144 @@ void XeCryptBnQwNeRsaPubCrypt(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t dst_ptr = ArgGuestAddr(ctx, 1U);
   const std::uint32_t rsa_ptr = ArgGuestAddr(ctx, 2U);
 
-  if (mem == nullptr || !mem->IsInitialized() || src_ptr == 0U || dst_ptr == 0U || rsa_ptr == 0U ||
-      !IsGuestRangeMapped(*mem, rsa_ptr, 16U)) {
+  if (mem == nullptr || !mem->IsInitialized() || !IsGuestRangeReadable(*mem, rsa_ptr, 16U)) {
     ReturnU32(ctx, 0U);
     return;
   }
 
   const auto cqw = mem->Read<std::uint32_t>(rsa_ptr + 0U);
   const auto pub_exp = mem->Read<std::uint32_t>(rsa_ptr + 4U);
-  if (cqw == 0U || cqw > 64U) {
+  if (cqw == 0U || cqw > k_max_bignum_cqw) {
     ReturnU32(ctx, 0U);
     return;
   }
 
   const std::uint32_t byte_len = cqw * 8U;
-  if (!IsGuestRangeMapped(*mem, src_ptr, byte_len) ||
-      !IsGuestRangeMapped(*mem, dst_ptr, byte_len) ||
-      !IsGuestRangeMapped(*mem, rsa_ptr + 16U, byte_len)) {
+  if (!IsGuestRangeReadable(*mem, src_ptr, byte_len) ||
+      !IsGuestRangeWritable(*mem, dst_ptr, byte_len) ||
+      !IsGuestRangeReadable(*mem, rsa_ptr + 16U, byte_len)) {
     ReturnU32(ctx, 0U);
     return;
   }
 
-  std::vector<std::uint64_t> a(cqw, 0ULL);
-  std::vector<std::uint64_t> n(cqw, 0ULL);
-  bool n_gt_one = false;
+  std::array<std::uint64_t, k_max_bignum_cqw> a{};
+  std::array<std::uint64_t, k_max_bignum_cqw> n{};
   for (std::uint32_t i = 0U; i < cqw; ++i) {
     a[i] = mem->Read<std::uint64_t>(src_ptr + (i * 8U));
     n[i] = mem->Read<std::uint64_t>(rsa_ptr + 16U + (i * 8U));
-    if ((i == 0U && n[i] > 1ULL) || (i > 0U && n[i] != 0ULL)) {
-      n_gt_one = true;
-    }
   }
 
   // RSA modulus must be odd (> 1) and input message must satisfy 0 <= a < n.
-  if (!n_gt_one || (n[0] & 1ULL) == 0ULL || BigNumGe(a.data(), n.data(), cqw)) {
+  if (!IsValidOddModulusGtOne(n.data(), cqw) || BigNumGe(a.data(), n.data(), cqw)) {
     ReturnU32(ctx, 0U);
     return;
   }
 
-  std::vector<std::uint64_t> result(cqw, 0ULL);
-  if (pub_exp == 0U) {
-    result[0] = 1ULL;
-  } else {
-    const std::uint64_t n0_prime = ComputeMontgomeryN0Prime(n[0]);
-
-    // Compute R^2 mod n = 2^(128 * cqw) mod n via repeated modular doubling.
-    std::vector<std::uint64_t> r2(cqw, 0ULL);
-    r2[0] = 1ULL;
-    const std::uint32_t double_steps = cqw * 128U;
-    for (std::uint32_t step = 0U; step < double_steps; ++step) {
-      std::uint64_t carry = 0ULL;
-      for (std::uint32_t i = 0U; i < cqw; ++i) {
-        const std::uint64_t next_carry = r2[i] >> 63U;
-        r2[i] = (r2[i] << 1U) | carry;
-        carry = next_carry;
-      }
-      if (carry != 0ULL || BigNumGe(r2.data(), n.data(), cqw)) {
-        BigNumSubInPlace(r2.data(), n.data(), cqw);
-      }
-    }
-
-    std::vector<std::uint64_t> scratch;
-    std::vector<std::uint64_t> one(cqw, 0ULL);
-    one[0] = 1ULL;
-
-    std::vector<std::uint64_t> base_m;
-    std::vector<std::uint64_t> acc_m;
-    std::vector<std::uint64_t> tmp;
-    MontgomeryMultiply(a, r2, n, n0_prime, scratch, base_m);
-    MontgomeryMultiply(one, r2, n, n0_prime, scratch, acc_m);
-
-    std::uint32_t exp = pub_exp;
-    while (exp != 0U) {
-      if ((exp & 1U) != 0U) {
-        MontgomeryMultiply(acc_m, base_m, n, n0_prime, scratch, tmp);
-        acc_m.swap(tmp);
-      }
-      exp >>= 1U;
-      if (exp != 0U) {
-        MontgomeryMultiply(base_m, base_m, n, n0_prime, scratch, tmp);
-        base_m.swap(tmp);
-      }
-    }
-    MontgomeryMultiply(acc_m, one, n, n0_prime, scratch, result);
-  }
+  const auto exp_word = static_cast<std::uint64_t>(pub_exp);
+  std::array<std::uint64_t, k_max_bignum_cqw> result{};
+  ModExpMontgomeryFixed(a.data(), &exp_word, 1U, n.data(), cqw, result.data());
 
   for (std::uint32_t i = 0U; i < cqw; ++i) {
     mem->Write<std::uint64_t>(dst_ptr + (i * 8U), result[i]);
   }
   ReturnU32(ctx, 1U);
+}
+
+void XeCryptBnQwBeSigVerify(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  memory::Memory* mem = ks.memory();
+  const std::uint32_t sig_ptr = ArgGuestAddr(ctx, 0U);
+  const std::uint32_t hash_ptr = ArgGuestAddr(ctx, 1U);
+  const std::uint32_t salt_ptr = ArgGuestAddr(ctx, 2U);
+  const std::uint32_t rsa_ptr = ArgGuestAddr(ctx, 3U);
+
+  constexpr std::uint32_t k_sig_cqw = 32U;
+  constexpr std::uint32_t k_sig_bytes = k_sig_cqw * 8U;  // 256 bytes (RSA-2048 XECRYPT_SIG)
+
+  if (mem == nullptr || !mem->IsInitialized() || !IsGuestRangeReadable(*mem, rsa_ptr, 16U)) {
+    ReturnU32(ctx, 0U);
+    return;
+  }
+
+  const auto cqw = mem->Read<std::uint32_t>(rsa_ptr + 0U);
+  const auto pub_exp = mem->Read<std::uint32_t>(rsa_ptr + 4U);
+  if (cqw != k_sig_cqw || !IsGuestRangeReadable(*mem, sig_ptr, k_sig_bytes) ||
+      !IsGuestRangeReadable(*mem, hash_ptr, 20U) || !IsGuestRangeReadable(*mem, salt_ptr, 10U) ||
+      !IsGuestRangeReadable(*mem, rsa_ptr + 16U, k_sig_bytes)) {
+    ReturnU32(ctx, 0U);
+    return;
+  }
+
+  // Convert big-endian XECRYPT_SIG (MSW first) -> QwNe limbs (LSW first) for Montgomery RSA.
+  std::array<std::uint64_t, k_sig_cqw> a{};
+  std::array<std::uint64_t, k_sig_cqw> n{};
+  for (std::uint32_t i = 0U; i < k_sig_cqw; ++i) {
+    a[k_sig_cqw - 1U - i] = mem->Read<std::uint64_t>(sig_ptr + (i * 8U));
+    n[i] = mem->Read<std::uint64_t>(rsa_ptr + 16U + (i * 8U));
+  }
+
+  if (!IsValidOddModulusGtOne(n.data(), k_sig_cqw) || BigNumGe(a.data(), n.data(), k_sig_cqw)) {
+    ReturnU32(ctx, 0U);
+    return;
+  }
+
+  const auto exp_word = static_cast<std::uint64_t>(pub_exp);
+  std::array<std::uint64_t, k_sig_cqw> decrypted{};
+  ModExpMontgomeryFixed(a.data(), &exp_word, 1U, n.data(), k_sig_cqw, decrypted.data());
+
+  // Reconstruct big-endian 256-byte decrypted XECRYPT_SIG block.
+  std::array<std::uint8_t, k_sig_bytes> sig{};
+  for (std::uint32_t i = 0U; i < k_sig_cqw; ++i) {
+    base::StoreBigEndian<std::uint64_t>(sig.data() + (i * 8U), decrypted[k_sig_cqw - 1U - i]);
+  }
+
+  // Verify XECRYPT_SIG structure:
+  //   [0x00..0xDF] = 224 zero pad bytes (after RC4 unmask + sig[0] &= 0x7F)
+  //   [0xE0]       = 0x01 marker
+  //   [0xE1..0xEA] = 10-byte salt
+  //   [0xEB..0xFE] = 20-byte SHA-1(8 zero bytes || pbHash[20] || pbSalt[10])
+  //   [0xFF]       = 0xBC trailer
+  if (sig[0xFFU] != 0xBCU) {
+    ReturnU32(ctx, 0U);
+    return;
+  }
+
+  std::array<std::uint8_t, 20> embedded_hash{};
+  std::memcpy(embedded_hash.data(), sig.data() + 0xEBU, embedded_hash.size());
+
+  std::array<std::uint8_t, 256> rc4_s{};
+  Rc4InitState(rc4_s, embedded_hash.data(), embedded_hash.size());
+  std::uint8_t rc4_i = 0U;
+  std::uint8_t rc4_j = 0U;
+  Rc4XorBytes(rc4_s, rc4_i, rc4_j, sig.data(), 0xEBU);
+  sig[0] &= 0x7FU;
+
+  std::array<std::uint8_t, 20> input_hash{};
+  std::array<std::uint8_t, 10> input_salt{};
+  mem->CopyFromGuest(input_hash.data(), hash_ptr, input_hash.size());
+  mem->CopyFromGuest(input_salt.data(), salt_ptr, input_salt.size());
+
+  std::array<std::uint8_t, 38> hash_input{};
+  std::memcpy(hash_input.data() + 8U, input_hash.data(), input_hash.size());
+  std::memcpy(hash_input.data() + 28U, input_salt.data(), input_salt.size());
+
+  GuestXeCryptShaState sha{};
+  Sha1InitGuest(sha);
+  Sha1UpdateGuest(sha, hash_input.data(), hash_input.size());
+  std::array<std::uint8_t, 20> expected_hash{};
+  Sha1FinalGuest(sha, expected_hash.data());
+
+  std::uint8_t diff = 0U;
+  for (std::size_t i = 0U; i < 0xE0U; ++i) {
+    diff |= sig[i];
+  }
+  diff |= static_cast<std::uint8_t>(sig[0xE0U] ^ 0x01U);
+  for (std::size_t i = 0U; i < input_salt.size(); ++i) {
+    diff |= static_cast<std::uint8_t>(sig[0xE1U + i] ^ input_salt[i]);
+  }
+  for (std::size_t i = 0U; i < expected_hash.size(); ++i) {
+    diff |= static_cast<std::uint8_t>(embedded_hash[i] ^ expected_hash[i]);
+  }
+  ReturnU32(ctx, (diff == 0U) ? 1U : 0U);
 }
 
 // ============================================================================

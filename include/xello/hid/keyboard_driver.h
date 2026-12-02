@@ -169,6 +169,9 @@ class KeyboardDriver {
 
   void SetGuideButtonCallback(GuideButtonCallback callback);
   void SetKeystrokeCallback(KeystrokeEmitCallback callback);
+  void SetKeystrokeRepeatConfig(const KeystrokeRepeatConfig& config);
+  [[nodiscard]] KeystrokeRepeatConfig GetKeystrokeRepeatConfig() const;
+  [[nodiscard]] bool PollRepeatKeystroke(std::uint64_t now_ns, XInputKeystroke* out_keystroke);
 
   // Pure helper synthesizing a RawGamepadSample from the current pressed-key state.
   [[nodiscard]] RawGamepadSample SampleCurrentState() const noexcept;

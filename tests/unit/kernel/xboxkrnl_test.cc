@@ -4121,22 +4121,22 @@ TEST_CASE("BUG-12 & BUG-13: KPCR+0x10B IRQL, KTHREAD+0x68 TLS, VdSwap 0x01DB, sn
   CHECK(fx.mem.Read<std::uint8_t>(kpcr_va + 0x10BU) == 0U);
   CHECK(fx.mem.Read<std::uint8_t>(kpcr_va + 0x10CU) == 3U);
 
-  // 3. Non-XThread KeTlsSetValue/KeTlsGetValue with r13 = kpcr_va must use KTHREAD+0x68
-  //    (tls_address), NEVER corrupting static `.tls` data at KPCR+0x00!
-  const std::uint32_t fake_static_tls = fx.ks.AllocateKernelMemory(64U, 16U);
-  REQUIRE(fake_static_tls != 0U);
-  fx.mem.Write<std::uint32_t>(fake_static_tls, 0xCAFEBABEU);
-  fx.mem.Write<std::uint32_t>(kpcr_va + 0x000U, fake_static_tls);
+  // 3. Non-XThread KeTlsSetValue/KeTlsGetValue with r13 = kpcr_va uses unified negative-offset
+  //    Xenon TLS (`KPCR+0x00 - 4 * slot`), NEVER corrupting static `.tls` data at `KPCR+0x00 + 0`!
+  const std::uint32_t tls_base = thr->tls_static_addr();
+  REQUIRE(tls_base != 0U);
+  fx.mem.Write<std::uint32_t>(tls_base + 0U, 0xCAFEBABEU);
 
   ctx = fx.MakeCtx({});
   KeTlsAlloc(fx.ks, ctx);
   const auto slot = static_cast<std::uint32_t>(ctx.r[3]);
+  REQUIRE(slot >= 1U);
   ctx = fx.MakeCtx({slot, 0x11223344U});
   ctx.r[13] = kpcr_va;
   KeTlsSetValue(fx.ks, ctx);
   CHECK(ctx.r[3] == 1ULL);
-  CHECK(fx.mem.Read<std::uint32_t>(fake_static_tls) == 0xCAFEBABEU);  // static .tls untouched!
-  CHECK(fx.mem.Read<std::uint32_t>(thr->tls_guest_addr() + (slot * 4U)) == 0x11223344U);
+  CHECK(fx.mem.Read<std::uint32_t>(tls_base + 0U) == 0xCAFEBABEU);  // static .tls untouched!
+  CHECK(fx.mem.Read<std::uint32_t>(tls_base - (slot * 4U)) == 0x11223344U);
 
   ctx = fx.MakeCtx({slot});
   ctx.r[13] = kpcr_va;
@@ -5482,5 +5482,765 @@ TEST_CASE(
     CHECK(unwind_result.load(std::memory_order_acquire) == 0x5E77CAFEU);
 
     (void)fx.mem.Deallocate(code_va);
+  }
+}
+
+TEST_CASE(
+    "Sprint 8: FileRenameInformation, NtWriteFile EOF, NT/DOS wildcards, and >2 GiB async I/O",
+    "[kernel][xboxkrnl]") {
+  XboxkrnlFixture fx(/*init_backend=*/false);
+  const std::filesystem::path tmp_root =
+      std::filesystem::temp_directory_path() / "xello_s8_io_contract_test";
+  std::error_code ec;
+  std::filesystem::remove_all(tmp_root, ec);
+  std::filesystem::create_directories(tmp_root / "rw" / "sub", ec);
+  std::filesystem::create_directories(tmp_root / "other", ec);
+  std::filesystem::create_directories(tmp_root / "ro", ec);
+  std::filesystem::create_directories(tmp_root / "wild", ec);
+
+  {
+    std::ofstream f(tmp_root / "ro" / "disc.bin", std::ios::binary);
+    f << "DISC_RO";
+  }
+  for (const char* name : {"save01", "save01.dat", "save02.sav", "a.b.txt", "slot1.sav",
+                           "slot12.sav", "readme", "foo.bar"}) {
+    std::ofstream f(tmp_root / "wild" / name, std::ios::binary);
+    f << name;
+  }
+
+  REQUIRE(fx.vfs.MountDevice(std::make_unique<xello::vfs::HostPathDevice>(
+              R"(\Device\S8Rw)", tmp_root / "rw", /*read_only=*/false)) ==
+          xello::vfs::VfsStatus::kSuccess);
+  REQUIRE(fx.vfs.MountDevice(std::make_unique<xello::vfs::HostPathDevice>(
+              R"(\Device\S8Other)", tmp_root / "other", /*read_only=*/false)) ==
+          xello::vfs::VfsStatus::kSuccess);
+  REQUIRE(fx.vfs.MountDevice(std::make_unique<xello::vfs::HostPathDevice>(
+              R"(\Device\S8Ro)", tmp_root / "ro", /*read_only=*/true)) ==
+          xello::vfs::VfsStatus::kSuccess);
+  REQUIRE(fx.vfs.MountDevice(std::make_unique<xello::vfs::HostPathDevice>(
+              R"(\Device\S8Wild)", tmp_root / "wild", /*read_only=*/true)) ==
+          xello::vfs::VfsStatus::kSuccess);
+  REQUIRE(fx.vfs.RegisterSymbolicLink("s8rw:", R"(\Device\S8Rw)"));
+  REQUIRE(fx.vfs.RegisterSymbolicLink("s8other:", R"(\Device\S8Other)"));
+  REQUIRE(fx.vfs.RegisterSymbolicLink("s8ro:", R"(\Device\S8Ro)"));
+  REQUIRE(fx.vfs.RegisterSymbolicLink("s8wild:", R"(\Device\S8Wild)"));
+
+  const std::uint32_t handle_va = fx.scratch + 0x000U;
+  const std::uint32_t iosb_va = fx.scratch + 0x010U;
+  const std::uint32_t ansi_va = fx.scratch + 0x020U;
+  const std::uint32_t str_va = fx.scratch + 0x040U;
+  const std::uint32_t attr_va = fx.scratch + 0x100U;
+  const std::uint32_t info_va = fx.scratch + 0x140U;
+  const std::uint32_t name_buf_va = fx.scratch + 0x180U;
+  const std::uint32_t data_va = fx.scratch + 0x200U;
+  const std::uint32_t offset_va = fx.scratch + 0x380U;
+
+  const auto open_file = [&](std::string_view path, std::uint32_t access, std::uint32_t disp,
+                             std::uint32_t opts) -> std::uint32_t {
+    (void)fx.WriteAnsiString(ansi_va, str_va, path);
+    (void)fx.WriteObjectAttr(attr_va, ansi_va);
+    auto ctx = fx.MakeCtx({handle_va, access, attr_va, iosb_va, 0U, 0U, 3U, disp, opts});
+    NtCreateFile(fx.ks, ctx);
+    REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+    return fx.mem.Read<std::uint32_t>(handle_va);
+  };
+
+  // 1. NtSetInformationFile(FileRenameInformation = 10) with exact 16-byte GuestFileRenameInfo.
+  {
+    const std::uint32_t fh = open_file(R"(s8rw:\save.tmp)", x_generic_read | x_generic_write,
+                                       x_file_overwrite_if, x_file_synchronous_io_nonalert);
+    const std::uint32_t existing_h =
+        open_file(R"(s8rw:\existing.sav)", x_generic_read | x_generic_write, x_file_overwrite_if,
+                  x_file_synchronous_io_nonalert);
+
+    const std::string src_payload = "SAVE_TMP_BODY";
+    fx.mem.CopyToGuest(data_va, src_payload.data(), src_payload.size());
+    auto ctx = fx.MakeCtx(
+        {fh, 0U, 0U, 0U, iosb_va, data_va, static_cast<std::uint32_t>(src_payload.size()), 0U});
+    NtWriteFile(fx.ks, ctx);
+    REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+
+    const std::string old_payload = "KEEP_OLD";
+    fx.mem.CopyToGuest(data_va, old_payload.data(), old_payload.size());
+    ctx = fx.MakeCtx({existing_h, 0U, 0U, 0U, iosb_va, data_va,
+                      static_cast<std::uint32_t>(old_payload.size()), 0U});
+    NtWriteFile(fx.ks, ctx);
+    REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+    ctx = fx.MakeCtx({existing_h});
+    NtClose(fx.ks, ctx);
+
+    const auto call_rename =
+        [&](std::uint32_t h, bool replace, std::uint32_t root_h, std::string_view new_name,
+            std::uint32_t len_override = sizeof(GuestFileRenameInfo)) -> std::uint32_t {
+      fx.mem.CopyToGuest(name_buf_va, new_name.data(), new_name.size());
+      fx.mem.Write<std::uint8_t>(name_buf_va + static_cast<std::uint32_t>(new_name.size()), 0U);
+      GuestFileRenameInfo ri{};
+      ri.replace_if_exists = replace ? 1U : 0U;
+      ri.root_directory = root_h;
+      ri.file_name.length = static_cast<std::uint16_t>(new_name.size());
+      ri.file_name.maximum_length = static_cast<std::uint16_t>(new_name.size() + 1U);
+      ri.file_name.buffer = name_buf_va;
+      fx.mem.CopyToGuest(info_va, &ri, sizeof(ri));
+      auto rctx = fx.MakeCtx({h, iosb_va, info_va, len_override, x_file_rename_information});
+      NtSetInformationFile(fx.ks, rctx);
+      return static_cast<std::uint32_t>(rctx.r[3]);
+    };
+
+    // Short buffer -> STATUS_INFO_LENGTH_MISMATCH.
+    CHECK(call_rename(fh, false, 0U, "existing.sav", 8U) == x_status_info_length_mismatch);
+    // ReplaceIfExists == 0 onto existing file -> STATUS_OBJECT_NAME_COLLISION.
+    CHECK(call_rename(fh, false, 0U, "existing.sav") == x_status_object_name_collision);
+    // Cross-device rename -> STATUS_NOT_SAME_DEVICE (0xC00000D4).
+    CHECK(call_rename(fh, true, 0U, R"(s8other:\moved.sav)") == x_status_not_same_device);
+    // ReplaceIfExists == 1 bare relative rename succeeds and rebinds the open handle.
+    CHECK(call_rename(fh, true, 0U, "existing.sav") == x_status_success);
+    CHECK(fx.vfs.ResolvePath(R"(s8rw:\save.tmp)") == nullptr);
+
+    // Querying FileNameInformation on the still-open handle returns the renamed path.
+    fx.mem.ZeroGuest(data_va, 128U);
+    ctx = fx.MakeCtx({fh, iosb_va, data_va, 128U, x_file_name_information});
+    NtQueryInformationFile(fx.ks, ctx);
+    REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+    const std::uint32_t qlen = fx.mem.Read<std::uint32_t>(data_va);
+    std::string queried_name(qlen, '\0');
+    fx.mem.CopyFromGuest(queried_name.data(), data_va + 4U, qlen);
+    CHECK(queried_name == R"(\Device\S8Rw\existing.sav)");
+
+    // RootDirectory handle-relative move into s8rw:\sub\final.sav.
+    const std::uint32_t sub_h = open_file(R"(s8rw:\sub)", x_generic_read, x_file_open,
+                                          x_file_directory_file | x_file_synchronous_io_nonalert);
+    CHECK(call_rename(fh, false, sub_h, "final.sav") == x_status_success);
+    std::vector<std::byte> final_bytes;
+    REQUIRE(fx.vfs.ReadFileAll(R"(s8rw:\sub\final.sav)", &final_bytes) ==
+            xello::vfs::VfsStatus::kSuccess);
+    CHECK(std::string(reinterpret_cast<const char*>(final_bytes.data()), final_bytes.size()) ==
+          src_payload);
+
+    ctx = fx.MakeCtx({sub_h});
+    NtClose(fx.ks, ctx);
+    ctx = fx.MakeCtx({fh});
+    NtClose(fx.ks, ctx);
+
+    // Read-only device rename returns STATUS_ACCESS_DENIED.
+    const std::uint32_t ro_h =
+        open_file(R"(s8ro:\disc.bin)", x_generic_read, x_file_open, x_file_synchronous_io_nonalert);
+    CHECK(call_rename(ro_h, true, 0U, "disc2.bin") == x_status_access_denied);
+    ctx = fx.MakeCtx({ro_h});
+    NtClose(fx.ks, ctx);
+  }
+
+  // 2. NtWriteFile FILE_WRITE_TO_END_OF_FILE (-1) vs FILE_USE_FILE_POINTER_POSITION (-2) vs -3.
+  {
+    const std::uint32_t fh = open_file(R"(s8rw:\eof_test.bin)", x_generic_read | x_generic_write,
+                                       x_file_overwrite_if, x_file_synchronous_io_nonalert);
+
+    // Write "HELLO" at offset 0.
+    fx.mem.CopyToGuest(data_va, "HELLO", 5U);
+    auto ctx = fx.MakeCtx({fh, 0U, 0U, 0U, iosb_va, data_va, 5U, 0U});
+    NtWriteFile(fx.ks, ctx);
+    REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+
+    // Seek file position back to 1, then write "_END" with ByteOffset = -1 (EOF).
+    fx.mem.Write<std::uint64_t>(info_va, 1ULL);
+    ctx = fx.MakeCtx({fh, iosb_va, info_va, 8U, x_file_position_information});
+    NtSetInformationFile(fx.ks, ctx);
+    REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+
+    fx.mem.Write<std::uint64_t>(offset_va, 0xFFFFFFFFFFFFFFFFULL);  // FILE_WRITE_TO_END_OF_FILE
+    fx.mem.CopyToGuest(data_va, "_END", 4U);
+    ctx = fx.MakeCtx({fh, 0U, 0U, 0U, iosb_va, data_va, 4U, offset_va});
+    NtWriteFile(fx.ks, ctx);
+    REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+
+    // Seek back to 1, then write "XX" with ByteOffset = -2 (FILE_USE_FILE_POINTER_POSITION).
+    fx.mem.Write<std::uint64_t>(info_va, 1ULL);
+    ctx = fx.MakeCtx({fh, iosb_va, info_va, 8U, x_file_position_information});
+    NtSetInformationFile(fx.ks, ctx);
+    REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+
+    fx.mem.Write<std::uint64_t>(offset_va,
+                                0xFFFFFFFFFFFFFFFEULL);  // FILE_USE_FILE_POINTER_POSITION
+    fx.mem.CopyToGuest(data_va, "XX", 2U);
+    ctx = fx.MakeCtx({fh, 0U, 0U, 0U, iosb_va, data_va, 2U, offset_va});
+    NtWriteFile(fx.ks, ctx);
+    REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+
+    // Invalid negative offset -3 -> STATUS_INVALID_PARAMETER on both write and read; -1 on read
+    // too.
+    fx.mem.Write<std::uint64_t>(offset_va, 0xFFFFFFFFFFFFFFFDULL);
+    ctx = fx.MakeCtx({fh, 0U, 0U, 0U, iosb_va, data_va, 2U, offset_va});
+    NtWriteFile(fx.ks, ctx);
+    CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_invalid_parameter);
+
+    ctx = fx.MakeCtx({fh, 0U, 0U, 0U, iosb_va, data_va, 2U, offset_va});
+    NtReadFile(fx.ks, ctx);
+    CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_invalid_parameter);
+
+    fx.mem.Write<std::uint64_t>(offset_va, 0xFFFFFFFFFFFFFFFFULL);
+    ctx = fx.MakeCtx({fh, 0U, 0U, 0U, iosb_va, data_va, 2U, offset_va});
+    NtReadFile(fx.ks, ctx);
+    CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_invalid_parameter);
+
+    ctx = fx.MakeCtx({fh});
+    NtClose(fx.ks, ctx);
+
+    std::vector<std::byte> got;
+    REQUIRE(fx.vfs.ReadFileAll(R"(s8rw:\eof_test.bin)", &got) == xello::vfs::VfsStatus::kSuccess);
+    CHECK(std::string(reinterpret_cast<const char*>(got.data()), got.size()) == "HXXLO_END");
+  }
+
+  // 3. NtQueryDirectoryFile NT/DOS wildcards (<, >, ", trailing .*) + resume/restart.
+  {
+    const std::uint32_t dir_h = open_file(R"(s8wild:\)", x_generic_read, x_file_open,
+                                          x_file_directory_file | x_file_synchronous_io_nonalert);
+    const auto collect_matches = [&](std::string_view pattern) -> std::vector<std::string> {
+      std::vector<std::string> names;
+      (void)fx.WriteAnsiString(ansi_va, str_va, pattern);
+      bool first = true;
+      for (;;) {
+        fx.mem.ZeroGuest(data_va, 256U);
+        auto ctx = fx.MakeCtx(
+            {dir_h, 0U, 0U, 0U, iosb_va, data_va, 256U, first ? ansi_va : 0U, first ? 1U : 0U});
+        NtQueryDirectoryFile(fx.ks, ctx);
+        const auto st = static_cast<std::uint32_t>(ctx.r[3]);
+        if (st == x_status_no_more_files) {
+          break;
+        }
+        REQUIRE(st == x_status_success);
+        GuestFileDirectoryInfo di{};
+        fx.mem.CopyFromGuest(&di, data_va, sizeof(di));
+        const std::uint32_t flen = di.file_name_length.Value();
+        std::string fname(flen, '\0');
+        fx.mem.CopyFromGuest(fname.data(), data_va + sizeof(GuestFileDirectoryInfo), flen);
+        names.push_back(std::move(fname));
+        first = false;
+      }
+      std::ranges::sort(names);
+      return names;
+    };
+
+    CHECK(collect_matches(R"(<"<)").size() == 8U);
+    CHECK(collect_matches("save*.*") ==
+          std::vector<std::string>{"save01", "save01.dat", "save02.sav"});
+    CHECK(collect_matches(R"(save<")") == std::vector<std::string>{"save01"});
+    CHECK(collect_matches("<.txt") == std::vector<std::string>{"a.b.txt"});
+    CHECK(collect_matches("slot>.sav") == std::vector<std::string>{"slot1.sav"});
+    CHECK(collect_matches("save01>.dat") == std::vector<std::string>{"save01.dat"});
+
+    auto ctx = fx.MakeCtx({dir_h});
+    NtClose(fx.ks, ctx);
+  }
+
+  // 4. >2 GiB sparse-file NtQueryInformationFile + async overlapped NtReadFile at 64-bit offsets.
+  {
+    constexpr std::uint64_t k_big_off = 0x80020000ULL;  // 2 GiB + 128 KiB
+    const std::string chunk_a(64U, 'A');
+    const std::string chunk_b(64U, 'B');
+    const std::filesystem::path big_path = tmp_root / "rw" / "stream_2gib.bin";
+    {
+      const int fd = ::open(big_path.c_str(), O_CREAT | O_TRUNC | O_RDWR, 0644);
+      REQUIRE(fd >= 0);
+      REQUIRE(::ftruncate(fd, static_cast<off_t>(k_big_off + 128U)) == 0);
+      REQUIRE(::pwrite(fd, chunk_a.data(), chunk_a.size(), static_cast<off_t>(k_big_off)) ==
+              static_cast<ssize_t>(chunk_a.size()));
+      REQUIRE(::pwrite(fd, chunk_b.data(), chunk_b.size(), static_cast<off_t>(k_big_off + 64U)) ==
+              static_cast<ssize_t>(chunk_b.size()));
+      ::close(fd);
+    }
+
+    const std::uint32_t async_h =
+        open_file(R"(s8rw:\stream_2gib.bin)", x_generic_read, x_file_open, /*opts=*/0U);
+
+    // FileStandardInformation reports exact 64-bit EndOfFile > 2 GiB.
+    auto ctx = fx.MakeCtx({async_h, iosb_va, data_va, 24U, x_file_standard_information});
+    NtQueryInformationFile(fx.ks, ctx);
+    REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+    CHECK(fx.mem.Read<std::uint64_t>(data_va + 8U) == k_big_off + 128U);
+
+    // Issue two async overlapped reads with distinct XEvents at >2 GiB offsets.
+    const std::uint32_t ev1_va = fx.scratch + 0x400U;
+    const std::uint32_t ev2_va = fx.scratch + 0x404U;
+    ctx = fx.MakeCtx({ev1_va, 0U, 0U, 0U});
+    NtCreateEvent(fx.ks, ctx);
+    const auto ev1_h = fx.mem.Read<std::uint32_t>(ev1_va);
+    ctx = fx.MakeCtx({ev2_va, 0U, 0U, 0U});
+    NtCreateEvent(fx.ks, ctx);
+    const auto ev2_h = fx.mem.Read<std::uint32_t>(ev2_va);
+
+    const std::uint32_t iosb1_va = fx.scratch + 0x410U;
+    const std::uint32_t iosb2_va = fx.scratch + 0x420U;
+    const std::uint32_t buf1_va = fx.scratch + 0x500U;
+    const std::uint32_t buf2_va = fx.scratch + 0x600U;
+    const std::uint32_t off1_va = fx.scratch + 0x430U;
+    const std::uint32_t off2_va = fx.scratch + 0x438U;
+    fx.mem.Write<std::uint64_t>(off1_va, k_big_off);
+    fx.mem.Write<std::uint64_t>(off2_va, k_big_off + 64U);
+
+    ctx = fx.MakeCtx({async_h, ev1_h, 0U, 0U, iosb1_va, buf1_va, 64U, off1_va});
+    NtReadFile(fx.ks, ctx);
+    CHECK((static_cast<std::uint32_t>(ctx.r[3]) == x_status_pending ||
+           static_cast<std::uint32_t>(ctx.r[3]) == x_status_success));
+
+    ctx = fx.MakeCtx({async_h, ev2_h, 0U, 0U, iosb2_va, buf2_va, 64U, off2_va});
+    NtReadFile(fx.ks, ctx);
+    CHECK((static_cast<std::uint32_t>(ctx.r[3]) == x_status_pending ||
+           static_cast<std::uint32_t>(ctx.r[3]) == x_status_success));
+
+    ctx = fx.MakeCtx({ev1_h, 0U, 0U, 0U});
+    NtWaitForSingleObjectEx(fx.ks, ctx);
+    CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+    ctx = fx.MakeCtx({ev2_h, 0U, 0U, 0U});
+    NtWaitForSingleObjectEx(fx.ks, ctx);
+    CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+
+    CHECK(fx.mem.Read<std::uint32_t>(iosb1_va) == x_status_success);
+    CHECK(fx.mem.Read<std::uint32_t>(iosb1_va + 4U) == 64U);
+    CHECK(fx.mem.Read<std::uint32_t>(iosb2_va) == x_status_success);
+    CHECK(fx.mem.Read<std::uint32_t>(iosb2_va + 4U) == 64U);
+
+    std::string got1(64U, '\0');
+    std::string got2(64U, '\0');
+    fx.mem.CopyFromGuest(got1.data(), buf1_va, 64U);
+    fx.mem.CopyFromGuest(got2.data(), buf2_va, 64U);
+    CHECK(got1 == chunk_a);
+    CHECK(got2 == chunk_b);
+
+    ctx = fx.MakeCtx({ev1_h});
+    NtClose(fx.ks, ctx);
+    ctx = fx.MakeCtx({ev2_h});
+    NtClose(fx.ks, ctx);
+    ctx = fx.MakeCtx({async_h});
+    NtClose(fx.ks, ctx);
+  }
+
+  std::filesystem::remove_all(tmp_root, ec);
+}
+
+TEST_CASE(
+    "Sprint 8 Track C: S7-KRN-03/04/05 (streaming XeCrypt, PE TLS callbacks + "
+    "XexLoadImageFromMemory/Unload, FILE_SEGMENT_ELEMENT, XeCryptBnQwBeSigVerify/"
+    "ModExp/RotSumSha)",
+    "[kernel][xboxkrnl][sprint8][audit]") {
+  // 1. `[S7-KRN-03]`: >64 KiB streaming XeCryptSha, XeCryptHmacSha, XeCryptRc4, XeCryptAesCbc +
+  //    guest RO/unmapped guards + cqw <= 64 cap.
+  {
+    XboxkrnlFixture fx;
+    constexpr std::uint32_t k_big_size = 160U * 1024U;  // > 2.5x 64 KiB chunk size!
+    const std::uint32_t src_va =
+        fx.mem.AllocateVirtual(k_big_size, 0x1000U, xello::memory::PageAccess::kReadWrite);
+    const std::uint32_t dst_va =
+        fx.mem.AllocateVirtual(k_big_size, 0x1000U, xello::memory::PageAccess::kReadWrite);
+    const std::uint32_t ro_va =
+        fx.mem.AllocateVirtual(0x1000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
+    REQUIRE(src_va != 0U);
+    REQUIRE(dst_va != 0U);
+    REQUIRE(ro_va != 0U);
+
+    std::vector<std::uint8_t> plain(k_big_size);
+    for (std::size_t i = 0U; i < plain.size(); ++i) {
+      plain[i] = static_cast<std::uint8_t>((i * 73U + 19U) & 0xFFU);
+    }
+    fx.mem.CopyToGuest(src_va, plain.data(), plain.size());
+    fx.mem.FillGuest(ro_va, 0xCC, 0x1000U);
+    REQUIRE(fx.mem.Protect(ro_va, 0x1000U, xello::memory::PageAccess::kReadOnly));
+
+    // Streaming 160 KiB XeCryptSha matches incremental XeCryptShaInit/Update/Final bit-for-bit.
+    const std::uint32_t sha_state_va = fx.scratch + 0x100U;
+    const std::uint32_t out_oneshot_va = fx.scratch + 0x200U;
+    const std::uint32_t out_inc_va = fx.scratch + 0x240U;
+    auto ctx = fx.MakeCtx({src_va, k_big_size, 0U, 0U, 0U, 0U, out_oneshot_va, 20U});
+    XeCryptSha(fx.ks, ctx);
+    ctx = fx.MakeCtx({sha_state_va});
+    XeCryptShaInit(fx.ks, ctx);
+    ctx = fx.MakeCtx({sha_state_va, src_va, k_big_size});
+    XeCryptShaUpdate(fx.ks, ctx);
+    ctx = fx.MakeCtx({sha_state_va, out_inc_va, 20U});
+    XeCryptShaFinal(fx.ks, ctx);
+    std::array<std::uint8_t, 20> d1{};
+    std::array<std::uint8_t, 20> d2{};
+    fx.mem.CopyFromGuest(d1.data(), out_oneshot_va, 20U);
+    fx.mem.CopyFromGuest(d2.data(), out_inc_va, 20U);
+    CHECK(d1 == d2);
+
+    // Streaming 160 KiB XeCryptHmacSha with 80-byte key (> 64 B SHA-1 block).
+    const std::uint32_t key80_va = fx.scratch + 0x280U;
+    std::array<std::uint8_t, 80> key80{};
+    for (std::size_t i = 0U; i < key80.size(); ++i) {
+      key80[i] = static_cast<std::uint8_t>(0xA0U + i);
+    }
+    fx.mem.CopyToGuest(key80_va, key80.data(), key80.size());
+    const std::uint32_t hmac1_va = fx.scratch + 0x300U;
+    const std::uint32_t hmac2_va = fx.scratch + 0x340U;
+    ctx = fx.MakeCtx({key80_va, 80U, src_va, k_big_size, 0U, 0U, 0U, 0U, hmac1_va, 20U});
+    XeCryptHmacSha(fx.ks, ctx);
+    // Splitting across inp1 + inp2 must produce the identical HMAC!
+    ctx = fx.MakeCtx({key80_va, 80U, src_va, 70000U, src_va + 70000U, k_big_size - 70000U, 0U, 0U,
+                      hmac2_va, 20U});
+    XeCryptHmacSha(fx.ks, ctx);
+    fx.mem.CopyFromGuest(d1.data(), hmac1_va, 20U);
+    fx.mem.CopyFromGuest(d2.data(), hmac2_va, 20U);
+    CHECK(d1 == d2);
+
+    // Streaming 160 KiB XeCryptRc4 round-trip.
+    fx.mem.CopyToGuest(dst_va, plain.data(), plain.size());
+    ctx = fx.MakeCtx({key80_va, 16U, dst_va, k_big_size});
+    XeCryptRc4(fx.ks, ctx);
+    CHECK(fx.mem.Read<std::uint8_t>(dst_va) != plain[0]);
+    ctx = fx.MakeCtx({key80_va, 16U, dst_va, k_big_size});
+    XeCryptRc4(fx.ks, ctx);
+    std::vector<std::uint8_t> roundtrip(k_big_size);
+    fx.mem.CopyFromGuest(roundtrip.data(), dst_va, k_big_size);
+    CHECK(roundtrip == plain);
+
+    // Streaming 160 KiB XeCryptAesCbc encrypt + decrypt round-trip (IV chaining across chunks).
+    const std::uint32_t aes_state_va = fx.scratch + 0x400U;
+    const std::uint32_t iv_va = fx.scratch + 0x520U;
+    ctx = fx.MakeCtx({aes_state_va, key80_va});
+    XeCryptAesKey(fx.ks, ctx);
+    std::array<std::uint8_t, 16> iv_init = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    fx.mem.CopyToGuest(iv_va, iv_init.data(), iv_init.size());
+    ctx = fx.MakeCtx({aes_state_va, src_va, k_big_size, dst_va, iv_va, 1U});
+    XeCryptAesCbc(fx.ks, ctx);
+    CHECK(fx.mem.Read<std::uint8_t>(dst_va) != plain[0]);
+    fx.mem.CopyToGuest(iv_va, iv_init.data(), iv_init.size());
+    ctx = fx.MakeCtx({aes_state_va, dst_va, k_big_size, dst_va, iv_va, 0U});
+    XeCryptAesCbc(fx.ks, ctx);
+    fx.mem.CopyFromGuest(roundtrip.data(), dst_va, k_big_size);
+    CHECK(roundtrip == plain);
+
+    // RO destination and unmapped pointers are rejected cleanly without crashing or mutating RO.
+    ctx = fx.MakeCtx({src_va, 64U, 0U, 0U, 0U, 0U, ro_va, 20U});
+    XeCryptSha(fx.ks, ctx);
+    ctx = fx.MakeCtx({key80_va, 16U, ro_va, 64U});
+    XeCryptRc4(fx.ks, ctx);
+    ctx = fx.MakeCtx({aes_state_va, src_va, 64U, ro_va, iv_va, 1U});
+    XeCryptAesCbc(fx.ks, ctx);
+    ctx = fx.MakeCtx({ro_va, 64U});
+    XeCryptRandom(fx.ks, ctx);
+    CHECK(fx.mem.Read<std::uint8_t>(ro_va) == 0xCCU);
+
+    // cqw > 64 rejected cleanly in XeCryptBnQw_SwapDwQwLeBe and XeCryptBnQwNeModExp.
+    fx.mem.Write<std::uint64_t>(dst_va, 0x0102030405060708ULL);
+    ctx = fx.MakeCtx({dst_va, dst_va, 65U});
+    XeCryptBnQw_SwapDwQwLeBe(fx.ks, ctx);
+    CHECK(fx.mem.Read<std::uint64_t>(dst_va) == 0x0102030405060708ULL);
+    ctx = fx.MakeCtx({dst_va, src_va, src_va, src_va, 65U});
+    XeCryptBnQwNeModExp(fx.ks, ctx);
+    CHECK(ctx.r[3] == 0ULL);
+
+    REQUIRE(fx.mem.Deallocate(ro_va));
+    REQUIRE(fx.mem.Deallocate(dst_va));
+    REQUIRE(fx.mem.Deallocate(src_va));
+  }
+
+  // 2. `[S7-KRN-05]`: Export seeds, RFC 8017 >= 8-byte PS floor, XeCryptBnQwNeModExp,
+  //    2048-bit XeCryptBnQwBeSigVerify, XeCryptRotSumSha, and FILE_SEGMENT_ELEMENT fix!
+  {
+    XboxkrnlFixture fx;
+
+    // Verify all seeded metadata ordinals on xboxkrnl.exe & xam.xex.
+    ExportResolver resolver;
+    resolver.RegisterDefaultPhase1Metadata();
+    for (const std::uint16_t ord :
+         {std::uint16_t{0x0162U}, std::uint16_t{0x0163U}, std::uint16_t{0x0169U},
+          std::uint16_t{0x016BU}, std::uint16_t{0x016DU}, std::uint16_t{0x0170U},
+          std::uint16_t{0x018EU}, std::uint16_t{0x019AU}}) {
+      CHECK(resolver.FindExport("xboxkrnl.exe", ord) != nullptr);
+    }
+    for (const std::uint16_t ord : {std::uint16_t{0x0010U}, std::uint16_t{0x0011U},
+                                    std::uint16_t{0x0015U}, std::uint16_t{0x0019U}}) {
+      CHECK(resolver.FindExport("xam.xex", ord) != nullptr);
+    }
+
+    // RFC 8017 >= 8-byte 0xFF PS floor: type 0 needs 35+11=46 B; 40 B must fail!
+    const std::uint32_t hash_va = fx.scratch + 0x100U;
+    const std::uint32_t fmt_va = fx.scratch + 0x140U;
+    const std::array<std::uint8_t, 20> test_hash = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+                                                    0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE,
+                                                    0xFF, 0x10, 0x20, 0x30, 0x40, 0x50};
+    fx.mem.CopyToGuest(hash_va, test_hash.data(), test_hash.size());
+    fx.mem.FillGuest(fmt_va, 0xAA, 64U);
+    auto ctx = fx.MakeCtx({hash_va, 0U, fmt_va, 40U});  // 40 < 15 + 20 + 11 = 46 -> rejected!
+    XeCryptBnDwLePkcs1Format(fx.ks, ctx);
+    CHECK(fx.mem.Read<std::uint8_t>(fmt_va) == 0xAAU);
+    ctx = fx.MakeCtx({hash_va, 2U, fmt_va, 30U});  // 30 < 0 + 20 + 11 = 31 -> rejected!
+    XeCryptBnDwLePkcs1Format(fx.ks, ctx);
+    CHECK(fx.mem.Read<std::uint8_t>(fmt_va) == 0xAAU);
+    ctx = fx.MakeCtx({hash_va, 2U, fmt_va, 31U});  // Exact minimum 31 B succeeds!
+    XeCryptBnDwLePkcs1Format(fx.ks, ctx);
+    ctx = fx.MakeCtx({hash_va, fmt_va, 31U});
+    XeCryptBnDwLePkcs1Verify(fx.ks, ctx);
+    CHECK(ctx.r[3] == 1ULL);
+
+    // XeCryptBnQwNeModExp basic vector (including base >= modulus reduction):
+    // 17^13 mod 11 == 6^13 mod 11 == 6^3 mod 11 == 216 mod 11 == 7.
+    const std::uint32_t b_va = fx.scratch + 0x200U;
+    const std::uint32_t e_va = fx.scratch + 0x220U;
+    const std::uint32_t m_va = fx.scratch + 0x240U;
+    const std::uint32_t r_va = fx.scratch + 0x260U;
+    fx.mem.Write<std::uint64_t>(b_va, 17ULL);
+    fx.mem.Write<std::uint64_t>(e_va, 13ULL);
+    fx.mem.Write<std::uint64_t>(m_va, 11ULL);
+    ctx = fx.MakeCtx({r_va, b_va, e_va, m_va, 1U});
+    XeCryptBnQwNeModExp(fx.ks, ctx);
+    REQUIRE(ctx.r[3] == 1ULL);
+    CHECK(fx.mem.Read<std::uint64_t>(r_va) == 7ULL);
+
+    // Full 2048-bit (cqw=32) synthetic test RSA keypair (N, e=3, d) exercising BOTH
+    // XeCryptBnQwNeModExp (signing) and XeCryptBnQwBeSigVerify (verifying + tamper rejection).
+    constexpr std::array<std::uint64_t, 32> k_rsa2048_n = {
+        0x2D71453534BB658BULL, 0x18F349E9B0066B27ULL, 0x8D43FC809C70ABB0ULL, 0xD1F717912E09C53AULL,
+        0x741BDF63E5D9B33EULL, 0xDE68EB6CAE4EA093ULL, 0x09E9C4B3BB57B0FDULL, 0x5823F9A954BBB6A7ULL,
+        0xCB0B7396404F0B2EULL, 0x10096F9DDCB66457ULL, 0x1D84690B7823C773ULL, 0x2EE0441C60F60749ULL,
+        0x180C9974392C5BE4ULL, 0x8AFBA7DC37A8C522ULL, 0x488EAEAFB64B4755ULL, 0xD021D79592E26D1CULL,
+        0x270CF9053309D273ULL, 0x090B1ECCE13B197DULL, 0x3EC82D6F42157E0BULL, 0xB5504648A43DC4BCULL,
+        0xDB30DC6FC7A82585ULL, 0xE8B582C992C33D0FULL, 0x6E689EA815A60AD9ULL, 0x8E32264982513285ULL,
+        0xF446DC7FFF22B766ULL, 0xC5A1B66BD9DFB433ULL, 0x679F068C0DA79F52ULL, 0x884CF1B2E8E5CBADULL,
+        0xC36CD6D28FB999D3ULL, 0xB8308C4DBD37DF8CULL, 0xC485E621E4D048C5ULL, 0xD7031062EB7B188AULL};
+    constexpr std::array<std::uint64_t, 32> k_rsa2048_priv_d = {
+        0x927AA76B2586270BULL, 0xEDC971CCE6026373ULL, 0xCC5392B1B8BC8F67ULL, 0xF0807109C48BA3FAULL,
+        0xDDFCEAF53C35FE14ULL, 0xE81CC368878E593CULL, 0x4AF2082F4BEFEA06ULL, 0x599B37E3E552C0F6ULL,
+        0xB26221E4A7B0B99EULL, 0xF021FF7B15EC17C5ULL, 0xB46CA81E04C31A00ULL, 0x711720ED4BCAB125ULL,
+        0xEE60132B9ECABA13ULL, 0x304B7264BF1E3366ULL, 0x43102888863C59B9ULL, 0xFC85CDA3A4FF02D0ULL,
+        0xC4B350AE22068C4BULL, 0x60769DDEB7CBBA8ULL,  0x29DAC8F4D6B8FEB2ULL, 0xCE3584306D7E8328ULL,
+        0x3CCB3D9FDA701903ULL, 0x45CE57310C8228B5ULL, 0xF445BF1AB9195C91ULL, 0x5ECC198656E0CC58ULL,
+        0x4D8492FFFF6C7A44ULL, 0x83C12447E69522CDULL, 0x9A6A045D5E6FBF8CULL, 0x588A121F0993273ULL,
+        0x2CF339E1B526668DULL, 0x2575B2DE7E253FB3ULL, 0x8303EEC1433585D9ULL, 0x8F576041F252105CULL};
+
+    const std::uint32_t salt_va = fx.scratch + 0x300U;
+    const std::uint32_t rsa2048_va = fx.scratch + 0x400U;
+    const std::uint32_t priv_d_va = fx.scratch + 0x600U;
+    const std::uint32_t msg_be_va = fx.scratch + 0x800U;
+    const std::uint32_t msg_qw_va = fx.scratch + 0xA00U;
+    const std::uint32_t sig_qw_va = fx.scratch + 0xC00U;
+    const std::uint32_t sig_be_va = fx.scratch + 0xE00U;
+    const std::uint32_t sha_in_va = fx.scratch + 0x1000U;
+
+    const std::array<std::uint8_t, 10> test_salt = {'X', 'E', 'L', 'L', 'O',
+                                                    'S', 'I', 'G', '0', '1'};
+    fx.mem.CopyToGuest(salt_va, test_salt.data(), test_salt.size());
+    fx.mem.Write<std::uint32_t>(rsa2048_va + 0U, 32U);
+    fx.mem.Write<std::uint32_t>(rsa2048_va + 4U, 3U);
+    fx.mem.Write<std::uint64_t>(rsa2048_va + 8U, 0ULL);
+    for (std::uint32_t i = 0U; i < 32U; ++i) {
+      fx.mem.Write<std::uint64_t>(rsa2048_va + 16U + (i * 8U), k_rsa2048_n[i]);
+      fx.mem.Write<std::uint64_t>(priv_d_va + (i * 8U), k_rsa2048_priv_d[i]);
+    }
+
+    // Build plaintext XECRYPT_SIG block in guest RAM, RC4-mask [0..0xEA], clear top bit, sign!
+    fx.mem.ZeroGuest(msg_be_va, 256U);
+    fx.mem.Write<std::uint8_t>(msg_be_va + 0xE0U, 0x01U);
+    fx.mem.CopyToGuest(msg_be_va + 0xE1U, test_salt.data(), test_salt.size());
+    fx.mem.ZeroGuest(sha_in_va, 8U);
+    fx.mem.CopyToGuest(sha_in_va + 8U, test_hash.data(), 20U);
+    fx.mem.CopyToGuest(sha_in_va + 28U, test_salt.data(), 10U);
+    ctx = fx.MakeCtx({sha_in_va, 38U, 0U, 0U, 0U, 0U, msg_be_va + 0xEBU, 20U});
+    XeCryptSha(fx.ks, ctx);
+    fx.mem.Write<std::uint8_t>(msg_be_va + 0xFFU, 0xBCU);
+    ctx = fx.MakeCtx({msg_be_va + 0xEBU, 20U, msg_be_va, 0xEBU});
+    XeCryptRc4(fx.ks, ctx);
+    fx.mem.Write<std::uint8_t>(msg_be_va, fx.mem.Read<std::uint8_t>(msg_be_va) & 0x7FU);
+
+    for (std::uint32_t i = 0U; i < 32U; ++i) {
+      fx.mem.Write<std::uint64_t>(msg_qw_va + ((31U - i) * 8U),
+                                  fx.mem.Read<std::uint64_t>(msg_be_va + (i * 8U)));
+    }
+    ctx = fx.MakeCtx({sig_qw_va, msg_qw_va, priv_d_va, rsa2048_va + 16U, 32U});
+    XeCryptBnQwNeModExp(fx.ks, ctx);
+    REQUIRE(ctx.r[3] == 1ULL);
+    for (std::uint32_t i = 0U; i < 32U; ++i) {
+      fx.mem.Write<std::uint64_t>(sig_be_va + (i * 8U),
+                                  fx.mem.Read<std::uint64_t>(sig_qw_va + ((31U - i) * 8U)));
+    }
+
+    ctx = fx.MakeCtx({sig_be_va, hash_va, salt_va, rsa2048_va});
+    XeCryptBnQwBeSigVerify(fx.ks, ctx);
+    CHECK(ctx.r[3] == 1ULL);
+
+    // Tampering a single bit in salt or signature must cleanly fail verification!
+    fx.mem.Write<std::uint8_t>(salt_va, fx.mem.Read<std::uint8_t>(salt_va) ^ 0x01U);
+    ctx = fx.MakeCtx({sig_be_va, hash_va, salt_va, rsa2048_va});
+    XeCryptBnQwBeSigVerify(fx.ks, ctx);
+    CHECK(ctx.r[3] == 0ULL);
+
+    // XeCryptRotSumSha deterministic consistency across identical splits & non-zero digest.
+    const std::uint32_t rot_in_va = fx.scratch + 0x1200U;
+    const std::uint32_t rot_out1_va = fx.scratch + 0x1400U;
+    const std::uint32_t rot_out2_va = fx.scratch + 0x1420U;
+    for (std::uint32_t i = 0U; i < 64U; ++i) {
+      fx.mem.Write<std::uint8_t>(rot_in_va + i, static_cast<std::uint8_t>(i * 5U + 3U));
+    }
+    ctx = fx.MakeCtx({rot_in_va, 64U, 0U, 0U, rot_out1_va, 20U});
+    XeCryptRotSumSha(fx.ks, ctx);
+    ctx = fx.MakeCtx({rot_in_va, 32U, rot_in_va + 32U, 32U, rot_out2_va, 20U});
+    XeCryptRotSumSha(fx.ks, ctx);
+    std::array<std::uint8_t, 20> r1{};
+    std::array<std::uint8_t, 20> r2{};
+    fx.mem.CopyFromGuest(r1.data(), rot_out1_va, 20U);
+    fx.mem.CopyFromGuest(r2.data(), rot_out2_va, 20U);
+    CHECK(r1 == r2);
+    CHECK(std::ranges::any_of(r1, [](std::uint8_t v) { return v != 0U; }));
+
+    // NtReadFileScatter & NtWriteFileGather: null/sub-page FILE_SEGMENT_ELEMENT[0] terminates
+    // cleanly WITHOUT falling back to +4U!
+    const std::filesystem::path tmp_dir =
+        std::filesystem::temp_directory_path() / "xello_s8_scatter_seg_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+    auto dev = std::make_unique<xello::vfs::HostPathDevice>("\\Device\\S8Seg", tmp_dir);
+    REQUIRE(dev->Mount() == xello::vfs::VfsStatus::kSuccess);
+    fx.vfs.MountDevice(std::move(dev));
+    fx.vfs.RegisterSymbolicLink("s8seg:", "\\Device\\S8Seg");
+
+    const std::uint32_t path_va = fx.scratch + 0x1500U;
+    const std::uint32_t ansi_va = fx.scratch + 0x1580U;
+    const std::uint32_t attr_va = fx.scratch + 0x1590U;
+    const std::uint32_t fh_va = fx.scratch + 0x15B0U;
+    const std::uint32_t iosb_va = fx.scratch + 0x15C0U;
+    const std::uint32_t off_va = fx.scratch + 0x15D0U;
+    const std::uint32_t seg_va = fx.scratch + 0x1600U;
+    (void)WriteGuestString(fx.mem, path_va, R"(s8seg:\scatter.bin)", 64U);
+    fx.mem.Write<std::uint16_t>(ansi_va + 0U, 18U);
+    fx.mem.Write<std::uint16_t>(ansi_va + 2U, 19U);
+    fx.mem.Write<std::uint32_t>(ansi_va + 4U, path_va);
+    fx.mem.ZeroGuest(attr_va, sizeof(GuestObjectAttributes));
+    fx.mem.Write<std::uint32_t>(attr_va + 4U, ansi_va);
+    ctx = fx.MakeCtx({fh_va, x_generic_read | x_generic_write, attr_va, iosb_va, 0U, 0U, 0U,
+                      x_file_overwrite_if, x_file_synchronous_io_nonalert});
+    NtCreateFile(fx.ks, ctx);
+    REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+    const std::uint32_t fh = fx.mem.Read<std::uint32_t>(fh_va);
+
+    const std::uint32_t p0 =
+        fx.mem.AllocateVirtual(0x2000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
+    REQUIRE(p0 != 0U);
+    const std::uint32_t p1 = p0 + 0x1000U;
+    fx.mem.FillGuest(p0, 0x41, 0x1000U);
+    fx.mem.FillGuest(p1, 0x42, 0x1000U);
+
+    // Segment 0 = p0, Segment 1 = {high=0x00000000, low=p1} -> MUST stop after 0x1000 bytes!
+    fx.mem.Write<std::uint32_t>(seg_va + 0U, p0);
+    fx.mem.Write<std::uint32_t>(seg_va + 4U, 0U);
+    fx.mem.Write<std::uint32_t>(seg_va + 8U, 0U);
+    fx.mem.Write<std::uint32_t>(seg_va + 12U, p1);
+    fx.mem.Write<std::uint64_t>(off_va, 0ULL);
+    ctx = fx.MakeCtx({fh, 0U, 0U, 0U, iosb_va, seg_va, 0x2000U, off_va});
+    NtWriteFileGather(fx.ks, ctx);
+    REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+    CHECK(fx.mem.Read<std::uint32_t>(iosb_va + 4U) == 0x1000U);
+
+    // Sub-page segment entry {high=0x00000ABC, low=p1} also terminates NtReadFileScatter cleanly
+    // without touching p1!
+    fx.mem.FillGuest(p0, 0x00, 0x1000U);
+    fx.mem.FillGuest(p1, 0x99, 0x1000U);
+    fx.mem.Write<std::uint32_t>(seg_va + 8U, 0x00000ABCU);
+    fx.mem.Write<std::uint32_t>(seg_va + 12U, p1);
+    fx.mem.Write<std::uint64_t>(off_va, 0ULL);
+    ctx = fx.MakeCtx({fh, 0U, 0U, 0U, iosb_va, seg_va, 0x2000U, off_va});
+    NtReadFileScatter(fx.ks, ctx);
+    REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+    CHECK(fx.mem.Read<std::uint32_t>(iosb_va + 4U) == 0x1000U);
+    CHECK(fx.mem.Read<std::uint8_t>(p0) == 0x41U);
+    CHECK(fx.mem.Read<std::uint8_t>(p1) == 0x99U);
+
+    ctx = fx.MakeCtx({fh});
+    NtClose(fx.ks, ctx);
+    REQUIRE(fx.mem.Deallocate(p0));
+    std::filesystem::remove_all(tmp_dir, ec);
+  }
+
+  // 3. `[S7-KRN-04]`: XexLoadImageFromMemory (0x019A) + PE DataDirectory[9] TLS callbacks +
+  //    DllMain attach order (TLS1 -> TLS2 -> DllMain) and XexUnloadImage detach order
+  //    (DllMain -> TLS2 -> TLS1)!
+  {
+    using xello::base::StoreBigEndian;
+    using xello::base::StoreLittleEndian;
+
+    XboxkrnlFixture fx(/*init_backend=*/true);
+    const std::uint32_t log_va = fx.scratch + 0x100U;
+    fx.mem.ZeroGuest(log_va, 0x100U);
+
+    constexpr std::uint32_t dll_base = 0x82700000U;
+    auto dll_bytes = BuildMinimalTestXex2(dll_base, 0x4D530910U, /*with_export=*/true);
+    auto* raw = reinterpret_cast<std::uint8_t*>(dll_bytes.data());
+    const auto pe_off = xello::base::LoadBigEndian<std::uint32_t>(dll_bytes.data() + 8U);
+
+    // Wire PE DataDirectory[9] -> RVA 0x2100 with AddressOfCallBacks -> dll_base + 0x2140.
+    constexpr std::uint32_t opt_off = 0x80U + 24U;
+    StoreLittleEndian<std::uint32_t>(raw + pe_off + opt_off + 96U + (9U * 8U) + 0U, 0x2100U);
+    StoreLittleEndian<std::uint32_t>(raw + pe_off + opt_off + 96U + (9U * 8U) + 4U, 24U);
+    StoreBigEndian<std::uint32_t>(raw + pe_off + 0x2100U + 0x0CU, dll_base + 0x2140U);
+    StoreBigEndian<std::uint32_t>(raw + pe_off + 0x2140U + 0U, dll_base + 0x1100U);  // TLS cb 1
+    StoreBigEndian<std::uint32_t>(raw + pe_off + 0x2140U + 4U, dll_base + 0x1200U);  // TLS cb 2
+    StoreBigEndian<std::uint32_t>(raw + pe_off + 0x2140U + 8U, 0U);                  // Terminator
+
+    // Helper emitting PPC64 logger stub appending `(tag | (reason & 0xF))` into log_va[4 + 4*cnt]:
+    //   r8 = log_va; r9 = lwz 0(r8); r10 = r9 * 4 + 4; r11 = tag | r4;
+    //   stwx r11, r8, r10; addi r9, r9, 1; stw r9, 0(r8); li r3, 1; blr
+    const auto emit_logger = [&](std::uint32_t pe_rva, std::uint16_t tag) {
+      const auto ppc_slwi = [](std::uint32_t ra, std::uint32_t rs, std::uint32_t sh) {
+        return (21U << 26U) | (rs << 21U) | (ra << 16U) | (sh << 11U) | (0U << 6U) |
+               ((31U - sh) << 1U);
+      };
+      const auto ppc_stwx = [](std::uint32_t rs, std::uint32_t ra, std::uint32_t rb) {
+        return (31U << 26U) | (rs << 21U) | (ra << 16U) | (rb << 11U) | (151U << 1U);
+      };
+      const std::array<std::uint32_t, 11> stub = {
+          PpcAddis(8U, 0U, static_cast<std::int16_t>(log_va >> 16U)),
+          PpcOri(8U, 8U, static_cast<std::uint16_t>(log_va & 0xFFFFU)),
+          PpcLwz(9U, 8U, 0),
+          ppc_slwi(10U, 9U, 2U),
+          PpcAddi(10U, 10U, 4),
+          PpcOri(11U, 4U, tag),
+          ppc_stwx(11U, 8U, 10U),
+          PpcAddi(9U, 9U, 1),
+          PpcStw(9U, 8U, 0),
+          PpcAddi(3U, 0U, 1),
+          ppc_blr,
+      };
+      for (std::size_t i = 0U; i < stub.size(); ++i) {
+        StoreBigEndian<std::uint32_t>(raw + pe_off + pe_rva + (i * 4U), stub[i]);
+      }
+    };
+    emit_logger(0x1000U, 0x30U);  // DllMain
+    emit_logger(0x1100U, 0x10U);  // TLS callback 1
+    emit_logger(0x1200U, 0x20U);  // TLS callback 2
+
+    const std::uint32_t xex_buf_va =
+        fx.mem.AllocateVirtual(static_cast<std::uint32_t>(dll_bytes.size()), 0x1000U,
+                               xello::memory::PageAccess::kReadWrite);
+    REQUIRE(xex_buf_va != 0U);
+    fx.mem.CopyToGuest(xex_buf_va, dll_bytes.data(), dll_bytes.size());
+    const std::uint32_t name_va = fx.scratch + 0x200U;
+    const std::uint32_t handle_va = fx.scratch + 0x240U;
+    (void)WriteGuestString(fx.mem, name_va, "mem_tls_dll.xex", 32U);
+
+    auto thr = MakeObject<XHostThread>(&fx.ks, "s7-krn-04-memload", [&](XHostThread& /*self*/) {
+      auto ctx = fx.MakeCtx(
+          {xex_buf_va, static_cast<std::uint32_t>(dll_bytes.size()), name_va, 0x8U, 0U, handle_va});
+      XexLoadImageFromMemory(fx.ks, ctx);
+      REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+      const std::uint32_t h = fx.mem.Read<std::uint32_t>(handle_va);
+      REQUIRE(h != 0U);
+
+      ctx = fx.MakeCtx({h});
+      XexUnloadImage(fx.ks, ctx);
+      CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+      return 0U;
+    });
+    REQUIRE(thr->Create(/*register_in_kernel=*/true));
+    thr->Join();
+
+    REQUIRE(fx.mem.Read<std::uint32_t>(log_va + 0U) == 6U);
+    // Attach order: TLS1 (0x11) -> TLS2 (0x21) -> DllMain (0x31).
+    CHECK(fx.mem.Read<std::uint32_t>(log_va + 4U) == 0x11U);
+    CHECK(fx.mem.Read<std::uint32_t>(log_va + 8U) == 0x21U);
+    CHECK(fx.mem.Read<std::uint32_t>(log_va + 12U) == 0x31U);
+    // Detach order: DllMain (0x30) -> TLS2 (0x20) -> TLS1 (0x10).
+    CHECK(fx.mem.Read<std::uint32_t>(log_va + 16U) == 0x30U);
+    CHECK(fx.mem.Read<std::uint32_t>(log_va + 20U) == 0x20U);
+    CHECK(fx.mem.Read<std::uint32_t>(log_va + 24U) == 0x10U);
+    REQUIRE(fx.mem.Deallocate(xex_buf_va));
   }
 }

@@ -177,12 +177,22 @@ validate_static_packaging_inputs() {
     exit 1
   fi
   if [[ ! -s "${LIBMSPACK_LICENSE}" ]]; then
-    echo "[package_dmg] Error: Missing verbatim LGPL-2.1 license ${LIBMSPACK_LICENSE}" >&2
-    exit 1
+    if [[ "${MODE}" == "dry-run" ]]; then
+      echo "[package_dmg] [DRY-RUN] Missing submodule checkout for ${LIBMSPACK_LICENSE} (run 'git submodule update --init --recursive')."
+    else
+      echo "[package_dmg] Error: Missing verbatim LGPL-2.1 license ${LIBMSPACK_LICENSE}" >&2
+      echo "[package_dmg] Hint: Run 'git submodule update --init --recursive' to populate third_party/ submodules." >&2
+      exit 1
+    fi
   fi
   if [[ ! -s "${FFMPEG_LICENSE}" ]]; then
-    echo "[package_dmg] Error: Missing verbatim LGPL-2.1 license ${FFMPEG_LICENSE}" >&2
-    exit 1
+    if [[ "${MODE}" == "dry-run" ]]; then
+      echo "[package_dmg] [DRY-RUN] Missing submodule checkout for ${FFMPEG_LICENSE} (run 'git submodule update --init --recursive')."
+    else
+      echo "[package_dmg] Error: Missing verbatim LGPL-2.1 license ${FFMPEG_LICENSE}" >&2
+      echo "[package_dmg] Hint: Run 'git submodule update --init --recursive' to populate third_party/ submodules." >&2
+      exit 1
+    fi
   fi
   if [[ ! -f "${REPO_ROOT}/app/Xello.entitlements" ]]; then
     echo "[package_dmg] Error: Missing app/Xello.entitlements" >&2

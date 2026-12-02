@@ -22,6 +22,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <vector>
 
 namespace xello::cpu::aot {
 
@@ -29,6 +30,7 @@ namespace xello::cpu::aot {
 //   - cpu.aot_enabled (bool, default true)
 //   - cpu.aot_hot_threshold (uint64, default 64)
 //   - cpu.aot_cache_dir (string, default "" -> ~/Library/Caches/com.xello.emulator/aot)
+//   - cpu.aot_worker_threads (uint64, default 2)
 void RegisterAotCVars();
 
 struct AotCacheConfig {
@@ -36,6 +38,7 @@ struct AotCacheConfig {
   bool enable_background_worker = true;
   bool auto_save_on_shutdown = true;
   std::uint64_t hot_threshold = default_aot_hot_threshold;
+  std::uint32_t worker_thread_count = 2U;
   std::filesystem::path cache_dir;  // Empty -> DefaultCacheDirectory().
   int zstd_compression_level = aot_default_zstd_level;
   AotCompileOptions compile_options{};
@@ -77,6 +80,10 @@ class AotCacheManager {
   AotCacheManager& operator=(AotCacheManager&&) = delete;
 
   [[nodiscard]] bool Initialize(a64::A64Backend* backend, const AotCacheConfig& config = {});
+  // Live-safe deactivation during active gameplay (S7-CPU-05.1 / S7-RT-01): stops background
+  // compiler workers, flushes staged functions, and unlinks AOT dispatch slots while retaining
+  // mapped .xlaot MAP_JIT pages until Shutdown() (after all guest threads join).
+  void DeactivateLiveSession();
   void Shutdown();
 
   [[nodiscard]] bool IsInitialized() const noexcept { return initialized_; }
@@ -134,6 +141,8 @@ class AotCacheManager {
 
  private:
   void WorkerLoop();
+  void StopWorkerThreads(bool discard_pending);
+  void InvalidateStagedSummaryDependentsLocked(std::uint32_t callee_addr);
 
   bool initialized_ = false;
   AotCacheConfig config_{};
@@ -147,12 +156,12 @@ class AotCacheManager {
   AotLoader loader_;
 
   // Background QOS_CLASS_UTILITY worker state.
-  std::thread worker_thread_;
+  std::vector<std::thread> worker_threads_;
   mutable std::mutex queue_mutex_;
   std::condition_variable queue_cv_;
   std::condition_variable idle_cv_;
   bool stop_worker_ = false;
-  bool worker_busy_ = false;
+  std::size_t active_workers_ = 0U;
   std::deque<HotFunctionCandidate> compile_queue_;
   std::atomic<qos_class_t> worker_qos_class_{QOS_CLASS_UNSPECIFIED};
 

@@ -61,18 +61,47 @@ struct GuestCodeArenaSlot {
 constinit std::array<GuestCodeArenaSlot, k_max_guest_code_arenas> g_guest_code_arenas{};
 constinit std::mutex g_arena_mutex;
 
-// Fixed-slot async-signal-safe registry of custom MMIO callbacks keyed by A64CodeCache* so
-// standalone A64Emitter unit tests also work seamlessly via CPU-OPT-6 fastmem traps.
+// Fixed-slot registry of custom MMIO callbacks keyed by A64CodeCache* so standalone A64Emitter
+// unit tests also work seamlessly via CPU-OPT-6 fastmem traps.
+// [S7-CPU-03]: Guarded by a constinit pthread_rwlock_t (normal thread context only — NEVER accessed
+// from SignalHandler!) so concurrent readers execute lock-shared with zero torn-slot reads and
+// UnregisterMmioCallbacks() acts as a quiescence barrier before callers destroy `backend`.
 inline constexpr std::size_t k_max_mmio_callback_slots = 16U;
 struct MmioCallbackSlot {
-  std::atomic<const A64CodeCache*> code_cache{nullptr};
-  std::atomic<void*> backend{nullptr};
-  std::atomic<FastmemMmioRead32Fn> read_fn{nullptr};
-  std::atomic<FastmemMmioWrite32Fn> write_fn{nullptr};
-  std::atomic<bool> occupied{false};
+  const A64CodeCache* code_cache = nullptr;
+  void* backend = nullptr;
+  FastmemMmioRead32Fn read_fn = nullptr;
+  FastmemMmioWrite32Fn write_fn = nullptr;
+  bool occupied = false;
 };
 constinit std::array<MmioCallbackSlot, k_max_mmio_callback_slots> g_mmio_callback_slots{};
-constinit std::mutex g_mmio_cb_mutex;
+constinit pthread_rwlock_t g_mmio_cb_rwlock = PTHREAD_RWLOCK_INITIALIZER;
+
+class ScopedRwReadLock final {
+ public:
+  explicit ScopedRwReadLock(pthread_rwlock_t& lock) noexcept : lock_(lock) {
+    ::pthread_rwlock_rdlock(&lock_);
+  }
+  ~ScopedRwReadLock() noexcept { ::pthread_rwlock_unlock(&lock_); }
+  ScopedRwReadLock(const ScopedRwReadLock&) = delete;
+  ScopedRwReadLock& operator=(const ScopedRwReadLock&) = delete;
+
+ private:
+  pthread_rwlock_t& lock_;
+};
+
+class ScopedRwWriteLock final {
+ public:
+  explicit ScopedRwWriteLock(pthread_rwlock_t& lock) noexcept : lock_(lock) {
+    ::pthread_rwlock_wrlock(&lock_);
+  }
+  ~ScopedRwWriteLock() noexcept { ::pthread_rwlock_unlock(&lock_); }
+  ScopedRwWriteLock(const ScopedRwWriteLock&) = delete;
+  ScopedRwWriteLock& operator=(const ScopedRwWriteLock&) = delete;
+
+ private:
+  pthread_rwlock_t& lock_;
+};
 
 constinit std::mutex g_handler_mutex;
 constinit std::atomic<std::uint32_t> g_install_refcount{0U};
@@ -223,25 +252,23 @@ void AdvanceDarwinPc(_STRUCT_ARM_THREAD_STATE64& ss, std::uintptr_t next_pc) noe
   if (state.mmio_read32_fn != nullptr) {
     return state.mmio_read32_fn(state.mmio_backend, guest_addr);
   }
-  const MmioCallbackSlot* fallback_slot = nullptr;
-  for (const MmioCallbackSlot& slot : g_mmio_callback_slots) {
-    if (!slot.occupied.load(std::memory_order_acquire)) {
-      continue;
-    }
-    const A64CodeCache* slot_cache = slot.code_cache.load(std::memory_order_acquire);
-    if (slot_cache == state.code_cache && state.code_cache != nullptr) {
-      if (const FastmemMmioRead32Fn fn = slot.read_fn.load(std::memory_order_acquire);
-          fn != nullptr) {
-        return fn(slot.backend.load(std::memory_order_acquire), guest_addr);
+  {
+    const ScopedRwReadLock lock(g_mmio_cb_rwlock);
+    const MmioCallbackSlot* fallback_slot = nullptr;
+    for (const MmioCallbackSlot& slot : g_mmio_callback_slots) {
+      if (!slot.occupied) {
+        continue;
       }
-    } else if (slot_cache == nullptr && fallback_slot == nullptr) {
-      fallback_slot = &slot;
+      if (slot.code_cache == state.code_cache && state.code_cache != nullptr) {
+        if (slot.read_fn != nullptr) {
+          return slot.read_fn(slot.backend, guest_addr);
+        }
+      } else if (slot.code_cache == nullptr && fallback_slot == nullptr) {
+        fallback_slot = &slot;
+      }
     }
-  }
-  if (fallback_slot != nullptr) {
-    if (const FastmemMmioRead32Fn fn = fallback_slot->read_fn.load(std::memory_order_acquire);
-        fn != nullptr) {
-      return fn(fallback_slot->backend.load(std::memory_order_acquire), guest_addr);
+    if (fallback_slot != nullptr && fallback_slot->read_fn != nullptr) {
+      return fallback_slot->read_fn(fallback_slot->backend, guest_addr);
     }
   }
   std::uint32_t value = 0U;
@@ -257,26 +284,24 @@ void DispatchFastmemMmioWrite32(const ActiveGuestThreadState& state, std::uint32
     state.mmio_write32_fn(state.mmio_backend, guest_addr, host_value);
     return;
   }
-  const MmioCallbackSlot* fallback_slot = nullptr;
-  for (const MmioCallbackSlot& slot : g_mmio_callback_slots) {
-    if (!slot.occupied.load(std::memory_order_acquire)) {
-      continue;
-    }
-    const A64CodeCache* slot_cache = slot.code_cache.load(std::memory_order_acquire);
-    if (slot_cache == state.code_cache && state.code_cache != nullptr) {
-      if (const FastmemMmioWrite32Fn fn = slot.write_fn.load(std::memory_order_acquire);
-          fn != nullptr) {
-        fn(slot.backend.load(std::memory_order_acquire), guest_addr, host_value);
-        return;
+  {
+    const ScopedRwReadLock lock(g_mmio_cb_rwlock);
+    const MmioCallbackSlot* fallback_slot = nullptr;
+    for (const MmioCallbackSlot& slot : g_mmio_callback_slots) {
+      if (!slot.occupied) {
+        continue;
       }
-    } else if (slot_cache == nullptr && fallback_slot == nullptr) {
-      fallback_slot = &slot;
+      if (slot.code_cache == state.code_cache && state.code_cache != nullptr) {
+        if (slot.write_fn != nullptr) {
+          slot.write_fn(slot.backend, guest_addr, host_value);
+          return;
+        }
+      } else if (slot.code_cache == nullptr && fallback_slot == nullptr) {
+        fallback_slot = &slot;
+      }
     }
-  }
-  if (fallback_slot != nullptr) {
-    if (const FastmemMmioWrite32Fn fn = fallback_slot->write_fn.load(std::memory_order_acquire);
-        fn != nullptr) {
-      fn(fallback_slot->backend.load(std::memory_order_acquire), guest_addr, host_value);
+    if (fallback_slot != nullptr && fallback_slot->write_fn != nullptr) {
+      fallback_slot->write_fn(fallback_slot->backend, guest_addr, host_value);
       return;
     }
   }
@@ -331,11 +356,15 @@ void ReadFastmemMmioRawBytes(const ActiveGuestThreadState& state, std::uint32_t 
       std::memcpy(raw_out + pos, &raw_le, 4U);
       pos += 4U;
     } else {
+      // [S7-CPU-03]: Coalesce all bytes falling inside the same aligned 32-bit MMIO register into
+      // ONE DispatchFastmemMmioRead32 so 16-bit / unaligned loads never double-read MMIO FIFOs!
       const std::uint32_t aligned = cur & ~3U;
-      const std::uint32_t byte_idx = cur & 3U;
       const std::uint32_t hv = DispatchFastmemMmioRead32(state, aligned);
-      raw_out[pos] = static_cast<std::uint8_t>((hv >> ((3U - byte_idx) * 8U)) & 0xFFU);
-      ++pos;
+      while (pos < byte_width && (((guest_addr + pos) & ~3U) == aligned)) {
+        const std::uint32_t byte_idx = (guest_addr + pos) & 3U;
+        raw_out[pos] = static_cast<std::uint8_t>((hv >> ((3U - byte_idx) * 8U)) & 0xFFU);
+        ++pos;
+      }
     }
   }
 }
@@ -410,6 +439,7 @@ void ReadGuestOrMmioRawBytes(const ActiveGuestThreadState& state, std::uint32_t 
 
   if (rem > 0U && cur < k_mmio_begin) {
     const auto chunk = static_cast<std::uint32_t>(std::min<std::uint64_t>(rem, k_mmio_begin - cur));
+    const ScopedHostFaultGuard fault_guard(state.ctx);
     std::memcpy(raw_out + dst_off, vmem + cur, chunk);
     cur += chunk;
     dst_off += chunk;
@@ -423,6 +453,7 @@ void ReadGuestOrMmioRawBytes(const ActiveGuestThreadState& state, std::uint32_t 
     rem -= chunk;
   }
   if (rem > 0U) {
+    const ScopedHostFaultGuard fault_guard(state.ctx);
     std::memcpy(raw_out + dst_off, vmem + cur, rem);
   }
 }
@@ -440,9 +471,39 @@ void WriteGuestOrMmioRawBytes(const ActiveGuestThreadState& state, std::uint32_t
   constexpr std::uint64_t k_mmio_end =
       static_cast<std::uint64_t>(memory::mmio_region_base) + memory::mmio_region_size;
 
+  // [S7-CPU-03]: Before writing to any non-MMIO guest RAM slice straddling the MMIO boundary,
+  // check ShadowPageTable for SMC-protected translated code pages and notify g_smc_handler so
+  // code-cache invalidation + host page unprotection occur cleanly before memcpy (guarded by
+  // ScopedHostFaultGuard for any concurrent permission change).
+  auto write_ram_chunk = [&](std::uint64_t addr, const std::uint8_t* src,
+                             std::uint32_t len) noexcept {
+    if (len == 0U) {
+      return;
+    }
+    const auto first_p = static_cast<std::uint32_t>(addr >> memory::guest_page_shift_4k);
+    const auto last_p = static_cast<std::uint32_t>(
+        (addr + static_cast<std::uint64_t>(len) - 1ULL) >> memory::guest_page_shift_4k);
+    SmcFaultHandler smc_cb = nullptr;
+    void* smc_ud = nullptr;
+    for (std::uint32_t p = first_p; p <= last_p; ++p) {
+      const memory::ShadowPageEntry entry = state.memory->shadow_page_table().Load(p);
+      if (entry.HasTranslatedCode()) {
+        if (smc_cb == nullptr) {
+          smc_cb = g_smc_handler.load(std::memory_order_acquire);
+          smc_ud = g_smc_user_data.load(std::memory_order_acquire);
+        }
+        if (smc_cb != nullptr) {
+          (void)smc_cb(p << memory::guest_page_shift_4k, smc_ud);
+        }
+      }
+    }
+    const ScopedHostFaultGuard fault_guard(state.ctx);
+    std::memcpy(vmem + addr, src, len);
+  };
+
   if (rem > 0U && cur < k_mmio_begin) {
     const auto chunk = static_cast<std::uint32_t>(std::min<std::uint64_t>(rem, k_mmio_begin - cur));
-    std::memcpy(vmem + cur, raw_in + src_off, chunk);
+    write_ram_chunk(cur, raw_in + src_off, chunk);
     cur += chunk;
     src_off += chunk;
     rem -= chunk;
@@ -455,7 +516,7 @@ void WriteGuestOrMmioRawBytes(const ActiveGuestThreadState& state, std::uint32_t
     rem -= chunk;
   }
   if (rem > 0U) {
-    std::memcpy(vmem + cur, raw_in + src_off, rem);
+    write_ram_chunk(cur, raw_in + src_off, rem);
   }
 }
 
@@ -855,6 +916,10 @@ void EnsureFastmemMmioTrampoline() noexcept {
       wb_rn = rn;
       writeback_val = next_base;
     }
+    // [S7-CPU-03]: Suppress GPR writeback on LDP/LDPSW when wb_rn aliases rt or rt2.
+    if (writeback_rn && !is_simd_fp && is_load && (wb_rn == rt || wb_rn == rt2)) {
+      writeback_rn = false;
+    }
     elem_bytes = 1U << scale;
     total_bytes = elem_bytes * 2U;
     is_store = !is_load;
@@ -992,17 +1057,32 @@ void EnsureFastmemMmioTrampoline() noexcept {
     }
   }
 
-  // Determine trampoline jump register: compiled Tier-1/Tier-2 frames always save x29/x30 at
-  // [sp + 0..15] with x29 == sp and saved_lr inside guest code (x30 is 100% dead!). Raw
-  // hand-assembled leaf stubs without a prologue preserve x30 and exit via dead x16 or x17.
+  // [S7-CPU-03]: Enforce ARM64 16-byte SP alignment before updating SP on writeback!
+  if (writeback_rn && wb_rn == 31U && (writeback_val & 0xFULL) != 0ULL) {
+    return false;
+  }
+
+  // [S7-CPU-03]: Determine trampoline jump register: compiled Tier-1/Tier-2 function bodies always
+  // establish a 16-byte aligned Darwin frame (host_sp <= host_fp && (host_fp - host_sp) <= 1 MiB)
+  // saving x29/x30 at [host_fp + 0..15], so x30 is 100% dead (ret x30 NEVER clobbers x16/x17!),
+  // regardless of whether saved_lr points into HostToGuestThunk, another guest function, or direct
+  // C++ entry (where saved_lr == current x30 before the first bl, or current x30 is guest code
+  // after any bl). Raw hand-assembled leaf stubs without a prologue preserve x30 via x16/x17.
   const std::uint64_t host_sp = ReadDarwinGpr64(ss, 31U, /*sp_for_31=*/true);
   const std::uint64_t host_fp = ReadDarwinGpr64(ss, 29U, /*sp_for_31=*/false);
+  const std::uint64_t cur_lr = ReadDarwinGpr64(ss, 30U, /*sp_for_31=*/false);
+  constexpr std::uint64_t k_max_frame_delta = 1024ULL * 1024ULL;
   bool x30_is_dead = false;
-  if (host_sp != 0ULL && (host_sp & 0xFULL) == 0ULL && host_sp == host_fp) {
+  if (host_sp != 0ULL && (host_sp & 0xFULL) == 0ULL && host_fp != 0ULL &&
+      (host_fp & 0xFULL) == 0ULL && host_sp <= host_fp &&
+      (host_fp - host_sp) <= k_max_frame_delta) {
     std::uintptr_t saved_lr = 0U;
-    std::memcpy(&saved_lr, std::bit_cast<const void*>(static_cast<std::uintptr_t>(host_sp + 8ULL)),
+    std::memcpy(&saved_lr, std::bit_cast<const void*>(static_cast<std::uintptr_t>(host_fp + 8ULL)),
                 sizeof(saved_lr));
-    x30_is_dead = A64ExceptionHandler::IsGuestCodePc(state.code_cache, saved_lr);
+    x30_is_dead =
+        (static_cast<std::uint64_t>(saved_lr) == cur_lr) ||
+        A64ExceptionHandler::IsGuestCodePc(state.code_cache, saved_lr) ||
+        A64ExceptionHandler::IsGuestCodePc(state.code_cache, static_cast<std::uintptr_t>(cur_lr));
   }
   std::uint8_t jump_reg = 0U;  // x30
   if (!x30_is_dead) {
@@ -1224,35 +1304,34 @@ void A64ExceptionHandler::SetSmcFaultHandler(SmcFaultHandler handler, void* user
 void A64ExceptionHandler::RegisterMmioCallbacks(const A64CodeCache* code_cache, void* backend,
                                                 FastmemMmioRead32Fn read_fn,
                                                 FastmemMmioWrite32Fn write_fn) noexcept {
-  std::scoped_lock lock(g_mmio_cb_mutex);
+  const ScopedRwWriteLock lock(g_mmio_cb_rwlock);
   if (read_fn == nullptr && write_fn == nullptr) {
     for (MmioCallbackSlot& slot : g_mmio_callback_slots) {
-      if (slot.occupied.load(std::memory_order_relaxed) &&
-          slot.code_cache.load(std::memory_order_relaxed) == code_cache) {
-        slot.occupied.store(false, std::memory_order_release);
-        slot.read_fn.store(nullptr, std::memory_order_release);
-        slot.write_fn.store(nullptr, std::memory_order_release);
-        slot.backend.store(nullptr, std::memory_order_release);
+      if (slot.occupied && slot.code_cache == code_cache) {
+        slot.occupied = false;
+        slot.code_cache = nullptr;
+        slot.read_fn = nullptr;
+        slot.write_fn = nullptr;
+        slot.backend = nullptr;
       }
     }
     return;
   }
   for (MmioCallbackSlot& slot : g_mmio_callback_slots) {
-    if (slot.occupied.load(std::memory_order_relaxed) &&
-        slot.code_cache.load(std::memory_order_relaxed) == code_cache) {
-      slot.backend.store(backend, std::memory_order_release);
-      slot.read_fn.store(read_fn, std::memory_order_release);
-      slot.write_fn.store(write_fn, std::memory_order_release);
+    if (slot.occupied && slot.code_cache == code_cache) {
+      slot.backend = backend;
+      slot.read_fn = read_fn;
+      slot.write_fn = write_fn;
       return;
     }
   }
   for (MmioCallbackSlot& slot : g_mmio_callback_slots) {
-    if (!slot.occupied.load(std::memory_order_relaxed)) {
-      slot.code_cache.store(code_cache, std::memory_order_release);
-      slot.backend.store(backend, std::memory_order_release);
-      slot.read_fn.store(read_fn, std::memory_order_release);
-      slot.write_fn.store(write_fn, std::memory_order_release);
-      slot.occupied.store(true, std::memory_order_release);
+    if (!slot.occupied) {
+      slot.code_cache = code_cache;
+      slot.backend = backend;
+      slot.read_fn = read_fn;
+      slot.write_fn = write_fn;
+      slot.occupied = true;
       return;
     }
   }

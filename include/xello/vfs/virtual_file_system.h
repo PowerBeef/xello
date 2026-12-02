@@ -111,6 +111,8 @@ class VirtualFileSystem {
   VfsStatus CreateEntry(std::string_view path, VfsAttributes attributes,
                         VfsEntry** out_entry) const;
   VfsStatus DeleteEntry(std::string_view path) const;
+  VfsStatus RenameEntry(std::string_view src_path, std::string_view dst_path,
+                        bool replace_if_exists) const;
 
   // Multi-Disc Swap: remounts \Device\Cdrom0 and fires registered disc-change callbacks.
   std::uint64_t RegisterDiscChangeCallback(DiscChangeCallback callback);

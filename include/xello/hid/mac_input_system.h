@@ -108,8 +108,10 @@ class MacInputSystem final : public IInputSystem {
   void SetGuideSettingsChangedCallback(GuideSettingsChangedCallback callback);
   void SetConnectionCallback(ControllerConnectionCallback callback);
 
-  // Keystroke injection & virtual-state test controls.
+  // Keystroke injection, auto-repeat timing & virtual-state test controls.
   void PushKeystroke(const XInputKeystroke& keystroke);
+  void SetKeystrokeRepeatConfig(const KeystrokeRepeatConfig& config) noexcept;
+  [[nodiscard]] KeystrokeRepeatConfig GetKeystrokeRepeatConfig() const noexcept;
   void ClearVirtualState(std::uint32_t user_index);
 
   // Synchronous poll latency telemetry.

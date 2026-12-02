@@ -5,14 +5,13 @@ import SwiftUI
 
 /// Compact opt-in top-trailing floating telemetry capsule (`viewport.perfHud`).
 /// Hidden and completely unmounted by default (`session.isPerfHudMounted == false`),
-/// toggled via `Emulation > Toggle Performance HUD` (`⌥⌘H`), and strictly non-interactive
-/// (`.allowsHitTesting(false)`).
+/// toggled via `Emulation > Toggle Performance HUD` (`⌥⌘H`), strictly non-interactive
+/// (`.allowsHitTesting(false)`), and rendered on an opaque surface with 0% Liquid Glass GPU cost.
 struct PerformanceHudOverlay: View {
   let session: EmulatorSession
 
   @Environment(\.colorScheme) private var colorScheme
   @Environment(\.colorSchemeContrast) private var colorSchemeContrast
-  @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
   var body: some View {
     VStack {
@@ -25,22 +24,16 @@ struct PerformanceHudOverlay: View {
           .padding(.horizontal, 12)
           .padding(.vertical, 6)
           .background {
-            if reduceTransparency {
-              Capsule()
-                .fill(DesignTokens.opaqueOverlaySurface(for: colorScheme))
-                .overlay(
-                  Capsule()
-                    .strokeBorder(
-                      DesignTokens.borderSubtle(for: colorScheme, contrast: colorSchemeContrast),
-                      lineWidth: 1.0
-                    )
-                )
-            }
+            Capsule()
+              .fill(DesignTokens.opaqueOverlaySurface(for: colorScheme))
+              .overlay(
+                Capsule()
+                  .strokeBorder(
+                    DesignTokens.borderSubtle(for: colorScheme, contrast: colorSchemeContrast),
+                    lineWidth: 1.0
+                  )
+              )
           }
-          .glassEffect(
-            reduceTransparency ? Glass.identity : Glass.regular,
-            in: .capsule
-          )
           .accessibilityIdentifier(AccessibilityID.viewportPerfHud)
           .accessibilityLabel("Performance HUD")
           .accessibilityValue(telemetryLine)

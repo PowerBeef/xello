@@ -3,6 +3,7 @@
 
 #include "xello/cpu/a64/a64_backend.h"
 
+#include "xello/base/cvar.h"
 #include "xello/base/logging.h"
 #include "xello/cpu/a64/a64_emitter.h"
 #include "xello/cpu/ppc/ppc_fpscr.h"
@@ -117,6 +118,15 @@ struct ScopedActiveResolveContext {
 
 }  // namespace
 
+void RegisterA64CVars() {
+  auto& registry = base::CVarRegistry::Instance();
+  if (!registry.Find("cpu.rpres_12bit_recip").has_value()) {
+    (void)registry.Register<bool>(
+        "cpu", "rpres_12bit_recip", true,
+        "Enable single-instruction 12-bit FEAT_RPRES FRECPE/FRSQRTE under FPCR.AH=1.");
+  }
+}
+
 A64Backend::A64Backend() : smc_listeners_(std::make_shared<SmcListenerRegistry>()) {}
 
 A64Backend::~A64Backend() {
@@ -133,9 +143,17 @@ bool A64Backend::Initialize(memory::Memory* memory, const A64BackendConfig& conf
     return false;
   }
 
+  RegisterA64CVars();
+
   config_ = config;
   memory_ = memory;
   features_ = config.feature_overrides.value_or(A64CpuFeatures::DetectHost());
+  if (!config.feature_overrides.has_value()) {
+    if (const auto rpres_cvar = base::CVarRegistry::Instance().Get<bool>("cpu.rpres_12bit_recip");
+        rpres_cvar.has_value() && !*rpres_cvar) {
+      features_.feat_rpres = false;
+    }
+  }
 
   const A64CodeCacheConfig cache_cfg{
       .pool_size_bytes = config.code_cache_size,

@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
+#include "presentation/present_types.h"
 #include "xello/base/bit_ops.h"
 #include "xello/base/cvar.h"
 #include "xello/gpu/common/command_processor.h"
@@ -10,6 +11,8 @@
 #include "xello/gpu/common/texture_tiling.h"
 #include "xello/gpu/metal4/edram_manager.h"
 #include "xello/gpu/metal4/metal4_graphics_system.h"
+#include "xello/gpu/metal4/metalfx_presenter.h"
+#include "xello/gpu/metal4/pipeline_cache.h"
 #include "xello/gpu/metal4/texture_cache.h"
 #include "xello/gpu/ucode/msl4_emitter.h"
 #include "xello/gpu/ucode/ucode.h"
@@ -22,6 +25,7 @@
 #include <malloc/malloc.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <catch2/catch_test_macros.hpp>
 #include <cmath>
@@ -29,8 +33,10 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <span>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace xello::gpu::metal4 {
@@ -2646,6 +2652,1055 @@ TEST_CASE("Sprint 7 Live Metal 4.1: RE:Rev2 clear-resolve coherence, Diablo III 
   CHECK(p_left[2] <= 15U);
   CHECK(p_right[0] <= 15U);
   CHECK(p_right[2] >= 240U);
+
+  gpu.Shutdown();
+}
+
+// =============================================================================
+// Sprint 8 CPU + Live Metal 4.1 Golden Tests:
+//   1. Predicated Tiling resolve rect PA_SC_WINDOW_OFFSET + PA_SC_SCREEN_SCISSOR + 6-face cubemap
+//   2. Live 3-strip Predicated Tiling accumulation (Tier-A 2x MSAA & Tier-B ROV 4x MSAA, zero seam)
+//   3. Live FP32 HDR RB_BLEND_RED/GREEN/BLUE/ALPHA constant blend (>1.0 & negative) on 7e3 & FP16
+//   4. Live Tier-A Dual-Source SRC1 blending + MRT automatic Tier-B ROV escalation
+//   5. Live Dynamic 6-face cubemap resolve + Tier-A 20e4 depth-as-color (0..39 <-> 40..79) resolve
+// =============================================================================
+
+namespace {
+
+[[nodiscard]] std::vector<std::uint32_t> BuildDualSourceConstPsUcode() {
+  Sprint3UcodeBuilder b;
+  const std::uint32_t alu0 = b.AddAlu(ucode::AluInstruction{
+      .vector_opc = ucode::AluVectorOpcode::kMax,
+      .vector_dest = 0U,  // oC0 = c0
+      .vector_write_mask = 0xFU,
+      .export_data = true,
+      .src_reg = {0U, 0U, 0U},
+      .src_is_const = {true, true, false},
+  });
+  (void)b.AddAlu(ucode::AluInstruction{
+      .vector_opc = ucode::AluVectorOpcode::kMax,
+      .vector_dest = 1U,  // oC1 (SRC1) = c1
+      .vector_write_mask = 0xFU,
+      .export_data = true,
+      .src_reg = {1U, 1U, 0U},
+      .src_is_const = {true, true, false},
+  });
+  (void)b.AddCf({.opcode = ucode::ControlFlowOpcode::kAlloc,
+                 .alloc_type = ucode::AllocType::kInterpolators,
+                 .alloc_size = 0U});
+  (void)b.AddCf({.opcode = ucode::ControlFlowOpcode::kExecEnd, .address = alu0, .count = 2U});
+  return b.Build();
+}
+
+}  // namespace
+
+TEST_CASE("Sprint 8 CPU: Predicated Tiling Resolve Rects (PA_SC_WINDOW_OFFSET/SCREEN_SCISSOR) & "
+          "6-Face Cubemap Slice Offsets",
+          "[gpu][metal4][edram][sprint8]") {
+  // 1. 3-strip 1280x720 Predicated Tiling (tile heights 256, 256, 208) with negative window_offset.
+  const std::array<std::uint32_t, 3U> tile_tops = {0U, 256U, 512U};
+  const std::array<std::uint32_t, 3U> tile_heights = {256U, 256U, 208U};
+  for (std::size_t t = 0U; t < 3U; ++t) {
+    ResolveInfo info{};
+    info.copy_control.set_copy_src_select(0U);
+    info.copy_control.set_color_clear_enable(true);
+    info.copy_dest_base_phys = 0x01000000U;
+    info.copy_dest_pitch.set_copy_dest_pitch(1280U);
+    info.copy_dest_pitch.set_copy_dest_height(720U);
+    info.copy_dest_pixel_offset = (tile_tops[t] << 16U);
+    info.copy_dest_info.set_copy_dest_format(ColorFormat::k_8_8_8_8);
+    info.copy_dest_info.set_copy_dest_array(false);
+    info.window_scissor = ScissorRect{
+        .left = 0U,
+        .top = tile_tops[t],
+        .right = 1280U,
+        .bottom = tile_tops[t] + tile_heights[t],
+        .window_offset_disable = false,
+    };
+    info.window_offset.set_window_x_offset(0);
+    info.window_offset.set_window_y_offset(-static_cast<std::int32_t>(tile_tops[t]));
+
+    const EdramColorResolveRequest creq = EdramManager::BuildColorResolveRequest(info, 1280U, 720U);
+    CHECK(creq.rect_x == 0U);
+    CHECK(creq.rect_y == 0U);
+    CHECK(creq.rect_width == 1280U);
+    CHECK(creq.rect_height == tile_heights[t]);
+    CHECK(creq.dest_offset_x == 0U);
+    CHECK(creq.dest_offset_y == tile_tops[t]);
+
+    const EdramDepthTransferRequest dreq =
+        EdramManager::BuildDepthResolveRequest(info, 1280U, 720U);
+    CHECK(dreq.rect_x == 0U);
+    CHECK(dreq.rect_y == 0U);
+    CHECK(dreq.rect_width == 1280U);
+    CHECK(dreq.rect_height == tile_heights[t]);
+    CHECK(dreq.guest_offset_y == tile_tops[t]);
+  }
+
+  // 2. window_offset_disable = true ignores PA_SC_WINDOW_OFFSET; screen_scissor clips post-offset.
+  {
+    ResolveInfo info{};
+    info.copy_dest_base_phys = 0x01000000U;
+    info.copy_dest_pitch.set_copy_dest_pitch(1280U);
+    info.copy_dest_pitch.set_copy_dest_height(720U);
+    info.window_scissor = ScissorRect{
+        .left = 64U,
+        .top = 128U,
+        .right = 640U,
+        .bottom = 384U,
+        .window_offset_disable = true,
+    };
+    info.screen_scissor = ScissorRect{.left = 100U, .top = 160U, .right = 500U, .bottom = 300U};
+    info.window_offset.set_window_x_offset(-64);
+    info.window_offset.set_window_y_offset(-128);
+    const EdramColorResolveRequest creq = EdramManager::BuildColorResolveRequest(info, 1280U, 720U);
+    CHECK(creq.rect_x == 100U);
+    CHECK(creq.rect_y == 160U);
+    CHECK(creq.rect_width == 400U);
+    CHECK(creq.rect_height == 140U);
+  }
+
+  // 3. Dynamic 6-face cubemap / 2D-array slice offset (4 KiB-aligned 32x32 tiled slices).
+  {
+    constexpr std::uint32_t k_cube_base = 0x02000000U;
+    constexpr std::uint32_t k_slice_64x64_rgba8 = 64U * 64U * 4U;  // 16,384 B (4 KiB aligned)
+    for (std::uint32_t face = 0U; face < 6U; ++face) {
+      ResolveInfo info{};
+      info.copy_dest_base_phys = k_cube_base;
+      info.copy_dest_pitch.set_copy_dest_pitch(64U);
+      info.copy_dest_pitch.set_copy_dest_height(64U);
+      info.copy_dest_info.set_copy_dest_format(ColorFormat::k_8_8_8_8);
+      info.copy_dest_info.set_copy_dest_array(true);
+      info.copy_dest_info.set_copy_dest_slice(face);
+      info.window_scissor = ScissorRect{.left = 0U, .top = 0U, .right = 64U, .bottom = 64U};
+
+      const EdramColorResolveRequest creq = EdramManager::BuildColorResolveRequest(info, 64U, 64U);
+      CHECK(creq.dest_base_bytes == k_cube_base + (face * k_slice_64x64_rgba8));
+
+      const EdramDepthTransferRequest dreq = EdramManager::BuildDepthResolveRequest(info, 64U, 64U);
+      CHECK(dreq.guest_base_bytes == k_cube_base + (face * k_slice_64x64_rgba8));
+    }
+  }
+}
+
+TEST_CASE("Sprint 8 Live Metal 4.1: Multi-Tile Predicated Tiling, FP32 HDR Blend Constant, "
+          "Tier-A Dual-Source SRC1, Cubemap & 20e4 Depth-as-Color",
+          "[gpu][metal4][sprint8]") {
+  if (!RequireLiveMetal4Device()) {
+    SKIP("Live Metal 4.1 device unavailable in sandboxed ctest.");
+  }
+
+  RegisterEdramModeCVar();
+  const auto prev_edram_mode =
+      xello::base::CVarRegistry::Instance().Get<std::string>("gpu.edram_mode");
+  struct EdramModeResetGuard {
+    std::string saved;
+    ~EdramModeResetGuard() noexcept {
+      try {
+        (void)xello::base::CVarRegistry::Instance().Set<std::string>("gpu.edram_mode", saved);
+      } catch (...) {
+      }
+    }
+  } mode_guard{.saved = prev_edram_mode.value_or("auto")};
+
+  xello::memory::Memory mem;
+  REQUIRE(mem.Initialize());
+  Metal4GraphicsConfig cfg{};
+  cfg.default_width = 128U;
+  cfg.default_height = 192U;
+  cfg.enable_vblank_thread = false;
+  cfg.start_command_processor_thread = false;
+  cfg.enable_readback_capture = true;
+  cfg.enable_tier_b_rov = true;
+  cfg.readback_mode = ReadbackMode::kFull;
+  Metal4GraphicsSystem gpu(cfg);
+  REQUIRE(gpu.Initialize(&mem));
+
+  RegisterFile& regs = gpu.command_processor()->register_file();
+  const auto vs_pos_col = BuildPosColorVsUcode(0U);
+  const auto ps_passthrough = BuildPassThroughPsUcode();
+  const auto ps_dual_const = BuildDualSourceConstPsUcode();
+  gpu.OnShaderLoad(ShaderType::kVertex, 0x81000U, vs_pos_col);
+  gpu.OnShaderLoad(ShaderType::kPixel, 0x82000U, ps_passthrough);
+
+  const DrawCallInfo full_quad{
+      .primitive_type = PrimitiveType::kTriangleList,
+      .index_source = IndexSource::kAutoIndex,
+      .index_count = 6U,
+      .base_vertex = 0,
+  };
+
+  // 1. Multi-tile 3-strip Predicated Tiling accumulation (128x192 -> 3x 128x64 strips) across
+  //    BOTH Tier-A 2x MSAA and Tier-B ROV 4x MSAA!
+  constexpr std::uint32_t k_pt_w = 128U;
+  constexpr std::uint32_t k_pt_h = 192U;
+  constexpr std::uint32_t k_vb_grad = 0x00800000U;
+  const std::array<VertexPosColor4, 6U> grad_quad = {{
+      {-1.0F, 1.0F, 0.5F, 1.0F, 0.10F, 0.20F, 0.90F, 1.0F},
+      {1.0F, 1.0F, 0.5F, 1.0F, 0.10F, 0.20F, 0.90F, 1.0F},
+      {-1.0F, -1.0F, 0.5F, 1.0F, 0.90F, 0.80F, 0.10F, 1.0F},
+      {1.0F, 1.0F, 0.5F, 1.0F, 0.10F, 0.20F, 0.90F, 1.0F},
+      {1.0F, -1.0F, 0.5F, 1.0F, 0.90F, 0.80F, 0.10F, 1.0F},
+      {-1.0F, -1.0F, 0.5F, 1.0F, 0.90F, 0.80F, 0.10F, 1.0F},
+  }};
+  WriteBeVertices(mem, k_vb_grad, grad_quad);
+
+  const std::array<std::pair<const char*, MsaaSamples>, 2U> pt_modes = {{
+      {"tier_a", MsaaSamples::k2X},
+      {"tier_b", MsaaSamples::k4X},
+  }};
+
+  std::vector<std::uint8_t> rgba;
+  for (std::size_t m = 0U; m < pt_modes.size(); ++m) {
+    (void)xello::base::CVarRegistry::Instance().Set<std::string>("gpu.edram_mode",
+                                                                 pt_modes[m].first);
+    const std::uint32_t k_pt_fb = 0x00810000U + static_cast<std::uint32_t>(m * 0x40000U);
+    std::memset(mem.TranslatePhysical(k_pt_fb), 0, k_pt_w * k_pt_h * 4U);
+
+    ConfigureStandardPassState(regs, k_pt_w, k_pt_h, /*color_base=*/0U, /*depth_base=*/512U);
+    PaSuScModeCntl su_pt{};
+    su_pt.set_vtx_window_offset_enable(true);
+    regs.Write(Register::kPaSuScModeCntl, su_pt.raw);
+    RbSurfaceInfo si = regs.rb_surface_info();
+    si.set_msaa_samples(pt_modes[m].second);
+    regs.Write(Register::kRbSurfaceInfo, si.raw);
+    ConfigureVfc(regs, 0U, k_vb_grad, static_cast<std::uint32_t>(grad_quad.size() * 8U),
+                 Endian::k8in32);
+
+    for (std::uint32_t tile = 0U; tile < 3U; ++tile) {
+      const std::uint32_t tile_y = tile * 64U;
+      PaScWindowOffset win_off{};
+      win_off.set_window_x_offset(0);
+      win_off.set_window_y_offset(-static_cast<std::int32_t>(tile_y));
+      regs.Write(Register::kPaScWindowOffset, win_off.raw);
+
+      PaScScissorCoord tl{};
+      tl.set_x(0U);
+      tl.set_y(tile_y);
+      tl.set_window_offset_disable(false);
+      PaScScissorCoord br{};
+      br.set_x(k_pt_w);
+      br.set_y(tile_y + 64U);
+      regs.Write(Register::kPaScWindowScissorTl, tl.raw);
+      regs.Write(Register::kPaScWindowScissorBr, br.raw);
+
+      gpu.OnDraw(full_quad);
+
+      ResolveInfo res{};
+      res.copy_control.set_copy_command(CopyCommand::kConvert);
+      res.copy_control.set_copy_src_select(0U);
+      res.copy_control.set_copy_sample_select(CopySampleSelect::kAverage4Samples);
+      res.copy_control.set_color_clear_enable(true);
+      res.copy_control.set_clear_mask(0xFU);
+      res.copy_dest_base_phys = k_pt_fb;
+      res.copy_dest_pitch.set_copy_dest_pitch(k_pt_w);
+      res.copy_dest_pitch.set_copy_dest_height(k_pt_h);
+      res.copy_dest_pixel_offset = (tile_y << 16U);
+      res.copy_dest_info.set_copy_dest_format(ColorFormat::k_8_8_8_8);
+      res.copy_dest_info.set_copy_dest_endian(Endian::kNone);
+      res.copy_dest_info.set_copy_dest_array(false);
+      res.surface_info = regs.rb_surface_info();
+      res.source_color_info = regs.rb_color_info(0U);
+      res.source_depth_info = regs.rb_depth_info();
+      res.window_scissor = regs.GetWindowScissor();
+      res.window_offset = regs.pa_sc_window_offset();
+      gpu.OnResolve(res);
+    }
+
+    SwapSurfaceInfo swap{};
+    swap.frontbuffer_ptr = k_pt_fb;
+    swap.width = k_pt_w;
+    swap.height = k_pt_h;
+    swap.fetch_words = MakeTexFetch2D(k_pt_fb, k_pt_w, k_pt_h, TextureFormat::k_8_8_8_8,
+                                      Endian::kNone, /*tiled=*/true, 0x688U)
+                           .words;
+    swap.has_fetch = true;
+    (void)gpu.SwapSurface(swap);
+    REQUIRE(gpu.ReadbackLastFrameRGBA8(&rgba));
+
+    // Verify all 3 horizontal strips populated smoothly with zero missing bottom strips or seams!
+    const auto s0 = SampleRgba8(rgba, k_pt_w, 64U, 32U);
+    const auto s1 = SampleRgba8(rgba, k_pt_w, 64U, 96U);
+    const auto s2 = SampleRgba8(rgba, k_pt_w, 64U, 160U);
+    CHECK(s0[2] > s0[0] + 100U);  // Top strip blue-dominant
+    CHECK(std::abs(static_cast<int>(s1[0]) - static_cast<int>(s1[2])) <= 12);  // Mid neutral
+    CHECK(s2[0] > s2[2] + 100U);  // Bottom strip red-dominant
+
+    const auto b0_up = SampleRgba8(rgba, k_pt_w, 64U, 63U);
+    const auto b0_dn = SampleRgba8(rgba, k_pt_w, 64U, 64U);
+    const auto b1_up = SampleRgba8(rgba, k_pt_w, 64U, 127U);
+    const auto b1_dn = SampleRgba8(rgba, k_pt_w, 64U, 128U);
+    CHECK(std::abs(static_cast<int>(b0_up[0]) - static_cast<int>(b0_dn[0])) <= 4);
+    CHECK(std::abs(static_cast<int>(b0_up[2]) - static_cast<int>(b0_dn[2])) <= 4);
+    CHECK(std::abs(static_cast<int>(b1_up[0]) - static_cast<int>(b1_dn[0])) <= 4);
+    CHECK(std::abs(static_cast<int>(b1_up[2]) - static_cast<int>(b1_dn[2])) <= 4);
+  }
+
+  // Reset window offset/scissor to full 128x192 for remaining sub-goldens.
+  regs.Write(Register::kPaScWindowOffset, 0U);
+  {
+    PaScScissorCoord tl{};
+    PaScScissorCoord br{};
+    br.set_x(k_pt_w);
+    br.set_y(k_pt_h);
+    regs.Write(Register::kPaScWindowScissorTl, tl.raw);
+    regs.Write(Register::kPaScWindowScissorBr, br.raw);
+  }
+
+  // 2. FP32 HDR RB_BLEND_RED/GREEN/BLUE/ALPHA constant blend (>1.0 & negative) across Tier-A 7e3
+  //    programmable blending AND Tier-B ROV 16_16_16_16_FLOAT!
+  constexpr std::uint32_t k_vb_bg = 0x00890000U;
+  constexpr std::uint32_t k_vb_fg = 0x008A0000U;
+  const std::array<VertexPosColor4, 6U> hdr_bg = {{
+      {-1.0F, 1.0F, 0.5F, 1.0F, 0.0F, 0.0F, 1.0F, 1.0F},
+      {1.0F, 1.0F, 0.5F, 1.0F, 0.0F, 0.0F, 1.0F, 1.0F},
+      {-1.0F, -1.0F, 0.5F, 1.0F, 0.0F, 0.0F, 1.0F, 1.0F},
+      {1.0F, 1.0F, 0.5F, 1.0F, 0.0F, 0.0F, 1.0F, 1.0F},
+      {1.0F, -1.0F, 0.5F, 1.0F, 0.0F, 0.0F, 1.0F, 1.0F},
+      {-1.0F, -1.0F, 0.5F, 1.0F, 0.0F, 0.0F, 1.0F, 1.0F},
+  }};
+  const std::array<VertexPosColor4, 6U> hdr_fg = {{
+      {-1.0F, 1.0F, 0.5F, 1.0F, 0.5F, 0.4F, 1.0F, 1.0F},
+      {1.0F, 1.0F, 0.5F, 1.0F, 0.5F, 0.4F, 1.0F, 1.0F},
+      {-1.0F, -1.0F, 0.5F, 1.0F, 0.5F, 0.4F, 1.0F, 1.0F},
+      {1.0F, 1.0F, 0.5F, 1.0F, 0.5F, 0.4F, 1.0F, 1.0F},
+      {1.0F, -1.0F, 0.5F, 1.0F, 0.5F, 0.4F, 1.0F, 1.0F},
+      {-1.0F, -1.0F, 0.5F, 1.0F, 0.5F, 0.4F, 1.0F, 1.0F},
+  }};
+  WriteBeVertices(mem, k_vb_bg, hdr_bg);
+  WriteBeVertices(mem, k_vb_fg, hdr_fg);
+
+  const std::array<std::pair<const char*, ColorRenderTargetFormat>, 2U> hdr_cases = {{
+      {"tier_a", ColorRenderTargetFormat::k_2_10_10_10_FLOAT},
+      {"tier_b", ColorRenderTargetFormat::k_16_16_16_16_FLOAT},
+  }};
+  for (std::size_t hci = 0U; hci < hdr_cases.size(); ++hci) {
+    (void)xello::base::CVarRegistry::Instance().Set<std::string>("gpu.edram_mode",
+                                                                 hdr_cases[hci].first);
+    ConfigureStandardPassState(regs, k_pt_w, k_pt_h, /*color_base=*/0U, /*depth_base=*/1024U);
+    RbColorInfo ci = regs.rb_color_info(0U);
+    ci.set_color_format(hdr_cases[hci].second);
+    regs.Write(Register::kRbColorInfo, ci.raw);
+
+    // Draw background (0, 0, 1, 1) with blending disabled.
+    RbBlendControl no_blend{};
+    no_blend.set_color_src_blend(BlendFactor::kOne);
+    no_blend.set_color_dest_blend(BlendFactor::kZero);
+    no_blend.set_alpha_src_blend(BlendFactor::kOne);
+    no_blend.set_alpha_dest_blend(BlendFactor::kZero);
+    regs.Write(Register::kRbBlendControl0, no_blend.raw);
+    ConfigureVfc(regs, 0U, k_vb_bg, static_cast<std::uint32_t>(hdr_bg.size() * 8U), Endian::k8in32);
+    gpu.OnDraw(full_quad);
+
+    // Draw HDR overlay with unclamped FP32 blend constant (4.0, 2.5, -0.5, 1.0):
+    //   out = dst + src * bc = (0 + 0.5*4.0, 0 + 0.4*2.5, 1.0 + 1.0*(-0.5)) = (2.0, 1.0, 0.5).
+    regs.WriteFloat(Register::kRbBlendRed, 4.0F);
+    regs.WriteFloat(Register::kRbBlendGreen, 2.5F);
+    regs.WriteFloat(Register::kRbBlendBlue, -0.5F);
+    regs.WriteFloat(Register::kRbBlendAlpha, 1.0F);
+    RbBlendControl const_add{};
+    const_add.set_color_src_blend(BlendFactor::kConstantColor);
+    const_add.set_color_comb_fcn(BlendOp::kAdd);
+    const_add.set_color_dest_blend(BlendFactor::kOne);
+    const_add.set_alpha_src_blend(BlendFactor::kOne);
+    const_add.set_alpha_comb_fcn(BlendOp::kAdd);
+    const_add.set_alpha_dest_blend(BlendFactor::kZero);
+    regs.Write(Register::kRbBlendControl0, const_add.raw);
+    ConfigureVfc(regs, 0U, k_vb_fg, static_cast<std::uint32_t>(hdr_fg.size() * 8U), Endian::k8in32);
+    gpu.OnDraw(full_quad);
+
+    // Resolve with exp_bias = -1 (* 0.5) so (2.0, 1.0, 0.5) maps cleanly to (1.0, 0.5, 0.25).
+    const std::uint32_t k_hdr_fb = 0x008C0000U + static_cast<std::uint32_t>(hci * 0x40000U);
+    ResolveInfo hres{};
+    hres.copy_control.set_copy_command(CopyCommand::kConvert);
+    hres.copy_control.set_copy_src_select(0U);
+    hres.copy_control.set_copy_sample_select(CopySampleSelect::kSample0);
+    hres.copy_control.set_color_clear_enable(true);
+    hres.copy_control.set_clear_mask(0xFU);
+    hres.copy_dest_base_phys = k_hdr_fb;
+    hres.copy_dest_pitch.set_copy_dest_pitch(k_pt_w);
+    hres.copy_dest_pitch.set_copy_dest_height(k_pt_h);
+    hres.copy_dest_info.set_copy_dest_format(ColorFormat::k_8_8_8_8);
+    hres.copy_dest_info.set_copy_dest_endian(Endian::kNone);
+    hres.copy_dest_info.set_copy_dest_exp_bias(-1);
+    hres.surface_info = regs.rb_surface_info();
+    hres.source_color_info = regs.rb_color_info(0U);
+    hres.source_depth_info = regs.rb_depth_info();
+    hres.window_scissor = regs.GetWindowScissor();
+    gpu.OnResolve(hres);
+
+    SwapSurfaceInfo swap{};
+    swap.frontbuffer_ptr = k_hdr_fb;
+    swap.width = k_pt_w;
+    swap.height = k_pt_h;
+    swap.fetch_words = MakeTexFetch2D(k_hdr_fb, k_pt_w, k_pt_h, TextureFormat::k_8_8_8_8,
+                                      Endian::kNone, /*tiled=*/true, 0x688U)
+                           .words;
+    swap.has_fetch = true;
+    (void)gpu.SwapSurface(swap);
+    REQUIRE(gpu.ReadbackLastFrameRGBA8(&rgba));
+
+    const auto p_hdr = SampleRgba8(rgba, k_pt_w, 64U, 96U);
+    CHECK(p_hdr[0] >= 245U);
+    CHECK(p_hdr[1] >= 118U);
+    CHECK(p_hdr[1] <= 138U);
+    CHECK(p_hdr[2] >= 54U);
+    CHECK(p_hdr[2] <= 74U);
+  }
+
+  // 3. Tier-A Dual-Source SRC1 Blending (no ROV escalation!) + MRT Conflict Tier-B Escalation.
+  (void)xello::base::CVarRegistry::Instance().Set<std::string>("gpu.edram_mode", "auto");
+  ConfigureStandardPassState(regs, k_pt_w, k_pt_h, /*color_base=*/0U, /*depth_base=*/1024U);
+  RbBlendControl off_blend{};
+  off_blend.set_color_src_blend(BlendFactor::kOne);
+  off_blend.set_color_dest_blend(BlendFactor::kZero);
+  off_blend.set_alpha_src_blend(BlendFactor::kOne);
+  off_blend.set_alpha_dest_blend(BlendFactor::kZero);
+  regs.Write(Register::kRbBlendControl0, off_blend.raw);
+
+  constexpr std::uint32_t k_vb_ds_bg = 0x00940000U;
+  const std::array<VertexPosColor4, 6U> ds_bg = {{
+      {-1.0F, 1.0F, 0.5F, 1.0F, 0.4F, 0.8F, 0.4F, 1.0F},
+      {1.0F, 1.0F, 0.5F, 1.0F, 0.4F, 0.8F, 0.4F, 1.0F},
+      {-1.0F, -1.0F, 0.5F, 1.0F, 0.4F, 0.8F, 0.4F, 1.0F},
+      {1.0F, 1.0F, 0.5F, 1.0F, 0.4F, 0.8F, 0.4F, 1.0F},
+      {1.0F, -1.0F, 0.5F, 1.0F, 0.4F, 0.8F, 0.4F, 1.0F},
+      {-1.0F, -1.0F, 0.5F, 1.0F, 0.4F, 0.8F, 0.4F, 1.0F},
+  }};
+  WriteBeVertices(mem, k_vb_ds_bg, ds_bg);
+  ConfigureVfc(regs, 0U, k_vb_ds_bg, static_cast<std::uint32_t>(ds_bg.size() * 8U), Endian::k8in32);
+  gpu.OnShaderLoad(ShaderType::kPixel, 0x82000U, ps_passthrough);
+  gpu.OnDraw(full_quad);
+
+  const std::uint64_t tier_b_before_ds = gpu.Stats().tier_b_passes;
+  gpu.OnShaderLoad(ShaderType::kPixel, 0x83000U, ps_dual_const);
+  regs.SetFloat4Constant(vs_float4_const_count + 0U,
+                         Float4{.x = 0.8F, .y = 0.2F, .z = 0.1F, .w = 1.0F});  // oC0 (SRC0)
+  regs.SetFloat4Constant(vs_float4_const_count + 1U,
+                         Float4{.x = 0.25F, .y = 0.5F, .z = 0.75F, .w = 1.0F});  // oC1 (SRC1)
+  RbBlendControl src1_blend{};
+  src1_blend.set_color_src_blend(BlendFactor::kOne);
+  src1_blend.set_color_comb_fcn(BlendOp::kAdd);
+  src1_blend.set_color_dest_blend(BlendFactor::kSrc1Color);
+  src1_blend.set_alpha_src_blend(BlendFactor::kOne);
+  src1_blend.set_alpha_comb_fcn(BlendOp::kAdd);
+  src1_blend.set_alpha_dest_blend(BlendFactor::kZero);
+  regs.Write(Register::kRbBlendControl0, src1_blend.raw);
+  gpu.OnDraw(full_quad);
+  CHECK(gpu.Stats().tier_b_passes == tier_b_before_ds);
+
+  constexpr std::uint32_t k_ds_fb = 0x00960000U;
+  ResolveInfo ds_res{};
+  ds_res.copy_control.set_copy_command(CopyCommand::kConvert);
+  ds_res.copy_control.set_copy_src_select(0U);
+  ds_res.copy_control.set_copy_sample_select(CopySampleSelect::kSample0);
+  ds_res.copy_control.set_color_clear_enable(true);
+  ds_res.copy_control.set_clear_mask(0xFU);
+  ds_res.copy_dest_base_phys = k_ds_fb;
+  ds_res.copy_dest_pitch.set_copy_dest_pitch(k_pt_w);
+  ds_res.copy_dest_pitch.set_copy_dest_height(k_pt_h);
+  ds_res.copy_dest_info.set_copy_dest_format(ColorFormat::k_8_8_8_8);
+  ds_res.copy_dest_info.set_copy_dest_endian(Endian::kNone);
+  ds_res.surface_info = regs.rb_surface_info();
+  ds_res.source_color_info = regs.rb_color_info(0U);
+  ds_res.source_depth_info = regs.rb_depth_info();
+  ds_res.window_scissor = regs.GetWindowScissor();
+  gpu.OnResolve(ds_res);
+
+  SwapSurfaceInfo swap_ds{};
+  swap_ds.frontbuffer_ptr = k_ds_fb;
+  swap_ds.width = k_pt_w;
+  swap_ds.height = k_pt_h;
+  swap_ds.fetch_words = MakeTexFetch2D(k_ds_fb, k_pt_w, k_pt_h, TextureFormat::k_8_8_8_8,
+                                       Endian::kNone, /*tiled=*/true, 0x688U)
+                            .words;
+  swap_ds.has_fetch = true;
+  (void)gpu.SwapSurface(swap_ds);
+  REQUIRE(gpu.ReadbackLastFrameRGBA8(&rgba));
+  // Expected: oC0 + dst * oC1 = (0.8 + 0.1, 0.2 + 0.4, 0.1 + 0.3) = (0.9, 0.6, 0.4) ->
+  // (230,153,102)
+  const auto p_ds = SampleRgba8(rgba, k_pt_w, 64U, 96U);
+  CHECK(p_ds[0] >= 220U);
+  CHECK(p_ds[0] <= 240U);
+  CHECK(p_ds[1] >= 143U);
+  CHECK(p_ds[1] <= 163U);
+  CHECK(p_ds[2] >= 92U);
+  CHECK(p_ds[2] <= 112U);
+
+  // MRT + Dual-Source conflict must automatically escalate to Tier-B ROV!
+  RbColorInfo ci1{};
+  ci1.set_color_base(512U);
+  ci1.set_color_format(ColorRenderTargetFormat::k_8_8_8_8);
+  regs.Write(Register::kRbColor1Info, ci1.raw);
+  RbColorMask mrt_mask{};
+  mrt_mask.set_write_mask(0U, 0xFU);
+  mrt_mask.set_write_mask(1U, 0xFU);
+  regs.Write(Register::kRbColorMask, mrt_mask.raw);
+  gpu.OnDraw(full_quad);
+  CHECK(gpu.Stats().tier_b_passes > tier_b_before_ds);
+
+  // 4. Dynamic 6-face cubemap resolve slice isolation + Tier-A 20e4 depth-as-color resolve.
+  regs.Write(Register::kRbBlendControl0, off_blend.raw);
+  ConfigureStandardPassState(regs, 64U, 64U, /*color_base=*/0U, /*depth_base=*/512U);
+  {
+    PaScScissorCoord tl{};
+    PaScScissorCoord br{};
+    br.set_x(64U);
+    br.set_y(64U);
+    regs.Write(Register::kPaScWindowScissorTl, tl.raw);
+    regs.Write(Register::kPaScWindowScissorBr, br.raw);
+  }
+  gpu.OnShaderLoad(ShaderType::kPixel, 0x82000U, ps_passthrough);
+  constexpr std::uint32_t k_cube_base = 0x00A00000U;
+  constexpr std::uint32_t k_cube_slice_bytes = 64U * 64U * 4U;
+  std::memset(mem.TranslatePhysical(k_cube_base), 0, k_cube_slice_bytes * 6U);
+
+  constexpr std::uint32_t k_vb_red = 0x009C0000U;
+  constexpr std::uint32_t k_vb_grn = 0x009D0000U;
+  const std::array<VertexPosColor4, 6U> red_q = {{
+      {-1.0F, 1.0F, 0.5F, 1.0F, 1.0F, 0.0F, 0.0F, 1.0F},
+      {1.0F, 1.0F, 0.5F, 1.0F, 1.0F, 0.0F, 0.0F, 1.0F},
+      {-1.0F, -1.0F, 0.5F, 1.0F, 1.0F, 0.0F, 0.0F, 1.0F},
+      {1.0F, 1.0F, 0.5F, 1.0F, 1.0F, 0.0F, 0.0F, 1.0F},
+      {1.0F, -1.0F, 0.5F, 1.0F, 1.0F, 0.0F, 0.0F, 1.0F},
+      {-1.0F, -1.0F, 0.5F, 1.0F, 1.0F, 0.0F, 0.0F, 1.0F},
+  }};
+  const std::array<VertexPosColor4, 6U> grn_q = {{
+      {-1.0F, 1.0F, 0.5F, 1.0F, 0.0F, 1.0F, 0.0F, 1.0F},
+      {1.0F, 1.0F, 0.5F, 1.0F, 0.0F, 1.0F, 0.0F, 1.0F},
+      {-1.0F, -1.0F, 0.5F, 1.0F, 0.0F, 1.0F, 0.0F, 1.0F},
+      {1.0F, 1.0F, 0.5F, 1.0F, 0.0F, 1.0F, 0.0F, 1.0F},
+      {1.0F, -1.0F, 0.5F, 1.0F, 0.0F, 1.0F, 0.0F, 1.0F},
+      {-1.0F, -1.0F, 0.5F, 1.0F, 0.0F, 1.0F, 0.0F, 1.0F},
+  }};
+  WriteBeVertices(mem, k_vb_red, red_q);
+  WriteBeVertices(mem, k_vb_grn, grn_q);
+
+  // Face 0 (red) and Face 3 (green) resolved into the same cubemap base via copy_dest_slice.
+  ConfigureVfc(regs, 0U, k_vb_red, static_cast<std::uint32_t>(red_q.size() * 8U), Endian::k8in32);
+  gpu.OnDraw(full_quad);
+  ResolveInfo cube_res{};
+  cube_res.copy_control.set_copy_command(CopyCommand::kConvert);
+  cube_res.copy_control.set_copy_src_select(0U);
+  cube_res.copy_control.set_copy_sample_select(CopySampleSelect::kSample0);
+  cube_res.copy_control.set_color_clear_enable(true);
+  cube_res.copy_control.set_clear_mask(0xFU);
+  cube_res.copy_dest_base_phys = k_cube_base;
+  cube_res.copy_dest_pitch.set_copy_dest_pitch(64U);
+  cube_res.copy_dest_pitch.set_copy_dest_height(64U);
+  cube_res.copy_dest_info.set_copy_dest_format(ColorFormat::k_8_8_8_8);
+  cube_res.copy_dest_info.set_copy_dest_endian(Endian::kNone);
+  cube_res.copy_dest_info.set_copy_dest_array(true);
+  cube_res.copy_dest_info.set_copy_dest_slice(0U);
+  cube_res.surface_info = regs.rb_surface_info();
+  cube_res.source_color_info = regs.rb_color_info(0U);
+  cube_res.source_depth_info = regs.rb_depth_info();
+  cube_res.window_scissor = regs.GetWindowScissor();
+  gpu.OnResolve(cube_res);
+
+  ConfigureVfc(regs, 0U, k_vb_grn, static_cast<std::uint32_t>(grn_q.size() * 8U), Endian::k8in32);
+  gpu.OnDraw(full_quad);
+  cube_res.copy_dest_info.set_copy_dest_slice(3U);
+  gpu.OnResolve(cube_res);
+
+  // Tier-A 20e4 depth-as-color (0..39 <-> 40..79) cross-role resolve.
+  RbDepthInfo d20{};
+  d20.set_depth_base(512U);
+  d20.set_depth_format(DepthRenderTargetFormat::kD24FS8);
+  regs.Write(Register::kRbDepthInfo, d20.raw);
+  RbDepthControl dc{};
+  dc.set_z_enable(true);
+  dc.set_z_write_enable(true);
+  dc.set_z_func(CompareFunction::kAlways);
+  regs.Write(Register::kRbDepthControl, dc.raw);
+  gpu.OnDraw(full_quad);
+
+  constexpr std::uint32_t k_depth_as_color_dest = 0x00A40000U;
+  std::memset(mem.TranslatePhysical(k_depth_as_color_dest), 0, 64U * 64U * 4U);
+  ResolveInfo dac_res{};
+  dac_res.copy_control.set_copy_command(CopyCommand::kConvert);
+  dac_res.copy_control.set_copy_src_select(0U);  // Color source pointing at depth eDRAM base!
+  dac_res.copy_control.set_copy_sample_select(CopySampleSelect::kSample0);
+  dac_res.copy_dest_base_phys = k_depth_as_color_dest;
+  dac_res.copy_dest_pitch.set_copy_dest_pitch(64U);
+  dac_res.copy_dest_pitch.set_copy_dest_height(64U);
+  dac_res.copy_dest_info.set_copy_dest_format(ColorFormat::k_8_8_8_8);
+  dac_res.copy_dest_info.set_copy_dest_endian(Endian::kNone);
+  dac_res.surface_info = regs.rb_surface_info();
+  dac_res.source_color_info.set_color_base(512U);
+  dac_res.source_color_info.set_color_format(ColorRenderTargetFormat::k_8_8_8_8);
+  dac_res.source_depth_info = regs.rb_depth_info();
+  dac_res.window_scissor = regs.GetWindowScissor();
+  gpu.OnResolve(dac_res);
+
+  // Flush GPU so guestRAMBuffer writes from cubemap & depth-as-color resolves are visible on CPU.
+  gpu.OnFlushPendingWork();
+  const auto* face0_words =
+      reinterpret_cast<const std::uint32_t*>(mem.TranslatePhysical(k_cube_base));
+  const auto* face1_words = reinterpret_cast<const std::uint32_t*>(
+      mem.TranslatePhysical(k_cube_base + k_cube_slice_bytes));
+  const auto* face3_words = reinterpret_cast<const std::uint32_t*>(
+      mem.TranslatePhysical(k_cube_base + (3U * k_cube_slice_bytes)));
+  CHECK(face0_words[0] == 0xFF0000FFU);  // Face 0 = red
+  CHECK(face1_words[0] == 0x00000000U);  // Face 1 = untouched
+  CHECK(face3_words[0] == 0xFF00FF00U);  // Face 3 = green
+
+  // Depth 0.5 in 20e4 (shifted << 8 for 24-bit depth + 8-bit stencil) at swapped tile column!
+  const std::uint32_t expected_20e4_word = (Float32To20e4(0.5F) << 8U);
+  const auto* dac_words =
+      reinterpret_cast<const std::uint32_t*>(mem.TranslatePhysical(k_depth_as_color_dest));
+  bool found_20e4_depth_word = false;
+  for (std::size_t idx = 0U; idx < 64U * 64U; ++idx) {
+    if (dac_words[idx] == expected_20e4_word) {
+      found_20e4_depth_word = true;
+      break;
+    }
+  }
+  CHECK(found_20e4_depth_word);
+
+  gpu.Shutdown();
+}
+
+TEST_CASE("S7-APP-01.1: GPU CVar hooks (texture_cache_budget_mib & compiler_threads)",
+          "[gpu][cvar][s7]") {
+  RegisterTextureCacheCVars();
+  RegisterShaderCacheCVars();
+  auto& reg = xello::base::CVarRegistry::Instance();
+
+  const auto orig_budget = reg.Get<std::uint64_t>("gpu.texture_cache_budget_mib").value_or(1536ULL);
+  const auto orig_threads = reg.Get<std::uint64_t>("gpu.compiler_threads").value_or(2ULL);
+
+  // Restore defaults on scope exit so sibling tests always see clean defaults.
+  struct RestoreGuard {
+    std::uint64_t budget;
+    std::uint64_t threads;
+    ~RestoreGuard() {
+      auto& r = xello::base::CVarRegistry::Instance();
+      (void)r.Set<std::uint64_t>("gpu.texture_cache_budget_mib", budget,
+                                 xello::base::CVarSource::kRuntimeOverride);
+      (void)r.Set<std::uint64_t>("gpu.compiler_threads", threads,
+                                 xello::base::CVarSource::kRuntimeOverride);
+    }
+  } guard{.budget = orig_budget, .threads = orig_threads};
+
+  // 1. gpu.texture_cache_budget_mib: default 1536 MiB, clamped to [64, 8192] MiB, live update.
+  REQUIRE(reg.Find("gpu.texture_cache_budget_mib").has_value());
+  CHECK(GetConfiguredTextureCacheBudgetBytes() == orig_budget * 1024ULL * 1024ULL);
+
+  REQUIRE(reg.Set<std::uint64_t>("gpu.texture_cache_budget_mib", 512ULL,
+                                 xello::base::CVarSource::kRuntimeOverride));
+  CHECK(GetConfiguredTextureCacheBudgetBytes() == 512ULL * 1024ULL * 1024ULL);
+
+  REQUIRE(reg.Set<std::uint64_t>("gpu.texture_cache_budget_mib", 8ULL,
+                                 xello::base::CVarSource::kRuntimeOverride));
+  CHECK(GetConfiguredTextureCacheBudgetBytes() == 64ULL * 1024ULL * 1024ULL);
+
+  REQUIRE(reg.Set<std::uint64_t>("gpu.texture_cache_budget_mib", 99999ULL,
+                                 xello::base::CVarSource::kRuntimeOverride));
+  CHECK(GetConfiguredTextureCacheBudgetBytes() == 8192ULL * 1024ULL * 1024ULL);
+
+  // 2. gpu.compiler_threads: default 2, clamped to [1, 8], live update.
+  REQUIRE(reg.Find("gpu.compiler_threads").has_value());
+  CHECK(GetConfiguredCompilerThreads() ==
+        std::clamp<std::uint32_t>(static_cast<std::uint32_t>(orig_threads), 1U, 8U));
+
+  REQUIRE(reg.Set<std::uint64_t>("gpu.compiler_threads", 4ULL,
+                                 xello::base::CVarSource::kRuntimeOverride));
+  CHECK(GetConfiguredCompilerThreads() == 4U);
+
+  REQUIRE(reg.Set<std::uint64_t>("gpu.compiler_threads", 0ULL,
+                                 xello::base::CVarSource::kRuntimeOverride));
+  CHECK(GetConfiguredCompilerThreads() == 1U);
+
+  REQUIRE(reg.Set<std::uint64_t>("gpu.compiler_threads", 32ULL,
+                                 xello::base::CVarSource::kRuntimeOverride));
+  CHECK(GetConfiguredCompilerThreads() == 8U);
+}
+
+TEST_CASE("S7-GPU-01..05 Live Metal 4.1: 16b index, 2x/3x scale, HDR, VRR, PWL & UINT16 FP32",
+          "[gpu][metal4][s7]") {
+  if (!RequireLiveMetal4Device()) {
+    SKIP("No Apple Silicon Metal 4 device available in sandbox.");
+  }
+
+  xello::memory::Memory mem;
+  REQUIRE(mem.Initialize());
+
+  constexpr std::uint32_t k_w = 64U;
+  constexpr std::uint32_t k_h = 64U;
+  Metal4GraphicsConfig cfg{};
+  cfg.default_width = k_w;
+  cfg.default_height = k_h;
+  cfg.enable_mmio_hooks = false;
+  cfg.start_command_processor_thread = false;
+  cfg.enable_vblank_thread = false;
+  cfg.enable_readback_capture = true;
+  Metal4GraphicsSystem gpu(cfg);
+  REQUIRE(gpu.Initialize(&mem));
+
+  const auto vs_ucode = BuildPosColorVsUcode();
+  const auto ps_ucode = BuildPassThroughPsUcode();
+  gpu.OnShaderLoad(ShaderType::kVertex, 0x00200000U, vs_ucode);
+  gpu.OnShaderLoad(ShaderType::kPixel, 0x00201000U, ps_ucode);
+
+  auto& regs = gpu.command_processor()->register_file();
+
+  // ---------------------------------------------------------------------------
+  // 1. [S7-GPU-01] Live 16-bit indexed draw with Endian::k8in32 at 2-byte-aligned phys_addr + 2
+  // ---------------------------------------------------------------------------
+  {
+    constexpr std::uint32_t k_vb_phys = 0x00B00000U;
+    constexpr std::uint32_t k_ib_phys_base = 0x00B04000U;
+    // Vertices 0..2 = RED fullscreen triangle, vertices 3..5 = GREEN fullscreen triangle.
+    const std::array<VertexPosColor4, 6U> verts = {{
+        VertexPosColor4(-1.0F, -1.0F, 0.5F, 1.0F, 1.0F, 0.0F, 0.0F, 1.0F),
+        VertexPosColor4(3.0F, -1.0F, 0.5F, 1.0F, 1.0F, 0.0F, 0.0F, 1.0F),
+        VertexPosColor4(-1.0F, 3.0F, 0.5F, 1.0F, 1.0F, 0.0F, 0.0F, 1.0F),
+        VertexPosColor4(-1.0F, -1.0F, 0.5F, 1.0F, 0.0F, 1.0F, 0.0F, 1.0F),
+        VertexPosColor4(3.0F, -1.0F, 0.5F, 1.0F, 0.0F, 1.0F, 0.0F, 1.0F),
+        VertexPosColor4(-1.0F, 3.0F, 0.5F, 1.0F, 0.0F, 1.0F, 0.0F, 1.0F),
+    }};
+    WriteBeVertices(mem, k_vb_phys, verts);
+
+    // Encode guest 16-bit index stream starting at phys + 2 (halfword 1) under Endian::k8in32:
+    //   Under Endian::k8in32, after the 32-bit byte-swap [b0,b1,b2,b3] -> [b3,b2,b1,b0], logical
+    //   halfword 0 (phys+0) is the LOW 16 bits and logical halfword 1 (phys+2) is the HIGH 16
+    //   bits of the 32-bit word:
+    //     word 0 (phys+0..3): logical (hw1 << 16) | hw0 = (3 << 16) | 0 -> hw0=0, hw1=3
+    //     word 1 (phys+4..7): logical (hw3 << 16) | hw2 = (5 << 16) | 4 -> hw2=4, hw3=5
+    //   Reading 3 indices at phys+2 (logical halfwords 1, 2, 3) under k8in32 MUST yield
+    //   {3, 4, 5} (GREEN)! (Without the S7-GPU-01 (hw ^ 1) swap, phys+2 reads {0, 5, 4} = mixed!)
+    auto* ib_words = reinterpret_cast<std::uint32_t*>(mem.TranslatePhysical(k_ib_phys_base));
+    ib_words[0] = GpuEndianSwap32((3U << 16U) | 0U, Endian::k8in32);
+    ib_words[1] = GpuEndianSwap32((5U << 16U) | 4U, Endian::k8in32);
+    mem.dirty_tracker().MarkRangeDirty(k_ib_phys_base, 8U);
+
+    ConfigureStandardPassState(regs, k_w, k_h, 0U, 512U);
+    ConfigureVfc(regs, 0U, k_vb_phys, static_cast<std::uint32_t>(verts.size() * 8U),
+                 Endian::k8in32);
+    DrawCallInfo draw{};
+    draw.primitive_type = PrimitiveType::kTriangleList;
+    draw.index_source = IndexSource::kDma;
+    draw.index_format = IndexFormat::kInt16;
+    draw.index_endian = Endian::k8in32;
+    draw.index_buffer_phys_addr = k_ib_phys_base + 2U;
+    draw.index_count = 3U;
+    gpu.OnDraw(draw);
+    (void)gpu.Swap(0U, k_w, k_h);
+
+    std::vector<std::uint8_t> rgba;
+    std::uint32_t out_w = 0U;
+    std::uint32_t out_h = 0U;
+    REQUIRE(gpu.ReadbackLastFrameRGBA8(&rgba, &out_w, &out_h));
+    REQUIRE(out_w == k_w);
+    REQUIRE(out_h == k_h);
+    const auto px = SampleRgba8(rgba, out_w, 32U, 32U);
+    CHECK(static_cast<int>(px[0]) <= 5);
+    CHECK(static_cast<int>(px[1]) >= 250);
+    CHECK(static_cast<int>(px[2]) <= 5);
+  }
+
+  // ---------------------------------------------------------------------------
+  // 2. [S7-GPU-02] 2x/3x resolution_scale on PNG readbacks (kSpatial/kTemporal/kNone) &
+  //    CAMetalLayer.drawableSize updates
+  // ---------------------------------------------------------------------------
+  {
+    constexpr std::uint32_t k_fb_sdr = 0x00B20000U;
+    auto* fb_ram = reinterpret_cast<std::uint32_t*>(mem.TranslatePhysical(k_fb_sdr));
+    // Solid RGBA = (40, 180, 220, 255).
+    const std::uint32_t solid_px = 40U | (180U << 8U) | (220U << 16U) | (255U << 24U);
+    std::fill_n(fb_ram, k_w * k_h, solid_px);
+    mem.dirty_tracker().MarkRangeDirty(k_fb_sdr, k_w * k_h * 4U);
+    const TextureFetchConstant tfc_sdr =
+        MakeTexFetch2D(k_fb_sdr, k_w, k_h, TextureFormat::k_8_8_8_8, Endian::kNone, false, 0x688U);
+    SwapSurfaceInfo swap_sdr{};
+    swap_sdr.frontbuffer_ptr = k_fb_sdr;
+    swap_sdr.width = k_w;
+    swap_sdr.height = k_h;
+    swap_sdr.fetch_words = tfc_sdr.words;
+    swap_sdr.has_fetch = true;
+
+    for (const UpscalerMode mode :
+         {UpscalerMode::kSpatial, UpscalerMode::kTemporal, UpscalerMode::kNone}) {
+      gpu.SetUpscalerMode(mode);
+      for (const std::uint32_t scale : {2U, 3U}) {
+        gpu.SetResolutionScale(scale);
+        (void)gpu.SwapSurface(swap_sdr);
+        std::vector<std::uint8_t> rgba;
+        std::uint32_t out_w = 0U;
+        std::uint32_t out_h = 0U;
+        REQUIRE(gpu.ReadbackLastFrameRGBA8(&rgba, &out_w, &out_h));
+        CHECK(out_w == k_w * scale);
+        CHECK(out_h == k_h * scale);
+        const auto px = SampleRgba8(rgba, out_w, out_w / 2U, out_h / 2U);
+        CHECK(std::abs(static_cast<int>(px[0]) - 40) <= 6);
+        CHECK(std::abs(static_cast<int>(px[1]) - 180) <= 6);
+        CHECK(std::abs(static_cast<int>(px[2]) - 220) <= 6);
+      }
+    }
+    gpu.SetResolutionScale(1U);
+
+    // Verify CAMetalLayer.drawableSize tracks 2x/3x scale and restores cleanly at 1x.
+    @autoreleasepool {
+      CAMetalLayer* layer = [CAMetalLayer layer];
+      layer.device = MTLCreateSystemDefaultDevice();
+      layer.drawableSize = CGSizeMake(k_w, k_h);
+      REQUIRE(gpu.AttachPresentationLayer((__bridge void*)layer));
+      gpu.SetResolutionScale(2U);
+      CHECK(static_cast<std::uint32_t>(layer.drawableSize.width) == k_w * 2U);
+      CHECK(static_cast<std::uint32_t>(layer.drawableSize.height) == k_h * 2U);
+      gpu.SetResolutionScale(3U);
+      CHECK(static_cast<std::uint32_t>(layer.drawableSize.width) == k_w * 3U);
+      CHECK(static_cast<std::uint32_t>(layer.drawableSize.height) == k_h * 3U);
+      gpu.SetResolutionScale(1U);
+      CHECK(static_cast<std::uint32_t>(layer.drawableSize.width) == k_w);
+      CHECK(static_cast<std::uint32_t>(layer.drawableSize.height) == k_h);
+      gpu.DetachPresentationLayer();
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 3. [S7-GPU-03] Unclamped linear HDR passthrough (> 1.0) through swizzle_bake + MetalFX HDR +
+  //    ACES+sRGB HDR readback
+  // ---------------------------------------------------------------------------
+  {
+    const auto f16 = [](float v) -> std::uint16_t {
+      return std::bit_cast<std::uint16_t>(static_cast<_Float16>(v));
+    };
+
+    // 3a. HDR RGBA16Float frontbuffer with >1.0 peak (4.0, 1.0, 0.25) -> ACES+sRGB distinguishes
+    //     4.0 (~248) cleanly from 1.0 (~232) and 0.25 (~165).
+    constexpr std::uint32_t k_fb_hdr = 0x00B40000U;
+    auto* hdr_ram = mem.TranslatePhysical(k_fb_hdr);
+    const std::array<std::uint16_t, 4U> hdr_px = {f16(4.0F), f16(1.0F), f16(0.25F), f16(1.0F)};
+    for (std::uint32_t y = 0U; y < k_h; ++y) {
+      for (std::uint32_t x = 0U; x < k_w; ++x) {
+        std::memcpy(hdr_ram + ((y * k_w + x) * 8U), hdr_px.data(), sizeof(hdr_px));
+      }
+    }
+    mem.dirty_tracker().MarkRangeDirty(k_fb_hdr, k_w * k_h * 8U);
+    const TextureFetchConstant tfc_hdr = MakeTexFetch2D(
+        k_fb_hdr, k_w, k_h, TextureFormat::k_16_16_16_16_FLOAT, Endian::kNone, false, 0x688U);
+    SwapSurfaceInfo swap_hdr{};
+    swap_hdr.frontbuffer_ptr = k_fb_hdr;
+    swap_hdr.width = k_w;
+    swap_hdr.height = k_h;
+    swap_hdr.fetch_words = tfc_hdr.words;
+    swap_hdr.has_fetch = true;
+    (void)gpu.SwapSurface(swap_hdr);
+    std::vector<std::uint8_t> rgba;
+    REQUIRE(gpu.ReadbackLastFrameRGBA8(&rgba));
+    const auto p_hi = SampleRgba8(rgba, k_w, 32U, 32U);
+    CHECK(p_hi[0] >= 242U);                                 // ACES+sRGB(4.0) ~= 248
+    CHECK(std::abs(static_cast<int>(p_hi[1]) - 232) <= 6);  // ACES+sRGB(1.0) ~= 232
+    CHECK(std::abs(static_cast<int>(p_hi[2]) - 165) <= 6);  // ACES+sRGB(0.25) ~= 165
+    CHECK(p_hi[0] > p_hi[1] + 8U);                          // Distinct >1.0 highlight roll-off!
+
+    // 3b. Non-identity swizzled (BGR -> RGB: swiz 0x64A) HDR RGBA16Float at 2x resolution_scale
+    //     forces swizzle_bake -> k_present_output_linear_hdr_passthrough -> MetalFX kHdr -> ACES.
+    //     R channel reads input B (0.25 -> ~165), B channel reads input R (4.0 -> ~248 > 232)!
+    const TextureFetchConstant tfc_hdr_swz = MakeTexFetch2D(
+        k_fb_hdr, k_w, k_h, TextureFormat::k_16_16_16_16_FLOAT, Endian::kNone, false, 0x60AU);
+    SwapSurfaceInfo swap_hdr_swz = swap_hdr;
+    swap_hdr_swz.fetch_words = tfc_hdr_swz.words;
+    gpu.SetUpscalerMode(UpscalerMode::kSpatial);
+    gpu.SetResolutionScale(2U);
+    (void)gpu.SwapSurface(swap_hdr_swz);
+    std::uint32_t out_w = 0U;
+    std::uint32_t out_h = 0U;
+    REQUIRE(gpu.ReadbackLastFrameRGBA8(&rgba, &out_w, &out_h));
+    REQUIRE(out_w == k_w * 2U);
+    REQUIRE(out_h == k_h * 2U);
+    const auto p_swz = SampleRgba8(rgba, out_w, out_w / 2U, out_h / 2U);
+    CHECK(std::abs(static_cast<int>(p_swz[0]) - 165) <= 6);  // Swizzled R <- B (0.25)
+    CHECK(std::abs(static_cast<int>(p_swz[1]) - 232) <= 6);  // Swizzled G <- G (1.0)
+    CHECK(p_swz[2] >= 242U);                                 // Swizzled B <- R (4.0 unclamped!)
+    CHECK(p_swz[2] > p_swz[1] + 8U);
+    gpu.SetResolutionScale(1U);
+  }
+
+  // ---------------------------------------------------------------------------
+  // 4. [S7-GPU-04] Triple-buffered VRR rapid ticks + RGB10A2Unorm snapshot + attach/detach
+  // ---------------------------------------------------------------------------
+  {
+    constexpr std::uint32_t k_fb_10b = 0x00B60000U;
+    auto* fb10 = reinterpret_cast<std::uint32_t*>(mem.TranslatePhysical(k_fb_10b));
+    const std::uint32_t word10 = 768U | (512U << 10U) | (256U << 20U) | (3U << 30U);
+    std::fill_n(fb10, k_w * k_h, word10);
+    mem.dirty_tracker().MarkRangeDirty(k_fb_10b, k_w * k_h * 4U);
+    const TextureFetchConstant tfc_10b = MakeTexFetch2D(
+        k_fb_10b, k_w, k_h, TextureFormat::k_2_10_10_10, Endian::kNone, false, 0x688U);
+    SwapSurfaceInfo swap_10b{};
+    swap_10b.frontbuffer_ptr = k_fb_10b;
+    swap_10b.width = k_w;
+    swap_10b.height = k_h;
+    swap_10b.fetch_words = tfc_10b.words;
+    swap_10b.has_fetch = true;
+
+    @autoreleasepool {
+      CAMetalLayer* layer = [CAMetalLayer layer];
+      layer.device = MTLCreateSystemDefaultDevice();
+      layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+      layer.drawableSize = CGSizeMake(128.0, 128.0);
+      layer.framebufferOnly = NO;
+      layer.maximumDrawableCount = 3;
+
+      std::vector<id<CAMetalDrawable>> drawables;
+      for (int i = 0; i < 3; ++i) {
+        id<CAMetalDrawable> d = [layer nextDrawable];
+        REQUIRE(d != nil);
+        drawables.push_back(d);
+      }
+
+      REQUIRE(gpu.AttachPresentationLayer((__bridge void*)layer));
+      gpu.SetUpscalerMode(UpscalerMode::kSpatial);
+      (void)gpu.SwapSurface(swap_10b);
+
+      // Fire 3 consecutive rapid VRR ticks exercising all 3 triple-buffered VRR slots, per-cmdbuf
+      // MetalFX fences, and 16-slot present_params_buf without blocking or racing.
+      const double base_ts = CACurrentMediaTime();
+      for (int i = 0; i < 3; ++i) {
+        DisplayLinkUpdate upd{};
+        upd.drawable_handle = (__bridge void*)drawables[static_cast<std::size_t>(i)];
+        upd.drawable_texture_handle =
+            (__bridge void*)drawables[static_cast<std::size_t>(i)].texture;
+        upd.drawable_width = 128U;
+        upd.drawable_height = 128U;
+        upd.target_timestamp_s = base_ts + (0.008 * static_cast<double>(i + 1));
+        upd.target_presentation_timestamp_s = upd.target_timestamp_s + 0.008;
+        gpu.display_link()->DispatchSyntheticUpdateForTesting(upd);
+      }
+      const Metal4GraphicsStats st = gpu.Stats();
+      CHECK(st.display_link.frames_presented >= 3U);
+      CHECK(st.metalfx.spatial_passes_encoded >= 3U);
+
+      gpu.DetachPresentationLayer();
+      // Rapid re-attach + immediate detach must remain 100% safe.
+      REQUIRE(gpu.AttachPresentationLayer((__bridge void*)layer));
+      gpu.DetachPresentationLayer();
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 5. [S7-GPU-05] 1-LSB PWL black pedestal -> 0 (code=2 preserved), UINT16 FP32 with
+  //    exp_adjust=-16, and PipelineCache Open/CloseTitleArchive concurrent stress
+  // ---------------------------------------------------------------------------
+  {
+    // 5a. 1-LSB PWL black pedestal (code 1) snaps cleanly to 0, while code 2 preserves sRGB ~6.
+    constexpr std::uint32_t k_fb_pwl = 0x00B80000U;
+    auto* pwl_ram = reinterpret_cast<std::uint32_t*>(mem.TranslatePhysical(k_fb_pwl));
+    for (std::uint32_t y = 0U; y < k_h; ++y) {
+      for (std::uint32_t x = 0U; x < k_w; ++x) {
+        // Top half: PWL code 1 (1-LSB black pedestal); bottom half: PWL code 2 (dark detail).
+        const std::uint32_t c = (y < 32U) ? 1U : 2U;
+        pwl_ram[y * k_w + x] = c | (c << 8U) | (c << 16U) | (255U << 24U);
+      }
+    }
+    mem.dirty_tracker().MarkRangeDirty(k_fb_pwl, k_w * k_h * 4U);
+    const TextureFetchConstant tfc_pwl = MakeTexFetch2D(
+        k_fb_pwl, k_w, k_h, TextureFormat::k_8_8_8_8, Endian::kNone, false, 0x688U,
+        TextureSign::kGamma, TextureSign::kGamma, TextureSign::kGamma, TextureSign::kUnsigned);
+    SwapSurfaceInfo swap_pwl{};
+    swap_pwl.frontbuffer_ptr = k_fb_pwl;
+    swap_pwl.width = k_w;
+    swap_pwl.height = k_h;
+    swap_pwl.fetch_words = tfc_pwl.words;
+    swap_pwl.has_fetch = true;
+    (void)gpu.SwapSurface(swap_pwl);
+    std::vector<std::uint8_t> rgba;
+    REQUIRE(gpu.ReadbackLastFrameRGBA8(&rgba));
+    const auto p_pedestal = SampleRgba8(rgba, k_w, 32U, 16U);
+    const auto p_code2 = SampleRgba8(rgba, k_w, 32U, 48U);
+    CHECK(p_pedestal[0] == 0U);
+    CHECK(p_pedestal[1] == 0U);
+    CHECK(p_pedestal[2] == 0U);
+    CHECK(p_code2[0] >= 5U);
+    CHECK(p_code2[0] <= 8U);
+
+    // 5b. UINT16 texture with num_format=1 (integer) and exp_adjust=-16 stays in RGBA32Float
+    //     (preserving exact 16-bit precision & non-zero values where FP16 underflows/truncates).
+    //     Use 32x16 linear k_16_16_16_16 (32 * 8 B = 256 B/row exact Xenos linear row pitch)
+    //     and texture fetch slot 1 (dwords 6..11, disjoint from vf0 at dwords 0..1).
+    constexpr std::uint32_t k_u16_phys = 0x00BA0000U;
+    constexpr std::uint32_t k_u16_w = 32U;
+    constexpr std::uint32_t k_u16_h = 16U;
+    auto* u16_ram = reinterpret_cast<std::uint16_t*>(mem.TranslatePhysical(k_u16_phys));
+    // R = 49152 (0.75 * 65536), G = 32768 (0.50 * 65536), B = 16384 (0.25 * 65536), A = 65535.
+    // With exp_adjust = -16 (2^-16), FP32 yields exact (0.75, 0.50, 0.25, ~1.0);
+    // under old FP16, exp_adjust=-16 flushed small 16-bit codes to subnormal/zero and truncated
+    // lower mantissa bits!
+    for (std::uint32_t i = 0U; i < k_u16_w * k_u16_h; ++i) {
+      u16_ram[i * 4U + 0U] = 49152U;
+      u16_ram[i * 4U + 1U] = 32768U;
+      u16_ram[i * 4U + 2U] = 16384U;
+      u16_ram[i * 4U + 3U] = 65535U;
+    }
+    mem.dirty_tracker().MarkRangeDirty(k_u16_phys, k_u16_w * k_u16_h * 8U);
+    TextureFetchConstant tfc_u16 = MakeTexFetch2D(
+        k_u16_phys, k_u16_w, k_u16_h, TextureFormat::k_16_16_16_16, Endian::kNone, false, 0x688U);
+    // Set SQ_TEX_3 bit 0 = 1 (num_format = integer) and SQ_TEX_3[18:13] = -16 (6-bit signed).
+    tfc_u16.words[3] = (tfc_u16.words[3] & ~(0x3FU << 13U)) | 1U |
+                       ((static_cast<std::uint32_t>(-16) & 0x3FU) << 13U);
+    REQUIRE(tfc_u16.num_format() == 1U);
+    REQUIRE(tfc_u16.exp_adjust() == -16);
+
+    const auto tex_ps = BuildSampleTex2DPsUcode(1U);
+    gpu.OnShaderLoad(ShaderType::kPixel, 0x00202000U, tex_ps);
+    constexpr std::uint32_t k_uv_vb = 0x00BC0000U;
+    const std::array<VertexPosColor4, 3U> uv_tri = {{
+        VertexPosColor4(-1.0F, -1.0F, 0.5F, 1.0F, 0.5F, 0.5F, 0.0F, 1.0F),
+        VertexPosColor4(3.0F, -1.0F, 0.5F, 1.0F, 0.5F, 0.5F, 0.0F, 1.0F),
+        VertexPosColor4(-1.0F, 3.0F, 0.5F, 1.0F, 0.5F, 0.5F, 0.0F, 1.0F),
+    }};
+    WriteBeVertices(mem, k_uv_vb, uv_tri);
+    ConfigureStandardPassState(regs, k_w, k_h, 0U, 512U);
+    ConfigureVfc(regs, 0U, k_uv_vb, static_cast<std::uint32_t>(uv_tri.size() * 8U), Endian::k8in32);
+    regs.SetTextureFetchConstant(1U, tfc_u16);
+    DrawCallInfo draw_u16{};
+    draw_u16.primitive_type = PrimitiveType::kTriangleList;
+    draw_u16.index_source = IndexSource::kAutoIndex;
+    draw_u16.index_count = 3U;
+    gpu.OnDraw(draw_u16);
+    (void)gpu.Swap(0U, k_w, k_h);
+    REQUIRE(gpu.ReadbackLastFrameRGBA8(&rgba));
+    const auto p_u16 = SampleRgba8(rgba, k_w, 32U, 32U);
+    CHECK(std::abs(static_cast<int>(p_u16[0]) - 191) <= 4);
+    CHECK(std::abs(static_cast<int>(p_u16[1]) - 128) <= 4);
+    CHECK(std::abs(static_cast<int>(p_u16[2]) - 64) <= 4);
+
+    // 5c. PipelineCache concurrent OpenTitleArchive / CloseTitleArchive + compile stress (verifies
+    //     flush_mutex -> compiler_serializer_mutex -> mutex lock order with zero deadlocks/races).
+    PipelineCache* pcache = gpu.pipeline_cache();
+    REQUIRE(pcache != nullptr);
+    const std::filesystem::path tmp_archive_dir =
+        std::filesystem::temp_directory_path() / "xello_s7_gpu05_archive_stress";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_archive_dir, ec);
+
+    std::atomic<bool> stop_stress{false};
+    std::thread archive_thread([&]() {
+      for (std::uint32_t i = 0U; i < 8U && !stop_stress.load(std::memory_order_acquire); ++i) {
+        (void)pcache->OpenTitleArchive(0x53370001U + (i & 1U), tmp_archive_dir);
+        pcache->CloseTitleArchive(/*flush_before_close=*/false);
+      }
+    });
+    const ShaderCompileResult vs_res = pcache->GetOrCompileShader(vs_ucode, ShaderType::kVertex);
+    const ShaderCompileResult ps_res = pcache->GetOrCompileShader(ps_ucode, ShaderType::kPixel);
+    REQUIRE(vs_res.ok);
+    REQUIRE(ps_res.ok);
+    for (int i = 0; i < 8; ++i) {
+      RenderPipelineKey key{};
+      key.vs_hash = vs_res.ucode_hash;
+      key.ps_hash = ps_res.ucode_hash;
+      key.color_target_mask = 0x1U;
+      key.attachments[0].format = ColorRenderTargetFormat::k_8_8_8_8;
+      key.attachments[0].write_mask = static_cast<std::uint8_t>(1U + (i % 15));
+      (void)pcache->GetOrCreateRenderPipeline(key);
+    }
+    stop_stress.store(true, std::memory_order_release);
+    archive_thread.join();
+    std::filesystem::remove_all(tmp_archive_dir, ec);
+  }
 
   gpu.Shutdown();
 }

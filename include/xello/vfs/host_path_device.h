@@ -34,6 +34,8 @@ class HostPathDevice final : public VfsDevice {
   ~HostPathDevice() override;
 
   VfsStatus Mount() override;
+  VfsStatus RenameEntry(std::string_view src_relative_path, std::string_view dst_relative_path,
+                        bool replace_if_exists) override;
 
   [[nodiscard]] bool IsReadOnly() const noexcept override { return read_only_; }
   [[nodiscard]] bool atomic_writes() const noexcept {

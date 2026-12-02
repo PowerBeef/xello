@@ -282,21 +282,18 @@ nonisolated final class BridgeInteropTests: XCTestCase {
 
   func testBug15NonDestructiveQuickOverridesPreserveSectionsAndCanonicalKeys() {
     let extracted = ProfileTomlService.extractQuickOverrides(from: Self.sampleMultiSectionToml)
-    XCTAssertEqual(extracted, ProfileQuickOverrides(edramMode: "auto", upscaler: "spatial"))
+    XCTAssertEqual(
+      extracted,
+      ProfileQuickOverrides(
+        edramMode: "auto", upscaler: "spatial", hdrEdr: "true", protectZero: "true", forceStereo: "false"
+      )
+    )
 
     let updated = ProfileQuickOverrides(
-      edramMode: "tier_b",
-      upscaler: "temporal",
-      hdrEdr: false,
-      protectZero: false,
-      forceStereo: true
+      edramMode: "tier_b", upscaler: "temporal", hdrEdr: "false", protectZero: "false", forceStereo: "true"
     )
     let merged = ProfileTomlService.mergingQuickOverrides(
-      updated,
-      into: Self.sampleMultiSectionToml,
-      titleName: "Halo 4",
-      titleIDHex: "4D530919",
-      engineFamily: "Blam!"
+      updated, into: Self.sampleMultiSectionToml, titleName: "Halo 4", titleIDHex: "4D530919", engineFamily: "Blam!"
     )
     XCTAssertNil(ProfileTomlService.validateSyntax(merged, expectedTitleID: 0x4D53_0919))
     for expected in [
@@ -310,6 +307,15 @@ nonisolated final class BridgeInteropTests: XCTestCase {
     XCTAssertFalse(merged.contains("metalfx_mode"))
     XCTAssertFalse(merged.contains("edr_enabled"))
     XCTAssertEqual(ProfileTomlService.extractNotes(from: merged), "Blam! Engine:\n- Multi-disc test")
+
+    let cleared = ProfileTomlService.mergingQuickOverrides(
+      ProfileQuickOverrides(), into: merged, titleName: "Halo 4", titleIDHex: "4D530919", engineFamily: "Blam!"
+    )
+    XCTAssertNil(ProfileTomlService.validateSyntax(cleared, expectedTitleID: 0x4D53_0919))
+    for omitted in ["hdr_edr", "protect_zero", "force_stereo"] {
+      XCTAssertFalse(cleared.contains(omitted))
+    }
+    XCTAssertTrue(cleared.contains("readback_mode = \"fast\""))
   }
 
   @MainActor

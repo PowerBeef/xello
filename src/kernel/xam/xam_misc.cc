@@ -39,6 +39,8 @@ constexpr std::uint32_t x_e_out_of_memory = 0x8007000EU;
 constexpr std::uint32_t x_e_invalid_arg = 0x80070057U;
 constexpr std::uint32_t x_e_not_impl = 0x80004001U;
 constexpr std::uint32_t x_app_id_xmp = 0x000000FAU;
+constexpr std::uint32_t x_app_id_xam = 0x000000FEU;
+constexpr std::uint32_t xam_msg_enable_inactivity_processing = 0x00021012U;
 constexpr std::uint32_t xmp_msg_override_bg_music = 0x00070002U;
 constexpr std::uint32_t xmp_msg_restore_bg_music = 0x00070003U;
 constexpr std::uint32_t xmp_msg_get_status = 0x00070009U;
@@ -412,14 +414,6 @@ void ExecuteSystemUiDialog(
     KernelState& ks, cpu::ppc::PPCContext& ctx, const UiDialogRequest& req,
     std::uint32_t overlapped_ptr,
     std::function<void(KernelState&, const UiDialogResponse&)> write_outputs = {}) {
-  XamState& xam = GetXamState(ks);
-  UiDialogResponse resp = xam.DispatchUiDialog(req);
-  const UiDialogKind dialog_kind = req.kind;
-  const std::uint32_t result_code = resp.result_code;
-  const std::uint32_t caller_tid =
-      (XThread::GetCurrentThread() != nullptr) ? XThread::GetCurrentThread()->thread_id() : 0U;
-  const bool defer_ui = (XThread::GetCurrentThread() != nullptr) || xam.force_async_ui_completion();
-
   if (overlapped_ptr != 0U &&
       (ks.memory() == nullptr ||
        !detail::IsGuestRangeAccessible(*ks.memory(), overlapped_ptr, sizeof(GuestXamOverlapped),
@@ -427,6 +421,14 @@ void ExecuteSystemUiDialog(
     ReturnU32(ctx, x_error_invalid_parameter);
     return;
   }
+
+  XamState& xam = GetXamState(ks);
+  UiDialogResponse resp = xam.DispatchUiDialog(req);
+  const UiDialogKind dialog_kind = req.kind;
+  const std::uint32_t result_code = resp.result_code;
+  const std::uint32_t caller_tid =
+      (XThread::GetCurrentThread() != nullptr) ? XThread::GetCurrentThread()->thread_id() : 0U;
+  const bool defer_ui = (XThread::GetCurrentThread() != nullptr) || xam.force_async_ui_completion();
 
   XELLO_LOG_DEBUG(base::LogCategory::kKernel,
                   "ExecuteSystemUiDialog(kind={}, user={}, flags=0x{:X}, ov=0x{:08X}, defer={}) "
@@ -791,6 +793,12 @@ void XMsgInProcessCall_Shim(KernelState& ks, cpu::ppc::PPCContext& ctx) {
           return;
         }
         break;
+    }
+  } else if (app_id == x_app_id_xam) {
+    if (message == xam_msg_enable_inactivity_processing) {
+      // XEnableScreenSaver / inactivity processing toggle: arg1 -> uint32_t enable_flag.
+      ReturnHResult(ctx, x_error_success);
+      return;
     }
   }
 
@@ -1889,6 +1897,7 @@ void ShutdownXam(KernelState& ks) {
       XamRegistry().erase(it);
     }
   }
+  detail::ShutdownXamNet(ks);
   ks.object_table().UnregisterGuestObject(xam_state_anchor_key);
   if (removed) {
     removed->Shutdown();

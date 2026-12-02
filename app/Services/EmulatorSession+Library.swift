@@ -58,6 +58,13 @@ extension EmulatorSession {
     refreshTelemetry()
   }
 
+  func updateNetworkMode(_ mode: NetworkModeOption) {
+    preferences.networkMode = mode
+    let isRuntime = sessionState.isActive
+    _ = engineBox?.withHandle { $0.setNetworkMode(mode, isRuntimeOverride: isRuntime) }
+    refreshTelemetry()
+  }
+
   @concurrent
   nonisolated static func discoverExecutables(
     at containerPath: String

@@ -21,6 +21,7 @@ final class AppPreferences {
     static let aotCacheEnabled = "xello.system.aotCacheEnabled"
     static let shaderCacheEnabled = "xello.system.shaderCacheEnabled"
     static let licenseMask = "xello.system.licenseMask"
+    static let networkMode = "xello.net.mode"
     static let libraryFolders = "xello.library.folderPaths"
     static let recentPlayDates = "xello.library.recentPlayDates"
   }
@@ -81,6 +82,12 @@ final class AppPreferences {
     }
   }
 
+  var networkMode: NetworkModeOption {
+    didSet {
+      defaults.set(networkMode.rawValue, forKey: Key.networkMode)
+    }
+  }
+
   var libraryFolderPaths: [String] {
     didSet { defaults.set(libraryFolderPaths, forKey: Key.libraryFolders) }
   }
@@ -117,6 +124,8 @@ final class AppPreferences {
     } else {
       licenseMask = .fullRetail
     }
+    networkMode =
+      defaults.string(forKey: Key.networkMode).flatMap(NetworkModeOption.init(rawValue:)) ?? .offline
     libraryFolderPaths = defaults.stringArray(forKey: Key.libraryFolders) ?? []
 
     if let rawDates = defaults.dictionary(forKey: Key.recentPlayDates) as? [String: Double] {
@@ -145,6 +154,7 @@ final class AppPreferences {
   var hasExplicitAotCacheEnabled: Bool { defaults.object(forKey: Key.aotCacheEnabled) != nil }
   var hasExplicitShaderCacheEnabled: Bool { defaults.object(forKey: Key.shaderCacheEnabled) != nil }
   var hasExplicitLicenseMask: Bool { defaults.object(forKey: Key.licenseMask) != nil }
+  var hasExplicitNetworkMode: Bool { defaults.object(forKey: Key.networkMode) != nil }
 
   func applyGraphicsOverrides(to handle: borrowing XelloEngineHandle, isRuntime: Bool) {
     if hasExplicitUpscalerMode {
@@ -188,6 +198,9 @@ final class AppPreferences {
     }
     if hasExplicitShaderCacheEnabled {
       handle.setShaderCacheEnabled(shaderCacheEnabled, isRuntimeOverride: isRuntime)
+    }
+    if hasExplicitNetworkMode {
+      handle.setNetworkMode(networkMode, isRuntimeOverride: isRuntime)
     }
   }
 }

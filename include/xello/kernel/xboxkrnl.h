@@ -25,7 +25,9 @@ inline constexpr std::uint32_t x_status_access_violation = 0xC0000005U;
 inline constexpr std::uint32_t x_status_invalid_info_class = 0xC0000003U;
 inline constexpr std::uint32_t x_status_conflicting_addresses = 0xC0000018U;
 inline constexpr std::uint32_t x_status_object_path_not_found = 0xC000003AU;
+inline constexpr std::uint32_t x_status_invalid_image_format = 0xC000007BU;
 inline constexpr std::uint32_t x_status_not_supported = 0xC00000BBU;
+inline constexpr std::uint32_t x_status_not_same_device = 0xC00000D4U;
 inline constexpr std::uint32_t x_status_file_is_a_directory = 0xC00000BAU;
 inline constexpr std::uint32_t x_status_not_a_directory = 0xC0000103U;
 inline constexpr std::uint32_t x_status_entrypoint_not_found = 0xC0000139U;
@@ -93,6 +95,7 @@ inline constexpr std::uint32_t x_file_basic_information = 4U;
 inline constexpr std::uint32_t x_file_standard_information = 5U;
 inline constexpr std::uint32_t x_file_internal_information = 6U;
 inline constexpr std::uint32_t x_file_name_information = 9U;
+inline constexpr std::uint32_t x_file_rename_information = 10U;
 inline constexpr std::uint32_t x_file_disposition_information = 13U;
 inline constexpr std::uint32_t x_file_position_information = 14U;
 inline constexpr std::uint32_t x_file_mode_information = 16U;
@@ -150,6 +153,22 @@ struct GuestFileCompletionInfo {
 };
 static_assert(sizeof(GuestFileCompletionInfo) == 8U);
 static_assert(std::is_trivially_copyable_v<GuestFileCompletionInfo>);
+
+// Authentic Xbox 360 FILE_RENAME_INFORMATION layout (16 bytes, big-endian).
+// Verified against retail XDK MoveFileA/MoveFileExA call sites:
+//   +0x00: BOOLEAN ReplaceIfExists
+//   +0x04: HANDLE  RootDirectory (0 or 0xFFFFFFFD for none)
+//   +0x08: ANSI_STRING FileName (inline length, maximum_length, buffer)
+struct GuestFileRenameInfo {
+  std::uint8_t replace_if_exists;
+  std::uint8_t pad[3];
+  base::be<std::uint32_t> root_directory;
+  GuestAnsiString file_name;
+};
+static_assert(sizeof(GuestFileRenameInfo) == 0x10U);
+static_assert(std::is_trivially_copyable_v<GuestFileRenameInfo>);
+static_assert(offsetof(GuestFileRenameInfo, root_directory) == 0x04U);
+static_assert(offsetof(GuestFileRenameInfo, file_name) == 0x08U);
 
 struct GuestMemoryBasicInfo {
   base::be<std::uint32_t> base_address;
@@ -252,6 +271,11 @@ void SyncExecutableModuleHandle(KernelState& ks);
 
 // Refreshes the guest KeTimeStampBundle (system_time + interrupt_time) from GuestClock.
 void RefreshKeTimeStampBundle(KernelState& ks) noexcept;
+
+// Scrubs abandoned RTL_CRITICAL_SECTION ownership held by an exiting guest thread (`[S7-KRN-04]`)
+// and wakes any peer threads waiting on those critical sections.
+void AbandonCriticalSectionsOwnedBy(KernelState& ks, std::uint32_t kthread_guest_addr,
+                                    std::uint32_t thread_id);
 
 struct GuestRtlCriticalSection {
   GuestDispatcherHeader header;
@@ -678,6 +702,7 @@ void XMAGetInputBufferReadOffset(KernelState& ks, cpu::ppc::PPCContext& ctx);
 
 // Modules, Config, Debug, RTL & Crypto (xboxkrnl_crypto_rtl_misc.cc)
 void XexLoadImage(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void XexLoadImageFromMemory(KernelState& ks, cpu::ppc::PPCContext& ctx);
 void XexUnloadImage(KernelState& ks, cpu::ppc::PPCContext& ctx);
 void XexGetModuleHandle(KernelState& ks, cpu::ppc::PPCContext& ctx);
 void XexGetProcedureAddress(KernelState& ks, cpu::ppc::PPCContext& ctx);
@@ -737,8 +762,11 @@ void XeCryptRc4Ecb(KernelState& ks, cpu::ppc::PPCContext& ctx);
 void XeCryptRc4(KernelState& ks, cpu::ppc::PPCContext& ctx);
 void XeCryptRandom(KernelState& ks, cpu::ppc::PPCContext& ctx);
 void XeCryptHmacSha(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void XeCryptRotSumSha(KernelState& ks, cpu::ppc::PPCContext& ctx);
 void XeCryptBnDwLePkcs1Format(KernelState& ks, cpu::ppc::PPCContext& ctx);
 void XeCryptBnDwLePkcs1Verify(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void XeCryptBnQwBeSigVerify(KernelState& ks, cpu::ppc::PPCContext& ctx);
+void XeCryptBnQwNeModExp(KernelState& ks, cpu::ppc::PPCContext& ctx);
 void XeCryptBnQwNeRsaPubCrypt(KernelState& ks, cpu::ppc::PPCContext& ctx);
 void XeCryptBnQw_SwapDwQwLeBe(KernelState& ks, cpu::ppc::PPCContext& ctx);
 void XeKeysGetConsoleID(KernelState& ks, cpu::ppc::PPCContext& ctx);

@@ -8059,6 +8059,7 @@ std::string HwGoldenVerifier::FormatTableReport(const HwGoldenVerifySummary& sum
   std::size_t aot_passed = 0U;
   std::size_t gpu_checked = 0U;
   std::size_t gpu_passed = 0U;
+  std::size_t gpu_skipped = 0U;
   for (const auto& s : summary.suites) {
     if (s.tier2_aot_parity_checked) {
       ++aot_checked;
@@ -8071,9 +8072,11 @@ std::string HwGoldenVerifier::FormatTableReport(const HwGoldenVerifySummary& sum
       if (s.live_gpu_parity_passed) {
         ++gpu_passed;
       }
+    } else if (s.suite_id.starts_with("hw_xenos_")) {
+      ++gpu_skipped;
     }
   }
-  if (aot_checked > 0U || gpu_checked > 0U) {
+  if (aot_checked > 0U || gpu_checked > 0U || gpu_skipped > 0U) {
     os << "Parity:";
     if (aot_checked > 0U) {
       os << " Tier-2 .xlaot AOT " << aot_passed << "/" << aot_checked
@@ -8083,7 +8086,18 @@ std::string HwGoldenVerifier::FormatTableReport(const HwGoldenVerifySummary& sum
       os << (aot_checked > 0U ? " |" : "") << " Live Metal 4.1 PM4 " << gpu_passed << "/"
          << gpu_checked << (gpu_passed == gpu_checked ? " PASS" : " FAIL");
     }
+    if (gpu_skipped > 0U) {
+      os << ((aot_checked > 0U || gpu_checked > 0U) ? " |" : "")
+         << " Suites 3-6 (NullGraphicsSystem — GPU draw verification skipped)";
+    }
     os << "\n";
+  }
+
+  for (const auto& s : summary.suites) {
+    if (s.suite_id.starts_with("hw_xenos_") && !s.live_gpu_parity_checked) {
+      os << "  [SKIP-GPU] " << s.suite_id
+         << " (NullGraphicsSystem — GPU draw verification skipped)\n";
+    }
   }
 
   for (const auto& s : summary.suites) {

@@ -2149,6 +2149,10 @@ TEST_CASE("HwGoldenVerifier passes all 7 clean-room hardware ROM suites and dete
   const std::string table_txt = HwGoldenVerifier::FormatTableReport(summary);
   CHECK(table_txt.find("7/7 suites PASSED") != std::string::npos);
   CHECK(table_txt.find("Tier-2 .xlaot AOT 2/2 PASS") != std::string::npos);
+  CHECK(table_txt.find("(NullGraphicsSystem — GPU draw verification skipped)") !=
+        std::string::npos);
+  CHECK(table_txt.find("[SKIP-GPU] hw_xenos_edram_alias") != std::string::npos);
+  CHECK(table_txt.find("[SKIP-GPU] hw_xenos_memexport_tess") != std::string::npos);
   const std::string json_txt = HwGoldenVerifier::SerializeJsonReport(summary);
   CHECK(json_txt.find(R"("passed": true)") != std::string::npos);
   CHECK(json_txt.find(R"("suites_passed": 7)") != std::string::npos);

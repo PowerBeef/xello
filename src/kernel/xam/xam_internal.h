@@ -291,4 +291,7 @@ class XamTaskObject final : public XObject {
   std::atomic<bool> cancelled_{false};
 };
 
+// Shuts down and detaches any WSA async overlapped/event hub bound to `ks` (idempotent).
+void ShutdownXamNet(KernelState& ks);
+
 }  // namespace xello::kernel::xam::detail

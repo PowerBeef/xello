@@ -52,6 +52,9 @@ struct MacNetworkConfig {
   // Real host LAN IPv4 advertised in Bonjour TXT `"lan"` and used for physical UDP transport.
   // When 0, resolved via getifaddrs() (active non-loopback IPv4, falling back to 127.0.0.1).
   std::uint32_t host_lan_ipv4 = 0U;
+  // Optional directed subnet broadcast IPv4 (`ifa_dstaddr`) override for deterministic testing.
+  // When 0, resolved automatically from the selected LAN interface in getifaddrs().
+  std::uint32_t host_subnet_broadcast_ipv4 = 0U;
 };
 
 // Native macOS 27 INetworkSystem combining POSIX UDP/TCP sockets, macOS Network.framework Bonjour
@@ -141,7 +144,9 @@ class MacNetworkSystem final : public INetworkSystem {
   void RegisterSystemLinkPeer(const SystemLinkPeer& peer);
   void UnregisterSystemLinkPeer(std::string_view service_name);
   [[nodiscard]] std::uint16_t system_link_port() const noexcept;
+  [[nodiscard]] std::uint16_t discovery_port() const noexcept;
   [[nodiscard]] std::uint32_t local_host_ipv4() const noexcept;
+  [[nodiscard]] std::uint32_t local_subnet_broadcast_ipv4() const noexcept;
   [[nodiscard]] bool is_bonjour_active() const noexcept;
 
   // Creates two initialized System Link MacNetworkSystem peers joined on a shared
@@ -153,5 +158,11 @@ class MacNetworkSystem final : public INetworkSystem {
  private:
   std::shared_ptr<Impl> impl_;
 };
+
+// Pure interface-filtering & Bonjour TXT LAN IPv4 predicates exposed for deterministic unit tests.
+[[nodiscard]] bool IsValidBonjourLanIpv4(std::uint32_t ipv4) noexcept;
+[[nodiscard]] bool ShouldAcceptLanInterfaceForSystemLink(std::string_view if_name,
+                                                         unsigned int if_flags,
+                                                         std::uint32_t ipv4) noexcept;
 
 }  // namespace xello::net

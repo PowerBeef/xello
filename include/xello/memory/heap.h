@@ -140,6 +140,7 @@ class VirtualHeap final : public Heap {
   ShadowPageTable* shadow_table_ = nullptr;
   bool scribble_heap_ = false;
   bool protect_zero_ = false;
+  bool page_zero_explicitly_protected_ = false;
 
   mutable std::mutex mutex_;
   std::vector<std::uint64_t> allocated_bitmap_;

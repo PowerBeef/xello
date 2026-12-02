@@ -33,6 +33,8 @@ struct ContextSlot {
     case Opcode::kCall:
     case Opcode::kCallIndirect:
     case Opcode::kCallExtern:
+    case Opcode::kLocalUnwindTarget:
+    case Opcode::kLocalUnwindDispatch:
     case Opcode::kTrap:
     case Opcode::kDebugBreak:
     case Opcode::kFence:

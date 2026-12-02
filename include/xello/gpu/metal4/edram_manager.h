@@ -234,6 +234,12 @@ class EdramManager {
   void ClearTiles(std::uint32_t tile_begin, std::uint32_t tile_count) noexcept;
   void ResetTileTracker() noexcept;
 
+  // Materializes all live persistent Tier-A eDRAM attachments (including 20e4 depth with the
+  // exact Xenos 0..39 <-> 40..79 column swap) into the 10 MiB Tier-B ROV raw eDRAM buffer so a
+  // cross-role resolve (e.g. resolving Tier-A depth tiles as color) reads bit-exact tile bytes.
+  // Caller must NOT have an active MTL4RenderCommandEncoder open.
+  [[nodiscard]] bool MaterializeLiveTierAToRovForResolve();
+
   // Dispatches unified MTL4ComputeCommandEncoder depth resolve (Depth32Float_Stencil8 -> Guest RAM
   // D24FS8 20e4 / D24S8). Caller must NOT have an active MTL4RenderCommandEncoder open.
   [[nodiscard]] bool ResolveDepthToGuestRam(const EdramDepthTransferRequest& request,

@@ -4,7 +4,10 @@
 #pragma once
 
 #include <bit>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <span>
 #include <string_view>
 
 namespace xello::gpu {
@@ -319,7 +322,17 @@ enum class BlendFactor : std::uint8_t {
   kConstantAlpha = 14U,
   kOneMinusConstantAlpha = 15U,
   kSrcAlphaSaturate = 16U,
+  kSrc1Color = 17U,
+  kOneMinusSrc1Color = 18U,
+  kSrc1Alpha = 19U,
+  kOneMinusSrc1Alpha = 20U,
 };
+
+[[nodiscard]] constexpr bool IsDualSourceBlendFactor(BlendFactor factor) noexcept {
+  const auto raw = static_cast<std::uint8_t>(factor);
+  return raw >= static_cast<std::uint8_t>(BlendFactor::kSrc1Color) &&
+         raw <= static_cast<std::uint8_t>(BlendFactor::kOneMinusSrc1Alpha);
+}
 
 // 3-bit blend combine operation (RB_BLENDCONTROL0..3).
 enum class BlendOp : std::uint8_t {
@@ -371,6 +384,62 @@ enum class FillMode : std::uint8_t {
       return value;
   }
   return value;
+}
+
+// Exact Xenos GPU 16-bit guest RAM index fetch (S7-GPU-01):
+// Mirrors `tex_untile.metal::xenos_load_u16` by swapping 16-bit halfword lanes `(hw ^ 1)` inside
+// each 32-bit word for `k8in32` and `k16in32`, then byte-swapping within the 16-bit lane for
+// `k8in16` and `k8in32`. Handles arbitrary 2-byte-aligned guest addresses (`phys_addr & 2`).
+[[nodiscard]] inline std::uint16_t FetchGuestIndex16(const std::uint8_t* guest_ram_base,
+                                                     std::size_t guest_ram_size,
+                                                     std::uint32_t base_phys_addr,
+                                                     std::uint32_t index, Endian endian) noexcept {
+  if (guest_ram_base == nullptr) {
+    return 0U;
+  }
+  const std::uint32_t base_hw = base_phys_addr >> 1U;
+  const bool swap_hw = (endian == Endian::k8in32 || endian == Endian::k16in32);
+  const std::uint32_t phys_hw = (base_hw + index) ^ (swap_hw ? 1U : 0U);
+  const std::size_t byte_off = static_cast<std::size_t>(phys_hw) * sizeof(std::uint16_t);
+  if (byte_off + sizeof(std::uint16_t) > guest_ram_size) {
+    return 0U;
+  }
+  std::uint16_t raw = 0U;
+  std::memcpy(&raw, guest_ram_base + byte_off, sizeof(raw));
+  return GpuEndianSwap16(raw, endian);
+}
+
+// Exact Xenos GPU 16-bit index fetch from a byte span (starting at a 4-byte-aligned base when
+// `base_byte_offset != 0`, e.g., `base_byte_offset = phys_addr & 3U`).
+[[nodiscard]] inline std::uint16_t FetchIndex16FromBytes(
+    std::span<const std::uint8_t> raw_bytes, std::uint32_t index, Endian endian,
+    std::uint32_t base_byte_offset = 0U) noexcept {
+  const std::uint32_t base_hw = base_byte_offset >> 1U;
+  const bool swap_hw = (endian == Endian::k8in32 || endian == Endian::k16in32);
+  const std::uint32_t hw = (base_hw + index) ^ (swap_hw ? 1U : 0U);
+  const std::size_t byte_off = static_cast<std::size_t>(hw) * sizeof(std::uint16_t);
+  if (byte_off + sizeof(std::uint16_t) > raw_bytes.size()) {
+    return 0U;
+  }
+  std::uint16_t raw = 0U;
+  std::memcpy(&raw, raw_bytes.data() + byte_off, sizeof(raw));
+  return GpuEndianSwap16(raw, endian);
+}
+
+// Exact Xenos GPU 16-bit index fetch from inline 32-bit PM4 words (PM4_DRAW_INDX_2 immediate).
+[[nodiscard]] constexpr std::uint16_t FetchIndex16FromWords(std::span<const std::uint32_t> words,
+                                                            std::uint32_t index,
+                                                            Endian endian) noexcept {
+  const bool swap_hw = (endian == Endian::k8in32 || endian == Endian::k16in32);
+  const std::uint32_t hw = index ^ (swap_hw ? 1U : 0U);
+  const std::uint32_t word_idx = hw >> 1U;
+  if (word_idx >= words.size()) {
+    return 0U;
+  }
+  const std::uint32_t raw_word = words[word_idx];
+  const auto raw16 =
+      static_cast<std::uint16_t>((hw & 1U) == 0U ? (raw_word & 0xFFFFU) : (raw_word >> 16U));
+  return GpuEndianSwap16(raw16, endian);
 }
 
 // Maps a 4-bit eDRAM ColorRenderTargetFormat to its canonical 6-bit ColorFormat equivalent.

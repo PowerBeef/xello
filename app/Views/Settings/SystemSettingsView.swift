@@ -121,6 +121,29 @@ struct SystemSettingsView: View {
         .foregroundStyle(.secondary)
       }
 
+      Section("System Link Networking") {
+        Picker(
+          "Network Mode",
+          selection: Binding(
+            get: { session.preferences.networkMode },
+            set: { session.updateNetworkMode($0) }
+          )
+        ) {
+          ForEach(NetworkModeOption.allCases) { option in
+            Text(option.displayLabel).tag(option)
+          }
+        }
+        .accessibilityIdentifier(AccessibilityID.settingsNetworkModePicker)
+        .accessibilityValue(session.preferences.networkMode.displayLabel)
+
+        Text(
+          "Configures Xbox 360 System Link networking (net.mode). Offline isolates sockets locally; "
+            + "System Link (LAN) advertises Bonjour (_xello-syslink._udp) and bridges LAN UDP/TCP."
+        )
+        .font(.caption)
+        .foregroundStyle(.secondary)
+      }
+
       Section("Clean-Room & Local Storage") {
         LabeledContent("Core HLE Kernel Status") {
           Label("Clean-Room BSD-3-Clause (Zero Firmware Required)", systemImage: "checkmark.shield")

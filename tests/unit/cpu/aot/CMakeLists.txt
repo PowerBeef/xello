@@ -8,4 +8,5 @@ target_sources(xello-tests PRIVATE
   aot_hardening_test.cc
   aot_sprint3_opt_test.cc
   aot_sprint5_opt_test.cc
+  aot_tier_parity_test.cc
 )

@@ -207,7 +207,7 @@ void EmitLinkedCall(PpcEmitContext& ctx, std::uint32_t next_pc, EmitCallFn&& emi
   b.Branch(ctx.GetOrCreateUnwindPopLabel());
 
   b.MarkLabel(done_call);
-  b.LocalUnwindTarget(next_pc);
+  ctx.EmitLocalUnwindTarget(next_pc);
 }
 
 void EmitBlrDispatch(PpcEmitContext& ctx) {

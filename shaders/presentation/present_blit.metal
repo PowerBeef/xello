@@ -22,6 +22,7 @@ using namespace metal;
 constant uint kPresentOutputSdrAces = 1u;
 constant uint kPresentOutputSdrReinhard = 2u;
 constant uint kPresentOutputEdrLinear = 3u;
+constant uint kPresentOutputLinearHdrPassthrough = 4u;
 
 constant uint kPresentFlagSrc7e3Decode = 1u << 0u;
 constant uint kPresentFlagSrcSrgbToLinear = 1u << 1u;
@@ -133,9 +134,11 @@ inline float3 decode_xenos_pwl_rgb(float3 rgb) {
 }
 
 inline float3 clamp_sub_lsb_black_rgb(float3 rgb) {
-  // S6-GPU-01: Clamp only true sub-0.5-LSB linear black (< 0.5 / (12.92 * 255) ~= 0.00015176)
-  // to exact 0.0 while preserving genuine dark sRGB codes 1..12 (e.g. PWL code 2 -> sRGB ~6).
-  constexpr float kSubLsbFloor = 0.5f / (12.92f * 255.0f);
+  // S7-GPU-05: Clamp 1-LSB 8-bit Xenos PWL black dither pedestal (1 / 1020 ~= 0.0009804, which
+  // otherwise sRGB-encodes to visible RGB(3,3,3)) cleanly to exact 0.0 while preserving genuine
+  // dark PWL code >= 2 (2 / 1020 ~= 0.001961 -> sRGB ~6) and leaving non-PWL sRGB 1..12 ramps
+  // untouched.
+  constexpr float kSubLsbFloor = 1.05f / (4.0f * 255.0f);
   return select(rgb, float3(0.0f), rgb < float3(kSubLsbFloor));
 }
 
@@ -259,7 +262,11 @@ fragment float4 present_edr_fragment(PresentBlitVertexOut in [[stage_in]],
   const float out_alpha =
       ((params.flags & kPresentFlagForceOpaqueAlpha) != 0u) ? 1.0f : sample_rgba.a;
 
-  // Step 4: Output transfer (Native EDR linear passthrough vs SDR ACES/Reinhard tone-map).
+  // Step 4: Output transfer (unclamped linear HDR passthrough, EDR linear, or SDR tone-map).
+  if (params.output_mode == kPresentOutputLinearHdrPassthrough) {
+    return float4(max(rgb, float3(0.0f)), out_alpha);
+  }
+
   if (params.output_mode == kPresentOutputEdrLinear) {
     const float paper_scale = (params.paper_white_scale > 0.0f) ? params.paper_white_scale : 1.0f;
     rgb *= paper_scale;

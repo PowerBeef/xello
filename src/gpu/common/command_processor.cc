@@ -2113,6 +2113,7 @@ ResolveInfo CommandProcessor::BuildResolveInfo() const noexcept {
   info.clear_color_hi = register_file_.Read(Register::kRbColorClearHi);
   info.depth_clear_value = register_file_.rb_depth_clear_value();
   info.window_scissor = register_file_.GetWindowScissor();
+  info.screen_scissor = register_file_.GetScreenScissor();
   info.window_offset = register_file_.pa_sc_window_offset();
   return info;
 }

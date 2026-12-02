@@ -13,6 +13,7 @@
 #include "xello/cpu/ppc/ppc_fpscr.h"
 #include "xello/kernel/hle_abi.h"
 #include "xello/kernel/kernel_state.h"
+#include "xello/kernel/xboxkrnl.h"
 #include "xello/memory/dirty_tracker.h"
 #include "xello/memory/memory.h"
 
@@ -83,8 +84,8 @@ void CancelSignalHandler(int /*sig*/, siginfo_t* /*info*/, void* ucontext_ptr) n
 
   cpu::a64::ActiveGuestThreadState* state = cpu::a64::A64ExceptionHandler::CurrentThreadState();
   if (state == nullptr || !state->has_recovery_jmp || state->recovery_jmp == nullptr ||
-      state->code_cache == nullptr || !state->code_cache->ContainsHostPc(host_pc) ||
-      state->ctx == nullptr) {
+      !cpu::a64::A64ExceptionHandler::IsGuestCodePc(state->code_cache, host_pc) ||
+      state->fastmem_mmio_trap.active != 0U || state->ctx == nullptr) {
     return;
   }
 
@@ -167,7 +168,7 @@ struct ScopedBoundGuestState {
 }  // namespace
 
 // ============================================================================
-// TlsAllocator
+// TlsAllocator (Unified 1-Based Xenon Negative-Offset TLS Slots: 1 .. max_tls_slots)
 // ============================================================================
 
 std::uint32_t TlsAllocator::AllocateSlot() {
@@ -178,19 +179,22 @@ std::uint32_t TlsAllocator::AllocateSlot() {
       const auto bit = static_cast<std::uint32_t>(std::countr_zero(inverted));
       bitmap_[word] |= (1ULL << bit);
       ++allocated_count_;
-      return static_cast<std::uint32_t>(word * 64U) + bit;
+      // Slot indices are 1-based so `tls_static_addr_ - 4 * slot` never aliases
+      // `default.xex`'s static `.tls` at `[tls_static_addr_, +tls_static_size_)`.
+      return static_cast<std::uint32_t>(word * 64U) + bit + 1U;
     }
   }
   return invalid_tls_slot;
 }
 
 bool TlsAllocator::FreeSlot(std::uint32_t slot) {
-  if (slot >= max_tls_slots) {
+  if (slot == 0U || slot > max_tls_slots) {
     return false;
   }
+  const std::uint32_t bit_index = slot - 1U;
   std::scoped_lock lock(mutex_);
-  const std::size_t word = slot / 64U;
-  const std::uint64_t mask = 1ULL << (slot % 64U);
+  const std::size_t word = bit_index / 64U;
+  const std::uint64_t mask = 1ULL << (bit_index % 64U);
   if ((bitmap_[word] & mask) == 0ULL) {
     return false;
   }
@@ -202,12 +206,13 @@ bool TlsAllocator::FreeSlot(std::uint32_t slot) {
 }
 
 bool TlsAllocator::IsSlotAllocated(std::uint32_t slot) const noexcept {
-  if (slot >= max_tls_slots) {
+  if (slot == 0U || slot > max_tls_slots) {
     return false;
   }
+  const std::uint32_t bit_index = slot - 1U;
   std::scoped_lock lock(mutex_);
-  const std::size_t word = slot / 64U;
-  const std::uint64_t mask = 1ULL << (slot % 64U);
+  const std::size_t word = bit_index / 64U;
+  const std::uint64_t mask = 1ULL << (bit_index % 64U);
   return (bitmap_[word] & mask) != 0ULL;
 }
 
@@ -287,14 +292,16 @@ bool XThread::AllocateGuestResources() {
     return false;
   }
 
-  // 2. Allocate guest TLS arena (`[KRN-NEW-01]`):
-  //      [module TLS pointer directory: uint32_t[max_tls_modules] (256 B)]
-  //      [slot 0: main XEX static `.tls` copy (>= 16 B)]
-  //      [slots 1..N: dependent DLL static `.tls` copies]
-  //      [dynamic KeTlsAlloc slots (`KTHREAD+0x68`)]
-  //    Xbox 360 `__declspec(thread)` double-dereferences `r13[0]`:
-  //      `lwz r11, 0(r13); lwzx r11, r11, tls_index_bytes; lwz rX, offset(r11)`.
-  constexpr std::uint32_t directory_bytes = max_tls_modules * sizeof(std::uint32_t);
+  // 2. Allocate unified Xenon negative-offset guest TLS arena (`[S7-KRN-01]`):
+  //      [negative 32-bit TLS slots 1..tls_slot_count_ at `tls_static_addr_ - 4 * slot`]
+  //      [tls_static_addr_: main XEX static `.tls` copy (`KPCR+0x00` & `KTHREAD+0x68`)]
+  //      [dependent DLL static `.tls` copies (pointed to by `tls_static_addr_ - 4 * dll_slot`)]
+  //    On retail Xbox 360:
+  //      - `default.xex` `__declspec(thread)` reads positive offsets from `0(r13)`
+  //      (`tls_static_addr_`).
+  //      - Dynamic `KeTlsAlloc` slots and loaded DLL `_tls_index` (`slot >= 1`) share the unified
+  //        32-bit slot array growing negatively immediately below `tls_static_addr_` at
+  //        `tls_static_addr_ - 4 * slot`.
   std::uint32_t static_tls_size = 16U;
   std::uint32_t static_tls_raw_addr = 0U;
   std::uint32_t static_tls_raw_size = 0U;
@@ -321,7 +328,7 @@ bool XThread::AllocateGuestResources() {
       continue;
     }
     const std::uint16_t slot = kernel_state_->GetOrAssignModuleTlsIndex(mod);
-    if (slot == 0U || slot >= max_tls_modules) {
+    if (slot == 0U || slot > tls_slot_count_) {
       continue;
     }
     std::uint32_t d_size = 16U;
@@ -342,10 +349,10 @@ bool XThread::AllocateGuestResources() {
     total_dll_static_bytes += d_size;
   }
 
-  const std::uint32_t dynamic_tls_bytes = tls_slot_count_ * sizeof(std::uint32_t);
+  const auto negative_slot_bytes = base::AlignUp<std::uint32_t>(
+      tls_slot_count_ * static_cast<std::uint32_t>(sizeof(std::uint32_t)), 16U);
   const auto total_tls_bytes = base::AlignUp<std::uint32_t>(
-      directory_bytes + static_tls_size + total_dll_static_bytes + dynamic_tls_bytes,
-      memory::host_page_size_16k);
+      negative_slot_bytes + static_tls_size + total_dll_static_bytes, memory::host_page_size_16k);
   tls_alloc_base_ = mem.AllocateVirtual(total_tls_bytes, memory::host_page_size_16k,
                                         memory::PageAccess::kReadWrite);
   if (tls_alloc_base_ == 0U) {
@@ -354,8 +361,9 @@ bool XThread::AllocateGuestResources() {
   }
   mem.ZeroGuest(tls_alloc_base_, total_tls_bytes);
 
-  tls_directory_addr_ = tls_alloc_base_;
-  tls_static_addr_ = tls_alloc_base_ + directory_bytes;
+  tls_static_addr_ = tls_alloc_base_ + negative_slot_bytes;
+  tls_directory_addr_ = tls_static_addr_;
+  tls_guest_addr_ = tls_static_addr_;
   tls_static_size_ = static_tls_size;
   tls_static_initialized_module_ = exe;
   if (static_tls_raw_addr != 0U && static_tls_raw_size > 0U) {
@@ -368,9 +376,8 @@ bool XThread::AllocateGuestResources() {
                      static_tls_raw_addr, static_tls_raw_size);
     }
   }
-  mem.Write<std::uint32_t>(tls_directory_addr_ + 0U, tls_static_addr_);
 
-  std::uint32_t tls_cursor = directory_bytes + static_tls_size;
+  std::uint32_t tls_cursor = negative_slot_bytes + static_tls_size;
   for (const DllTlsInit& dll : dll_tls_inits) {
     const std::uint32_t dll_tls_va = tls_alloc_base_ + tls_cursor;
     if (dll.raw_addr != 0U && dll.raw_size > 0U &&
@@ -378,13 +385,11 @@ bool XThread::AllocateGuestResources() {
       std::memcpy(mem.TranslateVirtual(dll_tls_va), mem.TranslateVirtual(dll.raw_addr),
                   dll.raw_size);
     }
-    mem.Write<std::uint32_t>(
-        tls_directory_addr_ + (static_cast<std::uint32_t>(dll.slot) * sizeof(std::uint32_t)),
-        dll_tls_va);
+    const std::uint32_t slot_va =
+        tls_static_addr_ - (static_cast<std::uint32_t>(dll.slot) * sizeof(std::uint32_t));
+    mem.Write<std::uint32_t>(slot_va, dll_tls_va);
     tls_cursor += dll.static_size;
   }
-
-  tls_guest_addr_ = tls_alloc_base_ + tls_cursor;
 
   // 3. Allocate guest stack in 4 KiB VirtualHeap (< 0x40000000 -> kKnownVirtualLow for r1).
   // Honor XEX_HEADER_DEFAULT_STACK_SIZE whenever the caller passes stack_size == 0.
@@ -442,12 +447,13 @@ void XThread::SyncGuestControlBlocks() noexcept {
 
   const auto cpu_idx = static_cast<std::uint8_t>(processor_number_.load(std::memory_order_acquire));
 
-  // Authentic Xbox 360 Xenon KPCR+0x00 ABI: `KPCR::tls_ptr` (`0(r13)`) points DIRECTLY to the
-  // thread's static `.tls` copy (`tls_static_addr_`), NOT an indirect module pointer table!
-  // Verified empirically across all 4 retail Xbox 360 discs with static `.tls` (14,045 callsites:
-  // Halo 4 11,773, RE5 1,493, MCLA 742, Forza 4 37 — all emit single-deref `lwz rX, 0(r13);
-  // lwzx rY, rX, offset`). KTHREAD::tls_address holds the separate dynamic KeTlsAlloc slot array.
-  kpcr->tls_ptr = (tls_static_addr_ != 0U) ? tls_static_addr_ : tls_guest_addr_;
+  // Authentic Xbox 360 Xenon KPCR+0x00 & KTHREAD+0x68 ABI (`[S7-KRN-01]`):
+  //   - Both `KPCR::tls_ptr` (`0(r13)`) and `KTHREAD::tls_address` (`+0x68`) point directly to
+  //     `tls_static_addr_` (`default.xex` static `.tls` at positive offsets `+0, +4, ...`).
+  //   - Unified 32-bit TLS slots `1..tls_slot_count_` (both `KeTlsAlloc` and loaded DLL module
+  //     `_tls_index` slots) grow negatively immediately below `tls_static_addr_` at
+  //     `tls_static_addr_ - 4 * slot`.
+  kpcr->tls_ptr = tls_static_addr_;
   kpcr->pcr_ptr = kpcr_guest_addr_;
   kpcr->stack_base_ptr = stack_base_;
   kpcr->stack_end_ptr = stack_limit_;
@@ -459,7 +465,7 @@ void XThread::SyncGuestControlBlocks() noexcept {
   kthread->stack_base = stack_base_;
   kthread->stack_limit = stack_limit_;
   kthread->stack_kernel = stack_base_;
-  kthread->tls_address = tls_guest_addr_;
+  kthread->tls_address = tls_static_addr_;
   kthread->priority = priority_.load(std::memory_order_acquire);
   kthread->fiber_ptr = fiber_data_ptr_;
   kthread->create_time = create_time_;
@@ -658,9 +664,11 @@ void XThread::ThreadMain() {
 
   exit_code_.store(result_code, std::memory_order_release);
 
-  // Abandon any mutants still held by this thread on exit (NT abandoned-mutex semantics).
+  // Abandon any mutants and RTL_CRITICAL_SECTIONs still held by this thread on exit so peer
+  // threads waiting on abandoned synchronization objects never deadlock (`[S7-KRN-04]`).
   if (kernel_state_ != nullptr) {
     kernel_state_->AbandonMutantsOwnedBy(thread_id_);
+    xboxkrnl::AbandonCriticalSectionsOwnedBy(*kernel_state_, kthread_guest_addr_, thread_id_);
   }
 
   {
@@ -710,8 +718,15 @@ void XThread::OnAllHandlesClosed() {
   }
 }
 
+void XThread::OnPointerReferencesZero() {
+  if (reap_on_exit_.load(std::memory_order_seq_cst) &&
+      thread_exited_for_reap_.load(std::memory_order_seq_cst)) {
+    TryReapExitedResources();
+  }
+}
+
 void XThread::TryReapExitedResources() {
-  if (handle_ref_count() > 0) {
+  if (handle_ref_count() > 0 || pointer_ref_count() > 0) {
     return;
   }
   if (reaped_.exchange(true, std::memory_order_acq_rel)) {
@@ -1205,35 +1220,35 @@ std::uint32_t XThread::DelayExecution(bool alertable, std::int64_t interval_100n
 }
 
 std::uint32_t XThread::GetTlsValue(std::uint32_t slot) const {
-  if (slot >= tls_slot_count_ || tls_guest_addr_ == 0U || kernel_state_ == nullptr ||
+  std::scoped_lock res_lock(guest_resources_mutex_);
+  const std::uint32_t addr = TlsSlotGuestAddr(slot);
+  if (addr == 0U || !guest_resources_allocated_ || kernel_state_ == nullptr ||
       kernel_state_->memory() == nullptr || !kernel_state_->memory()->IsInitialized()) {
     return 0U;
   }
-  const std::uint32_t addr = tls_guest_addr_ + (slot * sizeof(std::uint32_t));
   return kernel_state_->memory()->Read<std::uint32_t>(addr);
 }
 
 bool XThread::SetTlsValue(std::uint32_t slot, std::uint32_t value) {
-  if (slot >= tls_slot_count_ || tls_guest_addr_ == 0U || kernel_state_ == nullptr ||
+  std::scoped_lock res_lock(guest_resources_mutex_);
+  const std::uint32_t addr = TlsSlotGuestAddr(slot);
+  if (addr == 0U || !guest_resources_allocated_ || kernel_state_ == nullptr ||
       kernel_state_->memory() == nullptr || !kernel_state_->memory()->IsInitialized()) {
     return false;
   }
-  const std::uint32_t addr = tls_guest_addr_ + (slot * sizeof(std::uint32_t));
   kernel_state_->memory()->Write<std::uint32_t>(addr, value);
   return true;
 }
 
 void XThread::EnsureModuleTlsSlot(std::uint16_t module_tls_index, const XexModule& module) {
   std::scoped_lock res_lock(guest_resources_mutex_);
-  if (!guest_resources_allocated_ || tls_directory_addr_ == 0U ||
-      module_tls_index >= max_tls_modules || kernel_state_ == nullptr ||
-      kernel_state_->memory() == nullptr || !kernel_state_->memory()->IsInitialized()) {
+  if (!guest_resources_allocated_ || tls_static_addr_ == 0U || module_tls_index > tls_slot_count_ ||
+      kernel_state_ == nullptr || kernel_state_->memory() == nullptr ||
+      !kernel_state_->memory()->IsInitialized()) {
     return;
   }
 
   memory::Memory& mem = *kernel_state_->memory();
-  const std::uint32_t slot_addr =
-      tls_directory_addr_ + (static_cast<std::uint32_t>(module_tls_index) * sizeof(std::uint32_t));
 
   std::uint32_t req_size = 16U;
   std::uint32_t raw_addr = 0U;
@@ -1252,21 +1267,65 @@ void XThread::EnsureModuleTlsSlot(std::uint16_t module_tls_index, const XexModul
     return;
   }
 
-  if (module_tls_index == 0U && tls_static_addr_ != 0U && req_size <= tls_static_size_) {
+  if (module_tls_index == 0U && req_size <= tls_static_size_) {
     mem.ZeroGuest(tls_static_addr_, tls_static_size_);
     if (raw_addr != 0U && raw_size > 0U && IsGuestRangeReadable(mem, raw_addr, raw_size)) {
       std::memcpy(mem.TranslateVirtual(tls_static_addr_), mem.TranslateVirtual(raw_addr), raw_size);
     }
-    mem.Write<std::uint32_t>(slot_addr, tls_static_addr_);
     tls_static_initialized_module_ = &module;
     if (kpcr_guest_addr_ != 0U) {
       auto* kpcr = reinterpret_cast<GuestKpcr*>(mem.TranslateVirtual(kpcr_guest_addr_));
       kpcr->tls_ptr = tls_static_addr_;
     }
+    if (kthread_guest_addr_ != 0U) {
+      auto* kthread = reinterpret_cast<GuestKthread*>(mem.TranslateVirtual(kthread_guest_addr_));
+      kthread->tls_address = tls_static_addr_;
+    }
     return;
   }
 
-  if (module_tls_index != 0U && mem.Read<std::uint32_t>(slot_addr) != 0U) {
+  if (module_tls_index == 0U) {
+    // Growing main XEX `.tls` after thread creation: allocate a unified negative-slot + static
+    // `.tls` arena and migrate all existing negative TLS slots verbatim so `tls_static_addr_ - 4 *
+    // slot` remains valid and contiguous.
+    const auto negative_slot_bytes = base::AlignUp<std::uint32_t>(
+        tls_slot_count_ * static_cast<std::uint32_t>(sizeof(std::uint32_t)), 16U);
+    const auto alloc_bytes =
+        base::AlignUp<std::uint32_t>(negative_slot_bytes + req_size, memory::host_page_size_16k);
+    const std::uint32_t block_va = mem.AllocateVirtual(alloc_bytes, memory::host_page_size_16k,
+                                                       memory::PageAccess::kReadWrite);
+    if (block_va == 0U) {
+      return;
+    }
+    mem.ZeroGuest(block_va, alloc_bytes);
+    const std::uint32_t new_static_va = block_va + negative_slot_bytes;
+    if (tls_static_addr_ >= negative_slot_bytes) {
+      std::memcpy(mem.TranslateVirtual(block_va),
+                  mem.TranslateVirtual(tls_static_addr_ - negative_slot_bytes),
+                  negative_slot_bytes);
+    }
+    if (raw_addr != 0U && raw_size > 0U && IsGuestRangeReadable(mem, raw_addr, raw_size)) {
+      std::memcpy(mem.TranslateVirtual(new_static_va), mem.TranslateVirtual(raw_addr), raw_size);
+    }
+    extra_tls_allocs_.push_back(block_va);
+    tls_static_addr_ = new_static_va;
+    tls_directory_addr_ = new_static_va;
+    tls_guest_addr_ = new_static_va;
+    tls_static_size_ = req_size;
+    tls_static_initialized_module_ = &module;
+    if (kpcr_guest_addr_ != 0U) {
+      auto* kpcr = reinterpret_cast<GuestKpcr*>(mem.TranslateVirtual(kpcr_guest_addr_));
+      kpcr->tls_ptr = tls_static_addr_;
+    }
+    if (kthread_guest_addr_ != 0U) {
+      auto* kthread = reinterpret_cast<GuestKthread*>(mem.TranslateVirtual(kthread_guest_addr_));
+      kthread->tls_address = tls_static_addr_;
+    }
+    return;
+  }
+
+  const std::uint32_t slot_addr = TlsSlotGuestAddr(module_tls_index);
+  if (slot_addr == 0U || mem.Read<std::uint32_t>(slot_addr) != 0U) {
     return;
   }
 
@@ -1281,15 +1340,6 @@ void XThread::EnsureModuleTlsSlot(std::uint16_t module_tls_index, const XexModul
     std::memcpy(mem.TranslateVirtual(block_va), mem.TranslateVirtual(raw_addr), raw_size);
   }
   extra_tls_allocs_.push_back(block_va);
-  if (module_tls_index == 0U) {
-    tls_static_addr_ = block_va;
-    tls_static_size_ = req_size;
-    tls_static_initialized_module_ = &module;
-    if (kpcr_guest_addr_ != 0U) {
-      auto* kpcr = reinterpret_cast<GuestKpcr*>(mem.TranslateVirtual(kpcr_guest_addr_));
-      kpcr->tls_ptr = tls_static_addr_;
-    }
-  }
   mem.Write<std::uint32_t>(slot_addr, block_va);
 }
 

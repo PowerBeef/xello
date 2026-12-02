@@ -3734,9 +3734,10 @@ TEST_CASE("Sprint 1 P0-2: Inline ROV 20e4 subnormals, 4x MSAA sample order & ste
   }
 
   SECTION(
-      "XelloRovOmParamsLayout 112 B ABI + stencil, depth-bounds, alpha-test & poly-offset MSL") {
-    STATIC_REQUIRE(sizeof(XelloRovOmParamsLayout) == 112U);
+      "XelloRovOmParamsLayout 128 B ABI + stencil, depth-bounds, alpha-test & poly-offset MSL") {
+    STATIC_REQUIRE(sizeof(XelloRovOmParamsLayout) == 128U);
     STATIC_REQUIRE(alignof(XelloRovOmParamsLayout) == 16U);
+    STATIC_REQUIRE(offsetof(XelloRovOmParamsLayout, blend_constant) == 112U);
 
     XelloRovOmParamsLayout rov_params{};
     rov_params.SetStencilRefMask(0x00A5FF12U, 0x005A0F34U);
@@ -3816,7 +3817,7 @@ TEST_CASE("Sprint 1 P0-2: Inline ROV 20e4 subnormals, 4x MSAA sample order & ste
                               "max_bound_d24)") != std::string::npos);
     CHECK(rov.msl_source.find("xenos_rov_compare_f32(out.color0.a, sys.alpha_test_ref, "
                               "alpha_func)") != std::string::npos);
-    CHECK(rov.msl_source.find("static_assert(sizeof(XelloRovOmParams) == 112u") !=
+    CHECK(rov.msl_source.find("static_assert(sizeof(XelloRovOmParams) == 128u") !=
           std::string::npos);
   }
 }
@@ -4293,7 +4294,8 @@ TEST_CASE("Sprint #2 D3D9 MSL 4.1 emitter gaps (GAP-02/03/05/06/07)",
   SECTION(
       "D3D9-GAP-03 & GAP-06: XelloSystemConstantsLayout, PackD3D9StateFlags, VS epilogue, "
       "PS param_gen VPOS/VFACE") {
-    STATIC_CHECK(sizeof(XelloSystemConstantsLayout) == 368U);
+    STATIC_CHECK(sizeof(XelloSystemConstantsLayout) == 384U);
+    STATIC_CHECK(offsetof(XelloSystemConstantsLayout, blend_constant) == 368U);
     STATIC_CHECK(sizeof(XelloMeshDrawParamsLayout) == 64U);
 
     RegisterFile regs;
@@ -6625,6 +6627,163 @@ TEST_CASE("Sprint 7: Raw-XDK reserved scalar clamp, addsc0 c0/c1, exp_bias, tex_
     CHECK(tier_b.msl_source.find("atomic_fetch_add_explicit(rov_occlusion_counter") !=
           std::string::npos);
   }
+}
+
+TEST_CASE("Sprint 8: FP32 HDR blend_constant ABI, Tier-A Dual-Source SRC1 & Programmable Blend MSL",
+          "[gpu][ucode][msl4][sprint8]") {
+  STATIC_REQUIRE(sizeof(XelloSystemConstantsLayout) == 384U);
+  STATIC_REQUIRE(offsetof(XelloSystemConstantsLayout, blend_constant) == 368U);
+  STATIC_REQUIRE(sizeof(XelloRovOmParamsLayout) == 128U);
+  STATIC_REQUIRE(offsetof(XelloRovOmParamsLayout, blend_constant) == 112U);
+
+  // Build a dual-output PS exporting oC0 = r0 and oC1 = r1.
+  UcodeProgramBuilder b;
+  const std::uint32_t s0 = b.AddAluSlot(AluInstruction{
+      .vector_opc = AluVectorOpcode::kMax,
+      .vector_dest = 0U,  // oC0
+      .vector_write_mask = 0xFU,
+      .export_data = true,
+      .src_reg = {0U, 0U, 0U},
+  });
+  (void)b.AddAluSlot(AluInstruction{
+      .vector_opc = AluVectorOpcode::kMax,
+      .vector_dest = 1U,  // oC1 (SRC1 in dual-source mode)
+      .vector_write_mask = 0xFU,
+      .export_data = true,
+      .src_reg = {1U, 1U, 0U},
+  });
+  b.AddCf(ControlFlowInstruction{
+      .opcode = ControlFlowOpcode::kAlloc,
+      .alloc_type = AllocType::kInterpolators,
+      .alloc_size = 1U,
+  });
+  b.AddCf(ControlFlowInstruction{
+      .opcode = ControlFlowOpcode::kExecEnd,
+      .address = s0,
+      .count = 2U,
+  });
+  const auto dwords = b.Build();
+
+  // 1. Tier-A fixed-function dual-source SRC1: [[color(0), index(0)]] + [[color(0), index(1)]].
+  {
+    EmitOptions opts{};
+    opts.dual_source_blend_rt0 = true;
+    const CompiledShader ps = CompileUcodeToMsl4(dwords, ShaderType::kPixel, opts);
+    REQUIRE(ps.ok);
+    CHECK(ps.msl_source.find("float4 blend_constant;") != std::string::npos);
+    CHECK(ps.msl_source.find("static_assert(sizeof(XelloSystemConstants) == 384u") !=
+          std::string::npos);
+    CHECK(ps.msl_source.find("float4 color0 [[color(0), index(0)]];") != std::string::npos);
+    CHECK(ps.msl_source.find("float4 color1 [[color(0), index(1)]];") != std::string::npos);
+    CHECK(ps.msl_source.find("[[color(1)]]") == std::string::npos);
+    CHECK(ps.msl_source.find("blend_constant_rgba8") == std::string::npos);
+  }
+
+  // 2. Tier-A 7e3 programmable Tile Memory blending + dual-source SRC1 + FP32 HDR blend_constant.
+  {
+    EmitOptions opts{};
+    opts.dual_source_blend_rt0 = true;
+    opts.edram_blend_mode = EdramBlendMode::k7e3ClampQuantize;
+    const CompiledShader ps = CompileUcodeToMsl4(dwords, ShaderType::kPixel, opts);
+    REQUIRE(ps.ok);
+    CHECK(ps.programmable_blend_rt_mask == 0x1U);
+    CHECK(ps.msl_source.find("float4 color0 [[color(0)]];") != std::string::npos);
+    CHECK(ps.msl_source.find("index(1)") == std::string::npos);
+    CHECK(ps.msl_source.find("float4 dual_src1 = float4(0.0f);") != std::string::npos);
+    CHECK(ps.msl_source.find("dual_src1 =") != std::string::npos);
+    CHECK(ps.msl_source.find("case 17u: return src1;") != std::string::npos);
+    CHECK(ps.msl_source.find("case 18u: return float4(1.0f) - src1;") != std::string::npos);
+    CHECK(ps.msl_source.find("case 19u: return float4(src1.a);") != std::string::npos);
+    CHECK(ps.msl_source.find("case 20u: return float4(1.0f - src1.a);") != std::string::npos);
+    CHECK(ps.msl_source.find("dual_src1, xenos_quantize_7e3(dst_color0), "
+                             "sys.edram_format_flags, sys.blend_constant") != std::string::npos);
+    CHECK(ps.msl_source.find("sys.padding_0") == std::string::npos);
+  }
+
+  // 3. Tier-B ROV inline OM uses full FP32 rov_params.blend_constant + rt_colors[1] as src1.
+  {
+    EmitOptions opts{};
+    opts.rov_edram_mode = true;
+    const CompiledShader ps = CompileUcodeToMsl4(dwords, ShaderType::kPixel, opts);
+    REQUIRE(ps.ok);
+    CHECK(ps.msl_source.find("static_assert(sizeof(XelloRovOmParams) == 128u") !=
+          std::string::npos);
+    CHECK(ps.msl_source.find("rov_params.blend_constant") != std::string::npos);
+    CHECK(ps.msl_source.find("xenos_programmable_blend(rt_colors[rt], rt_colors[1], dst_c,") !=
+          std::string::npos);
+    CHECK(ps.msl_source.find("blend_constant_rgba8") == std::string::npos);
+  }
+
+  // 5. Regression (UE3 depth-only / single-RT with stale RB_COLOR_INFO): inactive RTs masked out
+  //    by edram_blend_rt_mask must NEVER emit [[color(n)]] programmable-blend attachment reads.
+  {
+    EmitOptions depth_only_opts{};
+    depth_only_opts.edram_blend_rt_mask = 0U;
+    depth_only_opts.rt_blend_modes = {
+        EdramBlendMode::k7e3ClampQuantize,
+        EdramBlendMode::kPwlGamma,
+        EdramBlendMode::k16Expand,
+        EdramBlendMode::k7e3ClampQuantize,
+    };
+    depth_only_opts.enable_programmable_blend_read = true;
+    depth_only_opts.param_gen_enable = true;
+    CHECK(depth_only_opts.EffectiveEdramBlendMode(0U) == EdramBlendMode::kNone);
+    CHECK(depth_only_opts.EffectiveEdramBlendMode(1U) == EdramBlendMode::kNone);
+    const CompiledShader ps_do = CompileUcodeToMsl4(dwords, ShaderType::kPixel, depth_only_opts);
+    REQUIRE(ps_do.ok);
+    CHECK(ps_do.programmable_blend_rt_mask == 0U);
+    CHECK(ps_do.msl_source.find("dst_color0") == std::string::npos);
+    CHECK(ps_do.msl_source.find("dst_color1") == std::string::npos);
+
+    EmitOptions single_rt_opts = depth_only_opts;
+    single_rt_opts.edram_blend_rt_mask = 0x1U;
+    CHECK(single_rt_opts.EffectiveEdramBlendMode(0U) == EdramBlendMode::k7e3ClampQuantize);
+    CHECK(single_rt_opts.EffectiveEdramBlendMode(1U) == EdramBlendMode::kNone);
+    const CompiledShader ps_s0 = CompileUcodeToMsl4(dwords, ShaderType::kPixel, single_rt_opts);
+    REQUIRE(ps_s0.ok);
+    CHECK(ps_s0.programmable_blend_rt_mask == 0x1U);
+    CHECK(ps_s0.msl_source.find("dst_color0 [[color(0)]]") != std::string::npos);
+    CHECK(ps_s0.msl_source.find("dst_color1") == std::string::npos);
+  }
+}
+
+TEST_CASE("S7-GPU-01: CompileUcodeToMsl4 mesh shader emits 16-bit halfword XOR & perspective rect",
+          "[gpu][ucode][msl4][s7]") {
+  // Minimal passthrough vertex shader exporting position = r0.
+  UcodeProgramBuilder b;
+  const std::uint32_t s0 = b.AddAluSlot(AluInstruction{
+      .vector_opc = AluVectorOpcode::kMax,
+      .vector_dest = 62U,
+      .vector_write_mask = 0xFU,
+      .export_data = true,
+      .src_reg = {0U, 0U, 0U},
+  });
+  b.AddCf(ControlFlowInstruction{
+      .opcode = ControlFlowOpcode::kAlloc,
+      .alloc_type = AllocType::kPosition,
+      .alloc_size = 0U,
+  });
+  b.AddCf(ControlFlowInstruction{
+      .opcode = ControlFlowOpcode::kExecEnd,
+      .address = s0,
+      .count = 1U,
+  });
+  const auto dwords = b.Build();
+
+  EmitOptions opts{};
+  opts.emit_mesh_callable_vs = true;
+  const CompiledShader vs = CompileUcodeToMsl4(dwords, ShaderType::kVertex, opts);
+  REQUIRE(vs.ok);
+  // 1. Halfword lane XOR (^ 2u) for Endian::k8in32 (2) and Endian::k16in32 (3) on 16-bit indices.
+  CHECK(vs.msl_source.find("(e == 2u || e == 3u) ? (masked_off ^ 2u) : masked_off") !=
+        std::string::npos);
+  // 2. Aspect-corrected orthogonality + clip-space w-guard in xenos_mesh_resolve_rect_diag
+  //    (zero longest-2D-NDC-edge fallback).
+  CHECK(vs.msl_source.find("float2 viewport_scale") != std::string::npos);
+  CHECK(vs.msl_source.find("max(mesh_params.viewport_size_px, float2(1.0f))") != std::string::npos);
+  CHECK(vs.msl_source.find("(c1.w + c2.w - c0.w) > 1e-6f") != std::string::npos);
+  CHECK(vs.msl_source.find("pos.w <= 1e-6f") != std::string::npos);
+  CHECK(vs.msl_source.find("d12 >= d02") == std::string::npos);
 }
 
 }  // namespace xello::gpu::ucode

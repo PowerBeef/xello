@@ -53,6 +53,10 @@ struct XmaDecoderStats {
   std::uint64_t subframes_written = 0U;
   std::uint64_t mmio_kicks = 0U;
   std::uint64_t worker_cycles = 0U;
+  std::uint64_t worker_lock_contention_skips = 0U;
+  std::uint64_t notify_fast_paths = 0U;
+  std::uint64_t last_cycle_duration_us = 0U;
+  std::uint64_t max_cycle_duration_us = 0U;
   bool work_interval_active = false;
 };
 
@@ -123,6 +127,8 @@ class XmaDecoder {
  private:
   void WorkerThreadMain();
   void NotifyWorker() noexcept;
+  void EnableContextNoNotify(std::uint32_t context_id) noexcept;
+  void KickContextNoNotify(std::uint32_t context_id) noexcept;
   std::uint32_t TickOnceInternal(bool non_blocking);
   XmaWorkResult ProcessContextInternal(std::uint32_t context_id, bool non_blocking);
 
@@ -137,7 +143,9 @@ class XmaDecoder {
   std::atomic<std::uint32_t> context_array_ptr_{0U};
   std::atomic<std::uint32_t> last_locked_context_{max_xma_contexts};
 
-  // Atomic bitmask tracking kicked contexts (10 x 32 bits = 320 contexts) for fast wakeup scan.
+  // Atomic bitmasks tracking enabled & kicked contexts (10 x 32 bits = 320 contexts) for O(active)
+  // scan via std::countr_zero without touching inactive context cache lines.
+  std::array<std::atomic<std::uint32_t>, xma_mmio_mask_word_count> enabled_mask_{};
   std::array<std::atomic<std::uint32_t>, xma_mmio_mask_word_count> kicked_mask_{};
 
   std::atomic<std::uint64_t> total_packets_decoded_{0U};
@@ -145,6 +153,15 @@ class XmaDecoder {
   std::atomic<std::uint64_t> total_subframes_written_{0U};
   std::atomic<std::uint64_t> mmio_kicks_{0U};
   std::atomic<std::uint64_t> worker_cycles_{0U};
+  std::atomic<std::uint64_t> worker_lock_contention_skips_{0U};
+  std::atomic<std::uint64_t> notify_fast_paths_{0U};
+  std::atomic<std::uint64_t> last_cycle_duration_ns_{0U};
+  std::atomic<std::uint64_t> max_cycle_duration_ns_{0U};
+
+  // Dekker seq_cst fast-path wakeup flags (zero mutex/condvar syscalls when worker is awake).
+  alignas(128) std::atomic<bool> kick_pending_atomic_{false};
+  std::atomic<bool> worker_waiting_{false};
+  std::atomic<bool> stop_requested_atomic_{false};
 
   mutable std::mutex worker_mutex_;
   std::condition_variable worker_cv_;

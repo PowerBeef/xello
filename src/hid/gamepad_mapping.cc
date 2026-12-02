@@ -16,11 +16,12 @@ namespace xello::hid {
 
 namespace {
 
-constexpr float thumb_max_float = 32767.0f;
-constexpr float thumb_min_abs_float = 32768.0f;
-constexpr float trigger_max_float = 255.0f;
+constexpr double thumb_max_double = 32767.0;
+constexpr double thumb_min_abs_double = 32768.0;
+constexpr double trigger_max_double = 255.0;
 constexpr float motor_max_float = 65535.0f;
 constexpr std::int16_t max_valid_deadzone = 32766;
+constexpr std::uint64_t min_keystroke_repeat_interval_ns = 1'000'000ULL;  // 1 ms safety floor
 
 [[nodiscard]] float SanitizeUnitSigned(float value) noexcept {
   if (!std::isfinite(value)) {
@@ -36,23 +37,46 @@ constexpr std::int16_t max_valid_deadzone = 32766;
   return std::clamp(value, 0.0f, 1.0f);
 }
 
-[[nodiscard]] std::int16_t QuantizeThumbAxis(float normalized) noexcept {
-  const float clamped = SanitizeUnitSigned(normalized);
-  if (clamped >= 0.0f) {
-    const long scaled = std::lround(clamped * thumb_max_float);
+[[nodiscard]] double SanitizeResponseExponent(float exponent) noexcept {
+  if (!std::isfinite(exponent)) {
+    return static_cast<double>(default_response_exponent);
+  }
+  return static_cast<double>(std::clamp(exponent, min_response_exponent, max_response_exponent));
+}
+
+[[nodiscard]] double ApplyResponseCurve(double normalized_mag, double exponent) noexcept {
+  const double clamped = std::clamp(normalized_mag, 0.0, 1.0);
+  if (clamped <= 0.0) {
+    return 0.0;
+  }
+  if (clamped >= 1.0) {
+    return 1.0;
+  }
+  if (exponent == 1.0) {
+    return clamped;
+  }
+  return std::clamp(std::pow(clamped, exponent), 0.0, 1.0);
+}
+
+[[nodiscard]] std::int16_t QuantizeThumbAxis(double normalized) noexcept {
+  const double clamped = std::isfinite(normalized) ? std::clamp(normalized, -1.0, 1.0) : 0.0;
+  if (clamped >= 0.0) {
+    const long scaled = std::lround(clamped * thumb_max_double);
     return static_cast<std::int16_t>(std::clamp(scaled, 0L, static_cast<long>(xinput_thumb_max)));
   }
-  const long scaled = std::lround(clamped * thumb_min_abs_float);
+  const long scaled = std::lround(clamped * thumb_min_abs_double);
   return static_cast<std::int16_t>(std::clamp(scaled, static_cast<long>(xinput_thumb_min), 0L));
 }
 
-[[nodiscard]] float ApplyAxialSingleAxis(float axis, float deadzone_norm) noexcept {
-  const float abs_val = std::fabs(axis);
-  if (abs_val <= deadzone_norm || deadzone_norm >= 1.0f) {
-    return 0.0f;
+[[nodiscard]] double ApplyAxialSingleAxis(double axis, double deadzone_norm, double outer_limit,
+                                          double exponent) noexcept {
+  const double abs_val = std::fabs(axis);
+  if (abs_val <= deadzone_norm || outer_limit <= deadzone_norm) {
+    return 0.0;
   }
-  const float scaled = (abs_val - deadzone_norm) / (1.0f - deadzone_norm);
-  return std::copysign(std::clamp(scaled, 0.0f, 1.0f), axis);
+  const double scaled =
+      (std::min(abs_val, outer_limit) - deadzone_norm) / (outer_limit - deadzone_norm);
+  return std::copysign(ApplyResponseCurve(scaled, exponent), axis);
 }
 
 [[nodiscard]] std::uint64_t PackMeta(bool connected, bool guide_pressed,
@@ -150,39 +174,48 @@ RumbleMappingConfig RumbleMappingConfig::FromCVars() {
   return config;
 }
 
-StickResult ApplyStickDeadzone(float raw_x, float raw_y, std::int16_t deadzone,
-                               DeadzoneMode mode) noexcept {
-  const float x = SanitizeUnitSigned(raw_x);
-  const float y = SanitizeUnitSigned(raw_y);
+StickResult ApplyStickDeadzone(float raw_x, float raw_y, std::int16_t deadzone, DeadzoneMode mode,
+                               float response_exponent, std::int16_t outer_deadzone) noexcept {
+  const auto x = static_cast<double>(SanitizeUnitSigned(raw_x));
+  const auto y = static_cast<double>(SanitizeUnitSigned(raw_y));
+  const double exponent = SanitizeResponseExponent(response_exponent);
+  const std::int16_t clamped_dz = std::clamp(deadzone, std::int16_t{0}, max_valid_deadzone);
+  const std::int16_t clamped_outer =
+      std::clamp(outer_deadzone, std::int16_t{0}, max_valid_outer_deadzone);
 
-  if (mode == DeadzoneMode::kNone || deadzone <= 0) {
+  if (mode == DeadzoneMode::kNone || (clamped_dz <= 0 && clamped_outer <= 0 && exponent == 1.0)) {
     return StickResult{
         .x = QuantizeThumbAxis(x),
         .y = QuantizeThumbAxis(y),
     };
   }
 
-  const std::int16_t clamped_dz = std::clamp(deadzone, std::int16_t{0}, max_valid_deadzone);
-  const float dz_norm = static_cast<float>(clamped_dz) / thumb_max_float;
+  const double dz_norm = static_cast<double>(clamped_dz) / thumb_max_double;
+  const double outer_norm = static_cast<double>(clamped_outer) / thumb_max_double;
+  const double outer_limit = std::max(dz_norm + 1e-4, 1.0 - outer_norm);
 
   if (mode == DeadzoneMode::kAxial) {
     return StickResult{
-        .x = QuantizeThumbAxis(ApplyAxialSingleAxis(x, dz_norm)),
-        .y = QuantizeThumbAxis(ApplyAxialSingleAxis(y, dz_norm)),
+        .x = QuantizeThumbAxis(ApplyAxialSingleAxis(x, dz_norm, outer_limit, exponent)),
+        .y = QuantizeThumbAxis(ApplyAxialSingleAxis(y, dz_norm, outer_limit, exponent)),
     };
   }
 
-  // Standard Xbox 360 radial deadzone with smooth linear rescaling onto (0, 1].
-  const float magnitude = std::hypot(x, y);
-  if (magnitude <= dz_norm || magnitude <= std::numeric_limits<float>::epsilon()) {
+  // Smooth scaled-radial deadzone & power-law response curve:
+  //   - Exact (0, 0) for radial magnitude <= dz_norm (with float32 boundary tolerance).
+  //   - Continuous ramp starting smoothly from 0 at the deadzone edge (zero hard-step jump).
+  //   - Full unit-circle saturation (+/-32767, -32768) at radial deflection >= outer_limit.
+  const double magnitude = std::hypot(x, y);
+  if (magnitude <= (dz_norm + 1e-7) || magnitude <= 1e-9) {
     return StickResult{.x = 0, .y = 0};
   }
 
-  const float clamped_mag = std::min(magnitude, 1.0f);
-  const float rescaled_mag = (clamped_mag - dz_norm) / (1.0f - dz_norm);
-  const float inv_mag = 1.0f / magnitude;
-  const float out_x = (x * inv_mag) * rescaled_mag;
-  const float out_y = (y * inv_mag) * rescaled_mag;
+  const double clamped_mag = std::min(magnitude, outer_limit);
+  const double linear_t = (clamped_mag - dz_norm) / (outer_limit - dz_norm);
+  const double rescaled_mag = ApplyResponseCurve(linear_t, exponent);
+  const double inv_mag = 1.0 / magnitude;
+  const double out_x = (x * inv_mag) * rescaled_mag;
+  const double out_y = (y * inv_mag) * rescaled_mag;
 
   return StickResult{
       .x = QuantizeThumbAxis(out_x),
@@ -190,21 +223,28 @@ StickResult ApplyStickDeadzone(float raw_x, float raw_y, std::int16_t deadzone,
   };
 }
 
-std::uint8_t NormalizeTrigger(float raw_value, std::uint8_t threshold) noexcept {
-  const float clamped = SanitizeUnitUnsigned(raw_value);
-  const auto raw_byte =
-      static_cast<std::uint8_t>(std::clamp(std::lround(clamped * trigger_max_float), 0L, 255L));
-  if (threshold == 0U) {
-    return raw_byte;
+std::uint8_t NormalizeTrigger(float raw_value, std::uint8_t threshold,
+                              float response_exponent) noexcept {
+  const auto clamped = static_cast<double>(SanitizeUnitUnsigned(raw_value));
+  const double exponent = SanitizeResponseExponent(response_exponent);
+  if (threshold >= 255U) {
+    return 0U;
   }
-  if (threshold >= 255U || raw_byte <= threshold) {
+  if (threshold == 0U) {
+    const double curved = ApplyResponseCurve(clamped, exponent);
+    return static_cast<std::uint8_t>(
+        std::clamp(std::lround(curved * trigger_max_double), 0L, 255L));
+  }
+
+  const double thr_norm = static_cast<double>(threshold) / trigger_max_double;
+  if (clamped <= (thr_norm + 1e-7)) {
     return 0U;
   }
 
-  const float thr_norm = static_cast<float>(threshold) / trigger_max_float;
-  const float rescaled = (clamped - thr_norm) / (1.0f - thr_norm);
-  const long out_byte = std::lround(std::clamp(rescaled, 0.0f, 1.0f) * trigger_max_float);
-  return static_cast<std::uint8_t>(std::clamp(out_byte, 1L, 255L));
+  const double linear_t = (clamped - thr_norm) / (1.0 - thr_norm);
+  const double curved = ApplyResponseCurve(linear_t, exponent);
+  const long out_byte = std::lround(curved * trigger_max_double);
+  return static_cast<std::uint8_t>(std::clamp(out_byte, 0L, 255L));
 }
 
 std::uint16_t RemapButtonsForControllerKind(std::uint16_t buttons, ControllerKind kind,
@@ -258,15 +298,19 @@ XInputGamepad ConvertRawSampleToXInputGamepad(const RawGamepadSample& sample,
     buttons &= ~static_cast<std::uint32_t>(xinput_button_guide);
   }
 
-  const StickResult left = ApplyStickDeadzone(sample.left_stick_x, sample.left_stick_y,
-                                              config.left_deadzone, config.deadzone_mode);
-  const StickResult right = ApplyStickDeadzone(sample.right_stick_x, sample.right_stick_y,
-                                               config.right_deadzone, config.deadzone_mode);
+  const StickResult left = ApplyStickDeadzone(
+      sample.left_stick_x, sample.left_stick_y, config.left_deadzone, config.deadzone_mode,
+      config.left_response_exponent, config.left_outer_deadzone);
+  const StickResult right = ApplyStickDeadzone(
+      sample.right_stick_x, sample.right_stick_y, config.right_deadzone, config.deadzone_mode,
+      config.right_response_exponent, config.right_outer_deadzone);
 
   XInputGamepad gamepad{};
   gamepad.buttons = static_cast<std::uint16_t>(buttons);
-  gamepad.left_trigger = NormalizeTrigger(sample.left_trigger, config.trigger_threshold);
-  gamepad.right_trigger = NormalizeTrigger(sample.right_trigger, config.trigger_threshold);
+  gamepad.left_trigger = NormalizeTrigger(sample.left_trigger, config.trigger_threshold,
+                                          config.trigger_response_exponent);
+  gamepad.right_trigger = NormalizeTrigger(sample.right_trigger, config.trigger_threshold,
+                                           config.trigger_response_exponent);
   gamepad.thumb_lx = left.x;
   gamepad.thumb_ly = left.y;
   gamepad.thumb_rx = right.x;
@@ -302,7 +346,8 @@ HapticRumbleCommand MapXInputVibrationToHaptics(const XInputVibration& vibration
 }
 
 HapticMotorStateMachine::HapticMotorStateMachine(float base_sharpness) noexcept
-    : base_sharpness_(SanitizeUnitUnsigned(base_sharpness)) {}
+    : base_sharpness_(SanitizeUnitUnsigned(base_sharpness)),
+      last_sent_sharpness_(SanitizeUnitUnsigned(base_sharpness)) {}
 
 HapticMotorAction HapticMotorStateMachine::PlanUpdate(float intensity, float sharpness,
                                                       bool has_player) const noexcept {
@@ -321,6 +366,19 @@ HapticMotorAction HapticMotorStateMachine::PlanUpdate(float intensity, float sha
     return action;
   }
 
+  // Suppress redundant CoreHaptics dynamic parameter sends when steady-state intensity and
+  // sharpness have not changed appreciably (always allow explicit transition to 0.0 silence).
+  if (engine_running_ && player_started_ && has_player && !needs_rebuild_ && has_sent_params_) {
+    const bool transitioning_to_zero = (clamped_intensity == 0.0f && last_sent_intensity_ > 0.0f);
+    const bool intensity_unchanged =
+        std::fabs(clamped_intensity - last_sent_intensity_) <= rumble_epsilon;
+    const bool sharpness_unchanged =
+        std::fabs(clamped_sharpness - last_sent_sharpness_) <= rumble_epsilon;
+    if (!transitioning_to_zero && intensity_unchanged && sharpness_unchanged) {
+      return action;
+    }
+  }
+
   action.should_rebuild_player = needs_rebuild_ || !has_player;
   action.should_start_engine = !engine_running_;
   action.should_start_player = !player_started_ || action.should_rebuild_player;
@@ -333,6 +391,7 @@ HapticMotorAction HapticMotorStateMachine::PlanUpdate(float intensity, float sha
 void HapticMotorStateMachine::MarkPlayerReady() noexcept {
   needs_rebuild_ = false;
   player_started_ = false;
+  has_sent_params_ = false;
 }
 
 void HapticMotorStateMachine::MarkEngineStarted() noexcept {
@@ -343,14 +402,23 @@ void HapticMotorStateMachine::MarkPlayerStarted() noexcept {
   player_started_ = true;
 }
 
+void HapticMotorStateMachine::MarkParamsSent(float intensity, float sharpness) noexcept {
+  has_sent_params_ = true;
+  last_sent_intensity_ = SanitizeUnitUnsigned(intensity);
+  last_sent_sharpness_ =
+      std::isfinite(sharpness) ? std::clamp(sharpness, 0.0f, 1.0f) : base_sharpness_;
+}
+
 void HapticMotorStateMachine::MarkSendFailed() noexcept {
   needs_rebuild_ = true;
   player_started_ = false;
+  has_sent_params_ = false;
 }
 
 void HapticMotorStateMachine::OnEngineStopped(bool permanent_disconnect) noexcept {
   engine_running_ = false;
   player_started_ = false;
+  has_sent_params_ = false;
   if (permanent_disconnect) {
     disconnected_ = true;
   }
@@ -360,6 +428,7 @@ void HapticMotorStateMachine::OnEngineReset() noexcept {
   engine_running_ = false;
   player_started_ = false;
   needs_rebuild_ = true;
+  has_sent_params_ = false;
 }
 
 void HapticMotorStateMachine::Reset(float base_sharpness) noexcept {
@@ -368,6 +437,9 @@ void HapticMotorStateMachine::Reset(float base_sharpness) noexcept {
   player_started_ = false;
   needs_rebuild_ = false;
   disconnected_ = false;
+  has_sent_params_ = false;
+  last_sent_intensity_ = 0.0f;
+  last_sent_sharpness_ = base_sharpness_;
 }
 
 std::uint16_t XInputButtonBitToVirtualKey(std::uint16_t button_bit) noexcept {
@@ -403,6 +475,246 @@ std::uint16_t XInputButtonBitToVirtualKey(std::uint16_t button_bit) noexcept {
     default:
       return 0U;
   }
+}
+
+std::uint16_t ClassifyThumbstickVirtualKey(std::int16_t x, std::int16_t y, bool right_stick,
+                                           std::uint16_t prev_vk, std::int16_t engage_threshold,
+                                           std::int16_t release_threshold) noexcept {
+  const std::int16_t eng = std::clamp(engage_threshold, std::int16_t{1}, xinput_thumb_max);
+  const std::int16_t rel = std::clamp(release_threshold, std::int16_t{1}, eng);
+  const std::uint16_t base = right_stick ? xinput_vk_pad_rthumb_up : xinput_vk_pad_lthumb_up;
+
+  bool prev_up = false;
+  bool prev_down = false;
+  bool prev_right = false;
+  bool prev_left = false;
+  if (prev_vk >= base && prev_vk < static_cast<std::uint16_t>(base + 8U)) {
+    switch (prev_vk - base) {
+      case 0U:
+        prev_up = true;
+        break;
+      case 1U:
+        prev_down = true;
+        break;
+      case 2U:
+        prev_right = true;
+        break;
+      case 3U:
+        prev_left = true;
+        break;
+      case 4U:
+        prev_up = true;
+        prev_left = true;
+        break;
+      case 5U:
+        prev_up = true;
+        prev_right = true;
+        break;
+      case 6U:
+        prev_down = true;
+        prev_right = true;
+        break;
+      case 7U:
+        prev_down = true;
+        prev_left = true;
+        break;
+      default:
+        break;
+    }
+  }
+
+  const bool left = (x <= -(prev_left ? rel : eng));
+  const bool right = (x >= (prev_right ? rel : eng));
+  const bool up = (y >= (prev_up ? rel : eng));
+  const bool down = (y <= -(prev_down ? rel : eng));
+  if (!left && !right && !up && !down) {
+    return 0U;
+  }
+  if (up && left) {
+    return static_cast<std::uint16_t>(base + 4U);
+  }
+  if (up && right) {
+    return static_cast<std::uint16_t>(base + 5U);
+  }
+  if (down && right) {
+    return static_cast<std::uint16_t>(base + 6U);
+  }
+  if (down && left) {
+    return static_cast<std::uint16_t>(base + 7U);
+  }
+  if (up) {
+    return static_cast<std::uint16_t>(base + 0U);
+  }
+  if (down) {
+    return static_cast<std::uint16_t>(base + 1U);
+  }
+  if (right) {
+    return static_cast<std::uint16_t>(base + 2U);
+  }
+  return static_cast<std::uint16_t>(base + 3U);
+}
+
+KeystrokeSynthesizer::KeystrokeSynthesizer(KeystrokeRepeatConfig config) noexcept
+    : config_(config) {
+  if (config_.repeat_interval_ns < min_keystroke_repeat_interval_ns) {
+    config_.repeat_interval_ns = min_keystroke_repeat_interval_ns;
+  }
+}
+
+void KeystrokeSynthesizer::Reset() noexcept {
+  prev_buttons_ = 0U;
+  prev_left_trigger_down_ = false;
+  prev_right_trigger_down_ = false;
+  prev_lthumb_vk_ = 0U;
+  prev_rthumb_vk_ = 0U;
+  held_count_ = 0U;
+  next_repeat_ns_ = 0U;
+}
+
+void KeystrokeSynthesizer::SetRepeatConfig(const KeystrokeRepeatConfig& config) noexcept {
+  config_ = config;
+  if (config_.repeat_interval_ns < min_keystroke_repeat_interval_ns) {
+    config_.repeat_interval_ns = min_keystroke_repeat_interval_ns;
+  }
+}
+
+std::uint16_t KeystrokeSynthesizer::active_repeat_vk() const noexcept {
+  return (held_count_ > 0U) ? held_vks_[held_count_ - 1U] : 0U;
+}
+
+void KeystrokeSynthesizer::RecordKeyDown(std::uint16_t vk, std::uint64_t now_ns) noexcept {
+  if (vk == 0U) {
+    return;
+  }
+  // Remove any prior occurrence so the newly pressed key sits at the top of the repeat stack.
+  RecordKeyUp(vk, now_ns);
+  if (held_count_ >= max_held_vks) {
+    for (std::size_t i = 1U; i < max_held_vks; ++i) {
+      held_vks_[i - 1U] = held_vks_[i];
+    }
+    held_count_ = max_held_vks - 1U;
+  }
+  held_vks_[held_count_++] = vk;
+  next_repeat_ns_ = now_ns + config_.initial_delay_ns;
+}
+
+void KeystrokeSynthesizer::RecordKeyUp(std::uint16_t vk, std::uint64_t now_ns) noexcept {
+  if (vk == 0U || held_count_ == 0U) {
+    return;
+  }
+  for (std::size_t i = 0U; i < held_count_; ++i) {
+    if (held_vks_[i] == vk) {
+      const bool was_top = (i + 1U == held_count_);
+      for (std::size_t j = i + 1U; j < held_count_; ++j) {
+        held_vks_[j - 1U] = held_vks_[j];
+      }
+      --held_count_;
+      if (held_count_ == 0U) {
+        next_repeat_ns_ = 0U;
+      } else if (was_top) {
+        next_repeat_ns_ = now_ns + config_.initial_delay_ns;
+      }
+      return;
+    }
+  }
+}
+
+std::size_t KeystrokeSynthesizer::ProcessGamepadState(
+    std::uint8_t user_index, const XInputGamepad& gamepad, std::uint8_t trigger_threshold,
+    std::uint64_t now_ns, XInputKeystroke* out_events, std::size_t max_events,
+    bool include_triggers_and_sticks) noexcept {
+  std::size_t emitted_count = 0U;
+  const auto emit = [&](std::uint16_t vk, bool pressed) noexcept {
+    if (vk == 0U) {
+      return;
+    }
+    if (pressed) {
+      RecordKeyDown(vk, now_ns);
+    } else {
+      RecordKeyUp(vk, now_ns);
+    }
+    if (out_events != nullptr && emitted_count < max_events) {
+      XInputKeystroke ks{};
+      ks.virtual_key = vk;
+      ks.flags = pressed ? xinput_keystroke_keydown : xinput_keystroke_keyup;
+      ks.user_index = user_index;
+      out_events[emitted_count++] = ks;
+    }
+  };
+
+  const auto changed_buttons = static_cast<std::uint16_t>(prev_buttons_ ^ gamepad.buttons);
+  if (changed_buttons != 0U) {
+    for (std::uint32_t bit = 0U; bit < 16U; ++bit) {
+      const auto mask = static_cast<std::uint16_t>(1U << bit);
+      if ((changed_buttons & mask) != 0U) {
+        emit(XInputButtonBitToVirtualKey(mask), (gamepad.buttons & mask) != 0U);
+      }
+    }
+    prev_buttons_ = gamepad.buttons;
+  }
+
+  if (!include_triggers_and_sticks) {
+    return emitted_count;
+  }
+
+  const std::uint8_t trig_gate = (trigger_threshold > 0U) ? 0U : xinput_trigger_threshold;
+  const bool lt_down = gamepad.left_trigger > trig_gate;
+  if (prev_left_trigger_down_ != lt_down) {
+    prev_left_trigger_down_ = lt_down;
+    emit(xinput_vk_pad_ltrigger, lt_down);
+  }
+  const bool rt_down = gamepad.right_trigger > trig_gate;
+  if (prev_right_trigger_down_ != rt_down) {
+    prev_right_trigger_down_ = rt_down;
+    emit(xinput_vk_pad_rtrigger, rt_down);
+  }
+
+  const std::uint16_t lthumb_vk =
+      ClassifyThumbstickVirtualKey(gamepad.thumb_lx, gamepad.thumb_ly, false, prev_lthumb_vk_);
+  if (prev_lthumb_vk_ != lthumb_vk) {
+    if (prev_lthumb_vk_ != 0U) {
+      emit(prev_lthumb_vk_, false);
+    }
+    if (lthumb_vk != 0U) {
+      emit(lthumb_vk, true);
+    }
+    prev_lthumb_vk_ = lthumb_vk;
+  }
+
+  const std::uint16_t rthumb_vk =
+      ClassifyThumbstickVirtualKey(gamepad.thumb_rx, gamepad.thumb_ry, true, prev_rthumb_vk_);
+  if (prev_rthumb_vk_ != rthumb_vk) {
+    if (prev_rthumb_vk_ != 0U) {
+      emit(prev_rthumb_vk_, false);
+    }
+    if (rthumb_vk != 0U) {
+      emit(rthumb_vk, true);
+    }
+    prev_rthumb_vk_ = rthumb_vk;
+  }
+
+  return emitted_count;
+}
+
+bool KeystrokeSynthesizer::PollRepeat(std::uint8_t user_index, std::uint64_t now_ns,
+                                      XInputKeystroke* out_keystroke) noexcept {
+  if (!config_.enabled || out_keystroke == nullptr || held_count_ == 0U ||
+      now_ns < next_repeat_ns_) {
+    return false;
+  }
+  const std::uint64_t interval =
+      std::max<std::uint64_t>(config_.repeat_interval_ns, min_keystroke_repeat_interval_ns);
+
+  XInputKeystroke ks{};
+  ks.virtual_key = held_vks_[held_count_ - 1U];
+  ks.flags = static_cast<std::uint16_t>(xinput_keystroke_keydown | xinput_keystroke_repeat);
+  ks.user_index = user_index;
+  *out_keystroke = ks;
+
+  const std::uint64_t advanced = next_repeat_ns_ + interval;
+  // Clamp on long polling stalls so resuming never floods stale repeat bursts.
+  next_repeat_ns_ = (now_ns >= advanced + interval) ? (now_ns + interval) : advanced;
+  return true;
 }
 
 std::uint64_t AtomicGamepadSlot::AcquireWriterLock() noexcept {

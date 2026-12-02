@@ -437,6 +437,9 @@ PpcFunctionCfg ScanFunction(const memory::Memory& memory, std::uint32_t start_ad
   };
 
   enqueue_block(start_addr, nullptr);
+  for (const std::uint32_t extra_target : options.extra_unwind_targets) {
+    enqueue_block(extra_target, nullptr);
+  }
 
   while (!worklist.empty() && decoded_insns.size() < options.max_instructions) {
     const std::uint32_t entry_pc = worklist.front();

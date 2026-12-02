@@ -4,14 +4,22 @@
 #include "xello/apu/xma_decoder.h"
 
 #include "xello/apu/audio_system.h"
+#include "xello/apu/auhal_driver.h"
+#include "xello/apu/spsc_ring_buffer.h"
+#include "xello/apu/vdsp_mixer.h"
 #include "xello/apu/xma_context.h"
+#include "xello/base/clock.h"
 #include "xello/base/endian.h"
 #include "xello/memory/memory.h"
 
+#include <algorithm>
 #include <array>
 #include <catch2/catch_test_macros.hpp>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
+#include <memory>
+#include <numbers>
 #include <thread>
 #include <vector>
 
@@ -1139,5 +1147,304 @@ TEST_CASE(
   REQUIRE(decoder.UnlockContext(1U));
   CHECK(decoder.context(1U)->is_codec_ready_atomic());
 
+  decoder.Shutdown();
+}
+
+TEST_CASE("64-concurrent-voice XMA2 + MultiRateResampler vDSP + SPSC ring + AuhalDriver RT stress",
+          "[apu][xma][vdsp][rt][sprint8]") {
+  REQUIRE(xello::apu::HasXma2Decoder());
+
+  Memory mem;
+  REQUIRE(mem.Initialize(MemoryConfig{.protect_zero = true}));
+
+  constexpr std::uint32_t voice_count = 64U;
+  constexpr std::uint32_t out_blocks_per_voice = 16U;
+  constexpr std::uint32_t out_stride_bytes = out_blocks_per_voice * 512U;  // Up to stereo 128s * 16
+
+  const std::uint32_t ctx_table_ptr = mem.AllocatePhysical(0x10000U, 4096U, PageAccess::kReadWrite);
+  const std::uint32_t in_pool_ptr = mem.AllocatePhysical(0x20000U, 4096U, PageAccess::kReadWrite);
+  const std::uint32_t out_pool_ptr = mem.AllocatePhysical(0x100000U, 4096U, PageAccess::kReadWrite);
+  REQUIRE(ctx_table_ptr != 0U);
+  REQUIRE(in_pool_ptr != 0U);
+  REQUIRE(out_pool_ptr != 0U);
+
+  // Build two authentic looping XMA2 packets: one stereo (music/engine) and one mono
+  // (dialogue/SFX), each containing 4 valid frames with a clean infinite loop from frame 0 to frame
+  // 4!
+  const auto build_loop_packet = [](bool is_stereo, std::uint32_t* out_loop_end_bit) {
+    std::array<std::uint8_t, xello::apu::xma_packet_size_bytes> pkt{};
+    const XmaPacketHeader hdr{
+        .frame_count = 4U,
+        .frame_offset_in_bits = 0U,
+        .packet_metadata = 1U,
+        .packet_skip_count = xello::apu::xma_packet_skip_eos,
+    };
+    xello::base::StoreBigEndian<std::uint32_t>(pkt.data(), xello::apu::PackXmaPacketHeader(hdr));
+    std::uint32_t cur = xello::apu::xma_packet_header_bits;
+    for (int f = 0; f < 4; ++f) {
+      const BitWriter fw =
+          is_stereo ? MakeValidXma2StereoFrame(f < 3) : MakeValidXma2MonoFrame(f < 3);
+      for (std::uint32_t b = 0U; b < fw.bit_count(); ++b) {
+        WriteBitToPacket(pkt, cur++, fw.ReadBit(b));
+      }
+    }
+    *out_loop_end_bit = cur;
+    WriteBitsToPacket(pkt, cur, 0x7FFFU, 15U);
+    return pkt;
+  };
+
+  std::uint32_t stereo_loop_end = 0U;
+  std::uint32_t mono_loop_end = 0U;
+  const auto stereo_pkt = build_loop_packet(true, &stereo_loop_end);
+  const auto mono_pkt = build_loop_packet(false, &mono_loop_end);
+  const std::uint32_t stereo_in_ptr = in_pool_ptr;
+  const std::uint32_t mono_in_ptr = in_pool_ptr + 0x4000U;
+  mem.CopyToGuest(stereo_in_ptr, stereo_pkt.data(), stereo_pkt.size());
+  mem.CopyToGuest(mono_in_ptr, mono_pkt.data(), mono_pkt.size());
+
+  // Assign realistic mixed gameplay workload across 64 concurrent voices:
+  //   0..7   : 48 kHz stereo music / ambience
+  //   8..23  : 44.1 kHz stereo pitched engine / vehicle loops
+  //   24..39 : 24 kHz mono dialogue
+  //   40..51 : 32 kHz mono combat SFX
+  //   52..63 : 22.05 kHz (resampler rate) / 24 kHz XMA2 ambient & UI SFX
+  struct VoiceMixState {
+    std::uint32_t rate_hz = 48000U;
+    std::uint8_t xma_rate_code = 3U;
+    bool is_stereo = true;
+    double pitch = 1.0;
+    double synth_phase = 0.0;
+    double synth_freq_hz = 220.0;
+    std::uint8_t read_offset = 0U;
+    std::unique_ptr<xello::apu::MultiRateResampler> resampler;
+  };
+  std::array<VoiceMixState, voice_count> voices{};
+
+  for (std::uint32_t id = 0U; id < voice_count; ++id) {
+    VoiceMixState& v = voices[id];
+    if (id < 8U) {
+      v.rate_hz = 48000U;
+      v.xma_rate_code = 3U;
+      v.is_stereo = true;
+      v.pitch = 1.0;
+      v.synth_freq_hz = 110.0 + (15.0 * static_cast<double>(id));
+    } else if (id < 24U) {
+      v.rate_hz = 44100U;
+      v.xma_rate_code = 2U;
+      v.is_stereo = true;
+      v.pitch = 0.85 + (0.04 * static_cast<double>(id - 8U));
+      v.synth_freq_hz = 180.0 + (10.0 * static_cast<double>(id - 8U));
+    } else if (id < 40U) {
+      v.rate_hz = 24000U;
+      v.xma_rate_code = 0U;
+      v.is_stereo = false;
+      v.pitch = 1.0;
+      v.synth_freq_hz = 260.0 + (8.0 * static_cast<double>(id - 24U));
+    } else if (id < 52U) {
+      v.rate_hz = 32000U;
+      v.xma_rate_code = 1U;
+      v.is_stereo = false;
+      v.pitch = 1.0;
+      v.synth_freq_hz = 340.0 + (12.0 * static_cast<double>(id - 40U));
+    } else {
+      v.rate_hz = 22050U;
+      v.xma_rate_code = 0U;
+      v.is_stereo = false;
+      v.pitch = 1.0;
+      v.synth_freq_hz = 420.0 + (10.0 * static_cast<double>(id - 52U));
+    }
+
+    xello::apu::MultiRateConfig rcfg{};
+    rcfg.source_rate_hz = v.rate_hz;
+    rcfg.target_rate_hz = xello::apu::xaudio_sample_rate_hz;
+    rcfg.channels = v.is_stereo ? 2U : 1U;
+    rcfg.pitch_ratio = v.pitch;
+    rcfg.drift_ratio = 1.0;
+    v.resampler = std::make_unique<xello::apu::MultiRateResampler>(rcfg);
+
+    XmaContextData d{};
+    d.input_buffer_0_ptr = v.is_stereo ? stereo_in_ptr : mono_in_ptr;
+    d.input_buffer_0_packet_count = 1U;
+    d.input_buffer_0_valid = true;
+    d.output_buffer_ptr = out_pool_ptr + (id * out_stride_bytes);
+    d.output_buffer_block_count = static_cast<std::uint8_t>(out_blocks_per_voice);
+    d.output_buffer_valid = true;
+    d.subframe_decode_count = 4U;
+    d.sample_rate = v.xma_rate_code;
+    d.is_stereo = v.is_stereo;
+    d.loop_start = xello::apu::xma_packet_header_bits;
+    d.loop_end = v.is_stereo ? stereo_loop_end : mono_loop_end;
+    d.loop_count = xello::apu::xma_infinite_loop_count;
+    d.StoreToGuest(mem, ctx_table_ptr + (id * xello::apu::xma_context_guest_bytes));
+  }
+
+  XmaDecoder decoder;
+  XmaDecoderConfig dec_cfg{};
+  dec_cfg.enable_worker_thread = true;
+  dec_cfg.worker_cadence_us = 1000U;
+  REQUIRE(decoder.Initialize(&mem, dec_cfg));
+  REQUIRE(decoder.IsWorkerRunning());
+
+  // Set context table & enable all 64 contexts via batched 320-bit MMIO enable mask words 0 & 1!
+  mem.Write<std::uint32_t>(xello::apu::xma_mmio_base_addr + xello::apu::xma_mmio_context_array_ptr,
+                           ctx_table_ptr);
+  mem.Write<std::uint32_t>(xello::apu::xma_mmio_base_addr + xello::apu::xma_mmio_enable_mask_base,
+                           0xFFFFFFFFU);
+  mem.Write<std::uint32_t>(
+      xello::apu::xma_mmio_base_addr + xello::apu::xma_mmio_enable_mask_base + 4U, 0xFFFFFFFFU);
+  CHECK(mem.Read<std::uint32_t>(xello::apu::xma_mmio_base_addr +
+                                xello::apu::xma_mmio_status_mask_base) == 0xFFFFFFFFU);
+  CHECK(mem.Read<std::uint32_t>(xello::apu::xma_mmio_base_addr +
+                                xello::apu::xma_mmio_status_mask_base + 4U) == 0xFFFFFFFFU);
+
+  // Wait for worker to decode initial subframes across all 64 active voices.
+  REQUIRE(
+      WaitUntil([&]() { return decoder.CaptureStats().subframes_written >= (voice_count * 4U); },
+                std::chrono::milliseconds(5000)));
+
+  // Set up lock-free SPSC ring + headless AUHAL RT consumer.
+  xello::apu::SpscAudioRingBuffer ring(4U);
+  xello::apu::AuhalDriver driver(&ring);
+  xello::apu::AuhalDriverConfig drv_cfg{};
+  drv_cfg.force_stereo = true;
+  drv_cfg.requested_buffer_frames = 256U;
+  REQUIRE(driver.StartHeadless(drv_cfg));
+
+  constexpr double two_pi = 2.0 * std::numbers::pi;
+  constexpr float per_voice_gain = 0.85F / static_cast<float>(voice_count);
+  constexpr int total_quanta = 48;  // 48 x 5.33 ms = 256 ms of 64-voice audio!
+
+  std::array<std::int16_t, xello::apu::xma_samples_per_subframe * 2U> pcm_subframe{};
+  std::array<float, xello::apu::xaudio_frame_samples * 2U> rt_interleaved{};
+  std::vector<float> rendered_left;
+  rendered_left.reserve(static_cast<std::size_t>(total_quanta) * xello::apu::xaudio_frame_samples);
+
+  // Pre-fill 2 quanta into SPSC ring (10.67 ms startup cushion) so steady-state stays at 0
+  // underruns.
+  const auto produce_one_quantum = [&](int q_idx) {
+    xello::apu::AudioFrame mix_frame{};
+    mix_frame.Clear();
+
+    for (std::uint32_t id = 0U; id < voice_count; ++id) {
+      VoiceMixState& v = voices[id];
+      const std::uint32_t ctx_va = ctx_table_ptr + (id * xello::apu::xma_context_guest_bytes);
+
+      // Consume decoded XMA2 output ring blocks and advance read_offset so the worker continuously
+      // decodes fresh subframes across all 64 voices with minimal lock contention.
+      XmaContextData snap = XmaContextData::LoadFromGuest(mem, ctx_va);
+      if (snap.output_buffer_read_offset != snap.output_buffer_write_offset) {
+        v.read_offset = snap.output_buffer_write_offset;
+        snap.output_buffer_read_offset = v.read_offset;
+        snap.StoreToGuest(mem, ctx_va);
+      }
+
+      // Smoothly modulate engine voice pitch on voices 8..23 to exercise live pitch transitions.
+      if (id >= 8U && id < 24U && (q_idx % 8) == 0) {
+        const double sweep = 0.85 + (0.04 * static_cast<double>(id - 8U)) +
+                             (0.15 * std::sin(0.2 * static_cast<double>(q_idx)));
+        v.resampler->SetPitchRatio(sweep);
+      }
+
+      // Feed 128-sample PCM16 subframes into the voice's MultiRateResampler (continuous phase) and
+      // mix into the 256-sample 48 kHz AudioFrame via Accelerate vDSP.
+      const std::uint32_t ch = v.is_stereo ? 2U : 1U;
+      while (v.resampler->AvailableInputFrames() < 384U) {
+        const double phase_inc = (two_pi * v.synth_freq_hz) / static_cast<double>(v.rate_hz);
+        for (std::uint32_t s = 0U; s < xello::apu::xma_samples_per_subframe; ++s) {
+          const auto pcm = static_cast<std::int16_t>(
+              std::lrintf(24000.0F * static_cast<float>(std::sin(v.synth_phase))));
+          v.synth_phase += phase_inc;
+          if (v.synth_phase >= two_pi) {
+            v.synth_phase -= two_pi;
+          }
+          if (ch == 2U) {
+            pcm_subframe[s * 2U] = pcm;
+            pcm_subframe[(s * 2U) + 1U] = pcm;
+          } else {
+            pcm_subframe[s] = pcm;
+          }
+        }
+        REQUIRE(v.resampler->PushInterleavedPcm16(pcm_subframe.data(), ch,
+                                                  xello::apu::xma_samples_per_subframe) ==
+                xello::apu::xma_samples_per_subframe);
+      }
+
+      const std::uint32_t mixed =
+          v.resampler->MixIntoFrame(&mix_frame, per_voice_gain, xello::apu::xaudio_frame_samples,
+                                    /*clip_output=*/false);
+      REQUIRE(mixed == xello::apu::xaudio_frame_samples);
+    }
+
+    // Batch-kick all 64 contexts via 2 MMIO writes (32 voices per write) to keep worker fed.
+    mem.Write<std::uint32_t>(xello::apu::xma_mmio_base_addr + xello::apu::xma_mmio_kick_mask_base,
+                             0xFFFFFFFFU);
+    mem.Write<std::uint32_t>(
+        xello::apu::xma_mmio_base_addr + xello::apu::xma_mmio_kick_mask_base + 4U, 0xFFFFFFFFU);
+
+    REQUIRE(ring.TryPush(mix_frame));
+  };
+
+  produce_one_quantum(0);
+  produce_one_quantum(1);
+
+  std::uint64_t total_rt_mix_ns = 0U;
+  for (int q = 2; q < total_quanta + 2; ++q) {
+    const std::uint64_t t0 = xello::base::QueryHostUptimeNs();
+    produce_one_quantum(q);
+    driver.RenderForTest(rt_interleaved.data(), xello::apu::xaudio_frame_samples);
+    const std::uint64_t t1 = xello::base::QueryHostUptimeNs();
+    if (t1 > t0) {
+      total_rt_mix_ns += (t1 - t0);
+    }
+    for (std::uint32_t s = 0U; s < xello::apu::xaudio_frame_samples; ++s) {
+      REQUIRE(std::isfinite(rt_interleaved[s * 2U]));
+      rendered_left.push_back(rt_interleaved[s * 2U]);
+    }
+  }
+
+  // Wait briefly for final kicked worker pass and inspect telemetry.
+  REQUIRE(WaitUntil([&]() { return decoder.CaptureStats().worker_cycles >= 3U; },
+                    std::chrono::milliseconds(2000)));
+  const auto xma_stats = decoder.CaptureStats();
+
+  CHECK(xma_stats.contexts_active == voice_count);
+  CHECK(xma_stats.muted_contexts == 0U);
+  CHECK(xma_stats.frames_decoded >= voice_count * 4U);
+  CHECK(xma_stats.subframes_written >= voice_count * 8U);
+  CHECK(ring.underruns() == 0U);
+  CHECK(ring.overruns() == 0U);
+  CHECK(driver.frames_rendered() ==
+        static_cast<std::uint64_t>(total_quanta) * xello::apu::xaudio_frame_samples);
+
+  // Verify zero error_status across all 64 active contexts.
+  for (std::uint32_t id = 0U; id < voice_count; ++id) {
+    const XmaContextData after = XmaContextData::LoadFromGuest(
+        mem, ctx_table_ptr + (id * xello::apu::xma_context_guest_bytes));
+    CHECK(after.error_status == 0U);
+  }
+
+  // Verify zero seam discontinuities across all 48 rendered 256-sample quanta.
+  // Skip first 4 samples of startup history ramp, then check max sample-to-sample derivative.
+  double max_step = 0.0;
+  double peak_abs = 0.0;
+  for (std::size_t i = 4U; i < rendered_left.size(); ++i) {
+    peak_abs = std::max(peak_abs, std::abs(static_cast<double>(rendered_left[i])));
+    const double delta = std::abs(static_cast<double>(rendered_left[i]) -
+                                  static_cast<double>(rendered_left[i - 1U]));
+    max_step = std::max(max_step, delta);
+  }
+  const double avg_quantum_ms =
+      static_cast<double>(total_rt_mix_ns) / (static_cast<double>(total_quanta) * 1'000'000.0);
+  INFO("64-voice stress: avg_quantum=" << avg_quantum_ms
+                                       << " ms, xma_last_cycle=" << xma_stats.last_cycle_duration_us
+                                       << " us, xma_max_cycle=" << xma_stats.max_cycle_duration_us
+                                       << " us, notify_fast_paths=" << xma_stats.notify_fast_paths
+                                       << ", peak=" << peak_abs << ", max_step=" << max_step);
+  CHECK(peak_abs > 0.05);  // Confirms non-silent 64-voice mixed audio output.
+  CHECK(max_step < 0.08);  // Confirms zero clicks/pops/seam discontinuities across all 48 quanta.
+  // Average 64-voice resample+mix+AUHAL turnaround stays well under the 5.33 ms 256-sample budget.
+  CHECK(avg_quantum_ms < 5.33);
+
+  driver.Stop();
   decoder.Shutdown();
 }

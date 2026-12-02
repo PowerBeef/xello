@@ -408,7 +408,8 @@ TEST_CASE("Phase 7 Wave 7B: XelloFetchConstantsLayout 1344 B contract, packing &
   STATIC_REQUIRE(offsetof(ucode::XelloFetchConstantsLayout, vertex_fetch) == 0U);
   STATIC_REQUIRE(offsetof(ucode::XelloFetchConstantsLayout, texture_fetch) == 768U);
   STATIC_REQUIRE(offsetof(ucode::XelloFetchConstantsLayout, memexport_streams) == 1280U);
-  STATIC_REQUIRE(sizeof(ucode::XelloRovOmParamsLayout) == 112U);
+  STATIC_REQUIRE(sizeof(ucode::XelloRovOmParamsLayout) == 128U);
+  STATIC_REQUIRE(offsetof(ucode::XelloRovOmParamsLayout, blend_constant) == 112U);
 
   const ucode::MemExportStreamDesc desc{
       .base_address_bytes = 0x00400000U,

@@ -603,6 +603,17 @@ VfsStatus VfsDevice::DeleteEntry(std::string_view relative_path) {
   return entry->Delete();
 }
 
+VfsStatus VfsDevice::RenameEntry(std::string_view src_relative_path,
+                                 std::string_view dst_relative_path, bool replace_if_exists) {
+  (void)src_relative_path;
+  (void)dst_relative_path;
+  (void)replace_if_exists;
+  if (!is_mounted()) {
+    return VfsStatus::kNotMounted;
+  }
+  return IsReadOnly() ? VfsStatus::kReadOnly : VfsStatus::kNotSupported;
+}
+
 void VfsDevice::DumpTree(std::ostream& out) const {
   if (const std::shared_ptr<VfsEntry> root = root_entry_shared()) {
     root->DumpTree(out, 0U);
@@ -1085,6 +1096,32 @@ VfsStatus VirtualFileSystem::DeleteEntry(std::string_view path) const {
     return VfsStatus::kNotFound;
   }
   return device->DeleteEntry(rel_path);
+}
+
+VfsStatus VirtualFileSystem::RenameEntry(std::string_view src_path, std::string_view dst_path,
+                                         bool replace_if_exists) const {
+  std::shared_ptr<VfsDevice> src_device;
+  std::string src_rel;
+  std::shared_ptr<VfsDevice> dst_device;
+  std::string dst_rel;
+  {
+    std::shared_lock lock(mutex_);
+    const std::string resolved_src = ResolveSymbolicLinksLocked(src_path);
+    const std::string resolved_dst = ResolveSymbolicLinksLocked(dst_path);
+    auto src_match = MatchDeviceLocked(resolved_src);
+    auto dst_match = MatchDeviceLocked(resolved_dst);
+    src_device = std::move(src_match.first);
+    src_rel = std::move(src_match.second);
+    dst_device = std::move(dst_match.first);
+    dst_rel = std::move(dst_match.second);
+  }
+  if (!src_device || !dst_device) {
+    return VfsStatus::kNotFound;
+  }
+  if (src_device.get() != dst_device.get()) {
+    return VfsStatus::kNotSupported;
+  }
+  return src_device->RenameEntry(src_rel, dst_rel, replace_if_exists);
 }
 
 std::uint64_t VirtualFileSystem::RegisterDiscChangeCallback(DiscChangeCallback callback) {

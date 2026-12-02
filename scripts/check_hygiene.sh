@@ -383,10 +383,97 @@ if not plist_errors:
     if exp.get("method") != "developer-id":
         plist_errors.append(f"ExportOptions method={exp.get('method')!r} (expected 'developer-id')")
 
-if plist_errors:
-    fail(7, "Plist & Entitlements contract", plist_errors)
+compat_matrix_path = repo_root / "docs/COMPATIBILITY_MATRIX.toml"
+if not compat_matrix_path.is_file():
+    plist_errors.append("Missing required docs/COMPATIBILITY_MATRIX.toml")
 else:
-    ok(7, "Plist & Entitlements contract", "3 plists linted & verified")
+    try:
+        matrix_doc = tomllib.loads(compat_matrix_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        plist_errors.append(f"docs/COMPATIBILITY_MATRIX.toml parse error: {exc}")
+        matrix_doc = {}
+    if matrix_doc:
+        meta = matrix_doc.get("meta")
+        titles = matrix_doc.get("titles")
+        if not isinstance(meta, dict):
+            plist_errors.append("docs/COMPATIBILITY_MATRIX.toml missing [meta] table")
+        else:
+            if meta.get("schema_version") != 1:
+                plist_errors.append(f"COMPATIBILITY_MATRIX meta.schema_version={meta.get('schema_version')!r} (expected 1)")
+            if meta.get("total_titles") != 50:
+                plist_errors.append(f"COMPATIBILITY_MATRIX meta.total_titles={meta.get('total_titles')!r} (expected 50)")
+            if meta.get("target_playable_count") != 40:
+                plist_errors.append(f"COMPATIBILITY_MATRIX meta.target_playable_count={meta.get('target_playable_count')!r} (expected 40)")
+            ratio = meta.get("target_playable_ratio")
+            if not isinstance(ratio, (int, float)) or abs(float(ratio) - 0.80) > 1e-6:
+                plist_errors.append(f"COMPATIBILITY_MATRIX meta.target_playable_ratio={ratio!r} (expected 0.80)")
+            if meta.get("v1_release_gate_active") is not True:
+                plist_errors.append("COMPATIBILITY_MATRIX meta.v1_release_gate_active must be true")
+        if not isinstance(titles, list) or len(titles) != 50:
+            plist_errors.append(
+                f"COMPATIBILITY_MATRIX [[titles]] count={len(titles) if isinstance(titles, list) else 'invalid'} (expected 50)"
+            )
+        else:
+            valid_statuses = {"untested", "none", "booting", "menus", "in_game", "playable"}
+            valid_genres = {"shooter", "racer", "rpg", "action_adventure", "open_world", "fighter", "xbla"}
+            title_id_re = re.compile(r"^[0-9A-F]{8}$")
+            seen_ids: set[str] = set()
+            seen_names: set[str] = set()
+            for idx, entry in enumerate(titles):
+                if not isinstance(entry, dict):
+                    plist_errors.append(f"COMPATIBILITY_MATRIX titles[{idx}] is not a table")
+                    continue
+                tid = entry.get("title_id")
+                if not isinstance(tid, str) or not title_id_re.match(tid):
+                    plist_errors.append(f"COMPATIBILITY_MATRIX titles[{idx}] invalid title_id={tid!r}")
+                elif tid in seen_ids:
+                    plist_errors.append(f"COMPATIBILITY_MATRIX duplicate title_id '{tid}'")
+                else:
+                    seen_ids.add(tid)
+                tname = entry.get("name")
+                if not isinstance(tname, str) or not tname.strip():
+                    plist_errors.append(f"COMPATIBILITY_MATRIX titles[{idx}] missing non-empty name")
+                elif tname in seen_names:
+                    plist_errors.append(f"COMPATIBILITY_MATRIX duplicate title name '{tname}'")
+                else:
+                    seen_names.add(tname)
+                if not isinstance(entry.get("engine"), str) or not entry["engine"].strip():
+                    plist_errors.append(f"COMPATIBILITY_MATRIX {tid}: missing non-empty engine")
+                if entry.get("genre") not in valid_genres:
+                    plist_errors.append(f"COMPATIBILITY_MATRIX {tid}: invalid genre={entry.get('genre')!r}")
+                if not isinstance(entry.get("local_anchor"), bool):
+                    plist_errors.append(f"COMPATIBILITY_MATRIX {tid}: local_anchor must be bool")
+                if entry.get("status") not in valid_statuses:
+                    plist_errors.append(f"COMPATIBILITY_MATRIX {tid}: invalid status={entry.get('status')!r}")
+                stressors = entry.get("stressors")
+                if (
+                    not isinstance(stressors, list)
+                    or not stressors
+                    or not all(isinstance(s, str) and s.strip() for s in stressors)
+                ):
+                    plist_errors.append(f"COMPATIBILITY_MATRIX {tid}: stressors must be non-empty list[str]")
+
+            for prof_fp in sorted((repo_root / "profiles").glob("*.toml")):
+                stem_tid = prof_fp.stem.upper()
+                try:
+                    prof_tbl = tomllib.loads(prof_fp.read_text(encoding="utf-8"))
+                except Exception as exc:
+                    plist_errors.append(f"profiles/{prof_fp.name}: parse error: {exc}")
+                    continue
+                decl_tid = str(prof_tbl.get("title_id", "")).upper()
+                if decl_tid != stem_tid:
+                    plist_errors.append(
+                        f"profiles/{prof_fp.name}: title_id={decl_tid!r} does not match filename stem '{stem_tid}'"
+                    )
+                if stem_tid not in seen_ids:
+                    plist_errors.append(
+                        f"profiles/{prof_fp.name}: bundled profile TitleID '{stem_tid}' missing from docs/COMPATIBILITY_MATRIX.toml"
+                    )
+
+if plist_errors:
+    fail(7, "Plist, Entitlements & Compatibility Matrix contract", plist_errors)
+else:
+    ok(7, "Plist, Entitlements & Compatibility Matrix contract", "3 plists + 50-title matrix & profiles verified")
 
 # ---------------------------------------------------------------------------
 # [08/11] TOML manifests & config/profiles CVar parity

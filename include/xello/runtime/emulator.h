@@ -84,6 +84,7 @@ struct EmulatorConfig {
   NetworkBackendKind network_backend = NetworkBackendKind::kNull;
   std::filesystem::path profiles_dir;
   std::filesystem::path patches_dir;
+  std::filesystem::path patch_overrides_dir;
   std::filesystem::path dlc_dir;
   std::filesystem::path system_update_dir;
   std::filesystem::path content_root;
@@ -237,6 +238,17 @@ class Emulator {
   // Phase 8 SMC invalidation across both Tier-2 AOT cache and Tier-1 A64Backend.
   std::size_t InvalidateGuestCodeRange(std::uint32_t guest_addr, std::uint32_t size);
 
+  // Re-synchronizes runtime CVars (AOT toggle, network mode, presentation, audio, HID, memory)
+  // onto live subsystems without tearing down mapped guest pages.
+  void SyncRuntimeCVarsToSubsystems(bool sync_explicit_readback = false);
+
+  // Computes the .xlaot warm-cache SHA-256 for `primary_mod`, folding effective load-time patches
+  // (including PatchUserOverrideStore overrides) and dependent loaded XEX modules.
+  [[nodiscard]] static std::array<std::uint8_t, 32> DerivePatchedModuleSha256(
+      const xello::kernel::XexModule& primary_mod, const Patcher& patcher,
+      const std::filesystem::path& patch_overrides_dir = {},
+      std::span<const std::unique_ptr<xello::kernel::XexModule>> loaded_modules = {});
+
   // Phase 8 MetalFX 4.1, 120 Hz ProMotion VRR & Native EDR/HDR presentation controls.
   using PostProfileAppliedCallback = std::function<void()>;
   void SetPostProfileAppliedCallback(PostProfileAppliedCallback callback);
@@ -280,9 +292,12 @@ class Emulator {
                                                      std::uint32_t total_timeout_ms);
   void RegisterUnresolvedImportStubs();
   void UpdateLoadedImageKernelVariables(const xello::kernel::XexModule& mod);
-  void SyncRuntimeCVarsToSubsystems(bool sync_explicit_readback = false);
+  void InitializeAndLoadAotCacheForActiveModule(const xello::kernel::XexModule& primary_mod,
+                                                BootReport* out_report = nullptr);
+  void InstallAotResolveCallbackLocked(bool aot_enabled);
 
   mutable std::shared_mutex lifecycle_mutex_;
+  mutable std::mutex aot_session_mutex_;
   mutable std::atomic<std::thread::id> lifecycle_owner_thread_{};
   std::atomic<bool> shutdown_requested_{false};
   std::atomic<bool> launch_in_progress_{false};
