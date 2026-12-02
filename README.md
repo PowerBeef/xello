@@ -21,36 +21,37 @@ Unmodified retail Xbox 360 titles running live on **Apple M6 (`macOS 27.2.1`, pu
 
 | ![Forza Motorsport 4 Disc 2 Ferrari 458 Italia](docs/assets/screenshots/forza4-disc2-ferrari.png) | ![Diablo III: Reaper of Souls Logo](docs/assets/screenshots/diablo3-reaper-of-souls-logo.png) |
 | :---: | :---: |
-| ***Forza Motorsport 4 (Disc 2)* (`4D530910`)** — FM4 emblem, Ferrari 458 Italia road artwork & Disc 1 prompt (`~30.6 FPS`) | ***Diablo III: Reaper of Souls – UEE* (`394F07D4`)** — Radiant volumetric title crest & light shafts |
-| ![Resident Evil 5 Capcom Logo](docs/assets/screenshots/resident-evil5-capcom-logo.png) | ![Midnight Club: Los Angeles Rockstar Screen](docs/assets/screenshots/midnight-club-la-rockstar.png) |
-| ***Resident Evil 5* (`434307D4`)** — Full-size 1280×720 `CAPCOM®` splash (`4,525` GPU draws, warm `MTL4Archive`) | ***Midnight Club: Los Angeles – Complete Edition* (`545407F8`)** — Rockstar Games / Rockstar San Diego & Social Club screen (`254,124` draws) |
+| ***Forza Motorsport 4 (Disc 2)* (`4D530910`)** — FM4 emblem, Ferrari 458 Italia artwork & true `RGB(0,0,0)` PWL→sRGB black floor (`~30 FPS`) | ***Diablo III: Reaper of Souls – UEE* (`394F07D4`)** — Radiant volumetric title crest & light shafts |
+| ![Resident Evil 5 Capcom Logo](docs/assets/screenshots/resident-evil5-capcom-logo.png) | ![Midnight Club: Los Angeles Rockstar Bink Intro](docs/assets/screenshots/midnight-club-la-rockstar.png) |
+| ***Resident Evil 5* (`434307D4`)** — Full-size 1280×720 `CAPCOM®` → `DOLBY DIGITAL` sequence (`4,525` draws, warm `MTL4Archive`) | ***Midnight Club: Los Angeles – Complete Edition* (`545407F8`)** — Live **Rockstar Games `R★` Bink FMV intro** (`489,165` GPU draws, 256 B linear Bink planes) |
 | ![Diablo III: Reaper of Souls Autosave Screen](docs/assets/screenshots/diablo3-autosave-screen.png) | ![Resident Evil: Revelations 2 Capcom Logo](docs/assets/screenshots/re-revelations2-capcom-logo.png) |
-| ***Diablo III: Reaper of Souls – UEE* (`394F07D4`)** — Live in-engine `AUTOSAVE` notice & animated soulstone indicator | ***Resident Evil: Revelations 2* (`5841144C`)** — `CAPCOM®` splash after zero-copy 1.8 GB PIRS STFS in-place relaunch |
+| ***Diablo III: Reaper of Souls – UEE* (`394F07D4`)** — Live in-engine `AUTOSAVE` notice & animated soulstone indicator | ***Resident Evil: Revelations 2* (`5841144C`)** — Full-brightness sRGB `CAPCOM®` splash after zero-copy 1.8 GB PIRS STFS relaunch |
 | ![Resident Evil: Revelations 2 Simplygon Splash](docs/assets/screenshots/re-revelations2-simplygon.png) | ![Forza Motorsport 4 Disc 1 Legal Disclaimer](docs/assets/screenshots/forza4-disc1-disclaimer.png) |
-| ***Resident Evil: Revelations 2* (`5841144C`)** — `SIMPLYGON™` middleware splash (`Tier-A` TBDR + PWL gamma) | ***Forza Motorsport 4 (Disc 1)* (`4D530910`)** — 1280×720 Turn 10 / TopGear legal disclaimer screen (`~25 FPS`) |
+| ***Resident Evil: Revelations 2* (`5841144C`)** — `SIMPLYGON™` middleware splash (`Tier-A` TBDR + PWL→sRGB gamma) | ***Forza Motorsport 4 (Disc 1)* (`4D530910`)** — 1280×720 Turn 10 / TopGear legal disclaimer screen (`175` swaps, true PWL→sRGB) |
 
 ---
 
-## Current Project Status (Sprint #4 Complete)
+## Current Project Status (Sprint #5 Complete)
 
-Phases 0–9 (`f8f9134..6366630`) and Post-Phase-9 Sprints #1 (`c909ba9`), #2 (`def42ad`), #3 (`1230ff6`), and #4 are complete and verified live on Apple M6 (`macOS 27.2.1`, `Xcode 27.2`):
+Phases 0–9 (`f8f9134..6366630`) and Post-Phase-9 Sprints #1 (`c909ba9`), #2 (`def42ad`), #3 (`1230ff6`), #4 (`5b79c46`), and #5 are complete and verified live on Apple M6 (`macOS 27.2.1`, `Xcode 27.2`), including **`14/14` `CPU-OPT-1..14`** Apple Silicon JIT/AOT optimizations, **`7/7`** clean-room hardware micro-test ROM goldens, **`P2-1..P2-4`**, and **`25/25`** remediations from the external `5b79c46` audit:
 
-| Verification / Telemetry Pillar | Verified Result (Sprint #4 Complete) |
+| Verification / Telemetry Pillar | Verified Result (Sprint #5 Complete) |
 | :--- | :--- |
-| **Core Unit & Sanitizer Suites** | **`484 / 484`** Debug CTests (`100%`) and **`484 / 484`** ASan + UBSan CTests (`0` errors, `0` warnings across Debug/Profile/Release/ASan) |
-| **Live Metal 4.1 C++ GPU Suites** | **`153 / 153`** live host M6 `[gpu][metal4]` test cases (**`524,183` assertions**, `0` Metal validation errors) |
-| **macOS App & Bridge XCTests** | **`54 / 54`** `XelloAppTests` passing (`Swift 6.4.2` ↔ `C++23` `XelloBridge`, `MTL4*`, `MTL4FX*`, eDRAM goldens) |
-| **Retail Compatibility & Kernel HLE** | **`6 / 8` retail discs visually rendering 1280×720 retail graphics** · **`8 / 8` discs running with `0` guest faults & `0` unimplemented ordinals** (incl. *Gears of War 2* running 26s fault-free; zero copyrighted firmware required) |
-| **Apple M6 CPU & `.xlaot` Benchmarks** (`Profile` `-O2`) | **`13.6–16.4 Mops/s`** 6-thread BE `FEAT_LSE` atomics (**`6.0×+`** lock-free speedup) · **`269.0 Mverts/s`** NEON VMX128 skinning (loop-hoisted `FPCR` + `FEAT_RPRES=1`) · **`3,538 Kblocks/s`** SHA-256 · **`0.08 ms`** warm Tier-2 `.xlaot` load (**`0` gameplay W^X toggles**) |
+| **Core Unit & Sanitizer Suites** | **`524 / 524`** Debug CTests (`100%`) and **`524 / 524`** ASan + UBSan CTests (`0` errors, `0` warnings across Debug/Profile/Release/ASan) |
+| **Live Metal 4.1 C++ GPU Suites** | **`190 / 190`** live host M6 `[gpu][metal4]` test cases (**`487,691` assertions**, `< 1.5 µs/draw`, `0` steady-state heap allocs, `0` Metal validation errors) |
+| **Clean-Room Hardware Micro-ROMs** | **`7 / 7`** offline `--verify-golden` hardware micro-test suites (**`168 / 168` checks** in **`13.65 ms`** on M6 `Profile`, zero proprietary assets) |
+| **macOS App & Bridge XCTests** | **`56 / 56`** `XelloAppTests` passing (`Swift 6.4.2` ↔ `C++23` `XelloBridge`, live `isRuntimeOverride` settings, `MTL4*`, `MTL4FX*`, eDRAM goldens) |
+| **Retail Compatibility & Kernel HLE** | **`6 / 8` retail discs visually rendering 1280×720 retail graphics** (incl. live *Midnight Club: LA* **Rockstar `R★` Bink FMV**, *Forza 4* pure `RGB(0,0,0)` floor, *RE:Rev2* sRGB `CAPCOM®`, *RE5* `DOLBY DIGITAL`) · *Halo 4* unblocked to **`154–159` swaps (`26×`)** · **`8 / 8` discs `0` faults & `0` unimplemented ordinals** |
+| **Apple M6 CPU & `.xlaot` Benchmarks** (`Profile` `-O2`) | **`18.39 Mops/s`** 6-thread linearizable BE `FEAT_LSE` + 128 B LL/SC (**`8.1×`** vs. baseline, `+34.6%` over Sprint #3) · **`3,962 Kblocks/s`** SHA-256 (`+12.0%`) · **`264.5 Mverts/s`** NEON VMX128 skinning (`0` `MRS`/`MSR FPCR` in loops) · **`0.08 ms`** warm Tier-2 `.xlaot` load (`0` gameplay W^X toggles) |
 
 ---
 
 ## Architecture Highlights
 
-- **CPU (`xello-cpu-hir`, `ppc`, `a64`, `aot`):** Hybrid Tier-1 SSA HIR → ARM64 Dynamic JIT (`≤ 128 MiB` `MAP_JIT`) paired with a Tier-2 Efficiency-core background AOT cache (`.xlaot`), full NEON VMX128 lowering (loop-aware `FEAT_AFP` `VSCR.NJ=1` FTZ + 12-bit `FEAT_RPRES` `FRECPE`/`FRSQRTE` with `FPCR.AH=1`), `MSR[SF]=0` 32-bit `CR0`/`XER.OV`/`XER.CA` semantics, single-instruction `UBFM`/`BFM` rotate-masks, `TBZ`/`TBNZ` CR folding, relaxed ARM64 memory ordering, and hardened 128-byte LL/SC reservation granules + inline big-endian `FEAT_LSE` (`CASAL`/`LDSETAL`/`LDCLRAL`/`LDEORAL`).
-- **Memory (`xello-memory`):** Permanently-RW 16 KiB-aligned 512 MiB `physicalRAMBackingRW` wrapped in a single zero-copy `MTLBuffer` (`newBufferWithBytesNoCopy:`, `MTLStorageModeShared`), `mach_vm_remap` physical mirrors (`0xA0000000` / `0xC0000000`), branchless `+0x1000` handling for `0xE0000000`, deterministic $O(1)$ TLSF `GuestAllocator`, and a 128 KiB byte-per-4-KiB dirty table paired with `FEAT_CRC32` sub-page hashing (zero `mprotect` `SIGSEGV` writewatch storms).
-- **GPU (`xello-gpu-common`, `ucode`, `metal4`):** Direct Xenos R500 UCODE → SSA IR → MSL 4.1 (`MTLLanguageVersion4_1`, `TowardZero`, `MTLMathModeSafe`) via async `MTL4Compiler` + persistent per-TitleID `MTL4Archive`, pure `MTL4*` queues/allocators/argument tables/texture view pools, zero-allocation PM4 indirect-buffer replay, Two-Tier 10 MiB eDRAM (**Tier-A Native TBDR** + automatic per-pass **Tier-B Bit-Exact ROV** escalation), Object+Mesh shaders (`MTL4MeshRenderPipelineDescriptor`) for `kRectangleList`/`kQuadList`/point-sprites/tessellation, hardware `visibilityResultBuffer` occlusion queries, `MTL4FX*` upscaling, and 120 Hz ProMotion VRR + EDR presentation.
-- **Kernel, VFS, Audio, Input & App (`xello-kernel`, `vfs`, `apu`, `hid`, `XelloApp`):** Clean-room `xboxkrnl.exe`/`xam.xex`/`xbdm.xex` HLE (`r13` KPCR, 1,024 TLS slots, VBlank graphics notifications, `KDPC`/APC gating, `.pdata` SEH `RtlUnwind`, zero-copy PIRS STFS in-place title relaunch), modular VFS (XGD3/XGD2/XISO, `.zar`, STFS, GOD/SVOD), 100% C++23 CoreAudio AUHAL + `AudioWorkIntervalCreate` + `os_workgroup_t` + `vDSP` + 320-context XMA/XMA2 audio, `GameController` + `GCDeviceHaptics` + `GCControllerHomeButtonSettingsManager` (`LSSupportsGameMode = YES`), and a native Swift 6.4.2 macOS 27 Liquid Glass app (unmounting all glass during active gameplay for 0% GPU overhead).
+- **CPU (`xello-cpu-hir`, `ppc`, `a64`, `aot`):** Complete `14/14` `CPU-OPT` hybrid Tier-1 SSA HIR → ARM64 Dynamic JIT (`≤ 128 MiB` `MAP_JIT`, `−704 B` frames, `0x7F` `VM_PROT_NONE` fastmem MMIO, near/far cold stubs) + Tier-2 E-core `.xlaot` AOT cache: Rosetta-1 register-resident BE `REV` elimination & loop hoisting, Xbox 360 ABI cross-call promotion (`r14..r31`/`vr14..vr31` + `d8..d15`), scalar `f32` `FCVT` fusion, `O(1)` PC-relative ARM64 `bctr` jump tables (`ADR+LDRSW+ADD+BR`), inline `CNTVCT_EL0` (`133/64`) `mftb` & NEON `vpkd3d128`/`vupkd3d128`/`vslo`/`vsro`/`cmpb`/`popcnt`, `FEAT_RPRES=1` 12-bit `FRECPE`/`FRSQRTE`, `O(1)` `HostToGuestThunk` dynamic `BLR` unwinding, and linearizable 128 B `lse_in_flight` LL/SC + `FEAT_LSE` atomics.
+- **Memory (`xello-memory`):** Permanently-RW 16 KiB-aligned 512 MiB `physicalRAMBackingRW` wrapped in a single zero-copy `MTLBuffer` (`newBufferWithBytesNoCopy:`, `MTLStorageModeShared`), `mach_vm_remap` physical mirrors (`0xA0000000` / `0xC0000000`), branchless `+0x1000` handling for `0xE0000000`, `VM_PROT_NONE` `0x7F` MMIO guard with 8/16/32/64-bit fastmem recovery, deterministic $O(1)$ TLSF `GuestAllocator`, and a 128 KiB byte-per-4-KiB dirty table paired with `FEAT_CRC32` sub-page hashing (zero `mprotect` `SIGSEGV` writewatch storms).
+- **GPU (`xello-gpu-common`, `ucode`, `metal4`):** Direct Xenos R500 UCODE → SSA IR → MSL 4.1 (`MTLLanguageVersion4_1`, `TowardZero`, `MTLMathModeSafe`) via async `MTL4Compiler` + persistent per-TitleID `MTL4Archive`, pure `MTL4*` queues/allocators/argument tables/texture view pools, zero-allocation warm draw/shader/PM4 indirect-buffer replay, Two-Tier 10 MiB eDRAM (**Tier-A Native TBDR** + automatic per-pass **Tier-B Bit-Exact ROV** escalation with occlusion-accurate `discard_fragment()`), Object+Mesh shaders (`MTL4MeshRenderPipelineDescriptor`), 256 B linear Bink FMV planes, Xenos 3-segment PWL→linear→sRGB/EDR presentation on double-buffered `present_snapshot_tex[2]`, `MTL4FX*` upscaling, and 120 Hz ProMotion VRR + EDR presentation.
+- **Kernel, VFS, Audio, Input & App (`xello-kernel`, `vfs`, `apu`, `hid`, `XelloApp`):** Clean-room `xboxkrnl.exe`/`xam.xex`/`xbdm.xex` HLE (`r13` KPCR module TLS directory, 1,024 dynamic TLS slots, VBlank graphics notifications, Special vs. Normal Kernel APC gating, async overlapped `NtReadFile`/`NtWriteFile` + `XIoCompletion`, deferred `XN_SYS_UI` + atomic `NtSignalAndWait`, `.pdata` SEH `RtlUnwind`, zero-copy PIRS STFS in-place title relaunch), modular VFS (XGD3/XGD2/XISO, `.zar`, STFS, GOD/SVOD), 100% C++23 CoreAudio AUHAL + `AudioWorkIntervalCreate` + `os_workgroup_t` + `vDSP` + 320-context XMA/XMA2 audio (cross-buffer loop wrap & 128-sample subframe seam trim), `GameController` (`VK_PAD_*` keystrokes) + `GCDeviceHaptics` + `GCControllerHomeButtonSettingsManager` (`LSSupportsGameMode = YES`), and a native Swift 6.4.2 macOS 27 Liquid Glass app (unmounting all glass during active gameplay for 0% GPU overhead).
 
 ---
 
@@ -97,6 +98,9 @@ xcodebuild -project Xello.xcodeproj -scheme XelloApp -configuration Debug build
 # Parallel C++23 / Obj-C++23 / Metal 4.1 / Swift 6.4.2 format & static analysis gate
 ./scripts/lint.sh --include-mm --check-shaders
 
+# Offline 7-suite clean-room hardware micro-test ROM golden verification (zero proprietary assets)
+./build/macos-arm64-profile/bin/xello-cli --headless --verify-golden
+
 # Live Metal 4.1 retail playtest & deep-boot swap progression probe (read-only on ./games)
 ./build/macos-arm64-profile/bin/xello-cli \
   --stage=playtest \
@@ -109,7 +113,9 @@ xcodebuild -project Xello.xcodeproj -scheme XelloApp -configuration Debug build
 
 ## Documentation
 
-- [Engineering Reference & Retail Bring-Up Handbook](docs/REFERENCE_HANDBOOK.md) — Xenon/Xenos/Apple M6 quick reference, 20 live M6/Metal 4.1/Xenon/Xenos field notes, 11-emulator matrix, and `P0`/`P1`/`P2` + `D3D9-GAP` + `CPU-OPT` status
+- [Engineering Reference & Retail Bring-Up Handbook](docs/REFERENCE_HANDBOOK.md) — Xenon/Xenos/Apple M6 quick reference, 25 live M6/Metal 4.1/Xenon/Xenos field notes, 11-emulator matrix, and `P0`/`P1`/`P2` + `D3D9-GAP` + `CPU-OPT` status
+- [Sprint #5 External Audit (`5b79c46`) Counter-Verification & Remediation Matrix](docs/audits/audit-sprint5-5b79c46.md) — Line-by-line verification and clean-room closure of all `25/25` external audit findings
+- [Clean-Room Hardware Micro-Test ROM Suites (`--verify-golden`)](tests/hw_fixtures/README.md) — 7 BSD-3-Clause hardware-derived CPU/VMX128/eDRAM/UCODE/XMA2 verification fixtures
 - [System Architecture Specification](docs/ARCHITECTURE.md) — Full subsystem architecture across CPU, UMA memory, Metal 4.1 GPU, APU, HID, VFS, kernel HLE, and `XelloBridge`
 - [End-to-End Implementation Plan](IMPLEMENTATION_PLAN.md) — Phases 0–9 blueprint and Sprints #1–#6 retail bring-up & optimization roadmap
 - [Product Specification](docs/PRODUCT.md) & [macOS 27 Liquid Glass Design System](docs/DESIGN.md) — `Operate` vs. `Experience` UI architecture and verified `MacOSX27.2.sdk` Liquid Glass contract

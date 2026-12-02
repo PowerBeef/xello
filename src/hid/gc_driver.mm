@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <deque>
 #include <exception>
 #include <memory>
 #include <mutex>
@@ -670,8 +671,50 @@ struct ControllerSlotMeta {
   ConnectedControllerInfo info{};
   XInputVibration last_vibration{};
   bool last_guide_pressed = false;
+  std::uint16_t prev_buttons = 0U;
+  bool prev_left_trigger_down = false;
+  bool prev_right_trigger_down = false;
+  std::uint16_t prev_lthumb_vk = 0U;
+  std::uint16_t prev_rthumb_vk = 0U;
   std::shared_ptr<ControllerHapticsBundle> haptics;
 };
+
+constexpr std::size_t k_max_driver_keystrokes = 128U;
+
+[[nodiscard]] std::uint16_t ClassifyThumbstickVirtualKey(std::int16_t x, std::int16_t y,
+                                                         bool right_stick) noexcept {
+  constexpr std::int16_t k_axis_threshold = 16384;
+  const bool left = (x <= -k_axis_threshold);
+  const bool right = (x >= k_axis_threshold);
+  const bool up = (y >= k_axis_threshold);
+  const bool down = (y <= -k_axis_threshold);
+  if (!left && !right && !up && !down) {
+    return 0U;
+  }
+  const std::uint16_t base = right_stick ? xinput_vk_pad_rthumb_up : xinput_vk_pad_lthumb_up;
+  if (up && left) {
+    return static_cast<std::uint16_t>(base + 4U);
+  }
+  if (up && right) {
+    return static_cast<std::uint16_t>(base + 5U);
+  }
+  if (down && right) {
+    return static_cast<std::uint16_t>(base + 6U);
+  }
+  if (down && left) {
+    return static_cast<std::uint16_t>(base + 7U);
+  }
+  if (up) {
+    return static_cast<std::uint16_t>(base + 0U);
+  }
+  if (down) {
+    return static_cast<std::uint16_t>(base + 1U);
+  }
+  if (right) {
+    return static_cast<std::uint16_t>(base + 2U);
+  }
+  return static_cast<std::uint16_t>(base + 3U);
+}
 
 }  // namespace
 
@@ -685,9 +728,11 @@ struct GCInputDriver::Impl : public std::enable_shared_from_this<GCInputDriver::
   mutable std::mutex mutex;
   GCDriverConfig config{};
   std::array<ControllerSlotMeta, max_input_users> meta{};
+  std::deque<XInputKeystroke> keystroke_queue;
   GuideButtonCallback guide_callback;
   GuideSettingsChangedCallback guide_settings_callback;
   ControllerConnectionCallback connection_callback;
+  GamepadKeystrokeCallback keystroke_callback;
 
   // Objective-C ARC objects guarded by `mutex` (snapshot under lock, use outside).
   dispatch_queue_t handler_queue = nil;
@@ -732,14 +777,94 @@ struct GCInputDriver::Impl : public std::enable_shared_from_this<GCInputDriver::
 
     (void)atomic_slots[slot_index].Publish(xinput, true, raw.guide_pressed, kind, now_ns);
 
+    std::array<XInputKeystroke, 24U> emitted{};
+    std::size_t emitted_count = 0U;
+    GamepadKeystrokeCallback ks_cb;
+
     {
       std::scoped_lock lock(mutex);
       auto& slot_meta = meta[slot_index];
-      if (slot_meta.controller == controller && slot_meta.last_guide_pressed != raw.guide_pressed) {
-        slot_meta.last_guide_pressed = raw.guide_pressed;
-        guide_now = raw.guide_pressed;
-        notify_guide = static_cast<bool>(guide_callback);
-        guide_cb = guide_callback;
+      if (slot_meta.controller == controller) {
+        const auto push_ks = [&](std::uint16_t vk, bool pressed) {
+          if (vk == 0U || emitted_count >= emitted.size()) {
+            return;
+          }
+          XInputKeystroke ks{};
+          ks.virtual_key = vk;
+          ks.flags = pressed ? xinput_keystroke_keydown : xinput_keystroke_keyup;
+          ks.user_index = static_cast<std::uint8_t>(slot_index);
+          emitted[emitted_count++] = ks;
+          if (keystroke_queue.size() >= k_max_driver_keystrokes) {
+            keystroke_queue.pop_front();
+          }
+          keystroke_queue.push_back(ks);
+        };
+
+        const auto changed_buttons =
+            static_cast<std::uint16_t>(slot_meta.prev_buttons ^ xinput.buttons);
+        if (changed_buttons != 0U) {
+          for (std::uint32_t bit = 0U; bit < 16U; ++bit) {
+            const auto mask = static_cast<std::uint16_t>(1U << bit);
+            if ((changed_buttons & mask) != 0U) {
+              push_ks(XInputButtonBitToVirtualKey(mask), (xinput.buttons & mask) != 0U);
+            }
+          }
+          slot_meta.prev_buttons = xinput.buttons;
+        }
+
+        const std::uint8_t trig_gate =
+            (mapping_copy.trigger_threshold > 0U) ? 0U : xinput_trigger_threshold;
+        const bool lt_down = xinput.left_trigger > trig_gate;
+        if (slot_meta.prev_left_trigger_down != lt_down) {
+          slot_meta.prev_left_trigger_down = lt_down;
+          push_ks(xinput_vk_pad_ltrigger, lt_down);
+        }
+        const bool rt_down = xinput.right_trigger > trig_gate;
+        if (slot_meta.prev_right_trigger_down != rt_down) {
+          slot_meta.prev_right_trigger_down = rt_down;
+          push_ks(xinput_vk_pad_rtrigger, rt_down);
+        }
+
+        const std::uint16_t lthumb_vk =
+            ClassifyThumbstickVirtualKey(xinput.thumb_lx, xinput.thumb_ly, false);
+        if (slot_meta.prev_lthumb_vk != lthumb_vk) {
+          if (slot_meta.prev_lthumb_vk != 0U) {
+            push_ks(slot_meta.prev_lthumb_vk, false);
+          }
+          if (lthumb_vk != 0U) {
+            push_ks(lthumb_vk, true);
+          }
+          slot_meta.prev_lthumb_vk = lthumb_vk;
+        }
+
+        const std::uint16_t rthumb_vk =
+            ClassifyThumbstickVirtualKey(xinput.thumb_rx, xinput.thumb_ry, true);
+        if (slot_meta.prev_rthumb_vk != rthumb_vk) {
+          if (slot_meta.prev_rthumb_vk != 0U) {
+            push_ks(slot_meta.prev_rthumb_vk, false);
+          }
+          if (rthumb_vk != 0U) {
+            push_ks(rthumb_vk, true);
+          }
+          slot_meta.prev_rthumb_vk = rthumb_vk;
+        }
+
+        if (emitted_count > 0U && keystroke_callback) {
+          ks_cb = keystroke_callback;
+        }
+
+        if (slot_meta.last_guide_pressed != raw.guide_pressed) {
+          slot_meta.last_guide_pressed = raw.guide_pressed;
+          guide_now = raw.guide_pressed;
+          notify_guide = static_cast<bool>(guide_callback);
+          guide_cb = guide_callback;
+        }
+      }
+    }
+
+    if (ks_cb) {
+      for (std::size_t i = 0U; i < emitted_count; ++i) {
+        ks_cb(emitted[i]);
       }
     }
 
@@ -816,6 +941,11 @@ struct GCInputDriver::Impl : public std::enable_shared_from_this<GCInputDriver::
       slot_meta.controller = controller;
       slot_meta.last_vibration = XInputVibration{};
       slot_meta.last_guide_pressed = false;
+      slot_meta.prev_buttons = 0U;
+      slot_meta.prev_left_trigger_down = false;
+      slot_meta.prev_right_trigger_down = false;
+      slot_meta.prev_lthumb_vk = 0U;
+      slot_meta.prev_rthumb_vk = 0U;
 
       ConnectedControllerInfo info{};
       info.user_index = slot_idx;
@@ -968,6 +1098,14 @@ struct GCInputDriver::Impl : public std::enable_shared_from_this<GCInputDriver::
       slot_meta.info.user_index = slot_index;
       slot_meta.last_vibration = XInputVibration{};
       slot_meta.last_guide_pressed = false;
+      slot_meta.prev_buttons = 0U;
+      slot_meta.prev_left_trigger_down = false;
+      slot_meta.prev_right_trigger_down = false;
+      slot_meta.prev_lthumb_vk = 0U;
+      slot_meta.prev_rthumb_vk = 0U;
+      std::erase_if(keystroke_queue, [slot_index](const XInputKeystroke& ks) noexcept {
+        return ks.user_index == static_cast<std::uint8_t>(slot_index);
+      });
       conn_cb = connection_callback;
     }
 
@@ -1636,6 +1774,37 @@ InputResult GCInputDriver::GetCapabilities(std::uint32_t user_index, std::uint32
   return InputResult::kSuccess;
 }
 
+InputResult GCInputDriver::PollKeystroke(std::uint32_t user_index, std::uint32_t flags,
+                                         XInputKeystroke* out_keystroke) {
+  if (out_keystroke == nullptr) {
+    return InputResult::kInvalidParameter;
+  }
+  if (flags != 0U && (flags & xinput_flag_gamepad) == 0U) {
+    return InputResult::kInvalidParameter;
+  }
+  if (user_index != user_index_any) {
+    if (user_index >= max_input_users || !IsControllerConnected(user_index)) {
+      return InputResult::kDeviceNotConnected;
+    }
+  } else if (ConnectedCount() == 0U) {
+    return InputResult::kDeviceNotConnected;
+  }
+
+  std::scoped_lock lock(impl_->mutex);
+  for (auto it = impl_->keystroke_queue.begin(); it != impl_->keystroke_queue.end(); ++it) {
+    const bool matches = (user_index == user_index_any)
+                             ? (it->user_index < max_input_users &&
+                                impl_->atomic_slots[it->user_index].IsConnected())
+                             : (it->user_index == user_index);
+    if (matches) {
+      *out_keystroke = *it;
+      impl_->keystroke_queue.erase(it);
+      return InputResult::kSuccess;
+    }
+  }
+  return InputResult::kEmpty;
+}
+
 GuideButtonAction GCInputDriver::QueryGuideButtonSetting() const {
   @autoreleasepool {
     GCControllerHomeButtonSettingsManager* mgr = nil;
@@ -1728,6 +1897,11 @@ void GCInputDriver::SetGuideSettingsChangedCallback(GuideSettingsChangedCallback
 void GCInputDriver::SetConnectionCallback(ControllerConnectionCallback callback) {
   std::scoped_lock lock(impl_->mutex);
   impl_->connection_callback = std::move(callback);
+}
+
+void GCInputDriver::SetKeystrokeCallback(GamepadKeystrokeCallback callback) {
+  std::scoped_lock lock(impl_->mutex);
+  impl_->keystroke_callback = std::move(callback);
 }
 
 void GCInputDriver::SetMappingConfig(const GamepadMappingConfig& config) {

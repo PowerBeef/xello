@@ -110,3 +110,86 @@ TEST_CASE("MmioRegistry routes Xenos GPU (0x7FC80000) and XMA (0x7FEA0000) MMIO 
   CHECK(mmio.RangeCount() == 0U);
   CHECK(!mmio.MaybeMmioAddress(kCpRbWptr));
 }
+
+TEST_CASE("MmioRegistry supports 8/16/32/64-bit BE lane synthesis and native typed ranges",
+          "[memory][mmio][sprint5]") {
+  xello::memory::Memory mem;
+  REQUIRE(mem.Initialize());
+  auto& mmio = mem.mmio_registry();
+
+  // 1. Standard 32-bit device range: verify 8/16/64-bit BE lane extract/RMW + cross-word 16b/64b.
+  std::array<std::uint32_t, 4> regs{0x11223344U, 0x55667788U, 0x99AABBCCU, 0xDDEEFF00U};
+  constexpr std::uint32_t kBase32 = 0x7FC81000U;
+  REQUIRE(mmio.RegisterRange(
+      kBase32, 16U,
+      [&](std::uint32_t addr) -> std::uint32_t { return regs[((addr - kBase32) >> 2U) & 3U]; },
+      [&](std::uint32_t addr, std::uint32_t val) { regs[((addr - kBase32) >> 2U) & 3U] = val; },
+      "synth_lanes"));
+
+  std::uint8_t b0 = 0U;
+  std::uint8_t b3 = 0U;
+  REQUIRE(mmio.Read8(kBase32 + 0U, &b0));
+  REQUIRE(mmio.Read8(kBase32 + 3U, &b3));
+  CHECK(b0 == 0x11U);
+  CHECK(b3 == 0x44U);
+
+  std::uint16_t h_mid = 0U;
+  std::uint16_t h_cross = 0U;
+  REQUIRE(mmio.Read16(kBase32 + 1U, &h_mid));
+  REQUIRE(mmio.Read16(kBase32 + 3U, &h_cross));
+  CHECK(h_mid == 0x2233U);
+  CHECK(h_cross == 0x4455U);
+
+  std::uint64_t q_aligned = 0ULL;
+  std::uint64_t q_unaligned = 0ULL;
+  REQUIRE(mmio.Read64(kBase32 + 0U, &q_aligned));
+  REQUIRE(mmio.Read64(kBase32 + 2U, &q_unaligned));
+  CHECK(q_aligned == 0x1122334455667788ULL);
+  CHECK(q_unaligned == 0x33445566778899AAULL);
+
+  REQUIRE(mmio.Write8(kBase32 + 1U, 0xFEU));
+  CHECK(regs[0] == 0x11FE3344U);
+  REQUIRE(mmio.Write16(kBase32 + 3U, 0xCAFEU));
+  CHECK(regs[0] == 0x11FE33CAU);
+  CHECK(regs[1] == 0xFE667788U);
+  REQUIRE(mmio.Write64(kBase32 + 8U, 0x0102030405060708ULL));
+  CHECK(regs[2] == 0x01020304U);
+  CHECK(regs[3] == 0x05060708U);
+
+  // 2. Native width-aware RegisterTypedRange dispatches exact byte_width (1/2/4/8) without 32b RMW.
+  constexpr std::uint32_t kTypedBase = 0x7FEA2000U;
+  std::uint32_t last_read_width = 0U;
+  std::uint32_t last_write_width = 0U;
+  std::uint64_t last_write_val = 0ULL;
+  REQUIRE(mmio.RegisterTypedRange(
+      kTypedBase, 0x100U,
+      [&](std::uint32_t addr, std::uint32_t width) -> std::uint64_t {
+        last_read_width = width;
+        return 0xA1B2C3D4E5F60718ULL + (addr - kTypedBase);
+      },
+      [&](std::uint32_t /*addr*/, std::uint64_t val, std::uint32_t width) {
+        last_write_width = width;
+        last_write_val = val;
+      },
+      "typed_mmio"));
+  CHECK(mmio.HasTypedCallbacks(kTypedBase));
+
+  CHECK(mem.Read<std::uint8_t>(kTypedBase + 0U) == 0x18U);
+  CHECK(last_read_width == 1U);
+  CHECK(mem.Read<std::uint16_t>(kTypedBase + 0U) == 0x0718U);
+  CHECK(last_read_width == 2U);
+  CHECK(mem.Read<std::uint32_t>(kTypedBase + 0U) == 0xE5F60718U);
+  CHECK(last_read_width == 4U);
+  CHECK(mem.Read<std::uint64_t>(kTypedBase + 0U) == 0xA1B2C3D4E5F60718ULL);
+  CHECK(last_read_width == 8U);
+
+  mem.Write<std::uint8_t>(kTypedBase + 1U, 0x7AU);
+  CHECK(last_write_width == 1U);
+  CHECK(last_write_val == 0x7AU);
+  mem.Write<std::uint16_t>(kTypedBase + 2U, 0xBEEFU);
+  CHECK(last_write_width == 2U);
+  CHECK(last_write_val == 0xBEEFU);
+  mem.Write<std::uint64_t>(kTypedBase + 8U, 0xCAFEBABE12345678ULL);
+  CHECK(last_write_width == 8U);
+  CHECK(last_write_val == 0xCAFEBABE12345678ULL);
+}

@@ -193,8 +193,11 @@ class XmaContext {
   [[nodiscard]] bool TryLock() noexcept;
   void Unlock() noexcept;
 
-  // Pre-opens libavcodec context off the AudioWorkInterval worker thread when format is known.
+  // Pre-opens libavcodec context off the decode worker thread when format is known.
   void PrepareCodec() noexcept;
+  [[nodiscard]] bool is_codec_ready_atomic() const noexcept {
+    return codec_ready_.load(std::memory_order_acquire);
+  }
 
   // Execute one decode step on this context (atomically writes back only decoder-owned fields).
   // When `non_blocking` is true (RT worker thread), skips if the context mutex is contended.
@@ -243,13 +246,24 @@ class XmaContext {
     bool is_stereo = false;
   };
 
-  static constexpr std::size_t max_pending_subframes = 64U;
-  static constexpr std::size_t max_partial_pcm_samples = 4096U;
+  struct FrameSubframeWindow {
+    std::uint8_t skip_subframes = 0U;
+    std::uint8_t end_subframe = static_cast<std::uint8_t>(xma_subframes_per_frame);
+  };
+
+  static constexpr std::size_t max_pending_subframes = 128U;
+  static constexpr std::size_t max_pending_frame_windows = 128U;
+  static constexpr std::size_t max_partial_pcm_samples = xma_samples_per_subframe * 2U;
 
   struct ScratchStorage {
     std::array<DecodedSubframe, max_pending_subframes> pending_subframes{};
     std::size_t pending_head = 0U;
     std::size_t pending_count = 0U;
+    std::array<FrameSubframeWindow, max_pending_frame_windows> frame_windows{};
+    std::size_t window_head = 0U;
+    std::size_t window_count = 0U;
+    FrameSubframeWindow active_window{};
+    std::uint8_t subframe_in_frame = 0U;
     std::array<std::int16_t, max_partial_pcm_samples> partial_pcm_accum{};
     std::size_t partial_pcm_count = 0U;
     std::array<std::uint8_t, xma_packet_size_bytes> av_packet_scratch{};
@@ -258,7 +272,35 @@ class XmaContext {
     void ResetBuffers() noexcept {
       pending_head = 0U;
       pending_count = 0U;
+      ResetFrameWindows();
+    }
+
+    void ResetFrameWindows() noexcept {
+      window_head = 0U;
+      window_count = 0U;
+      active_window = FrameSubframeWindow{};
+      subframe_in_frame = 0U;
       partial_pcm_count = 0U;
+    }
+
+    void PushFrameWindow(FrameSubframeWindow win) noexcept {
+      if (window_count >= max_pending_frame_windows) {
+        window_head = (window_head + 1U) % max_pending_frame_windows;
+        --window_count;
+      }
+      const std::size_t tail = (window_head + window_count) % max_pending_frame_windows;
+      frame_windows[tail] = win;
+      ++window_count;
+    }
+
+    [[nodiscard]] FrameSubframeWindow PopFrameWindowOrDefault() noexcept {
+      if (window_count == 0U) {
+        return FrameSubframeWindow{};
+      }
+      const FrameSubframeWindow win = frame_windows[window_head];
+      window_head = (window_head + 1U) % max_pending_frame_windows;
+      --window_count;
+      return win;
     }
 
     [[nodiscard]] bool PendingEmpty() const noexcept { return pending_count == 0U; }
@@ -291,11 +333,9 @@ class XmaContext {
   void DestroyCodecContextLocked() noexcept;
   void DestroyAllAvHandlesLocked() noexcept;
   bool DecodeExtractedFrameLocked(const ExtractedFrame& frame, const XmaContextData& data,
-                                  std::uint32_t max_subframes_for_frame,
-                                  bool* out_recovered_silence) noexcept;
+                                  FrameSubframeWindow window, bool* out_recovered_silence) noexcept;
   void FlushCodecLocked(const XmaContextData& data) noexcept;
-  void AppendDecodedAvFrameLocked(const AVFrame* av_frame, bool is_stereo,
-                                  std::uint32_t max_subframes) noexcept;
+  void AppendDecodedAvFrameLocked(const AVFrame* av_frame, bool is_stereo) noexcept;
   std::uint32_t DrainPendingSubframesToGuestLocked(XmaContextData* data,
                                                    std::uint32_t max_subframes_to_write) noexcept;
   void CommitDecoderStateToGuestLocked(const XmaContextData& snapshot,
@@ -310,9 +350,10 @@ class XmaContext {
   std::atomic<bool> enabled_{false};
   std::atomic<bool> muted_error_{false};
   std::atomic<bool> guest_locked_{false};
+  std::atomic<bool> codec_ready_{false};
 
   // Pre-allocated FFmpeg XMA1/XMA2 decoder handles (av_frame_/av_packet_ allocated at Initialize,
-  // av_ctx_ pre-opened off the RT worker thread on EnableContext/PrepareCodec).
+  // av_ctx_ pre-opened off the decode worker thread on Initialize/EnableContext/UnlockContext).
   AVCodecContext* av_ctx_ = nullptr;
   AVFrame* av_frame_ = nullptr;
   AVPacket* av_packet_ = nullptr;

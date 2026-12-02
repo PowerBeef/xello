@@ -380,6 +380,15 @@ PresentResult PresentDrawable(Metal4Context* context, void* mtl4_command_buffer,
       const std::uint32_t slot = ctx_impl->current_frame_slot;
       ctx_impl->slot_fences[slot] = fence;
       ctx_impl->frame_active = false;
+      {
+        std::scoped_lock lock(ctx_impl->retirement_mutex);
+        for (auto& entry : ctx_impl->deferred_retirements) {
+          if (entry.retire_after_active_frame) {
+            entry.retire_fence = std::max(entry.retire_fence, fence);
+            entry.retire_after_active_frame = false;
+          }
+        }
+      }
       if (ctx_impl->capture_triggered_for_current_frame) {
         context->EndGpuTraceCapture();
         ctx_impl->capture_triggered_for_current_frame = false;
@@ -730,6 +739,30 @@ id<CAMetalDrawable> AcquireNextDrawableInternal(Metal4DisplayLink& display_link,
   }
 
   return [layer nextDrawable];
+}
+
+void StopDisplayLinkRunLoopInternal(Metal4DisplayLink& display_link) {
+  auto* impl = display_link.impl();
+  if (impl == nullptr) {
+    return;
+  }
+  @autoreleasepool {
+    XelloDisplayLinkDelegateProxy* proxy_to_clear = impl->proxy;
+    CAMetalDisplayLink* link_to_invalidate = impl->display_link;
+    impl->proxy = nil;
+    impl->display_link = nil;
+
+    if (proxy_to_clear != nil) {
+      [proxy_to_clear clearOwner];
+    }
+    if (link_to_invalidate != nil) {
+      RunOnMainThreadIfAppKitActive(^{
+        link_to_invalidate.paused = YES;
+        link_to_invalidate.delegate = nil;
+        [link_to_invalidate invalidate];
+      });
+    }
+  }
 }
 
 }  // namespace xello::gpu::metal4

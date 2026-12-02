@@ -8,6 +8,7 @@
 #include "xello/base/endian.h"
 #include "xello/gpu/common/graphics_system.h"
 #include "xello/hid/xinput_state.h"
+#include "xello/kernel/kernel_state.h"
 #include "xello/kernel/xex_headers.h"
 #include "xello/runtime/emulator.h"
 #include "xello/runtime/title_profile.h"
@@ -18,11 +19,14 @@
 #include <catch2/catch_test_macros.hpp>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <mach-o/dyld.h>
 #include <string>
 #include <string_view>
+#include <sys/wait.h>
 #include <vector>
 
 namespace {
@@ -2020,4 +2024,179 @@ TEST_CASE("PlaytestHarness automated A/B Tier-A bisect, Metal 4 guardrail & SoC 
   CHECK(m6_def.target_fps == 120);
 
   fs::remove_all(scratch_root, ec);
+}
+
+// ============================================================================
+// 10. Sprint #5 P2-1: 7-Suite Clean-Room Hardware Micro-Test ROM Goldens & CLI
+// ============================================================================
+
+TEST_CASE("PlaytestScript::CreateSwapCheckpointProbe builds monotonic multi-swap menu probes",
+          "[runtime][playtest][sprint5]") {
+  const std::array<std::uint32_t, 5U> checkpoints = {45U, 95U, 145U, 220U, 300U};
+  const PlaytestScript probe = PlaytestScript::CreateSwapCheckpointProbe(checkpoints);
+  CHECK(probe.name == "swap_checkpoint_progression");
+  CHECK(probe.default_max_ms >= 300U * 100U);
+
+  std::vector<std::uint32_t> wait_deltas;
+  std::vector<std::string> capture_labels;
+  std::size_t press_count = 0U;
+  for (const auto& step : probe.steps) {
+    if (step.action == PlaytestAction::kWait && step.wait_swaps > 0U) {
+      wait_deltas.push_back(step.wait_swaps);
+    } else if (step.action == PlaytestAction::kCapture) {
+      capture_labels.push_back(step.label);
+    } else if (step.action == PlaytestAction::kPress) {
+      ++press_count;
+    }
+  }
+
+  REQUIRE(wait_deltas == std::vector<std::uint32_t>{45U, 50U, 50U, 75U, 80U});
+  REQUIRE(capture_labels ==
+          std::vector<std::string>{"swap_45", "swap_95", "swap_145", "swap_220", "swap_300"});
+  CHECK(press_count == 4U);
+
+  // KRN-NEW-05: Verify Emulator::ScopedSharedLifecycleLock + AcquireSubsystemSnapshot serialize
+  // concurrent observer snapshots cleanly across Emulator re-initialization / relaunch cycles.
+  Emulator emu;
+  EmulatorConfig cfg{};
+  cfg.gpu_backend = GpuBackendKind::kNull;
+  cfg.audio_backend = AudioBackendKind::kNull;
+  cfg.input_backend = InputBackendKind::kNull;
+  cfg.enable_aot_cache = false;
+  cfg.enable_vblank_thread = false;
+  cfg.enable_audio_pump = false;
+  REQUIRE(emu.Initialize(cfg));
+
+  std::atomic<bool> stop_observer{false};
+  std::atomic<std::uint32_t> valid_snapshots{0U};
+  std::thread observer([&]() {
+    while (!stop_observer.load(std::memory_order_acquire)) {
+      const Emulator::ScopedSharedLifecycleLock lock(emu);
+      const Emulator::SubsystemSnapshot snap = emu.AcquireSubsystemSnapshot();
+      if (snap.memory != nullptr && snap.kernel_state != nullptr &&
+          snap.graphics_system != nullptr) {
+        (void)snap.memory->IsInitialized();
+        (void)snap.kernel_state->ActiveThreadCount();
+        (void)snap.graphics_system->swap_count();
+        valid_snapshots.fetch_add(1U, std::memory_order_relaxed);
+      }
+    }
+  });
+
+  for (int cycle = 0; cycle < 3; ++cycle) {
+    REQUIRE(emu.Initialize(cfg));
+  }
+  stop_observer.store(true, std::memory_order_release);
+  observer.join();
+  emu.Shutdown();
+  CHECK(valid_snapshots.load(std::memory_order_relaxed) > 0U);
+}
+
+TEST_CASE("HwGoldenVerifier passes all 7 clean-room hardware ROM suites and detects tampering",
+          "[runtime][playtest][hw_golden][sprint5]") {
+  const fs::path repo_root =
+      fs::path(__FILE__).parent_path().parent_path().parent_path().parent_path();
+  const fs::path fixtures_dir = repo_root / "tests" / "hw_fixtures";
+  REQUIRE(fs::is_directory(fixtures_dir));
+
+  const auto canonical_ids = HwGoldenVerifier::CanonicalSuiteIds();
+  REQUIRE(canonical_ids.size() == 7U);
+
+  // 1. Full 7/7 offline verification across CPU/VMX128, LL/SC+UMA, Xenos eDRAM/MSAA/UCODE, & XMA2.
+  HwGoldenVerifyOptions opts{};
+  opts.fixtures_dir = fixtures_dir;
+  const HwGoldenVerifySummary summary = HwGoldenVerifier::Verify(opts);
+  INFO(HwGoldenVerifier::FormatTableReport(summary));
+  REQUIRE(summary.ok);
+  CHECK(summary.passed);
+  CHECK(summary.suites_requested == 7U);
+  CHECK(summary.suites_passed == 7U);
+  CHECK(summary.suites_failed == 0U);
+  REQUIRE(summary.suites.size() == 7U);
+  for (const auto& s : summary.suites) {
+    INFO("Suite: " << s.suite_id << " err=" << s.error_message);
+    CHECK(s.ok);
+    CHECK(s.passed);
+    CHECK(s.checks_total >= 12U);
+    CHECK(s.checks_passed == s.checks_total);
+    CHECK(s.computed_crc32 != 0U);
+    CHECK(s.computed_crc32 == s.expected_crc32);
+  }
+
+  // Verify table & JSON report formatters.
+  const std::string table_txt = HwGoldenVerifier::FormatTableReport(summary);
+  CHECK(table_txt.find("7/7 suites PASSED") != std::string::npos);
+  const std::string json_txt = HwGoldenVerifier::SerializeJsonReport(summary);
+  CHECK(json_txt.find(R"("passed": true)") != std::string::npos);
+  CHECK(json_txt.find(R"("suites_passed": 7)") != std::string::npos);
+
+  // 2. Single-suite filter + unknown suite error handling.
+  HwGoldenVerifyOptions single_opts{};
+  single_opts.fixtures_dir = fixtures_dir;
+  single_opts.suite_filter = "hw_vmx128_d3d_pack";
+  const HwGoldenVerifySummary single_sum = HwGoldenVerifier::Verify(single_opts);
+  REQUIRE(single_sum.ok);
+  CHECK(single_sum.passed);
+  CHECK(single_sum.suites_requested == 1U);
+  CHECK(single_sum.suites_passed == 1U);
+
+  HwGoldenVerifyOptions bad_opts{};
+  bad_opts.fixtures_dir = fixtures_dir;
+  bad_opts.suite_filter = "hw_nonexistent_suite";
+  const HwGoldenVerifySummary bad_sum = HwGoldenVerifier::Verify(bad_opts);
+  CHECK_FALSE(bad_sum.ok);
+  CHECK_FALSE(bad_sum.passed);
+
+  // 3. Tamper detection: corrupt 1 expected check value in a scratch copy and assert failure.
+  const fs::path tamper_dir = fs::temp_directory_path() / "xello_hw_golden_tamper_test";
+  std::error_code ec;
+  fs::remove_all(tamper_dir, ec);
+  fs::create_directories(tamper_dir, ec);
+  {
+    std::ifstream src(fixtures_dir / "hw_xenos_alu_cube_kill.golden.toml");
+    std::string content((std::istreambuf_iterator<char>(src)), std::istreambuf_iterator<char>());
+    const std::size_t pos = content.find("expected = \"0x");
+    REQUIRE(pos != std::string::npos);
+    content[pos + 14U] = (content[pos + 14U] == 'F') ? '0' : 'F';
+    std::ofstream dst(tamper_dir / "hw_xenos_alu_cube_kill.golden.toml");
+    dst << content;
+  }
+  HwGoldenVerifyOptions tamper_opts{};
+  tamper_opts.fixtures_dir = tamper_dir;
+  tamper_opts.suite_filter = "hw_xenos_alu_cube_kill";
+  const HwGoldenVerifySummary tamper_sum = HwGoldenVerifier::Verify(tamper_opts);
+  CHECK(tamper_sum.ok);
+  CHECK_FALSE(tamper_sum.passed);
+  CHECK(tamper_sum.suites_failed == 1U);
+  REQUIRE(tamper_sum.suites.size() == 1U);
+  CHECK_FALSE(tamper_sum.suites[0].failed_checks.empty());
+  fs::remove_all(tamper_dir, ec);
+
+  // 4. End-to-end subprocess check on sibling `xello-cli --headless --verify-golden --json`.
+  std::uint32_t exe_buf_sz = 0U;
+  (void)_NSGetExecutablePath(nullptr, &exe_buf_sz);
+  if (exe_buf_sz > 0U) {
+    std::string exe_buf(exe_buf_sz, '\0');
+    if (_NSGetExecutablePath(exe_buf.data(), &exe_buf_sz) == 0) {
+      const fs::path cli_bin = fs::path(exe_buf.c_str()).parent_path() / "xello-cli";
+      if (fs::is_regular_file(cli_bin, ec)) {
+        const std::string cmd = "\"" + cli_bin.string() +
+                                "\" --headless --verify-golden --fixtures-dir \"" +
+                                fixtures_dir.string() + "\" --json";
+        FILE* pipe = ::popen(cmd.c_str(), "r");
+        REQUIRE(pipe != nullptr);
+        std::string cli_out;
+        std::array<char, 512U> chunk{};
+        while (std::fgets(chunk.data(), static_cast<int>(chunk.size()), pipe) != nullptr) {
+          cli_out.append(chunk.data());
+        }
+        const int wait_status = ::pclose(pipe);
+        INFO("xello-cli output:\n" << cli_out);
+        REQUIRE(WIFEXITED(wait_status));
+        CHECK(WEXITSTATUS(wait_status) == 0);
+        CHECK(cli_out.find(R"("passed": true)") != std::string::npos);
+        CHECK(cli_out.find(R"("suites_passed": 7)") != std::string::npos);
+      }
+    }
+  }
 }

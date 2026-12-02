@@ -12,11 +12,13 @@
 #include "xello/kernel/xam.h"
 #include "xello/kernel/xboxkrnl.h"
 #include "xello/kernel/xevent.h"
+#include "xello/kernel/xfile.h"
 #include "xello/kernel/xmutant.h"
 #include "xello/kernel/xsemaphore.h"
 #include "xello/kernel/xthread.h"
 #include "xello/kernel/xtimer.h"
 #include "xello/memory/memory.h"
+#include "xello/vfs/host_path_device.h"
 #include "xello/vfs/virtual_file_system.h"
 
 #include <atomic>
@@ -815,4 +817,443 @@ TEST_CASE("BUG-13: KeEnterCriticalRegion / KeLeaveCriticalRegion gates DeliverPe
   CHECK(depth_after.load() == 0);
   CHECK(status_after.load() == x_status_user_apc);
   CHECK(apc_ran.load());
+}
+
+TEST_CASE(
+    "P2-4: NtSignalAndWaitForSingleObjectEx is atomic against concurrent Pulse() and kernel APCs",
+    "[kernel][hardening][p2-4]") {
+  SyncHardeningFixture fx(/*init_backend=*/false, /*register_xam=*/false);
+
+  auto req_ev = MakeObject<XEvent>(&fx.ks);
+  auto ack_ev = MakeObject<XEvent>(&fx.ks);
+  REQUIRE(req_ev->Initialize(EventType::kSynchronizationEvent, /*initial_state=*/false));
+  REQUIRE(ack_ev->Initialize(EventType::kSynchronizationEvent, /*initial_state=*/false));
+
+  std::uint32_t req_h = x_invalid_handle_value;
+  std::uint32_t ack_h = x_invalid_handle_value;
+  REQUIRE(fx.ks.object_table().AddHandle(req_ev, &req_h) == x_status_success);
+  REQUIRE(fx.ks.object_table().AddHandle(ack_ev, &ack_h) == x_status_success);
+
+  // Relative 250 ms timeout in NT 100-ns units so any lost Pulse() fails fast instead of hanging.
+  const std::uint32_t timeout_va = fx.scratch + 0x900U;
+  fx.mem.Write<std::uint64_t>(timeout_va, static_cast<std::uint64_t>(-2'500'000LL));
+
+  constexpr int kIterations = 150;
+  std::atomic<int> kernel_apcs_delivered{0};
+  std::atomic<int> timeouts_seen{0};
+  std::atomic<bool> responder_ready{false};
+
+  auto responder = MakeObject<XHostThread>(
+      &fx.ks, "p24-pulse-responder", [&](XHostThread& /*self*/) -> std::uint32_t {
+        responder_ready.store(true, std::memory_order_release);
+        for (int i = 0; i < kIterations; ++i) {
+          if (req_ev->Wait(2'000'000'000ULL, /*alertable=*/false) != x_status_wait_0) {
+            return 1U;
+          }
+          // Immediate Pulse() races directly with SignalAndWait's kernel APC delivery!
+          auto pctx = fx.MakeCtx({ack_h, 0U});
+          NtPulseEvent(fx.ks, pctx);
+        }
+        return 0U;
+      });
+  REQUIRE(responder->Create(/*register_in_kernel=*/true));
+  while (!responder_ready.load(std::memory_order_acquire)) {
+    std::this_thread::yield();
+  }
+
+  auto requester = MakeObject<XHostThread>(
+      &fx.ks, "p24-signal-and-waiter", [&](XHostThread& self) -> std::uint32_t {
+        for (int i = 0; i < kIterations; ++i) {
+          // Queue a kernel APC right before SignalAndWait to force WaitMultipleLocked to unlock
+          // WaitCoordinator::mutex() while the woken responder calls NtPulseEvent(ack_h)!
+          self.EnqueueHostApc(
+              [&]() {
+                std::this_thread::yield();
+                kernel_apcs_delivered.fetch_add(1, std::memory_order_relaxed);
+              },
+              /*apc_mode=*/0U);
+          // Pass low-bit-tagged handles (handle | 1U) to verify NT handle normalization as well.
+          auto sw_ctx = fx.MakeCtx({req_h | 1U, ack_h | 1U, 0U, 0U, timeout_va});
+          NtSignalAndWaitForSingleObjectEx(fx.ks, sw_ctx);
+          if (static_cast<std::uint32_t>(sw_ctx.r[3]) != x_status_wait_0) {
+            timeouts_seen.fetch_add(1, std::memory_order_relaxed);
+            break;
+          }
+        }
+        return 0U;
+      });
+  REQUIRE(requester->Create(/*register_in_kernel=*/true));
+
+  requester->Join();
+  responder->Join();
+
+  CHECK(timeouts_seen.load() == 0);
+  CHECK(kernel_apcs_delivered.load() == kIterations);
+
+  CHECK(fx.ks.object_table().RemoveHandle(req_h) == x_status_success);
+  CHECK(fx.ks.object_table().RemoveHandle(ack_h) == x_status_success);
+}
+
+TEST_CASE(
+    "KRN-NEW-02: Nested ExecuteGuestCallback propagates ExTerminateThread cooperative unwind "
+    "all the way out of outer XThread::Execute",
+    "[kernel][hardening][sprint5]") {
+  SyncHardeningFixture fx(/*init_backend=*/true);
+
+  const ExportEntry* term_exp =
+      fx.ks.export_resolver().FindExportByName("xboxkrnl.exe", "ExTerminateThread");
+  const ExportEntry* delay_exp =
+      fx.ks.export_resolver().FindExportByName("xboxkrnl.exe", "KeDelayExecutionThread");
+  REQUIRE(term_exp != nullptr);
+  REQUIRE(delay_exp != nullptr);
+
+  const std::uint32_t code_va =
+      fx.mem.AllocateVirtual(0x4000U, 0x4000U, xello::memory::PageAccess::kExecuteReadWrite);
+  REQUIRE(code_va != 0U);
+  const std::uint32_t term_stub_va = code_va + 0x100U;
+  const std::uint32_t delay_stub_va = code_va + 0x140U;
+  const std::uint32_t nested_apc_va = code_va + 0x200U;
+  const std::uint32_t outer_entry_va = code_va + 0x300U;
+  const std::uint32_t marker_va = fx.scratch + 0xA00U;
+  fx.mem.ZeroGuest(marker_va, 16U);
+
+  const std::array<std::uint32_t, 3> term_stub = {
+      PpcAddi(0U, 0U, static_cast<std::int16_t>(term_exp->hle_id)),
+      0x44000002U,
+      ppc_blr,
+  };
+  const std::array<std::uint32_t, 3> delay_stub = {
+      PpcAddi(0U, 0U, static_cast<std::int16_t>(delay_exp->hle_id)),
+      0x44000002U,
+      ppc_blr,
+  };
+  WriteGuestWords(fx.mem, term_stub_va, term_stub);
+  WriteGuestWords(fx.mem, delay_stub_va, delay_stub);
+
+  // Nested guest APC: calls ExTerminateThread(0x77); if unwind ever failed to abort, writes
+  // 0xDEAD0001 into marker_va+0.
+  const std::uint32_t apc_code[] = {
+      0x7C0802A6U,                                                           // mflr r0
+      0x90010008U,                                                           // stw r0, 8(r1)
+      0x9421FFC0U,                                                           // stwu r1, -64(r1)
+      PpcAddi(3U, 0U, 0x77),                                                 // li r3, 0x77
+      0x48000001U | ((term_stub_va - (nested_apc_va + 16U)) & 0x03FFFFFCU),  // bl term_stub
+      PpcAddis(7U, 0U, static_cast<std::int16_t>(marker_va >> 16U)),
+      PpcOri(7U, 7U, static_cast<std::uint16_t>(marker_va & 0xFFFFU)),
+      PpcAddi(8U, 0U, 1),
+      PpcStw(8U, 7U, 0),  // MUST NEVER EXECUTE!
+      0x38210040U,        // addi r1, r1, 64
+      0x80010008U,        // lwz r0, 8(r1)
+      0x7C0803A6U,        // mtlr r0
+      ppc_blr,
+  };
+  WriteGuestWords(fx.mem, nested_apc_va, apc_code);
+
+  // Outer XThread entry: calls KeDelayExecutionThread(UserMode=1, Alertable=1, Interval=&zero)
+  // which dispatches the nested guest APC via ExecuteGuestCallback; if outer frame failed to
+  // propagate cooperative unwind, writes 0xDEAD0002 into marker_va+4!
+  const std::uint32_t zero_interval_va = fx.scratch + 0xA20U;
+  fx.mem.Write<std::uint64_t>(zero_interval_va, 0ULL);
+  const std::uint32_t outer_code[] = {
+      0x7C0802A6U,         // mflr r0
+      0x90010008U,         // stw r0, 8(r1)
+      0x9421FFC0U,         // stwu r1, -64(r1)
+      PpcAddi(3U, 0U, 1),  // r3 = UserMode
+      PpcAddi(4U, 0U, 1),  // r4 = Alertable (TRUE)
+      PpcAddis(5U, 0U, static_cast<std::int16_t>(zero_interval_va >> 16U)),
+      PpcOri(5U, 5U, static_cast<std::uint16_t>(zero_interval_va & 0xFFFFU)),
+      0x48000001U | ((delay_stub_va - (outer_entry_va + 28U)) & 0x03FFFFFCU),  // bl delay_stub
+      PpcAddis(7U, 0U, static_cast<std::int16_t>(marker_va >> 16U)),
+      PpcOri(7U, 7U, static_cast<std::uint16_t>(marker_va & 0xFFFFU)),
+      PpcAddi(8U, 0U, 2),
+      PpcStw(8U, 7U, 4),  // MUST NEVER EXECUTE!
+      0x38210040U,
+      0x80010008U,
+      0x7C0803A6U,
+      ppc_blr,
+  };
+  WriteGuestWords(fx.mem, outer_entry_va, outer_code);
+
+  REQUIRE(fx.ks.ResolveAndCompileGuestFunction(term_stub_va) != nullptr);
+  REQUIRE(fx.ks.ResolveAndCompileGuestFunction(delay_stub_va) != nullptr);
+  REQUIRE(fx.ks.ResolveAndCompileGuestFunction(nested_apc_va) != nullptr);
+  REQUIRE(fx.ks.ResolveAndCompileGuestFunction(outer_entry_va) != nullptr);
+
+  auto thr = MakeObject<XThread>(&fx.ks, XThreadCreateParams{
+                                             .creation_flags = x_create_suspended,
+                                             .start_address = outer_entry_va,
+                                             .name = "nested-unwind-thr",
+                                         });
+  REQUIRE(thr->Create(/*register_in_kernel=*/true));
+
+  const std::uint32_t kapc_va = fx.scratch + 0xA40U;
+  auto ctx = fx.MakeCtx({kapc_va, thr->kthread_guest_addr(), 0U, 0U, nested_apc_va, 1U, 0U});
+  KeInitializeApc(fx.ks, ctx);
+  ctx = fx.MakeCtx({kapc_va, 0U, 0U, 0U});
+  KeInsertQueueApc(fx.ks, ctx);
+  REQUIRE(ctx.r[3] == 1ULL);
+
+  std::uint32_t prev_suspend = 0U;
+  REQUIRE(thr->Resume(&prev_suspend) == x_status_success);
+  CHECK(thr->Wait(2'000'000'000ULL, /*alertable=*/false) == x_status_success);
+  thr->Join();
+
+  CHECK(thr->exit_code() == 0x77U);
+  CHECK(fx.mem.Read<std::uint32_t>(marker_va + 0U) == 0U);
+  CHECK(fx.mem.Read<std::uint32_t>(marker_va + 4U) == 0U);
+  (void)fx.mem.Deallocate(code_va);
+}
+
+TEST_CASE(
+    "KRN-NEW-03: Overlapped NtReadFile posts IoCompletion, honors low-bit suppression, and "
+    "delivers I/O APCs on submitting thread",
+    "[kernel][hardening][sprint5]") {
+  SyncHardeningFixture fx(/*init_backend=*/false);
+
+  std::error_code ec;
+  const auto tmp_dir = std::filesystem::temp_directory_path(ec) / "xello_krn_new_03_iocp";
+  std::filesystem::remove_all(tmp_dir, ec);
+  std::filesystem::create_directories(tmp_dir, ec);
+  {
+    FILE* fp = std::fopen((tmp_dir / "stream.bin").string().c_str(), "wb");
+    REQUIRE(fp != nullptr);
+    const char payload[] = "0123456789ABCDEF";
+    REQUIRE(std::fwrite(payload, 1U, 16U, fp) == 16U);
+    std::fclose(fp);
+  }
+  auto host_dev = std::make_unique<xello::vfs::HostPathDevice>(R"(\Device\Krn03)", tmp_dir,
+                                                               /*read_only=*/true);
+  REQUIRE(fx.vfs.MountDevice(R"(\Device\Krn03)", std::move(host_dev)) ==
+          xello::vfs::VfsStatus::kSuccess);
+
+  // Open WITHOUT SYNCHRONOUS_IO flags (`options = 0`) so `!xfile->is_sync()`.
+  const std::uint32_t path_str_va = fx.scratch + 0x100U;
+  const std::uint32_t ansi_va = fx.scratch + 0x140U;
+  const std::uint32_t oa_va = fx.scratch + 0x160U;
+  const std::uint32_t iosb_va = fx.scratch + 0x180U;
+  const std::uint32_t out_fh_va = fx.scratch + 0x190U;
+  const std::uint32_t out_port_va = fx.scratch + 0x194U;
+  const std::uint32_t out_ev_va = fx.scratch + 0x198U;
+  const std::uint32_t comp_info_va = fx.scratch + 0x1A0U;
+  const std::uint32_t off_va = fx.scratch + 0x1B0U;
+  const std::uint32_t read_buf_va = fx.scratch + 0x200U;
+
+  constexpr std::string_view kPath = R"(\Device\Krn03\stream.bin)";
+  (void)WriteGuestString(fx.mem, path_str_va, kPath, 64U);
+  fx.mem.Write<std::uint16_t>(ansi_va + 0U, static_cast<std::uint16_t>(kPath.size()));
+  fx.mem.Write<std::uint16_t>(ansi_va + 2U, 64U);
+  fx.mem.Write<std::uint32_t>(ansi_va + 4U, path_str_va);
+  fx.mem.Write<std::uint32_t>(oa_va + 0U, 0U);
+  fx.mem.Write<std::uint32_t>(oa_va + 4U, ansi_va);
+  fx.mem.Write<std::uint32_t>(oa_va + 8U, 0x40U);
+
+  auto ctx = fx.MakeCtx({out_fh_va, 0x80000000U, oa_va, iosb_va, 0U, 0x80U, 7U, 1U, 0U});
+  NtCreateFile(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  const std::uint32_t fh = fx.mem.Read<std::uint32_t>(out_fh_va);
+  auto xfile = fx.ks.object_table().LookupObject<XFile>(fh);
+  REQUIRE(xfile != nullptr);
+  CHECK_FALSE(xfile->is_sync());
+
+  // Create IoCompletion port and bind via NtSetInformationFile(FileCompletionInformation = 30).
+  ctx = fx.MakeCtx({out_port_va, 0U, 0U, 0U});
+  NtCreateIoCompletion(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  const std::uint32_t port_h = fx.mem.Read<std::uint32_t>(out_port_va);
+
+  fx.mem.Write<std::uint32_t>(comp_info_va + 0U, port_h);
+  fx.mem.Write<std::uint32_t>(comp_info_va + 4U, 0xABCD1234U);  // CompletionKey
+  ctx = fx.MakeCtx({fh, iosb_va, comp_info_va, 8U, 30U});
+  NtSetInformationFile(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+
+  ctx = fx.MakeCtx({out_ev_va, 0U, 0U, 0U});
+  NtCreateEvent(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  const std::uint32_t ev_h = fx.mem.Read<std::uint32_t>(out_ev_va);
+  auto ev_obj = fx.ks.object_table().LookupObject<XEvent>(ev_h);
+  REQUIRE(ev_obj != nullptr);
+
+  // 1. Overlapped read WITHOUT low-bit suppression -> posts packet to IoCompletion port AND signals
+  //    both hEvent and FILE_OBJECT.Event!
+  fx.mem.Write<std::uint64_t>(off_va, 0ULL);
+  fx.mem.ZeroGuest(read_buf_va, 32U);
+  ctx = fx.MakeCtx({fh, ev_h, 0U, 0xCAFE0001U, iosb_va, read_buf_va, 8U, off_va});
+  NtReadFile(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_pending);
+
+  const std::uint32_t out_key_va = fx.scratch + 0x240U;
+  const std::uint32_t out_ctx_va = fx.scratch + 0x244U;
+  const std::uint32_t out_iosb_va = fx.scratch + 0x248U;
+  const std::uint32_t timeout_va = fx.scratch + 0x258U;
+  fx.mem.Write<std::uint64_t>(timeout_va, static_cast<std::uint64_t>(-20'000'000LL));  // 2s
+  ctx = fx.MakeCtx({port_h, out_key_va, out_ctx_va, out_iosb_va, timeout_va});
+  NtRemoveIoCompletion(fx.ks, ctx);
+  REQUIRE(static_cast<std::uint32_t>(ctx.r[3]) == x_status_success);
+  CHECK(fx.mem.Read<std::uint32_t>(out_key_va) == 0xABCD1234U);
+  CHECK(fx.mem.Read<std::uint32_t>(out_ctx_va) == 0xCAFE0001U);
+  CHECK(fx.mem.Read<std::uint32_t>(out_iosb_va + 0U) == x_status_success);
+  CHECK(fx.mem.Read<std::uint32_t>(out_iosb_va + 4U) == 8U);
+  CHECK(ev_obj->IsSignaled());
+  CHECK(xfile->IsSignaled());
+  CHECK(ReadGuestString(fx.mem, read_buf_va, 9U) == "01234567");
+
+  // 2. Overlapped read WITH `(ev_h | 1U)` -> signals ev_obj, SUPPRESSES IoCompletion port packet!
+  (void)ev_obj->Reset();
+  fx.mem.Write<std::uint64_t>(off_va, 8ULL);
+  ctx = fx.MakeCtx({fh, ev_h | 1U, 0U, 0xCAFE0002U, iosb_va, read_buf_va + 8U, 8U, off_va});
+  NtReadFile(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_pending);
+  CHECK(ev_obj->Wait(2'000'000'000ULL, /*alertable=*/false) == x_status_wait_0);
+  CHECK(ReadGuestString(fx.mem, read_buf_va, 17U) == "0123456789ABCDEF");
+
+  // Zero-timeout poll on port_h must return STATUS_TIMEOUT (packet was suppressed).
+  fx.mem.Write<std::uint64_t>(timeout_va, 0ULL);
+  ctx = fx.MakeCtx({port_h, out_key_va, out_ctx_va, out_iosb_va, timeout_va});
+  NtRemoveIoCompletion(fx.ks, ctx);
+  CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_timeout);
+
+  ctx = fx.MakeCtx({fh});
+  NtClose(fx.ks, ctx);
+  ctx = fx.MakeCtx({port_h});
+  NtClose(fx.ks, ctx);
+  ctx = fx.MakeCtx({ev_h});
+  NtClose(fx.ks, ctx);
+  (void)fx.vfs.UnmountDevice(R"(\Device\Krn03)");
+  std::filesystem::remove_all(tmp_dir, ec);
+}
+
+TEST_CASE(
+    "KRN-NEW-04: Special Kernel APC delivers inside KeEnterCriticalRegion and DeliverPendingApcs "
+    "dequeues one KAPC per iteration so APC #1 can remove APC #2",
+    "[kernel][hardening][sprint5]") {
+  SyncHardeningFixture fx(/*init_backend=*/true);
+
+  const ExportEntry* rem_exp =
+      fx.ks.export_resolver().FindExportByName("xboxkrnl.exe", "KeRemoveQueueApc");
+  REQUIRE(rem_exp != nullptr);
+
+  const std::uint32_t code_va =
+      fx.mem.AllocateVirtual(0x4000U, 0x4000U, xello::memory::PageAccess::kExecuteReadWrite);
+  REQUIRE(code_va != 0U);
+  const std::uint32_t rem_stub_va = code_va + 0x100U;
+  const std::uint32_t special_krn_va = code_va + 0x140U;
+  const std::uint32_t apc1_kernel_va = code_va + 0x200U;
+  const std::uint32_t apc2_normal_va = code_va + 0x300U;
+  const std::uint32_t out_va = fx.scratch + 0xB00U;
+  fx.mem.ZeroGuest(out_va, 32U);
+
+  const std::array<std::uint32_t, 3> rem_stub = {
+      PpcAddi(0U, 0U, static_cast<std::int16_t>(rem_exp->hle_id)),
+      0x44000002U,
+      ppc_blr,
+  };
+  WriteGuestWords(fx.mem, rem_stub_va, rem_stub);
+
+  // Special Kernel APC kernel_routine: writes 0x55EC1A10 into out_va+0.
+  const std::uint32_t special_code[] = {
+      PpcAddis(7U, 0U, static_cast<std::int16_t>(out_va >> 16U)),
+      PpcOri(7U, 7U, static_cast<std::uint16_t>(out_va & 0xFFFFU)),
+      PpcAddis(8U, 0U, 0x55EC),
+      PpcOri(8U, 8U, 0x1A10U),
+      PpcStw(8U, 7U, 0),
+      ppc_blr,
+  };
+  WriteGuestWords(fx.mem, special_krn_va, special_code);
+
+  const std::uint32_t apc1_struct_va = fx.scratch + 0xB40U;
+  const std::uint32_t apc2_struct_va = fx.scratch + 0xB80U;
+  const std::uint32_t special_struct_va = fx.scratch + 0xBC0U;
+
+  // APC #1 kernel_routine: calls KeRemoveQueueApc(apc2_struct_va) and stores return value at
+  // out_va+4! Because DeliverPendingApcs pops ONLY APC #1 before unlocking, APC #2 is STILL queued
+  // with enqueued==1 and MUST be removed before it can execute!
+  const std::uint32_t apc1_code[] = {
+      0x7C0802A6U,
+      0x90010008U,
+      0x9421FFC0U,
+      PpcAddis(3U, 0U, static_cast<std::int16_t>(apc2_struct_va >> 16U)),
+      PpcOri(3U, 3U, static_cast<std::uint16_t>(apc2_struct_va & 0xFFFFU)),
+      0x48000001U | ((rem_stub_va - (apc1_kernel_va + 20U)) & 0x03FFFFFCU),
+      PpcAddis(7U, 0U, static_cast<std::int16_t>(out_va >> 16U)),
+      PpcOri(7U, 7U, static_cast<std::uint16_t>(out_va & 0xFFFFU)),
+      PpcStw(3U, 7U, 4),
+      0x38210040U,
+      0x80010008U,
+      0x7C0803A6U,
+      ppc_blr,
+  };
+  WriteGuestWords(fx.mem, apc1_kernel_va, apc1_code);
+
+  // APC #2 normal_routine: writes 0xBAD00002 to out_va+8 (MUST NEVER RUN!).
+  const std::uint32_t apc2_code[] = {
+      PpcAddis(7U, 0U, static_cast<std::int16_t>(out_va >> 16U)),
+      PpcOri(7U, 7U, static_cast<std::uint16_t>(out_va & 0xFFFFU)),
+      PpcAddi(8U, 0U, 2),
+      PpcStw(8U, 7U, 8),
+      ppc_blr,
+  };
+  WriteGuestWords(fx.mem, apc2_normal_va, apc2_code);
+
+  REQUIRE(fx.ks.ResolveAndCompileGuestFunction(rem_stub_va) != nullptr);
+  REQUIRE(fx.ks.ResolveAndCompileGuestFunction(special_krn_va) != nullptr);
+  REQUIRE(fx.ks.ResolveAndCompileGuestFunction(apc1_kernel_va) != nullptr);
+  REQUIRE(fx.ks.ResolveAndCompileGuestFunction(apc2_normal_va) != nullptr);
+
+  auto worker =
+      MakeObject<XHostThread>(&fx.ks, "krn-new-04-thr", [&](XHostThread& self) -> std::uint32_t {
+        auto ctx = fx.MakeCtx({});
+
+        // 1. Inside KeEnterGuardedRegion: even Special Kernel APC is blocked!
+        self.EnterGuardedRegion();
+        ctx = fx.MakeCtx(
+            {special_struct_va, self.kthread_guest_addr(), special_krn_va, 0U, 0U, 0U, 0U});
+        KeInitializeApc(fx.ks, ctx);
+        ctx = fx.MakeCtx({special_struct_va, 0U, 0U, 0U});
+        KeInsertQueueApc(fx.ks, ctx);
+        CHECK(self.DeliverPendingApcs(/*deliver_user_apcs=*/true) == 0U);
+        CHECK(fx.mem.Read<std::uint32_t>(out_va + 0U) == 0U);
+
+        // 2. LeaveGuardedRegion, EnterCriticalRegion: Special Kernel APC (apc_mode=0, routine=0)
+        //    MUST deliver inside CriticalRegion, while Normal Kernel APC (apc2, routine != 0) is
+        //    gated!
+        KeEnterCriticalRegion(fx.ks, ctx);
+        ctx = fx.MakeCtx({apc2_struct_va, self.kthread_guest_addr(), special_krn_va, 0U,
+                          apc2_normal_va, 0U, 0U});
+        KeInitializeApc(fx.ks, ctx);
+        ctx = fx.MakeCtx({apc2_struct_va, 0U, 0U, 0U});
+        KeInsertQueueApc(fx.ks, ctx);
+
+        self.LeaveGuardedRegion();
+        CHECK(fx.mem.Read<std::uint32_t>(out_va + 0U) == 0x55EC1A10U);
+        // Normal Kernel APC (apc2) MUST still be queued (`enqueued == 1`) while inside
+        // CriticalRegion!
+        CHECK(fx.mem.Read<std::uint8_t>(apc2_struct_va + offsetof(GuestKeApc, enqueued)) == 1U);
+        CHECK(fx.mem.Read<std::uint32_t>(out_va + 8U) == 0U);
+
+        // Remove apc2 cleanly, then test one-by-one dequeue order (apc1 removes apc2!).
+        ctx = fx.MakeCtx({apc2_struct_va});
+        KeRemoveQueueApc(fx.ks, ctx);
+        CHECK(ctx.r[3] == 1ULL);
+
+        ctx =
+            fx.MakeCtx({apc1_struct_va, self.kthread_guest_addr(), apc1_kernel_va, 0U, 0U, 0U, 0U});
+        KeInitializeApc(fx.ks, ctx);
+        ctx = fx.MakeCtx({apc1_struct_va, 0U, 0U, 0U});
+        KeInsertQueueApc(fx.ks, ctx);
+        ctx = fx.MakeCtx({apc2_struct_va, 0U, 0U, 0U});
+        KeInsertQueueApc(fx.ks, ctx);
+
+        KeLeaveCriticalRegion(fx.ks, ctx);
+        (void)self.DeliverPendingApcs(/*deliver_user_apcs=*/true);
+        return 0U;
+      });
+  REQUIRE(worker->Create(/*register_in_kernel=*/true));
+  worker->Join();
+
+  CHECK(fx.mem.Read<std::uint32_t>(out_va + 0U) == 0x55EC1A10U);
+  CHECK(fx.mem.Read<std::uint32_t>(out_va + 4U) == 1U);  // KeRemoveQueueApc(apc2) succeeded!
+  CHECK(fx.mem.Read<std::uint32_t>(out_va + 8U) == 0U);  // apc2 never executed!
+  CHECK(fx.mem.Read<std::uint8_t>(apc2_struct_va + offsetof(GuestKeApc, enqueued)) == 0U);
+  (void)fx.mem.Deallocate(code_va);
 }

@@ -743,8 +743,11 @@ void NtWaitForMultipleObjectsEx(KernelState& ks, cpu::ppc::PPCContext& ctx) {
 
 void NtSignalAndWaitForSingleObjectEx(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   memory::Memory* mem = ks.memory();
-  const std::uint32_t signal_handle = ArgU32(ctx, 0U);
-  const std::uint32_t wait_handle = ArgU32(ctx, 1U);
+  const auto normalize_handle = [](std::uint32_t h) noexcept {
+    return (h >= x_current_thread_handle) ? h : (h & ~1U);
+  };
+  const std::uint32_t signal_handle = normalize_handle(ArgU32(ctx, 0U));
+  const std::uint32_t wait_handle = normalize_handle(ArgU32(ctx, 1U));
   // arg 2 is KPROCESSOR_MODE WaitMode; arg 3 is BOOLEAN Alertable.
   const bool alertable = ArgU32(ctx, 3U) != 0U;
   const std::uint32_t timeout_ptr = ArgGuestAddr(ctx, 4U);
@@ -758,8 +761,28 @@ void NtSignalAndWaitForSingleObjectEx(KernelState& ks, cpu::ppc::PPCContext& ctx
 
   const std::optional<std::uint64_t> timeout_ns =
       (mem != nullptr && mem->IsInitialized()) ? ReadNtTimeoutNs(*mem, timeout_ptr) : std::nullopt;
-  ReturnStatus(ctx,
-               XObject::SignalAndWait(signal_obj.Get(), wait_obj.Get(), timeout_ns, alertable));
+  const std::uint32_t status =
+      XObject::SignalAndWait(signal_obj.Get(), wait_obj.Get(), timeout_ns, alertable);
+
+  const auto sync_guest_hdr = [&](XObject* obj) {
+    const std::uint32_t gptr = obj->guest_object_ptr();
+    if (gptr == 0U || mem == nullptr || !mem->IsInitialized()) {
+      return;
+    }
+    if (obj->type() == ObjectType::kEvent) {
+      UpdateGuestDispatcherSignalState(mem, gptr, static_cast<XEvent*>(obj)->QueryState());
+    } else if (obj->type() == ObjectType::kMutant) {
+      auto* mut = static_cast<XMutant*>(obj);
+      UpdateGuestDispatcherSignalState(mem, gptr,
+                                       1 - static_cast<std::int32_t>(mut->recursion_count()));
+    } else if (obj->type() == ObjectType::kSemaphore) {
+      UpdateGuestDispatcherSignalState(mem, gptr, static_cast<XSemaphore*>(obj)->current_count());
+    }
+  };
+  sync_guest_hdr(signal_obj.Get());
+  sync_guest_hdr(wait_obj.Get());
+
+  ReturnStatus(ctx, status);
 }
 
 void KeDelayExecutionThread(KernelState& ks, cpu::ppc::PPCContext& ctx) {
@@ -1673,7 +1696,7 @@ void KeLeaveCriticalRegion(KernelState& ks, cpu::ppc::PPCContext& ctx) {
       --depth;
     }
   }
-  if (cur != nullptr && !cur->AreApcsDisabled()) {
+  if (cur != nullptr && !cur->AreSpecialKernelApcsDisabled()) {
     (void)cur->DeliverPendingApcs(/*include_user_apcs=*/false);
   }
   ReturnU32(ctx, 0U);
@@ -1815,7 +1838,8 @@ void KfReleaseSpinLock(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   ReleaseGuestSpinLock(ks, lock_ptr);
   SetCurrentIrql(ks, ctx, old_irql);
   if (old_irql == 0U) {
-    if (XThread* cur = XThread::GetCurrentThread(); cur != nullptr && !cur->AreApcsDisabled()) {
+    if (XThread* cur = XThread::GetCurrentThread();
+        cur != nullptr && !cur->AreSpecialKernelApcsDisabled()) {
       (void)cur->DeliverPendingApcs(/*include_user_apcs=*/false);
     }
   }
@@ -1853,7 +1877,8 @@ void KfLowerIrql(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   const std::uint32_t new_irql = ArgU32(ctx, 0U);
   SetCurrentIrql(ks, ctx, new_irql);
   if (new_irql == 0U) {
-    if (XThread* cur = XThread::GetCurrentThread(); cur != nullptr && !cur->AreApcsDisabled()) {
+    if (XThread* cur = XThread::GetCurrentThread();
+        cur != nullptr && !cur->AreSpecialKernelApcsDisabled()) {
       (void)cur->DeliverPendingApcs(/*include_user_apcs=*/false);
     }
   }

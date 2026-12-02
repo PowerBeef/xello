@@ -969,7 +969,10 @@ void VdRegisterGraphicsNotification(KernelState& ks, cpu::ppc::PPCContext& ctx) 
   ReturnU32(ctx, 0U);
 }
 
-void VdBlockUntilGUIIdle(KernelState& /*ks*/, cpu::ppc::PPCContext& ctx) {
+void VdBlockUntilGUIIdle(KernelState& ks, cpu::ppc::PPCContext& ctx) {
+  if (gpu::IGraphicsSystem* gs = ks.graphics_system(); gs != nullptr) {
+    gs->FlushAndWaitForIdle();
+  }
   ReturnU32(ctx, 0U);
 }
 

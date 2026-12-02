@@ -1,0 +1,101 @@
+# Copyright (c) 2026 Xello Contributors
+# SPDX-License-Identifier: BSD-3-Clause
+# Clean-room hardware-derived micro-test ROM & deterministic golden manifest.
+# Zero proprietary code, firmware, keys, or retail assets; zero GPL/libxenon code.
+
+suite_id = "hw_xenos_memexport_tess"
+subsystem = "gpu-common + gpu-ucode (MemExport + Tess)"
+description = "Xenos 0x4B000000 eA memexport stream decode, rasterization-disabled vertex void MSL 4.1 signature, kQuadList/kRectangleList/0xFFFF strip expansion, and kQuadPatch PM4 dispatch"
+output_word_count = 16
+expected_crc32 = "0x28865F35"
+
+vs_memexport_words = [
+  "0x00000001", "0x3002C600", "0x10000000", "0x00000000", "0x1005C200", "0x20000000",
+  "0xC80F8020", "0x206C0000", "0x8B00000C", "0xC80F8021", "0x20000000", "0xA0000100",
+  "0xC80F8022", "0x20000000", "0xA1000200", "0xC80F803E", "0x20000000", "0xA0000300",
+]
+
+pm4_words = [
+  "0x00002208", "0x00000000", "0xC0003600", "0x00400081", "0xC0003600", "0x00030088",
+  "0xC0003600", "0x00040199",
+]
+
+[[checks]]
+word_index = 0
+name = "memexport_ea_0x4b_elem42_and_c12"
+expected = "0x002A000C"
+
+[[checks]]
+word_index = 1
+name = "memexport_stream_base_dwords"
+expected = "0x00900000"
+
+[[checks]]
+word_index = 2
+name = "memexport_dirty_phys_base_bytes"
+expected = "0x02400000"
+
+[[checks]]
+word_index = 3
+name = "memexport_dirty_size_bytes"
+expected = "0x00001000"
+
+[[checks]]
+word_index = 4
+name = "msl4_void_vs_cs_domain_mesh_flags"
+expected = "0x000C0303"
+
+[[checks]]
+word_index = 5
+name = "prim_quad_list_counts"
+expected = "0x00060002"
+
+[[checks]]
+word_index = 6
+name = "prim_quad_list_indices_crc32"
+expected = "0x63A874E8"
+
+[[checks]]
+word_index = 7
+name = "prim_rect_list_counts_and_v3_base"
+expected = "0x00060007"
+
+[[checks]]
+word_index = 8
+name = "prim_rect_list_indices_crc32"
+expected = "0xF4A7C1A0"
+
+[[checks]]
+word_index = 9
+name = "prim_rect_list_extrap_v3_x"
+expected = "0x3F800000"
+
+[[checks]]
+word_index = 10
+name = "prim_rect_list_extrap_v3_y"
+expected = "0xBF800000"
+
+[[checks]]
+word_index = 11
+name = "prim_strip_no_reset_0xffff_vertex_65535"
+expected = "0x0000FFFF"
+
+[[checks]]
+word_index = 12
+name = "prim_strip_with_reset_0xffff_cut_token"
+expected = "0xFFFFFFFF"
+
+[[checks]]
+word_index = 13
+name = "prim_strip_no_reset_vs_reset_tri_counts"
+expected = "0x00020000"
+
+[[checks]]
+word_index = 14
+name = "tess_is_quad_patch_primitive"
+expected = "0x00000001"
+
+[[checks]]
+word_index = 15
+name = "pm4_cp_nop_point_rect_quadpatch_summary"
+expected = "0x00010819"

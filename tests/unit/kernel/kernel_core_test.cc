@@ -1124,24 +1124,28 @@ TEST_CASE("Live 6-thread MAP_JIT r13 KPCR/TLS + HLE thunk + FPCR + 10 zero-leak 
 
     // Assemble PPC64 function at 0x82010000 that:
     //   1. Reads KPCR.pcr_ptr (0x30(r13)) -> r4
-    //   2. Reads KPCR.tls_ptr (0x00(r13)) -> r10
-    //   3. Stores start_param (r3) into TLS slot 4 (0x10(r10)) and reloads into r5
-    //   4. Reads KPCR.current_cpu (0x10C(r13)) -> r6
-    //   5. Reads KPCR.current_thread (0x100(r13)) -> r11; KTHREAD.thread_id (0x14C(r11)) -> r7
-    //   6. Calls HLE thunk `report_thunk` via mtctr + bctrl (saving/restoring LR on guest stack r1)
-    //   7. Returns HLE checksum in r3 via blr!
+    //   2. Double-dereferences KPCR.tls_ptr (`lwz r10, 0(r13); lwz r10, 0(r10)`) -> static TLS[0],
+    //      stores `start_param ^ 0xA5A50000` at +0(r10) (`[KRN-NEW-01]`)
+    //   3. Reads KPCR.current_thread (0x100(r13)) -> r11; KTHREAD.tls_address (0x68(r11)) -> r9,
+    //      stores `start_param` (r3) into dynamic TLS slot 4 (`0x10(r9)`) and reloads into r5
+    //   4. Reads KPCR.current_cpu (0x10C(r13)) -> r6 and KTHREAD.thread_id (0x14C(r11)) -> r7
+    //   5. Calls HLE thunk `report_thunk` via mtctr + bctrl (saving/restoring LR on guest stack r1)
+    //   6. Returns HLE checksum in r3 via blr!
     const auto thunk_hi = static_cast<std::int16_t>((report_thunk >> 16U) & 0xFFFFU);
     const auto thunk_lo = static_cast<std::uint16_t>(report_thunk & 0xFFFFU);
-    const std::array<std::uint32_t, 17> guest_fn_words = {
+    const std::array<std::uint32_t, 20> guest_fn_words = {
         PpcMflr(0U),
         PpcStw(0U, 1U, -4),
         PpcStwu(1U, 1U, -0x80),
         PpcLwz(4U, 13U, 0x30),        // r4 = KPCR.pcr_ptr
-        PpcLwz(10U, 13U, 0x00),       // r10 = KPCR.tls_ptr
-        PpcStw(3U, 10U, 0x10),        // TLS[4] = start_param (r3)
-        PpcLwz(5U, 10U, 0x10),        // r5 = TLS[4]
-        PpcLbz(6U, 13U, 0x10C),       // r6 = KPCR.current_cpu (0..5)
+        PpcLwz(10U, 13U, 0x00),       // r10 = KPCR.tls_ptr (module TLS directory)
+        PpcLwz(10U, 10U, 0x00),       // r10 = tls_directory[0] (main XEX static TLS)
+        PpcStw(3U, 10U, 0x00),        // static_tls[0] = start_param (r3)
         PpcLwz(11U, 13U, 0x100),      // r11 = KPCR.current_thread (KTHREAD*)
+        PpcLwz(9U, 11U, 0x68),        // r9 = KTHREAD.tls_address (dynamic KeTlsAlloc slots)
+        PpcStw(3U, 9U, 0x10),         // dynamic TLS[4] = start_param (r3)
+        PpcLwz(5U, 10U, 0x00),        // r5 = static_tls[0] (verifies double-deref!)
+        PpcLbz(6U, 13U, 0x10C),       // r6 = KPCR.current_cpu (0..5)
         PpcLwz(7U, 11U, 0x14C),       // r7 = KTHREAD.thread_id (+0x14C)
         PpcAddis(12U, 0U, thunk_hi),  // r12 = hi16(report_thunk)
         PpcOri(12U, 12U, thunk_lo),   // r12 |= lo16(report_thunk)

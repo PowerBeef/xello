@@ -452,6 +452,10 @@ AotLoadResult AotLoader::LoadArchive(const AotArchive& archive, const AotRuntime
 
       for (const std::uint32_t p : pages) {
         page_to_functions_[p].push_back(fn.guest_addr);
+        if (effective_shadow != nullptr) {
+          effective_shadow->MarkTranslatedCode(p << memory::guest_page_shift_4k,
+                                               memory::guest_page_size_4k);
+        }
       }
 
       loaded_functions_.emplace(fn.guest_addr, LoadedFunctionInfo{

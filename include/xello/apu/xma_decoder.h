@@ -57,8 +57,8 @@ struct XmaDecoderStats {
 };
 
 // Manages all 320 Xbox 360 hardware XMA/XMA2 decoding contexts, hooks MMIO 0x7FEA0000,
-// and drives decoding on a dedicated worker thread scheduled inside macOS
-// AudioWorkIntervalCreate(OS_CLOCK_MACH_ABSOLUTE_TIME).
+// and drives decoding on a dedicated QOS_CLASS_USER_INTERACTIVE worker thread outside CoreAudio's
+// hardware RT os_workgroup_t (never holding mutexes or running libavcodec inside an RT workgroup).
 class XmaDecoder {
  public:
   XmaDecoder() = default;
@@ -145,8 +145,6 @@ class XmaDecoder {
   std::atomic<std::uint64_t> total_subframes_written_{0U};
   std::atomic<std::uint64_t> mmio_kicks_{0U};
   std::atomic<std::uint64_t> worker_cycles_{0U};
-
-  void* work_interval_ = nullptr;  // Retained os_workgroup_interval_t from AudioWorkIntervalCreate.
 
   mutable std::mutex worker_mutex_;
   std::condition_variable worker_cv_;

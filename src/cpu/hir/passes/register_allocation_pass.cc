@@ -38,9 +38,40 @@ struct IntervalRef {
   return it != call_ordinals.end() && *it < val->live_end;
 }
 
+[[nodiscard]] bool MayInvokeCppHelper(const HIRInstr* instr) noexcept {
+  switch (instr->opcode) {
+    case Opcode::kLoadClock:
+    case Opcode::kVecLog2:
+    case Opcode::kVecExp2:
+    case Opcode::kLoadAcquireReserve:
+    case Opcode::kStoreReleaseConditional:
+    case Opcode::kVecPack:
+    case Opcode::kVecUnpack:
+    case Opcode::kVecShiftLeft:
+    case Opcode::kVecShiftRight:
+    case Opcode::kVecShiftArithRight:
+      return true;
+    case Opcode::kLoad: {
+      const auto flags = static_cast<MemFlags>(instr->flags);
+      return instr->dest != nullptr &&
+             (instr->dest->type == TypeName::kInt32 || instr->dest->type == TypeName::kFloat32) &&
+             !HasMemFlag(flags, MemFlags::kKnownPhysicalDirect);
+    }
+    case Opcode::kStore: {
+      const auto flags = static_cast<MemFlags>(instr->flags);
+      return instr->src2.value != nullptr &&
+             (instr->src2.value->type == TypeName::kInt32 ||
+              instr->src2.value->type == TypeName::kFloat32) &&
+             !HasMemFlag(flags, MemFlags::kKnownPhysicalDirect);
+    }
+    default:
+      return false;
+  }
+}
+
 [[nodiscard]] std::uint8_t PickFreeRegister(const HIRValue* cur, std::uint32_t free_mask,
                                             std::uint32_t callee_saved_mask, RegClass reg_class,
-                                            bool crosses_call,
+                                            bool crosses_call, bool crosses_helper,
                                             std::span<HIRValue* const> value_by_ordinal) noexcept {
   // 1. Honor 2-register adjacency hint for NEON TBL {vN, vN+1} (vperm).
   if (reg_class == RegClass::kVec && HasValueFlag(cur->flags, ValueFlags::kPreferAdjacentPair) &&
@@ -58,9 +89,14 @@ struct IntervalRef {
     }
   }
 
-  // 2. Call-crossing values prefer callee-saved registers; short-lived values prefer caller-saved.
+  // 2. Call-crossing GPRs and helper/call-crossing scalar floats (AAPCS64 callee-saved d8..d15,
+  //    CPU-OPT-8) prefer callee-saved registers; 128-bit vectors keep d8..d15 free for scalars
+  //    unless no caller-saved NEON register is available.
+  const bool prefer_callee_saved =
+      (reg_class == RegClass::kGpr) ? crosses_call
+                                    : (IsFloatType(cur->type) && (crosses_call || crosses_helper));
   const std::uint32_t preferred_mask =
-      crosses_call ? (free_mask & callee_saved_mask) : (free_mask & ~callee_saved_mask);
+      prefer_callee_saved ? (free_mask & callee_saved_mask) : (free_mask & ~callee_saved_mask);
   const std::uint32_t mask = preferred_mask != 0U ? preferred_mask : free_mask;
   return static_cast<std::uint8_t>(std::countr_zero(mask));
 }
@@ -68,6 +104,7 @@ struct IntervalRef {
 void LinearScanPool(detail::SmallBuffer<IntervalRef, 128U>& intervals,
                     std::uint32_t allocatable_mask, std::uint32_t callee_saved_mask,
                     RegClass reg_class, std::span<const std::uint32_t> call_ordinals,
+                    std::span<const std::uint32_t> helper_ordinals,
                     std::span<HIRValue* const> value_by_ordinal, std::uint32_t& next_spill_slot,
                     std::uint32_t& used_reg_mask) {
   std::ranges::sort(intervals.Span(), [](const IntervalRef& a, const IntervalRef& b) {
@@ -126,8 +163,9 @@ void LinearScanPool(detail::SmallBuffer<IntervalRef, 128U>& intervals,
     // 2. Assign a free physical register if available.
     if (free_mask != 0U) {
       const bool crosses_call = CrossesAnyCall(cur, call_ordinals);
+      const bool crosses_helper = CrossesAnyCall(cur, helper_ordinals);
       const std::uint8_t reg = PickFreeRegister(cur, free_mask, callee_saved_mask, reg_class,
-                                                crosses_call, value_by_ordinal);
+                                                crosses_call, crosses_helper, value_by_ordinal);
       free_mask &= ~(1U << reg);
       used_reg_mask |= (1U << reg);
       cur->assigned_reg =
@@ -180,6 +218,7 @@ bool RegisterAllocationPass::Run(HIRModule& module, const CompilerOptions& optio
   block_end.Resize(num_blocks, 0U);
 
   detail::SmallBuffer<std::uint32_t, 32U> call_ordinals;
+  detail::SmallBuffer<std::uint32_t, 32U> helper_ordinals;
   detail::SmallBuffer<HIRValue*, 128U> value_by_ordinal;
   value_by_ordinal.Resize(module.ValueCount(), nullptr);
   detail::SmallBuffer<HIRValue*, 128U> all_values;
@@ -192,6 +231,8 @@ bool RegisterAllocationPass::Run(HIRModule& module, const CompilerOptions& optio
       instr->ordinal = cur_ordinal++;
       if (instr->Info().IsCall()) {
         call_ordinals.PushBack(instr->ordinal);
+      } else if (MayInvokeCppHelper(instr)) {
+        helper_ordinals.PushBack(instr->ordinal);
       }
       if (instr->dest != nullptr && !instr->dest->IsConstant()) {
         HIRValue* v = instr->dest;
@@ -377,11 +418,11 @@ bool RegisterAllocationPass::Run(HIRModule& module, const CompilerOptions& optio
   std::uint32_t used_vec_mask = 0U;
 
   LinearScanPool(gpr_intervals, options.allocatable_gpr_mask, options.callee_saved_gpr_mask,
-                 RegClass::kGpr, call_ordinals.Span(), value_by_ordinal.Span(), next_spill_slot,
-                 used_gpr_mask);
+                 RegClass::kGpr, call_ordinals.Span(), helper_ordinals.Span(),
+                 value_by_ordinal.Span(), next_spill_slot, used_gpr_mask);
   LinearScanPool(vec_intervals, options.allocatable_vec_mask, options.callee_saved_vec_mask,
-                 RegClass::kVec, call_ordinals.Span(), value_by_ordinal.Span(), next_spill_slot,
-                 used_vec_mask);
+                 RegClass::kVec, call_ordinals.Span(), helper_ordinals.Span(),
+                 value_by_ordinal.Span(), next_spill_slot, used_vec_mask);
 
   module.SetRegisterAllocationInfo(next_spill_slot, used_gpr_mask, used_vec_mask);
   return true;

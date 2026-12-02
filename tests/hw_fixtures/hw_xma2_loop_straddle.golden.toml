@@ -1,0 +1,76 @@
+# Copyright (c) 2026 Xello Contributors
+# SPDX-License-Identifier: BSD-3-Clause
+# Clean-room hardware-derived micro-test ROM & deterministic golden manifest.
+# Zero proprietary code, firmware, keys, or retail assets; zero GPL/libxenon code.
+
+suite_id = "hw_xma2_loop_straddle"
+subsystem = "apu + memory (XMA2 Cross-Buffer Loop)"
+description = "Clean-room XMA2 bitstream straddling input_buffer_0 -> input_buffer_1 with loop_count=255 & finite loop_count=2 plus 128-sample loop_subframe_start/end seam trimming"
+output_word_count = 12
+infinite_loop_ticks = 14
+infinite_loop_subframe_start = 1
+infinite_loop_subframe_end = 2
+finite_loop_count = 2
+finite_loop_subframe_start = 1
+finite_loop_subframe_end = 1
+expected_crc32 = "0x93107F1C"
+
+[[checks]]
+word_index = 0
+name = "inf_loop_count_preserved_255"
+expected = "0x000000FF"
+
+[[checks]]
+word_index = 1
+name = "inf_cross_buffer_loops_taken"
+expected = "0x0000000E"
+
+[[checks]]
+word_index = 2
+name = "inf_frames_decoded"
+expected = "0x0000001C"
+
+[[checks]]
+word_index = 3
+name = "inf_pcm_samples_written"
+expected = "0x00001C00"
+
+[[checks]]
+word_index = 4
+name = "inf_error_status_clean"
+expected = "0x00000000"
+
+[[checks]]
+word_index = 5
+name = "fin_cross_buffer_loops_taken"
+expected = "0x00000002"
+
+[[checks]]
+word_index = 6
+name = "fin_loop_count_exhausted_zero"
+expected = "0x00000000"
+
+[[checks]]
+word_index = 7
+name = "fin_total_frames_decoded"
+expected = "0x00000007"
+
+[[checks]]
+word_index = 8
+name = "fin_decoded_pcm_samples"
+expected = "0x00000B00"
+
+[[checks]]
+word_index = 9
+name = "fin_subframe_seam_trimmed_samples"
+expected = "0x00000300"
+
+[[checks]]
+word_index = 10
+name = "fin_error_status_clean"
+expected = "0x00000000"
+
+[[checks]]
+word_index = 11
+name = "fin_pcm_output_ring_crc32"
+expected = "0x067C163E"

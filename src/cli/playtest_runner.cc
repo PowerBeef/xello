@@ -16,6 +16,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <mach-o/dyld.h>
 #include <ranges>
 #include <sstream>
 #include <string>
@@ -182,7 +183,12 @@ int RunPlaytestStage(const PlaytestCliOptions& options) {
       return 1;
     }
     script = *loaded.script;
+  } else if (!options.swap_checkpoints.empty()) {
+    script = xello::runtime::PlaytestScript::CreateSwapCheckpointProbe(options.swap_checkpoints);
   }
+
+  const std::uint32_t effective_max_ms =
+      options.max_ms_explicit ? options.max_ms : std::max(options.max_ms, script.default_max_ms);
 
   std::optional<xello::runtime::ReferenceSpec> ref_spec;
   if (options.ref_spec_path.has_value()) {
@@ -303,7 +309,8 @@ int RunPlaytestStage(const PlaytestCliOptions& options) {
             << script.name << ", titles=" << targets.size() << ", gpu="
             << ((emu_cfg.gpu_backend == xello::runtime::GpuBackendKind::kMetal4) ? "metal4"
                                                                                  : "null")
-            << ", max_ms=" << options.max_ms << (options.ab_tier_a ? ", ab_tier_a=1" : "") << ")\n";
+            << ", max_ms=" << effective_max_ms << (options.ab_tier_a ? ", ab_tier_a=1" : "")
+            << ")\n";
 
   std::vector<xello::runtime::PlaytestReport> reports;
   reports.reserve(targets.size());
@@ -314,7 +321,7 @@ int RunPlaytestStage(const PlaytestCliOptions& options) {
 
   for (const fs::path& target : targets) {
     xello::runtime::PlaytestRunConfig run_cfg{};
-    run_cfg.max_ms = options.max_ms;
+    run_cfg.max_ms = effective_max_ms;
     run_cfg.capture_gputrace_on_error = options.capture_gputrace_on_error;
     run_cfg.require_live_metal4 = (emu_cfg.gpu_backend == xello::runtime::GpuBackendKind::kMetal4);
     if (options.golden_dir.has_value()) {
@@ -410,6 +417,79 @@ int RunPlaytestStage(const PlaytestCliOptions& options) {
   }
 
   return any_failure ? 1 : 0;
+}
+
+int RunVerifyGoldenStage(const HwGoldenCliOptions& options) {
+  XELLO_SIGNPOST_SCOPE(xello::base::LogCategory::kRuntime, "cli_verify_golden");
+
+  fs::path resolved_fixtures = fs::path("tests") / "hw_fixtures";
+  if (options.fixtures_dir.has_value()) {
+    resolved_fixtures = *options.fixtures_dir;
+  } else {
+    std::error_code ec;
+    if (!fs::is_directory(resolved_fixtures, ec)) {
+      fs::path probe = fs::current_path(ec);
+      for (int depth = 0; depth < 5 && !probe.empty(); ++depth) {
+        const fs::path cand = probe / "tests" / "hw_fixtures";
+        if (fs::is_directory(cand, ec)) {
+          resolved_fixtures = cand;
+          break;
+        }
+        const fs::path parent = probe.parent_path();
+        if (parent == probe) {
+          break;
+        }
+        probe = parent;
+      }
+    }
+    if (!fs::is_directory(resolved_fixtures, ec)) {
+      std::uint32_t exe_len = 0U;
+      (void)_NSGetExecutablePath(nullptr, &exe_len);
+      if (exe_len > 0U) {
+        std::string exe_buf(exe_len, '\0');
+        if (_NSGetExecutablePath(exe_buf.data(), &exe_len) == 0) {
+          fs::path probe = fs::path(exe_buf.c_str()).parent_path();
+          for (int depth = 0; depth < 6 && !probe.empty(); ++depth) {
+            const fs::path cand = probe / "tests" / "hw_fixtures";
+            if (fs::is_directory(cand, ec)) {
+              resolved_fixtures = cand;
+              break;
+            }
+            const fs::path parent = probe.parent_path();
+            if (parent == probe) {
+              break;
+            }
+            probe = parent;
+          }
+        }
+      }
+    }
+  }
+
+  xello::runtime::HwGoldenVerifyOptions verify_opts{};
+  verify_opts.fixtures_dir = std::move(resolved_fixtures);
+  verify_opts.suite_filter = options.suite_name;
+  verify_opts.try_live_metal4 = options.try_live_metal4;
+  verify_opts.require_live_metal4 = options.require_live_metal4;
+
+  const auto summary = xello::runtime::HwGoldenVerifier::Verify(verify_opts);
+  const std::string json_text = xello::runtime::HwGoldenVerifier::SerializeJsonReport(summary);
+
+  if (options.report_json.has_value()) {
+    if (!WriteTextFile(*options.report_json, json_text)) {
+      std::cerr << "verify-golden: failed to write JSON report: " << options.report_json->string()
+                << "\n";
+      return 1;
+    }
+  }
+
+  if (options.json_output) {
+    std::cout << json_text;
+  } else {
+    std::cout << xello::runtime::HwGoldenVerifier::FormatTableReport(summary);
+  }
+
+  return summary.passed ? 0 : 1;
 }
 
 }  // namespace xello::cli

@@ -18,6 +18,8 @@
 
 namespace xello::cpu::a64 {
 
+class ReservationTable;
+
 inline constexpr std::size_t max_guest_unwind_frames = 64U;
 
 enum class GuestFaultKind : std::uint8_t {
@@ -99,14 +101,60 @@ struct A64GuestFrameUnwindResult {
 [[nodiscard]] A64GuestFrameUnwindResult ComputeGuestUnwindState(
     const A64GuestUnwindRequest& request);
 
-// Per-thread active guest execution context inspected by the POSIX/Mach signal handler.
+// Async-signal-safe MMIO 32-bit read/write dispatchers invoked during CPU-OPT-6 fastmem trap
+// recovery when MAP_JIT guest code (Tier-1 JIT or Tier-2 .xlaot) faults inside
+// [virtual_membase + 0x7F000000, +16 MiB).
+using FastmemMmioRead32Fn = std::uint32_t (*)(void* backend, std::uint32_t guest_addr) noexcept;
+using FastmemMmioWrite32Fn = void (*)(void* backend, std::uint32_t guest_addr,
+                                      std::uint32_t host_value) noexcept;
+
+// Per-thread active guest execution context inspected by the POSIX/Mach signal handler and
+// cooperative HLE termination unwinders (`[CPU-NEW-02]`, `[KRN-NEW-02]`).
 struct ActiveGuestThreadState {
   ppc::PPCContext* ctx = nullptr;
   memory::Memory* memory = nullptr;
   A64CodeCache* code_cache = nullptr;
   sigjmp_buf* recovery_jmp = nullptr;
   bool has_recovery_jmp = false;
+  void* mmio_backend = nullptr;
+  FastmemMmioRead32Fn mmio_read32_fn = nullptr;
+  FastmemMmioWrite32Fn mmio_write32_fn = nullptr;
+  std::atomic<bool> termination_requested{false};
+  bool unwinding_for_termination = false;
   GuestFaultRecord last_fault{};
+
+  ActiveGuestThreadState() noexcept = default;
+
+  ActiveGuestThreadState(const ActiveGuestThreadState& other) noexcept
+      : ctx(other.ctx),
+        memory(other.memory),
+        code_cache(other.code_cache),
+        recovery_jmp(other.recovery_jmp),
+        has_recovery_jmp(other.has_recovery_jmp),
+        mmio_backend(other.mmio_backend),
+        mmio_read32_fn(other.mmio_read32_fn),
+        mmio_write32_fn(other.mmio_write32_fn),
+        termination_requested(other.termination_requested.load(std::memory_order_acquire)),
+        unwinding_for_termination(other.unwinding_for_termination),
+        last_fault(other.last_fault) {}
+
+  ActiveGuestThreadState& operator=(const ActiveGuestThreadState& other) noexcept {
+    if (this != &other) {
+      ctx = other.ctx;
+      memory = other.memory;
+      code_cache = other.code_cache;
+      recovery_jmp = other.recovery_jmp;
+      has_recovery_jmp = other.has_recovery_jmp;
+      mmio_backend = other.mmio_backend;
+      mmio_read32_fn = other.mmio_read32_fn;
+      mmio_write32_fn = other.mmio_write32_fn;
+      termination_requested.store(other.termination_requested.load(std::memory_order_acquire),
+                                  std::memory_order_release);
+      unwinding_for_termination = other.unwinding_for_termination;
+      last_fault = other.last_fault;
+    }
+    return *this;
+  }
 };
 
 // RAII scope registering the active guest thread state for exception recovery and guaranteed
@@ -114,7 +162,9 @@ struct ActiveGuestThreadState {
 class ScopedActiveGuestContext {
  public:
   ScopedActiveGuestContext(ppc::PPCContext* ctx, memory::Memory* memory, A64CodeCache* code_cache,
-                           sigjmp_buf* recovery_jmp = nullptr) noexcept;
+                           sigjmp_buf* recovery_jmp = nullptr, void* mmio_backend = nullptr,
+                           FastmemMmioRead32Fn mmio_read32_fn = nullptr,
+                           FastmemMmioWrite32Fn mmio_write32_fn = nullptr) noexcept;
   ~ScopedActiveGuestContext() noexcept;
 
   ScopedActiveGuestContext(const ScopedActiveGuestContext&) = delete;
@@ -178,8 +228,24 @@ class A64ExceptionHandler {
   void Uninstall();
 
   [[nodiscard]] bool IsInstalled() const noexcept { return installed_; }
+  [[nodiscard]] static bool IsInstalledProcessWide() noexcept;
 
   static void SetSmcFaultHandler(SmcFaultHandler handler, void* user_data) noexcept;
+
+  // Registers optional custom MMIO callbacks associated with a Tier-1 A64CodeCache* (or nullptr
+  // fallback) so standalone A64Emitter unit tests using custom mmio_read32_fn / mmio_write32_fn
+  // also dispatch seamlessly through CPU-OPT-6 fastmem traps.
+  static void RegisterMmioCallbacks(const A64CodeCache* code_cache, void* backend,
+                                    FastmemMmioRead32Fn read_fn,
+                                    FastmemMmioWrite32Fn write_fn) noexcept;
+  static void UnregisterMmioCallbacks(const A64CodeCache* code_cache) noexcept;
+  static void RegisterReservationTable(ReservationTable* table) noexcept;
+
+  // Cooperatively siglongjmps to the active ExecuteGuarded recovery point when
+  // `termination_requested` or `unwinding_for_termination` is set on the current guest thread.
+  // Must only be called when no non-trivially-destructible C++ objects are live in the caller's
+  // frame!
+  static void CheckCooperativeTerminationUnwind() noexcept;
 
   // Returns the calling thread's active guest state, or nullptr if this thread has never entered
   // guest code. Async-signal-safe (POSIX pthread_getspecific, never a C++ thread_local / Darwin

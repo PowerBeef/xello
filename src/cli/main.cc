@@ -279,6 +279,8 @@ void PrintUsage() {
       << "  xello-cli run-ppc [--bench matrix|sha256|lockfree|all] [--threads 6]\n"
       << "             [--duration-ms 1500]\n"
       << "  xello-cli --benchmark-aot=<tier1|tier2> [--bench-batches 7000]\n"
+      << "  xello-cli --headless --verify-golden [--fixtures-dir <dir>] [--suite <name>]\n"
+      << "             [--json] [--gpu=null|metal4] [--report-json <path>]\n"
       << "  xello-cli --games-dir <dir> "
          "--stage=<vfs-xex|ppc-scan|kernel-boot|shader-sweep|frame-capture|audio-soak|"
          "gpu-accuracy|full-soak|playtest>\n"
@@ -290,6 +292,7 @@ void PrintUsage() {
          "[--playtest-ref-spec=<path.reference.toml>]\n"
       << "             [--playtest-out=<dir>] [--playtest-golden-dir=<dir>]\n"
       << "             [--playtest-max-ms=8000] [--playtest-gpu=metal4|null]\n"
+      << "             [--playtest-swap-checkpoints=45,95,145,220,300]\n"
       << "             [--playtest-ab-tier-a] [--playtest-capture-gputrace-on-error]\n"
       << "             [--smoke|--full] [--report-json <path>]\n"
       << "  xello-cli --system-update-dir <dir> "
@@ -6896,10 +6899,13 @@ int RunCli(int argc, char* argv[]) {
       cvars.Register<bool>("general", "enable_os_log", true, "Emit macOS Unified Logging");
   auto cvar_enable_signposts =
       cvars.Register<bool>("general", "enable_signposts", true, "Emit os_signpost intervals");
-  auto cvar_protect_zero =
-      cvars.Register<bool>("memory", "protect_zero", true, "Guard guest page 0x00000000");
-  auto cvar_scribble_heap = cvars.Register<bool>("memory", "scribble_heap", false,
-                                                 "Fill new guest allocations with 0xCD");
+  xello::memory::RegisterMemoryCVars();
+  const auto get_protect_zero = [&cvars]() -> bool {
+    return cvars.Get<bool>("memory.protect_zero").value_or(true);
+  };
+  const auto get_scribble_heap = [&cvars]() -> bool {
+    return cvars.Get<bool>("memory.scribble_heap").value_or(false);
+  };
   auto cvar_retail_key = cvars.Register<std::string>(
       "xex", "retail_key", "", "Optional 32-hex AES-128 XEX2 retail master key override");
   auto cvar_capture_frame = cvars.Register<std::int64_t>(
@@ -6943,14 +6949,21 @@ int RunCli(int argc, char* argv[]) {
   std::optional<fs::path> system_update_dir;
   std::optional<fs::path> title_path;
   std::optional<fs::path> playtest_script;
+  std::vector<std::uint32_t> playtest_swap_checkpoints;
   std::optional<fs::path> playtest_ref_spec;
   std::optional<fs::path> playtest_out;
   std::optional<fs::path> playtest_golden_dir;
   std::uint32_t playtest_max_ms = 8000U;
+  bool playtest_max_ms_explicit = false;
   std::string playtest_gpu_arg = "metal4";
   bool playtest_gpu_explicit = false;
   bool playtest_capture_gputrace_on_error = false;
   bool playtest_ab_tier_a = false;
+  bool headless_flag = false;
+  bool verify_golden = false;
+  std::optional<fs::path> fixtures_dir;
+  std::string verify_suite_name;
+  bool json_output = false;
   std::optional<fs::path> report_json;
   std::optional<fs::path> baseline_dir;
   std::string stage;
@@ -7074,6 +7087,31 @@ int RunCli(int argc, char* argv[]) {
       title_path = fs::path(val);
     } else if (take_value(i, arg, "--playtest-script", &val)) {
       playtest_script = fs::path(val);
+    } else if (take_value(i, arg, "--playtest-swap-checkpoints", &val)) {
+      playtest_swap_checkpoints.clear();
+      std::size_t pos = 0U;
+      while (pos <= val.size()) {
+        const std::size_t comma = val.find(',', pos);
+        const std::string_view token = (comma == std::string::npos)
+                                           ? std::string_view(val).substr(pos)
+                                           : std::string_view(val).substr(pos, comma - pos);
+        if (token.empty()) {
+          std::cerr << "Invalid --playtest-swap-checkpoints value: " << val << "\n";
+          return 1;
+        }
+        char* end_p = nullptr;
+        const std::string token_str(token);
+        const unsigned long cp = std::strtoul(token_str.c_str(), &end_p, 10);
+        if (end_p == token_str.c_str() || *end_p != '\0' || cp == 0UL || cp > 0xFFFFFFFFUL) {
+          std::cerr << "Invalid --playtest-swap-checkpoints entry '" << token_str << "'\n";
+          return 1;
+        }
+        playtest_swap_checkpoints.push_back(static_cast<std::uint32_t>(cp));
+        if (comma == std::string::npos) {
+          break;
+        }
+        pos = comma + 1U;
+      }
     } else if (take_value(i, arg, "--playtest-ref-spec", &val)) {
       playtest_ref_spec = fs::path(val);
     } else if (take_value(i, arg, "--playtest-out", &val)) {
@@ -7083,10 +7121,21 @@ int RunCli(int argc, char* argv[]) {
     } else if (take_value(i, arg, "--playtest-max-ms", &val)) {
       try {
         playtest_max_ms = static_cast<std::uint32_t>(std::stoul(val));
+        playtest_max_ms_explicit = true;
       } catch (...) {
         std::cerr << "Invalid --playtest-max-ms value: " << val << "\n";
         return 1;
       }
+    } else if (arg == "--headless") {
+      headless_flag = true;
+    } else if (arg == "--verify-golden") {
+      verify_golden = true;
+    } else if (take_value(i, arg, "--fixtures-dir", &val)) {
+      fixtures_dir = fs::path(val);
+    } else if (take_value(i, arg, "--suite", &val)) {
+      verify_suite_name = val;
+    } else if (arg == "--json") {
+      json_output = true;
     } else if (take_value(i, arg, "--playtest-gpu", &val)) {
       if (!IsValidGpuBackendArg(val)) {
         std::cerr << "Invalid --playtest-gpu backend '" << val << "' (supported: metal4, null)\n";
@@ -7179,8 +7228,8 @@ int RunCli(int argc, char* argv[]) {
     cfg.gpu_backend = ParseGpuBackend(gpu_backend_arg);
     cfg.audio_backend = ParseAudioBackend(audio_backend_arg);
     cfg.input_backend = ParseInputBackend(input_backend_arg);
-    cfg.memory_config.protect_zero = cvar_protect_zero.Get();
-    cfg.memory_config.scribble_heap = cvar_scribble_heap.Get();
+    cfg.memory_config.protect_zero = get_protect_zero();
+    cfg.memory_config.scribble_heap = get_scribble_heap();
     cfg.retail_key_hex = cvar_retail_key.Get();
     if (dlc_dir.has_value()) {
       cfg.dlc_dir = *dlc_dir;
@@ -7201,7 +7250,9 @@ int RunCli(int argc, char* argv[]) {
     return cfg;
   };
 
-  if (!EqualsIgnoreCaseAscii(stage, "playtest") && gpu_backend_explicit &&
+  (void)headless_flag;
+
+  if (!verify_golden && !EqualsIgnoreCaseAscii(stage, "playtest") && gpu_backend_explicit &&
       ParseGpuBackend(gpu_backend_arg) == xello::runtime::GpuBackendKind::kMetal4) {
     if (!VerifyLiveMetal4ForExplicitCliFlag("--gpu=metal4")) {
       xello::base::FlushLogs();
@@ -7212,10 +7263,21 @@ int RunCli(int argc, char* argv[]) {
 
   int exit_code = 0;
 
-  if (benchmark_aot_mode.has_value()) {
+  if (verify_golden) {
+    const bool want_metal4 =
+        (ParseGpuBackend(gpu_backend_arg) == xello::runtime::GpuBackendKind::kMetal4);
+    xello::cli::HwGoldenCliOptions hg_opts{};
+    hg_opts.fixtures_dir = std::move(fixtures_dir);
+    hg_opts.suite_name = std::move(verify_suite_name);
+    hg_opts.json_output = json_output;
+    hg_opts.try_live_metal4 = want_metal4;
+    hg_opts.require_live_metal4 = want_metal4 && gpu_backend_explicit;
+    hg_opts.report_json = std::move(report_json);
+    exit_code = xello::cli::RunVerifyGoldenStage(hg_opts);
+  } else if (benchmark_aot_mode.has_value()) {
     xello::memory::MemoryConfig mem_cfg{};
-    mem_cfg.protect_zero = cvar_protect_zero.Get();
-    mem_cfg.scribble_heap = cvar_scribble_heap.Get();
+    mem_cfg.protect_zero = get_protect_zero();
+    mem_cfg.scribble_heap = get_scribble_heap();
     exit_code = phase8_cli::RunBenchmarkAot(*benchmark_aot_mode, benchmark_aot_batches, mem_cfg);
   } else if (run_cmd) {
     if (!run_target_path.has_value()) {
@@ -7229,8 +7291,8 @@ int RunCli(int argc, char* argv[]) {
     }
   } else if (run_ppc_cmd) {
     xello::memory::MemoryConfig mem_cfg{};
-    mem_cfg.protect_zero = cvar_protect_zero.Get();
-    mem_cfg.scribble_heap = cvar_scribble_heap.Get();
+    mem_cfg.protect_zero = get_protect_zero();
+    mem_cfg.scribble_heap = get_scribble_heap();
     exit_code = RunPpcBenchmarks(bench_name, bench_threads, bench_duration_ms, mem_cfg);
   } else if (vfs_dump_path.has_value()) {
     exit_code = RunVfsDump(*vfs_dump_path);
@@ -7244,6 +7306,7 @@ int RunCli(int argc, char* argv[]) {
     pt_opts.games_dir = std::move(games_dir);
     pt_opts.system_update_dir = std::move(system_update_dir);
     pt_opts.script_path = std::move(playtest_script);
+    pt_opts.swap_checkpoints = std::move(playtest_swap_checkpoints);
     pt_opts.ref_spec_path = std::move(playtest_ref_spec);
     if (playtest_out.has_value()) {
       pt_opts.output_dir = std::move(*playtest_out);
@@ -7252,6 +7315,7 @@ int RunCli(int argc, char* argv[]) {
     pt_opts.golden_dir = std::move(playtest_golden_dir);
     pt_opts.report_json = std::move(report_json);
     pt_opts.max_ms = timeout_ms_opt.value_or(playtest_max_ms);
+    pt_opts.max_ms_explicit = timeout_ms_opt.has_value() || playtest_max_ms_explicit;
     pt_opts.full_mode = full_mode;
     pt_opts.capture_gputrace_on_error = playtest_capture_gputrace_on_error;
     pt_opts.ab_tier_a = playtest_ab_tier_a;
@@ -7279,8 +7343,8 @@ int RunCli(int argc, char* argv[]) {
       exit_code = 1;
     } else if (is_full_soak) {
       xello::memory::MemoryConfig mem_cfg{};
-      mem_cfg.protect_zero = cvar_protect_zero.Get();
-      mem_cfg.scribble_heap = cvar_scribble_heap.Get();
+      mem_cfg.protect_zero = get_protect_zero();
+      mem_cfg.scribble_heap = get_scribble_heap();
 
       xello::kernel::XexKeyRing key_ring;
       (void)key_ring.LoadFromDefaultLocations(cvar_retail_key.Get());
@@ -7294,8 +7358,8 @@ int RunCli(int argc, char* argv[]) {
       }
     } else if (is_gpu_accuracy) {
       xello::memory::MemoryConfig mem_cfg{};
-      mem_cfg.protect_zero = cvar_protect_zero.Get();
-      mem_cfg.scribble_heap = cvar_scribble_heap.Get();
+      mem_cfg.protect_zero = get_protect_zero();
+      mem_cfg.scribble_heap = get_scribble_heap();
 
       xello::kernel::XexKeyRing key_ring;
       (void)key_ring.LoadFromDefaultLocations(cvar_retail_key.Get());
@@ -7331,8 +7395,8 @@ int RunCli(int argc, char* argv[]) {
       }
     } else if (is_shader_sweep) {
       xello::memory::MemoryConfig mem_cfg{};
-      mem_cfg.protect_zero = cvar_protect_zero.Get();
-      mem_cfg.scribble_heap = cvar_scribble_heap.Get();
+      mem_cfg.protect_zero = get_protect_zero();
+      mem_cfg.scribble_heap = get_scribble_heap();
 
       xello::kernel::XexKeyRing key_ring;
       (void)key_ring.LoadFromDefaultLocations(cvar_retail_key.Get());
@@ -7362,8 +7426,8 @@ int RunCli(int argc, char* argv[]) {
       }
     } else {
       xello::memory::MemoryConfig mem_cfg{};
-      mem_cfg.protect_zero = cvar_protect_zero.Get();
-      mem_cfg.scribble_heap = cvar_scribble_heap.Get();
+      mem_cfg.protect_zero = get_protect_zero();
+      mem_cfg.scribble_heap = get_scribble_heap();
 
       xello::kernel::XexKeyRing key_ring;
       (void)key_ring.LoadFromDefaultLocations(cvar_retail_key.Get());

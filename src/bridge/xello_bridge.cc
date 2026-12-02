@@ -4,6 +4,7 @@
 #include "xello/bridge/xello_bridge.h"
 
 #include "xello/apu/audio_system.h"
+#include "xello/apu/auhal_audio_system.h"
 #include "xello/base/clock.h"
 #include "xello/base/cvar.h"
 #include "xello/base/host_telemetry.h"
@@ -12,6 +13,7 @@
 #include "xello/cpu/a64/a64_backend.h"
 #include "xello/cpu/aot/aot_cache_manager.h"
 #include "xello/cpu/aot/aot_format.h"
+#include "xello/cpu/hir/hir_pass.h"
 #include "xello/gpu/common/graphics_system.h"
 #include "xello/gpu/metal4/display_link.h"
 #include "xello/gpu/metal4/edram_rov.h"
@@ -288,8 +290,11 @@ struct XelloEngine {
   std::uint64_t pre_launch_compiled_functions = 0U;
 
   bool audio_muted = false;
+  bool audio_muted_is_runtime_override = false;
   bool audio_force_stereo = false;
+  bool audio_force_stereo_is_runtime_override = false;
   xello::gpu::metal4::UpscalerMode upscaler_mode = xello::gpu::metal4::UpscalerMode::kSpatial;
+  bool upscaler_mode_is_runtime_override = false;
   xello::gpu::metal4::EdramModeOverride edram_mode = xello::gpu::metal4::EdramModeOverride::kAuto;
   bool edram_mode_is_runtime_override = false;
   xello::gpu::metal4::ReadbackMode readback_mode = xello::gpu::metal4::ReadbackMode::kAuto;
@@ -297,12 +302,19 @@ struct XelloEngine {
   bool license_mask_is_runtime_override = false;
   std::uint32_t license_mask = xello::kernel::xam::default_offline_license_mask;
   bool frame_interpolation_enabled = false;
+  bool frame_interpolation_is_runtime_override = false;
   bool hdr_edr_enabled = true;
+  bool hdr_edr_is_runtime_override = false;
   std::uint32_t target_fps = 120U;
+  bool target_fps_is_runtime_override = false;
   std::uint32_t resolution_scale = 1U;
+  bool resolution_scale_is_runtime_override = false;
   bool rumble_enabled = true;
+  bool rumble_is_runtime_override = false;
   bool aot_cache_enabled = true;
+  bool aot_cache_is_runtime_override = false;
   bool shader_cache_enabled = true;
+  bool shader_cache_is_runtime_override = false;
   std::filesystem::path pending_gpu_trace_path;
 };
 
@@ -330,9 +342,18 @@ std::atomic<std::uint64_t> g_profile_write_seq{0U};
                                                         : xello::base::CVarSource::kGlobalToml;
 }
 
+[[nodiscard]] bool IsEngineSessionActive(const XelloEngine* engine) noexcept {
+  if (engine == nullptr) {
+    return false;
+  }
+  const XelloSessionState st = engine->session_state.load(std::memory_order_acquire);
+  return st == XELLO_SESSION_LOADING || st == XELLO_SESSION_RUNNING || st == XELLO_SESSION_PAUSED;
+}
+
 template <typename T>
 [[nodiscard]] bool SetBridgeCVar(std::string_view section, std::string_view name, T default_value,
-                                 T value, xello::base::CVarSource source) {
+                                 T value, xello::base::CVarSource source,
+                                 bool preserve_active_profile = false) {
   auto& reg = xello::base::CVarRegistry::Instance();
   auto cvar = reg.Register<T>(section, name, std::move(default_value));
   const xello::base::CVarSource cur_src = cvar.Source();
@@ -341,10 +362,32 @@ template <typename T>
       (cur_src == xello::base::CVarSource::kEnv || cur_src == xello::base::CVarSource::kCli)) {
     return false;
   }
+  // Never clobber an active per-title profile (kProfileToml) with global preferences (kGlobalToml).
+  if (preserve_active_profile && source == xello::base::CVarSource::kGlobalToml &&
+      cur_src == xello::base::CVarSource::kProfileToml) {
+    return true;
+  }
   if (static_cast<std::uint8_t>(source) < static_cast<std::uint8_t>(cur_src)) {
     cvar.ResetToDefault();
   }
   return cvar.Set(std::move(value), source);
+}
+
+[[nodiscard]] XelloCVarSource ToBridgeCVarSource(uint8_t is_runtime_override) noexcept {
+  return (is_runtime_override != 0U) ? XELLO_CVAR_SOURCE_RUNTIME_OVERRIDE
+                                     : XELLO_CVAR_SOURCE_GLOBAL_CONFIG;
+}
+
+template <typename EmuT>
+void ForwardResolutionScale(EmuT* emu, std::uint32_t scale) noexcept {
+  if (emu == nullptr) {
+    return;
+  }
+  if constexpr (requires { emu->SetResolutionScale(scale); }) {
+    emu->SetResolutionScale(scale);
+  } else if (xello::gpu::IGraphicsSystem* gfx = emu->graphics_system(); gfx != nullptr) {
+    gfx->SetResolutionScale(scale);
+  }
 }
 
 void RegisterResolutionScaleCVar() {
@@ -353,6 +396,50 @@ void RegisterResolutionScaleCVar() {
     (void)reg.Register<std::int64_t>("gpu", "resolution_scale", 1,
                                      "Internal resolution multiplier (1 = 720p, 2 = 1440p, "
                                      "3 = 2160p)");
+  }
+}
+
+void EnsureBridgeAndCoreCVarsRegistered() {
+  auto& reg = xello::base::CVarRegistry::Instance();
+  xello::memory::RegisterMemoryCVars();
+  xello::cpu::hir::RegisterHirCVars();
+  xello::cpu::aot::RegisterAotCVars();
+  xello::gpu::metal4::RegisterEdramModeCVar();
+  xello::gpu::metal4::RegisterReadbackModeCVar();
+  xello::gpu::metal4::RegisterHalfPixelOffsetCVar();
+  xello::gpu::metal4::RegisterMetalFxCVars();
+  xello::gpu::metal4::RegisterShaderCacheCVars();
+  RegisterResolutionScaleCVar();
+  (void)xello::apu::RegisterApuCVars();
+  xello::hid::EnsureHidCVarsRegistered();
+  (void)xello::kernel::xam::QueryLicenseMaskCVar();
+
+  if (!reg.Find("gpu.clear_memory_page_state").has_value()) {
+    (void)reg.Register<bool>(
+        "gpu", "clear_memory_page_state", false,
+        "Force texture re-untile whenever guest 4 KiB pages are dirtied (bypass CRC32 skip)");
+  }
+  if (!reg.Find("gpu.capture_frame").has_value()) {
+    (void)reg.Register<std::int64_t>("gpu", "capture_frame", -1,
+                                     "Optional frame index to capture into a .gputrace document");
+  }
+  if (!reg.Find("gpu.capture_output").has_value()) {
+    (void)reg.Register<std::string>("gpu", "capture_output", std::string{},
+                                    "Optional output path for .gputrace frame capture");
+  }
+  if (!reg.Find("general.log_level").has_value()) {
+    (void)reg.Register<std::string>("general", "log_level", std::string("info"),
+                                    "Log verbosity level");
+  }
+  if (!reg.Find("general.enable_os_log").has_value()) {
+    (void)reg.Register<bool>("general", "enable_os_log", true, "Emit macOS Unified Logging");
+  }
+  if (!reg.Find("general.enable_signposts").has_value()) {
+    (void)reg.Register<bool>("general", "enable_signposts", true, "Emit os_signpost intervals");
+  }
+  if (!reg.Find("xex.retail_key").has_value()) {
+    (void)reg.Register<std::string>("xex", "retail_key", std::string{},
+                                    "Optional 32-hex AES-128 XEX2 retail master key override");
   }
 }
 
@@ -630,8 +717,27 @@ struct MainQueueAttachTask {
   std::shared_ptr<LayerGate> gate;
   void* retained_layer = nullptr;
   bool hdr_edr = true;
+  bool hdr_edr_is_runtime_override = false;
   std::uint32_t target_fps = 120U;
+  bool target_fps_is_runtime_override = false;
 };
+
+void ApplyEffectiveLayerPresentationSettings(xello::runtime::Emulator* emu, bool engine_hdr_edr,
+                                             bool hdr_is_runtime_override,
+                                             std::uint32_t engine_target_fps,
+                                             bool fps_is_runtime_override) {
+  if (emu == nullptr || !emu->IsInitialized()) {
+    return;
+  }
+  const xello::gpu::metal4::MetalFxCVarSettings fx_cvars =
+      xello::gpu::metal4::GetMetalFxCVarSettings();
+  const bool effective_hdr = hdr_is_runtime_override ? engine_hdr_edr : fx_cvars.hdr_edr;
+  const std::uint32_t cvar_fps =
+      (fx_cvars.target_fps <= 0) ? 0U : static_cast<std::uint32_t>(fx_cvars.target_fps);
+  const std::uint32_t effective_fps = fps_is_runtime_override ? engine_target_fps : cvar_fps;
+  emu->SetHdrEdrEnabled(effective_hdr);
+  emu->SetTargetFps(effective_fps);
+}
 
 void ExecuteMainQueueAttachTask(void* raw_ctx) {
   std::unique_ptr<MainQueueAttachTask> task(static_cast<MainQueueAttachTask*>(raw_ctx));
@@ -657,8 +763,9 @@ void ExecuteMainQueueAttachTask(void* raw_ctx) {
     return;
   }
   if (auto emu = task->weak_emu.lock(); emu != nullptr && emu->IsInitialized()) {
-    emu->SetHdrEdrEnabled(task->hdr_edr);
-    emu->SetTargetFps(task->target_fps);
+    ApplyEffectiveLayerPresentationSettings(emu.get(), task->hdr_edr,
+                                            task->hdr_edr_is_runtime_override, task->target_fps,
+                                            task->target_fps_is_runtime_override);
     (void)emu->AttachPresentationLayer(task->retained_layer);
   }
 }
@@ -973,13 +1080,25 @@ void SyncGlobalCVarsBeforeTitleLaunch(const XelloEngine* engine) {
   std::uint32_t license_mask = xello::kernel::xam::default_offline_license_mask;
   bool license_rt = false;
   xello::gpu::metal4::UpscalerMode upscaler = xello::gpu::metal4::UpscalerMode::kSpatial;
+  bool upscaler_rt = false;
   bool frame_interp = false;
+  bool frame_interp_rt = false;
   bool hdr_edr = true;
+  bool hdr_edr_rt = false;
   std::uint32_t target_fps = 120U;
+  bool target_fps_rt = false;
   std::uint32_t res_scale = 1U;
+  bool res_scale_rt = false;
+  bool audio_muted = false;
+  bool audio_muted_rt = false;
+  bool audio_force_stereo = false;
+  bool audio_force_stereo_rt = false;
   bool rumble = true;
+  bool rumble_rt = false;
   bool aot_enabled = true;
+  bool aot_rt = false;
   bool shader_cache = true;
+  bool shader_cache_rt = false;
   {
     std::scoped_lock lock(engine->meta_mutex);
     edram = engine->edram_mode;
@@ -989,56 +1108,59 @@ void SyncGlobalCVarsBeforeTitleLaunch(const XelloEngine* engine) {
     license_mask = engine->license_mask;
     license_rt = engine->license_mask_is_runtime_override;
     upscaler = engine->upscaler_mode;
+    upscaler_rt = engine->upscaler_mode_is_runtime_override;
     frame_interp = engine->frame_interpolation_enabled;
+    frame_interp_rt = engine->frame_interpolation_is_runtime_override;
     hdr_edr = engine->hdr_edr_enabled;
+    hdr_edr_rt = engine->hdr_edr_is_runtime_override;
     target_fps = engine->target_fps;
+    target_fps_rt = engine->target_fps_is_runtime_override;
     res_scale = engine->resolution_scale;
+    res_scale_rt = engine->resolution_scale_is_runtime_override;
+    audio_muted = engine->audio_muted;
+    audio_muted_rt = engine->audio_muted_is_runtime_override;
+    audio_force_stereo = engine->audio_force_stereo;
+    audio_force_stereo_rt = engine->audio_force_stereo_is_runtime_override;
     rumble = engine->rumble_enabled;
+    rumble_rt = engine->rumble_is_runtime_override;
     aot_enabled = engine->aot_cache_enabled;
+    aot_rt = engine->aot_cache_is_runtime_override;
     shader_cache = engine->shader_cache_enabled;
+    shader_cache_rt = engine->shader_cache_is_runtime_override;
   }
 
-  xello::gpu::metal4::RegisterEdramModeCVar();
-  xello::gpu::metal4::RegisterReadbackModeCVar();
-  xello::gpu::metal4::RegisterMetalFxCVars();
-  xello::gpu::metal4::RegisterShaderCacheCVars();
-  xello::cpu::aot::RegisterAotCVars();
-  xello::hid::EnsureHidCVarsRegistered();
-  RegisterResolutionScaleCVar();
-  (void)xello::kernel::xam::QueryLicenseMaskCVar();
+  EnsureBridgeAndCoreCVarsRegistered();
 
-  const auto edram_src =
-      edram_rt ? xello::base::CVarSource::kRuntimeOverride : xello::base::CVarSource::kGlobalToml;
-  const auto readback_src = readback_rt ? xello::base::CVarSource::kRuntimeOverride
-                                        : xello::base::CVarSource::kGlobalToml;
-  const auto license_src =
-      license_rt ? xello::base::CVarSource::kRuntimeOverride : xello::base::CVarSource::kGlobalToml;
+  const auto src_for = [](bool is_rt) noexcept -> xello::base::CVarSource {
+    return is_rt ? xello::base::CVarSource::kRuntimeOverride : xello::base::CVarSource::kGlobalToml;
+  };
 
   (void)SetBridgeCVar<std::string>("gpu", "edram_mode", "auto",
                                    std::string(xello::gpu::metal4::EdramModeOverrideName(edram)),
-                                   edram_src);
+                                   src_for(edram_rt));
   (void)SetBridgeCVar<std::string>("gpu", "readback_mode", "auto",
                                    std::string(xello::gpu::metal4::ReadbackModeName(readback)),
-                                   readback_src);
+                                   src_for(readback_rt));
   (void)SetBridgeCVar<std::int64_t>(
       "xam", "license_mask", -1, static_cast<std::int64_t>(static_cast<std::int32_t>(license_mask)),
-      license_src);
+      src_for(license_rt));
   (void)SetBridgeCVar<std::string>("gpu", "upscaler", "spatial",
                                    std::string(xello::gpu::metal4::UpscalerModeName(upscaler)),
-                                   xello::base::CVarSource::kGlobalToml);
+                                   src_for(upscaler_rt));
   (void)SetBridgeCVar<bool>("gpu", "frame_interpolation", false, frame_interp,
-                            xello::base::CVarSource::kGlobalToml);
-  (void)SetBridgeCVar<bool>("gpu", "hdr_edr", true, hdr_edr, xello::base::CVarSource::kGlobalToml);
+                            src_for(frame_interp_rt));
+  (void)SetBridgeCVar<bool>("gpu", "hdr_edr", true, hdr_edr, src_for(hdr_edr_rt));
   (void)SetBridgeCVar<std::int64_t>("gpu", "target_fps", 120, static_cast<std::int64_t>(target_fps),
-                                    xello::base::CVarSource::kGlobalToml);
+                                    src_for(target_fps_rt));
   (void)SetBridgeCVar<std::int64_t>("gpu", "resolution_scale", 1,
-                                    static_cast<std::int64_t>(res_scale),
-                                    xello::base::CVarSource::kGlobalToml);
-  (void)SetBridgeCVar<bool>("hid", "rumble", true, rumble, xello::base::CVarSource::kGlobalToml);
-  (void)SetBridgeCVar<bool>("cpu", "aot_enabled", true, aot_enabled,
-                            xello::base::CVarSource::kGlobalToml);
+                                    static_cast<std::int64_t>(res_scale), src_for(res_scale_rt));
+  (void)SetBridgeCVar<bool>("apu", "mute", false, audio_muted, src_for(audio_muted_rt));
+  (void)SetBridgeCVar<bool>("apu", "force_stereo", false, audio_force_stereo,
+                            src_for(audio_force_stereo_rt));
+  (void)SetBridgeCVar<bool>("hid", "rumble", true, rumble, src_for(rumble_rt));
+  (void)SetBridgeCVar<bool>("cpu", "aot_enabled", true, aot_enabled, src_for(aot_rt));
   (void)SetBridgeCVar<bool>("gpu", "shader_cache_enabled", true, shader_cache,
-                            xello::base::CVarSource::kGlobalToml);
+                            src_for(shader_cache_rt));
 }
 
 // Applies non-AppKit / non-CoreAnimation preferences onto a freshly initialized Emulator BEFORE it
@@ -1048,43 +1170,71 @@ void ApplyNonLayerPreferencesToEmulator(const XelloEngine* engine, xello::runtim
     return;
   }
   xello::gpu::metal4::UpscalerMode upscaler = xello::gpu::metal4::UpscalerMode::kSpatial;
+  bool upscaler_rt = false;
   xello::gpu::metal4::ReadbackMode readback = xello::gpu::metal4::ReadbackMode::kAuto;
   bool readback_rt = false;
   bool license_rt = false;
   std::uint32_t license_mask = xello::kernel::xam::default_offline_license_mask;
   bool frame_interp = false;
+  bool frame_interp_rt = false;
   std::uint32_t target_fps = 120U;
+  bool target_fps_rt = false;
   std::uint32_t res_scale = 1U;
+  bool res_scale_rt = false;
   bool muted = false;
+  bool muted_rt = false;
   bool force_stereo = false;
+  bool force_stereo_rt = false;
   bool rumble = true;
+  bool rumble_rt = false;
   fs::path trace_path;
   {
     std::scoped_lock lock(engine->meta_mutex);
     upscaler = engine->upscaler_mode;
+    upscaler_rt = engine->upscaler_mode_is_runtime_override;
     readback = engine->readback_mode;
     readback_rt = engine->readback_mode_is_runtime_override;
     license_rt = engine->license_mask_is_runtime_override;
     license_mask = engine->license_mask;
     frame_interp = engine->frame_interpolation_enabled;
+    frame_interp_rt = engine->frame_interpolation_is_runtime_override;
     target_fps = engine->target_fps;
+    target_fps_rt = engine->target_fps_is_runtime_override;
     res_scale = engine->resolution_scale;
+    res_scale_rt = engine->resolution_scale_is_runtime_override;
     muted = engine->audio_muted;
+    muted_rt = engine->audio_muted_is_runtime_override;
     force_stereo = engine->audio_force_stereo;
+    force_stereo_rt = engine->audio_force_stereo_is_runtime_override;
     rumble = engine->rumble_enabled;
+    rumble_rt = engine->rumble_is_runtime_override;
     trace_path = engine->pending_gpu_trace_path;
   }
 
-  emu->SetUpscalerMode(upscaler);
-  emu->SetFrameInterpolationEnabled(frame_interp);
+  const auto& cvars = xello::base::CVarRegistry::Instance();
+  const xello::gpu::metal4::MetalFxCVarSettings fx_cvars =
+      xello::gpu::metal4::GetMetalFxCVarSettings();
+  const xello::gpu::metal4::UpscalerMode eff_upscaler =
+      upscaler_rt ? upscaler : xello::gpu::metal4::ParseUpscalerMode(fx_cvars.upscaler);
+  const bool eff_frame_interp = frame_interp_rt ? frame_interp : fx_cvars.frame_interpolation;
+  const std::uint32_t eff_target_fps =
+      target_fps_rt
+          ? target_fps
+          : ((fx_cvars.target_fps <= 0) ? 0U : static_cast<std::uint32_t>(fx_cvars.target_fps));
+  const std::uint32_t eff_res_scale = res_scale_rt ? res_scale : QueryResolutionScaleCVar();
+  const bool eff_muted = muted_rt ? muted : cvars.Get<bool>("apu.mute").value_or(muted);
+  const bool eff_stereo =
+      force_stereo_rt ? force_stereo : cvars.Get<bool>("apu.force_stereo").value_or(force_stereo);
+  const bool eff_rumble = rumble_rt ? rumble : cvars.Get<bool>("hid.rumble").value_or(rumble);
+
+  emu->SetUpscalerMode(eff_upscaler);
+  emu->SetFrameInterpolationEnabled(eff_frame_interp);
   // Safe off-main because emu has no CAMetalLayer attached yet.
-  emu->SetTargetFps(target_fps);
+  emu->SetTargetFps(eff_target_fps);
+  ForwardResolutionScale(emu, eff_res_scale);
 
   if (auto* m4 = dynamic_cast<xello::gpu::metal4::Metal4GraphicsSystem*>(emu->graphics_system());
       m4 != nullptr) {
-    if (res_scale > 1U) {
-      (void)m4->ResizeRenderTarget(k_base_rt_width * res_scale, k_base_rt_height * res_scale);
-    }
     if (readback_rt) {
       m4->SetReadbackMode(readback);
     }
@@ -1103,11 +1253,11 @@ void ApplyNonLayerPreferencesToEmulator(const XelloEngine* engine, xello::runtim
   }
 
   if (xello::apu::IAudioSystem* apu = emu->audio_system(); apu != nullptr) {
-    apu->SetMuted(muted);
-    apu->SetForceStereo(force_stereo);
+    apu->SetMuted(eff_muted);
+    apu->SetForceStereo(eff_stereo);
   }
   if (auto* mac_input = GetMacInputSystem(emu); mac_input != nullptr) {
-    mac_input->SetRumbleEnabled(rumble);
+    mac_input->SetRumbleEnabled(eff_rumble);
   }
   InstallGuideCallbackOnEmulator(emu, engine->callbacks);
   InstallFramePresentCallbackOnEmulator(emu, engine->frame_timing);
@@ -1127,16 +1277,20 @@ void ScheduleMainThreadLayerAttachIfPresent(XelloEngine* engine,
     return;
   }
   bool hdr_edr = true;
+  bool hdr_edr_rt = false;
   std::uint32_t target_fps = 120U;
+  bool target_fps_rt = false;
   {
     std::scoped_lock lock(engine->meta_mutex);
     hdr_edr = engine->hdr_edr_enabled;
+    hdr_edr_rt = engine->hdr_edr_is_runtime_override;
     target_fps = engine->target_fps;
+    target_fps_rt = engine->target_fps_is_runtime_override;
   }
 
   if (IsOnMainThread()) {
-    emu->SetHdrEdrEnabled(hdr_edr);
-    emu->SetTargetFps(target_fps);
+    ApplyEffectiveLayerPresentationSettings(emu.get(), hdr_edr, hdr_edr_rt, target_fps,
+                                            target_fps_rt);
     (void)emu->AttachPresentationLayer(retained_copy);
     ::CFRelease(static_cast<CFTypeRef>(retained_copy));
     return;
@@ -1147,7 +1301,9 @@ void ScheduleMainThreadLayerAttachIfPresent(XelloEngine* engine,
       .gate = engine->layer_gate,
       .retained_layer = retained_copy,
       .hdr_edr = hdr_edr,
+      .hdr_edr_is_runtime_override = hdr_edr_rt,
       .target_fps = target_fps,
+      .target_fps_is_runtime_override = target_fps_rt,
   };
   if (task == nullptr) {
     ::CFRelease(static_cast<CFTypeRef>(retained_copy));
@@ -1509,7 +1665,8 @@ void RunTitleSession(XelloEngine* engine) {
   cfg.patches_dir = std::move(patches_dir);
   cfg.enable_vblank_thread = true;
   cfg.enable_audio_pump = true;
-  cfg.enable_aot_cache = enable_aot_cache;
+  cfg.enable_aot_cache =
+      xello::base::CVarRegistry::Instance().Get<bool>("cpu.aot_enabled").value_or(enable_aot_cache);
 
   if (!next_emu->Initialize(cfg)) {
     {
@@ -1785,14 +1942,7 @@ int32_t xello_query_host_telemetry(XelloHostTelemetry* out_telemetry) {
 }
 
 XelloEngine* xello_engine_create(void) {
-  xello::gpu::metal4::RegisterEdramModeCVar();
-  xello::gpu::metal4::RegisterReadbackModeCVar();
-  xello::gpu::metal4::RegisterMetalFxCVars();
-  xello::gpu::metal4::RegisterShaderCacheCVars();
-  xello::cpu::aot::RegisterAotCVars();
-  xello::hid::EnsureHidCVarsRegistered();
-  RegisterResolutionScaleCVar();
-  (void)xello::kernel::xam::QueryLicenseMaskCVar();
+  EnsureBridgeAndCoreCVarsRegistered();
 
   // BUG-16: Keep xello_engine_create() instant (<1 ms on @MainActor) with zero 512 MiB UMA,
   // Metal 4.1, or AUHAL allocation until a title session launches on the background worker thread.
@@ -1949,14 +2099,23 @@ int32_t xello_engine_get_controller_info(const XelloEngine* engine, uint32_t use
   return 0;
 }
 
-int32_t xello_engine_set_audio_muted(XelloEngine* engine, uint8_t muted) {
+int32_t xello_engine_set_audio_muted_with_source(XelloEngine* engine, uint8_t muted,
+                                                 XelloCVarSource source) {
   if (engine == nullptr) {
     return -1;
   }
   const bool want_muted = (muted != 0U);
+  const xello::base::CVarSource cpp_src = ToCppCVarSource(source);
+  const bool is_rt = (cpp_src == xello::base::CVarSource::kRuntimeOverride);
+  (void)xello::apu::RegisterApuCVars();
+  if (!SetBridgeCVar<bool>("apu", "mute", false, want_muted, cpp_src,
+                           IsEngineSessionActive(engine))) {
+    return -1;
+  }
   {
     std::scoped_lock meta_lock(engine->meta_mutex);
     engine->audio_muted = want_muted;
+    engine->audio_muted_is_runtime_override = is_rt;
   }
   if (const auto emu = AcquireEmulator(engine); emu != nullptr) {
     if (xello::apu::IAudioSystem* apu = emu->audio_system(); apu != nullptr) {
@@ -1965,27 +2124,64 @@ int32_t xello_engine_set_audio_muted(XelloEngine* engine, uint8_t muted) {
         std::scoped_lock pause_lock(engine->pause_mutex);
         paused = engine->is_paused;
       }
-      apu->SetMuted(want_muted || paused);
+      const bool eff_muted =
+          is_rt ? want_muted
+                : xello::base::CVarRegistry::Instance().Get<bool>("apu.mute").value_or(want_muted);
+      apu->SetMuted(eff_muted || paused);
     }
   }
   return 0;
 }
 
-int32_t xello_engine_set_audio_force_stereo(XelloEngine* engine, uint8_t force_stereo) {
+int32_t xello_engine_set_audio_muted_ex(XelloEngine* engine, uint8_t muted,
+                                        uint8_t is_runtime_override) {
+  return xello_engine_set_audio_muted_with_source(engine, muted,
+                                                  ToBridgeCVarSource(is_runtime_override));
+}
+
+int32_t xello_engine_set_audio_muted(XelloEngine* engine, uint8_t muted) {
+  return xello_engine_set_audio_muted_with_source(engine, muted, XELLO_CVAR_SOURCE_GLOBAL_CONFIG);
+}
+
+int32_t xello_engine_set_audio_force_stereo_with_source(XelloEngine* engine, uint8_t force_stereo,
+                                                        XelloCVarSource source) {
   if (engine == nullptr) {
     return -1;
   }
   const bool want_stereo = (force_stereo != 0U);
+  const xello::base::CVarSource cpp_src = ToCppCVarSource(source);
+  const bool is_rt = (cpp_src == xello::base::CVarSource::kRuntimeOverride);
+  (void)xello::apu::RegisterApuCVars();
+  if (!SetBridgeCVar<bool>("apu", "force_stereo", false, want_stereo, cpp_src,
+                           IsEngineSessionActive(engine))) {
+    return -1;
+  }
   {
     std::scoped_lock meta_lock(engine->meta_mutex);
     engine->audio_force_stereo = want_stereo;
+    engine->audio_force_stereo_is_runtime_override = is_rt;
   }
   if (const auto emu = AcquireEmulator(engine); emu != nullptr) {
     if (xello::apu::IAudioSystem* apu = emu->audio_system(); apu != nullptr) {
-      apu->SetForceStereo(want_stereo);
+      const bool eff_stereo = is_rt ? want_stereo
+                                    : xello::base::CVarRegistry::Instance()
+                                          .Get<bool>("apu.force_stereo")
+                                          .value_or(want_stereo);
+      apu->SetForceStereo(eff_stereo);
     }
   }
   return 0;
+}
+
+int32_t xello_engine_set_audio_force_stereo_ex(XelloEngine* engine, uint8_t force_stereo,
+                                               uint8_t is_runtime_override) {
+  return xello_engine_set_audio_force_stereo_with_source(engine, force_stereo,
+                                                         ToBridgeCVarSource(is_runtime_override));
+}
+
+int32_t xello_engine_set_audio_force_stereo(XelloEngine* engine, uint8_t force_stereo) {
+  return xello_engine_set_audio_force_stereo_with_source(engine, force_stereo,
+                                                         XELLO_CVAR_SOURCE_GLOBAL_CONFIG);
 }
 
 XelloGuideButtonAction xello_engine_query_guide_button_action(const XelloEngine* engine) {
@@ -2165,7 +2361,8 @@ int32_t xello_engine_get_performance_telemetry(const XelloEngine* engine,
   return 0;
 }
 
-int32_t xello_engine_set_upscaler_mode(XelloEngine* engine, XelloUpscalerMode mode) {
+int32_t xello_engine_set_upscaler_mode_with_source(XelloEngine* engine, XelloUpscalerMode mode,
+                                                   XelloCVarSource source) {
   if (engine == nullptr) {
     return -1;
   }
@@ -2183,112 +2380,201 @@ int32_t xello_engine_set_upscaler_mode(XelloEngine* engine, XelloUpscalerMode mo
     default:
       return -1;
   }
+  const xello::base::CVarSource cpp_src = ToCppCVarSource(source);
+  const bool is_rt = (cpp_src == xello::base::CVarSource::kRuntimeOverride);
+  xello::gpu::metal4::RegisterMetalFxCVars();
+  if (!SetBridgeCVar<std::string>("gpu", "upscaler", "spatial",
+                                  std::string(xello::gpu::metal4::UpscalerModeName(cpp_mode)),
+                                  cpp_src, IsEngineSessionActive(engine))) {
+    return -1;
+  }
   {
     std::scoped_lock meta_lock(engine->meta_mutex);
     engine->upscaler_mode = cpp_mode;
+    engine->upscaler_mode_is_runtime_override = is_rt;
   }
-  xello::gpu::metal4::RegisterMetalFxCVars();
-  (void)SetBridgeCVar<std::string>("gpu", "upscaler", "spatial",
-                                   std::string(xello::gpu::metal4::UpscalerModeName(cpp_mode)),
-                                   xello::base::CVarSource::kGlobalToml);
   if (const auto emu = AcquireEmulator(engine); emu != nullptr) {
-    emu->SetUpscalerMode(cpp_mode);
+    const xello::gpu::metal4::UpscalerMode eff_mode =
+        is_rt ? cpp_mode
+              : xello::gpu::metal4::ParseUpscalerMode(
+                    xello::gpu::metal4::GetMetalFxCVarSettings().upscaler);
+    emu->SetUpscalerMode(eff_mode);
   }
   return 0;
 }
 
-int32_t xello_engine_set_frame_interpolation(XelloEngine* engine, uint8_t enabled) {
+int32_t xello_engine_set_upscaler_mode_ex(XelloEngine* engine, XelloUpscalerMode mode,
+                                          uint8_t is_runtime_override) {
+  return xello_engine_set_upscaler_mode_with_source(engine, mode,
+                                                    ToBridgeCVarSource(is_runtime_override));
+}
+
+int32_t xello_engine_set_upscaler_mode(XelloEngine* engine, XelloUpscalerMode mode) {
+  return xello_engine_set_upscaler_mode_with_source(engine, mode, XELLO_CVAR_SOURCE_GLOBAL_CONFIG);
+}
+
+int32_t xello_engine_set_frame_interpolation_with_source(XelloEngine* engine, uint8_t enabled,
+                                                         XelloCVarSource source) {
   if (engine == nullptr) {
     return -1;
   }
   const bool flag = (enabled != 0U);
+  const xello::base::CVarSource cpp_src = ToCppCVarSource(source);
+  const bool is_rt = (cpp_src == xello::base::CVarSource::kRuntimeOverride);
+  xello::gpu::metal4::RegisterMetalFxCVars();
+  if (!SetBridgeCVar<bool>("gpu", "frame_interpolation", false, flag, cpp_src,
+                           IsEngineSessionActive(engine))) {
+    return -1;
+  }
   {
     std::scoped_lock meta_lock(engine->meta_mutex);
     engine->frame_interpolation_enabled = flag;
+    engine->frame_interpolation_is_runtime_override = is_rt;
   }
-  xello::gpu::metal4::RegisterMetalFxCVars();
-  (void)SetBridgeCVar<bool>("gpu", "frame_interpolation", false, flag,
-                            xello::base::CVarSource::kGlobalToml);
   if (const auto emu = AcquireEmulator(engine); emu != nullptr) {
-    emu->SetFrameInterpolationEnabled(flag);
+    const bool eff_flag =
+        is_rt ? flag : xello::gpu::metal4::GetMetalFxCVarSettings().frame_interpolation;
+    emu->SetFrameInterpolationEnabled(eff_flag);
   }
   return 0;
 }
 
-int32_t xello_engine_set_hdr_edr(XelloEngine* engine, uint8_t enabled) {
+int32_t xello_engine_set_frame_interpolation_ex(XelloEngine* engine, uint8_t enabled,
+                                                uint8_t is_runtime_override) {
+  return xello_engine_set_frame_interpolation_with_source(engine, enabled,
+                                                          ToBridgeCVarSource(is_runtime_override));
+}
+
+int32_t xello_engine_set_frame_interpolation(XelloEngine* engine, uint8_t enabled) {
+  return xello_engine_set_frame_interpolation_with_source(engine, enabled,
+                                                          XELLO_CVAR_SOURCE_GLOBAL_CONFIG);
+}
+
+int32_t xello_engine_set_hdr_edr_with_source(XelloEngine* engine, uint8_t enabled,
+                                             XelloCVarSource source) {
   if (engine == nullptr) {
     return -1;
   }
   const bool flag = (enabled != 0U);
+  const xello::base::CVarSource cpp_src = ToCppCVarSource(source);
+  const bool is_rt = (cpp_src == xello::base::CVarSource::kRuntimeOverride);
+  xello::gpu::metal4::RegisterMetalFxCVars();
+  if (!SetBridgeCVar<bool>("gpu", "hdr_edr", true, flag, cpp_src, IsEngineSessionActive(engine))) {
+    return -1;
+  }
   {
     std::scoped_lock meta_lock(engine->meta_mutex);
     engine->hdr_edr_enabled = flag;
+    engine->hdr_edr_is_runtime_override = is_rt;
   }
-  xello::gpu::metal4::RegisterMetalFxCVars();
-  (void)SetBridgeCVar<bool>("gpu", "hdr_edr", true, flag, xello::base::CVarSource::kGlobalToml);
 
   const auto emu = AcquireEmulator(engine);
   if (emu == nullptr) {
     return 0;
   }
+  const bool eff_flag = is_rt ? flag : xello::gpu::metal4::GetMetalFxCVarSettings().hdr_edr;
   // CRIT-3: Never mutate CAMetalLayer / query NSScreen off the main thread when a layer is live.
   if (emu->HasAttachedPresentationLayer() && !IsOnMainThread()) {
-    auto* task = new (std::nothrow) MainQueueHdrTask{.weak_emu = emu, .enabled = flag};
+    auto* task = new (std::nothrow) MainQueueHdrTask{.weak_emu = emu, .enabled = eff_flag};
     if (task != nullptr) {
       ::dispatch_async_f(dispatch_get_main_queue(), task, &ExecuteMainQueueHdrTask);
     }
     return 0;
   }
-  emu->SetHdrEdrEnabled(flag);
+  emu->SetHdrEdrEnabled(eff_flag);
   return 0;
 }
 
-int32_t xello_engine_set_target_fps(XelloEngine* engine, uint32_t target_fps) {
+int32_t xello_engine_set_hdr_edr_ex(XelloEngine* engine, uint8_t enabled,
+                                    uint8_t is_runtime_override) {
+  return xello_engine_set_hdr_edr_with_source(engine, enabled,
+                                              ToBridgeCVarSource(is_runtime_override));
+}
+
+int32_t xello_engine_set_hdr_edr(XelloEngine* engine, uint8_t enabled) {
+  return xello_engine_set_hdr_edr_with_source(engine, enabled, XELLO_CVAR_SOURCE_GLOBAL_CONFIG);
+}
+
+int32_t xello_engine_set_target_fps_with_source(XelloEngine* engine, uint32_t target_fps,
+                                                XelloCVarSource source) {
   if (engine == nullptr || target_fps > 240U) {
+    return -1;
+  }
+  const xello::base::CVarSource cpp_src = ToCppCVarSource(source);
+  const bool is_rt = (cpp_src == xello::base::CVarSource::kRuntimeOverride);
+  xello::gpu::metal4::RegisterMetalFxCVars();
+  if (!SetBridgeCVar<std::int64_t>("gpu", "target_fps", 120, static_cast<std::int64_t>(target_fps),
+                                   cpp_src, IsEngineSessionActive(engine))) {
     return -1;
   }
   {
     std::scoped_lock meta_lock(engine->meta_mutex);
     engine->target_fps = target_fps;
+    engine->target_fps_is_runtime_override = is_rt;
   }
-  xello::gpu::metal4::RegisterMetalFxCVars();
-  (void)SetBridgeCVar<std::int64_t>("gpu", "target_fps", 120, static_cast<std::int64_t>(target_fps),
-                                    xello::base::CVarSource::kGlobalToml);
 
   const auto emu = AcquireEmulator(engine);
   if (emu == nullptr) {
     return 0;
   }
+  const std::int64_t fx_fps = xello::gpu::metal4::GetMetalFxCVarSettings().target_fps;
+  const std::uint32_t eff_fps =
+      is_rt ? target_fps : ((fx_fps <= 0) ? 0U : static_cast<std::uint32_t>(fx_fps));
   if (emu->HasAttachedPresentationLayer() && !IsOnMainThread()) {
-    auto* task =
-        new (std::nothrow) MainQueueTargetFpsTask{.weak_emu = emu, .target_fps = target_fps};
+    auto* task = new (std::nothrow) MainQueueTargetFpsTask{.weak_emu = emu, .target_fps = eff_fps};
     if (task != nullptr) {
       ::dispatch_async_f(dispatch_get_main_queue(), task, &ExecuteMainQueueTargetFpsTask);
     }
     return 0;
   }
-  emu->SetTargetFps(target_fps);
+  emu->SetTargetFps(eff_fps);
   return 0;
 }
 
-int32_t xello_engine_set_resolution_scale(XelloEngine* engine, uint32_t scale) {
+int32_t xello_engine_set_target_fps_ex(XelloEngine* engine, uint32_t target_fps,
+                                       uint8_t is_runtime_override) {
+  return xello_engine_set_target_fps_with_source(engine, target_fps,
+                                                 ToBridgeCVarSource(is_runtime_override));
+}
+
+int32_t xello_engine_set_target_fps(XelloEngine* engine, uint32_t target_fps) {
+  return xello_engine_set_target_fps_with_source(engine, target_fps,
+                                                 XELLO_CVAR_SOURCE_GLOBAL_CONFIG);
+}
+
+int32_t xello_engine_set_resolution_scale_with_source(XelloEngine* engine, uint32_t scale,
+                                                      XelloCVarSource source) {
   if (engine == nullptr || scale < k_min_resolution_scale || scale > k_max_resolution_scale) {
     return -1;
   }
+  const xello::base::CVarSource cpp_src = ToCppCVarSource(source);
+  const bool is_rt = (cpp_src == xello::base::CVarSource::kRuntimeOverride);
   RegisterResolutionScaleCVar();
-  (void)SetBridgeCVar<std::int64_t>("gpu", "resolution_scale", 1, static_cast<std::int64_t>(scale),
-                                    xello::base::CVarSource::kGlobalToml);
+  if (!SetBridgeCVar<std::int64_t>("gpu", "resolution_scale", 1, static_cast<std::int64_t>(scale),
+                                   cpp_src, IsEngineSessionActive(engine))) {
+    return -1;
+  }
   {
     std::scoped_lock meta_lock(engine->meta_mutex);
     engine->resolution_scale = scale;
+    engine->resolution_scale_is_runtime_override = is_rt;
   }
   if (const auto emu = AcquireEmulator(engine); emu != nullptr) {
-    if (auto* m4 = dynamic_cast<xello::gpu::metal4::Metal4GraphicsSystem*>(emu->graphics_system());
-        m4 != nullptr) {
-      (void)m4->ResizeRenderTarget(k_base_rt_width * scale, k_base_rt_height * scale);
-    }
+    const std::uint32_t eff_scale = is_rt ? scale : QueryResolutionScaleCVar();
+    ForwardResolutionScale(emu.get(), eff_scale);
   }
   return 0;
+}
+
+int32_t xello_engine_set_resolution_scale_ex(XelloEngine* engine, uint32_t scale,
+                                             uint8_t is_runtime_override) {
+  return xello_engine_set_resolution_scale_with_source(engine, scale,
+                                                       ToBridgeCVarSource(is_runtime_override));
+}
+
+int32_t xello_engine_set_resolution_scale(XelloEngine* engine, uint32_t scale) {
+  return xello_engine_set_resolution_scale_with_source(engine, scale,
+                                                       XELLO_CVAR_SOURCE_GLOBAL_CONFIG);
 }
 
 uint32_t xello_engine_get_resolution_scale(const XelloEngine* engine) {
@@ -2298,20 +2584,28 @@ uint32_t xello_engine_get_resolution_scale(const XelloEngine* engine) {
   return QueryResolutionScaleCVar();
 }
 
-int32_t xello_engine_set_rumble_enabled(XelloEngine* engine, uint8_t enabled) {
+int32_t xello_engine_set_rumble_enabled_with_source(XelloEngine* engine, uint8_t enabled,
+                                                    XelloCVarSource source) {
   if (engine == nullptr) {
     return -1;
   }
   const bool flag = (enabled != 0U);
+  const xello::base::CVarSource cpp_src = ToCppCVarSource(source);
+  const bool is_rt = (cpp_src == xello::base::CVarSource::kRuntimeOverride);
   xello::hid::EnsureHidCVarsRegistered();
-  (void)SetBridgeCVar<bool>("hid", "rumble", true, flag, xello::base::CVarSource::kGlobalToml);
+  if (!SetBridgeCVar<bool>("hid", "rumble", true, flag, cpp_src, IsEngineSessionActive(engine))) {
+    return -1;
+  }
   {
     std::scoped_lock meta_lock(engine->meta_mutex);
     engine->rumble_enabled = flag;
+    engine->rumble_is_runtime_override = is_rt;
   }
+  const bool eff_flag =
+      is_rt ? flag : xello::base::CVarRegistry::Instance().Get<bool>("hid.rumble").value_or(flag);
   if (const auto emu = AcquireEmulator(engine); emu != nullptr) {
     if (auto* mac_input = GetMacInputSystem(emu.get()); mac_input != nullptr) {
-      mac_input->SetRumbleEnabled(flag);
+      mac_input->SetRumbleEnabled(eff_flag);
     }
   } else {
     std::shared_ptr<xello::hid::MacInputSystem> idle;
@@ -2320,10 +2614,21 @@ int32_t xello_engine_set_rumble_enabled(XelloEngine* engine, uint8_t enabled) {
       idle = engine->idle_input;
     }
     if (idle != nullptr) {
-      idle->SetRumbleEnabled(flag);
+      idle->SetRumbleEnabled(eff_flag);
     }
   }
   return 0;
+}
+
+int32_t xello_engine_set_rumble_enabled_ex(XelloEngine* engine, uint8_t enabled,
+                                           uint8_t is_runtime_override) {
+  return xello_engine_set_rumble_enabled_with_source(engine, enabled,
+                                                     ToBridgeCVarSource(is_runtime_override));
+}
+
+int32_t xello_engine_set_rumble_enabled(XelloEngine* engine, uint8_t enabled) {
+  return xello_engine_set_rumble_enabled_with_source(engine, enabled,
+                                                     XELLO_CVAR_SOURCE_GLOBAL_CONFIG);
 }
 
 uint8_t xello_engine_get_rumble_enabled(const XelloEngine* engine) {
@@ -2347,18 +2652,36 @@ uint8_t xello_engine_get_rumble_enabled(const XelloEngine* engine) {
   return xello::base::CVarRegistry::Instance().Get<bool>("hid.rumble").value_or(true) ? 1U : 0U;
 }
 
-int32_t xello_engine_set_aot_cache_enabled(XelloEngine* engine, uint8_t enabled) {
+int32_t xello_engine_set_aot_cache_enabled_with_source(XelloEngine* engine, uint8_t enabled,
+                                                       XelloCVarSource source) {
   if (engine == nullptr) {
     return -1;
   }
   const bool flag = (enabled != 0U);
+  const xello::base::CVarSource cpp_src = ToCppCVarSource(source);
+  const bool is_rt = (cpp_src == xello::base::CVarSource::kRuntimeOverride);
   xello::cpu::aot::RegisterAotCVars();
-  (void)SetBridgeCVar<bool>("cpu", "aot_enabled", true, flag, xello::base::CVarSource::kGlobalToml);
+  if (!SetBridgeCVar<bool>("cpu", "aot_enabled", true, flag, cpp_src,
+                           IsEngineSessionActive(engine))) {
+    return -1;
+  }
   {
     std::scoped_lock meta_lock(engine->meta_mutex);
     engine->aot_cache_enabled = flag;
+    engine->aot_cache_is_runtime_override = is_rt;
   }
   return 0;
+}
+
+int32_t xello_engine_set_aot_cache_enabled_ex(XelloEngine* engine, uint8_t enabled,
+                                              uint8_t is_runtime_override) {
+  return xello_engine_set_aot_cache_enabled_with_source(engine, enabled,
+                                                        ToBridgeCVarSource(is_runtime_override));
+}
+
+int32_t xello_engine_set_aot_cache_enabled(XelloEngine* engine, uint8_t enabled) {
+  return xello_engine_set_aot_cache_enabled_with_source(engine, enabled,
+                                                        XELLO_CVAR_SOURCE_GLOBAL_CONFIG);
 }
 
 uint8_t xello_engine_get_aot_cache_enabled(const XelloEngine* engine) {
@@ -2370,19 +2693,36 @@ uint8_t xello_engine_get_aot_cache_enabled(const XelloEngine* engine) {
                                                                                            : 0U;
 }
 
-int32_t xello_engine_set_shader_cache_enabled(XelloEngine* engine, uint8_t enabled) {
+int32_t xello_engine_set_shader_cache_enabled_with_source(XelloEngine* engine, uint8_t enabled,
+                                                          XelloCVarSource source) {
   if (engine == nullptr) {
     return -1;
   }
   const bool flag = (enabled != 0U);
+  const xello::base::CVarSource cpp_src = ToCppCVarSource(source);
+  const bool is_rt = (cpp_src == xello::base::CVarSource::kRuntimeOverride);
   xello::gpu::metal4::RegisterShaderCacheCVars();
-  (void)SetBridgeCVar<bool>("gpu", "shader_cache_enabled", true, flag,
-                            xello::base::CVarSource::kGlobalToml);
+  if (!SetBridgeCVar<bool>("gpu", "shader_cache_enabled", true, flag, cpp_src,
+                           IsEngineSessionActive(engine))) {
+    return -1;
+  }
   {
     std::scoped_lock meta_lock(engine->meta_mutex);
     engine->shader_cache_enabled = flag;
+    engine->shader_cache_is_runtime_override = is_rt;
   }
   return 0;
+}
+
+int32_t xello_engine_set_shader_cache_enabled_ex(XelloEngine* engine, uint8_t enabled,
+                                                 uint8_t is_runtime_override) {
+  return xello_engine_set_shader_cache_enabled_with_source(engine, enabled,
+                                                           ToBridgeCVarSource(is_runtime_override));
+}
+
+int32_t xello_engine_set_shader_cache_enabled(XelloEngine* engine, uint8_t enabled) {
+  return xello_engine_set_shader_cache_enabled_with_source(engine, enabled,
+                                                           XELLO_CVAR_SOURCE_GLOBAL_CONFIG);
 }
 
 uint8_t xello_engine_get_shader_cache_enabled(const XelloEngine* engine) {
@@ -2421,6 +2761,19 @@ int32_t xello_engine_attach_metal_layer(XelloEngine* engine, void* ca_metal_laye
   bool ok = true;
   if (const auto emu = AcquireEmulator(engine); emu != nullptr) {
     if (IsOnMainThread()) {
+      bool hdr_edr = true;
+      bool hdr_edr_rt = false;
+      std::uint32_t target_fps = 120U;
+      bool target_fps_rt = false;
+      {
+        std::scoped_lock lock(engine->meta_mutex);
+        hdr_edr = engine->hdr_edr_enabled;
+        hdr_edr_rt = engine->hdr_edr_is_runtime_override;
+        target_fps = engine->target_fps;
+        target_fps_rt = engine->target_fps_is_runtime_override;
+      }
+      ApplyEffectiveLayerPresentationSettings(emu.get(), hdr_edr, hdr_edr_rt, target_fps,
+                                              target_fps_rt);
       ok = emu->AttachPresentationLayer(ca_metal_layer);
       if (!ok) {
         void* rollback_layer = nullptr;
@@ -2488,15 +2841,18 @@ int32_t xello_engine_reconfigure_metal_layer(XelloEngine* engine, float max_edr_
     return 0;
   }
   bool hdr_enabled = true;
+  bool hdr_edr_rt = false;
   {
     std::scoped_lock meta_lock(engine->meta_mutex);
     hdr_enabled = engine->hdr_edr_enabled;
+    hdr_edr_rt = engine->hdr_edr_is_runtime_override;
   }
   if (auto* m4 = dynamic_cast<xello::gpu::metal4::Metal4GraphicsSystem*>(emu->graphics_system());
       m4 != nullptr && m4->display_link() != nullptr && m4->HasAttachedPresentationLayer()) {
     if (IsOnMainThread()) {
       xello::gpu::metal4::DisplayLayerConfig layer_cfg{};
-      layer_cfg.request_hdr_edr = hdr_enabled;
+      layer_cfg.request_hdr_edr =
+          hdr_edr_rt ? hdr_enabled : xello::gpu::metal4::GetMetalFxCVarSettings().hdr_edr;
       layer_cfg.display_max_edr_headroom = sanitized_headroom;
       (void)m4->display_link()->ReconfigureLayer(layer_cfg);
     }
@@ -2786,7 +3142,21 @@ int32_t xello_engine_stop(XelloEngine* engine) {
       engine->active_title_id = 0U;
       engine->active_media_id = 0U;
       engine->active_title_name.clear();
+      engine->audio_muted_is_runtime_override = false;
+      engine->audio_force_stereo_is_runtime_override = false;
+      engine->upscaler_mode_is_runtime_override = false;
+      engine->edram_mode_is_runtime_override = false;
+      engine->readback_mode_is_runtime_override = false;
+      engine->license_mask_is_runtime_override = false;
+      engine->frame_interpolation_is_runtime_override = false;
+      engine->hdr_edr_is_runtime_override = false;
+      engine->target_fps_is_runtime_override = false;
+      engine->resolution_scale_is_runtime_override = false;
+      engine->rumble_is_runtime_override = false;
+      engine->aot_cache_is_runtime_override = false;
+      engine->shader_cache_is_runtime_override = false;
     }
+    SyncGlobalCVarsBeforeTitleLaunch(engine);
   }
   NotifySessionStates(engine, pending_notifications);
   return 0;
@@ -2906,7 +3276,8 @@ int32_t xello_engine_set_edram_mode_with_source(XelloEngine* engine, XelloEdramM
   const xello::base::CVarSource cpp_src = ToCppCVarSource(source);
   xello::gpu::metal4::RegisterEdramModeCVar();
   const std::string mode_str(xello::gpu::metal4::EdramModeOverrideName(cpp_mode));
-  if (!SetBridgeCVar<std::string>("gpu", "edram_mode", "auto", mode_str, cpp_src)) {
+  if (!SetBridgeCVar<std::string>("gpu", "edram_mode", "auto", mode_str, cpp_src,
+                                  IsEngineSessionActive(engine))) {
     return -1;
   }
   {
@@ -2915,6 +3286,12 @@ int32_t xello_engine_set_edram_mode_with_source(XelloEngine* engine, XelloEdramM
     engine->edram_mode_is_runtime_override = (cpp_src == xello::base::CVarSource::kRuntimeOverride);
   }
   return 0;
+}
+
+int32_t xello_engine_set_edram_mode_ex(XelloEngine* engine, XelloEdramMode mode,
+                                       uint8_t is_runtime_override) {
+  return xello_engine_set_edram_mode_with_source(engine, mode,
+                                                 ToBridgeCVarSource(is_runtime_override));
 }
 
 int32_t xello_engine_set_edram_mode(XelloEngine* engine, XelloEdramMode mode) {
@@ -2955,7 +3332,8 @@ int32_t xello_engine_set_readback_mode_with_source(XelloEngine* engine, XelloRea
   const bool is_rt_override = (cpp_src == xello::base::CVarSource::kRuntimeOverride);
   xello::gpu::metal4::RegisterReadbackModeCVar();
   const std::string mode_str(xello::gpu::metal4::ReadbackModeName(cpp_mode));
-  if (!SetBridgeCVar<std::string>("gpu", "readback_mode", "auto", mode_str, cpp_src)) {
+  if (!SetBridgeCVar<std::string>("gpu", "readback_mode", "auto", mode_str, cpp_src,
+                                  IsEngineSessionActive(engine))) {
     return -1;
   }
   {
@@ -2973,6 +3351,12 @@ int32_t xello_engine_set_readback_mode_with_source(XelloEngine* engine, XelloRea
     }
   }
   return 0;
+}
+
+int32_t xello_engine_set_readback_mode_ex(XelloEngine* engine, XelloReadbackMode mode,
+                                          uint8_t is_runtime_override) {
+  return xello_engine_set_readback_mode_with_source(engine, mode,
+                                                    ToBridgeCVarSource(is_runtime_override));
 }
 
 int32_t xello_engine_set_readback_mode(XelloEngine* engine, XelloReadbackMode mode) {
@@ -3010,7 +3394,8 @@ int32_t xello_engine_set_license_mask_with_source(XelloEngine* engine, uint32_t 
   const bool is_rt_override = (cpp_src == xello::base::CVarSource::kRuntimeOverride);
   (void)xello::kernel::xam::QueryLicenseMaskCVar();
   const auto signed_mask = static_cast<std::int64_t>(static_cast<std::int32_t>(mask));
-  if (!SetBridgeCVar<std::int64_t>("xam", "license_mask", -1, signed_mask, cpp_src)) {
+  if (!SetBridgeCVar<std::int64_t>("xam", "license_mask", -1, signed_mask, cpp_src,
+                                   IsEngineSessionActive(engine))) {
     return -1;
   }
   {
@@ -3031,6 +3416,12 @@ int32_t xello_engine_set_license_mask_with_source(XelloEngine* engine, uint32_t 
     }
   }
   return 0;
+}
+
+int32_t xello_engine_set_license_mask_ex(XelloEngine* engine, uint32_t mask,
+                                         uint8_t is_runtime_override) {
+  return xello_engine_set_license_mask_with_source(engine, mask,
+                                                   ToBridgeCVarSource(is_runtime_override));
 }
 
 int32_t xello_engine_set_license_mask(XelloEngine* engine, uint32_t mask) {

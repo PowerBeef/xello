@@ -119,7 +119,13 @@ struct alignas(128) PPCContext {
   // locks other than the published reservation granule) touches guest memory on behalf of JIT
   // code. Lets the signal handler siglongjmp out of such helpers without leaking host locks.
   std::uint32_t host_fault_guard = 0U;
-  std::uint32_t reserve_pad = 0U;
+  // Non-zero when a guest `blr` / `bclr` mismatched `host_return_lr` and unwound via host `RET`
+  // instead of stranding Darwin stack frames (`[CPU-NEW-01]`). Aliased into `reserve_pad` (offset
+  // 428) for zero `sizeof(PPCContext)` growth.
+  union {
+    std::uint32_t reserve_pad = 0U;
+    std::uint32_t dynamic_blr_target_pc;
+  };
 
   // ---- Cache Lines 4..5: Scalar IEEE-754 FPU registers (256 bytes) ----
   alignas(128) double f[num_fprs]{};
@@ -317,7 +323,12 @@ static_assert(sizeof(PPCContext::v) == 2048U);
   return offsetof(PPCContext, host_fault_guard);
 }
 
-static_assert(OffsetOfHostFaultGuard() < offsetof(PPCContext, f),
+[[nodiscard]] constexpr std::size_t OffsetOfDynamicBlrTargetPc() noexcept {
+  return offsetof(PPCContext, dynamic_blr_target_pc);
+}
+
+static_assert(OffsetOfDynamicBlrTargetPc() == offsetof(PPCContext, reserve_pad));
+static_assert(OffsetOfDynamicBlrTargetPc() < offsetof(PPCContext, f),
               "Reservation state must stay inside cache line 3");
 
 // Sanity check ARM64 single-instruction unsigned scaled immediate offset bounds.

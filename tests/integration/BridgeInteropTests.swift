@@ -365,4 +365,67 @@ nonisolated final class BridgeInteropTests: XCTestCase {
     session.updateReadbackMode(.auto)
     XCTAssertEqual(session.bridgeReadbackMode, .auto)
   }
+
+  func testSprint5BridgeRuntimeOverrideAndStopReset() throws {
+    let engine = try XCTUnwrap(xello_engine_create())
+    defer { xello_engine_destroy(engine) }
+
+    XCTAssertEqual(xello_engine_set_upscaler_mode_ex(engine, XELLO_UPSCALER_MODE_NONE, 1), 0)
+    XCTAssertEqual(xello_engine_set_frame_interpolation_ex(engine, 1, 1), 0)
+    XCTAssertEqual(xello_engine_set_hdr_edr_ex(engine, 0, 1), 0)
+    XCTAssertEqual(xello_engine_set_target_fps_ex(engine, 60, 1), 0)
+    XCTAssertEqual(xello_engine_set_resolution_scale_ex(engine, 2, 1), 0)
+    XCTAssertEqual(xello_engine_set_audio_muted_ex(engine, 1, 1), 0)
+    XCTAssertEqual(xello_engine_set_audio_force_stereo_ex(engine, 1, 1), 0)
+    XCTAssertEqual(xello_engine_set_rumble_enabled_ex(engine, 0, 1), 0)
+    XCTAssertEqual(xello_engine_set_aot_cache_enabled_ex(engine, 0, 1), 0)
+    XCTAssertEqual(xello_engine_set_shader_cache_enabled_ex(engine, 0, 1), 0)
+    XCTAssertEqual(xello_engine_set_edram_mode_ex(engine, XELLO_EDRAM_MODE_TIER_B, 1), 0)
+    XCTAssertEqual(xello_engine_set_readback_mode_ex(engine, XELLO_READBACK_MODE_FULL, 1), 0)
+    XCTAssertEqual(xello_engine_set_license_mask_ex(engine, 0, 1), 0)
+
+    XCTAssertEqual(xello_engine_get_resolution_scale(engine), 2)
+    XCTAssertEqual(xello_engine_get_aot_cache_enabled(engine), 0)
+    XCTAssertEqual(xello_engine_get_shader_cache_enabled(engine), 0)
+    XCTAssertEqual(xello_engine_get_edram_mode(engine), XELLO_EDRAM_MODE_TIER_B)
+    XCTAssertEqual(xello_engine_get_readback_mode(engine), XELLO_READBACK_MODE_FULL)
+    XCTAssertEqual(xello_engine_get_license_mask(engine), 0)
+
+    XCTAssertEqual(xello_engine_set_resolution_scale_ex(engine, 1, 0), 0)
+    XCTAssertEqual(xello_engine_set_aot_cache_enabled_ex(engine, 1, 0), 0)
+    XCTAssertEqual(xello_engine_set_shader_cache_enabled_ex(engine, 1, 0), 0)
+    XCTAssertEqual(xello_engine_set_edram_mode_ex(engine, XELLO_EDRAM_MODE_AUTO, 0), 0)
+    XCTAssertEqual(xello_engine_set_readback_mode_ex(engine, XELLO_READBACK_MODE_AUTO, 0), 0)
+    XCTAssertEqual(xello_engine_set_license_mask_ex(engine, 0xFFFF_FFFF, 0), 0)
+    XCTAssertEqual(xello_engine_set_hdr_edr_ex(engine, 1, 0), 0)
+    XCTAssertEqual(xello_engine_set_target_fps_ex(engine, 120, 0), 0)
+    XCTAssertEqual(xello_engine_set_upscaler_mode_ex(engine, XELLO_UPSCALER_MODE_SPATIAL, 0), 0)
+    XCTAssertEqual(xello_engine_set_frame_interpolation_ex(engine, 0, 0), 0)
+    XCTAssertEqual(xello_engine_set_audio_muted_ex(engine, 0, 0), 0)
+    XCTAssertEqual(xello_engine_set_audio_force_stereo_ex(engine, 0, 0), 0)
+    XCTAssertEqual(xello_engine_set_rumble_enabled_ex(engine, 1, 0), 0)
+    XCTAssertEqual(xello_engine_stop(engine), 0)
+  }
+
+  @MainActor
+  func testSprint5SessionRuntimeOverrideAndStopReset() throws {
+    let capabilities = try HardwareCheck.probe()
+    let suite = "com.xello.tests.sprint5.\(UUID().uuidString)"
+    let prefs = AppPreferences(defaults: UserDefaults(suiteName: suite) ?? .standard)
+    let session = EmulatorSession(
+      probeResult: .success(capabilities),
+      preferences: prefs,
+      bundledProfilesDir: nil,
+      userProfilesDir: FileManager.default.temporaryDirectory.path,
+      autoStartTelemetry: false
+    )
+    defer { session.shutdownSynchronously() }
+
+    session.sessionState = .running
+    session.updateHdrEdr(false)
+    session.updateTargetFps(.fps60)
+    session.updateResolutionScale(.scale2x)
+    session.stop()
+    XCTAssertEqual(session.sessionState, .idle)
+  }
 }

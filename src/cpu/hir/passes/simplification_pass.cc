@@ -3,6 +3,10 @@
 
 #include "xello/cpu/hir/hir_pass.h"
 
+#include <bit>
+#include <cmath>
+#include <cstdint>
+
 namespace xello::cpu::hir {
 
 namespace {
@@ -15,6 +19,45 @@ namespace {
     }
   }
   return false;
+}
+
+// CPU-OPT-10: If `val64` is a kFloat64 value proven bit-exact in IEEE-754 binary32 (either a
+// kConvert(v_f32, kFloat64) or a lossless f32 constant), returns its kFloat32 representation.
+[[nodiscard]] HIRValue* UnwrapExactFloat32(HIRModule& module, HIRValue* val64) {
+  while (val64 != nullptr && val64->def != nullptr && val64->def->opcode == Opcode::kAssign) {
+    val64 = val64->def->src1.value;
+  }
+  if (val64 == nullptr || val64->type != TypeName::kFloat64) {
+    return nullptr;
+  }
+  if (val64->IsConstant()) {
+    const double d = val64->ConstantFloat64();
+    if (std::isnan(d)) {
+      const auto f_bits = std::bit_cast<std::uint32_t>(static_cast<float>(d)) | 0x00400000U;
+      return module.CreateConstantFloat32(std::bit_cast<float>(f_bits));
+    }
+    const auto f = static_cast<float>(d);
+    if (std::bit_cast<std::uint64_t>(static_cast<double>(f)) == std::bit_cast<std::uint64_t>(d)) {
+      val64->SetFlag(ValueFlags::kKnownExactFloat32);
+      return module.CreateConstantFloat32(f);
+    }
+    return nullptr;
+  }
+  if (val64->def != nullptr && val64->def->opcode == Opcode::kConvert &&
+      val64->def->src1.value != nullptr && val64->def->src1.value->type == TypeName::kFloat32 &&
+      UnpackConvertFlags(val64->def->flags) == ConvertFlags::kNone && !HasFlagConsumer(val64)) {
+    val64->SetFlag(ValueFlags::kKnownExactFloat32);
+    HIRValue* src32 = val64->def->src1.value;
+    if (src32->IsConstant()) {
+      const std::uint32_t bits = src32->ConstantUint32();
+      // Quiet signaling NaN constants so folding matches IEEE-754 FCVT semantics.
+      if ((bits & 0x7FC00000U) == 0x7F800000U && (bits & 0x003FFFFFU) != 0U) {
+        return module.CreateConstantFloat32(std::bit_cast<float>(bits | 0x00400000U));
+      }
+    }
+    return src32;
+  }
+  return nullptr;
 }
 
 }  // namespace
@@ -188,9 +231,95 @@ bool SimplificationPass::Run(HIRModule& module, const CompilerOptions& /*options
             replacement = s1->def->src1.value;
           }
           break;
+        case Opcode::kConvert: {
+          const ConvertFlags cflags = UnpackConvertFlags(instr->flags);
+          if (cflags == ConvertFlags::kNone) {
+            if (s1->type == instr->dest->type) {
+              replacement = s1;
+            } else if (instr->dest->type == TypeName::kFloat64 && s1->type == TypeName::kFloat32) {
+              instr->dest->SetFlag(ValueFlags::kKnownExactFloat32);
+            } else if (instr->dest->type == TypeName::kFloat32 && s1->type == TypeName::kFloat64) {
+              // CPU-OPT-10: Fold kConvert(kConvert(val_f32, kFloat64), kFloat32) -> val_f32, and
+              // propagate through Select / FpSelect when arms are f32-widened.
+              if (HIRValue* f32 = UnwrapExactFloat32(module, s1); f32 != nullptr) {
+                replacement = f32;
+              } else if (s1->def != nullptr && s1->def->opcode == Opcode::kSelect) {
+                HIRValue* cond = s1->def->src1.value;
+                HIRValue* t32 = UnwrapExactFloat32(module, s1->def->src2.value);
+                HIRValue* f32_arm = UnwrapExactFloat32(module, s1->def->src3.value);
+                if (t32 != nullptr && f32_arm != nullptr) {
+                  instr->ReplaceOpcode(Opcode::kSelect, 0U);
+                  instr->SetSrc1(cond);
+                  instr->SetSrc2(t32);
+                  instr->SetSrc3(f32_arm);
+                  changed = true;
+                }
+              } else if (s1->def != nullptr && s1->def->opcode == Opcode::kFpSelect) {
+                HIRValue* c32 = UnwrapExactFloat32(module, s1->def->src1.value);
+                HIRValue* t32 = UnwrapExactFloat32(module, s1->def->src2.value);
+                HIRValue* f32_arm = UnwrapExactFloat32(module, s1->def->src3.value);
+                if (c32 != nullptr && t32 != nullptr && f32_arm != nullptr) {
+                  instr->ReplaceOpcode(Opcode::kFpSelect, 0U);
+                  instr->SetSrc1(c32);
+                  instr->SetSrc2(t32);
+                  instr->SetSrc3(f32_arm);
+                  changed = true;
+                }
+              }
+            }
+          }
+          break;
+        }
         case Opcode::kSelect:
           if (s2 == s3) {
             replacement = s2;
+          } else if (instr->dest->type == TypeName::kFloat64 &&
+                     (!s2->IsConstant() || !s3->IsConstant())) {
+            HIRValue* cond = s1;
+            HIRValue* t32 = UnwrapExactFloat32(module, s2);
+            HIRValue* f32_arm = UnwrapExactFloat32(module, s3);
+            if (t32 != nullptr && f32_arm != nullptr) {
+              HIRInstr* sel32_ins = module.AllocInstr(Opcode::kSelect, 0U, instr->guest_pc);
+              HIRValue* sel32 = module.AllocValue(TypeName::kFloat32);
+              sel32->def = sel32_ins;
+              sel32_ins->dest = sel32;
+              sel32_ins->SetSrc1(cond);
+              sel32_ins->SetSrc2(t32);
+              sel32_ins->SetSrc3(f32_arm);
+              b->InsertBefore(instr, sel32_ins);
+
+              instr->ReplaceOpcode(Opcode::kConvert,
+                                   PackConvertFlags(RoundingMode::kToNearest, ConvertFlags::kNone));
+              instr->SetSrc1(sel32);
+              instr->dest->SetFlag(ValueFlags::kKnownExactFloat32);
+              changed = true;
+            }
+          }
+          break;
+        case Opcode::kFpSelect:
+          if (s2 == s3) {
+            replacement = s2;
+          } else if (instr->dest->type == TypeName::kFloat64 &&
+                     (!s1->IsConstant() || !s2->IsConstant() || !s3->IsConstant())) {
+            HIRValue* c32 = UnwrapExactFloat32(module, s1);
+            HIRValue* t32 = UnwrapExactFloat32(module, s2);
+            HIRValue* f32_arm = UnwrapExactFloat32(module, s3);
+            if (c32 != nullptr && t32 != nullptr && f32_arm != nullptr) {
+              HIRInstr* sel32_ins = module.AllocInstr(Opcode::kFpSelect, 0U, instr->guest_pc);
+              HIRValue* sel32 = module.AllocValue(TypeName::kFloat32);
+              sel32->def = sel32_ins;
+              sel32_ins->dest = sel32;
+              sel32_ins->SetSrc1(c32);
+              sel32_ins->SetSrc2(t32);
+              sel32_ins->SetSrc3(f32_arm);
+              b->InsertBefore(instr, sel32_ins);
+
+              instr->ReplaceOpcode(Opcode::kConvert,
+                                   PackConvertFlags(RoundingMode::kToNearest, ConvertFlags::kNone));
+              instr->SetSrc1(sel32);
+              instr->dest->SetFlag(ValueFlags::kKnownExactFloat32);
+              changed = true;
+            }
           }
           break;
         case Opcode::kCompareEq:

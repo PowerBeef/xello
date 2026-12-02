@@ -102,6 +102,7 @@ using GuideButtonCallback = std::function<void(std::uint32_t user_index, bool pr
 using GuideSettingsChangedCallback = std::function<void(GuideButtonAction new_action)>;
 using ControllerConnectionCallback = std::function<void(std::uint32_t user_index, bool connected,
                                                         const ConnectedControllerInfo& info)>;
+using GamepadKeystrokeCallback = std::function<void(const XInputKeystroke& keystroke)>;
 
 // Native macOS 27 GameController + GCDeviceHaptics + GCControllerHomeButtonSettingsManager driver.
 // Pure C++23 PIMPL header: zero Objective-C, GameController, or CoreHaptics headers leak out.
@@ -154,6 +155,8 @@ class GCInputDriver {
 
   InputResult GetCapabilities(std::uint32_t user_index, std::uint32_t flags,
                               XInputCapabilities* out_caps) const;
+  InputResult PollKeystroke(std::uint32_t user_index, std::uint32_t flags,
+                            XInputKeystroke* out_keystroke);
 
   // macOS 27 Xbox Guide / Home button settings integration.
   [[nodiscard]] GuideButtonAction QueryGuideButtonSetting() const;
@@ -163,6 +166,7 @@ class GCInputDriver {
   void SetGuideButtonCallback(GuideButtonCallback callback);
   void SetGuideSettingsChangedCallback(GuideSettingsChangedCallback callback);
   void SetConnectionCallback(ControllerConnectionCallback callback);
+  void SetKeystrokeCallback(GamepadKeystrokeCallback callback);
 
   void SetMappingConfig(const GamepadMappingConfig& config);
   [[nodiscard]] GamepadMappingConfig GetMappingConfig() const;

@@ -3,6 +3,7 @@
 
 #include "xello/kernel/xfile.h"
 
+#include <algorithm>
 #include <utility>
 
 namespace xello::kernel {
@@ -53,6 +54,7 @@ bool XFile::Initialize(std::unique_ptr<vfs::VfsFile> file, std::uint32_t access,
   access_ = access;
   share_access_ = share_access;
   is_sync_ = is_sync;
+  io_completion_binding_.store(0ULL, std::memory_order_release);
   directory_enum_index_ = 0U;
   if (vfs_file_->entry() != nullptr) {
     set_name(vfs_file_->entry()->absolute_path());
@@ -118,6 +120,125 @@ std::uint32_t XFile::Write(std::span<const std::byte> buffer,
     position_ = effective_offset + bytes_written;
   }
   return x_status_success;
+}
+
+std::uint32_t XFile::PrepareIoRange(std::optional<std::uint64_t> explicit_offset,
+                                    std::size_t byte_length, bool is_write,
+                                    std::uint64_t* out_effective_offset,
+                                    std::uint64_t* out_file_size, bool* out_is_directory) {
+  std::scoped_lock lock(io_mutex_);
+  if (!vfs_file_ || !vfs_file_->is_open()) {
+    return x_status_invalid_handle;
+  }
+  const vfs::VfsEntry* ent = vfs_file_->entry();
+  const bool is_dir = (ent != nullptr) && ent->is_directory();
+  const std::uint64_t cur_size = (ent != nullptr) ? ent->size() : 0ULL;
+  if (out_is_directory != nullptr) {
+    *out_is_directory = is_dir;
+  }
+  if (out_file_size != nullptr) {
+    *out_file_size = cur_size;
+  }
+  if (is_dir) {
+    return x_status_unsuccessful;
+  }
+
+  const std::uint64_t effective = explicit_offset.value_or(position_);
+  if (out_effective_offset != nullptr) {
+    *out_effective_offset = effective;
+  }
+  if (!is_write && byte_length > 0U && effective >= cur_size) {
+    return x_status_end_of_file;
+  }
+
+  if (!explicit_offset.has_value()) {
+    if (is_write) {
+      position_ = effective + byte_length;
+    } else {
+      const std::uint64_t avail = (cur_size > effective) ? (cur_size - effective) : 0ULL;
+      position_ = effective + std::min<std::uint64_t>(byte_length, avail);
+    }
+  }
+  return x_status_success;
+}
+
+std::uint32_t XFile::ReadAtOffset(std::span<std::byte> buffer, std::uint64_t offset,
+                                  bool update_position, std::size_t* out_bytes_read) {
+  if (out_bytes_read != nullptr) {
+    *out_bytes_read = 0U;
+  }
+  std::scoped_lock lock(io_mutex_);
+  if (!vfs_file_ || !vfs_file_->is_open()) {
+    return x_status_invalid_handle;
+  }
+  std::size_t bytes_read = 0U;
+  const vfs::VfsStatus vfs_status = vfs_file_->ReadSync(buffer, offset, &bytes_read);
+  if (out_bytes_read != nullptr) {
+    *out_bytes_read = bytes_read;
+  }
+  if (vfs_status != vfs::VfsStatus::kSuccess) {
+    return VfsStatusToNtStatus(vfs_status);
+  }
+  if (!buffer.empty() && bytes_read == 0U) {
+    return x_status_end_of_file;
+  }
+  if (update_position) {
+    position_ = offset + bytes_read;
+  }
+  return x_status_success;
+}
+
+std::uint32_t XFile::WriteAtOffset(std::span<const std::byte> buffer, std::uint64_t offset,
+                                   bool update_position, std::size_t* out_bytes_written) {
+  if (out_bytes_written != nullptr) {
+    *out_bytes_written = 0U;
+  }
+  std::scoped_lock lock(io_mutex_);
+  if (!vfs_file_ || !vfs_file_->is_open()) {
+    return x_status_invalid_handle;
+  }
+  std::size_t bytes_written = 0U;
+  const vfs::VfsStatus vfs_status = vfs_file_->WriteSync(buffer, offset, &bytes_written);
+  if (out_bytes_written != nullptr) {
+    *out_bytes_written = bytes_written;
+  }
+  if (vfs_status != vfs::VfsStatus::kSuccess) {
+    return VfsStatusToNtStatus(vfs_status);
+  }
+  if (update_position) {
+    position_ = offset + bytes_written;
+  }
+  return x_status_success;
+}
+
+void XFile::ResetIoEvent() noexcept {
+  WaitCoordinator& coord = wait_coordinator();
+  std::scoped_lock lock(coord.mutex());
+  io_signaled_ = false;
+}
+
+void XFile::SignalIoEvent() noexcept {
+  WaitCoordinator& coord = wait_coordinator();
+  std::scoped_lock lock(coord.mutex());
+  io_signaled_ = true;
+  coord.NotifyAllLocked();
+}
+
+void XFile::SetIoCompletion(std::uint32_t port_handle, std::uint32_t key_context) noexcept {
+  const std::uint64_t packed =
+      (static_cast<std::uint64_t>(port_handle) << 32U) | static_cast<std::uint64_t>(key_context);
+  io_completion_binding_.store(packed, std::memory_order_release);
+}
+
+void XFile::GetIoCompletion(std::uint32_t* out_port_handle,
+                            std::uint32_t* out_key_context) const noexcept {
+  const std::uint64_t packed = io_completion_binding_.load(std::memory_order_acquire);
+  if (out_port_handle != nullptr) {
+    *out_port_handle = static_cast<std::uint32_t>(packed >> 32U);
+  }
+  if (out_key_context != nullptr) {
+    *out_key_context = static_cast<std::uint32_t>(packed & 0xFFFFFFFFULL);
+  }
 }
 
 std::uint32_t XFile::SetPosition(std::uint64_t new_position) {
@@ -223,6 +344,16 @@ void XFile::set_directory_enum_pattern(std::string pattern) {
 
 void XFile::OnAllHandlesClosed() {
   Close();
+}
+
+bool XFile::IsSignaledLocked(std::uint32_t /*waiter_thread_id*/, bool /*entered_wait*/,
+                             std::uint64_t /*wait_start_pulse_epoch*/) const noexcept {
+  return io_signaled_;
+}
+
+WaitAcquireResult XFile::TryAcquireLocked(std::uint32_t /*waiter_thread_id*/, bool /*entered_wait*/,
+                                          std::uint64_t /*wait_start_pulse_epoch*/) noexcept {
+  return io_signaled_ ? WaitAcquireResult::kAcquired : WaitAcquireResult::kNotSignaled;
 }
 
 }  // namespace xello::kernel

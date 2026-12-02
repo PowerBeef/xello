@@ -19,8 +19,15 @@
 #include <string>
 #include <thread>
 #include <type_traits>
+#include <vector>
+
+namespace xello::cpu::a64 {
+struct ActiveGuestThreadState;
+}  // namespace xello::cpu::a64
 
 namespace xello::kernel {
+
+class XexModule;
 
 // ============================================================================
 // Xbox 360 Hardware Threading Constants & Creation Flags
@@ -32,6 +39,7 @@ inline constexpr std::uint32_t default_thread_stack_size = 64U * 1024U;
 inline constexpr std::uint32_t min_thread_stack_size = 16U * 1024U;
 inline constexpr std::uint32_t max_thread_stack_size = 16U * 1024U * 1024U;
 inline constexpr std::uint32_t max_tls_slots = 1024U;
+inline constexpr std::uint32_t max_tls_modules = 64U;
 inline constexpr std::uint32_t invalid_tls_slot = 0xFFFFFFFFU;
 
 inline constexpr std::uint32_t x_create_suspended = 0x00000001U;
@@ -44,7 +52,7 @@ inline constexpr std::uint32_t x_thread_flag_tls_alloc = 0x00000008U;
 
 // Xbox 360 Kernel Processor Control Region (4 KiB), pointed to by PPC register r13.
 struct GuestKpcr {
-  base::be<std::uint32_t> tls_ptr;         // +0x000: TLS data pointer (r13[0])
+  base::be<std::uint32_t> tls_ptr;         // +0x000: module TLS directory array (r13[0])
   std::uint8_t pad_004[0x2C];              // +0x004
   base::be<std::uint32_t> pcr_ptr;         // +0x030: self pointer to GuestKpcr
   std::uint8_t pad_034[0x3C];              // +0x034
@@ -257,6 +265,15 @@ class XThread : public XObject {
   [[nodiscard]] std::uint32_t GetTlsValue(std::uint32_t slot) const;
   bool SetTlsValue(std::uint32_t slot, std::uint32_t value);
 
+  // Populates `tls_directory_addr_[module_tls_index]` with a per-thread static `.tls` copy for
+  // `module` when not yet initialized (used both at thread startup and on dynamic XexLoadImage).
+  void EnsureModuleTlsSlot(std::uint16_t module_tls_index, const XexModule& module);
+
+  // Binds or notifies the host-thread `ActiveGuestThreadState` for cooperative JIT termination.
+  cpu::a64::ActiveGuestThreadState* SwapActiveGuestState(cpu::a64::ActiveGuestThreadState* state);
+  void BindActiveGuestState(cpu::a64::ActiveGuestThreadState* state);
+  void NotifyCooperativeTermination();
+
   // Guest fiber save/restore/switch.
   void ConvertToFiber(std::uint32_t fiber_data_guest_ptr);
   void SaveFiberState(FiberState* out_state) const noexcept;
@@ -267,28 +284,57 @@ class XThread : public XObject {
   void EnqueueApc(std::uint32_t routine, std::uint32_t arg1 = 0U, std::uint32_t arg2 = 0U,
                   std::uint32_t arg3 = 0U, std::uint32_t kernel_routine = 0U,
                   std::uint32_t guest_apc_ptr = 0U, std::uint8_t apc_mode = 1U);
-  void EnqueueHostApc(std::function<void()> callback);
+  void EnqueueHostApc(std::function<void()> callback, std::uint8_t apc_mode = 1U);
   bool RemoveQueuedApc(std::uint32_t guest_apc_ptr);
   std::size_t DeliverPendingApcs(bool include_user_apcs = true);
   void Alert();
   [[nodiscard]] bool TestAlert();
 
-  // Critical region APC disable depth & KPCR IRQL gating (APCs require IRQL == 0 && depth == 0).
+  // Critical & guarded region APC disable depths + KPCR IRQL gating (`[KRN-NEW-04]`):
+  //   - Special Kernel APCs (`apc_mode == 0 && routine == 0`) require IRQL == 0 &&
+  //     `special_apc_disable_ == 0` (NOT blocked by `KeEnterCriticalRegion`!).
+  //   - Normal Kernel APCs (`apc_mode == 0 && routine != 0`) additionally require
+  //     `kernel_apc_disable_ == 0`.
+  //   - User APCs (`apc_mode != 0`) additionally require an alertable wait.
   void EnterCriticalRegion() noexcept {
-    apc_disable_count_.fetch_add(1, std::memory_order_acq_rel);
+    kernel_apc_disable_.fetch_add(1, std::memory_order_acq_rel);
   }
   void LeaveCriticalRegion() noexcept {
-    std::int32_t cur = apc_disable_count_.load(std::memory_order_acquire);
-    while (cur > 0 && !apc_disable_count_.compare_exchange_weak(
+    std::int32_t cur = kernel_apc_disable_.load(std::memory_order_acquire);
+    while (cur > 0 && !kernel_apc_disable_.compare_exchange_weak(
                           cur, cur - 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
     }
   }
+  void EnterGuardedRegion() noexcept {
+    special_apc_disable_.fetch_add(1, std::memory_order_acq_rel);
+  }
+  void LeaveGuardedRegion() {
+    std::int32_t cur = special_apc_disable_.load(std::memory_order_acquire);
+    while (cur > 0 && !special_apc_disable_.compare_exchange_weak(
+                          cur, cur - 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+    }
+    if (cur == 1 && GetCurrentThread() == this && !AreSpecialKernelApcsDisabled()) {
+      (void)DeliverPendingApcs(/*include_user_apcs=*/false);
+    }
+  }
   [[nodiscard]] std::uint8_t CurrentIrql() const noexcept;
-  [[nodiscard]] bool AreApcsDisabled() const noexcept {
-    return apc_disable_count_.load(std::memory_order_acquire) > 0 || CurrentIrql() != 0U;
+  [[nodiscard]] bool AreSpecialKernelApcsDisabled() const noexcept {
+    return special_apc_disable_.load(std::memory_order_acquire) > 0 || CurrentIrql() != 0U;
+  }
+  [[nodiscard]] bool AreNormalKernelApcsDisabled() const noexcept {
+    return AreSpecialKernelApcsDisabled() ||
+           kernel_apc_disable_.load(std::memory_order_acquire) > 0;
+  }
+  [[nodiscard]] bool AreApcsDisabled() const noexcept { return AreNormalKernelApcsDisabled(); }
+  [[nodiscard]] std::int32_t kernel_apc_disable_count() const noexcept {
+    return kernel_apc_disable_.load(std::memory_order_acquire);
+  }
+  [[nodiscard]] std::int32_t special_apc_disable_count() const noexcept {
+    return special_apc_disable_.load(std::memory_order_acquire);
   }
   [[nodiscard]] std::int32_t apc_disable_count() const noexcept {
-    return apc_disable_count_.load(std::memory_order_acquire);
+    return kernel_apc_disable_.load(std::memory_order_acquire) +
+           special_apc_disable_.load(std::memory_order_acquire);
   }
 
   // Updates guest stack bounds (stack_base/stack_limit) in both host state and guest KPCR/KTHREAD.
@@ -325,6 +371,7 @@ class XThread : public XObject {
 
   [[nodiscard]] std::uint32_t kpcr_guest_addr() const noexcept { return kpcr_guest_addr_; }
   [[nodiscard]] std::uint32_t kthread_guest_addr() const noexcept { return kthread_guest_addr_; }
+  [[nodiscard]] std::uint32_t tls_directory_addr() const noexcept { return tls_directory_addr_; }
   [[nodiscard]] std::uint32_t tls_static_addr() const noexcept { return tls_static_addr_; }
   [[nodiscard]] std::uint32_t tls_static_size() const noexcept { return tls_static_size_; }
   [[nodiscard]] std::uint32_t tls_guest_addr() const noexcept { return tls_guest_addr_; }
@@ -351,6 +398,8 @@ class XThread : public XObject {
   // XThread::DelayExecution().
   [[nodiscard]] bool HasPendingApcsLocked(bool include_user_apcs = true) const noexcept;
   [[nodiscard]] bool HasPendingUserApcsLocked() const noexcept;
+  [[nodiscard]] bool HasDeliverableKernelApcsLocked() const noexcept;
+  [[nodiscard]] bool HasDeliverableUserApcsLocked() const noexcept;
   [[nodiscard]] bool ConsumeAlertedLocked() noexcept {
     const bool was = alerted_;
     alerted_ = false;
@@ -390,10 +439,12 @@ class XThread : public XObject {
   std::uint32_t kpcr_guest_addr_ = 0U;
   std::uint32_t kthread_guest_addr_ = 0U;
   std::uint32_t tls_alloc_base_ = 0U;
+  std::uint32_t tls_directory_addr_ = 0U;
   std::uint32_t tls_static_addr_ = 0U;
   std::uint32_t tls_static_size_ = 0U;
   std::uint32_t tls_guest_addr_ = 0U;
   std::uint32_t tls_slot_count_ = max_tls_slots;
+  std::vector<std::uint32_t> extra_tls_allocs_;
   std::uint32_t stack_limit_ = 0U;
   std::uint32_t stack_base_ = 0U;
   std::uint32_t stack_alloc_size_ = 0U;
@@ -418,7 +469,10 @@ class XThread : public XObject {
   std::atomic<bool> running_{false};
   std::atomic<bool> terminated_{false};
   std::atomic<bool> termination_requested_{false};
-  std::atomic<std::int32_t> apc_disable_count_{0};
+  mutable std::mutex active_guest_state_mutex_;
+  cpu::a64::ActiveGuestThreadState* active_guest_state_ = nullptr;
+  std::atomic<std::int32_t> kernel_apc_disable_{0};
+  std::atomic<std::int32_t> special_apc_disable_{0};
 
   // Guarded by wait_coordinator().mutex().
   std::deque<ApcEntry> apc_queue_;

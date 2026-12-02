@@ -601,6 +601,19 @@ std::filesystem::path ContentManager::MetadataSidecarPathLocked(std::uint64_t xu
   return content_root_ / ".meta" / meta_name;
 }
 
+std::filesystem::path ContentManager::ThumbnailSidecarPathLocked(std::uint64_t xuid,
+                                                                 std::uint32_t title_id,
+                                                                 std::uint32_t content_type,
+                                                                 std::string_view file_name) const {
+  const std::string clean_name = SanitizeFilenameComponent(file_name);
+  if (clean_name.empty()) {
+    return {};
+  }
+  const std::string thumb_name = FormatHex64(xuid) + "_" + FormatHex32(title_id) + "_" +
+                                 FormatHex32(content_type) + "_" + clean_name + ".thumb";
+  return content_root_ / ".meta" / thumb_name;
+}
+
 void ContentManager::WriteMetadataSidecarLocked(std::uint64_t xuid, std::uint32_t title_id,
                                                 const ContentPackageInfo& info) const {
   if (content_root_.empty()) {
@@ -969,6 +982,123 @@ std::uint32_t ContentManager::DeleteContent(std::uint64_t user_xuid, std::uint32
       MetadataSidecarPathLocked(user_xuid, title_id, effective_type, clean_file);
   if (!meta_path.empty()) {
     std::filesystem::remove(meta_path, ec);
+  }
+  const std::filesystem::path thumb_path =
+      ThumbnailSidecarPathLocked(user_xuid, title_id, effective_type, clean_file);
+  if (!thumb_path.empty()) {
+    ec.clear();
+    std::filesystem::remove(thumb_path, ec);
+  }
+  return x_error_success;
+}
+
+std::uint32_t ContentManager::SetThumbnail(std::uint64_t user_xuid, std::uint32_t title_id,
+                                           const ContentPackageInfo& info,
+                                           std::span<const std::uint8_t> thumbnail_bytes) {
+  const std::string clean_file = SanitizeFilenameComponent(info.file_name);
+  if (clean_file.empty()) {
+    return x_error_invalid_parameter;
+  }
+
+  std::scoped_lock lock(mutex_);
+  if (FindDiscoveredDlcLocked(title_id, info.content_type, clean_file) != nullptr) {
+    return x_error_access_denied;
+  }
+  if (content_root_.empty()) {
+    return x_error_path_not_found;
+  }
+
+  const std::uint32_t effective_type =
+      (info.content_type != 0U) ? info.content_type : content_type_saved_game;
+  const std::filesystem::path thumb_path =
+      ThumbnailSidecarPathLocked(user_xuid, title_id, effective_type, clean_file);
+  if (thumb_path.empty()) {
+    return x_error_invalid_parameter;
+  }
+
+  std::error_code ec;
+  std::filesystem::create_directories(thumb_path.parent_path(), ec);
+  if (ec) {
+    return x_error_function_failed;
+  }
+  if (vfs::WriteHostFileAtomic(
+          thumb_path,
+          std::span<const std::byte>(reinterpret_cast<const std::byte*>(thumbnail_bytes.data()),
+                                     thumbnail_bytes.size())) != vfs::VfsStatus::kSuccess) {
+    return x_error_function_failed;
+  }
+  return x_error_success;
+}
+
+std::uint32_t ContentManager::GetThumbnail(std::uint64_t user_xuid, std::uint32_t title_id,
+                                           const ContentPackageInfo& info,
+                                           std::vector<std::uint8_t>* out_thumbnail) const {
+  if (out_thumbnail == nullptr) {
+    return x_error_invalid_parameter;
+  }
+  out_thumbnail->clear();
+
+  const std::string clean_file = SanitizeFilenameComponent(info.file_name);
+  if (clean_file.empty()) {
+    return x_error_invalid_parameter;
+  }
+
+  std::scoped_lock lock(mutex_);
+  if (const ContentPackageInfo* dlc =
+          FindDiscoveredDlcLocked(title_id, info.content_type, clean_file);
+      dlc != nullptr && !dlc->host_path.empty()) {
+    // STFS container header stores thumbnail size at 0x1712 (BE uint32) and PNG bytes at 0x171A.
+    constexpr std::size_t stfs_thumb_size_offset = 0x1712U;
+    constexpr std::size_t stfs_thumb_data_offset = 0x171AU;
+    constexpr std::uint32_t stfs_max_thumb_bytes = 0x4000U;
+    std::ifstream is(dlc->host_path, std::ios::binary);
+    if (!is) {
+      return x_error_file_not_found;
+    }
+    std::array<std::uint8_t, 4> sz_buf{};
+    is.seekg(static_cast<std::streamoff>(stfs_thumb_size_offset));
+    if (!is.read(reinterpret_cast<char*>(sz_buf.data()), 4)) {
+      return x_error_file_not_found;
+    }
+    const std::uint32_t thumb_sz =
+        std::min(base::LoadBigEndian<std::uint32_t>(sz_buf.data()), stfs_max_thumb_bytes);
+    if (thumb_sz == 0U) {
+      return x_error_file_not_found;
+    }
+    out_thumbnail->resize(thumb_sz);
+    is.seekg(static_cast<std::streamoff>(stfs_thumb_data_offset));
+    if (!is.read(reinterpret_cast<char*>(out_thumbnail->data()),
+                 static_cast<std::streamsize>(thumb_sz))) {
+      out_thumbnail->clear();
+      return x_error_file_not_found;
+    }
+    return x_error_success;
+  }
+
+  if (content_root_.empty()) {
+    return x_error_path_not_found;
+  }
+
+  const std::uint32_t effective_type =
+      (info.content_type != 0U) ? info.content_type : content_type_saved_game;
+  const std::filesystem::path thumb_path =
+      ThumbnailSidecarPathLocked(user_xuid, title_id, effective_type, clean_file);
+  std::error_code ec;
+  if (thumb_path.empty() || !std::filesystem::is_regular_file(thumb_path, ec)) {
+    return x_error_file_not_found;
+  }
+  const std::uint64_t fsize = std::filesystem::file_size(thumb_path, ec);
+  if (ec || fsize > (256ULL * 1024ULL)) {
+    return x_error_file_not_found;
+  }
+  out_thumbnail->resize(static_cast<std::size_t>(fsize));
+  if (fsize > 0U) {
+    std::ifstream is(thumb_path, std::ios::binary);
+    if (!is || !is.read(reinterpret_cast<char*>(out_thumbnail->data()),
+                        static_cast<std::streamsize>(fsize))) {
+      out_thumbnail->clear();
+      return x_error_function_failed;
+    }
   }
   return x_error_success;
 }

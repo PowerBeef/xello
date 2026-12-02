@@ -4,13 +4,18 @@
 #pragma once
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <type_traits>
 
 namespace xello::base {
 
-// Exact Xbox 360 Xenon PowerPC timebase frequency (49.875 MHz).
+// Exact Xbox 360 Xenon PowerPC timebase frequency (49.875 MHz) & Apple Silicon CNTVCT (24 MHz).
 inline constexpr std::uint64_t guest_tick_frequency_hz = 49'875'000ULL;
+inline constexpr std::uint64_t apple_silicon_cntfrq_hz = 24'000'000ULL;
+inline constexpr std::uint64_t guest_tick_ratio_num = 133ULL;  // 49,875,000 / 375,000
+inline constexpr std::uint32_t guest_tick_ratio_shift = 6U;    // 24,000,000 / 375,000 == 64 == 2^6
 inline constexpr std::uint64_t nanoseconds_per_second = 1'000'000'000ULL;
 // Windows FILETIME / Xbox 360 KeQuerySystemTime ticks (100 ns intervals since 1601-01-01 UTC).
 inline constexpr std::uint64_t filetime_ticks_per_second = 10'000'000ULL;
@@ -62,6 +67,31 @@ class GuestClock {
   void SetGuestSystemTimeBase(std::uint64_t filetime) noexcept;
   void Reset() noexcept;
 
+  // Lock-free seqlock-published state read directly by Tier-1/Tier-2 JIT inline mftb (CPU-OPT-9).
+  // When `fast_inline_ok != 0` (!paused && scale_ppm == 1,000,000 && counter_source ==
+  // &QueryHostCounter && host_frequency_hz == 24,000,000), guest ticks equal:
+  //   ((acc_133_hi:acc_133_lo) + max(CNTVCT_EL0 - base_host_counter, 0) * 133) >> 6
+  // monotonically clamped against `*last_guest_ticks_atomic()` via FEAT_LSE LDUMAXAL.
+  struct FastInlineState {
+    std::atomic<std::uint64_t> seq{0};
+    std::atomic<std::uint32_t> fast_inline_ok{0};
+    std::uint32_t reserved_pad = 0;
+    std::atomic<std::uint64_t> base_host_counter{0};
+    std::atomic<std::uint64_t> acc_133_lo{0};
+    std::atomic<std::uint64_t> acc_133_hi{0};
+  };
+  static_assert(std::is_standard_layout_v<FastInlineState>);
+  static_assert(offsetof(FastInlineState, seq) == 0U);
+  static_assert(offsetof(FastInlineState, fast_inline_ok) == 8U);
+  static_assert(offsetof(FastInlineState, base_host_counter) == 16U);
+  static_assert(offsetof(FastInlineState, acc_133_lo) == 24U);
+  static_assert(offsetof(FastInlineState, acc_133_hi) == 32U);
+
+  [[nodiscard]] const FastInlineState* fast_inline_state() const noexcept { return &fast_inline_; }
+  [[nodiscard]] std::atomic<std::uint64_t>* last_guest_ticks_atomic() noexcept {
+    return &last_guest_ticks_;
+  }
+
  private:
   static constexpr std::size_t cache_line_bytes = 128U;
 
@@ -109,6 +139,7 @@ class GuestClock {
   // Read-mostly seqlock epoch isolated on its own 128 B Apple Silicon cache line.
   alignas(cache_line_bytes) std::atomic<std::uint64_t> seq_{0};
   AtomicEpochState epoch_{};
+  alignas(cache_line_bytes) FastInlineState fast_inline_{};
 
   // Writer-only state isolated from reader hot lines.
   alignas(cache_line_bytes) mutable std::mutex writer_mutex_;

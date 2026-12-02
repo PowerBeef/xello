@@ -8,6 +8,7 @@
 #include "xello/gpu/common/registers.h"
 #include "xello/gpu/common/xenos.h"
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -146,6 +147,7 @@ class CommandProcessor {
   static constexpr std::uint32_t max_indirect_buffer_depth = 16U;
   static constexpr std::size_t default_ib_depth0_reserve_words = 16384U;
   static constexpr std::size_t default_ib_nested_reserve_words = 2048U;
+  static constexpr std::size_t max_instruction_memory_dwords = 3072U;
 
   explicit CommandProcessor(xello::memory::Memory* memory, ICommandBackend* backend = nullptr);
   ~CommandProcessor();
@@ -250,6 +252,9 @@ class CommandProcessor {
   void ExecuteEventWriteZpd(std::span<const std::uint32_t> payload);
   void ExecuteImLoad(std::span<const std::uint32_t> payload);
   void ExecuteImLoadImmediate(std::span<const std::uint32_t> payload);
+  void CommitInstructionMemoryLoad(ShaderType shader_type, std::uint32_t guest_addr,
+                                   std::uint32_t start_dwords,
+                                   std::span<const std::uint32_t> loaded_words);
   void ExecuteDrawIndx(std::span<const std::uint32_t> payload);
   void ExecuteDrawIndx2(std::span<const std::uint32_t> payload);
   void ExecuteDrawIndxBin(std::span<const std::uint32_t> payload);
@@ -281,6 +286,8 @@ class CommandProcessor {
   std::atomic<std::uint64_t> wait_reg_mem_timeout_ms_{5000U};
 
   std::atomic<bool> stop_requested_{false};
+  bool worker_busy_ = false;
+  std::atomic<std::thread::id> worker_tid_{};
   mutable std::mutex worker_mutex_;
   bool worker_running_ = false;
   std::thread worker_thread_;
@@ -300,6 +307,12 @@ class CommandProcessor {
   std::vector<std::uint32_t> shader_scratch_;
   std::vector<std::uint32_t> bin_draw_scratch_;
   std::array<std::vector<std::uint32_t>, max_indirect_buffer_depth> ib_scratch_{};
+
+  // Per-stage Sequencer Instruction Memory mirror (supports split & non-zero start_dwords IM loads
+  // with zero steady-state heap allocations).
+  std::array<std::array<std::uint32_t, max_instruction_memory_dwords>, 2U> im_store_{};
+  std::array<std::uint32_t, 2U> im_loaded_end_{};
+  std::array<bool, 2U> im_has_base_chunk_{};
 
   mutable std::mutex stats_mutex_;
   CommandProcessorStats stats_{};

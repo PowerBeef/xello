@@ -3,6 +3,7 @@
 
 #include "xello/memory/memory.h"
 
+#include "xello/base/cvar.h"
 #include "xello/memory/dirty_tracker.h"
 #include "xello/memory/heap.h"
 #include "xello/memory/module_info.h"
@@ -541,4 +542,90 @@ TEST_CASE("VirtualHeap and PhysicalHeap edge cases, top-down, 0xE alignment, and
   REQUIRE(pheap.Deallocate(ptd_a));
   REQUIRE(pheap.Deallocate(ptd_e));
   CHECK(pheap.AllocatedPageCount() == 0U);
+}
+
+TEST_CASE("CPU-OPT-6: [0x7F000000, +16 MiB) fastmem MMIO guard stays VM_PROT_NONE & C++-safe",
+          "[memory][mmio][sprint5]") {
+  xello::memory::Memory mem;
+  REQUIRE(mem.Initialize());
+  CHECK(mem.IsFastmemMmioGuardActive());
+
+  // 1. Virtual MMIO guard window is strictly VM_PROT_NONE across start, GPU, XMA, and end pages,
+  //    while physical_ram_backing_rw() remains permanently VM_PROT_READ | VM_PROT_WRITE!
+  for (const std::uint32_t va : {0x7F000000U, 0x7FC80000U, 0x7FEA0000U, 0x7FFFC000U}) {
+    CHECK(QueryHostCurrentProt(mem.TranslateVirtual(va)) == VM_PROT_NONE);
+    CHECK(mem.TranslateVirtualSafe(va) == nullptr);
+  }
+  const vm_prot_t backing_prot = QueryHostCurrentProt(mem.physical_ram_backing_rw());
+  CHECK((backing_prot & (VM_PROT_READ | VM_PROT_WRITE)) == (VM_PROT_READ | VM_PROT_WRITE));
+  CHECK(mem.TranslateVirtualSafe(0xA0000000U) == mem.TranslateVirtual(0xA0000000U));
+
+  // 2. Software Memory::Read*/Write*, FillGuest, CopyToGuest, CopyFromGuest never fault on
+  //    unregistered 0x7Fxxxxxx addresses and accurately route registered MMIO in big-endian order!
+  CHECK(mem.Read<std::uint8_t>(0x7F123456U) == 0U);
+  CHECK(mem.Read<std::uint16_t>(0x7F123456U) == 0U);
+  CHECK(mem.Read<std::uint32_t>(0x7F123454U) == 0U);
+  CHECK(mem.Read<std::uint64_t>(0x7F123450U) == 0ULL);
+  mem.Write<std::uint8_t>(0x7F123456U, 0xABU);
+  mem.Write<std::uint16_t>(0x7F123456U, 0x1234U);
+  mem.Write<std::uint32_t>(0x7F123454U, 0xDEADBEEFU);
+  mem.Write<std::uint64_t>(0x7F123450U, 0x0123456789ABCDEFULL);
+  mem.ZeroGuest(0x7F200000U, 32U);
+
+  std::uint32_t reg_a = 0U;
+  std::uint32_t reg_b = 0U;
+  REQUIRE(mem.mmio_registry().RegisterRange(
+      0x7FC80000U, 0x1000U,
+      [&](std::uint32_t addr) -> std::uint32_t {
+        if (addr == 0x7FC80000U) {
+          return reg_a;
+        }
+        return (addr == 0x7FC80004U) ? reg_b : 0U;
+      },
+      [&](std::uint32_t addr, std::uint32_t val) {
+        if (addr == 0x7FC80000U) {
+          reg_a = val;
+        } else if (addr == 0x7FC80004U) {
+          reg_b = val;
+        }
+      }));
+
+  mem.Write<std::uint64_t>(0x7FC80000U, 0x1122334455667788ULL);
+  CHECK(reg_a == 0x11223344U);
+  CHECK(reg_b == 0x55667788U);
+  CHECK(mem.Read<std::uint64_t>(0x7FC80000U) == 0x1122334455667788ULL);
+  CHECK(mem.Read<std::uint8_t>(0x7FC80000U) == 0x11U);
+  CHECK(mem.Read<std::uint8_t>(0x7FC80003U) == 0x44U);
+  CHECK(mem.Read<std::uint16_t>(0x7FC80002U) == 0x3344U);
+  mem.Write<std::uint16_t>(0x7FC80002U, 0x99AAU);
+  CHECK(reg_a == 0x112299AAU);
+
+  // 3. [APP-NEW-02]: Canonical `memory.protect_zero` & `memory.scribble_heap` CVars are registered
+  //    idempotently in `src/memory/memory.cc` and honored by `Memory::Initialize`.
+  xello::memory::RegisterMemoryCVars();
+  xello::memory::RegisterMemoryCVars();
+  auto& cvars = xello::base::CVarRegistry::Instance();
+  const auto orig_pz = cvars.Find("memory.protect_zero");
+  const auto orig_sh = cvars.Find("memory.scribble_heap");
+  REQUIRE(orig_pz.has_value());
+  REQUIRE(orig_sh.has_value());
+
+  REQUIRE(cvars.Set<bool>("memory.protect_zero", false, xello::base::CVarSource::kProfileToml));
+  REQUIRE(cvars.Set<bool>("memory.scribble_heap", true, xello::base::CVarSource::kProfileToml));
+  {
+    xello::memory::Memory cvar_mem;
+    REQUIRE(cvar_mem.Initialize());
+    CHECK(!cvar_mem.Config().protect_zero);
+    CHECK(cvar_mem.Config().scribble_heap);
+    CHECK(cvar_mem.QueryProtect(0x00000000U) == xello::memory::PageAccess::kReadWrite);
+    const std::uint32_t alloc_va =
+        cvar_mem.AllocateVirtual(0x1000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
+    REQUIRE(alloc_va != 0U);
+    CHECK(cvar_mem.Read<std::uint32_t>(alloc_va) == 0xCDCDCDCDU);
+  }
+  // Restore defaults cleanly on just these two CVars without clearing other subsystems' CVars.
+  cvars.Register<bool>("memory", "protect_zero", true).ResetToDefault();
+  cvars.Register<bool>("memory", "scribble_heap", false).ResetToDefault();
+  CHECK(cvars.Get<bool>("memory.protect_zero").value_or(false));
+  CHECK(!cvars.Get<bool>("memory.scribble_heap").value_or(true));
 }

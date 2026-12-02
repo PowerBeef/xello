@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Xello Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
+#include "xello/base/clock.h"
 #include "xello/cpu/a64/a64_backend.h"
 #include "xello/cpu/a64/a64_code_cache.h"
 #include "xello/cpu/a64/a64_emitter.h"
@@ -18,10 +19,12 @@
 #include <array>
 #include <bit>
 #include <catch2/catch_test_macros.hpp>
+#include <cmath>
 #include <csetjmp>
 #include <cstdint>
 #include <cstring>
 #include <libkern/OSCacheControl.h>
+#include <limits>
 #include <pthread.h>
 #include <sys/mman.h>
 #include <thread>
@@ -1293,5 +1296,1035 @@ TEST_CASE("CPU-OPT-4: Tier-1 loop-aware FpcrMode emits 0 MRS/MSR FPCR inside mul
         CHECK(c3.v[3].f32[i] == (1.0F + static_cast<float>(n) * 3.0F));
       }
     }
+  }
+}
+
+TEST_CASE(
+    "P2-3: Cross-offset 128 B LL/SC verifies *reserved_addr under FEAT_LSE & non-LL/SC writes",
+    "[cpu][a64][hardening][sprint5][p2-3]") {
+  HardeningFixture fx;
+  const std::uint32_t phys_alloc =
+      fx.mem.AllocatePhysical(0x4000U, 0x4000U, PageAccess::kReadWrite, PhysicalMirror::kMirror64K);
+  REQUIRE(phys_alloc != 0U);
+  fx.mem.ZeroGuest(phys_alloc, 0x400U);
+
+  SECTION("32-bit and 64-bit cross-offset commits reject unbumped-epoch writes to reserved_addr") {
+    const std::uint32_t base32 = phys_alloc + 0x000U;
+    fx.mem.Write<std::uint32_t>(base32 + 0U, 0xAAAA0001U);
+    fx.mem.Write<std::uint32_t>(base32 + 4U, 0xBBBB0002U);
+
+    PPCContext c32 = fx.MakeCtx();
+    const std::uint32_t obs32 = fx.backend.reservation_table().Acquire32(&c32, base32 + 0U, true);
+    REQUIRE(obs32 == 0xAAAA0001U);
+    const ThreadReservation snap32 = ThreadReservation::LoadFromContext(&c32);
+    CHECK(snap32.active);
+    CHECK(snap32.reserved_size == 4U);
+
+    // Mutate *reserved_addr directly in guest RAM WITHOUT bumping ReservationGranule::epoch
+    // (models both a non-LL/SC stw and the FEAT_LSE micro-window prior to epoch bump).
+    fx.mem.Write<std::uint32_t>(base32 + 0U, 0xAAAA0002U);
+    CHECK(fx.backend.reservation_table().CommitAndStore32(&c32, base32 + 4U, 0xCCCC0003U, true) ==
+          0U);
+    CHECK(fx.mem.Read<std::uint32_t>(base32 + 4U) == 0xBBBB0002U);
+
+    // Uncontended cross-offset commit succeeds when *reserved_addr still equals reserved_value.
+    REQUIRE(fx.backend.reservation_table().Acquire32(&c32, base32 + 0U, true) == 0xAAAA0002U);
+    CHECK(fx.backend.reservation_table().CommitAndStore32(&c32, base32 + 4U, 0xCCCC0003U, true) ==
+          1U);
+    CHECK(fx.mem.Read<std::uint32_t>(base32 + 4U) == 0xCCCC0003U);
+
+    // 64-bit ldarx(base64 + 0) via 0xE0000000 mirror + cross-offset stdcx.(base64 + 8) via 0xA000.
+    const std::uint32_t phys_off = Memory::PhysicalMirrorToPhysical(phys_alloc + 0x100U);
+    const std::uint32_t mirror_e = physical_mirror_4k_base | ((phys_off - 0x1000U) & 0x1FFFFFFFU);
+    const std::uint32_t mirror_a = physical_mirror_64k_base | phys_off;
+    const std::uint32_t mirror_c = physical_mirror_16m_base | phys_off;
+    fx.mem.Write<std::uint64_t>(mirror_a + 0U, 0x1122334455667788ULL);
+    fx.mem.Write<std::uint64_t>(mirror_a + 8U, 0x8877665544332211ULL);
+
+    PPCContext c64 = fx.MakeCtx();
+    REQUIRE(fx.backend.reservation_table().Acquire64(&c64, mirror_e + 0U, true) ==
+            0x1122334455667788ULL);
+    // Mutate via 0xC0000000 alias without bumping epoch -> cross-offset stdcx. on 0xA0000008 fails!
+    fx.mem.Write<std::uint64_t>(mirror_c + 0U, 0x1122334455667799ULL);
+    CHECK(fx.backend.reservation_table().CommitAndStore64(&c64, mirror_a + 8U,
+                                                          0xCAFEBABEDEADBEEFULL, true) == 0U);
+    CHECK(fx.mem.Read<std::uint64_t>(mirror_a + 8U) == 0x8877665544332211ULL);
+
+    // Uncontended cross-mirror cross-offset stdcx. succeeds.
+    REQUIRE(fx.backend.reservation_table().Acquire64(&c64, mirror_e + 0U, true) ==
+            0x1122334455667799ULL);
+    CHECK(fx.backend.reservation_table().CommitAndStore64(&c64, mirror_a + 8U,
+                                                          0xCAFEBABEDEADBEEFULL, true) == 1U);
+    CHECK(fx.mem.Read<std::uint64_t>(mirror_a + 8U) == 0xCAFEBABEDEADBEEFULL);
+  }
+
+  SECTION("6-thread cross-offset LL/SC vs concurrent FEAT_LSE CASAL/LDADDAL stress test") {
+    // Shared 128 B granule at [base]:
+    //   [base + 0]: lock/epoch ticket modified by 3 FEAT_LSE threads via big-endian kAtomicAdd(+1)
+    //   [base + 4]: counter incremented by 3 LL/SC threads via cross-offset:
+    //               old_ticket = lwarx(base + 0)
+    //               cur_cnt    = lwz(base + 4)
+    //               ok         = stwcx.(base + 4, cur_cnt + 1)
+    //               (retry until ok)
+    // Because all 3 LL/SC threads serialize on granule.Lock() AND re-validate both granule.epoch
+    // and *(base + 0) == old_ticket, ZERO increments to [base + 4] can ever be lost!
+    const std::uint32_t granule = phys_alloc + 0x200U;
+    fx.mem.Write<std::uint32_t>(granule + 0U, 0U);
+    fx.mem.Write<std::uint32_t>(granule + 4U, 0U);
+
+    constexpr std::uint32_t k_cross_llsc_fn = 0x82190000U;
+    {
+      HIRBuilder b;
+      auto* outer = b.NewLabel("outer");
+      auto* retry = b.NewLabel("retry");
+      auto* done = b.NewLabel("done");
+      b.Branch(outer);
+
+      b.MarkLabel(outer);
+      auto* rem = b.LoadContext(static_cast<std::uint32_t>(OffsetOfGpr(4U)), TypeName::kInt64);
+      b.BranchTrue(b.CompareEq(rem, b.LoadConstantUint64(0ULL)), done);
+      b.Branch(retry);
+
+      b.MarkLabel(retry);
+      auto* base_ea = b.LoadContext(static_cast<std::uint32_t>(OffsetOfGpr(3U)), TypeName::kInt32);
+      auto* cnt_ea = b.Add(base_ea, b.LoadConstantUint32(4U));
+      (void)b.LoadAcquireReserve(base_ea, TypeName::kInt32, MemFlags::kBigEndian);
+      auto* cur_cnt = b.Load(cnt_ea, TypeName::kInt32, MemFlags::kBigEndian);
+      auto* next_cnt = b.Add(cur_cnt, b.LoadConstantUint32(1U));
+      auto* ok = b.StoreReleaseConditional(cnt_ea, next_cnt, MemFlags::kBigEndian);
+      b.BranchFalse(ok, retry);
+
+      auto* rem2 = b.LoadContext(static_cast<std::uint32_t>(OffsetOfGpr(4U)), TypeName::kInt64);
+      b.StoreContext(static_cast<std::uint32_t>(OffsetOfGpr(4U)),
+                     b.Sub(rem2, b.LoadConstantUint64(1ULL)));
+      b.Branch(outer);
+
+      b.MarkLabel(done);
+      b.Return();
+      b.Finalize();
+      CompilerOptions opts{};
+      opts.enable_memory_sequence_combination = false;
+      REQUIRE(PassManager::RunDefaultPipeline(b.Module(), opts).ok);
+      REQUIRE(fx.backend.CompileHIR(b.Module(), k_cross_llsc_fn, "p2_3_cross_llsc").ok);
+    }
+
+    constexpr std::uint32_t k_lse_ticket_fn = 0x82190100U;
+    {
+      HIRBuilder b;
+      auto* loop = b.NewLabel("loop");
+      auto* done = b.NewLabel("done");
+      auto* base_ea = b.LoadContext(static_cast<std::uint32_t>(OffsetOfGpr(3U)), TypeName::kInt32);
+      b.Branch(loop);
+
+      b.MarkLabel(loop);
+      auto* rem = b.LoadContext(static_cast<std::uint32_t>(OffsetOfGpr(4U)), TypeName::kInt64);
+      b.BranchTrue(b.CompareEq(rem, b.LoadConstantUint64(0ULL)), done);
+      (void)b.AtomicAdd(base_ea, b.LoadConstantUint32(1U), MemFlags::kBigEndian);
+      b.StoreContext(static_cast<std::uint32_t>(OffsetOfGpr(4U)),
+                     b.Sub(rem, b.LoadConstantUint64(1ULL)));
+      b.Branch(loop);
+
+      b.MarkLabel(done);
+      b.Return();
+      b.Finalize();
+      REQUIRE(fx.backend.CompileHIR(b.Module(), k_lse_ticket_fn, "p2_3_lse_ticket").ok);
+    }
+
+    constexpr std::uint32_t k_llsc_threads = 3U;
+    constexpr std::uint32_t k_lse_threads = 3U;
+    constexpr std::uint64_t k_llsc_iters = 15'000ULL;
+    constexpr std::uint64_t k_lse_iters = 15'000ULL;
+
+    std::vector<std::thread> workers;
+    workers.reserve(k_llsc_threads + k_lse_threads);
+    for (std::uint32_t t = 0U; t < k_llsc_threads; ++t) {
+      workers.emplace_back([&, t]() {
+        PPCContext ctx = fx.MakeCtx();
+        ctx.thread_id = t;
+        ctx.r[3] = granule;
+        ctx.r[4] = k_llsc_iters;
+        REQUIRE(fx.backend.Execute(&ctx, k_cross_llsc_fn));
+      });
+    }
+    for (std::uint32_t t = 0U; t < k_lse_threads; ++t) {
+      workers.emplace_back([&, t]() {
+        PPCContext ctx = fx.MakeCtx();
+        ctx.thread_id = k_llsc_threads + t;
+        ctx.r[3] = granule;
+        ctx.r[4] = k_lse_iters;
+        REQUIRE(fx.backend.Execute(&ctx, k_lse_ticket_fn));
+      });
+    }
+    for (auto& w : workers) {
+      w.join();
+    }
+
+    CHECK(fx.mem.Read<std::uint32_t>(granule + 0U) == k_lse_threads * k_lse_iters);
+    CHECK(fx.mem.Read<std::uint32_t>(granule + 4U) == k_llsc_threads * k_llsc_iters);
+  }
+}
+
+namespace {
+
+std::uint32_t CustomFastmemRead32(void* user_data, std::uint32_t guest_addr) noexcept {
+  const auto* reg = static_cast<const std::uint32_t*>(user_data);
+  return (*reg) ^ (guest_addr & 0xFFFFU);
+}
+
+void CustomFastmemWrite32(void* user_data, std::uint32_t /*guest_addr*/,
+                          std::uint32_t host_val) noexcept {
+  auto* reg = static_cast<std::uint32_t*>(user_data);
+  *reg = host_val;
+}
+
+}  // namespace
+
+TEST_CASE("CPU-OPT-6: Fastmem 0x7F MMIO BE/LE traps, -704 B frame shrink, and far-code stubs",
+          "[cpu][a64][hardening][sprint5][cpu-opt-6]") {
+  HardeningFixture fx;
+
+  SECTION("Tier-1 load/store stack frame shrinks by -704 B to compact <= 504 B STP/LDP prologue") {
+    HIRBuilder b;
+    auto* ea = b.LoadContext(static_cast<std::uint32_t>(OffsetOfGpr(3U)), TypeName::kInt32);
+    auto* v = b.Load(ea, TypeName::kInt32, MemFlags::kBigEndian);
+    auto* v_plus = b.Add(v, b.LoadConstantUint32(7U));
+    b.Store(b.Add(ea, b.LoadConstantUint32(4U)), v_plus, MemFlags::kBigEndian);
+    b.Return();
+    b.Finalize();
+    REQUIRE(PassManager::RunDefaultPipeline(b.Module()).ok);
+
+    // Compare emitted frame with fastmem enabled vs forced helper-save function (kVecLog2):
+    const A64CompileResult cr_fast =
+        fx.backend.CompileHIR(b.Module(), 0x821A0000U, "opt6_fast_frame");
+    REQUIRE(cr_fast.ok);
+    const std::span<const std::uint32_t> words{
+        reinterpret_cast<const std::uint32_t*>(cr_fast.host_code),
+        cr_fast.host_code_bytes / sizeof(std::uint32_t)};
+    CHECK(AuditArm64Instructions(words).IsClean());
+
+    // Decode first STP X29, X30, [SP, #-imm]! (encoding: 1010100110 | imm7[21:15] | 11110 | 11111
+    // | 11101 -> mask 0xFFC07FFF == 0xA9807BFD). With -704 B eliminated, frame_size == 112 B!
+    bool found_compact_pre_stp = false;
+    bool found_compact_post_ldp = false;
+    bool found_inline_0x7f_cmp = false;
+    std::int32_t decoded_frame_bytes = 0;
+    for (const std::uint32_t w : words) {
+      if ((w & 0xFFC07FFFU) == 0xA9807BFDU) {
+        const auto imm7 = static_cast<std::int32_t>(w << 10U) >> 25;
+        decoded_frame_bytes = -imm7 * 8;
+        found_compact_pre_stp = true;
+      }
+      if ((w & 0xFFC07FFFU) == 0xA8C07BFDU) {
+        found_compact_post_ldp = true;
+      }
+      // CMP W16, #0x7F == SUBS WZR, W16, #0x7F == 0x7101FE1FU
+      if (w == 0x7101FE1FU) {
+        found_inline_0x7f_cmp = true;
+      }
+    }
+    CHECK(found_compact_pre_stp);
+    CHECK(found_compact_post_ldp);
+    CHECK(decoded_frame_bytes == 112);  // 816 B - 704 B == 112 B!
+    CHECK_FALSE(found_inline_0x7f_cmp);
+  }
+
+  SECTION("BE & LE GPR + f32 + sub-word fastmem MMIO traps preserve all registers & stats") {
+    std::uint32_t reg0 = 0U;
+    std::uint32_t reg1 = 0U;
+    REQUIRE(fx.mem.mmio_registry().RegisterRange(
+        0x7FC84000U, 0x1000U,
+        [&](std::uint32_t addr) -> std::uint32_t {
+          return (addr == 0x7FC84000U) ? reg0 : ((addr == 0x7FC84004U) ? reg1 : 0U);
+        },
+        [&](std::uint32_t addr, std::uint32_t val) {
+          if (addr == 0x7FC84000U) {
+            reg0 = val;
+          } else if (addr == 0x7FC84004U) {
+            reg1 = val;
+          }
+        }));
+
+    constexpr std::uint32_t k_mmio_fn = 0x821A0200U;
+    {
+      HIRBuilder b;
+      auto* base = b.LoadContext(static_cast<std::uint32_t>(OffsetOfGpr(3U)), TypeName::kInt32);
+      auto* v_be = b.LoadContext(static_cast<std::uint32_t>(OffsetOfGpr(4U)), TypeName::kInt32);
+      auto* v_le = b.LoadContext(static_cast<std::uint32_t>(OffsetOfGpr(5U)), TypeName::kInt32);
+      auto* live_keep =
+          b.LoadContext(static_cast<std::uint32_t>(OffsetOfGpr(6U)), TypeName::kInt64);
+
+      // BE 32-bit store & load at [base + 0]
+      b.Store(base, v_be, MemFlags::kBigEndian);
+      auto* rd_be = b.Load(base, TypeName::kInt32, MemFlags::kBigEndian);
+
+      // LE 32-bit store & load at [base + 4] (no REV around STR/LDR!)
+      auto* ea4 = b.Add(base, b.LoadConstantUint32(4U));
+      b.Store(ea4, v_le, MemFlags::kNone);
+      auto* rd_le = b.Load(ea4, TypeName::kInt32, MemFlags::kNone);
+
+      // Sub-word 8-bit & 16-bit BE loads from [base + 0]
+      auto* rd_u8 = b.Load(base, TypeName::kInt8, MemFlags::kBigEndian);
+      auto* rd_u16 =
+          b.Load(b.Add(base, b.LoadConstantUint32(2U)), TypeName::kInt16, MemFlags::kBigEndian);
+
+      // LE f32 store & load (exercises SIMD V=1 STR St / LDR St trap decoding!)
+      auto* f_in = b.LoadContext(static_cast<std::uint32_t>(OffsetOfFpr(1U)), TypeName::kFloat32);
+      b.Store(ea4, f_in, MemFlags::kNone);
+      auto* f_out = b.Load(ea4, TypeName::kFloat32, MemFlags::kNone);
+
+      b.StoreContext(static_cast<std::uint32_t>(OffsetOfGpr(7U)),
+                     b.ZeroExtend(rd_be, TypeName::kInt64));
+      b.StoreContext(static_cast<std::uint32_t>(OffsetOfGpr(8U)),
+                     b.ZeroExtend(rd_le, TypeName::kInt64));
+      b.StoreContext(static_cast<std::uint32_t>(OffsetOfGpr(9U)),
+                     b.ZeroExtend(rd_u8, TypeName::kInt64));
+      b.StoreContext(static_cast<std::uint32_t>(OffsetOfGpr(10U)),
+                     b.ZeroExtend(rd_u16, TypeName::kInt64));
+      b.StoreContext(static_cast<std::uint32_t>(OffsetOfGpr(11U)),
+                     b.Add(live_keep, b.LoadConstantUint64(1ULL)));
+      b.StoreContext(static_cast<std::uint32_t>(OffsetOfFpr(2U)), f_out);
+      b.Return();
+      b.Finalize();
+      REQUIRE(fx.backend.CompileHIR(b.Module(), k_mmio_fn, "opt6_mmio_be_le").ok);
+    }
+
+    const A64BackendStats stats_before = fx.backend.stats();
+    PPCContext ctx = fx.MakeCtx();
+    ctx.r[3] = 0x7FC84000U;
+    ctx.r[4] = 0x12345678ULL;
+    ctx.r[5] = 0xAABBCCDDU;  // LE store writes byteswap(0xAABBCCDD) = 0xDDCCBBAA to host MMIO!
+    ctx.r[6] = 0xCAFEBABE11223344ULL;
+    const float test_f32 = -42.5F;
+    std::memcpy(&ctx.f[1], &test_f32, sizeof(float));
+
+    REQUIRE(fx.backend.Execute(&ctx, k_mmio_fn));
+    CHECK(reg0 == 0x12345678U);
+    CHECK(ctx.r[7] == 0x12345678ULL);
+    CHECK(ctx.r[8] == 0xAABBCCDDU);
+    CHECK(ctx.r[9] == 0x12ULL);
+    CHECK(ctx.r[10] == 0x5678ULL);
+    CHECK(ctx.r[11] == 0xCAFEBABE11223345ULL);
+    float out_f32 = 0.0F;
+    std::memcpy(&out_f32, &ctx.f[2], sizeof(float));
+    CHECK(out_f32 == test_f32);
+
+    const A64BackendStats stats_after = fx.backend.stats();
+    CHECK(stats_after.mmio_writes >= stats_before.mmio_writes + 3U);
+    CHECK(stats_after.mmio_reads >= stats_before.mmio_reads + 5U);
+    fx.mem.mmio_registry().UnregisterRange(0x7FC84000U);
+  }
+
+  SECTION("Standalone A64Emitter custom mmio_read32_fn / mmio_write32_fn bridges via fastmem") {
+    A64CodeCache custom_cache;
+    A64CodeCacheConfig ccfg{};
+    ccfg.pool_size_bytes = 2ULL * 1024ULL * 1024ULL;
+    REQUIRE(custom_cache.Initialize(ccfg));
+
+    std::uint32_t custom_state = 0U;
+    A64Emitter emitter;
+    A64RuntimeEnv env{};
+    env.backend_ptr = &custom_state;
+    env.code_cache = &custom_cache;
+    env.memory = &fx.mem;
+    env.mmio_read32_fn = &CustomFastmemRead32;
+    env.mmio_write32_fn = &CustomFastmemWrite32;
+    env.fastmem_mmio_enabled = true;
+    emitter.SetRuntimeEnv(env);
+
+    void* h2g = emitter.EmitHostToGuestThunk(custom_cache);
+    REQUIRE(h2g != nullptr);
+
+    HIRBuilder b;
+    auto* ea = b.LoadContext(static_cast<std::uint32_t>(OffsetOfGpr(3U)), TypeName::kInt32);
+    auto* v = b.LoadContext(static_cast<std::uint32_t>(OffsetOfGpr(4U)), TypeName::kInt32);
+    b.Store(ea, v, MemFlags::kBigEndian);
+    auto* rd = b.Load(ea, TypeName::kInt32, MemFlags::kBigEndian);
+    b.StoreContext(static_cast<std::uint32_t>(OffsetOfGpr(5U)), b.ZeroExtend(rd, TypeName::kInt64));
+    b.Return();
+    b.Finalize();
+    REQUIRE(PassManager::RunDefaultPipeline(b.Module()).ok);
+    const A64EmitOutput out = emitter.EmitModule(b.Module());
+    REQUIRE(out.ok);
+    void* fn_code = custom_cache.CommitCode(out.words);
+    REQUIRE(fn_code != nullptr);
+
+    PPCContext ctx = fx.MakeCtx();
+    ctx.r[3] = 0x7FD00124U;
+    ctx.r[4] = 0x89ABCDEFULL;
+    {
+      ScopedActiveGuestContext scope(&ctx, &fx.mem, &custom_cache);
+      reinterpret_cast<HostToGuestFn>(h2g)(&ctx, fn_code);
+    }
+    A64ExceptionHandler::UnregisterMmioCallbacks(&custom_cache);
+    CHECK(custom_state == 0x89ABCDEFU);
+    CHECK(ctx.r[5] == (0x89ABCDEFU ^ 0x0124U));
+  }
+}
+
+TEST_CASE("CPU-OPT-8: Scalar f32/f64 in d8..d15 skip stack saves across C++ helpers",
+          "[cpu][a64][hardening][sprint5][cpu-opt-8]") {
+  HardeningFixture fx;
+  const std::uint32_t phys_buf =
+      fx.mem.AllocatePhysical(0x4000U, 0x4000U, PageAccess::kReadWrite, PhysicalMirror::kMirror64K);
+  REQUIRE(phys_buf != 0U);
+  fx.mem.Write<std::uint32_t>(phys_buf, 42U);
+
+  // Build HIR with 8 scalar f64 values + 2 Vec128 values live across a C++ helper
+  // (kLoadAcquireReserve, which invokes XelloA64ReserveLoad32). RegisterAllocationPass places
+  // call-crossing scalar FP values into callee-saved d8..d15!
+  HIRBuilder b;
+  std::array<HIRValue*, 8> fvals{};
+  for (std::uint32_t i = 0U; i < 8U; ++i) {
+    fvals[i] = b.LoadContext(static_cast<std::uint32_t>(OffsetOfFpr(i + 1U)), TypeName::kFloat64);
+  }
+  auto* v_live = b.LoadContext(static_cast<std::uint32_t>(OffsetOfVr(1U)), TypeName::kVec128);
+  auto* ea = b.LoadContext(static_cast<std::uint32_t>(OffsetOfGpr(3U)), TypeName::kInt32);
+  auto* rsv = b.LoadAcquireReserve(ea, TypeName::kInt32, MemFlags::kBigEndian);
+
+  HIRValue* f_acc = fvals[0];
+  for (std::uint32_t i = 1U; i < 8U; ++i) {
+    f_acc = b.FpAdd(f_acc, fvals[i]);
+  }
+  b.StoreContext(static_cast<std::uint32_t>(OffsetOfFpr(10U)), f_acc);
+  b.StoreContext(static_cast<std::uint32_t>(OffsetOfVr(2U)), v_live);
+  b.StoreContext(static_cast<std::uint32_t>(OffsetOfGpr(4U)), b.ZeroExtend(rsv, TypeName::kInt64));
+  b.Return();
+  b.Finalize();
+  CompilerOptions opts{};
+  opts.enable_memory_sequence_combination = false;
+  REQUIRE(PassManager::RunDefaultPipeline(b.Module(), opts).ok);
+
+  constexpr std::uint32_t k_opt8_fn = 0x821B0000U;
+  const A64CompileResult cr = fx.backend.CompileHIR(b.Module(), k_opt8_fn, "opt8_d8_d15");
+  REQUIRE(cr.ok);
+  const std::span<const std::uint32_t> words{reinterpret_cast<const std::uint32_t*>(cr.host_code),
+                                             cr.host_code_bytes / sizeof(std::uint32_t)};
+  CHECK(AuditArm64Instructions(words).IsClean());
+
+  // Verify ZERO 128-bit STR Qt, [SP, #imm] (0x3D8003E0 | rt) for registers q8..q15 when occupied
+  // by scalar f64s (only v_live's single 128-bit register may be saved as QReg!).
+  std::size_t q_sp_stores = 0U;
+  for (const std::uint32_t w : words) {
+    if ((w & 0xFFC003E0U) == 0x3D8003E0U) {
+      ++q_sp_stores;
+    }
+  }
+  CHECK(q_sp_stores == 1U);  // Only the 1 live kVec128 value — all 8 f64s in d8..d15 took 0 saves!
+
+  PPCContext ctx = fx.MakeCtx();
+  ctx.r[3] = phys_buf;
+  double expected_sum = 0.0;
+  for (std::uint32_t i = 0U; i < 8U; ++i) {
+    ctx.f[i + 1U] = 1.25 * static_cast<double>(i + 1U);
+    expected_sum += ctx.f[i + 1U];
+  }
+  ctx.v[1] = xello::cpu::ppc::Vec128{.u32 = {0x11111111U, 0x22222222U, 0x33333333U, 0x44444444U}};
+  REQUIRE(fx.backend.Execute(&ctx, k_opt8_fn));
+  CHECK(ctx.f[10] == expected_sum);
+  CHECK(ctx.r[4] == 42ULL);
+  CHECK(ctx.v[2].u32[0] == 0x11111111U);
+  CHECK(ctx.v[2].u32[3] == 0x44444444U);
+}
+
+TEST_CASE("CPU-OPT-9: Inline mftb, NEON vslo/vsro, bit-exact D3D pack/unpack, and !cssc popcnt",
+          "[cpu][a64][hardening][sprint5][cpu-opt-9]") {
+  HardeningFixture fx;
+
+  SECTION("Inline kLoadClock matches QueryGuestTickCount, emits 0 FPCR switches, & handles pause") {
+    struct ClockRestoreGuard {
+      ~ClockRestoreGuard() {
+        xello::base::SetGuestClockPaused(false);
+        xello::base::SetGuestClockScale(1.0);
+      }
+    } restore_guard;
+
+    HIRBuilder b;
+    auto* t0 = b.LoadClock();
+    auto* v0 = b.LoadContext(static_cast<std::uint32_t>(OffsetOfVr(1U)), TypeName::kVec128);
+    auto* v1 = b.VecAdd(v0, v0, VecLaneType::kFloat32);
+    auto* t1 = b.LoadClock();
+    b.StoreContext(static_cast<std::uint32_t>(OffsetOfGpr(4U)), t0);
+    b.StoreContext(static_cast<std::uint32_t>(OffsetOfGpr(5U)), t1);
+    b.StoreContext(static_cast<std::uint32_t>(OffsetOfVr(2U)), v1);
+    b.Return();
+    b.Finalize();
+    constexpr std::uint32_t k_clk_fn = 0x821C0000U;
+    const A64CompileResult cr = fx.backend.CompileHIR(b.Module(), k_clk_fn, "opt9_mftb");
+    REQUIRE(cr.ok);
+    const std::span<const std::uint32_t> words{reinterpret_cast<const std::uint32_t*>(cr.host_code),
+                                               cr.host_code_bytes / sizeof(std::uint32_t)};
+    CHECK(AuditArm64Instructions(words).IsClean());
+
+    bool saw_inline_cntvct = false;
+    for (const std::uint32_t w : words) {
+      if ((w & 0xFFFFFFE0U) == 0xD53BE040U) {
+        saw_inline_cntvct = true;
+      }
+    }
+    CHECK(saw_inline_cntvct);
+
+    // 1. Live fast inline path: monotonic between host QueryGuestTickCount() calls.
+    xello::base::SetGuestClockPaused(false);
+    xello::base::SetGuestClockScale(1.0);
+    const std::uint64_t before = xello::base::QueryGuestTickCount();
+    PPCContext ctx = fx.MakeCtx();
+    ctx.v[1] = xello::cpu::ppc::Vec128{.f32 = {1.5F, 2.5F, 3.5F, 4.5F}};
+    REQUIRE(fx.backend.Execute(&ctx, k_clk_fn));
+    const std::uint64_t after = xello::base::QueryGuestTickCount();
+    CHECK(ctx.r[4] >= before);
+    CHECK(ctx.r[5] >= ctx.r[4]);
+    CHECK(after >= ctx.r[5]);
+    CHECK(ctx.v[2].f32[0] == 3.0F);
+
+    // 2. Paused fallback path: routes to post-epilogue cold stub returning frozen tick count.
+    xello::base::SetGuestClockPaused(true);
+    const std::uint64_t frozen = xello::base::QueryGuestTickCount();
+    PPCContext paused_ctx = fx.MakeCtx();
+    REQUIRE(fx.backend.Execute(&paused_ctx, k_clk_fn));
+    CHECK(paused_ctx.r[4] == frozen);
+    CHECK(paused_ctx.r[5] == frozen);
+  }
+
+  SECTION("Inline NEON kByte128 & GPR kBit128 vector shifts match exact 128-bit semantics") {
+    constexpr std::uint32_t k_shift_fn = 0x821C0400U;
+    {
+      HIRBuilder b;
+      auto* v = b.LoadContext(static_cast<std::uint32_t>(OffsetOfVr(1U)), TypeName::kVec128);
+      auto* sh = b.LoadContext(static_cast<std::uint32_t>(OffsetOfGpr(3U)), TypeName::kInt32);
+      auto* by_l = b.VecShiftLeft(v, sh, VecLaneType::kUint8, VecShiftMode::kByte128);
+      auto* by_r = b.VecShiftRight(v, sh, VecLaneType::kUint8, VecShiftMode::kByte128);
+      auto* by_ar = b.VecShiftArithRight(v, sh, VecLaneType::kInt8, VecShiftMode::kByte128);
+      auto* bi_l = b.VecShiftLeft(v, sh, VecLaneType::kUint8, VecShiftMode::kBit128);
+      auto* bi_r = b.VecShiftRight(v, sh, VecLaneType::kUint8, VecShiftMode::kBit128);
+      auto* bi_ar = b.VecShiftArithRight(v, sh, VecLaneType::kInt8, VecShiftMode::kBit128);
+      b.StoreContext(static_cast<std::uint32_t>(OffsetOfVr(2U)), by_l);
+      b.StoreContext(static_cast<std::uint32_t>(OffsetOfVr(3U)), by_r);
+      b.StoreContext(static_cast<std::uint32_t>(OffsetOfVr(4U)), by_ar);
+      b.StoreContext(static_cast<std::uint32_t>(OffsetOfVr(5U)), bi_l);
+      b.StoreContext(static_cast<std::uint32_t>(OffsetOfVr(6U)), bi_r);
+      b.StoreContext(static_cast<std::uint32_t>(OffsetOfVr(7U)), bi_ar);
+      b.Return();
+      b.Finalize();
+      REQUIRE(fx.backend.CompileHIR(b.Module(), k_shift_fn, "opt9_vec_shifts").ok);
+    }
+
+    const std::array<std::uint8_t, 16> neg_src = {0x10U, 0x21U, 0x32U, 0x43U, 0x54U, 0x65U,
+                                                  0x76U, 0x87U, 0x98U, 0xA9U, 0xBAU, 0xCBU,
+                                                  0xDCU, 0xEDU, 0xFEU, 0xF5U};
+    unsigned __int128 src_u128 = 0U;
+    std::memcpy(&src_u128, neg_src.data(), 16U);
+
+    for (const std::uint32_t sh :
+         {0U, 1U, 3U, 8U, 15U, 16U, 21U, 63U, 64U, 65U, 127U, 128U, 199U}) {
+      PPCContext ctx = fx.MakeCtx();
+      std::memcpy(ctx.v[1].u8, neg_src.data(), 16U);
+      ctx.r[3] = sh;
+      REQUIRE(fx.backend.Execute(&ctx, k_shift_fn));
+
+      std::array<std::uint8_t, 16> exp_by_l{};
+      std::array<std::uint8_t, 16> exp_by_r{};
+      std::array<std::uint8_t, 16> exp_by_ar{};
+      exp_by_ar.fill(0xFFU);
+      if (sh < 16U) {
+        for (std::uint32_t i = sh; i < 16U; ++i) {
+          exp_by_l[i] = neg_src[i - sh];
+        }
+        for (std::uint32_t i = 0U; i < 16U - sh; ++i) {
+          exp_by_r[i] = neg_src[i + sh];
+          exp_by_ar[i] = neg_src[i + sh];
+        }
+      }
+      CHECK(std::memcmp(ctx.v[2].u8, exp_by_l.data(), 16U) == 0);
+      CHECK(std::memcmp(ctx.v[3].u8, exp_by_r.data(), 16U) == 0);
+      CHECK(std::memcmp(ctx.v[4].u8, exp_by_ar.data(), 16U) == 0);
+
+      const unsigned __int128 exp_bi_l = (sh < 128U) ? (src_u128 << sh) : 0U;
+      const unsigned __int128 exp_bi_r = (sh < 128U) ? (src_u128 >> sh) : 0U;
+      unsigned __int128 exp_bi_ar = ~static_cast<unsigned __int128>(0U);
+      if (sh == 0U) {
+        exp_bi_ar = src_u128;
+      } else if (sh < 128U) {
+        exp_bi_ar = (src_u128 >> sh) | ((~static_cast<unsigned __int128>(0U)) << (128U - sh));
+      }
+      CHECK(std::memcmp(ctx.v[5].u8, &exp_bi_l, 16U) == 0);
+      CHECK(std::memcmp(ctx.v[6].u8, &exp_bi_r, 16U) == 0);
+      CHECK(std::memcmp(ctx.v[7].u8, &exp_bi_ar, 16U) == 0);
+    }
+  }
+
+  SECTION("Inline D3D vpkd3d128 & vupkd3d128 match XelloA64VecPackD3d/UnpackD3d bit-for-bit") {
+    const std::array<PackType, 9> d3d_types = {
+        PackType::kD3dColor,    PackType::kFloat16_2,   PackType::kFloat16_4,
+        PackType::kUint2101010, PackType::kSint2101010, PackType::kShort2,
+        PackType::kShort4,      PackType::kUShort2,     PackType::kUShort4,
+    };
+
+    // Compile one function executing all 9 D3D PackTypes + all 9 D3D UnpackTypes inline!
+    constexpr std::uint32_t k_d3d_fn = 0x821C0800U;
+    {
+      HIRBuilder b;
+      auto* lhs = b.LoadContext(static_cast<std::uint32_t>(OffsetOfVr(0U)), TypeName::kVec128);
+      auto* rhs = b.LoadContext(static_cast<std::uint32_t>(OffsetOfVr(1U)), TypeName::kVec128);
+      auto* unpack_in =
+          b.LoadContext(static_cast<std::uint32_t>(OffsetOfVr(2U)), TypeName::kVec128);
+      for (std::size_t i = 0U; i < d3d_types.size(); ++i) {
+        auto* p = b.VecPack(lhs, rhs, d3d_types[i]);
+        auto* u = b.VecUnpack(unpack_in, d3d_types[i]);
+        b.StoreContext(static_cast<std::uint32_t>(OffsetOfVr(10U + static_cast<std::uint32_t>(i))),
+                       p);
+        b.StoreContext(static_cast<std::uint32_t>(OffsetOfVr(20U + static_cast<std::uint32_t>(i))),
+                       u);
+      }
+      b.Return();
+      b.Finalize();
+      const A64CompileResult cr = fx.backend.CompileHIR(b.Module(), k_d3d_fn, "opt9_d3d_all");
+      REQUIRE(cr.ok);
+      const std::span<const std::uint32_t> words{
+          reinterpret_cast<const std::uint32_t*>(cr.host_code),
+          cr.host_code_bytes / sizeof(std::uint32_t)};
+      CHECK(AuditArm64Instructions(words).IsClean());
+    }
+
+    const std::array<std::array<std::uint32_t, 4>, 8> test_lhs_bits = {{
+        {0x7FC00000U, 0xFFFFFFFFU, 0xFF800000U, 0x7F800000U},  // QNaN, -NaN, -Inf, +Inf
+        {0x00000000U, 0x80000000U, 0x477FE000U, 0xC77FE000U},  // +0, -0, +65504, -65504
+        {0x4788B800U, 0xC788B800U, 0x3F800000U, 0xBF800000U},  // +70000, -70000, +1.0, -1.0
+        {0x40400000U, 0x40400001U, 0x404000FFU, 0x40400100U},  // 3.0f + {0, 1, 255, 256} ULP
+        {0x403FFFFFU, 0x403FFE00U, 0x403FFDFFU, 0x404001FFU},  // Signed 10b boundaries
+        {0x403F8000U, 0x403F7FFFU, 0x40407FFFU, 0x40408000U},  // Signed 16b boundaries
+        {0x4040FFFFU, 0x40410000U, 0x404003FFU, 0x40400003U},  // Unsigned 16b/10b/2b max
+        {0x40400080U, 0x40400040U, 0x40400020U, 0x40400002U},  // Mid-range lanes
+    }};
+    const std::array<std::uint32_t, 4> rhs_words = {0xCAFE0001U, 0xBABE0002U, 0xDEAD0003U,
+                                                    0xBEEF0004U};
+    const std::array<std::array<std::uint32_t, 4>, 4> unpack_inputs = {{
+        {0x11111111U, 0x22222222U, 0x3C00BC00U, 0x80017FFFU},
+        {0xAAAAAAAAU, 0x55555555U, 0x7BFFFBFFU, 0xFF804001U},
+        {0x00000000U, 0xFFFFFFFFU, 0x00008000U, 0xC0200601U},
+        {0x12345678U, 0x9ABCDEF0U, 0x80007FFFU, 0x3FF7FDFFU},
+    }};
+
+    const std::uint32_t use_afp = A64CpuFeatures::DetectHost().feat_afp ? 1U : 0U;
+    for (std::size_t vec_i = 0U; vec_i < test_lhs_bits.size(); ++vec_i) {
+      PPCContext ctx = fx.MakeCtx();
+      ctx.vscr = 0x00010000U;  // VSCR.NJ = 1
+      std::memcpy(ctx.v[0].u32, test_lhs_bits[vec_i].data(), 16U);
+      std::memcpy(ctx.v[1].u32, rhs_words.data(), 16U);
+      std::memcpy(ctx.v[2].u32, unpack_inputs[vec_i % unpack_inputs.size()].data(), 16U);
+
+      REQUIRE(fx.backend.Execute(&ctx, k_d3d_fn));
+
+      const auto lhs_hir =
+          xello::cpu::hir::Vec128::FromU32(test_lhs_bits[vec_i][0], test_lhs_bits[vec_i][1],
+                                           test_lhs_bits[vec_i][2], test_lhs_bits[vec_i][3]);
+      const auto rhs_hir =
+          xello::cpu::hir::Vec128::FromU32(rhs_words[0], rhs_words[1], rhs_words[2], rhs_words[3]);
+      const auto& up_arr = unpack_inputs[vec_i % unpack_inputs.size()];
+      const auto up_hir =
+          xello::cpu::hir::Vec128::FromU32(up_arr[0], up_arr[1], up_arr[2], up_arr[3]);
+
+      for (std::size_t k = 0U; k < d3d_types.size(); ++k) {
+        xello::cpu::hir::Vec128 ref_pack{};
+        xello::cpu::hir::Vec128 ref_unpack{};
+        XelloA64VecPackD3d(&ctx, &lhs_hir, &rhs_hir, &ref_pack,
+                           static_cast<std::uint32_t>(d3d_types[k]), use_afp);
+        XelloA64VecUnpackD3d(&ctx, &up_hir, &ref_unpack, static_cast<std::uint32_t>(d3d_types[k]),
+                             use_afp);
+        const auto ref_pack_bytes = ref_pack.AsU8();
+        const auto ref_unpack_bytes = ref_unpack.AsU8();
+        CHECK(std::memcmp(ctx.v[10U + k].u8, ref_pack_bytes.data(), 16U) == 0);
+        CHECK(std::memcmp(ctx.v[20U + k].u8, ref_unpack_bytes.data(), 16U) == 0);
+      }
+    }
+  }
+
+  SECTION("Baseline !feat_cssc kPopCount emits compact 4-insn NEON CNT+ADDV sequence") {
+    A64BackendConfig no_cssc_cfg{};
+    no_cssc_cfg.code_cache_size = 4ULL * 1024ULL * 1024ULL;
+    A64CpuFeatures feats = A64CpuFeatures::DetectHost();
+    feats.feat_cssc = false;
+    no_cssc_cfg.feature_overrides = feats;
+    HardeningFixture m3_fx(no_cssc_cfg);
+
+    HIRBuilder b;
+    auto* x64 = b.LoadContext(static_cast<std::uint32_t>(OffsetOfGpr(3U)), TypeName::kInt64);
+    auto* x32 = b.LoadContext(static_cast<std::uint32_t>(OffsetOfGpr(4U)), TypeName::kInt32);
+    auto* c64 = b.PopCount(x64);
+    auto* c32 = b.PopCount(x32);
+    b.StoreContext(static_cast<std::uint32_t>(OffsetOfGpr(5U)), c64);
+    b.StoreContext(static_cast<std::uint32_t>(OffsetOfGpr(6U)),
+                   b.ZeroExtend(c32, TypeName::kInt64));
+    b.Return();
+    b.Finalize();
+    constexpr std::uint32_t k_pop_fn = 0x821C0C00U;
+    const A64CompileResult cr = m3_fx.backend.CompileHIR(b.Module(), k_pop_fn, "opt9_popcnt");
+    REQUIRE(cr.ok);
+    const std::span<const std::uint32_t> words{reinterpret_cast<const std::uint32_t*>(cr.host_code),
+                                               cr.host_code_bytes / sizeof(std::uint32_t)};
+    const CodeAuditReport audit = AuditArm64Instructions(words);
+    CHECK(audit.IsClean());
+    CHECK(audit.cssc_count == 0U);
+
+    PPCContext ctx = m3_fx.MakeCtx();
+    ctx.r[3] = 0xF0F0'0F0F'AA55'8001ULL;  // 8+8+8+2 = 26 bits
+    ctx.r[4] = 0xFFFF'FFFF'8000'01FFULL;  // low 32b = 0x800001FF -> 10 bits!
+    REQUIRE(m3_fx.backend.Execute(&ctx, k_pop_fn));
+    CHECK(ctx.r[5] == 26ULL);
+    CHECK(ctx.r[6] == 10ULL);
+  }
+}
+
+// ============================================================================
+// Sprint #5 Wave 2 External Audit Remediations (CPU-NEW-01..04 & Typed MMIO)
+// ============================================================================
+
+namespace {
+
+[[nodiscard]] std::uint64_t ReadHostFpcrTest() noexcept {
+  std::uint64_t val = 0ULL;
+#if defined(__aarch64__)
+  __asm__ volatile("mrs %0, fpcr" : "=r"(val));
+#endif
+  return val;
+}
+
+[[nodiscard]] std::uintptr_t ReadHostSpTest() noexcept {
+  std::uintptr_t val = 0U;
+#if defined(__aarch64__)
+  __asm__ volatile("mov %0, sp" : "=r"(val));
+#endif
+  return val;
+}
+
+extern "C" std::uint64_t XelloTestCaptureHostFpcrHelper() noexcept {
+  return ReadHostFpcrTest();
+}
+
+extern "C" std::uint64_t XelloTestCaptureHostSpHelper() noexcept {
+  return static_cast<std::uint64_t>(ReadHostSpTest());
+}
+
+}  // namespace
+
+TEST_CASE("Sprint 5 Wave 2: CPU-NEW-01..04 dynamic BLR O(1) stack, icbi, LSE in-flight & VMX FPCR",
+          "[cpu][a64][sprint5][wave2]") {
+  HardeningFixture fx;
+
+  SECTION("CPU-NEW-01: Chained dynamic BLR thunks execute in O(1) Darwin stack depth") {
+    // Emit two guest functions at k_thunk_a and k_thunk_b that ping-pong r3 times via
+    // dynamic `blr` unwinding (`dynamic_blr_target_pc`) through HostToGuestThunk, sampling host SP
+    // at iteration 1 and iteration 4,000 to prove strictly O(1) Darwin stack usage!
+    constexpr std::uint32_t k_thunk_a = 0x821D0000U;
+    constexpr std::uint32_t k_thunk_b = 0x821D0100U;
+
+    auto build_ping_pong = [&](std::uint32_t self_pc, std::uint32_t peer_pc, bool sample_sp) {
+      HIRBuilder b;
+      auto* cnt = b.LoadContext(static_cast<std::uint32_t>(OffsetOfGpr(3U)), TypeName::kInt32);
+      auto* done = b.CompareEq(cnt, b.LoadConstantUint32(0U));
+      auto* lbl_done = b.NewLabel();
+      b.BranchTrue(done, lbl_done);
+
+      if (sample_sp) {
+        b.CallExtern(0x7001ULL);
+      }
+      auto* next_cnt = b.Sub(cnt, b.LoadConstantUint32(1U));
+      b.StoreContext(static_cast<std::uint32_t>(OffsetOfGpr(3U)),
+                     b.ZeroExtend(next_cnt, TypeName::kInt64));
+      b.StoreContext(static_cast<std::uint32_t>(OffsetOfLr()), b.LoadConstantUint64(peer_pc));
+      b.StoreContext(static_cast<std::uint32_t>(OffsetOfDynamicBlrTargetPc()),
+                     b.LoadConstantUint32(peer_pc));
+      b.Return();
+
+      b.MarkLabel(lbl_done);
+      b.StoreContext(static_cast<std::uint32_t>(OffsetOfLr()), b.LoadConstantUint64(0ULL));
+      b.Return();
+      b.Finalize();
+      REQUIRE(fx.backend.CompileHIR(b.Module(), self_pc, "dyn_blr_ping_pong").ok);
+    };
+
+    std::uintptr_t first_sp = 0U;
+    std::uintptr_t last_sp = 0U;
+    std::uint32_t sp_samples = 0U;
+    fx.backend.SetExternCallHandler([&](PPCContext* /*c*/, std::uint64_t id) {
+      if (id == 0x7001ULL) {
+        const std::uintptr_t cur_sp = ReadHostSpTest();
+        if (sp_samples == 0U) {
+          first_sp = cur_sp;
+        }
+        last_sp = cur_sp;
+        ++sp_samples;
+      }
+    });
+
+    build_ping_pong(k_thunk_a, k_thunk_b, /*sample_sp=*/true);
+    build_ping_pong(k_thunk_b, k_thunk_a, /*sample_sp=*/false);
+
+    PPCContext ctx = fx.MakeCtx();
+    ctx.r[3] = 4000ULL;
+    ctx.lr = 0ULL;
+    REQUIRE(fx.backend.Execute(&ctx, k_thunk_a));
+    CHECK(ctx.r[3] == 0ULL);
+    CHECK(sp_samples == 2000U);
+    CHECK(first_sp != 0U);
+    CHECK(first_sp == last_sp);  // Strictly 0 bytes of host stack growth across 4,000 dynamic BLRs!
+    fx.backend.SetExternCallHandler({});
+  }
+
+  SECTION("CPU-NEW-02: icbi invalidates unconditionally & termination_requested unwinds cleanly") {
+    // 1. Unconditional icbi bumps smc_invalidations & smc_generation even when page has no
+    //    HasTranslatedCode() bit set yet!
+    constexpr std::uint32_t k_cold_page_va = 0x821D2000U;
+    REQUIRE(fx.mem.AllocateAt(k_cold_page_va, 0x4000U, PageAccess::kReadWrite));
+    REQUIRE(!fx.mem.shadow_page_table().LoadAddress(k_cold_page_va).HasTranslatedCode());
+
+    HIRBuilder b_icbi;
+    b_icbi.StoreContext(static_cast<std::uint32_t>(OffsetOfScratchU32()),
+                        b_icbi.LoadConstantUint32(k_cold_page_va));
+    b_icbi.CallExtern(ppc_internal_icbi_extern_id);
+    b_icbi.Return();
+    b_icbi.Finalize();
+    constexpr std::uint32_t k_icbi_fn = 0x821D1000U;
+    REQUIRE(fx.backend.CompileHIR(b_icbi.Module(), k_icbi_fn, "uncond_icbi").ok);
+
+    const std::uint64_t gen_before = fx.backend.code_cache().smc_generation();
+    const std::uint64_t inv_before = fx.backend.stats().smc_invalidations;
+    PPCContext ctx = fx.MakeCtx();
+    REQUIRE(fx.backend.Execute(&ctx, k_icbi_fn));
+    CHECK(fx.backend.code_cache().smc_generation() > gen_before);
+    CHECK(fx.backend.stats().smc_invalidations == inv_before + 1U);
+
+    // 2. Cooperative termination_requested unwind inside DispatchExternTrampoline + nested scope
+    //    propagation.
+    HIRBuilder b_loop;
+    auto* lbl_top = b_loop.NewLabel();
+    b_loop.MarkLabel(lbl_top);
+    b_loop.CallExtern(0x7002ULL);
+    // Marker store after CallExtern — must NOT execute once termination_requested triggers!
+    b_loop.StoreContext(static_cast<std::uint32_t>(OffsetOfGpr(7U)),
+                        b_loop.LoadConstantUint64(0xBADULL));
+    b_loop.Branch(lbl_top);
+    b_loop.Finalize();
+    constexpr std::uint32_t k_term_fn = 0x821D1400U;
+    REQUIRE(fx.backend.CompileHIR(b_loop.Module(), k_term_fn, "coop_term").ok);
+
+    HIRBuilder b_nested;
+    b_nested.CallExtern(0x7003ULL);
+    b_nested.Return();
+    b_nested.Finalize();
+    constexpr std::uint32_t k_nested_fn = 0x821D1800U;
+    REQUIRE(fx.backend.CompileHIR(b_nested.Module(), k_nested_fn, "coop_nested").ok);
+
+    bool nested_saw_unwinding = false;
+    fx.backend.SetExternCallHandler([&](PPCContext* c, std::uint64_t id) {
+      if (id == 0x7002ULL) {
+        GuestFaultRecord nested_fault{};
+        const bool nested_ok = fx.backend.ExecuteGuarded(c, k_nested_fn, &nested_fault);
+        CHECK(!nested_ok);
+        ActiveGuestThreadState* st = A64ExceptionHandler::CurrentThreadState();
+        REQUIRE(st != nullptr);
+        nested_saw_unwinding = st->unwinding_for_termination &&
+                               st->termination_requested.load(std::memory_order_acquire);
+      } else if (id == 0x7003ULL) {
+        ActiveGuestThreadState* st = A64ExceptionHandler::CurrentThreadState();
+        REQUIRE(st != nullptr);
+        st->termination_requested.store(true, std::memory_order_release);
+      }
+    });
+
+    PPCContext term_ctx = fx.MakeCtx();
+    term_ctx.r[7] = 0xABCDULL;
+    GuestFaultRecord outer_fault{};
+    CHECK(!fx.backend.ExecuteGuarded(&term_ctx, k_term_fn, &outer_fault));
+    CHECK(nested_saw_unwinding);
+    CHECK(term_ctx.r[7] == 0xABCDULL);
+    CHECK(outer_fault.kind == GuestFaultKind::kNone);
+    fx.backend.SetExternCallHandler({});
+  }
+
+  SECTION("CPU-NEW-03: Failed CASAL skips epoch & dirty mark; lse_in_flight stays balanced") {
+    const std::uint32_t phys_va = fx.mem.AllocatePhysical(0x4000U, 0x1000U, PageAccess::kReadWrite,
+                                                          PhysicalMirror::kMirror64K);
+    REQUIRE(phys_va >= 0xA0000000U);
+    fx.mem.Write<std::uint32_t>(phys_va + 0U, 0x11112222U);
+    fx.mem.Write<std::uint32_t>(phys_va + 4U, 0x33334444U);
+    fx.mem.dirty_tracker().ResetAllClean();
+    const std::uint32_t phys_page =
+        Memory::PhysicalMirrorToPhysical(phys_va) >> guest_page_shift_4k;
+    REQUIRE(!fx.mem.dirty_tracker().IsPageDirty(phys_page));
+
+    HIRBuilder b_cas;
+    auto* ea = b_cas.LoadContext(static_cast<std::uint32_t>(OffsetOfGpr(3U)), TypeName::kInt32);
+    auto* exp = b_cas.LoadContext(static_cast<std::uint32_t>(OffsetOfGpr(4U)), TypeName::kInt32);
+    auto* des = b_cas.LoadContext(static_cast<std::uint32_t>(OffsetOfGpr(5U)), TypeName::kInt32);
+    auto* old = b_cas.AtomicCompareExchange(ea, exp, des, MemFlags::kBigEndian);
+    b_cas.StoreContext(static_cast<std::uint32_t>(OffsetOfGpr(6U)),
+                       b_cas.ZeroExtend(old, TypeName::kInt64));
+    b_cas.Return();
+    b_cas.Finalize();
+    constexpr std::uint32_t k_cas_fn = 0x821D3000U;
+    REQUIRE(fx.backend.CompileHIR(b_cas.Module(), k_cas_fn, "cas_skip_epoch_dirty").ok);
+
+    // Acquire reservation on phys_va + 0 on ctx_llsc, then run a FAILING CASAL on phys_va + 4!
+    PPCContext ctx_llsc = fx.MakeCtx();
+    CHECK(fx.backend.reservation_table().Acquire32(&ctx_llsc, phys_va + 0U, true) == 0x11112222U);
+    const ReservationGranule& gran = fx.backend.reservation_table().GranuleFor(phys_va);
+    const std::uint64_t epoch_before = gran.epoch.load(std::memory_order_acquire);
+
+    PPCContext ctx_cas = fx.MakeCtx();
+    ctx_cas.r[3] = phys_va + 4U;
+    ctx_cas.r[4] = 0xDEAD0000U;  // Mismatch (actual is 0x33334444U)!
+    ctx_cas.r[5] = 0x99998888U;
+    REQUIRE(fx.backend.Execute(&ctx_cas, k_cas_fn));
+    CHECK(ctx_cas.r[6] == 0x33334444ULL);
+    CHECK(gran.lse_in_flight.load(std::memory_order_acquire) == 0U);
+    CHECK(gran.epoch.load(std::memory_order_acquire) == epoch_before);
+    CHECK(!fx.mem.dirty_tracker().IsPageDirty(phys_page));
+
+    // Sibling LL/SC reservation MUST still commit cleanly because failed CASAL did not bump epoch!
+    CHECK(fx.backend.reservation_table().CommitAndStore32(&ctx_llsc, phys_va + 0U, 0x55556666U,
+                                                          true) == 1U);
+    CHECK(fx.mem.Read<std::uint32_t>(phys_va + 0U) == 0x55556666U);
+
+    // Succeeding CASAL MUST bump epoch, mark page dirty, and leave lse_in_flight == 0!
+    fx.mem.dirty_tracker().ResetAllClean();
+    const std::uint64_t epoch_mid = gran.epoch.load(std::memory_order_acquire);
+    ctx_cas.r[4] = 0x33334444U;
+    ctx_cas.r[5] = 0x77778888U;
+    REQUIRE(fx.backend.Execute(&ctx_cas, k_cas_fn));
+    CHECK(ctx_cas.r[6] == 0x33334444ULL);
+    CHECK(fx.mem.Read<std::uint32_t>(phys_va + 4U) == 0x77778888U);
+    CHECK(gran.lse_in_flight.load(std::memory_order_acquire) == 0U);
+    CHECK(gran.epoch.load(std::memory_order_acquire) > epoch_mid);
+    CHECK(fx.mem.dirty_tracker().IsPageDirty(phys_page));
+
+    // Faulting CASAL on unmapped address MUST rebalance lse_in_flight back to 0 via SignalHandler!
+    ctx_cas.r[3] = 0x00000000U;  // Guarded zero page -> SIGSEGV/SIGBUS
+    GuestFaultRecord cas_fault{};
+    CHECK(!fx.backend.ExecuteGuarded(&ctx_cas, k_cas_fn, &cas_fault));
+    CHECK(fx.backend.reservation_table()
+              .GranuleFor(0x00000000U)
+              .lse_in_flight.load(std::memory_order_acquire) == 0U);
+  }
+
+  SECTION("CPU-NEW-04: Java-mode VSCR.NJ==0 keeps FPCR.AH==0 while preserving 12b RPRES") {
+    HIRBuilder b_vmx;
+    auto* v0 = b_vmx.LoadContext(static_cast<std::uint32_t>(OffsetOfVr(0U)), TypeName::kVec128);
+    auto* v1 = b_vmx.LoadContext(static_cast<std::uint32_t>(OffsetOfVr(1U)), TypeName::kVec128);
+    auto* neg_v = b_vmx.VecNeg(v0, VecLaneType::kFloat32);
+    auto* min_v = b_vmx.VecMin(v0, v1, VecLaneType::kFloat32);
+    auto* rec_v = b_vmx.VecRecip(v1);
+    auto* rsq_v = b_vmx.VecRsqrt(v1);
+    // Keep FpcrMode::kVmx active after VecRsqrt with one more VMX op, then inspect host FPCR!
+    auto* add_v = b_vmx.VecAdd(rec_v, rsq_v, VecLaneType::kFloat32);
+    b_vmx.StoreContext(static_cast<std::uint32_t>(OffsetOfVr(2U)), neg_v);
+    b_vmx.StoreContext(static_cast<std::uint32_t>(OffsetOfVr(3U)), min_v);
+    b_vmx.StoreContext(static_cast<std::uint32_t>(OffsetOfVr(4U)), rec_v);
+    b_vmx.StoreContext(static_cast<std::uint32_t>(OffsetOfVr(5U)), rsq_v);
+    b_vmx.StoreContext(static_cast<std::uint32_t>(OffsetOfVr(6U)), add_v);
+    b_vmx.Return();
+    b_vmx.Finalize();
+    constexpr std::uint32_t k_java_fn = 0x821D4000U;
+    REQUIRE(fx.backend.CompileHIR(b_vmx.Module(), k_java_fn, "java_vmx_fpcr").ok);
+
+    // Also verify PPCFPSCR::ComputeHostVmxFpcr vs EmitSyncVmxFpcr directly on NJ==0:
+    PPCContext ctx = fx.MakeCtx();
+    ctx.vscr = 0U;  // VSCR.NJ == 0 (Java / IEEE mode!)
+    const std::array<std::uint32_t, 4> java_v0 = {0x7FC00001U, 0x00000001U, 0x80000000U,
+                                                  0x3F800000U};  // +qNaN, denorm, -0.0, 1.0
+    const std::array<float, 4> java_v1 = {2.0F, 4.0F, 0.0F, 0.25F};
+    std::memcpy(ctx.v[0].u32, java_v0.data(), sizeof(java_v0));
+    std::memcpy(ctx.v[1].f32, java_v1.data(), sizeof(java_v1));
+    REQUIRE(fx.backend.Execute(&ctx, k_java_fn));
+
+    // In IEEE / Java mode (FPCR.AH == 0, FZ == 0):
+    // - FNEG(+qNaN = 0x7FC00001) flips the sign bit to 0xFFC00001 (FPCR.AH=1 would suppress NaN
+    //   sign-flip!).
+    // - Denormal lane 1 (0x00000001) is NOT flushed to zero!
+    CHECK(ctx.v[2].u32[0] == 0xFFC00001U);
+    CHECK(ctx.v[2].u32[1] == 0x80000001U);
+    CHECK(ctx.v[3].u32[1] == 0x00000001U);
+    // Java-mode cold FRECPS/FRSQRTS NR fallback achieves >= 16-bit (> 12-bit Xenon) precision and
+    // preserves +Inf on +0.0!
+    CHECK(std::abs(ctx.v[4].f32[1] - 0.25F) <= (0.25F / 4096.0F));
+    CHECK(std::isinf(ctx.v[4].f32[2]));
+    CHECK(std::abs(ctx.v[5].f32[1] - 0.5F) <= (0.5F / 4096.0F));
+    CHECK(std::isinf(ctx.v[5].f32[2]));
+    CHECK(std::abs(ctx.v[5].f32[3] - 2.0F) <= (2.0F / 4096.0F));
+  }
+
+  SECTION("Typed 8/16/64-bit MMIO range works seamlessly through MAP_JIT fastmem traps") {
+    constexpr std::uint32_t k_typed_va = 0x7FEC0000U;
+    std::uint32_t observed_r_width = 0U;
+    std::uint32_t observed_w_width = 0U;
+    std::uint64_t observed_w_val = 0ULL;
+    REQUIRE(fx.mem.mmio_registry().RegisterTypedRange(
+        k_typed_va, 0x100U,
+        [&](std::uint32_t /*addr*/, std::uint32_t width) -> std::uint64_t {
+          observed_r_width = width;
+          if (width == 1U) {
+            return 0x5AU;
+          }
+          if (width == 2U) {
+            return 0xCAFEU;
+          }
+          return 0x0123456789ABCDEFULL;
+        },
+        [&](std::uint32_t /*addr*/, std::uint64_t val, std::uint32_t width) {
+          observed_w_width = width;
+          observed_w_val = val;
+        },
+        "jit_typed_mmio"));
+
+    // Use a fresh standalone A64Emitter without backend mmio_read32_fn override so fastmem traps
+    // route directly into MmioRegistry::Read8/16/64 & Write8/16/64!
+    A64CodeCache local_cache;
+    REQUIRE(local_cache.Initialize({.pool_size_bytes = 2ULL * 1024ULL * 1024ULL}));
+    A64Emitter em(A64CpuFeatures::DetectHost());
+    A64RuntimeEnv env{};
+    env.memory = &fx.mem;
+    env.code_cache = &local_cache;
+    env.fastmem_mmio_enabled = true;
+    em.SetRuntimeEnv(env);
+    void* thunk = em.EmitHostToGuestThunk(local_cache);
+    REQUIRE(thunk != nullptr);
+
+    HIRBuilder b;
+    auto* base_ea = b.LoadContext(static_cast<std::uint32_t>(OffsetOfGpr(3U)), TypeName::kInt32);
+    auto* r8 = b.Load(base_ea, TypeName::kInt8, MemFlags::kBigEndian);
+    auto* r16 =
+        b.Load(b.Add(base_ea, b.LoadConstantUint32(2U)), TypeName::kInt16, MemFlags::kBigEndian);
+    auto* r64 =
+        b.Load(b.Add(base_ea, b.LoadConstantUint32(8U)), TypeName::kInt64, MemFlags::kBigEndian);
+    b.Store(b.Add(base_ea, b.LoadConstantUint32(16U)), b.LoadConstantUint64(0xFEDCBA9876543210ULL),
+            MemFlags::kBigEndian);
+    b.StoreContext(static_cast<std::uint32_t>(OffsetOfGpr(4U)), b.ZeroExtend(r8, TypeName::kInt64));
+    b.StoreContext(static_cast<std::uint32_t>(OffsetOfGpr(5U)),
+                   b.ZeroExtend(r16, TypeName::kInt64));
+    b.StoreContext(static_cast<std::uint32_t>(OffsetOfGpr(6U)), r64);
+    b.Return();
+    b.Finalize();
+
+    PassManager pm;
+    pm.AddPass<ControlFlowAnalysisPass>();
+    pm.AddPass<RegisterAllocationPass>();
+    (void)pm.Run(b.Module());
+
+    const A64EmitOutput out = em.EmitModule(b.Module());
+    REQUIRE(out.ok);
+    void* code = local_cache.CommitCode(out.words);
+    REQUIRE(code != nullptr);
+
+    PPCContext ctx = fx.MakeCtx();
+    ctx.r[3] = k_typed_va;
+    ScopedActiveGuestContext scope(&ctx, &fx.mem, &local_cache);
+    using EntryFn = void (*)(PPCContext*, void*);
+    reinterpret_cast<EntryFn>(thunk)(&ctx, code);
+
+    CHECK(ctx.r[4] == 0x5AULL);
+    CHECK(ctx.r[5] == 0xCAFEULL);
+    CHECK(ctx.r[6] == 0x0123456789ABCDEFULL);
+    CHECK(observed_r_width == 8U);
+    CHECK(observed_w_width == 8U);
+    CHECK(observed_w_val == 0xFEDCBA9876543210ULL);
   }
 }

@@ -57,7 +57,9 @@ void EmitFpLoad(PpcEmitContext& ctx, const DecodedInstr& instr, bool is_single, 
   if (is_single) {
     hir::HIRValue* raw32 = b.Load(ea32, hir::TypeName::kInt32, hir::MemFlags::kBigEndian);
     hir::HIRValue* f32 = b.Cast(raw32, hir::TypeName::kFloat32);
-    ctx.StoreFpr(instr.rd, b.Convert(f32, hir::TypeName::kFloat64));
+    hir::HIRValue* widened = b.Convert(f32, hir::TypeName::kFloat64);
+    widened->SetFlag(hir::ValueFlags::kKnownExactFloat32);
+    ctx.StoreFpr(instr.rd, widened);
   } else {
     hir::HIRValue* raw64 = b.Load(ea32, hir::TypeName::kInt64, hir::MemFlags::kBigEndian);
     ctx.StoreFpr(instr.rd, b.Cast(raw64, hir::TypeName::kFloat64));

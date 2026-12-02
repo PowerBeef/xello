@@ -1,0 +1,136 @@
+# Copyright (c) 2026 Xello Contributors
+# SPDX-License-Identifier: BSD-3-Clause
+# Clean-room hardware-derived micro-test ROM & deterministic golden manifest.
+# Zero proprietary code, firmware, keys, or retail assets; zero GPL/libxenon code.
+
+suite_id = "hw_xenos_edram_alias"
+subsystem = "gpu-common + gpu-metal4 (eDRAM + PM4)"
+description = "Xenos 10 MiB 80x16 eDRAM addressing, 7e3 & 20e4 pack/unpack, depth column 0..39<->40..79 swap, AS_16_16_16_16 32bpp stride, 10-bit PWL gamma, and PM4 RB_COPY_CONTROL"
+output_word_count = 24
+expected_crc32 = "0xE7596BB6"
+
+pm4_words = [
+  "0x00022000", "0x00000500", "0x00030000", "0x000102D0", "0x00002208", "0x00000004",
+  "0xC0003600", "0x00030084", "0x00032318", "0x00100000", "0x01200000", "0x02D00500",
+  "0x00001F82", "0x00002208", "0x00000006", "0xC0003600", "0x00030088",
+]
+
+[[checks]]
+word_index = 0
+name = "edram_total_bytes_10mib"
+expected = "0x00A00000"
+
+[[checks]]
+word_index = 1
+name = "edram_tile_index_mod2048_wrap"
+expected = "0x00000002"
+
+[[checks]]
+word_index = 2
+name = "edram_color_tile_offset_79_15"
+expected = "0x000013FC"
+
+[[checks]]
+word_index = 3
+name = "edram_sample_offset_85_19_1x"
+expected = "0x000157D4"
+
+[[checks]]
+word_index = 4
+name = "float_7e3_exhaustive_1024_roundtrip"
+expected = "0x00000400"
+
+[[checks]]
+word_index = 5
+name = "float_7e3_min_subnormal_f32"
+expected = "0x3B000000"
+
+[[checks]]
+word_index = 6
+name = "float_7e3_max_31_875_f32"
+expected = "0x41FF0000"
+
+[[checks]]
+word_index = 7
+name = "pack_7e3_rgb10a2_hdr"
+expected = "0xC80603FF"
+
+[[checks]]
+word_index = 8
+name = "pack_d24fs8_0_75_stencil_0xa5"
+expected = "0xE80000A5"
+
+[[checks]]
+word_index = 9
+name = "float_20e4_min_subnormal_roundtrip"
+expected = "0x0001005A"
+
+[[checks]]
+word_index = 10
+name = "float_20e4_min_subnormal_f32"
+expected = "0x2E800000"
+
+[[checks]]
+word_index = 11
+name = "edram_depth_col_swap_0_vs_40"
+expected = "0x00A00000"
+
+[[checks]]
+word_index = 12
+name = "edram_depth_col_swap_39_vs_79"
+expected = "0x13FC135C"
+
+[[checks]]
+word_index = 13
+name = "color_rt_64bpp_format_bitmask"
+expected = "0x000080A0"
+
+[[checks]]
+word_index = 14
+name = "pitch_tiles_1280_fmt10_as16_32bpp"
+expected = "0x00000010"
+
+[[checks]]
+word_index = 15
+name = "pitch_tiles_1280_fmt12_vs_fmt7"
+expected = "0x00100020"
+
+[[checks]]
+word_index = 16
+name = "pwl_gamma_knot_1_16_to_0_25"
+expected = "0x3E800000"
+
+[[checks]]
+word_index = 17
+name = "pwl_gamma_knot_1_8_to_0_375"
+expected = "0x3EC00000"
+
+[[checks]]
+word_index = 18
+name = "pwl_gamma_knot_1_2_to_0_75"
+expected = "0x3F400000"
+
+[[checks]]
+word_index = 19
+name = "pwl_gamma_10bit_lut_crc32"
+expected = "0xE4BA1C0D"
+
+[[checks]]
+word_index = 20
+name = "pm4_cp_draw_and_resolve_counts"
+expected = "0x00010001"
+
+[[checks]]
+word_index = 21
+name = "pm4_resolve_dest_base_phys"
+expected = "0x01200000"
+
+[[checks]]
+word_index = 22
+name = "pm4_resolve_src_and_dest_formats"
+expected = "0x0003003F"
+
+[[checks]]
+word_index = 23
+name = "edram_two_tier_alias_escalation"
+expected = "0x00010011"

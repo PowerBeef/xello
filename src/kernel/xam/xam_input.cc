@@ -18,6 +18,21 @@ namespace xello::kernel::xam {
 namespace {
 
 constexpr std::uint32_t input_flag_gamepad = 0x00000001U;
+constexpr std::uint32_t input_flag_any_user = 0x01000000U;
+
+[[nodiscard]] bool IsGuestWritable(const memory::Memory& memory, std::uint32_t guest_addr,
+                                   std::size_t size) noexcept {
+  if (!memory.IsInitialized() || guest_addr == 0U || size == 0U) {
+    return false;
+  }
+  const std::uint64_t end = static_cast<std::uint64_t>(guest_addr) + size;
+  if (end > 0x100000000ULL) {
+    return false;
+  }
+  const auto& spt = memory.shadow_page_table();
+  return spt.LoadAddress(guest_addr).IsWritable() &&
+         spt.LoadAddress(static_cast<std::uint32_t>(end - 1ULL)).IsWritable();
+}
 
 [[nodiscard]] GuestXInputGamepad ToGuestGamepad(const hid::XInputGamepad& src) noexcept {
   GuestXInputGamepad dst{};
@@ -48,7 +63,8 @@ constexpr std::uint32_t input_flag_gamepad = 0x00000001U;
 void HandleGetCapabilitiesCommon(KernelState& ks, cpu::ppc::PPCContext& ctx,
                                  std::uint32_t user_index, std::uint32_t flags,
                                  std::uint32_t caps_guest_ptr) {
-  if (caps_guest_ptr == 0U || ks.memory() == nullptr || !ks.memory()->IsInitialized()) {
+  if (caps_guest_ptr == 0U || ks.memory() == nullptr ||
+      !IsGuestWritable(*ks.memory(), caps_guest_ptr, sizeof(GuestXInputCapabilities))) {
     ReturnU32(ctx, x_error_invalid_parameter);
     return;
   }
@@ -58,10 +74,18 @@ void HandleGetCapabilitiesCommon(KernelState& ks, cpu::ppc::PPCContext& ctx,
     return;
   }
 
-  // Mask flags down to gamepad bit when probing standard controller capabilities.
-  const std::uint32_t sanitized_flags =
-      (flags == 0U || (flags & input_flag_gamepad) != 0U) ? (flags & input_flag_gamepad) : flags;
-  const std::uint32_t resolved_user = ResolveInputUserIndex(*hid, user_index);
+  // Non-gamepad peripheral probes (XINPUT_FLAG_KEYBOARD = 0x02, XINPUT_FLAG_MIC = 0x20, etc.)
+  // report ERROR_DEVICE_NOT_CONNECTED cleanly rather than ERROR_INVALID_PARAMETER.
+  const std::uint32_t dev_type_flags = flags & 0x000000FFU;
+  if (dev_type_flags != 0U && (dev_type_flags & input_flag_gamepad) == 0U) {
+    ReturnU32(ctx, x_error_device_not_connected);
+    return;
+  }
+
+  const std::uint32_t sanitized_flags = dev_type_flags & input_flag_gamepad;
+  const std::uint32_t requested_user =
+      ((flags & input_flag_any_user) != 0U) ? hid::user_index_any : user_index;
+  const std::uint32_t resolved_user = ResolveInputUserIndex(*hid, requested_user);
 
   hid::XInputCapabilities host_caps{};
   const hid::InputResult res = hid->GetCapabilities(resolved_user, sanitized_flags, &host_caps);

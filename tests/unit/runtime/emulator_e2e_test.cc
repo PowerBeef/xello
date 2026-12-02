@@ -1274,6 +1274,11 @@ TEST_CASE("BUG-15: TitleProfile CVars re-sync to live Emulator subsystems on lau
   const bool prev_hdr_edr = cvars.Get<bool>("gpu.hdr_edr").value_or(true);
   const std::int64_t prev_target_fps = cvars.Get<std::int64_t>("gpu.target_fps").value_or(120);
   const std::int64_t prev_license = cvars.Get<std::int64_t>("xam.license_mask").value_or(-1);
+  auto lic_cvar = cvars.Register<std::int64_t>("xam", "license_mask", -1);
+  auto upscaler_cvar = cvars.Register<std::string>("gpu", "upscaler", std::string("spatial"));
+  auto hdr_cvar = cvars.Register<bool>("gpu", "hdr_edr", true);
+  auto fps_cvar = cvars.Register<std::int64_t>("gpu", "target_fps", 120);
+  lic_cvar.ResetToDefault();
 
   ScopedTempDir tmp("bug15_profile_sync");
   const fs::path profiles_dir = tmp.path / "profiles";
@@ -1316,10 +1321,14 @@ TEST_CASE("BUG-15: TitleProfile CVars re-sync to live Emulator subsystems on lau
   emu.Shutdown();
 
   // Restore global CVars cleanly so subsequent tests see baseline defaults.
-  (void)cvars.Set("gpu.upscaler", prev_upscaler, xello::base::CVarSource::kRuntimeOverride);
-  (void)cvars.Set("gpu.hdr_edr", prev_hdr_edr, xello::base::CVarSource::kRuntimeOverride);
-  (void)cvars.Set("gpu.target_fps", prev_target_fps, xello::base::CVarSource::kRuntimeOverride);
-  (void)cvars.Set("xam.license_mask", prev_license, xello::base::CVarSource::kRuntimeOverride);
+  upscaler_cvar.ResetToDefault();
+  hdr_cvar.ResetToDefault();
+  fps_cvar.ResetToDefault();
+  lic_cvar.ResetToDefault();
+  (void)prev_upscaler;
+  (void)prev_hdr_edr;
+  (void)prev_target_fps;
+  (void)prev_license;
 }
 
 TEST_CASE(
@@ -1456,4 +1465,44 @@ TEST_CASE(
   // Shutdown().
   CHECK(emu.graphics_system()->ActiveTitleId() == 0x5841144CU);
   emu.Shutdown();
+}
+
+TEST_CASE(
+    "KRN-NEW-05 & APP-NEW-02: ScopedSharedLifecycleLock + AcquireSubsystemSnapshot and "
+    "memory.scribble_heap CVar registration",
+    "[runtime][emulator][e2e][sprint5]") {
+  auto& cvars = xello::base::CVarRegistry::Instance();
+  xello::memory::RegisterMemoryCVars();
+  auto scribble_cvar = cvars.Register<bool>("memory", "scribble_heap", false);
+  scribble_cvar.ResetToDefault();
+  REQUIRE(scribble_cvar.Set(true, xello::base::CVarSource::kProfileToml));
+
+  EmulatorConfig cfg{};
+  cfg.gpu_backend = GpuBackendKind::kNull;
+  cfg.audio_backend = AudioBackendKind::kNull;
+  cfg.input_backend = InputBackendKind::kNull;
+  cfg.enable_vblank_thread = false;
+  cfg.enable_audio_pump = false;
+  cfg.enable_aot_cache = false;
+
+  Emulator emu;
+  REQUIRE(emu.Initialize(cfg));
+  REQUIRE(emu.memory() != nullptr);
+  CHECK(emu.memory()->Config().scribble_heap);
+
+  {
+    Emulator::ScopedSharedLifecycleLock guard(emu);
+    const Emulator::SubsystemSnapshot snap = emu.AcquireSubsystemSnapshot();
+    CHECK(snap.memory.get() == emu.memory());
+    CHECK(snap.graphics_system.get() == emu.graphics_system());
+    CHECK(snap.audio_system.get() == emu.audio_system());
+    CHECK(snap.input_system.get() == emu.input_system());
+    CHECK(snap.kernel_state.get() == emu.kernel_state());
+  }
+
+  emu.SetResolutionScale(3U);
+  CHECK(emu.GetResolutionScale() == 3U);
+
+  emu.Shutdown();
+  scribble_cvar.ResetToDefault();
 }

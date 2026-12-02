@@ -100,6 +100,7 @@ inline constexpr std::uint32_t x_file_alignment_information = 17U;
 inline constexpr std::uint32_t x_file_all_information = 18U;
 inline constexpr std::uint32_t x_file_allocation_information = 19U;
 inline constexpr std::uint32_t x_file_end_of_file_information = 20U;
+inline constexpr std::uint32_t x_file_completion_information = 30U;
 inline constexpr std::uint32_t x_file_network_open_information = 34U;
 inline constexpr std::uint32_t x_file_attribute_tag_information = 35U;
 
@@ -142,6 +143,13 @@ struct GuestIoStatusBlock {
 };
 static_assert(sizeof(GuestIoStatusBlock) == 8U);
 static_assert(std::is_trivially_copyable_v<GuestIoStatusBlock>);
+
+struct GuestFileCompletionInfo {
+  base::be<std::uint32_t> port_handle;
+  base::be<std::uint32_t> key_context;
+};
+static_assert(sizeof(GuestFileCompletionInfo) == 8U);
+static_assert(std::is_trivially_copyable_v<GuestFileCompletionInfo>);
 
 struct GuestMemoryBasicInfo {
   base::be<std::uint32_t> base_address;

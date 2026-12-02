@@ -2,12 +2,16 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 #include "xello/base/bit_ops.h"
+#include "xello/base/endian.h"
 #include "xello/cpu/hir/hir_pass.h"
 
 #include "passes/hir_scratch.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstdint>
+#include <ranges>
+#include <utility>
 
 namespace xello::cpu::hir {
 
@@ -879,6 +883,671 @@ bool FuseLlScIdioms(HIRModule& module) {
   return changed;
 }
 
+// ============================================================================
+// Stage 4 (CPU-OPT-7): Rosetta-1 Register-Resident Big-Endian Swap Elimination
+// & Natural-Loop REV Hoisting
+// ============================================================================
+
+enum class SwapDomain : std::uint8_t {
+  kNone = 0U,
+  kSwap16 = 1U,
+  kSwap32 = 2U,
+  kSwap64 = 3U,
+  kSwapVec128 = 4U,
+};
+
+[[nodiscard]] constexpr SwapDomain DomainOfType(TypeName ty) noexcept {
+  switch (ty) {
+    case TypeName::kInt16:
+      return SwapDomain::kSwap16;
+    case TypeName::kInt32:
+    case TypeName::kFloat32:
+      return SwapDomain::kSwap32;
+    case TypeName::kInt64:
+    case TypeName::kFloat64:
+      return SwapDomain::kSwap64;
+    case TypeName::kVec128:
+      return SwapDomain::kSwapVec128;
+    default:
+      return SwapDomain::kNone;
+  }
+}
+
+[[nodiscard]] HIRValue* ByteSwapConstant(HIRModule& module, HIRValue* c) {
+  if (c == nullptr || !c->IsConstant()) {
+    return nullptr;
+  }
+  switch (c->type) {
+    case TypeName::kInt16:
+      return module.CreateConstantUint16(xello::base::ByteSwap(c->ConstantUint16()));
+    case TypeName::kInt32:
+      return module.CreateConstantUint32(xello::base::ByteSwap(c->ConstantUint32()));
+    case TypeName::kInt64:
+      return module.CreateConstantUint64(xello::base::ByteSwap(c->ConstantUint64()));
+    case TypeName::kFloat32:
+      return module.CreateConstantFloat32(
+          std::bit_cast<float>(xello::base::ByteSwap(c->ConstantUint32())));
+    case TypeName::kFloat64:
+      return module.CreateConstantFloat64(
+          std::bit_cast<double>(xello::base::ByteSwap(c->ConstantUint64())));
+    case TypeName::kVec128: {
+      const auto w = c->ConstantVec128().AsU32();
+      return module.CreateConstantVec128(
+          Vec128::FromU32(xello::base::ByteSwap(w[0]), xello::base::ByteSwap(w[1]),
+                          xello::base::ByteSwap(w[2]), xello::base::ByteSwap(w[3])));
+    }
+    default:
+      return nullptr;
+  }
+}
+
+bool EliminateRedundantBigEndianSwaps(HIRModule& module) {
+  bool changed = false;
+
+  // 1. Fold standalone constant kBigEndian stores at compile time:
+  //    Store(ea, C, kBigEndian) -> Store(ea, bswap(C), flags & ~kBigEndian).
+  for (HIRBlock* b = module.EntryBlock(); b != nullptr; b = b->next) {
+    for (HIRInstr* instr = b->instr_head; instr != nullptr; instr = instr->next) {
+      if (instr->opcode != Opcode::kStore) {
+        continue;
+      }
+      const auto flags = static_cast<MemFlags>(instr->flags);
+      if (!HasMemFlag(flags, MemFlags::kBigEndian) || HasMemFlag(flags, MemFlags::kVolatile)) {
+        continue;
+      }
+      HIRValue* val = instr->src2.value;
+      if (val != nullptr && val->IsConstant() && TypeByteSize(val->type) > 1U) {
+        if (HIRValue* swapped = ByteSwapConstant(module, val); swapped != nullptr) {
+          instr->SetSrc2(swapped);
+          instr->flags &=
+              static_cast<std::uint16_t>(~static_cast<std::uint16_t>(MemFlags::kBigEndian));
+          changed = true;
+        }
+      }
+    }
+  }
+
+  // 2. Connected-component analysis over register-resident lane-preserving BE value graphs:
+  //    - Raw copies (lwz->stw, lhz->sth, ld->std, lfs->stfs, lfd->stfd, lvx->stvx)
+  //    - Equality / inequality comparisons (CompareEq / CompareNe against constants or BE peers)
+  //    - Bitwise & lane-preserving DAGs (And/Or/Xor/Not, Select, VecAnd/Or/Xor/Not/AndNot/Select)
+  const std::uint32_t value_bound = module.ValueCount();
+  if (value_bound == 0U) {
+    return changed;
+  }
+
+  detail::SmallBuffer<std::uint8_t, 512U> visited;
+  visited.Resize(value_bound, 0U);
+
+  detail::SmallBuffer<HIRValue*, 64U> comp_values;
+  detail::SmallBuffer<HIRInstr*, 32U> comp_stores;
+  detail::SmallBuffer<HIRInstr*, 16U> comp_cmps;
+
+  auto push_unique_instr = [](auto& buf, HIRInstr* ins) {
+    for (HIRInstr* existing : buf) {
+      if (existing == ins) {
+        return;
+      }
+    }
+    buf.PushBack(ins);
+  };
+
+  for (HIRBlock* b = module.EntryBlock(); b != nullptr; b = b->next) {
+    for (HIRInstr* seed_instr = b->instr_head; seed_instr != nullptr;
+         seed_instr = seed_instr->next) {
+      if (seed_instr->opcode != Opcode::kLoad || seed_instr->dest == nullptr) {
+        continue;
+      }
+      const auto seed_flags = static_cast<MemFlags>(seed_instr->flags);
+      if (!HasMemFlag(seed_flags, MemFlags::kBigEndian) ||
+          HasMemFlag(seed_flags, MemFlags::kVolatile)) {
+        continue;
+      }
+      HIRValue* seed_val = seed_instr->dest;
+      const SwapDomain dom = DomainOfType(seed_val->type);
+      if (dom == SwapDomain::kNone || seed_val->ordinal >= value_bound ||
+          visited[seed_val->ordinal] != 0U) {
+        continue;
+      }
+
+      comp_values.Clear();
+      comp_stores.Clear();
+      comp_cmps.Clear();
+
+      auto enqueue = [&](HIRValue* v) {
+        if (v != nullptr && !v->IsConstant() && v->ordinal < value_bound &&
+            visited[v->ordinal] == 0U) {
+          visited[v->ordinal] = 1U;
+          comp_values.PushBack(v);
+        }
+      };
+
+      enqueue(seed_val);
+      bool valid = true;
+      bool has_load = false;
+
+      for (std::size_t q_idx = 0U; q_idx < comp_values.Size(); ++q_idx) {
+        HIRValue* v = comp_values[q_idx];
+        if (v->def == nullptr || DomainOfType(v->type) != dom || HasFlagConsumer(v) ||
+            !v->HasUses()) {
+          valid = false;
+          continue;
+        }
+
+        HIRInstr* def = v->def;
+        switch (def->opcode) {
+          case Opcode::kLoad: {
+            const auto lf = static_cast<MemFlags>(def->flags);
+            if (!HasMemFlag(lf, MemFlags::kBigEndian) || HasMemFlag(lf, MemFlags::kVolatile)) {
+              valid = false;
+            } else {
+              has_load = true;
+            }
+            break;
+          }
+          case Opcode::kAssign:
+          case Opcode::kCast: {
+            HIRValue* s1 = def->src1.value;
+            if (s1 == nullptr || DomainOfType(s1->type) != dom) {
+              valid = false;
+            } else if (!s1->IsConstant()) {
+              enqueue(s1);
+            }
+            break;
+          }
+          case Opcode::kNot: {
+            HIRValue* s1 = def->src1.value;
+            if (!IsIntegerType(v->type) || s1 == nullptr || DomainOfType(s1->type) != dom) {
+              valid = false;
+            } else if (!s1->IsConstant()) {
+              enqueue(s1);
+            }
+            break;
+          }
+          case Opcode::kAnd:
+          case Opcode::kOr:
+          case Opcode::kXor: {
+            HIRValue* s1 = def->src1.value;
+            HIRValue* s2 = def->src2.value;
+            if (!IsIntegerType(v->type) || s1 == nullptr || s2 == nullptr ||
+                DomainOfType(s1->type) != dom || DomainOfType(s2->type) != dom) {
+              valid = false;
+            } else {
+              if (!s1->IsConstant()) {
+                enqueue(s1);
+              }
+              if (!s2->IsConstant()) {
+                enqueue(s2);
+              }
+            }
+            break;
+          }
+          case Opcode::kSelect: {
+            HIRValue* s2 = def->src2.value;
+            HIRValue* s3 = def->src3.value;
+            if (s2 == nullptr || s3 == nullptr || DomainOfType(s2->type) != dom ||
+                DomainOfType(s3->type) != dom) {
+              valid = false;
+            } else {
+              if (!s2->IsConstant()) {
+                enqueue(s2);
+              }
+              if (!s3->IsConstant()) {
+                enqueue(s3);
+              }
+            }
+            break;
+          }
+          case Opcode::kVecNot: {
+            HIRValue* s1 = def->src1.value;
+            if (dom != SwapDomain::kSwapVec128 || s1 == nullptr || DomainOfType(s1->type) != dom) {
+              valid = false;
+            } else if (!s1->IsConstant()) {
+              enqueue(s1);
+            }
+            break;
+          }
+          case Opcode::kVecAnd:
+          case Opcode::kVecAndNot:
+          case Opcode::kVecOr:
+          case Opcode::kVecXor: {
+            HIRValue* s1 = def->src1.value;
+            HIRValue* s2 = def->src2.value;
+            if (dom != SwapDomain::kSwapVec128 || s1 == nullptr || s2 == nullptr ||
+                DomainOfType(s1->type) != dom || DomainOfType(s2->type) != dom) {
+              valid = false;
+            } else {
+              if (!s1->IsConstant()) {
+                enqueue(s1);
+              }
+              if (!s2->IsConstant()) {
+                enqueue(s2);
+              }
+            }
+            break;
+          }
+          case Opcode::kVecSelect: {
+            HIRValue* s1 = def->src1.value;
+            HIRValue* s2 = def->src2.value;
+            HIRValue* s3 = def->src3.value;
+            if (dom != SwapDomain::kSwapVec128 || s1 == nullptr || s2 == nullptr || s3 == nullptr ||
+                DomainOfType(s1->type) != dom || DomainOfType(s2->type) != dom ||
+                DomainOfType(s3->type) != dom) {
+              valid = false;
+            } else {
+              if (!s1->IsConstant()) {
+                enqueue(s1);
+              }
+              if (!s2->IsConstant()) {
+                enqueue(s2);
+              }
+              if (!s3->IsConstant()) {
+                enqueue(s3);
+              }
+            }
+            break;
+          }
+          default:
+            valid = false;
+            break;
+        }
+
+        // Inspect all uses of `v`.
+        for (const Use* u = v->use_head; u != nullptr; u = u->next) {
+          HIRInstr* user = u->instr;
+          if (user == nullptr) {
+            valid = false;
+            continue;
+          }
+          switch (user->opcode) {
+            case Opcode::kStore: {
+              const auto sf = static_cast<MemFlags>(user->flags);
+              if (u->operand_index != 2U || !HasMemFlag(sf, MemFlags::kBigEndian) ||
+                  HasMemFlag(sf, MemFlags::kVolatile)) {
+                valid = false;
+              } else {
+                push_unique_instr(comp_stores, user);
+              }
+              break;
+            }
+            case Opcode::kCompareEq:
+            case Opcode::kCompareNe: {
+              if (!IsIntegerType(v->type) || (u->operand_index != 1U && u->operand_index != 2U) ||
+                  HasFlagConsumer(user->dest)) {
+                valid = false;
+                break;
+              }
+              HIRValue* peer = (u->operand_index == 1U) ? user->src2.value : user->src1.value;
+              if (peer == nullptr || DomainOfType(peer->type) != dom) {
+                valid = false;
+                break;
+              }
+              if (!peer->IsConstant()) {
+                enqueue(peer);
+              }
+              push_unique_instr(comp_cmps, user);
+              break;
+            }
+            case Opcode::kAssign:
+            case Opcode::kCast:
+              if (u->operand_index == 1U && user->dest != nullptr &&
+                  DomainOfType(user->dest->type) == dom) {
+                enqueue(user->dest);
+              } else {
+                valid = false;
+              }
+              break;
+            case Opcode::kNot:
+              if (u->operand_index == 1U && user->dest != nullptr &&
+                  IsIntegerType(user->dest->type) && DomainOfType(user->dest->type) == dom) {
+                enqueue(user->dest);
+              } else {
+                valid = false;
+              }
+              break;
+            case Opcode::kAnd:
+            case Opcode::kOr:
+            case Opcode::kXor:
+              if ((u->operand_index == 1U || u->operand_index == 2U) && user->dest != nullptr &&
+                  IsIntegerType(user->dest->type) && DomainOfType(user->dest->type) == dom) {
+                enqueue(user->dest);
+              } else {
+                valid = false;
+              }
+              break;
+            case Opcode::kSelect:
+              if ((u->operand_index == 2U || u->operand_index == 3U) && user->dest != nullptr &&
+                  DomainOfType(user->dest->type) == dom) {
+                enqueue(user->dest);
+              } else {
+                valid = false;
+              }
+              break;
+            case Opcode::kVecNot:
+              if (u->operand_index == 1U && dom == SwapDomain::kSwapVec128 &&
+                  user->dest != nullptr) {
+                enqueue(user->dest);
+              } else {
+                valid = false;
+              }
+              break;
+            case Opcode::kVecAnd:
+            case Opcode::kVecAndNot:
+            case Opcode::kVecOr:
+            case Opcode::kVecXor:
+              if ((u->operand_index == 1U || u->operand_index == 2U) &&
+                  dom == SwapDomain::kSwapVec128 && user->dest != nullptr) {
+                enqueue(user->dest);
+              } else {
+                valid = false;
+              }
+              break;
+            case Opcode::kVecSelect:
+              if (u->operand_index >= 1U && u->operand_index <= 3U &&
+                  dom == SwapDomain::kSwapVec128 && user->dest != nullptr) {
+                enqueue(user->dest);
+              } else {
+                valid = false;
+              }
+              break;
+            default:
+              valid = false;
+              break;
+          }
+        }
+      }
+
+      if (!valid || !has_load) {
+        continue;
+      }
+
+      // Valid lane-preserving BE component! Clear kBigEndian on boundary loads/stores and
+      // byte-swap all participating constants at compile time.
+      constexpr auto k_clear_be =
+          static_cast<std::uint16_t>(~static_cast<std::uint16_t>(MemFlags::kBigEndian));
+
+      auto swap_src_if_const = [&](HIRInstr* ins, std::uint8_t op_idx) {
+        HIRValue* cur = ins->GetSrcValue(op_idx);
+        if (cur != nullptr && cur->IsConstant()) {
+          if (HIRValue* swapped = ByteSwapConstant(module, cur); swapped != nullptr) {
+            ins->SetSrcValue(op_idx, swapped);
+          }
+        }
+      };
+
+      for (HIRValue* v : comp_values) {
+        HIRInstr* def = v->def;
+        switch (def->opcode) {
+          case Opcode::kLoad:
+            def->flags &= k_clear_be;
+            break;
+          case Opcode::kAssign:
+          case Opcode::kCast:
+          case Opcode::kNot:
+          case Opcode::kVecNot:
+            swap_src_if_const(def, 1U);
+            break;
+          case Opcode::kAnd:
+          case Opcode::kOr:
+          case Opcode::kXor:
+          case Opcode::kVecAnd:
+          case Opcode::kVecAndNot:
+          case Opcode::kVecOr:
+          case Opcode::kVecXor:
+            swap_src_if_const(def, 1U);
+            swap_src_if_const(def, 2U);
+            break;
+          case Opcode::kSelect:
+            swap_src_if_const(def, 2U);
+            swap_src_if_const(def, 3U);
+            break;
+          case Opcode::kVecSelect:
+            swap_src_if_const(def, 1U);
+            swap_src_if_const(def, 2U);
+            swap_src_if_const(def, 3U);
+            break;
+          default:
+            break;
+        }
+      }
+
+      for (HIRInstr* st : comp_stores) {
+        st->flags &= k_clear_be;
+      }
+      for (HIRInstr* cmp : comp_cmps) {
+        swap_src_if_const(cmp, 1U);
+        swap_src_if_const(cmp, 2U);
+      }
+
+      changed = true;
+    }
+  }
+
+  return changed;
+}
+
+[[nodiscard]] HIRInstr* FirstBranchOrTerminator(HIRBlock* block) noexcept {
+  for (HIRInstr* i = block->instr_head; i != nullptr; i = i->next) {
+    const auto& info = i->Info();
+    const bool no_ret_call =
+        info.IsCall() && HasCallFlag(static_cast<CallFlags>(i->flags), CallFlags::kNoReturn);
+    if (info.IsBranch() || info.IsTerminator() || no_ret_call) {
+      return i;
+    }
+  }
+  return nullptr;
+}
+
+struct HoistedSwapEntry {
+  HIRValue* orig = nullptr;
+  HIRValue* swapped = nullptr;
+};
+
+bool HoistLoopInvariantBigEndianSwaps(HIRModule& module) {
+  if (!module.IsCfgValid() || module.BlockCount() < 2U) {
+    return false;
+  }
+
+  // Find maximum block ordinal + 1 for flat O(1) bitsets.
+  std::uint32_t max_ord = 0U;
+  for (const HIRBlock* b = module.EntryBlock(); b != nullptr; b = b->next) {
+    max_ord = std::max(max_ord, b->ordinal + 1U);
+  }
+
+  detail::SmallBuffer<HIRBlock*, 32U> headers;
+  detail::SmallBuffer<std::uint8_t, 128U> seen_header;
+  seen_header.Resize(max_ord, 0U);
+
+  for (HIRBlock* b = module.EntryBlock(); b != nullptr; b = b->next) {
+    if (!b->reachable) {
+      continue;
+    }
+    for (const HIREdge* e = b->outgoing_edge_head; e != nullptr; e = e->src_next) {
+      HIRBlock* dst = e->dst;
+      if (dst != nullptr && dst->reachable && dst->Dominates(b) &&
+          seen_header[dst->ordinal] == 0U) {
+        seen_header[dst->ordinal] = 1U;
+        headers.PushBack(dst);
+      }
+    }
+  }
+
+  if (headers.Empty()) {
+    return false;
+  }
+
+  // Process innermost loops first (descending RPO index) so hoisted swaps bubble all the way out
+  // of nested loops into the outermost preheader.
+  std::ranges::sort(
+      headers, [](const HIRBlock* a, const HIRBlock* b) { return a->rpo_index > b->rpo_index; });
+
+  bool changed = false;
+  detail::SmallBuffer<std::uint8_t, 128U> in_loop;
+  detail::SmallBuffer<HIRBlock*, 64U> loop_blocks;
+  detail::SmallBuffer<HoistedSwapEntry, 16U> hoisted_store_swaps;
+
+  for (HIRBlock* header : headers) {
+    in_loop.Clear();
+    in_loop.Resize(max_ord, 0U);
+    loop_blocks.Clear();
+
+    in_loop[header->ordinal] = 1U;
+    loop_blocks.PushBack(header);
+
+    // Reverse-DFS from backedge latches to collect all blocks in the natural loop.
+    for (const HIREdge* e = header->incoming_edge_head; e != nullptr; e = e->dst_next) {
+      HIRBlock* latch = e->src;
+      if (latch != nullptr && latch->reachable && header->Dominates(latch) &&
+          in_loop[latch->ordinal] == 0U) {
+        in_loop[latch->ordinal] = 1U;
+        loop_blocks.PushBack(latch);
+      }
+    }
+
+    bool reducible = true;
+    for (std::size_t q_idx = 1U; q_idx < loop_blocks.Size(); ++q_idx) {
+      HIRBlock* cur = loop_blocks[q_idx];
+      if (!header->Dominates(cur)) {
+        reducible = false;
+        break;
+      }
+      for (const HIREdge* e = cur->incoming_edge_head; e != nullptr; e = e->dst_next) {
+        HIRBlock* pred = e->src;
+        if (pred != nullptr && pred->reachable && in_loop[pred->ordinal] == 0U) {
+          in_loop[pred->ordinal] = 1U;
+          loop_blocks.PushBack(pred);
+        }
+      }
+    }
+    if (!reducible) {
+      continue;
+    }
+
+    // Require a unique reachable outside predecessor `preheader` dominating `header`.
+    HIRBlock* preheader = nullptr;
+    std::uint32_t outside_preds = 0U;
+    for (const HIREdge* e = header->incoming_edge_head; e != nullptr; e = e->dst_next) {
+      HIRBlock* pred = e->src;
+      if (pred == nullptr || !pred->reachable || in_loop[pred->ordinal] != 0U) {
+        continue;
+      }
+      if (preheader != pred) {
+        preheader = pred;
+        ++outside_preds;
+      }
+    }
+    if (outside_preds != 1U || preheader == nullptr || !preheader->Dominates(header)) {
+      continue;
+    }
+
+    // Order loop_blocks in forward RPO so chained invariant Cast -> ByteSwap pairs hoist together.
+    std::ranges::sort(loop_blocks, [](const HIRBlock* a, const HIRBlock* b) {
+      return a->rpo_index < b->rpo_index;
+    });
+
+    auto is_invariant = [&](const HIRValue* val) noexcept -> bool {
+      if (val == nullptr) {
+        return false;
+      }
+      if (val->IsConstant()) {
+        return true;
+      }
+      if (val->def == nullptr || val->def->block == nullptr) {
+        return false;
+      }
+      HIRBlock* def_blk = val->def->block;
+      return def_blk->ordinal < max_ord && in_loop[def_blk->ordinal] == 0U &&
+             def_blk->Dominates(preheader);
+    };
+
+    HIRInstr* insert_pt = FirstBranchOrTerminator(preheader);
+
+    // 1. Hoist explicit loop-invariant kCast / kByteSwap instructions into `preheader`.
+    for (HIRBlock* blk : loop_blocks) {
+      for (HIRInstr* instr = blk->instr_head; instr != nullptr;) {
+        HIRInstr* next = instr->next;
+        if ((instr->opcode == Opcode::kByteSwap || instr->opcode == Opcode::kCast) &&
+            instr->dest != nullptr && !HasFlagConsumer(instr->dest) &&
+            is_invariant(instr->src1.value)) {
+          // Only hoist kCast when it feeds a kByteSwap or is already loop-invariant pure bitcast.
+          bool should_hoist = (instr->opcode == Opcode::kByteSwap);
+          if (!should_hoist) {
+            for (const Use* u = instr->dest->use_head; u != nullptr; u = u->next) {
+              if (u->instr != nullptr && u->instr->opcode == Opcode::kByteSwap) {
+                should_hoist = true;
+                break;
+              }
+            }
+          }
+          if (should_hoist) {
+            blk->RemoveInstr(instr);
+            preheader->InsertBefore(insert_pt, instr);
+            changed = true;
+          }
+        }
+        instr = next;
+      }
+    }
+
+    // 2. Hoist loop-invariant kBigEndian store value byte-swaps into `preheader` and clear
+    //    kBigEndian on the in-loop kStore!
+    hoisted_store_swaps.Clear();
+    for (HIRBlock* blk : loop_blocks) {
+      for (HIRInstr* instr = blk->instr_head; instr != nullptr; instr = instr->next) {
+        if (instr->opcode != Opcode::kStore) {
+          continue;
+        }
+        const auto flags = static_cast<MemFlags>(instr->flags);
+        if (!HasMemFlag(flags, MemFlags::kBigEndian) || HasMemFlag(flags, MemFlags::kVolatile)) {
+          continue;
+        }
+        HIRValue* val = instr->src2.value;
+        if (val == nullptr || val->IsConstant() || TypeByteSize(val->type) <= 1U ||
+            !is_invariant(val)) {
+          continue;
+        }
+
+        HIRValue* swapped_val = nullptr;
+        for (const auto& entry : hoisted_store_swaps) {
+          if (entry.orig == val) {
+            swapped_val = entry.swapped;
+            break;
+          }
+        }
+
+        if (swapped_val == nullptr) {
+          HIRValue* swap_src = val;
+          TypeName swap_ty = val->type;
+          if (IsFloatType(val->type)) {
+            swap_ty = (val->type == TypeName::kFloat32) ? TypeName::kInt32 : TypeName::kInt64;
+            HIRInstr* cast_ins = module.AllocInstr(Opcode::kCast, 0U, instr->guest_pc);
+            HIRValue* cast_val = module.AllocValue(swap_ty);
+            cast_val->def = cast_ins;
+            cast_ins->dest = cast_val;
+            cast_ins->SetSrc1(val);
+            preheader->InsertBefore(insert_pt, cast_ins);
+            swap_src = cast_val;
+          }
+          HIRInstr* swap_ins = module.AllocInstr(Opcode::kByteSwap, 0U, instr->guest_pc);
+          swapped_val = module.AllocValue(swap_ty);
+          swapped_val->def = swap_ins;
+          swap_ins->dest = swapped_val;
+          swap_ins->SetSrc1(swap_src);
+          preheader->InsertBefore(insert_pt, swap_ins);
+          hoisted_store_swaps.PushBack(HoistedSwapEntry{.orig = val, .swapped = swapped_val});
+        }
+
+        instr->SetSrc2(swapped_val);
+        instr->flags &=
+            static_cast<std::uint16_t>(~static_cast<std::uint16_t>(MemFlags::kBigEndian));
+        changed = true;
+      }
+    }
+  }
+
+  return changed;
+}
+
 }  // namespace
 
 bool MemorySequenceCombinationPass::Run(HIRModule& module, const CompilerOptions& options) {
@@ -901,6 +1570,12 @@ bool MemorySequenceCombinationPass::Run(HIRModule& module, const CompilerOptions
   if (FuseLlScIdioms(module)) {
     changed = true;
     cfa.Run(module, options);
+  }
+  if (EliminateRedundantBigEndianSwaps(module)) {
+    changed = true;
+  }
+  if (HoistLoopInvariantBigEndianSwaps(module)) {
+    changed = true;
   }
   return changed;
 }

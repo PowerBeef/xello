@@ -10,25 +10,29 @@ extension EmulatorSession {
 
   func updateUpscalerMode(_ mode: UpscalerMode) {
     preferences.upscalerMode = mode
-    _ = engineBox?.withHandle { $0.setUpscalerMode(mode) }
+    let isRuntime = sessionState.isActive
+    _ = engineBox?.withHandle { $0.setUpscalerMode(mode, isRuntimeOverride: isRuntime) }
     refreshTelemetry()
   }
 
   func updateFrameInterpolation(_ enabled: Bool) {
     preferences.frameInterpolationEnabled = enabled
-    _ = engineBox?.withHandle { $0.setFrameInterpolation(enabled) }
+    let isRuntime = sessionState.isActive
+    _ = engineBox?.withHandle { $0.setFrameInterpolation(enabled, isRuntimeOverride: isRuntime) }
     refreshTelemetry()
   }
 
   func updateHdrEdr(_ enabled: Bool) {
     preferences.hdrEdrEnabled = enabled
-    _ = engineBox?.withHandle { $0.setHdrEdr(enabled) }
+    let isRuntime = sessionState.isActive
+    _ = engineBox?.withHandle { $0.setHdrEdr(enabled, isRuntimeOverride: isRuntime) }
     refreshTelemetry()
   }
 
   func updateTargetFps(_ option: TargetFpsOption) {
     preferences.targetFps = option
-    _ = engineBox?.withHandle { $0.setTargetFps(option.rawValue) }
+    let isRuntime = sessionState.isActive
+    _ = engineBox?.withHandle { $0.setTargetFps(option.rawValue, isRuntimeOverride: isRuntime) }
     refreshTelemetry()
   }
 
@@ -75,37 +79,43 @@ extension EmulatorSession {
 
   func updateResolutionScale(_ scale: ResolutionScaleOption) {
     preferences.resolutionScale = scale
-    _ = engineBox?.withHandle { $0.setResolutionScale(scale) }
+    let isRuntime = sessionState.isActive
+    _ = engineBox?.withHandle { $0.setResolutionScale(scale, isRuntimeOverride: isRuntime) }
     refreshTelemetry()
   }
 
   func updateAudioForceStereo(_ forceStereo: Bool) {
     preferences.audioForceStereo = forceStereo
-    _ = engineBox?.withHandle { $0.setAudioForceStereo(forceStereo) }
+    let isRuntime = sessionState.isActive
+    _ = engineBox?.withHandle { $0.setAudioForceStereo(forceStereo, isRuntimeOverride: isRuntime) }
     refreshTelemetry()
   }
 
   func updateAudioMuted(_ muted: Bool) {
     preferences.audioMuted = muted
-    _ = engineBox?.withHandle { $0.setAudioMuted(muted) }
+    let isRuntime = sessionState.isActive
+    _ = engineBox?.withHandle { $0.setAudioMuted(muted, isRuntimeOverride: isRuntime) }
     refreshTelemetry()
   }
 
   func updateRumbleEnabled(_ enabled: Bool) {
     preferences.rumbleEnabled = enabled
-    _ = engineBox?.withHandle { $0.setRumbleEnabled(enabled) }
+    let isRuntime = sessionState.isActive
+    _ = engineBox?.withHandle { $0.setRumbleEnabled(enabled, isRuntimeOverride: isRuntime) }
     refreshTelemetry()
   }
 
   func updateAotCacheEnabled(_ enabled: Bool) {
     preferences.aotCacheEnabled = enabled
-    _ = engineBox?.withHandle { $0.setAotCacheEnabled(enabled) }
+    let isRuntime = sessionState.isActive
+    _ = engineBox?.withHandle { $0.setAotCacheEnabled(enabled, isRuntimeOverride: isRuntime) }
     refreshTelemetry()
   }
 
   func updateShaderCacheEnabled(_ enabled: Bool) {
     preferences.shaderCacheEnabled = enabled
-    _ = engineBox?.withHandle { $0.setShaderCacheEnabled(enabled) }
+    let isRuntime = sessionState.isActive
+    _ = engineBox?.withHandle { $0.setShaderCacheEnabled(enabled, isRuntimeOverride: isRuntime) }
     refreshTelemetry()
   }
 

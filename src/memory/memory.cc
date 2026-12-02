@@ -3,6 +3,8 @@
 
 #include "xello/memory/memory.h"
 
+#include "xello/base/cvar.h"
+
 #include <algorithm>
 #include <cstring>
 #include <mach/mach.h>
@@ -15,6 +17,9 @@ namespace xello::memory {
 
 namespace {
 
+constexpr std::string_view k_cvar_protect_zero = "memory.protect_zero";
+constexpr std::string_view k_cvar_scribble_heap = "memory.scribble_heap";
+
 inline constexpr std::uint32_t virtual_heap_4k_base = 0x00000000U;
 inline constexpr std::uint32_t virtual_heap_4k_size = 0x40000000U;  // 1 GiB
 
@@ -25,18 +30,115 @@ inline constexpr std::uint32_t virtual_heap_64k_size = 0x3F000000U;
 inline constexpr std::uint32_t title_heap_base = 0x80000000U;
 inline constexpr std::uint32_t title_heap_size = 0x20000000U;  // 512 MiB (0x82000000+ XEX2)
 
+void ReadMmioRangeBigEndian(const MmioRegistry& mmio, std::uint32_t guest_addr, std::uint8_t* dst,
+                            std::size_t size) noexcept {
+  std::size_t pos = 0U;
+  while (pos < size) {
+    const auto cur = static_cast<std::uint32_t>(guest_addr + pos);
+    if ((cur & 3U) == 0U && (size - pos) >= 4U && !mmio.HasTypedCallbacks(cur)) {
+      std::uint32_t hv = 0U;
+      (void)mmio.Read32(cur, &hv);
+      const std::uint32_t raw_be = std::byteswap(hv);
+      std::memcpy(dst + pos, &raw_be, 4U);
+      pos += 4U;
+    } else {
+      std::uint8_t byte_val = 0U;
+      (void)mmio.Read8(cur, &byte_val);
+      dst[pos] = byte_val;
+      ++pos;
+    }
+  }
+}
+
+void WriteMmioRangeBigEndian(MmioRegistry& mmio, std::uint32_t guest_addr, const std::uint8_t* src,
+                             std::size_t size) noexcept {
+  std::size_t pos = 0U;
+  while (pos < size) {
+    const auto cur = static_cast<std::uint32_t>(guest_addr + pos);
+    if ((cur & 3U) == 0U && (size - pos) >= 4U && !mmio.HasTypedCallbacks(cur)) {
+      std::uint32_t raw_be = 0U;
+      std::memcpy(&raw_be, src + pos, 4U);
+      (void)mmio.Write32(cur, std::byteswap(raw_be));
+      pos += 4U;
+    } else if (mmio.HasTypedCallbacks(cur)) {
+      (void)mmio.Write8(cur, src[pos]);
+      ++pos;
+    } else {
+      const std::uint32_t aligned = cur & ~3U;
+      std::uint32_t hv = 0U;
+      (void)mmio.Read32(aligned, &hv);
+      while (pos < size && ((static_cast<std::uint32_t>(guest_addr + pos) & ~3U) == aligned)) {
+        const std::uint32_t byte_idx = static_cast<std::uint32_t>(guest_addr + pos) & 3U;
+        const std::uint32_t shift = (3U - byte_idx) * 8U;
+        hv = (hv & ~(0xFFU << shift)) | (static_cast<std::uint32_t>(src[pos]) << shift);
+        ++pos;
+      }
+      (void)mmio.Write32(aligned, hv);
+    }
+  }
+}
+
 }  // namespace
+
+void RegisterMemoryCVars() {
+  auto& reg = base::CVarRegistry::Instance();
+  if (!reg.Find(k_cvar_protect_zero).has_value()) {
+    (void)reg.Register<bool>("memory", "protect_zero", true, "Guard guest page 0x00000000");
+  }
+  if (!reg.Find(k_cvar_scribble_heap).has_value()) {
+    (void)reg.Register<bool>("memory", "scribble_heap", false,
+                             "Fill new guest allocations with 0xCD");
+  }
+}
+
+MemoryConfig MemoryConfig::FromCVars() {
+  return FromCVars(MemoryConfig{});
+}
+
+MemoryConfig MemoryConfig::FromCVars(const MemoryConfig& fallback) {
+  RegisterMemoryCVars();
+  const auto& reg = base::CVarRegistry::Instance();
+  MemoryConfig cfg = fallback;
+  if (const auto pz = reg.Get<bool>(k_cvar_protect_zero); pz.has_value()) {
+    cfg.protect_zero = *pz;
+  }
+  if (const auto sh = reg.Get<bool>(k_cvar_scribble_heap); sh.has_value()) {
+    cfg.scribble_heap = *sh;
+  }
+  return cfg;
+}
+
+Memory::Memory() {
+  RegisterMemoryCVars();
+}
 
 Memory::~Memory() {
   Shutdown();
 }
 
+bool Memory::Initialize() {
+  return Initialize(MemoryConfig::FromCVars());
+}
+
 bool Memory::Initialize(const MemoryConfig& config) {
+  RegisterMemoryCVars();
   if (initialized_) {
     Shutdown();
   }
 
-  config_ = config;
+  MemoryConfig effective = config;
+  const auto& reg = base::CVarRegistry::Instance();
+  if (const auto pz = reg.Find(k_cvar_protect_zero); pz.has_value() &&
+                                                     pz->source != base::CVarSource::kDefault &&
+                                                     pz->type == base::CVarType::kBool) {
+    effective.protect_zero = std::get<bool>(pz->value);
+  }
+  if (const auto sh = reg.Find(k_cvar_scribble_heap); sh.has_value() &&
+                                                      sh->source != base::CVarSource::kDefault &&
+                                                      sh->type == base::CVarType::kBool) {
+    effective.scribble_heap = std::get<bool>(sh->value);
+  }
+  config_ = effective;
 
   // 1. Allocate ONE dedicated, permanently PROT_READ | PROT_WRITE, 16 KiB-aligned 512 MiB
   //    physical RAM backing. NEVER call mprotect or mach_vm_protect on this mapping!
@@ -90,6 +192,19 @@ bool Memory::Initialize(const MemoryConfig& config) {
     return false;
   }
 
+  // Explicitly lock [virtual_membase_ + 0x7F000000, +16 MiB) as VM_PROT_NONE for CPU-OPT-6
+  // fastmem MMIO trap recovery. Strictly inside the unbacked virtual MMIO hole — physical RAM
+  // backing is NEVER touched by mach_vm_protect!
+  kr = ::mach_vm_protect(mach_task_self(), va_addr + mmio_region_base, mmio_region_size, FALSE,
+                         VM_PROT_NONE);
+  if (kr != KERN_SUCCESS) {
+    spdlog::error("xello-memory: failed to guard 0x7F000000 MMIO window as VM_PROT_NONE (kr={})",
+                  kr);
+    Shutdown();
+    return false;
+  }
+  fastmem_mmio_guard_active_ = true;
+
   // 4. Initialize 4 MiB ShadowPageTable, 128 KiB DirtyTracker, MmioRegistry, and guest heaps.
   shadow_page_table_.Clear();
   dirty_tracker_ = std::make_unique<DirtyTracker>();
@@ -116,6 +231,7 @@ bool Memory::Initialize(const MemoryConfig& config) {
 
 void Memory::Shutdown() {
   initialized_ = false;
+  fastmem_mmio_guard_active_ = false;
 
   physical_heap_.reset();
   title_heap_.reset();
@@ -178,8 +294,25 @@ void Memory::CopyToGuest(std::uint32_t guest_addr, const void* src, std::size_t 
   std::uint64_t cur_va = guest_addr;
   std::size_t remaining = size;
 
-  // Segment 1: Virtual address space (< 0xA0000000) — no DirtyTracker updates.
-  if (cur_va < physical_mirror_64k_base) {
+  // Segment 1: Virtual address space (< 0xA0000000) — no DirtyTracker updates; route the
+  // VM_PROT_NONE [0x7F000000, 0x7FFFFFFF] fastmem MMIO window cleanly through MmioRegistry.
+  if (remaining > 0U && cur_va < mmio_region_base) {
+    const std::size_t chunk =
+        std::min<std::size_t>(remaining, static_cast<std::size_t>(mmio_region_base - cur_va));
+    std::memcpy(virtual_membase_ + cur_va, src_bytes, chunk);
+    src_bytes += chunk;
+    cur_va += chunk;
+    remaining -= chunk;
+  }
+  if (remaining > 0U && cur_va < title_heap_base) {
+    const std::size_t chunk =
+        std::min<std::size_t>(remaining, static_cast<std::size_t>(title_heap_base - cur_va));
+    WriteMmioRangeBigEndian(mmio_registry_, static_cast<std::uint32_t>(cur_va), src_bytes, chunk);
+    src_bytes += chunk;
+    cur_va += chunk;
+    remaining -= chunk;
+  }
+  if (remaining > 0U && cur_va < physical_mirror_64k_base) {
     const std::size_t chunk = std::min<std::size_t>(
         remaining, static_cast<std::size_t>(physical_mirror_64k_base - cur_va));
     std::memcpy(virtual_membase_ + cur_va, src_bytes, chunk);
@@ -230,7 +363,23 @@ void Memory::CopyFromGuest(void* dst, std::uint32_t guest_addr, std::size_t size
   std::uint64_t cur_va = guest_addr;
   std::size_t remaining = size;
 
-  if (cur_va < physical_mirror_64k_base) {
+  if (remaining > 0U && cur_va < mmio_region_base) {
+    const std::size_t chunk =
+        std::min<std::size_t>(remaining, static_cast<std::size_t>(mmio_region_base - cur_va));
+    std::memcpy(dst_bytes, virtual_membase_ + cur_va, chunk);
+    dst_bytes += chunk;
+    cur_va += chunk;
+    remaining -= chunk;
+  }
+  if (remaining > 0U && cur_va < title_heap_base) {
+    const std::size_t chunk =
+        std::min<std::size_t>(remaining, static_cast<std::size_t>(title_heap_base - cur_va));
+    ReadMmioRangeBigEndian(mmio_registry_, static_cast<std::uint32_t>(cur_va), dst_bytes, chunk);
+    dst_bytes += chunk;
+    cur_va += chunk;
+    remaining -= chunk;
+  }
+  if (remaining > 0U && cur_va < physical_mirror_64k_base) {
     const std::size_t chunk = std::min<std::size_t>(
         remaining, static_cast<std::size_t>(physical_mirror_64k_base - cur_va));
     std::memcpy(dst_bytes, virtual_membase_ + cur_va, chunk);
@@ -272,7 +421,32 @@ void Memory::FillGuest(std::uint32_t guest_addr, std::uint8_t value, std::size_t
   std::uint64_t cur_va = guest_addr;
   std::size_t remaining = size;
 
-  if (cur_va < physical_mirror_64k_base) {
+  if (remaining > 0U && cur_va < mmio_region_base) {
+    const std::size_t chunk =
+        std::min<std::size_t>(remaining, static_cast<std::size_t>(mmio_region_base - cur_va));
+    std::memset(virtual_membase_ + cur_va, value, chunk);
+    cur_va += chunk;
+    remaining -= chunk;
+  }
+  if (remaining > 0U && cur_va < title_heap_base) {
+    const std::size_t chunk =
+        std::min<std::size_t>(remaining, static_cast<std::size_t>(title_heap_base - cur_va));
+    const std::uint32_t fill32 = static_cast<std::uint32_t>(value) * 0x01010101U;
+    std::size_t pos = 0U;
+    while (pos < chunk) {
+      const auto cur = static_cast<std::uint32_t>(cur_va + pos);
+      if ((cur & 3U) == 0U && (chunk - pos) >= 4U) {
+        (void)mmio_registry_.Write32(cur, fill32);
+        pos += 4U;
+      } else {
+        WriteMmioRangeBigEndian(mmio_registry_, cur, &value, 1U);
+        ++pos;
+      }
+    }
+    cur_va += chunk;
+    remaining -= chunk;
+  }
+  if (remaining > 0U && cur_va < physical_mirror_64k_base) {
     const std::size_t chunk = std::min<std::size_t>(
         remaining, static_cast<std::size_t>(physical_mirror_64k_base - cur_va));
     std::memset(virtual_membase_ + cur_va, value, chunk);

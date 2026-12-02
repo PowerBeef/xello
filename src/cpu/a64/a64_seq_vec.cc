@@ -131,61 +131,6 @@ extern "C" void XelloA64VecExp2Helper(const ppc::PPCContext* ctx, const hir::Vec
                               std::exp2f(in[3]));
 }
 
-extern "C" void XelloA64VecShift128Helper(const hir::Vec128* src, hir::Vec128* dst,
-                                          std::uint32_t shift_amount, std::uint32_t dir,
-                                          std::uint32_t is_bit_mode) noexcept {
-  // Raw host u8[0..15] little-endian 128-bit order (aligned with kVecPermute / kVecSwizzle).
-  // dir: 0 = left, 1 = logical right, 2 = arithmetic right.
-  const auto bytes = src->AsU8();
-  std::array<std::uint8_t, 16> out{};
-
-  if (is_bit_mode == 0U) {
-    // kByte128 shift
-    const std::uint32_t byte_shift = shift_amount;
-    if (byte_shift < 16U) {
-      if (dir == 0U) {
-        for (std::uint32_t i = byte_shift; i < 16U; ++i) {
-          out[i] = bytes[i - byte_shift];
-        }
-      } else {
-        const std::uint8_t fill = (dir == 2U && (bytes[15] & 0x80U) != 0U) ? 0xFFU : 0x00U;
-        out.fill(fill);
-        for (std::uint32_t i = 0U; i < 16U - byte_shift; ++i) {
-          out[i] = bytes[i + byte_shift];
-        }
-      }
-    } else if (dir == 2U && (bytes[15] & 0x80U) != 0U) {
-      out.fill(0xFFU);
-    }
-    *dst = hir::Vec128::FromBytes(out);
-    return;
-  }
-
-  // kBit128 shift
-  unsigned __int128 val = 0U;
-  std::memcpy(&val, bytes.data(), sizeof(val));
-  unsigned __int128 res = 0U;
-  if (shift_amount < 128U) {
-    if (dir == 0U) {
-      res = val << shift_amount;
-    } else if (dir == 1U) {
-      res = val >> shift_amount;
-    } else {
-      const bool neg = (bytes[15] & 0x80U) != 0U;
-      res = val >> shift_amount;
-      if (neg && shift_amount > 0U) {
-        const unsigned __int128 fill = (~static_cast<unsigned __int128>(0U))
-                                       << (128U - shift_amount);
-        res |= fill;
-      }
-    }
-  } else if (dir == 2U && (bytes[15] & 0x80U) != 0U) {
-    res = ~static_cast<unsigned __int128>(0U);
-  }
-  std::memcpy(out.data(), &res, sizeof(res));
-  *dst = hir::Vec128::FromBytes(out);
-}
-
 }  // namespace
 
 extern "C" void XelloA64VecPackD3d(const ppc::PPCContext* ctx, const hir::Vec128* lhs,
@@ -632,48 +577,121 @@ bool A64Emitter::EmitVecInstr(const hir::HIRInstr* instr) {
       const hir::VecLaneType lane = hir::UnpackVecLaneType(instr->flags);
       const hir::VecShiftMode mode = hir::UnpackVecShiftMode(instr->flags);
 
-      if (mode == hir::VecShiftMode::kByte128 || mode == hir::VecShiftMode::kBit128) {
-        // 128-bit byte or bit shift via clean stack-marshaled runtime helper (zero aliasing).
-        if (ModuleHasVmxFp()) {
-          EnsureFpcrMode(FpcrMode::kScalar);
-        }
-        const LiveSaveState live = ComputeLiveAcross(instr);
-        {
-          ScopedTempVec tv_src(*this, 0U, 0U);
-          const VReg s = LoadVec(instr->src1.value, tv_src.V());
-          // Extract shift amount (supports both scalar i8/i32 and v128 low byte).
-          if (instr->src2.value->type == hir::TypeName::kVec128) {
-            ScopedTempVec tv_sh(*this, RegBit(s), 1U);
-            const VReg shv = LoadVec(instr->src2.value, tv_sh.V());
-            cg.umov(cg.w17, shv.b[0]);
-          } else {
-            const WReg shw = LoadGpr32(instr->src2.value, cg.w17);
-            if (shw.getIdx() != reg_idx_scratch1) {
-              cg.mov(cg.w17, shw);
-            }
+      if (mode == hir::VecShiftMode::kByte128) {
+        // CPU-OPT-9: Inline NEON TBL 128-bit byte shift (zero C++ helper, zero stack save!).
+        ScopedTempVec tv_src(*this, 0U, 0U);
+        const VReg s = LoadVec(instr->src1.value, tv_src.V());
+        ScopedTempVec tv_idx(*this, RegBit(s), 1U);
+        ScopedTempVec tv_aux(*this, RegBit(s) | RegBit(tv_idx.V()), 2U);
+        ScopedTempVec tv_d(*this, RegBit(s) | RegBit(tv_idx.V()) | RegBit(tv_aux.V()), 3U);
+        const VReg d = DestVec(dst, tv_d.V());
+
+        if (instr->src2.value->type == hir::TypeName::kVec128) {
+          const VReg shv = LoadVec(instr->src2.value, tv_aux.V());
+          cg.umov(cg.w17, shv.b[0]);
+        } else {
+          const WReg shw = LoadGpr32(instr->src2.value, cg.w17);
+          if (shw.getIdx() != reg_idx_scratch1) {
+            cg.mov(cg.w17, shw);
           }
-          // Stash input Vec128 in dedicated helper staging slot before releasing temp vecs.
-          EmitStoreStack128(QRegFor(s.getIdx()), helper_vec_arg_offset_);
         }
-        EmitSaveLiveRegs(live);
+        // Clamp unsigned shift_amount to [0..16] so out-of-range TBL indices (>= 16) zero lanes.
+        cg.cmp(cg.w17, 16U);
+        cg.movz(cg.w16, 16U);
+        cg.csel(cg.w17, cg.w17, cg.w16, LO);
+        cg.dup(tv_aux.V().b16, cg.w17);
 
-        // Note: w17 holds the shift amount! Move to w2 BEFORE EmitAddImmSafe (which uses x16/x17
-        // for huge stack frames > 4 KiB).
-        cg.mov(cg.w2, cg.w17);
-        EmitAddImmSafe(cg.x0, cg.sp, static_cast<std::int64_t>(helper_vec_arg_offset_));
-        EmitAddImmSafe(cg.x1, cg.sp, static_cast<std::int64_t>(helper_vec_arg_offset_) + 16);
-        const std::uint32_t dir = (op == hir::Opcode::kVecShiftLeft)
-                                      ? 0U
-                                      : ((op == hir::Opcode::kVecShiftRight) ? 1U : 2U);
-        cg.mov(cg.w3, dir);
-        cg.mov(cg.w4, (mode == hir::VecShiftMode::kBit128) ? 1U : 0U);
-        EmitLoadImm64(cg.x16, reinterpret_cast<std::uintptr_t>(&XelloA64VecShift128Helper));
-        cg.blr(cg.x16);
+        constexpr hir::Vec128 k_byte_ramp =
+            hir::Vec128::FromU64(0x0706050403020100ULL, 0x0F0E0D0C0B0A0908ULL);
+        EmitLoadVec128Const(tv_idx.V(), k_byte_ramp);
 
-        EmitRestoreLiveRegs(live);
-        ScopedTempVec tv_out(*this, 0U, 2U);
-        const VReg d = DestVec(dst, tv_out.V());
-        EmitLoadStack128(QRegFor(d.getIdx()), helper_vec_arg_offset_ + 16);
+        if (op == hir::Opcode::kVecShiftLeft) {
+          cg.sub(tv_idx.V().b16, tv_idx.V().b16, tv_aux.V().b16);
+          cg.tbl(d.b16, s.b16, 1U, tv_idx.V().b16);
+        } else if (op == hir::Opcode::kVecShiftRight) {
+          cg.add(tv_idx.V().b16, tv_idx.V().b16, tv_aux.V().b16);
+          cg.tbl(d.b16, s.b16, 1U, tv_idx.V().b16);
+        } else {
+          // kVecShiftArithRight: fill shifted-in high bytes (idx >= 16) with sign of byte[15].
+          cg.add(tv_idx.V().b16, tv_idx.V().b16, tv_aux.V().b16);
+          cg.dup(tv_aux.V().b16, s.b[15]);
+          cg.sshr(tv_aux.V().b16, tv_aux.V().b16, 7U);
+          cg.tbl(d.b16, s.b16, 1U, tv_idx.V().b16);
+          // Since idx in [0..31], idx >= 16 iff bit 4 of idx is 1: shl #3 + sshr #7 -> 0xFF/0x00!
+          cg.shl(tv_idx.V().b16, tv_idx.V().b16, 3U);
+          cg.sshr(tv_idx.V().b16, tv_idx.V().b16, 7U);
+          cg.and_(tv_aux.V().b16, tv_aux.V().b16, tv_idx.V().b16);
+          cg.orr(d.b16, d.b16, tv_aux.V().b16);
+        }
+        CommitVec(dst, d);
+        return true;
+      }
+
+      if (mode == hir::VecShiftMode::kBit128) {
+        // CPU-OPT-9: Branchless inline 128-bit bit shift in GPRs (zero C++ helper call!).
+        ScopedTempVec tv_src(*this, 0U, 0U);
+        const VReg s = LoadVec(instr->src1.value, tv_src.V());
+        ScopedTempVec tv_d(*this, RegBit(s), 1U);
+        const VReg d = DestVec(dst, tv_d.V());
+
+        if (instr->src2.value->type == hir::TypeName::kVec128) {
+          ScopedTempVec tv_sh(*this, RegBit(s) | RegBit(d), 2U);
+          const VReg shv = LoadVec(instr->src2.value, tv_sh.V());
+          cg.umov(cg.w17, shv.b[0]);
+        } else {
+          const WReg shw = LoadGpr32(instr->src2.value, cg.w17);
+          if (shw.getIdx() != reg_idx_scratch1) {
+            cg.mov(cg.w17, shw);
+          }
+        }
+
+        ScopedTempGpr t_lo(*this, 0U, 0U);
+        ScopedTempGpr t_hi(*this, RegBit(t_lo.X()), 1U);
+        ScopedTempGpr t_a(*this, RegBit(t_lo.X()) | RegBit(t_hi.X()), 2U);
+        ScopedTempGpr t_b(*this, RegBit(t_lo.X()) | RegBit(t_hi.X()) | RegBit(t_a.X()), 3U);
+
+        cg.umov(t_lo.X(), s.d[0]);
+        cg.umov(t_hi.X(), s.d[1]);
+
+        if (op == hir::Opcode::kVecShiftLeft) {
+          cg.lsl(t_a.X(), t_lo.X(), cg.x17);   // sh < 64: out_lo, 64 <= sh < 128: out_hi
+          cg.lsl(t_b.X(), t_hi.X(), cg.x17);   // sh < 64: hi << sh
+          cg.eor(cg.w16, cg.w17, 63U);         // 63 - (sh & 63)
+          cg.lsr(t_lo.X(), t_lo.X(), 1U);      // lo >> 1 (safe when sh == 0: >> 63 zeroes!)
+          cg.lsr(t_lo.X(), t_lo.X(), cg.x16);  // lo >> (64 - sh)
+          cg.orr(t_b.X(), t_b.X(), t_lo.X());  // sh < 64: full out_hi
+
+          cg.cmp(cg.w17, 64U);
+          cg.csel(t_lo.X(), t_a.X(), cg.xzr, LO);
+          cg.csel(t_hi.X(), t_b.X(), t_a.X(), LO);
+          cg.cmp(cg.w17, 128U);
+          cg.csel(t_hi.X(), t_hi.X(), cg.xzr, LO);
+        } else {
+          const bool is_arith = (op == hir::Opcode::kVecShiftArithRight);
+          cg.lsr(t_a.X(), t_lo.X(), cg.x17);  // lo >>u (sh & 63)
+          cg.eor(cg.w16, cg.w17, 63U);
+          cg.lsl(t_b.X(), t_hi.X(), 1U);  // hi << 1 (bit 0 == 0, so << 63 when sh==0 is 0!)
+          cg.lsl(t_b.X(), t_b.X(), cg.x16);
+          cg.orr(t_a.X(), t_a.X(), t_b.X());  // sh < 64: full out_lo
+
+          if (is_arith) {
+            cg.asr(t_b.X(), t_hi.X(), cg.x17);  // sh < 64: out_hi, 64 <= sh < 128: out_lo
+            cg.asr(cg.x16, t_hi.X(), 63U);      // sign_fill
+          } else {
+            cg.lsr(t_b.X(), t_hi.X(), cg.x17);
+            cg.movz(cg.x16, 0U);
+          }
+
+          cg.cmp(cg.w17, 64U);
+          cg.csel(t_lo.X(), t_a.X(), t_b.X(), LO);
+          cg.csel(t_hi.X(), t_b.X(), cg.x16, LO);
+          cg.cmp(cg.w17, 128U);
+          cg.csel(t_lo.X(), t_lo.X(), cg.x16, LO);
+          cg.csel(t_hi.X(), t_hi.X(), cg.x16, LO);
+        }
+
+        cg.ins(d.d[0], t_lo.X());
+        cg.ins(d.d[1], t_hi.X());
         CommitVec(dst, d);
         return true;
       }
@@ -1382,9 +1400,7 @@ bool A64Emitter::EmitVecInstr(const hir::HIRInstr* instr) {
     case hir::Opcode::kVecFloor:
     case hir::Opcode::kVecCeil:
     case hir::Opcode::kVecTrunc:
-    case hir::Opcode::kVecRound:
-    case hir::Opcode::kVecRecip:
-    case hir::Opcode::kVecRsqrt: {
+    case hir::Opcode::kVecRound: {
       ScopedTempVec tv0(*this, 0U, 0U);
       const VReg s = LoadVec(instr->src1.value, tv0.V());
       ScopedTempVec tv1(*this, RegBit(s), 1U);
@@ -1403,33 +1419,62 @@ bool A64Emitter::EmitVecInstr(const hir::HIRInstr* instr) {
         case hir::Opcode::kVecRound:
           cg.frintn(d.s4, s.s4);
           break;
-        case hir::Opcode::kVecRecip: {
-          if (features_.feat_rpres && features_.feat_afp) {
-            // Apple Silicon M4..M6 FEAT_RPRES (with FPCR.AH=1 set by EmitSyncVmxFpcr) upgrades
-            // NEON FRECPE to 12-bit mantissa precision, matching Xenon VMX128 vrefp in 1 insn!
-            cg.frecpe(d.s4, s.s4);
-          } else {
-            ScopedTempVec tv_one(*this, RegBit(s) | RegBit(d), 2U);
-            EmitLoadVec128Const(tv_one.V(), hir::Vec128::SplatF32(1.0F));
-            cg.fdiv(d.s4, tv_one.V().s4, s.s4);
-          }
-          break;
-        }
-        case hir::Opcode::kVecRsqrt: {
-          if (features_.feat_rpres && features_.feat_afp) {
-            // Apple Silicon M4..M6 FEAT_RPRES (with FPCR.AH=1) upgrades NEON FRSQRTE to 12-bit
-            // mantissa precision, matching Xenon VMX128 vrsqrtefp in 1 instruction!
-            cg.frsqrte(d.s4, s.s4);
-          } else {
-            ScopedTempVec tv_one(*this, RegBit(s) | RegBit(d), 2U);
-            EmitLoadVec128Const(tv_one.V(), hir::Vec128::SplatF32(1.0F));
-            cg.fsqrt(d.s4, s.s4);
-            cg.fdiv(d.s4, tv_one.V().s4, d.s4);
-          }
-          break;
-        }
         default:
           break;
+      }
+      CommitVec(dst, d);
+      return true;
+    }
+
+    case hir::Opcode::kVecRecip:
+    case hir::Opcode::kVecRsqrt: {
+      const bool is_recip = (op == hir::Opcode::kVecRecip);
+      if (features_.feat_rpres && features_.feat_afp) {
+        // [CPU-NEW-04]: Non-Java mode (VSCR.NJ == 1, 99.99% of titles) already has FPCR.AH=1 from
+        // EmitSyncVmxFpcr -> 1-op 12-bit FRECPE/FRSQRTE with ZERO MRS/MSR FPCR! In Java mode
+        // (VSCR.NJ == 0, FPCR.AH == 0), fall through into 1-step FRECPS/FRSQRTS NR refinement
+        // (16-bit precision, 1 FRECPE/FRSQRTE, 0 FPCR switches, forward-only TBNZ +12/+16 B!).
+        Label done_rpres;
+        ScopedTempVec tv0(*this, 0U, 0U);
+        const VReg s = LoadVec(instr->src1.value, tv0.V());
+        ScopedTempVec tv1(*this, RegBit(s), 1U);
+        const VReg d_pref = DestVec(dst, tv1.V());
+        const VReg d = (d_pref.getIdx() == s.getIdx()) ? tv1.V() : d_pref;
+        ScopedTempVec tv_nr(*this, RegBit(s) | RegBit(d), 2U);
+        const VReg nr_v = tv_nr.V();
+
+        if (is_recip) {
+          cg.frecpe(d.s4, s.s4);
+        } else {
+          cg.frsqrte(d.s4, s.s4);
+        }
+        cg.ldr(cg.w16, ptr(cg.x19, static_cast<std::uint32_t>(ppc::OffsetOfVscr())));
+        cg.tbnz(cg.w16, 16U, done_rpres);
+        if (is_recip) {
+          cg.frecps(nr_v.s4, s.s4, d.s4);
+          cg.fmul(d.s4, d.s4, nr_v.s4);
+        } else {
+          cg.fmul(nr_v.s4, d.s4, d.s4);
+          cg.frsqrts(nr_v.s4, s.s4, nr_v.s4);
+          cg.fmul(d.s4, d.s4, nr_v.s4);
+        }
+        cg.L(done_rpres);
+
+        CommitVec(dst, d);
+        return true;
+      }
+
+      ScopedTempVec tv0(*this, 0U, 0U);
+      const VReg s = LoadVec(instr->src1.value, tv0.V());
+      ScopedTempVec tv1(*this, RegBit(s), 1U);
+      const VReg d = DestVec(dst, tv1.V());
+      ScopedTempVec tv_one(*this, RegBit(s) | RegBit(d), 2U);
+      EmitLoadVec128Const(tv_one.V(), hir::Vec128::SplatF32(1.0F));
+      if (is_recip) {
+        cg.fdiv(d.s4, tv_one.V().s4, s.s4);
+      } else {
+        cg.fsqrt(d.s4, s.s4);
+        cg.fdiv(d.s4, tv_one.V().s4, d.s4);
       }
       CommitVec(dst, d);
       return true;
@@ -1572,104 +1617,319 @@ bool A64Emitter::EmitVecInstr(const hir::HIRInstr* instr) {
         return true;
       }
 
-      // Exotic D3D vertex packing formats (D3DCOLOR, FLOAT16_2/4, UINT/SINT_2101010, SHORT/USHORT).
-      if (ModuleHasVmxFp()) {
-        EnsureFpcrMode(FpcrMode::kScalar);
-      }
-      const LiveSaveState live = ComputeLiveAcross(instr);
-      {
-        ScopedTempVec tv0(*this, 0U, 0U);
-        const VReg s1 = LoadVec(instr->src1.value, tv0.V());
-        ScopedTempVec tv1(*this, RegBit(s1), 1U);
-        const VReg s2 = LoadVec(instr->src2.value, tv1.V());
-        EmitStoreStack128(QRegFor(s1.getIdx()), helper_vec_arg_offset_);
-        EmitStoreStack128(QRegFor(s2.getIdx()), helper_vec_arg_offset_ + 16);
-      }
-      EmitSaveLiveRegs(live);
+      // CPU-OPT-9: Inline NEON Xenon VMX128 vpkd3d128 D3D vertex packing formats!
+      // Preserves bit-exact 3.0f (0x40400000) mantissa bias, NaN->0 / -half saturation,
+      // +/-65504.0f (0x7BFF / 0xFBFF) FLOAT16 clamp, big-endian halfwords ((e0 << 16) | e1),
+      // and untouched rhs words (out[0..2] or out[0..1]) with ZERO C++ helper calls!
+      ScopedTempVec tv0(*this, 0U, 0U);
+      const VReg s1 = LoadVec(instr->src1.value, tv0.V());
+      ScopedTempVec tv1(*this, RegBit(s1), 1U);
+      const VReg s2 = LoadVec(instr->src2.value, tv1.V());
+      ScopedTempVec tv2(*this, RegBit(s1) | RegBit(s2), 2U);
+      ScopedTempVec tv3(*this, RegBit(s1) | RegBit(s2) | RegBit(tv2.V()), 3U);
 
-      cg.mov(cg.x0, cg.x19);
-      EmitAddImmSafe(cg.x1, cg.sp, static_cast<std::int64_t>(helper_vec_arg_offset_));
-      EmitAddImmSafe(cg.x2, cg.sp, static_cast<std::int64_t>(helper_vec_arg_offset_) + 16);
-      EmitAddImmSafe(cg.x3, cg.sp, static_cast<std::int64_t>(helper_vec_arg_offset_) + 32);
-      cg.mov(cg.w4, static_cast<std::uint32_t>(pack_type));
-      cg.mov(cg.w5, features_.feat_afp ? 1U : 0U);
-      EmitLoadImm64(cg.x16, reinterpret_cast<std::uintptr_t>(&XelloA64VecPackD3d));
-      cg.blr(cg.x16);
+      // Exact pure-integer 4-lane ClampBiasedUnsigned(in_v, bit_width) into out_v (clobbers tmp_v):
+      // For u = bit_cast<u32>(f), diff = u - 0x40400000U is <= 0x3F400000U iff !isnan(f) &&
+      // f >= 3.0f (including +Inf = 0x7F800000). All NaNs, negatives, and < 3.0f wrap > 0x3F400000.
+      auto emit_clamp_u32 = [&](const VReg& out_v, const VReg& in_v, const VReg& tmp_v,
+                                std::uint32_t bit_width) {
+        const std::uint32_t mask = (1U << bit_width) - 1U;
+        EmitLoadImm32(cg.w16, k_xenon_d3d_bias_bits);
+        cg.dup(tmp_v.s4, cg.w16);
+        cg.sub(out_v.s4, in_v.s4, tmp_v.s4);
+        EmitLoadImm32(cg.w16, 0x7F800000U - k_xenon_d3d_bias_bits);
+        cg.dup(tmp_v.s4, cg.w16);
+        cg.cmhs(tmp_v.s4, tmp_v.s4, out_v.s4);
+        cg.and_(out_v.b16, out_v.b16, tmp_v.b16);
+        EmitLoadImm32(cg.w16, mask);
+        cg.dup(tmp_v.s4, cg.w16);
+        cg.umin(out_v.s4, out_v.s4, tmp_v.s4);
+      };
 
-      EmitRestoreLiveRegs(live);
+      // Exact pure-integer 4-lane ClampBiasedSigned(in_v, bit_width) into out_v (clobbers tmp_v):
+      // min_u = 0x40400000 - half; clamped_off = (u - min_u <= 0x7F800000 - min_u) ?
+      // min(u - min_u, mask) : 0; result = (clamped_off + half) & mask.
+      auto emit_clamp_s32 = [&](const VReg& out_v, const VReg& in_v, const VReg& tmp_v,
+                                std::uint32_t bit_width) {
+        const std::uint32_t mask = (1U << bit_width) - 1U;
+        const std::uint32_t half = 1U << (bit_width - 1U);
+        const std::uint32_t min_u = k_xenon_d3d_bias_bits - half;
+        EmitLoadImm32(cg.w16, min_u);
+        cg.dup(tmp_v.s4, cg.w16);
+        cg.sub(out_v.s4, in_v.s4, tmp_v.s4);
+        EmitLoadImm32(cg.w16, 0x7F800000U - min_u);
+        cg.dup(tmp_v.s4, cg.w16);
+        cg.cmhs(tmp_v.s4, tmp_v.s4, out_v.s4);
+        cg.and_(out_v.b16, out_v.b16, tmp_v.b16);
+        EmitLoadImm32(cg.w16, mask);
+        cg.dup(tmp_v.s4, cg.w16);
+        cg.umin(out_v.s4, out_v.s4, tmp_v.s4);
+        EmitLoadImm32(cg.w16, half);
+        cg.dup(tmp_v.s4, cg.w16);
+        cg.add(out_v.s4, out_v.s4, tmp_v.s4);
+        EmitLoadImm32(cg.w16, mask);
+        cg.dup(tmp_v.s4, cg.w16);
+        cg.and_(out_v.b16, out_v.b16, tmp_v.b16);
+      };
+
+      switch (pack_type) {
+        case hir::PackType::kFloat16_2:
+        case hir::PackType::kFloat16_4: {
+          // NaN -> +0.0f (0x0000), clamp [-65504.0f, +65504.0f] -> 0xFBFF / 0x7BFF, FCVTN + REV32!
+          cg.fcmeq(tv2.V().s4, s1.s4, s1.s4);
+          cg.and_(tv2.V().b16, s1.b16, tv2.V().b16);
+          EmitLoadImm32(cg.w16, 0x477FE000U);  // +65504.0f
+          cg.dup(tv3.V().s4, cg.w16);
+          cg.fmin(tv2.V().s4, tv2.V().s4, tv3.V().s4);
+          EmitLoadImm32(cg.w16, 0xC77FE000U);  // -65504.0f
+          cg.dup(tv3.V().s4, cg.w16);
+          cg.fmax(tv2.V().s4, tv2.V().s4, tv3.V().s4);
+          cg.fcvtn(tv2.V().h4, tv2.V().s4);
+          cg.rev32(tv2.V().h4, tv2.V().h4);
+          const VReg d = DestVec(dst, tv3.V());
+          if (d.getIdx() != s2.getIdx()) {
+            cg.mov(d.b16, s2.b16);
+          }
+          if (pack_type == hir::PackType::kFloat16_2) {
+            cg.ins(d.s[3], tv2.V().s[0]);
+          } else {
+            cg.ins(d.d[1], tv2.V().d[0]);
+          }
+          CommitVec(dst, d);
+          break;
+        }
+        case hir::PackType::kD3dColor: {
+          emit_clamp_u32(tv2.V(), s1, tv3.V(), 8U);
+          cg.umov(cg.w17, tv2.V().s[2]);  // B
+          cg.umov(cg.w16, tv2.V().s[1]);  // G
+          cg.bfi(cg.w17, cg.w16, 8U, 8U);
+          cg.umov(cg.w16, tv2.V().s[0]);  // R
+          cg.bfi(cg.w17, cg.w16, 16U, 8U);
+          cg.umov(cg.w16, tv2.V().s[3]);  // A
+          cg.bfi(cg.w17, cg.w16, 24U, 8U);
+          const VReg d = DestVec(dst, tv3.V());
+          if (d.getIdx() != s2.getIdx()) {
+            cg.mov(d.b16, s2.b16);
+          }
+          cg.ins(d.s[3], cg.w17);
+          CommitVec(dst, d);
+          break;
+        }
+        case hir::PackType::kShort2:
+        case hir::PackType::kShort4: {
+          emit_clamp_s32(tv2.V(), s1, tv3.V(), 16U);
+          cg.xtn(tv2.V().h4, tv2.V().s4);
+          cg.rev32(tv2.V().h4, tv2.V().h4);
+          const VReg d = DestVec(dst, tv3.V());
+          if (d.getIdx() != s2.getIdx()) {
+            cg.mov(d.b16, s2.b16);
+          }
+          if (pack_type == hir::PackType::kShort2) {
+            cg.ins(d.s[3], tv2.V().s[0]);
+          } else {
+            cg.ins(d.d[1], tv2.V().d[0]);
+          }
+          CommitVec(dst, d);
+          break;
+        }
+        case hir::PackType::kUShort2:
+        case hir::PackType::kUShort4: {
+          emit_clamp_u32(tv2.V(), s1, tv3.V(), 16U);
+          cg.xtn(tv2.V().h4, tv2.V().s4);
+          cg.rev32(tv2.V().h4, tv2.V().h4);
+          const VReg d = DestVec(dst, tv3.V());
+          if (d.getIdx() != s2.getIdx()) {
+            cg.mov(d.b16, s2.b16);
+          }
+          if (pack_type == hir::PackType::kUShort2) {
+            cg.ins(d.s[3], tv2.V().s[0]);
+          } else {
+            cg.ins(d.d[1], tv2.V().d[0]);
+          }
+          CommitVec(dst, d);
+          break;
+        }
+        case hir::PackType::kUint2101010:
+        case hir::PackType::kSint2101010: {
+          if (pack_type == hir::PackType::kUint2101010) {
+            emit_clamp_u32(tv2.V(), s1, tv3.V(), 10U);
+          } else {
+            emit_clamp_s32(tv2.V(), s1, tv3.V(), 10U);
+          }
+          // Unsigned 2-bit W clamp on original lane 3 (s1.s[3]):
+          ScopedTempGpr t_pack(*this, 0U, 0U);
+          cg.umov(cg.w16, s1.s[3]);
+          EmitLoadImm32(cg.w17, k_xenon_d3d_bias_bits);
+          cg.sub(cg.w16, cg.w16, cg.w17);
+          EmitLoadImm32(cg.w17, 0x7F800000U - k_xenon_d3d_bias_bits);
+          cg.cmp(cg.w16, cg.w17);
+          cg.csel(cg.w16, cg.w16, cg.wzr, LS);
+          cg.cmp(cg.w16, 3U);
+          cg.movz(cg.w17, 3U);
+          cg.csel(t_pack.W(), cg.w16, cg.w17, LO);
+          cg.lsl(t_pack.W(), t_pack.W(), 30U);
+
+          cg.umov(cg.w16, tv2.V().s[0]);
+          cg.bfi(t_pack.W(), cg.w16, 0U, 10U);
+          cg.umov(cg.w16, tv2.V().s[1]);
+          cg.bfi(t_pack.W(), cg.w16, 10U, 10U);
+          cg.umov(cg.w16, tv2.V().s[2]);
+          cg.bfi(t_pack.W(), cg.w16, 20U, 10U);
+
+          const VReg d = DestVec(dst, tv3.V());
+          if (d.getIdx() != s2.getIdx()) {
+            cg.mov(d.b16, s2.b16);
+          }
+          cg.ins(d.s[3], t_pack.W());
+          CommitVec(dst, d);
+          break;
+        }
+        default: {
+          const VReg d = DestVec(dst, tv3.V());
+          if (d.getIdx() != s1.getIdx()) {
+            cg.mov(d.b16, s1.b16);
+          }
+          CommitVec(dst, d);
+          break;
+        }
+      }
+
       if (track_sat) {
         // Xenon VMX128 D3D packs (vpkd3d128) do not modify VSCR.SAT.
         cg.movz(cg.w16, 0U);
         StoreFlagSlot(dst, cg.w16);
       }
-      ScopedTempVec tv_d(*this, 0U, 2U);
-      const VReg d = DestVec(dst, tv_d.V());
-      EmitLoadStack128(QRegFor(d.getIdx()), helper_vec_arg_offset_ + 32);
-      CommitVec(dst, d);
       return true;
     }
 
     case hir::Opcode::kVecUnpack: {
       const auto pack_type = static_cast<hir::PackType>(instr->flags & 0xFFU);
 
-      // Native NEON single-instruction unpacks (sxtl/sxtl2 & FEAT_FP16 fcvtl)!
-      if (pack_type == hir::PackType::kSbyteHi || pack_type == hir::PackType::kSbyteLo ||
-          pack_type == hir::PackType::kShortHi || pack_type == hir::PackType::kShortLo ||
-          pack_type == hir::PackType::kFloat16_4) {
-        ScopedTempVec tv0(*this, 0U, 0U);
-        const VReg s = LoadVec(instr->src1.value, tv0.V());
-        ScopedTempVec tv1(*this, RegBit(s), 1U);
-        const VReg d = DestVec(dst, tv1.V());
+      // CPU-OPT-9: Inline NEON lowering for ALL VMX128 & D3D vupkd3d128 unpack formats!
+      // Preserves exact 1.0f (0x3F800000) unsigned bias (D3DCOLOR, NORMPACKED32.W, UINT_2_10_10_10,
+      // USHORT2/4) vs 3.0f (0x40400000) signed bias (SHORT2/4, NORMPACKED32.XYZ) and big-endian
+      // (hi16, lo16) halfwords with ZERO C++ helper calls!
+      ScopedTempVec tv0(*this, 0U, 0U);
+      const VReg s = LoadVec(instr->src1.value, tv0.V());
+      ScopedTempVec tv1(*this, RegBit(s), 1U);
+      ScopedTempVec tv_bias(*this, RegBit(s) | RegBit(tv1.V()), 2U);
+      const VReg d = DestVec(dst, tv1.V());
 
-        switch (pack_type) {
-          case hir::PackType::kSbyteHi:
-            cg.sxtl(d.h8, s.b8);
-            break;
-          case hir::PackType::kSbyteLo:
-            cg.sxtl2(d.h8, s.b16);
-            break;
-          case hir::PackType::kShortHi:
-            cg.sxtl(d.s4, s.h4);
-            break;
-          case hir::PackType::kShortLo:
-            cg.sxtl2(d.s4, s.h8);
-            break;
-          case hir::PackType::kFloat16_4:
-            // Xenon FLOAT16_4 lives in PPC words 2..3 with big-endian halfwords (hi16, lo16).
-            cg.rev32(d.h8, s.h8);
-            cg.fcvtl2(d.s4, d.h8);
-            break;
-          default:
-            break;
+      switch (pack_type) {
+        case hir::PackType::kSbyteHi:
+          cg.sxtl(d.h8, s.b8);
+          break;
+        case hir::PackType::kSbyteLo:
+          cg.sxtl2(d.h8, s.b16);
+          break;
+        case hir::PackType::kShortHi:
+          cg.sxtl(d.s4, s.h4);
+          break;
+        case hir::PackType::kShortLo:
+          cg.sxtl2(d.s4, s.h8);
+          break;
+        case hir::PackType::kFloat16_4:
+          cg.rev32(d.h8, s.h8);
+          cg.fcvtl2(d.s4, d.h8);
+          break;
+        case hir::PackType::kFloat16_2:
+          cg.dup(d.s4, s.s[3]);
+          cg.rev32(d.h4, d.h4);
+          cg.fcvtl(d.s4, d.h4);
+          cg.ins(d.s[2], cg.wzr);
+          EmitLoadImm32(cg.w16, k_float32_one_bits);
+          cg.ins(d.s[3], cg.w16);
+          break;
+        case hir::PackType::kD3dColor: {
+          cg.umov(cg.w17, s.s[3]);
+          cg.ubfx(cg.w16, cg.w17, 16U, 8U);  // R
+          EmitOrrImmSafe(cg.w16, cg.w16, k_xenon_d3d_bias1_bits);
+          cg.ins(d.s[0], cg.w16);
+          cg.ubfx(cg.w16, cg.w17, 8U, 8U);  // G
+          EmitOrrImmSafe(cg.w16, cg.w16, k_xenon_d3d_bias1_bits);
+          cg.ins(d.s[1], cg.w16);
+          cg.and_(cg.w16, cg.w17, 0xFFU);  // B
+          EmitOrrImmSafe(cg.w16, cg.w16, k_xenon_d3d_bias1_bits);
+          cg.ins(d.s[2], cg.w16);
+          cg.lsr(cg.w16, cg.w17, 24U);  // A
+          EmitOrrImmSafe(cg.w16, cg.w16, k_xenon_d3d_bias1_bits);
+          cg.ins(d.s[3], cg.w16);
+          break;
         }
-        CommitVec(dst, d);
-        return true;
+        case hir::PackType::kUShort4:
+          cg.rev32(d.h8, s.h8);
+          cg.uxtl2(d.s4, d.h8);
+          EmitLoadImm32(cg.w16, k_xenon_d3d_bias1_bits);
+          cg.dup(tv_bias.V().s4, cg.w16);
+          cg.orr(d.b16, d.b16, tv_bias.V().b16);
+          break;
+        case hir::PackType::kUShort2:
+          cg.dup(d.s4, s.s[3]);
+          cg.rev32(d.h4, d.h4);
+          cg.uxtl(d.s4, d.h4);
+          EmitLoadImm32(cg.w16, k_xenon_d3d_bias1_bits);
+          cg.dup(tv_bias.V().s4, cg.w16);
+          cg.orr(d.b16, d.b16, tv_bias.V().b16);
+          cg.ins(d.s[2], cg.wzr);
+          cg.ins(d.s[3], cg.w16);
+          break;
+        case hir::PackType::kShort4:
+          cg.rev32(d.h8, s.h8);
+          cg.sxtl2(d.s4, d.h8);
+          EmitLoadImm32(cg.w16, k_xenon_d3d_bias_bits);
+          cg.dup(tv_bias.V().s4, cg.w16);
+          cg.add(d.s4, d.s4, tv_bias.V().s4);
+          break;
+        case hir::PackType::kShort2:
+          cg.dup(d.s4, s.s[3]);
+          cg.rev32(d.h4, d.h4);
+          cg.sxtl(d.s4, d.h4);
+          EmitLoadImm32(cg.w16, k_xenon_d3d_bias_bits);
+          cg.dup(tv_bias.V().s4, cg.w16);
+          cg.add(d.s4, d.s4, tv_bias.V().s4);
+          cg.ins(d.s[2], cg.wzr);
+          EmitLoadImm32(cg.w16, k_float32_one_bits);
+          cg.ins(d.s[3], cg.w16);
+          break;
+        case hir::PackType::kUint2101010:
+          cg.umov(cg.w17, s.s[3]);
+          cg.and_(cg.w16, cg.w17, 0x3FFU);
+          EmitOrrImmSafe(cg.w16, cg.w16, k_xenon_d3d_bias1_bits);
+          cg.ins(d.s[0], cg.w16);
+          cg.ubfx(cg.w16, cg.w17, 10U, 10U);
+          EmitOrrImmSafe(cg.w16, cg.w16, k_xenon_d3d_bias1_bits);
+          cg.ins(d.s[1], cg.w16);
+          cg.ubfx(cg.w16, cg.w17, 20U, 10U);
+          EmitOrrImmSafe(cg.w16, cg.w16, k_xenon_d3d_bias1_bits);
+          cg.ins(d.s[2], cg.w16);
+          cg.lsr(cg.w16, cg.w17, 30U);
+          EmitOrrImmSafe(cg.w16, cg.w16, k_xenon_d3d_bias1_bits);
+          cg.ins(d.s[3], cg.w16);
+          break;
+        case hir::PackType::kSint2101010: {
+          ScopedTempGpr t_bias(*this, 0U, 0U);
+          cg.umov(cg.w17, s.s[3]);
+          EmitLoadImm32(t_bias.W(), k_xenon_d3d_bias_bits);
+          cg.sbfx(cg.w16, cg.w17, 0U, 10U);
+          cg.add(cg.w16, cg.w16, t_bias.W());
+          cg.ins(d.s[0], cg.w16);
+          cg.sbfx(cg.w16, cg.w17, 10U, 10U);
+          cg.add(cg.w16, cg.w16, t_bias.W());
+          cg.ins(d.s[1], cg.w16);
+          cg.sbfx(cg.w16, cg.w17, 20U, 10U);
+          cg.add(cg.w16, cg.w16, t_bias.W());
+          cg.ins(d.s[2], cg.w16);
+          cg.lsr(cg.w16, cg.w17, 30U);
+          EmitOrrImmSafe(cg.w16, cg.w16, k_xenon_d3d_bias1_bits);
+          cg.ins(d.s[3], cg.w16);
+          break;
+        }
+        default:
+          if (d.getIdx() != s.getIdx()) {
+            cg.mov(d.b16, s.b16);
+          }
+          break;
       }
-
-      // Exotic D3D vertex unpacking formats.
-      if (ModuleHasVmxFp()) {
-        EnsureFpcrMode(FpcrMode::kScalar);
-      }
-      const LiveSaveState live = ComputeLiveAcross(instr);
-      {
-        ScopedTempVec tv0(*this, 0U, 0U);
-        const VReg s = LoadVec(instr->src1.value, tv0.V());
-        EmitStoreStack128(QRegFor(s.getIdx()), helper_vec_arg_offset_);
-      }
-      EmitSaveLiveRegs(live);
-
-      cg.mov(cg.x0, cg.x19);
-      EmitAddImmSafe(cg.x1, cg.sp, static_cast<std::int64_t>(helper_vec_arg_offset_));
-      EmitAddImmSafe(cg.x2, cg.sp, static_cast<std::int64_t>(helper_vec_arg_offset_) + 16);
-      cg.mov(cg.w3, static_cast<std::uint32_t>(pack_type));
-      cg.mov(cg.w4, features_.feat_afp ? 1U : 0U);
-      EmitLoadImm64(cg.x16, reinterpret_cast<std::uintptr_t>(&XelloA64VecUnpackD3d));
-      cg.blr(cg.x16);
-
-      EmitRestoreLiveRegs(live);
-      ScopedTempVec tv_d(*this, 0U, 2U);
-      const VReg d = DestVec(dst, tv_d.V());
-      EmitLoadStack128(QRegFor(d.getIdx()), helper_vec_arg_offset_ + 16);
       CommitVec(dst, d);
       return true;
     }

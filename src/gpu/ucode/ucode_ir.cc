@@ -436,12 +436,14 @@ struct LivenessState {
   std::array<std::uint8_t, max_gpr_count> live_gpr{};
   bool live_ps = false;
   bool live_pv = false;
+  bool live_vfetch_latch = false;
   std::unordered_set<std::uint32_t> live_ssa_ids;
 
   void MarkAllGprsLive() noexcept {
     live_gpr.fill(0xFU);
     live_ps = true;
     live_pv = true;
+    live_vfetch_latch = true;
   }
 
   void MarkOperandRead(const IrOperand& op, std::uint8_t active_mask) noexcept {
@@ -480,6 +482,7 @@ struct LivenessState {
     }
     live_ps = live_ps || other.live_ps;
     live_pv = live_pv || other.live_pv;
+    live_vfetch_latch = live_vfetch_latch || other.live_vfetch_latch;
     for (const std::uint32_t id : other.live_ssa_ids) {
       live_ssa_ids.insert(id);
     }
@@ -649,10 +652,16 @@ void EliminateDeadChannelsInBlock(ShaderBlock& block, LivenessState& live,
                                           ~static_cast<std::uint32_t>(needed_mask));
           }
         }
-        if (vf.dst_write_mask == 0U) {
+        const bool keeps_latch = (!vf.is_mini_fetch) && live.live_vfetch_latch;
+        if (vf.dst_write_mask == 0U && !keeps_latch) {
           keep[idx - 1U] = false;
           ++nops_removed;
+        } else if (vf.uses_latched_vidx) {
+          live.live_vfetch_latch = true;
         } else {
+          if (!vf.is_mini_fetch && !vf.pred_select) {
+            live.live_vfetch_latch = false;
+          }
           if (vf.src_reg_am) {
             live.live_gpr.fill(0xFU);
           } else if (vf.src_reg < max_gpr_count) {
@@ -702,11 +711,14 @@ void EliminateDeadChannelsInBlock(ShaderBlock& block, LivenessState& live,
           } else if (tf.src_reg < max_gpr_count) {
             const bool is_gradient_setter = tf.opcode == FetchOpcode::kSetTextureGradientsH ||
                                             tf.opcode == FetchOpcode::kSetTextureGradientsV;
-            const std::uint32_t dims =
-                is_gradient_setter ? 3U
-                                   : ((tf.dimension == TextureDimension::k1D)
-                                          ? 1U
-                                          : ((tf.dimension == TextureDimension::k2D) ? 2U : 3U));
+            std::uint32_t dims = is_gradient_setter
+                                     ? 3U
+                                     : ((tf.dimension == TextureDimension::k1D)
+                                            ? 1U
+                                            : ((tf.dimension == TextureDimension::k2D) ? 2U : 3U));
+            if (tf.opcode == FetchOpcode::kGetTextureGradients) {
+              dims = std::max(dims, 2U);
+            }
             for (std::uint32_t d = 0U; d < dims; ++d) {
               const auto ch = static_cast<std::uint32_t>(tf.src_swizzle[d]);
               if (ch < 4U) {

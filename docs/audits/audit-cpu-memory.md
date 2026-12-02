@@ -1,5 +1,8 @@
 # Xello Core Foundation Audit: `xello-base`, `xello-memory`, and `xello-cpu-*`
 
+> [!NOTE]
+> **Historical Baseline Snapshot (`37f12ec`, Pre-Sprint #2):** This document records the adversarial pre-Sprint #2 baseline audit. All findings catalogued below were remediated and regression-locked across Sprints #2–#5; see [audit-sprint5-5b79c46.md](audit-sprint5-5b79c46.md) for the Sprint #5 (`5b79c46`) external audit counter-verification and remediation matrix.
+
 - **Audit Scope:** `include/xello/{base,memory,cpu}/**` and `src/{base,memory,cpu}/**` (~41,139 LOC across 6 modules)
 - **Audit Mode:** Strictly read-only adversarial architectural, concurrency, ABI, and code-correctness review
 - **Target Platform:** Apple Silicon (`MTLGPUFamilyApple9`+, ARM64), macOS 27.0+, Metal 4.1 (`MTLLanguageVersion4_1`)

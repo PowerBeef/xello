@@ -97,22 +97,48 @@ void A64Emitter::EmitDirtyMarkAfterStore(const WReg& /*ea_w*/, hir::MemFlags fla
   }
 }
 
-void A64Emitter::EmitBumpReservationEpochAfterLse(const XReg& scratch_ptr) {
+void A64Emitter::EmitBeginLseInFlight(const XReg& scratch_ptr) {
   if (env_.reservation_table == nullptr) {
     return;
   }
   CodeGenerator& cg = Asm();
-  // StripeIndex(guest_addr) == (translated_offset >> 7) & 0xFFF across ALL VA/physical mirrors
-  // (<0xA, 0xA, 0xC, and +0x1000-shifted 0xE). Bump ReservationGranule::epoch (+8) atomically
-  // via FEAT_LSE LDADDL X16, XZR, [scratch_ptr] (STADDL) so racing lwarx/stwcx. never misses an
-  // LSE update (C-12). Preserves x17 for EmitDirtyMarkAfterStore.
+  // [CPU-NEW-03]: Increment ReservationGranule::lse_in_flight (+4) via LDADDAL +1 BEFORE the
+  // inline FEAT_LSE RMW so concurrent Acquire32/64 & cross-offset CommitAndStore32/64 drain active
+  // LSE writers under granule.Lock(). Preserves x17 (translated guest offset).
   cg.ubfx(cg.x16, cg.x17, 7U, 12U);
   EmitLoadImm64(scratch_ptr,
-                reinterpret_cast<std::uintptr_t>(env_.reservation_table->granules_raw()));
+                reinterpret_cast<std::uintptr_t>(env_.reservation_table->granules_raw()) +
+                    ReservationGranule::OffsetOfLseInFlight());
   cg.add(scratch_ptr, scratch_ptr, cg.x16, LSL, 7U);
-  cg.add(scratch_ptr, scratch_ptr, 8U);
-  cg.movz(cg.x16, 1U);
-  cg.ldaddl(cg.x16, cg.xzr, ptr(scratch_ptr));
+  cg.movz(cg.w16, 1U);
+  cg.ldaddal(cg.w16, cg.wzr, ptr(scratch_ptr));
+}
+
+void A64Emitter::EmitEndLseInFlight(const XReg& scratch_ptr, bool bump_epoch) {
+  if (env_.reservation_table == nullptr) {
+    return;
+  }
+  CodeGenerator& cg = Asm();
+  // [CPU-NEW-03]: Optionally bump ReservationGranule::epoch (+8) via LDADDAL +1, then decrement
+  // ReservationGranule::lse_in_flight (+4) via STADDL -1 (0xFFFFFFFFU) with release ordering AFTER
+  // the epoch bump. Preserves x17 for EmitDirtyMarkAfterStore.
+  cg.ubfx(cg.x16, cg.x17, 7U, 12U);
+  EmitLoadImm64(scratch_ptr,
+                reinterpret_cast<std::uintptr_t>(env_.reservation_table->granules_raw()) +
+                    ReservationGranule::OffsetOfLseInFlight());
+  cg.add(scratch_ptr, scratch_ptr, cg.x16, LSL, 7U);
+  if (bump_epoch) {
+    cg.add(scratch_ptr, scratch_ptr, 4U);  // &granule.epoch (+8)
+    cg.movz(cg.x16, 1U);
+    cg.ldaddal(cg.x16, cg.xzr, ptr(scratch_ptr));
+    cg.sub(scratch_ptr, scratch_ptr, 4U);  // &granule.lse_in_flight (+4)
+  }
+  cg.movn(cg.w16, 0U);  // -1 (0xFFFFFFFFU)
+  cg.staddl(cg.w16, ptr(scratch_ptr));
+}
+
+void A64Emitter::EmitBumpReservationEpochAfterLse(const XReg& scratch_ptr) {
+  EmitEndLseInFlight(scratch_ptr, /*bump_epoch=*/true);
 }
 
 bool A64Emitter::EmitMemInstr(const hir::HIRInstr* instr) {
@@ -231,20 +257,24 @@ bool A64Emitter::EmitMemInstr(const hir::HIRInstr* instr) {
       const hir::HIRValue* dst = instr->dest;
       const auto flags = static_cast<hir::MemFlags>(instr->flags);
       const bool be = hir::HasMemFlag(flags, hir::MemFlags::kBigEndian);
+      // CPU-OPT-6: Elide inline 0x7F range check + slow stub completely when [virtual_membase +
+      // 0x7F000000, +16 MiB) is guarded with VM_PROT_NONE and A64ExceptionHandler is active!
       const bool check_mmio =
-          (env_.mmio_read32_fn != nullptr) &&
+          !CanUseFastmemMmio() && (env_.mmio_read32_fn != nullptr) &&
           (dst->type == hir::TypeName::kInt32 || dst->type == hir::TypeName::kFloat32) &&
           !hir::HasMemFlag(flags, hir::MemFlags::kKnownPhysicalDirect);
 
       const WReg ea_w = LoadGpr32(ea_val, cg.w17);
-      Label mmio_slow;
-      Label done_label;
+      Label* mmio_slow = nullptr;
+      Label* done_label = nullptr;
 
       if (check_mmio) {
-        // Fast range check for Xbox 360 MMIO region [0x7F000000, 0x7FFFFFFF].
+        mmio_slow = &NewColdLabel();
+        done_label = &NewColdLabel();
+        // Fallback when exception handler is disabled: branch to self-saving post-epilogue stub.
         cg.lsr(cg.w16, ea_w, 24U);
         cg.cmp(cg.w16, 0x7FU);
-        cg.b(EQ, mmio_slow);
+        EmitCondBranch(EQ, *mmio_slow);
       }
 
       EmitTranslateEaToX17(ea_w, flags);
@@ -326,42 +356,43 @@ bool A64Emitter::EmitMemInstr(const hir::HIRInstr* instr) {
       }
 
       if (check_mmio) {
-        cg.b(done_label);
-        cg.L(mmio_slow);
+        cg.L(*done_label);
         const LiveSaveState live = ComputeLiveAcross(instr);
-        const bool restore_fpcr_on_mmio =
-            ModuleHasVmxFp() && CurrentFpcrMode() != FpcrMode::kScalar;
-        // Save guest_addr into w17 before EmitSaveLiveRegs in case ea_w was caller-saved.
-        if (ea_w.getIdx() != reg_idx_scratch1) {
-          cg.mov(cg.w17, ea_w);
-        }
-        EmitSaveLiveRegs(live);
-        cg.mov(cg.w1, cg.w17);
-        if (restore_fpcr_on_mmio) {
-          EmitSyncScalarFpcr();
-        }
-        EmitLoadImm64(cg.x0, reinterpret_cast<std::uintptr_t>(env_.backend_ptr));
-        EmitLoadImm64(cg.x16, reinterpret_cast<std::uintptr_t>(env_.mmio_read32_fn));
-        cg.blr(cg.x16);
-        // Return value is host-endian 32-bit in w0. Move to w16 before restoring live regs!
-        cg.mov(cg.w16, cg.w0);
-        if (!be) {
-          // MmioRead32 returns host-endian (big-endian decoded); if caller requested raw LE, swap.
-          cg.rev(cg.w16, cg.w16);
-        }
-        EmitRestoreLiveRegs(live);
-        if (dst->type == hir::TypeName::kFloat32) {
-          ScopedTempVec tv(*this, 0U, 0U);
-          const VReg d = DestVec(dst, tv.V());
-          cg.fmov(SRegFor(d.getIdx()), cg.w16);
-          CommitVec(dst, d);
-        } else {
-          CommitGpr32(dst, cg.w16);
-        }
-        if (restore_fpcr_on_mmio && CurrentFpcrMode() == FpcrMode::kVmx) {
-          EmitSyncVmxFpcr();
-        }
-        cg.L(done_label);
+        const std::uint32_t ea_reg_idx = ea_w.getIdx();
+        DeferColdStub([this, dst, mmio_slow, done_label, live, ea_reg_idx, be]() {
+          CodeGenerator& cold_cg = Asm();
+          cold_cg.L(*mmio_slow);
+          const bool restore_fpcr_on_mmio =
+              ModuleHasVmxFp() && CurrentFpcrMode() != FpcrMode::kScalar;
+          if (ea_reg_idx != reg_idx_scratch1) {
+            cold_cg.mov(cold_cg.w17, WRegFor(ea_reg_idx));
+          }
+          EmitPushLiveRegs(live);
+          cold_cg.mov(cold_cg.w1, cold_cg.w17);
+          if (restore_fpcr_on_mmio) {
+            EmitSyncScalarFpcr();
+          }
+          EmitLoadImm64(cold_cg.x0, reinterpret_cast<std::uintptr_t>(env_.backend_ptr));
+          EmitLoadImm64(cold_cg.x16, reinterpret_cast<std::uintptr_t>(env_.mmio_read32_fn));
+          cold_cg.blr(cold_cg.x16);
+          cold_cg.mov(cold_cg.w16, cold_cg.w0);
+          if (!be) {
+            cold_cg.rev(cold_cg.w16, cold_cg.w16);
+          }
+          EmitPopLiveRegs(live);
+          if (dst->type == hir::TypeName::kFloat32) {
+            ScopedTempVec tv(*this, 0U, 0U);
+            const VReg d = DestVec(dst, tv.V());
+            cold_cg.fmov(SRegFor(d.getIdx()), cold_cg.w16);
+            CommitVec(dst, d);
+          } else {
+            CommitGpr32(dst, cold_cg.w16);
+          }
+          if (restore_fpcr_on_mmio && CurrentFpcrMode() == FpcrMode::kVmx) {
+            EmitSyncVmxFpcr();
+          }
+          cold_cg.b(*done_label);
+        });
       }
       return true;
     }
@@ -372,18 +403,20 @@ bool A64Emitter::EmitMemInstr(const hir::HIRInstr* instr) {
       const auto flags = static_cast<hir::MemFlags>(instr->flags);
       const bool be = hir::HasMemFlag(flags, hir::MemFlags::kBigEndian);
       const bool check_mmio =
-          (env_.mmio_write32_fn != nullptr) &&
+          !CanUseFastmemMmio() && (env_.mmio_write32_fn != nullptr) &&
           (val->type == hir::TypeName::kInt32 || val->type == hir::TypeName::kFloat32) &&
           !hir::HasMemFlag(flags, hir::MemFlags::kKnownPhysicalDirect);
 
       const WReg ea_w = LoadGpr32(ea_val, cg.w17);
-      Label mmio_slow;
-      Label done_label;
+      Label* mmio_slow = nullptr;
+      Label* done_label = nullptr;
 
       if (check_mmio) {
+        mmio_slow = &NewColdLabel();
+        done_label = &NewColdLabel();
         cg.lsr(cg.w16, ea_w, 24U);
         cg.cmp(cg.w16, 0x7FU);
-        cg.b(EQ, mmio_slow);
+        EmitCondBranch(EQ, *mmio_slow);
       }
 
       EmitTranslateEaToX17(ea_w, flags);
@@ -471,41 +504,45 @@ bool A64Emitter::EmitMemInstr(const hir::HIRInstr* instr) {
                               IsGuaranteedSinglePageAccess(ea_val, access_bytes));
 
       if (check_mmio) {
-        cg.b(done_label);
-        cg.L(mmio_slow);
+        cg.L(*done_label);
         const LiveSaveState live = ComputeLiveAcross(instr);
-        if (ea_w.getIdx() != reg_idx_scratch1) {
-          cg.mov(cg.w17, ea_w);
-        }
-        if (val->type == hir::TypeName::kFloat32) {
-          ScopedTempVec tv(*this, 0U, 0U);
-          const VReg s = LoadVec(val, tv.V());
-          cg.fmov(cg.w16, SRegFor(s.getIdx()));
-        } else {
-          const WReg s = LoadGpr32(val, cg.w16);
-          if (s.getIdx() != reg_idx_scratch0) {
-            cg.mov(cg.w16, s);
+        const std::uint32_t ea_reg_idx = ea_w.getIdx();
+        DeferColdStub([this, val, mmio_slow, done_label, live, ea_reg_idx, be]() {
+          CodeGenerator& cold_cg = Asm();
+          cold_cg.L(*mmio_slow);
+          if (ea_reg_idx != reg_idx_scratch1) {
+            cold_cg.mov(cold_cg.w17, WRegFor(ea_reg_idx));
           }
-        }
-        if (!be) {
-          cg.rev(cg.w16, cg.w16);
-        }
-        EmitSaveLiveRegs(live);
-        const bool restore_fpcr_on_mmio =
-            ModuleHasVmxFp() && CurrentFpcrMode() != FpcrMode::kScalar;
-        cg.mov(cg.w1, cg.w17);
-        cg.mov(cg.w2, cg.w16);
-        if (restore_fpcr_on_mmio) {
-          EmitSyncScalarFpcr();
-        }
-        EmitLoadImm64(cg.x0, reinterpret_cast<std::uintptr_t>(env_.backend_ptr));
-        EmitLoadImm64(cg.x16, reinterpret_cast<std::uintptr_t>(env_.mmio_write32_fn));
-        cg.blr(cg.x16);
-        EmitRestoreLiveRegs(live);
-        if (restore_fpcr_on_mmio && CurrentFpcrMode() == FpcrMode::kVmx) {
-          EmitSyncVmxFpcr();
-        }
-        cg.L(done_label);
+          if (val->type == hir::TypeName::kFloat32) {
+            ScopedTempVec tv(*this, 0U, 0U);
+            const VReg s = LoadVec(val, tv.V());
+            cold_cg.fmov(cold_cg.w16, SRegFor(s.getIdx()));
+          } else {
+            const WReg s = LoadGpr32(val, cold_cg.w16);
+            if (s.getIdx() != reg_idx_scratch0) {
+              cold_cg.mov(cold_cg.w16, s);
+            }
+          }
+          if (!be) {
+            cold_cg.rev(cold_cg.w16, cold_cg.w16);
+          }
+          EmitPushLiveRegs(live);
+          const bool restore_fpcr_on_mmio =
+              ModuleHasVmxFp() && CurrentFpcrMode() != FpcrMode::kScalar;
+          cold_cg.mov(cold_cg.w1, cold_cg.w17);
+          cold_cg.mov(cold_cg.w2, cold_cg.w16);
+          if (restore_fpcr_on_mmio) {
+            EmitSyncScalarFpcr();
+          }
+          EmitLoadImm64(cold_cg.x0, reinterpret_cast<std::uintptr_t>(env_.backend_ptr));
+          EmitLoadImm64(cold_cg.x16, reinterpret_cast<std::uintptr_t>(env_.mmio_write32_fn));
+          cold_cg.blr(cold_cg.x16);
+          EmitPopLiveRegs(live);
+          if (restore_fpcr_on_mmio && CurrentFpcrMode() == FpcrMode::kVmx) {
+            EmitSyncVmxFpcr();
+          }
+          cold_cg.b(*done_label);
+        });
       }
       return true;
     }
@@ -630,6 +667,9 @@ bool A64Emitter::EmitMemInstr(const hir::HIRInstr* instr) {
 
     case hir::Opcode::kAtomicCompareExchange: {
       // Native ARM64 FEAT_LSE CASAL fast path!
+      // [CPU-NEW-03]: Bracket with `lse_in_flight` (+1 / -1); when `old != expected`, skip BOTH
+      // epoch bump AND dirty-page mark so failed CAS probes never kill sibling LL/SC reservations
+      // or dirty physical pages!
       const hir::HIRValue* ea_val = instr->src1.value;
       const hir::HIRValue* exp_val = instr->src2.value;
       const hir::HIRValue* des_val = instr->src3.value;
@@ -641,12 +681,14 @@ bool A64Emitter::EmitMemInstr(const hir::HIRInstr* instr) {
       const WReg ea_w = LoadGpr32(ea_val, cg.w17);
       EmitTranslateEaToX17(ea_w, flags);
 
-      // Compute host pointer in a safe temp GPR so x17 stays preserved for EmitDirtyMarkAfterStore.
+      // Materialize inputs first, then reuse t_ptr for EmitBeginLseInFlight before computing
+      // x20+x17.
       ScopedTempGpr t_ptr(*this, 0U, 0U);
       ScopedTempGpr t_exp(*this, RegBit(t_ptr.X()), 1U);
       ScopedTempGpr t_des(*this, RegBit(t_ptr.X()) | RegBit(t_exp.X()), 2U);
-      cg.add(t_ptr.X(), cg.x20, cg.x17);
 
+      Label cas_failed;
+      Label cas_done;
       if (is_64) {
         const XReg e = LoadGpr64(exp_val, t_exp.X());
         if (e.getIdx() != t_exp.Idx()) {
@@ -660,12 +702,21 @@ bool A64Emitter::EmitMemInstr(const hir::HIRInstr* instr) {
           cg.rev(t_exp.X(), t_exp.X());
           cg.rev(t_des.X(), t_des.X());
         }
+        EmitBeginLseInFlight(t_ptr.X());
+        cg.add(t_ptr.X(), cg.x20, cg.x17);
+        cg.mov(cg.x16, t_exp.X());
         cg.casal(t_exp.X(), t_des.X(), ptr(t_ptr.X()));
+        cg.cmp(t_exp.X(), cg.x16);
+        cg.b(NE, cas_failed);
+        EmitEndLseInFlight(t_ptr.X(), /*bump_epoch=*/true);
+        EmitDirtyMarkAfterStore(ea_w, flags, 8U, IsGuaranteedSinglePageAccess(ea_val, 8U));
+        cg.b(cas_done);
+        cg.L(cas_failed);
+        EmitEndLseInFlight(t_ptr.X(), /*bump_epoch=*/false);
+        cg.L(cas_done);
         if (be) {
           cg.rev(t_exp.X(), t_exp.X());
         }
-        EmitBumpReservationEpochAfterLse(t_ptr.X());
-        EmitDirtyMarkAfterStore(ea_w, flags, 8U, IsGuaranteedSinglePageAccess(ea_val, 8U));
         CommitGpr(dst, t_exp.X());
       } else {
         const WReg e = LoadGpr32(exp_val, t_exp.W());
@@ -680,12 +731,21 @@ bool A64Emitter::EmitMemInstr(const hir::HIRInstr* instr) {
           cg.rev(t_exp.W(), t_exp.W());
           cg.rev(t_des.W(), t_des.W());
         }
+        EmitBeginLseInFlight(t_ptr.X());
+        cg.add(t_ptr.X(), cg.x20, cg.x17);
+        cg.mov(cg.w16, t_exp.W());
         cg.casal(t_exp.W(), t_des.W(), ptr(t_ptr.X()));
+        cg.cmp(t_exp.W(), cg.w16);
+        cg.b(NE, cas_failed);
+        EmitEndLseInFlight(t_ptr.X(), /*bump_epoch=*/true);
+        EmitDirtyMarkAfterStore(ea_w, flags, 4U, IsGuaranteedSinglePageAccess(ea_val, 4U));
+        cg.b(cas_done);
+        cg.L(cas_failed);
+        EmitEndLseInFlight(t_ptr.X(), /*bump_epoch=*/false);
+        cg.L(cas_done);
         if (be) {
           cg.rev(t_exp.W(), t_exp.W());
         }
-        EmitBumpReservationEpochAfterLse(t_ptr.X());
-        EmitDirtyMarkAfterStore(ea_w, flags, 4U, IsGuaranteedSinglePageAccess(ea_val, 4U));
         CommitGpr32(dst, t_exp.W());
       }
       return true;
@@ -708,19 +768,22 @@ bool A64Emitter::EmitMemInstr(const hir::HIRInstr* instr) {
       ScopedTempGpr t_ptr(*this, 0U, 0U);
       ScopedTempGpr t_old(*this, RegBit(t_ptr.X()), 1U);
       ScopedTempGpr t_delta(*this, RegBit(t_ptr.X()) | RegBit(t_old.X()), 2U);
-      cg.add(t_ptr.X(), cg.x20, cg.x17);
 
       if (!be) {
         if (is_64) {
           const XReg delta = LoadGpr64(delta_val, t_delta.X());
+          EmitBeginLseInFlight(t_ptr.X());
+          cg.add(t_ptr.X(), cg.x20, cg.x17);
           cg.ldaddal(delta, t_old.X(), ptr(t_ptr.X()));
-          EmitBumpReservationEpochAfterLse(t_ptr.X());
+          EmitEndLseInFlight(t_ptr.X(), /*bump_epoch=*/true);
           EmitDirtyMarkAfterStore(ea_w, flags, 8U, single_page);
           CommitGpr(dst, t_old.X());
         } else {
           const WReg delta = LoadGpr32(delta_val, t_delta.W());
+          EmitBeginLseInFlight(t_ptr.X());
+          cg.add(t_ptr.X(), cg.x20, cg.x17);
           cg.ldaddal(delta, t_old.W(), ptr(t_ptr.X()));
-          EmitBumpReservationEpochAfterLse(t_ptr.X());
+          EmitEndLseInFlight(t_ptr.X(), /*bump_epoch=*/true);
           EmitDirtyMarkAfterStore(ea_w, flags, 4U, single_page);
           CommitGpr32(dst, t_old.W());
         }
@@ -730,6 +793,8 @@ bool A64Emitter::EmitMemInstr(const hir::HIRInstr* instr) {
         Label retry;
         if (is_64) {
           const XReg delta = LoadGpr64(delta_val, t_delta.X());
+          EmitBeginLseInFlight(t_ptr.X());
+          cg.add(t_ptr.X(), cg.x20, cg.x17);
           cg.ldr(t_old.X(), ptr(t_ptr.X()));
           cg.L(retry);
           cg.rev(cg.x16, t_old.X());
@@ -740,11 +805,13 @@ bool A64Emitter::EmitMemInstr(const hir::HIRInstr* instr) {
           cg.cmp(t_old.X(), cg.x16);
           cg.b(NE, retry);
           cg.rev(t_old.X(), t_old.X());
-          EmitBumpReservationEpochAfterLse(t_ptr.X());
+          EmitEndLseInFlight(t_ptr.X(), /*bump_epoch=*/true);
           EmitDirtyMarkAfterStore(ea_w, flags, 8U, single_page);
           CommitGpr(dst, t_old.X());
         } else {
           const WReg delta = LoadGpr32(delta_val, t_delta.W());
+          EmitBeginLseInFlight(t_ptr.X());
+          cg.add(t_ptr.X(), cg.x20, cg.x17);
           cg.ldr(t_old.W(), ptr(t_ptr.X()));
           cg.L(retry);
           cg.rev(cg.w16, t_old.W());
@@ -755,7 +822,7 @@ bool A64Emitter::EmitMemInstr(const hir::HIRInstr* instr) {
           cg.cmp(t_old.W(), cg.w16);
           cg.b(NE, retry);
           cg.rev(t_old.W(), t_old.W());
-          EmitBumpReservationEpochAfterLse(t_ptr.X());
+          EmitEndLseInFlight(t_ptr.X(), /*bump_epoch=*/true);
           EmitDirtyMarkAfterStore(ea_w, flags, 4U, single_page);
           CommitGpr32(dst, t_old.W());
         }
@@ -780,7 +847,6 @@ bool A64Emitter::EmitMemInstr(const hir::HIRInstr* instr) {
       ScopedTempGpr t_ptr(*this, 0U, 0U);
       ScopedTempGpr t_old(*this, RegBit(t_ptr.X()), 1U);
       ScopedTempGpr t_des(*this, RegBit(t_ptr.X()) | RegBit(t_old.X()), 2U);
-      cg.add(t_ptr.X(), cg.x20, cg.x17);
 
       if (is_64) {
         const XReg d_in = LoadGpr64(des_val, t_des.X());
@@ -790,11 +856,13 @@ bool A64Emitter::EmitMemInstr(const hir::HIRInstr* instr) {
         if (be) {
           cg.rev(t_des.X(), t_des.X());
         }
+        EmitBeginLseInFlight(t_ptr.X());
+        cg.add(t_ptr.X(), cg.x20, cg.x17);
         cg.swpal(t_des.X(), t_old.X(), ptr(t_ptr.X()));
         if (be) {
           cg.rev(t_old.X(), t_old.X());
         }
-        EmitBumpReservationEpochAfterLse(t_ptr.X());
+        EmitEndLseInFlight(t_ptr.X(), /*bump_epoch=*/true);
         EmitDirtyMarkAfterStore(ea_w, flags, 8U, single_page);
         CommitGpr(dst, t_old.X());
       } else {
@@ -805,11 +873,13 @@ bool A64Emitter::EmitMemInstr(const hir::HIRInstr* instr) {
         if (be) {
           cg.rev(t_des.W(), t_des.W());
         }
+        EmitBeginLseInFlight(t_ptr.X());
+        cg.add(t_ptr.X(), cg.x20, cg.x17);
         cg.swpal(t_des.W(), t_old.W(), ptr(t_ptr.X()));
         if (be) {
           cg.rev(t_old.W(), t_old.W());
         }
-        EmitBumpReservationEpochAfterLse(t_ptr.X());
+        EmitEndLseInFlight(t_ptr.X(), /*bump_epoch=*/true);
         EmitDirtyMarkAfterStore(ea_w, flags, 4U, single_page);
         CommitGpr32(dst, t_old.W());
       }
@@ -837,7 +907,6 @@ bool A64Emitter::EmitMemInstr(const hir::HIRInstr* instr) {
       ScopedTempGpr t_ptr(*this, 0U, 0U);
       ScopedTempGpr t_old(*this, RegBit(t_ptr.X()), 1U);
       ScopedTempGpr t_mask(*this, RegBit(t_ptr.X()) | RegBit(t_old.X()), 2U);
-      cg.add(t_ptr.X(), cg.x20, cg.x17);
 
       if (is_64) {
         const XReg m_in = LoadGpr64(mask_val, t_mask.X());
@@ -849,6 +918,8 @@ bool A64Emitter::EmitMemInstr(const hir::HIRInstr* instr) {
         if (be) {
           cg.rev(t_mask.X(), t_mask.X());
         }
+        EmitBeginLseInFlight(t_ptr.X());
+        cg.add(t_ptr.X(), cg.x20, cg.x17);
         if (op == hir::Opcode::kAtomicOr) {
           cg.ldsetal(t_mask.X(), t_old.X(), ptr(t_ptr.X()));
         } else if (op == hir::Opcode::kAtomicAnd) {
@@ -859,7 +930,7 @@ bool A64Emitter::EmitMemInstr(const hir::HIRInstr* instr) {
         if (be) {
           cg.rev(t_old.X(), t_old.X());
         }
-        EmitBumpReservationEpochAfterLse(t_ptr.X());
+        EmitEndLseInFlight(t_ptr.X(), /*bump_epoch=*/true);
         EmitDirtyMarkAfterStore(ea_w, flags, 8U, single_page);
         CommitGpr(dst, t_old.X());
       } else {
@@ -872,6 +943,8 @@ bool A64Emitter::EmitMemInstr(const hir::HIRInstr* instr) {
         if (be) {
           cg.rev(t_mask.W(), t_mask.W());
         }
+        EmitBeginLseInFlight(t_ptr.X());
+        cg.add(t_ptr.X(), cg.x20, cg.x17);
         if (op == hir::Opcode::kAtomicOr) {
           cg.ldsetal(t_mask.W(), t_old.W(), ptr(t_ptr.X()));
         } else if (op == hir::Opcode::kAtomicAnd) {
@@ -882,7 +955,7 @@ bool A64Emitter::EmitMemInstr(const hir::HIRInstr* instr) {
         if (be) {
           cg.rev(t_old.W(), t_old.W());
         }
-        EmitBumpReservationEpochAfterLse(t_ptr.X());
+        EmitEndLseInFlight(t_ptr.X(), /*bump_epoch=*/true);
         EmitDirtyMarkAfterStore(ea_w, flags, 4U, single_page);
         CommitGpr32(dst, t_old.W());
       }
@@ -908,15 +981,75 @@ bool A64Emitter::EmitMemInstr(const hir::HIRInstr* instr) {
     }
 
     case hir::Opcode::kLoadClock: {
-      if (ModuleHasVmxFp()) {
-        EnsureFpcrMode(FpcrMode::kScalar);
+      // CPU-OPT-9: Lock-free inline Apple Silicon CNTVCT_EL0 -> 49.875 MHz Xenon mftb fast path!
+      // Exact identity: 49,875,000 / 24,000,000 == 133 / 64 == (* 133) >> 6 (0 drift, 0 FpcrMode
+      // switch, 0 LiveSaveState stack traffic, and 0 helper_save_area_ bloat). Falls back to a
+      // post-epilogue self-saving cold stub ONLY when paused, time-scaled (!= 1.0x), or contended.
+      Label& cold_clock = NewColdLabel();
+      Label& join_commit = NewColdLabel();
+      base::GuestClock& clk = base::GuestClock::Global();
+      const auto fast_ptr = reinterpret_cast<std::uintptr_t>(clk.fast_inline_state());
+      const auto last_ptr = reinterpret_cast<std::uintptr_t>(clk.last_guest_ticks_atomic());
+
+      std::uint32_t temp_mask = 0U;
+      {
+        ScopedTempGpr t0(*this, 0U, 0U);
+        ScopedTempGpr t1(*this, RegBit(t0.X()), 1U);
+        ScopedTempGpr t2(*this, RegBit(t0.X()) | RegBit(t1.X()), 2U);
+        temp_mask = RegBit(t0.X()) | RegBit(t1.X()) | RegBit(t2.X());
+
+        EmitLoadImm64(t0.X(), fast_ptr);
+        cg.ldar(t1.X(), ptr(t0.X()));  // seq1 (even == uncontended)
+        cg.tst(t1.X(), 1U);
+        EmitCondBranch(NE, cold_clock);
+
+        cg.ldr(cg.w16, ptr(t0.X(), 8U));  // fast_inline_ok
+        cg.cmp(cg.w16, 0U);
+        EmitCondBranch(EQ, cold_clock);
+
+        cg.isb(SY);
+        EmitMrsCntvct(cg.x17);             // host_now
+        cg.ldr(cg.x16, ptr(t0.X(), 16U));  // base_host_counter
+        cg.subs(cg.x17, cg.x17, cg.x16);
+        cg.csel(cg.x17, cg.x17, cg.xzr, HI);      // delta = max(host_now - base, 0)
+        cg.ldp(cg.x16, t2.X(), ptr(t0.X(), 24));  // x16 = acc_133_lo, t2 = acc_133_hi
+
+        cg.dmb(ISHLD);
+        cg.ldr(t0.X(), ptr(t0.X()));  // seq2
+        cg.cmp(t1.X(), t0.X());
+        EmitCondBranch(NE, cold_clock);
+
+        // 128-bit overflow-free (acc_133 + delta * 133) >> 6:
+        EmitLoadImm64(t0.X(), base::guest_tick_ratio_num);  // 133
+        cg.mul(t1.X(), cg.x17, t0.X());
+        cg.umulh(t0.X(), cg.x17, t0.X());
+        cg.adds(t1.X(), t1.X(), cg.x16);
+        cg.adc(t0.X(), t0.X(), t2.X());
+        cg.extr(cg.x16, t0.X(), t1.X(), base::guest_tick_ratio_shift);  // >> 6
+
+        // Monotonic floor against GuestClock::last_guest_ticks_ via FEAT_LSE LDUMAXAL:
+        EmitLoadImm64(t0.X(), last_ptr);
+        cg.ldumaxal(cg.x16, t1.X(), ptr(t0.X()));
+        cg.cmp(cg.x16, t1.X());
+        cg.csel(cg.x16, cg.x16, t1.X(), HI);
+
+        cg.L(join_commit);
       }
-      const LiveSaveState live = ComputeLiveAcross(instr);
-      EmitSaveLiveRegs(live);
-      EmitLoadImm64(cg.x16, reinterpret_cast<std::uintptr_t>(&XelloA64LoadClockHelper));
-      cg.blr(cg.x16);
-      cg.mov(cg.x16, cg.x0);
-      EmitRestoreLiveRegs(live);
+
+      LiveSaveState live = ComputeLiveAcross(instr);
+      live.gpr_mask &= ~temp_mask;
+      DeferColdStub([this, &cold_clock, &join_commit, live]() {
+        CodeGenerator& cold_cg = Asm();
+        cold_cg.L(cold_clock);
+        // XelloA64LoadClockHelper is 100% integer (__uint128_t), so guest FPCR stays untouched.
+        EmitPushLiveRegs(live);
+        EmitLoadImm64(cold_cg.x16, reinterpret_cast<std::uintptr_t>(&XelloA64LoadClockHelper));
+        cold_cg.blr(cold_cg.x16);
+        cold_cg.mov(cold_cg.x16, cold_cg.x0);
+        EmitPopLiveRegs(live);
+        cold_cg.b(join_commit);
+      });
+
       CommitGpr(instr->dest, cg.x16);
       return true;
     }

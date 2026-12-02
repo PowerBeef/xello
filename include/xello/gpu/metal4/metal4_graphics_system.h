@@ -66,6 +66,10 @@ void RegisterReadbackModeCVar();
 void RegisterHalfPixelOffsetCVar();
 [[nodiscard]] bool GetConfiguredHalfPixelOffset() noexcept;
 
+// Registers CVar `gpu.resolution_scale` (default 1, clamped 1..3) idempotently.
+void RegisterResolutionScaleCVar();
+[[nodiscard]] std::uint32_t GetConfiguredResolutionScale() noexcept;
+
 [[nodiscard]] ReadbackMode ParseReadbackMode(std::string_view value) noexcept;
 [[nodiscard]] std::string_view ReadbackModeName(ReadbackMode mode) noexcept;
 [[nodiscard]] ReadbackMode GetConfiguredReadbackMode() noexcept;
@@ -204,6 +208,9 @@ class Metal4GraphicsSystem final : public xello::gpu::IGraphicsSystem,
   void SetActiveTitleId(std::uint32_t title_id) noexcept override;
   [[nodiscard]] std::uint32_t ActiveTitleId() const noexcept override;
   bool FlushShaderArchiveSync() override;
+  void FlushAndWaitForIdle() override;
+  void SetResolutionScale(std::uint32_t scale) noexcept override;
+  [[nodiscard]] std::uint32_t GetResolutionScale() const noexcept override;
 
   // ICommandBackend implementation (invoked by owned CommandProcessor)
   void OnShaderLoad(ShaderType type, std::uint32_t guest_addr,

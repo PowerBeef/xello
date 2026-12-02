@@ -56,6 +56,7 @@ struct SwapSurfaceInfo {
   std::uint32_t height = 0U;
   std::array<std::uint32_t, swap_fetch_constant_words> fetch_words = {};
   bool has_fetch = false;
+  bool pwl_gamma_ramp = false;
 
   [[nodiscard]] constexpr bool operator==(const SwapSurfaceInfo&) const noexcept = default;
 };
@@ -127,6 +128,13 @@ class IGraphicsSystem {
   [[nodiscard]] virtual std::uint32_t ActiveTitleId() const noexcept { return 0U; }
   virtual bool FlushShaderArchiveSync() { return false; }
 
+  // Drain pending command-processor ring buffer work and wait for active GPU submissions to idle.
+  virtual void FlushAndWaitForIdle() {}
+
+  // Internal render resolution scale multiplier (clamped 1..3; 1 = native 720p/display_mode).
+  virtual void SetResolutionScale(std::uint32_t scale) noexcept { (void)scale; }
+  [[nodiscard]] virtual std::uint32_t GetResolutionScale() const noexcept { return 1U; }
+
   [[nodiscard]] virtual std::uint64_t swap_count() const noexcept { return 0U; }
   [[nodiscard]] virtual std::uint64_t vblank_count() const noexcept { return 0U; }
 
@@ -170,6 +178,8 @@ class NullGraphicsSystem final : public IGraphicsSystem {
   void SetInterruptCallback(VBlankCallback cb) override;
   void SetActiveTitleId(std::uint32_t title_id) override;
   [[nodiscard]] std::uint32_t ActiveTitleId() const noexcept override;
+  void SetResolutionScale(std::uint32_t scale) noexcept override;
+  [[nodiscard]] std::uint32_t GetResolutionScale() const noexcept override;
 
   [[nodiscard]] std::uint64_t swap_count() const noexcept override;
   [[nodiscard]] std::uint64_t vblank_count() const noexcept override;
@@ -211,6 +221,7 @@ class NullGraphicsSystem final : public IGraphicsSystem {
   std::atomic<std::uint64_t> swap_count_{0U};
   std::atomic<std::uint64_t> vblank_count_{0U};
   std::atomic<std::uint32_t> active_title_id_{0U};
+  std::atomic<std::uint32_t> resolution_scale_{1U};
 
   mutable std::mutex callback_mutex_;
   VBlankCallback interrupt_callback_;

@@ -24,6 +24,7 @@ constant uint kTexUntileFlagDecodePwl = 1u << 3u;
 constant uint kTexUntileFlagExpand32 = 1u << 4u;
 constant uint kTexUntileFlagSwapRB = 1u << 5u;
 constant uint kTexUntileFlagPerChannelSign = 1u << 14u;
+constant uint kTexUntileFlagLinearRowBytes = 1u << 15u;
 
 constant uint kTexSignUnsigned = 0u;
 constant uint kTexSignSigned = 1u;
@@ -180,9 +181,13 @@ inline uint xenos_compute_guest_byte_offset(uint x, uint y, uint z,
   }
 
   // Linear guest layout (also handles non-power-of-two block sizes such as 12-byte 32_32_32_FLOAT).
+  const uint bpb = (params.bytes_per_block != 0u) ? params.bytes_per_block : (1u << log2_bpb);
+  if ((params.flags & kTexUntileFlagLinearRowBytes) != 0u) {
+    const uint slice_bytes = params.guest_pitch_blocks * params.guest_height_blocks;
+    return params.guest_base_bytes + gz * slice_bytes + gy * params.guest_pitch_blocks + gx * bpb;
+  }
   const uint slice_stride = params.guest_pitch_blocks * params.guest_height_blocks;
   const uint blk = gz * slice_stride + gy * params.guest_pitch_blocks + gx;
-  const uint bpb = (params.bytes_per_block != 0u) ? params.bytes_per_block : (1u << log2_bpb);
   return params.guest_base_bytes + blk * bpb;
 }
 

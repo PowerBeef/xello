@@ -44,6 +44,22 @@ inline constexpr std::uint16_t xinput_vk_pad_start = 0x5814U;
 inline constexpr std::uint16_t xinput_vk_pad_back = 0x5815U;
 inline constexpr std::uint16_t xinput_vk_pad_lthumb_press = 0x5816U;
 inline constexpr std::uint16_t xinput_vk_pad_rthumb_press = 0x5817U;
+inline constexpr std::uint16_t xinput_vk_pad_lthumb_up = 0x5820U;
+inline constexpr std::uint16_t xinput_vk_pad_lthumb_down = 0x5821U;
+inline constexpr std::uint16_t xinput_vk_pad_lthumb_right = 0x5822U;
+inline constexpr std::uint16_t xinput_vk_pad_lthumb_left = 0x5823U;
+inline constexpr std::uint16_t xinput_vk_pad_lthumb_upleft = 0x5824U;
+inline constexpr std::uint16_t xinput_vk_pad_lthumb_upright = 0x5825U;
+inline constexpr std::uint16_t xinput_vk_pad_lthumb_downright = 0x5826U;
+inline constexpr std::uint16_t xinput_vk_pad_lthumb_downleft = 0x5827U;
+inline constexpr std::uint16_t xinput_vk_pad_rthumb_up = 0x5830U;
+inline constexpr std::uint16_t xinput_vk_pad_rthumb_down = 0x5831U;
+inline constexpr std::uint16_t xinput_vk_pad_rthumb_right = 0x5832U;
+inline constexpr std::uint16_t xinput_vk_pad_rthumb_left = 0x5833U;
+inline constexpr std::uint16_t xinput_vk_pad_rthumb_upleft = 0x5834U;
+inline constexpr std::uint16_t xinput_vk_pad_rthumb_upright = 0x5835U;
+inline constexpr std::uint16_t xinput_vk_pad_rthumb_downright = 0x5836U;
+inline constexpr std::uint16_t xinput_vk_pad_rthumb_downleft = 0x5837U;
 
 // Identified controller hardware family.
 enum class ControllerKind : std::uint8_t {

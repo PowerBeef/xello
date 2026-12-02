@@ -29,6 +29,7 @@ enum class ValueFlags : std::uint8_t {
   kKnownVirtualLow = 1U << 1U,      // Proven guest EA < 0xA0000000
   kKnownPhysicalDirect = 1U << 2U,  // Proven 0xA0000000 <= guest EA < 0xE0000000
   kPreferAdjacentPair = 1U << 3U,   // Hint for NEON TBL 2-register consecutive pair
+  kKnownExactFloat32 = 1U << 4U,    // Proven lossless IEEE-754 f32 value stored in kFloat64
 };
 
 [[nodiscard]] constexpr ValueFlags operator|(ValueFlags lhs, ValueFlags rhs) noexcept {
@@ -68,6 +69,10 @@ struct HIRValue {
 
   [[nodiscard]] bool IsKnownPhysicalDirect() const noexcept {
     return HasValueFlag(flags, ValueFlags::kKnownPhysicalDirect);
+  }
+
+  [[nodiscard]] bool IsKnownExactFloat32() const noexcept {
+    return HasValueFlag(flags, ValueFlags::kKnownExactFloat32);
   }
 
   void SetFlag(ValueFlags flag) noexcept { flags |= static_cast<std::uint8_t>(flag); }

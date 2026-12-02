@@ -128,6 +128,7 @@ class Metal4Context {
                                   std::uint64_t timeout_ms = 5000U) const;
   [[nodiscard]] std::uint64_t CompletedFenceValue() const noexcept;
   [[nodiscard]] std::uint64_t LastSubmittedFenceValue() const noexcept;
+  [[nodiscard]] std::uint64_t NextCommitFenceValue() const noexcept;
   void WaitForIdle(std::uint64_t timeout_ms = 5000U) const;
 
   // Programmatic MTLCaptureManager GPU trace support (--capture-frame=<N>).

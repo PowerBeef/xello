@@ -147,9 +147,16 @@ bool A64Backend::Initialize(memory::Memory* memory, const A64BackendConfig& conf
   }
 
   reservation_table_.Reset();
+  A64ExceptionHandler::RegisterReservationTable(&reservation_table_);
   symbol_table_.Clear();
 
   emitter_ = std::make_unique<A64Emitter>(features_);
+
+  if (config.install_exception_handler) {
+    if (!exception_handler_.Install()) {
+      XELLO_LOG_WARN(base::LogCategory::kJit, "Failed to install A64ExceptionHandler");
+    }
+  }
 
   A64RuntimeEnv env{};
   env.backend_ptr = this;
@@ -163,12 +170,19 @@ bool A64Backend::Initialize(memory::Memory* memory, const A64BackendConfig& conf
   env.mmio_write32_fn = &A64Backend::MmioWrite32Trampoline;
   env.trap_dispatch_fn = &A64Backend::TrapDispatchTrampoline;
   env.use_hardware_trap_instruction = config.use_hardware_trap_instruction;
+  env.fastmem_mmio_enabled =
+      memory_->IsFastmemMmioGuardActive() &&
+      (exception_handler_.IsInstalled() || A64ExceptionHandler::IsInstalledProcessWide());
   emitter_->SetRuntimeEnv(env);
 
-  // Emit canonical calling thunks into MAP_JIT pool.
-  host_to_guest_thunk_ = emitter_->EmitHostToGuestThunk(code_cache_);
+  // Emit guest_to_host_thunk & resolve_function_thunk BEFORE host_to_guest_thunk so
+  // EmitHostToGuestThunk's [CPU-NEW-01] dynamic BLR loop has the live resolve_function_thunk!
   guest_to_host_thunk_ = emitter_->EmitGuestToHostThunk(code_cache_);
   resolve_function_thunk_ = emitter_->EmitResolveFunctionThunk(code_cache_);
+  env.guest_to_host_thunk = guest_to_host_thunk_;
+  env.resolve_function_thunk = resolve_function_thunk_;
+  emitter_->SetRuntimeEnv(env);
+  host_to_guest_thunk_ = emitter_->EmitHostToGuestThunk(code_cache_);
 
   if (host_to_guest_thunk_ == nullptr || guest_to_host_thunk_ == nullptr ||
       resolve_function_thunk_ == nullptr) {
@@ -178,16 +192,8 @@ bool A64Backend::Initialize(memory::Memory* memory, const A64BackendConfig& conf
   }
 
   env.host_to_guest_thunk = host_to_guest_thunk_;
-  env.guest_to_host_thunk = guest_to_host_thunk_;
-  env.resolve_function_thunk = resolve_function_thunk_;
   emitter_->SetRuntimeEnv(env);
   code_cache_.SetResolveThunk(resolve_function_thunk_);
-
-  if (config.install_exception_handler) {
-    if (!exception_handler_.Install()) {
-      XELLO_LOG_WARN(base::LogCategory::kJit, "Failed to install A64ExceptionHandler");
-    }
-  }
 
   initialized_ = true;
   XELLO_LOG_INFO(base::LogCategory::kJit,
@@ -205,6 +211,8 @@ void A64Backend::Shutdown() {
     std::scoped_lock lock(smc_listeners_->mutex);
     smc_listeners_->listeners.clear();
   }
+  A64ExceptionHandler::UnregisterMmioCallbacks(&code_cache_);
+  A64ExceptionHandler::RegisterReservationTable(nullptr);
   exception_handler_.Uninstall();
   code_cache_.Shutdown();
   symbol_table_.Clear();
@@ -417,7 +425,9 @@ bool A64Backend::ExecuteHostCode(ppc::PPCContext* ctx, void* host_code) {
     return false;
   }
   PopulateContextRuntimePointers(ctx);
-  ScopedActiveGuestContext guard(ctx, memory_, &code_cache_, nullptr);
+  ScopedActiveGuestContext guard(ctx, memory_, &code_cache_, nullptr, this,
+                                 &A64Backend::MmioRead32Trampoline,
+                                 &A64Backend::MmioWrite32Trampoline);
   auto entry = reinterpret_cast<HostToGuestFn>(host_to_guest_thunk_);
   entry(ctx, host_code);
   return true;
@@ -439,7 +449,9 @@ bool A64Backend::ExecuteGuarded(ppc::PPCContext* ctx, std::uint32_t guest_addr,
   const volatile std::uint64_t saved_host_fpcr = ppc::PPCFPSCR::ReadHostFpcr();
   const volatile std::uint64_t saved_host_return_lr = ctx->host_return_lr;
   sigjmp_buf recovery_env{};
-  ScopedActiveGuestContext guard(ctx, memory_, &code_cache_, &recovery_env);
+  ScopedActiveGuestContext guard(ctx, memory_, &code_cache_, &recovery_env, this,
+                                 &A64Backend::MmioRead32Trampoline,
+                                 &A64Backend::MmioWrite32Trampoline);
 
   if (::sigsetjmp(recovery_env, 1) == 0) {
     auto entry = reinterpret_cast<HostToGuestFn>(host_to_guest_thunk_);
@@ -555,6 +567,9 @@ void A64Backend::DispatchExternTrampoline(void* backend_ptr, ppc::PPCContext* ct
   if (backend == nullptr) {
     return;
   }
+  // [CPU-NEW-02] / [KRN-NEW-02]: Cooperative unwind at extern boundaries before acquiring locks.
+  A64ExceptionHandler::CheckCooperativeTerminationUnwind();
+
   // Intercept internal PPC runtime control operations (H-1/BUG-05 FPCR/VSCR sync & H-5 icbi SMC
   // flush) without counting them as title extern calls or forwarding to HLE callbacks.
   if (extern_symbol_id == ppc::ppc_internal_sync_fpcr_extern_id ||
@@ -566,9 +581,9 @@ void A64Backend::DispatchExternTrampoline(void* backend_ptr, ppc::PPCContext* ct
     try {
       if (ctx != nullptr && backend->memory_ != nullptr) {
         const std::uint32_t aligned_ea = ctx->scratch_u32 & ~127U;
-        if (backend->memory_->shadow_page_table().LoadAddress(aligned_ea).HasTranslatedCode()) {
-          (void)backend->InvalidateGuestRange(aligned_ea, 128U);
-        }
+        // [CPU-NEW-02]: Always invalidate unconditionally (never gate on HasTranslatedCode()!) so
+        // smc_generation_ increments even when another thread is cold-compiling that page!
+        (void)backend->InvalidateGuestRange(aligned_ea, 128U);
       }
     } catch (...) {
       (void)std::fprintf(stderr, "[xello-a64] Exception during icbi SMC invalidation\n");
@@ -577,19 +592,25 @@ void A64Backend::DispatchExternTrampoline(void* backend_ptr, ppc::PPCContext* ct
   }
 
   backend->stat_extern_calls_.fetch_add(1U, std::memory_order_relaxed);
-  try {
-    ExternCallHandler handler;
-    {
-      std::unique_lock lock(backend->callback_mutex_);
-      handler = backend->extern_call_handler_;
+  {
+    try {
+      ExternCallHandler handler;
+      {
+        std::unique_lock lock(backend->callback_mutex_);
+        handler = backend->extern_call_handler_;
+      }
+      if (handler) {
+        handler(ctx, extern_symbol_id);
+      }
+    } catch (...) {
+      (void)std::fprintf(stderr, "[xello-a64] Unhandled exception in extern call 0x%" PRIx64 "\n",
+                         extern_symbol_id);
     }
-    if (handler) {
-      handler(ctx, extern_symbol_id);
-    }
-  } catch (...) {
-    (void)std::fprintf(stderr, "[xello-a64] Unhandled exception in extern call 0x%" PRIx64 "\n",
-                       extern_symbol_id);
   }
+
+  // Re-check after HLE handler destructor scope exits in case the handler woke from a wait on
+  // thread/title termination (`termination_requested = true`) without calling siglongjmp directly.
+  A64ExceptionHandler::CheckCooperativeTerminationUnwind();
 }
 
 void* A64Backend::ResolveFunctionTrampoline(void* backend_ptr, ppc::PPCContext* /*ctx*/,

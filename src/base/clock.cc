@@ -196,6 +196,20 @@ void GuestClock::StoreEpochRelaxed(const EpochState& state) noexcept {
   epoch_.scale_bits.store(std::bit_cast<std::uint64_t>(state.scale), std::memory_order_relaxed);
   epoch_.system_time_gen.store(state.system_time_gen, std::memory_order_relaxed);
   epoch_.paused.store(state.paused ? 1U : 0U, std::memory_order_relaxed);
+
+  // CPU-OPT-9: Precompute exact floor(accumulated_scaled_ticks * 133 / 1,000,000) without 128-bit
+  // overflow so inline JIT mftb computes ((acc_133 + delta * 133) >> 6) with zero drift!
+  const __uint128_t acc_q = state.accumulated_scaled_ticks / scale_ppm_unit;
+  const __uint128_t acc_r = state.accumulated_scaled_ticks % scale_ppm_unit;
+  const __uint128_t acc_133 =
+      (acc_q * guest_tick_ratio_num) + ((acc_r * guest_tick_ratio_num) / scale_ppm_unit);
+  const bool fast_ok = !state.paused && state.scale_ppm == scale_ppm_unit &&
+                       counter_source_ == &QueryHostCounter &&
+                       host_frequency_hz_ == apple_silicon_cntfrq_hz;
+  fast_inline_.base_host_counter.store(state.base_host_counter, std::memory_order_relaxed);
+  fast_inline_.acc_133_lo.store(U128Low(acc_133), std::memory_order_relaxed);
+  fast_inline_.acc_133_hi.store(U128High(acc_133), std::memory_order_relaxed);
+  fast_inline_.fast_inline_ok.store(fast_ok ? 1U : 0U, std::memory_order_relaxed);
 }
 
 GuestClock::Snapshot GuestClock::ReadSnapshot() const noexcept {
@@ -295,6 +309,8 @@ void GuestClock::SetPaused(bool paused) noexcept {
     return;
   }
   const std::uint64_t seq = seq_.load(std::memory_order_relaxed);
+  fast_inline_.fast_inline_ok.store(0U, std::memory_order_relaxed);
+  fast_inline_.seq.store(seq + 1ULL, std::memory_order_seq_cst);
   seq_.store(seq + 1ULL, std::memory_order_seq_cst);
   std::atomic_thread_fence(std::memory_order_release);
 
@@ -309,6 +325,7 @@ void GuestClock::SetPaused(bool paused) noexcept {
   StoreEpochRelaxed(writer_epoch_);
 
   seq_.store(seq + 2ULL, std::memory_order_release);
+  fast_inline_.seq.store(seq + 2ULL, std::memory_order_release);
 }
 
 bool GuestClock::IsPaused() const noexcept {
@@ -324,6 +341,8 @@ void GuestClock::SetScale(double scale) noexcept {
     return;
   }
   const std::uint64_t seq = seq_.load(std::memory_order_relaxed);
+  fast_inline_.fast_inline_ok.store(0U, std::memory_order_relaxed);
+  fast_inline_.seq.store(seq + 1ULL, std::memory_order_seq_cst);
   seq_.store(seq + 1ULL, std::memory_order_seq_cst);
   std::atomic_thread_fence(std::memory_order_release);
 
@@ -339,6 +358,7 @@ void GuestClock::SetScale(double scale) noexcept {
   StoreEpochRelaxed(writer_epoch_);
 
   seq_.store(seq + 2ULL, std::memory_order_release);
+  fast_inline_.seq.store(seq + 2ULL, std::memory_order_release);
 }
 
 double GuestClock::GetScale() const noexcept {
@@ -348,6 +368,8 @@ double GuestClock::GetScale() const noexcept {
 void GuestClock::SetGuestSystemTimeBase(std::uint64_t filetime) noexcept {
   std::scoped_lock lock(writer_mutex_);
   const std::uint64_t seq = seq_.load(std::memory_order_relaxed);
+  fast_inline_.fast_inline_ok.store(0U, std::memory_order_relaxed);
+  fast_inline_.seq.store(seq + 1ULL, std::memory_order_seq_cst);
   seq_.store(seq + 1ULL, std::memory_order_seq_cst);
   std::atomic_thread_fence(std::memory_order_release);
 
@@ -366,11 +388,14 @@ void GuestClock::SetGuestSystemTimeBase(std::uint64_t filetime) noexcept {
   last_guest_system_time_.store(filetime, std::memory_order_release);
 
   seq_.store(seq + 2ULL, std::memory_order_release);
+  fast_inline_.seq.store(seq + 2ULL, std::memory_order_release);
 }
 
 void GuestClock::Reset() noexcept {
   std::scoped_lock lock(writer_mutex_);
   const std::uint64_t seq = seq_.load(std::memory_order_relaxed);
+  fast_inline_.fast_inline_ok.store(0U, std::memory_order_relaxed);
+  fast_inline_.seq.store(seq + 1ULL, std::memory_order_seq_cst);
   seq_.store(seq + 1ULL, std::memory_order_seq_cst);
   std::atomic_thread_fence(std::memory_order_release);
 
@@ -392,6 +417,7 @@ void GuestClock::Reset() noexcept {
   last_guest_system_time_.store(0ULL, std::memory_order_release);
 
   seq_.store(seq + 2ULL, std::memory_order_release);
+  fast_inline_.seq.store(seq + 2ULL, std::memory_order_release);
 }
 
 std::uint64_t QueryGuestTickCount() noexcept {

@@ -189,10 +189,11 @@ std::string_view TextureTypeMsl(TextureDimension dim) noexcept {
   return "texture2d<float, access::sample>";
 }
 
-[[nodiscard]] constexpr bool IsRgbTextureBufferEligible(VertexFormat format, std::uint8_t stride,
-                                                        std::int32_t offset,
-                                                        std::uint32_t fetch_slot) noexcept {
-  return VertexFormatIsPacked3Component(format) && ((stride % 3U) == 0U) && offset >= 0 &&
+[[nodiscard]] constexpr bool IsRgbTextureBufferEligible(
+    VertexFormat format, std::uint8_t stride, std::int32_t offset, std::uint32_t fetch_slot,
+    bool is_signed = false, bool is_normalized = true, bool signed_rf_mode = false) noexcept {
+  return !(is_signed && is_normalized && signed_rf_mode) &&
+         VertexFormatIsPacked3Component(format) && ((stride % 3U) == 0U) && offset >= 0 &&
          ((offset % 3) == 0) && (vfetch_texture_buffer_base + fetch_slot) < 128U;
 }
 
@@ -338,7 +339,8 @@ void EmitEdramBlendHelpers(std::ostringstream& out, bool uses_7e3, bool uses_pwl
   }
 }
 
-void EmitMemExportHelpers(std::ostringstream& out) {
+void EmitMemExportHelpers(std::ostringstream& out, bool emit_ps_memexport_queue = false,
+                          std::uint32_t ps_queue_capacity = 4U) {
   out << "// Zero-copy UMA memexport scatter-write helpers (device uint* guest_ram "
          "[[buffer(3)]]).\n";
   out << "inline uint xenos_memexport_decode_index(uint4 ea_bits) {\n";
@@ -589,67 +591,76 @@ void EmitMemExportHelpers(std::ostringstream& out) {
   out << "  }\n";
   out << "  memexport_addr_valid = false;\n";
   out << "}\n\n";
+  if (emit_ps_memexport_queue) {
+    const std::uint32_t cap = std::clamp<std::uint32_t>(ps_queue_capacity, 4U, 16U);
+    out << "struct XelloPsMemExportQueue {\n";
+    out << "  uint count;\n";
+    out << std::format("  uint4 addr[{}];\n", cap);
+    out << std::format("  uint stream_idx[{}];\n", cap);
+    out << std::format("  uint mask[{}];\n", cap);
+    out << std::format("  float4 data[{}][5];\n", cap);
+    out << "};\n\n";
 
-  out << "struct XelloPsMemExportQueue {\n";
-  out << "  uint count;\n";
-  out << "  uint4 addr[4];\n";
-  out << "  uint stream_idx[4];\n";
-  out << "  uint mask[4];\n";
-  out << "  float4 data[4][5];\n";
-  out << "};\n\n";
+    out << "inline void xenos_ps_memexport_stage(\n";
+    out << "    device uint* guest_ram,\n";
+    out << "    constant XelloFetchConstants& fetch_consts,\n";
+    out << "    thread XelloPsMemExportQueue& q,\n";
+    out << "    thread uint4& ea_bits,\n";
+    out << "    thread bool& ea_valid,\n";
+    out << "    uint stream_idx,\n";
+    out << "    thread float4* em_data,\n";
+    out << "    thread uint& written_mask) {\n";
+    out << "  (void)guest_ram;\n";
+    out << "  (void)fetch_consts;\n";
+    out << "  if (!ea_valid || written_mask == 0u) {\n";
+    out << "    written_mask = 0u;\n";
+    out << "    ea_valid = false;\n";
+    out << "    return;\n";
+    out << "  }\n";
+    out << std::format("  if (q.count < {}u) {{\n", cap);
+    out << "    uint slot = q.count++;\n";
+    out << "    q.addr[slot] = ea_bits;\n";
+    out << "    q.stream_idx[slot] = stream_idx;\n";
+    out << "    q.mask[slot] = written_mask;\n";
+    out << "    for (uint i = 0u; i < 5u; ++i) {\n";
+    out << "      q.data[slot][i] = em_data[i];\n";
+    out << "      em_data[i] = float4(0.0f);\n";
+    out << "    }\n";
+    out << "  } else {\n";
+    out << "    for (uint i = 0u; i < 5u; ++i) { em_data[i] = float4(0.0f); }\n";
+    out << "  }\n";
+    out << "  written_mask = 0u;\n";
+    out << "  ea_valid = false;\n";
+    out << "}\n\n";
 
-  out << "inline void xenos_ps_memexport_stage(\n";
-  out << "    device uint* guest_ram,\n";
-  out << "    constant XelloFetchConstants& fetch_consts,\n";
-  out << "    thread XelloPsMemExportQueue& q,\n";
-  out << "    thread uint4& ea_bits,\n";
-  out << "    thread bool& ea_valid,\n";
-  out << "    uint stream_idx,\n";
-  out << "    thread float4* em_data,\n";
-  out << "    thread uint& written_mask) {\n";
-  out << "  if (!ea_valid || written_mask == 0u) {\n";
-  out << "    written_mask = 0u;\n";
-  out << "    ea_valid = false;\n";
-  out << "    return;\n";
-  out << "  }\n";
-  out << "  if (q.count < 4u) {\n";
-  out << "    uint slot = q.count++;\n";
-  out << "    q.addr[slot] = ea_bits;\n";
-  out << "    q.stream_idx[slot] = stream_idx;\n";
-  out << "    q.mask[slot] = written_mask;\n";
-  out << "    for (uint i = 0u; i < 5u; ++i) {\n";
-  out << "      q.data[slot][i] = em_data[i];\n";
-  out << "      em_data[i] = float4(0.0f);\n";
-  out << "    }\n";
-  out << "    written_mask = 0u;\n";
-  out << "    ea_valid = false;\n";
-  out << "    return;\n";
-  out << "  }\n";
-  out << "  xenos_memexport_flush(guest_ram, fetch_consts, ea_bits, ea_valid, stream_idx, em_data, "
-         "written_mask);\n";
-  out << "}\n\n";
-
-  out << "inline void xenos_ps_memexport_commit_all(\n";
-  out << "    device uint* guest_ram,\n";
-  out << "    constant XelloFetchConstants& fetch_consts,\n";
-  out << "    thread XelloPsMemExportQueue& q,\n";
-  out << "    thread uint4& ea_bits,\n";
-  out << "    thread bool& ea_valid,\n";
-  out << "    uint stream_idx,\n";
-  out << "    thread float4* em_data,\n";
-  out << "    thread uint& written_mask) {\n";
-  out << "  for (uint s = 0u; s < q.count; ++s) {\n";
-  out << "    bool v = true;\n";
-  out << "    uint st = q.stream_idx[s];\n";
-  out << "    uint m = q.mask[s];\n";
-  out << "    float4 d[5] = { q.data[s][0], q.data[s][1], q.data[s][2], q.data[s][3], q.data[s][4] "
-         "};\n";
-  out << "    xenos_memexport_flush(guest_ram, fetch_consts, q.addr[s], v, st, d, m);\n";
-  out << "  }\n";
-  out << "  q.count = 0u;\n";
-  out << "  xenos_memexport_flush(guest_ram, fetch_consts, ea_bits, ea_valid, stream_idx, em_data, "
-         "written_mask);\n";
-  out << "}\n\n";
+    out << "inline void xenos_ps_memexport_commit_all(\n";
+    out << "    device uint* guest_ram,\n";
+    out << "    constant XelloFetchConstants& fetch_consts,\n";
+    out << "    thread XelloPsMemExportQueue& q,\n";
+    out << "    thread uint4& ea_bits,\n";
+    out << "    thread bool& ea_valid,\n";
+    out << "    uint stream_idx,\n";
+    out << "    thread float4* em_data,\n";
+    out << "    thread uint& written_mask) {\n";
+    out << "  if (simd_is_helper_thread()) {\n";
+    out << "    q.count = 0u;\n";
+    out << "    written_mask = 0u;\n";
+    out << "    ea_valid = false;\n";
+    out << "    return;\n";
+    out << "  }\n";
+    out << "  for (uint s = 0u; s < q.count; ++s) {\n";
+    out << "    bool v = true;\n";
+    out << "    uint st = q.stream_idx[s];\n";
+    out << "    uint m = q.mask[s];\n";
+    out << "    float4 d[5] = { q.data[s][0], q.data[s][1], q.data[s][2], q.data[s][3], "
+           "q.data[s][4] };\n";
+    out << "    xenos_memexport_flush(guest_ram, fetch_consts, q.addr[s], v, st, d, m);\n";
+    out << "  }\n";
+    out << "  q.count = 0u;\n";
+    out << "  xenos_memexport_flush(guest_ram, fetch_consts, ea_bits, ea_valid, stream_idx, "
+           "em_data, written_mask);\n";
+    out << "}\n\n";
+  }
 }
 
 void EmitRovEdramHelpers(std::ostringstream& out) {
@@ -938,7 +949,7 @@ void EmitRovEdramHelpers(std::ostringstream& out) {
   out << "  }\n";
   out << "}\n\n";
 
-  out << "inline void xenos_rov_edram_om_commit(\n";
+  out << "inline bool xenos_rov_edram_om_commit(\n";
   out << "    device uint* edram_rov_buffer,\n";
   out << "    constant XelloRovOmParams& rov_params,\n";
   out << "    constant XelloSystemConstants& sys,\n";
@@ -953,7 +964,7 @@ void EmitRovEdramHelpers(std::ostringstream& out) {
   out << "  if ((rov_params.flags & (1u << 5u)) != 0u) {\n";
   out << "    const uint alpha_func = (rov_params.flags >> 6u) & 7u;\n";
   out << "    if (!xenos_rov_compare_f32(out.color0.a, sys.alpha_test_ref, alpha_func)) {\n";
-  out << "      return;\n";
+  out << "      return false;\n";
   out << "    }\n";
   out << "  }\n";
   out << "  const uint sample_count = (rov_params.msaa_samples >= 2u) ? 4u\n";
@@ -993,6 +1004,8 @@ void EmitRovEdramHelpers(std::ostringstream& out) {
   out << "                                                       rov_params);\n";
   out << "  const bool ds_active = depth_test_en || depth_write_en || stencil_en || "
          "depth_bounds_en;\n";
+  out << "  bool any_sample_passed = false;\n";
+  out << "  bool wrote_ds_on_fail = false;\n";
   out << "  float4 rt_colors[4] = { out.color0, out.color1, out.color2, out.color3 };\n";
   out << "  for (uint s = 0u; s < sample_count; ++s) {\n";
   out << "    if ((sample_mask_in & (1u << s)) == 0u) { continue; }\n";
@@ -1018,7 +1031,8 @@ void EmitRovEdramHelpers(std::ostringstream& out) {
   out << "          const uint updated = xenos_rov_apply_stencil_op(old_s8, st_ref, st_fail_op);\n";
   out << "          out_s8 = (old_s8 & ~st_write_mask) | (updated & st_write_mask);\n";
   out << "          const uint new_ds = (out_d24 << 8u) | out_s8;\n";
-  out << "          if (new_ds != old_ds) { edram_rov_buffer[dw] = new_ds; }\n";
+  out << "          if (new_ds != old_ds) { edram_rov_buffer[dw] = new_ds; wrote_ds_on_fail = "
+         "true; }\n";
   out << "          continue;\n";
   out << "        }\n";
   out << "      }\n";
@@ -1044,7 +1058,8 @@ void EmitRovEdramHelpers(std::ostringstream& out) {
          "st_zfail_op);\n";
   out << "          out_s8 = (old_s8 & ~st_write_mask) | (updated & st_write_mask);\n";
   out << "          const uint new_ds = (out_d24 << 8u) | out_s8;\n";
-  out << "          if (new_ds != old_ds) { edram_rov_buffer[dw] = new_ds; }\n";
+  out << "          if (new_ds != old_ds) { edram_rov_buffer[dw] = new_ds; wrote_ds_on_fail = "
+         "true; }\n";
   out << "        }\n";
   out << "        continue;\n";
   out << "      }\n";
@@ -1058,6 +1073,7 @@ void EmitRovEdramHelpers(std::ostringstream& out) {
   out << "      const uint new_ds = (out_d24 << 8u) | out_s8;\n";
   out << "      if (new_ds != old_ds) { edram_rov_buffer[dw] = new_ds; }\n";
   out << "    }\n";
+  out << "    any_sample_passed = true;\n";
   out << "    for (uint rt = 0u; rt < 4u; ++rt) {\n";
   out << "      if ((rov_params.color_rt_mask & (1u << rt)) == 0u) { continue; }\n";
   out << "      if ((out.color_written_mask & (1u << rt)) == 0u) { continue; }\n";
@@ -1085,6 +1101,11 @@ void EmitRovEdramHelpers(std::ostringstream& out) {
   out << "      xenos_rov_write_color(edram_rov_buffer, cw, fmt, final_c);\n";
   out << "    }\n";
   out << "  }\n";
+  out << "  if (!any_sample_passed && wrote_ds_on_fail) {\n";
+  out << "    atomic_thread_fence(mem_flags::mem_device, memory_order_relaxed, "
+         "thread_scope_device);\n";
+  out << "  }\n";
+  out << "  return any_sample_passed;\n";
   out << "}\n\n";
 
   out << "#endif  // XELLO_ROV_OM_HELPER_DEFINED\n\n";
@@ -1093,7 +1114,8 @@ void EmitRovEdramHelpers(std::ostringstream& out) {
 void EmitCommonPreamble(std::ostringstream& out, bool needs_vfetch_helpers, bool uses_memexport,
                         bool uses_cube_alu, bool uses_cube_tfetch, bool uses_transcendentals,
                         bool needs_compare_helper, bool uses_tex_sample,
-                        bool uses_border_color_frac) {
+                        bool uses_border_color_frac, bool emit_ps_memexport_queue = false,
+                        std::uint32_t ps_memexport_queue_cap = 4U) {
   out << "// Auto-generated by Xello Direct UCODE -> SSA IR -> MSL 4.1 Compiler\n";
   out << "// Target: Metal Shading Language 4.1 (MTLLanguageVersion4_1, MTLMathModeSafe)\n\n";
   out << "#include <metal_stdlib>\n";
@@ -1243,6 +1265,19 @@ void EmitCommonPreamble(std::ostringstream& out, bool needs_vfetch_helpers, bool
     out << "inline float xenos_sampler_lod_bias(constant XelloFetchConstants& fc, uint slot) {\n";
     out << "  return float(int(fc.texture_fetch[slot & 31u].w << 10u) >> 22) * (1.0f / 32.0f);\n";
     out << "}\n\n";
+
+    out << "inline float xenos_snap_axis_point(float coord, uint dim) {\n";
+    out << "  float d = max(float(dim), 1.0f);\n";
+    out << "  return (floor(coord * d) + 0.5f) / d;\n";
+    out << "}\n\n";
+
+    out << "inline float xenos_vol_z_coord(constant XelloFetchConstants& fc, uint slot, float "
+           "cz,\n";
+    out << "                               uint depth) {\n";
+    out << "  return ((fc.texture_fetch[slot & 31u].z & 0x10000u) != 0u)\n";
+    out << "             ? xenos_snap_axis_point(cz, depth)\n";
+    out << "             : cz;\n";
+    out << "}\n\n";
   }
 
   if (uses_border_color_frac) {
@@ -1267,14 +1302,17 @@ void EmitCommonPreamble(std::ostringstream& out, bool needs_vfetch_helpers, bool
     out << "  }\n";
     out << "  uint4 tf = fc.texture_fetch[slot & 31u];\n";
     out << "  uint meta = tf.w;\n";
-    out << "  float inside = xenos_border_axis_inside(coord.x, max(float(tf.x), 1.0f),\n";
+    out << "  uint tex_w = tf.x & 0xFFFFu;\n";
+    out << "  uint tex_h = ((tf.x >> 16u) != 0u) ? (tf.x >> 16u) : tf.y;\n";
+    out << "  uint tex_d = ((tf.x >> 16u) != 0u) ? (tf.y & 0xFFFFu) : tf.z;\n";
+    out << "  float inside = xenos_border_axis_inside(coord.x, max(float(tex_w), 1.0f),\n";
     out << "                                          (meta >> 22u) & 7u, unnorm);\n";
     out << "  if (dim_count >= 2u) {\n";
-    out << "    inside *= xenos_border_axis_inside(coord.y, max(float(tf.y), 1.0f),\n";
+    out << "    inside *= xenos_border_axis_inside(coord.y, max(float(tex_h), 1.0f),\n";
     out << "                                       (meta >> 25u) & 7u, unnorm);\n";
     out << "  }\n";
     out << "  if (dim_count >= 3u) {\n";
-    out << "    inside *= xenos_border_axis_inside(coord.z, max(float(tf.z), 1.0f),\n";
+    out << "    inside *= xenos_border_axis_inside(coord.z, max(float(tex_d), 1.0f),\n";
     out << "                                       (meta >> 28u) & 7u, unnorm);\n";
     out << "  }\n";
     out << "  return saturate(1.0f - inside);\n";
@@ -1331,8 +1369,10 @@ void EmitCommonPreamble(std::ostringstream& out, bool needs_vfetch_helpers, bool
     out << "  return xenos_swap_u32(guest_ram[word_idx & 0x07FFFFFFu], endian);\n";
     out << "}\n\n";
 
-    out << "inline float xenos_norm_s(int v, float scale) {\n";
-    out << "  return max(float(v) * scale, -1.0f);\n";
+    out << "inline float xenos_norm_s(int v, float scale, float inv_range = 0.0f,\n";
+    out << "                          bool rf_no_zero = false) {\n";
+    out << "  return rf_no_zero ? ((2.0f * float(v) + 1.0f) * inv_range)\n";
+    out << "                    : max(float(v) * scale, -1.0f);\n";
     out << "}\n\n";
 
     out << "inline float4 xenos_vfetch_32_float(device const uint* ram, uint w, uint e) {\n";
@@ -1371,12 +1411,15 @@ void EmitCommonPreamble(std::ostringstream& out, bool needs_vfetch_helpers, bool
     out << "}\n";
 
     out << "inline float4 xenos_vfetch_8_8_8_8(device const uint* ram, uint w, uint e,\n";
-    out << "                                   bool is_signed, bool is_norm) {\n";
+    out << "                                   bool is_signed, bool is_norm,\n";
+    out << "                                   bool rf_no_zero = false) {\n";
     out << "  uint raw = xenos_load_u32(ram, w, e);\n";
     out << "  if (is_signed) {\n";
     out << "    int4 s = int4(int(raw << 24u) >> 24, int(raw << 16u) >> 24,\n";
     out << "                  int(raw << 8u) >> 24, int(raw) >> 24);\n";
-    out << "    return is_norm ? max(float4(s) / 127.0f, float4(-1.0f)) : float4(s);\n";
+    out << "    if (!is_norm) { return float4(s); }\n";
+    out << "    return rf_no_zero ? ((2.0f * float4(s) + 1.0f) * (1.0f / 255.0f))\n";
+    out << "                      : max(float4(s) / 127.0f, float4(-1.0f));\n";
     out << "  }\n";
     out << "  uint4 u = uint4(raw & 0xFFu, (raw >> 8u) & 0xFFu, (raw >> 16u) & 0xFFu, raw >> "
            "24u);\n";
@@ -1389,17 +1432,21 @@ void EmitCommonPreamble(std::ostringstream& out, bool needs_vfetch_helpers, bool
     out << "}\n";
 
     out << "inline float4 xenos_vfetch_2_10_10_10(device const uint* ram, uint w, uint e,\n";
-    out << "                                      bool is_signed, bool is_norm) {\n";
+    out << "                                      bool is_signed, bool is_norm,\n";
+    out << "                                      bool rf_no_zero = false) {\n";
     out << "  uint raw = xenos_load_u32(ram, w, e);\n";
     out << "  if (is_signed) {\n";
     out << "    int x = int(raw << 22u) >> 22;\n";
     out << "    int y = int(raw << 12u) >> 22;\n";
     out << "    int z = int(raw << 2u) >> 22;\n";
     out << "    int a = int(raw) >> 30;\n";
-    out << "    return is_norm ? float4(xenos_norm_s(x, 1.0f / 511.0f),\n";
-    out << "                            xenos_norm_s(y, 1.0f / 511.0f),\n";
-    out << "                            xenos_norm_s(z, 1.0f / 511.0f),\n";
-    out << "                            xenos_norm_s(a, 1.0f))\n";
+    out << "    return is_norm ? float4(xenos_norm_s(x, 1.0f / 511.0f, 1.0f / 1023.0f, "
+           "rf_no_zero),\n";
+    out << "                            xenos_norm_s(y, 1.0f / 511.0f, 1.0f / 1023.0f, "
+           "rf_no_zero),\n";
+    out << "                            xenos_norm_s(z, 1.0f / 511.0f, 1.0f / 1023.0f, "
+           "rf_no_zero),\n";
+    out << "                            xenos_norm_s(a, 1.0f, 1.0f / 3.0f, rf_no_zero))\n";
     out << "                   : float4(float(x), float(y), float(z), float(a));\n";
     out << "  }\n";
     out << "  float4 u = float4(float(raw & 0x3FFu), float((raw >> 10u) & 0x3FFu),\n";
@@ -1408,42 +1455,55 @@ void EmitCommonPreamble(std::ostringstream& out, bool needs_vfetch_helpers, bool
     out << "}\n";
 
     out << "inline float4 xenos_vfetch_16_16(device const uint* ram, uint w, uint e,\n";
-    out << "                                 bool is_signed, bool is_norm) {\n";
+    out << "                                 bool is_signed, bool is_norm,\n";
+    out << "                                 bool rf_no_zero = false) {\n";
     out << "  uint raw = xenos_load_u32(ram, w, e);\n";
     out << "  if (is_signed) {\n";
     out << "    int x = int(raw << 16u) >> 16;\n";
     out << "    int y = int(raw) >> 16;\n";
-    out << "    return is_norm ? float4(xenos_norm_s(x, 1.0f / 32767.0f),\n";
-    out << "                            xenos_norm_s(y, 1.0f / 32767.0f), 0.0f, 1.0f)\n";
-    out << "                   : float4(float(x), float(y), 0.0f, 1.0f);\n";
+    out << "    return is_norm\n";
+    out << "               ? float4(xenos_norm_s(x, 1.0f / 32767.0f, 1.0f / 65535.0f, "
+           "rf_no_zero),\n";
+    out << "                        xenos_norm_s(y, 1.0f / 32767.0f, 1.0f / 65535.0f, "
+           "rf_no_zero),\n";
+    out << "                        0.0f, 1.0f)\n";
+    out << "               : float4(float(x), float(y), 0.0f, 1.0f);\n";
     out << "  }\n";
     out << "  float2 u = float2(float(raw & 0xFFFFu), float(raw >> 16u));\n";
     out << "  return is_norm ? float4(u / 65535.0f, 0.0f, 1.0f) : float4(u, 0.0f, 1.0f);\n";
     out << "}\n";
 
     out << "inline float4 xenos_vfetch_16_16_16_16(device const uint* ram, uint w, uint e,\n";
-    out << "                                       bool is_signed, bool is_norm) {\n";
+    out << "                                       bool is_signed, bool is_norm,\n";
+    out << "                                       bool rf_no_zero = false) {\n";
     out << "  uint lo = xenos_load_u32(ram, w, e);\n";
     out << "  uint hi = xenos_load_u32(ram, w + 1u, e);\n";
     out << "  if (is_signed) {\n";
     out << "    int4 s = int4(int(lo << 16u) >> 16, int(lo) >> 16,\n";
     out << "                  int(hi << 16u) >> 16, int(hi) >> 16);\n";
-    out << "    return is_norm ? max(float4(s) / 32767.0f, float4(-1.0f)) : float4(s);\n";
+    out << "    if (!is_norm) { return float4(s); }\n";
+    out << "    return rf_no_zero ? ((2.0f * float4(s) + 1.0f) * (1.0f / 65535.0f))\n";
+    out << "                      : max(float4(s) / 32767.0f, float4(-1.0f));\n";
     out << "  }\n";
     out << "  uint4 u = uint4(lo & 0xFFFFu, lo >> 16u, hi & 0xFFFFu, hi >> 16u);\n";
     out << "  return is_norm ? (float4(u) / 65535.0f) : float4(u);\n";
     out << "}\n";
 
     out << "inline float4 xenos_vfetch_10_11_11(device const uint* ram, uint w, uint e,\n";
-    out << "                                    bool is_signed, bool is_norm) {\n";
+    out << "                                    bool is_signed, bool is_norm,\n";
+    out << "                                    bool rf_no_zero = false) {\n";
     out << "  uint raw = xenos_load_u32(ram, w, e);\n";
     out << "  if (is_signed) {\n";
     out << "    int x = int(raw << 21u) >> 21;\n";
     out << "    int y = int(raw << 10u) >> 21;\n";
     out << "    int z = int(raw) >> 22;\n";
-    out << "    return is_norm ? float4(xenos_norm_s(x, 1.0f / 1023.0f),\n";
-    out << "                            xenos_norm_s(y, 1.0f / 1023.0f),\n";
-    out << "                            xenos_norm_s(z, 1.0f / 511.0f), 1.0f)\n";
+    out << "    return is_norm ? float4(xenos_norm_s(x, 1.0f / 1023.0f, 1.0f / 2047.0f, "
+           "rf_no_zero),\n";
+    out << "                            xenos_norm_s(y, 1.0f / 1023.0f, 1.0f / 2047.0f, "
+           "rf_no_zero),\n";
+    out << "                            xenos_norm_s(z, 1.0f / 511.0f, 1.0f / 1023.0f, "
+           "rf_no_zero),\n";
+    out << "                            1.0f)\n";
     out << "                   : float4(float(x), float(y), float(z), 1.0f);\n";
     out << "  }\n";
     out << "  float3 u = float3(float(raw & 0x7FFu), float((raw >> 11u) & 0x7FFu), float(raw >> "
@@ -1453,15 +1513,20 @@ void EmitCommonPreamble(std::ostringstream& out, bool needs_vfetch_helpers, bool
     out << "}\n";
 
     out << "inline float4 xenos_vfetch_11_11_10(device const uint* ram, uint w, uint e,\n";
-    out << "                                    bool is_signed, bool is_norm) {\n";
+    out << "                                    bool is_signed, bool is_norm,\n";
+    out << "                                    bool rf_no_zero = false) {\n";
     out << "  uint raw = xenos_load_u32(ram, w, e);\n";
     out << "  if (is_signed) {\n";
     out << "    int x = int(raw << 22u) >> 22;\n";
     out << "    int y = int(raw << 11u) >> 21;\n";
     out << "    int z = int(raw) >> 21;\n";
-    out << "    return is_norm ? float4(xenos_norm_s(x, 1.0f / 511.0f),\n";
-    out << "                            xenos_norm_s(y, 1.0f / 1023.0f),\n";
-    out << "                            xenos_norm_s(z, 1.0f / 1023.0f), 1.0f)\n";
+    out << "    return is_norm ? float4(xenos_norm_s(x, 1.0f / 511.0f, 1.0f / 1023.0f, "
+           "rf_no_zero),\n";
+    out << "                            xenos_norm_s(y, 1.0f / 1023.0f, 1.0f / 2047.0f, "
+           "rf_no_zero),\n";
+    out << "                            xenos_norm_s(z, 1.0f / 1023.0f, 1.0f / 2047.0f, "
+           "rf_no_zero),\n";
+    out << "                            1.0f)\n";
     out << "                   : float4(float(x), float(y), float(z), 1.0f);\n";
     out << "  }\n";
     out << "  float3 u = float3(float(raw & 0x3FFu), float((raw >> 10u) & 0x7FFu), float(raw >> "
@@ -1486,7 +1551,7 @@ void EmitCommonPreamble(std::ostringstream& out, bool needs_vfetch_helpers, bool
     out << "}\n\n";
   }
   if (uses_memexport) {
-    EmitMemExportHelpers(out);
+    EmitMemExportHelpers(out, emit_ps_memexport_queue, ps_memexport_queue_cap);
   }
 }
 
@@ -1503,6 +1568,7 @@ struct EmitterContext {
   bool mesh_vs_mode = false;
   bool emit_alpha_test = false;
   bool has_color0 = true;
+  bool uses_vfetch = false;
   bool uses_tex_state = false;
   std::array<EdramBlendMode, max_color_targets> active_rt_blend_modes = {
       EdramBlendMode::kNone,
@@ -1544,6 +1610,9 @@ std::string FormatSubroutineParams(const EmitterContext& ctx) {
       "    device {}uint* guest_ram",
       out_type, ctx.memexport_active ? "" : "const ");
 
+  if (ctx.uses_vfetch) {
+    params += ",\n    thread int& vfetch_latched_vidx";
+  }
   if (ctx.uses_tex_state || !meta.texture_bindings.empty()) {
     params +=
         ",\n    thread float& tex_reg_lod, thread float3& tex_grad_h, thread float3& "
@@ -1574,6 +1643,9 @@ std::string FormatSubroutineParams(const EmitterContext& ctx) {
 std::string FormatSubroutineCallArgs(const EmitterContext& ctx) {
   const auto& meta = ctx.module.metadata;
   std::string args = "r, pv, ps, a0, aL, p0, out, sys, float_consts, fetch_consts, guest_ram";
+  if (ctx.uses_vfetch) {
+    args += ", vfetch_latched_vidx";
+  }
   if (ctx.uses_tex_state || !meta.texture_bindings.empty()) {
     args += ", tex_reg_lod, tex_grad_h, tex_grad_v";
   }
@@ -1597,11 +1669,14 @@ std::string FormatSubroutineCallArgs(const EmitterContext& ctx) {
   return args;
 }
 
-void CheckModuleFeatures(const ShaderBlock& block, const EmitterContext& ctx, bool& uses_cube_alu,
-                         bool& uses_cube_tfetch, bool& uses_transcendentals, bool& uses_tex_state,
-                         bool& uses_tex_sample, bool& uses_border_color_frac) {
+void CheckModuleFeatures(const ShaderBlock& block, const EmitterContext& ctx, bool& uses_vfetch,
+                         bool& uses_cube_alu, bool& uses_cube_tfetch, bool& uses_transcendentals,
+                         bool& uses_tex_state, bool& uses_tex_sample,
+                         bool& uses_border_color_frac) {
   for (const auto& stmt : block.stmts) {
-    if (stmt.kind == ShaderStmtKind::kAlu) {
+    if (stmt.kind == ShaderStmtKind::kVFetch) {
+      uses_vfetch = true;
+    } else if (stmt.kind == ShaderStmtKind::kAlu) {
       if (stmt.alu.has_vector && stmt.alu.vector_opc == AluVectorOpcode::kCube) {
         uses_cube_alu = true;
       }
@@ -1637,19 +1712,19 @@ void CheckModuleFeatures(const ShaderBlock& block, const EmitterContext& ctx, bo
         uses_cube_tfetch = true;
       }
     } else if (stmt.kind == ShaderStmtKind::kIf) {
-      CheckModuleFeatures(stmt.if_stmt.then_stmts, ctx, uses_cube_alu, uses_cube_tfetch,
-                          uses_transcendentals, uses_tex_state, uses_tex_sample,
+      CheckModuleFeatures(stmt.if_stmt.then_stmts, ctx, uses_vfetch, uses_cube_alu,
+                          uses_cube_tfetch, uses_transcendentals, uses_tex_state, uses_tex_sample,
                           uses_border_color_frac);
-      CheckModuleFeatures(stmt.if_stmt.else_stmts, ctx, uses_cube_alu, uses_cube_tfetch,
-                          uses_transcendentals, uses_tex_state, uses_tex_sample,
+      CheckModuleFeatures(stmt.if_stmt.else_stmts, ctx, uses_vfetch, uses_cube_alu,
+                          uses_cube_tfetch, uses_transcendentals, uses_tex_state, uses_tex_sample,
                           uses_border_color_frac);
     } else if (stmt.kind == ShaderStmtKind::kLoop) {
-      CheckModuleFeatures(stmt.loop_stmt.body, ctx, uses_cube_alu, uses_cube_tfetch,
+      CheckModuleFeatures(stmt.loop_stmt.body, ctx, uses_vfetch, uses_cube_alu, uses_cube_tfetch,
                           uses_transcendentals, uses_tex_state, uses_tex_sample,
                           uses_border_color_frac);
     } else if (stmt.kind == ShaderStmtKind::kCfStateMachine) {
       for (const auto& cf_case : stmt.cf_state_machine.cases) {
-        CheckModuleFeatures(cf_case.body, ctx, uses_cube_alu, uses_cube_tfetch,
+        CheckModuleFeatures(cf_case.body, ctx, uses_vfetch, uses_cube_alu, uses_cube_tfetch,
                             uses_transcendentals, uses_tex_state, uses_tex_sample,
                             uses_border_color_frac);
       }
@@ -2073,14 +2148,34 @@ void EmitVFetchStmt(const IrVFetchStmt& vf, EmitterContext& ctx, std::ostringstr
       FormatGprIndex(vf.src_reg, vf.src_reg_am, RelativeRegister::kAddressA0, ctx.gpr_array_size),
       FormatMslChannel(vf.src_channel));
 
+  if (vf.dst_write_mask == 0U) {
+    if (!vf.is_mini_fetch) {
+      out << ip
+          << std::format("vfetch_latched_vidx = int({});\n",
+                         vf.is_index_rounded ? std::format("round({})", src_expr) : src_expr);
+    }
+    if (vf.pred_select) {
+      out << pad << "}\n";
+    }
+    return;
+  }
+
   if (ctx.options.use_rgb_texture_buffers_vfetch &&
-      IsRgbTextureBufferEligible(vf.format, vf.stride, vf.offset, vf.fetch_slot)) {
+      IsRgbTextureBufferEligible(vf.format, vf.stride, vf.offset, vf.fetch_slot, vf.is_signed,
+                                 vf.is_normalized, vf.signed_rf_mode)) {
     const std::uint32_t stride_elems = static_cast<std::uint32_t>(vf.stride) / 3U;
     const std::int32_t offset_elems = vf.offset / 3;
     // VGT_INDX_OFFSET (sys.vfetch_base_vertex) is applied once in the VS prologue (r[0].x).
-    out << ip
-        << std::format("int {0}_vidx = int({1});\n", var,
-                       vf.is_index_rounded ? std::format("round({})", src_expr) : src_expr);
+    if (vf.uses_latched_vidx) {
+      out << ip << std::format("int {0}_vidx = vfetch_latched_vidx;\n", var);
+    } else {
+      out << ip
+          << std::format("int {0}_vidx = int({1});\n", var,
+                         vf.is_index_rounded ? std::format("round({})", src_expr) : src_expr);
+      if (!vf.is_mini_fetch) {
+        out << ip << std::format("vfetch_latched_vidx = {0}_vidx;\n", var);
+      }
+    }
     if (stride_elems == 1U && offset_elems == 0) {
       out << ip << std::format("uint {0}_elem = uint(max(0, {0}_vidx));\n", var);
     } else {
@@ -2095,9 +2190,16 @@ void EmitVFetchStmt(const IrVFetchStmt& vf, EmitterContext& ctx, std::ostringstr
     out << ip
         << std::format("uint2 {0}_fc = fetch_consts.vertex_fetch[{1}u];\n", var,
                        vf.fetch_slot % max_vertex_fetch_slots);
-    out << ip
-        << std::format("int {0}_vidx = int({1});\n", var,
-                       vf.is_index_rounded ? std::format("round({})", src_expr) : src_expr);
+    if (vf.uses_latched_vidx) {
+      out << ip << std::format("int {0}_vidx = vfetch_latched_vidx;\n", var);
+    } else {
+      out << ip
+          << std::format("int {0}_vidx = int({1});\n", var,
+                         vf.is_index_rounded ? std::format("round({})", src_expr) : src_expr);
+      if (!vf.is_mini_fetch) {
+        out << ip << std::format("vfetch_latched_vidx = {0}_vidx;\n", var);
+      }
+    }
     out << ip
         << std::format("uint {0}_word = ({0}_fc.x >> 2u) + uint(max(0, {0}_vidx * {1} + ({2})));\n",
                        var, static_cast<std::int32_t>(vf.stride), vf.offset);
@@ -2105,6 +2207,7 @@ void EmitVFetchStmt(const IrVFetchStmt& vf, EmitterContext& ctx, std::ostringstr
 
     const char* s_flag = vf.is_signed ? "true" : "false";
     const char* n_flag = vf.is_normalized ? "true" : "false";
+    const char* rf_tail = (vf.is_signed && vf.is_normalized && vf.signed_rf_mode) ? ", true" : "";
     std::string call;
     switch (vf.format) {
       case VertexFormat::k32_32_32_32Float:
@@ -2126,28 +2229,28 @@ void EmitVFetchStmt(const IrVFetchStmt& vf, EmitterContext& ctx, std::ostringstr
         call = std::format("xenos_vfetch_16_16_float(guest_ram, {0}_word, {0}_end)", var);
         break;
       case VertexFormat::k8_8_8_8:
-        call = std::format("xenos_vfetch_8_8_8_8(guest_ram, {0}_word, {0}_end, {1}, {2})", var,
-                           s_flag, n_flag);
+        call = std::format("xenos_vfetch_8_8_8_8(guest_ram, {0}_word, {0}_end, {1}, {2}{3})", var,
+                           s_flag, n_flag, rf_tail);
         break;
       case VertexFormat::k2_10_10_10:
-        call = std::format("xenos_vfetch_2_10_10_10(guest_ram, {0}_word, {0}_end, {1}, {2})", var,
-                           s_flag, n_flag);
+        call = std::format("xenos_vfetch_2_10_10_10(guest_ram, {0}_word, {0}_end, {1}, {2}{3})",
+                           var, s_flag, n_flag, rf_tail);
         break;
       case VertexFormat::k16_16:
-        call = std::format("xenos_vfetch_16_16(guest_ram, {0}_word, {0}_end, {1}, {2})", var,
-                           s_flag, n_flag);
+        call = std::format("xenos_vfetch_16_16(guest_ram, {0}_word, {0}_end, {1}, {2}{3})", var,
+                           s_flag, n_flag, rf_tail);
         break;
       case VertexFormat::k16_16_16_16:
-        call = std::format("xenos_vfetch_16_16_16_16(guest_ram, {0}_word, {0}_end, {1}, {2})", var,
-                           s_flag, n_flag);
+        call = std::format("xenos_vfetch_16_16_16_16(guest_ram, {0}_word, {0}_end, {1}, {2}{3})",
+                           var, s_flag, n_flag, rf_tail);
         break;
       case VertexFormat::k10_11_11:
-        call = std::format("xenos_vfetch_10_11_11(guest_ram, {0}_word, {0}_end, {1}, {2})", var,
-                           s_flag, n_flag);
+        call = std::format("xenos_vfetch_10_11_11(guest_ram, {0}_word, {0}_end, {1}, {2}{3})", var,
+                           s_flag, n_flag, rf_tail);
         break;
       case VertexFormat::k11_11_10:
-        call = std::format("xenos_vfetch_11_11_10(guest_ram, {0}_word, {0}_end, {1}, {2})", var,
-                           s_flag, n_flag);
+        call = std::format("xenos_vfetch_11_11_10(guest_ram, {0}_word, {0}_end, {1}, {2}{3})", var,
+                           s_flag, n_flag, rf_tail);
         break;
       case VertexFormat::k32:
         call = std::format("xenos_vfetch_32_int(guest_ram, {0}_word, {0}_end, 1u, {1}, {2})", var,
@@ -2163,12 +2266,12 @@ void EmitVFetchStmt(const IrVFetchStmt& vf, EmitterContext& ctx, std::ostringstr
         break;
       case VertexFormat::k8:
       case VertexFormat::k8_8:
-        call = std::format("xenos_vfetch_8_8_8_8(guest_ram, {0}_word, {0}_end, {1}, {2})", var,
-                           s_flag, n_flag);
+        call = std::format("xenos_vfetch_8_8_8_8(guest_ram, {0}_word, {0}_end, {1}, {2}{3})", var,
+                           s_flag, n_flag, rf_tail);
         break;
       case VertexFormat::k16:
-        call = std::format("xenos_vfetch_16_16(guest_ram, {0}_word, {0}_end, {1}, {2})", var,
-                           s_flag, n_flag);
+        call = std::format("xenos_vfetch_16_16(guest_ram, {0}_word, {0}_end, {1}, {2}{3})", var,
+                           s_flag, n_flag, rf_tail);
         break;
       case VertexFormat::k16Float:
         call = std::format("xenos_vfetch_16_16_float(guest_ram, {0}_word, {0}_end)", var);
@@ -2370,8 +2473,37 @@ void EmitTFetchStmt(const IrTFetchStmt& tf, EmitterContext& ctx, std::ostringstr
       }
     }
 
+    std::string sample_coord = coord_expr;
+    const bool force_xy_point =
+        (tf.mag_filter == TextureFilter::kPoint && tf.min_filter == TextureFilter::kPoint);
+    if (!tf.unnormalized_coords) {
+      if (eff_dim == TextureDimension::k2D && force_xy_point) {
+        sample_coord = std::format(
+            "float2(xenos_snap_axis_point({0}, {2}.get_width()), "
+            "xenos_snap_axis_point({1}, {2}.get_height()))",
+            cx, cy, tex);
+      } else if (eff_dim == TextureDimension::k3D) {
+        const std::string sx =
+            force_xy_point ? std::format("xenos_snap_axis_point({}, {}.get_width())", cx, tex) : cx;
+        const std::string sy =
+            force_xy_point ? std::format("xenos_snap_axis_point({}, {}.get_height())", cy, tex)
+                           : cy;
+        std::string sz = cz;
+        if (tf.vol_mag_filter == TextureFilter::kPoint &&
+            tf.vol_min_filter == TextureFilter::kPoint) {
+          sz = std::format("xenos_snap_axis_point({}, {}.get_depth())", cz, tex);
+        } else if (tf.vol_mag_filter == TextureFilter::kUseFetchConst &&
+                   tf.vol_min_filter == TextureFilter::kUseFetchConst) {
+          sz = std::format("xenos_vol_z_coord(fetch_consts, {}u, {}, {}.get_depth())", tex_slot_idx,
+                           cz, tex);
+        }
+        sample_coord = std::format("float3({}, {}, {})", sx, sy, sz);
+      }
+    }
+
     out << ip
-        << std::format("float4 {} = {}.sample({}, {}{});\n", var, tex, smp, coord_expr, extra_args);
+        << std::format("float4 {} = {}.sample({}, {}{});\n", var, tex, smp, sample_coord,
+                       extra_args);
     out << ip
         << std::format(
                "if ((((sys.texture_pwl_gamma_mask >> {0}u) & 1u) != 0u) || "
@@ -2453,9 +2585,15 @@ void EmitShaderEpilogue(const EmitterContext& ctx, std::ostringstream& out, std:
     out << pad << "if (!out.killed) {\n";
     out << pad << "  uint2 pixel_coord = uint2(stage_in.position.xy);\n";
     out << pad << "  float base_frag_z = out.writes_depth ? out.depth : stage_in.position.z;\n";
-    out << pad << "  xenos_rov_edram_om_commit(edram_rov_buffer, rov_params, sys, pixel_coord,\n";
-    out << pad << "                            sample_mask_in, is_front_facing, base_frag_z,\n";
-    out << pad << "                            rov_dz_dx, rov_dz_dy, out);\n";
+    out << pad
+        << "  if (!xenos_rov_edram_om_commit(edram_rov_buffer, rov_params, sys, pixel_coord,\n";
+    out << pad
+        << "                                 sample_mask_in, is_front_facing, base_frag_z,\n";
+    out << pad << "                                 rov_dz_dx, rov_dz_dy, out)) {\n";
+    out << pad << "    discard_fragment();\n";
+    out << pad << "  }\n";
+    out << pad << "} else {\n";
+    out << pad << "  discard_fragment();\n";
     out << pad << "}\n";
     if (emit_void_return) {
       out << pad << "return;\n";
@@ -3491,7 +3629,8 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
   bool needs_raw_vfetch_helpers = false;
   if (options.use_rgb_texture_buffers_vfetch) {
     for (const auto& vb : meta.vertex_bindings) {
-      if (IsRgbTextureBufferEligible(vb.format, vb.stride, vb.offset, vb.fetch_slot)) {
+      if (IsRgbTextureBufferEligible(vb.format, vb.stride, vb.offset, vb.fetch_slot, vb.is_signed,
+                                     vb.is_normalized, vb.signed_rf_mode)) {
         if (ctx.used_rgb_vfetch_slots.insert(vb.fetch_slot).second) {
           result.rgb_vfetch_bindings.push_back(RgbVFetchBinding{
               .fetch_slot = vb.fetch_slot,
@@ -3502,6 +3641,14 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
               .is_signed = vb.is_signed,
               .is_normalized = vb.is_normalized,
           });
+        } else {
+          for (auto& existing : result.rgb_vfetch_bindings) {
+            if (existing.fetch_slot == vb.fetch_slot) {
+              existing.stride_dwords = std::max(existing.stride_dwords, vb.stride);
+              existing.offset_dwords = std::max(existing.offset_dwords, vb.offset);
+              break;
+            }
+          }
         }
       } else {
         needs_raw_vfetch_helpers = true;
@@ -3562,20 +3709,63 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
   bool uses_transcendentals = false;
   bool uses_tex_sample = false;
   bool uses_border_color_frac = false;
-  CheckModuleFeatures(module.main_block, ctx, uses_cube_alu, uses_cube_tfetch, uses_transcendentals,
-                      ctx.uses_tex_state, uses_tex_sample, uses_border_color_frac);
+  ctx.uses_vfetch = !meta.vertex_bindings.empty();
+  CheckModuleFeatures(module.main_block, ctx, ctx.uses_vfetch, uses_cube_alu, uses_cube_tfetch,
+                      uses_transcendentals, ctx.uses_tex_state, uses_tex_sample,
+                      uses_border_color_frac);
   for (const auto& sub : module.subroutines) {
-    CheckModuleFeatures(sub.body, ctx, uses_cube_alu, uses_cube_tfetch, uses_transcendentals,
-                        ctx.uses_tex_state, uses_tex_sample, uses_border_color_frac);
+    CheckModuleFeatures(sub.body, ctx, ctx.uses_vfetch, uses_cube_alu, uses_cube_tfetch,
+                        uses_transcendentals, ctx.uses_tex_state, uses_tex_sample,
+                        uses_border_color_frac);
+  }
+  if (ctx.uses_vfetch && !options.use_rgb_texture_buffers_vfetch && meta.vertex_bindings.empty()) {
+    needs_raw_vfetch_helpers = true;
   }
   if (uses_tex_sample) {
     uses_pwl = true;
   }
 
+  std::uint32_t ps_memexport_queue_cap = 4U;
+  if (ctx.ps_memexport_guard) {
+    const auto count_ps_exports = [](const auto& self, const ShaderBlock& blk,
+                                     bool in_loop) noexcept -> std::uint32_t {
+      std::uint32_t total = 0U;
+      for (const auto& st : blk.stmts) {
+        switch (st.kind) {
+          case ShaderStmtKind::kExport:
+            if (st.export_stmt.target == IrExportTarget::kMemExportAddr) {
+              total += in_loop ? 16U : 1U;
+            }
+            break;
+          case ShaderStmtKind::kIf:
+            total += std::max(self(self, st.if_stmt.then_stmts, in_loop),
+                              self(self, st.if_stmt.else_stmts, in_loop));
+            break;
+          case ShaderStmtKind::kLoop:
+            total += self(self, st.loop_stmt.body, true);
+            break;
+          case ShaderStmtKind::kCfStateMachine:
+            for (const auto& c : st.cf_state_machine.cases) {
+              total += self(self, c.body, in_loop || c.is_loop_start);
+            }
+            break;
+          default:
+            break;
+        }
+      }
+      return total;
+    };
+    std::uint32_t analyzed = count_ps_exports(count_ps_exports, module.main_block, false);
+    for (const auto& sub : module.subroutines) {
+      analyzed += count_ps_exports(count_ps_exports, sub.body, false);
+    }
+    ps_memexport_queue_cap = std::clamp<std::uint32_t>(analyzed, 4U, 16U);
+  }
+
   std::ostringstream out;
   EmitCommonPreamble(out, needs_raw_vfetch_helpers, memexport_active, uses_cube_alu,
                      uses_cube_tfetch, uses_transcendentals, tier_a_alpha_test, uses_tex_sample,
-                     uses_border_color_frac);
+                     uses_border_color_frac, ctx.ps_memexport_guard, ps_memexport_queue_cap);
   EmitEdramBlendHelpers(out, uses_7e3, uses_pwl, uses_16expand,
                         rov_mode || prog_blend_read_mask != 0U);
   if (rov_mode) {
@@ -3594,6 +3784,9 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
       out << std::format("static void {}(\n    {}) {{\n", sub.name, sub_params);
       out << "  (void)r; (void)pv; (void)ps; (void)a0; (void)aL; (void)p0; (void)out;\n";
       out << "  (void)sys; (void)float_consts; (void)fetch_consts; (void)guest_ram;\n";
+      if (ctx.uses_vfetch) {
+        out << "  (void)vfetch_latched_vidx;\n";
+      }
       if (ctx.uses_tex_state || !meta.texture_bindings.empty()) {
         out << "  (void)tex_reg_lod; (void)tex_grad_h; (void)tex_grad_v;\n";
       }
@@ -3752,6 +3945,10 @@ EmitResult EmitMsl4(const ShaderModule& module, const EmitOptions& options) {
   out << "  bool p0 = false;\n";
   out << "  (void)pv; (void)ps; (void)a0; (void)aL; (void)p0;\n";
 
+  if (ctx.uses_vfetch) {
+    out << "  int vfetch_latched_vidx = 0;\n";
+    out << "  (void)vfetch_latched_vidx;\n";
+  }
   if (ctx.uses_tex_state || !meta.texture_bindings.empty()) {
     out << "  float tex_reg_lod = 0.0f;\n";
     out << "  float3 tex_grad_h = float3(0.0f);\n";

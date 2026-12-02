@@ -130,25 +130,7 @@ PpcTranslateResult TranslateCfgImpl(const PpcFunctionCfg& cfg, ReadWordFn&& read
     switch_tables.emplace(sw.bctr_addr, &sw);
   }
 
-  // Statically detect whether any instruction in this function executes `mtspr LR` (mtlr; BUG-03).
-  // Functions that never write LR keep zero-overhead `b.Return()` on blr/bclr, while functions
-  // executing `mtlr` (e.g. XDK __restgprlr_*, C++ unwinders, computed-jump thunks) compare ctx->lr
-  // against ctx->host_return_lr and emit a tail CallIndirect on mismatch.
-  bool has_mtspr_lr = false;
-  for (const PpcBasicBlock& blk : cfg.blocks) {
-    for (std::uint32_t pc = blk.start_addr; pc < blk.end_addr; pc += 4U) {
-      const DecodedInstr probe = DecodeInstruction(read_word(pc), pc);
-      if (probe.opcode == PpcOpcode::kMtspr && probe.spr == 8U) {
-        has_mtspr_lr = true;
-        break;
-      }
-    }
-    if (has_mtspr_lr) {
-      break;
-    }
-  }
-
-  detail::PpcEmitContext ctx(builder, block_labels, switch_tables, slice_mode, has_mtspr_lr);
+  detail::PpcEmitContext ctx(builder, block_labels, switch_tables, slice_mode);
 
   // Emit blocks in CFG order, starting with the entry block (`cfg.start_addr`) first so block 0
   // in the HIRModule is ALWAYS the function entry point even if a branch targets a lower address!

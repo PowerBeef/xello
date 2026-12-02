@@ -161,7 +161,44 @@ class Emulator {
 
   [[nodiscard]] TelemetrySnapshot CaptureTelemetry() const noexcept;
 
-  // Owned subsystem accessors (valid while IsInitialized() is true).
+  // Re-entrant shared lifecycle read lock that serializes external observers (e.g. PlaytestHarness
+  // sampling, frame capture, input injection, and StopAndJoin) against in-place title relaunch
+  // (`ResetForTitleRelaunchLocked`) and `Shutdown()` without blocking concurrent
+  // `ExecuteLoadedTitle`.
+  class ScopedSharedLifecycleLock {
+   public:
+    explicit ScopedSharedLifecycleLock(const Emulator& emu);
+    ~ScopedSharedLifecycleLock();
+    ScopedSharedLifecycleLock(const ScopedSharedLifecycleLock&) = delete;
+    ScopedSharedLifecycleLock& operator=(const ScopedSharedLifecycleLock&) = delete;
+
+   private:
+    std::shared_lock<std::shared_mutex> lock_;
+  };
+
+  struct SubsystemSnapshot {
+    std::shared_ptr<xello::memory::Memory> memory;
+    std::shared_ptr<xello::vfs::VirtualFileSystem> vfs;
+    std::shared_ptr<xello::cpu::a64::A64Backend> a64_backend;
+    std::shared_ptr<xello::gpu::IGraphicsSystem> graphics_system;
+    std::shared_ptr<xello::apu::IAudioSystem> audio_system;
+    std::shared_ptr<xello::hid::IInputSystem> input_system;
+    std::shared_ptr<xello::kernel::KernelState> kernel_state;
+  };
+
+  [[nodiscard]] SubsystemSnapshot AcquireSubsystemSnapshot() const noexcept;
+  [[nodiscard]] std::shared_ptr<xello::memory::Memory> memory_shared() const noexcept;
+  [[nodiscard]] std::shared_ptr<xello::vfs::VirtualFileSystem> vfs_shared() const noexcept;
+  [[nodiscard]] std::shared_ptr<xello::cpu::a64::A64Backend> a64_backend_shared() const noexcept;
+  [[nodiscard]] std::shared_ptr<xello::kernel::KernelState> kernel_state_shared() const noexcept;
+  [[nodiscard]] std::shared_ptr<xello::gpu::IGraphicsSystem> graphics_system_shared()
+      const noexcept;
+  [[nodiscard]] std::shared_ptr<xello::apu::IAudioSystem> audio_system_shared() const noexcept;
+  [[nodiscard]] std::shared_ptr<xello::hid::IInputSystem> input_system_shared() const noexcept;
+
+  // Owned subsystem accessors (valid while IsInitialized() is true; prefer
+  // ScopedSharedLifecycleLock or AcquireSubsystemSnapshot() when observing from an external thread
+  // across relaunches).
   [[nodiscard]] xello::memory::Memory* memory() const noexcept;
   [[nodiscard]] xello::vfs::VirtualFileSystem* vfs() const noexcept;
   [[nodiscard]] xello::cpu::a64::A64Backend* a64_backend() const noexcept;
@@ -194,6 +231,8 @@ class Emulator {
   [[nodiscard]] bool IsHdrEdrEnabled() const noexcept;
   void SetTargetFps(std::uint32_t target_fps);
   [[nodiscard]] std::uint32_t GetTargetFps() const noexcept;
+  void SetResolutionScale(std::uint32_t scale);
+  [[nodiscard]] std::uint32_t GetResolutionScale() const noexcept;
   [[nodiscard]] bool AttachPresentationLayer(void* ca_metal_layer);
   void DetachPresentationLayer();
   [[nodiscard]] bool HasAttachedPresentationLayer() const noexcept;
@@ -233,14 +272,14 @@ class Emulator {
   std::atomic<bool> title_launched_{false};
   std::atomic<std::uint32_t> dlc_packages_found_{0U};
 
-  std::unique_ptr<xello::memory::Memory> memory_;
-  std::unique_ptr<xello::vfs::VirtualFileSystem> vfs_;
-  std::unique_ptr<xello::cpu::a64::A64Backend> a64_backend_;
+  std::shared_ptr<xello::memory::Memory> memory_;
+  std::shared_ptr<xello::vfs::VirtualFileSystem> vfs_;
+  std::shared_ptr<xello::cpu::a64::A64Backend> a64_backend_;
   xello::cpu::aot::AotCacheManager aot_cache_;
-  std::unique_ptr<xello::gpu::IGraphicsSystem> graphics_system_;
-  std::unique_ptr<xello::apu::IAudioSystem> audio_system_;
-  std::unique_ptr<xello::hid::IInputSystem> input_system_;
-  std::unique_ptr<xello::kernel::KernelState> kernel_state_;
+  std::shared_ptr<xello::gpu::IGraphicsSystem> graphics_system_;
+  std::shared_ptr<xello::apu::IAudioSystem> audio_system_;
+  std::shared_ptr<xello::hid::IInputSystem> input_system_;
+  std::shared_ptr<xello::kernel::KernelState> kernel_state_;
 
   std::atomic<std::uint64_t> resolve_calls_since_enqueue_{0U};
 
@@ -251,6 +290,7 @@ class Emulator {
   bool hdr_edr_active_ = false;
   bool layer_attached_ = false;
   std::uint32_t target_fps_ = 120U;
+  std::uint32_t resolution_scale_ = 1U;
   float max_edr_headroom_ = 1.0F;
   void* attached_metal_layer_ = nullptr;
 

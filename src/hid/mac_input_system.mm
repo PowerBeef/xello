@@ -154,6 +154,14 @@ bool MacInputSystem::Initialize() {
       self->DispatchGuideButton(user_index, pressed);
     }
   });
+  impl_->gc_driver.SetKeystrokeCallback([weak_impl](const XInputKeystroke& ks) {
+    if (auto self = weak_impl.lock();
+        self != nullptr && self->initialized.load(std::memory_order_acquire) &&
+        ks.user_index < max_input_users &&
+        !self->virtual_override_active[ks.user_index].load(std::memory_order_acquire)) {
+      self->EnqueueKeystroke(ks);
+    }
+  });
   impl_->keyboard_driver.SetGuideButtonCallback(
       [weak_impl](std::uint32_t user_index, bool pressed) {
         if (auto self = weak_impl.lock(); self != nullptr &&
@@ -174,6 +182,7 @@ bool MacInputSystem::Initialize() {
     impl_->keyboard_driver.SetGuideButtonCallback(nullptr);
     impl_->keyboard_driver.SetKeystrokeCallback(nullptr);
     impl_->gc_driver.SetGuideButtonCallback(nullptr);
+    impl_->gc_driver.SetKeystrokeCallback(nullptr);
     impl_->initialized.store(false, std::memory_order_release);
     return false;
   }
@@ -181,6 +190,7 @@ bool MacInputSystem::Initialize() {
     impl_->keyboard_driver.SetGuideButtonCallback(nullptr);
     impl_->keyboard_driver.SetKeystrokeCallback(nullptr);
     impl_->gc_driver.SetGuideButtonCallback(nullptr);
+    impl_->gc_driver.SetKeystrokeCallback(nullptr);
     impl_->gc_driver.Shutdown();
     impl_->initialized.store(false, std::memory_order_release);
     return false;
@@ -200,6 +210,7 @@ void MacInputSystem::Shutdown() {
   impl_->keyboard_driver.SetGuideButtonCallback(nullptr);
   impl_->keyboard_driver.SetKeystrokeCallback(nullptr);
   impl_->gc_driver.SetGuideButtonCallback(nullptr);
+  impl_->gc_driver.SetKeystrokeCallback(nullptr);
 
   impl_->keyboard_driver.Shutdown();
   impl_->gc_driver.Shutdown();

@@ -1,5 +1,10 @@
 # Xello Graphics Stack — Adversarial Architectural & Code-Quality Audit
 
+> [!NOTE]
+> **Historical Baseline Snapshot (`37f12ec`, Pre-Sprint #2):** This document records the adversarial pre-Sprint #2 baseline audit. All findings catalogued below were remediated and regression-locked across Sprints #2–#5; see [audit-sprint5-5b79c46.md](audit-sprint5-5b79c46.md) for the Sprint #5 (`5b79c46`) external audit counter-verification and remediation matrix.
+
+---
+
 > **Scope:** `xello-gpu-common`, `xello-gpu-ucode`, `xello-gpu-metal4`, and `shaders/` (`62,150` total LOC across `include/xello/gpu/**`, `src/gpu/**`, `shaders/**`, `tests/unit/gpu/**`).  
 > **Baseline:** Pure Metal 4.1 (`MTLLanguageVersion4_1`, `MTL4*`, `MTLGPUFamilyApple9`+ / `MTLGPUFamilyMetal4`, macOS `27.2.1`, `MacOSX27.2.sdk`).  
 > **Non-Duplication Note:** Known Xbox 360 D3D9 feature gaps (`D3D9-GAP-01..14`) already catalogued in [xbox360-d3d9-to-metal41.md](../research/xbox360-d3d9-to-metal41.md) are intentionally excluded except where they intersect structural bugs or Metal 4.1 safety defects in existing code.

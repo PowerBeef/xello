@@ -334,6 +334,7 @@ class HleThunkDispatcher {
   }
   [[nodiscard]] std::size_t RegisteredHandlerCount() const noexcept;
   [[nodiscard]] std::size_t AllocatedThunkCount() const noexcept;
+  [[nodiscard]] static bool IsHleTraceEnabled() noexcept;
 
  private:
   struct HandlerRecord {
@@ -350,7 +351,6 @@ class HleThunkDispatcher {
   void EnsureTerminateUnwindStubLocked();
   [[nodiscard]] void* CompileThunkIntoBackendLocked(const HandlerRecord& record);
   void DispatchExternCallImpl(cpu::ppc::PPCContext* ctx, std::uint64_t extern_symbol_id);
-  [[nodiscard]] static bool IsHleTraceEnabled() noexcept;
   void TraceHleCall(std::uint32_t hle_id, cpu::ppc::PPCContext& ctx);
 
   KernelState* kernel_state_ = nullptr;

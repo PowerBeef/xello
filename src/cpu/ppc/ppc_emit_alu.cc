@@ -735,22 +735,12 @@ bool EmitAluInstruction(PpcEmitContext& ctx, const DecodedInstr& instr) {
       return true;
     }
     case PpcOpcode::kCmpb: {
-      // Compare each of the 8 bytes of rs and rb independently; output 0xFF if equal else 0x00.
-      hir::HIRValue* rs = ctx.LoadGpr(instr.rs);
-      hir::HIRValue* rb = ctx.LoadGpr(instr.rb);
-      hir::HIRValue* acc = b.LoadConstantUint64(0ULL);
-      for (std::uint32_t byte_i = 0U; byte_i < 8U; ++byte_i) {
-        const auto sh = static_cast<std::uint8_t>(byte_i * 8U);
-        hir::HIRValue* s_byte =
-            b.Truncate(sh == 0U ? rs : b.Shr(rs, b.LoadConstantUint8(sh)), hir::TypeName::kInt8);
-        hir::HIRValue* b_byte =
-            b.Truncate(sh == 0U ? rb : b.Shr(rb, b.LoadConstantUint8(sh)), hir::TypeName::kInt8);
-        hir::HIRValue* eq = b.CompareEq(s_byte, b_byte);
-        hir::HIRValue* mask =
-            b.Select(eq, b.LoadConstantUint64(0xFFULL << sh), b.LoadConstantUint64(0ULL));
-        acc = b.Or(acc, mask);
-      }
-      ctx.StoreGpr(instr.ra, acc);
+      // CPU-OPT-9: Compare all 8 bytes of rs and rb in parallel via 128-bit NEON Int8 kVecCompareEq
+      // (4 HIR ops -> DUP + DUP + CMEQ V.16B + UMOV instead of a 40-op byte loop).
+      hir::HIRValue* rs_vec = b.VecSplat(ctx.LoadGpr(instr.rs), hir::VecLaneType::kUint64);
+      hir::HIRValue* rb_vec = b.VecSplat(ctx.LoadGpr(instr.rb), hir::VecLaneType::kUint64);
+      hir::HIRValue* eq_vec = b.VecCompareEq(rs_vec, rb_vec, hir::VecLaneType::kUint8);
+      ctx.StoreGpr(instr.ra, b.VecExtract(eq_vec, 0U, hir::VecLaneType::kUint64));
       return true;
     }
 

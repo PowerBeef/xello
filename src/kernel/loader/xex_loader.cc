@@ -417,14 +417,20 @@ void MspackMessage(struct mspack_file* file, const char* format, ...) {
   return XexLoadStatus::kUnsupportedCompression;
 }
 
-[[nodiscard]] bool ParsePeImageMetadata(
-    std::span<const std::byte> pe_image, std::uint32_t* io_base_address,
-    std::uint32_t* io_entry_point, const Xex2ParsedHeaders& headers,
-    std::vector<PeSectionInfo>* out_sections, std::vector<PdataFunction>* out_pdata,
-    std::vector<XexExportEntry>* out_exports, std::string* out_error) {
+[[nodiscard]] bool ParsePeImageMetadata(std::span<const std::byte> pe_image,
+                                        std::uint32_t* io_base_address,
+                                        std::uint32_t* io_entry_point,
+                                        const Xex2ParsedHeaders& headers,
+                                        std::vector<PeSectionInfo>* out_sections,
+                                        std::vector<PdataFunction>* out_pdata,
+                                        std::vector<XexExportEntry>* out_exports,
+                                        std::uint32_t* out_tls_index_va, std::string* out_error) {
   out_sections->clear();
   out_pdata->clear();
   out_exports->clear();
+  if (out_tls_index_va != nullptr) {
+    *out_tls_index_va = 0U;
+  }
 
   if (!HasValidPeMagic(pe_image)) {
     if (out_error != nullptr) {
@@ -673,6 +679,27 @@ void MspackMessage(struct mspack_file* file, const char* format, ...) {
     }
   }
 
+  // Parse PE32 IMAGE_TLS_DIRECTORY32 (DataDirectory[9]) AddressOfIndex (+0x08) if present.
+  if (out_tls_index_va != nullptr) {
+    std::uint32_t tls_dir_rva = 0U;
+    std::uint32_t tls_dir_size = 0U;
+    if (read_data_dir(9U, &tls_dir_rva, &tls_dir_size) && tls_dir_size >= 12U &&
+        static_cast<std::uint64_t>(tls_dir_rva) + 12ULL <= pe_image.size()) {
+      const std::byte* tls_dir = pe_image.data() + tls_dir_rva;
+      const auto be_idx_va = xello::base::LoadBigEndian<std::uint32_t>(tls_dir + 8U);
+      const auto le_idx_va = xello::base::LoadLittleEndian<std::uint32_t>(tls_dir + 8U);
+      const auto in_image = [&](std::uint32_t va) noexcept {
+        return va >= base_addr &&
+               static_cast<std::uint64_t>(va - base_addr) + 4ULL <= pe_image.size();
+      };
+      if (in_image(be_idx_va)) {
+        *out_tls_index_va = be_idx_va;
+      } else if (in_image(le_idx_va)) {
+        *out_tls_index_va = le_idx_va;
+      }
+    }
+  }
+
   return true;
 }
 
@@ -891,6 +918,7 @@ XexLoadResult XexModule::LoadFromBuffer(std::string_view module_name,
   xex_header_guest_addr_ = 0U;
   xex_header_guest_size_ = 0U;
   ldr_entry_guest_addr_ = 0U;
+  tls_index_guest_addr_ = 0U;
   mapped_in_memory_ = false;
   resource_only_ = false;
   raw_xex_header_.clear();
@@ -1016,7 +1044,7 @@ XexLoadResult XexModule::LoadFromBuffer(std::string_view module_name,
   if (!resource_only_) {
     std::string pe_err;
     if (!ParsePeImageMetadata(pe_image, &resolved_base, &resolved_entry, headers_, &sections_,
-                              &pdata_functions_, &exports_, &pe_err)) {
+                              &pdata_functions_, &exports_, &tls_index_guest_addr_, &pe_err)) {
       return finish(XexLoadStatus::kInvalidPeImage, std::move(pe_err));
     }
   }
@@ -1139,6 +1167,7 @@ void XexModule::Unload(xello::memory::Memory& memory) {
   xex_header_guest_addr_ = 0U;
   xex_header_guest_size_ = 0U;
   ldr_entry_guest_addr_ = 0U;
+  tls_index_guest_addr_ = 0U;
 }
 
 const XexExportEntry* XexModule::FindExportByOrdinal(std::uint16_t ordinal) const noexcept {

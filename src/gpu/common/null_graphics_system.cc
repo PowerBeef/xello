@@ -217,6 +217,14 @@ std::uint32_t NullGraphicsSystem::ActiveTitleId() const noexcept {
   return active_title_id_.load(std::memory_order_acquire);
 }
 
+void NullGraphicsSystem::SetResolutionScale(std::uint32_t scale) noexcept {
+  resolution_scale_.store(std::clamp<std::uint32_t>(scale, 1U, 3U), std::memory_order_release);
+}
+
+std::uint32_t NullGraphicsSystem::GetResolutionScale() const noexcept {
+  return resolution_scale_.load(std::memory_order_acquire);
+}
+
 std::uint64_t NullGraphicsSystem::swap_count() const noexcept {
   return swap_count_.load(std::memory_order_acquire);
 }

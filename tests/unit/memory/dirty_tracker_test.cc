@@ -203,7 +203,7 @@ TEST_CASE("FEAT_CRC32 HashPage4K matches RFC 3720 CRC32C and exceeds 8 GB/s thro
   CAPTURE(sink, elapsed_sec, gb_per_sec, us_per_page);
   CHECK(elapsed_sec > 0.0);
   CHECK(gb_per_sec > 0.0);
-#if !defined(XELLO_DEBUG)
+#if defined(__OPTIMIZE__) && !defined(XELLO_DEBUG)
   // Quantitative Phase 1 KPI (macos-arm64-profile / release): > 8 GB/s per core (< 0.5 us/page).
   CHECK(gb_per_sec > 8.0);
   CHECK(us_per_page < 0.5);

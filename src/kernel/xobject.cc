@@ -230,30 +230,44 @@ std::uint32_t XObject::SignalAndWait(XObject* signal_object, XObject* wait_objec
 
   if (&sig_coord == &wait_coord) {
     std::unique_lock lock(wait_coord.mutex());
+    // Pre-register waiter BEFORE signaling under the shared WaitCoordinator lock so a woken peer
+    // thread calling Pulse()/Set() (even across a subsequent kernel APC delivery unlock) can never
+    // observe active_waiters_ == 0 and lose the wakeup.
+    WaitRegistration reg(wait_span);
+    reg.BeginLocked();
     const std::uint32_t sig_status = signal_object->SignalForWaitLocked();
     if (sig_status != x_status_success) {
+      reg.EndLocked();
       return sig_status;
     }
     return WaitMultipleLocked(lock, wait_coord, wait_span, /*wait_all=*/false, timeout_ns,
-                              alertable);
+                              alertable, &reg);
   }
 
+  std::unique_lock wait_lock(wait_coord.mutex());
+  WaitRegistration reg(wait_span);
+  reg.BeginLocked();
+  wait_lock.unlock();
+
+  std::uint32_t sig_status = x_status_success;
   {
     std::scoped_lock sig_lock(sig_coord.mutex());
-    const std::uint32_t sig_status = signal_object->SignalForWaitLocked();
-    if (sig_status != x_status_success) {
-      return sig_status;
-    }
+    sig_status = signal_object->SignalForWaitLocked();
   }
-  std::unique_lock wait_lock(wait_coord.mutex());
+
+  wait_lock.lock();
+  if (sig_status != x_status_success) {
+    reg.EndLocked();
+    return sig_status;
+  }
   return WaitMultipleLocked(wait_lock, wait_coord, wait_span, /*wait_all=*/false, timeout_ns,
-                            alertable);
+                            alertable, &reg);
 }
 
 std::uint32_t XObject::WaitMultipleLocked(std::unique_lock<std::mutex>& lock,
                                           WaitCoordinator& coord, std::span<XObject* const> objects,
                                           bool wait_all, std::optional<std::uint64_t> timeout_ns,
-                                          bool alertable) {
+                                          bool alertable, WaitRegistration* pre_registered) {
   XThread* current_thread = XThread::GetCurrentThread();
   const std::uint32_t waiter_id = CurrentWaiterThreadId();
 
@@ -273,30 +287,38 @@ std::uint32_t XObject::WaitMultipleLocked(std::unique_lock<std::mutex>& lock,
     return ks != nullptr && (ks->IsTitleTerminationRequested() || ks->IsShuttingDown());
   };
 
-  WaitRegistration reg(objects);
-  bool entered_wait = false;
+  WaitRegistration local_reg(objects);
+  WaitRegistration& reg = (pre_registered != nullptr) ? *pre_registered : local_reg;
+  bool entered_wait = reg.active;
 
   while (true) {
-    // 1. Strict APC gating (IRQL == 0 && critical_region_depth == 0):
-    //    - User APCs execute ONLY on alertable waits and return STATUS_USER_APC.
-    //    - Kernel APCs execute transparently at PASSIVE_LEVEL outside critical regions without
-    //      aborting the wait with STATUS_USER_APC.
-    if (current_thread != nullptr && !current_thread->AreApcsDisabled()) {
-      if (alertable && current_thread->HasPendingUserApcsLocked()) {
+    // 1. Strict NT APC gating (`[KRN-NEW-04]`):
+    //    - Special Kernel APCs (`apc_mode == 0 && routine == 0`) execute at PASSIVE_LEVEL even
+    //      inside `KeEnterCriticalRegion()` (`kernel_apc_disable_ > 0`) as long as
+    //      `special_apc_disable_ == 0`, without aborting the wait with STATUS_USER_APC and while
+    //      preserving `reg` registration so no concurrent Pulse() is dropped across unlock.
+    //    - Normal Kernel APCs (`apc_mode == 0 && routine != 0`) execute at PASSIVE_LEVEL when
+    //      `kernel_apc_disable_ == 0 && special_apc_disable_ == 0`.
+    //    - User APCs (`apc_mode != 0`) execute ONLY on alertable waits outside critical regions
+    //      and return STATUS_USER_APC.
+    if (current_thread != nullptr) {
+      if (current_thread->HasDeliverableKernelApcsLocked()) {
+        lock.unlock();
+        try {
+          (void)current_thread->DeliverPendingApcs(/*include_user_apcs=*/false);
+          lock.lock();
+        } catch (...) {
+          lock.lock();
+          reg.EndLocked();
+          throw;
+        }
+        continue;
+      }
+      if (alertable && current_thread->HasDeliverableUserApcsLocked()) {
         reg.EndLocked();
         lock.unlock();
         (void)current_thread->DeliverPendingApcs(/*include_user_apcs=*/true);
         return x_status_user_apc;
-      }
-      if (current_thread->HasPendingApcsLocked(/*include_user_apcs=*/false)) {
-        if (entered_wait) {
-          reg.EndLocked();
-          entered_wait = false;
-        }
-        lock.unlock();
-        (void)current_thread->DeliverPendingApcs(/*include_user_apcs=*/false);
-        lock.lock();
-        continue;
       }
     }
     if (alertable && current_thread != nullptr && current_thread->ConsumeAlertedLocked()) {

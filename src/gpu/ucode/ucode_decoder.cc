@@ -423,16 +423,29 @@ AluInstruction DecodeAlu(const RawInstructionSlot& slot) noexcept {
   };
 
   const std::array<bool, 3U> src_active = AluActiveSourceMask(alu);
-  std::uint32_t const_slot_count = 0U;
+  bool has_c0 = false;
+  std::uint32_t c0_reg = 0U;
   for (std::uint32_t i = 0U; i < 3U; ++i) {
     alu.src_is_const[i] = is_const[i];
     if (is_const[i]) {
       alu.src_reg[i] = static_cast<std::uint8_t>(raw_regs[i]);
       if (src_active[i]) {
-        const bool use_const_1 =
-            (i == 2U && alu.has_scalar_op() && IsAluScalarConstOp(alu.scalar_opc))
-                ? AluScalarConstUsesSlot1(alu.scalar_opc)
-                : (const_slot_count >= 1U);
+        bool use_const_1 = false;
+        if (i == 2U && alu.has_scalar_op() && IsAluScalarConstOp(alu.scalar_opc)) {
+          use_const_1 = AluScalarConstUsesSlot1(alu.scalar_opc);
+          if (!use_const_1 && !has_c0) {
+            has_c0 = true;
+            c0_reg = raw_regs[i];
+          }
+        } else if (!has_c0) {
+          has_c0 = true;
+          c0_reg = raw_regs[i];
+          use_const_1 = false;
+        } else {
+          // Xenos R500 shares constant read port c0 when multiple vector operands reference the
+          // same constant register index; only a distinct constant index consumes port c1.
+          use_const_1 = (raw_regs[i] != c0_reg);
+        }
         const bool slot_flag = use_const_1 ? alu.const_1_rel_abs : alu.const_0_rel_abs;
         if (alu.abs_constants) {
           alu.src_abs[i] = slot_flag;
@@ -441,7 +454,6 @@ AluInstruction DecodeAlu(const RawInstructionSlot& slot) noexcept {
           alu.src_abs[i] = false;
           alu.src_rel_addr[i] = slot_flag;
         }
-        ++const_slot_count;
       } else {
         alu.src_abs[i] = false;
         alu.src_rel_addr[i] = false;
@@ -492,17 +504,28 @@ RawInstructionSlot EncodeAlu(const AluInstruction& alu) noexcept {
   const std::array<bool, 3U> src_active = AluActiveSourceMask(alu);
   bool c0_rel_abs = alu.const_0_rel_abs;
   bool c1_rel_abs = alu.const_1_rel_abs;
-  std::uint32_t const_slot_count = 0U;
+  bool has_c0 = false;
+  std::uint32_t c0_reg = 0U;
   std::array<std::uint32_t, 3U> raw_regs = {0U, 0U, 0U};
   for (std::uint32_t i = 0U; i < 3U; ++i) {
     if (alu.src_is_const[i]) {
       raw_regs[i] = alu.src_reg[i];
       if (src_active[i]) {
         const bool flag_val = alu.abs_constants ? alu.src_abs[i] : alu.src_rel_addr[i];
-        const bool use_const_1 =
-            (i == 2U && alu.has_scalar_op() && IsAluScalarConstOp(alu.scalar_opc))
-                ? AluScalarConstUsesSlot1(alu.scalar_opc)
-                : (const_slot_count >= 1U);
+        bool use_const_1 = false;
+        if (i == 2U && alu.has_scalar_op() && IsAluScalarConstOp(alu.scalar_opc)) {
+          use_const_1 = AluScalarConstUsesSlot1(alu.scalar_opc);
+          if (!use_const_1 && !has_c0) {
+            has_c0 = true;
+            c0_reg = raw_regs[i];
+          }
+        } else if (!has_c0) {
+          has_c0 = true;
+          c0_reg = raw_regs[i];
+          use_const_1 = false;
+        } else {
+          use_const_1 = (raw_regs[i] != c0_reg);
+        }
         if (flag_val) {
           if (use_const_1) {
             c1_rel_abs = true;
@@ -510,7 +533,6 @@ RawInstructionSlot EncodeAlu(const AluInstruction& alu) noexcept {
             c0_rel_abs = true;
           }
         }
-        ++const_slot_count;
       }
     } else {
       raw_regs[i] = static_cast<std::uint32_t>(alu.src_reg[i] & 0x3FU) |

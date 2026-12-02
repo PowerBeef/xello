@@ -3,7 +3,10 @@
 
 #include "xello/apu/audio_system.h"
 #include "xello/base/cvar.h"
+#include "xello/bridge/xello_bridge.h"
 #include "xello/gpu/common/graphics_system.h"
+#include "xello/gpu/metal4/metalfx_presenter.h"
+#include "xello/gpu/metal4/pipeline_cache.h"
 #include "xello/memory/dirty_tracker.h"
 #include "xello/memory/memory.h"
 #include "xello/runtime/patcher.h"
@@ -755,12 +758,32 @@ TEST_CASE("P1-7 RecommendHostTierDefaults scales across M3/M4/M5/M6 and respects
   CHECK(aot_cvar.Get() == 48ULL);
   CHECK(aot_cvar.Source() == CVarSource::kDefault);
 
+  // Register remaining 4 HostTierDefaults CVars and verify all 7 apply at kDefault on 8 GiB M3 vs
+  // 32 GiB M6 without clobbering GlobalToml/ProfileToml overrides.
+  auto edram_cvar = reg.Register<std::string>("gpu", "edram_mode", std::string("tier_a"));
+  auto hdr_cvar = reg.Register<bool>("gpu", "hdr_edr", true);
+  auto fi_cvar = reg.Register<bool>("gpu", "frame_interpolation", true);
+  auto aot_en_cvar = reg.Register<bool>("cpu", "aot_enabled", false);
+
+  CHECK(ApplyHostTierDefaults(reg, d_m3_8g) == 7U);
+  CHECK(edram_cvar.Get() == "auto");
+  CHECK_FALSE(hdr_cvar.Get());
+  CHECK_FALSE(fi_cvar.Get());
+  CHECK(up_cvar.Get() == "none");
+  CHECK(aot_en_cvar.Get());
+  CHECK(fps_cvar.Get() == 60);
+  CHECK(aot_cvar.Get() == 128ULL);
+  CHECK(edram_cvar.Source() == CVarSource::kDefault);
+  CHECK(hdr_cvar.Source() == CVarSource::kDefault);
+
   // Explicit Global TOML override beats kDefault and is never clobbered by ApplyHostTierDefaults.
   REQUIRE(reg.LoadTomlString("[gpu]\nupscaler = \"none\"\n", CVarSource::kGlobalToml).ok);
   CHECK(up_cvar.Get() == "none");
   CHECK(up_cvar.Source() == CVarSource::kGlobalToml);
-  CHECK(ApplyHostTierDefaults(reg, d_m6_32g) == 2U);
+  CHECK(ApplyHostTierDefaults(reg, d_m6_32g) == 6U);
   CHECK(up_cvar.Get() == "none");
+  CHECK(hdr_cvar.Get());
+  CHECK(fps_cvar.Get() == 120);
 
   // TitleProfile overrides Global TOML, while CLI overrides TitleProfile.
   const auto prof_loaded = TitleProfile::ParseFromString(R"(
@@ -793,4 +816,228 @@ TEST_CASE("P1-7 RecommendHostTierDefaults scales across M3/M4/M5/M6 and respects
   CHECK(live.unified_memory_bytes > 0ULL);
   const HostTierDefaults live_defaults = RecommendHostTierDefaults();
   CHECK(live_defaults.background_aot_threads >= 1U);
+}
+
+namespace {
+
+[[nodiscard]] std::filesystem::path LocateRepositoryRoot() {
+  std::error_code ec;
+  std::filesystem::path cur = std::filesystem::path(__FILE__).parent_path();
+  for (int depth = 0; depth < 8 && !cur.empty(); ++depth) {
+    if (std::filesystem::exists(cur / "config" / "default.config.toml", ec) &&
+        std::filesystem::is_directory(cur / "profiles", ec)) {
+      return cur;
+    }
+    cur = cur.parent_path();
+  }
+  return {};
+}
+
+void CloneRealSubsystemRegistrationsInto(xello::base::CVarRegistry* dst,
+                                         bool include_cvar_test_compat) {
+  using namespace xello::base;
+  const std::vector<CVarSnapshot> snapshots = CVarRegistry::Instance().ListAll();
+  for (const CVarSnapshot& snap : snapshots) {
+    std::visit(
+        [&](const auto& def_val) {
+          using ValT = std::decay_t<decltype(def_val)>;
+          (void)dst->Register<ValT>(snap.section, snap.name, def_val, snap.description);
+        },
+        snap.default_value);
+  }
+  if (include_cvar_test_compat) {
+    // Legacy compatibility keys exercised by tests/unit/base/cvar_test.cc.
+    (void)dst->Register<std::int64_t>("cpu", "jit_code_cache_mb", 128);
+    (void)dst->Register<double>("cpu", "clock_scale", 1.0);
+    (void)dst->Register<std::int64_t>("telemetry", "capture_frame", -1);
+  }
+}
+
+}  // namespace
+
+TEST_CASE(
+    "APP-NEW-02 + TITLE-GOW2: Canonical default.config.toml and all profiles/*.toml load "
+    "with 0 pending CVars against real subsystem registrations",
+    "[runtime][profile][cvar][sprint5]") {
+  using namespace xello::base;
+  using namespace xello::runtime;
+
+  // Trigger real subsystem CVar registrations across memory, cpu, gpu, apu, hid, xam, xex, general.
+  XelloEngine* bootstrap_engine = xello_engine_create();
+  REQUIRE(bootstrap_engine != nullptr);
+  xello_engine_destroy(bootstrap_engine);
+
+  const std::filesystem::path repo_root = LocateRepositoryRoot();
+  REQUIRE(!repo_root.empty());
+
+  // 1. Validate config/default.config.toml against cloned real subsystem CVarRegistry.
+  {
+    CVarRegistry cfg_reg;
+    CloneRealSubsystemRegistrationsInto(&cfg_reg, /*include_cvar_test_compat=*/true);
+    const TomlLoadResult cfg_res =
+        cfg_reg.LoadTomlFile(repo_root / "config" / "default.config.toml", CVarSource::kGlobalToml);
+    INFO("default.config.toml error: " << cfg_res.error_message);
+    REQUIRE(cfg_res.ok);
+    CHECK(cfg_res.entries_loaded >= 35U);
+    CHECK(cfg_res.pending_count == 0U);
+    CHECK(cfg_res.applied_count == cfg_res.entries_loaded);
+  }
+
+  // 2. Validate Gears of War 2 (4D53082D) profile specifically.
+  {
+    const TitleProfileLoadResult gow2 =
+        TitleProfile::LoadForTitle(repo_root / "profiles", 0x4D53082DU);
+    INFO("4D53082D load error: " << gow2.error_message);
+    REQUIRE(gow2.ok);
+    CHECK(gow2.profile.title_id == 0x4D53082DU);
+    CHECK(gow2.profile.title_name == "Gears of War 2");
+    CHECK(gow2.profile.notes.find("Unreal Engine 3") != std::string::npos);
+    CHECK(gow2.profile.FindCVar("gpu.clear_memory_page_state") != nullptr);
+    CHECK(gow2.profile.FindCVar("memory.clear_memory_page_state") == nullptr);
+  }
+
+  // 3. Validate EVERY profiles/*.toml against a clean real-registrations-only CVarRegistry
+  //    (zero synthetic test CVars!) asserting pending_count == 0.
+  std::size_t profile_count = 0U;
+  for (const auto& entry : std::filesystem::directory_iterator(repo_root / "profiles")) {
+    if (!entry.is_regular_file() || entry.path().extension() != ".toml") {
+      continue;
+    }
+    ++profile_count;
+    const std::string filename = entry.path().filename().string();
+    INFO("Validating profile: " << filename);
+
+    const TitleProfileLoadResult loaded = TitleProfile::LoadFromFile(entry.path());
+    INFO("Parse error in " << filename << ": " << loaded.error_message);
+    REQUIRE(loaded.ok);
+    CHECK(loaded.profile.title_id != 0U);
+    CHECK(!loaded.profile.title_name.empty());
+    CHECK(loaded.profile.FindCVar("memory.clear_memory_page_state") == nullptr);
+
+    CVarRegistry prof_reg;
+    CloneRealSubsystemRegistrationsInto(&prof_reg, /*include_cvar_test_compat=*/false);
+    const TomlLoadResult applied = loaded.profile.ApplyTo(prof_reg);
+    CHECK(applied.pending_count == 0U);
+    CHECK(applied.applied_count == loaded.profile.cvars.size());
+  }
+  CHECK(profile_count >= 11U);
+}
+
+TEST_CASE(
+    "APP-NEW-03 + APP-NEW-04: Bridge global vs runtime override precedence preserves "
+    "per-title profiles across settings and layer reconfiguration",
+    "[runtime][bridge][profile][sprint5]") {
+  using namespace xello::base;
+  using namespace xello::runtime;
+
+  XelloEngine* engine = xello_engine_create();
+  REQUIRE(engine != nullptr);
+
+  struct CleanupGuard {
+    XelloEngine* eng = nullptr;
+    ~CleanupGuard() {
+      if (eng != nullptr) {
+        (void)xello_engine_stop(eng);
+        (void)xello_engine_set_edram_mode_ex(eng, XELLO_EDRAM_MODE_AUTO, 0U);
+        (void)xello_engine_set_readback_mode_ex(eng, XELLO_READBACK_MODE_AUTO, 0U);
+        (void)xello_engine_set_license_mask_ex(eng, 0xFFFFFFFFU, 0U);
+        (void)xello_engine_set_upscaler_mode_ex(eng, XELLO_UPSCALER_MODE_SPATIAL, 0U);
+        (void)xello_engine_set_frame_interpolation_ex(eng, 0U, 0U);
+        (void)xello_engine_set_hdr_edr_ex(eng, 1U, 0U);
+        (void)xello_engine_set_target_fps_ex(eng, 120U, 0U);
+        (void)xello_engine_set_resolution_scale_ex(eng, 1U, 0U);
+        (void)xello_engine_set_audio_muted_ex(eng, 0U, 0U);
+        (void)xello_engine_set_audio_force_stereo_ex(eng, 0U, 0U);
+        (void)xello_engine_set_rumble_enabled_ex(eng, 1U, 0U);
+        (void)xello_engine_set_aot_cache_enabled_ex(eng, 1U, 0U);
+        (void)xello_engine_set_shader_cache_enabled_ex(eng, 1U, 0U);
+        xello_engine_destroy(eng);
+      }
+    }
+  } guard{engine};
+
+  // 1. Pre-launch user preferences write at kGlobalToml (is_runtime_override = 0).
+  REQUIRE(xello_engine_set_hdr_edr_ex(engine, 1U, 0U) == 0);
+  REQUIRE(xello_engine_set_target_fps_ex(engine, 120U, 0U) == 0);
+  REQUIRE(xello_engine_set_upscaler_mode_ex(engine, XELLO_UPSCALER_MODE_TEMPORAL, 0U) == 0);
+  REQUIRE(xello_engine_set_frame_interpolation_ex(engine, 1U, 0U) == 0);
+  REQUIRE(xello_engine_set_resolution_scale_ex(engine, 1U, 0U) == 0);
+  REQUIRE(xello_engine_set_audio_force_stereo_ex(engine, 0U, 0U) == 0);
+  REQUIRE(xello_engine_set_aot_cache_enabled_ex(engine, 1U, 0U) == 0);
+  REQUIRE(xello_engine_set_shader_cache_enabled_ex(engine, 1U, 0U) == 0);
+  REQUIRE(xello_engine_set_edram_mode_ex(engine, XELLO_EDRAM_MODE_TIER_A, 0U) == 0);
+  REQUIRE(xello_engine_set_readback_mode_ex(engine, XELLO_READBACK_MODE_NONE, 0U) == 0);
+  REQUIRE(xello_engine_set_license_mask_ex(engine, 0U, 0U) == 0);
+
+  // 2. Per-title profile applies at kProfileToml and wins over all global preferences.
+  const TitleProfileLoadResult prof = TitleProfile::ParseFromString(R"(
+    title_name = "Precedence Test Title"
+    title_id = "4D53082D"
+    [cvars.gpu]
+    hdr_edr = false
+    target_fps = 60
+    upscaler = "none"
+    frame_interpolation = false
+    resolution_scale = 2
+    shader_cache_enabled = false
+    edram_mode = "tier_b"
+    readback_mode = "full"
+    [cvars.apu]
+    force_stereo = true
+    [cvars.cpu]
+    aot_enabled = false
+    [cvars.xam]
+    license_mask = -1
+  )");
+  REQUIRE(prof.ok);
+  const TomlLoadResult applied = prof.profile.ApplyTo(CVarRegistry::Instance());
+  CHECK(applied.pending_count == 0U);
+  CHECK(applied.applied_count == 11U);
+
+  // Reconfiguring layer headroom while profile is active must NOT clobber profile CVars.
+  REQUIRE(xello_engine_reconfigure_metal_layer(engine, 2.5F) == 0);
+
+  const auto fx_after_profile = xello::gpu::metal4::GetMetalFxCVarSettings();
+  CHECK_FALSE(fx_after_profile.hdr_edr);
+  CHECK(fx_after_profile.target_fps == 60);
+  CHECK(fx_after_profile.upscaler == "none");
+  CHECK_FALSE(fx_after_profile.frame_interpolation);
+  CHECK(xello_engine_get_resolution_scale(engine) == 2U);
+  CHECK(xello_engine_get_aot_cache_enabled(engine) == 0U);
+  CHECK(xello_engine_get_shader_cache_enabled(engine) == 0U);
+  CHECK(xello_engine_get_edram_mode(engine) == XELLO_EDRAM_MODE_TIER_B);
+  CHECK(xello_engine_get_readback_mode(engine) == XELLO_READBACK_MODE_FULL);
+  CHECK(xello_engine_get_license_mask(engine) == 0xFFFFFFFFU);
+  CHECK(CVarRegistry::Instance().Get<bool>("apu.force_stereo") == true);
+
+  // 3. Explicit mid-game runtime overrides (is_runtime_override = 1) beat kProfileToml.
+  REQUIRE(xello_engine_set_hdr_edr_ex(engine, 1U, 1U) == 0);
+  REQUIRE(xello_engine_set_target_fps_ex(engine, 30U, 1U) == 0);
+  REQUIRE(xello_engine_set_upscaler_mode_ex(engine, XELLO_UPSCALER_MODE_SPATIAL, 1U) == 0);
+  REQUIRE(xello_engine_set_resolution_scale_ex(engine, 3U, 1U) == 0);
+  REQUIRE(xello_engine_set_aot_cache_enabled_ex(engine, 1U, 1U) == 0);
+  REQUIRE(xello_engine_set_shader_cache_enabled_ex(engine, 1U, 1U) == 0);
+  REQUIRE(xello_engine_set_edram_mode_ex(engine, XELLO_EDRAM_MODE_TIER_A, 1U) == 0);
+  REQUIRE(xello_engine_set_readback_mode_ex(engine, XELLO_READBACK_MODE_FAST, 1U) == 0);
+  REQUIRE(xello_engine_set_license_mask_ex(engine, 0U, 1U) == 0);
+
+  const auto fx_after_rt = xello::gpu::metal4::GetMetalFxCVarSettings();
+  CHECK(fx_after_rt.hdr_edr);
+  CHECK(fx_after_rt.target_fps == 30);
+  CHECK(fx_after_rt.upscaler == "spatial");
+  CHECK(xello_engine_get_resolution_scale(engine) == 3U);
+  CHECK(xello_engine_get_aot_cache_enabled(engine) == 1U);
+  CHECK(xello_engine_get_shader_cache_enabled(engine) == 1U);
+  CHECK(xello_engine_get_edram_mode(engine) == XELLO_EDRAM_MODE_TIER_A);
+  CHECK(xello_engine_get_readback_mode(engine) == XELLO_READBACK_MODE_FAST);
+  CHECK(xello_engine_get_license_mask(engine) == 0U);
+
+  // 4. Stopping the session clears runtime overrides back to global preferences so a subsequent
+  //    title's profile wins again cleanly.
+  REQUIRE(xello_engine_stop(engine) == 0);
+  const TomlLoadResult reapplied = prof.profile.ApplyTo(CVarRegistry::Instance());
+  CHECK(reapplied.applied_count == 11U);
+  CHECK_FALSE(xello::gpu::metal4::GetMetalFxCVarSettings().hdr_edr);
+  CHECK(xello::gpu::metal4::GetMetalFxCVarSettings().target_fps == 60);
+  CHECK(xello_engine_get_resolution_scale(engine) == 2U);
 }

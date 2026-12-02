@@ -147,6 +147,7 @@ void HIRModule::Reset() noexcept {
   next_label_id_ = 0U;
   cfg_valid_ = false;
   rpo_blocks_.clear();
+  switch_tables_.clear();
   ClearRegisterAllocationInfo();
 }
 
@@ -766,8 +767,9 @@ bool VerifyInstructionTypes(const HIRInstr* instr, ValidationResult& result) {
       }
       return true;
     case Opcode::kByteSwap:
-      if (!IsIntegerType(dest->type) || dest->type != s1->type) {
-        return err("byte_swap requires matching integer types");
+      if ((!IsIntegerType(dest->type) && dest->type != TypeName::kVec128) ||
+          dest->type != s1->type) {
+        return err("byte_swap requires matching integer or vec128 types");
       }
       return true;
     case Opcode::kAdd:

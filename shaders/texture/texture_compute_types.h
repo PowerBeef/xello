@@ -54,6 +54,9 @@ inline constexpr std::uint32_t k_tex_untile_sign_y_shift = 8U;
 inline constexpr std::uint32_t k_tex_untile_sign_z_shift = 10U;
 inline constexpr std::uint32_t k_tex_untile_sign_w_shift = 12U;
 inline constexpr std::uint32_t k_tex_untile_flag_per_channel_sign = 1U << 14U;
+// When set on linear (!tiled) surfaces whose bytes_per_block does not divide 256 (12-byte
+// k_32_32_32_FLOAT), guest_pitch_blocks encodes exact 256B-aligned row_pitch_bytes.
+inline constexpr std::uint32_t k_tex_untile_flag_linear_row_bytes = 1U << 15U;
 
 [[nodiscard]] constexpr std::uint32_t PackTexUntileChannelSigns(std::uint32_t sx, std::uint32_t sy,
                                                                 std::uint32_t sz,

@@ -334,6 +334,11 @@ bool ConstantPropagationPass::Run(HIRModule& module, const CompilerOptions& /*op
               folded = module.CreateConstantUint32(xello::base::ByteSwap(s1->ConstantUint32()));
             } else if (dt == TypeName::kInt64) {
               folded = module.CreateConstantUint64(xello::base::ByteSwap(s1->ConstantUint64()));
+            } else if (dt == TypeName::kVec128) {
+              const auto w = s1->ConstantVec128().AsU32();
+              folded = module.CreateConstantVec128(
+                  Vec128::FromU32(xello::base::ByteSwap(w[0]), xello::base::ByteSwap(w[1]),
+                                  xello::base::ByteSwap(w[2]), xello::base::ByteSwap(w[3])));
             }
             break;
           }

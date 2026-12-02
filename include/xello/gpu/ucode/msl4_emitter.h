@@ -480,7 +480,7 @@ static_assert(sizeof(XelloRovOmParamsLayout) == 112U,
 // Each texture fetch entry is a uint4 (offset 768, 512 bytes):
 //   x: width | (height << 16)
 //   y: depth | (mip_levels << 16)
-//   z: format_flags | (endian << 8)
+//   z: format_flags | (endian << 8) | (vol_point_override ? texture_fetch_z_vol_point_bit : 0)
 //   w: PackTextureFetchMetaWord(swizzle12, lod_bias_raw_10bit, clamp_x, clamp_y, clamp_z,
 //                               post_sample_pwl_gamma):
 //        bits [11:0]  = 12-bit swizzle (TextureFetchConstant::swizzle())
@@ -490,6 +490,7 @@ static_assert(sizeof(XelloRovOmParamsLayout) == 112U,
 //        bits [30:28] = clamp_z (SQ_TEX_0 [18:16])
 //        bit  [31]    = post-sample Xenos 4-segment PWL gamma-to-linear decode flag (OR'd with
 //                       XelloSystemConstantsLayout::texture_pwl_gamma_mask bit slot)
+inline constexpr std::uint32_t texture_fetch_z_vol_point_bit = 1U << 16U;
 inline constexpr std::uint32_t texture_fetch_meta_pwl_gamma_bit = 1U << 31U;
 
 [[nodiscard]] constexpr std::uint32_t PackTextureFetchMetaWord(

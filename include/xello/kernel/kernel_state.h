@@ -14,12 +14,15 @@
 #include "xello/vfs/virtual_file_system.h"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -180,6 +183,11 @@ class KernelState {
                      std::uint32_t arg1 = 0U, std::uint32_t arg2 = 0U, std::uint32_t arg3 = 0U);
   void QueueHostDpc(std::function<void()> callback, std::uint32_t guest_dpc_ptr = 0U);
 
+  // Bounded kernel async overlapped I/O worker (`[KRN-NEW-03]`), cleanly drained & joined on
+  // `ShutdownXboxkrnlExports()` and `KernelState::Shutdown()`.
+  [[nodiscard]] bool EnqueueAsyncIoTask(std::function<void()> task);
+  void ShutdownAsyncIoWorker();
+
   // Notification listener registry & broadcast fan-out.
   void RegisterNotifyListener(XNotifyListener* listener);
   void UnregisterNotifyListener(const XNotifyListener* listener);
@@ -187,7 +195,9 @@ class KernelState {
 
   // Title/process metadata & clean termination request.
   [[nodiscard]] XexModule* executable_module() const noexcept { return executable_module_; }
-  void set_executable_module(XexModule* module) noexcept;
+  void set_executable_module(XexModule* module);
+  [[nodiscard]] std::uint16_t GetOrAssignModuleTlsIndex(const XexModule* module);
+  void SyncModuleTlsAcrossThreads(XexModule* module);
 
   // Registered KeTimeStampBundle guest VA (updated dynamically from GuestClock).
   [[nodiscard]] std::uint32_t ke_timestamp_bundle_guest_addr() const noexcept {
@@ -256,6 +266,15 @@ class KernelState {
   TimerWheel timer_wheel_;
   DpcDispatcher dpc_dispatcher_;
 
+  void AsyncIoWorkerMain();
+  std::mutex async_io_mutex_;
+  std::condition_variable async_io_cv_;
+  std::condition_variable async_io_space_cv_;
+  std::deque<std::function<void()>> async_io_queue_;
+  std::thread async_io_thread_;
+  bool async_io_running_ = false;
+  bool async_io_stop_ = false;
+
   mutable std::mutex threads_mutex_;
   std::unordered_map<std::uint32_t, ObjectRef<XThread>> threads_by_id_;
   std::atomic<std::uint32_t> next_thread_id_{first_guest_thread_id};
@@ -269,6 +288,10 @@ class KernelState {
 
   mutable std::mutex listeners_mutex_;
   std::vector<XNotifyListener*> notify_listeners_;
+
+  mutable std::mutex module_tls_mutex_;
+  std::unordered_map<std::string, std::uint16_t> module_tls_indices_;
+  std::uint16_t next_dll_tls_index_ = 1U;
 
   XexModule* executable_module_ = nullptr;
   std::atomic<std::uint32_t> ke_timestamp_bundle_guest_addr_{0U};

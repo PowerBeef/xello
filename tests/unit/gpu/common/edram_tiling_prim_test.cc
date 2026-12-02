@@ -1011,4 +1011,92 @@ TEST_CASE("PrimitiveProcessor pass-through topologies, endian swap, restart rema
   }
 }
 
+TEST_CASE(
+    "Sprint 5 Bink FMV & 3D LUT texture layout: 256B linear row pitch on 640x360 k_8/k_8_8, "
+    "YUY2/UYVY 2x1 macro-pixels, and 3D volume tiling",
+    "[gpu][common][sprint5]") {
+  // 1. 720p Bink chroma plane (640x360 linear k_8): logical width = 640 blocks, but Xenos 256B
+  //    linear pitch aligns row_pitch_bytes to 768 B (768 blocks != 640!).
+  {
+    const TextureMipLayout chroma_y = CalculateTextureMipLayout(TextureLayoutDesc{
+        .format = TextureFormat::k_8,
+        .dimension = TextureDimension::k2D,
+        .width = 640U,
+        .height = 360U,
+        .tiled = false,
+    });
+    REQUIRE(chroma_y.mip_count == 1U);
+    CHECK(chroma_y.levels[0].width_blocks == 640U);
+    CHECK(chroma_y.levels[0].storage_width_blocks == 640U);
+    CHECK(chroma_y.levels[0].row_pitch_bytes == 768U);
+    CHECK((1U * chroma_y.levels[0].row_pitch_bytes + 1U) == 769U);
+
+    // Interleaved Cb/Cr plane (640x360 linear k_8_8, 2 B/texel): 640*2 = 1280 B (256B-aligned),
+    // while 360p Bink chroma (320x180 linear k_8_8): 320*2 = 640 B -> aligns to 768 B (384 blocks)!
+    const TextureMipLayout uv_360p = CalculateTextureMipLayout(TextureLayoutDesc{
+        .format = TextureFormat::k_8_8,
+        .dimension = TextureDimension::k2D,
+        .width = 320U,
+        .height = 180U,
+        .tiled = false,
+    });
+    REQUIRE(uv_360p.mip_count == 1U);
+    CHECK(uv_360p.levels[0].storage_width_blocks == 320U);
+    CHECK(uv_360p.levels[0].row_pitch_bytes == 768U);
+    const TextureFormatInfo fi88 = GetTextureFormatInfo(TextureFormat::k_8_8);
+    CHECK((uv_360p.levels[0].row_pitch_bytes / fi88.bytes_per_block) == 384U);
+  }
+
+  // 2. Packed 4:2:2 YUY2 (`k_Cr_Y1_Cb_Y0_REP`) and UYVY (`k_Y1_Cr_Y0_Cb_REP`) 2x1 macro-pixels:
+  //    block_width = 2, block_height = 1, bytes_per_block = 4.
+  for (const TextureFormat fmt :
+       {TextureFormat::k_Cr_Y1_Cb_Y0_REP, TextureFormat::k_Y1_Cr_Y0_Cb_REP}) {
+    const TextureFormatInfo fi = GetTextureFormatInfo(fmt);
+    CHECK(fi.decode_mode == DecodeMode::kComputeConvert);
+    CHECK(fi.block_width == 2U);
+    CHECK(fi.block_height == 1U);
+    CHECK(fi.bytes_per_block == 4U);
+
+    // 960x540 linear YUY2 video: 480 macro-blocks * 4 B = 1920 B -> 256B-aligned to 2048 B
+    // (512 macro-blocks guest_pitch_blocks vs 480 storage_width_blocks!).
+    const TextureMipLayout yuy2 = CalculateTextureMipLayout(TextureLayoutDesc{
+        .format = fmt,
+        .dimension = TextureDimension::k2D,
+        .width = 960U,
+        .height = 540U,
+        .tiled = false,
+    });
+    REQUIRE(yuy2.mip_count == 1U);
+    CHECK(yuy2.levels[0].width_blocks == 480U);
+    CHECK(yuy2.levels[0].storage_width_blocks == 480U);
+    CHECK(yuy2.levels[0].row_pitch_bytes == 2048U);
+    CHECK((yuy2.levels[0].row_pitch_bytes / fi.bytes_per_block) == 512U);
+  }
+
+  // 3. Tiled sub-surface override (`pitch_override_blocks` > width) and 16x16x16 3D LUT layout.
+  {
+    const TextureMipLayout tiled_sub = CalculateTextureMipLayout(TextureLayoutDesc{
+        .format = TextureFormat::k_8_8_8_8,
+        .dimension = TextureDimension::k2D,
+        .width = 640U,
+        .height = 360U,
+        .tiled = true,
+        .pitch_override_blocks = 1280U,
+    });
+    REQUIRE(tiled_sub.mip_count == 1U);
+    CHECK(tiled_sub.levels[0].storage_width_blocks == 1280U);
+
+    const TextureMipLayout lut3d = CalculateTextureMipLayout(TextureLayoutDesc{
+        .format = TextureFormat::k_8_8_8_8,
+        .dimension = TextureDimension::k3D,
+        .width = 16U,
+        .height = 16U,
+        .depth = 16U,
+        .tiled = true,
+    });
+    REQUIRE(lut3d.mip_count == 1U);
+    CHECK(lut3d.levels[0].storage_depth >= 16U);
+  }
+}
+
 }  // namespace xello::gpu

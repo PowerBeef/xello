@@ -76,6 +76,7 @@ struct Metal4Context::Impl {
     id<MTLAllocation> allocation = nil;
     id object = nil;
     std::uint32_t persistent_view_slot = 0U;
+    bool retire_after_active_frame = false;
   };
   mutable std::mutex retirement_mutex;
   std::vector<DeferredRetirementEntry> deferred_retirements;
@@ -183,9 +184,25 @@ void EmitBarrierOnEncoder(id<MTL4CommandEncoder> encoder, const BarrierRecord& r
 [[nodiscard]] id<MTLComputePipelineState> LookupComputePipelineStateObject(
     const PipelineCache& cache, std::uint64_t compute_handle) noexcept;
 
+struct CachedShaderFastInfo {
+  std::uint64_t ucode_hash = 0U;
+  std::uint32_t texture_slot_mask = 0U;
+  std::uint8_t color_target_mask = 0x1U;
+  bool uses_memexport = false;
+  bool writes_point_size = false;
+  ucode::MemExportEmitInfo memexport_info{};
+  std::uint32_t rgb_vfetch_count = 0U;
+  std::array<ucode::RgbVFetchBinding, ucode::max_vertex_fetch_slots> rgb_vfetch_bindings{};
+};
+
+[[nodiscard]] bool TryLookupWarmShaderInternal(PipelineCache& cache,
+                                               std::span<const std::uint32_t> ucode_words,
+                                               ShaderType type,
+                                               CachedShaderFastInfo* out_info) noexcept;
+
 struct ResolvedGuestFragmentFunction {
   id<MTLLibrary> library = nil;
-  std::string entry_point_name;
+  std::array<char, 64U> entry_point_name{};
   std::uint16_t interpolator_mask = 0U;
   bool valid = false;
 };
@@ -230,6 +247,9 @@ struct ResolvedFrontbufferTexture {
   std::uint32_t width = 0U;
   std::uint32_t height = 0U;
   bool is_hdr = false;
+  bool is_linear_sdr = false;
+  bool is_pwl_gamma = false;
+  bool has_pwl_dither_floor = false;
   bool valid = false;
 };
 
@@ -240,5 +260,6 @@ struct ResolvedFrontbufferTexture {
 // D3D9-GAP-01: Acquires the next CAMetalDrawable from an attached CAMetalLayer.
 [[nodiscard]] id<CAMetalDrawable> AcquireNextDrawableInternal(
     Metal4DisplayLink& display_link, double* out_target_presentation_ts = nullptr);
+void StopDisplayLinkRunLoopInternal(Metal4DisplayLink& display_link);
 
 }  // namespace xello::gpu::metal4

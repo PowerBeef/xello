@@ -360,8 +360,18 @@ struct CachedTextureEntry {
   key.clamp_x = static_cast<std::uint8_t>(tfc.clamp_x());
   key.clamp_y = static_cast<std::uint8_t>(tfc.clamp_y());
   key.clamp_z = static_cast<std::uint8_t>(tfc.clamp_z());
-  key.mag_filter = static_cast<std::uint8_t>(tfc.mag_filter());
-  key.min_filter = static_cast<std::uint8_t>(tfc.min_filter());
+  std::uint32_t mag_f = tfc.mag_filter();
+  std::uint32_t min_f = tfc.min_filter();
+  if (tfc.dimension() == TextureDimension::k3D) {
+    // If XY filter is point (0) and Z volume filter is linear (1), upgrade MTLSamplerState to
+    // linear only when XY is also linear; mixed XY-linear + Z-point is handled in MSL via
+    // xenos_vol_z_coord slice-center snapping so XY stays hardware bilinear!
+    if (mag_f == 0U && tfc.vol_mag_filter() == 1U && min_f == 1U) {
+      mag_f = 1U;
+    }
+  }
+  key.mag_filter = static_cast<std::uint8_t>(mag_f);
+  key.min_filter = static_cast<std::uint8_t>(min_f);
   key.mip_filter = static_cast<std::uint8_t>(tfc.mip_filter());
   const std::uint32_t aniso_raw = tfc.aniso_filter();
   key.max_aniso =
@@ -427,8 +437,9 @@ struct CachedTextureEntry {
 [[nodiscard]] TextureLayoutDesc BuildLayoutDesc(const TextureCacheKey& key) noexcept {
   const TextureFormatInfo& info = GetTextureFormatInfo(key.format);
   std::uint32_t pitch_override_blocks = 0U;
-  if (key.pitch_tiles != 0U && !key.tiled && info.block_width > 0U) {
-    // Non-tiled pitch_tiles encodes pitch in 32-texel units.
+  if (key.pitch_tiles != 0U && info.block_width > 0U) {
+    // Both tiled and linear SQ_TEX_0::pitch_tiles encode base-level pitch in 32-texel units
+    // (critical for Bink video planes & sub-allocated tiled render targets inside wider surfaces).
     const std::uint32_t pitch_texels = static_cast<std::uint32_t>(key.pitch_tiles) * 32U;
     pitch_override_blocks = (pitch_texels + info.block_width - 1U) / info.block_width;
   }
@@ -474,6 +485,7 @@ struct TextureCache::Impl {
   id<MTLBuffer> linear_staging_buf = nil;
   std::size_t linear_staging_bytes = 0U;
   std::uint64_t linear_staging_last_used_fence = 0U;
+  MTLTextureViewDescriptor* reusable_view_desc = nil;
 
   // Per-4 KiB physical page monotonic dirty epoch table (512 KiB).
   // Preserves exact invalidation across multiple textures sharing the same 4 KiB physical page
@@ -880,7 +892,8 @@ struct TextureCache::Impl {
 
           shaders::TexUntileParams params{};
           params.guest_base_bytes = slice_base;
-          params.guest_pitch_blocks = lv.storage_width_blocks;
+          params.guest_pitch_blocks =
+              entry.key.tiled ? lv.storage_width_blocks : (lv.row_pitch_bytes / bpb);
           params.guest_height_blocks = lv.storage_height_blocks;
           params.width_blocks = lv.width_blocks;
           params.height_blocks = lv.height_blocks;
@@ -950,7 +963,8 @@ struct TextureCache::Impl {
           const std::uint32_t depth_count = is_3d ? lv.depth_slices : 1U;
           shaders::TexDecodeBlockParams params{};
           params.guest_base_bytes = slice_base;
-          params.guest_pitch_blocks = lv.storage_width_blocks;
+          params.guest_pitch_blocks =
+              entry.key.tiled ? lv.storage_width_blocks : (lv.row_pitch_bytes / 8U);
           params.guest_height_blocks = lv.storage_height_blocks;
           params.width_texels = lv.width_texels;
           params.height_texels = lv.height_texels;
@@ -975,16 +989,17 @@ struct TextureCache::Impl {
           std::memcpy(param_slice.cpu_ptr, &params, sizeof(params));
 
           const std::uint32_t view_slot = context->impl()->AllocateTransientViewSlot();
-          if (view_slot == 0U) {
+          if (view_slot == 0U || reusable_view_desc == nil) {
             return false;
           }
-          MTLTextureViewDescriptor* wdesc = [[MTLTextureViewDescriptor alloc] init];
-          wdesc.pixelFormat = entry.host_format;
-          wdesc.textureType = is_3d ? MTLTextureType3D : MTLTextureType2D;
-          wdesc.levelRange = NSMakeRange(level, 1);
-          wdesc.sliceRange = NSMakeRange(slice, 1);
+          reusable_view_desc.pixelFormat = entry.host_format;
+          reusable_view_desc.textureType = is_3d ? MTLTextureType3D : MTLTextureType2D;
+          reusable_view_desc.levelRange = NSMakeRange(level, 1);
+          reusable_view_desc.sliceRange = NSMakeRange(slice, 1);
+          reusable_view_desc.swizzle = MTLTextureSwizzleChannelsDefault;
+          reusable_view_desc.minLOD = 0.0F;
           const MTLResourceID write_id = [pool setTextureView:entry.texture
-                                                   descriptor:wdesc
+                                                   descriptor:reusable_view_desc
                                                       atIndex:view_slot];
 
           [comp_tbl setAddress:param_slice.gpu_address atIndex:0];
@@ -1011,14 +1026,19 @@ struct TextureCache::Impl {
         } else {
           // Direct uncompressed 2D / 3D / Cube compute untile & format conversion.
           const std::uint32_t depth_count = is_3d ? lv.depth_slices : 1U;
+          const std::uint32_t bpb = std::max<std::uint32_t>(1U, fmt_info.bytes_per_block);
+          const bool linear_row_bytes = (!entry.key.tiled) && ((lv.row_pitch_bytes % bpb) != 0U);
           shaders::TexUntileParams params{};
           params.guest_base_bytes = slice_base;
-          params.guest_pitch_blocks = lv.storage_width_blocks;
+          params.guest_pitch_blocks =
+              entry.key.tiled
+                  ? lv.storage_width_blocks
+                  : (linear_row_bytes ? lv.row_pitch_bytes : (lv.row_pitch_bytes / bpb));
           params.guest_height_blocks = lv.storage_height_blocks;
           params.width_blocks = lv.width_blocks;
           params.height_blocks = lv.height_blocks;
           params.depth_slices = depth_count;
-          params.bytes_per_block = std::max<std::uint32_t>(1U, fmt_info.bytes_per_block);
+          params.bytes_per_block = bpb;
           params.log2_bpb = fmt_info.log2_bytes_per_block();
           params.xenos_format = static_cast<std::uint32_t>(entry.key.format);
           params.endian = static_cast<std::uint32_t>(entry.key.endian);
@@ -1033,6 +1053,7 @@ struct TextureCache::Impl {
           params.flags = (entry.key.tiled ? shaders::k_tex_untile_flag_tiled : 0U) |
                          (is_3d ? shaders::k_tex_untile_flag_is_3d : 0U) |
                          (fmt_info.is_pwl_gamma ? shaders::k_tex_untile_flag_decode_pwl : 0U) |
+                         (linear_row_bytes ? shaders::k_tex_untile_flag_linear_row_bytes : 0U) |
                          shaders::PackTexUntileChannelSigns(eff_sx, eff_sy, eff_sz, sw);
           params.packed_mip_offset_x = lv.packed_offset.x_blocks;
           params.packed_mip_offset_y = lv.packed_offset.y_blocks;
@@ -1046,16 +1067,17 @@ struct TextureCache::Impl {
           std::memcpy(param_slice.cpu_ptr, &params, sizeof(params));
 
           const std::uint32_t view_slot = context->impl()->AllocateTransientViewSlot();
-          if (view_slot == 0U) {
+          if (view_slot == 0U || reusable_view_desc == nil) {
             return false;
           }
-          MTLTextureViewDescriptor* wdesc = [[MTLTextureViewDescriptor alloc] init];
-          wdesc.pixelFormat = entry.host_format;
-          wdesc.textureType = is_3d ? MTLTextureType3D : MTLTextureType2D;
-          wdesc.levelRange = NSMakeRange(level, 1);
-          wdesc.sliceRange = NSMakeRange(slice, 1);
+          reusable_view_desc.pixelFormat = entry.host_format;
+          reusable_view_desc.textureType = is_3d ? MTLTextureType3D : MTLTextureType2D;
+          reusable_view_desc.levelRange = NSMakeRange(level, 1);
+          reusable_view_desc.sliceRange = NSMakeRange(slice, 1);
+          reusable_view_desc.swizzle = MTLTextureSwizzleChannelsDefault;
+          reusable_view_desc.minLOD = 0.0F;
           const MTLResourceID write_id = [pool setTextureView:entry.texture
-                                                   descriptor:wdesc
+                                                   descriptor:reusable_view_desc
                                                       atIndex:view_slot];
 
           [comp_tbl setAddress:param_slice.gpu_address atIndex:0];
@@ -1087,23 +1109,20 @@ struct TextureCache::Impl {
     }
 
     const std::uint32_t transient_slot = context->impl()->AllocateTransientViewSlot();
-    if (transient_slot == 0U) {
+    if (transient_slot == 0U || reusable_view_desc == nil) {
       return entry.default_view_id;
     }
 
-    @autoreleasepool {
-      const TextureFormatInfo& info = GetTextureFormatInfo(entry.key.format);
-      MTLTextureViewDescriptor* vdesc = [[MTLTextureViewDescriptor alloc] init];
-      vdesc.pixelFormat = entry.host_format;
-      vdesc.textureType = entry.host_type;
-      vdesc.levelRange = NSMakeRange(0, entry.layout.mip_count);
-      vdesc.sliceRange = NSMakeRange(0, SliceCountForKey(entry.key));
-      vdesc.swizzle = ComposeMtlSwizzle(info.default_swizzle, swizzle_word);
-      vdesc.minLOD = min_lod;
-      return [context->impl()->texture_view_pool setTextureView:entry.texture
-                                                     descriptor:vdesc
-                                                        atIndex:transient_slot];
-    }
+    const TextureFormatInfo& info = GetTextureFormatInfo(entry.key.format);
+    reusable_view_desc.pixelFormat = entry.host_format;
+    reusable_view_desc.textureType = entry.host_type;
+    reusable_view_desc.levelRange = NSMakeRange(0, entry.layout.mip_count);
+    reusable_view_desc.sliceRange = NSMakeRange(0, SliceCountForKey(entry.key));
+    reusable_view_desc.swizzle = ComposeMtlSwizzle(info.default_swizzle, swizzle_word);
+    reusable_view_desc.minLOD = min_lod;
+    return [context->impl()->texture_view_pool setTextureView:entry.texture
+                                                   descriptor:reusable_view_desc
+                                                      atIndex:transient_slot];
   }
 
   CachedTextureEntry* CreateCachedEntry(const TextureCacheKey& key, std::uint32_t swizzle_word,
@@ -1276,6 +1295,9 @@ bool TextureCache::Initialize(Metal4Context* context, xello::memory::Memory* mem
     impl_->linear_staging_last_used_fence = 0U;
     impl_->page_write_epochs.fill(0U);
     impl_->gpu_write_epochs.fill(0U);
+    impl_->textures.reserve(256U);
+    impl_->samplers.reserve(32U);
+    impl_->reusable_view_desc = [[MTLTextureViewDescriptor alloc] init];
 
     // Expose typed CVar `gpu.clear_memory_page_state` (Phase 5 spec).
     impl_->cvar_clear_page_state = xello::base::CVarRegistry::Instance().Register<bool>(
@@ -1390,6 +1412,7 @@ void TextureCache::Shutdown() {
     impl_->linear_staging_buf = nil;
     impl_->linear_staging_bytes = 0U;
     impl_->linear_staging_last_used_fence = 0U;
+    impl_->reusable_view_desc = nil;
     impl_->resident_bytes = 0U;
     impl_->untile_blocks_pso = nil;
     impl_->untile_2d_pso = nil;
@@ -1744,6 +1767,9 @@ ResolvedFrontbufferTexture ResolveFrontbufferTextureInternal(TextureCache& cache
                 key.format == TextureFormat::k_16_16_16_16_FLOAT ||
                 key.format == TextureFormat::k_16_16_16_16_EXPAND ||
                 key.format == TextureFormat::k_32_32_32_32_FLOAT);
+  const bool untiled_pwl = fmt_info.is_pwl_gamma || tfc.has_gamma_sign();
+  out.is_linear_sdr = (!out.is_hdr && entry->host_format == MTLPixelFormatRGBA16Float);
+  out.has_pwl_dither_floor = out.is_linear_sdr && untiled_pwl;
   out.valid = (resolved_tex != nil);
   return out;
 }

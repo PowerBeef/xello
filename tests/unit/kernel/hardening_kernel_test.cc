@@ -26,6 +26,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <future>
 #include <thread>
 #include <vector>
 
@@ -230,19 +231,24 @@ TEST_CASE("CRIT-01 & CRIT-02: KPCR static/dynamic TLS isolation and GuestKthread
     REQUIRE(kpcr_va != 0U);
     REQUIRE(kthread_va != 0U);
 
-    // CRIT-01: KPCR::tls_ptr (r13[0]) MUST point to initialized static TLS, separate from dynamic.
+    // CRIT-01 + [KRN-NEW-01]: KPCR::tls_ptr (r13[0]) MUST point to the per-thread module TLS
+    // pointer directory (`tls_directory[0] == tls_static_addr()`), separate from dynamic slots!
     const auto kpcr_tls_ptr = fx.mem.Read<std::uint32_t>(kpcr_va + 0x00U);
-    CHECK(kpcr_tls_ptr == self.tls_static_addr());
+    CHECK(kpcr_tls_ptr == self.tls_directory_addr());
+    const auto slot0_static_va = fx.mem.Read<std::uint32_t>(kpcr_tls_ptr + 0U);
+    CHECK(slot0_static_va == self.tls_static_addr());
+    CHECK(self.tls_static_addr() >= self.tls_directory_addr() + (max_tls_modules * 4U));
     CHECK(self.tls_static_size() >= 64U);
     CHECK(self.tls_guest_addr() >= self.tls_static_addr() + self.tls_static_size());
-    CHECK(fx.mem.Read<std::uint32_t>(kpcr_tls_ptr + 0U) == 0xDEADBEEFU);
-    CHECK(fx.mem.Read<std::uint32_t>(kpcr_tls_ptr + 4U) == 0xCAFEBABEU);
+    CHECK(fx.mem.Read<std::uint32_t>(slot0_static_va + 0U) == 0xDEADBEEFU);
+    CHECK(fx.mem.Read<std::uint32_t>(slot0_static_va + 4U) == 0xCAFEBABEU);
 
-    // Dynamic KeTlsAlloc slot writes must never clobber static TLS and vice versa.
+    // Dynamic KeTlsAlloc slot writes must never clobber static TLS or directory and vice versa.
     REQUIRE(self.SetTlsValue(0U, 0x11223344U));
-    fx.mem.Write<std::uint32_t>(kpcr_tls_ptr + 0U, 0x55667788U);
+    fx.mem.Write<std::uint32_t>(slot0_static_va + 0U, 0x55667788U);
     CHECK(self.GetTlsValue(0U) == 0x11223344U);
-    CHECK(fx.mem.Read<std::uint32_t>(kpcr_tls_ptr + 0U) == 0x55667788U);
+    CHECK(fx.mem.Read<std::uint32_t>(kpcr_tls_ptr + 0U) == slot0_static_va);
+    CHECK(fx.mem.Read<std::uint32_t>(slot0_static_va + 0U) == 0x55667788U);
 
     // CRIT-02: Inline Xbox 360 GetCurrentThreadId() (+0x14C) and GetLastError() (+0x160).
     CHECK(fx.mem.Read<std::uint32_t>(kpcr_va + 0x100U) == kthread_va);
@@ -673,4 +679,101 @@ TEST_CASE("XMsgStartIORequest(Ex) arg-2 ABI and overlapped shadow-page bounds",
     xam::CompleteOverlapped(fx.ks, straddle_ptr, xam::x_error_success, 0U, 0U);
   }
   REQUIRE(fx.mem.Deallocate(ro_page));
+}
+
+TEST_CASE("KRN-NEW-01: Multi-module KPCR+0x00 TLS directory isolates EXE and DLL static TLS slots",
+          "[kernel][hardening][sprint5]") {
+  KernelHardeningFixture fx;
+  const std::array<std::uint8_t, 16> zero_key{};
+
+  // 1. Load primary executable XEX at 0x82000000 with static .tls template at 0x82001800.
+  auto exe_xex =
+      BuildSyntheticXexWithTlsAndLanKey(0x82000000U, 0x82001000U, 0x82001800U, 8U, 32U, zero_key);
+  XexLoadResult exe_res{};
+  XexModule* exe_mod =
+      fx.ks.module_manager().LoadModuleFromBuffer("default.xex", exe_xex, XexKeyRing{}, &exe_res);
+  REQUIRE(exe_mod != nullptr);
+  REQUIRE(exe_res.image_loaded);
+  fx.ks.set_executable_module(exe_mod);
+  CHECK(fx.ks.GetOrAssignModuleTlsIndex(exe_mod) == 0U);
+
+  // 2. Build a dependent DLL XEX at 0x83000000 with static .tls template at 0x83001900 AND a PE32
+  //    DataDirectory[9] IMAGE_TLS_DIRECTORY32 at RVA 0x1600 pointing AddressOfIndex -> 0x83001620.
+  auto dll_xex =
+      BuildSyntheticXexWithTlsAndLanKey(0x83000000U, 0x83001000U, 0x83001900U, 8U, 32U, zero_key);
+  {
+    auto* raw = reinterpret_cast<std::uint8_t*>(dll_xex.data());
+    StoreBigEndian<std::uint32_t>(raw + 0x04U,
+                                  static_cast<std::uint32_t>(Xex2ModuleFlags::kDllModule));
+    // PE header starts at 0x400, COFF at 0x480, OptionalHeader at 0x498.
+    constexpr std::uint32_t pe_base = 0x400U;
+    constexpr std::uint32_t opt_off = pe_base + 0x80U + 24U;
+    const std::uint32_t num_dirs = 16U;
+    const std::uint32_t tls_dir_rva = 0x1600U;
+    const std::uint32_t tls_dir_sz = 24U;
+    std::memcpy(raw + opt_off + 92U, &num_dirs, 4U);
+    std::memcpy(raw + opt_off + 96U + (9U * 8U) + 0U, &tls_dir_rva, 4U);
+    std::memcpy(raw + opt_off + 96U + (9U * 8U) + 4U, &tls_dir_sz, 4U);
+    // IMAGE_TLS_DIRECTORY32 +0x08 = AddressOfIndex (0x83001620).
+    StoreBigEndian<std::uint32_t>(raw + pe_base + tls_dir_rva + 0x08U, 0x83001620U);
+    // Distinct DLL .tls initial template bytes at 0x83001900.
+    StoreBigEndian<std::uint32_t>(raw + pe_base + 0x1900U + 0U, 0x13572468U);
+    StoreBigEndian<std::uint32_t>(raw + pe_base + 0x1900U + 4U, 0xACE0B00CU);
+  }
+
+  // Spawn a live thread BEFORE loading the DLL so SyncModuleTlsAcrossThreads must also populate
+  // already-running threads when the DLL loads dynamically via XexLoadImage!
+  std::promise<void> thread_ready;
+  std::promise<void> dll_loaded;
+  auto dll_loaded_f = dll_loaded.get_future();
+  std::atomic<bool> ok{false};
+
+  auto worker = MakeObject<XHostThread>(&fx.ks, "tls-dir-worker", [&](XHostThread& self) {
+    const std::uint32_t kpcr_va = self.kpcr_guest_addr();
+    const std::uint32_t tls_dir_va = fx.mem.Read<std::uint32_t>(kpcr_va + 0x00U);
+    REQUIRE(tls_dir_va != 0U);
+
+    // Slot 0 points to this thread's private copy of default.xex's .tls template.
+    const std::uint32_t slot0_va = fx.mem.Read<std::uint32_t>(tls_dir_va + 0U);
+    REQUIRE(slot0_va != 0U);
+    CHECK(slot0_va != 0x82001800U);
+    CHECK(fx.mem.Read<std::uint32_t>(slot0_va + 0U) == 0xDEADBEEFU);
+    CHECK(fx.mem.Read<std::uint32_t>(slot0_va + 4U) == 0xCAFEBABEU);
+
+    thread_ready.set_value();
+    dll_loaded_f.wait();
+
+    // Read DLL's _tls_index written into 0x83001620, then double-deref KPCR+0x00 just like PPC
+    // `lwz r11, 0(r13); slwi r10, idx, 2; lwzx r11, r11, r10`.
+    const std::uint32_t dll_slot = fx.mem.Read<std::uint32_t>(0x83001620U);
+    CHECK(dll_slot == 1U);
+    const std::uint32_t slot1_va = fx.mem.Read<std::uint32_t>(tls_dir_va + (dll_slot * 4U));
+    REQUIRE(slot1_va != 0U);
+    CHECK(slot1_va != slot0_va);
+    CHECK(slot1_va != 0x83001900U);
+    CHECK(fx.mem.Read<std::uint32_t>(slot1_va + 0U) == 0x13572468U);
+    CHECK(fx.mem.Read<std::uint32_t>(slot1_va + 4U) == 0xACE0B00CU);
+
+    // Mutating DLL TLS must never corrupt EXE slot 0 TLS.
+    fx.mem.Write<std::uint32_t>(slot1_va + 0U, 0x99887766U);
+    CHECK(fx.mem.Read<std::uint32_t>(slot0_va + 0U) == 0xDEADBEEFU);
+    ok.store(true, std::memory_order_release);
+    return 0U;
+  });
+  REQUIRE(worker->Create(/*register_in_kernel=*/true));
+  thread_ready.get_future().wait();
+
+  XexLoadResult dll_res{};
+  XexModule* dll_mod =
+      fx.ks.module_manager().LoadModuleFromBuffer("helper.dll", dll_xex, XexKeyRing{}, &dll_res);
+  REQUIRE(dll_mod != nullptr);
+  REQUIRE(dll_res.image_loaded);
+  CHECK(dll_mod->tls_index_guest_addr() == 0x83001620U);
+  fx.ks.SyncModuleTlsAcrossThreads(dll_mod);
+  CHECK(fx.ks.GetOrAssignModuleTlsIndex(dll_mod) == 1U);
+  CHECK(fx.mem.Read<std::uint32_t>(0x83001620U) == 1U);
+
+  dll_loaded.set_value();
+  worker->Join();
+  CHECK(ok.load(std::memory_order_acquire));
 }

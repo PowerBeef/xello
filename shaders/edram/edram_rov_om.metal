@@ -1131,16 +1131,19 @@ fragment void edram_rov_om_fragment(EdramRovStageIn in [[stage_in]],
   const int sx_i = int(in.position.x) + params.window_offset_x;
   const int sy_i = int(in.position.y) + params.window_offset_y;
   if (sx_i < 0 || sy_i < 0) {
+    discard_fragment();
     return;
   }
   const uint px = uint(sx_i);
   const uint py = uint(sy_i);
   if (px >= params.surface_width || py >= params.surface_height) {
+    discard_fragment();
     return;
   }
   if ((params.draw_flags & kDrawFlagScissorEnable) != 0u) {
     if (px < params.scissor_left || px >= params.scissor_right || py < params.scissor_top ||
         py >= params.scissor_bottom) {
+      discard_fragment();
       return;
     }
   }
@@ -1149,6 +1152,7 @@ fragment void edram_rov_om_fragment(EdramRovStageIn in [[stage_in]],
   if ((params.color_control & (1u << 3u)) != 0u) {
     const uint alpha_func = params.color_control & 7u;
     if (!xenos_rov_compare_f32(in.color0.a, params.alpha_ref, alpha_func)) {
+      discard_fragment();
       return;
     }
   }
@@ -1163,11 +1167,14 @@ fragment void edram_rov_om_fragment(EdramRovStageIn in [[stage_in]],
                                                  params.alpha_to_mask_offsets, use_dither);
   }
   if (cov_mask == 0u) {
+    discard_fragment();
     return;
   }
 
   const float4 src_colors[4] = {in.color0, in.color1, in.color2, in.color3};
   const bool depth_active = (params.draw_flags & kDrawFlagDepthActive) != 0u;
+  bool any_sample_passed = false;
+  bool wrote_ds_on_fail = false;
 
   for (uint s = 0u; s < num_samples; ++s) {
     if ((cov_mask & (1u << s)) == 0u) {
@@ -1189,9 +1196,11 @@ fragment void edram_rov_om_fragment(EdramRovStageIn in [[stage_in]],
         edram_buf[d_word_idx] = ds_res.new_ds_word;
       }
       if (!ds_res.passed) {
+        wrote_ds_on_fail = wrote_ds_on_fail || ds_res.write_ds;
         continue;
       }
     }
+    any_sample_passed = true;
 
     // 4. Per-MRT Color Blending, Write Mask & Exact Pack into 10 MiB Raw eDRAM.
     for (uint rt_i = 0u; rt_i < 4u; ++rt_i) {
@@ -1227,6 +1236,12 @@ fragment void edram_rov_om_fragment(EdramRovStageIn in [[stage_in]],
         edram_buf[c_word_idx + 1u] = packed.y;
       }
     }
+  }
+  if (!any_sample_passed) {
+    if (wrote_ds_on_fail) {
+      atomic_thread_fence(mem_flags::mem_device, memory_order_relaxed, thread_scope_device);
+    }
+    discard_fragment();
   }
 }
 
@@ -1538,17 +1553,20 @@ inline EdramRovImageblockSample xenos_rov_execute_imageblock_spec_sample(
                          ? (int(in.position.y) + params.window_offset_y)
                          : int(in.position.y);
     if (sx_i < 0 || sy_i < 0) {
+      discard_fragment();
       return out;
     }
     px = uint(sx_i);
     py = uint(sy_i);
     if (need_window_or_scissor) {
       if (px >= params.surface_width || py >= params.surface_height) {
+        discard_fragment();
         return out;
       }
       if ((kSpecFeatureFlags & kSpecFeatScissor) != 0u) {
         if (px < params.scissor_left || px >= params.scissor_right || py < params.scissor_top ||
             py >= params.scissor_bottom) {
+          discard_fragment();
           return out;
         }
       }
@@ -1559,6 +1577,7 @@ inline EdramRovImageblockSample xenos_rov_execute_imageblock_spec_sample(
   if ((kSpecColorControl & (1u << 3u)) != 0u) {
     const uint alpha_func = kSpecColorControl & 7u;
     if (!xenos_rov_compare_f32(in.color0.a, params.alpha_ref, alpha_func)) {
+      discard_fragment();
       return out;
     }
   }
@@ -1569,6 +1588,7 @@ inline EdramRovImageblockSample xenos_rov_execute_imageblock_spec_sample(
     const uint a2c_mask = xenos_rov_alpha_to_coverage_mask(
         in.color0.a, px, py, params.msaa_samples, params.alpha_to_mask_offsets, use_dither);
     if ((a2c_mask & (1u << sample_id)) == 0u) {
+      discard_fragment();
       return out;
     }
   }
@@ -1581,6 +1601,9 @@ inline EdramRovImageblockSample xenos_rov_execute_imageblock_spec_sample(
       out.depth_stencil = ds_res.new_ds_word;
     }
     if (!ds_res.passed) {
+      if (!ds_res.write_ds) {
+        discard_fragment();
+      }
       return out;
     }
   }
@@ -1667,16 +1690,19 @@ inline EdramRovImageblockSample xenos_rov_execute_imageblock_sample(
   const int sx_i = int(in.position.x) + params.window_offset_x;
   const int sy_i = int(in.position.y) + params.window_offset_y;
   if (sx_i < 0 || sy_i < 0) {
+    discard_fragment();
     return out;
   }
   const uint px = uint(sx_i);
   const uint py = uint(sy_i);
   if (px >= params.surface_width || py >= params.surface_height) {
+    discard_fragment();
     return out;
   }
   if ((params.draw_flags & kDrawFlagScissorEnable) != 0u) {
     if (px < params.scissor_left || px >= params.scissor_right || py < params.scissor_top ||
         py >= params.scissor_bottom) {
+      discard_fragment();
       return out;
     }
   }
@@ -1685,6 +1711,7 @@ inline EdramRovImageblockSample xenos_rov_execute_imageblock_sample(
   if ((params.color_control & (1u << 3u)) != 0u) {
     const uint alpha_func = params.color_control & 7u;
     if (!xenos_rov_compare_f32(in.color0.a, params.alpha_ref, alpha_func)) {
+      discard_fragment();
       return out;
     }
   }
@@ -1695,6 +1722,7 @@ inline EdramRovImageblockSample xenos_rov_execute_imageblock_sample(
     const uint a2c_mask = xenos_rov_alpha_to_coverage_mask(
         in.color0.a, px, py, params.msaa_samples, params.alpha_to_mask_offsets, use_dither);
     if ((a2c_mask & (1u << sample_id)) == 0u) {
+      discard_fragment();
       return out;
     }
   }
@@ -1707,6 +1735,9 @@ inline EdramRovImageblockSample xenos_rov_execute_imageblock_sample(
       out.depth_stencil = ds_res.new_ds_word;
     }
     if (!ds_res.passed) {
+      if (!ds_res.write_ds) {
+        discard_fragment();
+      }
       return out;
     }
   }

@@ -325,38 +325,9 @@ nonisolated struct XelloEngineHandle: ~Copyable {
 
   @discardableResult
   func setEdramMode(_ mode: EdramMode, isRuntimeOverride: Bool = false) -> Bool {
-    let src = isRuntimeOverride ? XELLO_CVAR_SOURCE_RUNTIME_OVERRIDE : XELLO_CVAR_SOURCE_GLOBAL_CONFIG
-    return xello_engine_set_edram_mode_with_source(rawPointer, mode.bridgeValue, src) == 0
-  }
-
-  @discardableResult
-  func setUpscalerMode(_ mode: UpscalerMode) -> Bool {
-    xello_engine_set_upscaler_mode(rawPointer, mode.bridgeValue) == 0
-  }
-
-  @discardableResult
-  func setFrameInterpolation(_ enabled: Bool) -> Bool {
-    xello_engine_set_frame_interpolation(rawPointer, enabled ? 1 : 0) == 0
-  }
-
-  @discardableResult
-  func setHdrEdr(_ enabled: Bool) -> Bool {
-    xello_engine_set_hdr_edr(rawPointer, enabled ? 1 : 0) == 0
-  }
-
-  @discardableResult
-  func setTargetFps(_ fps: UInt32) -> Bool {
-    xello_engine_set_target_fps(rawPointer, fps) == 0
-  }
-
-  @discardableResult
-  func setAudioMuted(_ muted: Bool) -> Bool {
-    xello_engine_set_audio_muted(rawPointer, muted ? 1 : 0) == 0
-  }
-
-  @discardableResult
-  func setAudioForceStereo(_ forceStereo: Bool) -> Bool {
-    xello_engine_set_audio_force_stereo(rawPointer, forceStereo ? 1 : 0) == 0
+    xello_engine_set_edram_mode_with_source(
+      rawPointer, mode.bridgeValue, Self.src(isRuntimeOverride)
+    ) == 0
   }
 
   func queryGuideButtonAction() -> GuideButtonActionState {
@@ -511,14 +482,47 @@ nonisolated extension XelloEngineHandle {
     return status == 0
   }
 
+  private static func src(_ isRuntimeOverride: Bool) -> XelloCVarSource {
+    isRuntimeOverride ? XELLO_CVAR_SOURCE_RUNTIME_OVERRIDE : XELLO_CVAR_SOURCE_GLOBAL_CONFIG
+  }
+
+  @discardableResult
+  func setUpscalerMode(_ mode: UpscalerMode, isRuntimeOverride: Bool = false) -> Bool {
+    xello_engine_set_upscaler_mode_with_source(rawPointer, mode.bridgeValue, Self.src(isRuntimeOverride)) == 0
+  }
+
+  @discardableResult
+  func setFrameInterpolation(_ enabled: Bool, isRuntimeOverride: Bool = false) -> Bool {
+    xello_engine_set_frame_interpolation_with_source(rawPointer, enabled ? 1 : 0, Self.src(isRuntimeOverride)) == 0
+  }
+
+  @discardableResult
+  func setHdrEdr(_ enabled: Bool, isRuntimeOverride: Bool = false) -> Bool {
+    xello_engine_set_hdr_edr_with_source(rawPointer, enabled ? 1 : 0, Self.src(isRuntimeOverride)) == 0
+  }
+
+  @discardableResult
+  func setTargetFps(_ fps: UInt32, isRuntimeOverride: Bool = false) -> Bool {
+    xello_engine_set_target_fps_with_source(rawPointer, fps, Self.src(isRuntimeOverride)) == 0
+  }
+
+  @discardableResult
+  func setAudioMuted(_ muted: Bool, isRuntimeOverride: Bool = false) -> Bool {
+    xello_engine_set_audio_muted_with_source(rawPointer, muted ? 1 : 0, Self.src(isRuntimeOverride)) == 0
+  }
+
+  @discardableResult
+  func setAudioForceStereo(_ forceStereo: Bool, isRuntimeOverride: Bool = false) -> Bool {
+    xello_engine_set_audio_force_stereo_with_source(rawPointer, forceStereo ? 1 : 0, Self.src(isRuntimeOverride)) == 0
+  }
+
   var readbackMode: ReadbackMode {
     ReadbackMode(bridgeValue: xello_engine_get_readback_mode(rawPointer))
   }
 
   @discardableResult
   func setReadbackMode(_ mode: ReadbackMode, isRuntimeOverride: Bool = false) -> Bool {
-    let src = isRuntimeOverride ? XELLO_CVAR_SOURCE_RUNTIME_OVERRIDE : XELLO_CVAR_SOURCE_GLOBAL_CONFIG
-    return xello_engine_set_readback_mode_with_source(rawPointer, mode.bridgeValue, src) == 0
+    xello_engine_set_readback_mode_with_source(rawPointer, mode.bridgeValue, Self.src(isRuntimeOverride)) == 0
   }
 
   var licenseMask: UInt32 {
@@ -527,8 +531,7 @@ nonisolated extension XelloEngineHandle {
 
   @discardableResult
   func setLicenseMask(_ mask: UInt32, isRuntimeOverride: Bool = false) -> Bool {
-    let src = isRuntimeOverride ? XELLO_CVAR_SOURCE_RUNTIME_OVERRIDE : XELLO_CVAR_SOURCE_GLOBAL_CONFIG
-    return xello_engine_set_license_mask_with_source(rawPointer, mask, src) == 0
+    xello_engine_set_license_mask_with_source(rawPointer, mask, Self.src(isRuntimeOverride)) == 0
   }
 
   var resolutionScale: ResolutionScaleOption {
@@ -536,8 +539,8 @@ nonisolated extension XelloEngineHandle {
   }
 
   @discardableResult
-  func setResolutionScale(_ scale: ResolutionScaleOption) -> Bool {
-    xello_engine_set_resolution_scale(rawPointer, UInt32(scale.rawValue)) == 0
+  func setResolutionScale(_ scale: ResolutionScaleOption, isRuntimeOverride: Bool = false) -> Bool {
+    xello_engine_set_resolution_scale_with_source(rawPointer, UInt32(scale.rawValue), Self.src(isRuntimeOverride)) == 0
   }
 
   var rumbleEnabled: Bool {
@@ -545,8 +548,8 @@ nonisolated extension XelloEngineHandle {
   }
 
   @discardableResult
-  func setRumbleEnabled(_ enabled: Bool) -> Bool {
-    xello_engine_set_rumble_enabled(rawPointer, enabled ? 1 : 0) == 0
+  func setRumbleEnabled(_ enabled: Bool, isRuntimeOverride: Bool = false) -> Bool {
+    xello_engine_set_rumble_enabled_with_source(rawPointer, enabled ? 1 : 0, Self.src(isRuntimeOverride)) == 0
   }
 
   var aotCacheEnabled: Bool {
@@ -554,8 +557,8 @@ nonisolated extension XelloEngineHandle {
   }
 
   @discardableResult
-  func setAotCacheEnabled(_ enabled: Bool) -> Bool {
-    xello_engine_set_aot_cache_enabled(rawPointer, enabled ? 1 : 0) == 0
+  func setAotCacheEnabled(_ enabled: Bool, isRuntimeOverride: Bool = false) -> Bool {
+    xello_engine_set_aot_cache_enabled_with_source(rawPointer, enabled ? 1 : 0, Self.src(isRuntimeOverride)) == 0
   }
 
   var shaderCacheEnabled: Bool {
@@ -563,8 +566,8 @@ nonisolated extension XelloEngineHandle {
   }
 
   @discardableResult
-  func setShaderCacheEnabled(_ enabled: Bool) -> Bool {
-    xello_engine_set_shader_cache_enabled(rawPointer, enabled ? 1 : 0) == 0
+  func setShaderCacheEnabled(_ enabled: Bool, isRuntimeOverride: Bool = false) -> Bool {
+    xello_engine_set_shader_cache_enabled_with_source(rawPointer, enabled ? 1 : 0, Self.src(isRuntimeOverride)) == 0
   }
 
   @discardableResult

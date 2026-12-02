@@ -95,7 +95,11 @@ struct HostCapabilityProbe {
 
 struct HostTierDefaults {
   AppleSiliconTier tier = AppleSiliconTier::kUnsupported;
+  std::string edram_mode = "auto";
+  bool hdr_edr = true;
+  bool frame_interpolation = false;
   std::string upscaler = "spatial";
+  bool aot_enabled = true;
   std::int64_t target_fps = 120;
   std::uint32_t background_aot_threads = 2U;
   std::uint32_t mtl4_compiler_threads = 2U;
@@ -103,7 +107,11 @@ struct HostTierDefaults {
   std::uint64_t texture_cache_budget_mib = 1536ULL;
   bool enable_rpres_12bit_recip = false;
   bool supports_neural_accelerators = false;
+  bool edram_mode_overridden = false;
+  bool hdr_edr_overridden = false;
+  bool frame_interpolation_overridden = false;
   bool upscaler_overridden = false;
+  bool aot_enabled_overridden = false;
   bool target_fps_overridden = false;
   bool aot_hot_threshold_overridden = false;
 };

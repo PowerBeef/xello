@@ -6,6 +6,7 @@
 #include "xello/base/bit_ops.h"
 #include "xello/base/clock.h"
 #include "xello/base/logging.h"
+#include "xello/base/threading.h"
 #include "xello/cpu/a64/a64_backend.h"
 #include "xello/cpu/hir/hir_builder.h"
 #include "xello/cpu/ppc/ppc_cfg.h"
@@ -43,6 +44,10 @@ bool KernelState::Initialize(const KernelConfig& config) {
   }
 
   shutting_down_.store(false, std::memory_order_release);
+  {
+    std::scoped_lock io_lock(async_io_mutex_);
+    async_io_stop_ = false;
+  }
   title_termination_requested_.store(false, std::memory_order_release);
   title_exit_code_.store(0U, std::memory_order_release);
   next_thread_id_.store(first_guest_thread_id, std::memory_order_release);
@@ -62,6 +67,11 @@ bool KernelState::Initialize(const KernelConfig& config) {
   audio_system_ = config.audio_system;
   input_system_ = config.input_system;
   executable_module_ = nullptr;
+  {
+    std::scoped_lock tls_lock(module_tls_mutex_);
+    module_tls_indices_.clear();
+    next_dll_tls_index_ = 1U;
+  }
   title_id_ = 0U;
   media_id_ = 0U;
   process_type_.store(1U, std::memory_order_release);
@@ -180,7 +190,7 @@ bool KernelState::Initialize(const KernelConfig& config) {
 
 void KernelState::Shutdown() {
   if (!initialized_.load(std::memory_order_acquire) && kernel_heap_base_ == 0U &&
-      !timer_wheel_.IsRunning() && !dpc_dispatcher_.IsRunning()) {
+      !timer_wheel_.IsRunning() && !dpc_dispatcher_.IsRunning() && !async_io_thread_.joinable()) {
     return;
   }
 
@@ -218,6 +228,10 @@ void KernelState::Shutdown() {
     }
   }
 
+  // 2b. Stop and join bounded async overlapped file I/O worker before ObjectTable/VFS/Memory
+  //     teardown so no worker task touches closed files or unmapped guest RAM.
+  ShutdownAsyncIoWorker();
+
   // 3. Stop and join DPC worker thread cleanly before releasing kernel heap / object table.
   dpc_dispatcher_.Shutdown();
 
@@ -236,6 +250,11 @@ void KernelState::Shutdown() {
     module_manager_.reset();
   }
   executable_module_ = nullptr;
+  {
+    std::scoped_lock tls_lock(module_tls_mutex_);
+    module_tls_indices_.clear();
+    next_dll_tls_index_ = 1U;
+  }
   ke_timestamp_bundle_guest_addr_.store(0U, std::memory_order_release);
   {
     std::scoped_lock lock(listeners_mutex_);
@@ -606,6 +625,76 @@ void KernelState::QueueHostDpc(std::function<void()> callback, std::uint32_t gue
   dpc_dispatcher_.QueueHostDpc(std::move(callback), guest_dpc_ptr);
 }
 
+bool KernelState::EnqueueAsyncIoTask(std::function<void()> task) {
+  if (!task || !IsInitialized() || IsShuttingDown() || IsTitleTerminationRequested()) {
+    return false;
+  }
+  constexpr std::size_t k_max_async_io_tasks = 256U;
+  {
+    std::unique_lock lock(async_io_mutex_);
+    if (async_io_stop_) {
+      return false;
+    }
+    if (!async_io_running_) {
+      async_io_thread_ = base::SpawnThread(base::ThreadRole::kBackgroundIo, "xello-kernel-io",
+                                           [this]() { AsyncIoWorkerMain(); });
+      async_io_running_ = true;
+    }
+    async_io_space_cv_.wait(lock, [&]() noexcept {
+      return async_io_stop_ || IsShuttingDown() || IsTitleTerminationRequested() ||
+             async_io_queue_.size() < k_max_async_io_tasks;
+    });
+    if (async_io_stop_ || IsShuttingDown() || IsTitleTerminationRequested()) {
+      return false;
+    }
+    async_io_queue_.push_back(std::move(task));
+  }
+  async_io_cv_.notify_one();
+  return true;
+}
+
+void KernelState::ShutdownAsyncIoWorker() {
+  std::thread to_join;
+  std::deque<std::function<void()>> dropped;
+  {
+    std::scoped_lock lock(async_io_mutex_);
+    async_io_stop_ = true;
+    async_io_running_ = false;
+    dropped.swap(async_io_queue_);
+    to_join = std::move(async_io_thread_);
+  }
+  async_io_cv_.notify_all();
+  async_io_space_cv_.notify_all();
+  if (to_join.joinable() && to_join.get_id() != std::this_thread::get_id()) {
+    to_join.join();
+  }
+  dropped.clear();
+}
+
+void KernelState::AsyncIoWorkerMain() {
+  (void)base::SetCurrentThreadRole(base::ThreadRole::kBackgroundIo);
+  while (true) {
+    std::function<void()> task;
+    {
+      std::unique_lock lock(async_io_mutex_);
+      async_io_cv_.wait(lock,
+                        [this]() noexcept { return async_io_stop_ || !async_io_queue_.empty(); });
+      if (async_io_stop_ && async_io_queue_.empty()) {
+        return;
+      }
+      if (async_io_queue_.empty()) {
+        continue;
+      }
+      task = std::move(async_io_queue_.front());
+      async_io_queue_.pop_front();
+    }
+    async_io_space_cv_.notify_one();
+    if (!IsShuttingDown() && task) {
+      task();
+    }
+  }
+}
+
 void KernelState::RegisterNotifyListener(XNotifyListener* listener) {
   if (listener == nullptr) {
     return;
@@ -671,10 +760,58 @@ GuestFaultSummary KernelState::guest_fault() const noexcept {
   return guest_fault_;
 }
 
-void KernelState::set_executable_module(XexModule* module) noexcept {
+void KernelState::set_executable_module(XexModule* module) {
   executable_module_ = module;
   if (module != nullptr && IsInitialized() && !IsShuttingDown()) {
+    SyncModuleTlsAcrossThreads(module);
     xboxkrnl::SyncExecutableModuleHandle(*this);
+  }
+}
+
+std::uint16_t KernelState::GetOrAssignModuleTlsIndex(const XexModule* module) {
+  if (module == nullptr) {
+    return 0xFFFFU;
+  }
+  if (module == executable_module_) {
+    return 0U;
+  }
+  const bool has_tls =
+      module->headers().tls_info.has_value() &&
+      (module->headers().tls_info->data_size > 0U || module->headers().tls_info->slot_count > 0U);
+  if (!has_tls) {
+    return 0xFFFFU;
+  }
+  const std::string key = ExportResolver::NormalizeLibraryName(module->name());
+  std::scoped_lock lock(module_tls_mutex_);
+  if (const auto it = module_tls_indices_.find(key); it != module_tls_indices_.end()) {
+    return it->second;
+  }
+  if (next_dll_tls_index_ >= max_tls_modules) {
+    return 0xFFFFU;
+  }
+  const std::uint16_t assigned = next_dll_tls_index_++;
+  module_tls_indices_[key] = assigned;
+  return assigned;
+}
+
+void KernelState::SyncModuleTlsAcrossThreads(XexModule* module) {
+  if (module == nullptr || memory_ == nullptr || !memory_->IsInitialized() || IsShuttingDown()) {
+    return;
+  }
+  const std::uint16_t tls_idx = GetOrAssignModuleTlsIndex(module);
+  if (tls_idx >= max_tls_modules) {
+    return;
+  }
+  const std::uint32_t idx_va = module->tls_index_guest_addr();
+  if (idx_va != 0U && memory_->shadow_page_table().LoadAddress(idx_va).IsWritable() &&
+      memory_->shadow_page_table().LoadAddress(idx_va + 3U).IsWritable()) {
+    memory_->Write<std::uint32_t>(idx_va, static_cast<std::uint32_t>(tls_idx));
+  }
+  const std::vector<ObjectRef<XThread>> threads = GetAllThreads();
+  for (const auto& thread : threads) {
+    if (thread) {
+      thread->EnsureModuleTlsSlot(tls_idx, *module);
+    }
   }
 }
 

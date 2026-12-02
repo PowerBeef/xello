@@ -1,5 +1,8 @@
 # Xello macOS 27 App Shell, C99 Bridge & UI QA — Adversarial Architectural Audit
 
+> [!NOTE]
+> **Historical Baseline Snapshot (`37f12ec`, Pre-Sprint #2):** This document records the adversarial pre-Sprint #2 baseline audit. All findings catalogued below were remediated and regression-locked across Sprints #2–#5; see [audit-sprint5-5b79c46.md](audit-sprint5-5b79c46.md) for the Sprint #5 (`5b79c46`) external audit counter-verification and remediation matrix.
+
 **Audit Scope:** `app/**`, `include/xello/bridge/**`, `src/bridge/**`, `tests/integration/**`, `tests/ui/**` (cross-referenced against `docs/DESIGN.md`, `docs/PRODUCT.md`, `project.yml`, `src/runtime/emulator.cc`, `src/gpu/metal4/display_link.mm`, `src/hid/{mac_input_system,keyboard_driver,gc_driver}.mm`, `include/xello/base/cvar.h`, and Xcode 27.2 AdditionalDocumentation).  
 **Target Platform:** macOS 27.0+ (`MacOSX27.2.sdk`), Swift `6.4.2` (`SWIFT_APPROACHABLE_CONCURRENCY = YES`, `SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor`), Metal `4.1` (`MTLGPUFamilyApple9`+ & `MTLGPUFamilyMetal4`).
 

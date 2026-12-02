@@ -165,596 +165,15 @@ void DrainAndJoinGuestThreads(kernel::KernelState& ks, std::uint32_t exit_code) 
   }
 }
 
-// ============================================================================
-// Clean-Room VFS-Backed STFS Container Device (for XamContentLaunchImageFromFileInternal)
-// ============================================================================
-// Mounts an STFS (CON/LIVE/PIRS) package stored inside another VfsDevice (e.g. a retail XGD3
-// compilation/XBLA disc ISO) directly via VfsFile::ReadSync with zero disk extraction/copying.
-
-constexpr std::uint64_t k_vfs_stfs_block_size = vfs::StfsContainerDevice::kBlockSize;
-constexpr std::uint32_t k_vfs_stfs_blocks_per_table = vfs::StfsContainerDevice::kBlocksPerHashTable;
-constexpr std::uint32_t k_vfs_stfs_blocks_per_l1 = vfs::StfsContainerDevice::kBlocksPerL1Table;
-constexpr std::uint32_t k_vfs_stfs_end_of_chain = vfs::StfsContainerDevice::kEndOfChain;
-constexpr std::uint64_t k_vfs_stfs_min_header = 0x3C0ULL;
-constexpr std::size_t k_vfs_stfs_hash_entry_size = 24U;
-constexpr std::size_t k_vfs_stfs_file_entry_size = 64U;
-constexpr std::size_t k_vfs_stfs_max_name_len = 40U;
-constexpr std::uint16_t k_vfs_stfs_root_parent = 0xFFFFU;
-
-[[nodiscard]] std::uint16_t ReadBe16(const std::uint8_t* p) noexcept {
-  return static_cast<std::uint16_t>((static_cast<std::uint32_t>(p[0]) << 8U) |
-                                    static_cast<std::uint32_t>(p[1]));
-}
-
-[[nodiscard]] std::uint32_t ReadBe24(const std::uint8_t* p) noexcept {
-  return (static_cast<std::uint32_t>(p[0]) << 16U) | (static_cast<std::uint32_t>(p[1]) << 8U) |
-         static_cast<std::uint32_t>(p[2]);
-}
-
-[[nodiscard]] std::uint32_t ReadBe32(const std::uint8_t* p) noexcept {
-  return (static_cast<std::uint32_t>(p[0]) << 24U) | (static_cast<std::uint32_t>(p[1]) << 16U) |
-         (static_cast<std::uint32_t>(p[2]) << 8U) | static_cast<std::uint32_t>(p[3]);
-}
-
-[[nodiscard]] std::uint16_t ReadLe16(const std::uint8_t* p) noexcept {
-  return static_cast<std::uint16_t>(static_cast<std::uint32_t>(p[0]) |
-                                    (static_cast<std::uint32_t>(p[1]) << 8U));
-}
-
-[[nodiscard]] std::uint32_t ReadLe24(const std::uint8_t* p) noexcept {
-  return static_cast<std::uint32_t>(p[0]) | (static_cast<std::uint32_t>(p[1]) << 8U) |
-         (static_cast<std::uint32_t>(p[2]) << 16U);
-}
-
-[[nodiscard]] bool IsValidStfsEntryName(std::string_view name) noexcept {
-  if (name.empty() || name == "." || name == "..") {
-    return false;
-  }
-  for (const char ch : name) {
-    if (ch == '\0' || ch == '/' || ch == '\\') {
-      return false;
-    }
-  }
-  return true;
-}
-
-class VfsFileStfsDevice final : public vfs::VfsDevice {
- public:
-  VfsFileStfsDevice(std::string_view mount_path, std::shared_ptr<vfs::VfsEntry> source_entry)
-      : VfsDevice(mount_path), source_entry_(std::move(source_entry)) {}
-
-  ~VfsFileStfsDevice() override = default;
-
-  [[nodiscard]] bool IsReadOnly() const noexcept override { return true; }
-  [[nodiscard]] std::string_view DeviceName() const noexcept override { return "VfsFileStfs"; }
-  [[nodiscard]] std::string_view FormatName() const noexcept override {
-    switch (magic_) {
-      case vfs::StfsMagic::kCon:
-        return "STFS (CON)";
-      case vfs::StfsMagic::kLive:
-        return "STFS (LIVE)";
-      case vfs::StfsMagic::kPirs:
-        return "STFS (PIRS)";
-      case vfs::StfsMagic::kUnknown:
-        return "STFS";
-    }
-    return "STFS";
-  }
-
-  [[nodiscard]] std::uint32_t bytes_per_sector() const noexcept override { return 4096U; }
-
-  [[nodiscard]] std::uint32_t DataBlockToBackingBlock(std::uint32_t block) const noexcept {
-    std::uint32_t base = ((block + k_vfs_stfs_blocks_per_table) / k_vfs_stfs_blocks_per_table)
-                         << table_size_shift_;
-    if (block >= k_vfs_stfs_blocks_per_table) {
-      base += ((block + k_vfs_stfs_blocks_per_l1) / k_vfs_stfs_blocks_per_l1) << table_size_shift_;
-      if (block >= k_vfs_stfs_blocks_per_l1) {
-        base += (1U << table_size_shift_);
-      }
-    }
-    return block + base;
-  }
-
-  [[nodiscard]] std::uint64_t DataBlockToFileOffset(std::uint32_t block) const noexcept {
-    return aligned_header_size_ +
-           (static_cast<std::uint64_t>(DataBlockToBackingBlock(block)) * k_vfs_stfs_block_size);
-  }
-
-  vfs::VfsStatus ReadRawBlockSlice(std::uint32_t data_block, std::uint32_t offset_in_block,
-                                   std::span<std::byte> dest, std::size_t* out_bytes_read) const {
-    if (out_bytes_read != nullptr) {
-      *out_bytes_read = 0U;
-    }
-    if (!is_mounted() || backing_file_ == nullptr || offset_in_block >= k_vfs_stfs_block_size) {
-      return vfs::VfsStatus::kNotMounted;
-    }
-    if (dest.empty()) {
-      return vfs::VfsStatus::kSuccess;
-    }
-    const std::uint64_t file_offset = DataBlockToFileOffset(data_block) + offset_in_block;
-    if (file_offset >= package_size_) {
-      return vfs::VfsStatus::kSuccess;
-    }
-    const auto to_read = static_cast<std::size_t>(std::min<std::uint64_t>(
-        {dest.size(), k_vfs_stfs_block_size - offset_in_block, package_size_ - file_offset}));
-    std::scoped_lock lock(read_mutex_);
-    return backing_file_->ReadSync(dest.subspan(0U, to_read), file_offset, out_bytes_read);
-  }
-
-  vfs::VfsStatus Mount() override {
-    set_mounted(false);
-    set_root_entry(nullptr);
-    backing_file_.reset();
-    magic_ = vfs::StfsMagic::kUnknown;
-    aligned_header_size_ = 0U;
-    package_size_ = 0U;
-    table_size_shift_ = 0U;
-
-    if (!source_entry_ || source_entry_->is_directory()) {
-      return vfs::VfsStatus::kNotFound;
-    }
-    std::unique_ptr<vfs::VfsFile> file;
-    const vfs::VfsStatus open_st = source_entry_->Open(vfs::VfsFileAccess::kReadOnly, &file);
-    if (open_st != vfs::VfsStatus::kSuccess || !file) {
-      return open_st != vfs::VfsStatus::kSuccess ? open_st : vfs::VfsStatus::kIoError;
-    }
-    const std::uint64_t file_size = source_entry_->size();
-    if (file_size < k_vfs_stfs_min_header) {
-      return vfs::VfsStatus::kInvalidFormat;
-    }
-
-    const auto read_exact = [&](std::uint64_t offset, std::span<std::byte> out) -> bool {
-      std::size_t done = 0U;
-      while (done < out.size()) {
-        std::size_t chunk = 0U;
-        if (file->ReadSync(out.subspan(done), offset + done, &chunk) != vfs::VfsStatus::kSuccess ||
-            chunk == 0U) {
-          return false;
-        }
-        done += chunk;
-      }
-      return true;
-    };
-
-    const std::size_t hdr_len = static_cast<std::size_t>(std::min<std::uint64_t>(file_size, 0x500));
-    std::vector<std::byte> hdr(hdr_len);
-    if (!read_exact(0ULL, hdr)) {
-      return vfs::VfsStatus::kIoError;
-    }
-
-    const auto* raw = reinterpret_cast<const std::uint8_t*>(hdr.data());
-    const std::uint32_t raw_magic = ReadBe32(raw);
-    if (raw_magic == static_cast<std::uint32_t>(vfs::StfsMagic::kCon)) {
-      magic_ = vfs::StfsMagic::kCon;
-    } else if (raw_magic == static_cast<std::uint32_t>(vfs::StfsMagic::kLive)) {
-      magic_ = vfs::StfsMagic::kLive;
-    } else if (raw_magic == static_cast<std::uint32_t>(vfs::StfsMagic::kPirs)) {
-      magic_ = vfs::StfsMagic::kPirs;
-    } else {
-      return vfs::VfsStatus::kInvalidFormat;
-    }
-
-    const std::uint32_t header_size = ReadBe32(raw + 0x340);
-    const std::uint32_t metadata_version = ReadBe32(raw + 0x348);
-    const std::uint32_t volume_type = ReadBe32(raw + 0x3A9);
-    if (volume_type != 0U) {
-      return vfs::VfsStatus::kInvalidFormat;
-    }
-
-    const std::uint8_t* vd = raw + 0x379;
-    if (vd[0] != 0x24U) {
-      return vfs::VfsStatus::kInvalidFormat;
-    }
-    const std::uint8_t block_sep = vd[2];
-    const bool read_only_fmt = (block_sep & 0x01U) != 0U;
-    const bool root_active_idx = (block_sep & 0x02U) != 0U;
-    const std::uint16_t ft_block_count = ReadLe16(vd + 3);
-    const std::uint32_t ft_block_num = ReadLe24(vd + 5);
-    const std::uint32_t alloc_blocks = ReadBe32(vd + 28);
-    const std::uint32_t unalloc_blocks = ReadBe32(vd + 32);
-
-    if (header_size == 0U) {
-      aligned_header_size_ = (metadata_version >= 2U) ? 0xB000ULL : 0xA000ULL;
-    } else {
-      aligned_header_size_ = (static_cast<std::uint64_t>(header_size) + 0xFFFULL) & ~0xFFFULL;
-    }
-    if (aligned_header_size_ > file_size) {
-      return vfs::VfsStatus::kInvalidFormat;
-    }
-
-    table_size_shift_ = read_only_fmt ? 0U : 1U;
-    package_size_ = file_size;
-
-    std::uint32_t total_blocks = alloc_blocks + unalloc_blocks;
-    if (total_blocks == 0U) {
-      total_blocks =
-          static_cast<std::uint32_t>((file_size - aligned_header_size_) / k_vfs_stfs_block_size);
-    }
-    const std::uint64_t max_data_blocks =
-        (file_size - aligned_header_size_) / k_vfs_stfs_block_size;
-    const std::uint32_t max_possible_blocks = static_cast<std::uint32_t>(max_data_blocks) + 1U;
-    const std::uint32_t hash_levels = (total_blocks <= k_vfs_stfs_blocks_per_table) ? 1U
-                                      : (total_blocks <= k_vfs_stfs_blocks_per_l1)  ? 2U
-                                                                                    : 3U;
-
-    struct HashEntry {
-      std::uint8_t status = 0U;
-      std::uint32_t next_block = k_vfs_stfs_end_of_chain;
-    };
-    std::unordered_map<std::uint32_t, std::array<std::byte, k_vfs_stfs_block_size>> hash_cache;
-
-    const auto read_hash_at = [&](std::uint32_t backing_block, std::uint32_t sub_idx,
-                                  HashEntry* out) -> bool {
-      if (sub_idx >= k_vfs_stfs_blocks_per_table) {
-        return false;
-      }
-      auto it = hash_cache.find(backing_block);
-      if (it == hash_cache.end()) {
-        const std::uint64_t off =
-            aligned_header_size_ +
-            (static_cast<std::uint64_t>(backing_block) * k_vfs_stfs_block_size);
-        if (off + k_vfs_stfs_block_size > file_size) {
-          return false;
-        }
-        std::array<std::byte, k_vfs_stfs_block_size> blk{};
-        if (!read_exact(off, blk)) {
-          return false;
-        }
-        it = hash_cache.emplace(backing_block, blk).first;
-      }
-      const auto* p = reinterpret_cast<const std::uint8_t*>(it->second.data()) +
-                      (static_cast<std::size_t>(sub_idx) * k_vfs_stfs_hash_entry_size);
-      out->status = p[20];
-      out->next_block = ReadBe24(p + 21);
-      return true;
-    };
-
-    const auto read_l2 = [&](std::uint32_t l1_idx, HashEntry* out) -> bool {
-      if (l1_idx >= k_vfs_stfs_blocks_per_table) {
-        return false;
-      }
-      const std::uint32_t slot = (table_size_shift_ > 0U && root_active_idx) ? 1U : 0U;
-      const std::uint32_t backing = k_vfs_stfs_blocks_per_l1 + (171U << table_size_shift_) + slot;
-      return read_hash_at(backing, l1_idx, out);
-    };
-
-    const auto read_l1 = [&](std::uint32_t l0_idx, HashEntry* out) -> bool {
-      const std::uint32_t l1_idx = l0_idx / k_vfs_stfs_blocks_per_table;
-      const std::uint32_t sub_idx = l0_idx % k_vfs_stfs_blocks_per_table;
-      std::uint32_t slot = 0U;
-      if (table_size_shift_ > 0U) {
-        if (hash_levels == 2U) {
-          slot = root_active_idx ? 1U : 0U;
-        } else {
-          HashEntry l2{};
-          if (!read_l2(l1_idx, &l2)) {
-            return false;
-          }
-          slot = ((l2.status & 0x40U) != 0U) ? 1U : 0U;
-        }
-      }
-      const std::uint32_t backing =
-          (l1_idx == 0U) ? (k_vfs_stfs_blocks_per_table + (1U << table_size_shift_) + slot)
-                         : (DataBlockToBackingBlock(l1_idx * k_vfs_stfs_blocks_per_l1) -
-                            (2U << table_size_shift_) + slot);
-      return read_hash_at(backing, sub_idx, out);
-    };
-
-    const auto read_l0 = [&](std::uint32_t data_block, HashEntry* out) -> bool {
-      const std::uint32_t l0_idx = data_block / k_vfs_stfs_blocks_per_table;
-      const std::uint32_t sub_idx = data_block % k_vfs_stfs_blocks_per_table;
-      std::uint32_t slot = 0U;
-      if (table_size_shift_ > 0U) {
-        if (hash_levels == 1U) {
-          slot = root_active_idx ? 1U : 0U;
-        } else {
-          HashEntry l1{};
-          if (!read_l1(l0_idx, &l1)) {
-            return false;
-          }
-          slot = ((l1.status & 0x40U) != 0U) ? 1U : 0U;
-        }
-      }
-      const std::uint32_t backing = DataBlockToBackingBlock(l0_idx * k_vfs_stfs_blocks_per_table) -
-                                    (1U << table_size_shift_) + slot;
-      return read_hash_at(backing, sub_idx, out);
-    };
-
-    std::vector<std::byte> ft_bytes;
-    if (ft_block_count > 0U) {
-      if (static_cast<std::uint64_t>(ft_block_count) > max_data_blocks) {
-        return vfs::VfsStatus::kInvalidFormat;
-      }
-      ft_bytes.reserve(static_cast<std::size_t>(ft_block_count) * k_vfs_stfs_block_size);
-      std::uint32_t cur = ft_block_num;
-      std::unordered_set<std::uint32_t> visited;
-      for (std::uint16_t b = 0U; b < ft_block_count; ++b) {
-        if (cur == k_vfs_stfs_end_of_chain || cur >= max_possible_blocks) {
-          break;
-        }
-        if (!visited.insert(cur).second) {
-          return vfs::VfsStatus::kInvalidFormat;
-        }
-        const std::uint64_t off = DataBlockToFileOffset(cur);
-        if (off + k_vfs_stfs_block_size > file_size) {
-          return vfs::VfsStatus::kInvalidFormat;
-        }
-        const std::size_t prev = ft_bytes.size();
-        ft_bytes.resize(prev + k_vfs_stfs_block_size);
-        if (!read_exact(off, std::span<std::byte>(ft_bytes.data() + prev, k_vfs_stfs_block_size))) {
-          return vfs::VfsStatus::kIoError;
-        }
-        if (b + 1U < ft_block_count) {
-          HashEntry l0{};
-          if (!read_l0(cur, &l0)) {
-            return vfs::VfsStatus::kInvalidFormat;
-          }
-          cur = l0.next_block;
-        }
-      }
-    }
-
-    struct RawRec {
-      bool valid = false;
-      std::string name;
-      bool is_dir = false;
-      bool contiguous = false;
-      std::uint32_t alloc_blocks = 0U;
-      std::uint32_t start_block = 0U;
-      std::uint16_t parent_idx = k_vfs_stfs_root_parent;
-      std::uint32_t file_size = 0U;
-      std::vector<std::uint32_t> blocks;
-    };
-
-    const std::size_t slot_count = ft_bytes.size() / k_vfs_stfs_file_entry_size;
-    std::vector<RawRec> recs(slot_count);
-    for (std::size_t slot = 0U; slot < slot_count; ++slot) {
-      const auto* e = reinterpret_cast<const std::uint8_t*>(ft_bytes.data()) +
-                      (slot * k_vfs_stfs_file_entry_size);
-      const std::uint8_t flags = e[0x28];
-      const auto name_len = static_cast<std::size_t>(flags & 0x3FU);
-      if (name_len == 0U) {
-        continue;
-      }
-      if (name_len > k_vfs_stfs_max_name_len) {
-        return vfs::VfsStatus::kInvalidFormat;
-      }
-      const std::string_view name_sv(reinterpret_cast<const char*>(e), name_len);
-      if (!IsValidStfsEntryName(name_sv)) {
-        return vfs::VfsStatus::kInvalidFormat;
-      }
-
-      RawRec& rec = recs[slot];
-      rec.valid = true;
-      rec.name = std::string(name_sv);
-      rec.is_dir = (flags & 0x80U) != 0U;
-      rec.contiguous = (flags & 0x40U) != 0U;
-      rec.alloc_blocks = ReadLe24(e + 0x29);
-      rec.start_block = ReadLe24(e + 0x2F);
-      rec.parent_idx = ReadBe16(e + 0x32);
-      rec.file_size = ReadBe32(e + 0x34);
-
-      if (!rec.is_dir && rec.file_size > 0U) {
-        const auto needed = static_cast<std::uint32_t>(
-            (static_cast<std::uint64_t>(rec.file_size) + k_vfs_stfs_block_size - 1ULL) /
-            k_vfs_stfs_block_size);
-        const std::uint32_t count = (rec.alloc_blocks > 0U) ? rec.alloc_blocks : needed;
-        if (static_cast<std::uint64_t>(count) > max_data_blocks) {
-          return vfs::VfsStatus::kInvalidFormat;
-        }
-        rec.blocks.reserve(count);
-        if (rec.contiguous) {
-          for (std::uint32_t i = 0U; i < count; ++i) {
-            const std::uint32_t blk = rec.start_block + i;
-            if (DataBlockToFileOffset(blk) + k_vfs_stfs_block_size > file_size) {
-              return vfs::VfsStatus::kInvalidFormat;
-            }
-            rec.blocks.push_back(blk);
-          }
-        } else {
-          std::uint32_t cur = rec.start_block;
-          std::unordered_set<std::uint32_t> visited;
-          for (std::uint32_t i = 0U; i < count; ++i) {
-            if (cur == k_vfs_stfs_end_of_chain || cur >= max_possible_blocks) {
-              break;
-            }
-            if (!visited.insert(cur).second) {
-              return vfs::VfsStatus::kInvalidFormat;
-            }
-            if (DataBlockToFileOffset(cur) + k_vfs_stfs_block_size > file_size) {
-              return vfs::VfsStatus::kInvalidFormat;
-            }
-            rec.blocks.push_back(cur);
-            if (i + 1U < count) {
-              HashEntry l0{};
-              if (!read_l0(cur, &l0)) {
-                return vfs::VfsStatus::kInvalidFormat;
-              }
-              cur = l0.next_block;
-            }
-          }
-        }
-      }
-    }
-
-    std::vector<std::vector<std::size_t>> children_by_slot(slot_count);
-    std::vector<std::size_t> root_children;
-    for (std::size_t slot = 0U; slot < slot_count; ++slot) {
-      if (!recs[slot].valid) {
-        continue;
-      }
-      const std::uint16_t parent = recs[slot].parent_idx;
-      if (parent == k_vfs_stfs_root_parent) {
-        root_children.push_back(slot);
-        continue;
-      }
-      if (parent >= slot_count || !recs[parent].valid || !recs[parent].is_dir) {
-        return vfs::VfsStatus::kInvalidFormat;
-      }
-      std::uint16_t walk = parent;
-      std::size_t hops = 0U;
-      while (walk != k_vfs_stfs_root_parent) {
-        if (walk == slot || ++hops > slot_count) {
-          return vfs::VfsStatus::kInvalidFormat;
-        }
-        walk = recs[walk].parent_idx;
-        if (walk != k_vfs_stfs_root_parent &&
-            (walk >= slot_count || !recs[walk].valid || !recs[walk].is_dir)) {
-          return vfs::VfsStatus::kInvalidFormat;
-        }
-      }
-      children_by_slot[parent].push_back(slot);
-    }
-
-    auto root = std::make_shared<Entry>(
-        this, nullptr, "", 0ULL, vfs::VfsAttributes::kDirectory | vfs::VfsAttributes::kReadOnly,
-        std::vector<std::uint32_t>{});
-
-    const auto attach = [&](auto& self, Entry* parent_entry,
-                            const std::vector<std::size_t>& slots) -> void {
-      for (const std::size_t slot : slots) {
-        RawRec& rec = recs[slot];
-        const vfs::VfsAttributes attrs =
-            rec.is_dir ? (vfs::VfsAttributes::kDirectory | vfs::VfsAttributes::kReadOnly)
-                       : (vfs::VfsAttributes::kNormal | vfs::VfsAttributes::kReadOnly);
-        std::string child_path =
-            parent_entry->path().empty() ? rec.name : (parent_entry->path() + "\\" + rec.name);
-        auto child = std::make_shared<Entry>(this, parent_entry, std::move(child_path),
-                                             rec.is_dir ? 0ULL : rec.file_size, attrs,
-                                             std::move(rec.blocks));
-        Entry* child_raw = child.get();
-        parent_entry->AttachChild(std::move(child));
-        if (rec.is_dir && !children_by_slot[slot].empty()) {
-          self(self, child_raw, children_by_slot[slot]);
-        }
-      }
-    };
-    attach(attach, root.get(), root_children);
-
-    backing_file_ = std::move(file);
-    set_root_entry(std::move(root));
-    set_mounted(true);
-    return vfs::VfsStatus::kSuccess;
-  }
-
- private:
-  class File final : public vfs::VfsFile {
-   public:
-    File(std::shared_ptr<vfs::VfsDevice> dev_owner, const VfsFileStfsDevice* dev,
-         std::shared_ptr<vfs::VfsEntry> entry_owner, vfs::VfsEntry* entry,
-         const std::vector<std::uint32_t>* blocks, std::uint64_t size,
-         vfs::VfsFileAccess access) noexcept
-        : VfsFile(entry, std::move(entry_owner), std::move(dev_owner), access),
-          dev_(dev),
-          blocks_(blocks),
-          size_(size) {}
-
-    vfs::VfsStatus ReadSync(std::span<std::byte> buffer, std::uint64_t byte_offset,
-                            std::size_t* out_bytes_read) override {
-      if (out_bytes_read != nullptr) {
-        *out_bytes_read = 0U;
-      }
-      if (!is_open()) {
-        return vfs::VfsStatus::kClosed;
-      }
-      if (!vfs::HasReadAccess(access())) {
-        return vfs::VfsStatus::kAccessDenied;
-      }
-      if (byte_offset >= size_ || buffer.empty() || blocks_ == nullptr) {
-        return vfs::VfsStatus::kSuccess;
-      }
-      const std::uint64_t max_avail = std::min<std::uint64_t>(
-          size_, static_cast<std::uint64_t>(blocks_->size()) * k_vfs_stfs_block_size);
-      if (byte_offset >= max_avail) {
-        return vfs::VfsStatus::kSuccess;
-      }
-      const std::size_t total_to_read =
-          static_cast<std::size_t>(std::min<std::uint64_t>(buffer.size(), max_avail - byte_offset));
-      std::size_t total_read = 0U;
-      while (total_read < total_to_read) {
-        const std::uint64_t cur_pos = byte_offset + total_read;
-        const auto blk_idx = static_cast<std::size_t>(cur_pos / k_vfs_stfs_block_size);
-        const auto in_blk = static_cast<std::uint32_t>(cur_pos % k_vfs_stfs_block_size);
-        if (blk_idx >= blocks_->size()) {
-          break;
-        }
-        const std::size_t step = std::min<std::size_t>(
-            total_to_read - total_read, static_cast<std::size_t>(k_vfs_stfs_block_size - in_blk));
-        std::size_t chunk_read = 0U;
-        const vfs::VfsStatus st = dev_->ReadRawBlockSlice(
-            (*blocks_)[blk_idx], in_blk, buffer.subspan(total_read, step), &chunk_read);
-        if (st != vfs::VfsStatus::kSuccess) {
-          if (out_bytes_read != nullptr) {
-            *out_bytes_read = total_read;
-          }
-          return st;
-        }
-        total_read += chunk_read;
-        if (chunk_read < step) {
-          break;
-        }
-      }
-      if (out_bytes_read != nullptr) {
-        *out_bytes_read = total_read;
-      }
-      return vfs::VfsStatus::kSuccess;
-    }
-
-   private:
-    const VfsFileStfsDevice* dev_ = nullptr;
-    const std::vector<std::uint32_t>* blocks_ = nullptr;
-    std::uint64_t size_ = 0U;
-  };
-
-  class Entry final : public vfs::VfsEntry {
-   public:
-    Entry(VfsFileStfsDevice* dev, vfs::VfsEntry* parent, std::string path, std::uint64_t size,
-          vfs::VfsAttributes attrs, std::vector<std::uint32_t> blocks)
-        : VfsEntry(dev, parent, std::move(path)), blocks_(std::move(blocks)) {
-      set_attributes(attrs);
-      set_size(size);
-      set_allocation_size(static_cast<std::uint64_t>(blocks_.size()) * k_vfs_stfs_block_size);
-    }
-
-    vfs::VfsStatus Open(vfs::VfsFileAccess access,
-                        std::unique_ptr<vfs::VfsFile>* out_file) override {
-      if (out_file != nullptr) {
-        out_file->reset();
-      }
-      if (is_directory()) {
-        return vfs::VfsStatus::kIsADirectory;
-      }
-      if (vfs::HasWriteAccess(access)) {
-        return vfs::VfsStatus::kReadOnly;
-      }
-      const vfs::LockedVfsDevice dev_lock = LockDevice();
-      if (!dev_lock) {
-        return vfs::VfsStatus::kNotMounted;
-      }
-      if (out_file != nullptr) {
-        auto* stfs_dev = static_cast<const VfsFileStfsDevice*>(dev_lock.raw);
-        *out_file = std::make_unique<File>(dev_lock.owner, stfs_dev, shared_self(), this, &blocks_,
-                                           size(), access);
-      }
-      return vfs::VfsStatus::kSuccess;
-    }
-
-    void AttachChild(std::shared_ptr<Entry> child) { (void)AddChild(std::move(child)); }
-
-   private:
-    std::vector<std::uint32_t> blocks_;
-  };
-
-  std::shared_ptr<vfs::VfsEntry> source_entry_;
-  std::unique_ptr<vfs::VfsFile> backing_file_;
-  mutable std::mutex read_mutex_;
-  vfs::StfsMagic magic_ = vfs::StfsMagic::kUnknown;
-  std::uint64_t aligned_header_size_ = 0U;
-  std::uint64_t package_size_ = 0U;
-  std::uint32_t table_size_shift_ = 0U;
-};
-
 }  // namespace
+
+Emulator::ScopedSharedLifecycleLock::ScopedSharedLifecycleLock(const Emulator& emu) {
+  if (emu.lifecycle_owner_thread_.load(std::memory_order_acquire) != std::this_thread::get_id()) {
+    lock_ = std::shared_lock<std::shared_mutex>(emu.lifecycle_mutex_);
+  }
+}
+
+Emulator::ScopedSharedLifecycleLock::~ScopedSharedLifecycleLock() = default;
 
 class Emulator::ExclusiveLifecycleLock {
  public:
@@ -820,19 +239,25 @@ bool Emulator::InitializeLocked(const EmulatorConfig& config) {
   // Register Phase 8 Tier-2 AOT, Persistent Shader Archive, eDRAM/Readback, MetalFX/VRR/EDR,
   // and XAM license CVars so per-TitleID profiles can apply cleanly at launch time.
   cpu::aot::RegisterAotCVars();
+  memory::RegisterMemoryCVars();
   gpu::metal4::RegisterShaderCacheCVars();
   gpu::metal4::RegisterMetalFxCVars();
   gpu::metal4::RegisterEdramModeCVar();
   gpu::metal4::RegisterReadbackModeCVar();
   kernel::xam::RegisterXamLicenseMaskCVar();
+  (void)ApplyHostTierDefaults(base::CVarRegistry::Instance(),
+                              RecommendHostTierDefaults(&base::CVarRegistry::Instance()));
 
   {
     const gpu::metal4::MetalFxCVarSettings fx_cvars = gpu::metal4::GetMetalFxCVarSettings();
+    const auto res_scale =
+        base::CVarRegistry::Instance().Get<std::int64_t>("gpu.resolution_scale").value_or(1);
     std::scoped_lock lock(presentation_mutex_);
     upscaler_mode_ = gpu::metal4::ParseUpscalerMode(fx_cvars.upscaler);
     frame_interpolation_enabled_ = fx_cvars.frame_interpolation;
     hdr_edr_enabled_ = fx_cvars.hdr_edr;
     target_fps_ = (fx_cvars.target_fps <= 0) ? 0U : static_cast<std::uint32_t>(fx_cvars.target_fps);
+    resolution_scale_ = static_cast<std::uint32_t>(std::clamp<std::int64_t>(res_scale, 1, 3));
     hdr_edr_active_ = false;
     layer_attached_ = false;
     max_edr_headroom_ = gpu::metal4::QuerySystemMaxEdrHeadroom();
@@ -840,7 +265,7 @@ bool Emulator::InitializeLocked(const EmulatorConfig& config) {
   }
 
   // 1. Initialize 512 MiB UMA guest memory + 4 GiB VA layout.
-  memory_ = std::make_unique<memory::Memory>();
+  memory_ = std::make_shared<memory::Memory>();
   if (!memory_->Initialize(config_.memory_config)) {
     XELLO_LOG_ERROR(base::LogCategory::kRuntime, "Emulator failed to initialize Memory");
     ShutdownLocked();
@@ -848,10 +273,10 @@ bool Emulator::InitializeLocked(const EmulatorConfig& config) {
   }
 
   // 2. Initialize VirtualFileSystem.
-  vfs_ = std::make_unique<vfs::VirtualFileSystem>();
+  vfs_ = std::make_shared<vfs::VirtualFileSystem>();
 
   // 3. Initialize Tier-1 ARM64 Dynamic JIT backend with active A64ExceptionHandler.
-  a64_backend_ = std::make_unique<cpu::a64::A64Backend>();
+  a64_backend_ = std::make_shared<cpu::a64::A64Backend>();
   cpu::a64::A64BackendConfig a64_cfg{};
   a64_cfg.install_exception_handler = true;
   a64_cfg.run_hir_passes_if_needed = true;
@@ -955,7 +380,7 @@ bool Emulator::InitializeLocked(const EmulatorConfig& config) {
   }
 
   // 5. Initialize KernelState (attaches HleThunkDispatcher + lazy ResolveAndCompileGuestFunction).
-  kernel_state_ = std::make_unique<kernel::KernelState>();
+  kernel_state_ = std::make_shared<kernel::KernelState>();
   kernel::KernelConfig kcfg{};
   kcfg.memory = memory_.get();
   kcfg.vfs = vfs_.get();
@@ -1095,13 +520,13 @@ bool Emulator::ResetForTitleRelaunchLocked(std::vector<std::uint8_t> preserved_l
   telemetry_.Reset();
 
   // Re-initialize guest RAM, Tier-1 JIT, Tier-2 AOT, GPU/Audio on new UMA backing, and KernelState.
-  memory_ = std::make_unique<memory::Memory>();
+  memory_ = std::make_shared<memory::Memory>();
   if (!memory_->Initialize(config_.memory_config)) {
     XELLO_LOG_ERROR(base::LogCategory::kRuntime, "Emulator relaunch failed to re-init Memory");
     return false;
   }
 
-  a64_backend_ = std::make_unique<cpu::a64::A64Backend>();
+  a64_backend_ = std::make_shared<cpu::a64::A64Backend>();
   cpu::a64::A64BackendConfig a64_cfg{};
   a64_cfg.install_exception_handler = true;
   a64_cfg.run_hir_passes_if_needed = true;
@@ -1154,7 +579,7 @@ bool Emulator::ResetForTitleRelaunchLocked(std::vector<std::uint8_t> preserved_l
     return false;
   }
 
-  kernel_state_ = std::make_unique<kernel::KernelState>();
+  kernel_state_ = std::make_shared<kernel::KernelState>();
   kernel::KernelConfig kcfg{};
   kcfg.memory = memory_.get();
   kcfg.vfs = vfs_.get();
@@ -1276,7 +701,8 @@ BootReport Emulator::ContinueTitleRelaunchLoop(BootReport report,
         }
 
         const std::string dev_mount = R"(\Device\ContentLaunch)" + std::to_string(relaunch + 1U);
-        auto stfs_dev = std::make_unique<VfsFileStfsDevice>(dev_mount, std::move(pkg_entry));
+        auto stfs_dev = std::make_unique<vfs::StfsContainerDevice>(
+            dev_mount, vfs::MakeVfsEntryStfsBackingReader(std::move(pkg_entry)));
         const vfs::VfsStatus mount_st = vfs_->MountDevice(std::move(stfs_dev));
         if (mount_st != vfs::VfsStatus::kSuccess) {
           XELLO_LOG_WARN(base::LogCategory::kRuntime,
@@ -1898,6 +1324,51 @@ BootReport Emulator::ExecuteLoadedTitle(kernel::XexModule* primary_module, std::
     }
   }
 
+  if (kernel::HleThunkDispatcher::IsHleTraceEnabled() && memory_ != nullptr &&
+      memory_->IsInitialized()) {
+    const auto threads = kernel_state_->GetAllThreads();
+    XELLO_LOG_INFO(base::LogCategory::kRuntime,
+                   "HLE-STOP snapshot ({}): swaps={} vblanks={} audio_frames={} threads={}",
+                   report.stop_reason, graphics_system_->swap_count(),
+                   graphics_system_->vblank_count(), audio_system_->frames_submitted(),
+                   threads.size());
+    for (const auto& th : threads) {
+      if (!th) {
+        continue;
+      }
+      const cpu::ppc::PPCContext* c = th->context();
+      const std::uint32_t sp = (c != nullptr) ? static_cast<std::uint32_t>(c->r[1]) : 0U;
+      const std::uint32_t lr = (c != nullptr) ? static_cast<std::uint32_t>(c->lr) : 0U;
+      const std::uint32_t ctr = (c != nullptr) ? static_cast<std::uint32_t>(c->ctr) : 0U;
+      std::string bt;
+      std::uint32_t cur_sp = sp;
+      for (int depth = 0; depth < 6 && cur_sp >= 0x1000U && cur_sp <= 0xBFFF0000U; ++depth) {
+        if (!memory_->shadow_page_table().LoadAddress(cur_sp).IsReadable()) {
+          break;
+        }
+        const auto prev_sp = memory_->Read<std::uint32_t>(cur_sp);
+        if (prev_sp <= cur_sp || prev_sp > cur_sp + 0x40000U ||
+            !memory_->shadow_page_table().LoadAddress(prev_sp - 8U).IsReadable()) {
+          break;
+        }
+        auto saved_lr = memory_->Read<std::uint32_t>(prev_sp - 4U);
+        if (saved_lr < 0x80000000U || saved_lr >= 0xA0000000U) {
+          saved_lr = memory_->Read<std::uint32_t>(prev_sp - 8U);
+        }
+        char buf[24];
+        std::snprintf(buf, sizeof(buf), "%s0x%08X", bt.empty() ? "" : "<-", saved_lr);
+        bt.append(buf);
+        cur_sp = prev_sp;
+      }
+      XELLO_LOG_INFO(base::LogCategory::kRuntime,
+                     "HLE-THREAD tid={} entry=0x{:08X} term={} lr=0x{:08X} ctr=0x{:08X} "
+                     "sp=0x{:08X} r3=0x{:08X} r4=0x{:08X} bt=[{}]",
+                     th->thread_id(), th->start_address(), th->is_terminated(), lr, ctr, sp,
+                     (c != nullptr) ? static_cast<std::uint32_t>(c->r[3]) : 0U,
+                     (c != nullptr) ? static_cast<std::uint32_t>(c->r[4]) : 0U, bt);
+    }
+  }
+
   // 5. Deterministically stop & join all guest threads in a loop until GetAllThreads() is empty
   //    before snapshotting final telemetry.
   const std::uint32_t final_exit_code = kernel_state_->IsTitleTerminationRequested()
@@ -1987,6 +1458,54 @@ BootReport Emulator::ExecuteLoadedTitle(kernel::XexModule* primary_module, std::
   return report;
 }
 
+Emulator::SubsystemSnapshot Emulator::AcquireSubsystemSnapshot() const noexcept {
+  SharedLifecycleLock lifecycle_lock(*this);
+  return SubsystemSnapshot{
+      .memory = memory_,
+      .vfs = vfs_,
+      .a64_backend = a64_backend_,
+      .graphics_system = graphics_system_,
+      .audio_system = audio_system_,
+      .input_system = input_system_,
+      .kernel_state = kernel_state_,
+  };
+}
+
+std::shared_ptr<xello::memory::Memory> Emulator::memory_shared() const noexcept {
+  SharedLifecycleLock lifecycle_lock(*this);
+  return memory_;
+}
+
+std::shared_ptr<xello::vfs::VirtualFileSystem> Emulator::vfs_shared() const noexcept {
+  SharedLifecycleLock lifecycle_lock(*this);
+  return vfs_;
+}
+
+std::shared_ptr<xello::cpu::a64::A64Backend> Emulator::a64_backend_shared() const noexcept {
+  SharedLifecycleLock lifecycle_lock(*this);
+  return a64_backend_;
+}
+
+std::shared_ptr<xello::kernel::KernelState> Emulator::kernel_state_shared() const noexcept {
+  SharedLifecycleLock lifecycle_lock(*this);
+  return kernel_state_;
+}
+
+std::shared_ptr<xello::gpu::IGraphicsSystem> Emulator::graphics_system_shared() const noexcept {
+  SharedLifecycleLock lifecycle_lock(*this);
+  return graphics_system_;
+}
+
+std::shared_ptr<xello::apu::IAudioSystem> Emulator::audio_system_shared() const noexcept {
+  SharedLifecycleLock lifecycle_lock(*this);
+  return audio_system_;
+}
+
+std::shared_ptr<xello::hid::IInputSystem> Emulator::input_system_shared() const noexcept {
+  SharedLifecycleLock lifecycle_lock(*this);
+  return input_system_;
+}
+
 xello::memory::Memory* Emulator::memory() const noexcept {
   SharedLifecycleLock lifecycle_lock(*this);
   return memory_.get();
@@ -2045,6 +1564,8 @@ void Emulator::SyncRuntimeCVarsToSubsystems(bool sync_explicit_readback) {
   const bool hdr_edr = fx_cvars.hdr_edr;
   const std::uint32_t target_fps =
       (fx_cvars.target_fps <= 0) ? 0U : static_cast<std::uint32_t>(fx_cvars.target_fps);
+  const std::uint32_t res_scale = static_cast<std::uint32_t>(
+      std::clamp<std::int64_t>(cvars.Get<std::int64_t>("gpu.resolution_scale").value_or(1), 1, 3));
 
   void* attached_layer = nullptr;
   {
@@ -2053,7 +1574,12 @@ void Emulator::SyncRuntimeCVarsToSubsystems(bool sync_explicit_readback) {
     frame_interpolation_enabled_ = frame_interp;
     hdr_edr_enabled_ = hdr_edr;
     target_fps_ = target_fps;
+    resolution_scale_ = res_scale;
     attached_layer = attached_metal_layer_;
+  }
+
+  if (graphics_system_ != nullptr) {
+    graphics_system_->SetResolutionScale(res_scale);
   }
 
   if (auto* metal4 = dynamic_cast<gpu::metal4::Metal4GraphicsSystem*>(graphics_system_.get());
@@ -2196,6 +1722,27 @@ std::uint32_t Emulator::GetTargetFps() const noexcept {
   }
   std::scoped_lock lock(presentation_mutex_);
   return target_fps_;
+}
+
+void Emulator::SetResolutionScale(std::uint32_t scale) {
+  const std::uint32_t clamped = std::clamp<std::uint32_t>(scale, 1U, 3U);
+  SharedLifecycleLock lifecycle_lock(*this);
+  {
+    std::scoped_lock lock(presentation_mutex_);
+    resolution_scale_ = clamped;
+  }
+  if (graphics_system_ != nullptr) {
+    graphics_system_->SetResolutionScale(clamped);
+  }
+}
+
+std::uint32_t Emulator::GetResolutionScale() const noexcept {
+  SharedLifecycleLock lifecycle_lock(*this);
+  if (graphics_system_ != nullptr) {
+    return graphics_system_->GetResolutionScale();
+  }
+  std::scoped_lock lock(presentation_mutex_);
+  return resolution_scale_;
 }
 
 bool Emulator::AttachPresentationLayer(void* ca_metal_layer) {

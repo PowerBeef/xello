@@ -829,9 +829,14 @@ TEST_CASE("A64Emitter P0-11: constinit dispatch table, huge immediates, and huge
     CHECK(table[i].emit_fn != nullptr);
   }
   CHECK(A64Emitter::OpcodeNeedsHelperSave(Opcode::kCall));
-  CHECK(A64Emitter::OpcodeNeedsHelperSave(Opcode::kVecPack));
-  CHECK(A64Emitter::OpcodeNeedsHelperSave(Opcode::kVecUnpack));
-  CHECK(A64Emitter::OpcodeNeedsHelperSave(Opcode::kLoad));
+  CHECK(A64Emitter::OpcodeNeedsHelperSave(Opcode::kVecLog2));
+  CHECK(!A64Emitter::OpcodeNeedsHelperSave(Opcode::kVecPack));
+  CHECK(!A64Emitter::OpcodeNeedsHelperSave(Opcode::kVecUnpack));
+  CHECK(!A64Emitter::OpcodeNeedsHelperSave(Opcode::kVecShiftLeft));
+  CHECK(!A64Emitter::OpcodeNeedsHelperSave(Opcode::kVecShiftRight));
+  CHECK(!A64Emitter::OpcodeNeedsHelperSave(Opcode::kLoad));
+  CHECK(!A64Emitter::OpcodeNeedsHelperSave(Opcode::kStore));
+  CHECK(!A64Emitter::OpcodeNeedsHelperSave(Opcode::kLoadClock));
   CHECK(!A64Emitter::OpcodeNeedsHelperSave(Opcode::kAdd));
   CHECK(!A64Emitter::OpcodeNeedsHelperSave(Opcode::kBranch));
 

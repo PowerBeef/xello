@@ -1,0 +1,107 @@
+# Copyright (c) 2026 Xello Contributors
+# SPDX-License-Identifier: BSD-3-Clause
+# Clean-room hardware-derived micro-test ROM & deterministic golden manifest.
+# Zero proprietary code, firmware, keys, or retail assets; zero GPL/libxenon code.
+
+suite_id = "hw_xenos_alu_cube_kill"
+subsystem = "gpu-ucode (R500 ALU + Cube + Kill)"
+description = "Raw Xenos R500 UCODE->SSA->MSL 4.1 verification of additive swizzles, CF w1[11] AddressingMode, addsc/subsc/mulsc, 6-face cube round-trip, and kill_* eM0..eM3 suppression"
+output_word_count = 12
+expected_crc32 = "0x9DEF2DFF"
+
+cf_addr_vs_words = [
+  "0xF9556009", "0x200F1201", "0x10000000", "0x00004007", "0x6011B000", "0x12000000",
+  "0x00006017", "0x201D1200", "0x12000000", "0x00002008", "0x201FB000", "0x12000000",
+  "0x00002021", "0x000B1200", "0xB0000000", "0x00004023", "0x10271200", "0x10000000",
+  "0x00002028", "0x00005600", "0xC2000000", "0x0000202A", "0x00001200", "0xC4000000",
+  "0x0000202C", "0x00002200", "0x00000000", "0x3DF85000", "0x00393055", "0x00000008",
+  "0x05F82000", "0x40060688", "0x00000308", "0x05F80000", "0x401A1217", "0x00000408",
+  "0x05F83000", "0x400620CA", "0x00000608", "0x05F81000", "0x40062E0A", "0x00000708",
+  "0xC8030004", "0x00B0B000", "0x20000000", "0xC8010000", "0x006C6C00", "0x21030400",
+  "0x740C0004", "0x00DBAC6C", "0x2000FF80", "0xC8030006", "0x00C5C600", "0xA001FC00",
+  "0xC8060001", "0x00BCBC16", "0xAB03FE03", "0xC8010000", "0x00C6B1B1", "0x8B01FDFC",
+  "0xAC140306", "0x006C0000", "0xC80000FC", "0xA81E0103", "0x00A6CB42", "0x8106FFFC",
+  "0xA8810100", "0x00B16C43", "0x8003FDFC", "0xC42C0300", "0x005BAC6C", "0xA1010100",
+  "0xC0430301", "0x001AB16C", "0xE1030100", "0xC8070001", "0x006DC000", "0xE1010300",
+  "0xC8030003", "0x006CC500", "0xE1010300", "0xC8010001", "0x026CC600", "0xE0030100",
+  "0xC8020001", "0x00B1B100", "0xE0030100", "0xC8030001", "0x00B0C700", "0xE0010500",
+  "0xC8030001", "0x00B0B0C7", "0xEB010404", "0xC80C0000", "0x00DB1B00", "0xA100FD00",
+  "0xC8030001", "0x00B0C7C7", "0xEB040504", "0xA8100000", "0x000000C1", "0xC20000FD",
+  "0xC8070002", "0x006CC000", "0xE1000200", "0xC8020000", "0x00D0A700", "0xAF051700",
+  "0xB8100000", "0x01000041", "0xC2000002", "0xAA100000", "0x00000080", "0xC2000002",
+  "0xC8080002", "0x006C1B00", "0xE1000200", "0x70080001", "0x006CC66C", "0x8680FE04",
+  "0xC8010000", "0x181B1B00", "0x65FE0200", "0xC8080001", "0x186C6CB1", "0x8C00FFFF",
+  "0x14400100", "0x000000B1", "0xE2000005", "0xC80F803E", "0x00000000", "0xE2010100",
+  "0xC803C001", "0x001A1A00", "0xE2000000", "0xC80F8000", "0x00222200", "0xE2020200",
+  "0x00000000", "0x00000000", "0x00000000",
+]
+
+alu_cube_kill_ps_words = [
+  "0x00044003", "0x00001000", "0xC6000000", "0x00006007", "0x00001000", "0xC4000000",
+  "0x0000100D", "0x00002000", "0x00000000", "0xB0870404", "0x20A6CDC1", "0xF20000FE",
+  "0x90005081", "0x1F1FF688", "0x0000C000", "0xB82D0606", "0x20000041", "0xC00504FF",
+  "0xAC4B0686", "0x60000004", "0x8106050A", "0xC80F8020", "0x206C0000", "0x8B000200",
+  "0xC80F8021", "0x20000000", "0xE2060600", "0xC80F8022", "0x20000000", "0xE2050500",
+  "0xC80F8023", "0x20000000", "0xE2040400", "0xC80F8024", "0x20000000", "0xE2000000",
+  "0xC8000000", "0x20000000", "0x79010000", "0xC80F8000", "0x20000000", "0xE2060600",
+]
+
+[[checks]]
+word_index = 0
+name = "alu_additive_swizzle_xyzw_xxxx_zyxw_wwww"
+expected = "0x006C221B"
+
+[[checks]]
+word_index = 1
+name = "cf_w1_bit11_addressing_mode_and_structured_vs"
+expected = "0x00000101"
+
+[[checks]]
+word_index = 2
+name = "alu_scalar_const_addsc0_subsc0_mulsc1"
+expected = "0x00000007"
+
+[[checks]]
+word_index = 3
+name = "ps_cube_and_killed_memexport_em0_em3_guard"
+expected = "0x00000F03"
+
+[[checks]]
+word_index = 4
+name = "cube_six_face_ids_packed"
+expected = "0x00543210"
+
+[[checks]]
+word_index = 5
+name = "cube_six_face_uv_to_dir_roundtrip_mask"
+expected = "0x0000003F"
+
+[[checks]]
+word_index = 6
+name = "cube_face0_pos_x_dir_crc32"
+expected = "0x37C9AFF4"
+
+[[checks]]
+word_index = 7
+name = "cube_face1_neg_x_dir_crc32"
+expected = "0xE96CF3F5"
+
+[[checks]]
+word_index = 8
+name = "cube_face2_pos_y_dir_crc32"
+expected = "0xD50BE610"
+
+[[checks]]
+word_index = 9
+name = "cube_face3_neg_y_dir_crc32"
+expected = "0x0BAEBA11"
+
+[[checks]]
+word_index = 10
+name = "cube_face4_pos_z_dir_crc32"
+expected = "0xB7872196"
+
+[[checks]]
+word_index = 11
+name = "cube_face5_neg_z_dir_crc32"
+expected = "0x69227D97"

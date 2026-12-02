@@ -2715,7 +2715,8 @@ TEST_CASE("P0-10 xam.license_mask CVar, offline Live XUID, atomic content flush,
   // Restore xam.license_mask CVar cleanly even if assertions fail.
   struct LicenseMaskGuard {
     ~LicenseMaskGuard() {
-      (void)xello::base::CVarRegistry::Instance().SetFromString("xam.license_mask", "-1");
+      (void)xello::base::CVarRegistry::Instance().Set("xam.license_mask", std::int64_t{-1},
+                                                      xello::base::CVarSource::kDefault);
     }
   } license_guard;
 
@@ -3146,4 +3147,257 @@ TEST_CASE(
   ctx = h.MakeContext();
   ctx.r[3] = 1U;
   CHECK(h.CallByOrdinal("xam.xex", 202U, ctx) == 0ULL);
+}
+
+TEST_CASE(
+    "P2-4: Deferred XN_SYS_UI(1)->(0), async XOVERLAPPED + tagged hEvent, and content thumbnails",
+    "[kernel][xam][p2-4]") {
+  TempDirGuard tmp("xello_p24_content");
+  XamConfig xam_cfg{};
+  xam_cfg.content_root = tmp.path() / "content";
+  xam_cfg.profile_root = tmp.path() / "profiles";
+
+  XamTestHarness h;
+  h.Init(xam_cfg);
+  GetXamState(h.ks).set_force_async_ui_completion(true);
+
+  // Create notification listener covering SYSTEM notifications.
+  auto lctx = h.MakeContext();
+  lctx.r[3] = 0xFFFFFFFFFFFFFFFFULL;
+  const auto listener_h =
+      static_cast<std::uint32_t>(h.CallByName("xam.xex", "XamNotifyCreateListener", lctx));
+  REQUIRE(listener_h != 0U);
+
+  auto ev = MakeObject<XEvent>(&h.ks);
+  REQUIRE(ev->Initialize(EventType::kNotificationEvent, /*initial_state=*/true));
+  std::uint32_t ev_handle = x_invalid_handle_value;
+  REQUIRE(h.ks.object_table().AddHandle(ev, &ev_handle) == x_status_success);
+
+  const std::uint32_t ov_va = h.scratch_base + 0x100U;
+  const std::uint32_t dev_out_va = h.scratch_base + 0x140U;
+  const std::uint32_t nid_va = h.scratch_base + 0x144U;
+  const std::uint32_t nparam_va = h.scratch_base + 0x148U;
+  const std::uint32_t out_len_va = h.scratch_base + 0x14CU;
+
+  // 1. Async XamShowDeviceSelectorUI with low-bit-tagged hEvent (ev_handle | 1U):
+  //    Must reset event, mark XOVERLAPPED pending, emit ONLY XN_SYS_UI(1) on frame N, and complete
+  //    after ~2 VBlanks with XN_SYS_STORAGEDEVICESCHANGED -> XN_SYS_UI(0) + signaled hEvent!
+  GuestXamOverlapped ov_init{};
+  ov_init.event = ev_handle | 1U;
+  h.memory.CopyToGuest(ov_va, &ov_init, sizeof(ov_init));
+  h.memory.Write<std::uint32_t>(dev_out_va, 0U);
+
+  auto dctx = h.MakeContext();
+  dctx.r[3] = 0U;
+  dctx.r[4] = content_type_saved_game;
+  dctx.r[5] = 0U;
+  dctx.r[6] = 4096ULL;
+  dctx.r[7] = dev_out_va;
+  dctx.r[8] = ov_va;
+  CHECK(h.CallByName("xam.xex", "XamShowDeviceSelectorUI", dctx) == x_error_io_pending);
+
+  // Immediately after return: XOVERLAPPED is pending, event was reset, and ONLY XN_SYS_UI(1) is
+  // queued (XN_SYS_UI(0) is NOT queued in the same frame!).
+  CHECK_FALSE(ev->IsSignaled());
+  auto poll_ov = h.MakeContext();
+  poll_ov.r[3] = ov_va;
+  poll_ov.r[4] = out_len_va;
+  poll_ov.r[5] = 0U;
+  CHECK(h.CallByName("xam.xex", "XamGetOverlappedResult", poll_ov) == x_error_io_incomplete);
+
+  const auto dequeue_notify = [&]() -> std::uint64_t {
+    auto nctx = h.MakeContext();
+    nctx.r[3] = listener_h;
+    nctx.r[4] = 0U;
+    nctx.r[5] = nid_va;
+    nctx.r[6] = nparam_va;
+    return h.CallByName("xam.xex", "XNotifyGetNext", nctx);
+  };
+
+  REQUIRE(dequeue_notify() == 1ULL);
+  CHECK(h.memory.Read<std::uint32_t>(nid_va) == x_notify_sys_ui);
+  CHECK(h.memory.Read<std::uint32_t>(nparam_va) == 1U);
+  CHECK(dequeue_notify() == 0ULL);
+
+  // Blocking XamGetOverlappedResult(wait=TRUE) waits on tagged hEvent until ~2-VBlank completion.
+  const auto wait_overlapped = [&]() -> std::uint64_t {
+    auto wait_ov = h.MakeContext();
+    wait_ov.r[3] = ov_va;
+    wait_ov.r[4] = out_len_va;
+    wait_ov.r[5] = 1U;
+    return h.CallByName("xam.xex", "XGetOverlappedResult", wait_ov);
+  };
+  CHECK(wait_overlapped() == x_error_success);
+  CHECK(ev->IsSignaled());
+  CHECK(h.memory.Read<std::uint32_t>(dev_out_va) == storage_device_id_hdd);
+
+  // Subsequent frame pump observes XN_SYS_STORAGEDEVICESCHANGED BEFORE XN_SYS_UI(0).
+  REQUIRE(dequeue_notify() == 1ULL);
+  CHECK(h.memory.Read<std::uint32_t>(nid_va) == x_notify_sys_storage_devices_changed);
+
+  REQUIRE(dequeue_notify() == 1ULL);
+  CHECK(h.memory.Read<std::uint32_t>(nid_va) == x_notify_sys_ui);
+  CHECK(h.memory.Read<std::uint32_t>(nparam_va) == 0U);
+
+  // 2. Synchronous XamShowSigninUI + XamShowSigninUIEx (0x02BD) + XamShowGamerCardUI (0x02C8):
+  //    First pump sees XN_SYS_UI(1); deferred timer posts XN_SYS_SIGNINCHANGED once + XN_SYS_UI(0).
+  auto sctx = h.MakeContext();
+  sctx.r[3] = 1U;
+  sctx.r[4] = 0U;
+  CHECK(h.CallByName("xam.xex", "XamShowSigninUI", sctx) == x_error_success);
+
+  REQUIRE(dequeue_notify() == 1ULL);
+  CHECK(h.memory.Read<std::uint32_t>(nid_va) == x_notify_sys_ui);
+  CHECK(h.memory.Read<std::uint32_t>(nparam_va) == 1U);
+  CHECK(dequeue_notify() == 0ULL);
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(45));
+  REQUIRE(dequeue_notify() == 1ULL);
+  CHECK(h.memory.Read<std::uint32_t>(nid_va) == x_notify_sys_signin_changed);
+  REQUIRE(dequeue_notify() == 1ULL);
+  CHECK(h.memory.Read<std::uint32_t>(nid_va) == x_notify_sys_ui);
+  CHECK(h.memory.Read<std::uint32_t>(nparam_va) == 0U);
+
+  // Second XamShowSigninUIEx with unchanged signed-in mask does NOT spam XN_SYS_SIGNINCHANGED!
+  const std::uint32_t panes_out_va = h.scratch_base + 0x160U;
+  h.memory.CopyToGuest(ov_va, &ov_init, sizeof(ov_init));
+  auto sxctx = h.MakeContext();
+  sxctx.r[3] = 1U;
+  sxctx.r[4] = 0U;
+  sxctx.r[5] = 0U;
+  sxctx.r[6] = panes_out_va;
+  sxctx.r[7] = 0U;
+  sxctx.r[8] = ov_va;
+  CHECK(h.CallByOrdinal("xam.xex", 0x02BDU, sxctx) == x_error_io_pending);
+  REQUIRE(dequeue_notify() == 1ULL);
+  CHECK(h.memory.Read<std::uint32_t>(nid_va) == x_notify_sys_ui);
+  CHECK(h.memory.Read<std::uint32_t>(nparam_va) == 1U);
+
+  CHECK(wait_overlapped() == x_error_success);
+  CHECK(h.memory.Read<std::uint32_t>(panes_out_va) == 1U);
+  REQUIRE(dequeue_notify() == 1ULL);
+  CHECK(h.memory.Read<std::uint32_t>(nid_va) == x_notify_sys_ui);
+  CHECK(h.memory.Read<std::uint32_t>(nparam_va) == 0U);
+
+  // XamShowGamerCardUI (0x02C8) & XMsgCancelIORequest on in-flight MessageBoxUI.
+  auto gc_ctx = h.MakeContext();
+  gc_ctx.r[3] = 0U;
+  gc_ctx.r[4] = default_offline_xuid_base;
+  CHECK(h.CallByOrdinal("xam.xex", 0x02C8U, gc_ctx) == x_error_success);
+  std::this_thread::sleep_for(std::chrono::milliseconds(40));
+  while (dequeue_notify() == 1ULL) {
+  }
+
+  h.memory.CopyToGuest(ov_va, &ov_init, sizeof(ov_init));
+  auto mb_ctx = h.MakeContext();
+  h.WriteStackArg32(mb_ctx, 8U, ov_va);
+  CHECK(h.CallByName("xam.xex", "XamShowMessageBoxUI", mb_ctx) == x_error_io_pending);
+  auto cancel_ctx = h.MakeContext();
+  cancel_ctx.r[3] = ov_va;
+  cancel_ctx.r[4] = 1U;
+  CHECK(h.CallByName("xam.xex", "XMsgCancelIORequest", cancel_ctx) == x_error_success);
+  poll_ov = h.MakeContext();
+  poll_ov.r[3] = ov_va;
+  poll_ov.r[4] = 0U;
+  poll_ov.r[5] = 0U;
+  CHECK(h.CallByName("xam.xex", "XamGetOverlappedResult", poll_ov) == x_error_cancelled);
+
+  // 3. XamContentCreateEx disposition in overlapped result + SetThumbnail/GetThumbnail (0x0260/261)
+  //    + XamInputGetCapabilities non-gamepad peripheral probe.
+  const std::uint32_t root_va = h.scratch_base + 0x200U;
+  const std::uint32_t cdata_va = h.scratch_base + 0x240U;
+  const std::uint32_t thumb_in_va = h.scratch_base + 0x400U;
+  const std::uint32_t thumb_out_va = h.scratch_base + 0x500U;
+  const std::uint32_t thumb_sz_va = h.scratch_base + 0x600U;
+
+  (void)WriteGuestString(h.memory, root_va, "p24save", 32U);
+  GuestXContentData cdata{};
+  cdata.device_id = storage_device_id_hdd;
+  cdata.content_type = content_type_saved_game;
+  std::memcpy(cdata.file_name, "p24_slot0", 9U);
+  h.memory.CopyToGuest(cdata_va, &cdata, sizeof(cdata));
+
+  h.memory.CopyToGuest(ov_va, &ov_init, sizeof(ov_init));
+  auto cctx = h.MakeContext();
+  cctx.r[3] = 0U;
+  cctx.r[4] = root_va;
+  cctx.r[5] = cdata_va;
+  cctx.r[6] = content_flag_create_always;
+  cctx.r[7] = 0U;  // pdwDisposition = NULL -> read via XGetOverlappedResult!
+  cctx.r[8] = 0U;
+  cctx.r[9] = 0U;
+  cctx.r[10] = 0U;
+  h.WriteStackArg32(cctx, 8U, ov_va);
+  CHECK(h.CallByName("xam.xex", "XamContentCreateEx", cctx) == x_error_io_pending);
+  CHECK(wait_overlapped() == x_error_success);
+  CHECK(h.memory.Read<std::uint32_t>(out_len_va) == content_disposition_new);
+
+  const std::array<std::uint8_t, 8> thumb_png = {0x89U, 'P', 'N', 'G', 0x0DU, 0x0AU, 0x1AU, 0x0AU};
+  h.memory.CopyToGuest(thumb_in_va, thumb_png.data(), thumb_png.size());
+  h.memory.CopyToGuest(ov_va, &ov_init, sizeof(ov_init));
+  auto st_ctx = h.MakeContext();
+  st_ctx.r[3] = 0U;
+  st_ctx.r[4] = cdata_va;
+  st_ctx.r[5] = thumb_in_va;
+  st_ctx.r[6] = static_cast<std::uint32_t>(thumb_png.size());
+  st_ctx.r[7] = ov_va;
+  CHECK(h.CallByOrdinal("xam.xex", 0x0260U, st_ctx) == x_error_io_pending);
+  CHECK(wait_overlapped() == x_error_success);
+  CHECK(h.memory.Read<std::uint32_t>(out_len_va) == thumb_png.size());
+
+  // Size probe (pbThumbnail = NULL), then insufficient buffer, then full readback!
+  h.memory.Write<std::uint32_t>(thumb_sz_va, 0U);
+  auto gt_ctx = h.MakeContext();
+  gt_ctx.r[3] = 0U;
+  gt_ctx.r[4] = cdata_va;
+  gt_ctx.r[5] = 0U;
+  gt_ctx.r[6] = thumb_sz_va;
+  gt_ctx.r[7] = 0U;
+  CHECK(h.CallByOrdinal("xam.xex", 0x0261U, gt_ctx) == x_error_success);
+  CHECK(h.memory.Read<std::uint32_t>(thumb_sz_va) == thumb_png.size());
+
+  h.memory.Write<std::uint32_t>(thumb_sz_va, 4U);
+  gt_ctx = h.MakeContext();
+  gt_ctx.r[3] = 0U;
+  gt_ctx.r[4] = cdata_va;
+  gt_ctx.r[5] = thumb_out_va;
+  gt_ctx.r[6] = thumb_sz_va;
+  gt_ctx.r[7] = 0U;
+  CHECK(h.CallByOrdinal("xam.xex", 0x0261U, gt_ctx) == x_error_insufficient_buffer);
+  CHECK(h.memory.Read<std::uint32_t>(thumb_sz_va) == thumb_png.size());
+
+  h.memory.CopyToGuest(ov_va, &ov_init, sizeof(ov_init));
+  gt_ctx = h.MakeContext();
+  gt_ctx.r[3] = 0U;
+  gt_ctx.r[4] = cdata_va;
+  gt_ctx.r[5] = thumb_out_va;
+  gt_ctx.r[6] = thumb_sz_va;
+  gt_ctx.r[7] = ov_va;
+  CHECK(h.CallByOrdinal("xam.xex", 0x0261U, gt_ctx) == x_error_io_pending);
+  CHECK(wait_overlapped() == x_error_success);
+  std::array<std::uint8_t, 8> read_thumb{};
+  h.memory.CopyFromGuest(read_thumb.data(), thumb_out_va, read_thumb.size());
+  CHECK(read_thumb == thumb_png);
+
+  auto close_ctx = h.MakeContext();
+  close_ctx.r[3] = root_va;
+  close_ctx.r[4] = 0U;
+  CHECK(h.CallByName("xam.xex", "XamContentClose", close_ctx) == x_error_success);
+
+  // XamInputGetCapabilities: keyboard flag (0x02) -> device_not_connected; ANY_USER (0x01000000) ->
+  // success!
+  auto ic_ctx = h.MakeContext();
+  ic_ctx.r[3] = 0U;
+  ic_ctx.r[4] = 0x02U;  // XINPUT_FLAG_KEYBOARD
+  ic_ctx.r[5] = h.scratch_base + 0x700U;
+  CHECK(h.CallByName("xam.xex", "XamInputGetCapabilities", ic_ctx) == x_error_device_not_connected);
+
+  ic_ctx = h.MakeContext();
+  ic_ctx.r[3] = 3U;           // disconnected slot, overridden by XINPUT_FLAG_ANY_USER!
+  ic_ctx.r[4] = 0x01000000U;  // XINPUT_FLAG_ANY_USER
+  ic_ctx.r[5] = h.scratch_base + 0x700U;
+  CHECK(h.CallByName("xam.xex", "XamInputGetCapabilities", ic_ctx) == x_error_success);
+
+  CHECK(h.ks.object_table().RemoveHandle(ev_handle) == x_status_success);
+  CHECK(h.ks.object_table().RemoveHandle(listener_h) == x_status_success);
 }

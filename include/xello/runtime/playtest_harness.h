@@ -144,6 +144,8 @@ struct PlaytestScript {
   [[nodiscard]] static PlaytestScriptLoadResult LoadFromString(std::string_view toml_text);
   [[nodiscard]] static PlaytestScriptLoadResult LoadFromFile(const std::filesystem::path& path);
   [[nodiscard]] static PlaytestScript CreateDefaultMenuProbe();
+  [[nodiscard]] static PlaytestScript CreateSwapCheckpointProbe(
+      std::span<const std::uint32_t> cumulative_swap_checkpoints);
 };
 
 // ============================================================================
@@ -534,6 +536,64 @@ class PlaytestHarness {
   [[nodiscard]] static std::string SerializeReportJson(const PlaytestReport& report);
   [[nodiscard]] static bool WriteReportJson(const PlaytestReport& report,
                                             const std::filesystem::path& path);
+};
+
+// ============================================================================
+// P2-1: 7-Suite Clean-Room Hardware Micro-Test ROM & Golden Verifier
+// ============================================================================
+
+struct HwGoldenCaseCheck {
+  std::string name;
+  std::uint32_t word_index = 0U;
+  std::uint32_t expected_u32 = 0U;
+  std::uint32_t actual_u32 = 0U;
+  bool passed = false;
+};
+
+struct HwGoldenSuiteResult {
+  std::string suite_id;
+  std::string manifest_path;
+  std::string subsystem;
+  std::string description;
+  bool ok = false;
+  bool passed = false;
+  bool live_gpu_parity_checked = false;
+  bool live_gpu_parity_passed = true;
+  std::uint32_t output_word_count = 0U;
+  std::uint32_t expected_crc32 = 0U;
+  std::uint32_t computed_crc32 = 0U;
+  std::size_t checks_total = 0U;
+  std::size_t checks_passed = 0U;
+  double elapsed_ms = 0.0;
+  std::string error_message;
+  std::vector<HwGoldenCaseCheck> failed_checks;
+};
+
+struct HwGoldenVerifyOptions {
+  std::filesystem::path fixtures_dir = std::filesystem::path("tests") / "hw_fixtures";
+  std::string suite_filter;  // Empty or "all" => run all 7 canonical suites
+  bool try_live_metal4 = false;
+  bool require_live_metal4 = false;
+};
+
+struct HwGoldenVerifySummary {
+  bool ok = false;
+  bool passed = false;
+  std::string fixtures_dir;
+  std::size_t suites_requested = 0U;
+  std::size_t suites_passed = 0U;
+  std::size_t suites_failed = 0U;
+  double total_elapsed_ms = 0.0;
+  std::vector<HwGoldenSuiteResult> suites;
+  std::string error_message;
+};
+
+class HwGoldenVerifier {
+ public:
+  [[nodiscard]] static std::span<const std::string_view> CanonicalSuiteIds() noexcept;
+  [[nodiscard]] static HwGoldenVerifySummary Verify(const HwGoldenVerifyOptions& options = {});
+  [[nodiscard]] static std::string FormatTableReport(const HwGoldenVerifySummary& summary);
+  [[nodiscard]] static std::string SerializeJsonReport(const HwGoldenVerifySummary& summary);
 };
 
 }  // namespace xello::runtime

@@ -1279,12 +1279,9 @@ bool A64Emitter::EmitAluInstr(const hir::HIRInstr* instr) {
           if (dst->type == hir::TypeName::kInt8 || dst->type == hir::TypeName::kInt16) {
             ZeroExtendSmallIntTo32(cg, dst->type, cg.w16, s);
             s = cg.w16;
-          } else {
-            cg.mov(cg.w16, s);  // Zero-extend to 64 bits in x16!
-            s = cg.w16;
           }
           const WReg d = DestGpr32(dst, cg.w16);
-          cg.fmov(tv.D(), XRegFor(s.getIdx()));
+          cg.fmov(tv.S(), s);
           cg.cnt(tv.V().b8, tv.V().b8);
           cg.addv(BReg(tv.Idx()), tv.V().b8);
           cg.umov(d, tv.V().b[0]);

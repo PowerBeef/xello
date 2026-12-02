@@ -14,6 +14,8 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
+#include <functional>
 #include <span>
 #include <unordered_map>
 #include <unordered_set>
@@ -69,6 +71,7 @@ struct A64RuntimeEnv {
   void (*trap_dispatch_fn)(void* backend, ppc::PPCContext* ctx,
                            std::uint32_t trap_code) noexcept = nullptr;
   bool use_hardware_trap_instruction = false;
+  bool fastmem_mmio_enabled = false;
 };
 
 struct A64EmitOutput {
@@ -113,8 +116,9 @@ class A64Emitter {
   A64Emitter(const A64Emitter&) = delete;
   A64Emitter& operator=(const A64Emitter&) = delete;
 
-  void SetRuntimeEnv(const A64RuntimeEnv& env) noexcept { env_ = env; }
+  void SetRuntimeEnv(const A64RuntimeEnv& env) noexcept;
   [[nodiscard]] const A64RuntimeEnv& RuntimeEnv() const noexcept { return env_; }
+  [[nodiscard]] bool CanUseFastmemMmio() const noexcept;
   [[nodiscard]] const A64CpuFeatures& Features() const noexcept { return features_; }
 
   // Thunk generators (each emits into scratch buffer and commits into code_cache).
@@ -169,6 +173,7 @@ class A64Emitter {
   void EmitMsrFpsr(const Xbyak_aarch64::XReg& rt);
   void EmitMrsFpcr(const Xbyak_aarch64::XReg& rt);
   void EmitMsrFpcr(const Xbyak_aarch64::XReg& rt);
+  void EmitMrsCntvct(const Xbyak_aarch64::XReg& rt);
 
   // ---- Deterministic compile-time HIR opcode dispatch table (zero SIOF) ----
   using OpcodeEmitFn = bool (A64Emitter::*)(const hir::HIRInstr*);
@@ -260,6 +265,8 @@ class A64Emitter {
   // ---- Stack & operand materialization helpers used by a64_seq_*.cc ----
   void EmitLoadStack64(const Xbyak_aarch64::XReg& dst, std::int32_t sp_offset);
   void EmitStoreStack64(const Xbyak_aarch64::XReg& src, std::int32_t sp_offset);
+  void EmitLoadStack64(const Xbyak_aarch64::DReg& dst, std::int32_t sp_offset);
+  void EmitStoreStack64(const Xbyak_aarch64::DReg& src, std::int32_t sp_offset);
   void EmitLoadStack128(const Xbyak_aarch64::QReg& dst, std::int32_t sp_offset);
   void EmitStoreStack128(const Xbyak_aarch64::QReg& src, std::int32_t sp_offset);
   void EmitLoadImm64(const Xbyak_aarch64::XReg& dst, std::uint64_t imm);
@@ -342,15 +349,32 @@ class A64Emitter {
     std::int32_t save_off1_ = -1;
   };
 
-  // Live-register save/restore across guest calls and C++ runtime helpers.
+  // Live-register save/restore across guest calls and C++ runtime helpers (CPU-OPT-8).
+  // Separates 64-bit scalar FP saves (vec64_mask -> DReg, 8 B) from 128-bit VMX saves
+  // (vec128_mask -> QReg, 16 B) and omits AAPCS64 callee-saved d8..d15 across C++ helpers
+  // whenever live values are scalar kFloat32 / kFloat64.
   struct LiveSaveState {
     std::uint32_t gpr_mask = 0U;
-    std::uint32_t vec_mask = 0U;
+    std::uint32_t vec64_mask = 0U;
+    std::uint32_t vec128_mask = 0U;
   };
 
-  [[nodiscard]] LiveSaveState ComputeLiveAcross(const hir::HIRInstr* instr) const noexcept;
+  [[nodiscard]] LiveSaveState ComputeLiveAcross(const hir::HIRInstr* instr,
+                                                bool is_cpp_helper = true) const noexcept;
   void EmitSaveLiveRegs(const LiveSaveState& state);
   void EmitRestoreLiveRegs(const LiveSaveState& state);
+
+  // Self-contained temporary stack save/restore used inside post-epilogue cold stubs (CPU-OPT-6 /
+  // CPU-OPT-9) so cold slow paths never force a +704 B helper_save_area_ on the hot function!
+  [[nodiscard]] static std::int32_t ComputeLiveSaveBytes(const LiveSaveState& state) noexcept;
+  void EmitPushLiveRegs(const LiveSaveState& state);
+  void EmitPopLiveRegs(const LiveSaveState& state);
+
+  // Near/far-code splitting helpers (CPU-OPT-6): allocate stable labels and queue cold slow-path
+  // stubs to emit strictly AFTER EmitEpilogue() so hot basic blocks stay contiguous in L1 I-cache.
+  [[nodiscard]] Xbyak_aarch64::Label& NewColdLabel();
+  void DeferColdStub(std::function<void()> emit_fn);
+  void EmitCondBranch(Xbyak_aarch64::Cond cond, Xbyak_aarch64::Label& target);
 
   // Flag-slot storage for kDidCarry / kDidSaturate consumers.
   [[nodiscard]] bool HasFlagConsumer(const hir::HIRValue* val,
@@ -417,8 +441,11 @@ class A64Emitter {
   [[nodiscard]] const hir::HIRInstr* FindFusedExtractBit(
       const hir::HIRInstr* branch_instr) const noexcept;
 
-  // Atomically increments the 128-byte ReservationGranule::epoch for the translated guest offset
-  // currently held in x17 using FEAT_LSE STADDL (preserves x17, clobbers scratch_ptr & x16; C-12).
+  // Brackets inline FEAT_LSE RMWs with ReservationGranule::lse_in_flight (+1 before RMW via
+  // LDADDAL, -1 after epoch bump via STADDL) for 100% linearizability against cross-offset 128 B
+  // LL/SC (`[CPU-NEW-03]`). Preserves x17 across both helpers; clobbers scratch_ptr & x16.
+  void EmitBeginLseInFlight(const Xbyak_aarch64::XReg& scratch_ptr);
+  void EmitEndLseInFlight(const Xbyak_aarch64::XReg& scratch_ptr, bool bump_epoch);
   void EmitBumpReservationEpochAfterLse(const Xbyak_aarch64::XReg& scratch_ptr);
 
   // Restores callee-saved x24..x28, x29/x30, and pops frame_size_ from sp WITHOUT touching
@@ -486,6 +513,8 @@ class A64Emitter {
   std::unordered_map<const hir::HIRInstr*, const hir::HIRInstr*> fused_branch_to_extract_bit_;
   std::unordered_map<const hir::HIRBlock*, Xbyak_aarch64::Label> block_labels_;
   std::unordered_map<const hir::HIRBlock*, Xbyak_aarch64::Label> vmx_entry_stub_labels_;
+  std::deque<Xbyak_aarch64::Label> cold_labels_;
+  std::vector<std::function<void()>> deferred_cold_stubs_;
   ModuleFpcrPlan fpcr_plan_{};
   Xbyak_aarch64::Label epilogue_label_{};
   const hir::HIRBlock* current_block_ = nullptr;

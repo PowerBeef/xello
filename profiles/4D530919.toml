@@ -27,12 +27,12 @@ disc_labels = ["Disc 1 (Campaign / Play Disc)", "Disc 2 (Multiplayer / Content I
 [cvars.gpu]
 edram_mode = "auto"
 readback_mode = "auto"
+clear_memory_page_state = false
 hdr_edr = true
 
 [cvars.memory]
 protect_zero = true
 scribble_heap = false
-clear_memory_page_state = false
 
 [cvars.apu]
 force_stereo = false

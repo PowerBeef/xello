@@ -8,28 +8,10 @@
 #include "xello/memory/memory.h"
 #include "xello/memory/mmio.h"
 
-#include <AudioToolbox/AudioWorkInterval.h>
 #include <chrono>
-#include <mach/mach_time.h>
-#include <os/clock.h>
-#include <os/object.h>
-#include <os/workgroup.h>
 #include <system_error>
 
 namespace xello::apu {
-
-namespace {
-
-[[nodiscard]] std::uint64_t NsToMachTicks(std::uint64_t ns,
-                                          const mach_timebase_info_data_t& tb) noexcept {
-  if (tb.numer == 0U || tb.denom == 0U) {
-    return ns;
-  }
-  const __uint128_t scaled = (static_cast<__uint128_t>(ns) * tb.denom) / tb.numer;
-  return static_cast<std::uint64_t>(scaled);
-}
-
-}  // namespace
 
 XmaDecoder::~XmaDecoder() {
   Shutdown();
@@ -59,13 +41,6 @@ bool XmaDecoder::Initialize(xello::memory::Memory* memory, const XmaDecoderConfi
   }
   for (std::uint32_t i = 0U; i < max_xma_contexts; ++i) {
     contexts_[i].Initialize(i, memory_, 0U);
-  }
-
-  // Create real-time macOS AudioWorkInterval for the dedicated XMA decode worker thread.
-  os_workgroup_interval_t interval = AudioWorkIntervalCreate("com.xello.emulator.xma-decoder",
-                                                             OS_CLOCK_MACH_ABSOLUTE_TIME, nullptr);
-  if (interval != nullptr) {
-    work_interval_ = static_cast<void*>(interval);
   }
 
   if (memory_ != nullptr) {
@@ -119,13 +94,6 @@ void XmaDecoder::Shutdown() noexcept {
   // 3. Clear all 320 contexts and release pre-allocated libavcodec/scratch resources.
   for (std::uint32_t i = 0U; i < max_xma_contexts; ++i) {
     contexts_[i].Initialize(i, nullptr, 0U);
-  }
-
-  // 4. Release retained os_workgroup_interval_t from AudioWorkIntervalCreate.
-  if (work_interval_ != nullptr) {
-    os_workgroup_cancel(static_cast<os_workgroup_t>(work_interval_));
-    os_release(work_interval_);
-    work_interval_ = nullptr;
   }
 
   last_locked_context_.store(max_xma_contexts, std::memory_order_release);
@@ -230,6 +198,9 @@ bool XmaDecoder::UnlockContext(std::uint32_t context_id) noexcept {
   if (context_id >= max_xma_contexts) {
     return false;
   }
+  // Pre-open FFmpeg codec context on the guest/control caller thread if format changed under lock
+  // so WorkerThreadMain never opens AVCodecContext on the decode path ([KRN-NEW-06]).
+  contexts_[context_id].PrepareCodec();
   contexts_[context_id].Unlock();
   return KickContext(context_id);
 }
@@ -237,6 +208,9 @@ bool XmaDecoder::UnlockContext(std::uint32_t context_id) noexcept {
 bool XmaDecoder::KickContext(std::uint32_t context_id) noexcept {
   if (context_id >= max_xma_contexts) {
     return false;
+  }
+  if (!contexts_[context_id].is_codec_ready_atomic()) {
+    contexts_[context_id].PrepareCodec();
   }
   const std::uint32_t word_idx = context_id >> 5U;
   const std::uint32_t bit_mask = 1U << (context_id & 31U);
@@ -448,22 +422,10 @@ XmaDecoderStats XmaDecoder::CaptureStats() const noexcept {
 }
 
 void XmaDecoder::WorkerThreadMain() {
-  mach_timebase_info_data_t tb{};
-  (void)mach_timebase_info(&tb);
-
-  auto* interval = static_cast<os_workgroup_interval_t>(work_interval_);
-  os_workgroup_join_token_s join_token{};
-  bool joined_interval = false;
-
-  if (interval != nullptr) {
-    if (os_workgroup_join(static_cast<os_workgroup_t>(interval), &join_token) == 0) {
-      joined_interval = true;
-      work_interval_active_.store(true, std::memory_order_release);
-    }
-  }
-
-  const std::uint64_t cadence_ns = static_cast<std::uint64_t>(config_.worker_cadence_us) * 1000ULL;
-  const std::uint64_t deadline_delta_ticks = NsToMachTicks(cadence_ns, tb);
+  // Intentionally stay on QOS_CLASS_USER_INTERACTIVE outside AudioWorkInterval / CoreAudio RT
+  // os_workgroup_t: XmaDecoder acquires per-context mutexes, waits on condition variables, and
+  // invokes libavcodec, which must never run inside a real-time audio workgroup ([KRN-NEW-06]).
+  work_interval_active_.store(false, std::memory_order_release);
   const auto wait_slice = std::chrono::microseconds(config_.worker_cadence_us);
 
   for (;;) {
@@ -477,27 +439,11 @@ void XmaDecoder::WorkerThreadMain() {
       kick_pending_ = false;
     }
 
-    bool interval_started = false;
-    if (joined_interval) {
-      const std::uint64_t start_ticks = mach_absolute_time();
-      const std::uint64_t deadline_ticks =
-          start_ticks + std::max<std::uint64_t>(1ULL, deadline_delta_ticks);
-      interval_started =
-          (os_workgroup_interval_start(interval, start_ticks, deadline_ticks, nullptr) == 0);
-    }
-
     (void)TickOnceInternal(/*non_blocking=*/true);
     worker_cycles_.fetch_add(1U, std::memory_order_relaxed);
-
-    if (interval_started) {
-      (void)os_workgroup_interval_finish(interval, nullptr);
-    }
   }
 
   work_interval_active_.store(false, std::memory_order_release);
-  if (joined_interval) {
-    os_workgroup_leave(static_cast<os_workgroup_t>(interval), &join_token);
-  }
 }
 
 }  // namespace xello::apu

@@ -1,0 +1,115 @@
+# Copyright (c) 2026 Xello Contributors
+# SPDX-License-Identifier: BSD-3-Clause
+# Clean-room hardware-derived micro-test ROM & deterministic golden manifest.
+# Zero proprietary code, firmware, keys, or retail assets; zero GPL/libxenon code.
+
+suite_id = "hw_xenos_msaa_centroid"
+subsystem = "gpu-common + gpu-ucode (MSAA + MSL 4.1)"
+description = "Xenos 1x/2x/4x MSAA 1/16th sample coordinates, eDRAM MSAA tile/sample offsets, SQ_INTERPOLATOR_CNTL [[centroid_perspective]]/[[flat]], and 7e3 MSAA resolve"
+output_word_count = 20
+expected_crc32 = "0x5241B8EE"
+
+ps_ucode_words = [
+  "0x00001002", "0x00001000", "0xC4000000", "0x00001003", "0x00002000", "0x00000000",
+  "0xC80F0003", "0x20000000", "0xE0000100", "0xC80F8000", "0x20000000", "0xE0030200",
+]
+
+[[checks]]
+word_index = 0
+name = "msaa_1x_sample_pos_q16"
+expected = "0x00000808"
+
+[[checks]]
+word_index = 1
+name = "msaa_2x_rotated_sample_pos_q16"
+expected = "0x0C04040C"
+
+[[checks]]
+word_index = 2
+name = "msaa_4x_samples_01_pos_q16"
+expected = "0x0404040C"
+
+[[checks]]
+word_index = 3
+name = "msaa_4x_samples_23_pos_q16"
+expected = "0x0C040C0C"
+
+[[checks]]
+word_index = 4
+name = "edram_tile_dim_1x_32bpp_80x16"
+expected = "0x00500010"
+
+[[checks]]
+word_index = 5
+name = "edram_tile_dim_1x_64bpp_40x16"
+expected = "0x00280010"
+
+[[checks]]
+word_index = 6
+name = "edram_tile_dim_2x_32bpp_80x8"
+expected = "0x00500008"
+
+[[checks]]
+word_index = 7
+name = "edram_tile_dim_4x_32bpp_40x8"
+expected = "0x00280008"
+
+[[checks]]
+word_index = 8
+name = "edram_tile_dim_4x_64bpp_20x8"
+expected = "0x00140008"
+
+[[checks]]
+word_index = 9
+name = "edram_2x_sample01_byte_offsets"
+expected = "0x00000140"
+
+[[checks]]
+word_index = 10
+name = "edram_4x_sample23_byte_offsets"
+expected = "0x00040144"
+
+[[checks]]
+word_index = 11
+name = "interp_quals_1x_centroid_suppressed"
+expected = "0x00010000"
+
+[[checks]]
+word_index = 12
+name = "interp_quals_4x_mixed_flat_centroid"
+expected = "0x00030004"
+
+[[checks]]
+word_index = 13
+name = "interp_quals_4x_centroids_only_all"
+expected = "0x0003FFFC"
+
+[[checks]]
+word_index = 14
+name = "msl4_interpolator_qualifier_emission"
+expected = "0x00000007"
+
+[[checks]]
+word_index = 15
+name = "msaa_resolve_sample1_red"
+expected = "0x3FC00000"
+
+[[checks]]
+word_index = 16
+name = "msaa_resolve_avg01_red"
+expected = "0x3F800000"
+
+[[checks]]
+word_index = 17
+name = "msaa_resolve_avg23_red"
+expected = "0x40400000"
+
+[[checks]]
+word_index = 18
+name = "msaa_resolve_avg4_red"
+expected = "0x40000000"
+
+[[checks]]
+word_index = 19
+name = "msaa_resolve_avg4_exp_bias_plus1"
+expected = "0x40800000"

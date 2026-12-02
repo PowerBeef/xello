@@ -189,6 +189,14 @@ class ContentManager {
                                          const ContentPackageInfo& info, bool* out_is_user_creator,
                                          std::uint64_t* out_creator_xuid) const;
 
+  [[nodiscard]] std::uint32_t SetThumbnail(std::uint64_t user_xuid, std::uint32_t title_id,
+                                           const ContentPackageInfo& info,
+                                           std::span<const std::uint8_t> thumbnail_bytes);
+
+  [[nodiscard]] std::uint32_t GetThumbnail(std::uint64_t user_xuid, std::uint32_t title_id,
+                                           const ContentPackageInfo& info,
+                                           std::vector<std::uint8_t>* out_thumbnail) const;
+
   [[nodiscard]] std::vector<ContentPackageInfo> ListContent(std::uint64_t user_xuid,
                                                             std::uint32_t title_id,
                                                             std::uint32_t content_type,
@@ -229,6 +237,10 @@ class ContentManager {
                                                                 std::uint32_t title_id,
                                                                 std::uint32_t content_type,
                                                                 std::string_view file_name) const;
+  [[nodiscard]] std::filesystem::path ThumbnailSidecarPathLocked(std::uint64_t xuid,
+                                                                 std::uint32_t title_id,
+                                                                 std::uint32_t content_type,
+                                                                 std::string_view file_name) const;
   void WriteMetadataSidecarLocked(std::uint64_t xuid, std::uint32_t title_id,
                                   const ContentPackageInfo& info) const;
   [[nodiscard]] bool ReadMetadataSidecarLocked(std::uint64_t xuid, std::uint32_t title_id,

@@ -7,6 +7,7 @@
 #include "xello/vfs/vfs_entry.h"
 #include "xello/vfs/vfs_file.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -57,6 +58,33 @@ class XFile final : public XObject {
                                     std::optional<std::uint64_t> byte_offset = std::nullopt,
                                     std::size_t* out_bytes_written = nullptr);
 
+  // Atomically resolves (and advances when `explicit_offset` is nullopt) the starting file offset
+  // for an overlapped async Read/Write so back-to-back submissions serialize their file pointer,
+  // while returning file size and directory state for fast synchronous validation.
+  [[nodiscard]] std::uint32_t PrepareIoRange(std::optional<std::uint64_t> explicit_offset,
+                                             std::size_t byte_length, bool is_write,
+                                             std::uint64_t* out_effective_offset,
+                                             std::uint64_t* out_file_size = nullptr,
+                                             bool* out_is_directory = nullptr);
+
+  // Reads/writes at an already-resolved explicit offset without re-advancing `position_` unless
+  // `advance_position_to_end` is true.
+  [[nodiscard]] std::uint32_t ReadAtOffset(std::span<std::byte> buffer, std::uint64_t offset,
+                                           bool update_position,
+                                           std::size_t* out_bytes_read = nullptr);
+  [[nodiscard]] std::uint32_t WriteAtOffset(std::span<const std::byte> buffer, std::uint64_t offset,
+                                            bool update_position,
+                                            std::size_t* out_bytes_written = nullptr);
+
+  // NT FILE_OBJECT.Event state (allows waiting directly on FileHandle when hEvent == NULL).
+  void ResetIoEvent() noexcept;
+  void SignalIoEvent() noexcept;
+
+  // Bound IoCompletion port + key (`NtSetInformationFile(FileCompletionInformation = 30)`).
+  void SetIoCompletion(std::uint32_t port_handle, std::uint32_t key_context) noexcept;
+  void GetIoCompletion(std::uint32_t* out_port_handle,
+                       std::uint32_t* out_key_context) const noexcept;
+
   [[nodiscard]] std::uint32_t SetPosition(std::uint64_t new_position);
   [[nodiscard]] std::uint32_t SetLength(std::uint64_t new_length);
   [[nodiscard]] std::uint32_t Flush();
@@ -83,6 +111,11 @@ class XFile final : public XObject {
 
  protected:
   void OnAllHandlesClosed() override;
+  [[nodiscard]] bool IsSignaledLocked(std::uint32_t waiter_thread_id, bool entered_wait,
+                                      std::uint64_t wait_start_pulse_epoch) const noexcept override;
+  [[nodiscard]] WaitAcquireResult TryAcquireLocked(
+      std::uint32_t waiter_thread_id, bool entered_wait,
+      std::uint64_t wait_start_pulse_epoch) noexcept override;
 
  private:
   mutable std::mutex io_mutex_;
@@ -91,6 +124,8 @@ class XFile final : public XObject {
   std::uint32_t access_ = 0U;
   std::uint32_t share_access_ = 0U;
   bool is_sync_ = true;
+  bool io_signaled_ = false;
+  std::atomic<std::uint64_t> io_completion_binding_{0ULL};
   std::size_t directory_enum_index_ = 0U;
   std::string directory_enum_pattern_;
 };

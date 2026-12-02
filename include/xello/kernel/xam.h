@@ -420,7 +420,23 @@ class XamState {
   [[nodiscard]] bool ReleaseVoiceContext(std::uint32_t guest_ptr);
   [[nodiscard]] bool HasVoiceContext(std::uint32_t guest_ptr) const;
 
+  // Deferred XN_SYS_UI / XOVERLAPPED pacing controls & announcement deduplication (P2-4).
+  [[nodiscard]] bool force_async_ui_completion() const noexcept {
+    return force_async_ui_completion_.load(std::memory_order_acquire);
+  }
+  void set_force_async_ui_completion(bool enabled) noexcept {
+    force_async_ui_completion_.store(enabled, std::memory_order_release);
+  }
+  [[nodiscard]] bool ShouldBroadcastSigninChanged(std::uint32_t signed_in_mask) noexcept;
+  [[nodiscard]] bool ShouldBroadcastStorageChanged(std::uint32_t device_id) noexcept;
+  void ScheduleDeferredUiCompletion(std::uint32_t overlapped_guest_ptr, std::uint32_t delay_ms,
+                                    std::function<void(KernelState&)> on_complete);
+  bool CancelPendingUiOverlapped(std::uint32_t overlapped_guest_ptr);
+
  private:
+  struct AsyncUiHub;
+
+  KernelState* kernel_state_ = nullptr;
   ProfileManager profile_manager_;
   ContentManager content_manager_;
 
@@ -430,6 +446,11 @@ class XamState {
   LaunchTitleRequest launch_title_request_{};
   OptionalSystemAssetsResult optional_system_assets_{};
   std::vector<std::uint32_t> voice_contexts_;
+  std::shared_ptr<AsyncUiHub> async_ui_hub_;
+  bool has_announced_signin_mask_ = false;
+  std::uint32_t announced_signin_mask_ = 0U;
+  bool has_announced_storage_device_ = false;
+  std::uint32_t announced_storage_device_id_ = 0U;
 
   std::atomic<std::uint32_t> language_{default_language_english};
   std::atomic<std::uint32_t> locale_{default_country_us};
@@ -440,6 +461,7 @@ class XamState {
   std::atomic<std::uint64_t> last_activity_timestamp_ns_{0U};
   std::atomic<std::uint64_t> inactivity_reset_count_{0U};
   std::atomic<bool> input_autobind_enabled_{true};
+  std::atomic<bool> force_async_ui_completion_{false};
 
   std::atomic<std::int32_t> wsa_last_error_{0};
   std::atomic<std::uint32_t> wsa_ref_count_{0U};
@@ -466,10 +488,14 @@ void ShutdownXam(KernelState& ks);
 [[nodiscard]] XamState& GetXamState(KernelState& ks);
 [[nodiscard]] XamState* FindXamState(const KernelState& ks);
 
+// Marks a guest XAM_OVERLAPPED struct pending (ERROR_IO_PENDING) and resets its KEVENT if present.
+bool BeginOverlapped(KernelState& ks, std::uint32_t overlapped_guest_ptr);
+
 // Completes a guest XAM_OVERLAPPED struct, signals its KEVENT handle if present, and queues
 // completion APC/DPC when a live A64Backend is attached.
 void CompleteOverlapped(KernelState& ks, std::uint32_t overlapped_guest_ptr, std::uint32_t result,
-                        std::uint32_t extended_error = 0U, std::uint32_t length = 0U);
+                        std::uint32_t extended_error = 0U, std::uint32_t length = 0U,
+                        std::uint32_t submitting_thread_id = 0U);
 
 // Per-domain registration entrypoints (called by RegisterXamExports).
 std::size_t RegisterXamInputExports(KernelState& ks);

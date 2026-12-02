@@ -126,44 +126,86 @@ class DirectoryVfsFile final : public vfs::VfsFile {
   return vfs::VfsFileAccess::kReadOnly;
 }
 
-void ResetAsyncIoEvent(KernelState& ks, std::uint32_t event_handle) {
+void UpdateDispatcherHeaderSignal(memory::Memory* mem, const XObject& obj,
+                                  std::int32_t signal_state) noexcept {
+  const std::uint32_t guest_ptr = obj.guest_object_ptr();
+  if (mem == nullptr || !mem->IsInitialized() || guest_ptr == 0U) {
+    return;
+  }
+  if (mem->shadow_page_table().LoadAddress(guest_ptr + 4U).IsWritable()) {
+    mem->Write<std::uint32_t>(guest_ptr + offsetof(GuestDispatcherHeader, signal_state),
+                              static_cast<std::uint32_t>(signal_state));
+  }
+}
+
+void ResetAsyncIoTargets(KernelState& ks, XFile& xfile, std::uint32_t event_handle) {
+  memory::Memory* mem = ks.memory();
+  xfile.ResetIoEvent();
+  UpdateDispatcherHeaderSignal(mem, xfile, 0);
+
   const std::uint32_t clean_handle = event_handle & ~1U;
   if (clean_handle != 0U && event_handle != x_invalid_handle_value) {
     if (ObjectRef<XEvent> ev = ks.object_table().LookupObject<XEvent>(clean_handle); ev) {
       (void)ev->Reset();
+      UpdateDispatcherHeaderSignal(mem, *ev, 0);
     }
   }
 }
 
-void CompleteAsyncIo(KernelState& ks, std::uint32_t event_handle, std::uint32_t apc_routine,
-                     std::uint32_t apc_context, std::uint32_t io_status_ptr) {
+void CompleteFileIoOperation(KernelState& ks, XboxkrnlState& krnl_state, XFile& xfile,
+                             XThread* submitting_thread, std::uint32_t event_handle,
+                             std::uint32_t apc_routine, std::uint32_t apc_context,
+                             std::uint32_t io_status_ptr, std::uint32_t status,
+                             std::uint32_t bytes_transferred) {
+  memory::Memory* mem = ks.memory();
+  if (mem != nullptr && mem->IsInitialized()) {
+    WriteGuestIoStatus(*mem, io_status_ptr, status, bytes_transferred);
+  }
   // Release fence guarantees guest data buffer + IO_STATUS_BLOCK stores are globally visible
-  // before the completion event is signaled or user APC is queued (Xbox 360 async I/O contract).
+  // before FILE_OBJECT.Event, hEvent, user APC, or IoCompletion port packets wake waiters.
   std::atomic_thread_fence(std::memory_order_release);
+
+  xfile.SignalIoEvent();
+  UpdateDispatcherHeaderSignal(mem, xfile, 1);
+
   const std::uint32_t clean_handle = event_handle & ~1U;
   if (clean_handle != 0U && event_handle != x_invalid_handle_value) {
     if (ObjectRef<XEvent> ev = ks.object_table().LookupObject<XEvent>(clean_handle); ev) {
+      UpdateDispatcherHeaderSignal(mem, *ev, 1);
       (void)ev->Set();
     }
   }
-  if (apc_routine != 0U) {
-    if (XThread* cur = XThread::GetCurrentThread(); cur != nullptr) {
-      cur->EnqueueApc(apc_routine, apc_context, io_status_ptr, 0U);
+
+  if (apc_routine != 0U && submitting_thread != nullptr) {
+    submitting_thread->EnqueueApc(apc_routine, apc_context, io_status_ptr, 0U);
+  }
+
+  std::uint32_t port_handle = 0U;
+  std::uint32_t completion_key = 0U;
+  xfile.GetIoCompletion(&port_handle, &completion_key);
+  const bool suppress_port = (apc_routine != 0U) || ((event_handle & 1U) != 0U);
+  if (port_handle != 0U && !suppress_port) {
+    if (ObjectRef<XEvent> port_ev = ks.object_table().LookupObject<XEvent>(port_handle); port_ev) {
+      std::scoped_lock lock(krnl_state.io_completion_mutex);
+      krnl_state.io_completions[port_handle].push_back(XboxkrnlState::IoCompletionPacket{
+          .key_context = completion_key,
+          .apc_context = apc_context,
+          .io_status = status,
+          .io_information = bytes_transferred,
+      });
+      (void)port_ev->Set();
     }
   }
 }
 
-[[nodiscard]] std::uint32_t AsyncIoReturnStatus(const XFile& xfile, std::uint32_t status,
-                                                std::uint32_t event_handle,
-                                                std::uint32_t apc_routine,
-                                                std::uint32_t apc_context) noexcept {
-  // On Xbox 360 (NT I/O Manager), files opened without FILE_SYNCHRONOUS_IO_{ALERT,NONALERT}
-  // (i.e. FILE_FLAG_OVERLAPPED) submit overlapped I/O asynchronously and return STATUS_PENDING
-  // (0x00000103) on success after populating IO_STATUS_BLOCK and signaling the completion event /
-  // queueing any APC. Retail engines (e.g. double-buffered streaming readers) rely on ReadFile()
-  // returning FALSE + ERROR_IO_PENDING (from STATUS_PENDING) to advance their in-flight slots.
+[[nodiscard]] std::uint32_t AsyncIoZeroLengthReturnStatus(const XFile& xfile, std::uint32_t status,
+                                                          std::uint32_t event_handle,
+                                                          std::uint32_t apc_routine,
+                                                          std::uint32_t apc_context) noexcept {
+  std::uint32_t port_handle = 0U;
+  xfile.GetIoCompletion(&port_handle, nullptr);
   const bool has_async_target = (event_handle != 0U && event_handle != x_invalid_handle_value) ||
-                                (apc_routine != 0U) || (apc_context != 0U);
+                                (apc_routine != 0U) || (apc_context != 0U) || (port_handle != 0U);
   if (!xfile.is_sync() && has_async_target && NtSucceeded(status)) {
     return x_status_pending;
   }
@@ -211,6 +253,18 @@ void CreateOrOpenFileImpl(KernelState& ks, cpu::ppc::PPCContext& ctx, std::uint3
   vfs::VfsEntry* entry = vfs->ResolvePath(path);
   std::uint32_t disposition_info = x_file_opened;
   bool truncate_after_open = false;
+
+  if (entry == nullptr &&
+      (create_disposition == x_file_open || create_disposition == x_file_overwrite)) {
+    if (HleThunkDispatcher::IsHleTraceEnabled()) {
+      XELLO_LOG_INFO(base::LogCategory::kKernel,
+                     "HLE-IO tid={} open('{}', disp={}, sync={}) -> NO_SUCH_FILE",
+                     XThread::GetCurrentThreadId(), path, create_disposition, is_sync);
+    }
+    WriteGuestIoStatus(*mem, io_status_ptr, x_status_no_such_file, x_file_does_not_exist);
+    ReturnStatus(ctx, x_status_no_such_file);
+    return;
+  }
 
   if (entry != nullptr) {
     if (create_disposition == x_file_create) {
@@ -301,6 +355,11 @@ void CreateOrOpenFileImpl(KernelState& ks, cpu::ppc::PPCContext& ctx, std::uint3
   }
 
   mem->Write<std::uint32_t>(handle_ptr, out_handle);
+  if (HleThunkDispatcher::IsHleTraceEnabled()) {
+    XELLO_LOG_INFO(base::LogCategory::kKernel,
+                   "HLE-IO tid={} open('{}', disp={}, sync={}) -> OK handle=0x{:08X}",
+                   XThread::GetCurrentThreadId(), path, create_disposition, is_sync, out_handle);
+  }
   WriteGuestIoStatus(*mem, io_status_ptr, x_status_success, disposition_info);
   ReturnStatus(ctx, x_status_success);
 }
@@ -450,13 +509,15 @@ void NtReadFile(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   }
 
   // NT async I/O contract: clear event before I/O, write IO_STATUS_BLOCK before signaling event.
-  ResetAsyncIoEvent(ks, event_handle);
+  ResetAsyncIoTargets(ks, *xfile, event_handle);
+  const auto krnl_state = GetXboxkrnlState(ks);
+  XThread* caller_thread = XThread::GetCurrentThread();
 
   if (length == 0U) {
-    WriteGuestIoStatus(*mem, io_status_ptr, x_status_success, 0U);
-    CompleteAsyncIo(ks, event_handle, apc_routine, apc_context, io_status_ptr);
-    ReturnStatus(
-        ctx, AsyncIoReturnStatus(*xfile, x_status_success, event_handle, apc_routine, apc_context));
+    CompleteFileIoOperation(ks, *krnl_state, *xfile, caller_thread, event_handle, apc_routine,
+                            apc_context, io_status_ptr, x_status_success, 0U);
+    ReturnStatus(ctx, AsyncIoZeroLengthReturnStatus(*xfile, x_status_success, event_handle,
+                                                    apc_routine, apc_context));
     return;
   }
   if (buffer_ptr == 0U || !IsGuestIoBufferMapped(*mem, buffer_ptr, length)) {
@@ -465,36 +526,71 @@ void NtReadFile(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     return;
   }
 
-  std::optional<std::uint64_t> byte_offset = ReadOptionalFileOffset(*mem, byte_offset_ptr);
-  constexpr std::size_t k_max_io_chunk = 1024U * 1024U;
-  std::vector<std::byte> staging(std::min<std::size_t>(length, k_max_io_chunk));
-  std::size_t total_read = 0U;
-  std::uint32_t status = x_status_success;
-  while (total_read < length) {
-    const std::size_t step = std::min<std::size_t>(staging.size(), length - total_read);
-    std::size_t chunk_read = 0U;
-    status = xfile->Read(std::span<std::byte>(staging.data(), step), byte_offset, &chunk_read);
-    if (chunk_read > 0U) {
-      mem->CopyToGuest(buffer_ptr + static_cast<std::uint32_t>(total_read), staging.data(),
-                       chunk_read);
-      total_read += chunk_read;
-      if (byte_offset.has_value()) {
-        *byte_offset += chunk_read;
+  const std::optional<std::uint64_t> explicit_offset =
+      ReadOptionalFileOffset(*mem, byte_offset_ptr);
+  std::uint64_t start_offset = 0ULL;
+  const std::uint32_t prep_status = xfile->PrepareIoRange(
+      explicit_offset, length, /*is_write=*/false, &start_offset, nullptr, nullptr);
+  if (prep_status != x_status_success) {
+    WriteGuestIoStatus(*mem, io_status_ptr, prep_status, 0U);
+    ReturnStatus(ctx, prep_status);
+    return;
+  }
+
+  auto run_read = [&ks, krnl_state, xfile, start_offset, update_pos = xfile->is_sync(), buffer_ptr,
+                   length, event_handle, apc_routine, apc_context,
+                   io_status_ptr](XThread* target_thread) -> std::uint32_t {
+    memory::Memory* m = ks.memory();
+    if (m == nullptr || !m->IsInitialized() || ks.IsShuttingDown()) {
+      return x_status_cancelled;
+    }
+    constexpr std::size_t k_max_io_chunk = 1024U * 1024U;
+    std::vector<std::byte> staging(std::min<std::size_t>(length, k_max_io_chunk));
+    std::size_t total_read = 0U;
+    std::uint32_t status = x_status_success;
+    while (total_read < length) {
+      if (ks.IsShuttingDown()) {
+        return x_status_cancelled;
+      }
+      const std::size_t step = std::min<std::size_t>(staging.size(), length - total_read);
+      std::size_t chunk_read = 0U;
+      status = xfile->ReadAtOffset(std::span<std::byte>(staging.data(), step),
+                                   start_offset + total_read, update_pos, &chunk_read);
+      if (chunk_read > 0U) {
+        if (IsGuestIoBufferMapped(*m, buffer_ptr + static_cast<std::uint32_t>(total_read),
+                                  static_cast<std::uint32_t>(chunk_read))) {
+          m->CopyToGuest(buffer_ptr + static_cast<std::uint32_t>(total_read), staging.data(),
+                         chunk_read);
+        }
+        total_read += chunk_read;
+      }
+      if (!NtSucceeded(status) || chunk_read < step) {
+        if (status == x_status_end_of_file && total_read > 0U) {
+          status = x_status_success;
+        }
+        break;
       }
     }
-    if (!NtSucceeded(status) || chunk_read < step) {
-      if (status == x_status_end_of_file && total_read > 0U) {
-        status = x_status_success;
-      }
-      break;
+
+    CompleteFileIoOperation(ks, *krnl_state, *xfile, target_thread, event_handle, apc_routine,
+                            apc_context, io_status_ptr, status,
+                            static_cast<std::uint32_t>(total_read));
+    return status;
+  };
+
+  if (!xfile->is_sync()) {
+    WriteGuestIoStatus(*mem, io_status_ptr, x_status_pending, 0U);
+    ObjectRef<XThread> submitting_ref =
+        (caller_thread != nullptr) ? RetainObject(caller_thread) : ObjectRef<XThread>{};
+    if (ks.EnqueueAsyncIoTask([run_read, submitting_ref = std::move(submitting_ref)]() mutable {
+          (void)run_read(submitting_ref.Get());
+        })) {
+      ReturnStatus(ctx, x_status_pending);
+      return;
     }
   }
 
-  WriteGuestIoStatus(*mem, io_status_ptr, status, static_cast<std::uint32_t>(total_read));
-  if (NtSucceeded(status)) {
-    CompleteAsyncIo(ks, event_handle, apc_routine, apc_context, io_status_ptr);
-  }
-  ReturnStatus(ctx, AsyncIoReturnStatus(*xfile, status, event_handle, apc_routine, apc_context));
+  ReturnStatus(ctx, run_read(caller_thread));
 }
 
 void NtReadFileScatter(KernelState& ks, cpu::ppc::PPCContext& ctx) {
@@ -520,54 +616,116 @@ void NtReadFileScatter(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     return;
   }
 
-  ResetAsyncIoEvent(ks, event_handle);
+  ResetAsyncIoTargets(ks, *xfile, event_handle);
+  const auto krnl_state = GetXboxkrnlState(ks);
+  XThread* caller_thread = XThread::GetCurrentThread();
 
-  std::optional<std::uint64_t> byte_offset = ReadOptionalFileOffset(*mem, byte_offset_ptr);
-  std::array<std::byte, memory::guest_page_size_4k> page_buf{};
-  std::size_t copied = 0U;
-  std::uint32_t seg_idx = 0U;
-  std::uint32_t status = x_status_success;
-  while (copied < length) {
-    const std::uint32_t seg_entry_va = segment_array_ptr + (seg_idx * 8U);
-    if (!IsGuestIoBufferMapped(*mem, seg_entry_va, 8U)) {
-      status = x_status_invalid_parameter;
-      break;
-    }
-    auto page_va = mem->Read<std::uint32_t>(seg_entry_va);
-    if (page_va == 0U) {
-      page_va = mem->Read<std::uint32_t>(seg_entry_va + 4U);
-    }
-    if (page_va == 0U) {
-      break;
-    }
-    const std::size_t step = std::min<std::size_t>(memory::guest_page_size_4k, length - copied);
-    if (!IsGuestIoBufferMapped(*mem, page_va, static_cast<std::uint32_t>(step))) {
-      status = x_status_invalid_parameter;
-      break;
-    }
-    std::size_t chunk_read = 0U;
-    status = xfile->Read(std::span<std::byte>(page_buf.data(), step), byte_offset, &chunk_read);
-    if (chunk_read > 0U) {
-      mem->CopyToGuest(page_va, page_buf.data(), chunk_read);
-      copied += chunk_read;
-      if (byte_offset.has_value()) {
-        *byte_offset += chunk_read;
-      }
-    }
-    if (!NtSucceeded(status) || chunk_read < step) {
-      if (status == x_status_end_of_file && copied > 0U) {
-        status = x_status_success;
-      }
-      break;
-    }
-    ++seg_idx;
+  if (length == 0U) {
+    CompleteFileIoOperation(ks, *krnl_state, *xfile, caller_thread, event_handle, apc_routine,
+                            apc_context, io_status_ptr, x_status_success, 0U);
+    ReturnStatus(ctx, AsyncIoZeroLengthReturnStatus(*xfile, x_status_success, event_handle,
+                                                    apc_routine, apc_context));
+    return;
   }
 
-  WriteGuestIoStatus(*mem, io_status_ptr, status, static_cast<std::uint32_t>(copied));
-  if (NtSucceeded(status)) {
-    CompleteAsyncIo(ks, event_handle, apc_routine, apc_context, io_status_ptr);
+  // Validate and snapshot scatter page pointers synchronously so invalid segment arrays fail
+  // immediately instead of faulting asynchronously on the worker thread.
+  struct ScatterSegment {
+    std::uint32_t page_va = 0U;
+    std::uint32_t bytes = 0U;
+  };
+  std::vector<ScatterSegment> segments;
+  {
+    std::size_t rem = length;
+    std::uint32_t seg_idx = 0U;
+    while (rem > 0U) {
+      const std::uint32_t seg_entry_va = segment_array_ptr + (seg_idx * 8U);
+      if (!IsGuestIoBufferMapped(*mem, seg_entry_va, 8U)) {
+        WriteGuestIoStatus(*mem, io_status_ptr, x_status_invalid_parameter, 0U);
+        ReturnStatus(ctx, x_status_invalid_parameter);
+        return;
+      }
+      auto page_va = mem->Read<std::uint32_t>(seg_entry_va);
+      if (page_va == 0U) {
+        page_va = mem->Read<std::uint32_t>(seg_entry_va + 4U);
+      }
+      if (page_va == 0U) {
+        break;
+      }
+      const auto step =
+          static_cast<std::uint32_t>(std::min<std::size_t>(memory::guest_page_size_4k, rem));
+      if (!IsGuestIoBufferMapped(*mem, page_va, step)) {
+        WriteGuestIoStatus(*mem, io_status_ptr, x_status_invalid_parameter, 0U);
+        ReturnStatus(ctx, x_status_invalid_parameter);
+        return;
+      }
+      segments.push_back(ScatterSegment{.page_va = page_va, .bytes = step});
+      rem -= step;
+      ++seg_idx;
+    }
   }
-  ReturnStatus(ctx, AsyncIoReturnStatus(*xfile, status, event_handle, apc_routine, apc_context));
+
+  const std::optional<std::uint64_t> explicit_offset =
+      ReadOptionalFileOffset(*mem, byte_offset_ptr);
+  std::uint64_t start_offset = 0ULL;
+  const std::uint32_t prep_status = xfile->PrepareIoRange(
+      explicit_offset, length, /*is_write=*/false, &start_offset, nullptr, nullptr);
+  if (prep_status != x_status_success) {
+    WriteGuestIoStatus(*mem, io_status_ptr, prep_status, 0U);
+    ReturnStatus(ctx, prep_status);
+    return;
+  }
+
+  const auto segments_ptr = std::make_shared<std::vector<ScatterSegment>>(std::move(segments));
+  auto run_scatter = [&ks, krnl_state, xfile, start_offset, update_pos = xfile->is_sync(),
+                      segments_ptr, event_handle, apc_routine, apc_context,
+                      io_status_ptr](XThread* target_thread) -> std::uint32_t {
+    memory::Memory* m = ks.memory();
+    if (m == nullptr || !m->IsInitialized() || ks.IsShuttingDown()) {
+      return x_status_cancelled;
+    }
+    std::array<std::byte, memory::guest_page_size_4k> page_buf{};
+    std::size_t copied = 0U;
+    std::uint32_t status = x_status_success;
+    for (const ScatterSegment& seg : *segments_ptr) {
+      if (ks.IsShuttingDown()) {
+        return x_status_cancelled;
+      }
+      std::size_t chunk_read = 0U;
+      status = xfile->ReadAtOffset(std::span<std::byte>(page_buf.data(), seg.bytes),
+                                   start_offset + copied, update_pos, &chunk_read);
+      if (chunk_read > 0U) {
+        if (IsGuestIoBufferMapped(*m, seg.page_va, static_cast<std::uint32_t>(chunk_read))) {
+          m->CopyToGuest(seg.page_va, page_buf.data(), chunk_read);
+        }
+        copied += chunk_read;
+      }
+      if (!NtSucceeded(status) || chunk_read < seg.bytes) {
+        if (status == x_status_end_of_file && copied > 0U) {
+          status = x_status_success;
+        }
+        break;
+      }
+    }
+
+    CompleteFileIoOperation(ks, *krnl_state, *xfile, target_thread, event_handle, apc_routine,
+                            apc_context, io_status_ptr, status, static_cast<std::uint32_t>(copied));
+    return status;
+  };
+
+  if (!xfile->is_sync()) {
+    WriteGuestIoStatus(*mem, io_status_ptr, x_status_pending, 0U);
+    ObjectRef<XThread> submitting_ref =
+        (caller_thread != nullptr) ? RetainObject(caller_thread) : ObjectRef<XThread>{};
+    if (ks.EnqueueAsyncIoTask([run_scatter, submitting_ref = std::move(submitting_ref)]() mutable {
+          (void)run_scatter(submitting_ref.Get());
+        })) {
+      ReturnStatus(ctx, x_status_pending);
+      return;
+    }
+  }
+
+  ReturnStatus(ctx, run_scatter(caller_thread));
 }
 
 void NtWriteFile(KernelState& ks, cpu::ppc::PPCContext& ctx) {
@@ -594,13 +752,15 @@ void NtWriteFile(KernelState& ks, cpu::ppc::PPCContext& ctx) {
   }
 
   // NT async I/O contract: clear event before I/O, write IO_STATUS_BLOCK before signaling event.
-  ResetAsyncIoEvent(ks, event_handle);
+  ResetAsyncIoTargets(ks, *xfile, event_handle);
+  const auto krnl_state = GetXboxkrnlState(ks);
+  XThread* caller_thread = XThread::GetCurrentThread();
 
   if (length == 0U) {
-    WriteGuestIoStatus(*mem, io_status_ptr, x_status_success, 0U);
-    CompleteAsyncIo(ks, event_handle, apc_routine, apc_context, io_status_ptr);
-    ReturnStatus(
-        ctx, AsyncIoReturnStatus(*xfile, x_status_success, event_handle, apc_routine, apc_context));
+    CompleteFileIoOperation(ks, *krnl_state, *xfile, caller_thread, event_handle, apc_routine,
+                            apc_context, io_status_ptr, x_status_success, 0U);
+    ReturnStatus(ctx, AsyncIoZeroLengthReturnStatus(*xfile, x_status_success, event_handle,
+                                                    apc_routine, apc_context));
     return;
   }
   if (buffer_ptr == 0U || !IsGuestIoBufferMapped(*mem, buffer_ptr, length)) {
@@ -609,31 +769,68 @@ void NtWriteFile(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     return;
   }
 
-  std::optional<std::uint64_t> byte_offset = ReadOptionalFileOffset(*mem, byte_offset_ptr);
-  constexpr std::size_t k_max_io_chunk = 1024U * 1024U;
-  std::vector<std::byte> staging(std::min<std::size_t>(length, k_max_io_chunk));
-  std::size_t total_written = 0U;
-  std::uint32_t status = x_status_success;
-  while (total_written < length) {
-    const std::size_t step = std::min<std::size_t>(staging.size(), length - total_written);
-    mem->CopyFromGuest(staging.data(), buffer_ptr + static_cast<std::uint32_t>(total_written),
+  const std::optional<std::uint64_t> explicit_offset =
+      ReadOptionalFileOffset(*mem, byte_offset_ptr);
+  std::uint64_t start_offset = 0ULL;
+  const std::uint32_t prep_status = xfile->PrepareIoRange(
+      explicit_offset, length, /*is_write=*/true, &start_offset, nullptr, nullptr);
+  if (prep_status != x_status_success) {
+    WriteGuestIoStatus(*mem, io_status_ptr, prep_status, 0U);
+    ReturnStatus(ctx, prep_status);
+    return;
+  }
+
+  auto run_write = [&ks, krnl_state, xfile, start_offset, update_pos = xfile->is_sync(), buffer_ptr,
+                    length, event_handle, apc_routine, apc_context,
+                    io_status_ptr](XThread* target_thread) -> std::uint32_t {
+    memory::Memory* m = ks.memory();
+    if (m == nullptr || !m->IsInitialized() || ks.IsShuttingDown()) {
+      return x_status_cancelled;
+    }
+    constexpr std::size_t k_max_io_chunk = 1024U * 1024U;
+    std::vector<std::byte> staging(std::min<std::size_t>(length, k_max_io_chunk));
+    std::size_t total_written = 0U;
+    std::uint32_t status = x_status_success;
+    while (total_written < length) {
+      if (ks.IsShuttingDown()) {
+        return x_status_cancelled;
+      }
+      const std::size_t step = std::min<std::size_t>(staging.size(), length - total_written);
+      if (!IsGuestIoBufferMapped(*m, buffer_ptr + static_cast<std::uint32_t>(total_written),
+                                 static_cast<std::uint32_t>(step))) {
+        status = x_status_invalid_parameter;
+        break;
+      }
+      m->CopyFromGuest(staging.data(), buffer_ptr + static_cast<std::uint32_t>(total_written),
                        step);
-    std::size_t chunk_written = 0U;
-    status =
-        xfile->Write(std::span<const std::byte>(staging.data(), step), byte_offset, &chunk_written);
-    total_written += chunk_written;
-    if (byte_offset.has_value()) {
-      *byte_offset += chunk_written;
+      std::size_t chunk_written = 0U;
+      status = xfile->WriteAtOffset(std::span<const std::byte>(staging.data(), step),
+                                    start_offset + total_written, update_pos, &chunk_written);
+      total_written += chunk_written;
+      if (!NtSucceeded(status) || chunk_written < step) {
+        break;
+      }
     }
-    if (!NtSucceeded(status) || chunk_written < step) {
-      break;
+
+    CompleteFileIoOperation(ks, *krnl_state, *xfile, target_thread, event_handle, apc_routine,
+                            apc_context, io_status_ptr, status,
+                            static_cast<std::uint32_t>(total_written));
+    return status;
+  };
+
+  if (!xfile->is_sync()) {
+    WriteGuestIoStatus(*mem, io_status_ptr, x_status_pending, 0U);
+    ObjectRef<XThread> submitting_ref =
+        (caller_thread != nullptr) ? RetainObject(caller_thread) : ObjectRef<XThread>{};
+    if (ks.EnqueueAsyncIoTask([run_write, submitting_ref = std::move(submitting_ref)]() mutable {
+          (void)run_write(submitting_ref.Get());
+        })) {
+      ReturnStatus(ctx, x_status_pending);
+      return;
     }
   }
-  WriteGuestIoStatus(*mem, io_status_ptr, status, static_cast<std::uint32_t>(total_written));
-  if (NtSucceeded(status)) {
-    CompleteAsyncIo(ks, event_handle, apc_routine, apc_context, io_status_ptr);
-  }
-  ReturnStatus(ctx, AsyncIoReturnStatus(*xfile, status, event_handle, apc_routine, apc_context));
+
+  ReturnStatus(ctx, run_write(caller_thread));
 }
 
 void NtWriteFileGather(KernelState& ks, cpu::ppc::PPCContext& ctx) {
@@ -659,51 +856,112 @@ void NtWriteFileGather(KernelState& ks, cpu::ppc::PPCContext& ctx) {
     return;
   }
 
-  ResetAsyncIoEvent(ks, event_handle);
+  ResetAsyncIoTargets(ks, *xfile, event_handle);
+  const auto krnl_state = GetXboxkrnlState(ks);
+  XThread* caller_thread = XThread::GetCurrentThread();
 
-  std::optional<std::uint64_t> byte_offset = ReadOptionalFileOffset(*mem, byte_offset_ptr);
-  std::array<std::byte, memory::guest_page_size_4k> page_buf{};
-  std::size_t total_written = 0U;
-  std::uint32_t seg_idx = 0U;
-  std::uint32_t status = x_status_success;
-  while (total_written < length) {
-    const std::uint32_t seg_entry_va = segment_array_ptr + (seg_idx * 8U);
-    if (!IsGuestIoBufferMapped(*mem, seg_entry_va, 8U)) {
-      status = x_status_invalid_parameter;
-      break;
-    }
-    auto page_va = mem->Read<std::uint32_t>(seg_entry_va);
-    if (page_va == 0U) {
-      page_va = mem->Read<std::uint32_t>(seg_entry_va + 4U);
-    }
-    if (page_va == 0U) {
-      break;
-    }
-    const std::size_t step =
-        std::min<std::size_t>(memory::guest_page_size_4k, length - total_written);
-    if (!IsGuestIoBufferMapped(*mem, page_va, static_cast<std::uint32_t>(step))) {
-      status = x_status_invalid_parameter;
-      break;
-    }
-    mem->CopyFromGuest(page_buf.data(), page_va, step);
-    std::size_t chunk_written = 0U;
-    status = xfile->Write(std::span<const std::byte>(page_buf.data(), step), byte_offset,
-                          &chunk_written);
-    total_written += chunk_written;
-    if (byte_offset.has_value()) {
-      *byte_offset += chunk_written;
-    }
-    if (!NtSucceeded(status) || chunk_written < step) {
-      break;
-    }
-    ++seg_idx;
+  if (length == 0U) {
+    CompleteFileIoOperation(ks, *krnl_state, *xfile, caller_thread, event_handle, apc_routine,
+                            apc_context, io_status_ptr, x_status_success, 0U);
+    ReturnStatus(ctx, AsyncIoZeroLengthReturnStatus(*xfile, x_status_success, event_handle,
+                                                    apc_routine, apc_context));
+    return;
   }
 
-  WriteGuestIoStatus(*mem, io_status_ptr, status, static_cast<std::uint32_t>(total_written));
-  if (NtSucceeded(status)) {
-    CompleteAsyncIo(ks, event_handle, apc_routine, apc_context, io_status_ptr);
+  struct GatherSegment {
+    std::uint32_t page_va = 0U;
+    std::uint32_t bytes = 0U;
+  };
+  std::vector<GatherSegment> segments;
+  {
+    std::size_t rem = length;
+    std::uint32_t seg_idx = 0U;
+    while (rem > 0U) {
+      const std::uint32_t seg_entry_va = segment_array_ptr + (seg_idx * 8U);
+      if (!IsGuestIoBufferMapped(*mem, seg_entry_va, 8U)) {
+        WriteGuestIoStatus(*mem, io_status_ptr, x_status_invalid_parameter, 0U);
+        ReturnStatus(ctx, x_status_invalid_parameter);
+        return;
+      }
+      auto page_va = mem->Read<std::uint32_t>(seg_entry_va);
+      if (page_va == 0U) {
+        page_va = mem->Read<std::uint32_t>(seg_entry_va + 4U);
+      }
+      if (page_va == 0U) {
+        break;
+      }
+      const auto step =
+          static_cast<std::uint32_t>(std::min<std::size_t>(memory::guest_page_size_4k, rem));
+      if (!IsGuestIoBufferMapped(*mem, page_va, step)) {
+        WriteGuestIoStatus(*mem, io_status_ptr, x_status_invalid_parameter, 0U);
+        ReturnStatus(ctx, x_status_invalid_parameter);
+        return;
+      }
+      segments.push_back(GatherSegment{.page_va = page_va, .bytes = step});
+      rem -= step;
+      ++seg_idx;
+    }
   }
-  ReturnStatus(ctx, AsyncIoReturnStatus(*xfile, status, event_handle, apc_routine, apc_context));
+
+  const std::optional<std::uint64_t> explicit_offset =
+      ReadOptionalFileOffset(*mem, byte_offset_ptr);
+  std::uint64_t start_offset = 0ULL;
+  const std::uint32_t prep_status = xfile->PrepareIoRange(
+      explicit_offset, length, /*is_write=*/true, &start_offset, nullptr, nullptr);
+  if (prep_status != x_status_success) {
+    WriteGuestIoStatus(*mem, io_status_ptr, prep_status, 0U);
+    ReturnStatus(ctx, prep_status);
+    return;
+  }
+
+  const auto segments_ptr = std::make_shared<std::vector<GatherSegment>>(std::move(segments));
+  auto run_gather = [&ks, krnl_state, xfile, start_offset, update_pos = xfile->is_sync(),
+                     segments_ptr, event_handle, apc_routine, apc_context,
+                     io_status_ptr](XThread* target_thread) -> std::uint32_t {
+    memory::Memory* m = ks.memory();
+    if (m == nullptr || !m->IsInitialized() || ks.IsShuttingDown()) {
+      return x_status_cancelled;
+    }
+    std::array<std::byte, memory::guest_page_size_4k> page_buf{};
+    std::size_t total_written = 0U;
+    std::uint32_t status = x_status_success;
+    for (const GatherSegment& seg : *segments_ptr) {
+      if (ks.IsShuttingDown()) {
+        return x_status_cancelled;
+      }
+      if (!IsGuestIoBufferMapped(*m, seg.page_va, seg.bytes)) {
+        status = x_status_invalid_parameter;
+        break;
+      }
+      m->CopyFromGuest(page_buf.data(), seg.page_va, seg.bytes);
+      std::size_t chunk_written = 0U;
+      status = xfile->WriteAtOffset(std::span<const std::byte>(page_buf.data(), seg.bytes),
+                                    start_offset + total_written, update_pos, &chunk_written);
+      total_written += chunk_written;
+      if (!NtSucceeded(status) || chunk_written < seg.bytes) {
+        break;
+      }
+    }
+
+    CompleteFileIoOperation(ks, *krnl_state, *xfile, target_thread, event_handle, apc_routine,
+                            apc_context, io_status_ptr, status,
+                            static_cast<std::uint32_t>(total_written));
+    return status;
+  };
+
+  if (!xfile->is_sync()) {
+    WriteGuestIoStatus(*mem, io_status_ptr, x_status_pending, 0U);
+    ObjectRef<XThread> submitting_ref =
+        (caller_thread != nullptr) ? RetainObject(caller_thread) : ObjectRef<XThread>{};
+    if (ks.EnqueueAsyncIoTask([run_gather, submitting_ref = std::move(submitting_ref)]() mutable {
+          (void)run_gather(submitting_ref.Get());
+        })) {
+      ReturnStatus(ctx, x_status_pending);
+      return;
+    }
+  }
+
+  ReturnStatus(ctx, run_gather(caller_thread));
 }
 
 void NtQueryInformationFile(KernelState& ks, cpu::ppc::PPCContext& ctx) {
@@ -946,6 +1204,12 @@ void NtSetInformationFile(KernelState& ks, cpu::ppc::PPCContext& ctx) {
       status = xfile->SetPosition(new_pos);
       break;
     }
+    case x_file_mode_information: {
+      if (length < 4U) {
+        status = x_status_info_length_mismatch;
+      }
+      break;
+    }
     case x_file_allocation_information:
     case x_file_end_of_file_information: {
       if (length < 8U) {
@@ -954,6 +1218,21 @@ void NtSetInformationFile(KernelState& ks, cpu::ppc::PPCContext& ctx) {
       }
       const auto new_len = mem->Read<std::uint64_t>(file_info_ptr);
       status = xfile->SetLength(new_len);
+      break;
+    }
+    case x_file_completion_information: {
+      if (length < sizeof(GuestFileCompletionInfo)) {
+        status = x_status_info_length_mismatch;
+        break;
+      }
+      GuestFileCompletionInfo comp_info{};
+      mem->CopyFromGuest(&comp_info, file_info_ptr, sizeof(comp_info));
+      const std::uint32_t port_handle = comp_info.port_handle.Value();
+      if (port_handle != 0U && !ks.object_table().LookupObject<XEvent>(port_handle)) {
+        status = x_status_invalid_handle;
+        break;
+      }
+      xfile->SetIoCompletion(port_handle, comp_info.key_context.Value());
       break;
     }
     default:
@@ -1167,8 +1446,9 @@ void NtQueryDirectoryFile(KernelState& ks, cpu::ppc::PPCContext& ctx) {
                      matched->name().data(), name_len);
   }
 
-  WriteGuestIoStatus(*mem, io_status_ptr, x_status_success, required);
-  CompleteAsyncIo(ks, event_handle, apc_routine, apc_context, io_status_ptr);
+  const auto krnl_state = GetXboxkrnlState(ks);
+  CompleteFileIoOperation(ks, *krnl_state, *xfile, XThread::GetCurrentThread(), event_handle,
+                          apc_routine, apc_context, io_status_ptr, x_status_success, required);
   ReturnStatus(ctx, x_status_success);
 }
 

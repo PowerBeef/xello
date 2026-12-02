@@ -195,18 +195,50 @@ inline void SetActiveBufferValid(XmaContextData* d, std::uint8_t buf_idx, bool v
   return static_cast<std::uint64_t>(bit_offset) < total_bits;
 }
 
-[[nodiscard]] inline std::uint8_t ResolveLoopStartBuffer(
+struct LoopStartTarget {
+  std::uint8_t buf_idx = 0U;
+  std::uint32_t bit_offset = 0U;
+};
+
+[[nodiscard]] inline std::uint64_t TotalBufferBits(const XmaContextData& d,
+                                                   std::uint8_t buf_idx) noexcept {
+  if (ActiveBufferPtr(d, buf_idx) == 0U) {
+    return 0ULL;
+  }
+  return static_cast<std::uint64_t>(ActiveBufferPacketCount(d, buf_idx)) * xma_packet_size_bits;
+}
+
+[[nodiscard]] inline LoopStartTarget ResolveLoopStartTarget(
     const XmaContextData& d, std::uint8_t current_buf,
     std::optional<std::uint8_t> tracked_loop_buf) noexcept {
+  const std::uint64_t buf0_bits = TotalBufferBits(d, 0U);
+  const std::uint64_t buf1_bits = TotalBufferBits(d, 1U);
+
+  // Support combined 26-bit stream bit offsets spanning [buf0, buf1] when loop_start exceeds
+  // both individual buffer capacities.
+  if (buf0_bits > 0ULL && buf1_bits > 0ULL && !BufferContainsBitOffset(d, 0U, d.loop_start) &&
+      !BufferContainsBitOffset(d, 1U, d.loop_start) &&
+      static_cast<std::uint64_t>(d.loop_start) >= buf0_bits &&
+      (static_cast<std::uint64_t>(d.loop_start) - buf0_bits) < buf1_bits) {
+    return LoopStartTarget{
+        .buf_idx = 1U,
+        .bit_offset = static_cast<std::uint32_t>(d.loop_start - buf0_bits),
+    };
+  }
+
   if (tracked_loop_buf.has_value() && BufferContainsBitOffset(d, *tracked_loop_buf, d.loop_start)) {
-    return *tracked_loop_buf;
+    return LoopStartTarget{.buf_idx = *tracked_loop_buf, .bit_offset = d.loop_start};
+  }
+  if (current_buf == 1U && d.input_buffer_0_valid && BufferContainsBitOffset(d, 0U, d.loop_start) &&
+      static_cast<std::uint64_t>(d.loop_end) >= buf0_bits) {
+    return LoopStartTarget{.buf_idx = 0U, .bit_offset = d.loop_start};
   }
   const auto other_buf = static_cast<std::uint8_t>(current_buf ^ 1U);
   if (!BufferContainsBitOffset(d, current_buf, d.loop_start) &&
       BufferContainsBitOffset(d, other_buf, d.loop_start)) {
-    return other_buf;
+    return LoopStartTarget{.buf_idx = other_buf, .bit_offset = d.loop_start};
   }
-  return current_buf;
+  return LoopStartTarget{.buf_idx = current_buf, .bit_offset = d.loop_start};
 }
 
 [[nodiscard]] inline bool SwitchToOtherValidBuffer(
@@ -302,6 +334,21 @@ struct BitCursor {
       ++cursor->packets_crossed;
 
       if (hdr.packet_skip_count == xma_packet_skip_eos) {
+        const auto other_buf = static_cast<std::uint8_t>(cursor->buf_idx ^ 1U);
+        const bool can_switch_to_other =
+            !cursor->switched_buffer && ActiveBufferValid(data, other_buf) &&
+            ActiveBufferPtr(data, other_buf) != 0U && ActiveBufferPacketCount(data, other_buf) > 0U;
+        if (can_switch_to_other) {
+          cursor->switched_buffer = true;
+          cursor->exhausted_buf_idx = cursor->buf_idx;
+          cursor->buf_idx = other_buf;
+          cursor->pkt_idx = 0U;
+          cursor->bit_in_pkt = (remaining == 0U) ? 0U : xma_packet_header_bits;
+          if (remaining == 0U) {
+            return true;
+          }
+          continue;
+        }
         cursor->hit_eos = true;
         return remaining == 0U;
       }
@@ -322,7 +369,8 @@ struct BitCursor {
           return true;
         }
         // Frame straddles into the next buffer: require it to be valid before continuing.
-        if (!ActiveBufferValid(data, other_buf) || ActiveBufferPtr(data, other_buf) == 0U ||
+        if (cursor->switched_buffer || !ActiveBufferValid(data, other_buf) ||
+            ActiveBufferPtr(data, other_buf) == 0U ||
             ActiveBufferPacketCount(data, other_buf) == 0U) {
           return false;
         }
@@ -480,12 +528,11 @@ bool XmaContext::ExtractNextFrameFromGuest(const xello::memory::Memory& memory,
   }
 
   if (loop_active && !loop_buf_ptr->has_value()) {
-    const std::uint8_t cur = data->current_buffer;
-    const auto other = static_cast<std::uint8_t>(cur ^ 1U);
-    if (BufferContainsBitOffset(*data, cur, data->loop_start)) {
-      *loop_buf_ptr = cur;
-    } else if (BufferContainsBitOffset(*data, other, data->loop_start)) {
-      *loop_buf_ptr = other;
+    const LoopStartTarget target =
+        ResolveLoopStartTarget(*data, data->current_buffer, std::nullopt);
+    if (target.buf_idx == data->current_buffer &&
+        BufferContainsBitOffset(*data, target.buf_idx, target.bit_offset)) {
+      *loop_buf_ptr = target.buf_idx;
     }
   }
 
@@ -528,6 +575,9 @@ bool XmaContext::ExtractNextFrameFromGuest(const xello::memory::Memory& memory,
         // No new frame starts in this packet; advance by 1 + packet_skip_count packets.
         ++out_frame->packets_crossed;
         if (hdr.packet_skip_count == xma_packet_skip_eos) {
+          if (SwitchToOtherValidBuffer(data, buf_idx, loop_active, loop_buf_ptr)) {
+            continue;
+          }
           loop_buf_ptr->reset();
           SetActiveBufferValid(data, buf_idx, false);
           data->input_buffer_read_offset = 0U;
@@ -587,6 +637,9 @@ bool XmaContext::ExtractNextFrameFromGuest(const xello::memory::Memory& memory,
       ++out_frame->packets_crossed;
 
       if (hdr.packet_skip_count == xma_packet_skip_eos) {
+        if (SwitchToOtherValidBuffer(data, buf_idx, loop_active, loop_buf_ptr)) {
+          continue;
+        }
         loop_buf_ptr->reset();
         SetActiveBufferValid(data, buf_idx, false);
         data->input_buffer_read_offset = 0U;
@@ -635,40 +688,112 @@ bool XmaContext::ExtractNextFrameFromGuest(const xello::memory::Memory& memory,
     out_frame->hit_end_of_stream = read_cursor.hit_eos;
 
     // Evaluate bit-offset loop boundary BEFORE finalizing next read offset, including frames that
-    // straddle input_buffer_0 <-> input_buffer_1.
+    // straddle input_buffer_0 <-> input_buffer_1 and combined 26-bit stream bit offsets.
     // Note: end_bit_offset is exclusive (start bit of the next frame), so strict `>` / `<` avoids
     // triggering early on the frame immediately preceding `loop_end`.
     bool reached_loop_end = false;
     if (loop_active) {
+      const std::uint64_t buf0_total_bits = TotalBufferBits(*data, 0U);
+      const std::uint64_t buf1_total_bits = TotalBufferBits(*data, 1U);
       if (!read_cursor.switched_buffer) {
+        std::uint32_t effective_loop_end = data->loop_end;
+        if (buf_idx == 1U && !BufferContainsBitOffset(*data, 1U, data->loop_end) &&
+            buf0_total_bits > 0ULL &&
+            static_cast<std::uint64_t>(data->loop_end) >= buf0_total_bits &&
+            (static_cast<std::uint64_t>(data->loop_end) - buf0_total_bits) < buf1_total_bits) {
+          effective_loop_end = static_cast<std::uint32_t>(data->loop_end - buf0_total_bits);
+        }
+
+        // Guard against misinterpreting a loop_end pointing into the next valid buffer's straddled
+        // continuation tail [32, 32 + next_hdr.frame_offset_in_bits) as an interior bit of Frame 0.
+        bool loop_end_targets_next_buf_tail = false;
+        const auto other_buf = static_cast<std::uint8_t>(buf_idx ^ 1U);
+        if (start_bit_offset != effective_loop_end && ActiveBufferValid(*data, other_buf) &&
+            ActiveBufferPacketCount(*data, other_buf) > 0U) {
+          std::uint32_t other_pkt0_addr = 0U;
+          if (ValidatePacketGuestAddr(memory, ActiveBufferPtr(*data, other_buf), 0U,
+                                      &other_pkt0_addr)) {
+            const XmaPacketHeader other_hdr =
+                ParseXmaPacketHeader(ReadValidatedGuestBe32(memory, other_pkt0_addr));
+            if (other_hdr.frame_offset_in_bits > 0U &&
+                other_hdr.frame_offset_in_bits < xma_packet_payload_bits &&
+                effective_loop_end >= xma_packet_header_bits &&
+                effective_loop_end < (xma_packet_header_bits + other_hdr.frame_offset_in_bits)) {
+              loop_end_targets_next_buf_tail = true;
+            }
+          }
+        }
+
+        bool end_matches_packet_tail_loop = false;
+        if (!loop_end_targets_next_buf_tail && start_bit_offset < effective_loop_end &&
+            end_in_cursor_buf == effective_loop_end) {
+          // Distinguish `loop_end == start_of_next_frame` (where a valid frame length prefix in
+          // [min_valid_xma_frame_bits, max_valid_xma_frame_bits] immediately follows) from
+          // `loop_end == exclusive_end_of_final_frame` (followed by 0x7FFF sentinel, padding, or
+          // packet EOS boundary).
+          if (read_cursor.hit_eos || read_cursor.switched_buffer) {
+            end_matches_packet_tail_loop = true;
+          } else {
+            BitCursor next_peek = read_cursor;
+            std::array<std::uint8_t, 2> next_len_bytes{};
+            if (!ReadBitsAcrossPackets(memory, *data, &next_peek, xma_frame_length_prefix_bits,
+                                       next_len_bytes.data(), 0U)) {
+              end_matches_packet_tail_loop = true;
+            } else {
+              const std::uint32_t next_len_bits =
+                  ((static_cast<std::uint32_t>(next_len_bytes[0U]) << 7U) |
+                   (static_cast<std::uint32_t>(next_len_bytes[1U]) >> 1U)) &
+                  0x7FFFU;
+              if (next_len_bits == xma_end_of_stream_sentinel ||
+                  next_len_bits < min_valid_xma_frame_bits ||
+                  next_len_bits > max_valid_xma_frame_bits) {
+                end_matches_packet_tail_loop = true;
+              }
+            }
+          }
+        }
+
         reached_loop_end =
-            (start_bit_offset == data->loop_end) ||
-            (start_bit_offset < data->loop_end && end_in_cursor_buf > data->loop_end);
+            (start_bit_offset == effective_loop_end) || end_matches_packet_tail_loop ||
+            (!loop_end_targets_next_buf_tail && start_bit_offset < effective_loop_end &&
+             end_in_cursor_buf > effective_loop_end);
       } else {
         const std::uint64_t start_buf_total_bits =
             static_cast<std::uint64_t>(pkt_count) * xma_packet_size_bits;
+        const std::uint64_t next_buf_total_bits = TotalBufferBits(*data, read_cursor.buf_idx);
+        std::uint32_t loop_end_in_next_buf = data->loop_end;
+        if (!BufferContainsBitOffset(*data, buf_idx, data->loop_end) &&
+            !BufferContainsBitOffset(*data, read_cursor.buf_idx, data->loop_end) &&
+            static_cast<std::uint64_t>(data->loop_end) >= start_buf_total_bits &&
+            (static_cast<std::uint64_t>(data->loop_end) - start_buf_total_bits) <
+                next_buf_total_bits) {
+          loop_end_in_next_buf = static_cast<std::uint32_t>(data->loop_end - start_buf_total_bits);
+        }
         const bool crossed_in_start_buf =
             (start_bit_offset == data->loop_end) ||
             (start_bit_offset < data->loop_end &&
-             static_cast<std::uint64_t>(data->loop_end) < start_buf_total_bits);
+             static_cast<std::uint64_t>(data->loop_end) <= start_buf_total_bits);
         const bool crossed_in_next_buf = (end_in_cursor_buf > xma_packet_header_bits) &&
-                                         (data->loop_end >= xma_packet_header_bits) &&
-                                         (data->loop_end < end_in_cursor_buf);
+                                         (loop_end_in_next_buf >= xma_packet_header_bits) &&
+                                         (loop_end_in_next_buf < end_in_cursor_buf);
         reached_loop_end = crossed_in_start_buf || crossed_in_next_buf;
       }
     }
 
     if (reached_loop_end) {
       out_frame->crossed_loop_end = true;
+      out_frame->hit_end_of_stream = false;
       if (data->loop_count != xma_infinite_loop_count) {
         --data->loop_count;
       }
-      const std::uint8_t restart_buf = ResolveLoopStartBuffer(*data, buf_idx, *loop_buf_ptr);
-      data->input_buffer_read_offset = data->loop_start;
-      SetActiveBufferValid(data, restart_buf, true);
-      data->current_buffer = restart_buf;
+      const LoopStartTarget restart = ResolveLoopStartTarget(*data, buf_idx, *loop_buf_ptr);
+      data->input_buffer_read_offset = restart.bit_offset;
+      SetActiveBufferValid(data, restart.buf_idx, true);
+      data->current_buffer = restart.buf_idx;
       if (data->loop_count == 0U) {
         loop_buf_ptr->reset();
+      } else {
+        *loop_buf_ptr = restart.buf_idx;
       }
     } else if (read_cursor.hit_eos) {
       loop_buf_ptr->reset();
@@ -725,7 +850,7 @@ void XmaContext::Initialize(std::uint32_t context_id, xello::memory::Memory* mem
   }
 
   DestroyCodecContextLocked();
-  // Pre-allocate fixed scratch storage and reusable AVFrame/AVPacket off the RT interval thread.
+  // Pre-allocate fixed scratch storage and reusable AVFrame/AVPacket off the decode worker thread.
   (void)EnsureScratchAllocatedLocked();
   if (scratch_ != nullptr) {
     scratch_->ResetBuffers();
@@ -735,6 +860,11 @@ void XmaContext::Initialize(std::uint32_t context_id, xello::memory::Memory* mem
   }
   if (av_packet_ == nullptr) {
     av_packet_ = av_packet_alloc();
+  }
+  if (guest_ptr_ != 0U && memory_->IsInitialized() &&
+      IsGuestRangeValid(*memory_, guest_ptr_, xma_context_guest_bytes, /*require_write=*/false)) {
+    const XmaContextData init_data = XmaContextData::LoadFromGuest(*memory_, guest_ptr_);
+    (void)EnsureCodecInitializedLocked(init_data);
   }
 }
 
@@ -795,7 +925,15 @@ void XmaContext::Clear() noexcept {
   frames_sent_since_flush_ = 0U;
   xma1_seq_num_ = 0U;
   loop_start_buffer_.reset();
-  DestroyCodecContextLocked();
+  if (av_ctx_ != nullptr) {
+    avcodec_flush_buffers(av_ctx_);
+  }
+  if (av_packet_ != nullptr) {
+    av_packet_unref(av_packet_);
+  }
+  if (av_frame_ != nullptr) {
+    av_frame_unref(av_frame_);
+  }
   if (memory_ != nullptr && memory_->IsInitialized() && guest_ptr_ != 0U &&
       IsGuestRangeValid(*memory_, guest_ptr_, xma_context_guest_bytes, /*require_write=*/true)) {
     memory_->ZeroGuest(guest_ptr_, xma_context_guest_bytes);
@@ -865,6 +1003,7 @@ bool XmaContext::EnsureScratchAllocatedLocked() noexcept {
 }
 
 void XmaContext::DestroyCodecContextLocked() noexcept {
+  codec_ready_.store(false, std::memory_order_release);
   if (av_ctx_ != nullptr) {
     avcodec_free_context(&av_ctx_);
   }
@@ -963,6 +1102,11 @@ bool XmaContext::EnsureCodecInitializedLocked(const XmaContextData& data) noexce
     av_ctx_->extradata_size = static_cast<int>(xma1_extradata_size);
   }
 
+  // Disable FFmpeg's automatic 64-sample first-packet strip (`wmaprodec.c:1847` `skip_samples=64`)
+  // so every decoded XMA1/XMA2 frame aligns to exact 512-sample (4 x 128-sample subframe) units.
+  av_ctx_->flags2 = static_cast<int>(static_cast<unsigned int>(av_ctx_->flags2) |
+                                     static_cast<unsigned int>(AV_CODEC_FLAG2_SKIP_MANUAL));
+
   if (avcodec_open2(av_ctx_, codec, nullptr) < 0) {
     DestroyCodecContextLocked();
     return false;
@@ -971,13 +1115,16 @@ bool XmaContext::EnsureCodecInitializedLocked(const XmaContextData& data) noexce
   codec_sample_rate_ = rate;
   codec_is_stereo_ = data.is_stereo;
   codec_is_xma1_ = data.is_xma1;
+  codec_ready_.store(true, std::memory_order_release);
   frames_sent_since_flush_ = 0U;
   xma1_seq_num_ = 0U;
+  if (scratch_ != nullptr) {
+    scratch_->ResetFrameWindows();
+  }
   return true;
 }
 
-void XmaContext::AppendDecodedAvFrameLocked(const AVFrame* av_frame, bool is_stereo,
-                                            std::uint32_t max_subframes) noexcept {
+void XmaContext::AppendDecodedAvFrameLocked(const AVFrame* av_frame, bool is_stereo) noexcept {
   if (av_frame == nullptr || av_frame->nb_samples <= 0 || scratch_ == nullptr) {
     return;
   }
@@ -991,47 +1138,35 @@ void XmaContext::AppendDecodedAvFrameLocked(const AVFrame* av_frame, bool is_ste
   }
 
   const auto nb_samples = static_cast<std::uint32_t>(av_frame->nb_samples);
-  const std::uint32_t sample_cap =
-      (max_subframes > 0U && max_subframes < xma_subframes_per_frame)
-          ? std::min(nb_samples, max_subframes * xma_samples_per_subframe)
-          : nb_samples;
+  const std::size_t samples_per_sf = static_cast<std::size_t>(xma_samples_per_subframe) * channels;
 
-  for (std::uint32_t i = 0U; i < sample_cap; ++i) {
-    if ((scratch_->partial_pcm_count + channels) > max_partial_pcm_samples) {
-      break;
-    }
+  for (std::uint32_t i = 0U; i < nb_samples; ++i) {
     scratch_->partial_pcm_accum[scratch_->partial_pcm_count++] = FloatToPcm16(ch0[i]);
     if (is_stereo) {
       scratch_->partial_pcm_accum[scratch_->partial_pcm_count++] = FloatToPcm16(ch1[i]);
     }
-  }
-
-  const std::size_t samples_per_sf = static_cast<std::size_t>(xma_samples_per_subframe) * channels;
-  std::size_t consumed = 0U;
-  while ((scratch_->partial_pcm_count - consumed) >= samples_per_sf) {
-    if (subframe_skip_remaining_ > 0U) {
-      --subframe_skip_remaining_;
-    } else {
-      DecodedSubframe sf{};
-      sf.is_stereo = is_stereo;
-      std::memcpy(sf.samples.data(), scratch_->partial_pcm_accum.data() + consumed,
-                  samples_per_sf * sizeof(std::int16_t));
-      scratch_->PushPendingSubframe(sf);
+    if (scratch_->partial_pcm_count >= samples_per_sf) {
+      if (scratch_->subframe_in_frame == 0U) {
+        scratch_->active_window = scratch_->PopFrameWindowOrDefault();
+      }
+      const std::uint8_t sf_idx = scratch_->subframe_in_frame;
+      if (sf_idx >= scratch_->active_window.skip_subframes &&
+          sf_idx < scratch_->active_window.end_subframe) {
+        DecodedSubframe sf{};
+        sf.is_stereo = is_stereo;
+        std::memcpy(sf.samples.data(), scratch_->partial_pcm_accum.data(),
+                    samples_per_sf * sizeof(std::int16_t));
+        scratch_->PushPendingSubframe(sf);
+      }
+      scratch_->subframe_in_frame =
+          static_cast<std::uint8_t>((sf_idx + 1U) % xma_subframes_per_frame);
+      scratch_->partial_pcm_count = 0U;
     }
-    consumed += samples_per_sf;
-  }
-  if (consumed > 0U) {
-    const std::size_t remaining = scratch_->partial_pcm_count - consumed;
-    if (remaining > 0U) {
-      std::memmove(scratch_->partial_pcm_accum.data(),
-                   scratch_->partial_pcm_accum.data() + consumed, remaining * sizeof(std::int16_t));
-    }
-    scratch_->partial_pcm_count = remaining;
   }
 }
 
 bool XmaContext::DecodeExtractedFrameLocked(const ExtractedFrame& frame, const XmaContextData& data,
-                                            std::uint32_t max_subframes_for_frame,
+                                            FrameSubframeWindow window,
                                             bool* out_recovered_silence) noexcept {
   if (out_recovered_silence != nullptr) {
     *out_recovered_silence = false;
@@ -1069,13 +1204,14 @@ bool XmaContext::DecodeExtractedFrameLocked(const ExtractedFrame& frame, const X
   av_packet_->data = scratch_->av_packet_scratch.data();
   av_packet_->size = static_cast<int>(xma_packet_size_bytes);
 
-  const int send_ret = avcodec_send_packet(av_ctx_, av_packet_);
-  if (send_ret < 0) {
-    // Clean silence recovery: flush libavcodec so malformed packets never permanently mute context.
+  const auto push_recovery_silence = [&]() noexcept {
     avcodec_flush_buffers(av_ctx_);
     frames_sent_since_flush_ = 0U;
+    scratch_->ResetFrameWindows();
     const std::uint32_t sf_count =
-        (max_subframes_for_frame > 0U) ? max_subframes_for_frame : xma_subframes_per_frame;
+        (window.end_subframe > window.skip_subframes)
+            ? static_cast<std::uint32_t>(window.end_subframe - window.skip_subframes)
+            : 0U;
     for (std::uint32_t i = 0U; i < sf_count; ++i) {
       DecodedSubframe silent_sf{};
       silent_sf.is_stereo = data.is_stereo;
@@ -1084,33 +1220,29 @@ bool XmaContext::DecodeExtractedFrameLocked(const ExtractedFrame& frame, const X
     if (out_recovered_silence != nullptr) {
       *out_recovered_silence = true;
     }
+  };
+
+  const int send_ret = avcodec_send_packet(av_ctx_, av_packet_);
+  if (send_ret < 0) {
+    // Clean silence recovery: flush libavcodec so malformed packets never permanently mute context.
+    push_recovery_silence();
     return false;
   }
 
+  scratch_->PushFrameWindow(window);
   ++frames_sent_since_flush_;
   for (;;) {
     av_frame_unref(av_frame_);
     const int recv_ret = avcodec_receive_frame(av_ctx_, av_frame_);
     if (recv_ret == 0) {
-      AppendDecodedAvFrameLocked(av_frame_, data.is_stereo, max_subframes_for_frame);
+      AppendDecodedAvFrameLocked(av_frame_, data.is_stereo);
       continue;
     }
     if (recv_ret == AVERROR(EAGAIN) || recv_ret == AVERROR_EOF) {
       break;
     }
     // Decode error during frame receive -> flush and recover cleanly with silence.
-    avcodec_flush_buffers(av_ctx_);
-    frames_sent_since_flush_ = 0U;
-    const std::uint32_t sf_count =
-        (max_subframes_for_frame > 0U) ? max_subframes_for_frame : xma_subframes_per_frame;
-    for (std::uint32_t i = 0U; i < sf_count; ++i) {
-      DecodedSubframe silent_sf{};
-      silent_sf.is_stereo = data.is_stereo;
-      scratch_->PushPendingSubframe(silent_sf);
-    }
-    if (out_recovered_silence != nullptr) {
-      *out_recovered_silence = true;
-    }
+    push_recovery_silence();
     return false;
   }
 
@@ -1127,7 +1259,7 @@ void XmaContext::FlushCodecLocked(const XmaContextData& data) noexcept {
       av_frame_unref(av_frame_);
       const int recv_ret = avcodec_receive_frame(av_ctx_, av_frame_);
       if (recv_ret == 0) {
-        AppendDecodedAvFrameLocked(av_frame_, data.is_stereo, xma_subframes_per_frame);
+        AppendDecodedAvFrameLocked(av_frame_, data.is_stereo);
         continue;
       }
       break;
@@ -1139,9 +1271,12 @@ void XmaContext::FlushCodecLocked(const XmaContextData& data) noexcept {
     const std::uint32_t channels = data.is_stereo ? 2U : 1U;
     const std::size_t samples_per_sf =
         static_cast<std::size_t>(xma_samples_per_subframe) * channels;
-    if (subframe_skip_remaining_ > 0U) {
-      --subframe_skip_remaining_;
-    } else {
+    if (scratch_->subframe_in_frame == 0U) {
+      scratch_->active_window = scratch_->PopFrameWindowOrDefault();
+    }
+    const std::uint8_t sf_idx = scratch_->subframe_in_frame;
+    if (sf_idx >= scratch_->active_window.skip_subframes &&
+        sf_idx < scratch_->active_window.end_subframe) {
       DecodedSubframe tail{};
       tail.is_stereo = data.is_stereo;
       const std::size_t copy_count = std::min(scratch_->partial_pcm_count, samples_per_sf);
@@ -1149,11 +1284,11 @@ void XmaContext::FlushCodecLocked(const XmaContextData& data) noexcept {
                   copy_count * sizeof(std::int16_t));
       scratch_->PushPendingSubframe(tail);
     }
-    scratch_->partial_pcm_count = 0U;
   }
 
   avcodec_flush_buffers(av_ctx_);
   frames_sent_since_flush_ = 0U;
+  scratch_->ResetFrameWindows();
 }
 
 std::uint32_t XmaContext::DrainPendingSubframesToGuestLocked(
@@ -1335,7 +1470,7 @@ XmaWorkResult XmaContext::Work(bool non_blocking) {
       !allocated_.load(std::memory_order_acquire) || memory_ == nullptr ||
       !memory_->IsInitialized() || guest_ptr_ == 0U ||
       !IsGuestRangeValid(*memory_, guest_ptr_, xma_context_guest_bytes, /*require_write=*/true) ||
-      !EnsureScratchAllocatedLocked()) {
+      (non_blocking ? (scratch_ == nullptr) : !EnsureScratchAllocatedLocked())) {
     return result;
   }
 
@@ -1364,7 +1499,9 @@ XmaWorkResult XmaContext::Work(bool non_blocking) {
   }
 
   // 2. Decode new XMA2 frames while the guest output ring has space and we have valid input.
-  constexpr std::uint32_t max_frames_per_tick = 16U;
+  // Allow enough frames per tick to warm FFmpeg's 8-frame (4,096-sample) internal FIFO and still
+  // fill a full 31-subframe guest ring even under aggressive loop subframe trimming.
+  constexpr std::uint32_t max_frames_per_tick = 64U;
   for (std::uint32_t iter = 0U;
        iter < max_frames_per_tick && data.output_buffer_valid && written_total < decode_budget;
        ++iter) {
@@ -1410,16 +1547,25 @@ XmaWorkResult XmaContext::Work(bool non_blocking) {
     ++result.frames_decoded;
     ++total_frames_decoded_;
 
-    std::uint32_t max_sf_for_frame = xma_subframes_per_frame;
+    const auto skip_for_frame = static_cast<std::uint8_t>(
+        std::min<std::uint32_t>(subframe_skip_remaining_, xma_subframes_per_frame));
+    subframe_skip_remaining_ -= skip_for_frame;
+
+    auto end_for_frame = static_cast<std::uint8_t>(xma_subframes_per_frame);
     if (extracted.crossed_loop_end) {
-      max_sf_for_frame = static_cast<std::uint32_t>(data.loop_subframe_end) + 1U;
+      end_for_frame = static_cast<std::uint8_t>(std::min<std::uint32_t>(
+          static_cast<std::uint32_t>(data.loop_subframe_end) + 1U, xma_subframes_per_frame));
       ++result.loops_taken;
       ++total_loops_taken_;
     }
 
+    const FrameSubframeWindow frame_win{
+        .skip_subframes = skip_for_frame,
+        .end_subframe = end_for_frame,
+    };
+
     bool recovered_silence = false;
-    const bool ok =
-        DecodeExtractedFrameLocked(extracted, data, max_sf_for_frame, &recovered_silence);
+    const bool ok = DecodeExtractedFrameLocked(extracted, data, frame_win, &recovered_silence);
     if (!ok) {
       data.error_status = static_cast<std::uint8_t>(XmaErrorStatus::kDecodeError);
       data.error_set |= data.error_status;
@@ -1439,8 +1585,9 @@ XmaWorkResult XmaContext::Work(bool non_blocking) {
     }
 
     // If this was the last frame of the stream/buffer, flush FFmpeg's FIFO immediately.
-    if (extracted.hit_end_of_stream ||
-        (!data.input_buffer_0_valid && !data.input_buffer_1_valid && data.loop_count == 0U)) {
+    if (!extracted.crossed_loop_end &&
+        (extracted.hit_end_of_stream ||
+         (!data.input_buffer_0_valid && !data.input_buffer_1_valid && data.loop_count == 0U))) {
       FlushCodecLocked(data);
     }
 

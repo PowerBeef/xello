@@ -21,9 +21,13 @@ void StoreFpResult(PpcEmitContext& ctx, const DecodedInstr& instr, hir::HIRValue
 }
 
 // PowerISA 2.02 single-precision rounding (f64 -> f32 -> f64 under active FPSCR.RN; M-4).
+// Tags the widened kFloat64 value with kKnownExactFloat32 so HIR passes can fuse redundant FCVTs
+// across contiguous single-precision chains (CPU-OPT-10) while keeping unoptimized HIR structural.
 [[nodiscard]] hir::HIRValue* RoundToSingleAsDouble(hir::HIRBuilder& b, hir::HIRValue* val64) {
   hir::HIRValue* f32 = b.Convert(val64, hir::TypeName::kFloat32, hir::RoundingMode::kDynamic);
-  return b.Convert(f32, hir::TypeName::kFloat64);
+  hir::HIRValue* widened = b.Convert(f32, hir::TypeName::kFloat64);
+  widened->SetFlag(hir::ValueFlags::kKnownExactFloat32);
+  return widened;
 }
 
 void EmitFpCompare(PpcEmitContext& ctx, const DecodedInstr& instr) {
@@ -169,7 +173,9 @@ bool EmitFpuInstruction(PpcEmitContext& ctx, const DecodedInstr& instr) {
     case PpcOpcode::kFrsp: {
       hir::HIRValue* f32 =
           b.Convert(ctx.LoadFpr(instr.rb), hir::TypeName::kFloat32, hir::RoundingMode::kDynamic);
-      StoreFpResult(ctx, instr, b.Convert(f32, hir::TypeName::kFloat64));
+      hir::HIRValue* widened = b.Convert(f32, hir::TypeName::kFloat64);
+      widened->SetFlag(hir::ValueFlags::kKnownExactFloat32);
+      StoreFpResult(ctx, instr, widened);
       return true;
     }
 

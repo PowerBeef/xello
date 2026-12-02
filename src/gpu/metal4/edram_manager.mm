@@ -690,6 +690,7 @@ struct EdramManager::Impl {
   std::unordered_map<TilePsoKey, id<MTLRenderPipelineState>, TilePsoKeyHash> tile_psos;
   std::unordered_map<SurfaceCacheKey, CachedEdramSurface, SurfaceCacheKeyHash> surface_cache;
   std::vector<LiveTierASurfaceRecord> live_tier_a_surfaces;
+  std::vector<LiveTierASurfaceRecord> sync_scratch;
   std::uint64_t use_seq = 0U;
 
   // Pre-allocated per-MSAA-count MTL4RenderPassDescriptors (0=1x, 1=2x, 2=4x; zero steady-state
@@ -878,15 +879,14 @@ struct EdramManager::Impl {
     // Materialize every live persistent Tier-A surface into the 10 MiB raw eDRAM buffer on
     // Tier-A -> Tier-B transition so any aliased or subsequent Tier-B ROV pass observes exact
     // tile bytes (explicitly cleared surfaces in the incoming pass are overwritten right after).
-    std::vector<LiveTierASurfaceRecord> to_sync;
-    to_sync.reserve(live_tier_a_surfaces.size());
+    sync_scratch.clear();
     for (const auto& rec : live_tier_a_surfaces) {
       if (rec.texture != nil && rec.texture.storageMode != MTLStorageModeMemoryless &&
           rec.tile_count > 0U) {
-        to_sync.push_back(rec);
+        sync_scratch.push_back(rec);
       }
     }
-    if (to_sync.empty()) {
+    if (sync_scratch.empty()) {
       return false;
     }
 
@@ -919,7 +919,7 @@ struct EdramManager::Impl {
     const std::uint64_t raw_edram_addr = rov_engine->raw_edram_buffer_gpu_address();
     bool synced_any = false;
 
-    for (const auto& rec : to_sync) {
+    for (const auto& rec : sync_scratch) {
       const std::uint32_t w =
           std::min<std::uint32_t>(rec.width, static_cast<std::uint32_t>(rec.texture.width));
       const std::uint32_t h =
@@ -1677,6 +1677,10 @@ bool EdramManager::Initialize(Metal4Context* context, xello::memory::Memory* mem
       return false;
     }
 
+    impl_->tile_psos.reserve(32U);
+    impl_->surface_cache.reserve(32U);
+    impl_->live_tier_a_surfaces.reserve(16U);
+    impl_->sync_scratch.reserve(16U);
     for (auto& rp_slot : impl_->render_pass_descs) {
       rp_slot = [[MTL4RenderPassDescriptor alloc] init];
       rp_slot.supportColorAttachmentMapping = YES;
@@ -1718,6 +1722,7 @@ void EdramManager::Shutdown() {
       (void)impl_->context->DrainCompletedRetirements();
     }
     impl_->live_tier_a_surfaces.clear();
+    impl_->sync_scratch.clear();
     impl_->surface_cache.clear();
     impl_->tile_psos.clear();
     impl_->active_color_textures.fill(nil);

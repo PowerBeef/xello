@@ -26,7 +26,15 @@ int32_t xello_engine_get_input_telemetry(const XelloEngine* engine,
 int32_t xello_engine_get_controller_info(const XelloEngine* engine, uint32_t user_index,
                                          XelloControllerInfo* out_info);
 int32_t xello_engine_set_audio_muted(XelloEngine* engine, uint8_t muted);
+int32_t xello_engine_set_audio_muted_with_source(XelloEngine* engine, uint8_t muted,
+                                                 XelloCVarSource source);
+int32_t xello_engine_set_audio_muted_ex(XelloEngine* engine, uint8_t muted,
+                                        uint8_t is_runtime_override);
 int32_t xello_engine_set_audio_force_stereo(XelloEngine* engine, uint8_t force_stereo);
+int32_t xello_engine_set_audio_force_stereo_with_source(XelloEngine* engine, uint8_t force_stereo,
+                                                        XelloCVarSource source);
+int32_t xello_engine_set_audio_force_stereo_ex(XelloEngine* engine, uint8_t force_stereo,
+                                               uint8_t is_runtime_override);
 XelloGuideButtonAction xello_engine_query_guide_button_action(const XelloEngine* engine);
 int32_t xello_engine_open_guide_button_settings(const XelloEngine* engine, char* error_buffer,
                                                 uint32_t error_buffer_size);
@@ -38,16 +46,48 @@ int32_t xello_engine_set_guide_button_callback(XelloEngine* engine,
 int32_t xello_engine_get_performance_telemetry(const XelloEngine* engine,
                                                XelloPerformanceTelemetry* out_telemetry);
 int32_t xello_engine_set_upscaler_mode(XelloEngine* engine, XelloUpscalerMode mode);
+int32_t xello_engine_set_upscaler_mode_with_source(XelloEngine* engine, XelloUpscalerMode mode,
+                                                   XelloCVarSource source);
+int32_t xello_engine_set_upscaler_mode_ex(XelloEngine* engine, XelloUpscalerMode mode,
+                                          uint8_t is_runtime_override);
 int32_t xello_engine_set_frame_interpolation(XelloEngine* engine, uint8_t enabled);
+int32_t xello_engine_set_frame_interpolation_with_source(XelloEngine* engine, uint8_t enabled,
+                                                         XelloCVarSource source);
+int32_t xello_engine_set_frame_interpolation_ex(XelloEngine* engine, uint8_t enabled,
+                                                uint8_t is_runtime_override);
 int32_t xello_engine_set_hdr_edr(XelloEngine* engine, uint8_t enabled);
+int32_t xello_engine_set_hdr_edr_with_source(XelloEngine* engine, uint8_t enabled,
+                                             XelloCVarSource source);
+int32_t xello_engine_set_hdr_edr_ex(XelloEngine* engine, uint8_t enabled,
+                                    uint8_t is_runtime_override);
 int32_t xello_engine_set_target_fps(XelloEngine* engine, uint32_t target_fps);
+int32_t xello_engine_set_target_fps_with_source(XelloEngine* engine, uint32_t target_fps,
+                                                XelloCVarSource source);
+int32_t xello_engine_set_target_fps_ex(XelloEngine* engine, uint32_t target_fps,
+                                       uint8_t is_runtime_override);
 int32_t xello_engine_set_resolution_scale(XelloEngine* engine, uint32_t scale);
+int32_t xello_engine_set_resolution_scale_with_source(XelloEngine* engine, uint32_t scale,
+                                                      XelloCVarSource source);
+int32_t xello_engine_set_resolution_scale_ex(XelloEngine* engine, uint32_t scale,
+                                             uint8_t is_runtime_override);
 uint32_t xello_engine_get_resolution_scale(const XelloEngine* engine);
 int32_t xello_engine_set_rumble_enabled(XelloEngine* engine, uint8_t enabled);
+int32_t xello_engine_set_rumble_enabled_with_source(XelloEngine* engine, uint8_t enabled,
+                                                    XelloCVarSource source);
+int32_t xello_engine_set_rumble_enabled_ex(XelloEngine* engine, uint8_t enabled,
+                                           uint8_t is_runtime_override);
 uint8_t xello_engine_get_rumble_enabled(const XelloEngine* engine);
 int32_t xello_engine_set_aot_cache_enabled(XelloEngine* engine, uint8_t enabled);
+int32_t xello_engine_set_aot_cache_enabled_with_source(XelloEngine* engine, uint8_t enabled,
+                                                       XelloCVarSource source);
+int32_t xello_engine_set_aot_cache_enabled_ex(XelloEngine* engine, uint8_t enabled,
+                                              uint8_t is_runtime_override);
 uint8_t xello_engine_get_aot_cache_enabled(const XelloEngine* engine);
 int32_t xello_engine_set_shader_cache_enabled(XelloEngine* engine, uint8_t enabled);
+int32_t xello_engine_set_shader_cache_enabled_with_source(XelloEngine* engine, uint8_t enabled,
+                                                          XelloCVarSource source);
+int32_t xello_engine_set_shader_cache_enabled_ex(XelloEngine* engine, uint8_t enabled,
+                                                 uint8_t is_runtime_override);
 uint8_t xello_engine_get_shader_cache_enabled(const XelloEngine* engine);
 int32_t xello_engine_attach_metal_layer(XelloEngine* engine, void* ca_metal_layer);
 int32_t xello_engine_detach_metal_layer(XelloEngine* engine);
@@ -78,14 +118,20 @@ int32_t xello_engine_set_state_change_callback(XelloEngine* engine,
 int32_t xello_engine_set_edram_mode(XelloEngine* engine, XelloEdramMode mode);
 int32_t xello_engine_set_edram_mode_with_source(XelloEngine* engine, XelloEdramMode mode,
                                                 XelloCVarSource source);
+int32_t xello_engine_set_edram_mode_ex(XelloEngine* engine, XelloEdramMode mode,
+                                       uint8_t is_runtime_override);
 XelloEdramMode xello_engine_get_edram_mode(const XelloEngine* engine);
 int32_t xello_engine_set_readback_mode(XelloEngine* engine, XelloReadbackMode mode);
 int32_t xello_engine_set_readback_mode_with_source(XelloEngine* engine, XelloReadbackMode mode,
                                                    XelloCVarSource source);
+int32_t xello_engine_set_readback_mode_ex(XelloEngine* engine, XelloReadbackMode mode,
+                                          uint8_t is_runtime_override);
 XelloReadbackMode xello_engine_get_readback_mode(const XelloEngine* engine);
 int32_t xello_engine_set_license_mask(XelloEngine* engine, uint32_t mask);
 int32_t xello_engine_set_license_mask_with_source(XelloEngine* engine, uint32_t mask,
                                                   XelloCVarSource source);
+int32_t xello_engine_set_license_mask_ex(XelloEngine* engine, uint32_t mask,
+                                         uint8_t is_runtime_override);
 uint32_t xello_engine_get_license_mask(const XelloEngine* engine);
 int32_t xello_engine_read_profile_toml(const char* profiles_dir, uint32_t title_id, char* out_buf,
                                        uint32_t buf_size);

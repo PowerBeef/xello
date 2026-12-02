@@ -249,3 +249,45 @@ TEST_CASE("Live GuestClock stays strictly monotonic under 6-thread concurrent pa
   SetGuestSystemTimeBase(saved_global_ft + 10'000'000ULL);
   CHECK(QueryGuestSystemTime() >= saved_global_ft + 10'000'000ULL);
 }
+
+TEST_CASE("CPU-OPT-9: GuestClock FastInlineState tracks pause/scale and exact 133/64 identity",
+          "[base][clock][sprint5]") {
+  using namespace xello::base;
+
+  // Synthetic counter source disables fast_inline_ok (since JIT reads hardware CNTVCT_EL0).
+  GuestClock synthetic_clock(&ReadFakeHostCounter, apple_silicon_cntfrq_hz,
+                             unix_to_filetime_epoch_offset);
+  CHECK(synthetic_clock.fast_inline_state()->fast_inline_ok.load() == 0U);
+
+  // Live Apple Silicon 24 MHz clock enables fast_inline_ok in default unpaused 1.0x state.
+  GuestClock live_clock;
+  const auto* fast = live_clock.fast_inline_state();
+  REQUIRE(fast != nullptr);
+  if (QueryHostCounterFrequency() == apple_silicon_cntfrq_hz) {
+    CHECK(fast->fast_inline_ok.load() == 1U);
+    CHECK((fast->seq.load() & 1ULL) == 0ULL);
+
+    live_clock.SetPaused(true);
+    CHECK(fast->fast_inline_ok.load() == 0U);
+    live_clock.SetPaused(false);
+    CHECK(fast->fast_inline_ok.load() == 1U);
+
+    live_clock.SetScale(1.5);
+    CHECK(fast->fast_inline_ok.load() == 0U);
+    live_clock.SetScale(1.0);
+    CHECK(fast->fast_inline_ok.load() == 1U);
+
+    live_clock.Reset();
+    CHECK(fast->fast_inline_ok.load() == 1U);
+  }
+
+  // Verify exact (delta * 133) >> 6 == ScaleHostTicksToGuestTicks(delta, 24'000'000, 1.0)
+  // across boundary and multi-year deltas with zero drift.
+  for (const std::uint64_t delta :
+       {0ULL, 1ULL, 31ULL, 63ULL, 64ULL, 65ULL, 24'000'000ULL, (1ULL << 48U) + 12345ULL}) {
+    const __uint128_t prod =
+        static_cast<__uint128_t>(delta) * static_cast<__uint128_t>(guest_tick_ratio_num);
+    const auto fast_ticks = static_cast<std::uint64_t>(prod >> guest_tick_ratio_shift);
+    CHECK(fast_ticks == ScaleHostTicksToGuestTicks(delta, apple_silicon_cntfrq_hz, 1.0));
+  }
+}

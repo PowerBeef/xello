@@ -457,7 +457,7 @@ void AotCacheManager::WorkerLoop() {
   AotCompiler worker_compiler(backend_->features(), config_.compile_options);
 
   for (;;) {
-    HotFunctionCandidate job{};
+    std::vector<HotFunctionCandidate> batch_jobs;
     std::uint64_t smc_gen_before = 0ULL;
     {
       std::unique_lock lock(queue_mutex_);
@@ -465,37 +465,63 @@ void AotCacheManager::WorkerLoop() {
       if (stop_worker_ && compile_queue_.empty()) {
         return;
       }
-      job = std::move(compile_queue_.front());
-      compile_queue_.pop_front();
+      constexpr std::size_t k_max_batch = 32U;
+      while (!compile_queue_.empty() && batch_jobs.size() < k_max_batch) {
+        batch_jobs.push_back(std::move(compile_queue_.front()));
+        compile_queue_.pop_front();
+      }
       worker_busy_ = true;
       // Snapshot smc_generation() before releasing queue_mutex_ so any SMC invalidation during
       // background compilation discards the stale pre-SMC Tier-2 image (BUG-04).
       smc_gen_before = backend_ != nullptr ? backend_->code_cache().smc_generation() : 0ULL;
     }
 
-    if (backend_ != nullptr && backend_->memory() != nullptr) {
-      AotCompileResult res = worker_compiler.CompileGuestFunction(
-          *backend_->memory(), job.guest_addr, job.guest_end_addr, job.indirect_sites);
-      if (res.ok) {
-        bool staged = false;
-        {
-          std::scoped_lock lock(archive_mutex_);
-          if (backend_->code_cache().smc_generation() == smc_gen_before) {
-            staged_functions_.insert_or_assign(res.function.guest_addr, std::move(res.function));
-            ++archive_revision_;
-            archive_dirty_ = true;
-            staged = true;
-          }
+    if (backend_ != nullptr && backend_->memory() != nullptr && !batch_jobs.empty()) {
+      std::vector<AotCompileResult> results;
+      if (batch_jobs.size() == 1U) {
+        results.push_back(worker_compiler.CompileGuestFunction(
+            *backend_->memory(), batch_jobs[0].guest_addr, batch_jobs[0].guest_end_addr,
+            batch_jobs[0].indirect_sites));
+      } else {
+        // CPU-OPT-8: Compile queued hot functions as an interprocedural batch so cross-call
+        // Xbox 360 ABI summaries eliminate redundant PPCContext flushes & reloads!
+        std::vector<AotBatchFunctionInput> inputs;
+        inputs.reserve(batch_jobs.size());
+        for (const auto& j : batch_jobs) {
+          inputs.push_back(AotBatchFunctionInput{
+              .start_addr = j.guest_addr,
+              .end_addr = j.guest_end_addr,
+              .indirect_sites = j.indirect_sites,
+          });
         }
-        if (staged) {
-          bg_compiled_count_.fetch_add(1U, std::memory_order_relaxed);
+        results = std::move(
+            worker_compiler.CompileGuestFunctionBatch(*backend_->memory(), inputs).results);
+      }
+
+      for (std::size_t i = 0U; i < batch_jobs.size(); ++i) {
+        auto& res = results[i];
+        const auto& job = batch_jobs[i];
+        if (res.ok) {
+          bool staged = false;
+          {
+            std::scoped_lock lock(archive_mutex_);
+            if (backend_->code_cache().smc_generation() == smc_gen_before) {
+              staged_functions_.insert_or_assign(res.function.guest_addr, std::move(res.function));
+              ++archive_revision_;
+              archive_dirty_ = true;
+              staged = true;
+            }
+          }
+          if (staged) {
+            bg_compiled_count_.fetch_add(1U, std::memory_order_relaxed);
+          } else {
+            profiler_.ClearCompiledMark(job.guest_addr);
+            smc_discarded_compiles_.fetch_add(1U, std::memory_order_relaxed);
+          }
         } else {
           profiler_.ClearCompiledMark(job.guest_addr);
-          smc_discarded_compiles_.fetch_add(1U, std::memory_order_relaxed);
+          bg_failed_count_.fetch_add(1U, std::memory_order_relaxed);
         }
-      } else {
-        profiler_.ClearCompiledMark(job.guest_addr);
-        bg_failed_count_.fetch_add(1U, std::memory_order_relaxed);
       }
     }
 

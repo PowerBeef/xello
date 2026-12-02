@@ -129,7 +129,8 @@ bool A64Emitter::EmitCtrlInstr(const hir::HIRInstr* instr) {
       const bool is_tail_or_noreturn =
           hir::HasCallFlag(static_cast<hir::CallFlags>(instr->flags), hir::CallFlags::kTail) ||
           hir::HasCallFlag(static_cast<hir::CallFlags>(instr->flags), hir::CallFlags::kNoReturn);
-      const LiveSaveState live = is_tail_or_noreturn ? LiveSaveState{} : ComputeLiveAcross(instr);
+      const LiveSaveState live =
+          is_tail_or_noreturn ? LiveSaveState{} : ComputeLiveAcross(instr, /*is_cpp_helper=*/false);
 
       // Load 32-bit guest target address into w16 (ResolveFunctionThunk input convention!).
       if (op == hir::Opcode::kCall) {
@@ -139,17 +140,16 @@ bool A64Emitter::EmitCtrlInstr(const hir::HIRInstr* instr) {
         }
         EmitLoadImm32(cg.w16, target_addr);
 
-        // CPU-OPT-3: Streamlined Tier-1 direct kCall fast path!
-        // Since `target_addr` is a compile-time constant, check alignment and indirection bounds
-        // statically and index x23 directly via constant slot byte offset (eliminating 9 insns,
-        // 2 conditional branches, and w0 clobber while keeping 100% SMC invalidation safety!).
+        // CPU-OPT-3 + CPU-OPT-6: Streamlined Tier-1 direct kCall fast path with cold
+        // ResolveFunctionThunk load split after EmitEpilogue() so warm calls stay contiguous!
         const bool in_indir_table =
             (env_.code_cache != nullptr && env_.code_cache->guest_code_size() > 0U &&
              (target_addr & 3U) == 0U && target_addr >= env_.code_cache->guest_code_base() &&
              (target_addr - env_.code_cache->guest_code_base()) <
                  env_.code_cache->guest_code_size());
         if (in_indir_table) {
-          Label call_target;
+          Label& cold_resolve = NewColdLabel();
+          Label& call_target = NewColdLabel();
           const std::uint64_t slot_byte_offset =
               static_cast<std::uint64_t>(target_addr - env_.code_cache->guest_code_base()) * 2ULL;
           if (slot_byte_offset <= 32760ULL) {
@@ -158,9 +158,22 @@ bool A64Emitter::EmitCtrlInstr(const hir::HIRInstr* instr) {
             EmitLoadImm64(cg.x17, slot_byte_offset);
             cg.ldr(cg.x17, ptr(cg.x23, cg.x17));
           }
-          cg.cbnz(cg.x17, call_target);
-          EmitLoadImm64(cg.x17, reinterpret_cast<std::uintptr_t>(env_.resolve_function_thunk));
+          if (!use_long_branches_) {
+            cg.cbz(cg.x17, cold_resolve);
+          } else {
+            Label hit;
+            cg.cbnz(cg.x17, hit);
+            cg.b(cold_resolve);
+            cg.L(hit);
+          }
           cg.L(call_target);
+          DeferColdStub([this, &cold_resolve, &call_target]() {
+            CodeGenerator& cold_cg = Asm();
+            cold_cg.L(cold_resolve);
+            EmitLoadImm64(cold_cg.x17,
+                          reinterpret_cast<std::uintptr_t>(env_.resolve_function_thunk));
+            cold_cg.b(call_target);
+          });
         } else {
           EmitLoadImm64(cg.x17, reinterpret_cast<std::uintptr_t>(env_.resolve_function_thunk));
         }
@@ -186,21 +199,17 @@ bool A64Emitter::EmitCtrlInstr(const hir::HIRInstr* instr) {
         EmitSaveLiveRegs(live);
       }
 
-      // Fast indirection-table dispatch via pinned x23:
-      //   if (guest_addr in [base, base + size) && (guest_addr & 3) == 0):
-      //     host_ptr = x23[(guest_addr - base) >> 2]
-      //     if (host_ptr != nullptr) blr/br host_ptr
-      //   fallback -> blr/br ResolveFunctionThunk (w16 = guest_addr)
-      Label slow_resolve;
-      Label call_target;
-
+      // Fast indirection-table dispatch via pinned x23 with slow_resolve placed after
+      // EmitEpilogue() (CPU-OPT-6):
       if (env_.code_cache != nullptr && env_.code_cache->guest_code_size() > 0U) {
+        Label& slow_resolve = NewColdLabel();
+        Label& call_target = NewColdLabel();
         const std::uint32_t code_base = env_.code_cache->guest_code_base();
         const std::uint32_t code_size = env_.code_cache->guest_code_size();
 
         // Check alignment (guest_addr & 3) == 0
         cg.tst(cg.w16, 3U);
-        cg.b(NE, slow_resolve);
+        EmitCondBranch(NE, slow_resolve);
 
         // Compute offset = guest_addr - code_base in w17
         EmitLoadImm32(cg.w17, code_base);
@@ -209,18 +218,30 @@ bool A64Emitter::EmitCtrlInstr(const hir::HIRInstr* instr) {
         // Bounds check offset < code_size (unsigned compare)
         EmitLoadImm32(cg.w0, code_size);  // x0 was saved in live regs above (or dead on tail)
         cg.cmp(cg.w17, cg.w0);
-        cg.b(HS, slow_resolve);
+        EmitCondBranch(HS, slow_resolve);
 
         // Slot index = offset >> 2; byte offset = slot << 3 = (offset >> 2) << 3.
         cg.lsr(cg.w17, cg.w17, 2U);
         cg.ldr(cg.x17, ptr(cg.x23, cg.x17, LSL, 3U));
-        cg.cbnz(cg.x17, call_target);
+        if (!use_long_branches_) {
+          cg.cbz(cg.x17, slow_resolve);
+        } else {
+          Label hit;
+          cg.cbnz(cg.x17, hit);
+          cg.b(slow_resolve);
+          cg.L(hit);
+        }
+        cg.L(call_target);
+        DeferColdStub([this, &slow_resolve, &call_target]() {
+          CodeGenerator& cold_cg = Asm();
+          cold_cg.L(slow_resolve);
+          EmitLoadImm64(cold_cg.x17, reinterpret_cast<std::uintptr_t>(env_.resolve_function_thunk));
+          cold_cg.b(call_target);
+        });
+      } else {
+        EmitLoadImm64(cg.x17, reinterpret_cast<std::uintptr_t>(env_.resolve_function_thunk));
       }
 
-      cg.L(slow_resolve);
-      EmitLoadImm64(cg.x17, reinterpret_cast<std::uintptr_t>(env_.resolve_function_thunk));
-
-      cg.L(call_target);
       if (is_tail_or_noreturn) {
         // True tail call (CPU-OPT-3 / C-2): tear down frame without clobbering w16
         // (ResolveFunctionThunk guest_addr) or x17 (host target) and tail-branch via BR!
@@ -280,41 +301,65 @@ bool A64Emitter::EmitCtrlInstr(const hir::HIRInstr* instr) {
     }
 
     case hir::Opcode::kTrap: {
-      if (ModuleHasVmxFp()) {
-        EnsureFpcrMode(FpcrMode::kScalar);
-      }
       const auto trap_code = static_cast<std::uint32_t>(instr->src1.imm_u64);
       if (env_.use_hardware_trap_instruction || env_.trap_dispatch_fn == nullptr) {
+        if (ModuleHasVmxFp()) {
+          EnsureFpcrMode(FpcrMode::kScalar);
+        }
         cg.brk(trap_code & 0xFFFFU);
       } else {
+        Label& cold_trap = NewColdLabel();
+        cg.b(cold_trap);
         const LiveSaveState live = ComputeLiveAcross(instr);
-        EmitSaveLiveRegs(live);
-        EmitLoadImm64(cg.x0, reinterpret_cast<std::uintptr_t>(env_.backend_ptr));
-        cg.mov(cg.x1, cg.x19);
-        EmitLoadImm32(cg.w2, trap_code);
-        EmitLoadImm64(cg.x16, reinterpret_cast<std::uintptr_t>(env_.trap_dispatch_fn));
-        cg.blr(cg.x16);
-        EmitRestoreLiveRegs(live);
-        cg.b(EpilogueLabel());
+        DeferColdStub([this, &cold_trap, live, trap_code]() {
+          CodeGenerator& cold_cg = Asm();
+          cold_cg.L(cold_trap);
+          if (ModuleHasVmxFp()) {
+            EnsureFpcrMode(FpcrMode::kScalar);
+          }
+          EmitPushLiveRegs(live);
+          EmitLoadImm64(cold_cg.x0, reinterpret_cast<std::uintptr_t>(env_.backend_ptr));
+          cold_cg.mov(cold_cg.x1, cold_cg.x19);
+          EmitLoadImm32(cold_cg.w2, trap_code);
+          EmitLoadImm64(cold_cg.x16, reinterpret_cast<std::uintptr_t>(env_.trap_dispatch_fn));
+          cold_cg.blr(cold_cg.x16);
+          EmitPopLiveRegs(live);
+          cold_cg.b(EpilogueLabel());
+        });
       }
       return true;
     }
 
     case hir::Opcode::kDebugBreak: {
-      if (ModuleHasVmxFp()) {
-        EnsureFpcrMode(FpcrMode::kScalar);
-      }
       if (env_.use_hardware_trap_instruction || env_.trap_dispatch_fn == nullptr) {
+        if (ModuleHasVmxFp()) {
+          EnsureFpcrMode(FpcrMode::kScalar);
+        }
         cg.brk(0xF000U);
       } else {
+        Label& cold_dbg = NewColdLabel();
+        Label& done_dbg = NewColdLabel();
+        cg.b(cold_dbg);
+        cg.L(done_dbg);
+        if (ModuleHasVmxFp()) {
+          SetCurrentFpcrMode(FpcrMode::kScalar);
+        }
         const LiveSaveState live = ComputeLiveAcross(instr);
-        EmitSaveLiveRegs(live);
-        EmitLoadImm64(cg.x0, reinterpret_cast<std::uintptr_t>(env_.backend_ptr));
-        cg.mov(cg.x1, cg.x19);
-        EmitLoadImm32(cg.w2, 0xF000U);
-        EmitLoadImm64(cg.x16, reinterpret_cast<std::uintptr_t>(env_.trap_dispatch_fn));
-        cg.blr(cg.x16);
-        EmitRestoreLiveRegs(live);
+        DeferColdStub([this, &cold_dbg, &done_dbg, live]() {
+          CodeGenerator& cold_cg = Asm();
+          cold_cg.L(cold_dbg);
+          if (ModuleHasVmxFp()) {
+            EnsureFpcrMode(FpcrMode::kScalar);
+          }
+          EmitPushLiveRegs(live);
+          EmitLoadImm64(cold_cg.x0, reinterpret_cast<std::uintptr_t>(env_.backend_ptr));
+          cold_cg.mov(cold_cg.x1, cold_cg.x19);
+          EmitLoadImm32(cold_cg.w2, 0xF000U);
+          EmitLoadImm64(cold_cg.x16, reinterpret_cast<std::uintptr_t>(env_.trap_dispatch_fn));
+          cold_cg.blr(cold_cg.x16);
+          EmitPopLiveRegs(live);
+          cold_cg.b(done_dbg);
+        });
       }
       return true;
     }

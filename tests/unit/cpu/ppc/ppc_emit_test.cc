@@ -1174,9 +1174,22 @@ struct MiniHirState {
         case hir::Opcode::kDidCarry:
           values[i->dest->ordinal] = carry_flags.at(i->src1.value->ordinal);
           break;
-        case hir::Opcode::kShl:
-          values[i->dest->ordinal] = EvalVal(i->src1.value) << (EvalVal(i->src2.value) & 63U);
+        case hir::Opcode::kShl: {
+          const std::uint32_t bits = hir::TypeBitSize(i->dest->type);
+          const auto mask = xello::base::BitMask<std::uint64_t>(bits);
+          values[i->dest->ordinal] =
+              (EvalVal(i->src1.value) << (EvalVal(i->src2.value) & (bits - 1U))) & mask;
           break;
+        }
+        case hir::Opcode::kSha: {
+          const std::uint32_t bits = hir::TypeBitSize(i->dest->type);
+          const auto mask = xello::base::BitMask<std::uint64_t>(bits);
+          values[i->dest->ordinal] =
+              static_cast<std::uint64_t>(EvalSigned(i->src1.value) >>
+                                         (EvalVal(i->src2.value) & (bits - 1U))) &
+              mask;
+          break;
+        }
         case hir::Opcode::kRotateLeft: {
           const int sh = static_cast<int>(EvalVal(i->src2.value));
           if (i->dest->type == hir::TypeName::kInt32) {
@@ -1221,6 +1234,13 @@ struct MiniHirState {
               xello::base::BitMask<std::uint64_t>(hir::TypeBitSize(i->src1.value->type));
           values[i->dest->ordinal] =
               ((EvalVal(i->src1.value) & mask) == (EvalVal(i->src2.value) & mask)) ? 1ULL : 0ULL;
+          break;
+        }
+        case hir::Opcode::kSelect: {
+          const auto mask = xello::base::BitMask<std::uint64_t>(hir::TypeBitSize(i->dest->type));
+          values[i->dest->ordinal] =
+              ((EvalVal(i->src1.value) != 0ULL) ? EvalVal(i->src2.value) : EvalVal(i->src3.value)) &
+              mask;
           break;
         }
         case hir::Opcode::kConvert: {
@@ -1821,6 +1841,99 @@ TEST_CASE("VMX128 vpermwi128, vupkd3d128, and vpkd3d128 HIR lowering matches Xen
   check_pack_merge_mask(5U, 2U, 1U, {0U, k_m, k_m, 0U});
   check_pack_merge_mask(5U, 2U, 2U, {k_m, k_m, 0U, 0U});
   check_pack_merge_mask(5U, 2U, 3U, {k_m, 0U, 0U, k_m});
+}
+
+TEST_CASE("CPU-OPT-9 & CPU-OPT-13: NEON cmpb lowering and O(log2 N) switch binary search",
+          "[cpu][ppc][sprint5]") {
+  SECTION("CPU-OPT-9: cmpb lowers to 4 SIMD ops (VecSplat x2 + VecCompareEq + VecExtract)") {
+    hir::HIRBuilder builder;
+    PpcFrontendOptions opts{};
+    opts.optimize = false;
+    opts.validate_hir = true;
+
+    // cmpb r5, r3, r4; blr (X-form op=31, RS=3, RA=5, RB=4, xo=508)
+    const std::array<std::uint32_t, 2> slice{EncX(31U, 3U, 5U, 4U, 508U), k_blr};
+    const PpcTranslateResult tr =
+        PpcFrontend::TranslateInstructionSlice(slice, 0x82180000U, builder, opts);
+    REQUIRE(tr.ok);
+
+    CHECK(CountHirOpcode(builder.Module(), hir::Opcode::kVecSplat) == 2U);
+    CHECK(CountHirOpcode(builder.Module(), hir::Opcode::kVecCompareEq) == 1U);
+    CHECK(CountHirOpcode(builder.Module(), hir::Opcode::kVecExtract) == 1U);
+    CHECK(CountHirOpcode(builder.Module(), hir::Opcode::kShr) == 0U);
+
+    std::size_t total_instrs = 0U;
+    for (const hir::HIRInstr* i = builder.Module().EntryBlock()->instr_head; i != nullptr;
+         i = i->next) {
+      ++total_instrs;
+    }
+    // cmpb (7 ops) + unconditional dynamic-blr epilogue check (12 ops) <= 20 ops (vs ~45-op loop).
+    CHECK(total_instrs <= 20U);
+    CHECK(OffsetOfDynamicBlrTargetPc() == 428U);
+  }
+
+  SECTION(
+      "CPU-OPT-13: >= 6 recovered switch targets emit O(log2 N) binary search + HIRSwitchTable") {
+    memory::Memory mem;
+    REQUIRE(mem.Initialize());
+    constexpr std::uint32_t k_base = 0x82190000U;
+    REQUIRE(mem.AllocateAt(k_base, 0x10000U, memory::PageAccess::kExecuteReadWrite));
+
+    constexpr std::uint32_t k_fn = k_base;
+    constexpr std::uint32_t k_tbl = k_base + 0x0100U;
+    // 8-case 32-bit pointer switch table:
+    //   0x00: cmplwi cr0, r3, 7
+    //   0x04: bc 12, 1, +0x64   (bgt -> default at 0x68)
+    //   0x08: lis r10, 0x8219
+    //   0x0C: ori r10, r10, 0x0100
+    //   0x10: rlwinm r11, r3, 2, 0, 29
+    //   0x14: lwzx r12, r10, r11
+    //   0x18: mtspr CTR(9), r12
+    //   0x1C: bctr
+    //   0x20..0x5C: 8 cases (each: li r3, 100+i; blr)
+    //   0x60..0x64: padding nop; b +4
+    //   0x68: li r3, -1; blr (default)
+    std::vector<std::uint32_t> code = {
+        EncD(10U, 0U, 3U, 7),         // 0x00: cmplwi cr0, r3, 7
+        EncBc(12U, 1U, 0x64),         // 0x04: bgt -> 0x68
+        EncD(15U, 10U, 0U, -0x7DE7),  // 0x08: lis r10, 0x8219
+        EncD(24U, 10U, 10U, 0x0100),  // 0x0C: ori r10, r10, 0x0100
+        (21U << 26U) | (3U << 21U) | (11U << 16U) | (2U << 11U) | (29U << 1U),  // 0x10: slwi 2
+        EncX(31U, 12U, 10U, 11U, 23U),  // 0x14: lwzx r12, r10, r11
+        EncSpr(12U, 9U, true, 467U),    // 0x18: mtctr r12
+        k_bctr,                         // 0x1C: bctr
+    };
+    std::vector<std::uint32_t> tbl_entries;
+    for (std::uint32_t i = 0U; i < 8U; ++i) {
+      tbl_entries.push_back(k_fn + 0x20U + i * 8U);
+      code.push_back(EncD(14U, 3U, 0U, static_cast<std::int32_t>(100U + i)));
+      code.push_back(k_blr);
+    }
+    code.push_back(k_nop);                  // 0x60
+    code.push_back(k_nop);                  // 0x64
+    code.push_back(EncD(14U, 3U, 0U, -1));  // 0x68: default
+    code.push_back(k_blr);                  // 0x6C
+
+    WriteWords(mem, k_fn, code);
+    WriteWords(mem, k_tbl, tbl_entries);
+
+    const PpcFunctionCfg scanned = ScanFunction(mem, k_fn, k_tbl);
+    REQUIRE(scanned.switch_tables.size() == 1U);
+
+    hir::HIRBuilder builder;
+    PpcFrontendOptions opts{};
+    opts.optimize = true;
+    opts.validate_hir = true;
+    const PpcTranslateResult tr = PpcFrontend::TranslateFunction(mem, k_fn, k_tbl, builder, opts);
+    REQUIRE(tr.ok);
+    REQUIRE(builder.Module().SwitchTables().size() == 1U);
+    const hir::HIRSwitchTable& st = builder.Module().SwitchTables()[0];
+    CHECK(st.cases.size() == 8U);
+    CHECK(st.root_cmp != nullptr);
+    CHECK(st.default_label != nullptr);
+    // Balanced binary search uses CompareUlt pivots to partition the 8 sorted case targets.
+    CHECK(CountHirOpcode(builder.Module(), hir::Opcode::kCompareUlt) >= 3U);
+  }
 }
 
 }  // namespace

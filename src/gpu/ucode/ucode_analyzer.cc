@@ -27,6 +27,7 @@ struct VFetchStickyState {
   bool src_reg_am = false;
   SwizzleChannel src_channel = SwizzleChannel::kX;
   std::uint8_t stride = 0U;
+  bool is_index_rounded = false;
 };
 
 struct LiftContext {
@@ -451,6 +452,8 @@ void LiftFetchInstruction(const ClauseInstruction& ci, LiftContext& ctx, ShaderB
       ir.src_reg_am = vf.src_reg_am;
       ir.src_channel = static_cast<SwizzleChannel>(vf.src_swiz & 0x3U);
       ir.stride = vf.stride;
+      ir.is_index_rounded = vf.is_index_rounded;
+      ir.uses_latched_vidx = false;
 
       ctx.vfetch_state.valid = true;
       ctx.vfetch_state.fetch_slot = ir.fetch_slot;
@@ -460,14 +463,20 @@ void LiftFetchInstruction(const ClauseInstruction& ci, LiftContext& ctx, ShaderB
       ctx.vfetch_state.src_reg_am = ir.src_reg_am;
       ctx.vfetch_state.src_channel = ir.src_channel;
       ctx.vfetch_state.stride = ir.stride;
+      ctx.vfetch_state.is_index_rounded = ir.is_index_rounded;
     } else if (ctx.vfetch_state.valid) {
+      // On Xenos R500 hardware, vfetch_mini inherits fetch_slot, stride (d2[7:0] is undefined in
+      // vfetch_mini), index rounding, and the latched integer vertex index from the preceding
+      // vfetch_full — even if vfetch_full overwrote src_reg (e.g. `vfetch_full r0, r0.x, vf0`)!
       ir.fetch_slot = ctx.vfetch_state.fetch_slot;
       ir.const_index = ctx.vfetch_state.const_index;
       ir.const_index_sel = ctx.vfetch_state.const_index_sel;
       ir.src_reg = ctx.vfetch_state.src_reg;
       ir.src_reg_am = ctx.vfetch_state.src_reg_am;
       ir.src_channel = ctx.vfetch_state.src_channel;
-      ir.stride = (vf.stride != 0U) ? vf.stride : ctx.vfetch_state.stride;
+      ir.stride = ctx.vfetch_state.stride;
+      ir.is_index_rounded = ctx.vfetch_state.is_index_rounded;
+      ir.uses_latched_vidx = true;
     } else {
       ctx.warnings.push_back(std::format(
           "Slot {}: vfetch_mini encountered without preceding vfetch_full.", ci.slot_index));
@@ -478,6 +487,8 @@ void LiftFetchInstruction(const ClauseInstruction& ci, LiftContext& ctx, ShaderB
       ir.src_reg_am = vf.src_reg_am;
       ir.src_channel = static_cast<SwizzleChannel>(vf.src_swiz & 0x3U);
       ir.stride = vf.stride;
+      ir.is_index_rounded = vf.is_index_rounded;
+      ir.uses_latched_vidx = false;
     }
 
     ir.dst_reg = vf.dst_reg;
@@ -487,7 +498,7 @@ void LiftFetchInstruction(const ClauseInstruction& ci, LiftContext& ctx, ShaderB
     ir.format = vf.format;
     ir.is_signed = vf.is_signed;
     ir.is_normalized = vf.is_normalized;
-    ir.is_index_rounded = vf.is_index_rounded;
+    ir.signed_rf_mode = vf.signed_rf_mode;
     ir.exp_adjust = vf.exp_adjust;
     ir.offset = vf.offset;
     ir.pred_select = vf.pred_select;
@@ -516,6 +527,8 @@ void LiftFetchInstruction(const ClauseInstruction& ci, LiftContext& ctx, ShaderB
     ir.min_filter = tf.min_filter;
     ir.mip_filter = tf.mip_filter;
     ir.aniso_filter = tf.aniso_filter;
+    ir.vol_mag_filter = tf.vol_mag_filter;
+    ir.vol_min_filter = tf.vol_min_filter;
     ir.use_computed_lod = tf.use_computed_lod;
     ir.use_register_lod = tf.use_register_lod;
     ir.use_register_gradients = tf.use_register_gradients;
@@ -1240,7 +1253,7 @@ struct MetadataCollector {
   // Tracks per-channel writes before read (detects PS interpolator inputs r0..r15 accurately even
   // after partial-lane writes like `mov r0.w, c0.x`).
   std::array<std::uint8_t, max_gpr_count> written_gpr_masks{};
-  std::set<std::tuple<std::uint32_t, std::uint8_t, std::int32_t, std::uint8_t, bool, bool>>
+  std::set<std::tuple<std::uint32_t, std::uint8_t, std::int32_t, std::uint8_t, bool, bool, bool>>
       seen_vfetch;
   std::unordered_map<std::uint8_t, TextureBindingRecord> seen_tfetch;
 
@@ -1361,27 +1374,32 @@ struct MetadataCollector {
           if (vf.pred_select) {
             meta.uses_predication = true;
           }
-          const auto src_ch = static_cast<std::uint32_t>(vf.src_channel);
-          const std::uint8_t src_mask =
-              (src_ch < 4U) ? static_cast<std::uint8_t>(1U << src_ch) : 0xFU;
-          RecordGprRead(vf.src_reg, vf.src_reg_am, src_mask);
+          if (!vf.uses_latched_vidx) {
+            const auto src_ch = static_cast<std::uint32_t>(vf.src_channel);
+            const std::uint8_t src_mask =
+                (src_ch < 4U) ? static_cast<std::uint8_t>(1U << src_ch) : 0xFU;
+            RecordGprRead(vf.src_reg, vf.src_reg_am, src_mask);
+          }
           if (!vf.pred_select) {
             RecordGprWrite(vf.dst_reg, vf.dst_reg_am, vf.dst_write_mask);
           } else if (vf.dst_reg < max_gpr_count) {
             meta.max_gpr_used = std::max(meta.max_gpr_used, vf.dst_reg + 1U);
           }
-          const auto key =
-              std::make_tuple(vf.fetch_slot, vf.stride, vf.offset,
-                              static_cast<std::uint8_t>(vf.format), vf.is_signed, vf.is_normalized);
-          if (seen_vfetch.insert(key).second) {
-            meta.vertex_bindings.push_back(VertexBinding{
-                .fetch_slot = vf.fetch_slot,
-                .stride = vf.stride,
-                .offset = vf.offset,
-                .format = vf.format,
-                .is_signed = vf.is_signed,
-                .is_normalized = vf.is_normalized,
-            });
+          if (vf.dst_write_mask != 0U) {
+            const auto key = std::make_tuple(vf.fetch_slot, vf.stride, vf.offset,
+                                             static_cast<std::uint8_t>(vf.format), vf.is_signed,
+                                             vf.is_normalized, vf.signed_rf_mode);
+            if (seen_vfetch.insert(key).second) {
+              meta.vertex_bindings.push_back(VertexBinding{
+                  .fetch_slot = vf.fetch_slot,
+                  .stride = vf.stride,
+                  .offset = vf.offset,
+                  .format = vf.format,
+                  .is_signed = vf.is_signed,
+                  .is_normalized = vf.is_normalized,
+                  .signed_rf_mode = vf.signed_rf_mode,
+              });
+            }
           }
           break;
         }

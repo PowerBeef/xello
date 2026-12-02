@@ -377,6 +377,11 @@ HostTierDefaults RecommendHostTierDefaults(const HostCapabilityProbe& probe,
     out.texture_cache_budget_mib = 1536ULL;
   }
 
+  out.edram_mode = "auto";
+  out.hdr_edr = !constrained_8gib;
+  out.frame_interpolation = false;
+  out.aot_enabled = true;
+
   // Tier-specific GPU presentation & compiler concurrency defaults.
   switch (out.tier) {
     case AppleSiliconTier::kUnsupported:
@@ -431,10 +436,34 @@ HostTierDefaults RecommendHostTierDefaults(const HostCapabilityProbe& probe,
   // Respect explicit CVar / TOML / TitleProfile / Env / CLI / Runtime overrides:
   // Precedence: RuntimeOverride > CLI > Env > ProfileToml > GlobalToml > HostTierDefault.
   if (profile != nullptr) {
+    if (const auto* prof_edram = profile->FindCVar("gpu.edram_mode")) {
+      if (const auto* sval = std::get_if<std::string>(prof_edram)) {
+        out.edram_mode = *sval;
+        out.edram_mode_overridden = true;
+      }
+    }
+    if (const auto* prof_hdr = profile->FindCVar("gpu.hdr_edr")) {
+      if (const auto* bval = std::get_if<bool>(prof_hdr)) {
+        out.hdr_edr = *bval;
+        out.hdr_edr_overridden = true;
+      }
+    }
+    if (const auto* prof_fi = profile->FindCVar("gpu.frame_interpolation")) {
+      if (const auto* bval = std::get_if<bool>(prof_fi)) {
+        out.frame_interpolation = *bval;
+        out.frame_interpolation_overridden = true;
+      }
+    }
     if (const auto* prof_up = profile->FindCVar("gpu.upscaler")) {
       if (const auto* sval = std::get_if<std::string>(prof_up)) {
         out.upscaler = *sval;
         out.upscaler_overridden = true;
+      }
+    }
+    if (const auto* prof_aot_en = profile->FindCVar("cpu.aot_enabled")) {
+      if (const auto* bval = std::get_if<bool>(prof_aot_en)) {
+        out.aot_enabled = *bval;
+        out.aot_enabled_overridden = true;
       }
     }
     if (const auto* prof_fps = profile->FindCVar("gpu.target_fps")) {
@@ -458,35 +487,54 @@ HostTierDefaults RecommendHostTierDefaults(const HostCapabilityProbe& probe,
   if (registry != nullptr) {
     const auto min_reg_source = (profile != nullptr) ? xello::base::CVarSource::kProfileToml
                                                      : xello::base::CVarSource::kGlobalToml;
+    const auto should_apply_reg = [min_reg_source](xello::base::CVarSource src,
+                                                   bool profile_overridden) noexcept -> bool {
+      const bool beats_profile = !profile_overridden || (src >= xello::base::CVarSource::kEnv);
+      return src >= min_reg_source ||
+             (src >= xello::base::CVarSource::kGlobalToml && beats_profile);
+    };
+
+    if (const auto snap = registry->Find("gpu.edram_mode");
+        snap.has_value() && snap->type == xello::base::CVarType::kString &&
+        should_apply_reg(snap->source, out.edram_mode_overridden)) {
+      out.edram_mode = std::get<std::string>(snap->value);
+      out.edram_mode_overridden = true;
+    }
+    if (const auto snap = registry->Find("gpu.hdr_edr");
+        snap.has_value() && snap->type == xello::base::CVarType::kBool &&
+        should_apply_reg(snap->source, out.hdr_edr_overridden)) {
+      out.hdr_edr = std::get<bool>(snap->value);
+      out.hdr_edr_overridden = true;
+    }
+    if (const auto snap = registry->Find("gpu.frame_interpolation");
+        snap.has_value() && snap->type == xello::base::CVarType::kBool &&
+        should_apply_reg(snap->source, out.frame_interpolation_overridden)) {
+      out.frame_interpolation = std::get<bool>(snap->value);
+      out.frame_interpolation_overridden = true;
+    }
     if (const auto snap = registry->Find("gpu.upscaler");
-        snap.has_value() && snap->type == xello::base::CVarType::kString) {
-      const bool beats_profile =
-          !out.upscaler_overridden || (snap->source >= xello::base::CVarSource::kEnv);
-      if (snap->source >= min_reg_source ||
-          (snap->source >= xello::base::CVarSource::kGlobalToml && beats_profile)) {
-        out.upscaler = std::get<std::string>(snap->value);
-        out.upscaler_overridden = true;
-      }
+        snap.has_value() && snap->type == xello::base::CVarType::kString &&
+        should_apply_reg(snap->source, out.upscaler_overridden)) {
+      out.upscaler = std::get<std::string>(snap->value);
+      out.upscaler_overridden = true;
+    }
+    if (const auto snap = registry->Find("cpu.aot_enabled");
+        snap.has_value() && snap->type == xello::base::CVarType::kBool &&
+        should_apply_reg(snap->source, out.aot_enabled_overridden)) {
+      out.aot_enabled = std::get<bool>(snap->value);
+      out.aot_enabled_overridden = true;
     }
     if (const auto snap = registry->Find("gpu.target_fps");
-        snap.has_value() && snap->type == xello::base::CVarType::kInt64) {
-      const bool beats_profile =
-          !out.target_fps_overridden || (snap->source >= xello::base::CVarSource::kEnv);
-      if (snap->source >= min_reg_source ||
-          (snap->source >= xello::base::CVarSource::kGlobalToml && beats_profile)) {
-        out.target_fps = std::get<std::int64_t>(snap->value);
-        out.target_fps_overridden = true;
-      }
+        snap.has_value() && snap->type == xello::base::CVarType::kInt64 &&
+        should_apply_reg(snap->source, out.target_fps_overridden)) {
+      out.target_fps = std::get<std::int64_t>(snap->value);
+      out.target_fps_overridden = true;
     }
     if (const auto snap = registry->Find("cpu.aot_hot_threshold");
-        snap.has_value() && snap->type == xello::base::CVarType::kUint64) {
-      const bool beats_profile =
-          !out.aot_hot_threshold_overridden || (snap->source >= xello::base::CVarSource::kEnv);
-      if (snap->source >= min_reg_source ||
-          (snap->source >= xello::base::CVarSource::kGlobalToml && beats_profile)) {
-        out.aot_hot_threshold = std::get<std::uint64_t>(snap->value);
-        out.aot_hot_threshold_overridden = true;
-      }
+        snap.has_value() && snap->type == xello::base::CVarType::kUint64 &&
+        should_apply_reg(snap->source, out.aot_hot_threshold_overridden)) {
+      out.aot_hot_threshold = std::get<std::uint64_t>(snap->value);
+      out.aot_hot_threshold_overridden = true;
     }
   }
 
@@ -501,33 +549,28 @@ HostTierDefaults RecommendHostTierDefaults(const xello::base::CVarRegistry* regi
 std::size_t ApplyHostTierDefaults(xello::base::CVarRegistry& registry,
                                   const HostTierDefaults& defaults) {
   std::size_t applied = 0U;
-  if (!defaults.upscaler_overridden) {
-    if (const auto snap = registry.Find("gpu.upscaler");
+  const auto apply_if_default = [&registry, &applied]<typename T>(std::string_view key,
+                                                                  bool overridden, const T& value) {
+    if (overridden) {
+      return;
+    }
+    if (const auto snap = registry.Find(key);
         snap.has_value() && snap->source == xello::base::CVarSource::kDefault) {
-      if (registry.Set<std::string>("gpu.upscaler", defaults.upscaler,
-                                    xello::base::CVarSource::kDefault)) {
+      if (registry.Set<T>(key, value, xello::base::CVarSource::kDefault)) {
         ++applied;
       }
     }
-  }
-  if (!defaults.target_fps_overridden) {
-    if (const auto snap = registry.Find("gpu.target_fps");
-        snap.has_value() && snap->source == xello::base::CVarSource::kDefault) {
-      if (registry.Set<std::int64_t>("gpu.target_fps", defaults.target_fps,
-                                     xello::base::CVarSource::kDefault)) {
-        ++applied;
-      }
-    }
-  }
-  if (!defaults.aot_hot_threshold_overridden) {
-    if (const auto snap = registry.Find("cpu.aot_hot_threshold");
-        snap.has_value() && snap->source == xello::base::CVarSource::kDefault) {
-      if (registry.Set<std::uint64_t>("cpu.aot_hot_threshold", defaults.aot_hot_threshold,
-                                      xello::base::CVarSource::kDefault)) {
-        ++applied;
-      }
-    }
-  }
+  };
+
+  apply_if_default("gpu.edram_mode", defaults.edram_mode_overridden, defaults.edram_mode);
+  apply_if_default("gpu.hdr_edr", defaults.hdr_edr_overridden, defaults.hdr_edr);
+  apply_if_default("gpu.frame_interpolation", defaults.frame_interpolation_overridden,
+                   defaults.frame_interpolation);
+  apply_if_default("gpu.upscaler", defaults.upscaler_overridden, defaults.upscaler);
+  apply_if_default("cpu.aot_enabled", defaults.aot_enabled_overridden, defaults.aot_enabled);
+  apply_if_default("gpu.target_fps", defaults.target_fps_overridden, defaults.target_fps);
+  apply_if_default("cpu.aot_hot_threshold", defaults.aot_hot_threshold_overridden,
+                   defaults.aot_hot_threshold);
   return applied;
 }
 

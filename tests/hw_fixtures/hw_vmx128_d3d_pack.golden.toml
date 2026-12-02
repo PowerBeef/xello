@@ -1,0 +1,367 @@
+# Copyright (c) 2026 Xello Contributors
+# SPDX-License-Identifier: BSD-3-Clause
+# Clean-room hardware-derived micro-test ROM & deterministic golden manifest.
+# Zero proprietary code, firmware, keys, or retail assets; zero GPL/libxenon code.
+
+suite_id = "hw_vmx128_d3d_pack"
+subsystem = "cpu-ppc + cpu-a64 (VMX128 + SF=0)"
+description = "Xenon PPC64 + VMX128 vpkd3d128/vupkd3d128 1.0f vs 3.0f biases, +/-65504 FP16 clamp, vpermwi128, and MSR[SF]=0 32-bit CR0/XER.OV/XER.CA"
+code_base_va = "0x82000000"
+input_base_va = "0x82080000"
+output_base_va = "0x82100000"
+output_word_count = 64
+expected_crc32 = "0x05D3E9DC"
+
+ppc_rom_words = [
+  "0x39200000", "0x102348C3", "0x39200010", "0x104348C3", "0x39200020", "0x106348C3",
+  "0x39200030", "0x108348C3", "0x39200040", "0x10A348C3", "0x39200050", "0x10C348C3",
+  "0x39200060", "0x10E348C3", "0x39200070", "0x110348C3", "0x39200080", "0x112348C3",
+  "0x39200090", "0x114348C3", "0x392000A0", "0x116348C3", "0x392000B0", "0x118348C3",
+  "0x1A800FF0", "0x39200000", "0x128449C3", "0x392000A0", "0x12A348C3", "0x1AA11610",
+  "0x39200010", "0x12A449C3", "0x1AC41FF0", "0x39200020", "0x12C449C3", "0x392000A0",
+  "0x12E348C3", "0x1AE4B610", "0x39200030", "0x12E449C3", "0x1B0827F0", "0x39200040",
+  "0x130449C3", "0x1B292E10", "0x39200050", "0x132449C3", "0x1B5437F0", "0x39200060",
+  "0x134449C3", "0x392000A0", "0x136348C3", "0x1B743E10", "0x39200070", "0x136449C3",
+  "0x1B9047F0", "0x39200080", "0x138449C3", "0x1BB84FF0", "0x39200090", "0x13A449C3",
+  "0x1BDC57F0", "0x392000A0", "0x13C449C3", "0x392000A0", "0x13E348C3", "0x1BE21690",
+  "0x392000B0", "0x13E449C3", "0x180467F4", "0x182A03D5", "0x392000C0", "0x102449C7",
+  "0x18470255", "0x392000D0", "0x104449C7", "0x39200000", "0x7D2103A6", "0x7D462851",
+  "0x7D600026", "0x916400E0", "0x7D874615", "0x7DA102A6", "0x91A400E4", "0x7DC00026",
+  "0x91C400E8", "0x39200000", "0x7D2103A6", "0x81E300C0", "0x39EF0001", "0x320FFFFF",
+  "0x7E307911", "0x922400EC", "0x81E300C4", "0x39EF0001", "0x320FFFFF", "0x7E307911",
+  "0x922400F0", "0x186C37F4", "0x189F1BD5", "0x392000D0", "0x106349C7", "0x824300DC",
+  "0x924400F4", "0x4E800020",
+]
+
+input_words = [
+  "0x00000000", "0x00000000", "0x00000000", "0xFEAB5612", "0x404000AB", "0x40400056",
+  "0x40400012", "0x404000FE", "0x00000000", "0x00000000", "0x00000000", "0x80007FFF",
+  "0x00000000", "0x00000000", "0x00000000", "0xDFFFFE00", "0x403FFE00", "0x403FFFFF",
+  "0x404001FF", "0x40400003", "0x00000000", "0x00000000", "0x00003C00", "0xC1007BFF",
+  "0x4788B800", "0xC788B800", "0x477FF000", "0x7FC00000", "0x00000000", "0x00000000",
+  "0x8000FFFF", "0x00007FFF", "0x00000000", "0x00000000", "0x00018000", "0xFFFEFFFF",
+  "0x00000000", "0x00000000", "0x00000000", "0xFFF80001", "0xAAAA0001", "0xBBBB0002",
+  "0xCCCC0003", "0xDDDD0004", "0x00000000", "0x00000000", "0x00000000", "0x00000000",
+  "0xFFFFFFFF", "0x0000002A", "0x00000000", "0x00000000", "0x00000000", "0x00000000",
+  "0x00000000", "0x00000000",
+]
+
+[[checks]]
+word_index = 0
+name = "vupkd3d_d3dcolor_r_1f_bias"
+expected = "0x3F8000AB"
+
+[[checks]]
+word_index = 1
+name = "vupkd3d_d3dcolor_g_1f_bias"
+expected = "0x3F800056"
+
+[[checks]]
+word_index = 2
+name = "vupkd3d_d3dcolor_b_1f_bias"
+expected = "0x3F800012"
+
+[[checks]]
+word_index = 3
+name = "vupkd3d_d3dcolor_a_1f_bias"
+expected = "0x3F8000FE"
+
+[[checks]]
+word_index = 4
+name = "vpkd3d_d3dcolor_clear_w0"
+expected = "0x00000000"
+
+[[checks]]
+word_index = 5
+name = "vpkd3d_d3dcolor_clear_w1"
+expected = "0x00000000"
+
+[[checks]]
+word_index = 6
+name = "vpkd3d_d3dcolor_clear_w2"
+expected = "0x00000000"
+
+[[checks]]
+word_index = 7
+name = "vpkd3d_d3dcolor_argb_w3"
+expected = "0xFEAB5612"
+
+[[checks]]
+word_index = 8
+name = "vupkd3d_normshort2_hi16_3f_bias"
+expected = "0x403F8000"
+
+[[checks]]
+word_index = 9
+name = "vupkd3d_normshort2_lo16_3f_bias"
+expected = "0x40407FFF"
+
+[[checks]]
+word_index = 10
+name = "vupkd3d_normshort2_z_zero"
+expected = "0x00000000"
+
+[[checks]]
+word_index = 11
+name = "vupkd3d_normshort2_w_one"
+expected = "0x3F800000"
+
+[[checks]]
+word_index = 12
+name = "vpkd3d_normshort2_rt_w0"
+expected = "0x00000000"
+
+[[checks]]
+word_index = 13
+name = "vpkd3d_normshort2_rt_w1"
+expected = "0x00000000"
+
+[[checks]]
+word_index = 14
+name = "vpkd3d_normshort2_rt_w2"
+expected = "0x00000000"
+
+[[checks]]
+word_index = 15
+name = "vpkd3d_normshort2_rt_w3"
+expected = "0x80007FFF"
+
+[[checks]]
+word_index = 16
+name = "vupkd3d_normpacked32_x_3f_bias"
+expected = "0x403FFE00"
+
+[[checks]]
+word_index = 17
+name = "vupkd3d_normpacked32_y_3f_bias"
+expected = "0x403FFFFF"
+
+[[checks]]
+word_index = 18
+name = "vupkd3d_normpacked32_z_3f_bias"
+expected = "0x404001FF"
+
+[[checks]]
+word_index = 19
+name = "vupkd3d_normpacked32_w_1f_bias"
+expected = "0x3F800003"
+
+[[checks]]
+word_index = 20
+name = "vpkd3d_normpacked32_clear_w0"
+expected = "0x00000000"
+
+[[checks]]
+word_index = 21
+name = "vpkd3d_normpacked32_clear_w1"
+expected = "0x00000000"
+
+[[checks]]
+word_index = 22
+name = "vpkd3d_normpacked32_clear_w2"
+expected = "0x00000000"
+
+[[checks]]
+word_index = 23
+name = "vpkd3d_normpacked32_w3"
+expected = "0xDFFFFE00"
+
+[[checks]]
+word_index = 24
+name = "vupkd3d_float16_4_x"
+expected = "0x00000000"
+
+[[checks]]
+word_index = 25
+name = "vupkd3d_float16_4_y"
+expected = "0x3F800000"
+
+[[checks]]
+word_index = 26
+name = "vupkd3d_float16_4_z"
+expected = "0xC0200000"
+
+[[checks]]
+word_index = 27
+name = "vupkd3d_float16_4_w"
+expected = "0x477FE000"
+
+[[checks]]
+word_index = 28
+name = "vpkd3d_float16_4_clear_w0"
+expected = "0x00000000"
+
+[[checks]]
+word_index = 29
+name = "vpkd3d_float16_4_clear_w1"
+expected = "0x00000000"
+
+[[checks]]
+word_index = 30
+name = "vpkd3d_float16_4_clamp_65504_w2"
+expected = "0x7BFFFBFF"
+
+[[checks]]
+word_index = 31
+name = "vpkd3d_float16_4_clamp_nan_w3"
+expected = "0x7BFF0000"
+
+[[checks]]
+word_index = 32
+name = "vupkd3d_normshort4_x_3f_bias"
+expected = "0x403F8000"
+
+[[checks]]
+word_index = 33
+name = "vupkd3d_normshort4_y_3f_bias"
+expected = "0x403FFFFF"
+
+[[checks]]
+word_index = 34
+name = "vupkd3d_normshort4_z_3f_bias"
+expected = "0x40400000"
+
+[[checks]]
+word_index = 35
+name = "vupkd3d_normshort4_w_3f_bias"
+expected = "0x40407FFF"
+
+[[checks]]
+word_index = 36
+name = "vupkd3d_ushort4_x_1f_bias"
+expected = "0x3F800001"
+
+[[checks]]
+word_index = 37
+name = "vupkd3d_ushort4_y_1f_bias"
+expected = "0x3F808000"
+
+[[checks]]
+word_index = 38
+name = "vupkd3d_ushort4_z_1f_bias"
+expected = "0x3F80FFFE"
+
+[[checks]]
+word_index = 39
+name = "vupkd3d_ushort4_w_1f_bias"
+expected = "0x3F80FFFF"
+
+[[checks]]
+word_index = 40
+name = "vupkd3d_uint2101010_x_1f_bias"
+expected = "0x3F800001"
+
+[[checks]]
+word_index = 41
+name = "vupkd3d_uint2101010_y_1f_bias"
+expected = "0x3F800200"
+
+[[checks]]
+word_index = 42
+name = "vupkd3d_uint2101010_z_1f_bias"
+expected = "0x3F8003FF"
+
+[[checks]]
+word_index = 43
+name = "vupkd3d_uint2101010_w_1f_bias"
+expected = "0x3F800003"
+
+[[checks]]
+word_index = 44
+name = "vpkd3d_merge_rot2_preserve_w0"
+expected = "0xAAAA0001"
+
+[[checks]]
+word_index = 45
+name = "vpkd3d_merge_rot2_target_w1"
+expected = "0xFEAB5612"
+
+[[checks]]
+word_index = 46
+name = "vpkd3d_merge_rot2_preserve_w2"
+expected = "0xCCCC0003"
+
+[[checks]]
+word_index = 47
+name = "vpkd3d_merge_rot2_preserve_w3"
+expected = "0xDDDD0004"
+
+[[checks]]
+word_index = 48
+name = "vpermwi128_0xea_w0"
+expected = "0x3F800000"
+
+[[checks]]
+word_index = 49
+name = "vpermwi128_0xea_w1"
+expected = "0x00000000"
+
+[[checks]]
+word_index = 50
+name = "vpermwi128_0xea_w2"
+expected = "0x00000000"
+
+[[checks]]
+word_index = 51
+name = "vpermwi128_0xea_w3"
+expected = "0x00000000"
+
+[[checks]]
+word_index = 52
+name = "vpermwi128_0x27_w0"
+expected = "0x40400000"
+
+[[checks]]
+word_index = 53
+name = "vpermwi128_0x27_w1"
+expected = "0x00000000"
+
+[[checks]]
+word_index = 54
+name = "vpermwi128_0x27_w2"
+expected = "0x40400000"
+
+[[checks]]
+word_index = 55
+name = "vpermwi128_0x27_w3"
+expected = "0x3F800000"
+
+[[checks]]
+word_index = 56
+name = "ppc_sf0_subf_dot_cr0_lt"
+expected = "0x80000000"
+
+[[checks]]
+word_index = 57
+name = "ppc_sf0_addo_dot_xer_so_ov"
+expected = "0xC0000000"
+
+[[checks]]
+word_index = 58
+name = "ppc_sf0_addo_dot_cr0_lt_so"
+expected = "0x90000000"
+
+[[checks]]
+word_index = 59
+name = "ppc_sf0_xer_ca_wrap_zero"
+expected = "0x00000000"
+
+[[checks]]
+word_index = 60
+name = "ppc_sf0_xer_ca_nowrap_one"
+expected = "0x00000001"
+
+[[checks]]
+word_index = 61
+name = "vupkd3d_float16_2_w_one"
+expected = "0x3F800000"
+
+[[checks]]
+word_index = 62
+name = "vupkd3d_ushort2_hi16_1f_bias"
+expected = "0x3F80ABCD"
+
+[[checks]]
+word_index = 63
+name = "vupkd3d_ushort2_lo16_1f_bias"
+expected = "0x3F801234"

@@ -94,6 +94,21 @@ class HIRArena {
   std::vector<Chunk> chunks_;
 };
 
+// Recovered multi-way switch table metadata attached to an HIRModule (CPU-OPT-13).
+// Allows Tier-1 and sparse switches to execute the O(log2 N) balanced binary search in HIR while
+// Tier-2 AOT collapses dense switches into an O(1) PC-relative ARM64 jump table.
+struct HIRSwitchCase {
+  std::uint32_t case_value = 0U;
+  HIRLabel* target_label = nullptr;
+};
+
+struct HIRSwitchTable {
+  HIRInstr* root_cmp = nullptr;
+  HIRLabel* default_label = nullptr;
+  std::vector<HIRSwitchCase> cases;
+  std::vector<HIRBlock*> interior_blocks;
+};
+
 // Self-contained SSA HIR module representing a compiled guest function or trace.
 class HIRModule {
  public:
@@ -145,6 +160,15 @@ class HIRModule {
   void MarkCfgValid() noexcept { cfg_valid_ = true; }
   [[nodiscard]] const std::vector<HIRBlock*>& RpoBlocks() const noexcept { return rpo_blocks_; }
   [[nodiscard]] std::vector<HIRBlock*>& MutableRpoBlocks() noexcept { return rpo_blocks_; }
+
+  // Multi-way switch table descriptors (CPU-OPT-13)
+  void AddSwitchTable(HIRSwitchTable table) { switch_tables_.push_back(std::move(table)); }
+  [[nodiscard]] const std::vector<HIRSwitchTable>& SwitchTables() const noexcept {
+    return switch_tables_;
+  }
+  [[nodiscard]] std::vector<HIRSwitchTable>& MutableSwitchTables() noexcept {
+    return switch_tables_;
+  }
 
   // Metadata accessors
   [[nodiscard]] HIRBlock* EntryBlock() const noexcept { return block_head_; }
@@ -208,6 +232,7 @@ class HIRModule {
   bool has_regalloc_ = false;
   bool cfg_valid_ = false;
   std::vector<HIRBlock*> rpo_blocks_;
+  std::vector<HIRSwitchTable> switch_tables_;
 };
 
 struct ValidationOptions {

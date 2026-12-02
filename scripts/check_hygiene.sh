@@ -19,6 +19,7 @@ python3 - "${REPO_ROOT}" <<'PYEOF'
 import os
 import plistlib
 import re
+import shutil
 import subprocess
 import sys
 import tomllib
@@ -320,9 +321,10 @@ else:
     ok(6, "Zero LGPL symbols in libxello_core.a", detail)
 
 # ---------------------------------------------------------------------------
-# [07/11] Plist & Entitlements contract (plutil -lint + exact keys)
+# [07/11] Plist & Entitlements contract (plutil -lint or plistlib + exact keys)
 # ---------------------------------------------------------------------------
 plist_errors: list[str] = []
+plutil_bin = shutil.which("plutil")
 plist_paths = [
     repo_root / "app/Info.plist",
     repo_root / "app/Xello.entitlements",
@@ -332,9 +334,15 @@ for pp in plist_paths:
     if not pp.is_file():
         plist_errors.append(f"Missing required plist: {pp.relative_to(repo_root)}")
         continue
-    res = subprocess.run(["/usr/bin/plutil", "-lint", str(pp)], capture_output=True, text=True, check=False)
-    if res.returncode != 0:
-        plist_errors.append(f"plutil -lint failed for {pp.relative_to(repo_root)}: {res.stdout.strip()} {res.stderr.strip()}")
+    if plutil_bin is not None:
+        res = subprocess.run([plutil_bin, "-lint", str(pp)], capture_output=True, text=True, check=False)
+        if res.returncode != 0:
+            plist_errors.append(f"plutil -lint failed for {pp.relative_to(repo_root)}: {res.stdout.strip()} {res.stderr.strip()}")
+    else:
+        try:
+            plistlib.loads(pp.read_bytes())
+        except Exception as exc:
+            plist_errors.append(f"plistlib parse failed for {pp.relative_to(repo_root)}: {exc}")
 
 if not plist_errors:
     info = plistlib.loads((repo_root / "app/Info.plist").read_bytes())
@@ -364,26 +372,38 @@ else:
     ok(7, "Plist & Entitlements contract", "3 plists linted & verified")
 
 # ---------------------------------------------------------------------------
-# [08/11] TOML manifests & config/default.config.toml CVar parity
+# [08/11] TOML manifests & config/profiles CVar parity
 # ---------------------------------------------------------------------------
 toml_errors: list[str] = []
-toml_files = walk_files(["config", "profiles", "patches", "tests/playtest"], exts={".toml"})
+toml_files = walk_files(["config", "profiles", "patches", "tests/playtest", "tests/hw_fixtures"], exts={".toml"})
 parsed_default_cfg: dict = {}
+parsed_profiles: list[tuple[str, dict]] = []
 for tf in toml_files:
     rel = tf.relative_to(repo_root).as_posix()
     try:
         data = tomllib.loads(tf.read_text(encoding="utf-8"))
         if rel == "config/default.config.toml":
             parsed_default_cfg = data
+        elif rel.startswith("profiles/"):
+            parsed_profiles.append((rel, data))
     except Exception as exc:
         toml_errors.append(f"{rel}: TOML parse error: {exc}")
 
 registered_cvars: set[str] = set()
-reg_re = re.compile(r'Register\s*<[^>]+>\s*\(\s*"([^"]+)"\s*,\s*"([^"]+)"', re.S)
+reg_two_arg_re = re.compile(r'Register\s*<[^>]+>\s*\(\s*"([^"]+)"\s*,\s*"([^"]+)"', re.S)
+reg_one_arg_re = re.compile(r'Register\s*<[^>]+>\s*\(\s*"([A-Za-z0-9_]+\.[A-Za-z0-9_]+)"', re.S)
+reg_macro_re = re.compile(
+    r'XELLO_DEFINE_CVAR(?:_BOOL|_INT64|_UINT64|_DOUBLE|_STRING)?\s*\(\s*(?:[^,"]+\s*,\s*)?([A-Za-z0-9_]+)\s*,\s*([A-Za-z0-9_]+)\s*,',
+    re.S,
+)
 for sf in walk_files(["src"], exts={".cc", ".cpp", ".mm", ".h", ".hpp"}):
-    txt = sf.read_text(encoding="utf-8", errors="replace")
-    for m in reg_re.finditer(txt):
-        registered_cvars.add(f"{m.group(1)}.{m.group(2)}")
+    txt = strip_c_comments(sf.read_text(encoding="utf-8", errors="replace"))
+    for m in reg_two_arg_re.finditer(txt):
+        registered_cvars.add(f"{m.group(1)}.{m.group(2)}".replace("-", "_").lower())
+    for m in reg_one_arg_re.finditer(txt):
+        registered_cvars.add(m.group(1).replace("-", "_").lower())
+    for m in reg_macro_re.finditer(txt):
+        registered_cvars.add(f"{m.group(1)}.{m.group(2)}".replace("-", "_").lower())
 
 # 3 explicit legacy/reserved compatibility keys asserted by tests/unit/base/cvar_test.cc
 test_compat_cvars = {"cpu.jit_code_cache_mb", "cpu.clock_scale", "telemetry.capture_frame"}
@@ -398,15 +418,29 @@ def flatten_toml_keys(tbl: dict, prefix: str = "") -> list[str]:
             keys.append(full)
     return keys
 
-default_keys = flatten_toml_keys(parsed_default_cfg)
+default_keys = [k.replace("-", "_").lower() for k in flatten_toml_keys(parsed_default_cfg)]
 for key in default_keys:
     if key not in registered_cvars and key not in test_compat_cvars:
         toml_errors.append(f"config/default.config.toml key '{key}' is not registered in src/")
 
+profile_cvar_total = 0
+for prof_rel, prof_data in parsed_profiles:
+    cvars_tbl = prof_data.get("cvars")
+    if cvars_tbl is None:
+        continue
+    if not isinstance(cvars_tbl, dict):
+        toml_errors.append(f"{prof_rel}: 'cvars' must be a TOML table")
+        continue
+    for raw_key in flatten_toml_keys(cvars_tbl):
+        norm_key = raw_key.replace("-", "_").lower()
+        profile_cvar_total += 1
+        if norm_key not in registered_cvars:
+            toml_errors.append(f"{prof_rel}: profile CVar '{norm_key}' is not registered in src/")
+
 if toml_errors:
-    fail(8, "TOML manifests & default.config.toml CVar parity", toml_errors)
+    fail(8, "TOML manifests & config/profiles CVar parity", toml_errors)
 else:
-    ok(8, "TOML manifests & default.config.toml CVar parity", f"{len(toml_files)} TOMLs valid, {len(default_keys)} config keys synced ({len(registered_cvars)} live CVars)")
+    ok(8, "TOML manifests & config/profiles CVar parity", f"{len(toml_files)} TOMLs valid, {len(default_keys)} config + {profile_cvar_total} profile keys synced ({len(registered_cvars)} live CVars)")
 
 # ---------------------------------------------------------------------------
 # [09/11] Markdown repo-relative & file:// links + heading anchors
@@ -525,7 +559,7 @@ else:
 # ---------------------------------------------------------------------------
 git_errors: list[str] = []
 for corpus in ("games", "SystemUpdate", ".local-baselines"):
-    ig = subprocess.run(["git", "check-ignore", "-q", corpus], cwd=repo_root, check=False)
+    ig = subprocess.run(["git", "check-ignore", "-q", f"{corpus}/"], cwd=repo_root, check=False)
     if ig.returncode != 0:
         git_errors.append(f"'{corpus}/' is NOT ignored by .gitignore!")
     ls = subprocess.run(["git", "ls-files", corpus], cwd=repo_root, capture_output=True, text=True, check=False)

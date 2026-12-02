@@ -30,6 +30,8 @@ constant uint kPresentFlagDstSrgbEncode = 1u << 3u;
 constant uint kPresentFlagEdrSoftClip = 1u << 4u;
 constant uint kPresentFlagBgr10XrRange = 1u << 5u;
 constant uint kPresentFlagForceOpaqueAlpha = 1u << 6u;
+constant uint kPresentFlagSrcPwlToLinear = 1u << 7u;
+constant uint kPresentFlagClampSubLsbBlack = 1u << 8u;
 
 constant uint kOpticalFlowFlagInvertY = 1u << 0u;
 constant uint kOpticalFlowFlagClampMotion = 1u << 1u;
@@ -104,6 +106,37 @@ inline float srgb_channel_to_linear(float c) {
 inline float3 srgb_to_linear(float3 rgb) {
   return float3(srgb_channel_to_linear(rgb.r), srgb_channel_to_linear(rgb.g),
                 srgb_channel_to_linear(rgb.b));
+}
+
+// Exact Xbox 360 Xenos Piecewise-Linear (PWL) gamma -> linear light:
+//   [0.000, 0.250): c * 0.25          (64 stops, slope 1/4)
+//   [0.250, 0.375): c * 0.50 - 0.0625 (32 stops, slope 1/2)
+//   [0.375, 0.750): c - 0.25          (96 stops, slope 1)
+//   [0.750, 1.000]: c * 2.00 - 1.0    (64 stops, slope 2)
+inline float pwl_channel_to_linear(float y) {
+  const float c = clamp(y, 0.0f, 1.0f);
+  if (c < 0.25f) {
+    return c * 0.25f;
+  }
+  if (c < 0.375f) {
+    return c * 0.5f - 0.0625f;
+  }
+  if (c < 0.75f) {
+    return c - 0.25f;
+  }
+  return c * 2.0f - 1.0f;
+}
+
+inline float3 decode_xenos_pwl_rgb(float3 rgb) {
+  return float3(pwl_channel_to_linear(rgb.r), pwl_channel_to_linear(rgb.g),
+                pwl_channel_to_linear(rgb.b));
+}
+
+inline float3 clamp_sub_lsb_black_rgb(float3 rgb) {
+  // Xenos PWL codes 1..3/255 decode to 0.25..0.75/255 (< 1/255 linear), which are 10-bit->8-bit
+  // PWL dither residuals on true black (e.g., Forza Motorsport 4 letterbox bars).
+  constexpr float kSubLsbFloor = (1.0f / 255.0f) - 1e-6f;
+  return select(rgb, float3(0.0f), rgb < float3(kSubLsbFloor));
 }
 
 inline float linear_channel_to_srgb(float c) {
@@ -201,11 +234,17 @@ fragment float4 present_edr_fragment(PresentBlitVertexOut in [[stage_in]],
   float4 sample_rgba = source_texture.sample(source_sampler, in.texcoord);
   float3 rgb = sample_rgba.rgb;
 
-  // Step 1: Optional source decoding (Xenos 7e3 10-bit float or sRGB -> linear).
+  // Step 1: Optional source decoding (Xenos 7e3 10-bit float, Xenos PWL gamma, or sRGB -> linear).
   if ((params.flags & kPresentFlagSrc7e3Decode) != 0u) {
     rgb = decode_xenos_7e3_rgb(rgb);
+  } else if ((params.flags & kPresentFlagSrcPwlToLinear) != 0u) {
+    rgb = decode_xenos_pwl_rgb(rgb);
+    rgb = clamp_sub_lsb_black_rgb(rgb);
   } else if ((params.flags & kPresentFlagSrcSrgbToLinear) != 0u) {
     rgb = srgb_to_linear(rgb);
+  }
+  if ((params.flags & kPresentFlagClampSubLsbBlack) != 0u) {
+    rgb = clamp_sub_lsb_black_rgb(rgb);
   }
 
   // Step 2: Exposure adjustment in linear light.

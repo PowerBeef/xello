@@ -1,0 +1,30 @@
+# Copyright (c) 2026 Xello Contributors
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Declarative per-TitleID compatibility profile for Gears of War 2 (Unreal Engine 3).
+
+title_name = "Gears of War 2"
+title_id = "4D53082D"
+notes = """Unreal Engine 3.5 (Epic Games / Microsoft Game Studios):
+- Multi-threaded UE3 render/streaming pipeline relying on async overlapped NtReadFile I/O completion and VdBlockUntilGUIIdle synchronization.
+- Extensive kRectangleList shadow-map, light-shaft, and post-processing quads (Metal 4 Object+Mesh shaders), 7e3 FP10 HDR tone-mapping, and 20e4 reversed-Z depth resolves."""
+
+[engine]
+family = "Unreal Engine 3"
+developer = "Epic Games"
+uses_memexport = true
+uses_edram_aliasing = true
+uses_7e3_hdr = true
+
+[cvars.gpu]
+edram_mode = "auto"
+readback_mode = "auto"
+clear_memory_page_state = false
+hdr_edr = true
+
+[cvars.memory]
+protect_zero = true
+scribble_heap = false
+
+[cvars.apu]
+force_stereo = false

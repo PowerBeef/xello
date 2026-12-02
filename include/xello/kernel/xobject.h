@@ -258,7 +258,8 @@ class XObject {
  private:
   [[nodiscard]] static std::uint32_t WaitMultipleLocked(
       std::unique_lock<std::mutex>& lock, WaitCoordinator& coord, std::span<XObject* const> objects,
-      bool wait_all, std::optional<std::uint64_t> timeout_ns, bool alertable);
+      bool wait_all, std::optional<std::uint64_t> timeout_ns, bool alertable,
+      WaitRegistration* pre_registered = nullptr);
 
   mutable std::mutex name_mutex_;
   std::string name_;

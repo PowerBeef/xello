@@ -149,6 +149,8 @@ struct IrVFetchStmt {
   bool is_signed = false;
   bool is_normalized = true;
   bool is_index_rounded = false;
+  bool signed_rf_mode = false;
+  bool uses_latched_vidx = false;
   std::int8_t exp_adjust = 0;
   std::uint8_t stride = 0U;
   std::int32_t offset = 0;
@@ -184,6 +186,8 @@ struct IrTFetchStmt {
   TextureFilter min_filter = TextureFilter::kUseFetchConst;
   TextureFilter mip_filter = TextureFilter::kUseFetchConst;
   AnisoFilter aniso_filter = AnisoFilter::kUseFetchConst;
+  TextureFilter vol_mag_filter = TextureFilter::kUseFetchConst;
+  TextureFilter vol_min_filter = TextureFilter::kUseFetchConst;
 
   bool use_computed_lod = true;
   bool use_register_lod = false;
@@ -315,6 +319,7 @@ struct VertexBinding {
   VertexFormat format = VertexFormat::kUndefined;
   bool is_signed = false;
   bool is_normalized = true;
+  bool signed_rf_mode = false;
 
   [[nodiscard]] constexpr bool operator==(const VertexBinding&) const noexcept = default;
 };

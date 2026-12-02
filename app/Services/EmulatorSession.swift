@@ -277,19 +277,19 @@ final class EmulatorSession {
   func applyPreferencesToEngine() {
     let isRuntime = sessionState.isActive
     engineBox?.withHandle { handle in
-      handle.setUpscalerMode(preferences.upscalerMode)
-      handle.setFrameInterpolation(preferences.frameInterpolationEnabled)
-      handle.setHdrEdr(preferences.hdrEdrEnabled)
-      handle.setTargetFps(preferences.targetFps.rawValue)
-      handle.setResolutionScale(preferences.resolutionScale)
+      handle.setUpscalerMode(preferences.upscalerMode, isRuntimeOverride: isRuntime)
+      handle.setFrameInterpolation(preferences.frameInterpolationEnabled, isRuntimeOverride: isRuntime)
+      handle.setHdrEdr(preferences.hdrEdrEnabled, isRuntimeOverride: isRuntime)
+      handle.setTargetFps(preferences.targetFps.rawValue, isRuntimeOverride: isRuntime)
+      handle.setResolutionScale(preferences.resolutionScale, isRuntimeOverride: isRuntime)
       handle.setEdramMode(preferences.edramMode, isRuntimeOverride: isRuntime)
       handle.setReadbackMode(preferences.readbackMode, isRuntimeOverride: isRuntime)
       handle.setLicenseMask(preferences.licenseMask.rawValue, isRuntimeOverride: isRuntime)
-      handle.setAudioForceStereo(preferences.audioForceStereo)
-      handle.setAudioMuted(preferences.audioMuted)
-      handle.setRumbleEnabled(preferences.rumbleEnabled)
-      handle.setAotCacheEnabled(preferences.aotCacheEnabled)
-      handle.setShaderCacheEnabled(preferences.shaderCacheEnabled)
+      handle.setAudioForceStereo(preferences.audioForceStereo, isRuntimeOverride: isRuntime)
+      handle.setAudioMuted(preferences.audioMuted, isRuntimeOverride: isRuntime)
+      handle.setRumbleEnabled(preferences.rumbleEnabled, isRuntimeOverride: isRuntime)
+      handle.setAotCacheEnabled(preferences.aotCacheEnabled, isRuntimeOverride: isRuntime)
+      handle.setShaderCacheEnabled(preferences.shaderCacheEnabled, isRuntimeOverride: isRuntime)
     }
   }
 }
@@ -479,15 +479,13 @@ extension EmulatorSession {
     sessionGeneration &+= 1
 
     // CRIT-3: Detach CAMetalLayer strictly on @MainActor BEFORE offloading session_thread.join().
-    // BUG-15: Return live runtime overrides back to global config so subsequent titles respect
-    // their per-title kProfileToml overrides cleanly.
+    // BUG-15 / APP-NEW-04: Return ALL live runtime overrides back to global config so subsequent
+    // titles respect their per-title kProfileToml overrides cleanly.
     _ = engineBox?.withHandle { handle in
       handle.resetKeyboardState()
       handle.detachMetalLayer()
-      handle.setEdramMode(preferences.edramMode, isRuntimeOverride: false)
-      handle.setReadbackMode(preferences.readbackMode, isRuntimeOverride: false)
-      handle.setLicenseMask(preferences.licenseMask.rawValue, isRuntimeOverride: false)
     }
+    applyPreferencesToEngine()
     activeMetalLayer = nil
 
     guard let box = engineBox else { return }

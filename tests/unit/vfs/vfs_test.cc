@@ -2219,4 +2219,112 @@ TEST_CASE("HostPathDevice P0-9 atomic fsync save commits preserve intact target 
   }
 }
 
+TEST_CASE("StfsContainerDevice IStfsBackingReader and MakeVfsEntryStfsBackingReader parity",
+          "[vfs][stfs][sprint5]") {
+  ScopedTempDir tmp;
+  const std::filesystem::path host_dir = tmp.path() / "disc_content";
+  std::filesystem::create_directories(host_dir);
+  const std::filesystem::path pkg_path = host_dir / "nested_xbla.con";
+
+  std::vector<std::uint8_t> big_payload(200U * 4096U + 1234U);
+  for (std::size_t i = 0U; i < big_payload.size(); ++i) {
+    big_payload[i] = static_cast<std::uint8_t>((i * 131U + 17U) & 0xFFU);
+  }
+  std::vector<std::uint8_t> chained_payload(12U * 4096U + 777U);
+  for (std::size_t i = 0U; i < chained_payload.size(); ++i) {
+    chained_payload[i] = static_cast<std::uint8_t>((i * 73U + 91U) & 0xFFU);
+  }
+
+  StfsBuildOptions opts{};
+  opts.magic = StfsMagic::kCon;
+  opts.read_only = false;
+  opts.root_active_index = true;
+  opts.l0_secondary_active = true;
+  opts.title_id = 0x58410A1EU;
+  opts.display_name = "Nested STFS Backing Test";
+  WriteSyntheticStfsPackage(pkg_path, opts, big_payload, chained_payload);
+
+  // 1. Null reader guard.
+  {
+    StfsContainerDevice null_dev(R"(\Device\NullStfs)", std::unique_ptr<IStfsBackingReader>{});
+    CHECK(null_dev.Mount() == VfsStatus::kNotFound);
+  }
+
+  // 2. Custom in-memory IStfsBackingReader intentionally returning 511-byte short reads to verify
+  //    ReadExactFromBacking & ReadRawBlockSlice loop across arbitrary chunk boundaries.
+  std::vector<std::byte> raw_pkg_bytes;
+  {
+    std::ifstream in(pkg_path, std::ios::binary);
+    REQUIRE(in.is_open());
+    const std::string str((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    raw_pkg_bytes.resize(str.size());
+    std::memcpy(raw_pkg_bytes.data(), str.data(), str.size());
+  }
+
+  class ChunkedMemoryBackingReader final : public IStfsBackingReader {
+   public:
+    explicit ChunkedMemoryBackingReader(std::span<const std::byte> data) : data_(data) {}
+    [[nodiscard]] std::uint64_t SizeBytes() const noexcept override { return data_.size(); }
+    VfsStatus ReadAt(std::uint64_t offset, std::span<std::byte> dst,
+                     std::size_t* bytes_read) override {
+      if (bytes_read != nullptr) {
+        *bytes_read = 0U;
+      }
+      if (dst.empty() || offset >= data_.size()) {
+        return VfsStatus::kSuccess;
+      }
+      const std::size_t avail = static_cast<std::size_t>(
+          std::min<std::uint64_t>({dst.size(), 511ULL, data_.size() - offset}));
+      std::memcpy(dst.data(), data_.data() + static_cast<std::size_t>(offset), avail);
+      if (bytes_read != nullptr) {
+        *bytes_read = avail;
+      }
+      return VfsStatus::kSuccess;
+    }
+
+   private:
+    std::span<const std::byte> data_;
+  };
+
+  VirtualFileSystem vfs;
+  auto mem_stfs = std::make_unique<StfsContainerDevice>(
+      R"(\Device\MemStfs)", std::make_unique<ChunkedMemoryBackingReader>(raw_pkg_bytes));
+  REQUIRE(vfs.MountDevice(std::move(mem_stfs)) == VfsStatus::kSuccess);
+  REQUIRE(vfs.RegisterSymbolicLink("memstfs:", R"(\Device\MemStfs)"));
+
+  std::vector<std::byte> got_big;
+  REQUIRE(vfs.ReadFileAll(R"(memstfs:\big_crossing_l0.bin)", &got_big) == VfsStatus::kSuccess);
+  REQUIRE(got_big.size() == big_payload.size());
+  CHECK(std::memcmp(got_big.data(), big_payload.data(), big_payload.size()) == 0);
+
+  std::vector<std::byte> got_chained;
+  REQUIRE(vfs.ReadFileAll(R"(memstfs:\nested\chained.dat)", &got_chained) == VfsStatus::kSuccess);
+  REQUIRE(got_chained.size() == chained_payload.size());
+  CHECK(std::memcmp(got_chained.data(), chained_payload.data(), chained_payload.size()) == 0);
+
+  // 3. MakeVfsEntryStfsBackingReader mounting a VfsEntry inside another mounted VfsDevice
+  //    (mirrors XamContentLaunchImageFromFileInternal in Emulator).
+  REQUIRE(vfs.MountDevice(std::make_unique<HostPathDevice>(R"(\Device\OuterDisc)", host_dir,
+                                                           /*read_only=*/true)) ==
+          VfsStatus::kSuccess);
+  REQUIRE(vfs.RegisterSymbolicLink("outer:", R"(\Device\OuterDisc)"));
+  std::shared_ptr<VfsEntry> nested_entry = vfs.ResolvePathShared(R"(outer:\nested_xbla.con)");
+  REQUIRE(nested_entry != nullptr);
+
+  auto vfs_stfs = std::make_unique<StfsContainerDevice>(
+      R"(\Device\ContentLaunch1)", MakeVfsEntryStfsBackingReader(std::move(nested_entry)));
+  const StfsContainerDevice* vfs_stfs_raw = vfs_stfs.get();
+  REQUIRE(vfs.MountDevice(std::move(vfs_stfs)) == VfsStatus::kSuccess);
+  REQUIRE(vfs.RegisterSymbolicLink("content1:", R"(\Device\ContentLaunch1)"));
+  CHECK(vfs_stfs_raw->FormatName() == "STFS (CON)");
+  CHECK(vfs_stfs_raw->header_info().title_id == 0x58410A1EU);
+  CHECK(vfs_stfs_raw->header_info().display_name == "Nested STFS Backing Test");
+
+  std::vector<std::byte> got_vfs_chained;
+  REQUIRE(vfs.ReadFileAll(R"(content1:\nested\chained.dat)", &got_vfs_chained) ==
+          VfsStatus::kSuccess);
+  REQUIRE(got_vfs_chained.size() == chained_payload.size());
+  CHECK(std::memcmp(got_vfs_chained.data(), chained_payload.data(), chained_payload.size()) == 0);
+}
+
 }  // namespace xello::vfs::testing

@@ -918,11 +918,22 @@ struct ShaderVariantKeyHash {
   }
 };
 
+[[nodiscard]] std::uint32_t ComputeShaderTextureMask(const ucode::ShaderMetadata& md) noexcept {
+  std::uint32_t mask = 0U;
+  for (const auto& tb : md.texture_bindings) {
+    if (tb.fetch_slot < ucode::max_texture_bindings) {
+      mask |= (1U << tb.fetch_slot);
+    }
+  }
+  return mask;
+}
+
 struct CompiledShaderEntry {
   std::uint64_t hash = 0U;
   ShaderType type = ShaderType::kVertex;
   std::string entry_point_name;
   ucode::ShaderMetadata metadata{};
+  std::uint32_t texture_slot_mask = 0U;
   std::vector<ucode::RgbVFetchBinding> rgb_vfetch_bindings;
   std::uint8_t programmable_blend_rt_mask = 0U;
   ucode::MemExportEmitInfo memexport_info{};
@@ -1455,6 +1466,14 @@ bool PipelineCache::Initialize(Metal4Context* context, const PipelineCacheConfig
     impl_->active_archive_path.clear();
     impl_->pipelines_harvested_in_serializer = 0U;
     impl_->pipelines_harvested_at_last_flush = 0U;
+    impl_->shaders.reserve(256U);
+    impl_->shader_variants.reserve(128U);
+    impl_->ps_blend_variants.reserve(128U);
+    impl_->unspecialized_psos.reserve(256U);
+    impl_->specialized_psos.reserve(512U);
+    impl_->guest_mesh_psos.reserve(128U);
+    impl_->in_flight_specializations.reserve(64U);
+    impl_->handle_table.reserve(512U);
 
     Impl::CompilerBundle bundle = Impl::CreateCompilerBundle(device, enable_serializer);
     if (bundle.compiler == nil) {
@@ -1556,6 +1575,14 @@ void PipelineCache::Shutdown() {
     impl_->archive_bytes_on_disk = 0U;
     impl_->pipelines_harvested_in_serializer = 0U;
     impl_->pipelines_harvested_at_last_flush = 0U;
+    impl_->shaders.reserve(256U);
+    impl_->shader_variants.reserve(128U);
+    impl_->ps_blend_variants.reserve(128U);
+    impl_->unspecialized_psos.reserve(256U);
+    impl_->specialized_psos.reserve(512U);
+    impl_->guest_mesh_psos.reserve(128U);
+    impl_->in_flight_specializations.reserve(64U);
+    impl_->handle_table.reserve(512U);
     impl_->context = nullptr;
     impl_->initialized = false;
   }
@@ -1717,6 +1744,7 @@ ShaderCompileResult PipelineCache::GetOrCompileShader(std::span<const std::uint3
     entry.type = type;
     entry.entry_point_name = compiled.entry_point_name;
     entry.metadata = compiled.ir_module.metadata;
+    entry.texture_slot_mask = ComputeShaderTextureMask(entry.metadata);
     entry.rgb_vfetch_bindings = compiled.rgb_vfetch_bindings;
     entry.programmable_blend_rt_mask = compiled.programmable_blend_rt_mask;
     entry.memexport_info = compiled.memexport_info;
@@ -1807,6 +1835,7 @@ ShaderCompileResult PipelineCache::RegisterMsl4Shader(std::uint64_t shader_hash,
     entry.entry_point_name = std::string(entry_point_name);
     entry.metadata = metadata;
     entry.metadata.ucode_hash = shader_hash;
+    entry.texture_slot_mask = ComputeShaderTextureMask(entry.metadata);
     entry.library = lib;
 
     {
@@ -1950,7 +1979,10 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
       return result;
     }
 
-    // Look up required shader libraries.
+    // Look up required shader libraries via const pointers first so warm unspecialized_psos hits
+    // never deep-copy raw_dwords / metadata vectors!
+    const CompiledShaderEntry* vs_ptr = nullptr;
+    const CompiledShaderEntry* ps_ptr = nullptr;
     if (!key.rasterization_enabled) {
       ucode::EmitOptions void_opts{};
       void_opts.rasterization_disabled_memexport = true;
@@ -1958,12 +1990,12 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
       const ShaderVariantKey void_vs_key = MakeShaderVariantKey(key.vs_hash, void_opts);
       if (const auto vvit = impl_->shader_variants.find(void_vs_key);
           vvit != impl_->shader_variants.end()) {
-        vs_copy = vvit->second;
+        vs_ptr = &vvit->second;
       } else if (const auto vs_it = impl_->shaders.find(key.vs_hash);
                  vs_it != impl_->shaders.end()) {
-        vs_copy = vs_it->second;
+        vs_ptr = &vs_it->second;
         need_vs_void_memexport_variant =
-            !vs_copy.is_rasterization_disabled_memexport && !vs_copy.raw_dwords.empty();
+            !vs_ptr->is_rasterization_disabled_memexport && !vs_ptr->raw_dwords.empty();
       } else {
         result.error_message = "Vertex shader not compiled in PipelineCache";
         return result;
@@ -1976,11 +2008,11 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
       const ShaderVariantKey custom_vs_key = MakeShaderVariantKey(key.vs_hash, custom_vs_opts);
       if (const auto vvit = impl_->shader_variants.find(custom_vs_key);
           vvit != impl_->shader_variants.end()) {
-        vs_copy = vvit->second;
+        vs_ptr = &vvit->second;
       } else if (const auto vs_it = impl_->shaders.find(key.vs_hash);
                  vs_it != impl_->shaders.end()) {
-        vs_copy = vs_it->second;
-        need_vs_custom_variant = !vs_copy.raw_dwords.empty();
+        vs_ptr = &vs_it->second;
+        need_vs_custom_variant = !vs_ptr->raw_dwords.empty();
       } else {
         result.error_message = "Vertex shader not compiled in PipelineCache";
         return result;
@@ -1991,7 +2023,7 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
         result.error_message = "Vertex shader not compiled in PipelineCache";
         return result;
       }
-      vs_copy = vs_it->second;
+      vs_ptr = &vs_it->second;
     }
 
     if (key.rasterization_enabled) {
@@ -2007,16 +2039,16 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
         const ShaderVariantKey rov_vkey = MakeShaderVariantKey(key.ps_hash, rov_opts);
         if (const auto rvit = impl_->shader_variants.find(rov_vkey);
             rvit != impl_->shader_variants.end()) {
-          ps_copy = rvit->second;
+          ps_ptr = &rvit->second;
           has_ps = true;
         } else if (const auto ps_it = impl_->shaders.find(key.ps_hash);
                    ps_it != impl_->shaders.end()) {
-          ps_copy = ps_it->second;
+          ps_ptr = &ps_it->second;
           has_ps = true;
           need_ps_rov_variant =
-              (!ps_copy.uses_rov_edram || key.param_gen_enable || key.ps_point_sprite_coord_input ||
+              (!ps_ptr->uses_rov_edram || key.param_gen_enable || key.ps_point_sprite_coord_input ||
                key.interpolator_flat_mask != 0U || key.interpolator_centroid_mask != 0U) &&
-              !ps_copy.raw_dwords.empty();
+              !ps_ptr->raw_dwords.empty();
         } else {
           result.error_message = "Pixel shader not compiled in PipelineCache";
           return result;
@@ -2027,13 +2059,13 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
           result.error_message = "Pixel shader not compiled in PipelineCache";
           return result;
         }
-        ps_copy = ps_it->second;
+        ps_ptr = &ps_it->second;
         has_ps = true;
 
         const bool needs_custom_ps_variant =
             (packed_modes != 0U || key.param_gen_enable || key.ps_point_sprite_coord_input ||
              key.interpolator_flat_mask != 0U || key.interpolator_centroid_mask != 0U);
-        if (needs_custom_ps_variant && !ps_copy.raw_dwords.empty()) {
+        if (needs_custom_ps_variant && !ps_ptr->raw_dwords.empty()) {
           const PsVariantKey pv_key{
               .ps_hash = key.ps_hash,
               .packed_blend_modes = packed_modes,
@@ -2046,7 +2078,7 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
           };
           if (const auto pv_it = impl_->ps_blend_variants.find(pv_key);
               pv_it != impl_->ps_blend_variants.end()) {
-            ps_copy = pv_it->second;
+            ps_ptr = &pv_it->second;
           } else {
             need_ps_blend_variant = true;
           }
@@ -2054,11 +2086,12 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
       }
     }
 
+    const std::uint8_t ps_prog_mask = (ps_ptr != nullptr) ? ps_ptr->programmable_blend_rt_mask : 0U;
     if (!key.rov_edram_mode) {
       for (std::uint32_t i = 0U; i < 4U; ++i) {
         if ((active_mask & (1U << i)) != 0U &&
             effective_blend_modes[i] == ucode::EdramBlendMode::kNone &&
-            ((ps_copy.programmable_blend_rt_mask & (1U << i)) == 0U)) {
+            ((ps_prog_mask & (1U << i)) == 0U)) {
           has_any_hw_blend_rt = true;
           if ((key.attachments[i].write_mask & 0xFU) != 0xFU) {
             all_hw_blend_write_masks_full = false;
@@ -2081,13 +2114,6 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
         ++impl_->cache_hits;
         base_pso = base_it->second.pso;
         base_handle = base_it->second.handle;
-        if (base_it->second.vs_compat_library != nil) {
-          vs_copy.library = base_it->second.vs_compat_library;
-          vs_copy.entry_point_name = base_it->second.vs_compat_entry_point;
-          vs_copy.metadata.interpolator_mask = 0xFFFFU;
-          vs_compat_library = base_it->second.vs_compat_library;
-          vs_compat_entry_point = base_it->second.vs_compat_entry_point;
-        }
         result.cache_hit = true;
         if (impl_->config.enable_async_specialization && key.rasterization_enabled &&
             !key.rov_edram_mode && has_any_hw_blend_rt &&
@@ -2099,7 +2125,30 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateRenderPipeline(const Render
           spec_group = impl_->spec_group;
           dispatch_group_enter(spec_group);
           need_schedule_spec = true;
+        } else {
+          result.ok = true;
+          result.is_specialized = !has_any_hw_blend_rt;
+          result.pipeline_handle = base_handle;
+          return result;
         }
+        vs_copy = *vs_ptr;
+        if (has_ps && ps_ptr != nullptr) {
+          ps_copy = *ps_ptr;
+        }
+        if (base_it->second.vs_compat_library != nil) {
+          vs_copy.library = base_it->second.vs_compat_library;
+          vs_copy.entry_point_name = base_it->second.vs_compat_entry_point;
+          vs_copy.metadata.interpolator_mask = 0xFFFFU;
+          vs_compat_library = base_it->second.vs_compat_library;
+          vs_compat_entry_point = base_it->second.vs_compat_entry_point;
+        }
+      }
+    }
+
+    if (base_pso == nil) {
+      vs_copy = *vs_ptr;
+      if (has_ps && ps_ptr != nullptr) {
+        ps_copy = *ps_ptr;
       }
     }
   }
@@ -2670,10 +2719,6 @@ ComputePipelineLookupResult PipelineCache::GetOrCreateComputeMemExportPipeline(
 RenderPipelineLookupResult PipelineCache::GetOrCreateGuestMeshPipeline(
     const RenderPipelineKey& key) {
   RenderPipelineLookupResult result{};
-  if (!impl_->initialized || impl_->compiler == nil) {
-    result.error_message = "PipelineCache is not initialized";
-    return result;
-  }
 
   const std::uint8_t active_mask =
       (key.rasterization_enabled && !key.depth_only_pass)
@@ -2691,9 +2736,8 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateGuestMeshPipeline(
   ucode::EmitOptions mesh_vs_opts{};
   mesh_vs_opts.emit_mesh_callable_vs = true;
   mesh_vs_opts.emit_all_interpolators = true;
-  mesh_vs_opts.use_rgb_texture_buffers_vfetch = impl_->config.enable_rgb_vfetch_texture_buffers;
   mesh_vs_opts.emit_user_clip_planes = key.emit_user_clip_planes;
-  const ShaderVariantKey mesh_vs_vkey = MakeShaderVariantKey(key.vs_hash, mesh_vs_opts);
+  ShaderVariantKey mesh_vs_vkey{};
 
   id<MTL4Compiler> active_compiler = nil;
   MTL4CompilerTaskOptions* active_task_options = nil;
@@ -2711,6 +2755,8 @@ RenderPipelineLookupResult PipelineCache::GetOrCreateGuestMeshPipeline(
       result.error_message = "PipelineCache is not initialized";
       return result;
     }
+    mesh_vs_opts.use_rgb_texture_buffers_vfetch = impl_->config.enable_rgb_vfetch_texture_buffers;
+    mesh_vs_vkey = MakeShaderVariantKey(key.vs_hash, mesh_vs_opts);
     active_compiler = impl_->compiler;
     active_task_options = impl_->task_options;
 
@@ -3472,6 +3518,42 @@ id<MTLComputePipelineState> LookupComputePipelineStateObject(
   return impl->compute_handle_table[idx];
 }
 
+bool TryLookupWarmShaderInternal(PipelineCache& cache, std::span<const std::uint32_t> ucode_words,
+                                 ShaderType type, CachedShaderFastInfo* out_info) noexcept {
+  if (out_info == nullptr || ucode_words.empty()) {
+    return false;
+  }
+  auto* impl = cache.impl();
+  if (impl == nullptr) {
+    return false;
+  }
+  const std::uint64_t hash = ucode::ComputeUcodeHash(ucode_words, ToUcodeShaderType(type));
+  std::scoped_lock lock(impl->mutex);
+  if (!impl->initialized || impl->compiler == nil) {
+    return false;
+  }
+  const auto it = impl->shaders.find(hash);
+  if (it == impl->shaders.end() || it->second.library == nil) {
+    return false;
+  }
+  ++impl->cache_hits;
+  const CompiledShaderEntry& entry = it->second;
+  out_info->ucode_hash = hash;
+  out_info->texture_slot_mask = entry.texture_slot_mask;
+  out_info->color_target_mask =
+      (entry.metadata.color_target_mask != 0U) ? entry.metadata.color_target_mask : 0x1U;
+  out_info->uses_memexport = entry.metadata.uses_memexport || entry.memexport_info.active;
+  out_info->writes_point_size = entry.metadata.writes_point_size;
+  out_info->memexport_info = entry.memexport_info;
+  const auto count = static_cast<std::uint32_t>(std::min<std::size_t>(
+      entry.rgb_vfetch_bindings.size(), out_info->rgb_vfetch_bindings.size()));
+  out_info->rgb_vfetch_count = count;
+  for (std::uint32_t i = 0U; i < count; ++i) {
+    out_info->rgb_vfetch_bindings[i] = entry.rgb_vfetch_bindings[i];
+  }
+  return true;
+}
+
 ResolvedGuestFragmentFunction LookupGuestFragmentFunctionInternal(
     PipelineCache& cache, std::uint64_t ps_hash, bool param_gen_enable, std::uint8_t param_gen_pos,
     std::uint16_t interpolator_flat_mask, std::uint16_t interpolator_centroid_mask) {
@@ -3506,14 +3588,23 @@ ResolvedGuestFragmentFunction LookupGuestFragmentFunctionInternal(
     if (it == impl->shaders.end() || it->second.library == nil) {
       return out;
     }
-    ps_copy = it->second;
-    if (wants_variant && !ps_copy.raw_dwords.empty()) {
+    const CompiledShaderEntry* ps_ptr = &it->second;
+    if (wants_variant && !ps_ptr->raw_dwords.empty()) {
       if (const auto pv_it = impl->ps_blend_variants.find(pv_key);
           pv_it != impl->ps_blend_variants.end() && pv_it->second.library != nil) {
-        ps_copy = pv_it->second;
+        ps_ptr = &pv_it->second;
       } else {
+        ps_copy = *ps_ptr;
         need_variant = true;
       }
+    }
+    if (!need_variant) {
+      out.library = ps_ptr->library;
+      (void)std::snprintf(out.entry_point_name.data(), out.entry_point_name.size(), "%s",
+                          ps_ptr->entry_point_name.c_str());
+      out.interpolator_mask = ps_ptr->metadata.interpolator_mask;
+      out.valid = (out.library != nil && out.entry_point_name[0] != '\0');
+      return out;
     }
   }
 
@@ -3549,9 +3640,10 @@ ResolvedGuestFragmentFunction LookupGuestFragmentFunctionInternal(
   }
 
   out.library = ps_copy.library;
-  out.entry_point_name = ps_copy.entry_point_name;
+  (void)std::snprintf(out.entry_point_name.data(), out.entry_point_name.size(), "%s",
+                      ps_copy.entry_point_name.c_str());
   out.interpolator_mask = ps_copy.metadata.interpolator_mask;
-  out.valid = (out.library != nil && !out.entry_point_name.empty());
+  out.valid = (out.library != nil && out.entry_point_name[0] != '\0');
   return out;
 }
 

@@ -1,6 +1,9 @@
 # Xello Adversarial Architectural & Code-Quality Audit
 ## Subsystems: `xello-kernel`, `xello-vfs`, `xello-runtime`, `xello-apu`, `xello-hid`
 
+> [!NOTE]
+> **Historical Baseline Snapshot (`37f12ec`, Pre-Sprint #2):** This document records the adversarial pre-Sprint #2 baseline audit. All findings catalogued below were remediated and regression-locked across Sprints #2–#5; see [audit-sprint5-5b79c46.md](audit-sprint5-5b79c46.md) for the Sprint #5 (`5b79c46`) external audit counter-verification and remediation matrix.
+
 **Audit Scope:** Full line-by-line review of `include/xello/{kernel,vfs,runtime,apu,hid}/**` and `src/{kernel,vfs,runtime,apu,hid}/**` (~47,000 LOC), cross-checked against Xbox 360 Xenon/NT ABI invariants, macOS 27 CoreAudio/GameController real-time rules, and `third_party/zarchive`.
 **Audit Mode:** Strictly read-only inspection; every finding is verified against exact source files and line anchors.
 

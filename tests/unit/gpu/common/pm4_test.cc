@@ -2994,4 +2994,234 @@ TEST_CASE("Sprint 3 Track 1: SQ_TEX_0..5 bitfields, PA_CL_UCP_0..5, SQ_INTERPOLA
   }
 }
 
+TEST_CASE(
+    "Sprint 5 PM4 completeness: raw-XDK LOAD_ALU_CONSTANT, SET_CONSTANT loop/bool/reg masks, "
+    "relocated/split IM_LOAD, REG_RMW rol_val, and WAIT_REG_MEM/COND_WRITE all 8 compare modes",
+    "[gpu][pm4][sprint5]") {
+  xello::memory::Memory mem;
+  REQUIRE(mem.Initialize());
+  RecordingCommandBackend backend;
+  CommandProcessor cp(&mem, &backend);
+
+  const std::uint32_t ib_va =
+      mem.AllocatePhysical(0x8000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
+  const std::uint32_t shadow_va =
+      mem.AllocatePhysical(0x4000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
+  const std::uint32_t ucode_va =
+      mem.AllocatePhysical(0x4000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
+  const std::uint32_t sync_va =
+      mem.AllocatePhysical(0x1000U, 0x1000U, xello::memory::PageAccess::kReadWrite);
+  REQUIRE(ib_va != 0U);
+  REQUIRE(shadow_va != 0U);
+  REQUIRE(ucode_va != 0U);
+  REQUIRE(sync_va != 0U);
+
+  const std::uint32_t shadow_phys = xello::memory::Memory::PhysicalMirrorToPhysical(shadow_va);
+  const std::uint32_t ucode_phys = xello::memory::Memory::PhysicalMirrorToPhysical(ucode_va);
+  const std::uint32_t sync_phys = xello::memory::Memory::PhysicalMirrorToPhysical(sync_va);
+
+  // 1. Raw-XDK PM4_LOAD_ALU_CONSTANT (0xC0022F00) across float ALU, fetch, bool, and loop banks,
+  //    plus PM4_SET_CONSTANT (0x2D) / PM4_SET_CONSTANT2 (0x55) full-vs-relative index masking
+  //    (verifying non-32-aligned loop_const_base 0x4908 and registers >= 0x2800).
+  {
+    const std::array<std::uint32_t, 8U> shadow_words = {
+        std::bit_cast<std::uint32_t>(1.25F),
+        std::bit_cast<std::uint32_t>(-2.50F),
+        std::bit_cast<std::uint32_t>(3.75F),
+        std::bit_cast<std::uint32_t>(0.50F),
+        0x00400003U,                                               // VFC0 word 0
+        (64U << 2U) | static_cast<std::uint32_t>(Endian::k8in32),  // VFC0 word 1
+        0xCAFE0001U,                                               // bool word 0
+        (4U << 16U) | (2U << 8U) | 12U,                            // loop const 0
+    };
+    WriteBufferWords(mem, shadow_va, shadow_words);
+
+    std::vector<std::uint32_t> cmds = {
+        // Raw XDK PM4_LOAD_ALU_CONSTANT -> VS float4 #5 (0x4014)
+        0xC0022F00U,
+        shadow_phys,
+        0x00004014U,
+        4U,
+        // Raw XDK PM4_LOAD_ALU_CONSTANT -> Fetch slot 0 (0x4800, untyped 0x4xxx shadow load)
+        0xC0022F00U,
+        shadow_phys + 16U,
+        0x00004800U,
+        2U,
+        // Raw XDK PM4_LOAD_ALU_CONSTANT -> Bool word 0 (0x4900) & Loop #0 (0x4908)
+        0xC0022F00U,
+        shadow_phys + 24U,
+        0x00004900U,
+        1U,
+        0xC0022F00U,
+        shadow_phys + 28U,
+        0x00004908U,
+        1U,
+        // Raw XDK PM4_SET_CONSTANT (0x2D) kLoop (type=3) with full 0x4908+3 = 0x490B index!
+        // Prior & 0x1F bug mapped 0x490B -> (0x490B & 0x1F) == 11 instead of loop index 3!
+        0xC0012D00U,
+        0x0003490BU,
+        (1U << 16U) | (0U << 8U) | 7U,
+        // Raw XDK PM4_SET_CONSTANT2 (0x55) with full 0x4908+6 = 0x490E loop constant index:
+        0xC0015500U,
+        0x0003490EU,
+        (3U << 16U) | (1U << 8U) | 9U,
+        // Raw XDK PM4_SET_CONSTANT kBool 10-dword contiguous burst spanning bool[0..7] + loop[0..1]
+        0xC00A2D00U,
+        0x00024900U,
+        0xB0000000U,
+        0xB0000001U,
+        0xB0000002U,
+        0xB0000003U,
+        0xB0000004U,
+        0xB0000005U,
+        0xB0000006U,
+        0xB0000007U,
+        (1U << 16U) | (0U << 8U) | 15U,
+        (2U << 16U) | (1U << 8U) | 16U,
+        // Raw XDK PM4_SET_CONSTANT kRegister (type=4) targeting register >= 0x2800 (0x2904):
+        0xC0012D00U,
+        0x00040904U,
+        0x55AA1234U,
+    };
+    WriteBufferWords(mem, ib_va, cmds);
+    REQUIRE(cp.ExecuteIndirectBuffer(ib_va, static_cast<std::uint32_t>(cmds.size())));
+
+    CHECK(cp.register_file().GetVsFloat4Constant(5U) == Float4{1.25F, -2.50F, 3.75F, 0.50F});
+    CHECK(cp.register_file().GetVertexFetchConstant(0U).address() == 0x00400000U);
+    CHECK(cp.register_file().GetVertexFetchConstant(0U).size_dwords() == 64U);
+    CHECK(cp.register_file().GetBoolWord(0U) == 0xB0000000U);
+    CHECK(cp.register_file().GetBoolWord(7U) == 0xB0000007U);
+    CHECK(cp.register_file().GetLoopConstant(0U).count() == 15U);
+    CHECK(cp.register_file().GetLoopConstant(1U).count() == 16U);
+    CHECK(cp.register_file().GetLoopConstant(3U).count() == 7U);
+    CHECK(cp.register_file().GetLoopConstant(6U).count() == 9U);
+    CHECK(cp.register_file().Read(0x2904U) == 0x55AA1234U);
+  }
+
+  // 2. Raw-XDK PM4_IM_LOAD (0x27) & PM4_IM_LOAD_IMMEDIATE (0x2B): relocated standalone shader
+  //    at start_dwords > 0 AND 2-packet split Sequencer Instruction Memory upload!
+  {
+    // Minimal valid 2-slot (6-dword) Xenos pixel shader:
+    // Slot 0: CF0 = kAlloc colors (size=0), CF1 = kExecEnd(addr=1, count=1)
+    // Slot 1: ALU vector MAXA/MOV oC0 = r0
+    constexpr std::array<std::uint32_t, 6U> k_valid_ps_ucode = {
+        0x00000000U, 0x1001C400U, 0x20000000U,  // CF0=Alloc(color), CF1=ExecEnd(addr=1, cnt=1)
+        0x000F8000U, 0x00000000U, 0xC2000000U,  // ALU export oC0 = max(r0, r0)
+    };
+    WriteBufferWords(mem, ucode_va, k_valid_ps_ucode);
+
+    const std::size_t shaders_before = backend.Shaders().size();
+    const std::vector<std::uint32_t> im_cmds = {
+        // (a) Relocated standalone PS upload at start_dwords = 96, size = 6 dwords:
+        0xC0012700U,
+        ucode_phys | 0x1U,  // ShaderType::kPixel = 1
+        (96U << 16U) | 6U,
+        // (b) Split 2-packet VS IM upload via PM4_IM_LOAD_IMMEDIATE (chunk 0 @ 0, chunk 1 @ 3):
+        Pm4MakeType3Header(Pm4Opcode::kImLoadImmediate, 5U),
+        0U,  // ShaderType::kVertex = 0
+        (0U << 16U) | 3U,
+        k_valid_ps_ucode[0],
+        k_valid_ps_ucode[1],
+        k_valid_ps_ucode[2],
+        Pm4MakeType3Header(Pm4Opcode::kImLoadImmediate, 5U),
+        0U,
+        (3U << 16U) | 3U,
+        k_valid_ps_ucode[3],
+        k_valid_ps_ucode[4],
+        k_valid_ps_ucode[5],
+    };
+    WriteBufferWords(mem, ib_va, im_cmds);
+    REQUIRE(cp.ExecuteIndirectBuffer(ib_va, static_cast<std::uint32_t>(im_cmds.size())));
+
+    const auto shaders = backend.Shaders();
+    REQUIRE(shaders.size() >= shaders_before + 2U);
+    const auto& reloc_ps = shaders[shaders_before];
+    CHECK(reloc_ps.type == ShaderType::kPixel);
+    CHECK(reloc_ps.words ==
+          std::vector<std::uint32_t>(k_valid_ps_ucode.begin(), k_valid_ps_ucode.end()));
+
+    // Final assembled VS load from chunk 1 must contain all 6 dwords [0..5].
+    const auto& split_vs = shaders.back();
+    CHECK(split_vs.type == ShaderType::kVertex);
+    CHECK(split_vs.words ==
+          std::vector<std::uint32_t>(k_valid_ps_ucode.begin(), k_valid_ps_ucode.end()));
+  }
+
+  // 3. Raw-XDK PM4_REG_RMW (0xC0022100) with non-zero rol_val (bits [28:24]).
+  {
+    const std::uint32_t scratch0 = RegIndex(Register::kScratchReg0);
+    const std::vector<std::uint32_t> rmw_cmds = {
+        Pm4MakeType0Header(scratch0, 1U),
+        0x80000012U,
+        // rol_val = 4 -> rotl(0x80000012 & 0x800000FF, 4) | 0x00000005 = 0x00000128 | 5 = 0x12D
+        0xC0022100U,
+        (4U << 24U) | scratch0,
+        0x800000FFU,
+        0x00000005U,
+    };
+    WriteBufferWords(mem, ib_va, rmw_cmds);
+    REQUIRE(cp.ExecuteIndirectBuffer(ib_va, static_cast<std::uint32_t>(rmw_cmds.size())));
+    CHECK(cp.register_file().Read(Register::kScratchReg0) == 0x0000012DU);
+  }
+
+  // 4. PM4_COND_WRITE (0x45) & PM4_WAIT_REG_MEM (0x3C) across all 8 comparison functions (0..7)
+  //    plus masked `reference & mask` (reference has unmasked upper bits set -> must still match!).
+  {
+    mem.Write<std::uint32_t>(sync_va, 0xABCD0020U);
+
+    struct CompareCase {
+      Pm4WaitCompareFunc fn;
+      std::uint32_t ref_unmasked;
+      bool expect_pass_for_0x20;
+    };
+    constexpr std::array<CompareCase, 8U> k_cases = {{
+        {Pm4WaitCompareFunc::kAlwaysFail, 0xFFFF0020U, false},
+        {Pm4WaitCompareFunc::kLessThan, 0xFFFF0030U, true},
+        {Pm4WaitCompareFunc::kEqual, 0xFFFF0020U, true},
+        {Pm4WaitCompareFunc::kLessThanEqual, 0xFFFF0020U, true},
+        {Pm4WaitCompareFunc::kGreaterThan, 0xFFFF0010U, true},
+        {Pm4WaitCompareFunc::kNotEqual, 0xFFFF0021U, true},
+        {Pm4WaitCompareFunc::kGreaterThanEqual, 0xFFFF0020U, true},
+        {Pm4WaitCompareFunc::kAlwaysPass, 0xFFFF0099U, true},
+    }};
+
+    const auto t0 = std::chrono::steady_clock::now();
+    for (std::size_t idx = 0U; idx < k_cases.size(); ++idx) {
+      const auto& tc = k_cases[idx];
+      cp.register_file().Write(Register::kScratchReg5, 0x11111111U);
+      const std::uint32_t cond_fn_mem = (1U << 4U) | static_cast<std::uint32_t>(tc.fn);
+      std::vector<std::uint32_t> cmds = {
+          0xC0054500U,  // PM4_COND_WRITE (6 dwords)
+          cond_fn_mem,
+          sync_phys | static_cast<std::uint32_t>(Endian::k8in32),
+          tc.ref_unmasked,
+          0x000000FFU,  // mask -> masked value is 0x20, masked ref is tc.ref_unmasked & 0xFF!
+          RegIndex(Register::kScratchReg5),
+          0x22220000U + static_cast<std::uint32_t>(idx),
+      };
+      if (tc.expect_pass_for_0x20) {
+        // Also run raw-XDK PM4_WAIT_REG_MEM (0xC0043C00) with the same unmasked reference & 0xFF
+        // mask; without `reference & mask` each of these 7 waits spun for 500 ms (3.5 s total)!
+        cmds.insert(cmds.end(), {
+                                    0xC0043C00U,
+                                    cond_fn_mem,
+                                    sync_phys | static_cast<std::uint32_t>(Endian::k8in32),
+                                    tc.ref_unmasked,
+                                    0x000000FFU,
+                                    1U,
+                                });
+      }
+      WriteBufferWords(mem, ib_va, cmds);
+      REQUIRE(cp.ExecuteIndirectBuffer(ib_va, static_cast<std::uint32_t>(cmds.size())));
+      const std::uint32_t expected_reg =
+          tc.expect_pass_for_0x20 ? (0x22220000U + static_cast<std::uint32_t>(idx)) : 0x11111111U;
+      CHECK(cp.register_file().Read(Register::kScratchReg5) == expected_reg);
+    }
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
+            .count();
+    CHECK(elapsed_ms < 250);
+  }
+}
+
 }  // namespace xello::gpu

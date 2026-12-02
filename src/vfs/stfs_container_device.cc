@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <fcntl.h>
+#include <mutex>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <unordered_map>
@@ -27,6 +28,120 @@ constexpr std::size_t k_stfs_file_entry_size = 64U;
 constexpr std::size_t k_stfs_max_name_length = 40U;
 constexpr std::uint16_t k_stfs_root_path_indicator = 0xFFFFU;
 
+[[nodiscard]] bool ReadExactFromBacking(IStfsBackingReader& reader, std::uint64_t offset,
+                                        std::span<std::byte> dest) {
+  std::size_t total = 0U;
+  while (total < dest.size()) {
+    std::size_t chunk = 0U;
+    const VfsStatus st = reader.ReadAt(offset + total, dest.subspan(total), &chunk);
+    if (st != VfsStatus::kSuccess || chunk == 0U) {
+      return false;
+    }
+    total += chunk;
+  }
+  return true;
+}
+
+class HostFileStfsBackingReader final : public IStfsBackingReader {
+ public:
+  explicit HostFileStfsBackingReader(std::filesystem::path host_path)
+      : host_path_(std::move(host_path)) {}
+
+  VfsStatus Open() override {
+    fd_.Reset();
+    size_bytes_ = 0U;
+
+    detail::UniqueFd opened(::open(host_path_.c_str(), O_RDONLY | O_CLOEXEC));
+    if (!opened) {
+      return VfsStatus::kNotFound;
+    }
+
+    struct stat st{};
+    if (::fstat(opened.get(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+      return VfsStatus::kIoError;
+    }
+
+    size_bytes_ = static_cast<std::uint64_t>(st.st_size);
+    fd_ = std::move(opened);
+    return VfsStatus::kSuccess;
+  }
+
+  [[nodiscard]] std::uint64_t SizeBytes() const noexcept override { return size_bytes_; }
+
+  VfsStatus ReadAt(std::uint64_t offset, std::span<std::byte> dst,
+                   std::size_t* bytes_read) override {
+    if (bytes_read != nullptr) {
+      *bytes_read = 0U;
+    }
+    if (!fd_) {
+      return VfsStatus::kNotMounted;
+    }
+    if (dst.empty() || offset >= size_bytes_) {
+      return VfsStatus::kSuccess;
+    }
+    const auto clamped =
+        static_cast<std::size_t>(std::min<std::uint64_t>(dst.size(), size_bytes_ - offset));
+    if (!detail::PreadLoop(fd_.get(), offset, dst.subspan(0U, clamped), bytes_read)) {
+      return VfsStatus::kIoError;
+    }
+    return VfsStatus::kSuccess;
+  }
+
+ private:
+  std::filesystem::path host_path_;
+  detail::UniqueFd fd_{};
+  std::uint64_t size_bytes_ = 0U;
+};
+
+class VfsEntryStfsBackingReader final : public IStfsBackingReader {
+ public:
+  explicit VfsEntryStfsBackingReader(std::shared_ptr<VfsEntry> source_entry)
+      : source_entry_(std::move(source_entry)) {}
+
+  VfsStatus Open() override {
+    std::scoped_lock lock(read_mutex_);
+    file_.reset();
+    size_bytes_ = 0U;
+
+    if (!source_entry_ || source_entry_->is_directory()) {
+      return VfsStatus::kNotFound;
+    }
+    std::unique_ptr<VfsFile> opened;
+    const VfsStatus open_st = source_entry_->Open(VfsFileAccess::kReadOnly, &opened);
+    if (open_st != VfsStatus::kSuccess || !opened) {
+      return open_st != VfsStatus::kSuccess ? open_st : VfsStatus::kIoError;
+    }
+    size_bytes_ = source_entry_->size();
+    file_ = std::move(opened);
+    return VfsStatus::kSuccess;
+  }
+
+  [[nodiscard]] std::uint64_t SizeBytes() const noexcept override { return size_bytes_; }
+
+  VfsStatus ReadAt(std::uint64_t offset, std::span<std::byte> dst,
+                   std::size_t* bytes_read) override {
+    if (bytes_read != nullptr) {
+      *bytes_read = 0U;
+    }
+    std::scoped_lock lock(read_mutex_);
+    if (!file_) {
+      return VfsStatus::kNotMounted;
+    }
+    if (dst.empty() || offset >= size_bytes_) {
+      return VfsStatus::kSuccess;
+    }
+    const auto clamped =
+        static_cast<std::size_t>(std::min<std::uint64_t>(dst.size(), size_bytes_ - offset));
+    return file_->ReadSync(dst.subspan(0U, clamped), offset, bytes_read);
+  }
+
+ private:
+  std::shared_ptr<VfsEntry> source_entry_;
+  std::unique_ptr<VfsFile> file_;
+  std::uint64_t size_bytes_ = 0U;
+  std::mutex read_mutex_;
+};
+
 struct StfsHashEntry {
   std::uint8_t status = 0U;
   std::uint32_t next_block = StfsContainerDevice::kEndOfChain;
@@ -34,10 +149,10 @@ struct StfsHashEntry {
 
 class StfsHashTableCache {
  public:
-  StfsHashTableCache(int fd, std::uint64_t package_size, std::uint64_t base_offset,
-                     std::uint32_t table_size_shift, bool root_active_index,
-                     std::uint32_t total_data_blocks)
-      : fd_(fd),
+  StfsHashTableCache(IStfsBackingReader* reader, std::uint64_t package_size,
+                     std::uint64_t base_offset, std::uint32_t table_size_shift,
+                     bool root_active_index, std::uint32_t total_data_blocks)
+      : reader_(reader),
         package_size_(package_size),
         base_offset_(base_offset),
         table_size_shift_(table_size_shift),
@@ -134,11 +249,11 @@ class StfsHashTableCache {
     if (it == cache_.end()) {
       const std::uint64_t file_offset = base_offset_ + (static_cast<std::uint64_t>(backing_block) *
                                                         StfsContainerDevice::kBlockSize);
-      if (file_offset + StfsContainerDevice::kBlockSize > package_size_) {
+      if (reader_ == nullptr || file_offset + StfsContainerDevice::kBlockSize > package_size_) {
         return false;
       }
       std::array<std::byte, StfsContainerDevice::kBlockSize> block_data{};
-      if (!detail::PreadExact(fd_, file_offset, block_data)) {
+      if (!ReadExactFromBacking(*reader_, file_offset, block_data)) {
         return false;
       }
       it = cache_.emplace(backing_block, block_data).first;
@@ -151,7 +266,7 @@ class StfsHashTableCache {
     return true;
   }
 
-  int fd_ = -1;
+  IStfsBackingReader* reader_ = nullptr;
   std::uint64_t package_size_ = 0U;
   std::uint64_t base_offset_ = 0U;
   std::uint32_t table_size_shift_ = 0U;
@@ -306,16 +421,22 @@ struct RawStfsRecord {
 
 }  // namespace
 
+std::unique_ptr<IStfsBackingReader> MakeVfsEntryStfsBackingReader(
+    std::shared_ptr<VfsEntry> source_entry) {
+  return std::make_unique<VfsEntryStfsBackingReader>(std::move(source_entry));
+}
+
 StfsContainerDevice::StfsContainerDevice(std::string_view mount_path,
                                          std::filesystem::path host_path)
-    : VfsDevice(mount_path), host_path_(std::move(host_path)) {}
+    : VfsDevice(mount_path),
+      host_path_(std::move(host_path)),
+      backing_reader_(std::make_unique<HostFileStfsBackingReader>(host_path_)) {}
 
-StfsContainerDevice::~StfsContainerDevice() {
-  if (fd_ >= 0) {
-    ::close(fd_);
-    fd_ = -1;
-  }
-}
+StfsContainerDevice::StfsContainerDevice(std::string_view mount_path,
+                                         std::unique_ptr<IStfsBackingReader> backing_reader)
+    : VfsDevice(mount_path), backing_reader_(std::move(backing_reader)) {}
+
+StfsContainerDevice::~StfsContainerDevice() = default;
 
 std::string_view StfsContainerDevice::FormatName() const noexcept {
   switch (header_info_.magic) {
@@ -350,26 +471,21 @@ std::uint64_t StfsContainerDevice::DataBlockToFileOffset(std::uint32_t data_bloc
 }
 
 VfsStatus StfsContainerDevice::Mount() {
-  if (fd_ >= 0) {
-    ::close(fd_);
-    fd_ = -1;
-  }
   set_mounted(false);
   set_root_entry(nullptr);
   header_info_ = {};
   package_size_ = 0U;
   table_size_shift_ = 0U;
 
-  detail::UniqueFd fd(::open(host_path_.c_str(), O_RDONLY | O_CLOEXEC));
-  if (!fd) {
+  if (!backing_reader_) {
     return VfsStatus::kNotFound;
   }
-
-  struct stat st{};
-  if (::fstat(fd.get(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
-    return VfsStatus::kIoError;
+  const VfsStatus open_status = backing_reader_->Open();
+  if (open_status != VfsStatus::kSuccess) {
+    return open_status;
   }
-  const auto file_size = static_cast<std::uint64_t>(st.st_size);
+
+  const std::uint64_t file_size = backing_reader_->SizeBytes();
   if (file_size < k_stfs_min_header_bytes) {
     return VfsStatus::kInvalidFormat;
   }
@@ -377,7 +493,7 @@ VfsStatus StfsContainerDevice::Mount() {
   const std::size_t hdr_read_len =
       static_cast<std::size_t>(std::min<std::uint64_t>(file_size, 0x500ULL));
   std::vector<std::byte> hdr(hdr_read_len);
-  if (!detail::PreadExact(fd.get(), 0ULL, hdr)) {
+  if (!ReadExactFromBacking(*backing_reader_, 0ULL, hdr)) {
     return VfsStatus::kIoError;
   }
 
@@ -449,7 +565,7 @@ VfsStatus StfsContainerDevice::Mount() {
   const std::uint64_t max_data_blocks = (file_size - header_info_.aligned_header_size) / kBlockSize;
   const std::uint32_t max_possible_blocks = static_cast<std::uint32_t>(max_data_blocks) + 1U;
 
-  StfsHashTableCache hash_cache(fd.get(), file_size, header_info_.aligned_header_size,
+  StfsHashTableCache hash_cache(backing_reader_.get(), file_size, header_info_.aligned_header_size,
                                 table_size_shift_, header_info_.root_active_index, total_blocks);
 
   // Read file table blocks (following L0 next_block chain with cycle guard).
@@ -476,8 +592,8 @@ VfsStatus StfsContainerDevice::Mount() {
       }
       const std::size_t prev_size = file_table_bytes.size();
       file_table_bytes.resize(prev_size + kBlockSize);
-      if (!detail::PreadExact(
-              fd.get(), block_offset,
+      if (!ReadExactFromBacking(
+              *backing_reader_, block_offset,
               std::span<std::byte>(file_table_bytes.data() + prev_size, kBlockSize))) {
         return VfsStatus::kIoError;
       }
@@ -636,7 +752,6 @@ VfsStatus StfsContainerDevice::Mount() {
 
   attach_subtree(attach_subtree, root.get(), root_children);
 
-  fd_ = fd.Release();
   set_root_entry(std::move(root));
   set_mounted(true);
   return VfsStatus::kSuccess;
@@ -649,7 +764,7 @@ VfsStatus StfsContainerDevice::ReadRawBlockSlice(std::uint32_t data_block,
   if (out_bytes_read != nullptr) {
     *out_bytes_read = 0U;
   }
-  if (fd_ < 0 || !is_mounted()) {
+  if (!backing_reader_ || !is_mounted()) {
     return VfsStatus::kNotMounted;
   }
   if (offset_in_block >= kBlockSize || dest.empty()) {
@@ -663,8 +778,24 @@ VfsStatus StfsContainerDevice::ReadRawBlockSlice(std::uint32_t data_block,
   const auto clamped = static_cast<std::size_t>(
       std::min<std::uint64_t>({static_cast<std::uint64_t>(dest.size()),
                                kBlockSize - offset_in_block, package_size_ - file_offset}));
-  if (!detail::PreadLoop(fd_, file_offset, dest.subspan(0, clamped), out_bytes_read)) {
-    return VfsStatus::kIoError;
+  std::size_t total = 0U;
+  while (total < clamped) {
+    std::size_t chunk = 0U;
+    const VfsStatus st =
+        backing_reader_->ReadAt(file_offset + total, dest.subspan(total, clamped - total), &chunk);
+    if (st != VfsStatus::kSuccess) {
+      if (out_bytes_read != nullptr) {
+        *out_bytes_read = total;
+      }
+      return st;
+    }
+    if (chunk == 0U) {
+      break;
+    }
+    total += chunk;
+  }
+  if (out_bytes_read != nullptr) {
+    *out_bytes_read = total;
   }
   return VfsStatus::kSuccess;
 }

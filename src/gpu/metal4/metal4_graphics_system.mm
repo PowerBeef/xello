@@ -45,6 +45,10 @@ constexpr std::uint32_t k_max_rt_dim = 4096U;
 constexpr std::size_t k_readback_row_alignment = 256U;
 constexpr std::string_view k_readback_mode_cvar_name = "gpu.readback_mode";
 constexpr std::string_view k_half_pixel_offset_cvar_name = "gpu.half_pixel_offset";
+constexpr std::string_view k_resolution_scale_cvar_name = "gpu.resolution_scale";
+constexpr std::uint32_t k_min_resolution_scale = 1U;
+constexpr std::uint32_t k_max_resolution_scale = 3U;
+constexpr std::uint32_t k_reg_dc_lut_pwl_data = 0x1925U;
 constexpr std::uint32_t k_identity_swizzle_word = 0x688U;
 constexpr std::uint32_t k_swap_rb_swizzle_word = 0x60AU;
 
@@ -201,45 +205,25 @@ constexpr std::uint32_t k_title_id_halo4 = 0x4D530919U;
 
 [[nodiscard]] MTLPixelFormat MapRgbVFetchPixelFormat(const ucode::RgbVFetchBinding& binding,
                                                      std::uint32_t* out_elem_bytes) noexcept {
+  // Only true packed 3-component Xenos vertex formats are eligible for Metal 4.1 read-only RGB*
+  // texture_buffer views; 1-, 2-, and 4-component formats must never alias 3-component strides.
   switch (binding.format) {
-    case ucode::VertexFormat::k8:
-    case ucode::VertexFormat::k8_8:
-    case ucode::VertexFormat::k8_8_8_8:
-      *out_elem_bytes = 3U;
-      if (binding.is_normalized) {
-        return binding.is_signed ? MTLPixelFormatRGB8Snorm : MTLPixelFormatRGB8Unorm;
-      }
-      return binding.is_signed ? MTLPixelFormatRGB8Sint : MTLPixelFormatRGB8Uint;
-
-    case ucode::VertexFormat::k16:
-    case ucode::VertexFormat::k16_16:
-    case ucode::VertexFormat::k16_16_16_16:
-      *out_elem_bytes = 6U;
-      if (binding.is_normalized) {
-        return binding.is_signed ? MTLPixelFormatRGB16Snorm : MTLPixelFormatRGB16Unorm;
-      }
-      return binding.is_signed ? MTLPixelFormatRGB16Sint : MTLPixelFormatRGB16Uint;
-
-    case ucode::VertexFormat::k16Float:
-    case ucode::VertexFormat::k16_16Float:
-    case ucode::VertexFormat::k16_16_16_16Float:
-      *out_elem_bytes = 6U;
-      return MTLPixelFormatRGB16Float;
-
-    case ucode::VertexFormat::k32:
-    case ucode::VertexFormat::k32_32:
-    case ucode::VertexFormat::k32_32_32_32:
-      *out_elem_bytes = 12U;
-      return binding.is_signed ? MTLPixelFormatRGB32Sint : MTLPixelFormatRGB32Uint;
-
-    case ucode::VertexFormat::k32Float:
-    case ucode::VertexFormat::k32_32Float:
     case ucode::VertexFormat::k32_32_32Float:
-    case ucode::VertexFormat::k32_32_32_32Float:
-    default:
       *out_elem_bytes = 12U;
       return MTLPixelFormatRGB32Float;
+    default:
+      *out_elem_bytes = 0U;
+      return MTLPixelFormatInvalid;
   }
+}
+
+[[nodiscard]] constexpr bool IsSrgbDrawablePixelFormat(MTLPixelFormat fmt) noexcept {
+  return fmt == MTLPixelFormatBGRA8Unorm_sRGB || fmt == MTLPixelFormatRGBA8Unorm_sRGB;
+}
+
+[[nodiscard]] constexpr bool IsFloatLinearPresentPixelFormat(MTLPixelFormat fmt) noexcept {
+  return fmt == MTLPixelFormatRGBA16Float || fmt == MTLPixelFormatBGR10_XR ||
+         fmt == MTLPixelFormatBGRA10_XR;
 }
 
 [[nodiscard]] constexpr bool IsNativeBcPwlFormat(TextureFormat fmt) noexcept {
@@ -288,12 +272,32 @@ void PackFetchConstants(const RegisterFile& regs,
   }
   for (std::uint32_t i = 0U; i < ucode::max_texture_fetch_slots; ++i) {
     const TextureFetchConstant tfc = regs.GetTextureFetchConstant(i);
-    out_layout->texture_fetch[i][0] =
-        (tfc.width_2d() & 0xFFFFU) | ((tfc.height_2d() & 0xFFFFU) << 16U);
-    out_layout->texture_fetch[i][1] =
-        (tfc.depth_3d() & 0xFFFFU) | ((tfc.mip_max_level() & 0xFFFFU) << 16U);
-    out_layout->texture_fetch[i][2] =
-        static_cast<std::uint32_t>(tfc.format()) | (static_cast<std::uint32_t>(tfc.endian()) << 8U);
+    std::uint32_t tex_w = tfc.width_2d();
+    std::uint32_t tex_h = tfc.height_2d();
+    std::uint32_t tex_d = tfc.stacked() ? tfc.depth_stack() : 1U;
+    switch (tfc.dimension()) {
+      case TextureDimension::k1D:
+        tex_w = std::min<std::uint32_t>(tfc.width_1d(), 0xFFFFU);
+        tex_h = 1U;
+        tex_d = 1U;
+        break;
+      case TextureDimension::k3D:
+        tex_w = tfc.width_3d();
+        tex_h = tfc.height_3d();
+        tex_d = tfc.depth_3d();
+        break;
+      case TextureDimension::k2D:
+      case TextureDimension::kCube:
+        break;
+    }
+    out_layout->texture_fetch[i][0] = (tex_w & 0xFFFFU) | ((tex_h & 0xFFFFU) << 16U);
+    out_layout->texture_fetch[i][1] = (tex_d & 0xFFFFU) | ((tfc.mip_max_level() & 0xFFFFU) << 16U);
+    const bool vol_point_z = (tfc.type() == 2U) && (tfc.dimension() == TextureDimension::k3D) &&
+                             (tfc.mag_filter() != 0U || tfc.min_filter() != 0U) &&
+                             (tfc.vol_mag_filter() == 0U && tfc.vol_min_filter() == 0U);
+    out_layout->texture_fetch[i][2] = static_cast<std::uint32_t>(tfc.format()) |
+                                      (static_cast<std::uint32_t>(tfc.endian()) << 8U) |
+                                      (vol_point_z ? ucode::texture_fetch_z_vol_point_bit : 0U);
     const bool bc_pwl_gamma =
         (tfc.type() == 2U) && IsNativeBcPwlFormat(tfc.format()) && tfc.has_gamma_sign();
     out_layout->texture_fetch[i][3] =
@@ -806,6 +810,9 @@ std::atomic<std::uint8_t> g_cached_readback_mode{static_cast<std::uint8_t>(Readb
 std::mutex g_half_pixel_cvar_mutex;
 std::atomic<bool> g_half_pixel_cvar_registered{false};
 std::atomic<bool> g_cached_half_pixel_offset{true};
+std::mutex g_res_scale_cvar_mutex;
+std::atomic<bool> g_res_scale_cvar_registered{false};
+std::atomic<std::uint32_t> g_cached_resolution_scale{1U};
 
 void EnsureEdramModeCacheRegistered() { RegisterEdramModeCVar(); }
 
@@ -863,6 +870,47 @@ bool GetConfiguredHalfPixelOffset() noexcept {
   } catch (...) {
     return true;
   }
+}
+
+void RegisterResolutionScaleCVar() {
+  std::scoped_lock lock(g_res_scale_cvar_mutex);
+  auto& reg = xello::base::CVarRegistry::Instance();
+  const bool already_present = reg.Find(k_resolution_scale_cvar_name).has_value();
+  auto cvar = reg.Register<std::int64_t>(
+      "gpu", "resolution_scale", 1,
+      "Internal render resolution scale multiplier (1 = 720p, 2 = 1440p, 3 = 2160p)");
+  const auto clamped = static_cast<std::uint32_t>(
+      std::clamp<std::int64_t>(cvar.Get(), k_min_resolution_scale, k_max_resolution_scale));
+  g_cached_resolution_scale.store(clamped, std::memory_order_relaxed);
+  if (!already_present || !g_res_scale_cvar_registered.load(std::memory_order_acquire)) {
+    cvar.AddChangeCallback([](const xello::base::CVarSnapshot& snap) {
+      if (const auto* v = std::get_if<std::int64_t>(&snap.value)) {
+        g_cached_resolution_scale.store(static_cast<std::uint32_t>(std::clamp<std::int64_t>(
+                                            *v, k_min_resolution_scale, k_max_resolution_scale)),
+                                        std::memory_order_relaxed);
+      }
+    });
+    g_res_scale_cvar_registered.store(true, std::memory_order_release);
+  }
+}
+
+std::uint32_t GetConfiguredResolutionScale() noexcept {
+  try {
+    const auto val =
+        xello::base::CVarRegistry::Instance().Get<std::int64_t>(k_resolution_scale_cvar_name);
+    if (val.has_value()) {
+      return static_cast<std::uint32_t>(
+          std::clamp<std::int64_t>(*val, k_min_resolution_scale, k_max_resolution_scale));
+    }
+  } catch (...) {
+    return g_res_scale_cvar_registered.load(std::memory_order_acquire)
+               ? g_cached_resolution_scale.load(std::memory_order_relaxed)
+               : 1U;
+  }
+  if (g_res_scale_cvar_registered.load(std::memory_order_acquire)) {
+    return g_cached_resolution_scale.load(std::memory_order_relaxed);
+  }
+  return 1U;
 }
 
 ReadbackMode ParseReadbackMode(std::string_view value) noexcept {
@@ -1021,7 +1069,11 @@ struct Metal4GraphicsSystem::Impl {
   bool frame_interpolation_enabled = false;
   bool hdr_edr_enabled = true;
   std::uint32_t target_fps = 120U;
+  std::uint32_t resolution_scale = 1U;
+  std::uint32_t base_rt_width = 1280U;
+  std::uint32_t base_rt_height = 720U;
   DisplayLayerConfig active_layer_config{};
+  std::atomic<bool> presentation_layer_attached{false};
 
   // P0-6 zero-copy UMA readback mode state (guarded by state_mutex).
   bool has_explicit_readback_mode = false;
@@ -1068,13 +1120,32 @@ struct Metal4GraphicsSystem::Impl {
   std::uint32_t last_readback_height = 0U;
   bool has_completed_readback = false;
 
+  struct PresentSourceMeta {
+    bool is_hdr = false;
+    bool is_linear_sdr = false;
+    bool is_pwl_gamma = false;
+    bool has_pwl_dither_floor = false;
+  };
+
   // D3D9-GAP-01: Reusable presentation & readback conversion textures (zero steady-state allocs).
   id<MTLTexture> readback_convert_tex = nil;
   id<MTLTexture> msaa_resolve_tex = nil;
   id<MTLTexture> metalfx_upscale_tex = nil;
   id<MTLTexture> swizzle_bake_tex = nil;
   id<MTLTexture> last_presented_tex = nil;
-  bool last_presented_is_hdr = false;
+  PresentSourceMeta last_presented_meta{};
+
+  // GPU-NEW-02: Double-buffered permanently-resident 1x presentation snapshots + standalone VRR
+  // command allocator & command buffer so DisplayLink ticks never race mid-frame guest rendering
+  // or abort when context.IsFrameActive() == true.
+  std::array<id<MTLTexture>, 2U> present_snapshot_tex{};
+  std::uint32_t present_snapshot_write_idx = 0U;
+  id<MTLTexture> last_snapshot_tex = nil;
+  PresentSourceMeta last_snapshot_meta{};
+  bool has_present_snapshot = false;
+  id<MTL4CommandAllocator> vrr_present_allocator = nil;
+  id<MTL4CommandBuffer> vrr_present_cmd_buf = nil;
+  std::uint64_t vrr_present_fence = 0U;
 
   // D3D9-GAP-01: Last resolved guest RAM color surfaces indexed by normalized physical base so
   // VdSwap(frontbuffer_ptr, w, h) without an explicit 6-dword SQ_TEX fetch constant still untiles
@@ -1088,6 +1159,7 @@ struct Metal4GraphicsSystem::Impl {
     Endian endian = Endian::k8in32;
     bool tiled = true;
     bool swap_rb = false;
+    bool src_is_pwl_gamma = false;
   };
   std::unordered_map<std::uint32_t, ResolvedGuestSurfaceRecord> last_resolved_surfaces;
   std::uint32_t last_resolved_color_phys = 0U;
@@ -1095,6 +1167,7 @@ struct Metal4GraphicsSystem::Impl {
   // Pre-allocated Metal 4.1 descriptors & state objects (zero steady-state draw allocations!).
   MTLLogicalToPhysicalColorAttachmentMap* color_attachment_map = nil;
   MTLTextureDescriptor* rgb_vfetch_desc = nil;
+  MTL4RenderPassDescriptor* msaa_resolve_pass_desc = nil;
   NSUInteger rgb32f_buf_align = 16U;
   std::array<id<MTLBuffer>, Metal4Context::max_frames_in_flight> rgb_vfetch_overflow_buffers{};
   std::size_t rgb_vfetch_overflow_offset = 0U;
@@ -1145,7 +1218,9 @@ struct Metal4GraphicsSystem::Impl {
   std::uint8_t active_ps_color_mask = 0x1U;
   std::uint32_t active_vs_texture_mask = 0U;
   std::uint32_t active_ps_texture_mask = 0U;
-  std::vector<ucode::RgbVFetchBinding> active_vs_rgb_vfetch_bindings;
+  std::uint32_t active_vs_rgb_vfetch_count = 0U;
+  std::array<ucode::RgbVFetchBinding, ucode::max_vertex_fetch_slots>
+      active_vs_rgb_vfetch_bindings{};
 
   // Reusable scratch buffers for PrimitiveProcessor (zero steady-state heap churn).
   std::vector<std::uint32_t> converted_indices_scratch;
@@ -1157,6 +1232,8 @@ struct Metal4GraphicsSystem::Impl {
   RenderPipelineKey last_pipeline_key{};
   std::uint64_t last_pipeline_handle = 0U;
   id<MTLRenderPipelineState> last_bound_pso = nil;
+  RenderPipelineKey last_guest_mesh_key{};
+  id<MTLRenderPipelineState> last_guest_mesh_pso = nil;
   id<MTLDepthStencilState> last_bound_dss = nil;
   std::uint64_t last_dss_key = ~0ULL;
   std::uint32_t last_stencil_refs = ~0U;
@@ -1533,17 +1610,24 @@ struct Metal4GraphicsSystem::Impl {
     }
   }
 
+  void NotifyGpuMemoryWriteLocked(std::uint32_t phys_addr, std::uint32_t byte_len) noexcept {
+    if (byte_len == 0U) {
+      return;
+    }
+    if (memory != nullptr && memory->IsInitialized()) {
+      memory->dirty_tracker().MarkRangeDirty(phys_addr, byte_len);
+    }
+    if (texture_cache.IsInitialized()) {
+      texture_cache.MarkGpuWrittenRange(phys_addr, byte_len);
+    }
+  }
+
   void MarkMemExportDirtyPagesLocked() noexcept {
     for (std::uint32_t s = 0U; s < ucode::max_memexport_streams; ++s) {
       const ucode::MemExportDirtyRange range = ucode::ComputeMemExportDirtyRange(
           cached_fetch_layout.memexport_streams[s], static_cast<std::uint8_t>(s));
       if (range.size_bytes > 0U) {
-        if (memory != nullptr && memory->IsInitialized()) {
-          memory->dirty_tracker().MarkRangeDirty(range.physical_base_bytes, range.size_bytes);
-        }
-        if (texture_cache.IsInitialized()) {
-          texture_cache.MarkGpuWrittenRange(range.physical_base_bytes, range.size_bytes);
-        }
+        NotifyGpuMemoryWriteLocked(range.physical_base_bytes, range.size_bytes);
       }
     }
   }
@@ -1677,7 +1761,9 @@ struct Metal4GraphicsSystem::Impl {
   }
 
   [[nodiscard]] bool NeedsDynamicRgbVFetchRebindLocked(const RegisterFile& regs) const noexcept {
-    for (const auto& binding : active_vs_rgb_vfetch_bindings) {
+    const std::span<const ucode::RgbVFetchBinding> bindings(active_vs_rgb_vfetch_bindings.data(),
+                                                            active_vs_rgb_vfetch_count);
+    for (const auto& binding : bindings) {
       const VertexFetchConstant vfc = regs.GetVertexFetchConstant(binding.fetch_slot);
       if (vfc.endian() != Endian::kNone) {
         return true;
@@ -1695,7 +1781,7 @@ struct Metal4GraphicsSystem::Impl {
 
   void BindRgbVFetchTextureBuffersLocked(const RegisterFile& regs,
                                          const DrawCallInfo* draw_info = nullptr) {
-    if (active_vs_rgb_vfetch_bindings.empty() || rgb_vfetch_desc == nil) {
+    if (active_vs_rgb_vfetch_count == 0U || rgb_vfetch_desc == nil) {
       return;
     }
 
@@ -1704,15 +1790,20 @@ struct Metal4GraphicsSystem::Impl {
     id<MTL4ArgumentTable> vs_tbl = context.impl()->vertex_argument_table;
     constexpr std::size_t k_max_const_ring_vfetch_bytes = 128U * 1024U;
 
-    for (const auto& binding : active_vs_rgb_vfetch_bindings) {
+    const std::span<const ucode::RgbVFetchBinding> bindings(active_vs_rgb_vfetch_bindings.data(),
+                                                            active_vs_rgb_vfetch_count);
+    for (const auto& binding : bindings) {
       const VertexFetchConstant vfc = regs.GetVertexFetchConstant(binding.fetch_slot);
       std::uint32_t phys = 0U;
       if (!CommandProcessor::NormalizePhysicalAddress(vfc.address(), &phys)) {
         phys = vfc.address() & xello::memory::physical_address_mask;
       }
 
-      std::uint32_t elem_bytes = 12U;
+      std::uint32_t elem_bytes = 0U;
       const MTLPixelFormat fmt = MapRgbVFetchPixelFormat(binding, &elem_bytes);
+      if (fmt == MTLPixelFormatInvalid || elem_bytes == 0U) {
+        continue;
+      }
       const NSUInteger fmt_align = (fmt == MTLPixelFormatRGB32Float)
                                        ? rgb32f_buf_align
                                        : [device minimumTextureBufferAlignmentForPixelFormat:fmt];
@@ -1761,9 +1852,12 @@ struct Metal4GraphicsSystem::Impl {
           const std::uint64_t offset_bytes =
               static_cast<std::uint64_t>(std::max<std::int32_t>(0, binding.offset_dwords)) * 4U;
           const std::int64_t min_vtx = std::max<std::int64_t>(0, draw_info->base_vertex);
-          const std::int64_t max_vtx = std::max<std::int64_t>(
-              min_vtx, static_cast<std::int64_t>(draw_info->base_vertex) +
-                           static_cast<std::int64_t>(draw_info->index_count));
+          const std::int64_t last_draw_vtx =
+              (draw_info->index_count > 0U)
+                  ? (static_cast<std::int64_t>(draw_info->base_vertex) +
+                     static_cast<std::int64_t>(draw_info->index_count) - 1)
+                  : min_vtx;
+          const std::int64_t max_vtx = std::max<std::int64_t>(min_vtx, last_draw_vtx);
           const std::uint64_t req_end = std::min<std::uint64_t>(
               full_size_bytes,
               (static_cast<std::uint64_t>(max_vtx) * stride_bytes) + offset_bytes + elem_bytes);
@@ -1799,7 +1893,7 @@ struct Metal4GraphicsSystem::Impl {
           if (overflow == nil || overflow.length < required_cap) {
             @autoreleasepool {
               if (overflow != nil) {
-                context.impl()->RetireAllocation(overflow);
+                context.impl()->RetireAllocation(overflow, context.NextCommitFenceValue());
                 overflow = nil;
               }
               const std::size_t alloc_len =
@@ -1831,6 +1925,9 @@ struct Metal4GraphicsSystem::Impl {
         const std::size_t copy_begin = std::min(copy_start_byte, copy_end);
         const std::size_t copy_len = copy_end - copy_begin;
         auto* dst8 = static_cast<std::uint8_t*>(dst_base_ptr);
+        if (copy_begin > 0U) {
+          std::memset(dst8, 0, copy_begin);
+        }
         if (aligned_bytes > copy_end) {
           std::memset(dst8 + copy_end, 0, aligned_bytes - copy_end);
         }
@@ -2557,12 +2654,17 @@ struct Metal4GraphicsSystem::Impl {
       return nil;
     }
     @autoreleasepool {
-      MTL4RenderPassDescriptor* rpd = [[MTL4RenderPassDescriptor alloc] init];
+      if (msaa_resolve_pass_desc == nil) {
+        msaa_resolve_pass_desc = [[MTL4RenderPassDescriptor alloc] init];
+      }
+      MTL4RenderPassDescriptor* rpd = msaa_resolve_pass_desc;
       rpd.colorAttachments[0].texture = src_msaa;
       rpd.colorAttachments[0].loadAction = MTLLoadActionLoad;
       rpd.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
       rpd.colorAttachments[0].resolveTexture = dst_1x;
       id<MTL4RenderCommandEncoder> enc = [cmd_buf renderCommandEncoderWithDescriptor:rpd];
+      rpd.colorAttachments[0].texture = nil;
+      rpd.colorAttachments[0].resolveTexture = nil;
       if (enc == nil) {
         return nil;
       }
@@ -2617,6 +2719,30 @@ struct Metal4GraphicsSystem::Impl {
     }
     ResolvedFrontbufferTexture out{};
     const std::uint64_t next_fence = context.LastSubmittedFenceValue() + 1U;
+    const bool dc_lut_pwl_written =
+        (command_processor != nullptr &&
+         command_processor->register_file().Read(k_reg_dc_lut_pwl_data) != 0U);
+    const bool explicit_pwl_ramp =
+        (swap_surface != nullptr && swap_surface->pwl_gamma_ramp) || dc_lut_pwl_written;
+
+    const auto mark_unlinearized_pwl_if_needed =
+        [&](ResolvedFrontbufferTexture& resolved, std::uint32_t phys, std::uint32_t aligned_phys) {
+          if (resolved.is_hdr || resolved.is_linear_sdr) {
+            return;
+          }
+          bool surface_was_pwl = explicit_pwl_ramp;
+          if (!surface_was_pwl) {
+            auto it = last_resolved_surfaces.find(phys);
+            if (it == last_resolved_surfaces.end()) {
+              it = last_resolved_surfaces.find(aligned_phys);
+            }
+            if (it != last_resolved_surfaces.end()) {
+              surface_was_pwl = (it->second.format == ColorFormat::k_8_8_8_8_GAMMA ||
+                                 it->second.src_is_pwl_gamma);
+            }
+          }
+          resolved.is_pwl_gamma = surface_was_pwl;
+        };
 
     if (swap_surface != nullptr && texture_cache.IsInitialized() && context.HasGuestRamBuffer()) {
       if (swap_surface->has_fetch) {
@@ -2629,9 +2755,10 @@ struct Metal4GraphicsSystem::Impl {
           if (!CommandProcessor::NormalizePhysicalAddress(raw_addr, &phys)) {
             phys = raw_addr & xello::memory::physical_address_mask;
           }
+          const std::uint32_t aligned_phys = phys & 0xFFFFF000U;
           // Ensure type = kTexture (2), 2D dimension, and normalized physical base address.
           tfc.words[0] = (tfc.words[0] & ~0x3U) | 2U;
-          tfc.words[1] = (tfc.words[1] & 0x00000FFFU) | (phys & 0xFFFFF000U);
+          tfc.words[1] = (tfc.words[1] & 0x00000FFFU) | aligned_phys;
           if (tfc.width_2d() <= 1U && swap_surface->width > 1U) {
             const std::uint32_t w = std::clamp(swap_surface->width, 1U, 8192U);
             const std::uint32_t h = std::clamp(
@@ -2644,6 +2771,7 @@ struct Metal4GraphicsSystem::Impl {
             out = ResolveFrontbufferTextureInternal(texture_cache, tfc, cmd_buf, &barrier_tracker,
                                                     next_fence);
             if (out.valid) {
+              mark_unlinearized_pwl_if_needed(out, phys, aligned_phys);
               if (out_used_frontbuffer != nullptr) {
                 *out_used_frontbuffer = true;
               }
@@ -2671,6 +2799,7 @@ struct Metal4GraphicsSystem::Impl {
           out = ResolveFrontbufferTextureInternal(texture_cache, tfc, cmd_buf, &barrier_tracker,
                                                   next_fence);
           if (out.valid) {
+            mark_unlinearized_pwl_if_needed(out, phys, aligned_phys);
             if (out_used_frontbuffer != nullptr) {
               *out_used_frontbuffer = true;
             }
@@ -2688,6 +2817,7 @@ struct Metal4GraphicsSystem::Impl {
             out = ResolveFrontbufferTextureInternal(texture_cache, tfc, cmd_buf, &barrier_tracker,
                                                     next_fence);
             if (out.valid) {
+              mark_unlinearized_pwl_if_needed(out, phys, aligned_phys);
               if (out_used_frontbuffer != nullptr) {
                 *out_used_frontbuffer = true;
               }
@@ -2705,6 +2835,7 @@ struct Metal4GraphicsSystem::Impl {
           out = ResolveFrontbufferTextureInternal(texture_cache, tfc, cmd_buf, &barrier_tracker,
                                                   next_fence);
           if (out.valid) {
+            mark_unlinearized_pwl_if_needed(out, rec.phys_base, rec.phys_base & 0xFFFFF000U);
             if (out_used_frontbuffer != nullptr) {
               *out_used_frontbuffer = true;
             }
@@ -2720,13 +2851,19 @@ struct Metal4GraphicsSystem::Impl {
       out.width = static_cast<std::uint32_t>(color_texture.width);
       out.height = static_cast<std::uint32_t>(color_texture.height);
       out.is_hdr = (color_texture.pixelFormat == MTLPixelFormatRGBA16Float);
+      if (!out.is_hdr && command_processor != nullptr &&
+          command_processor->register_file().rb_color_info(0U).color_format() ==
+              ColorRenderTargetFormat::k_8_8_8_8_GAMMA) {
+        out.is_pwl_gamma = true;
+      }
       out.valid = true;
     }
     return out;
   }
 
   bool EncodePresentToDrawableLocked(id<MTL4CommandBuffer> cmd_buf, id<MTLTexture> src_1x,
-                                     bool is_hdr, id<CAMetalDrawable> drawable) {
+                                     PresentSourceMeta src_meta, id<CAMetalDrawable> drawable,
+                                     Metal4BarrierTracker& tracker) {
     if (cmd_buf == nil || src_1x == nil || drawable == nil || !metalfx_presenter.IsInitialized()) {
       return false;
     }
@@ -2739,6 +2876,7 @@ struct Metal4GraphicsSystem::Impl {
     const auto dst_w = static_cast<std::uint32_t>(dst_tex.width);
     const auto dst_h = static_cast<std::uint32_t>(dst_tex.height);
     id<MTLTexture> present_src = src_1x;
+    PresentSourceMeta eff_meta = src_meta;
 
     UpscalerMode eff_upscaler = UpscalerMode::kNone;
     bool eff_hdr_edr = true;
@@ -2748,21 +2886,27 @@ struct Metal4GraphicsSystem::Impl {
       eff_hdr_edr = hdr_edr_enabled;
     }
     const ResolvedDisplayLayerConfig layer_cfg = display_link.LayerConfig();
+    const bool edr_output = (layer_cfg.edr_active && eff_hdr_edr);
 
     // Run MetalFX 4.1 Spatial Upscaler when enabled & upscaling to a larger drawable.
     if (eff_upscaler != UpscalerMode::kNone &&
         metalfx_presenter.Capabilities().supports_spatial_mtl4fx && dst_w >= src_w &&
         dst_h >= src_h && (dst_w > src_w || dst_h > src_h)) {
-      // MTL4FXSpatialScaler expects an identity-swizzle Private color texture; bake non-identity
-      // swizzle views (e.g. Xbox 360 BGRA frontbuffers) via pass-through blit first if needed.
+      const MTLPixelFormat upscale_fmt =
+          (eff_meta.is_hdr || edr_output) ? MTLPixelFormatRGBA16Float : MTLPixelFormatRGBA8Unorm;
+      // MTL4FXSpatialScaler expects an identity-swizzle Private color texture, and perceptual SDR
+      // scaling expects perceptual sRGB input rather than raw Xenos PWL or linear SDR RGBA16Float.
       id<MTLTexture> scaler_in = src_1x;
       const MTLTextureSwizzleChannels swz = src_1x.swizzle;
       const bool non_id_swz =
           (swz.red != MTLTextureSwizzleRed || swz.green != MTLTextureSwizzleGreen ||
            swz.blue != MTLTextureSwizzleBlue || swz.alpha != MTLTextureSwizzleAlpha);
-      if (non_id_swz) {
+      const bool need_pre_bake =
+          non_id_swz || eff_meta.is_pwl_gamma ||
+          (eff_meta.is_linear_sdr && upscale_fmt == MTLPixelFormatRGBA8Unorm);
+      if (need_pre_bake) {
         const MTLPixelFormat bake_fmt =
-            is_hdr ? MTLPixelFormatRGBA16Float : MTLPixelFormatRGBA8Unorm;
+            (eff_meta.is_hdr || edr_output) ? MTLPixelFormatRGBA16Float : MTLPixelFormatRGBA8Unorm;
         id<MTLTexture> baked = EnsurePrivate2DTextureLocked(
             swizzle_bake_tex, src_w, src_h, bake_fmt,
             MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead, @"Xello-Present-SwizzleBake");
@@ -2770,6 +2914,15 @@ struct Metal4GraphicsSystem::Impl {
           shaders::PresentBlitParams bake_params{};
           bake_params.output_mode = shaders::k_present_output_sdr_passthrough;
           bake_params.flags = shaders::k_present_flag_force_opaque_alpha;
+          if (eff_meta.is_pwl_gamma) {
+            bake_params.flags |= shaders::k_present_flag_src_pwl_to_linear;
+          } else if (eff_meta.has_pwl_dither_floor) {
+            bake_params.flags |= shaders::k_present_flag_clamp_sub_lsb_black;
+          }
+          if ((eff_meta.is_linear_sdr || eff_meta.is_pwl_gamma) &&
+              bake_fmt == MTLPixelFormatRGBA8Unorm) {
+            bake_params.flags |= shaders::k_present_flag_dst_srgb_encode;
+          }
           bake_params.exposure = 1.0F;
           bake_params.src_width = src_w;
           bake_params.src_height = src_h;
@@ -2777,15 +2930,15 @@ struct Metal4GraphicsSystem::Impl {
           bake_params.dst_height = src_h;
           if (metalfx_presenter.EncodePresentBlit(
                   (__bridge void*)cmd_buf, (__bridge void*)src_1x, (__bridge void*)baked,
-                  MapMtlToPresentPixelFormat(bake_fmt), bake_params, &barrier_tracker)) {
+                  MapMtlToPresentPixelFormat(bake_fmt), bake_params, &tracker)) {
             scaler_in = baked;
+            eff_meta.is_pwl_gamma = false;
+            eff_meta.has_pwl_dither_floor = false;
+            eff_meta.is_linear_sdr = (!eff_meta.is_hdr && bake_fmt == MTLPixelFormatRGBA16Float);
           }
         }
       }
 
-      const MTLPixelFormat upscale_fmt = (is_hdr || (layer_cfg.edr_active && eff_hdr_edr))
-                                             ? MTLPixelFormatRGBA16Float
-                                             : MTLPixelFormatRGBA8Unorm;
       id<MTLTexture> upscaled_tex = EnsurePrivate2DTextureLocked(
           metalfx_upscale_tex, dst_w, dst_h, upscale_fmt,
           MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget,
@@ -2799,12 +2952,17 @@ struct Metal4GraphicsSystem::Impl {
         sdesc.color_format = MapMtlToPresentPixelFormat(scaler_in.pixelFormat);
         sdesc.output_format = MapMtlToPresentPixelFormat(upscale_fmt);
         sdesc.color_processing_mode =
-            is_hdr ? SpatialColorProcessingMode::kHdr : SpatialColorProcessingMode::kPerceptual;
+            eff_meta.is_hdr ? SpatialColorProcessingMode::kHdr
+                            : (eff_meta.is_linear_sdr ? SpatialColorProcessingMode::kLinear
+                                                      : SpatialColorProcessingMode::kPerceptual);
         if (metalfx_presenter.EnsureSpatialScaler(sdesc) &&
             metalfx_presenter.EncodeSpatialUpscale(
                 (__bridge void*)cmd_buf, (__bridge void*)scaler_in, (__bridge void*)upscaled_tex,
-                src_w, src_h, &barrier_tracker)) {
+                src_w, src_h, &tracker)) {
           present_src = upscaled_tex;
+          eff_meta.is_pwl_gamma = false;
+          eff_meta.has_pwl_dither_floor = false;
+          eff_meta.is_linear_sdr = (!eff_meta.is_hdr && upscale_fmt == MTLPixelFormatRGBA16Float);
         }
       }
     }
@@ -2816,54 +2974,144 @@ struct Metal4GraphicsSystem::Impl {
     blit_params.dst_height = dst_h;
     blit_params.exposure = 1.0F;
     blit_params.edr_headroom = layer_cfg.effective_max_edr_headroom;
-    if (layer_cfg.edr_active && eff_hdr_edr) {
+    if (eff_meta.is_pwl_gamma) {
+      blit_params.flags |= shaders::k_present_flag_src_pwl_to_linear;
+    } else if (eff_meta.has_pwl_dither_floor) {
+      blit_params.flags |= shaders::k_present_flag_clamp_sub_lsb_black;
+    }
+    if (edr_output) {
       blit_params.output_mode = shaders::k_present_output_edr_linear;
-      blit_params.flags = shaders::k_present_flag_edr_soft_clip;
+      blit_params.flags |= shaders::k_present_flag_edr_soft_clip;
       if (dst_tex.pixelFormat == MTLPixelFormatBGR10_XR ||
           dst_tex.pixelFormat == MTLPixelFormatBGRA10_XR) {
         blit_params.flags |= shaders::k_present_flag_bgr10_xr_range;
       }
-    } else if (is_hdr) {
+    } else if (eff_meta.is_hdr) {
       blit_params.output_mode = shaders::k_present_output_sdr_aces;
+      if (!IsSrgbDrawablePixelFormat(dst_tex.pixelFormat) &&
+          !IsFloatLinearPresentPixelFormat(dst_tex.pixelFormat)) {
+        blit_params.flags |= shaders::k_present_flag_dst_srgb_encode;
+      }
     } else {
       blit_params.output_mode = shaders::k_present_output_sdr_passthrough;
+      if ((eff_meta.is_linear_sdr || eff_meta.is_pwl_gamma) &&
+          !IsSrgbDrawablePixelFormat(dst_tex.pixelFormat) &&
+          !IsFloatLinearPresentPixelFormat(dst_tex.pixelFormat)) {
+        blit_params.flags |= shaders::k_present_flag_dst_srgb_encode;
+      }
     }
     // Xbox 360 display scanout (X8R8G8B8 / A8R8G8B8) is always opaque on TV/display output.
     blit_params.flags |= shaders::k_present_flag_force_opaque_alpha;
 
     return metalfx_presenter.EncodePresentBlit(
         (__bridge void*)cmd_buf, (__bridge void*)present_src, (__bridge void*)dst_tex,
-        MapMtlToPresentPixelFormat(dst_tex.pixelFormat), blit_params, &barrier_tracker);
+        MapMtlToPresentPixelFormat(dst_tex.pixelFormat), blit_params, &tracker);
+  }
+
+  void SnapshotFrontbufferForVrrLocked(id<MTL4CommandBuffer> cmd_buf, id<MTLTexture> src_1x,
+                                       PresentSourceMeta src_meta, bool used_frontbuffer) {
+    if (cmd_buf == nil || src_1x == nil) {
+      return;
+    }
+    const auto w = static_cast<std::uint32_t>(src_1x.width);
+    const auto h = static_cast<std::uint32_t>(src_1x.height);
+    const std::uint32_t idx = present_snapshot_write_idx & 1U;
+    const MTLPixelFormat snap_fmt = (src_1x.pixelFormat == MTLPixelFormatRGBA16Float)
+                                        ? MTLPixelFormatRGBA16Float
+                                        : MTLPixelFormatRGBA8Unorm;
+    id<MTLTexture> snap_tex = EnsurePrivate2DTextureLocked(
+        present_snapshot_tex[idx], w, h, snap_fmt,
+        MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead,
+        idx == 0U ? @"Xello-PresentSnapshot-0" : @"Xello-PresentSnapshot-1");
+    if (snap_tex == nil) {
+      return;
+    }
+
+    const MTLTextureSwizzleChannels swz = src_1x.swizzle;
+    const bool non_id_swz =
+        (swz.red != MTLTextureSwizzleRed || swz.green != MTLTextureSwizzleGreen ||
+         swz.blue != MTLTextureSwizzleBlue || swz.alpha != MTLTextureSwizzleAlpha);
+    bool copied = false;
+    if (!non_id_swz && src_1x.pixelFormat == snap_fmt) {
+      id<MTL4ComputeCommandEncoder> comp_enc = [cmd_buf computeCommandEncoder];
+      if (comp_enc != nil) {
+        comp_enc.label = @"Xello-PresentSnapshot-Copy";
+        barrier_tracker.BeginEncoder(EncoderDomain::kCompute);
+        const ResourceDomain src_domain =
+            used_frontbuffer ? ResourceDomain::kTextureCache : ResourceDomain::kRenderTarget;
+        const BarrierRecord rb = barrier_tracker.PlanReadBarrier(src_domain, GpuStage::kBlit);
+        EmitBarrierOnEncoder(comp_enc, rb);
+        [comp_enc copyFromTexture:src_1x
+                      sourceSlice:0
+                      sourceLevel:0
+                     sourceOrigin:MTLOriginMake(0, 0, 0)
+                       sourceSize:MTLSizeMake(w, h, 1)
+                        toTexture:snap_tex
+                 destinationSlice:0
+                 destinationLevel:0
+                destinationOrigin:MTLOriginMake(0, 0, 0)];
+        barrier_tracker.RecordWrite(ResourceDomain::kRenderTarget, GpuStage::kBlit);
+        [comp_enc endEncoding];
+        barrier_tracker.EndEncoder();
+        copied = true;
+      }
+    } else if (metalfx_presenter.IsInitialized()) {
+      shaders::PresentBlitParams snap_params{};
+      snap_params.output_mode = shaders::k_present_output_sdr_passthrough;
+      snap_params.flags = shaders::k_present_flag_force_opaque_alpha;
+      snap_params.exposure = 1.0F;
+      snap_params.src_width = w;
+      snap_params.src_height = h;
+      snap_params.dst_width = w;
+      snap_params.dst_height = h;
+      copied = metalfx_presenter.EncodePresentBlit(
+          (__bridge void*)cmd_buf, (__bridge void*)src_1x, (__bridge void*)snap_tex,
+          MapMtlToPresentPixelFormat(snap_fmt), snap_params, &barrier_tracker);
+    }
+
+    if (copied) {
+      last_snapshot_tex = snap_tex;
+      last_snapshot_meta = src_meta;
+      has_present_snapshot = true;
+      present_snapshot_write_idx = (idx + 1U) & 1U;
+    }
   }
 
   void HandleDisplayLinkUpdate(const DisplayLinkUpdate& update) {
-    if (update.drawable_handle == nullptr || !initialized.load(std::memory_order_acquire)) {
+    if (update.drawable_handle == nullptr || !initialized.load(std::memory_order_acquire) ||
+        !presentation_layer_attached.load(std::memory_order_acquire)) {
       return;
     }
     std::scoped_lock lock(render_mutex);
-    if (!context.IsInitialized() || context.IsFrameActive() || active_render_encoder != nil) {
+    if (!context.IsInitialized() || !presentation_layer_attached.load(std::memory_order_acquire) ||
+        vrr_present_allocator == nil || vrr_present_cmd_buf == nil) {
       return;
     }
-    id<MTLTexture> src_tex = (last_presented_tex != nil) ? last_presented_tex : color_texture;
-    if (src_tex == nil) {
+    id<MTLTexture> src_tex = has_present_snapshot ? last_snapshot_tex : last_presented_tex;
+    PresentSourceMeta meta = has_present_snapshot ? last_snapshot_meta : last_presented_meta;
+    if (src_tex == nil || src_tex.sampleCount > 1U) {
       return;
     }
-    if (!context.BeginFrame()) {
+    if (vrr_present_fence > 0U && !context.WaitForFence(vrr_present_fence, 5000U)) {
       return;
     }
-    barrier_tracker.BeginCommandBuffer();
-    id<MTL4CommandBuffer> cmd_buf = context.impl()->ActiveCommandBuffer();
-    id<MTLTexture> src_1x = ResolveMsaaTo1xLocked(src_tex, cmd_buf);
+
+    [vrr_present_allocator reset];
+    [vrr_present_cmd_buf beginCommandBufferWithAllocator:vrr_present_allocator];
+    Metal4BarrierTracker vrr_tracker;
+    vrr_tracker.BeginCommandBuffer();
     auto drawable = (__bridge id<CAMetalDrawable>)update.drawable_handle;
     const bool encoded =
-        EncodePresentToDrawableLocked(cmd_buf, src_1x, last_presented_is_hdr, drawable);
-    barrier_tracker.EndCommandBuffer();
+        EncodePresentToDrawableLocked(vrr_present_cmd_buf, src_tex, meta, drawable, vrr_tracker);
+    vrr_tracker.EndCommandBuffer();
+    [vrr_present_cmd_buf endCommandBuffer];
     if (encoded) {
-      [cmd_buf endCommandBuffer];
-      (void)display_link.PresentFrame((__bridge void*)cmd_buf, update.drawable_handle,
-                                      update.target_presentation_timestamp_s);
-    } else {
-      (void)context.EndAndCommitFrame();
+      const PresentResult pres =
+          display_link.PresentFrame((__bridge void*)vrr_present_cmd_buf, update.drawable_handle,
+                                    update.target_presentation_timestamp_s);
+      if (pres.ok) {
+        vrr_present_fence = context.LastSubmittedFenceValue();
+      }
     }
   }
 
@@ -2910,9 +3158,18 @@ struct Metal4GraphicsSystem::Impl {
     }
 
     id<MTLTexture> src_1x = src.valid ? ResolveMsaaTo1xLocked(src.texture, cmd_buf) : nil;
+    const PresentSourceMeta src_meta{
+        .is_hdr = src.is_hdr,
+        .is_linear_sdr = src.is_linear_sdr,
+        .is_pwl_gamma = src.is_pwl_gamma,
+        .has_pwl_dither_floor = src.has_pwl_dither_floor,
+    };
     if (src_1x != nil) {
       last_presented_tex = src_1x;
-      last_presented_is_hdr = src.is_hdr;
+      last_presented_meta = src_meta;
+      if (has_layer) {
+        SnapshotFrontbufferForVrrLocked(cmd_buf, src_1x, src_meta, used_frontbuffer);
+      }
     }
     const std::uint32_t src_w =
         (src_1x != nil) ? static_cast<std::uint32_t>(src_1x.width) : rt_width;
@@ -2921,19 +3178,19 @@ struct Metal4GraphicsSystem::Impl {
 
     // 1. Optional live CAMetalLayer presentation (direct when no CAMetalDisplayLink owns
     //    drawable vending; when CAMetalDisplayLink is active, HandleDisplayLinkUpdate presents
-    //    `last_presented_tex` on each VRR tick with targetPresentationTimestamp).
+    //    double-buffered `last_snapshot_tex` on each VRR tick with targetPresentationTimestamp).
     id<CAMetalDrawable> drawable = nil;
     double target_present_ts = 0.0;
     if (has_layer && src_1x != nil && metalfx_presenter.IsInitialized()) {
       drawable = AcquireNextDrawableInternal(display_link, &target_present_ts);
       if (drawable != nil &&
-          !EncodePresentToDrawableLocked(cmd_buf, src_1x, src.is_hdr, drawable)) {
+          !EncodePresentToDrawableLocked(cmd_buf, src_1x, src_meta, drawable, barrier_tracker)) {
         drawable = nil;
       }
     }
 
     // 2. Universal RGBA8 readback capture (supports RGBA8Unorm, BGRA8Unorm, RGB10A2Unorm,
-    //    RGBA16Float, 7e3 HDR, and MSAA cleanly with ZERO black-frame fallback!).
+    //    RGBA16Float, 7e3 HDR, Xenos PWL gamma, and MSAA cleanly with ZERO black-frame fallback!).
     const bool need_readback = perform_readback && config.enable_readback_capture &&
                                src_1x != nil && (used_frontbuffer || color_dirty_for_readback);
     bool encoded_readback = false;
@@ -2943,10 +3200,11 @@ struct Metal4GraphicsSystem::Impl {
       const bool rb_non_identity_swizzle =
           (rb_swz.red != MTLTextureSwizzleRed || rb_swz.green != MTLTextureSwizzleGreen ||
            rb_swz.blue != MTLTextureSwizzleBlue || rb_swz.alpha != MTLTextureSwizzleAlpha);
-      // copyFromTexture:toBuffer: is a raw bit copy and ignores MTLTextureSwizzleChannels!
-      // Route non-RGBA8 OR non-identity-swizzled surfaces (e.g. Xbox 360 BGRA) through the
-      // sampling present blit into an RGBA8Unorm texture before buffer readback.
-      if ((src_1x.pixelFormat != MTLPixelFormatRGBA8Unorm || rb_non_identity_swizzle) &&
+      // copyFromTexture:toBuffer: is a raw bit copy and ignores MTLTextureSwizzleChannels and
+      // Xenos PWL/sRGB transfer functions! Route non-RGBA8, non-identity-swizzled, or PWL-encoded
+      // surfaces through the sampling present blit into an RGBA8Unorm texture before readback.
+      if ((src_1x.pixelFormat != MTLPixelFormatRGBA8Unorm || rb_non_identity_swizzle ||
+           src_meta.is_pwl_gamma) &&
           metalfx_presenter.IsInitialized()) {
         id<MTLTexture> conv_tex = EnsurePrivate2DTextureLocked(
             readback_convert_tex, src_w, src_h, MTLPixelFormatRGBA8Unorm,
@@ -2956,6 +3214,15 @@ struct Metal4GraphicsSystem::Impl {
           shaders::PresentBlitParams rb_params{};
           rb_params.output_mode = shaders::k_present_output_sdr_passthrough;
           rb_params.flags = shaders::k_present_flag_force_opaque_alpha;
+          if (src_meta.is_pwl_gamma) {
+            rb_params.flags |=
+                shaders::k_present_flag_src_pwl_to_linear | shaders::k_present_flag_dst_srgb_encode;
+          } else if (src_meta.is_linear_sdr) {
+            rb_params.flags |= shaders::k_present_flag_dst_srgb_encode;
+            if (src_meta.has_pwl_dither_floor) {
+              rb_params.flags |= shaders::k_present_flag_clamp_sub_lsb_black;
+            }
+          }
           rb_params.exposure = 1.0F;
           rb_params.src_width = src_w;
           rb_params.src_height = src_h;
@@ -3110,19 +3377,25 @@ struct Metal4GraphicsSystem::Impl {
     RenderPipelineKey key =
         BuildRenderPipelineKeyLocked(regs, /*raster_enabled=*/true, /*rov_mode=*/active_pass_is_rov,
                                      /*ps_point_sprite_coord_input=*/is_point);
-    RenderPipelineLookupResult pso_res = pipeline_cache.GetOrCreateGuestMeshPipeline(key);
-    if (!pso_res.ok) {
-      return false;
-    }
-    id<MTLRenderPipelineState> pso =
-        LookupPipelineStateObject(pipeline_cache, pso_res.pipeline_handle);
-    if (pso == nil) {
-      return false;
+    id<MTLRenderPipelineState> pso = nil;
+    if (last_guest_mesh_pso != nil && key == last_guest_mesh_key) {
+      pso = last_guest_mesh_pso;
+    } else {
+      const RenderPipelineLookupResult pso_res = pipeline_cache.GetOrCreateGuestMeshPipeline(key);
+      if (!pso_res.ok) {
+        return false;
+      }
+      pso = LookupPipelineStateObject(pipeline_cache, pso_res.pipeline_handle);
+      if (pso == nil) {
+        return false;
+      }
+      last_guest_mesh_key = key;
+      last_guest_mesh_pso = pso;
     }
 
     const std::uint32_t dirty_flags = regs.ConsumeDirtyFlags();
 
-    if (!active_vs_rgb_vfetch_bindings.empty()) {
+    if (active_vs_rgb_vfetch_count != 0U) {
       BindRgbVFetchTextureBuffersLocked(regs, &info);
     }
 
@@ -3141,7 +3414,7 @@ struct Metal4GraphicsSystem::Impl {
         key = BuildRenderPipelineKeyLocked(regs, /*raster_enabled=*/true,
                                            /*rov_mode=*/active_pass_is_rov,
                                            /*ps_point_sprite_coord_input=*/is_point);
-        pso_res = pipeline_cache.GetOrCreateGuestMeshPipeline(key);
+        const RenderPipelineLookupResult pso_res = pipeline_cache.GetOrCreateGuestMeshPipeline(key);
         if (!pso_res.ok) {
           return false;
         }
@@ -3149,10 +3422,12 @@ struct Metal4GraphicsSystem::Impl {
         if (pso == nil) {
           return false;
         }
+        last_guest_mesh_key = key;
+        last_guest_mesh_pso = pso;
       }
       regs.MarkAllDirty();
       const std::uint32_t retry_dirty = regs.ConsumeDirtyFlags();
-      if (!active_vs_rgb_vfetch_bindings.empty()) {
+      if (active_vs_rgb_vfetch_count != 0U) {
         BindRgbVFetchTextureBuffersLocked(regs, &info);
       }
       if (!UploadDirtyConstantsLocked(regs, retry_dirty, info.base_vertex, fast_clear_1x_remap)) {
@@ -3399,7 +3674,7 @@ struct Metal4GraphicsSystem::Impl {
             UploadDirtyConstantsLocked(regs, dirty, info.base_vertex)) {
           treq.target.guest_ps_hash = active_ps_hash;
           treq.target.guest_ps_library = (__bridge void*)guest_ps.library;
-          treq.target.guest_ps_entry_name = guest_ps.entry_point_name.c_str();
+          treq.target.guest_ps_entry_name = guest_ps.entry_point_name.data();
         }
       }
 
@@ -3612,6 +3887,7 @@ Metal4GraphicsSystem::Metal4GraphicsSystem(Metal4GraphicsConfig config)
   EnsureEdramModeCacheRegistered();
   RegisterReadbackModeCVar();
   RegisterHalfPixelOffsetCVar();
+  RegisterResolutionScaleCVar();
   RegisterShaderCacheCVars();
   RegisterMetalFxCVars();
   impl_->config = std::move(config);
@@ -3627,13 +3903,18 @@ Metal4GraphicsSystem::Metal4GraphicsSystem(Metal4GraphicsConfig config)
   impl_->hdr_edr_enabled = cvar_fx.hdr_edr;
   impl_->target_fps =
       (cvar_fx.target_fps <= 0) ? 0U : static_cast<std::uint32_t>(cvar_fx.target_fps);
+  impl_->resolution_scale = GetConfiguredResolutionScale();
   impl_->active_layer_config = impl_->config.display_layer_config;
   impl_->active_layer_config.request_hdr_edr = impl_->hdr_edr_enabled;
 
-  impl_->rt_width = std::clamp(impl_->config.default_width, k_min_rt_dim, k_max_rt_dim);
-  impl_->rt_height = std::clamp(impl_->config.default_height, k_min_rt_dim, k_max_rt_dim);
-  impl_->display_mode.width = impl_->rt_width;
-  impl_->display_mode.height = impl_->rt_height;
+  impl_->base_rt_width = std::clamp(impl_->config.default_width, k_min_rt_dim, k_max_rt_dim);
+  impl_->base_rt_height = std::clamp(impl_->config.default_height, k_min_rt_dim, k_max_rt_dim);
+  impl_->rt_width =
+      std::clamp(impl_->base_rt_width * impl_->resolution_scale, k_min_rt_dim, k_max_rt_dim);
+  impl_->rt_height =
+      std::clamp(impl_->base_rt_height * impl_->resolution_scale, k_min_rt_dim, k_max_rt_dim);
+  impl_->display_mode.width = impl_->base_rt_width;
+  impl_->display_mode.height = impl_->base_rt_height;
 }
 
 Metal4GraphicsSystem::~Metal4GraphicsSystem() { Shutdown(); }
@@ -3644,6 +3925,7 @@ bool Metal4GraphicsSystem::Initialize(xello::memory::Memory* memory) {
   EnsureEdramModeCacheRegistered();
   RegisterReadbackModeCVar();
   RegisterHalfPixelOffsetCVar();
+  RegisterResolutionScaleCVar();
   RegisterShaderCacheCVars();
   RegisterMetalFxCVars();
 
@@ -3735,6 +4017,28 @@ bool Metal4GraphicsSystem::Initialize(xello::memory::Memory* memory) {
     }
 
     impl_->rgb_vfetch_desc = [[MTLTextureDescriptor alloc] init];
+    impl_->msaa_resolve_pass_desc = [[MTL4RenderPassDescriptor alloc] init];
+    impl_->vrr_present_allocator = [impl_->context.impl()->device newCommandAllocator];
+    impl_->vrr_present_cmd_buf = [impl_->context.impl()->device newCommandBuffer];
+    impl_->vrr_present_fence = 0U;
+    impl_->has_present_snapshot = false;
+    impl_->present_snapshot_write_idx = 0U;
+    impl_->last_snapshot_tex = nil;
+    impl_->last_snapshot_meta = Impl::PresentSourceMeta{};
+    {
+      std::scoped_lock slock(impl_->state_mutex);
+      impl_->resolution_scale = GetConfiguredResolutionScale();
+      impl_->rt_width =
+          std::clamp(impl_->base_rt_width * impl_->resolution_scale, k_min_rt_dim, k_max_rt_dim);
+      impl_->rt_height =
+          std::clamp(impl_->base_rt_height * impl_->resolution_scale, k_min_rt_dim, k_max_rt_dim);
+    }
+    impl_->pending_color_clears.reserve(16U);
+    impl_->pending_depth_clears.reserve(16U);
+    impl_->last_resolved_surfaces.reserve(16U);
+    impl_->depth_stencil_cache.reserve(64U);
+    impl_->converted_indices_scratch.reserve(4096U);
+    impl_->rect_records_scratch.reserve(64U);
     impl_->rgb32f_buf_align = std::max<NSUInteger>(
         [impl_->context.impl()->device
             minimumTextureBufferAlignmentForPixelFormat:MTLPixelFormatRGB32Float],
@@ -3845,10 +4149,12 @@ void Metal4GraphicsSystem::Shutdown() {
 
   impl_->StopVBlankThread();
   impl_->vblank_int_status_pending.store(false, std::memory_order_release);
-  // Detach CAMetalDisplayLink and clear presentation callback BEFORE acquiring render_mutex
-  // so an in-flight Main Thread display-link tick cannot deadlock during Shutdown.
+  // Stop CAMetalDisplayLink run-loop callbacks BEFORE acquiring render_mutex so an in-flight
+  // Main Thread display-link tick cannot deadlock during Shutdown, then detach residency under
+  // render_mutex below.
+  impl_->presentation_layer_attached.store(false, std::memory_order_release);
   impl_->display_link.SetCallback(nullptr);
-  impl_->display_link.Detach();
+  StopDisplayLinkRunLoopInternal(impl_->display_link);
 
   if (impl_->mmio_registered && impl_->memory != nullptr && impl_->memory->IsInitialized()) {
     (void)impl_->memory->mmio_registry().UnregisterRange(xello::memory::xenos_gpu_mmio_base);
@@ -3869,9 +4175,12 @@ void Metal4GraphicsSystem::Shutdown() {
     @autoreleasepool {
       impl_->depth_stencil_cache.clear();
       impl_->last_bound_pso = nil;
+      impl_->last_guest_mesh_pso = nil;
+      impl_->last_guest_mesh_key = RenderPipelineKey{};
       impl_->last_bound_dss = nil;
       impl_->active_render_encoder = nil;
       impl_->rgb_vfetch_desc = nil;
+      impl_->msaa_resolve_pass_desc = nil;
       impl_->color_attachment_map = nil;
       impl_->color_texture = nil;
       if (impl_->visibility_result_buffer != nil) {
@@ -3898,8 +4207,22 @@ void Metal4GraphicsSystem::Shutdown() {
         impl_->context.impl()->RemoveResidentAllocation(impl_->swizzle_bake_tex);
         impl_->swizzle_bake_tex = nil;
       }
+      for (auto& snap : impl_->present_snapshot_tex) {
+        if (snap != nil) {
+          impl_->context.impl()->RemoveResidentAllocation(snap);
+          snap = nil;
+        }
+      }
+      impl_->last_snapshot_tex = nil;
+      impl_->last_snapshot_meta = Impl::PresentSourceMeta{};
+      impl_->has_present_snapshot = false;
+      impl_->present_snapshot_write_idx = 0U;
+      impl_->vrr_present_cmd_buf = nil;
+      impl_->vrr_present_allocator = nil;
+      impl_->vrr_present_fence = 0U;
       impl_->last_presented_tex = nil;
-      impl_->last_presented_is_hdr = false;
+      impl_->last_presented_meta = Impl::PresentSourceMeta{};
+      impl_->display_link.Detach();
       impl_->last_resolved_surfaces.clear();
       impl_->last_resolved_color_phys = 0U;
       for (auto& ov : impl_->rgb_vfetch_overflow_buffers) {
@@ -3919,7 +4242,6 @@ void Metal4GraphicsSystem::Shutdown() {
     }
   }
 
-  impl_->display_link.Detach();
   impl_->command_processor.reset();
   impl_->metalfx_presenter.Shutdown();
   impl_->mesh_pipeline_manager.Shutdown();
@@ -4089,12 +4411,19 @@ DisplayMode Metal4GraphicsSystem::GetCurrentDisplayMode() const noexcept {
 }
 
 void Metal4GraphicsSystem::SetDisplayMode(const DisplayMode& mode) {
+  std::uint32_t eff_scale = 1U;
   {
     std::scoped_lock lock(impl_->state_mutex);
     impl_->display_mode = mode;
+    if (mode.width > 0U && mode.height > 0U) {
+      impl_->base_rt_width = std::clamp(mode.width, k_min_rt_dim, k_max_rt_dim);
+      impl_->base_rt_height = std::clamp(mode.height, k_min_rt_dim, k_max_rt_dim);
+    }
+    eff_scale = impl_->resolution_scale;
   }
   if (mode.width > 0U && mode.height > 0U) {
-    (void)ResizeRenderTarget(mode.width, mode.height);
+    (void)ResizeRenderTarget(std::clamp(mode.width * eff_scale, k_min_rt_dim, k_max_rt_dim),
+                             std::clamp(mode.height * eff_scale, k_min_rt_dim, k_max_rt_dim));
   }
 }
 
@@ -4130,6 +4459,43 @@ std::uint32_t Metal4GraphicsSystem::ActiveTitleId() const noexcept {
 
 bool Metal4GraphicsSystem::FlushShaderArchiveSync() { return FlushTitleShaderArchiveSync(nullptr); }
 
+void Metal4GraphicsSystem::FlushAndWaitForIdle() { (void)WaitUntilIdle(5000U); }
+
+void Metal4GraphicsSystem::SetResolutionScale(std::uint32_t scale) noexcept {
+  const std::uint32_t clamped =
+      std::clamp<std::uint32_t>(scale, k_min_resolution_scale, k_max_resolution_scale);
+  std::uint32_t target_w = 0U;
+  std::uint32_t target_h = 0U;
+  {
+    std::scoped_lock lock(impl_->state_mutex);
+    impl_->resolution_scale = clamped;
+    target_w = std::clamp(impl_->base_rt_width * clamped, k_min_rt_dim, k_max_rt_dim);
+    target_h = std::clamp(impl_->base_rt_height * clamped, k_min_rt_dim, k_max_rt_dim);
+  }
+  g_cached_resolution_scale.store(clamped, std::memory_order_relaxed);
+  try {
+    RegisterResolutionScaleCVar();
+    (void)xello::base::CVarRegistry::Instance().Set<std::int64_t>(
+        k_resolution_scale_cvar_name, static_cast<std::int64_t>(clamped),
+        xello::base::CVarSource::kRuntimeOverride);
+    if (impl_->initialized.load(std::memory_order_acquire)) {
+      (void)ResizeRenderTarget(target_w, target_h);
+    } else {
+      std::scoped_lock rlock(impl_->render_mutex);
+      impl_->rt_width = target_w;
+      impl_->rt_height = target_h;
+    }
+  } catch (...) {
+    g_cached_resolution_scale.store(clamped, std::memory_order_relaxed);
+    return;
+  }
+}
+
+std::uint32_t Metal4GraphicsSystem::GetResolutionScale() const noexcept {
+  std::scoped_lock lock(impl_->state_mutex);
+  return impl_->resolution_scale;
+}
+
 void Metal4GraphicsSystem::OnShaderLoad(ShaderType type, std::uint32_t /*guest_addr*/,
                                         std::span<const std::uint32_t> ucode_words) {
   if (!impl_->initialized.load(std::memory_order_acquire) || ucode_words.empty()) {
@@ -4137,6 +4503,37 @@ void Metal4GraphicsSystem::OnShaderLoad(ShaderType type, std::uint32_t /*guest_a
   }
 
   impl_->shader_loads.fetch_add(1U, std::memory_order_relaxed);
+  CachedShaderFastInfo warm{};
+  if (TryLookupWarmShaderInternal(impl_->pipeline_cache, ucode_words, type, &warm)) {
+    std::scoped_lock lock(impl_->render_mutex);
+    if (type == ShaderType::kVertex) {
+      if (impl_->active_vs_hash != warm.ucode_hash) {
+        impl_->active_vs_hash = warm.ucode_hash;
+        impl_->active_vs_uses_memexport = warm.uses_memexport;
+        impl_->active_vs_memexport_info = warm.memexport_info;
+        impl_->active_vs_writes_point_size = warm.writes_point_size;
+        impl_->active_vs_texture_mask = warm.texture_slot_mask;
+        impl_->active_vs_rgb_vfetch_count = warm.rgb_vfetch_count;
+        for (std::uint32_t i = 0U; i < warm.rgb_vfetch_count; ++i) {
+          impl_->active_vs_rgb_vfetch_bindings[i] = warm.rgb_vfetch_bindings[i];
+        }
+        impl_->pipeline_dirty = true;
+        impl_->state_force_rebind = true;
+      }
+    } else {
+      if (impl_->active_ps_hash != warm.ucode_hash) {
+        impl_->active_ps_hash = warm.ucode_hash;
+        impl_->active_ps_uses_memexport = warm.uses_memexport;
+        impl_->active_ps_memexport_info = warm.memexport_info;
+        impl_->active_ps_texture_mask = warm.texture_slot_mask;
+        impl_->active_ps_color_mask = warm.color_target_mask;
+        impl_->pipeline_dirty = true;
+        impl_->state_force_rebind = true;
+      }
+    }
+    return;
+  }
+
   ucode::EmitOptions emit_opts{};
   if (type == ShaderType::kVertex) {
     emit_opts.use_rgb_texture_buffers_vfetch = impl_->config.enable_rgb_vfetch_texture_buffers;
@@ -4159,7 +4556,12 @@ void Metal4GraphicsSystem::OnShaderLoad(ShaderType type, std::uint32_t /*guest_a
       impl_->active_vs_memexport_info = compiled.memexport_info;
       impl_->active_vs_writes_point_size = compiled.metadata.writes_point_size;
       impl_->active_vs_texture_mask = BuildTextureSlotMask(compiled.metadata);
-      impl_->active_vs_rgb_vfetch_bindings = compiled.rgb_vfetch_bindings;
+      const auto vfetch_n = static_cast<std::uint32_t>(std::min<std::size_t>(
+          compiled.rgb_vfetch_bindings.size(), impl_->active_vs_rgb_vfetch_bindings.size()));
+      impl_->active_vs_rgb_vfetch_count = vfetch_n;
+      for (std::uint32_t i = 0U; i < vfetch_n; ++i) {
+        impl_->active_vs_rgb_vfetch_bindings[i] = compiled.rgb_vfetch_bindings[i];
+      }
       impl_->pipeline_dirty = true;
       impl_->state_force_rebind = true;
     }
@@ -4307,7 +4709,7 @@ void Metal4GraphicsSystem::OnDraw(const DrawCallInfo& info) {
   }
 
   // Stamp read-only Metal 4.1 RGB* texture buffers for eligible 3-component vfetch streams.
-  if (!impl_->active_vs_rgb_vfetch_bindings.empty() &&
+  if (impl_->active_vs_rgb_vfetch_count != 0U &&
       (impl_->state_force_rebind ||
        (dirty_flags & static_cast<std::uint32_t>(RegisterDirtyFlag::kFetchConstants)) != 0U ||
        impl_->NeedsDynamicRgbVFetchRebindLocked(regs))) {
@@ -4329,7 +4731,7 @@ void Metal4GraphicsSystem::OnDraw(const DrawCallInfo& info) {
     }
     regs.MarkAllDirty();
     const std::uint32_t retry_dirty = regs.ConsumeDirtyFlags();
-    if (!impl_->active_vs_rgb_vfetch_bindings.empty()) {
+    if (impl_->active_vs_rgb_vfetch_count != 0U) {
       impl_->BindRgbVFetchTextureBuffersLocked(regs, &info);
     }
     if (!impl_->UploadDirtyConstantsLocked(regs, retry_dirty, info.base_vertex)) {
@@ -4867,6 +5269,8 @@ void Metal4GraphicsSystem::OnResolve(const ResolveInfo& info) {
           rec.endian = creq.endian;
           rec.tiled = creq.dest_tiled;
           rec.swap_rb = creq.dest_swap_rb;
+          rec.src_is_pwl_gamma =
+              (info.source_color_info.color_format() == ColorRenderTargetFormat::k_8_8_8_8_GAMMA);
           impl_->last_resolved_color_phys = creq.dest_base_bytes;
         }
         if (creq.clear_edram_after_resolve) {
@@ -4967,6 +5371,8 @@ void Metal4GraphicsSystem::OnResolve(const ResolveInfo& info) {
           rec.endian = creq.endian;
           rec.tiled = creq.dest_tiled;
           rec.swap_rb = creq.dest_swap_rb;
+          rec.src_is_pwl_gamma =
+              (info.source_color_info.color_format() == ColorRenderTargetFormat::k_8_8_8_8_GAMMA);
           impl_->last_resolved_color_phys = creq.dest_base_bytes;
         }
         // Tile shader replaced the bound render pipeline on the active encoder.
@@ -5062,6 +5468,7 @@ void Metal4GraphicsSystem::OnVizQuery(const VizQueryInfo& info) {
     const std::uint32_t word = pm4_viz_query_done_bit | clamped;
     const std::uint32_t encoded = GpuEndianSwap32(word, info.endian);
     std::memcpy(impl_->memory->TranslatePhysical(phys_addr), &encoded, sizeof(encoded));
+    impl_->NotifyGpuMemoryWriteLocked(phys_addr, sizeof(encoded));
     impl_->viz_queries_resolved.fetch_add(1U, std::memory_order_relaxed);
   }
 }
@@ -5134,6 +5541,7 @@ void Metal4GraphicsSystem::OnEventWriteZpd(std::uint32_t /*event_type*/, std::ui
       }
     }
   }
+  impl_->NotifyGpuMemoryWriteLocked(phys_addr, has_sentinel_block ? 32U : 4U);
   impl_->zpd_events_resolved.fetch_add(1U, std::memory_order_relaxed);
 }
 
@@ -5325,6 +5733,8 @@ bool Metal4GraphicsSystem::OpenTitleShaderArchive(std::uint32_t title_id,
   impl_->last_bound_pso = nil;
   impl_->last_pipeline_handle = 0U;
   impl_->last_pipeline_key = RenderPipelineKey{};
+  impl_->last_guest_mesh_pso = nil;
+  impl_->last_guest_mesh_key = RenderPipelineKey{};
   impl_->pipeline_dirty = true;
   impl_->state_force_rebind = true;
   impl_->argument_tables_dirty = true;
@@ -5365,17 +5775,29 @@ bool Metal4GraphicsSystem::AttachPresentationLayer(void* ca_metal_layer) {
   Metal4Context* ctx = impl_->context.IsInitialized() ? &impl_->context : nullptr;
   const bool ok = impl_->display_link.AttachToMetalLayer(ca_metal_layer, ctx, link_cfg, layer_cfg);
   if (ok && ca_metal_layer != nullptr) {
+    impl_->presentation_layer_attached.store(true, std::memory_order_release);
     Impl* raw_impl = impl_.get();
     impl_->display_link.SetCallback(
         [raw_impl](const DisplayLinkUpdate& upd) { raw_impl->HandleDisplayLinkUpdate(upd); });
   } else {
+    impl_->presentation_layer_attached.store(false, std::memory_order_release);
     impl_->display_link.SetCallback(nullptr);
   }
   return ok;
 }
 
 void Metal4GraphicsSystem::DetachPresentationLayer() {
+  impl_->presentation_layer_attached.store(false, std::memory_order_release);
   impl_->display_link.SetCallback(nullptr);
+  StopDisplayLinkRunLoopInternal(impl_->display_link);
+  std::scoped_lock lock(impl_->render_mutex);
+  if (impl_->vrr_present_fence > 0U && impl_->context.IsInitialized()) {
+    (void)impl_->context.WaitForFence(impl_->vrr_present_fence, 5000U);
+    impl_->vrr_present_fence = 0U;
+  }
+  impl_->has_present_snapshot = false;
+  impl_->last_snapshot_tex = nil;
+  impl_->last_snapshot_meta = Impl::PresentSourceMeta{};
   impl_->display_link.Detach();
 }
 

@@ -2249,8 +2249,10 @@ TEST_CASE("Track 4 hardening: CRIT-04 view pool, CRIT-05 GPU-write CRC bypass, C
     gpu.OnShaderLoad(ShaderType::kPixel, 0x00121000U, ps_ucode);
 
     // Solid bright green RGBA8 texture (R=0x20, G=0xE0, B=0x40, A=0xFF).
+    // Xenos linear 2D textures enforce 256-byte row pitch alignment (64 dwords/row for 32x32
+    // RGBA8).
     auto* tex_ram = reinterpret_cast<std::uint32_t*>(memory.TranslatePhysical(k_tex_phys));
-    for (std::uint32_t i = 0U; i < 32U * 32U; ++i) {
+    for (std::uint32_t i = 0U; i < 64U * 32U; ++i) {
       tex_ram[i] = GpuEndianSwap32(0xFF40E020U, Endian::k8in32);
     }
 

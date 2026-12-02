@@ -46,6 +46,10 @@ frame_interpolation = false
 hdr_edr = true
 # Target ProMotion VRR presentation framerate in Hz (30, 60, 120, or 0 for uncapped)
 target_fps = 120
+# Internal render resolution multiplier (1 = 720p, 2 = 1440p, 3 = 2160p)
+resolution_scale = 1
+# Apply D3D9 (0,0) -> Metal (0.5,0.5) half-pixel alignment when PA_SU_VTX_CNTL::pix_center=0
+half_pixel_offset = true
 # Enable persistent per-TitleID Metal 4.1 MTL4Archive shader cache
 shader_cache_enabled = true
 # Override directory for per-TitleID .mtl4archive caches (empty => ~/Library/Caches/com.xello.emulator/shaders)

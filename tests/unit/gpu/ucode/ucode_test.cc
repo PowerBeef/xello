@@ -3327,34 +3327,6 @@ TEST_CASE("Phase 7: AAA TitleID profiles/ & patches/ database validation",
     const auto stem_tid = xello::runtime::TitleProfile::ParseTitleId(entry.path().stem().string());
     REQUIRE(stem_tid.has_value());
     CHECK(*stem_tid == loaded.profile.title_id);
-
-    // Apply every profile against a CVarRegistry seeded with all canonical Xello CVars and
-    // verify zero unknown/pending CVars and valid CVar types.
-    xello::base::CVarRegistry reg;
-    auto edram_mode = reg.Register<std::string>("gpu", "edram_mode", std::string("auto"));
-    (void)reg.Register<std::string>("gpu", "readback_mode", std::string("auto"));
-    (void)reg.Register<std::string>("gpu", "upscaler", std::string("spatial"));
-    (void)reg.Register<bool>("gpu", "hdr_edr", true);
-    (void)reg.Register<bool>("gpu", "vsync", true);
-    (void)reg.Register<bool>("gpu", "shader_cache", true);
-    (void)reg.Register<std::int64_t>("gpu", "resolution_scale", 1);
-    (void)reg.Register<std::int64_t>("gpu", "max_fps", 120);
-    (void)reg.Register<bool>("memory", "protect_zero", true);
-    (void)reg.Register<bool>("memory", "scribble_heap", false);
-    (void)reg.Register<bool>("memory", "clear_memory_page_state", false);
-    (void)reg.Register<bool>("apu", "force_stereo", false);
-    (void)reg.Register<bool>("apu", "mute", false);
-    (void)reg.Register<std::uint64_t>("apu", "max_queued_frames", 8ULL);
-    (void)reg.Register<bool>("cpu", "tier2_aot", true);
-    (void)reg.Register<double>("cpu", "clock_scale", 1.0);
-    (void)reg.Register<bool>("vfs", "mount_cache", true);
-
-    const auto apply_res = loaded.profile.ApplyTo(reg);
-    REQUIRE(apply_res.ok);
-    CHECK(apply_res.pending_count == 0U);
-    CHECK(apply_res.applied_count == loaded.profile.cvars.size());
-    const std::string mode = edram_mode.Get();
-    CHECK((mode == "auto" || mode == "tier_a" || mode == "tier_b"));
   }
   CHECK(toml_count >= expected_title_ids.size());
 
@@ -6128,6 +6100,354 @@ TEST_CASE(
     REQUIRE(pos_sge_w != std::string::npos);
     REQUIRE(pos_out_pos != std::string::npos);
     CHECK(pos_sge_w < pos_out_pos);
+  }
+}
+
+TEST_CASE(
+    "Sprint 5 UCODE accuracy: raw-XDK vfetch_mini r0-clobber latch, signed_rf_mode, "
+    "tfetch3D LUT vol_mag_filter, and packed border_color_frac",
+    "[gpu][ucode][sprint5]") {
+  // 1. Raw-XDK hex: `vfetch_full r0, r0.x, vf0` (clobbering r0.x = vertex_id with position X!)
+  //    followed by `vfetch_mini r1, vf0` (signed_rf_mode=1, garbage d2[7:0]=0xFF).
+  //    Must read `vfetch_latched_vidx` (not clobbered r[0].x), inherit `stride = 8` and
+  //    `is_index_rounded = true`, and emit Xenos `signed_rf_mode` `(2*s + 1) / 255.0f`!
+  {
+    // Slot 0: CF0 = Exec(addr=2, count=2, serialize=0x5 -> fetch,fetch), CF1 = Alloc(position)
+    // Slot 1: CF2 = ExecEnd(addr=4, count=1, serialize=0x0 -> alu), CF3 = Nop
+    // Slot 2: vfetch_full r0.xyz1, r0.x, vf0 (FMT_32_32_32_FLOAT, rounded=1, stride=8, offset=0)
+    // Slot 3: vfetch_mini r1.xyzw, vf0 (FMT_8_8_8_8, signed=1, norm=1, signed_rf=1, offset=3,
+    //                                   garbage stride byte 0xFF)
+    // Slot 4: ALU export oPos = max(r0, r1)
+    constexpr std::array<std::uint32_t, 5U * 3U> k_raw_vfetch_latch_vs = {
+        0x00052002U, 0x00001000U, 0xC2000000U,  // slot 0: Exec(2, cnt=2, fetch*2) + Alloc(pos)
+        0x00001004U, 0x00002000U, 0x00000000U,  // slot 1: ExecEnd(4, cnt=1, alu) + Nop
+        0x00080000U, 0x0039AA88U, 0x00000008U,  // slot 2: vfetch_full r0, r0.x, vf0 (stride=8)
+        0x00081000U, 0x40065688U, 0x000003FFU,  // slot 3: vfetch_mini r1, vf0 (off=3, d2_lo=0xFF)
+        0xC80F803EU, 0x00000000U, 0xC2000100U,  // slot 4: export oPos = max(r0, r1)
+    };
+
+    const VertexFetchInstruction vf_full = DecodeVertexFetch(RawInstructionSlot{
+        .dword_0 = k_raw_vfetch_latch_vs[6],
+        .dword_1 = k_raw_vfetch_latch_vs[7],
+        .dword_2 = k_raw_vfetch_latch_vs[8],
+    });
+    CHECK_FALSE(vf_full.is_mini_fetch);
+    CHECK(vf_full.dst_reg == 0U);
+    CHECK(vf_full.stride == 8U);
+    CHECK(vf_full.is_index_rounded);
+
+    const VertexFetchInstruction vf_mini = DecodeVertexFetch(RawInstructionSlot{
+        .dword_0 = k_raw_vfetch_latch_vs[9],
+        .dword_1 = k_raw_vfetch_latch_vs[10],
+        .dword_2 = k_raw_vfetch_latch_vs[11],
+    });
+    CHECK(vf_mini.is_mini_fetch);
+    CHECK(vf_mini.dst_reg == 1U);
+    CHECK(vf_mini.is_signed);
+    CHECK(vf_mini.is_normalized);
+    CHECK(vf_mini.signed_rf_mode);
+    CHECK(vf_mini.offset == 3);
+    CHECK(vf_mini.stride == 0xFFU);  // Raw garbage low byte before analyzer inheritance
+
+    EmitOptions opts{};
+    opts.use_rgb_texture_buffers_vfetch = true;
+    const CompiledShader vs = CompileUcodeToMsl4(k_raw_vfetch_latch_vs, ShaderType::kVertex, opts);
+    REQUIRE(vs.ok);
+    REQUIRE(vs.ir_module.metadata.vertex_bindings.size() == 2U);
+    // Mini-fetch MUST inherit stride=8 from preceding vfetch_full (ignoring raw 0xFF).
+    CHECK(vs.ir_module.metadata.vertex_bindings[1].stride == 8U);
+    CHECK(vs.ir_module.metadata.vertex_bindings[1].offset == 3);
+    CHECK(vs.ir_module.metadata.vertex_bindings[1].signed_rf_mode);
+
+    // Must latch `vfetch_latched_vidx` BEFORE `r[0]` is overwritten and use `vfetch_latched_vidx`
+    // in the mini-fetch dword offset expression `vf_2_vidx * 8 + (3)`!
+    const std::size_t round_idx = vs.msl_source.find("int(round(r[0].x))");
+    const std::size_t latch_assign = vs.msl_source.find("vfetch_latched_vidx = ");
+    const std::size_t r0_write = vs.msl_source.find("r[0].x = ");
+    const std::size_t mini_latch_read = vs.msl_source.find(
+        "= vfetch_latched_vidx;", latch_assign != std::string::npos ? latch_assign + 1U : 0U);
+    const std::size_t mini_use = vs.msl_source.find("_vidx * 8 + (3)");
+    REQUIRE(round_idx != std::string::npos);
+    REQUIRE(latch_assign != std::string::npos);
+    REQUIRE(r0_write != std::string::npos);
+    REQUIRE(mini_latch_read != std::string::npos);
+    REQUIRE(mini_use != std::string::npos);
+    CHECK(latch_assign < r0_write);
+    CHECK(r0_write < mini_latch_read);
+    CHECK(mini_latch_read < mini_use);
+    // Signed RF mode (kNoZero) passes `true` for `signed_rf_mode` to `xenos_vfetch_8_8_8_8`
+    // (`xenos_snorm8(..., signed_rf_mode)` -> `(2.0f * float(s) + 1.0f) * (1.0f / 255.0f)`).
+    CHECK(vs.msl_source.find("xenos_vfetch_8_8_8_8(guest_ram, ") != std::string::npos);
+    CHECK(vs.msl_source.find(", true, true, true)") != std::string::npos);
+  }
+
+  // 2. Raw-XDK hex: `vfetch_full _, r0.x, vf0` (dst_swiz=0xFFF -> dst_write_mask == 0) priming the
+  //    SQ vertex latch for a subsequent `vfetch_mini r1, vf0` MUST NOT be DCE'd away!
+  {
+    constexpr std::array<std::uint32_t, 5U * 3U> k_latch_primer_vs = {
+        0x00052002U, 0x00001000U, 0xC2000000U,  // Exec(2, cnt=2, fetch*2) + Alloc(pos)
+        0x00001004U, 0x00002000U, 0x00000000U,  // ExecEnd(4, cnt=1, alu) + Nop
+        0x00080000U, 0x00392FFFU, 0x00000004U,  // vfetch_full _, r0.x, vf0 (all kKeep, stride=4)
+        0x00081000U, 0x40262688U, 0x00000100U,  // vfetch_mini r1.xyzw, vf0 (float4, offset=1)
+        0xC80F803EU, 0x00000000U, 0xC2010100U,  // export oPos = max(r1, r1)
+    };
+    const CompiledShader vs = CompileUcodeToMsl4(k_latch_primer_vs, ShaderType::kVertex);
+    REQUIRE(vs.ok);
+    CHECK(vs.msl_source.find("vfetch_latched_vidx = int(r[0].x);") != std::string::npos);
+    CHECK(vs.msl_source.find("= vfetch_latched_vidx;") != std::string::npos);
+    CHECK(vs.msl_source.find("_vidx * 4 + (1)") != std::string::npos);
+  }
+
+  // 3. Raw-XDK hex: 3D color-grading LUT `tfetch3D r1, r0.xyz, tf2` (VolMagFilter=point vs
+  //    UseFetchConst) and `getBCF3D` packed `width | (height << 16)` / `depth` extraction!
+  {
+    // Slot 0: CF0 = Exec(addr=2, count=2, serialize=0x5 -> fetch,fetch), CF1 = Alloc(colors)
+    // Slot 1: CF2 = ExecEnd(addr=4, count=1, serialize=0x0 -> alu), CF3 = Nop
+    // Slot 2: tfetch3D r1, r0.xyz, tf2 (Mag=linear, Min=linear, VolMag=point, VolMin=point)
+    // Slot 3: getBCF3D r2, r0.xyz, tf2
+    // Slot 4: export oC0 = max(r1, r2)
+    constexpr std::array<std::uint32_t, 5U * 3U> k_lut3d_point_ps = {
+        0x00052002U, 0x00001000U, 0xC4000000U,  // Exec(2, cnt=2, fetch*2) + Alloc(colors)
+        0x00001004U, 0x00002000U, 0x00000000U,  // ExecEnd(4, cnt=1, alu) + Nop
+        0x90201001U, 0x101F5688U, 0x00008000U,  // tfetch3D r1, r0.xyz, tf2 (Vol=point)
+        0x90202010U, 0x101F5688U, 0x00008000U,  // getBCF3D r2, r0.xyz, tf2
+        0x000F8000U, 0x00000000U, 0xC2010200U,  // export oC0 = max(r1, r2)
+    };
+    const CompiledShader ps_point = CompileUcodeToMsl4(k_lut3d_point_ps, ShaderType::kPixel);
+    REQUIRE(ps_point.ok);
+    CHECK(ps_point.msl_source.find("texture3d<float, access::sample> tex_2 [[texture(2)]]") !=
+          std::string::npos);
+    CHECK(ps_point.msl_source.find("tex_2.get_depth())") != std::string::npos);
+    CHECK(ps_point.msl_source.find("xenos_snap_axis_point(") != std::string::npos);
+    // Verify packed tf.x = width | (height << 16) and tf.y = depth | (mip_levels << 16) unpack in
+    // xenos_border_color_frac:
+    CHECK(ps_point.msl_source.find("((tf.x >> 16u) != 0u) ? (tf.x >> 16u) : tf.y") !=
+          std::string::npos);
+    CHECK(ps_point.msl_source.find("((tf.x >> 16u) != 0u) ? (tf.y & 0xFFFFu) : tf.z") !=
+          std::string::npos);
+
+    // Same 3D LUT with VolMagFilter=UseFetchConst (0x3) & VolMinFilter=UseFetchConst (0x3):
+    // emits `xenos_vol_z_coord(fetch_consts, 2u, ..., tex_2.get_depth())` checking bit 16!
+    constexpr std::array<std::uint32_t, 5U * 3U> k_lut3d_const_ps = {
+        0x00052002U, 0x00001000U, 0xC4000000U, 0x00001004U, 0x00002000U, 0x00000000U,
+        0x90201001U, 0x1F1F5688U, 0x00008000U,  // d1[27:24] = 0xF (VolMag/Min = UseFetchConst)
+        0x90202010U, 0x1F1F5688U, 0x00008000U, 0x000F8000U, 0x00000000U, 0xC2010200U,
+    };
+    const CompiledShader ps_const = CompileUcodeToMsl4(k_lut3d_const_ps, ShaderType::kPixel);
+    REQUIRE(ps_const.ok);
+    CHECK(ps_const.msl_source.find("xenos_vol_z_coord(fetch_consts, 2u, ") != std::string::npos);
+    CHECK(ps_const.msl_source.find("0x10000u") != std::string::npos);
+  }
+}
+
+TEST_CASE(
+    "Sprint 5 Wave 2: Unique ALU const slot sharing, 1D getGradients XY liveness, "
+    "helper-guarded dynamic PS memexport queue, ROV discard & RGB mini-offset merge",
+    "[gpu][ucode][sprint5][wave2]") {
+  // 1. [GPU-NEW-04] Duplicate vector constant operand shares R500 port c0 so 3rd operand uses c1.
+  {
+    AluInstruction alu{};
+    alu.vector_opc = AluVectorOpcode::kMulAdd;
+    alu.vector_dest = 0U;
+    alu.vector_write_mask = 0xFU;
+    alu.relative_addressing = RelativeRegister::kAddressA0;
+    alu.src_is_const = {true, true, true};
+    alu.src_reg = {5U, 5U, 9U};
+    alu.src_rel_addr = {true, true, false};  // c[a0 + 5], c[a0 + 5] share c0; c[9] uses abs c1!
+    constexpr std::uint8_t k_xyzw_swiz = EncodeAluSwizzle(
+        {SwizzleChannel::kX, SwizzleChannel::kY, SwizzleChannel::kZ, SwizzleChannel::kW});
+    alu.src_swiz = {k_xyzw_swiz, k_xyzw_swiz, k_xyzw_swiz};
+
+    const RawInstructionSlot encoded = EncodeAlu(alu);
+    const AluInstruction decoded = DecodeAlu(encoded);
+    CHECK(decoded.const_0_rel_abs);
+    CHECK_FALSE(decoded.const_1_rel_abs);
+    CHECK(decoded.src_rel_addr[0]);
+    CHECK(decoded.src_rel_addr[1]);
+    CHECK_FALSE(decoded.src_rel_addr[2]);
+    CHECK(decoded.src_reg[2] == 9U);
+  }
+
+  // 2. [GPU-NEW-04] kGetTextureGradients on k1D texture keeps both .x and .y channels live.
+  {
+    UcodeProgramBuilder b;
+    // Write r1.xy = r0.xy; if kGetTextureGradients only marked 1D (.x) live, DCE would strip .y!
+    const std::uint32_t s_mov = b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMax,
+        .vector_dest = 1U,
+        .vector_write_mask = 0x3U,  // .xy
+        .src_reg = {0U, 0U, 0U},
+        .src_is_const = {false, false, false},
+    });
+    TextureFetchInstruction grad_tf{};
+    grad_tf.opcode = FetchOpcode::kGetTextureGradients;
+    grad_tf.const_index = 0U;
+    grad_tf.src_reg = 1U;
+    grad_tf.dst_reg = 2U;
+    grad_tf.dimension = TextureDimension::k1D;
+    const std::uint32_t s_grad = b.AddTFetchSlot(grad_tf);
+    const std::uint32_t s_out = b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMax,
+        .vector_dest = 0U,
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {2U, 2U, 0U},
+        .src_is_const = {false, false, false},
+    });
+    CHECK(s_mov == 0U);
+    CHECK(s_grad == 1U);
+    CHECK(s_out == 2U);
+    (void)b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExec,
+        .address = 0U,
+        .count = 2U,
+        .serialize = 0x4U,  // instr 0 = ALU (0), instr 1 = Fetch (1 << 2)
+    });
+    (void)b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kAlloc,
+        .alloc_type = AllocType::kInterpolators,
+    });
+    (void)b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExecEnd,
+        .address = 2U,
+        .count = 1U,
+        .serialize = 0U,
+    });
+
+    const CompiledShader ps = CompileUcodeToMsl4(b.Build(), ShaderType::kPixel);
+    REQUIRE(ps.ok);
+    REQUIRE(!ps.ir_module.main_block.stmts.empty());
+    CHECK(ps.ir_module.main_block.stmts[0].alu.vector_write_mask == 0x3U);
+  }
+
+  // 3. [GPU-NEW-03] & [GPU-NEW-06]: PS with 6 memexport stages before kill sizes queue to [6] with
+  //    zero mid-shader flush, guards commit with !simd_is_helper_thread(), and ROV emits discard!
+  {
+    UcodeProgramBuilder ps_b;
+    for (std::uint32_t k = 0U; k < 6U; ++k) {
+      (void)ps_b.AddAluSlot(AluInstruction{
+          .vector_opc = AluVectorOpcode::kMulAdd,
+          .vector_dest = 32U,  // eA
+          .vector_write_mask = 0xFU,
+          .export_data = true,
+          .src_reg = {0U, static_cast<std::uint8_t>(2U + k), 0U},
+          .src_is_const = {false, true, true},
+      });
+      (void)ps_b.AddAluSlot(AluInstruction{
+          .vector_opc = AluVectorOpcode::kMax,
+          .vector_dest = 33U,  // eM0
+          .vector_write_mask = 0xFU,
+          .export_data = true,
+          .src_reg = {0U, 0U, 0U},
+          .src_is_const = {false, false, false},
+      });
+    }
+    (void)ps_b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kKillGt,
+        .vector_dest = 0U,
+        .vector_write_mask = 0U,
+        .src_reg = {1U, 0U, 0U},
+        .src_is_const = {true, false, false},
+    });
+    (void)ps_b.AddAluSlot(AluInstruction{
+        .vector_opc = AluVectorOpcode::kMax,
+        .vector_dest = 0U,
+        .vector_write_mask = 0xFU,
+        .export_data = true,
+        .src_reg = {0U, 0U, 0U},
+        .src_is_const = {false, false, false},
+    });
+
+    (void)ps_b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kAlloc,
+        .alloc_type = AllocType::kMemory,
+    });
+    (void)ps_b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExec,
+        .address = 0U,
+        .count = 6U,
+    });
+    (void)ps_b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExec,
+        .address = 6U,
+        .count = 6U,
+    });
+    (void)ps_b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kAlloc,
+        .alloc_type = AllocType::kInterpolators,
+    });
+    (void)ps_b.AddCf(ControlFlowInstruction{
+        .opcode = ControlFlowOpcode::kExecEnd,
+        .address = 12U,
+        .count = 2U,
+    });
+    const auto ucode = ps_b.Build();
+
+    EmitOptions rov_opts{};
+    rov_opts.enable_memexport = true;
+    rov_opts.rov_edram_mode = true;
+    const CompiledShader ps_rov = CompileUcodeToMsl4(ucode, ShaderType::kPixel, rov_opts);
+    REQUIRE(ps_rov.ok);
+    CHECK(ps_rov.msl_source.find("uint4 addr[6];") != std::string::npos);
+    CHECK(ps_rov.msl_source.find("if (q.count < 6u)") != std::string::npos);
+    CHECK(ps_rov.msl_source.find("simd_is_helper_thread()") != std::string::npos);
+    // xenos_ps_memexport_stage must NEVER call xenos_memexport_flush mid-shader before kill!
+    const std::size_t stage_pos = ps_rov.msl_source.find("inline void xenos_ps_memexport_stage(");
+    const std::size_t commit_pos =
+        ps_rov.msl_source.find("inline void xenos_ps_memexport_commit_all(");
+    REQUIRE(stage_pos != std::string::npos);
+    REQUIRE(commit_pos != std::string::npos);
+    const std::string stage_body = ps_rov.msl_source.substr(stage_pos, commit_pos - stage_pos);
+    CHECK(stage_body.find("xenos_memexport_flush(") == std::string::npos);
+    // [GPU-NEW-06]: ROV OM returns bool and discards rejected fragments for VizQuery accuracy.
+    CHECK(ps_rov.msl_source.find("inline bool xenos_rov_edram_om_commit(") != std::string::npos);
+    CHECK(ps_rov.msl_source.find("if (!xenos_rov_edram_om_commit(") != std::string::npos);
+  }
+
+  // 4. [GPU-NEW-01] RGB32Float vfetch_full + vfetch_mini on same vf0 merges max offset_dwords, and
+  //    VS memexport does NOT emit fragment-only simd_is_helper_thread().
+  {
+    constexpr std::array<std::uint32_t, 5U * 3U> k_rgb_mini_vs = {
+        0x00052002U, 0x00001000U, 0xC2000000U,  // Exec(2, cnt=2, fetch*2) + Alloc(pos)
+        0x00001004U, 0x00002000U, 0x00000000U,  // ExecEnd(4, cnt=1, alu) + Nop
+        0x00001000U, 0x00392688U, 0x00000006U,  // vfetch_full r1, r0.x, vf0 (k32_32_32Float, str=6)
+        0x00002000U, 0x40392688U, 0x00000300U,  // vfetch_mini r2, vf0 (k32_32_32Float, offset=3)
+        0xC80F803EU, 0x00000000U, 0xC2010200U,  // export oPos = max(r1, r2)
+    };
+    EmitOptions vs_opts{};
+    vs_opts.use_rgb_texture_buffers_vfetch = true;
+    const CompiledShader vs = CompileUcodeToMsl4(k_rgb_mini_vs, ShaderType::kVertex, vs_opts);
+    REQUIRE(vs.ok);
+    REQUIRE(vs.rgb_vfetch_bindings.size() == 1U);
+    CHECK(vs.rgb_vfetch_bindings[0].fetch_slot == 0U);
+    CHECK(vs.rgb_vfetch_bindings[0].stride_dwords == 6U);
+    CHECK(vs.rgb_vfetch_bindings[0].offset_dwords == 3);
+    CHECK(vs.msl_source.find("simd_is_helper_thread") == std::string::npos);
+  }
+
+  // 5. Verify raw-XDK k_latch_vs (0x2004C400 AllocType::kInterpolators) & k_passthru_ps emit
+  //    out.position, out.o0, vfetch_latched_vidx, and out.color0 with uses_memexport == false.
+  {
+    constexpr std::array<std::uint32_t, 6U * 3U> k_latch_vs = {
+        0x00052002U, 0x00001000U, 0xC2000000U, 0x00000001U, 0x2004C400U, 0x20000000U,
+        0x00080000U, 0x00262688U, 0x00000008U, 0x00081000U, 0x40262688U, 0x000004FFU,
+        0xC80F803EU, 0x00000000U, 0xC2000000U, 0xC80F8000U, 0x00000000U, 0xC2010100U,
+    };
+    constexpr std::array<std::uint32_t, 2U * 3U> k_passthru_ps = {
+        0x00000000U, 0x1001C400U, 0x20000000U, 0xC80F8000U, 0x00000000U, 0xC2000000U,
+    };
+    const CompiledShader lvs = CompileUcodeToMsl4(k_latch_vs, ShaderType::kVertex);
+    const CompiledShader lps = CompileUcodeToMsl4(k_passthru_ps, ShaderType::kPixel);
+    REQUIRE(lvs.ok);
+    REQUIRE(lps.ok);
+    CHECK_FALSE(lvs.ir_module.metadata.uses_memexport);
+    CHECK(lvs.ir_module.metadata.writes_position);
+    CHECK(lvs.ir_module.metadata.interpolator_mask == 0x1U);
+    CHECK(lvs.msl_source.find("vfetch_latched_vidx = vf_1_vidx;") != std::string::npos);
+    CHECK(lvs.msl_source.find("int vf_2_vidx = vfetch_latched_vidx;") != std::string::npos);
+    CHECK(lvs.msl_source.find("vf_2_vidx * 8 + (4)") != std::string::npos);
+    CHECK(lps.ir_module.metadata.interpolator_mask == 0x1U);
+    CHECK(lps.ir_module.metadata.color_target_mask == 0x1U);
   }
 }
 

@@ -217,6 +217,9 @@ class XexModule {
     return ldr_entry_guest_addr_;
   }
   void set_ldr_entry_guest_addr(std::uint32_t addr) noexcept { ldr_entry_guest_addr_ = addr; }
+  [[nodiscard]] std::uint32_t tls_index_guest_addr() const noexcept {
+    return tls_index_guest_addr_;
+  }
   [[nodiscard]] const std::vector<std::byte>& raw_xex_header() const noexcept {
     return raw_xex_header_;
   }
@@ -259,6 +262,7 @@ class XexModule {
   std::uint32_t xex_header_guest_addr_ = 0U;
   std::uint32_t xex_header_guest_size_ = 0U;
   std::uint32_t ldr_entry_guest_addr_ = 0U;
+  std::uint32_t tls_index_guest_addr_ = 0U;
   bool mapped_in_memory_ = false;
   bool resource_only_ = false;
 

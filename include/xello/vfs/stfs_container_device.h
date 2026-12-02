@@ -8,11 +8,37 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
 
 namespace xello::vfs {
+
+// Pluggable read-only byte-range backing source for StfsContainerDevice (host file descriptor,
+// nested VfsEntry inside an XISO/ZAR/GOD container, or synthetic in-memory buffer).
+class IStfsBackingReader {
+ public:
+  IStfsBackingReader() = default;
+  virtual ~IStfsBackingReader() = default;
+
+  IStfsBackingReader(const IStfsBackingReader&) = delete;
+  IStfsBackingReader& operator=(const IStfsBackingReader&) = delete;
+  IStfsBackingReader(IStfsBackingReader&&) = delete;
+  IStfsBackingReader& operator=(IStfsBackingReader&&) = delete;
+
+  // Optional lifecycle hook invoked by StfsContainerDevice::Mount() before querying SizeBytes().
+  [[nodiscard]] virtual VfsStatus Open() { return VfsStatus::kSuccess; }
+
+  [[nodiscard]] virtual std::uint64_t SizeBytes() const noexcept = 0;
+  [[nodiscard]] virtual VfsStatus ReadAt(std::uint64_t offset, std::span<std::byte> dst,
+                                         std::size_t* bytes_read) = 0;
+};
+
+// Creates a thread-safe IStfsBackingReader backed by an existing VfsEntry (e.g. a nested STFS
+// CON/LIVE/PIRS package inside a mounted compilation ISO) with zero host-disk extraction.
+[[nodiscard]] std::unique_ptr<IStfsBackingReader> MakeVfsEntryStfsBackingReader(
+    std::shared_ptr<VfsEntry> source_entry);
 
 enum class StfsMagic : std::uint32_t {
   kUnknown = 0U,
@@ -69,6 +95,8 @@ class StfsContainerDevice final : public VfsDevice {
   static constexpr std::uint32_t kEndOfChain = 0xFFFFFFU;
 
   StfsContainerDevice(std::string_view mount_path, std::filesystem::path host_path);
+  StfsContainerDevice(std::string_view mount_path,
+                      std::unique_ptr<IStfsBackingReader> backing_reader);
   ~StfsContainerDevice() override;
 
   VfsStatus Mount() override;
@@ -98,7 +126,7 @@ class StfsContainerDevice final : public VfsDevice {
 
  private:
   std::filesystem::path host_path_;
-  int fd_ = -1;
+  std::unique_ptr<IStfsBackingReader> backing_reader_;
   std::uint64_t package_size_ = 0U;
   std::uint32_t table_size_shift_ = 0U;  // 0 = read-only (1 table), 1 = read-write (2 tables)
   StfsHeaderInfo header_info_{};

@@ -1225,4 +1225,148 @@ TEST_CASE("HID ModuleName and NullInputSystem backwards compatibility", "[hid][n
   REQUIRE_FALSE(null_hid.IsInitialized());
 }
 
+TEST_CASE("GCInputDriver and MacInputSystem emit physical gamepad VK_PAD keystrokes",
+          "[hid][gc_driver][mac_input][sprint5]") {
+  MacInputConfig cfg{};
+  cfg.apply_cvar_overrides = false;
+  cfg.keyboard_enabled = false;
+  cfg.keyboard_config.enabled = false;
+  cfg.keyboard_config.install_appkit_monitor = false;
+  cfg.keyboard_config.enable_gc_keyboard = false;
+
+  MacInputSystem input(cfg);
+  REQUIRE(input.Initialize());
+
+  const std::int32_t slot = input.gc_driver().AttachSyntheticSnapshotControllerForTesting();
+  if (slot >= 0) {
+    const auto u_slot = static_cast<std::uint32_t>(slot);
+
+    // Parameter validation on PollKeystroke.
+    XInputKeystroke dummy{};
+    CHECK(input.gc_driver().PollKeystroke(u_slot, 0U, nullptr) == InputResult::kInvalidParameter);
+    CHECK(input.gc_driver().PollKeystroke(u_slot, 0x20U, &dummy) == InputResult::kInvalidParameter);
+    CHECK(input.gc_driver().PollKeystroke(9U, 0U, &dummy) == InputResult::kDeviceNotConnected);
+    CHECK(input.gc_driver().PollKeystroke(u_slot, 0U, &dummy) == InputResult::kEmpty);
+
+    // 1. Press A, Y, LB, Start, L3, LT, RT, LThumb Up-Left, RThumb Down-Right.
+    RawGamepadSample s1{};
+    s1.kind = ControllerKind::kXbox;
+    s1.buttons = xello::hid::xinput_button_a | xello::hid::xinput_button_y |
+                 xello::hid::xinput_button_left_shoulder | xello::hid::xinput_button_start |
+                 xello::hid::xinput_button_left_thumb;
+    s1.left_trigger = 0.85f;
+    s1.right_trigger = 0.90f;
+    s1.left_stick_x = -0.9f;
+    s1.left_stick_y = 0.9f;
+    s1.right_stick_x = 0.9f;
+    s1.right_stick_y = -0.9f;
+    REQUIRE(input.gc_driver().UpdateSyntheticSnapshotForTesting(u_slot, s1));
+
+    const auto drain_driver_ks = [&]() {
+      std::vector<XInputKeystroke> out;
+      XInputKeystroke ks{};
+      while (input.gc_driver().PollKeystroke(u_slot, 0U, &ks) == InputResult::kSuccess) {
+        out.push_back(ks);
+      }
+      return out;
+    };
+    const auto drain_mac_ks = [&]() {
+      std::vector<XInputKeystroke> out;
+      XInputKeystroke ks{};
+      while (input.GetKeystroke(u_slot, 0U, &ks) == InputResult::kSuccess) {
+        out.push_back(ks);
+      }
+      return out;
+    };
+
+    const std::vector<XInputKeystroke> drv_down = drain_driver_ks();
+    const std::vector<XInputKeystroke> mac_down = drain_mac_ks();
+    REQUIRE(drv_down == mac_down);
+    REQUIRE(drv_down.size() == 9U);
+
+    const auto contains_ks = [](const std::vector<XInputKeystroke>& list, std::uint16_t vk,
+                                std::uint16_t flags, std::uint32_t user) {
+      for (const auto& item : list) {
+        if (item.virtual_key == vk && item.flags == flags &&
+            item.user_index == static_cast<std::uint8_t>(user)) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    CHECK(contains_ks(drv_down, xello::hid::xinput_vk_pad_a, xello::hid::xinput_keystroke_keydown,
+                      u_slot));
+    CHECK(contains_ks(drv_down, xello::hid::xinput_vk_pad_y, xello::hid::xinput_keystroke_keydown,
+                      u_slot));
+    CHECK(contains_ks(drv_down, xello::hid::xinput_vk_pad_lshoulder,
+                      xello::hid::xinput_keystroke_keydown, u_slot));
+    CHECK(contains_ks(drv_down, xello::hid::xinput_vk_pad_start,
+                      xello::hid::xinput_keystroke_keydown, u_slot));
+    CHECK(contains_ks(drv_down, xello::hid::xinput_vk_pad_lthumb_press,
+                      xello::hid::xinput_keystroke_keydown, u_slot));
+    CHECK(contains_ks(drv_down, xello::hid::xinput_vk_pad_ltrigger,
+                      xello::hid::xinput_keystroke_keydown, u_slot));
+    CHECK(contains_ks(drv_down, xello::hid::xinput_vk_pad_rtrigger,
+                      xello::hid::xinput_keystroke_keydown, u_slot));
+    CHECK(contains_ks(drv_down, xello::hid::xinput_vk_pad_lthumb_upleft,
+                      xello::hid::xinput_keystroke_keydown, u_slot));
+    CHECK(contains_ks(drv_down, xello::hid::xinput_vk_pad_rthumb_downright,
+                      xello::hid::xinput_keystroke_keydown, u_slot));
+
+    // 2. Rotate sticks to LThumb Right & RThumb Up (verifies KEYUP of old octant + KEYDOWN of new)
+    //    and release buttons/triggers while pressing D-pad Up + B + RB + Back + R3.
+    RawGamepadSample s2{};
+    s2.kind = ControllerKind::kXbox;
+    s2.buttons = xello::hid::xinput_button_dpad_up | xello::hid::xinput_button_b |
+                 xello::hid::xinput_button_right_shoulder | xello::hid::xinput_button_back |
+                 xello::hid::xinput_button_right_thumb;
+    s2.left_stick_x = 1.0f;
+    s2.left_stick_y = 0.0f;
+    s2.right_stick_x = 0.0f;
+    s2.right_stick_y = 1.0f;
+    REQUIRE(input.gc_driver().UpdateSyntheticSnapshotForTesting(u_slot, s2));
+
+    const std::vector<XInputKeystroke> drv_step2 = drain_driver_ks();
+    const std::vector<XInputKeystroke> mac_step2 = drain_mac_ks();
+    REQUIRE(drv_step2 == mac_step2);
+    CHECK(contains_ks(drv_step2, xello::hid::xinput_vk_pad_a, xello::hid::xinput_keystroke_keyup,
+                      u_slot));
+    CHECK(contains_ks(drv_step2, xello::hid::xinput_vk_pad_ltrigger,
+                      xello::hid::xinput_keystroke_keyup, u_slot));
+    CHECK(contains_ks(drv_step2, xello::hid::xinput_vk_pad_rtrigger,
+                      xello::hid::xinput_keystroke_keyup, u_slot));
+    CHECK(contains_ks(drv_step2, xello::hid::xinput_vk_pad_lthumb_upleft,
+                      xello::hid::xinput_keystroke_keyup, u_slot));
+    CHECK(contains_ks(drv_step2, xello::hid::xinput_vk_pad_lthumb_right,
+                      xello::hid::xinput_keystroke_keydown, u_slot));
+    CHECK(contains_ks(drv_step2, xello::hid::xinput_vk_pad_rthumb_downright,
+                      xello::hid::xinput_keystroke_keyup, u_slot));
+    CHECK(contains_ks(drv_step2, xello::hid::xinput_vk_pad_rthumb_up,
+                      xello::hid::xinput_keystroke_keydown, u_slot));
+    CHECK(contains_ks(drv_step2, xello::hid::xinput_vk_pad_b, xello::hid::xinput_keystroke_keydown,
+                      u_slot));
+    CHECK(contains_ks(drv_step2, xello::hid::xinput_vk_pad_dpad_up,
+                      xello::hid::xinput_keystroke_keydown, u_slot));
+
+    // 3. Return everything to neutral -> KEYUP for all remaining controls.
+    RawGamepadSample neutral{};
+    neutral.kind = ControllerKind::kXbox;
+    REQUIRE(input.gc_driver().UpdateSyntheticSnapshotForTesting(u_slot, neutral));
+    const std::vector<XInputKeystroke> drv_up = drain_driver_ks();
+    const std::vector<XInputKeystroke> mac_up = drain_mac_ks();
+    REQUIRE(drv_up == mac_up);
+    CHECK(contains_ks(drv_up, xello::hid::xinput_vk_pad_lthumb_right,
+                      xello::hid::xinput_keystroke_keyup, u_slot));
+    CHECK(contains_ks(drv_up, xello::hid::xinput_vk_pad_rthumb_up,
+                      xello::hid::xinput_keystroke_keyup, u_slot));
+    CHECK(contains_ks(drv_up, xello::hid::xinput_vk_pad_b, xello::hid::xinput_keystroke_keyup,
+                      u_slot));
+
+    REQUIRE(input.gc_driver().DetachSyntheticSnapshotControllerForTesting(u_slot));
+  }
+
+  input.Shutdown();
+}
+
 }  // namespace

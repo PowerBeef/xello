@@ -17,7 +17,9 @@
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <QuartzCore/QuartzCore.h>
 
+#include <malloc/malloc.h>
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -790,11 +792,8 @@ TEST_CASE("Sprint 3 Part 2 (D3D9-GAP-08): YUY2/UYVY, 16-bit/Depth/AS_16/Signed &
 TEST_CASE(
     "Sprint 3 Part 3 (D3D9-GAP-09/12/14): VizQuery/ZPD, CullFrontAndBack, Strip 0xFFFF & RGB*",
     "[gpu][metal4][sprint3]") {
-  if (!RequireLiveMetal4Device()) {
-    SKIP("Metal GPU device unavailable in sandboxed environment.");
-  }
-
-  // 3A: Verify all 12 Metal 4.1 RGB8*/RGB16*/RGB32* vfetch pixel-format mappings.
+  // 3A: Verify [GPU-NEW-01] strict 3-component RGB32Float vfetch mapping (1/2/4-component formats
+  //     must return MTLPixelFormatInvalid == 0 so they never alias 3-component strides).
   {
     const auto check_fmt = [](ucode::VertexFormat vf, bool is_signed, bool is_norm,
                               MTLPixelFormat expected_fmt, std::uint32_t expected_bytes) {
@@ -806,18 +805,18 @@ TEST_CASE(
       CHECK(info.mtl_pixel_format == static_cast<std::uint32_t>(expected_fmt));
       CHECK(info.element_bytes == expected_bytes);
     };
-    check_fmt(ucode::VertexFormat::k8_8_8_8, false, true, MTLPixelFormatRGB8Unorm, 3U);
-    check_fmt(ucode::VertexFormat::k8_8_8_8, true, true, MTLPixelFormatRGB8Snorm, 3U);
-    check_fmt(ucode::VertexFormat::k8_8_8_8, false, false, MTLPixelFormatRGB8Uint, 3U);
-    check_fmt(ucode::VertexFormat::k8_8_8_8, true, false, MTLPixelFormatRGB8Sint, 3U);
-    check_fmt(ucode::VertexFormat::k16_16_16_16, false, true, MTLPixelFormatRGB16Unorm, 6U);
-    check_fmt(ucode::VertexFormat::k16_16_16_16, true, true, MTLPixelFormatRGB16Snorm, 6U);
-    check_fmt(ucode::VertexFormat::k16_16_16_16, false, false, MTLPixelFormatRGB16Uint, 6U);
-    check_fmt(ucode::VertexFormat::k16_16_16_16, true, false, MTLPixelFormatRGB16Sint, 6U);
-    check_fmt(ucode::VertexFormat::k16_16_16_16Float, false, false, MTLPixelFormatRGB16Float, 6U);
-    check_fmt(ucode::VertexFormat::k32_32_32_32, false, false, MTLPixelFormatRGB32Uint, 12U);
-    check_fmt(ucode::VertexFormat::k32_32_32_32, true, false, MTLPixelFormatRGB32Sint, 12U);
     check_fmt(ucode::VertexFormat::k32_32_32Float, false, false, MTLPixelFormatRGB32Float, 12U);
+    check_fmt(ucode::VertexFormat::k8, false, true, MTLPixelFormatInvalid, 0U);
+    check_fmt(ucode::VertexFormat::k8_8, false, true, MTLPixelFormatInvalid, 0U);
+    check_fmt(ucode::VertexFormat::k8_8_8_8, false, true, MTLPixelFormatInvalid, 0U);
+    check_fmt(ucode::VertexFormat::k16_16_16_16, false, true, MTLPixelFormatInvalid, 0U);
+    check_fmt(ucode::VertexFormat::k16_16_16_16Float, false, false, MTLPixelFormatInvalid, 0U);
+    check_fmt(ucode::VertexFormat::k32_32_32_32, false, false, MTLPixelFormatInvalid, 0U);
+    check_fmt(ucode::VertexFormat::k32_32_32_32Float, false, false, MTLPixelFormatInvalid, 0U);
+  }
+
+  if (!RequireLiveMetal4Device()) {
+    SKIP("Metal GPU device unavailable in sandboxed environment.");
   }
 
   xello::memory::Memory memory;
@@ -1625,8 +1624,9 @@ TEST_CASE("Sprint 3 Wave 3: Retail eDRAM clear isolation, DepthOnly, 4x fast-cle
   (void)gpu.SwapSurface(build_swap_info(k_fb_a));
   REQUIRE(gpu.ReadbackLastFrameRGBA8(&rgba));
   const auto p_pwl = SampleRgba8(rgba, k_w, 64U, 64U);
-  CHECK(p_pwl[0] >= 44U);
-  CHECK(p_pwl[0] <= 58U);  // Single PWL (~51); catches double-PWL (~115) immediately!
+  CHECK(p_pwl[0] >= 56U);
+  CHECK(p_pwl[0] <=
+        70U);  // Single PWL (51) -> linear 0.05 -> sRGB (~63); catches double-PWL (~124)!
   CHECK(p_pwl[1] <= 5U);
   CHECK(p_pwl[2] <= 5U);
 
@@ -1897,6 +1897,450 @@ TEST_CASE("Sprint 4 Track 4: Killed-pixel memexport suppression, retail const010
   }
 
   std::filesystem::remove_all(tmp_cache_dir, ec);
+}
+
+// =============================================================================
+// Sprint #5 Live Metal 4.1 Test: Bink Linear 256B Row Pitch, 3D LUT tfetch3D
+// vol_mag_filter, vfetch_mini r0-Clobber Latch, and Warm Zero-Alloc Hot Path
+// =============================================================================
+TEST_CASE("Sprint 5 Live Metal 4.1: Bink 640x16 linear 256B pitch, 3D LUT vol_mag_filter, "
+          "raw-XDK vfetch_mini r0 latch, and warm zero-alloc shader/draw hot path",
+          "[gpu][metal4][sprint5]") {
+  if (!RequireLiveMetal4Device()) {
+    SKIP("Live Metal 4.1 device unavailable in sandboxed ctest.");
+  }
+
+  xello::memory::Memory mem;
+  REQUIRE(mem.Initialize());
+
+  constexpr std::uint32_t k_w = 32U;
+  constexpr std::uint32_t k_h = 16U;
+  Metal4GraphicsConfig cfg{};
+  cfg.default_width = k_w;
+  cfg.default_height = k_h;
+  cfg.enable_vblank_thread = false;
+  cfg.start_command_processor_thread = false;
+  cfg.enable_readback_capture = true;
+  cfg.enable_async_specialization = false;
+
+  Metal4GraphicsSystem gpu(cfg);
+  REQUIRE(gpu.Initialize(&mem));
+  RegisterFile& regs = gpu.command_processor()->register_file();
+  ConfigureStandardPassState(regs, k_w, k_h);
+
+  // 1. Bink FMV 640x16 linear `k_8` chroma plane: logical width = 640 B, Xenos row_pitch = 768 B.
+  //    Populate row y with distinct luma `(16 + y * 14)`, leaving bytes [640..767] = 0 so any
+  //    unaligned `storage_width_blocks` (640) untile shifts row 1+ into the zero padding!
+  constexpr std::uint32_t k_bink_phys = 0x00880000U;
+  {
+    std::uint8_t* dst = mem.TranslatePhysical(k_bink_phys);
+    std::memset(dst, 0, 768U * 16U);
+    for (std::uint32_t y = 0U; y < 16U; ++y) {
+      const auto row_val = static_cast<std::uint8_t>(16U + y * 14U);
+      std::memset(dst + y * 768U, row_val, 640U);
+    }
+    mem.dirty_tracker().MarkRangeDirty(k_bink_phys, 0x4000U);
+
+    const auto vs_uv = BuildPosColorVsUcode(0U);
+    const auto ps_tex = BuildSampleTex2DPsUcode(1U);
+    gpu.OnShaderLoad(ShaderType::kVertex, 0x30000U, vs_uv);
+    gpu.OnShaderLoad(ShaderType::kPixel, 0x31000U, ps_tex);
+
+    constexpr std::uint32_t k_vb_phys = 0x00440000U;
+    const std::array<VertexPosColor4, 6U> quad = {{
+        {-1.0F, 1.0F, 0.5F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F},
+        {1.0F, 1.0F, 0.5F, 1.0F, 1.0F, 0.0F, 0.0F, 1.0F},
+        {-1.0F, -1.0F, 0.5F, 1.0F, 0.0F, 1.0F, 0.0F, 1.0F},
+        {1.0F, 1.0F, 0.5F, 1.0F, 1.0F, 0.0F, 0.0F, 1.0F},
+        {1.0F, -1.0F, 0.5F, 1.0F, 1.0F, 1.0F, 0.0F, 1.0F},
+        {-1.0F, -1.0F, 0.5F, 1.0F, 0.0F, 1.0F, 0.0F, 1.0F},
+    }};
+    WriteBeVertices(mem, k_vb_phys, quad);
+    ConfigureVfc(regs, 0U, k_vb_phys, static_cast<std::uint32_t>(quad.size() * 8U), Endian::k8in32);
+
+    // Swizzle .xxx1 (0 | (0<<3) | (0<<6) | (5<<9) = 0xA00) expands R8 -> (Y, Y, Y, 1).
+    const TextureFetchConstant bink_tfc =
+        MakeTexFetch2D(k_bink_phys, 640U, 16U, TextureFormat::k_8, Endian::kNone,
+                       /*tiled=*/false, 0xA00U);
+    regs.SetTextureFetchConstant(1U, bink_tfc);
+
+    DrawCallInfo draw{};
+    draw.primitive_type = PrimitiveType::kTriangleList;
+    draw.index_source = IndexSource::kAutoIndex;
+    draw.index_count = 6U;
+    gpu.OnDraw(draw);
+    (void)gpu.Swap(0U, k_w, k_h);
+
+    std::vector<std::uint8_t> rgba;
+    REQUIRE(gpu.ReadbackLastFrameRGBA8(&rgba));
+    // Row 0 -> 16, Row 8 -> 16 + 8*14 = 128, Row 15 -> 16 + 15*14 = 226 (right edge x=30 reads
+    // u ~= 610/640 inside valid [0..639], NOT the zeroed [640..767] pitch pad!).
+    const auto p_r0 = SampleRgba8(rgba, k_w, 30U, 0U);
+    const auto p_r8 = SampleRgba8(rgba, k_w, 30U, 8U);
+    const auto p_r15 = SampleRgba8(rgba, k_w, 30U, 15U);
+    CHECK(std::abs(static_cast<int>(p_r0[0]) - 16) <= 2);
+    CHECK(std::abs(static_cast<int>(p_r8[0]) - 128) <= 2);
+    CHECK(std::abs(static_cast<int>(p_r15[0]) - 226) <= 2);
+  }
+
+  // 2. Live GPU raw-XDK `vfetch_full r0, r0.x, vf0` + `vfetch_mini r1, vf0`:
+  //    vfetch_full overwrites r0 with vertex position, while vfetch_mini fetches per-vertex RGBA
+  //    color from offset 4 dwords using `vfetch_latched_vidx`!
+  {
+    // Slot 0: Exec(2, cnt=2, fetch*2) + Alloc(pos)
+    // Slot 1: Alloc(interpolators, size=1, 0xC400) + ExecEnd(4, cnt=2, alu)
+    // Slot 2: vfetch_full r0.xyzw, r0.x, vf0 (float4 @ offset 0, stride 8)
+    // Slot 3: vfetch_mini r1.xyzw, vf0 (float4 @ offset 4, garbage low stride byte 0xFF)
+    // Slot 4: export oPos = max(r0, r0)
+    // Slot 5: export o0 = max(r1, r1)
+    constexpr std::array<std::uint32_t, 6U * 3U> k_latch_vs = {
+        0x00052002U, 0x00001000U, 0xC2000000U, 0x00000001U, 0x2004C400U, 0x20000000U,
+        0x00080000U, 0x00262688U, 0x00000008U, 0x00081000U, 0x40262688U, 0x000004FFU,
+        0xC80F803EU, 0x00000000U, 0xC2000000U, 0xC80F8000U, 0x00000000U, 0xC2010100U,
+    };
+    // Pass-through PS: oC0 = r0
+    constexpr std::array<std::uint32_t, 2U * 3U> k_passthru_ps = {
+        0x00000000U, 0x1001C400U, 0x20000000U, 0xC80F8000U, 0x00000000U, 0xC2000000U,
+    };
+
+    gpu.OnShaderLoad(ShaderType::kVertex, 0x32000U, k_latch_vs);
+    gpu.OnShaderLoad(ShaderType::kPixel, 0x33000U, k_passthru_ps);
+
+    constexpr std::uint32_t k_vb_latch = 0x00450000U;
+    // Full left-half rectangle [-1, 0] x [-1, 1] = green (0, 1, 0, 1) (vertices 0..5);
+    // full right-half rectangle [0, 1] x [-1, 1] = blue (0, 0, 1, 1) (vertices 6..11).
+    // If vfetch_mini read clobbered `r[0].x` (-1.0..+1.0) instead of `vfetch_latched_vidx`
+    // (0..11), vertices 6..11 would read vertex 0/1's green color instead of blue!
+    const std::array<VertexPosColor4, 12U> split_quad = {{
+        {-1.0F, 1.0F, 0.5F, 1.0F, 0.0F, 1.0F, 0.0F, 1.0F},
+        {0.0F, 1.0F, 0.5F, 1.0F, 0.0F, 1.0F, 0.0F, 1.0F},
+        {-1.0F, -1.0F, 0.5F, 1.0F, 0.0F, 1.0F, 0.0F, 1.0F},
+        {0.0F, 1.0F, 0.5F, 1.0F, 0.0F, 1.0F, 0.0F, 1.0F},
+        {0.0F, -1.0F, 0.5F, 1.0F, 0.0F, 1.0F, 0.0F, 1.0F},
+        {-1.0F, -1.0F, 0.5F, 1.0F, 0.0F, 1.0F, 0.0F, 1.0F},
+        {0.0F, 1.0F, 0.5F, 1.0F, 0.0F, 0.0F, 1.0F, 1.0F},
+        {1.0F, 1.0F, 0.5F, 1.0F, 0.0F, 0.0F, 1.0F, 1.0F},
+        {0.0F, -1.0F, 0.5F, 1.0F, 0.0F, 0.0F, 1.0F, 1.0F},
+        {1.0F, 1.0F, 0.5F, 1.0F, 0.0F, 0.0F, 1.0F, 1.0F},
+        {1.0F, -1.0F, 0.5F, 1.0F, 0.0F, 0.0F, 1.0F, 1.0F},
+        {0.0F, -1.0F, 0.5F, 1.0F, 0.0F, 0.0F, 1.0F, 1.0F},
+    }};
+    WriteBeVertices(mem, k_vb_latch, split_quad);
+    ConfigureVfc(regs, 0U, k_vb_latch, static_cast<std::uint32_t>(split_quad.size() * 8U),
+                 Endian::k8in32);
+
+    DrawCallInfo draw{};
+    draw.primitive_type = PrimitiveType::kTriangleList;
+    draw.index_source = IndexSource::kAutoIndex;
+    draw.index_count = 12U;
+    gpu.OnDraw(draw);
+    (void)gpu.Swap(0U, k_w, k_h);
+
+    std::vector<std::uint8_t> rgba;
+    REQUIRE(gpu.ReadbackLastFrameRGBA8(&rgba));
+    const auto p_left = SampleRgba8(rgba, k_w, 8U, 8U);
+    const auto p_right = SampleRgba8(rgba, k_w, 24U, 8U);
+    CHECK(p_left[1] >= 250U);
+    CHECK(p_left[2] <= 5U);
+    CHECK(p_right[1] <= 5U);
+    CHECK(p_right[2] >= 250U);
+
+    // 3. Warm zero-alloc shader-switch & draw hot-path invariant:
+    //    Alternating warm shaders via OnShaderLoad MUST perform zero heap allocations in our C++
+    //    shader/PSO lookup fast path, and 32 warm draws execute with 0 cold shader/PSO compiles.
+    const auto vs_alt = BuildPosColorVsUcode(0U);
+    gpu.OnShaderLoad(ShaderType::kVertex, 0x30000U, vs_alt);
+    gpu.OnDraw(draw);
+    (void)gpu.Swap(0U, k_w, k_h);
+
+    const std::uint64_t cold_shaders_before = gpu.pipeline_cache()->Stats().compiled_shaders;
+    const std::uint64_t cold_psos_before =
+        gpu.pipeline_cache()->Stats().compiled_unspecialized_psos +
+        gpu.pipeline_cache()->Stats().specialized_psos;
+
+    malloc_statistics_t m_before{};
+    malloc_statistics_t m_after{};
+    @autoreleasepool {
+      malloc_zone_statistics(malloc_default_zone(), &m_before);
+      for (int i = 0; i < 64; ++i) {
+        gpu.OnShaderLoad(ShaderType::kVertex, 0x32000U, k_latch_vs);
+        gpu.OnShaderLoad(ShaderType::kVertex, 0x30000U, vs_alt);
+        gpu.OnShaderLoad(ShaderType::kPixel, 0x33000U, k_passthru_ps);
+      }
+      malloc_zone_statistics(malloc_default_zone(), &m_after);
+    }
+    CHECK(m_after.blocks_in_use <= m_before.blocks_in_use);
+
+    for (int i = 0; i < 32; ++i) {
+      gpu.OnShaderLoad(ShaderType::kVertex, 0x32000U, k_latch_vs);
+      gpu.OnDraw(draw);
+      gpu.OnShaderLoad(ShaderType::kVertex, 0x30000U, vs_alt);
+      gpu.OnDraw(draw);
+    }
+    (void)gpu.Swap(0U, k_w, k_h);
+    CHECK(gpu.pipeline_cache()->Stats().compiled_shaders == cold_shaders_before);
+    CHECK((gpu.pipeline_cache()->Stats().compiled_unspecialized_psos +
+           gpu.pipeline_cache()->Stats().specialized_psos) == cold_psos_before);
+  }
+
+  gpu.Shutdown();
+}
+
+TEST_CASE("Sprint 5 Wave 2: PWL/sRGB present [SHOT-01/02], mid-frame VRR snapshot [GPU-NEW-02], "
+          "Tier-B ROV VizQuery [GPU-NEW-06] & resolution_scale preservation [APP-NEW-04]",
+          "[gpu][metal4][sprint5][wave2]") {
+  // 1. CPU-verifiable resolution_scale clamping & SetDisplayMode preservation (runs in sandbox!).
+  RegisterResolutionScaleCVar();
+  auto& cvars = xello::base::CVarRegistry::Instance();
+  struct RestoreResScale {
+    xello::base::CVarRegistry& reg;
+    ~RestoreResScale() noexcept {
+      try {
+        (void)reg.Set<std::int64_t>("gpu.resolution_scale", 1,
+                                    xello::base::CVarSource::kRuntimeOverride);
+      } catch (...) {
+      }
+    }
+  } restore_scale{cvars};
+
+  {
+    NullGraphicsConfig null_cfg{.enable_vblank_thread = false};
+    NullGraphicsSystem null_gs(null_cfg);
+    CHECK(null_gs.GetResolutionScale() == 1U);
+    null_gs.SetResolutionScale(2U);
+    CHECK(null_gs.GetResolutionScale() == 2U);
+    null_gs.SetResolutionScale(99U);
+    CHECK(null_gs.GetResolutionScale() == 3U);
+  }
+
+  {
+    Metal4GraphicsConfig uninit_cfg{};
+    uninit_cfg.default_width = 1280U;
+    uninit_cfg.default_height = 720U;
+    uninit_cfg.enable_vblank_thread = false;
+    uninit_cfg.start_command_processor_thread = false;
+    Metal4GraphicsSystem uninit_gpu(uninit_cfg);
+    uninit_gpu.SetResolutionScale(2U);
+    CHECK(uninit_gpu.GetResolutionScale() == 2U);
+    CHECK(uninit_gpu.RenderTargetWidth() == 2560U);
+    CHECK(uninit_gpu.RenderTargetHeight() == 1440U);
+    // SetDisplayMode(1280x720) must preserve 2x internal render scale while reporting 1280x720!
+    DisplayMode dm{.width = 1280U, .height = 720U};
+    uninit_gpu.SetDisplayMode(dm);
+    CHECK(uninit_gpu.GetCurrentDisplayMode().width == 1280U);
+    CHECK(uninit_gpu.GetCurrentDisplayMode().height == 720U);
+    CHECK(uninit_gpu.GetResolutionScale() == 2U);
+    uninit_gpu.SetResolutionScale(1U);
+  }
+
+  if (!RequireLiveMetal4Device()) {
+    SKIP("Live Metal 4.1 device unavailable in sandboxed ctest.");
+  }
+
+  xello::memory::Memory mem;
+  REQUIRE(mem.Initialize());
+
+  constexpr std::uint32_t k_w = 64U;
+  constexpr std::uint32_t k_h = 64U;
+  Metal4GraphicsConfig cfg{};
+  cfg.default_width = k_w;
+  cfg.default_height = k_h;
+  cfg.enable_vblank_thread = false;
+  cfg.start_command_processor_thread = false;
+  cfg.enable_readback_capture = true;
+  cfg.enable_tier_b_rov = true;
+  Metal4GraphicsSystem gpu(cfg);
+  REQUIRE(gpu.Initialize(&mem));
+
+  // 2. Live SetResolutionScale(2U) + SetDisplayMode({64, 64}) preserves 128x128 RT dimensions!
+  gpu.SetResolutionScale(2U);
+  CHECK(gpu.RenderTargetWidth() == 128U);
+  CHECK(gpu.RenderTargetHeight() == 128U);
+  gpu.SetDisplayMode(DisplayMode{.width = k_w, .height = k_h});
+  CHECK(gpu.RenderTargetWidth() == 128U);
+  CHECK(gpu.RenderTargetHeight() == 128U);
+  gpu.SetResolutionScale(1U);
+  CHECK(gpu.RenderTargetWidth() == k_w);
+  CHECK(gpu.RenderTargetHeight() == k_h);
+
+  // 3. [SHOT-01] RE: Revelations 2 linear-SDR RGBA16Float (k_8_8_8_8 + kGamma) -> sRGB readback
+  //    & sub-LSB PWL code 2 black-floor clamp -> exact RGB(0, 0, 0)!
+  constexpr std::uint32_t k_fb_rev2 = 0x00600000U;
+  auto* rev2_ram = reinterpret_cast<std::uint32_t*>(mem.TranslatePhysical(k_fb_rev2));
+  for (std::uint32_t y = 0U; y < k_h; ++y) {
+    for (std::uint32_t x = 0U; x < k_w; ++x) {
+      // Top half: PWL dither code 2 (2, 2, 2, 255) -> must clamp to exact RGB(0, 0, 0)!
+      // Bottom half: PWL codes (32, 52, 155, 255) -> linear ~(8/255, 13/255, 92/255) -> sRGB
+      // ~(50, 62, 169) (NOT darkened linear RGB(8, 13, 92)!).
+      const std::uint32_t word =
+          (y < 32U) ? 0xFF020202U : (32U | (52U << 8U) | (155U << 16U) | (255U << 24U));
+      rev2_ram[y * k_w + x] = word;
+    }
+  }
+  mem.dirty_tracker().MarkRangeDirty(k_fb_rev2, k_w * k_h * 4U);
+  const TextureFetchConstant tfc_rev2 = MakeTexFetch2D(
+      k_fb_rev2, k_w, k_h, TextureFormat::k_8_8_8_8, Endian::kNone, /*tiled=*/false, 0x688U,
+      TextureSign::kGamma, TextureSign::kGamma, TextureSign::kGamma, TextureSign::kUnsigned);
+  SwapSurfaceInfo swap_rev2{};
+  swap_rev2.frontbuffer_ptr = k_fb_rev2;
+  swap_rev2.width = k_w;
+  swap_rev2.height = k_h;
+  swap_rev2.fetch_words = tfc_rev2.words;
+  swap_rev2.has_fetch = true;
+  (void)gpu.SwapSurface(swap_rev2);
+
+  std::vector<std::uint8_t> rgba;
+  REQUIRE(gpu.ReadbackLastFrameRGBA8(&rgba));
+  const auto p_rev2_black = SampleRgba8(rgba, k_w, 16U, 8U);
+  const auto p_rev2_logo = SampleRgba8(rgba, k_w, 16U, 48U);
+  CHECK(p_rev2_black[0] == 0U);
+  CHECK(p_rev2_black[1] == 0U);
+  CHECK(p_rev2_black[2] == 0U);
+  CHECK(p_rev2_logo[0] >= 44U);
+  CHECK(p_rev2_logo[1] >= 55U);
+  CHECK(p_rev2_logo[2] >= 160U);
+
+  // 4. [SHOT-02] Forza Motorsport 4 unlinearized PWL frontbuffer (sign=kUnsigned + pwl_gamma_ramp):
+  //    PWL code 2 letterbox hits exact RGB(0,0,0), while PWL(32,52,155) decodes PWL -> sRGB!
+  const TextureFetchConstant tfc_fm4 = MakeTexFetch2D(k_fb_rev2, k_w, k_h, TextureFormat::k_8_8_8_8,
+                                                      Endian::kNone, /*tiled=*/false, 0x688U);
+  SwapSurfaceInfo swap_fm4{};
+  swap_fm4.frontbuffer_ptr = k_fb_rev2;
+  swap_fm4.width = k_w;
+  swap_fm4.height = k_h;
+  swap_fm4.fetch_words = tfc_fm4.words;
+  swap_fm4.has_fetch = true;
+  swap_fm4.pwl_gamma_ramp = true;
+  (void)gpu.SwapSurface(swap_fm4);
+  REQUIRE(gpu.ReadbackLastFrameRGBA8(&rgba));
+  const auto p_fm4_letterbox = SampleRgba8(rgba, k_w, 16U, 8U);
+  const auto p_fm4_mid = SampleRgba8(rgba, k_w, 16U, 48U);
+  CHECK(p_fm4_letterbox[0] == 0U);
+  CHECK(p_fm4_letterbox[1] == 0U);
+  CHECK(p_fm4_letterbox[2] == 0U);
+  CHECK(p_fm4_mid[2] >= 160U);
+
+  // 5. [GPU-NEW-02] VRR DisplayLink tick succeeds via standalone command buffer + snapshot texture
+  //    EVEN WHILE context()->IsFrameActive() == true!
+  @autoreleasepool {
+    CAMetalLayer* layer = [CAMetalLayer layer];
+    layer.device = MTLCreateSystemDefaultDevice();
+    layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+    layer.drawableSize = CGSizeMake(64.0, 64.0);
+    layer.framebufferOnly = NO;
+    id<CAMetalDrawable> drawable = [layer nextDrawable];
+    REQUIRE(drawable != nil);
+
+    REQUIRE(gpu.AttachPresentationLayer((__bridge void*)layer));
+    (void)gpu.SwapSurface(swap_fm4);
+
+    // Open an active guest frame so context()->IsFrameActive() == true during the VRR tick!
+    REQUIRE(gpu.context()->BeginFrame());
+    gpu.barrier_tracker()->BeginCommandBuffer();
+    REQUIRE(gpu.context()->IsFrameActive());
+
+    const std::uint64_t pres_before = gpu.Stats().display_link.frames_presented;
+    DisplayLinkUpdate upd{};
+    upd.drawable_handle = (__bridge void*)drawable;
+    upd.drawable_texture_handle = (__bridge void*)drawable.texture;
+    upd.drawable_width = 64U;
+    upd.drawable_height = 64U;
+    upd.target_timestamp_s = CACurrentMediaTime() + 0.008;
+    upd.target_presentation_timestamp_s = upd.target_timestamp_s + 0.008;
+    gpu.display_link()->DispatchSyntheticUpdateForTesting(upd);
+    CHECK(gpu.Stats().display_link.frames_presented == pres_before + 1U);
+    CHECK(gpu.context()->IsFrameActive());
+
+    gpu.barrier_tracker()->EndCommandBuffer();
+    (void)gpu.context()->EndAndCommitFrame();
+    gpu.DetachPresentationLayer();
+  }
+
+  // 6. [GPU-NEW-06] Tier-B ROV hardware occlusion query (discard_fragment() on occluded ROV quad)
+  //    & dirty-page tracking on OnVizQuery + OnEventWriteZpd!
+  RegisterEdramModeCVar();
+  REQUIRE(cvars.Set<std::string>("gpu.edram_mode", "tier_b",
+                                 xello::base::CVarSource::kRuntimeOverride));
+  gpu.NotifyEdramFullClear();
+  RegisterFile& regs = gpu.command_processor()->register_file();
+  ConfigureStandardPassState(regs, k_w, k_h, /*color_base=*/0U, /*depth_base=*/512U);
+  RbDepthControl dc{};
+  dc.set_z_enable(true);
+  dc.set_z_write_enable(true);
+  dc.set_z_func(CompareFunction::kLess);
+  regs.Write(Register::kRbDepthControl, dc.raw);
+  // Clear ROV depth to 1.0 (0xFFFFFF00) before drawing near (0.25) & occluded far (0.75) quads!
+  ResolveInfo clr_rov{};
+  clr_rov.copy_control.set_copy_command(CopyCommand::kNull);
+  clr_rov.copy_control.set_color_clear_enable(true);
+  clr_rov.copy_control.set_depth_clear_enable(true);
+  clr_rov.depth_clear_value.set_depth_clear(0x00FFFFFFU);
+  clr_rov.surface_info = regs.rb_surface_info();
+  clr_rov.source_color_info = regs.rb_color_info(0U);
+  clr_rov.source_depth_info = regs.rb_depth_info();
+  clr_rov.window_scissor = ScissorRect{.left = 0U, .top = 0U, .right = k_w, .bottom = k_h};
+  gpu.OnResolve(clr_rov);
+
+  const auto vs = BuildPosColorVsUcode(0U);
+  const auto ps = BuildPassThroughPsUcode();
+  gpu.OnShaderLoad(ShaderType::kVertex, 0x41000U, vs);
+  gpu.OnShaderLoad(ShaderType::kPixel, 0x42000U, ps);
+
+  constexpr std::uint32_t k_vb_rov_viz = 0x00640000U;
+  const std::array<VertexPosColor4, 12U> quads = {{
+      {-0.5F, 0.5F, 0.25F, 1.0F, 0.0F, 1.0F, 0.0F, 1.0F},
+      {0.5F, 0.5F, 0.25F, 1.0F, 0.0F, 1.0F, 0.0F, 1.0F},
+      {-0.5F, -0.5F, 0.25F, 1.0F, 0.0F, 1.0F, 0.0F, 1.0F},
+      {0.5F, 0.5F, 0.25F, 1.0F, 0.0F, 1.0F, 0.0F, 1.0F},
+      {0.5F, -0.5F, 0.25F, 1.0F, 0.0F, 1.0F, 0.0F, 1.0F},
+      {-0.5F, -0.5F, 0.25F, 1.0F, 0.0F, 1.0F, 0.0F, 1.0F},
+      {-0.5F, 0.5F, 0.75F, 1.0F, 1.0F, 0.0F, 0.0F, 1.0F},
+      {0.5F, 0.5F, 0.75F, 1.0F, 1.0F, 0.0F, 0.0F, 1.0F},
+      {-0.5F, -0.5F, 0.75F, 1.0F, 1.0F, 0.0F, 0.0F, 1.0F},
+      {0.5F, 0.5F, 0.75F, 1.0F, 1.0F, 0.0F, 0.0F, 1.0F},
+      {0.5F, -0.5F, 0.75F, 1.0F, 1.0F, 0.0F, 0.0F, 1.0F},
+      {-0.5F, -0.5F, 0.75F, 1.0F, 1.0F, 0.0F, 0.0F, 1.0F},
+  }};
+  WriteBeVertices(mem, k_vb_rov_viz, quads);
+  ConfigureVfc(regs, 0U, k_vb_rov_viz, static_cast<std::uint32_t>(quads.size() * 8U),
+               Endian::k8in32);
+
+  constexpr std::uint32_t k_rov_vis_phys = 0x00650000U;
+  constexpr std::uint32_t k_rov_occ_phys = 0x00651000U;
+  constexpr std::uint32_t k_rov_zpd_phys = 0x00652000U;
+  (void)mem.dirty_tracker().ConsumeDirtyPagesInRange(k_rov_vis_phys, 0x3000U,
+                                                     [](std::uint32_t) noexcept {});
+
+  DrawCallInfo d_near{.primitive_type = PrimitiveType::kTriangleList,
+                      .index_source = IndexSource::kAutoIndex,
+                      .index_count = 6U,
+                      .base_vertex = 0};
+  gpu.OnVizQuery({.query_id = 3U, .is_end = false, .guest_addr = k_rov_vis_phys});
+  gpu.OnDraw(d_near);
+  gpu.OnVizQuery({.query_id = 3U, .is_end = true, .guest_addr = k_rov_vis_phys});
+
+  DrawCallInfo d_far = d_near;
+  d_far.base_vertex = 6;
+  gpu.OnVizQuery({.query_id = 4U, .is_end = false, .guest_addr = k_rov_occ_phys});
+  gpu.OnDraw(d_far);
+  gpu.OnVizQuery({.query_id = 4U, .is_end = true, .guest_addr = k_rov_occ_phys});
+  gpu.OnEventWriteZpd(0x04U, k_rov_zpd_phys);
+
+  std::uint32_t raw_vis = 0U;
+  std::uint32_t raw_occ = 0U;
+  std::memcpy(&raw_vis, mem.TranslatePhysical(k_rov_vis_phys), 4U);
+  std::memcpy(&raw_occ, mem.TranslatePhysical(k_rov_occ_phys), 4U);
+  CHECK((GpuEndianSwap32(raw_vis, Endian::k8in32) & ~pm4_viz_query_done_bit) >= 900U);
+  CHECK((GpuEndianSwap32(raw_occ, Endian::k8in32) & ~pm4_viz_query_done_bit) == 0U);
+  CHECK(mem.dirty_tracker().ConsumeDirtyPagesInRange(k_rov_vis_phys, 4U,
+                                                     [](std::uint32_t) noexcept {}) == 1U);
+  CHECK(mem.dirty_tracker().ConsumeDirtyPagesInRange(k_rov_occ_phys, 4U,
+                                                     [](std::uint32_t) noexcept {}) == 1U);
+  CHECK(mem.dirty_tracker().ConsumeDirtyPagesInRange(k_rov_zpd_phys, 4U,
+                                                     [](std::uint32_t) noexcept {}) == 1U);
+
+  (void)cvars.Set<std::string>("gpu.edram_mode", "auto", xello::base::CVarSource::kRuntimeOverride);
+  gpu.Shutdown();
 }
 
 }  // namespace xello::gpu::metal4

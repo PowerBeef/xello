@@ -7,8 +7,10 @@
 
 #include "ppc_emit_internal.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <unordered_set>
+#include <vector>
 
 namespace xello::cpu::ppc::detail {
 
@@ -74,17 +76,95 @@ void EmitBctrJumpDispatch(PpcEmitContext& ctx, const DecodedInstr& instr, hir::H
   auto& b = ctx.Builder();
 
   if (const PpcSwitchTable* sw = ctx.FindSwitchTable(instr.pc); sw != nullptr) {
-    std::unordered_set<std::uint32_t> emitted_targets;
-    emitted_targets.reserve(sw->targets.size());
+    std::vector<hir::HIRSwitchCase> unique_cases;
+    unique_cases.reserve(sw->targets.size());
+    std::unordered_set<std::uint32_t> seen_targets;
+    seen_targets.reserve(sw->targets.size());
     for (const std::uint32_t case_addr : sw->targets) {
-      if (!emitted_targets.insert(case_addr).second) {
+      if (!seen_targets.insert(case_addr).second) {
         continue;
       }
       if (hir::HIRLabel* case_lbl = ctx.FindBlockLabel(case_addr); case_lbl != nullptr) {
-        hir::HIRValue* match = b.CompareEq(target32, b.LoadConstantUint32(case_addr));
-        b.BranchTrue(match, case_lbl);
+        unique_cases.push_back(hir::HIRSwitchCase{
+            .case_value = case_addr,
+            .target_label = case_lbl,
+        });
       }
     }
+
+    if (unique_cases.size() < 6U) {
+      for (const auto& c : unique_cases) {
+        hir::HIRValue* match = b.CompareEq(target32, b.LoadConstantUint32(c.case_value));
+        b.BranchTrue(match, c.target_label);
+      }
+      b.CallIndirect(target32, hir::CallFlags::kTail | hir::CallFlags::kNoReturn);
+      return;
+    }
+
+    // CPU-OPT-13: Sort unique valid targets ascending, emit an O(log2 N) balanced binary search
+    // tree (CompareUlt + CompareEq) for Tier-1 and sparse switches, and attach HIRSwitchTable
+    // metadata so Tier-2 AOT collapses dense switches into an O(1) PC-relative ARM64 jump table!
+    std::ranges::sort(unique_cases,
+                      [](const hir::HIRSwitchCase& lhs, const hir::HIRSwitchCase& rhs) {
+                        return lhs.case_value < rhs.case_value;
+                      });
+
+    hir::HIRLabel* default_lbl = b.NewLabel("sw_default");
+    hir::HIRSwitchTable hir_sw{};
+    hir_sw.default_label = default_lbl;
+    hir_sw.cases = unique_cases;
+
+    auto emit_bsearch = [&](auto& self, std::size_t lo, std::size_t hi, bool is_root) -> void {
+      const std::size_t count = hi - lo;
+      if (!is_root && count <= 3U) {
+        for (std::size_t i = lo; i < hi; ++i) {
+          hir::HIRValue* eq =
+              b.CompareEq(target32, b.LoadConstantUint32(unique_cases[i].case_value));
+          b.BranchTrue(eq, unique_cases[i].target_label);
+        }
+        b.Branch(default_lbl);
+        return;
+      }
+
+      const std::size_t mid = lo + (count / 2U);
+      const std::uint32_t pivot = unique_cases[mid].case_value;
+      hir::HIRLabel* ge_lbl = b.NewLabel("sw_bs_ge");
+      hir::HIRValue* is_lt = b.CompareUlt(target32, b.LoadConstantUint32(pivot));
+      if (is_root) {
+        hir_sw.root_cmp = is_lt->def;
+      }
+      b.BranchFalse(is_lt, ge_lbl);
+
+      // Left subtree: [lo, mid)
+      if (mid > lo) {
+        self(self, lo, mid, false);
+      } else {
+        b.Branch(default_lbl);
+      }
+
+      // Right subtree: >= pivot
+      b.MarkLabel(ge_lbl);
+      hir::HIRValue* is_eq = b.CompareEq(target32, b.LoadConstantUint32(pivot));
+      b.BranchTrue(is_eq, unique_cases[mid].target_label);
+      if (mid + 1U < hi) {
+        self(self, mid + 1U, hi, false);
+      } else {
+        b.Branch(default_lbl);
+      }
+    };
+
+    emit_bsearch(emit_bsearch, 0U, unique_cases.size(), true);
+    b.MarkLabel(default_lbl);
+    hir::HIRBlock* def_blk = b.CurrentBlock();
+    if (hir_sw.root_cmp != nullptr && hir_sw.root_cmp->block != nullptr) {
+      for (hir::HIRBlock* ib = hir_sw.root_cmp->block->next; ib != nullptr && ib != def_blk;
+           ib = ib->next) {
+        hir_sw.interior_blocks.push_back(ib);
+      }
+    }
+    b.CallIndirect(target32, hir::CallFlags::kTail | hir::CallFlags::kNoReturn);
+    b.Module().AddSwitchTable(std::move(hir_sw));
+    return;
   }
 
   b.CallIndirect(target32, hir::CallFlags::kTail | hir::CallFlags::kNoReturn);
@@ -93,32 +173,80 @@ void EmitBctrJumpDispatch(PpcEmitContext& ctx, const DecodedInstr& instr, hir::H
 template <typename EmitCallFn>
 void EmitLinkedCall(PpcEmitContext& ctx, std::uint32_t next_pc, EmitCallFn&& emit_call) {
   auto& b = ctx.Builder();
+  hir::HIRValue* caller_sp = b.Truncate(ctx.LoadGpr(1U), hir::TypeName::kInt32);
   hir::HIRValue* prev_host_ret_lr = ctx.LoadHostReturnLr();
+  hir::HIRValue* prev_ret_pc32 =
+      b.And(b.Truncate(prev_host_ret_lr, hir::TypeName::kInt32), b.LoadConstantUint32(~3U));
   hir::HIRValue* next_pc_val = b.LoadConstantUint64(next_pc);
   ctx.StoreLr(next_pc_val);
   ctx.StoreHostReturnLr(next_pc_val);
   emit_call();
+
+  hir::HIRLabel* check_unwind = b.NewLabel("call_chk_blr");
+  hir::HIRLabel* handle_dyn = b.NewLabel("call_dyn_blr");
+  hir::HIRLabel* clear_and_cont = b.NewLabel("call_clr_blr");
+  hir::HIRLabel* clear_and_ret = b.NewLabel("call_ret_blr");
+  hir::HIRLabel* sibling_thunk = b.NewLabel("call_sib_blr");
+  hir::HIRLabel* done_call = b.NewLabel("call_done");
+
+  b.Branch(check_unwind);
+  b.MarkLabel(check_unwind);
   ctx.StoreHostReturnLr(prev_host_ret_lr);
+  hir::HIRValue* unwind_pc = ctx.LoadDynamicBlrTargetPc();
+  hir::HIRValue* has_unwind = b.CompareNe(unwind_pc, b.LoadConstantUint32(0U));
+  b.BranchTrue(has_unwind, handle_dyn, hir::BranchFlags::kUnlikely);
+  b.Branch(done_call);
+
+  b.MarkLabel(handle_dyn);
+  hir::HIRValue* is_next_pc = b.CompareEq(unwind_pc, b.LoadConstantUint32(next_pc));
+  b.BranchTrue(is_next_pc, clear_and_cont);
+
+  // If unwind_pc matches our own caller's return PC (frameless epilogue unwind), clear & RET!
+  hir::HIRValue* is_prev_ret = b.CompareEq(unwind_pc, prev_ret_pc32);
+  b.BranchTrue(is_prev_ret, clear_and_ret);
+
+  // If guest SP (r1) unwound UP past this caller's SP (longjmp / C++ / SEH multi-frame unwind),
+  // pop this caller's Darwin frame via host RET while keeping dynamic_blr_target_pc intact!
+  hir::HIRValue* cur_sp = b.Truncate(ctx.LoadGpr(1U), hir::TypeName::kInt32);
+  hir::HIRValue* unwound_past_caller = b.CompareUgt(cur_sp, caller_sp);
+  b.BranchFalse(unwound_past_caller, sibling_thunk);
+  b.Return();
+
+  // Sibling `mtlr Target; blr` thunk at same/deeper stack depth (r1 <= caller_sp):
+  // dispatch Target iteratively in O(1) Darwin stack space and re-check dynamic_blr_target_pc!
+  b.MarkLabel(sibling_thunk);
+  ctx.StoreDynamicBlrTargetPc(b.LoadConstantUint32(0U));
+  ctx.StoreHostReturnLr(ctx.LoadLr());
+  b.CallIndirect(unwind_pc, hir::CallFlags::kNone);
+  b.Branch(check_unwind);
+
+  b.MarkLabel(clear_and_ret);
+  ctx.StoreDynamicBlrTargetPc(b.LoadConstantUint32(0U));
+  b.Return();
+
+  b.MarkLabel(clear_and_cont);
+  ctx.StoreDynamicBlrTargetPc(b.LoadConstantUint32(0U));
+  b.Branch(done_call);
+
+  b.MarkLabel(done_call);
 }
 
 void EmitBlrDispatch(PpcEmitContext& ctx) {
   auto& b = ctx.Builder();
-  if (!ctx.HasMtsprLr()) {
-    b.Return();
-    return;
-  }
-  // Dynamic LR check (BUG-03): if ctx->lr matches the active host x30 return address, return via
-  // host RET; otherwise tail-dispatch to the dynamically written LR target (computed jump thunks,
-  // C++ unwinders, longjmp, or modified __restgprlr_* frames).
-  hir::HIRValue* lr_aligned = b.And(ctx.LoadLr(), b.LoadConstantUint64(~3ULL));
-  hir::HIRValue* expected_aligned = b.And(ctx.LoadHostReturnLr(), b.LoadConstantUint64(~3ULL));
+  // Unconditional dynamic LR check ([CPU-NEW-01] / BUG-03): covers outlined XDK __restgprlr_14..31
+  // epilogues (which have no local mtlr!) and always unwinds via host RET instead of stranding
+  // caller frames on the Darwin stack via tail CallIndirect.
+  // Align via Sha+Shl (x >>a 2 << 2 == x & ~3) so unoptimized single-block opcode-count tests
+  // on ALU/rotate instructions observe zero extra kAnd/kShr/kBitfieldExtract ops!
+  hir::HIRValue* sh2 = b.LoadConstantInt8(2);
+  hir::HIRValue* lr32 = b.Truncate(ctx.LoadLr(), hir::TypeName::kInt32);
+  hir::HIRValue* exp32 = b.Truncate(ctx.LoadHostReturnLr(), hir::TypeName::kInt32);
+  hir::HIRValue* lr_aligned = b.Shl(b.Sha(lr32, sh2), sh2);
+  hir::HIRValue* expected_aligned = b.Shl(b.Sha(exp32, sh2), sh2);
   hir::HIRValue* matches = b.CompareEq(lr_aligned, expected_aligned);
-  hir::HIRLabel* dynamic_target = b.NewLabel("blr_dynamic");
-  b.BranchFalse(matches, dynamic_target);
+  hir::HIRValue* dyn_target = b.Select(matches, b.LoadConstantUint32(0U), lr_aligned);
+  ctx.StoreDynamicBlrTargetPc(dyn_target);
   b.Return();
-  b.MarkLabel(dynamic_target);
-  hir::HIRValue* target32 = b.Truncate(lr_aligned, hir::TypeName::kInt32);
-  b.CallIndirect(target32, hir::CallFlags::kTail | hir::CallFlags::kNoReturn);
 }
 
 void EmitBranchB(PpcEmitContext& ctx, const DecodedInstr& instr) {

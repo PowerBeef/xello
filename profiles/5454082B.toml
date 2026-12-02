@@ -19,12 +19,12 @@ uses_7e3_hdr = true
 [cvars.gpu]
 edram_mode = "auto"
 readback_mode = "fast"
+clear_memory_page_state = false
 upscaler = "spatial"
 
 [cvars.memory]
 protect_zero = true
 scribble_heap = false
-clear_memory_page_state = false
 
 [cvars.apu]
 force_stereo = false

@@ -59,6 +59,11 @@ TEST_CASE("AuhalAudioSystem full lifecycle, guest frame submit, CVars, and laten
 
   // 1. Headless deterministic lifecycle test (exercises full pipeline + latency KPI).
   {
+    xello::apu::ApuCVars pre_cvars = xello::apu::RegisterApuCVars();
+    pre_cvars.max_queued_frames.ResetToDefault();
+    pre_cvars.force_stereo.ResetToDefault();
+    pre_cvars.mute.ResetToDefault();
+
     AuhalAudioConfig cfg{};
     cfg.headless_mode = true;
     cfg.enable_pump_thread = false;
@@ -100,8 +105,7 @@ TEST_CASE("AuhalAudioSystem full lifecycle, guest frame submit, CVars, and laten
     CHECK(apu.frames_submitted() == 1U);
     CHECK(apu.ring_buffer().QueuedFrames() == 1U);
 
-    REQUIRE(WaitUntil([&]() { return apu.xma_decoder()->IsWorkIntervalActive(); },
-                      std::chrono::milliseconds(500)));
+    CHECK_FALSE(apu.xma_decoder()->IsWorkIntervalActive());
 
     const auto telem = apu.CaptureTelemetry();
     INFO("Measured steady-state latency_ms=" << telem.latency_ms);
@@ -109,11 +113,12 @@ TEST_CASE("AuhalAudioSystem full lifecycle, guest frame submit, CVars, and laten
     CHECK(telem.hardware_buffer_frames == 128U);
     CHECK(telem.queued_frames == 1U);
     CHECK(telem.frames_submitted == 1U);
-    CHECK(telem.work_interval_active);
+    CHECK_FALSE(telem.work_interval_active);
     CHECK(telem.headless_fallback);
     CHECK(telem.xma_muted_contexts == 0U);
 
     // Drain via RenderForTest and verify non-zero audio signal came out of guest RAM!
+    REQUIRE(apu.driver().output_channels() == 2U);
     std::array<float, 256U * 2U> rendered{};
     apu.driver().RenderForTest(rendered.data(), 256U);
     float peak = 0.0F;
@@ -152,9 +157,9 @@ TEST_CASE("AuhalAudioSystem full lifecycle, guest frame submit, CVars, and laten
     CHECK(apu.ring_buffer().max_queued_frames() == 6U);
 
     // Reset CVars back to default so subsequent tests stay clean.
-    reg.Set<std::uint64_t>("apu.max_queued_frames", 4ULL);
-    reg.Set<bool>("apu.force_stereo", false);
-    reg.Set<bool>("apu.mute", false);
+    pre_cvars.max_queued_frames.ResetToDefault();
+    pre_cvars.force_stereo.ResetToDefault();
+    pre_cvars.mute.ResetToDefault();
 
     // Fill all 8 XAudioBridge slots + verify 9th rejected + invalid/null/silent SubmitFrame.
     CHECK_FALSE(apu.RegisterClient({}, 0U, nullptr));
@@ -243,8 +248,12 @@ TEST_CASE("AuhalAudioSystem full lifecycle, guest frame submit, CVars, and laten
         },
         0U, &client_idx));
 
-    REQUIRE(WaitUntil([&]() { return pump_count.load(std::memory_order_acquire) >= 4U; },
-                      std::chrono::milliseconds(500)));
+    REQUIRE(WaitUntil(
+        [&]() {
+          return pump_count.load(std::memory_order_acquire) >= 4U &&
+                 hw_apu.frames_submitted() >= 4U;
+        },
+        std::chrono::milliseconds(500)));
     CHECK(hw_apu.xaudio_bridge().IsPumpThreadRunning());
     CHECK(hw_apu.frames_submitted() >= 4U);
 

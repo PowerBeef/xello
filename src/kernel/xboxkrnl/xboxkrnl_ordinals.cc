@@ -812,22 +812,11 @@ std::uint32_t EnsureModuleLdrEntry(KernelState& ks, XexModule* mod) {
   ldr.size_of_nt_image = (mod->mapped_size() != 0U) ? mod->mapped_size() : mod->image_size();
   ldr.load_count = 1U;
   const std::string key = ExportResolver::NormalizeLibraryName(mod->name());
-  std::uint16_t tls_idx = 0U;
-  if (mod != ks.executable_module()) {
-    const bool has_tls =
-        mod->headers().tls_info.has_value() &&
-        (mod->headers().tls_info->data_size > 0U || mod->headers().tls_info->slot_count > 0U);
-    if (has_tls) {
-      if (const auto it = state->module_tls_indices.find(key);
-          it != state->module_tls_indices.end()) {
-        tls_idx = it->second;
-      } else {
-        tls_idx = state->next_dll_tls_index++;
-        state->module_tls_indices[key] = tls_idx;
-      }
-    } else {
-      tls_idx = 0xFFFFU;
-    }
+  std::uint16_t tls_idx = ks.GetOrAssignModuleTlsIndex(mod);
+  if (mod != ks.executable_module() && tls_idx != 0xFFFFU) {
+    state->module_tls_indices[key] = tls_idx;
+    state->next_dll_tls_index = std::max<std::uint16_t>(state->next_dll_tls_index,
+                                                        static_cast<std::uint16_t>(tls_idx + 1U));
   }
   ldr.tls_index = tls_idx;
   ldr.checksum = mod->headers().checksum;
@@ -838,6 +827,9 @@ std::uint32_t EnsureModuleLdrEntry(KernelState& ks, XexModule* mod) {
   mod->set_ldr_entry_guest_addr(ldr_va);
   state->module_name_to_handle[key] = ldr_va;
   state->module_handle_to_name[ldr_va] = mod->name();
+  if (tls_idx != 0xFFFFU) {
+    ks.SyncModuleTlsAcrossThreads(mod);
+  }
   return ldr_va;
 }
 
@@ -870,6 +862,7 @@ void RefreshKeTimeStampBundle(KernelState& ks) noexcept {
 }
 
 void ShutdownXboxkrnlExports(KernelState& ks) {
+  ks.ShutdownAsyncIoWorker();
   std::shared_ptr<XboxkrnlState> prev;
   {
     StateRegistry& reg = GlobalStateRegistry();

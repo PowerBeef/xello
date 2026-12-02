@@ -4348,13 +4348,15 @@ TEST_CASE(
     REQUIRE(ev_obj);
     CHECK_FALSE(ev_obj->IsSignaled());
 
-    // Async read with low-bit tagged event handle (ev_handle | 1U) must return STATUS_PENDING,
-    // populate IO_STATUS_BLOCK, copy payload bytes, and signal the underlying event.
+    // Async read with low-bit tagged event handle (ev_handle | 1U) must return STATUS_PENDING
+    // immediately (`[KRN-NEW-03]`), then asynchronously populate IO_STATUS_BLOCK, copy payload
+    // bytes, and signal the underlying event on the kernel I/O worker.
     fx.mem.Write<std::uint64_t>(off_va, 0ULL);
     fx.mem.ZeroGuest(read_buf_va, 32U);
     ctx = fx.MakeCtx({async_fh, ev_handle | 1U, 0U, 0U, iosb_va, read_buf_va, 25U, off_va});
     NtReadFile(fx.ks, ctx);
     CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_pending);
+    CHECK(ev_obj->Wait(2'000'000'000ULL, /*alertable=*/false) == x_status_wait_0);
     CHECK(fx.mem.Read<std::uint32_t>(iosb_va + 0U) == x_status_success);
     CHECK(fx.mem.Read<std::uint32_t>(iosb_va + 4U) == 25U);
     CHECK(ev_obj->IsSignaled());
@@ -4366,11 +4368,13 @@ TEST_CASE(
     NtReadFile(fx.ks, ctx);
     CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_end_of_file);
 
-    // Async write must also return STATUS_PENDING on success.
+    // Async write must also return STATUS_PENDING on success and signal ev_obj on completion.
+    (void)ev_obj->Reset();
     fx.mem.Write<std::uint64_t>(off_va, 0ULL);
     ctx = fx.MakeCtx({async_fh, ev_handle, 0U, 0U, iosb_va, read_buf_va, 5U, off_va});
     NtWriteFile(fx.ks, ctx);
     CHECK(static_cast<std::uint32_t>(ctx.r[3]) == x_status_pending);
+    CHECK(ev_obj->Wait(2'000'000'000ULL, /*alertable=*/false) == x_status_wait_0);
 
     ctx = fx.MakeCtx({async_fh});
     NtClose(fx.ks, ctx);

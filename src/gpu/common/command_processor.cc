@@ -83,12 +83,132 @@ bool ResolveWriteBackAddress(const xello::memory::Memory& memory, std::uint32_t 
   return false;
 }
 
+[[nodiscard]] constexpr bool IsExecControlFlowOpcode(std::uint32_t opc) noexcept {
+  return (opc >= 1U && opc <= 6U) || opc == 13U || opc == 14U;
+}
+
+[[nodiscard]] constexpr bool IsEndControlFlowOpcode(std::uint32_t opc) noexcept {
+  return opc == 2U || opc == 4U || opc == 6U || opc == 14U;
+}
+
+// Lightweight R500 CF header check (zero dependency on gpu-ucode) to distinguish a self-contained
+// relocated shader chunk loaded at start_dwords > 0 from an appended multi-packet split IM chunk.
+[[nodiscard]] bool IsSelfContainedXenosShaderChunk(std::span<const std::uint32_t> dwords) noexcept {
+  if (dwords.size() < 6U || (dwords.size() % 3U) != 0U) {
+    return false;
+  }
+  const auto total_slots = static_cast<std::uint32_t>(dwords.size() / 3U);
+  std::uint32_t min_clause_slot = total_slots;
+  bool found_exec = false;
+  bool found_end = false;
+  for (std::uint32_t slot = 0U; slot < min_clause_slot; ++slot) {
+    const std::uint32_t d0 = dwords[slot * 3U];
+    const std::uint32_t d1 = dwords[slot * 3U + 1U];
+    const std::uint32_t d2 = dwords[slot * 3U + 2U];
+    const std::array<std::pair<std::uint32_t, std::uint32_t>, 2U> pair = {{
+        {d0, d1 & 0xFFFFU},
+        {(d1 >> 16U) | (d2 << 16U), d2 >> 16U},
+    }};
+    for (const auto& [w0, w1] : pair) {
+      const std::uint32_t opc = (w1 >> 12U) & 0xFU;
+      if (!IsExecControlFlowOpcode(opc)) {
+        continue;
+      }
+      const std::uint32_t addr = w0 & 0xFFFU;
+      const std::uint32_t count = (w0 >> 12U) & 0x7U;
+      if (count > 6U || (count > 0U && (addr == 0U || addr + count > total_slots))) {
+        return false;
+      }
+      if (addr > 0U) {
+        min_clause_slot = std::min(min_clause_slot, addr);
+      }
+      found_exec = true;
+      if (IsEndControlFlowOpcode(opc)) {
+        found_end = true;
+      }
+    }
+  }
+  return found_exec && found_end;
+}
+
+// Resolves PM4_SET_CONSTANT / PM4_SET_CONSTANT2 / PM4_LOAD_ALU_CONSTANT target register base &
+// bank ceiling across both bank-relative indices and full 0x4xxx / 0x2xxx register indices.
+[[nodiscard]] constexpr bool ResolveConstantPacketRange(std::uint32_t offset_type,
+                                                        bool allow_untyped_4xxx,
+                                                        std::uint32_t* out_base_reg,
+                                                        std::uint32_t* out_limit_reg) noexcept {
+  const std::uint32_t type_raw = (offset_type >> 16U) & 0xFFU;
+  const std::uint32_t low16 = offset_type & 0xFFFFU;
+  const std::uint32_t sub12 = offset_type & 0xFFFU;
+
+  switch (static_cast<Pm4SetConstantType>(type_raw)) {
+    case Pm4SetConstantType::kAlu: {
+      if (allow_untyped_4xxx) {
+        if (sub12 < alu_const_dword_count) {
+          *out_base_reg = alu_const_base + sub12;
+          *out_limit_reg = alu_const_base + alu_const_dword_count;
+          return true;
+        }
+        if (sub12 >= 0x800U && sub12 < (0x800U + fetch_const_dword_count)) {
+          *out_base_reg = fetch_const_base + (sub12 - 0x800U);
+          *out_limit_reg = fetch_const_base + fetch_const_dword_count;
+          return true;
+        }
+        if (sub12 >= 0x900U && sub12 < (0x900U + bool_const_word_count + loop_const_count)) {
+          *out_base_reg = bool_const_base + (sub12 - 0x900U);
+          *out_limit_reg = loop_const_base + loop_const_count;
+          return true;
+        }
+        return false;
+      }
+      *out_base_reg = alu_const_base + (offset_type & 0x7FFU);
+      *out_limit_reg = alu_const_base + alu_const_dword_count;
+      return true;
+    }
+    case Pm4SetConstantType::kFetch: {
+      const std::uint32_t sub = (sub12 >= 0x800U) ? (sub12 - 0x800U) : (offset_type & 0xFFU);
+      if (sub >= fetch_const_dword_count) {
+        return false;
+      }
+      *out_base_reg = fetch_const_base + sub;
+      *out_limit_reg = fetch_const_base + fetch_const_dword_count;
+      return true;
+    }
+    case Pm4SetConstantType::kBool: {
+      const std::uint32_t sub = (sub12 >= 0x900U) ? (sub12 - 0x900U) : (offset_type & 0x7U);
+      if (sub >= (bool_const_word_count + loop_const_count)) {
+        return false;
+      }
+      *out_base_reg = bool_const_base + sub;
+      *out_limit_reg = loop_const_base + loop_const_count;
+      return true;
+    }
+    case Pm4SetConstantType::kLoop: {
+      // Note: loop_const_base (0x4908) is NOT 32-aligned (0x4908 & 0x1F == 8), so full 0x4908+i
+      // or 0x908+i indices must subtract 0x908 before applying the 32-entry mask!
+      const std::uint32_t sub = (sub12 >= 0x908U) ? (sub12 - 0x908U) : (offset_type & 0x1FU);
+      if (sub >= loop_const_count) {
+        return false;
+      }
+      *out_base_reg = loop_const_base + sub;
+      *out_limit_reg = loop_const_base + loop_const_count;
+      return true;
+    }
+    case Pm4SetConstantType::kRegister: {
+      *out_base_reg = (low16 >= 0x2000U && low16 < 0x3000U) ? low16 : (0x2000U + sub12);
+      *out_limit_reg = static_cast<std::uint32_t>(register_file_size);
+      return true;
+    }
+  }
+  return false;
+}
+
 }  // namespace
 
 CommandProcessor::CommandProcessor(xello::memory::Memory* memory, ICommandBackend* backend)
     : memory_(memory), backend_(backend) {
   packet_scratch_.reserve(256U);
-  shader_scratch_.reserve(512U);
+  shader_scratch_.reserve(max_instruction_memory_dwords);
   bin_draw_scratch_.reserve(256U);
   ib_scratch_[0].reserve(default_ib_depth0_reserve_words);
   for (std::uint32_t depth = 1U; depth < max_indirect_buffer_depth; ++depth) {
@@ -175,6 +295,8 @@ bool CommandProcessor::InitializeRingBuffer(std::uint32_t rb_base, std::uint32_t
     active_viz_query_id_ = 0U;
     viz_query_active_ = false;
     event_write_shd_counter_ = 0U;
+    im_loaded_end_.fill(0U);
+    im_has_base_chunk_.fill(false);
     register_file_.Write(Register::kCpRbBase, phys_base);
     register_file_.Write(Register::kCpRbCntl, rb_log2_size);
     register_file_.Write(Register::kCpRbRptr, 0U);
@@ -256,11 +378,13 @@ bool CommandProcessor::IsWorkerRunning() const noexcept {
 }
 
 bool CommandProcessor::WaitUntilIdle(std::uint64_t timeout_ms) {
+  const bool on_worker =
+      (std::this_thread::get_id() == worker_tid_.load(std::memory_order_acquire));
   std::unique_lock lock(ring_mutex_);
-  return idle_cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms), [this]() {
+  return idle_cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms), [this, on_worker]() {
     return stop_requested_.load(std::memory_order_acquire) ||
-           (read_pointer_.load(std::memory_order_acquire) ==
-            write_pointer_.load(std::memory_order_acquire));
+           ((on_worker || !worker_busy_) && (read_pointer_.load(std::memory_order_acquire) ==
+                                             write_pointer_.load(std::memory_order_acquire)));
   });
 }
 
@@ -354,6 +478,8 @@ void CommandProcessor::Reset() noexcept {
     active_viz_query_id_ = 0U;
     viz_query_active_ = false;
     event_write_shd_counter_ = 0U;
+    im_loaded_end_.fill(0U);
+    im_has_base_chunk_.fill(false);
     register_file_.Reset();
   }
   ResetStats();
@@ -361,6 +487,7 @@ void CommandProcessor::Reset() noexcept {
 }
 
 void CommandProcessor::WorkerThreadMain() {
+  worker_tid_.store(std::this_thread::get_id(), std::memory_order_release);
   for (;;) {
     {
       std::unique_lock lock(ring_mutex_);
@@ -371,13 +498,21 @@ void CommandProcessor::WorkerThreadMain() {
         return rb_initialized_ && (read_pointer_.load(std::memory_order_acquire) !=
                                    write_pointer_.load(std::memory_order_acquire));
       });
-    }
-
-    if (stop_requested_.load(std::memory_order_acquire)) {
-      return;
+      if (stop_requested_.load(std::memory_order_acquire)) {
+        worker_busy_ = false;
+        idle_cv_.notify_all();
+        worker_tid_.store(std::thread::id{}, std::memory_order_release);
+        return;
+      }
+      worker_busy_ = true;
     }
 
     const std::size_t executed = ProcessRingBufferOnce();
+    {
+      std::scoped_lock lock(ring_mutex_);
+      worker_busy_ = false;
+    }
+    idle_cv_.notify_all();
     if (executed == 0U && !stop_requested_.load(std::memory_order_acquire)) {
       // Partial packet waiting for guest to finish advancing wptr: avoid tight spin.
       std::unique_lock lock(ring_mutex_);
@@ -1157,42 +1292,54 @@ void CommandProcessor::ExecuteSetConstant(std::span<const std::uint32_t> payload
     return;
   }
   const std::uint32_t offset_type = payload[0];
-  const std::uint32_t offset = offset_type & 0x7FFU;
-  const auto target = static_cast<Pm4SetConstantType>((offset_type >> 16U) & 0xFFU);
-
   std::uint32_t base_reg = 0U;
-  switch (target) {
-    case Pm4SetConstantType::kAlu:
-      base_reg = alu_const_base + offset;
-      break;
-    case Pm4SetConstantType::kFetch:
-      base_reg = fetch_const_base + offset;
-      break;
-    case Pm4SetConstantType::kBool:
-      base_reg = bool_const_base + offset;
-      break;
-    case Pm4SetConstantType::kLoop:
-      base_reg = loop_const_base + offset;
-      break;
-    case Pm4SetConstantType::kRegister:
-      base_reg = 0x2000U + offset;
-      break;
-    default:
-      XELLO_LOG_WARN(xello::base::LogCategory::kGpu,
-                     "CommandProcessor: unknown PM4_SET_CONSTANT type {}",
-                     static_cast<std::uint32_t>(target));
-      return;
+  std::uint32_t limit_reg = 0U;
+  if (!ResolveConstantPacketRange(offset_type, /*allow_untyped_4xxx=*/false, &base_reg,
+                                  &limit_reg)) {
+    XELLO_LOG_WARN(xello::base::LogCategory::kGpu,
+                   "CommandProcessor: invalid PM4_SET_CONSTANT offset_type 0x{:08X}", offset_type);
+    return;
   }
-
-  register_file_.WriteRange(base_reg, payload.subspan(1U), false);
+  if (base_reg >= limit_reg) {
+    return;
+  }
+  const auto max_count = static_cast<std::size_t>(limit_reg - base_reg);
+  const auto values = payload.subspan(1U, std::min(payload.size() - 1U, max_count));
+  const bool is_register_bank = (static_cast<Pm4SetConstantType>((offset_type >> 16U) & 0xFFU) ==
+                                 Pm4SetConstantType::kRegister);
+  if (is_register_bank) {
+    const ScopedCpPm4RegWrite guard;
+    register_file_.WriteRange(base_reg, values, false);
+    for (std::size_t i = 0U; i < values.size(); ++i) {
+      MaybeWriteBackScratchRegister(base_reg + static_cast<std::uint32_t>(i), values[i],
+                                    /*notify_backend=*/true);
+    }
+  } else {
+    register_file_.WriteRange(base_reg, values, false);
+  }
 }
 
 void CommandProcessor::ExecuteSetConstant2(std::span<const std::uint32_t> payload) {
   if (payload.size() < 2U) {
     return;
   }
-  const std::uint32_t base_reg = payload[0] & 0xFFFFU;
-  const auto values = payload.subspan(1U);
+  const std::uint32_t offset_type = payload[0];
+  std::uint32_t base_reg = offset_type & 0xFFFFU;
+  auto limit_reg = static_cast<std::uint32_t>(register_file_size);
+  if (((offset_type >> 16U) & 0xFFU) != 0U) {
+    if (!ResolveConstantPacketRange(offset_type, /*allow_untyped_4xxx=*/false, &base_reg,
+                                    &limit_reg)) {
+      XELLO_LOG_WARN(xello::base::LogCategory::kGpu,
+                     "CommandProcessor: invalid PM4_SET_CONSTANT2 offset_type 0x{:08X}",
+                     offset_type);
+      return;
+    }
+  }
+  if (base_reg >= limit_reg) {
+    return;
+  }
+  const auto max_count = static_cast<std::size_t>(limit_reg - base_reg);
+  const auto values = payload.subspan(1U, std::min(payload.size() - 1U, max_count));
   {
     const ScopedCpPm4RegWrite guard;
     register_file_.WriteRange(base_reg, values, false);
@@ -1215,19 +1362,32 @@ void CommandProcessor::ExecuteLoadAluConstant(std::span<const std::uint32_t> pay
     return;
   }
   const Endian endian = ResolveConditionEndian(payload[0]);
-  const std::uint32_t offset = payload[1] & 0x7FFU;
+  std::uint32_t base_reg = 0U;
+  std::uint32_t limit_reg = 0U;
+  if (!ResolveConstantPacketRange(payload[1], /*allow_untyped_4xxx=*/true, &base_reg, &limit_reg)) {
+    return;
+  }
   const std::uint32_t count = payload[2] & 0xFFFU;
-  const std::uint32_t base_reg = alu_const_base + offset;
+  const bool is_register_bank = (base_reg < alu_const_base);
 
   for (std::uint32_t i = 0U; i < count; ++i) {
-    if (base_reg + i >= alu_const_base + alu_const_dword_count) {
+    const std::uint32_t reg_idx = base_reg + i;
+    if (reg_idx >= limit_reg) {
       break;
     }
     std::uint32_t word = 0U;
     if (!ReadPhysicalWord(phys_addr + (i * 4U), endian, &word)) {
       break;
     }
-    register_file_.Write(base_reg + i, word);
+    if (is_register_bank) {
+      {
+        const ScopedCpPm4RegWrite guard;
+        register_file_.Write(reg_idx, word);
+      }
+      MaybeWriteBackScratchRegister(reg_idx, word, /*notify_backend=*/true);
+    } else {
+      register_file_.Write(reg_idx, word);
+    }
   }
 }
 
@@ -1236,16 +1396,17 @@ void CommandProcessor::ExecuteRegRmw(std::span<const std::uint32_t> payload) {
     return;
   }
   const std::uint32_t rmw_info = payload[0];
-  const std::uint32_t reg_index = rmw_info & 0xFFFFU;
+  const std::uint32_t reg_index = rmw_info & 0x7FFFU;
+  const std::uint32_t rol_val = (rmw_info >> 24U) & 0x1FU;
   const bool add_enable = ((rmw_info >> 29U) & 0x1U) != 0U;
   const bool or_is_reg = ((rmw_info >> 30U) & 0x1U) != 0U;
   const bool and_is_reg = ((rmw_info >> 31U) & 0x1U) != 0U;
 
   const std::uint32_t old_val = register_file_.Read(reg_index);
-  const std::uint32_t and_val = and_is_reg ? register_file_.Read(payload[1] & 0xFFFFU) : payload[1];
-  const std::uint32_t or_val = or_is_reg ? register_file_.Read(payload[2] & 0xFFFFU) : payload[2];
+  const std::uint32_t and_val = and_is_reg ? register_file_.Read(payload[1] & 0x7FFFU) : payload[1];
+  const std::uint32_t or_val = or_is_reg ? register_file_.Read(payload[2] & 0x7FFFU) : payload[2];
 
-  std::uint32_t new_val = old_val & and_val;
+  std::uint32_t new_val = std::rotl(old_val & and_val, static_cast<int>(rol_val));
   if (add_enable) {
     new_val += or_val;
   } else {
@@ -1286,7 +1447,8 @@ void CommandProcessor::ExecuteCondWrite(std::span<const std::uint32_t> payload) 
 
   const std::uint32_t reference = payload[2];
   const std::uint32_t mask = payload[3];
-  if (!Pm4EvaluateCompare(func, polled_val & mask, reference)) {
+  const std::uint32_t masked_reference = reference & mask;
+  if (!Pm4EvaluateCompare(func, polled_val & mask, masked_reference)) {
     return;
   }
 
@@ -1319,6 +1481,7 @@ void CommandProcessor::ExecuteWaitRegMem(std::span<const std::uint32_t> payload)
   const bool poll_memory = ((wait_info >> 4U) & 0x1U) != 0U;
   const std::uint32_t reference = payload[2];
   const std::uint32_t mask = payload[3];
+  const std::uint32_t masked_reference = reference & mask;
 
   std::uint32_t poll_phys_addr = 0U;
   Endian poll_endian = Endian::k8in32;
@@ -1343,7 +1506,7 @@ void CommandProcessor::ExecuteWaitRegMem(std::span<const std::uint32_t> payload)
     } else {
       initial_value = register_file_.Read(poll_reg);
     }
-    if (Pm4EvaluateCompare(func, initial_value & mask, reference)) {
+    if (Pm4EvaluateCompare(func, initial_value & mask, masked_reference)) {
       return;
     }
     // Flush pending GPU work for both WAIT_MEM and WAIT_REG before entering the poll loop
@@ -1370,7 +1533,7 @@ void CommandProcessor::ExecuteWaitRegMem(std::span<const std::uint32_t> payload)
     }
     last_value = value;
 
-    if (Pm4EvaluateCompare(func, value & mask, reference)) {
+    if (Pm4EvaluateCompare(func, value & mask, masked_reference)) {
       return;
     }
 
@@ -1566,13 +1729,74 @@ void CommandProcessor::ExecuteEventWriteZpd(std::span<const std::uint32_t> paylo
   }
 }
 
+void CommandProcessor::CommitInstructionMemoryLoad(ShaderType shader_type, std::uint32_t guest_addr,
+                                                   std::uint32_t start_dwords,
+                                                   std::span<const std::uint32_t> loaded_words) {
+  if (loaded_words.empty()) {
+    return;
+  }
+
+  const std::size_t stage_idx = (shader_type == ShaderType::kPixel) ? 1U : 0U;
+  std::span<const std::uint32_t> delivery_span = loaded_words;
+
+  if (start_dwords < max_instruction_memory_dwords) {
+    const std::size_t max_copy =
+        std::min<std::size_t>(loaded_words.size(), max_instruction_memory_dwords - start_dwords);
+    std::memcpy(im_store_[stage_idx].data() + start_dwords, loaded_words.data(),
+                max_copy * sizeof(std::uint32_t));
+    const auto chunk_end = static_cast<std::uint32_t>(start_dwords + max_copy);
+
+    if (start_dwords == 0U) {
+      im_has_base_chunk_[stage_idx] = true;
+      im_loaded_end_[stage_idx] = chunk_end;
+      if (loaded_words.size() <= max_instruction_memory_dwords) {
+        delivery_span = std::span<const std::uint32_t>(im_store_[stage_idx].data(), max_copy);
+      }
+    } else {
+      const std::uint32_t combined_end = std::max(im_loaded_end_[stage_idx], chunk_end);
+      im_loaded_end_[stage_idx] = combined_end;
+      const auto chunk_span =
+          std::span<const std::uint32_t>(im_store_[stage_idx].data() + start_dwords, max_copy);
+      const auto combined_span =
+          std::span<const std::uint32_t>(im_store_[stage_idx].data(), combined_end);
+
+      // If this non-zero start_dwords chunk is not a self-contained relocated shader on its own,
+      // and an earlier start_dwords == 0 chunk provided the CF header, deliver the assembled IM!
+      if (!IsSelfContainedXenosShaderChunk(chunk_span) && im_has_base_chunk_[stage_idx] &&
+          IsSelfContainedXenosShaderChunk(combined_span)) {
+        delivery_span = combined_span;
+      } else if (loaded_words.size() <= max_copy) {
+        delivery_span = chunk_span;
+      }
+    }
+  }
+
+  {
+    std::scoped_lock lock(stats_mutex_);
+    ++stats_.shaders_loaded;
+  }
+  if (ICommandBackend* backend = backend_.load(std::memory_order_acquire); backend != nullptr) {
+    backend->OnShaderLoad(shader_type, guest_addr, delivery_span);
+  }
+}
+
 void CommandProcessor::ExecuteImLoad(std::span<const std::uint32_t> payload) {
   if (payload.size() < 2U) {
     return;
   }
-  const auto shader_type = static_cast<ShaderType>(payload[0] & 0x3U);
+  const std::uint32_t raw_type = payload[0] & 0x3U;
+  if (raw_type > 1U) {
+    XELLO_LOG_WARN(xello::base::LogCategory::kGpu,
+                   "CommandProcessor: PM4_IM_LOAD invalid shader_type {}", raw_type);
+    return;
+  }
+  const auto shader_type = static_cast<ShaderType>(raw_type);
   const std::uint32_t guest_addr = payload[0] & ~0x3U;
+  const std::uint32_t start_dwords = (payload[1] >> 16U) & 0xFFFFU;
   const std::uint32_t size_dwords = payload[1] & 0xFFFFU;
+  if (size_dwords == 0U) {
+    return;
+  }
 
   std::uint32_t phys_addr = 0U;
   if (!NormalizePhysicalAddress(guest_addr, &phys_addr)) {
@@ -1594,33 +1818,31 @@ void CommandProcessor::ExecuteImLoad(std::span<const std::uint32_t> payload) {
     (void)ReadPhysicalWord(phys_addr + (i * 4U), Endian::k8in32, &shader_scratch_[i]);
   }
 
-  {
-    std::scoped_lock lock(stats_mutex_);
-    ++stats_.shaders_loaded;
-  }
-  if (ICommandBackend* backend = backend_.load(std::memory_order_acquire); backend != nullptr) {
-    backend->OnShaderLoad(shader_type, guest_addr,
-                          std::span<const std::uint32_t>(shader_scratch_.data(), size_dwords));
-  }
+  CommitInstructionMemoryLoad(shader_type, guest_addr, start_dwords,
+                              std::span<const std::uint32_t>(shader_scratch_.data(), size_dwords));
 }
 
 void CommandProcessor::ExecuteImLoadImmediate(std::span<const std::uint32_t> payload) {
   if (payload.size() < 2U) {
     return;
   }
-  const auto shader_type = static_cast<ShaderType>(payload[0] & 0x3U);
+  const std::uint32_t raw_type = payload[0] & 0x3U;
+  if (raw_type > 1U) {
+    XELLO_LOG_WARN(xello::base::LogCategory::kGpu,
+                   "CommandProcessor: PM4_IM_LOAD_IMMEDIATE invalid shader_type {}", raw_type);
+    return;
+  }
+  const auto shader_type = static_cast<ShaderType>(raw_type);
+  const std::uint32_t start_dwords = (payload[1] >> 16U) & 0xFFFFU;
   const std::uint32_t declared_words = payload[1] & 0xFFFFU;
   const std::size_t available_words = payload.size() - 2U;
   const std::size_t word_count =
       (declared_words > 0U && declared_words <= available_words) ? declared_words : available_words;
+  if (word_count == 0U) {
+    return;
+  }
 
-  {
-    std::scoped_lock lock(stats_mutex_);
-    ++stats_.shaders_loaded;
-  }
-  if (ICommandBackend* backend = backend_.load(std::memory_order_acquire); backend != nullptr) {
-    backend->OnShaderLoad(shader_type, 0U, payload.subspan(2U, word_count));
-  }
+  CommitInstructionMemoryLoad(shader_type, 0U, start_dwords, payload.subspan(2U, word_count));
 }
 
 void CommandProcessor::ExecuteDrawIndx(std::span<const std::uint32_t> payload) {

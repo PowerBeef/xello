@@ -3,13 +3,35 @@
 
 #include "xello/runtime/playtest_harness.h"
 
+#include "xello/apu/xma_context.h"
+#include "xello/apu/xma_decoder.h"
+#include "xello/base/bit_ops.h"
 #include "xello/base/clock.h"
 #include "xello/base/cvar.h"
+#include "xello/base/endian.h"
 #include "xello/base/logging.h"
+#include "xello/cpu/a64/a64_backend.h"
+#include "xello/cpu/a64/a64_code_cache.h"
+#include "xello/cpu/a64/a64_reservation.h"
+#include "xello/cpu/hir/hir_builder.h"
+#include "xello/cpu/hir/hir_pass.h"
+#include "xello/cpu/ppc/ppc_context.h"
+#include "xello/cpu/ppc/ppc_frontend.h"
+#include "xello/gpu/common/command_processor.h"
+#include "xello/gpu/common/edram_math.h"
 #include "xello/gpu/common/graphics_system.h"
+#include "xello/gpu/common/pm4.h"
+#include "xello/gpu/common/primitive_processor.h"
+#include "xello/gpu/common/registers.h"
+#include "xello/gpu/common/xenos.h"
 #include "xello/gpu/metal4/edram_rov.h"
+#include "xello/gpu/metal4/metal4_barrier_tracker.h"
 #include "xello/gpu/metal4/metal4_context.h"
 #include "xello/gpu/metal4/metal4_graphics_system.h"
+#include "xello/gpu/ucode/msl4_emitter.h"
+#include "xello/gpu/ucode/ucode.h"
+#include "xello/gpu/ucode/ucode_analyzer.h"
+#include "xello/gpu/ucode/ucode_decoder.h"
 #include "xello/hid/gamepad_mapping.h"
 #include "xello/hid/input_system.h"
 #include "xello/hid/mac_input_system.h"
@@ -877,8 +899,10 @@ struct HuffmanTree {
 }
 
 [[nodiscard]] bool TryReadGuestFrontbufferRgba8(const Emulator& emulator, RgbaImage* out_image) {
-  const auto* gfx = emulator.graphics_system();
-  const auto* mem = emulator.memory();
+  const Emulator::ScopedSharedLifecycleLock lifecycle_lock(emulator);
+  const Emulator::SubsystemSnapshot snap = emulator.AcquireSubsystemSnapshot();
+  const auto* gfx = snap.graphics_system.get();
+  const auto* mem = snap.memory.get();
   if (gfx == nullptr || mem == nullptr || !mem->IsInitialized()) {
     return false;
   }
@@ -945,8 +969,9 @@ struct HuffmanTree {
   out_image->rgba.clear();
   *out_source = "unavailable";
 
-  if (const auto* m4 =
-          dynamic_cast<const gpu::metal4::Metal4GraphicsSystem*>(emulator.graphics_system())) {
+  const Emulator::ScopedSharedLifecycleLock lifecycle_lock(emulator);
+  const auto gfx_holder = emulator.graphics_system_shared();
+  if (const auto* m4 = dynamic_cast<const gpu::metal4::Metal4GraphicsSystem*>(gfx_holder.get())) {
     RgbaImage m4_img{};
     if (m4->ReadbackLastFrameRGBA8(&m4_img.rgba, &m4_img.width, &m4_img.height) &&
         !m4_img.empty()) {
@@ -1003,7 +1028,9 @@ void PushNullInputKeystrokeTransitions(hid::NullInputSystem& null_in, std::uint3
 
 void ApplyVirtualControllerState(Emulator& emulator, std::uint32_t user_index,
                                  const hid::XInputGamepad& gamepad) {
-  hid::IInputSystem* input = emulator.input_system();
+  const Emulator::ScopedSharedLifecycleLock lifecycle_lock(emulator);
+  const auto input_holder = emulator.input_system_shared();
+  hid::IInputSystem* input = input_holder.get();
   if (input == nullptr || user_index >= hid::max_input_users) {
     return;
   }
@@ -1022,7 +1049,9 @@ void ApplyVirtualControllerState(Emulator& emulator, std::uint32_t user_index,
 }
 
 void ReleaseAllVirtualControllers(Emulator& emulator) {
-  hid::IInputSystem* input = emulator.input_system();
+  const Emulator::ScopedSharedLifecycleLock lifecycle_lock(emulator);
+  const auto input_holder = emulator.input_system_shared();
+  hid::IInputSystem* input = input_holder.get();
   if (input == nullptr) {
     return;
   }
@@ -1072,7 +1101,13 @@ struct SwapTelemetryTracker {
 
   void RecordSwapEvent(std::uint64_t swap_count, std::uint64_t timestamp_ns) {
     std::scoped_lock lock(mutex);
-    if (swap_count <= last_swap_count) {
+    if (swap_count == 0U || swap_count == last_swap_count) {
+      return;
+    }
+    if (swap_count < last_swap_count) {
+      // Title relaunch (@0x0257) reset the active graphics backend's swap counter.
+      last_swap_count = swap_count;
+      last_swap_ns = timestamp_ns;
       return;
     }
     if (last_swap_count > 0U && timestamp_ns > last_swap_ns) {
@@ -1094,7 +1129,8 @@ struct SwapTelemetryTracker {
       std::scoped_lock lock(mutex);
       peak_rss_mib = std::max(peak_rss_mib, rss);
     }
-    if (const auto* gfx = emulator.graphics_system()) {
+    const Emulator::ScopedSharedLifecycleLock lifecycle_lock(emulator);
+    if (const auto gfx = emulator.graphics_system_shared(); gfx != nullptr) {
       const gpu::SwapEventInfo info = gfx->LastSwapInfo();
       const std::uint64_t sc = std::max(info.swap_count, gfx->swap_count());
       if (sc > 0U) {
@@ -1217,11 +1253,17 @@ struct PlaytestLaunchTarget {
     return report;
   }
 
-  auto* metal4_gfx = dynamic_cast<gpu::metal4::Metal4GraphicsSystem*>(emulator.graphics_system());
-  if (run_config.require_live_metal4 && (metal4_gfx == nullptr || !metal4_gfx->IsInitialized())) {
+  {
+    const Emulator::ScopedSharedLifecycleLock init_gfx_lock(emulator);
+    const auto init_gfx = emulator.graphics_system_shared();
+    const auto* init_m4 = dynamic_cast<const gpu::metal4::Metal4GraphicsSystem*>(init_gfx.get());
+    if (run_config.require_live_metal4 && (init_m4 == nullptr || !init_m4->IsInitialized())) {
+      report.boot.ok = false;
+      report.boot.stop_reason = "metal4_gpu_unavailable";
+    }
+  }
+  if (report.boot.stop_reason == "metal4_gpu_unavailable") {
     emulator.Shutdown();
-    report.boot.ok = false;
-    report.boot.stop_reason = "metal4_gpu_unavailable";
     report.issues.push_back(MakeIssue(
         IssueSeverity::kError, IssueCategory::kAssertionFailed, 0U, 0U,
         "Explicit Metal 4.1 backend requested, but Metal4GraphicsSystem failed to initialize",
@@ -1242,37 +1284,77 @@ struct PlaytestLaunchTarget {
 
   class FramePresentCallbackGuard {
    public:
-    explicit FramePresentCallbackGuard(gpu::metal4::Metal4GraphicsSystem* gfx) noexcept
-        : gfx_(gfx) {}
+    FramePresentCallbackGuard(Emulator* emu, std::shared_ptr<SwapTelemetryTracker> tracker) noexcept
+        : emu_(emu), tracker_(std::move(tracker)) {
+      RebindIfNeeded();
+    }
     ~FramePresentCallbackGuard() { Reset(); }
     FramePresentCallbackGuard(const FramePresentCallbackGuard&) = delete;
     FramePresentCallbackGuard& operator=(const FramePresentCallbackGuard&) = delete;
     FramePresentCallbackGuard(FramePresentCallbackGuard&&) = delete;
     FramePresentCallbackGuard& operator=(FramePresentCallbackGuard&&) = delete;
 
-    void Reset() noexcept {
-      if (gfx_ != nullptr) {
-        try {
-          gfx_->SetFramePresentCallback(nullptr);
-        } catch (...) {
-          std::fputs("PlaytestHarness::FramePresentCallbackGuard caught exception during Reset()\n",
-                     stderr);
+    void RebindIfNeeded() noexcept {
+      if (emu_ == nullptr || tracker_ == nullptr) {
+        return;
+      }
+      try {
+        const Emulator::ScopedSharedLifecycleLock lock(*emu_);
+        auto cur = emu_->graphics_system_shared();
+        if (cur == bound_gfx_) {
+          return;
         }
-        gfx_ = nullptr;
+        if (auto* old_m4 = dynamic_cast<gpu::metal4::Metal4GraphicsSystem*>(bound_gfx_.get());
+            old_m4 != nullptr) {
+          old_m4->SetFramePresentCallback(nullptr);
+        }
+        bound_gfx_ = std::move(cur);
+        if (auto* new_m4 = dynamic_cast<gpu::metal4::Metal4GraphicsSystem*>(bound_gfx_.get());
+            new_m4 != nullptr) {
+          auto tr = tracker_;
+          new_m4->SetFramePresentCallback(
+              [tr](std::uint32_t /*w*/, std::uint32_t /*h*/, std::uint64_t swap_count) {
+                tr->RecordSwapEvent(swap_count, xello::base::QueryHostUptimeNs());
+              });
+        }
+      } catch (...) {
+        std::fputs(
+            "PlaytestHarness::FramePresentCallbackGuard caught exception during RebindIfNeeded()\n",
+            stderr);
       }
     }
 
+    void Reset() noexcept {
+      try {
+        if (emu_ != nullptr) {
+          const Emulator::ScopedSharedLifecycleLock lock(*emu_);
+          if (auto* old_m4 = dynamic_cast<gpu::metal4::Metal4GraphicsSystem*>(bound_gfx_.get());
+              old_m4 != nullptr) {
+            old_m4->SetFramePresentCallback(nullptr);
+          }
+          if (const auto cur = emu_->graphics_system_shared();
+              cur != nullptr && cur != bound_gfx_) {
+            if (auto* cur_m4 = dynamic_cast<gpu::metal4::Metal4GraphicsSystem*>(cur.get());
+                cur_m4 != nullptr) {
+              cur_m4->SetFramePresentCallback(nullptr);
+            }
+          }
+        }
+      } catch (...) {
+        std::fputs("PlaytestHarness::FramePresentCallbackGuard caught exception during Reset()\n",
+                   stderr);
+      }
+      bound_gfx_.reset();
+      emu_ = nullptr;
+    }
+
    private:
-    gpu::metal4::Metal4GraphicsSystem* gfx_ = nullptr;
+    Emulator* emu_ = nullptr;
+    std::shared_ptr<SwapTelemetryTracker> tracker_;
+    std::shared_ptr<gpu::IGraphicsSystem> bound_gfx_;
   };
 
-  if (metal4_gfx != nullptr) {
-    metal4_gfx->SetFramePresentCallback(
-        [tracker](std::uint32_t /*w*/, std::uint32_t /*h*/, std::uint64_t swap_count) {
-          tracker->RecordSwapEvent(swap_count, xello::base::QueryHostUptimeNs());
-        });
-  }
-  FramePresentCallbackGuard frame_callback_guard(metal4_gfx);
+  FramePresentCallbackGuard frame_callback_guard(&emulator, tracker);
 
   // Launch the title on an RAII-guarded worker thread so the playtest harness can synchronously
   // inject virtual controller states, read back rendered frames, and assert live telemetry without
@@ -1289,11 +1371,17 @@ struct PlaytestLaunchTarget {
 
     void StopAndJoin() noexcept {
       try {
-        if (finished_ != nullptr && !finished_->load(std::memory_order_acquire) &&
-            emu_ != nullptr) {
-          if (auto* ks = emu_->kernel_state(); ks != nullptr) {
-            ks->RequestTitleTermination(0U);
+        while (finished_ != nullptr && !finished_->load(std::memory_order_acquire)) {
+          if (emu_ != nullptr) {
+            const Emulator::ScopedSharedLifecycleLock lock(*emu_);
+            if (const auto ks = emu_->kernel_state_shared(); ks != nullptr) {
+              ks->RequestTitleTermination(0U);
+            }
           }
+          if (finished_->load(std::memory_order_acquire)) {
+            break;
+          }
+          std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
         if (thread_.joinable()) {
           thread_.join();
@@ -1331,10 +1419,14 @@ struct PlaytestLaunchTarget {
         std::min(session_deadline, session_t0 + std::chrono::milliseconds(2000));
     while (!launch_finished.load(std::memory_order_acquire) &&
            std::chrono::steady_clock::now() < boot_wait_deadline) {
+      frame_callback_guard.RebindIfNeeded();
       tracker->SampleFromEmulator(emulator);
-      if (const auto* ks = emulator.kernel_state();
-          ks != nullptr && (ks->ActiveThreadCount() > 0U || ks->total_threads_created() > 0U)) {
-        break;
+      {
+        const Emulator::ScopedSharedLifecycleLock lock(emulator);
+        if (const auto ks = emulator.kernel_state_shared();
+            ks != nullptr && (ks->ActiveThreadCount() > 0U || ks->total_threads_created() > 0U)) {
+          break;
+        }
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
@@ -1348,32 +1440,43 @@ struct PlaytestLaunchTarget {
   bool all_steps_passed = true;
 
   const auto schedule_gputrace_if_requested = [&]() {
-    if (!run_config.capture_gputrace_on_error || gputrace_scheduled || metal4_gfx == nullptr ||
+    if (!run_config.capture_gputrace_on_error || gputrace_scheduled ||
         run_config.output_dir.empty()) {
       return;
     }
-    const std::uint64_t target_frame = emulator.graphics_system()->swap_count() + 1U;
+    const Emulator::ScopedSharedLifecycleLock lock(emulator);
+    const auto gfx = emulator.graphics_system_shared();
+    auto* m4 = dynamic_cast<gpu::metal4::Metal4GraphicsSystem*>(gfx.get());
+    if (m4 == nullptr) {
+      return;
+    }
+    const std::uint64_t target_frame = gfx->swap_count() + 1U;
     const fs::path trace_path = run_config.output_dir / "error_capture.gputrace";
-    metal4_gfx->ConfigureFrameCapture(target_frame, trace_path);
+    m4->ConfigureFrameCapture(target_frame, trace_path);
     report.gputrace_path = trace_path.string();
     gputrace_scheduled = true;
   };
 
   const auto observed_swap_count = [&]() -> std::uint64_t {
-    std::uint64_t swaps =
-        (emulator.graphics_system() != nullptr) ? emulator.graphics_system()->swap_count() : 0U;
-    if (metal4_gfx != nullptr) {
-      swaps = std::max(swaps, metal4_gfx->Stats().swaps_committed);
+    const Emulator::ScopedSharedLifecycleLock lock(emulator);
+    const auto gfx = emulator.graphics_system_shared();
+    std::uint64_t swaps = (gfx != nullptr) ? gfx->swap_count() : 0U;
+    if (const auto* m4 = dynamic_cast<const gpu::metal4::Metal4GraphicsSystem*>(gfx.get());
+        m4 != nullptr) {
+      swaps = std::max(swaps, m4->Stats().swaps_committed);
     }
     return swaps;
   };
 
   const auto has_render_activity = [&]() -> bool {
-    if (metal4_gfx != nullptr) {
-      const auto st = metal4_gfx->Stats();
-      return st.draws_executed > 0U && std::max(metal4_gfx->swap_count(), st.swaps_committed) > 0U;
+    const Emulator::ScopedSharedLifecycleLock lock(emulator);
+    const auto gfx = emulator.graphics_system_shared();
+    if (const auto* m4 = dynamic_cast<const gpu::metal4::Metal4GraphicsSystem*>(gfx.get());
+        m4 != nullptr) {
+      const auto st = m4->Stats();
+      return st.draws_executed > 0U && std::max(m4->swap_count(), st.swaps_committed) > 0U;
     }
-    return observed_swap_count() > 0U;
+    return (gfx != nullptr) && (gfx->swap_count() > 0U);
   };
 
   const auto wait_loop = [&](std::uint32_t wait_ms, std::uint32_t wait_swaps,
@@ -1383,6 +1486,7 @@ struct PlaytestLaunchTarget {
         (wait_ms > 0U) ? std::min(session_deadline, step_t0 + std::chrono::milliseconds(wait_ms))
                        : session_deadline;
     while (!launch_finished.load(std::memory_order_acquire)) {
+      frame_callback_guard.RebindIfNeeded();
       tracker->SampleFromEmulator(emulator);
       const std::uint64_t cur_swaps = observed_swap_count();
       const bool swaps_satisfied = (wait_swaps == 0U) || (cur_swaps >= start_swaps + wait_swaps);
@@ -1422,8 +1526,7 @@ struct PlaytestLaunchTarget {
     cf.capture_index = next_capture_index++;
     cf.step_index = step_idx;
     cf.label = raw_label.empty() ? ("step_" + std::to_string(step_idx)) : std::string(raw_label);
-    cf.swap_count =
-        (emulator.graphics_system() != nullptr) ? emulator.graphics_system()->swap_count() : 0U;
+    cf.swap_count = observed_swap_count();
     cf.timestamp_ms = elapsed_since_start_ms();
 
     RgbaImage captured{};
@@ -1558,8 +1661,7 @@ struct PlaytestLaunchTarget {
     rec.action = step.action;
     rec.label = step.label;
     rec.started_ms = elapsed_since_start_ms();
-    rec.swaps_at_start =
-        (emulator.graphics_system() != nullptr) ? emulator.graphics_system()->swap_count() : 0U;
+    rec.swaps_at_start = observed_swap_count();
 
     const std::uint32_t user = std::min(step.user_index, hid::max_input_users - 1U);
 
@@ -1582,9 +1684,7 @@ struct PlaytestLaunchTarget {
         ApplyVirtualControllerState(emulator, user, virtual_states[user]);
 
         if (step.duration_ms > 0U && step.release_after_ms > 0U) {
-          const std::uint64_t post_swaps = (emulator.graphics_system() != nullptr)
-                                               ? emulator.graphics_system()->swap_count()
-                                               : 0U;
+          const std::uint64_t post_swaps = observed_swap_count();
           wait_loop(step.release_after_ms, 0U, post_swaps);
         }
         rec.detail = "pressed " + FormatXboxButtonMask(step.button_mask) + " on user " +
@@ -1917,21 +2017,25 @@ struct PlaytestLaunchTarget {
   report.telemetry = emulator.CaptureTelemetry();
   report.perf = tracker->SnapshotPerf();
 
-  if (const auto* gfx = emulator.graphics_system()) {
-    report.gpu.backend_name = std::string(gfx->BackendName());
-    report.gpu.swaps_committed = gfx->swap_count();
-    if (const auto* m4 = dynamic_cast<const gpu::metal4::Metal4GraphicsSystem*>(gfx)) {
-      const gpu::metal4::Metal4GraphicsStats st = m4->Stats();
-      report.gpu.draws_executed = st.draws_executed;
-      report.gpu.resolves_executed = st.resolves_executed;
-      report.gpu.swaps_committed = std::max(report.gpu.swaps_committed, st.swaps_committed);
-      report.gpu.tier_a_passes = st.tier_a_passes;
-      report.gpu.tier_b_passes = st.tier_b_passes;
-      report.gpu.tier_escalations = st.tier_escalations;
-      report.gpu.memexport_draws = st.memexport_draws;
-      report.gpu.pipeline_compiles = st.pipelines.compiled_unspecialized_psos +
-                                     st.pipelines.specialized_psos + st.pipelines.compiled_rov_psos;
-      report.gpu.shader_compiles = st.pipelines.compiled_shaders;
+  {
+    const Emulator::ScopedSharedLifecycleLock lock(emulator);
+    if (const auto gfx = emulator.graphics_system_shared(); gfx != nullptr) {
+      report.gpu.backend_name = std::string(gfx->BackendName());
+      report.gpu.swaps_committed = gfx->swap_count();
+      if (const auto* m4 = dynamic_cast<const gpu::metal4::Metal4GraphicsSystem*>(gfx.get())) {
+        const gpu::metal4::Metal4GraphicsStats st = m4->Stats();
+        report.gpu.draws_executed = st.draws_executed;
+        report.gpu.resolves_executed = st.resolves_executed;
+        report.gpu.swaps_committed = std::max(report.gpu.swaps_committed, st.swaps_committed);
+        report.gpu.tier_a_passes = st.tier_a_passes;
+        report.gpu.tier_b_passes = st.tier_b_passes;
+        report.gpu.tier_escalations = st.tier_escalations;
+        report.gpu.memexport_draws = st.memexport_draws;
+        report.gpu.pipeline_compiles = st.pipelines.compiled_unspecialized_psos +
+                                       st.pipelines.specialized_psos +
+                                       st.pipelines.compiled_rov_psos;
+        report.gpu.shader_compiles = st.pipelines.compiled_shaders;
+      }
     }
   }
 
@@ -2849,6 +2953,90 @@ PlaytestScript PlaytestScript::CreateDefaultMenuProbe() {
     s.label = "after_select";
     script.steps.push_back(std::move(s));
   }
+  return script;
+}
+
+PlaytestScript PlaytestScript::CreateSwapCheckpointProbe(
+    std::span<const std::uint32_t> cumulative_swap_checkpoints) {
+  if (cumulative_swap_checkpoints.empty()) {
+    return CreateDefaultMenuProbe();
+  }
+
+  std::vector<std::uint32_t> sorted(cumulative_swap_checkpoints.begin(),
+                                    cumulative_swap_checkpoints.end());
+  std::ranges::sort(sorted);
+  const auto uniq = std::ranges::unique(sorted);
+  sorted.erase(uniq.begin(), uniq.end());
+  std::erase(sorted, 0U);
+  if (sorted.empty()) {
+    return CreateDefaultMenuProbe();
+  }
+
+  PlaytestScript script{};
+  script.name = "swap_checkpoint_progression";
+  script.description =
+      "Dynamic swap-checkpoint menu progression probe with START/A pulses and visual assertions.";
+  script.sample_interval_ms = 4U;
+
+  std::uint32_t prev_swap = 0U;
+  std::uint64_t total_wait_ms = 2000ULL;
+  for (std::size_t i = 0U; i < sorted.size(); ++i) {
+    const std::uint32_t target_swap = sorted[i];
+    const std::uint32_t delta_swaps = target_swap - prev_swap;
+    prev_swap = target_swap;
+
+    const std::uint32_t stage_wait_ms = (i == 0U)
+                                            ? std::max<std::uint32_t>(10000U, delta_swaps * 180U)
+                                            : std::max<std::uint32_t>(6000U, delta_swaps * 120U);
+    total_wait_ms += stage_wait_ms + 500ULL;
+
+    {
+      PlaytestStep wait_step{};
+      wait_step.action = PlaytestAction::kWait;
+      wait_step.label = "wait_to_swap_" + std::to_string(target_swap);
+      wait_step.duration_ms = stage_wait_ms;
+      wait_step.wait_swaps = delta_swaps;
+      script.steps.push_back(std::move(wait_step));
+    }
+    {
+      PlaytestStep cap_step{};
+      cap_step.action = PlaytestAction::kCapture;
+      cap_step.label = "swap_" + std::to_string(target_swap);
+      script.steps.push_back(std::move(cap_step));
+    }
+    {
+      PlaytestStep vis_step{};
+      vis_step.action = PlaytestAction::kAssertVisual;
+      vis_step.label = "verify_swap_" + std::to_string(target_swap) + "_clean";
+      vis_step.max_tile_seam_score = 1.25;
+      vis_step.max_magenta_ratio = 0.02;
+      script.steps.push_back(std::move(vis_step));
+    }
+    if (i + 1U < sorted.size()) {
+      PlaytestStep press_step{};
+      press_step.action = PlaytestAction::kPress;
+      const bool use_start = (i % 2U) == 0U;
+      press_step.label = (use_start ? "press_start_after_swap_" : "press_a_after_swap_") +
+                         std::to_string(target_swap);
+      press_step.button_mask = use_start ? hid::xinput_button_start : hid::xinput_button_a;
+      press_step.user_index = 0U;
+      press_step.duration_ms = 140U;
+      press_step.release_after_ms = 300U;
+      script.steps.push_back(std::move(press_step));
+    }
+  }
+
+  {
+    PlaytestStep perf_step{};
+    perf_step.action = PlaytestAction::kAssertPerf;
+    perf_step.label = "verify_checkpoint_perf";
+    perf_step.max_audio_underruns = 0U;
+    perf_step.max_rss_mib = 4096.0;
+    script.steps.push_back(std::move(perf_step));
+  }
+
+  script.default_max_ms =
+      static_cast<std::uint32_t>(std::min<std::uint64_t>(total_wait_ms, 120000ULL));
   return script;
 }
 
@@ -4305,6 +4493,1912 @@ bool PlaytestHarness::WriteReportJson(const PlaytestReport& report,
   const std::string json = SerializeReportJson(report);
   out.write(json.data(), static_cast<std::streamsize>(json.size()));
   return out.good();
+}
+
+// ============================================================================
+// P2-1: 7-Suite Clean-Room Hardware Micro-Test ROM & Golden Verifier
+// ============================================================================
+
+namespace {
+
+constexpr std::array<std::string_view, 7U> k_canonical_hw_golden_suites = {
+    "hw_vmx128_d3d_pack",     "hw_ppc_llsc_mem",        "hw_xenos_edram_alias",
+    "hw_xenos_msaa_centroid", "hw_xenos_alu_cube_kill", "hw_xenos_memexport_tess",
+    "hw_xma2_loop_straddle",
+};
+
+[[nodiscard]] std::string FormatHex32(std::uint32_t v) {
+  char buf[16];
+  std::snprintf(buf, sizeof(buf), "0x%08X", v);
+  return {buf};
+}
+
+[[nodiscard]] std::uint32_t ComputeBigEndianWordsCrc32(
+    std::span<const std::uint32_t> words) noexcept {
+  std::uint32_t crc = 0xFFFFFFFFU;
+  for (const std::uint32_t w : words) {
+    const std::array<std::uint8_t, 4U> be = {
+        static_cast<std::uint8_t>((w >> 24U) & 0xFFU),
+        static_cast<std::uint8_t>((w >> 16U) & 0xFFU),
+        static_cast<std::uint8_t>((w >> 8U) & 0xFFU),
+        static_cast<std::uint8_t>(w & 0xFFU),
+    };
+    crc = UpdateCrc32(crc, be);
+  }
+  return crc ^ 0xFFFFFFFFU;
+}
+
+[[nodiscard]] bool ParseU32Node(const toml::node& node, std::uint32_t* out_val) noexcept {
+  if (const auto* iv = node.as_integer()) {
+    const std::int64_t raw = iv->get();
+    constexpr std::int64_t k_max_u32 = 0xFFFFFFFFLL;
+    if (raw < 0 || raw > k_max_u32) {
+      return false;
+    }
+    *out_val = static_cast<std::uint32_t>(raw);
+    return true;
+  }
+  if (const auto* sv = node.as_string()) {
+    const std::string& s = sv->get();
+    if (s.empty()) {
+      return false;
+    }
+    char* end_ptr = nullptr;
+    const unsigned long parsed = std::strtoul(s.c_str(), &end_ptr, 0);
+    if (end_ptr == s.c_str() || *end_ptr != '\0' || parsed > 0xFFFFFFFFUL) {
+      return false;
+    }
+    *out_val = static_cast<std::uint32_t>(parsed);
+    return true;
+  }
+  return false;
+}
+
+[[nodiscard]] bool ParseRequiredU32(const toml::table& tbl, std::string_view key,
+                                    std::uint32_t* out_val, std::string* err) {
+  const toml::node* n = tbl.get(key);
+  if (n == nullptr || !ParseU32Node(*n, out_val)) {
+    *err = "Missing or invalid uint32 key '" + std::string(key) + "'";
+    return false;
+  }
+  return true;
+}
+
+[[nodiscard]] bool ParseRequiredU32Array(const toml::table& tbl, std::string_view key,
+                                         std::vector<std::uint32_t>* out_words, std::string* err) {
+  const auto* arr = tbl[key].as_array();
+  if (arr == nullptr || arr->empty()) {
+    *err = "Missing or empty uint32 array '" + std::string(key) + "'";
+    return false;
+  }
+  out_words->clear();
+  out_words->reserve(arr->size());
+  for (std::size_t i = 0U; i < arr->size(); ++i) {
+    std::uint32_t v = 0U;
+    if (!ParseU32Node((*arr)[i], &v)) {
+      *err = "Invalid uint32 element at " + std::string(key) + "[" + std::to_string(i) + "]";
+      return false;
+    }
+    out_words->push_back(v);
+  }
+  return true;
+}
+
+// ----------------------------------------------------------------------------
+// Suite 1: hw_vmx128_d3d_pack
+// ----------------------------------------------------------------------------
+[[nodiscard]] bool RunSuiteVmx128D3dPack(const toml::table& manifest,
+                                         std::vector<std::uint32_t>* out_words, std::string* err) {
+  std::uint32_t code_base_va = 0U;
+  std::uint32_t input_base_va = 0U;
+  std::uint32_t output_base_va = 0U;
+  std::vector<std::uint32_t> rom_words;
+  std::vector<std::uint32_t> input_words;
+  if (!ParseRequiredU32(manifest, "code_base_va", &code_base_va, err) ||
+      !ParseRequiredU32(manifest, "input_base_va", &input_base_va, err) ||
+      !ParseRequiredU32(manifest, "output_base_va", &output_base_va, err) ||
+      !ParseRequiredU32Array(manifest, "ppc_rom_words", &rom_words, err) ||
+      !ParseRequiredU32Array(manifest, "input_words", &input_words, err)) {
+    return false;
+  }
+
+  memory::Memory mem;
+  if (!mem.Initialize(memory::MemoryConfig{.protect_zero = true})) {
+    *err = "Failed to initialize 512 MiB UMA Memory";
+    return false;
+  }
+  if (!mem.AllocateAt(0x82000000U, 0x00200000U, memory::PageAccess::kExecuteReadWrite)) {
+    *err = "Failed to allocate guest code/data region [0x82000000, +2 MiB)";
+    return false;
+  }
+
+  for (std::size_t i = 0U; i < rom_words.size(); ++i) {
+    mem.Write<std::uint32_t>(code_base_va + static_cast<std::uint32_t>(i * 4U), rom_words[i]);
+  }
+  for (std::size_t i = 0U; i < input_words.size(); ++i) {
+    mem.Write<std::uint32_t>(input_base_va + static_cast<std::uint32_t>(i * 4U), input_words[i]);
+  }
+  mem.ZeroGuest(output_base_va, 64U * sizeof(std::uint32_t));
+
+  cpu::a64::A64Backend backend;
+  cpu::a64::A64BackendConfig cfg{};
+  cfg.code_cache_size = 8ULL * 1024ULL * 1024ULL;
+  if (!backend.Initialize(&mem, cfg)) {
+    *err = "Failed to initialize A64Backend MAP_JIT";
+    return false;
+  }
+
+  cpu::hir::HIRBuilder builder;
+  cpu::ppc::PpcFrontendOptions fe_opts{};
+  fe_opts.optimize = true;
+  fe_opts.validate_hir = true;
+  const auto tr = cpu::ppc::PpcFrontend::TranslateFunction(
+      mem, code_base_va, code_base_va + static_cast<std::uint32_t>(rom_words.size() * 4U), builder,
+      fe_opts);
+  if (!tr.ok) {
+    *err = "PpcFrontend::TranslateFunction failed: " + tr.error;
+    return false;
+  }
+
+  const auto comp = backend.CompileHIR(builder.Module(), code_base_va, "hw_vmx128_d3d_pack.rom");
+  if (!comp.ok) {
+    *err = "A64Backend::CompileHIR failed: " + comp.error;
+    return false;
+  }
+
+  cpu::ppc::PPCContext ctx{};
+  ctx.r[3] = input_base_va;
+  ctx.r[4] = output_base_va;
+  ctx.r[5] = 0x0000000100000000ULL;
+  ctx.r[6] = 1ULL;
+  ctx.r[7] = 0x7FFFFFFFULL;
+  ctx.r[8] = 1ULL;
+  if (!backend.Execute(&ctx, code_base_va)) {
+    *err = "A64Backend::Execute failed on hw_vmx128_d3d_pack ROM";
+    return false;
+  }
+
+  // Also execute PackType::kUShort2 (1.0f unsigned bias + BE hi16/lo16) via A64Backend MAP_JIT
+  // and write words[62..63] into guest RAM output_base_va + 248.
+  {
+    constexpr std::uint32_t ushort2_pc = 0x82010000U;
+    cpu::hir::HIRBuilder ub;
+    auto* v_in = ub.LoadContext(static_cast<std::uint32_t>(cpu::ppc::OffsetOfVr(1U)),
+                                cpu::hir::TypeName::kVec128);
+    auto* v_pack_in = ub.LoadContext(static_cast<std::uint32_t>(cpu::ppc::OffsetOfVr(4U)),
+                                     cpu::hir::TypeName::kVec128);
+    auto* v_unpacked = ub.VecUnpack(v_in, cpu::hir::PackType::kUShort2);
+    ub.StoreContext(static_cast<std::uint32_t>(cpu::ppc::OffsetOfVr(2U)), v_unpacked);
+    auto* packed_rt = ub.VecPack(v_pack_in, ub.LoadZero(cpu::hir::TypeName::kVec128),
+                                 cpu::hir::PackType::kUShort2);
+    ub.StoreContext(static_cast<std::uint32_t>(cpu::ppc::OffsetOfVr(3U)), packed_rt);
+    ub.Return();
+    ub.Finalize();
+    if (!backend.CompileHIR(ub.Module(), ushort2_pc, "ushort2_probe").ok) {
+      *err = "Failed to compile PackType::kUShort2 A64 probe";
+      return false;
+    }
+    cpu::ppc::PPCContext uctx{};
+    uctx.v[1].u32[3] = 0xABCD1234U;
+    uctx.v[4].u32[0] = 0x4040ABCDU;
+    uctx.v[4].u32[1] = 0x40401234U;
+    if (!backend.Execute(&uctx, ushort2_pc)) {
+      *err = "Failed to execute PackType::kUShort2 A64 probe";
+      return false;
+    }
+    if (uctx.v[2].u32[2] != 0x00000000U || uctx.v[2].u32[3] != 0x3F800000U ||
+        uctx.v[3].u32[3] != 0xABCD1234U) {
+      *err = "PackType::kUShort2 Z/W or round-trip mismatch";
+      return false;
+    }
+    mem.Write<std::uint32_t>(output_base_va + 62U * 4U, uctx.v[2].u32[0]);
+    mem.Write<std::uint32_t>(output_base_va + 63U * 4U, uctx.v[2].u32[1]);
+  }
+
+  if (!backend.code_cache().AuditAllCommittedCode().IsClean()) {
+    *err = "A64CodeCache::AuditAllCommittedCode detected forbidden ARM64 instructions";
+    return false;
+  }
+
+  out_words->resize(64U);
+  for (std::uint32_t i = 0U; i < 64U; ++i) {
+    (*out_words)[i] = mem.Read<std::uint32_t>(output_base_va + i * 4U);
+  }
+
+  std::array<std::uint8_t, 64U * sizeof(std::uint32_t)> raw_guest{};
+  mem.CopyFromGuest(raw_guest.data(), output_base_va, raw_guest.size());
+  if (ComputeCrc32(raw_guest) != ComputeBigEndianWordsCrc32(*out_words)) {
+    *err = "Guest RAM big-endian byte layout mismatch at 0x82100000";
+    return false;
+  }
+  return true;
+}
+
+// ----------------------------------------------------------------------------
+// Suite 2: hw_ppc_llsc_mem
+// ----------------------------------------------------------------------------
+[[nodiscard]] bool RunSuitePpcLlscMem(const toml::table& manifest,
+                                      std::vector<std::uint32_t>* out_words, std::string* err) {
+  std::uint32_t output_base_va = 0U;
+  std::vector<std::uint32_t> llsc_inc32_rom;
+  std::vector<std::uint32_t> llsc_inc64_rom;
+  std::vector<std::uint32_t> mirror_dcbz_rom;
+  if (!ParseRequiredU32(manifest, "output_base_va", &output_base_va, err) ||
+      !ParseRequiredU32Array(manifest, "llsc_inc32_rom_words", &llsc_inc32_rom, err) ||
+      !ParseRequiredU32Array(manifest, "llsc_inc64_rom_words", &llsc_inc64_rom, err) ||
+      !ParseRequiredU32Array(manifest, "mirror_dcbz_rom_words", &mirror_dcbz_rom, err)) {
+    return false;
+  }
+
+  memory::Memory mem;
+  if (!mem.Initialize(memory::MemoryConfig{.protect_zero = true})) {
+    *err = "Failed to initialize 512 MiB UMA Memory";
+    return false;
+  }
+  if (!mem.AllocateAt(0x82000000U, 0x00200000U, memory::PageAccess::kExecuteReadWrite)) {
+    *err = "Failed to allocate guest code/output region";
+    return false;
+  }
+  const std::uint32_t phys_mirror_64k = mem.AllocatePhysical(
+      0x10000U, 0x10000U, memory::PageAccess::kReadWrite, memory::PhysicalMirror::kMirror64K);
+  if (phys_mirror_64k == 0U) {
+    *err = "Failed to allocate 64 KiB physical RAM block";
+    return false;
+  }
+  mem.ZeroGuest(phys_mirror_64k, 0x10000U);
+  mem.ZeroGuest(output_base_va, 20U * sizeof(std::uint32_t));
+
+  cpu::a64::A64Backend backend;
+  cpu::a64::A64BackendConfig cfg{};
+  cfg.code_cache_size = 8ULL * 1024ULL * 1024ULL;
+  if (!backend.Initialize(&mem, cfg)) {
+    *err = "Failed to initialize A64Backend";
+    return false;
+  }
+
+  const auto compile_ppc_slice = [&](std::uint32_t pc, std::span<const std::uint32_t> words,
+                                     bool disable_lse_fusion, std::string_view label) -> bool {
+    for (std::size_t i = 0U; i < words.size(); ++i) {
+      mem.Write<std::uint32_t>(pc + static_cast<std::uint32_t>(i * 4U), words[i]);
+    }
+    cpu::hir::HIRBuilder b;
+    cpu::ppc::PpcFrontendOptions fe_opts{};
+    fe_opts.optimize = !disable_lse_fusion;
+    fe_opts.validate_hir = true;
+    const auto tr = cpu::ppc::PpcFrontend::TranslateFunction(
+        mem, pc, pc + static_cast<std::uint32_t>(words.size() * 4U), b, fe_opts);
+    if (!tr.ok) {
+      *err = "TranslateFunction(" + std::string(label) + ") failed: " + tr.error;
+      return false;
+    }
+    if (disable_lse_fusion) {
+      cpu::hir::CompilerOptions copts = cpu::ppc::PpcFrontend::MakeCompilerOptions(fe_opts);
+      copts.enable_memory_sequence_combination = false;
+      if (!cpu::hir::PassManager::RunDefaultPipeline(b.Module(), copts).ok) {
+        *err = "PassManager failed on " + std::string(label);
+        return false;
+      }
+    }
+    const auto comp = backend.CompileHIR(b.Module(), pc, label);
+    if (!comp.ok) {
+      *err = "CompileHIR(" + std::string(label) + ") failed: " + comp.error;
+      return false;
+    }
+    return true;
+  };
+
+  constexpr std::uint32_t pc_inc32 = 0x82000000U;
+  constexpr std::uint32_t pc_inc64 = 0x82000100U;
+  constexpr std::uint32_t pc_mirror_dcbz = 0x82000200U;
+  constexpr std::uint32_t pc_lse_add = 0x82000300U;
+
+  if (!compile_ppc_slice(pc_inc32, llsc_inc32_rom, /*disable_lse_fusion=*/true, "llsc_inc32") ||
+      !compile_ppc_slice(pc_inc64, llsc_inc64_rom, /*disable_lse_fusion=*/true, "llsc_inc64") ||
+      !compile_ppc_slice(pc_mirror_dcbz, mirror_dcbz_rom, /*disable_lse_fusion=*/false,
+                         "mirror_dcbz")) {
+    return false;
+  }
+
+  // Compile inline FEAT_LSE AtomicAdd helper at 0x82000300 for cross-offset invalidation test.
+  {
+    cpu::hir::HIRBuilder lb;
+    auto* ea = lb.LoadContext(static_cast<std::uint32_t>(cpu::ppc::OffsetOfGpr(3U)),
+                              cpu::hir::TypeName::kInt32);
+    (void)lb.AtomicAdd(ea, lb.LoadConstantUint32(1U), cpu::hir::MemFlags::kBigEndian);
+    lb.Return();
+    lb.Finalize();
+    if (!backend.CompileHIR(lb.Module(), pc_lse_add, "lse_atomic_add").ok) {
+      *err = "Failed to compile FEAT_LSE AtomicAdd function";
+      return false;
+    }
+  }
+
+  const auto init_ctx_ptrs = [&](cpu::ppc::PPCContext* ctx) noexcept {
+    ctx->virtual_membase = mem.virtual_membase();
+    ctx->physical_membase = mem.physical_ram_backing_rw();
+    ctx->dirty_table_base = mem.dirty_table_base();
+  };
+
+  // 1. Uncontended 32-bit lwarx/stwcx. + 4-thread lwarx/stwcx. + 4-thread 64-bit ldarx/stdcx.
+  const std::uint32_t cnt32_single_addr = phys_mirror_64k + 0x000U;
+  const std::uint32_t cnt32_mt_addr = phys_mirror_64k + 0x080U;
+  const std::uint32_t cnt64_mt_addr = phys_mirror_64k + 0x100U;
+  {
+    cpu::ppc::PPCContext ctx{};
+    ctx.r[3] = cnt32_single_addr;
+    ctx.r[4] = 1ULL;
+    if (!backend.Execute(&ctx, pc_inc32)) {
+      *err = "Single-thread llsc_inc32 failed";
+      return false;
+    }
+  }
+  {
+    constexpr std::uint32_t k_threads = 4U;
+    constexpr std::uint64_t k_iters32 = 2500ULL;
+    std::vector<std::thread> threads;
+    threads.reserve(k_threads);
+    for (std::uint32_t t = 0U; t < k_threads; ++t) {
+      threads.emplace_back([&, t]() {
+        cpu::ppc::PPCContext ctx{};
+        ctx.thread_id = t;
+        ctx.r[3] = cnt32_mt_addr;
+        ctx.r[4] = k_iters32;
+        (void)backend.Execute(&ctx, pc_inc32);
+      });
+    }
+    for (auto& th : threads) {
+      th.join();
+    }
+  }
+  {
+    constexpr std::uint32_t k_threads = 4U;
+    constexpr std::uint64_t k_iters64 = 500ULL;
+    std::vector<std::thread> threads;
+    threads.reserve(k_threads);
+    for (std::uint32_t t = 0U; t < k_threads; ++t) {
+      threads.emplace_back([&, t]() {
+        cpu::ppc::PPCContext ctx{};
+        ctx.thread_id = t;
+        ctx.r[3] = cnt64_mt_addr;
+        ctx.r[4] = k_iters64;
+        ctx.r[6] = 0x0000000100000003ULL;
+        (void)backend.Execute(&ctx, pc_inc64);
+      });
+    }
+    for (auto& th : threads) {
+      th.join();
+    }
+  }
+
+  const auto cnt32_single = mem.Read<std::uint32_t>(cnt32_single_addr);
+  const auto cnt32_mt = mem.Read<std::uint32_t>(cnt32_mt_addr);
+  const auto cnt64_mt = mem.Read<std::uint64_t>(cnt64_mt_addr);
+
+  // 2. Cross-offset 128 B granule LL/SC vs FEAT_LSE & raw atomic RMW (P2-3)
+  const std::uint32_t granule_base = phys_mirror_64k + 0x200U;
+  // 2A. Legal uncontended cross-offset within same 128 B granule: lwarx(X) -> stwcx.(X+4) succeeds
+  mem.Write<std::uint32_t>(granule_base + 0U, 0xAAAA0001U);
+  mem.Write<std::uint32_t>(granule_base + 4U, 0xBBBB0002U);
+  cpu::ppc::PPCContext c_uncontended{};
+  init_ctx_ptrs(&c_uncontended);
+  (void)backend.reservation_table().LoadAcquireReserve32(&c_uncontended, granule_base + 0U, true);
+  const std::uint32_t cross_uncontended_ok = backend.reservation_table().StoreReleaseConditional32(
+      &c_uncontended, granule_base + 4U, 0xCAFE0001U, true);
+  const auto cross_uncontended_val = mem.Read<std::uint32_t>(granule_base + 4U);
+
+  // 2B. lwarx(X) -> inline FEAT_LSE AtomicAdd(X) -> stwcx.(X+4) MUST fail!
+  mem.Write<std::uint32_t>(granule_base + 0U, 0x00000010U);
+  mem.Write<std::uint32_t>(granule_base + 4U, 0x11112222U);
+  cpu::ppc::PPCContext c_lse_victim{};
+  init_ctx_ptrs(&c_lse_victim);
+  (void)backend.reservation_table().LoadAcquireReserve32(&c_lse_victim, granule_base + 0U, true);
+  {
+    cpu::ppc::PPCContext c_lse_writer{};
+    c_lse_writer.r[3] = granule_base + 0U;
+    if (!backend.Execute(&c_lse_writer, pc_lse_add)) {
+      *err = "FEAT_LSE AtomicAdd execution failed";
+      return false;
+    }
+  }
+  const std::uint32_t cross_lse_committed = backend.reservation_table().StoreReleaseConditional32(
+      &c_lse_victim, granule_base + 4U, 0xBAD00001U, true);
+  const auto cross_lse_preserved = mem.Read<std::uint32_t>(granule_base + 4U);
+
+  // 2C. P2-3: lwarx(X) / ldarx(X) -> atomic RMW on X (even without bumping granule epoch!)
+  // MUST fail stwcx.(X+4) and stdcx.(X+8) by re-validating [reserve_addr] == reserve_value!
+  mem.Write<std::uint32_t>(granule_base + 16U, 0x55556666U);
+  mem.Write<std::uint32_t>(granule_base + 20U, 0x33334444U);
+  cpu::ppc::PPCContext c_p23_32{};
+  init_ctx_ptrs(&c_p23_32);
+  (void)backend.reservation_table().LoadAcquireReserve32(&c_p23_32, granule_base + 16U, true);
+  {
+    auto* raw_x = reinterpret_cast<std::uint32_t*>(mem.TranslateVirtual(granule_base + 16U));
+    (void)__atomic_fetch_xor(raw_x, std::byteswap(0x00000001U), __ATOMIC_ACQ_REL);
+  }
+  const std::uint32_t p23_cross32_committed = backend.reservation_table().StoreReleaseConditional32(
+      &c_p23_32, granule_base + 20U, 0xBAD00002U, true);
+
+  mem.Write<std::uint64_t>(granule_base + 32U, 0x0102030405060708ULL);
+  mem.Write<std::uint64_t>(granule_base + 40U, 0x1122334455667788ULL);
+  cpu::ppc::PPCContext c_p23_64{};
+  init_ctx_ptrs(&c_p23_64);
+  (void)backend.reservation_table().LoadAcquireReserve64(&c_p23_64, granule_base + 32U, true);
+  {
+    auto* raw_x64 = reinterpret_cast<std::uint64_t*>(mem.TranslateVirtual(granule_base + 32U));
+    (void)__atomic_fetch_xor(raw_x64, std::byteswap(0x1ULL), __ATOMIC_ACQ_REL);
+  }
+  const std::uint32_t p23_cross64_committed = backend.reservation_table().StoreReleaseConditional64(
+      &c_p23_64, granule_base + 40U, 0xBAD0BAD0BAD0BAD0ULL, true);
+
+  // 2D. Cross-granule (+128 B) stwcx. MUST fail
+  cpu::ppc::PPCContext c_diff_granule{};
+  init_ctx_ptrs(&c_diff_granule);
+  (void)backend.reservation_table().LoadAcquireReserve32(&c_diff_granule, granule_base, true);
+  const std::uint32_t cross_granule_committed =
+      backend.reservation_table().StoreReleaseConditional32(&c_diff_granule, granule_base + 128U,
+                                                            0xBAD00003U, true);
+
+  // 3 & 4 & 5. Physical mirrors (0xA, 0xC, +0x1000 0xE) + dcbz/dcbz128 + 4 KiB DirtyTracker
+  const std::uint32_t phys_off = memory::Memory::PhysicalMirrorToPhysical(phys_mirror_64k);
+  const std::uint32_t page0_phys = phys_off + 0x2000U;
+  const std::uint32_t page1_phys = phys_off + 0x3000U;
+  const std::uint32_t mirror_a = memory::physical_mirror_64k_base | page0_phys;
+  const std::uint32_t mirror_c = memory::physical_mirror_16m_base | page0_phys;
+  const std::uint32_t mirror_e =
+      memory::physical_mirror_4k_base | (page0_phys - memory::physical_mirror_4k_offset);
+
+  const std::uint32_t dcbz_region = memory::physical_mirror_64k_base | page1_phys;
+  mem.FillGuest(dcbz_region, 0xAAU, 384U);
+
+  mem.dirty_tracker().ResetAllClean();
+  const std::uint32_t clean_before =
+      mem.dirty_tracker().HasDirtyPagesInRange(page0_phys, 0x2000U) ? 1U : 0U;
+
+  const std::uint32_t mirror_probe_out = output_base_va + 11U * 4U;
+  {
+    cpu::ppc::PPCContext mctx{};
+    mctx.r[3] = mirror_a;
+    mctx.r[4] = mirror_c;
+    mctx.r[5] = mirror_e;
+    mctx.r[6] = 0xA55A1337U;
+    mctx.r[7] = dcbz_region + 128U + 37U;  // Line 1 unaligned offset
+    mctx.r[8] = dcbz_region + 256U + 99U;  // Line 2 unaligned offset
+    mctx.r[9] = mirror_probe_out;
+    if (!backend.Execute(&mctx, pc_mirror_dcbz)) {
+      *err = "mirror_dcbz PPC ROM execution failed";
+      return false;
+    }
+  }
+
+  const auto read_c = mem.Read<std::uint32_t>(mirror_probe_out + 0U);
+  const auto read_e = mem.Read<std::uint32_t>(mirror_probe_out + 4U);
+  const auto e_shift_delta = static_cast<std::uint32_t>(
+      memory::Memory::TranslateVirtualOffset(0xE0000000U) - 0xE0000000ULL);
+
+  const auto count_nonzero_128 = [&](std::uint32_t base_va) -> std::uint32_t {
+    std::array<std::uint8_t, 128U> buf{};
+    mem.CopyFromGuest(buf.data(), base_va, buf.size());
+    std::uint32_t nz = 0U;
+    for (const std::uint8_t b : buf) {
+      if (b != 0U) {
+        ++nz;
+      }
+    }
+    return nz;
+  };
+  const std::uint32_t l0_nz = count_nonzero_128(dcbz_region + 0U);
+  const std::uint32_t l1_nz = count_nonzero_128(dcbz_region + 128U);
+  const std::uint32_t l2_nz = count_nonzero_128(dcbz_region + 256U);
+
+  const std::uint32_t page0_idx = page0_phys >> memory::guest_page_shift_4k;
+  const std::uint32_t page1_idx = page1_phys >> memory::guest_page_shift_4k;
+  const bool dirty_both_consumers =
+      mem.dirty_tracker().IsPageDirty(page0_idx, memory::DirtyConsumer::kTextureCache) &&
+      mem.dirty_tracker().IsPageDirty(page0_idx, memory::DirtyConsumer::kVertexBufferCache) &&
+      mem.dirty_tracker().IsPageDirty(page1_idx, memory::DirtyConsumer::kTextureCache) &&
+      mem.dirty_tracker().IsPageDirty(page1_idx, memory::DirtyConsumer::kVertexBufferCache);
+  const std::uint32_t consumed_pages = mem.dirty_tracker().ConsumeDirtyPagesInRange(
+      page0_phys, 0x2000U, [](std::uint32_t) noexcept {}, memory::DirtyConsumer::kTextureCache);
+
+  const std::array<std::uint32_t, 20U> results = {
+      cnt32_single,
+      cnt32_mt,
+      static_cast<std::uint32_t>(cnt64_mt >> 32U),
+      static_cast<std::uint32_t>(cnt64_mt & 0xFFFFFFFFULL),
+      cross_uncontended_ok,
+      cross_uncontended_val,
+      cross_lse_committed,
+      cross_lse_preserved,
+      p23_cross32_committed,
+      p23_cross64_committed,
+      cross_granule_committed,
+      read_c,
+      read_e,
+      e_shift_delta,
+      l0_nz,
+      l1_nz,
+      l2_nz,
+      clean_before,
+      dirty_both_consumers ? 1U : 0U,
+      consumed_pages,
+  };
+
+  out_words->assign(results.begin(), results.end());
+  for (std::uint32_t i = 0U; i < results.size(); ++i) {
+    mem.Write<std::uint32_t>(output_base_va + i * 4U, results[i]);
+  }
+  return true;
+}
+
+// ----------------------------------------------------------------------------
+// Suite 3: hw_xenos_edram_alias
+// ----------------------------------------------------------------------------
+class GoldenMockCommandBackend final : public gpu::ICommandBackend {
+ public:
+  std::vector<gpu::DrawCallInfo> draws;
+  std::vector<gpu::ResolveInfo> resolves;
+
+  void OnShaderLoad(gpu::ShaderType, std::uint32_t, std::span<const std::uint32_t>) override {}
+  void OnDraw(const gpu::DrawCallInfo& info) override { draws.push_back(info); }
+  void OnResolve(const gpu::ResolveInfo& info) override { resolves.push_back(info); }
+  void OnMemoryWrite(std::uint32_t, std::uint64_t, bool, gpu::Endian) override {}
+  void OnEventWrite(std::uint32_t) override {}
+  void OnSwap(std::uint32_t, std::uint32_t, std::uint32_t) override {}
+};
+
+[[nodiscard]] bool RunSuiteXenosEdramAlias(const toml::table& manifest, bool try_live_metal4,
+                                           bool require_live_metal4, HwGoldenSuiteResult* suite_res,
+                                           std::vector<std::uint32_t>* out_words,
+                                           std::string* err) {
+  std::vector<std::uint32_t> pm4_words;
+  if (!ParseRequiredU32Array(manifest, "pm4_words", &pm4_words, err)) {
+    return false;
+  }
+
+  // 1. 10 MiB 80x16 eDRAM tile addressing
+  const std::uint32_t total_edram_bytes = gpu::edram_tile_count * gpu::edram_tile_bytes;
+  const std::uint32_t wrapped_tile = gpu::EdramTileIndex(2040U, 16U, 10U, 0U);
+  const std::uint32_t color_off_79_15 = gpu::EdramColorTileOffset(79U, 15U);
+  const std::uint32_t sample_off_85_19 = gpu::metal4::EdramSampleOffsetBytes(
+      0U, 16U, 85U, 19U, 0U, gpu::MsaaSamples::k1X, false, false);
+
+  // 2. 7e3 exhaustive 1,024-value round-trip + HDR pack/unpack
+  std::uint32_t rt_7e3_pass = 0U;
+  for (std::uint16_t bits = 0U; bits <= gpu::float_7e3_max_bits; ++bits) {
+    if (gpu::Float32To7e3(gpu::Float7e3To32(bits)) == bits) {
+      ++rt_7e3_pass;
+    }
+  }
+  const auto subnormal_7e3_bits = std::bit_cast<std::uint32_t>(gpu::Float7e3To32(0x001U));
+  const auto max_7e3_bits = std::bit_cast<std::uint32_t>(gpu::Float7e3To32(0x3FFU));
+  const std::uint32_t packed_7e3_hdr =
+      gpu::Pack7e3Rgb10A2(gpu::Float4{.x = 31.875F, .y = 1.0F, .z = 0.25F, .w = 1.0F});
+
+  // 3. 20e4 (D24FS8) subnormal/normal round-trip + depth column 0..39 <-> 40..79 swap
+  const std::uint32_t packed_d24fs8_norm = gpu::PackD24FS8(0.75F, 0xA5U);
+  const float subnorm_20e4 = gpu::Float20e4To32(0x000001U);
+  const std::uint32_t subnorm_20e4_rt = gpu::Float32To20e4(subnorm_20e4);
+  const auto subnorm_20e4_f32_bits = std::bit_cast<std::uint32_t>(subnorm_20e4);
+  const std::uint32_t depth_swap_col0_40 =
+      (gpu::EdramDepthTileOffset(0U, 0U) << 16U) | gpu::EdramDepthTileOffset(40U, 0U);
+  const std::uint32_t depth_swap_col39_79 =
+      (gpu::EdramDepthTileOffset(39U, 15U) << 16U) | gpu::EdramDepthTileOffset(79U, 15U);
+
+  // 4. 32-bpp AS_16_16_16_16 (10/12) vs 64-bpp (5/7/15) stride rules (Field Note #14)
+  std::uint32_t bpp64_mask = 0U;
+  for (std::uint32_t fmt = 0U; fmt < 16U; ++fmt) {
+    if (gpu::IsColorRenderTargetFormat64Bpp(static_cast<gpu::ColorRenderTargetFormat>(fmt))) {
+      bpp64_mask |= (1U << fmt);
+    }
+  }
+  const std::uint32_t pitch_tiles_fmt10 =
+      gpu::EdramSurfacePitchTiles(1280U, gpu::MsaaSamples::k1X,
+                                  gpu::IsColorRenderTargetFormat64Bpp(
+                                      gpu::ColorRenderTargetFormat::k_2_10_10_10_AS_16_16_16_16));
+  const std::uint32_t pitch_tiles_fmt12 = gpu::EdramSurfacePitchTiles(
+      1280U, gpu::MsaaSamples::k1X,
+      gpu::IsColorRenderTargetFormat64Bpp(
+          gpu::ColorRenderTargetFormat::k_2_10_10_10_FLOAT_AS_16_16_16_16));
+  const std::uint32_t pitch_tiles_fmt7 = gpu::EdramSurfacePitchTiles(
+      1280U, gpu::MsaaSamples::k1X,
+      gpu::IsColorRenderTargetFormat64Bpp(gpu::ColorRenderTargetFormat::k_16_16_16_16_FLOAT));
+  const std::uint32_t pitch_tiles_12_and_7 = (pitch_tiles_fmt12 << 16U) | pitch_tiles_fmt7;
+
+  // 5. 10-bit 4-segment PWL gamma curve
+  const auto pwl_knot_1_16 = std::bit_cast<std::uint32_t>(gpu::LinearToPwlGamma(0.0625F));
+  const auto pwl_knot_1_8 = std::bit_cast<std::uint32_t>(gpu::LinearToPwlGamma(0.125F));
+  const auto pwl_knot_1_2 = std::bit_cast<std::uint32_t>(gpu::LinearToPwlGamma(0.5F));
+  std::array<std::uint32_t, 1024U> pwl_lut_q10{};
+  for (std::uint32_t i = 0U; i < 1024U; ++i) {
+    const float x = static_cast<float>(i) / 1023.0F;
+    const float g = gpu::LinearToPwlGamma(x);
+    const float lin_rt = gpu::PwlGammaToLinear(g);
+    const auto q_g = static_cast<std::uint32_t>(std::lround(g * 1023.0F));
+    const auto q_rt = static_cast<std::uint32_t>(std::lround(lin_rt * 1023.0F));
+    pwl_lut_q10[i] = (q_g << 16U) | q_rt;
+  }
+  const std::uint32_t pwl_table_crc = ComputeBigEndianWordsCrc32(pwl_lut_q10);
+
+  // 6. PM4 RB_MODECONTROL / RB_SURFACE_INFO / RB_COLOR_INFO / RB_COPY_CONTROL + Two-Tier tracker
+  memory::Memory mem;
+  if (!mem.Initialize(memory::MemoryConfig{.protect_zero = true})) {
+    *err = "Failed to initialize Memory for CommandProcessor";
+    return false;
+  }
+  const std::uint32_t ib_guest =
+      mem.AllocatePhysical(0x10000U, 4096U, memory::PageAccess::kReadWrite);
+  if (ib_guest == 0U) {
+    *err = "Failed to allocate guest PM4 indirect buffer";
+    return false;
+  }
+  for (std::size_t i = 0U; i < pm4_words.size(); ++i) {
+    mem.Write<std::uint32_t>(ib_guest + static_cast<std::uint32_t>(i * 4U), pm4_words[i]);
+  }
+
+  GoldenMockCommandBackend mock_backend;
+  gpu::CommandProcessor cp(&mem, &mock_backend);
+  const std::uint32_t ib_phys = memory::Memory::PhysicalMirrorToPhysical(ib_guest);
+  if (!cp.ExecuteIndirectBuffer(ib_phys, static_cast<std::uint32_t>(pm4_words.size()))) {
+    *err = "CommandProcessor::ExecuteIndirectBuffer failed on eDRAM PM4 stream";
+    return false;
+  }
+  if (mock_backend.draws.size() != 1U || mock_backend.resolves.size() != 1U) {
+    *err = "Expected 1 draw and 1 resolve from PM4 stream";
+    return false;
+  }
+
+  gpu::EdramTileTracker tracker;
+  gpu::EdramPassDesc pass_a{};
+  pass_a.color_targets[0] = gpu::EdramSurfaceDesc{
+      .active = true,
+      .edram_base = 0U,
+      .pitch_pixels = 1280U,
+      .height_pixels = 720U,
+      .msaa_samples = gpu::MsaaSamples::k1X,
+      .color_format = gpu::ColorRenderTargetFormat::k_2_10_10_10_FLOAT,
+  };
+  pass_a.depth_target = gpu::EdramSurfaceDesc{
+      .active = true,
+      .is_depth = true,
+      .edram_base = 720U,
+      .pitch_pixels = 1280U,
+      .height_pixels = 720U,
+      .msaa_samples = gpu::MsaaSamples::k1X,
+      .depth_format = gpu::DepthRenderTargetFormat::kD24FS8,
+  };
+  const gpu::EdramTier tier1 = tracker.BeginRenderPass(pass_a);
+
+  // Overlapping depth->color alias at base 720 escalates to Tier-B ROV!
+  gpu::EdramPassDesc pass_alias{};
+  pass_alias.color_targets[0] = pass_a.color_targets[0];
+  pass_alias.color_targets[0].edram_base = 720U;
+  gpu::EdramEscalationReason esc_reason = gpu::EdramEscalationReason::kNone;
+  const gpu::EdramTier tier2 = tracker.BeginRenderPass(pass_alias, &esc_reason);
+  tracker.ClearSurface(pass_alias.color_targets[0]);
+  const gpu::EdramTier tier3 = tracker.BeginRenderPass(pass_a);
+
+  const auto& res_info = mock_backend.resolves[0];
+  const std::uint32_t cp_counts = (static_cast<std::uint32_t>(mock_backend.draws.size()) << 16U) |
+                                  static_cast<std::uint32_t>(mock_backend.resolves.size());
+  const std::uint32_t cp_formats =
+      (static_cast<std::uint32_t>(res_info.source_color_info.color_format()) << 16U) |
+      static_cast<std::uint32_t>(res_info.copy_dest_info.copy_dest_format());
+  const std::uint32_t tier_transitions =
+      (static_cast<std::uint32_t>(tier1) << 24U) | (static_cast<std::uint32_t>(tier2) << 16U) |
+      (static_cast<std::uint32_t>(tier3) << 8U) | (static_cast<std::uint32_t>(esc_reason) & 0xFFU);
+
+  // Optional live Metal 4.1 ROV parity check when requested via --gpu=metal4
+  if (try_live_metal4) {
+    const auto caps = gpu::metal4::ProbeMetal4Capabilities();
+    if (!caps.MeetsMinimumFloor()) {
+      if (require_live_metal4) {
+        suite_res->live_gpu_parity_checked = true;
+        suite_res->live_gpu_parity_passed = false;
+        *err = "Live Apple9 + Metal 4.1 GPU unavailable in current environment";
+        return false;
+      }
+    } else {
+      suite_res->live_gpu_parity_checked = true;
+      gpu::metal4::Metal4Context mctx;
+      gpu::metal4::Metal4BarrierTracker barriers;
+      gpu::metal4::EdramRovEngine rov;
+      if (!mctx.Initialize(&mem) ||
+          !rov.Initialize(mctx, barriers, gpu::metal4::EdramRovConfig{.enable_cpu_readback = true},
+                          &mem) ||
+          !mctx.BeginFrame()) {
+        suite_res->live_gpu_parity_passed = false;
+        *err = "Failed to initialize live Metal4Context + EdramRovEngine";
+        return false;
+      }
+      gpu::metal4::EdramRovClearRequest clr{};
+      clr.rect_x = 0U;
+      clr.rect_y = 0U;
+      clr.rect_width = 80U;
+      clr.rect_height = 16U;
+      clr.msaa_samples = gpu::MsaaSamples::k1X;
+      clr.clear_color = true;
+      clr.color_edram_base = 0U;
+      clr.color_pitch_tiles = 1U;
+      clr.color_format = gpu::ColorRenderTargetFormat::k_2_10_10_10_FLOAT;
+      clr.clear_color_value = {31.875F, 1.0F, 0.25F, 1.0F};
+      clr.clear_depth = true;
+      clr.clear_stencil = true;
+      clr.depth_edram_base = 1U;
+      clr.depth_pitch_tiles = 1U;
+      clr.depth_format = gpu::DepthRenderTargetFormat::kD24FS8;
+      clr.clear_depth_value = 0.75F;
+      clr.clear_stencil_value = 0xA5U;
+      const bool enc_ok = rov.EncodeRovClear(clr);
+      const std::uint64_t fence = mctx.EndAndCommitFrame();
+      const bool wait_ok = (fence != 0U) && mctx.WaitForFence(fence, 5000U);
+      const std::uint32_t gpu_c0 = rov.ReadRawEdramWord(0U);
+      const std::uint32_t gpu_d_col0 =
+          rov.ReadRawEdramWord(gpu::edram_tile_bytes + gpu::EdramDepthTileOffset(0U, 0U));
+      rov.Shutdown();
+      mctx.Shutdown();
+      if (!enc_ok || !wait_ok || gpu_c0 != packed_7e3_hdr || gpu_d_col0 != packed_d24fs8_norm) {
+        suite_res->live_gpu_parity_passed = false;
+        *err = "Live Metal 4.1 ROV eDRAM 7e3 / 20e4 column-swap parity mismatch";
+        return false;
+      }
+      suite_res->live_gpu_parity_passed = true;
+    }
+  }
+
+  const std::array<std::uint32_t, 24U> results = {
+      total_edram_bytes,
+      wrapped_tile,
+      color_off_79_15,
+      sample_off_85_19,
+      rt_7e3_pass,
+      subnormal_7e3_bits,
+      max_7e3_bits,
+      packed_7e3_hdr,
+      packed_d24fs8_norm,
+      (subnorm_20e4_rt << 16U) | 0x005AU,
+      subnorm_20e4_f32_bits,
+      depth_swap_col0_40,
+      depth_swap_col39_79,
+      bpp64_mask,
+      pitch_tiles_fmt10,
+      pitch_tiles_12_and_7,
+      pwl_knot_1_16,
+      pwl_knot_1_8,
+      pwl_knot_1_2,
+      pwl_table_crc,
+      cp_counts,
+      res_info.copy_dest_base_phys,
+      cp_formats,
+      tier_transitions,
+  };
+  out_words->assign(results.begin(), results.end());
+  return true;
+}
+
+// ----------------------------------------------------------------------------
+// Suite 4: hw_xenos_msaa_centroid
+// ----------------------------------------------------------------------------
+[[nodiscard]] bool RunSuiteXenosMsaaCentroid(const toml::table& manifest,
+                                             std::vector<std::uint32_t>* out_words,
+                                             std::string* err) {
+  std::vector<std::uint32_t> ps_ucode_words;
+  if (!ParseRequiredU32Array(manifest, "ps_ucode_words", &ps_ucode_words, err)) {
+    return false;
+  }
+
+  const auto pos1x = gpu::GetXenosMsaaSamplePositions(gpu::MsaaSamples::k1X);
+  const auto pos2x = gpu::GetXenosMsaaSamplePositions(gpu::MsaaSamples::k2X);
+  const auto pos4x = gpu::GetXenosMsaaSamplePositions(gpu::MsaaSamples::k4X);
+  if (pos1x.size() != 1U || pos2x.size() != 2U || pos4x.size() != 4U) {
+    *err = "Unexpected MSAA sample position table count";
+    return false;
+  }
+
+  const auto q16 = [](float v) noexcept -> std::uint32_t {
+    return static_cast<std::uint32_t>(std::lround(v * 16.0F)) & 0xFFU;
+  };
+  const std::uint32_t s1x_q16 = (q16(pos1x[0].x) << 8U) | q16(pos1x[0].y);
+  const std::uint32_t s2x_q16 = (q16(pos2x[0].x) << 24U) | (q16(pos2x[0].y) << 16U) |
+                                (q16(pos2x[1].x) << 8U) | q16(pos2x[1].y);
+  const std::uint32_t s4x_01_q16 = (q16(pos4x[0].x) << 24U) | (q16(pos4x[0].y) << 16U) |
+                                   (q16(pos4x[1].x) << 8U) | q16(pos4x[1].y);
+  const std::uint32_t s4x_23_q16 = (q16(pos4x[2].x) << 24U) | (q16(pos4x[2].y) << 16U) |
+                                   (q16(pos4x[3].x) << 8U) | q16(pos4x[3].y);
+
+  const auto pack_dim = [](gpu::EdramTileSize d) noexcept -> std::uint32_t {
+    return (d.width_px << 16U) | d.height_px;
+  };
+  const std::uint32_t dim_1x_32 = pack_dim(gpu::EdramTileDimensions(gpu::MsaaSamples::k1X, false));
+  const std::uint32_t dim_1x_64 = pack_dim(gpu::EdramTileDimensions(gpu::MsaaSamples::k1X, true));
+  const std::uint32_t dim_2x_32 = pack_dim(gpu::EdramTileDimensions(gpu::MsaaSamples::k2X, false));
+  const std::uint32_t dim_4x_32 = pack_dim(gpu::EdramTileDimensions(gpu::MsaaSamples::k4X, false));
+  const std::uint32_t dim_4x_64 = pack_dim(gpu::EdramTileDimensions(gpu::MsaaSamples::k4X, true));
+
+  const std::uint32_t off_2x_s01 =
+      (gpu::metal4::EdramSampleOffsetBytes(0U, 16U, 0U, 0U, 0U, gpu::MsaaSamples::k2X, false, false)
+       << 16U) |
+      gpu::metal4::EdramSampleOffsetBytes(0U, 16U, 0U, 0U, 1U, gpu::MsaaSamples::k2X, false, false);
+  const std::uint32_t off_4x_s23 =
+      (gpu::metal4::EdramSampleOffsetBytes(0U, 32U, 0U, 0U, 2U, gpu::MsaaSamples::k4X, false, false)
+       << 16U) |
+      gpu::metal4::EdramSampleOffsetBytes(0U, 32U, 0U, 0U, 3U, gpu::MsaaSamples::k4X, false, false);
+
+  // SQ_INTERPOLATOR_CNTL + SQ_CONTEXT_MISC + RB_SURFACE_INFO qualifier derivation & MSL 4.1
+  gpu::RegisterFile regs;
+  regs.Write(gpu::Register::kSqInterpolatorCntl, (0xFFFEU << 16U) | 0xFFFCU);
+  const auto m_1x = gpu::ucode::ComputeInterpolatorQualifierMasks(regs);
+
+  regs.Write(gpu::Register::kRbSurfaceInfo, static_cast<std::uint32_t>(gpu::MsaaSamples::k4X)
+                                                << 16U);
+  gpu::SqContextMisc misc{};
+  misc.set_sc_sample_cntl(2U);  // kCentroidsAndCenters
+  regs.Write(gpu::Register::kSqContextMisc, misc.raw);
+  regs.Write(gpu::Register::kSqInterpolatorCntl, (0xFFFCU << 16U) | 0xFFFAU);
+  const auto m_4x_mixed = gpu::ucode::ComputeInterpolatorQualifierMasks(regs);
+
+  regs.Write(gpu::Register::kSqContextMisc, 0U);  // kCentroidsOnly
+  const auto m_4x_all = gpu::ucode::ComputeInterpolatorQualifierMasks(regs);
+
+  gpu::ucode::EmitOptions emit_opts{};
+  emit_opts.interpolator_flat_mask = 0x0001U;
+  emit_opts.interpolator_centroid_mask = 0x0002U;
+  const auto compiled =
+      gpu::ucode::CompileUcodeToMsl4(ps_ucode_words, gpu::ucode::ShaderType::kPixel, emit_opts);
+  if (!compiled.ok) {
+    *err = "CompileUcodeToMsl4 failed on Suite 4 PS: " + compiled.error;
+    return false;
+  }
+  const bool has_flat_0 =
+      compiled.msl_source.find("float4 interp0 [[user(interp0), flat]];") != std::string::npos;
+  const bool has_centroid_1 =
+      compiled.msl_source.find("float4 interp1 [[user(interp1), centroid_perspective]];") !=
+      std::string::npos;
+  const bool has_smooth_2 =
+      compiled.msl_source.find("float4 interp2 [[user(interp2)]];") != std::string::npos;
+  const std::uint32_t msl_qual_flags =
+      (has_flat_0 ? 1U : 0U) | (has_centroid_1 ? 2U : 0U) | (has_smooth_2 ? 4U : 0U);
+
+  // MSAA 7e3 resolve sample filter + exp_bias evaluation
+  const std::array<std::uint32_t, 4U> raw_samples = {
+      gpu::Pack7e3Rgb10A2(gpu::Float4{.x = 0.5F, .y = 1.0F, .z = 2.0F, .w = 1.0F}),
+      gpu::Pack7e3Rgb10A2(gpu::Float4{.x = 1.5F, .y = 3.0F, .z = 4.0F, .w = 1.0F}),
+      gpu::Pack7e3Rgb10A2(gpu::Float4{.x = 2.5F, .y = 5.0F, .z = 6.0F, .w = 1.0F}),
+      gpu::Pack7e3Rgb10A2(gpu::Float4{.x = 3.5F, .y = 7.0F, .z = 8.0F, .w = 1.0F}),
+  };
+  const auto eval_resolve_red = [&](gpu::CopySampleSelect sel, std::int32_t exp_bias) -> float {
+    const auto s0 = gpu::Unpack7e3Rgb10A2(raw_samples[0]).x;
+    const auto s1 = gpu::Unpack7e3Rgb10A2(raw_samples[1]).x;
+    const auto s2 = gpu::Unpack7e3Rgb10A2(raw_samples[2]).x;
+    const auto s3 = gpu::Unpack7e3Rgb10A2(raw_samples[3]).x;
+    float v = s0;
+    switch (sel) {
+      case gpu::CopySampleSelect::kSample0:
+        v = s0;
+        break;
+      case gpu::CopySampleSelect::kSample1:
+        v = s1;
+        break;
+      case gpu::CopySampleSelect::kSample2:
+        v = s2;
+        break;
+      case gpu::CopySampleSelect::kSample3:
+        v = s3;
+        break;
+      case gpu::CopySampleSelect::kAverage2Samples01:
+        v = 0.5F * (s0 + s1);
+        break;
+      case gpu::CopySampleSelect::kAverage2Samples23:
+        v = 0.5F * (s2 + s3);
+        break;
+      case gpu::CopySampleSelect::kAverage4Samples:
+        v = 0.25F * (s0 + s1 + s2 + s3);
+        break;
+    }
+    return std::ldexp(v, exp_bias);
+  };
+
+  const std::array<std::uint32_t, 20U> results = {
+      s1x_q16,
+      s2x_q16,
+      s4x_01_q16,
+      s4x_23_q16,
+      dim_1x_32,
+      dim_1x_64,
+      dim_2x_32,
+      dim_4x_32,
+      dim_4x_64,
+      off_2x_s01,
+      off_4x_s23,
+      (static_cast<std::uint32_t>(m_1x.flat_mask) << 16U) | m_1x.centroid_mask,
+      (static_cast<std::uint32_t>(m_4x_mixed.flat_mask) << 16U) | m_4x_mixed.centroid_mask,
+      (static_cast<std::uint32_t>(m_4x_all.flat_mask) << 16U) | m_4x_all.centroid_mask,
+      msl_qual_flags,
+      std::bit_cast<std::uint32_t>(eval_resolve_red(gpu::CopySampleSelect::kSample1, 0)),
+      std::bit_cast<std::uint32_t>(eval_resolve_red(gpu::CopySampleSelect::kAverage2Samples01, 0)),
+      std::bit_cast<std::uint32_t>(eval_resolve_red(gpu::CopySampleSelect::kAverage2Samples23, 0)),
+      std::bit_cast<std::uint32_t>(eval_resolve_red(gpu::CopySampleSelect::kAverage4Samples, 0)),
+      std::bit_cast<std::uint32_t>(eval_resolve_red(gpu::CopySampleSelect::kAverage4Samples, 1)),
+  };
+  out_words->assign(results.begin(), results.end());
+  return true;
+}
+
+// ----------------------------------------------------------------------------
+// Suite 5: hw_xenos_alu_cube_kill
+// ----------------------------------------------------------------------------
+[[nodiscard]] std::array<float, 4U> EvalXenosCubeRef(std::array<float, 4U> a,
+                                                     std::array<float, 4U> b) noexcept {
+  const float ax = std::fabs(a[2]);
+  const float ay = std::fabs(a[3]);
+  const float az = std::fabs(a[0]);
+  if (az >= ax && az >= ay) {
+    const float face = (a[0] < 0.0F) ? 5.0F : 4.0F;
+    const float sc = (a[0] < 0.0F) ? -b[1] : b[1];
+    return {-b[0], sc, 2.0F * a[0], face};
+  }
+  if (ay >= ax) {
+    const float face = (a[3] < 0.0F) ? 3.0F : 2.0F;
+    const float tc = (a[3] < 0.0F) ? -b[2] : b[2];
+    return {tc, b[1], 2.0F * a[3], face};
+  }
+  const float face = (a[2] < 0.0F) ? 1.0F : 0.0F;
+  const float sc = (a[2] < 0.0F) ? b[2] : -b[2];
+  return {-b[0], sc, 2.0F * a[2], face};
+}
+
+[[nodiscard]] std::array<float, 3U> EvalXenosCubeFaceUvToDirRef(float s_biased, float t_biased,
+                                                                float face_id) noexcept {
+  const float u = (s_biased - 1.5F) * 2.0F;
+  const float v = (t_biased - 1.5F) * 2.0F;
+  const float safe_face = std::isfinite(face_id) ? face_id : 0.0F;
+  const auto face =
+      static_cast<std::uint32_t>(std::clamp(std::floor(safe_face + 0.5F), 0.0F, 5.0F));
+  switch (face) {
+    case 0U:
+      return {1.0F, -v, -u};
+    case 1U:
+      return {-1.0F, -v, u};
+    case 2U:
+      return {u, 1.0F, v};
+    case 3U:
+      return {u, -1.0F, -v};
+    case 4U:
+      return {u, -v, 1.0F};
+    default:
+      return {-u, -v, -1.0F};
+  }
+}
+
+[[nodiscard]] bool RunSuiteXenosAluCubeKill(const toml::table& manifest,
+                                            std::vector<std::uint32_t>* out_words,
+                                            std::string* err) {
+  std::vector<std::uint32_t> cf_addr_vs_words;
+  std::vector<std::uint32_t> alu_cube_kill_ps_words;
+  if (!ParseRequiredU32Array(manifest, "cf_addr_vs_words", &cf_addr_vs_words, err) ||
+      !ParseRequiredU32Array(manifest, "alu_cube_kill_ps_words", &alu_cube_kill_ps_words, err)) {
+    return false;
+  }
+
+  // 1. Additive EncodeAluSwizzle invariants (Field Note #5)
+  using gpu::ucode::SwizzleChannel;
+  const std::uint8_t swiz_xyzw = gpu::ucode::EncodeAluSwizzle(
+      {SwizzleChannel::kX, SwizzleChannel::kY, SwizzleChannel::kZ, SwizzleChannel::kW});
+  const std::uint8_t swiz_xxxx = gpu::ucode::EncodeAluSwizzle(
+      {SwizzleChannel::kX, SwizzleChannel::kX, SwizzleChannel::kX, SwizzleChannel::kX});
+  const std::uint8_t swiz_zyxw = gpu::ucode::EncodeAluSwizzle(
+      {SwizzleChannel::kZ, SwizzleChannel::kY, SwizzleChannel::kX, SwizzleChannel::kW});
+  const std::uint8_t swiz_wwww = gpu::ucode::EncodeAluSwizzle(
+      {SwizzleChannel::kW, SwizzleChannel::kW, SwizzleChannel::kW, SwizzleChannel::kW});
+  const std::uint32_t swiz_packed = (static_cast<std::uint32_t>(swiz_xyzw) << 24U) |
+                                    (static_cast<std::uint32_t>(swiz_xxxx) << 16U) |
+                                    (static_cast<std::uint32_t>(swiz_zyxw) << 8U) |
+                                    static_cast<std::uint32_t>(swiz_wwww);
+
+  // 2. CF word 1 bit 11 AddressingMode (0 = kAbsolute, 1 = kRelative, Field Note #19)
+  const auto cf_pair = gpu::ucode::UnpackControlFlowPair(gpu::ucode::RawInstructionSlot{
+      .dword_0 = cf_addr_vs_words[3],
+      .dword_1 = cf_addr_vs_words[4],
+      .dword_2 = cf_addr_vs_words[5],
+  });
+  const auto cf_abs = gpu::ucode::DecodeControlFlow(cf_pair[0]);
+  const auto cf_rel = gpu::ucode::DecodeControlFlow(gpu::ucode::RawControlFlowWord{
+      .dword_0 = 0x00004007U,
+      .dword_1 = static_cast<std::uint16_t>(0xB800U),
+  });
+  const auto vs_compiled =
+      gpu::ucode::CompileUcodeToMsl4(cf_addr_vs_words, gpu::ucode::ShaderType::kVertex);
+  if (!vs_compiled.ok) {
+    *err = "CompileUcodeToMsl4 failed on raw XDK CF addressing VS: " + vs_compiled.error;
+    return false;
+  }
+  const bool vs_structured_clean = (vs_compiled.msl_source.find("cf_pc") == std::string::npos) &&
+                                   (vs_compiled.msl_source.find("else {") != std::string::npos);
+  const std::uint32_t cf_addr_flags = (static_cast<std::uint32_t>(cf_abs.addressing_mode) << 16U) |
+                                      (static_cast<std::uint32_t>(cf_rel.addressing_mode) << 8U) |
+                                      (vs_structured_clean ? 1U : 0U);
+
+  // 3. Decode -> Analyze -> EmitMsl4 on raw hex PS (cube + tfetchCube + addsc0/subsc0/mulsc1 +
+  //    eM0..eM3 + zero-write-mask kill_gt) in both Tier-A and Tier-B ROV modes!
+  const auto dec_res =
+      gpu::ucode::DecodeShader(alu_cube_kill_ps_words, gpu::ucode::ShaderType::kPixel);
+  if (!dec_res.ok) {
+    *err = "UcodeDecoder::DecodeShader failed on Suite 5 PS: " + dec_res.error;
+    return false;
+  }
+  const auto lift_no_opt = gpu::ucode::AnalyzeAndLiftShader(
+      dec_res.shader, gpu::ucode::AnalyzeOptions{.run_optimizations = false});
+  const auto lift_opt = gpu::ucode::AnalyzeAndLiftShader(
+      dec_res.shader, gpu::ucode::AnalyzeOptions{.run_optimizations = true});
+  if (!lift_no_opt.ok || !lift_opt.ok) {
+    *err = "UcodeAnalyzer::AnalyzeAndLiftShader failed on Suite 5 PS";
+    return false;
+  }
+  const auto emit_tier_a = gpu::ucode::EmitMsl4(lift_no_opt.module);
+  const auto emit_tier_a_opt = gpu::ucode::EmitMsl4(lift_opt.module);
+  gpu::ucode::EmitOptions rov_opts{};
+  rov_opts.rov_edram_mode = true;
+  const auto emit_tier_b = gpu::ucode::EmitMsl4(lift_opt.module, rov_opts);
+  if (!emit_tier_a.ok || !emit_tier_a_opt.ok || !emit_tier_b.ok) {
+    *err = "Msl4Emitter::EmitMsl4 failed on Suite 5 PS";
+    return false;
+  }
+
+  // Verify scalar-const W/X lane convention (addsc0, subsc0, mulsc1)
+  const bool has_addsc0 =
+      emit_tier_a.msl_source.find("(float_consts[254].z + r[2].y)") != std::string::npos;
+  const bool has_subsc0 =
+      emit_tier_a.msl_source.find("(float_consts[255].x - r[0].y)") != std::string::npos;
+  const bool has_mulsc1 =
+      emit_tier_a.msl_source.find("xenos_mul(fabs(float_consts[10].w), r[5].x)") !=
+          std::string::npos ||
+      emit_tier_a.msl_source.find("(fabs(float_consts[10].w) * r[5].x)") != std::string::npos;
+  const std::uint32_t scalar_const_flags =
+      (has_addsc0 ? 1U : 0U) | (has_subsc0 ? 2U : 0U) | (has_mulsc1 ? 4U : 0U);
+
+  // Verify cube + tfetchCube + killed-pixel XelloPsMemExportQueue suppression across eM0..eM3!
+  const bool has_cube_helpers =
+      emit_tier_a_opt.msl_source.find("inline float4 xenos_cube(") != std::string::npos &&
+      emit_tier_a_opt.msl_source.find("inline float3 xenos_cube_face_uv_to_dir(") !=
+          std::string::npos;
+  const bool has_ps_memexport_guard =
+      emit_tier_a_opt.memexport_info.active &&
+      emit_tier_a_opt.memexport_info.data_register_mask == 0x0FU &&  // eM0..eM3!
+      emit_tier_a_opt.msl_source.find("XelloPsMemExportQueue memexport_ps_q = {};") !=
+          std::string::npos &&
+      emit_tier_a_opt.msl_source.find("xenos_ps_memexport_stage(") != std::string::npos &&
+      emit_tier_a_opt.msl_source.find("memexport_killed = true; memexport_ps_q.count = 0u;") !=
+          std::string::npos &&
+      emit_tier_a_opt.msl_source.find("!memexport_killed") != std::string::npos &&
+      emit_tier_a_opt.msl_source.find("xenos_ps_memexport_commit_all(") != std::string::npos &&
+      emit_tier_b.msl_source.find("!memexport_killed") != std::string::npos &&
+      emit_tier_b.msl_source.find("!out.killed") != std::string::npos;
+  const std::uint32_t ps_kill_memexport_flags =
+      (has_cube_helpers ? 1U : 0U) | (has_ps_memexport_guard ? 2U : 0U) |
+      (static_cast<std::uint32_t>(emit_tier_a_opt.memexport_info.data_register_mask) << 8U);
+
+  // 4. CPU reference evaluation of Xenos CUBEv <-> xenos_cube_face_uv_to_dir across all 6 faces
+  const std::array<std::array<float, 3U>, 6U> face_test_dirs = {{
+      {2.0F, 0.5F, -1.0F},    // Face 0 (+X): normalized major = (1.0, +0.25, -0.5)
+      {-4.0F, -1.0F, 2.0F},   // Face 1 (-X): normalized major = (-1.0, -0.25, +0.5)
+      {1.5F, 3.0F, -0.75F},   // Face 2 (+Y): normalized major = (+0.5, 1.0, -0.25)
+      {-1.5F, -3.0F, 0.75F},  // Face 3 (-Y): normalized major = (-0.5, -1.0, +0.25)
+      {0.5F, -1.0F, 2.0F},    // Face 4 (+Z): normalized major = (+0.25, -0.5, 1.0)
+      {-0.5F, 1.0F, -2.0F},   // Face 5 (-Z): normalized major = (-0.25, +0.5, -1.0)
+  }};
+
+  std::uint32_t face_ids_packed = 0U;
+  std::uint32_t exact_roundtrip_mask = 0U;
+  std::array<std::uint32_t, 6U> face_dir_hashes{};
+  for (std::uint32_t f = 0U; f < 6U; ++f) {
+    const float x = face_test_dirs[f][0];
+    const float y = face_test_dirs[f][1];
+    const float z = face_test_dirs[f][2];
+    const auto cube_out = EvalXenosCubeRef({z, z, x, y}, {y, x, z, z});
+    const auto face_id = static_cast<std::uint32_t>(std::lround(cube_out[3]));
+    face_ids_packed |= ((face_id & 0xFU) << (f * 4U));
+
+    const float inv_2ma = 1.0F / std::fabs(cube_out[2]);
+    const float s_biased = (cube_out[1] * inv_2ma) + 1.5F;
+    const float t_biased = (cube_out[0] * inv_2ma) + 1.5F;
+    const auto recon = EvalXenosCubeFaceUvToDirRef(s_biased, t_biased, cube_out[3]);
+
+    const float ma = std::max({std::fabs(x), std::fabs(y), std::fabs(z)});
+    const float ex = x / ma;
+    const float ey = y / ma;
+    const float ez = z / ma;
+    if (std::fabs(recon[0] - ex) <= 1e-6F && std::fabs(recon[1] - ey) <= 1e-6F &&
+        std::fabs(recon[2] - ez) <= 1e-6F && face_id == f) {
+      exact_roundtrip_mask |= (1U << f);
+    }
+    const std::array<std::uint32_t, 3U> dir_bits = {
+        std::bit_cast<std::uint32_t>(recon[0]),
+        std::bit_cast<std::uint32_t>(recon[1]),
+        std::bit_cast<std::uint32_t>(recon[2]),
+    };
+    face_dir_hashes[f] = ComputeBigEndianWordsCrc32(dir_bits);
+  }
+
+  const std::array<std::uint32_t, 12U> results = {
+      swiz_packed,        cf_addr_flags,        scalar_const_flags, ps_kill_memexport_flags,
+      face_ids_packed,    exact_roundtrip_mask, face_dir_hashes[0], face_dir_hashes[1],
+      face_dir_hashes[2], face_dir_hashes[3],   face_dir_hashes[4], face_dir_hashes[5],
+  };
+  out_words->assign(results.begin(), results.end());
+  return true;
+}
+
+// ----------------------------------------------------------------------------
+// Suite 6: hw_xenos_memexport_tess
+// ----------------------------------------------------------------------------
+[[nodiscard]] bool RunSuiteXenosMemexportTess(const toml::table& manifest,
+                                              std::vector<std::uint32_t>* out_words,
+                                              std::string* err) {
+  std::vector<std::uint32_t> vs_memexport_words;
+  std::vector<std::uint32_t> pm4_words;
+  if (!ParseRequiredU32Array(manifest, "vs_memexport_words", &vs_memexport_words, err) ||
+      !ParseRequiredU32Array(manifest, "pm4_words", &pm4_words, err)) {
+    return false;
+  }
+
+  // 1. 0x4B000000 constant-bias eA + const0100 stream descriptor + dirty range clamping
+  constexpr std::uint32_t ea_x_elem_42 = 0x4B000000U | 42U;
+  constexpr std::uint32_t ea_y_const0100_c12 = 0x4B000000U | 12U;
+  const std::uint32_t decoded_elem_idx = ea_x_elem_42 & 0x007FFFFFU;
+  const std::uint32_t decoded_const_idx =
+      ((ea_y_const0100_c12 & 0xFF800000U) == 0x4B000000U) ? (ea_y_const0100_c12 & 0xFFU) : 0U;
+
+  const gpu::ucode::MemExportStreamDesc stream_desc{
+      .base_address_bytes = 0x02400000U,
+      .max_elements = 256U,
+      .format = gpu::ucode::MemExportFormat::k_32_32_32_32_FLOAT,
+      .endian = gpu::ucode::Endian::k8in32,
+      .is_signed = false,
+      .is_normalized = false,
+      .swap_rb = false,
+      .element_stride_dwords = 4U,
+      .exp_adjust = 0,
+  };
+  const auto packed_stream = gpu::ucode::PackMemExportStreamConstant(stream_desc);
+  const auto dirty_range = gpu::ucode::ComputeMemExportDirtyRange(packed_stream, 0U);
+
+  // 2. Rasterization-disabled `vertex void xenos_vs_memexport_main` (Field Note #4) +
+  //    compute memexport + tessellation domain + mesh callable VS
+  gpu::ucode::EmitOptions void_vs_opts{};
+  void_vs_opts.rasterization_disabled_memexport = true;
+  const auto void_vs = gpu::ucode::CompileUcodeToMsl4(
+      vs_memexport_words, gpu::ucode::ShaderType::kVertex, void_vs_opts);
+
+  gpu::ucode::EmitOptions cs_opts{};
+  cs_opts.compute_memexport_mode = true;
+  const auto cs_vs =
+      gpu::ucode::CompileUcodeToMsl4(vs_memexport_words, gpu::ucode::ShaderType::kVertex, cs_opts);
+
+  gpu::ucode::EmitOptions tess_opts{};
+  tess_opts.tessellation_domain_mode = true;
+  const auto tess_vs = gpu::ucode::CompileUcodeToMsl4(vs_memexport_words,
+                                                      gpu::ucode::ShaderType::kVertex, tess_opts);
+
+  gpu::ucode::EmitOptions mesh_opts{};
+  mesh_opts.emit_mesh_callable_vs = true;
+  const auto mesh_vs = gpu::ucode::CompileUcodeToMsl4(vs_memexport_words,
+                                                      gpu::ucode::ShaderType::kVertex, mesh_opts);
+
+  if (!void_vs.ok || !cs_vs.ok || !tess_vs.ok || !mesh_vs.ok) {
+    *err = "CompileUcodeToMsl4 failed on Suite 6 VS memexport/tessellation variants";
+    return false;
+  }
+
+  const bool void_vs_sig_ok =
+      void_vs.is_rasterization_disabled_memexport &&
+      void_vs.entry_point_name == "xenos_vs_memexport_main" && void_vs.memexport_info.active &&
+      void_vs.memexport_info.requires_device_alias_barrier &&
+      void_vs.memexport_info.requires_shared_event_signal &&
+      void_vs.memexport_info.stream_const_indices[0] == 12 &&
+      void_vs.msl_source.find("vertex void xenos_vs_memexport_main(") != std::string::npos &&
+      void_vs.msl_source.find("device uint* guest_ram [[buffer(3)]]") != std::string::npos &&
+      void_vs.msl_source.find("[[position") == std::string::npos &&
+      void_vs.msl_source.find("return out;") == std::string::npos;
+  const bool other_modes_ok =
+      cs_vs.is_compute_memexport &&
+      cs_vs.msl_source.find("kernel void xenos_cs_memexport_main(") != std::string::npos &&
+      tess_vs.is_tessellation_domain &&
+      tess_vs.msl_source.find("xenos_domain_eval(") != std::string::npos &&
+      mesh_vs.is_mesh_callable_vs &&
+      mesh_vs.msl_source.find("[[mesh]] void xenos_vs_mesh_main(") != std::string::npos;
+  const auto stream_c0 = static_cast<std::uint32_t>(
+      static_cast<std::uint8_t>(void_vs.memexport_info.stream_const_indices[0]));
+  const std::uint32_t msl_mode_flags =
+      (void_vs_sig_ok ? 1U : 0U) | (other_modes_ok ? 2U : 0U) |
+      (static_cast<std::uint32_t>(void_vs.memexport_info.data_register_mask) << 8U) |
+      (stream_c0 << 16U);
+
+  // 3. Primitive & tessellation index expansion + CommandProcessor dispatch
+  std::vector<std::uint32_t> quad_indices;
+  gpu::PrimitiveType quad_dst = gpu::PrimitiveType::kNone;
+  const std::array<std::uint16_t, 4U> quad_src_be = {
+      std::byteswap(static_cast<std::uint16_t>(10U)),
+      std::byteswap(static_cast<std::uint16_t>(11U)),
+      std::byteswap(static_cast<std::uint16_t>(12U)),
+      std::byteswap(static_cast<std::uint16_t>(13U)),
+  };
+  const auto quad_conv = gpu::ConvertPrimitiveIndices(
+      gpu::PrimitiveType::kQuadList, gpu::IndexFormat::kInt16, gpu::Endian::k8in16,
+      std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(quad_src_be.data()),
+                                    quad_src_be.size() * sizeof(std::uint16_t)),
+      4U, false, 0xFFFFU, quad_indices, &quad_dst);
+  const std::uint32_t quad_crc = ComputeBigEndianWordsCrc32(quad_indices);
+
+  std::vector<std::uint32_t> rect_indices;
+  std::vector<gpu::RectListSynthesisRecord> rect_records;
+  gpu::PrimitiveType rect_dst = gpu::PrimitiveType::kNone;
+  const std::array<std::uint16_t, 3U> rect_src_be = {
+      std::byteswap(static_cast<std::uint16_t>(4U)),
+      std::byteswap(static_cast<std::uint16_t>(5U)),
+      std::byteswap(static_cast<std::uint16_t>(6U)),
+  };
+  const auto rect_conv = gpu::ConvertPrimitiveIndices(
+      gpu::PrimitiveType::kRectangleList, gpu::IndexFormat::kInt16, gpu::Endian::k8in16,
+      std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(rect_src_be.data()),
+                                    rect_src_be.size() * sizeof(std::uint16_t)),
+      3U, false, 0xFFFFU, rect_indices, &rect_dst, &rect_records);
+  const std::uint32_t rect_crc = ComputeBigEndianWordsCrc32(rect_indices);
+  const gpu::Float4 v3_extrap = gpu::ExtrapolateRectangleListVertex(
+      gpu::Float4{.x = -1.0F, .y = 1.0F, .z = 0.5F, .w = 1.0F},
+      gpu::Float4{.x = 1.0F, .y = 1.0F, .z = 0.5F, .w = 1.0F},
+      gpu::Float4{.x = -1.0F, .y = -1.0F, .z = 0.5F, .w = 1.0F});
+
+  // Non-restart 0xFFFF strip promotion vs restart 0xFFFF -> 0xFFFFFFFF
+  const std::array<std::uint16_t, 4U> strip_src_be = {
+      std::byteswap(static_cast<std::uint16_t>(1U)),
+      std::byteswap(static_cast<std::uint16_t>(2U)),
+      std::byteswap(static_cast<std::uint16_t>(0xFFFFU)),
+      std::byteswap(static_cast<std::uint16_t>(3U)),
+  };
+  std::vector<std::uint32_t> strip_no_reset;
+  std::vector<std::uint32_t> strip_with_reset;
+  const auto strip_conv_no_rst = gpu::ConvertPrimitiveIndices(
+      gpu::PrimitiveType::kTriangleStrip, gpu::IndexFormat::kInt16, gpu::Endian::k8in16,
+      std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(strip_src_be.data()),
+                                    strip_src_be.size() * sizeof(std::uint16_t)),
+      4U, /*reset_enabled=*/false, 0xFFFFU, strip_no_reset, nullptr);
+  const auto strip_conv_rst = gpu::ConvertPrimitiveIndices(
+      gpu::PrimitiveType::kTriangleStrip, gpu::IndexFormat::kInt16, gpu::Endian::k8in16,
+      std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(strip_src_be.data()),
+                                    strip_src_be.size() * sizeof(std::uint16_t)),
+      4U, /*reset_enabled=*/true, 0xFFFFU, strip_with_reset, nullptr);
+
+  // Execute PM4 memexport + tessellation draw stream through CommandProcessor
+  memory::Memory mem;
+  if (!mem.Initialize(memory::MemoryConfig{.protect_zero = true})) {
+    *err = "Failed to initialize Memory for Suite 6 CommandProcessor";
+    return false;
+  }
+  const std::uint32_t ib_guest =
+      mem.AllocatePhysical(0x10000U, 4096U, memory::PageAccess::kReadWrite);
+  for (std::size_t i = 0U; i < pm4_words.size(); ++i) {
+    mem.Write<std::uint32_t>(ib_guest + static_cast<std::uint32_t>(i * 4U), pm4_words[i]);
+  }
+  GoldenMockCommandBackend mock_backend;
+  gpu::CommandProcessor cp(&mem, &mock_backend);
+  if (!cp.ExecuteIndirectBuffer(memory::Memory::PhysicalMirrorToPhysical(ib_guest),
+                                static_cast<std::uint32_t>(pm4_words.size()))) {
+    *err = "CommandProcessor::ExecuteIndirectBuffer failed on Suite 6 PM4 stream";
+    return false;
+  }
+  if (mock_backend.draws.size() != 3U) {
+    *err = "Expected 3 draws (memexport point, rect list, quad patch) from Suite 6 PM4 stream";
+    return false;
+  }
+
+  const auto mode_ctrl =
+      gpu::RbModeControl{.raw = cp.register_file().Read(gpu::Register::kRbModeControl)};
+  const std::uint32_t cp_draw_summary =
+      (static_cast<std::uint32_t>(mode_ctrl.edram_mode()) << 24U) |
+      (static_cast<std::uint32_t>(mock_backend.draws[0].primitive_type) << 16U) |
+      (static_cast<std::uint32_t>(mock_backend.draws[1].primitive_type) << 8U) |
+      static_cast<std::uint32_t>(mock_backend.draws[2].primitive_type);
+
+  const std::array<std::uint32_t, 16U> results = {
+      (decoded_elem_idx << 16U) | decoded_const_idx,
+      packed_stream[0],
+      dirty_range.physical_base_bytes,
+      dirty_range.size_bytes,
+      msl_mode_flags,
+      (quad_conv.output_index_count << 16U) | quad_conv.primitive_count,
+      quad_crc,
+      (rect_conv.output_index_count << 16U) | rect_conv.rect_v3_base_index,
+      rect_crc,
+      std::bit_cast<std::uint32_t>(v3_extrap.x),
+      std::bit_cast<std::uint32_t>(v3_extrap.y),
+      strip_no_reset[2],
+      strip_with_reset[2],
+      (strip_conv_no_rst.primitive_count << 16U) | strip_conv_rst.primitive_count,
+      gpu::IsPatchPrimitiveType(mock_backend.draws[2].primitive_type) ? 1U : 0U,
+      cp_draw_summary,
+  };
+  out_words->assign(results.begin(), results.end());
+  return true;
+}
+
+// ----------------------------------------------------------------------------
+// Suite 7: hw_xma2_loop_straddle
+// ----------------------------------------------------------------------------
+class XmaBitWriter {
+ public:
+  void WriteBits(std::uint32_t value, std::uint32_t count) {
+    for (std::uint32_t i = 0U; i < count; ++i) {
+      const std::uint32_t shift = count - 1U - i;
+      WriteBit((value >> shift) & 1U);
+    }
+  }
+
+  void WriteBit(std::uint32_t bit) {
+    const std::size_t byte_idx = bit_pos_ >> 3U;
+    const std::uint32_t bit_shift = 7U - (bit_pos_ & 7U);
+    if (byte_idx >= bytes_.size()) {
+      bytes_.resize(byte_idx + 1U, 0U);
+    }
+    if ((bit & 1U) != 0U) {
+      bytes_[byte_idx] |= static_cast<std::uint8_t>(1U << bit_shift);
+    }
+    ++bit_pos_;
+  }
+
+  [[nodiscard]] std::uint32_t bit_count() const noexcept { return bit_pos_; }
+  [[nodiscard]] std::uint32_t ReadBit(std::uint32_t idx) const noexcept {
+    return (static_cast<std::uint32_t>(bytes_[idx >> 3U]) >> (7U - (idx & 7U))) & 1U;
+  }
+
+ private:
+  std::vector<std::uint8_t> bytes_;
+  std::uint32_t bit_pos_ = 0U;
+};
+
+[[nodiscard]] XmaBitWriter BuildCleanRoomXma2MonoFrame(bool more_frames) {
+  XmaBitWriter bw;
+  bw.WriteBits(31U, 15U);  // 15-bit frame length prefix (31 bits total)
+  bw.WriteBit(1U);         // fixed_channel_layout = 1
+  bw.WriteBit(0U);         // max_subframe_len_bit = 0 -> 512 samples
+  bw.WriteBits(0U, 8U);    // drc_gain = 0
+  bw.WriteBit(0U);         // has_trim = 0
+  bw.WriteBit(0U);         // ext_header = 0
+  bw.WriteBit(0U);         // reserved = 0
+  bw.WriteBit(0U);         // transmit_coefs[0] = 0
+  bw.WriteBit(0U);         // 1-bit frame pad
+  bw.WriteBit(more_frames ? 1U : 0U);
+  return bw;
+}
+
+void WriteXmaPacketBit(std::array<std::uint8_t, apu::xma_packet_size_bytes>* pkt,
+                       std::uint32_t bit_index, std::uint32_t bit_val) noexcept {
+  const std::uint32_t byte_idx = bit_index >> 3U;
+  const std::uint32_t shift = 7U - (bit_index & 7U);
+  if (bit_val != 0U) {
+    (*pkt)[byte_idx] |= static_cast<std::uint8_t>(1U << shift);
+  } else {
+    (*pkt)[byte_idx] &= static_cast<std::uint8_t>(~(1U << shift));
+  }
+}
+
+void WriteXmaPacketBits(std::array<std::uint8_t, apu::xma_packet_size_bytes>* pkt,
+                        std::uint32_t start_bit, std::uint32_t value,
+                        std::uint32_t count) noexcept {
+  for (std::uint32_t i = 0U; i < count; ++i) {
+    WriteXmaPacketBit(pkt, start_bit + i, (value >> (count - 1U - i)) & 1U);
+  }
+}
+
+[[nodiscard]] bool RunSuiteXma2LoopStraddle(const toml::table& manifest,
+                                            std::vector<std::uint32_t>* out_words,
+                                            std::string* err) {
+  std::uint32_t inf_loop_ticks = 0U;
+  std::uint32_t inf_subframe_start = 0U;
+  std::uint32_t inf_subframe_end = 0U;
+  std::uint32_t fin_loop_count = 0U;
+  std::uint32_t fin_subframe_start = 0U;
+  std::uint32_t fin_subframe_end = 0U;
+  if (!ParseRequiredU32(manifest, "infinite_loop_ticks", &inf_loop_ticks, err) ||
+      !ParseRequiredU32(manifest, "infinite_loop_subframe_start", &inf_subframe_start, err) ||
+      !ParseRequiredU32(manifest, "infinite_loop_subframe_end", &inf_subframe_end, err) ||
+      !ParseRequiredU32(manifest, "finite_loop_count", &fin_loop_count, err) ||
+      !ParseRequiredU32(manifest, "finite_loop_subframe_start", &fin_subframe_start, err) ||
+      !ParseRequiredU32(manifest, "finite_loop_subframe_end", &fin_subframe_end, err)) {
+    return false;
+  }
+
+  memory::Memory mem;
+  if (!mem.Initialize(memory::MemoryConfig{.protect_zero = true})) {
+    *err = "Failed to initialize Memory for XMA2 loop straddle suite";
+    return false;
+  }
+
+  const std::uint32_t ctx_guest =
+      mem.AllocatePhysical(0x10000U, 4096U, memory::PageAccess::kReadWrite);
+  const std::uint32_t in_buf0 =
+      mem.AllocatePhysical(0x10000U, 4096U, memory::PageAccess::kReadWrite);
+  const std::uint32_t in_buf1 =
+      mem.AllocatePhysical(0x10000U, 4096U, memory::PageAccess::kReadWrite);
+  const std::uint32_t out_buf =
+      mem.AllocatePhysical(0x10000U, 4096U, memory::PageAccess::kReadWrite);
+  if (ctx_guest == 0U || in_buf0 == 0U || in_buf1 == 0U || out_buf == 0U) {
+    *err = "Failed to allocate guest XMA2 buffers";
+    return false;
+  }
+
+  // Build 2 packets in input_buffer_0 + 1 packet in input_buffer_1:
+  // - buf0 pkt0: Frame 0 at bit 32 (loop_start = 32), followed by 0x7FFF -> advances to pkt1.
+  // - buf0 pkt1: Frame 1 starts at bit 16368 of pkt1 (bit 32752 of buf0: 16 bits in buf0 +
+  //   15 continuation bits at bit 32..46 of buf1 pkt0 -> straddling input_buffer_0 ->
+  //   input_buffer_1!).
+  // - buf1 pkt0: 15 continuation bits of Frame 1 at bits 32..46, then Frame 2 at bits 47..77,
+  //   then 0x7FFF with packet_skip_count = 0xFF (EOS).
+  std::array<std::uint8_t, apu::xma_packet_size_bytes> b0_p0{};
+  std::array<std::uint8_t, apu::xma_packet_size_bytes> b0_p1{};
+  std::array<std::uint8_t, apu::xma_packet_size_bytes> b1_p0{};
+
+  const XmaBitWriter frame0 = BuildCleanRoomXma2MonoFrame(false);
+  const XmaBitWriter frame1 = BuildCleanRoomXma2MonoFrame(false);
+  const XmaBitWriter frame2 = BuildCleanRoomXma2MonoFrame(false);
+
+  const apu::XmaPacketHeader h_b0_p0{
+      .frame_count = 1U,
+      .frame_offset_in_bits = 0U,
+      .packet_metadata = 1U,
+      .packet_skip_count = 0U,
+  };
+  base::StoreBigEndian<std::uint32_t>(b0_p0.data(), apu::PackXmaPacketHeader(h_b0_p0));
+  for (std::uint32_t b = 0U; b < frame0.bit_count(); ++b) {
+    WriteXmaPacketBit(&b0_p0, apu::xma_packet_header_bits + b, frame0.ReadBit(b));
+  }
+  WriteXmaPacketBits(&b0_p0, apu::xma_packet_header_bits + frame0.bit_count(), 0x7FFFU, 15U);
+
+  constexpr std::uint32_t p1_straddle_bit = apu::xma_packet_size_bits - 16U;  // 16368
+  constexpr std::uint32_t buf0_straddle_start_bit =
+      apu::xma_packet_size_bits + p1_straddle_bit;  // 32752
+  const apu::XmaPacketHeader h_b0_p1{
+      .frame_count = 1U,
+      .frame_offset_in_bits =
+          static_cast<std::uint16_t>(p1_straddle_bit - apu::xma_packet_header_bits),
+      .packet_metadata = 1U,
+      .packet_skip_count = 0U,
+  };
+  base::StoreBigEndian<std::uint32_t>(b0_p1.data(), apu::PackXmaPacketHeader(h_b0_p1));
+  for (std::uint32_t b = 0U; b < 16U; ++b) {
+    WriteXmaPacketBit(&b0_p1, p1_straddle_bit + b, frame1.ReadBit(b));
+  }
+
+  constexpr std::uint32_t tail_bits_in_b1 = 31U - 16U;  // 15 bits
+  const apu::XmaPacketHeader h_b1_p0{
+      .frame_count = 1U,
+      .frame_offset_in_bits = static_cast<std::uint16_t>(tail_bits_in_b1),
+      .packet_metadata = 1U,
+      .packet_skip_count = apu::xma_packet_skip_eos,
+  };
+  base::StoreBigEndian<std::uint32_t>(b1_p0.data(), apu::PackXmaPacketHeader(h_b1_p0));
+  for (std::uint32_t b = 16U; b < 31U; ++b) {
+    WriteXmaPacketBit(&b1_p0, apu::xma_packet_header_bits + (b - 16U), frame1.ReadBit(b));
+  }
+  const std::uint32_t frame2_start_in_b1 = apu::xma_packet_header_bits + tail_bits_in_b1;  // 47
+  for (std::uint32_t b = 0U; b < frame2.bit_count(); ++b) {
+    WriteXmaPacketBit(&b1_p0, frame2_start_in_b1 + b, frame2.ReadBit(b));
+  }
+  WriteXmaPacketBits(&b1_p0, frame2_start_in_b1 + frame2.bit_count(), 0x7FFFU, 15U);
+
+  mem.CopyToGuest(in_buf0, b0_p0.data(), b0_p0.size());
+  mem.CopyToGuest(in_buf0 + apu::xma_packet_size_bytes, b0_p1.data(), b0_p1.size());
+  mem.CopyToGuest(in_buf1, b1_p0.data(), b1_p0.size());
+  mem.ZeroGuest(out_buf, 0x4000U);
+
+  apu::XmaDecoder decoder;
+  if (!decoder.Initialize(&mem, apu::XmaDecoderConfig{.enable_worker_thread = false})) {
+    *err = "Failed to initialize XmaDecoder";
+    return false;
+  }
+
+  // Case A: Infinite loop (loop_count == 255) straddling input_buffer_0 -> input_buffer_1
+  // with loop_end = 32752 (start of straddling frame in buf0) + 128-sample seam trim!
+  apu::XmaContextData inf_ctx{};
+  inf_ctx.input_buffer_0_ptr = in_buf0;
+  inf_ctx.input_buffer_0_packet_count = 2U;
+  inf_ctx.input_buffer_0_valid = true;
+  inf_ctx.input_buffer_1_ptr = in_buf1;
+  inf_ctx.input_buffer_1_packet_count = 1U;
+  inf_ctx.input_buffer_1_valid = true;
+  inf_ctx.output_buffer_ptr = out_buf;
+  inf_ctx.output_buffer_block_count = 31U;
+  inf_ctx.output_buffer_valid = true;
+  inf_ctx.subframe_decode_count = 4U;  // Decode ~1 frame worth of subframes per tick
+  inf_ctx.loop_start = apu::xma_packet_header_bits;
+  inf_ctx.loop_end = buf0_straddle_start_bit;
+  inf_ctx.loop_count = apu::xma_infinite_loop_count;
+  inf_ctx.loop_subframe_start = static_cast<std::uint8_t>(inf_subframe_start);
+  inf_ctx.loop_subframe_end = static_cast<std::uint8_t>(inf_subframe_end);
+  inf_ctx.sample_rate = 3U;
+  inf_ctx.StoreToGuest(mem, ctx_guest);
+
+  if (!decoder.BindContextGuestPtr(0U, ctx_guest) || !decoder.EnableContext(0U)) {
+    *err = "Failed to bind/enable XMA context 0";
+    return false;
+  }
+
+  std::uint32_t inf_loops_taken = 0U;
+  std::uint32_t inf_frames_decoded = 0U;
+  std::uint32_t inf_subframes_written = 0U;
+  for (std::uint32_t tick = 0U; tick < inf_loop_ticks; ++tick) {
+    apu::XmaContextData cur = apu::XmaContextData::LoadFromGuest(mem, ctx_guest);
+    cur.output_buffer_read_offset = cur.output_buffer_write_offset;
+    cur.output_buffer_valid = true;
+    cur.StoreToGuest(mem, ctx_guest);
+
+    const auto r = decoder.ProcessContext(0U);
+    inf_loops_taken += r.loops_taken;
+    inf_frames_decoded += r.frames_decoded;
+    inf_subframes_written += r.subframes_written;
+  }
+  const apu::XmaContextData inf_after = apu::XmaContextData::LoadFromGuest(mem, ctx_guest);
+
+  // Case B: Finite loop (loop_count == 2) with loop_end = 40 (inside straddled tail in buf1!)
+  // running to completion through Frame 2 EOS, verifying exact decoded & trimmed sample counts!
+  const std::uint32_t ctx_guest_fin = ctx_guest + 128U;
+  const std::uint32_t out_buf_fin = out_buf + 0x4000U;
+  mem.ZeroGuest(out_buf_fin, 0x4000U);
+
+  apu::XmaContextData fin_ctx{};
+  fin_ctx.input_buffer_0_ptr = in_buf0;
+  fin_ctx.input_buffer_0_packet_count = 2U;
+  fin_ctx.input_buffer_0_valid = true;
+  fin_ctx.input_buffer_1_ptr = in_buf1;
+  fin_ctx.input_buffer_1_packet_count = 1U;
+  fin_ctx.input_buffer_1_valid = true;
+  fin_ctx.output_buffer_ptr = out_buf_fin;
+  fin_ctx.output_buffer_block_count = 31U;
+  fin_ctx.output_buffer_valid = true;
+  fin_ctx.subframe_decode_count = 15U;
+  fin_ctx.loop_start = apu::xma_packet_header_bits;
+  fin_ctx.loop_end = 40U;  // Inside Frame 1's straddled 15-bit tail in input_buffer_1!
+  fin_ctx.loop_count = static_cast<std::uint8_t>(fin_loop_count);
+  fin_ctx.loop_subframe_start = static_cast<std::uint8_t>(fin_subframe_start);
+  fin_ctx.loop_subframe_end = static_cast<std::uint8_t>(fin_subframe_end);
+  fin_ctx.sample_rate = 3U;
+  fin_ctx.StoreToGuest(mem, ctx_guest_fin);
+
+  if (!decoder.BindContextGuestPtr(1U, ctx_guest_fin) || !decoder.EnableContext(1U)) {
+    *err = "Failed to bind/enable XMA context 1";
+    return false;
+  }
+
+  std::uint32_t fin_loops_taken = 0U;
+  std::uint32_t fin_frames_decoded = 0U;
+  std::uint32_t fin_subframes_written = 0U;
+  for (std::uint32_t tick = 0U; tick < 8U; ++tick) {
+    apu::XmaContextData cur = apu::XmaContextData::LoadFromGuest(mem, ctx_guest_fin);
+    cur.output_buffer_read_offset = cur.output_buffer_write_offset;
+    cur.output_buffer_valid = true;
+    cur.StoreToGuest(mem, ctx_guest_fin);
+
+    const auto r = decoder.ProcessContext(1U);
+    fin_loops_taken += r.loops_taken;
+    fin_frames_decoded += r.frames_decoded;
+    fin_subframes_written += r.subframes_written;
+  }
+  const apu::XmaContextData fin_after = apu::XmaContextData::LoadFromGuest(mem, ctx_guest_fin);
+
+  const std::uint32_t fin_decoded_samples = fin_subframes_written * apu::xma_samples_per_subframe;
+  const std::uint32_t fin_untrimmed_samples = fin_frames_decoded * apu::xma_samples_per_frame;
+  const std::uint32_t fin_trimmed_samples = (fin_untrimmed_samples >= fin_decoded_samples)
+                                                ? (fin_untrimmed_samples - fin_decoded_samples)
+                                                : 0U;
+
+  std::array<std::uint8_t, 31U * 256U> pcm_ring_bytes{};
+  mem.CopyFromGuest(pcm_ring_bytes.data(), out_buf_fin, pcm_ring_bytes.size());
+  const std::uint32_t fin_pcm_crc32 = ComputeCrc32(pcm_ring_bytes);
+
+  decoder.Shutdown();
+
+  const std::array<std::uint32_t, 12U> results = {
+      inf_after.loop_count,   inf_loops_taken,
+      inf_frames_decoded,     inf_subframes_written * apu::xma_samples_per_subframe,
+      inf_after.error_status, fin_loops_taken,
+      fin_after.loop_count,   fin_frames_decoded,
+      fin_decoded_samples,    fin_trimmed_samples,
+      fin_after.error_status, fin_pcm_crc32,
+  };
+  out_words->assign(results.begin(), results.end());
+  return true;
+}
+
+[[nodiscard]] HwGoldenSuiteResult ExecuteSingleHwSuite(std::string_view suite_id,
+                                                       const HwGoldenVerifyOptions& options) {
+  const auto t0 = std::chrono::steady_clock::now();
+  HwGoldenSuiteResult res{};
+  res.suite_id = std::string(suite_id);
+  const fs::path manifest_path = options.fixtures_dir / (std::string(suite_id) + ".golden.toml");
+  res.manifest_path = manifest_path.string();
+
+  std::error_code ec;
+  if (!fs::is_regular_file(manifest_path, ec)) {
+    res.error_message = "Manifest file not found: " + manifest_path.string();
+    res.elapsed_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return res;
+  }
+
+  toml::table tbl;
+  try {
+    tbl = toml::parse_file(manifest_path.string());
+  } catch (const toml::parse_error& pe) {
+    res.error_message = std::string("TOML parse error: ") + std::string(pe.description());
+    res.elapsed_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return res;
+  }
+
+  const std::string manifest_id = tbl["suite_id"].value_or(std::string{});
+  if (manifest_id != suite_id) {
+    res.error_message =
+        "Manifest suite_id '" + manifest_id + "' does not match '" + std::string(suite_id) + "'";
+    res.elapsed_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return res;
+  }
+
+  res.subsystem = tbl["subsystem"].value_or(std::string{"unknown"});
+  res.description = tbl["description"].value_or(std::string{});
+
+  std::string err;
+  if (!ParseRequiredU32(tbl, "output_word_count", &res.output_word_count, &err) ||
+      !ParseRequiredU32(tbl, "expected_crc32", &res.expected_crc32, &err)) {
+    res.error_message = err;
+    res.elapsed_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return res;
+  }
+
+  std::vector<std::uint32_t> actual_words;
+  bool run_ok = false;
+  if (suite_id == "hw_vmx128_d3d_pack") {
+    run_ok = RunSuiteVmx128D3dPack(tbl, &actual_words, &err);
+  } else if (suite_id == "hw_ppc_llsc_mem") {
+    run_ok = RunSuitePpcLlscMem(tbl, &actual_words, &err);
+  } else if (suite_id == "hw_xenos_edram_alias") {
+    run_ok = RunSuiteXenosEdramAlias(tbl, options.try_live_metal4, options.require_live_metal4,
+                                     &res, &actual_words, &err);
+  } else if (suite_id == "hw_xenos_msaa_centroid") {
+    run_ok = RunSuiteXenosMsaaCentroid(tbl, &actual_words, &err);
+  } else if (suite_id == "hw_xenos_alu_cube_kill") {
+    run_ok = RunSuiteXenosAluCubeKill(tbl, &actual_words, &err);
+  } else if (suite_id == "hw_xenos_memexport_tess") {
+    run_ok = RunSuiteXenosMemexportTess(tbl, &actual_words, &err);
+  } else if (suite_id == "hw_xma2_loop_straddle") {
+    run_ok = RunSuiteXma2LoopStraddle(tbl, &actual_words, &err);
+  } else {
+    err = "Unknown hardware golden suite '" + std::string(suite_id) + "'";
+  }
+
+  if (!run_ok) {
+    res.error_message = err;
+    res.elapsed_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return res;
+  }
+
+  if (actual_words.size() != res.output_word_count) {
+    res.error_message = "Output word count mismatch (expected " +
+                        std::to_string(res.output_word_count) + ", got " +
+                        std::to_string(actual_words.size()) + ")";
+    res.elapsed_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return res;
+  }
+
+  res.ok = true;
+  res.computed_crc32 = ComputeBigEndianWordsCrc32(actual_words);
+
+  const auto* checks_arr = tbl["checks"].as_array();
+  if (checks_arr == nullptr || checks_arr->empty()) {
+    res.ok = false;
+    res.error_message = "Manifest contains zero [[checks]] entries";
+    res.elapsed_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return res;
+  }
+
+  res.checks_total = checks_arr->size();
+  for (std::size_t i = 0U; i < checks_arr->size(); ++i) {
+    const auto* ctbl = (*checks_arr)[i].as_table();
+    if (ctbl == nullptr) {
+      res.ok = false;
+      res.error_message = "Invalid table in [[checks]] at index " + std::to_string(i);
+      res.elapsed_ms =
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      return res;
+    }
+    HwGoldenCaseCheck chk{};
+    chk.name = (*ctbl)["name"].value_or("check_" + std::to_string(i));
+    if (!ParseRequiredU32(*ctbl, "word_index", &chk.word_index, &err) ||
+        !ParseRequiredU32(*ctbl, "expected", &chk.expected_u32, &err)) {
+      res.ok = false;
+      res.error_message = "Check '" + chk.name + "': " + err;
+      res.elapsed_ms =
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      return res;
+    }
+    if (chk.word_index >= actual_words.size()) {
+      res.ok = false;
+      res.error_message = "Check '" + chk.name + "' word_index out of range";
+      res.elapsed_ms =
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      return res;
+    }
+    chk.actual_u32 = actual_words[chk.word_index];
+    chk.passed = (chk.actual_u32 == chk.expected_u32);
+    if (chk.passed) {
+      ++res.checks_passed;
+    } else {
+      res.failed_checks.push_back(chk);
+    }
+  }
+
+  const bool crc_ok = (res.computed_crc32 == res.expected_crc32);
+  const bool gpu_ok = (!res.live_gpu_parity_checked || res.live_gpu_parity_passed);
+  res.passed = res.ok && (res.checks_passed == res.checks_total) && crc_ok && gpu_ok;
+  if (!res.passed && res.error_message.empty()) {
+    if (!res.failed_checks.empty()) {
+      const auto& f0 = res.failed_checks.front();
+      res.error_message = "Check '" + f0.name + "' (word[" + std::to_string(f0.word_index) +
+                          "]) expected " + FormatHex32(f0.expected_u32) + ", got " +
+                          FormatHex32(f0.actual_u32);
+    } else if (!crc_ok) {
+      res.error_message = "Golden CRC32 mismatch: expected " + FormatHex32(res.expected_crc32) +
+                          ", computed " + FormatHex32(res.computed_crc32);
+    }
+  }
+
+  res.elapsed_ms =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  return res;
+}
+
+}  // namespace
+
+std::span<const std::string_view> HwGoldenVerifier::CanonicalSuiteIds() noexcept {
+  return k_canonical_hw_golden_suites;
+}
+
+HwGoldenVerifySummary HwGoldenVerifier::Verify(const HwGoldenVerifyOptions& options) {
+  const auto t0 = std::chrono::steady_clock::now();
+  HwGoldenVerifySummary summary{};
+  summary.fixtures_dir = options.fixtures_dir.string();
+
+  std::error_code ec;
+  if (!fs::is_directory(options.fixtures_dir, ec)) {
+    summary.ok = false;
+    summary.passed = false;
+    summary.error_message = "Fixtures directory not found: " + options.fixtures_dir.string();
+    return summary;
+  }
+
+  std::vector<std::string_view> selected;
+  if (options.suite_filter.empty() || EqualsIgnoreCaseAscii(options.suite_filter, "all")) {
+    selected.assign(k_canonical_hw_golden_suites.begin(), k_canonical_hw_golden_suites.end());
+  } else {
+    for (const std::string_view id : k_canonical_hw_golden_suites) {
+      if (EqualsIgnoreCaseAscii(id, options.suite_filter)) {
+        selected.push_back(id);
+        break;
+      }
+    }
+    if (selected.empty()) {
+      summary.ok = false;
+      summary.passed = false;
+      summary.error_message = "Unknown suite '" + options.suite_filter + "'";
+      return summary;
+    }
+  }
+
+  summary.ok = true;
+  summary.suites_requested = selected.size();
+  summary.suites.reserve(selected.size());
+
+  for (const std::string_view id : selected) {
+    HwGoldenSuiteResult r = ExecuteSingleHwSuite(id, options);
+    if (r.passed) {
+      ++summary.suites_passed;
+    } else {
+      ++summary.suites_failed;
+    }
+    summary.suites.push_back(std::move(r));
+  }
+
+  summary.passed = summary.ok && (summary.suites_failed == 0U) &&
+                   (summary.suites_passed == summary.suites_requested);
+  summary.total_elapsed_ms =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  return summary;
+}
+
+std::string HwGoldenVerifier::FormatTableReport(const HwGoldenVerifySummary& summary) {
+  std::ostringstream os;
+  os << "Xello Clean-Room Hardware Micro-Test ROM & Golden Verification (BSD-3-Clause)\n";
+  os << "Fixtures: " << summary.fixtures_dir << "\n";
+  if (!summary.ok) {
+    os << "ERROR: " << summary.error_message << "\n";
+    return os.str();
+  }
+
+  os << "+--------------------------+--------------------------+---------+------------+------------"
+        "+---------+--------+\n";
+  os << "| Suite                    | Subsystem                | Checks  | Exp CRC32  | Cmp CRC32  "
+        "| Time ms | Status |\n";
+  os << "+--------------------------+--------------------------+---------+------------+------------"
+        "+---------+--------+\n";
+  for (const auto& s : summary.suites) {
+    std::string checks_col = std::to_string(s.checks_passed) + "/" + std::to_string(s.checks_total);
+    std::string sub = s.subsystem;
+    if (sub.size() > 24U) {
+      sub.resize(24U);
+    }
+    os << "| " << std::left << std::setw(24) << s.suite_id << " | " << std::setw(24) << sub << " | "
+       << std::right << std::setw(7) << checks_col << " | " << std::setw(10)
+       << FormatHex32(s.expected_crc32) << " | " << std::setw(10) << FormatHex32(s.computed_crc32)
+       << " | " << std::setw(7) << std::fixed << std::setprecision(2) << s.elapsed_ms << " | "
+       << std::left << std::setw(6) << (s.passed ? "PASS" : "FAIL") << " |\n";
+  }
+  os << "+--------------------------+--------------------------+---------+------------+------------"
+        "+---------+--------+\n";
+  os << "Result: " << summary.suites_passed << "/" << summary.suites_requested << " suites "
+     << (summary.passed ? "PASSED" : "FAILED") << " in " << std::fixed << std::setprecision(2)
+     << summary.total_elapsed_ms << " ms\n";
+
+  for (const auto& s : summary.suites) {
+    if (!s.passed && !s.error_message.empty()) {
+      os << "  [FAIL] " << s.suite_id << ": " << s.error_message << "\n";
+    }
+  }
+  return os.str();
+}
+
+std::string HwGoldenVerifier::SerializeJsonReport(const HwGoldenVerifySummary& summary) {
+  std::ostringstream os;
+  os << std::fixed << std::setprecision(2);
+  os << "{\n"
+     << R"(  "ok": )" << (summary.ok ? "true" : "false") << ",\n"
+     << R"(  "passed": )" << (summary.passed ? "true" : "false") << ",\n"
+     << R"(  "fixtures_dir": ")" << JsonEscape(summary.fixtures_dir) << "\",\n"
+     << R"(  "suites_requested": )" << summary.suites_requested << ",\n"
+     << R"(  "suites_passed": )" << summary.suites_passed << ",\n"
+     << R"(  "suites_failed": )" << summary.suites_failed << ",\n"
+     << R"(  "total_elapsed_ms": )" << summary.total_elapsed_ms;
+  if (!summary.error_message.empty()) {
+    os << ",\n" << R"(  "error_message": ")" << JsonEscape(summary.error_message) << "\"";
+  }
+  os << ",\n  \"suites\": [\n";
+  for (std::size_t i = 0U; i < summary.suites.size(); ++i) {
+    const auto& s = summary.suites[i];
+    os << "    {\n"
+       << R"(      "suite_id": ")" << JsonEscape(s.suite_id) << "\",\n"
+       << R"(      "manifest_path": ")" << JsonEscape(s.manifest_path) << "\",\n"
+       << R"(      "subsystem": ")" << JsonEscape(s.subsystem) << "\",\n"
+       << R"(      "description": ")" << JsonEscape(s.description) << "\",\n"
+       << R"(      "ok": )" << (s.ok ? "true" : "false") << ",\n"
+       << R"(      "passed": )" << (s.passed ? "true" : "false") << ",\n"
+       << R"(      "output_word_count": )" << s.output_word_count << ",\n"
+       << R"(      "expected_crc32": ")" << FormatHex32(s.expected_crc32) << "\",\n"
+       << R"(      "computed_crc32": ")" << FormatHex32(s.computed_crc32) << "\",\n"
+       << R"(      "checks_passed": )" << s.checks_passed << ",\n"
+       << R"(      "checks_total": )" << s.checks_total << ",\n"
+       << R"(      "live_gpu_parity_checked": )" << (s.live_gpu_parity_checked ? "true" : "false")
+       << ",\n"
+       << R"(      "live_gpu_parity_passed": )" << (s.live_gpu_parity_passed ? "true" : "false")
+       << ",\n"
+       << R"(      "elapsed_ms": )" << s.elapsed_ms;
+    if (!s.error_message.empty()) {
+      os << ",\n" << R"(      "error_message": ")" << JsonEscape(s.error_message) << "\"";
+    }
+    os << "\n    }" << ((i + 1U < summary.suites.size()) ? "," : "") << "\n";
+  }
+  os << "  ]\n}\n";
+  return os.str();
 }
 
 }  // namespace xello::runtime

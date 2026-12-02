@@ -1,0 +1,126 @@
+# Copyright (c) 2026 Xello Contributors
+# SPDX-License-Identifier: BSD-3-Clause
+# Clean-room hardware-derived micro-test ROM & deterministic golden manifest.
+# Zero proprietary code, firmware, keys, or retail assets; zero GPL/libxenon code.
+
+suite_id = "hw_ppc_llsc_mem"
+subsystem = "cpu-a64 + memory (128B LL/SC + UMA)"
+description = "Multi-threaded lwarx/stwcx. & ldarx/stdcx., P2-3 cross-offset 128B granule invalidation, 0xA/0xC/+0x1000 0xE mirrors, 128B dcbz/dcbz128, and 4 KiB dirty tracking"
+output_base_va = "0x82100000"
+output_word_count = 20
+expected_crc32 = "0xEF500FEC"
+
+llsc_inc32_rom_words = [
+  "0x2C040000", "0x4182001C", "0x7CA01828", "0x38A50001", "0x7CA0192D", "0x4082FFF4",
+  "0x3884FFFF", "0x4BFFFFE4", "0x4E800020",
+]
+
+llsc_inc64_rom_words = [
+  "0x2C040000", "0x4182001C", "0x7CA018A8", "0x7CA53214", "0x7CA019AD", "0x4082FFF4",
+  "0x3884FFFF", "0x4BFFFFE4", "0x4E800020",
+]
+
+mirror_dcbz_rom_words = [
+  "0x90C30000", "0x81440000", "0x81650000", "0x91490000", "0x91690004", "0x7C003FEC",
+  "0x7C2047EC", "0x4E800020",
+]
+
+[[checks]]
+word_index = 0
+name = "llsc32_uncontended_inc"
+expected = "0x00000001"
+
+[[checks]]
+word_index = 1
+name = "llsc32_mt_4x2500_total"
+expected = "0x00002710"
+
+[[checks]]
+word_index = 2
+name = "llsc64_mt_4x500_hi32"
+expected = "0x000007D0"
+
+[[checks]]
+word_index = 3
+name = "llsc64_mt_4x500_lo32"
+expected = "0x00001770"
+
+[[checks]]
+word_index = 4
+name = "llsc_128b_same_granule_cross_offset_ok"
+expected = "0x00000001"
+
+[[checks]]
+word_index = 5
+name = "llsc_128b_same_granule_cross_offset_val"
+expected = "0xCAFE0001"
+
+[[checks]]
+word_index = 6
+name = "llsc_128b_lse_atomic_invalidates_cross_offset"
+expected = "0x00000000"
+
+[[checks]]
+word_index = 7
+name = "llsc_128b_lse_victim_word_preserved"
+expected = "0x11112222"
+
+[[checks]]
+word_index = 8
+name = "llsc_p23_rmw32_revalidation_rejects_cross_stwcx"
+expected = "0x00000000"
+
+[[checks]]
+word_index = 9
+name = "llsc_p23_rmw64_revalidation_rejects_cross_stdcx"
+expected = "0x00000000"
+
+[[checks]]
+word_index = 10
+name = "llsc_diff_128b_granule_rejected"
+expected = "0x00000000"
+
+[[checks]]
+word_index = 11
+name = "mirror_0xa_to_0xc_alias_read"
+expected = "0xA55A1337"
+
+[[checks]]
+word_index = 12
+name = "mirror_0xa_to_0xe_4k_offset_alias_read"
+expected = "0xA55A1337"
+
+[[checks]]
+word_index = 13
+name = "mirror_0xe_host_4k_shift_bytes"
+expected = "0x00001000"
+
+[[checks]]
+word_index = 14
+name = "dcbz_untouched_line0_nonzero_bytes"
+expected = "0x00000080"
+
+[[checks]]
+word_index = 15
+name = "dcbz_unaligned_line1_zeroed_128b"
+expected = "0x00000000"
+
+[[checks]]
+word_index = 16
+name = "dcbz128_unaligned_line2_zeroed_128b"
+expected = "0x00000000"
+
+[[checks]]
+word_index = 17
+name = "dirty_tracker_clean_before_stores"
+expected = "0x00000000"
+
+[[checks]]
+word_index = 18
+name = "dirty_tracker_both_consumers_marked"
+expected = "0x00000001"
+
+[[checks]]
+word_index = 19
+name = "dirty_tracker_consumed_4k_pages"
+expected = "0x00000002"

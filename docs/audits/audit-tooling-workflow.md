@@ -3,6 +3,9 @@
 
 # Xello Project Tooling, Build/Lint/Test Infrastructure & Operational Workflow Audit
 
+> [!NOTE]
+> **Historical Baseline Snapshot (`37f12ec`, Pre-Sprint #2):** This document records the adversarial pre-Sprint #2 baseline audit. All findings catalogued below were remediated and regression-locked across Sprints #2–#5; see [audit-sprint5-5b79c46.md](audit-sprint5-5b79c46.md) for the Sprint #5 (`5b79c46`) external audit counter-verification and remediation matrix.
+
 **Audit Date:** 2026-12-01 (Post-Sprint #1 `8706a9a`, Pre-Sprint #2)  
 **Scope:** `AGENTS.md`, `CMakeLists.txt`, `CMakePresets.json`, `cmake/*.cmake`, `project.yml`, `scripts/*`, `.clang-format`, `.clang-tidy`, `.swiftlint.yml`, `.gitignore`, `.mobilebuildmcp/config.yaml`, `config/default.config.toml`, `packaging/*`, `tests/ui/*`, `tests/playtest/*`, `docs/REFERENCE_HANDBOOK.md`, `docs/research/README.md`, and live `ctest` / `XelloAppTests` / `clang-tidy` / `clang-format` / `libtool` behavior on Apple M6 (`macOS 27.2.1`, `Xcode 27.2`).  
 **Mode:** Strictly read-only inspection; zero existing files modified.

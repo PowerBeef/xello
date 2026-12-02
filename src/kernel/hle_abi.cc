@@ -23,6 +23,7 @@ namespace xello::kernel {
 extern "C" void XelloCooperativeJitUnwind() noexcept {
   cpu::a64::ActiveGuestThreadState* state = cpu::a64::A64ExceptionHandler::CurrentThreadState();
   if (state != nullptr && state->has_recovery_jmp && state->recovery_jmp != nullptr) {
+    state->unwinding_for_termination = true;
     if (state->ctx != nullptr) {
       state->ctx->scratch_u32 = 0U;
       (void)cpu::a64::ReleaseActiveReservation(state->ctx);
@@ -46,13 +47,34 @@ namespace {
 }  // namespace
 
 // Opt-in bring-up diagnostics: `XELLO_HLE_TRACE=1` logs every dispatched HLE call (guest thread,
-// LR, r3..r8 in, r3 out). Read once per process; zero cost on the hot path when unset.
-bool HleThunkDispatcher::IsHleTraceEnabled() noexcept {
-  static const bool enabled = []() noexcept {
+// LR, r3..r8 in, r3 out); `XELLO_HLE_TRACE=2` logs non-noisy HLE calls (filtering inner-loop
+// critical section / TLS / IRQL / 5.33 ms audio pump calls for multi-second retail traces).
+// Read once per process; zero cost on the hot path when unset.
+namespace {
+[[nodiscard]] int GetHleTraceMode() noexcept {
+  static const int mode = []() noexcept {
     const char* env = std::getenv("XELLO_HLE_TRACE");
-    return env != nullptr && env[0] != '\0' && env[0] != '0';
+    if (env == nullptr || env[0] == '\0' || env[0] == '0') {
+      return 0;
+    }
+    return (env[0] == '2') ? 2 : 1;
   }();
-  return enabled;
+  return mode;
+}
+
+[[nodiscard]] bool IsHighFrequencyNoisyHleCall(std::string_view name) noexcept {
+  return name == "RtlEnterCriticalSection" || name == "RtlLeaveCriticalSection" ||
+         name == "RtlTryEnterCriticalSection" || name == "KeGetCurrentProcessType" ||
+         name == "KeTlsGetValue" || name == "KeQueryPerformanceFrequency" ||
+         name == "KeRaiseIrqlToDpcLevel" || name == "KfLowerIrql" ||
+         name == "KeAcquireSpinLockAtRaisedIrql" || name == "KeReleaseSpinLockFromRaisedIrql" ||
+         name == "RtlUnicodeToMultiByteN" || name == "RtlMultiByteToUnicodeN" ||
+         name == "XAudioSubmitRenderDriverFrame" || name == "XAudioGetVoiceCategoryVolume";
+}
+}  // namespace
+
+bool HleThunkDispatcher::IsHleTraceEnabled() noexcept {
+  return GetHleTraceMode() != 0;
 }
 
 void HleThunkDispatcher::TraceHleCall(std::uint32_t hle_id, cpu::ppc::PPCContext& ctx) {
@@ -69,6 +91,10 @@ void HleThunkDispatcher::TraceHleCall(std::uint32_t hle_id, cpu::ppc::PPCContext
     }
   }
   if (handler == nullptr || kernel_state_ == nullptr) {
+    return;
+  }
+  if (GetHleTraceMode() == 2 && IsHighFrequencyNoisyHleCall(name)) {
+    handler(*kernel_state_, ctx);
     return;
   }
   const XThread* thread = XThread::GetCurrentThread();
@@ -705,15 +731,24 @@ void HleThunkDispatcher::DispatchExternCall(cpu::ppc::PPCContext* ctx,
     return;
   }
 
+  XThread* current_thread = XThread::GetCurrentThread();
+  cpu::a64::ActiveGuestThreadState* guest_state =
+      cpu::a64::A64ExceptionHandler::CurrentThreadState();
+  if (current_thread != nullptr && guest_state != nullptr) {
+    current_thread->BindActiveGuestState(guest_state);
+  }
+
   DispatchExternCallImpl(ctx, extern_symbol_id);
 
   // Never siglongjmp across C++ frames (A64Backend::DispatchExternTrampoline holds an
   // ExternCallHandler std::function + try/catch frame!). Instead, signal cooperative termination
-  // via PPCContext::scratch_u32 so we return cleanly through C++ and unwind strictly at the pure
-  // MAP_JIT thunk boundary via XelloCooperativeJitUnwind.
-  const XThread* current_thread = XThread::GetCurrentThread();
+  // via ActiveGuestThreadState + PPCContext::scratch_u32 so we return cleanly through C++ and
+  // unwind strictly at the clean boundary (`CheckCooperativeTerminationUnwind` / MAP_JIT thunk).
   const bool thread_terminating =
-      (current_thread != nullptr && current_thread->IsTerminationRequested());
+      (current_thread != nullptr && current_thread->IsTerminationRequested()) ||
+      (guest_state != nullptr &&
+       (guest_state->termination_requested.load(std::memory_order_acquire) ||
+        guest_state->unwinding_for_termination));
   const bool title_terminating =
       (kernel_state_ != nullptr &&
        (kernel_state_->IsTitleTerminationRequested() || kernel_state_->IsShuttingDown()));
@@ -723,6 +758,10 @@ void HleThunkDispatcher::DispatchExternCall(cpu::ppc::PPCContext* ctx,
   }
 
   (void)cpu::a64::ReleaseActiveReservation(ctx);
+  if (guest_state != nullptr) {
+    guest_state->termination_requested.store(true, std::memory_order_release);
+    guest_state->unwinding_for_termination = true;
+  }
   ctx->scratch_u32 = hle_terminate_sentinel;
 }
 

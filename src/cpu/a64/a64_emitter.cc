@@ -5,6 +5,7 @@
 
 #include "xello/base/bit_ops.h"
 #include "xello/base/logging.h"
+#include "xello/cpu/a64/a64_exception_handler.h"
 
 #include <algorithm>
 #include <bit>
@@ -123,9 +124,9 @@ BuildOpcodeDispatchTable() noexcept {
   bind(hir::Opcode::kVecInsert, &A64Emitter::EmitVecInstr);
   bind(hir::Opcode::kVecPermute, &A64Emitter::EmitVecInstr);
   bind(hir::Opcode::kVecSwizzle, &A64Emitter::EmitVecInstr);
-  bind(hir::Opcode::kVecShiftLeft, &A64Emitter::EmitVecInstr, true);
-  bind(hir::Opcode::kVecShiftRight, &A64Emitter::EmitVecInstr, true);
-  bind(hir::Opcode::kVecShiftArithRight, &A64Emitter::EmitVecInstr, true);
+  bind(hir::Opcode::kVecShiftLeft, &A64Emitter::EmitVecInstr);
+  bind(hir::Opcode::kVecShiftRight, &A64Emitter::EmitVecInstr);
+  bind(hir::Opcode::kVecShiftArithRight, &A64Emitter::EmitVecInstr);
   bind(hir::Opcode::kVecAdd, &A64Emitter::EmitVecInstr);
   bind(hir::Opcode::kVecSub, &A64Emitter::EmitVecInstr);
   bind(hir::Opcode::kVecMul, &A64Emitter::EmitVecInstr);
@@ -156,14 +157,14 @@ BuildOpcodeDispatchTable() noexcept {
   bind(hir::Opcode::kVecExp2, &A64Emitter::EmitVecInstr, true);
   bind(hir::Opcode::kVecConvertI2F, &A64Emitter::EmitVecInstr);
   bind(hir::Opcode::kVecConvertF2I, &A64Emitter::EmitVecInstr);
-  bind(hir::Opcode::kVecPack, &A64Emitter::EmitVecInstr, true);
-  bind(hir::Opcode::kVecUnpack, &A64Emitter::EmitVecInstr, true);
+  bind(hir::Opcode::kVecPack, &A64Emitter::EmitVecInstr);
+  bind(hir::Opcode::kVecUnpack, &A64Emitter::EmitVecInstr);
 
   // ---- Context, Guest Memory & Synchronization (a64_seq_mem.cc) ----
   bind(hir::Opcode::kLoadContext, &A64Emitter::EmitMemInstr);
   bind(hir::Opcode::kStoreContext, &A64Emitter::EmitMemInstr);
-  bind(hir::Opcode::kLoad, &A64Emitter::EmitMemInstr, true);
-  bind(hir::Opcode::kStore, &A64Emitter::EmitMemInstr, true);
+  bind(hir::Opcode::kLoad, &A64Emitter::EmitMemInstr);
+  bind(hir::Opcode::kStore, &A64Emitter::EmitMemInstr);
   bind(hir::Opcode::kMemsetZero128, &A64Emitter::EmitMemInstr);
   bind(hir::Opcode::kLoadAcquireReserve, &A64Emitter::EmitMemInstr, true);
   bind(hir::Opcode::kStoreReleaseConditional, &A64Emitter::EmitMemInstr, true);
@@ -174,7 +175,7 @@ BuildOpcodeDispatchTable() noexcept {
   bind(hir::Opcode::kAtomicAnd, &A64Emitter::EmitMemInstr);
   bind(hir::Opcode::kAtomicXor, &A64Emitter::EmitMemInstr);
   bind(hir::Opcode::kFence, &A64Emitter::EmitMemInstr);
-  bind(hir::Opcode::kLoadClock, &A64Emitter::EmitMemInstr, true);
+  bind(hir::Opcode::kLoadClock, &A64Emitter::EmitMemInstr);
 
   // ---- Control Flow (a64_seq_ctrl.cc) ----
   bind(hir::Opcode::kBranch, &A64Emitter::EmitCtrlInstr);
@@ -184,8 +185,8 @@ BuildOpcodeDispatchTable() noexcept {
   bind(hir::Opcode::kCallIndirect, &A64Emitter::EmitCtrlInstr, true);
   bind(hir::Opcode::kCallExtern, &A64Emitter::EmitCtrlInstr, true);
   bind(hir::Opcode::kReturn, &A64Emitter::EmitCtrlInstr);
-  bind(hir::Opcode::kTrap, &A64Emitter::EmitCtrlInstr, true);
-  bind(hir::Opcode::kDebugBreak, &A64Emitter::EmitCtrlInstr, true);
+  bind(hir::Opcode::kTrap, &A64Emitter::EmitCtrlInstr);
+  bind(hir::Opcode::kDebugBreak, &A64Emitter::EmitCtrlInstr);
 
   return table;
 }
@@ -225,6 +226,26 @@ bool A64Emitter::OpcodeNeedsHelperSave(hir::Opcode opcode) noexcept {
 A64Emitter::A64Emitter(const A64CpuFeatures& features, std::size_t initial_buffer_bytes)
     : features_(features) {
   ResetScratchBuffer(initial_buffer_bytes);
+}
+
+void A64Emitter::SetRuntimeEnv(const A64RuntimeEnv& env) noexcept {
+  env_ = env;
+  if (env_.reservation_table != nullptr) {
+    A64ExceptionHandler::RegisterReservationTable(env_.reservation_table);
+  }
+  if (env_.code_cache != nullptr || env_.mmio_read32_fn != nullptr ||
+      env_.mmio_write32_fn != nullptr) {
+    A64ExceptionHandler::RegisterMmioCallbacks(env_.code_cache, env_.backend_ptr,
+                                               env_.mmio_read32_fn, env_.mmio_write32_fn);
+  }
+}
+
+bool A64Emitter::CanUseFastmemMmio() const noexcept {
+  if (env_.fastmem_mmio_enabled) {
+    return true;
+  }
+  return env_.memory != nullptr && env_.memory->IsFastmemMmioGuardActive() &&
+         A64ExceptionHandler::IsInstalledProcessWide();
 }
 
 void A64Emitter::ResetScratchBuffer(std::size_t min_bytes) {
@@ -417,6 +438,12 @@ void A64Emitter::EmitMrsFpcr(const XReg& rt) {
 void A64Emitter::EmitMsrFpcr(const XReg& rt) {
   assert(rt.getIdx() != reg_idx_forbidden_x18);
   cg_->dd(0xD51B4400U | (rt.getIdx() & 0x1FU));
+}
+
+void A64Emitter::EmitMrsCntvct(const XReg& rt) {
+  assert(rt.getIdx() != reg_idx_forbidden_x18);
+  // MRS Xt, CNTVCT_EL0 (S3_3_C14_C0_2) — verified 0xD53BE040 | Rt
+  cg_->dd(0xD53BE040U | (rt.getIdx() & 0x1FU));
 }
 
 // ============================================================================
@@ -934,6 +961,16 @@ void A64Emitter::EmitStoreStack64(const XReg& src, std::int32_t sp_offset) {
   EmitStrOffsetSafe(src, cg_->sp, static_cast<std::int64_t>(sp_offset));
 }
 
+void A64Emitter::EmitLoadStack64(const DReg& dst, std::int32_t sp_offset) {
+  assert(sp_offset >= 0 && (static_cast<std::uint32_t>(sp_offset) & 7U) == 0U);
+  EmitLdrOffsetSafe(dst, cg_->sp, static_cast<std::int64_t>(sp_offset));
+}
+
+void A64Emitter::EmitStoreStack64(const DReg& src, std::int32_t sp_offset) {
+  assert(sp_offset >= 0 && (static_cast<std::uint32_t>(sp_offset) & 7U) == 0U);
+  EmitStrOffsetSafe(src, cg_->sp, static_cast<std::int64_t>(sp_offset));
+}
+
 void A64Emitter::EmitLoadStack128(const QReg& dst, std::int32_t sp_offset) {
   assert(sp_offset >= 0 && (static_cast<std::uint32_t>(sp_offset) & 15U) == 0U);
   EmitLdrOffsetSafe(dst, cg_->sp, static_cast<std::int64_t>(sp_offset));
@@ -1232,7 +1269,8 @@ A64Emitter::ScopedTempVecPair::~ScopedTempVecPair() {
 // Live Register Save/Restore & Flag Slot Tracking
 // ============================================================================
 
-A64Emitter::LiveSaveState A64Emitter::ComputeLiveAcross(const hir::HIRInstr* instr) const noexcept {
+A64Emitter::LiveSaveState A64Emitter::ComputeLiveAcross(const hir::HIRInstr* instr,
+                                                        bool is_cpp_helper) const noexcept {
   LiveSaveState state{};
   if (instr == nullptr) {
     return state;
@@ -1250,11 +1288,25 @@ A64Emitter::LiveSaveState A64Emitter::ComputeLiveAcross(const hir::HIRInstr* ins
           state.gpr_mask |= (1U << val->assigned_reg.reg_index);
         }
       } else if (val->assigned_reg.reg_class == hir::RegClass::kVec) {
-        // Full 128-bit Q registers must be saved across calls (AAPCS64 only preserves d8..d15).
-        state.vec_mask |= (1U << val->assigned_reg.reg_index);
+        const std::uint32_t r = val->assigned_reg.reg_index;
+        const bool is_scalar_fp =
+            (val->type == hir::TypeName::kFloat32 || val->type == hir::TypeName::kFloat64);
+        if (is_scalar_fp) {
+          // CPU-OPT-8: AAPCS64 guarantees C++ helpers preserve low 64-bit d8..d15!
+          // Across guest-to-guest calls (is_cpp_helper == false) or caller-saved v0..v7/v16..v31,
+          // save scalar f32/f64 values using narrow 8-byte DReg stores instead of 16-byte QReg.
+          if (is_cpp_helper && r >= 8U && r <= 15U) {
+            continue;
+          }
+          state.vec64_mask |= (1U << r);
+        } else {
+          // Full 128-bit VMX128 values require 16-byte QReg saves.
+          state.vec128_mask |= (1U << r);
+        }
       }
     }
   }
+  state.vec64_mask &= ~state.vec128_mask;
   return state;
 }
 
@@ -1267,13 +1319,22 @@ void A64Emitter::EmitSaveLiveRegs(const LiveSaveState& state) {
     EmitStoreStack64(XRegFor(idx), off);
     off += 8;
   }
-  off = static_cast<std::int32_t>(base::AlignUp(static_cast<std::size_t>(off), std::size_t{16}));
-  std::uint32_t v = state.vec_mask;
-  while (v != 0U) {
-    const auto idx = static_cast<std::uint32_t>(std::countr_zero(v));
-    v &= (v - 1U);
-    EmitStoreStack128(QRegFor(idx), off);
-    off += 16;
+  std::uint32_t v64 = state.vec64_mask;
+  while (v64 != 0U) {
+    const auto idx = static_cast<std::uint32_t>(std::countr_zero(v64));
+    v64 &= (v64 - 1U);
+    EmitStoreStack64(DRegFor(idx), off);
+    off += 8;
+  }
+  if (state.vec128_mask != 0U) {
+    off = static_cast<std::int32_t>(base::AlignUp(static_cast<std::size_t>(off), std::size_t{16}));
+    std::uint32_t v128 = state.vec128_mask;
+    while (v128 != 0U) {
+      const auto idx = static_cast<std::uint32_t>(std::countr_zero(v128));
+      v128 &= (v128 - 1U);
+      EmitStoreStack128(QRegFor(idx), off);
+      off += 16;
+    }
   }
 }
 
@@ -1286,14 +1347,130 @@ void A64Emitter::EmitRestoreLiveRegs(const LiveSaveState& state) {
     EmitLoadStack64(XRegFor(idx), off);
     off += 8;
   }
-  off = static_cast<std::int32_t>(base::AlignUp(static_cast<std::size_t>(off), std::size_t{16}));
-  std::uint32_t v = state.vec_mask;
-  while (v != 0U) {
-    const auto idx = static_cast<std::uint32_t>(std::countr_zero(v));
-    v &= (v - 1U);
-    EmitLoadStack128(QRegFor(idx), off);
-    off += 16;
+  std::uint32_t v64 = state.vec64_mask;
+  while (v64 != 0U) {
+    const auto idx = static_cast<std::uint32_t>(std::countr_zero(v64));
+    v64 &= (v64 - 1U);
+    EmitLoadStack64(DRegFor(idx), off);
+    off += 8;
   }
+  if (state.vec128_mask != 0U) {
+    off = static_cast<std::int32_t>(base::AlignUp(static_cast<std::size_t>(off), std::size_t{16}));
+    std::uint32_t v128 = state.vec128_mask;
+    while (v128 != 0U) {
+      const auto idx = static_cast<std::uint32_t>(std::countr_zero(v128));
+      v128 &= (v128 - 1U);
+      EmitLoadStack128(QRegFor(idx), off);
+      off += 16;
+    }
+  }
+}
+
+std::int32_t A64Emitter::ComputeLiveSaveBytes(const LiveSaveState& state) noexcept {
+  std::size_t off =
+      static_cast<std::size_t>(CountBits(state.gpr_mask) + CountBits(state.vec64_mask)) * 8U;
+  if (state.vec128_mask != 0U) {
+    off = base::AlignUp(off, std::size_t{16}) +
+          static_cast<std::size_t>(CountBits(state.vec128_mask)) * 16U;
+  }
+  return static_cast<std::int32_t>(base::AlignUp(off, std::size_t{16}));
+}
+
+void A64Emitter::EmitPushLiveRegs(const LiveSaveState& state) {
+  const std::int32_t save_bytes = ComputeLiveSaveBytes(state);
+  if (save_bytes <= 0) {
+    return;
+  }
+  EmitSubImmSafe(cg_->sp, cg_->sp, static_cast<std::int64_t>(save_bytes));
+  std::int32_t off = 0;
+  std::uint32_t g = state.gpr_mask;
+  while (g != 0U) {
+    const auto idx = static_cast<std::uint32_t>(std::countr_zero(g));
+    g &= (g - 1U);
+    EmitStoreStack64(XRegFor(idx), off);
+    off += 8;
+  }
+  std::uint32_t v64 = state.vec64_mask;
+  while (v64 != 0U) {
+    const auto idx = static_cast<std::uint32_t>(std::countr_zero(v64));
+    v64 &= (v64 - 1U);
+    EmitStoreStack64(DRegFor(idx), off);
+    off += 8;
+  }
+  if (state.vec128_mask != 0U) {
+    off = static_cast<std::int32_t>(base::AlignUp(static_cast<std::size_t>(off), std::size_t{16}));
+    std::uint32_t v128 = state.vec128_mask;
+    while (v128 != 0U) {
+      const auto idx = static_cast<std::uint32_t>(std::countr_zero(v128));
+      v128 &= (v128 - 1U);
+      EmitStoreStack128(QRegFor(idx), off);
+      off += 16;
+    }
+  }
+}
+
+void A64Emitter::EmitPopLiveRegs(const LiveSaveState& state) {
+  const std::int32_t save_bytes = ComputeLiveSaveBytes(state);
+  if (save_bytes <= 0) {
+    return;
+  }
+  std::int32_t off = 0;
+  std::uint32_t g = state.gpr_mask;
+  while (g != 0U) {
+    const auto idx = static_cast<std::uint32_t>(std::countr_zero(g));
+    g &= (g - 1U);
+    EmitLoadStack64(XRegFor(idx), off);
+    off += 8;
+  }
+  std::uint32_t v64 = state.vec64_mask;
+  while (v64 != 0U) {
+    const auto idx = static_cast<std::uint32_t>(std::countr_zero(v64));
+    v64 &= (v64 - 1U);
+    EmitLoadStack64(DRegFor(idx), off);
+    off += 8;
+  }
+  if (state.vec128_mask != 0U) {
+    off = static_cast<std::int32_t>(base::AlignUp(static_cast<std::size_t>(off), std::size_t{16}));
+    std::uint32_t v128 = state.vec128_mask;
+    while (v128 != 0U) {
+      const auto idx = static_cast<std::uint32_t>(std::countr_zero(v128));
+      v128 &= (v128 - 1U);
+      EmitLoadStack128(QRegFor(idx), off);
+      off += 16;
+    }
+  }
+  EmitAddImmSafe(cg_->sp, cg_->sp, static_cast<std::int64_t>(save_bytes));
+}
+
+Label& A64Emitter::NewColdLabel() {
+  return cold_labels_.emplace_back();
+}
+
+void A64Emitter::DeferColdStub(std::function<void()> emit_fn) {
+  const std::uint32_t saved_avoid_gpr = current_instr_avoid_gpr_mask_;
+  const std::uint32_t saved_avoid_vec = current_instr_avoid_vec_mask_;
+  const FpcrMode saved_fpcr = fpcr_mode_;
+  deferred_cold_stubs_.emplace_back(
+      [this, fn = std::move(emit_fn), saved_avoid_gpr, saved_avoid_vec, saved_fpcr]() {
+        current_instr_avoid_gpr_mask_ = saved_avoid_gpr;
+        current_instr_avoid_vec_mask_ = saved_avoid_vec;
+        active_temp_gpr_mask_ = 0U;
+        active_temp_vec_mask_ = 0U;
+        fpcr_mode_ = saved_fpcr;
+        fn();
+      });
+}
+
+void A64Emitter::EmitCondBranch(Cond cond, Label& target) {
+  if (!use_long_branches_) {
+    cg_->b(cond, target);
+    return;
+  }
+  Label skip;
+  const auto inv = static_cast<Cond>(static_cast<std::uint32_t>(cond) ^ 1U);
+  cg_->b(inv, skip);
+  cg_->b(target);
+  cg_->L(skip);
 }
 
 bool A64Emitter::HasFlagConsumer(const hir::HIRValue* val, hir::Opcode consumer_op) const noexcept {
@@ -1377,17 +1554,52 @@ void* A64Emitter::EmitHostToGuestThunk(A64CodeCache& cache) {
     cg_->blr(cg_->x16);
   }
 
-  // Save outer host_return_lr in callee-saved x25 and bind host_return_lr = ctx->lr for this
-  // host-to-guest frame so dynamic blr/bclr (BUG-03) returns cleanly to HostToGuestThunk on match.
+  // [CPU-NEW-01]: Save outer host_return_lr (x25) & dynamic_blr_target_pc (w26) so nested
+  // ExecuteGuestCallback invocations restore outer caller state cleanly. Bind host_return_lr =
+  // ctx->lr and clear dynamic_blr_target_pc = 0 on entry; when a guest `blr` / `bclr` unwinds via
+  // host `RET` with a non-zero `dynamic_blr_target_pc` (`w16`), re-bind `host_return_lr = ctx->lr`,
+  // resolve `w16` via indirection_table / resolve_function_thunk, and loop in O(1) Darwin stack!
   cg_->ldr(cg_->x25, ptr(cg_->x19, static_cast<std::uint32_t>(ppc::OffsetOfHostReturnLr())));
+  cg_->ldr(cg_->w26, ptr(cg_->x19, static_cast<std::uint32_t>(ppc::OffsetOfDynamicBlrTargetPc())));
   cg_->ldr(cg_->x16, ptr(cg_->x19, static_cast<std::uint32_t>(ppc::OffsetOfLr())));
   cg_->str(cg_->x16, ptr(cg_->x19, static_cast<std::uint32_t>(ppc::OffsetOfHostReturnLr())));
+  cg_->str(cg_->wzr, ptr(cg_->x19, static_cast<std::uint32_t>(ppc::OffsetOfDynamicBlrTargetPc())));
 
-  // Enter guest code block!
+  Label dispatch_loop;
+  Label use_resolve_thunk;
+  Label exit_thunk;
+
+  cg_->L(dispatch_loop);
   cg_->blr(cg_->x24);
 
-  // Restore outer host_return_lr before exiting to C++ host.
+  cg_->ldr(cg_->w16, ptr(cg_->x19, static_cast<std::uint32_t>(ppc::OffsetOfDynamicBlrTargetPc())));
+  cg_->cbz(cg_->w16, exit_thunk);
+
+  cg_->str(cg_->wzr, ptr(cg_->x19, static_cast<std::uint32_t>(ppc::OffsetOfDynamicBlrTargetPc())));
+  cg_->ldr(cg_->x17, ptr(cg_->x19, static_cast<std::uint32_t>(ppc::OffsetOfLr())));
+  cg_->str(cg_->x17, ptr(cg_->x19, static_cast<std::uint32_t>(ppc::OffsetOfHostReturnLr())));
+
+  if (cache.guest_code_size() > 0U) {
+    cg_->tst(cg_->w16, 3U);
+    cg_->b(NE, use_resolve_thunk);
+    EmitLoadImm32(cg_->w17, cache.guest_code_base());
+    cg_->sub(cg_->w17, cg_->w16, cg_->w17);
+    EmitLoadImm32(cg_->w0, cache.guest_code_size());
+    cg_->cmp(cg_->w17, cg_->w0);
+    cg_->b(HS, use_resolve_thunk);
+    cg_->lsr(cg_->w17, cg_->w17, 2U);
+    cg_->ldr(cg_->x24, ptr(cg_->x23, cg_->x17, LSL, 3U));
+    cg_->cbnz(cg_->x24, dispatch_loop);
+  }
+
+  cg_->L(use_resolve_thunk);
+  EmitLoadImm64(cg_->x24, reinterpret_cast<std::uintptr_t>(env_.resolve_function_thunk));
+  cg_->cbnz(cg_->x24, dispatch_loop);
+
+  cg_->L(exit_thunk);
+  // Restore outer host_return_lr & dynamic_blr_target_pc before exiting to C++ host.
   cg_->str(cg_->x25, ptr(cg_->x19, static_cast<std::uint32_t>(ppc::OffsetOfHostReturnLr())));
+  cg_->str(cg_->w26, ptr(cg_->x19, static_cast<std::uint32_t>(ppc::OffsetOfDynamicBlrTargetPc())));
 
   // Restore host FPCR, callee-saved state, and Darwin frame chain (H-2).
   cg_->ldr(cg_->x16, ptr(cg_->sp, 160));
@@ -1921,8 +2133,11 @@ bool A64Emitter::InstrRequiresVmxFpcr(const hir::HIRInstr* instr) noexcept {
     case hir::Opcode::kVecConvertI2F:
     case hir::Opcode::kVecConvertF2I:
       return true;
-    case hir::Opcode::kVecUnpack:
-      return static_cast<hir::PackType>(instr->flags & 0xFFU) == hir::PackType::kFloat16_4;
+    case hir::Opcode::kVecPack:
+    case hir::Opcode::kVecUnpack: {
+      const auto pack_type = static_cast<hir::PackType>(instr->flags & 0xFFU);
+      return pack_type == hir::PackType::kFloat16_2 || pack_type == hir::PackType::kFloat16_4;
+    }
     default:
       return false;
   }
@@ -2003,16 +2218,14 @@ void A64Emitter::EmitSyncVmxFpcr() {
   }
   cg.b(apply_fpcr);
 
-  // Java / IEEE mode (VSCR.NJ == 0): RMode=RN(0), DN=1, FZ=0, FIZ=0.
-  // When FEAT_RPRES + FEAT_AFP are supported, keep AH(1)=1 (leaving FZ=0, FIZ=0 so subnormals
-  // remain bit-exact!) so NEON FRECPE/FRSQRTE preserve 12-bit Xenon precision even in Java mode.
+  // Java / IEEE mode (VSCR.NJ == 0): RMode=RN(0), DN=1, FZ=0, AH=0, FIZ=0 ([CPU-NEW-04]).
+  // Keeps FPCR.AH = 0 (~0x00000003ULL) matching PPCFPSCR::ComputeHostVmxFpcr so Java-mode
+  // FMINNM/FMAXNM/NaN sign/subnormals stay 100% IEEE-exact; kVecRecip/kVecRsqrt toggle AH=1
+  // locally around FRECPE/FRSQRTE only when NJ == 0.
   cg.L(java_mode);
   cg.and_(cg.x17, cg.x16, ~0x03C00000ULL);
   cg.and_(cg.x17, cg.x17, ~0x00000003ULL);
   cg.orr(cg.x17, cg.x17, 0x02000000ULL);
-  if (features_.feat_afp && features_.feat_rpres) {
-    cg.orr(cg.x17, cg.x17, 0x00000002ULL);  // AH(1) only; FZ=0, FIZ=0
-  }
 
   cg.L(apply_fpcr);
   cg.cmp(cg.x16, cg.x17);
@@ -2059,44 +2272,35 @@ FpcrMode A64Emitter::StepInstrFpcrMode(const hir::HIRInstr* instr, FpcrMode cur_
   switch (instr->opcode) {
     case hir::Opcode::kVecShiftLeft:
     case hir::Opcode::kVecShiftRight:
-    case hir::Opcode::kVecShiftArithRight: {
-      const hir::VecShiftMode mode = hir::UnpackVecShiftMode(instr->flags);
-      if (mode == hir::VecShiftMode::kByte128 || mode == hir::VecShiftMode::kBit128) {
-        return FpcrMode::kScalar;
-      }
+    case hir::Opcode::kVecShiftArithRight:
+      // CPU-OPT-9: All per-lane, kByte128 (TBL), and kBit128 shifts are inline NEON/GPR with
+      // zero FPCR sensitivity!
       return cur_mode;
-    }
     case hir::Opcode::kVecLog2:
     case hir::Opcode::kVecExp2:
       return FpcrMode::kScalar;
-    case hir::Opcode::kVecPack: {
-      const auto pack_type = static_cast<hir::PackType>(instr->flags & 0xFFU);
-      if (pack_type == hir::PackType::kInt8Saturate || pack_type == hir::PackType::kUint8Saturate ||
-          pack_type == hir::PackType::kInt16Saturate ||
-          pack_type == hir::PackType::kUint16Saturate || pack_type == hir::PackType::kUint8Wrap ||
-          pack_type == hir::PackType::kUint16Wrap) {
-        return cur_mode;
-      }
-      return FpcrMode::kScalar;
-    }
+    case hir::Opcode::kVecPack:
     case hir::Opcode::kVecUnpack: {
+      // CPU-OPT-9: kFloat16_2 / kFloat16_4 require FpcrMode::kVmx (handled above by
+      // InstrRequiresVmxFpcr); all integer/D3D packs & unpacks use pure integer bit-ops!
       const auto pack_type = static_cast<hir::PackType>(instr->flags & 0xFFU);
-      if (pack_type == hir::PackType::kSbyteHi || pack_type == hir::PackType::kSbyteLo ||
-          pack_type == hir::PackType::kShortHi || pack_type == hir::PackType::kShortLo ||
-          pack_type == hir::PackType::kFloat16_4) {
-        return cur_mode;
+      if (pack_type == hir::PackType::kFloat16_2 || pack_type == hir::PackType::kFloat16_4) {
+        return FpcrMode::kVmx;
       }
-      return FpcrMode::kScalar;
+      return cur_mode;
     }
     case hir::Opcode::kLoadAcquireReserve:
     case hir::Opcode::kStoreReleaseConditional:
-    case hir::Opcode::kLoadClock:
     case hir::Opcode::kCall:
     case hir::Opcode::kCallIndirect:
     case hir::Opcode::kReturn:
     case hir::Opcode::kTrap:
     case hir::Opcode::kDebugBreak:
       return FpcrMode::kScalar;
+    case hir::Opcode::kLoadClock:
+      // CPU-OPT-9: Inline ISB + MRS CNTVCT_EL0 fast path touches zero FP state; the cold
+      // pause/scale fallback restores/re-syncs FpcrMode internally!
+      return cur_mode;
     case hir::Opcode::kCallExtern:
       if (instr->src1.offset == ppc::ppc_internal_sync_vscr_extern_id) {
         return FpcrMode::kVmx;
@@ -2517,6 +2721,8 @@ A64EmitOutput A64Emitter::EmitModule(const hir::HIRModule& module) {
 
       block_labels_.clear();
       vmx_entry_stub_labels_.clear();
+      cold_labels_.clear();
+      deferred_cold_stubs_.clear();
       for (const hir::HIRBlock* b = module.EntryBlock(); b != nullptr; b = b->next) {
         block_labels_.try_emplace(b);
       }
@@ -2571,6 +2777,11 @@ A64EmitOutput A64Emitter::EmitModule(const hir::HIRModule& module) {
         cg_->L(vmx_entry_stub_labels_[hdr]);
         EmitSyncVmxFpcr();
         cg_->b(block_labels_[hdr]);
+      }
+      // CPU-OPT-6: Emit deferred cold slow-path stubs strictly AFTER EmitEpilogue() so hot basic
+      // blocks remain tightly packed in L1 I-cache.
+      for (const auto& stub : deferred_cold_stubs_) {
+        stub();
       }
       cg_->ready();
 

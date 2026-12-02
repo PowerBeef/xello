@@ -5,6 +5,7 @@
 #include "xello/cpu/hir/hir_builder.h"
 #include "xello/cpu/hir/hir_pass.h"
 
+#include <bit>
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <chrono>
@@ -1193,5 +1194,304 @@ TEST_CASE("CPU-OPT-5 & M-8: CrBitAndBranchFoldingPass eliminates CR0 packing and
     CHECK(CompilerOptions::FromCVars().store_all_context_values);
     REQUIRE(reg.Set<bool>("cpu.store_all_context_values", false));
     CHECK_FALSE(CompilerOptions::FromCVars().store_all_context_values);
+  }
+}
+
+TEST_CASE("CPU-OPT-7: Rosetta-1 big-endian swap elimination and loop REV hoisting",
+          "[cpu][hir][sprint5]") {
+  auto count_be_mem_ops = [](const HIRModule& mod) noexcept {
+    std::size_t n = 0U;
+    for (const HIRBlock* b = mod.EntryBlock(); b != nullptr; b = b->next) {
+      for (const HIRInstr* i = b->instr_head; i != nullptr; i = i->next) {
+        if ((i->opcode == Opcode::kLoad || i->opcode == Opcode::kStore) &&
+            HasMemFlag(static_cast<MemFlags>(i->flags), MemFlags::kBigEndian)) {
+          ++n;
+        }
+      }
+    }
+    return n;
+  };
+
+  SECTION("Raw register-resident BE copies strip kBigEndian across i16/i32/i64/f32/f64/v128") {
+    HIRBuilder b;
+    HIRValue* src = b.LoadContext(0U, TypeName::kInt32);
+    HIRValue* dst1 = b.LoadContext(4U, TypeName::kInt32);
+    HIRValue* dst2 = b.LoadContext(8U, TypeName::kInt32);
+
+    HIRValue* v16 = b.Load(src, TypeName::kInt16, MemFlags::kBigEndian);
+    b.Store(dst1, v16, MemFlags::kBigEndian);
+
+    HIRValue* v32 =
+        b.Load(b.Add(src, b.LoadConstantUint32(4U)), TypeName::kInt32, MemFlags::kBigEndian);
+    b.Store(b.Add(dst1, b.LoadConstantUint32(4U)), v32, MemFlags::kBigEndian);
+    b.Store(b.Add(dst2, b.LoadConstantUint32(4U)), v32, MemFlags::kBigEndian);
+
+    HIRValue* v64 =
+        b.Load(b.Add(src, b.LoadConstantUint32(8U)), TypeName::kInt64, MemFlags::kBigEndian);
+    b.Store(b.Add(dst1, b.LoadConstantUint32(8U)), v64, MemFlags::kBigEndian);
+
+    HIRValue* vf32 =
+        b.Load(b.Add(src, b.LoadConstantUint32(16U)), TypeName::kFloat32, MemFlags::kBigEndian);
+    b.Store(b.Add(dst1, b.LoadConstantUint32(16U)), vf32, MemFlags::kBigEndian);
+
+    HIRValue* vf64 =
+        b.Load(b.Add(src, b.LoadConstantUint32(24U)), TypeName::kFloat64, MemFlags::kBigEndian);
+    b.Store(b.Add(dst1, b.LoadConstantUint32(24U)), vf64, MemFlags::kBigEndian);
+
+    HIRValue* vv =
+        b.Load(b.Add(src, b.LoadConstantUint32(32U)), TypeName::kVec128, MemFlags::kBigEndian);
+    b.Store(b.Add(dst1, b.LoadConstantUint32(32U)), vv, MemFlags::kBigEndian);
+
+    b.Return();
+    b.Finalize();
+
+    CompilerOptions opts;
+    opts.validate_after_each_pass = true;
+    const PassRunResult res = PassManager::RunDefaultPipeline(b.Module(), opts);
+    REQUIRE(res.ok);
+    CHECK(count_be_mem_ops(b.Module()) == 0U);
+    CHECK(CountOpcode(b.Module(), Opcode::kByteSwap) == 0U);
+  }
+
+  SECTION("CompareEq/CompareNe against constants byte-swaps C and strips kBigEndian") {
+    HIRBuilder b;
+    HIRValue* p = b.LoadContext(0U, TypeName::kInt32);
+    HIRValue* dst = b.LoadContext(4U, TypeName::kInt32);
+
+    HIRValue* w32 = b.Load(p, TypeName::kInt32, MemFlags::kBigEndian);
+    HIRValue* eq32 = b.CompareEq(w32, b.LoadConstantUint32(0x12345678U));
+    b.Store(dst, w32, MemFlags::kBigEndian);
+
+    HIRValue* w16 =
+        b.Load(b.Add(p, b.LoadConstantUint32(4U)), TypeName::kInt16, MemFlags::kBigEndian);
+    HIRValue* ne16 = b.CompareNe(w16, b.LoadConstantUint16(0xABCDU));
+
+    b.StoreContext(16U, eq32);
+    b.StoreContext(17U, ne16);
+    b.Return();
+    b.Finalize();
+
+    CompilerOptions opts;
+    opts.validate_after_each_pass = true;
+    const PassRunResult res = PassManager::RunDefaultPipeline(b.Module(), opts);
+    REQUIRE(res.ok);
+    CHECK(count_be_mem_ops(b.Module()) == 0U);
+
+    const HIRInstr* cmp_eq = FindFirstOpcode(b.Module(), Opcode::kCompareEq);
+    const HIRInstr* cmp_ne = FindFirstOpcode(b.Module(), Opcode::kCompareNe);
+    REQUIRE(cmp_eq != nullptr);
+    REQUIRE(cmp_ne != nullptr);
+    const HIRValue* c_eq =
+        cmp_eq->src1.value->IsConstant() ? cmp_eq->src1.value : cmp_eq->src2.value;
+    const HIRValue* c_ne =
+        cmp_ne->src1.value->IsConstant() ? cmp_ne->src1.value : cmp_ne->src2.value;
+    REQUIRE(c_eq->IsConstant());
+    REQUIRE(c_ne->IsConstant());
+    CHECK(c_eq->ConstantUint32() == 0x78563412U);
+    CHECK(c_ne->ConstantUint16() == 0xCDABU);
+  }
+
+  SECTION("Ordered CompareUlt or arithmetic Add safely preserves kBigEndian") {
+    HIRBuilder b;
+    HIRValue* p = b.LoadContext(0U, TypeName::kInt32);
+    HIRValue* dst = b.LoadContext(4U, TypeName::kInt32);
+
+    HIRValue* ord = b.Load(p, TypeName::kInt32, MemFlags::kBigEndian);
+    HIRValue* lt = b.CompareUlt(ord, b.LoadConstantUint32(0x12345678U));
+
+    HIRValue* arith =
+        b.Load(b.Add(p, b.LoadConstantUint32(4U)), TypeName::kInt32, MemFlags::kBigEndian);
+    b.Store(dst, b.Add(arith, b.LoadConstantUint32(1U)), MemFlags::kBigEndian);
+    b.StoreContext(16U, lt);
+    b.Return();
+    b.Finalize();
+
+    CompilerOptions opts;
+    opts.validate_after_each_pass = true;
+    REQUIRE(PassManager::RunDefaultPipeline(b.Module(), opts).ok);
+    CHECK(count_be_mem_ops(b.Module()) == 3U);
+  }
+
+  SECTION("Pure bitwise and Vec128 DAGs strip boundary kBigEndian and byte-swap constants") {
+    HIRBuilder b;
+    HIRValue* p = b.LoadContext(0U, TypeName::kInt32);
+    HIRValue* q = b.LoadContext(4U, TypeName::kInt32);
+    HIRValue* cond = b.CompareNe(b.LoadContext(8U, TypeName::kInt32), b.LoadConstantUint32(0U));
+
+    HIRValue* a = b.Load(p, TypeName::kInt32, MemFlags::kBigEndian);
+    HIRValue* c = b.Load(q, TypeName::kInt32, MemFlags::kBigEndian);
+    HIRValue* dag = b.Select(
+        cond, b.Or(b.And(a, b.LoadConstantUint32(0xFF00FF00U)), b.LoadConstantUint32(0x00110022U)),
+        b.Not(b.Xor(c, b.LoadConstantUint32(0xA55AA55AU))));
+    b.Store(p, dag, MemFlags::kBigEndian);
+
+    HIRValue* va =
+        b.Load(b.Add(p, b.LoadConstantUint32(16U)), TypeName::kVec128, MemFlags::kBigEndian);
+    HIRValue* vb =
+        b.Load(b.Add(q, b.LoadConstantUint32(16U)), TypeName::kVec128, MemFlags::kBigEndian);
+    HIRValue* vmask =
+        b.LoadConstantVec128(Vec128::FromU32(0x11223344U, 0x55667788U, 0x99AABBCCU, 0xDDEEFF00U));
+    HIRValue* vdag = b.VecXor(b.VecOr(va, vb), vmask);
+    b.Store(b.Add(p, b.LoadConstantUint32(16U)), vdag, MemFlags::kBigEndian);
+
+    // Standalone constant BE store folds directly to LE constant store.
+    b.Store(b.Add(q, b.LoadConstantUint32(4U)), b.LoadConstantUint32(0xCAFEBABEU),
+            MemFlags::kBigEndian);
+
+    b.Return();
+    b.Finalize();
+
+    CompilerOptions opts;
+    opts.validate_after_each_pass = true;
+    REQUIRE(PassManager::RunDefaultPipeline(b.Module(), opts).ok);
+    CHECK(count_be_mem_ops(b.Module()) == 0U);
+  }
+
+  SECTION("Natural loop hoists loop-invariant BE store swap and kByteSwap into preheader") {
+    HIRBuilder b;
+    HIRLabel* loop_hdr = b.NewLabel("loop");
+    HIRLabel* exit_lbl = b.NewLabel("exit");
+
+    HIRValue* base = b.LoadContext(0U, TypeName::kInt32);
+    HIRValue* count = b.LoadContext(4U, TypeName::kInt32);
+    HIRValue* inv_val = b.LoadContext(8U, TypeName::kInt32);
+    HIRValue* inv_raw = b.LoadContext(12U, TypeName::kInt32);
+    b.StoreContext(16U, b.LoadConstantUint32(0U));
+
+    b.MarkLabel(loop_hdr);
+    HIRValue* idx = b.LoadContext(16U, TypeName::kInt32);
+    HIRValue* ea = b.Add(base, b.Shl(idx, b.LoadConstantUint8(2U)));
+    b.Store(ea, inv_val, MemFlags::kBigEndian);
+    HIRValue* explicit_bs = b.ByteSwap(inv_raw);
+    b.StoreContext(20U, b.Add(idx, explicit_bs));
+    HIRValue* next_idx = b.Add(idx, b.LoadConstantUint32(1U));
+    b.StoreContext(16U, next_idx);
+    b.BranchTrue(b.CompareUlt(next_idx, count), loop_hdr);
+
+    b.MarkLabel(exit_lbl);
+    b.Return();
+    b.Finalize();
+
+    CompilerOptions opts;
+    opts.validate_after_each_pass = true;
+    REQUIRE(PassManager::RunDefaultPipeline(b.Module(), opts).ok);
+
+    const HIRBlock* entry_blk = b.Module().EntryBlock();
+    const HIRBlock* loop_blk = loop_hdr->block;
+    REQUIRE(entry_blk != nullptr);
+    REQUIRE(loop_blk != nullptr);
+
+    std::size_t entry_swaps = 0U;
+    std::size_t loop_swaps = 0U;
+    for (const HIRInstr* i = entry_blk->instr_head; i != nullptr; i = i->next) {
+      if (i->opcode == Opcode::kByteSwap) {
+        ++entry_swaps;
+      }
+    }
+    for (const HIRInstr* i = loop_blk->instr_head; i != nullptr; i = i->next) {
+      if (i->opcode == Opcode::kByteSwap) {
+        ++loop_swaps;
+      }
+      if (i->opcode == Opcode::kStore) {
+        CHECK_FALSE(HasMemFlag(static_cast<MemFlags>(i->flags), MemFlags::kBigEndian));
+      }
+    }
+    CHECK(entry_swaps == 2U);
+    CHECK(loop_swaps == 0U);
+  }
+}
+
+TEST_CASE("CPU-OPT-10: f32-exact scalar FPU tracking narrows chains and preserves double-rounding",
+          "[cpu][hir][sprint5]") {
+  auto widen_exact_f32 = [](HIRBuilder& b, HIRValue* v_f32) -> HIRValue* {
+    HIRValue* w = b.Convert(v_f32, TypeName::kFloat64);
+    w->SetFlag(ValueFlags::kKnownExactFloat32);
+    return w;
+  };
+  auto round_single_as_f64 = [&](HIRBuilder& b, HIRValue* v_f64) -> HIRValue* {
+    return widen_exact_f32(b, b.Convert(v_f64, TypeName::kFloat32));
+  };
+
+  SECTION("Contiguous lfs -> fmadds -> fadds -> fnmsubs -> stfs collapses to 0 kConvert ops") {
+    HIRBuilder b;
+    HIRValue* ptr = b.LoadContext(0U, TypeName::kInt32);
+    HIRValue* a = widen_exact_f32(b, b.Load(ptr, TypeName::kFloat32, MemFlags::kBigEndian));
+    HIRValue* c = widen_exact_f32(
+        b, b.Load(b.Add(ptr, b.LoadConstantUint32(4U)), TypeName::kFloat32, MemFlags::kBigEndian));
+    HIRValue* d = widen_exact_f32(
+        b, b.Load(b.Add(ptr, b.LoadConstantUint32(8U)), TypeName::kFloat32, MemFlags::kBigEndian));
+
+    HIRValue* madd = round_single_as_f64(b, b.FpMulAdd(a, c, d));
+    HIRValue* add = round_single_as_f64(b, b.FpAdd(madd, a));
+    HIRValue* nmsub = round_single_as_f64(b, b.FpNeg(b.FpMulSub(add, c, d)));
+    b.Store(b.Add(ptr, b.LoadConstantUint32(12U)), b.Convert(nmsub, TypeName::kFloat32),
+            MemFlags::kBigEndian);
+    b.Return();
+    b.Finalize();
+
+    CompilerOptions opts;
+    opts.validate_after_each_pass = true;
+    REQUIRE(PassManager::RunDefaultPipeline(b.Module(), opts).ok);
+
+    CHECK(CountOpcode(b.Module(), Opcode::kConvert) == 0U);
+    for (const HIRInstr* i = b.Module().EntryBlock()->instr_head; i != nullptr; i = i->next) {
+      if (i->opcode == Opcode::kFpMulAdd || i->opcode == Opcode::kFpAdd ||
+          i->opcode == Opcode::kFpMulSub || i->opcode == Opcode::kFpNeg) {
+        CHECK(i->dest->type == TypeName::kFloat32);
+      }
+    }
+  }
+
+  SECTION("Select, FpSelect, and SNaN constant quieting fold cleanly under f32-exact tracking") {
+    HIRBuilder b;
+    HIRValue* ptr = b.LoadContext(0U, TypeName::kInt32);
+    HIRValue* cond = b.CompareNe(b.LoadContext(4U, TypeName::kInt32), b.LoadConstantUint32(0U));
+    HIRValue* x = widen_exact_f32(b, b.Load(ptr, TypeName::kFloat32, MemFlags::kBigEndian));
+    HIRValue* y = widen_exact_f32(
+        b, b.Load(b.Add(ptr, b.LoadConstantUint32(4U)), TypeName::kFloat32, MemFlags::kBigEndian));
+
+    HIRValue* sel = b.Select(cond, x, y);
+    HIRValue* fsel = b.FpSelect(x, y, b.LoadConstantFloat64(0.5));
+    const float snan_f32 = std::bit_cast<float>(0x7F800001U);
+    HIRValue* snan_rt =
+        b.Convert(widen_exact_f32(b, b.LoadConstantFloat32(snan_f32)), TypeName::kFloat32);
+
+    b.Store(ptr, b.Convert(sel, TypeName::kFloat32), MemFlags::kBigEndian);
+    b.Store(b.Add(ptr, b.LoadConstantUint32(4U)), b.Convert(fsel, TypeName::kFloat32),
+            MemFlags::kBigEndian);
+    b.StoreContext(16U, snan_rt);
+    b.Return();
+    b.Finalize();
+
+    CompilerOptions opts;
+    opts.validate_after_each_pass = true;
+    REQUIRE(PassManager::RunDefaultPipeline(b.Module(), opts).ok);
+    CHECK(CountOpcode(b.Module(), Opcode::kConvert) == 0U);
+
+    const HIRInstr* sc = FindFirstOpcode(b.Module(), Opcode::kStoreContext);
+    REQUIRE(sc != nullptr);
+    REQUIRE(sc->src2.value->IsConstant());
+    // IEEE-754 f32 -> f64 -> f32 quiets SNaN by setting bit 22 (0x00400000).
+    CHECK((std::bit_cast<std::uint32_t>(sc->src2.value->ConstantFloat32()) & 0x7FC00000U) ==
+          0x7FC00000U);
+  }
+
+  SECTION("Arbitrary f64 inputs without kKnownExactFloat32 preserve full f64 arithmetic") {
+    HIRBuilder b;
+    HIRValue* f1 = b.LoadContext(0U, TypeName::kFloat64);
+    HIRValue* f2 = b.LoadContext(8U, TypeName::kFloat64);
+    HIRValue* sum = b.FpAdd(f1, f2);
+    b.StoreContext(16U, b.Convert(sum, TypeName::kFloat32));
+    b.Return();
+    b.Finalize();
+
+    CompilerOptions opts;
+    opts.validate_after_each_pass = true;
+    REQUIRE(PassManager::RunDefaultPipeline(b.Module(), opts).ok);
+
+    const HIRInstr* add = FindFirstOpcode(b.Module(), Opcode::kFpAdd);
+    REQUIRE(add != nullptr);
+    CHECK(add->dest->type == TypeName::kFloat64);
+    CHECK(CountOpcode(b.Module(), Opcode::kConvert) == 1U);
   }
 }
