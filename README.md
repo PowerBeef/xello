@@ -33,7 +33,7 @@ Unmodified retail Xbox 360 titles running live on **Apple M6 (`macOS 27.2.1`, pu
 
 ## Current Project Status (Sprint #5 Complete)
 
-Phases 0–9 (`f8f9134..6366630`) and Post-Phase-9 Sprints #1 (`c909ba9`), #2 (`def42ad`), #3 (`1230ff6`), #4 (`5b79c46`), and #5 are complete and verified live on Apple M6 (`macOS 27.2.1`, `Xcode 27.2`), including **`14/14` `CPU-OPT-1..14`** Apple Silicon JIT/AOT optimizations, **`7/7`** clean-room hardware micro-test ROM goldens, **`P2-1..P2-4`**, and **`25/25`** remediations from the external `5b79c46` audit:
+Phases 0–9 (`f8f9134..6366630`) and Post-Phase-9 Sprints #1 (`c909ba9`), #2 (`def42ad`), #3 (`1230ff6`), #4 (`5b79c46`), and #5 (`7c8b8d1`) are complete and verified live on Apple M6 (`macOS 27.2.1`, `Xcode 27.2`), including **`14/14` `CPU-OPT-1..14`** Apple Silicon JIT/AOT optimizations, **`7/7`** clean-room hardware micro-test ROM goldens, **`P2-1..P2-4`**, and **`25/25`** remediations from the external `5b79c46` audit:
 
 | Verification / Telemetry Pillar | Verified Result (Sprint #5 Complete) |
 | :--- | :--- |
@@ -113,7 +113,7 @@ xcodebuild -project Xello.xcodeproj -scheme XelloApp -configuration Debug build
 
 ## Documentation
 
-- [Engineering Reference & Retail Bring-Up Handbook](docs/REFERENCE_HANDBOOK.md) — Xenon/Xenos/Apple M6 quick reference, 25 live M6/Metal 4.1/Xenon/Xenos field notes, 11-emulator matrix, and `P0`/`P1`/`P2` + `D3D9-GAP` + `CPU-OPT` status
+- [Engineering Reference & Retail Bring-Up Handbook](docs/REFERENCE_HANDBOOK.md) — Xenon/Xenos/Apple M6 quick reference, 26 live M6/Metal 4.1/Xenon/Xenos field notes, 11-emulator matrix, and `P0`/`P1`/`P2` + `D3D9-GAP` + `CPU-OPT` status
 - [Sprint #5 External Audit (`5b79c46`) Counter-Verification & Remediation Matrix](docs/audits/audit-sprint5-5b79c46.md) — Line-by-line verification and clean-room closure of all `25/25` external audit findings
 - [Clean-Room Hardware Micro-Test ROM Suites (`--verify-golden`)](tests/hw_fixtures/README.md) — 7 BSD-3-Clause hardware-derived CPU/VMX128/eDRAM/UCODE/XMA2 verification fixtures
 - [System Architecture Specification](docs/ARCHITECTURE.md) — Full subsystem architecture across CPU, UMA memory, Metal 4.1 GPU, APU, HID, VFS, kernel HLE, and `XelloBridge`

@@ -35,6 +35,8 @@ All manifests align 1:1 with `profiles/<TITLE_ID>.toml`:
 | `43430840` | *Resident Evil: Revelations 2* | MT Framework 2.x | `1280x720` | FXAA | `30` (double-buffered) | Deferred MRT G-buffer, `20e4` reversed-Z floating-point depth resolves, volumetric flashlight/fog `kRectangleList` lighting | [43430840.reference.toml](43430840.reference.toml) |
 | `545407F8` | *Midnight Club: Los Angeles* | RAGE | `1280x720` | `2x` MSAA | `30` (adaptive v-sync) | Open-world streaming, `7e3` neon/sun bloom, depth-as-color Tier-B ROV, dynamic car paint cube-maps, `memexport` decals | [545407F8.reference.toml](545407F8.reference.toml) |
 
+> **Next Expansion Candidate (Sprint #6):** *Gears of War 2* (`4D53082D`, Unreal Engine 3 — per-title profile [4D53082D.toml](../../../profiles/4D53082D.toml) landed in Sprint #5) is queued for real-hardware reference manifest curation (`4D53082D.reference.toml`) following the 5-step playbook below.
+
 ---
 
 ## Manifest Schema (`<TITLE_ID>.reference.toml`)

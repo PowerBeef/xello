@@ -129,6 +129,7 @@ else:
 ctrl_hits: list[str] = []
 scan_text_files = walk_files(
     [
+        "README.md",
         "AGENTS.md",
         "IMPLEMENTATION_PLAN.md",
         "CMakeLists.txt",
@@ -197,6 +198,7 @@ deprecated_tokens = [
     "NSSupportsAutomaticGraphicsSwitching",
     "disable-library-validation",
     "allow-unsigned-executable-memory",
+    ".scrollExtensionMode",
     "import MLX",
     "import MLXLMCommon",
 ]

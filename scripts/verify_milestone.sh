@@ -31,15 +31,19 @@ Usage:
 
 Modes:
   --quick            Fast per-task gate (sandbox-safe):
-                     check_hygiene.sh -> Debug build -> ctest -> lint.sh --changed
+                     check_hygiene.sh -> Debug build -> ctest -> --verify-golden (7/7)
+                     -> lint.sh --changed --include-mm --check-shaders
                      -> package_dmg.sh --dry-run -> run_cua_qa.sh --dry-run.
   --full             Full milestone/phase boundary gate (alias: --milestone):
-                     check_hygiene.sh -> Debug + Profile builds -> full ctest
-                     -> full parallel lint.sh -> package_dmg.sh --dry-run
-                     -> run_cua_qa.sh --dry-run -> optional read-only games/ smoke.
+                     check_hygiene.sh -> Debug + Profile + ASan/UBSan builds & ctest
+                     -> Profile --verify-golden (7/7)
+                     -> full parallel lint.sh --include-mm --check-shaders
+                     -> package_dmg.sh --dry-run -> run_cua_qa.sh --dry-run
+                     -> optional read-only games/ smoke.
   --host-gpu         Live host Metal 4.1 GPU unit test suite (run outside sandbox):
-                     prints Apple Silicon SoC tier capabilities (xello-cli --host-info)
-                     and runs XELLO_REQUIRE_GPU=1 xello-tests "[gpu][metal4]".
+                     prints Apple Silicon SoC tier capabilities (xello-cli --host-info),
+                     runs XELLO_REQUIRE_GPU=1 xello-tests "[gpu][metal4]",
+                     and runs xello-cli --headless --verify-golden --gpu=metal4.
 
 Options:
   --skip-games       Skip optional read-only games/ playtest smoke during --full.
@@ -104,6 +108,10 @@ if [[ "${MODE}" == "host-gpu" ]]; then
     "${CLI_BIN}" --host-info
   fi
   XELLO_REQUIRE_GPU=1 "${TEST_BIN}" "[gpu][metal4]"
+  if [[ -x "${CLI_BIN}" ]]; then
+    step "Host Metal 4.1 Hardware Micro-ROM Goldens (--verify-golden --gpu=metal4)"
+    "${CLI_BIN}" --headless --verify-golden --gpu=metal4
+  fi
   echo "[verify] HOST-GPU SUITE PASSED."
   exit 0
 fi
@@ -120,19 +128,30 @@ cmake --build --preset macos-arm64-debug
 step "3. Automated CTest Unit Suite (macos-arm64-debug)"
 ctest --preset macos-arm64-debug --output-on-failure
 
+step "4. Clean-Room Hardware Micro-ROM Goldens (7/7 --verify-golden)"
+"${REPO_ROOT}/build/macos-arm64-debug/bin/xello-cli" --headless --verify-golden
+
 if [[ "${MODE}" == "full" ]]; then
-  step "4. C++23 Profile Build & CTest (macos-arm64-profile)"
+  step "5. C++23 Profile Build, CTest & Hardware Micro-ROM Goldens (macos-arm64-profile)"
   if [[ ! -f "${REPO_ROOT}/build/macos-arm64-profile/build.ninja" ]]; then
     cmake --preset macos-arm64-profile
   fi
   cmake --build --preset macos-arm64-profile
   ctest --preset macos-arm64-profile --output-on-failure
+  "${REPO_ROOT}/build/macos-arm64-profile/bin/xello-cli" --headless --verify-golden
 
-  step "5. Full Parallel Strict Lint"
-  ./scripts/lint.sh
+  step "6. AddressSanitizer + UBSan Build & CTest (macos-arm64-asan)"
+  if [[ ! -f "${REPO_ROOT}/build/macos-arm64-asan/build.ninja" ]]; then
+    cmake --preset macos-arm64-asan
+  fi
+  cmake --build --preset macos-arm64-asan
+  ctest --preset macos-arm64-asan --output-on-failure
+
+  step "7. Full Parallel Strict Lint (--include-mm --check-shaders)"
+  ./scripts/lint.sh --include-mm --check-shaders
 else
-  step "4. Changed-File Strict Lint (--changed)"
-  ./scripts/lint.sh --changed
+  step "5. Changed-File Strict Lint (--changed --include-mm --check-shaders)"
+  ./scripts/lint.sh --changed --include-mm --check-shaders
 fi
 
 step "Release Packaging Dry-Run (package_dmg.sh --dry-run)"

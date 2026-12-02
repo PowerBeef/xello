@@ -12,6 +12,7 @@ This directory hosts reusable, generic `.playtest.toml` scripts and real-hardwar
 | :--- | :---: | :--- |
 | [title_boot_and_press_start.playtest.toml](templates/title_boot_and_press_start.playtest.toml) | `10,000 ms` | Fast menu-navigation smoke probe (`boot → capture → START → DPAD_DOWN + A → capture`). |
 | [deep_boot_progression.playtest.toml](templates/deep_boot_progression.playtest.toml) | `26,000 ms` | **Deep retail boot probe (`45 / 95 / 145` swaps):** waits for ~45, ~95 (`+50`), and ~145 (`+50`) `VdSwap`s interspersed with `START` & `A` presses, capturing `swap_45`, `swap_95`, and `swap_145` PNGs and checking non-magenta / tile-seam invariants past initial MPQ/package loads and splash transitions. |
+| [extended_bink_and_menu.playtest.toml](templates/extended_bink_and_menu.playtest.toml) | `40,000 ms` | **Extended Bink FMV & 3D menu probe (`45 / 120 / 240 / 400` swaps):** advances past multi-screen legal/trademark sequences into Bink intro FMVs (e.g., *Midnight Club: LA* Rockstar `R★` FMV at `swap_400`) and 3D title menus. |
 | [gameplay_input_sweep.playtest.toml](templates/gameplay_input_sweep.playtest.toml) | `12,000 ms` | Analog stick (`LX/LY`, `RX/RY`), trigger (`LT/RT`), bumper, and face-button sweep with frametime, RSS & AUHAL underrun gates. |
 
 ---
@@ -58,6 +59,7 @@ xello-cli --stage=playtest --games-dir=./games --smoke --playtest-max-ms=8000
 | `--playtest-max-ms=<ms>` | Script `default_max_ms` (`8000`) | Maximum playtest wall-clock duration in milliseconds. |
 | `--playtest-gpu=metal4\|null` | `metal4` | Graphics backend. Explicitly requesting `metal4` when no live Metal 4.1 GPU is available (e.g. inside a GPU-restricted sandbox) hard-fails with a diagnostic error rather than silently running `null`; pass `null` explicitly for headless CI. |
 | `--playtest-ab-tier-a` | off | Runs each target twice (`gpu.edram_mode="auto"` into `<out>/auto` vs. `"tier_a"` into `<out>/tier_a`), compares corresponding captures via `FrameQualityAnalyzer::CompareTierFrames()`, prints a concise `[A/B Tier-A vs Auto]` verdict, and records `"ab_tier_comparison"` in the JSON report. |
+| `--playtest-swap-checkpoints=<N,M,...>` | — | Synthesizes a multi-swap progression script on the fly (e.g. `45,95,145,220,300,400`) capturing lossless PNGs at each cumulative `VdSwap` checkpoint without writing a custom `.playtest.toml`. |
 | `--playtest-capture-gputrace-on-error` | off | Schedules an Xcode `.gputrace` capture automatically on the first visual error. |
 
 ---
@@ -89,10 +91,11 @@ Supported Xbox 360 buttons: `A`, `B`, `X`, `Y`, `START`, `BACK`, `GUIDE`, `DPAD_
 
 ## Automated Visual Diagnostics & Triage Workflow
 
-1. **Probe Deep Boot (`45 / 95 / 145` Swaps):** Run `xello-cli --stage=playtest` with [deep_boot_progression.playtest.toml](templates/deep_boot_progression.playtest.toml). Short 2-swap probes often capture only an initial black clear or loading bar before shaders/MPQs finish streaming (~10–15s on *Diablo III* or PIRS relaunch on *RE: Revelations 2*).
-2. **Inspect Per-Channel RGBA & Dead-Channel Warnings:** Every captured frame in `playtest_report.json` records `r_mean`/`g_mean`/`b_mean`/`a_mean`, `r_max`/`g_max`/`b_max`/`a_max`, and `unique_colors_5bit`. When a multi-color non-black frame (`max(r_max, g_max, b_max) >= 96` and `unique_colors_5bit >= 4`) has one or two RGB channels completely dead (`max == 0`), the harness automatically emits a `[warning/dead_color_channel]` issue pointing to `SQ_TEX_3` `[12:1]` swizzle / `RB_COLOR_MASK` / `vupkd3d128` channel decode.
-3. **Visually Inspect Captured PNGs Directly:** Always view `<playtest-out>/frames/frame_NNNNNN_swap_{45,95,145}.png` directly (e.g. via `read_file` or macOS Preview) alongside numeric metrics—never trust `non_black_ratio` alone without visual confirmation.
-4. **Bisect `auto` vs. `tier_a` in One Command (`--playtest-ab-tier-a`):** Whenever a frame exhibits white flashes, 2×-wide tile stretching, or missing geometry, run `--playtest-ab-tier-a --playtest-max-ms=10000`:
+1. **Probe Deep Boot (`45 / 95 / 145` Swaps) & Extended Bink/Menus (`45 / 120 / 240 / 400`):** Run `xello-cli --stage=playtest` with [deep_boot_progression.playtest.toml](templates/deep_boot_progression.playtest.toml), [extended_bink_and_menu.playtest.toml](templates/extended_bink_and_menu.playtest.toml), or `--playtest-swap-checkpoints=45,95,145,240,400`. Short 2-swap probes miss post-load logos, PIRS relaunches, and Bink intro movies.
+2. **Inspect Per-Channel RGBA, Black-Floor Pedestal & Gamma/sRGB Fidelity:** Every captured frame in `playtest_report.json` records `r_mean`/`g_mean`/`b_mean`/`a_mean`, `r_max`/`g_max`/`b_max`/`a_max`, and `unique_colors_5bit`. Check both `[warning/dead_color_channel]` (catches `SQ_TEX_3` `[12:1]` swizzle / `RB_COLOR_MASK` / `vupkd3d128` defects) AND dark-scene RGB minima/midtone luminance (catches lifted PWL `RGB(3,3,3)` pedestals `SHOT-01` or linear-in-sRGB ~3× crushed logos `SHOT-02`!).
+3. **Visually Inspect Captured PNGs Directly:** Always view `<playtest-out>/frames/frame_NNNNNN_swap_*.png` directly (e.g. via `read_file` or macOS Preview) alongside numeric metrics—never trust `non_black_ratio` alone without visual confirmation.
+4. **Verify Offline Clean-Room Hardware Micro-ROMs First (`--verify-golden`):** Before debugging retail visual regressions, run `xello-cli --headless --verify-golden` (`7/7` BSD-3-Clause hardware fixtures in [tests/hw_fixtures/README.md](../hw_fixtures/README.md), `< 15 ms` on Profile) to rule out VMX128, LL/SC, eDRAM, UCODE, or XMA2 regressions instantly.
+5. **Bisect `auto` vs. `tier_a` in One Command (`--playtest-ab-tier-a`):** Whenever a frame exhibits white flashes, 2×-wide tile stretching, or missing geometry, run `--playtest-ab-tier-a --playtest-max-ms=10000`:
    - **`auto` broken, `tier_a` clean** → bug is isolated to Tier-B ROV (`edram_rov_om.metal`), 32/64-bpp tile stride, or cross-tier `pending_clears` / PWL sync (`edram_manager.mm`).
    - **Both `auto` and `tier_a` broken identically** → bug is upstream in PPC/VMX128 CPU math, UCODE→MSL translation, `SQ_TEX` bitfields, or `PA_CL_VTE_CNTL` viewport state.
-5. **Regression Diffing:** Compare baseline vs. candidate reports with `./scripts/diff_playtest.py <base_report.json> <cand_report.json> --markdown --fail-on-regression`.
+6. **Regression Diffing:** Compare baseline vs. candidate reports with `./scripts/diff_playtest.py <base_report.json> <cand_report.json> --markdown --fail-on-regression`.

@@ -1,0 +1,110 @@
+# Copyright (c) 2026 Xello Contributors
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Generic Xello Playtest Template: Extended Bink FMV & 3D Menu Progression (45 / 120 / 240 / 400 Swaps)
+# Advances retail titles past initial splash/legal/trademark screens into Bink FMV intro movies
+# (e.g., Midnight Club: LA Rockstar R* FMV at ~swap 400, Forza 4 post-disclaimer intro) and 3D main menus,
+# checking non-magenta, tile-seam, AUHAL underrun, and memory invariants at each checkpoint.
+
+name = "extended_bink_and_menu"
+description = "Probes extended retail progression across ~45 / ~120 / ~240 / ~400 VdSwaps with START & A pacing for Bink intro FMVs and 3D main menus."
+default_max_ms = 40000
+sample_interval_ms = 4
+
+# Stage 1: Initial boot & logo fade-in (~45 cumulative VdSwaps)
+[[steps]]
+action = "wait"
+label = "wait_to_swap_45"
+duration_ms = 11000
+wait_swaps = 45
+
+[[steps]]
+action = "capture"
+label = "swap_45"
+
+[[steps]]
+action = "assert_visual"
+label = "verify_swap_45_clean"
+max_tile_seam_score = 1.25
+max_magenta_ratio = 0.02
+
+[[steps]]
+action = "press"
+label = "press_start_after_swap_45"
+button = "START"
+user_index = 0
+duration_ms = 140
+release_after_ms = 250
+
+# Stage 2: Second splash / legal / trademark screen (+75 swaps -> ~120 cumulative VdSwaps)
+[[steps]]
+action = "wait"
+label = "wait_to_swap_120"
+duration_ms = 9000
+wait_swaps = 75
+
+[[steps]]
+action = "capture"
+label = "swap_120"
+
+[[steps]]
+action = "assert_visual"
+label = "verify_swap_120_clean"
+max_tile_seam_score = 1.25
+max_magenta_ratio = 0.02
+
+[[steps]]
+action = "press"
+label = "press_a_after_swap_120"
+button = "A"
+user_index = 0
+duration_ms = 140
+release_after_ms = 250
+
+# Stage 3: Post-legal / Bink FMV ramp-up (+120 swaps -> ~240 cumulative VdSwaps)
+[[steps]]
+action = "wait"
+label = "wait_to_swap_240"
+duration_ms = 10000
+wait_swaps = 120
+
+[[steps]]
+action = "capture"
+label = "swap_240"
+
+[[steps]]
+action = "assert_visual"
+label = "verify_swap_240_clean"
+max_tile_seam_score = 1.25
+max_magenta_ratio = 0.02
+
+[[steps]]
+action = "press"
+label = "press_start_after_swap_240"
+button = "START"
+user_index = 0
+duration_ms = 140
+release_after_ms = 250
+
+# Stage 4: Bink FMV playback / 3D title menu (+160 swaps -> ~400 cumulative VdSwaps)
+[[steps]]
+action = "wait"
+label = "wait_to_swap_400"
+duration_ms = 10000
+wait_swaps = 160
+
+[[steps]]
+action = "capture"
+label = "swap_400"
+
+[[steps]]
+action = "assert_visual"
+label = "verify_swap_400_clean"
+max_tile_seam_score = 1.25
+max_magenta_ratio = 0.02
+
+[[steps]]
+action = "assert_perf"
+label = "verify_extended_bink_perf"
+max_audio_underruns = 0
+max_rss_mib = 4096.0
